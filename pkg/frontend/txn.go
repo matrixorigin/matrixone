@@ -568,6 +568,7 @@ func (th *TxnHandler) Commit(execCtx *ExecCtx) error {
 				the transaction need to be committed at the end of the statement.
 	*/
 	if !bitsIsSet(th.optionBits, OPTION_BEGIN|OPTION_NOT_AUTOCOMMIT) ||
+		execCtx.implicitCommit ||
 		th.inActiveTxnUnsafe() && NeedToBeCommittedInActiveTransaction(execCtx.stmt) ||
 		execCtx.txnOpt.byCommit {
 		execCtx.ses.EnterFPrint(FPCommitBeforeCommitUnsafe)
@@ -738,6 +739,7 @@ func (th *TxnHandler) rollback(
 	// Roll back the whole transaction in single-statement mode, for an
 	// implicit-commit statement, or when the error policy requires it.
 	if !bitsIsSet(th.optionBits, OPTION_BEGIN|OPTION_NOT_AUTOCOMMIT) ||
+		execCtx.implicitCommit ||
 		th.inActiveTxnUnsafe() && NeedToBeCommittedInActiveTransaction(execCtx.stmt) ||
 		execCtx.txnOpt.byRollback {
 		execCtx.ses.EnterFPrint(FPRollbackUnsafe1)
