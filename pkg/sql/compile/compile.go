@@ -45,6 +45,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	icebergio "github.com/matrixorigin/matrixone/pkg/iceberg/io"
+	planplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/plan"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
@@ -3870,6 +3871,9 @@ func (c *Compile) compileTableFunction(node *plan.Node, ss []*Scope) ([]*Scope, 
 			return c.compileSingleTableFunction(node)
 		}
 	}
+	if planplugin.TableFuncRequiresCoordinator(node.TableDef.TblFunc.Name) {
+		ss = []*Scope{c.newMergeScope(ss)}
+	}
 	for i := range ss {
 		op := constructTableFunction(node, c.pn.GetQuery())
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
@@ -5004,7 +5008,11 @@ func hasMultiScopeGroup(groups [][]*Scope) bool {
 }
 
 func (c *Compile) compileApply(node, right *plan.Node, rs []*Scope) []*Scope {
-
+	if planplugin.TableFuncRequiresCoordinator(right.GetTableDef().GetTblFunc().GetName()) {
+		// A remote mirror workspace cannot publish the index writer's changes
+		// in the coordinator transaction. Gather inputs on the coordinator.
+		rs = []*Scope{c.newMergeScope(rs)}
+	}
 	switch node.ApplyType {
 	case plan.Node_CROSSAPPLY:
 		for i := range rs {
