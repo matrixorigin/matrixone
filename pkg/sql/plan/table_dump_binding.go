@@ -67,6 +67,7 @@ type tableDumpExpressionVisitor struct {
 	hasJSON               bool
 	hasIncompleteTemporal bool
 	hasTimeString         bool
+	hasDateFormat         bool
 }
 
 func (v *tableDumpExpressionVisitor) Enter(e tree.Expr) (tree.Expr, bool) {
@@ -100,6 +101,7 @@ func (v *tableDumpExpressionVisitor) Enter(e tree.Expr) (tree.Expr, bool) {
 			v.hasJSON = true
 		case "date_format", "datediff", "to_days", "to_seconds", "dayofweek", "week":
 			v.hasIncompleteTemporal = true
+			v.hasDateFormat = v.hasDateFormat || numericAstFunctionName(fn) == "date_format"
 		}
 	}
 	return e, false
@@ -261,20 +263,21 @@ const (
 
 // A flag selects one coherent pre-migration binding, never per-node metadata.
 const (
-	tableDumpBindingPreTemporalNullability   tableDumpBindingMode = 1 << 7
-	tableDumpBindingPreUnixTimestampDatetime tableDumpBindingMode = 1 << 8
-	tableDumpBindingPreJSON                  tableDumpBindingMode = 1 << 6
-	tableDumpBindingPreIncompleteTemporal    tableDumpBindingMode = 1 << 10
-	tableDumpBindingDDLColumnScope           tableDumpBindingMode = 1 << 9
-	tableDumpBindingPreIntegerDecimal        tableDumpBindingMode = 1 << 15
-	tableDumpBindingPreDecimalPrecision      tableDumpBindingMode = 1 << 16
-	tableDumpBindingPreTimeNullability       tableDumpBindingMode = 1 << 17
-	tableDumpBindingPrePowerNullResults      tableDumpBindingMode = 1 << 18
-	tableDumpBindingPreEnumSetLabelDisplay   tableDumpBindingMode = 1 << 19
-	tableDumpBindingReleasedRandomBytes      tableDumpBindingMode = 1 << 20
-	tableDumpBindingLegacyBitCount           tableDumpBindingMode = 1 << 21
-	tableDumpBindingReleasedFloatCasts       tableDumpBindingMode = 1 << 22
-	tableDumpBindingLegacyClock              tableDumpBindingMode = 1 << 23
+	tableDumpBindingLegacyJapaneseMonthAbbrev tableDumpBindingMode = 1 << 5
+	tableDumpBindingPreTemporalNullability    tableDumpBindingMode = 1 << 7
+	tableDumpBindingPreUnixTimestampDatetime  tableDumpBindingMode = 1 << 8
+	tableDumpBindingPreJSON                   tableDumpBindingMode = 1 << 6
+	tableDumpBindingPreIncompleteTemporal     tableDumpBindingMode = 1 << 10
+	tableDumpBindingDDLColumnScope            tableDumpBindingMode = 1 << 9
+	tableDumpBindingPreIntegerDecimal         tableDumpBindingMode = 1 << 15
+	tableDumpBindingPreDecimalPrecision       tableDumpBindingMode = 1 << 16
+	tableDumpBindingPreTimeNullability        tableDumpBindingMode = 1 << 17
+	tableDumpBindingPrePowerNullResults       tableDumpBindingMode = 1 << 18
+	tableDumpBindingPreEnumSetLabelDisplay    tableDumpBindingMode = 1 << 19
+	tableDumpBindingReleasedRandomBytes       tableDumpBindingMode = 1 << 20
+	tableDumpBindingLegacyBitCount            tableDumpBindingMode = 1 << 21
+	tableDumpBindingReleasedFloatCasts        tableDumpBindingMode = 1 << 22
+	tableDumpBindingLegacyClock               tableDumpBindingMode = 1 << 23
 )
 
 // The ENUM/SET display-label era changed how generated and CHECK expressions
@@ -533,7 +536,7 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 		bindCtx = context.WithValue(bindCtx, tableDumpLegacyClockKey{}, true)
 		mode &^= tableDumpBindingLegacyClock
 	}
-	baseMode := mode &^ (tableDumpBindingPreTemporalNullability | tableDumpBindingPreJSON | tableDumpBindingPreUnixTimestampDatetime | tableDumpBindingPreIntegerDecimal | tableDumpBindingPreDecimalPrecision | tableDumpBindingPreIncompleteTemporal | tableDumpBindingDDLColumnScope | tableDumpBindingLegacyFloat | tableDumpBindingLegacyFloatFormatting | tableDumpBindingFrozenFloatDefaults | tableDumpBindingPreJSONFolding | tableDumpBindingPreTimeNullability | tableDumpBindingPrePowerNullResults | tableDumpBindingPreEnumSetLabelDisplay | tableDumpBindingReleasedBitCount)
+	baseMode := mode &^ (tableDumpBindingLegacyJapaneseMonthAbbrev | tableDumpBindingPreTemporalNullability | tableDumpBindingPreJSON | tableDumpBindingPreUnixTimestampDatetime | tableDumpBindingPreIntegerDecimal | tableDumpBindingPreDecimalPrecision | tableDumpBindingPreIncompleteTemporal | tableDumpBindingDDLColumnScope | tableDumpBindingLegacyFloat | tableDumpBindingLegacyFloatFormatting | tableDumpBindingFrozenFloatDefaults | tableDumpBindingPreJSONFolding | tableDumpBindingPreTimeNullability | tableDumpBindingPrePowerNullResults | tableDumpBindingPreEnumSetLabelDisplay | tableDumpBindingReleasedBitCount)
 	if mode&tableDumpBindingPreEnumSetLabelDisplay != 0 {
 		bindCtx = withTableDumpEnumSetOrdinalBinding(bindCtx)
 	}
@@ -586,6 +589,12 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 	proc := ctx.GetProcess()
 	if proc == nil {
 		return nil, moerr.NewInternalError(ctx.GetContext(), "table dump expression binding requires a process")
+	}
+	if mode&tableDumpBindingLegacyJapaneseMonthAbbrev != 0 {
+		bindCtx = function.WithLegacyJapaneseMonthAbbrev(bindCtx)
+		previous := proc.GetTopContext()
+		proc.ReplaceTopCtx(function.WithLegacyJapaneseMonthAbbrev(previous))
+		defer proc.ReplaceTopCtx(previous)
 	}
 	if mode&tableDumpBindingPreJSON != 0 {
 		// Constant folding executes with proc.Ctx. This process is private to
@@ -2016,6 +2025,50 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 				if err != nil {
 					stmt.Free()
 					return false, err
+				}
+			}
+			// The old ja_JP %b spelling is a DUMP/LOAD witness only. Search it
+			// after current bindings fail so ordinary metadata pays no extra cost.
+			if !matched && item.kind == "default" && visit.hasDateFormat {
+				for increment := int64(0); increment <= maxIncrement && !matched; increment++ {
+					for _, mode := range modes {
+						dependency = tableDumpDefaultSession{}
+						legacyMode := mode | tableDumpBindingLegacyJapaneseMonthAbbrev
+						rebind := func(tz *time.Location) (*planpb.Expr, error) {
+							return bind(increment, legacyMode, tz, "ja_JP")
+						}
+						candidate, err := rebind(zone)
+						if fatal != nil {
+							stmt.Free()
+							return false, fatal
+						}
+						matched = err == nil && sameTableDumpBoundExpression(want, candidate)
+						if matched {
+							break
+						}
+						_, stored := tableDumpTimestampLiteral(want)
+						if dependency.timeZone || stored {
+							if stored {
+								matched = matchTableDumpTimestampDefault(want, nil, zone, rebind)
+							}
+							if !matched {
+								for tz := range timeZones {
+									candidate, err = rebind(tz)
+									if fatal != nil || err == nil && sameTableDumpBoundExpression(want, candidate) {
+										matched = fatal == nil
+										break
+									}
+								}
+							}
+							if fatal != nil {
+								stmt.Free()
+								return false, fatal
+							}
+						}
+					}
+				}
+				if matched {
+					sensitive = true
 				}
 			}
 			stmt.Free()
