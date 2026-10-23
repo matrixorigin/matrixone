@@ -53,21 +53,21 @@ type tableDumpBindingBudget struct {
 }
 
 type tableDumpExpressionVisitor struct {
-	nodes                 int
-	hasColumn             bool
-	hasDivision           bool
-	hasIntegerDivision    bool
-	hasSpecial            bool
-	hasPower              bool
-	hasBitCount           bool
-	hasRandomBytes        bool
-	hasTimestampAdd       bool
-	hasNoArgClock         bool
-	hasUnixTimestamp      bool
-	hasJSON               bool
-	hasIncompleteTemporal bool
-	hasTimeString         bool
-	hasDateFormat         bool
+	nodes                     int
+	hasColumn                 bool
+	hasDivision               bool
+	hasIntegerDivision        bool
+	hasSpecial                bool
+	hasPower                  bool
+	hasBitCount               bool
+	hasRandomBytes            bool
+	hasTimestampAdd           bool
+	hasNoArgClock             bool
+	hasUnixTimestamp          bool
+	mayUseJapaneseMonthAbbrev bool
+	hasJSON                   bool
+	hasIncompleteTemporal     bool
+	hasTimeString             bool
 }
 
 func (v *tableDumpExpressionVisitor) Enter(e tree.Expr) (tree.Expr, bool) {
@@ -101,7 +101,20 @@ func (v *tableDumpExpressionVisitor) Enter(e tree.Expr) (tree.Expr, bool) {
 			v.hasJSON = true
 		case "date_format", "datediff", "to_days", "to_seconds", "dayofweek", "week":
 			v.hasIncompleteTemporal = true
-			v.hasDateFormat = v.hasDateFormat || numericAstFunctionName(fn) == "date_format"
+			if numericAstFunctionName(fn) == "date_format" {
+				mayUseAbbrev := true
+				if len(fn.Exprs) >= 2 {
+					switch format := unwrapParenExpr(fn.Exprs[1]).(type) {
+					case *tree.StrVal:
+						mayUseAbbrev = strings.Contains(format.String(), "%b")
+					case *tree.NumVal:
+						if format.ValType == tree.P_char {
+							mayUseAbbrev = strings.Contains(format.String(), "%b")
+						}
+					}
+				}
+				v.mayUseJapaneseMonthAbbrev = v.mayUseJapaneseMonthAbbrev || mayUseAbbrev
+			}
 		}
 	}
 	return e, false
@@ -536,7 +549,7 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 		bindCtx = context.WithValue(bindCtx, tableDumpLegacyClockKey{}, true)
 		mode &^= tableDumpBindingLegacyClock
 	}
-	baseMode := mode &^ (tableDumpBindingLegacyJapaneseMonthAbbrev | tableDumpBindingPreTemporalNullability | tableDumpBindingPreJSON | tableDumpBindingPreUnixTimestampDatetime | tableDumpBindingPreIntegerDecimal | tableDumpBindingPreDecimalPrecision | tableDumpBindingPreIncompleteTemporal | tableDumpBindingDDLColumnScope | tableDumpBindingLegacyFloat | tableDumpBindingLegacyFloatFormatting | tableDumpBindingFrozenFloatDefaults | tableDumpBindingPreJSONFolding | tableDumpBindingPreTimeNullability | tableDumpBindingPrePowerNullResults | tableDumpBindingPreEnumSetLabelDisplay | tableDumpBindingReleasedBitCount)
+	baseMode := mode &^ (tableDumpBindingPreTemporalNullability | tableDumpBindingPreJSON | tableDumpBindingPreUnixTimestampDatetime | tableDumpBindingPreIntegerDecimal | tableDumpBindingPreDecimalPrecision | tableDumpBindingPreIncompleteTemporal | tableDumpBindingDDLColumnScope | tableDumpBindingLegacyFloat | tableDumpBindingLegacyFloatFormatting | tableDumpBindingFrozenFloatDefaults | tableDumpBindingPreJSONFolding | tableDumpBindingPreTimeNullability | tableDumpBindingLegacyJapaneseMonthAbbrev | tableDumpBindingPrePowerNullResults | tableDumpBindingPreEnumSetLabelDisplay | tableDumpBindingReleasedBitCount)
 	if mode&tableDumpBindingPreEnumSetLabelDisplay != 0 {
 		bindCtx = withTableDumpEnumSetOrdinalBinding(bindCtx)
 	}
@@ -1223,11 +1236,17 @@ func matchTableDumpSessions(want *planpb.Expr, zone *time.Location, locale strin
 	timeZones func(func(*time.Location) bool), sessions []tableDumpSessionCandidate,
 	bind func(tableDumpSessionCandidate, *time.Location, string) (*planpb.Expr, error),
 	match func(tableDumpSessionCandidate, *planpb.Expr) bool) (bool, error) {
-	localesFor := func(needsLocale bool) []string {
+	localesFor := func(search tableDumpSessionCandidate) []string {
+		if search.mode&tableDumpBindingLegacyJapaneseMonthAbbrev != 0 {
+			return []string{"ja_JP"}
+		}
 		locales := []string{locale}
-		if needsLocale {
+		if search.dependency.locale {
+			if locale != "ja_JP" {
+				locales = append(locales, "ja_JP")
+			}
 			for _, other := range function.TemporalLocaleNames() {
-				if other != locale {
+				if other != locale && other != "ja_JP" {
 					locales = append(locales, other)
 				}
 			}
@@ -1235,7 +1254,7 @@ func matchTableDumpSessions(want *planpb.Expr, zone *time.Location, locale strin
 		return locales
 	}
 	for _, search := range sessions {
-		for _, other := range localesFor(search.dependency.locale)[1:] {
+		for _, other := range localesFor(search)[1:] {
 			rebound, err := bind(search, zone, other)
 			if err != nil {
 				return false, err
@@ -1245,11 +1264,12 @@ func matchTableDumpSessions(want *planpb.Expr, zone *time.Location, locale strin
 			}
 		}
 	}
+
 	for _, search := range sessions {
 		if !search.dependency.timeZone && !search.folded && !search.stored {
 			continue
 		}
-		for _, lc := range localesFor(search.dependency.locale) {
+		for _, lc := range localesFor(search) {
 			if search.folded || search.stored {
 				var fatal error
 				matched := matchTableDumpTimestampDefault(want, nil, zone, func(tz *time.Location) (*planpb.Expr, error) {
@@ -1998,20 +2018,34 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 					}
 				}
 			}
-			// Try every precision and binding era with the historical Japanese
-			// spelling before any timezone enumeration can consume the budget.
-			if !matched && item.kind == "default" && visit.hasDateFormat {
+			if !matched && item.kind == "default" && visit.mayUseJapaneseMonthAbbrev {
 				for increment := int64(0); increment <= maxIncrement && !matched; increment++ {
 					for _, mode := range modes {
-						dependency = tableDumpDefaultSession{}
-						candidate, err := bind(increment, mode|tableDumpBindingLegacyJapaneseMonthAbbrev, zone, "ja_JP")
+						legacyMode := mode | tableDumpBindingLegacyJapaneseMonthAbbrev
+						dependency = tableDumpDefaultSession{captureUnfolded: true}
+						candidate, bindErr := bind(increment, legacyMode, zone, "ja_JP")
 						if fatal != nil {
 							stmt.Free()
 							return false, fatal
 						}
-						if err == nil && sameTableDumpBoundExpression(want, candidate) {
-							matched, sensitive = true, true
-							break
+						if bindErr == nil {
+							var matchErr error
+							matched, matchErr = matchCandidate(legacyMode, candidate)
+							if matchErr != nil {
+								stmt.Free()
+								return false, matchErr
+							}
+							if matched {
+								sensitive = true
+								break
+							}
+						}
+						_, folded := tableDumpTimestampLiteral(candidate)
+						_, stored := tableDumpTimestampLiteral(want)
+						typeCanMatch := bindErr != nil || candidate == nil || want == nil || sameTableDumpBoundType(candidate.Typ, want.Typ)
+						if typeCanMatch && (dependency.timeZone || folded || stored) {
+							sessions = append(sessions, tableDumpSessionCandidate{increment, legacyMode,
+								tableDumpDefaultSession{timeZone: dependency.timeZone, locale: dependency.locale}, folded, stored})
 						}
 					}
 				}
@@ -2028,6 +2062,9 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 				matchSession := func(search tableDumpSessionCandidate, rebound *planpb.Expr) bool {
 					var result bool
 					result, fatal = matchCandidate(search.mode, rebound)
+					if result && search.mode&tableDumpBindingLegacyJapaneseMonthAbbrev != 0 {
+						sensitive = true
+					}
 					return result
 				}
 				matched, err = matchLegacyFloatSessionProbes(ctx, zone, locale, timeZones, probes, budget, candidateVisitLimit, bindSession,
@@ -2043,50 +2080,6 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 				if err != nil {
 					stmt.Free()
 					return false, err
-				}
-			}
-			// The old ja_JP %b spelling is a DUMP/LOAD witness only. Search it
-			// after current bindings fail so ordinary metadata pays no extra cost.
-			if !matched && item.kind == "default" && visit.hasDateFormat {
-				for increment := int64(0); increment <= maxIncrement && !matched; increment++ {
-					for _, mode := range modes {
-						dependency = tableDumpDefaultSession{}
-						legacyMode := mode | tableDumpBindingLegacyJapaneseMonthAbbrev
-						rebind := func(tz *time.Location) (*planpb.Expr, error) {
-							return bind(increment, legacyMode, tz, "ja_JP")
-						}
-						candidate, err := rebind(zone)
-						if fatal != nil {
-							stmt.Free()
-							return false, fatal
-						}
-						matched = err == nil && sameTableDumpBoundExpression(want, candidate)
-						if matched {
-							break
-						}
-						_, stored := tableDumpTimestampLiteral(want)
-						if dependency.timeZone || stored {
-							if stored {
-								matched = matchTableDumpTimestampDefault(want, nil, zone, rebind)
-							}
-							if !matched {
-								for tz := range timeZones {
-									candidate, err = rebind(tz)
-									if fatal != nil || err == nil && sameTableDumpBoundExpression(want, candidate) {
-										matched = fatal == nil
-										break
-									}
-								}
-							}
-							if fatal != nil {
-								stmt.Free()
-								return false, fatal
-							}
-						}
-					}
-				}
-				if matched {
-					sensitive = true
 				}
 			}
 			stmt.Free()
