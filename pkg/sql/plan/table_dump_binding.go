@@ -20,6 +20,7 @@ import (
 	"iter"
 	"math"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -1253,6 +1254,19 @@ func matchTableDumpSessions(want *planpb.Expr, zone *time.Location, locale strin
 		}
 		return locales
 	}
+	legacy := false
+	for _, search := range sessions {
+		legacy = legacy || search.mode&tableDumpBindingLegacyJapaneseMonthAbbrev != 0
+	}
+	if legacy {
+		sort.SliceStable(sessions, func(i, j int) bool {
+			if sessions[i].increment != sessions[j].increment {
+				return sessions[i].increment < sessions[j].increment
+			}
+			return sessions[i].mode&tableDumpBindingLegacyJapaneseMonthAbbrev != 0 &&
+				sessions[j].mode&tableDumpBindingLegacyJapaneseMonthAbbrev == 0
+		})
+	}
 	for _, search := range sessions {
 		for _, other := range localesFor(search)[1:] {
 			rebound, err := bind(search, zone, other)
@@ -1264,7 +1278,25 @@ func matchTableDumpSessions(want *planpb.Expr, zone *time.Location, locale strin
 			}
 		}
 	}
-
+	if legacy {
+		for _, search := range sessions {
+			if !search.dependency.timeZone && !search.folded && !search.stored {
+				continue
+			}
+			for _, lc := range localesFor(search) {
+				for hour := -13; hour <= 14; hour++ {
+					tz := time.FixedZone("table dump common offset", hour*3600)
+					rebound, err := bind(search, tz, lc)
+					if err != nil {
+						return false, err
+					}
+					if match(search, rebound) {
+						return true, nil
+					}
+				}
+			}
+		}
+	}
 	for _, search := range sessions {
 		if !search.dependency.timeZone && !search.folded && !search.stored {
 			continue
