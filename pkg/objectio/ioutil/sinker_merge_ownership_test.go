@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"testing"
 	"time"
@@ -43,7 +44,7 @@ type panicFetchBuffer struct {
 	freshAt        int
 }
 
-func (b *panicFetchBuffer) FetchWithSchema(attrs []string, typs []types.Type) *batch.Batch {
+func (b *panicFetchBuffer) FetchWithTypes(typs []types.Type, mp *mpool.MPool) *batch.Batch {
 	b.calls++
 	if b.beforeFetch != nil {
 		b.beforeFetch(b.calls)
@@ -55,9 +56,9 @@ func (b *panicFetchBuffer) FetchWithSchema(attrs []string, typs []types.Type) *b
 		panic(b.panicValue)
 	}
 	if b.calls == b.freshAt {
-		return batch.NewWithSchema(true, attrs, typs)
+		return batch.NewWithTypes(typs, mp)
 	}
-	return b.BatchFreeList.FetchWithSchema(attrs, typs)
+	return b.BatchFreeList.FetchWithTypes(typs, mp)
 }
 
 func TestMergeSpillReplacementFetchError(t *testing.T) {
@@ -71,7 +72,7 @@ func TestMergeSpillReplacementFetchError(t *testing.T) {
 			require.NoError(t, err)
 			attrs := []string{"a", "b", "c"}
 			typs := []types.Type{types.T_int32.ToType(), types.T_int32.ToType(), types.T_int32.ToType()}
-			buf := &panicFetchBuffer{BatchFreeList: containers.NewBatchFreeList(attrs, typs, true)}
+			buf := &panicFetchBuffer{BatchFreeList: containers.NewBatchFreeList(typs, true)}
 			opts := []SinkerOption{WithBuffer(buf, true), WithOffHeap(), WithMemorySizeThreshold(1 << 30)}
 			if mode == "accumulate" {
 				opts = append(opts, WithDedupAll())
@@ -136,7 +137,7 @@ func TestMergeSpillResetKeepsNewData(t *testing.T) {
 			require.NoError(t, err)
 			attrs := []string{"key"}
 			typs := []types.Type{types.T_int64.ToType()}
-			buf := &panicFetchBuffer{BatchFreeList: containers.NewBatchFreeList(attrs, typs, true)}
+			buf := &panicFetchBuffer{BatchFreeList: containers.NewBatchFreeList(typs, true)}
 			file := &keyRecordingSinker{}
 			opts := []SinkerOption{WithBuffer(buf, true), WithMemorySizeThreshold(1 << 30)}
 			if mode == "accumulate" {
@@ -146,7 +147,7 @@ func TestMergeSpillResetKeepsNewData(t *testing.T) {
 			}
 			sinker := NewSinker(0, attrs, typs, func(*mpool.MPool, fileservice.FileService) FileSinker { return file }, proc.Mp(), fs, opts...)
 			defer sinker.Close()
-			input := batch.NewWithSchema(false, attrs, typs)
+			input := batch.NewWithTypes(typs, proc.Mp())
 			defer input.Clean(proc.Mp())
 			for _, key := range []int64{8, 7} {
 				require.NoError(t, vector.AppendFixed(input.Vecs[0], key, false, proc.Mp()))
@@ -184,7 +185,7 @@ func TestMergeSpillFullBlockFetchPanicByRange(t *testing.T) {
 				require.NoError(t, err)
 				attrs := []string{"key"}
 				typs := []types.Type{types.T_int64.ToType()}
-				buf := &panicFetchBuffer{BatchFreeList: containers.NewBatchFreeList(attrs, typs, true)}
+				buf := &panicFetchBuffer{BatchFreeList: containers.NewBatchFreeList(typs, true)}
 				opts := []SinkerOption{WithBuffer(buf, true), WithMemorySizeThreshold(1 << 30)}
 				if mode == "accumulate" {
 					opts = append(opts, WithDedupAll())
@@ -193,7 +194,7 @@ func TestMergeSpillFullBlockFetchPanicByRange(t *testing.T) {
 				}
 				sinker := NewSinker(0, attrs, typs, mockFactory(nil, nil), proc.Mp(), fs, opts...)
 				defer sinker.Close()
-				input := batch.NewWithSchema(false, attrs, typs)
+				input := batch.NewWithTypes(typs, proc.Mp())
 				defer input.Clean(proc.Mp())
 				for part := range 2 {
 					for i := range int(objectio.BlockMaxRows) {
@@ -230,6 +231,82 @@ func TestMergeSpillFullBlockFetchPanicByRange(t *testing.T) {
 	}
 }
 
+type tailFailureSinker struct {
+	mockFileSinker
+	want        error
+	panicOnTail bool
+	rows        []int
+	keys        []int64
+}
+
+func (s *tailFailureSinker) Sink(_ context.Context, bat *batch.Batch) error {
+	s.rows = append(s.rows, bat.RowCount())
+	s.keys = append(s.keys, vector.MustFixedColNoTypeCheck[int64](bat.Vecs[0])...)
+	if len(s.rows) == 2 {
+		if s.panicOnTail {
+			panic(s.want)
+		}
+		return s.want
+	}
+	return nil
+}
+
+func TestStreamingTailSinkFailureByRange(t *testing.T) {
+	for _, disjoint := range []bool{false, true} {
+		for _, panicOnTail := range []bool{false, true} {
+			t.Run(fmt.Sprintf("disjoint=%t/panic=%t", disjoint, panicOnTail), func(t *testing.T) {
+				proc := testutil.NewProc(t)
+				fs, err := fileservice.NewMemoryFS("shared", fileservice.DisabledCacheConfig, nil)
+				require.NoError(t, err)
+				attrs := []string{"key"}
+				typs := []types.Type{types.T_int64.ToType()}
+				want := errors.New("tail sink failure")
+				file := &tailFailureSinker{want: want, panicOnTail: panicOnTail}
+				sinker := NewSinker(0, attrs, typs, func(*mpool.MPool, fileservice.FileService) FileSinker { return file }, proc.Mp(), fs, WithMemorySizeThreshold(1<<30))
+				t.Cleanup(func() { _ = sinker.Close() })
+				input := batch.NewWithTypes(typs, proc.Mp())
+				defer input.Clean(proc.Mp())
+				var expected []int64
+				for part, count := range []int{int(objectio.BlockMaxRows), 100} {
+					for i := range count {
+						key := int64(i*2 + part)
+						if disjoint {
+							key = int64(part*int(objectio.BlockMaxRows) + i)
+						}
+						require.NoError(t, vector.AppendFixed(input.Vecs[0], key, false, proc.Mp()))
+						expected = append(expected, key)
+					}
+				}
+				input.SetRowCount(len(expected))
+				bytes, objects := proc.Mp().OnHeapOutstanding()
+				offHeap := proc.Mp().CurrNB()
+				require.NoError(t, sinker.Write(context.Background(), input))
+				require.Len(t, sinker.staged.inMemory, 2)
+				first := vector.MustFixedColNoTypeCheck[int64](sinker.staged.inMemory[0].Vecs[0])
+				second := vector.MustFixedColNoTypeCheck[int64](sinker.staged.inMemory[1].Vecs[0])
+				if disjoint {
+					require.Less(t, first[len(first)-1], second[0])
+				} else {
+					require.Less(t, second[0], first[len(first)-1])
+				}
+				if panicOnTail {
+					require.PanicsWithValue(t, want, func() { _ = sinker.trySpill(context.Background()) })
+				} else {
+					require.ErrorIs(t, sinker.trySpill(context.Background()), want)
+				}
+				require.Equal(t, []int{int(objectio.BlockMaxRows), 100}, file.rows)
+				sort.Slice(expected, func(i, j int) bool { return expected[i] < expected[j] })
+				require.Equal(t, expected, file.keys)
+				require.NoError(t, sinker.Close())
+				gotBytes, gotObjects := proc.Mp().OnHeapOutstanding()
+				require.Equal(t, bytes, gotBytes)
+				require.Equal(t, objects, gotObjects)
+				require.Equal(t, offHeap, proc.Mp().CurrNB())
+			})
+		}
+	}
+}
+
 func (s *blockingOwnershipSinker) Sink(_ context.Context, bat *batch.Batch) error {
 	close(s.started)
 	<-s.release
@@ -242,7 +319,7 @@ func TestPipelineProducerPanicAfterWorkerTakesBatch(t *testing.T) {
 	fs, err := fileservice.NewMemoryFS("shared", fileservice.DisabledCacheConfig, nil)
 	require.NoError(t, err)
 	attrs, typs, _ := mockSchema(3, 2)
-	buf := &panicFetchBuffer{BatchFreeList: containers.NewBatchFreeList(attrs, typs, true)}
+	buf := &panicFetchBuffer{BatchFreeList: containers.NewBatchFreeList(typs, true)}
 	worker := &blockingOwnershipSinker{started: make(chan struct{}), release: make(chan struct{}), rows: make(chan int, 1)}
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { close(worker.release) }) }
@@ -343,7 +420,7 @@ func TestMergeSpillReplacementFetchPanic(t *testing.T) {
 			fs, err := fileservice.NewMemoryFS("shared", fileservice.DisabledCacheConfig, nil)
 			require.NoError(t, err)
 			attrs, typs, _ := mockSchema(3, 2)
-			buf := &panicFetchBuffer{BatchFreeList: containers.NewBatchFreeList(attrs, typs, true)}
+			buf := &panicFetchBuffer{BatchFreeList: containers.NewBatchFreeList(typs, true)}
 			opts := []SinkerOption{WithBuffer(buf, true), WithMemorySizeThreshold(1 << 30)}
 			if mode == "accumulate" {
 				opts = append(opts, WithDedupAll())
@@ -367,7 +444,7 @@ func TestMergeSpillReplacementFetchPanic(t *testing.T) {
 			batches := make([]*batch.Batch, 0, count)
 			seen := make(map[*batch.Batch]bool)
 			for i := 0; i < count; i++ {
-				b := buf.FetchWithSchema(attrs, typs)
+				b := buf.FetchWithTypes(typs, proc.Mp())
 				batches = append(batches, b)
 				require.False(t, seen[b], "batch returned more than once")
 				seen[b] = true
@@ -398,7 +475,7 @@ func TestMergeSpillReplacementOwnedOnPanic(t *testing.T) {
 			fs, err := fileservice.NewMemoryFS("shared", fileservice.DisabledCacheConfig, nil)
 			require.NoError(t, err)
 			attrs, typs, _ := mockSchema(3, 2)
-			buf := &panicFetchBuffer{BatchFreeList: containers.NewBatchFreeList(attrs, typs, true)}
+			buf := &panicFetchBuffer{BatchFreeList: containers.NewBatchFreeList(typs, true)}
 			opts := []SinkerOption{WithBuffer(buf, true), WithMemorySizeThreshold(1 << 30)}
 			if mode == "accumulate" {
 				opts = append(opts, WithDedupAll())
