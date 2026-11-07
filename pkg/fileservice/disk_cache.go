@@ -19,7 +19,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"hash/maphash"
 	"io"
 	"io/fs"
 	"os"
@@ -32,14 +31,19 @@ import (
 
 	"go.uber.org/zap"
 
-	"github.com/matrixorigin/matrixone/pkg/fileservice/fifocache"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
+	"github.com/matrixorigin/matrixone/pkg/fileservice/lrucache"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 )
 
 type DiskCache struct {
+	downloads            diskCacheDownloads
+	downloadMaxExtraWait time.Duration
+	downloadContext      context.Context
+	cancelDownloads      context.CancelFunc
+
 	path               string
 	cacheDataAllocator CacheDataAllocator
 	memoryCache        fscache.DataCache
@@ -52,7 +56,7 @@ type DiskCache struct {
 		nextReadGeneration uint64
 	}
 
-	cache        *fifocache.Cache[string, struct{}]
+	cache        *lrucache.Cache[string, struct{}]
 	capacityFunc fscache.CapacityFunc
 	directoryMu  sync.RWMutex
 
@@ -70,6 +74,7 @@ type DiskCache struct {
 	// beforeFilePublication is a test-only phase barrier. Production instances
 	// leave it nil, so the publication hot path pays only one predictable branch.
 	beforeFilePublication func()
+	beforeEvictionStart   func(path string)
 }
 
 // Keep this type non-zero-sized: pointers to distinct zero-sized allocations
@@ -108,6 +113,20 @@ func NewDiskCache(
 	cacheDataAllocator CacheDataAllocator,
 	name string,
 ) (ret *DiskCache, err error) {
+	return newDiskCacheWithDownloadWait(ctx, path, capacity, perfCounterSets, asyncLoad,
+		cacheDataAllocator, name, DefaultDiskDownloadMaxExtraWait)
+}
+
+func newDiskCacheWithDownloadWait(
+	ctx context.Context,
+	path string,
+	capacity fscache.CapacityFunc,
+	perfCounterSets []*perfcounter.CounterSet,
+	asyncLoad bool,
+	cacheDataAllocator CacheDataAllocator,
+	name string,
+	maxExtraWait time.Duration,
+) (ret *DiskCache, err error) {
 	err = os.MkdirAll(path, 0755)
 	if err != nil {
 		return nil, err
@@ -116,8 +135,6 @@ func NewDiskCache(
 	if cacheDataAllocator == nil {
 		cacheDataAllocator = DefaultCacheDataAllocator()
 	}
-
-	seed := maphash.MakeSeed()
 
 	inuseBytes, capacityBytes := metric.GetFsCacheBytesGauge(name, "disk")
 	capacityBytes.Set(float64(capacity()))
@@ -131,22 +148,19 @@ func NewDiskCache(
 		return capacity()
 	}
 
-	var cache *fifocache.Cache[string, struct{}]
+	var cache *lrucache.Cache[string, struct{}]
 	ret = &DiskCache{
 		path:               path,
 		cacheDataAllocator: cacheDataAllocator,
 		perfCounterSets:    perfCounterSets,
 		fileSync:           func(file *os.File) error { return file.Sync() },
 
-		capacityFunc: capacityFunc,
+		capacityFunc:         capacityFunc,
+		downloadMaxExtraWait: maxExtraWait,
 	}
-	cache = fifocache.NewWithPrepareEvict(
+	cache = lrucache.NewWithPrepareEvict(
 
 		capacityFunc,
-
-		func(key string) uint64 {
-			return maphash.String(seed, key)
-		},
 
 		func(_ context.Context, _ string, _ struct{}, size int64, _ uint64) { // postSet
 			inuseBytes.Add(float64(size))
@@ -155,6 +169,9 @@ func NewDiskCache(
 
 		nil,
 		func(path string, _ struct{}, _ int64, _ uint64) func() {
+			if ret.beforeEvictionStart != nil {
+				ret.beforeEvictionStart(path)
+			}
 			doneUpdate, ok := ret.startEviction(path)
 			if !ok {
 				return nil
@@ -180,6 +197,7 @@ func NewDiskCache(
 		},
 	)
 	ret.cache = cache
+	ret.downloadContext, ret.cancelDownloads = context.WithCancel(context.Background())
 	ret.updatingPaths.Cond = sync.NewCond(new(sync.Mutex))
 	ret.updatingPaths.m = make(map[string]*diskCachePathUpdate)
 	ret.updatingPaths.readGenerations = make(map[string]diskCachePathReadGeneration)
@@ -237,7 +255,7 @@ func (d *DiskCache) loadCache(ctx context.Context) {
 						continue // ignore
 					}
 
-					d.cache.Set(ctx, work.Path, struct{}{}, int64(fileSize(info)))
+					d.cache.SetOldest(ctx, work.Path, struct{}{}, int64(fileSize(info)))
 				}
 			}
 		}()
@@ -468,6 +486,26 @@ func (d *DiskCache) read(
 		if !openedOK {
 			// try full file
 			diskPath = fullPath
+			if !fullFileOnly {
+				downloading, filled, err := d.readFromDownload(ctx, diskPath, entry, beforeFullFileRead)
+				if err != nil {
+					return err, nil
+				}
+				if entry.done && !filled {
+					numRead--
+					return nil, nil
+				}
+				if filled {
+					entry.fromCache = d
+					openedFullFile = true
+					numHit++
+					return nil, nil
+				}
+				if downloading {
+					vector.downloadDeclined = true
+					return nil, nil
+				}
+			}
 			f, _, err := openPath(diskPath, shortIOWaitDuration, entry)
 			if err != nil {
 				return nil, err
@@ -660,7 +698,7 @@ func (d *DiskCache) writeEntry(
 ) (bool, error) {
 	written, writeErr := d.writeFileWithFinalizeMode(ctx, diskPath, func(context.Context) (io.ReadCloser, error) {
 		return io.NopCloser(bytes.NewReader(entry.Data)), nil
-	}, false, claimPublication)
+	}, false, claimPublication, false)
 	if writeErr != nil {
 		return false, d.observeWriteResult(diskPath, writeErr)
 	}
@@ -678,7 +716,7 @@ func (d *DiskCache) writeFile(
 	diskPath string,
 	openReader func(context.Context) (io.ReadCloser, error),
 ) (written bool, err error) {
-	return d.writeFileWithFinalizeMode(ctx, diskPath, openReader, false, nil)
+	return d.writeFileWithFinalizeMode(ctx, diskPath, openReader, false, nil, false)
 }
 
 func (d *DiskCache) removeEmptyDirectory(path string) {
@@ -709,6 +747,7 @@ func (d *DiskCache) writeFileWithFinalizeMode(
 	openReader func(context.Context) (io.ReadCloser, error),
 	asyncFinalize bool,
 	claimPublication func() bool,
+	trackDownload bool,
 ) (written bool, err error) {
 	asyncSlotOwned := false
 	if asyncFinalize {
@@ -785,16 +824,29 @@ func (d *DiskCache) writeFileWithFinalizeMode(
 		}
 	}()
 
+	var download *objectDownload
+	var dst io.Writer = f
+	if trackDownload {
+		download = d.startDownload(diskPath, f.Name())
+		dst = downloadProgressWriter{w: f, download: download}
+		finishUpdate := doneUpdate
+		doneUpdate = func() error {
+			// Keep readers able to discover the temporary file until the
+			// normal publication/cleanup has finished.
+			defer d.finishDownload(diskPath, download)
+			return finishUpdate()
+		}
+	}
+
 	from, err := openReader(ctx)
 	if err != nil {
 		return false, d.sourceError(ctx, diskPath, err)
 	}
 	defer from.Close()
 
-	var dst io.Writer = f
 	var stage *diskCacheStagingWriter
 	if asyncFinalize {
-		stage = &diskCacheStagingWriter{cache: d, path: diskPath, file: f, ctx: ctx}
+		stage = &diskCacheStagingWriter{cache: d, path: diskPath, file: f, ctx: ctx, writer: dst, download: download}
 		dst = stage
 	} else {
 		// Async full files make room as their temporary file grows.
@@ -827,6 +879,10 @@ func (d *DiskCache) writeFileWithFinalizeMode(
 	}
 	if err != nil {
 		return false, err
+	}
+
+	if download != nil {
+		download.end(stage == nil || !stage.skipped)
 	}
 
 	if asyncFinalize {
@@ -1246,7 +1302,7 @@ func (d *DiskCache) setFile(
 		return err
 	}
 	diskPath := d.pathForFile(path.File)
-	written, writeErr := d.writeFileWithFinalizeMode(ctx, diskPath, openReader, asyncFinalize, nil)
+	written, writeErr := d.writeFileWithFinalizeMode(ctx, diskPath, openReader, asyncFinalize, nil, true)
 	if writeErr != nil {
 		return d.observeWriteResult(diskPath, writeErr)
 	}
@@ -1344,6 +1400,7 @@ func fileSize(info fs.FileInfo) int64 {
 }
 
 func (d *DiskCache) Close(ctx context.Context) {
+	d.cancelDownloads()
 	// A canceled ctx means terminal draining is incomplete. Callers must not
 	// reuse the cache directory for a new DiskCache generation until a later
 	// Close returns with a live context.

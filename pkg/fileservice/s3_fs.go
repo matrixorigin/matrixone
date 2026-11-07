@@ -280,21 +280,21 @@ func resolveS3CopySource(fs FileService, filePath string) (*S3FS, string, error)
 
 func (s *S3FS) AllocateCacheData(ctx context.Context, size int) fscache.Data {
 	if s.memCache != nil {
-		s.memCache.cache.EnsureNBytes(withoutEventLogger(ctx), size)
+		return s.memCache.AllocateCacheData(ctx, size)
 	}
 	return DefaultCacheDataAllocator().AllocateCacheData(ctx, size)
 }
 
 func (s *S3FS) AllocateCacheDataWithHint(ctx context.Context, size int, hints malloc.Hints) fscache.Data {
 	if s.memCache != nil {
-		s.memCache.cache.EnsureNBytes(withoutEventLogger(ctx), size)
+		return s.memCache.AllocateCacheDataWithHint(ctx, size, hints)
 	}
 	return DefaultCacheDataAllocator().AllocateCacheDataWithHint(ctx, size, hints)
 }
 
 func (s *S3FS) CopyToCacheData(ctx context.Context, data []byte) fscache.Data {
 	if s.memCache != nil {
-		s.memCache.cache.EnsureNBytes(withoutEventLogger(ctx), len(data))
+		return s.memCache.CopyToCacheData(ctx, data)
 	}
 	return DefaultCacheDataAllocator().CopyToCacheData(ctx, data)
 }
@@ -333,7 +333,7 @@ func (s *S3FS) initCaches(ctx context.Context, config CacheConfig) error {
 		*config.DiskCapacity > DisableCacheCapacity &&
 		config.DiskPath != nil {
 		var err error
-		s.diskCache, err = NewDiskCache(
+		s.diskCache, err = newDiskCacheWithDownloadWait(
 			ctx,
 			*config.DiskPath,
 			fscache.ConstCapacity(int64(*config.DiskCapacity)),
@@ -341,12 +341,13 @@ func (s *S3FS) initCaches(ctx context.Context, config CacheConfig) error {
 			true,
 			nil,
 			s.name,
+			config.diskDownloadMaxExtraWait(),
 		)
 		if err != nil {
 			return err
 		}
 		if s.memCache != nil {
-			s.diskCache.memoryCache = s.memCache.cache
+			s.diskCache.cacheDataAllocator = s.memCache
 		}
 		logutil.Info("fileservice: disk cache initialized",
 			zap.Any("fs-name", s.name),
@@ -751,6 +752,7 @@ func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
 	readMode := s3ReadDefault
 	forcePerEntryRangeRead := false
 	var openedFullFile bool
+	vector.downloadDeclined = false
 read_memory_cache:
 	if s.memCache != nil {
 
@@ -813,7 +815,7 @@ read_disk_cache:
 			// Give the selected range one chance to join before opening the
 			// file. Later disk passes keep their existing fallback behavior.
 			beforeFullFileRead = func(ctx context.Context, entry *IOEntry, diskPath string) error {
-				if entry != &vector.Entries[decodeScope.index] || !s.diskCache.cache.Contains(diskPath) {
+				if entry != &vector.Entries[decodeScope.index] || !s.diskCache.cache.Contains(diskPath) && s.diskCache.download(diskPath) == nil {
 					return nil
 				}
 				ticket, attempted, err := decodeScope.acquireDiskFill(s.memCache)
@@ -890,6 +892,13 @@ read_disk_cache:
 		}
 	}
 
+	if vector.downloadDeclined && readMode == s3ReadDefault {
+		if _, _, expensive := vector.expensiveMinimalRangeRead(); expensive {
+			forcePerEntryRangeRead = true
+		} else {
+			readMode = s3ReadMinimal
+		}
+	}
 	if forcePerEntryRangeRead || readMode == s3ReadMinimal {
 		goto read_s3
 	}
@@ -1199,6 +1208,9 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, mode s3ReadMode) (err
 			closeFunc: func() error {
 				LogEvent(ctx, str_reader_close)
 				metric.S3ReadIOBytesHistogram.Observe(float64(bytesCounter.Load()))
+				if max != nil {
+					rangeReadCosts.observe(bytesCounter.Load(), time.Since(t0))
+				}
 				return r.Close()
 			},
 		}, nil
@@ -1557,39 +1569,104 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 	file string,
 	getReader func(context.Context, *int64, *int64) (io.ReadCloser, error),
 ) (done bool, err error) {
-	var stream *fullObjectDiskCacheReader
+	read := newFullObjectDiskCacheReader(vector)
 
 	t0 := time.Now()
 	LogEvent(ctx, str_disk_cache_setfile_begin)
-	err = s.diskCache.setFile(ctx, vector.FilePath, func(context.Context) (io.ReadCloser, error) {
-		reader, err := getReader(ctx, ptrTo[int64](0), nil)
-		if err != nil {
-			return nil, err
+	defer LogEvent(ctx, str_disk_cache_setfile_end)
+	defer func() { metric.FSReadDurationSetCachedData.Observe(time.Since(t0).Seconds()) }()
+
+	// The download outlives ctx once the reader returned in async mode; until then ctx
+	// cancels it.
+	fillCtx, cancelFill := context.WithCancel(context.WithoutCancel(ctx))
+	stopCancelFill := context.AfterFunc(ctx, cancelFill)
+	stopCloseFill := context.AfterFunc(s.diskCache.downloadContext, cancelFill)
+	defer stopCancelFill()
+	diskPath := s.diskCache.pathForFile(file)
+	filePath := vector.FilePath
+	asyncUpdate := s.asyncUpdate
+	started := make(chan *objectDownload, 1)
+	setDone := make(chan error, 1)
+	go func() {
+		setDone <- s.diskCache.setFile(fillCtx, filePath, func(context.Context) (io.ReadCloser, error) {
+			// The reader holds the download's file before any byte is fetched, so the
+			// bytes stay readable whatever the download does next.
+			download := s.diskCache.download(diskPath)
+			if download != nil {
+				if _, ok := download.acquire(); !ok {
+					download = nil
+				}
+			}
+			started <- download
+			return getReader(fillCtx, ptrTo[int64](0), nil)
+		}, asyncUpdate)
+	}()
+	var setErr error
+	setFinished := false
+	waitSet := func() error {
+		if !setFinished {
+			setErr, setFinished = <-setDone, true
 		}
-		stream = newFullObjectDiskCacheReader(vector)
-		stream.reader = reader
-		return stream, nil
-	}, s.asyncUpdate)
-	LogEvent(ctx, str_disk_cache_setfile_end)
-	metric.FSReadDurationSetCachedData.Observe(time.Since(t0).Seconds())
-	if err != nil {
-		return true, err
-	}
-	if stream == nil {
-		// SetFile skipped the fill. The caller still needs the missing ranges.
-		return false, nil
-	}
-	if stream.err != nil {
-		return true, stream.err
-	}
-	if !stream.eof {
-		// SetFile did not consume the whole reader. Keep the original read path so
-		// the caller still gets data without trusting a partial streaming capture.
-		return false, nil
+		stopCloseFill()
+		cancelFill()
+		return setErr
 	}
 
-	return true, stream.fillVector(ctx, s, file)
+	var download *objectDownload
+	select {
+	case download = <-started:
+	case setErr = <-setDone:
+		setFinished = true
+		// A download that started and already ended still has the bytes it wrote.
+		select {
+		case download = <-started:
+		default:
+		}
+	}
+	if download == nil {
+		if err := waitSet(); err != nil {
+			return true, err
+		}
+		// SetFile may skip an existing file or a busy publication reservation.
+		// The caller must fall back without assuming a cache file is readable.
+		return false, nil
+	}
+	defer download.release()
+
+	captured := read.captureDownload(ctx, download)
+	if err := ctx.Err(); err != nil {
+		cancelFill()
+		_ = waitSet()
+		return true, err
+	}
+	if captured && asyncUpdate {
+		select {
+		case backgroundFills <- struct{}{}:
+			stopCancelFill()
+			go func() {
+				_ = waitSet()
+				<-backgroundFills
+			}()
+			return true, read.fillVector(ctx, s, file)
+		default:
+		}
+	}
+	if err := waitSet(); err != nil {
+		return true, err
+	}
+	if !captured {
+		if !read.captureDownload(ctx, download) && !download.isComplete() {
+			// SetFile did not consume the whole reader. Keep the original read path so
+			// the caller still gets data without trusting a partial download.
+			return false, nil
+		}
+	}
+	return true, read.fillVector(ctx, s, file)
 }
+
+// backgroundFills bounds the whole-object downloads that continue after their reader
+// returned.
+var backgroundFills = make(chan struct{}, 8)
 
 type fullObjectDiskCacheReader struct {
 	reader   io.ReadCloser
@@ -1605,6 +1682,7 @@ type fullObjectEntryCapture struct {
 	offset int64
 	size   int64
 	data   bytes.Buffer
+	read   bool
 }
 
 func newFullObjectDiskCacheReader(vector *IOVector) *fullObjectDiskCacheReader {
@@ -1659,6 +1737,48 @@ func (r *fullObjectDiskCacheReader) capture(chunk []byte) {
 		}
 		_, _ = capture.data.Write(chunk[start-chunkStart : end-chunkStart])
 	}
+}
+
+// captureDownload reads each capture's range from download once it is written, a capture to the
+// end of the object once the whole object is. It returns whether every capture holds its
+// range; a capture that cannot complete holds what the download wrote of it.
+func (r *fullObjectDiskCacheReader) captureDownload(ctx context.Context, download *objectDownload) bool {
+	all := true
+	for i := range r.captures {
+		c := &r.captures[i]
+		if c.read {
+			continue
+		}
+		end := int64(-1)
+		if c.size >= 0 {
+			end = c.offset + c.size
+		}
+		written, ok := download.waitFor(ctx, end, maxIOWaitDuration)
+		if ok || download.isComplete() {
+			want := written - c.offset
+			if c.size >= 0 {
+				want = min(want, c.size)
+			}
+			if want > 0 && !r.readRange(download, c, want) {
+				all = false
+				continue
+			}
+			c.read = ok
+		}
+		all = all && c.read
+	}
+	return all
+}
+
+func (r *fullObjectDiskCacheReader) readRange(download *objectDownload, c *fullObjectEntryCapture, n int64) bool {
+	f, ok := download.acquire()
+	if !ok {
+		return false
+	}
+	defer download.release()
+	c.data.Reset()
+	_, err := io.Copy(&c.data, io.NewSectionReader(f, c.offset, n))
+	return err == nil
 }
 
 func (r *fullObjectDiskCacheReader) fillVector(

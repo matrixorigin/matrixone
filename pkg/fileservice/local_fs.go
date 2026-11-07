@@ -241,21 +241,21 @@ func (l *LocalFS) contentSize(fileSize int64) int64 {
 
 func (l *LocalFS) AllocateCacheData(ctx context.Context, size int) fscache.Data {
 	if l.memCache != nil {
-		l.memCache.cache.EnsureNBytes(withoutEventLogger(ctx), size)
+		return l.memCache.AllocateCacheData(ctx, size)
 	}
 	return DefaultCacheDataAllocator().AllocateCacheData(ctx, size)
 }
 
 func (l *LocalFS) AllocateCacheDataWithHint(ctx context.Context, size int, hints malloc.Hints) fscache.Data {
 	if l.memCache != nil {
-		l.memCache.cache.EnsureNBytes(withoutEventLogger(ctx), size)
+		return l.memCache.AllocateCacheDataWithHint(ctx, size, hints)
 	}
 	return DefaultCacheDataAllocator().AllocateCacheDataWithHint(ctx, size, hints)
 }
 
 func (l *LocalFS) CopyToCacheData(ctx context.Context, data []byte) fscache.Data {
 	if l.memCache != nil {
-		l.memCache.cache.EnsureNBytes(withoutEventLogger(ctx), len(data))
+		return l.memCache.CopyToCacheData(ctx, data)
 	}
 	return DefaultCacheDataAllocator().CopyToCacheData(ctx, data)
 }
@@ -309,7 +309,7 @@ func (l *LocalFS) initCaches(ctx context.Context, config CacheConfig) error {
 			return err
 		}
 		if l.memCache != nil {
-			l.diskCache.memoryCache = l.memCache.cache
+			l.diskCache.cacheDataAllocator = l.memCache
 		}
 		logutil.Info("fileservice: disk cache initialized",
 			zap.Any("fs-name", l.name),

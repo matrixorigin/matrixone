@@ -762,12 +762,12 @@ func (c *observedAdmissionCache) Get(ctx context.Context, key fscache.CacheKey) 
 	return data, ok
 }
 
-func (c *observedAdmissionCache) Set(ctx context.Context, key fscache.CacheKey, data fscache.Data) error {
-	err := c.DataCache.Set(ctx, key, data)
+func (c *observedAdmissionCache) Set(ctx context.Context, key fscache.CacheKey, data fscache.Data) (bool, error) {
+	inserted, err := c.DataCache.Set(ctx, key, data)
 	if errors.Is(err, fscache.ErrCacheAdmissionRejected) {
 		c.rejected.Add(1)
 	}
-	return err
+	return inserted, err
 }
 
 // Reject publication through the real FIFO pressure admission path. A unique
@@ -1641,9 +1641,9 @@ type failingDecodeCache struct {
 	calls int
 }
 
-func (f *failingDecodeCache) Set(context.Context, fscache.CacheKey, fscache.Data) error {
+func (f *failingDecodeCache) Set(context.Context, fscache.CacheKey, fscache.Data) (bool, error) {
 	f.calls++
-	return errors.New("injected cache update failure")
+	return false, errors.New("injected cache update failure")
 }
 
 func TestS3FSSelectedDecodeFailureIsolation(t *testing.T) {

@@ -162,12 +162,14 @@ func (w *diskCacheDestinationWriter) Write(p []byte) (int, error) {
 // writing. If the source outgrows the budget, keep consuming it: a streaming
 // Read captures the caller's entries as it goes and must still see source errors.
 type diskCacheStagingWriter struct {
-	cache   *DiskCache
-	path    string
-	file    *os.File
-	ctx     context.Context
-	credit  int64 // reserved space not yet written by this file
-	skipped bool
+	cache    *DiskCache
+	path     string
+	file     *os.File
+	writer   io.Writer
+	download *objectDownload
+	ctx      context.Context
+	credit   int64 // reserved space not yet written by this file
+	skipped  bool
 }
 
 func (w *diskCacheStagingWriter) Write(p []byte) (int, error) {
@@ -180,6 +182,13 @@ func (w *diskCacheStagingWriter) Write(p []byte) (int, error) {
 	if need := int64(len(p)) - w.credit; need > 0 {
 		granted := w.cache.reserveStagingBytes(w.ctx, w.path, need)
 		if granted == 0 {
+			if w.download != nil {
+				// Existing readers may still consume the completed prefix.
+				// Keep its staging charge until the normal cleanup.
+				w.download.end(false)
+				w.skipped = true
+				return len(p), nil
+			}
 			if err := w.file.Truncate(0); err != nil {
 				return 0, err
 			}
@@ -196,7 +205,7 @@ func (w *diskCacheStagingWriter) Write(p []byte) (int, error) {
 		}
 		w.credit += granted
 	}
-	n, err := w.file.Write(p)
+	n, err := w.writer.Write(p)
 	w.credit -= int64(n)
 	return n, err
 }

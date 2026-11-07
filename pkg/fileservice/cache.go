@@ -49,9 +49,22 @@ type CacheConfig struct {
 	KeyRouterFactory KeyRouterFactory[pb.CacheKey] `json:"-"`
 	KeyRouter        client.KeyRouter[pb.CacheKey] `json:"-"`
 	InitKeyRouter    *sync.Once                    `json:"-"`
-	CacheCallbacks   `json:"-"`
+	// DiskDownloadMaxExtraWait bounds how much later than a range read another
+	// read may receive its bytes by joining a whole-object download.
+	DiskDownloadMaxExtraWait *toml.Duration `toml:"disk-download-max-extra-wait"`
+	CacheCallbacks           `json:"-"`
 
 	enableDiskCacheForLocalFS bool // for testing only
+}
+
+// DefaultDiskDownloadMaxExtraWait is the default extra wait for a disk download.
+const DefaultDiskDownloadMaxExtraWait = 200 * time.Millisecond
+
+func (c *CacheConfig) diskDownloadMaxExtraWait() time.Duration {
+	if c.DiskDownloadMaxExtraWait == nil {
+		return DefaultDiskDownloadMaxExtraWait
+	}
+	return max(c.DiskDownloadMaxExtraWait.Duration, 0)
 }
 
 type CacheCallbacks struct {
@@ -113,9 +126,7 @@ var DisabledCacheConfig = CacheConfig{
 const DisableCacheCapacity = 1
 
 var DefaultCacheDataAllocator = sync.OnceValue(func() CacheDataAllocator {
-	return &bytesAllocator{
-		allocator: memoryCacheAllocator(),
-	}
+	return newBytesAllocator(memoryCacheAllocator())
 })
 
 // VectorCache caches IOVector
