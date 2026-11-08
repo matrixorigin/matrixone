@@ -522,6 +522,9 @@ func sharedDecodeDiskFillAvailable(d *DiskCache, path string, vector *IOVector) 
 
 func (scope *decodedReadScope) acquireDiskFill(m *MemCache) (*decodedFillTicket, bool, error) {
 	mayStart := sharedDecodeFillMayStart(m, scope.key.decoded)
+	if mayStart && scope.key.policy.Any(MemoryCacheNoEvict) {
+		mayStart = !m.cannotReserveWithoutEviction(scope.key.decoded)
+	}
 	ticket, err := scope.registry.acquireFill(scope.key, mayStart)
 	return ticket, mayStart || ticket != nil, err
 }
@@ -550,6 +553,9 @@ func (s *S3FS) prepareSharedDecodeForRead(vector *IOVector) (*decodedReadScope, 
 		return nil, nil, false, nil
 	}
 	entry := &vector.Entries[index]
+	if entry.cacheAllocationMode == cacheAllocationTransient {
+		return nil, nil, false, nil
+	}
 	sharing := entry.DecodeSharing
 	if sharing.Codec == "" || len(sharing.Codec) > 64 || len(vector.FilePath) > 4096 ||
 		entry.Offset < 0 || entry.Size <= 0 || entry.CachedDataSize <= 0 || entry.CachedDataSize > int64(^uint(0)>>1) ||

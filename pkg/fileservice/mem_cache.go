@@ -35,15 +35,20 @@ type MemCache struct {
 	callbacksMu [256]sync.Mutex
 	postGet     []CacheCallbackFunc
 
-	allocator         *bytesAllocator
-	uncachedAllocator *bytesAllocator
-	closed            atomic.Bool
+	allocator          *bytesAllocator
+	uncachedAllocator  *bytesAllocator
+	closed             atomic.Bool
+	transientDecoder   transientDecodeAllocator
+	nonEvictingDecoder nonEvictingDecodeAllocator
 
 	// Capacity decisions and the reservation-to-FIFO handoff share this lock.
-	// Releases only decrease reservedBytes and must not reacquire it from the
-	// handoff callback.
+	// Releases only decrease reservedBytes/backingBytes and must not reacquire
+	// the lock from the handoff callback.
 	capacityMu    sync.Mutex
 	reservedBytes atomic.Int64
+	// backingBytes includes pending reservations and every live backing allocation,
+	// even after eviction while a reader still retains its buffer.
+	backingBytes atomic.Int64
 
 	// idleCacheData contains native buffers whose capacity was reserved but
 	// which were released before FIFO insertion. Keeping these size-class
@@ -97,8 +102,20 @@ func (r *memoryCacheReservation) pending() bool {
 }
 
 func (r *memoryCacheReservation) release() {
-	if r.state.CompareAndSwap(memoryCacheReservationPending, memoryCacheReservationReleased) {
-		r.cache.releaseReservedBytes(r.bytes)
+	for {
+		state := r.state.Load()
+		if state == memoryCacheReservationReleased {
+			return
+		}
+		if r.state.CompareAndSwap(state, memoryCacheReservationReleased) {
+			if state == memoryCacheReservationPending {
+				r.cache.releaseReservedBytes(r.bytes)
+			}
+			if r.cache.backingBytes.Add(-r.bytes) < 0 {
+				panic("memory cache backing charge underflow")
+			}
+			return
+		}
 	}
 }
 
@@ -248,6 +265,8 @@ func NewMemCache(
 		allocator:         newBytesAllocator(memoryCacheAllocator()),
 		uncachedAllocator: newBytesAllocator(ioAllocator()),
 	}
+	ret.transientDecoder.cache = ret
+	ret.nonEvictingDecoder.cache = ret
 
 	onInsert := func(key fscache.CacheKey, value s3fifo.DataValue, size int64, seq uint64) {
 		inuseBytes.Add(float64(size))
@@ -363,6 +382,7 @@ func (m *MemCache) reserveCacheData(ctx context.Context, bytes int) *memoryCache
 		reserved := m.reservedBytes.Load()
 		if want <= capacity-used-reserved {
 			m.reservedBytes.Add(want)
+			m.backingBytes.Add(want)
 			m.capacityMu.Unlock()
 			return &memoryCacheReservation{cache: m, bytes: want}
 		}
@@ -483,6 +503,7 @@ func (m *MemCache) Read(
 ) {
 
 	if vector.Policy.Any(SkipMemoryCacheReads) {
+		m.prepareDecodeAllocation(vector)
 		return nil
 	}
 
@@ -524,6 +545,7 @@ func (m *MemCache) Read(
 			numHit++
 		}
 	}
+	m.prepareDecodeAllocation(vector)
 
 	return
 }
@@ -553,6 +575,25 @@ func (m *MemCache) Update(
 		}
 		if !m.cacheAdmissionAllowed(entry.CachedData) {
 			metric.FSCachePressureMemorySkipCounter.Inc()
+			continue
+		}
+
+		if vector.Policy.Any(MemoryCacheNoEvict) {
+			owned, owns := entry.CachedData.(fscache.DataOwnership)
+			_, reserved := entry.CachedData.(fscache.DataCacheReservation)
+			cache, supports := m.cache.(*s3fifo.DataCache)
+			if !supports || !owns || !reserved || owned.CacheDataOwner() != m.allocator.owner {
+				continue
+			}
+			key := fscache.CacheKey{Path: path.File, Offset: entry.Offset, Sz: entry.Size}
+			_, err := cache.SetWithoutEviction(ctx, key, entry.CachedData, m.nonEvictingPublicationAllowed)
+			if errors.Is(err, fscache.ErrCacheAdmissionRejected) {
+				metric.FSCachePressureMemorySkipCounter.Inc()
+				continue
+			}
+			if err != nil {
+				return err
+			}
 			continue
 		}
 

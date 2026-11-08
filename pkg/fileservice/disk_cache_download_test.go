@@ -194,10 +194,17 @@ func TestDiskDownloadMaxExtraWaitConfig(t *testing.T) {
 		capacity := toml.ByteSize(1 << 20)
 		return CacheConfig{DiskPath: &path, DiskCapacity: &capacity, DiskDownloadMaxExtraWait: extra}
 	}
-	caches := newTestFileServiceCaches(t, config(nil))
-	require.Equal(t, DefaultDiskDownloadMaxExtraWait, caches.disk.downloadMaxExtraWait)
-	caches = newTestFileServiceCaches(t, config(&toml.Duration{Duration: 7 * time.Millisecond}))
-	require.Equal(t, 7*time.Millisecond, caches.disk.downloadMaxExtraWait)
+	for _, extra := range []*toml.Duration{nil, {Duration: 7 * time.Millisecond}} {
+		cfg := config(extra)
+		fs := &S3FS{name: "test"}
+		require.NoError(t, fs.initCaches(t.Context(), cfg))
+		t.Cleanup(func() { fs.diskCache.Close(context.Background()) })
+		want := DefaultDiskDownloadMaxExtraWait
+		if extra != nil {
+			want = extra.Duration
+		}
+		require.Equal(t, want, fs.diskCache.downloadMaxExtraWait)
+	}
 }
 
 // A read whose bytes are most of what the download still writes before them waits for

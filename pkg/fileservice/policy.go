@@ -29,6 +29,8 @@ const (
 	// their Data slices, and backing owners valid and unchanged until Write
 	// returns. ReaderForWrite remains a one-shot stream.
 	ReplayDataForDiskCache
+	// MemoryCacheNoEvict allows late reads to allocate only unused cache capacity.
+	MemoryCacheNoEvict
 )
 
 const (

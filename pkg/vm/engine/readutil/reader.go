@@ -902,7 +902,7 @@ func (r *reader) read(
 	var policy fileservice.Policy
 
 	if r.readBlockCnt > r.threshHold {
-		policy = fileservice.SkipMemoryCacheWrites
+		policy = fileservice.MemoryCacheNoEvict
 	}
 	r.readBlockCnt++
 

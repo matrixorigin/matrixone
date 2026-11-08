@@ -268,7 +268,7 @@ func TestMemCacheRetainsBeforeSetVisible(t *testing.T) {
 	key := fscache.CacheKey{Path: "foo", Offset: 0, Sz: 1}
 	setDone := make(chan error, 1)
 	go func() {
-		setDone <- cache.cache.Set(ctx, key, data)
+		setDone <- setTestMemoryCache(cache.cache, ctx, key, data)
 	}()
 
 	<-data.retainStarted
@@ -369,7 +369,7 @@ func TestMemCacheSkipsStalePostEvictAfterReinsert(t *testing.T) {
 
 	key1 := fscache.CacheKey{Path: "foo", Offset: 0, Sz: 1}
 	key2 := fscache.CacheKey{Path: "bar", Offset: 0, Sz: 1}
-	assert.NoError(t, cache.cache.Set(ctx, key1, &blockingReleaseData{
+	assert.NoError(t, setTestMemoryCache(cache.cache, ctx, key1, &blockingReleaseData{
 		bytes:   []byte("a"),
 		started: releaseStarted,
 		unblock: releaseUnblock,
@@ -377,11 +377,11 @@ func TestMemCacheSkipsStalePostEvictAfterReinsert(t *testing.T) {
 
 	setDone := make(chan error, 1)
 	go func() {
-		setDone <- cache.cache.Set(ctx, key2, staticTestData([]byte("b")))
+		setDone <- setTestMemoryCache(cache.cache, ctx, key2, staticTestData([]byte("b")))
 	}()
 
 	<-releaseStarted
-	assert.NoError(t, cache.cache.Set(ctx, key1, staticTestData([]byte("c"))))
+	assert.NoError(t, setTestMemoryCache(cache.cache, ctx, key1, staticTestData([]byte("c"))))
 	close(releaseUnblock)
 	assert.NoError(t, <-setDone)
 
@@ -424,7 +424,7 @@ func TestMemCacheSuppressesStaleEvictNotice(t *testing.T) {
 	defer cache.Close(ctx)
 
 	key := fscache.CacheKey{Path: "foo", Offset: 0, Sz: 1}
-	requireDataCacheSet(t, cache.cache, ctx, key, staticTestData([]byte("a")))
+	require.NoError(t, setTestMemoryCache(cache.cache, ctx, key, staticTestData([]byte("a"))))
 	cached := func() bool {
 		_, ok := cache.cache.(*s3fifo.DataCache).CurrentSeq(key)
 		return ok
@@ -441,7 +441,7 @@ func TestMemCacheSuppressesStaleEvictNotice(t *testing.T) {
 	require.Eventually(t, func() bool { return !cached() }, 5*time.Second, time.Millisecond, "key removed")
 	go func() {
 		defer wg.Done()
-		_, _ = cache.cache.Set(ctx, key, staticTestData([]byte("c")))
+		_ = setTestMemoryCache(cache.cache, ctx, key, staticTestData([]byte("c")))
 	}()
 	require.Eventually(t, cached, 5*time.Second, time.Millisecond, "key set again")
 	lock.Unlock()
@@ -493,18 +493,18 @@ func TestMemCacheSerializesSameKeyCallbacks(t *testing.T) {
 
 	key1 := fscache.CacheKey{Path: "foo", Offset: 0, Sz: 1}
 	key2 := fscache.CacheKey{Path: "bar", Offset: 0, Sz: 1}
-	assert.NoError(t, cache.cache.Set(ctx, key1, staticTestData([]byte("a"))))
+	assert.NoError(t, setTestMemoryCache(cache.cache, ctx, key1, staticTestData([]byte("a"))))
 	assert.Equal(t, "set", <-events)
 
 	firstSetDone := make(chan error, 1)
 	go func() {
-		firstSetDone <- cache.cache.Set(ctx, key2, staticTestData([]byte("b")))
+		firstSetDone <- setTestMemoryCache(cache.cache, ctx, key2, staticTestData([]byte("b")))
 	}()
 
 	<-evictStarted
 	secondSetDone := make(chan error, 1)
 	go func() {
-		secondSetDone <- cache.cache.Set(ctx, key1, staticTestData([]byte("c")))
+		secondSetDone <- setTestMemoryCache(cache.cache, ctx, key1, staticTestData([]byte("c")))
 	}()
 
 	select {
@@ -652,7 +652,7 @@ func TestMemoryCacheEvictToCapacityPercent(t *testing.T) {
 
 	for i := 0; i < 10; i++ {
 		key := fscache.CacheKey{Path: fmt.Sprintf("key-%d", i), Offset: int64(i), Sz: 1}
-		assert.NoError(t, cache.cache.Set(ctx, key, staticTestData([]byte{byte(i)})))
+		assert.NoError(t, setTestMemoryCache(cache.cache, ctx, key, staticTestData([]byte{byte(i)})))
 	}
 	assert.Equal(t, int64(10), cache.cache.Used())
 
@@ -833,4 +833,9 @@ func TestMemoryCachePressureAdmissionExpires(t *testing.T) {
 	}
 	assert.NoError(t, cache.Update(ctx, vec, false))
 	assert.Equal(t, int64(1), cache.cache.Used())
+}
+
+func setTestMemoryCache(cache fscache.DataCache, ctx context.Context, key fscache.CacheKey, data fscache.Data) error {
+	_, err := cache.Set(ctx, key, data)
+	return err
 }
