@@ -800,7 +800,36 @@ type OptimizerHints struct {
 	rollupSort int
 }
 
+// cteOwnerNode keeps one immutable snapshot of the CTE whose body region a
+// lookup runs inside. Nodes are appended at region entry and never rewritten
+// in place, so nested CTE body regions compose their restrictions instead of
+// overwriting each other (PR 32906 reviews 5985861342/5985871552/5985967332,
+// root19 C2/C3).
+type cteOwnerNode struct {
+	cte  *CTERef
+	next *cteOwnerNode
+}
+
+// pendingCTE reports whether cte is the later same-WITH declaration of any
+// region owner on the chain: a name is withheld only when it belongs to that
+// owner's pending declarations and the candidate entry
+// carries the same WITH identity, so legal earlier siblings stay visible
+// (root19 C1).
+func (n *cteOwnerNode) pendingCTE(name string, cte *CTERef) bool {
+	for node := n; node != nil; node = node.next {
+		if node.cte == nil || cte == nil || cte.withClause == nil {
+			continue
+		}
+		if node.cte.blockByName[name] == cte && cte.position > node.cte.position {
+			return true
+		}
+	}
+	return false
+}
+
 type CTERef struct {
+	shadowedOuter *CTERef
+	withClause    *tree.With
 	// The declaration flag survives classification of a nonrecursive member.
 	declaredRecursive bool
 	isRecursive       bool
@@ -1027,6 +1056,7 @@ type BindContext struct {
 	cteByName map[string]*CTERef
 	//cteState records state of binding cte
 	cteState                     CteBindState
+	cteOwnerChain                *cteOwnerNode
 	sliding                      bool
 	explicitSliding              bool
 	isDistinct                   bool
