@@ -129,7 +129,7 @@ func ReadDataByFilter(
 	if out.IsEmpty() {
 		return
 	}
-	err = ds.ApplyTombstones(ctx, &info.BlockID, out, engine.Policy_CheckAll)
+	err = ds.ApplyTombstones(objectio.WithoutColumnReadSpec(ctx), &info.BlockID, out, engine.Policy_CheckAll)
 	if err == nil && stats != nil {
 		stats.StorageFilterOutputRows += uint64(out.Count())
 	}
@@ -504,7 +504,7 @@ func blockDataReadWithExactMembershipTopK(
 			top.Stats.StorageFilterInputRows += uint64(selected.Len())
 		}
 		if !selected.IsEmpty() {
-			if err := ds.ApplyTombstones(ctx, &info.BlockID, selected, engine.Policy_CheckAll); err != nil {
+			if err := ds.ApplyTombstones(objectio.WithoutColumnReadSpec(ctx), &info.BlockID, selected, engine.Policy_CheckAll); err != nil {
 				return err
 			}
 		}
@@ -674,7 +674,7 @@ func BlockDataReadBackup(
 			loaded.Vecs = loaded.Vecs[:requestedColumnCount]
 		}
 	}()
-	tombstones, err := ds.GetTombstones(ctx, &info.BlockID)
+	tombstones, err := ds.GetTombstones(objectio.WithoutColumnReadSpec(ctx), &info.BlockID)
 	if err != nil {
 		return
 	}
@@ -1156,7 +1156,7 @@ func blockDataReadWithFilter(
 		if ds == nil {
 			return moerr.NewInvalidInputNoCtx("nil data source for late block read")
 		}
-		tombstones, tombstoneErr := ds.GetTombstones(ctx, &info.BlockID)
+		tombstones, tombstoneErr := ds.GetTombstones(objectio.WithoutColumnReadSpec(ctx), &info.BlockID)
 		if tombstoneErr != nil {
 			tombstones.Release()
 			return tombstoneErr
@@ -1748,7 +1748,7 @@ func BlockDataReadInner(
 		if ds == nil {
 			return moerr.NewInvalidInputNoCtx("nil data source for full block read")
 		}
-		tombstones, tombstoneErr := ds.GetTombstones(ctx, &info.BlockID)
+		tombstones, tombstoneErr := ds.GetTombstones(objectio.WithoutColumnReadSpec(ctx), &info.BlockID)
 		if tombstoneErr != nil {
 			tombstones.Release()
 			return tombstoneErr
@@ -1811,7 +1811,7 @@ func BlockDataReadInner(
 
 		inputRows := selectRows
 		if inputRows == nil {
-			tombstones, tombstoneErr := ds.GetTombstones(ctx, &info.BlockID)
+			tombstones, tombstoneErr := ds.GetTombstones(objectio.WithoutColumnReadSpec(ctx), &info.BlockID)
 			if tombstoneErr != nil {
 				return tombstoneErr
 			}
@@ -1897,7 +1897,7 @@ func BlockDataReadInner(
 		)
 	}
 
-	tombstones, err := ds.GetTombstones(ctx, &info.BlockID)
+	tombstones, err := ds.GetTombstones(objectio.WithoutColumnReadSpec(ctx), &info.BlockID)
 	if err != nil {
 		return
 	}
