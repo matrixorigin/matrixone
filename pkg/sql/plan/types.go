@@ -587,6 +587,7 @@ type QueryBuilder struct {
 	isRestoreByTs         bool
 	skipStats             bool
 	isInsertIgnore        bool // INSERT IGNORE: over-length CHAR/VARCHAR writes are truncated instead of rejected
+	isUpdateIgnore        bool // UPDATE IGNORE: assignment conversions keep the statement's ignore policy
 	isODKU                bool // INSERT ... ON DUPLICATE KEY UPDATE: retain action provenance
 	deleteSteps           map[deleteSourceKey]int32
 	deleteFKActions       *deleteForeignKeyActions
