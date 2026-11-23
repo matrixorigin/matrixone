@@ -396,6 +396,8 @@ func inferViewColumns(
 	}, nil
 }
 
+var currentCTEScopeProtocolInstance = currentCTEScopeProtocol
+
 func genViewTableDef(
 	ctx CompilerContext,
 	stmt *tree.Select,
@@ -466,6 +468,10 @@ func genViewTableDef(
 		Dependencies:            inferred.dependencies,
 		PowerNullOnNonFinite:    true,
 		RequiredProtocolVersion: persistedRequiredProtocol,
+		// Fresh authoring (CREATE/ALTER/CREATE-OR-REPLACE and restore) always
+		// stamps the current CTE lexical generation; only definitions written
+		// by releases before this marker lack the field.
+		CTEScopeProtocol: &currentCTEScopeProtocolInstance,
 	})
 	if err != nil {
 		return nil, err
