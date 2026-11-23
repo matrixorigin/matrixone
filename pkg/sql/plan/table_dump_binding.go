@@ -280,6 +280,7 @@ const (
 	tableDumpBindingLegacyJapaneseMonthAbbrev tableDumpBindingMode = 1 << 5
 	tableDumpBindingPreTemporalNullability    tableDumpBindingMode = 1 << 7
 	tableDumpBindingPreUnixTimestampDatetime  tableDumpBindingMode = 1 << 8
+	tableDumpBindingPreUnixTimestampBounds    tableDumpBindingMode = 1 << 24
 	tableDumpBindingPreJSON                   tableDumpBindingMode = 1 << 6
 	tableDumpBindingPreIncompleteTemporal     tableDumpBindingMode = 1 << 10
 	tableDumpBindingDDLColumnScope            tableDumpBindingMode = 1 << 9
@@ -550,7 +551,7 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 		bindCtx = context.WithValue(bindCtx, tableDumpLegacyClockKey{}, true)
 		mode &^= tableDumpBindingLegacyClock
 	}
-	baseMode := mode &^ (tableDumpBindingPreTemporalNullability | tableDumpBindingPreJSON | tableDumpBindingPreUnixTimestampDatetime | tableDumpBindingPreIntegerDecimal | tableDumpBindingPreDecimalPrecision | tableDumpBindingPreIncompleteTemporal | tableDumpBindingDDLColumnScope | tableDumpBindingLegacyFloat | tableDumpBindingLegacyFloatFormatting | tableDumpBindingFrozenFloatDefaults | tableDumpBindingPreJSONFolding | tableDumpBindingPreTimeNullability | tableDumpBindingLegacyJapaneseMonthAbbrev | tableDumpBindingPrePowerNullResults | tableDumpBindingPreEnumSetLabelDisplay | tableDumpBindingReleasedBitCount)
+	baseMode := mode &^ (tableDumpBindingPreTemporalNullability | tableDumpBindingPreJSON | tableDumpBindingPreUnixTimestampDatetime | tableDumpBindingPreUnixTimestampBounds | tableDumpBindingPreIntegerDecimal | tableDumpBindingPreDecimalPrecision | tableDumpBindingPreIncompleteTemporal | tableDumpBindingDDLColumnScope | tableDumpBindingLegacyFloat | tableDumpBindingLegacyFloatFormatting | tableDumpBindingFrozenFloatDefaults | tableDumpBindingPreJSONFolding | tableDumpBindingPreTimeNullability | tableDumpBindingLegacyJapaneseMonthAbbrev | tableDumpBindingPrePowerNullResults | tableDumpBindingPreEnumSetLabelDisplay | tableDumpBindingReleasedBitCount)
 	if mode&tableDumpBindingPreEnumSetLabelDisplay != 0 {
 		bindCtx = withTableDumpEnumSetOrdinalBinding(bindCtx)
 	}
@@ -588,6 +589,9 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 	}
 	if mode&tableDumpBindingPreUnixTimestampDatetime != 0 {
 		bindCtx = function.WithLegacyUnixTimestampDatetime(bindCtx)
+	}
+	if mode&tableDumpBindingPreUnixTimestampBounds != 0 {
+		bindCtx = function.WithLegacyUnixTimestampOverloads(bindCtx)
 	}
 	if mode&tableDumpBindingPreIncompleteTemporal != 0 {
 		bindCtx = function.WithLegacyIncompleteTemporalStrings(bindCtx)
@@ -1263,8 +1267,8 @@ func matchTableDumpSessions(want *planpb.Expr, zone *time.Location, locale strin
 			if sessions[i].increment != sessions[j].increment {
 				return sessions[i].increment < sessions[j].increment
 			}
-			return sessions[i].mode&tableDumpBindingLegacyJapaneseMonthAbbrev != 0 &&
-				sessions[j].mode&tableDumpBindingLegacyJapaneseMonthAbbrev == 0
+			return sessions[i].mode&tableDumpBindingLegacyJapaneseMonthAbbrev == 0 &&
+				sessions[j].mode&tableDumpBindingLegacyJapaneseMonthAbbrev != 0
 		})
 	}
 	for _, search := range sessions {
@@ -1607,11 +1611,12 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 				}
 			}
 			if visit.hasUnixTimestamp {
-				// Rebind complete pre-overload trees, including their implicit
-				// DATETIME -> TIMESTAMP cast, under each applicable earlier era.
+				// Rebind both released overload generations, including the
+				// pre-DATETIME implicit cast, under each applicable earlier era.
 				oldModes := append([]tableDumpBindingMode(nil), modes...)
 				for _, mode := range oldModes {
-					modes = append(modes, mode|tableDumpBindingPreUnixTimestampDatetime)
+					modes = append(modes, mode|tableDumpBindingPreUnixTimestampBounds,
+						mode|tableDumpBindingPreUnixTimestampDatetime)
 				}
 			}
 			if visit.hasIncompleteTemporal {

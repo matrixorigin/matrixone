@@ -718,6 +718,8 @@ func getFunctionByName(
 	}
 	if r.fid == UNIX_TIMESTAMP && LegacyUnixTimestampDatetime(ctx) {
 		check = fixedTypeMatch(f.Overloads[:4], args)
+	} else if r.fid == UNIX_TIMESTAMP && LegacyUnixTimestampOverloads(ctx) {
+		check = legacyUnixTimestampTypeMatch(f.Overloads, args)
 	}
 	if r.fid == POW {
 		if LegacyPowerForTableDump(ctx) {
