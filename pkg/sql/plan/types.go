@@ -588,9 +588,14 @@ type QueryBuilder struct {
 	skipStats             bool
 	isInsertIgnore        bool // INSERT IGNORE: over-length CHAR/VARCHAR writes are truncated instead of rejected
 	isUpdateIgnore        bool // UPDATE IGNORE: assignment conversions keep the statement's ignore policy
-	isODKU                bool // INSERT ... ON DUPLICATE KEY UPDATE: retain action provenance
-	deleteSteps           map[deleteSourceKey]int32
-	deleteFKActions       *deleteForeignKeyActions
+	// isBindingDMLWrite records that the statement this QueryBuilder owns is
+	// an INSERT/REPLACE/UPDATE write. It is the statement-kind provenance for
+	// shared expression binding, independent of any process profile, so a
+	// PREPARE building the same write plan routes conversions identically.
+	isBindingDMLWrite bool
+	isODKU            bool // INSERT ... ON DUPLICATE KEY UPDATE: retain action provenance
+	deleteSteps       map[deleteSourceKey]int32
+	deleteFKActions   *deleteForeignKeyActions
 
 	// Ordinary LOAD validates real primary keys while retaining the bulk-write plan.
 	checkLoadPrimaryKey bool
