@@ -140,10 +140,9 @@ func TestGuardedHeartbeatBeforeCommittedPolicy(t *testing.T) {
 				remove := pb.ScheduleCommand{UUID: "a", ServiceType: pb.LogService, ConfigChange: &pb.ConfigChange{
 					ChangeType: pb.RemoveReplica, Replica: pb.Replica{UUID: "b", ShardID: 1, ReplicaID: 2, Epoch: 7},
 				}}
-				start := pb.ScheduleCommand{UUID: "a", ServiceType: pb.LogService, ConfigChange: &pb.ConfigChange{
-					ChangeType: pb.StartReplica, Replica: pb.Replica{UUID: "a", ShardID: 2, ReplicaID: 11, Epoch: 3},
-				}}
-				unhappyQueue(t, s, remove, start)
+				other := pb.ScheduleCommand{UUID: "a", ServiceType: pb.LogService,
+					CreateTaskService: &pb.CreateTaskService{TaskDatabase: "unrelated"}}
+				unhappyQueue(t, s, remove, other)
 				queued := s.state.ScheduleCommands["a"]
 				if withdrawn {
 					unhappyHeartbeat(t, s, pb.LogStoreHeartbeat{UUID: "b", Replicas: []pb.LogReplicaInfo{{LogShardInfo: shard, ReplicaID: 2}}, CommandDeliverySupported: true})
@@ -151,7 +150,7 @@ func TestGuardedHeartbeatBeforeCommittedPolicy(t *testing.T) {
 				}
 				hb := pb.LogStoreHeartbeat{UUID: "a", Replicas: aReports, CommandDeliverySupported: true}
 				got := membershipHeartbeat(t, s, hb, true)
-				require.Equal(t, []pb.ScheduleCommand{start}, got.Commands)
+				require.Equal(t, []pb.ScheduleCommand{other}, got.Commands)
 				pending := s.state.ScheduleCommands["a"]
 				require.Equal(t, []pb.ScheduleCommand{remove}, pending.Commands)
 				if acknowledged {
