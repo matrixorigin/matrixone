@@ -440,8 +440,15 @@ func (d *DiskCache) read(
 			return openedFullFile, ctx.Err()
 		}
 		if err := fillEntry(&vector.Entries[i]); err != nil {
-			// ignore error
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return openedFullFile, ctxErr
+			}
 			numError++
+			// Retrying a read after allocation exhaustion can allocate again
+			// in the backing store's cache-data conversion.
+			if errors.Is(err, syscall.ENOMEM) {
+				return openedFullFile, err
+			}
 			logutil.Warn(
 				"read disk cache error",
 				zap.Any("error", err),
