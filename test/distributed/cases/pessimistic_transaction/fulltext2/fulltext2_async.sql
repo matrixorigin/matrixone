@@ -116,8 +116,8 @@ prepare wait_json from @wait_json_sql;
 execute wait_json;
 deallocate prepare wait_json;
 set @capture_json_tail_sql = concat(
-    'select coalesce(max(chunk_id), -1) into @json_tail_before from `', database(), '`.`', @json_ft2_index,
-    '` where index_id = ''cdc_tail'' and tag = 1'
+    'set @json_tail_before = (select coalesce(max(chunk_id), -1) from `', database(), '`.`', @json_ft2_index,
+    '` where index_id = ''cdc_tail'' and tag = 1)'
 );
 prepare capture_json_tail from @capture_json_tail_sql;
 execute capture_json_tail;
@@ -161,8 +161,8 @@ prepare wait_json from @wait_json_sql;
 execute wait_json;
 deallocate prepare wait_json;
 set @capture_json_tail_sql = concat(
-    'select coalesce(max(chunk_id), -1) into @json_tail_before from `', database(), '`.`', @json_ft2_index,
-    '` where index_id = ''cdc_tail'' and tag = 1'
+    'set @json_tail_before = (select coalesce(max(chunk_id), -1) from `', database(), '`.`', @json_ft2_index,
+    '` where index_id = ''cdc_tail'' and tag = 1)'
 );
 prepare capture_json_tail from @capture_json_tail_sql;
 execute capture_json_tail;
@@ -207,8 +207,8 @@ prepare wait_json from @wait_json_sql;
 execute wait_json;
 deallocate prepare wait_json;
 set @capture_json_tail_sql = concat(
-    'select coalesce(max(chunk_id), -1) into @json_tail_before from `', database(), '`.`', @json_ft2_index,
-    '` where index_id = ''cdc_tail'' and tag = 1'
+    'set @json_tail_before = (select coalesce(max(chunk_id), -1) from `', database(), '`.`', @json_ft2_index,
+    '` where index_id = ''cdc_tail'' and tag = 1)'
 );
 prepare capture_json_tail from @capture_json_tail_sql;
 execute capture_json_tail;
@@ -271,8 +271,8 @@ prepare wait_json from @wait_json_sql;
 execute wait_json;
 deallocate prepare wait_json;
 set @capture_json_tail_sql = concat(
-    'select coalesce(max(chunk_id), -1) into @json_tail_before from `', database(), '`.`', @json_ft2_index,
-    '` where index_id = ''cdc_tail'' and tag = 1'
+    'set @json_tail_before = (select coalesce(max(chunk_id), -1) from `', database(), '`.`', @json_ft2_index,
+    '` where index_id = ''cdc_tail'' and tag = 1)'
 );
 prepare capture_json_tail from @capture_json_tail_sql;
 execute capture_json_tail;
@@ -319,8 +319,8 @@ prepare wait_json from @wait_json_sql;
 execute wait_json;
 deallocate prepare wait_json;
 set @capture_json_tail_sql = concat(
-    'select coalesce(max(chunk_id), -1) into @json_tail_before from `', database(), '`.`', @json_ft2_index,
-    '` where index_id = ''cdc_tail'' and tag = 1'
+    'set @json_tail_before = (select coalesce(max(chunk_id), -1) from `', database(), '`.`', @json_ft2_index,
+    '` where index_id = ''cdc_tail'' and tag = 1)'
 );
 prepare capture_json_tail from @capture_json_tail_sql;
 execute capture_json_tail;
@@ -368,8 +368,8 @@ prepare wait_json from @wait_json_sql;
 execute wait_json;
 deallocate prepare wait_json;
 set @capture_json_tail_sql = concat(
-    'select coalesce(max(chunk_id), -1) into @json_tail_before from `', database(), '`.`', @json_ft2_index,
-    '` where index_id = ''cdc_tail'' and tag = 1'
+    'set @json_tail_before = (select coalesce(max(chunk_id), -1) from `', database(), '`.`', @json_ft2_index,
+    '` where index_id = ''cdc_tail'' and tag = 1)'
 );
 prepare capture_json_tail from @capture_json_tail_sql;
 execute capture_json_tail;
@@ -385,8 +385,8 @@ prepare wait_json from @wait_json_sql;
 execute wait_json;
 deallocate prepare wait_json;
 set @capture_json_tail_sql = concat(
-    'select coalesce(max(chunk_id), -1) into @json_tail_before from `', database(), '`.`', @json_ft2_index,
-    '` where index_id = ''cdc_tail'' and tag = 1'
+    'set @json_tail_before = (select coalesce(max(chunk_id), -1) from `', database(), '`.`', @json_ft2_index,
+    '` where index_id = ''cdc_tail'' and tag = 1)'
 );
 prepare capture_json_tail from @capture_json_tail_sql;
 execute capture_json_tail;
