@@ -72,6 +72,7 @@ type viewRegenerationContext struct {
 	lowerCaseTableNames  int64
 	powerNullOnNonFinite bool
 	legacyCTEScope       bool
+	restoredLegacy       restoredViewDefinition
 }
 
 // GetContext injects the persisted generation marker so every binding that
@@ -81,6 +82,9 @@ func (c *viewRegenerationContext) GetContext() context.Context {
 	binding := c.CompilerContext.GetContext()
 	if c.legacyCTEScope {
 		binding = defines.WithLegacyViewCTEScope(binding)
+	}
+	if c.restoredLegacy.definition != "" {
+		return context.WithValue(binding, restoredViewDefinitionKey{}, c.restoredLegacy)
 	}
 	return binding
 }
@@ -264,6 +268,12 @@ func parsePersistedViewDefinition(
 		lowerCaseTableNames:  lowerCaseTableNames,
 		powerNullOnNonFinite: viewData.PowerNullOnNonFinite,
 		legacyCTEScope:       viewData.CTEScopeProtocol == nil,
+	}
+	regenerationCtx.restoredLegacy = restoredViewDefinition{
+		database:   viewDatabase,
+		name:       viewName,
+		definition: persistedViewData,
+		createSQL:  viewData.Stmt,
 	}
 	parsed.ctx, parsed.data = regenerationCtx, viewData
 	parsed.selectStmt, parsed.columnNames = selectStmt, columnNames
