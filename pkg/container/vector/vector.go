@@ -2279,8 +2279,13 @@ func copyBitmapWithinLength(dst, src *nulls.Nulls, length int) {
 	})
 }
 
-// Shrink compacts a vector. For nonconstant vectors, sels must be ordered.
-func (v *Vector) Shrink(sels []int64, negate bool, mp *mpool.MPool) error {
+// ShrinkByRows keeps rows sels, in place. sels must be strictly increasing.
+//
+// It is only for rows that already arrive as a list: storage search results
+// and TopN positions (see docs/design/20261124-row-selection-bitmap-remaplist.md,
+// "Storage search results stay lists"). A selection built row by row, or a
+// delete list, is a bitmap and goes through ShrinkByMask.
+func (v *Vector) ShrinkByRows(sels []int64, mp *mpool.MPool) error {
 	assertAscendingSels(sels)
 
 	if v.IsConst() {
@@ -2289,26 +2294,16 @@ func (v *Vector) Shrink(sels []int64, negate bool, mp *mpool.MPool) error {
 				return err
 			}
 		}
-		if negate {
-			v.length -= len(sels)
-		} else {
-			v.length = len(sels)
-		}
+		v.length = len(sels)
 		return nil
 	}
 	if err := v.checkMP(mp); err != nil {
 		return err
 	}
 	if v.typ.Oid == types.T_any && (v.length == 0 || v.AllNull()) {
-		newLength := len(sels)
-		if negate {
-			newLength = v.length - len(sels)
-		}
-		if !negate || len(sels) > 0 {
-			nulls.FilterInPlaceOrdered(&v.nsp, sels, negate)
-		}
-		v.length = newLength
-		trimVectorBitmap(&v.nsp, newLength)
+		nulls.FilterInPlaceOrdered(&v.nsp, sels)
+		v.length = len(sels)
+		trimVectorBitmap(&v.nsp, v.length)
 		return nil
 	}
 	if v.typ.Oid == types.T_any {
@@ -2316,12 +2311,12 @@ func (v *Vector) Shrink(sels []int64, negate bool, mp *mpool.MPool) error {
 	}
 	ops, ok := opsOf(v)
 	if !ok {
-		panic(fmt.Sprintf("unexpect type %s for function vector.Shrink", v.typ))
+		panic(fmt.Sprintf("unexpect type %s for function vector.ShrinkByRows", v.typ))
 	}
 	// A varlena vector shrinks its descriptors, not its area. For our
 	// vector, this may well be the right thing. To shrink the area as well,
 	// each varlena value would have to be copied and its pointer swizzled.
-	ops.shrink(v, sels, negate)
+	ops.shrink(v, sels)
 
 	return nil
 }
@@ -5114,34 +5109,13 @@ func appendArrayList[T types.ArrayElement](vec *Vector, vals [][]T, isNulls []bo
 	return nil
 }
 
-func shrinkFixed[T types.FixedSizeT](v *Vector, sels []int64, negate bool) {
+func shrinkFixed[T types.FixedSizeT](v *Vector, sels []int64) {
 	vs := MustFixedColNoTypeCheck[T](v)
-	if !negate {
-		for i, sel := range sels {
-			vs[i] = vs[sel]
-		}
-		nulls.FilterInPlaceOrdered(&v.nsp, sels, false)
-		v.length = len(sels)
-	} else if len(sels) > 0 {
-		for oldIdx, newIdx, selIdx, sel, length := 0, 0, 0, sels[0], v.length; oldIdx < length; oldIdx++ {
-			if oldIdx != int(sel) {
-				vs[newIdx] = vs[oldIdx]
-				newIdx++
-			} else {
-				selIdx++
-				if selIdx >= len(sels) {
-					for idx := oldIdx + 1; idx < v.length; idx++ {
-						vs[newIdx] = vs[idx]
-						newIdx++
-					}
-					break
-				}
-				sel = sels[selIdx]
-			}
-		}
-		nulls.FilterInPlaceOrdered(&v.nsp, sels, true)
-		v.length -= len(sels)
+	for i, sel := range sels {
+		vs[i] = vs[sel]
 	}
+	nulls.FilterInPlaceOrdered(&v.nsp, sels)
+	v.length = len(sels)
 }
 
 func shrinkFixedByMask[T types.FixedSizeT](v *Vector, sels *bitmap.Bitmap, negate bool, offset uint64) {
