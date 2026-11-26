@@ -211,7 +211,7 @@ func TestBatchRowOpsRejectSelectedBatch(t *testing.T) {
 		"ShrinkByMask": func(dst, _ *Batch, mask *bitmap.Bitmap, mp *mpool.MPool) error {
 			return dst.ShrinkByMask(mask, false, 0, mp)
 		},
-		"Shuffle":     func(dst, _ *Batch, _ *bitmap.Bitmap, mp *mpool.MPool) error { return dst.Shuffle([]int64{1, 0}, mp) },
+		"Permute":     func(dst, _ *Batch, _ *bitmap.Bitmap, mp *mpool.MPool) error { return dst.Permute([]int64{1, 0}, mp) },
 		"Union":       func(dst, src *Batch, _ *bitmap.Bitmap, mp *mpool.MPool) error { return dst.Union(src, []int64{0}, mp) },
 		"UnionWindow": func(dst, src *Batch, _ *bitmap.Bitmap, mp *mpool.MPool) error { return dst.UnionWindow(src, 0, 2, mp) },
 		"UnionOne":    func(dst, src *Batch, _ *bitmap.Bitmap, mp *mpool.MPool) error { return dst.UnionOne(src, 0, mp) },
@@ -231,7 +231,7 @@ func TestBatchRowOpsRejectSelectedBatch(t *testing.T) {
 			return err
 		},
 	}
-	oneBatch := map[string]bool{"ShrinkByMask": true, "Shuffle": true}
+	oneBatch := map[string]bool{"ShrinkByMask": true, "Permute": true}
 	for name, op := range ops {
 		for _, side := range []string{"dst", "src"} {
 			t.Run(name+"/"+side, func(t *testing.T) {

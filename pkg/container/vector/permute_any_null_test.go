@@ -128,7 +128,7 @@ func TestUnionAllAnyReusedDestinationClearsStaleRows(t *testing.T) {
 	require.Equal(t, []uint64{0, 1, 2}, dst.GetNulls().ToArray())
 }
 
-func TestShuffleAllNullAny(t *testing.T) {
+func TestPermuteAllNullAny(t *testing.T) {
 	cases := []struct {
 		name    string
 		initial int
@@ -161,9 +161,9 @@ func TestShuffleAllNullAny(t *testing.T) {
 					var buf []byte
 					require.NotPanics(t, func() {
 						if withBuf {
-							err = v.ShuffleWithBuf(tc.sels, mp, &buf)
+							err = v.PermuteWithScratch(tc.sels, mp, &buf)
 						} else {
-							err = v.Shuffle(tc.sels, mp)
+							err = v.Permute(tc.sels, mp)
 						}
 					})
 					require.NoError(t, err)
@@ -185,7 +185,7 @@ func TestShuffleAllNullAny(t *testing.T) {
 	}
 }
 
-func TestShuffleRejectsNonNullAny(t *testing.T) {
+func TestPermuteRejectsNonNullAny(t *testing.T) {
 	for _, withBuf := range []bool{false, true} {
 		mp := mpool.MustNewZero()
 		func() {
@@ -194,9 +194,9 @@ func TestShuffleRejectsNonNullAny(t *testing.T) {
 			v.setLengthAfterExtend(1)
 			var buf []byte
 			if withBuf {
-				require.Error(t, v.ShuffleWithBuf([]int64{0}, mp, &buf))
+				require.Error(t, v.PermuteWithScratch([]int64{0}, mp, &buf))
 			} else {
-				require.Error(t, v.Shuffle([]int64{0}, mp))
+				require.Error(t, v.Permute([]int64{0}, mp))
 			}
 		}()
 		require.Equal(t, int64(0), mp.CurrNB())
@@ -310,7 +310,7 @@ func TestAllNullUsesLogicalLength(t *testing.T) {
 			require.True(t, v.AllNull())
 			var err error
 			require.NotPanics(t, func() {
-				err = v.Shuffle([]int64{0, 1}, mp)
+				err = v.Permute([]int64{0, 1}, mp)
 			})
 			require.NoError(t, err)
 			require.Equal(t, 2, v.Length())
@@ -329,7 +329,7 @@ func TestAllNullUsesLogicalLength(t *testing.T) {
 			v.UnsetNull(1)
 			v.SetLength(2)
 			require.False(t, v.AllNull())
-			require.Error(t, v.Shuffle([]int64{0, 1}, mp))
+			require.Error(t, v.Permute([]int64{0, 1}, mp))
 		}()
 		require.Equal(t, int64(0), mp.CurrNB())
 	})
@@ -386,7 +386,7 @@ func TestNullAnySelectionsPreserveRowMetadata(t *testing.T) {
 	}
 }
 
-func TestNullAnyShuffleComposition(t *testing.T) {
+func TestNullAnyPermuteComposition(t *testing.T) {
 	for _, constant := range []bool{false, true} {
 		t.Run(map[bool]string{false: "flat", true: "constant"}[constant], func(t *testing.T) {
 			mp := mpool.MustNewZero()
@@ -400,13 +400,13 @@ func TestNullAnyShuffleComposition(t *testing.T) {
 					require.NoError(t, AppendNull(v, mp))
 				}
 			}
-			require.NoError(t, v.Shuffle([]int64{3, 0, 1}, mp))
+			require.NoError(t, v.Permute([]int64{3, 0, 1}, mp))
 			var buf []byte
-			require.NoError(t, v.ShuffleWithBuf([]int64{1, 0, 1}, mp, &buf))
-			require.NoError(t, v.Shuffle([]int64{2}, mp))
+			require.NoError(t, v.PermuteWithScratch([]int64{1, 0, 1}, mp, &buf))
+			require.NoError(t, v.Permute([]int64{2}, mp))
 			require.Equal(t, 1, v.Length())
 			require.True(t, v.IsNull(0))
-			require.NoError(t, v.Shuffle(nil, mp))
+			require.NoError(t, v.Permute(nil, mp))
 			require.Zero(t, v.Length())
 		})
 	}
@@ -448,10 +448,10 @@ func TestNullAnySelectionKeepsDecodedWireUnchanged(t *testing.T) {
 	before := bytes.Clone(wire)
 	require.NoError(t, first.UnmarshalBinary(wire))
 	require.NoError(t, second.UnmarshalBinary(wire))
-	require.Error(t, first.Shuffle([]int64{2, 1}, nil))
+	require.Error(t, first.Permute([]int64{2, 1}, nil))
 	require.Equal(t, 4, first.Length())
 	require.Equal(t, before, wire)
-	require.NoError(t, first.Shuffle([]int64{2, 1}, mp))
+	require.NoError(t, first.Permute([]int64{2, 1}, mp))
 	require.Equal(t, before, wire)
 	require.Equal(t, 4, second.Length())
 	for row := range 4 {
@@ -475,13 +475,13 @@ func TestDomainlessAnyRejectsReadOnlyOrForeignPool(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { ro.Free(nil) })
 	require.True(t, ro.IsReadOnly())
-	require.Error(t, ro.Shuffle([]int64{2, 0}, mp))
+	require.Error(t, ro.Permute([]int64{2, 0}, mp))
 	require.Error(t, ro.ShrinkByRows([]int64{0}, mp))
 	require.Equal(t, 3, ro.Length())
 	require.True(t, ro.AllNull())
-	require.Error(t, src.Shuffle([]int64{2, 0}, other))
+	require.Error(t, src.Permute([]int64{2, 0}, other))
 	require.Equal(t, 3, src.Length())
-	require.NoError(t, src.Shuffle([]int64{2, 0}, mp))
+	require.NoError(t, src.Permute([]int64{2, 0}, mp))
 	require.Equal(t, 2, src.Length())
 }
 
