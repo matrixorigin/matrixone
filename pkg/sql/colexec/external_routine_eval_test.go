@@ -486,7 +486,7 @@ func TestMaskedNestedExternalRoutineIsCompactedBeforeOuterEval(t *testing.T) {
 	outer := NewFunctionExpressionExecutor()
 	require.NoError(t, outer.Init(proc, 1, types.T_int64.ToType()))
 	defer outer.Free()
-	outer.evalFn = func(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, _ *function.FunctionSelectList) error {
+	outer.evalFn = func(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
 		values := vector.GenerateFunctionFixedTypeParameter[int64](parameters[0])
 		output := vector.MustFunctionResult[int64](result)
 		for row := 0; row < length; row++ {
