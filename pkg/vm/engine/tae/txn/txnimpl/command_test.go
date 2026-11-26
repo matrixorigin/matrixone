@@ -114,7 +114,7 @@ func TestLegacyRenameAppendRequiresExactLayout(t *testing.T) {
 
 func TestRecoverCheckpointAppendNames(t *testing.T) {
 	typ := types.T_int64.ToType()
-	for _, scenario := range []string{"rename", "rename_then_comment", "swap", "sparse", "evolved", "wrong_type", "duplicate_name", "incomplete"} {
+	for _, scenario := range []string{"rename", "rename_then_comment", "swap", "swap_after_drop", "sparse", "evolved", "wrong_type", "duplicate_name", "incomplete"} {
 		t.Run(scenario, func(t *testing.T) {
 			previous := catalog.NewEmptySchema("checkpoint_rename")
 			require.NoError(t, previous.AppendPKCol("id", typ, 0))
@@ -124,13 +124,20 @@ func TestRecoverCheckpointAppendNames(t *testing.T) {
 			} else {
 				require.NoError(t, previous.AppendCol("price", typ))
 			}
+			if scenario == "swap_after_drop" {
+				require.NoError(t, previous.AppendCol("retired", typ))
+			}
 			require.NoError(t, previous.Finalize(false))
+			if scenario == "swap_after_drop" {
+				require.NoError(t, previous.ApplyAlterTable(api.NewRemoveColumnReq(0, 0, 2, 2)))
+				require.EqualValues(t, 3, previous.Extra.NextColSeqnum)
+			}
 			current := previous.Clone()
 			rename := func(old, new string, seq uint16) {
 				t.Helper()
 				require.NoError(t, current.ApplyAlterTable(api.NewRenameColumnReq(0, 0, old, new, uint32(seq))))
 			}
-			if scenario == "swap" {
+			if scenario == "swap" || scenario == "swap_after_drop" {
 				rename("id", "tmp", 0)
 				rename("price", "id", 1)
 				rename("tmp", "price", 0)
@@ -162,13 +169,23 @@ func TestRecoverCheckpointAppendNames(t *testing.T) {
 			if scenario == "duplicate_name" {
 				attrs[1] = "id"
 			}
-			names := recoverCheckpointAppendNames(bat, attrs, current)
+			names, err := recoverCheckpointAppendNames(bat, attrs, current)
 			if scenario == "rename" || scenario == "rename_then_comment" || scenario == "swap" {
+				require.NoError(t, err)
 				require.Equal(t, current.AllNames(), names)
 				require.Equal(t, int64(1), bat.Vecs[0].GetValue(0))
 				require.Equal(t, int64(42), bat.Vecs[1].GetValue(0))
 			} else {
-				require.Equal(t, attrs, names)
+				require.Error(t, err)
+				require.Nil(t, names)
+				if scenario == "swap_after_drop" {
+					// Both old names and types still look valid in the checkpoint.
+					// Their positions expose the ambiguity before any row is installed.
+					require.ElementsMatch(t, current.AllNames(), attrs)
+					require.False(t, walColumnsInSchemaOrder(attrs, current))
+					require.Equal(t, int64(1), bat.Vecs[0].GetValue(0))
+					require.Equal(t, int64(42), bat.Vecs[1].GetValue(0))
+				}
 			}
 		})
 	}

@@ -258,7 +258,10 @@ func (store *replayTxnStore) replayAppendData(cmd *AppendCmd, txn txnif.TxnReade
 		startTS := txn.GetStartTS()
 		if fromCheckpoint && !pkgcatalog.IsSystemTable(table.ID) && startTS.LT(&store.checkpointEnd) &&
 			!walColumnsInSchemaOrder(attrs, source) {
-			attrs = recoverCheckpointAppendNames(bat, attrs, source)
+			if attrs, err = recoverCheckpointAppendNames(bat, attrs, source); err != nil {
+				panic(moerr.NewInternalErrorNoCtxf("cannot resolve WAL append columns for table %d (checkpoint schema version %d): %v",
+					id.TableID, source.Version, err))
+			}
 		}
 		if err = blk.GetObjectData().OnReplayAppendPayload(bat, attrs, info.GetDestOff(), source); err != nil || sarg != "" {
 			logutil.Infof("cmd %v\ncatalog: %v", cmd.String(), store.catalog.SimplePPString(3))
@@ -274,24 +277,25 @@ func (store *replayTxnStore) replayAppendData(cmd *AppendCmd, txn txnif.TxnReade
 // sequence could have been retired or inserted since the writer's snapshot:
 // an ADD would change the width, and a DROP would leave a sequence gap or a
 // larger allocation watermark. Sparse and evolved layouts require the source
-// schema and remain subject to the normal name and sequence validation.
-func recoverCheckpointAppendNames(bat *batch.BatchWithDeletes, attrs []string, schema *catalog.Schema) []string {
+// schema. Reject an unproven mapping even if all names and types match,
+// because a rename can permute names without changing the physical layout.
+func recoverCheckpointAppendNames(bat *batch.BatchWithDeletes, attrs []string, schema *catalog.Schema) ([]string, error) {
 	n := len(schema.ColDefs)
 	if schema.Version == 0 || schema.ColumnReadSpec() != nil ||
 		schema.PhyAddrKey == nil || schema.PhyAddrKey.Idx != n-1 ||
 		int(schema.Extra.NextColSeqnum) != n-1 || len(attrs) != n || len(bat.Vecs) != n ||
 		attrs[n-1] != schema.PhyAddrKey.Name {
-		return attrs
+		return nil, moerr.NewInternalErrorNoCtx("cannot prove a complete dense WAL column layout")
 	}
 	seen := make(map[string]struct{}, n)
 	for i, col := range schema.ColDefs {
 		if _, duplicate := seen[attrs[i]]; duplicate || attrs[i] == "" || bat.Vecs[i] == nil ||
 			!col.Type.Eq(*bat.Vecs[i].GetType()) || (!col.PhyAddr && int(col.SeqNum) != i) {
-			return attrs
+			return nil, moerr.NewInternalErrorNoCtxf("invalid WAL column layout at position %d", i)
 		}
 		seen[attrs[i]] = struct{}{}
 	}
-	return schema.AllNames()
+	return schema.AllNames(), nil
 }
 
 func walColumnsInSchemaOrder(attrs []string, schema *catalog.Schema) bool {
