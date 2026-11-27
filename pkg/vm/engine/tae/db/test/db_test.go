@@ -14299,10 +14299,10 @@ func testReplayAppendAcrossColumnRename(t *testing.T, checkpointed, swap bool) {
 	require.NoError(t, create.Commit(ctx))
 
 	writer, oldRel := tae.GetRelation()
-	payload := containers.BuildBatch(schema.Attrs(), schema.Types(), containers.Options{Allocator: common.DefaultAllocator})
+	payload := containers.BuildBatch(schema.Types(), containers.Options{Allocator: common.DefaultAllocator})
 	defer payload.Close()
-	payload.GetVectorByName("id").Append(int64(1), false)
-	payload.GetVectorByName("price").Append(int64(42), false)
+	require.NoError(t, vector.AppendAny(payload.Vecs[0], int64(1), false, payload.Vecs[0].MPool()))
+	require.NoError(t, vector.AppendAny(payload.Vecs[1], int64(42), false, payload.Vecs[1].MPool()))
 	require.NoError(t, oldRel.Append(ctx, payload))
 
 	ddl, rel := tae.GetRelation()
@@ -14392,10 +14392,10 @@ func TestReplayAppendWithSameTxnColumnRename(t *testing.T) {
 			pk, value := "c", "d"
 			want := make(map[int32]int32)
 			insert := func(key, val int32) {
-				bat := containers.BuildBatch([]string{pk, value}, []types.Type{typ, typ}, containers.Options{Allocator: common.DefaultAllocator})
+				bat := containers.BuildBatch([]types.Type{typ, typ}, containers.Options{Allocator: common.DefaultAllocator})
 				defer bat.Close()
-				bat.GetVectorByName(pk).Append(key, false)
-				bat.GetVectorByName(value).Append(val, false)
+				require.NoError(t, vector.AppendAny(bat.Vecs[0], key, false, bat.Vecs[0].MPool()))
+				require.NoError(t, vector.AppendAny(bat.Vecs[1], val, false, bat.Vecs[1].MPool()))
 				require.NoError(t, rel.Append(ctx, bat))
 				want[key] = val
 			}
@@ -14434,7 +14434,7 @@ func TestReplayAppendWithSameTxnColumnRename(t *testing.T) {
 				current := rel.Schema(false).(*catalog.Schema)
 				require.Equal(t, pk, current.GetSingleSortKey().Name)
 				require.Equal(t, []string{pk, value}, current.Attrs())
-				var scan *containers.Batch
+				var scan *batch.BatchWithDeletes
 				defer func() {
 					if scan != nil {
 						scan.Close()
@@ -14457,11 +14457,11 @@ func TestReplayAppendWithSameTxnColumnRename(t *testing.T) {
 				scan.Compact()
 				require.Equal(t, len(want), scan.Length())
 				got := make(map[int32]int32, scan.Length())
-				keys, vals := scan.GetVectorByName(pk), scan.GetVectorByName(value)
+				keys, vals := scan.Vecs[0], scan.Vecs[1]
 				for i := range scan.Length() {
-					require.False(t, keys.IsNull(i))
-					require.False(t, vals.IsNull(i))
-					got[keys.Get(i).(int32)] = vals.Get(i).(int32)
+					require.False(t, keys.IsNull(uint64(i)))
+					require.False(t, vals.IsNull(uint64(i)))
+					got[keys.GetValue(i).(int32)] = vals.GetValue(i).(int32)
 				}
 				require.Equal(t, want, got)
 				for key, val := range want {

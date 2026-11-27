@@ -59,15 +59,15 @@ func TestSchemaEvolutionMemoryNodeOracle(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer func() { require.Zero(t, mp.CurrNB()); mpool.DeleteMPool(mp) }()
 	rt := dbutils.NewRuntime(dbutils.WithRuntimeTransientPool(containers.NewVectorPool("oracle", 0, containers.WithMPool(mp))))
-	makeInput := func(t *testing.T, id int64, isNull bool, schema *catalog.Schema) *containers.Batch {
-		bat := containers.BuildBatch(schema.AllNames(), schema.AllTypes(), containers.Options{Allocator: mp})
+	makeInput := func(t *testing.T, id int64, isNull bool, schema *catalog.Schema) *batch.BatchWithDeletes {
+		bat := containers.BuildBatch(schema.AllTypes(), containers.Options{Allocator: mp})
 		t.Cleanup(bat.Close)
-		require.NoError(t, vector.AppendAny(bat.GetVectorByName("id"), id, false, bat.GetVectorByName("id").MPool()))
-		require.NoError(t, vector.AppendAny(bat.GetVectorByName(catalog.PhyAddrColumnName), nil, true, bat.GetVectorByName(catalog.PhyAddrColumnName).MPool()))
+		require.NoError(t, vector.AppendAny(bat.Vecs[0], id, false, bat.Vecs[0].MPool()))
+		require.NoError(t, vector.AppendAny(bat.Vecs[schema.PhyAddrKey.Idx], nil, true, bat.Vecs[schema.PhyAddrKey.Idx].MPool()))
 		if schema == current {
-			require.NoError(t, vector.AppendAny(bat.GetVectorByName("flag"), true, isNull, bat.GetVectorByName("flag").MPool()))
+			require.NoError(t, vector.AppendAny(bat.Vecs[1], true, isNull, bat.Vecs[1].MPool()))
 		} else {
-			require.NoError(t, vector.AppendAny(bat.GetVectorByName("dropped"), int64(99), false, bat.GetVectorByName("dropped").MPool()))
+			require.NoError(t, vector.AppendAny(bat.Vecs[1], int64(99), false, bat.Vecs[1].MPool()))
 		}
 		return bat
 	}
@@ -76,7 +76,7 @@ func TestSchemaEvolutionMemoryNodeOracle(t *testing.T) {
 		defer node.mustData().Close()
 		_, err := node.ApplyAppendLocked(makeInput(t, 2, false, old), old)
 		require.NoError(t, err)
-		var out *containers.Batch
+		var out *batch.BatchWithDeletes
 		require.NoError(t, node.getDataWindowLocked(&out, current, []int{0, 1}, 0, 1, mp))
 		defer out.Close()
 		require.Equal(t, int64(2), out.Vecs[0].GetValue(0))
@@ -91,11 +91,11 @@ func TestSchemaEvolutionMemoryNodeOracle(t *testing.T) {
 			node := &memoryNode{object: &baseObject{rt: rt}, writeSchema: current}
 			defer node.mustData().Close()
 			oldRow := makeInput(t, 2, false, old)
-			require.Equal(t, len(current.ColDefs), len(oldRow.Attrs), "DROP and ADD leave the WAL width unchanged")
+			require.Equal(t, len(current.ColDefs), len(oldRow.Vecs), "DROP and ADD leave the WAL width unchanged")
 			newRow := makeInput(t, 3, false, current)
 			nullRow := makeInput(t, 4, true, current)
 			if mode == "append" {
-				for i, row := range []*containers.Batch{oldRow, newRow, nullRow} {
+				for i, row := range []*batch.BatchWithDeletes{oldRow, newRow, nullRow} {
 					source := []*catalog.Schema{old, current, current}[i]
 					_, err := node.ApplyAppendLocked(row, source)
 					require.NoError(t, err)
@@ -105,7 +105,7 @@ func TestSchemaEvolutionMemoryNodeOracle(t *testing.T) {
 				require.NoError(t, node.ApplyAppendAtLocked(oldRow, 0, old, nil))
 				require.NoError(t, node.ApplyAppendAtLocked(nullRow, 2, current, nil))
 			}
-			var out *containers.Batch
+			var out *batch.BatchWithDeletes
 			require.NoError(t, node.getDataWindowLocked(&out, current, []int{0, 1}, 0, 1, mp))
 			defer out.Close()
 			require.NoError(t, node.getDataWindowLocked(&out, current, []int{0, 1}, 1, 3, mp))
@@ -150,13 +150,13 @@ func TestSchemaEvolutionWALRename(t *testing.T) {
 			require.Equal(t, uint16(7), current.ColDefs[current.GetColIdx("amount")].SeqNum)
 			require.Equal(t, -1, current.GetColIdx("price"))
 
-			makeBatch := func(names []string, values ...int64) *containers.Batch {
-				bat := containers.NewBatch()
+			makeBatch := func(values ...int64) *batch.BatchWithDeletes {
+				bat := batch.NewBatchWithDeletes(len(values))
 				t.Cleanup(bat.Close)
-				for i, name := range names {
+				for _, value := range values {
 					vec := containers.MakeVector(typ, common.DefaultAllocator)
-					require.NoError(t, vector.AppendAny(vec, values[i], false, vec.MPool()))
-					bat.AddVector(name, vec)
+					require.NoError(t, vector.AppendAny(vec, value, false, vec.MPool()))
+					bat.AddVector(vec)
 				}
 				return bat
 			}
@@ -166,16 +166,20 @@ func TestSchemaEvolutionWALRename(t *testing.T) {
 				oldNames, oldValues = []string{"id", "note", "price"}, []int64{1, 123, 42}
 				newNames, newValues = []string{"id", "amount", "note"}, []int64{2, 99, 456}
 			}
-			payload := makeBatch(oldNames, oldValues...)
-			initial := makeBatch(newNames, newValues...)
-			unknown := makeBatch([]string{"id", "unknown"}, 1, 10)
-			missingTail := makeBatch(oldNames[:len(oldNames)-1], oldValues[:len(oldValues)-1]...)
-			missingCurrent := makeBatch(newNames[:len(newNames)-1], newValues[:len(newValues)-1]...)
-			wrongType := makeBatch(oldNames, oldValues...)
+			payload := makeBatch(oldValues...)
+			initial := makeBatch(newValues...)
+			orderedInitial, err := schemaOrder(initial, newNames, current)
+			require.NoError(t, err)
+			orderedPayload, err := schemaOrder(payload, oldNames, old)
+			require.NoError(t, err)
+			unknown := makeBatch(1, 10)
+			missingTail := makeBatch(oldValues[:len(oldValues)-1]...)
+			missingCurrent := makeBatch(newValues[:len(newValues)-1]...)
+			wrongType := makeBatch(oldValues...)
 			containers.ReleaseVector(wrongType.Vecs[0])
 			wrongType.Vecs[0] = containers.MakeVector(types.T_int32.ToType(), common.DefaultAllocator)
 			require.NoError(t, vector.AppendAny(wrongType.Vecs[0], int32(1), false, wrongType.Vecs[0].MPool()))
-			wrongLength := makeBatch(oldNames, oldValues...)
+			wrongLength := makeBatch(oldValues...)
 			require.NoError(t, vector.AppendAny(wrongLength.Vecs[1], int64(456), false, wrongLength.Vecs[1].MPool()))
 
 			for _, positional := range []bool{false, true} {
@@ -195,41 +199,48 @@ func TestSchemaEvolutionWALRename(t *testing.T) {
 					node := n.MustMNode()
 					appender := newAppender(obj)
 					if positional {
-						require.NoError(t, appender.ApplyAppendAt(initial, 0, current))
+						require.NoError(t, appender.ApplyAppendAt(orderedInitial, 0, current))
 					}
 					for _, bad := range []struct {
-						bat     *containers.Batch
+						bat     *batch.BatchWithDeletes
+						attrs   []string
 						source  *catalog.Schema
 						message string
 					}{
-						{unknown, old, "unknown append column"},
-						{missingTail, old, "required by source schema"},
-						{missingCurrent, current, "required by source schema"},
-						{payload, current, "unknown append column"},
-						{wrongType, old, "invalid append vector"},
-						{wrongLength, old, "invalid append vector"},
+						{unknown, []string{"id", "unknown"}, old, "has no column"},
+						{missingTail, oldNames[:len(oldNames)-1], old, "required by source schema"},
+						{missingCurrent, newNames[:len(newNames)-1], current, "required by source schema"},
+						{payload, oldNames, current, "has no column"},
+						{wrongType, oldNames, old, "invalid append vector"},
+						{wrongLength, oldNames, old, "invalid append vector"},
 					} {
+						ordered, err := schemaOrder(bad.bat, bad.attrs, bad.source)
+						if err == nil {
+							if positional {
+								err = appender.ApplyAppendAt(ordered, 0, bad.source)
+							} else {
+								_, err = node.ApplyAppendLocked(ordered, bad.source)
+							}
+						}
+						require.ErrorContains(t, err, bad.message)
 						if positional {
-							require.ErrorContains(t, appender.ApplyAppendAt(bad.bat, 0, bad.source), bad.message)
 							keys, err := node.pkIndex.GetActiveRow(int64(99))
 							require.NoError(t, err)
 							require.Equal(t, []uint32{0}, keys)
-							require.Equal(t, int64(99), node.data.GetVectorByName("amount").Get(0))
+							require.Equal(t, int64(99), node.data.Vecs[current.GetColIdx("amount")].GetValue(0))
 						} else {
-							_, err := node.ApplyAppendLocked(bad.bat, bad.source)
-							require.ErrorContains(t, err, bad.message)
 							require.Nil(t, node.data)
 						}
 					}
 					if positional {
-						require.NoError(t, appender.ApplyAppendAt(payload, 0, old))
+						require.NoError(t, appender.ApplyAppendAt(orderedPayload, 0, old))
 						_, err := node.pkIndex.GetActiveRow(int64(99))
 						require.Error(t, err)
 						keys, err := node.pkIndex.GetActiveRow(int64(42))
 						require.NoError(t, err)
 						require.Equal(t, []uint32{0}, keys)
 					} else {
-						from, err := node.ApplyAppendLocked(payload, old)
+						from, err := node.ApplyAppendLocked(orderedPayload, old)
 						require.NoError(t, err)
 						require.Zero(t, from)
 					}
@@ -239,7 +250,7 @@ func TestSchemaEvolutionWALRename(t *testing.T) {
 					if tc.dropAndAdd {
 						cols = append(cols, current.GetColIdx("note"))
 					}
-					var out *containers.Batch
+					var out *batch.BatchWithDeletes
 					require.NoError(t, node.getDataWindowLocked(&out, current, cols, 0, 1, mp))
 					defer out.Close()
 					require.False(t, out.Vecs[0].IsNull(0))
@@ -277,7 +288,7 @@ func newPositionalWALTestNode(t *testing.T) (*catalog.Schema, *mpool.MPool, *mem
 	node := newMemoryNode(base, false)
 	node.Ref()
 	t.Cleanup(node.Unref)
-	node.data = containers.BuildBatch(schema.AllNames(), schema.AllTypes(), containers.Options{Allocator: mp})
+	node.data = containers.BuildBatch(schema.AllTypes(), containers.Options{Allocator: mp})
 	obj := &aobject{baseObject: base}
 	obj.node.Store(NewNode(node))
 	appender := newAppender(obj)
@@ -291,12 +302,12 @@ func TestApplyAppendAtWALFillFailurePreservesRowsAndPrimaryKey(t *testing.T) {
 
 	inputPool := mpool.MustNewZero()
 	defer mpool.DeleteMPool(inputPool)
-	initial := containers.BuildBatch(schema.AllNames(), schema.AllTypes(), containers.Options{Allocator: inputPool})
+	initial := containers.BuildBatch(schema.AllTypes(), containers.Options{Allocator: inputPool})
 	defer initial.Close()
-	require.NoError(t, vector.AppendAny(initial.GetVectorByName("id"), int64(7), false, initial.GetVectorByName("id").MPool()))
-	require.NoError(t, vector.AppendAny(initial.GetVectorByName("flag"), true, false, initial.GetVectorByName("flag").MPool()))
-	require.NoError(t, vector.AppendAny(initial.GetVectorByName("memo"), []byte("unchanged"), false, initial.GetVectorByName("memo").MPool()))
-	require.NoError(t, vector.AppendAny(initial.GetVectorByName(catalog.PhyAddrColumnName), nil, true, initial.GetVectorByName(catalog.PhyAddrColumnName).MPool()))
+	require.NoError(t, vector.AppendAny(initial.Vecs[0], int64(7), false, initial.Vecs[0].MPool()))
+	require.NoError(t, vector.AppendAny(initial.Vecs[1], true, false, initial.Vecs[1].MPool()))
+	require.NoError(t, vector.AppendAny(initial.Vecs[2], []byte("unchanged"), false, initial.Vecs[2].MPool()))
+	require.NoError(t, vector.AppendAny(initial.Vecs[schema.PhyAddrKey.Idx], nil, true, initial.Vecs[schema.PhyAddrKey.Idx].MPool()))
 	require.NoError(t, appender.ApplyAppendAt(initial, 0, nil))
 	positions, err := node.pkIndex.GetActiveRow(int64(7))
 	require.NoError(t, err)
@@ -305,7 +316,7 @@ func TestApplyAppendAtWALFillFailurePreservesRowsAndPrimaryKey(t *testing.T) {
 	oldSchema := catalog.NewEmptySchema(schema.Name)
 	require.NoError(t, oldSchema.AppendPKCol("id", idType, 0))
 	require.NoError(t, oldSchema.Finalize(false))
-	old := containers.BuildBatch([]string{"id"}, []types.Type{idType}, containers.Options{Allocator: inputPool})
+	old := containers.BuildBatch([]types.Type{idType}, containers.Options{Allocator: inputPool})
 	defer old.Close()
 	for range 128 {
 		require.NoError(t, vector.AppendAny(old.Vecs[0], int64(99), false, old.Vecs[0].MPool()))
@@ -321,9 +332,9 @@ func TestApplyAppendAtWALFillFailurePreservesRowsAndPrimaryKey(t *testing.T) {
 	for _, vec := range node.data.Vecs {
 		require.Equal(t, 1, vec.Length())
 	}
-	require.Equal(t, int64(7), node.data.GetVectorByName("id").Get(0))
-	require.Equal(t, true, node.data.GetVectorByName("flag").Get(0))
-	require.Equal(t, []byte("unchanged"), node.data.GetVectorByName("memo").Get(0))
+	require.Equal(t, int64(7), node.data.Vecs[0].GetValue(0))
+	require.Equal(t, true, node.data.Vecs[1].GetValue(0))
+	require.Equal(t, []byte("unchanged"), node.data.Vecs[2].GetValue(0))
 	positions, err = node.pkIndex.GetActiveRow(int64(7))
 	require.NoError(t, err)
 	require.Equal(t, []uint32{0}, positions)
@@ -338,16 +349,16 @@ func TestApplyAppendAtWALFillFailurePreservesRowsAndPrimaryKey(t *testing.T) {
 	positions, err = node.pkIndex.GetActiveRow(int64(99))
 	require.NoError(t, err)
 	require.Equal(t, []uint32{0}, positions)
-	require.Equal(t, int64(99), node.data.GetVectorByName("id").Get(0))
-	require.True(t, node.data.GetVectorByName("flag").IsNull(0))
-	require.True(t, node.data.GetVectorByName("memo").IsNull(0))
+	require.Equal(t, int64(99), node.data.Vecs[0].GetValue(0))
+	require.True(t, node.data.Vecs[1].IsNull(0))
+	require.True(t, node.data.Vecs[2].IsNull(0))
 }
 
 func TestApplyAppendAtInRangeNullBitmapFailure(t *testing.T) {
 	schema, mp, node, appender := newPositionalWALTestNode(t)
 	inputPool := mpool.MustNewZero()
 	defer mpool.DeleteMPool(inputPool)
-	initial := containers.BuildBatch(schema.AllNames(), schema.AllTypes(), containers.Options{Allocator: inputPool})
+	initial := containers.BuildBatch(schema.AllTypes(), containers.Options{Allocator: inputPool})
 	defer initial.Close()
 	for i, key := range []int64{7, 8, 9} {
 		require.NoError(t, vector.AppendAny(initial.Vecs[0], key, false, initial.Vecs[0].MPool()))
@@ -357,7 +368,7 @@ func TestApplyAppendAtInRangeNullBitmapFailure(t *testing.T) {
 	}
 	_, err := appender.ApplyAppend(initial, nil)
 	require.NoError(t, err)
-	flag := node.data.GetVectorByName("flag")
+	flag := node.data.Vecs[1]
 	require.Zero(t, flag.GetNulls().GetBitmap().Len())
 	require.Equal(t, 3, flag.Length())
 
@@ -365,7 +376,7 @@ func TestApplyAppendAtInRangeNullBitmapFailure(t *testing.T) {
 	oldSchema := catalog.NewEmptySchema(schema.Name)
 	require.NoError(t, oldSchema.AppendPKCol("id", idType, 0))
 	require.NoError(t, oldSchema.Finalize(false))
-	old := containers.BuildBatch([]string{"id"}, []types.Type{idType}, containers.Options{Allocator: inputPool})
+	old := containers.BuildBatch([]types.Type{idType}, containers.Options{Allocator: inputPool})
 	defer old.Close()
 	require.NoError(t, vector.AppendAny(old.Vecs[0], int64(99), false, old.Vecs[0].MPool()))
 	const offset = 1
@@ -442,9 +453,9 @@ func TestReplayAppendLegacyCatalogWALTextType(t *testing.T) {
 			inputTypes := schema.Types()
 			inputTypes[schema.GetColIdx(name)].Charset = types.CharsetLegacy
 			inputTypes[schema.GetColIdx(name)].Width = tc.width
-			payload := containers.BuildBatch(schema.Attrs(), inputTypes, containers.Options{Allocator: mp})
+			payload := containers.BuildBatch(inputTypes, containers.Options{Allocator: mp})
 			defer payload.Close()
-			for i, attr := range payload.Attrs {
+			for i, attr := range schema.Attrs() {
 				if attr == name {
 					require.NoError(t, vector.AppendAny(payload.Vecs[i], []byte("release_db"), false, payload.Vecs[i].MPool()))
 				} else {
@@ -452,7 +463,7 @@ func TestReplayAppendLegacyCatalogWALTextType(t *testing.T) {
 				}
 			}
 			node := &memoryNode{writeSchema: schema, data: containers.BuildBatch(
-				schema.AllNames(), schema.AllTypes(), containers.Options{Allocator: mp},
+				schema.AllTypes(), containers.Options{Allocator: mp},
 			)}
 			defer node.data.Close()
 			normalizeLegacyCatalogWALTypes(tc.tableID, payload, schema)
@@ -460,12 +471,12 @@ func TestReplayAppendLegacyCatalogWALTextType(t *testing.T) {
 			if !tc.accept {
 				require.ErrorContains(t, err, "invalid append vector")
 				require.Zero(t, node.data.Length())
-				require.Equal(t, types.CharsetLegacy, payload.GetVectorByName(name).GetType().Charset)
+				require.Equal(t, types.CharsetLegacy, payload.Vecs[schema.GetColIdx(name)].GetType().Charset)
 				return
 			}
 			require.NoError(t, err)
-			require.Equal(t, []byte("release_db"), node.data.GetVectorByName(name).Get(0))
-			require.Equal(t, types.CharsetUTF8, node.data.GetVectorByName(name).GetType().Charset)
+			require.Equal(t, []byte("release_db"), node.data.Vecs[schema.GetColIdx(name)].GetValue(0))
+			require.Equal(t, types.CharsetUTF8, node.data.Vecs[schema.GetColIdx(name)].GetType().Charset)
 		})
 	}
 }
@@ -511,7 +522,7 @@ func TestSchemaEvolutionPersistedNodeOracle(t *testing.T) {
 			if mode.borrowed {
 				readCtx = WithScanNoCopy(ctx)
 			}
-			var out *containers.Batch
+			var out *batch.BatchWithDeletes
 			require.NoError(t, node.Scan(readCtx, &out, nil, schema, 0, []int{0, 1}, mp))
 			defer out.Close()
 			require.Equal(t, 1, out.Length())
