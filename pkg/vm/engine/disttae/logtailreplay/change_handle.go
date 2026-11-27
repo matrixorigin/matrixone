@@ -1322,16 +1322,18 @@ func NewCNObjectHandle(isTombstone bool, objects []*objectio.ObjectEntry, fs fil
 func (h *CNObjectHandle) prefetch(ctx context.Context) error {
 	t0 := time.Now()
 	defer func() { h.base.changesHandle.readDuration += time.Since(t0) }()
-	readCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	readCtx, cancel := context.WithCancelCause(ctx)
 
 	jobs := make([]*tasks.Job, 0)
-	defer func() { releasePrefetchedChangeBlocks(jobs, h.mp) }()
+	defer func() {
+		cancel(nil)
+		releasePrefetchedChangeBlocks(jobs, h.mp)
+	}()
 	blks := make([]types.Blockid, 0)
 	tsStart := len(h.TSs)
 	prefetchWidth := objectPrefetchWidth(h.fs, h.maxRows, h.maxBytes)
 	bounded := h.maxRows > 0 || h.maxBytes > 0
-	for i := 0; i < prefetchWidth; i++ {
+	for i := 0; i < prefetchWidth && readCtx.Err() == nil; i++ {
 		if h.objectOffsetCursor >= len(h.objects) {
 			break
 		}
@@ -1345,7 +1347,7 @@ func (h *CNObjectHandle) prefetch(ctx context.Context) error {
 		h.TSs = append(h.TSs, entry.CreateTime)
 		blks = append(blks, objectio.NewBlockidWithObjectID(stats.ObjectName().ObjectId(), blk))
 		job := prefetchObjects(
-			readCtx, uint32(h.blkOffsetCursor), rowOffset, h.fs, &stats,
+			readCtx, cancel, uint32(h.blkOffsetCursor), rowOffset, h.fs, &stats,
 			h.base.changesHandle.scheduler, h.maxRows, h.maxBytes,
 			h.base.changesHandle.spillConfig, h.mp, h.base.changesHandle, h.isTombstone,
 		)
@@ -2155,16 +2157,18 @@ func (h *AObjectHandle) prefetch(ctx context.Context) error {
 func (h *AObjectHandle) prefetchWindows(ctx context.Context) error {
 	t0 := time.Now()
 	defer func() { h.p.changesHandle.readDuration += time.Since(t0) }()
-	readCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	readCtx, cancel := context.WithCancelCause(ctx)
 
 	jobs := make([]*tasks.Job, 0)
-	defer func() { releasePrefetchedChangeBlocks(jobs, h.mp) }()
+	defer func() {
+		cancel(nil)
+		releasePrefetchedChangeBlocks(jobs, h.mp)
+	}()
 	blks := make([]types.Blockid, 0)
 	prefetchWidth := objectPrefetchWidth(h.fs, h.maxRows, h.maxBytes)
 	bounded := h.maxRows > 0 || h.maxBytes > 0
 	var planningErr error
-	for i := 0; i < prefetchWidth; i++ {
+	for i := 0; i < prefetchWidth && readCtx.Err() == nil; i++ {
 		var obj *objectio.ObjectEntry
 		var blk uint16
 		if bounded && h.pendingObject != nil {
@@ -2182,7 +2186,7 @@ func (h *AObjectHandle) prefetchWindows(ctx context.Context) error {
 		}
 		stats := obj.ObjectStats
 		job := prefetchObjects(
-			readCtx, uint32(blk), h.blockRowOffset, h.fs, &stats,
+			readCtx, cancel, uint32(blk), h.blockRowOffset, h.fs, &stats,
 			h.p.changesHandle.scheduler, h.maxRows, h.maxBytes,
 			h.p.changesHandle.spillConfig, h.mp, h.p.changesHandle, h.isTombstone,
 		)
@@ -4632,6 +4636,7 @@ func releasePrefetchedChangeBlocks(jobs []*tasks.Job, mp *mpool.MPool) {
 
 func prefetchObjects(
 	ctx context.Context,
+	cancel context.CancelCauseFunc,
 	blockID uint32,
 	rowOffset int,
 	fs fileservice.FileService,
@@ -4649,6 +4654,13 @@ func prefetchObjects(
 		stats.ObjectName().String(),
 		JTCDCLoad,
 		func(ctx context.Context) (res *tasks.JobResult) {
+			// A failed read must stop siblings even when its result follows
+			// a stalled read in replay order.
+			defer func() {
+				if res != nil && res.Err != nil {
+					cancel(res.Err)
+				}
+			}()
 			loc := stats.BlockLocation(uint16(blockID), 8192)
 			project := !isTombstone && change.readSpec != nil
 			if project || maxRows > 0 || maxBytes > 0 {
@@ -4717,6 +4729,7 @@ func prefetchObjects(
 		},
 	)
 	if err := scheduler.Schedule(job); err != nil {
+		cancel(err)
 		job.DoneWithErr(err)
 	}
 	return
@@ -4726,30 +4739,26 @@ func prefetchObjects(
 // published. A failed plan or payload must leave no reads using the handle.
 func collectPrefetchWindows(
 	ctx context.Context,
-	cancel context.CancelFunc,
+	cancel context.CancelCauseFunc,
 	jobs []*tasks.Job,
 	windows []*persistedBlockWindow,
-	err error,
+	planningErr error,
 	mp *mpool.MPool,
 ) error {
-	if err != nil {
-		cancel()
+	if planningErr != nil {
+		cancel(planningErr)
 	}
 	for i, job := range jobs {
 		res := job.GetResult()
 		putJob(job)
+		jobs[i] = nil
 		if res.Err != nil {
-			if err == nil {
-				err = res.Err
-				cancel()
-			}
+			cancel(res.Err)
 			continue
 		}
 		windows[i] = res.Res.(*persistedBlockWindow)
 	}
-	if err == nil {
-		err = ctx.Err()
-	}
+	err := context.Cause(ctx)
 	if err != nil {
 		for _, window := range windows {
 			if window != nil {
