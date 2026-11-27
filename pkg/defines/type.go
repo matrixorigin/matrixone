@@ -399,8 +399,17 @@ func IsIndexMaintenanceViewBinding(ctx context.Context) bool {
 	return value
 }
 
+type authorizationViewBindingKey struct{}
+
+// WithAuthorizationViewBinding keeps stored expressions unevaluated while
+// resolving their source dependencies for an authorization-only query.
+func WithAuthorizationViewBinding(ctx context.Context) context.Context {
+	return context.WithValue(ctx, authorizationViewBindingKey{}, true)
+}
+
 func IsNoEvaluationViewBinding(ctx context.Context) bool {
-	return IsPublicationViewBinding(ctx) || IsIndexMaintenanceViewBinding(ctx)
+	authorization, _ := ctx.Value(authorizationViewBindingKey{}).(bool)
+	return authorization || IsPublicationViewBinding(ctx) || IsIndexMaintenanceViewBinding(ctx)
 }
 
 // Sp variable scope
