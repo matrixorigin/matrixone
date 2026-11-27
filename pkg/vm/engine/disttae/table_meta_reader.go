@@ -66,6 +66,13 @@ type TableMetaReader struct {
 	maxObjects    int
 	objectCount   int
 
+	cloneTail struct {
+		enabled    bool
+		mp         *mpool.MPool
+		data       []*batch.Batch
+		tombstones []*batch.Batch
+	}
+
 	// sinkerOption is the RECORDING transaction's per-object admission
 	// option (round-32 review, finding 2): the materializing writers this
 	// reader builds persist brand-new objects whose metadata the clone's
@@ -93,10 +100,73 @@ func (r *TableMetaReader) GetTxnInfo() string {
 }
 
 func (r *TableMetaReader) Close() error {
+	r.releaseCloneTail()
 	//r.tblDef = nil
 	r.table = nil
 	r.pState = nil
 	r.state = endState
+	return nil
+}
+
+// ReadForClone keeps a small materialized tail within the sinker's default
+// staged-memory budget for each of the data and tombstone families.
+// The clone records object metadata before FlushCloneTail admits the row writes.
+func (r *TableMetaReader) ReadForClone(ctx context.Context, mp *mpool.MPool, out *batch.Batch) (bool, error) {
+	if r.cloneTail.mp != nil && r.cloneTail.mp != mp {
+		return false, moerr.NewInternalErrorNoCtx("clone tail pool changed between reads")
+	}
+	r.cloneTail.mp = mp
+	r.cloneTail.enabled = true
+	defer func() { r.cloneTail.enabled = false }()
+	return r.Read(ctx, nil, nil, mp, out)
+}
+
+func (r *TableMetaReader) retainCloneTail(isTombstone bool) func([]*batch.Batch) {
+	if !r.cloneTail.enabled {
+		return nil
+	}
+	return func(batches []*batch.Batch) {
+		if isTombstone {
+			r.cloneTail.tombstones = append(r.cloneTail.tombstones, batches...)
+		} else {
+			r.cloneTail.data = append(r.cloneTail.data, batches...)
+		}
+	}
+}
+
+func (r *TableMetaReader) releaseCloneTail() {
+	for _, batches := range [][]*batch.Batch{r.cloneTail.data, r.cloneTail.tombstones} {
+		for _, bat := range batches {
+			bat.Clean(r.cloneTail.mp)
+		}
+	}
+	r.cloneTail.data, r.cloneTail.tombstones = nil, nil
+	r.cloneTail.mp = nil
+}
+
+// FlushCloneTail runs after both metadata batches were recorded. Only deletions
+// of shared, registered objects survive; rewritten rows already applied their
+// source deletes and have new rowids. Deletes precede new rows for PK visibility.
+func (r *TableMetaReader) FlushCloneTail(ctx context.Context, destination engine.Relation) error {
+	defer r.releaseCloneTail()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	table, ok := destination.(*txnTable)
+	if !ok {
+		table = destination.(*txnTableDelegate).origin
+	}
+	for _, bat := range r.cloneTail.tombstones {
+		if err := table.writeClonedTombstoneRows(ctx, bat); err != nil {
+			return err
+		}
+	}
+	_, _, attrs, _, _ := colexec.GetSequmsAttrsSortKeyIdxFromTableDef(r.table.tableDef)
+	for _, bat := range r.cloneTail.data {
+		if err := destination.Write(ctx, bat, attrs); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -252,6 +322,17 @@ func (r *TableMetaReader) Read(
 
 		logs = append(logs, zap.String("state", stateStr))
 		logs = append(logs, zap.Error(err))
+		if r.cloneTail.enabled {
+			batches := r.cloneTail.data
+			if isTombstone {
+				batches = r.cloneTail.tombstones
+			}
+			rows := 0
+			for _, bat := range batches {
+				rows += bat.RowCount()
+			}
+			logs = append(logs, zap.Int("txn-tail-rows", rows))
+		}
 
 		logutil.Info("TableMetaReader", logs...)
 	}()
@@ -535,7 +616,7 @@ func (r *TableMetaReader) collectDataOfAObjsAndInMem(
 	)
 
 	if objCnt, blkCnt, rowCnt, err = readWriteHelper(
-		ctx, dataReader, outBatch, mp, attrs, colTypes, s3Writer,
+		ctx, dataReader, outBatch, mp, attrs, colTypes, s3Writer, r.retainCloneTail(false),
 	); err != nil {
 		return zap.Skip(), err
 	}
@@ -666,7 +747,7 @@ func (r *TableMetaReader) collectTombstoneOfAObjsAndInMem(
 	}
 
 	if objCnt, blkCnt, rowCnt, err = readWriteHelper(
-		ctx, tombstoneReader, outBatch, mp, attrs, colTypes, s3Writer,
+		ctx, tombstoneReader, outBatch, mp, attrs, colTypes, s3Writer, r.retainCloneTail(true),
 	); err != nil {
 		return zap.Skip(), err
 	}
@@ -686,6 +767,7 @@ func readWriteHelper(
 	attrs []string,
 	colTypes []types.Type,
 	s3Writer *colexec.CNS3Writer,
+	retainTail func([]*batch.Batch),
 ) (objCnt, blkCnt, rowCnt int, err error) {
 
 	var (
@@ -725,6 +807,9 @@ func readWriteHelper(
 		}
 	}
 
+	if retainTail != nil {
+		retainTail(s3Writer.TakeStagedBatches(ioutil.DefaultInMemoryStagedSize))
+	}
 	if sl, err = s3Writer.Sync(ctx); err != nil {
 		return
 	}

@@ -1378,6 +1378,18 @@ func (txn *Transaction) adjustUpdateOrderLocked(writeOffset uint64) error {
 				// a < b
 				return 1
 			}
+			// A clone's row deletes address the imported source objects. Admit
+			// those objects before deletes, while retaining the usual rule that
+			// deletes precede newly inserted rows. Ordinary DML is unchanged.
+			if !aIsCatalog && txn.isCloneTxn && a.typ <= DELETE && b.typ <= DELETE {
+				aShared, bShared := a.cloneSourceObjects, b.cloneSourceObjects
+				if aShared != bShared {
+					if aShared {
+						return -1
+					}
+					return 1
+				}
+			}
 
 			// (!aIsCatalog && !bIsCatalog) or (aIsCatalog && bIsCatalog)
 			if a.typ == b.typ {
@@ -2013,6 +2025,11 @@ type Entry struct {
 
 	// blockName for s3 file
 	fileName string
+	// cloneSourceObjects freezes the source-attachment fact when its file entry
+	// is admitted. Later clones can share more names while another worker sorts
+	// writes; the comparator must not consult that changing cache. This is only
+	// transaction-local ordering metadata, never a wire or persisted field.
+	cloneSourceObjects bool
 	//tuples would be applied to the table which belongs to the tenant(accountId)
 	bat *batch.Batch
 	// attrs names bat's columns, one name per vector. It is the entry's own

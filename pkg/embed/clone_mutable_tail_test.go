@@ -1,0 +1,119 @@
+// Copyright 2026 Matrix Origin
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
+
+package embed
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+// Reuse the exclusive two-CN fixture. The restart is part of the persistence
+// oracle: inline rows and deletes must survive WAL recovery like ordinary DML.
+func TestDataBranchDatabaseMutableTail(t *testing.T) {
+	t.Cleanup(func() { require.NoError(t, CloseBaseClusterTests()) })
+	RunBaseClusterTests(t, func(cluster Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+		defer cancel()
+		open := func(index int) *sql.DB {
+			cn, err := cluster.GetCNService(index)
+			require.NoError(t, err)
+			db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, db.Close()) })
+			return db
+		}
+		source, target := open(0), open(1)
+		exec := func(db *sql.DB, query string) {
+			t.Helper()
+			_, err := db.ExecContext(ctx, query)
+			require.NoError(t, err, query)
+		}
+		defer func() {
+			cleanup, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			for _, query := range []string{
+				"drop database if exists clone_tail_now", "drop database if exists clone_tail_history", "drop database if exists clone_tail_aborted",
+				"drop snapshot if exists clone_tail_snapshot", "drop database if exists clone_tail_source",
+			} {
+				_, err := source.ExecContext(cleanup, query)
+				require.NoError(t, err, query)
+			}
+		}()
+		for _, query := range []string{
+			"create database clone_tail_source",
+			"create table clone_tail_source.parent (id int primary key, v varchar(32), key ix_v(v))",
+			"create table clone_tail_source.child (id int primary key, parent_id int, foreign key(parent_id) references clone_tail_source.parent(id))",
+			"create table clone_tail_source.heap (v varchar(32))",
+			"insert into clone_tail_source.parent values (1,'alpha'),(2,'beta'),(3,'gamma')",
+			"insert into clone_tail_source.child values (1,1),(2,2),(3,3)",
+			"insert into clone_tail_source.heap values ('alpha'),('beta')",
+			"create view clone_tail_source.visible as select id,v from clone_tail_source.parent",
+			"select mo_ctl('dn','flush','clone_tail_source.parent')",
+			"select mo_ctl('dn','flush','clone_tail_source.child')",
+			"select mo_ctl('dn','flush','clone_tail_source.heap')",
+			"create snapshot clone_tail_snapshot for database clone_tail_source",
+			"delete from clone_tail_source.child where id=2",
+			"delete from clone_tail_source.parent where id=2",
+			"update clone_tail_source.parent set v='changed' where id=1",
+			"insert into clone_tail_source.parent values (4,'delta')",
+			"insert into clone_tail_source.child values (4,4)",
+			"delete from clone_tail_source.heap where v='beta'",
+			"insert into clone_tail_source.heap values ('delta')",
+		} {
+			exec(source, query)
+		}
+		exec(target, "data branch create database clone_tail_now from clone_tail_source")
+		exec(target, "data branch create database clone_tail_history from clone_tail_source{snapshot='clone_tail_snapshot'}")
+		assertRows := func(db *sql.DB) {
+			t.Helper()
+			for _, test := range []struct{ query, want string }{
+				{"select group_concat(concat(id,':',v) order by id separator ',') from clone_tail_now.parent", "1:changed,3:gamma,4:delta"},
+				{"select group_concat(concat(id,':',parent_id) order by id separator ',') from clone_tail_now.child", "1:1,3:3,4:4"},
+				{"select group_concat(v order by id separator ',') from clone_tail_now.visible", "changed,gamma,delta"},
+				{"select group_concat(concat(id,':',v) order by id separator ',') from clone_tail_history.parent", "1:alpha,2:beta,3:gamma"},
+				{"select group_concat(concat(id,':',parent_id) order by id separator ',') from clone_tail_history.child", "1:1,2:2,3:3"},
+				{"select group_concat(v order by v separator ',') from clone_tail_now.heap", "alpha,delta"},
+				{"select group_concat(v order by v separator ',') from clone_tail_history.heap", "alpha,beta"},
+			} {
+				var actual string
+				require.NoError(t, db.QueryRowContext(ctx, test.query).Scan(&actual), test.query)
+				require.Equal(t, test.want, actual, test.query)
+			}
+			var id int
+			require.NoError(t, db.QueryRowContext(ctx,
+				"select id from clone_tail_now.parent force index(ix_v) where v='changed'").Scan(&id))
+			require.Equal(t, 1, id)
+		}
+		assertRows(source)
+		require.NoError(t, source.Close())
+		require.NoError(t, target.Close())
+		require.NoError(t, cluster.Stop())
+		require.NoError(t, cluster.Start())
+		source = open(0)
+		assertRows(source)
+		exec(source, "begin")
+		exec(source, "data branch create database clone_tail_aborted from clone_tail_source")
+		exec(source, "rollback")
+		var remains bool
+		require.NoError(t, source.QueryRowContext(ctx,
+			"select exists(select 1 from mo_catalog.mo_database where datname='clone_tail_aborted')").Scan(&remains))
+		require.False(t, remains, "rollback must not publish a partly cloned database")
+		// Mutating the clone must not alter the shared source or its history.
+		exec(source, "update clone_tail_now.parent set v='target-only' where id=1")
+		var value string
+		require.NoError(t, source.QueryRowContext(ctx, "select v from clone_tail_source.parent where id=1").Scan(&value))
+		require.Equal(t, "changed", value)
+		require.NoError(t, source.QueryRowContext(ctx, "select v from clone_tail_history.parent where id=1").Scan(&value))
+		require.Equal(t, "alpha", value)
+		_, err := source.ExecContext(ctx, "insert into clone_tail_now.child values (9,999)")
+		require.Error(t, err, "clone-local foreign keys must still reject a missing parent")
+	})
+}
