@@ -161,9 +161,30 @@ func (r *TableMetaReader) FlushCloneTail(ctx context.Context, destination engine
 			return err
 		}
 	}
-	_, _, attrs, _, _ := colexec.GetSequmsAttrsSortKeyIdxFromTableDef(r.table.tableDef)
+	if len(r.cloneTail.data) == 0 {
+		return nil
+	}
+	// Row writes, like ordinary INSERT, address the destination's physical
+	// column names. Planner names are lowercased and do not name mixed-case
+	// columns in the TN schema; object metadata imports did not need these names.
+	tableDef := destination.GetTableDef(ctx)
+	attrs := make([]string, 0, len(tableDef.Cols))
+	columns := make([]int, 0, len(tableDef.Cols))
+	for _, col := range tableDef.Cols {
+		if col.Name != catalog.Row_ID {
+			index, exists := r.table.tableDef.Name2ColIndex[col.Name]
+			if !exists {
+				return moerr.NewInternalErrorf(ctx, "clone source has no column %q", col.GetOriginCaseName())
+			}
+			attrs = append(attrs, col.GetOriginCaseName())
+			columns = append(columns, int(index))
+		}
+	}
 	for _, bat := range r.cloneTail.data {
-		if err := destination.Write(ctx, bat, attrs); err != nil {
+		// Recreated tables can move a composite key behind later-added columns.
+		// Project a borrowed view into destination order; Write copies it into
+		// the workspace before releaseCloneTail frees the original vectors.
+		if err := destination.Write(ctx, bat.SelectColumns(columns), attrs); err != nil {
 			return err
 		}
 	}

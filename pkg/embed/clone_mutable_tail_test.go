@@ -41,7 +41,7 @@ func TestDataBranchDatabaseMutableTail(t *testing.T) {
 			defer cancel()
 			for _, query := range []string{
 				"drop database if exists clone_tail_now", "drop database if exists clone_tail_history", "drop database if exists clone_tail_aborted",
-				"drop snapshot if exists clone_tail_snapshot", "drop database if exists clone_tail_source",
+				"drop snapshot if exists clone_tail_snapshot", "drop snapshot if exists clone_tail_rows_snapshot", "drop database if exists clone_tail_source",
 			} {
 				_, err := source.ExecContext(cleanup, query)
 				require.NoError(t, err, query)
@@ -49,7 +49,7 @@ func TestDataBranchDatabaseMutableTail(t *testing.T) {
 		}()
 		for _, query := range []string{
 			"create database clone_tail_source",
-			"create table clone_tail_source.parent (id int primary key, v varchar(32), key ix_v(v))",
+			"create table clone_tail_source.parent (ID int primary key, V varchar(32), key ix_v(V))",
 			"create table clone_tail_source.child (id int primary key, parent_id int, foreign key(parent_id) references clone_tail_source.parent(id))",
 			"create table clone_tail_source.heap (v varchar(32))",
 			"insert into clone_tail_source.parent values (1,'alpha'),(2,'beta'),(3,'gamma')",
@@ -67,6 +67,7 @@ func TestDataBranchDatabaseMutableTail(t *testing.T) {
 			"insert into clone_tail_source.child values (4,4)",
 			"delete from clone_tail_source.heap where v='beta'",
 			"insert into clone_tail_source.heap values ('delta')",
+			"create snapshot clone_tail_rows_snapshot for database clone_tail_source",
 		} {
 			exec(source, query)
 		}
@@ -115,5 +116,19 @@ func TestDataBranchDatabaseMutableTail(t *testing.T) {
 		require.Equal(t, "alpha", value)
 		_, err := source.ExecContext(ctx, "insert into clone_tail_now.child values (9,999)")
 		require.Error(t, err, "clone-local foreign keys must still reject a missing parent")
+		exec(source, "restore database sys.clone_tail_source{snapshot='clone_tail_rows_snapshot'}")
+		var restored string
+		require.NoError(t, source.QueryRowContext(ctx,
+			"select group_concat(concat(id,':',v) order by id separator ',') from clone_tail_source.parent").Scan(&restored))
+		require.Equal(t, "1:changed,3:gamma,4:delta", restored)
+		// The catalog's composite key predates later-added columns, so its
+		// source and recreated destination have different physical column orders.
+		exec(source, "data branch create table clone_tail_now.catalog_columns from mo_catalog.mo_columns")
+		var catalogType, clonedType string
+		query := "select concat(hex(atttyp),':',attr_has_generated,':',ifnull(hex(attr_generated),'NULL')) from %s " +
+			"where att_database='mo_catalog' and att_relname='mo_tables' and attname='relname'"
+		require.NoError(t, source.QueryRowContext(ctx, fmt.Sprintf(query, "mo_catalog.mo_columns")).Scan(&catalogType))
+		require.NoError(t, source.QueryRowContext(ctx, fmt.Sprintf(query, "clone_tail_now.catalog_columns")).Scan(&clonedType))
+		require.Equal(t, catalogType, clonedType)
 	})
 }
