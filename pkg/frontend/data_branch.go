@@ -1600,6 +1600,7 @@ func checkDataBranchPrimaryKeyCompatibilityWithResolver(
 func dataBranchColumnTypeAttributesEqual(left, right plan.Type) bool {
 	return left.Width == right.Width &&
 		plan2.ColumnStorageScalesEqual(&left, &right) &&
+		left.EnumCollation == right.EnumCollation &&
 		types.EnumMembersEqual(left.Enumvalues, left.EnumEncoding, right.Enumvalues, right.EnumEncoding) &&
 		left.AutoIncr == right.AutoIncr &&
 		left.NotNullable == right.NotNullable
@@ -1749,6 +1750,7 @@ func isDataBranchLogicalTypeEquivalent(left, right plan.Type) bool {
 func isDataBranchStorageTypeEquivalent(left, right plan.Type) bool {
 	return left.Width == right.Width &&
 		plan2.ColumnStorageScalesEqual(&left, &right) &&
+		left.EnumCollation == right.EnumCollation &&
 		types.EnumMembersEqual(left.Enumvalues, left.EnumEncoding, right.Enumvalues, right.EnumEncoding) &&
 		left.NotNullable == right.NotNullable &&
 		left.AutoIncr == right.AutoIncr
