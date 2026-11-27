@@ -15,7 +15,6 @@
 package compile
 
 import (
-	"context"
 	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -125,11 +124,11 @@ func (s *Scope) runVectorQueryScope(c *Compile) (err error) {
 	}
 	var wg sync.WaitGroup
 	var claimed [3]bool
-	var results [3]scopeRunResult
+	var results [3]error
 	done := [3]chan struct{}{make(chan struct{}), make(chan struct{}), make(chan struct{})}
 	finish := func(i int, branchErr error) {
 		s.cancelMergeSiblingsOnError(branchErr)
-		results[i] = scopeRunResult{err: branchErr, classified: true}
+		results[i] = branchErr
 		close(done[i])
 	}
 	start := func(i int) error {
@@ -138,11 +137,11 @@ func (s *Scope) runVectorQueryScope(c *Compile) (err error) {
 		}
 		branch := s.PreScopes[i]
 		failStart := func(err error) {
-			terminal, _ := normalizeScopeRunError(err, branch.Proc.Ctx, scopeRunQueryContext(branch.Proc))
-			cleanUnstartedVectorScope(branch, c, err)
-			finish(i, terminal)
+			outcome := scopeExecutionError(branch.Proc, err)
+			cleanUnstartedVectorScope(branch, c, outcome)
+			finish(i, outcome)
 		}
-		startErr := context.Cause(s.Proc.Ctx)
+		startErr := moerr.PipelineContextError(s.Proc.Ctx)
 		if startErr == nil {
 			startErr = func() (initErr error) {
 				defer func() {
@@ -189,10 +188,9 @@ func (s *Scope) runVectorQueryScope(c *Compile) (err error) {
 		}
 		select {
 		case <-done[i]:
-			result, _ := results[i].resolveCancelCause()
-			return result.err
+			return results[i]
 		case <-s.Proc.Ctx.Done():
-			return context.Cause(s.Proc.Ctx)
+			return moerr.PipelineContextError(s.Proc.Ctx)
 		}
 	}
 	selector.SetBranches(start, wait)
@@ -203,21 +201,18 @@ func (s *Scope) runVectorQueryScope(c *Compile) (err error) {
 		// 自底向上发布终态，使每个 merge 只等待确实存在的清理发送者。
 		for i, branch := range s.PreScopes {
 			if !claimed[i] {
-				cleanUnstartedVectorScope(branch, c, context.Canceled)
+				cleanUnstartedVectorScope(branch, c, err)
 			}
 		}
 		wg.Wait()
 		// 未启动 reader 不会 Prepare，不能靠它的上一代 released 标记
 		// 释放本代所有权。确认全部分支清理完成后由执行域关闭本代 source。
 		selector.Source.Close()
-		result := scopeRunResult{err: err, classified: true}
 		for i := range claimed {
 			if claimed[i] {
-				result = preferPrimaryScopeResult(result, results[i])
+				err = preferPrimaryScopeError(err, results[i])
 			}
 		}
-		result, _ = result.resolveCancelCause()
-		err = result.err
 	}()
 	return s.ParallelRun(c)
 }
