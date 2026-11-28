@@ -198,7 +198,7 @@ func (obj *baseObject) WaitAppendCommittingBefore(
 	var txns map[string]txnif.TxnReader
 	obj.RLock()
 	err := node.MustMNode().pkIndex.ForeachRowsByKeys(
-		keys.GetDownstreamVector(), keysZM,
+		keys, keysZM,
 		func(row uint32) {
 			appendNode := obj.appendMVCC.GetAppendNodeByRowLocked(row)
 			if appendNode == nil || appendNode.IsAborted() {
@@ -258,7 +258,7 @@ func (obj *baseObject) loadPersistedCommitTS(
 ) (vec containers.Vector, err error) {
 	vec, abort, err := obj.loadPersistedMVCC(ctx, bid)
 	if abort != nil {
-		abort.Close()
+		containers.ReleaseVector(abort)
 	}
 	return vec, err
 }
@@ -297,7 +297,7 @@ func (obj *baseObject) loadPersistedMVCC(
 		vectors[0].Length() != vectors[1].Length() {
 		for _, vec := range vectors {
 			if vec != nil {
-				vec.Close()
+				containers.ReleaseVector(vec)
 			}
 		}
 		err = moerr.NewInternalErrorNoCtxf(
@@ -320,7 +320,7 @@ func validatePersistedCommitTSVectors(
 	}
 	for _, vector := range vectors {
 		if vector != nil {
-			vector.Close()
+			containers.ReleaseVector(vector)
 		}
 	}
 	return nil, moerr.NewInternalErrorNoCtxf(
@@ -525,9 +525,15 @@ func (obj *baseObject) persistedGetDuplicatedRows(
 			uint32(i),
 			mp,
 		)
-		if err == nil || !moerr.IsMoErrCode(err, moerr.OkExpectedPossibleDup) {
+		if err == nil {
 			sels.Free()
 			continue
+		}
+		if !moerr.IsMoErrCode(err, moerr.OkExpectedPossibleDup) {
+			// A failed probe (bloom filter load, candidate bitmap
+			// allocation) proves nothing about the block's keys.
+			sels.Free()
+			return err
 		}
 		err = obj.getDuplicateRowsWithLoad(
 			ctx, txn, keys, sels, rowIDs, uint16(i), filterByCommitTS, from, to, mp)
@@ -566,9 +572,15 @@ func (obj *baseObject) persistedContains(
 			uint32(i),
 			mp,
 		)
-		if err == nil || !moerr.IsMoErrCode(err, moerr.OkExpectedPossibleDup) {
+		if err == nil {
 			sels.Free()
 			continue
+		}
+		if !moerr.IsMoErrCode(err, moerr.OkExpectedPossibleDup) {
+			// A failed probe (bloom filter load, candidate bitmap
+			// allocation) proves nothing about the block's keys.
+			sels.Free()
+			return err
 		}
 		err = obj.containsWithLoad(
 			ctx, txn, keys, sels, uint16(i), isAblk, mp)
@@ -718,9 +730,9 @@ func (obj *baseObject) GetValue(
 			err = moerr.NewNotFoundNoCtx()
 			return
 		}
-		isNull = bat.Vecs[0].IsNull(row)
+		isNull = bat.Vecs[0].IsNull(uint64(row))
 		if !isNull {
-			v = bat.Vecs[0].Get(row)
+			v = bat.Vecs[0].GetValue(row)
 		}
 		return
 	}
@@ -734,9 +746,9 @@ func (obj *baseObject) GetValue(
 		err = moerr.NewNotFoundNoCtx()
 		return
 	}
-	isNull = bat.Vecs[0].IsNull(row)
+	isNull = bat.Vecs[0].IsNull(uint64(row))
 	if !isNull {
-		v = bat.Vecs[0].Get(row)
+		v = bat.Vecs[0].GetValue(row)
 	}
 	bat.Close()
 	return

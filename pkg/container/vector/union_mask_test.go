@@ -15,7 +15,6 @@
 package vector
 
 import (
-	"bytes"
 	"fmt"
 	"math/rand"
 	"strings"
@@ -66,23 +65,6 @@ func appendRawFixed(v *Vector, raw []byte, isNull bool, mp *mpool.MPool) error {
 		v.nsp.Add(uint64(n))
 	}
 	return nil
-}
-
-func requireSameRows(t *testing.T, want, got *Vector) {
-	t.Helper()
-	require.Equal(t, want.Length(), got.Length())
-	for i := 0; i < want.Length(); i++ {
-		require.Equal(t, want.IsNull(uint64(i)), got.IsNull(uint64(i)), "null at %d", i)
-		if want.IsNull(uint64(i)) {
-			continue
-		}
-		if want.GetType().IsVarlen() {
-			require.True(t, bytes.Equal(want.GetBytesAt(i), got.GetBytesAt(i)), "row %d", i)
-		} else {
-			tlen := want.GetType().TypeSize()
-			require.Equal(t, want.data[i*tlen:(i+1)*tlen], got.data[i*tlen:(i+1)*tlen], "row %d", i)
-		}
-	}
 }
 
 func TestUnionByMaskMatchesUnion(t *testing.T) {
