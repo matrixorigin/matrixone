@@ -393,10 +393,22 @@ func (d *DiskCache) memoryBacked(n int64, background bool) bool {
 // and no read joined is dropped instead.
 func (d *DiskCache) startFillsLocked() {
 	f := &d.prefetchObjects
+	// A whole fill of an object with a running fill of a range of it waits until that
+	// fill ends.
+	var blocked []*cacheFill
+	defer func() {
+		for _, p := range blocked {
+			heap.Push(&f.waitingFills, p)
+		}
+	}()
 	for len(f.waitingFills) > 0 && !f.closed {
 		p := f.waitingFills[0]
 		if !p.liveScan() {
 			d.dropLocked(p)
+			continue
+		}
+		if p.whole && f.rangeRunningLocked(p) {
+			blocked = append(blocked, heap.Pop(&f.waitingFills).(*cacheFill))
 			continue
 		}
 		background := !p.isPromoted()
@@ -410,6 +422,17 @@ func (d *DiskCache) startFillsLocked() {
 		p.background = background
 		d.startFillLocked(p)
 	}
+}
+
+// rangeRunningLocked reports whether a fill of a range of the object of p, into the
+// cache of p, is running.
+func (f *prefetchObjects) rangeRunningLocked(p *cacheFill) bool {
+	for _, o := range f.m[p.diskPath] {
+		if o != p && !o.whole && o.index == p.index && o.running && !o.done {
+			return true
+		}
+	}
+	return false
 }
 
 // startFillLocked starts p, taken from the waiting fills, on its own goroutine. Its

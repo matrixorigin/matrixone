@@ -424,6 +424,27 @@ func TestS3FSRangeReadCachesItsEntriesNotItsPrefetchObject(t *testing.T) {
 	}, cacheFiles(), "the entries, not the prefetch object's range")
 }
 
+// A read under ColumnPrefetch skips the whole-object preload, with or without
+// SkipFullFilePreloads: storage receives only the range of its entry.
+func TestColumnPrefetchReadSkipsWholeObjectPreload(t *testing.T) {
+	for _, policy := range []Policy{ColumnPrefetch | SkipFullFilePreloads, ColumnPrefetch} {
+		fs, _, data := newPrefetchRangeFS(t, 64<<10, 4096)
+		g := newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
+		fs.server.raw = g
+		vec := &IOVector{FilePath: "object", Policy: policy | SkipMemoryCache,
+			Entries: []IOEntry{{Offset: 10, Size: 16}}}
+		require.NoError(t, fs.Read(context.Background(), vec))
+		require.Equal(t, data[10:26], vec.Entries[0].Data)
+		vec.Release()
+		waitObjectsEnd(fs.diskCache, "object")
+		flushPublishers(fs)
+		g.mu.Lock()
+		ranges := slices.Clone(g.ranges)
+		g.mu.Unlock()
+		require.Equal(t, [][2]int64{{10, 26}}, ranges, "policy %b", policy)
+	}
+}
+
 // A read of a cached range whose file is short or removed returns storage's bytes, and
 // drops the range: the reads after it are served from the range cached again.
 func TestDiskCacheBadRangeFileIsDropped(t *testing.T) {
@@ -2932,6 +2953,60 @@ func TestDeleteEndsWhileFillsOfItsObjectHoldAllRoom(t *testing.T) {
 			require.NoError(t, fs.Delete(deadline, "object"))
 			release()
 			<-read
+		})
+	}
+}
+
+func TestWholePrefetchWaitsForRunningRangeFill(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		whole bool
+	}{
+		{name: "baseline_same_range"},
+		{name: "whole_object_covers_running_range", whole: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, _, data := newPrefetchRangeFS(t, 0, 64)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			storage := newBlackBoxStorage(fs.server.raw, func(_ string, _ int64) bool { return true })
+			fs.server.raw = storage
+			var release sync.Once
+			unblock := func() { release.Do(func() { close(storage.gate) }) }
+			defer unblock()
+
+			req := ObjectPrefetch{FilePath: "object", Size: int64(len(data)),
+				Ranges: []PrefetchRange{{Offset: 8, Size: 8}}}
+			require.NoError(t, fs.PrefetchObject(ctx, req))
+			require.Eventually(t, func() bool {
+				current, _, _ := storage.counts("object")
+				return current == 1
+			}, time.Second, time.Millisecond)
+
+			if tc.whole {
+				req.Ranges = nil
+			}
+			require.NoError(t, fs.PrefetchObject(ctx, req))
+			// A separate prefetch gives the dispatcher an observable unit of work.
+			require.NoError(t, fs.PrefetchObject(ctx, ObjectPrefetch{FilePath: "bystander", Size: 1,
+				Ranges: []PrefetchRange{{Size: 1}}}))
+			require.Eventually(t, func() bool {
+				current, _, _ := storage.counts("bystander")
+				return current == 1
+			}, time.Second, time.Millisecond)
+
+			if tc.whole {
+				// The second request may run on a different goroutine. Once the
+				// whole fill enters storage it overlaps the still-gated range.
+				// A deadline leaves the gate intact until the overlap is observed.
+				require.Never(t, func() bool {
+					_, peak, _ := storage.counts("object")
+					return peak > 1
+				}, 150*time.Millisecond, time.Millisecond, "covering fills made concurrent reads")
+			}
+			_, peak, _ := storage.counts("object")
+			require.Equal(t, 1, peak)
+			unblock()
 		})
 	}
 }

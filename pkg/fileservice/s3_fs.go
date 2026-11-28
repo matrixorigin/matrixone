@@ -875,7 +875,37 @@ func (s *S3FS) writeObject(ctx context.Context, key string, r io.Reader, body io
 	return err
 }
 
-func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
+// Read reads the entries of vector. A read that a delete of its object was counted
+// during is read again, once, without reading the memory cache or the vector's caches
+// and without writing any cache; it returns not found when an entry gave bytes to its
+// caller or when a delete is counted during the second read too.
+func (s *S3FS) Read(ctx context.Context, vector *IOVector) error {
+	path, err := parseFilePathAtService(vector.FilePath, s.name)
+	if err != nil {
+		return s.readOnce(ctx, vector)
+	}
+	deletes := s.deletes.now()
+	if err := s.readOnce(ctx, vector); err != nil || !s.deletes.since(path.File, deletes) {
+		return err
+	}
+	if slices.ContainsFunc(vector.Entries, func(e IOEntry) bool { return e.streams() }) {
+		vector.ReleaseReadResultOnError()
+		return moerr.NewFileNotFoundNoCtx(vector.FilePath)
+	}
+	vector.ReleaseReadResultOnError()
+	policy, caches := vector.Policy, vector.Caches
+	vector.Policy |= SkipMemoryCacheReads | SkipCacheWrites
+	vector.Caches = nil
+	defer func() { vector.Policy, vector.Caches = policy, caches }()
+	deletes = s.deletes.now()
+	if err := s.readOnce(ctx, vector); err != nil || !s.deletes.since(path.File, deletes) {
+		return err
+	}
+	vector.ReleaseReadResultOnError()
+	return moerr.NewFileNotFoundNoCtx(vector.FilePath)
+}
+
+func (s *S3FS) readOnce(ctx context.Context, vector *IOVector) (err error) {
 	if s.diskCache != nil {
 		mark := s.diskCache.readDeletes()
 		for i := range vector.Entries {
@@ -885,7 +915,7 @@ func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
 	vector.indexTier = s.indexObject(vector.Policy)
 	// The disk cache's eviction of whole objects says nothing of an object the index-file
 	// cache keeps.
-	if vector.Policy.Any(NarrowRead) && !vector.Policy.Any(SkipFullFilePreloads) &&
+	if vector.Policy.Any(NarrowRead) && !vector.Policy.SkipsFullFilePreloads() &&
 		!s.indexObjectFillable(vector.Policy) &&
 		s.WholeObjectPreloadSkipped(vector.FilePath, GetPreloadGroup(ctx)) {
 		vector.Policy |= SkipFullFilePreloads
@@ -1322,11 +1352,6 @@ func (s *S3FS) readEntriesIndividually(ctx context.Context, vector *IOVector) er
 	// offsets are beyond an otherwise readable object.
 	// The entries are read by offset, so an entry beyond the object's end is read after
 	// one before it proved the object readable.
-	path, err := parseFilePathAtService(vector.FilePath, s.name)
-	if err != nil {
-		return err
-	}
-	deletes := s.deletes.now()
 	firstValidatedOffset := int64(math.MaxInt64)
 	order := make([]int, 0, len(vector.Entries))
 	for i := range vector.Entries {
@@ -1356,10 +1381,6 @@ func (s *S3FS) readEntriesIndividually(ctx context.Context, vector *IOVector) er
 		if !entry.streams() {
 			firstValidatedOffset = min(firstValidatedOffset, entry.Offset)
 		}
-	}
-	// Entries read across a delete of the object may be of two objects at its path.
-	if len(order) > 1 && s.deletes.since(path.File, deletes) {
-		return moerr.NewFileNotFoundNoCtx(vector.FilePath)
 	}
 	return nil
 }
@@ -2110,6 +2131,8 @@ func (s *S3FS) Delete(ctx context.Context, filePaths ...string) error {
 		}
 		keys = append(keys, s.pathToKey(path.File))
 		s.deletes.deleted(path.File)
+		// Counted again once the delete ends, so a read that ran while it ran reads again.
+		defer s.deletes.deleted(path.File)
 		if s.diskCache != nil {
 			// The delete is counted before its fills stop.
 			s.diskCache.deletes.deleted(s.diskCache.objectKey(path.File))

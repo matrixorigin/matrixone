@@ -649,7 +649,10 @@ func (g *objectStorageServer) doHeld(ctx context.Context, r *requestRoom, req re
 		}
 	}
 	if err := r.resume(ctx); err != nil {
-		return result{}, err
+		// A closed server still makes an abort of a multipart upload, without room.
+		if _, abort := req.(abortMultipartRequest); !abort || err != errServerClosed {
+			return result{}, err
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return result{}, err

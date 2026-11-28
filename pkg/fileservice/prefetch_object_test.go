@@ -1869,7 +1869,13 @@ func TestReadCoveringRangesAcrossDeleteReturnsOneVersion(t *testing.T) {
 			}
 			reads := storage.reads.Load()
 			close(resume)
-			require.NoError(t, <-done)
+			err := <-done
+			if rewrite && moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
+				// The first entry streamed bytes of the deleted version, so the read is
+				// not read again.
+				return
+			}
+			require.NoError(t, err)
 			got := vec.Entries[1].Data
 			if !rewrite {
 				require.Equal(t, v1[half/2:half/2+half], got)
@@ -1879,6 +1885,69 @@ func TestReadCoveringRangesAcrossDeleteReturnsOneVersion(t *testing.T) {
 			require.True(t, bytes.Equal(got, v1[half/2:half/2+half]) || bytes.Equal(got, v2[half/2:half/2+half]),
 				"the bytes of one version: first part v1 %v, second part v2 %v",
 				bytes.Equal(got[:half/2], v1[half/2:half]), bytes.Equal(got[half/2:], v2[half:half/2+half]))
+		})
+	}
+}
+
+// One entry is a disk-cache hit of the deleted version and the other is read from storage
+// after the object is written again: the read is read again or returns not found.
+func TestReadOfCacheHitAndMissAcrossDeleteReturnsOneVersion(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		rewrite bool
+	}{
+		{name: "baseline_cache_hit_and_storage_miss"},
+		{name: "replace_after_cache_hit", rewrite: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, storage, old := newPrefetchRangeFS(t, 0, 64)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			require.Equal(t, old[:1], readRangeOf(t, fs, ColumnPrefetch, 0, 1))
+			before := storage.reads.Load()
+			replacement := bytes.Repeat([]byte{0xff}, len(old))
+			var once sync.Once
+			var replaceErr error
+			decoded := false
+			vec := &IOVector{
+				FilePath: "object",
+				Policy:   ExactColumnsRead | SkipMemoryCache | SkipDiskCacheWrites,
+				Entries: []IOEntry{
+					{Offset: 0, Size: 1, Data: make([]byte, 1), ToCacheData: func(ctx context.Context, r io.Reader, data []byte, alloc CacheDataAllocator) (fscache.Data, error) {
+						once.Do(func() {
+							decoded = true
+							if tc.rewrite {
+								replaceErr = fs.Delete(ctx, "object")
+								if replaceErr == nil {
+									replaceErr = fs.Write(ctx, IOVector{FilePath: "object", Policy: SkipAllCache,
+										Entries: []IOEntry{{Size: int64(len(replacement)), Data: replacement}}})
+								}
+							}
+						})
+						return CacheOriginalData(ctx, r, data, alloc)
+					}},
+					{Offset: 32, Size: 1},
+				},
+			}
+			defer vec.Release()
+
+			err := fs.Read(ctx, vec)
+			require.True(t, decoded)
+			require.NoError(t, replaceErr)
+			if tc.rewrite && moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
+				return
+			}
+			require.NoError(t, err)
+			require.Greater(t, storage.reads.Load(), before, "the uncached entry must reach storage")
+			got := [2]byte{vec.Entries[0].Data[0], vec.Entries[1].Data[0]}
+			oldPair := [2]byte{old[0], old[32]}
+			if !tc.rewrite {
+				require.Equal(t, oldPair, got)
+				return
+			}
+			newPair := [2]byte{replacement[0], replacement[32]}
+			require.Containsf(t, [][2]byte{oldPair, newPair}, got, "read returned mixed bytes %x", got)
 		})
 	}
 }

@@ -379,7 +379,7 @@ func FullFilePreloadSkipped(ctx context.Context, fs FileService, policy Policy, 
 		}
 		return !s.indexObjectFillable(policy)
 	}
-	if policy.Any(SkipFullFilePreloads) {
+	if policy.SkipsFullFilePreloads() {
 		return true
 	}
 	if !policy.Any(NarrowRead) {

@@ -65,8 +65,9 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
 
 - A fill downloads the bytes `[start, end)` of one object into one cache and is identified
   by the object, the cache and the range. A whole object is the range `[0, size)`.
-- Its backing is a memory buffer when the range is at most `disk-prefetch-memory-max` and
-  its memory fits now (see Memory), else a temporary file in its cache.
+- A range fill's backing is a memory buffer when the range is at most
+  `disk-prefetch-memory-max` and its memory fits now (see Memory), else a temporary file in
+  its cache. A whole-object fill is file-backed.
 - Only a whole-object fill splits into parts read at once; a range fill is one part.
 - A fill is waiting, running or ended. All fills, in every state, are in one registry. There
   is no separate prefetch queue, live queue or worker pool; a waiting fill holds no
@@ -102,7 +103,8 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
   never calls another server.
 - **Every request goes through it.** `Do(ctx, request)`: the request is data — read a range
   into a buffer or a fill's file, write bytes or a part, multipart create/complete/abort,
-  list a page, stat, delete, copy — never a function. No other code reaches object storage.
+  list a page, stat, delete, copy — never a function. No other code reaches object storage,
+  except the bucket validation at construction.
 - **Nothing else runs while a request holds room.** No caller code, file, registry, path,
   eviction or publisher work runs inside `Do`; only bytes move and a fill's progress is
   noted.
@@ -116,7 +118,8 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
   stopped.
 - **Retries.** The file service retries; the SDK makes one attempt where the file service
   retries. A retry waits for room again, holding only its own buffer.
-- **Close** closes the server and the pool's idle connections at once.
+- **Close** closes the server and the pool's idle connections at once. A closed server
+  still makes the abort of a multipart upload, without room.
 
 ### Memory (decision)
 
@@ -222,6 +225,17 @@ So nothing waits in a cycle, whatever callers do.
 - **Ignored settings** (`disk-download-max-extra-wait`,
   `disk-prefetch-object-split-downloads`) are logged once per file service.
 - **A read racing a delete** may return "not found", as on main.
+- **A whole-object fill is file-backed.** Memory buffers are for range fills; a whole
+  object splits into parts read at once into one file.
+- **The bucket validation runs before the server exists.** It is the one request made at
+  construction, on the file service's own pool, and the only one outside the server.
+- **A large streamed entry reads its own range.** An entry read through `WriterForRead` or
+  `ReadCloserForRead` that is larger than `disk-prefetch-memory-max` does not join a
+  covering file-backed fill, so its caller gets bytes as they arrive.
+- **`ColumnPrefetch` implies `SkipFullFilePreloads`.** A read that prefetches only its
+  columns never preloads the whole object.
+- **A closed server still aborts multipart uploads.** A write whose part fails after
+  close aborts its upload, so no upload is left open at the provider.
 
 ## Open questions
 

@@ -33,7 +33,8 @@ const (
 	// MemoryCacheNoEvict allows late reads to allocate only unused cache capacity.
 	MemoryCacheNoEvict
 	// ColumnPrefetch marks a read whose prefetches download only the columns it reads,
-	// and which reads exactly its entries, not prefetch ranges around them.
+	// and which reads exactly its entries, not prefetch ranges around them. It skips
+	// full-file preloads.
 	ColumnPrefetch
 	// ExactRead marks a read that reads exactly its entries, not prefetch ranges around
 	// them.
@@ -68,13 +69,19 @@ func (c Policy) Any(policies ...Policy) bool {
 	return false
 }
 
+// SkipsFullFilePreloads reports whether a read under c skips full-file preloads: under
+// SkipFullFilePreloads or ColumnPrefetch.
+func (c Policy) SkipsFullFilePreloads() bool {
+	return c.Any(SkipFullFilePreloads, ColumnPrefetch)
+}
+
 func (c Policy) CacheIOEntry() bool {
 	// cache IOEntry if not caching full file
-	return c.Any(SkipFullFilePreloads)
+	return c.SkipsFullFilePreloads()
 }
 
 func (c Policy) CacheFullFile() bool {
-	return !c.Any(SkipFullFilePreloads)
+	return !c.SkipsFullFilePreloads()
 }
 
 // wholeRead reports whether a read under c may read its whole object to cache it: an

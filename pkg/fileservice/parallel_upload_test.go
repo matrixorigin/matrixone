@@ -17,11 +17,13 @@ package fileservice
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -236,6 +238,75 @@ func TestS3FSWriteInParts(t *testing.T) {
 				require.Equal(t, int64(1), storage.most.Load())
 			}
 			require.True(t, storage.creates[0].Equal(expire), "expire is passed")
+		})
+	}
+}
+
+var errUploadPartFailed = errors.New("upload part failed")
+
+// abortedPartStorage is part storage whose upload of a part waits for proceed and then
+// fails, and that records whether an upload it created is still active.
+type abortedPartStorage struct {
+	*partStorage
+	started chan struct{}
+	proceed chan struct{}
+	active  atomic.Bool
+}
+
+func (s *abortedPartStorage) createMultipart(ctx context.Context, key string, expiry *time.Time) (string, error) {
+	s.active.Store(true)
+	return s.partStorage.createMultipart(ctx, key, expiry)
+}
+
+func (s *abortedPartStorage) uploadPart(context.Context, string, string, int32, io.ReaderAt, int64) (string, error) {
+	close(s.started)
+	<-s.proceed
+	return "", errUploadPartFailed
+}
+
+func (s *abortedPartStorage) abortMultipart(ctx context.Context, _, _ string) error {
+	s.served(ctx)
+	s.active.Store(false)
+	return nil
+}
+
+func TestFailedUploadIsAbortedAfterClose(t *testing.T) {
+	for _, closeService := range []bool{false, true} {
+		name := "server_open"
+		if closeService {
+			name = "close_during_part"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := context.Background()
+				storage := &abortedPartStorage{
+					partStorage: newPartStorage(), started: make(chan struct{}), proceed: make(chan struct{}),
+				}
+				fs := newPartFS(t, storage, ParallelOff, 1)
+				defer fs.Close(ctx)
+				release := sync.OnceFunc(func() { close(storage.proceed) })
+				defer release()
+				data := bytes.Repeat([]byte{'x'}, int(minMultipartPartSize)+1)
+				done := make(chan error, 1)
+				go func() {
+					done <- fs.Write(ctx, IOVector{
+						FilePath: "object", Entries: []IOEntry{{Size: int64(len(data)), Data: data}},
+					})
+				}()
+				<-storage.started
+				require.True(t, storage.active.Load())
+				if closeService {
+					fs.Close(ctx)
+				}
+				release()
+				require.ErrorIs(t, <-done, errUploadPartFailed)
+				require.False(t, storage.active.Load(), "the upload is aborted")
+				var outside int64
+				if closeService {
+					outside = 1
+				}
+				require.Equal(t, outside, storage.outside.Load(), "only the abort after close runs without room")
+			})
 		})
 	}
 }
