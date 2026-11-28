@@ -35,7 +35,7 @@ func benchFilterBlock(b *testing.B, selected bool) {
 	tc := makeTestCases(b)[0] // a > 10
 	proc := tc.proc
 	mp := proc.Mp()
-	bat := batch.New([]string{"a", "b", "c"})
+	bat := batch.NewWithSize(3)
 	bat.Vecs[0] = vector.NewVec(types.T_int32.ToType(), mp)
 	bat.Vecs[1] = vector.NewVec(types.T_int64.ToType(), mp)
 	bat.Vecs[2] = vector.NewVec(types.T_varchar.ToType(), mp)

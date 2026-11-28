@@ -15,7 +15,6 @@
 package vector
 
 import (
-	"bytes"
 	"fmt"
 	"math/rand"
 	"strings"
@@ -67,23 +66,6 @@ func appendRawFixed(v *Vector, raw []byte, isNull bool, mp *mpool.MPool) error {
 		v.nsp.Add(uint64(n))
 	}
 	return nil
-}
-
-func requireSameRows(t *testing.T, want, got *Vector) {
-	t.Helper()
-	require.Equal(t, want.Length(), got.Length())
-	for i := 0; i < want.Length(); i++ {
-		require.Equal(t, want.IsNull(uint64(i)), got.IsNull(uint64(i)), "null at %d", i)
-		if want.IsNull(uint64(i)) {
-			continue
-		}
-		if want.GetType().IsVarlen() {
-			require.True(t, bytes.Equal(want.GetBytesAt(i), got.GetBytesAt(i)), "row %d", i)
-		} else {
-			tlen := want.GetType().TypeSize()
-			require.Equal(t, want.data[i*tlen:(i+1)*tlen], got.data[i*tlen:(i+1)*tlen], "row %d", i)
-		}
-	}
 }
 
 func TestUnionByMaskMatchesUnion(t *testing.T) {
@@ -208,6 +190,76 @@ func TestUnionByMaskConstAndSelf(t *testing.T) {
 	mask.Free()
 	empty.Free()
 	require.Zero(t, mp.CurrNB())
+}
+
+// The area a varlena gather reserves is bounded by the selected rows'
+// out-of-line payload, not by the source's whole area: neither large
+// unselected values nor a window's parent payload count against the pool.
+func TestUnionByMaskVarlenaReservesSelectedPayload(t *testing.T) {
+	src := mpool.MustNewZero()
+	big := strings.Repeat("x", 60<<10)
+	const n = 100
+
+	// 20 unselected 60 KiB values, 80 selected inline values: a dense mask
+	// whose selected rows need no area at all.
+	vec := NewVec(types.T_varchar.ToType(), src)
+	var mask bitmap.Bitmap
+	mask.Init(src)
+	require.NoError(t, mask.InitWithSize(n, src))
+	for i := 0; i < n; i++ {
+		v := fmt.Sprintf("s%d", i)
+		if i%5 == 0 {
+			v = big
+		} else {
+			mask.Add(uint64(i))
+		}
+		require.NoError(t, AppendBytes(vec, []byte(v), false, src))
+	}
+
+	// A window of 10 inline rows over a parent whose area holds 40 large values.
+	parent := NewVec(types.T_varchar.ToType(), src)
+	for i := 0; i < 50; i++ {
+		v := big
+		if i >= 40 {
+			v = fmt.Sprintf("w%d", i)
+		}
+		require.NoError(t, AppendBytes(parent, []byte(v), false, src))
+	}
+	win, err := parent.Window(40, 50)
+	require.NoError(t, err)
+	var all bitmap.Bitmap
+	all.Init(src)
+	require.NoError(t, all.InitWithSize(10, src))
+	all.AddRange(0, 9) // dense, but not every row: every row takes UnionBatch
+
+	for _, c := range []struct {
+		name string
+		w    *Vector
+		mask *bitmap.Bitmap
+	}{{"unselected large values", vec, &mask}, {"window of a large parent", win, &all}} {
+		t.Run(c.name, func(t *testing.T) {
+			mp, err := mpool.NewMPool("union-mask-cap", 1<<20, 0)
+			require.NoError(t, err)
+			dst := NewVec(types.T_varchar.ToType(), mp)
+			require.NoError(t, dst.UnionByMask(c.w, c.mask, mp))
+			require.Equal(t, c.mask.Count(), dst.Length())
+			out := 0
+			for r := 0; r < c.w.Length(); r++ {
+				if c.mask.Contains(uint64(r)) {
+					require.Equal(t, c.w.GetStringAt(r), dst.GetStringAt(out), "row %d", r)
+					out++
+				}
+			}
+			dst.Free(mp)
+			require.Zero(t, mp.CurrNB())
+		})
+	}
+	all.Free()
+	mask.Free()
+	win.Free(src)
+	parent.Free(src)
+	vec.Free(src)
+	require.Zero(t, src.CurrNB())
 }
 
 func BenchmarkUnionByMask(b *testing.B) {

@@ -59,7 +59,7 @@ func TestCompactIntoGathersThroughRowList(t *testing.T) {
 		out := batch.NewWithSize(len(vecs))
 		copy(out.Vecs, vecs)
 		out.SetRowCount(n)
-		out.SetSelection(n, sel)
+		out.SetSelection(sel)
 		var s selectionState
 		compact, err := s.compactInto(out, mp)
 		require.NoError(t, err)

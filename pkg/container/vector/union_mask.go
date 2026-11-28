@@ -240,19 +240,16 @@ func (v *Vector) unionVarlenByMask(w *Vector, mask *bitmap.Bitmap, rows, cnt int
 		nw = newNullWords(w)
 	}
 	words := maskWords(mask, rows)
-	// Grow the area once for the selected non-NULL, non-inline values. When
-	// most rows are selected, w's whole area is a close bound and saves a
-	// pass over the selection.
-	total := len(w.area)
-	if 4*cnt < 3*rows {
-		total = 0
-		for i := 0; i < words; i++ {
-			base := 64 * i
-			for m := selectedWord(&mr, i, words, rows) &^ nw.word(i); m != 0; m &= m - 1 {
-				if s := &wCol[base+bits.TrailingZeros64(m)]; !s.IsSmall() {
-					_, l := s.OffsetLen()
-					total += int(l)
-				}
+	// Grow the area once, by exactly the payload of the selected non-NULL,
+	// out-of-line values. len(w.area) is no bound: it also holds unselected
+	// values and, for a window, the payload of the whole parent vector.
+	total := 0
+	for i := 0; i < words; i++ {
+		base := 64 * i
+		for m := selectedWord(&mr, i, words, rows) &^ nw.word(i); m != 0; m &= m - 1 {
+			if s := &wCol[base+bits.TrailingZeros64(m)]; !s.IsSmall() {
+				_, l := s.OffsetLen()
+				total += int(l)
 			}
 		}
 	}
