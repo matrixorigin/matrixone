@@ -355,6 +355,30 @@ func TestReview6095AuthoredPaginationSortBindingWitness(t *testing.T) {
 			// neighbor covering the supported route.
 			probe(t, "used window partition", "(with k147x as (select 1 as a union all select 2 as a) select a from k147x limit 2) order by a * (select -1 s from (select 0 as w, 1 as z) dw window wnd as (partition by (select max(v) from k147x)))", []int{2, 1})
 		})
+		t.Run("clause_free_terminal_adoption_keeps_authored_scalar_scope", func(t *testing.T) {
+			// glm262 (review 6099799740): a clause-free subject whose paren
+			// chain declares its own WITH must not adopt the enclosing
+			// ORDER/LIMIT at that terminal when the sort expression's
+			// subquery could be captured by the nested declaration: the
+			// authored scalar keeps its physical owner (MAX(v) = -1, so the
+			// ascending page picks a = 2 first), never the inner CTE's 1.
+			// The schema-qualified twin and the no-nested-WITH control keep
+			// their authored results untouched.
+			probe(t, "review 6099799740 nested-with terminal", "select ((with x as (select 1 as a union all select 2 as a) (with k147x as (select 1 as v) select a from x) order by a * (select max(v) from k147x) limit 2) limit 1)", []int{2})
+			probe(t, "review 6099799740 nested-with terminal qualified", "select ((with x as (select 1 as a union all select 2 as a) (with k147x as (select 1 as v) select a from x) order by a * (select max(v) from r6095_sort_db.k147x) limit 2) limit 1)", []int{2})
+			probe(t, "review 6099799740 no nested with control", "select ((with x as (select 1 as a union all select 2 as a) (select a from x) order by a * (select max(v) from k147x) limit 2) limit 1)", []int{2})
+		})
+		t.Run("two_depth_terminal_adoption_covers_crossed_with_holders", func(t *testing.T) {
+			// glm263 (review 6099799740 follow-up): the terminal-adoption
+			// destination crosses EVERY ParenSelect level, so a declaration
+			// hidden below an unrelated intermediate WITH is a capture
+			// candidate exactly like a first-level one: the authored scalar
+			// keeps the physical k147x (v = -1) and the page picks a = 2,
+			// never the deeper CTE's 1. The qualified twin and the plain
+			// one-depth review shape stay untouched.
+			probe(t, "review 6099799740 two-depth crossed with", "select ((with x as (select 1 as a union all select 2 as a) (with y as (select 0 as z) (with k147x as (select 1 as v) select a from x)) order by a * (select max(v) from k147x) limit 2) limit 1)", []int{2})
+			probe(t, "review 6099799740 two-depth crossed with qualified", "select ((with x as (select 1 as a union all select 2 as a) (with y as (select 0 as z) (with k147x as (select 1 as v) select a from x)) order by a * (select max(v) from r6095_sort_db.k147x) limit 2) limit 1)", []int{2})
+		})
 		t.Run("declaration_body_orders_keep_native_capture_semantics", func(t *testing.T) {
 			// glm253: the earlier CTE body's unqualified homonym resolves to
 			// the local WITH's own k147x declaration at EVERY lexical

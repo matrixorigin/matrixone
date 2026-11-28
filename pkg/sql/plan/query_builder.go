@@ -6785,7 +6785,7 @@ func ordinaryPaginationWrap(s *tree.Select, captureOrigins bool, exportOwner *tr
 		// declines only on that concrete name collision: innocuous scalars
 		// such as (select 0), and subqueries reading unrelated physical
 		// tables, keep composing beside unprojected local sort names.
-		ordersSubqueryShadowCTE := func(orderBy tree.OrderBy, subject *tree.Select, region *tree.Select, regionWith *tree.With) bool {
+		ordersSubqueryShadowCTE := func(orderBy tree.OrderBy, subject *tree.Select, region *tree.Select, regionWith *tree.With, crossParenChain bool) bool {
 			// Declarations from every holder: the region root's own WITH (the
 			// paren walk intentionally leaves it attached to s), the pre-pass
 			// stageWith and the subject chain itself - glm250's typed dump
@@ -6807,6 +6807,30 @@ func ordinaryPaginationWrap(s *tree.Select, captureOrigins bool, exportOwner *tr
 			add(regionWith)
 			if region != nil {
 				add(region.With)
+			}
+			// Review 6099799740 follow-up: the terminal-adoption destination
+			// moves the stage's clauses through EVERY ParenSelect child to
+			// the innermost select, mirroring the destination loop below,
+			// so each crossed level's own WITH is a newly reached holder
+			// exactly like the top one - a two-depth chain can hide the
+			// colliding declaration below an unrelated intermediate WITH,
+			// where the authored subquery keeps its physical owner only if
+			// the adoption declines. The own-limit route keeps its
+			// distinct destination at the subject's own page level and
+			// crosses none of these deeper holders, so it passes false and
+			// keeps exactly its established candidate set; a declaration
+			// the stage's authored scope already owns stays outside this
+			// chain walk and keeps its existing resolution either way.
+			if crossParenChain && subject != nil {
+				dest := subject
+				for {
+					paren, okD := dest.Select.(*tree.ParenSelect)
+					if !okD || paren.Select == nil {
+						break
+					}
+					dest = paren.Select
+					add(dest.With)
+				}
 			}
 			if len(names) == 0 {
 				return false
@@ -7116,7 +7140,7 @@ func ordinaryPaginationWrap(s *tree.Select, captureOrigins bool, exportOwner *tr
 		// authored outer page, so their subqueries retain the outer scope.
 		ownLimitCompose := limit == nil && len(orderBy) > 0 &&
 			subject.Limit != nil && len(subject.OrderBy) == 0 &&
-			!ordersSubqueryShadowCTE(orderBy, subject, s, stageWith)
+			!ordersSubqueryShadowCTE(orderBy, subject, s, stageWith, false)
 		chk := subject
 		for {
 			if (chk.Limit != nil || len(chk.OrderBy) > 0) &&
@@ -7132,6 +7156,22 @@ func ordinaryPaginationWrap(s *tree.Select, captureOrigins bool, exportOwner *tr
 				break
 			}
 			chk = paren.Select
+		}
+		if !ownLimitCompose && ordersSubqueryShadowCTE(orderBy, subject, s, stageWith, true) {
+			// Review 6099799740: the clause-free terminal adoption shares
+			// the exact capture invariant ownLimitCompose already enforces
+			// above. Adopting the stage's clauses at the chain's terminal
+			// moves them inside every parenthesized layer the subject
+			// carries - inside any paren's own WITH scope - so a sort
+			// subquery whose authored owner is an outer or physical relation
+			// would silently re-home onto a same-name CTE declared by the
+			// nested chain (the wrong-row shape: the ORDER BY scalar reading
+			// an inner CTE's 1 instead of the physical table's -1). Decline
+			// the adoption, keep the ordinary enclosing page composition,
+			// and let the subquery keep its authored lexical scope. Only
+			// capturing shapes decline here; a clause-free subject without
+			// such declarations still adopts its clauses exactly as before.
+			return nil, nil, false
 		}
 		content, memo := cloneTreeSelectCorrespondence(subject, capture)
 		if content == nil {
