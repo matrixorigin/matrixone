@@ -31,9 +31,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1914,4 +1916,198 @@ func TestDebugPrefetchObjectsListsWaitingObjects(t *testing.T) {
 	release()
 	require.Eventually(t, func() bool { return !strings.Contains(page(), objectPath) }, 5*time.Second, time.Millisecond,
 		"an object that ended is not listed")
+}
+
+func TestSparseIndexReadDoesNotJoinDiskFill(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		sizes []IOEntry
+	}{
+		{name: "baseline_single_entry", sizes: []IOEntry{{Offset: 0, Size: 16}}},
+		{name: "sparse_entries", sizes: []IOEntry{{Offset: 0, Size: 16}, {Offset: 64, Size: 16}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := context.Background()
+				fs, _, data := newIndexObjectFS(t, true)
+				fs.server.memoryLimit = 1 << 20
+				var first atomic.Bool
+				storage := newBlackBoxStorage(fs.server.raw, func(_ string, offset int64) bool {
+					return offset == 0 && first.CompareAndSwap(false, true)
+				})
+				fs.server.raw = storage
+				unblock := sync.OnceFunc(func() { close(storage.gate) })
+				defer unblock()
+
+				require.NoError(t, fs.PrefetchObject(ctx, ObjectPrefetch{
+					FilePath: "object", Size: int64(len(data)), Ranges: []PrefetchRange{{Offset: 0, Size: 32}},
+				}))
+				synctest.Wait()
+				active, _, opens := storage.counts(fs.pathToKey("object"))
+				require.Equal(t, 1, active, "disk cache prefetch must be held in storage")
+				require.Equal(t, 1, opens)
+
+				vec := &IOVector{
+					FilePath: "object",
+					Policy:   IndexFileObject | ExactColumnsRead | SkipMemoryCache,
+					Entries:  slices.Clone(tc.sizes),
+				}
+				for i := range vec.Entries {
+					vec.Entries[i].Data = make([]byte, vec.Entries[i].Size)
+				}
+				defer vec.Release()
+				done := make(chan error, 1)
+				go func() { done <- fs.Read(ctx, vec) }()
+				synctest.Wait()
+				var err error
+				var returned bool
+				select {
+				case err = <-done:
+					returned = true
+				default:
+				}
+				unblock()
+				if !returned {
+					err = <-done
+				}
+				require.NoError(t, err)
+				for _, entry := range vec.Entries {
+					require.Equal(t, data[entry.Offset:entry.Offset+entry.Size], entry.Data)
+				}
+				require.True(t, returned, "index read waited for the disk-cache fill")
+			})
+		})
+	}
+}
+
+func TestCloseStopsFillOfSharedDecodeRead(t *testing.T) {
+	for _, share := range []bool{false, true} {
+		name := "baseline_unshared_read"
+		if share {
+			name = "shared_decode_read"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := context.Background()
+				readCtx, cancelRead := context.WithCancel(context.WithValue(ctx, ioEntryAllocatorKey{}, &limitedReadAllocator{successes: 1}))
+				defer cancelRead()
+				fs, _ := newSharedDecodeDiskFillFS(t, CacheCallbacks{}, false)
+				fs.server.memoryLimit = 1 << 20
+				var first atomic.Bool
+				g := newBlackBoxStorage(fs.server.raw, func(string, int64) bool {
+					return first.CompareAndSwap(false, true)
+				})
+				fs.server.raw = g
+				release := sync.OnceFunc(func() { close(g.gate) })
+				defer release()
+				require.NoError(t, fs.PrefetchObject(ctx, ObjectPrefetch{
+					FilePath: "columns", Size: 3, Ranges: []PrefetchRange{{Offset: 0, Size: 3}},
+				}))
+				synctest.Wait()
+				key := fs.pathToKey("columns")
+				active, _, opened := g.counts(key)
+				require.Equal(t, 1, active)
+				require.Equal(t, 1, opened)
+
+				entry := IOEntry{Size: 3, CachedDataSize: 3, ToCacheData: func(_ context.Context, _ io.Reader, data []byte, _ CacheDataAllocator) (fscache.Data, error) {
+					return NewBytes(bytes.Clone(data)), nil
+				}}
+				if share {
+					entry.DecodeSharing = DecodeSharing{Codec: "review-copy"}
+				}
+				vec := &IOVector{FilePath: "columns", Policy: ExactColumnsRead, Entries: []IOEntry{entry}}
+				defer vec.Release()
+				done := make(chan error, 1)
+				go func() { done <- fs.Read(readCtx, vec) }()
+				synctest.Wait()
+				require.Empty(t, done, "read must be waiting for the held fill")
+				fs.Close(ctx)
+				synctest.Wait()
+				active, _, _ = g.counts(key)
+				returned := len(done) == 1
+				cancelRead()
+				<-done
+				release()
+				require.True(t, active == 0 && returned, "after Close: active storage fills=%d, read returned=%v", active, returned)
+			})
+		})
+	}
+}
+
+var errSplitHeadFailed = errors.New("storage failed in the first half")
+
+type splitGateStorage struct {
+	ObjectStorage
+	split      int64
+	head, tail chan struct{}
+	failHead   bool
+	firstTail  atomic.Bool
+}
+
+func (s *splitGateStorage) Read(ctx context.Context, key string, start, end *int64) (io.ReadCloser, error) {
+	switch {
+	case *start == 0:
+		select {
+		case <-s.head:
+			if s.failHead {
+				return nil, errSplitHeadFailed
+			}
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	case *start == s.split && s.firstTail.CompareAndSwap(false, true):
+		select {
+		case <-s.tail:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return s.ObjectStorage.Read(ctx, key, start, end)
+}
+
+func TestJoinedWholeFillFailureOutsideReadIsNotReturned(t *testing.T) {
+	for _, failHead := range []bool{false, true} {
+		name := "baseline_both_parts_succeed"
+		if failHead {
+			name = "first_half_fails"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const split = 128 << 10
+				ctx := context.Background()
+				fs, _, data := newObjectSplitFS(t, objectSplitConfig{parts: 2, min: split}, 2*split)
+				fs.server.memoryLimit = 1
+				g := &splitGateStorage{
+					ObjectStorage: fs.server.raw, split: split,
+					head: make(chan struct{}), tail: make(chan struct{}), failHead: failHead,
+				}
+				fs.server.raw = g
+				head := sync.OnceFunc(func() { close(g.head) })
+				tail := sync.OnceFunc(func() { close(g.tail) })
+				defer head()
+				defer tail()
+				require.NoError(t, fs.PrefetchObject(ctx, ObjectPrefetch{FilePath: "object", Size: 2 * split}))
+				synctest.Wait()
+				require.True(t, g.firstTail.Load(), "the tail request must be held in storage")
+				vec := &IOVector{
+					FilePath: "object",
+					Policy:   ExactColumnsRead | SkipMemoryCache,
+					Entries:  []IOEntry{{Offset: split, Size: 16, Data: make([]byte, 16)}},
+				}
+				defer vec.Release()
+				done := make(chan error, 1)
+				go func() { done <- fs.Read(ctx, vec) }()
+				synctest.Wait()
+				require.Empty(t, done, "the read must be waiting for the tail")
+				head()
+				if !failHead {
+					tail()
+				}
+				synctest.Wait()
+				tail()
+				require.NoError(t, <-done, "the requested tail remains readable from storage")
+				require.Equal(t, data[split:split+16], vec.Entries[0].Data)
+			})
+		})
+	}
 }

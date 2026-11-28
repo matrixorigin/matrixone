@@ -58,6 +58,10 @@ type objectDownload struct {
 	served      int64         // bytes readers took from the download before credited
 	credited    bool          // the cached file counts the bytes readers take
 	credit      func(n int64) // counts n bytes read toward the published file
+
+	// failedStart and failedEnd, when failedEnd is set, are the bytes of the part whose
+	// read failed with err.
+	failedStart, failedEnd int64
 }
 
 // downloadPart is a range of the object a download writes from its start.
@@ -417,11 +421,24 @@ func readFailure(ctx context.Context, filePath string, origin errOrigin, err err
 	return objectReadError(err, filePath)
 }
 
-// failure returns the failed read of object storage that ended the download, or nil.
-func (o *objectDownload) failure() error {
+// failure returns the failed read of object storage that ended the download, when it
+// was a read of the bytes [off, end), or nil.
+func (o *objectDownload) failure(off, end int64) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	if o.failedEnd > 0 && (end <= o.failedStart || off >= o.failedEnd) {
+		return nil
+	}
 	return o.err
+}
+
+// failPart records that the read of the part with the bytes [start, end) failed.
+func (o *objectDownload) failPart(start, end int64) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.failedEnd == 0 {
+		o.failedStart, o.failedEnd = start, end
+	}
 }
 
 // hasBytes reports whether the download wrote the bytes in [off, end), or may still.
@@ -732,6 +749,9 @@ func copyParts(ctx context.Context, f *os.File, download *objectDownload, src *o
 				defer close(leadDone)
 			}
 			if _, errs[i] = copyPart(ctx, f, download, src, i, bounds[i], bounds[i+1]); errs[i] != nil {
+				if !errors.Is(errs[i], context.Canceled) {
+					download.failPart(bounds[i], bounds[i+1])
+				}
 				cancel()
 			}
 		}()
@@ -839,7 +859,7 @@ func (d *DiskCache) readDownloadEntry(ctx context.Context, p *cacheFill, o *obje
 	} else {
 		d.promoteObject(p)
 		if _, ok := o.waitFor(ctx, entry.Offset-base, end-base); !ok {
-			if err := readFailure(ctx, vector.FilePath, fromSource, cmp.Or(ctx.Err(), o.failure())); err != nil {
+			if err := readFailure(ctx, vector.FilePath, fromSource, cmp.Or(ctx.Err(), o.failure(entry.Offset-base, end-base))); err != nil {
 				return true, false, &failingReadError{err: err}
 			}
 			metric.FSDiskCacheDownloadReadStoppedCounter.Inc()

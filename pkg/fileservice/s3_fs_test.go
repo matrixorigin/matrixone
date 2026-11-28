@@ -3379,7 +3379,8 @@ func TestS3FSSparseDiskFallbackErrors(t *testing.T) {
 		}{
 			{name: "first 416", first: 9 << 20, second: 25 << 20, firstErr: rangeStatusError{}, opens: 1},
 			{name: "later 416", first: 9 << 20, second: 25 << 20, secondErr: rangeStatusError{}, unexpected: true, opens: 2, closes: 1},
-			{name: "lower 416", first: 25 << 20, second: 9 << 20, secondErr: rangeStatusError{}, opens: 2, closes: 1},
+			// The entries are read by offset: the lower one is read first.
+			{name: "lower 416", first: 25 << 20, second: 9 << 20, firstErr: rangeStatusError{}, opens: 1, offsets: []int64{9 << 20}},
 			{name: "cached first 416", first: 9 << 20, second: 25 << 20, firstErr: rangeStatusError{}, hit: true, opens: 1},
 			{name: "cached later 416", first: 9 << 20, second: 25 << 20, secondErr: rangeStatusError{}, hit: true, unexpected: true, opens: 2, closes: 1},
 			{name: "same offset 416", first: 9 << 20, second: 9 << 20, secondErr: rangeStatusError{}, sameOffset: true, opens: 2, closes: 1},
@@ -5904,5 +5905,182 @@ func TestS3FSZeroSizedEntryReadsNoFullObject(t *testing.T) {
 		vec := &IOVector{FilePath: "foo/bar", Entries: entries}
 		require.False(t, fs.shouldStreamFullObjectToDiskCache(vec))
 		require.False(t, fs.willCacheFullObject(vec))
+	}
+}
+
+func TestBrokenEntryFileIsRemoved(t *testing.T) {
+	for _, truncate := range []bool{false, true} {
+		t.Run(map[bool]string{false: "control_missing", true: "truncated"}[truncate], func(t *testing.T) {
+			fs, storage, data := newPrefetchRangeFS(t, 0, 4096)
+			const offset, size = 200, 20
+			d := fs.diskCache
+			read := func() {
+				vec := &IOVector{FilePath: "object", Policy: ExactColumnsRead | SkipMemoryCache,
+					Entries: []IOEntry{{Offset: offset, Size: size, Data: make([]byte, size)}}}
+				defer vec.Release()
+				require.NoError(t, fs.Read(context.Background(), vec))
+				require.Equal(t, data[offset:offset+size], vec.Entries[0].Data)
+				waitObjectsEnd(d, "object")
+				flushPublishers(fs)
+			}
+			read()
+			path := d.pathForIOEntry("object", IOEntry{Offset: offset, Size: size})
+			d.files.closeAll()
+			if truncate {
+				require.NoError(t, os.Truncate(path, size/2))
+			} else {
+				require.NoError(t, os.Remove(path))
+			}
+			read()
+			read()
+			reads := storage.reads.Load()
+			read()
+			require.Equal(t, reads, storage.reads.Load(), "the entry is cached again")
+		})
+	}
+}
+
+func TestSparseReadAcrossDeleteReturnsOneVersion(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		policy  Policy
+		rewrite bool
+	}{
+		{name: "baseline_envelope_with_rewrite", rewrite: true},
+		{name: "baseline_exact_without_rewrite", policy: ExactColumnsRead},
+		{name: "exact_with_rewrite", policy: ExactColumnsRead, rewrite: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			fs, err := NewS3FS(ctx, ObjectStorageArguments{
+				Name: "s3", Endpoint: "disk", Bucket: t.TempDir(),
+			}, DisabledCacheConfig, nil, true, false)
+			require.NoError(t, err)
+			defer fs.Close(ctx)
+
+			put := func(ctx context.Context, version string) error {
+				return fs.Write(ctx, IOVector{
+					FilePath: "object",
+					Policy:   SkipAllCache,
+					Entries:  []IOEntry{{Data: []byte(version), Size: int64(len(version))}},
+				})
+			}
+			require.NoError(t, put(ctx, "aaa"))
+			var rewrite sync.Once
+			var rewriteErr error
+			vec := &IOVector{
+				FilePath: "object",
+				Policy:   SkipAllCache | tc.policy,
+				Entries: []IOEntry{
+					{Offset: 0, Size: 1, ToCacheData: func(ctx context.Context, r io.Reader, data []byte, alloc CacheDataAllocator) (fscache.Data, error) {
+						rewrite.Do(func() {
+							if tc.rewrite {
+								rewriteErr = fs.Delete(ctx, "object")
+								if rewriteErr == nil {
+									rewriteErr = put(ctx, "bbb")
+								}
+							}
+						})
+						return CacheOriginalData(ctx, r, data, alloc)
+					}},
+					{Offset: 2, Size: 1},
+				},
+			}
+			defer vec.Release()
+			err = fs.Read(ctx, vec)
+			require.NoError(t, rewriteErr)
+			if moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
+				return
+			}
+			require.NoError(t, err)
+			got := string(vec.Entries[0].Data) + string(vec.Entries[1].Data)
+			require.Contains(t, []string{"aa", "bb"}, got, "both entries must come from one version")
+		})
+	}
+}
+
+type shortObjectStorage struct{ ObjectStorage }
+
+func (shortObjectStorage) Stat(context.Context, string) (int64, error) { return 3, nil }
+
+func (shortObjectStorage) Read(_ context.Context, _ string, start, end *int64) (io.ReadCloser, error) {
+	const object = "abc"
+	if *start >= int64(len(object)) {
+		return nil, rangeStatusError{}
+	}
+	return io.NopCloser(strings.NewReader(object[*start:min(*end, int64(len(object)))])), nil
+}
+
+func TestSparseReadPastObjectEndIsUnexpectedEOF(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		policy Policy
+		first  int64
+		last   int64
+	}{
+		{name: "baseline_envelope_descending", first: 8, last: 0},
+		{name: "baseline_exact_ascending", policy: ExactColumnsRead, first: 0, last: 8},
+		{name: "exact_descending", policy: ExactColumnsRead, first: 8, last: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			fs, err := NewS3FS(ctx, ObjectStorageArguments{
+				Name: "s3", Endpoint: "disk", Bucket: t.TempDir(),
+			}, DisabledCacheConfig, nil, true, false)
+			require.NoError(t, err)
+			defer fs.Close(ctx)
+			fs.server.raw = shortObjectStorage{}
+			vec := &IOVector{
+				FilePath: "object",
+				Policy:   SkipAllCache | tc.policy,
+				Entries:  []IOEntry{{Offset: tc.first, Size: 1}, {Offset: tc.last, Size: 1}},
+			}
+			defer vec.Release()
+			err = fs.Read(ctx, vec)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrUnexpectedEOF), "want unexpected EOF, got %T: %v", err, err)
+		})
+	}
+}
+
+type idleTrackingTransport struct {
+	idle atomic.Bool
+}
+
+func (t *idleTrackingTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	t.idle.Store(true)
+	return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+}
+
+func (t *idleTrackingTransport) CloseIdleConnections() {
+	t.idle.Store(false)
+}
+
+func TestFailedS3FSConstructionClosesTransport(t *testing.T) {
+	for _, failCache := range []bool{false, true} {
+		name := "baseline_successful_construction_then_close"
+		if failCache {
+			name = "failed_cache_initialization"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			useTestTransport(t)
+			transport := new(idleTrackingTransport)
+			httpRoundTripper = transport
+			config := DisabledCacheConfig
+			config.RemoteCacheEnabled = failCache
+			fs, err := NewS3FS(ctx, ObjectStorageArguments{
+				Name: "s3", Endpoint: "http://storage.invalid", Region: "us-east-1",
+				Bucket: "bucket", KeyID: "key", KeySecret: "secret",
+			}, config, nil, false, true)
+			if failCache {
+				require.ErrorContains(t, err, "query client is nil")
+				require.Nil(t, fs)
+			} else {
+				require.NoError(t, err)
+				require.True(t, transport.idle.Load(), "bucket validation must have made an HTTP request")
+				fs.Close(ctx)
+			}
+			require.False(t, transport.idle.Load(), "the per-service transport still owns an idle connection")
+		})
 	}
 }

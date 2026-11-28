@@ -934,7 +934,7 @@ func (p *cacheFill) readAt(ctx context.Context, off int64, dst []byte) error {
 			return err
 		}
 		// A failure that ended the download before it wrote the bytes fails the read.
-		if err := o.failure(); err != nil && !written {
+		if err := o.failure(off-p.start, off-p.start+int64(len(dst))); err != nil && !written {
 			return err
 		}
 		return errPrefetchMissed

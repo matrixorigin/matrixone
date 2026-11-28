@@ -657,7 +657,6 @@ func (d *DiskCache) Read(
 		// try a cached range that contains the entry; rangeOffset is where the entry
 		// starts in it
 		var rangeOffset int64
-		fromRange := false
 		for tried := []string(nil); !openedOK; {
 			r, ok := d.ranges.containing(objectKey(), entry.Offset, entry.Size, tried)
 			if !ok {
@@ -675,7 +674,7 @@ func (d *DiskCache) Read(
 			if newlyOpened {
 				numOpenIOEntry++
 			}
-			diskPath, opened, openedOK, fromRange = r.diskPath, f, true, true
+			diskPath, opened, openedOK = r.diskPath, f, true
 			rangeOffset = entry.Offset - r.offset
 		}
 
@@ -755,9 +754,10 @@ func (d *DiskCache) Read(
 		if readOffset == entry.Offset {
 			d.preloads.read(diskPath, entry.Size)
 		}
-		// Reads of a file kept open share it, so each reads at its own offset.
+		// Reads of a file kept open share it, so each reads at its own offset. A file that
+		// fails the read, an entry's or a range's, is removed.
 		if local, err := d.readEntryFrom(ctx, entry, io.NewSectionReader(file, readOffset, readSize)); err != nil {
-			if local != nil && fromRange {
+			if local != nil {
 				d.dropCachedRange(objectKey(), diskPath, file)
 				closePath(diskPath)
 			}

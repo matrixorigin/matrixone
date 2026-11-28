@@ -60,6 +60,8 @@ type S3FS struct {
 	ioMerger     *IOMerger
 	decodedReads *decodedReadRegistry
 	transports   *httpTransports
+	// deletes counts the deletes of objects, by path at the service.
+	deletes objectDeletes
 
 	parallelMode ParallelMode
 }
@@ -127,6 +129,14 @@ func NewS3FS(
 		transports:      new(httpTransports),
 	}
 	args.transports = fs.transports
+	built := false
+	defer func() {
+		// A file service that fails to build closes the idle connections of its
+		// transports.
+		if !built {
+			fs.transports.closeIdleConnections()
+		}
+	}()
 
 	var err error
 	var storage ObjectStorage
@@ -199,6 +209,7 @@ func NewS3FS(
 		}
 	}
 
+	built = true
 	return fs, nil
 }
 
@@ -1309,19 +1320,33 @@ func (s *S3FS) readEntriesIndividually(ctx context.Context, vector *IOVector) er
 	// request, without fetching the potentially much larger sparse envelope.
 	// Only a fully consumed and validated buffered entry proves that later
 	// offsets are beyond an otherwise readable object.
+	// The entries are read by offset, so an entry beyond the object's end is read after
+	// one before it proved the object readable.
+	path, err := parseFilePathAtService(vector.FilePath, s.name)
+	if err != nil {
+		return err
+	}
+	deletes := s.deletes.now()
 	firstValidatedOffset := int64(math.MaxInt64)
+	order := make([]int, 0, len(vector.Entries))
 	for i := range vector.Entries {
-		if vector.Entries[i].done {
-			continue
+		if !vector.Entries[i].done {
+			order = append(order, i)
 		}
+	}
+	slices.SortStableFunc(order, func(a, b int) int {
+		return cmp.Compare(vector.Entries[a].Offset, vector.Entries[b].Offset)
+	})
+	for _, i := range order {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		single := &IOVector{
-			FilePath: vector.FilePath,
-			Entries:  []IOEntry{vector.Entries[i]},
-			ExpireAt: vector.ExpireAt,
-			Policy:   vector.Policy,
+			FilePath:  vector.FilePath,
+			Entries:   []IOEntry{vector.Entries[i]},
+			ExpireAt:  vector.ExpireAt,
+			Policy:    vector.Policy,
+			indexTier: vector.indexTier,
 		}
 		if err := s.read(ctx, single, true, single.Entries[0].Offset > firstValidatedOffset); err != nil {
 			return err
@@ -1331,6 +1356,10 @@ func (s *S3FS) readEntriesIndividually(ctx context.Context, vector *IOVector) er
 		if !entry.streams() {
 			firstValidatedOffset = min(firstValidatedOffset, entry.Offset)
 		}
+	}
+	// Entries read across a delete of the object may be of two objects at its path.
+	if len(order) > 1 && s.deletes.since(path.File, deletes) {
+		return moerr.NewFileNotFoundNoCtx(vector.FilePath)
 	}
 	return nil
 }
@@ -2080,6 +2109,7 @@ func (s *S3FS) Delete(ctx context.Context, filePaths ...string) error {
 			return err
 		}
 		keys = append(keys, s.pathToKey(path.File))
+		s.deletes.deleted(path.File)
 		if s.diskCache != nil {
 			// The delete is counted before its fills stop.
 			s.diskCache.deletes.deleted(s.diskCache.objectKey(path.File))
@@ -2125,7 +2155,12 @@ func (s *S3FS) IndexFileCache() *IndexFileCache {
 
 func (s *S3FS) Close(ctx context.Context) {
 	defer s.transports.closeIdleConnections()
-	defer s.server.close()
+	// The fills stop and the server closes before the caches wait for the reads in flight,
+	// so a read waiting for a fill ends.
+	if s.diskCache != nil {
+		s.diskCache.closePrefetches(ctx)
+	}
+	s.server.close()
 	caches := fileServiceCaches{memory: s.memCache, disk: s.diskCache, index: s.indexFileCache}
 	if s.decodedReads != nil {
 		s.decodedReads.close(func() { caches.close(ctx) })
