@@ -207,6 +207,31 @@ func unionNullsByMask(v, w *Vector, mask *bitmap.Bitmap, rows, out int) {
 }
 
 func (v *Vector) unionVarlenByMask(w *Vector, mask *bitmap.Bitmap, rows, cnt int, hasNull bool, mp *mpool.MPool) error {
+	if len(w.area) == 0 {
+		// Every value of w is inline (or empty), so a descriptor is a plain
+		// 24-byte value: gather them as fixed-width rows, then clear the
+		// descriptors of NULL rows, which may be stale.
+		out := v.length
+		gatherFixedByMask[types.Varlena](v, w, mask, rows, out, cnt)
+		if hasNull {
+			vCol := toSliceOfLengthNoTypeCheck[types.Varlena](v, out+cnt)
+			mr := newMaskReader(mask)
+			nw := newNullWords(w)
+			words := maskWords(mask, rows)
+			for i := 0; i < words; i++ {
+				m := selectedWord(&mr, i, words, rows)
+				for x := m & nw.word(i); x != 0; x &= x - 1 {
+					t := uint(bits.TrailingZeros64(x))
+					p := out + bits.OnesCount64(m&(uint64(1)<<t-1))
+					vCol[p] = types.Varlena{}
+					v.nsp.Add(uint64(p))
+				}
+				out += bits.OnesCount64(m)
+			}
+		}
+		v.setLengthAfterExtend(v.length + cnt)
+		return nil
+	}
 	vCol := toSliceOfLengthNoTypeCheck[types.Varlena](v, v.length+cnt)
 	var wCol []types.Varlena
 	ToSliceNoTypeCheck(w, &wCol)
@@ -216,7 +241,9 @@ func (v *Vector) unionVarlenByMask(w *Vector, mask *bitmap.Bitmap, rows, cnt int
 		nw = newNullWords(w)
 	}
 	words := maskWords(mask, rows)
-	// Grow the area once for the selected non-NULL, non-inline values.
+	// Grow the area once, by exactly the payload of the selected non-NULL,
+	// out-of-line values. len(w.area) is no bound: it also holds unselected
+	// values and, for a window, the payload of the whole parent vector.
 	total := 0
 	for i := 0; i < words; i++ {
 		base := 64 * i
@@ -242,7 +269,7 @@ func (v *Vector) unionVarlenByMask(w *Vector, mask *bitmap.Bitmap, rows, cnt int
 				vCol[out] = types.Varlena{}
 				v.nsp.Add(uint64(out))
 			} else if src := &wCol[base+int(t)]; src.IsSmall() {
-				BuildVarlenaInline(&vCol[out], src)
+				vCol[out] = *src
 			} else {
 				off, l := src.OffsetLen()
 				payload := w.area[off : off+l]

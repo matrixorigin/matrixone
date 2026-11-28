@@ -78,29 +78,35 @@ func publishReaderSelection(output *batch.Batch, positions []int, res engine.Rea
 }
 
 // publishBatchSelection keeps the read columns' physical rows and publishes
-// the kept rows as output's selection, in the caller-owned
-// request.PublishSelection. Columns the caller marked unused are cleared.
-func publishBatchSelection(output *batch.Batch, positions []int, res engine.ReaderFilterResult, physicalRows int, request *engine.ReaderFilterRequest) error {
+// the kept rows, a mask or a list, as output's own selection. Columns the
+// caller marked unused are cleared.
+func publishBatchSelection(output *batch.Batch, positions []int, res engine.ReaderFilterResult, physicalRows int, request *engine.ReaderFilterRequest, mp *mpool.MPool) error {
 	width := len(output.Vecs)
 	for _, pos := range positions {
 		if request.ColumnUse(pos, width) == engine.ReaderColumnUnused {
 			output.Vecs[pos].CleanOnlyData()
 		}
 	}
-	// The caller owns sel and gave it its pool.
-	sel := request.PublishSelection
-	var err error
-	switch {
-	case res.Mask == sel:
-	case res.Mask != nil:
-		err = sel.InitWith(res.Mask, sel.MPool())
-	default:
-		err = sel.InitWithRows(int64(physicalRows), res.Sels, sel.MPool())
+	// The selection is output's own storage, allocated from the same pool
+	// as an owned copy of a column would be; Clean releases it.
+	owner := mp
+	if request.OutputAllocation != nil {
+		owner = request.OutputAllocation
+	}
+	sel, err := output.OwnSelection(owner, physicalRows)
+	if err != nil {
+		return err
+	}
+	if res.Mask != nil {
+		// A mask is copied a word at a time; no row list is built.
+		err = sel.InitWith(res.Mask, owner)
+	} else {
+		err = sel.InitWithRows(int64(physicalRows), res.Sels, owner)
 	}
 	if err != nil {
 		return err
 	}
-	output.SetSelection(physicalRows, sel)
+	output.SetSelection(sel)
 	return nil
 }
 
@@ -130,7 +136,7 @@ func loadBorrowedLateColumns(
 		seqnums[i], typs[i], dest[i] = columns[pos], colTypes[pos], output.Vecs[pos]
 	}
 	if _, err := ioutil.LoadColumnsDataIntoBorrowed(ctx, seqnums, typs, fs, info.MetaLocation(), dest, mp, policy,
-		request.BorrowColumns(late, len(output.Vecs)), output); err != nil {
+		request.BorrowColumns(late, len(output.Vecs)), request.Pins()); err != nil {
 		return err
 	}
 	physical := output.PhysicalRowCount()
