@@ -140,10 +140,12 @@ jobs:
     permissions:
       contents: read
       actions: write
-    uses: matrixorigin/CI/.github/workflows/coverage-ut-standby.yaml@d94028c93e14f8054a7cd4d1e2535bbaf59a8ec8
+    uses: matrixorigin/CI/.github/workflows/coverage-ut-standby.yaml@70206949f96aaf1fe76cc2c5e88bbd9450fa9bf0
     with:
       bvt_generation: ${{ needs.preflight.outputs.generation }}
       enable_4_2_dev: ${{ github.base_ref == '4.2-dev' }}
+      # Default off; activate only after the read-only capacity source is approved.
+      enable_cs_first_pool: ${{ vars.CS_COVERAGE_FIRST_POOL_ENABLED == 'true' && (github.base_ref == 'main' || github.base_ref == '4.2-dev') }}
       enable_cs_site_retry: ${{ github.base_ref == 'main' && github.event.pull_request.number == 32922 }}
     secrets: inherit
 
