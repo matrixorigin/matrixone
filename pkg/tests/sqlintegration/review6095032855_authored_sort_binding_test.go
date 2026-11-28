@@ -45,10 +45,23 @@ func TestReview6095AuthoredPaginationSortBindingWitness(t *testing.T) {
 		defer setupDB.Close()
 		_, err = setupDB.ExecContext(rootCtx, "create database if not exists r6095_sort_db")
 		require.NoError(t, err)
-		// Bounded, error-surfacing cleanup is registered right after the
-		// database exists; setup uses the pooled database handle and every
-		// variant below keeps its own isolated connection.
+		// Bounded, error-surfacing cleanup is registered the moment the
+		// database exists, before any table setup can fail its way out;
+		// setup uses the pooled handle and every variant below keeps its
+		// own isolated connection.
 		defer cleanupSQLIntegration(t, cn, "drop database if exists r6095_sort_db")
+		_, err = setupDB.ExecContext(rootCtx, "create table if not exists r6095_sort_db.smq (v int)")
+		require.NoError(t, err)
+		_, err = setupDB.ExecContext(rootCtx, "insert into r6095_sort_db.smq values (-1)")
+		require.NoError(t, err)
+		_, err = setupDB.ExecContext(rootCtx, "create table if not exists r6095_sort_db.k147x (v int)")
+		require.NoError(t, err)
+		_, err = setupDB.ExecContext(rootCtx, "insert into r6095_sort_db.k147x values (-1)")
+		require.NoError(t, err)
+		_, err = setupDB.ExecContext(rootCtx, "create table if not exists r6095_sort_db.lq (w int)")
+		require.NoError(t, err)
+		_, err = setupDB.ExecContext(rootCtx, "insert into r6095_sort_db.lq values (0)")
+		require.NoError(t, err)
 
 		paged := func(stmt string) string { return "select " + stmt + " from (select 0 as b) o" }
 		probe := func(t *testing.T, name, stmt string, want []int) {
@@ -200,6 +213,176 @@ func TestReview6095AuthoredPaginationSortBindingWitness(t *testing.T) {
 			require.Error(t, qerr, "the qualified enclosing sort must stay outside the region's WITH-WITHOUT-FROM contract: the failure is the contract, not an accident")
 			require.ErrorContains(t, qerr, "20301", "the rejection must keep the established MySQL error number for the missing FROM-clause entry")
 			require.ErrorContains(t, qerr, "missing FROM-clause entry", "the rejection must keep the established typed message; the full published and corrected text is: Error 20301 (HY000): invalid input: missing FROM-clause entry for table 'ox'")
+		})
+		t.Run("mixed_order_with_innocuous_scalar_composes", func(t *testing.T) {
+			// An innocuous scalar sharing the unprojected local sort key
+			// must compose: no FROM operand names a region declaration, so
+			// b keeps its authored x.b binding, sort-then-LIMIT order is
+			// preserved, and a stays the sole projected column.
+			probe(t, "mixed b + scalar", "(with x as (select 1 as a,2 as b union all select 2 as a,1 as b) select a from x limit 2) order by b + (select 0)", []int{2, 1})
+		})
+		t.Run("mixed_order_list_with_innocuous_scalar_composes", func(t *testing.T) {
+			probe(t, "mixed list b, scalar", "(with x as (select 1 as a,2 as b union all select 2 as a,1 as b) select a from x limit 2) order by b, (select 0)", []int{2, 1})
+		})
+		t.Run("mixed_flat_reference_semantics_control", func(t *testing.T) {
+			probe(t, "flat mixed control", "with x as (select 1 as a,2 as b union all select 2 as a,1 as b) select a from x order by b + (select 0) limit 2", []int{2, 1})
+		})
+		t.Run("schema_qualified_same_basename_scalar_composes", func(t *testing.T) {
+			// The visible CTE and the database-qualified physical table are
+			// BOTH named smq: the binder consults the CTE scope only for an
+			// unqualified reference, so the qualified physical keeps its
+			// authored owner below the composed page while the unprojected
+			// local sort name keeps its composed smq.b binding - exactly
+			// [2,1] with a the sole projected heading.
+			pdb, pdbErr := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/r6095_sort_db?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
+			require.NoError(t, pdbErr)
+			defer pdb.Close()
+			pconn, pconnErr := pdb.Conn(rootCtx)
+			require.NoError(t, pconnErr)
+			defer pconn.Close()
+			pctx, pcancel := context.WithTimeout(rootCtx, 20*time.Second)
+			defer pcancel()
+			rowsQ, qerr := pconn.QueryContext(pctx, "(with smq as (select 1 as a,2 as b union all select 2 as a,1 as b) select a from smq limit 2) order by b + (select max(v) from r6095_sort_db.smq)")
+			require.NoErrorf(t, qerr, "the qualified same-basename scalar must resolve and execute cleanly: %v", qerr)
+			cols, cerr := rowsQ.Columns()
+			require.NoErrorf(t, cerr, "headings must be readable")
+			require.Lenf(t, cols, 1, "exactly one heading; got %v", cols)
+			require.Equalf(t, "a", cols[0], "the sole heading; got %v", cols)
+			got := []int{}
+			defer rowsQ.Close()
+			for rowsQ.Next() {
+				var v int
+				require.NoError(t, rowsQ.Scan(&v))
+				got = append(got, v)
+			}
+			require.NoErrorf(t, rowsQ.Err(), "the stream must complete cleanly")
+			require.Equalf(t, []int{2, 1}, got, "exactly [2 1] in order; got %v", got)
+		})
+		t.Run("right_hand_join_homonym_declines_to_physical_owner", func(t *testing.T) {
+			// UNQUALIFIED k147x on the right of the cross join: the
+			// collision confined to the right-hand JOIN operand is found
+			// through both operands, so the stage keeps its authored outer
+			// page and the scalar keeps the physical k147x(v).
+			probe(t, "right-hand join homonym", "(with k147x as (select 1 as a union all select 2 as a) (select a from k147x limit 5)) order by a * (select max(v) from lq cross join k147x)", []int{2, 1})
+		})
+		t.Run("nested_derived_homonym_declines_to_physical_owner", func(t *testing.T) {
+			// The derived FROM body is traversed through its paren wrapper:
+			// its UNQUALIFIED homonym reference is captureable, so the
+			// stage stays on the authored outer page.
+			probe(t, "nested derived homonym", "(with k147x as (select 1 as a union all select 2 as a) (select a from k147x limit 5)) order by a * (select max(v) from (select v from k147x) d2)", []int{2, 1})
+		})
+		t.Run("scalar_local_with_shadow_still_composes", func(t *testing.T) {
+			// A lexically closer WITH declaration shields the name for the
+			// subquery's own references, so composition is an equivalence
+			// and the subquery keeps its local binding either way.
+			probe(t, "local shadow compose", "(with k147x as (select 1 as a union all select 2 as a) (select a from k147x limit 5)) order by a * (select q from (with k147x as (select 3 as q) select q from k147x) d3)", []int{1, 2})
+		})
+		t.Run("union_set_operand_declines_to_physical_owner", func(t *testing.T) {
+			// glm253: a set-union operand parses as a bare SelectClause, so
+			// the FROM descent accepts it directly and the operand's
+			// unqualified physical homonym is traversal-visible: the stage
+			// keeps its authored outer page and the scalar keeps the
+			// physical k147x(v).
+			probe(t, "union set operand", "(with k147x as (select 1 as a union all select 2 as a) (select a from k147x limit 5)) order by a * (select max(v) from (select v from k147x union all select -1) u)", []int{2, 1})
+		})
+		t.Run("nested_scalar_inherits_enclosing_with_composes", func(t *testing.T) {
+			// glm254: an expression-owned inner subquery inherits its
+			// enclosing scalar's WITH, so the nested k147x reference is
+			// lexically shielded and not capturable by the region
+			// declaration: composition is the equivalence, b keeps its
+			// authored owner, and a stays the sole projection. The deeper
+			// no-shadow twin keeps declining through the ci homonym
+			// family, preserving its authored physical owner.
+			probe(t, "nested scalar local with", "(with k147x as (select 1 as a,2 as b union all select 2 as a,1 as b) select a from k147x limit 2) order by b + (with k147x as (select 0 as v) select (select max(v) from k147x))", []int{2, 1})
+		})
+		t.Run("three_level_projection_keeps_middle_with_shields", func(t *testing.T) {
+			// glm255: a middle SELECT level's WITH is owned by that level
+			// alone - the reflection never re-enters a scanned block with
+			// the grandparent's scope - so the innermost projection
+			// subquery keeps the middle declaration and b remains bound
+			// to the authored region subject with a as the sole column.
+			probe(t, "three-level projection", "(with k147x as (select 1 as a,2 as b union all select 2 as a,1 as b) select a from k147x limit 2) order by b + (select (with k147x as (select 0 as v) select (select max(v) from k147x)))", []int{2, 1})
+		})
+		t.Run("predicate_subquery_from_declines_to_physical_owner", func(t *testing.T) {
+			// glm255: a scalar predicate on the direct own-limit subject
+			// reads the physical homonym through the authored outer page
+			// (the composed spelling would capture the region CTE); the
+			// schema-qualified twin composes because its reference is
+			// never capturable.
+			probe(t, "direct-subject predicate", "(with k147x as (select 1 as a union all select 2 as a) select a from k147x limit 2) order by a * (select -1 from (select 0 as w) dw where (select max(v) from k147x) = -1)", []int{2, 1})
+		})
+		t.Run("union_operand_projection_declines_to_physical_owner", func(t *testing.T) {
+			// glm255: a collision confined to a bare UNION operand's
+			// SELECT expression is captured by the same common traversal
+			// the wrapped path uses, keeping the scalar's physical owner.
+			probe(t, "union-operand projection", "(with k147x as (select 1 as a union all select 2 as a) select a from k147x limit 2) order by a * (select max(kx) from (select (select max(v) from k147x) as kx from (select 0 as w) dw union all select -2) u)", []int{2, 1})
+		})
+		t.Run("join_on_subquery_declines_to_physical_owner", func(t *testing.T) {
+			// glm256: bindJoin binds and flattens scalar subqueries in the
+			// INNER JOIN ON condition, so a same-name FROM hidden there is
+			// captureable: the stage keeps its authored outer page and the
+			// ON scalar keeps the physical k147x(v). The schema-qualified
+			// twin composes because its reference is never capturable.
+			probe(t, "join-on cond subquery", "(with k147x as (select 1 as a union all select 2 as a) select a from k147x limit 2) order by a * (select -1 from (select 0 as w) l inner join (select 0 as z) r on (select max(v) from k147x) = -1)", []int{2, 1})
+		})
+		t.Run("inner_order_by_scalar_declines_to_physical_owner", func(t *testing.T) {
+			// glm256: the wrapper select's own ORDER BY reaches the order
+			// binder in its scope, so a collision only inside that inner
+			// ORDER BY key keeps the authored physical owner: the inner
+			// two-row sort resolves max(v) from the physical and picks
+			// its authored row, giving the outer [1 2].
+			probe(t, "inner order-by scalar", "(with k147x as (select 1 as a union all select 2 as a) select a from k147x limit 2) order by a * (select x from (select 1 as x union all select -1 as x) tx order by x * (select max(v) from k147x) limit 1)", []int{1, 2})
+		})
+		t.Run("group_by_subquery_declines_to_physical_owner", func(t *testing.T) {
+			// glm256: the GROUP BY position reaches the binder too (its
+			// standalone spelling is native SQL); the group-by scalar
+			// keeps the authored physical owner through the outer page.
+			probe(t, "group-by subquery", "(with k147x as (select 1 as a union all select 2 as a) select a from k147x limit 2) order by a * (select -1 from (select 0 as w) dw group by (select max(v) from k147x))", []int{2, 1})
+		})
+		t.Run("named_window_order_declines_to_physical_owner", func(t *testing.T) {
+			// glm257: mergeWindowValidationDependencies binds even unused
+			// named window declarations, and the window ORDER BY space
+			// binds through the ordinary expression binder in the owning
+			// clause's scope - the scalar keeps its authored physical
+			// owner; the flat spelling keeps its captured 1054 baseline.
+			probe(t, "named window order", "(with k147x as (select 1 as a union all select 2 as a) select a from k147x limit 2) order by a * (select -1 s from (select 0 as w, 1 as z) dw window wnd as (order by (select max(v) from k147x)))", []int{2, 1})
+		})
+		t.Run("named_window_used_and_partition_decline_to_physical_owner", func(t *testing.T) {
+			// glm257: the used-window spelling (sum over wnd) and the
+			// PARTITION BY space take the same decision; the direct
+			// set-wrapped ORDER BY spelling stays behind its native
+			// executor rejection (20102), with the derived-table
+			// neighbor covering the supported route.
+			probe(t, "used window partition", "(with k147x as (select 1 as a union all select 2 as a) select a from k147x limit 2) order by a * (select -1 s from (select 0 as w, 1 as z) dw window wnd as (partition by (select max(v) from k147x)))", []int{2, 1})
+		})
+		t.Run("declaration_body_orders_keep_native_capture_semantics", func(t *testing.T) {
+			// glm253: the earlier CTE body's unqualified homonym resolves to
+			// the local WITH's own k147x declaration at EVERY lexical
+			// level - the standalone control (no pagination anywhere, in
+			// the glm253 receipts) fails with the same typed 1054 - so both
+			// declaration orders preserve the binder's native output
+			// whether the stage composes or wraps.
+			pdbD, derr := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/r6095_sort_db?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
+			require.NoError(t, derr)
+			defer pdbD.Close()
+			pconnD, pcerr := pdbD.Conn(rootCtx)
+			require.NoError(t, pcerr)
+			defer pconnD.Close()
+			for _, stmt := range []string{
+				"(with k147x as (select 1 as a union all select 2 as a) (select a from k147x limit 5)) order by a * (select max(v) from (with q as (select v from k147x), k147x as (select 66 as z) select max(v) from q) dq)",
+				"(with k147x as (select 1 as a union all select 2 as a) (select a from k147x limit 5)) order by a * (select max(v) from (with k147x as (select 66 as z), q as (select v from k147x) select max(v) from q) dq)",
+			} {
+				pctxD, pcancelD := context.WithTimeout(rootCtx, 20*time.Second)
+				rowsD, dqr := pconnD.QueryContext(pctxD, stmt)
+				if rowsD != nil {
+					defer func() { _ = rowsD.Close() }()
+				}
+				require.ErrorContainsf(t, dqr, "column v does not exist", "the native declaration-body semantics keep the local WITH's own binding at every level: %s", stmt)
+				if rowsD != nil {
+					require.NoErrorf(t, rowsD.Err(), "the failed-capture rows must drain and close cleanly: %s", stmt)
+				}
+				pcancelD()
+			}
 		})
 	})
 }

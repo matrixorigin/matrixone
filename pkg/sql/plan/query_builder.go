@@ -6773,14 +6773,350 @@ func ordinaryPaginationWrap(s *tree.Select, captureOrigins bool, exportOwner *tr
 		if subject == nil {
 			return nil, nil, false
 		}
+		// A composed page re-homes an enclosing ORDER BY: bare sort names gain
+		// the subject's authored FROM/WITH scope (the reviewed flattened [2,1]
+		// behavior), while a subquery's own lookup chain changes where that
+		// subquery resolves names. Composing is an equivalence unless one of
+		// the subqueries references a name the subject's own WITH declares -
+		// such a reference would silently move from its authored outer or
+		// physical owner to the same-name CTE (the CI regression where the
+		// physical k147x(v) lost v to the k147x(a) CTE). The check walks the
+		// stage's ORDER BY with the established expression traversal and
+		// declines only on that concrete name collision: innocuous scalars
+		// such as (select 0), and subqueries reading unrelated physical
+		// tables, keep composing beside unprojected local sort names.
+		ordersSubqueryShadowCTE := func(orderBy tree.OrderBy, subject *tree.Select, region *tree.Select, regionWith *tree.With) bool {
+			// Declarations from every holder: the region root's own WITH (the
+			// paren walk intentionally leaves it attached to s), the pre-pass
+			// stageWith and the subject chain itself - glm250's typed dump
+			// proved the k147x declaration can sit on exactly that skipped
+			// root with every other holder empty.
+			names := make(map[string]struct{})
+			add := func(w *tree.With) {
+				if w == nil {
+					return
+				}
+				for _, cte := range w.CTEs {
+					if cte == nil || cte.Name == nil || cte.Name.Alias == "" {
+						continue
+					}
+					names[string(cte.Name.Alias)] = struct{}{}
+				}
+			}
+			add(subject.With)
+			add(regionWith)
+			if region != nil {
+				add(region.With)
+			}
+			if len(names) == 0 {
+				return false
+			}
+			// cteReferences keys the binder's CTE map by the exact parsed
+			// identifier, so capture admission compares the parser-owned
+			// forms directly - never case-folded away.
+			hit := func(nm string) bool {
+				if nm == "" {
+					return false
+				}
+				_, ok := names[nm]
+				return ok
+			}
+			// The binder resolves an unqualified FROM relation through
+			// buildTable -> findCTE - and consults the CTE scope ONLY for an
+			// unqualified reference (correlation binding: table.Schema() ==
+			// "" && findCTE(table.ObjectName)). So a reference can be
+			// re-homed by composition exactly when it is an unqualified
+			// TableName whose name a composition scope declares, and no
+			// lexically closer WITH declaration shields it. The traversal
+			// mirrors collectNumericProjectionSources: both JOIN operands,
+			// typed alias/paren wrappers, and derived bodies, so a match
+			// anywhere in the FROM tree short-circuits - never the first
+			// arbitrary name.
+			nonCaptureable := func(e *tree.TableName, locallyOwned map[string]struct{}) bool {
+				if e.SchemaName != "" {
+					return true
+				}
+				nm := string(e.ObjectName)
+				if isPlaceholderTableName(string(e.SchemaName), nm) {
+					return true
+				}
+				if _, local := locallyOwned[nm]; local {
+					return true
+				}
+				return false
+			}
+			var shadowRef func(te tree.TableExpr, locallyOwned map[string]struct{}) bool
+			var scanSelect func(stmt any, inherited map[string]struct{}) bool
+			scopedExprScan := func(x tree.Expr, shields map[string]struct{}) bool {
+				if x == nil {
+					return false
+				}
+				found := false
+				walkGroupingSetOrderByExpr(x, func(e tree.Expr) bool {
+					sqN, okN := e.(*tree.Subquery)
+					if !okN {
+						return true
+					}
+					if scanSelect(sqN.Select, shields) {
+						found = true
+					}
+					// Every visited query owns its lexical child traversal
+					// exactly once: the callback stops at the owned
+					// subquery boundary whether the scan found a capture
+					// or not, so the walker never re-enters a scanned
+					// block with the enclosing scope.
+					return false
+				})
+				return found
+			}
+			// selectClauseScan is the ONE common traversal for every Select-
+			// Clause shape - wrapped selects and bare set-union operands
+			// alike: FROM relations, SELECT-expression subqueries and the
+			// WHERE/HAVING predicates, all scoped with the shields the
+			// clause is bound in. A nested expression callback stops at a
+			// subquery boundary whether its owned scan found a capture or
+			// not - each visited query owns its lexical child traversal
+			// exactly once, so reflection never re-enters a scanned block
+			// with an enclosing scope and drops its own declarations.
+			selectClauseScan := func(sc *tree.SelectClause, shields map[string]struct{}) bool {
+				if sc.From != nil {
+					for _, te := range sc.From.Tables {
+						if shadowRef(te, shields) {
+							return true
+						}
+					}
+				}
+				for i := range sc.Exprs {
+					if sc.Exprs[i].Expr == nil {
+						continue
+					}
+					if scopedExprScan(sc.Exprs[i].Expr, shields) {
+						return true
+					}
+				}
+				for _, predW := range []*tree.Where{sc.Where, sc.Having} {
+					if predW == nil || predW.Expr == nil {
+						continue
+					}
+					if scopedExprScan(predW.Expr, shields) {
+						return true
+					}
+				}
+				if sc.GroupBy != nil {
+					for _, groupList := range sc.GroupBy.GroupByExprsList {
+						for gi := range groupList {
+							if scopedExprScan(groupList[gi], shields) {
+								return true
+							}
+						}
+					}
+					for gi := range sc.GroupBy.GroupingSet {
+						if scopedExprScan(sc.GroupBy.GroupingSet[gi], shields) {
+							return true
+						}
+					}
+				}
+				for _, wd := range sc.Windows {
+					if wd == nil || wd.Spec == nil {
+						continue
+					}
+					// mergeWindowValidationDependencies binds even unused
+					// named declarations, and the PARTITION BY / ORDER BY
+					// spaces bind through the ordinary expression binder in
+					// this clause's scope.
+					for pi := range wd.Spec.PartitionBy {
+						if scopedExprScan(wd.Spec.PartitionBy[pi], shields) {
+							return true
+						}
+					}
+					for oiw := range wd.Spec.OrderBy {
+						if wd.Spec.OrderBy[oiw] == nil || wd.Spec.OrderBy[oiw].Expr == nil {
+							continue
+						}
+						if scopedExprScan(wd.Spec.OrderBy[oiw].Expr, shields) {
+							return true
+						}
+					}
+				}
+				// Typed exclusions with native reasons: natural/using joins
+				// carry no scalar expression; table-function argument
+				// subqueries and APPLY-side scalars are rejected by the
+				// frontend before the planner binds them (20102/20101), so
+				// they never reach a capture decision; window frame bounds
+				// bind as literal offsets, not authored references; and the
+				// DIRECT set-wrapped ORDER BY spelling binds but is then
+				// rejected by the native executor (20102 at the standalone
+				// and qualified levels alike) - its derived-table neighbor
+				// is the supported spelling and already walks the wrapper
+				// ORDER BY through the common traversal.
+				return false
+			}
+			shadowRef = func(te tree.TableExpr, locallyOwned map[string]struct{}) bool {
+				switch e := te.(type) {
+				case *tree.JoinTableExpr:
+					if shadowRef(e.Left, locallyOwned) ||
+						(e.Right != nil && shadowRef(e.Right, locallyOwned)) {
+						return true
+					}
+					// bindJoin binds and flattens scalar subqueries in an
+					// INNER JOIN ON condition, so a same-name FROM hidden
+					// there is captured by composition exactly like one in
+					// the projection; the ON expression is scoped with the
+					// join's own binding frame.
+					if onCond, okC := e.Cond.(*tree.OnJoinCond); okC {
+						return scopedExprScan(onCond.Expr, locallyOwned)
+					}
+					return false
+				case *tree.AliasedTableExpr:
+					return shadowRef(e.Expr, locallyOwned)
+				case *tree.ParenTableExpr:
+					return scanSelect(e.Expr, locallyOwned)
+				case *tree.TableName:
+					if nonCaptureable(e, locallyOwned) {
+						return false
+					}
+					return hit(string(e.ObjectName))
+				}
+				return false
+			}
+			scanSelect = func(stmt any, inherited map[string]struct{}) bool {
+				if u, okU := stmt.(*tree.UnionClause); okU {
+					return scanSelect(u.Left, inherited) ||
+						scanSelect(u.Right, inherited)
+				}
+				if sc, okSC := stmt.(*tree.SelectClause); okSC {
+					// A set-union operand parses as a bare SelectClause
+					// (never wrapped in a Select), so it takes the same
+					// common traversal: FROM, projection and predicates
+					// together, in this operand's own binding scope.
+					return selectClauseScan(sc, inherited)
+				}
+				sel, ok := stmt.(*tree.Select)
+				if !ok {
+					if sp, ok1 := stmt.(*tree.ParenSelect); ok1 {
+						return scanSelect(sp.Select, inherited)
+					}
+					return false
+				}
+				// SQL lexical scoping mirrors the binder: a WITH applies to
+				// the whole statement below it - derived bodies, set
+				// operands and the definitions of the very CTEs it
+				// introduces - but cteReferences masks the LATER
+				// declarations for each CTE definition body, so an earlier
+				// body resolves a same-name reference through the enclosing
+				// scopes and never the pending later declaration, while a
+				// RECURSIVE WITH exposes its own name to its arm. The main
+				// statement body sees every declaration. Shields therefore
+				// flow once per scope, and each definition body receives
+				// exactly the earlier siblings plus its own recursive name
+				// on top of the inherited set. Identifier forms compare
+				// exactly as the parser produced them.
+				shields := inherited
+				if sel.With != nil {
+					shields = make(map[string]struct{}, len(inherited)+len(sel.With.CTEs))
+					for nm := range inherited {
+						shields[nm] = struct{}{}
+					}
+					earlier := make(map[string]struct{}, len(inherited)+len(sel.With.CTEs))
+					for nm := range inherited {
+						earlier[nm] = struct{}{}
+					}
+					for _, cte := range sel.With.CTEs {
+						if cte == nil || cte.Name == nil || cte.Name.Alias == "" {
+							continue
+						}
+						if hit(string(cte.Name.Alias)) {
+							shields[string(cte.Name.Alias)] = struct{}{}
+						}
+					}
+					for _, cte := range sel.With.CTEs {
+						if cte == nil || cte.Stmt == nil {
+							continue
+						}
+						bodyShields := make(map[string]struct{}, len(earlier)+1)
+						for nm := range earlier {
+							bodyShields[nm] = struct{}{}
+						}
+						if sel.With.IsRecursive && cte.Name != nil && cte.Name.Alias != "" &&
+							hit(string(cte.Name.Alias)) {
+							bodyShields[string(cte.Name.Alias)] = struct{}{}
+						}
+						if scanSelect(cte.Stmt, bodyShields) {
+							return true
+						}
+						if cte.Name != nil && cte.Name.Alias != "" && hit(string(cte.Name.Alias)) {
+							earlier[string(cte.Name.Alias)] = struct{}{}
+						}
+					}
+				}
+				if u, ok2 := sel.Select.(*tree.UnionClause); ok2 {
+					return scanSelect(u.Left, shields) || scanSelect(u.Right, shields)
+				}
+				if sc, ok3 := sel.Select.(*tree.SelectClause); ok3 {
+					if selectClauseScan(sc, shields) {
+						return true
+					}
+				}
+				// The wrapper select's own ORDER BY reaches the order
+				// binder with this scope (the inner ORDER BY-only scalar
+				// collision), so its expressions join the one common
+				// traversal decision.
+				for oi := range sel.OrderBy {
+					if sel.OrderBy[oi] == nil || sel.OrderBy[oi].Expr == nil {
+						continue
+					}
+					if scopedExprScan(sel.OrderBy[oi].Expr, shields) {
+						return true
+					}
+				}
+				if pt, ok4 := sel.Select.(*tree.ParenSelect); ok4 {
+					return scanSelect(pt.Select, shields)
+				}
+				return false
+			}
+			for i := range orderBy {
+				if orderBy[i] == nil || orderBy[i].Expr == nil {
+					continue
+				}
+				shadowed := false
+				walkGroupingSetOrderByExpr(orderBy[i].Expr, func(e tree.Expr) bool {
+					sq, ok := e.(*tree.Subquery)
+					if !ok {
+						return true
+					}
+					if scanSelect(sq.Select, map[string]struct{}{}) {
+						shadowed = true
+						return false
+					}
+					// A scanned subquery owns its nested expression space:
+					// scanSelect visits those subqueries with the lexical
+					// shields where they occur, so the outer walk must not
+					// re-enter owned territory with an empty scope.
+					return false
+				})
+				if shadowed {
+					return true
+				}
+			}
+			return false
+		}
 		// Reviews 6096924595/6096934987: an ORDER-BY-only stage enclosing a
 		// subject whose top level carries its own LIMIT composes exactly the
 		// base's single flattened clause set - order first, then the
 		// subject's own LIMIT - at the subject's own page level, WITH its
 		// declaration attached, instead of deriving the sort's scope away
-		// through a synthetic page that hides the authored FROM.
+		// through a synthetic page that hides the authored FROM. That
+		// equivalence holds only while every sort expression binds in the
+		// authored FROM's own scope: a subquery's internal name resolution
+		// is owned by the lexical scope the author placed it in, and
+		// composing it across the subject's WITH declarations would silently
+		// re-home it - letting a same-name CTE capture references meant for
+		// outer or physical relations (the CI regression: the physical
+		// k147x(v) lost its v to the k147x(a) CTE). Such stages keep their
+		// authored outer page, so their subqueries retain the outer scope.
 		ownLimitCompose := limit == nil && len(orderBy) > 0 &&
-			subject.Limit != nil && len(subject.OrderBy) == 0
+			subject.Limit != nil && len(subject.OrderBy) == 0 &&
+			!ordersSubqueryShadowCTE(orderBy, subject, s, stageWith)
 		chk := subject
 		for {
 			if (chk.Limit != nil || len(chk.OrderBy) > 0) &&
