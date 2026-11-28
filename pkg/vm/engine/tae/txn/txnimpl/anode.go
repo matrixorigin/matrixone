@@ -218,12 +218,7 @@ func (n *anode) WindowColumn(start, end uint32, pos int) (vec containers.Vector,
 		if vec, err = src.CloneWindow(int(start), int(end), src.MPool()); err != nil {
 			return
 		}
-		dels := make([]int64, 0, deletes.Count())
-		deletes.Foreach(func(i uint64) bool {
-			dels = append(dels, int64(i))
-			return true
-		})
-		if err = vec.Shrink(dels, true, vec.MPool()); err != nil {
+		if err = vec.ShrinkByMask(deletes.GetBitmap(), true, 0, vec.MPool()); err != nil {
 			vec.Free(vec.MPool())
 			vec = nil
 		}

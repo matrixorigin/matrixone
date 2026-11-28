@@ -85,8 +85,9 @@ func gatherFixedByMask[T any](v, w *Vector, mask *bitmap.Bitmap, rows, out, cnt 
 	dst := toSliceOfLengthNoTypeCheck[T](v, out+cnt)
 	src := toSliceOfLengthNoTypeCheck[T](w, rows)
 	words := maskWords(mask, rows)
+	mr := newMaskReader(mask)
 	for i := 0; i < words; i++ {
-		word := mask.Word(i)
+		word := mr.word(i)
 		if i == words-1 && rows%64 != 0 {
 			word &= ^uint64(0) >> uint(64-rows%64)
 		}
@@ -103,6 +104,31 @@ func gatherFixedByMask[T any](v, w *Vector, mask *bitmap.Bitmap, rows, out, cnt 
 	}
 }
 
+// maskReader reads a selection a word at a time: straight from the words of
+// an owned bitmap, through Word for a read-only view.
+type maskReader struct {
+	mask  *bitmap.Bitmap
+	words []uint64
+}
+
+func newMaskReader(mask *bitmap.Bitmap) maskReader {
+	words := mask.OwnedWords()
+	if len(words) < mask.NumWords() {
+		// Not the shape the invariant promises; read through Word.
+		words = nil
+	}
+	return maskReader{mask: mask, words: words}
+}
+
+// word returns rows 64i..64i+63 of the mask, as mask.Word(i) does, for
+// i < mask.NumWords().
+func (r *maskReader) word(i int) uint64 {
+	if r.words != nil {
+		return r.words[i]
+	}
+	return r.mask.Word(i)
+}
+
 // maskWords is the number of words of mask that cover rows [0, rows).
 func maskWords(mask *bitmap.Bitmap, rows int) int {
 	words := (rows + 63) / 64
@@ -116,8 +142,9 @@ func maskWords(mask *bitmap.Bitmap, rows int) int {
 // mask, a word at a time.
 func forSelectedRows(mask *bitmap.Bitmap, rows int, visit func(r int)) {
 	words := maskWords(mask, rows)
+	mr := newMaskReader(mask)
 	for i := 0; i < words; i++ {
-		word := mask.Word(i)
+		word := mr.word(i)
 		if i == words-1 && rows%64 != 0 {
 			word &= ^uint64(0) >> uint(64-rows%64)
 		}
@@ -142,20 +169,30 @@ func unionNullsByMask(v, w *Vector, mask *bitmap.Bitmap, rows, out int) {
 
 func (v *Vector) unionVarlenByMask(w *Vector, mask *bitmap.Bitmap, rows, cnt int, hasNull bool, mp *mpool.MPool) error {
 	vCol := toSliceOfLengthNoTypeCheck[types.Varlena](v, v.length+cnt)
+	if len(w.area) == 0 {
+		// Every value of w is inline (or empty), so a descriptor is a plain
+		// 24-byte value: gather them as fixed-width rows, then mark the NULL
+		// rows and clear their descriptors, which may be stale.
+		out := v.length
+		gatherFixedByMask[types.Varlena](v, w, mask, rows, out, cnt)
+		if hasNull {
+			forSelectedRows(mask, rows, func(r int) {
+				if w.nsp.Contains(uint64(r)) {
+					vCol[out] = types.Varlena{}
+					v.nsp.Add(uint64(out))
+				}
+				out++
+			})
+		}
+		v.setLengthAfterExtend(v.length + cnt)
+		return nil
+	}
 	var wCol []types.Varlena
 	ToSliceNoTypeCheck(w, &wCol)
-	// Grow the area once for the selected non-NULL, non-inline values.
-	total := 0
-	forSelectedRows(mask, rows, func(r int) {
-		if hasNull && w.nsp.Contains(uint64(r)) {
-			return
-		}
-		if s := &wCol[r]; !s.IsSmall() {
-			_, l := s.OffsetLen()
-			total += int(l)
-		}
-	})
-	if err := pregrowVarlenaArea(v, total, mp); err != nil {
+	// Grow the area once, by exactly the payload of the selected non-NULL,
+	// out-of-line values. len(w.area) is no bound: it also holds unselected
+	// values and, for a window, the payload of the whole parent vector.
+	if err := pregrowVarlenaArea(v, selectedVarlenaPayload(w, wCol, mask, rows, hasNull), mp); err != nil {
 		return err
 	}
 	var err error
@@ -171,4 +208,28 @@ func (v *Vector) unionVarlenByMask(w *Vector, mask *bitmap.Bitmap, rows, cnt int
 		v.setLengthAfterExtend(v.length + 1)
 	})
 	return err
+}
+
+// selectedVarlenaPayload is the out-of-line payload, in bytes, of the rows
+// below rows that are set in mask and not NULL in w.
+func selectedVarlenaPayload(w *Vector, wCol []types.Varlena, mask *bitmap.Bitmap, rows int, hasNull bool) int {
+	total := 0
+	words := maskWords(mask, rows)
+	mr := newMaskReader(mask)
+	for i := 0; i < words; i++ {
+		word := mr.word(i)
+		if i == words-1 && rows%64 != 0 {
+			word &= ^uint64(0) >> uint(64-rows%64)
+		}
+		base := 64 * i
+		for word != 0 {
+			r := base + bits.TrailingZeros64(word)
+			word &= word - 1
+			if s := &wCol[r]; !s.IsSmall() && !(hasNull && w.nsp.Contains(uint64(r))) {
+				_, l := s.OffsetLen()
+				total += int(l)
+			}
+		}
+	}
+	return total
 }
