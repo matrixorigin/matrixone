@@ -91,6 +91,57 @@ func TestShowCreateTableTracksTargetDependency(t *testing.T) {
 	requireTargetDependencyCollected(t, mock, target, p)
 }
 
+// TestShowCreateTableTracksForeignKeyParentDependency covers review
+// 6098082745: the rendered REFERENCES clause resolves each foreign-key parent
+// by its current identity, so PREPARE must also capture the parents. Without
+// them, renaming a parent in another session keeps the warmed handle emitting
+// the parent's stale spelling while a direct SHOW shows its current name.
+// The fixture has two constraints on the same parent (deduplicated), and one
+// self-reference that the child's own captured ref already covers.
+func TestShowCreateTableTracksForeignKeyParentDependency(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	nation := mock.ctxt.tables["nation"]
+	require.NotNil(t, nation)
+
+	parentDef := DeepCopyTableDef(nation, true)
+	parentDef.DbId, parentDef.TblId, parentDef.Version, parentDef.Name = 42, 100, 7, "fk_parent"
+	childDef := DeepCopyTableDef(nation, true)
+	childDef.DbId, childDef.TblId, childDef.Version, childDef.Name = 42, 200, 9, "fk_child"
+	require.True(t, len(childDef.Cols) >= 2)
+	fkCol, otherCol := childDef.Cols[0].ColId, childDef.Cols[1].ColId
+	childDef.Fkeys = []*plan.ForeignKeyDef{
+		{Name: "fk_p1", Cols: []uint64{fkCol}, ForeignCols: []uint64{childDef.Cols[0].ColId}, ForeignTbl: 100},
+		{Name: "fk_p2", Cols: []uint64{otherCol}, ForeignCols: []uint64{childDef.Cols[0].ColId}, ForeignTbl: 100},
+		{Name: "fk_self", Cols: []uint64{fkCol}, ForeignCols: []uint64{fkCol}, ForeignTbl: 0},
+	}
+	mock.ctxt.tables["fk_parent"] = parentDef
+	mock.ctxt.objects["fk_parent"] = &plan.ObjectRef{SchemaName: "db", ObjName: "fk_parent", Db: 42, Schema: 42, Obj: 100}
+	mock.ctxt.id2name[100] = "fk_parent"
+	mock.ctxt.tables["fk_child"] = childDef
+	mock.ctxt.objects["fk_child"] = &plan.ObjectRef{SchemaName: "db", ObjName: "fk_child", Db: 42, Schema: 42, Obj: 200}
+
+	p, err := runOneStmt(mock, t, "show create table fk_child")
+	require.NoError(t, err)
+	target := showPrepareTargetDependency(t, p, "fk_child")
+	require.Equal(t, int64(200), target.GetObj())
+
+	deps := p.GetQuery().GetCatalogDependencies()
+	var parentRefs []*plan.ObjectRef
+	for _, d := range deps {
+		if d.GetObjName() == "fk_parent" {
+			parentRefs = append(parentRefs, d)
+		}
+	}
+	require.Len(t, parentRefs, 1, "repeated parent keys must dedup to one captured ref; deps: %v", objList(p))
+	parent := parentRefs[0]
+	require.Equal(t, int64(42), parent.GetDb(), "canonical database identity of the referenced parent")
+	require.Equal(t, int64(100), parent.GetObj(), "the parent identity the render resolves by ID")
+	require.Equal(t, int64(7), parent.GetServer(), "the parent version drives revalidation after its metadata changes")
+	require.Equal(t, int64(parent.GetDb()), parent.GetSchema())
+	require.Nil(t, parent.GetSnapshot(), "an ordinary SHOW CREATE captures the live parent, not history")
+	require.Len(t, deps, 2, "exactly the child and its parent: %v", objList(p))
+}
+
 // TestShowCreateViewTracksTargetDependency covers the view shape of #33353:
 // SHOW CREATE VIEW materializes the stored definition, and SHOW CREATE TABLE on
 // a view delegates to the same builder, so both must capture the view itself.

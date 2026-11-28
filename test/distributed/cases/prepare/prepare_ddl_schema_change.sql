@@ -524,4 +524,29 @@ deallocate prepare show_snapshot_stmt;
 set session transaction isolation level read committed;
 drop table show_snapshot_target;
 
+-- Review 6098082745: SHOW CREATE TABLE renders each foreign-key parent's
+-- current identity, so a warmed handle must refresh after the parent is
+-- renamed in another session, exactly like the direct statement. Both
+-- constraints reference the same parent, so the refreshed handle proves the
+-- deduplicated parent identity reached the captured dependencies. The
+-- earlier foreign-key-add case in this file keeps its own fk_parent and
+-- fk_child alive until the database drop, so this section uses distinct
+-- names.
+create table fk_show_parent (id int primary key, v int, key idx_fk_p(v));
+create table fk_show_child (id int primary key, pid int, mid int, constraint fk_show_a foreign key (pid) references fk_show_parent(id), constraint fk_show_b foreign key (mid) references fk_show_parent(id));
+prepare fk_show_stmt from 'show create table fk_show_child';
+execute fk_show_stmt;
+-- @session:id=1
+use prepare_ddl_schema_change;
+alter table fk_show_parent rename to fk_show_parent_renamed;
+-- @session
+execute fk_show_stmt;
+show create table fk_show_child;
+prepare fk_show_fresh from 'show create table fk_show_child';
+execute fk_show_fresh;
+deallocate prepare fk_show_stmt;
+deallocate prepare fk_show_fresh;
+drop table fk_show_child;
+drop table fk_show_parent_renamed;
+
 drop database prepare_ddl_schema_change;

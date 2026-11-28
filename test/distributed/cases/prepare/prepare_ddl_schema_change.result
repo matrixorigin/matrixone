@@ -601,4 +601,54 @@ internal error: find 0 snapshot records by name(show_inv_snapshot), expect only 
 deallocate prepare show_snapshot_stmt;
 set session transaction isolation level read committed;
 drop table show_snapshot_target;
+create table fk_show_parent (id int primary key, v int, key idx_fk_p(v));
+create table fk_show_child (id int primary key, pid int, mid int, constraint fk_show_a foreign key (pid) references fk_show_parent(id), constraint fk_show_b foreign key (mid) references fk_show_parent(id));
+prepare fk_show_stmt from 'show create table fk_show_child';
+execute fk_show_stmt;
+➤ Table[12,12,0]  ¦  Create Table[12,256,0]  𝄀
+fk_show_child  ¦  CREATE TABLE `fk_show_child` (
+  `id` int NOT NULL,
+  `pid` int DEFAULT NULL,
+  `mid` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `fk_show_a` FOREIGN KEY (`pid`) REFERENCES `fk_show_parent` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT,
+  CONSTRAINT `fk_show_b` FOREIGN KEY (`mid`) REFERENCES `fk_show_parent` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT
+)
+use prepare_ddl_schema_change;
+alter table fk_show_parent rename to fk_show_parent_renamed;
+execute fk_show_stmt;
+➤ Table[12,12,0]  ¦  Create Table[12,256,0]  𝄀
+fk_show_child  ¦  CREATE TABLE `fk_show_child` (
+  `id` int NOT NULL,
+  `pid` int DEFAULT NULL,
+  `mid` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `fk_show_a` FOREIGN KEY (`pid`) REFERENCES `fk_show_parent_renamed` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT,
+  CONSTRAINT `fk_show_b` FOREIGN KEY (`mid`) REFERENCES `fk_show_parent_renamed` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT
+)
+show create table fk_show_child;
+➤ Table[12,12,0]  ¦  Create Table[12,256,0]  𝄀
+fk_show_child  ¦  CREATE TABLE `fk_show_child` (
+  `id` int NOT NULL,
+  `pid` int DEFAULT NULL,
+  `mid` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `fk_show_a` FOREIGN KEY (`pid`) REFERENCES `fk_show_parent_renamed` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT,
+  CONSTRAINT `fk_show_b` FOREIGN KEY (`mid`) REFERENCES `fk_show_parent_renamed` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT
+)
+prepare fk_show_fresh from 'show create table fk_show_child';
+execute fk_show_fresh;
+➤ Table[12,12,0]  ¦  Create Table[12,256,0]  𝄀
+fk_show_child  ¦  CREATE TABLE `fk_show_child` (
+  `id` int NOT NULL,
+  `pid` int DEFAULT NULL,
+  `mid` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `fk_show_a` FOREIGN KEY (`pid`) REFERENCES `fk_show_parent_renamed` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT,
+  CONSTRAINT `fk_show_b` FOREIGN KEY (`mid`) REFERENCES `fk_show_parent_renamed` (`id`) ON DELETE RESTRICT ON UPDATE RESTRICT
+)
+deallocate prepare fk_show_stmt;
+deallocate prepare fk_show_fresh;
+drop table fk_show_child;
+drop table fk_show_parent_renamed;
 drop database prepare_ddl_schema_change;

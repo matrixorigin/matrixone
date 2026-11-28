@@ -63,9 +63,42 @@ func ConstructCreateTableSQL(
 	displaySQL, stmt, err := constructCreateTableSQL(
 		ctx, tableDef, snapshot, useDbName, cloneStmt, true,
 		sourceSubscription,
-		false, sqlMode, nil,
+		false, sqlMode, nil, nil,
 	)
 	return displaySQL, stmt, err
+}
+
+// ConstructCreateTableSQLWithDependencies renders the SHOW CREATE TABLE form
+// (no clone scope, no database qualification) and additionally reports the
+// foreign-key parent identities the rendered REFERENCES clauses resolved. The
+// dependencies come from the same successful catalog lookups that supplied
+// the clause, so the capture can never diverge from what was rendered
+// (review 6098082745): the render loop's per-name deduplication and its
+// lookup, error and early-return rules apply to the capture identically.
+// A self-reference contributes no extra identity (the SHOW target itself is
+// captured); repeated parents are deduplicated where the captured refs reach
+// the plan's dependency list.
+func ConstructCreateTableSQLWithDependencies(
+	ctx CompilerContext,
+	tableDef *plan.TableDef,
+	snapshot *Snapshot,
+) (string, tree.Statement, []*ObjectRef, error) {
+	var sourceSubscription *SubscriptionMeta
+	sqlMode := ""
+	if ctx != nil {
+		sqlMode = *parserSQLModeFromContext(ctx)
+		sourceSubscription = ctx.GetQueryingSubscription()
+	}
+	var fkParents []*ObjectRef
+	displaySQL, stmt, err := constructCreateTableSQL(
+		ctx, tableDef, snapshot, false, nil, true,
+		sourceSubscription,
+		false, sqlMode, nil, &fkParents,
+	)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	return displaySQL, stmt, fkParents, nil
 }
 
 func createTableIndexVisible(indexDef *plan.IndexDef) bool {
@@ -88,10 +121,11 @@ func constructCreateTableSQL(
 	legacyDumpDefaults bool,
 	sqlMode string,
 	replayOut *string,
+	fkParents *[]*ObjectRef,
 ) (string, tree.Statement, error) {
 	return constructCreateTableSQLWithCommentFormat(
 		ctx, tableDef, snapshot, useDbName, cloneStmt, includeChecks,
-		sourceSubscription, legacyDumpDefaults, false, sqlMode, replayOut,
+		sourceSubscription, legacyDumpDefaults, false, sqlMode, replayOut, fkParents,
 	)
 }
 
@@ -101,7 +135,7 @@ func constructCreateTableSQL(
 // consumers must use ConstructCreateTableSQL, which renders both for replay.
 func ConstructCreateTableSQLForSchemaHash(tableDef *plan.TableDef) (string, error) {
 	sql, _, err := constructCreateTableSQLWithCommentFormat(
-		nil, tableDef, nil, false, nil, true, nil, true, true, "", nil,
+		nil, tableDef, nil, false, nil, true, nil, true, true, "", nil, nil,
 	)
 	return sql, err
 }
@@ -118,6 +152,7 @@ func constructCreateTableSQLWithCommentFormat(
 	legacyStoredComments bool,
 	sqlMode string,
 	replayOut *string,
+	fkParents *[]*ObjectRef,
 ) (string, tree.Statement, error) {
 	// Replaying native metadata through a legacy SQL alias would change its
 	// semantics. Until activation, reject rather than emit a lossy dump.
@@ -618,20 +653,23 @@ func constructCreateTableSQLWithCommentFormat(
 			colOriginNames[i] = colIdToOriginName[colId]
 		}
 
-		var fkTableDef *TableDef
+		var (
+			fkTableDef  *TableDef
+			fkParentRef *ObjectRef
+		)
 		//fk self reference
 		if fk.ForeignTbl == 0 {
 			fkTableDef = tableDef
 		} else {
 			if sourceSubscription != nil {
-				if _, fkTableDef, err = ctx.ResolveSubscriptionTableById(fk.ForeignTbl, sourceSubscription); err != nil {
+				if fkParentRef, fkTableDef, err = ctx.ResolveSubscriptionTableById(fk.ForeignTbl, sourceSubscription); err != nil {
 					return "", nil, err
 				}
 				if fkTableDef, err = updateFKTableDef(fkTableDef); err != nil {
 					return "", nil, err
 				}
 			} else {
-				if _, fkTableDef, err = ctx.ResolveById(fk.ForeignTbl, snapshot); err != nil {
+				if fkParentRef, fkTableDef, err = ctx.ResolveById(fk.ForeignTbl, snapshot); err != nil {
 					return "", nil, err
 				}
 				if fkTableDef, err = updateFKTableDef(fkTableDef); err != nil {
@@ -648,6 +686,22 @@ func constructCreateTableSQLWithCommentFormat(
 				strings.Join(colOriginNames, ","),
 				snapshot.String(),
 			)
+		}
+
+		// Record the parent identity from the same successful lookup that
+		// supplied this REFERENCES clause, never a second catalog observation
+		// (review 6098082745). Capturing here keeps this loop's per-name
+		// deduplication and its lookup, error and early-return rules
+		// authoritative for the captured dependency set. A self-reference
+		// contributes no extra identity: the SHOW target itself is captured.
+		if fkParents != nil && fk.ForeignTbl != 0 && fkParentRef != nil {
+			if ref := prepareSchemaRefWithSnapshot(fkParentRef, fkTableDef, snapshot); ref != nil {
+				if sourceSubscription != nil {
+					ref.SubscriptionName = sourceSubscription.SubName
+					ref.PubInfo = &plan.PubInfo{TenantId: int32(sourceSubscription.AccountId)}
+				}
+				*fkParents = append(*fkParents, ref)
+			}
 		}
 
 		fkColIdToOriginName := make(map[uint64]string)

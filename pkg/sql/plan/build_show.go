@@ -194,7 +194,12 @@ func buildShowCreateTable(stmt *tree.ShowCreateTable, ctx CompilerContext) (*Pla
 		}
 	}
 
-	ddlStr, _, err := ConstructCreateTableSQL(ctx, tableDef, snapshot, false, nil)
+	// The render itself observes every foreign-key parent it renders
+	// (review 6098082745): rendering through the dependency-observant entry
+	// captures those identities from the same successful catalog lookups
+	// that supplied the REFERENCES clauses, so the captured set can never
+	// diverge from the rendered spellings and no second resolution runs.
+	ddlStr, _, fkParentRefs, err := ConstructCreateTableSQLWithDependencies(ctx, tableDef, snapshot)
 	if err != nil {
 		return nil, err
 	}
@@ -210,8 +215,11 @@ func buildShowCreateTable(stmt *tree.ShowCreateTable, ctx CompilerContext) (*Pla
 	// dependency and a cross-session alteration or snapshot loss could not
 	// invalidate a warmed handle (#33353). The snapshot-qualified ref keeps the
 	// historical identity immutable while the plan still revalidates the named
-	// snapshot itself.
-	setShowMetadataDependencies(result.GetQuery(), obj, tableDef, nil, false, snapshot)
+	// snapshot itself. The foreign-key parents observed by the render join the
+	// capture set here (review 6098082745): appendPrepareSchemas deduplicates
+	// repeated parents and keeps subscription parents carrying the
+	// revalidation resolver's subscription identity.
+	setShowMetadataDependencies(result.GetQuery(), obj, tableDef, fkParentRefs, false, snapshot)
 	return result, nil
 }
 

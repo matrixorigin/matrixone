@@ -678,5 +678,218 @@ func TestIssue33353PreparedShowInvalidationNative(t *testing.T) {
 			require.NotEqual(t, warm, post, "the committed view redefinition must invalidate the delegated handle")
 			require.Contains(t, issue3335xText(post), "select a, b from")
 		})
+
+		t.Run("fk_parent_rename_refreshes_same_original_handle", func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+			defer cancel()
+			admin := issue3335xSession(t, ctx, cn, "dump:111", "")
+			prep := issue3335xSession(t, ctx, cn, "dump:111", "")
+			ddl := issue3335xSession(t, ctx, cn, "dump:111", "")
+			defer func() { issue3335xBestEffort(ctx, admin, "drop database if exists e3335x_fk") }()
+			defer func() { issue3335xBestEffort(ctx, ddl, "drop snapshot if exists e3335x_fk_sp") }()
+
+			issue3335xExec(t, ctx, admin, "create database e3335x_fk")
+			issue3335xExec(t, ctx, admin, "create table e3335x_fk.parent(id int primary key, v int, key idx_p(v))")
+			// Two constraints onto the same parent force the deduplicated parent
+			// identity; renaming only the parent leaves the child's own captured
+			// dependency untouched, so the refreshed handle must come from the
+			// captured parent (review 6098082745).
+			issue3335xExec(t, ctx, admin,
+				"create table e3335x_fk.child(id int primary key, pid int, mid int, "+
+					"constraint fk_a foreign key (pid) references e3335x_fk.parent(id), "+
+					"constraint fk_b foreign key (mid) references e3335x_fk.parent(id))")
+			issue3335xExec(t, ctx, ddl, "create snapshot e3335x_fk_sp for database e3335x_fk")
+
+			issue3335xExec(t, ctx, prep, "prepare p_fk from 'SHOW CREATE TABLE e3335x_fk.child'")
+			defer func() { issue3335xBestEffort(ctx, prep, "deallocate prepare p_fk") }()
+			issue3335xExec(t, ctx, prep,
+				"prepare p_fk_snap from 'SHOW CREATE TABLE e3335x_fk.child {snapshot = ''e3335x_fk_sp''}'")
+			defer func() { issue3335xBestEffort(ctx, prep, "deallocate prepare p_fk_snap") }()
+			warm := issue3335xRows(t, ctx, prep, "execute p_fk")
+			require.Contains(t, issue3335xText(warm), "REFERENCES `parent` (`id`)")
+			snapWarm := issue3335xRows(t, ctx, prep, "execute p_fk_snap")
+			require.Contains(t, issue3335xText(snapWarm), "REFERENCES `parent` (`id`)",
+				"the historical snapshot keeps the pre-rename parent identity while warming")
+
+			issue3335xExec(t, ctx, ddl, "alter table e3335x_fk.parent rename to renamed_parent")
+			post := issue3335xRows(t, ctx, prep, "execute p_fk")
+			direct := issue3335xRows(t, ctx, prep, "show create table e3335x_fk.child")
+			require.Equal(t, direct, post,
+				"the same original handle must render the renamed parent exactly like the direct control")
+			require.Contains(t, issue3335xText(post), "REFERENCES `renamed_parent` (`id`)")
+			require.NotEqual(t, warm, post,
+				"the committed cross-session parent rename must refresh the warmed handle (review 6098082745)")
+
+			snapPost := issue3335xRows(t, ctx, prep, "execute p_fk_snap")
+			snapDirect := issue3335xRows(t, ctx, prep,
+				"show create table e3335x_fk.child {snapshot = 'e3335x_fk_sp'}")
+			require.Contains(t, issue3335xText(snapPost), "REFERENCES `parent` (`id`)",
+				"the historical snapshot must keep the pre-rename parent identity after the live rename")
+			require.Equal(t, snapDirect, snapPost,
+				"the prepared historical control must equal its direct spelling")
+
+			issue3335xExec(t, ctx, prep, "prepare p_fk2 from 'SHOW CREATE TABLE e3335x_fk.child'")
+			defer func() { issue3335xBestEffort(ctx, prep, "deallocate prepare p_fk2") }()
+			require.Equal(t, issue3335xRows(t, ctx, prep, "execute p_fk2"), post,
+				"a fresh prepared handle must agree with the refreshed original handle")
+		})
+
+		t.Run("published_fk_parent_rename_refreshes_subscriber_handle", func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			defer cancel()
+			publisher := issue3335xSession(t, ctx, cn, "dump:111", "")
+			defer func() {
+				issue3335xBestEffort(ctx, publisher, "drop publication if exists e3335x_publ")
+				issue3335xBestEffort(ctx, publisher, "drop publication if exists e3335x_publ_subset")
+				issue3335xBestEffort(ctx, publisher, "drop database if exists e3335x_pub")
+				issue3335xBestEffort(ctx, publisher, "drop account if exists glm_pub_acc")
+			}()
+
+			issue3335xExec(t, ctx, publisher, "create account glm_pub_acc admin_name 'root' identified by 'pubtest123'")
+			issue3335xExec(t, ctx, publisher, "create database e3335x_pub")
+			issue3335xExec(t, ctx, publisher, "create table e3335x_pub.fk_pub_parent(id int primary key)")
+			// The child is published with its foreign key; through the subscription
+			// alias the render resolves the parent on the publisher side, and the
+			// capture must carry the subscription identity the revalidation
+			// resolver expects (review 6098082745). The subscriber session only
+			// authenticates after the account exists: opening it before the
+			// CREATE ACCOUNT commits fails at login with "no such tenant".
+			issue3335xExec(t, ctx, publisher,
+				"create table e3335x_pub.fk_pub_child(id int primary key, pid int, "+
+					"constraint fk_pub_a foreign key (pid) references e3335x_pub.fk_pub_parent(id))")
+			issue3335xExec(t, ctx, publisher,
+				"create publication e3335x_publ database e3335x_pub account glm_pub_acc")
+			subscriber := issue3335xSession(t, ctx, cn, "glm_pub_acc#root#accountadmin:pubtest123", "")
+			defer func() {
+				issue3335xBestEffort(ctx, subscriber, "drop database if exists e3335x_subdb")
+				issue3335xBestEffort(ctx, subscriber, "drop database if exists e3335x_subdb_subset")
+			}()
+			issue3335xExec(t, ctx, subscriber, "create database e3335x_subdb from sys publication e3335x_publ")
+
+			issue3335xExec(t, ctx, subscriber, "prepare p_pub from 'show create table e3335x_subdb.fk_pub_child'")
+			defer func() { issue3335xBestEffort(ctx, subscriber, "deallocate prepare p_pub") }()
+			warm := issue3335xRows(t, ctx, subscriber, "execute p_pub")
+			require.Contains(t, issue3335xText(warm), "fk_pub_parent",
+				"the subscription render must show the published parent")
+			require.Equal(t, issue3335xRows(t, ctx, subscriber, "show create table e3335x_subdb.fk_pub_child"), warm,
+				"the warmed subscriber handle must equal its direct control")
+
+			issue3335xExec(t, ctx, publisher, "alter table e3335x_pub.fk_pub_parent rename to fk_pub_parent_renamed")
+			renamed := issue3335xRows(t, ctx, subscriber, "execute p_pub")
+			direct := issue3335xRows(t, ctx, subscriber, "show create table e3335x_subdb.fk_pub_child")
+			require.Equal(t, direct, renamed,
+				"the same original subscriber handle must match the direct control after the publisher rename")
+			require.Contains(t, issue3335xText(renamed), "fk_pub_parent_renamed",
+				"the refreshed subscriber handle must render the parent's current publisher identity")
+			require.NotEqual(t, warm, renamed,
+				"the publisher-side rename must invalidate the warmed subscriber handle")
+			issue3335xExec(t, ctx, subscriber, "prepare p_pub_fresh from 'show create table e3335x_subdb.fk_pub_child'")
+			defer func() { issue3335xBestEffort(ctx, subscriber, "deallocate prepare p_pub_fresh") }()
+			require.Equal(t, issue3335xRows(t, ctx, subscriber, "execute p_pub_fresh"), renamed,
+				"a fresh subscriber prepare must agree with the refreshed original handle")
+
+			// Through the full-database publication the parent is itself a
+			// published, queryable table under the alias, exactly as the
+			// fixture's other published relations are.
+			require.NoError(t, issue3335xQueryErr(ctx, subscriber, "select * from e3335x_subdb.fk_pub_parent_renamed"),
+				"a full-database publication exposes the parent itself as a published table")
+
+			// Subset publication: only the child is published, the parent is
+			// outside the selected tables. The originally allowed SHOW through
+			// the full publication must stay reachable and keep agreeing with
+			// its retained handle, and the subset alias must report the same
+			// outcome through repeated direct observations, whatever the
+			// engine's resolution is for the unpublished parent.
+			issue3335xExec(t, ctx, publisher,
+				"create publication e3335x_publ_subset database e3335x_pub table fk_pub_child account glm_pub_acc")
+			retained := issue3335xRows(t, ctx, subscriber, "execute p_pub")
+			require.Equal(t, issue3335xRows(t, ctx, subscriber, "show create table e3335x_subdb.fk_pub_child"), retained,
+				"the addition of an unrelated subset publication must not reject the originally allowed SHOW")
+			issue3335xExec(t, ctx, subscriber, "create database e3335x_subdb_subset from sys publication e3335x_publ_subset")
+			// The subset alias publishes only the child: the parent stays
+			// outside the selected tables and must not become an
+			// independently queryable subscriber relation there.
+			require.Equal(t, 1146, issue3335xMysqlErrNo(t, issue3335xQueryErr(ctx, subscriber, "select * from e3335x_subdb_subset.fk_pub_parent_renamed")),
+				"the subset publication must keep the unpublished parent the exact no-table error before the rename")
+			require.NoError(t, issue3335xQueryErr(ctx, subscriber, "select * from e3335x_subdb_subset.fk_pub_child"),
+				"the subset-published child remains a queryable subscriber table")
+			// The formatter resolves the foreign-key parent by its physical
+			// publisher ID (ResolveSubscriptionTableById opens the publisher's
+			// tenant context): that metadata observation renders the REFERENCES
+			// clause and does not require the parent to be a member of this
+			// subset publication. Subscription membership bounds what the
+			// subscriber can name and query, while the captured dependency
+			// revalidates through the subscriber-side alias resolve. The
+			// evidenced supported behavior: the child-only direct SHOW renders.
+			// The real missing owner: a same original prepared handle on the
+			// child-only alias itself, warmed here and kept alive across the
+			// publisher's second parent rename (review 6098082745).
+			subWarm := issue3335xRows(t, ctx, subscriber, "show create table e3335x_subdb_subset.fk_pub_child")
+			require.Contains(t, issue3335xText(subWarm), "fk_pub_parent_renamed",
+				"the child-only alias renders the parent's current publisher identity by ID")
+			issue3335xExec(t, ctx, subscriber, "prepare p_sub from 'show create table e3335x_subdb_subset.fk_pub_child'")
+			defer func() { issue3335xBestEffort(ctx, subscriber, "deallocate prepare p_sub") }()
+			subWarmPrepared := issue3335xRows(t, ctx, subscriber, "execute p_sub")
+			require.Equal(t, subWarm, subWarmPrepared,
+				"the warmed child-only prepared handle equals its direct control before any further publisher change")
+			require.Contains(t, issue3335xText(subWarmPrepared), "fk_pub_parent_renamed",
+				"the child-only prepared handle warms on the parent's current identity")
+			require.Equal(t, issue3335xRows(t, ctx, subscriber, "execute p_pub"),
+				issue3335xRows(t, ctx, subscriber, "show create table e3335x_subdb.fk_pub_child"),
+				"the full-publication handle and its direct control keep agreeing after the subset alias exists")
+
+			// Named historical identity stays separate from the live
+			// subscription authorization: the publisher-side snapshot keeps the
+			// parent identity captured at snapshot time across later renames,
+			// while the live alias keeps tracking the publisher's current
+			// identity and the handle keeps agreeing with its direct control.
+			issue3335xExec(t, ctx, publisher, "create snapshot e3335x_pub_snap for database e3335x_pub")
+			defer func() { issue3335xBestEffort(ctx, publisher, "drop snapshot if exists e3335x_pub_snap") }()
+			issue3335xExec(t, ctx, publisher,
+				"prepare p_pub_snap from 'show create table e3335x_pub.fk_pub_child {snapshot = ''e3335x_pub_snap''}'")
+			defer func() { issue3335xBestEffort(ctx, publisher, "deallocate prepare p_pub_snap") }()
+			snapWarm := issue3335xRows(t, ctx, publisher, "execute p_pub_snap")
+			require.Contains(t, issue3335xText(snapWarm), "fk_pub_parent_renamed",
+				"the snapshot captures the parent identity at snapshot time")
+			issue3335xExec(t, ctx, publisher, "alter table e3335x_pub.fk_pub_parent_renamed rename to fk_pub_parent_again")
+			snapPost := issue3335xRows(t, ctx, publisher, "execute p_pub_snap")
+			require.Equal(t, snapWarm, snapPost,
+				"the named historical identity is immutable across later publisher renames")
+			require.Contains(t, issue3335xText(snapPost), "fk_pub_parent_renamed",
+				"the snapshot keeps the parent identity captured at snapshot time")
+			liveAgain := issue3335xRows(t, ctx, publisher, "show create table e3335x_pub.fk_pub_child")
+			require.Contains(t, issue3335xText(liveAgain), "fk_pub_parent_again",
+				"the publisher's live control keeps tracking the current parent identity")
+			liveSub := issue3335xRows(t, ctx, subscriber, "execute p_pub")
+			require.Equal(t, issue3335xRows(t, ctx, subscriber, "show create table e3335x_subdb.fk_pub_child"), liveSub,
+				"the live subscriber handle keeps agreeing with its direct control after the second rename")
+			require.Contains(t, issue3335xText(liveSub), "fk_pub_parent_again",
+				"the live alias keeps tracking the publisher's current parent identity")
+
+			// The same child-only prepared handle, kept alive across the
+			// publisher's second rename, must refresh to the new parent
+			// identity exactly like its direct control and a fresh PREPARE
+			// under the same alias (review 6098082745).
+			subPost := issue3335xRows(t, ctx, subscriber, "execute p_sub")
+			require.Contains(t, issue3335xText(subPost), "fk_pub_parent_again",
+				"the child-only handle refreshes to the publisher's second rename")
+			require.NotEqual(t, subWarmPrepared, subPost,
+				"the publisher's second rename must invalidate the child-only warmed handle")
+			require.Equal(t, issue3335xRows(t, ctx, subscriber, "show create table e3335x_subdb_subset.fk_pub_child"), subPost,
+				"the refreshed child-only handle equals its direct control after the second rename")
+			issue3335xExec(t, ctx, subscriber, "prepare p_sub_fresh from 'show create table e3335x_subdb_subset.fk_pub_child'")
+			defer func() { issue3335xBestEffort(ctx, subscriber, "deallocate prepare p_sub_fresh") }()
+			require.Equal(t, issue3335xRows(t, ctx, subscriber, "execute p_sub_fresh"), subPost,
+				"a fresh child-only PREPARE agrees with the refreshed original handle")
+			// The excluded parent stays unqueryable by name after the rename,
+			// under both its current and its pre-rename spelling, while the
+			// child-only alias keeps serving the published child.
+			require.Equal(t, 1146, issue3335xMysqlErrNo(t, issue3335xQueryErr(ctx, subscriber, "select * from e3335x_subdb_subset.fk_pub_parent_again")),
+				"the renamed-but-unpublished parent must remain the exact no-table error")
+			require.Equal(t, 1146, issue3335xMysqlErrNo(t, issue3335xQueryErr(ctx, subscriber, "select * from e3335x_subdb_subset.fk_pub_parent_renamed")),
+				"the pre-rename parent spelling must also remain the exact no-table error")
+			require.NoError(t, issue3335xQueryErr(ctx, subscriber, "select * from e3335x_subdb_subset.fk_pub_child"),
+				"the child-only alias keeps the published child queryable after the second rename")
+		})
 	})
 }
