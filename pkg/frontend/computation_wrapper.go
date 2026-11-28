@@ -1509,7 +1509,7 @@ func initExecuteStmtParamWithResolverInSession(
 	rebuildEveryExecute := !planReuse(false, executionPlan, preparedLogicalPlan).reusable ||
 		prepareStmt.directIndexReadAdmitted && executionSes.IsBackgroundSession()
 	schemaChanged, schemasValidated, err := validateCapturedPrepareSchemas(
-		owner.GetAccountId(), preparePlan.GetSchemas(), resolve, catalogCache,
+		owner.GetAccountId(), preparePlan.GetSchemas(), resolve, planningContext, catalogCache,
 		prepareStmt.Ts, validateSubscriptions, rebuildEveryExecute)
 	if err != nil {
 		return nil, nil, nil, "", false, err
@@ -2256,6 +2256,7 @@ func validateCapturedPrepareSchemas(
 	currentAccountID uint32,
 	schemas []*plan.ObjectRef,
 	resolve preparedSchemaResolver,
+	planningContext plan2.CompilerContext,
 	catalogCache *cache.CatalogCache,
 	prepareTS timestamp.Timestamp,
 	validateSubscriptions bool,
@@ -2274,6 +2275,24 @@ func validateCapturedPrepareSchemas(
 			if subscriptionChanged {
 				return true, true, nil
 			}
+		}
+		if plan2.IsDatabaseDefaultDependency(obj) {
+			// The SHOW CREATE render's table-level charset spelling read
+			// this database's defaults row. Couple reuse to that exact
+			// catalog input (review 6099442104): a committed ALTER DATABASE
+			// that flips the omission class in either direction must
+			// rebuild the plan; an unchanged row keeps the cached plan.
+			if planningContext == nil {
+				continue
+			}
+			current, defaultsErr := plan2.GetDatabaseDefaults(planningContext, obj.SchemaName, nil)
+			if defaultsErr != nil {
+				return false, true, defaultsErr
+			}
+			if (obj.Server == 1) != plan2.DatabaseDefaultOmitSafeCollation(current) {
+				return true, true, nil
+			}
+			continue
 		}
 		// A historical dependency is immutable at its captured snapshot. Newer
 		// versions of the current object must not invalidate that plan.

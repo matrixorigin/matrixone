@@ -635,7 +635,7 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, bindings a
 	createDisplaySql, _, err := constructCreateTableSQL(
 		cctx, copyTableDef, snapshot, true, nil, true, nil,
 		false, "", // Internal SQL is parsed in ordinary mode.
-		&createTmpDdl, nil,
+		&createTmpDdl, nil, nil,
 	)
 	if err != nil {
 		return nil, err

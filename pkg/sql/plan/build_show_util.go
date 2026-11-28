@@ -63,7 +63,7 @@ func ConstructCreateTableSQL(
 	displaySQL, stmt, err := constructCreateTableSQL(
 		ctx, tableDef, snapshot, useDbName, cloneStmt, true,
 		sourceSubscription,
-		false, sqlMode, nil, nil,
+		false, sqlMode, nil, nil, nil,
 	)
 	return displaySQL, stmt, err
 }
@@ -82,7 +82,7 @@ func ConstructCreateTableSQLWithDependencies(
 	ctx CompilerContext,
 	tableDef *plan.TableDef,
 	snapshot *Snapshot,
-) (string, tree.Statement, []*ObjectRef, error) {
+) (string, tree.Statement, []*ObjectRef, *ObjectRef, error) {
 	var sourceSubscription *SubscriptionMeta
 	sqlMode := ""
 	if ctx != nil {
@@ -90,15 +90,16 @@ func ConstructCreateTableSQLWithDependencies(
 		sourceSubscription = ctx.GetQueryingSubscription()
 	}
 	var fkParents []*ObjectRef
+	var dbDefaultRef *ObjectRef
 	displaySQL, stmt, err := constructCreateTableSQL(
 		ctx, tableDef, snapshot, false, nil, true,
 		sourceSubscription,
-		false, sqlMode, nil, &fkParents,
+		false, sqlMode, nil, &fkParents, &dbDefaultRef,
 	)
 	if err != nil {
-		return "", nil, nil, err
+		return "", nil, nil, nil, err
 	}
-	return displaySQL, stmt, fkParents, nil
+	return displaySQL, stmt, fkParents, dbDefaultRef, nil
 }
 
 func createTableIndexVisible(indexDef *plan.IndexDef) bool {
@@ -122,10 +123,11 @@ func constructCreateTableSQL(
 	sqlMode string,
 	replayOut *string,
 	fkParents *[]*ObjectRef,
+	dbDefaultRef **ObjectRef,
 ) (string, tree.Statement, error) {
 	return constructCreateTableSQLWithCommentFormat(
 		ctx, tableDef, snapshot, useDbName, cloneStmt, includeChecks,
-		sourceSubscription, legacyDumpDefaults, false, sqlMode, replayOut, fkParents,
+		sourceSubscription, legacyDumpDefaults, false, sqlMode, replayOut, fkParents, dbDefaultRef,
 	)
 }
 
@@ -135,7 +137,7 @@ func constructCreateTableSQL(
 // consumers must use ConstructCreateTableSQL, which renders both for replay.
 func ConstructCreateTableSQLForSchemaHash(tableDef *plan.TableDef) (string, error) {
 	sql, _, err := constructCreateTableSQLWithCommentFormat(
-		nil, tableDef, nil, false, nil, true, nil, true, true, "", nil, nil,
+		nil, tableDef, nil, false, nil, true, nil, true, true, "", nil, nil, nil,
 	)
 	return sql, err
 }
@@ -153,6 +155,7 @@ func constructCreateTableSQLWithCommentFormat(
 	sqlMode string,
 	replayOut *string,
 	fkParents *[]*ObjectRef,
+	dbDefaultRef **ObjectRef,
 ) (string, tree.Statement, error) {
 	// Replaying native metadata through a legacy SQL alias would change its
 	// semantics. Until activation, reject rather than emit a lossy dump.
@@ -766,8 +769,29 @@ func constructCreateTableSQLWithCommentFormat(
 			if err != nil {
 				return "", nil, err
 			}
-			if defaults != nil && defaults.Version != 0 && defaults.Collation != "utf8mb4_general_ci" {
+			if !DatabaseDefaultOmitSafeCollation(defaults) {
 				charsetContext = nil
+			}
+			if dbDefaultRef != nil && defaults != nil {
+				// The table-level charset spelling above depends on whether
+				// this database's default still supplies utf8mb4_general_ci.
+				// Capture the exact catalog input the renderer read (review
+				// 6099442104) so prepared reuse revalidates it: the class
+				// marker records which emission this render chose, and a flip
+				// in either direction must rebuild the plan. The nil gate
+				// (system database or disabled service) reads no row and so
+				// captures nothing.
+				class := int64(2)
+				if DatabaseDefaultOmitSafeCollation(defaults) {
+					class = 1
+				}
+				*dbDefaultRef = &ObjectRef{
+					Db:         int64(defaults.DatabaseId),
+					Obj:        DatabaseDefaultDependencyObjID,
+					SchemaName: database,
+					ObjName:    catalog.MODatabaseDefaults,
+					Server:     class,
+				}
 			}
 		}
 		createStr += tableCharsetForShowCreate(charsetContext, displayTableCharset)

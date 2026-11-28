@@ -549,4 +549,29 @@ deallocate prepare fk_show_fresh;
 drop table fk_show_child;
 drop table fk_show_parent_renamed;
 
+-- Review 6099442104: SHOW CREATE TABLE omits the table-level collation only
+-- while the target database's default still supplies utf8mb4_general_ci, so
+-- a warmed handle must refresh after another session commits ALTER DATABASE
+-- to a different default, exactly like the direct statement, flip back when
+-- the supplying default is restored, keep an explicit column override, and
+-- keep rendering through a default rewrite that does not change the
+-- collation.
+create database dd_show_defdb default character set utf8mb4 default collate utf8mb4_general_ci;
+create table dd_show_defdb.dd_show_child (a varchar(10), b varchar(10) collate utf8mb4_bin);
+prepare dd_show_stmt from 'show create table dd_show_defdb.dd_show_child';
+execute dd_show_stmt;
+-- @session:id=1
+use prepare_ddl_schema_change;
+alter database dd_show_defdb default collate utf8mb4_bin;
+-- @session
+execute dd_show_stmt;
+show create table dd_show_defdb.dd_show_child;
+alter database dd_show_defdb default collate utf8mb4_general_ci;
+execute dd_show_stmt;
+alter database dd_show_defdb default collate utf8mb4_general_ci;
+execute dd_show_stmt;
+deallocate prepare dd_show_stmt;
+drop table dd_show_defdb.dd_show_child;
+drop database dd_show_defdb;
+
 drop database prepare_ddl_schema_change;

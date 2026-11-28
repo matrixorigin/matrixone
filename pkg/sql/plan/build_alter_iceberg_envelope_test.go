@@ -60,7 +60,7 @@ func TestAlterCopyRetainsIcebergEnvelopeReplay(t *testing.T) {
 
 	displayDDL, _, err := constructCreateTableSQL(
 		&mock.ctxt, alter.CopyTableDef, nil, true, nil, true, nil,
-		false, "", nil, nil,
+		false, "", nil, nil, nil,
 	)
 	require.NoError(t, err)
 	require.Equal(t, displayDDL, alter.CreateTmpTableSql)

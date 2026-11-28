@@ -21,6 +21,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -890,6 +891,149 @@ func TestIssue33353PreparedShowInvalidationNative(t *testing.T) {
 				"the pre-rename parent spelling must also remain the exact no-table error")
 			require.NoError(t, issue3335xQueryErr(ctx, subscriber, "select * from e3335x_subdb_subset.fk_pub_child"),
 				"the child-only alias keeps the published child queryable after the second rename")
+		})
+
+		t.Run("db_default_change_refreshes_same_original_handle", func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			defer cancel()
+			preparer := issue3335xSession(t, ctx, cn, "dump:111", "")
+			changer := issue3335xSession(t, ctx, cn, "dump:111", "")
+			defer func() { issue3335xBestEffort(ctx, changer, "drop database if exists e3335x_dd") }()
+
+			issue3335xExec(t, ctx, changer, "create database e3335x_dd default character set utf8mb4 default collate utf8mb4_general_ci")
+			issue3335xExec(t, ctx, changer, "create table e3335x_dd.t(a varchar(10), b varchar(10) collate utf8mb4_bin)")
+			issue3335xExec(t, ctx, preparer, "prepare p_dd from 'show create table e3335x_dd.t'")
+			defer func() { issue3335xBestEffort(ctx, preparer, "deallocate prepare p_dd") }()
+			warm := issue3335xRows(t, ctx, preparer, "execute p_dd")
+			require.Contains(t, issue3335xText(warm), "COLLATE utf8mb4_bin",
+				"the explicit column override keeps its spelling under the supplying default")
+			require.NotContains(t, issue3335xText(warm), "COLLATE=utf8mb4_general_ci",
+				"a general_ci-matching default keeps the table-level collation omitted at warm time")
+
+			// A different connection commits the default change; the same
+			// original handle must refresh to agree with the direct and fresh
+			// renders (review 6099442104). The captured dependency couples
+			// reuse to the exact defaults row the renderer read.
+			require.NoError(t, issue3335xQueryErr(ctx, changer, "alter database e3335x_dd default collate utf8mb4_bin"))
+			stale := issue3335xRows(t, ctx, preparer, "execute p_dd")
+			require.Contains(t, issue3335xText(stale), "COLLATE=utf8mb4_general_ci",
+				"the same original handle renders the explicit table-level collation after the default change")
+			require.Contains(t, issue3335xText(stale), "COLLATE utf8mb4_bin",
+				"the explicit column override keeps its spelling after the default change")
+			require.Equal(t, issue3335xRows(t, ctx, preparer, "show create table e3335x_dd.t"), stale,
+				"the same original handle agrees with the direct render after the default change")
+			require.NotEqual(t, warm, stale,
+				"the committed cross-session default change must invalidate the warmed handle")
+			issue3335xExec(t, ctx, preparer, "prepare p_dd_fresh from 'show create table e3335x_dd.t'")
+			defer func() { issue3335xBestEffort(ctx, preparer, "deallocate prepare p_dd_fresh") }()
+			require.Equal(t, stale, issue3335xRows(t, ctx, preparer, "execute p_dd_fresh"),
+				"a fresh prepare agrees with the refreshed original handle")
+
+			// The coupling must flip in both directions: restoring the
+			// supplying default returns the same handle to the omitted
+			// rendering, still agreeing with its direct control. Rewriting
+			// the row without changing the collation keeps the class and the
+			// rendering (no-op control).
+			require.NoError(t, issue3335xQueryErr(ctx, changer, "alter database e3335x_dd default collate utf8mb4_general_ci"))
+			back := issue3335xRows(t, ctx, preparer, "execute p_dd")
+			require.Equal(t, issue3335xRows(t, ctx, preparer, "show create table e3335x_dd.t"), back,
+				"the round-trip render agrees with its direct control")
+			require.NotContains(t, issue3335xText(back), "COLLATE=utf8mb4_general_ci",
+				"the restored supplying default returns the handle to the omitted rendering")
+			require.NoError(t, issue3335xQueryErr(ctx, changer, "alter database e3335x_dd default collate utf8mb4_general_ci"))
+			noop := issue3335xRows(t, ctx, preparer, "execute p_dd")
+			require.Equal(t, back, noop,
+				"a default rewrite that keeps the collation leaves the handle's rendering unchanged")
+			require.Equal(t, issue3335xRows(t, ctx, preparer, "show create table e3335x_dd.t"), noop,
+				"the no-op rewrite keeps agreement with the direct control")
+
+			// Replaying the final warmed handle's emitted DDL under the changed
+			// database default must keep the source column collations: the
+			// refreshed text carries the explicit table-level collation and
+			// replays with the inherited general_ci column and the explicit
+			// bin column exactly like the direct render (review 6099442104).
+			require.NoError(t, issue3335xQueryErr(ctx, changer, "alter database e3335x_dd default collate utf8mb4_bin"))
+			finalWarm := issue3335xRows(t, ctx, preparer, "execute p_dd")
+			direct := issue3335xRows(t, ctx, preparer, "show create table e3335x_dd.t")
+			require.Equal(t, direct, finalWarm,
+				"the final warmed handle agrees with the direct render before replay")
+			defer func() {
+				issue3335xBestEffort(ctx, changer, "drop table if exists e3335x_dd.t_replay_handle")
+				issue3335xBestEffort(ctx, changer, "drop table if exists e3335x_dd.t_replay_direct")
+				issue3335xBestEffort(ctx, changer, "drop database if exists e3335x_dd_other")
+			}()
+			handleCreate := strings.Replace(finalWarm[0][1], "CREATE TABLE `t`", "CREATE TABLE `e3335x_dd`.`t_replay_handle`", 1)
+			directCreate := strings.Replace(direct[0][1], "CREATE TABLE `t`", "CREATE TABLE `e3335x_dd`.`t_replay_direct`", 1)
+			issue3335xExec(t, ctx, changer, handleCreate)
+			issue3335xExec(t, ctx, changer, directCreate)
+			collations := issue3335xRows(t, ctx, preparer,
+				"select column_name, collation_name from information_schema.columns where table_schema='e3335x_dd' and table_name in ('t','t_replay_handle','t_replay_direct') order by table_name, ordinal_position")
+			require.Equal(t, [][]string{
+				{"a", "utf8mb4_general_ci"}, {"b", "utf8mb4_bin"},
+				{"a", "utf8mb4_general_ci"}, {"b", "utf8mb4_bin"},
+				{"a", "utf8mb4_general_ci"}, {"b", "utf8mb4_bin"},
+			}, collations,
+				"the handle's replay and the direct replay keep the source column collations under the changed default")
+
+			// An unrelated database's default change must not disturb the
+			// handle, and after USE of a second database the captured
+			// dependency stays pinned to the SHOW target's own database.
+			issue3335xExec(t, ctx, changer, "create database e3335x_dd_other default character set utf8mb4 default collate utf8mb4_bin")
+			require.NoError(t, issue3335xQueryErr(ctx, changer, "alter database e3335x_dd_other default collate utf8mb4_general_ci"))
+			afterUnrelated := issue3335xRows(t, ctx, preparer, "execute p_dd")
+			require.Equal(t, finalWarm, afterUnrelated,
+				"an unrelated database's default change leaves the handle's rendering unchanged")
+			issue3335xExec(t, ctx, preparer, "use e3335x_dd_other")
+			require.NoError(t, issue3335xQueryErr(ctx, changer, "alter database e3335x_dd default collate utf8mb4_general_ci"))
+			crossUse := issue3335xRows(t, ctx, preparer, "execute p_dd")
+			require.Equal(t, issue3335xRows(t, ctx, preparer, "show create table e3335x_dd.t"), crossUse,
+				"after USE of another database the handle still tracks its own database's default")
+			require.NotContains(t, issue3335xText(crossUse), "COLLATE=utf8mb4_general_ci",
+				"the origin database's restored default returns the rendering to the omission")
+		})
+
+		t.Run("named_relation_keeps_physical_and_default_dependencies", func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			defer cancel()
+			preparer := issue3335xSession(t, ctx, cn, "dump:111", "")
+			changer := issue3335xSession(t, ctx, cn, "dump:111", "")
+			defer func() { issue3335xBestEffort(ctx, changer, "drop database if exists e3335x_defs") }()
+
+			// A permitted user relation carrying the mo_database_defaults
+			// spelling must keep its physical identity: committed schema
+			// changes and drop/recreate invalidate through CheckTableDefChange
+			// while the synthetic database-default dependency stays separate
+			// (review 6099442104 collision follow-up).
+			issue3335xExec(t, ctx, changer, "create database e3335x_defs default character set utf8mb4 default collate utf8mb4_general_ci")
+			issue3335xExec(t, ctx, changer, "create table e3335x_defs.mo_database_defaults(id int primary key, v varchar(10))")
+			issue3335xExec(t, ctx, preparer, "prepare p_coll from 'show create table e3335x_defs.mo_database_defaults'")
+			defer func() { issue3335xBestEffort(ctx, preparer, "deallocate prepare p_coll") }()
+			warmColl := issue3335xRows(t, ctx, preparer, "execute p_coll")
+			require.NotContains(t, issue3335xText(warmColl), "COLLATE=utf8mb4_general_ci",
+				"the supplying default keeps the table-level collation omitted at warm time")
+			require.NoError(t, issue3335xQueryErr(ctx, changer, "alter table e3335x_defs.mo_database_defaults add column w int"))
+			altered := issue3335xRows(t, ctx, preparer, "execute p_coll")
+			require.Contains(t, issue3335xText(altered), "`w` int",
+				"a committed schema change on the physical relation invalidates the warmed handle")
+			require.Equal(t, issue3335xRows(t, ctx, preparer, "show create table e3335x_defs.mo_database_defaults"), altered,
+				"the refreshed handle agrees with the direct render after the schema change")
+			require.NoError(t, issue3335xQueryErr(ctx, changer, "drop table e3335x_defs.mo_database_defaults"))
+			issue3335xExec(t, ctx, changer, "create table e3335x_defs.mo_database_defaults(id int primary key, v varchar(10), x varchar(5) collate utf8mb4_bin)")
+			recreated := issue3335xRows(t, ctx, preparer, "execute p_coll")
+			require.Contains(t, issue3335xText(recreated), "`x` varchar(5) COLLATE utf8mb4_bin",
+				"a drop/recreate invalidates through the physical table identity")
+			require.Equal(t, issue3335xRows(t, ctx, preparer, "show create table e3335x_defs.mo_database_defaults"), recreated,
+				"the refreshed handle agrees with the direct render after the drop/recreate")
+
+			// The synthetic default dependency remains alongside the physical
+			// ref: the database default change still refreshes this same handle
+			// despite the name collision.
+			require.NoError(t, issue3335xQueryErr(ctx, changer, "alter database e3335x_defs default collate utf8mb4_bin"))
+			defaultsFlipped := issue3335xRows(t, ctx, preparer, "execute p_coll")
+			require.Contains(t, issue3335xText(defaultsFlipped), "COLLATE=utf8mb4_general_ci",
+				"the database default change still invalidates the same handle despite the name collision")
+			require.Equal(t, issue3335xRows(t, ctx, preparer, "show create table e3335x_defs.mo_database_defaults"), defaultsFlipped,
+				"the refreshed handle agrees with the direct render after the default change")
 		})
 	})
 }

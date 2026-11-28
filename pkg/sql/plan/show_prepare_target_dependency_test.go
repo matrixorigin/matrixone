@@ -231,3 +231,40 @@ func TestShowMetadataDependenciesCarryResolvedSnapshot(t *testing.T) {
 	require.Nil(t, live.CatalogDependencies[0].GetSnapshot(),
 		"an ordinary target must revalidate the live table, not freeze history")
 }
+
+func TestDatabaseDefaultDependencyMarkerIsDisjointFromPhysicalRefs(t *testing.T) {
+	// A permitted user relation spelled mo_database_defaults and the synthetic
+	// database-default dependency must never collapse into one identity:
+	// dispatch keys on the disjoint marker and dedup keeps identities, not
+	// spellings (review 6099442104 collision follow-up).
+	physical := &plan.ObjectRef{
+		Db: 7, Obj: 27, SchemaName: "d1", ObjName: "mo_database_defaults", Server: 3,
+	}
+	synthetic := &plan.ObjectRef{
+		Db: 7, Obj: DatabaseDefaultDependencyObjID, SchemaName: "d1",
+		ObjName: "mo_database_defaults", Server: 1,
+	}
+	require.False(t, IsDatabaseDefaultDependency(physical))
+	require.True(t, IsDatabaseDefaultDependency(synthetic))
+	forward := appendPrepareSchemas(nil, physical, synthetic)
+	require.Len(t, forward, 2,
+		"the physical relation and the synthetic default dependency both survive capture")
+	require.Same(t, physical, forward[0])
+	require.Same(t, synthetic, forward[1])
+	backward := appendPrepareSchemas(nil, synthetic, physical)
+	require.Len(t, backward, 2,
+		"capture order must not change which identities are retained")
+	// Two identical physical refs still deduplicate for one relation, and two
+	// synthetic markers for the same database stay one dependency.
+	physicalAgain := &plan.ObjectRef{
+		Db: 7, Obj: 27, SchemaName: "d1", ObjName: "mo_database_defaults", Server: 3,
+	}
+	dedupedPhysical := appendPrepareSchemas([]*plan.ObjectRef{physical}, physicalAgain)
+	require.Len(t, dedupedPhysical, 1)
+	syntheticAgain := &plan.ObjectRef{
+		Db: 7, Obj: DatabaseDefaultDependencyObjID, SchemaName: "d1",
+		ObjName: "mo_database_defaults", Server: 1,
+	}
+	dedupedSynthetic := appendPrepareSchemas([]*plan.ObjectRef{synthetic}, syntheticAgain)
+	require.Len(t, dedupedSynthetic, 1)
+}

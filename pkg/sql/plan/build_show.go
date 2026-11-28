@@ -199,7 +199,7 @@ func buildShowCreateTable(stmt *tree.ShowCreateTable, ctx CompilerContext) (*Pla
 	// captures those identities from the same successful catalog lookups
 	// that supplied the REFERENCES clauses, so the captured set can never
 	// diverge from the rendered spellings and no second resolution runs.
-	ddlStr, _, fkParentRefs, err := ConstructCreateTableSQLWithDependencies(ctx, tableDef, snapshot)
+	ddlStr, _, fkParentRefs, dbDefaultRef, err := ConstructCreateTableSQLWithDependencies(ctx, tableDef, snapshot)
 	if err != nil {
 		return nil, err
 	}
@@ -220,6 +220,12 @@ func buildShowCreateTable(stmt *tree.ShowCreateTable, ctx CompilerContext) (*Pla
 	// repeated parents and keeps subscription parents carrying the
 	// revalidation resolver's subscription identity.
 	setShowMetadataDependencies(result.GetQuery(), obj, tableDef, fkParentRefs, false, snapshot)
+	if dbDefaultRef != nil {
+		// The rendered table-level charset spelling read this database's
+		// defaults row: keep prepared reuse coupled to that exact catalog
+		// input (review 6099442104).
+		result.GetQuery().CatalogDependencies = appendPrepareSchemas(result.GetQuery().CatalogDependencies, dbDefaultRef)
+	}
 	return result, nil
 }
 

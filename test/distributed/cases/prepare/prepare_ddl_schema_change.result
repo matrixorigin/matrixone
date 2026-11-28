@@ -651,4 +651,45 @@ deallocate prepare fk_show_stmt;
 deallocate prepare fk_show_fresh;
 drop table fk_show_child;
 drop table fk_show_parent_renamed;
+create database dd_show_defdb default character set utf8mb4 default collate utf8mb4_general_ci;
+create table dd_show_defdb.dd_show_child (a varchar(10), b varchar(10) collate utf8mb4_bin);
+prepare dd_show_stmt from 'show create table dd_show_defdb.dd_show_child';
+execute dd_show_stmt;
+➤ Table[12,12,0]  ¦  Create Table[12,256,0]  𝄀
+dd_show_child  ¦  CREATE TABLE `dd_show_child` (
+  `a` varchar(10) DEFAULT NULL,
+  `b` varchar(10) COLLATE utf8mb4_bin DEFAULT NULL
+)
+use prepare_ddl_schema_change;
+alter database dd_show_defdb default collate utf8mb4_bin;
+execute dd_show_stmt;
+➤ Table[12,12,0]  ¦  Create Table[12,256,0]  𝄀
+dd_show_child  ¦  CREATE TABLE `dd_show_child` (
+  `a` varchar(10) DEFAULT NULL,
+  `b` varchar(10) COLLATE utf8mb4_bin DEFAULT NULL
+) COLLATE=utf8mb4_general_ci
+show create table dd_show_defdb.dd_show_child;
+➤ Table[12,12,0]  ¦  Create Table[12,256,0]  𝄀
+dd_show_child  ¦  CREATE TABLE `dd_show_child` (
+  `a` varchar(10) DEFAULT NULL,
+  `b` varchar(10) COLLATE utf8mb4_bin DEFAULT NULL
+) COLLATE=utf8mb4_general_ci
+alter database dd_show_defdb default collate utf8mb4_general_ci;
+execute dd_show_stmt;
+➤ Table[12,12,0]  ¦  Create Table[12,256,0]  𝄀
+dd_show_child  ¦  CREATE TABLE `dd_show_child` (
+  `a` varchar(10) DEFAULT NULL,
+  `b` varchar(10) COLLATE utf8mb4_bin DEFAULT NULL
+)
+alter database dd_show_defdb default collate utf8mb4_general_ci;
+execute dd_show_stmt;
+➤ Table[12,12,0]  ¦  Create Table[12,256,0]  𝄀
+dd_show_child  ¦  CREATE TABLE `dd_show_child` (
+  `a` varchar(10) DEFAULT NULL,
+  `b` varchar(10) COLLATE utf8mb4_bin DEFAULT NULL
+)
+deallocate prepare dd_show_stmt;
+drop table dd_show_defdb.dd_show_child;
+drop database dd_show_defdb;
+
 drop database prepare_ddl_schema_change;
