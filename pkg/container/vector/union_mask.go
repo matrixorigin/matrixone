@@ -189,23 +189,10 @@ func (v *Vector) unionVarlenByMask(w *Vector, mask *bitmap.Bitmap, rows, cnt int
 	}
 	var wCol []types.Varlena
 	ToSliceNoTypeCheck(w, &wCol)
-	// Grow the area once for the selected non-NULL, non-inline values. When
-	// most rows are selected, w's whole area is a close bound and saves a
-	// pass over the selection.
-	total := len(w.area)
-	if 4*cnt < 3*rows {
-		total = 0
-		forSelectedRows(mask, rows, func(r int) {
-			if hasNull && w.nsp.Contains(uint64(r)) {
-				return
-			}
-			if s := &wCol[r]; !s.IsSmall() {
-				_, l := s.OffsetLen()
-				total += int(l)
-			}
-		})
-	}
-	if err := pregrowVarlenaArea(v, total, mp); err != nil {
+	// Grow the area once, by exactly the payload of the selected non-NULL,
+	// out-of-line values. len(w.area) is no bound: it also holds unselected
+	// values and, for a window, the payload of the whole parent vector.
+	if err := pregrowVarlenaArea(v, selectedVarlenaPayload(w, wCol, mask, rows, hasNull), mp); err != nil {
 		return err
 	}
 	var err error
@@ -221,4 +208,28 @@ func (v *Vector) unionVarlenByMask(w *Vector, mask *bitmap.Bitmap, rows, cnt int
 		v.setLengthAfterExtend(v.length + 1)
 	})
 	return err
+}
+
+// selectedVarlenaPayload is the out-of-line payload, in bytes, of the rows
+// below rows that are set in mask and not NULL in w.
+func selectedVarlenaPayload(w *Vector, wCol []types.Varlena, mask *bitmap.Bitmap, rows int, hasNull bool) int {
+	total := 0
+	words := maskWords(mask, rows)
+	mr := newMaskReader(mask)
+	for i := 0; i < words; i++ {
+		word := mr.word(i)
+		if i == words-1 && rows%64 != 0 {
+			word &= ^uint64(0) >> uint(64-rows%64)
+		}
+		base := 64 * i
+		for word != 0 {
+			r := base + bits.TrailingZeros64(word)
+			word &= word - 1
+			if s := &wCol[r]; !s.IsSmall() && !(hasNull && w.nsp.Contains(uint64(r))) {
+				_, l := s.OffsetLen()
+				total += int(l)
+			}
+		}
+	}
+	return total
 }
