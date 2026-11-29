@@ -22,10 +22,9 @@ jobs:
       github.repository == 'matrixorigin/matrixone' && github.event_name == 'workflow_dispatch' &&
       github.workflow_ref == 'matrixorigin/matrixone/.github/workflows/coverage-standby-worker.yaml@refs/heads/weilu-runner-test' &&
       github.run_attempt == 1 && (inputs.group == 0 || inputs.group == 1) && inputs.ticket != '' &&
-      (!fromJSON(inputs.ticket).site || contains(fromJSON('["mty","jed","mnl2","ruh"]'), fromJSON(inputs.ticket).site)) &&
-      (!fromJSON(inputs.ticket).scale_set ||
-      (fromJSON(inputs.ticket).pr == 32922 && fromJSON(inputs.ticket).attempt == 1 && !fromJSON(inputs.ticket).site &&
-      contains(fromJSON('["cs-mty-nc-n0-pr-v1","cs-mty-nc-n1-pr-v1","cs-jed-nc-n0-pr-v1","cs-jed-nc-n1-pr-v1","cs-jed-nc-n2-pr-v1","cs-mnl2-nc-n0-pr-v1","cs-mnl2-nc-n1-pr-v1","cs-mnl2-nc-n2-pr-v1","cs-ruh-nc-n0-pr-v1","cs-ruh-nc-n1-pr-v1","cs-ruh-nc-n2-pr-v1"]'), fromJSON(inputs.ticket).scale_set)))
+      github.actor == 'github-actions[bot]' && fromJSON(inputs.ticket).pr == 32922 &&
+      fromJSON(inputs.ticket).attempt == 1 && !fromJSON(inputs.ticket).site &&
+      fromJSON(inputs.ticket).scale_set == format('cs-mnl2-nc-n{0}-pr-v1', inputs.group)
     runs-on: >-
       ${{ fromJSON(inputs.ticket || '{}').scale_set || fromJSON(fromJSON(inputs.ticket || '{}').site &&
       format('["cs-node-cache-7c14g","cs-{0}-node-cache-all"]', fromJSON(inputs.ticket || '{}').site) ||
@@ -51,7 +50,7 @@ jobs:
         repository: matrixorigin/matrixone
         ref: ${{ github.sha }}
         path: .coverage-trial
-        sparse-checkout: .github/standby-trial/ci495_trial.py
+        sparse-checkout: .github/standby-trial/ci506_mnl2.py
         sparse-checkout-cone-mode: false
         persist-credentials: false
     - name: Wait for an exclusive grant for this exact run before PR checkout
@@ -65,7 +64,7 @@ jobs:
         HEAD: ${{ inputs.head }}
         GROUP: ${{ inputs.group }}
         POOL: cs
-      run: python3 -I .coverage-trial/.github/standby-trial/ci495_trial.py admit
+      run: python3 -I .coverage-trial/.github/standby-trial/ci506_mnl2.py admit
     - name: Preserve the trusted failure summary helper
       run: install -m 0444 .standby/scripts/summarize_ut_report.py "$RUNNER_TEMP/coverage-summarize-ut-report.py"
     - id: reader
