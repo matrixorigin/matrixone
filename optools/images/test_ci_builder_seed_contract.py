@@ -20,6 +20,7 @@ CHECKOUT = "/home/runner/_work/matrixone/matrixone"
 MODULES = "/home/runner/go/pkg/mod"
 ORIGINAL = "/go/src/github.com/matrixorigin/matrixone"
 RACE = "readonly-short-matrixone_test-vetoff-race-v1"
+RACE_GCFLAGS = "all=-dwarf=false"
 COVERAGE = "short-matrixone_test-vetoff-covermode-set-filter-driver-aoe-memEngine-catalog-v1"
 
 
@@ -171,6 +172,11 @@ esac''')
         race = self.run_instruction("echo \"warm-race=ok\"")
         coverage = self.run_instruction("echo \"warm-coverage=ok\"")
         manifest = self.run_instruction("go_env=$(go env")
+        race_env = f"ENV CI_RACE_GCFLAGS={RACE_GCFLAGS}"
+        self.assertIn(race_env, self.lines)
+        self.assertLess(self.lines.index(race_env), self.lines.index("RUN " + race))
+        self.env["CI_RACE_GCFLAGS"] = RACE_GCFLAGS
+
         def local(command):
             return command.replace("/mo-prebuilt", str(metadata))
         for race_exit, coverage_exit in ((0, 0), (1, 0), (0, 1), (1, 1)):
@@ -185,10 +191,10 @@ esac''')
                 self.assertEqual(result, dict(schema=2, profile="host-ut-v1", checkout=CHECKOUT,
                     go_env=expected_env, flavors=dict(race="FAILED" if race_exit else "ok",
                     coverage="FAILED" if coverage_exit else "ok"),
-                    race_contract=RACE, coverage_contract=COVERAGE))
+                    race_contract=RACE, race_gcflags=RACE_GCFLAGS, coverage_contract=COVERAGE))
                 commands = (metadata / "commands").read_text().splitlines()
                 self.assertEqual(commands, [
-                    "test -mod=readonly -short -race -tags matrixone_test -vet=off -exec /bin/true ./...",
+                    f"test -mod=readonly -short -race -tags matrixone_test -vet=off -gcflags={RACE_GCFLAGS} -exec /bin/true ./...",
                     "list -mod=readonly ./...",
                     "test -mod=readonly -short -tags matrixone_test -vet=off -exec /bin/true -covermode=set -coverpkg=example/pkg example/pkg",
                     "env -json GOMODCACHE GOVERSION GOOS GOARCH GOAMD64 GOEXPERIMENT"])
