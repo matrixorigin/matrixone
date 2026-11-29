@@ -18,7 +18,7 @@ jobs:
     if: >-
       github.repository == 'matrixorigin/matrixone' && github.actor == 'Ariznawlll' &&
       github.ref == 'refs/heads/weilu-runner-test' && github.run_attempt == 1 &&
-      github.event.before == 'a1f026f57add9dcd3aeb720256ff6c1073a64f0b'
+      github.event.before == '7badd87cdf281b68a52fb8aadc4e1ae590fc6427'
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
@@ -624,6 +624,14 @@ jobs:
         if test -s "$RUNNER_TEMP/ut-coverage-report.json"; then
           jq -c 'select(.Action=="fail") | {package:.Package,test:.Test,elapsed:.Elapsed}' \
             "$RUNNER_TEMP/ut-coverage-report.json" | tail -n 24
+          jq -c 'select(.Package=="github.com/matrixorigin/matrixone/pkg/fileservice" and
+            (.Test=="TestS3FSFromSpecs/cs-s3" or .Test=="TestS3FSFromSpecs/cs-s3/tree") and
+            (.Action=="pass" or .Action=="fail" or .Action=="skip")) |
+            {test:.Test,status:.Action,elapsed:.Elapsed}' "$RUNNER_TEMP/ut-coverage-report.json" | tail -n 8
+          jq -r 'select(.Package=="github.com/matrixorigin/matrixone/pkg/logservice" and
+            .Test=="TestRecoverExistingReplicaWithoutRetiredStore") |
+            (.Output // "") | scan("recovery_33008_test\\.go:[0-9]+|Condition never satisfied|context deadline exceeded|address already in use|exact Raft membership|post-recovery write|post-recovery read")' \
+            "$RUNNER_TEMP/ut-coverage-report.json" | head -n 20
           jq -r 'select((.Test // "")|startswith("TestS3FSFromSpecs/cs-s3")) |
             (.Output // "")|scan("CS S3 [A-Za-z ]+ failed \\(HTTP [0-9]{1,3}, code [A-Za-z]+, type [*A-Za-z0-9_.]+\\)")' \
             "$RUNNER_TEMP/ut-coverage-report.json" | tail -n 8
