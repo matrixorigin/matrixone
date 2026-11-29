@@ -18,7 +18,7 @@ jobs:
     if: >-
       github.repository == 'matrixorigin/matrixone' && github.actor == 'Ariznawlll' &&
       github.ref == 'refs/heads/weilu-runner-test' && github.run_attempt == 1 &&
-      github.event.before == '6ad873ac4b1fc6b4c6ae9fe1ff1aa1201ce4f4aa'
+      github.event.before == 'a1f026f57add9dcd3aeb720256ff6c1073a64f0b'
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
@@ -125,6 +125,11 @@ jobs:
     - name: Configure read-only cache and private compilation paths
       timeout-minutes: 5
       env:
+        COVERAGE_GROUP: '0'
+        GOFLAGS: ''
+        GOWORK: 'off'
+        CGO_ENABLED: '1'
+        GOMAXPROCS: '7'
         CS_CACHE_READ_TOKEN: ${{ secrets.CS_COVERAGE_CACHE_READ_TOKEN || github.token }}
         CS_CACHE_SOURCE_REPOSITORY: matrixorigin/matrixone
         GOMODCACHE: ${{ runner.temp }}/cs-buildcache-gomod
