@@ -16,127 +16,129 @@ package function
 
 import (
 	"context"
+	"io"
+	"net/http"
 	"net/url"
 	"runtime"
 
 	extism "github.com/extism/go-sdk"
+	"github.com/matrixorigin/matrixone/pkg/common/async"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/datalink"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
-	"github.com/samber/lo"
 	"github.com/tetratelabs/wazero"
 	"golang.org/x/sync/semaphore"
 )
 
 // Native compilation may continue after its query has expired. Limit how many
 // deadline-bearing calls can initialize modules, including those still draining.
+const maxTimedWasmBytes = 64 << 20
+
 var wasmInitSlots = semaphore.NewWeighted(int64(runtime.GOMAXPROCS(0)))
+var wasmURLSlots = semaphore.NewWeighted(int64(runtime.GOMAXPROCS(0)))
 
 // buildWasm loads the image from an HTTP URL or a datalink.
 func buildWasm(proc *process.Process, wasmurl string) (*extism.Plugin, error) {
 	ctx := proc.Ctx
 	_, timed := ctx.Deadline()
-	ownsSlot := false
-	if timed {
-		if err := wasmInitSlots.Acquire(ctx, 1); err != nil {
-			return nil, err
-		}
-		ownsSlot = true
-		defer func() {
-			if ownsSlot {
-				wasmInitSlots.Release(1)
-			}
-		}()
-	}
 	u, err := url.Parse(wasmurl)
 	if err != nil {
 		return nil, err
 	}
 
-	var manifest extism.Manifest
+	var wasm extism.Wasm
+	var read func(context.Context) ([]byte, error)
+	var releaseInput func()
 	if u.Scheme == "http" || u.Scheme == "https" {
-		// manifest is created from wasm url.
-		manifest = extism.Manifest{
-			Wasm: []extism.Wasm{
-				extism.WasmUrl{
-					Url: wasmurl,
-				},
-			},
+		if !timed {
+			wasm = extism.WasmUrl{Url: wasmurl}
+		} else {
+			if err := wasmURLSlots.Acquire(ctx, 1); err != nil {
+				return nil, err
+			}
+			releaseInput = func() { wasmURLSlots.Release(1) }
+			read = func(ctx context.Context) ([]byte, error) { return readWasmURL(ctx, wasmurl) }
 		}
 	} else {
-		// treat as datalink
-		wasmdl, err := datalink.NewDatalink(wasmurl, proc)
+		dl, err := datalink.NewDatalink(wasmurl, proc)
 		if err != nil {
 			return nil, err
 		}
-		image, err := wasmdl.GetBytes(proc)
-		if err != nil {
-			return nil, err
-		}
-		manifest = extism.Manifest{
-			Wasm: []extism.Wasm{
-				extism.WasmData{
-					Data: image,
-				},
-			},
+		if !timed {
+			image, err := dl.GetBytes(proc)
+			if err != nil {
+				return nil, err
+			}
+			wasm = extism.WasmData{Data: image}
+		} else {
+			fs := proc.GetFileService()
+			releaseInput, err = dl.AcquireRead(ctx, fs)
+			if err != nil {
+				return nil, err
+			}
+			account, role := proc.GetSessionInfo().Account, proc.GetSessionInfo().Role
+			read = func(ctx context.Context) ([]byte, error) {
+				return dl.GetBytesWithContext(fileservice.WithSQLFileAccess(ctx, account, role), fs, maxTimedWasmBytes)
+			}
 		}
 	}
-
-	// enable wasi: tinygo build wasm need wasi.
-	config := extism.PluginConfig{
-		EnableWasi: true,
-	}
+	config := extism.PluginConfig{EnableWasi: true}
 	if !timed {
-		return extism.NewPlugin(ctx, manifest, config, nil)
+		return extism.NewPlugin(ctx, extism.Manifest{Wasm: []extism.Wasm{wasm}}, config, nil)
 	}
-
 	config.RuntimeConfig = wazero.NewRuntimeConfig().WithCloseOnContextDone(true)
-	// The constructor consumes only the owned manifest. Datalink access and
-	// its process dependencies have already been handled by this goroutine.
-	ownsSlot = false
-	return awaitWasmInit(ctx, wasmInitSlots, func() (*extism.Plugin, error) {
+	// The worker owns the image through compilation. Transfer its admission
+	// once the compiler accepts it so a slow compile cannot occupy file I/O.
+	release := releaseInput
+	return async.Await(ctx, func() { release() }, func(ctx context.Context) (*extism.Plugin, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		image, err := read(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if err := wasmInitSlots.Acquire(ctx, 1); err != nil {
+			return nil, err
+		}
+		releaseInput()
+		release = func() { wasmInitSlots.Release(1) }
+		manifest := extism.Manifest{Wasm: []extism.Wasm{extism.WasmData{Data: image}}}
 		return extism.NewPlugin(ctx, manifest, config, nil)
-	})
+	}, closeWasm)
 }
 
-// awaitWasmInit takes ownership of one acquired slot. The unbuffered handoff
-// transfers the plugin to the caller or leaves cleanup with the constructor.
-func awaitWasmInit(
-	ctx context.Context, slots *semaphore.Weighted, init func() (*extism.Plugin, error),
-) (*extism.Plugin, error) {
-	type outcome struct {
-		plugin *extism.Plugin
-		err    error
+func readWasmURL(ctx context.Context, url string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
 	}
-	done := make(chan outcome)
-	go func() {
-		defer slots.Release(1)
-		var out outcome
-		if out.err = ctx.Err(); out.err == nil {
-			// Extism uses MustInstantiate for WASI initialization. Contain SDK
-			// panics here because this goroutine outlives a canceled query.
-			if value, ok := lo.TryWithErrorValue(func() error {
-				out.plugin, out.err = init()
-				return nil
-			}); !ok {
-				out.err = moerr.ConvertPanicError(ctx, value)
-			}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, moerr.NewInternalErrorf(ctx, "failed to fetch Wasm data from URL: HTTP %d", resp.StatusCode)
+	}
+	if resp.ContentLength <= maxTimedWasmBytes {
+		image, err := io.ReadAll(io.LimitReader(resp.Body, maxTimedWasmBytes+1))
+		if err != nil {
+			return nil, err
 		}
-		select {
-		case done <- out:
-		case <-ctx.Done():
-			if out.plugin != nil {
-				_ = out.plugin.Close()
-			}
+		if len(image) <= maxTimedWasmBytes {
+			return image, nil
 		}
-	}()
-	select {
-	case out := <-done:
-		return out.plugin, out.err
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	}
+	return nil, moerr.NewInvalidInputNoCtxf("Wasm module exceeds the %d-byte limit", maxTimedWasmBytes)
+}
+
+func closeWasm(plugin *extism.Plugin) {
+	if plugin != nil {
+		_ = plugin.Close()
 	}
 }
 

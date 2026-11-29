@@ -54,7 +54,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/datalink"
-	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/geo"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
@@ -4275,60 +4274,9 @@ func Soundex(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *
 	}, selectList)
 }
 
-func readFromParsedPath(ctx context.Context, rawPath string, path fileservice.Path, fs fileservice.FileService, offset, size int64) (io.ReadCloser, error) {
-	ownsService := path.Service == "" || len(path.ServiceArguments) > 0
-	fs, readPath, err := fileservice.GetForETLWithParsedPath(ctx, fs, rawPath, path)
-	if fs == nil || err != nil {
-		if fs != nil && ownsService {
-			fs.Close(ctx)
-		}
-		return nil, err
-	}
-	var r io.ReadCloser
-	vec := fileservice.IOVector{
-		FilePath: readPath,
-		Entries: []fileservice.IOEntry{
-			0: {
-				Offset:            offset, //0 - default
-				Size:              size,   //-1 - default
-				ReadCloserForRead: &r,
-			},
-		},
-	}
-	err = fs.Read(ctx, &vec)
-	if err != nil {
-		if ownsService {
-			fs.Close(ctx)
-		}
-		return nil, err
-	}
-	if ownsService {
-		return fileservice.NewReadCloserWithOwnedFileService(ctx, r, fs), nil
-	}
-	return r, nil
-}
-
 func readLoadFileContents(filePath string, proc *process.Process) ([]byte, error) {
-	path, err := fileservice.ParsePath(filePath)
-	if err != nil {
-		return nil, err
-	}
-	r, err := readFromParsedPath(process.SQLFileAccessContext(proc.Ctx, proc), filePath, path, proc.GetFileService(), 0, -1)
-	if err != nil {
-		return nil, err
-	}
-	contents, readErr := io.ReadAll(io.LimitReader(r, int64(types.MaxBlobLen)+1))
-	closeErr := r.Close()
-	if readErr != nil {
-		return nil, readErr
-	}
-	if closeErr != nil {
-		return nil, closeErr
-	}
-	if len(contents) > types.MaxBlobLen {
-		return nil, moerr.NewInternalError(proc.Ctx, "Data too long for blob")
-	}
-	return contents, nil
+	dl := datalink.Datalink{MoPath: filePath, Size: -1}
+	return dl.GetBytesLimit(proc, int64(types.MaxBlobLen))
 }
 
 // Too confused.
@@ -4410,22 +4358,7 @@ func readLoadFileDatalinkContents(filePath string, proc *process.Process) ([]byt
 	if size > int64(types.MaxBlobLen) {
 		return nil, moerr.NewInternalError(proc.Ctx, "Data too long for blob")
 	}
-	r, err := dl.NewReadCloser(proc)
-	if err != nil {
-		return nil, err
-	}
-	contents, readErr := io.ReadAll(io.LimitReader(r, int64(types.MaxBlobLen)+1))
-	closeErr := r.Close()
-	if readErr != nil {
-		return nil, readErr
-	}
-	if closeErr != nil {
-		return nil, closeErr
-	}
-	if len(contents) > types.MaxBlobLen {
-		return nil, moerr.NewInternalError(proc.Ctx, "Data too long for blob")
-	}
-	return contents, nil
+	return dl.GetBytesLimit(proc, int64(types.MaxBlobLen))
 }
 
 // LoadFileDatalink reads a file from the file service and returns the content as a blob.

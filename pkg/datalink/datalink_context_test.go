@@ -1,0 +1,190 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package datalink
+
+import (
+	"context"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/matrixorigin/matrixone/pkg/datalink/pdf"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/stretchr/testify/require"
+)
+
+type blockedReadService struct {
+	fileservice.ETLFileService
+	open func(*fileservice.IOVector) error
+}
+
+func TestPlainTextReturnsWhilePDFExtractionIsBlocked(t *testing.T) {
+	dir := t.TempDir()
+	started, release, done := filepath.Join(dir, "started"), filepath.Join(dir, "release"), filepath.Join(dir, "done")
+	script := "#!/bin/sh\n: > \"$MO_PDF_TEST_STARTED\"\nwhile [ ! -f \"$MO_PDF_TEST_RELEASE\" ]; do /bin/sleep 0.05; done\n: > \"$MO_PDF_TEST_DONE\"\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "pdftotext"), []byte(script), 0700))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("MO_PDF_TEST_STARTED", started)
+	t.Setenv("MO_PDF_TEST_RELEASE", release)
+	t.Setenv("MO_PDF_TEST_DONE", done)
+	old := pdf.PDFTOTEXT_EXISTS
+	pdf.PDFTOTEXT_EXISTS = true
+	t.Cleanup(func() {
+		_ = os.WriteFile(release, nil, 0600)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		// Join the converter before restoring its process-wide test setting.
+		n := int64(runtime.GOMAXPROCS(0))
+		require.NoError(t, documentSlots.Acquire(ctx, n))
+		defer documentSlots.Release(n)
+		pdf.PDFTOTEXT_EXISTS = old
+	})
+	file := filepath.Join(dir, "test.pdf")
+	require.NoError(t, os.WriteFile(file, []byte("pdf"), 0600))
+	proc := testutil.NewProc(t)
+	proc.Base.SessionInfo.Account, proc.Base.SessionInfo.Role = "sys", "moadmin"
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	proc.Ctx = ctx
+	dl, err := NewDatalink("file://"+file, proc)
+	require.NoError(t, err)
+	result := make(chan error, 1)
+	go func() { _, err := dl.GetPlainText(proc); result <- err }()
+	require.Eventually(t, func() bool { _, err := os.Stat(started); return err == nil }, 5*time.Second, 10*time.Millisecond)
+	cancel()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("PDF extraction blocked the query")
+	}
+	require.NoError(t, os.WriteFile(release, nil, 0600))
+	require.Eventually(t, func() bool { _, err := os.Stat(done); return err == nil }, 5*time.Second, 10*time.Millisecond)
+}
+
+func TestHDFSDatalinkDeadlineUnblocksOpen(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+	closed := make(chan struct{})
+	go func() {
+		conn, err := listener.Accept()
+		if err == nil {
+			_, _ = io.Copy(io.Discard, conn)
+			_ = conn.Close()
+		}
+		close(closed)
+	}()
+	proc := testutil.NewProc(t)
+	proc.Base.SessionInfo.Account, proc.Base.SessionInfo.Role = "tenant", "public"
+	dl, err := NewDatalink("hdfs://"+listener.Addr().String()+"/model", proc)
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(fileservice.WithSQLFileAccess(t.Context(), "tenant", "public"), time.Second)
+	defer cancel()
+	started := time.Now()
+	_, err = dl.GetBytesWithContext(ctx, proc.GetFileService(), 64)
+	t.Logf("HDFS read returned: %v", err)
+	require.Error(t, err)
+	require.Less(t, time.Since(started), 5*time.Second)
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("HDFS socket was not closed")
+	}
+}
+
+func (*blockedReadService) Name() string { return "shared" }
+func (s *blockedReadService) Read(_ context.Context, v *fileservice.IOVector) error {
+	return s.open(v)
+}
+
+type blockedReader struct {
+	read   func([]byte) (int, error)
+	closed chan struct{}
+}
+
+func (r *blockedReader) Read(p []byte) (int, error) { return r.read(p) }
+func (r *blockedReader) Close() error               { close(r.closed); return nil }
+
+func TestBorrowedDatalinkReadReturnsOnCancellation(t *testing.T) {
+	for _, phase := range []string{"open", "body"} {
+		t.Run(phase, func(t *testing.T) {
+			started, finish := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(finish) })
+			defer unblock()
+			block := func() { close(started); <-finish }
+			reader := &blockedReader{closed: make(chan struct{}), read: func([]byte) (int, error) {
+				if phase == "body" {
+					block()
+				}
+				return 0, io.EOF
+			}}
+			proc := testutil.NewProc(t)
+			proc.Base.FileService = &blockedReadService{open: func(v *fileservice.IOVector) error {
+				*v.Entries[0].ReadCloserForRead = reader
+				if phase == "open" {
+					block()
+				}
+				return nil
+			}}
+			proc.Base.SessionInfo.Account, proc.Base.SessionInfo.Role = "sys", "moadmin"
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			proc.Ctx = ctx
+			dl := Datalink{MoPath: "shared:object", Size: -1}
+			result := make(chan error, 1)
+			go func() { _, err := dl.GetBytesLimit(proc, 64); result <- err }()
+			select {
+			case <-started:
+			case <-ctx.Done():
+				t.Fatal("file operation did not start")
+			}
+			cancel()
+			select {
+			case err := <-result:
+				require.ErrorIs(t, err, context.Canceled)
+			case <-time.After(5 * time.Second):
+				t.Fatal("query waited for the file service")
+			}
+			unblock()
+			select {
+			case <-reader.closed:
+			case <-time.After(5 * time.Second):
+				t.Fatal("late reader was not closed")
+			}
+		})
+	}
+}
+
+func TestGetBytesWithContextSizeLimit(t *testing.T) {
+	fs := &blockedReadService{open: func(v *fileservice.IOVector) error {
+		*v.Entries[0].ReadCloserForRead = io.NopCloser(strings.NewReader("content"))
+		return nil
+	}}
+	ctx := fileservice.WithSQLFileAccess(t.Context(), "sys", "moadmin")
+	dl := Datalink{MoPath: "shared:object", Size: -1}
+	data, err := dl.GetBytesWithContext(ctx, fs, 7)
+	require.NoError(t, err)
+	require.Equal(t, "content", string(data))
+	_, err = dl.GetBytesWithContext(ctx, fs, 6)
+	require.ErrorContains(t, err, "exceeds")
+}

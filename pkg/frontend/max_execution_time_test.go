@@ -159,22 +159,15 @@ func maxExecutionTimeTestPlan(nodeType plan.Node_NodeType) *plan.Plan {
 	}}
 }
 
-func TestMaxExecutionTimeRequiresReadOnlySelect(t *testing.T) {
-	locking := &tree.Select{SelectLockInfo: &tree.SelectLockInfo{LockType: tree.SelectLockForUpdate}}
-	require.True(t, isReadOnlySelectForTimeout(&tree.Select{
-		Select: &tree.ParenSelect{Select: &tree.Select{}},
-	}))
-	require.False(t, isReadOnlySelectForTimeout(locking))
-	require.False(t, isReadOnlySelectForTimeout(&tree.Select{
-		Select: &tree.UnionClause{
-			Left:  &tree.SelectClause{},
-			Right: &tree.ParenSelect{Select: locking},
-		},
-	}))
-	require.False(t, isReadOnlySelectForTimeout(&tree.Select{Select: &tree.ParenSelect{Select: locking}}))
-	require.False(t, isReadOnlySelectForTimeout(&tree.Select{Ep: &tree.ExportParam{}}))
-	require.False(t, isReadOnlySelectForTimeout(&tree.Select{IsPerform: true}))
-	require.False(t, isReadOnlySelectForTimeout(&tree.Insert{}))
+func TestMaxExecutionTimeSkipsSyntacticWrites(t *testing.T) {
+	for _, stmt := range []tree.SelectStatement{
+		&tree.Select{Ep: &tree.ExportParam{}},
+		&tree.Select{IsPerform: true},
+		&tree.UnionClause{Left: &tree.SelectClause{}, Right: &tree.ParenSelect{Select: &tree.Select{Ep: &tree.ExportParam{}}}},
+	} {
+		writes, _ := parsedSelectEffects(stmt)
+		require.True(t, writes)
+	}
 }
 
 func TestMaxExecutionTimeClassifiesParsedNestedLocks(t *testing.T) {
@@ -200,8 +193,11 @@ func TestMaxExecutionTimeClassifiesParsedNestedLocks(t *testing.T) {
 			if prepared, ok := stmt.(*tree.PrepareStmt); ok {
 				stmt = prepared.Stmt
 			}
-			require.Equal(t, tc.readOnly, isReadOnlySelectForTimeout(stmt))
-			require.True(t, isReadOnlySelectForTimeout(stmts[1]))
+			writes, deferBinding := parsedSelectEffects(stmt.(*tree.Select))
+			require.False(t, writes)
+			require.Equal(t, !tc.readOnly, deferBinding)
+			writes, deferBinding = parsedSelectEffects(stmts[1].(*tree.Select))
+			require.False(t, writes || deferBinding)
 		})
 	}
 }

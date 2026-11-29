@@ -185,6 +185,7 @@ func NewS3FS(
 	// cache
 	if !noCache {
 		if err := fs.initCaches(ctx, cacheConfig); err != nil {
+			fs.Close(ctx)
 			return nil, err
 		}
 	}
@@ -1714,6 +1715,9 @@ func (s *S3FS) Close(ctx context.Context) {
 	// generation on every Close so a caller can retry with a live context.
 	if s.diskCache != nil {
 		s.diskCache.Close(ctx)
+	}
+	if closer, ok := s.rawStorage.(interface{ Close(context.Context) error }); ok {
+		_ = closer.Close(ctx)
 	}
 }
 

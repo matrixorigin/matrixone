@@ -96,6 +96,19 @@ the existing SQL executor. Tenant CDC resolves source Datalinks with source
 authority. Asynchronous indexed Datalinks follow the remote-only source contract
 below; background work never reconstructs a foreground administrator grant.
 
+### Reads with a statement deadline
+
+A timed SQL file read returns when the statement expires. Local files and
+HDFS may finish later. The read worker keeps its admission slot and closes
+its reader and any temporary service when the operation finishes. Configured
+services remain owned by their registry. Object-store reads have separate
+capacity from providers that may stay blocked.
+
+Timed scalar WASM loads accept module images up to 64 MiB from HTTP or a
+Datalink. Timed PDF and DOCX extraction also accepts up to 64 MiB of input.
+Converters and native compilation have their own concurrency limits so they
+can finish cleanup after a client has received its timeout.
+
 ### Asynchronous Datalink source lifecycle
 
 An asynchronous consumer receives committed row values and source-tenant catalog

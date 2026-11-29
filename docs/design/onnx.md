@@ -28,6 +28,13 @@ database should start normally.
 For each sql query calling `onnx_run`, the colexec should try to cache a onnx session, and reuse the session to evaluate model on each
 input.  The session should be closed when the function expression is Released. 
 
+Each CN admits at most four live ONNX sessions per `GOMAXPROCS`. When these
+slots are occupied, a new model returns a resource-exhausted error. This also
+covers queries with several ONNX expressions that already hold sessions.
+Session construction uses at most one worker per `GOMAXPROCS` unit. Each
+session keeps its live slot until native destruction finishes, including after
+a query timeout.
+
 ## Test
 
 Convert the examples in [onnxruntime go examples](https://github.com/yalue/onnxruntime_go_examples) to bvt tests.   

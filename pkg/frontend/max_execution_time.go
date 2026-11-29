@@ -27,16 +27,16 @@ import (
 const maxExecutionTime = "max_execution_time"
 
 type selectExecutionLimit struct {
-	deadline           time.Time
-	timeoutErr         error
-	finish             func(error) error
-	explicitEffectCall bool
+	deadline        time.Time
+	timeoutErr      error
+	finish          func(error) error
+	deferUntilBound bool
 }
 
 type timedSelectContextKey struct{}
 
 func (limit *selectExecutionLimit) timesBeforeBinding() bool {
-	return limit != nil && !limit.deadline.IsZero() && !limit.explicitEffectCall
+	return limit != nil && !limit.deadline.IsZero() && !limit.deferUntilBound
 }
 
 func (limit *selectExecutionLimit) deadlineError(ctx context.Context, err error) error {
@@ -88,10 +88,10 @@ func startMaxExecutionTimer(ses *Session, execCtx *ExecCtx) (func(error) error, 
 	}
 
 	limit := &selectExecutionLimit{}
-	if isReadOnlySelectForTimeout(sel) {
+	if writes, deferBinding := parsedSelectEffects(sel); !writes {
 		limit.deadline = time.Now().Add(time.Duration(milliseconds) * time.Millisecond)
 		limit.timeoutErr = moerr.NewQueryTimeout(execCtx.reqCtx)
-		limit.explicitEffectCall = sel.HasExecutionEffectCall
+		limit.deferUntilBound = deferBinding
 	}
 	execCtx.selectExecutionLimit = limit
 	return func(stmtErr error) error {
@@ -149,24 +149,24 @@ func (limit *selectExecutionLimit) enter(execCtx *ExecCtx, parent context.Contex
 	}
 }
 
-func isReadOnlySelectForTimeout(stmt tree.Statement) bool {
-	sel, ok := stmt.(*tree.Select)
-	return ok && !selectHasWriteIntent(sel)
-}
-
-// Like the planner, look through parentheses and set-operation branches for
-// SELECTs with explicit row locks.
-func selectHasWriteIntent(stmt tree.SelectStatement) bool {
+// Exports and PERFORM are visible writes. Locks and effectful calls may
+// belong to an unused CTE; only the bound plan establishes reachability.
+func parsedSelectEffects(stmt tree.SelectStatement) (writes, deferBinding bool) {
 	switch sel := stmt.(type) {
 	case *tree.Select:
-		return sel.HasLockingRead || sel.IsPerform || sel.Ep != nil ||
-			(sel.SelectLockInfo != nil && sel.SelectLockInfo.LockType != tree.SelectLockNone) ||
-			selectHasWriteIntent(sel.Select)
+		if sel.IsPerform || sel.Ep != nil {
+			return true, true
+		}
+		writes, deferBinding = parsedSelectEffects(sel.Select)
+		lock := sel.SelectLockInfo != nil && sel.SelectLockInfo.LockType != tree.SelectLockNone
+		return writes, deferBinding || lock || sel.HasLockingRead || sel.HasExecutionEffectCall
 	case *tree.ParenSelect:
-		return selectHasWriteIntent(sel.Select)
+		return parsedSelectEffects(sel.Select)
 	case *tree.UnionClause:
-		return selectHasWriteIntent(sel.Left) || selectHasWriteIntent(sel.Right)
+		lw, ld := parsedSelectEffects(sel.Left)
+		rw, rd := parsedSelectEffects(sel.Right)
+		return lw || rw, ld || rd
 	default:
-		return false
+		return false, false
 	}
 }

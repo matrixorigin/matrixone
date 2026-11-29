@@ -15,31 +15,27 @@
 package fileservice
 
 import (
-	"context"
 	"io"
 	"sync"
 )
 
-// NewReadCloserWithOwnedFileService takes ownership of a non-nil reader and
-// service. Close closes the reader before the service, even if the reader
-// returns an error. Repeated and concurrent Close calls return that same error.
-// Borrowed services must remain with their owner and must not use this wrapper.
-func NewReadCloserWithOwnedFileService(ctx context.Context, reader io.ReadCloser, service FileService) io.ReadCloser {
-	return &readCloserWithFileService{ReadCloser: reader, service: service, ctx: ctx}
+// NewReadCloserWithCleanup closes the reader and then runs cleanup exactly
+// once, preserving the reader's close error for all callers.
+func NewReadCloserWithCleanup(reader io.ReadCloser, cleanup func()) io.ReadCloser {
+	return &readCloserWithCleanup{ReadCloser: reader, cleanup: cleanup}
 }
 
-type readCloserWithFileService struct {
+type readCloserWithCleanup struct {
 	io.ReadCloser
-	service FileService
-	ctx     context.Context
+	cleanup func()
 	once    sync.Once
 	err     error
 }
 
-func (r *readCloserWithFileService) Close() error {
+func (r *readCloserWithCleanup) Close() error {
 	r.once.Do(func() {
 		r.err = r.ReadCloser.Close()
-		r.service.Close(r.ctx)
+		r.cleanup()
 	})
 	return r.err
 }

@@ -18,6 +18,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -116,6 +118,46 @@ func TestIssue33378MaxExecutionTime(t *testing.T) {
 		t.Run("nested locking SELECTs can wait past the limit", func(t *testing.T) {
 			testIssue33378LockingReads(t, ctx, db, conn)
 		})
+		t.Run("unused locking CTE is timed", func(t *testing.T) {
+			_, err := db.ExecContext(ctx, "create database issue33378_unused_cte")
+			require.NoError(t, err)
+			defer func() {
+				cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				_, err := db.ExecContext(cleanup, "drop database issue33378_unused_cte")
+				require.NoError(t, err)
+			}()
+			_, err = db.ExecContext(ctx, "create table issue33378_unused_cte.t (id int primary key)")
+			require.NoError(t, err)
+			requireTimeout(t, conn.QueryRowContext(ctx,
+				"with unused as (select id from issue33378_unused_cte.t for update) select sleep(1)"))
+		})
+		for _, query := range []string{
+			"select length(load_file(cast('hdfs://%s/model?size=1' as datalink)))",
+			"select moplugin('hdfs://%s/module.wasm', 'run', 'x')",
+			"select try_moplugin('hdfs://%s/module.wasm', 'run', 'x')",
+		} {
+			t.Run("stalled HDFS "+query, func(t *testing.T) {
+				listener, err := net.Listen("tcp", "127.0.0.1:0")
+				require.NoError(t, err)
+				defer listener.Close()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					peer, err := listener.Accept()
+					if err == nil {
+						_, _ = io.Copy(io.Discard, peer)
+						_ = peer.Close()
+					}
+				}()
+				requireTimeout(t, conn.QueryRowContext(ctx, fmt.Sprintf(query, listener.Addr())))
+				select {
+				case <-done:
+				case <-time.After(5 * time.Second):
+					t.Fatal("HDFS connection remained open")
+				}
+			})
+		}
 		t.Run("zero disables timeout and setting is session scoped", func(t *testing.T) {
 			var limit int
 			require.NoError(t, db.QueryRowContext(ctx, "select @@session.max_execution_time").Scan(&limit))

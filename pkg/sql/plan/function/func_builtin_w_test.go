@@ -17,16 +17,24 @@ package function
 import (
 	"context"
 	"encoding/hex"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	extism "github.com/extism/go-sdk"
+	"github.com/matrixorigin/matrixone/pkg/common/async"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 	"github.com/tetratelabs/wazero"
@@ -71,10 +79,112 @@ func TestScalarWasmDeadline(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
 			require.ErrorIs(t, run(ctx, "slow"), context.DeadlineExceeded)
+			fresh, stop := context.WithTimeout(t.Context(), 5*time.Second)
+			defer stop()
+			require.NoError(t, run(fresh, "fast"))
 			require.NoError(t, run(t.Context(), "fast"))
 			require.False(t, result.GetResultVector().IsNull(0))
 		})
 	}
+}
+
+type blockedWasmService struct {
+	fileservice.ETLFileService
+	started chan struct{}
+	release chan struct{}
+	closed  chan struct{}
+}
+
+func (*blockedWasmService) Name() string { return "shared" }
+func (s *blockedWasmService) Read(_ context.Context, v *fileservice.IOVector) error {
+	*v.Entries[0].ReadCloserForRead = &blockedWasmReader{Reader: strings.NewReader(""), closed: s.closed}
+	s.started <- struct{}{}
+	<-s.release
+	return nil
+}
+
+type blockedWasmReader struct {
+	io.Reader
+	closed chan struct{}
+}
+
+func (r *blockedWasmReader) Close() error { r.closed <- struct{}{}; return nil }
+
+func TestWasmDatalinkBlockedOpenDoesNotBlockHTTP(t *testing.T) {
+	n := runtime.GOMAXPROCS(0)
+	service := &blockedWasmService{started: make(chan struct{}, n), release: make(chan struct{}), closed: make(chan struct{}, n)}
+	var release sync.Once
+	defer release.Do(func() { close(service.release) })
+	results := make(chan error, n)
+	cancels := make([]context.CancelFunc, 0, n)
+	for range n {
+		proc := testutil.NewProcess(t)
+		proc.Base.FileService = service
+		proc.Base.SessionInfo.Account, proc.Base.SessionInfo.Role = "sys", "moadmin"
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		cancels = append(cancels, cancel)
+		proc.Ctx = ctx
+		go func() { _, err := buildWasm(proc, "file://shared:/object"); results <- err }()
+	}
+	for range n {
+		select {
+		case <-service.started:
+		case err := <-results:
+			t.Fatalf("read failed before blocking: %v", err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("read did not start")
+		}
+	}
+	for _, cancel := range cancels {
+		cancel()
+	}
+	for range n {
+		select {
+		case err := <-results:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-time.After(5 * time.Second):
+			t.Fatal("query did not time out")
+		}
+	}
+	guest, err := hex.DecodeString("0061736d010000000105016000017f0303020000070f0204736c6f770000046661737400010a1d021601017f417f21000340200041016b22000d000b41000b040041000b")
+	require.NoError(t, err)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(guest) }))
+	defer server.Close()
+	proc := testutil.NewProcess(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	proc.Ctx = ctx
+	plugin, err := buildWasm(proc, server.URL)
+	require.NoError(t, err)
+	require.NoError(t, plugin.Close())
+	module := filepath.Join(t.TempDir(), "module.wasm")
+	require.NoError(t, os.WriteFile(module, guest, 0600))
+	proc.Base.SessionInfo.Account, proc.Base.SessionInfo.Role = "sys", "moadmin"
+	plugin, err = buildWasm(proc, "file://"+module)
+	require.NoError(t, err)
+	require.NoError(t, plugin.Close())
+	release.Do(func() { close(service.release) })
+	for range n {
+		select {
+		case <-service.closed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("late reader was not closed")
+		}
+	}
+}
+
+func TestWasmTimedURLRejectsOversizedResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(maxTimedWasmBytes+1))
+	}))
+	defer server.Close()
+	proc := testutil.NewProcess(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	proc.Ctx = ctx
+	_, err := buildWasm(proc, server.URL)
+	require.ErrorContains(t, err, "Wasm module exceeds")
 }
 
 func TestWasmInitClosesLateResultBeforeReleasingSlot(t *testing.T) {
@@ -93,11 +203,11 @@ func TestWasmInitClosesLateResultBeforeReleasingSlot(t *testing.T) {
 	plugin := &extism.Plugin{Runtime: &extism.Runtime{Wazero: wasmInitTestRuntime{closed: runtimeClosed}}}
 	result := make(chan error, 1)
 	go func() {
-		_, err := awaitWasmInit(ctx, gate, func() (*extism.Plugin, error) {
+		_, err := async.Await(ctx, func() { gate.Release(1) }, func(context.Context) (*extism.Plugin, error) {
 			close(started)
 			<-finish
 			return plugin, nil
-		})
+		}, closeWasm)
 		result <- err
 	}()
 	select {
@@ -133,9 +243,9 @@ func TestWasmInitPreservesPanicErrorAndReleasesSlot(t *testing.T) {
 	defer cancel()
 
 	expected := moerr.NewInvalidInput(ctx, "constructor panic")
-	plugin, err := awaitWasmInit(ctx, gate, func() (*extism.Plugin, error) {
+	plugin, err := async.Await(ctx, func() { gate.Release(1) }, func(context.Context) (*extism.Plugin, error) {
 		panic(expected)
-	})
+	}, closeWasm)
 	require.Nil(t, plugin)
 	var actual *moerr.Error
 	require.ErrorAs(t, err, &actual)

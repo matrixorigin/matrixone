@@ -129,6 +129,40 @@ func GetForETLWithParsedPath(ctx context.Context, fs FileService, rawPath string
 	return getForETLWithParsedPath(ctx, fs, rawPath, actual)
 }
 
+// SQLReadUsesContext reports whether a SQL file target uses a network object
+// store whose request and response body are controlled by its context. Local,
+// HDFS and unknown named services may remain blocked after cancellation.
+func SQLReadUsesContext(fs FileService, path Path) bool {
+	if path.Service == "" {
+		return false
+	}
+	if len(path.ServiceArguments) != 0 {
+		args, err := parseFileServiceArguments(path, true)
+		if err != nil {
+			return false
+		}
+		backend := selectObjectStorageBackend(args)
+		return backend != objectStorageHDFS && backend != objectStorageDisk
+	}
+	if fs == nil {
+		return false
+	}
+	service, err := Get[FileService](fs, path.Service)
+	if err != nil {
+		return false
+	}
+	s3, ok := service.(*S3FS)
+	if !ok || s3.rawStorage == nil {
+		return false
+	}
+	switch s3.rawStorage.(type) {
+	case *AwsSDKv2, *MinioSDK, *AliyunSDK, *QCloudSDK:
+		return true
+	default:
+		return false
+	}
+}
+
 func getForETLWithParsedPath(ctx context.Context, fs FileService, rawPath string, fsPath Path) (res ETLFileService, readPath string, err error) {
 	args, err := admitSQLFilePath(ctx, fsPath, true)
 	if err != nil {

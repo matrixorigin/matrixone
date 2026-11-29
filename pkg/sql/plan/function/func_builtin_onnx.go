@@ -16,14 +16,20 @@ package function
 
 import (
 	"bytes"
+	"context"
+	"runtime"
 
+	"github.com/matrixorigin/matrixone/pkg/common/async"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/datalink"
+	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/mlai/onnx"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
+	"go.uber.org/zap"
+	"golang.org/x/sync/semaphore"
 )
 
 // maxOnnxModelBytes bounds a datalink-loaded model file (read fully into
@@ -32,6 +38,72 @@ import (
 // identical for both overloads and session-construction transients stay
 // bounded by the same constant.
 const maxOnnxModelBytes = int64(onnx.MaxModelBytes)
+
+type onnxSessionPool struct {
+	live, builders *semaphore.Weighted
+}
+
+var onnxSessions = onnxSessionPool{
+	live:     semaphore.NewWeighted(int64(4 * runtime.GOMAXPROCS(0))),
+	builders: semaphore.NewWeighted(int64(runtime.GOMAXPROCS(0))),
+}
+
+type boundedOnnxSession struct {
+	*onnx.Session
+	release func()
+}
+
+func (s *boundedOnnxSession) Close() error {
+	defer s.release()
+	return s.Session.Close()
+}
+
+// A query can already own sessions in other expressions. Waiting for a live
+// slot could wait on itself. Only builders queue, after reserving a live slot.
+func (p onnxSessionPool) build(ctx context.Context, model []byte, borrowed bool,
+	create func([]byte) (*onnx.Session, error)) (*boundedOnnxSession, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(model) > onnx.MaxModelBytes {
+		return nil, moerr.NewInvalidInputNoCtxf("onnx: model is %d bytes, exceeds the %d MB limit", len(model), onnx.MaxModelBytes>>20)
+	}
+	if !p.live.TryAcquire(1) {
+		return nil, moerr.NewResourceExhaustedf(ctx, "ONNX session limit reached on this CN")
+	}
+	if err := p.builders.Acquire(ctx, 1); err != nil {
+		p.live.Release(1)
+		return nil, err
+	}
+	releaseBuilder := func() { p.builders.Release(1) }
+	construct := func(ctx context.Context) (result *boundedOnnxSession, err error) {
+		defer func() {
+			if result == nil {
+				p.live.Release(1)
+			}
+		}()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		session, err := create(model)
+		if err != nil {
+			return nil, err
+		}
+		return &boundedOnnxSession{Session: session, release: func() { p.live.Release(1) }}, nil
+	}
+	if _, timed := ctx.Deadline(); !timed {
+		defer releaseBuilder()
+		return construct(ctx)
+	}
+	if borrowed {
+		model = bytes.Clone(model)
+	}
+	return async.Await(ctx, releaseBuilder, construct, func(s *boundedOnnxSession) {
+		if s != nil {
+			_ = s.Close()
+		}
+	})
+}
 
 // onnx_run(model, input, input_shape, output_shape) evaluates an ONNX model.
 //
@@ -47,9 +119,10 @@ const maxOnnxModelBytes = int64(onnx.MaxModelBytes)
 // (Close) or reset for the next query (Reset). See the serial/serial_full
 // builtins for the same newOpWithFree lifecycle.
 type opOnnxRun struct {
-	sess    *onnx.Session
-	lastArg []byte // raw model argument (datalink string or bytes) of the cached session
-	hasArg  bool
+	sess      *boundedOnnxSession
+	queryDone <-chan struct{}
+	lastArg   []byte // raw model argument (datalink string or bytes) of the cached session
+	hasArg    bool
 
 	// Parsed-shape caches: the shape arguments are almost always constant
 	// literals, so avoid re-parsing their json on every row.
@@ -65,16 +138,28 @@ func newOpOnnxRun() *opOnnxRun {
 
 // Close releases the cached session (freeFn).
 func (op *opOnnxRun) Close() error {
-	op.lastArg = nil
-	op.hasArg = false
-	op.inShapeRaw, op.inShape = nil, nil
-	op.outShapeRaw, op.outShape = nil, nil
-	if op.sess != nil {
-		err := op.sess.Close()
-		op.sess = nil
-		return err
+	sess, queryDone := op.sess, op.queryDone
+	*op = opOnnxRun{}
+	if sess == nil {
+		return nil
 	}
-	return nil
+	if queryDone == nil {
+		return sess.Close()
+	}
+	done := make(chan error, 1)
+	go func() {
+		err := sess.Close()
+		if err != nil {
+			logutil.Error("onnx: session cleanup failed", zap.Error(err))
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-queryDone:
+		return nil
+	}
 }
 
 // cachedShape parses a shape json, memoizing on the raw bytes. raw/shape are
@@ -104,9 +189,16 @@ func (op *opOnnxRun) Reset() error {
 // per-row bytes.Equal entirely (it is O(model size) — meaningful for a large
 // varbinary model) and also skip retaining a copy of the argument.
 func (op *opOnnxRun) ensureSession(proc *process.Process, rawArg []byte, isDatalink, isConst bool) error {
+	ctx := proc.Ctx
 	if op.sess != nil {
 		if isConst || (op.hasArg && bytes.Equal(op.lastArg, rawArg)) {
 			return nil
+		}
+		if err := op.Close(); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 	}
 	model := rawArg
@@ -115,9 +207,6 @@ func (op *opOnnxRun) ensureSession(proc *process.Process, rawArg []byte, isDatal
 		if err != nil {
 			return err
 		}
-		// Bound the model size BEFORE reading: GetBytes loads the whole file
-		// into memory, so stat first (same pattern as load_file) and refuse
-		// absurd sizes instead of letting a huge stage file OOM the CN.
 		size := dl.Size
 		if size < 0 {
 			entry, err := dl.StatFile(proc)
@@ -125,39 +214,36 @@ func (op *opOnnxRun) ensureSession(proc *process.Process, rawArg []byte, isDatal
 				return err
 			}
 			if dl.Offset > entry.Size {
-				return moerr.NewInternalError(proc.Ctx, "offset exceeds file size")
+				return moerr.NewInternalError(ctx, "offset exceeds file size")
 			}
 			size = entry.Size - dl.Offset
 		}
 		if size > maxOnnxModelBytes {
-			return moerr.NewInvalidInputNoCtxf(
-				"onnx: model file is %d bytes, exceeds the %d MB limit",
-				size, maxOnnxModelBytes>>20)
+			return moerr.NewInvalidInputNoCtxf("onnx: model file is %d bytes, exceeds the %d MB limit", size, maxOnnxModelBytes>>20)
 		}
-		if model, err = dl.GetBytes(proc); err != nil {
+		model, err = dl.GetBytesLimit(proc, maxOnnxModelBytes)
+		if err != nil {
 			return err
 		}
 	}
-	if err := op.Close(); err != nil {
-		return err
-	}
-	sess, err := onnx.NewSession(model)
+	session, err := onnxSessions.build(ctx, model, !isDatalink, onnx.NewSession)
 	if err != nil {
 		return err
 	}
-	op.sess = sess
+	op.sess, op.queryDone = session, ctx.Done()
 	if !isConst {
-		op.lastArg = append([]byte(nil), rawArg...) // copy: GetStrValue bytes are not owned
-		op.hasArg = true
+		op.lastArg, op.hasArg = bytes.Clone(rawArg), true
 	}
 	return nil
 }
 
 func (op *opOnnxRun) onnxRun(params []*vector.Vector, result vector.FunctionResultWrapper,
 	proc *process.Process, length int, selectList *FunctionSelectList) error {
-	// If the onnxruntime library failed to load, every call fails cleanly while
-	// the database keeps running.
-	if err := onnx.Available(); err != nil {
+	if proc.Ctx == nil {
+		return moerr.NewInternalErrorNoCtx("onnx: missing query context")
+	}
+	op.queryDone = proc.Ctx.Done()
+	if err := onnx.Available(proc.Ctx); err != nil {
 		return err
 	}
 

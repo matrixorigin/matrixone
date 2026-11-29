@@ -18,7 +18,9 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -26,12 +28,96 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/semaphore"
 )
 
 const onnxTestdata = "../../../mlai/onnx/testdata/"
 
+func TestOnnxSetupCancellationOwnsInputAndSlot(t *testing.T) {
+	pool := onnxSessionPool{live: semaphore.NewWeighted(1), builders: semaphore.NewWeighted(1)}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	started, finish := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(finish) })
+	defer release()
+	model := []byte("model")
+	result := make(chan error, 1)
+	observed := make(chan string, 1)
+	go func() {
+		_, err := pool.build(ctx, model, true, func(data []byte) (*onnx.Session, error) {
+			close(started)
+			<-finish
+			observed <- string(data)
+			return &onnx.Session{}, nil
+		})
+		result <- err
+	}()
+	<-started
+	cancel()
+	require.ErrorIs(t, <-result, context.Canceled)
+	model[0] = 'X'
+	require.False(t, pool.live.TryAcquire(1))
+	release()
+	require.Equal(t, "model", <-observed)
+	wait, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	require.NoError(t, pool.builders.Acquire(wait, 1))
+	pool.builders.Release(1)
+	require.True(t, pool.live.TryAcquire(1), "the late result must be destroyed before the builder is released")
+	pool.live.Release(1)
+}
+
+func TestOnnxSessionCapacityAndReuse(t *testing.T) {
+	skipNoOnnxRuntime(t)
+	pool := onnxSessionPool{live: semaphore.NewWeighted(1), builders: semaphore.NewWeighted(1)}
+	model := onnxTestModel(t, "sum_and_difference.onnx")
+	session, err := pool.build(t.Context(), model, false, onnx.NewSession)
+	require.NoError(t, err)
+	_, err = pool.build(t.Context(), model, false, onnx.NewSession)
+	require.ErrorContains(t, err, "resource exhausted: ONNX session limit")
+	require.NoError(t, session.Close())
+	_, err = pool.build(t.Context(), []byte("invalid"), false, onnx.NewSession)
+	require.Error(t, err)
+	session, err = pool.build(t.Context(), model, false, onnx.NewSession)
+	require.NoError(t, err)
+	require.NoError(t, session.Close())
+}
+
+func TestOnnxRetiringSessionKeepsItsSlotAfterCancellation(t *testing.T) {
+	slots := semaphore.NewWeighted(1)
+	require.True(t, slots.TryAcquire(1))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	started, finish := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(finish) })
+	defer release()
+	op := &opOnnxRun{queryDone: ctx.Done(), sess: &boundedOnnxSession{Session: &onnx.Session{}, release: func() {
+		close(started)
+		<-finish
+		slots.Release(1)
+	}}}
+	result := make(chan error, 1)
+	go func() { result <- op.Reset() }()
+	<-started
+	cancel()
+	select {
+	case err := <-result:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("reset waited for native retirement")
+	}
+	require.Nil(t, op.sess)
+	require.NoError(t, op.Close())
+	require.False(t, slots.TryAcquire(1))
+	release()
+	wait, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	require.NoError(t, slots.Acquire(wait, 1))
+	slots.Release(1)
+}
+
 func skipNoOnnxRuntime(t *testing.T) {
-	if err := onnx.Available(); err != nil {
+	if err := onnx.Available(t.Context()); err != nil {
 		t.Skipf("onnxruntime not available: %v", err)
 	}
 }

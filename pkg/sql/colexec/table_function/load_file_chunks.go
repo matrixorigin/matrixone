@@ -15,7 +15,6 @@
 package table_function
 
 import (
-	"io"
 	"math"
 	"strings"
 
@@ -161,12 +160,7 @@ func (st *loadFileChunksState) call(tf *TableFunction, proc *process.Process) (v
 		dl := st.dl
 		dl.Offset = st.curOffset
 		dl.Size = size
-		r, err := dl.NewReadCloser(proc)
-		if err != nil {
-			return vm.CancelResult, err
-		}
-		data, err := io.ReadAll(r)
-		r.Close()
+		data, err := dl.GetBytesLimit(proc, size)
 		if err != nil {
 			return vm.CancelResult, err
 		}

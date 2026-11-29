@@ -24,6 +24,25 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+func TestSQLReadUsesContext(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fs   FileService
+		path Path
+		want bool
+	}{
+		{"local", nil, Path{File: "/tmp/object"}, false},
+		{"hdfs", nil, Path{Service: "hdfs", ServiceArguments: []string{"endpoint=host:9000"}}, false},
+		{"disk", nil, Path{Service: "s3-opts", ServiceArguments: []string{"endpoint=disk", "bucket=/tmp"}}, false},
+		{"s3", nil, Path{Service: "s3-opts", ServiceArguments: []string{"endpoint=https://example.invalid", "bucket=test"}}, true},
+		{"named hdfs", &S3FS{name: "shared", rawStorage: &HDFS{}}, Path{Service: "shared"}, false},
+		{"named S3", &S3FS{name: "shared", rawStorage: &AwsSDKv2{}}, Path{Service: "shared"}, true},
+		{"unknown backend", &S3FS{name: "shared", rawStorage: dummyObjectStorage{}}, Path{Service: "shared"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) { assert.Equal(t, tc.want, SQLReadUsesContext(tc.fs, tc.path)) })
+	}
+}
+
 func TestGetForBackup(t *testing.T) {
 	ctx := WithSQLFileAccess(t.Context(), "sys", "moadmin")
 	dir := t.TempDir()

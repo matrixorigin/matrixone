@@ -15,19 +15,26 @@
 package datalink
 
 import (
+	"context"
 	"io"
+	"math"
 	"net/url"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 
+	"github.com/matrixorigin/matrixone/pkg/common/async"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/datalink/docx"
 	"github.com/matrixorigin/matrixone/pkg/datalink/pdf"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/stage"
 	"github.com/matrixorigin/matrixone/pkg/stage/stageutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
+	"golang.org/x/sync/semaphore"
 )
 
 type Datalink struct {
@@ -109,36 +116,119 @@ func validateAsyncPath(path fileservice.Path) error {
 }
 
 func (d Datalink) GetBytes(proc *process.Process) ([]byte, error) {
-	r, err := d.NewReadCloser(proc)
+	return d.GetBytesLimit(proc, -1)
+}
+
+func (d Datalink) GetBytesLimit(proc *process.Process, maxBytes int64) ([]byte, error) {
+	ctx, fs := proc.Ctx, proc.GetFileService()
+	if _, timed := ctx.Deadline(); !timed {
+		return d.GetBytesWithContext(process.SQLFileAccessContext(ctx, proc), fs, maxBytes)
+	}
+	account, role := proc.GetSessionInfo().Account, proc.GetSessionInfo().Role
+	read := func(ctx context.Context) ([]byte, error) {
+		return d.GetBytesWithContext(fileservice.WithSQLFileAccess(ctx, account, role), fs, maxBytes)
+	}
+	return awaitFileRead(ctx, d, fs, read)
+}
+
+// Some file operations do not respond to cancellation. Limit detached work and
+// retain its slot until the backend returns, even after the query has expired.
+func awaitFileRead[T any](ctx context.Context, source Datalink, fs fileservice.FileService, read func(context.Context) (T, error)) (T, error) {
+	release, err := source.AcquireRead(ctx, fs)
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	return async.Await(ctx, release, read, nil)
+}
+
+// GetBytesWithContext reads an already authorized datalink using a captured
+// request identity and file service. It does not retain the query process.
+func (d Datalink) GetBytesWithContext(ctx context.Context, fs fileservice.FileService, maxBytes int64) (data []byte, err error) {
+	r, err := d.newReadCloser(ctx, fs)
 	if err != nil {
 		return nil, err
 	}
 
-	defer r.Close()
+	defer func() {
+		if closeErr := r.Close(); err == nil {
+			err = closeErr
+			if closeErr != nil {
+				data = nil
+			}
+		}
+	}()
 
-	fileBytes, err := io.ReadAll(r)
+	var reader io.Reader = r
+	if ctx.Done() != nil {
+		reader = datalinkContextReader{ctx: ctx, reader: r}
+	}
+	if maxBytes >= 0 && maxBytes < math.MaxInt64 {
+		reader = io.LimitReader(reader, maxBytes+1)
+	}
+	fileBytes, err := io.ReadAll(reader)
 	if err != nil {
 		return nil, err
+	}
+	if maxBytes >= 0 && int64(len(fileBytes)) > maxBytes {
+		return nil, moerr.NewInvalidInputNoCtxf("datalink exceeds the %d-byte limit", maxBytes)
 	}
 	return fileBytes, nil
 }
 
-func (d Datalink) GetPlainText(proc *process.Process) ([]byte, error) {
+type datalinkContextReader struct {
+	ctx    context.Context
+	reader io.Reader
+}
 
-	fileBytes, err := d.GetBytes(proc)
-	if err != nil {
+func (r datalinkContextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	n, err := r.reader.Read(p)
+	if ctxErr := r.ctx.Err(); ctxErr != nil {
+		return 0, ctxErr
+	}
+	return n, err
+}
+
+// Document converters may outlive cancellation. A stalled conversion must not
+// reserve an I/O slot or prevent other SQL file reads.
+var documentSlots = semaphore.NewWeighted(int64(runtime.GOMAXPROCS(0)))
+
+func (d Datalink) GetPlainText(proc *process.Process) ([]byte, error) {
+	var extract func([]byte) ([]byte, error)
+	switch strings.ToLower(filepath.Ext(d.Url.Path)) {
+	case ".pdf":
+		extract = pdf.GetPlainText
+	case ".docx":
+		extract = docx.GetPlainText
+	default:
+		return d.GetBytes(proc)
+	}
+	ctx := proc.Ctx
+	if _, timed := ctx.Deadline(); !timed {
+		data, err := d.GetBytes(proc)
+		if err != nil {
+			return nil, err
+		}
+		return extract(data)
+	}
+	if err := documentSlots.Acquire(ctx, 1); err != nil {
 		return nil, err
 	}
-
-	ext := strings.ToLower(filepath.Ext(d.Url.Path))
-	switch ext {
-	case ".pdf":
-		return pdf.GetPlainText(fileBytes)
-	case ".docx":
-		return docx.GetPlainText(fileBytes)
-	default:
-		return fileBytes, nil
+	release := func() { documentSlots.Release(1) }
+	data, err := d.GetBytesLimit(proc, int64(types.MaxBlobLen))
+	if err != nil {
+		release()
+		return nil, err
 	}
+	return async.Await(ctx, release, func(ctx context.Context) ([]byte, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return extract(data)
+	}, nil)
 }
 
 func (d Datalink) NewWriter(proc *process.Process) (*fileservice.FileServiceWriter, error) {
@@ -251,16 +341,12 @@ func parseDatalinkRange(u *url.URL) (int64, int64, error) {
 }
 
 func (d Datalink) NewReadCloser(proc *process.Process) (io.ReadCloser, error) {
-	path, err := d.parsedPath()
+	return d.newReadCloser(process.SQLFileAccessContext(proc.Ctx, proc), proc.GetFileService())
+}
+
+func (d Datalink) newReadCloser(ctx context.Context, fs fileservice.FileService) (io.ReadCloser, error) {
+	etl, readPath, release, err := d.openService(ctx, fs)
 	if err != nil {
-		return nil, err
-	}
-	fs := proc.GetFileService()
-	fs, readPath, err := fileservice.GetForETLWithParsedPath(process.SQLFileAccessContext(proc.Ctx, proc), fs, d.MoPath, path)
-	if fs == nil || err != nil {
-		if fs != nil && d.ownsService(path) {
-			fs.Close(proc.Ctx)
-		}
 		return nil, err
 	}
 	var r io.ReadCloser
@@ -274,15 +360,21 @@ func (d Datalink) NewReadCloser(proc *process.Process) (io.ReadCloser, error) {
 			},
 		},
 	}
-	err = fs.Read(proc.Ctx, &vec)
+	err = etl.Read(ctx, &vec)
+	if err == nil {
+		err = ctx.Err()
+	}
 	if err != nil {
-		if d.ownsService(path) {
-			fs.Close(proc.Ctx)
+		if r != nil {
+			_ = r.Close()
+		}
+		if release != nil {
+			release()
 		}
 		return nil, err
 	}
-	if d.ownsService(path) {
-		return fileservice.NewReadCloserWithOwnedFileService(proc.Ctx, r, fs), nil
+	if release != nil {
+		return fileservice.NewReadCloserWithCleanup(r, release), nil
 	}
 	return r, nil
 }
@@ -291,25 +383,52 @@ func (d Datalink) NewReadCloser(proc *process.Process) (io.ReadCloser, error) {
 // ETL service on every exit path. Configured named services are borrowed and
 // remain owned by the process registry.
 func (d Datalink) StatFile(proc *process.Process) (*fileservice.DirEntry, error) {
-	path, err := d.parsedPath()
+	ctx, fs := proc.Ctx, proc.GetFileService()
+	if _, timed := ctx.Deadline(); !timed {
+		return d.statFile(process.SQLFileAccessContext(ctx, proc), fs)
+	}
+	account, role := proc.GetSessionInfo().Account, proc.GetSessionInfo().Role
+	stat := func(ctx context.Context) (*fileservice.DirEntry, error) {
+		return d.statFile(fileservice.WithSQLFileAccess(ctx, account, role), fs)
+	}
+	return awaitFileRead(ctx, d, fs, stat)
+}
+
+func (d Datalink) statFile(ctx context.Context, fs fileservice.FileService) (*fileservice.DirEntry, error) {
+	etl, readPath, release, err := d.openService(ctx, fs)
 	if err != nil {
 		return nil, err
 	}
-	fs, readPath, err := fileservice.GetForETLWithParsedPath(process.SQLFileAccessContext(proc.Ctx, proc), proc.GetFileService(), d.MoPath, path)
-	if fs == nil || err != nil {
-		if fs != nil && d.ownsService(path) {
-			fs.Close(proc.Ctx)
-		}
-		return nil, err
+	if release != nil {
+		defer release()
 	}
-	if d.ownsService(path) {
-		defer fs.Close(proc.Ctx)
-	}
-	return fs.StatFile(proc.Ctx, readPath)
+	return etl.StatFile(ctx, readPath)
 }
 
-func (d Datalink) ownsService(path fileservice.Path) bool {
-	return path.Service == "" || len(path.ServiceArguments) > 0
+// Named services belong to their registry. For an owned service, cancellation
+// can interrupt a blocked open or read. The worker always joins that cleanup.
+func (d Datalink) openService(ctx context.Context, fs fileservice.FileService) (fileservice.ETLFileService, string, func(), error) {
+	path, err := d.parsedPath()
+	if err != nil {
+		return nil, "", nil, err
+	}
+	etl, readPath, err := fileservice.GetForETLWithParsedPath(ctx, fs, d.MoPath, path)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	if path.Service != "" && len(path.ServiceArguments) == 0 {
+		return etl, readPath, nil, nil
+	}
+	closeService := func() { etl.Close(context.WithoutCancel(ctx)) }
+	if ctx.Done() == nil {
+		return etl, readPath, closeService, nil
+	}
+	closeOnce := sync.OnceFunc(closeService)
+	stop := context.AfterFunc(ctx, closeOnce)
+	return etl, readPath, func() {
+		stop()
+		closeOnce()
+	}, nil
 }
 
 func (d Datalink) parsedPath() (fileservice.Path, error) {

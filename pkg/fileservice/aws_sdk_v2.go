@@ -92,7 +92,7 @@ func NewAwsSDKv2(
 	perfCounterSets []*perfcounter.CounterSet,
 ) (*AwsSDKv2, error) {
 
-	if err := args.validate(); err != nil {
+	if err := args.validate(ctx); err != nil {
 		return nil, err
 	}
 
