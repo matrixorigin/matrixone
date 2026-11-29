@@ -2824,3 +2824,20 @@ func TestAlterBinaryConversionUsesFinalCombinedSchema(t *testing.T) {
 		})
 	}
 }
+
+func TestAlterCopyPartitionKeyValuesUseBoundDottedIdentifier(t *testing.T) {
+	source := &TableDef{
+		Cols:          []*ColDef{{Name: "a.b"}, {Name: "b"}},
+		Name2ColIndex: map[string]int32{"a.b": 0, "b": 1},
+		Partition: &plan.Partition{PartitionDefs: []*plan.PartitionDef{{
+			Def: &Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{Name: "records.a.b", ColPos: 0}}},
+		}}},
+	}
+	copied := map[string]selectExpr{
+		"a.b": {sexprType: exprColumnName, sexprStr: "a.b"},
+		"b":   {sexprType: exprColumnName, sexprStr: "b"},
+	}
+	require.True(t, alterCopyPartitionKeyValuesUnchanged(source, source, copied))
+	copied["a.b"] = selectExpr{sexprType: exprConstValue, sexprStr: "1"}
+	require.False(t, alterCopyPartitionKeyValuesUnchanged(source, source, copied))
+}

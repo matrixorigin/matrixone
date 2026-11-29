@@ -33,6 +33,7 @@ import (
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
@@ -121,6 +122,22 @@ func alterCopyKeyPartsValueUnchanged(
 	return true
 }
 
+func alterCopyPartitionKeyValuesUnchanged(old, new *TableDef, sourceColumns map[string]selectExpr) bool {
+	keys := make(map[string]struct{})
+	for _, def := range old.GetPartition().GetPartitionDefs() {
+		collectPartitionExprColumnNames(def.GetDef(), old, keys)
+	}
+	if len(keys) == 0 {
+		return false
+	}
+	for key := range keys {
+		if !alterCopyKeyPartsValueUnchanged(old, new, []string{key}, sourceColumns) {
+			return false
+		}
+	}
+	return true
+}
+
 func alterCopyKeyColumnValueUnchanged(oldCol, newCol *ColDef) bool {
 	if oldCol == nil || newCol == nil {
 		return false
@@ -140,7 +157,8 @@ func alterCopyKeyColumnValueUnchanged(oldCol, newCol *ColDef) bool {
 		oldTyp.Width == newTyp.Width &&
 		oldTyp.Scale == newTyp.Scale &&
 		oldTyp.Table == newTyp.Table &&
-		oldTyp.Enumvalues == newTyp.Enumvalues
+		oldTyp.Enumvalues == newTyp.Enumvalues &&
+		oldTyp.NumericAttributes == newTyp.NumericAttributes
 }
 
 func tableHasAutoIncrementColumn(tableDef *TableDef) bool {
@@ -675,28 +693,24 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, bindings a
 	}
 
 	opt.SkipIndexesCopy = make(map[string]bool)
-	for _, idxCol := range tableDef.Indexes {
-		if len(affectedIndexes) > 0 {
-			// the only way to has non-empty affectedIndexes is by calling affectedAllIdxCols()
-			// AffectedCols has all Columns and AffectedIndexes has all indexes
-			if slices.Index(affectedIndexes, idxCol.IndexName) == -1 {
-				opt.SkipIndexesCopy[idxCol.IndexName] = true
-			}
-		} else {
-			// affectedIndexes is empty
-			if slices.Index(affectedCols, idxCol.IndexName) == -1 {
-				opt.SkipIndexesCopy[idxCol.IndexName] = true
-			}
-		}
+	partitionKeysUnchanged := !features.IsPartitioned(tableDef.FeatureFlag) ||
+		!slices.ContainsFunc(tableDef.Indexes, func(index *IndexDef) bool {
+			return catalog.IsMasterIndexAlgo(index.IndexAlgo)
+		}) ||
+		alterCopyPartitionKeyValuesUnchanged(tableDef, copyTableDef, alterTableCtx.alterColMap)
+	affected := affectedCols
+	if len(affectedIndexes) > 0 {
+		affected = affectedIndexes
 	}
-	// DROP INDEX followed by ADD INDEX in the same COPY ALTER creates a new
-	// logical index even when the catalog name is reused. Override the normal
-	// affected-column calculation for those identities so both copy-side
-	// maintenance and cloneUnaffectedIndexes rebuild them instead of reusing
-	// the old hidden index table.
-	for _, idxCol := range tableDef.Indexes {
-		if _, ok := rebuildIndexNames[indexNameKey(idxCol.IndexName)]; ok {
-			opt.SkipIndexesCopy[idxCol.IndexName] = false
+	for _, index := range tableDef.Indexes {
+		// DROP INDEX followed by ADD INDEX creates a new logical index
+		// even when the name is reused.
+		_, recreated := rebuildIndexNames[indexNameKey(index.IndexName)]
+		if recreated || !partitionKeysUnchanged && catalog.IsMasterIndexAlgo(index.IndexAlgo) {
+			continue
+		}
+		if !slices.Contains(affected, index.IndexName) {
+			opt.SkipIndexesCopy[index.IndexName] = true
 		}
 	}
 
