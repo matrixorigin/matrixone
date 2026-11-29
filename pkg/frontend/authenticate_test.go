@@ -698,7 +698,7 @@ func Test_initFunction(t *testing.T) {
 					FamilyString: "INT",
 					Width:        24,
 					Locale:       &locale,
-					Oid:          uint32(defines.MYSQL_TYPE_INT24),
+					Oid:          uint32(defines.MYSQL_TYPE_LONG),
 				},
 			}),
 			Body:     "",
@@ -10441,6 +10441,30 @@ func Test_doDropFunctionIfExistsWithDifferentOverload(t *testing.T) {
 	}
 }
 
+func TestDeleteUserDefinedFunctionRevisionsIfPresent(t *testing.T) {
+	ctx := context.Background()
+	functionID := int64(91)
+	deleteSQL := fmt.Sprintf(deleteUserDefinedFunctionRevisionsFormat, functionID)
+
+	t.Run("missing revision table is compatible with legacy SQL UDF drop", func(t *testing.T) {
+		bh := &backgroundExecTest{}
+		bh.init()
+		bh.sql2err[deleteSQL] = moerr.NewNoSuchTableNoCtx("mo_catalog", "mo_function_revisions")
+
+		require.NoError(t, deleteUserDefinedFunctionRevisionsIfPresent(ctx, bh, functionID))
+		require.Equal(t, []string{deleteSQL}, bh.executedSQLs)
+	})
+
+	t.Run("unexpected cleanup failure is not hidden", func(t *testing.T) {
+		bh := &backgroundExecTest{}
+		bh.init()
+		wantErr := errors.New("revision cleanup failed")
+		bh.sql2err[deleteSQL] = wantErr
+
+		require.ErrorIs(t, deleteUserDefinedFunctionRevisionsIfPresent(ctx, bh, functionID), wantErr)
+	})
+}
+
 func Test_doDropRole(t *testing.T) {
 	convey.Convey("drop role succ", t, func() {
 		ctrl := gomock.NewController(t)
@@ -19757,6 +19781,40 @@ func TestExtensionPrivilegeClassification(t *testing.T) {
 			require.False(t, priv.canExecInPasswordExpired)
 		})
 	}
+}
+
+func TestFlushPrivilegesAuthorization(t *testing.T) {
+	stmt := &tree.FlushPrivileges{}
+	priv := determinePrivilegeSetOfStatement(stmt)
+	require.Equal(t, objectTypeNone, priv.objectType())
+	require.Equal(t, privilegeKindSpecial, priv.privilegeKind())
+	for _, tc := range []struct {
+		tenant, role string
+		allowed      bool
+	}{
+		{"sys", "moadmin", true}, {"tenant_a", "accountadmin", true},
+		{"sys", "accountadmin", false}, {"tenant_a", "moadmin", false},
+		{"tenant_a", "public", false}, {"sys", "public", false},
+	} {
+		t.Run(tc.tenant+"/"+tc.role, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			ses := newSes(priv, ctrl)
+			ses.SetTenantInfo(&TenantInfo{Tenant: tc.tenant, DefaultRole: tc.role})
+			ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeNone(context.Background(), ses, stmt)
+			require.NoError(t, err)
+			require.Equal(t, tc.allowed, ok)
+		})
+	}
+}
+
+func TestFlushPrivilegesTransactionAndPrepare(t *testing.T) {
+	stmt := &tree.FlushPrivileges{}
+	ok, err := statementCanBeExecutedInUncommittedTransaction(context.Background(), nil, stmt)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.False(t, NeedToBeCommittedInActiveTransaction(stmt))
+	_, err = createPrepareStmtInSession(&ExecCtx{reqCtx: context.Background()}, nil, nil, "flush privileges", nil, stmt)
+	require.Error(t, err)
 }
 
 func TestUnusedTableChangesWindowDiagnosticsAndCatalogValidation(t *testing.T) {

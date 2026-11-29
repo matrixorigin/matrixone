@@ -2682,15 +2682,19 @@ func writeExplainResult(
 	rawSQL string,
 	sqlMode *string,
 ) error {
-	if exPlan.GetQuery() == nil {
+	query := exPlan.GetQuery()
+	if query == nil {
 		return moerr.NewNotSupported(reqCtx, "the sql query plan does not support explain.")
 	}
-	if err := plan2.ValidateUnresolvedIndexHints(reqCtx, exPlan.GetQuery()); err != nil {
+	if err := plan2.CheckDMLRewriteExplain(reqCtx, query); err != nil {
+		return err
+	}
+	if err := plan2.ValidateUnresolvedIndexHints(reqCtx, query); err != nil {
 		return err
 	}
 	txnHaveDDL := sessionTxnHaveDDL(ses)
 	// generator query explain
-	explainQuery := explain.NewExplainQueryImpl(exPlan.GetQuery())
+	explainQuery := explain.NewExplainQueryImpl(query)
 
 	// build explain data buffer
 	buffer := explain.NewExplainDataBuffer()
@@ -2712,7 +2716,7 @@ func writeExplainResult(
 			}
 		}
 		schedulingPreview := previewQueryScheduling(
-			reqCtx, ses, exPlan.GetQuery(), txnHaveDDL, rawSQL, sqlMode)
+			reqCtx, ses, query, txnHaveDDL, rawSQL, sqlMode)
 		appendSchedulingExplain(buffer, schedulingPreview)
 	}
 	if err = reqCtx.Err(); err != nil {
@@ -3170,6 +3174,9 @@ func createPrepareStmtInSession(
 	// reach a nil upload stream.
 	if err := executableExplainLocalLoadReject(execCtx.reqCtx, saveStmt); err != nil {
 		return nil, err
+	}
+	if _, ok := saveStmt.(*tree.FlushPrivileges); ok {
+		return nil, moerr.NewNotSupported(execCtx.reqCtx, "preparing FLUSH PRIVILEGES")
 	}
 	// Every executable handle must prove which policy actually participated
 	// in planning. Publication cannot repair missing provenance afterward.
@@ -4616,6 +4623,13 @@ func cachedPlanForInput(ses *Session, input *UserInput) *cachedPlan {
 		return nil
 	}
 	cached := ses.getCachedPlan(input.getHash())
+	if cached != nil && !cachedRoutinePlanDependenciesCurrent(ses, cached) {
+		// A cached plan carries exact routine revisions.  Do not let an entry
+		// survive a replace/drop or an integrity mismatch merely because the
+		// ordinary table/schema generation is unchanged.
+		ses.removeCachedPlan(input.getHash())
+		return nil
+	}
 	// SELECT ... INTO @var changes the type of a session variable as part of
 	// execution.  A cached SELECT-INTO plan can therefore never be reused: it
 	// may have been bound against the variable's pre-assignment type, and the
@@ -6325,11 +6339,15 @@ func checkCachedStatementPlan(ses FeSession, execCtx *ExecCtx) error {
 				return err
 			}
 		}
+		routineChanged, err := validateRoutinePlanDependencies(execCtx.reqCtx, ses, execCtx.cw.Plan())
+		if err != nil {
+			return err
+		}
 		if cause := context.Cause(execCtx.reqCtx); cause != nil {
 			return cause
 		}
-		if flag {
-			if err := rebuildStaleCachedStatements(ses, execCtx); err != nil {
+		if flag || routineChanged {
+			if err = rebuildStaleCachedStatements(ses, execCtx); err != nil {
 				return err
 			}
 		}

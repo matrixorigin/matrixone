@@ -17,6 +17,7 @@ package readutil
 import (
 	"context"
 	"errors"
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"math"
 	"sync/atomic"
 	"testing"
@@ -101,9 +102,11 @@ func (s *singleInMemoryVectorSource) Next(
 }
 
 func (*singleInMemoryVectorSource) ApplyTombstones(
-	context.Context, *objectio.Blockid, []int64, engine.TombstoneApplyPolicy,
-) ([]int64, error) {
-	return nil, nil
+	_ context.Context, _ *objectio.Blockid, rows *bitmap.Bitmap, _ engine.TombstoneApplyPolicy,
+) error {
+	// The old fake returned no rows left: every row is deleted.
+	rows.Clear()
+	return nil
 }
 func (*singleInMemoryVectorSource) GetTombstones(
 	context.Context, *objectio.Blockid,
@@ -164,10 +167,10 @@ func (s *singlePersistedBlockSource) Next(
 func (*singlePersistedBlockSource) ApplyTombstones(
 	_ context.Context,
 	_ *objectio.Blockid,
-	rows []int64,
+	_ *bitmap.Bitmap,
 	_ engine.TombstoneApplyPolicy,
-) ([]int64, error) {
-	return rows, nil
+) error {
+	return nil
 }
 
 func (*singlePersistedBlockSource) GetTombstones(
@@ -199,12 +202,14 @@ func (*readerOwnershipDataSource) Next(
 }
 
 func (*readerOwnershipDataSource) ApplyTombstones(
-	context.Context,
-	*objectio.Blockid,
-	[]int64,
-	engine.TombstoneApplyPolicy,
-) ([]int64, error) {
-	return nil, nil
+	_ context.Context,
+	_ *objectio.Blockid,
+	rows *bitmap.Bitmap,
+	_ engine.TombstoneApplyPolicy,
+) error {
+	// The old fake returned no rows left: every row is deleted.
+	rows.Clear()
+	return nil
 }
 
 func (*readerOwnershipDataSource) GetTombstones(
