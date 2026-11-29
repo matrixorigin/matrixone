@@ -23,35 +23,14 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/datalink"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
+	"github.com/tetratelabs/wazero"
 )
 
-// see https://extism.org for golang,
-// 		see https://github.com/extism/go-sdk and https://github.com/extism/go-pdk
-//
-// wasm(wasmurl, fn, arg) runs the wasm (as extism plugin), call function fn with
-// the given arg. The wasmurl must be a url to a wasm file that can be accessed by CN.
-// The fn must be a valid function name in the plugin.  Arg is passed in as string and
-// the result is also returned as string.  For other types (and multiple args),
-// user must econde the args into string -- usually using json.
-//
-// try_wasm is the same as startlark, but it will error if there is error
-// when running wasm.  Instead, it will just return NULL.
-
-type opBuiltInWasm struct {
-	// do we need to call plugin.Close()?
-	plugin *extism.Plugin
-}
-
-func newOpBuiltInWasm() *opBuiltInWasm {
-	return &opBuiltInWasm{}
-}
-
-func (op *opBuiltInWasm) buildWasm(proc *process.Process, wasmurl string) error {
-	var err error
-
+// buildWasm loads the image from an HTTP URL or a datalink.
+func buildWasm(proc *process.Process, wasmurl string) (*extism.Plugin, error) {
 	u, err := url.Parse(wasmurl)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	var manifest extism.Manifest
@@ -65,15 +44,14 @@ func (op *opBuiltInWasm) buildWasm(proc *process.Process, wasmurl string) error 
 			},
 		}
 	} else {
-
 		// treat as datalink
 		wasmdl, err := datalink.NewDatalink(wasmurl, proc)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		image, err := wasmdl.GetBytes(proc)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		manifest = extism.Manifest{
 			Wasm: []extism.Wasm{
@@ -88,26 +66,25 @@ func (op *opBuiltInWasm) buildWasm(proc *process.Process, wasmurl string) error 
 	config := extism.PluginConfig{
 		EnableWasi: true,
 	}
-	op.plugin, err = extism.NewPlugin(proc.Ctx, manifest, config, []extism.HostFunction{})
-	return err
+	// Enable guest interruption when the process context has a deadline.
+	// Calls without a deadline retain the default runtime configuration.
+	if _, timed := proc.Ctx.Deadline(); timed {
+		config.RuntimeConfig = wazero.NewRuntimeConfig().WithCloseOnContextDone(true)
+	}
+	return extism.NewPlugin(proc.Ctx, manifest, config, nil)
 }
 
-func (op *opBuiltInWasm) runWasm(fn string, arg []byte) ([]byte, error) {
-	_, out, err := op.plugin.Call(fn, arg)
-	return out, err
-}
-
-func (op *opBuiltInWasm) wasm(params []*vector.Vector, result vector.FunctionResultWrapper,
+func wasm(params []*vector.Vector, result vector.FunctionResultWrapper,
 	proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return op.tryWasmImpl(params, result, proc, length, selectList, false)
+	return tryWasmImpl(params, result, proc, length, selectList, false)
 }
 
-func (op *opBuiltInWasm) tryWasm(params []*vector.Vector, result vector.FunctionResultWrapper,
+func tryWasm(params []*vector.Vector, result vector.FunctionResultWrapper,
 	proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return op.tryWasmImpl(params, result, proc, length, selectList, true)
+	return tryWasmImpl(params, result, proc, length, selectList, true)
 }
 
-func (op *opBuiltInWasm) tryWasmImpl(params []*vector.Vector, result vector.FunctionResultWrapper,
+func tryWasmImpl(params []*vector.Vector, result vector.FunctionResultWrapper,
 	proc *process.Process, length int, selectList *FunctionSelectList, isTry bool) error {
 	p1 := vector.GenerateFunctionStrParameter(params[0])
 	if !params[0].IsConst() {
@@ -117,7 +94,16 @@ func (op *opBuiltInWasm) tryWasmImpl(params []*vector.Vector, result vector.Func
 	if isnull {
 		return moerr.NewInvalidInput(proc.Ctx, "wasm url cannot be null.")
 	}
-	if err := op.buildWasm(proc, string(url)); err != nil {
+	ctx := proc.Ctx
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	plugin, err := buildWasm(proc, string(url))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = plugin.Close() }()
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 
@@ -142,8 +128,11 @@ func (op *opBuiltInWasm) tryWasmImpl(params []*vector.Vector, result vector.Func
 			continue
 		}
 
-		res, err := op.runWasm(string(fn), arg)
+		_, res, err := plugin.CallWithContext(ctx, string(fn), arg)
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 			if isTry {
 				rs.AppendBytes(nil, true)
 			} else {

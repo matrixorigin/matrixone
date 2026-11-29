@@ -1899,7 +1899,7 @@ var supportedStringBuiltIns = []FuncNew{
 					return types.T_varchar.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInWasm().wasm
+					return wasm
 				},
 			},
 		},
@@ -1919,7 +1919,7 @@ var supportedStringBuiltIns = []FuncNew{
 					return types.T_varchar.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInWasm().tryWasm
+					return tryWasm
 				},
 			},
 		},
