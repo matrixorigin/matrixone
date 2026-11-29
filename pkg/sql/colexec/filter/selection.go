@@ -33,7 +33,6 @@ type selectionState struct {
 	// compacting path gathers by and the selected path ANDs into view's
 	// selection.
 	pred     bitmap.Bitmap
-	mask     []bool
 	physical batch.Batch
 	view     batch.Batch
 }
@@ -85,10 +84,11 @@ func (filter *Filter) selectionCall(proc *process.Process, input *batch.Batch) (
 			filter.ctr.executors[staticIndex] = executor
 			filter.ctr.allExecutors[i] = executor
 		}
-		var mask []bool
+		// The executors read the selection through the bitmap; rows outside
+		// it are not evaluated.
+		var mask *bitmap.Bitmap
 		if selected {
-			s.mask = batch.SelectionMaskOf(rows, physicalRows, s.mask)
-			mask = s.mask
+			mask = rows
 		}
 		vec, err := filter.ctr.allExecutors[i].Eval(proc, []*batch.Batch{physical}, mask)
 		if err != nil {
