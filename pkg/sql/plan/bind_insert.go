@@ -263,6 +263,18 @@ func (builder *QueryBuilder) bindUpsertImmutableKey(
 	return BindFuncExprImplByPlanExpr(ctx, "serial_full", keys)
 }
 
+func bindOdkuImmutableKeyAssertion(ctx context.Context, original, updated *plan.Expr) (*plan.Expr, error) {
+	unchanged, err := BindFuncExprImplByPlanExpr(ctx, "<=>", []*plan.Expr{original, updated})
+	if err != nil {
+		return nil, err
+	}
+	return BindFuncExprImplByPlanExpr(ctx, "assert", []*plan.Expr{
+		unchanged,
+		makePlan2StringConstExprWithType("change generated primary or unique key on duplicate"),
+		makePlan2StringConstExprWithType("unsupported_dml"),
+	})
+}
+
 func getValidIndexes(tableDef *plan.TableDef) (indexes []*plan.IndexDef, hasIrregularIndex bool) {
 	if tableDef == nil || len(tableDef.Indexes) == 0 {
 		return
@@ -2394,22 +2406,45 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 						dedupCtx.GeneratedColCount++
 					}
 				}
-				if len(tableDef.Checks) > 0 || len(autoUpdateCols) > 0 {
-					checks, err := builder.bindCheckConstraintFilters(tableDef, 0,
-						func(_ string, pos int32) (int32, bool) { return pos, true }, false)
-					if err != nil {
-						return 0, err
+				compareFoldRows := len(tableDef.Checks) > 0 || len(autoUpdateCols) > 0
+				if compareFoldRows || oldKey != nil {
+					fold := &plan.OdkuFold{}
+					if compareFoldRows {
+						fold.CheckAssertions, err = builder.bindCheckConstraintFilters(tableDef, 0,
+							func(_ string, pos int32) (int32, bool) { return pos, true }, false)
+						if err != nil {
+							return 0, err
+						}
+						assignmentSlots := make(map[int32]int32, len(dedupCtx.UpdateColIdxList))
+						for i, pos := range dedupCtx.UpdateColIdxList {
+							assignmentSlots[pos] = int32(i)
+						}
+						fold.Unchanged = bindOdkuUnchanged(builder.GetContext(), compareCols, func(pos int32) (*Expr, *Expr) {
+							typ := tableDef.Cols[pos].Typ
+							return GetColExpr(typ, 1, assignmentSlots[pos]), GetColExpr(typ, 0, pos)
+						})
+						if fold.Unchanged != nil && len(autoUpdateCols) > 0 {
+							fold.ImplicitUpdateSlots = make([]int32, 0, len(autoUpdateCols))
+							for slot, pos := range dedupCtx.UpdateColIdxList {
+								if autoUpdateCols[tableDef.Cols[pos].Name] {
+									fold.ImplicitUpdateSlots = append(fold.ImplicitUpdateSlots, int32(slot))
+								}
+							}
+						}
 					}
-					assignmentSlots := make(map[int32]int32, len(dedupCtx.UpdateColIdxList))
-					for i, pos := range dedupCtx.UpdateColIdxList {
-						assignmentSlots[pos] = int32(i)
+					if oldKey != nil {
+						// The first fold input has the scan row's column order.
+						fold.ImmutableKey = DeepCopyExpr(oldKey)
+						replaceColRefTag(fold.ImmutableKey, scanTag, 0)
+						baseline := GetColExpr(fold.ImmutableKey.Typ, 1, int32(len(dedupCtx.UpdateColIdxList)))
+						fold.ImmutableKeyAssertion, err = bindOdkuImmutableKeyAssertion(
+							builder.GetContext(), baseline, DeepCopyExpr(fold.ImmutableKey))
+						if err != nil {
+							return 0, err
+						}
 					}
-					unchanged := bindOdkuUnchanged(builder.GetContext(), compareCols, func(pos int32) (*Expr, *Expr) {
-						typ := tableDef.Cols[pos].Typ
-						return GetColExpr(typ, 1, assignmentSlots[pos]), GetColExpr(typ, 0, pos)
-					})
-					if len(checks) > 0 || unchanged != nil {
-						dedupCtx.OdkuFold = &plan.OdkuFold{CheckAssertions: checks, Unchanged: unchanged}
+					if len(fold.CheckAssertions) > 0 || fold.Unchanged != nil || fold.ImmutableKey != nil {
+						dedupCtx.OdkuFold = fold
 					}
 				}
 				dedupJoinNode.DedupJoinCtx = dedupCtx
@@ -2603,15 +2638,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		if err != nil {
 			return 0, err
 		}
-		unchanged, err := BindFuncExprImplByPlanExpr(ctx, "<=>", []*plan.Expr{initial, finalKey})
-		if err != nil {
-			return 0, err
-		}
-		assert, err := BindFuncExprImplByPlanExpr(ctx, "assert", []*plan.Expr{
-			unchanged,
-			makePlan2StringConstExprWithType("change generated primary or unique key on duplicate"),
-			makePlan2StringConstExprWithType("unsupported_dml"),
-		})
+		assert, err := bindOdkuImmutableKeyAssertion(ctx, initial, finalKey)
 		if err != nil {
 			return 0, err
 		}

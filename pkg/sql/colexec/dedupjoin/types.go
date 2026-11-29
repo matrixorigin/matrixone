@@ -245,6 +245,7 @@ type container struct {
 	cfs2     []func(*vector.Vector, *vector.Vector, int64, int) error
 
 	assignmentVecs []*vector.Vector
+	foldKey        *vector.Vector
 
 	evecs []evalVector
 	vecs  []*vector.Vector
@@ -554,6 +555,10 @@ func (ctr *container) cleanBatch(proc *process.Process) {
 		}
 	}
 	ctr.assignmentVecs = nil
+	if ctr.foldKey != nil {
+		ctr.foldKey.Free(proc.Mp())
+		ctr.foldKey = nil
+	}
 }
 
 // cleanBucketState releases per-bucket state before advancing to the next

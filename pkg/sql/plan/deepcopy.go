@@ -230,8 +230,11 @@ func DeepCopyDedupJoinCtx(ctx *plan.DedupJoinCtx) *plan.DedupJoinCtx {
 
 	if fold := ctx.OdkuFold; fold != nil {
 		newCtx.OdkuFold = &plan.OdkuFold{
-			CheckAssertions: DeepCopyExprList(fold.CheckAssertions),
-			Unchanged:       DeepCopyExpr(fold.Unchanged),
+			CheckAssertions:       DeepCopyExprList(fold.CheckAssertions),
+			Unchanged:             DeepCopyExpr(fold.Unchanged),
+			ImplicitUpdateSlots:   slices.Clone(fold.ImplicitUpdateSlots),
+			ImmutableKey:          DeepCopyExpr(fold.ImmutableKey),
+			ImmutableKeyAssertion: DeepCopyExpr(fold.ImmutableKeyAssertion),
 		}
 	}
 

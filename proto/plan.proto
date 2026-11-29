@@ -2076,4 +2076,7 @@ message UpdateUniqueCheck {
 message OdkuFold {
   repeated Expr check_assertions = 1;
   Expr unchanged = 2;
+  repeated int32 implicit_update_slots = 3;
+  Expr immutable_key = 4;
+  Expr immutable_key_assertion = 5;
 }

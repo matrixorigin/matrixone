@@ -194,14 +194,18 @@ func TestDedupFoldChecksOnlyEffectiveRows(t *testing.T) {
 		fresh     bool
 		wantError bool
 	}{
-		{"fresh no-op preserves prior values", []int32{1}, true, false},
+		{"fresh no-op restores implicit values", []int32{1}, true, false},
 		{"matched intermediate failure", []int32{2, 3}, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			arg := &DedupJoin{
 				UpdateColIdxList:  []int32{0, 1},
 				UpdateColExprList: []*plan.Expr{sqlplan.GetColExpr(typ, 1, 0), sqlplan.GetColExpr(typ, 1, 1)},
-				OdkuFold:          &plan.OdkuFold{CheckAssertions: []*plan.Expr{check}, Unchanged: unchanged},
+				OdkuFold: &plan.OdkuFold{
+					CheckAssertions:     []*plan.Expr{check},
+					Unchanged:           unchanged,
+					ImplicitUpdateSlots: []int32{1},
+				},
 			}
 			account := installTestAllocation(t, arg)
 			src := batch.NewWithSize(2)

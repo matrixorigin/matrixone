@@ -236,6 +236,44 @@ select id, x from check_fold order by id;
 id    x
 1    3
 2    NULL
+create table check_fold_signed_zero(
+id int primary key, x double, s int, constraint ck_s check(s < 2)
+);
+insert into check_fold_signed_zero values (1, 0, 0);
+insert into check_fold_signed_zero values (1, 0, 1), (1, 0, 2)
+on duplicate key update x = if(values(s) = 1, cast('-0' as double), x),
+s = if(values(s) = 1, s, if(serial_full(x) = serial_full(cast('-0' as double)), 1, 2));
+select count(*) as retained_negative_zero from check_fold_signed_zero
+where s = 1 and serial_full(x) = serial_full(cast('-0' as double));
+retained_negative_zero
+1
+create table check_fold_generated_key(
+id int primary key, x int, v int check(v >= 0),
+g int generated always as(x * 2) stored, unique key ug(g)
+);
+insert into check_fold_generated_key(id, x, v) values (1, 1, 0);
+insert into check_fold_generated_key(id, x, v) values (1, 1, 0), (3, 2, 0), (1, 1, 0)
+on duplicate key update x = if(x = 1, 2, 1), v = if(values(id) = 3, -1, v + 1);
+unsupported DML: change generated primary or unique key on duplicate
+select id, x, v, g from check_fold_generated_key force index(ug) order by id;
+id    x    v    g
+1    1    0    2
+create table fold_generated_key_only(
+id int primary key, x int, v int,
+g int generated always as(x * 2) stored, unique key ug(g)
+);
+insert into fold_generated_key_only(id, x, v) values (1, 1, 0);
+insert into fold_generated_key_only(id, x, v) values (1, 1, 0), (3, 2, 0), (1, 1, 0)
+on duplicate key update x = if(x = 1, 2, 1), v = v + 1;
+unsupported DML: change generated primary or unique key on duplicate
+select id, x, v, g from fold_generated_key_only force index(ug) where g in (2, 4) order by id;
+id    x    v    g
+1    1    0    2
+insert into fold_generated_key_only(id, x, v) values (1, 1, 0), (1, 1, 0)
+on duplicate key update x = x, v = v + 1;
+select id, x, v, g from fold_generated_key_only force index(ug) where g in (2, 4) order by id;
+id    x    v    g
+1    1    2    2
 create table check_fold_time(
 id int primary key,
 x int,
