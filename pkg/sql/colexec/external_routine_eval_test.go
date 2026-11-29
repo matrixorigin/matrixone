@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -43,14 +44,14 @@ type externalRoutineTestExecutor struct {
 	err      error
 }
 
-func (e *externalRoutineTestExecutor) Eval(_ *process.Process, _ []*batch.Batch, _ []bool) (*vector.Vector, error) {
+func (e *externalRoutineTestExecutor) Eval(_ *process.Process, _ []*batch.Batch, _ *bitmap.Bitmap) (*vector.Vector, error) {
 	if e.evalSeen != nil {
 		*e.evalSeen++
 	}
 	return e.vector, e.err
 }
 
-func (e *externalRoutineTestExecutor) EvalWithoutResultReusing(proc *process.Process, batches []*batch.Batch, selectList []bool) (*vector.Vector, error) {
+func (e *externalRoutineTestExecutor) EvalWithoutResultReusing(proc *process.Process, batches []*batch.Batch, selectList *bitmap.Bitmap) (*vector.Vector, error) {
 	return e.Eval(proc, batches, selectList)
 }
 
@@ -128,9 +129,9 @@ func TestExternalRoutineEvalReusesGroupWithNewEpoch(t *testing.T) {
 	require.NoError(t, err)
 	defer evaluator.Free()
 
-	_, err = evaluator.Eval(proc, []*batch.Batch{inputBatch}, []bool{true})
+	_, err = evaluator.Eval(proc, []*batch.Batch{inputBatch}, boolSelection([]bool{true}))
 	require.NoError(t, err)
-	_, err = evaluator.Eval(proc, []*batch.Batch{inputBatch}, []bool{true})
+	_, err = evaluator.Eval(proc, []*batch.Batch{inputBatch}, boolSelection([]bool{true}))
 	require.NoError(t, err)
 	require.Len(t, runtime.invocations, 2)
 	require.Equal(t, runtime.invocations[0].Tuple.GroupID, runtime.invocations[1].Tuple.GroupID)
@@ -139,7 +140,7 @@ func TestExternalRoutineEvalReusesGroupWithNewEpoch(t *testing.T) {
 	require.NotEqual(t, runtime.invocations[0].Tuple.InvocationID, runtime.invocations[1].Tuple.InvocationID)
 
 	evaluator.ResetForNextQuery()
-	_, err = evaluator.Eval(proc, []*batch.Batch{inputBatch}, []bool{true})
+	_, err = evaluator.Eval(proc, []*batch.Batch{inputBatch}, boolSelection([]bool{true}))
 	require.NoError(t, err)
 	require.Len(t, runtime.invocations, 3)
 	require.NotEqual(t, runtime.invocations[1].Tuple.GroupID, runtime.invocations[2].Tuple.GroupID)
@@ -177,7 +178,7 @@ func TestExternalRoutineEvalOwnsSelectionAndStrictNullGuard(t *testing.T) {
 	inputBatch := batch.NewWithSize(0)
 	inputBatch.SetRowCount(4)
 	// Selection-aware operators supply a physical batch and the survivor mask.
-	result, err := evaluator.Eval(proc, []*batch.Batch{inputBatch}, []bool{true, true, true, false})
+	result, err := evaluator.Eval(proc, []*batch.Batch{inputBatch}, boolSelection([]bool{true, true, true, false}))
 	require.NoError(t, err)
 	require.Equal(t, 2, runtime.invocation.Length, "only selected non-NULL rows reach the worker")
 	require.Equal(t, []int64{2, 0, 4, 0}, vector.MustFixedColNoTypeCheck[int64](result))
@@ -205,7 +206,7 @@ func TestExternalRoutineEvalRejectsSelectionWithWrongRowDomain(t *testing.T) {
 	require.NoError(t, err)
 	defer evaluator.Free()
 
-	_, err = evaluator.Eval(proc, []*batch.Batch{inputBatch}, []bool{true, false})
+	_, err = evaluator.Eval(proc, []*batch.Batch{inputBatch}, boolSelection([]bool{true, false}))
 	require.ErrorContains(t, err, "selection has 2 rows, expected 1")
 }
 
@@ -223,7 +224,7 @@ func TestExternalRoutineEvalRejectsSelectionForEmptyRowDomain(t *testing.T) {
 
 	emptyBatch := batch.NewWithSize(0)
 	emptyBatch.SetRowCount(0)
-	_, err = evaluator.Eval(proc, []*batch.Batch{emptyBatch}, []bool{true})
+	_, err = evaluator.Eval(proc, []*batch.Batch{emptyBatch}, boolSelection([]bool{true}))
 	require.ErrorContains(t, err, "selection has 1 rows, expected 0")
 }
 
@@ -262,7 +263,7 @@ func TestNewExpressionExecutorDispatchesTypedRoutineCall(t *testing.T) {
 	executor, err := NewExpressionExecutor(proc, expression)
 	require.NoError(t, err)
 	defer executor.Free()
-	result, err := executor.Eval(proc, []*batch.Batch{inputBatch}, []bool{true, false, true})
+	result, err := executor.Eval(proc, []*batch.Batch{inputBatch}, boolSelection([]bool{true, false, true}))
 	require.NoError(t, err)
 	require.Len(t, runtime.invocations, 1)
 	require.Equal(t, 2, runtime.invocation.Length)
@@ -386,7 +387,7 @@ func TestExternalRoutineEvalRejectsAccountBeforeEvaluatingParameters(t *testing.
 
 	inputBatch := batch.NewWithSize(0)
 	inputBatch.SetRowCount(1)
-	_, err = evaluator.Eval(proc, []*batch.Batch{inputBatch}, []bool{true})
+	_, err = evaluator.Eval(proc, []*batch.Batch{inputBatch}, boolSelection([]bool{true}))
 	require.ErrorContains(t, err, "FunctionRef account does not match")
 	require.Zero(t, seen)
 }
@@ -434,7 +435,7 @@ func TestMaskedNestedExternalRoutineIsCompactedBeforeOuterEval(t *testing.T) {
 	}
 	outer.SetParameter(0, external)
 
-	result, err := outer.Eval(proc, []*batch.Batch{inputBatch}, []bool{false, true, true})
+	result, err := outer.Eval(proc, []*batch.Batch{inputBatch}, boolSelection([]bool{false, true, true}))
 	require.NoError(t, err)
 	require.Equal(t, []int64{0, 3, 4}, vector.MustFixedColNoTypeCheck[int64](result))
 	require.True(t, result.IsNull(0))
@@ -630,7 +631,7 @@ func TestExternalRoutineEvalRejectsSuccessfulRuntimeWithoutResultRows(t *testing
 	require.NoError(t, err)
 	defer evaluator.Free()
 
-	_, err = evaluator.Eval(proc, []*batch.Batch{bat}, []bool{true})
+	_, err = evaluator.Eval(proc, []*batch.Batch{bat}, boolSelection([]bool{true}))
 	require.ErrorContains(t, err, "runtime produced 0 result rows, expected 1")
 }
 
@@ -670,7 +671,7 @@ func TestExternalRoutineEvalPropagatesParameterAndRuntimeFailures(t *testing.T) 
 			defer evaluator.Free()
 			bat := batch.NewWithSize(0)
 			bat.SetRowCount(1)
-			_, err = evaluator.Eval(proc, []*batch.Batch{bat}, []bool{true})
+			_, err = evaluator.Eval(proc, []*batch.Batch{bat}, boolSelection([]bool{true}))
 			require.ErrorContains(t, err, tc.want)
 		})
 	}
@@ -696,7 +697,7 @@ func TestExternalRoutineTransfersResultOwnership(t *testing.T) {
 			evaluator, err := newExternalRoutineEval(proc, testExternalRoutineCall(t, mode, udf.NullCallHandler), []ExpressionExecutor{&externalRoutineTestExecutor{vector: input}}, nil)
 			require.NoError(t, err)
 			defer evaluator.Free()
-			owned, err := evaluator.EvalWithoutResultReusing(proc, []*batch.Batch{bat}, []bool{true, false})
+			owned, err := evaluator.EvalWithoutResultReusing(proc, []*batch.Batch{bat}, boolSelection([]bool{true, false}))
 			require.NoError(t, err)
 			// Only free when ownership actually moved, so the pre-fix counterexample
 			// reports the alias without double freeing the evaluator's vector.
@@ -827,7 +828,7 @@ func TestExternalRoutineSkipsArgumentsForEmptySelection(t *testing.T) {
 			defer evaluator.Free()
 			bat := batch.NewWithSize(0)
 			bat.SetRowCount(1)
-			result, err := evaluator.Eval(proc, []*batch.Batch{bat}, []bool{false})
+			result, err := evaluator.Eval(proc, []*batch.Batch{bat}, boolSelection([]bool{false}))
 			require.NoError(t, err)
 			require.True(t, result.IsNull(0))
 			require.Zero(t, seen, "an unselected call must not evaluate any arguments")

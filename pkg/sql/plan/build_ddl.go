@@ -3032,7 +3032,7 @@ func buildCreateTable(
 			cloneStmt,
 			recoveredLegacyChecks,
 			sub,
-			false, *parserSQLModeFromContext(ctx), nil,
+			false, *parserSQLModeFromContext(ctx), nil, nil, nil,
 		)
 		if err != nil {
 			return nil, err

@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/udf/udferr"
 	"github.com/matrixorigin/matrixone/pkg/util/errutil"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -176,11 +177,11 @@ func validateRoutineCall(call *planpb.RoutineCall) error {
 	return nil
 }
 
-func (e *ExternalRoutineEval) Eval(proc *process.Process, batches []*batch.Batch, selectList []bool) (*vector.Vector, error) {
+func (e *ExternalRoutineEval) Eval(proc *process.Process, batches []*batch.Batch, selectList *bitmap.Bitmap) (*vector.Vector, error) {
 	return e.eval(proc, batches, selectList, false)
 }
 
-func (e *ExternalRoutineEval) eval(proc *process.Process, batches []*batch.Batch, selectList []bool, transfer bool) (output *vector.Vector, evalErr error) {
+func (e *ExternalRoutineEval) eval(proc *process.Process, batches []*batch.Batch, selectList *bitmap.Bitmap, transfer bool) (output *vector.Vector, evalErr error) {
 	if e == nil || proc == nil || proc.Base == nil {
 		return nil, udferr.Newf("python udf: evaluator has no process")
 	}
@@ -216,8 +217,8 @@ func (e *ExternalRoutineEval) eval(proc *process.Process, batches []*batch.Batch
 	// Keep the row-domain contract strict even for an empty batch. Returning
 	// early before this check would let a stale selection mask cross the
 	// physical boundary and hide a relation-position bug in the caller.
-	if selectList != nil && len(selectList) != rowCount {
-		return nil, udferr.Newf("external routine selection has %d rows, expected %d", len(selectList), rowCount)
+	if selectList != nil && selectList.Len() != int64(rowCount) {
+		return nil, udferr.Newf("external routine selection has %d rows, expected %d", selectList.Len(), rowCount)
 	}
 	if rowCount == 0 {
 		if err := e.result.PreExtendAndReset(0); err != nil {
@@ -242,7 +243,7 @@ func (e *ExternalRoutineEval) eval(proc *process.Process, batches []*batch.Batch
 	}
 	e.selectedRows = e.selectedRows[:0]
 	for row := 0; row < rowCount; row++ {
-		selected := selectList == nil || selectList[row]
+		selected := selectList == nil || selectList.Contains(uint64(row))
 		if selected && python.NullPolicy == udf.NullReturnNull && routineHasNullAt(e.parameterResults, row) {
 			selected = false
 		}
@@ -506,7 +507,7 @@ func (e *ExternalRoutineEval) scatter(selected *vector.Vector, rowCount int) (*v
 	return result, nil
 }
 
-func (e *ExternalRoutineEval) EvalWithoutResultReusing(proc *process.Process, batches []*batch.Batch, selectList []bool) (*vector.Vector, error) {
+func (e *ExternalRoutineEval) EvalWithoutResultReusing(proc *process.Process, batches []*batch.Batch, selectList *bitmap.Bitmap) (*vector.Vector, error) {
 	return e.eval(proc, batches, selectList, true)
 }
 
