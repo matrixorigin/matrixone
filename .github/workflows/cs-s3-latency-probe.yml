@@ -1,0 +1,152 @@
+name: CS S3 latency probe
+on:
+  push:
+    branches: ['codex/cs-s3-timing-xulrbo']
+
+permissions: {}
+
+jobs:
+  measure:
+    if: >-
+      github.repository == 'matrixorigin/matrixone' &&
+      github.ref == 'refs/heads/codex/cs-s3-timing-xulrbo' &&
+      github.actor == 'XuPeng-SH'
+    name: S3 timing (${{ matrix.site }})
+    environment: ci
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - site: mty
+            runner: cs-mty-nc-n0-pr-v1
+          - site: jed
+            runner: cs-jed-nc-n1-pr-v1
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Time the site-local CI fixture operations
+        env:
+          PROBE_SITE: ${{ matrix.site }}
+          TEST_S3FS_CS: ${{ matrix.site == 'mty' && secrets.CS_S3_MTY_CONFIG || matrix.site == 'jed' && secrets.CS_S3_JED_CONFIG || '' }}
+        run: |
+          python3 - <<'PY'
+          import csv
+          import ipaddress
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import statistics
+          import subprocess
+          import sys
+          import tempfile
+          from urllib.parse import quote, urlencode, urlsplit
+          import xml.etree.ElementTree as ET
+
+          def main():
+              site = os.environ["PROBE_SITE"]
+              if site not in ("mty", "jed") or not os.environ["RUNNER_NAME"].startswith(f"cs-{site}-"):
+                  raise ValueError("runner site")
+              run, attempt = os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"]
+              if not (run.isdecimal() and attempt.isdecimal()):
+                  raise ValueError("run prefix")
+              cfg = dict(part.split("=", 1) for part in next(csv.reader([os.environ.pop("TEST_S3FS_CS")])))
+              endpoint = cfg["endpoint"].strip()
+              if "://" not in endpoint:
+                  endpoint = "https://" + endpoint
+              target = urlsplit(endpoint)
+              if not (target.scheme in ("http", "https") and target.hostname
+                      and not target.username and not target.password
+                      and target.path in ("", "/") and not target.query and not target.fragment
+                      and cfg.get("is-minio", "").lower() == "true"):
+                  raise ValueError("fixture endpoint")
+              host = target.hostname.lower()
+              hostname_site = re.search(r"(?:^|[.\-])(mty|jed|mnl2|ruh|pom)(?:$|[.\-])", host)
+              dns_site = hostname_site.group(1) if hostname_site else "unlabelled"
+              cluster_service = host.endswith(".svc") or ".svc." in host
+              print(f"site={site} scheme={target.scheme} endpoint_site_hint={dns_site} cluster_service={cluster_service}", flush=True)
+              bucket = cfg["bucket"]
+              user = cfg["key-id"] + ":" + cfg["key-secret"]
+              if not (bucket and cfg["key-id"] and cfg["key-secret"]):
+                  raise ValueError("fixture credentials")
+              bucket_url = f"{target.scheme}://{target.netloc}/{quote(bucket, safe='')}"
+              auth = "user = " + json.dumps(user) + "\n"
+              if cfg.get("security-token"):
+                  auth += "header = " + json.dumps("x-amz-security-token: " + cfg["security-token"]) + "\n"
+              region = cfg.get("region") or "us-east-1"
+              scope = f"aws:amz:{region}:s3"
+              prefix = f"ci-ut/{run}-{attempt}/group-0/s3-timing-{site}/"
+              rows = {}
+              payload = b"temporary MatrixOne CI probe\n"
+              with tempfile.TemporaryDirectory() as tmp:
+                  output = Path(tmp) / "reply"
+                  sample = Path(tmp) / "object"
+                  sample.write_bytes(payload)
+
+                  def call(i, op, url, expect):
+                      cmd = ["curl", "--disable", "--config", "-", "--silent", "--show-error",
+                             "--connect-timeout", "4", "--max-time", "7", "--max-filesize", "1048576",
+                             "--aws-sigv4", scope, "--output", str(output),
+                             "--write-out", "%{http_code}\t%{remote_ip}\t%{time_namelookup}\t%{time_connect}\t"
+                             "%{time_appconnect}\t%{time_pretransfer}\t%{time_starttransfer}\t%{time_total}\t%{http_connect}"]
+                      method = {"head-miss": ["--head"], "head": ["--head"],
+                                "put": ["--request", "PUT", "--data-binary", "@" + str(sample)],
+                                "delete": ["--request", "DELETE"]}.get(op, [])
+                      proc = subprocess.run(cmd + method + ["--url", url], input=auth, text=True,
+                                            capture_output=True, timeout=10)
+                      fields = proc.stdout.strip("\n").split("\t")
+                      if len(fields) != 9:
+                          print(f"site={site} round={i} op={op} curl_exit={proc.returncode} no_timing=true", flush=True)
+                          return False
+                      status, peer, dns, conn, app, ready, first, total, tunnel = fields
+                      dns, conn, app, ready, first, total = (float(x) for x in (dns, conn, app, ready, first, total))
+                      peer_class = "unknown"
+                      if peer:
+                          peer_class = "private" if ipaddress.ip_address(peer).is_private else "public"
+                      millis = tuple(1000 * max(0, x) for x in (dns, conn-dns, app-conn, first-ready, total))
+                      print(f"site={site} round={i} op={op} http={status} curl_exit={proc.returncode} "
+                            f"peer={peer_class} proxy_tunnel={tunnel} dns_ms={millis[0]:.1f} tcp_ms={millis[1]:.1f} "
+                            f"tls_ms={millis[2]:.1f} ttfb_after_connect_ms={millis[3]:.1f} total_ms={millis[4]:.1f}", flush=True)
+                      ok = proc.returncode == 0 and status in expect
+                      if ok:
+                          rows.setdefault(op, []).append(millis)
+                      return ok
+
+                  for i in range(1, 6):
+                      key = f"{prefix}object-{i}"
+                      url = bucket_url + "/" + quote(key, safe="/")
+                      list_url = bucket_url + "/?" + urlencode({"prefix": key, "max-keys": "1"})
+                      if not call(i, "head-miss", url, ("404",)):
+                          raise ValueError("head-miss")
+                      deleted = False
+                      try:
+                          if not call(i, "put", url, ("200",)):
+                              raise ValueError("put")
+                          if not call(i, "head", url, ("200",)):
+                              raise ValueError("head")
+                          if not call(i, "get", url, ("200",)) or output.read_bytes() != payload:
+                              raise ValueError("get content")
+                          if not call(i, "list", list_url, ("200",)):
+                              raise ValueError("list")
+                          if not any(e.tag.rsplit("}", 1)[-1] == "Key" and e.text == key
+                                     for e in ET.parse(output).getroot().iter()):
+                              raise ValueError("list content")
+                      finally:
+                          deleted = call(i, "delete", url, ("200", "204"))
+                          if not deleted:
+                              deleted = call(i, "delete", url, ("200", "204"))
+                      if not deleted:
+                          raise ValueError("cleanup")
+              labels = ("dns", "tcp", "tls", "ttfb_after_connect", "total")
+              for op, samples in rows.items():
+                  data = [f"{label}_p50_ms={statistics.median(vals):.1f} {label}_max_ms={max(vals):.1f}"
+                          for label, vals in zip(labels, zip(*samples))]
+                  print(f"summary site={site} op={op} n={len(samples)} " + " ".join(data), flush=True)
+
+          if __name__ == "__main__":
+              try:
+                  main()
+              except (KeyError, OSError, ValueError, ET.ParseError, csv.Error, StopIteration, subprocess.TimeoutExpired):
+                  print("The probe stopped after a configuration, HTTP, content, or cleanup error.", file=sys.stderr)
+                  sys.exit(1)
+          PY
