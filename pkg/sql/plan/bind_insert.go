@@ -32,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	lockpb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
@@ -986,8 +987,10 @@ func (builder *QueryBuilder) buildIrregularIndexInsertMaintenance(
 				// cloned by the ALTER, not rebuilt by this copy insert
 				continue
 			}
-			if alterCopyOpt.NewPluginIndexes[indexdef.IndexName] {
-				// rebuilt after the replacement table contains all source rows
+			if alterCopyOpt.NewPluginIndexes[indexdef.IndexName] ||
+				features.IsPartitioned(tableDef.FeatureFlag) && catalog.IsMasterIndexAlgo(indexdef.IndexAlgo) {
+				// Rebuild after COPY. Partitioned MASTER backfill writes directly
+				// to each replica partition's hidden index table.
 				continue
 			}
 		}

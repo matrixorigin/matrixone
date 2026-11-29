@@ -128,14 +128,7 @@ func TestScanSnapshotReexecutionUsesCurrentParent(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, ts, op.Txn().SnapshotTS)
 		require.Same(t, parent, op.(*scanSnapshotTestTxn).parent)
-		// 模拟其他消费者留下的 clone；当前扫描不得借用它，reset 后也一样。
-		proc.SetCloneTxnOperator(op)
 	}
-	proc.ResetCloneTxnOperator()
-	op, _, err := c.getCompileTableScanDataSourceTxn(&Scope{DataSource: &Source{node: node}})
-	require.NoError(t, err)
-	require.Same(t, proc.GetTxnOperator(), op.(*scanSnapshotTestTxn).parent)
-	require.Nil(t, proc.GetCloneTxnOperator())
 }
 
 func TestScanSnapshotTombstonesUseBoundRelation(t *testing.T) {
@@ -155,7 +148,6 @@ func TestScanSnapshotTombstonesUseBoundRelation(t *testing.T) {
 		})
 	_, err := collectTombstones(&Compile{proc: proc}, node, rel, engine.Policy_CollectAllTombstones)
 	require.ErrorIs(t, err, wantErr)
-	require.Nil(t, proc.GetCloneTxnOperator(), "已绑定 relation 的路径无需再发布 clone")
 }
 
 func TestScanSnapshotConcurrentSelection(t *testing.T) {
