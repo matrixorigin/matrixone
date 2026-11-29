@@ -1509,14 +1509,20 @@ func initExecuteStmtParamWithResolverInSession(
 	rebuildEveryExecute := !planReuse(false, executionPlan, preparedLogicalPlan).reusable ||
 		prepareStmt.directIndexReadAdmitted && executionSes.IsBackgroundSession()
 	schemaChanged, schemasValidated, err := validateCapturedPrepareSchemas(
-		owner.GetAccountId(), preparePlan.GetSchemas(), resolve, catalogCache,
+		owner.GetAccountId(), preparePlan.GetSchemas(), resolve, planningContext, catalogCache,
 		prepareStmt.Ts, validateSubscriptions, rebuildEveryExecute)
 	if err != nil {
 		return nil, nil, nil, "", false, err
 	}
 	change = change || schemaChanged
 	if schemasValidated && !change && validateSubscriptions {
-		prepareStmt.preparedMetadataCheckTS = preparedMetadataTS
+		// The validations above resolved metadata through the EXECUTING
+		// transaction, whose snapshot can sit below the shared catalog-cache
+		// watermark (a repeatable-read transaction opened before a metadata
+		// change). Cap the checked watermark at that transaction's own
+		// snapshot so a later execution revalidates the newer metadata.
+		prepareStmt.preparedMetadataCheckTS = metadataCheckedThrough(
+			preparedMetadataTS, currentTxnSnapshotTSForProcess(cwft.proc))
 	}
 
 	// These DDL plans cache catalog state that is not represented by a table
@@ -1675,9 +1681,13 @@ func initExecuteStmtParamWithResolverInSession(
 		prepareStmt.Ts = prepareTs
 		prepareStmt.tempTableVersion = currentTempTableVersion
 		prepareStmt.ddlVersion = currentDDLVersion
-		// The rebuilt plan has incorporated the metadata visible through this
-		// high-watermark. A later logtail event will advance it again.
-		prepareStmt.preparedMetadataCheckTS = preparedMetadataTS
+		// The rebuilt plan resolved metadata through the EXECUTING transaction,
+		// whose snapshot can sit below the shared catalog-cache watermark (a
+		// repeatable-read transaction opened before a metadata change). Cap the
+		// checked watermark at that transaction's own snapshot so a later
+		// execution revalidates the newer metadata.
+		prepareStmt.preparedMetadataCheckTS = metadataCheckedThrough(
+			preparedMetadataTS, prepareTs)
 		prepareStmt.protocolVersion = protocolVersion
 		prepareStmt.needsRebuild = false
 	}
@@ -2202,6 +2212,23 @@ func preparedSubscriptionsNeedValidation(
 	return metadataTS.Greater(checkedTS) && metadataTS.Greater(prepareTS)
 }
 
+// metadataCheckedThrough returns the metadata watermark that the EXECUTING
+// transaction could actually observe. A transaction pinned below the shared
+// catalog-cache watermark — a repeatable-read transaction opened before a
+// metadata change (issues #33353/#33367) — cannot have validated that change,
+// so the checked watermark captured on its behalf must not advance past the
+// transaction's own snapshot. The next execution in a later transaction then
+// revalidates against the newer metadata instead of skipping it.
+func metadataCheckedThrough(
+	metadataTS timestamp.Timestamp,
+	executionSnapshotTS timestamp.Timestamp,
+) timestamp.Timestamp {
+	if executionSnapshotTS.Less(metadataTS) {
+		return executionSnapshotTS
+	}
+	return metadataTS
+}
+
 func preparedNamedSnapshotsNeedValidation(
 	schemas []*plan.ObjectRef,
 	metadataTS timestamp.Timestamp,
@@ -2229,6 +2256,7 @@ func validateCapturedPrepareSchemas(
 	currentAccountID uint32,
 	schemas []*plan.ObjectRef,
 	resolve preparedSchemaResolver,
+	planningContext plan2.CompilerContext,
 	catalogCache *cache.CatalogCache,
 	prepareTS timestamp.Timestamp,
 	validateSubscriptions bool,
@@ -2247,6 +2275,24 @@ func validateCapturedPrepareSchemas(
 			if subscriptionChanged {
 				return true, true, nil
 			}
+		}
+		if plan2.IsDatabaseDefaultDependency(obj) {
+			// The SHOW CREATE render's table-level charset spelling read
+			// this database's defaults row. Couple reuse to that exact
+			// catalog input (review 6099442104): a committed ALTER DATABASE
+			// that flips the omission class in either direction must
+			// rebuild the plan; an unchanged row keeps the cached plan.
+			if planningContext == nil {
+				continue
+			}
+			current, defaultsErr := plan2.GetDatabaseDefaults(planningContext, obj.SchemaName, nil)
+			if defaultsErr != nil {
+				return false, true, defaultsErr
+			}
+			if (obj.Server == 1) != plan2.DatabaseDefaultOmitSafeCollation(current) {
+				return true, true, nil
+			}
+			continue
 		}
 		// A historical dependency is immutable at its captured snapshot. Newer
 		// versions of the current object must not invalidate that plan.
