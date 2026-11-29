@@ -1,0 +1,129 @@
+name: Verify MatrixOne CS capacity credentials (read-only)
+on:
+  push:
+    branches: [weilu-runner-test]
+    paths: [.github/workflows/coverage-capacity-config-check.yaml]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: >-
+      github.repository == 'matrixorigin/matrixone' && github.actor == 'Ariznawlll' &&
+      github.event_name == 'push' && github.ref == 'refs/heads/weilu-runner-test' &&
+      github.run_attempt == 1 && github.event.before == '1354a45001fc079efd72672b93ff4a1dae566d23'
+    runs-on: ubuntu-latest
+    environment: ci
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        site: [JED, MTY, MNL2, RUH]
+    steps:
+      - name: Load the exact CI 506 reader only
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: matrixorigin/CI
+          ref: 06c7f6267ea6e5cef0a87da0096ebebe600d2091
+          path: candidate
+          sparse-checkout: scripts/coverage_cs_capacity.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Check self permissions before attempting capacity inventory
+        timeout-minutes: 4
+        env:
+          PROBE_SITE: ${{ matrix.site }}
+          PROBE_CONFIG: ${{ secrets[format('CS_COVERAGE_CAPACITY_KUBECONFIG_{0}', matrix.site)] }}
+        run: |
+          python3 -I - <<'PY'
+          import concurrent.futures
+          import importlib.util
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.request
+
+          spec = importlib.util.spec_from_file_location('capacity', 'candidate/scripts/coverage_cs_capacity.py')
+          cap = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(cap)
+          site = os.environ['PROBE_SITE'].lower()
+          if site not in cap.SITES:
+              raise SystemExit('Unknown site')
+
+          def report(state, **fields):
+              print('CAPACITY_CONFIG_CHECK ' + json.dumps({'site': site, 'state': state, **fields}), flush=True)
+
+          raw = os.environ.get('PROBE_CONFIG')
+          if not raw:
+              report('missing')
+              raise SystemExit(1)
+          try:
+              origin, tls, bearer = cap.kubeconfig_connection(raw)
+          except Exception as error:
+              reason = type(error).__name__
+              safe_messages = {'failed to parse capacity kubeconfig', 'unsupported kubeconfig transport settings',
+                               'unsupported kubeconfig authentication settings', 'invalid capacity kubeconfig'}
+              if isinstance(error, ValueError) and str(error) in safe_messages:
+                  reason = str(error)
+              report('config_rejected', reason=reason)
+              raise SystemExit(1)
+
+          checks = {
+              'list_nodes': {'verb': 'list', 'resource': 'nodes', 'group': ''},
+              'get_secrets': {'namespace': 'cicd', 'verb': 'get', 'resource': 'secrets', 'group': ''},
+              'list_secrets': {'namespace': 'cicd', 'verb': 'list', 'resource': 'secrets', 'group': ''},
+              'create_pods': {'namespace': 'cicd', 'verb': 'create', 'resource': 'pods', 'group': ''},
+              'create_rolebindings': {'namespace': 'cicd', 'verb': 'create', 'resource': 'rolebindings',
+                                      'group': 'rbac.authorization.k8s.io'},
+              'create_clusterrolebindings': {'verb': 'create', 'resource': 'clusterrolebindings',
+                                             'group': 'rbac.authorization.k8s.io'},
+          }
+
+          def review(item):
+              name, attributes = item
+              headers = {'Accept': 'application/json', 'Content-Type': 'application/json'}
+              if bearer is not None:
+                  headers['Authorization'] = 'Bearer ' + bearer
+              body = json.dumps({'apiVersion': 'authorization.k8s.io/v1', 'kind': 'SelfSubjectAccessReview',
+                                 'spec': {'resourceAttributes': attributes}}).encode()
+              request = urllib.request.Request(origin + '/apis/authorization.k8s.io/v1/selfsubjectaccessreviews',
+                                               headers=headers, method='POST', data=body)
+              opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                      urllib.request.HTTPSHandler(context=tls), cap.NoRedirect())
+              try:
+                  with opener.open(request, timeout=12) as response:
+                      status = json.loads(response.read(65536))['status']
+                      if not status.get('evaluationError') and type(status.get('allowed')) is bool:
+                          return name, status['allowed']
+              except urllib.error.HTTPError as error:
+                  return name, f'http_{error.code}'
+              except urllib.error.URLError as error:
+                  return name, type(error.reason).__name__
+              except Exception as error:
+                  return name, type(error).__name__
+              return name, 'unverified'
+
+          with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+              permissions = dict(pool.map(review, checks.items()))
+          broad = [name for name, allowed in permissions.items() if name != 'list_nodes' and allowed is True]
+          if broad:
+              report('overprivileged', nodes_list_allowed=permissions['list_nodes'], excess=broad)
+              raise SystemExit(1)
+          if permissions['list_nodes'] is not True or any(type(value) is not bool for value in permissions.values()):
+              report('permission_check_incomplete', checks=permissions)
+              raise SystemExit(1)
+
+          started = time.monotonic()
+          rows = cap.site_offer(site, {'kubeconfig': raw}, cap.kube_reader)
+          seconds = round(time.monotonic() - started, 2)
+          if rows is None:
+              report('inventory_unavailable', seconds=seconds)
+              raise SystemExit(1)
+          if not rows:
+              report('no_verified_pools_for_site', seconds=seconds)
+              raise SystemExit(1)
+          report('capacity_read_ok', seconds=seconds, pools=len(rows),
+                 available_groups=sum(max(0, row['slots'] - row['pending']) for row in rows))
+          PY
