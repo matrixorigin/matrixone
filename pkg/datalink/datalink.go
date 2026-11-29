@@ -207,7 +207,7 @@ func (d Datalink) GetPlainText(proc *process.Process) ([]byte, error) {
 		return d.GetBytes(proc)
 	}
 	ctx := proc.Ctx
-	if _, timed := ctx.Deadline(); !timed {
+	if process.StatementTimeoutFromContext(ctx) == process.StatementTimeoutNone {
 		data, err := d.GetBytes(proc)
 		if err != nil {
 			return nil, err

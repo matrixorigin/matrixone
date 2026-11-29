@@ -104,10 +104,12 @@ its reader and any temporary service when the operation finishes. Configured
 services remain owned by their registry. Object-store reads have separate
 capacity from providers that may stay blocked.
 
-Timed scalar WASM loads accept module images up to 64 MiB from HTTP or a
-Datalink. Timed PDF and DOCX extraction also accepts up to 64 MiB of input.
-Converters and native compilation have their own concurrency limits so they
-can finish cleanup after a client has received its timeout.
+With `max_execution_time` active, scalar WASM module images and PDF or DOCX
+inputs are limited to 64 MiB. Converters and native compilation have their own
+concurrency limits so they can finish cleanup after a client has received its
+timeout. Ordinary request deadlines keep the usual input and result limits.
+The coordinator passes the statement-timeout setting to remote pipeline workers
+along with the existing RPC deadline.
 
 ### Asynchronous Datalink source lifecycle
 

@@ -15,6 +15,7 @@
 package datalink
 
 import (
+	"archive/zip"
 	"context"
 	"io"
 	"net"
@@ -26,9 +27,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/datalink/pdf"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
@@ -64,7 +67,7 @@ func TestPlainTextReturnsWhilePDFExtractionIsBlocked(t *testing.T) {
 	proc.Base.SessionInfo.Account, proc.Base.SessionInfo.Role = "sys", "moadmin"
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	proc.Ctx = ctx
+	proc.Ctx = process.WithStatementTimeout(ctx, process.StatementTimeoutExecution)
 	dl, err := NewDatalink("file://"+file, proc)
 	require.NoError(t, err)
 	result := make(chan error, 1)
@@ -79,6 +82,42 @@ func TestPlainTextReturnsWhilePDFExtractionIsBlocked(t *testing.T) {
 	}
 	require.NoError(t, os.WriteFile(release, nil, 0600))
 	require.Eventually(t, func() bool { _, err := os.Stat(done); return err == nil }, 5*time.Second, 10*time.Millisecond)
+}
+
+func TestPlainTextInputLimitRequiresStatementTimeout(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "document.docx")
+	file, err := os.Create(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = file.Close() })
+	archive := zip.NewWriter(file)
+	text, err := archive.Create("word/document.xml")
+	require.NoError(t, err)
+	_, err = io.WriteString(text, "<document><body><p><r><t>hello</t></r></p></body></document>")
+	require.NoError(t, err)
+	asset, err := archive.CreateHeader(&zip.FileHeader{Name: "word/media/asset", Method: zip.Store})
+	require.NoError(t, err)
+	chunk := make([]byte, 1<<20)
+	for range int(types.MaxBlobLen) / len(chunk) {
+		_, err = asset.Write(chunk)
+		require.NoError(t, err)
+	}
+	require.NoError(t, archive.Close())
+	require.NoError(t, file.Close())
+
+	proc := testutil.NewProc(t)
+	proc.Base.SessionInfo.Account, proc.Base.SessionInfo.Role = "sys", "moadmin"
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	proc.Ctx = ctx
+	dl, err := NewDatalink("file://"+path, proc)
+	require.NoError(t, err)
+	result, err := dl.GetPlainText(proc)
+	require.NoError(t, err)
+	require.Equal(t, "hello", strings.TrimSpace(string(result)))
+
+	proc.Ctx = process.WithStatementTimeout(ctx, process.StatementTimeoutExecution)
+	_, err = dl.GetPlainText(proc)
+	require.ErrorContains(t, err, "datalink exceeds")
 }
 
 func TestHDFSDatalinkDeadlineUnblocksOpen(t *testing.T) {

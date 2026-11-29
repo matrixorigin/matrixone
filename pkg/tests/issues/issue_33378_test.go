@@ -293,7 +293,7 @@ func TestIssue33378MaxExecutionTimeWhileWaitingForTxnAdmission(t *testing.T) {
 	cn, err := cluster.GetCNService(0)
 	require.NoError(t, err)
 	txnClient := cn.RawService().(cnservice.Service).GetTxnClient()
-	db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+	db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/mo_catalog", cn.GetServiceConfig().CN.Frontend.Port))
 	require.NoError(t, err)
 	defer db.Close()
 	conn, err := db.Conn(ctx)
@@ -312,27 +312,33 @@ func TestIssue33378MaxExecutionTimeWhileWaitingForTxnAdmission(t *testing.T) {
 	queryCtx, cancelQuery := context.WithCancel(ctx)
 	defer cancelQuery()
 	done := make(chan error, 1)
-	go func() {
-		var result int
-		done <- conn.QueryRowContext(queryCtx, "select 1").Scan(&result)
-	}()
-	require.Eventually(t, func() bool {
-		return len(txnClient.GetState().WaitActiveTxns) > 0
-	}, time.Second, 10*time.Millisecond, "SELECT must enter transaction admission")
-	select {
-	case err := <-done:
-		var mysqlErr *mysql.MySQLError
-		require.ErrorAs(t, err, &mysqlErr)
-		require.Equal(t, uint16(moerr.ER_QUERY_TIMEOUT), mysqlErr.Number)
-		require.Equal(t, [5]byte{'H', 'Y', '0', '0', '0'}, mysqlErr.SQLState)
-	case <-time.After(4 * time.Second):
-		t.Fatal("statement deadline did not interrupt admission with the slot still occupied")
+	for _, query := range []string{
+		"select 1",
+		"with unused as (select dat_id from mo_catalog.mo_database for update) select 1",
+		"with unused as (with mo_database as (select dat_id from mo_catalog.mo_database for update) select 1) select dat_id from mo_database",
+	} {
+		go func() {
+			var result int
+			done <- conn.QueryRowContext(queryCtx, query).Scan(&result)
+		}()
+		require.Eventually(t, func() bool {
+			return len(txnClient.GetState().WaitActiveTxns) > 0
+		}, time.Second, 10*time.Millisecond, "SELECT must enter transaction admission")
+		select {
+		case err := <-done:
+			var mysqlErr *mysql.MySQLError
+			require.ErrorAs(t, err, &mysqlErr)
+			require.Equal(t, uint16(moerr.ER_QUERY_TIMEOUT), mysqlErr.Number)
+			require.Equal(t, [5]byte{'H', 'Y', '0', '0', '0'}, mysqlErr.SQLState)
+		case <-time.After(4 * time.Second):
+			t.Fatalf("deadline did not interrupt admission for %q", query)
+		}
+		require.Equal(t, 1, txnClient.GetState().Users)
 	}
-	require.Equal(t, 1, txnClient.GetState().Users)
-	// A parsed SAVE_FILE call keeps ordinary admission even when the only
-	// slot is still occupied beyond the SELECT limit.
+	// A referenced CTE with SAVE_FILE keeps ordinary admission even when
+	// the only slot is still occupied beyond the SELECT limit.
 	file := filepath.Join(t.TempDir(), "admission-result.txt")
-	effectQuery := fmt.Sprintf("select save_file(cast('file://%s' as datalink), 'x')", file)
+	effectQuery := fmt.Sprintf("with writer as (select save_file(cast('file://%s' as datalink), 'x')) select * from writer", file)
 	go func() {
 		var written int
 		done <- conn.QueryRowContext(queryCtx, effectQuery).Scan(&written)

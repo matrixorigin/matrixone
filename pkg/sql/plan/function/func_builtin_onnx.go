@@ -54,12 +54,14 @@ type boundedOnnxSession struct {
 }
 
 func (s *boundedOnnxSession) Close() error {
-	defer s.release()
+	if s.release != nil {
+		defer s.release()
+	}
 	return s.Session.Close()
 }
 
-// A query can already own sessions in other expressions. Waiting for a live
-// slot could wait on itself. Only builders queue, after reserving a live slot.
+// Sessions owned by deadline-bound queries reserve capacity for late native
+// teardown. A query might hold other sessions already, so only builders wait.
 func (p onnxSessionPool) build(ctx context.Context, model []byte, borrowed bool,
 	create func([]byte) (*onnx.Session, error)) (*boundedOnnxSession, error) {
 	if err := ctx.Err(); err != nil {
@@ -67,6 +69,13 @@ func (p onnxSessionPool) build(ctx context.Context, model []byte, borrowed bool,
 	}
 	if len(model) > onnx.MaxModelBytes {
 		return nil, moerr.NewInvalidInputNoCtxf("onnx: model is %d bytes, exceeds the %d MB limit", len(model), onnx.MaxModelBytes>>20)
+	}
+	if process.StatementTimeoutFromContext(ctx) == process.StatementTimeoutNone {
+		session, err := create(model)
+		if err != nil {
+			return nil, err
+		}
+		return &boundedOnnxSession{Session: session}, nil
 	}
 	if !p.live.TryAcquire(1) {
 		return nil, moerr.NewResourceExhaustedf(ctx, "ONNX session limit reached on this CN")
@@ -90,10 +99,6 @@ func (p onnxSessionPool) build(ctx context.Context, model []byte, borrowed bool,
 			return nil, err
 		}
 		return &boundedOnnxSession{Session: session, release: func() { p.live.Release(1) }}, nil
-	}
-	if _, timed := ctx.Deadline(); !timed {
-		defer releaseBuilder()
-		return construct(ctx)
 	}
 	if borrowed {
 		model = bytes.Clone(model)
@@ -143,7 +148,7 @@ func (op *opOnnxRun) Close() error {
 	if sess == nil {
 		return nil
 	}
-	if queryDone == nil {
+	if sess.release == nil || queryDone == nil {
 		return sess.Close()
 	}
 	done := make(chan error, 1)

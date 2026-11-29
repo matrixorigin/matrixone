@@ -37,8 +37,8 @@ type Select struct {
 	With           *With
 	Ep             *ExportParam
 	SelectLockInfo *SelectLockInfo
-	// HasLockingRead is set by the MySQL parser on the enclosing statement
-	// (including a prepared SELECT) when any query block has a locking clause.
+	// HasLockingRead is set on the enclosing statement when a query block
+	// with a locking clause may be reached, including in a prepared SELECT.
 	HasLockingRead bool
 	// HasExecutionEffectCall records an unqualified, explicitly side-effecting
 	// builtin call in this statement. Binding still decides what will run.

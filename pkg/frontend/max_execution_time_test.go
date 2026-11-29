@@ -142,13 +142,26 @@ func TestMaxExecutionTimeParsedEffectsSkipSpeculativeDeadline(t *testing.T) {
 		{"select * from esql_tvf('select 1') tf", true},
 		{"select 'save_file(...)'", true},
 		{"select sleep(1) from t", true},
+		{"with unused as (select id from t for update) select 1", true},
+		{"with unused as (select save_file('a', 'b')) select * from t", true},
+		{"with locked_rows as (select id from t for update) select * from locked_rows", false},
+		{"with locked_rows as (select id from t for update) select exists(select * from locked_rows)", false},
+		{"with locked_rows as (select id from t for update), chained as (select * from locked_rows) select * from chained", false},
+		{"with locked_rows as (select id from t for update) select * from db.locked_rows", true},
+		{"with unused as (with c as (select id from t for update) select 1) select * from c", true},
+		{"(with c as (select id from t for update) select 1) union all select id from c", true},
+		{"with c as (select id from t for update) select * from (with c as (select 1 as id) select id from c) q", true},
+		{"with c as (select id from t for update) select exists(with c as (select 1 as id) select id from c), exists(select id from c)", false},
+		{"select nextval('seq') where exists(with unused as (select id from t for update) select 1)", false},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
 			stmts, err := mysql.Parse(t.Context(), tc.sql+"; select 1", 0)
 			require.NoError(t, err)
 			require.Len(t, stmts, 2)
-			require.Equal(t, !tc.timed, stmts[0].(*tree.Select).HasExecutionEffectCall)
-			require.False(t, stmts[1].(*tree.Select).HasExecutionEffectCall)
+			for i, wantTimed := range []bool{tc.timed, true} {
+				writes, deferBinding := parsedSelectEffects(stmts[i].(*tree.Select))
+				require.Equal(t, wantTimed, !writes && !deferBinding)
+			}
 		})
 	}
 }

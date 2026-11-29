@@ -1321,7 +1321,7 @@ func buildPlanForCompileRetry(
 	if err != nil {
 		return nil, err
 	}
-	if ctx.Value(timedSelectContextKey{}) != nil && !compile.IsReadOnlySelectPlan(retryPlan) {
+	if process.StatementTimeoutFromContext(ctx) == process.StatementTimeoutExecution && !compile.IsReadOnlySelectPlan(retryPlan) {
 		return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
 	}
 	// Forced SET-expression plans were already normalized from the parser's

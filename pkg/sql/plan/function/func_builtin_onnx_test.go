@@ -44,7 +44,8 @@ func TestOnnxSetupCancellationOwnsInputAndSlot(t *testing.T) {
 	result := make(chan error, 1)
 	observed := make(chan string, 1)
 	go func() {
-		_, err := pool.build(ctx, model, true, func(data []byte) (*onnx.Session, error) {
+		timed := process.WithStatementTimeout(ctx, process.StatementTimeoutExecution)
+		_, err := pool.build(timed, model, true, func(data []byte) (*onnx.Session, error) {
 			close(started)
 			<-finish
 			observed <- string(data)
@@ -71,14 +72,22 @@ func TestOnnxSessionCapacityAndReuse(t *testing.T) {
 	skipNoOnnxRuntime(t)
 	pool := onnxSessionPool{live: semaphore.NewWeighted(1), builders: semaphore.NewWeighted(1)}
 	model := onnxTestModel(t, "sum_and_difference.onnx")
-	session, err := pool.build(t.Context(), model, false, onnx.NewSession)
+	request, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	timed := process.WithStatementTimeout(request, process.StatementTimeoutExecution)
+	session, err := pool.build(timed, model, false, onnx.NewSession)
 	require.NoError(t, err)
-	_, err = pool.build(t.Context(), model, false, onnx.NewSession)
+	_, err = pool.build(timed, model, false, onnx.NewSession)
 	require.ErrorContains(t, err, "resource exhausted: ONNX session limit")
+
+	// The ordinary request deadline does not consume a SQL-timeout slot.
+	ordinary, err := pool.build(request, model, false, onnx.NewSession)
+	require.NoError(t, err)
+	require.NoError(t, ordinary.Close())
 	require.NoError(t, session.Close())
-	_, err = pool.build(t.Context(), []byte("invalid"), false, onnx.NewSession)
+	_, err = pool.build(timed, []byte("invalid"), false, onnx.NewSession)
 	require.Error(t, err)
-	session, err = pool.build(t.Context(), model, false, onnx.NewSession)
+	session, err = pool.build(timed, model, false, onnx.NewSession)
 	require.NoError(t, err)
 	require.NoError(t, session.Close())
 }

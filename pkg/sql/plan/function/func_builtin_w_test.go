@@ -36,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 	"github.com/tetratelabs/wazero"
 	"golang.org/x/sync/semaphore"
@@ -124,7 +125,7 @@ func TestWasmDatalinkBlockedOpenDoesNotBlockHTTP(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
 		cancels = append(cancels, cancel)
-		proc.Ctx = ctx
+		proc.Ctx = process.WithStatementTimeout(ctx, process.StatementTimeoutExecution)
 		go func() { _, err := buildWasm(proc, "file://shared:/object"); results <- err }()
 	}
 	for range n {
@@ -154,7 +155,7 @@ func TestWasmDatalinkBlockedOpenDoesNotBlockHTTP(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	proc.Ctx = ctx
+	proc.Ctx = process.WithStatementTimeout(ctx, process.StatementTimeoutExecution)
 	plugin, err := buildWasm(proc, server.URL)
 	require.NoError(t, err)
 	require.NoError(t, plugin.Close())
@@ -182,7 +183,7 @@ func TestWasmTimedURLRejectsOversizedResponse(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	proc.Ctx = ctx
+	proc.Ctx = process.WithStatementTimeout(ctx, process.StatementTimeoutBinding)
 	_, err := buildWasm(proc, server.URL)
 	require.ErrorContains(t, err, "Wasm module exceeds")
 }

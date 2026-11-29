@@ -192,7 +192,8 @@ func TestNewCompile_CreatesCorrectStructure(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
+	ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), catalog.System_Account), time.Minute)
+	defer cancel()
 	// Use a mock engine to isolate structure construction.
 	mockEngine := mock_frontend.NewMockEngine(ctrl)
 	// Create a valid MessageCenter for SetMultiCN to work
@@ -242,6 +243,7 @@ func TestNewCompile_CreatesCorrectStructure(t *testing.T) {
 			unixTime:               time.Now().Unix(),
 			affectedRows:           42,
 			statementRuntimeIgnore: true,
+			maxExecutionTimeActive: true,
 			txnClient:              txnClient,
 			txnOperator:            txnOperator,
 			prepareParams: pipeline.PrepareParamInfo{
@@ -271,6 +273,11 @@ func TestNewCompile_CreatesCorrectStructure(t *testing.T) {
 	require.Equal(t, vector.PrepareParamFloat, compile.proc.GetPrepareParamKind(1))
 	require.Equal(t, int64(42), compile.proc.GetAffectedRows())
 	require.True(t, compile.proc.GetStmtProfile().GetStatementIgnore())
+	remoteContext := compile.proc.GetTopContext()
+	require.Equal(t, process.StatementTimeoutExecution, process.StatementTimeoutFromContext(remoteContext))
+	deadline, _ := ctx.Deadline()
+	remoteDeadline, _ := remoteContext.Deadline()
+	require.Equal(t, deadline, remoteDeadline)
 	require.NotNil(t, compile.fill, "fill callback should be set")
 	remoteParams := compile.proc.GetPrepareParams()
 	require.NotPanics(t, compile.Release)
@@ -353,6 +360,7 @@ func TestGenerateProcessHelper_WithSnapshot(t *testing.T) {
 		UnixTime:               time.Now().Unix(),
 		AffectedRows:           42,
 		StatementRuntimeIgnore: true,
+		MaxExecutionTimeActive: true,
 		Snapshot: txn.CNTxnSnapshot{
 			Txn: txn.TxnMeta{
 				ID: []byte("test-txn-id"),
@@ -379,6 +387,7 @@ func TestGenerateProcessHelper_WithSnapshot(t *testing.T) {
 	require.Equal(t, procInfo.PrepareParams.Area, helper.prepareParams.Area)
 	require.Equal(t, int64(42), helper.affectedRows)
 	require.True(t, helper.statementRuntimeIgnore)
+	require.True(t, helper.maxExecutionTimeActive)
 	require.NotNil(t, helper.txnOperator, "txnOperator should be created from snapshot")
 	// Verify that rebuilt txnOperator has nil workspace (key point for remote run)
 	require.Nil(t, helper.txnOperator.GetWorkspace(), "rebuilt txnOperator should have nil workspace initially")

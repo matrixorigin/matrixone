@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 const maxExecutionTime = "max_execution_time"
@@ -32,8 +33,6 @@ type selectExecutionLimit struct {
 	finish          func(error) error
 	deferUntilBound bool
 }
-
-type timedSelectContextKey struct{}
 
 func (limit *selectExecutionLimit) timesBeforeBinding() bool {
 	return limit != nil && !limit.deadline.IsZero() && !limit.deferUntilBound
@@ -110,7 +109,7 @@ func startMaxExecutionBinding(execCtx *ExecCtx) func(error) error {
 	if !limit.timesBeforeBinding() {
 		return nil
 	}
-	return limit.enter(execCtx, execCtx.reqCtx)
+	return limit.enter(execCtx, process.StatementTimeoutBinding)
 }
 
 func withMaxExecutionBinding[T any](execCtx *ExecCtx, bind func() (T, error)) (_ T, err error) {
@@ -127,14 +126,15 @@ func startMaxExecutionForPlan(execCtx *ExecCtx, bound *plan.Plan) error {
 	if limit == nil || limit.deadline.IsZero() || !compile.IsReadOnlySelectPlan(bound) {
 		return nil
 	}
-	limit.finish = limit.enter(execCtx, context.WithValue(execCtx.reqCtx, timedSelectContextKey{}, true))
+	limit.finish = limit.enter(execCtx, process.StatementTimeoutExecution)
 	return execCtx.reqCtx.Err()
 }
 
-func (limit *selectExecutionLimit) enter(execCtx *ExecCtx, parent context.Context) func(error) error {
+func (limit *selectExecutionLimit) enter(execCtx *ExecCtx, phase process.StatementTimeoutPhase) func(error) error {
 	previousReqCtx := execCtx.reqCtx
 	proc := execCtx.proc
 	previousTopCtx := proc.GetTopContext()
+	parent := process.WithStatementTimeout(previousReqCtx, phase)
 	timedCtx, cancel := context.WithDeadlineCause(parent, limit.deadline, limit.timeoutErr)
 	execCtx.reqCtx = timedCtx
 	proc.ReplaceTopCtx(timedCtx)
@@ -149,8 +149,8 @@ func (limit *selectExecutionLimit) enter(execCtx *ExecCtx, parent context.Contex
 	}
 }
 
-// Exports and PERFORM are visible writes. Locks and effectful calls may
-// belong to an unused CTE; only the bound plan establishes reachability.
+// Exports and PERFORM are visible writes. A parsed lock or effectful call
+// defers the deadline until the bound plan establishes what will execute.
 func parsedSelectEffects(stmt tree.SelectStatement) (writes, deferBinding bool) {
 	switch sel := stmt.(type) {
 	case *tree.Select:
