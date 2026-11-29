@@ -91,6 +91,254 @@ func TestYearNumericRangeWireContracts(t *testing.T) {
 			require.NoError(t, rows.Err())
 		})
 
+		t.Run("year fractional offsets keep value-distance semantics", func(t *testing.T) {
+			// Expected rows are the exact oracle (review 6102317432), not a
+			// comparison with another rounding path: the signed domain folded
+			// 0.75 to 1 and widened these frames.
+			n := func(v int64) sql.NullInt64 { return sql.NullInt64{Int64: v, Valid: true} }
+			yearWireRows := func(t *testing.T, query string, want [][]sql.NullInt64) {
+				t.Helper()
+				rows, err := db.QueryContext(ctx, query)
+				require.NoError(t, err, query)
+				defer rows.Close()
+				cols, err := rows.ColumnTypes()
+				require.NoError(t, err)
+				require.Len(t, cols, 3)
+				require.Equal(t, "INT", cols[0].DatabaseTypeName(), cols[0].Name())
+				require.Equal(t, "YEAR", cols[1].DatabaseTypeName(), cols[1].Name())
+				require.Equal(t, "DECIMAL", cols[2].DatabaseTypeName(), cols[2].Name())
+				for i, expected := range want {
+					require.True(t, rows.Next(), "row %d of %s", i, query)
+					got := make([]sql.NullInt64, len(cols))
+					dest := make([]any, len(cols))
+					for j := range dest {
+						dest[j] = &got[j]
+					}
+					require.NoError(t, rows.Scan(dest...))
+					require.Equal(t, expected, got)
+				}
+				require.False(t, rows.Next())
+				require.NoError(t, rows.Err())
+			}
+			yearWireRows(t,
+				"select id, k, sum(v) over(order by k range between 0.75 preceding and current row) s from y order by id",
+				[][]sql.NullInt64{
+					{n(1), n(2020), n(10)},
+					{n(2), n(2021), n(50)},
+					{n(3), n(2021), n(50)},
+					{n(4), n(2022), n(40)},
+					{n(5), n(2024), n(50)},
+					{n(6), {}, n(60)},
+				})
+			yearWireRows(t,
+				"select id, k, sum(v) over(order by k range between current row and 0.75 following) s from y order by id",
+				[][]sql.NullInt64{
+					{n(1), n(2020), n(10)},
+					{n(2), n(2021), n(50)},
+					{n(3), n(2021), n(50)},
+					{n(4), n(2022), n(40)},
+					{n(5), n(2024), n(50)},
+					{n(6), {}, n(60)},
+				})
+			// 1.75 must not round up to 2: that would add the 2020 row to
+			// id=4's frame and return 100 instead of 90.
+			yearWireRows(t,
+				"select id, k, sum(v) over(order by k range between 1.75 preceding and current row) s from y order by id",
+				[][]sql.NullInt64{
+					{n(1), n(2020), n(10)},
+					{n(2), n(2021), n(60)},
+					{n(3), n(2021), n(60)},
+					{n(4), n(2022), n(90)},
+					{n(5), n(2024), n(50)},
+					{n(6), {}, n(60)},
+				})
+			yearWireRows(t,
+				"select id, k, sum(v) over(order by k desc range between 0.75 preceding and current row) s from y order by id",
+				[][]sql.NullInt64{
+					{n(1), n(2020), n(10)},
+					{n(2), n(2021), n(50)},
+					{n(3), n(2021), n(50)},
+					{n(4), n(2022), n(40)},
+					{n(5), n(2024), n(50)},
+					{n(6), {}, n(60)},
+				})
+		})
+
+		t.Run("year fractional and integral prepared offsets share one handle", func(t *testing.T) {
+			stmt, err := db.PrepareContext(ctx,
+				"select id, sum(v) over(order by k range between ? preceding and current row) s from y order by id")
+			require.NoError(t, err)
+			defer stmt.Close()
+			n := func(v int64) sql.NullInt64 { return sql.NullInt64{Int64: v, Valid: true} }
+			check := func(t *testing.T, param float64, want [][]sql.NullInt64) {
+				t.Helper()
+				rows, err := stmt.QueryContext(ctx, param)
+				require.NoError(t, err)
+				defer rows.Close()
+				cols, err := rows.ColumnTypes()
+				require.NoError(t, err)
+				require.Len(t, cols, 2)
+				require.Equal(t, "INT", cols[0].DatabaseTypeName(), cols[0].Name())
+				require.Equal(t, "DECIMAL", cols[1].DatabaseTypeName(), cols[1].Name())
+				for i, expected := range want {
+					require.True(t, rows.Next(), "row %d", i)
+					got := make([]sql.NullInt64, len(cols))
+					dest := make([]any, len(cols))
+					for j := range dest {
+						dest[j] = &got[j]
+					}
+					require.NoError(t, rows.Scan(dest...))
+					require.Equal(t, expected, got)
+				}
+				require.False(t, rows.Next())
+				require.NoError(t, rows.Err())
+			}
+			check(t, 0.75, [][]sql.NullInt64{
+				{n(1), n(10)}, {n(2), n(50)}, {n(3), n(50)},
+				{n(4), n(40)}, {n(5), n(50)}, {n(6), n(60)},
+			})
+			check(t, 1, [][]sql.NullInt64{
+				{n(1), n(10)}, {n(2), n(60)}, {n(3), n(60)},
+				{n(4), n(90)}, {n(5), n(50)}, {n(6), n(60)},
+			})
+			check(t, 1.75, [][]sql.NullInt64{
+				{n(1), n(10)}, {n(2), n(60)}, {n(3), n(60)},
+				{n(4), n(90)}, {n(5), n(50)}, {n(6), n(60)},
+			})
+		})
+
+		t.Run("review repro fractional year frame", func(t *testing.T) {
+			execSQLRequire(t, ctx, db, "create table rf2(id int primary key, k year, v int)")
+			execSQLRequire(t, ctx, db, "insert into rf2 values (1,2020,10),(2,2021,20)")
+			n := func(v int64) sql.NullInt64 { return sql.NullInt64{Int64: v, Valid: true} }
+			for _, tc := range []struct {
+				query  string
+				s1, s2 int64
+			}{
+				{"select id, k, sum(v) over(order by k range between 0.75 preceding and current row) s from rf2 order by id", 10, 20},
+				{"select id, k, sum(v) over(order by k range between 1 preceding and current row) s from rf2 order by id", 10, 30},
+			} {
+				rows, err := db.QueryContext(ctx, tc.query)
+				require.NoError(t, err, tc.query)
+				func() {
+					defer rows.Close()
+					for i, want := range []sql.NullInt64{n(tc.s1), n(tc.s2)} {
+						require.True(t, rows.Next(), "row %d", i)
+						var id int64
+						var s sql.NullInt64
+						require.NoError(t, rows.Scan(&id, new(any), &s))
+						require.Equal(t, int64(i+1), id)
+						require.Equal(t, want, s)
+					}
+					require.False(t, rows.Next())
+					require.NoError(t, rows.Err())
+				}()
+			}
+		})
+
+		t.Run("year integer boundary precision keeps frame membership", func(t *testing.T) {
+			// The exact side of the integer threshold decides membership
+			// (review 6102317432 follow-up): 0.999999999999 PRECEDING stays
+			// below the 1 threshold while 1 PRECEDING reaches it, mirrored on
+			// the end bound where 1.000000000001 crosses it and 1 does not.
+			// Prepared bounds must keep those distances when the exact decimal
+			// parameter changes between executions of one handle, at every
+			// admitted scale: a 20-digit literal binds as decimal128 beyond
+			// binary FP precision, and a typed DECIMAL(65,20) parameter binds
+			// as decimal256, which floor/ceiling still reduce exactly.
+			execSQLRequire(t, ctx, db, "create table rf3(id int primary key, k year, v int)")
+			execSQLRequire(t, ctx, db, "insert into rf3 values (1,2020,10),(2,2021,20)")
+			n := func(v int64) sql.NullInt64 { return sql.NullInt64{Int64: v, Valid: true} }
+			for _, tc := range []struct {
+				query string
+				s     []sql.NullInt64
+			}{
+				{"select id, sum(v) over(order by k range between 0.999999999999 preceding and current row) s from rf3 order by id", []sql.NullInt64{n(10), n(20)}},
+				{"select id, sum(v) over(order by k range between 0.99999999999999999999 preceding and current row) s from rf3 order by id", []sql.NullInt64{n(10), n(20)}},
+				{"select id, sum(v) over(order by k range between 1 preceding and current row) s from rf3 order by id", []sql.NullInt64{n(10), n(30)}},
+				{"select id, sum(v) over(order by k range between unbounded preceding and 1.000000000001 preceding) s from rf3 order by id", []sql.NullInt64{{}, {}}},
+				{"select id, sum(v) over(order by k range between unbounded preceding and 1.00000000000000000001 preceding) s from rf3 order by id", []sql.NullInt64{{}, {}}},
+				{"select id, sum(v) over(order by k range between unbounded preceding and 1 preceding) s from rf3 order by id", []sql.NullInt64{{}, n(10)}},
+				{"select id, sum(v) over(order by k range between 0.999999999999 following and unbounded following) s from rf3 order by id", []sql.NullInt64{n(20), {}}},
+			} {
+				rows, err := db.QueryContext(ctx, tc.query)
+				require.NoError(t, err, tc.query)
+				func() {
+					defer rows.Close()
+					for i, want := range tc.s {
+						require.True(t, rows.Next(), "row %d of %s", i, tc.query)
+						var id int64
+						var s sql.NullInt64
+						require.NoError(t, rows.Scan(&id, &s))
+						require.Equal(t, int64(i+1), id, tc.query)
+						require.Equal(t, want, s, tc.query)
+					}
+					require.False(t, rows.Next())
+					require.NoError(t, rows.Err())
+				}()
+			}
+			execSQLRequire(t, ctx, db,
+				"PREPARE ststart FROM 'SELECT id, SUM(v) OVER(ORDER BY k RANGE BETWEEN ? PRECEDING AND CURRENT ROW) AS s FROM rf3 ORDER BY id'")
+			defer execSQLRequire(t, ctx, db, "DEALLOCATE PREPARE ststart")
+			for _, tc := range []struct {
+				param string
+				want  []sql.NullInt64
+			}{
+				{"0.999999999999", []sql.NullInt64{n(10), n(20)}},
+				{"0.99999999999999999999", []sql.NullInt64{n(10), n(20)}},
+				{"CAST(0.99999999999999999999 AS DECIMAL(65,20))", []sql.NullInt64{n(10), n(20)}},
+				{"1", []sql.NullInt64{n(10), n(30)}},
+				{"1.000000000001", []sql.NullInt64{n(10), n(30)}},
+			} {
+				execSQLRequire(t, ctx, db, "SET @p = "+tc.param)
+				rows, err := db.QueryContext(ctx, "EXECUTE ststart USING @p")
+				require.NoError(t, err, tc.param)
+				func() {
+					defer rows.Close()
+					for i, want := range tc.want {
+						require.True(t, rows.Next(), "row %d @p=%s", i, tc.param)
+						var id int64
+						var s sql.NullInt64
+						require.NoError(t, rows.Scan(&id, &s))
+						require.Equal(t, int64(i+1), id, tc.param)
+						require.Equal(t, want, s, tc.param)
+					}
+					require.False(t, rows.Next())
+					require.NoError(t, rows.Err())
+				}()
+			}
+			execSQLRequire(t, ctx, db,
+				"PREPARE stend FROM 'SELECT id, SUM(v) OVER(ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND ? PRECEDING) AS s FROM rf3 ORDER BY id'")
+			defer execSQLRequire(t, ctx, db, "DEALLOCATE PREPARE stend")
+			for _, tc := range []struct {
+				param string
+				want  []sql.NullInt64
+			}{
+				{"1.000000000001", []sql.NullInt64{{}, {}}},
+				{"1.00000000000000000001", []sql.NullInt64{{}, {}}},
+				{"CAST(1.00000000000000000001 AS DECIMAL(65,20))", []sql.NullInt64{{}, {}}},
+				{"1", []sql.NullInt64{{}, n(10)}},
+				{"0.999999999999", []sql.NullInt64{{}, n(10)}},
+			} {
+				execSQLRequire(t, ctx, db, "SET @p = "+tc.param)
+				rows, err := db.QueryContext(ctx, "EXECUTE stend USING @p")
+				require.NoError(t, err, tc.param)
+				func() {
+					defer rows.Close()
+					for i, want := range tc.want {
+						require.True(t, rows.Next(), "row %d @p=%s", i, tc.param)
+						var id int64
+						var s sql.NullInt64
+						require.NoError(t, rows.Scan(&id, &s))
+						require.Equal(t, int64(i+1), id, tc.param)
+						require.Equal(t, want, s, tc.param)
+					}
+					require.False(t, rows.Next())
+					require.NoError(t, rows.Err())
+				}()
+			}
+		})
+
 		rejected := func(t *testing.T, q string) {
 			t.Helper()
 			_, err := db.ExecContext(ctx, q)
