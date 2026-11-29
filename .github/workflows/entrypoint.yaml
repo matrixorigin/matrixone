@@ -140,7 +140,7 @@ jobs:
     permissions:
       contents: read
       actions: write
-    uses: matrixorigin/CI/.github/workflows/coverage-ut-standby.yaml@06c7f6267ea6e5cef0a87da0096ebebe600d2091
+    uses: matrixorigin/CI/.github/workflows/coverage-ut-standby.yaml@dd8cee17208219aefdc9e44fe8b07da3c89fdaee
     with:
       bvt_generation: ${{ needs.preflight.outputs.generation }}
       enable_4_2_dev: ${{ github.base_ref == '4.2-dev' }}
