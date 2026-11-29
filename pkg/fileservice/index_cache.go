@@ -679,6 +679,21 @@ func (c *IndexFileCache) Delete(ctx context.Context, name string) error {
 	return c.disk.pub.remove(ctx, diskPath, remove)
 }
 
+// changeStart begins a change of entry name: until changeEnd, nothing read of its object
+// before or during the change is published as the entry.
+func (c *IndexFileCache) changeStart(name string) {
+	if diskPath, err := c.disk.pathForDir(name); err == nil {
+		c.disk.deletes.changeStart(diskPath)
+	}
+}
+
+// changeEnd ends a change changeStart began.
+func (c *IndexFileCache) changeEnd(name string) {
+	if diskPath, err := c.disk.pathForDir(name); err == nil {
+		c.disk.deletes.changeEnd(diskPath)
+	}
+}
+
 // clearForWrite removes entry name, as Delete does, before a write of its object uploads,
 // when the cache holds it, stale or not.
 func (c *IndexFileCache) clearForWrite(ctx context.Context, name string) error {

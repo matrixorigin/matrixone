@@ -74,7 +74,10 @@ func newPrefetchRangeFS(t *testing.T, unit int64, size int) (*S3FS, *countingSto
 	for i := range data {
 		data[i] = byte(i*7 + i/1021)
 	}
-	require.NoError(t, fs.Write(ctx, IOVector{FilePath: "object", Entries: []IOEntry{{Size: int64(len(data)), Data: data}}, Policy: SkipDiskCache | SkipMemoryCache}))
+	// The object is put into storage as one that existed before the file service: a write
+	// through it would count a change of the object.
+	size64 := int64(len(data))
+	require.NoError(t, fs.rawStorage.Write(ctx, fs.pathToKey("object"), bytes.NewReader(data), &size64, nil))
 	storage := &countingStorage{ObjectStorage: fs.server.raw}
 	fs.server.raw = storage
 	return fs, storage, data
@@ -2305,6 +2308,7 @@ func (s *S3FS) prefetchObject(_ context.Context, req ObjectPrefetch) {
 		return
 	}
 	req.FilePath = path.File
+	req.deletes = s.diskCache.deletes.now()
 	s.diskCache.addFills(req, false, s.source(req.FilePath))
 	waitFillsEnd(s.diskCache, req.FilePath)
 }

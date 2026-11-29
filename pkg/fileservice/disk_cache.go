@@ -1445,8 +1445,12 @@ func (d *DiskCache) fillFileTo(
 		d.wholeFills.Add(1)
 		defer d.wholeFills.Add(-1)
 	}
+	mark := readMark{object: diskPath}
+	if deletes, ok := ctx.Value(deletesMarkKey{}).(uint64); ok {
+		mark.deletes, mark.set = deletes, true
+	}
 	// The publisher observes the result of a publication.
-	if _, err = d.writeFileTo(ctx, diskPath, openReader, async, fill, objectSize, target, readMark{object: diskPath}); err != nil {
+	if _, err = d.writeFileTo(ctx, diskPath, openReader, async, fill, objectSize, target, mark); err != nil {
 		return d.observeWriteResult(diskPath, err)
 	}
 	return nil
@@ -1481,6 +1485,18 @@ func (d *DiskCache) clearPath(path string) (string, func() error) {
 		d.ranges.retire(r.diskPath, key)
 	}
 	return key, func() error { return d.removeRanges(key) }
+}
+
+// changeStart begins a change of the object at path: until changeEnd, nothing read of it
+// before or during the change is published.
+func (d *DiskCache) changeStart(path string) {
+	d.deletes.changeStart(d.objectKey(path))
+}
+
+// changeEnd ends a change changeStart began, and returns the delete count after it.
+func (d *DiskCache) changeEnd(path string) uint64 {
+	d.deletes.changeEnd(d.objectKey(path))
+	return d.deletes.now()
 }
 
 // clearForWrite clears the object at path, as clearPath does, and waits for the removal
@@ -1857,6 +1873,9 @@ type objectDeletes struct {
 	// stripes are held shared by the stores of prefetched sizes and the indexing of files
 	// found on disk, and exclusively by the counting of deletes, by object disk path.
 	stripes [objectDeletesStripes]sync.RWMutex
+	// changing counts the changes under way; under holds them by object disk path.
+	changing atomic.Int64
+	under    map[string]int
 }
 
 var objectDeletesSeed = maphash.MakeSeed()
@@ -1871,11 +1890,37 @@ func (o *objectDeletes) now() uint64 {
 
 // deleted counts a delete of the object at diskPath.
 func (o *objectDeletes) deleted(diskPath string) {
+	o.change(diskPath, 0)
+}
+
+// changeStart counts the start of a change of the object at diskPath: until changeEnd,
+// the object is deleted since any count.
+func (o *objectDeletes) changeStart(diskPath string) {
+	o.change(diskPath, 1)
+}
+
+// changeEnd counts the end of a change changeStart began.
+func (o *objectDeletes) changeEnd(diskPath string) {
+	o.change(diskPath, -1)
+}
+
+// change counts a delete of the object at diskPath and adds under to its changes under
+// way.
+func (o *objectDeletes) change(diskPath string, under int) {
 	stripe := o.stripe(diskPath)
 	stripe.Lock()
 	defer stripe.Unlock()
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	if under != 0 {
+		if o.under == nil {
+			o.under = make(map[string]int)
+		}
+		if o.under[diskPath] += under; o.under[diskPath] <= 0 {
+			delete(o.under, diskPath)
+		}
+		o.changing.Add(int64(under))
+	}
 	if len(o.last) >= objectDeletesMax && !o.loading {
 		clear(o.last)
 		o.floor = o.count.Load()
@@ -1894,14 +1939,14 @@ func (o *objectDeletes) setLoading(loading bool) {
 }
 
 // since reports whether the object at diskPath may have been deleted after the count
-// was start.
+// was start, or a change of it is under way.
 func (o *objectDeletes) since(diskPath string, start uint64) bool {
-	if o.count.Load() == start {
+	if o.count.Load() == start && o.changing.Load() == 0 {
 		return false
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if start < o.floor {
+	if o.under[diskPath] > 0 || start < o.floor {
 		return true
 	}
 	return o.last[diskPath] > start

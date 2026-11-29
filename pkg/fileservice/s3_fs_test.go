@@ -6370,3 +6370,149 @@ func TestCanceledReadKeepsAnExistingOutputStream(t *testing.T) {
 		})
 	}
 }
+
+func writeUncached(ctx context.Context, fs *S3FS, path string, data []byte) error {
+	return fs.Write(ctx, IOVector{
+		FilePath: path,
+		Policy:   SkipAllCache,
+		Entries:  []IOEntry{{Size: int64(len(data)), Data: data}},
+	})
+}
+
+func awaitTransition[T any](t *testing.T, ctx context.Context, done <-chan T) T {
+	t.Helper()
+	select {
+	case result := <-done:
+		return result
+	case <-ctx.Done():
+		t.Fatalf("waiting for test transition: %v", ctx.Err())
+		var zero T
+		return zero
+	}
+}
+
+func TestReadAcrossReplacementWithholdsBytes(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		mutatePath string
+		size       int
+	}{
+		{name: "unrelated_write_preserves_bytes", mutatePath: "other", size: 64},
+		{name: "same_path_same_size_withholds_bytes", mutatePath: "object", size: 64},
+		{name: "same_path_shorter_returns_object_changed", mutatePath: "object", size: 33},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const suffixOffset, suffixSize = 32, 4
+			fs, _, old := newPrefetchRangeFS(t, 0, 64)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			key := fs.pathToKey("object")
+			storage := newBlackBoxStorage(fs.server.raw, func(keyToRead string, offset int64) bool {
+				return keyToRead == key && offset == suffixOffset
+			})
+			fs.server.raw = storage
+			release := sync.OnceFunc(func() { close(storage.gate) })
+			defer release()
+
+			vec := &IOVector{
+				FilePath: "object",
+				Policy:   ExactColumnsRead | SkipAllCache,
+				Entries:  []IOEntry{{Offset: 1, Size: 4}, {Offset: suffixOffset, Size: suffixSize}},
+			}
+			done := make(chan error, 1)
+			go func() { done <- fs.Read(ctx, vec) }()
+			require.Eventually(t, func() bool {
+				active, _, reads := storage.counts(key)
+				return active == 1 && reads == 2
+			}, 5*time.Second, time.Millisecond, "the old prefix has been read and the suffix is at the storage gate")
+
+			if tc.mutatePath == "object" {
+				require.NoError(t, fs.Delete(ctx, "object"))
+			}
+			replacement := bytes.Repeat([]byte{0xff}, tc.size)
+			require.NoError(t, writeUncached(ctx, fs, tc.mutatePath, replacement))
+			release()
+
+			err := awaitTransition(t, ctx, done)
+			defer vec.Release()
+			if tc.mutatePath != "object" {
+				require.NoError(t, err)
+				require.Equal(t, old[1:5], vec.Entries[0].Data)
+				require.Equal(t, old[suffixOffset:suffixOffset+suffixSize], vec.Entries[1].Data)
+				return
+			}
+			require.ErrorIs(t, err, ErrObjectChanged)
+			assert.Empty(t, vec.Entries[0].Data, "returned bytes from the original object")
+			assert.Empty(t, vec.Entries[1].Data, "returned bytes from the replacement object")
+		})
+	}
+}
+
+func TestReadDuringWriteDoesNotPublish(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		policy Policy
+	}{
+		{name: "read_with_disk_writes_disabled", policy: SkipDiskCacheWrites},
+		{name: "read_with_disk_writes_enabled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, _, _ := newPrefetchRangeFS(t, 0, 64)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			storage := newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
+			fs.server.raw = storage
+			const path = "new-object"
+			key := fs.pathToKey(path)
+			final := []byte("final version")
+			intermediate := []byte("intermediate version")
+
+			atReader := make(chan struct{})
+			resume := make(chan struct{})
+			release := sync.OnceFunc(func() { close(resume) })
+			defer release()
+			awaitUpload := sync.OnceFunc(func() {
+				close(atReader)
+				select {
+				case <-resume:
+				case <-ctx.Done():
+				}
+			})
+			body := bytes.NewReader(final)
+			firstWrite := make(chan error, 1)
+			go func() {
+				firstWrite <- fs.Write(ctx, IOVector{
+					FilePath: path,
+					Policy:   SkipAllCache,
+					Entries: []IOEntry{{Size: int64(len(final)), ReaderForWrite: readerFunc(func(p []byte) (int, error) {
+						awaitUpload()
+						return body.Read(p)
+					})}},
+				})
+			}()
+			awaitTransition(t, ctx, atReader)
+			require.NoError(t, writeUncached(ctx, fs, path, intermediate))
+
+			policy := Policy(ExactColumnsRead | SkipMemoryCache)
+			rejected := &IOVector{FilePath: path, Policy: policy | tc.policy, Entries: []IOEntry{{Size: 5}}}
+			defer rejected.Release()
+			require.ErrorIs(t, fs.Read(ctx, rejected), ErrObjectChanged)
+			flushPublishers(fs)
+
+			release()
+			require.NoError(t, awaitTransition(t, ctx, firstWrite))
+			direct := &IOVector{FilePath: path, Policy: SkipAllCache, Entries: []IOEntry{{Size: 5}}}
+			defer direct.Release()
+			require.NoError(t, fs.Read(ctx, direct))
+			require.Equal(t, final[:5], direct.Entries[0].Data, "the last write reached storage")
+
+			_, _, before := storage.counts(key)
+			fresh := &IOVector{FilePath: path, Policy: policy, Entries: []IOEntry{{Size: 5}}}
+			defer fresh.Release()
+			require.NoError(t, fs.Read(ctx, fresh))
+			_, _, after := storage.counts(key)
+			assert.Equal(t, string(final[:5]), string(fresh.Entries[0].Data), "new read after both writes completed")
+			assert.Greater(t, after, before, "the rejected read must not have populated the disk cache")
+		})
+	}
+}

@@ -693,14 +693,43 @@ func (s *S3FS) Write(ctx context.Context, vector IOVector) (err error) {
 	}
 
 	// A path written again: the caches hold nothing of its old object once the write
-	// uploads, and a read overlapping the write returns ErrObjectChanged.
+	// uploads, nothing read of it before the upload ends is published, and a read
+	// overlapping the write returns ErrObjectChanged.
 	v := s.versions.changeStart(path.File)
 	defer s.versions.changeEnd(path.File, v)
+	uploaded := s.cacheChangeStart(path.File)
+	defer uploaded()
 	if err := s.clearForWrite(ctx, vector.FilePath, path.File); err != nil {
 		return err
 	}
-	bytesWritten, err = s.write(ctx, vector)
+	bytesWritten, err = s.write(ctx, vector, uploaded)
 	return err
+}
+
+// cacheChangeStart begins a change of the object at file in the disk and index-file
+// caches, and returns its end, which runs once and returns the disk cache's delete count
+// after it.
+func (s *S3FS) cacheChangeStart(file string) func() uint64 {
+	if s.diskCache != nil {
+		s.diskCache.changeStart(file)
+	}
+	indexed := s.cachesIndexObjects()
+	if indexed {
+		s.indexFileCache.changeStart(IndexObjectEntry(file))
+	}
+	var once sync.Once
+	var after uint64
+	return func() uint64 {
+		once.Do(func() {
+			if indexed {
+				s.indexFileCache.changeEnd(IndexObjectEntry(file))
+			}
+			if s.diskCache != nil {
+				after = s.diskCache.changeEnd(file)
+			}
+		})
+		return after
+	}
 }
 
 // canReplayWriteEntries only admits contiguous in-memory input. Streaming
@@ -717,7 +746,9 @@ func canReplayWriteEntries(entries []IOEntry) bool {
 	return true
 }
 
-func (s *S3FS) write(ctx context.Context, vector IOVector) (bytesWritten int, err error) {
+// write uploads vector, then calls uploaded, which returns the disk cache's delete count
+// the write fills the disk cache under.
+func (s *S3FS) write(ctx context.Context, vector IOVector, uploaded func() uint64) (bytesWritten int, err error) {
 	ctx, span := trace.Start(ctx, "S3FS.write")
 	defer span.End()
 
@@ -796,6 +827,9 @@ func (s *S3FS) write(ctx context.Context, vector IOVector) (bytesWritten int, er
 	}
 	metric.FSWriteDurationStorage.Observe(time.Since(storageStart).Seconds())
 	bytesWritten = int(n.Load())
+	// The cache fill is dropped when another change of the object is under way or comes
+	// after the upload.
+	ctx = withDeletesMark(ctx, uploaded())
 
 	// write to disk cache
 	if writeDiskCache {
@@ -912,9 +946,9 @@ func (s *S3FS) writeObject(ctx context.Context, key string, r io.Reader, body io
 }
 
 // Read reads the entries of vector. A read during which a write or delete of its object
-// was counted, or that ended while one was under way, returns ErrObjectChanged and
-// releases what it read; the caches it filled are only those the object did not change
-// for.
+// was counted, or that ended while one was under way, returns ErrObjectChanged, whether
+// it read its entries or failed, unless it found no object: it withholds what it read,
+// and the caches it filled are only those the object did not change for.
 func (s *S3FS) Read(ctx context.Context, vector *IOVector) error {
 	path, err := parseFilePathAtService(vector.FilePath, s.name)
 	if err != nil {
@@ -923,18 +957,27 @@ func (s *S3FS) Read(ctx context.Context, vector *IOVector) error {
 	version := s.versions.begin(path.File)
 	defer s.versions.end(path.File, version)
 	prior := streamsOf(vector)
-	if err := s.readOnce(ctx, vector, &version); err != nil || !version.changed() {
+	err = s.readOnce(ctx, vector, &version)
+	if !version.changed() || moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
 		return err
 	}
 	rejectRead(vector, prior)
 	return errors.Join(ErrObjectChanged, moerr.NewInternalErrorNoCtxf("object %s changed during the read", vector.FilePath))
 }
 
-// rejectRead closes the streams a read gave its entries, other than prior, and releases
-// what it read.
+// rejectRead closes the streams a read gave its entries, other than prior, releases what
+// it read and clears the bytes of every entry, so the caller holds none of them.
 func rejectRead(vector *IOVector, prior []io.ReadCloser) {
 	closeStreams(vector, prior)
 	vector.ReleaseReadResultOnError()
+	for i := range vector.Entries {
+		e := &vector.Entries[i]
+		if e.releaseData != nil {
+			e.releaseData()
+			e.releaseData = nil
+		}
+		e.Data = nil
+	}
 }
 
 // streamsOf returns the streams the entries of vector hold, or nil when none reads into a
