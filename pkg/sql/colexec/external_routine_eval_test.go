@@ -228,6 +228,70 @@ func TestExternalRoutineEvalRejectsSelectionForEmptyRowDomain(t *testing.T) {
 	require.ErrorContains(t, err, "selection has 1 rows, expected 0")
 }
 
+func TestCoalesceKeepsSelectionInBatchRowDomain(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.SetQueryId("coalesce-row-domain")
+	proc.GetSessionInfo().TimeZone = time.UTC
+	proc.GetSessionInfo().User = "root"
+	proc.Base.StmtProfile = &process.StmtProfile{}
+	proc.GetStmtProfile().SetQueryStart(time.Date(2026, 9, 10, 1, 2, 3, 4000, time.UTC))
+
+	runtime := &externalRoutineCaptureRuntime{}
+	proc.Base.UdfService = runtime
+	column := func(pos int32) *planpb.Expr {
+		return &planpb.Expr{
+			Typ:  planpb.Type{Id: int32(types.T_int64)},
+			Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: pos}},
+		}
+	}
+	first := bindTestFunction(t, proc, "+", column(0), makePlan2Int64ConstExprWithType(1))
+	call := testExternalRoutineCall(t, "SCALAR", udf.NullCallHandler)
+	fallback := &planpb.Expr{
+		Typ: call.ReturnType,
+		Expr: &planpb.Expr_F{F: &planpb.Function{
+			Args:        []*planpb.Expr{column(1)},
+			RoutineCall: call,
+		}},
+	}
+	executor, err := NewExpressionExecutor(proc, bindTestFunction(t, proc, "coalesce", first, fallback))
+	require.NoError(t, err)
+	defer executor.Free()
+
+	const largeRows = 128
+	a, b := make([]int64, largeRows), make([]int64, largeRows)
+	for i := range a {
+		a[i] = int64(i + 1)
+		b[i] = 10 * a[i]
+	}
+	makeBatch := func(rows int, nullRows []uint64) *batch.Batch {
+		input := batch.NewWithSize(2)
+		input.Vecs[0] = testutil.MakeInt64Vector(a[:rows], nullRows, proc.Mp())
+		input.Vecs[1] = testutil.MakeInt64Vector(b[:rows], nil, proc.Mp())
+		input.SetRowCount(rows)
+		return input
+	}
+
+	small := makeBatch(3, []uint64{1})
+	defer small.Clean(proc.Mp())
+	// The late NULL extends the reusable arithmetic result's NULL bitmap.
+	large := makeBatch(largeRows, []uint64{1, largeRows - 1})
+	defer large.Clean(proc.Mp())
+	for _, input := range []*batch.Batch{small, large, small} {
+		result, err := executor.Eval(proc, []*batch.Batch{input}, nil)
+		require.NoError(t, err)
+		require.Equal(t, input.RowCount(), result.Length())
+		if input == small {
+			require.True(t, result.GetNulls().IsEmpty())
+			require.Equal(t, []int64{2, 21, 4}, vector.MustFixedColNoTypeCheck[int64](result))
+		}
+	}
+	require.Len(t, runtime.invocations, 3)
+	require.Equal(t, 1, runtime.invocations[0].Length)
+	require.Equal(t, 2, runtime.invocations[1].Length)
+	require.Equal(t, 1, runtime.invocations[2].Length)
+}
+
 func TestNewExpressionExecutorDispatchesTypedRoutineCall(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
