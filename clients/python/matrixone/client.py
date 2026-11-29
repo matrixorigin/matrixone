@@ -1729,7 +1729,6 @@ class Client(BaseMatrixOneClient):
         Directly constructed or wrapped sessions retain their caller's transaction
         ownership; use the client context for explicit server BEGIN and cleanup.
         """
-        from ._connection_options import server_begin_installed
         from .connection_hooks import assert_not_in_hook
 
         assert_not_in_hook(self)
@@ -1739,15 +1738,28 @@ class Client(BaseMatrixOneClient):
         session_wrapper = None
         failed = False
         try:
-            session_wrapper = Session(bind=self._engine, client=self)
+            from ._connection_options import (
+                hook_skipped_server_begin,
+                mark_server_txn_started,
+                server_begin_installed,
+                server_txn_started,
+                transactional_bind,
+            )
+
+            # isolation_level=AUTOCOMMIT makes the hook skip BEGIN and keeps
+            # SQLAlchemy from owning a transaction. session() still has an
+            # atomic contract, so bind a transactional copy of the engine.
+            session_wrapper = Session(bind=transactional_bind(self._engine), client=self)
             session_wrapper.begin()
             # Logical SQLAlchemy begin alone does not start MatrixOne's DDL
             # transaction. Admit work only after BEGIN on this Session's owner.
             pool_wait()
             connection = session_wrapper.connection()
-            # With physical autocommit the engine's begin hook already sent BEGIN.
-            if not server_begin_installed(self._engine):
+            if hook_skipped_server_begin(connection) or (
+                not server_txn_started(connection) and not server_begin_installed(self._engine)
+            ):
                 connection.exec_driver_sql('BEGIN')
+                mark_server_txn_started(connection)
             yield session_wrapper
             session_wrapper.commit()
         except BaseException:

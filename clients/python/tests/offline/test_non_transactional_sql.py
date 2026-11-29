@@ -97,6 +97,22 @@ def test_ordinary_statements_stay_in_transactions(sql):
     assert not is_non_transactional_statement(sql)
 
 
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "create sequence seq_01 as int start 30",
+        "CREATE SEQUENCE seq_01 as int start 30",
+        "/* hint */ create sequence seq_01 as int start 30",
+        "drop account trans_acc1",
+        "DROP ACCOUNT IF EXISTS trans_acc1",
+        "create account trans_acc1 admin_name \"admin\" identified by \"111\"",
+        "alter account trans_acc1 comment \"x\"",
+    ],
+)
+def test_sequence_and_account_statements_are_non_transactional(sql):
+    assert is_non_transactional_statement(sql)
+
+
 def test_classification_handles_long_comment_prefix():
     prefix = "/* trace */" * 1024
     assert is_non_transactional_statement(prefix + "data branch merge src into dst")
@@ -1439,3 +1455,69 @@ async def test_async_typed_ddl_keeps_binding_and_restores_autocommit():
     await client._execute(stmt, {'value': 7})
     connection.execute.assert_awaited_once_with(stmt, {'value': 7})
     assert commands == ['SELECT @@autocommit', 'SET autocommit = 1', 'SET autocommit = 0']
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "create sequence seq_01 as int start 30",
+        "drop account trans_acc1",
+    ],
+)
+def test_sync_sequence_and_account_sql_use_connect_not_begin(sql):
+    engine, begin_conn, connect_conn, _ = _sync_engine()
+    commands = []
+    connect_conn.exec_driver_sql.side_effect = _result(commands, autocommit="1")
+    client = Client(logger=Mock())
+    client._engine = engine
+
+    client.execute(sql)
+
+    engine.connect.assert_called_once_with()
+    engine.begin.assert_not_called()
+    assert sql in commands
+    assert "BEGIN" not in commands
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "create sequence seq_01 as int start 30",
+        "data branch pick t2 into t1 keys(4)",
+    ],
+)
+async def test_async_non_transactional_sql_awaits_execution_options(sql):
+    """#32572 P2: execution_options is a coroutine and must be awaited before SQL."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    applied = {}
+
+    async def set_options(**kwargs):
+        applied.update(kwargs)
+        return conn
+
+    engine = MagicMock()
+    connect_cm = MagicMock()
+    conn = MagicMock()
+    conn.execution_options = set_options
+    result = MagicMock()
+    result.scalar = MagicMock(return_value="1")
+    result.returns_rows = False
+    result.rowcount = 0
+    conn.exec_driver_sql = AsyncMock(return_value=result)
+    connect_cm.__aenter__ = AsyncMock(return_value=conn)
+    connect_cm.__aexit__ = AsyncMock(return_value=None)
+    engine.connect.return_value = connect_cm
+    engine.begin = MagicMock()
+    client = AsyncClient(logger=Mock())
+    client._engine = engine
+    await client.execute(sql)
+    from matrixone._connection_options import STATEMENT_AUTOCOMMIT
+
+    assert applied.get(STATEMENT_AUTOCOMMIT) is True
+    engine.begin.assert_not_called()
+    # first real SQL after options must not be BEGIN
+    calls = [c.args[0] for c in conn.exec_driver_sql.await_args_list]
+    assert "BEGIN" not in calls
+    assert sql in calls

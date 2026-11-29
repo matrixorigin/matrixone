@@ -157,14 +157,22 @@ def is_non_transactional_statement(sql: Optional[str]) -> bool:
         if not word:
             break
         words.append(word.lower())
+    # CREATE SEQUENCE and administrative ACCOUNT commands cannot run inside
+    # an explicit MatrixOne transaction (transaction_enhance.result).
     return (
-        bool(words)
-        and words[0] == 'truncate'
-        or len(words) >= 2
-        and words[:2] == ['alter', 'table']
-        or len(words) >= 3
-        and words[:2] == ['data', 'branch']
-        and words[2] in ('merge', 'pick')
+        (bool(words) and words[0] == 'truncate')
+        or (len(words) >= 2 and words[:2] == ['alter', 'table'])
+        or (
+            len(words) >= 3
+            and words[:2] == ['data', 'branch']
+            and words[2] in ('merge', 'pick')
+        )
+        or (len(words) >= 2 and words[:2] == ['create', 'sequence'])
+        or (
+            len(words) >= 2
+            and words[0] in ('create', 'drop', 'alter')
+            and words[1] == 'account'
+        )
     )
 
 

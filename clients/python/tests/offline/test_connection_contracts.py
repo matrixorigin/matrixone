@@ -580,3 +580,55 @@ def test_statement_autocommit_checkout_sends_no_server_begin(monkeypatch, tmp_pa
         assert _count(client._engine) == 1
     finally:
         client.disconnect()
+
+
+def test_sync_session_rolls_back_when_engine_isolation_is_autocommit(monkeypatch, tmp_path):
+    """#32572 P1: hook skips isolation_level=AUTOCOMMIT, but session() must still BEGIN."""
+    from sqlalchemy import text
+
+    client = _connect_sync_autocommit_client(monkeypatch, tmp_path)
+    try:
+        client._engine.update_execution_options(isolation_level='AUTOCOMMIT')
+        with pytest.raises(RuntimeError):
+            with client.session() as session:
+                session.execute(text('INSERT INTO t VALUES (1)'))
+                raise RuntimeError('abort')
+        assert _count(client._engine) == 0
+    finally:
+        client.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_async_session_rolls_back_when_engine_isolation_is_autocommit(monkeypatch, tmp_path):
+    """#32572 P1: same AUTOCOMMIT-isolation hole on AsyncClient.session()."""
+    pytest.importorskip('aiosqlite')
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine as real_create_async_engine
+
+    import matrixone.async_client as async_module
+
+    path = tmp_path / 'async_isolation_autocommit.db'
+    monkeypatch.setattr(
+        async_module,
+        'create_async_engine',
+        lambda url, **kwargs: real_create_async_engine(
+            'sqlite+aiosqlite:///%s' % path, connect_args={'isolation_level': None}
+        ),
+    )
+    monkeypatch.setattr('matrixone._local_infile.configure_engine', lambda *args, **kwargs: None)
+    monkeypatch.setattr('matrixone.sqlalchemy_ext.dialect.adapt_engine_dialect', lambda engine: None)
+    client = AsyncClient(logger=Mock())
+    monkeypatch.setattr(client, '_initialize_vector_managers', lambda: None)
+    await client.connect(database='test', on_connect=[])
+    try:
+        async with client._engine.begin() as connection:
+            await connection.exec_driver_sql('CREATE TABLE t (id INTEGER PRIMARY KEY)')
+        client._engine.sync_engine.update_execution_options(isolation_level='AUTOCOMMIT')
+        with pytest.raises(RuntimeError):
+            async with client.session() as session:
+                await session.execute(text('INSERT INTO t VALUES (1)'))
+                raise RuntimeError('abort')
+        async with client._engine.connect() as connection:
+            assert (await connection.exec_driver_sql('SELECT COUNT(*) FROM t')).scalar() == 0
+    finally:
+        await client.disconnect()
