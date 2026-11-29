@@ -150,13 +150,8 @@ func (bat *Batch) Compact() {
 	if !bat.HasDelete() {
 		return
 	}
-	dels := make([]int64, 0, bat.Deletes.Count())
-	bat.Deletes.Foreach(func(i uint64) bool {
-		dels = append(dels, int64(i))
-		return true
-	})
 	for _, vec := range bat.Vecs {
-		if err := vec.Shrink(dels, true, vec.MPool()); err != nil {
+		if err := vec.ShrinkByMask(bat.Deletes.GetBitmap(), true, 0, vec.MPool()); err != nil {
 			panic(err)
 		}
 	}
