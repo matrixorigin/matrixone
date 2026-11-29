@@ -414,6 +414,9 @@ type QueryBuilder struct {
 	// pagination wrap generated as internal page stages: pointer identity of
 	// the generated page owner, not any alias spelling or shared flag.
 	syntheticPageClauses map[*tree.SelectClause]bool
+	// syntheticPageVisibleArity records the authored visible arity per
+	// registered ordered page; lazily initialized by the wrap.
+	syntheticPageVisibleArity map[*tree.SelectClause]int
 	// clauseCorrespondence maps the cloned SelectClause pointers produced by the
 	// pagination wrap copy back to the authored counterparts. The view star
 	// expansion capture keys its freeze by the clause being bound: for a
@@ -1019,6 +1022,11 @@ type BindContext struct {
 	// generated page select bind: it restricts the star's ordinal expansion
 	// to the generated page owner's own select.
 	syntheticPageStar bool
+	// ordinaryVisibleArity is the AUTHORED visible projection count of a
+	// registered synthetic ordered page - the bare positional ORDER items
+	// validate against it, never against the hidden carried columns the
+	// composition appends under the star.
+	ordinaryVisibleArity int
 
 	builder *QueryBuilder
 	// Internal UPDATE/DELETE target projections need the persisted value for

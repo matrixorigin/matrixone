@@ -6674,7 +6674,7 @@ func (builder *QueryBuilder) catalogRelationColumns(ctx *BindContext, tn *tree.T
 	return cols
 }
 
-func ordinaryPaginationWrap(s *tree.Select, captureOrigins bool, exportOwner *tree.Select, root *tree.Select, catalogOutputs func(tn *tree.TableName) []string, enclosing ...*tree.Select) (*tree.Select, []*tree.Select, map[*tree.SelectClause]*tree.SelectClause, bool) {
+func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigins bool, exportOwner *tree.Select, root *tree.Select, catalogOutputs func(tn *tree.TableName) []string, enclosing ...*tree.Select) (*tree.Select, []*tree.Select, map[*tree.SelectClause]*tree.SelectClause, bool) {
 	if s == nil {
 		return nil, nil, nil, false
 	}
@@ -7224,6 +7224,21 @@ func ordinaryPaginationWrap(s *tree.Select, captureOrigins bool, exportOwner *tr
 		for {
 			if (chk.Limit != nil || len(chk.OrderBy) > 0) &&
 				!(ownLimitCompose && chk == subject) {
+				if chk == subject && subject.Limit != nil && len(subject.OrderBy) == 0 &&
+					limit == nil && len(orderBy) > 0 {
+					// Review 6102072944: an otherwise-qualifying own-limit subject
+					// declines here only because the scalar-capture shadow made
+					// ownLimitCompose false - the capture verdict the terminal
+					// guard enforces, so the subquery lexically must not re-home
+					// across the subject's declarations. Decline WITH the
+					// capture verdict so the proven-local carry, not the plain
+					// wrap, composes the trailing sort around the authored
+					// own-limit region: the plain derived page projects only
+					// the authored terminal and loses the unprojected local
+					// sort column outright. Deeper clause-bearing levels keep
+					// the plain decline - composition cannot cross them.
+					return nil, nil, false, true
+				}
 				return nil, nil, false, false
 			}
 			if chk.IntoVars != nil || chk.Ep != nil || chk.RankOption != nil ||
@@ -7273,6 +7288,11 @@ func ordinaryPaginationWrap(s *tree.Select, captureOrigins bool, exportOwner *tr
 		return content, memo, true, false
 	}
 	enclosingBoundary := len(enclosing)
+	// Review 6102072944: the renames a carried qualified sort reference
+	// uses on THIS stage's synthetic ORDER alone - the authored ORDER is
+	// never rewritten, so stored-view capture keeps the authored tree.
+	var stageQualRenames map[string]string
+	var stageVisibleArity int
 	// carryUnprojectedSortNames clones a PROVEN-SCALAR-CAPTURE declined
 	// stage's subject with the authored terminal projection extended by
 	// exactly the bare one-part sort names this stage's ORDER references
@@ -7288,9 +7308,36 @@ func ordinaryPaginationWrap(s *tree.Select, captureOrigins bool, exportOwner *tr
 	// stored-view star-freeze identities) and the returned trim exprs
 	// restore the authored headings - original aliases and original
 	// column spellings.
-	carryUnprojectedSortNames := func(subject *tree.Select, orders tree.OrderBy, capture bool, region *tree.Select, regionWith *tree.With) (*tree.Select, map[*tree.SelectClause]*tree.SelectClause, []tree.SelectExpr, bool) {
+	carryUnprojectedSortNames := func(subject *tree.Select, orders tree.OrderBy, capture bool, region *tree.Select, regionWith *tree.With) (*tree.Select, map[*tree.SelectClause]*tree.SelectClause, []tree.SelectExpr, map[string]string, bool) {
 		needed := map[string]struct{}{}
 		var needOrder []string
+		// Review 6102072944: a qualified sort name (x.b) is carried only
+		// when its QUALIFIER resolves against the same subject-owned scope
+		// the bare names use AND that relation's own outputs contain the
+		// column; a genuinely enclosing x (correlation) keeps its authored
+		// outer resolution and typed errors exactly.
+		var needQualified [][2]string
+		type carryQualifiedCol struct{ qual, col, alias string }
+		var carryQualified []carryQualifiedCol
+		// The allocator is a monotonic cursor over a RESERVED set: every prior
+		// allocation, every authored projection heading, every name the ORDER
+		// directly references - and any spelling that shows up inside the
+		// rendered order items (a nested scalar correlating a bare
+		// generated-looking name keeps its legitimate outer owner) - is
+		// skipped forever within this stage.
+		cqCursor := 0
+		cqAllocated := map[string]struct{}{}
+		isWordByte := func(b byte) bool {
+			return b == '_' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+		}
+		var orderRenders []string
+		for _, item := range orders {
+			if item == nil || item.Expr == nil {
+				continue
+			}
+			orderRenders = append(orderRenders, fmt.Sprintf("%v", item.Expr))
+		}
+		qualifiedKeys := map[string]struct{}{}
 		for _, item := range orders {
 			if item == nil || item.Expr == nil {
 				continue
@@ -7300,7 +7347,19 @@ func ordinaryPaginationWrap(s *tree.Select, captureOrigins bool, exportOwner *tr
 					return false
 				}
 				un, okU := e.(*tree.UnresolvedName)
-				if !okU || un.Star || un.NumParts != 1 {
+				if !okU || un.Star {
+					return true
+				}
+				if un.NumParts == 2 && un.CStrParts[1] != nil {
+					qual, col := un.CStrParts[1].Compare(), un.ColName()
+					qkey := qual + "\x00" + col
+					if _, seenQ := qualifiedKeys[qkey]; !seenQ {
+						qualifiedKeys[qkey] = struct{}{}
+						needQualified = append(needQualified, [2]string{qual, col})
+					}
+					return true
+				}
+				if un.NumParts != 1 {
 					return true
 				}
 				if _, seen := needed[un.ColName()]; !seen {
@@ -7310,8 +7369,15 @@ func ordinaryPaginationWrap(s *tree.Select, captureOrigins bool, exportOwner *tr
 				return true
 			})
 		}
-		if len(needed) == 0 {
-			return nil, nil, nil, false
+		// An authored bare numeric constant in the ORDER list is an
+		// ORDINAL position: its meaning depends on the page's arity, and
+		// the carried slots extend that arity - a previously invalid
+		// position must never become valid through the carry (review
+		// 6102072944). Declining keeps the plain composition so the
+		// authored arity error surfaces exactly as before.
+		if len(needed) == 0 && len(needQualified) == 0 {
+
+			return nil, nil, nil, nil, false
 		}
 		// Proven local ownership resolves the terminal's ACTUAL bound FROM
 		// relations through the binder's own scoping - never against every
@@ -7344,29 +7410,24 @@ func ordinaryPaginationWrap(s *tree.Select, captureOrigins bool, exportOwner *tr
 				provided[nm] = struct{}{}
 			}
 		}
-		firstArmClause := func(stmt tree.SelectStatement) *tree.SelectClause {
-			for {
-				switch sNow := stmt.(type) {
-				case *tree.ParenSelect:
-					if sNow.Select == nil {
-						return nil
-					}
-					stmt = sNow.Select
-				case *tree.Select:
-					if sNow.Select == nil {
-						return nil
-					}
-					stmt = sNow.Select
-				case *tree.SelectClause:
-					return sNow
-				case *tree.UnionClause:
-					stmt = sNow.Left
-				default:
-					return nil
-				}
-			}
-		}
+		// Review 6102072944: a declaration body's own stars stay real outputs.
+		// declaredOutputs routes the CTE body through the SAME derived
+		// machinery the terminal FROM uses: the explicit sibling names plus
+		// every star's fall-through to the relations the body names (a bare
+		// star unfolds all of them, a qualified star just its qualifier), so
+		// a star-defined CTE contributes the columns its actual source
+		// exports - the first set arm for unions - exactly like an explicit
+		// a,b projection. The resolving guard keeps recursive CTE witnesses
+		// terminating when their star arm falls through their own name.
+		var resolveDerived func(sel *tree.Select)
+		resolvingCTEs := map[*tree.CTE]bool{}
 		declaredOutputs := func(cte *tree.CTE) {
+			if cte == nil {
+				return
+			}
+			if resolvingCTEs[cte] {
+				return
+			}
 			if cte.Name != nil && len(cte.Name.Cols) > 0 {
 				for _, col := range cte.Name.Cols {
 					if col != "" {
@@ -7376,9 +7437,9 @@ func ordinaryPaginationWrap(s *tree.Select, captureOrigins bool, exportOwner *tr
 				return
 			}
 			if body, okBody := cte.Stmt.(*tree.Select); okBody {
-				if scBody := firstArmClause(body); scBody != nil {
-					addOutputNames(scBody)
-				}
+				resolvingCTEs[cte] = true
+				defer delete(resolvingCTEs, cte)
+				resolveDerived(body)
 			}
 		}
 		var scopes []*tree.With
@@ -7403,19 +7464,57 @@ func ordinaryPaginationWrap(s *tree.Select, captureOrigins bool, exportOwner *tr
 		if region != nil && region.With != nil {
 			scopes = append(scopes, region.With)
 		}
+		// Review 6102072944 root concern: a declaration body's OWN nested WITH
+		// is its innermost scope - findCTE binds it before any enclosing
+		// holder or the physical catalog - and within any one WITH a body
+		// sees only its EARLIER siblings: a later same-name declaration is
+		// pending and must never capture (the binder's own masking). The
+		// nested stack below is threaded by resolveDerived while it descends
+		// each body, and every scope presentation is prefix-masked at the
+		// matched declaration, so x AS (WITH y ... SELECT y.* FROM y)
+		// contributes y's authored outputs - never an outer same-name
+		// physical or enclosing capture.
+		var nestedScopeStack []*tree.With
 		resolveRelation := func(name string) bool {
-			for _, scWith := range scopes {
+			for j := len(nestedScopeStack) - 1; j >= 0; j-- {
+				w := nestedScopeStack[j]
+				if w == nil {
+					continue
+				}
+				for ci, cte := range w.CTEs {
+					if cte == nil || cte.Name == nil || string(cte.Name.Alias) != name {
+						continue
+					}
+					stackSlot := j
+					nestedScopeStack[stackSlot] = &tree.With{CTEs: w.CTEs[:ci+1]}
+					declaredOutputs(cte)
+					nestedScopeStack[stackSlot] = w
+					return true
+				}
+			}
+			for si, scWith := range scopes {
 				if scWith == nil {
 					continue
 				}
-				for _, cte := range scWith.CTEs {
-					if cte == nil || cte.Name == nil {
+				for ci, cte := range scWith.CTEs {
+					if cte == nil || cte.Name == nil || string(cte.Name.Alias) != name {
 						continue
 					}
-					if string(cte.Name.Alias) == name {
-						declaredOutputs(cte)
-						return true
-					}
+					// The declaration body binds in its DEFINITION scope: the
+					// matched frame masked to its earlier siblings plus every
+					// frame OUTWARD of it. The scopes nesting CLOSER in the
+					// subject chain belong to consumers that lexically sit
+					// inside the terminal - a same-name inner consumer
+					// declaration must never hide the enclosing owner's
+					// exports when this body resolves its own stars.
+					savedScopes := scopes
+					definitionScopes := make([]*tree.With, 0, len(savedScopes)-si)
+					definitionScopes = append(definitionScopes, &tree.With{CTEs: scWith.CTEs[:ci+1]})
+					definitionScopes = append(definitionScopes, savedScopes[si+1:]...)
+					scopes = definitionScopes
+					declaredOutputs(cte)
+					scopes = savedScopes
+					return true
 				}
 			}
 			return false
@@ -7486,7 +7585,7 @@ func ordinaryPaginationWrap(s *tree.Select, captureOrigins bool, exportOwner *tr
 			}
 			return false
 		}
-		resolveDerived := func(sel *tree.Select) {
+		resolveDerived = func(sel *tree.Select) {
 			stmtD := tree.SelectStatement(sel)
 			for {
 				switch sNow := stmtD.(type) {
@@ -7498,6 +7597,12 @@ func ordinaryPaginationWrap(s *tree.Select, captureOrigins bool, exportOwner *tr
 				case *tree.Select:
 					if sNow.Select == nil {
 						return
+					}
+					if sNow.With != nil {
+						nestedScopeStack = append(nestedScopeStack, sNow.With)
+						defer func() {
+							nestedScopeStack = nestedScopeStack[:len(nestedScopeStack)-1]
+						}()
 					}
 					stmtD = sNow.Select
 				case *tree.UnionClause:
@@ -7634,21 +7739,21 @@ func ordinaryPaginationWrap(s *tree.Select, captureOrigins bool, exportOwner *tr
 		}
 		sc, okSc := terminal.Select.(*tree.SelectClause)
 		if !okSc || sc.Distinct || sc.GroupBy != nil || sc.From == nil {
-			return nil, nil, nil, false
+			return nil, nil, nil, nil, false
 		}
 		trimExprs := make([]tree.SelectExpr, 0, len(sc.Exprs))
 		projected := map[string]struct{}{}
 		for i := range sc.Exprs {
 			if sc.Exprs[i].Expr == nil {
-				return nil, nil, nil, false
+				return nil, nil, nil, nil, false
 			}
 			var nm string
 			switch expr := sc.Exprs[i].Expr.(type) {
 			case tree.UnqualifiedStar:
-				return nil, nil, nil, false
+				return nil, nil, nil, nil, false
 			case *tree.UnresolvedName:
 				if expr.Star {
-					return nil, nil, nil, false
+					return nil, nil, nil, nil, false
 				}
 				nm = expr.ColName()
 				if sc.Exprs[i].As != nil && sc.Exprs[i].As.Compare() != "" {
@@ -7660,7 +7765,7 @@ func ordinaryPaginationWrap(s *tree.Select, captureOrigins bool, exportOwner *tr
 				}
 			default:
 				if sc.Exprs[i].As == nil {
-					return nil, nil, nil, false
+					return nil, nil, nil, nil, false
 				}
 				nm = sc.Exprs[i].As.Compare()
 				trimExprs = append(trimExprs, tree.SelectExpr{Expr: tree.NewUnresolvedColName(nm), As: sc.Exprs[i].As})
@@ -7669,7 +7774,7 @@ func ordinaryPaginationWrap(s *tree.Select, captureOrigins bool, exportOwner *tr
 				nm = sc.Exprs[i].As.Compare()
 			}
 			if nm == "" {
-				return nil, nil, nil, false
+				return nil, nil, nil, nil, false
 			}
 			projected[nm] = struct{}{}
 		}
@@ -7682,12 +7787,69 @@ func ordinaryPaginationWrap(s *tree.Select, captureOrigins bool, exportOwner *tr
 				missing = append(missing, nm)
 			}
 		}
-		if len(missing) == 0 {
-			return nil, nil, nil, false
+		qualRenames := map[string]string{}
+		for _, qc := range needQualified {
+			qual, col := qc[0], qc[1]
+			// Review 6102072944 root finding: a projected bare name that
+			// SPELLS like col must not skip the qualified carry - the
+			// aliased projection and the qualified reference keep disjoint
+			// identities (SELECT a AS b never substitutes for x.b), and
+			// the hidden projection alias makes the carry collision-safe
+			// by construction.
+			saved := provided
+			provided = map[string]struct{}{}
+			// The qualifier must be proved on the subject's VISIBLE TERMINAL
+			// FROM entry (its effective name - the alias once aliased, else the
+			// origin table name); the entry's own resolution then supplies the
+			// declaration's schema, so a declared-but-unreferenced ghost CTE
+			// never proves anything and a genuinely outer alias stays outer.
+			qualLocal := sc != nil && sc.From != nil && resolveQualifiedStarSource(sc.From.Tables, qual)
+			_, qualHasCol := provided[col]
+			provided = saved
+			if qualLocal && qualHasCol {
+				// The proven qualified reference rides through its OWN hidden
+				// projection alias, and the alias selection is collision-aware:
+				// no authored projection heading, no bare name the synthetic
+				// ORDER actually references (an authored order reference of
+				// the same spelling keeps its enclosing correlation), and no
+				// earlier carried slot can ever own the generated spelling -
+				// the prefix alone is not reserved SQL syntax, so the choice
+				// must be proved for the reachable names of this scope.
+				cqAlias := ""
+				for {
+					cqAlias = fmt.Sprintf("ordinary_carry_q%d", cqCursor)
+					cqCursor++
+					_, projectedTaken := projected[cqAlias]
+					_, referencedTaken := needed[cqAlias]
+					_, allocatedTaken := cqAllocated[cqAlias]
+					textTaken := false
+					for _, rtxt := range orderRenders {
+						iAt := strings.Index(rtxt, cqAlias)
+						if iAt < 0 {
+							continue
+						}
+						rest := rtxt[iAt+len(cqAlias):]
+						if rest == "" || !isWordByte(rest[0]) {
+							textTaken = true
+							break
+						}
+					}
+					if !projectedTaken && !referencedTaken && !allocatedTaken && !textTaken {
+						break
+					}
+				}
+				cqAllocated[cqAlias] = struct{}{}
+				carryQualified = append(carryQualified, carryQualifiedCol{qual: qual, col: col, alias: cqAlias})
+				qualRenames[qual+"\x00"+col] = cqAlias
+			}
+		}
+		if len(missing) == 0 && len(carryQualified) == 0 {
+
+			return nil, nil, nil, nil, false
 		}
 		clone, memo := cloneTreeSelectCorrespondence(subject, capture)
 		if clone == nil {
-			return nil, nil, nil, false
+			return nil, nil, nil, nil, false
 		}
 		termClone := clone
 		for {
@@ -7699,12 +7861,19 @@ func ordinaryPaginationWrap(s *tree.Select, captureOrigins bool, exportOwner *tr
 		}
 		scClone, okClone := termClone.Select.(*tree.SelectClause)
 		if !okClone {
-			return nil, nil, nil, false
+			return nil, nil, nil, nil, false
 		}
 		for _, nm := range missing {
 			scClone.Exprs = append(scClone.Exprs, tree.SelectExpr{Expr: tree.NewUnresolvedColName(nm)})
 		}
-		return clone, memo, trimExprs, true
+		for _, cq := range carryQualified {
+			ref := &tree.UnresolvedName{NumParts: 2}
+			ref.CStrParts[1] = tree.NewCStr(cq.qual, 1)
+			ref.CStrParts[0] = tree.NewCStr(cq.col, 1)
+			scClone.Exprs = append(scClone.Exprs, tree.SelectExpr{Expr: ref, As: tree.NewCStr(cq.alias, 1)})
+		}
+		stageVisibleArity = len(sc.Exprs)
+		return clone, memo, trimExprs, qualRenames, true
 	}
 	for i := len(stages) - 1; i >= 0; i-- {
 		limit, orderBy := stages[i].limit, stages[i].orderBy
@@ -7807,11 +7976,16 @@ func ordinaryPaginationWrap(s *tree.Select, captureOrigins bool, exportOwner *tr
 		}
 		// The adoption declined for this stage - or the stage carries only a
 		// LIMIT - so the synthetic page below will compose over the authored
-		// region. Hosting must happen before that wrap: an unhosted WITH
-		// would let the tail attach s.With to the outermost enclosing page,
-		// placing the region's declaration outside its own scope for
-		// rebinds and captures.
-		hostEnclosingWith()
+		// region. Hosting stays before that wrap, but AFTER the carry: the
+		// proven-local carry must extend the authored subject itself while
+		// its terminal FROM owner is still reachable, and the hosted WITH
+		// carrier then wraps the carried clone - keeping the region's
+		// declaration inside its own scope for rebinds and captures, never
+		// outside on an enclosing page (review 6102072944: the own-limit
+		// subject reached the carry as a composed star page and lost its
+		// terminal outright; hosting after the carry restores the authored
+		// terminal while the ORDER scalar keeps its actual outer authored
+		// side of the WITH).
 		// Review 6100568489 follow-up: a declined ORDER can still reference
 		// names the authored subject's own scope owns but never projects -
 		// the unprojected local sort names this composition binds to the
@@ -7825,10 +7999,12 @@ func ordinaryPaginationWrap(s *tree.Select, captureOrigins bool, exportOwner *tr
 		// like the adoption path's, and restores the authored headings
 		// with a stage-local trim so no later authored stage ever sees the
 		// carried columns.
+		stageQualRenames = nil
+		stageVisibleArity = 0
 		carried := false
 		var stageTrimExprs []tree.SelectExpr
 		if capDeclined {
-			if clone, memo, trimForStage, ok := carryUnprojectedSortNames(inner, orderBy, captureOrigins, s, stageWith); ok {
+			if clone, memo, trimForStage, qualRenames, ok := carryUnprojectedSortNames(inner, orderBy, captureOrigins, s, stageWith); ok {
 				inner = clone
 				if captureOrigins && len(memo) > 0 {
 					if clauseMemo == nil {
@@ -7839,9 +8015,11 @@ func ordinaryPaginationWrap(s *tree.Select, captureOrigins bool, exportOwner *tr
 					}
 				}
 				stageTrimExprs = trimForStage
+				stageQualRenames = qualRenames
 				carried = true
 			}
 		}
+		hostEnclosingWith()
 		alias := tree.AliasClause{Alias: tree.Identifier(fmt.Sprintf("ordinary_cte_page_%d", i))}
 		// Review 6100568489: the synthetic page must own its own ORDER
 		// expressions. The binder qualifies references in place - already
@@ -7886,6 +8064,23 @@ func ordinaryPaginationWrap(s *tree.Select, captureOrigins bool, exportOwner *tr
 			} else {
 				orderClone.Expr = cloneTreeExprs(tree.Exprs{order.Expr})[0]
 			}
+			if len(stageQualRenames) > 0 {
+				walkGroupingSetOrderByExpr(orderClone.Expr, func(e tree.Expr) bool {
+					if _, isSub := e.(*tree.Subquery); isSub {
+						return false
+					}
+					un, okU := e.(*tree.UnresolvedName)
+					if !okU || un.NumParts != 2 || un.CStrParts[1] == nil {
+						return true
+					}
+					if alias, rewrite := stageQualRenames[un.CStrParts[1].Compare()+"\x00"+un.ColName()]; rewrite {
+						un.NumParts = 1
+						un.CStrParts[1] = nil
+						un.CStrParts[0] = tree.NewCStr(alias, 1)
+					}
+					return true
+				})
+			}
 			wrappedOrderBy[i] = &orderClone
 		}
 
@@ -7911,6 +8106,14 @@ func ordinaryPaginationWrap(s *tree.Select, captureOrigins bool, exportOwner *tr
 		}
 		if stageWith != nil && i == len(stages)-1 {
 			wrapped.With = stageWith
+		}
+		if carried && stageVisibleArity > 0 {
+			if builder.syntheticPageVisibleArity == nil {
+				builder.syntheticPageVisibleArity = map[*tree.SelectClause]int{}
+			}
+			if wsc, okW := wrapped.Select.(*tree.SelectClause); okW {
+				builder.syntheticPageVisibleArity[wsc] = stageVisibleArity
+			}
 		}
 		inner = wrapped
 		pages = append(pages, wrapped)
@@ -8071,7 +8274,7 @@ func (builder *QueryBuilder) bindCte(
 		// equivalent derived-table nest.
 		if ctx.legacyCTEScope {
 			bodyForBinding = s
-		} else if wrapped, pages, clauseMemo, rewritten := ordinaryPaginationWrap(fullBody, ctx.captureViewStarExpansion, nil, nil, func(tn *tree.TableName) []string {
+		} else if wrapped, pages, clauseMemo, rewritten := ordinaryPaginationWrap(builder, fullBody, ctx.captureViewStarExpansion, nil, nil, func(tn *tree.TableName) []string {
 			return builder.catalogRelationColumns(ctx, tn)
 		}); rewritten {
 			unregisterSyntheticPages := builder.registerSyntheticPages(pages)
@@ -8395,7 +8598,7 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 			withStmt = paren.Select
 		}
 		if withStmt != nil {
-			if wrapped, pages, clauseMemo, rewritten := ordinaryPaginationWrap(withStmt, ctx.captureViewStarExpansion, owner, rootSelect, func(tn *tree.TableName) []string {
+			if wrapped, pages, clauseMemo, rewritten := ordinaryPaginationWrap(builder, withStmt, ctx.captureViewStarExpansion, owner, rootSelect, func(tn *tree.TableName) []string {
 				return builder.catalogRelationColumns(ctx, tn)
 			}, enclosing...); rewritten {
 				unregisterSyntheticPages := builder.registerSyntheticPages(pages)
@@ -11627,6 +11830,9 @@ func (builder *QueryBuilder) bindSelectClause(
 	if ctx != nil && builder.syntheticPageClauses[clause] {
 		pageStarRegistered = !ctx.syntheticPageStar
 		ctx.syntheticPageStar = true
+		if n, okN := builder.syntheticPageVisibleArity[clause]; okN {
+			ctx.ordinaryVisibleArity = n
+		}
 	}
 	defer func() {
 		if pageStarRegistered {

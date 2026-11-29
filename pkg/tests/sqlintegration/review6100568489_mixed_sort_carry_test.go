@@ -253,7 +253,14 @@ func TestReview6100568489StoredViewReopenRegression(t *testing.T) {
 		vsPreRows, vsPreCols, e3 := runQ(reopenConn, "select * from r6095_sort_db.vs6100568489")
 		require.NoError(t, e3)
 		require.Equal(t, []string{"a"}, vsPreCols)
-		require.Equal(t, []int{1}, vsPreRows, "the un-carried declension keeps its prior binding")
+		// Review 6102072944 converged the two findings here: the carry now
+		// REACHES this shape's authored terminal (the own-limit fix stopped
+		// the composed star carrier from shadowing it), and finding 1's own
+		// rule - a star-defined source contributes the columns its actual
+		// owner exports - makes the derived (select * from vtab) genuinely
+		// supply b, so the authored local binding replaces the prior
+		// outer-bound answer that the accidental carrier decline produced.
+		require.Equal(t, []int{2}, vsPreRows, "the star-derived terminal's authored local b carries through the composition")
 		vsPersistedPre := persisted(reopenConn, "r6095_sort_db.vs6100568489")
 		require.NotContains(t, vsPersistedPre, "ordinary_cte_page", "no synthetic pagination alias persists")
 		_, err = reopenConn.ExecContext(rt, "alter table r6095_sort_db.vtab add column w int")
@@ -795,5 +802,295 @@ func TestReview6100568489PublishedViewSubscriberCarry(t *testing.T) {
 		var acctCount int
 		require.NoError(t, sys.QueryRowContext(rt, "select count(*) from mo_catalog.mo_account where account_name in ('pub6095acc', 'sub6095acc')").Scan(&acctCount))
 		require.Zero(t, acctCount, "both accounts are gone before release")
+	})
+}
+
+// Review 6102072944 (finding 1): the star-defined CTE subject keeps its
+// locally bound sort column. WITH x AS (SELECT * FROM (...t)) exports the
+// columns its actual source exports - the carrier consults the same derived
+// resolution the terminal FROM uses - so the authored local b both exists
+// for the order and never leaks: the answer stays the authored 2 with o.b=0
+// enclosing, stays 2 with NO enclosing b at all, and the row-dependent
+// multiplicative discriminator flips to the authored-local answer (which
+// proves the binding identity beyond an additive constant). The qualified
+// outer control keeps its genuine correlation exactly.
+func TestReview6102072944StarCarriedCTEOutput(t *testing.T) {
+	runSQLIntegration(t, func(cluster embed.Cluster) {
+		rt, rc := context.WithTimeout(t.Context(), 3*time.Minute)
+		defer rc()
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		_, err = db.ExecContext(rt, "create database if not exists r6095_sort_db")
+		require.NoError(t, err)
+		defer cleanupSQLIntegration(t, cn, "drop database if exists r6095_sort_db")
+		for _, ddl := range []string{
+			"create table if not exists r6095_sort_db.k147x (v int)",
+			"delete from r6095_sort_db.k147x",
+			"insert into r6095_sort_db.k147x values (-1)",
+		} {
+			_, err = db.ExecContext(rt, ddl)
+			require.NoError(t, err)
+		}
+		conn, cerr := db.Conn(rt)
+		require.NoError(t, cerr)
+		defer conn.Close()
+		_, uerr := conn.ExecContext(rt, "use r6095_sort_db")
+		require.NoError(t, uerr, "the pinned session selects the fixture database")
+		runQ := func(sqlText string) ([]int, []string) {
+			qctx, qc := context.WithTimeout(rt, 20*time.Second)
+			defer qc()
+			rows, qerr := conn.QueryContext(qctx, sqlText)
+			require.NoError(t, qerr, "the authored shape must bind")
+			defer rows.Close()
+			headings, herr := rows.Columns()
+			require.NoError(t, herr)
+			var got []int
+			for rows.Next() {
+				var v int
+				require.NoError(t, rows.Scan(&v))
+				got = append(got, v)
+			}
+			require.NoError(t, rows.Err())
+			return got, headings
+		}
+		base := "select ((with x as (select * from (select 1 as a, 2 as b union all select 2 as a, 1 as b) t) (with k147x as (select 1 as v) select a from x) order by (case when b = 0 then a else -a end) %s (select max(v) from k147x) limit 2) limit 1) as a %s"
+		rows, headings := runQ(fmt.Sprintf(base, "+", "from (select 0 as b) o"))
+		require.Equal(t, []int{2}, rows, "the enclosing o.b must not steal the authored local b")
+		require.Equal(t, []string{"a"}, headings, "the carried sort input never broadens the projection")
+		rows, headings = runQ(fmt.Sprintf(base, "+", ""))
+		require.Equal(t, []int{2}, rows, "with no enclosing b at all the authored local b still sorts")
+		require.Equal(t, []string{"a"}, headings)
+		rows, headings = runQ(fmt.Sprintf(base, "*", "from (select 0 as b) o"))
+		require.Equal(t, []int{1}, rows, "the row-dependent multiplicative key proves the local binding identity")
+		require.Equal(t, []string{"a"}, headings)
+		corr := "select ((with x as (select * from (select 1 as a, 2 as b union all select 2 as a, 1 as b) t) (with k147x as (select 1 as v) select a from x) order by (case when o.b = 0 then a else -a end) + (select max(v) from k147x) limit 2) limit 1) as a from (select 0 as b) o"
+		rows, headings = runQ(corr)
+		require.Equal(t, []int{1}, rows, "the genuinely correlated qualified outer reference keeps its actual outer owner")
+		require.Equal(t, []string{"a"}, headings)
+	})
+}
+
+// Review 6102072944 (findings :7280 and the root's nested-WITH ownership
+// concern): the qualified local sort reference survives the synthetic page
+// as the SAME owner - x.b binds the authored x across the boundary, an
+// enclosing FROM alias x with a different b never steals it, a genuinely
+// correlated o.b stays on its actual outer source, and a nested declaration
+// body's OWN WITH (y) is the innermost owner for its stars, so x defined via
+// (WITH y AS (...) SELECT y.* FROM y) contributes exactly the columns its
+// authored source exports - never a same-name physical or enclosing capture.
+func TestReview6102072944QualifiedNestedCarry(t *testing.T) {
+	runSQLIntegration(t, func(cluster embed.Cluster) {
+		rt, rc := context.WithTimeout(t.Context(), 3*time.Minute)
+		defer rc()
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		_, err = db.ExecContext(rt, "create database if not exists r6095_sort_db")
+		require.NoError(t, err)
+		defer cleanupSQLIntegration(t, cn, "drop database if exists r6095_sort_db")
+		for _, ddl := range []string{
+			"create table if not exists r6095_sort_db.k147x (v int)",
+			"create table if not exists r6095_sort_db.y (v int)",
+			"delete from r6095_sort_db.k147x",
+			"delete from r6095_sort_db.y",
+			"insert into r6095_sort_db.k147x values (-1)",
+			"insert into r6095_sort_db.y values (-5)",
+		} {
+			_, err = db.ExecContext(rt, ddl)
+			require.NoError(t, err)
+		}
+		conn, cerr := db.Conn(rt)
+		require.NoError(t, cerr)
+		defer conn.Close()
+		_, uerr := conn.ExecContext(rt, "use r6095_sort_db")
+		require.NoError(t, uerr, "the pinned session selects the fixture database")
+		runQ := func(sqlText string) ([]int, []string) {
+			qctx, qc := context.WithTimeout(rt, 20*time.Second)
+			defer qc()
+			rows, qerr := conn.QueryContext(qctx, sqlText)
+			require.NoError(t, qerr, "the authored shape must bind")
+			defer rows.Close()
+			headings, herr := rows.Columns()
+			require.NoError(t, herr)
+			var got []int
+			for rows.Next() {
+				var v int
+				require.NoError(t, rows.Scan(&v))
+				got = append(got, v)
+			}
+			require.NoError(t, rows.Err())
+			return got, headings
+		}
+		key := "case when %s = 0 then a else -a end"
+		base := "select ((with x as (select * from (select 1 as a, 2 as b union all select 2 as a, 1 as b) t) (with k147x as (select 1 as v) select a from x) order by (" + key + ") + (select max(v) from k147x) limit 2) limit 1) as a %s"
+		rows, headings := runQ(fmt.Sprintf(base, "x.b", "from (select 0 as b) x"))
+		require.Equal(t, []int{2}, rows, "the enclosing same-alias x with a different b must not steal the authored local x.b")
+		require.Equal(t, []string{"a"}, headings)
+		rows, headings = runQ(fmt.Sprintf(base, "x.b", ""))
+		require.Equal(t, []int{2}, rows, "with no enclosing x at all the authored local x.b still sorts")
+		require.Equal(t, []string{"a"}, headings)
+		corr := "select ((with x as (select * from (select 1 as a, 2 as b union all select 2 as a, 1 as b) t) (with k147x as (select 1 as v) select a from x) order by (case when o.b = 0 then a else -a end) + (select max(v) from k147x) limit 2) limit 1) as a from (select 0 as b) o"
+		rows, headings = runQ(corr)
+		require.Equal(t, []int{1}, rows, "the genuinely correlated qualified outer reference keeps its actual outer owner")
+		require.Equal(t, []string{"a"}, headings)
+		nested := "select ((with x as (with y as (select 1 as a, 2 as b union all select 2 as a, 1 as b) select y.* from y) (with k147x as (select 1 as v) select a from x) order by (case when b = 0 then a else -a end) + (select max(v) from k147x) limit 2) limit 1) as a from (select 0 as b) o"
+		rows, headings = runQ(nested)
+		require.Equal(t, []int{2}, rows, "the nested declaration body's own WITH is the innermost star owner, so the authored b carries")
+		require.Equal(t, []string{"a"}, headings)
+		nestedAlias := "select ((with x as (with y as (select 1 as a, 2 as b union all select 2 as a, 1 as b) select y.a as a, y.b as bb from y) (with k147x as (select 1 as v) select a from x) order by (case when bb = 0 then a else -a end) + (select max(v) from k147x) limit 2) limit 1) as a from (select 0 as b) o"
+		rows, headings = runQ(nestedAlias)
+		require.Equal(t, []int{2}, rows, "the explicit sibling output plus the nested y ownership both ride out of the declaration")
+		require.Equal(t, []string{"a"}, headings)
+	})
+}
+
+// Review 6102072944 (finding :7204 and the root's P2 follow-ups): the exact
+// own-limit top-level subject keeps its authored local sort input across the
+// capture-declined composition - additive [2,1], the row-dependent physical
+// sign flip [1,2]/[2,1], the no-shadow control and a deterministic own-LIMIT
+// boundary - and the qualified local sort references keep their identities:
+// a pure-qualified order carries, an unused ghost CTE never substitutes for a
+// genuinely outer alias, coexisting local members bind their own qualifiers,
+// and a projected alias shadowing the bare spelling never merges identities.
+func TestReview6102072944OwnLimitQualifiedCarry(t *testing.T) {
+	runSQLIntegration(t, func(cluster embed.Cluster) {
+		rt, rc := context.WithTimeout(t.Context(), 3*time.Minute)
+		defer rc()
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		_, err = db.ExecContext(rt, "create database if not exists r6095_sort_db")
+		require.NoError(t, err)
+		defer cleanupSQLIntegration(t, cn, "drop database if exists r6095_sort_db")
+		for _, ddl := range []string{
+			"create table if not exists r6095_sort_db.k147x (v int)",
+			"delete from r6095_sort_db.k147x",
+			"insert into r6095_sort_db.k147x values (-1)",
+		} {
+			_, err = db.ExecContext(rt, ddl)
+			require.NoError(t, err)
+		}
+		conn, cerr := db.Conn(rt)
+		require.NoError(t, cerr)
+		defer conn.Close()
+		_, uerr := conn.ExecContext(rt, "use r6095_sort_db")
+		require.NoError(t, uerr, "the pinned session selects the fixture database")
+		expectMySQLErr := func(sqlText string, num int) {
+			qctx, qc := context.WithTimeout(rt, 20*time.Second)
+			defer qc()
+			rowsE, qerr := conn.QueryContext(qctx, sqlText)
+			if qerr == nil {
+				defer rowsE.Close()
+				require.NoError(t, rowsE.Err(), "an unexpectedly successful shape must still surface clean rows")
+			}
+			require.Error(t, qerr)
+			me, okM := qerr.(*mysql.MySQLError)
+			require.True(t, okM, "the typed driver error")
+			require.EqualValues(t, num, me.Number)
+		}
+
+		runQ := func(sqlText string) ([]int, []string) {
+			qctx, qc := context.WithTimeout(rt, 20*time.Second)
+			defer qc()
+			rows, qerr := conn.QueryContext(qctx, sqlText)
+			require.NoError(t, qerr, "the authored shape must bind")
+			defer rows.Close()
+			headings, herr := rows.Columns()
+			require.NoError(t, herr)
+			var got []int
+			for rows.Next() {
+				var v int
+				require.NoError(t, rows.Scan(&v))
+				got = append(got, v)
+			}
+			require.NoError(t, rows.Err())
+			return got, headings
+		}
+		p3 := "with x as (select 1 as a, 2 as b union all select 2 as a, 1 as b), k147x as (select 1 as v) select a from x limit 2"
+		rows, headings := runQ("(" + p3 + ") order by b + (select max(v) from k147x)")
+		require.Equal(t, []int{2, 1}, rows, "the exact review additive keeps the authored local b")
+		require.Equal(t, []string{"a"}, headings)
+		rows, headings = runQ("(" + p3 + ") order by b * (select max(v) from k147x)")
+		require.Equal(t, []int{1, 2}, rows, "the multiplicative key flips on the physical -1")
+		require.Equal(t, []string{"a"}, headings)
+		_, derr := conn.ExecContext(rt, "update k147x set v = 1")
+		require.NoError(t, derr)
+		rows, headings = runQ("(" + p3 + ") order by b * (select max(v) from k147x)")
+		require.Equal(t, []int{2, 1}, rows, "the physical +1 flip returns the authored order")
+		require.Equal(t, []string{"a"}, headings)
+		_, derr = conn.ExecContext(rt, "update k147x set v = -1")
+		require.NoError(t, derr)
+		p3NoShadow := "with x as (select 1 as a, 2 as b union all select 2 as a, 1 as b) select a from x limit 2"
+		rows, headings = runQ("(" + p3NoShadow + ") order by b + (select max(v) from k147x)")
+		require.Equal(t, []int{2, 1}, rows, "without the declared collision the same page composes")
+		require.Equal(t, []string{"a"}, headings)
+		p3Limit1 := "with x as (select 1 as a, 2 as b union all select 2 as a, 1 as b), k147x as (select 1 as v) select a from x limit 1"
+		rows, headings = runQ("(" + p3Limit1 + ") order by b + (select max(v) from k147x)")
+		require.Len(t, rows, 1, "the own-LIMIT window keeps exactly one row")
+		require.Contains(t, []int{1, 2}, rows[0], "the unordered union window stays membership-stable without a row-order assumption")
+		require.Equal(t, []string{"a"}, headings)
+		p3Limit0 := "with x as (select 1 as a, 2 as b union all select 2 as a, 1 as b), k147x as (select 1 as v) select a from x limit 0"
+		rows, headings = runQ("(" + p3Limit0 + ") order by b + (select max(v) from k147x)")
+		require.Empty(t, rows, "the deterministic no-row window composes to no rows")
+		require.Equal(t, []string{"a"}, headings)
+		singleRow := "with x as (select 5 as a, 7 as b), k147x as (select 1 as v) select a from x limit 1"
+		rows, headings = runQ("(" + singleRow + ") order by b + (select max(v) from k147x)")
+		require.Equal(t, []int{5}, rows, "the deterministic single-eligible-row window keeps its authored row")
+		require.Equal(t, []string{"a"}, headings)
+		base := "select ((with x as (select * from (select 1 as a, 2 as b union all select 2 as a, 1 as b) t) (with k147x as (select 1 as v) select a from x) order by %s + (select max(v) from k147x) limit 2) limit 1) as a %s"
+		rows, headings = runQ(fmt.Sprintf(base, "x.b", "from (select 0 as b) x"))
+		require.Equal(t, []int{2}, rows, "a pure-qualified order plus the colliding scalar carries x.b")
+		require.Equal(t, []string{"a"}, headings)
+		ghost := "select ((with x as (select * from (select 1 as a, 2 as b union all select 2 as a, 1 as b) t) (with o as (select 0 as b) (with k147x as (select 1 as v) select a from x)) order by (case when o.b = 0 then a else -a end) + (select max(v) from k147x) limit 2) limit 1) as a from (select 5 as b) o"
+		rows, headings = runQ(ghost)
+		require.Equal(t, []int{2}, rows, "the unused ghost CTE never substitutes for the genuine outer alias o")
+		require.Equal(t, []string{"a"}, headings)
+		xy := "select ((with x as (select * from (select 1 as a, 2 as b union all select 2 as a, 1 as b) t) (with x as (select 1 as a, 2 as b union all select 2 as a, 1 as b) (with y as (select 1 as a, 1 as b union all select 2 as a, 9 as b) (with k147x as (select 1 as v) select x.a as a from x join y on x.a = y.a) order by y.b + (select max(v) from k147x) limit 2)) order by b + (select max(v) from k147x) limit 2) limit 1) as a from (select 0 as b) o"
+		rows, headings = runQ(xy)
+		require.Equal(t, []int{1}, rows, "the coexisting local y.b binds its own qualifier, not the sibling x.b")
+		require.Equal(t, []string{"a"}, headings)
+		coll := "select ((with x as (select * from (select 1 as a, 2 as b union all select 2 as a, 1 as b) t) (with k147x as (select 1 as v) select a as b from x) order by x.b + (select max(v) from k147x) limit 2) limit 1) as a from (select 0 as b) o"
+		rows, headings = runQ(coll)
+		require.Equal(t, []int{2}, rows, "a projected alias shadowing the bare spelling never merges identities with x.b")
+		require.Equal(t, []string{"a"}, headings)
+		q0coll := "select ((with x as (select * from (select 1 as a, 2 as b union all select 2 as a, 1 as b) t) (with k147x as (select 1 as v) select a as ordinary_carry_q0 from x) order by x.b + (select max(v) from k147x) limit 2) limit 1) as a from (select 0 as b) o"
+		rows, headings = runQ(q0coll)
+		require.Equal(t, []int{2}, rows, "the hidden alias selection never collides with an authored projection of the same spelling")
+		require.Equal(t, []string{"a"}, headings)
+		ordTie := "(with x as (select 1 as a, 2 as b union all select 2 as a, 1 as b), k147x as (select 1 as v) select a from x limit 2) order by x.b * 0 + (select max(v) from k147x), 1"
+		rows, headings = runQ(ordTie)
+		require.Equal(t, []int{1, 2}, rows, "a tied first key makes the valid positional 1 the deterministic tie-break, proving the authored position binds")
+		require.Equal(t, []string{"a"}, headings)
+		ordInvalidSuffix := "(with x as (select 1 as a, 2 as b union all select 2 as a, 1 as b), k147x as (select 1 as v) select a from x limit 2) order by x.b + (select max(v) from k147x), 2"
+		expectMySQLErr(ordInvalidSuffix, 1149)
+		ordValid := "(with x as (select 1 as a, 2 as b union all select 2 as a, 1 as b), k147x as (select 1 as v) select a from x limit 2) order by x.b + (select max(v) from k147x), 1"
+		rows, headings = runQ(ordValid)
+		require.Equal(t, []int{2, 1}, rows, "a valid positional key keeps the carried x.b and binds the authored ordinal position")
+		require.Equal(t, []string{"a"}, headings)
+		ordInvalidFirst := "(with x as (select 1 as a, 2 as b union all select 2 as a, 1 as b), k147x as (select 1 as v) select a from x limit 2) order by 2, x.b + (select max(v) from k147x)"
+		expectMySQLErr(ordInvalidFirst, 1149)
+		ordDecimal := "(with x as (select 1 as a, 2 as b union all select 2 as a, 1 as b), k147x as (select 1 as v) select a from x limit 2) order by x.b + (select max(v) from k147x), 1.5"
+		rows, headings = runQ(ordDecimal)
+		require.Equal(t, []int{2, 1}, rows, "a decimal second key stays a constant, never a positional or an over-declined carry")
+		require.Equal(t, []string{"a"}, headings)
+		reg1Reuse := "select ((with x as (select * from (select 1 as a, 2 as b union all select 2 as a, 1 as b) t), y as (select 1 as a, 1 as b union all select 2 as a, 9 as b) (with k147x as (select 1 as v) select x.a as ordinary_carry_q0 from x join y on x.a = y.a) order by x.b + (select max(v) from k147x), y.b limit 2) limit 1) as a from (select 0 as b) o"
+		rows, headings = runQ(reg1Reuse)
+		require.Equal(t, []int{2}, rows, "two same-stage qualified carries reserve distinct hidden aliases behind an authored same-spelling projection")
+		require.Equal(t, []string{"a"}, headings)
+		g2inner := "select ((with y as (select 1 as a, 2 as b union all select 2 as a, 1 as b), x as (select * from y) (with y as (select 9 as a), k147x as (select 1 as v) select a from x) order by (case when b = 0 then a else -a end) + (select max(v) from k147x) limit 2) limit 1) as a from (select 0 as b) o"
+		rows, headings = runQ(g2inner)
+		require.Equal(t, []int{2}, rows, "the inner consumer's same-name declaration never hides the definition owner's exports")
+		require.Equal(t, []string{"a"}, headings)
+		g2absent := "select ((with y as (select 1 as a, 2 as b union all select 2 as a, 1 as b), x as (select * from y) (with y as (select 9 as a), k147x as (select 1 as v) select a from x) order by (case when b = 0 then a else -a end) + (select max(v) from k147x) limit 2) limit 1) as a"
+		rows, headings = runQ(g2absent)
+		require.Equal(t, []int{2}, rows, "the definition-scope b binds locally, with or without the enclosing o.b")
+		require.Equal(t, []string{"a"}, headings)
 	})
 }
