@@ -240,9 +240,23 @@ type retryStorage struct {
 	fails int
 }
 
+// roomHeld returns 1 when the request ctx runs under holds its room, else 0.
+func roomHeld(ctx context.Context) int {
+	r, _ := ctx.Value(requestKey{}).(*requestRoom)
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.held {
+		return 1
+	}
+	return 0
+}
+
 func (r *retryStorage) Stat(ctx context.Context, key string) (int64, error) {
 	return DoWithRetryContext(ctx, "stat", func() (int64, error) {
-		r.held = append(r.held, heldRoom(r.g))
+		r.held = append(r.held, roomHeld(ctx))
 		if len(r.held) <= r.fails {
 			return 0, io.ErrUnexpectedEOF
 		}
