@@ -1,0 +1,75 @@
+name: Read MatrixOne CS capacity once (no dispatch)
+on:
+  push:
+    branches: [weilu-runner-test]
+    paths: [.github/workflows/coverage-capacity-inventory-once.yaml]
+
+permissions:
+  contents: read
+
+jobs:
+  inventory:
+    if: >-
+      github.repository == 'matrixorigin/matrixone' && github.actor == 'Ariznawlll' &&
+      github.event_name == 'push' && github.ref == 'refs/heads/weilu-runner-test' &&
+      github.run_attempt == 1 && github.event.before == 'c38881645fcdc4802c784bbc0461396a4837ab5a'
+    runs-on: ubuntu-latest
+    environment: ci
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        site: [JED, MTY, MNL2, RUH]
+    steps:
+      - name: Load only the pinned CI 506 inventory reader
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: matrixorigin/CI
+          ref: 06c7f6267ea6e5cef0a87da0096ebebe600d2091
+          path: candidate
+          sparse-checkout: scripts/coverage_cs_capacity.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Read the selected site with GET-only capacity queries
+        timeout-minutes: 3
+        env:
+          PROBE_SITE: ${{ matrix.site }}
+          PROBE_CONFIG: ${{ secrets[format('CS_COVERAGE_CAPACITY_KUBECONFIG_{0}', matrix.site)] }}
+        run: |
+          python3 -I - <<'PY'
+          import importlib.util
+          import json
+          import os
+          import time
+
+          spec = importlib.util.spec_from_file_location('capacity', 'candidate/scripts/coverage_cs_capacity.py')
+          cap = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(cap)
+          site = os.environ['PROBE_SITE'].lower()
+          if site not in cap.SITES or cap.SNAPSHOT_SECONDS != 120 or cap.KUBECONFIG_PARSE_SECONDS != 10:
+              raise SystemExit('Unexpected trial configuration')
+
+          def report(state, **fields):
+              print('CAPACITY_INVENTORY_ONCE ' + json.dumps({'site': site, 'state': state, **fields}), flush=True)
+
+          raw = os.environ.get('PROBE_CONFIG')
+          if not raw:
+              report('missing')
+              raise SystemExit(1)
+          started = time.monotonic()
+          try:
+              rows = cap.site_offer(site, {'kubeconfig': raw}, cap.kube_reader)
+          except Exception:
+              rows = None  # Do not emit any exception or credential details.
+          seconds = round(time.monotonic() - started, 2)
+          if rows is None:
+              report('inventory_unavailable', seconds=seconds)
+              raise SystemExit(1)
+          if not rows:
+              report('no_verified_pools_for_site', seconds=seconds)
+              raise SystemExit(1)
+          if any(row['pool'] not in cap.POOLS or not row['pool'].startswith(f'cs-{site}-') for row in rows):
+              report('unexpected_pool', seconds=seconds)
+              raise SystemExit(1)
+          report('capacity_read_ok', seconds=seconds, has_spare=any(row['slots'] > row['pending'] for row in rows))
+          PY
