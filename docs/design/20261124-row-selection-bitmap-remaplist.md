@@ -264,16 +264,44 @@ Measured with `BenchmarkStorageSearchChain` (readutil): a persisted block of 819
 
 | case (sorted block) | main | bitmaps | allocated |
 | --- | --- | --- | --- |
-| `pk = c` | 2.5 µs | 3.0 µs | 1.9 → 2.1 KB |
-| `pk in (16)` | 3.2 µs | 4.5 µs | 2.2 → 2.1 KB |
-| `pk in (16)`, deletes | 7.7 µs | 4.9 µs | 2.2 → 2.1 KB |
-| range, 82 rows | 2.8 µs | 3.9 µs | 2.6 → 2.1 KB |
-| range, 4096 rows | 18.1 µs | 8.0 µs | 35 → 2.1 KB |
-| range, 4096 rows, deletes | 51.7 µs | 19.7 µs | 35 → 2.1 KB |
-| `pk >= c`, 4096 rows | 27.6 µs | 12.7 µs | 130 → 2.1 KB |
-| two ranges OR-ed, 1600 rows | 15.7 µs | 5.8 µs | 81 → 2.1 KB |
+| `pk = c` | 2.5 µs | 2.8 µs | 1.9 → 2.0 KB |
+| `pk in (16)` | 3.2 µs | 3.7 µs | 2.2 → 2.0 KB |
+| `pk in (16)`, deletes | 7.7 µs | 4.1 µs | 2.2 → 2.0 KB |
+| range, 82 rows | 2.8 µs | 2.8 µs | 2.6 → 2.0 KB |
+| range, 4096 rows | 18.2 µs | 7.4 µs | 35 → 2.0 KB |
+| range, 4096 rows, deletes | 51.2 µs | 17.8 µs | 35 → 2.0 KB |
+| `pk >= c`, 4096 rows | 27.9 µs | 12.1 µs | 130 → 2.0 KB |
+| two ranges OR-ed, 1600 rows | 15.7 µs | 4.9 µs | 81 → 2.0 KB |
 
-On unsorted blocks (linear searches) every case is 2–51% faster. Every read allocates the same 2.1 KB. The one loss is a sorted lookup that selects only a few rows and has no deletes: it pays about 0.5–1.3 µs to allocate, clear and free the 1 KB search bitmap and to gather by mask. A one-row result gathers by `UnionOne`.
+On unsorted blocks (linear searches) every case is 1–53% faster, and every read allocates the same 2.0 KB. The search bitmap comes from objectio's reusable bitmap pool (`GetSearchBitmap`). The one loss is a sorted point or IN lookup without deletes, at about 0.3–0.5 µs. Most of that is the gather's scan for the few set bits among a block's 128 words.
+
+### Mask gather (issue #33444)
+
+`UnionByMask` had a fixed cost of about 330 ns even for one row (`BenchmarkMaskGatherByCount`, 8192 rows). Three sources:
+
+- **`CountRange`.** It counted the whole mask when the mask's own count already answers.
+- **Per-word branching.** Every word was read through an indirect reader, including the all-zero words.
+- **No early stop.** The loop kept scanning after the last selected row.
+
+The gather now works as follows:
+
+- **Owned words.** It reads an owned mask's words directly, with the last word's tail clear taken out of the loop, and stops once every selected row is copied.
+- **Per-word strategy.** It picks one for each nonzero word:
+  - a full word is one copy;
+  - a sparse word (under 16 rows) is the plain loop, inline;
+  - a word that is mostly runs (a range result) copies run by run;
+  - a dense scattered word is split into two 32-row halves. Their `x &= x-1` chains are independent, so the CPU overlaps them (loop unrolling for ILP).
+
+| rows selected of 8192 | list `Union` | mask before | mask after |
+| --- | --- | --- | --- |
+| 1 | 7 ns | 324 ns | 29 ns |
+| 16 scattered | 12 ns | 350 ns | 79 ns |
+| 64 scattered | 35 ns | 374 ns | 127 ns |
+| 128 in one run | 70 ns | 367 ns | 45 ns |
+| 1024 in one run | 539 ns | 463 ns | 173 ns |
+| 4096 scattered | 2.1 µs | 4.1 µs | 2.6 µs |
+
+A hybrid was tried: gather a selection of up to K rows by position, from a list collected out of the mask. At K = 32, and at smaller K, it lost or tied against the optimized mask path at every count, for both int64 and varchar. Collecting the positions takes the same word scan the gather does, and then adds a second pass. A hybrid that pays off would have to keep a small selection as a list inside `Bitmap` itself, so that no word scan is needed. That changes the Gobra-verified core and every bitmap user, and it would save at most the 20–60 ns scan per gathered column. It is left as an open question.
 
 ## Risks and open questions
 ## Risks and open questions

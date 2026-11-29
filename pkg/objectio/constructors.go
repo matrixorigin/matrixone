@@ -518,11 +518,6 @@ func copyCachedVector(
 				"object column row mask selects rows past [0, %d)", source.Length(),
 			)
 		}
-		if mask.Count() == 1 {
-			// A point lookup: one row, no pass over the mask words.
-			row, _ := mask.First()
-			return toVec.UnionOne(&source, int64(row), mp)
-		}
 		return toVec.UnionByMask(&source, mask, mp)
 	}
 	for _, sel := range sels {

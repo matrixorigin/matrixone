@@ -114,7 +114,11 @@ func ReadDataByFilter(
 		if stats != nil {
 			stats.StorageFilterInputRows += uint64(rows)
 		}
-		if err = out.InitWithSize(int64(rows), mp.Base()); err != nil {
+		pool := mp.Base()
+		if owned := out.MPool(); owned != nil {
+			pool = owned // out keeps its pool and words
+		}
+		if err = out.InitWithSize(int64(rows), pool); err != nil {
 			return
 		}
 		searchFunc(cacheVectors, out)
@@ -284,11 +288,11 @@ func blockDataRead(
 	var (
 		// sels is the storage search result: nil without a search, else the
 		// visible matching rows of the block.
-		sels    *bitmap.Bitmap
-		selsBuf bitmap.Bitmap
-		err     error
+		sels       *bitmap.Bitmap
+		selsHandle objectio.Bitmap
+		err        error
 	)
-	defer selsBuf.Free()
+	defer objectio.ReleaseSearchBitmap(&selsHandle)
 
 	searchFunc := filter.DecideSearchFunc(info.IsSorted())
 	var topStats *objectio.IndexReaderTopStats
@@ -333,6 +337,9 @@ func blockDataRead(
 	}
 
 	if searchFunc != nil {
+		if selsHandle, err = objectio.GetSearchBitmap(int(info.MetaLocation().Rows())); err != nil {
+			return err
+		}
 		if err = ReadDataByFilter(
 			ctx,
 			tableName,
@@ -345,7 +352,7 @@ func blockDataRead(
 			filter.CachedSearch,
 			info.IsSorted() && !filter.HasFakePK,
 			cacheVectors,
-			&selsBuf,
+			selsHandle.Bitmap(),
 			mp,
 			fs,
 			topStats,
@@ -353,7 +360,7 @@ func blockDataRead(
 		); err != nil {
 			return err
 		}
-		sels = &selsBuf
+		sels = selsHandle.Bitmap()
 		v2.TxnSelReadFilterTotal.Observe(1.0)
 
 		if sels.IsEmpty() {

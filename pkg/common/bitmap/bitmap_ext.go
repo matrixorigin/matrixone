@@ -598,6 +598,13 @@ func (n *Bitmap) First() (uint64, bool) {
 	if n.IsEmpty() {
 		return 0, false
 	}
+	// An owned bitmap's words hold no bits past Len (TailClear): the first
+	// nonzero word has the row.
+	for i, w := range n.OwnedWords() {
+		if w != 0 {
+			return uint64(64*i + bits.TrailingZeros64(w)), true
+		}
+	}
 	itr := n.IteratorValue()
 	return itr.Next(), true
 }
