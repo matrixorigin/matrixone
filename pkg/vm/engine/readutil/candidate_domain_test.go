@@ -194,7 +194,7 @@ func TestByteCandidateReaderAndPKResults(t *testing.T) {
 				persisted, err := ConstructBlockPKFilter(false, base, nil)
 				require.NoError(t, err)
 				require.True(t, persisted.Valid)
-				require.Equal(t, tc.want, persisted.SortedSearchFunc(containers.Vectors{*input}))
+				require.Equal(t, tc.want, readSearchRows(persisted.SortedSearchFunc, containers.Vectors{*input}))
 				if persisted.Cleanup != nil {
 					defer persisted.Cleanup()
 				}
