@@ -85,13 +85,10 @@ type serverConn struct {
 	conn net.Conn
 	// connID is the proxy connection ID, which is not useful in most case.
 	connID uint32
-	// expectedConnID is the ID in the ExtraInfo sent on this connection.
-	expectedConnID uint32
-	sentExtraInfo  bool
 	// mysqlProto is used to build handshake info.
 	mysqlProto *frontend.MysqlProtocolImpl
-	// rebalancer is used to track connections between proxy and server.
-	rebalancer *rebalancer
+	// manager is set when the router registers this backend, before publishing it.
+	manager *connManager
 	// tunnelOwner linearizes terminal Close with cache-generation rebinding.
 	// The backend may outlive its originating tunnel while cached, but it must
 	// have exactly one manager/tunnel owner at every instant.
@@ -116,14 +113,6 @@ type serverConn struct {
 }
 
 var _ ServerConn = (*serverConn)(nil)
-
-type contextHandshakeHandler interface {
-	HandleHandshakeContext(
-		ctx context.Context,
-		handshakeResp *frontend.Packet,
-		timeout time.Duration,
-	) (*frontend.Packet, error)
-}
 
 type contextStmtExecutor interface {
 	ExecStmtContext(
@@ -237,24 +226,22 @@ const (
 // newServerConn creates a connection to CN server.
 func newServerConn(
 	cn *CNServer,
-	tun *tunnel,
 	r *rebalancer,
 	timeout time.Duration,
 	allocators ...frontend.Allocator,
-) (ServerConn, error) {
+) (*serverConn, error) {
 	return newServerConnContext(
-		context.Background(), cn, tun, r, timeout, allocators...,
+		context.Background(), cn, r, timeout, allocators...,
 	)
 }
 
 func newServerConnContext(
 	ctx context.Context,
 	cn *CNServer,
-	tun *tunnel,
 	r *rebalancer,
 	timeout time.Duration,
 	allocators ...frontend.Allocator,
-) (ServerConn, error) {
+) (*serverConn, error) {
 	var logger *zap.Logger
 	var diagnosticLogger *logutil.RateLimitedLogger
 	if r != nil && r.logger != nil {
@@ -280,13 +267,9 @@ func newServerConnContext(
 		cnServer:         cn,
 		conn:             c,
 		connID:           nextServerConnID(),
-		expectedConnID:   cn.connID,
-		sentExtraInfo:    true,
-		rebalancer:       r,
 		createTime:       time.Now(),
 		diagnosticLogger: diagnosticLogger,
 	}
-	s.tunnelOwner.tun = tun
 	fp := config.FrontendParameters{}
 	fp.SetDefaultValues()
 	pu := config.NewParameterUnit(&fp, nil, nil, nil)
@@ -314,6 +297,13 @@ func newServerConnContext(
 	return s, nil
 }
 
+// register records manager ownership after the handshake and before publication.
+func (s *serverConn) register(manager *connManager, tun *tunnel) {
+	manager.connect(s.cnServer, tun)
+	s.manager = manager
+	s.tunnelOwner.tun = tun
+}
+
 // wrappedConn wraps the connection to disconnect from connection manager.
 type wrappedConn struct {
 	net.Conn
@@ -338,7 +328,7 @@ func (s *serverConn) ConnID() uint32 {
 // RawConn implements the ServerConn interface.
 func (s *serverConn) RawConn() net.Conn {
 	if s != nil && s.conn != nil {
-		if s.cnServer != nil && s.rebalancer != nil {
+		if s.manager != nil {
 			return &wrappedConn{
 				Conn: s.conn,
 				closeFn: func() {
@@ -429,8 +419,8 @@ func (s *serverConn) rebindTunnel(next *tunnel) bool {
 	if old == next {
 		return true
 	}
-	if s.rebalancer != nil {
-		s.rebalancer.connManager.rebind(s.cnServer, old, next)
+	if s.manager != nil {
+		s.manager.rebind(s.cnServer, old, next)
 	}
 	s.tunnelOwner.tun = next
 	return true
@@ -446,8 +436,8 @@ func (s *serverConn) closeTunnelOwnership() {
 		return
 	}
 	s.tunnelOwner.closed = true
-	if s.rebalancer != nil {
-		s.rebalancer.connManager.disconnect(s.cnServer, s.tunnelOwner.tun)
+	if s.manager != nil {
+		s.manager.disconnect(s.cnServer, s.tunnelOwner.tun)
 	}
 	s.tunnelOwner.tun = nil
 }
