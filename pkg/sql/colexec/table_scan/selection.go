@@ -39,7 +39,8 @@ type selectionState struct {
 	// keep, pred and dep evaluate the reader filter's predicate chain over a
 	// block: keep is the result over the block's rows, pred one predicate's
 	// TRUE rows over the rows still kept, and dep the composition of the two.
-	// They are allocated from the scan's pool and returned in reset.
+	// They are allocated from the process pool, kept across Reset and
+	// returned in free.
 	keep, pred, dep bitmap.Bitmap
 	physical        batch.Batch
 	compact         *batch.Batch
@@ -186,11 +187,10 @@ func (s *selectionState) reset() {
 	if s.compact != nil {
 		s.compact.CleanOnlyData()
 	}
-	// Nothing reads the reader filter's result after Reset: return the
-	// scratch words to the pool of the execution that allocated them.
-	s.keep.Free()
-	s.pred.Free()
-	s.dep.Free()
+	// keep, pred and dep keep their words across Reset, as compact does,
+	// so a reused scan (a cached prepared statement runs one per execution)
+	// does not allocate them again for every query. free returns them, and
+	// the filters re-home them when the process pool changes.
 }
 
 func (s *selectionState) free(mp *mpool.MPool) {
