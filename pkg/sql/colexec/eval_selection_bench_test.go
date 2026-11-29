@@ -91,6 +91,7 @@ func BenchmarkEvalSelection(b *testing.B) {
 					}
 				}
 				sel := boolSelection(bools)
+				b.Cleanup(sel.Free)
 				executor, err := NewExpressionExecutor(proc, e.expr())
 				require.NoError(b, err)
 				defer executor.Free()

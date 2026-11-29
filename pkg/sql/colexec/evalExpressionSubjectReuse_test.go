@@ -878,13 +878,15 @@ func BenchmarkORLikeSubjectReuseBatch(b *testing.B) {
 							mask[i] = i%2 == 0
 						}
 					}
-					_, err = executor.Eval(proc, batches, boolSelection(mask))
+					sel := boolSelection(mask)
+					b.Cleanup(sel.Free)
+					_, err = executor.Eval(proc, batches, sel)
 					require.NoError(b, err)
 					b.ReportAllocs()
 					b.SetBytes(int64(len(values[0]) * rows))
 					b.ResetTimer()
 					for range b.N {
-						if _, err := executor.Eval(proc, batches, boolSelection(mask)); err != nil {
+						if _, err := executor.Eval(proc, batches, sel); err != nil {
 							b.Fatal(err)
 						}
 					}
