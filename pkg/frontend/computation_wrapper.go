@@ -851,6 +851,16 @@ func initExecuteStmtParamWithResolverInSession(
 		prepareStmt.needsRebuild = false
 	}
 
+	// A rebuilt plan and its old cached compile must never be paired, even
+	// when this execution expires before its new compile starts.
+	hadStaleCompile := needRebuild && prepareStmt.compile != nil
+	if hadStaleCompile {
+		prepareStmt.compile.FreeOperator()
+		prepareStmt.compile.SetIsPrepare(false)
+		prepareStmt.compile.Release()
+		prepareStmt.compile = nil
+	}
+
 	if err := startMaxExecutionForPlan(execCtx, preparePlan.Plan); err != nil {
 		return nil, nil, nil, "", false, err
 	}
@@ -864,12 +874,7 @@ func initExecuteStmtParamWithResolverInSession(
 	// query); recompiling would fail with ErrCantCompileForPrepare on every
 	// execution, so leave it to the regular compile path (isPrepare=false).
 	// See: https://github.com/matrixorigin/matrixone/issues/25614
-	if needRebuild && prepareStmt.compile != nil {
-		prepareStmt.compile.FreeOperator()
-		prepareStmt.compile.SetIsPrepare(false)
-		prepareStmt.compile.Release()
-		prepareStmt.compile = nil
-
+	if hadStaleCompile {
 		executionIntent := querySchedulingIntentForStatementWithSQLMode(
 			owner, originSQL, prepareStmt.schedulingSQLMode)
 		if !executionSes.IsBackgroundSession() && canCachePreparedMetadataCompile(prepareStmt.PrepareStmt) {

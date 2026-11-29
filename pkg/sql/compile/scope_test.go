@@ -241,6 +241,12 @@ func TestReadOnlySelectPlanUsesReachableEffects(t *testing.T) {
 	save := makeBuiltinExpr(function.SAVE_FILE)
 	query.Nodes[1].RowsetData = &plan.RowsetData{Cols: []*plan.ColData{{Data: []*plan.RowsetExpr{{Expr: save}}}}}
 	require.False(t, IsReadOnlySelectPlan(p), "a VALUES row can have side effects")
+
+	query.Nodes[1].RowsetData = nil
+	query.Nodes[0].ProjectList = []*plan.Expr{makeBuiltinExpr(function.FAULT_INJECT)}
+	require.False(t, IsReadOnlySelectPlan(p), "administrative commands can mutate process state")
+	query.Nodes[0].ProjectList = []*plan.Expr{makeBuiltinExpr(function.PYTHON_UDF)}
+	require.False(t, IsReadOnlySelectPlan(p), "external code can write outside the transaction")
 }
 
 func TestCompileProjectionUserLevelLockSingleRemoteScopeMergesToCoordinator(t *testing.T) {

@@ -23,6 +23,7 @@ import (
 
 	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -724,6 +725,32 @@ func TestInitExecuteStmtParamUsesTxnSnapshotAfterRebuild(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, snapshot, prepareStmt.Ts)
 	require.Equal(t, ses.getDDLVersion(), prepareStmt.ddlVersion)
+}
+
+func TestTimedPreparedRebuildDiscardsStaleCompile(t *testing.T) {
+	ses, prepared, cw, execCtx := newPreparedExecuteEnv(t, 101)
+	defer prepared.Close()
+	oldPlan := prepared.PreparePlan
+	prepared.compile = compile.NewCompile("", "", prepared.Sql, "", "", nil,
+		cw.proc, prepared.PrepareStmt, false, nil, time.Now())
+	prepared.needsRebuild = true
+
+	limit := &selectExecutionLimit{
+		deadline:   time.Now().Add(-time.Second),
+		timeoutErr: moerr.NewQueryTimeout(execCtx.reqCtx),
+	}
+	execCtx.selectExecutionLimit = limit
+	_, _, _, _, _, err := initExecuteStmtParam(execCtx, ses, cw, nil, prepared.Name)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.True(t, moerr.IsMoErrCode(limit.finish(err), moerr.ErrQueryTimeout))
+	execCtx.selectExecutionLimit = nil
+	require.NotSame(t, oldPlan, prepared.PreparePlan)
+	require.Nil(t, prepared.compile)
+
+	cached, bound, _, _, _, err := initExecuteStmtParam(execCtx, ses, cw, nil, prepared.Name)
+	require.NoError(t, err)
+	require.Nil(t, cached)
+	require.Same(t, prepared.PreparePlan.GetDcl().GetPrepare().Plan, bound)
 }
 
 func TestInitExecuteStmtParamRetriesStalePreparedPlan(t *testing.T) {
