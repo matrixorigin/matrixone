@@ -5004,9 +5004,18 @@ func appendCheckDef(
 
 	binder := NewGeneratedColBinder(ddlExpressionContext(ctx, ctx.GetContext()), colNames, colTypes)
 	binder.enableCanonicalNameConstValueCast()
+	binder.enableDisplayMySQLSpecialTypes()
 	checkExpr, err := binder.bindPersistedExpr(canonicalClause.Exprs[0].Expr, 0, true)
 	if err != nil {
 		return err
+	}
+	// A bare ENUM/SET column as the CHECK root keeps its raw storage reference:
+	// CHECK(e)/CHECK(s) evaluates the same MySQL numeric truth on the stored
+	// ordinal/bitmap the raw reference always carried, and the persisted
+	// expression for that root stays identical to the markerless form,
+	// including a SET member list.
+	if raw, unwrapped := bareColumnDisplayRootToStorageRef(canonicalClause.Exprs[0].Expr, checkExpr, colNames, colTypes); unwrapped {
+		checkExpr = raw
 	}
 	if err = preservePersistedFormatCompatibility(ctx.GetContext(), checkExpr); err != nil {
 		return err
@@ -5044,6 +5053,57 @@ func appendCheckDef(
 		OriginSql: originSQL,
 	})
 	return nil
+}
+
+// bareColumnDisplayRootToStorageRef reverses the display wrapper binding adds
+// to a CHECK root that is exactly one bare ENUM/SET column reference. It
+// fires only when the canonical expression is that column (optionally
+// parenthesized), when the bound root is that column's own display wrapper,
+// and when the wrapper carries the column's exact declaration; the returned
+// reference keeps the full stored type, so the persisted markerless shape
+// (including a SET member list) is unchanged. Every other root, including an
+// explicitly authored conversion, is returned untouched.
+func bareColumnDisplayRootToStorageRef(astRoot tree.Expr, bound *plan.Expr, colNames []string, colTypes []plan.Type) (*plan.Expr, bool) {
+	name := astRoot
+	for {
+		paren, isParen := name.(*tree.ParenExpr)
+		if !isParen {
+			break
+		}
+		name = paren.Expr
+	}
+	col, ok := name.(*tree.UnresolvedName)
+	if !ok || col.NumParts > 1 {
+		return bound, false
+	}
+	index := -1
+	for i, c := range colNames {
+		if c == col.ColName() {
+			index = i
+			break
+		}
+	}
+	if index < 0 || index >= len(colTypes) || !isEnumOrSetPlanType(&colTypes[index]) {
+		return bound, false
+	}
+	fn := bound.GetF()
+	if fn == nil || fn.Func == nil {
+		return bound, false
+	}
+	if fn.Func.ObjName != moEnumCastIndexToValueFun && fn.Func.ObjName != moSetCastIndexToValueFun {
+		return bound, false
+	}
+	if len(fn.Args) != 2 || fn.Args[0] == nil || fn.Args[1] == nil {
+		return bound, false
+	}
+	if fn.Args[0].GetLit() == nil || fn.Args[0].GetLit().GetSval() != colTypes[index].Enumvalues {
+		return bound, false
+	}
+	colRef := fn.Args[1].GetCol()
+	if colRef == nil || colRef.RelPos != 0 || int(colRef.ColPos) != index {
+		return bound, false
+	}
+	return DeepCopyExpr(fn.Args[1]), true
 }
 
 func formatCheckConstraintExpr(expr tree.Expr) string {
@@ -5109,7 +5169,10 @@ func validateCheckExpr(ctx context.Context, tableDef *TableDef, expr *plan.Expr,
 				e.F.Func.ObjName,
 			)
 		}
-		if err := checkExprForVolatileFunc(ctx, expr); err != nil {
+		// CHECK binding wraps each ENUM/SET column reference with the
+		// deterministic display conversions; exactly those wrapper nodes pass
+		// the gate while every other volatile function keeps its rejection.
+		if err := checkExprForVolatileFuncWithDisplayConversions(ctx, expr, true); err != nil {
 			return moerr.NewInvalidInputf(
 				ctx,
 				"check constraint cannot contain a non-deterministic function",

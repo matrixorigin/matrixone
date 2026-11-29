@@ -474,6 +474,46 @@ func isEnumOrSetPlanType(typ *plan.Type) bool {
 	return isEnumPlanType(typ) || isSetPlanType(typ)
 }
 
+// generatedColBinderDisplayOptIn reports whether the binder currently binding
+// is a GeneratedColBinder that opted into synthesizing ENUM/SET display
+// wrappers. Only that owner's CHECK and generated-column trees contain the
+// wrappers the context-free structural recovery recognizes; every other
+// BindContext-free caller that keeps the opt-in off - functional-index
+// validation binds raw references - runs the original default path untouched.
+func (b *baseBinder) generatedColBinderDisplayOptIn() bool {
+	if b == nil {
+		return false
+	}
+	gc, ok := b.impl.(*GeneratedColBinder)
+	return ok && gc.displayMySQLSpecialTypes
+}
+
+// binderInjectedMySQLSpecialTypeDisplayRef reports whether expr is exactly the
+// display wrapper binding synthesizes around one raw stored ENUM/SET column
+// reference — cast_index_to_value / cast_index_to_set_value carrying that
+// column's own member declaration — and returns the wrapped stored reference.
+// Any other shape, including an explicitly authored conversion whose operand
+// binds as another wrapper or a non-column, is not a binder-injected wrapper.
+func binderInjectedMySQLSpecialTypeDisplayRef(expr *plan.Expr) (*plan.Expr, bool) {
+	if expr == nil {
+		return nil, false
+	}
+	fn := expr.GetF()
+	if fn == nil || fn.Func == nil || len(fn.Args) != 2 || fn.Args[0] == nil || fn.Args[1] == nil {
+		return nil, false
+	}
+	if fn.Func.ObjName != moEnumCastIndexToValueFun && fn.Func.ObjName != moSetCastIndexToValueFun {
+		return nil, false
+	}
+	if fn.Args[1].GetCol() == nil || !isEnumOrSetPlanType(&fn.Args[1].Typ) {
+		return nil, false
+	}
+	if fn.Args[0].GetLit() == nil || fn.Args[0].GetLit().GetSval() != fn.Args[1].Typ.Enumvalues {
+		return nil, false
+	}
+	return fn.Args[1], true
+}
+
 // makeInsertIgnoreMySQLSpecialTypeConstExpr implements MySQL's INSERT IGNORE
 // coercion for literal YEAR values. ENUM/SET use runtime conversion so their
 // diagnostics and the current execution's SQL mode are preserved. BIT coercion
@@ -1011,19 +1051,28 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForNumericContractWithProvenance(
 				continue
 			}
 			// The display-wrapper recovery below needs the BindContext's
-			// provenance machinery; the standalone DDL expression binders carry
-			// none (their ENUM references arrive raw), and the recovery helper
-			// no-ops for them. The explicit storage-truth normalization ahead
-			// stays context-aware: it applies only to a raw ENUM operand and the
-			// statement's mode scalar gates it, so both the SELECT path and
-			// the DDL-generated-column path hand the bool-checker family a
-			// BOOL-typed operand.
+			// provenance machinery. The structural fallback belongs only to
+			// binders that opted into synthesizing their own display wrappers
+			// (CHECK and generated-column binding): those trees recover the
+			// stored reference from exactly the injected shape, while every
+			// other BindContext-free caller - functional-index validation
+			// binds raw references - keeps the default path untouched. The
+			// explicit storage-truth normalization ahead stays context-aware:
+			// it applies only to a raw ENUM operand and the statement's mode
+			// scalar gates it, so the SELECT path and the DDL paths hand the
+			// bool-checker family the same BOOL-typed operand, and a
+			// native-mode statement keeps the base checker's rejection
+			// byte-identically.
 			recovered := args[i]
 			if b != nil && b.ctx != nil {
 				var recoveryErr error
 				recovered, recoveryErr = b.mysqlSpecialBooleanTruthyOperand(ctx, args[i])
 				if recoveryErr != nil {
 					return nil, recoveryErr
+				}
+			} else if b.generatedColBinderDisplayOptIn() {
+				if raw, injected := binderInjectedMySQLSpecialTypeDisplayRef(args[i]); injected {
+					recovered = raw
 				}
 			}
 			// AND/OR/XOR/NOT and the IS TRUE/FALSE family bind through checkers

@@ -29,6 +29,13 @@ type GeneratedColBinder struct {
 	baseBinder
 	colNames []string
 	colTypes []plan.Type
+	// displayMySQLSpecialTypes binds ENUM/SET column references with the same
+	// SQL-visible label wrapper ordinary query binding produces
+	// (cast_index_to_value / cast_index_to_set_value), unless the surrounding
+	// numeric/bitwise context requested raw storage. Only CHECK constraints
+	// and generated-column expressions opt in; functional-index consumers
+	// keep the raw storage binding they already persist.
+	displayMySQLSpecialTypes bool
 }
 
 func NewGeneratedColBinder(sysCtx context.Context, colNames []string, colTypes []plan.Type) *GeneratedColBinder {
@@ -45,6 +52,10 @@ func (b *GeneratedColBinder) enableCanonicalNameConstValueCast() {
 	b.allowCanonicalNameConstValueCast = true
 }
 
+func (b *GeneratedColBinder) enableDisplayMySQLSpecialTypes() {
+	b.displayMySQLSpecialTypes = true
+}
+
 func (b *GeneratedColBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*plan.Expr, error) {
 	return b.baseBindExpr(astExpr, depth, isRoot)
 }
@@ -56,7 +67,7 @@ func (b *GeneratedColBinder) BindColRef(astExpr *tree.UnresolvedName, _ int32, _
 	col := astExpr.ColName()
 	for i, c := range b.colNames {
 		if c == col {
-			return &plan.Expr{
+			ref := &plan.Expr{
 				Typ: b.colTypes[i],
 				Expr: &plan.Expr_Col{
 					Col: &plan.ColRef{
@@ -64,7 +75,17 @@ func (b *GeneratedColBinder) BindColRef(astExpr *tree.UnresolvedName, _ int32, _
 						ColPos: int32(i),
 					},
 				},
-			}, nil
+			}
+			// Mirror baseBinder.BindColRef's context-sensitive ENUM/SET binding:
+			// binding a displayed reference adds the label wrapper carrying this
+			// column's own declaration, while a numeric/bitwise context that set
+			// bindRawMySQLSpecialType keeps the stored ordinal/bitmap. The shared
+			// function-argument machinery recovers raw storage for numeric and
+			// boolean-truth contracts afterwards, exactly as in ordinary SELECT.
+			if !b.displayMySQLSpecialTypes || b.bindRawMySQLSpecialType || !isEnumOrSetPlanType(&b.colTypes[i]) {
+				return ref, nil
+			}
+			return makeEnumOrSetDisplayValue(b.GetContext(), ref)
 		}
 	}
 	return nil, moerr.NewBadFieldErrorf(b.GetContext(), "invalid input: column '%s' does not exist or cannot be referenced by a generated column", astExpr.ColNameOrigin())

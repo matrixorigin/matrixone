@@ -108,10 +108,20 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 			// NOT evaluates its operand with MySQL numeric truth, so the
 			// stored ENUM ordinal or SET bitmap must survive both the display
 			// wrapper and the display-typed reference a GROUP BY flattening
-			// leaves behind. Unrelated operands pass through unchanged.
+			// leaves behind. Unrelated operands pass through unchanged. The
+			// provenance recovery needs the BindContext machinery; the
+			// structural fallback belongs only to binders that synthesize
+			// their own display wrappers (opted-in CHECK and generated-column
+			// binding), so every other BindContext-free caller keeps the
+			// default bind path exactly as it was.
 			expr, err = b.mysqlSpecialBooleanTruthyOperand(b.GetContext(), expr)
 			if err != nil {
 				return
+			}
+			if b.generatedColBinderDisplayOptIn() {
+				if raw, injected := binderInjectedMySQLSpecialTypeDisplayRef(expr); injected {
+					expr = raw
+				}
 			}
 			// NOT binds through the expression-plan entry, whose checker only
 			// consults the general implicit-cast table - base keeps no
