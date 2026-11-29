@@ -1296,11 +1296,42 @@ func yearWindowFrameIntegerDistance(ctx context.Context, proc *process.Process, 
 	if e.GetLit() != nil && e.GetLit().Isnull {
 		return e, nil
 	}
-	name := "floor"
-	if roundsUp {
-		name = "ceiling"
+	if !roundsUp {
+		// Floor maps every negative offset to a negative distance, so the
+		// executor's non-negative RANGE validation already rejects the
+		// original value.
+		return bindFuncExprImplByPlanExpr(ctx, proc, "floor", []*plan.Expr{e}, true, nil, nil, false)
 	}
-	return bindFuncExprImplByPlanExpr(ctx, proc, name, []*plan.Expr{e}, true, nil, nil, false)
+	// Ceiling is the directional reduction for valid offsets, but it lifts
+	// every negative offset in (-1, 0) to zero, which slips past the
+	// executor's non-negative validation as a silently widened frame
+	// (review 6103000588). Guard the reduction on the original bound value:
+	// a negative parameter or literal reduces to -1 and takes the
+	// established "window RANGE frame bound must be a finite non-negative
+	// numeric value" rejection, while valid offsets keep their exact
+	// ceiling.
+	negative, err := bindFuncExprImplByPlanExpr(ctx, proc, "<",
+		[]*plan.Expr{e, makeYearFrameGuardLiteral(0)}, true, nil, nil, false)
+	if err != nil {
+		return nil, err
+	}
+	ceiling, err := bindFuncExprImplByPlanExpr(ctx, proc, "ceiling", []*plan.Expr{e}, true, nil, nil, false)
+	if err != nil {
+		return nil, err
+	}
+	return bindFuncExprImplByPlanExpr(ctx, proc, "if",
+		[]*plan.Expr{negative, makeYearFrameGuardLiteral(-1), ceiling}, true, nil, nil, false)
+}
+
+// makeYearFrameGuardLiteral builds the signed guard literal for the
+// integer-distance reduction: the comparison zero against the bound's own
+// domain and the fixed negative distance that routes a rejected bound
+// into the executor's established non-negative validation.
+func makeYearFrameGuardLiteral(v int64) *plan.Expr {
+	return &plan.Expr{
+		Typ:  types.T_int64.ToType().PlanType(),
+		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: v}}},
+	}
 }
 
 // makeYearFrameConstValue binds one numeric YEAR frame bound through the

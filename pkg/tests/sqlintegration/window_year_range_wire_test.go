@@ -339,6 +339,106 @@ func TestYearNumericRangeWireContracts(t *testing.T) {
 			}
 		})
 
+		t.Run("year negative prepared bound rejects and recovers one handle", func(t *testing.T) {
+			// The integer-distance reduction must not lift a negative offset
+			// across zero (review 6103000588): a prepared -0.1 bound takes the
+			// established non-negative RANGE rejection in both rounding
+			// orientations, the same handle stays usable afterwards, typed
+			// DECIMAL(65,20) parameters reject the same way, and valid
+			// fractional/integral offsets keep their exact rows.
+			execSQLRequire(t, ctx, db, "create table rf4(id int primary key, k year, v int)")
+			execSQLRequire(t, ctx, db, "insert into rf4 values (1,2020,10),(2,2021,20)")
+			n := func(v int64) sql.NullInt64 { return sql.NullInt64{Int64: v, Valid: true} }
+			rejected := func(t *testing.T, err error) {
+				t.Helper()
+				require.Error(t, err, "negative RANGE offset must be rejected")
+				require.ErrorContains(t, err,
+					"window RANGE frame bound must be a finite non-negative numeric value")
+			}
+			checkRows := func(t *testing.T, label string, rows *sql.Rows, want []sql.NullInt64) {
+				t.Helper()
+				defer rows.Close()
+				for i, w := range want {
+					require.True(t, rows.Next(), "row %d of %s", i, label)
+					var id int64
+					var s sql.NullInt64
+					require.NoError(t, rows.Scan(&id, &s))
+					require.Equal(t, int64(i+1), id, label)
+					require.Equal(t, w, s, label)
+				}
+				require.False(t, rows.Next())
+				require.NoError(t, rows.Err())
+			}
+			execSQLRequire(t, ctx, db,
+				"PREPARE stn1 FROM 'SELECT id, SUM(v) OVER(ORDER BY k RANGE BETWEEN ? PRECEDING AND CURRENT ROW) AS s FROM rf4 ORDER BY id'")
+			defer execSQLRequire(t, ctx, db, "DEALLOCATE PREPARE stn1")
+			for _, tc := range []struct {
+				param string
+				fail  bool
+				want  []sql.NullInt64
+			}{
+				{"-0.1", true, nil},
+				{"CAST(-0.7 AS DECIMAL(65,20))", true, nil},
+				{"CAST(-1.7 AS DECIMAL(65,20))", true, nil},
+				{"0.75", false, []sql.NullInt64{n(10), n(20)}},
+				{"1", false, []sql.NullInt64{n(10), n(30)}},
+				{"CAST(0.99999999999999999999 AS DECIMAL(65,20))", false, []sql.NullInt64{n(10), n(20)}},
+			} {
+				execSQLRequire(t, ctx, db, "SET @p = "+tc.param)
+				rows, err := db.QueryContext(ctx, "EXECUTE stn1 USING @p")
+				if tc.fail {
+					rejected(t, err)
+					continue
+				}
+				require.NoError(t, err, tc.param)
+				checkRows(t, "stn1 @p="+tc.param, rows, tc.want)
+			}
+			execSQLRequire(t, ctx, db,
+				"PREPARE stn2 FROM 'SELECT id, SUM(v) OVER(ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND ? PRECEDING) AS s FROM rf4 ORDER BY id'")
+			defer execSQLRequire(t, ctx, db, "DEALLOCATE PREPARE stn2")
+			for _, tc := range []struct {
+				param string
+				fail  bool
+				want  []sql.NullInt64
+			}{
+				{"-0.1", true, nil},
+				{"CAST(-0.7 AS DECIMAL(65,20))", true, nil},
+				{"0.1", false, []sql.NullInt64{{}, n(10)}},
+				{"0.75", false, []sql.NullInt64{{}, n(10)}},
+				{"1", false, []sql.NullInt64{{}, n(10)}},
+			} {
+				execSQLRequire(t, ctx, db, "SET @p = "+tc.param)
+				rows, err := db.QueryContext(ctx, "EXECUTE stn2 USING @p")
+				if tc.fail {
+					rejected(t, err)
+					continue
+				}
+				require.NoError(t, err, tc.param)
+				checkRows(t, "stn2 @p="+tc.param, rows, tc.want)
+			}
+			// Parameter binding mode: the binary-protocol prepared statement
+			// rejects the negative value on the affected END orientation and
+			// recovers on the same handle with distinct positive results.
+			stmt, err := db.PrepareContext(ctx,
+				"SELECT id, SUM(v) OVER(ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND ? PRECEDING) AS s FROM rf4 ORDER BY id")
+			require.NoError(t, err)
+			defer stmt.Close()
+			negativeRows, err := stmt.QueryContext(ctx, -0.1)
+			if negativeRows != nil {
+				func() {
+					defer negativeRows.Close()
+					require.NoError(t, negativeRows.Err())
+				}()
+			}
+			rejected(t, err)
+			rows, err := stmt.QueryContext(ctx, 0.75)
+			require.NoError(t, err)
+			checkRows(t, "binary end @p=0.75", rows, []sql.NullInt64{{}, n(10)})
+			rows, err = stmt.QueryContext(ctx, 1.25)
+			require.NoError(t, err)
+			checkRows(t, "binary end @p=1.25", rows, []sql.NullInt64{{}, {}})
+		})
+
 		rejected := func(t *testing.T, q string) {
 			t.Helper()
 			_, err := db.ExecContext(ctx, q)
