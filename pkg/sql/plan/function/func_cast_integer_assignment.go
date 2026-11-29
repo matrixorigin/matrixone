@@ -200,9 +200,7 @@ func binaryToIntegerAssignment[I constraints.Integer](ctx context.Context, proc 
 	}
 	maximum := maxBitValue(bits)
 	for row := range length {
-		var raw []byte
-		isNull := true
-		raw, isNull = source.GetStrValue(uint64(row))
+		raw, isNull := source.GetStrValue(uint64(row))
 		if isNull {
 			if err := result.Append(zero, true); err != nil {
 				return err
