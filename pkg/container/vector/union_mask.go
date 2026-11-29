@@ -101,14 +101,21 @@ func gatherFixedByMask[T any](v, w *Vector, mask *bitmap.Bitmap, rows, out, cnt 
 			if word == 0 {
 				continue
 			}
-			if bits.OnesCount64(word) < 16 {
-				// A sparse word, the common word of a search result: the
-				// plain loop, inline. Its bounds checks cost less than setting
-				// up the check-free views gatherWord uses for dense words.
+			// The common words of a search result, inline. The sparsest
+			// test comes first: it is the most common word and gets one
+			// comparison.
+			n := bits.OnesCount64(word)
+			if n < maskViewMinRows {
 				for base := 64 * i; word != 0; word &= word - 1 {
 					dst[out] = src[base+bits.TrailingZeros64(word)]
 					out++
 				}
+				continue
+			}
+			if n < 16 {
+				// Every word before the last covers 64 rows of src.
+				gatherSparseView(dst[out:out+n], (*[64]T)(src[64*i:64*i+64]), word)
+				out += n
 				continue
 			}
 			out = gatherWord(dst, src, word, 64*i, out)
@@ -135,27 +142,25 @@ func gatherFixedByMask[T any](v, w *Vector, mask *bitmap.Bitmap, rows, out, cnt 
 // copies run by run; a dense scattered word is split into two independent
 // chains (see BenchmarkMaskGatherByCount).
 //
-// The dense loops index a 64-row array view of src with a masked bit
-// position and range over the exact destination rows, so they carry no
-// bounds checks. Setting the views up costs two checks per word, more than a
-// sparse word's per-row checks, so the sparse loop keeps them.
+// Words of maskViewMinRows rows or more are read through a 64-row array view
+// of src indexed by a masked bit position and written to a destination slice
+// of exactly the selected rows, so their per-row loops carry no bounds
+// checks. Setting the views up costs two checks per word, more than a word of
+// fewer rows saves, so those keep the plain loop.
 func gatherWord[T any](dst, src []T, word uint64, base, out int) int {
 	if word == ^uint64(0) {
 		return out + copy(dst[out:out+64], src[base:base+64])
 	}
 	n := bits.OnesCount64(word)
-	if n < 16 {
-		for ; word != 0; word &= word - 1 {
-			dst[out] = src[base+bits.TrailingZeros64(word)]
-			out++
-		}
-		return out
-	}
-	if base+64 > len(src) {
+	if n < maskViewMinRows || base+64 > len(src) {
 		return gatherTailWord(dst, src, word, base, out)
 	}
 	s := (*[64]T)(src[base : base+64])
 	d := dst[out : out+n]
+	if n < 16 {
+		gatherSparseView(d, s, word)
+		return out + n
+	}
 	if bits.OnesCount64(word&(word>>1)) >= n-n/4 {
 		// Mostly runs: copy each run at once.
 		o := 0
@@ -194,8 +199,22 @@ func gatherWord[T any](dst, src []T, word uint64, base, out int) int {
 	return out + n
 }
 
-// gatherTailWord is gatherWord for the last word of a source shorter than
-// base+64 rows: word has no bits at or past len(src)-base.
+// maskViewMinRows is the fewest selected rows in a 64-row word for which
+// the gather and scatter use the check-free array views.
+const maskViewMinRows = 8
+
+// gatherSparseView copies the rows of s set in word to d, which has exactly
+// one row per set bit.
+func gatherSparseView[T any](d []T, s *[64]T, word uint64) {
+	for k := range d {
+		d[k] = s[bits.TrailingZeros64(word)&63]
+		word &= word - 1
+	}
+}
+
+// gatherTailWord is the plain gather loop: for a word of few rows, and for
+// the last word of a source shorter than base+64 rows (word has no bits at
+// or past len(src)-base).
 func gatherTailWord[T any](dst, src []T, word uint64, base, out int) int {
 	for ; word != 0; word &= word - 1 {
 		dst[out] = src[base+bits.TrailingZeros64(word)]
@@ -505,7 +524,7 @@ func scatterFixedByMask[T any](v, w *Vector, mask *bitmap.Bitmap, rows, out int)
 		}
 		base := 64 * i
 		n := bits.OnesCount64(word)
-		if n < 16 {
+		if n < maskViewMinRows {
 			// A sparse word: the plain loop (see gatherWord).
 			for ; word != 0; word &= word - 1 {
 				dst[base+bits.TrailingZeros64(word)] = src[in]
