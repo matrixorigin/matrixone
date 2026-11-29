@@ -313,8 +313,11 @@ func (g *objectStorageServer) done(c requestClass) {
 }
 
 // grantLocked admits the first waiter of each class in order while it can run, the
-// background ones only once no foreground request waits.
+// background ones only once no foreground request waits. A closed server admits none.
 func (g *objectStorageServer) grantLocked() {
+	if g.closed {
+		return
+	}
 	for _, c := range []requestClass{foregroundRequest, backgroundRequest} {
 		for g.waiting[c].Len() > 0 && g.canRunLocked(c) {
 			w := heap.Pop(&g.waiting[c]).(*roomWaiter)
@@ -350,7 +353,8 @@ func (g *objectStorageServer) endFill() {
 	g.fills--
 }
 
-// close ends the waits for room; running requests run on.
+// close ends the waits for room and admits no request from then; running requests run
+// on.
 func (g *objectStorageServer) close() {
 	g.mu.Lock()
 	defer g.mu.Unlock()

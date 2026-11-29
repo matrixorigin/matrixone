@@ -1899,3 +1899,166 @@ func TestServerRequestsHoldNoFunctions(t *testing.T) {
 		}
 	}
 }
+
+type roomWaitContext struct {
+	context.Context
+	waiting chan struct{}
+	proceed chan struct{}
+	seen    sync.Once
+}
+
+func (c *roomWaitContext) Done() <-chan struct{} {
+	c.seen.Do(func() { close(c.waiting) })
+	<-c.proceed
+	return c.Context.Done()
+}
+
+func TestCloseGrantsNoQueuedRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		closeServer bool
+		wantGrant   int
+	}{
+		{name: "baseline_open_server", wantGrant: 1},
+		{name: "closed_server", closeServer: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, _ := newRoomFS(t, 1, []string{"object"}, 1)
+			free := occupy(t, fs.server, foregroundRequest, 1)
+			defer free()
+			ctx := &roomWaitContext{Context: context.Background(), waiting: make(chan struct{}), proceed: make(chan struct{})}
+			resume := sync.OnceFunc(func() { close(ctx.proceed) })
+			var resultErr error
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_, resultErr = fs.server.Do(ctx, statRequest{key: fs.pathToKey("object")})
+			}()
+			defer func() { free(); resume(); <-done }()
+			select {
+			case <-ctx.waiting:
+			case <-time.After(5 * time.Second):
+				t.Fatal("request never reached the room queue")
+			}
+			if tc.closeServer {
+				fs.Close(context.Background())
+			}
+			free()
+			granted := heldRoom(fs.server)
+			resume()
+			<-done
+			require.Zero(t, heldRoom(fs.server))
+			require.Equal(t, tc.wantGrant, granted, "room granted after Close=%v, request result=%v", tc.closeServer, resultErr)
+			if tc.closeServer {
+				require.ErrorIs(t, resultErr, errServerClosed)
+			} else {
+				require.NoError(t, resultErr)
+			}
+		})
+	}
+}
+
+func TestCloseStopsEveryFillBeforeRoomIsFreed(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		releaseEarly bool
+	}{
+		{name: "baseline_first_request_holds_room_until_all_stopped"},
+		{name: "first_request_releases_room_as_soon_as_canceled", releaseEarly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			fs, data := newRoomFS(t, 1, []string{"object"}, 16)
+			fs.server.memoryLimit = 1 << 20
+			var starts atomic.Int64
+			firstOpened := make(chan struct{})
+			secondOpened := make(chan struct{})
+			returnFirst := make(chan struct{})
+			release := sync.OnceFunc(func() { close(returnFirst) })
+			defer release()
+			fs.server.raw = openerStorage{ObjectStorage: fs.server.raw, open: func(ctx context.Context, from, _ int64) (io.ReadCloser, error) {
+				starts.Add(1)
+				if from == 0 {
+					close(firstOpened)
+				} else {
+					close(secondOpened)
+				}
+				<-ctx.Done()
+				if from == 0 {
+					<-returnFirst
+				}
+				return nil, ctx.Err()
+			}}
+			prefetch := func(offset int64) error {
+				return fs.PrefetchObject(ctx, ObjectPrefetch{FilePath: "object", Size: int64(len(data)),
+					Ranges: []PrefetchRange{{Offset: offset, Size: 1}},
+				})
+			}
+			require.NoError(t, prefetch(0))
+			select {
+			case <-firstOpened:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the first fill never reached storage")
+			}
+			require.EqualValues(t, 1, starts.Load())
+			require.NoError(t, prefetch(8))
+			require.Eventually(t, waitingFor(fs.server, backgroundRequest, 1), 5*time.Second, time.Millisecond)
+
+			// Pause Close between its two cancel calls. The storage side can
+			// return in this interval even while Close holds the registry lock.
+			betweenCancels := make(chan struct{})
+			continueClose := make(chan struct{})
+			secondCanceled := make(chan struct{})
+			resume := sync.OnceFunc(func() { close(continueClose) })
+			defer resume()
+			f := &fs.diskCache.prefetchObjects
+			f.mu.Lock()
+			fills := f.m[fs.diskCache.objectKey("object")]
+			first, second := fills[0], fills[1]
+			cancelFirst, cancelSecond := first.cancel, second.cancel
+			pause := sync.OnceFunc(func() {
+				close(betweenCancels)
+				<-continueClose
+			})
+			first.cancel = func() {
+				cancelFirst()
+				pause()
+			}
+			signalSecondCanceled := sync.OnceFunc(func() { close(secondCanceled) })
+			second.cancel = func() {
+				cancelSecond()
+				signalSecondCanceled()
+			}
+			f.mu.Unlock()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				fs.Close(ctx)
+			}()
+			defer func() { resume(); release(); <-done }()
+			select {
+			case <-betweenCancels:
+			case <-time.After(5 * time.Second):
+				t.Fatal("Close never canceled the first fill")
+			}
+			if tc.releaseEarly {
+				release()
+				select {
+				case <-secondOpened:
+				case <-time.After(time.Second):
+				}
+			}
+			opensWhileClosing := starts.Load()
+			resume()
+			select {
+			case <-secondCanceled:
+			case <-time.After(5 * time.Second):
+				t.Fatal("Close never canceled the second fill")
+			}
+			release()
+			<-done
+			require.EqualValues(t, 1, opensWhileClosing, "the second fill opened storage after Close began")
+			require.EqualValues(t, 1, starts.Load(), "the queued fill never opens storage")
+		})
+	}
+}

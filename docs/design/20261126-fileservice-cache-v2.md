@@ -90,7 +90,7 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
   gaps. A fill that ended holds only the bytes it wrote.
 - Joining a waiting fill makes it foreground and puts it before every background fill.
 - A read waits until its own context ends or the fill stops. For bytes a stopped fill did not
-  write, it makes its own fill. There is no estimate of arrival time and no choice of the
+  write, it makes its own fill; a fill that failed with a storage error fails its readers. There is no estimate of arrival time and no choice of the
   fastest fill.
 - The two caches never join or cover each other.
 - At most one fill of the same bytes into the same cache runs at a time when one covers the
@@ -236,6 +236,12 @@ So nothing waits in a cycle, whatever callers do.
   columns never preloads the whole object.
 - **A closed server still aborts multipart uploads.** A write whose part fails after
   close aborts its upload, so no upload is left open at the provider.
+- **A storage error of a joined fill fails the reads that joined it.** A read that joined
+  a fill that failed with an error from object storage returns that error; a read makes
+  its own fill only for bytes a fill stopped without an error did not write.
+- **A file-backed stream needs a writable cache directory.** A stream whose buffer does
+  not fit in memory reads into a temporary file in its cache's directory, also when the
+  read skips the caches.
 
 ## Open questions
 

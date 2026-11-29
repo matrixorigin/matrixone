@@ -27,6 +27,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,6 +37,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
+	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -2177,6 +2179,276 @@ func TestJoinedWholeFillFailureOutsideReadIsNotReturned(t *testing.T) {
 				require.NoError(t, <-done, "the requested tail remains readable from storage")
 				require.Equal(t, data[split:split+16], vec.Entries[0].Data)
 			})
+		})
+	}
+}
+
+// A large streamed entry reads its own range, and the other entries of its vector join the
+// fill holding their bytes.
+func TestLargeStreamReadsApartFromJoinedEntries(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		streamSize int64
+	}{
+		{name: "baseline_small_stream", streamSize: 4},
+		{name: "large_stream", streamSize: 16},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, _, data := newPrefetchRangeFS(t, 0, 64)
+			d := fs.diskCache
+			d.memoryPrefetchMax = 8
+			fs.server.memoryLimit = 1 << 20
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			key := fs.pathToKey("object")
+			g := newBlackBoxStorage(fs.server.raw, func(_ string, offset int64) bool { return offset == 0 })
+			fs.server.raw = g
+			release := sync.OnceFunc(func() { close(g.gate) })
+			defer release()
+			require.NoError(t, fs.PrefetchObject(ctx, ObjectPrefetch{
+				FilePath: "object", Size: int64(len(data)), Ranges: []PrefetchRange{{Offset: 0, Size: 4}},
+			}))
+			opens := func() int { _, _, total := g.counts(key); return total }
+			require.Eventually(t, func() bool { return opens() == 1 }, time.Second, time.Millisecond)
+			var stream io.ReadCloser
+			v := &IOVector{FilePath: "object", Policy: ColumnPrefetch, Entries: []IOEntry{
+				{Offset: 0, Size: 4},
+				{Offset: 4, Size: tc.streamSize, ReadCloserForRead: &stream},
+			}}
+			done := make(chan struct{})
+			var readErr error
+			go func() {
+				defer close(done)
+				readErr = fs.Read(ctx, v)
+			}()
+			defer func() {
+				release()
+				cancel()
+				<-done
+				if stream != nil {
+					_ = stream.Close()
+				}
+				v.Release()
+			}()
+			diskPath := d.objectKey("object")
+			observed := func() bool {
+				if opens() > 1 {
+					return true
+				}
+				d.prefetchObjects.mu.Lock()
+				defer d.prefetchObjects.mu.Unlock()
+				for _, f := range d.prefetchObjects.m[diskPath] {
+					f.mu.Lock()
+					holds := f.holds
+					f.mu.Unlock()
+					if holds > 0 {
+						return true
+					}
+				}
+				return false
+			}
+			require.Eventually(t, observed, time.Second, time.Millisecond)
+			release()
+			<-done
+			require.NoError(t, readErr)
+			require.Equal(t, data[:4], v.Entries[0].Data)
+			require.NotNil(t, stream)
+			got, err := io.ReadAll(stream)
+			require.NoError(t, err)
+			require.Equal(t, data[4:4+tc.streamSize], got)
+			g.mu.Lock()
+			ranges := append([][2]int64(nil), g.ranges...)
+			g.mu.Unlock()
+			require.Equal(t, [][2]int64{{0, 4}, {4, 4 + tc.streamSize}}, ranges,
+				"the buffered entry joins the prefetch and the stream reads only its own range")
+		})
+	}
+}
+
+func TestReadToEndAcrossDeleteReadsTheNewEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		replacement string
+	}{
+		{name: "baseline_same_length", replacement: "ABCDE"},
+		{name: "replacement_is_longer", replacement: "ABCDEFGH"},
+		{name: "replacement_is_shorter", replacement: "AB"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, _, _ := newPrefetchRangeFS(t, 0, 5)
+			ctx := context.Background()
+			var replaceErr error
+			var originalRead []byte
+			var once sync.Once
+			v := &IOVector{FilePath: "object", Policy: SkipAllCache, Entries: []IOEntry{{
+				Offset: 1, Size: -1,
+				ToCacheData: func(ctx context.Context, r io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
+					once.Do(func() {
+						originalRead = bytes.Clone(data)
+						replaceErr = fs.Delete(ctx, "object")
+						if replaceErr == nil {
+							replaceErr = fs.Write(ctx, IOVector{FilePath: "object", Policy: SkipAllCache,
+								Entries: []IOEntry{{Size: int64(len(tc.replacement)), Data: []byte(tc.replacement)}}})
+						}
+					})
+					return CacheOriginalData(ctx, r, data, a)
+				},
+			}}}
+			defer v.Release()
+			err := fs.Read(ctx, v)
+			require.NoError(t, replaceErr)
+			require.Len(t, originalRead, 4, "the first attempt read to the old end")
+			if moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.replacement[1:], string(v.Entries[0].Data), "the retry must read to the new end")
+			require.EqualValues(t, len(tc.replacement)-1, v.Entries[0].Size)
+		})
+	}
+}
+
+func TestReadRejectedByDeleteClosesItsStream(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		deleteObject bool
+		budget       int64
+	}{
+		{name: "baseline_buffer_close", budget: 1 << 20},
+		{name: "rejected_buffer", deleteObject: true, budget: 1 << 20},
+		{name: "baseline_file_close", budget: 1},
+		{name: "rejected_file", deleteObject: true, budget: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, _, data := newPrefetchRangeFS(t, 0, 16)
+			fs.server.memoryLimit = tc.budget
+			ctx := context.Background()
+			var stream io.ReadCloser
+			defer func() {
+				if stream != nil {
+					_ = stream.Close()
+				}
+			}()
+			var opened *streamReader
+			var callbackErr error
+			v := &IOVector{FilePath: "object", Policy: SkipAllCache, Entries: []IOEntry{
+				{Offset: 0, Size: 1, ReadCloserForRead: &stream},
+				{Offset: 8, Size: 1, ToCacheData: func(ctx context.Context, r io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
+					opened = stream.(*streamReader)
+					callbackErr = opened.wait(ctx, true)
+					if callbackErr == nil && tc.deleteObject {
+						callbackErr = fs.Delete(ctx, "object")
+					}
+					return CacheOriginalData(ctx, r, data, a)
+				}},
+			}}
+			defer v.Release()
+			err := fs.Read(ctx, v)
+			require.NoError(t, callbackErr)
+			require.NotNil(t, opened)
+			if tc.deleteObject {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "got %v", err)
+			} else {
+				require.NoError(t, err)
+				got, err := io.ReadAll(stream)
+				require.NoError(t, err)
+				require.Equal(t, data[:1], got)
+				require.NoError(t, stream.Close())
+			}
+			defer opened.Close()
+			if opened.f.file != nil {
+				_, err := opened.f.file.Stat()
+				require.ErrorIs(t, err, os.ErrClosed, "rejected stream should have closed its temporary file")
+			} else {
+				require.Zero(t, fs.server.memoryInUse()[foregroundRequest], "rejected stream should relinquish its memory charge")
+			}
+		})
+	}
+}
+
+func TestUnrelatedDeletesDoNotRejectRead(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		deletes int
+	}{
+		{name: "one_unrelated_delete", deletes: 1},
+		{name: "many_unrelated_deletes", deletes: objectDeletesMax + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: t.TempDir()},
+				DisabledCacheConfig, nil, true, false)
+			require.NoError(t, err)
+			defer fs.Close(ctx)
+			fs.server.raw = keepOnDeleteStorage{fs.server.raw}
+			require.NoError(t, fs.Write(ctx, IOVector{FilePath: "object", Policy: SkipAllCache,
+				Entries: []IOEntry{{Size: 1, Data: []byte("x")}}}))
+			paths := make([]string, tc.deletes)
+			for i := range paths {
+				paths[i] = "other-" + strconv.Itoa(i)
+			}
+			var data bytes.Buffer
+			v := &IOVector{FilePath: "object", Policy: SkipAllCache, Entries: []IOEntry{{
+				Size: 1, WriterForRead: writerFunc(func(p []byte) (int, error) {
+					if err := fs.Delete(ctx, paths...); err != nil {
+						return 0, err
+					}
+					return data.Write(p)
+				}),
+			}}}
+			defer v.Release()
+			err = fs.Read(ctx, v)
+			require.Equal(t, "x", data.String(), "the stream delivered the unchanged object's bytes")
+			require.NoError(t, err, "only a delete of the object being read can reject this stream")
+		})
+	}
+}
+
+func TestReadAcrossDeleteDoesNotPublishToMemoryCache(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		policy Policy
+	}{
+		{name: "baseline_inflight_read_skips_cache_writes", policy: SkipMemoryCacheWrites},
+		{name: "inflight_read_can_cache"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: t.TempDir()},
+				CacheConfig{MemoryCapacity: ptrTo[toml.ByteSize](16 << 20)}, nil, false, false)
+			require.NoError(t, err)
+			defer fs.Close(ctx)
+			write := func(data string) error {
+				return fs.Write(ctx, IOVector{FilePath: "object", Policy: SkipAllCache,
+					Entries: []IOEntry{{Size: int64(len(data)), Data: []byte(data)}}})
+			}
+			require.NoError(t, write("oldold"))
+			var once sync.Once
+			var replaceErr error
+			inflight := &IOVector{FilePath: "object", Policy: tc.policy, Entries: []IOEntry{{Size: 3,
+				ToCacheData: func(ctx context.Context, r io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
+					once.Do(func() {
+						replaceErr = fs.Delete(ctx, "object")
+						if replaceErr == nil {
+							replaceErr = write("newnew")
+						}
+					})
+					return CacheOriginalData(ctx, r, data, a)
+				},
+			}}}
+			defer inflight.Release()
+			require.NoError(t, fs.Read(ctx, inflight))
+			require.NoError(t, replaceErr)
+			require.Equal(t, "new", string(inflight.Entries[0].CachedData.Bytes()), "the in-flight read retried on the new version")
+			out := &IOVector{FilePath: "object", Entries: []IOEntry{
+				{Offset: 0, Size: 3, ToCacheData: CacheOriginalData},
+				{Offset: 3, Size: 3, ToCacheData: CacheOriginalData},
+			}}
+			defer out.Release()
+			require.NoError(t, fs.Read(ctx, out))
+			first, second := out.Entries[0].CachedData.Bytes(), out.Entries[1].CachedData.Bytes()
+			require.Equal(t, "new/new", string(first)+"/"+string(second), "a read started after replacement must see the new version throughout")
 		})
 	}
 }

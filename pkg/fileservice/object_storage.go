@@ -166,11 +166,11 @@ func readWritePart(ctx context.Context, w partWriter, r io.Reader, size, partSiz
 	if charge := partBufferCharge(size, partSize); w.takeMemory(charge, p.class) {
 		p.charge = charge
 		p.buf, p.put = partBuffer(size, partSize)
-		var n int
-		n, err = io.ReadFull(r, p.buf)
-		p.n = int64(n)
-		if errors.Is(err, io.ErrUnexpectedEOF) {
-			err = io.EOF
+		// The part ends at EOF of r; any other error of r is returned.
+		for err == nil && p.n < int64(len(p.buf)) {
+			var n int
+			n, err = r.Read(p.buf[p.n:])
+			p.n += int64(n)
 		}
 	} else {
 		if p.file, err = createUnlinkedTemp("mo-fs-part-*"); err != nil {

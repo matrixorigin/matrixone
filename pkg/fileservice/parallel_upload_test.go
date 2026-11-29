@@ -310,3 +310,30 @@ func TestFailedUploadIsAbortedAfterClose(t *testing.T) {
 		})
 	}
 }
+
+// A part read from the caller's reader into memory or a file fails the write with the
+// reader's error, and nothing is written.
+func TestWritePartKeepsReaderError(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		budget int64
+	}{
+		{name: "baseline_file_backed", budget: 1},
+		{name: "memory_backed", budget: 2 * minMultipartPartSize},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			storage := newPartStorage()
+			fs := newPartFS(t, storage, ParallelOff, 1)
+			fs.server.memoryLimit = tc.budget
+			r := io.MultiReader(bytes.NewBufferString("partial"), readerFunc(func([]byte) (int, error) {
+				return 0, io.ErrUnexpectedEOF
+			}))
+			err := fs.Write(context.Background(), IOVector{FilePath: "object",
+				Entries: []IOEntry{{Size: -1, ReaderForWrite: r}},
+			})
+			require.ErrorIs(t, err, io.ErrUnexpectedEOF, "put data %q", storage.puts["object"])
+			require.Empty(t, storage.puts)
+			require.Zero(t, fs.server.memoryInUse()[foregroundRequest])
+		})
+	}
+}

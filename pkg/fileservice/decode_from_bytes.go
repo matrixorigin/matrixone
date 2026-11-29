@@ -19,6 +19,7 @@ import (
 	"context"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 )
 
 // CachedDataDecoder optionally supplies cache admission and scoped sharing for
@@ -63,7 +64,11 @@ func validateByteDecode(ctx context.Context, v *IOVector, data []byte) error {
 
 func decodeEntryBytes(ctx context.Context, v *IOVector, data []byte, allocator CacheDataAllocator) error {
 	e := &v.Entries[0]
-	result, err := e.ToCacheData(ctx, bytes.NewReader(data), data, e.allocatorForDecode(allocator))
+	var result fscache.Data
+	var err error
+	runCallerCode(ctx, func() {
+		result, err = e.ToCacheData(ctx, bytes.NewReader(data), data, e.allocatorForDecode(allocator))
+	})
 	if err == nil {
 		err = ctx.Err()
 	}

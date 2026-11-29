@@ -19,6 +19,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"hash/maphash"
 	"io"
 	"iter"
 	"math"
@@ -60,8 +61,8 @@ type S3FS struct {
 	ioMerger     *IOMerger
 	decodedReads *decodedReadRegistry
 	transports   *httpTransports
-	// deletes counts the deletes of objects, by path at the service.
-	deletes objectDeletes
+	// versions counts the deletes of the objects reads or deletes are under way for.
+	versions objectVersions
 
 	parallelMode ParallelMode
 }
@@ -876,36 +877,66 @@ func (s *S3FS) writeObject(ctx context.Context, key string, r io.Reader, body io
 }
 
 // Read reads the entries of vector. A read that a delete of its object was counted
-// during is read again, once, without reading the memory cache or the vector's caches
-// and without writing any cache; it returns not found when an entry gave bytes to its
-// caller or when a delete is counted during the second read too.
+// during, or that ended while one was under way, is read again, once, from its original
+// entries, without reading the memory cache or the vector's caches and without writing
+// any cache; it returns not found when an entry gave bytes to its caller or when the
+// object changes during the second read too. A read publishes to the memory cache only
+// while no delete of its object was counted since it started or is under way.
 func (s *S3FS) Read(ctx context.Context, vector *IOVector) error {
 	path, err := parseFilePathAtService(vector.FilePath, s.name)
 	if err != nil {
-		return s.readOnce(ctx, vector)
+		return s.readOnce(ctx, vector, nil)
 	}
-	deletes := s.deletes.now()
-	if err := s.readOnce(ctx, vector); err != nil || !s.deletes.since(path.File, deletes) {
+	var requestsBuf [8]entryRequest
+	requests := requestsBuf[:0]
+	for i := range vector.Entries {
+		e := &vector.Entries[i]
+		requests = append(requests, entryRequest{offset: e.Offset, size: e.Size, data: e.Data})
+	}
+	version := s.versions.begin(path.File)
+	defer s.versions.end(path.File, version)
+	if err := s.readOnce(ctx, vector, &version); err != nil || !version.changed() {
 		return err
 	}
 	if slices.ContainsFunc(vector.Entries, func(e IOEntry) bool { return e.streams() }) {
-		vector.ReleaseReadResultOnError()
+		rejectRead(vector)
 		return moerr.NewFileNotFoundNoCtx(vector.FilePath)
 	}
 	vector.ReleaseReadResultOnError()
+	for i, r := range requests {
+		e := &vector.Entries[i]
+		e.Offset, e.Size, e.Data = r.offset, r.size, r.data
+	}
 	policy, caches := vector.Policy, vector.Caches
 	vector.Policy |= SkipMemoryCacheReads | SkipCacheWrites
 	vector.Caches = nil
 	defer func() { vector.Policy, vector.Caches = policy, caches }()
-	deletes = s.deletes.now()
-	if err := s.readOnce(ctx, vector); err != nil || !s.deletes.since(path.File, deletes) {
+	version.restart()
+	if err := s.readOnce(ctx, vector, &version); err != nil || !version.changed() {
 		return err
 	}
-	vector.ReleaseReadResultOnError()
+	rejectRead(vector)
 	return moerr.NewFileNotFoundNoCtx(vector.FilePath)
 }
 
-func (s *S3FS) readOnce(ctx context.Context, vector *IOVector) (err error) {
+// entryRequest is the bytes an entry asks for before a read fills it.
+type entryRequest struct {
+	offset, size int64
+	data         []byte
+}
+
+// rejectRead closes the streams a read gave its entries and releases what it read.
+func rejectRead(vector *IOVector) {
+	for i := range vector.Entries {
+		if r := vector.Entries[i].ReadCloserForRead; r != nil && *r != nil {
+			_ = (*r).Close()
+			*r = nil
+		}
+	}
+	vector.ReleaseReadResultOnError()
+}
+
+func (s *S3FS) readOnce(ctx context.Context, vector *IOVector, version *readVersion) (err error) {
 	if s.diskCache != nil {
 		mark := s.diskCache.readDeletes()
 		for i := range vector.Entries {
@@ -980,6 +1011,7 @@ func (s *S3FS) readOnce(ctx context.Context, vector *IOVector) (err error) {
 	// runtime.Goexit, the remaining registered updates still run.
 	var updatesBuf [4]func()
 	cacheUpdates := updatesBuf[:0]
+	var leading *ioGeneration
 	finishCacheUpdates := func() error {
 		for _, update := range cacheUpdates {
 			defer update()
@@ -1004,7 +1036,9 @@ func (s *S3FS) readOnce(ctx context.Context, vector *IOVector) (err error) {
 		cacheUpdates = append(cacheUpdates, func() {
 			t0 := time.Now()
 			LogEvent(ctx, str_update_vector_Caches_begin)
-			_ = cache.Update(ctx, vector, false)
+			if !version.changed() {
+				leading.runCallerCode(func() { _ = cache.Update(ctx, vector, false) })
+			}
 			LogEvent(ctx, str_update_vector_Caches_end)
 			metric.FSReadDurationUpdateVectorCache.Observe(time.Since(t0).Seconds())
 		})
@@ -1033,7 +1067,7 @@ read_memory_cache:
 		cacheUpdates = append(cacheUpdates, func() {
 			t0 := time.Now()
 			LogEvent(ctx, str_update_memory_cache_begin)
-			_ = s.memCache.Update(ctx, vector, true)
+			version.publish(func() { _ = s.memCache.Update(ctx, vector, true) })
 			LogEvent(ctx, str_update_memory_cache_end)
 			metric.FSReadDurationUpdateMemoryCache.Observe(time.Since(t0).Seconds())
 		})
@@ -1196,7 +1230,11 @@ read_disk_cache:
 		}
 		LogEvent(ctx, str_ioMerger_Merge_begin)
 		startLock := time.Now()
-		done, generation := s.ioMerger.merge(mergeKey)
+		done, generation, gen := s.ioMerger.lead(mergeKey)
+		if gen != nil {
+			leading = gen
+			ctx = withMergeLeader(ctx, gen)
+		}
 		if done != nil {
 			finishMerge = done
 			stats.AddS3FSReadIOMergerTimeConsumption(time.Since(startLock))
@@ -1260,7 +1298,11 @@ read_disk_cache:
 				if rangeKey, ok := s.singleEntryRangeMergeKey(vector); ok {
 					LogEvent(ctx, str_ioMerger_Merge_begin)
 					rangeMergeStart := time.Now()
-					rangeDone, rangeGeneration := s.ioMerger.merge(rangeKey)
+					rangeDone, rangeGeneration, rangeGen := s.ioMerger.lead(rangeKey)
+					if rangeGen != nil {
+						leading = rangeGen
+						ctx = withMergeLeader(ctx, rangeGen)
+					}
 					if rangeDone != nil {
 						finishMerge = rangeDone
 						stats.AddS3FSReadIOMergerTimeConsumption(time.Since(rangeMergeStart))
@@ -1312,6 +1354,8 @@ read_s3:
 	s3ReadStart := time.Now()
 	if forcePerEntryRangeRead {
 		err = s.readEntriesIndividually(ctx, vector)
+	} else if s.streamsApart(ctx, vector) {
+		err = s.readStreamsApart(ctx, vector, forceMinimalRangeRead)
 	} else {
 		err = s.read(ctx, vector, forceMinimalRangeRead, false)
 	}
@@ -1343,6 +1387,72 @@ func (s *S3FS) recheckPublished(ctx context.Context, vector *IOVector) error {
 		return nil
 	}
 	return readCache(ctx, s.diskCache, vector)
+}
+
+// streamsApart reports whether vector has entries not done that join the fills holding
+// their bytes beside streamed entries that do not, so that a read reads each of those
+// streamed entries by itself.
+func (s *S3FS) streamsApart(ctx context.Context, vector *IOVector) bool {
+	if s.diskCache == nil || vector.Policy.Any(SkipDiskCacheReads) || isDownload(ctx) {
+		return false
+	}
+	max := s.diskCache.memoryPrefetchMax
+	var joins, streams bool
+	for i := range vector.Entries {
+		if e := &vector.Entries[i]; !e.done {
+			if e.materializes(max) {
+				joins = true
+			} else {
+				streams = true
+			}
+		}
+	}
+	return joins && streams
+}
+
+// readStreamsApart reads the entries of vector not done that materialize as one vector,
+// then each streamed entry that does not by itself.
+func (s *S3FS) readStreamsApart(ctx context.Context, vector *IOVector, forceMinimalRangeRead bool) error {
+	max := s.diskCache.memoryPrefetchMax
+	sub := func(entries []IOEntry) *IOVector {
+		return &IOVector{FilePath: vector.FilePath, Entries: entries, ExpireAt: vector.ExpireAt,
+			Policy: vector.Policy, indexTier: vector.indexTier}
+	}
+	var joined, streamed []int
+	for i := range vector.Entries {
+		if e := &vector.Entries[i]; !e.done {
+			if e.materializes(max) {
+				joined = append(joined, i)
+			} else {
+				streamed = append(streamed, i)
+			}
+		}
+	}
+	rest := sub(make([]IOEntry, 0, len(joined)))
+	firstValidated := int64(math.MaxInt64)
+	for _, i := range joined {
+		rest.Entries = append(rest.Entries, vector.Entries[i])
+		firstValidated = min(firstValidated, vector.Entries[i].Offset)
+	}
+	err := s.read(ctx, rest, forceMinimalRangeRead, false)
+	for j, i := range joined {
+		vector.Entries[i] = rest.Entries[j]
+	}
+	if err != nil {
+		return err
+	}
+	for _, i := range streamed {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		single := sub([]IOEntry{vector.Entries[i]})
+		err := s.read(ctx, single, true, single.Entries[0].Offset > firstValidated)
+		vector.Entries[i] = single.Entries[0]
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *S3FS) readEntriesIndividually(ctx context.Context, vector *IOVector) error {
@@ -1638,7 +1748,7 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead
 				}
 				t0 := time.Now()
 				LogEvent(ctx, str_write_writerforread_begin)
-				_, err = w.Write(data)
+				runCallerCode(ctx, func() { _, err = w.Write(data) })
 				LogEvent(ctx, str_write_writerforread_end)
 				metric.FSReadDurationWriteToWriter.Observe(time.Since(t0).Seconds())
 				if err != nil {
@@ -1660,7 +1770,7 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead
 				defer put.Put()
 				t0 := time.Now()
 				LogEvent(ctx, str_io_copybuffer_begin)
-				_, err = io.CopyBuffer(w, reader, buf)
+				runCallerCode(ctx, func() { _, err = io.CopyBuffer(w, reader, buf) })
 				LogEvent(ctx, str_io_copybuffer_end)
 				metric.FSReadDurationWriteToWriter.Observe(time.Since(t0).Seconds())
 				if err != nil {
@@ -2130,9 +2240,9 @@ func (s *S3FS) Delete(ctx context.Context, filePaths ...string) error {
 			return err
 		}
 		keys = append(keys, s.pathToKey(path.File))
-		s.deletes.deleted(path.File)
-		// Counted again once the delete ends, so a read that ran while it ran reads again.
-		defer s.deletes.deleted(path.File)
+		// Counted when the delete starts and again when it ends.
+		v := s.versions.deleteStart(path.File)
+		defer s.versions.deleteEnd(path.File, v)
 		if s.diskCache != nil {
 			// The delete is counted before its fills stop.
 			s.diskCache.deletes.deleted(s.diskCache.objectKey(path.File))
@@ -2165,6 +2275,116 @@ func (s *S3FS) Delete(ctx context.Context, filePaths ...string) error {
 	)
 }
 
+// objectVersionStripes is the number of locks the versions of objects share by path.
+const objectVersionStripes = 64
+
+// objectVersions holds, by path at the service, the version of each object a read or a
+// delete is under way for.
+type objectVersions struct {
+	stripes [objectVersionStripes]struct {
+		mu sync.Mutex
+		m  map[string]*objectVersion
+	}
+}
+
+// objectVersion counts the deletes of an object and the deletes of it under way.
+type objectVersion struct {
+	// mu is held shared by publications, and exclusively when a delete starts.
+	mu       sync.RWMutex
+	deletes  atomic.Uint64
+	deleting atomic.Int64
+	// holds is the reads and deletes under way, guarded by the lock of its stripe.
+	holds int
+}
+
+// readVersion is an object's delete count a read noted.
+type readVersion struct {
+	v       *objectVersion
+	deletes uint64
+}
+
+func (o *objectVersions) hold(path string) *objectVersion {
+	st := &o.stripes[maphash.String(objectDeletesSeed, path)%objectVersionStripes]
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	v := st.m[path]
+	if v == nil {
+		if st.m == nil {
+			st.m = make(map[string]*objectVersion)
+		}
+		v = new(objectVersion)
+		st.m[path] = v
+	}
+	v.holds++
+	return v
+}
+
+func (o *objectVersions) release(path string, v *objectVersion) {
+	st := &o.stripes[maphash.String(objectDeletesSeed, path)%objectVersionStripes]
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if v.holds--; v.holds == 0 {
+		delete(st.m, path)
+	}
+}
+
+// begin notes the delete count of the object at path for a read.
+func (o *objectVersions) begin(path string) readVersion {
+	r := readVersion{v: o.hold(path)}
+	r.restart()
+	return r
+}
+
+// end ends the read of the object at path that noted r.
+func (o *objectVersions) end(path string, r readVersion) {
+	o.release(path, r.v)
+}
+
+// deleteStart counts the start of a delete of the object at path.
+func (o *objectVersions) deleteStart(path string) *objectVersion {
+	v := o.hold(path)
+	v.mu.Lock()
+	v.deletes.Add(1)
+	v.deleting.Add(1)
+	v.mu.Unlock()
+	return v
+}
+
+// deleteEnd counts the end of the delete of the object at path that deleteStart began.
+func (o *objectVersions) deleteEnd(path string, v *objectVersion) {
+	v.deletes.Add(1)
+	v.deleting.Add(-1)
+	o.release(path, v)
+}
+
+// restart notes the object's delete count again.
+func (r *readVersion) restart() {
+	r.deletes = r.v.deletes.Load()
+}
+
+// changed reports whether a delete of the object was counted since r was noted or is
+// under way. A nil r never changes.
+func (r *readVersion) changed() bool {
+	if r == nil {
+		return false
+	}
+	return r.v.deletes.Load() != r.deletes || r.v.deleting.Load() > 0
+}
+
+// publish runs fn unless the object changed since r was noted; no delete of it starts
+// while fn runs. A nil r runs fn.
+func (r *readVersion) publish(fn func()) {
+	if r == nil {
+		fn()
+		return
+	}
+	r.v.mu.RLock()
+	defer r.v.mu.RUnlock()
+	if r.v.deletes.Load() == r.deletes && r.v.deleting.Load() == 0 {
+		fn()
+	}
+}
+
 var _ ETLFileService = new(S3FS)
 
 func (*S3FS) ETLCompatible() {}
@@ -2177,13 +2397,14 @@ func (s *S3FS) IndexFileCache() *IndexFileCache {
 }
 
 func (s *S3FS) Close(ctx context.Context) {
-	defer s.transports.closeIdleConnections()
-	// The fills stop and the server closes before the caches wait for the reads in flight,
-	// so a read waiting for a fill ends.
+	// The server closes first, so the room a stopped fill frees admits no request; then
+	// the idle connections close and every fill stops, before the caches wait for the
+	// reads in flight, so a read waiting for a fill ends.
+	s.server.close()
+	s.transports.closeIdleConnections()
 	if s.diskCache != nil {
 		s.diskCache.closePrefetches(ctx)
 	}
-	s.server.close()
 	caches := fileServiceCaches{memory: s.memCache, disk: s.diskCache, index: s.indexFileCache}
 	if s.decodedReads != nil {
 		s.decodedReads.close(func() { caches.close(ctx) })

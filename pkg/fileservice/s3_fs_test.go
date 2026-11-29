@@ -6084,3 +6084,61 @@ func TestFailedS3FSConstructionClosesTransport(t *testing.T) {
 		})
 	}
 }
+
+func TestCloseReleasesIdleConnectionsBeforeCacheDrain(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		stallPublisher bool
+	}{
+		{name: "baseline_publisher_already_drained"},
+		{name: "publisher_is_still_draining", stallPublisher: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			fs, data := newRoomFS(t, 1, []string{"object"}, 16)
+			transport := new(idleTrackingTransport)
+			transport.idle.Store(true)
+			fs.transports.add(transport)
+
+			held, release := holdPublisher(t, fs.diskCache)
+			defer release()
+			require.NoError(t, fs.Write(ctx, IOVector{FilePath: "second",
+				Entries: []IOEntry{{Size: int64(len(data)), Data: data}},
+			}))
+			select {
+			case <-held:
+			case <-time.After(5 * time.Second):
+				t.Fatal("publisher did not reach the gate")
+			}
+			if !tc.stallPublisher {
+				release()
+				fs.FlushCache(ctx)
+			}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				fs.Close(ctx)
+			}()
+			defer func() { release(); <-done }()
+			phase := (<-chan struct{})(done)
+			if tc.stallPublisher {
+				phase = fs.diskCache.pub.ctx.Done()
+			}
+			select {
+			case <-phase:
+			case <-time.After(5 * time.Second):
+				t.Fatal("Close did not reach the cache-drain phase")
+			}
+			select {
+			case <-fs.server.closedCh:
+			default:
+				t.Fatal("the server must already be closed")
+			}
+			idleWhenServerClosed := transport.idle.Load()
+			release()
+			<-done
+			require.False(t, transport.idle.Load(), "Close eventually released the idle connection")
+			require.False(t, idleWhenServerClosed, "server closed while the transport still held an idle connection")
+		})
+	}
+}

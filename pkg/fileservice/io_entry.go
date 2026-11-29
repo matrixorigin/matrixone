@@ -40,7 +40,11 @@ func (i *IOEntry) setCachedData(ctx context.Context, allocator CacheDataAllocato
 		return nil
 	}
 	LogEvent(ctx, str_to_cache_data_begin)
-	cacheData, err := i.ToCacheData(ctx, bytes.NewReader(i.Data), i.Data, i.allocatorForDecode(allocator))
+	var cacheData fscache.Data
+	var err error
+	runCallerCode(ctx, func() {
+		cacheData, err = i.ToCacheData(ctx, bytes.NewReader(i.Data), i.Data, i.allocatorForDecode(allocator))
+	})
 	LogEvent(ctx, str_to_cache_data_end)
 	if err != nil {
 		return err
@@ -89,7 +93,8 @@ func (i *IOEntry) readFromThen(ctx context.Context, from io.Reader, allocator Ca
 
 	if i.WriterForRead != nil {
 		LogEvent(ctx, str_WriterForRead_Write_begin)
-		_, err := i.WriterForRead.Write(i.Data)
+		var err error
+		runCallerCode(ctx, func() { _, err = i.WriterForRead.Write(i.Data) })
 		LogEvent(ctx, str_WriterForRead_Write_end)
 		if err != nil {
 			return err
