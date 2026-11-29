@@ -391,7 +391,10 @@ type ParamExpressionExecutor struct {
 }
 
 func (expr *ParamExpressionExecutor) Eval(proc *process.Process, batches []*batch.Batch, selectList []bool) (*vector.Vector, error) {
-	if noRowsSelected(selectList, expressionRowCount(batches)) {
+	// Scalar values stay physically constant, but their logical cardinality
+	// must follow the input batch for downstream materialization and shuffle.
+	rowCount := expressionRowCount(batches)
+	if noRowsSelected(selectList, rowCount) {
 		if expr.maskedNull == nil {
 			var err error
 			expr.maskedNull, err = newExpressionConstNull(expr.typ, 1, expr.allocation)
@@ -399,12 +402,15 @@ func (expr *ParamExpressionExecutor) Eval(proc *process.Process, batches []*batc
 				return nil, err
 			}
 		}
+		expr.maskedNull.SetLength(rowCount)
 		return expr.maskedNull, nil
 	}
 	if expr.folded {
 		if expr.foldedNull {
+			expr.null.SetLength(rowCount)
 			return expr.null, nil
 		}
+		expr.vec.SetLength(rowCount)
 		return expr.vec, nil
 	}
 
@@ -422,6 +428,7 @@ func (expr *ParamExpressionExecutor) Eval(proc *process.Process, batches []*batc
 		}
 		expr.folded = true
 		expr.foldedNull = true
+		expr.null.SetLength(rowCount)
 		return expr.null, nil
 	}
 
@@ -437,6 +444,7 @@ func (expr *ParamExpressionExecutor) Eval(proc *process.Process, batches []*batc
 		expr.vec.SetPrepareParamKind(proc.GetPrepareParamKind(expr.pos))
 		expr.folded = true
 		expr.foldedNull = false
+		expr.vec.SetLength(rowCount)
 	}
 	return expr.vec, err
 }
@@ -496,7 +504,10 @@ type VarExpressionExecutor struct {
 }
 
 func (expr *VarExpressionExecutor) Eval(proc *process.Process, batches []*batch.Batch, selectList []bool) (*vector.Vector, error) {
-	if noRowsSelected(selectList, expressionRowCount(batches)) {
+	// Scalar values stay physically constant, but their logical cardinality
+	// must follow the input batch for downstream materialization and shuffle.
+	rowCount := expressionRowCount(batches)
+	if noRowsSelected(selectList, rowCount) {
 		if expr.maskedNull == nil {
 			var err error
 			expr.maskedNull, err = newExpressionConstNull(expr.typ, 1, expr.allocation)
@@ -504,6 +515,7 @@ func (expr *VarExpressionExecutor) Eval(proc *process.Process, batches []*batch.
 				return nil, err
 			}
 		}
+		expr.maskedNull.SetLength(rowCount)
 		return expr.maskedNull, nil
 	}
 	resolveVariableFunc := proc.GetResolveVariableFunc()
@@ -538,6 +550,7 @@ func (expr *VarExpressionExecutor) Eval(proc *process.Process, batches []*batch.
 		if err == nil {
 			expr.null.SetIsBin(isBin)
 			expr.null.SetPrepareParamKind(prepareParamKind)
+			expr.null.SetLength(rowCount)
 		}
 		return expr.null, err
 	}
@@ -547,6 +560,9 @@ func (expr *VarExpressionExecutor) Eval(proc *process.Process, batches []*batch.
 			proc, expr.typ, val, expr.allocation,
 		)
 	} else {
+		// Replace a single stored value. SetConstBytes sizes its allocation
+		// from the current length, which may describe an entire previous batch.
+		expr.vec.SetLength(0)
 		switch v := val.(type) {
 		case []byte:
 			err = vector.SetConstBytes(expr.vec, v, 1, proc.GetMPool())
@@ -559,6 +575,7 @@ func (expr *VarExpressionExecutor) Eval(proc *process.Process, batches []*batch.
 	if err == nil {
 		expr.vec.SetIsBin(isBin)
 		expr.vec.SetPrepareParamKind(prepareParamKind)
+		expr.vec.SetLength(rowCount)
 	}
 	return expr.vec, err
 }
