@@ -132,7 +132,7 @@ func decimalBatchArith[TIn templateDec, TOut templateDecOut](parameters []*vecto
 	}
 
 	var v1, v2 []TIn
-	if c1 && c2 {
+	if c1 && c2 && length > 1 {
 		val1, _ := p1.GetValue(0)
 		val2, _ := p2.GetValue(0)
 		var localMP *mpool.MPool

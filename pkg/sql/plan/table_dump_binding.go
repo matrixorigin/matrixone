@@ -51,7 +51,7 @@ type tableDumpBindingBudget struct {
 type tableDumpExpressionVisitor struct {
 	nodes                 int
 	hasColumn             bool
-	hasDivision           bool
+	divisions             int
 	hasIntegerDivision    bool
 	hasSpecial            bool
 	hasTimestampAdd       bool
@@ -67,7 +67,9 @@ func (v *tableDumpExpressionVisitor) Enter(e tree.Expr) (tree.Expr, bool) {
 		v.hasColumn = true
 	}
 	if binary, ok := e.(*tree.BinaryExpr); ok {
-		v.hasDivision = v.hasDivision || binary.Op == tree.DIV
+		if binary.Op == tree.DIV {
+			v.divisions++
+		}
 		v.hasIntegerDivision = v.hasIntegerDivision || binary.Op == tree.INTEGER_DIV
 	}
 	if fn, ok := e.(*tree.FuncExpr); ok {
@@ -888,22 +890,28 @@ func matchTableDumpSessions(want *planpb.Expr, zone *time.Location, locale strin
 	return false, nil
 }
 
-// tableDumpHasDecimalType reports whether expr or any subexpression has a DECIMAL type.
-func tableDumpHasDecimalType(expr *planpb.Expr) bool {
+// Count only the divisions in the executable tree. A folded literal can
+// carry its original expression as provenance without executing it.
+func tableDumpBoundDivisionShape(expr *planpb.Expr) (divisions int, decimal bool) {
 	if expr == nil {
-		return false
+		return 0, false
 	}
-	found := false
-	_ = planpb.VisitExprTree(expr, func(node *planpb.Expr) error {
-		if found || node == nil {
-			return nil
+	decimal = types.T(expr.Typ.Id).IsDecimal()
+	var children []*planpb.Expr
+	if fn := expr.GetF(); fn != nil {
+		if fn.GetFunc().GetObjName() == "/" {
+			divisions++
 		}
-		if types.T(node.Typ.Id).IsDecimal() {
-			found = true
-		}
-		return nil
-	})
-	return found
+		children = fn.Args
+	} else if list := expr.GetList(); list != nil {
+		children = list.List
+	}
+	for _, child := range children {
+		count, hasDecimal := tableDumpBoundDivisionShape(child)
+		divisions += count
+		decimal = decimal || hasDecimal
+	}
+	return
 }
 
 // tableDumpDDLColumnScope recreates CREATE's pre-catalog column declarations.
@@ -1007,7 +1015,7 @@ func analyzeTableDumpBindingsWithCandidateVisitLimit(ctx CompilerContext, target
 				return false, moerr.NewInvalidInputNoCtx("table dump expression AST exceeds limit")
 			}
 			maxIncrement := int64(0)
-			if visit.hasDivision {
+			if visit.divisions > 0 {
 				maxIncrement = 30
 			}
 			// Each migration era must reproduce the whole tree; no partial matching
@@ -1136,20 +1144,9 @@ func analyzeTableDumpBindingsWithCandidateVisitLimit(ctx CompilerContext, target
 				return result, err
 			}
 			var first *planpb.Expr
-			hasLegacyDivDiff := false
-			if visit.hasDivision {
-				dependency = tableDumpDefaultSession{}
-				curBound, curErr := bind(0, tableDumpBindingCurrent, zone, locale)
-				legBound, legErr := bind(0, tableDumpBindingCurrent|tableDumpBindingLegacyIntegerFloatDiv, zone, locale)
-				if fatal != nil {
-					stmt.Free()
-					return false, fatal
-				}
-				hasLegacyDivDiff = curErr != nil || legErr != nil || !sameTableDumpBoundExpression(curBound, legBound)
-				if hasLegacyDivDiff {
-					for _, mode := range append([]tableDumpBindingMode(nil), modes...) {
-						modes = append(modes, mode|tableDumpBindingLegacyIntegerFloatDiv)
-					}
+			if visit.divisions > 0 {
+				for _, mode := range append([]tableDumpBindingMode(nil), modes...) {
+					modes = append(modes, mode|tableDumpBindingLegacyIntegerFloatDiv)
 				}
 			}
 			if decimalPrecision || integerDecimal {
@@ -1165,11 +1162,11 @@ func analyzeTableDumpBindingsWithCandidateVisitLimit(ctx CompilerContext, target
 					// and pre-integer-decimal expressions necessarily predate
 					// the DECIMAL integer-division change.
 					for _, mode := range baseModes {
-						if hasLegacyDivDiff && mode&tableDumpBindingLegacyIntegerFloatDiv != 0 {
+						if mode&tableDumpBindingLegacyIntegerFloatDiv != 0 {
 							continue
 						}
 						combined := mode | tableDumpBindingPreIntegerDecimal
-						if hasLegacyDivDiff {
+						if visit.divisions > 0 {
 							combined |= tableDumpBindingLegacyIntegerFloatDiv
 						}
 						modes = append(modes, combined)
@@ -1220,18 +1217,20 @@ func analyzeTableDumpBindingsWithCandidateVisitLimit(ctx CompilerContext, target
 			var sessions []tableDumpSessionCandidate
 			var probes []*legacyFloatSessionProbe
 			probeKeys := make(map[string]int)
-			incrementInvariantModes := make(map[tableDumpBindingMode]bool)
-			baseBoundAtZero := make(map[tableDumpBindingMode]*planpb.Expr)
-			equivalentLegacyDivModes := make(map[tableDumpBindingMode]bool)
+			skipLaterIncrements := make(map[tableDumpBindingMode]bool)
 			for increment := int64(0); increment <= maxIncrement && !(matched && sensitive); increment++ {
 				if err := ctx.GetContext().Err(); err != nil {
 					stmt.Free()
 					return false, err
 				}
+				var baseBoundAtZero map[tableDumpBindingMode]*planpb.Expr
+				if increment == 0 && visit.divisions > 0 {
+					baseBoundAtZero = make(map[tableDumpBindingMode]*planpb.Expr)
+				}
 				needsIncompleteEra := true
 				for modeIndex := 0; modeIndex < len(modes) && !(matched && sensitive); modeIndex++ {
 					mode := modes[modeIndex]
-					if increment > 0 && (incrementInvariantModes[mode] || equivalentLegacyDivModes[mode]) {
+					if increment > 0 && skipLaterIncrements[mode] {
 						continue
 					}
 					if item.kind == "default" && mode&tableDumpBindingPreIncompleteTemporal != 0 && !needsIncompleteEra {
@@ -1239,19 +1238,19 @@ func analyzeTableDumpBindingsWithCandidateVisitLimit(ctx CompilerContext, target
 					}
 					dependency = tableDumpDefaultSession{captureUnfolded: item.kind == "default"}
 					candidate, err := bind(increment, mode, zone, locale)
-					if increment == 0 && err == nil && candidate != nil {
-						if mode&tableDumpBindingLegacyIntegerFloatDiv != 0 && !dependency.folded && !tableDumpHasDecimalType(candidate) {
-							incrementInvariantModes[mode] = true
-						}
-						if mode&tableDumpBindingLegacyIntegerFloatDiv == 0 {
-							baseBoundAtZero[mode] = candidate
-						} else if baseCand, ok := baseBoundAtZero[mode&^tableDumpBindingLegacyIntegerFloatDiv]; ok &&
-							sameTableDumpBoundExpression(baseCand, candidate) {
-							// LegacyIntegerFloatDiv produced the exact same AST as its
-							// base mode (e.g. DECIMAL/DECIMAL division); skip redundant
-							// increment retries and timezone session searches.
-							equivalentLegacyDivModes[mode] = true
-							continue
+					if baseBoundAtZero != nil && err == nil && candidate != nil {
+						divisions, decimal := tableDumpBoundDivisionShape(candidate)
+						if divisions == visit.divisions {
+							if mode&tableDumpBindingLegacyIntegerFloatDiv == 0 {
+								baseBoundAtZero[mode] = candidate
+							} else {
+								skipLaterIncrements[mode] = !decimal && !dependency.folded
+								if base, ok := baseBoundAtZero[mode&^tableDumpBindingLegacyIntegerFloatDiv]; ok &&
+									sameTableDumpBoundExpression(base, candidate) {
+									skipLaterIncrements[mode] = true
+									continue
+								}
+							}
 						}
 					}
 					if normalizedDecimal && dependency.floatFormatting && !integerDecimal {

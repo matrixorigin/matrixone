@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 )
 
@@ -111,6 +112,35 @@ func TestLegacyFloatStringCatalogExecution(t *testing.T) {
 			require.True(t, proto.Equal(migrated, execution), "migration must be idempotent")
 		})
 	}
+}
+
+func TestLegacyFloatStringCatalogIntegerDivision(t *testing.T) {
+	compiler := floatCatalogCompiler(t)
+	legacyCtx := function.WithLegacyFloatStringBounds(function.WithLegacyIntegerFloatDiv(compiler.GetContext()))
+	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
+		"create table t(a int, b int, g varchar(100) generated always as (concat(a / b)) stored)", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	p, err := BuildPlan(tableDumpBindContext{CompilerContext: compiler, ctx: legacyCtx, increment: 4}, stmt, false, nil)
+	require.NoError(t, err)
+	stored := p.GetDdl().GetCreateTable().GetTableDef()
+	require.True(t, hasLegacyFloatStringCast(stored.Cols[2].GeneratedCol.Expr))
+
+	owned := CloneTableDefForPlan(stored, true)
+	require.NoError(t, MigrateLegacyFloatStringTableDef(compiler, owned))
+	generated := owned.Cols[2].GeneratedCol.Expr
+	require.False(t, hasLegacyFloatStringCast(generated))
+	divisions := 0
+	require.NoError(t, planpb.VisitExprTree(generated, func(expr *planpb.Expr) error {
+		if expr.GetF().GetFunc().GetObjName() == "/" {
+			require.Equal(t, int32(types.T_float64), expr.Typ.Id)
+			divisions++
+		}
+		return nil
+	}))
+	require.Equal(t, 1, divisions)
+	_, err = AnalyzeTableDumpBindings(compiler, owned, stored)
+	require.NoError(t, err)
 }
 
 func TestLegacyFloatStringMissingExplicitProvenance(t *testing.T) {

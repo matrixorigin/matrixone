@@ -760,6 +760,166 @@ func TestTableDumpLegacyFloatStringAndIntegerDivComposition(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestTableDumpFoldedHistoricalDivisionDefault(t *testing.T) {
+	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL,
+		"create table t(d varchar(100) default (concat("+
+			"cast(1 as signed) / cast(1 as signed), cast(1 as decimal(3,2)) / cast(3 as decimal(3,0)))))", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	build := func(legacy bool, increment int64) *planpb.TableDef {
+		ctx := compiler.GetContext()
+		if legacy {
+			ctx = function.WithLegacyIntegerFloatDiv(ctx)
+		}
+		p, err := BuildPlan(tableDumpBindContext{CompilerContext: compiler, ctx: ctx, increment: increment}, stmt, false, nil)
+		require.NoError(t, err)
+		return p.GetDdl().GetCreateTable().GetTableDef()
+	}
+	require.Equal(t, build(false, 0).Cols[0].Default.Expr.GetLit().GetSval(),
+		build(true, 0).Cols[0].Default.Expr.GetLit().GetSval())
+	current, legacy := build(false, 6), build(true, 6)
+	require.Equal(t, "10.33333333", legacy.Cols[0].Default.Expr.GetLit().GetSval())
+	sensitive, err := AnalyzeTableDumpBindings(compiler, current, legacy)
+	require.NoError(t, err)
+	require.True(t, sensitive)
+
+	forged := proto.Clone(legacy).(*planpb.TableDef)
+	forged.Cols[0].Default.Expr.GetLit().Value = &planpb.Literal_Sval{Sval: "10.33333335"}
+	_, err = AnalyzeTableDumpBindings(compiler, current, forged)
+	require.ErrorContains(t, err, "cannot verify bound default")
+}
+
+func TestPreparedDivisionMatchesDirectOperands(t *testing.T) {
+	timeValue, err := types.ParseTime("00:00:01.125", 3)
+	require.NoError(t, err)
+	signed := ParamValue{Value: int64(123), SourceType: types.T_int64.ToType(), HasSourceType: true}
+	for _, tc := range []struct {
+		name      string
+		peer      string
+		operand   string
+		value     ParamValue
+		increment int64
+	}{
+		{"bool", "true", "cast(123 as signed)", signed, 10},
+		{"bool marker", "3", "true",
+			ParamValue{Value: true, SourceType: types.T_bool.ToType(), HasSourceType: true}, 30},
+		{"date marker", "3", "cast('2024-01-02' as date)",
+			ParamValue{Value: types.DateFromCalendar(2024, 1, 2), SourceType: types.T_date.ToType(), HasSourceType: true}, 10},
+		{"fractional time marker", "3", "cast('00:00:01.125' as time(3))",
+			ParamValue{Value: timeValue, SourceType: types.New(types.T_time, 0, 3), HasSourceType: true}, 10},
+		{"binary tinyint marker", "cast('00:00:01.12500' as time(5))", "cast(2 as tinyint)",
+			ParamValue{Value: int8(2), RuntimeType: types.T_int8.ToType(), HasRuntimeType: true, IsBinaryProtocol: true}, 30},
+		{"date", "cast('2024-01-02' as date)", "cast(123 as signed)", signed, 10},
+		{"time", "cast('00:00:01.125' as time(3))", "cast(123 as signed)", signed, 10},
+		{"datetime", "cast('2024-01-02 10:00:01.125' as datetime(3))", "cast(123 as signed)", signed, 30},
+		{"decimal marker", "cast('00:00:01.125' as time(3))", "cast(1.25 as decimal(10,2))",
+			ParamValue{Value: "1.25", SourceType: types.New(types.T_decimal64, 10, 2), HasSourceType: true}, 10},
+		{"float marker", "cast('2024-01-02' as date)", "cast(123 as double)",
+			ParamValue{Value: float64(123), SourceType: types.T_float64.ToType(), HasSourceType: true}, 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := newPlanTestProcess(t)
+			compiler := divPrecisionCompilerContext{
+				CompilerContext: NewMockCompilerContext(false, proc), increment: tc.increment,
+			}
+			build := func(sql string) *planpb.Plan {
+				stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
+				require.NoError(t, err)
+				defer stmt.Free()
+				p, err := BuildPlan(compiler, stmt, false, nil)
+				require.NoError(t, err)
+				return p
+			}
+			eval := func(p *planpb.Plan) (types.Type, string) {
+				query := p.GetQuery()
+				expr := query.Nodes[query.Steps[len(query.Steps)-1]].ProjectList[0]
+				result, free, err := colexec.GetReadonlyResultFromNoColumnExpression(proc, expr)
+				if free != nil {
+					defer free()
+				}
+				require.NoError(t, err)
+				return *result.GetType(), result.String()
+			}
+			for _, format := range []string{"select %s / %s", "select %[2]s / %[1]s"} {
+				p := build(`prepare p from "` + fmt.Sprintf(format, "?", tc.peer) + `"`)
+				bound, _, err := FillValuesOfParamsInPlanWithSpecialization(
+					function.WithDivPrecisionIncrement(t.Context(), int32(tc.increment)),
+					p.GetDcl().GetPrepare().Plan, []any{tc.value})
+				require.NoError(t, err)
+				wantType, wantValue := eval(build(fmt.Sprintf(format, tc.operand, tc.peer)))
+				gotType, gotValue := eval(bound)
+				require.Equal(t, wantType, gotType)
+				require.Equal(t, wantValue, gotValue)
+			}
+		})
+	}
+}
+
+func TestPreparedDivisionWithProjectedAndCastedMarkers(t *testing.T) {
+	signed := ParamValue{Value: int64(123), SourceType: types.T_int64.ToType(), HasSourceType: true}
+	tiny := ParamValue{Value: int8(2), RuntimeType: types.T_int8.ToType(), HasRuntimeType: true, IsBinaryProtocol: true}
+	for _, tc := range []struct {
+		query string
+		args  []any
+		types []types.Type
+		width int32
+	}{
+		{"select (select ?) / true", []any{signed}, []types.Type{signed.SourceType}, 49},
+		{"select v / true from (select ? as v) as d", []any{signed}, []types.Type{signed.SourceType}, 49},
+		{"select ? / cast(? as time(5))", []any{tiny, "00:00:01.12500"},
+			[]types.Type{tiny.RuntimeType, types.T_text.ToType()}, 38},
+		{"select ? / ?", []any{signed, signed}, []types.Type{signed.SourceType, signed.SourceType}, 49},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			compiler := divPrecisionCompilerContext{
+				CompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)), increment: 30,
+			}
+			template, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "prepare p from '"+tc.query+"'", 1)
+			require.NoError(t, err)
+			defer template.Free()
+			p, err := BuildPlan(compiler, template, false, nil)
+			require.NoError(t, err)
+			bound, _, err := FillValuesOfParamsInPlanWithSpecialization(
+				function.WithDivPrecisionIncrement(t.Context(), 30), p.GetDcl().GetPrepare().Plan, tc.args)
+			require.NoError(t, err)
+
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.query, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			bindings := make([]PreparedSourceBinding, len(tc.types))
+			for i, typ := range tc.types {
+				bindings[i] = PreparedSourceBinding{Position: int32(i), Type: typ}
+			}
+			sourceBound, err := BuildPreparedExecutionPlan(compiler, stmt, bindings, tc.args)
+			require.NoError(t, err)
+			for _, plan := range []*planpb.Plan{bound, sourceBound.Plan} {
+				division := findPlanFunctionExpr(plan, "/")
+				require.NotNil(t, division)
+				require.Equal(t, tc.width, division.Typ.Width)
+				require.Equal(t, int32(30), division.Typ.Scale)
+				want := types.T_decimal128
+				if tc.width > 38 {
+					want = types.T_decimal256
+				}
+				require.Equal(t, want, types.T(division.Typ.Id))
+			}
+		})
+	}
+}
+
+func TestPreparedDivisionPreservesExplicitStringCast(t *testing.T) {
+	prepared, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+		"prepare p from 'select cast(? as char) / 2'")
+	require.NoError(t, err)
+	bound, _, err := FillValuesOfParamsInPlanWithSpecialization(t.Context(), prepared.GetDcl().GetPrepare().Plan,
+		[]any{ParamValue{Value: int64(123), SourceType: types.T_int64.ToType(), HasSourceType: true}})
+	require.NoError(t, err)
+	division := findPlanFunctionExpr(bound, "/")
+	require.NotNil(t, division)
+	require.Equal(t, int32(types.T_float64), division.Typ.Id)
+}
+
 func TestPreparedExactDivisionUsesDivPrecisionIncrement(t *testing.T) {
 	for _, tc := range []struct {
 		sql       string

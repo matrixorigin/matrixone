@@ -301,7 +301,7 @@ func TestDDLDivisionBindersUseSessionPrecision(t *testing.T) {
 		for _, mode := range []string{"", "NO_BACKSLASH_ESCAPES", "PIPES_AS_CONCAT", "NO_BACKSLASH_ESCAPES,PIPES_AS_CONCAT"} {
 			stmt, ast, visitor, parseErr := parseTableDumpExpression(t.Context(), origin, mode)
 			require.NoError(t, parseErr, mode)
-			require.True(t, visitor.hasDivision, mode)
+			require.True(t, visitor.divisions > 0, mode)
 			formatted[mode] = tree.String(ast, dialect.MYSQL)
 			stmt.Free()
 		}

@@ -262,34 +262,39 @@ func rebindLegacyFloatStringExpression(ctx CompilerContext, def *planpb.TableDef
 			var probes []*legacyFloatSessionProbe
 			probeKeys := make(map[string]int)
 			maxIncrement := int64(0)
-			if visit.hasDivision {
+			if visit.divisions > 0 {
 				maxIncrement = 30
 			}
+			modes := []tableDumpBindingMode{tableDumpBindingLegacyFloat}
+			if visit.hasSpecial {
+				modes = append(modes, tableDumpBindingLegacyFloat|tableDumpBindingLegacySpecial)
+			}
+			if ddlScope != nil && visit.hasColumn {
+				for _, mode := range append([]tableDumpBindingMode(nil), modes...) {
+					modes = append(modes, mode|tableDumpBindingDDLColumnScope)
+				}
+			}
+			if visit.divisions > 0 {
+				for _, mode := range append([]tableDumpBindingMode(nil), modes...) {
+					modes = append(modes, mode|tableDumpBindingLegacyIntegerFloatDiv)
+				}
+			}
+			if decimalPrecision || integerDecimal {
+				baseModes := append([]tableDumpBindingMode(nil), modes...)
+				if decimalPrecision {
+					for _, mode := range baseModes {
+						modes = append(modes, mode|tableDumpBindingPreDecimalPrecision)
+					}
+				}
+				if integerDecimal {
+					// The pre-integer era already includes old precision;
+					// do not charge duplicate combinations to the budget.
+					for _, mode := range baseModes {
+						modes = append(modes, mode|tableDumpBindingPreIntegerDecimal)
+					}
+				}
+			}
 			for increment := int64(0); increment <= maxIncrement; increment++ {
-				modes := []tableDumpBindingMode{tableDumpBindingLegacyFloat}
-				if visit.hasSpecial {
-					modes = append(modes, tableDumpBindingLegacyFloat|tableDumpBindingLegacySpecial)
-				}
-				if ddlScope != nil && visit.hasColumn {
-					for _, mode := range append([]tableDumpBindingMode(nil), modes...) {
-						modes = append(modes, mode|tableDumpBindingDDLColumnScope)
-					}
-				}
-				if decimalPrecision || integerDecimal {
-					baseModes := append([]tableDumpBindingMode(nil), modes...)
-					if decimalPrecision {
-						for _, mode := range baseModes {
-							modes = append(modes, mode|tableDumpBindingPreDecimalPrecision)
-						}
-					}
-					if integerDecimal {
-						// The pre-integer era already includes old precision;
-						// do not charge duplicate combinations to the budget.
-						for _, mode := range baseModes {
-							modes = append(modes, mode|tableDumpBindingPreIntegerDecimal)
-						}
-					}
-				}
 				for _, mode := range modes {
 					formats := []tableDumpBindingMode{mode}
 					if item.kind == "default" {

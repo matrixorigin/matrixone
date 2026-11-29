@@ -4989,7 +4989,7 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 		if err != nil {
 			return nil, err
 		}
-		if !preparedNumericProvenance && (preparedSQLExecuteNumericResultConsumer(name) || name == "iff" || name == "field") {
+		if !preparedNumericProvenance && (name == "/" || preparedSQLExecuteNumericResultConsumer(name) || name == "iff" || name == "field") {
 			for _, arg := range args {
 				if b.preparedExprContainsProjectedParam(arg) {
 					preparedNumericProvenance = true
@@ -5038,7 +5038,7 @@ func (b *baseBinder) bindFuncExprImplByAstExprInner(name string, astArgs []tree.
 				source = fn.Args[0]
 			}
 			sourceType := makeTypeByPlan2Expr(source)
-			if preparedNumericCommonOperandType(sourceType.Oid) {
+			if preparedNumericCommonOperandType(sourceType.Oid) || name == "/" && function.IsExactDivisionOperand(sourceType.Oid) {
 				// Preserve the peer's semantic domain even when PREPARE coerces it
 				// into the marker's temporary TEXT envelope. Exact sources may be
 				// restored directly; FLOAT sources remain boundaries but mark the
@@ -5661,10 +5661,10 @@ func (b *baseBinder) markPreparedResultCastsProvisional(
 		if i < len(astArgs) {
 			if explicitCast, ok := unwrapParenExpr(astArgs[i]).(*tree.CastExpr); ok {
 				if target, err := getTypeFromAst(ctx, explicitCast.Type); err == nil {
-					if types.T(target.Id) == types.T_time && i < len(args) && args[i] != nil {
+					if name != "/" && types.T(target.Id) == types.T_time && arg != nil {
 						markPreparedTemporalNumericPeer(arg, target)
 					}
-					if types.T(target.Id).IsDecimal() {
+					if types.T(target.Id).IsDecimal() || name == "/" && function.IsExactDivisionOperand(types.T(target.Id)) {
 						metadata := ensurePreparedNumericMetadata(arg)
 						metadata.ProvisionalResultPeer = true
 						metadata.ProvisionalResultPeerTypeId = target.Id
@@ -5754,18 +5754,12 @@ func (b *baseBinder) markVolatileInLeft(left *plan.Expr) error {
 	return nil
 }
 
-func (b *baseBinder) inferPreparedUnknownNumericArgs(args []*Expr, original []types.Type, forExactDiv bool) ([]*Expr, error) {
+func (b *baseBinder) inferPreparedUnknownNumericArgs(args []*Expr, original []types.Type) ([]*Expr, error) {
 	for i := range args {
 		if original[i].Oid != types.T_any {
 			continue
 		}
-		var hint types.Type
-		var ok bool
-		if forExactDiv {
-			hint, ok = function.InferExactDivisionParameterType(original[1-i])
-		} else {
-			hint, ok = function.InferNumericParameterType([]types.Type{original[1-i]}, nil)
-		}
+		hint, ok := function.InferNumericParameterType([]types.Type{original[1-i]}, nil)
 		if !ok {
 			return args, nil
 		}
@@ -5776,6 +5770,23 @@ func (b *baseBinder) inferPreparedUnknownNumericArgs(args []*Expr, original []ty
 		args[i] = cast
 	}
 	return args, nil
+}
+
+// A projected marker needs its provisional cast on the relational value. The
+// scalar subquery still owns zero-row and multiple-row behavior.
+func (b *baseBinder) isPreparedDivisionMarker(arg *Expr) bool {
+	if arg.GetP() != nil {
+		return true
+	}
+	if _, projected := b.preparedProjectedParamPosition(arg); projected {
+		return true
+	}
+	if sub := arg.GetSub(); sub != nil && sub.Typ == plan.SubqueryRef_SCALAR && b.builder != nil {
+		_, projected := preparedProjectedOutputParamPosition(
+			b.builder.qry, sub.NodeId, 0, make(map[preparedSetOperationNullKey]bool), false)
+		return projected
+	}
+	return false
 }
 
 func (b *baseBinder) resolvePreparedNumericArgs(name string, args []*Expr) ([]*Expr, error) {
@@ -5790,15 +5801,34 @@ func (b *baseBinder) resolvePreparedNumericArgs(name string, args []*Expr) ([]*E
 		if (original[0].Oid.IsDecimal() || original[1].Oid.IsDecimal()) &&
 			(original[0].Oid.IsDecimal() || original[0].Oid.IsInteger() || original[0].Oid == types.T_any) &&
 			(original[1].Oid.IsDecimal() || original[1].Oid.IsInteger() || original[1].Oid == types.T_any) {
-			return b.inferPreparedUnknownNumericArgs(args, original, false)
+			return b.inferPreparedUnknownNumericArgs(args, original)
 		}
 	}
 	if name == "/" && !function.LegacyIntegerFloatDiv(b.GetContext()) {
-		original := []types.Type{makeTypeByPlan2Expr(args[0]), makeTypeByPlan2Expr(args[1])}
-		leftValid := function.IsExactDivisionOperand(original[0].Oid) || original[0].Oid == types.T_any
-		rightValid := function.IsExactDivisionOperand(original[1].Oid) || original[1].Oid == types.T_any
-		if leftValid && rightValid && !(original[0].Oid == types.T_any && original[1].Oid == types.T_any) {
-			return b.inferPreparedUnknownNumericArgs(args, original, true)
+		for i, arg := range args {
+			peer := makeTypeByPlan2Expr(args[1-i])
+			if !function.IsExactDivisionOperand(peer.Oid) {
+				continue
+			}
+			oid := types.T(arg.Typ.Id)
+			if function.IsExactDivisionOperand(oid) {
+				return args, nil
+			}
+			// A bare marker may still be TEXT when the arithmetic context
+			// cannot infer a type from a BOOL or temporal peer.
+			if oid == types.T_any || oid == types.T_text && b.isPreparedDivisionMarker(arg) {
+				if hint, ok := function.InferExactDivisionParameterType(peer); ok {
+					cast, err := appendCastBeforeExpr(b.GetContext(), arg, makePlan2Type(&hint))
+					if err != nil {
+						return nil, err
+					}
+					if arg.GetSub() != nil || arg.GetCol() != nil {
+						ensurePreparedNumericMetadata(cast).ProvisionalResultCast = true
+					}
+					args[i] = cast
+					return args, nil
+				}
+			}
 		}
 	}
 

@@ -6515,6 +6515,14 @@ func preparedRuntimeParamExpr(ctx context.Context, value any, isBin bool, runtim
 			lit.Value = value
 		case *plan.Literal_Sval:
 			lit.Value = value
+		case types.Date:
+			lit.Value = &plan.Literal_Dateval{Dateval: int32(value)}
+		case types.Time:
+			lit.Value = &plan.Literal_Timeval{Timeval: int64(value)}
+		case types.Datetime:
+			lit.Value = &plan.Literal_Datetimeval{Datetimeval: int64(value)}
+		case types.Timestamp:
+			lit.Value = &plan.Literal_Timestampval{Timestampval: int64(value)}
 		default:
 			lit.Value = &plan.Literal_Sval{Sval: fmt.Sprintf("%v", literal)}
 		}
@@ -6539,6 +6547,28 @@ func preparedRuntimeParamExpr(ctx context.Context, value any, isBin bool, runtim
 	}
 
 	switch runtimeType.Oid {
+	// Native temporal values already use the target representation. A text
+	// round trip can lose fractional seconds or reinterpret the time zone.
+	case types.T_date:
+		if _, ok := value.(types.Date); ok {
+			return makeLiteral(value), nil
+		}
+		return castText()
+	case types.T_time:
+		if _, ok := value.(types.Time); ok {
+			return makeLiteral(value), nil
+		}
+		return castText()
+	case types.T_datetime:
+		if _, ok := value.(types.Datetime); ok {
+			return makeLiteral(value), nil
+		}
+		return castText()
+	case types.T_timestamp:
+		if _, ok := value.(types.Timestamp); ok {
+			return makeLiteral(value), nil
+		}
+		return castText()
 	case types.T_bool:
 		value, err := strconv.ParseBool(text)
 		if err != nil {
@@ -6619,11 +6649,6 @@ func preparedRuntimeParamExpr(ctx context.Context, value any, isBin bool, runtim
 			return castText()
 		}
 		return makeLiteral(&plan.Literal_Dval{Dval: value}), nil
-	case types.T_date, types.T_time, types.T_datetime, types.T_timestamp:
-		// The plan literal protocol has no temporal oneofs. Keep the
-		// execute-time domain explicit with a typed cast so the dynamic
-		// executor receives a fixed-width temporal vector.
-		return castText()
 	case types.T_decimal64:
 		width, scale := runtimeType.Width, runtimeType.Scale
 		if width <= 0 || scale < 0 || scale > width {
@@ -7193,7 +7218,7 @@ func preparedProjectedValueOperand(name string, argIndex, argCount int) bool {
 		return true
 	}
 	switch name {
-	case "field", "greatest", "least", "coalesce":
+	case "/", "field", "greatest", "least", "coalesce":
 		return true
 	case "between", "not_between":
 		return argCount == 3
@@ -7382,7 +7407,7 @@ func refreshPreparedPlanProjectionExprType(
 		rebindArgs := DeepCopyExprList(exprImpl.F.Args)
 		for i, arg := range rebindArgs {
 			if arg.GetPreparedNumeric().GetProvisionalResultPeer() {
-				if source, ok := provisionalNumericPeerSource(arg); ok {
+				if source, ok := preparedRuntimeNumericPeerSource(functionName, arg, arg); ok {
 					rebindArgs[i] = source
 				} else {
 					var err error

@@ -1770,12 +1770,12 @@ func (rule *ResetParamRefRule) rebindPreparedNumericExprWithBound(
 		// Recover only peers whose source explicitly proves that FLOAT was a
 		// prepare-time envelope. Source-less scientific literals and explicit
 		// FLOAT casts are semantic FLOAT boundaries and must remain unchanged.
+		name := fn.Func.GetObjName()
 		for i, arg := range copy.GetF().Args {
-			if source, sourceOK := provisionalNumericPeerSource(arg); sourceOK {
+			if source, sourceOK := preparedRuntimeNumericPeerSource(name, arg, arg); sourceOK {
 				copy.GetF().Args[i] = source
 			}
 		}
-		name := fn.Func.GetObjName()
 		if name == "cast" && isImplicitPreparedParamCast(expr) {
 			return copy.GetF().Args[0], true, nil
 		}
@@ -1853,6 +1853,33 @@ func rebindExplicitPreparedCast(ctx context.Context, original *Expr, args []*Exp
 	bound := DeepCopyExpr(original)
 	bound.GetF().Args = args
 	return bound, nil
+}
+
+// Exact division derives its result scale and storage from the original
+// operands. Physical decimal coercion can hide the precision of that peer.
+func preparedRuntimeNumericPeerSource(name string, expr, bound *Expr) (*Expr, bool) {
+	if name == "/" && expr.GetPreparedNumeric().GetProvisionalResultPeer() {
+		metadata := expr.GetPreparedNumeric()
+		oid := metadata.GetProvisionalResultPeerTypeId()
+		if planfunction.IsExactDivisionOperand(types.T(oid)) {
+			for source := bound; source != nil; {
+				if source.Typ.Id == oid && source.Typ.Width == metadata.GetProvisionalResultPeerWidth() &&
+					source.Typ.Scale == metadata.GetProvisionalResultPeerScale() {
+					return source, true
+				}
+				if literal := source.GetLit(); literal != nil {
+					source = literal.Src
+					continue
+				}
+				fn := source.GetF()
+				if fn == nil || fn.GetFunc().GetObjName() != "cast" || fn.GetSyntaxExplicitCast() || len(fn.Args) != 2 {
+					break
+				}
+				source = fn.Args[0]
+			}
+		}
+	}
+	return provisionalNumericPeerSource(expr)
 }
 
 // provisionalNumericPeerSource restores a semantic numeric peer that PREPARE
@@ -3071,6 +3098,23 @@ func (rule *ResetParamRefRule) applyExpr(e *plan.Expr) (*plan.Expr, error) {
 			bitwiseParamCast := isPreparedBitwiseOperator(functionName) &&
 				isPreparedBitwiseParamCast(arg)
 			paramPos, hasParamPos := preparedParamPosition(arg)
+			if functionName == "/" && hasParamPos {
+				source, known, sourceErr := rule.preparedRuntimeDivisionOperand(paramPos)
+				if sourceErr != nil {
+					return nil, sourceErr
+				}
+				if known {
+					// Division computes precision from the actual operand domains.
+					// Keep BOOL and temporal markers out of generic numeric widening.
+					boundArgs[i] = source
+					needResetFunction = true
+					compareArgTypes = true
+					rule.specialized = true
+					sqlExecuteNumericSourceDependent = true
+					sqlExecuteNumericSourceArgs[i] = true
+					continue
+				}
+			}
 			bareCommonValueNull := commonValueResultArg && hasParamPos &&
 				arg.GetP() != nil && rule.preparedRuntimeParamIsNull(paramPos)
 			var preparedBitwiseSource *plan.Expr
@@ -3754,7 +3798,7 @@ func (rule *ResetParamRefRule) applyExpr(e *plan.Expr) (*plan.Expr, error) {
 				candidate := arg
 				if sqlExecuteNumericPeerDependent && !sqlExecuteNumericSourceArgs[i] && originalArgs[i] != nil {
 					candidate = originalArgs[i]
-					if source, ok := provisionalNumericPeerSource(candidate); ok {
+					if source, ok := preparedRuntimeNumericPeerSource(functionName, candidate, arg); ok {
 						boundArgs[i] = source
 						candidate = source
 						needResetFunction = true
@@ -5133,6 +5177,40 @@ func (rule *ResetParamRefRule) preparedCharSourceExpr(pos int) (*plan.Expr, bool
 	return bound, true, nil
 }
 
+func (rule *ResetParamRefRule) preparedRuntimeDivisionOperand(pos int) (*Expr, bool, error) {
+	if pos < 0 || pos >= len(rule.paramValues) || planfunction.LegacyIntegerFloatDiv(rule.ctx) {
+		return nil, false, nil
+	}
+	param, ok := AsParamValue(rule.paramValues[pos])
+	if !ok {
+		return nil, false, nil
+	}
+	sourceType, known := preparedRuntimeSourceType(param, false)
+	if !known || !planfunction.IsExactDivisionOperand(sourceType.Oid) {
+		return nil, false, nil
+	}
+	return rule.preparedRuntimeSourceExpr(pos, false)
+}
+
+func preparedRuntimeSourceType(param ParamValue, preserveProtocolText bool) (types.Type, bool) {
+	switch {
+	case param.IsBinaryProtocol && param.HasRuntimeType:
+		return param.RuntimeType, true
+	case param.IsBinaryProtocol && preserveProtocolText:
+		// An absent concrete protocol domain denotes text, not an invitation
+		// to infer DECIMAL from its spelling in an integer context.
+		return types.T_text.ToType(), true
+	case param.HasSourceType:
+		return param.SourceType, true
+	case param.HasRuntimeType:
+		return param.RuntimeType, true
+	case param.Value == nil && param.IsBinaryProtocol:
+		return types.T_any.ToType(), true
+	default:
+		return types.Type{}, false
+	}
+}
+
 // preparedRuntimeSourceExpr reconstructs an execute-time operand using its
 // protocol type or SQL user-variable source type, including text and typed
 // NULL. Consumers must not infer a numeric type from a textual value here.
@@ -5145,24 +5223,8 @@ func (rule *ResetParamRefRule) preparedRuntimeSourceExpr(pos int, preserveProtoc
 		return nil, false, nil
 	}
 
-	var sourceType types.Type
-	switch {
-	case param.IsBinaryProtocol && param.HasRuntimeType:
-		sourceType = param.RuntimeType
-	case param.IsBinaryProtocol && preserveProtocolText:
-		// An absent concrete protocol domain denotes text, not an invitation
-		// to infer DECIMAL from its spelling in an integer context.
-		sourceType = types.T_text.ToType()
-	case param.HasSourceType:
-		sourceType = param.SourceType
-	case param.HasRuntimeType:
-		sourceType = param.RuntimeType
-	case param.Value == nil && param.IsBinaryProtocol:
-		sourceType = types.T_any.ToType()
-	default:
-		return nil, false, nil
-	}
-	if sourceType.Oid == types.T_any && param.Value != nil {
+	sourceType, known := preparedRuntimeSourceType(param, preserveProtocolText)
+	if !known || sourceType.Oid == types.T_any && param.Value != nil {
 		return nil, false, nil
 	}
 	if sourceType.Oid.IsMySQLString() &&

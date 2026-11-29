@@ -250,7 +250,7 @@ func TestTableDumpDefaultTimeZones(t *testing.T) {
 							stmt, _, visit, parseErr := parseTableDumpExpression(t.Context(), def.Cols[0].Default.OriginString, tableDumpParserModes()[0])
 							require.NoError(t, parseErr)
 							defer stmt.Free()
-							require.False(t, visit.hasDivision)
+							require.False(t, visit.divisions > 0)
 							// Current and pre-temporal-nullability binds exactly exhaust
 							// the cheap phase. A timezone bind would exceed this limit.
 							limit := 2 * visit.nodes
@@ -461,7 +461,7 @@ func tableDumpSessionSearchTestVisitLimit(t *testing.T, origin, baseLocale strin
 	require.NoError(t, err)
 	defer stmt.Free()
 	require.Greater(t, visit.nodes, 0)
-	require.True(t, visit.hasDivision)
+	require.True(t, visit.divisions > 0)
 	require.False(t, visit.hasIntegerDivision)
 	require.False(t, visit.hasSpecial)
 	require.False(t, visit.hasTimestampAdd)
