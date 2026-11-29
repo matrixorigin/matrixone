@@ -387,6 +387,8 @@ func (tableScan *TableScan) evalFilter(
 	s := &tableScan.ctr.selection
 	// The selection bitmaps are the operator's scratch, not scan output:
 	// they come from the process pool. Shrinking the output uses its pool.
+	// They keep their words across Reset; words from another pool are
+	// returned to it before the bitmap is re-homed.
 	mp := proc.Mp()
 	outMP := tableScan.mp(proc)
 	for _, bm := range []*bitmap.Bitmap{&s.keep, &s.pred, &s.dep} {
