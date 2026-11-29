@@ -6142,3 +6142,46 @@ func TestCloseReleasesIdleConnectionsBeforeCacheDrain(t *testing.T) {
 		})
 	}
 }
+
+func TestDecoderReadsTheRangeItDecodes(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		nestedPath string
+	}{
+		{name: "baseline_decoder_reads_other_object", nestedPath: "other"},
+		{name: "decoder_reads_same_range", nestedPath: "object"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := context.Background()
+				fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: t.TempDir()},
+					DisabledCacheConfig, nil, true, false)
+				require.NoError(t, err)
+				defer fs.Close(ctx)
+				for _, path := range []string{"object", "other"} {
+					require.NoError(t, fs.Write(ctx, IOVector{FilePath: path, Policy: SkipAllCache,
+						Entries: []IOEntry{{Size: 1, Data: []byte("x")}},
+					}))
+				}
+				var nestedData []byte
+				outer := &IOVector{FilePath: "object", Policy: SkipFullFilePreloads, Entries: []IOEntry{{
+					Size: 1,
+					ToCacheData: func(ctx context.Context, src io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
+						nestedCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+						defer cancel()
+						nested := &IOVector{FilePath: tc.nestedPath, Policy: SkipFullFilePreloads, Entries: []IOEntry{{Size: 1}}}
+						defer nested.Release()
+						if err := fs.Read(nestedCtx, nested); err != nil {
+							return nil, err
+						}
+						nestedData = bytes.Clone(nested.Entries[0].Data)
+						return CacheOriginalData(ctx, src, data, a)
+					},
+				}}}
+				defer outer.Release()
+				require.NoError(t, fs.Read(ctx, outer), "a decoder's nested read must not wait on its own outer read")
+				require.Equal(t, "x", string(nestedData))
+			})
+		})
+	}
+}
