@@ -394,7 +394,7 @@ func (d *DiskCache) memoryBacked(n int64, background bool) bool {
 func (d *DiskCache) startFillsLocked() {
 	f := &d.prefetchObjects
 	// A whole fill of an object with a running fill of a range of it waits until that
-	// fill ends.
+	// fill ends; a promoted one promotes the running fills of ranges of its object.
 	var blocked []*cacheFill
 	defer func() {
 		for _, p := range blocked {
@@ -409,6 +409,9 @@ func (d *DiskCache) startFillsLocked() {
 		}
 		if p.whole && f.rangeRunningLocked(p) != nil {
 			blocked = append(blocked, heap.Pop(&f.waitingFills).(*cacheFill))
+			if p.isPromoted() {
+				d.promoteRangesLocked(p)
+			}
 			continue
 		}
 		background := !p.isPromoted()
@@ -509,19 +512,22 @@ func (d *DiskCache) promoteObjectLocked(p *cacheFill) {
 		return
 	}
 	close(p.promoted)
-	// A waiting whole fill that a running range fill of its object holds back starts once
-	// that range ends, which is promoted too.
-	if p.whole && p.pos >= 0 {
-		if r := d.prefetchObjects.rangeRunningLocked(p); r != nil {
-			d.promoteObjectLocked(r)
-		}
-	}
 	if p.pos >= 0 {
 		f := &d.prefetchObjects
 		metric.FSPrefetchMissedCounter.Inc()
 		f.queuedBytes -= p.size()
 		heap.Fix(&f.waitingFills, p.pos)
 		d.startFillsLocked()
+	}
+}
+
+// promoteRangesLocked promotes the running fills of ranges of the object of p, a whole
+// fill, into its cache.
+func (d *DiskCache) promoteRangesLocked(p *cacheFill) {
+	for _, o := range d.prefetchObjects.m[p.diskPath] {
+		if o != p && !o.whole && o.index == p.index && o.running && !o.done {
+			d.promoteObjectLocked(o)
+		}
 	}
 }
 
@@ -552,7 +558,7 @@ func (s *S3FS) joinFills(ctx context.Context, vector *IOVector, src readSources)
 	f.mu.Lock()
 	var joined []*cacheFill
 	for _, p := range f.m[d.objectKey(path.File)] {
-		if !p.queued || p.index != index || p.joinableDownload() != nil || !p.holdsNeeded(vector) {
+		if !p.queued && !p.whole || p.index != index || p.joinableDownload() != nil || !p.holdsNeeded(vector) {
 			continue
 		}
 		p.joiners++

@@ -3272,3 +3272,57 @@ func TestReadReusesCachedPrefixBesideRunningFill(t *testing.T) {
 		})
 	}
 }
+
+// TestJoinedWholeFillPromotesEveryBlockingRange checks that a read joining a whole
+// prefetch held back by background range fills of its object gets its bytes while
+// background room stays taken, with one and with two such range fills.
+func TestJoinedWholeFillPromotesEveryBlockingRange(t *testing.T) {
+	for _, ranges := range [][]PrefetchRange{
+		{{Offset: 0, Size: 1 << 10}},
+		{{Offset: 0, Size: 1 << 10}, {Offset: 100 << 10, Size: 1 << 10}},
+	} {
+		const size = 300 << 10
+		fs, _, data := newPrefetchRangeFS(t, 0, size)
+		ctx := context.Background()
+		limitRoom(t, fs.server, 1, 0)
+		scan := &PrefetchScan{}
+		require.NoError(t, fs.PrefetchObject(ctx, ObjectPrefetch{FilePath: "object", Size: int64(len(ranges)) << 10, Ranges: ranges, Scan: scan}))
+		require.Eventually(t, waitingFor(fs.server, backgroundRequest, len(ranges)), 10*time.Second, time.Millisecond)
+		require.NoError(t, fs.PrefetchObject(ctx, ObjectPrefetch{FilePath: "object", Size: size, Scan: scan}))
+		readCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		got, err := readUnit(readCtx, fs, 200<<10, 100)
+		cancel()
+		require.NoError(t, err, "%d range fills", len(ranges))
+		require.Equal(t, data[200<<10:200<<10+100], got)
+	}
+}
+
+// TestReadJoinsWholeFillBeforeItsDownload checks that a read of a range joins a
+// PrefetchFile whole fill that waits for background room before its download begins, with
+// and without a cached head range that makes the fill stat the object first, so the bytes
+// are read from storage once.
+func TestReadJoinsWholeFillBeforeItsDownload(t *testing.T) {
+	for _, head := range []bool{false, true} {
+		const size = 300 << 10
+		fs, storage, data := newPrefetchRangeFS(t, 0, size)
+		ctx := context.Background()
+		if head {
+			require.Equal(t, data[:100], readRangeOf(t, fs, 0, 0, 100))
+		}
+		base := storage.reads.Load()
+		free := limitRoom(t, fs.server, 1, 0)
+		prefetched := make(chan error, 1)
+		go func() { prefetched <- fs.PrefetchFile(ctx, "object") }()
+		require.Eventually(t, waitingFor(fs.server, backgroundRequest, 1), 10*time.Second, time.Millisecond)
+		readCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		got, err := readUnit(readCtx, fs, 200<<10, 100)
+		cancel()
+		require.NoError(t, err)
+		require.Equal(t, data[200<<10:200<<10+100], got)
+		free()
+		require.NoError(t, <-prefetched)
+		waitObjectsEnd(fs.diskCache, "object")
+		flushPublishers(fs)
+		require.EqualValues(t, 1, storage.reads.Load()-base, "head range cached: %v", head)
+	}
+}
