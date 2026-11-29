@@ -1636,17 +1636,21 @@ func castToDecimal256(proc *process.Process, from *vector.Vector, toType types.T
 		limit := intDecimal256WidthLimit(width)
 		s := vector.GenerateFunctionFixedTypeParameter[types.Time](from)
 		fromScale := from.GetType().Scale
+		scaleDiff := toType.Scale - fromScale
+		var scaleFn func(types.Decimal256) (types.Decimal256, error)
+		if scaleDiff == 0 {
+			scaleFn = func(d types.Decimal256) (types.Decimal256, error) { return d, nil }
+		} else {
+			scaleFn = func(d types.Decimal256) (types.Decimal256, error) { return d.Scale(scaleDiff) }
+		}
 		return temporalToDecimal256(s, rs, length, selectList, func(v types.Time) (types.Decimal256, error) {
 			d128, err := v.ToDecimal128(proc.Ctx, 38, fromScale)
 			if err != nil {
 				return types.Decimal256{}, err
 			}
-			d256 := types.Decimal256FromDecimal128(d128)
-			if toType.Scale != fromScale {
-				d256, err = d256.Scale(toType.Scale - fromScale)
-				if err != nil {
-					return types.Decimal256{}, err
-				}
+			d256, err := scaleFn(types.Decimal256FromDecimal128(d128))
+			if err != nil {
+				return types.Decimal256{}, err
 			}
 			if err := checkIntDecimal256Width(int64(0), d256, limit, width, toType.Scale); err != nil {
 				return types.Decimal256{}, err
