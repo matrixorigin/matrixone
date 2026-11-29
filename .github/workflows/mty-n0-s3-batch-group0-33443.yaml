@@ -1,0 +1,625 @@
+name: Isolated MTY n0 Coverage GROUP0 for PR 33443
+on:
+  push:
+    branches: [weilu-runner-test]
+    paths: [.github/workflows/mty-n0-s3-batch-group0-33443.yaml]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+env:
+  PR_SHA: 950e7fef5f7d0c864c31ed86541f2f9c5f24f528
+  CI_SHA: 70206949f96aaf1fe76cc2c5e88bbd9450fa9bf0
+
+jobs:
+  authorize:
+    name: Verify exact repository-member PR under test
+    if: >-
+      github.repository == 'matrixorigin/matrixone' && github.actor == 'Ariznawlll' &&
+      github.ref == 'refs/heads/weilu-runner-test' && github.run_attempt == 1 &&
+      github.event.before == '6ad873ac4b1fc6b4c6ae9fe1ff1aa1201ce4f4aa'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+    - name: Verify PR 33443 and immutable source
+      env:
+        API_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        curl --fail --silent --show-error --max-time 25 \
+          -H "Authorization: Bearer $API_TOKEN" \
+          -H 'Accept: application/vnd.github+json' \
+          'https://api.github.com/repos/matrixorigin/matrixone/pulls/33443' |
+          jq -e --arg head "$PR_SHA" 'select(.state=="open" and
+            .user.login=="Ariznawlll" and .base.ref=="main" and
+            .head.repo.full_name=="Ariznawlll/matrixone" and
+            .head.ref=="fix/mty-s3-fixture-batch" and .head.sha==$head) | true'
+
+  coverage:
+    name: MTY n0 / complete Coverage GROUP0
+    needs: authorize
+    runs-on: cs-mty-nc-n0-pr-v1
+    environment: ci
+    timeout-minutes: 120
+    steps:
+    - name: Verify exact MTY n0 placement
+      env:
+        ACTUAL_RUNNER: ${{ runner.name }}
+      run: |
+        set -euo pipefail
+        [[ "$ACTUAL_RUNNER" =~ ^cs-mty-nc-n0-pr-v1-[a-z0-9]+-runner-[a-z0-9]+$ ]]
+        [[ "${CS_CACHE_ENV:-}" == mty && "${CS_CACHE_NODE:-}" == mo-standard-0 ]]
+        [[ "$CS_CACHE_NODE" == "${CS_CACHE_EXPECTED_NODE:-}" ]]
+        printf 'Verified runner: %s; node: %s\n' "$ACTUAL_RUNNER" "$CS_CACHE_NODE"
+    - name: Checkout the exact PR commit
+      uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+      with:
+        repository: Ariznawlll/matrixone
+        ref: ${{ env.PR_SHA }}
+        persist-credentials: false
+        fetch-depth: 2
+    - name: Verify the candidate changed only the fixture test
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$PR_SHA"
+        test "$(git diff-tree --no-commit-id --name-only -r HEAD)" = 'pkg/fileservice/cs_s3_fixture_test.go'
+    - name: Checkout the pinned CS build helper
+      uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+      with:
+        repository: matrixorigin/CI
+        ref: ${{ env.CI_SHA }}
+        path: .ci-build
+        sparse-checkout: scripts/coverage_cs_build_tools.sh
+        sparse-checkout-cone-mode: false
+        persist-credentials: false
+    - name: Install standard CS build tools
+      timeout-minutes: 10
+      run: bash .ci-build/scripts/coverage_cs_build_tools.sh
+    - name: Checkout pinned Coverage and read-only tool cache helpers
+      uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+      with:
+        repository: matrixorigin/CI
+        ref: 7a8cf1854da5ca4cc5ffb5a1f2cbc454162ad589
+        path: .ci-workflow
+        sparse-checkout: |
+          scripts
+          config
+        persist-credentials: false
+    - name: Restore verified read-only toolchain
+      timeout-minutes: 5
+      run: |
+        python3 .ci-workflow/scripts/node_cache_toolchain_store.py \
+          --catalog .ci-workflow/config/node-compile-cache-catalog.json \
+          --lock .ci-workflow/config/node-toolchain-lock.json \
+          --destination "$RUNNER_TEMP/node-toolchain-install" \
+          --report "$RUNNER_TEMP/persistent-toolchain.json"
+    - name: Check restored Go version
+      id: go
+      run: |
+        set -euo pipefail
+        required=$(awk '$1 == "go" { print $2; exit }' go.mod)
+        if [[ "$(GOTOOLCHAIN=local go env GOVERSION)" == "go$required" ]]; then
+          echo 'matches=true' >> "$GITHUB_OUTPUT"
+        fi
+    - name: Install the declared Go version if required
+      if: steps.go.outputs.matches != 'true'
+      timeout-minutes: 5
+      uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+      env:
+        GOROOT: ''
+        GOTOOLCHAIN: local
+      with:
+        go-version-file: go.mod
+        cache: false
+    - name: Export the selected Go root
+      if: steps.go.outputs.matches != 'true'
+      run: |
+        set -euo pipefail
+        selected=$(env -u GOROOT GOTOOLCHAIN=local go env GOROOT)
+        printf 'GOROOT=%s\n' "$selected" >> "$GITHUB_ENV"
+    - name: Prepare Python UDF for full Coverage
+      if: hashFiles('pkg/udf/python/worker/requirements.txt') != ''
+      timeout-minutes: 5
+      uses: matrixorigin/CI/actions/setup-python-udf@4670989748419fb169f88282cf05fb690ea91074
+    - name: Configure read-only cache and private compilation paths
+      timeout-minutes: 5
+      env:
+        CS_CACHE_READ_TOKEN: ${{ secrets.CS_COVERAGE_CACHE_READ_TOKEN || github.token }}
+        CS_CACHE_SOURCE_REPOSITORY: matrixorigin/matrixone
+        GOMODCACHE: ${{ runner.temp }}/cs-buildcache-gomod
+        GOCACHE: ${{ runner.temp }}/cs-buildcache-go
+      run: |
+        set -euo pipefail
+        [[ ! -e "$GOMODCACHE" && ! -e "$GOCACHE" ]]
+        printf 'GOMODCACHE=%s\nGOCACHE=%s\n' "$GOMODCACHE" "$GOCACHE" >> "$GITHUB_ENV"
+        printf 'COVERAGE_GROUP=0\nGOFLAGS=\nGOWORK=off\nCGO_ENABLED=1\nGOMAXPROCS=7\n' >> "$GITHUB_ENV"
+        python3 .ci-workflow/scripts/node_cache_native_pvc_catalog.py materialize
+        python3 .ci-workflow/scripts/node_compile_cache.py configure \
+          --catalog "$RUNNER_TEMP/cs-reviewed-persistent-catalog.json"
+
+    - id: coverage_ut
+      name: Run coverage unit tests
+      timeout-minutes: 190
+      env:
+        GOPROXY: https://goproxy.cn|https://proxy.golang.org|direct
+        CS_COMPILE_CACHE_HIT: 'false'
+        GOMAXPROCS: '7'
+        CS_S3_ENV: mty
+        TEST_S3FS_CS: ${{ secrets.CS_S3_MTY_CONFIG }}
+        COVERAGE_UT_TEST_TIMEOUT_SECONDS: '3600'
+        COVERAGE_UT_HEARTBEAT_SECONDS: '15'
+        COVERAGE_UT_CONSOLE_HEARTBEAT_SECONDS: '60'
+        COVERAGE_UT_FALLBACK_TIMEOUT_SECONDS: '4200'
+        MO_TEST_CLUSTER_ADMISSION_POOL_SIZE: '2'
+        COVERAGE_UT_PACKAGE_PARALLELISM: '7'
+        COVERAGE_UT_DISCOVERY_TIMEOUT_SECONDS: '900'
+        COVERAGE_UT_CGO_TIMEOUT_SECONDS: '1800'
+        COVERAGE_GROUP: '0'
+        COVERAGE_GROUP_COUNT: '2'
+      run: |
+        set -euo pipefail
+        phase_failure="${RUNNER_TEMP}/ut-coverage-phase-failure.txt"
+        phase_name=configure_coverage
+        rm -f "${phase_failure}"
+        record_phase_failure() {
+          printf 'phase=%s status=%s\n' "${phase_name}" "$1" > "${phase_failure}"
+        }
+        record_unreported_phase_failure() {
+          if (( $1 != 0 )) && [[ ! -s "${phase_failure}" && ! -s "${coverage_report:-}" ]]; then
+            record_phase_failure "$1"
+          fi
+        }
+        trap 'record_unreported_phase_failure "$?"' EXIT
+        cd "$GITHUB_WORKSPACE"
+        test "${CS_CACHE_ENV:-}" = "$CS_S3_ENV"
+        echo "Coverage comparison: GOMAXPROCS=${GOMAXPROCS}; package parallelism=${COVERAGE_UT_PACKAGE_PARALLELISM}"
+        case "${CS_S3_ENV:-}" in
+          mty|mnl2|jed|ruh) ;;
+          *) echo '::error::Unknown CS runner environment; refusing to choose another environment storage.'; exit 1 ;;
+        esac
+        test -n "${TEST_S3FS_CS:-}" || { echo '::error::Missing S3 configuration for the selected CS runner.'; exit 1; }
+        export MO_CI_S3_PREFIX="ci-ut/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/group-${COVERAGE_GROUP}"
+        unset endpoint region apikey apisecret bucket TEST_S3FS_ALIYUN TEST_S3FS_QCLOUD
+        echo "- Coverage runner environment: ${CS_S3_ENV}; storage: same-environment CS S3; prefix: ${MO_CI_S3_PREFIX}." >> "$GITHUB_STEP_SUMMARY"
+        echo '::notice::CS S3 mode: COS and OSS provider integration tests are not executed.'
+        coverage_profile="${RUNNER_TEMP}/ut-coverage.out"
+        coverage_report="${RUNNER_TEMP}/ut-coverage-report.json"
+        coverage_progress="${RUNNER_TEMP}/ut-coverage-progress.txt"
+        coverage_status="${RUNNER_TEMP}/ut-coverage-status.json"
+        timeout_diagnostics="${RUNNER_TEMP}/ut-coverage-timeout.txt"
+        phase_timing="${RUNNER_TEMP}/ut-coverage-phase-timing.txt"
+        runner_pid_file="${RUNNER_TEMP}/ut-coverage-runner.pid.json"
+        phase_failure="${RUNNER_TEMP}/ut-coverage-phase-failure.txt"
+        package_error="${RUNNER_TEMP}/ut-coverage-package-error.txt"
+        cgo_log="${RUNNER_TEMP}/ut-coverage-cgo.log"
+        rm -f "${coverage_profile}" "${coverage_report}"
+        rm -f "${coverage_progress}" "${coverage_status}" "${timeout_diagnostics}" "${runner_pid_file}" "${phase_failure}"
+        rm -f "${package_error}" "${cgo_log}"
+        : > "${phase_timing}"
+
+        phase_start() {
+          phase_name="$1"
+          phase_started_at=$(date +%s)
+          echo "phase=${phase_name} status=started" >> "${phase_timing}"
+        }
+        phase_end() {
+          raw_phase_status="$1"
+          phase_status="$1"
+          phase_timeout_seconds="${2:-}"
+          phase_finished_at=$(date +%s)
+          phase_elapsed_seconds=$((phase_finished_at - phase_started_at))
+          # GNU timeout returns 137 when its hard KILL is required. Treat
+          # that as a deadline only when the phase actually ran through its
+          # configured budget; a fast OOM/SIGKILL remains an ordinary
+          # preparation failure.
+          if [ "${phase_status}" = '137' ] && [ -n "${phase_timeout_seconds}" ] && \
+            (( phase_elapsed_seconds >= phase_timeout_seconds )); then
+            phase_status=124
+          fi
+          phase_status_suffix=''
+          if [ "${raw_phase_status}" != "${phase_status}" ]; then
+            phase_status_suffix=" raw_status=${raw_phase_status}"
+          fi
+          echo "phase=${phase_name} status=${phase_status} elapsed_seconds=${phase_elapsed_seconds}${phase_status_suffix}" >> "${phase_timing}"
+          if [ "${phase_status}" != '0' ]; then
+            record_phase_failure "${phase_status}"
+          fi
+          if [ "${phase_status}" = '124' ]; then
+            {
+              echo "Coverage UT phase exceeded its internal deadline: ${phase_name}"
+              echo "phase=${phase_name} timeout_seconds=${phase_timeout_seconds:-unknown}"
+              if [ "${phase_name}" = 'discover_packages' ] && [ -s "${package_error}" ]; then
+                echo
+                echo 'Package discovery stderr (last 100 lines):'
+                tail -n 100 "${package_error}"
+              fi
+              if [ "${phase_name}" = 'prepare_cgo' ] && [ -s "${cgo_log}" ]; then
+                echo
+                echo 'CGo preparation log (last 100 lines):'
+                tail -n 100 "${cgo_log}"
+              fi
+            } > "${timeout_diagnostics}"
+          elif { [ "${phase_name}" = 'discover_packages' ] && [ "${phase_status}" != '0' ]; } || \
+            { [ "${phase_name}" = 'prepare_cgo' ] && [ "${phase_status}" != '0' ]; } || \
+            { [ "${phase_name}" = 'build_coverage_scope' ] && [ "${phase_status}" != '0' ]; }; then
+            {
+              echo "Coverage UT phase failed: ${phase_name}"
+              echo "phase=${phase_name} status=${phase_status}"
+              if [ "${phase_name}" = 'discover_packages' ] && [ -s "${package_error}" ]; then
+                echo
+                echo 'Package discovery stderr (last 100 lines):'
+                tail -n 100 "${package_error}"
+              fi
+              if [ "${phase_name}" = 'prepare_cgo' ] && [ -s "${cgo_log}" ]; then
+                echo
+                echo 'CGo preparation log (last 100 lines):'
+                tail -n 100 "${cgo_log}"
+              fi
+            } >> "${phase_failure}"
+          fi
+        }
+
+        phase_start discover_packages
+        package_list="${RUNNER_TEMP}/ut-coverage-packages.txt"
+        set +e
+        timeout --kill-after=30s "${COVERAGE_UT_DISCOVERY_TIMEOUT_SECONDS}s" \
+          go list -mod=readonly ./... > "${package_list}" 2> "${package_error}"
+        list_status=$?
+        test_scope=''
+        filter_status=0
+        if (( list_status == 0 )); then
+          test_scope=$(grep -v 'driver\|engine/aoe\|engine/memEngine\|pkg/catalog' "${package_list}")
+          filter_status=$?
+        fi
+        phase_status=${list_status}
+        if (( phase_status == 0 && filter_status != 0 )); then
+          phase_status=${filter_status}
+        fi
+        set -e
+        phase_end "${phase_status}" "${COVERAGE_UT_DISCOVERY_TIMEOUT_SECONDS}"
+        (( phase_status == 0 )) || exit "${phase_status}"
+        # Use the existing profile policy before instrumentation too. Test
+        # selection stays complete, including tests in excluded packages.
+        phase_start build_coverage_scope
+        coverage_helper="${RUNNER_TEMP}/compact-coverage-profile"
+        set +e
+        timeout --kill-after=30s "${COVERAGE_UT_DISCOVERY_TIMEOUT_SECONDS}s" \
+          go build -o "${coverage_helper}" "$GITHUB_WORKSPACE/.ci-workflow/scripts/compact_coverage_profile.go" && \
+          cover_pkgs=$(printf '%s\n' "${test_scope}" | "${coverage_helper}" -packages)
+        phase_status=$?
+        set -e
+        phase_end "${phase_status}" "${COVERAGE_UT_DISCOVERY_TIMEOUT_SECONDS}"
+        (( phase_status == 0 )) || exit "${phase_status}"
+        phase_name=select_coverage_group
+        package_count=$(printf '%s\n' "${test_scope}" | awk 'NF { count++ } END { print count + 0 }')
+        instrumented_package_count=$(printf '%s\n' "${cover_pkgs}" | awk -F, '{ print NF }')
+        printf '%s\n' "${test_scope}" > "$RUNNER_TEMP/coverage-full-scope.txt"
+        printf '%s\n' "${cover_pkgs}" > "$RUNNER_TEMP/coverage-instrumented-scope.txt"
+        python "$GITHUB_WORKSPACE/.ci-workflow/scripts/coverage_two_groups.py" \
+          --packages "$RUNNER_TEMP/coverage-full-scope.txt" --group "${COVERAGE_GROUP}" --group-count "$COVERAGE_GROUP_COUNT" \
+          --manifest "$RUNNER_TEMP/coverage-group-plan.json" --selected "$RUNNER_TEMP/coverage-group.txt"
+        test_scope=$(cat "$RUNNER_TEMP/coverage-group.txt")
+        selected_count=$(wc -l < "$RUNNER_TEMP/coverage-group.txt" | tr -d ' ')
+        echo "coverage_ut package_count=${selected_count} full_package_count=${package_count} package_parallelism=${COVERAGE_UT_PACKAGE_PARALLELISM} instrumented_package_count=${instrumented_package_count}" | tee -a "${phase_timing}"
+        if [ "${CS_COMPILE_CACHE_HIT:-}" = true ]; then
+          python3 .ci-workflow/scripts/cs_coverage_cache.py verify-scope \
+            --state "$RUNNER_TEMP/cs-reviewed-entry.json" --artifact "$RUNNER_TEMP/cs-reviewed-artifact" \
+            --packages "$RUNNER_TEMP/coverage-group.txt" --full-packages "$RUNNER_TEMP/coverage-full-scope.txt" \
+            --coverpkg-file "$RUNNER_TEMP/coverage-instrumented-scope.txt"
+        fi
+
+        phase_start prepare_cgo
+        set +e
+        if [ -n "${CS_NODE_CACHE_STATE:-}" ]; then
+          timeout --kill-after=30s "${COVERAGE_UT_CGO_TIMEOUT_SECONDS}s" \
+            python3 .ci-workflow/scripts/node_compile_cache.py prepare-native \
+              --state "$CS_NODE_CACHE_STATE" > "${cgo_log}" 2>&1
+        elif [ "${CS_COMPILE_CACHE_HIT:-}" = true ]; then
+          timeout --kill-after=30s "${COVERAGE_UT_CGO_TIMEOUT_SECONDS}s" \
+            bash -e -c 'make config; make cgo; python3 .ci-workflow/scripts/cs_coverage_cache.py verify-native --state "$RUNNER_TEMP/cs-reviewed-entry.json" --artifact "$RUNNER_TEMP/cs-reviewed-artifact"' > "${cgo_log}" 2>&1
+        else
+          timeout --kill-after=30s "${COVERAGE_UT_CGO_TIMEOUT_SECONDS}s" \
+            "$GITHUB_WORKSPACE/.ci-workflow/scripts/prepare_coverage_cgo.sh" > "${cgo_log}" 2>&1
+        fi
+        phase_status=$?
+        set -e
+        phase_end "${phase_status}" "${COVERAGE_UT_CGO_TIMEOUT_SECONDS}"
+        (( phase_status == 0 )) || exit "${phase_status}"
+        phase_name=configure_native_flags
+        thirdparties_install_dir="$GITHUB_WORKSPACE/thirdparties/install"
+        cgo_cflags="-I${GITHUB_WORKSPACE}/cgo -I${thirdparties_install_dir}/include"
+        if [ -n "${CS_NODE_CACHE_STATE:-}" ]; then
+          native_id=$(jq -er '.native_output_sha256 | select(test("^[0-9a-f]{64}$"))' "$RUNNER_TEMP/cs-node-cache/native-result.json")
+          cgo_cflags="$cgo_cflags -DMO_NATIVE_CACHE_${native_id}=1"
+        fi
+        cgo_ldflags="-L${GITHUB_WORKSPACE}/cgo -lmo -Wl,-rpath,${GITHUB_WORKSPACE}/cgo -L${thirdparties_install_dir}/lib -lusearch_c -Wl,-rpath,${thirdparties_install_dir}/lib -lm"
+
+        # Probe the restricted account before either group starts. The full
+        # fileservice suite, including tree traversal, runs in group 0.
+        phase_start cs_s3_smoke
+        smoke_report="${RUNNER_TEMP}/cs-s3-smoke.json"
+        required_smoke_tests=(
+          'TestObjectStorages/cs-s3/minio/basic'
+          'TestS3FSFromSpecs/cs-s3/streaming_write'
+          'TestCSStoragePrefixScopedInitialization'
+        )
+        smoke_tests=(
+          "${required_smoke_tests[@]}"
+          'TestCITestS3ErrorRedactsDetails'
+          'TestCSStorageArgumentsPreservePrefix'
+          'TestCITestS3FixtureSafety'
+          'TestValidCITestS3Prefix'
+        )
+        smoke_selector=''
+        for smoke_test in "${smoke_tests[@]}"; do
+          # go test matches each slash-delimited component separately.
+          smoke_selector="${smoke_selector:+${smoke_selector}|}^${smoke_test//\//\$/^}\$"
+        done
+        set +e
+        env CGO_CFLAGS="${cgo_cflags}" CGO_LDFLAGS="${cgo_ldflags}" \
+          go test -mod=readonly -count=1 -json -short -tags matrixone_test -timeout=5m \
+          ./pkg/fileservice -run "$smoke_selector" > "$smoke_report"
+        smoke_status=$?
+        set -e
+        if (( smoke_status != 0 )); then
+          phase_end "${smoke_status}"
+          # Publish only selected test names and the fixture's redacted error fields.
+          smoke_diagnostic=$(jq -nr --args '
+            def diagnostic:
+              if (.Output // "" | startswith("panic: test timed out after ")) then
+                "smoke_signal=go_test_timeout"
+              elif (.Test // "" | test("^(TestObjectStorages|TestS3FSFromSpecs)/cs-s3(/|$)")) then
+                (.Output // "") | capture(
+                  "CS S3 (?<operation>initialize fixture|list fixture prefix|remove fixture object) failed " +
+                  "\\(HTTP (?<status>[0-9]{1,3}), code " +
+                  "(?<code>AccessDenied|InvalidAccessKeyId|SignatureDoesNotMatch|NoSuchBucket|RequestTimeTooSkewed|AuthorizationHeaderMalformed|InvalidRequest|DeadlineExceeded|Canceled|unknown)" +
+                  ", type [*a-zA-Z0-9_.]+\\)[[:space:]]*$"
+                ) |
+                "smoke_operation=\(.operation | gsub(" "; "_")) smoke_http_status=\(.status) smoke_error_code=\(.code)"
+              else empty end;
+            reduce inputs as $event ({reason: null, tests: []};
+              if $event.Action == "fail" and ($ARGS.positional | index($event.Test)) != null then
+                .tests |= (. + [$event.Test] | unique)
+              elif .reason == null and $event.Action == "output" then
+                .reason = ($event | first(diagnostic, null))
+              else . end
+            ) |
+            (.reason // (if .tests == [] then "smoke_signal=unknown" else empty end)),
+            (.tests[] | "smoke_failed_test=\(.)")
+          ' "${smoke_tests[@]}" < "$smoke_report") || smoke_diagnostic=smoke_signal=unknown
+          printf 'CS S3 smoke failure\n%s\n' "$smoke_diagnostic"
+          printf '%s\n' "$smoke_diagnostic" >> "$phase_failure"
+          exit "${smoke_status}"
+        fi
+        for required in "${required_smoke_tests[@]}"; do
+          jq -e --arg test_name "$required" 'select(.Action == "pass" and .Test == $test_name)' "$smoke_report" >/dev/null || {
+            phase_end 1
+            printf 'smoke_missing_test_pass=%s\n' "$required" >> "$phase_failure"
+            echo "::error::Required CS S3 smoke test did not pass: ${required}"
+            exit 1
+          }
+        done
+        phase_end 0
+        echo '- Restricted-account S3 initialization, basic and streaming smoke passed.' >> "$GITHUB_STEP_SUMMARY"
+
+        phase_name=launch_coverage_suite
+        # Keep the same all-package scope, using environment-local CS S3.
+        # Save the verbose JSON report as an artifact
+        # rather than flooding the Actions console; the next step prints a
+        # concise parsed failure summary when this command fails.
+        set +e
+        coverage_runner_pid=''
+        fallback_triggered=0
+        runner_alive() {
+          local pid="$1"
+          local state
+          kill -0 "${pid}" 2>/dev/null || return 1
+          state=$(ps -o stat= -p "${pid}" 2>/dev/null | awk '{print $1}')
+          # If ps is temporarily unavailable, keep treating the PID as
+          # alive. Falling through to an unbounded wait would defeat the
+          # independent 70-minute fallback.
+          [ -z "${state}" ] && return 0
+          [[ "${state}" != Z* ]]
+        }
+        coverage_group_alive() {
+          local pgid="$1"
+          [[ "${pgid}" =~ ^[0-9]+$ ]] && [ "${pgid}" -gt 1 ] && kill -0 -- "-${pgid}" 2>/dev/null
+        }
+        cleanup_coverage_group() {
+          local signal_name="$1"
+          local grace_seconds="${2:-5}"
+          local pgid
+          local shell_pgid
+          pgid=$(jq -r '.process_group_id // empty' "${runner_pid_file}" 2>/dev/null || true)
+          shell_pgid=$(ps -o pgid= -p $$ 2>/dev/null | tr -d ' ')
+          if [[ "${pgid}" =~ ^[0-9]+$ ]] && [ "${pgid}" -gt 1 ] && [ "${pgid}" != "${shell_pgid}" ]; then
+            kill -"${signal_name}" -- "-${pgid}" 2>/dev/null || true
+            local cleanup_deadline=$((SECONDS + grace_seconds))
+            while coverage_group_alive "${pgid}" && (( SECONDS < cleanup_deadline )); do
+              sleep 1
+            done
+            if coverage_group_alive "${pgid}"; then
+              kill -KILL -- "-${pgid}" 2>/dev/null || true
+            fi
+          fi
+        }
+        wait_runner_bounded() {
+          local pid="$1"
+          local wait_deadline=$((SECONDS + 10))
+          while runner_alive "${pid}" && (( SECONDS < wait_deadline )); do
+            sleep 1
+          done
+          if runner_alive "${pid}"; then
+            return 125
+          fi
+          wait "${pid}"
+        }
+        python "$GITHUB_WORKSPACE/.ci-workflow/scripts/run_coverage_ut.py" \
+          --report "${coverage_report}" \
+          --progress "${coverage_progress}" \
+          --status "${coverage_status}" \
+          --timeout-diagnostics "${timeout_diagnostics}" \
+          --phase-timing "${phase_timing}" \
+          --pid-file "${runner_pid_file}" \
+          --cwd "$GITHUB_WORKSPACE" \
+          --timeout-seconds "${COVERAGE_UT_TEST_TIMEOUT_SECONDS}" \
+          --heartbeat-seconds "${COVERAGE_UT_HEARTBEAT_SECONDS}" \
+          --console-heartbeat-seconds "${COVERAGE_UT_CONSOLE_HEARTBEAT_SECONDS}" \
+          -- env CGO_CFLAGS="${cgo_cflags}" CGO_LDFLAGS="${cgo_ldflags}" \
+          python "$GITHUB_WORKSPACE/.ci-workflow/scripts/run_measured_coverage_packages.py" \
+          --parallel "${COVERAGE_UT_PACKAGE_PARALLELISM}" \
+          --profile "${coverage_profile}" --coverpkg="${cover_pkgs}" \
+          ${test_scope} &
+        coverage_runner_pid=$!
+        fallback_deadline=$((SECONDS + COVERAGE_UT_FALLBACK_TIMEOUT_SECONDS))
+        while runner_alive "${coverage_runner_pid}"; do
+          if (( SECONDS >= fallback_deadline )); then
+            fallback_triggered=1
+            echo "::error title=Coverage UT fallback timeout::runner exceeded ${COVERAGE_UT_FALLBACK_TIMEOUT_SECONDS}s; collecting fallback diagnostics" >&2
+            cleanup_coverage_group QUIT 20
+            kill -TERM "${coverage_runner_pid}" 2>/dev/null || true
+            runner_cleanup_deadline=$((SECONDS + 30))
+            while runner_alive "${coverage_runner_pid}" && (( SECONDS < runner_cleanup_deadline )); do
+              sleep 1
+            done
+            if runner_alive "${coverage_runner_pid}"; then
+              kill -KILL "${coverage_runner_pid}" 2>/dev/null || true
+            fi
+            cleanup_coverage_group TERM 5
+            break
+          fi
+          sleep 5
+        done
+        if (( fallback_triggered )); then
+          wait_runner_bounded "${coverage_runner_pid}" 2>/dev/null || true
+          fallback_elapsed="${COVERAGE_UT_FALLBACK_TIMEOUT_SECONDS}"
+          last_progress=$(tail -n 1 "${coverage_progress}" 2>/dev/null || echo unavailable)
+          {
+            echo 'Coverage UT fallback deadline exceeded before the runner completed.'
+            echo "fallback_deadline_seconds=${COVERAGE_UT_FALLBACK_TIMEOUT_SECONDS}"
+            echo 'reason=runner_or_diagnostics_unresponsive'
+            echo "runner_pid=${coverage_runner_pid}"
+            echo "last_progress=${last_progress}"
+            echo
+            echo 'Process snapshot:'
+            ps -eo pid,ppid,pgid,stat,etime,rss,cmd --sort=-rss || true
+            echo
+            echo 'Recent progress:'
+            tail -n 20 "${coverage_progress}" 2>/dev/null || true
+          } > "${timeout_diagnostics}"
+          jq -n \
+            --arg result timeout \
+            --arg reason fallback_deadline \
+            --arg progress "${last_progress}" \
+            --argjson elapsed_seconds "${fallback_elapsed}" \
+            '{result: $result, exit_code: 124, reason: $reason, elapsed_seconds: $elapsed_seconds, progress: $progress}' \
+            > "${coverage_status}"
+          echo "phase=coverage_ut status=fallback_timeout elapsed_seconds=${fallback_elapsed}" >> "${phase_timing}"
+          test_status=124
+        else
+          wait_runner_bounded "${coverage_runner_pid}"
+          test_status=$?
+          if (( test_status == 125 )) && runner_alive "${coverage_runner_pid}"; then
+            cleanup_coverage_group TERM 5
+            last_progress=$(tail -n 1 "${coverage_progress}" 2>/dev/null || echo unavailable)
+            {
+              echo 'Coverage UT runner became unresponsive before its fallback deadline.'
+              echo 'reason=runner_unresponsive'
+              echo "runner_pid=${coverage_runner_pid}"
+              echo "last_progress=${last_progress}"
+            } > "${phase_failure}"
+            jq -n \
+              --arg result failed \
+              --arg reason runner_unresponsive \
+              --arg progress "${last_progress}" \
+              '{result: $result, exit_code: 125, reason: $reason, progress: $progress}' \
+              > "${coverage_status}"
+            echo 'phase=coverage_ut status=runner_unresponsive' >> "${phase_timing}"
+          elif [ "${test_status}" != '0' ]; then
+            cleanup_coverage_group TERM 5
+          fi
+          if [ ! -s "${coverage_status}" ]; then
+            cleanup_coverage_group TERM 5
+            last_progress=$(tail -n 1 "${coverage_progress}" 2>/dev/null || echo unavailable)
+            {
+              echo 'Coverage UT runner exited without publishing a status file.'
+              echo "exit_code=${test_status}"
+              echo "runner_pid=${coverage_runner_pid}"
+              echo "last_progress=${last_progress}"
+            } > "${phase_failure}"
+            jq -n \
+              --arg result failed \
+              --arg reason runner_exit_without_status \
+              --arg progress "${last_progress}" \
+              --argjson exit_code "${test_status}" \
+              '{result: $result, exit_code: $exit_code, reason: $reason, progress: $progress}' \
+              > "${coverage_status}"
+            echo "phase=coverage_ut status=runner_exit_without_status exit_code=${test_status}" >> "${phase_timing}"
+          fi
+        fi
+        set -e
+        echo "test_status=${test_status}" >> "$GITHUB_OUTPUT"
+        if (( test_status != 0 )); then
+          exit "${test_status}"
+        fi
+        test -s "${coverage_report}"
+        test -s "${coverage_profile}"
+        if [[ "${COVERAGE_GROUP}" == '0' ]]; then
+          for required in 'TestObjectStorages/cs-s3/minio/basic' 'TestS3FSFromSpecs/cs-s3/streaming_write'; do
+            jq -e --arg test_name "$required" 'select(.Action == "pass" and .Package == "github.com/matrixorigin/matrixone/pkg/fileservice" and .Test == $test_name)' "${coverage_report}" >/dev/null || {
+              echo "::error::Required CS S3 test did not pass: ${required}"
+              exit 1
+            }
+          done
+        fi
+        phase_start compact_profile
+        # -coverpkg repeats instrumented blocks for every test package. The
+        # Go helper ORs exact block hits with memory proportional to unique
+        # blocks, then atomically replaces the raw profile after success.
+        set +e
+        "${coverage_helper}" "${coverage_profile}"
+        phase_status=$?
+        set -e
+        phase_end "${phase_status}"
+        (( phase_status == 0 )) || exit "${phase_status}"
+    - name: Verify that real S3 tree and its fixture cleanup passed in full GROUP0
+      env:
+        ACTUAL_RUNNER: ${{ runner.name }}
+      run: |
+        set -euo pipefail
+        test "$(head -n 1 "$RUNNER_TEMP/ut-coverage.out")" = 'mode: set'
+        test "$(wc -l < "$RUNNER_TEMP/ut-coverage.out")" -gt 1
+        grep -Fxq 'github.com/matrixorigin/matrixone/pkg/fileservice' "$RUNNER_TEMP/coverage-group.txt"
+        jq -n -e --arg head "$PR_SHA" --arg runner "$ACTUAL_RUNNER" --arg node "$CS_CACHE_NODE" \
+          --argjson packages "$(wc -l < "$RUNNER_TEMP/coverage-group.txt" | tr -d ' ')" '
+          [inputs | select(.Package=="github.com/matrixorigin/matrixone/pkg/fileservice" and
+            (.Test=="TestS3FSFromSpecs/cs-s3" or .Test=="TestS3FSFromSpecs/cs-s3/tree") and
+            (.Action=="pass" or .Action=="fail" or .Action=="skip")) | {test:.Test,status:.Action,elapsed:.Elapsed}]
+          | if length == 2 and all(.[]; .status=="pass") and ([.[].test] | unique | length)==2
+            then {pr:33443,head:$head,runner:$runner,node:$node,group:0,packages:$packages,s3_fixture:.}
+            else error("The real S3 tree or fixture cleanup was not proven to pass") end
+          ' "$RUNNER_TEMP/ut-coverage-report.json" | tee "$RUNNER_TEMP/mty-group0-evidence.json"
+    - name: Upload verified GROUP0 profile and receipt
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: mty-n0-pr33443-group0-profile
+        path: |
+          ${{ runner.temp }}/ut-coverage.out
+          ${{ runner.temp }}/mty-group0-evidence.json
+          ${{ runner.temp }}/ut-coverage-phase-timing.txt
+        if-no-files-found: error
+        retention-days: 7
+    - name: Summarize failed test names without raw S3 output
+      if: failure() && !cancelled()
+      run: |
+        if test -f "$RUNNER_TEMP/ut-coverage-phase-timing.txt"; then
+          tail -n 25 "$RUNNER_TEMP/ut-coverage-phase-timing.txt"
+        fi
+        if test -s "$RUNNER_TEMP/ut-coverage-report.json"; then
+          jq -c 'select(.Action=="fail") | {package:.Package,test:.Test,elapsed:.Elapsed}' \
+            "$RUNNER_TEMP/ut-coverage-report.json" | tail -n 24
+          jq -r 'select((.Test // "")|startswith("TestS3FSFromSpecs/cs-s3")) |
+            (.Output // "")|scan("CS S3 [A-Za-z ]+ failed \\(HTTP [0-9]{1,3}, code [A-Za-z]+, type [*A-Za-z0-9_.]+\\)")' \
+            "$RUNNER_TEMP/ut-coverage-report.json" | tail -n 8
+        fi
