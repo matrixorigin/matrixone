@@ -1613,6 +1613,61 @@ func (builder *QueryBuilder) buildInsertIgnoreFkFilter(
 	return lastNodeID, newTag, nil
 }
 
+// Exclude implicit ON UPDATE columns and their generated dependents when
+// deciding whether the user's assignments changed a row.
+func odkuCompareColumns(tableDef *TableDef, updates map[string]*Expr, autoUpdateCols map[string]bool, positions map[string]int32) []int32 {
+	noopSkipCols := make(map[string]bool, len(autoUpdateCols))
+	for name := range autoUpdateCols {
+		noopSkipCols[name] = true
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, col := range tableDef.Cols {
+			if col.GeneratedCol == nil || noopSkipCols[col.Name] {
+				continue
+			}
+			for _, pos := range collectRefColPos(col.GeneratedCol.Expr) {
+				if int(pos) < len(tableDef.Cols) && noopSkipCols[tableDef.Cols[pos].Name] {
+					noopSkipCols[col.Name] = true
+					changed = true
+					break
+				}
+			}
+		}
+	}
+	var cols []int32
+	for i, col := range tableDef.Cols {
+		if col.Hidden || col.Name == catalog.Row_ID || noopSkipCols[col.Name] || updates[col.Name] == nil {
+			continue
+		}
+		if _, ok := positions[tableDef.Name+"."+col.Name]; ok {
+			cols = append(cols, int32(i))
+		}
+	}
+	return cols
+}
+
+func bindOdkuUnchanged(ctx context.Context, cols []int32, operands func(int32) (*Expr, *Expr)) *Expr {
+	var unchanged *Expr
+	for _, col := range cols {
+		oldValue, newValue := operands(col)
+		eq, err := BindFuncExprImplByPlanExpr(ctx, "<=>", []*Expr{oldValue, newValue})
+		if err != nil {
+			// An assignment type without SQL equality still supports UPDATE.
+			return nil
+		}
+		if unchanged == nil {
+			unchanged = eq
+		} else {
+			unchanged, err = BindFuncExprImplByPlanExpr(ctx, "and", []*Expr{unchanged, eq})
+			if err != nil {
+				return nil
+			}
+		}
+	}
+	return unchanged
+}
+
 func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 	bindCtx *BindContext,
 	dmlCtx *DMLContext,
@@ -1776,6 +1831,11 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			}
 			return 0, moerr.NewUnsupportedDML(builder.GetContext(), "update primary key on duplicate")
 		}
+	}
+
+	var compareCols []int32
+	if onDupAction == plan.Node_UPDATE {
+		compareCols = odkuCompareColumns(tableDef, updateExprs, autoUpdateCols, colName2Idx)
 	}
 
 	// Irregular-index (IVF/fulltext) maintenance source for plain INSERT/LOAD (no
@@ -2317,6 +2377,24 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 						dedupCtx.GeneratedColCount++
 					}
 				}
+				if len(tableDef.Checks) > 0 || len(autoUpdateCols) > 0 {
+					checks, err := builder.bindCheckConstraintFilters(tableDef, 0,
+						func(_ string, pos int32) (int32, bool) { return pos, true }, false)
+					if err != nil {
+						return 0, err
+					}
+					assignmentSlots := make(map[int32]int32, len(dedupCtx.UpdateColIdxList))
+					for i, pos := range dedupCtx.UpdateColIdxList {
+						assignmentSlots[pos] = int32(i)
+					}
+					unchanged := bindOdkuUnchanged(builder.GetContext(), compareCols, func(pos int32) (*Expr, *Expr) {
+						typ := tableDef.Cols[pos].Typ
+						return GetColExpr(typ, 1, assignmentSlots[pos]), GetColExpr(typ, 0, pos)
+					})
+					if len(checks) > 0 || unchanged != nil {
+						dedupCtx.OdkuFold = &plan.OdkuFold{CheckAssertions: checks, Unchanged: unchanged}
+					}
+				}
 				dedupJoinNode.DedupJoinCtx = dedupCtx
 			}
 
@@ -2461,84 +2539,11 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 	// MySQL returns affected-rows=0 for such rows.
 	// Placed before the final PROJECT so scanTag columns survive column remapping.
 	if onDupAction == plan.Node_UPDATE {
-		// Columns excluded from the no-op equality chain: implicit ON UPDATE
-		// columns (whose new value always advances) plus any generated column
-		// that transitively derives from such a column — otherwise the recomputed
-		// generated value would defeat the no-op guard even when the user's
-		// explicit update changed nothing. A generated column whose source is a
-		// user-updated column is still caught by that source column's own <=>.
-		noopSkipCols := make(map[string]bool, len(autoUpdateCols))
-		for name := range autoUpdateCols {
-			noopSkipCols[name] = true
-		}
-		for changed := true; changed; {
-			changed = false
-			for _, col := range tableDef.Cols {
-				if col.GeneratedCol == nil || noopSkipCols[col.Name] {
-					continue
-				}
-				for _, pos := range collectRefColPos(col.GeneratedCol.Expr) {
-					if int(pos) < len(tableDef.Cols) && noopSkipCols[tableDef.Cols[pos].Name] {
-						noopSkipCols[col.Name] = true
-						changed = true
-						break
-					}
-				}
-			}
-		}
-		var allColsEqual *plan.Expr
-		for i, col := range tableDef.Cols {
-			if col.Name == catalog.Row_ID || col.Hidden {
-				continue
-			}
-			if noopSkipCols[col.Name] {
-				continue
-			}
-			// Only compare columns the update actually writes. A column absent from
-			// updateExprs keeps its old value and is trivially unchanged, so it must
-			// be excluded — otherwise an immutable key column resolved through a
-			// secondary UNIQUE conflict (where the incoming PK differs from the
-			// existing row's PK) would spuriously fail the equality chain and turn a
-			// no-op update into a counted one.
-			if _, written := updateExprs[col.Name]; !written {
-				continue
-			}
-			// Compare the old value against the FINAL written value already
-			// materialized by the dedup-update join, not a fresh evaluation of the
-			// assignment expression. The join evaluates each update expression once
-			// and writes the result back into the new-image (selectTag) column at
-			// colName2Idx; re-executing it here would double-evaluate non-
-			// deterministic assignments (e.g. v = floor(rand()*2)), so the no-op
-			// check could disagree with the value actually stored.
-			newColPos, ok := colName2Idx[tableDef.Name+"."+col.Name]
-			if !ok {
-				continue
-			}
-			oldColExpr := &plan.Expr{
-				Typ: col.Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: scanTag,
-						ColPos: int32(i),
-					},
-				},
-			}
-			newColExpr := &plan.Expr{
-				Typ: col.Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: selectTag,
-						ColPos: newColPos,
-					},
-				},
-			}
-			eqExpr, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "<=>", []*plan.Expr{oldColExpr, newColExpr})
-			if allColsEqual == nil {
-				allColsEqual = eqExpr
-			} else {
-				allColsEqual, _ = BindFuncExprImplByPlanExpr(builder.GetContext(), "and", []*plan.Expr{allColsEqual, eqExpr})
-			}
-		}
+		allColsEqual := bindOdkuUnchanged(builder.GetContext(), compareCols, func(pos int32) (*Expr, *Expr) {
+			col := tableDef.Cols[pos]
+			return GetColExpr(col.Typ, scanTag, pos),
+				GetColExpr(col.Typ, selectTag, colName2Idx[tableDef.Name+"."+col.Name])
+		})
 		if allColsEqual != nil {
 			// The dedup-join output also carries non-conflicting rows, whose old
 			// image is all-NULL. Such a row must always be inserted, yet every

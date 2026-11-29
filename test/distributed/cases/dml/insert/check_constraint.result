@@ -215,6 +215,45 @@ insert into check_upsert_noop(id, x, m) values (1, 0, '2000-01-01 00:00:00') on 
 select count(*) as unchanged from check_upsert_noop where x = 0 and g = '2000-01-01 00:00:00';
 unchanged
 1
+create table check_fold(
+id int primary key,
+x int,
+constraint fold_nonnegative check(x >= 0),
+key by_x(x)
+);
+insert into check_fold values (1, 1);
+insert into check_fold values (2, 4), (1, 1), (1, 1) on duplicate key update x = if(x > 0, -x, 2);
+constraint violation: Check constraint 'fold_nonnegative' is violated
+insert into check_fold values (2, -1), (2, 1) on duplicate key update x = 2;
+constraint violation: Check constraint 'fold_nonnegative' is violated
+insert into check_fold values (2, 1), (2, 1), (2, 1) on duplicate key update x = if(x > 0, -x, 2);
+constraint violation: Check constraint 'fold_nonnegative' is violated
+select id, x from check_fold order by id;
+id    x
+1    1
+insert into check_fold values (1, 1), (1, 1), (2, null), (2, null) on duplicate key update x = x + 1;
+select id, x from check_fold order by id;
+id    x
+1    3
+2    NULL
+create table check_fold_time(
+id int primary key,
+x int,
+m timestamp default '2000-01-01 00:00:00' on update current_timestamp,
+g datetime generated always as (m) stored,
+constraint fold_time_bound check(x <> 1 or g < '2010-01-01')
+);
+insert into check_fold_time(id, x) values (1, 1);
+insert into check_fold_time(id, x) values (1, 2), (1, 1) on duplicate key update x = values(x);
+constraint violation: Check constraint 'fold_time_bound' is violated
+select id, x, g from check_fold_time;
+id    x    g
+1    1    2000-01-01 00:00:00
+insert into check_fold_time(id, x) values (1, 1), (1, 2)
+on duplicate key update x = if(values(x) = 1, x, if(m < '2010-01-01', 2, 1));
+select id, x from check_fold_time;
+id    x
+1    2
 create table fk_check_parent(id int primary key);
 create table fk_check_child(
 id int primary key, pid int, upper_bound int,

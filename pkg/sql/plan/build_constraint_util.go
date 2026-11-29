@@ -182,11 +182,25 @@ func appendCheckConstraintPlanWithColLookup(
 	lookupColPos func(name string, tablePos int32) (int32, bool),
 	ignoreMode bool,
 ) (int32, error) {
+	filterList, err := builder.bindCheckConstraintFilters(tableDef, inputTag, lookupColPos, ignoreMode)
+	if err != nil || len(filterList) == 0 {
+		return lastNodeID, err
+	}
+	return builder.appendDMLRowFilter(bindCtx, lastNodeID, filterList,
+		getProjectionByLastNodeIfAvailable(builder, lastNodeID)), nil
+}
+
+func (builder *QueryBuilder) bindCheckConstraintFilters(
+	tableDef *TableDef,
+	inputTag int32,
+	lookupColPos func(name string, tablePos int32) (int32, bool),
+	ignoreMode bool,
+) ([]*Expr, error) {
 	if len(tableDef.Checks) == 0 {
-		return lastNodeID, nil
+		return nil, nil
 	}
 	if err := requireCheckConstraintProtocol(builder.GetContext(), builder.compCtx.GetProcess()); err != nil {
-		return 0, err
+		return nil, err
 	}
 
 	tableColProjList := make([]*plan.Expr, len(tableDef.Cols))
@@ -196,7 +210,7 @@ func appendCheckConstraintPlanWithColLookup(
 		}
 		colPos, ok := lookupColPos(col.Name, int32(i))
 		if !ok {
-			return 0, moerr.NewInternalErrorf(
+			return nil, moerr.NewInternalErrorf(
 				builder.GetContext(),
 				"cannot find column %s.%s for check constraint",
 				tableDef.Name,
@@ -224,7 +238,7 @@ func appendCheckConstraintPlanWithColLookup(
 			[]*plan.Expr{checkExpr, makePlan2BoolConstExprWithType(true)},
 		)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
 		if ignoreMode {
 			filterList = append(filterList, passExpr)
@@ -239,13 +253,12 @@ func appendCheckConstraintPlanWithColLookup(
 			[]*plan.Expr{passExpr, errMsg},
 		)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
 		filterList = append(filterList, assertExpr)
 	}
 
-	return builder.appendDMLRowFilter(bindCtx, lastNodeID, filterList,
-		getProjectionByLastNodeIfAvailable(builder, lastNodeID)), nil
+	return filterList, nil
 }
 
 func requireCheckConstraintProtocol(ctx context.Context, proc *process.Process) error {

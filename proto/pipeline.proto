@@ -322,6 +322,7 @@ message DedupJoin {
   repeated int32 dedup_delete_keep_col_idx_list = 20;
   int32 dedup_delete_marker_col_idx = 21;
   int32 generated_col_count = 22;
+  plan.OdkuFold odku_fold = 23;
 }
 
 message RightDedupJoin {

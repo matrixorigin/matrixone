@@ -16,6 +16,7 @@ package dedupjoin
 import (
 	"bytes"
 	"context"
+	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
@@ -800,10 +801,8 @@ func (ctr *container) finalize(ap *DedupJoin, proc *process.Process) error {
 				if ctr.joinBat2 == nil {
 					ctr.joinBat2, ctr.cfs2 = colexec.NewJoinBatch(ctr.batches[0], proc.Mp())
 				}
-				for _, sel := range sels[1:] {
-					if err := ap.applyUpdate(proc, uint64(sel)); err != nil {
-						return err
-					}
+				if err := ap.foldUpdates(proc, sels[1:], true); err != nil {
+					return err
 				}
 				for j, rp := range ap.Result {
 					if rp.Rel == 1 {
@@ -828,9 +827,76 @@ func (ctr *container) finalize(ap *DedupJoin, proc *process.Process) error {
 	return nil
 }
 
+// A repeated group can discard row images before the final write filter.
+func (ap *DedupJoin) foldUpdates(proc *process.Process, sels []int32, startsWithInsert bool) error {
+	ctr := &ap.ctr
+	fold := ap.OdkuFold
+	var inputs []*batch.Batch
+	var previous *batch.Batch
+	var checks []colexec.ExpressionExecutor
+	var unchanged colexec.ExpressionExecutor
+	if fold != nil && (startsWithInsert || len(sels) > 1) {
+		if ctr.foldExecs == nil {
+			exprs := fold.CheckAssertions
+			if fold.Unchanged != nil {
+				exprs = append(slices.Clone(exprs), fold.Unchanged)
+			}
+			execs, err := hashbuild.NewExpressionExecutors(proc, exprs, ap.allocationAccount)
+			if err != nil {
+				return err
+			}
+			ctr.foldExecs = execs
+		}
+		checks = ctr.foldExecs[:len(fold.CheckAssertions)]
+		previous = &batch.Batch{}
+		previous.SetRowCount(1)
+		inputs = []*batch.Batch{ctr.joinBat1, previous}
+		if fold.Unchanged != nil {
+			unchanged = ctr.foldExecs[len(checks)]
+		}
+		if startsWithInsert {
+			if err := checkFoldedRow(proc, inputs, checks); err != nil {
+				return err
+			}
+		}
+	}
+	for _, sel := range sels {
+		if err := ap.applyUpdate(proc, uint64(sel), unchanged != nil); err != nil {
+			return err
+		}
+		if unchanged != nil {
+			previous.Vecs = ctr.assignmentVecs
+			result, err := unchanged.Eval(proc, inputs, nil)
+			if err != nil {
+				return err
+			}
+			if vector.GetFixedAtNoTypeCheck[bool](result, 0) {
+				// A no-op cannot publish implicit ON UPDATE values to the next fold.
+				for i, pos := range ap.UpdateColIdxList {
+					ctr.joinBat1.Vecs[pos], ctr.assignmentVecs[i] = ctr.assignmentVecs[i], ctr.joinBat1.Vecs[pos]
+				}
+				continue
+			}
+		}
+		if err := checkFoldedRow(proc, inputs, checks); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkFoldedRow(proc *process.Process, inputs []*batch.Batch, checks []colexec.ExpressionExecutor) error {
+	for _, check := range checks {
+		if _, err := check.Eval(proc, inputs, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // applyUpdate folds one incoming row into the owned target row. Assignment
 // executors may borrow from either join input or reuse their previous result.
-func (ap *DedupJoin) applyUpdate(proc *process.Process, incoming uint64) error {
+func (ap *DedupJoin) applyUpdate(proc *process.Process, incoming uint64, preservePrevious bool) error {
 	ctr := &ap.ctr
 	batchIdx, rowIdx := incoming/colexec.DefaultBatchSize, incoming%colexec.DefaultBatchSize
 	if err := colexec.SetJoinBatchValues(ctr.joinBat2, ctr.batches[batchIdx], int64(rowIdx), 1, ctr.cfs2); err != nil {
@@ -839,23 +905,19 @@ func (ap *DedupJoin) applyUpdate(proc *process.Process, incoming uint64) error {
 
 	inputs := []*batch.Batch{ctr.joinBat1, ctr.joinBat2}
 	assignments := len(ctr.exprExecs) - int(ap.GeneratedColCount)
-	if ctr.assignmentVecs == nil {
-		ctr.assignmentVecs = make([]*vector.Vector, assignments)
+	scratchSize := assignments
+	if preservePrevious {
+		scratchSize = len(ctr.exprExecs)
+	}
+	if scratchSize > len(ctr.assignmentVecs) {
+		ctr.assignmentVecs = slices.Grow(ctr.assignmentVecs, scratchSize-len(ctr.assignmentVecs))[:scratchSize]
 	}
 	for i, exec := range ctr.exprExecs[:assignments] {
-		pos := ap.UpdateColIdxList[i]
-		if ctr.assignmentVecs[i] == nil {
-			vec, err := ap.newResultVector(*ctr.joinBat1.Vecs[pos].GetType())
-			if err != nil {
-				return err
-			}
-			ctr.assignmentVecs[i] = vec
-		}
 		vec, err := exec.Eval(proc, inputs, nil)
 		if err != nil {
 			return err
 		}
-		if err := ctr.cfs1[pos](ctr.assignmentVecs[i], vec, 0, 1); err != nil {
+		if err := ap.stageAssignment(i, vec); err != nil {
 			return err
 		}
 	}
@@ -871,11 +933,29 @@ func (ap *DedupJoin) applyUpdate(proc *process.Process, incoming uint64) error {
 		if err != nil {
 			return err
 		}
-		if err := ctr.cfs1[pos](ctr.joinBat1.Vecs[pos], vec, 0, 1); err != nil {
+		if preservePrevious {
+			if err := ap.stageAssignment(assignments+i, vec); err != nil {
+				return err
+			}
+			ctr.joinBat1.Vecs[pos], ctr.assignmentVecs[assignments+i] = ctr.assignmentVecs[assignments+i], ctr.joinBat1.Vecs[pos]
+		} else if err := ctr.cfs1[pos](ctr.joinBat1.Vecs[pos], vec, 0, 1); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (ap *DedupJoin) stageAssignment(i int, result *vector.Vector) error {
+	ctr := &ap.ctr
+	pos := ap.UpdateColIdxList[i]
+	if ctr.assignmentVecs[i] == nil {
+		vec, err := ap.newResultVector(*ctr.joinBat1.Vecs[pos].GetType())
+		if err != nil {
+			return err
+		}
+		ctr.assignmentVecs[i] = vec
+	}
+	return ctr.cfs1[pos](ctr.assignmentVecs[i], result, 0, 1)
 }
 
 func (ctr *container) probe(bat *batch.Batch, ap *DedupJoin, proc *process.Process, analyzer process.Analyzer, result *vm.CallResult) error {
@@ -985,14 +1065,12 @@ func (ctr *container) probe(bat *batch.Batch, ap *DedupJoin, proc *process.Proce
 					return err
 				}
 				if ctr.mp.HashOnUnique() {
-					if err := ap.applyUpdate(proc, vals[k]-1); err != nil {
+					if err := ap.applyUpdate(proc, vals[k]-1, false); err != nil {
 						return err
 					}
 				} else {
-					for _, sel := range ctr.mp.GetSels(vals[k]) {
-						if err := ap.applyUpdate(proc, uint64(sel)); err != nil {
-							return err
-						}
+					if err := ap.foldUpdates(proc, ctr.mp.GetSels(vals[k]), false); err != nil {
+						return err
 					}
 				}
 				for j, rp := range ap.Result {

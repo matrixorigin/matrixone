@@ -626,6 +626,7 @@ message DedupJoinCtx {
   // Number of trailing update expressions evaluated after assignments,
   // in generated-column dependency order.
   int32 generated_col_count = 6;
+  OdkuFold odku_fold = 7;
 }
 
 message UpdateCtx {
@@ -2067,4 +2068,12 @@ message UpdateUniqueCheck {
   int32 column = 1;
   string name = 2;
   bool not_null = 3;
+}
+
+// Operator-local expressions for effective rows in repeated upsert conflicts.
+// Relation 0 is the current target row, whose table-order slots are retained
+// by OldColList; relation 1 is the previous values in assignment-list order.
+message OdkuFold {
+  repeated Expr check_assertions = 1;
+  Expr unchanged = 2;
 }
