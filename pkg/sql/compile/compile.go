@@ -4259,6 +4259,11 @@ func isReadOnlySelectNode(query *plan.Query, nodeID int32, seen []bool) bool {
 	case plan.Node_LOCK_OP, plan.Node_EXTERNAL_FUNCTION, plan.Node_INSERT, plan.Node_DELETE, plan.Node_MULTI_UPDATE:
 		return false
 	}
+	// A foreign SQL program can return rows after a write on the remote server.
+	if node.GetTableDef().GetTblFunc().GetName() == "sql_tvf" ||
+		node.GetExternScan().GetForeignScan().GetKind() == plan2.ForeignTVFKindSQL {
+		return false
+	}
 	if selectNodeHasEffects(node) {
 		return false
 	}

@@ -247,6 +247,16 @@ func TestReadOnlySelectPlanUsesReachableEffects(t *testing.T) {
 	require.False(t, IsReadOnlySelectPlan(p), "administrative commands can mutate process state")
 	query.Nodes[0].ProjectList = []*plan.Expr{makeBuiltinExpr(function.PYTHON_UDF)}
 	require.False(t, IsReadOnlySelectPlan(p), "external code can write outside the transaction")
+
+	query.Nodes[0].ProjectList = nil
+	query.Nodes[1] = &plan.Node{NodeType: plan.Node_FUNCTION_SCAN, TableDef: &plan.TableDef{
+		TblFunc: &plan.TableFunction{Name: "sql_tvf"},
+	}}
+	require.False(t, IsReadOnlySelectPlan(p), "row-returning foreign SQL can write")
+	query.Nodes[1] = &plan.Node{NodeType: plan.Node_EXTERNAL_SCAN, ExternScan: &plan.ExternScan{}}
+	require.True(t, IsReadOnlySelectPlan(p), "file reads remain eligible")
+	query.Nodes[1].ExternScan.ForeignScan = &plan.ForeignScan{Kind: "sql"}
+	require.False(t, IsReadOnlySelectPlan(p), "an external table's opaque SQL can write")
 }
 
 func TestCompileProjectionUserLevelLockSingleRemoteScopeMergesToCoordinator(t *testing.T) {
