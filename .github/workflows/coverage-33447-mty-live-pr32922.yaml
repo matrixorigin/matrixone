@@ -1,0 +1,280 @@
+name: PR 32922 / MatrixOne 33447 live MTY Coverage UT (isolated)
+on:
+  push:
+    branches: [weilu-runner-test]
+    paths: [.github/workflows/coverage-33447-mty-live-pr32922.yaml]
+permissions:
+  contents: read
+jobs:
+  authorize:
+    if: github.repository == 'matrixorigin/matrixone' && github.actor == 'Ariznawlll' && github.run_attempt == 1 && github.event.before == 'f300a86068d44f6ec24de6b10cee7c451d75e181' && github.ref == 'refs/heads/weilu-runner-test'
+    runs-on: ubuntu-latest
+    environment: ci
+    permissions:
+      actions: read
+      pull-requests: read
+    timeout-minutes: 5
+    outputs:
+      allowed: ${{ steps.auth.outputs.allowed }}
+      source: ${{ steps.auth.outputs.head_repository }}
+      sha: ${{ steps.auth.outputs.head_sha }}
+      mty_group0: ${{ steps.mty.outputs.group0 }}
+      mty_group1: ${{ steps.mty.outputs.group1 }}
+      mty_captured_at: ${{ steps.mty.outputs.captured_at }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: matrixorigin/CI
+          ref: 06c7f6267ea6e5cef0a87da0096ebebe600d2091
+          path: fixed-ci
+          sparse-checkout: |
+            scripts/coverage_cache_preflight.py
+            scripts/coverage_cs_capacity.py
+            scripts/coverage_pr_entry.py
+            scripts/coverage_standby.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: matrixorigin/CI
+          ref: 7a8cf1854da5ca4cc5ffb5a1f2cbc454162ad589
+          path: reviewed
+          sparse-checkout: |
+            scripts
+            config
+          persist-credentials: false
+      - name: Verify the frozen PR head, official preflight, and production eligibility
+        id: auth
+        env:
+          CS_PR_METADATA_TOKEN: ${{ secrets.TOKEN_ACTION }}
+          CS_CACHE_READ_TOKEN: ${{ secrets.CS_COVERAGE_CACHE_READ_TOKEN || github.token }}
+          API_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          PYTHONPATH="$GITHUB_WORKSPACE/fixed-ci/scripts:$GITHUB_WORKSPACE/reviewed/scripts" python3 - <<'PY'
+          import json, os, urllib.request
+          from pathlib import Path
+          from coverage_pr_entry import ENTRY, PROJECT, has_s3_fixture, route
+          import node_cache_real_pr_gate as approved
+
+          number, run_id, preflight = 32922, 46135152456, 140948674422
+          head, source, author = "af575c76dbf4b84b2228d10b28306aaa72dad599", "Ariznawlll/matrixone", "Ariznawlll"
+          def check(ok, message):
+              if not ok:
+                  raise SystemExit(message)
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+          def actions_record(path):
+              check(path in (f"actions/runs/{run_id}", f"actions/jobs/{preflight}"),
+                    "Unapproved Actions provenance path")
+              request = urllib.request.Request(f"https://api.github.com/repos/{PROJECT}/{path}",
+                  headers={"Authorization": "Bearer " + os.environ["API_TOKEN"],
+                           "Accept": "application/vnd.github+json"})
+              with urllib.request.build_opener(NoRedirect()).open(request, timeout=30) as response:
+                  raw = response.read(2 * 1024**2 + 1)
+                  check(response.status == 200 and len(raw) <= 2 * 1024**2,
+                        "Actions provenance record unavailable")
+                  return json.loads(raw)
+          code, p = approved.read(f"repos/{PROJECT}/pulls/{number}", token=os.environ["CS_PR_METADATA_TOKEN"])
+          check(code == 200, "Required PR record unavailable")
+          companion_code, companion = approved.read(f"repos/{PROJECT}/pulls/33447", token=os.environ["API_TOKEN"])
+          check(companion_code == 200 and companion["state"] == "open" and companion["base"]["ref"] == "main"
+                and companion["head"]["repo"]["full_name"] == "Ariznawlll/matrixone"
+                and companion["head"]["sha"] == "5bd1d0a4e814a84c0da9396527f88b2cde2c5057",
+                "MatrixOne companion PR no longer matches the reviewed candidate")
+          r = actions_record(f"actions/runs/{run_id}")
+          j = actions_record(f"actions/jobs/{preflight}")
+          check(p["user"]["login"] == author and p["base"]["ref"] == "main"
+                and p["head"]["repo"]["full_name"] == source and p["head"]["sha"] == head
+                and p["state"] == "open" and not p["draft"],
+                "PR no longer matches the authorized trial subject")
+          check(r["repository"]["full_name"] == PROJECT and r["event"] == "pull_request_target"
+                and r["path"] == ".github/workflows/entrypoint.yaml" and r["head_sha"] == head
+                and r["head_repository"]["full_name"] == source and r["head_branch"] == p["head"]["ref"]
+                and r["run_attempt"] == 1, "official PR run does not match the subject")
+          check((j["run_id"], j["run_attempt"], j["head_sha"], j["name"], j["conclusion"])
+                == (run_id, 1, head, "CI preflight", "success"), "official PR preflight did not pass")
+          member, checks = approved.membership(author, os.environ["CS_CACHE_READ_TOKEN"], os.environ["CS_PR_METADATA_TOKEN"])
+          result = route((PROJECT, "pull_request_target", ENTRY),
+                         {"number": number, "action": "opened", "pull_request": p}, p, member,
+                         lambda src, rev: has_s3_fixture(src, rev, os.environ["CS_PR_METADATA_TOKEN"]))
+          check(result == {"route": "cache", "allowed": "true", "head_sha": head, "head_repository": source},
+                "Pinned production CI did not authorize the exact PR and fixtures")
+          receipt = dict(schema=2, allowed="true", pr_number=str(number), author=author, base_ref="main",
+                         head_sha=head, head_repository=source, verified_membership_http_status=member,
+                         membership_checks=checks, project_cache_namespace=PROJECT)
+          approved.c.atomic_json(Path(os.environ["RUNNER_TEMP"]) / "real-pr-authorization.json", receipt)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              for key, value in result.items():
+                  print(f"{key}={value}", file=out)
+          print(f"Official preflight verified; authorized MatrixOne PR #32922 at {head}")
+          PY
+      - name: Check MTY Coverage S3 configuration exists
+        env:
+          CS_S3_MTY_CONFIG: ${{ secrets.CS_S3_MTY_CONFIG }}
+        run: |
+          set -euo pipefail
+          for name in CS_S3_MTY_CONFIG; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "Missing Coverage S3 configuration: $name" >&2
+              exit 1
+            fi
+          done
+      - name: Check durable cache grants with the production read credential
+        env:
+          CS_CACHE_READ_TOKEN: ${{ secrets.CS_COVERAGE_CACHE_READ_TOKEN || github.token }}
+        run: PYTHONPATH="$GITHUB_WORKSPACE/reviewed/scripts" python3 fixed-ci/scripts/coverage_cache_preflight.py reviewed/config
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: real-pr-snapshot-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/real-pr-authorization.json
+          if-no-files-found: error
+      - name: Opt this authorized PR into live MTY placement (isolated)
+        id: mty
+        if: steps.auth.outputs.allowed == 'true'
+        timeout-minutes: 3
+        env:
+          CS_COVERAGE_CAPACITY_KUBECONFIG_MTY: ${{ secrets.CS_COVERAGE_CAPACITY_KUBECONFIG_MTY }}
+          TRIAL_HEAD: ${{ steps.auth.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          PYTHONPATH="$GITHUB_WORKSPACE/fixed-ci/scripts" python3 - <<'PY'
+          import json, os, time
+          from coverage_cs_capacity import capacity_configs, kube_reader, site_offer
+          from coverage_standby import first_cs_pool_plan
+
+          if os.environ["TRIAL_HEAD"] != "af575c76dbf4b84b2228d10b28306aaa72dad599":
+              raise SystemExit("Unexpected #32922 head")
+          configs = capacity_configs(os.environ)
+          if set(configs) != {"mty"}:
+              raise SystemExit("Only the MatrixOne ci MTY kubeconfig is allowed in this trial")
+          captured_at = int(time.time())
+          rows = site_offer("mty", configs["mty"], kube_reader)
+          if rows is None:
+              raise SystemExit("MTY capacity read did not complete; no coverage worker dispatched")
+          receipt = {"captured_at": captured_at, "pools": rows}
+          plan = first_cs_pool_plan(json.dumps(receipt), time.time(), parent=int(os.environ["GITHUB_RUN_ID"]))
+          if set(plan) != {"cs-mty-nc-n0-pr-v1", "cs-mty-nc-n1-pr-v1"}:
+              raise SystemExit("MTY did not report two distinct available pools; no coverage worker dispatched")
+          # Export only the chosen labels and sample time, never the capacity
+          # snapshot, Kubernetes objects or kubeconfig to another job.
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print(f"group0={plan[0]}\ngroup1={plan[1]}\ncaptured_at={receipt['captured_at']}", file=out)
+          print(f"Live MTY pool plan from CI #506: GROUP0={plan[0]} GROUP1={plan[1]}")
+          PY
+  coverage:
+    name: Route Coverage group ${{ matrix.group }}
+    needs: authorize
+    if: needs.authorize.outputs.allowed == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [0, 1]
+    permissions:
+      contents: read
+      actions: write
+      pull-requests: read
+    uses: ./.github/workflows/standby-mty-live-506-route.yaml
+    secrets:
+      TOKEN_ACTION: ${{ secrets.TOKEN_ACTION }}
+    with:
+      group: ${{ matrix.group }}
+      head: ${{ needs.authorize.outputs.sha }}
+      source: ${{ needs.authorize.outputs.source }}
+      enable_cs_site_retry: false
+      target_pool: ${{ matrix.group == 0 && needs.authorize.outputs.mty_group0 || needs.authorize.outputs.mty_group1 }}
+      captured_at: ${{ needs.authorize.outputs.mty_captured_at }}
+  merge:
+    needs: [authorize, coverage]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      percent: ${{ steps.total.outputs.percent }}
+      artifact: ${{ steps.profile.outputs.artifact-url }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: matrixorigin/CI
+          ref: c48984d3f9a6aff6179b28aa3e3d5466141a56b7
+          sparse-checkout: |
+            scripts/coverage_group_collect.py
+            scripts/coverage_two_groups_merge.py
+            scripts/compact_coverage_profile.go
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: ut-coverage-skips-group-*-${{ github.run_id }}-*
+          path: raw/groups
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: ut-coverage-group-*-generation-${{ github.run_id }}-*
+          path: raw/profiles
+      - name: Verify and merge both groups
+        env:
+          EXPECTED_HEAD_SHA: ${{ needs.authorize.outputs.sha }}
+          GROUP_COUNT: '2'
+        run: |
+          set -euo pipefail
+          test -n "$EXPECTED_HEAD_SHA"
+          python3 scripts/coverage_group_collect.py --groups raw/groups --profiles raw/profiles --output selected --run-id "$GITHUB_RUN_ID" --group-count "$GROUP_COUNT"
+          python3 scripts/coverage_two_groups_merge.py selected/groups combined-skip-manifest.json --expected-sha "$EXPECTED_HEAD_SHA" --group-count "$GROUP_COUNT"
+          for ((group=0;group<GROUP_COUNT;group++)); do
+            test "$(head -n 1 "selected/profiles/$group/ut-coverage.out")" = 'mode: set'
+            if [ "$group" = 0 ]; then
+              cat "selected/profiles/$group/ut-coverage.out" > "$RUNNER_TEMP/ut-coverage.out"
+            else
+              tail -n +2 "selected/profiles/$group/ut-coverage.out" >> "$RUNNER_TEMP/ut-coverage.out"
+            fi
+          done
+          go run scripts/compact_coverage_profile.go "$RUNNER_TEMP/ut-coverage.out"
+      - id: total
+        name: Compute covered statement percentage from the compacted set profile
+        run: |
+          python3 - <<'PY'
+          import os, pathlib
+          total = covered = 0
+          with (pathlib.Path(os.environ["RUNNER_TEMP"]) / "ut-coverage.out").open() as f:
+              assert next(f).strip() == "mode: set"
+              for line in f:
+                  _, n, hit = line.rsplit(None, 2)
+                  count, flag = int(n), int(hit)
+                  assert count >= 0 and flag in (0, 1)
+                  total += count
+                  covered += flag * count
+          assert total > 0
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              print(f"percent={covered*100/total:.2f}", file=f)
+          PY
+      - id: profile
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ut-coverage-generation-${{ github.run_id }}-${{ github.run_attempt }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ut-coverage.out
+          if-no-files-found: error
+      - name: Upload combined group evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ut-coverage-combined-skips-${{ github.run_id }}-${{ github.run_attempt }}
+          path: combined-skip-manifest.json
+          if-no-files-found: error
+  verify:
+    name: Require both UT groups and an uploaded merged profile
+    needs: [authorize, coverage, merge]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Reject incomplete or skipped trials
+        env:
+          AUTH: ${{ needs.authorize.result }}
+          COVERAGE: ${{ needs.coverage.result }}
+          MERGE: ${{ needs.merge.result }}
+          PROFILE: ${{ needs.merge.outputs.artifact }}
+        run: |
+          set -euo pipefail
+          if [[ "$AUTH" != success || "$COVERAGE" != success || "$MERGE" != success || -z "$PROFILE" ]]; then
+            printf '::error::Coverage trial incomplete (authorization=%s, coverage=%s, merge=%s).\n' "$AUTH" "$COVERAGE" "$MERGE"
+            exit 1
+          fi
