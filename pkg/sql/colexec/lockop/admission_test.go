@@ -241,13 +241,13 @@ func TestLockRowsAdmissionRefusesWideningAndInvalidOwners(t *testing.T) {
 			calls++
 			require.Equal(t, lock.Granularity_Row, opts.Granularity)
 			require.Len(t, rows, 2)
-			return lock.Result{}, moerr.NewLockNeedUpgradeNoCtx()
+			return lock.Result{}, moerr.NewLockCapacityExceededNoCtx()
 		}}
 		admit := func() error {
 			_, err := LockRowsForAdmissionWithContext(proc.Ctx, nil, proc, 44, bat, 0, *bat.Vecs[0].GetType(), lock.LockMode_Exclusive, 0)
 			return err
 		}
-		require.True(t, moerr.IsMoErrCode(admit(), moerr.ErrLockNeedUpgrade))
+		require.True(t, moerr.IsMoErrCode(admit(), moerr.ErrLockCapacityExceeded))
 		require.Equal(t, 1, calls, "no fallback range request")
 		require.False(t, proc.GetTxnOperator().HasLockTable(44))
 		proc.GetTxnOperator().TxnRef().Isolation = txnpb.TxnIsolation_SI
@@ -290,13 +290,13 @@ func TestExactMutationRowsKeepsHiddenIndexDMLExact(t *testing.T) {
 			require.Equal(t, lock.Granularity_Row, opts.Granularity)
 			require.True(t, opts.KeepRows)
 			require.Len(t, rows, 3)
-			return lock.Result{}, moerr.NewLockNeedUpgradeNoCtx()
+			return lock.Result{}, moerr.NewLockCapacityExceededNoCtx()
 		}}
 		packer := types.NewPacker()
 		defer packer.Close()
 		_, _, _, err := doLock(WithExactMutationRows(proc.Ctx), nil, process.NewTempAnalyzer(), nil,
 			46, proc, bat, 0, *bat.Vecs[0].GetType(), -1, DefaultLockOptions(packer), 0)
-		require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockNeedUpgrade), "%v", err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockCapacityExceeded), "%v", err)
 		require.Equal(t, 1, calls, "exact mutation must not retry as a range or table lock")
 		require.NoError(t, proc.GetTxnOperator().Rollback(proc.Ctx))
 	}, client.WithTimestampWaiter(immediateLockTimestampWaiter{}))

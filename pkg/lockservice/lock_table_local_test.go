@@ -72,7 +72,6 @@ func TestCloseLocalLockTableNotifiesOutsideTableMutex(t *testing.T) {
 
 				lt := newLocalLockTable(
 					pb.LockTable{Table: 1, ServiceID: "test"},
-					nil,
 					events,
 					rt.Clock(),
 					nil,
@@ -160,7 +159,6 @@ func TestRemoveLocalLockTableClosesOutsideHolderMutex(t *testing.T) {
 
 				lt := newLocalLockTable(
 					pb.LockTable{Table: 1, ServiceID: "test"},
-					nil,
 					events,
 					rt.Clock(),
 					nil,
@@ -2706,7 +2704,7 @@ func TestUnlockLockNotHeldByCurrentTxn(t *testing.T) {
 				pb.Granularity_Row)
 
 			// Create a cowSlice for the unlock call
-			ls, err := newCowSlice(lt.fsp, rows)
+			ls, err := newCowSlice(s.fsp, rows)
 			require.NoError(t, err)
 			defer ls.close()
 
@@ -3290,7 +3288,6 @@ func TestHandleLockConflictLockedLogOnMissingRangeKey(t *testing.T) {
 
 				lt := newLocalLockTable(
 					pb.LockTable{Table: 1, ServiceID: "test"},
-					nil,
 					events,
 					rt.Clock(),
 					nil,
