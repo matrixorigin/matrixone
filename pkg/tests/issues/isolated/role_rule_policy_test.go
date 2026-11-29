@@ -17,6 +17,7 @@ package isolated
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -28,10 +29,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
+	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	qclient "github.com/matrixorigin/matrixone/pkg/queryservice/client"
+	"github.com/matrixorigin/matrixone/pkg/taskservice"
 	"github.com/stretchr/testify/require"
 )
 
@@ -393,6 +396,7 @@ func TestMandatoryRoleRulesAcrossConnections(t *testing.T) {
 	exec(reader, "set role policy_other")
 	selectIDs(reader, "select * from policy_fixture.docs", 2)
 	assertDenied(vector, "embedding")
+	requireRoleRuleTaskStore(t, ctx, targetCN)
 	const createCDC = "create cdc policy_blocked 'unconfigured-source' 'mysql' 'unconfigured-sink' 'fixture' {}"
 	startCDC := []string{
 		"resume cdc task policy_blocked",
@@ -496,4 +500,33 @@ func TestMandatoryRoleRulesAcrossConnections(t *testing.T) {
 	require.NoError(t, foldingAdmin.QueryRowContext(ctx,
 		"select count(*) from mo_catalog.mo_cdc_task where task_name = 'policy_blocked'").Scan(&tasks))
 	require.Zero(t, tasks)
+}
+
+func requireRoleRuleTaskStore(t *testing.T, ctx context.Context, cn embed.ServiceOperator) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+
+	rt := moruntime.ServiceRuntime(cn.ServiceID())
+	require.NotNil(t, rt)
+	for ctx.Err() == nil {
+		// CN publishes this runtime entry after setting the frontend TaskService.
+		if value, published := rt.GetGlobalVariables("task-service"); published {
+			service, ok := value.(taskservice.TaskService)
+			require.True(t, ok && service != nil, "invalid TaskService on %s", cn.ServiceID())
+			// Probe the backing store without changing any CDC task.
+			_, err := service.QueryDaemonTask(ctx, taskservice.WithTaskIDCond(taskservice.EQ, 0))
+			if !errors.Is(err, taskservice.ErrNotReady) {
+				require.NoError(t, err, "query task store on %s", cn.ServiceID())
+				return
+			}
+		}
+		select {
+		case <-ctx.Done():
+		case <-ticker.C:
+		}
+	}
+	require.NoError(t, ctx.Err(), "wait for task store on %s", cn.ServiceID())
 }
