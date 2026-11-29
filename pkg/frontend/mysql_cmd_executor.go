@@ -2341,6 +2341,10 @@ func doShowVariables(ses *Session, execCtx *ExecCtx, sv *tree.ShowVariables) err
 		if err != nil {
 			return err
 		}
+		// The condition is a predicate: a NULL or a number filters as WHERE does.
+		if planExpr, err = plan2.PredicateExpr(execCtx.reqCtx, planExpr); err != nil {
+			return err
+		}
 
 		err = func() error {
 			restore := bindFrontendExpressionContext(execCtx.proc, execCtx.reqCtx)
@@ -3932,6 +3936,10 @@ func doShowCollation(ses *Session, execCtx *ExecCtx, proc *process.Process, sc *
 		binder := plan2.NewDefaultBinder(execCtx.reqCtx, nil, nil, plan2.Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen}, []string{"collation", "charset", "id", "default", "compiled", "sortlen", "pad_attribute"})
 		planExpr, err := binder.BindExpr(sc.Where.Expr, 0, false)
 		if err != nil {
+			return err
+		}
+		// The condition is a predicate: a NULL or a number filters as WHERE does.
+		if planExpr, err = plan2.PredicateExpr(execCtx.reqCtx, planExpr); err != nil {
 			return err
 		}
 

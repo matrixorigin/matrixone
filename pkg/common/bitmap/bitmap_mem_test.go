@@ -71,6 +71,23 @@ func TestBitmapOwnsPoolWords(t *testing.T) {
 	require.Error(t, n.InitWithSize(10, other), "an owned bitmap keeps its pool")
 	require.Error(t, n.InitWithSize(10, nil))
 	n.Free()
+
+	// A freed bitmap holds nothing of its pool, so an Init* call that names
+	// another pool moves it there: reusing an operator's bitmap under a new
+	// process pool must not fail.
+	otherNB := other.CurrNB()
+	require.NoError(t, n.InitWithSize(10, other))
+	require.Same(t, other, n.MPool())
+	require.Zero(t, mp.CurrNB())
+	require.Greater(t, other.CurrNB(), otherNB)
+	n.Add(9)
+	n.Free()
+	require.Equal(t, otherNB, other.CurrNB())
+	require.NoError(t, n.InitWithBools([]bool{true, false}, nil, mp), "back to the first pool")
+	require.Same(t, mp, n.MPool())
+	require.Equal(t, 1, n.Count())
+	n.Free()
+	require.Zero(t, mp.CurrNB())
 }
 
 // A bitmap without a pool cannot be written or grown; reads still work.
