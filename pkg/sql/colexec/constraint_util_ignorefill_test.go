@@ -611,3 +611,33 @@ func TestIgnoreFillDropNullPkRowsCopiesForeignVectors(t *testing.T) {
 	require.True(t, pk.IsNull(1))
 	require.Equal(t, uint64(1), session.total)
 }
+
+// TestIgnoreFillDropNullPkRowsAcrossPools pins that an IgnoreFill reused
+// under a process with another pool (a reused operator in a new execution)
+// drops NULL key rows there too: its freed keep bitmap moves to the new pool.
+func TestIgnoreFillDropNullPkRowsAcrossPools(t *testing.T) {
+	var fill IgnoreFill
+	defer fill.Free()
+	for i := range 2 {
+		proc, session := newIgnoreFillProc(t)
+		mp := proc.Mp()
+		pk := vector.NewVec(types.T_int64.ToType(), mp)
+		require.NoError(t, vector.AppendFixedList(pk, []int64{1, 0, 3}, nil, mp))
+		pk.GetNulls().Add(1)
+		bat := batch.NewWithSize(1)
+		bat.Vecs[0] = pk
+		bat.SetRowCount(3)
+
+		dropped, err := fill.DropNullPkRows(proc, pk, "id", bat, ownedAll)
+		require.NoError(t, err, "execution %d", i)
+		require.True(t, dropped)
+		require.Equal(t, []int64{1, 3}, vector.MustFixedColNoTypeCheck[int64](bat.Vecs[0]))
+		require.Equal(t, uint64(1), session.total)
+		require.Same(t, mp, fill.keep.MPool())
+
+		bat.Clean(mp)
+		fill.Free()
+		require.Zero(t, mp.CurrNB(), "execution %d", i)
+		proc.Free()
+	}
+}
