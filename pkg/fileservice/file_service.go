@@ -119,6 +119,9 @@ type IOVector struct {
 	// indexTier is set by the file service on a read whose cache on disk is the index-file
 	// cache: the disk cache joins only fills of that cache for it.
 	indexTier bool
+	// joined is the fills the read joined: one that ended with a storage error for bytes
+	// the read needs fails it.
+	joined []*cacheFill
 }
 
 type IOEntry struct {

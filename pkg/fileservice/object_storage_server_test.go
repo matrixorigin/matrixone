@@ -33,6 +33,8 @@ import (
 	"time"
 
 	"github.com/aliyun/aliyun-oss-go-sdk/oss"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
@@ -2061,4 +2063,79 @@ func TestCloseStopsEveryFillBeforeRoomIsFreed(t *testing.T) {
 			require.EqualValues(t, 1, starts.Load(), "the queued fill never opens storage")
 		})
 	}
+}
+
+func TestListDeliversBufferedPageWithoutRoom(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		saturate bool
+	}{
+		{"baseline_room_available", false},
+		{"room_exhausted_after_first_entry", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			fs, _, _ := newPrefetchRangeFS(t, 0, 4096)
+			var pages, heldDuringPage atomic.Int32
+			const page = `<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>first</Key><Size>1</Size></Contents><Contents><Key>second</Key><Size>2</Size></Contents></ListBucketResult>`
+			fs.server.raw = listAWSStorage(func(r *http.Request) (*http.Response, error) {
+				pages.Add(1)
+				heldDuringPage.Store(int32(heldRoom(fs.server)))
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(page)),
+					Header: http.Header{"Content-Type": {"application/xml"}}, Request: r}, nil
+			})
+			next, stop := iter.Pull2(fs.List(ctx, ""))
+			defer stop()
+			e, err, ok := next()
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Equal(t, "first", e.Name)
+			require.EqualValues(t, 1, pages.Load())
+			require.EqualValues(t, 1, heldDuringPage.Load(), "the page request holds room")
+			require.Zero(t, heldRoom(fs.server), "an entry is yielded with no room held")
+			if tc.saturate {
+				free := occupy(t, fs.server, foregroundRequest, fs.server.capacity)
+				defer free()
+			}
+			type item struct {
+				entry *DirEntry
+				err   error
+				ok    bool
+			}
+			result := make(chan item, 1)
+			nextFinished := make(chan struct{})
+			go func() {
+				defer close(nextFinished)
+				e, err, ok := next()
+				result <- item{e, err, ok}
+			}()
+			defer func() {
+				cancel()
+				<-nextFinished
+			}()
+			var waitForRoom bool
+			require.Eventually(t, func() bool {
+				_, waiting := fs.server.counts()
+				waitForRoom = waiting[foregroundRequest] != 0
+				return len(result) != 0 || waitForRoom
+			}, 5*time.Second, time.Millisecond)
+			if waitForRoom {
+				cancel()
+			}
+			second := <-result
+			require.EqualValues(t, 1, pages.Load(), "the second entry is in the page already fetched")
+			require.NoError(t, second.err, "serving the second buffered entry queued for room: %v", waitForRoom)
+			require.True(t, second.ok)
+			require.Equal(t, "second", second.entry.Name)
+		})
+	}
+}
+
+func listAWSStorage(transport roundTripperFunc) *AwsSDKv2 {
+	hc := &http.Client{Transport: transport}
+	return &AwsSDKv2{bucket: "bucket", client: s3.New(s3.Options{
+		Region: "us-east-1", BaseEndpoint: aws.String("https://storage.example"),
+		UsePathStyle: true, Credentials: aws.AnonymousCredentials{}, HTTPClient: hc,
+	})}
 }

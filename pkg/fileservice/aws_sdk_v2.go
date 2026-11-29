@@ -788,10 +788,18 @@ func (a *AwsSDKv2) getObject(ctx context.Context, min *int64, max *int64, params
 	if min == nil {
 		min = ptrTo[int64](0)
 	}
+	retry := &bodyRetry{ctx: ctx}
 	r, err := newRetryableReader(
 		func(offset int64) (io.ReadCloser, error) {
 			LogEvent(ctx, str_retryable_reader_new_reader_begin, offset)
 			defer LogEvent(ctx, str_retryable_reader_new_reader_end)
+			etag, err := retry.next()
+			if err != nil {
+				return nil, err
+			}
+			if etag != "" && params.VersionId == nil && params.IfMatch == nil {
+				params.IfMatch = ptrTo(etag)
+			}
 			var rang string
 			if max != nil {
 				rang = fmt.Sprintf("bytes=%d-%d", offset, *max-1)
@@ -814,8 +822,12 @@ func (a *AwsSDKv2) getObject(ctx context.Context, min *int64, max *int64, params
 				awsRetryable(),
 			)
 			if err != nil {
+				if etag != "" {
+					return nil, mapAWSConditionalReadError(err)
+				}
 				return nil, err
 			}
+			retry.read(aws.ToString(output.ETag))
 			return &readCloser{
 				r: output.Body,
 				closeFunc: func() error {

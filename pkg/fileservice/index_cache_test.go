@@ -2886,3 +2886,72 @@ func TestIndexFileCacheEntriesWithTableCacheDisabled(t *testing.T) {
 		})
 	}
 }
+
+func TestCanceledIndexDeleteOrdersAfterQueuedPut(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		cancel bool
+	}{
+		{"baseline_live_delete", false},
+		{"canceled_delete_with_full_queue", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			c := newTestIndexFileCache(t, t.TempDir(), 64<<20)
+			pub := &c.disk.pub
+			pub.workers = 1
+			pub.jobs = make(chan *publication, 1)
+			entered, gate := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(gate) })
+			defer release()
+			c.disk.hooks.beforeFilePublication = sync.OnceFunc(func() {
+				close(entered)
+				<-gate
+			})
+			put := func(name string) <-chan error {
+				result := make(chan error, 1)
+				go func() {
+					_, err := c.Put(ctx, name, indexCacheEntry([]byte("published before delete")))
+					result <- err
+				}()
+				return result
+			}
+			blocker := put("blocker")
+			select {
+			case <-entered:
+			case <-ctx.Done():
+				t.Fatal("the first Put did not reach the publication gate")
+			}
+			victim := put("victim")
+			require.Eventually(t, func() bool { return len(pub.jobs) == cap(pub.jobs) },
+				5*time.Second, time.Millisecond, "the victim's Put is already submitted")
+
+			deleteCtx, cancelDelete := context.WithCancel(ctx)
+			defer cancelDelete()
+			result := make(chan error, 1)
+			go func() { result <- c.Delete(deleteCtx, "victim") }()
+			require.Eventually(t, func() bool {
+				pub.mu.Lock()
+				defer pub.mu.Unlock()
+				return pub.mu.pending == 3
+			}, 5*time.Second, time.Millisecond, "Delete is waiting to submit")
+			if tc.cancel {
+				cancelDelete()
+				require.ErrorIs(t, <-result, context.Canceled)
+				release()
+			} else {
+				release()
+				require.NoError(t, <-result)
+			}
+			require.NoError(t, <-blocker)
+			require.NoError(t, <-victim)
+			pub.flush(ctx)
+			require.NoError(t, ctx.Err())
+			files, err := c.Open(ctx, "victim", "data", "manifest")
+			defer closeFiles(files)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound),
+				"the queued Put survived Delete: Open returned %d files, err=%v", len(files), err)
+		})
+	}
+}

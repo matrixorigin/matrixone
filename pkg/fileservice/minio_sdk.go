@@ -662,8 +662,25 @@ func (a *MinioSDK) getObjectWithOptions(
 	if max != nil && *max <= *min {
 		return nil, moerr.NewEmptyRangeNoCtx(key)
 	}
+	retry := &bodyRetry{ctx: ctx}
+	var last *minio.Object
 	r, err := newRetryableReader(
 		func(offset int64) (io.ReadCloser, error) {
+			// MinIO reads the object's info with its first request.
+			if last != nil {
+				if info, err := last.Stat(); err == nil {
+					retry.read(info.ETag)
+				}
+			}
+			etag, err := retry.next()
+			if err != nil {
+				return nil, err
+			}
+			if etag != "" && options.VersionID == "" && options.Header().Get("If-Match") == "" {
+				if err := options.SetMatchETag(etag); err != nil {
+					return nil, err
+				}
+			}
 			if max != nil {
 				if err := options.SetRange(offset, *max-1); err != nil {
 					return nil, err
@@ -684,14 +701,21 @@ func (a *MinioSDK) getObjectWithOptions(
 			if err != nil {
 				return nil, err
 			}
+			last = obj
 			if max != nil {
 				// Seek would replace the bounded Range with an open-ended one.
 				// Close the bounded response directly, without draining unread data.
+				if etag != "" {
+					return mapReadCloserErrors(obj, mapMinioConditionalReadError), nil
+				}
 				return obj, nil
 			}
 			if offset > 0 {
 				if _, err := obj.Seek(offset, 0); err != nil {
 					obj.Close()
+					if etag != "" {
+						return nil, mapMinioConditionalReadError(err)
+					}
 					return nil, err
 				}
 			}

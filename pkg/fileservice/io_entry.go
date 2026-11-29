@@ -94,7 +94,7 @@ func (i *IOEntry) readFromThen(ctx context.Context, from io.Reader, allocator Ca
 	if i.WriterForRead != nil {
 		LogEvent(ctx, str_WriterForRead_Write_begin)
 		var err error
-		runCallerCode(ctx, func() { _, err = i.WriterForRead.Write(i.Data) })
+		runCallerCode(ctx, func() { err = writeAll(i.WriterForRead, i.Data) })
 		LogEvent(ctx, str_WriterForRead_Write_end)
 		if err != nil {
 			return err
@@ -179,3 +179,13 @@ func (i *IOEntry) prepareData(ctx context.Context) (finally func(err *error), er
 }
 
 func noopFinally(*error) {}
+
+// writeAll writes data to w, and returns io.ErrShortWrite when w takes fewer bytes without
+// an error.
+func writeAll(w io.Writer, data []byte) error {
+	n, err := w.Write(data)
+	if err == nil && n < len(data) {
+		err = io.ErrShortWrite
+	}
+	return err
+}

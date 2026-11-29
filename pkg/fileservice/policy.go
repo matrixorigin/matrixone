@@ -41,10 +41,10 @@ const (
 	ExactRead
 	// IndexFileObject marks a read of an object the index-file cache may hold whole.
 	IndexFileObject
-	// ReplayDataForDiskCache permits a synchronous Write to reread Data entries
-	// for its disk cache. The caller and forwarding wrappers must keep Entries,
-	// their Data slices, and backing owners valid and unchanged until Write
-	// returns. ReaderForWrite remains a one-shot stream.
+	// ReplayDataForDiskCache marks a Write whose caller keeps Entries and their Data
+	// valid and unchanged until Write returns. S3FS rereads Data entries held in memory
+	// for its disk cache whether or not it is set; ReaderForWrite remains a one-shot
+	// stream.
 	ReplayDataForDiskCache
 )
 

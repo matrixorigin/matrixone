@@ -557,12 +557,22 @@ func (a *AliyunSDK) getObject(
 	if min == nil {
 		min = ptrTo[int64](0)
 	}
+	retry := &bodyRetry{ctx: ctx}
 	r, err := newRetryableReader(
 		func(offset int64) (io.ReadCloser, error) {
+			etag, err := retry.next()
+			if err != nil {
+				return nil, err
+			}
+			var header http.Header
 			opts := []oss.Option{
 				oss.WithContext(ctx),
+				oss.GetResponseHeader(&header),
 			}
 			opts = append(opts, extraOptions...)
+			if etag != "" {
+				opts = append(opts, oss.IfMatch(etag))
+			}
 			var rang string
 			if max != nil {
 				rang = fmt.Sprintf("%d-%d", offset, *max-1)
@@ -587,8 +597,12 @@ func (a *AliyunSDK) getObject(
 				IsRetryableError,
 			)
 			if err != nil {
+				if etag != "" {
+					return nil, mapAliyunConditionalReadError(err)
+				}
 				return nil, err
 			}
+			retry.read(header.Get("ETag"))
 			return &readCloser{
 				r: r,
 				closeFunc: func() error {

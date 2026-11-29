@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -895,4 +896,184 @@ func TestDiskCacheAsyncUpdateWritesBeforePublication(t *testing.T) {
 	vec = &IOVector{FilePath: "gone", Entries: []IOEntry{{Offset: 0, Size: 10}}}
 	require.NoError(t, cache.Read(ctx, vec))
 	require.False(t, vec.Entries[0].done, "an entry read before the delete is not cached")
+}
+
+type shortWriter struct {
+	written int
+}
+
+func (w *shortWriter) Write(p []byte) (int, error) {
+	n := len(p) - 1
+	w.written += n
+	return n, nil
+}
+
+func TestRangeFillReturnsShortWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		policy Policy
+	}{
+		{"baseline_source_stream", SkipDiskCache},
+		{"materialized_range_fill", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const size = 32
+			fs, _, _ := newPrefetchRangeFS(t, 0, 4096)
+			fs.server.memoryLimit = 1 << 20
+			w := new(shortWriter)
+			vector := &IOVector{FilePath: "object", Policy: ExactColumnsRead | SkipMemoryCache | tc.policy,
+				Entries: []IOEntry{{Offset: 64, Size: size, WriterForRead: w}}}
+			defer vector.Release()
+			err := fs.Read(context.Background(), vector)
+			require.Equal(t, size-1, w.written)
+			require.ErrorIs(t, err, io.ErrShortWrite, "the writer accepted %d of %d bytes", w.written, size)
+		})
+	}
+}
+
+func TestFailedReadClosesItsStreams(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		failOffset int64
+	}{
+		{"baseline_first_open_fails", 0},
+		{"second_open_fails", 32},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const size = 32
+			fs, _, _ := newPrefetchRangeFS(t, 0, 4096)
+			fs.server.memoryLimit = 1 << 20
+			want := errors.New("storage open failed")
+			fs.server.raw = &readTestObjectStorage{open: func(_ context.Context, _ string, from, to *int64, _ *ObjectIdentity) (io.ReadCloser, error) {
+				if *from == tc.failOffset {
+					return nil, want
+				}
+				return io.NopCloser(bytes.NewReader(make([]byte, *to-*from))), nil
+			}}
+			var first, second io.ReadCloser
+			vector := &IOVector{FilePath: "object", Policy: SkipAllCache,
+				Entries: []IOEntry{{Size: size, ReadCloserForRead: &first}, {Offset: size, Size: size, ReadCloserForRead: &second}}}
+			defer func() {
+				for _, r := range []io.ReadCloser{first, second} {
+					if r != nil {
+						_ = r.Close()
+					}
+				}
+			}()
+			err := fs.Read(context.Background(), vector)
+			require.ErrorIs(t, err, want)
+			vector.ReleaseReadResultOnError()
+			require.Zero(t, fs.server.memoryInUse()[foregroundRequest], "a failed Read retained its first stream's buffer")
+			require.Nil(t, first)
+			require.Nil(t, second)
+		})
+	}
+}
+
+func TestReadReturnsErrorOfEveryJoinedFill(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		offsets []int64
+	}{
+		{"baseline_one_joined_fill_fails", []int64{128}},
+		{"later_joined_fill_fails_first", []int64{0, 128}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const size = 32
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			fs, storage, _ := newPrefetchRangeFS(t, 0, 4096)
+			d := fs.diskCache
+			<-d.load.done
+			fs.server.memoryLimit = 1 << 20
+			limitRoom(t, fs.server, 4, 1)
+			// Keep the selected fills waiting until Read joins and promotes them.
+			d.prefetchObjects.fillsMax = 1
+			require.True(t, fs.server.takeFill(1))
+			defer fs.server.endFill()
+			want := errors.New("joined fill failed")
+			var failingOpens atomic.Int32
+			firstGate, failingGate := make(chan struct{}), make(chan struct{})
+			releaseFirst := sync.OnceFunc(func() { close(firstGate) })
+			releaseFailure := sync.OnceFunc(func() { close(failingGate) })
+			defer releaseFirst()
+			defer releaseFailure()
+			fs.server.raw = &readTestObjectStorage{open: func(ctx context.Context, key string, from, to *int64, _ *ObjectIdentity) (io.ReadCloser, error) {
+				switch {
+				case *from == 128 && failingOpens.Add(1) == 1:
+					select {
+					case <-failingGate:
+						return nil, want
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				case *from == 0:
+					select {
+					case <-firstGate:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				return storage.Read(ctx, key, from, to)
+			}}
+			var ranges []PrefetchRange
+			for _, off := range tc.offsets {
+				ranges = append(ranges, PrefetchRange{Offset: off, Size: size})
+			}
+			require.NoError(t, fs.PrefetchObject(ctx, ObjectPrefetch{FilePath: "object", Size: 4096, Ranges: ranges}))
+			fills := &d.prefetchObjects
+			fills.mu.Lock()
+			waiting := append([]*cacheFill(nil), fills.waitingFills...)
+			fills.mu.Unlock()
+			require.Len(t, waiting, len(tc.offsets))
+			var failed *cacheFill
+			for _, fill := range waiting {
+				if fill.start == 128 {
+					failed = fill
+				}
+			}
+			require.NotNil(t, failed)
+
+			result := make(chan error, 1)
+			go func() {
+				vector := &IOVector{FilePath: "object", Policy: ExactColumnsRead | SkipMemoryCache}
+				for _, off := range tc.offsets {
+					vector.Entries = append(vector.Entries, IOEntry{Offset: off, Size: size})
+				}
+				defer vector.Release()
+				result <- fs.Read(ctx, vector)
+			}()
+			require.Eventually(t, func() bool {
+				first := failed
+				if len(waiting) == 2 {
+					for _, fill := range waiting {
+						if fill.start == 0 {
+							first = fill
+						}
+					}
+				}
+				download := first.joinableDownload()
+				if download == nil {
+					return false
+				}
+				download.mu.Lock()
+				defer download.mu.Unlock()
+				return len(download.waiters) > 0
+			}, 5*time.Second, time.Millisecond, "the reader is waiting on the first joined fill")
+			require.True(t, failed.isPromoted(), "Read promoted the failing fill")
+			releaseFailure()
+			select {
+			case <-failed.endedCh:
+			case <-ctx.Done():
+				t.Fatal("the failing fill did not finish")
+			}
+			releaseFirst()
+			select {
+			case err := <-result:
+				require.ErrorIs(t, err, want, "the failed fill's range was opened %d times", failingOpens.Load())
+			case <-ctx.Done():
+				t.Fatal("Read did not return")
+			}
+		})
+	}
 }

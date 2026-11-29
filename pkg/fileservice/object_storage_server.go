@@ -480,9 +480,31 @@ func (g *objectStorageServer) memoryInUse() [2]int64 {
 type requestRoom struct {
 	g     *objectStorageServer
 	class requestClass
+	// perPage, for a listing, has each page request take the room and free it when it
+	// returns.
+	perPage bool
 
 	mu   sync.Mutex
 	held bool
+}
+
+// pageRequest takes the room of the listing ctx runs under, when it takes room per page,
+// and returns the function that frees it.
+func pageRequest(ctx context.Context) (func(), error) {
+	r, _ := ctx.Value(requestKey{}).(*requestRoom)
+	if r == nil || !r.perPage {
+		return func() {}, nil
+	}
+	if err := r.resume(ctx); err != nil {
+		return nil, err
+	}
+	return r.end, nil
+}
+
+// pagedLister is object storage whose List takes the room of each page request through
+// pageRequest.
+type pagedLister interface {
+	listsPagesWithRoom()
 }
 
 type requestKey struct{}
@@ -706,15 +728,25 @@ type listing struct {
 	next func() (*DirEntry, error, bool)
 }
 
-// list lists prefix. Each entry is taken by a listRequest, so the request that reads a page
-// holds room while it runs, and the entry is yielded with no room held.
+// list lists prefix. Object storage that takes room per page request lists with each
+// page request holding room while it runs; otherwise each entry is taken by a
+// listRequest under room. Entries are yielded with no room held.
 func (g *objectStorageServer) list(ctx context.Context, prefix string) iter.Seq2[*DirEntry, error] {
 	return func(yield func(*DirEntry, error) bool) {
-		l := &listing{room: &requestRoom{g: g, class: requestClassOf(ctx)}}
+		_, paged := g.raw.(pagedLister)
+		l := &listing{room: &requestRoom{g: g, class: requestClassOf(ctx), perPage: paged}}
 		next, stop := iter.Pull2(g.raw.List(context.WithValue(withHTTPTrace(ctx), requestKey{}, l.room), prefix))
 		defer stop()
 		l.next = next
 		g.ops[opList].Inc()
+		if paged {
+			for {
+				entry, err, ok := next()
+				if err == nil && !ok || !yield(entry, err) || err != nil {
+					return
+				}
+			}
+		}
 		for {
 			res, err := g.Do(ctx, listRequest{l: l})
 			if err == nil && !res.ok || !yield(res.entry, err) || err != nil {
@@ -895,3 +927,9 @@ type httpTraceKey struct{}
 func withHTTPTrace(ctx context.Context) context.Context {
 	return context.WithValue(ctx, httpTraceKey{}, true)
 }
+
+func (*AwsSDKv2) listsPagesWithRoom()          {}
+func (*MinioSDK) listsPagesWithRoom()          {}
+func (*QCloudSDK) listsPagesWithRoom()         {}
+func (*AliyunSDK) listsPagesWithRoom()         {}
+func (*diskObjectStorage) listsPagesWithRoom() {}

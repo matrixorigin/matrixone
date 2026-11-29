@@ -704,8 +704,13 @@ func (a *QCloudSDK) getObjectWithIdentity(
 		min = ptrTo[int64](0)
 	}
 
+	retry := &bodyRetry{ctx: ctx}
 	return newRetryableReader(
 		func(offset int64) (io.ReadCloser, error) {
+			etag, err := retry.next()
+			if err != nil {
+				return nil, err
+			}
 			var rang string
 			if max != nil {
 				rang = fmt.Sprintf("bytes=%d-%d", offset, *max-1)
@@ -716,8 +721,11 @@ func (a *QCloudSDK) getObjectWithIdentity(
 				Range: rang,
 			}
 			if expected != nil && expected.VersionID == "" {
+				etag = expected.ETag
+			}
+			if etag != "" && (expected == nil || expected.VersionID == "") {
 				headers := make(http.Header)
-				headers.Set("If-Match", expected.ETag)
+				headers.Set("If-Match", etag)
 				opts.XOptionHeader = &headers
 			}
 
@@ -736,8 +744,12 @@ func (a *QCloudSDK) getObjectWithIdentity(
 						resp, err = a.client.Object.Get(ctx, key, opts)
 					}
 					if err != nil {
+						if etag != "" && expected == nil {
+							return nil, mapQCloudConditionalReadError(err)
+						}
 						return nil, err
 					}
+					retry.read(resp.Header.Get("ETag"))
 					return &readCloser{
 						r: resp.Body,
 						// A caller may stop after a boundary probe. Let the transport

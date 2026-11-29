@@ -722,11 +722,11 @@ func (s *S3FS) write(ctx context.Context, vector IOVector) (bytesWritten int, er
 		return cmp.Compare(a.Offset, b.Offset)
 	})
 
-	// A validated in-memory vector can be read with a cursor for both the
-	// upload and the cache fill, without cloning or mutating its entries.
+	// A validated in-memory vector is read with a cursor for both the upload and the
+	// cache fill, both during Write, without cloning or mutating its entries.
 	size := vector.size()
 	writeDiskCache := s.diskCache != nil && !vector.Policy.Any(SkipDiskCacheWrites)
-	replayDiskCache := writeDiskCache && vector.Policy.Any(ReplayDataForDiskCache) && size != nil && canReplayWriteEntries(vector.Entries)
+	replayDiskCache := writeDiskCache && size != nil && canReplayWriteEntries(vector.Entries)
 	// Bytes the vector holds in memory are written as they are; others are read from it.
 	var reader io.Reader
 	var body io.ReaderAt
@@ -735,12 +735,6 @@ func (s *S3FS) write(ctx context.Context, vector IOVector) (bytesWritten int, er
 	if size != nil && canReplayWriteEntries(vector.Entries) {
 		body = entriesBody(vector.Entries)
 		n.Store(*size)
-		if writeDiskCache && !replayDiskCache {
-			diskCacheBuf = bytes.NewBuffer(make([]byte, 0, *size))
-			for _, e := range vector.Entries {
-				diskCacheBuf.Write(e.Data)
-			}
-		}
 	} else {
 		reader = newIOEntriesReader(ctx, vector.Entries)
 		reader = &countingReader{R: reader, C: &n}
@@ -878,10 +872,10 @@ func (s *S3FS) writeObject(ctx context.Context, key string, r io.Reader, body io
 
 // Read reads the entries of vector. A read that a delete of its object was counted
 // during, or that ended while one was under way, is read again, once, from its original
-// entries, without reading the memory cache or the vector's caches and without writing
-// any cache; it returns not found when an entry gave bytes to its caller or when the
-// object changes during the second read too. A read publishes to the memory cache only
-// while no delete of its object was counted since it started or is under way.
+// entries, without reading or writing any cache; it returns not found when an entry gave
+// bytes to its caller or when the object changes during the second read too. A read that
+// published to the memory cache while a delete of its object started removes the object
+// from the memory cache.
 func (s *S3FS) Read(ctx context.Context, vector *IOVector) error {
 	path, err := parseFilePathAtService(vector.FilePath, s.name)
 	if err != nil {
@@ -908,7 +902,7 @@ func (s *S3FS) Read(ctx context.Context, vector *IOVector) error {
 		e.Offset, e.Size, e.Data = r.offset, r.size, r.data
 	}
 	policy, caches := vector.Policy, vector.Caches
-	vector.Policy |= SkipMemoryCacheReads | SkipCacheWrites
+	vector.Policy |= SkipCacheReads | SkipCacheWrites
 	vector.Caches = nil
 	defer func() { vector.Policy, vector.Caches = policy, caches }()
 	version.restart()
@@ -927,16 +921,28 @@ type entryRequest struct {
 
 // rejectRead closes the streams a read gave its entries and releases what it read.
 func rejectRead(vector *IOVector) {
+	closeStreams(vector)
+	vector.ReleaseReadResultOnError()
+}
+
+// closeStreams closes the streams a read gave the entries of vector.
+func closeStreams(vector *IOVector) {
 	for i := range vector.Entries {
 		if r := vector.Entries[i].ReadCloserForRead; r != nil && *r != nil {
 			_ = (*r).Close()
 			*r = nil
 		}
 	}
-	vector.ReleaseReadResultOnError()
 }
 
 func (s *S3FS) readOnce(ctx context.Context, vector *IOVector, version *readVersion) (err error) {
+	// A failed read closes the streams it gave its entries.
+	defer func() {
+		vector.joined = nil
+		if err != nil {
+			closeStreams(vector)
+		}
+	}()
 	if s.diskCache != nil {
 		mark := s.diskCache.readDeletes()
 		for i := range vector.Entries {
@@ -1067,7 +1073,9 @@ read_memory_cache:
 		cacheUpdates = append(cacheUpdates, func() {
 			t0 := time.Now()
 			LogEvent(ctx, str_update_memory_cache_begin)
-			version.publish(func() { _ = s.memCache.Update(ctx, vector, true) })
+			version.publish(func() { _ = s.memCache.Update(ctx, vector, true) }, func() {
+				_ = s.memCache.DeletePaths(ctx, []string{vector.FilePath})
+			})
 			LogEvent(ctx, str_update_memory_cache_end)
 			metric.FSReadDurationUpdateMemoryCache.Observe(time.Since(t0).Seconds())
 		})
@@ -1748,7 +1756,7 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead
 				}
 				t0 := time.Now()
 				LogEvent(ctx, str_write_writerforread_begin)
-				runCallerCode(ctx, func() { _, err = w.Write(data) })
+				runCallerCode(ctx, func() { err = writeAll(w, data) })
 				LogEvent(ctx, str_write_writerforread_end)
 				metric.FSReadDurationWriteToWriter.Observe(time.Since(t0).Seconds())
 				if err != nil {
@@ -2289,8 +2297,6 @@ type objectVersions struct {
 
 // objectVersion counts the deletes of an object and the deletes of it under way.
 type objectVersion struct {
-	// mu is held shared by publications, and exclusively when a delete starts.
-	mu       sync.RWMutex
 	deletes  atomic.Uint64
 	deleting atomic.Int64
 	// holds is the reads and deletes under way, guarded by the lock of its stripe.
@@ -2343,10 +2349,8 @@ func (o *objectVersions) end(path string, r readVersion) {
 // deleteStart counts the start of a delete of the object at path.
 func (o *objectVersions) deleteStart(path string) *objectVersion {
 	v := o.hold(path)
-	v.mu.Lock()
 	v.deletes.Add(1)
 	v.deleting.Add(1)
-	v.mu.Unlock()
 	return v
 }
 
@@ -2371,17 +2375,21 @@ func (r *readVersion) changed() bool {
 	return r.v.deletes.Load() != r.deletes || r.v.deleting.Load() > 0
 }
 
-// publish runs fn unless the object changed since r was noted; no delete of it starts
-// while fn runs. A nil r runs fn.
-func (r *readVersion) publish(fn func()) {
+// publish runs publish unless the object changed since r was noted, and then runs undo
+// when the object changed while publish ran. A delete counts its start before it removes
+// the object from the caches, so a publication either precedes that removal or is
+// undone. A nil r runs publish.
+func (r *readVersion) publish(publish, undo func()) {
 	if r == nil {
-		fn()
+		publish()
 		return
 	}
-	r.v.mu.RLock()
-	defer r.v.mu.RUnlock()
-	if r.v.deletes.Load() == r.deletes && r.v.deleting.Load() == 0 {
-		fn()
+	if r.changed() {
+		return
+	}
+	publish()
+	if r.changed() {
+		undo()
 	}
 }
 

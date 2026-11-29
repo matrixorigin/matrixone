@@ -843,9 +843,35 @@ func (d *DiskCache) finishDownload(o *objectDownload, p *cacheFill) {
 func (d *DiskCache) readFromDownload(ctx context.Context, diskPath string, index bool, entry *IOEntry, vector *IOVector) (downloading, filled bool, err error) {
 	p, o := d.fileFill(diskPath, index, entry.Offset, entry.Offset+entry.Size)
 	if p == nil {
+		if err := joinedFailure(ctx, vector, entry); err != nil {
+			return true, false, &failingReadError{err: err}
+		}
 		return false, false, nil
 	}
 	return d.readDownloadEntry(ctx, p, o, entry, vector)
+}
+
+// joinedFailure returns the storage error a fill vector joined ended with for the bytes of
+// entry, or nil.
+func joinedFailure(ctx context.Context, vector *IOVector, entry *IOEntry) error {
+	for _, p := range vector.joined {
+		if entry.Offset < p.start || entry.Offset+entry.Size > p.end {
+			continue
+		}
+		select {
+		case <-p.endedCh:
+		default:
+			continue
+		}
+		o := p.joinableDownload()
+		if o == nil {
+			continue
+		}
+		if err := readFailure(ctx, vector.FilePath, fromSource, o.failure(entry.Offset-p.start, entry.Offset+entry.Size-p.start)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // readDownloadEntry is readFromDownload of entry from the fill p, whose download is o. A

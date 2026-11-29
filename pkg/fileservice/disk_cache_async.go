@@ -110,10 +110,12 @@ type publisher struct {
 		// the order they were taken; finished is closed and replaced when one is done.
 		taken    map[string][]*publication
 		finished chan struct{}
-		// queued holds the removals queued without waiting, taken before jobs; waiting
-		// holds them by job, one of each.
+		// queued holds the removals queued without waiting, taken before jobs once no
+		// publication of their object is in jobs; waiting holds them by job, one of each.
 		queued  []*publication
 		waiting map[queuedJob]*publication
+		// inJobs counts, by object, the publications being submitted to jobs or in it.
+		inJobs map[string]int
 	}
 }
 
@@ -161,6 +163,7 @@ func (p *publisher) init(d *DiskCache) {
 	close(p.mu.idle)
 	p.mu.taken = make(map[string][]*publication)
 	p.mu.waiting = make(map[queuedJob]*publication)
+	p.mu.inJobs = make(map[string]int)
 	p.mu.finished = make(chan struct{})
 	p.taking = make(chan struct{}, 1)
 	p.taking <- struct{}{}
@@ -293,6 +296,9 @@ func (p *publisher) settle() {
 // end. A submitter holds nothing the publisher waits for.
 func (p *publisher) submit(ctx context.Context, pub *publication) bool {
 	p.startOnce.Do(p.start)
+	p.mu.Lock()
+	p.mu.inJobs[pub.object]++
+	p.mu.Unlock()
 	select {
 	case p.jobs <- pub:
 		metric.FSDiskCachePublisherQueued.Inc()
@@ -332,8 +338,27 @@ func (p *publisher) submit(ctx context.Context, pub *publication) bool {
 	metric.FSDiskCachePublisherWaitDuration.Observe(time.Since(start).Seconds())
 	if queued {
 		p.submitters.Done()
+	} else {
+		p.leftJobs(pub)
 	}
 	return queued
+}
+
+// leftJobs notes that pub is no longer submitted to jobs or in it, and wakes a worker
+// when a queued removal may be taken.
+func (p *publisher) leftJobs(pub *publication) {
+	p.mu.Lock()
+	if p.mu.inJobs[pub.object]--; p.mu.inJobs[pub.object] <= 0 {
+		delete(p.mu.inJobs, pub.object)
+	}
+	queued := len(p.mu.queued) > 0
+	p.mu.Unlock()
+	if queued {
+		select {
+		case p.wake <- struct{}{}:
+		default:
+		}
+	}
 }
 
 // wait waits for the result of pub, queued with done set, until ctx ends before its
@@ -395,6 +420,7 @@ func (p *publisher) run() {
 			}
 			metric.FSDiskCachePublisherQueued.Dec()
 			p.take(pub)
+			p.leftJobs(pub)
 		}
 		p.taking <- struct{}{}
 		p.runTaken(pub)
@@ -408,16 +434,17 @@ func (p *publisher) take(pub *publication) {
 	p.mu.Unlock()
 }
 
-// takeQueued takes the first removal queued, entered in the order of its object, or
-// returns nil.
+// takeQueued takes the first removal queued whose object has no publication in jobs,
+// entered in the order of its object, or returns nil.
 func (p *publisher) takeQueued() *publication {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if len(p.mu.queued) == 0 {
+	i := slices.IndexFunc(p.mu.queued, func(q *publication) bool { return p.mu.inJobs[q.object] == 0 })
+	if i < 0 {
 		return nil
 	}
-	pub := p.mu.queued[0]
-	p.mu.queued = p.mu.queued[1:]
+	pub := p.mu.queued[i]
+	p.mu.queued = slices.Delete(p.mu.queued, i, i+1)
 	delete(p.mu.waiting, pub.job)
 	p.mu.taken[pub.object] = append(p.mu.taken[pub.object], pub)
 	return pub
@@ -606,6 +633,7 @@ func (p *publisher) seal() {
 				select {
 				case pub := <-p.jobs:
 					metric.FSDiskCachePublisherQueued.Dec()
+					p.leftJobs(pub)
 					if !pub.removal {
 						p.taking <- struct{}{}
 						p.release(pub)

@@ -552,6 +552,7 @@ func (s *S3FS) joinFills(ctx context.Context, vector *IOVector, src readSources)
 	if len(joined) == 0 {
 		return false
 	}
+	vector.joined = append(vector.joined, joined...)
 	for _, p := range joined {
 		select {
 		case <-p.ready:

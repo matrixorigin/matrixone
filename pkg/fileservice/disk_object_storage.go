@@ -119,7 +119,13 @@ func (d *diskObjectStorage) List(
 
 		dir, prefix := path.Split(prefix)
 
+		end, err := pageRequest(ctx)
+		if err != nil {
+			yield(nil, err)
+			return
+		}
 		f, err := os.Open(filepath.Join(d.path, dir))
+		end()
 		if err != nil {
 			if os.IsNotExist(err) {
 				return
@@ -131,7 +137,13 @@ func (d *diskObjectStorage) List(
 
 	read:
 		for {
+			end, err := pageRequest(ctx)
+			if err != nil {
+				yield(nil, err)
+				return
+			}
 			infos, err := f.Readdir(256)
+			end()
 
 			for _, info := range infos {
 				name := info.Name()

@@ -584,6 +584,34 @@ func (r *mappedErrorReadCloser) Close() error {
 	return err
 }
 
+// bodyRetry is the state of the requests a retryable reader makes for one read: a request
+// after the first waits for room again and reads only the version the first one read.
+type bodyRetry struct {
+	ctx     context.Context
+	retried bool
+	etag    string
+}
+
+// next returns the ETag a request must match, or "". A request after the first frees
+// the room of the request ctx runs under and waits for room again first.
+func (b *bodyRetry) next() (string, error) {
+	if !b.retried {
+		b.retried = true
+		return "", nil
+	}
+	if err := pauseRequest(b.ctx).resume(b.ctx); err != nil {
+		return "", err
+	}
+	return b.etag, nil
+}
+
+// read notes the ETag of a response.
+func (b *bodyRetry) read(etag string) {
+	if b.etag == "" {
+		b.etag = etag
+	}
+}
+
 func mapReadCloserErrors(reader io.ReadCloser, mapError func(error) error) io.ReadCloser {
 	return &mappedErrorReadCloser{ReadCloser: reader, mapError: mapError}
 }

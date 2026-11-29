@@ -40,7 +40,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
+	"github.com/matrixorigin/matrixone/pkg/queryservice/client"
 	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
@@ -6182,6 +6184,160 @@ func TestDecoderReadsTheRangeItDecodes(t *testing.T) {
 				require.NoError(t, fs.Read(ctx, outer), "a decoder's nested read must not wait on its own outer read")
 				require.Equal(t, "x", string(nestedData))
 			})
+		})
+	}
+}
+
+func TestMemoryCacheCallbackCanDeleteItsObject(t *testing.T) {
+	for _, tc := range []struct {
+		name, deletePath string
+	}{
+		{"baseline_delete_another_object", "other"},
+		{"delete_the_published_object", "object"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			var fs *S3FS
+			var deleteErr error
+			var called bool
+			deleteDone := make(chan error, 1)
+			callback := func(fscache.CacheKey, fscache.Data) {
+				called = true
+				deleteCtx, cancel := context.WithTimeout(ctx, time.Second)
+				defer cancel()
+				go func() { deleteDone <- fs.Delete(deleteCtx, tc.deletePath) }()
+				select {
+				case deleteErr = <-deleteDone:
+					deleteDone <- deleteErr
+				case <-deleteCtx.Done():
+					deleteErr = deleteCtx.Err()
+				}
+			}
+			var err error
+			fs, err = NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: t.TempDir()}, CacheConfig{
+				DiskCapacity:   ptrTo[toml.ByteSize](0),
+				MemoryCapacity: ptrTo[toml.ByteSize](64 << 20),
+				CacheCallbacks: CacheCallbacks{PostSet: []CacheCallbackFunc{callback}},
+			}, nil, false, false)
+			require.NoError(t, err)
+			defer fs.Close(ctx)
+			for _, name := range []string{"object", "other"} {
+				require.NoError(t, fs.Write(ctx, IOVector{FilePath: name, Entries: []IOEntry{{Size: 4, Data: []byte("data")}}}))
+			}
+			entry := IOEntry{Size: 4, ToCacheData: CacheOriginalData}
+			vector := &IOVector{FilePath: "object", Entries: []IOEntry{entry}}
+			defer vector.Release()
+			// The delete may invalidate the read even when the callback's nested call can complete.
+			_ = fs.Read(ctx, vector)
+			require.True(t, called, "the read published to the memory cache")
+			select {
+			case <-deleteDone:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the nested Delete did not unwind after the callback returned")
+			}
+			require.NoError(t, deleteErr, "the nested Delete must finish while PostSet is running")
+		})
+	}
+}
+
+func TestReadRetryAcrossDeleteSkipsRemoteCache(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		policy Policy
+	}{
+		{"baseline_retry_from_storage", SkipRemoteCacheReads},
+		{"retry_with_stale_remote_entry", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const objectSize = 4096
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			fs, raw, old := newPrefetchRangeFS(t, 0, objectSize)
+			gated := newBlackBoxStorage(raw, func(_ string, off int64) bool { return off == 64 })
+			release := sync.OnceFunc(func() { close(gated.gate) })
+			defer release()
+			fs.server.raw = gated
+			remote := &remoteCacheTestQueryClient{responses: map[string]*query.Response{
+				"peer": {GetCacheDataResponse: &query.GetCacheDataResponse{
+					ResponseCacheData: []*query.ResponseCacheData{{Index: 0, Hit: true, Data: old[:4]}},
+				}},
+			}}
+			fs.remoteCache = NewRemoteCache(remote, func() client.KeyRouter[query.CacheKey] {
+				return remoteCacheTestRouter(func(key fscache.CacheKey) string {
+					if key.Path == "object" && key.Offset == 0 {
+						return "peer"
+					}
+					return ""
+				})
+			})
+			vector := &IOVector{FilePath: "object",
+				Policy:  ExactColumnsRead | SkipDiskCache | SkipMemoryCache | tc.policy,
+				Entries: []IOEntry{{Size: 4}, {Offset: 64, Size: 4}}}
+			result := make(chan error, 1)
+			readFinished := make(chan struct{})
+			go func() {
+				defer close(readFinished)
+				result <- fs.Read(ctx, vector)
+			}()
+			defer func() {
+				cancel()
+				<-readFinished
+				vector.Release()
+			}()
+			require.Eventually(t, func() bool {
+				running, _, _ := gated.counts("object")
+				return running == 1
+			}, 5*time.Second, time.Millisecond, "the second range is held before its storage read")
+			require.NoError(t, fs.Delete(ctx, "object"))
+			replacement := bytes.Repeat([]byte{0xff}, objectSize)
+			require.NoError(t, fs.Write(ctx, IOVector{FilePath: "object", Policy: SkipAllCache,
+				Entries: []IOEntry{{Size: objectSize, Data: replacement}}}))
+			release()
+			err := <-result
+			if moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
+				return
+			}
+			require.NoError(t, err)
+			get := func(e IOEntry) []byte {
+				if e.CachedData != nil {
+					return e.CachedData.Bytes()
+				}
+				return e.Data
+			}
+			first, second := get(vector.Entries[0]), get(vector.Entries[1])
+			require.Equal(t, replacement[64:68], second)
+			require.Equal(t, replacement[:4], first,
+				"Read combined a remote entry %x with replacement bytes %x (remote replies: %d)",
+				first, second, remote.releaseCount)
+		})
+	}
+}
+
+func TestWriteThroughDoesNotCopyWholeInput(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		policy Policy
+	}{
+		{"baseline_upload_only", SkipDiskCacheWrites},
+		{"disk_cache_write_through", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const size = 16 << 20
+			fs, _, _ := newPrefetchRangeFS(t, 0, 4096)
+			fs.server.memoryLimit = 64 << 10
+			// Use the disk backend directly so upload staging itself writes the caller's
+			// bytes to a file without a full-size allocation.
+			fs.server.raw = fs.rawStorage
+			data := bytes.Repeat([]byte{1}, size)
+			vector := IOVector{FilePath: "write-through", Policy: tc.policy,
+				Entries: []IOEntry{{Size: size, Data: data}}}
+			ctx := context.Background()
+			n := allocated(func() {
+				require.NoError(t, fs.Write(ctx, vector))
+				flushPublishers(fs)
+			})
+			require.Less(t, n, uint64(size/2), "a %d-byte Write allocated %d bytes with a %d-byte server budget",
+				size, n, fs.server.memoryLimit)
 		})
 	}
 }

@@ -46,6 +46,11 @@ func DoWithRetryContext[T any](
 	isRetryable func(error) bool,
 ) (res T, err error) {
 	defer catch(&err)
+	end, err := pageRequest(ctx)
+	if err != nil {
+		return res, err
+	}
+	defer end()
 
 	numRetries := 0
 	sleep := initialRetryInterval
