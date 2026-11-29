@@ -458,4 +458,120 @@ deallocate prepare prepared_nested_proc_drop;
 drop procedure prepared_outer_ddl;
 drop procedure prepared_inner_ddl;
 
+-- Prepared SHOW metadata invalidation across sessions (issues #33353/#33367):
+-- a warmed handle must refresh after committed cross-session DDL, preserve the
+-- refreshed definitions, and fail with the exact missing-table and
+-- missing-snapshot errors after a cross-session DROP.
+create table show_inval_target (id int primary key, v int, key idx_show_v(v));
+prepare show_inval_create_stmt from 'show create table show_inval_target';
+execute show_inval_create_stmt;
+-- @session:id=1
+use prepare_ddl_schema_change;
+alter table show_inval_target algorithm=copy, add column note varchar(20) default 'x';
+-- @session
+execute show_inval_create_stmt;
+select column_name
+from information_schema.columns
+where table_schema = 'prepare_ddl_schema_change'
+  and table_name = 'show_inval_target'
+order by ordinal_position;
+deallocate prepare show_inval_create_stmt;
+
+-- The whole lifecycle runs on ONE warmed SHOW INDEX handle. The actual
+-- original handle is executed before the other session drops the table, so
+-- its old index rows are asserted while warm; after the committed DROP the
+-- same handle must report the exact missing-table error; and after the
+-- recreate the SAME handle must serve the exact updated index rows.
+prepare show_index_stmt from 'show index from show_inval_target';
+execute show_index_stmt;
+-- @session:id=1
+use prepare_ddl_schema_change;
+drop table show_inval_target;
+-- @session
+execute show_index_stmt;
+show index from show_inval_target;
+create table show_inval_target (id int primary key, v int, key idx_show_new(v));
+execute show_index_stmt;
+show index from show_inval_target;
+deallocate prepare show_index_stmt;
+drop table show_inval_target;
+
+-- #33353: a warmed snapshot-qualified handle keeps the transaction's own
+-- visibility policy inside a repeatable-read transaction, and after the commit
+-- the same handle, the direct control, and a fresh PREPARE all report the
+-- dropped snapshot.
+create table show_snapshot_target (a int);
+create snapshot show_inv_snapshot for database prepare_ddl_schema_change;
+prepare show_snapshot_stmt from
+    'show create table show_snapshot_target {snapshot = ''show_inv_snapshot''}';
+execute show_snapshot_stmt;
+set session transaction isolation level repeatable read;
+begin;
+select * from show_snapshot_target;
+-- @session:id=1
+use prepare_ddl_schema_change;
+drop snapshot show_inv_snapshot;
+-- @session
+execute show_snapshot_stmt;
+show create table show_snapshot_target {snapshot = 'show_inv_snapshot'};
+commit;
+execute show_snapshot_stmt;
+execute show_snapshot_stmt;
+show create table show_snapshot_target {snapshot = 'show_inv_snapshot'};
+prepare show_snapshot_fresh from
+    'show create table show_snapshot_target {snapshot = ''show_inv_snapshot''}';
+deallocate prepare show_snapshot_stmt;
+set session transaction isolation level read committed;
+drop table show_snapshot_target;
+
+-- Review 6098082745: SHOW CREATE TABLE renders each foreign-key parent's
+-- current identity, so a warmed handle must refresh after the parent is
+-- renamed in another session, exactly like the direct statement. Both
+-- constraints reference the same parent, so the refreshed handle proves the
+-- deduplicated parent identity reached the captured dependencies. The
+-- earlier foreign-key-add case in this file keeps its own fk_parent and
+-- fk_child alive until the database drop, so this section uses distinct
+-- names.
+create table fk_show_parent (id int primary key, v int, key idx_fk_p(v));
+create table fk_show_child (id int primary key, pid int, mid int, constraint fk_show_a foreign key (pid) references fk_show_parent(id), constraint fk_show_b foreign key (mid) references fk_show_parent(id));
+prepare fk_show_stmt from 'show create table fk_show_child';
+execute fk_show_stmt;
+-- @session:id=1
+use prepare_ddl_schema_change;
+alter table fk_show_parent rename to fk_show_parent_renamed;
+-- @session
+execute fk_show_stmt;
+show create table fk_show_child;
+prepare fk_show_fresh from 'show create table fk_show_child';
+execute fk_show_fresh;
+deallocate prepare fk_show_stmt;
+deallocate prepare fk_show_fresh;
+drop table fk_show_child;
+drop table fk_show_parent_renamed;
+
+-- Review 6099442104: SHOW CREATE TABLE omits the table-level collation only
+-- while the target database's default still supplies utf8mb4_general_ci, so
+-- a warmed handle must refresh after another session commits ALTER DATABASE
+-- to a different default, exactly like the direct statement, flip back when
+-- the supplying default is restored, keep an explicit column override, and
+-- keep rendering through a default rewrite that does not change the
+-- collation.
+create database dd_show_defdb default character set utf8mb4 default collate utf8mb4_general_ci;
+create table dd_show_defdb.dd_show_child (a varchar(10), b varchar(10) collate utf8mb4_bin);
+prepare dd_show_stmt from 'show create table dd_show_defdb.dd_show_child';
+execute dd_show_stmt;
+-- @session:id=1
+use prepare_ddl_schema_change;
+alter database dd_show_defdb default collate utf8mb4_bin;
+-- @session
+execute dd_show_stmt;
+show create table dd_show_defdb.dd_show_child;
+alter database dd_show_defdb default collate utf8mb4_general_ci;
+execute dd_show_stmt;
+alter database dd_show_defdb default collate utf8mb4_general_ci;
+execute dd_show_stmt;
+deallocate prepare dd_show_stmt;
+drop table dd_show_defdb.dd_show_child;
+drop database dd_show_defdb;
+
 drop database prepare_ddl_schema_change;

@@ -269,12 +269,15 @@ func BenchmarkDecimalMulSubExpression(b *testing.B) {
 				if strings.HasPrefix(mode, "generic") {
 					executor = root
 				}
-				_, err = executor.Eval(p, []*batch.Batch{input}, boolSelection(mask))
+				sel := boolSelection(mask)
+				b.Cleanup(sel.Free)
+				batches := []*batch.Batch{input}
+				_, err = executor.Eval(p, batches, sel)
 				require.NoError(b, err)
 				b.ReportAllocs()
 				b.ResetTimer()
 				for b.Loop() {
-					_, err = executor.Eval(p, []*batch.Batch{input}, boolSelection(mask))
+					_, err = executor.Eval(p, batches, sel)
 					if err != nil {
 						b.Fatal(err)
 					}
