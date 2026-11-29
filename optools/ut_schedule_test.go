@@ -1004,6 +1004,11 @@ esac
 		{name: "default", compileDwarf: "0", goEnvStatus: "0", wantCompact: true},
 		{name: "classic", compileDwarf: "1", goEnvStatus: "97"},
 		{name: "caller-compiler-flags", compileDwarf: "0", goFlags: "-gcflags=all=-N", goEnvStatus: "0"},
+		{name: "unrelated-flags", compileDwarf: "0", goFlags: "-modcacherw -p=4", goEnvStatus: "0", wantCompact: true},
+		{name: "quoted-unrelated-flags", compileDwarf: "0", goFlags: `'-ldflags=-X "main.value= -gcflags=all=-N"'`, goEnvStatus: "0", wantCompact: true},
+		{name: "quoted-package-override", compileDwarf: "0", goFlags: "-modcacherw\t\"--gcflags=example/pkg=-N -l\"", goEnvStatus: "0"},
+		{name: "empty-compiler-override", compileDwarf: "0", goFlags: "-modcacherw --gcflags=", goEnvStatus: "0"},
+		{name: "override-after-non-utf8-flag", compileDwarf: "0", goFlags: "-ldflags=-X=main.value=\xff -gcflags=-N", goEnvStatus: "0"},
 		{name: "invalid-profile", compileDwarf: "unexpected", goEnvStatus: "0", wantError: true},
 		{name: "go-env-failure", compileDwarf: "0", goEnvStatus: "97", wantError: true},
 	} {

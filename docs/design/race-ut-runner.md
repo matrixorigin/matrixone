@@ -176,9 +176,11 @@ unexpected locking/filesystem errors fail closed.
 
 The race runner omits compiler DWARF by default. Ordinary Go test links already
 discard it, and temporary prebuilt race binaries use `-ldflags=-w` explicitly.
-Go runtime stack and race-report metadata remain available. Effective caller
-`GOFLAGS` retain their compiler settings. Set `UT_RACE_COMPILE_DWARF=1` to use the
-original compiler profile, for example when testing an older cache producer.
+Go runtime stack and race-report metadata remain available. Other caller
+`GOFLAGS`, such as `-modcacherw`, leave the compact profile enabled. An explicit
+`-gcflags` in the effective `GOFLAGS` selects the caller's compiler settings.
+Set `UT_RACE_COMPILE_DWARF=1` to use the original compiler profile, for example
+when testing an older cache producer.
 Use a separate debug build for DWARF variable inspection.
 
 The nightly builder warms race dependencies with the same compiler flag and

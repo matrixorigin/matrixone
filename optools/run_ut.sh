@@ -517,15 +517,28 @@ function run_ut_command(){
     finish_ut_command
 }
 
+function goflags_has_gcflags(){
+    local remaining=$1 LC_ALL=C
+    # Go's quoted.Split scans bytes, recognizes quotes only at the start of
+    # a field, and does not interpret escapes. Inspect complete arguments.
+    local field_pattern=$'^[ \t\r\n]*(\'([^\']*)\'|"([^"]*)"|([^\'" \t\r\n][^ \t\r\n]*))'
+    while [[ "${remaining}" =~ ${field_pattern} ]]; do
+        case "${BASH_REMATCH[2]:-}${BASH_REMATCH[3]:-}${BASH_REMATCH[4]:-}" in
+            -gcflags|-gcflags=*|--gcflags|--gcflags=*) return 0 ;;
+        esac
+        remaining=${remaining:${#BASH_REMATCH[0]}}
+    done
+    return 1
+}
+
 function configure_race_test_flags(){
     local go_flags
     GO_RACE_TEST_FLAGS=("${GO_TEST_VET_FLAGS}" -race)
     case "${UT_RACE_COMPILE_DWARF}" in
         0)
             go_flags=$(go env GOFLAGS) || return 1
-            # Respect flags from both the process environment and go env -w.
-            # An explicit -gcflags would override the caller's settings.
-            if [[ -z "${go_flags}" ]]; then
+            # An explicit compiler option also preserves per-package overrides.
+            if ! goflags_has_gcflags "${go_flags}"; then
                 GO_RACE_TEST_FLAGS+=(-gcflags=all=-dwarf=false)
             fi
             ;;
