@@ -56,6 +56,8 @@ type publication struct {
 	removal bool
 	// job names a removal queued without waiting.
 	job queuedJob
+	// seq orders it among the publications submitted and the removals queued.
+	seq uint64
 	// publish makes it durable, renames it into place and indexes it, and reports whether
 	// it did.
 	publish func(ctx context.Context) (bool, error)
@@ -111,11 +113,14 @@ type publisher struct {
 		taken    map[string][]*publication
 		finished chan struct{}
 		// queued holds the removals queued without waiting, taken before jobs once no
-		// publication of their object is in jobs; waiting holds them by job, one of each.
+		// publication of their object submitted before them is in jobs; waiting holds them
+		// by job, one of each.
 		queued  []*publication
 		waiting map[queuedJob]*publication
-		// inJobs counts, by object, the publications being submitted to jobs or in it.
-		inJobs map[string]int
+		// inJobs holds, by object, the seq of each publication being submitted to jobs or
+		// in it, in ascending order.
+		inJobs map[string][]uint64
+		seq    uint64
 	}
 }
 
@@ -163,7 +168,7 @@ func (p *publisher) init(d *DiskCache) {
 	close(p.mu.idle)
 	p.mu.taken = make(map[string][]*publication)
 	p.mu.waiting = make(map[queuedJob]*publication)
-	p.mu.inJobs = make(map[string]int)
+	p.mu.inJobs = make(map[string][]uint64)
 	p.mu.finished = make(chan struct{})
 	p.taking = make(chan struct{}, 1)
 	p.taking <- struct{}{}
@@ -297,7 +302,9 @@ func (p *publisher) settle() {
 func (p *publisher) submit(ctx context.Context, pub *publication) bool {
 	p.startOnce.Do(p.start)
 	p.mu.Lock()
-	p.mu.inJobs[pub.object]++
+	p.mu.seq++
+	pub.seq = p.mu.seq
+	p.mu.inJobs[pub.object] = append(p.mu.inJobs[pub.object], pub.seq)
 	p.mu.Unlock()
 	select {
 	case p.jobs <- pub:
@@ -348,8 +355,14 @@ func (p *publisher) submit(ctx context.Context, pub *publication) bool {
 // when a queued removal may be taken.
 func (p *publisher) leftJobs(pub *publication) {
 	p.mu.Lock()
-	if p.mu.inJobs[pub.object]--; p.mu.inJobs[pub.object] <= 0 {
+	seqs := p.mu.inJobs[pub.object]
+	if i := slices.Index(seqs, pub.seq); i >= 0 {
+		seqs = slices.Delete(seqs, i, i+1)
+	}
+	if len(seqs) == 0 {
 		delete(p.mu.inJobs, pub.object)
+	} else {
+		p.mu.inJobs[pub.object] = seqs
 	}
 	queued := len(p.mu.queued) > 0
 	p.mu.Unlock()
@@ -434,12 +447,15 @@ func (p *publisher) take(pub *publication) {
 	p.mu.Unlock()
 }
 
-// takeQueued takes the first removal queued whose object has no publication in jobs,
-// entered in the order of its object, or returns nil.
+// takeQueued takes the first removal queued with no publication of its object submitted
+// before it in jobs, entered in the order of its object, or returns nil.
 func (p *publisher) takeQueued() *publication {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	i := slices.IndexFunc(p.mu.queued, func(q *publication) bool { return p.mu.inJobs[q.object] == 0 })
+	i := slices.IndexFunc(p.mu.queued, func(q *publication) bool {
+		seqs := p.mu.inJobs[q.object]
+		return len(seqs) == 0 || seqs[0] > q.seq
+	})
 	if i < 0 {
 		return nil
 	}
@@ -460,8 +476,9 @@ func (p *publisher) queue(object string, job queuedJob, remove func() error) {
 		p.mu.Unlock()
 		return
 	}
+	p.mu.seq++
 	if pub, ok := p.mu.waiting[job]; ok {
-		pub.object, pub.publish = object, publish
+		pub.object, pub.publish, pub.seq = object, publish, p.mu.seq
 		p.mu.Unlock()
 		return
 	}
@@ -476,6 +493,7 @@ func (p *publisher) queue(object string, job queuedJob, remove func() error) {
 		job:      job,
 		publish:  publish,
 		release:  func() error { return nil },
+		seq:      p.mu.seq,
 	}
 	p.mu.queued = append(p.mu.queued, pub)
 	p.mu.waiting[job] = pub
