@@ -1161,7 +1161,7 @@ func (d *DiskCache) publishFile(ctx context.Context, pub *publisher, diskPath st
 
 // errPublicationDeleted is the publication of a file whose object was deleted since its
 // bytes were read.
-var errPublicationDeleted = errors.New("the object of the publication was deleted")
+var errPublicationDeleted = moerr.NewInternalErrorNoCtx("the object of the publication was deleted")
 
 // markedTarget publishes into its fillTarget unless the object of mark was deleted since
 // mark; a delete is counted under the same lock.
