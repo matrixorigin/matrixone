@@ -39,6 +39,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func testFileService(
@@ -478,13 +479,13 @@ func testFileServiceWithContext(
 					},
 					Policy: policy,
 				})
-				assert.Nil(t, err)
+				require.NoError(t, err)
 			}
 		}
 
 		entries, err := SortedList(fs.List(ctx, ""))
-		assert.Nil(t, err)
-		assert.Equal(t, len(entries), 11)
+		require.NoError(t, err)
+		require.Len(t, entries, 11)
 		sort.Slice(entries, func(i, j int) bool {
 			a := entries[i]
 			b := entries[j]
@@ -511,20 +512,20 @@ func testFileServiceWithContext(
 		}
 
 		entries, err = SortedList(fs.List(ctx, "abc"))
-		assert.Nil(t, err)
+		require.NoError(t, err)
 		assert.Equal(t, len(entries), 0)
 
 		entries, err = SortedList(fs.List(ctx, "foo"))
-		assert.Nil(t, err)
-		assert.Equal(t, len(entries), 8)
+		require.NoError(t, err)
+		require.Len(t, entries, 8)
 		assert.Equal(t, entries[0].IsDir, false)
 		assert.Equal(t, entries[0].Name, "0")
 		assert.Equal(t, entries[7].IsDir, false)
 		assert.Equal(t, entries[7].Name, "7")
 
 		entries, err = SortedList(fs.List(ctx, "qux/quux"))
-		assert.Nil(t, err)
-		assert.Equal(t, len(entries), 8)
+		require.NoError(t, err)
+		require.Len(t, entries, 8)
 		assert.Equal(t, entries[0].IsDir, false)
 		assert.Equal(t, entries[0].Name, "0")
 		assert.Equal(t, entries[7].IsDir, false)
@@ -532,8 +533,8 @@ func testFileServiceWithContext(
 
 		// with / suffix
 		entries, err = SortedList(fs.List(ctx, "qux/quux/"))
-		assert.Nil(t, err)
-		assert.Equal(t, len(entries), 8)
+		require.NoError(t, err)
+		require.Len(t, entries, 8)
 		assert.Equal(t, entries[0].IsDir, false)
 		assert.Equal(t, entries[0].Name, "0")
 		assert.Equal(t, entries[7].IsDir, false)
@@ -541,8 +542,8 @@ func testFileServiceWithContext(
 
 		// with / prefix
 		entries, err = SortedList(fs.List(ctx, "/qux/quux/"))
-		assert.Nil(t, err)
-		assert.Equal(t, len(entries), 8)
+		require.NoError(t, err)
+		require.Len(t, entries, 8)
 		assert.Equal(t, entries[0].IsDir, false)
 		assert.Equal(t, entries[0].Name, "0")
 		assert.Equal(t, entries[7].IsDir, false)
@@ -550,8 +551,8 @@ func testFileServiceWithContext(
 
 		// with fs name
 		entries, err = SortedList(fs.List(ctx, JoinPath(fs.Name(), "qux/quux/")))
-		assert.Nil(t, err)
-		assert.Equal(t, len(entries), 8)
+		require.NoError(t, err)
+		require.Len(t, entries, 8)
 		assert.Equal(t, entries[0].IsDir, false)
 		assert.Equal(t, entries[0].Name, "0")
 		assert.Equal(t, entries[7].IsDir, false)
@@ -559,8 +560,8 @@ func testFileServiceWithContext(
 
 		// with fs name and / prefix and suffix
 		entries, err = SortedList(fs.List(ctx, JoinPath(fs.Name(), "/qux/quux/")))
-		assert.Nil(t, err)
-		assert.Equal(t, len(entries), 8)
+		require.NoError(t, err)
+		require.Len(t, entries, 8)
 		assert.Equal(t, entries[0].IsDir, false)
 		assert.Equal(t, entries[0].Name, "0")
 		assert.Equal(t, entries[7].IsDir, false)
@@ -582,7 +583,7 @@ func testFileServiceWithContext(
 			assert.Nil(t, err)
 		}
 		entries, err = SortedList(fs.List(ctx, "qux/quux"))
-		assert.Nil(t, err)
+		require.NoError(t, err)
 		assert.Equal(t, 0, len(entries))
 
 	})
@@ -947,10 +948,10 @@ func testFileServiceWithContext(
 			},
 			Policy: policy,
 		})
-		assert.Nil(t, err)
+		require.NoError(t, err)
 		entries, err := SortedList(fs.List(ctx, JoinPath(fs.Name(), "/path")))
-		assert.Nil(t, err)
-		assert.Equal(t, 1, len(entries))
+		require.NoError(t, err)
+		require.Len(t, entries, 1)
 		assert.Equal(t, "to", entries[0].Name)
 	})
 
