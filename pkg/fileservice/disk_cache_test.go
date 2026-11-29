@@ -403,6 +403,7 @@ func TestDiskCacheCanonicalizesFullFileKeys(t *testing.T) {
 			require.Equal(t, []byte("foo"), vector.Entries[0].Data)
 
 			require.NoError(t, cache.DeletePaths(ctx, []string{"foo"}))
+			cache.Flush(ctx)
 			require.False(t, cache.cache.Contains(cache.wholePath("foo", 3)))
 		})
 	}
@@ -1228,8 +1229,9 @@ func TestExactColumnsReadNeverDownloadsTheObject(t *testing.T) {
 	}
 }
 
-// An entry read before a delete is never found by a read after the delete returns: a
-// delete during its publication waits for the publication to end and removes the entry.
+// An entry read before a delete and published while the delete runs is removed after
+// it: the delete does not wait for the publication, and its removal, ordered after the
+// publication, leaves nothing cached.
 func TestDeleteWaitsForPublicationOfEarlierRead(t *testing.T) {
 	for _, async := range []bool{false, true} {
 		for _, claimed := range []bool{false, true} {
@@ -1242,7 +1244,7 @@ func TestDeleteWaitsForPublicationOfEarlierRead(t *testing.T) {
 			deleted := make(chan struct{})
 			var deleteErr error
 			deleteObject := func() { defer close(deleted); deleteErr = d.DeletePaths(ctx, []string{"object"}) }
-			var published, seenAfterDelete atomic.Bool
+			var published atomic.Bool
 			if claimed {
 				d.hooks.afterPublicationClaim = func() {
 					go deleteObject()
@@ -1251,16 +1253,7 @@ func TestDeleteWaitsForPublicationOfEarlierRead(t *testing.T) {
 					case <-time.After(100 * time.Millisecond):
 					}
 				}
-				d.hooks.afterFilePublication = func() {
-					published.Store(true)
-					select {
-					case <-deleted:
-						if _, cached := d.ranges.covering(key, 100, 10); cached {
-							seenAfterDelete.Store(true)
-						}
-					default:
-					}
-				}
+				d.hooks.afterFilePublication = func() { published.Store(true) }
 			} else {
 				d.hooks.beforeFilePublication = func() {
 					counted := d.deletes.now()
@@ -1278,7 +1271,7 @@ func TestDeleteWaitsForPublicationOfEarlierRead(t *testing.T) {
 			if claimed {
 				require.True(t, published.Load(), "async %v", async)
 			}
-			require.False(t, seenAfterDelete.Load(), "a read after the delete found the entry, async %v", async)
+			d.Flush(ctx)
 			_, cached := d.ranges.covering(key, 100, 10)
 			require.False(t, cached, "async %v claimed %v", async, claimed)
 		}
@@ -1318,10 +1311,13 @@ func TestDiskCacheKeptFileClosedOnDeleteAndClose(t *testing.T) {
 	require.NotNil(t, bar)
 
 	require.NoError(t, cache.DeletePaths(ctx, []string{"foo"}))
+	_, ok := readTestEntry(t, ctx, cache, "foo", 3)
+	require.False(t, ok, "a deleted entry is not read once the delete returns")
+	cache.Flush(ctx)
 	require.Nil(t, keptOf("foo"))
 	_, err = foo.file.Stat()
 	require.ErrorIs(t, err, os.ErrClosed)
-	_, ok := readTestEntry(t, ctx, cache, "foo", 3)
+	_, ok = readTestEntry(t, ctx, cache, "foo", 3)
 	require.False(t, ok, "a deleted entry is not read through its kept file")
 
 	data := []byte("0123456789abcdef")

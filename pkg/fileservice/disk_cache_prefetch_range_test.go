@@ -2637,6 +2637,7 @@ func TestWholeObjectDeleteAndEvictionAsOneRange(t *testing.T) {
 		cache := newLifecycleTestDiskCache(t)
 		whole := fill(t, cache)
 		require.NoError(t, cache.DeletePaths(ctx, []string{"obj"}))
+		cache.Flush(ctx)
 		require.Empty(t, cache.objectFiles("obj"))
 		require.Empty(t, cache.ranges.of(cache.objectKey("obj")))
 		require.False(t, cache.cache.Contains(whole))

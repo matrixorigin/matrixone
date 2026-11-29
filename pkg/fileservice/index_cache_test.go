@@ -1620,6 +1620,7 @@ func TestIndexObjectReadKeepsFileOpen(t *testing.T) {
 	require.Same(t, first, kept(), "the next read reads the kept file")
 
 	require.NoError(t, fs.Delete(context.Background(), "object"))
+	flushPublishers(fs)
 	require.Nil(t, kept())
 	_, err = first.file.Stat()
 	require.ErrorIs(t, err, os.ErrClosed)

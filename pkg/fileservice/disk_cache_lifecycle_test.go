@@ -15,6 +15,7 @@
 package fileservice
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -31,9 +32,11 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/stretchr/testify/require"
 )
 
@@ -1246,10 +1249,9 @@ func (s *heldReadStorage) Read(ctx context.Context, key string, min, max *int64)
 	return s.ObjectStorage.Read(ctx, key, min, max)
 }
 
-// A delete whose context ends while it waits for a fill of the object to end, or for
-// room in the publisher's queue, returns the error and still removes the cached ranges
-// of the object: once the object is rewritten, a read of a cached range returns the new
-// version. The control's delete returns.
+// A delete returns without waiting for a fill of the object held in storage or for room
+// in a full publisher queue, and the cached ranges of the object are removed after it:
+// once the object is rewritten, a read of a cached range returns the new version.
 func TestCanceledDeleteRemovesCachedRanges(t *testing.T) {
 	for _, c := range []string{"fill", "queue", "control"} {
 		t.Run(c, func(t *testing.T) {
@@ -1286,21 +1288,16 @@ func TestCanceledDeleteRemovesCachedRanges(t *testing.T) {
 				}
 				waitQueued(t, d, 1)
 			}
-			key := d.objectKey("object")
-			mark := d.deletes.now()
-			delCtx, cancel := context.WithCancel(ctx)
-			defer cancel()
 			deleted := make(chan error, 1)
-			go func() { deleted <- fs.Delete(delCtx, "object") }()
-			require.Eventually(t, func() bool { return d.deletes.since(key, mark) }, diskCacheLifecycleTestTimeout, time.Millisecond)
-			if c == "control" {
-				require.NoError(t, <-deleted)
-			} else {
-				require.Never(t, func() bool { return len(deleted) > 0 }, 20*time.Millisecond, time.Millisecond)
-				cancel()
-				require.ErrorIs(t, <-deleted, context.Canceled)
-				release()
+			go func() { deleted <- fs.Delete(ctx, "object") }()
+			select {
+			case err := <-deleted:
+				require.NoError(t, err)
+			case <-time.After(diskCacheLifecycleTestTimeout):
+				t.Fatal("the delete waited")
 			}
+			require.Empty(t, d.ranges.of(d.objectKey("object")), "no read finds a range of the deleted object")
+			release()
 			v2 := slices.Clone(v1)
 			for i := range v2 {
 				v2[i]++
@@ -1344,13 +1341,11 @@ func TestUnremovableRangeIsNotRead(t *testing.T) {
 				d.Flush(ctx)
 				require.True(t, d.cache.Contains(path), "the range stays in the cache")
 			}
-			if err := fs.Delete(ctx, "object"); c == "control" {
-				require.NoError(t, err)
-			} else {
-				require.Error(t, err)
+			require.NoError(t, fs.Delete(ctx, "object"))
+			d.Flush(ctx)
+			if c != "control" {
 				require.True(t, d.cache.Contains(path), "the range stays in the cache")
 				if c == "permission" {
-					require.ErrorIs(t, err, os.ErrPermission)
 					require.NoError(t, os.Chmod(filepath.Dir(path), 0o755))
 				}
 				// The file not removed holds the bytes of the old version.
@@ -1374,8 +1369,8 @@ func TestUnremovableRangeIsNotRead(t *testing.T) {
 	}
 }
 
-// A delete waits for room in a full publisher queue, and ends once the publisher drains
-// it, as do the submitters waiting for room.
+// A delete returns at once while the publisher's queue is full; the removal of its ranges
+// runs after the publication of b queued before it, once the publisher drains.
 func TestDeleteWithFullPublisherQueue(t *testing.T) {
 	ctx := context.Background()
 	fs, _, _ := newIndexObjectFS(t, true)
@@ -1394,16 +1389,114 @@ func TestDeleteWithFullPublisherQueue(t *testing.T) {
 	go func() { written <- write("c") }()
 	deleted := make(chan error, 1)
 	go func() { deleted <- fs.Delete(ctx, "b") }()
-	require.Never(t, func() bool { return len(deleted) > 0 }, 50*time.Millisecond, time.Millisecond,
-		"the delete waits for the publication of b queued before it")
-	release()
 	select {
 	case err := <-deleted:
 		require.NoError(t, err)
 	case <-time.After(diskCacheLifecycleTestTimeout):
-		t.Fatal("the delete did not return")
+		t.Fatal("the delete waited for the publisher")
 	}
+	release()
 	require.NoError(t, <-written)
 	d.Flush(ctx)
 	require.Empty(t, d.ranges.of(d.objectKey("b")))
+}
+
+// A delete returns while the publisher holds a publication and its removals wait in the
+// queue: a read after it finds no cached byte of the object. Once the publisher is
+// released, the removal runs and a write of the path is read back with its new bytes;
+// Close runs a removal still queued when it closes.
+func TestDeleteQueuesRemovalsAndWriteClears(t *testing.T) {
+	for _, c := range []string{"released", "close"} {
+		t.Run(c, func(t *testing.T) {
+			ctx := context.Background()
+			fs, _, v1 := newPrefetchRangeFS(t, 0, 64<<10)
+			d := fs.diskCache
+			// One worker, so the publication held holds the publisher.
+			d.pub.workers = 1
+			path := cacheRange(t, fs, 100, 10)
+			held, release := holdPublisher(t, d)
+			require.NoError(t, fs.Write(ctx, IOVector{FilePath: "other", Policy: SkipMemoryCache,
+				Entries: []IOEntry{{Size: 4096, Data: make([]byte, 4096)}}}))
+			<-held
+			deleted := make(chan error, 1)
+			go func() { deleted <- fs.Delete(ctx, "object") }()
+			select {
+			case err := <-deleted:
+				require.NoError(t, err)
+			case <-time.After(diskCacheLifecycleTestTimeout):
+				t.Fatal("the delete waited for the publisher")
+			}
+			require.FileExists(t, path, "the removal waits in the queue")
+			vec := &IOVector{FilePath: "object", Policy: SkipMemoryCache | SkipFullFilePreloads,
+				Entries: []IOEntry{{Offset: 100, Size: 10}}}
+			err := fs.Read(ctx, vec)
+			vec.Release()
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "a read after the delete finds no cached byte: %v", err)
+			if c == "close" {
+				closed := make(chan struct{})
+				go func() {
+					defer close(closed)
+					fs.Close(ctx)
+				}()
+				release()
+				<-closed
+				require.NoFileExists(t, path, "close runs the removal queued")
+				return
+			}
+			release()
+			v2 := slices.Clone(v1)
+			for i := range v2 {
+				v2[i]++
+			}
+			require.NoError(t, fs.Write(ctx, IOVector{FilePath: "object", Entries: []IOEntry{{Size: int64(len(v2)), Data: v2}},
+				Policy: SkipMemoryCache}))
+			flushPublishers(fs)
+			require.NoFileExists(t, path)
+			require.Equal(t, v2[100:110], readRangeOf(t, fs, 0, 100, 10))
+		})
+	}
+}
+
+// A range of an object cached before the cache was opened again is read from the cache
+// while the object is unchanged; once another process deleted the object, a write of the
+// path through this file service clears the range, and its bytes are read back.
+func TestWriteClearsRangeFoundAtStartup(t *testing.T) {
+	for _, rewrite := range []bool{false, true} {
+		t.Run(map[bool]string{false: "unchanged", true: "rewritten"}[rewrite], func(t *testing.T) {
+			ctx := context.Background()
+			bucket, cacheDir := t.TempDir(), t.TempDir()
+			open := func() *S3FS {
+				fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: bucket}, CacheConfig{
+					DiskPath: ptrTo(cacheDir), DiskCapacity: ptrTo[toml.ByteSize](64 << 20),
+					MemoryCapacity: ptrTo[toml.ByteSize](0),
+				}, nil, false, false)
+				require.NoError(t, err)
+				<-fs.diskCache.load.done
+				return fs
+			}
+			v1 := bytes.Repeat([]byte{1}, 64<<10)
+			first := open()
+			require.NoError(t, first.Write(ctx, IOVector{FilePath: "object", Entries: []IOEntry{{Size: int64(len(v1)), Data: v1}},
+				Policy: SkipDiskCache | SkipMemoryCache}))
+			require.Equal(t, v1[100:110], readRangeOf(t, first, 0, 100, 10))
+			first.Close(ctx)
+
+			fs := open()
+			t.Cleanup(func() { fs.Close(ctx) })
+			storage := &countingStorage{ObjectStorage: fs.server.raw}
+			fs.server.raw = storage
+			want := v1
+			if rewrite {
+				require.NoError(t, storage.ObjectStorage.Delete(ctx, fs.pathToKey("object")))
+				want = bytes.Repeat([]byte{2}, len(v1))
+				require.NoError(t, fs.Write(ctx, IOVector{FilePath: "object", Entries: []IOEntry{{Size: int64(len(want)), Data: want}},
+					Policy: SkipDiskCache | SkipMemoryCache}))
+			}
+			reads := storage.reads.Load()
+			require.Equal(t, want[100:110], readRangeOf(t, fs, 0, 100, 10))
+			if !rewrite {
+				require.Equal(t, reads, storage.reads.Load(), "the range found at startup serves the read")
+			}
+		})
+	}
 }

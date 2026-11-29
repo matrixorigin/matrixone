@@ -253,6 +253,8 @@ func TestReplayWriteSkipCacheAndCanceledContext(t *testing.T) {
 	require.ErrorIs(t, fs.Write(canceled, reader), context.Canceled)
 }
 
+// A write of a path the disk cache holds an entry of clears that entry before it
+// uploads, so the cache serves the bytes written, not the old entry.
 func TestReplayWritePreservesExistingCacheBehavior(t *testing.T) {
 	ctx := context.Background()
 	for _, mode := range []string{"ordinary", "replay"} {
@@ -269,9 +271,8 @@ func TestReplayWritePreservesExistingCacheBehavior(t *testing.T) {
 				err = writeReplayableData(ctx, fs, vector)
 			}
 			require.NoError(t, err)
-			// Preserve the existing cache admission behavior; this test does not
-			// assert that an independently stale entry is desirable.
-			require.Equal(t, []byte("old"), readReplayCache(t, fs, "existing"))
+			fs.diskCache.Flush(ctx)
+			require.Equal(t, []byte("new"), readReplayCache(t, fs, "existing"))
 		})
 	}
 }

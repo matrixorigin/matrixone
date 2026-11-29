@@ -162,8 +162,7 @@ func (d *DiskCache) prefetchRead(
 	if (windowEnd-windowStart)/block > prefetchWindowBlocks {
 		return nil, 0, false, nil
 	}
-	// No fill of the read starts after a delete of the object counted since it began, and
-	// no bytes it read across one are returned.
+	// No fill of the read starts after a change of the object counted since it began.
 	deletes := d.deletes.now()
 	diskPath := d.objectKey(filePath)
 	ranges := d.ranges.of(diskPath)
@@ -389,10 +388,6 @@ func (d *DiskCache) prefetchRead(
 			return nil, len(own), false, nil
 		}
 	}
-	// Bytes copied across a delete of the object may be of two objects at the path.
-	if d.deletes.since(diskPath, deletes) {
-		return nil, len(own), false, nil
-	}
 	return out, len(own), true, nil
 }
 
@@ -444,13 +439,7 @@ func (d *DiskCache) fetchRange(
 	if err := ctx.Err(); err != nil {
 		return nil, false, false, err
 	}
-	// Bytes copied across a delete of the object may be of two objects at the path.
-	key, deletes := d.objectKey(filePath), d.deletes.now()
-	defer func() {
-		if ok && d.deletes.since(key, deletes) {
-			content, ok, cached = nil, false, false
-		}
-	}()
+	key := d.objectKey(filePath)
 	f := &d.prefetchObjects
 	f.mu.Lock()
 	pieces := f.coverLocked(key, index, start, end, policy.CacheIOEntry() && !policy.Any(SkipDiskCacheWrites))
@@ -655,7 +644,6 @@ func (d *DiskCache) readCachedBytes(ctx context.Context, filePath string, offset
 	if r, ok := smallestContaining(d.ranges.of(key), offset, int64(len(dst)), nil); ok && d.cache.Contains(r.diskPath) {
 		return d.readCachedRange(ctx, key, r, offset, dst)
 	}
-	deletes := d.deletes.now()
 	if rs, ok := d.ranges.covering(key, offset, int64(len(dst))); ok {
 		for _, r := range rs {
 			lo, hi := max(offset, r.offset), min(end, r.offset+r.size)
@@ -663,7 +651,7 @@ func (d *DiskCache) readCachedBytes(ctx context.Context, filePath string, offset
 				return false
 			}
 		}
-		return !d.deletes.since(key, deletes)
+		return true
 	}
 	return false
 }
@@ -1245,32 +1233,20 @@ func heldLocked(o *cacheFill) (*cacheFill, func()) {
 	return o, sync.OnceFunc(o.release)
 }
 
-// dropPrefetches ends the waiting fills of the object at diskPath, stops the others, and
-// waits for them and their cache writes to end, or ctx.
-func (d *DiskCache) dropPrefetches(ctx context.Context, diskPath string) error {
+// stopFills ends the waiting fills of the object at diskPath and stops the others,
+// without waiting for them.
+func (d *DiskCache) stopFills(diskPath string) {
 	f := &d.prefetchObjects
 	f.mu.Lock()
-	var running []*cacheFill
+	defer f.mu.Unlock()
 	for _, p := range slices.Clone(f.m[diskPath]) {
 		if p.pos >= 0 {
 			d.endLocked(p, nil)
 		} else {
-			running = append(running, p)
+			p.stop()
 		}
 	}
 	d.startFillsLocked()
-	f.mu.Unlock()
-	for _, p := range running {
-		p.stop()
-	}
-	for _, p := range running {
-		select {
-		case <-p.endedCh:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-	return nil
 }
 
 // closePrefetches ends the waiting fills, stops the others at once and waits for them, or

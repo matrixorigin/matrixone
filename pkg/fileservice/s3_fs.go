@@ -62,7 +62,8 @@ type S3FS struct {
 	ioMerger     *IOMerger
 	decodedReads *decodedReadRegistry
 	transports   *httpTransports
-	// versions counts the deletes of the objects reads or deletes are under way for.
+	// versions counts the writes and deletes of the objects reads, writes or deletes are
+	// under way for.
 	versions objectVersions
 
 	parallelMode ParallelMode
@@ -691,6 +692,13 @@ func (s *S3FS) Write(ctx context.Context, vector IOVector) (err error) {
 		return moerr.NewFileAlreadyExistsNoCtx(vector.FilePath)
 	}
 
+	// A path written again: the caches hold nothing of its old object once the write
+	// uploads, and a read overlapping the write returns ErrObjectChanged.
+	v := s.versions.changeStart(path.File)
+	defer s.versions.changeEnd(path.File, v)
+	if err := s.clearForWrite(ctx, vector.FilePath, path.File); err != nil {
+		return err
+	}
 	bytesWritten, err = s.write(ctx, vector)
 	return err
 }
@@ -903,22 +911,14 @@ func (s *S3FS) writeObject(ctx context.Context, key string, r io.Reader, body io
 	return err
 }
 
-// Read reads the entries of vector. A read that a delete of its object was counted
-// during, or that ended while one was under way, is read again, once, from its original
-// entries, without reading or writing any cache; it returns not found when an entry gave
-// bytes to its caller or when the object changes during the second read too. A read that
-// published to the memory cache while a delete of its object started removes the object
-// from the memory cache.
+// Read reads the entries of vector. A read during which a write or delete of its object
+// was counted, or that ended while one was under way, returns ErrObjectChanged and
+// releases what it read; the caches it filled are only those the object did not change
+// for.
 func (s *S3FS) Read(ctx context.Context, vector *IOVector) error {
 	path, err := parseFilePathAtService(vector.FilePath, s.name)
 	if err != nil {
 		return s.readOnce(ctx, vector, nil)
-	}
-	var requestsBuf [8]entryRequest
-	requests := requestsBuf[:0]
-	for i := range vector.Entries {
-		e := &vector.Entries[i]
-		requests = append(requests, entryRequest{offset: e.Offset, size: e.Size, data: e.Data})
 	}
 	version := s.versions.begin(path.File)
 	defer s.versions.end(path.File, version)
@@ -926,31 +926,8 @@ func (s *S3FS) Read(ctx context.Context, vector *IOVector) error {
 	if err := s.readOnce(ctx, vector, &version); err != nil || !version.changed() {
 		return err
 	}
-	if slices.ContainsFunc(vector.Entries, func(e IOEntry) bool { return e.streams() }) {
-		rejectRead(vector, prior)
-		return moerr.NewFileNotFoundNoCtx(vector.FilePath)
-	}
-	vector.ReleaseReadResultOnError()
-	for i, r := range requests {
-		e := &vector.Entries[i]
-		e.Offset, e.Size, e.Data = r.offset, r.size, r.data
-	}
-	policy, caches := vector.Policy, vector.Caches
-	vector.Policy |= SkipCacheReads | SkipCacheWrites
-	vector.Caches = nil
-	defer func() { vector.Policy, vector.Caches = policy, caches }()
-	version.restart()
-	if err := s.readOnce(ctx, vector, &version); err != nil || !version.changed() {
-		return err
-	}
 	rejectRead(vector, prior)
-	return moerr.NewFileNotFoundNoCtx(vector.FilePath)
-}
-
-// entryRequest is the bytes an entry asks for before a read fills it.
-type entryRequest struct {
-	offset, size int64
-	data         []byte
+	return errors.Join(ErrObjectChanged, moerr.NewInternalErrorNoCtxf("object %s changed during the read", vector.FilePath))
 }
 
 // rejectRead closes the streams a read gave its entries, other than prior, and releases
@@ -2299,6 +2276,9 @@ func (r *fullObjectDiskCacheReader) fillVector(
 	return nil
 }
 
+// Delete deletes the objects of filePaths. It stops their prefetch fills before its
+// request, so it never waits for room they hold, makes their cached bytes unreadable,
+// and has the publishers remove their cached files without waiting for them.
 func (s *S3FS) Delete(ctx context.Context, filePaths ...string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -2314,8 +2294,8 @@ func (s *S3FS) Delete(ctx context.Context, filePaths ...string) error {
 		}
 		keys = append(keys, s.pathToKey(path.File))
 		// Counted when the delete starts and again when it ends.
-		v := s.versions.deleteStart(path.File)
-		defer s.versions.deleteEnd(path.File, v)
+		v := s.versions.changeStart(path.File)
+		defer s.versions.changeEnd(path.File, v)
 		if s.diskCache != nil {
 			// The delete is counted before its fills stop.
 			s.diskCache.deletes.deleted(s.diskCache.objectKey(path.File))
@@ -2344,15 +2324,37 @@ func (s *S3FS) Delete(ctx context.Context, filePaths ...string) error {
 			}
 			return s.remoteCache.DeletePaths(ctx, filePaths)
 		}(),
-		s.deleteIndexObjects(ctx, filePaths),
+		s.deleteIndexObjects(filePaths),
 	)
+}
+
+// clearForWrite removes the object at filePath, whose path at the service is file, from
+// the caches before a write of it uploads: the memory cache at once, the disk cache and
+// the index-file cache through their publishers, waiting for them or ctx.
+func (s *S3FS) clearForWrite(ctx context.Context, filePath, file string) error {
+	if s.memCache != nil {
+		if err := s.memCache.DeletePaths(ctx, []string{filePath}); err != nil {
+			return err
+		}
+	}
+	if s.diskCache != nil {
+		if err := s.diskCache.clearForWrite(ctx, file); err != nil && ctx.Err() != nil {
+			return err
+		}
+	}
+	if s.cachesIndexObjects() {
+		if err := s.indexFileCache.clearForWrite(ctx, IndexObjectEntry(file)); err != nil && ctx.Err() != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // objectVersionStripes is the number of locks the versions of objects share by path.
 const objectVersionStripes = 64
 
-// objectVersions holds, by path at the service, the version of each object a read or a
-// delete is under way for.
+// objectVersions holds, by path at the service, the version of each object a read, a
+// write or a delete is under way for.
 type objectVersions struct {
 	stripes [objectVersionStripes]struct {
 		mu sync.Mutex
@@ -2360,18 +2362,19 @@ type objectVersions struct {
 	}
 }
 
-// objectVersion counts the deletes of an object and the deletes of it under way.
+// objectVersion counts the changes (writes and deletes) of an object and the changes of
+// it under way.
 type objectVersion struct {
-	deletes  atomic.Uint64
-	deleting atomic.Int64
-	// holds is the reads and deletes under way, guarded by the lock of its stripe.
+	changes  atomic.Uint64
+	changing atomic.Int64
+	// holds is the reads and changes under way, guarded by the lock of its stripe.
 	holds int
 }
 
-// readVersion is an object's delete count a read noted.
+// readVersion is an object's change count a read noted.
 type readVersion struct {
 	v       *objectVersion
-	deletes uint64
+	changes uint64
 }
 
 func (o *objectVersions) hold(path string) *objectVersion {
@@ -2399,11 +2402,10 @@ func (o *objectVersions) release(path string, v *objectVersion) {
 	}
 }
 
-// begin notes the delete count of the object at path for a read.
+// begin notes the change count of the object at path for a read.
 func (o *objectVersions) begin(path string) readVersion {
-	r := readVersion{v: o.hold(path)}
-	r.restart()
-	return r
+	v := o.hold(path)
+	return readVersion{v: v, changes: v.changes.Load()}
 }
 
 // end ends the read of the object at path that noted r.
@@ -2411,37 +2413,32 @@ func (o *objectVersions) end(path string, r readVersion) {
 	o.release(path, r.v)
 }
 
-// deleteStart counts the start of a delete of the object at path.
-func (o *objectVersions) deleteStart(path string) *objectVersion {
+// changeStart counts the start of a write or delete of the object at path.
+func (o *objectVersions) changeStart(path string) *objectVersion {
 	v := o.hold(path)
-	v.deletes.Add(1)
-	v.deleting.Add(1)
+	v.changes.Add(1)
+	v.changing.Add(1)
 	return v
 }
 
-// deleteEnd counts the end of the delete of the object at path that deleteStart began.
-func (o *objectVersions) deleteEnd(path string, v *objectVersion) {
-	v.deletes.Add(1)
-	v.deleting.Add(-1)
+// changeEnd counts the end of the change of the object at path that changeStart began.
+func (o *objectVersions) changeEnd(path string, v *objectVersion) {
+	v.changes.Add(1)
+	v.changing.Add(-1)
 	o.release(path, v)
 }
 
-// restart notes the object's delete count again.
-func (r *readVersion) restart() {
-	r.deletes = r.v.deletes.Load()
-}
-
-// changed reports whether a delete of the object was counted since r was noted or is
+// changed reports whether a change of the object was counted since r was noted or is
 // under way. A nil r never changes.
 func (r *readVersion) changed() bool {
 	if r == nil {
 		return false
 	}
-	return r.v.deletes.Load() != r.deletes || r.v.deleting.Load() > 0
+	return r.v.changes.Load() != r.changes || r.v.changing.Load() > 0
 }
 
 // publish runs publish unless the object changed since r was noted, and then runs undo
-// when the object changed while publish ran. A delete counts its start before it removes
+// when the object changed while publish ran. A change counts its start before it removes
 // the object from the caches, so a publication either precedes that removal or is
 // undone. A nil r runs publish.
 func (r *readVersion) publish(publish, undo func()) {

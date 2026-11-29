@@ -159,13 +159,20 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
 
 ### Deletes, eviction and close
 
+- A path can be written again after it is deleted (an object writer replaces a file it
+  finds, a statement retry writes its results again), possibly with other bytes.
 - A delete stops every fill a prefetch made of the object before its object-storage
   request, so it never waits for room held by fills it stops. It then stops the fills
-  reads made, and has each publisher remove the object's ranges, ordered after every
-  publication of that object submitted before the delete. A delete whose context ends
-  still has its ranges removed.
-- A read never returns bytes of two versions of an object: when a delete of the object
-  is counted while the read runs, the read reads the object again.
+  reads made, makes the object's cached ranges unreadable, and has each publisher remove
+  its files, ordered after every publication of that object submitted before the delete,
+  without waiting for them; a publication of the object under way when the delete starts
+  is removed by that removal. A delete whose context ends still has them removed.
+- A write of a path clears the path from the caches of its file service before it
+  uploads, waiting for the removal of its cached files, so no cache serves the bytes of
+  a version it replaces.
+- A read returns bytes of one version of its object. A read that a write or delete of
+  its path in the same file service overlaps returns "object changed"; it does not read
+  again, and caches nothing it read.
 - Eviction removes ranges. A range whose file cannot be removed is never read again and
   still counts against the capacity; eviction skips it. A later delete of the object, or a
   publication over its path, removes it. An index-file entry whose file cannot be removed
@@ -224,7 +231,11 @@ So nothing waits in a cycle, whatever callers do.
   has the same limit.
 - **Ignored settings** (`disk-download-max-extra-wait`,
   `disk-prefetch-object-split-downloads`) are logged once per file service.
-- **A read racing a delete** may return "not found", as on main.
+- **A read racing a delete** may return "not found", as on main, or "object changed".
+- **Changes from another process are not seen.** A path written again by another CN or
+  process, or while this one was down, may be read from this file service's caches with
+  its old bytes until they evict them; the remote cache's deletes do nothing. Main has
+  the same limit.
 - **A whole-object fill is file-backed.** Memory buffers are for range fills; a whole
   object splits into parts read at once into one file.
 - **The bucket validation runs before the server exists.** It is the one request made at
@@ -243,6 +254,8 @@ So nothing waits in a cycle, whatever callers do.
   through the index-file cache (HNSW, IVF-PQ, CAGRA, fulltext2) are cached whether the
   disk cache is enabled or disabled. IVF-Flat entries objects are cached in it only while
   the disk cache is enabled; with it disabled they are read from the file service.
+- **A read that skips disk-cache writes and does not fit in memory makes no fill.** It
+  reads object storage itself; overlapping reads of that kind do not share a download.
 - **A file-backed stream needs a writable cache directory.** A stream whose buffer does
   not fit in memory reads into a temporary file in its cache's directory, also when the
   read skips the caches.

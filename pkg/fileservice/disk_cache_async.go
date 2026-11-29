@@ -466,21 +466,21 @@ func (p *publisher) takeQueued() *publication {
 	return pub
 }
 
-// queue has a worker run remove as job, a removal of object, without waiting for it. A
-// job queued and not yet taken is replaced by the later one in its place. Nothing is
-// queued once the publisher is closed.
-func (p *publisher) queue(object string, job queuedJob, remove func() error) {
+// queue has a worker run remove as job, a removal of object, without waiting for it, and
+// reports whether it queued it. A job queued and not yet taken is replaced by the later
+// one in its place. Nothing is queued once the publisher is closed.
+func (p *publisher) queue(object string, job queuedJob, remove func() error) bool {
 	publish := func(context.Context) (bool, error) { return true, remove() }
 	p.mu.Lock()
 	if p.mu.closed {
 		p.mu.Unlock()
-		return
+		return false
 	}
 	p.mu.seq++
 	if pub, ok := p.mu.waiting[job]; ok {
 		pub.object, pub.publish, pub.seq = object, publish, p.mu.seq
 		p.mu.Unlock()
-		return
+		return true
 	}
 	if p.mu.pending == 0 {
 		p.mu.idle = make(chan struct{})
@@ -503,6 +503,7 @@ func (p *publisher) queue(object string, job queuedJob, remove func() error) {
 	case p.wake <- struct{}{}:
 	default:
 	}
+	return true
 }
 
 // runTaken waits for the turn of pub, taken, and publishes it, or runs it when it is a
@@ -559,6 +560,19 @@ func (p *publisher) turnLocked(pub *publication) bool {
 		}
 	}
 	return true
+}
+
+// removeLater has a worker run remove, which removes the cached files of object, after
+// every publication of the object submitted before it, without waiting for it. Once the
+// publisher is closed, remove runs after its workers exit.
+func (p *publisher) removeLater(object string, remove func() error) {
+	if p.queue(object, queuedJob{"delete", object}, remove) {
+		return
+	}
+	go func() {
+		<-p.done
+		_ = remove()
+	}()
 }
 
 // remove has the publisher run remove, which removes the cached files of the object

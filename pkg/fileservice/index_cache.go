@@ -668,16 +668,40 @@ func (d *DiskCache) dirCached(diskPath string) bool {
 	return err == nil
 }
 
-// Delete removes entry name, held or not, after every publication of it queued before;
-// files already open stay readable. A PutUnlessDeleted of content read before the delete
-// publishes nothing.
+// Delete makes entry name, held or not, unreadable at once and removes it after every
+// publication of it queued before; files already open stay readable. A PutUnlessDeleted
+// of content read before the delete publishes nothing.
 func (c *IndexFileCache) Delete(ctx context.Context, name string) error {
+	diskPath, remove, err := c.clearEntry(name)
+	if err != nil {
+		return err
+	}
+	return c.disk.pub.remove(ctx, diskPath, remove)
+}
+
+// clearForWrite removes entry name, as Delete does, before a write of its object uploads,
+// when the cache holds it, stale or not.
+func (c *IndexFileCache) clearForWrite(ctx context.Context, name string) error {
 	diskPath, err := c.disk.pathForDir(name)
 	if err != nil {
 		return err
 	}
+	if !c.disk.dirCached(diskPath) && !c.disk.dirStale(diskPath) {
+		return nil
+	}
+	return c.Delete(ctx, name)
+}
+
+// clearEntry counts a change of entry name and makes it stale, so no read opens it. It
+// returns the entry's disk path and its removal, for the publisher.
+func (c *IndexFileCache) clearEntry(name string) (string, func() error, error) {
+	diskPath, err := c.disk.pathForDir(name)
+	if err != nil {
+		return "", nil, err
+	}
 	c.disk.deletes.deleted(diskPath)
-	return c.disk.pub.remove(ctx, diskPath, func() error { return c.disk.removeEntry(diskPath) })
+	c.disk.ranges.stale.Store(diskPath, diskPath)
+	return diskPath, func() error { return c.disk.removeEntry(diskPath) }, nil
 }
 
 // removeEntry removes the entry directory at diskPath and forgets it. An entry it cannot
@@ -1826,9 +1850,9 @@ func (s *S3FS) readIndexDownload(ctx context.Context, vector *IOVector) error {
 	return nil
 }
 
-// deleteIndexObjects deletes the index-file cache's entries of the objects of filePaths,
-// each one whatever the others return, and returns their errors joined.
-func (s *S3FS) deleteIndexObjects(ctx context.Context, filePaths []string) error {
+// deleteIndexObjects makes the index-file cache's entries of the objects of filePaths
+// unreadable and has its publisher remove them without waiting for it.
+func (s *S3FS) deleteIndexObjects(filePaths []string) error {
 	if !s.cachesIndexObjects() {
 		return nil
 	}
@@ -1839,7 +1863,12 @@ func (s *S3FS) deleteIndexObjects(ctx context.Context, filePaths []string) error
 			errs = append(errs, err)
 			continue
 		}
-		errs = append(errs, s.indexFileCache.Delete(ctx, IndexObjectEntry(p.File)))
+		diskPath, remove, err := s.indexFileCache.clearEntry(IndexObjectEntry(p.File))
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		s.indexFileCache.disk.pub.removeLater(diskPath, remove)
 	}
 	return errors.Join(errs...)
 }

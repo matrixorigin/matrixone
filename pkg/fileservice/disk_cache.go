@@ -1423,8 +1423,8 @@ func (d *DiskCache) fillFileTo(
 	return nil
 }
 
-// DeletePaths deletes the entries of every path of paths, whatever the others return,
-// and returns their errors joined.
+// DeletePaths makes the entries of every path of paths unreadable at once and has the
+// publisher remove their files without waiting for it; see clearPath.
 func (d *DiskCache) DeletePaths(
 	ctx context.Context,
 	paths []string,
@@ -1433,29 +1433,48 @@ func (d *DiskCache) DeletePaths(
 	if err != nil {
 		return err
 	}
-	errs := make([]error, 0, len(canonical))
 	for _, path := range canonical {
-		errs = append(errs, d.deletePath(ctx, path))
+		d.pub.removeLater(d.clearPath(path))
 	}
-	return errors.Join(errs...)
+	return nil
 }
 
-func (d *DiskCache) deletePath(ctx context.Context, path string) error {
+// clearPath counts a change of the object at path, stops its fills without waiting for
+// them, forgets its prefetched size and makes its cached ranges stale, so no read opens
+// them. It returns the object's key and the removal of its ranges, for the publisher.
+func (d *DiskCache) clearPath(path string) (string, func() error) {
 	key := d.objectKey(path)
-	// Counted first: an entry read before it and cached after it is retracted. Counted
-	// again once done: bytes read while it runs are of no version after it.
+	// Counted first: an entry read before it is not cached after it.
 	d.deletes.deleted(key)
-	defer d.deletes.deleted(key)
-	// No prefetch object of the object caches its bytes after the delete; one under
-	// way is canceled rather than waited for. The ranges are removed whether or not
-	// ctx ends first.
-	dropped := d.dropPrefetches(ctx, key)
+	d.stopFills(key)
 	d.prefetched.forget(key)
-	removed := d.pub.remove(ctx, key, func() error { return d.removeRanges(key) })
-	if dropped != nil {
-		return dropped
+	for _, r := range d.ranges.of(key) {
+		d.ranges.retire(r.diskPath, key)
 	}
-	return removed
+	return key, func() error { return d.removeRanges(key) }
+}
+
+// clearForWrite clears the object at path, as clearPath does, and waits for the removal
+// of its ranges on the publisher, or ctx, when the cache holds a range of it, stale or
+// not, or a fill of it.
+func (d *DiskCache) clearForWrite(ctx context.Context, path string) error {
+	if !d.holdsObject(d.objectKey(path)) {
+		return nil
+	}
+	key, remove := d.clearPath(path)
+	return d.pub.remove(ctx, key, remove)
+}
+
+// holdsObject reports whether the cache holds a range, stale or not, or a fill of the
+// object with key.
+func (d *DiskCache) holdsObject(key string) bool {
+	if len(d.ranges.of(key)) > 0 || len(d.ranges.staleOf(key)) > 0 {
+		return true
+	}
+	f := &d.prefetchObjects
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.m[key]) > 0
 }
 
 // removeRanges removes the cached ranges of the object with key, stale or not, each one

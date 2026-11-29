@@ -4187,15 +4187,11 @@ func TestSyncWholeFillDoesNotPublishAfterDeleteMark(t *testing.T) {
 			deleted := make(chan error, 1)
 			if tc.delete {
 				mark := d.deletes.now()
-				deleteCtx, cancelDelete := context.WithCancel(ctx)
-				defer cancelDelete()
-				go func() { deleted <- fs.Delete(deleteCtx, "object") }()
-				// The delete is counted and waits behind the held publication; its caller
-				// gives up, and the publisher still runs its removal.
-				require.Eventually(t, func() bool { return d.deletes.since(diskPath, mark) },
-					diskCacheLifecycleTestTimeout, time.Millisecond)
-				cancelDelete()
-				require.ErrorIs(t, <-deleted, context.Canceled)
+				go func() { deleted <- fs.Delete(ctx, "object") }()
+				// The delete is counted and returns without waiting for the held
+				// publication; the publisher runs its removal after it.
+				require.NoError(t, <-deleted)
+				require.True(t, d.deletes.since(diskPath, mark))
 			}
 			allowPublish()
 			require.Eventually(t, func() bool { return !fs.diskCache.fillsUnderWay("object") }, time.Second, time.Millisecond)
@@ -4594,12 +4590,10 @@ func TestBatchDeleteInvalidatesOtherIndexObjects(t *testing.T) {
 				defer func() { require.NoError(t, os.Chmod(firstShard, 0o755)) }()
 			}
 
+			// The delete does not wait for the removal of cached files, so a file it cannot
+			// remove is no error of it.
 			err := fs.Delete(ctx, first, second)
-			if tc.readOnly {
-				require.ErrorIs(t, err, os.ErrPermission)
-			} else {
-				require.NoError(t, err)
-			}
+			require.NoError(t, err)
 			_, err = fs.StatFile(ctx, second)
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "the second object is deleted from storage: %v", err)
 			vec := &IOVector{FilePath: second, Policy: IndexFileObject | ExactColumnsRead,
@@ -4652,12 +4646,10 @@ func TestBatchDeleteRemovesOtherDiskCacheObjects(t *testing.T) {
 				defer func() { require.NoError(t, os.Chmod(firstShard, 0o755)) }()
 			}
 
+			// The delete does not wait for the removal of cached files, so a file it cannot
+			// remove is no error of it.
 			err := fs.Delete(ctx, first, second)
-			if tc.readOnly {
-				require.ErrorIs(t, err, os.ErrPermission)
-			} else {
-				require.NoError(t, err)
-			}
+			require.NoError(t, err)
 			for _, policy := range []Policy{0, SkipFullFilePreloads} {
 				err = read(second, policy, 100)
 				require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "policy %v: %v", policy, err)
@@ -4868,6 +4860,7 @@ func TestDropCachedRangeKeepsRangeUntilUnlinked(t *testing.T) {
 				require.False(t, fs.diskCache.cache.Contains(path))
 			}
 			require.NoError(t, fs.Delete(ctx, "object"))
+			fs.diskCache.Flush(ctx)
 			require.NoFileExists(t, path, "a delete after a failed drop must remove the range file")
 			require.False(t, fs.diskCache.cache.Contains(path))
 		})
@@ -5991,14 +5984,21 @@ func TestSparseReadAcrossDeleteReturnsOneVersion(t *testing.T) {
 			defer vec.Release()
 			err = fs.Read(ctx, vec)
 			require.NoError(t, rewriteErr)
-			if moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
+			if tc.rewrite {
+				require.True(t, objectChangedOrGone(err), "a read the rewrite overlapped returns object changed: %v", err)
 				return
 			}
 			require.NoError(t, err)
 			got := string(vec.Entries[0].Data) + string(vec.Entries[1].Data)
-			require.Contains(t, []string{"aa", "bb"}, got, "both entries must come from one version")
+			require.Equal(t, "aa", got)
 		})
 	}
+}
+
+// objectChangedOrGone reports whether err is what a read that a write or delete of its
+// object overlapped returns.
+func objectChangedOrGone(err error) bool {
+	return errors.Is(err, ErrObjectChanged) || moerr.IsMoErrCode(err, moerr.ErrFileNotFound)
 }
 
 type shortObjectStorage struct{ ObjectStorage }
@@ -6240,7 +6240,10 @@ func TestMemoryCacheCallbackCanDeleteItsObject(t *testing.T) {
 	}
 }
 
-func TestReadRetryAcrossDeleteSkipsRemoteCache(t *testing.T) {
+// A read that took one entry from a peer's remote cache and whose other entry is read
+// after a delete and a rewrite of the object returns object changed rather than bytes of
+// two versions.
+func TestReadAcrossRewriteWithRemoteEntryReturnsObjectChanged(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		policy Policy
@@ -6294,21 +6297,7 @@ func TestReadRetryAcrossDeleteSkipsRemoteCache(t *testing.T) {
 				Entries: []IOEntry{{Size: objectSize, Data: replacement}}}))
 			release()
 			err := <-result
-			if moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
-				return
-			}
-			require.NoError(t, err)
-			get := func(e IOEntry) []byte {
-				if e.CachedData != nil {
-					return e.CachedData.Bytes()
-				}
-				return e.Data
-			}
-			first, second := get(vector.Entries[0]), get(vector.Entries[1])
-			require.Equal(t, replacement[64:68], second)
-			require.Equal(t, replacement[:4], first,
-				"Read combined a remote entry %x with replacement bytes %x (remote replies: %d)",
-				first, second, remote.releaseCount)
+			require.True(t, objectChangedOrGone(err), "a read the rewrite overlapped returns object changed: %v", err)
 		})
 	}
 }

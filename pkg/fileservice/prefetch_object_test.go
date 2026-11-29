@@ -35,7 +35,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/stretchr/testify/assert"
@@ -1073,7 +1072,7 @@ func TestPrefetchObjectsUnderStress(t *testing.T) {
 	}
 	explained := func(err error) bool {
 		return errors.Is(err, errStressInjected) || errors.Is(err, context.Canceled) ||
-			errors.Is(err, context.DeadlineExceeded) || moerr.IsMoErrCode(err, moerr.ErrFileNotFound)
+			errors.Is(err, context.DeadlineExceeded) || objectChangedOrGone(err)
 	}
 
 	storage.faults.Store(true)
@@ -1750,8 +1749,9 @@ func (s *offsetGateStorage) Read(ctx context.Context, key string, min, max *int6
 }
 
 // A read joining two prefetch objects, one of which a delete and rewrite of the object
-// stops, returns the bytes of one version of the object, not the first object's bytes
-// of the old version followed by the new version read in place of the stopped one.
+// stops, returns object changed, not the first object's bytes of the old version
+// followed by the new version read in place of the stopped one; a read after it reads
+// the new version.
 func TestReadJoiningPrefetchObjectsAcrossDeleteReturnsOneVersion(t *testing.T) {
 	const half = 16 << 10
 	ctx := context.Background()
@@ -1824,16 +1824,19 @@ func TestReadJoiningPrefetchObjectsAcrossDeleteReturnsOneVersion(t *testing.T) {
 	close(storage.openGated)
 	<-second
 	r = <-both
-	require.NoError(t, r.err)
-	require.True(t, bytes.Equal(r.data, v1) || bytes.Equal(r.data, v2),
-		"the bytes of one version: first half v1 %v, second half v2 %v",
-		bytes.Equal(r.data[:half], v1[:half]), bytes.Equal(r.data[half:], v2[half:]))
+	require.True(t, objectChangedOrGone(r.err), "a read the delete and rewrite overlapped returns object changed: %v", r.err)
+	storage.held.Store(false)
+	waitObjectsEnd(d, "object")
+	flushPublishers(fs)
+	data, err := read(0, 2*half)
+	require.NoError(t, err)
+	require.Equal(t, v2, data)
 }
 
 // A read whose entry is held together by cached ranges, one opened for an earlier entry
 // of the same read and the other published after a delete and rewrite of the object
-// meanwhile, returns the bytes of one version of the object. The control, with no delete,
-// reads the entry from the cached ranges.
+// meanwhile, returns object changed. The control, with no delete, reads the entry from
+// the cached ranges.
 func TestReadCoveringRangesAcrossDeleteReturnsOneVersion(t *testing.T) {
 	for _, rewrite := range []bool{true, false} {
 		t.Run(map[bool]string{true: "rewrite", false: "control"}[rewrite], func(t *testing.T) {
@@ -1872,27 +1875,19 @@ func TestReadCoveringRangesAcrossDeleteReturnsOneVersion(t *testing.T) {
 			reads := storage.reads.Load()
 			close(resume)
 			err := <-done
-			if rewrite && moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
-				// The first entry streamed bytes of the deleted version, so the read is
-				// not read again.
+			if rewrite {
+				require.True(t, objectChangedOrGone(err), "a read the delete and rewrite overlapped returns object changed: %v", err)
 				return
 			}
 			require.NoError(t, err)
-			got := vec.Entries[1].Data
-			if !rewrite {
-				require.Equal(t, v1[half/2:half/2+half], got)
-				require.Equal(t, reads, storage.reads.Load(), "the entry is read from the cached ranges")
-				return
-			}
-			require.True(t, bytes.Equal(got, v1[half/2:half/2+half]) || bytes.Equal(got, v2[half/2:half/2+half]),
-				"the bytes of one version: first part v1 %v, second part v2 %v",
-				bytes.Equal(got[:half/2], v1[half/2:half]), bytes.Equal(got[half/2:], v2[half:half/2+half]))
+			require.Equal(t, v1[half/2:half/2+half], vec.Entries[1].Data)
+			require.Equal(t, reads, storage.reads.Load(), "the entry is read from the cached ranges")
 		})
 	}
 }
 
 // One entry is a disk-cache hit of the deleted version and the other is read from storage
-// after the object is written again: the read is read again or returns not found.
+// after the object is written again: the read returns object changed.
 func TestReadOfCacheHitAndMissAcrossDeleteReturnsOneVersion(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -1937,19 +1932,13 @@ func TestReadOfCacheHitAndMissAcrossDeleteReturnsOneVersion(t *testing.T) {
 			err := fs.Read(ctx, vec)
 			require.True(t, decoded)
 			require.NoError(t, replaceErr)
-			if tc.rewrite && moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
+			if tc.rewrite {
+				require.True(t, objectChangedOrGone(err), "a read the rewrite overlapped returns object changed: %v", err)
 				return
 			}
 			require.NoError(t, err)
 			require.Greater(t, storage.reads.Load(), before, "the uncached entry must reach storage")
-			got := [2]byte{vec.Entries[0].Data[0], vec.Entries[1].Data[0]}
-			oldPair := [2]byte{old[0], old[32]}
-			if !tc.rewrite {
-				require.Equal(t, oldPair, got)
-				return
-			}
-			newPair := [2]byte{replacement[0], replacement[32]}
-			require.Containsf(t, [][2]byte{oldPair, newPair}, got, "read returned mixed bytes %x", got)
+			require.Equal(t, [2]byte{old[0], old[32]}, [2]byte{vec.Entries[0].Data[0], vec.Entries[1].Data[0]})
 		})
 	}
 }
@@ -2266,6 +2255,9 @@ func TestLargeStreamReadsApartFromJoinedEntries(t *testing.T) {
 	}
 }
 
+// A read to the end that a delete and a rewrite of its object overlap returns object
+// changed; a read to the end after it reads the new object to its end, whatever its
+// length.
 func TestReadToEndAcrossDeleteReadsTheNewEnd(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -2298,13 +2290,12 @@ func TestReadToEndAcrossDeleteReadsTheNewEnd(t *testing.T) {
 			defer v.Release()
 			err := fs.Read(ctx, v)
 			require.NoError(t, replaceErr)
-			require.Len(t, originalRead, 4, "the first attempt read to the old end")
-			if moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
-				return
-			}
-			require.NoError(t, err)
-			require.Equal(t, tc.replacement[1:], string(v.Entries[0].Data), "the retry must read to the new end")
-			require.EqualValues(t, len(tc.replacement)-1, v.Entries[0].Size)
+			require.Len(t, originalRead, 4, "the read read to the old end")
+			require.True(t, objectChangedOrGone(err), "a read the rewrite overlapped returns object changed: %v", err)
+			after := &IOVector{FilePath: "object", Policy: SkipAllCache, Entries: []IOEntry{{Offset: 1, Size: -1}}}
+			defer after.Release()
+			require.NoError(t, fs.Read(ctx, after))
+			require.Equal(t, tc.replacement[1:], string(after.Entries[0].Data), "a read after the rewrite reads to the new end")
 		})
 	}
 }
@@ -2348,7 +2339,7 @@ func TestReadRejectedByDeleteClosesItsStream(t *testing.T) {
 			require.NoError(t, callbackErr)
 			require.NotNil(t, opened)
 			if tc.deleteObject {
-				require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "got %v", err)
+				require.True(t, objectChangedOrGone(err), "got %v", err)
 			} else {
 				require.NoError(t, err)
 				got, err := io.ReadAll(stream)
@@ -2438,9 +2429,9 @@ func TestReadAcrossDeleteDoesNotPublishToMemoryCache(t *testing.T) {
 				},
 			}}}
 			defer inflight.Release()
-			require.NoError(t, fs.Read(ctx, inflight))
+			err = fs.Read(ctx, inflight)
 			require.NoError(t, replaceErr)
-			require.Equal(t, "new", string(inflight.Entries[0].CachedData.Bytes()), "the in-flight read retried on the new version")
+			require.True(t, objectChangedOrGone(err), "the in-flight read returns object changed: %v", err)
 			out := &IOVector{FilePath: "object", Entries: []IOEntry{
 				{Offset: 0, Size: 3, ToCacheData: CacheOriginalData},
 				{Offset: 3, Size: 3, ToCacheData: CacheOriginalData},
