@@ -6681,19 +6681,19 @@ select_lock_opt:
 |   FOR UPDATE
     {
         $$ = &tree.SelectLockInfo{
-            LockType:tree.SelectLockForUpdate,
+            LockType:yylex.(*Lexer).selectLockType(tree.SelectLockForUpdate),
         }
     }
 |   FOR SHARE
     {
         $$ = &tree.SelectLockInfo{
-            LockType:tree.SelectLockForShare,
+            LockType:yylex.(*Lexer).selectLockType(tree.SelectLockForShare),
         }
     }
 |   LOCK IN SHARE MODE
     {
         $$ = &tree.SelectLockInfo{
-            LockType:tree.SelectLockForShare,
+            LockType:yylex.(*Lexer).selectLockType(tree.SelectLockForShare),
         }
     }
 

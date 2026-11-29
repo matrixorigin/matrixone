@@ -430,6 +430,20 @@ func IsUserLevelLockFunctionID(fid int32) bool {
 	}
 }
 
+// HasExecutionSideEffects identifies builtins that can change state outside
+// ordinary read-only SELECT evaluation. Volatility alone does not imply a write.
+func HasExecutionSideEffects(fid int32) bool {
+	switch fid {
+	case SAVE_FILE, NEXTVAL, SETVAL, GET_LOCK, RELEASE_LOCK, RELEASE_ALL_LOCKS,
+		MO_CTL, PURGE_LOG, MO_FEATURE_REGISTRY_UPSERT, MO_FEATURE_LIMIT_UPSERT,
+		ENABLE_FAULT_INJECTION, DISABLE_FAULT_INJECTION, ADD_FAULT_POINT, REMOVE_FAULT_POINT, TRIGGER_FAULT_POINT,
+		ESQL_TVF_CONNECT, ESQL_TVF_DISCONNECT, SQL_TVF_CONNECT, SQL_TVF_DISCONNECT:
+		return true
+	default:
+		return false
+	}
+}
+
 func getFunctionIdByName(ctx context.Context, name string) (int32, error) {
 	if fid, ok := functionIdRegister[name]; ok {
 		return fid, nil

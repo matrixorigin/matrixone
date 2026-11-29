@@ -473,8 +473,11 @@ func (th *TxnHandler) createTxnOpUnsafe(execCtx *ExecCtx) error {
 	// TxnClient.New uses this context for admission and snapshot acquisition.
 	// The workspace and terminal operations still use the long-lived txnCtx.
 	admissionCtx := th.txnCtx
-	if execCtx.txnAdmissionCtx != nil {
-		admissionCtx = execCtx.txnAdmissionCtx
+	limit := execCtx.selectExecutionLimit
+	if limit != nil {
+		var cancel context.CancelFunc
+		admissionCtx, cancel = context.WithDeadlineCause(execCtx.reqCtx, limit.deadline, limit.timeoutErr)
+		defer cancel()
 	}
 	tempCtx, tempCancel := context.WithTimeoutCause(admissionCtx, pu.SV.CreateTxnOpTimeout.Duration, moerr.CauseCreateTxnOpUnsafe)
 	defer tempCancel()
@@ -488,7 +491,11 @@ func (th *TxnHandler) createTxnOpUnsafe(execCtx *ExecCtx) error {
 		return err2
 	})
 	if err != nil || hasRecovered {
-		return moerr.AttachCause(tempCtx, err)
+		err = moerr.AttachCause(tempCtx, err)
+		if limit != nil {
+			return limit.deadlineError(admissionCtx, err)
+		}
+		return err
 	}
 	if th.txnOp == nil {
 		return moerr.NewInternalError(execCtx.reqCtx, "NewTxnOperator: txnClient new a null txn")

@@ -181,7 +181,6 @@ type Lexer struct {
 	stopLexing            bool
 	statementEnd          int
 	hasLockingRead        bool
-	afterLockInShare      bool
 }
 
 // reservedKeywordsAfterAS lists tokens that represent reserved keywords
@@ -223,7 +222,6 @@ func (l *Lexer) setScanner(s *Scanner, lower int64, sqlMode SQLModeFlags) {
 	l.stopLexing = false
 	l.statementEnd = 0
 	l.hasLockingRead = false
-	l.afterLockInShare = false
 }
 
 func (l *Lexer) HasSQLMode(flag SQLModeFlag) bool {
@@ -260,13 +258,6 @@ func (l *Lexer) Lex(lval *yySymType) int {
 		}
 		*l.scanner = snapshot
 	}
-	// In a valid SELECT these token sequences are only accepted as locking
-	// clauses. Use the parser's tokens so comments and literals stay distinct.
-	if (l.lastToken == FOR && (typ == UPDATE || typ == SHARE)) ||
-		(l.afterLockInShare && typ == MODE) {
-		l.hasLockingRead = true
-	}
-	l.afterLockInShare = typ == SHARE && l.lastToken == IN && l.previousToken == LOCK
 
 	switch typ {
 	case INTEGRAL:
@@ -335,6 +326,12 @@ func (l *Lexer) Error(err string) {
 		near = near[:1024]
 	}
 	l.scanner.LastError = PositionedErr{Err: errMsg, Line: l.scanner.Line, Col: l.scanner.Col, Near: near, LenStr: lenStr}
+}
+
+// Called by the locking-clause reductions, including those inside subqueries.
+func (l *Lexer) selectLockType(lockType tree.SelectLockType) tree.SelectLockType {
+	l.hasLockingRead = true
+	return lockType
 }
 
 func (l *Lexer) AppendStmt(stmt tree.Statement) {

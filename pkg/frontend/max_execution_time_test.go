@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -43,35 +44,64 @@ func TestMaxExecutionTimePreservesCancellationAndProcessContext(t *testing.T) {
 	finish, err := startMaxExecutionTimer(ses, execCtx)
 	require.NoError(t, err)
 	require.NotNil(t, finish)
+	require.Same(t, parentCtx, execCtx.reqCtx)
+	require.NotNil(t, execCtx.selectExecutionLimit)
+	require.NoError(t, startMaxExecutionForPlan(execCtx, maxExecutionTimeTestPlan(plan.Node_PROJECT)))
 	require.Same(t, execCtx.reqCtx, proc.GetTopContext())
-	require.Same(t, execCtx.reqCtx, execCtx.txnAdmissionCtx)
 	require.Same(t, execCtx.reqCtx, proc.Ctx)
 	cancelParent()
 	require.ErrorIs(t, finish(context.Canceled), context.Canceled)
 	require.Same(t, parentCtx, execCtx.reqCtx)
-	require.Nil(t, execCtx.txnAdmissionCtx)
+	require.Nil(t, execCtx.selectExecutionLimit)
 	require.Same(t, procCtx, proc.GetTopContext())
 	require.Same(t, procCtx, proc.Ctx)
 }
 
-func TestMaxExecutionTimePreservesTransactionFatalError(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	ses := &Session{feSessionImpl: feSessionImpl{
-		sesSysVars: &SystemVariables{mp: map[string]interface{}{maxExecutionTime: int64(1)}},
-	}}
-	ses.SetFromRealUser(true)
-	execCtx := &ExecCtx{reqCtx: t.Context(), proc: proc, input: &UserInput{}, stmt: &tree.Select{}}
-
-	finish, err := startMaxExecutionTimer(ses, execCtx)
-	require.NoError(t, err)
-	require.NotNil(t, finish)
-	select {
-	case <-execCtx.reqCtx.Done():
-	case <-time.After(time.Second):
-		t.Fatal("statement timer did not expire")
-	}
+func TestMaxExecutionTimePlanClassificationAfterDeadline(t *testing.T) {
 	deadlock := moerr.NewDeadLockDetectedNoCtx()
-	require.Same(t, deadlock, finish(deadlock))
+	for _, c := range []struct {
+		name     string
+		nodeType plan.Node_NodeType
+		result   error
+	}{
+		{"deadline", plan.Node_PROJECT, context.DeadlineExceeded},
+		{"fatal error wins", plan.Node_PROJECT, deadlock},
+		{"successful result stands", plan.Node_PROJECT, nil},
+		{"locking plan ignores execution limit", plan.Node_LOCK_OP, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			ses := &Session{feSessionImpl: feSessionImpl{
+				sesSysVars: &SystemVariables{mp: map[string]interface{}{maxExecutionTime: int64(60_000)}},
+			}}
+			ses.SetFromRealUser(true)
+			execCtx := &ExecCtx{reqCtx: t.Context(), proc: proc, input: &UserInput{}, stmt: &tree.Select{}}
+
+			finish, err := startMaxExecutionTimer(ses, execCtx)
+			require.NoError(t, err)
+			execCtx.selectExecutionLimit.deadline = time.Now().Add(-time.Second)
+			err = startMaxExecutionForPlan(execCtx, maxExecutionTimeTestPlan(c.nodeType))
+			if c.nodeType == plan.Node_LOCK_OP {
+				require.NoError(t, err)
+				require.Same(t, t.Context(), execCtx.reqCtx)
+			} else {
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+			}
+			got := finish(c.result)
+			if c.result == context.DeadlineExceeded {
+				require.True(t, moerr.IsMoErrCode(got, moerr.ErrQueryTimeout))
+			} else {
+				require.Equal(t, c.result, got)
+			}
+			require.Nil(t, execCtx.selectExecutionLimit)
+		})
+	}
+}
+
+func maxExecutionTimeTestPlan(nodeType plan.Node_NodeType) *plan.Plan {
+	return &plan.Plan{Plan: &plan.Plan_Query{
+		Query: &plan.Query{StmtType: plan.Query_SELECT, Steps: []int32{0}, Nodes: []*plan.Node{{NodeType: nodeType}}},
+	}}
 }
 
 func TestMaxExecutionTimeRequiresReadOnlySelect(t *testing.T) {
@@ -105,6 +135,7 @@ func TestMaxExecutionTimeClassifiesParsedNestedLocks(t *testing.T) {
 		{"with r as (select id from t) select * from r", true},
 		{"select 'for update', 'lock in share mode' /* for share */", true},
 		{"select `for update` from t", true},
+		{"select substring('abc' from 1 for share) from t", true},
 	} {
 		t.Run(tc.sql, func(t *testing.T) {
 			stmts, err := mysql.Parse(t.Context(), tc.sql+"; select 1", 0)

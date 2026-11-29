@@ -21600,7 +21600,7 @@ yydefault:
 //line mysql_sql.y:6682
 		{
 			yyLOCAL = &tree.SelectLockInfo{
-				LockType: tree.SelectLockForUpdate,
+				LockType: yylex.(*Lexer).selectLockType(tree.SelectLockForUpdate),
 			}
 		}
 		yyVAL.union = yyLOCAL
@@ -21610,7 +21610,7 @@ yydefault:
 //line mysql_sql.y:6688
 		{
 			yyLOCAL = &tree.SelectLockInfo{
-				LockType: tree.SelectLockForShare,
+				LockType: yylex.(*Lexer).selectLockType(tree.SelectLockForShare),
 			}
 		}
 		yyVAL.union = yyLOCAL
@@ -21620,7 +21620,7 @@ yydefault:
 //line mysql_sql.y:6694
 		{
 			yyLOCAL = &tree.SelectLockInfo{
-				LockType: tree.SelectLockForShare,
+				LockType: yylex.(*Lexer).selectLockType(tree.SelectLockForShare),
 			}
 		}
 		yyVAL.union = yyLOCAL

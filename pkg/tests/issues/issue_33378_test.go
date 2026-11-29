@@ -18,6 +18,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -65,6 +67,21 @@ func TestIssue33378MaxExecutionTime(t *testing.T) {
 
 		_, err = conn.ExecContext(ctx, "set session max_execution_time = 250")
 		require.NoError(t, err)
+		t.Run("substring length named share remains timed", func(t *testing.T) {
+			requireTimeout(t, conn.QueryRowContext(ctx,
+				"select sleep(1) from (select 2 as share) t where length(substring('abc' from 1 for share)) = 2"))
+		})
+		t.Run("file write is outside read-only timeout", func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "result.txt")
+			query := fmt.Sprintf("select sleep(save_file(cast('file://%s' as datalink), 'x'))", file)
+			var result int
+			queryErr := conn.QueryRowContext(ctx, query).Scan(&result)
+			data, err := os.ReadFile(file)
+			require.NoError(t, err)
+			require.Equal(t, "x", string(data))
+			require.NoError(t, queryErr)
+			require.Zero(t, result)
+		})
 		t.Run("ordinary SELECT", func(t *testing.T) {
 			start := time.Now()
 			requireTimeout(t, conn.QueryRowContext(ctx, "select sleep(5)"))
@@ -159,9 +176,13 @@ func testIssue33378LockingReads(t *testing.T, ctx context.Context, db *sql.DB, c
 	require.NoError(t, err)
 
 	const lockingSelect = "select id from issue33378_locking.t where id=1 for update"
+	_, err = db.ExecContext(ctx, "create view issue33378_locking.v as "+lockingSelect)
+	require.NoError(t, err)
+
 	for _, tc := range []struct{ name, query string }{
 		{"derived table", "select id from (" + lockingSelect + ") as locked"},
 		{"CTE", "with locked as (" + lockingSelect + ") select id from locked"},
+		{"view", "select id from issue33378_locking.v"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			holder, err := db.BeginTx(ctx, nil)

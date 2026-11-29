@@ -19,13 +19,30 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
 const maxExecutionTime = "max_execution_time"
 
-// startMaxExecutionTimer scopes the deadline to one top-level client SELECT.
-// The caller stops it before transaction finalization and the final response.
+type selectExecutionLimit struct {
+	deadline   time.Time
+	timeoutErr error
+	finish     func(error) error
+}
+
+type timedSelectContextKey struct{}
+
+func (limit *selectExecutionLimit) deadlineError(ctx context.Context, err error) error {
+	if err != nil && context.Cause(ctx) == limit.timeoutErr && !isErrorRollbackWholeTxn(err) {
+		return limit.timeoutErr
+	}
+	return err
+}
+
+// Capture one deadline for admission and execution. Binding needs a transaction
+// before it can classify a SELECT with respect to expanded locks and effects.
 func startMaxExecutionTimer(ses *Session, execCtx *ExecCtx) (func(error) error, error) {
 	stmt := execCtx.stmt
 	switch stmt.(type) {
@@ -64,28 +81,45 @@ func startMaxExecutionTimer(ses *Session, execCtx *ExecCtx) (func(error) error, 
 		return nil, nil
 	}
 
-	parentCtx := execCtx.reqCtx
-	proc := execCtx.proc
-	previousTopCtx := proc.GetTopContext()
-	timeoutErr := moerr.NewQueryTimeout(parentCtx)
-	timeoutCtx, cancel := context.WithTimeoutCause(parentCtx, time.Duration(milliseconds)*time.Millisecond, timeoutErr)
-	execCtx.reqCtx = timeoutCtx
-	execCtx.txnAdmissionCtx = timeoutCtx
-	proc.ReplaceTopCtx(timeoutCtx)
-	proc.ResetQueryContext()
-
+	limit := &selectExecutionLimit{
+		deadline:   time.Now().Add(time.Duration(milliseconds) * time.Millisecond),
+		timeoutErr: moerr.NewQueryTimeout(execCtx.reqCtx),
+	}
+	execCtx.selectExecutionLimit = limit
 	return func(stmtErr error) error {
-		cancel()
-		execCtx.reqCtx = parentCtx
-		execCtx.txnAdmissionCtx = nil
-		proc.ReplaceTopCtx(previousTopCtx)
-		proc.ResetQueryContext()
-		// Keep the original error if it requires a full transaction rollback.
-		if context.Cause(timeoutCtx) == timeoutErr && !isErrorRollbackWholeTxn(stmtErr) {
-			return timeoutErr
+		execCtx.selectExecutionLimit = nil
+		if limit.finish != nil {
+			return limit.finish(stmtErr)
 		}
 		return stmtErr
 	}, nil
+}
+
+// Apply the remaining budget after binding, before compiling or running the
+// resolved plan. The workspace owner restores the contexts before finalization.
+func startMaxExecutionForPlan(execCtx *ExecCtx, bound *plan.Plan) error {
+	limit := execCtx.selectExecutionLimit
+	if limit == nil || !compile.IsReadOnlySelectPlan(bound) {
+		return nil
+	}
+
+	parentCtx := execCtx.reqCtx
+	proc := execCtx.proc
+	previousTopCtx := proc.GetTopContext()
+	timedCtx, cancel := context.WithDeadlineCause(
+		context.WithValue(parentCtx, timedSelectContextKey{}, true), limit.deadline, limit.timeoutErr)
+	execCtx.reqCtx = timedCtx
+	proc.ReplaceTopCtx(timedCtx)
+	proc.ResetQueryContext()
+	limit.finish = func(stmtErr error) error {
+		err := limit.deadlineError(timedCtx, stmtErr)
+		cancel()
+		execCtx.reqCtx = parentCtx
+		proc.ReplaceTopCtx(previousTopCtx)
+		proc.ResetQueryContext()
+		return err
+	}
+	return timedCtx.Err()
 }
 
 func isReadOnlySelectForTimeout(stmt tree.Statement) bool {

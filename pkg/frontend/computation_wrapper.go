@@ -464,6 +464,9 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 		}
 
 	} else {
+		if err = startMaxExecutionForPlan(execCtx, cwft.plan); err != nil {
+			return nil, err
+		}
 		cwft.compile, err = createCompile(
 			execCtx,
 			cwft.ses,
@@ -846,6 +849,10 @@ func initExecuteStmtParamWithResolverInSession(
 		prepareStmt.protocolVersion = protocolVersion
 		prepareStmt.optimizerHints = currentOptimizerHints
 		prepareStmt.needsRebuild = false
+	}
+
+	if err := startMaxExecutionForPlan(execCtx, preparePlan.Plan); err != nil {
+		return nil, nil, nil, "", false, err
 	}
 
 	// Recreate the cached compile only when a plan dependency changed.
@@ -1292,6 +1299,9 @@ func buildPlanForCompileRetry(
 		ctx, ses, compilerContext, stmt, forcePrepare)
 	if err != nil {
 		return nil, err
+	}
+	if ctx.Value(timedSelectContextKey{}) != nil && !compile.IsReadOnlySelectPlan(retryPlan) {
+		return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
 	}
 	// Forced SET-expression plans were already normalized from the parser's
 	// global one-based ordinals. Generic prepared plans retain the existing

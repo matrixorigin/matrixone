@@ -165,7 +165,7 @@ func TestCompileProjectionUserLevelLockRunsOnCoordinator(t *testing.T) {
 	testCompile.anal = &AnalyzeModule{curNodeIdx: 1, isFirst: true}
 
 	node := &plan.Node{
-		ProjectList: []*plan.Expr{makeUserLevelLockExpr(function.GET_LOCK)},
+		ProjectList: []*plan.Expr{makeBuiltinExpr(function.GET_LOCK)},
 	}
 	ss := []*Scope{
 		{Magic: Remote, Proc: testCompile.proc, NodeInfo: engine.Node{Addr: "cn2:6001", Mcpu: 1}, RootOp: table_scan.NewArgument()},
@@ -188,7 +188,7 @@ func TestCompileRestrictUserLevelLockRunsOnCoordinator(t *testing.T) {
 	testCompile.anal = &AnalyzeModule{curNodeIdx: 1, isFirst: true}
 
 	node := &plan.Node{
-		FilterList: []*plan.Expr{makeUserLevelLockExpr(function.GET_LOCK)},
+		FilterList: []*plan.Expr{makeBuiltinExpr(function.GET_LOCK)},
 	}
 	ss := []*Scope{
 		{Magic: Remote, Proc: testCompile.proc, NodeInfo: engine.Node{Addr: "cn2:6001", Mcpu: 1}, RootOp: table_scan.NewArgument()},
@@ -207,18 +207,40 @@ func TestCompileRestrictUserLevelLockRunsOnCoordinator(t *testing.T) {
 
 func TestUserLevelLockNodeExpressionScannerCoversSortAndWindow(t *testing.T) {
 	require.True(t, nodeHasUserLevelLockFunction(&plan.Node{
-		OrderBy: []*plan.OrderBySpec{{Expr: makeUserLevelLockExpr(function.GET_LOCK)}},
+		OrderBy: []*plan.OrderBySpec{{Expr: makeBuiltinExpr(function.GET_LOCK)}},
 	}))
 	require.True(t, nodeHasUserLevelLockFunction(&plan.Node{
 		WinSpecList: []*plan.Expr{{
 			Expr: &plan.Expr_W{W: &plan.WindowSpec{
-				PartitionBy: []*plan.Expr{makeUserLevelLockExpr(function.GET_LOCK)},
+				PartitionBy: []*plan.Expr{makeBuiltinExpr(function.GET_LOCK)},
 				Frame: &plan.FrameClause{
-					Start: &plan.FrameBound{Val: makeUserLevelLockExpr(function.GET_LOCK)},
+					Start: &plan.FrameBound{Val: makeBuiltinExpr(function.GET_LOCK)},
 				},
 			}},
 		}},
 	}))
+}
+
+func TestReadOnlySelectPlanUsesReachableEffects(t *testing.T) {
+	query := &plan.Query{
+		StmtType: plan.Query_SELECT,
+		Steps:    []int32{0},
+		Nodes: []*plan.Node{
+			{NodeType: plan.Node_PROJECT, Children: []int32{1}, ProjectList: []*plan.Expr{makeBuiltinExpr(function.SLEEP)}},
+			{NodeType: plan.Node_VALUE_SCAN},
+			{NodeType: plan.Node_LOCK_OP},
+		},
+	}
+	p := &plan.Plan{Plan: &plan.Plan_Query{Query: query}}
+	require.True(t, IsReadOnlySelectPlan(p), "an unreachable lock does not execute")
+
+	query.Nodes[0].Children = []int32{2}
+	require.False(t, IsReadOnlySelectPlan(p), "the expanded plan can acquire row locks")
+
+	query.Nodes[0].Children = []int32{1}
+	save := makeBuiltinExpr(function.SAVE_FILE)
+	query.Nodes[1].RowsetData = &plan.RowsetData{Cols: []*plan.ColData{{Data: []*plan.RowsetExpr{{Expr: save}}}}}
+	require.False(t, IsReadOnlySelectPlan(p), "a VALUES row can have side effects")
 }
 
 func TestCompileProjectionUserLevelLockSingleRemoteScopeMergesToCoordinator(t *testing.T) {
@@ -274,7 +296,7 @@ func TestCompileTableScanOrdinaryFilterFallsBackWhenNotEmbedded(t *testing.T) {
 		RootOp:   table_scan.NewArgument(),
 	}
 	node := makeOrdinaryTableScanFilterNode()
-	node.ProjectList = []*plan.Expr{makeUserLevelLockExpr(function.GET_LOCK)}
+	node.ProjectList = []*plan.Expr{makeBuiltinExpr(function.GET_LOCK)}
 
 	out := testCompile.compileTableScanFiltersAndProjection(node, []*Scope{scanScope})
 
@@ -315,7 +337,7 @@ func makeOrdinaryTableScanFilterNode() *plan.Node {
 	}
 }
 
-func makeUserLevelLockExpr(fid int64) *plan.Expr {
+func makeBuiltinExpr(fid int64) *plan.Expr {
 	return &plan.Expr{
 		Expr: &plan.Expr_F{F: &plan.Function{
 			Func: &plan.ObjectRef{Obj: int64(fid) << 32},
