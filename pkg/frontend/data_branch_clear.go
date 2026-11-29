@@ -369,7 +369,7 @@ func reconcileBoundedClearPickInserts(
 		}
 	}
 	if len(remove) != 0 {
-		if err := wrapped.batch.Shrink(remove, true, mp); err != nil {
+		if err := shrinkBatchByRowList(wrapped.batch, remove, true, mp); err != nil {
 			return false, err
 		}
 	}
@@ -591,7 +591,7 @@ func matchDataBranchFakeClearDeletes(
 		}
 	}
 	if len(remove) != 0 {
-		return wrapped.batch.Shrink(remove, true, ses.proc.Mp())
+		return shrinkBatchByRowList(wrapped.batch, remove, true, ses.proc.Mp())
 	}
 	return nil
 }
