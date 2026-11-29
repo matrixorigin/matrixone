@@ -454,14 +454,26 @@ const (
 func (s *service) unlockTransaction(
 	ctx context.Context, txnID []byte, commitTS timestamp.Timestamp, mode txnCleanupMode, mutations ...pb.ExtraMutation,
 ) error {
+	return s.unlockTransactionWithContext(func(serviceCtx context.Context) (context.Context, context.CancelFunc) {
+		return contextWithServiceClose(ctx, serviceCtx)
+	}, txnID, commitTS, mode, mutations...)
+}
+
+func (s *service) unlockTransactionWithContext(
+	newContext func(context.Context) (context.Context, context.CancelFunc),
+	txnID []byte,
+	commitTS timestamp.Timestamp,
+	mode txnCleanupMode,
+	mutations ...pb.ExtraMutation,
+) error {
 	serviceCtx, admitted := s.beginTxnClosure()
 	if !admitted {
 		return nil
 	}
 	defer s.endTxnClosure()
 
-	ctx, cancelServiceClose := contextWithServiceClose(ctx, serviceCtx)
-	defer cancelServiceClose()
+	ctx, cancel := newContext(serviceCtx)
+	defer cancel()
 	start := time.Now()
 	defer func() {
 		v2.TxnUnlockDurationHistogram.Observe(time.Since(start).Seconds())

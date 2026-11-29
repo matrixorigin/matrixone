@@ -26,6 +26,7 @@ import (
 
 const (
 	unknownCommitResolveRetryInterval = 100 * time.Millisecond
+	localRollbackCleanupTimeout       = 50 * time.Millisecond
 	resolverWorkers                   = 4
 	resolverOwnerSendTimeout          = time.Second
 	resolverRollbackTimeout           = 2 * resolverOwnerSendTimeout
@@ -145,9 +146,12 @@ func (s *service) ResolveCommitUnknown(
 }
 
 func (s *service) ResolveRollbackCleanup(txnID []byte, onResolved func()) (bool, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	err := s.unlockTransaction(ctx, txnID, timestamp.Timestamp{}, localRollbackCleanup)
-	cancel()
+	// The foreground attempt has no caller context. Derive its deadline
+	// directly from the service lifecycle and include closure admission in the budget.
+	deadline := time.Now().Add(localRollbackCleanupTimeout)
+	err := s.unlockTransactionWithContext(func(serviceCtx context.Context) (context.Context, context.CancelFunc) {
+		return context.WithDeadline(serviceCtx, deadline)
+	}, txnID, timestamp.Timestamp{}, localRollbackCleanup)
 	if err == nil {
 		return false, nil
 	}
