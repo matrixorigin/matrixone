@@ -9,7 +9,8 @@ permissions:
   pull-requests: read
 
 env:
-  PR_SHA: 950e7fef5f7d0c864c31ed86541f2f9c5f24f528
+  PR_SHA: 820c6f64aeb08ecd3cb44c518cab7af2e7786bcd
+  TESTED_MAIN_SHA: 33b96ca4620d0d37b90d2c044e0524d685a47b41
   CI_SHA: 70206949f96aaf1fe76cc2c5e88bbd9450fa9bf0
 
 jobs:
@@ -18,7 +19,7 @@ jobs:
     if: >-
       github.repository == 'matrixorigin/matrixone' && github.actor == 'Ariznawlll' &&
       github.ref == 'refs/heads/weilu-runner-test' && github.run_attempt == 1 &&
-      github.event.before == '7badd87cdf281b68a52fb8aadc4e1ae590fc6427'
+      github.event.before == '8acf9f933a8bf363f77599e80692388d77192df4'
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
@@ -59,11 +60,12 @@ jobs:
         ref: ${{ env.PR_SHA }}
         persist-credentials: false
         fetch-depth: 2
-    - name: Verify the candidate changed only the fixture test
+    - name: Verify the merge-updated candidate changes only the fixture test relative to main
       run: |
         set -euo pipefail
         test "$(git rev-parse HEAD)" = "$PR_SHA"
-        test "$(git diff-tree --no-commit-id --name-only -r HEAD)" = 'pkg/fileservice/cs_s3_fixture_test.go'
+        test "$(git rev-parse HEAD^2)" = "$TESTED_MAIN_SHA"
+        test "$(git diff --name-only HEAD^2 HEAD)" = 'pkg/fileservice/cs_s3_fixture_test.go'
     - name: Checkout the pinned CS build helper
       uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
       with:
