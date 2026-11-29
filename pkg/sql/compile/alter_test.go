@@ -4335,28 +4335,40 @@ func TestAlterCopyIndexOptionsUseMaterializedMasterKeyEncoding(t *testing.T) {
 	opt := &plan2.AlterCopyOpt{
 		SkipIndexesCopy: map[string]bool{"stable": true, "shifted": true, "ordinary": true},
 	}
-	unchanged, err := alterCopyIndexOptions(t.Context(), opt, source, source, source, nil, true)
+	reads := 0
+	getSourceDef := func(context.Context) *plan2.TableDef {
+		reads++
+		return source
+	}
+	ordinary := &plan2.AlterCopyOpt{SkipIndexesCopy: map[string]bool{"ordinary": true}}
+	unchanged, err := alterCopyIndexOptions(t.Context(), ordinary, source, source, getSourceDef, nil, true)
+	require.NoError(t, err)
+	require.Same(t, ordinary, unchanged)
+	require.Zero(t, reads)
+
+	unchanged, err = alterCopyIndexOptions(t.Context(), opt, source, source, getSourceDef, nil, true)
 	require.NoError(t, err)
 	require.Same(t, opt, unchanged)
+	require.Equal(t, 1, reads)
 
-	effective, err := alterCopyIndexOptions(t.Context(), opt, source, source, replica, nil, true)
+	effective, err := alterCopyIndexOptions(t.Context(), opt, source, replica, getSourceDef, nil, true)
 	require.NoError(t, err)
 	require.Equal(t, map[string]bool{"stable": true, "ordinary": true}, effective.SkipIndexesCopy)
 	require.True(t, opt.SkipIndexesCopy["shifted"], "the next replica attempt must start with the original options")
 
 	// A matching parent does not certify the encoded keys in a physical child.
 	parts := []alterCopyPartition{{source: replica, replica: source}}
-	effective, err = alterCopyIndexOptions(t.Context(), opt, source, source, source, parts, true)
+	effective, err = alterCopyIndexOptions(t.Context(), opt, source, source, getSourceDef, parts, true)
 	require.NoError(t, err)
 	require.Equal(t, map[string]bool{"stable": true, "ordinary": true}, effective.SkipIndexesCopy)
 
 	parts[0].replica = replica
-	_, err = alterCopyIndexOptions(t.Context(), opt, source, source, source, parts, true)
+	_, err = alterCopyIndexOptions(t.Context(), opt, source, source, getSourceDef, parts, true)
 	require.ErrorContains(t, err, "different column sequence numbers in partition")
 
 	stale := *source
 	stale.Version--
-	_, err = alterCopyIndexOptions(t.Context(), opt, &stale, source, replica, nil, true)
+	_, err = alterCopyIndexOptions(t.Context(), opt, &stale, replica, getSourceDef, nil, true)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
 }
 

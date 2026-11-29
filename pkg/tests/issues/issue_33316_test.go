@@ -97,17 +97,11 @@ func TestIssue33316AlterCopyMasterKeys(t *testing.T) {
 
 			checkPhysicalKeys := func(queryRow func(context.Context, string, ...any) *sql.Row) {
 				for _, part := range []string{"p0", "p1"} {
-					var leaf, hidden string
-					require.NoError(t, queryRow(ctx,
-						"select p.partition_table_name from mo_catalog.mo_partition_tables p join mo_catalog.mo_tables t on p.primary_table_id=t.rel_id where t.reldatabase=? and t.relname=? and p.partition_name=?",
-						database, name, part).Scan(&leaf))
-					require.NoError(t, queryRow(ctx,
-						"select i.index_table_name from mo_catalog.mo_indexes i join mo_catalog.mo_tables t on i.table_id=t.rel_id where t.reldatabase=? and t.relname=? and i.name='mi'",
-						database, leaf).Scan(&hidden))
+					leaf, hidden := issue33316PartitionIndexTables(t, ctx, queryRow, database, name, part)
 					var rows, keys int
-					require.NoError(t, queryRow(ctx, "select count(*) from "+sqlquote.QualifiedIdent(database, leaf)).Scan(&rows))
+					require.NoError(t, queryRow(ctx, "select count(*) from "+leaf).Scan(&rows))
 					require.Positive(t, rows, "fixture must exercise both physical partitions")
-					require.NoError(t, queryRow(ctx, "select count(*) from "+sqlquote.QualifiedIdent(database, hidden)).Scan(&keys))
+					require.NoError(t, queryRow(ctx, "select count(*) from "+hidden).Scan(&keys))
 					require.Equal(t, 2*rows, keys, "one hidden entry per indexed part, including NULL")
 				}
 			}
@@ -133,5 +127,59 @@ func TestIssue33316AlterCopyMasterKeys(t *testing.T) {
 			require.NotEqual(t, published, queryIssue277xxInt(t, ctx, db, tableID, database, name))
 			require.Equal(t, 2, queryIssue277xxInt(t, ctx, db, forced))
 		})
+
+		t.Run("partition_key_representation_changes", func(t *testing.T) {
+			const name = "rerouted_master"
+			const table = database + "." + name
+			execSQLRequire(t, ctx, db, "create table "+table+
+				" (id int, a varchar(20), route int) partition by key(route) partitions 4")
+			execSQLRequire(t, ctx, db, "insert into "+table+" values (2,'x',2),(8,'x',8),(5,'y',5)")
+			execSQLRequire(t, ctx, db, "alter table "+table+" add index mi using master(a)")
+
+			checkPlacement := func() string {
+				movedRowPartition := ""
+				for _, part := range []string{"p0", "p1", "p2", "p3"} {
+					leaf, hidden := issue33316PartitionIndexTables(t, ctx, db.QueryRowContext, database, name, part)
+					rows := queryIssue277xxInt(t, ctx, db, "select count(*) from "+leaf)
+					require.Equal(t, rows, queryIssue277xxInt(t, ctx, db, "select count(*) from "+hidden), part)
+					// a keeps Seqnum 1; only the trailing route column changes.
+					require.Equal(t, rows, queryIssue277xxInt(t, ctx, db,
+						"select count(*) from "+leaf+" b join "+hidden+" i on b.__mo_fake_pk_col=i.__mo_index_pri_col "+
+							"and i.__mo_index_idx_col=serial_full('1',b.a,b.__mo_fake_pk_col)"),
+						"each base row must have its encoded key in %s", part)
+					if queryIssue277xxInt(t, ctx, db, "select count(*) from "+leaf+" where id=2") == 1 {
+						movedRowPartition = part
+					}
+				}
+				require.NotEmpty(t, movedRowPartition)
+				return movedRowPartition
+			}
+			beforePartition := checkPlacement()
+			execSQLRequire(t, ctx, db, "alter table "+table+" modify column route varchar(20), algorithm=copy")
+			require.NotEqual(t, beforePartition, checkPlacement(), "COPY must route id=2 to a different leaf")
+
+			const predicate = " where a='x' order by id"
+			want := [][3]int{{2, 2, 0}, {8, 8, 0}}
+			const selectRows = "select id,cast(route as int),0 from " + table
+			require.Equal(t, want, issue31401Rows(t, ctx, db, selectRows+" ignore index(mi)"+predicate))
+			require.Equal(t, want, issue31401Rows(t, ctx, db, selectRows+" force index(mi)"+predicate))
+		})
 	})
+}
+
+func issue33316PartitionIndexTables(
+	t *testing.T,
+	ctx context.Context,
+	queryRow func(context.Context, string, ...any) *sql.Row,
+	database, table, partition string,
+) (string, string) {
+	t.Helper()
+	var leaf, hidden string
+	require.NoError(t, queryRow(ctx, `select p.partition_table_name, i.index_table_name
+from mo_catalog.mo_partition_tables p
+join mo_catalog.mo_tables t on p.primary_table_id=t.rel_id
+join mo_catalog.mo_indexes i on i.table_id=p.partition_id
+where t.reldatabase=? and t.relname=? and p.partition_name=? and i.name='mi'`,
+		database, table, partition).Scan(&leaf, &hidden))
+	return sqlquote.QualifiedIdent(database, leaf), sqlquote.QualifiedIdent(database, hidden)
 }

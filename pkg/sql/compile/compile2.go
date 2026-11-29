@@ -225,9 +225,6 @@ func (c *Compile) Compile(
 	// clear the last query context to avoid process reuse.
 	c.proc.ResetQueryContext()
 
-	// clear the clone txn operator to avoid reuse.
-	c.proc.ResetCloneTxnOperator()
-
 	// Bind a new plan to the transaction snapshot before any pipeline or
 	// pre-pipeline lock can advance an RC transaction's mutable snapshot. A
 	// normal data retry reuses the same plan and therefore keeps its binding.

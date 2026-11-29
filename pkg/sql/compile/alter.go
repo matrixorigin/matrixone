@@ -1139,7 +1139,8 @@ func cloneAlterCopyOpt(opt *plan.AlterCopyOpt) *plan.AlterCopyOpt {
 func alterCopyIndexOptions(
 	ctx context.Context,
 	opt *plan.AlterCopyOpt,
-	planned, source, replica *plan.TableDef,
+	planned, replica *plan.TableDef,
+	getSourceDef func(context.Context) *plan.TableDef,
 	partitions []alterCopyPartition,
 	samePartitionLayout bool,
 ) (*plan.AlterCopyOpt, error) {
@@ -1156,12 +1157,16 @@ func alterCopyIndexOptions(
 		return opt, nil
 	}
 	effective := opt
+	var source *plan.TableDef
 	for _, index := range planned.GetIndexes() {
 		if !skip[index.IndexName] || !catalog.IsMasterIndexAlgo(index.IndexAlgo) {
 			continue
 		}
-		if source.GetTblId() != planned.GetTblId() || source.GetVersion() != planned.GetVersion() {
-			return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+		if source == nil {
+			source = getSourceDef(ctx)
+			if source.GetTblId() != planned.GetTblId() || source.GetVersion() != planned.GetVersion() {
+				return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+			}
 		}
 		if samePartitionLayout && masterIndexSeqnumsMatch(index, source, replica) &&
 			!slices.ContainsFunc(partitions, func(part alterCopyPartition) bool {
@@ -1763,8 +1768,7 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 			return err
 		}
 		alterCopyOpt, err = alterCopyIndexOptions(
-			c.proc.Ctx, alterCopyOpt, qry.TableDef, originRel.GetTableDef(c.proc.Ctx),
-			replica, partitions, sameLayout,
+			c.proc.Ctx, alterCopyOpt, qry.TableDef, replica, originRel.GetTableDef, partitions, sameLayout,
 		)
 		if err != nil {
 			return err
@@ -3647,6 +3651,9 @@ func cloneUnaffectedIndexes(
 	oriTblDef, newTblDef *plan.TableDef,
 	cloneSnapshot *plan.Snapshot,
 ) (err error) {
+	if len(skipIndexesCopy) == 0 {
+		return nil
+	}
 
 	type IndexTypeInfo struct {
 		IndexTableName string

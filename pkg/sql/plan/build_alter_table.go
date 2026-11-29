@@ -684,31 +684,19 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, bindings a
 			return catalog.IsMasterIndexAlgo(index.IndexAlgo)
 		}) ||
 		alterCopyPartitionKeyValuesUnchanged(tableDef, copyTableDef, alterTableCtx.alterColMap)
-	for _, idxCol := range tableDef.Indexes {
-		if !partitionKeysUnchanged && catalog.IsMasterIndexAlgo(idxCol.IndexAlgo) {
+	affected := affectedCols
+	if len(affectedIndexes) > 0 {
+		affected = affectedIndexes
+	}
+	for _, index := range tableDef.Indexes {
+		// DROP INDEX followed by ADD INDEX creates a new logical index
+		// even when the name is reused.
+		_, recreated := rebuildIndexNames[indexNameKey(index.IndexName)]
+		if recreated || !partitionKeysUnchanged && catalog.IsMasterIndexAlgo(index.IndexAlgo) {
 			continue
 		}
-		if len(affectedIndexes) > 0 {
-			// the only way to has non-empty affectedIndexes is by calling affectedAllIdxCols()
-			// AffectedCols has all Columns and AffectedIndexes has all indexes
-			if slices.Index(affectedIndexes, idxCol.IndexName) == -1 {
-				opt.SkipIndexesCopy[idxCol.IndexName] = true
-			}
-		} else {
-			// affectedIndexes is empty
-			if slices.Index(affectedCols, idxCol.IndexName) == -1 {
-				opt.SkipIndexesCopy[idxCol.IndexName] = true
-			}
-		}
-	}
-	// DROP INDEX followed by ADD INDEX in the same COPY ALTER creates a new
-	// logical index even when the catalog name is reused. Override the normal
-	// affected-column calculation for those identities so both copy-side
-	// maintenance and cloneUnaffectedIndexes rebuild them instead of reusing
-	// the old hidden index table.
-	for _, idxCol := range tableDef.Indexes {
-		if _, ok := rebuildIndexNames[indexNameKey(idxCol.IndexName)]; ok {
-			opt.SkipIndexesCopy[idxCol.IndexName] = false
+		if !slices.Contains(affected, index.IndexName) {
+			opt.SkipIndexesCopy[index.IndexName] = true
 		}
 	}
 
