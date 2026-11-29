@@ -318,28 +318,9 @@ func unionNullsByMask(v, w *Vector, mask *bitmap.Bitmap, rows, out int) {
 
 func (v *Vector) unionVarlenByMask(w *Vector, mask *bitmap.Bitmap, rows, cnt int, hasNull bool, mp *mpool.MPool) error {
 	if len(w.area) == 0 {
-		// Every value of w is inline (or empty), so a descriptor is a plain
-		// 24-byte value: gather them as fixed-width rows, then clear the
-		// descriptors of NULL rows, which may be stale.
-		out := v.length
-		gatherFixedByMask[types.Varlena](v, w, mask, rows, out, cnt)
-		if hasNull {
-			vCol := toSliceOfLengthNoTypeCheck[types.Varlena](v, out+cnt)
-			mr := newMaskReader(mask)
-			nw := newNullWords(w)
-			words := maskWords(mask, rows)
-			for i := 0; i < words; i++ {
-				m := selectedWord(&mr, i, rows)
-				for x := m & nw.word(i); x != 0; x &= x - 1 {
-					t := uint(bits.TrailingZeros64(x))
-					p := out + bits.OnesCount64(m&(uint64(1)<<t-1))
-					vCol[p] = types.Varlena{}
-					v.nsp.Add(uint64(p))
-				}
-				out += bits.OnesCount64(m)
-			}
-		}
-		v.setLengthAfterExtend(v.length + cnt)
+		// Every value of w is inline (or empty): its descriptors are plain
+		// 24-byte values.
+		gatherVarlenaDescriptorsByMask(v, w, mask, rows, cnt, hasNull)
 		return nil
 	}
 	vCol := toSliceOfLengthNoTypeCheck[types.Varlena](v, v.length+cnt)
@@ -393,6 +374,32 @@ func (v *Vector) unionVarlenByMask(w *Vector, mask *bitmap.Bitmap, rows, cnt int
 	}
 	v.setLengthAfterExtend(out)
 	return nil
+}
+
+// gatherVarlenaDescriptorsByMask appends the selected descriptors of w to v
+// unchanged, as fixed-width rows, and clears the descriptors of NULL rows,
+// which may be stale. v must be extended by cnt rows. The appended rows are
+// valid values of v only when they are inline or v reads w's area.
+func gatherVarlenaDescriptorsByMask(v, w *Vector, mask *bitmap.Bitmap, rows, cnt int, hasNull bool) {
+	out := v.length
+	gatherFixedByMask[types.Varlena](v, w, mask, rows, out, cnt)
+	if hasNull {
+		vCol := toSliceOfLengthNoTypeCheck[types.Varlena](v, out+cnt)
+		mr := newMaskReader(mask)
+		nw := newNullWords(w)
+		words := maskWords(mask, rows)
+		for i := 0; i < words; i++ {
+			m := selectedWord(&mr, i, rows)
+			for x := m & nw.word(i); x != 0; x &= x - 1 {
+				t := uint(bits.TrailingZeros64(x))
+				p := out + bits.OnesCount64(m&(uint64(1)<<t-1))
+				vCol[p] = types.Varlena{}
+				v.nsp.Add(uint64(p))
+			}
+			out += bits.OnesCount64(m)
+		}
+	}
+	v.setLengthAfterExtend(v.length + cnt)
 }
 
 // ScatterByMask appends rows rows to v, the inverse of UnionByMask: the rows
