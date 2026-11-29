@@ -11,7 +11,7 @@ ENTRY = ".github/workflows/coverage-standby-pr32922.yaml"
 WORKER = ".github/workflows/coverage-standby-worker.yaml"
 SOURCE = "Ariznawlll/matrixone"
 HEAD = "af575c76dbf4b84b2228d10b28306aaa72dad599"
-PIN = "beac93287d3f83d21a92b471a9a52774c58a5939"
+PIN = "06c7f6267ea6e5cef0a87da0096ebebe600d2091"
 
 
 def main():

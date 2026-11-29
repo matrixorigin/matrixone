@@ -20,7 +20,7 @@ jobs:
       github.repository == 'matrixorigin/matrixone' && github.event_name == 'push' &&
       github.workflow_ref == 'matrixorigin/matrixone/.github/workflows/coverage-standby-pr32922.yaml@refs/heads/weilu-runner-test' &&
       github.actor == 'Ariznawlll' && github.run_attempt == 1 &&
-      github.event.before == 'b9c84e9b7e036bd5278901d0c62e2c9fc68fe76a'
+      github.event.before == '0605b7662825f9062e41de984ff7d28612759bda'
     runs-on: ubuntu-latest
     timeout-minutes: 360
     environment: ci
@@ -33,7 +33,7 @@ jobs:
     - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
       with:
         repository: matrixorigin/CI
-        ref: beac93287d3f83d21a92b471a9a52774c58a5939
+        ref: 06c7f6267ea6e5cef0a87da0096ebebe600d2091
         path: .standby
         sparse-checkout: |
           scripts/coverage_standby.py

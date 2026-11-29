@@ -37,7 +37,7 @@ jobs:
       uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
       with:
         repository: matrixorigin/CI
-        ref: beac93287d3f83d21a92b471a9a52774c58a5939
+        ref: 06c7f6267ea6e5cef0a87da0096ebebe600d2091
         path: .standby
         sparse-checkout: |
           scripts/coverage_standby.py

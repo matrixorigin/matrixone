@@ -1,4 +1,4 @@
-name: PR 32922 / capacity check before first CS dispatch (isolated)
+name: PR 32922 / CI 506 Coverage UT on shared CS (isolated)
 on:
   push:
     branches: [weilu-runner-test]
@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   authorize:
-    if: github.repository == 'matrixorigin/matrixone' && github.actor == 'Ariznawlll' && github.run_attempt == 1 && github.event.before == 'b9c84e9b7e036bd5278901d0c62e2c9fc68fe76a' && github.ref == 'refs/heads/weilu-runner-test'
+    if: github.repository == 'matrixorigin/matrixone' && github.actor == 'Ariznawlll' && github.run_attempt == 1 && github.event.before == '0605b7662825f9062e41de984ff7d28612759bda' && github.ref == 'refs/heads/weilu-runner-test'
     runs-on: ubuntu-latest
     environment: ci
     permissions:
@@ -18,12 +18,11 @@ jobs:
       allowed: ${{ steps.auth.outputs.allowed }}
       source: ${{ steps.auth.outputs.head_repository }}
       sha: ${{ steps.auth.outputs.head_sha }}
-      snapshot: ${{ steps.capacity.outputs.snapshot }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
           repository: matrixorigin/CI
-          ref: beac93287d3f83d21a92b471a9a52774c58a5939
+          ref: 06c7f6267ea6e5cef0a87da0096ebebe600d2091
           path: fixed-ci
           sparse-checkout: |
             scripts/coverage_cache_preflight.py
@@ -125,26 +124,6 @@ jobs:
           name: real-pr-snapshot-${{ github.run_id }}-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/real-pr-authorization.json
           if-no-files-found: error
-      - id: capacity
-        name: Validate the fresh read-only capacity receipt before dispatch
-        env:
-          TRIAL_CAPACITY: >-
-            {"captured_at":1795866535,"pools":[{"pool":"cs-mnl2-nc-n0-pr-v1","slots":2,"pending":0},{"pool":"cs-mnl2-nc-n1-pr-v1","slots":2,"pending":0}]}
-        run: |
-          PYTHONPATH="$GITHUB_WORKSPACE/fixed-ci/scripts" python3 - <<'PY'
-          import json, os, time
-          from coverage_standby import first_cs_pool_plan
-
-          receipt = os.environ["TRIAL_CAPACITY"]
-          plan = first_cs_pool_plan(receipt, time.time())
-          if len(plan) != 2:
-              raise SystemExit("No current two-pool plan; did not dispatch this isolated test.")
-          for row in json.loads(receipt)["pools"]:
-              print(f"{row['pool']}: {row['slots']} whole slots, {row['pending']} pending")
-          print(f"First target for GROUP0: {plan[0]}; GROUP1: {plan[1]}")
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              print("snapshot=" + receipt, file=out)
-          PY
   coverage:
     name: Route Coverage group ${{ matrix.group }}
     needs: authorize
@@ -165,7 +144,6 @@ jobs:
       head: ${{ needs.authorize.outputs.sha }}
       source: ${{ needs.authorize.outputs.source }}
       enable_cs_site_retry: false
-      first_pool_snapshot: ${{ needs.authorize.outputs.snapshot }}
   merge:
     needs: [authorize, coverage]
     runs-on: ubuntu-latest
