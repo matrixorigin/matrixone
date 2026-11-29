@@ -105,7 +105,7 @@ func (filter *Filter) Call(proc *process.Process) (vm.CallResult, error) {
 	}
 
 	filterBat := inputResult.Batch
-	rows := filter.ctr.selectionBitmaps(proc)
+	rows := filter.ctr.predBitmap(proc)
 	firstInvocation := !filter.ctr.subjectReuseAdmissionDone
 	filter.ctr.subjectReuseAdmissionDone = true
 	for i := range filter.ctr.allExecutors {
@@ -175,22 +175,21 @@ func (filter *Filter) Call(proc *process.Process) (vm.CallResult, error) {
 	return result, nil
 }
 
-// compactByMask keeps the rows of bat selected by sel, gathering by the
-// bitmap itself: into the filter's own output batch, or in place when bat is
-// that batch already.
-// selectionBitmaps returns the filter's selection bitmap, owned by the
-// filter's pool; a pool change (a new execution) releases the old words.
-func (ctr *container) selectionBitmaps(proc *process.Process) *bitmap.Bitmap {
+// predBitmap returns the filter's scratch bitmap for one predicate's TRUE
+// rows, owned by the filter's pool; a pool change (a new execution) releases
+// the old words.
+func (ctr *container) predBitmap(proc *process.Process) *bitmap.Bitmap {
 	s := &ctr.selection
-	if mp := ctr.mp(proc); s.rows.MPool() != mp {
-		s.rows.Free()
-		s.rows.Init(mp)
+	if mp := ctr.mp(proc); s.pred.MPool() != mp {
 		s.pred.Free()
 		s.pred.Init(mp)
 	}
-	return &s.rows
+	return &s.pred
 }
 
+// compactByMask keeps the rows of bat selected by sel, gathering by the
+// bitmap itself: into the filter's own output batch, or in place when bat is
+// that batch already.
 func (ctr *container) compactByMask(proc *process.Process, bat *batch.Batch, sel *bitmap.Bitmap) (*batch.Batch, error) {
 	if sel.IsEmpty() {
 		return batch.EmptyBatch, nil
@@ -205,12 +204,12 @@ func (ctr *container) compactByMask(proc *process.Process, bat *batch.Batch, sel
 	}
 	if ctr.buf == nil {
 		ctr.buf = batch.NewWithSize(len(bat.Vecs))
-		ctr.buf.SetAttributes(bat.Attrs)
 		ctr.buf.Recursive = bat.Recursive
 		for j, vec := range bat.Vecs {
 			ctr.buf.Vecs[j] = vector.NewVec(*vec.GetType(), mp)
 			ctr.buf.Vecs[j].SetSorted(vec.GetSorted())
 		}
+		ctr.buf.SetRowCount(bat.RowCount())
 		ctr.buf.ShuffleIDX = bat.ShuffleIDX
 		if err := ctr.buf.PreExtend(mp, sel.Count()); err != nil {
 			return nil, err

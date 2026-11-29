@@ -100,7 +100,6 @@ func (offset *Offset) Call(proc *process.Process) (vm.CallResult, error) {
 					offset.ctr.buf.Vecs[i] = vector.NewVec(*vec.GetType(), proc.Mp())
 				}
 			}
-			offset.ctr.buf.Attrs = append(offset.ctr.buf.Attrs[:0], input.Batch.Attrs...)
 			start := int(offset.ctr.offset - offset.ctr.seen)
 			if err = offset.ctr.buf.UnionWindow(input.Batch, start, length-start, proc.Mp()); err != nil {
 				return vm.CancelResult, err

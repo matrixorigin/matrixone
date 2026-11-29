@@ -1469,15 +1469,13 @@ func doSetVar(
 	var userVarIsBin bool
 	var userVarRuntimeDomain types.RuntimeStringDomain
 	var userVarType plan.Type
-	var userVarPrepareParamKind types.StringConversionKind
 	type evaluatedAssignment struct {
-		assign                  *tree.VarAssignmentExpr
-		value                   interface{}
-		setNamesCollation       string
-		userVarIsBin            bool
-		userVarRuntimeDomain    types.RuntimeStringDomain
-		valueType               plan.Type
-		userVarPrepareParamKind types.StringConversionKind
+		assign               *tree.VarAssignmentExpr
+		value                interface{}
+		setNamesCollation    string
+		userVarIsBin         bool
+		userVarRuntimeDomain types.RuntimeStringDomain
+		valueType            plan.Type
 	}
 	type systemVarReplayabilitySnapshot struct {
 		replayable bool
@@ -1519,7 +1517,6 @@ func doSetVar(
 	}
 	evaluateAssignment := func(index int, assign *tree.VarAssignmentExpr) (evaluatedAssignment, error) {
 		isBin := false
-		prepareParamKind := types.StringConversionString
 		var value interface{}
 		var valueType plan.Type
 		var runtimeDomain types.RuntimeStringDomain
@@ -1540,19 +1537,25 @@ func doSetVar(
 				}
 				value, valueType, evalErr = getExprValueWithPrepareMeta(
 					assign.Value, ses, execCtx, true,
-					&prepareParamKind, &runtimeDomain, leafIsBin)
+					&runtimeDomain, leafIsBin)
 			} else {
 				value, valueType, evalErr = getPreparedPlanExprValueWithMeta(
 					preparedItems[index].Value, ses, execCtx,
-					&prepareParamKind, &runtimeDomain, &isBin)
+					&runtimeDomain, &isBin)
 			}
 		} else {
 			value, valueType, evalErr = getExprValueWithPrepareMeta(
 				assign.Value, ses, execCtx, preparedExpression,
-				&prepareParamKind, &runtimeDomain, nil)
+				&runtimeDomain, nil)
 		}
 		if evalErr != nil {
 			return evaluatedAssignment{}, evalErr
+		}
+		if !assign.System && !assign.SetNames {
+			value, valueType, evalErr = systemVariableNumericCopy(ses, assign.Value, value, valueType)
+			if evalErr != nil {
+				return evaluatedAssignment{}, evalErr
+			}
 		}
 
 		if systemVar, exists := gSysVarsDefs[assign.Name]; exists {
@@ -1632,13 +1635,12 @@ func doSetVar(
 			}
 		}
 		return evaluatedAssignment{
-			assign:                  assign,
-			value:                   value,
-			setNamesCollation:       setNamesCollation,
-			userVarIsBin:            isBin,
-			userVarRuntimeDomain:    runtimeDomain,
-			valueType:               valueType,
-			userVarPrepareParamKind: prepareParamKind,
+			assign:               assign,
+			value:                value,
+			setNamesCollation:    setNamesCollation,
+			userVarIsBin:         isBin,
+			userVarRuntimeDomain: runtimeDomain,
+			valueType:            valueType,
 		}, nil
 	}
 	setVarFunc := func(system, global bool, name string, value interface{}, sql string) error {
@@ -1677,8 +1679,8 @@ func doSetVar(
 				}
 			}
 		} else {
-			err = ses.setUserDefinedVarWithTypeAndKindAndReplayability(
-				name, value, sql, userVarIsBin, userVarType, userVarPrepareParamKind,
+			err = ses.setUserDefinedVarWithTypeAndReplayability(
+				name, value, sql, userVarIsBin, userVarType,
 				!preparedExpression && sql != "" && execCtx.singleStatementQuery,
 				userVarRuntimeDomain)
 			if err != nil {
@@ -1742,7 +1744,6 @@ func doSetVar(
 		userVarIsBin = item.userVarIsBin
 		userVarRuntimeDomain = item.userVarRuntimeDomain
 		userVarType = item.valueType
-		userVarPrepareParamKind = item.userVarPrepareParamKind
 
 		//TODO : fix SET NAMES after parser is ready
 		if assign.SetNames {
@@ -2680,15 +2681,19 @@ func writeExplainResult(
 	rawSQL string,
 	sqlMode *string,
 ) error {
-	if exPlan.GetQuery() == nil {
+	query := exPlan.GetQuery()
+	if query == nil {
 		return moerr.NewNotSupported(reqCtx, "the sql query plan does not support explain.")
 	}
-	if err := plan2.ValidateUnresolvedIndexHints(reqCtx, exPlan.GetQuery()); err != nil {
+	if err := plan2.CheckDMLRewriteExplain(reqCtx, query); err != nil {
+		return err
+	}
+	if err := plan2.ValidateUnresolvedIndexHints(reqCtx, query); err != nil {
 		return err
 	}
 	txnHaveDDL := sessionTxnHaveDDL(ses)
 	// generator query explain
-	explainQuery := explain.NewExplainQueryImpl(exPlan.GetQuery())
+	explainQuery := explain.NewExplainQueryImpl(query)
 
 	// build explain data buffer
 	buffer := explain.NewExplainDataBuffer()
@@ -2710,7 +2715,7 @@ func writeExplainResult(
 			}
 		}
 		schedulingPreview := previewQueryScheduling(
-			reqCtx, ses, exPlan.GetQuery(), txnHaveDDL, rawSQL, sqlMode)
+			reqCtx, ses, query, txnHaveDDL, rawSQL, sqlMode)
 		appendSchedulingExplain(buffer, schedulingPreview)
 	}
 	if err = reqCtx.Err(); err != nil {
@@ -3168,6 +3173,9 @@ func createPrepareStmtInSession(
 	// reach a nil upload stream.
 	if err := executableExplainLocalLoadReject(execCtx.reqCtx, saveStmt); err != nil {
 		return nil, err
+	}
+	if _, ok := saveStmt.(*tree.FlushPrivileges); ok {
+		return nil, moerr.NewNotSupported(execCtx.reqCtx, "preparing FLUSH PRIVILEGES")
 	}
 	// Every executable handle must prove which policy actually participated
 	// in planning. Publication cannot repair missing provenance afterward.
@@ -4220,7 +4228,7 @@ func parseExplainBool(value string) (bool, bool) {
 }
 
 func buildMoExplainQuery(execCtx *ExecCtx, explainColName string, buffer *explain.ExplainDataBuffer, session *Session, fill outputCallBackFunc) error {
-	bat := batch.New([]string{explainColName})
+	bat := batch.NewWithSize(1)
 	rs := buffer.Lines
 	vs := make([][]byte, len(rs))
 
@@ -4254,7 +4262,7 @@ func buildMoExplainPhyPlan(
 	fill outputCallBackFunc,
 	trace schedule.Trace,
 ) error {
-	bat := batch.New([]string{explainColName})
+	bat := batch.NewWithSize(1)
 	vs := make([][]byte, 0)
 	count := 0
 	for {
@@ -4548,9 +4556,9 @@ func checkModify(plan0 *plan.Plan, resolveFn func(string, string, *plan2.Snapsho
 		}
 		for i := range p.Query.Nodes {
 			node := p.Query.Nodes[i]
-			// table_changes has a synthetic output schema. Its source is
-			// validated through CatalogDependencies below.
-			if def := node.TableDef; def != nil && !isTableChangesScan(node) {
+			// Source-resolving functions expose a synthetic output schema. Their
+			// source versions are validated through CatalogDependencies below.
+			if def := node.TableDef; def != nil && !plan2.IsSourceResolvingTableFunction(node) {
 				flag, err := checkFn(node.ObjRef, def, node.ScanSnapshot)
 				if err != nil || flag {
 					return true, err
@@ -4612,6 +4620,13 @@ func cachedPlanForInput(ses *Session, input *UserInput) *cachedPlan {
 		return nil
 	}
 	cached := ses.getCachedPlan(input.getHash())
+	if cached != nil && !cachedRoutinePlanDependenciesCurrent(ses, cached) {
+		// A cached plan carries exact routine revisions.  Do not let an entry
+		// survive a replace/drop or an integrity mismatch merely because the
+		// ordinary table/schema generation is unchanged.
+		ses.removeCachedPlan(input.getHash())
+		return nil
+	}
 	// SELECT ... INTO @var changes the type of a session variable as part of
 	// execution.  A cached SELECT-INTO plan can therefore never be reused: it
 	// may have been bound against the variable's pre-assignment type, and the
@@ -6321,11 +6336,15 @@ func checkCachedStatementPlan(ses FeSession, execCtx *ExecCtx) error {
 				return err
 			}
 		}
+		routineChanged, err := validateRoutinePlanDependencies(execCtx.reqCtx, ses, execCtx.cw.Plan())
+		if err != nil {
+			return err
+		}
 		if cause := context.Cause(execCtx.reqCtx); cause != nil {
 			return cause
 		}
-		if flag {
-			if err := rebuildStaleCachedStatements(ses, execCtx); err != nil {
+		if flag || routineChanged {
+			if err = rebuildStaleCachedStatements(ses, execCtx); err != nil {
 				return err
 			}
 		}
@@ -6427,9 +6446,6 @@ func executeStmt(ses *Session,
 		ses.SetShowStmtType(ShowTableStatus)
 		ses.SetData(nil)
 	case *tree.ShowGrants:
-		if len(st.Username) == 0 {
-			st.Username = execCtx.userName
-		}
 		if len(st.Hostname) == 0 || st.Hostname == "%" {
 			st.Hostname = rootHost
 		}
@@ -6843,7 +6859,7 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		stmt := cw.GetAst()
 		// The assignment performed by SELECT ... INTO @var changes the
 		// variable's bind-time type.  Do not cache this statement after it has
-		// run; setUserDefinedVarWithTypeAndKind clears the existing cache, but
+		// run; setUserDefinedVarWithTypeAndReplayability clears the existing cache, but
 		// the outer request must also avoid writing this just-executed plan back.
 		if selectStmt, ok := stmt.(*tree.Select); ok && len(selectStmt.IntoVars) > 0 {
 			canCache = false
