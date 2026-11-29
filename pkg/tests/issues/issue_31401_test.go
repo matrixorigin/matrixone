@@ -63,10 +63,12 @@ func TestIssue31401AlterCopyRebuildTransaction(t *testing.T) {
 		db := openIssue277xxDB(t, cn.GetServiceConfig().CN.Frontend.Port)
 		defer db.Close()
 		for _, scenario := range []string{"commit", "rollback", "borrowed", "retire_error", "copy_error", "cancel_rebuild", "no_change", "plugin", "lineage", "late_lineage", "fk_grant", "late_lineage_error", "create_error", "publish_retry",
+			"master_commit", "master_copy_error",
 			"scalar_commit", "scalar_rollback", "scalar_borrowed", "scalar_retire_error", "scalar_copy_error", "scalar_cancel_rebuild", "scalar_no_change", "scalar_lineage", "scalar_late_lineage", "scalar_late_lineage_error", "scalar_create_error", "scalar_publish_retry"} {
 			t.Run(scenario, func(t *testing.T) {
-				mode := strings.TrimPrefix(scenario, "scalar_")
+				mode := strings.TrimPrefix(strings.TrimPrefix(scenario, "scalar_"), "master_")
 				scalar := strings.HasPrefix(scenario, "scalar_")
+				master := strings.HasPrefix(scenario, "master_")
 				ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 				defer cancel()
 				name := "issue31401_txn_" + scenario
@@ -92,6 +94,8 @@ func TestIssue31401AlterCopyRebuildTransaction(t *testing.T) {
 				indexes := ",unique key uq(v),key idx_v(v)"
 				if scalar {
 					indexes = ""
+				} else if master {
+					indexes = ",body varchar(20) default 'needle',index idx_v using master(body)"
 				}
 				execSQLRequire(t, ctx, db, "create table "+name+".t(id int primary key,v int"+indexes+extra+")")
 				execSQLRequire(t, ctx, db, "insert into "+name+".t(id,v) values(1,10),(2,20),(3,30),(6,60)")
@@ -200,6 +204,9 @@ func TestIssue31401AlterCopyRebuildTransaction(t *testing.T) {
 				observer.hooksMu.Unlock()
 				before := []string{"update " + name + ".t set v=11 where id=1", "delete from " + name + ".t where id=2", "insert into " + name + ".t(id,v) values(4,40)"}
 				alterSQL := "alter table " + name + ".t add column d int default 7"
+				if master {
+					alterSQL += " first, algorithm=copy"
+				}
 				if mode == "late_lineage_error" {
 					execSQLRequire(t, ctx, db, "create table "+name+".guard(id int primary key)")
 					before = []string{"insert into " + name + ".guard values(1)"}
@@ -275,6 +282,9 @@ func TestIssue31401AlterCopyRebuildTransaction(t *testing.T) {
 					requireIssue277xxMySQLError(t, err, 20601)
 					require.Zero(t, queryIssue277xxInt(t, ctx, db, "select count(*) from mo_catalog.mo_columns where att_database=? and att_relname='t' and attname='d'", name))
 					require.Equal(t, [][3]int{{1, 10, 0}, {2, 20, 0}, {3, 31, 0}, {5, 50, 0}}, issue31401Rows(t, ctx, db, "select id,v,0 from "+name+".t order by id"), "fatal recovery must roll back caller-local writes and preserve other committed DML")
+					if master {
+						require.Equal(t, [][3]int{{1, 10, 0}, {2, 20, 0}, {3, 31, 0}, {5, 50, 0}}, issue31401Rows(t, ctx, db, "select id,v,0 from "+name+".t force index(idx_v) where body='needle' order by id"))
+					}
 				} else {
 					require.NoError(t, err)
 					if mode != "borrowed" && !lineageMode {
@@ -314,7 +324,11 @@ func TestIssue31401AlterCopyRebuildTransaction(t *testing.T) {
 						if scalar {
 							indexHint = ""
 						}
-						require.Equal(t, [][3]int{{1, 11, 7}, {3, 31, 7}, {4, 40, 7}, {5, 50, 7}}, issue31401Rows(t, ctx, db, "select id,v,d from "+name+".t"+indexHint+" where v>=11 order by id"))
+						predicate := " where v>=11"
+						if master {
+							predicate = " where body='needle'"
+						}
+						require.Equal(t, [][3]int{{1, 11, 7}, {3, 31, 7}, {4, 40, 7}, {5, 50, 7}}, issue31401Rows(t, ctx, db, "select id,v,d from "+name+".t"+indexHint+predicate+" order by id"))
 					}
 				}
 				wantCopies := int32(2)

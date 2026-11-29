@@ -241,10 +241,17 @@ func (s *Scope) handleMasterIndexTable(
 		return nil
 	}
 
-	insertSQLs := genInsertIndexTableSqlForMasterIndex(originalTableDef, indexDef, qryDatabase)
-	for _, insertSQL := range insertSQLs {
-		err = c.runSql(insertSQL)
-		if err != nil {
+	return c.populateMasterIndexTable(qryDatabase, originalTableDef, indexDef, executor.StatementOption{})
+}
+
+func (c *Compile) populateMasterIndexTable(
+	dbName string,
+	tableDef *plan.TableDef,
+	index *plan.IndexDef,
+	options executor.StatementOption,
+) error {
+	for _, sql := range genInsertIndexTableSqlForMasterIndex(tableDef, index, dbName) {
+		if err := c.runSqlWithOptions(sql, options); err != nil {
 			return err
 		}
 	}

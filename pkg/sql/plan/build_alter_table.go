@@ -33,6 +33,7 @@ import (
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
@@ -121,6 +122,22 @@ func alterCopyKeyPartsValueUnchanged(
 	return true
 }
 
+func alterCopyPartitionKeyValuesUnchanged(old, new *TableDef, sourceColumns map[string]selectExpr) bool {
+	keys := make(map[string]struct{})
+	for _, def := range old.GetPartition().GetPartitionDefs() {
+		collectPartitionExprColumnNames(def.GetDef(), old, keys)
+	}
+	if len(keys) == 0 {
+		return false
+	}
+	for key := range keys {
+		if !alterCopyKeyPartsValueUnchanged(old, new, []string{key}, sourceColumns) {
+			return false
+		}
+	}
+	return true
+}
+
 func alterCopyKeyColumnValueUnchanged(oldCol, newCol *ColDef) bool {
 	if oldCol == nil || newCol == nil {
 		return false
@@ -140,7 +157,8 @@ func alterCopyKeyColumnValueUnchanged(oldCol, newCol *ColDef) bool {
 		oldTyp.Width == newTyp.Width &&
 		oldTyp.Scale == newTyp.Scale &&
 		oldTyp.Table == newTyp.Table &&
-		oldTyp.Enumvalues == newTyp.Enumvalues
+		oldTyp.Enumvalues == newTyp.Enumvalues &&
+		oldTyp.NumericAttributes == newTyp.NumericAttributes
 }
 
 func tableHasAutoIncrementColumn(tableDef *TableDef) bool {
@@ -661,7 +679,15 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, bindings a
 	}
 
 	opt.SkipIndexesCopy = make(map[string]bool)
+	partitionKeysUnchanged := !features.IsPartitioned(tableDef.FeatureFlag) ||
+		!slices.ContainsFunc(tableDef.Indexes, func(index *IndexDef) bool {
+			return catalog.IsMasterIndexAlgo(index.IndexAlgo)
+		}) ||
+		alterCopyPartitionKeyValuesUnchanged(tableDef, copyTableDef, alterTableCtx.alterColMap)
 	for _, idxCol := range tableDef.Indexes {
+		if !partitionKeysUnchanged && catalog.IsMasterIndexAlgo(idxCol.IndexAlgo) {
+			continue
+		}
 		if len(affectedIndexes) > 0 {
 			// the only way to has non-empty affectedIndexes is by calling affectedAllIdxCols()
 			// AffectedCols has all Columns and AffectedIndexes has all indexes
