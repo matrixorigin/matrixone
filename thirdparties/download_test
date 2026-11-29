@@ -127,7 +127,7 @@ else
 	expected_sha256=$(shasum -a 256 "$fixture" | awk '{print $1}')
 fi
 
-unset MO_DOWNLOAD_FALLBACK_URL MO_DOWNLOAD_MOCK_PRIMARY_STATUS
+unset MO_DOWNLOAD_FALLBACK_URL MO_DOWNLOAD_MOCK_PRIMARY_STATUS MO_DOWNLOAD_PREBUILT_FILE
 export MO_DOWNLOAD_ATTEMPTS=3
 export MO_DOWNLOAD_CONNECT_TIMEOUT_SECONDS=1
 export MO_DOWNLOAD_MAX_TIME_SECONDS=1
@@ -201,23 +201,81 @@ new_case() {
 }
 
 new_case cache-hit
-cp "$fixture" "$MO_DOWNLOAD_MOCK_STATE/result"
-chmod 0600 "$MO_DOWNLOAD_MOCK_STATE/result"
+cached="$MO_DOWNLOAD_MOCK_STATE/result"
+cp "$fixture" "$cached"
 MO_DOWNLOAD_MOCK_MODE=always-fail
 export MO_DOWNLOAD_MOCK_MODE
-"$download_script" https://example.invalid/dependency "$expected_sha256" "$MO_DOWNLOAD_MOCK_STATE/result"
-assert_count 0
-cmp "$fixture" "$MO_DOWNLOAD_MOCK_STATE/result" || fail "cache hit changed destination"
-assert_publicly_readable "$MO_DOWNLOAD_MOCK_STATE/result"
+for mode in 0600 0664 0646 4755; do
+	chmod "$mode" "$cached"
+	"$download_script" https://example.invalid/dependency "$expected_sha256" "$cached"
+	assert_count 0
+	cmp "$fixture" "$cached" || fail "cache hit changed destination"
+	assert_publicly_readable "$cached"
+done
 
-new_case cache-hit-without-curl
-cp "$fixture" "$MO_DOWNLOAD_MOCK_STATE/result"
+new_case cache-hit-without-chmod-or-curl
+cached="$MO_DOWNLOAD_MOCK_STATE/result"
+cp "$fixture" "$cached"
+cat > "$MO_DOWNLOAD_MOCK_STATE/chmod" <<'EOF'
+#!/bin/sh
+echo "unexpected chmod on a verified cache hit" >&2
+exit 1
+EOF
+chmod +x "$MO_DOWNLOAD_MOCK_STATE/chmod"
 MO_DOWNLOAD_CURL_BIN="$MO_DOWNLOAD_MOCK_STATE/missing-curl"
 export MO_DOWNLOAD_CURL_BIN
-"$download_script" https://example.invalid/dependency "$expected_sha256" "$MO_DOWNLOAD_MOCK_STATE/result"
+for mode in 0444 0644 0755; do
+	chmod "$mode" "$cached"
+	PATH="$MO_DOWNLOAD_MOCK_STATE:$PATH" \
+		"$download_script" https://example.invalid/dependency "$expected_sha256" "$cached"
+	assert_count 0
+	cmp "$fixture" "$cached" || fail "curl-free cache hit changed destination"
+	[ "$(file_mode "$cached")" = "${mode#0}" ] || fail "cache hit changed mode $mode"
+done
+
+new_case cache-hit-reinstall
+cached="$MO_DOWNLOAD_MOCK_STATE/result"
+cp "$fixture" "$cached"
+chmod 0664 "$cached"
+ln "$cached" "$MO_DOWNLOAD_MOCK_STATE/original"
+cat > "$MO_DOWNLOAD_MOCK_STATE/chmod" <<'EOF'
+#!/bin/sh
+if [ "$2" = "$MO_DOWNLOAD_MOCK_STATE/result" ]; then
+	echo "chmod denied on the original cache entry" >&2
+	exit 1
+fi
+exec "$MO_DOWNLOAD_REAL_CHMOD" "$@"
+EOF
+chmod +x "$MO_DOWNLOAD_MOCK_STATE/chmod"
+MO_DOWNLOAD_REAL_CHMOD="$(command -v chmod)" PATH="$MO_DOWNLOAD_MOCK_STATE:$PATH" \
+	MO_DOWNLOAD_CURL_BIN="$MO_DOWNLOAD_MOCK_STATE/missing-curl" \
+	"$download_script" https://example.invalid/dependency "$expected_sha256" "$cached"
 assert_count 0
-cmp "$fixture" "$MO_DOWNLOAD_MOCK_STATE/result" || fail "curl-free cache hit changed destination"
+cmp "$fixture" "$cached" || fail "cache reinstall changed payload"
+assert_publicly_readable "$cached"
+[ "$(file_mode "$MO_DOWNLOAD_MOCK_STATE/original")" = 664 ] || fail "cache reinstall modified the original inode"
+assert_no_temp_files "$MO_DOWNLOAD_MOCK_STATE"
+
+new_case prebuilt-hit
+ln -s "$fixture" "$MO_DOWNLOAD_MOCK_STATE/prebuilt"
+MO_DOWNLOAD_PREBUILT_FILE="$MO_DOWNLOAD_MOCK_STATE/prebuilt" MO_DOWNLOAD_CURL_BIN="$MO_DOWNLOAD_MOCK_STATE/missing-curl" \
+	"$download_script" https://example.invalid/dependency "$expected_sha256" "$MO_DOWNLOAD_MOCK_STATE/result"
+assert_count 0
+cmp "$fixture" "$MO_DOWNLOAD_MOCK_STATE/result" || fail "prebuilt payload differed"
 assert_publicly_readable "$MO_DOWNLOAD_MOCK_STATE/result"
+assert_no_temp_files "$MO_DOWNLOAD_MOCK_STATE"
+
+new_case prebuilt-invalid
+printf 'corrupt preloaded dependency\n' > "$MO_DOWNLOAD_MOCK_STATE/prebuilt"
+printf 'old destination\n' > "$MO_DOWNLOAD_MOCK_STATE/result"
+cp "$MO_DOWNLOAD_MOCK_STATE/result" "$MO_DOWNLOAD_MOCK_STATE/original"
+if MO_DOWNLOAD_PREBUILT_FILE="$MO_DOWNLOAD_MOCK_STATE/prebuilt" MO_DOWNLOAD_CURL_BIN="$0" \
+	"$download_script" https://example.invalid/dependency "$expected_sha256" "$MO_DOWNLOAD_MOCK_STATE/result"; then
+	fail "corrupt prebuilt payload was accepted"
+fi
+assert_count 0
+cmp "$MO_DOWNLOAD_MOCK_STATE/original" "$MO_DOWNLOAD_MOCK_STATE/result" || fail "invalid preload changed destination"
+assert_no_temp_files "$MO_DOWNLOAD_MOCK_STATE"
 
 new_case cache-miss-without-curl
 MO_DOWNLOAD_CURL_BIN="$MO_DOWNLOAD_MOCK_STATE/missing-curl"
