@@ -420,8 +420,9 @@ func readDownload(ctx context.Context, o *objectDownload, off int64, dst []byte)
 }
 
 // fetchRange returns the bytes [start, end) of the object at filePath from the fills
-// holding them: it joins each fill holding some of them, and takes the bytes none holds,
-// and those of a joined fill that ended without them, through fetchPiece. It reports
+// holding them: it joins each fill holding some of them, and takes the bytes none holds
+// from the cached ranges holding them, and the rest, and those of a joined fill that
+// ended without them, through fetchPiece. It reports
 // whether it returned them, and whether the fills cache them; it returns false when a
 // delete of the object was counted since it began. A read whose cache is the index-file
 // cache, index, joins and starts fills of that cache.
@@ -484,6 +485,14 @@ func (d *DiskCache) fetchRange(
 						results[i] = pieceResult{content: content, ok: true, cached: true}
 						return
 					}
+				}
+			}
+			// Bytes no fill holds are read from cached ranges holding them before a fill of
+			// them starts.
+			if p.o == nil {
+				if content, ok := d.cachedBytes(ctx, filePath, p.start, p.end); ok {
+					results[i] = pieceResult{content: content, ok: true, cached: true}
+					return
 				}
 			}
 			content, ok, cached, err := d.fetchPiece(ctx, filePath, policy, index, p.start, p.end, src)

@@ -907,6 +907,8 @@ func (d *DiskCache) removeEvictedDir(path string, size int64) error {
 			d.held.stuck = make(map[string]struct{})
 		}
 		d.held.stuck[path] = struct{}{}
+		// An entry that cannot be moved away is stale: no read opens it again.
+		d.ranges.stale.Store(path, path)
 	}
 	d.held.mu.Unlock()
 	if err != nil {

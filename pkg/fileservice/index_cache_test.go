@@ -3048,3 +3048,53 @@ func TestIndexReadDoesNotUseTableCache(t *testing.T) {
 		})
 	}
 }
+
+func TestIndexEvictionRetiresUnremovableEntry(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		readOnly bool
+	}{
+		{name: "entry_removed"},
+		{name: "entry_rename_fails", readOnly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.readOnly && !permissionsEnforced(t) {
+				t.Skip("filesystem permissions are not enforced")
+			}
+			ctx := context.Background()
+			fs, _, data := newIndexObjectFS(t, true)
+			cacheIndexObject(t, fs, "object", data)
+			d := fs.indexFileCache.disk
+			path, err := d.pathForDir(IndexObjectEntry("object"))
+			require.NoError(t, err)
+			charge, ok := d.cache.Size(path)
+			require.True(t, ok)
+			require.Positive(t, charge)
+			if tc.readOnly {
+				shard := filepath.Dir(path)
+				require.NoError(t, os.Chmod(shard, 0o500))
+				t.Cleanup(func() { require.NoError(t, os.Chmod(shard, 0o755)) })
+			}
+			d.cache.ForceEvictWithWait(ctx, charge)
+			flushPublishers(fs)
+			if tc.readOnly {
+				require.FileExists(t, filepath.Join(path, IndexObjectFile))
+				require.Equal(t, charge, d.cache.Used(), "the retained entry still counts against capacity")
+			} else {
+				require.NoDirExists(t, path)
+				require.Zero(t, d.cache.Used())
+			}
+
+			storage := newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
+			fs.server.raw = storage
+			vector := &IOVector{FilePath: "object",
+				Policy:  IndexFileObject | ExactColumnsRead | SkipCacheWrites | SkipMemoryCacheReads,
+				Entries: []IOEntry{{Size: 16, Data: make([]byte, 16)}}}
+			defer vector.Release()
+			require.NoError(t, fs.Read(ctx, vector))
+			require.Equal(t, data[:16], vector.Entries[0].Data)
+			_, _, reads := storage.counts(fs.pathToKey("object"))
+			require.Equal(t, 1, reads, "eviction must retire the entry even when its bytes remain on disk")
+		})
+	}
+}

@@ -471,10 +471,11 @@ func (g *objectStorageServer) memoryFits(n int64, c requestClass) bool {
 }
 
 func (g *objectStorageServer) memoryFitsLocked(n int64, c requestClass, budget int64) bool {
-	if g.memoryUsed[foregroundRequest]+g.memoryUsed[backgroundRequest]+n > budget {
+	used := g.memoryUsed[foregroundRequest] + g.memoryUsed[backgroundRequest]
+	if n < 0 || used > budget || n > budget-used {
 		return false
 	}
-	return c == foregroundRequest || g.memoryUsed[backgroundRequest]+n <= budget/2
+	return c == foregroundRequest || n <= budget/2-g.memoryUsed[backgroundRequest]
 }
 
 // freeMemory frees n bytes of the memory of class c.

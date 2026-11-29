@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -2195,6 +2196,46 @@ func TestPromotedRequestTakesNextRoom(t *testing.T) {
 				require.NoError(t, got.err)
 				g.done(got.class)
 			})
+		})
+	}
+}
+
+func TestStreamMemoryAdmissionDoesNotOverflow(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		holdBuffer bool
+	}{
+		{name: "empty_budget_spills"},
+		{name: "occupied_budget_spills", holdBuffer: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			fs, _, data := newPrefetchRangeFS(t, 0, 16)
+			fs.server.memoryLimit = 2 * flightBufSize(1)
+			fs.diskCache.memoryPrefetchMax = math.MaxInt64
+			storage := newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
+			fs.server.raw = storage
+			open := func(offset, size int64, stream *io.ReadCloser) error {
+				vector := &IOVector{FilePath: "object", Policy: SkipAllCache,
+					Entries: []IOEntry{{Offset: offset, Size: size, ReadCloserForRead: stream}}}
+				return fs.Read(ctx, vector)
+			}
+			if tc.holdBuffer {
+				var held io.ReadCloser
+				require.NoError(t, open(1, 1, &held))
+				defer held.Close()
+				require.Equal(t, [2]int64{flightBufSize(1), 0}, fs.server.memoryInUse())
+			}
+			var stream io.ReadCloser
+			var err error
+			require.NotPanics(t, func() { err = open(0, math.MaxInt64, &stream) },
+				"a range larger than the memory budget must use a temporary file even when another stream holds memory")
+			require.NoError(t, err)
+			defer stream.Close()
+			require.NotNil(t, stream.(*streamReader).f.file)
+			got, err := io.ReadAll(stream)
+			require.NoError(t, err)
+			require.Equal(t, data, got)
 		})
 	}
 }

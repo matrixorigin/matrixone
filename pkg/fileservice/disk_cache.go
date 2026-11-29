@@ -639,8 +639,85 @@ func (d *DiskCache) Read(
 		}
 
 		var downloading bool
-		// The reads of a download join no other, nor does a large streamed entry.
-		if !openedOK && !isDownload(ctx) && entry.materializes(d.memoryPrefetchMax) {
+		// rangeOffset is where the entry starts in the cached range it is read from.
+		var rangeOffset int64
+		// Published ranges are read before a fill is joined; when the join finds no fill,
+		// they are read again, as a fill publishes before it leaves the registry. The
+		// reads of a download join no other, nor does a large streamed entry.
+		joinable := !isDownload(ctx) && entry.materializes(d.memoryPrefetchMax)
+		for pass := 0; ; pass++ {
+			// try a cached range that contains the entry
+			for tried := []string(nil); !openedOK; {
+				r, ok := d.ranges.containing(objectKey(), entry.Offset, entry.Size, tried)
+				if !ok {
+					break
+				}
+				tried = append(tried, r.diskPath)
+				if !d.cache.Contains(r.diskPath) {
+					d.ranges.remove(r.diskPath)
+					continue
+				}
+				f, newlyOpened, ok := openPath(r.diskPath)
+				if !ok {
+					continue
+				}
+				if newlyOpened {
+					numOpenIOEntry++
+				}
+				diskPath, opened, openedOK = r.diskPath, f, true
+				rangeOffset = entry.Offset - r.offset
+			}
+
+			// try cached ranges that hold the entry together
+			if !openedOK {
+				if rs, ok := d.ranges.covering(objectKey(), entry.Offset, entry.Size); ok && len(rs) > 1 {
+					readers := make([]io.Reader, 0, len(rs))
+					pos, end := entry.Offset, entry.Offset+entry.Size
+					for _, r := range rs {
+						if !d.cache.Contains(r.diskPath) {
+							d.ranges.remove(r.diskPath)
+							readers = nil
+							break
+						}
+						f, newlyOpened, ok := openPath(r.diskPath)
+						if !ok {
+							readers = nil
+							break
+						}
+						if newlyOpened {
+							numOpenIOEntry++
+						}
+						next := min(r.offset+r.size, end)
+						readers = append(readers, io.NewSectionReader(f.file, pos-r.offset, next-pos))
+						pos = next
+					}
+					if readers != nil && d.deletes.since(objectKey(), deletes) {
+						readers = nil
+					}
+					if readers != nil {
+						if local, err := d.readEntryFrom(ctx, entry, io.MultiReader(readers...)); err != nil {
+							if local != nil {
+								for _, r := range rs {
+									d.dropCachedRange(objectKey(), r.diskPath, openedFiles[r.diskPath].file)
+									closePath(r.diskPath)
+								}
+							}
+							return err
+						}
+						for _, r := range rs {
+							d.cache.Get(ctx, r.diskPath)
+						}
+						entry.done = true
+						entry.fromCache = d
+						numHit++
+						return nil
+					}
+				}
+			}
+
+			if openedOK || pass > 0 || !joinable {
+				break
+			}
 			var filled bool
 			downloading, filled, err = d.readFromDownload(ctx, objectKey(), vector.indexTier, entry, vector)
 			if err != nil {
@@ -652,76 +729,8 @@ func (d *DiskCache) Read(
 				numHit++
 				return nil
 			}
-		}
-
-		// try a cached range that contains the entry; rangeOffset is where the entry
-		// starts in it
-		var rangeOffset int64
-		for tried := []string(nil); !openedOK; {
-			r, ok := d.ranges.containing(objectKey(), entry.Offset, entry.Size, tried)
-			if !ok {
+			if downloading {
 				break
-			}
-			tried = append(tried, r.diskPath)
-			if !d.cache.Contains(r.diskPath) {
-				d.ranges.remove(r.diskPath)
-				continue
-			}
-			f, newlyOpened, ok := openPath(r.diskPath)
-			if !ok {
-				continue
-			}
-			if newlyOpened {
-				numOpenIOEntry++
-			}
-			diskPath, opened, openedOK = r.diskPath, f, true
-			rangeOffset = entry.Offset - r.offset
-		}
-
-		// try cached ranges that hold the entry together
-		if !openedOK {
-			if rs, ok := d.ranges.covering(objectKey(), entry.Offset, entry.Size); ok && len(rs) > 1 {
-				readers := make([]io.Reader, 0, len(rs))
-				pos, end := entry.Offset, entry.Offset+entry.Size
-				for _, r := range rs {
-					if !d.cache.Contains(r.diskPath) {
-						d.ranges.remove(r.diskPath)
-						readers = nil
-						break
-					}
-					f, newlyOpened, ok := openPath(r.diskPath)
-					if !ok {
-						readers = nil
-						break
-					}
-					if newlyOpened {
-						numOpenIOEntry++
-					}
-					next := min(r.offset+r.size, end)
-					readers = append(readers, io.NewSectionReader(f.file, pos-r.offset, next-pos))
-					pos = next
-				}
-				if readers != nil && d.deletes.since(objectKey(), deletes) {
-					readers = nil
-				}
-				if readers != nil {
-					if local, err := d.readEntryFrom(ctx, entry, io.MultiReader(readers...)); err != nil {
-						if local != nil {
-							for _, r := range rs {
-								d.dropCachedRange(objectKey(), r.diskPath, openedFiles[r.diskPath].file)
-								closePath(r.diskPath)
-							}
-						}
-						return err
-					}
-					for _, r := range rs {
-						d.cache.Get(ctx, r.diskPath)
-					}
-					entry.done = true
-					entry.fromCache = d
-					numHit++
-					return nil
-				}
 			}
 		}
 

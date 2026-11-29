@@ -3143,3 +3143,132 @@ func TestWholePrefetchWaitsForContainedRange(t *testing.T) {
 		})
 	}
 }
+
+func TestCachedRangePrecedesRunningFill(t *testing.T) {
+	const cachedOffset, cachedSize = 4096, 4096
+	for _, tc := range []struct {
+		name         string
+		offset, size int64
+	}{
+		{name: "exact_cached_range", offset: cachedOffset, size: cachedSize},
+		{name: "subrange_of_cached_range", offset: cachedOffset + 16, size: cachedSize - 32},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const fillSize = 32 << 10
+				ctx := context.Background()
+				fs, _, data := newPrefetchRangeFS(t, 0, 64<<10)
+				fs.diskCache.memoryPrefetchMax = cachedSize
+				entry := IOEntry{Offset: cachedOffset, Size: cachedSize,
+					Data: data[cachedOffset : cachedOffset+cachedSize]}
+				require.NoError(t, fs.diskCache.Update(ctx, &IOVector{
+					FilePath: "object", Entries: []IOEntry{entry},
+				}, false))
+				flushPublishers(fs)
+				require.True(t, fs.diskCache.cache.Contains(fs.diskCache.pathForIOEntry("object", entry)))
+
+				key := fs.pathToKey("object")
+				storage := newBlackBoxStorage(fs.server.raw, func(k string, offset int64) bool {
+					return k == key && offset == 0
+				})
+				fs.server.raw = storage
+				release := sync.OnceFunc(func() { close(storage.gate) })
+				defer release()
+				require.NoError(t, fs.PrefetchObject(ctx, ObjectPrefetch{
+					FilePath: "object", Size: fillSize,
+					Ranges: []PrefetchRange{{Offset: 0, Size: fillSize}},
+				}))
+				synctest.Wait()
+				active, _, reads := storage.counts(key)
+				require.Equal(t, 1, active, "the larger file-backed fill is blocked at the storage gate")
+				require.Equal(t, 1, reads)
+
+				vector := &IOVector{FilePath: "object", Policy: ExactColumnsRead | SkipMemoryCache,
+					Entries: []IOEntry{{Offset: tc.offset, Size: tc.size, Data: make([]byte, tc.size)}}}
+				defer vector.Release()
+				done := make(chan error, 1)
+				go func() { done <- fs.Read(ctx, vector) }()
+				synctest.Wait()
+				select {
+				case err := <-done:
+					require.NoError(t, err)
+				default:
+					t.Error("read waited for the gated storage fill even though a published disk range holds every requested byte")
+					release()
+					require.NoError(t, <-done)
+				}
+				require.Equal(t, data[tc.offset:tc.offset+tc.size], vector.Entries[0].Data)
+				_, _, reads = storage.counts(key)
+				require.Equal(t, 1, reads, "only the background fill should reach storage")
+				release()
+			})
+		})
+	}
+}
+
+func TestReadReusesCachedPrefixBesideRunningFill(t *testing.T) {
+	const prefixStart, suffixStart, end = 4096, 8192, 12288
+	for _, tc := range []struct {
+		name    string
+		entries []PrefetchRange
+	}{
+		{name: "separate_entries", entries: []PrefetchRange{
+			{Offset: prefixStart, Size: suffixStart - prefixStart},
+			{Offset: suffixStart, Size: end - suffixStart},
+		}},
+		{name: "one_entry", entries: []PrefetchRange{{Offset: prefixStart, Size: end - prefixStart}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := context.Background()
+				fs, _, data := newPrefetchRangeFS(t, 0, 64<<10)
+				fs.diskCache.memoryPrefetchMax = end
+				fs.server.memoryLimit = 4 * flightBufSize(end)
+				prefix := IOEntry{Offset: prefixStart, Size: suffixStart - prefixStart,
+					Data: data[prefixStart:suffixStart]}
+				require.NoError(t, fs.diskCache.Update(ctx, &IOVector{
+					FilePath: "object", Entries: []IOEntry{prefix},
+				}, false))
+				flushPublishers(fs)
+				require.True(t, fs.diskCache.cache.Contains(fs.diskCache.pathForIOEntry("object", prefix)))
+
+				key := fs.pathToKey("object")
+				storage := newBlackBoxStorage(fs.server.raw, func(k string, offset int64) bool {
+					return k == key && offset == suffixStart
+				})
+				fs.server.raw = storage
+				release := sync.OnceFunc(func() { close(storage.gate) })
+				defer release()
+				require.NoError(t, fs.PrefetchObject(ctx, ObjectPrefetch{
+					FilePath: "object", Size: end - suffixStart,
+					Ranges: []PrefetchRange{{Offset: suffixStart, Size: end - suffixStart}},
+				}))
+				synctest.Wait()
+				active, _, reads := storage.counts(key)
+				require.Equal(t, 1, active, "the suffix fill is blocked at the storage gate")
+				require.Equal(t, 1, reads)
+
+				vector := &IOVector{FilePath: "object", Policy: ExactColumnsRead | SkipMemoryCache}
+				defer vector.Release()
+				for _, r := range tc.entries {
+					vector.Entries = append(vector.Entries, IOEntry{
+						Offset: r.Offset, Size: r.Size, Data: make([]byte, r.Size),
+					})
+				}
+				done := make(chan error, 1)
+				go func() { done <- fs.Read(ctx, vector) }()
+				synctest.Wait()
+				storage.mu.Lock()
+				requests := append([][2]int64(nil), storage.ranges...)
+				storage.mu.Unlock()
+				assert.Equal(t, [][2]int64{{suffixStart, end}}, requests,
+					"the cached prefix and running suffix together cover the entire read")
+				release()
+				require.NoError(t, <-done)
+				for _, entry := range vector.Entries {
+					require.Equal(t, data[entry.Offset:entry.Offset+entry.Size], entry.Data)
+				}
+			})
+		})
+	}
+}

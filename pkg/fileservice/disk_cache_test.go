@@ -1814,3 +1814,68 @@ func TestObjectDeletesSince(t *testing.T) {
 	require.True(t, o.since("b", before), "the deletes since are forgotten")
 	require.False(t, o.since("b", o.now()))
 }
+
+func TestRangeReplacementReservesOnlyNewSpace(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		readOnly bool
+	}{
+		{name: "refill_after_successful_eviction"},
+		{name: "replace_charged_stale_range", readOnly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.readOnly && !permissionsEnforced(t) {
+				t.Skip("filesystem permissions are not enforced")
+			}
+			ctx := context.Background()
+			fs, _, data := newPrefetchRangeFS(t, 0, 64<<10)
+			d := fs.diskCache
+			<-d.load.done
+			previousHint := GlobalDiskCacheSizeHint.Load()
+			t.Cleanup(func() { GlobalDiskCacheSizeHint.Store(previousHint) })
+			const offset, size = 4096, 8192
+			require.NoError(t, fs.Write(ctx, IOVector{FilePath: "other", Policy: SkipAllCache,
+				Entries: []IOEntry{{Size: int64(len(data)), Data: data}}}))
+			storage := newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
+			fs.server.raw = storage
+			read := func(name string) {
+				t.Helper()
+				vector := &IOVector{FilePath: name, Policy: ExactColumnsRead | SkipMemoryCache,
+					Entries: []IOEntry{{Offset: offset, Size: size, Data: make([]byte, size)}}}
+				defer vector.Release()
+				require.NoError(t, fs.Read(ctx, vector))
+				flushPublishers(fs)
+				require.Equal(t, data[offset:offset+size], vector.Entries[0].Data)
+			}
+			read("object")
+			read("other")
+			oldPath := d.pathForIOEntry("object", IOEntry{Offset: offset, Size: size})
+			otherPath := d.pathForIOEntry("other", IOEntry{Offset: offset, Size: size})
+			charge, ok := d.cache.Size(oldPath)
+			require.True(t, ok)
+			require.Positive(t, charge)
+			require.True(t, d.cache.Contains(otherPath))
+			require.NotEqual(t, filepath.Dir(oldPath), filepath.Dir(otherPath))
+			capacity := d.cache.Used()
+			GlobalDiskCacheSizeHint.Store(capacity)
+			if tc.readOnly {
+				require.NoError(t, os.Chmod(filepath.Dir(oldPath), 0o500))
+				t.Cleanup(func() { require.NoError(t, os.Chmod(filepath.Dir(oldPath), 0o755)) })
+			}
+			d.cache.ForceEvictWithWait(ctx, charge)
+			flushPublishers(fs)
+			if tc.readOnly {
+				require.NoError(t, os.Chmod(filepath.Dir(oldPath), 0o755))
+				require.Equal(t, []string{oldPath}, d.ranges.staleOf(d.objectKey("object")))
+				require.Equal(t, capacity, d.cache.Used())
+			} else {
+				require.NoFileExists(t, oldPath)
+			}
+			require.True(t, d.cache.Contains(otherPath))
+			read("object")
+			require.True(t, d.cache.Contains(oldPath), "the requested range was published")
+			require.Empty(t, d.ranges.staleOf(d.objectKey("object")))
+			require.True(t, d.cache.Contains(otherPath), "a same-size replacement needs no extra published cache capacity")
+		})
+	}
+}
