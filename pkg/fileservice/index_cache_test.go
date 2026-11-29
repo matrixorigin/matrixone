@@ -2853,3 +2853,36 @@ func TestIndexObjectSharedDecodeFillEligibility(t *testing.T) {
 	require.True(t, fs.sharedDecodeIndexFillAvailable(vec(IndexFileObject)))
 	require.False(t, fs.sharedDecodeIndexFillAvailable(vec(0)))
 }
+
+// An S3FS's index-file cache keeps and serves entries whether the table-data disk cache is
+// enabled or disabled.
+func TestIndexFileCacheEntriesWithTableCacheDisabled(t *testing.T) {
+	for _, tableCache := range []int64{64 << 20, DisableCacheCapacity} {
+		t.Run(fmt.Sprintf("table_cache_%d", tableCache), func(t *testing.T) {
+			ctx := context.Background()
+			fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: t.TempDir()},
+				indexCacheConfig(t, tableCache, 64<<20), nil, false, false)
+			require.NoError(t, err)
+			defer fs.Close(ctx)
+			require.Equal(t, tableCache > DisableCacheCapacity, fs.diskCache != nil)
+			cache := fs.IndexFileCache()
+			require.NotNil(t, cache)
+			<-cache.disk.load.done
+			data := []byte("model bytes")
+			written, err := cache.Put(ctx, "model", []IndexCacheFile{{Name: "data",
+				Open: func(context.Context) (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(data)), nil }}})
+			require.NoError(t, err)
+			require.True(t, written)
+			hold, err := cache.Hold("model")
+			require.NoError(t, err)
+			files, err := cache.Open(ctx, "model", "data")
+			require.NoError(t, err)
+			require.Len(t, files, 1)
+			got, err := io.ReadAll(files[0])
+			require.NoError(t, err)
+			require.NoError(t, files[0].Close())
+			hold.Release()
+			require.Equal(t, data, got)
+		})
+	}
+}

@@ -239,6 +239,10 @@ So nothing waits in a cycle, whatever callers do.
 - **A storage error of a joined fill fails the reads that joined it.** A read that joined
   a fill that failed with an error from object storage returns that error; a read makes
   its own fill only for bytes a fill stopped without an error did not write.
+- **The index-file cache does not depend on the disk cache.** Index files put and held
+  through the index-file cache (HNSW, IVF-PQ, CAGRA, fulltext2) are cached whether the
+  disk cache is enabled or disabled. IVF-Flat entries objects are cached in it only while
+  the disk cache is enabled; with it disabled they are read from the file service.
 - **A file-backed stream needs a writable cache directory.** A stream whose buffer does
   not fit in memory reads into a temporary file in its cache's directory, also when the
   read skips the caches.

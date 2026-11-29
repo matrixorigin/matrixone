@@ -628,10 +628,11 @@ func (c *IndexFileCache) Hold(name string) (*IndexFileHold, error) {
 	}
 	c.disk.holdDir(diskPath)
 	return &IndexFileHold{release: func(used bool) {
+		var every time.Duration
 		if used {
-			c.touch(diskPath)
+			every = c.touchEvery()
 		}
-		c.disk.releaseDir(diskPath, used)
+		c.disk.releaseDir(diskPath, every)
 	}}, nil
 }
 
@@ -796,45 +797,55 @@ func (d *DiskCache) holdDir(path string) {
 	d.held.m[path]++
 }
 
-// releaseDir drops a hold; with used, the release of the last one is the entry's last use.
-func (d *DiskCache) releaseDir(path string, used bool) {
+// releaseDir drops a hold. With every set, the release of the last one is the entry's
+// last use, marked at most once per every.
+func (d *DiskCache) releaseDir(path string, every time.Duration) {
 	d.held.mu.Lock()
 	d.held.m[path]--
 	if d.held.m[path] > 0 {
 		d.held.mu.Unlock()
 		return
 	}
+	if every > 0 {
+		d.touchDirLocked(path, every)
+	}
 	delete(d.held.m, path)
 	d.held.mu.Unlock()
-	if used {
+	if every > 0 {
 		_, _ = d.cache.Get(context.Background(), path)
 	}
 }
 
-// touch marks the entry directory at path used, at most once per indexObjectTouch, or per
+// touchEvery returns how often an entry in use is marked used: every indexObjectTouch, or
 // half the idle TTL when that is shorter.
-func (c *IndexFileCache) touch(path string) {
+func (c *IndexFileCache) touchEvery() time.Duration {
 	every := indexObjectTouch
 	if c.idleTTL > 0 {
 		every = min(every, c.idleTTL/2)
 	}
-	c.disk.touchDir(path, every)
+	return every
 }
 
-// touchDir marks the entry directory at path used, at most once per every.
-func (d *DiskCache) touchDir(path string, every time.Duration) {
-	now := time.Now()
+// touch marks the entry directory at path used, at most once per touchEvery.
+func (c *IndexFileCache) touch(path string) {
+	d := c.disk
+	d.held.mu.Lock()
+	defer d.held.mu.Unlock()
+	d.touchDirLocked(path, c.touchEvery())
+}
+
+// touchDirLocked marks the entry directory at path used, at most once per every. The
+// caller holds d.held.mu.
+func (d *DiskCache) touchDirLocked(path string, every time.Duration) {
 	h := &d.held
-	h.mu.Lock()
+	now := time.Now()
 	if now.Sub(h.touched[path]) < every {
-		h.mu.Unlock()
 		return
 	}
 	if h.touched == nil || len(h.touched) >= indexObjectsTouchedMax {
 		h.touched = make(map[string]time.Time)
 	}
 	h.touched[path] = now
-	h.mu.Unlock()
 	_ = os.Chtimes(path, now, now)
 }
 
@@ -1706,7 +1717,7 @@ func (s *S3FS) readIndexObject(ctx context.Context, vector *IOVector) error {
 	d := s.indexFileCache.disk
 	defer s.indexFileCache.touch(diskPath)
 	d.holdDir(diskPath)
-	defer d.releaseDir(diskPath, false)
+	defer d.releaseDir(diskPath, 0)
 	file, entry, err := s.indexFileCache.openEntryFile(ctx, name, IndexObjectFile)
 	if err != nil {
 		if entry != nil {
