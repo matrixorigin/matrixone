@@ -2452,3 +2452,55 @@ func TestReadAcrossDeleteDoesNotPublishToMemoryCache(t *testing.T) {
 		})
 	}
 }
+
+func TestDeleteStopsPrefetchFileBeforeWaitingForRoom(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		legacy bool
+	}{
+		{"prefetch_object", false},
+		{"prefetch_file", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const size = 16 << 10
+				fs, _, _ := newPrefetchRangeFS(t, 0, size)
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				storage := newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return true })
+				fs.server.raw = storage
+				defer close(storage.gate)
+				releaseBystanders := occupy(t, fs.server, foregroundRequest, fs.server.capacity-1)
+				defer releaseBystanders()
+
+				prefetchDone := make(chan error, 1)
+				if tc.legacy {
+					go func() { prefetchDone <- fs.PrefetchFile(ctx, "object") }()
+				} else {
+					require.NoError(t, fs.PrefetchObject(ctx, ObjectPrefetch{FilePath: "object", Size: size}))
+				}
+				synctest.Wait()
+				running, _, _ := storage.counts(fs.pathToKey("object"))
+				require.Equal(t, 1, running, "the prefetch must hold the last request slot")
+				active, _ := fs.server.counts()
+				require.Equal(t, fs.server.capacity, active[foregroundRequest]+active[backgroundRequest])
+
+				deleted := make(chan error, 1)
+				go func() { deleted <- fs.Delete(ctx, "object") }()
+				synctest.Wait()
+				select {
+				case err := <-deleted:
+					require.NoError(t, err)
+				default:
+					active, waiting := fs.server.counts()
+					t.Errorf("delete waits for its own prefetch to free room: running=%v waiting=%v", active, waiting)
+					cancel()
+					<-deleted
+				}
+				if tc.legacy {
+					<-prefetchDone
+				}
+			})
+		})
+	}
+}

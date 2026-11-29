@@ -25,6 +25,7 @@ import (
 	"math"
 	"os"
 	pathpkg "path"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -542,7 +543,7 @@ func (s *S3FS) prefetchFile(ctx context.Context, filePath string, splitAt int64)
 		layout = s.cachedObjectSize(path.File, splitAt)
 	}
 	if err := s.diskCache.fillFileTo(
-		withBackgroundRequests(ctx), path.File,
+		withPrefetchFile(withBackgroundRequests(ctx)), path.File,
 		func(ctx context.Context) (io.ReadCloser, error) {
 			return s.newReadCloser(ctx, filePath)
 		},
@@ -731,7 +732,7 @@ func (s *S3FS) write(ctx context.Context, vector IOVector) (bytesWritten int, er
 	var reader io.Reader
 	var body io.ReaderAt
 	var n atomic.Int64
-	var diskCacheBuf *bytes.Buffer
+	var diskCacheCopy *cacheCopy
 	if size != nil && canReplayWriteEntries(vector.Entries) {
 		body = entriesBody(vector.Entries)
 		n.Store(*size)
@@ -739,8 +740,15 @@ func (s *S3FS) write(ctx context.Context, vector IOVector) (bytesWritten int, er
 		reader = newIOEntriesReader(ctx, vector.Entries)
 		reader = &countingReader{R: reader, C: &n}
 		if writeDiskCache && !replayDiskCache {
-			diskCacheBuf = new(bytes.Buffer)
-			reader = io.TeeReader(reader, diskCacheBuf)
+			// The bytes read for the upload are copied into a temporary file of the disk
+			// cache, removed when the write returns.
+			f, err := s.diskCache.createCacheTempFile(s.diskCache.path)
+			if err != nil {
+				return 0, err
+			}
+			diskCacheCopy = &cacheCopy{f: f}
+			defer diskCacheCopy.remove()
+			reader = io.TeeReader(reader, diskCacheCopy)
 		}
 		// some SDKs can't handle unknown reader type
 		if size != nil {
@@ -790,8 +798,10 @@ func (s *S3FS) write(ctx context.Context, vector IOVector) (bytesWritten int, er
 			cacheErr = s.diskCache.fillFile(ctx, vector.FilePath, func(context.Context) (io.ReadCloser, error) {
 				return io.NopCloser(&replayDataReader{ctx: context.Background(), entries: vector.Entries, remaining: consumed}), nil
 			}, true, contentFill, nil)
-		} else {
-			cacheErr = s.diskCache.setFileContent(ctx, vector.FilePath, diskCacheBuf.Bytes(), true)
+		} else if cacheErr = diskCacheCopy.err; cacheErr == nil {
+			cacheErr = s.diskCache.fillFile(ctx, vector.FilePath, func(context.Context) (io.ReadCloser, error) {
+				return io.NopCloser(io.NewSectionReader(diskCacheCopy.f, 0, diskCacheCopy.n)), nil
+			}, true, contentFill, nil)
 		}
 		if cacheErr != nil {
 			return 0, cacheErr
@@ -800,6 +810,29 @@ func (s *S3FS) write(ctx context.Context, vector IOVector) (bytesWritten int, er
 	}
 
 	return bytesWritten, nil
+}
+
+// cacheCopy is a temporary file the bytes of a write are copied into for the disk cache.
+// A failed write to it ends the copy, not the write: err holds the failure.
+type cacheCopy struct {
+	f   *os.File
+	n   int64
+	err error
+}
+
+func (c *cacheCopy) Write(p []byte) (int, error) {
+	if c.err == nil {
+		var n int
+		n, c.err = c.f.Write(p)
+		c.n += int64(n)
+	}
+	return len(p), nil
+}
+
+// remove closes and removes the file.
+func (c *cacheCopy) remove() {
+	_ = c.f.Close()
+	_ = os.Remove(c.f.Name())
 }
 
 // writePartSize is the size of the parts S3FS writes an object in.
@@ -889,11 +922,12 @@ func (s *S3FS) Read(ctx context.Context, vector *IOVector) error {
 	}
 	version := s.versions.begin(path.File)
 	defer s.versions.end(path.File, version)
+	prior := streamsOf(vector)
 	if err := s.readOnce(ctx, vector, &version); err != nil || !version.changed() {
 		return err
 	}
 	if slices.ContainsFunc(vector.Entries, func(e IOEntry) bool { return e.streams() }) {
-		rejectRead(vector)
+		rejectRead(vector, prior)
 		return moerr.NewFileNotFoundNoCtx(vector.FilePath)
 	}
 	vector.ReleaseReadResultOnError()
@@ -909,7 +943,7 @@ func (s *S3FS) Read(ctx context.Context, vector *IOVector) error {
 	if err := s.readOnce(ctx, vector, &version); err != nil || !version.changed() {
 		return err
 	}
-	rejectRead(vector)
+	rejectRead(vector, prior)
 	return moerr.NewFileNotFoundNoCtx(vector.FilePath)
 }
 
@@ -919,28 +953,56 @@ type entryRequest struct {
 	data         []byte
 }
 
-// rejectRead closes the streams a read gave its entries and releases what it read.
-func rejectRead(vector *IOVector) {
-	closeStreams(vector)
+// rejectRead closes the streams a read gave its entries, other than prior, and releases
+// what it read.
+func rejectRead(vector *IOVector, prior []io.ReadCloser) {
+	closeStreams(vector, prior)
 	vector.ReleaseReadResultOnError()
 }
 
-// closeStreams closes the streams a read gave the entries of vector.
-func closeStreams(vector *IOVector) {
+// streamsOf returns the streams the entries of vector hold, or nil when none reads into a
+// stream.
+func streamsOf(vector *IOVector) []io.ReadCloser {
+	if !slices.ContainsFunc(vector.Entries, func(e IOEntry) bool { return e.ReadCloserForRead != nil }) {
+		return nil
+	}
+	streams := make([]io.ReadCloser, len(vector.Entries))
 	for i := range vector.Entries {
-		if r := vector.Entries[i].ReadCloserForRead; r != nil && *r != nil {
-			_ = (*r).Close()
-			*r = nil
+		if r := vector.Entries[i].ReadCloserForRead; r != nil {
+			streams[i] = *r
 		}
 	}
+	return streams
+}
+
+// closeStreams closes the streams the entries of vector hold that are not the ones prior
+// says they held before the read.
+func closeStreams(vector *IOVector, prior []io.ReadCloser) {
+	for i := range vector.Entries {
+		r := vector.Entries[i].ReadCloserForRead
+		if r == nil || *r == nil || i < len(prior) && sameStream(prior[i], *r) {
+			continue
+		}
+		_ = (*r).Close()
+		*r = nil
+	}
+}
+
+// sameStream reports whether a and b are the same stream.
+func sameStream(a, b io.ReadCloser) bool {
+	if a == nil || reflect.TypeOf(a) != reflect.TypeOf(b) || !reflect.TypeOf(a).Comparable() {
+		return false
+	}
+	return a == b
 }
 
 func (s *S3FS) readOnce(ctx context.Context, vector *IOVector, version *readVersion) (err error) {
 	// A failed read closes the streams it gave its entries.
+	prior := streamsOf(vector)
 	defer func() {
 		vector.joined = nil
 		if err != nil {
-			closeStreams(vector)
+			closeStreams(vector, prior)
 		}
 	}()
 	if s.diskCache != nil {
@@ -1119,7 +1181,7 @@ read_disk_cache:
 		}
 	}
 
-	if s.diskCache != nil {
+	if s.readsDiskCache(vector.Policy) {
 
 		t0 := time.Now()
 		LogEvent(ctx, str_read_disk_cache_Caches_begin)
@@ -1383,7 +1445,7 @@ read_s3:
 
 // recheckPublished reads the entries of vector not done from what a source the read
 // joined, or a fill it gave up, may have published since the caches were read: the
-// index-file cache, for an index object, then the disk cache. A flight caches its bytes
+// index-file cache, for an index object, otherwise the disk cache. A flight caches its bytes
 // before it ends.
 func (s *S3FS) recheckPublished(ctx context.Context, vector *IOVector) error {
 	if s.sourcesFor(ctx, vector).indexRead {
@@ -1391,7 +1453,7 @@ func (s *S3FS) recheckPublished(ctx context.Context, vector *IOVector) error {
 			return err
 		}
 	}
-	if s.diskCache == nil {
+	if !s.readsDiskCache(vector.Policy) {
 		return nil
 	}
 	return readCache(ctx, s.diskCache, vector)
@@ -1556,9 +1618,12 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead
 	min, max, readFullObject := s.readRange(vector)
 	// The full-object policy is a disk-cache fill optimization, not a request
 	// to download unused bytes when no disk cache can retain them; an index object is
-	// cached whole only by a streamed fill.
+	// cached whole only by a streamed fill. A read of an object with a running fill of a
+	// range of it, into its cache, reads its own range, so no fill reads bytes a running
+	// fill holds.
 	if readFullObject && (forceMinimalRangeRead || s.diskCache == nil ||
-		s.tierOf(vector.Policy) == indexTier && !s.shouldStreamFullObjectToDiskCache(vector)) {
+		s.tierOf(vector.Policy) == indexTier && !s.shouldStreamFullObjectToDiskCache(vector) ||
+		s.diskCache.rangeRunning(path.File, vector.indexTier)) {
 		min, max = vector.readMinimalRange()
 		readFullObject = false
 	}

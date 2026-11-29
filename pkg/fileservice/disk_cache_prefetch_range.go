@@ -464,8 +464,10 @@ func (d *DiskCache) fetchRange(
 	}
 	f.mu.Unlock()
 
-	out := make([]byte, end-start)
+	// Each piece is read into its own buffer once its bytes are known to exist, so bytes
+	// past the end of the object are never allocated.
 	type pieceResult struct {
+		content    []byte
 		ok, cached bool
 		err        error
 	}
@@ -475,12 +477,11 @@ func (d *DiskCache) fetchRange(
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			dst := out[p.start-start : p.end-start]
 			if o := p.o; o != nil {
-				err := o.readAt(ctx, p.start, dst)
+				content, err := o.readBytes(ctx, p.start, p.end)
 				releases[i]()
 				if err == nil {
-					results[i] = pieceResult{ok: true, cached: o.caches()}
+					results[i] = pieceResult{content: content, ok: true, cached: o.caches()}
 					return
 				}
 				if err := readFailure(ctx, filePath, fromSource, err); err != nil {
@@ -489,16 +490,15 @@ func (d *DiskCache) fetchRange(
 				}
 				// A fill that caches its bytes and ended without them may have left them
 				// cached in a range.
-				if o.caches() && d.readCachedBytes(ctx, filePath, p.start, dst) {
-					results[i] = pieceResult{ok: true, cached: true}
-					return
+				if o.caches() {
+					if content, ok := d.cachedBytes(ctx, filePath, p.start, p.end); ok {
+						results[i] = pieceResult{content: content, ok: true, cached: true}
+						return
+					}
 				}
 			}
 			content, ok, cached, err := d.fetchPiece(ctx, filePath, policy, index, p.start, p.end, src)
-			if ok {
-				copy(dst, content)
-			}
-			results[i] = pieceResult{ok: ok, cached: cached, err: err}
+			results[i] = pieceResult{content: content, ok: ok, cached: cached, err: err}
 		}()
 	}
 	wg.Wait()
@@ -511,6 +511,10 @@ func (d *DiskCache) fetchRange(
 			return nil, false, false, nil
 		}
 		cached = cached && r.cached
+	}
+	out := make([]byte, 0, end-start)
+	for _, r := range results {
+		out = append(out, r.content...)
 	}
 	return out, true, cached, nil
 }
@@ -553,15 +557,17 @@ func (d *DiskCache) fetchPiece(
 	defer o.release()
 	// A fill that failed to read the bytes fails the read; one that ended without them
 	// leaves the read to the caller.
-	out := make([]byte, end-start)
-	if err := o.readAt(ctx, start, out); err != nil {
+	out, err := o.readBytes(ctx, start, end)
+	if err != nil {
 		if err := readFailure(ctx, filePath, fromSource, err); err != nil {
 			return nil, false, false, err
 		}
 		// A fill that caches its bytes and ended without them may have found them cached
 		// in a range.
-		if o.caches() && d.readCachedBytes(ctx, filePath, start, out) {
-			return out, true, true, nil
+		if o.caches() {
+			if out, ok := d.cachedBytes(ctx, filePath, start, end); ok {
+				return out, true, true, nil
+			}
 		}
 		return nil, false, false, nil
 	}
@@ -628,6 +634,22 @@ func (d *DiskCache) readFromFlights(ctx context.Context, filePath string, vector
 // disk cache holds of them: the smallest cached range holding them, or the cached ranges
 // holding them together while no delete of the object is counted meanwhile. It reports
 // whether it read them.
+// cachedBytes returns the bytes [start, end) of the object at filePath from cached
+// ranges, allocated only when cached ranges cover them.
+func (d *DiskCache) cachedBytes(ctx context.Context, filePath string, start, end int64) ([]byte, bool) {
+	key := d.objectKey(filePath)
+	if _, ok := smallestContaining(d.ranges.of(key), start, end-start, nil); !ok {
+		if _, ok := d.ranges.covering(key, start, end-start); !ok {
+			return nil, false
+		}
+	}
+	out := make([]byte, end-start)
+	if !d.readCachedBytes(ctx, filePath, start, out) {
+		return nil, false
+	}
+	return out, true
+}
+
 func (d *DiskCache) readCachedBytes(ctx context.Context, filePath string, offset int64, dst []byte) bool {
 	key, end := d.objectKey(filePath), offset+int64(len(dst))
 	if r, ok := smallestContaining(d.ranges.of(key), offset, int64(len(dst)), nil); ok && d.cache.Contains(r.diskPath) {
@@ -781,6 +803,8 @@ type cacheFill struct {
 	// the server counts it among its background fills; counted while it is counted among
 	// the runs the closing of the cache waits for.
 	queued, running, background, counted bool
+	// prefetched is set on a whole fill PrefetchFile made.
+	prefetched bool
 	// kept is set on one a read started that a prefetch relies on. handedOff is set once
 	// its file is handed to its publisher: it stays registered until the file is
 	// published. done is set once it ended.
@@ -919,6 +943,37 @@ func (p *cacheFill) release() {
 // readAt waits until p began its download, then reads its bytes [off, off+len(dst)) of
 // the object into dst as they arrive. It returns the error p failed with, ctx's, or
 // errPrefetchMissed when it ended without them.
+// readBytes returns the bytes [off, end) of p once p wrote them; it allocates them only
+// then, so a range past the end of the object is not allocated. It fails as readAt does.
+func (p *cacheFill) readBytes(ctx context.Context, off, end int64) ([]byte, error) {
+	select {
+	case <-p.ready:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	o := p.joinableDownload()
+	if o == nil {
+		return nil, errPrefetchMissed
+	}
+	if _, covered := o.waitFor(ctx, off-p.start, end-p.start); !covered {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := o.failure(off-p.start, end-p.start); err != nil {
+			return nil, err
+		}
+		return nil, errPrefetchMissed
+	}
+	out := make([]byte, end-off)
+	if read, _ := readDownload(ctx, o, off-p.start, out); !read {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, errPrefetchMissed
+	}
+	return out, nil
+}
+
 func (p *cacheFill) readAt(ctx context.Context, off int64, dst []byte) error {
 	select {
 	case <-p.ready:
@@ -1351,8 +1406,17 @@ func (d *DiskCache) newWholeObject(ctx context.Context, diskPath string, index b
 	}
 	p := &cacheFill{d: d, diskPath: diskPath, index: index, end: math.MaxInt64, whole: true, pos: -1, deletes: &deletes,
 		ready: make(chan struct{}), endedCh: make(chan struct{}), promoted: make(chan struct{})}
+	p.prefetched = ctx.Value(prefetchFileKey{}) != nil
 	p.setContext(ctx)
 	return p
+}
+
+type prefetchFileKey struct{}
+
+// withPrefetchFile returns ctx under which the whole fill a write of a file makes is one
+// PrefetchFile made.
+func withPrefetchFile(ctx context.Context) context.Context {
+	return context.WithValue(ctx, prefetchFileKey{}, true)
 }
 
 // newContentFill returns the unregistered fill of the whole object at diskPath from the

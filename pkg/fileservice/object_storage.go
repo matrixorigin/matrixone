@@ -162,6 +162,13 @@ func (p *writePart) release() {
 // temporary file. It returns io.EOF, with the part, when r ends within it.
 func readWritePart(ctx context.Context, w partWriter, r io.Reader, size, partSize int64) (*writePart, error) {
 	p := &writePart{w: w, class: requestClassOf(ctx)}
+	// The part's buffer or file is released unless the part is returned.
+	returned := false
+	defer func() {
+		if !returned {
+			p.release()
+		}
+	}()
 	var err error
 	if charge := partBufferCharge(size, partSize); w.takeMemory(charge, p.class) {
 		p.charge = charge
@@ -179,9 +186,9 @@ func readWritePart(ctx context.Context, w partWriter, r io.Reader, size, partSiz
 		p.n, err = io.CopyN(p.file, r, size)
 	}
 	if err != nil && !errors.Is(err, io.EOF) {
-		p.release()
 		return nil, err
 	}
+	returned = true
 	return p, err
 }
 
@@ -203,7 +210,6 @@ func createUnlinkedTemp(pattern string) (*os.File, error) {
 // last part; its error, or a failed upload, cancels the parts under way.
 func uploadParts(ctx context.Context, w partWriter, key, uploadID string, options ParallelMultipartOption, next func() (io.ReaderAt, int64, func(), error)) ([]multipartPart, error) {
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	var (
 		parts    []multipartPart
 		mu       sync.Mutex
@@ -211,6 +217,11 @@ func uploadParts(ctx context.Context, w partWriter, key, uploadID string, option
 		firstErr error
 		num      int32
 	)
+	// The parts under way are canceled and joined on every return.
+	defer func() {
+		cancel()
+		wg.Wait()
+	}()
 	setErr := func(err error) {
 		mu.Lock()
 		if firstErr == nil {
@@ -308,8 +319,10 @@ func multipartUpload(ctx context.Context, w partWriter, key string, options Para
 		return err
 	}
 	uploadID := created.id
+	// The upload is aborted unless it completes.
+	completed := false
 	defer func() {
-		if err != nil {
+		if !completed {
 			abortCtx, abortCancel := context.WithTimeout(context.WithoutCancel(ctx), multipartAbortTimeout)
 			defer abortCancel()
 			_, abortErr := w.Do(abortCtx, abortMultipartRequest{key: key, uploadID: uploadID})
@@ -320,8 +333,11 @@ func multipartUpload(ctx context.Context, w partWriter, key string, options Para
 	if err != nil {
 		return err
 	}
-	_, err = w.Do(ctx, completeMultipartRequest{key: key, uploadID: uploadID, parts: parts})
-	return err
+	if _, err = w.Do(ctx, completeMultipartRequest{key: key, uploadID: uploadID, parts: parts}); err != nil {
+		return err
+	}
+	completed = true
+	return nil
 }
 
 // writeParts writes r as the object key: with one put when it ends within its first part,

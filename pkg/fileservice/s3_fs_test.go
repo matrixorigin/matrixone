@@ -6341,3 +6341,43 @@ func TestWriteThroughDoesNotCopyWholeInput(t *testing.T) {
 		})
 	}
 }
+
+func TestCanceledReadKeepsAnExistingOutputStream(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reuse bool
+	}{
+		{"fresh_output", false},
+		{"existing_output", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			fs, _, data := newPrefetchRangeFS(t, 0, 64)
+			fs.server.raw = newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
+			var original io.ReadCloser
+			live := &IOVector{FilePath: "object", Policy: SkipAllCache,
+				Entries: []IOEntry{{Size: 8, ReadCloserForRead: &original}}}
+			require.NoError(t, fs.Read(ctx, live))
+			require.NotNil(t, original)
+			defer original.Close()
+
+			var output io.ReadCloser
+			if tc.reuse {
+				output = original
+			}
+			canceled, cancel := context.WithCancel(ctx)
+			cancel()
+			rejected := &IOVector{FilePath: "object", Policy: SkipAllCache,
+				Entries: []IOEntry{{Size: 8, ReadCloserForRead: &output}}}
+			require.ErrorIs(t, fs.Read(canceled, rejected), context.Canceled)
+			got, err := io.ReadAll(original)
+			require.NoError(t, err, "the canceled read must leave the previously delivered stream usable")
+			require.Equal(t, data[:8], got)
+			if tc.reuse {
+				require.Same(t, original, output)
+			} else {
+				require.Nil(t, output)
+			}
+		})
+	}
+}

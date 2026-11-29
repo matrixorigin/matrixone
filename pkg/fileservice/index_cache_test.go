@@ -31,6 +31,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -2952,6 +2953,97 @@ func TestCanceledIndexDeleteOrdersAfterQueuedPut(t *testing.T) {
 			defer closeFiles(files)
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound),
 				"the queued Put survived Delete: Open returned %d files, err=%v", len(files), err)
+		})
+	}
+}
+
+func TestCompetingIndexPutsKeepRequestedFiles(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		secondFile string
+		wantWrites int
+	}{
+		{"same_file_set", "vector", 1},
+		{"different_file_sets", "manifest", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				fs, _, _ := newIndexObjectFS(t, true)
+				cache := fs.IndexFileCache()
+				<-cache.disk.load.done
+				atPublish, proceed := make(chan struct{}), make(chan struct{})
+				release := sync.OnceFunc(func() { close(proceed) })
+				defer release()
+				var calls atomic.Int64
+				cache.disk.hooks.beforeFilePublication = func() {
+					if calls.Add(1) == 1 {
+						close(atPublish)
+						<-proceed
+					}
+				}
+
+				type result struct {
+					written bool
+					err     error
+				}
+				put := func(file string) <-chan result {
+					done := make(chan result, 1)
+					go func() {
+						written, err := cache.Put(context.Background(), "entry", []IndexCacheFile{
+							indexCacheBytes(file, []byte(file)),
+						})
+						done <- result{written, err}
+					}()
+					return done
+				}
+				first := put("vector")
+				<-atPublish
+				second := put(tc.secondFile)
+				synctest.Wait()
+				release()
+				a, b := <-first, <-second
+				require.NoError(t, a.err)
+				require.NoError(t, b.err)
+				writes := 0
+				for _, r := range []result{a, b} {
+					if r.written {
+						writes++
+					}
+				}
+				require.Equal(t, tc.wantWrites, writes,
+					"puts for vector and %s returned written=%t and written=%t", tc.secondFile, a.written, b.written)
+			})
+		})
+	}
+}
+
+func TestIndexReadDoesNotUseTableCache(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		warmDisk bool
+	}{
+		{"cold_table_cache", false},
+		{"warm_table_cache", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			fs, _, data := newIndexObjectFS(t, true)
+			if tc.warmDisk {
+				require.NoError(t, fs.diskCache.setFileContent(ctx, "object", data, false))
+			}
+			storage := newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
+			fs.server.raw = storage
+			vector := &IOVector{FilePath: "object", Policy: IndexFileObject | SkipMemoryCache,
+				Entries: []IOEntry{{Offset: 16, Size: 8}}}
+			defer vector.Release()
+			require.NoError(t, fs.Read(ctx, vector))
+			require.Equal(t, data[16:24], vector.Entries[0].Data)
+			waitFillsIdle(t, fs.diskCache)
+			flushPublishers(fs)
+			_, _, requests := storage.counts(fs.pathToKey("object"))
+			require.True(t, fs.indexObjectHeld("object"),
+				"the index read left the index-file cache empty after %d storage reads", requests)
+			require.Equal(t, 1, requests)
 		})
 	}
 }

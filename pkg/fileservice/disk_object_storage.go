@@ -262,11 +262,13 @@ func (d *diskObjectStorage) stage(ctx context.Context, key string, r io.Reader, 
 	if err != nil {
 		return "", err
 	}
+	staged := false
 	defer func() {
 		if closeErr := tempFile.Close(); closeErr != nil && !errors.Is(closeErr, os.ErrClosed) {
 			err = errors.Join(err, closeErr)
 		}
-		if err != nil {
+		// The file is removed unless its path is returned.
+		if !staged {
 			if removeErr := os.Remove(tempFile.Name()); removeErr != nil && !os.IsNotExist(removeErr) {
 				err = errors.Join(err, removeErr)
 			}
@@ -287,6 +289,7 @@ func (d *diskObjectStorage) stage(ctx context.Context, key string, r io.Reader, 
 	if err := tempFile.Close(); err != nil {
 		return "", err
 	}
+	staged = true
 	return tempFile.Name(), nil
 }
 

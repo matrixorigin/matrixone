@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -3007,6 +3008,80 @@ func TestWholePrefetchWaitsForRunningRangeFill(t *testing.T) {
 			_, peak, _ := storage.counts("object")
 			require.Equal(t, 1, peak)
 			unblock()
+		})
+	}
+}
+
+func TestWholeReadDoesNotDuplicateRunningRange(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		policy Policy
+	}{
+		{"exact_read", ExactColumnsRead},
+		{"default_whole_read", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const size, offset, length = 128 << 10, 32 << 10, 16 << 10
+			fs, _, data := newPrefetchRangeFS(t, 0, size)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			key := fs.pathToKey("object")
+			storage := newBlackBoxStorage(fs.server.raw, func(_ string, start int64) bool { return start == offset })
+			fs.server.raw = storage
+			defer close(storage.gate)
+			require.NoError(t, fs.PrefetchObject(ctx, ObjectPrefetch{FilePath: "object", Size: length,
+				Ranges: []PrefetchRange{{Offset: offset, Size: length}}}))
+			require.Eventually(t, func() bool {
+				running, _, _ := storage.counts(key)
+				return running == 1
+			}, time.Second, time.Millisecond, "the background range must be in flight")
+
+			vector := &IOVector{FilePath: "object", Policy: tc.policy | SkipMemoryCache,
+				Entries: []IOEntry{{Size: 8}}}
+			defer vector.Release()
+			require.NoError(t, fs.Read(ctx, vector))
+			require.Equal(t, data[:8], vector.Entries[0].Data)
+
+			storage.mu.Lock()
+			ranges := append([][2]int64(nil), storage.ranges...)
+			storage.mu.Unlock()
+			require.GreaterOrEqual(t, len(ranges), 2)
+			require.Equal(t, [2]int64{offset, offset + length}, ranges[0])
+			for _, r := range ranges[1:] {
+				require.False(t, r[0] < offset+length && (r[1] < 0 || r[1] > offset),
+					"second request %v overlaps the still-running range %v", r, ranges[0])
+			}
+		})
+	}
+}
+
+func TestLargeOutOfBoundsReadReturnsEOF(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size int64
+	}{
+		{"ordinary_past_end", 65},
+		{"largest_valid_end", math.MaxInt64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, _, _ := newPrefetchRangeFS(t, 0, 64)
+			fs.server.raw = newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
+			vector := &IOVector{FilePath: "object", Policy: ExactColumnsRead | SkipMemoryCache,
+				Entries: []IOEntry{{Size: tc.size}}}
+			defer vector.Release()
+			var err error
+			func() {
+				defer func() {
+					if caught := recover(); caught != nil {
+						t.Errorf("read of %d bytes from a 64-byte object panicked: %v", tc.size, caught)
+					}
+				}()
+				err = fs.Read(context.Background(), vector)
+			}()
+			if !t.Failed() {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrUnexpectedEOF), "expected unexpected EOF, got %v", err)
+			}
 		})
 	}
 }

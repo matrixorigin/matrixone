@@ -424,6 +424,15 @@ func (d *DiskCache) startFillsLocked() {
 	}
 }
 
+// rangeRunning reports whether a fill of a range of the object at filePath, into the
+// index-file cache when index is set, otherwise into the disk cache, is running.
+func (d *DiskCache) rangeRunning(filePath string, index bool) bool {
+	f := &d.prefetchObjects
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.rangeRunningLocked(&cacheFill{diskPath: d.objectKey(filePath), index: index})
+}
+
 // rangeRunningLocked reports whether a fill of a range of the object of p, into the
 // cache of p, is running.
 func (f *prefetchObjects) rangeRunningLocked(p *cacheFill) bool {
@@ -570,7 +579,7 @@ func (s *S3FS) joinFills(ctx context.Context, vector *IOVector, src readSources)
 }
 
 // dropFills ends the waiting fills of the object at filePath into both caches and stops
-// the running ones a prefetch made.
+// the running ones a prefetch or PrefetchFile made.
 func (d *DiskCache) dropFills(filePath string) {
 	key := d.objectKey(filePath)
 	f := &d.prefetchObjects
@@ -579,7 +588,7 @@ func (d *DiskCache) dropFills(filePath string) {
 	for _, p := range slices.Clone(f.m[key]) {
 		if p.pos >= 0 {
 			d.endLocked(p, nil)
-		} else if p.queued {
+		} else if p.queued || p.prefetched {
 			p.stop()
 		}
 	}

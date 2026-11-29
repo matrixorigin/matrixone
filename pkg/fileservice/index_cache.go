@@ -1091,20 +1091,32 @@ func (d *DiskCache) publishDir(ctx context.Context, diskPath, tmp string, mark u
 	}
 	// The hold is checked under the lock that sets it, so no publication starts once it is
 	// set. A delete of the entry queued later removes it.
-	d.trash.mu.Lock()
-	held := d.trashHoldsPublicationsLocked() || mark > 0 && d.deletes.since(diskPath, mark-1)
-	var renameErr error
-	if !held {
-		renameErr = os.Rename(tmp, diskPath)
+	rename := func() (held bool, err error) {
+		d.trash.mu.Lock()
+		defer d.trash.mu.Unlock()
+		if d.trashHoldsPublicationsLocked() || mark > 0 && d.deletes.since(diskPath, mark-1) {
+			return true, nil
+		}
+		err = os.Rename(tmp, diskPath)
 		d.files.changed(diskPath)
+		return false, err
 	}
-	d.trash.mu.Unlock()
+	held, renameErr := rename()
+	// An entry another publication put there without the files is incomplete and replaced.
+	if renameErr != nil && !cacheDirHasFiles(diskPath, files) {
+		if _, statErr := cacheDirSize(diskPath); statErr == nil {
+			if err := d.removeEntry(diskPath); err != nil {
+				return false, err
+			}
+			held, renameErr = rename()
+		}
+	}
 	if held {
 		return false, nil
 	}
 	if err := renameErr; err != nil {
-		if existing, statErr := cacheDirSize(diskPath); statErr == nil {
-			// published by another cache instance on the same directory
+		if existing, statErr := cacheDirSize(diskPath); statErr == nil && cacheDirHasFiles(diskPath, files) {
+			// published with the files by another publication or cache instance
 			if !d.cache.Contains(diskPath) {
 				d.cache.Set(ctx, diskPath, struct{}{}, existing)
 			}
@@ -1553,6 +1565,12 @@ func (s *S3FS) indexObjectReadable(policy Policy) bool {
 // cache.
 func (s *S3FS) indexObjectFillable(policy Policy) bool {
 	return s.indexObject(policy) && policy&SkipCacheWrites != SkipCacheWrites
+}
+
+// readsDiskCache reports whether a read under policy reads the disk cache: a read of an
+// index object the index-file cache keeps reads that cache only.
+func (s *S3FS) readsDiskCache(policy Policy) bool {
+	return s.diskCache != nil && s.tierOf(policy) != indexTier
 }
 
 // cacheTier is the cache on disk the bytes a read takes from object storage are cached in.

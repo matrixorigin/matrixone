@@ -19,7 +19,9 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -334,6 +336,245 @@ func TestWritePartKeepsReaderError(t *testing.T) {
 			require.ErrorIs(t, err, io.ErrUnexpectedEOF, "put data %q", storage.puts["object"])
 			require.Empty(t, storage.puts)
 			require.Zero(t, fs.server.memoryInUse()[foregroundRequest])
+		})
+	}
+}
+
+type writeSourceFunc func([]byte) (int, error)
+
+func (f writeSourceFunc) Read(b []byte) (int, error) { return f(b) }
+
+func TestAbandonedDiskWriteRemovesStagingFile(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		goexit bool
+	}{
+		{"reader_error", false},
+		{"reader_goexit", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			bucket := t.TempDir()
+			fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: bucket},
+				CacheConfig{}, nil, true, false)
+			require.NoError(t, err)
+			t.Cleanup(func() { fs.Close(ctx) })
+
+			sourceErr := errors.New("reader failed")
+			started := false
+			source := writeSourceFunc(func([]byte) (int, error) {
+				started = true
+				if tc.goexit {
+					runtime.Goexit()
+				}
+				return 0, sourceErr
+			})
+			done := make(chan struct{})
+			var writeErr error
+			go func() {
+				defer close(done)
+				writeErr = fs.Write(ctx, IOVector{FilePath: "object", Policy: SkipAllCache,
+					Entries: []IOEntry{{Size: -1, ReaderForWrite: source}}})
+			}()
+			<-done
+			require.True(t, started)
+			if !tc.goexit {
+				require.ErrorIs(t, writeErr, sourceErr)
+			}
+			files, err := os.ReadDir(bucket)
+			require.NoError(t, err)
+			for _, file := range files {
+				require.False(t, strings.HasSuffix(file.Name(), ".mofstemp"),
+					"abandoned write left staging file %q in the object directory", file.Name())
+			}
+		})
+	}
+}
+
+func TestAbandonedWritePartReleasesMemory(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		goexit bool
+	}{
+		{"reader_error", false},
+		{"reader_goexit", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			const budget = 64 << 10
+			fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: t.TempDir(),
+				ObjectStorageMemory: budget}, CacheConfig{}, nil, true, false)
+			require.NoError(t, err)
+			t.Cleanup(func() { fs.Close(ctx) })
+			fs.server.raw = newProbeParts(newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false }))
+
+			sourceErr := errors.New("part reader failed")
+			var chargeDuringRead [2]int64
+			source := writeSourceFunc(func([]byte) (int, error) {
+				chargeDuringRead = fs.server.memoryInUse()
+				if tc.goexit {
+					runtime.Goexit()
+				}
+				return 0, sourceErr
+			})
+			done := make(chan struct{})
+			var writeErr error
+			go func() {
+				defer close(done)
+				writeErr = fs.Write(ctx, IOVector{FilePath: "object", Policy: SkipAllCache,
+					Entries: []IOEntry{{Size: 8, ReaderForWrite: source}}})
+			}()
+			<-done
+			require.Equal(t, [2]int64{budget, 0}, chargeDuringRead)
+			if !tc.goexit {
+				require.ErrorIs(t, writeErr, sourceErr)
+			}
+			require.Zero(t, heldRoom(fs.server))
+			require.Equal(t, [2]int64{}, fs.server.memoryInUse(), "the ended write still owns the entire memory budget")
+		})
+	}
+}
+
+type abortRecordingParts struct {
+	probeParts
+	created chan struct{}
+	aborted chan struct{}
+}
+
+func (s *abortRecordingParts) createMultipart(ctx context.Context, key string, expire *time.Time) (string, error) {
+	close(s.created)
+	return s.probeParts.createMultipart(ctx, key, expire)
+}
+
+func (s *abortRecordingParts) abortMultipart(ctx context.Context, key, uploadID string) error {
+	close(s.aborted)
+	return s.probeParts.abortMultipart(ctx, key, uploadID)
+}
+
+func TestAbandonedMultipartUploadIsAborted(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		goexit bool
+	}{
+		{"reader_error", false},
+		{"reader_goexit", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: t.TempDir(),
+				ObjectStorageMemory: 1}, CacheConfig{}, nil, true, false)
+			require.NoError(t, err)
+			t.Cleanup(func() { fs.Close(ctx) })
+			storage := &abortRecordingParts{
+				probeParts: probeParts{newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })},
+				created:    make(chan struct{}),
+				aborted:    make(chan struct{}),
+			}
+			fs.server.raw = storage
+			sourceErr := errors.New("multipart source failed after the first part")
+			remaining := writePartSize
+			source := writeSourceFunc(func(p []byte) (int, error) {
+				if remaining > 0 {
+					n := min(int64(len(p)), remaining)
+					clear(p[:n])
+					remaining -= n
+					return int(n), nil
+				}
+				if tc.goexit {
+					runtime.Goexit()
+				}
+				return 0, sourceErr
+			})
+			done := make(chan struct{})
+			var writeErr error
+			go func() {
+				defer close(done)
+				writeErr = fs.Write(ctx, IOVector{FilePath: "object", Policy: SkipAllCache,
+					Entries: []IOEntry{{Size: -1, ReaderForWrite: source}}})
+			}()
+			<-done
+			select {
+			case <-storage.created:
+			default:
+				t.Fatal("the upload never reached multipart creation")
+			}
+			if !tc.goexit {
+				require.ErrorIs(t, writeErr, sourceErr)
+			}
+			select {
+			case <-storage.aborted:
+			default:
+				t.Error("the write goroutine exited with a live multipart upload")
+			}
+		})
+	}
+}
+
+func TestStreamingWriteCacheCopyFitsMemoryBudget(t *testing.T) {
+	const payloadSize = 16 << 20
+	const budget = 64 << 10
+	for _, tc := range []struct {
+		name   string
+		policy Policy
+	}{
+		{"skip_disk_cache_write", SkipDiskCacheWrites},
+		{"cache_write_enabled", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			fs, _, _ := newPrefetchRangeFS(t, 0, 64)
+			fs.server.raw = fs.rawStorage // Exercise the disk backend's concrete staging path.
+			fs.server.memoryLimit = budget
+			flushPublishers(fs)
+			reachedEOF, finish := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(finish) })
+			defer release()
+			remaining := int64(payloadSize)
+			source := writeSourceFunc(func(p []byte) (int, error) {
+				if remaining == 0 {
+					close(reachedEOF)
+					<-finish
+					return 0, io.EOF
+				}
+				n := min(int64(len(p)), remaining)
+				clear(p[:n])
+				remaining -= n
+				return int(n), nil
+			})
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			done := make(chan error, 1)
+			go func() {
+				done <- fs.Write(ctx, IOVector{FilePath: "stream", Policy: tc.policy | SkipMemoryCache,
+					Entries: []IOEntry{{Size: -1, ReaderForWrite: source}}})
+			}()
+			select {
+			case <-reachedEOF:
+			case err := <-done:
+				t.Fatalf("write ended before consuming the stream: %v", err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("write never reached the end of the stream")
+			}
+			runtime.ReadMemStats(&after)
+			used := fs.server.memoryInUse()
+			release()
+			require.NoError(t, <-done)
+			// Allow several MiB for staging scratch space and unrelated process allocations.
+			allocated := after.TotalAlloc - before.TotalAlloc
+			require.Less(t, allocated, uint64(payloadSize/2),
+				"a %d-byte write allocated %d heap bytes before publication with a %d-byte budget and charges %v", payloadSize, allocated, budget, used)
+			if tc.policy == 0 {
+				flushPublishers(fs)
+				g := newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
+				fs.server.raw = g
+				vec := &IOVector{FilePath: "stream", Policy: SkipMemoryCache,
+					Entries: []IOEntry{{Offset: payloadSize - 8, Size: 8}}}
+				require.NoError(t, fs.Read(ctx, vec))
+				require.Equal(t, make([]byte, 8), vec.Entries[0].Data)
+				vec.Release()
+				_, _, opens := g.counts(fs.pathToKey("stream"))
+				require.Zero(t, opens, "the disk cache serves the written bytes")
+			}
 		})
 	}
 }
