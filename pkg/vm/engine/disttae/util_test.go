@@ -61,7 +61,7 @@ func TestLinearSearchOffsetByValFactory_Varchar(t *testing.T) {
 	require.NoError(t, vector.AppendBytes(target, []byte("charlie"), false, mp))
 	require.NoError(t, vector.AppendBytes(target, []byte("dave"), false, mp))
 
-	hits := searchFn(target)
+	hits := runSearch(t, searchFn, target)
 	require.Empty(t, hits, "should not match when target has different values")
 
 	// Target vector that contains one of the keys
@@ -70,7 +70,7 @@ func TestLinearSearchOffsetByValFactory_Varchar(t *testing.T) {
 	require.NoError(t, vector.AppendBytes(target2, []byte("bob"), false, mp))
 	require.NoError(t, vector.AppendBytes(target2, []byte("dave"), false, mp))
 
-	hits2 := searchFn(target2)
+	hits2 := runSearch(t, searchFn, target2)
 	require.Equal(t, []int64{1}, hits2, "should match 'bob' at index 1")
 
 	keys.Free(mp)
@@ -93,13 +93,13 @@ func narrowArrayLinearSearch[T types.ArrayElement](t *testing.T, mp *mpool.MPool
 	// target with no matching key
 	target := vector.NewVec(typ, mp)
 	require.NoError(t, vector.AppendArray[T](target, c, false, mp))
-	require.Empty(t, searchFn(target))
+	require.Empty(t, runSearch(t, searchFn, target))
 
 	// target containing key b at index 1
 	target2 := vector.NewVec(typ, mp)
 	require.NoError(t, vector.AppendArray[T](target2, c, false, mp))
 	require.NoError(t, vector.AppendArray[T](target2, b, false, mp))
-	require.Equal(t, []int64{1}, searchFn(target2))
+	require.Equal(t, []int64{1}, runSearch(t, searchFn, target2))
 
 	keys.Free(mp)
 	target.Free(mp)
@@ -135,14 +135,14 @@ func TestLinearSearchOffsetByValFactory_Int64(t *testing.T) {
 	require.NoError(t, vector.AppendFixed(target, int64(5), false, mp))
 	require.NoError(t, vector.AppendFixed(target, int64(15), false, mp))
 
-	require.Empty(t, searchFn(target))
+	require.Empty(t, runSearch(t, searchFn, target))
 
 	target2 := vector.NewVec(types.T_int64.ToType(), mp)
 	require.NoError(t, vector.AppendFixed(target2, int64(20), false, mp))
 	require.NoError(t, vector.AppendFixed(target2, int64(30), false, mp))
 	require.NoError(t, vector.AppendFixed(target2, int64(10), false, mp))
 
-	require.Equal(t, []int64{0, 2}, searchFn(target2))
+	require.Equal(t, []int64{0, 2}, runSearch(t, searchFn, target2))
 
 	keys.Free(mp)
 	target.Free(mp)

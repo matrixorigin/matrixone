@@ -44,7 +44,7 @@ func TestVarlenBinarySearchOffsetByValFactorySmallSet(t *testing.T) {
 	vals := [][]byte{[]byte("aa"), []byte("ac"), []byte("ac"), []byte("az")}
 	fn := VarlenBinarySearchOffsetByValFactory(vals)
 
-	require.Equal(t, []int64{0, 1, 3, 4}, fn(vec))
+	require.Equal(t, []int64{0, 1, 3, 4}, searchRows(fn, vec))
 }
 
 func TestVarlenBinarySearchOffsetByValFactoryLargeSet(t *testing.T) {
@@ -84,7 +84,7 @@ func TestVarlenBinarySearchOffsetByValFactoryLargeSet(t *testing.T) {
 	}
 
 	fn := VarlenBinarySearchOffsetByValFactory(targets)
-	require.Equal(t, expected, fn(vec))
+	require.Equal(t, expected, searchRows(fn, vec))
 }
 
 func TestVarlenBinarySearchOffsetByValFactoryEmptyInputs(t *testing.T) {
@@ -97,14 +97,14 @@ func TestVarlenBinarySearchOffsetByValFactoryEmptyInputs(t *testing.T) {
 	defer vec.Free(mp)
 
 	fn := VarlenBinarySearchOffsetByValFactory(nil)
-	require.Nil(t, fn(vec))
+	require.Nil(t, searchRows(fn, vec))
 
 	require.NoError(t, AppendBytes(vec, []byte("a"), false, mp))
 	fn = VarlenBinarySearchOffsetByValFactory(nil)
-	require.Nil(t, fn(vec))
+	require.Nil(t, searchRows(fn, vec))
 
 	fn = VarlenBinarySearchOffsetByValFactory([][]byte{[]byte("b")})
-	require.Len(t, fn(vec), 0)
+	require.Len(t, searchRows(fn, vec), 0)
 }
 
 func BenchmarkVarlenBinarySearchOffsetByValFactory(b *testing.B) {
@@ -167,7 +167,7 @@ func BenchmarkVarlenBinarySearchOffsetByValFactory(b *testing.B) {
 		b.Run(tc.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
-				_ = fn(vec)
+				_ = searchRows(fn, vec)
 			}
 		})
 	}
@@ -212,7 +212,7 @@ func TestOrderedBinarySearchOffsetByValFactoryWithDuplicates(t *testing.T) {
 		}
 	}
 
-	require.Equal(t, expected, fn(vec))
+	require.Equal(t, expected, searchRows(fn, vec))
 }
 
 func TestFixedSizedBinarySearchOffsetByValFactoryWithDuplicates(t *testing.T) {
@@ -259,7 +259,7 @@ func TestFixedSizedBinarySearchOffsetByValFactoryWithDuplicates(t *testing.T) {
 		}
 	}
 
-	require.Equal(t, expected, fn(vec))
+	require.Equal(t, expected, searchRows(fn, vec))
 }
 
 func TestVarlenBinarySearchOffsetByValFactoryWithDuplicateNumbers(t *testing.T) {
@@ -306,7 +306,7 @@ func TestVarlenBinarySearchOffsetByValFactoryWithDuplicateNumbers(t *testing.T) 
 		}
 	}
 
-	require.Equal(t, expected, fn(vec))
+	require.Equal(t, expected, searchRows(fn, vec))
 }
 
 func TestOrderedLinearSearchEqualityAndComparator(t *testing.T) {
@@ -318,7 +318,7 @@ func TestOrderedLinearSearchEqualityAndComparator(t *testing.T) {
 		require.NoError(t, AppendFixed(vec, value, false, mp))
 	}
 	values := []float64{0, 2, 2, math.NaN()}
-	require.Equal(t, []int64{1, 2, 4}, OrderedLinearSearchOffsetByValFactory(values, nil)(vec))
+	require.Equal(t, []int64{1, 2, 4}, searchRows(OrderedLinearSearchOffsetByValFactory(values, nil), vec))
 	// A deliberately asymmetric comparator proves argument order is preserved.
 	compare := func(row, candidate float64) int {
 		if row == candidate-2 {
@@ -326,13 +326,13 @@ func TestOrderedLinearSearchEqualityAndComparator(t *testing.T) {
 		}
 		return 1
 	}
-	require.Equal(t, []int64{0, 1, 2}, OrderedLinearSearchOffsetByValFactory(values, compare)(vec))
-	require.Nil(t, OrderedLinearSearchOffsetByValFactory[float64](nil, nil)(vec))
-	require.Nil(t, OrderedLinearSearchOffsetByValFactory[float64](nil, compare)(vec))
+	require.Equal(t, []int64{0, 1, 2}, searchRows(OrderedLinearSearchOffsetByValFactory(values, compare), vec))
+	require.Nil(t, searchRows(OrderedLinearSearchOffsetByValFactory[float64](nil, nil), vec))
+	require.Nil(t, searchRows(OrderedLinearSearchOffsetByValFactory[float64](nil, compare), vec))
 	empty := NewVec(types.T_float64.ToType(), mp)
 	t.Cleanup(func() { empty.Free(mp) })
-	require.Nil(t, OrderedLinearSearchOffsetByValFactory(values, nil)(empty))
-	require.Nil(t, OrderedLinearSearchOffsetByValFactory(values, compare)(empty))
+	require.Nil(t, searchRows(OrderedLinearSearchOffsetByValFactory(values, nil), empty))
+	require.Nil(t, searchRows(OrderedLinearSearchOffsetByValFactory(values, compare), empty))
 }
 
 // Galloping prefix-IN search (CollectOffsetsByPrefixInFactory) against the
@@ -393,8 +393,8 @@ func TestCollectOffsetsByPrefixInGallopMatchesLinear(t *testing.T) {
 		lvec := buildSortedBytesVec(t, mp, lvals)
 		rvec := buildSortedBytesVec(t, mp, rvals)
 
-		got := CollectOffsetsByPrefixInFactory(rvec)(lvec)
-		want := LinearCollectOffsetsByPrefixInFactory(rvec)(lvec)
+		got := searchRows(CollectOffsetsByPrefixInFactory(rvec), lvec)
+		want := searchRows(LinearCollectOffsetsByPrefixInFactory(rvec), lvec)
 		require.Equalf(t, normInt64(want), normInt64(got),
 			"round %d\n lvals=%q\n rvals=%q", round, lvals, rvals)
 
@@ -475,7 +475,7 @@ func TestCollectOffsetsByPrefixInGallopEqualsMergeAnyNeedleOrder(t *testing.T) {
 		lvec := buildSortedBytesVec(t, mp, lvals)
 		rvec := buildSortedBytesVec(t, mp, rvals) // helper appends as-is; "sorted" name aside
 
-		got := CollectOffsetsByPrefixInFactory(rvec)(lvec)
+		got := searchRows(CollectOffsetsByPrefixInFactory(rvec), lvec)
 		want := mergeRefByPrefixIn(rvec, lvec)
 		require.Equalf(t, normInt64(want), normInt64(got),
 			"round %d (rvec sorted=%v)\n lvals=%q\n rvals=%q", round, round%2 == 0, lvals, rvals)
@@ -557,10 +557,10 @@ func TestCollectOffsetsByPrefixInGallopEdgeCases(t *testing.T) {
 			defer lvec.Free(mp)
 			defer rvec.Free(mp)
 
-			got := CollectOffsetsByPrefixInFactory(rvec)(lvec)
+			got := searchRows(CollectOffsetsByPrefixInFactory(rvec), lvec)
 			require.Equal(t, c.expect, normInt64(got))
 			// cross-check against the oracle too
-			want := LinearCollectOffsetsByPrefixInFactory(rvec)(lvec)
+			want := searchRows(LinearCollectOffsetsByPrefixInFactory(rvec), lvec)
 			require.Equal(t, normInt64(want), normInt64(got))
 		})
 	}
@@ -587,10 +587,10 @@ func TestCollectOffsetsByPrefixEqFactory(t *testing.T) {
 	fn2 := CollectOffsetsByPrefixEqFactory(prefix2)
 	fn3 := CollectOffsetsByPrefixEqFactory(prefix3)
 	fn4 := CollectOffsetsByPrefixEqFactory(prefix4)
-	off1 := fn1(v1)
-	off2 := fn2(v1)
-	off3 := fn3(v1)
-	off4 := fn4(v1)
+	off1 := searchRows(fn1, v1)
+	off2 := searchRows(fn2, v1)
+	off3 := searchRows(fn3, v1)
+	off4 := searchRows(fn4, v1)
 	require.Equal(t, 0, len(off1))
 	require.Equal(t, []int64{2, 3, 4}, off2)
 	require.Equal(t, 0, len(off3))
@@ -624,15 +624,15 @@ func TestCollectOffsetsByPrefixBetweenFactory(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			left, right := []byte(tc.left), []byte(tc.right)
-			got := CollectOffsetsByPrefixBetweenFactory(left, right)(v1)
+			got := searchRows(CollectOffsetsByPrefixBetweenFactory(left, right), v1)
 			require.Equal(t, tc.want, got)
-			require.Equal(t, LinearCollectOffsetsByPrefixBetweenFactory(left, right)(v1), got)
+			require.Equal(t, searchRows(LinearCollectOffsetsByPrefixBetweenFactory(left, right), v1), got)
 		})
 	}
 	t.Run("empty_vector", func(t *testing.T) {
 		v := NewVec(types.T_char.ToType(), mp)
 		defer v.Free(mp)
-		require.Nil(t, CollectOffsetsByPrefixBetweenFactory([]byte("13"), []byte("11"))(v))
+		require.Nil(t, searchRows(CollectOffsetsByPrefixBetweenFactory([]byte("13"), []byte("11")), v))
 	})
 }
 
@@ -654,31 +654,31 @@ func TestCollectOffsetsByPrefixInRangeFactory(t *testing.T) {
 
 	// hint=0: [lb, ub] — both closed
 	fn0 := CollectOffsetsByPrefixInRangeFactory(lb, ub, 0)
-	require.Equal(t, []int64{0, 1, 2, 3, 4}, fn0(v1))
+	require.Equal(t, []int64{0, 1, 2, 3, 4}, searchRows(fn0, v1))
 
 	// hint=1: (lb, ub] — left open
 	fn1 := CollectOffsetsByPrefixInRangeFactory(lb, ub, 1)
-	require.Equal(t, []int64{2, 3, 4}, fn1(v1))
+	require.Equal(t, []int64{2, 3, 4}, searchRows(fn1, v1))
 
 	// hint=2: [lb, ub) — right open
 	fn2 := CollectOffsetsByPrefixInRangeFactory(lb, ub, 2)
-	require.Equal(t, []int64{0, 1}, fn2(v1))
+	require.Equal(t, []int64{0, 1}, searchRows(fn2, v1))
 
 	// hint=3: (lb, ub) — both open
 	fn3 := CollectOffsetsByPrefixInRangeFactory(lb, ub, 3)
-	require.Nil(t, fn3(v1))
+	require.Nil(t, searchRows(fn3, v1))
 
 	// Asymmetric bounds: short prefix fence as UB
 	lb2 := []byte("1121")
 	ub2 := []byte("12")
 	fn4 := CollectOffsetsByPrefixInRangeFactory(lb2, ub2, 1) // (lb2, ub2]
-	require.Equal(t, []int64{2, 3, 4}, fn4(v1))
+	require.Equal(t, []int64{2, 3, 4}, searchRows(fn4, v1))
 
 	// Empty vector
 	v2 := NewVec(types.T_char.ToType(), mp)
 	defer v2.Free(mp)
 	fn5 := CollectOffsetsByPrefixInRangeFactory(lb, ub, 0)
-	require.Nil(t, fn5(v2))
+	require.Nil(t, searchRows(fn5, v2))
 }
 
 func TestLinearCollectOffsetsByPrefixInRangeFactory(t *testing.T) {
@@ -698,17 +698,17 @@ func TestLinearCollectOffsetsByPrefixInRangeFactory(t *testing.T) {
 
 	// hint=0: [lb, ub]
 	fn0 := LinearCollectOffsetsByPrefixInRangeFactory(lb, ub, 0)
-	require.Equal(t, []int64{0, 1, 3, 4}, fn0(v1))
+	require.Equal(t, []int64{0, 1, 3, 4}, searchRows(fn0, v1))
 
 	// hint=1: (lb, ub]
 	fn1 := LinearCollectOffsetsByPrefixInRangeFactory(lb, ub, 1)
-	require.Equal(t, []int64{0, 4}, fn1(v1))
+	require.Equal(t, []int64{0, 4}, searchRows(fn1, v1))
 
 	// hint=2: [lb, ub)
 	fn2 := LinearCollectOffsetsByPrefixInRangeFactory(lb, ub, 2)
-	require.Equal(t, []int64{1, 3}, fn2(v1))
+	require.Equal(t, []int64{1, 3}, searchRows(fn2, v1))
 
 	// hint=3: (lb, ub)
 	fn3 := LinearCollectOffsetsByPrefixInRangeFactory(lb, ub, 3)
-	require.Nil(t, fn3(v1))
+	require.Nil(t, searchRows(fn3, v1))
 }

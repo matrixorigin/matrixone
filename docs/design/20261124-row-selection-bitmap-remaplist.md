@@ -232,7 +232,7 @@ Eleven PRs in two tracks, bitmap and RemapList, each removing a conversion or a 
 | # | Track | PR | What changes | Measured by |
 | --- | --- | --- | --- | --- |
 | 1 | Bitmap | Primitives | build from bool vector word-wise; `UnionByMask`; compose; take-first-N (`InitWithSize` reuse is already in #33144); all Gobra-verified, in `bitmap_select.go` | bitmap microbenchmarks; filter allocation count per batch; `gobra/verify.sh` |
-| 2 | Bitmap | Storage read path | delete masks via `ShrinkByMask`; TAE `CompactByBitmap` stops building lists; `UnionBatch` moves NULLs a word at a time (`OrShifted`); mask loops read owned words directly. Search results stay lists (see "Storage search results stay lists") | shrink, `UnionBatch` and gather microbenchmarks; block read with deletes |
+| 2 | Bitmap | Storage read path | delete masks via `ShrinkByMask`; TAE `CompactByBitmap` stops building lists; `UnionBatch` moves NULLs a word at a time (`OrShifted`); mask loops read owned words directly. Storage search results became bitmaps in a follow-up (see "Storage search results are bitmaps") | shrink, `UnionBatch` and gather microbenchmarks; block read with deletes |
 | 3 | Bitmap | Scan, filter, projection | the selection stays a bitmap from blockio through filter and projection; compaction uses `UnionByMask` | filtered scan benchmark; conversions per batch reach zero |
 | 4 | Bitmap | Expression evaluation | `Eval` takes the bitmap; `evalSelectedRows` gathers and scatters by mask; the `FunctionSelectList` copy goes away | expression benchmarks under partial selection |
 | 5 | Bitmap | Remaining selections | DML operators, join finalize, set operators' `[]uint8` flags, frontend loops; contiguous ranges become window copies | per-operator benchmarks; BVT |
@@ -249,28 +249,33 @@ Every PR follows the same checks:
 - Converted call sites assert ascending input under the race build until the list APIs are removed. This assertion is new: `Shrink` and `nulls.FilterInPlaceOrdered` do not check today, so PR 1 adds the check.
 - Unit tests for each package the PR touches, the affected BVT cases, and a before/after benchmark in the PR description.
 
-## Storage search results stay lists
+## Storage search results are bitmaps
 
-PR 2 measured the storage search chain before converting it, and the search results stay `[]int64`. That covers the PK search functions (`ReadFilterSearchFuncType`), bloom-filter hits, `ApplyTombstones`, and the `ioutil` row loaders.
+PR 2 kept the storage search results as `[]int64`, on a gather microbenchmark. A follow-up converted them and measured the whole chain instead. The PK and bloom/membership searches, the cached varlen search, the commit-ts filter, `ApplyTombstones` and the `Tombstoner`, the block read path, the TopN candidate input and the in-memory workspace scan all take a `*bitmap.Bitmap`. A search sets bits in a cleared bitmap its caller owns (`vector.SearchFunc`, `objectio.ReadFilterSearchFuncType`).
 
-- **The producers build the list natively.** Sorted searches return a few points or a range. Linear scans and bloom-filter tests append one row per hit, which costs the same as setting one bit.
-- **The consumers gather by list.** The cache row copy, the row-id builder and the TopN loaders take the list. Converting the results to a bitmap would add a conversion at the producer, or a word-wise gather at every consumer.
-- **A mask gather is slower than a gather by an existing list at every density.** Gathering 8192 `int64` rows, with the mask read straight from its words:
+Why the gather microbenchmark misled:
 
-| selected rows | `Union(sels)` | `UnionByMask` |
-| --- | --- | --- |
-| 1 | 4 ns | 142 ns |
-| 16 | 8 ns | 197 ns |
-| 256 | 82 ns | 220 ns |
-| 2048 | 634 ns | 973 ns |
-| 4096 | 1.1 µs | 1.9 µs |
+- **The producers did not build lists natively.** OR-ed PK disjuncts and multi-term cached searches already marked rows in a dense array and then compacted it. Sorted range searches wrote out every row of the range. `pk > x` returned rows in descending order, so `ApplyTombstones` sorted every result.
+- **With a bitmap these become cheap.** A range is one `AddRange`, and a sorted `<`/`>` sets its prefix or suffix once. Disjuncts OR into one bitmap. A result is a set, so it needs no sort and holds no duplicates.
+- **The tombstone chain gets cheaper.** A persisted pass is `AndNot` over the smaller side. A sorted in-memory pass merges the selected rows with the block's deletes, galloping, when the selection is smaller than the deletes; otherwise it walks the deletes.
+- **Downstream composition is word-wise.** The residual filter's kept rows map back to physical rows with `InitDeposit`, ordered limits use `KeepFirstN`, and live rows are the complement of the delete mask.
 
-The mask loop's `word &= word-1` is a serial dependency, while a list gather's iterations are independent. A mask wins only when it replaces building the list. That is the case for a delete mask, or a predicate result that is already a bitmap, but not for a search result.
+Measured with `BenchmarkStorageSearchChain` (readutil): a persisted block of 8192 rows, a sorted int64 PK and int64 and varchar payloads, read through `BlockDataRead`. Every seventh row is deleted in the `tomb_7` cases, through the production `FastApplyDeletesByRowIds` on both sides. The figures are medians of 6 alternating runs on an Apple M2 Max; the spread is at most 6%.
 
-- **The tombstone chain stays on the list.** On a list of k hits, each pass costs O(k), and the chain stops as soon as the list is empty. The bitmap form (`GetTombstones`, then AND NOT) always runs every pass.
+| case (sorted block) | main | bitmaps | allocated |
+| --- | --- | --- | --- |
+| `pk = c` | 2.5 µs | 3.0 µs | 1.9 → 2.1 KB |
+| `pk in (16)` | 3.2 µs | 4.5 µs | 2.2 → 2.1 KB |
+| `pk in (16)`, deletes | 7.7 µs | 4.9 µs | 2.2 → 2.1 KB |
+| range, 82 rows | 2.8 µs | 3.9 µs | 2.6 → 2.1 KB |
+| range, 4096 rows | 18.1 µs | 8.0 µs | 35 → 2.1 KB |
+| range, 4096 rows, deletes | 51.7 µs | 19.7 µs | 35 → 2.1 KB |
+| `pk >= c`, 4096 rows | 27.6 µs | 12.7 µs | 130 → 2.1 KB |
+| two ranges OR-ed, 1600 rows | 15.7 µs | 5.8 µs | 81 → 2.1 KB |
 
-Decision 1 therefore does not cover storage search results for now: they are sparse hit lists, and they stay lists. The code comments at `ReadFilterSearchFuncType`, `engine.DataSource.ApplyTombstones` and `blockio.ReadDataByFilter` point here. This is to be re-examined later, for example after PR 3 makes the scan selection a bitmap end to end, or if a faster mask gather closes the gap.
+On unsorted blocks (linear searches) every case is 2–51% faster. Every read allocates the same 2.1 KB. The one loss is a sorted lookup that selects only a few rows and has no deletes: it pays about 0.5–1.3 µs to allocate, clear and free the 1 KB search bitmap and to gather by mask. A one-row result gathers by `UnionOne`.
 
+## Risks and open questions
 ## Risks and open questions
 
 - **Silent wrong rows.** A selection that was not really ascending, now applied as a bitmap, keeps the wrong rows without an error. Mitigation: the race-build ascending assertion on every converted site, and the three known exceptions (join left rows, TopN with `dists`, `data_branch_hashdiff.go:573`) handled explicitly.

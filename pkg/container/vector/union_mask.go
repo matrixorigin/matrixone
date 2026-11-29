@@ -89,7 +89,7 @@ func gatherFixedByMask[T any](v, w *Vector, mask *bitmap.Bitmap, rows, out, cnt 
 	mr := newMaskReader(mask)
 	for i := 0; i < words; i++ {
 		word := mr.word(i)
-		if i == words-1 && rows%64 != 0 {
+		if i == (rows-1)/64 && rows%64 != 0 {
 			word &= ^uint64(0) >> uint(64-rows%64)
 		}
 		base := 64 * i
@@ -130,7 +130,9 @@ func (r *maskReader) word(i int) uint64 {
 	return r.mask.Word(i)
 }
 
-// maskWords is the number of words of mask that cover rows [0, rows).
+// maskWords is the number of words of mask that cover rows [0, rows). A mask
+// shorter than rows has fewer words than rows does; only word (rows-1)/64,
+// the last word of the rows, may need its bits past rows cleared.
 func maskWords(mask *bitmap.Bitmap, rows int) int {
 	words := (rows + 63) / 64
 	if w := mask.NumWords(); w < words {
@@ -146,7 +148,7 @@ func forSelectedRows(mask *bitmap.Bitmap, rows int, visit func(r int)) {
 	mr := newMaskReader(mask)
 	for i := 0; i < words; i++ {
 		word := mr.word(i)
-		if i == words-1 && rows%64 != 0 {
+		if i == (rows-1)/64 && rows%64 != 0 {
 			word &= ^uint64(0) >> uint(64-rows%64)
 		}
 		base := 64 * i
@@ -180,9 +182,9 @@ func (z *nullWords) word(i int) uint64 {
 }
 
 // selectedWord is word i of mask limited to rows [0, rows).
-func selectedWord(mr *maskReader, i, words, rows int) uint64 {
+func selectedWord(mr *maskReader, i, rows int) uint64 {
 	word := mr.word(i)
-	if i == words-1 && rows%64 != 0 {
+	if i == (rows-1)/64 && rows%64 != 0 {
 		word &= ^uint64(0) >> uint(64-rows%64)
 	}
 	return word
@@ -197,7 +199,7 @@ func unionNullsByMask(v, w *Vector, mask *bitmap.Bitmap, rows, out int) {
 	nw := newNullWords(w)
 	words := maskWords(mask, rows)
 	for i := 0; i < words; i++ {
-		m := selectedWord(&mr, i, words, rows)
+		m := selectedWord(&mr, i, rows)
 		for x := m & nw.word(i); x != 0; x &= x - 1 {
 			t := uint(bits.TrailingZeros64(x))
 			v.nsp.Add(uint64(out + bits.OnesCount64(m&(uint64(1)<<t-1))))
@@ -219,7 +221,7 @@ func (v *Vector) unionVarlenByMask(w *Vector, mask *bitmap.Bitmap, rows, cnt int
 			nw := newNullWords(w)
 			words := maskWords(mask, rows)
 			for i := 0; i < words; i++ {
-				m := selectedWord(&mr, i, words, rows)
+				m := selectedWord(&mr, i, rows)
 				for x := m & nw.word(i); x != 0; x &= x - 1 {
 					t := uint(bits.TrailingZeros64(x))
 					p := out + bits.OnesCount64(m&(uint64(1)<<t-1))
@@ -247,7 +249,7 @@ func (v *Vector) unionVarlenByMask(w *Vector, mask *bitmap.Bitmap, rows, cnt int
 	total := 0
 	for i := 0; i < words; i++ {
 		base := 64 * i
-		for m := selectedWord(&mr, i, words, rows) &^ nw.word(i); m != 0; m &= m - 1 {
+		for m := selectedWord(&mr, i, rows) &^ nw.word(i); m != 0; m &= m - 1 {
 			if s := &wCol[base+bits.TrailingZeros64(m)]; !s.IsSmall() {
 				_, l := s.OffsetLen()
 				total += int(l)
@@ -260,7 +262,7 @@ func (v *Vector) unionVarlenByMask(w *Vector, mask *bitmap.Bitmap, rows, cnt int
 	out := v.length
 	for i := 0; i < words; i++ {
 		base := 64 * i
-		m := selectedWord(&mr, i, words, rows)
+		m := selectedWord(&mr, i, rows)
 		nulls := m & nw.word(i)
 		for ; m != 0; m &= m - 1 {
 			t := uint(bits.TrailingZeros64(m))
@@ -361,7 +363,7 @@ func scatterFixedByMask[T any](v, w *Vector, mask *bitmap.Bitmap, rows, out int)
 	mr := newMaskReader(mask)
 	in := 0
 	for i := 0; i < words; i++ {
-		word := selectedWord(&mr, i, words, rows)
+		word := selectedWord(&mr, i, rows)
 		base := 64 * i
 		if word == ^uint64(0) {
 			in += copy(dst[base:base+64], src[in:in+64])

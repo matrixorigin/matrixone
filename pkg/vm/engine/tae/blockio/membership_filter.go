@@ -18,6 +18,7 @@ import (
 	"context"
 	"slices"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -32,7 +33,7 @@ import (
 // canReadMembership checks representation and callback contracts without I/O.
 // The ordinary reader owns visibility and invokes the stage only for an empty mask.
 func canReadMembership(ctx context.Context, info *objectio.BlockInfo,
-	columns []uint16, typs []types.Type, storageRows []int64, early []int,
+	columns []uint16, typs []types.Type, storageRows *bitmap.Bitmap, early []int,
 	request *engine.ReaderFilterRequest) bool {
 	if request == nil || request.Membership == nil {
 		return false
@@ -111,7 +112,14 @@ func loadMembershipColumns(ctx context.Context, info *objectio.BlockInfo, column
 		return nil
 	}
 	if rows != nil {
-		ignored, err := materializeBlockColumnsAtPositions(ctx, info, columns, typs, -1, positions, rows,
+		// The membership stage maps rows as a list; the late columns load
+		// by mask.
+		var mask bitmap.Bitmap
+		defer mask.Free()
+		if err := mask.InitWithRows(int64(info.MetaLocation().Rows()), rows, mp.Base()); err != nil {
+			return err
+		}
+		ignored, err := materializeBlockColumnsAtPositions(ctx, info, columns, typs, -1, positions, &mask,
 			nil, policy, output, mp, fs)
 		ignored.Release()
 		return err

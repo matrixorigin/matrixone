@@ -773,6 +773,7 @@ func readClusterTaeRange(
 	}
 
 	ls := &LocalDisttaeDataSource{
+		mp:              mp,
 		ctx:             qryCtx,
 		table:           tbl,
 		pState:          pState,

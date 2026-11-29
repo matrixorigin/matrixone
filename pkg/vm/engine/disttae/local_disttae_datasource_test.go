@@ -125,9 +125,10 @@ func TestLocalDisttaeDataSourceUsesTombstoneObjectIndex(t *testing.T) {
 	block := testBlockID(5)
 	offsets := []int64{7}
 
-	left, err := ls.applyPStateTombstoneObjects(&block, offsets, nil)
+	rows := rowsMask(t, offsets, 0)
+	err := ls.applyPStateTombstoneObjects(&block, rows, nil)
 	require.NoError(t, err)
-	require.Equal(t, offsets, left)
+	require.Equal(t, offsets, maskRows(rows))
 	require.True(t, ls.pStateTombstoneObjects.initialized)
 	require.Len(t, ls.pStateTombstoneObjects.index.objects, 1)
 	require.Empty(t, ls.pStateTombstoneObjects.candidates)
@@ -170,7 +171,7 @@ func TestCommittedReplayAdmitsOutputBeforeAdvancing(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			it := &countedReplayRows{RowsIter: state.NewRowsIter(stamp, nil, false)}
-			ls := &LocalDisttaeDataSource{ctx: ctx, pState: state, snapshotTS: stamp,
+			ls := &LocalDisttaeDataSource{mp: mp, ctx: ctx, pState: state, snapshotTS: stamp,
 				tombstonePolicy: engine.Policy_SkipAll, memPKFilter: &readutil.MemPKFilter{}}
 			ls.pStateRows.insIter = it
 			defer ls.Close()
@@ -210,6 +211,7 @@ func TestLocalCommittedInsertReadsTimeFromRowEntry(t *testing.T) {
 		{rowID: buildTestMaterializedSnapshotRowID(t, 3), ts: commitTS, id: 7, payload: 42},
 	})
 	ls := &LocalDisttaeDataSource{
+		mp:              mp,
 		ctx:             context.Background(),
 		pState:          pState,
 		snapshotTS:      types.BuildTS(13, 0),
@@ -342,9 +344,8 @@ func TestLocalDatasource_ApplyWorkspaceFlushedS3Deletes(t *testing.T) {
 	for i := range tombstoneRowIds {
 		deletedMask.Clear()
 		bid := tombstoneRowIds[i].BorrowBlockID()
-		left, err := ls.applyWorkspaceFlushedS3Deletes(bid, nil, &deletedMask)
+		err := ls.applyWorkspaceFlushedS3Deletes(bid, nil, &deletedMask)
 		require.NoError(t, err)
-		require.Zero(t, len(left))
 
 		require.True(t, deletedMask.Contains(uint64(tombstoneRowIds[i].GetRowOffset())))
 	}
@@ -390,6 +391,7 @@ func TestBigS3WorkspaceIterMissingData(t *testing.T) {
 
 	// query t2 table
 	ls := &LocalDisttaeDataSource{
+		mp:        txn.proc.Mp(),
 		ctx:       ctx,
 		txnOffset: len(txn.writes),
 		table: &txnTable{
@@ -488,7 +490,7 @@ func TestIvfWorkspaceReaderPreservesPhysicalPK(t *testing.T) {
 			txn := &Transaction{op: txnOp, engine: &Engine{packerPool: pool},
 				writes: []Entry{{typ: INSERT, databaseId: 11, tableId: 22, bat: in, attrs: inAttrs}}}
 			txnOp.AddWorkspace(txn)
-			source := &LocalDisttaeDataSource{ctx: ctx, txnOffset: len(txn.writes),
+			source := &LocalDisttaeDataSource{mp: mp, ctx: ctx, txnOffset: len(txn.writes),
 				table:    &txnTable{db: &txnDatabase{op: txnOp, databaseId: 11}, tableId: 22},
 				category: engine.ShardingLocalDataSource, iteratePhase: engine.InMem,
 				tombstonePolicy: engine.Policy_SkipAll,
@@ -607,9 +609,9 @@ func TestLocalDatasourceWorkspaceDeleteEntriesSortsWithoutMutatingBatch(t *testi
 	require.Len(t, blk2Entries, 1)
 	require.Equal(t, rows2, blk2Entries[0].rowIds)
 	require.Empty(t, ls.workspaceDeleteEntriesForBlockLocked(&blk3))
-	require.Equal(t, []int64{4}, ls.applyWorkspaceEntryDeletes(&blk, []int64{1, 3, 4}, nil))
-	require.Equal(t, []int64{4}, ls.applyWorkspaceEntryDeletes(&blk2, []int64{2, 4}, nil))
-	require.Equal(t, []int64{1, 4}, ls.applyWorkspaceEntryDeletes(&blk3, []int64{1, 4}, nil))
+	require.Equal(t, []int64{4}, applyWSEntryDeletes(t, ls, &blk, []int64{1, 3, 4}))
+	require.Equal(t, []int64{4}, applyWSEntryDeletes(t, ls, &blk2, []int64{2, 4}))
+	require.Equal(t, []int64{1, 4}, applyWSEntryDeletes(t, ls, &blk3, []int64{1, 4}))
 
 	original := vector.MustFixedColNoTypeCheck[types.Rowid](delVec)
 	require.Equal(t, rows1, original)
@@ -722,28 +724,28 @@ func TestLocalDatasourceWorkspaceDeleteEntriesIndexesHotBlock(t *testing.T) {
 	}
 
 	require.Len(t, ls.workspaceDeleteEntriesForBlockLocked(&blk), indexWorkspaceDeleteEntriesForBlockThreshold-1)
-	require.Equal(t, []int64{0}, ls.applyWorkspaceEntryDeletes(&blk, []int64{0}, nil))
+	require.Equal(t, []int64{0}, applyWSEntryDeletes(t, ls, &blk, []int64{0}))
 	require.Equal(t, []int64{indexWorkspaceDeleteEntriesForBlockThreshold},
-		ls.applyWorkspaceEntryDeletes(&blk, []int64{indexWorkspaceDeleteEntriesForBlockThreshold}, nil))
+		applyWSEntryDeletes(t, ls, &blk, []int64{indexWorkspaceDeleteEntriesForBlockThreshold}))
 	require.Empty(t, ls.workspaceDeletes.pointRows)
 	ls.txnOffset = len(txn.writes)
 	require.Len(t, ls.workspaceDeleteEntriesForBlockLocked(&blk), indexWorkspaceDeleteEntriesForBlockThreshold)
 	require.Empty(t, ls.workspaceDeletes.pointRows)
 	require.Equal(t, []int64{indexWorkspaceDeleteEntriesForBlockThreshold},
-		ls.applyWorkspaceEntryDeletes(&blk, []int64{indexWorkspaceDeleteEntriesForBlockThreshold}, nil))
+		applyWSEntryDeletes(t, ls, &blk, []int64{indexWorkspaceDeleteEntriesForBlockThreshold}))
 	_, seen := ls.workspaceDeletes.pointRows[blk]
 	require.True(t, seen)
 	require.Nil(t, ls.workspaceDeletes.pointRows[blk])
-	require.Empty(t, ls.applyWorkspaceEntryDeletes(&blk, []int64{indexWorkspaceDeleteEntriesForBlockThreshold - 1}, nil))
+	require.Empty(t, applyWSEntryDeletes(t, ls, &blk, []int64{indexWorkspaceDeleteEntriesForBlockThreshold - 1}))
 	require.Nil(t, ls.workspaceDeletes.pointRows[blk])
 	require.Equal(t, []int64{indexWorkspaceDeleteEntriesForBlockThreshold},
-		ls.applyWorkspaceEntryDeletes(&blk, []int64{indexWorkspaceDeleteEntriesForBlockThreshold}, nil))
+		applyWSEntryDeletes(t, ls, &blk, []int64{indexWorkspaceDeleteEntriesForBlockThreshold}))
 	require.Len(t, ls.workspaceDeletes.pointRows[blk], objectio.BlockMaxRows/64)
 	require.Len(t, ls.workspaceDeleteEntriesForBlockLocked(&blk), indexWorkspaceDeleteEntriesForBlockThreshold)
-	require.Empty(t, ls.applyWorkspaceEntryDeletes(&blk, []int64{indexWorkspaceDeleteEntriesForBlockThreshold - 1}, nil))
+	require.Empty(t, applyWSEntryDeletes(t, ls, &blk, []int64{indexWorkspaceDeleteEntriesForBlockThreshold - 1}))
 	require.Equal(t, []int64{indexWorkspaceDeleteEntriesForBlockThreshold},
-		ls.applyWorkspaceEntryDeletes(&blk, []int64{0, 1, indexWorkspaceDeleteEntriesForBlockThreshold - 1, indexWorkspaceDeleteEntriesForBlockThreshold}, nil))
-	require.Empty(t, ls.applyWorkspaceEntryDeletes(&otherBlk, []int64{7}, nil))
+		applyWSEntryDeletes(t, ls, &blk, []int64{0, 1, indexWorkspaceDeleteEntriesForBlockThreshold - 1, indexWorkspaceDeleteEntriesForBlockThreshold}))
+	require.Empty(t, applyWSEntryDeletes(t, ls, &otherBlk, []int64{7}))
 
 	// A later workspace delete invalidates the point index. The row that was
 	// a miss above must now be filtered.
@@ -755,7 +757,7 @@ func TestLocalDatasourceWorkspaceDeleteEntriesIndexesHotBlock(t *testing.T) {
 	ls.txnOffset = len(txn.writes)
 	require.Len(t, ls.workspaceDeleteEntriesForBlockLocked(&blk), indexWorkspaceDeleteEntriesForBlockThreshold+1)
 	require.Empty(t, ls.workspaceDeletes.pointRows)
-	require.Empty(t, ls.applyWorkspaceEntryDeletes(&blk, []int64{indexWorkspaceDeleteEntriesForBlockThreshold}, nil))
+	require.Empty(t, applyWSEntryDeletes(t, ls, &blk, []int64{indexWorkspaceDeleteEntriesForBlockThreshold}))
 }
 
 func TestLocalDatasourceWorkspaceDeleteEntriesKeepsLargeBlockBatches(t *testing.T) {
@@ -790,7 +792,7 @@ func TestLocalDatasourceWorkspaceDeleteEntriesKeepsLargeBlockBatches(t *testing.
 			require.Len(t, ls.workspaceDeleteEntriesForBlockLocked(&blk), indexWorkspaceDeleteEntriesForBlockThreshold)
 			for i := 0; i < 2; i++ {
 				require.Equal(t, []int64{int64(tc.totalRows + 1)},
-					ls.applyWorkspaceEntryDeletes(&blk, []int64{int64(tc.totalRows + 1)}, nil))
+					applyWSEntryDeletes(t, ls, &blk, []int64{int64(tc.totalRows + 1)}))
 			}
 			require.Len(t, ls.workspaceDeleteEntriesForBlockLocked(&blk), indexWorkspaceDeleteEntriesForBlockThreshold)
 			require.Equal(t, tc.wantIndex, len(ls.workspaceDeletes.pointRows[blk]) > 0)
@@ -826,14 +828,14 @@ func TestLocalDatasourceWorkspaceDeleteColdReadsKeepBatches(t *testing.T) {
 			require.True(t, mask.Contains(uint64(rowCount-1)))
 			require.Len(t, ls.workspaceDeletes.byBlock[blk], len(entries))
 
-			require.Equal(t, []int64{int64(rowCount)}, ls.applyWorkspaceEntryDeletes(&blk, []int64{0, int64(rowCount)}, nil))
+			require.Equal(t, []int64{int64(rowCount)}, applyWSEntryDeletes(t, ls, &blk, []int64{0, int64(rowCount)}))
 			require.Len(t, ls.workspaceDeletes.byBlock[blk], len(entries))
 
-			require.Empty(t, ls.applyWorkspaceEntryDeletes(&blk, []int64{int64(rowCount - rowsPerEntry)}, nil))
+			require.Empty(t, applyWSEntryDeletes(t, ls, &blk, []int64{int64(rowCount - rowsPerEntry)}))
 			require.Len(t, ls.workspaceDeletes.byBlock[blk], len(entries))
 			require.Empty(t, ls.workspaceDeletes.pointRows)
 
-			require.Equal(t, []int64{int64(rowCount)}, ls.applyWorkspaceEntryDeletes(&blk, []int64{int64(rowCount)}, nil))
+			require.Equal(t, []int64{int64(rowCount)}, applyWSEntryDeletes(t, ls, &blk, []int64{int64(rowCount)}))
 			require.Len(t, ls.workspaceDeletes.byBlock[blk], len(entries))
 			if rowsPerEntry > maxIndexedWorkspaceDeleteRowsPerBlock/len(entries) {
 				require.Empty(t, ls.workspaceDeletes.pointRows)
@@ -871,15 +873,10 @@ func TestLocalDatasourceWorkspaceDeletePointIndexOffsetBoundary(t *testing.T) {
 			miss := int64(objectio.BlockMaxRows - 2)
 			for i := 0; i < 2; i++ {
 				require.Equal(t, []int64{miss},
-					ls.applyWorkspaceEntryDeletes(&blk, []int64{miss}, nil))
+					applyWSEntryDeletes(t, ls, &blk, []int64{miss}))
 			}
 			require.Equal(t, target < objectio.BlockMaxRows, len(ls.workspaceDeletes.pointRows[blk]) > 0)
-			require.Empty(t, ls.applyWorkspaceEntryDeletes(&blk, []int64{int64(target)}, nil))
-			if target < objectio.BlockMaxRows {
-				outOfRange := (int64(1) << 32) + int64(target)
-				require.Equal(t, []int64{outOfRange},
-					ls.applyWorkspaceEntryDeletes(&blk, []int64{outOfRange}, nil))
-			}
+			require.Empty(t, applyWSEntryDeletes(t, ls, &blk, []int64{int64(target)}))
 		})
 	}
 }
@@ -901,10 +898,10 @@ func TestLocalDatasourceWorkspaceDeletePointSearchSortedBatch(t *testing.T) {
 			ls.workspaceDeletes.entries = entries
 			ls.workspaceDeletes.byBlock = map[objectio.Blockid][]workspaceDeleteEntry{blk: entries}
 			for _, offset := range []int64{0, int64((count / 2) * 17), int64((count - 1) * 17)} {
-				require.Empty(t, ls.applyWorkspaceEntryDeletes(&blk, []int64{offset}, nil))
+				require.Empty(t, applyWSEntryDeletes(t, ls, &blk, []int64{offset}))
 			}
-			require.Equal(t, []int64{1}, ls.applyWorkspaceEntryDeletes(&blk, []int64{1}, nil))
-			require.Equal(t, []int64{int64(count * 17)}, ls.applyWorkspaceEntryDeletes(&blk, []int64{int64(count * 17)}, nil))
+			require.Equal(t, []int64{1}, applyWSEntryDeletes(t, ls, &blk, []int64{1}))
+			require.Equal(t, []int64{int64(count * 17)}, applyWSEntryDeletes(t, ls, &blk, []int64{int64(count * 17)}))
 			require.Equal(t, rows, entries[0].rowIds)
 		})
 	}
