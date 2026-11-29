@@ -23,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/compress"
@@ -1000,6 +1001,13 @@ type DataSource interface {
 		bat *batch.Batch,
 	) (*objectio.BlockInfo, DataState, error)
 
+	// ApplyTombstones removes the deleted rows from rowsOffset and returns the rest.
+	//
+	// The rows stay a sorted []int64 on purpose (issue #33181): they come from
+	// storage searches, which are sparse hit lists built natively as lists and
+	// gathered by list downstream, and a bitmap measured slower here at every density. The
+	// performance is to be re-examined later; see "Storage search results stay
+	// lists" in docs/design/20261124-row-selection-bitmap-remaplist.md.
 	ApplyTombstones(
 		ctx context.Context,
 		bid *objectio.Blockid,
@@ -1057,8 +1065,8 @@ type RangesShuffleParam struct {
 	CNCNT     int32 // number of all cns
 	CNIDX     int32 // cn index , starts from 0
 	IsLocalCN bool
-	// ShuffleByObjectID assigns IVF persisted and appendable objects to the
-	// same physical CN owner.
+	// ShuffleByObjectID hashes immutable IVF objects by their full ObjectID.
+	// Appendable objects follow IsLocalCN, the owner of replay rows.
 	ShuffleByObjectID  bool
 	ShuffleRangeUint64 []uint64
 	ShuffleRangeInt64  []int64
@@ -1115,11 +1123,16 @@ type Relation interface {
 
 	GetPrimaryKeys(context.Context) ([]*Attribute, error)
 
+	// Write inserts bat, whose columns attrs names, one name per vector. A
+	// batch of persisted objects is named [BlockMeta_BlockInfo,
+	// ObjectMeta_ObjectStats].
 	// Note: Write Will access Fileservice
-	Write(context.Context, *batch.Batch) error
+	Write(ctx context.Context, bat *batch.Batch, attrs []string) error
 
-	// Delete(context.Context, *vector.Vector, string) error
-	Delete(context.Context, *batch.Batch, string) error
+	// Delete deletes the rows bat identifies. attrs names bat's columns: a
+	// row delete starts with Row_ID, a delete of persisted tombstone objects
+	// is named [ObjectMeta_ObjectStats].
+	Delete(ctx context.Context, bat *batch.Batch, attrs []string, name string) error
 
 	AddTableDef(context.Context, TableDef) error
 	DelTableDef(context.Context, TableDef) error
@@ -1182,6 +1195,10 @@ type Relation interface {
 
 	PrimaryKeysMayBeUpserted(ctx context.Context, from types.TS, to types.TS, batch *batch.Batch, pkIndex int32) (bool, error)
 
+	// VisibleObjectCount counts persisted data and tombstone objects at the relation snapshot.
+	// Index diagnostics currently call it only on local, non-partitioned relations.
+	VisibleObjectCount(ctx context.Context) (int, error)
+
 	ApproxObjectsNum(ctx context.Context) int
 
 	// GetFlushTS returns the flush timestamp of the relation.
@@ -1204,6 +1221,12 @@ type RelationHandleFactory interface {
 // relation cache do not implement it.
 type RelationCreatedInCurrentTxn interface {
 	CreatedInCurrentTxn(context.Context) (bool, error)
+}
+
+// HistoricalSourceProvider checks whether the build snapshot can reproduce the
+// source seen by this transaction, including local DDL and DML.
+type HistoricalSourceProvider interface {
+	SourceVisibleAtSnapshot(context.Context) (bool, error)
 }
 
 // SourceCommitTSProvider is an optional relation capability used by async
@@ -1272,9 +1295,34 @@ type ExplainVectorTopStatsReader interface {
 // length must equal the filtered batch row count. Sels is borrowed from the
 // callback and is only valid until the next callback. When All is true, every
 // row survived, the callback must not change the row count, and Sels is ignored.
+// ReaderFilterResult is the rows a reader filter keeps. All means every row.
+// Otherwise the kept rows, ascending, are Mask, a bitmap over the input rows
+// (issue #33181: a selection is a bitmap), or Sels, a row list, for
+// producers that build a list. Both are borrowed until the next callback.
 type ReaderFilterResult struct {
 	Sels []int64
+	Mask *bitmap.Bitmap
 	All  bool
+}
+
+// Count returns the number of kept rows of an input of rows rows.
+func (r ReaderFilterResult) Count(rows int) int {
+	switch {
+	case r.All:
+		return rows
+	case r.Mask != nil:
+		return r.Mask.Count()
+	}
+	return len(r.Sels)
+}
+
+// RowList returns the kept rows as a list: Sels itself, or Mask's rows
+// appended to dst[:0]. It is for consumers that load rows by list.
+func (r ReaderFilterResult) RowList(dst []int64) []int64 {
+	if r.Mask != nil {
+		return bitmap.AppendRows(r.Mask, dst[:0])
+	}
+	return r.Sels
 }
 
 // ReaderFilter evaluates a residual predicate over the columns listed in
@@ -1311,27 +1359,24 @@ const (
 // ReaderSelectionScratch contains non-owning call operands, never payload owners.
 // Its vectors are cleared by the reader on every terminal path.
 type ReaderSelectionScratch struct {
-	Seqnums   []uint16
-	Types     []types.Type
-	Columns   []int
-	Sources   []*vector.Vector
-	Vectors   []*vector.Vector
-	Headers   []*vector.Vector
-	Snapshots []*vector.DictionaryVectorSlot
+	Seqnums []uint16
+	Types   []types.Type
+	Columns []int
+	Sources []*vector.Vector
+	Vectors []*vector.Vector
+	Headers []*vector.Vector
 }
 
 func (s *ReaderSelectionScratch) Clear() {
 	clear(s.Sources)
 	clear(s.Vectors)
 	clear(s.Headers)
-	clear(s.Snapshots)
 	s.Seqnums = s.Seqnums[:0]
 	s.Types = s.Types[:0]
 	s.Columns = s.Columns[:0]
 	s.Sources = s.Sources[:0]
 	s.Vectors = s.Vectors[:0]
 	s.Headers = s.Headers[:0]
-	s.Snapshots = s.Snapshots[:0]
 }
 
 type ReaderFilterRequest struct {
@@ -1345,23 +1390,27 @@ type ReaderFilterRequest struct {
 	// Missing/unknown policies retain all columns. It never changes filter inputs.
 	ColumnUses       []ReaderColumnUse
 	selectionScratch *ReaderSelectionScratch
+	rowList          []int64
 	borrowColumns    []bool
 	scopedColumns    *objectio.CachedColumnScope
+	// pins keeps the shared cache entries that borrowed (read-only) output
+	// columns alias. The cache is shared, so its entries are pinned; the
+	// request's owner is the lender, not the output batch. A reader releases
+	// the pins before it reuses the output batch for the next block, and the
+	// owner releases them when it is done with the batch (ReleasePins).
+	pins objectio.CachePins
 	// Select evaluates the same ordered predicate chain without shrinking its
 	// input. Sels uses the original live-row domain and is borrowed until the
-	// next callback. A supporting reader retains views or gathers that mapping
-	// once; unsupported readers continue calling Apply.
-	// Workspace contains caller-owned original read vectors displaced by selected
-	// publication. The caller retires published views, restores these slots, then
-	// reclaims unique backing before its next read; terminal cleanup frees both.
-	Workspace []*vector.Vector
-	// ReusableHeaders are cleared publication headers owned by the same caller.
-	SnapshotSlots    []*vector.DictionaryVectorSlot
-	SelectionSlot    *vector.DictionaryVectorSlot
-	ReusableHeaders  []*vector.Vector
+	// next callback. A supporting reader gathers that mapping once; unsupported
+	// readers continue calling Apply.
 	Select           ReaderSelection
-	OutputAllocation *vector.AllocationAccountSelection
-	ObserveSelection func(rows, columns int, logicalBytes int64)
+	OutputAllocation *mpool.MPool
+	// PublishSelection lets a Select read keep its columns' physical rows
+	// (read-only cache references) and publish the selected rows as the output
+	// batch's own selection instead of compacting them. Readers fall back to
+	// compaction when the block's rows are not its physical rows (deletes,
+	// storage row selections).
+	PublishSelection bool
 	Apply            ReaderFilter
 	Exact            *objectio.ExactScanState
 	Observe          func(objectio.ExactScanStats)
@@ -1392,15 +1441,16 @@ type ReaderMembershipFilter struct {
 // cached block. The row map is accounted; Sources/Views are non-owning operands
 // cleared before every read returns. Scope cannot escape the synchronous read.
 type ReaderMembershipScratch struct {
-	Physical       *vector.Vector
-	Scope          vector.DictionarySelectionScope
+	Physical *vector.Vector
+	// physicalMP is the pool Physical was created with.
+	physicalMP     *mpool.MPool
 	Sources, Views []*vector.Vector
 	// Separate non-owning operands stay stable while nested key/publication
 	// reads reuse the ordinary request scratch inside the predicate I/O scope.
 	PredicateRead ReaderSelectionScratch
 }
 
-func (r *ReaderFilterRequest) MembershipScratch(width int) (*ReaderMembershipScratch, error) {
+func (r *ReaderFilterRequest) MembershipScratch(width int, mp *mpool.MPool) (*ReaderMembershipScratch, error) {
 	if r.Membership.scratch == nil {
 		r.Membership.scratch = &ReaderMembershipScratch{
 			Sources: make([]*vector.Vector, width), Views: make([]*vector.Vector, width),
@@ -1408,11 +1458,13 @@ func (r *ReaderFilterRequest) MembershipScratch(width int) (*ReaderMembershipScr
 	}
 	s := r.Membership.scratch
 	if s.Physical == nil {
-		var err error
-		s.Physical, err = vector.NewOffHeapVecWithTypeAndAllocation(types.T_int64.ToType(), r.OutputAllocation)
-		if err != nil {
-			return nil, err
+		// The scratch belongs to the request: it lives in the output pool.
+		owner := mp
+		if r.OutputAllocation != nil {
+			owner = r.OutputAllocation
 		}
+		s.Physical = vector.NewVec(types.T_int64.ToType(), owner)
+		s.physicalMP = owner
 	}
 	return s, nil
 }
@@ -1424,9 +1476,9 @@ func (r *ReaderFilterRequest) FreeMembership(mp *mpool.MPool) {
 		return
 	}
 	s := r.Membership.scratch
-	s.Scope.Free(mp)
 	if s.Physical != nil {
-		s.Physical.Free(mp)
+		// Freed with the pool MembershipScratch created it with.
+		s.Physical.Free(s.physicalMP)
 	}
 	r.Membership.scratch = nil
 }
@@ -1453,21 +1505,49 @@ func (r *ReaderFilterRequest) ColumnScope() *objectio.CachedColumnScope {
 }
 
 // BorrowColumns lets the single pinned read honor the eventual representation.
-// Owned/unused columns use the original owned decoder path without transient
-// cache leases. The mask is request-local and consumed before publication.
+// Only a column the request explicitly retains is borrowed: the request's
+// owner then lends it and holds its cache pin (Pins) until it reuses or drops
+// the output batch. Every other column, including all columns of a request
+// without matching ColumnUses, uses the owned decoder path without cache pins.
+// The mask is request-local and consumed before publication.
 func (r *ReaderFilterRequest) BorrowColumns(positions []int, width int) []bool {
 	if cap(r.borrowColumns) < len(positions) {
 		r.borrowColumns = make([]bool, len(positions))
 	} else {
 		r.borrowColumns = r.borrowColumns[:len(positions)]
 	}
+	explicit := len(r.ColumnUses) == width
 	for i, pos := range positions {
-		r.borrowColumns[i] = r.ColumnUse(pos, width) == ReaderColumnRetain
+		r.borrowColumns[i] = explicit && r.ColumnUse(pos, width) == ReaderColumnRetain
 	}
 	return r.borrowColumns
 }
 
+// Pins holds the cache entries that borrowed output columns alias.
+func (r *ReaderFilterRequest) Pins() *objectio.CachePins { return &r.pins }
+
+// ReleasePins drops every pin. The caller guarantees that no output column
+// still aliases a pinned entry: the batch is being reused, freed, or is no
+// longer read. It is safe on a nil request.
+func (r *ReaderFilterRequest) ReleasePins() {
+	if r != nil {
+		r.pins.Release()
+	}
+}
+
 // SelectionScratch is execution-lane local and bounded by the scan schema.
+// RowList returns res's kept rows as a list, for loaders that read rows by
+// list (storage search results stay lists; see the row-selection design).
+// A Mask's rows go into a buffer the request reuses across blocks, valid
+// until the next call.
+func (r *ReaderFilterRequest) RowList(res ReaderFilterResult) []int64 {
+	if res.Mask == nil {
+		return res.Sels
+	}
+	r.rowList = res.RowList(r.rowList)
+	return r.rowList
+}
+
 func (r *ReaderFilterRequest) SelectionScratch(width int) *ReaderSelectionScratch {
 	if r.selectionScratch == nil {
 		r.selectionScratch = &ReaderSelectionScratch{}
@@ -1485,9 +1565,6 @@ func (r *ReaderFilterRequest) SelectionScratch(width int) *ReaderSelectionScratc
 	}
 	if cap(s.Headers) < width {
 		s.Headers = make([]*vector.Vector, 0, width)
-	}
-	if cap(s.Snapshots) < width {
-		s.Snapshots = make([]*vector.DictionaryVectorSlot, 0, width)
 	}
 	return s
 }
@@ -1672,6 +1749,7 @@ type StatsRefresherWithOptions interface {
 // collection. The relation owns snapshot visibility and physical range
 // selection; callers provide only bounded policy inputs and resolved columns.
 type AnalyzeTableRequest struct {
+	ResourceProcess   any
 	Process           any
 	Columns           []string
 	FullScan          bool

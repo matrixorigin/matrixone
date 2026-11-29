@@ -44,8 +44,8 @@ func Test_getColData_Timestamp_WithSessionTimeZone(t *testing.T) {
 	colType.Scale = 0
 
 	// Create batch and vector
-	bat := batch.New([]string{"ts"})
-	vec := vector.NewVec(colType)
+	bat := batch.NewWithSize(1)
+	vec := vector.NewVec(colType, proc.Mp())
 	bat.Vecs[0] = vec
 
 	// Create ExternalParam
@@ -158,8 +158,8 @@ func Test_getColData_Timestamp_DifferentTimeZones(t *testing.T) {
 			colType := types.T_timestamp.ToType()
 			colType.Scale = 0
 
-			bat := batch.New([]string{"ts"})
-			vec := vector.NewVec(colType)
+			bat := batch.NewWithSize(1)
+			vec := vector.NewVec(colType, proc.Mp())
 			bat.Vecs[0] = vec
 
 			param := &ExternalParam{
@@ -230,8 +230,8 @@ func Test_getColData_Timestamp_Consistency(t *testing.T) {
 			colType := types.T_timestamp.ToType()
 			colType.Scale = 0
 
-			bat := batch.New([]string{"ts"})
-			vec := vector.NewVec(colType)
+			bat := batch.NewWithSize(1)
+			vec := vector.NewVec(colType, proc.Mp())
 			bat.Vecs[0] = vec
 
 			param := &ExternalParam{
@@ -338,8 +338,10 @@ func Test_isLegalLine_Timestamp(t *testing.T) {
 			expected:  true, // empty string is treated as null/empty and skipped
 		},
 		{
-			name:      "valid timestamp edge case - epoch",
-			timestamp: "1970-01-01 00:00:00",
+			// the probe applies the TIMESTAMP range, as the load does; the
+			// first valid second depends on time.Local, a day later does not
+			name:      "valid timestamp edge case - near the lower bound",
+			timestamp: "1970-01-02 00:00:00",
 			scale:     0,
 			expected:  true,
 		},

@@ -258,7 +258,9 @@ func NewBatch(ts []types.Type, random bool, n int, m *mpool.MPool) *batch.Batch 
 	for i := range bat.Vecs {
 		bat.Vecs[i] = NewVector(n, ts[i], m, random, nil)
 		// XXX do we need to init nulls here?   can we be lazy?
-		bat.Vecs[i].GetNulls().InitWithSize(n)
+		if err := bat.Vecs[i].GetNulls().InitWithSize(n, m); err != nil {
+			panic(err)
+		}
 	}
 	return bat
 }
@@ -268,7 +270,9 @@ func NewBatchWithNulls(ts []types.Type, random bool, n int, m *mpool.MPool) *bat
 	bat.SetRowCount(n)
 	for i := range bat.Vecs {
 		bat.Vecs[i] = NewVector(n, ts[i], m, random, nil)
-		bat.Vecs[i].GetNulls().InitWithSize(n)
+		if err := bat.Vecs[i].GetNulls().InitWithSize(n, m); err != nil {
+			panic(err)
+		}
 		nsp := bat.Vecs[i].GetNulls()
 		for j := 0; j < n; j++ {
 			if j%2 == 0 {
@@ -431,12 +435,34 @@ func NewVectorWithNulls(n int, typ types.Type, m *mpool.MPool, random bool, null
 		}
 		return NewUUIDVector(n, typ, m, random, nulls, nil)
 	default:
-		panic(moerr.NewInternalErrorNoCtxf("unsupport vector's type '%v", typ))
+		if typ.IsVarlen() || !vector.SupportsAny(typ.Oid) {
+			panic(moerr.NewInternalErrorNoCtxf("unsupport vector's type '%v", typ))
+		}
+		return newFixedValueVector(n, typ, m, random, nulls)
 	}
 }
 
+// newFixedValueVector returns n values of a fixed-size type without its own
+// generator above, made from 0..n-1 (or random numbers) by
+// vector.FixedValueOfInt, with the rows nulls marks NULL.
+func newFixedValueVector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool) *vector.Vector {
+	vec := vector.NewVec(typ, m)
+	for i := 0; i < n; i++ {
+		v := int64(i)
+		if random {
+			v = rand.Int63()
+		}
+		isNull := len(nulls) > i && nulls[i]
+		if err := vector.AppendAny(vec, vector.FixedValueOfInt(typ.Oid, v), isNull, m); err != nil {
+			vec.Free(m)
+			return nil
+		}
+	}
+	return vec
+}
+
 func NewTsVector(n int, typ types.Type, m *mpool.MPool, _ bool, nulls []bool, vs []types.TS) *vector.Vector {
-	vec := vector.NewVec(typ)
+	vec := vector.NewVec(typ, m)
 	if vs != nil {
 		for i := range vs {
 			if nulls != nil {
@@ -466,7 +492,7 @@ func NewTsVector(n int, typ types.Type, m *mpool.MPool, _ bool, nulls []bool, vs
 }
 
 func NewRowidVector(n int, typ types.Type, m *mpool.MPool, _ bool, nulls []bool, vs []types.Rowid) *vector.Vector {
-	vec := vector.NewVec(typ)
+	vec := vector.NewVec(typ, m)
 	if vs != nil {
 		for i := range vs {
 			if nulls != nil {
@@ -498,7 +524,7 @@ func NewRowidVector(n int, typ types.Type, m *mpool.MPool, _ bool, nulls []bool,
 }
 
 func NewBlockidVector(n int, typ types.Type, m *mpool.MPool, _ bool, nulls []bool, vs []types.Blockid) *vector.Vector {
-	vec := vector.NewVec(typ)
+	vec := vector.NewVec(typ, m)
 	if vs != nil {
 		for i := range vs {
 			if nulls != nil {
@@ -530,7 +556,7 @@ func NewBlockidVector(n int, typ types.Type, m *mpool.MPool, _ bool, nulls []boo
 }
 
 func NewJsonVector(n int, typ types.Type, m *mpool.MPool, _ bool, nulls []bool, vs []string) *vector.Vector {
-	vec := vector.NewVec(typ)
+	vec := vector.NewVec(typ, m)
 	if vs != nil {
 		for i, v := range vs {
 			if nulls != nil && nulls[i] {
@@ -570,7 +596,7 @@ func NewJsonVector(n int, typ types.Type, m *mpool.MPool, _ bool, nulls []bool, 
 }
 
 func NewBoolVector(n int, typ types.Type, m *mpool.MPool, _ bool, nulls []bool, vs []bool) *vector.Vector {
-	vec := vector.NewVec(typ)
+	vec := vector.NewVec(typ, m)
 	if vs != nil {
 		for i := range vs {
 			if nulls != nil {
@@ -597,7 +623,7 @@ func NewBoolVector(n int, typ types.Type, m *mpool.MPool, _ bool, nulls []bool, 
 }
 
 func NewInt8Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []int8) *vector.Vector {
-	vec := vector.NewVec(typ)
+	vec := vector.NewVec(typ, m)
 	if vs != nil {
 		for i := range vs {
 			if nulls != nil {
@@ -628,7 +654,7 @@ func NewInt8Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []b
 }
 
 func NewInt16Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []int16) *vector.Vector {
-	vec := vector.NewVec(typ)
+	vec := vector.NewVec(typ, m)
 	if vs != nil {
 		for i := range vs {
 			if nulls != nil {
@@ -659,7 +685,7 @@ func NewInt16Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []
 }
 
 func NewInt32Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []int32) *vector.Vector {
-	vec := vector.NewVec(typ)
+	vec := vector.NewVec(typ, m)
 	if vs != nil {
 		for i := range vs {
 			if nulls != nil {
@@ -690,7 +716,7 @@ func NewInt32Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []
 }
 
 func NewInt64Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []int64) *vector.Vector {
-	vec := vector.NewVec(typ)
+	vec := vector.NewVec(typ, m)
 	if vs != nil {
 		for i := range vs {
 			if nulls != nil {
@@ -721,7 +747,7 @@ func NewInt64Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []
 }
 
 func NewUInt8Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []uint8) *vector.Vector {
-	vec := vector.NewVec(typ)
+	vec := vector.NewVec(typ, m)
 	if vs != nil {
 		for i := range vs {
 			if nulls != nil {
@@ -752,7 +778,7 @@ func NewUInt8Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []
 }
 
 func NewUInt16Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []uint16) *vector.Vector {
-	vec := vector.NewVec(typ)
+	vec := vector.NewVec(typ, m)
 	if vs != nil {
 		for i := range vs {
 			if nulls != nil {
@@ -783,7 +809,7 @@ func NewUInt16Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls [
 }
 
 func NewUInt32Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []uint32) *vector.Vector {
-	vec := vector.NewVec(typ)
+	vec := vector.NewVec(typ, m)
 	if vs != nil {
 		for i := range vs {
 			if nulls != nil {
@@ -814,7 +840,7 @@ func NewUInt32Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls [
 }
 
 func NewUInt64Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []uint64) *vector.Vector {
-	vec := vector.NewVec(typ)
+	vec := vector.NewVec(typ, m)
 	if vs != nil {
 		for i := range vs {
 			if nulls != nil {
@@ -845,7 +871,7 @@ func NewUInt64Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls [
 }
 
 func NewFloat32Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []float32) *vector.Vector {
-	vec := vector.NewVec(typ)
+	vec := vector.NewVec(typ, m)
 	if vs != nil {
 		for i := range vs {
 			if nulls != nil {
@@ -876,7 +902,7 @@ func NewFloat32Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls 
 }
 
 func NewFloat64Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []float64) *vector.Vector {
-	vec := vector.NewVec(typ)
+	vec := vector.NewVec(typ, m)
 	if vs != nil {
 		for i := range vs {
 			if nulls != nil {
@@ -907,7 +933,7 @@ func NewFloat64Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls 
 }
 
 func NewDecimal64Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []types.Decimal64) *vector.Vector {
-	vec := vector.NewVec(typ)
+	vec := vector.NewVec(typ, m)
 	if vs != nil {
 		for i := range vs {
 			if nulls != nil {
@@ -940,7 +966,7 @@ func NewDecimal64Vector(n int, typ types.Type, m *mpool.MPool, random bool, null
 }
 
 func NewDecimal128Vector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []types.Decimal128) *vector.Vector {
-	vec := vector.NewVec(typ)
+	vec := vector.NewVec(typ, m)
 	if vs != nil {
 		for i := range vs {
 			if nulls != nil {
@@ -972,7 +998,7 @@ func NewDecimal128Vector(n int, typ types.Type, m *mpool.MPool, random bool, nul
 }
 
 func NewDateVector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []string) *vector.Vector {
-	vec := vector.NewVec(typ)
+	vec := vector.NewVec(typ, m)
 	if vs != nil {
 		for i := range vs {
 			if nulls != nil && nulls[i] {
@@ -1008,7 +1034,7 @@ func NewDateVector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []b
 }
 
 func NewTimeVector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []string) *vector.Vector {
-	vec := vector.NewVec(typ)
+	vec := vector.NewVec(typ, m)
 	if vs != nil {
 		for i, v := range vs {
 			if nulls != nil && nulls[i] {
@@ -1044,7 +1070,7 @@ func NewTimeVector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []b
 }
 
 func NewDatetimeVector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []string) *vector.Vector {
-	vec := vector.NewVec(typ)
+	vec := vector.NewVec(typ, m)
 	if vs != nil {
 		for i, v := range vs {
 			if nulls != nil && nulls[i] {
@@ -1080,7 +1106,7 @@ func NewDatetimeVector(n int, typ types.Type, m *mpool.MPool, random bool, nulls
 }
 
 func NewTimestampVector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []string) *vector.Vector {
-	vec := vector.NewVec(typ)
+	vec := vector.NewVec(typ, m)
 	if vs != nil {
 		for i, v := range vs {
 			if nulls != nil && nulls[i] {
@@ -1116,7 +1142,7 @@ func NewTimestampVector(n int, typ types.Type, m *mpool.MPool, random bool, null
 }
 
 func NewStringVector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []string) *vector.Vector {
-	vec := vector.NewVec(typ)
+	vec := vector.NewVec(typ, m)
 	if vs != nil {
 		for i, v := range vs {
 			if nulls != nil && nulls[i] {
@@ -1147,7 +1173,7 @@ func NewStringVector(n int, typ types.Type, m *mpool.MPool, random bool, nulls [
 }
 
 func NewUUIDVector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs []types.Uuid) *vector.Vector {
-	vec := vector.NewVec(typ)
+	vec := vector.NewVec(typ, m)
 	if vs != nil {
 		for i, v := range vs {
 			if nulls != nil && nulls[i] {
@@ -1181,7 +1207,7 @@ func NewUUIDVector(n int, typ types.Type, m *mpool.MPool, random bool, nulls []b
 }
 
 func NewArrayVector[T types.RealNumbers](n int, typ types.Type, m *mpool.MPool, random bool, nulls []bool, vs [][]T) *vector.Vector {
-	vec := vector.NewVec(typ)
+	vec := vector.NewVec(typ, m)
 	if vs != nil {
 		for i, v := range vs {
 			if nulls != nil && nulls[i] {

@@ -29,6 +29,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -331,6 +332,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op := projection.NewArgument()
 		op.ProjectList = t.ProjectList
 		op.GroupingSetCount = t.GroupingSetCount
+		op.ValuesWarningRow = t.ValuesWarningRow
 		op.GroupingFlags = t.GroupingFlags
 		op.SetInfo(&info)
 		return op
@@ -1425,6 +1427,7 @@ func buildExternalInsertArg(
 func constructProjection(node *plan.Node) *projection.Projection {
 	arg := projection.NewArgument()
 	arg.ProjectList = node.ProjectList
+	arg.ValuesWarningRow = node.ValuesWarningRow()
 	if count, ok := plan2.DecodeGroupingSetExpandOption(node.ExtraOptions); ok {
 		arg.GroupingSetCount = count
 		arg.GroupingFlags = node.GroupingFlag
@@ -3487,14 +3490,29 @@ func constructTableScan(node *plan.Node) *table_scan.TableScan {
 	return table_scan.NewArgument().WithTypes(types)
 }
 
-func constructValueScan(proc *process.Process, node *plan.Node, allocations ...*vector.AllocationAccountSelection) (*value_scan.ValueScan, error) {
+func constructValueScan(proc *process.Process, node *plan.Node, allocations ...*mpool.MPool) (*value_scan.ValueScan, error) {
 	op := value_scan.NewArgument()
+	if len(allocations) > 0 {
+		op.Allocation = allocations[0]
+	}
 	if node == nil {
 		return op, nil
 	}
 	op.NodeType = node.NodeType
 	if node.RowsetData == nil {
 		return op, nil
+	}
+
+	if node.ExtraOptions == plan.ValuesWarningOrdinalScan {
+		i := slices.IndexFunc(node.TableDef.Cols, func(col *plan.ColDef) bool {
+			return col.Name == plan.ValuesWarningOrdinalColumn
+		})
+		if i < 0 || i >= len(node.RowsetData.Cols) || node.TableDef.Cols[i].Typ.Id != int32(types.T_int64) ||
+			len(node.RowsetData.Cols[i].Data) != len(node.RowsetData.Cols[0].Data) {
+			op.Release()
+			return nil, moerr.NewInternalError(proc.Ctx, "missing or invalid VALUES warning ordinal column")
+		}
+		op.ValuesWarningOrdinalColumn = i + 1
 	}
 
 	op.ColCount = len(node.TableDef.Cols)
@@ -3510,22 +3528,26 @@ func constructValueScan(proc *process.Process, node *plan.Node, allocations ...*
 
 	for i, col := range node.RowsetData.Cols {
 		typ := plan2.MakeTypeByPlan2Type(node.TableDef.Cols[i].Typ)
-		var vec *vector.Vector
-		if len(allocations) > 0 && allocations[0] != nil {
-			var err error
-			vec, err = vector.NewOffHeapVecWithTypeAndAllocation(typ, allocations[0])
-			if err != nil {
-				op.Free(proc, true, err)
-				op.Release()
-				return nil, err
-			}
+		// An accounted value batch folds constants into unaccounted scratch
+		// and copies them into an off-heap vector through the view.
+		vec := vector.NewVec(typ, proc.Mp())
+		var accounted *vector.Vector
+		if op.Allocation != nil {
+			accounted = vector.NewVec(typ, op.Allocation)
+			op.Batchs[0].Vecs[i] = accounted
 		} else {
-			vec = vector.NewVec(typ)
+			op.Batchs[0].Vecs[i] = vec
 		}
-		op.Batchs[0].Vecs[i] = vec
 		for j, rowsetExpr := range col.Data {
 			get, err := rule.GetConstantValue2(proc, rowsetExpr.Expr, vec)
+			if err == nil && i+1 == op.ValuesWarningOrdinalColumn &&
+				(!get || vec.IsNull(uint64(j)) || vector.GetFixedAtNoTypeCheck[int64](vec, j) < 0) {
+				err = moerr.NewInternalError(proc.Ctx, "invalid VALUES warning ordinal")
+			}
 			if err != nil {
+				if accounted != nil {
+					vec.Free(proc.Mp())
+				}
 				op.Free(proc, true, err)
 				op.Release()
 				return nil, err
@@ -3534,6 +3556,15 @@ func constructValueScan(proc *process.Process, node *plan.Node, allocations ...*
 				bound := *rowsetExpr
 				bound.RowPos = int32(j)
 				rowsetData.Cols[i].Data = append(rowsetData.Cols[i].Data, &bound)
+			}
+		}
+		if accounted != nil {
+			err := accounted.UnionBatch(vec, 0, vec.Length(), nil, op.Allocation)
+			vec.Free(proc.Mp())
+			if err != nil {
+				op.Free(proc, true, err)
+				op.Release()
+				return nil, err
 			}
 		}
 	}
@@ -3849,63 +3880,13 @@ func getPercentileConfigValue(vec *vector.Vector, functionName string, allowSing
 			"percentile argument of %s cannot be NULL", functionName)
 	}
 
-	var p float64
-	var config string
-	switch vec.GetType().Oid {
-	case types.T_bit:
-		v := vector.MustFixedColWithTypeCheck[uint64](vec)[0]
-		p = float64(v)
-		config = strconv.FormatUint(v, 10)
-	case types.T_int8:
-		v := vector.MustFixedColWithTypeCheck[int8](vec)[0]
-		p = float64(v)
-		config = strconv.FormatInt(int64(v), 10)
-	case types.T_int16:
-		v := vector.MustFixedColWithTypeCheck[int16](vec)[0]
-		p = float64(v)
-		config = strconv.FormatInt(int64(v), 10)
-	case types.T_float64:
-		p = vector.MustFixedColWithTypeCheck[float64](vec)[0]
-		config = strconv.FormatFloat(p, 'f', -1, 64)
-	case types.T_float32:
-		p = float64(vector.MustFixedColWithTypeCheck[float32](vec)[0])
-		config = strconv.FormatFloat(p, 'f', -1, 32)
-	case types.T_int64:
-		v := vector.MustFixedColWithTypeCheck[int64](vec)[0]
-		p = float64(v)
-		config = strconv.FormatInt(v, 10)
-	case types.T_int32:
-		v := vector.MustFixedColWithTypeCheck[int32](vec)[0]
-		p = float64(v)
-		config = strconv.FormatInt(int64(v), 10)
-	case types.T_uint8:
-		v := vector.MustFixedColWithTypeCheck[uint8](vec)[0]
-		p = float64(v)
-		config = strconv.FormatUint(uint64(v), 10)
-	case types.T_uint16:
-		v := vector.MustFixedColWithTypeCheck[uint16](vec)[0]
-		p = float64(v)
-		config = strconv.FormatUint(uint64(v), 10)
-	case types.T_uint32:
-		v := vector.MustFixedColWithTypeCheck[uint32](vec)[0]
-		p = float64(v)
-		config = strconv.FormatUint(uint64(v), 10)
-	case types.T_uint64:
-		v := vector.MustFixedColWithTypeCheck[uint64](vec)[0]
-		p = float64(v)
-		config = strconv.FormatUint(v, 10)
-	case types.T_decimal64:
-		d := vector.MustFixedColWithTypeCheck[types.Decimal64](vec)[0]
-		p = types.Decimal64ToFloat64(d, vec.GetType().Scale)
-		config = d.Format(vec.GetType().Scale)
-	case types.T_decimal128:
-		d := vector.MustFixedColWithTypeCheck[types.Decimal128](vec)[0]
-		p = types.Decimal128ToFloat64(d, vec.GetType().Scale)
-		config = d.Format(vec.GetType().Scale)
-	default:
+	typ := *vec.GetType()
+	if !(typ.Oid == types.T_bit || typ.Oid.IsInteger() || typ.Oid.IsFloat() || typ.Oid.IsDecimal()) {
 		return nil, moerr.NewInvalidInputNoCtxf(
 			"unsupported percentile type %s for %s", vec.GetType().String(), functionName)
 	}
+	p, _ := types.RawToFloat64(typ, vec.GetRawBytesAt(0))
+	config := types.ValueText(typ, vector.GetAny(vec, 0, false))
 	if math.IsNaN(p) || math.IsInf(p, 0) || p < 0 || p > 1 {
 		return nil, moerr.NewInvalidInputNoCtxf(
 			"percentile argument of %s must be finite and in [0,1], got %v", functionName, p)

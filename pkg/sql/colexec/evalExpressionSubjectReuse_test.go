@@ -174,18 +174,18 @@ func TestORLikeSubjectReuseInvocation(t *testing.T) {
 			}
 			second := orLikeTestBatch(t, proc, []string{"ordinary", "RETRY"}, nil)
 			mask := []bool{true, false}
-			result, err = executor.Eval(proc, []*batch.Batch{second}, mask)
+			result, err = executor.Eval(proc, []*batch.Batch{second}, boolSelection(mask))
 			require.NoError(t, err)
 			require.Equal(t, 2, calls)
 			require.False(t, vector.GetFixedAtNoTypeCheck[bool](result, 0))
 			require.True(t, result.IsNull(1))
 			mask[0], mask[1] = false, true
-			result, err = executor.Eval(proc, []*batch.Batch{second}, mask)
+			result, err = executor.Eval(proc, []*batch.Batch{second}, boolSelection(mask))
 			require.NoError(t, err)
 			require.Equal(t, 3, calls)
 			require.True(t, result.IsNull(0))
 			require.True(t, vector.GetFixedAtNoTypeCheck[bool](result, 1))
-			_, err = executor.Eval(proc, []*batch.Batch{second}, []bool{false, false})
+			_, err = executor.Eval(proc, []*batch.Batch{second}, boolSelection([]bool{false, false}))
 			require.NoError(t, err)
 			require.Equal(t, 3, calls, "inactive invocation must not demand the subject")
 			_, err = DebugShowExecutor(executor)
@@ -461,7 +461,7 @@ func TestORLikeSubjectReuseCoalesceStringDomains(t *testing.T) {
 			require.Equal(t, oid != types.T_blob, shared, "only registered text-family COALESCE overloads qualify")
 			input := batch.NewWithSize(1)
 			t.Cleanup(func() { input.Clean(proc.Mp()) })
-			input.Vecs[0] = vector.NewVec(oid.ToType())
+			input.Vecs[0] = vector.NewVec(oid.ToType(), proc.Mp())
 			values := []string{"ERROR", "ordinary", "TİMEOUT", "RETRY", ""}
 			if oid == types.T_blob {
 				// LOWER preserves bytes in the binary domain. Keep the fallback
@@ -670,7 +670,7 @@ func TestORLikeSubjectReuseAccountFailureAndBuildRollback(t *testing.T) {
 		_, err := registry.Finalize(account)
 		require.NoError(t, err)
 	})
-	selection, err := vector.NewAllocationAccountSelection(account, 1, 1, 2)
+	selection, err := proc.Mp().WithAccount(account, 1, 1, mpool.AllocationCapacityClassDefault)
 	require.NoError(t, err)
 	expression := orLikeTestExpression(t, proc, orLikeTestSubject(t, proc, true), 3)
 	executor, err := NewExpressionExecutorWithAllocation(proc, expression, selection)
@@ -683,13 +683,13 @@ func TestORLikeSubjectReuseAccountFailureAndBuildRollback(t *testing.T) {
 	canonical := root.states[0].executor.(*FunctionExpressionExecutor)
 	small := orLikeTestBatch(t, proc, []string{"ERROR", "ordinary"}, nil)
 	large := orLikeTestBatch(t, proc, []string{strings.Repeat("A", 2048), strings.Repeat("A", 2048), strings.Repeat("A", 2048), strings.Repeat("A", 2048)}, nil)
-	_, err = executor.Eval(proc, []*batch.Batch{large}, []bool{true, false, true, false})
+	_, err = executor.Eval(proc, []*batch.Batch{large}, boolSelection([]bool{true, false, true, false}))
 	require.ErrorIs(t, err, mpool.ErrAllocationAccountCapacity)
 	require.Nil(t, root.states[0].cached)
 	result, err := executor.Eval(proc, []*batch.Batch{small}, nil)
 	require.NoError(t, err)
 	require.Equal(t, []bool{true, false}, vector.MustFixedColNoTypeCheck[bool](result))
-	require.Same(t, selection, canonical.resultVector.GetResultVector().AllocationAccountSelection())
+	requireAccountCovers(t, account, canonical.resultVector.GetResultVector())
 	invalid := orLikeTestLiteral("invalid")
 	invalid.GetLit().StringSource = 257
 	before := proc.Mp().CurrNB()
@@ -878,13 +878,13 @@ func BenchmarkORLikeSubjectReuseBatch(b *testing.B) {
 							mask[i] = i%2 == 0
 						}
 					}
-					_, err = executor.Eval(proc, batches, mask)
+					_, err = executor.Eval(proc, batches, boolSelection(mask))
 					require.NoError(b, err)
 					b.ReportAllocs()
 					b.SetBytes(int64(len(values[0]) * rows))
 					b.ResetTimer()
 					for range b.N {
-						if _, err := executor.Eval(proc, batches, mask); err != nil {
+						if _, err := executor.Eval(proc, batches, boolSelection(mask)); err != nil {
 							b.Fatal(err)
 						}
 					}

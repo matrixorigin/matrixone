@@ -21,6 +21,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
@@ -73,12 +74,12 @@ var (
 type ExpressionExecutor interface {
 	// Eval evaluates the expression and returns the result vector.
 	// The result is a read-only vector that is only valid until the next call to Eval.
-	Eval(proc *process.Process, batches []*batch.Batch, selectList []bool) (*vector.Vector, error)
+	Eval(proc *process.Process, batches []*batch.Batch, selectList *bitmap.Bitmap) (*vector.Vector, error)
 
 	// EvalWithoutResultReusing will be removed in the future.
 	// It's used to evaluate the expression,
 	// and the result's ownership is transferred to the caller except for the column expression.
-	EvalWithoutResultReusing(proc *process.Process, batches []*batch.Batch, selectList []bool) (*vector.Vector, error)
+	EvalWithoutResultReusing(proc *process.Process, batches []*batch.Batch, selectList *bitmap.Bitmap) (*vector.Vector, error)
 
 	// ResetForNextQuery resets the expression to its initial state for a same expression.
 	// this is useful to a prepare statement.
@@ -104,7 +105,7 @@ type memoExpressionExecutor struct {
 }
 
 func (expr *memoExpressionExecutor) Eval(
-	proc *process.Process, batches []*batch.Batch, selectList []bool,
+	proc *process.Process, batches []*batch.Batch, selectList *bitmap.Bitmap,
 ) (*vector.Vector, error) {
 	if expr.state.cached != nil {
 		return expr.state.cached, nil
@@ -117,7 +118,7 @@ func (expr *memoExpressionExecutor) Eval(
 }
 
 func (expr *memoExpressionExecutor) EvalWithoutResultReusing(
-	proc *process.Process, batches []*batch.Batch, selectList []bool,
+	proc *process.Process, batches []*batch.Batch, selectList *bitmap.Bitmap,
 ) (*vector.Vector, error) {
 	return expr.Eval(proc, batches, selectList)
 }
@@ -148,14 +149,14 @@ func (expr *memoRootExpressionExecutor) resetCachedValues() {
 }
 
 func (expr *memoRootExpressionExecutor) Eval(
-	proc *process.Process, batches []*batch.Batch, selectList []bool,
+	proc *process.Process, batches []*batch.Batch, selectList *bitmap.Bitmap,
 ) (*vector.Vector, error) {
 	expr.resetCachedValues()
 	return expr.executor.Eval(proc, batches, selectList)
 }
 
 func (expr *memoRootExpressionExecutor) EvalWithoutResultReusing(
-	proc *process.Process, batches []*batch.Batch, selectList []bool,
+	proc *process.Process, batches []*batch.Batch, selectList *bitmap.Bitmap,
 ) (*vector.Vector, error) {
 	expr.resetCachedValues()
 	return expr.executor.EvalWithoutResultReusing(proc, batches, selectList)
@@ -176,6 +177,7 @@ type expressionExecutorBuildContext struct {
 	memos          map[int32]*memoExpressionState
 	states         []*memoExpressionState
 	joinActivation *[]ExpressionExecutor
+	jsonBindings   map[*plan.Function]*jsonProjectionBinding
 }
 
 type temporalDiagnosticMode uint8
@@ -222,7 +224,7 @@ func NewExpressionExecutorsFromPlanExpressions(proc *process.Process, planExprs 
 func NewExpressionExecutorsFromPlanExpressionsWithAllocation(
 	proc *process.Process,
 	planExprs []*plan.Expr,
-	selection *vector.AllocationAccountSelection,
+	selection *mpool.MPool,
 	foldOwnedConstantCasts ...bool,
 ) (executors []ExpressionExecutor, err error) {
 	return newExpressionExecutorsWithScope(proc, planExprs, selection, expressionDiagnosticScope{
@@ -235,7 +237,7 @@ func NewExpressionExecutorsFromPlanExpressionsWithAllocation(
 func NewJoinBuildExpressionExecutors(
 	proc *process.Process,
 	planExprs []*plan.Expr,
-	selection *vector.AllocationAccountSelection,
+	selection *mpool.MPool,
 	owner *DeferredJoinDiagnostic,
 ) ([]ExpressionExecutor, error) {
 	return newExpressionExecutorsWithScope(proc, planExprs, selection, expressionDiagnosticScope{
@@ -250,7 +252,7 @@ func NewJoinBuildExpressionExecutors(
 func NewJoinProbeExpressionExecutors(
 	proc *process.Process,
 	planExprs []*plan.Expr,
-	selection *vector.AllocationAccountSelection,
+	selection *mpool.MPool,
 	owner *DeferredJoinDiagnostic,
 ) ([]ExpressionExecutor, []ExpressionExecutor, error) {
 	if owner == nil {
@@ -283,15 +285,25 @@ func NewJoinProbeExpressionExecutors(
 func newExpressionExecutorsWithScope(
 	proc *process.Process,
 	planExprs []*plan.Expr,
-	selection *vector.AllocationAccountSelection,
+	selection *mpool.MPool,
 	scope expressionDiagnosticScope,
+) ([]ExpressionExecutor, error) {
+	return newExpressionExecutorsWithBindings(proc, planExprs, selection, scope, nil)
+}
+
+func newExpressionExecutorsWithBindings(
+	proc *process.Process,
+	planExprs []*plan.Expr,
+	selection *mpool.MPool,
+	scope expressionDiagnosticScope,
+	bindings map[*plan.Function]*jsonProjectionBinding,
 ) (executors []ExpressionExecutor, err error) {
 	if err := plan.RequireLegacyCollations(planExprs); err != nil {
 		return nil, err
 	}
 	executors = make([]ExpressionExecutor, len(planExprs))
 	for i := range executors {
-		buildCtx := &expressionExecutorBuildContext{}
+		buildCtx := &expressionExecutorBuildContext{jsonBindings: bindings}
 		executors[i], err = newExpressionExecutorWithAllocation(proc, planExprs[i], selection, buildCtx, scope)
 		if err != nil {
 			for j := 0; j < i; j++ {
@@ -313,7 +325,7 @@ func NewExpressionExecutor(proc *process.Process, planExpr *plan.Expr) (Expressi
 func NewExpressionExecutorWithAllocation(
 	proc *process.Process,
 	planExpr *plan.Expr,
-	selection *vector.AllocationAccountSelection,
+	selection *mpool.MPool,
 ) (ExpressionExecutor, error) {
 	if err := plan.RequireLegacyCollations(planExpr); err != nil {
 		return nil, err
@@ -329,7 +341,7 @@ func NewExpressionExecutorWithAllocation(
 func newExpressionExecutorWithAllocation(
 	proc *process.Process,
 	planExpr *plan.Expr,
-	selection *vector.AllocationAccountSelection,
+	selection *mpool.MPool,
 	buildCtx *expressionExecutorBuildContext,
 	scope expressionDiagnosticScope,
 ) (ExpressionExecutor, error) {
@@ -356,6 +368,9 @@ func newExpressionExecutorWithAllocation(
 		buildCtx.states = append(buildCtx.states, state)
 		return &memoExpressionExecutor{state: state}, nil
 	}
+	// ownerMP allocates every vector this executor owns; an accounted view
+	// charges them to the expression's account.
+	ownerMP := expressionAllocationMP(proc.Mp(), selection)
 	switch t := planExpr.Expr.(type) {
 	case *plan.Expr_Slot:
 		return newDependentSlotExecutor(proc, t.Slot, typ, selection)
@@ -364,19 +379,21 @@ func newExpressionExecutorWithAllocation(
 		if err != nil {
 			return nil, err
 		}
-		return NewFixedVectorExpressionExecutor(proc.Mp(), false, vec), nil
+		executor := NewFixedVectorExpressionExecutor(ownerMP, false, vec)
+		executor.isBin = LiteralIsBin(t.Lit)
+		return executor, nil
 
 	case *plan.Expr_T:
 		vec, err := newExpressionConstNull(typ, 1, selection)
 		if err != nil {
 			return nil, err
 		}
-		return NewFixedVectorExpressionExecutor(proc.Mp(), false, vec), nil
+		return NewFixedVectorExpressionExecutor(ownerMP, false, vec), nil
 
 	case *plan.Expr_Col:
 		ce := NewColumnExpressionExecutor()
 		*ce = ColumnExpressionExecutor{
-			mp:         proc.Mp(),
+			mp:         ownerMP,
 			relIndex:   int(t.Col.RelPos),
 			colIndex:   int(t.Col.ColPos),
 			typ:        typ,
@@ -390,9 +407,9 @@ func newExpressionExecutorWithAllocation(
 		return ce, nil
 
 	case *plan.Expr_P:
-		executor := NewParamExpressionExecutor(proc.Mp(), int(t.P.Pos), typ)
+		executor := NewParamExpressionExecutor(ownerMP, int(t.P.Pos), typ)
 		executor.allocation = selection
-		if typ.Oid != types.T_any && !typ.Oid.IsMySQLString() {
+		if !paramTypeReadsTextTransport(typ.Oid) {
 			// ParamRef describes the SQL source domain. When the process has no
 			// typed value for it (for example a remote peer that only received
 			// the TEXT transport), read the TEXT value through a cast built in
@@ -425,7 +442,7 @@ func newExpressionExecutorWithAllocation(
 		}
 		ve := NewVarExpressionExecutor()
 		*ve = VarExpressionExecutor{
-			mp:         proc.Mp(),
+			mp:         ownerMP,
 			name:       t.V.Name,
 			system:     t.V.System,
 			global:     t.V.Global,
@@ -435,26 +452,26 @@ func newExpressionExecutorWithAllocation(
 		return ve, nil
 
 	case *plan.Expr_Vec:
-		vec := vector.NewVec(types.T_any.ToType())
+		vec := vector.NewVec(types.T_any.ToType(), ownerMP)
 		err := vec.UnmarshalBinary(t.Vec.Data)
 		if err != nil {
-			vec.Free(proc.Mp())
+			vec.Free(ownerMP)
 			return nil, err
 		}
 		// The opaque payload may carry a different type than the enclosing Expr.
 		// Decoding permits known metadata; executing it still requires admission.
 		if err := plan.RequireLegacyCollations(vec.GetType().PlanType()); err != nil {
-			vec.Free(proc.Mp())
+			vec.Free(ownerMP)
 			return nil, err
 		}
 		// The stable Vector payload does not carry runtime provenance. LiteralVec
 		// explicitly records its uniform owner because the same container is used
 		// for SQL constants and runtime-filter payloads.
 		if rawSource := t.Vec.GetStringSource(); rawSource > uint32(types.StringSourceCOMStmt) {
-			vec.Free(proc.Mp())
+			vec.Free(ownerMP)
 			return nil, moerr.NewInvalidInputf(proc.Ctx, "invalid literal vector string source %d", rawSource)
 		}
-		return NewFixedVectorExpressionExecutor(proc.Mp(), true, vec), nil
+		return NewFixedVectorExpressionExecutor(ownerMP, true, vec), nil
 
 	case *plan.Expr_List:
 		executor := NewListExpressionExecutor()
@@ -475,6 +492,29 @@ func newExpressionExecutorWithAllocation(
 		return executor, nil
 
 	case *plan.Expr_F:
+		if routineCall := t.F.GetRoutineCall(); routineCall != nil {
+			parameters := make([]ExpressionExecutor, len(t.F.Args))
+			for i := range parameters {
+				child, childErr := newExpressionExecutorWithAllocation(proc, t.F.Args[i], selection, buildCtx, scope)
+				if childErr != nil {
+					for j := 0; j < i; j++ {
+						parameters[j].Free()
+					}
+					return nil, childErr
+				}
+				parameters[i] = child
+			}
+			external, externalErr := newExternalRoutineEval(proc, routineCall, parameters, selection)
+			if externalErr != nil {
+				for _, parameter := range parameters {
+					if parameter != nil {
+						parameter.Free()
+					}
+				}
+				return nil, externalErr
+			}
+			return external, nil
+		}
 		overloadID := t.F.GetFunc().GetObj()
 		// Validate before allocating the result wrapper, including plans retained
 		// from the pre-versioned unary TIMESTAMP implementation.
@@ -503,12 +543,12 @@ func newExpressionExecutorWithAllocation(
 		executor := NewFunctionExpressionExecutor()
 		{
 			// init function folding status.
-			executor.folded.reset(proc.Mp())
+			executor.folded.reset(ownerMP)
 		}
 		{
 			// init function information for evaluation.
 			executor.overloadID = overloadID
-			executor.dictionaryInput = overload.DictionaryInputCapability()
+			executor.jsonProjection = buildCtx.jsonBindings[t.F]
 			// Dynamic casts retain row-level diagnostics. Only the designated
 			// coordinator filter may fold a literal cast once per execution.
 			executor.stringToNumericCast = !overload.CannotFold() &&
@@ -594,25 +634,28 @@ func isStringToNumericCast(expr *plan.Expr, foldOwnedLiteral bool) bool {
 		!function.IsStatementConstantInput(f.Args[0])
 }
 
+// expressionAllocationMP returns the pool expression-owned vectors allocate
+// from: the accounted view when the expression has one, otherwise mp.
+func expressionAllocationMP(mp *mpool.MPool, allocation *mpool.MPool) *mpool.MPool {
+	if allocation != nil {
+		return allocation
+	}
+	return mp
+}
+
 func newExpressionOffHeapVector(
 	typ types.Type,
-	selection *vector.AllocationAccountSelection,
+	mp *mpool.MPool,
 ) (*vector.Vector, error) {
-	if selection == nil {
-		return vector.NewOffHeapVecWithType(typ), nil
-	}
-	return vector.NewOffHeapVecWithTypeAndAllocation(typ, selection)
+	return vector.NewVec(typ, mp), nil
 }
 
 func newExpressionConstNull(
 	typ types.Type,
 	length int,
-	selection *vector.AllocationAccountSelection,
+	allocation *mpool.MPool,
 ) (*vector.Vector, error) {
-	if selection == nil {
-		return vector.NewConstNull(typ, length, nil), nil
-	}
-	return vector.NewConstNullWithAllocation(typ, length, selection)
+	return vector.NewConstNull(typ, length, allocation), nil
 }
 
 func newExpressionConstFixed[T any](
@@ -620,12 +663,9 @@ func newExpressionConstFixed[T any](
 	value T,
 	length int,
 	mp *mpool.MPool,
-	selection *vector.AllocationAccountSelection,
+	allocation *mpool.MPool,
 ) (*vector.Vector, error) {
-	if selection == nil {
-		return vector.NewConstFixed(typ, value, length, mp)
-	}
-	return vector.NewConstFixedWithAllocation(typ, value, length, mp, selection)
+	return vector.NewConstFixed(typ, value, length, expressionAllocationMP(mp, allocation))
 }
 
 func newExpressionConstBytes(
@@ -633,12 +673,9 @@ func newExpressionConstBytes(
 	value []byte,
 	length int,
 	mp *mpool.MPool,
-	selection *vector.AllocationAccountSelection,
+	allocation *mpool.MPool,
 ) (*vector.Vector, error) {
-	if selection == nil {
-		return vector.NewConstBytes(typ, value, length, mp)
-	}
-	return vector.NewConstBytesWithAllocation(typ, value, length, mp, selection)
+	return vector.NewConstBytes(typ, value, length, expressionAllocationMP(mp, allocation))
 }
 
 func newExpressionConstArray[T types.ArrayElement](
@@ -646,12 +683,9 @@ func newExpressionConstArray[T types.ArrayElement](
 	value []T,
 	length int,
 	mp *mpool.MPool,
-	selection *vector.AllocationAccountSelection,
+	allocation *mpool.MPool,
 ) (*vector.Vector, error) {
-	if selection == nil {
-		return vector.NewConstArray(typ, value, length, mp)
-	}
-	return vector.NewConstArrayWithAllocation(typ, value, length, mp, selection)
+	return vector.NewConstArray(typ, value, length, expressionAllocationMP(mp, allocation))
 }
 
 // FixedVectorExpressionExecutor
@@ -666,11 +700,14 @@ type FixedVectorExpressionExecutor struct {
 
 	noNeedToSetLength bool
 	resultVector      *vector.Vector
+	// isBin records that resultVector is a plan literal spelled as a
+	// hex/bit literal (see LiteralIsBin).
+	isBin bool
 }
 
 type FunctionExpressionExecutor struct {
 	m          *mpool.MPool
-	allocation *vector.AllocationAccountSelection
+	allocation *mpool.MPool
 	// resultType is the declared function return type. Some built-ins refine
 	// result metadata (for example temporal scale or decimal width/scale) at
 	// runtime, so reusable result vectors must start each evaluation from this
@@ -682,9 +719,16 @@ type FunctionExpressionExecutor struct {
 	// boundary.
 	parameterTypes []types.Type
 	functionInformationForEval
-	selectList1 []bool
-	selectList2 []bool
-	selectList  function.FunctionSelectList
+	// branchRows and branchScratch hold the rows each branch of IFF, CASE,
+	// COALESCE and JSON ELT is evaluated on. They are allocated from m on
+	// first use, re-initialized per batch, and freed in Free.
+	branchRows    bitmap.Bitmap
+	branchScratch bitmap.Bitmap
+	// allRows is the select list kernels receive: the executor calls a kernel
+	// only when every row is selected (partial selections are compacted
+	// first). It stays the zero value, which selects every row; some kernels
+	// choose their path by whether the list is nil, so it is never nil.
+	allRows function.FunctionSelectList
 
 	// A function implementation cannot be required to interpret selectList
 	// correctly: many built-ins predate it, and evaluating them on masked rows
@@ -692,7 +736,6 @@ type FunctionExpressionExecutor struct {
 	// therefore compact row-aligned parameters, evaluate only selected rows, and
 	// scatter the result back to the original row positions. These buffers are
 	// allocated lazily and reused across batches.
-	selectedRows             []int64
 	selectedParameterResults []*vector.Vector
 	selectedParameterVectors []*vector.Vector
 	selectedResult           vector.FunctionResultWrapper
@@ -702,13 +745,16 @@ type FunctionExpressionExecutor struct {
 	// parameters related
 	parameterResults  []*vector.Vector
 	parameterExecutor []ExpressionExecutor
-	dictionaryState   *functionDictionaryState
-	iffNullResults    [2]*vector.Vector
+	// argumentIsBin is the per-argument binary-literal flag published to the
+	// kernel through its result wrapper; nil while no argument is binary.
+	argumentIsBin  []bool
+	jsonProjection *jsonProjectionBinding
+	iffNullResults [2]*vector.Vector
 }
 
 type ColumnExpressionExecutor struct {
 	mp         *mpool.MPool
-	allocation *vector.AllocationAccountSelection
+	allocation *mpool.MPool
 	relIndex   int
 	colIndex   int
 
@@ -730,7 +776,7 @@ func (expr *ColumnExpressionExecutor) GetColIndex() int {
 
 type ParamExpressionExecutor struct {
 	mp         *mpool.MPool
-	allocation *vector.AllocationAccountSelection
+	allocation *mpool.MPool
 	null       *vector.Vector
 	// maskedNull is separate from null/vec because it is not a resolved
 	// parameter value and must never participate in the folded-value cache.
@@ -742,10 +788,18 @@ type ParamExpressionExecutor struct {
 	folded     bool
 	foldedNull bool
 
-	// typedVec holds this execution's copy of a typed parameter whose source
-	// type equals typ.
+	// typedVec is this execution's typed parameter: normally typedRef, a
+	// read-only reference to the value the process holds; an owned vector
+	// only for a conversion the process could not hold.
 	typedVec    *vector.Vector
+	typedRef    vector.Vector
 	typedFolded bool
+	// typedFrom is the process's typed parameter typedVec was read from. A
+	// different one means new values were installed: typedVec is stale.
+	typedFrom *vector.Vector
+	// textRef is vec when vec references the TEXT transport, textFrom.
+	textRef  vector.Vector
+	textFrom *vector.Vector
 	// textFallback reads a non-string parameter from the TEXT transport when
 	// the process holds no typed value for it.
 	textFallback ExpressionExecutor
@@ -753,6 +807,10 @@ type ParamExpressionExecutor struct {
 	// from typ.
 	adapter       ExpressionExecutor
 	adapterSource types.Type
+
+	// vecIsBin records that vec holds a binary-flagged prepared parameter
+	// of this execution.
+	vecIsBin bool
 }
 
 func sameParamType(a, b types.Type) bool {
@@ -763,7 +821,7 @@ func sameParamType(a, b types.Type) bool {
 // typed value itself (typed), or a cast adapter. Both nil means the TEXT
 // transport is read directly.
 func (expr *ParamExpressionExecutor) route(proc *process.Process) (typed *vector.Vector, adapter ExpressionExecutor, err error) {
-	if expr.typ.Oid == types.T_any || expr.typ.Oid.IsMySQLString() {
+	if paramTypeReadsTextTransport(expr.typ.Oid) {
 		return nil, nil, nil
 	}
 	src := proc.GetTypedPrepareParam(expr.pos)
@@ -771,6 +829,19 @@ func (expr *ParamExpressionExecutor) route(proc *process.Process) (typed *vector
 		return nil, expr.textFallback, nil
 	}
 	if sameParamType(*src.GetType(), expr.typ) {
+		return src, nil, nil
+	}
+	// An integer that fits the bound integer type converts exactly. The
+	// process converts it once per execution; without a conversion store
+	// evalTyped converts it itself.
+	converted, err := proc.GetTypedPrepareParamAsInteger(expr.pos, expr.typ)
+	if err != nil {
+		return nil, nil, err
+	}
+	if converted != nil {
+		return converted, nil, nil
+	}
+	if _, ok := process.TypedIntegerParamBits(src, expr.typ); ok {
 		return src, nil, nil
 	}
 	source := *src.GetType()
@@ -801,32 +872,58 @@ func (expr *ParamExpressionExecutor) route(proc *process.Process) (typed *vector
 	return nil, expr.adapter, nil
 }
 
-// evalTyped returns this execution's copy of a typed parameter.
-func (expr *ParamExpressionExecutor) evalTyped(src *vector.Vector, rowCount int) (*vector.Vector, error) {
+// evalTyped returns this execution's typed parameter. A value of the bound
+// type is a read-only reference to the process-owned constant, which lives for
+// the whole execution: a parameter is materialized once per execution, never
+// per executor. Only an integer conversion without a process conversion store
+// is materialized here.
+func (expr *ParamExpressionExecutor) evalTyped(proc *process.Process, src *vector.Vector, rowCount int) (*vector.Vector, error) {
 	if !expr.typedFolded {
 		if expr.typedVec != nil {
 			expr.typedVec.Free(expr.mp)
 			expr.typedVec = nil
 		}
-		vec, err := src.DupOffHeapWithAllocation(expr.mp, expr.allocation)
+		var vec *vector.Vector
+		var err error
+		if sameParamType(*src.GetType(), expr.typ) {
+			if err = src.WindowInto(&expr.typedRef, 0, src.Length()); err == nil {
+				vec = &expr.typedRef
+			}
+		} else if bits, ok := process.TypedIntegerParamBits(src, expr.typ); ok {
+			vec, err = process.NewIntegerParamConst(expr.typ, bits, expr.mp)
+		} else {
+			err = moerr.NewInternalErrorNoCtxf("typed parameter %s cannot be read as %s",
+				src.GetType().String(), expr.typ.String())
+		}
 		if err != nil {
 			return nil, err
 		}
 		expr.typedVec = vec
 		expr.typedFolded = true
+		expr.typedFrom = proc.GetTypedPrepareParam(expr.pos)
 	}
 	expr.typedVec.SetLength(rowCount)
 	return expr.typedVec, nil
 }
 
-func (expr *ParamExpressionExecutor) Eval(proc *process.Process, batches []*batch.Batch, selectList []bool) (*vector.Vector, error) {
-	// A conversion owns the selection handling of its whole subtree.
-	typed, adapter, err := expr.route(proc)
-	if err != nil {
-		return nil, err
+func (expr *ParamExpressionExecutor) Eval(proc *process.Process, batches []*batch.Batch, selectList *bitmap.Bitmap) (*vector.Vector, error) {
+	var typed *vector.Vector
+	var err error
+	// Once this execution's typed value is folded, its route is settled,
+	// unless the process now holds other typed values.
+	if expr.typedFolded && proc.GetTypedPrepareParam(expr.pos) != expr.typedFrom {
+		expr.typedFolded = false
 	}
-	if adapter != nil {
-		return adapter.Eval(proc, batches, selectList)
+	if !expr.typedFolded {
+		var adapter ExpressionExecutor
+		typed, adapter, err = expr.route(proc)
+		if err != nil {
+			return nil, err
+		}
+		// A conversion owns the selection handling of its whole subtree.
+		if adapter != nil {
+			return adapter.Eval(proc, batches, selectList)
+		}
 	}
 	// Scalar values stay physically constant, but their logical cardinality
 	// must follow the input batch for downstream materialization and shuffle.
@@ -841,8 +938,12 @@ func (expr *ParamExpressionExecutor) Eval(proc *process.Process, batches []*batc
 		expr.maskedNull.SetLength(rowCount)
 		return expr.maskedNull, nil
 	}
-	if typed != nil {
-		return expr.evalTyped(typed, rowCount)
+	if typed != nil || expr.typedFolded {
+		return expr.evalTyped(proc, typed, rowCount)
+	}
+	// A folded value belongs to the TEXT transport it was read from.
+	if expr.folded && proc.GetPrepareParams() != expr.textFrom {
+		expr.folded = false
 	}
 	if expr.folded {
 		if expr.foldedNull {
@@ -867,27 +968,38 @@ func (expr *ParamExpressionExecutor) Eval(proc *process.Process, batches []*batc
 		}
 		expr.folded = true
 		expr.foldedNull = true
+		expr.textFrom = proc.GetPrepareParams()
 		expr.null.SetLength(rowCount)
 		return expr.null, nil
 	}
 
-	if expr.vec == nil {
-		expr.vec, err = newExpressionConstBytes(
-			expr.typ, val, 1, proc.Mp(), expr.allocation,
-		)
-	} else {
-		err = vector.SetConstBytes(expr.vec, val, 1, proc.GetMPool())
+	// The value is a read-only reference to its row of the TEXT transport,
+	// which the prepared statement owns for the whole execution: reading a
+	// string parameter allocates nothing.
+	transport := proc.GetPrepareParams()
+	row := expr.pos
+	if transport.IsConst() {
+		row = 0
 	}
-	if err == nil {
-		expr.vec.SetIsBin(proc.GetPrepareParamIsBin(expr.pos))
-		expr.folded = true
-		expr.foldedNull = false
-		expr.vec.SetLength(rowCount)
+	if expr.vec != nil && expr.vec != &expr.textRef {
+		expr.vec.Free(expr.mp)
 	}
-	return expr.vec, err
+	expr.vec = nil
+	if err = transport.WindowInto(&expr.textRef, row, row+1); err != nil {
+		return nil, err
+	}
+	expr.textRef.SetType(expr.typ)
+	expr.textRef.ToConst()
+	expr.vec = &expr.textRef
+	expr.vecIsBin = proc.GetPrepareParamIsBin(expr.pos)
+	expr.folded = true
+	expr.foldedNull = false
+	expr.textFrom = transport
+	expr.vec.SetLength(rowCount)
+	return expr.vec, nil
 }
 
-func (expr *ParamExpressionExecutor) EvalWithoutResultReusing(proc *process.Process, batches []*batch.Batch, _ []bool) (*vector.Vector, error) {
+func (expr *ParamExpressionExecutor) EvalWithoutResultReusing(proc *process.Process, batches []*batch.Batch, _ *bitmap.Bitmap) (*vector.Vector, error) {
 	_, adapter, err := expr.route(proc)
 	if err != nil {
 		return nil, err
@@ -903,8 +1015,17 @@ func (expr *ParamExpressionExecutor) EvalWithoutResultReusing(proc *process.Proc
 	case expr.null:
 		expr.null = nil
 	case expr.typedVec:
+		if vec.IsReadOnly() {
+			// The caller owns the result; the parameter itself stays shared.
+			return vec.Dup(expr.mp)
+		}
 		expr.typedVec = nil
 		expr.typedFolded = false
+	case &expr.textRef:
+		// The caller owns the result; the parameter itself stays shared. The
+		// reference keeps the whole TEXT transport area, which holds every
+		// parameter, so copy only this value.
+		return vector.NewConstBytes(*vec.GetType(), vec.GetBytesAt(0), vec.Length(), expr.mp)
 	default:
 		expr.vec = nil
 	}
@@ -951,7 +1072,7 @@ func (expr *ParamExpressionExecutor) IsColumnExpr() bool {
 
 type VarExpressionExecutor struct {
 	mp         *mpool.MPool
-	allocation *vector.AllocationAccountSelection
+	allocation *mpool.MPool
 	null       *vector.Vector
 	// maskedNull lets a skipped variable avoid the resolver without changing
 	// the value cache used by a later selected evaluation.
@@ -962,9 +1083,13 @@ type VarExpressionExecutor struct {
 	system bool
 	global bool
 	typ    types.Type
+
+	// isBin records that the variable's current value (vec or null) is
+	// binary-flagged; it is resolved on every evaluation.
+	isBin bool
 }
 
-func (expr *VarExpressionExecutor) Eval(proc *process.Process, batches []*batch.Batch, selectList []bool) (*vector.Vector, error) {
+func (expr *VarExpressionExecutor) Eval(proc *process.Process, batches []*batch.Batch, selectList *bitmap.Bitmap) (*vector.Vector, error) {
 	// Scalar values stay physically constant, but their logical cardinality
 	// must follow the input batch for downstream materialization and shuffle.
 	rowCount := expressionRowCount(batches)
@@ -987,12 +1112,8 @@ func (expr *VarExpressionExecutor) Eval(proc *process.Process, batches []*batch.
 	if err != nil {
 		return nil, err
 	}
-	isBin := false
-	if resolveIsBin := proc.GetResolveVariableIsBinFunc(); resolveIsBin != nil {
-		isBin, err = resolveIsBin(expr.name, expr.system, expr.global)
-		if err != nil {
-			return nil, err
-		}
+	if expr.isBin, err = userVariableIsBin(proc, expr.name, expr.system, expr.global); err != nil {
+		return nil, err
 	}
 	if val == nil {
 		if expr.null == nil {
@@ -1001,7 +1122,6 @@ func (expr *VarExpressionExecutor) Eval(proc *process.Process, batches []*batch.
 			)
 		}
 		if err == nil {
-			expr.null.SetIsBin(isBin)
 			expr.null.SetLength(rowCount)
 		}
 		return expr.null, err
@@ -1025,21 +1145,20 @@ func (expr *VarExpressionExecutor) Eval(proc *process.Process, batches []*batch.
 	} else {
 		switch v := val.(type) {
 		case []byte:
-			err = vector.SetConstBytes(expr.vec, v, 1, proc.GetMPool())
+			err = vector.SetConstBytes(expr.vec, v, 1, expr.mp)
 		case string:
-			err = vector.SetConstBytes(expr.vec, commonutil.UnsafeStringToBytes(v), 1, proc.GetMPool())
+			err = vector.SetConstBytes(expr.vec, commonutil.UnsafeStringToBytes(v), 1, expr.mp)
 		default:
-			err = vector.SetConstBytes(expr.vec, commonutil.UnsafeStringToBytes(fmt.Sprintf("%v", v)), 1, proc.GetMPool())
+			err = vector.SetConstBytes(expr.vec, commonutil.UnsafeStringToBytes(fmt.Sprintf("%v", v)), 1, expr.mp)
 		}
 	}
 	if err == nil {
-		expr.vec.SetIsBin(isBin)
 		expr.vec.SetLength(rowCount)
 	}
 	return expr.vec, err
 }
 
-func (expr *VarExpressionExecutor) EvalWithoutResultReusing(proc *process.Process, batches []*batch.Batch, _ []bool) (*vector.Vector, error) {
+func (expr *VarExpressionExecutor) EvalWithoutResultReusing(proc *process.Process, batches []*batch.Batch, _ *bitmap.Bitmap) (*vector.Vector, error) {
 	vec, err := expr.Eval(proc, batches, nil)
 	if err != nil {
 		return nil, err
@@ -1077,25 +1196,25 @@ func (expr *VarExpressionExecutor) IsColumnExpr() bool {
 
 type ListExpressionExecutor struct {
 	mp         *mpool.MPool
-	allocation *vector.AllocationAccountSelection
+	allocation *mpool.MPool
 
 	typ               types.Type
 	resultVector      *vector.Vector
 	parameterExecutor []ExpressionExecutor
 }
 
-func (expr *ListExpressionExecutor) Eval(proc *process.Process, batches []*batch.Batch, selectList []bool) (*vector.Vector, error) {
+func (expr *ListExpressionExecutor) Eval(proc *process.Process, batches []*batch.Batch, selectList *bitmap.Bitmap) (*vector.Vector, error) {
 
 	if expr.resultVector == nil {
 		var err error
-		expr.resultVector, err = newExpressionOffHeapVector(expr.typ, expr.allocation)
+		expr.resultVector, err = newExpressionOffHeapVector(expr.typ, expr.mp)
 		if err != nil {
 			return nil, err
 		}
 	} else {
 		expr.resultVector.CleanOnlyData()
 	}
-	if err := expr.resultVector.PreExtend(len(expr.parameterExecutor), proc.Mp()); err != nil {
+	if err := expr.resultVector.PreExtend(len(expr.parameterExecutor), expr.mp); err != nil {
 		return nil, err
 	}
 	for i := range expr.parameterExecutor {
@@ -1112,7 +1231,7 @@ func (expr *ListExpressionExecutor) Eval(proc *process.Process, batches []*batch
 	return expr.resultVector, nil
 }
 
-func (expr *ListExpressionExecutor) EvalWithoutResultReusing(proc *process.Process, batches []*batch.Batch, _ []bool) (*vector.Vector, error) {
+func (expr *ListExpressionExecutor) EvalWithoutResultReusing(proc *process.Process, batches []*batch.Batch, _ *bitmap.Bitmap) (*vector.Vector, error) {
 	vec, err := expr.Eval(proc, batches, nil)
 	if err != nil {
 		return nil, err
@@ -1151,16 +1270,16 @@ func (expr *ListExpressionExecutor) init(
 	proc *process.Process,
 	typ types.Type,
 	parameterNum int,
-	selection *vector.AllocationAccountSelection,
+	selection *mpool.MPool,
 ) error {
-	m := proc.Mp()
+	m := expressionAllocationMP(proc.Mp(), selection)
 
 	expr.typ = typ
 	expr.mp = m
 	expr.allocation = selection
 	expr.parameterExecutor = make([]ExpressionExecutor, parameterNum)
 	var err error
-	expr.resultVector, err = newExpressionOffHeapVector(typ, selection)
+	expr.resultVector, err = newExpressionOffHeapVector(typ, m)
 	return err
 }
 
@@ -1185,9 +1304,9 @@ func (expr *FunctionExpressionExecutor) init(
 	proc *process.Process,
 	parameterNum int,
 	retType types.Type,
-	selection *vector.AllocationAccountSelection,
+	selection *mpool.MPool,
 ) (err error) {
-	m := proc.Mp()
+	m := expressionAllocationMP(proc.Mp(), selection)
 
 	expr.m = m
 	expr.allocation = selection
@@ -1195,8 +1314,8 @@ func (expr *FunctionExpressionExecutor) init(
 	expr.parameterResults = make([]*vector.Vector, parameterNum)
 	expr.parameterExecutor = make([]ExpressionExecutor, parameterNum)
 
-	expr.resultVector, err = vector.NewFunctionResultWrapperWithAllocation(retType, m, selection)
-	return err
+	expr.resultVector = vector.NewFunctionResultWrapper(retType, m)
+	return nil
 }
 
 func (expr *FunctionExpressionExecutor) resetResultType(result vector.FunctionResultWrapper) {
@@ -1205,7 +1324,6 @@ func (expr *FunctionExpressionExecutor) resetResultType(result vector.FunctionRe
 	}
 	if vec := result.GetResultVector(); vec != nil {
 		vec.SetType(expr.resultType)
-		vec.SetIsBin(false)
 	}
 }
 
@@ -1216,44 +1334,38 @@ func expressionRowCount(batches []*batch.Batch) int {
 	return 1
 }
 
-func (expr *FunctionExpressionExecutor) EvalIff(proc *process.Process, batches []*batch.Batch, selectList []bool) (err error) {
+func (expr *FunctionExpressionExecutor) EvalIff(proc *process.Process, batches []*batch.Batch, selectList *bitmap.Bitmap) (err error) {
 	expr.parameterResults[0], err = expr.parameterExecutor[0].Eval(proc, batches, selectList)
 	if err != nil {
 		return err
 	}
 	rowCount := expressionRowCount(batches)
-	if len(expr.selectList1) < rowCount {
-		expr.selectList1 = make([]bool, rowCount)
-		expr.selectList2 = make([]bool, rowCount)
+	trueBranch, falseBranch := &expr.branchRows, &expr.branchScratch
+	if err = trueBranch.InitWithSize(int64(rowCount), expr.m); err != nil {
+		return err
 	}
-
-	trueBranch := expr.selectList1[:rowCount]
-	falseBranch := expr.selectList2[:rowCount]
+	if err = falseBranch.InitWithSize(int64(rowCount), expr.m); err != nil {
+		return err
+	}
 	mode := function.CompatibilityModeFromProcess(proc)
+	conditionIsBin := isBinaryLiteralResult(expr.parameterExecutor[0], expr.parameterResults[0])
 
 	for i := 0; i < rowCount; i++ {
-		if selectList != nil {
-			trueBranch[i] = selectList[i]
-			falseBranch[i] = selectList[i]
-		} else {
-			trueBranch[i] = true
-			falseBranch[i] = true
-		}
-		if !trueBranch[i] {
+		if selectList != nil && !selectList.Contains(uint64(i)) {
 			continue
 		}
-		truth, err := function.IffConditionTruthyAt(expr.parameterResults[0], uint64(i), mode)
+		truth, err := function.IffConditionTruthyAt(expr.parameterResults[0], uint64(i), conditionIsBin, mode)
 		if err != nil {
 			return err
 		}
 		if truth {
-			falseBranch[i] = false
+			trueBranch.Add(uint64(i))
 		} else {
-			trueBranch[i] = false
+			falseBranch.Add(uint64(i))
 		}
 	}
 
-	if hasSelectedRows(trueBranch) {
+	if !trueBranch.IsEmpty() {
 		expr.parameterResults[1], err = expr.parameterExecutor[1].Eval(proc, batches, trueBranch)
 		if err != nil {
 			return err
@@ -1264,7 +1376,7 @@ func (expr *FunctionExpressionExecutor) EvalIff(proc *process.Process, batches [
 			return err
 		}
 	}
-	if hasSelectedRows(falseBranch) {
+	if !falseBranch.IsEmpty() {
 		expr.parameterResults[2], err = expr.parameterExecutor[2].Eval(proc, batches, falseBranch)
 		if err != nil {
 			return err
@@ -1277,17 +1389,14 @@ func (expr *FunctionExpressionExecutor) EvalIff(proc *process.Process, batches [
 
 // EvalJSONStringElt evaluates the selector first and masks each value subtree.
 // Only overload 1 has this JSON-aware, selected-consumer execution contract.
-func (expr *FunctionExpressionExecutor) EvalJSONStringElt(proc *process.Process, batches []*batch.Batch, selectList []bool) error {
+func (expr *FunctionExpressionExecutor) EvalJSONStringElt(proc *process.Process, batches []*batch.Batch, selectList *bitmap.Bitmap) error {
 	index, err := expr.parameterExecutor[0].Eval(proc, batches, selectList)
 	if err != nil {
 		return err
 	}
 	expr.parameterResults[0] = index
 	rowCount := expressionRowCount(batches)
-	if len(expr.selectList1) < rowCount {
-		expr.selectList1 = make([]bool, rowCount)
-	}
-	selected := expr.selectList1[:rowCount]
+	selected := &expr.branchRows
 	var signedIndex vector.FunctionParameterWrapper[int64]
 	var unsignedIndex vector.FunctionParameterWrapper[uint64]
 	switch index.GetType().Oid {
@@ -1297,18 +1406,24 @@ func (expr *FunctionExpressionExecutor) EvalJSONStringElt(proc *process.Process,
 		unsignedIndex = vector.GenerateFunctionFixedTypeParameter[uint64](index)
 	}
 	for branch := 1; branch < len(expr.parameterExecutor); branch++ {
-		for row := range selected {
-			selected[row] = false
-			if selectList != nil && !selectList[row] {
+		if err = selected.InitWithSize(int64(rowCount), expr.m); err != nil {
+			return err
+		}
+		for row := 0; row < rowCount; row++ {
+			if selectList != nil && !selectList.Contains(uint64(row)) {
 				continue
 			}
+			match := false
 			switch {
 			case signedIndex != nil:
 				value, isNull := signedIndex.GetValue(uint64(row))
-				selected[row] = !isNull && value == int64(branch)
+				match = !isNull && value == int64(branch)
 			case unsignedIndex != nil:
 				value, isNull := unsignedIndex.GetValue(uint64(row))
-				selected[row] = !isNull && value == uint64(branch)
+				match = !isNull && value == uint64(branch)
+			}
+			if match {
+				selected.Add(uint64(row))
 			}
 		}
 		expr.parameterResults[branch], err = expr.parameterExecutor[branch].Eval(proc, batches, selected)
@@ -1319,13 +1434,19 @@ func (expr *FunctionExpressionExecutor) EvalJSONStringElt(proc *process.Process,
 	return nil
 }
 
-func hasSelectedRows(selectList []bool) bool {
-	for _, selected := range selectList {
-		if selected {
-			return true
+// initSelected sets b to the rows sel selects among the first rowCount rows;
+// a nil sel selects all of them. b is owned by the executor and reused.
+func (expr *FunctionExpressionExecutor) initSelected(b, sel *bitmap.Bitmap, rowCount int) error {
+	if sel == nil {
+		if err := b.InitWithSize(int64(rowCount), expr.m); err != nil {
+			return err
 		}
+		if rowCount > 0 {
+			b.AddRange(0, uint64(rowCount))
+		}
+		return nil
 	}
-	return false
+	return b.InitWith(sel, expr.m)
 }
 
 // A prepared numeric parameter can pass through a runtime CAST before the
@@ -1425,21 +1546,12 @@ func (expr *FunctionExpressionExecutor) iffNullResult(index, length int) (*vecto
 	return result, nil
 }
 
-func (expr *FunctionExpressionExecutor) EvalCase(proc *process.Process, batches []*batch.Batch, selectList []bool) (err error) {
+func (expr *FunctionExpressionExecutor) EvalCase(proc *process.Process, batches []*batch.Batch, selectList *bitmap.Bitmap) (err error) {
 	rowCount := expressionRowCount(batches)
 	mode := function.CompatibilityModeFromProcess(proc)
-	if len(expr.selectList1) < rowCount {
-		expr.selectList1 = make([]bool, rowCount)
-		expr.selectList2 = make([]bool, rowCount)
-	}
-	remaining := expr.selectList1[:rowCount]
-	selectedBranch := expr.selectList2[:rowCount]
-	if selectList != nil {
-		copy(remaining, selectList)
-	} else {
-		for i := range remaining {
-			remaining[i] = true
-		}
+	remaining, selectedBranch := &expr.branchRows, &expr.branchScratch
+	if err = expr.initSelected(remaining, selectList, rowCount); err != nil {
+		return err
 	}
 	for i := 0; i < len(expr.parameterExecutor); i += 2 {
 		expr.parameterResults[i], err = expr.parameterExecutor[i].Eval(proc, batches, remaining)
@@ -1447,6 +1559,9 @@ func (expr *FunctionExpressionExecutor) EvalCase(proc *process.Process, batches 
 			return err
 		}
 		if i != len(expr.parameterExecutor)-1 {
+			if err = selectedBranch.InitWithSize(int64(rowCount), expr.m); err != nil {
+				return err
+			}
 			if expr.parameterResults[i].GetType().Oid == types.T_json {
 				if mode != function.SQLCompatibilityMySQL {
 					// A native-mode statement never binds a JSON condition, so
@@ -1466,27 +1581,25 @@ func (expr *FunctionExpressionExecutor) EvalCase(proc *process.Process, batches 
 				// JSON condition (legacy admission), so it keeps the base
 				// behavior below byte-identically.
 				for j := 0; j < rowCount; j++ {
-					truth, evalErr := function.IffConditionTruthyAt(expr.parameterResults[i], uint64(j), mode)
+					truth, evalErr := function.IffConditionTruthyAt(expr.parameterResults[i], uint64(j), false, mode)
 					if evalErr != nil {
 						return evalErr
 					}
-					if remaining[j] && truth {
-						remaining[j] = false
-						selectedBranch[j] = true
-					} else {
-						selectedBranch[j] = false
+					if truth && remaining.Contains(uint64(j)) {
+						remaining.Remove(uint64(j))
+						selectedBranch.Add(uint64(j))
 					}
 				}
 			} else {
 				bs := vector.GenerateFunctionFixedTypeParameter[bool](expr.parameterResults[i])
 
 				for j := 0; j < rowCount; j++ {
-					b, null := bs.GetValue(uint64(j))
-					if remaining[j] && !null && b {
-						remaining[j] = false
-						selectedBranch[j] = true
-					} else {
-						selectedBranch[j] = false
+					if !remaining.Contains(uint64(j)) {
+						continue
+					}
+					if b, null := bs.GetValue(uint64(j)); !null && b {
+						remaining.Remove(uint64(j))
+						selectedBranch.Add(uint64(j))
 					}
 				}
 			}
@@ -1499,20 +1612,11 @@ func (expr *FunctionExpressionExecutor) EvalCase(proc *process.Process, batches 
 	return err
 }
 
-func (expr *FunctionExpressionExecutor) EvalCoalesce(proc *process.Process, batches []*batch.Batch, selectList []bool) (err error) {
+func (expr *FunctionExpressionExecutor) EvalCoalesce(proc *process.Process, batches []*batch.Batch, selectList *bitmap.Bitmap) (err error) {
 	rowCount := expressionRowCount(batches)
-	if len(expr.selectList1) < rowCount {
-		expr.selectList1 = make([]bool, rowCount)
-	}
-	remaining := expr.selectList1[:rowCount]
-	if selectList != nil {
-		for i := range remaining {
-			remaining[i] = i < len(selectList) && selectList[i]
-		}
-	} else {
-		for i := range remaining {
-			remaining[i] = true
-		}
+	remaining := &expr.branchRows
+	if err = expr.initSelected(remaining, selectList, rowCount); err != nil {
+		return err
 	}
 
 	for i := range expr.parameterExecutor {
@@ -1520,28 +1624,32 @@ func (expr *FunctionExpressionExecutor) EvalCoalesce(proc *process.Process, batc
 		if err != nil {
 			return err
 		}
-		for row := range remaining {
-			if remaining[row] && !expr.parameterResults[i].IsNull(uint64(row)) {
-				remaining[row] = false
-			}
+		// A row stays for the next argument only while this one is NULL.
+		switch result := expr.parameterResults[i]; {
+		case result.IsConstNull():
+		case result.IsConst() || result.GetNulls().IsEmpty():
+			remaining.Clear()
+		default:
+			remaining.And(result.GetNulls().GetBitmap())
 		}
 	}
 	return nil
 }
 
-func noRowsSelected(selectList []bool, rowCount int) bool {
-	if selectList == nil {
-		return false
+// selectedRowCount returns how many of the first rowCount rows sel selects;
+// a nil sel selects every row.
+func selectedRowCount(sel *bitmap.Bitmap, rowCount int) int {
+	if sel == nil {
+		return rowCount
 	}
-	if len(selectList) < rowCount {
-		return false
+	if sel.Len() <= int64(rowCount) {
+		return sel.Count()
 	}
-	for i := 0; i < rowCount; i++ {
-		if selectList[i] {
-			return false
-		}
-	}
-	return true
+	return sel.CountRange(0, uint64(rowCount))
+}
+
+func noRowsSelected(sel *bitmap.Bitmap, rowCount int) bool {
+	return sel != nil && selectedRowCount(sel, rowCount) == 0
 }
 
 func (expr *FunctionExpressionExecutor) makeNullResult(rowCount int) (*vector.Vector, error) {
@@ -1564,7 +1672,7 @@ func isRowAlignedExpressionExecutor(executor ExpressionExecutor) bool {
 			executor = source.state.executor
 		case *memoRootExpressionExecutor:
 			executor = source.executor
-		case *ColumnExpressionExecutor:
+		case *ColumnExpressionExecutor, *ExternalRoutineEval:
 			return true
 		case *FunctionExpressionExecutor:
 			return !source.folded.canFold
@@ -1584,31 +1692,33 @@ func isRowAlignedExpressionExecutor(executor ExpressionExecutor) bool {
 func (expr *FunctionExpressionExecutor) evalSelectedRows(
 	proc *process.Process,
 	rowCount int,
-	selectList []bool,
+	selectList *bitmap.Bitmap,
 ) (*vector.Vector, error) {
-	expr.selectedRows = expr.selectedRows[:0]
-	for row := 0; row < rowCount; row++ {
-		if selectList[row] {
-			expr.selectedRows = append(expr.selectedRows, int64(row))
+	if expr.fid == function.JSON_EXTRACT {
+		for row := 0; row < rowCount; row++ {
+			if err := function.CheckJSONExtractRow(proc.Ctx, row); err != nil {
+				return nil, err
+			}
 		}
 	}
 
-	selectedCount := len(expr.selectedRows)
+	selectedCount := selectedRowCount(selectList, rowCount)
 	if len(expr.selectedParameterResults) == 0 && len(expr.parameterResults) > 0 {
 		expr.selectedParameterResults = make([]*vector.Vector, len(expr.parameterResults))
 		expr.selectedParameterVectors = make([]*vector.Vector, len(expr.parameterResults))
 	}
 	for i, parameter := range expr.parameterResults {
 		// Constants, folded vectors, and list/vector literals are not row-aligned.
-		// They must be passed through unchanged; only column and non-folded
-		// function results map one-to-one to the input batch rows.
+		// They must be passed through unchanged. ExternalRoutineEval is included
+		// in the row-aligned set because it owns selection compaction and scatters
+		// its result back to the caller's row domain before returning.
 		rowAligned := isRowAlignedExpressionExecutor(expr.parameterExecutor[i])
 		if rowAligned && !parameter.IsConst() {
 			selected := expr.selectedParameterVectors[i]
 			if selected == nil {
 				var err error
 				selected, err = newExpressionOffHeapVector(
-					*parameter.GetType(), expr.allocation,
+					*parameter.GetType(), expr.m,
 				)
 				if err != nil {
 					return nil, err
@@ -1617,10 +1727,9 @@ func (expr *FunctionExpressionExecutor) evalSelectedRows(
 			} else {
 				selected.Reset(*parameter.GetType())
 			}
-			if err := selected.Union(parameter, expr.selectedRows, proc.Mp()); err != nil {
+			if err := selected.UnionByMask(parameter, selectList, expr.m); err != nil {
 				return nil, err
 			}
-			parameter.CopyExpressionMetadataTo(selected)
 			expr.selectedParameterResults[i] = selected
 			continue
 		}
@@ -1632,22 +1741,14 @@ func (expr *FunctionExpressionExecutor) evalSelectedRows(
 		return nil, err
 	}
 	if expr.selectedResult == nil {
-		var err error
-		expr.selectedResult, err = vector.NewFunctionResultWrapperWithAllocation(
-			expr.resultType, expr.m, expr.allocation,
-		)
-		if err != nil {
-			return nil, err
-		}
+		expr.selectedResult = vector.NewFunctionResultWrapper(expr.resultType, expr.m)
 	}
 	expr.resetResultType(expr.selectedResult)
 	if err := expr.selectedResult.PreExtendAndReset(selectedCount); err != nil {
 		return nil, err
 	}
-	parameters, normalizeErr := expr.normalizeDictionaryParameters(expr.selectedParameterResults, true)
-	if normalizeErr != nil {
-		return nil, normalizeErr
-	}
+	parameters := expr.selectedParameterResults
+	expr.publishArgumentIsBin(expr.selectedResult)
 	if err := expr.evalFn(
 		expr.semanticParameterVectors(parameters), expr.selectedResult, proc, selectedCount, nil); err != nil {
 		return nil, err
@@ -1665,42 +1766,17 @@ func (expr *FunctionExpressionExecutor) evalSelectedRows(
 		// first selected value through our owned result wrapper before widening
 		// its logical length. In particular row zero may have been skipped.
 		// Skipped rows are not evaluated or observed by the masked parent.
-		if err := result.UnionOne(selectedResult, 0, proc.Mp()); err != nil {
+		if err := result.UnionOne(selectedResult, 0, expr.m); err != nil {
 			return nil, err
 		}
 		result.ToConst()
 		result.SetLength(rowCount)
-		selectedResult.CopyExpressionMetadataTo(result)
 		return result, nil
 	}
-	sourceData, destinationData := selectedResult.GetData(), result.GetData()
-	// Copy performs mutation admission. Amortize it only when each value
-	// avoids at least three NULL-placeholder appends; keep dense masks on
-	// the existing append loop.
-	scatterFixed := selectedCount <= rowCount/4 && runtimeType.IsFixedLen() &&
-		!selectedResult.IsConst() && !selectedResult.IsDictionary() &&
-		selectedResult.DataBackingKind() == vector.OwnedMPoolUnique &&
-		result.DataBackingKind() == vector.OwnedMPoolUnique &&
-		!selectedResult.HasBorrowedBacking() && !result.HasBorrowedBacking() &&
-		!selectedResult.HasGrouping() &&
-		cap(sourceData) > 0 && cap(destinationData) > 0 &&
-		&sourceData[:1][0] != &destinationData[:1][0]
-	if scatterFixed {
-		// Reserve for the runtime type before publishing its full logical domain.
-		// The wrapper normally already admitted this storage; refinements may
-		// change the physical result width.
-		if err := result.PreExtend(rowCount, proc.Mp()); err != nil {
+	if !result.IsReadOnly() {
+		// Selected rows take the compact results in order; the rest are NULL.
+		if err := result.ScatterByMask(selectedResult, selectList, rowCount, expr.m); err != nil {
 			return nil, err
-		}
-		if err := result.PreExtendNulls(rowCount, proc.Mp()); err != nil {
-			return nil, err
-		}
-		result.SetLength(rowCount)
-		result.GetNulls().AddRange(0, uint64(rowCount))
-		for compactRow, row := range expr.selectedRows {
-			if err := result.Copy(selectedResult, row, int64(compactRow), proc.Mp()); err != nil {
-				return nil, err
-			}
 		}
 	} else {
 		if expr.selectedNullResult == nil {
@@ -1715,30 +1791,39 @@ func (expr *FunctionExpressionExecutor) evalSelectedRows(
 			expr.selectedNullResult.SetType(runtimeType)
 			expr.selectedNullResult.SetLength(1)
 		}
-		expr.selectedNullResult.SetIsBin(selectedResult.GetIsBin())
 		selectedRow := int64(0)
 		for row := 0; row < rowCount; row++ {
-			if selectList[row] {
-				if err := result.UnionOne(selectedResult, selectedRow, proc.Mp()); err != nil {
+			if selectList.Contains(uint64(row)) {
+				if err := result.UnionOne(selectedResult, selectedRow, expr.m); err != nil {
 					return nil, err
 				}
 				selectedRow++
-			} else if err := result.UnionOne(expr.selectedNullResult, 0, proc.Mp()); err != nil {
+			} else if err := result.UnionOne(expr.selectedNullResult, 0, expr.m); err != nil {
 				return nil, err
 			}
 		}
 	}
 
-	selectedResult.CopyExpressionMetadataTo(result)
 	return result, nil
 }
 
-func (expr *FunctionExpressionExecutor) Eval(proc *process.Process, batches []*batch.Batch, selectList []bool) (*vector.Vector, error) {
+func (expr *FunctionExpressionExecutor) Eval(proc *process.Process, batches []*batch.Batch, selectList *bitmap.Bitmap) (*vector.Vector, error) {
 	if len(batches) == 0 {
 		batches = []*batch.Batch{batch.EmptyForConstFoldBatch}
 	}
 	rowCount := expressionRowCount(batches)
-	if !expr.folded.canFold && noRowsSelected(selectList, rowCount) {
+	selectedCount := -1
+	if expr.fid == function.JSON_EXTRACT && selectList != nil && !expr.folded.canFold {
+		for row := 0; row < rowCount; row++ {
+			if err := function.CheckJSONExtractRow(proc.Ctx, row); err != nil {
+				return nil, err
+			}
+		}
+		selectedCount = selectedRowCount(selectList, rowCount)
+		if selectedCount == 0 {
+			return expr.makeNullResult(rowCount)
+		}
+	} else if !expr.folded.canFold && noRowsSelected(selectList, rowCount) {
 		return expr.makeNullResult(rowCount)
 	}
 	if expr.folded.needFoldingCheck {
@@ -1783,12 +1868,22 @@ func (expr *FunctionExpressionExecutor) Eval(proc *process.Process, batches []*b
 		}
 	}
 
+	// Bound consumers share the same row demand and use physical row indexes.
+	if bound := expr.jsonProjection; bound != nil && bound.group.frame.input == batches[0] &&
+		expr.parameterResults[0].GetType().Oid != types.T_json {
+		expr.resetResultType(expr.resultVector)
+		if err := expr.resultVector.PreExtendAndReset(rowCount); err != nil {
+			return nil, err
+		}
+		if err := bound.eval(proc, expr.parameterResults, expr.resultVector, rowCount, selectList); err != nil {
+			return nil, err
+		}
+		return expr.resultVector.GetResultVector(), nil
+	}
+
 	if selectList != nil {
-		selectedCount := 0
-		for row := 0; row < rowCount; row++ {
-			if selectList[row] {
-				selectedCount++
-			}
+		if selectedCount < 0 {
+			selectedCount = selectedRowCount(selectList, rowCount)
 		}
 		if selectedCount < rowCount {
 			return expr.evalSelectedRows(proc, rowCount, selectList)
@@ -1806,34 +1901,12 @@ func (expr *FunctionExpressionExecutor) Eval(proc *process.Process, batches []*b
 	if err != nil {
 		return nil, err
 	}
-	if selectList != nil && len(expr.selectList.SelectList) < rowCount {
-		expr.selectList.SelectList = make([]bool, rowCount)
-	}
-	if selectList == nil {
-		expr.selectList.AnyNull = false
-		expr.selectList.AllNull = false
-		for i := range expr.selectList.SelectList {
-			expr.selectList.SelectList[i] = true
-		}
-	} else {
-		expr.selectList.AllNull = true
-		expr.selectList.AnyNull = false
-		for i := range selectList {
-			expr.selectList.SelectList[i] = selectList[i]
-			if selectList[i] {
-				expr.selectList.AllNull = false
-			} else {
-				expr.selectList.AnyNull = true
-			}
-		}
-	}
-
-	parameters, normalizeErr := expr.normalizeDictionaryParameters(expr.parameterResults, true)
-	if normalizeErr != nil {
-		return nil, normalizeErr
-	}
+	// Every row is selected here: partial selections returned through
+	// evalSelectedRows above.
+	parameters := expr.parameterResults
+	expr.publishArgumentIsBin(expr.resultVector)
 	if err = expr.evalFn(
-		expr.semanticParameterVectors(parameters), expr.resultVector, proc, rowCount, &expr.selectList); err != nil {
+		expr.semanticParameterVectors(parameters), expr.resultVector, proc, rowCount, &expr.allRows); err != nil {
 		return nil, err
 	}
 	// Partial selections returned through evalSelectedRows above.
@@ -1884,13 +1957,13 @@ func (expr *FunctionExpressionExecutor) semanticParameterVectors(parameters []*v
 	return views
 }
 
-func (expr *FunctionExpressionExecutor) EvalWithoutResultReusing(proc *process.Process, batches []*batch.Batch, _ []bool) (*vector.Vector, error) {
+func (expr *FunctionExpressionExecutor) EvalWithoutResultReusing(proc *process.Process, batches []*batch.Batch, _ *bitmap.Bitmap) (*vector.Vector, error) {
 	vec, err := expr.Eval(proc, batches, nil)
 	if err != nil {
 		return nil, err
 	}
 	if expr.folded.canFold {
-		return vec.Dup(proc.Mp())
+		return vec.Dup(expr.m)
 	}
 	expr.resultVector.SetResultVector(nil)
 	return vec, nil
@@ -1905,6 +1978,8 @@ func (expr *FunctionExpressionExecutor) Free() {
 		expr.resultVector = nil
 	}
 	expr.freeIffNullResults()
+	expr.branchRows.Free()
+	expr.branchScratch.Free()
 	if expr.selectedResult != nil {
 		expr.selectedResult.Free()
 		expr.selectedResult = nil
@@ -1913,7 +1988,6 @@ func (expr *FunctionExpressionExecutor) Free() {
 		expr.selectedNullResult.Free(expr.m)
 		expr.selectedNullResult = nil
 	}
-	expr.freeDictionaryParameters()
 	for _, parameter := range expr.selectedParameterVectors {
 		if parameter != nil {
 			parameter.Free(expr.m)
@@ -1940,7 +2014,7 @@ func (expr *FunctionExpressionExecutor) IsColumnExpr() bool {
 	return false
 }
 
-func (expr *ColumnExpressionExecutor) Eval(_ *process.Process, batches []*batch.Batch, _ []bool) (*vector.Vector, error) {
+func (expr *ColumnExpressionExecutor) Eval(_ *process.Process, batches []*batch.Batch, _ *bitmap.Bitmap) (*vector.Vector, error) {
 
 	relIndex := expr.relIndex
 	// XXX it's a bad hack here. root cause is pipeline set a wrong relation index here.
@@ -1955,10 +2029,7 @@ func (expr *ColumnExpressionExecutor) Eval(_ *process.Process, batches []*batch.
 	}
 
 	vec := batches[relIndex].Vecs[expr.colIndex]
-	// A grouping-set sentinel has no value payload and therefore also satisfies
-	// IsConstNull, but its grouping bitmap is semantically distinct from SQL
-	// NULL. Preserve it instead of normalizing it into the ordinary NULL cache.
-	if vec.IsConstNull() && !vec.IsGrouping() {
+	if vec.IsConstNull() {
 		var err error
 		vec, err = expr.getConstNullVec(expr.typ, vec.Length())
 		if err != nil {
@@ -1985,7 +2056,7 @@ func (expr *ColumnExpressionExecutor) getConstNullVec(
 	return expr.nullVecCache, nil
 }
 
-func (expr *ColumnExpressionExecutor) EvalWithoutResultReusing(proc *process.Process, batches []*batch.Batch, _ []bool) (*vector.Vector, error) {
+func (expr *ColumnExpressionExecutor) EvalWithoutResultReusing(proc *process.Process, batches []*batch.Batch, _ *bitmap.Bitmap) (*vector.Vector, error) {
 	vec, err := expr.Eval(proc, batches, nil)
 	if vec == expr.nullVecCache {
 		expr.nullVecCache = nil
@@ -2008,19 +2079,19 @@ func (expr *ColumnExpressionExecutor) IsColumnExpr() bool {
 	return true
 }
 
-func (expr *FixedVectorExpressionExecutor) Eval(_ *process.Process, batches []*batch.Batch, _ []bool) (*vector.Vector, error) {
+func (expr *FixedVectorExpressionExecutor) Eval(_ *process.Process, batches []*batch.Batch, _ *bitmap.Bitmap) (*vector.Vector, error) {
 	if !expr.noNeedToSetLength {
 		expr.resultVector.SetLength(batches[0].RowCount())
 	}
 	return expr.resultVector, nil
 }
 
-func (expr *FixedVectorExpressionExecutor) EvalWithoutResultReusing(proc *process.Process, batches []*batch.Batch, _ []bool) (*vector.Vector, error) {
+func (expr *FixedVectorExpressionExecutor) EvalWithoutResultReusing(proc *process.Process, batches []*batch.Batch, _ *bitmap.Bitmap) (*vector.Vector, error) {
 	vec, err := expr.Eval(proc, batches, nil)
 	if err != nil {
 		return nil, err
 	}
-	return vec.Dup(proc.Mp())
+	return vec.Dup(expr.m)
 }
 
 func (expr *FixedVectorExpressionExecutor) Free() {
@@ -2031,6 +2102,8 @@ func (expr *FixedVectorExpressionExecutor) Free() {
 	if expr.resultVector == nil {
 		return
 	}
+	// The executor owns its vector, created with expr.m (or a read-only
+	// constant NULL, whose Free only drops references).
 	expr.resultVector.Free(expr.m)
 	expr.resultVector = nil
 }
@@ -2043,16 +2116,17 @@ func generateConstExpressionExecutor(
 	proc *process.Process,
 	typ types.Type,
 	con *plan.Literal,
-	selection *vector.AllocationAccountSelection,
+	selection *mpool.MPool,
 ) (vec *vector.Vector, err error) {
 	// Validate the plan field even though the value carries no source.
 	if _, err = DecodeLiteralStringSource(con); err != nil {
 		return nil, err
 	}
-	// Allocation belongs to this constructor until a successful return transfers it.
+	// Allocation belongs to this constructor until a successful return
+	// transfers it; it was made with the expression's allocation pool.
 	defer func() {
 		if err != nil && vec != nil {
-			vec.Free(proc.Mp())
+			vec.Free(expressionAllocationMP(proc.Mp(), selection))
 			vec = nil
 		}
 	}()
@@ -2175,9 +2249,6 @@ func generateConstExpressionExecutor(
 			}
 		default:
 			return nil, moerr.NewNYI(proc.Ctx, fmt.Sprintf("const expression %v", con.GetValue()))
-		}
-		if err == nil {
-			vec.SetIsBin(con.IsBin)
 		}
 	}
 	return vec, err
@@ -2321,7 +2392,6 @@ func GenerateConstListExpressionExecutor(proc *process.Process, exprs []*plan.Ex
 			default:
 				return nil, moerr.NewNYI(proc.Ctx, fmt.Sprintf("const expression %v", t.GetValue()))
 			}
-			vec.SetIsBin(t.IsBin)
 		}
 	}
 	return vec, nil
@@ -2329,12 +2399,11 @@ func GenerateConstListExpressionExecutor(proc *process.Process, exprs []*plan.Ex
 
 func NewJoinBatch(bat *batch.Batch, mp *mpool.MPool) (*batch.Batch,
 	[]func(*vector.Vector, *vector.Vector, int64, int) error) {
-	rbat := batch.NewOffHeapWithSize(bat.VectorCount())
+	rbat := batch.NewWithSize(bat.VectorCount())
 	cfs := make([]func(*vector.Vector, *vector.Vector, int64, int) error, bat.VectorCount())
 	for i, vec := range bat.Vecs {
 		typ := *vec.GetType()
-		rbat.Vecs[i] = vector.NewConstNull(typ, 0, nil)
-		rbat.Vecs[i].SetOffHeap(true)
+		rbat.Vecs[i] = vector.NewConstNull(typ, 0, mp)
 		cfs[i] = vector.GetConstSetFunction(typ, mp)
 	}
 	return rbat, cfs
@@ -2550,7 +2619,8 @@ func EvaluateFilterByZoneMap(
 // block, so sorting a private copy would clone and sort the payload per block.
 // Decoding is therefore zero-copy and the payload is only ever inspected.
 func zoneMapInVector(data []byte, prefixSearch bool) (*vector.Vector, bool) {
-	vec := vector.NewVec(types.T_any.ToType())
+	// A nil pool makes a read-only reference to data.
+	vec := vector.NewVec(types.T_any.ToType(), nil)
 	if err := vec.UnmarshalBinary(data); err != nil {
 		return nil, false
 	}
@@ -3860,7 +3930,7 @@ func MakeEvalVector(proc *process.Process, expressions []*plan.Expr) (ev ExprEva
 func MakeEvalVectorWithAllocation(
 	proc *process.Process,
 	expressions []*plan.Expr,
-	selection *vector.AllocationAccountSelection,
+	selection *mpool.MPool,
 ) (ev ExprEvalVector, err error) {
 	if len(expressions) == 0 {
 		return

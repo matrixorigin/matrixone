@@ -70,7 +70,7 @@ func UsableOrderZoneMap(zm objectio.ZoneMap, typ plan.Type, desc bool) bool {
 	if !zm.IsInited() || int32(zm.GetType()) != typ.Id || (desc && zm.MaxTruncated()) {
 		return false
 	}
-	if zm.GetType() == types.T_decimal64 || zm.GetType() == types.T_decimal128 {
+	if zm.GetType().IsDecimal() {
 		return zm.GetScale() == int32(uint8(typ.Scale)&0x3f)
 	}
 	return true
@@ -421,9 +421,6 @@ func FastApplyDeletesByRowIds(
 	isDeletedRowIdsSorted bool,
 ) {
 
-	if isDeletedRowIdsSorted {
-		panicIfRowIdsUnsortedIfRaceDetectorEnabled(deletedRowIds)
-	}
 	if len(deletedRowIds) >= 32 && isDeletedRowIdsSorted && len(*leftRows) == 1 {
 		// Catalog point reads can revisit a block with many transaction-local
 		// deletes. Avoid scanning the whole sorted delete list for one row.

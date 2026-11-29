@@ -15,6 +15,7 @@
 package colexec
 
 import (
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -30,30 +31,23 @@ type dependentSlotExecutor struct {
 	mp    *mpool.MPool
 }
 
-func newDependentSlotExecutor(proc *process.Process, slot *plan.CorrelationSlot, typ types.Type, allocation *vector.AllocationAccountSelection) (ExpressionExecutor, error) {
+func newDependentSlotExecutor(proc *process.Process, slot *plan.CorrelationSlot, typ types.Type, allocation *mpool.MPool) (ExpressionExecutor, error) {
 	if slot == nil {
 		return nil, moerr.NewInternalErrorNoCtx("dependent slot requires allocation owner")
 	}
 	if allocation == nil {
 		// Native operators may use the ordinary executor constructor. Their
 		// private slot still belongs to the active invocation's captured value.
-		source, err := proc.DependentSlot(slot.ProgramId, slot.Ordinal)
-		if err != nil {
+		if _, err := proc.DependentSlot(slot.ProgramId, slot.Ordinal); err != nil {
 			return nil, err
 		}
-		allocation = source.AllocationAccountSelection()
-		if allocation == nil {
-			return nil, moerr.NewInternalErrorNoCtx("dependent slot requires allocation owner")
-		}
 	}
-	value, err := vector.NewOffHeapVecWithTypeAndAllocation(typ, allocation)
-	if err != nil {
-		return nil, err
-	}
-	return &dependentSlotExecutor{slot: *slot, value: value, mp: proc.Mp()}, nil
+	mp := expressionAllocationMP(proc.Mp(), allocation)
+	value := vector.NewVec(typ, mp)
+	return &dependentSlotExecutor{slot: *slot, value: value, mp: mp}, nil
 }
 
-func (e *dependentSlotExecutor) Eval(proc *process.Process, batches []*batch.Batch, selection []bool) (*vector.Vector, error) {
+func (e *dependentSlotExecutor) Eval(proc *process.Process, batches []*batch.Batch, selection *bitmap.Bitmap) (*vector.Vector, error) {
 	if e.value == nil {
 		return nil, moerr.NewInternalErrorNoCtx("dependent slot executor is closed")
 	}
@@ -80,12 +74,12 @@ func (e *dependentSlotExecutor) Eval(proc *process.Process, batches []*batch.Bat
 	}
 	return e.value, nil
 }
-func (e *dependentSlotExecutor) EvalWithoutResultReusing(proc *process.Process, batches []*batch.Batch, selection []bool) (*vector.Vector, error) {
+func (e *dependentSlotExecutor) EvalWithoutResultReusing(proc *process.Process, batches []*batch.Batch, selection *bitmap.Bitmap) (*vector.Vector, error) {
 	value, err := e.Eval(proc, batches, selection)
 	if err != nil {
 		return nil, err
 	}
-	return value.DupOffHeapWithAllocation(e.mp, e.value.AllocationAccountSelection())
+	return value.Dup(e.mp)
 }
 func (e *dependentSlotExecutor) ResetForNextQuery() {
 	if e.value != nil {
