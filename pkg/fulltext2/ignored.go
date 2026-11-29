@@ -25,8 +25,8 @@ import (
 // DatalinkError returns err, the failure to read the text of the datalink url, as the reason
 // the index cannot store the row when reading it again cannot succeed: a missing or disabled
 // stage, a missing file, an unsupported or invalid url, or text that cannot be extracted. An
-// error that may pass, such as a timeout or a lost connection, and a source the index does not
-// admit are returned unchanged.
+// error that may pass, such as a timeout, a lost connection or a source that changed during the
+// read, and a source the index does not admit are returned unchanged.
 func DatalinkError(url string, err error) error {
 	if err == nil || !datalinkErrorPermanent(err) {
 		return err
@@ -35,7 +35,8 @@ func DatalinkError(url string, err error) error {
 }
 
 func datalinkErrorPermanent(err error) bool {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || fileservice.IsRetryableStartupError(err) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, fileservice.ErrObjectChanged) || fileservice.IsRetryableStartupError(err) {
 		return false
 	}
 	code, ok := moerr.GetMoErrCode(err)

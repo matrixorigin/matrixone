@@ -29,7 +29,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/udf"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
-	"golang.org/x/sync/errgroup"
 )
 
 type Udf struct {
@@ -698,15 +697,10 @@ type DefaultPkgReader struct {
 	Proc *process.Process
 }
 
+// Get returns a reader of the package at path. A failed read of the package ends the reader
+// with its error; closing the reader stops the read.
 func (d *DefaultPkgReader) Get(ctx context.Context, path string) (io.ReadCloser, error) {
 	reader, writer := io.Pipe()
-	var errGroup *errgroup.Group
-	defer func() {
-		if errGroup == nil {
-			writer.Close()
-		}
-	}()
-
 	ioVector := &fileservice.IOVector{
 		FilePath: path,
 		Entries: []fileservice.IOEntry{
@@ -718,11 +712,9 @@ func (d *DefaultPkgReader) Get(ctx context.Context, path string) (io.ReadCloser,
 		},
 	}
 
-	errGroup = new(errgroup.Group)
-	errGroup.Go(func() error {
-		defer writer.Close()
-		return d.Proc.GetFileService().Read(ctx, ioVector)
-	})
+	go func() {
+		writer.CloseWithError(d.Proc.GetFileService().Read(ctx, ioVector))
+	}()
 
 	return reader, nil
 }

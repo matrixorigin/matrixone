@@ -173,6 +173,14 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
 - A read returns bytes of one version of its object. A read that a write or delete of
   its path in the same file service overlaps returns "object changed"; it does not read
   again, and caches nothing it read.
+- A read never combines bytes of two versions. Bytes returned in the read's entries are
+  withheld when it returns "object changed". A writer of an entry (`WriterForRead`) may
+  have received bytes before the read returns "object changed", and discards them. A
+  stream (`ReadCloserForRead`) holds the version its request read; a change after the
+  read returned is not reported.
+- Callers detect "object changed" with `errors.Is`. Where only a delete of retired data
+  can change a path, a caller treats it as not found; where a path is written again
+  with new content, the statement fails or the caller retries.
 - Eviction removes ranges. A range whose file cannot be removed is never read again and
   still counts against the capacity; eviction skips it. A later delete of the object, or a
   publication over its path, removes it. An index-file entry whose file cannot be removed

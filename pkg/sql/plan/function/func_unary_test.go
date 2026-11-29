@@ -13617,3 +13617,53 @@ func TestCheckAsyncDatalinkSourceEligibility(t *testing.T) {
 	require.NoError(t, denied.result.PreExtendAndReset(denied.fnLength))
 	require.ErrorContains(t, denied.fn(denied.parameters, denied.result, proc, denied.fnLength, nil), "asynchronous indexes require remote Datalink sources")
 }
+
+// pkgReadFS writes data to the entry of a read, then returns err.
+type pkgReadFS struct {
+	fileservice.FileService
+	data []byte
+	err  error
+	done chan error
+}
+
+func (fs *pkgReadFS) Read(_ context.Context, vector *fileservice.IOVector) error {
+	_, err := vector.Entries[0].WriterForRead.Write(fs.data)
+	if err == nil {
+		err = fs.err
+	}
+	if fs.done != nil {
+		fs.done <- err
+	}
+	return err
+}
+
+func TestDefaultPkgReaderReturnsReadError(t *testing.T) {
+	readErr := errors.New("package read failed")
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "read succeeds"},
+		{name: "read fails after some bytes", err: readErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			proc.SetFileService(&pkgReadFS{data: []byte("part"), err: tc.err})
+			reader, err := (&DefaultPkgReader{Proc: proc}).Get(proc.Ctx, "pkg")
+			require.NoError(t, err)
+			defer reader.Close()
+			data, err := io.ReadAll(reader)
+			require.Equal(t, "part", string(data))
+			require.ErrorIs(t, err, tc.err, "the reader ends with the read's error")
+		})
+	}
+	t.Run("reader closed early", func(t *testing.T) {
+		proc := testutil.NewProcess(t)
+		fs := &pkgReadFS{data: []byte("part"), done: make(chan error, 1)}
+		proc.SetFileService(fs)
+		reader, err := (&DefaultPkgReader{Proc: proc}).Get(proc.Ctx, "pkg")
+		require.NoError(t, err)
+		require.NoError(t, reader.Close())
+		require.ErrorIs(t, <-fs.done, io.ErrClosedPipe, "closing the reader stops the read")
+	})
+}
