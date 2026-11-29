@@ -1015,11 +1015,8 @@ func (l *localLockTable) close(reason closeReason) {
 	}
 	l.mu.closed = true
 
-	// Detach the terminal snapshot while holding l.mu, then notify waiters
-	// outside the lock. Async waiter notification can block on waiterEvents'
-	// bounded admission queue, while its consumers may need l.mu to finish the
-	// notified lock context. Holding l.mu across notification would therefore
-	// create a close -> eventC -> worker -> l.mu wait cycle.
+	// Detach the terminal snapshot under l.mu. Notify outside the mutex so
+	// asynchronous waiters can re-enter the table to finish cleanup.
 	store := l.mu.store
 	l.mu.store = newBtreeBasedStorage()
 	ownerLocalWaits := l.mu.ownerLocalWaits
