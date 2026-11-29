@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/iscp"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
@@ -50,7 +51,7 @@ type issue31401CopyObserver struct {
 	// Optional barriers/failure injection operate at existing nested SQL calls.
 	hooksMu          sync.RWMutex
 	afterCopy        func(context.Context, int32) error
-	beforeRetire     func() error
+	beforeRetire     func(context.Context, string, executor.Options) error
 	beforeRecreate   func() error
 	beforeSourceDrop func() error
 	afterRetire      func(context.Context) error
@@ -62,11 +63,13 @@ func TestIssue31401AlterCopyRebuildTransaction(t *testing.T) {
 		require.NoError(t, err)
 		db := openIssue277xxDB(t, cn.GetServiceConfig().CN.Frontend.Port)
 		defer db.Close()
-		for _, scenario := range []string{"commit", "rollback", "borrowed", "retire_error", "copy_error", "cancel_rebuild", "no_change", "plugin", "lineage", "late_lineage", "fk_grant", "late_lineage_error", "create_error", "publish_retry",
+		for _, scenario := range []string{"commit", "rollback", "borrowed", "retire_error", "copy_error", "cancel_rebuild", "no_change", "plugin", "lineage", "lineage_removed", "late_lineage", "fk_grant", "late_lineage_error", "create_error", "publish_retry",
+			"master_commit", "master_copy_error",
 			"scalar_commit", "scalar_rollback", "scalar_borrowed", "scalar_retire_error", "scalar_copy_error", "scalar_cancel_rebuild", "scalar_no_change", "scalar_lineage", "scalar_late_lineage", "scalar_late_lineage_error", "scalar_create_error", "scalar_publish_retry"} {
 			t.Run(scenario, func(t *testing.T) {
-				mode := strings.TrimPrefix(scenario, "scalar_")
+				mode := strings.TrimPrefix(strings.TrimPrefix(scenario, "scalar_"), "master_")
 				scalar := strings.HasPrefix(scenario, "scalar_")
+				master := strings.HasPrefix(scenario, "master_")
 				ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 				defer cancel()
 				name := "issue31401_txn_" + scenario
@@ -76,7 +79,8 @@ func TestIssue31401AlterCopyRebuildTransaction(t *testing.T) {
 					defer stop()
 					_, _ = db.ExecContext(clean, "drop database if exists "+name)
 				}()
-				lineageMode := mode == "lineage" || mode == "late_lineage"
+				lineageRemoved := mode == "lineage_removed"
+				lineageMode := mode == "lineage" || mode == "late_lineage" || lineageRemoved
 				extra := ""
 				if mode == "fk_grant" {
 					execSQLRequire(t, ctx, db, "create table "+name+".parent(id int primary key)")
@@ -92,11 +96,21 @@ func TestIssue31401AlterCopyRebuildTransaction(t *testing.T) {
 				indexes := ",unique key uq(v),key idx_v(v)"
 				if scalar {
 					indexes = ""
+				} else if master {
+					indexes = ",body varchar(20) default 'needle',index idx_v using master(body)"
 				}
 				execSQLRequire(t, ctx, db, "create table "+name+".t(id int primary key,v int"+indexes+extra+")")
 				execSQLRequire(t, ctx, db, "insert into "+name+".t(id,v) values(1,10),(2,20),(3,30),(6,60)")
 				if mode == "lineage" {
 					execSQLRequire(t, ctx, db, "data branch create table "+name+".branch from "+name+".t")
+				}
+				if lineageRemoved {
+					execSQLRequire(t, ctx, db, "create snapshot "+name+" for table "+name+" t")
+					defer func() {
+						cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+						defer stop()
+						_, _ = db.ExecContext(cleanup, "drop snapshot if exists "+name)
+					}()
 				}
 				if mode == "fk_grant" {
 					execSQLRequire(t, ctx, db, "create role "+name)
@@ -189,7 +203,50 @@ func TestIssue31401AlterCopyRebuildTransaction(t *testing.T) {
 					return nil
 				}
 				if mode == "retire_error" {
-					observer.beforeRetire = func() error { return errors.New("injected replica retirement failure") }
+					observer.beforeRetire = func(context.Context, string, executor.Options) error {
+						return errors.New("injected replica retirement failure")
+					}
+				}
+				if mode == "lineage" && !scalar || lineageRemoved {
+					observer.beforeRetire = func(ctx context.Context, replica string, opts executor.Options) error {
+						// Read the first private generation in the ALTER transaction
+						// after the concurrent writes, before the second COPY can hide
+						// a mismatch. Read the hidden index directly to rule out a scan fallback.
+						opts = opts.WithStatementOption(executor.StatementOption{}.WithDisableLock())
+						engine := cn.RawService().(cnservice.Service).GetEngine()
+						database, err := engine.Database(ctx, name, opts.Txn())
+						if err != nil {
+							return err
+						}
+						relation, err := database.Relation(ctx, replica, nil)
+						if err != nil {
+							return err
+						}
+						var indexTable string
+						for _, index := range relation.GetTableDef(ctx).Indexes {
+							if index.IndexName == "idx_v" {
+								indexTable = index.IndexTableName
+								break
+							}
+						}
+						if indexTable == "" {
+							return errors.New("missing hidden table for the first replica's idx_v")
+						}
+						table := sqlquote.QualifiedIdent(name, replica)
+						hidden := sqlquote.QualifiedIdent(name, indexTable)
+						matches, err := observer.SQLExecutor.Exec(ctx, "select count(distinct b.id) from "+table+
+							" b join "+hidden+" i on b.id=i.__mo_index_pri_col and i.__mo_index_idx_col=serial_full(b.v,b.id)"+
+							" where (b.id,b.v) in ((1,10),(2,20),(3,30),(6,60))", opts)
+						if err != nil {
+							return err
+						}
+						defer matches.Close()
+						got := executor.GetFixedRows[int64](matches.Batches[0].Vecs[0])[0]
+						if got != 4 {
+							return fmt.Errorf("first lineage replica has %d matching old rows and index entries, want 4", got)
+						}
+						return nil
+					}
 				}
 				if mode == "create_error" {
 					observer.beforeRecreate = func() error { return errors.New("injected replica recreation failure") }
@@ -200,6 +257,9 @@ func TestIssue31401AlterCopyRebuildTransaction(t *testing.T) {
 				observer.hooksMu.Unlock()
 				before := []string{"update " + name + ".t set v=11 where id=1", "delete from " + name + ".t where id=2", "insert into " + name + ".t(id,v) values(4,40)"}
 				alterSQL := "alter table " + name + ".t add column d int default 7"
+				if master {
+					alterSQL += " first, algorithm=copy"
+				}
 				if mode == "late_lineage_error" {
 					execSQLRequire(t, ctx, db, "create table "+name+".guard(id int primary key)")
 					before = []string{"insert into " + name + ".guard values(1)"}
@@ -250,6 +310,9 @@ func TestIssue31401AlterCopyRebuildTransaction(t *testing.T) {
 				if mode == "late_lineage" || mode == "late_lineage_error" {
 					execSQLRequire(t, ctx, db, "data branch create table "+name+".branch from "+name+".t")
 				}
+				if lineageRemoved {
+					execSQLRequire(t, ctx, db, "drop snapshot "+name)
+				}
 				if mode != "no_change" {
 					for _, query := range []string{"insert into " + name + ".t(id,v) values(5,50)", "update " + name + ".t set v=31 where id=3", "delete from " + name + ".t where id=6"} {
 						execSQLRequire(t, ctx, db, query)
@@ -275,6 +338,9 @@ func TestIssue31401AlterCopyRebuildTransaction(t *testing.T) {
 					requireIssue277xxMySQLError(t, err, 20601)
 					require.Zero(t, queryIssue277xxInt(t, ctx, db, "select count(*) from mo_catalog.mo_columns where att_database=? and att_relname='t' and attname='d'", name))
 					require.Equal(t, [][3]int{{1, 10, 0}, {2, 20, 0}, {3, 31, 0}, {5, 50, 0}}, issue31401Rows(t, ctx, db, "select id,v,0 from "+name+".t order by id"), "fatal recovery must roll back caller-local writes and preserve other committed DML")
+					if master {
+						require.Equal(t, [][3]int{{1, 10, 0}, {2, 20, 0}, {3, 31, 0}, {5, 50, 0}}, issue31401Rows(t, ctx, db, "select id,v,0 from "+name+".t force index(idx_v) where body='needle' order by id"))
+					}
 				} else {
 					require.NoError(t, err)
 					if mode != "borrowed" && !lineageMode {
@@ -305,16 +371,29 @@ func TestIssue31401AlterCopyRebuildTransaction(t *testing.T) {
 					if mode == "rollback" {
 						require.Equal(t, [][3]int{{1, 10, 0}, {2, 20, 0}, {3, 31, 0}, {5, 50, 0}}, issue31401Rows(t, ctx, db, "select id,v,0 from "+name+".t order by id"))
 					} else if lineageMode {
-						require.Equal(t, [][3]int{{1, 10, 7}, {2, 20, 7}, {3, 31, 7}, {5, 50, 7}}, issue31401Rows(t, ctx, db, "select id,v,d from "+name+".t order by id"))
-						require.Equal(t, [][3]int{{1, 10, 0}, {2, 20, 0}, {3, 30, 0}, {6, 60, 0}}, issue31401Rows(t, ctx, db, "select id,v,0 from "+name+".branch order by id"))
-						execSQLRequire(t, ctx, db, "data branch create table "+name+".next_branch from "+name+".t")
-						require.Equal(t, [][3]int{{1, 10, 7}, {2, 20, 7}, {3, 31, 7}, {5, 50, 7}}, issue31401Rows(t, ctx, db, "select id,v,d from "+name+".next_branch order by id"))
+						want := [][3]int{{1, 10, 7}, {2, 20, 7}, {3, 31, 7}, {5, 50, 7}}
+						if scalar {
+							require.Equal(t, want, issue31401Rows(t, ctx, db, "select id,v,d from "+name+".t order by id"))
+						} else {
+							const filter = " where v>=10 order by id"
+							require.Equal(t, want, issue31401Rows(t, ctx, db, "select id,v,d from "+name+".t ignore index(idx_v,uq)"+filter))
+							require.Equal(t, want, issue31401Rows(t, ctx, db, "select id,v,d from "+name+".t force index(idx_v)"+filter))
+						}
+						if !lineageRemoved {
+							require.Equal(t, [][3]int{{1, 10, 0}, {2, 20, 0}, {3, 30, 0}, {6, 60, 0}}, issue31401Rows(t, ctx, db, "select id,v,0 from "+name+".branch order by id"))
+							execSQLRequire(t, ctx, db, "data branch create table "+name+".next_branch from "+name+".t")
+							require.Equal(t, want, issue31401Rows(t, ctx, db, "select id,v,d from "+name+".next_branch order by id"))
+						}
 					} else if mode != "no_change" {
 						indexHint := " force index(idx_v)"
 						if scalar {
 							indexHint = ""
 						}
-						require.Equal(t, [][3]int{{1, 11, 7}, {3, 31, 7}, {4, 40, 7}, {5, 50, 7}}, issue31401Rows(t, ctx, db, "select id,v,d from "+name+".t"+indexHint+" where v>=11 order by id"))
+						predicate := " where v>=11"
+						if master {
+							predicate = " where body='needle'"
+						}
+						require.Equal(t, [][3]int{{1, 11, 7}, {3, 31, 7}, {4, 40, 7}, {5, 50, 7}}, issue31401Rows(t, ctx, db, "select id,v,d from "+name+".t"+indexHint+predicate+" order by id"))
 					}
 				}
 				wantCopies := int32(2)
@@ -366,17 +445,22 @@ func (o *issue31401CopyObserver) Exec(ctx context.Context, q string, opts execut
 	if copySQL {
 		o.replicas.Store(copyOpt.TargetTableName, struct{}{})
 	}
-	retiring := false
+	var replica string
 	if strings.HasPrefix(q, "drop table ") {
-		o.replicas.Range(func(name, _ any) bool {
-			retiring = retiring || strings.Contains(q, "`"+name.(string)+"`")
-			return !retiring
+		o.replicas.Range(func(key, _ any) bool {
+			name := key.(string)
+			if !strings.Contains(q, "`"+name+"`") {
+				return true
+			}
+			replica = name
+			return false
 		})
 	}
+	retiring := replica != ""
 	if retiring {
 		o.retired.Add(1)
 		if beforeRetire != nil {
-			if err := beforeRetire(); err != nil {
+			if err := beforeRetire(ctx, replica, opts); err != nil {
 				return executor.Result{}, err
 			}
 		}

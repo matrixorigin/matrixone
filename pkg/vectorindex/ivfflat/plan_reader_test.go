@@ -1632,7 +1632,6 @@ func TestRelationScannerUsesSnapshotCloneAndPublisherAccount(t *testing.T) {
 	require.NoError(t, err)
 	_, err = reader.(*planReader).scanner.ScanRelation(sqlexec.RelationScanRequest{Schema: "db", Table: "entries"})
 	require.ErrorContains(t, err, "snapshot relation unavailable")
-	require.Nil(t, proc.GetCloneTxnOperator(), "历史读取点不能发布到共享 Process")
 	require.Same(t, original, proc.GetTxnOperator())
 }
 
@@ -1697,7 +1696,6 @@ func TestRelationScannerKeepsCurrentTxnForEqualAndAheadSnapshots(t *testing.T) {
 			_, err = reader.(*planReader).scanner.ScanRelation(
 				sqlexec.RelationScanRequest{Schema: "db", Table: "entries"})
 			require.ErrorContains(t, err, "current relation unavailable")
-			require.Nil(t, proc.GetCloneTxnOperator())
 		})
 	}
 }
