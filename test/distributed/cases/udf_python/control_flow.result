@@ -44,6 +44,13 @@ from control_values order by id;
 1  ¦  99  𝄀
 2  ¦  99  𝄀
 3  ¦  99
+select cast(sum(coalesce(
+(case when result in (2, 8192, 8194) then cast(null as bigint) else result end) + 1,
+python_bvt_add_one(cast(result * 10 as int))
+)) as bigint) as coalesce_sum
+from generate_series(1, 8195) g;
+➤ coalesce_sum[-5,64,0]  𝄀
+33738797
 select python_bvt_empty_input(value) as never_returned
 from control_values where 1 = 0;
 ➤ never_returned[4,32,0]

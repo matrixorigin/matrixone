@@ -889,27 +889,26 @@ type Tombstoner interface {
 		bid []objectio.Blockid,
 	)
 
-	// it applies the block related in-memory tombstones to the rowsOffset
-	// `bid` is the block id
-	// `rowsOffset` is the input rows offset to apply
-	// `deleted` is the rows that are deleted from this apply
-	// `left` is the rows that are left after this apply
+	// ApplyInMemTombstones applies the in-memory tombstones of block bid.
+	// With a non-nil rows (a selection of the block's rows) it removes the
+	// deleted rows from rows in place; otherwise it adds the block's deleted
+	// rows to deleted.
 	ApplyInMemTombstones(
 		bid *types.Blockid,
-		rowsOffset []int64,
+		rows *bitmap.Bitmap,
 		deleted *objectio.Bitmap,
-	) (left []int64)
+	)
 
-	// it applies the block related tombstones from the persisted tombstone file
-	// to the rowsOffset
+	// ApplyPersistedTombstones applies the tombstones of block bid from the
+	// persisted tombstone files, like ApplyInMemTombstones.
 	ApplyPersistedTombstones(
 		ctx context.Context,
 		fs fileservice.FileService,
 		snapshot *types.TS,
 		bid *types.Blockid,
-		rowsOffset []int64,
+		rows *bitmap.Bitmap,
 		deletedMask *objectio.Bitmap,
-	) (left []int64, err error)
+	) error
 
 	// a.merge(b) => a = a U b
 	// a and b must be sorted ascendingly
@@ -1001,19 +1000,14 @@ type DataSource interface {
 		bat *batch.Batch,
 	) (*objectio.BlockInfo, DataState, error)
 
-	// ApplyTombstones removes the deleted rows from rowsOffset and returns the rest.
-	//
-	// The rows stay a sorted []int64 on purpose (issue #33181): they come from
-	// storage searches, which are sparse hit lists built natively as lists and
-	// gathered by list downstream, and a bitmap measured slower here at every density. The
-	// performance is to be re-examined later; see "Storage search results stay
-	// lists" in docs/design/20261124-row-selection-bitmap-remaplist.md.
+	// ApplyTombstones removes the deleted rows of block bid from rows, a
+	// selection of the block's rows (a storage search result), in place.
 	ApplyTombstones(
 		ctx context.Context,
 		bid *objectio.Blockid,
-		rowsOffset []int64,
+		rows *bitmap.Bitmap,
 		applyPolicy TombstoneApplyPolicy,
-	) ([]int64, error)
+	) error
 
 	GetTombstones(
 		ctx context.Context, bid *objectio.Blockid,

@@ -26,6 +26,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
@@ -44,7 +45,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 )
 
-func LinearSearchOffsetByValFactory(pk *vector.Vector) func(*vector.Vector) []int64 {
+func LinearSearchOffsetByValFactory(pk *vector.Vector) vector.SearchFunc {
 	if !vector.SupportsAny(pk.GetType().Oid) {
 		panic(moerr.NewInternalErrorNoCtxf("%s not supported", pk.GetType().String()))
 	}
@@ -52,14 +53,12 @@ func LinearSearchOffsetByValFactory(pk *vector.Vector) func(*vector.Vector) []in
 	for i := 0; i < pk.Length(); i++ {
 		mp[vector.RowKey(pk, i)] = true
 	}
-	return func(vec *vector.Vector) []int64 {
-		var sels []int64
+	return func(vec *vector.Vector, out *bitmap.Bitmap) {
 		for i := 0; i < vec.Length(); i++ {
 			if mp[vector.RowKey(vec, i)] {
-				sels = append(sels, int64(i))
+				out.Add(uint64(i))
 			}
 		}
-		return sels
 	}
 }
 

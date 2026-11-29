@@ -51,7 +51,7 @@ func TestExactScanOwnsSelectedOutputAndReusesState(t *testing.T) {
 	t.Cleanup(func() { dst.Free(mp) })
 	for pass := 0; pass < 2; pass++ {
 		dst.CleanOnlyData()
-		stats, err := MaterializeExactScan(t.Context(), []fileservice.IOEntry{entry}, []types.Type{typ}, []*vector.Vector{dst}, []int64{0, 2, 3, 4}, state, mp)
+		stats, err := MaterializeExactScan(t.Context(), []fileservice.IOEntry{entry}, []types.Type{typ}, []*vector.Vector{dst}, rowsMask(t, []int64{0, 2, 3, 4}), state, mp)
 		require.NoError(t, err)
 		require.True(t, stats.Applied)
 		require.Equal(t, 4, stats.InputRows)
@@ -72,7 +72,7 @@ func TestExactScanOwnsSelectedOutputAndReusesState(t *testing.T) {
 		require.Empty(t, state.views[i].GetData())
 	}
 	dst.CleanOnlyData()
-	_, err = MaterializeExactScan(t.Context(), []fileservice.IOEntry{entry}, []types.Type{typ}, []*vector.Vector{dst}, []int64{1, 5}, state, mp)
+	_, err = MaterializeExactScan(t.Context(), []fileservice.IOEntry{entry}, []types.Type{typ}, []*vector.Vector{dst}, rowsMask(t, []int64{1, 5}), state, mp)
 	require.Error(t, err)
 	require.Zero(t, dst.Length())
 	state.Close()
@@ -268,11 +268,13 @@ func TestExactScanAllNoneAndMalformedSource(t *testing.T) {
 		rows []int64
 		want []int64
 	}{
-		{[]int64{2, 1, 0}, []int64{3, 2, 1}},
-		{[]int64{1, 1, 0}, []int64{2, 2, 1}},
+		// A bitmap selection is an ascending set: the former descending
+		// {2,1,0} and duplicate {1,1,0} lists are their sets.
+		{[]int64{0, 1, 2}, []int64{1, 2, 3}},
+		{[]int64{0, 1}, []int64{1, 2}},
 	} {
 		dst.CleanOnlyData()
-		_, readErr := MaterializeExactScan(t.Context(), []fileservice.IOEntry{entry}, []types.Type{typ}, []*vector.Vector{dst}, tc.rows, state, mp)
+		_, readErr := MaterializeExactScan(t.Context(), []fileservice.IOEntry{entry}, []types.Type{typ}, []*vector.Vector{dst}, rowsMask(t, tc.rows), state, mp)
 		require.NoError(t, readErr)
 		require.Equal(t, tc.want, vector.MustFixedColNoTypeCheck[int64](dst))
 	}

@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	rt "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
@@ -101,20 +102,23 @@ func TestRemoteDataSource_ApplyTombstones(t *testing.T) {
 	ds := NewRemoteDataSource(context.Background(), proc.GetFileService(), ts.ToTimestamp(), relData)
 
 	bid, offset := rowIds[0].Decode()
-	left, err := ds.ApplyTombstones(context.Background(), bid, []int64{int64(offset)}, engine.Policy_CheckAll)
+	left := rowsMask(t, []int64{int64(offset)}, int(offset)+1)
+	err = ds.ApplyTombstones(context.Background(), bid, left, engine.Policy_CheckAll)
 	assert.Nil(t, err)
 
-	require.Equal(t, 0, len(left))
+	require.Equal(t, 0, left.Count())
 
 	bid, offset = rowIds[len(rowIds)/2+1].Decode()
-	left, err = ds.ApplyTombstones(context.Background(), bid, []int64{int64(offset)}, engine.Policy_CheckAll)
+	left = rowsMask(t, []int64{int64(offset)}, int(offset)+1)
+	err = ds.ApplyTombstones(context.Background(), bid, left, engine.Policy_CheckAll)
 	require.Nil(t, err)
-	require.Equal(t, 0, len(left))
+	require.Equal(t, 0, left.Count())
 
 	bid, offset = rowIds[len(rowIds)-1].Decode()
-	left, err = ds.ApplyTombstones(context.Background(), bid, []int64{int64(offset)}, engine.Policy_CheckAll)
+	left = rowsMask(t, []int64{int64(offset)}, int(offset)+1)
+	err = ds.ApplyTombstones(context.Background(), bid, left, engine.Policy_CheckAll)
 	require.Nil(t, err)
-	require.Equal(t, 1, len(left))
+	require.Equal(t, 1, left.Count())
 }
 
 func TestNewRemoteDataSource_StripsFirstEmptyBlock(t *testing.T) {
@@ -240,7 +244,9 @@ func TestFastApplyDeletesByRowIds(t *testing.T) {
 	sorted := slices.IsSortedFunc(deletedRowIds, func(a, b types.Rowid) int { return a.Compare(&b) })
 	require.True(t, sorted)
 
-	FastApplyDeletesByRowIds(&checkBid, &leftRows, nil, deletedRowIds, true)
+	leftRows = applyToRows(t, leftRows, func(rows *bitmap.Bitmap) {
+		FastApplyDeletesByRowIds(&checkBid, rows, nil, deletedRowIds, true)
+	})
 
 	idx := slices.Index(leftRows, 6305)
 	require.Equal(t, -1, idx)
@@ -269,8 +275,9 @@ func TestFastApplyDeletesByRowIdsSortedSingleton(t *testing.T) {
 		{name: "after last", offset: 2047, want: []int64{2047}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			rows := []int64{tc.offset}
-			FastApplyDeletesByRowIds(&blockID, &rows, nil, deletes, true)
+			rows := applyToRows(t, []int64{tc.offset}, func(rows *bitmap.Bitmap) {
+				FastApplyDeletesByRowIds(&blockID, rows, nil, deletes, true)
+			})
 			if len(tc.want) == 0 {
 				require.Empty(t, rows)
 			} else {
@@ -279,8 +286,9 @@ func TestFastApplyDeletesByRowIdsSortedSingleton(t *testing.T) {
 		})
 	}
 
-	rows := []int64{1}
-	FastApplyDeletesByRowIds(&otherBlockID, &rows, nil, deletes, true)
+	rows := applyToRows(t, []int64{1}, func(rows *bitmap.Bitmap) {
+		FastApplyDeletesByRowIds(&otherBlockID, rows, nil, deletes, true)
+	})
 	require.Empty(t, rows)
 }
 
@@ -294,10 +302,11 @@ func BenchmarkFastApplyDeletesByRowIdsSortedSingleton(b *testing.B) {
 		}
 		for _, offset := range []int64{0, int64(size - 1), int64(size * 2)} {
 			b.Run(fmt.Sprintf("size=%d/offset=%d", size, offset), func(b *testing.B) {
+				rows := rowsMask(b, []int64{offset}, int(offset)+1)
 				b.ReportAllocs()
 				for i := 0; i < b.N; i++ {
-					rows := []int64{offset}
-					FastApplyDeletesByRowIds(&blockID, &rows, nil, deletes, true)
+					rows.Add(uint64(offset))
+					FastApplyDeletesByRowIds(&blockID, rows, nil, deletes, true)
 				}
 			})
 		}
@@ -398,7 +407,9 @@ func TestFastApplyDeletesByRowIds2(t *testing.T) {
 
 		rowIds = vector.MustFixedColNoTypeCheck[types.Rowid](delRowIdVec)
 
-		FastApplyDeletesByRowIds(&checkBid, &offsets, nil, rowIds, true)
+		offsets = applyToRows(t, offsets, func(rows *bitmap.Bitmap) {
+			FastApplyDeletesByRowIds(&checkBid, rows, nil, rowIds, true)
+		})
 
 		idx = slices.Index(offsets, 6361)
 		require.Equal(t, -1, idx)
@@ -473,8 +484,10 @@ func TestFastApplyDeletesByRowIdsRandom(t *testing.T) {
 			sorted := slices.IsSortedFunc(deletedRowIds, func(a, b types.Rowid) int { return a.Compare(&b) })
 			require.True(t, sorted)
 
-			FastApplyDeletesByRowIds(&checkBid, &leftRows, nil, deletedRowIds, i%2 == 0)
-			require.Equal(t, expected, leftRows)
+			leftRows = applyToRows(t, leftRows, func(rows *bitmap.Bitmap) {
+				FastApplyDeletesByRowIds(&checkBid, rows, nil, deletedRowIds, i%2 == 0)
+			})
+			require.Equal(t, expected, append([]int64{}, leftRows...))
 		}
 	}
 
@@ -526,8 +539,10 @@ func TestFastApplyDeletesByRowOffsets(t *testing.T) {
 					expected = append(expected, row)
 				}
 			}
-			FastApplyDeletesByRowOffsets(&leftRows, nil, offsets)
-			require.Equal(t, expected, leftRows)
+			leftRows = applyToRows(t, leftRows, func(rows *bitmap.Bitmap) {
+				FastApplyDeletesByRowOffsets(rows, nil, offsets)
+			})
+			require.Equal(t, expected, append([]int64{}, leftRows...))
 		}
 	}
 

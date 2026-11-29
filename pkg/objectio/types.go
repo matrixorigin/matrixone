@@ -20,6 +20,7 @@ import (
 	"context"
 	"slices"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -47,14 +48,10 @@ type ColumnMetaFetcher interface {
 	MustGetColumn(seqnum uint16) ColumnMeta
 }
 
-// ReadFilterSearchFuncType returns the offsets of the block rows that match.
-//
-// Search results are kept as a sorted []int64 on purpose (issue #33181):
-// they are sparse hit lists, built natively by the searches and gathered by
-// list downstream, and a bitmap measured slower here at every density. The
-// performance is to be re-examined later; see "Storage search results stay
-// lists" in docs/design/20261124-row-selection-bitmap-remaplist.md.
-type ReadFilterSearchFuncType func(containers.Vectors) []int64
+// ReadFilterSearchFuncType sets in out the block rows that match. out is the
+// caller's: a cleared bitmap covering the rows of the search vectors. A
+// storage search result is a bitmap (issue #33181); see vector.SearchFunc.
+type ReadFilterSearchFuncType func(containers.Vectors, *bitmap.Bitmap)
 
 type readFilterSearchKind uint8
 

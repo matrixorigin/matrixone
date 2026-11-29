@@ -1630,7 +1630,14 @@ func (expr *FunctionExpressionExecutor) EvalCoalesce(proc *process.Process, batc
 		case result.IsConst() || result.GetNulls().IsEmpty():
 			remaining.Clear()
 		default:
-			remaining.And(result.GetNulls().GetBitmap())
+			nullRows := result.GetNulls().GetBitmap()
+			if nullRows.Len() > remaining.Len() {
+				// A reused result can retain a NULL bitmap longer than this batch.
+				var currentRows bitmap.Bitmap
+				currentRows.InitView(nullRows, 0, remaining.Len())
+				nullRows = &currentRows
+			}
+			remaining.And(nullRows)
 		}
 	}
 	return nil
