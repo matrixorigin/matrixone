@@ -229,9 +229,26 @@ func inferViewColumns(
 	stored, hasStoredDefinition := ctx.(*viewRegenerationContext)
 	if hasStoredDefinition || !forAuthoring {
 		previous := ctx.GetContext()
+		if hasStoredDefinition {
+			// The scoped getter above advertises the authored-generation ambient;
+			// the publish/restore pair must save and restore the UNDERLYING
+			// owner's exact context object instead.
+			previous = stored.CompilerContext.GetContext()
+		}
 		binding := previous
 		if hasStoredDefinition {
 			binding = function.WithPersistedPowerBinding(binding, !stored.powerNullOnNonFinite)
+			// The definition's own generation preserves its binding ambient:
+			// the restored released-definition metadata and the released legacy
+			// masked-CTE scope compose into this PUBLISHED inference binding,
+			// so the caller's own context below and the publish/restore pair
+			// keep their exact identity.
+			if stored.restoredLegacy.definition != "" {
+				binding = context.WithValue(binding, restoredViewDefinitionKey{}, stored.restoredLegacy)
+			}
+			if stored.legacyCTEScope {
+				binding = defines.WithLegacyViewCTEScope(binding)
+			}
 		}
 		if !forAuthoring {
 			// Description and regeneration resolve names in the stored view.

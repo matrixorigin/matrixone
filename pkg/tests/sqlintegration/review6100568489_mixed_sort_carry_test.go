@@ -1094,3 +1094,103 @@ func TestReview6102072944OwnLimitQualifiedCarry(t *testing.T) {
 		require.Equal(t, []string{"a"}, headings)
 	})
 }
+
+// Review 6103121699: the terminal FROM's unqualified relation may be an
+// earlier-sibling CTE declared at the outer definition level. The binder's
+// own lazy bindNoRecursiveCte registers no occurrence at the pre-bind wrap
+// time, so the buildCTE catalogOutputs callback consults ctx.findCTE and
+// derives the declaration's authored output names from the AST (explicit
+// Name.Cols, else the first-set-arm headings following a bare star through
+// the single FROM source - the ParenTableExpr{Expr:*tree.Select} parser
+// shape per mysql_sql.y:8664). A ctx-visible CTE returns its own proven
+// output and never falls through to a same-name physical relation.
+func TestReview6103121699SiblingCTEPositionalConsumer(t *testing.T) {
+	runSQLIntegration(t, func(cluster embed.Cluster) {
+		rt, rc := context.WithTimeout(t.Context(), 3*time.Minute)
+		defer rc()
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		_, err = db.ExecContext(rt, "create database if not exists r6095_sort_db")
+		require.NoError(t, err)
+		defer cleanupSQLIntegration(t, cn, "drop database if exists r6095_sort_db")
+		for _, ddl := range []string{
+			"create table if not exists r6095_sort_db.k147x (v int)",
+			"delete from r6095_sort_db.k147x",
+			"insert into r6095_sort_db.k147x values (-1)",
+			"create table if not exists r6095_sort_db.phys (a int, b int)",
+			"delete from r6095_sort_db.phys",
+			"insert into r6095_sort_db.phys values (1, 2), (2, 1)",
+		} {
+			_, err = db.ExecContext(rt, ddl)
+			require.NoError(t, err)
+		}
+		conn, cerr := db.Conn(rt)
+		require.NoError(t, cerr)
+		defer conn.Close()
+		_, uerr := conn.ExecContext(rt, "use r6095_sort_db")
+		require.NoError(t, uerr)
+		X := "select * from (select 1 as a, 2 as b union all select 2 as a, 1 as b) t"
+		consume := func(sqlText string) ([][2]int, []string) {
+			qctx, cancel := context.WithTimeout(rt, 20*time.Second)
+			defer cancel()
+			rows, qerr := conn.QueryContext(qctx, sqlText)
+			require.NoError(t, qerr)
+			defer rows.Close()
+			cols, _ := rows.Columns()
+			require.Equal(t, 2, len(cols), "the positional CTE consumer reads exactly two columns")
+			var pairs [][2]int
+			for rows.Next() {
+				var x, y int
+				require.NoError(t, rows.Scan(&x, &y))
+				pairs = append(pairs, [2]int{x, y})
+			}
+			require.NoError(t, rows.Err())
+			return pairs, cols
+		}
+		// THE REVIEW WITNESS: the implicit-star sibling CTE through the
+		// CTE positional column list q(x, y) with duplicate aliased slots.
+		pairs, cols := consume(fmt.Sprintf(`with x as (%s), q(x, y) as (((with k147x as (select 1 as v) select a as b, b as b from x) order by -a + (select max(v) from k147x) limit 2) limit 1) select x, y from q`, X))
+		require.Equal(t, [][2]int{{2, 1}}, pairs, "the sibling CTE lookup provisions the input -a sort: the first pair is (2,1)")
+		require.Equal(t, []string{"x", "y"}, cols, "the positional column list renames the duplicate-alias slots exactly")
+		// The explicit Name.Cols sibling: the same composition evidence.
+		pairs, cols = consume(fmt.Sprintf(`with x(a, b) as (%s), q(x, y) as (((with k147x as (select 1 as v) select a as b, b as b from x) order by -a + (select max(v) from k147x) limit 2) limit 1) select x, y from q`, X))
+		require.Equal(t, [][2]int{{2, 1}}, pairs, "the explicit Name.Cols sibling provisions the same carry")
+		require.Equal(t, []string{"x", "y"}, cols)
+		// The same-name physical negative: the CTE phys(9,8) wins over the
+		// same-name physical phys (the no-physical-fallback rule).
+		pairs, _ = consume(`with phys(a, b) as (select * from (select 9 as a, 8 as b) t), q(x, y) as (((with k147x as (select 1 as v) select a as b, b as b from phys) order by -a + (select max(v) from k147x) limit 2) limit 1) select x, y from q`)
+		require.Equal(t, [][2]int{{9, 8}}, pairs, "the CTE phys (9,8) wins over the same-name physical phys rows")
+		// The physical control: the unaliased physical table through the
+		// same paginated composition.
+		pairs, _ = consume(`with q(x, y) as (((with k147x as (select 1 as v) select a as b, b as b from phys) order by -a + (select max(v) from k147x) limit 2) limit 1) select x, y from q`)
+		require.Equal(t, [][2]int{{2, 1}}, pairs, "the physical phys drives the same paginated composition")
+		// D1: the nested use site's own WITH REDECLARES x - the nearer AST
+		// scope provisions its authored outputs (7,6),(8,5), NOT the outer
+		// sibling's (1,2),(2,1): the proximate redeclaration wins.
+		pairs, _ = consume(fmt.Sprintf(`with x as (%s), q(x, y) as (((with x as (select 7 as a, 6 as b union all select 8 as a, 5 as b), k147x as (select 1 as v) select a as b, b as b from x) order by -a + (select max(v) from k147x) limit 2) limit 1) select x, y from q`, X))
+		require.Equal(t, [][2]int{{8, 5}}, pairs, "the nested redeclaration provisions the terminal FROM: the nearer AST scope wins over the outer sibling")
+		// D2: q BEFORE x in the same WITH - x is PENDING at q's own
+		// binding: the binder's authentic resolution must be preserved.
+		drows, dqerr := conn.QueryContext(rt, fmt.Sprintf(`with q(x, y) as (((with k147x as (select 1 as v) select a as b, b as b from x) order by -a + (select max(v) from k147x) limit 2) limit 1), x as (%s) select x, y from q`, X))
+		require.Error(t, dqerr, "the pending same-WITH sibling x is not visible at q's own definition")
+		me2, ok2 := dqerr.(*mysql.MySQLError)
+		require.True(t, ok2)
+		require.Equal(t, 1146, int(me2.Number), "the authentic table-not-exist diagnostic for the pending sibling")
+		if drows != nil {
+			defer drows.Close()
+			require.NoError(t, drows.Err())
+		}
+		// D3: the CONSUMER r's own local x(z,w) redeclaration must not
+		// leak into the pre-bind proof for q's authored body - q
+		// provisions through its own DECLARATION scope (the outer
+		// x(a,b): [2,1]), mirroring the lazy bindNoRecursiveCte's
+		// construction. The deliberately incompatible (z,w) schema
+		// makes a use-site capture detectable.
+		pairs, cols = consume(fmt.Sprintf(`with x(a, b) as (%s), q(x, y) as (((with k147x as (select 1 as v) select a as b, b as b from x) order by -a + (select max(v) from k147x) limit 2) limit 1), r as (with x(z, w) as (select * from (select 3 as z, 4 as w) t) select q.x as c, q.y as d, (select max(x.z) from x) as m from q) select c, d from r`, X))
+		require.Equal(t, [][2]int{{2, 1}}, pairs, "q provisions through its declaration scope regardless of the consumer's local x redeclaration")
+		require.Equal(t, []string{"c", "d"}, cols)
+	})
+}

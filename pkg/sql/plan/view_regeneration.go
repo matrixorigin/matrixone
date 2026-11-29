@@ -17,9 +17,9 @@ package plan
 import (
 	"context"
 	"encoding/json"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/defines"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -75,9 +75,14 @@ type viewRegenerationContext struct {
 	restoredLegacy       restoredViewDefinition
 }
 
-// GetContext injects the persisted generation marker so every binding that
-// runs through this parsed definition resolves in the generation the
-// definition was authored under.
+// GetContext is the view-facing scoped getter: it exposes the authored
+// generation's ambient - the released legacy masked-CTE scope for a
+// marker-free definition and the restored released-definition metadata -
+// as soon as the wrapper is constructed, before any inference dance
+// publishes its own binding. The inference dance in bindViewColumnInference
+// composes the same ambients into its published binding and saves/restores
+// the UNDERLYING owner's exact context, so the caller-object contracts of
+// power publish/restore hold unchanged alongside this one.
 func (c *viewRegenerationContext) GetContext() context.Context {
 	binding := c.CompilerContext.GetContext()
 	if c.legacyCTEScope {

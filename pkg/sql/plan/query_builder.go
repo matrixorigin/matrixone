@@ -6615,6 +6615,115 @@ func (builder *QueryBuilder) registerSyntheticPages(pages []*tree.Select) func()
 // physical table exactly as buildTable routes it, so its bound columns are
 // the terminal FROM's real local outputs. Hidden and foreign/kafka helper
 // columns are excluded, matching the projection a plain bind would expose.
+// cteDeclarationOutputNames derives a CTE declaration's authored output
+// names from its AST WITHOUT binding: the explicit ref.ast.Name.Cols wins;
+// otherwise the first-set-arm expression headings follow a bare star
+// through a single derived FROM source (the same first-arm/star/alias
+// derivation the lazy declaredOutputs applies inside the carry). Anything
+// that cannot be proven from the declaration AST alone returns nil - the
+// caller must not then fall through to a same-name physical relation
+// (the binder binds the CTE for an unqualified reference). No CTE body
+// is planned here; only the lexical declaration AST is read.
+func (builder *QueryBuilder) cteDeclarationOutputNames(ref *CTERef) []string {
+	if ref == nil || ref.ast == nil || ref.ast.Name == nil {
+		return nil
+	}
+	if len(ref.ast.Name.Cols) > 0 {
+		cols := make([]string, 0, len(ref.ast.Name.Cols))
+		for _, c := range ref.ast.Name.Cols {
+			cols = append(cols, string(c))
+		}
+		return cols
+	}
+	var headings func(stmt tree.SelectStatement) []string
+	headings = func(stmt tree.SelectStatement) []string {
+		switch n := stmt.(type) {
+		case *tree.ParenSelect:
+			if n.Select == nil {
+				return nil
+			}
+			return headings(n.Select)
+		case *tree.Select:
+			if n.Select == nil {
+				return nil
+			}
+			return headings(n.Select)
+		case *tree.UnionClause:
+			return headings(n.Left)
+		case *tree.SelectClause:
+			if n == nil {
+				return nil
+			}
+			if len(n.Exprs) == 1 && n.From != nil && len(n.From.Tables) == 1 {
+				if _, isStar := n.Exprs[0].Expr.(tree.UnqualifiedStar); isStar {
+					// Follow the single FROM source through alias/paren wrappers
+					// to the derived Subquery; a CTE-named or physical source
+					// returns nil (not provable without the declaration scope).
+					tbl := n.From.Tables[0]
+					for tbl != nil {
+						switch tv := tbl.(type) {
+						case *tree.AliasedTableExpr:
+							if len(tv.As.Cols) > 0 {
+								cols := make([]string, 0, len(tv.As.Cols))
+								for _, c := range tv.As.Cols {
+									cols = append(cols, string(c))
+								}
+								return cols
+							}
+							tbl = tv.Expr
+						case *tree.ParenTableExpr:
+							tbl = tv.Expr
+						case *tree.JoinTableExpr:
+							if tv.Right != nil {
+								return nil
+							}
+							tbl = tv.Left
+						case *tree.Select:
+							// Review 6103121699 parser-shape fix: the single-table
+							// FROM subquery is ParenTableExpr{Expr:*tree.Select} per
+							// mysql_sql.y:8664 - the wrapper leads directly to a
+							// *tree.Select, not only a *tree.Subquery.
+							return headings(tv)
+						case *tree.Subquery:
+							if tv.Select != nil {
+								return headings(tv.Select)
+							}
+							return nil
+						default:
+							return nil
+						}
+					}
+					return nil
+				}
+			}
+			var out []string
+			for i := range n.Exprs {
+				if n.Exprs[i].As != nil && n.Exprs[i].As.Compare() != "" {
+					out = append(out, n.Exprs[i].As.Compare())
+					continue
+				}
+				if un, isUn := n.Exprs[i].Expr.(*tree.UnresolvedName); isUn && !un.Star && un.NumParts >= 1 && un.CStrParts[0] != nil {
+					out = append(out, un.ColName())
+					continue
+				}
+				return nil
+			}
+			return out
+		}
+		return nil
+	}
+	var stmt tree.SelectStatement = ref.ast.Stmt
+	if ps, ok := stmt.(*tree.ParenSelect); ok && ps.Select != nil {
+		stmt = ps.Select
+	}
+	if sel, ok := stmt.(*tree.Select); ok {
+		if hs := headings(sel); len(hs) > 0 {
+			return hs
+		}
+	}
+	return nil
+}
+
 func (builder *QueryBuilder) catalogRelationColumns(ctx *BindContext, tn *tree.TableName) []string {
 	if tn == nil || builder.compCtx == nil {
 		return nil
@@ -7327,15 +7436,56 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 		// skipped forever within this stage.
 		cqCursor := 0
 		cqAllocated := map[string]struct{}{}
-		isWordByte := func(b byte) bool {
-			return b == '_' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
-		}
-		var orderRenders []string
+		// Review 6103121699 P2-2: every UnresolvedName spelling reachable
+		// in the ORDER items - including inside scalar subquery bodies -
+		// is reserved for the allocator. The reflect-based walk descends
+		// into all pointer fields when the callback returns true: no text
+		// rendering is used (BinaryExpr renders EMPTY via exprImpl.String),
+		// and the case-folding matches the binder identity on both sides.
+		orderReserved := map[string]struct{}{}
 		for _, item := range orders {
 			if item == nil || item.Expr == nil {
 				continue
 			}
-			orderRenders = append(orderRenders, fmt.Sprintf("%v", item.Expr))
+			walkGroupingSetOrderByExpr(item.Expr, func(e tree.Expr) bool {
+				if un, isUn := e.(*tree.UnresolvedName); isUn && !un.Star && un.NumParts >= 1 && un.CStrParts[0] != nil {
+					orderReserved[strings.ToLower(un.CStrParts[0].Compare())] = struct{}{}
+				}
+				return true
+			})
+		}
+		// Review 6103121699 P2-1: the ORDER items whose root (after paren
+		// unwrapping) IS the bare 1-part name follow the ALIAS rule; all
+		// other (in-expression) names take input-column precedence.
+		bareItemNames := map[string]struct{}{}
+		exprShadowNames := map[string]struct{}{}
+		for _, item := range orders {
+			if item == nil || item.Expr == nil {
+				continue
+			}
+			root := item.Expr
+			if pe, pok := root.(*tree.ParenExpr); pok && pe.Expr != nil {
+				root = pe.Expr
+			}
+			rootName := ""
+			if bun, bok := root.(*tree.UnresolvedName); bok && !bun.Star && bun.NumParts == 1 && bun.CStrParts[0] != nil {
+				rootName = strings.ToLower(bun.ColName())
+				bareItemNames[rootName] = struct{}{}
+			}
+			// Per-item distinction (review 6103121699 P1 mixed): a name that
+			// appears as a NON-ROOT reference in any expression context
+			// follows the input-column rule even when another ORDER item is
+			// the bare alias key — the per-item rewrite handles the bare
+			// items' alias binding at rewrite time.
+			walkGroupingSetOrderByExpr(item.Expr, func(e tree.Expr) bool {
+				if un, isUn := e.(*tree.UnresolvedName); isUn && !un.Star && un.NumParts == 1 && un.CStrParts[0] != nil {
+					nmE := strings.ToLower(un.CStrParts[0].Compare())
+					if nmE != rootName {
+						exprShadowNames[nmE] = struct{}{}
+					}
+				}
+				return true
+			})
 		}
 		qualifiedKeys := map[string]struct{}{}
 		for _, item := range orders {
@@ -7738,11 +7888,42 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 			resolveFromTables(scTerm.From.Tables)
 		}
 		sc, okSc := terminal.Select.(*tree.SelectClause)
-		if !okSc || sc.Distinct || sc.GroupBy != nil || sc.From == nil {
+		if !okSc || sc.Distinct || sc.From == nil {
+			return nil, nil, nil, nil, false
+		}
+		// Review 6103121699 P2-4: a grouped terminal still owns ONE well-
+		// defined value for each GROUP BY expression per output row, so a
+		// needed sort name that IS a genuine group-by key (a bare name
+		// resolved as one of the group-by expressions) may carry through
+		// the aggregate boundary. A genuinely invalid non-grouped reference
+		// stays behind the typed error the engine already reports.
+		if sc.GroupBy != nil && len(sc.GroupBy.GroupByExprsList) > 0 {
+			groupKeyNames := map[string]struct{}{}
+			for _, glist := range sc.GroupBy.GroupByExprsList {
+				for gi := range glist {
+					gun, gok := glist[gi].(*tree.UnresolvedName)
+					if !gok || gun.Star || gun.NumParts != 1 || gun.CStrParts[0] == nil {
+						continue
+					}
+					groupKeyNames[strings.ToLower(gun.ColName())] = struct{}{}
+				}
+			}
+			for nm := range needed {
+				if _, isKey := groupKeyNames[strings.ToLower(nm)]; !isKey {
+					return nil, nil, nil, nil, false
+				}
+			}
+			for _, qc := range needQualified {
+				if _, isKey := groupKeyNames[strings.ToLower(qc[1])]; !isKey {
+					return nil, nil, nil, nil, false
+				}
+			}
+		} else if sc.GroupBy != nil {
 			return nil, nil, nil, nil, false
 		}
 		trimExprs := make([]tree.SelectExpr, 0, len(sc.Exprs))
 		projected := map[string]struct{}{}
+		projectedAliasCount := map[string]int{}
 		for i := range sc.Exprs {
 			if sc.Exprs[i].Expr == nil {
 				return nil, nil, nil, nil, false
@@ -7757,18 +7938,34 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 				}
 				nm = expr.ColName()
 				if sc.Exprs[i].As != nil && sc.Exprs[i].As.Compare() != "" {
-					trimExprs = append(trimExprs, tree.SelectExpr{Expr: tree.NewUnresolvedColName(sc.Exprs[i].As.Compare()), As: sc.Exprs[i].As})
+					asName := sc.Exprs[i].As.Compare()
+					if _, asSeen := projectedAliasCount[asName]; asSeen {
+						trimExprs = append(trimExprs, tree.SelectExpr{Expr: tree.NewUnresolvedColName(fmt.Sprintf("ordinary_trim_%d", i)), As: sc.Exprs[i].As})
+					} else {
+						projectedAliasCount[asName] = 1
+						trimExprs = append(trimExprs, tree.SelectExpr{Expr: tree.NewUnresolvedColName(asName), As: sc.Exprs[i].As})
+					}
 				} else if expr.NumParts == 1 {
 					trimExprs = append(trimExprs, tree.SelectExpr{Expr: tree.NewUnresolvedName(expr.CStrParts[0])})
 				} else {
 					trimExprs = append(trimExprs, tree.SelectExpr{Expr: tree.NewUnresolvedColName(nm)})
 				}
 			default:
-				if sc.Exprs[i].As == nil {
-					return nil, nil, nil, nil, false
+				// Review 6103121699 P2-3: anonymous outputs (a+0 without AS)
+				// and duplicate explicit aliases are preserved POSITIONALLY -
+				// each authored slot gets a unique positional alias in the
+				// clone so the name-based downstream trim never collides and
+				// a CTE column list can still rename them by position.
+				posAlias := fmt.Sprintf("ordinary_trim_%d", i)
+				nm = posAlias
+				if sc.Exprs[i].As != nil && sc.Exprs[i].As.Compare() != "" {
+					nm = sc.Exprs[i].As.Compare()
 				}
-				nm = sc.Exprs[i].As.Compare()
-				trimExprs = append(trimExprs, tree.SelectExpr{Expr: tree.NewUnresolvedColName(nm), As: sc.Exprs[i].As})
+				if _, dupSeen := projectedAliasCount[nm]; dupSeen || sc.Exprs[i].As == nil || sc.Exprs[i].As.Compare() == "" {
+					trimExprs = append(trimExprs, tree.SelectExpr{Expr: tree.NewUnresolvedColName(posAlias), As: tree.NewCStr(tree.String(sc.Exprs[i].Expr, dialect.MYSQL), 1)})
+				} else {
+					trimExprs = append(trimExprs, tree.SelectExpr{Expr: tree.NewUnresolvedColName(nm), As: sc.Exprs[i].As})
+				}
 			}
 			if sc.Exprs[i].As != nil && sc.Exprs[i].As.Compare() != "" {
 				nm = sc.Exprs[i].As.Compare()
@@ -7777,10 +7974,26 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 				return nil, nil, nil, nil, false
 			}
 			projected[nm] = struct{}{}
+			if sc.Exprs[i].As != nil && sc.Exprs[i].As.Compare() != "" {
+				projectedAliasCount[nm]++
+			}
 		}
 		var missing []string
+		var shadowNames []string
 		for _, nm := range needOrder {
 			if _, has := projected[nm]; has {
+				// Review 6103121699 P2-1: a name matching a projected ALIAS
+				// heading while also provided by the FROM has TWO identities:
+				// inside ORDER expressions the input column takes precedence
+				// (order_binder.go:412) but the composed page hides it behind
+				// the alias. The input carries through its own hidden alias;
+				// a BARE top-level order key naming the alias stays on the
+				// alias (the resolveOrderOutputName rule).
+				_, inExpr := exprShadowNames[strings.ToLower(nm)]
+				_, provShadow := provided[nm]
+				if inExpr && provShadow {
+					shadowNames = append(shadowNames, nm)
+				}
 				continue
 			}
 			if _, prov := provided[nm]; prov {
@@ -7822,18 +8035,7 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 					_, projectedTaken := projected[cqAlias]
 					_, referencedTaken := needed[cqAlias]
 					_, allocatedTaken := cqAllocated[cqAlias]
-					textTaken := false
-					for _, rtxt := range orderRenders {
-						iAt := strings.Index(rtxt, cqAlias)
-						if iAt < 0 {
-							continue
-						}
-						rest := rtxt[iAt+len(cqAlias):]
-						if rest == "" || !isWordByte(rest[0]) {
-							textTaken = true
-							break
-						}
-					}
+					_, textTaken := orderReserved[strings.ToLower(cqAlias)]
 					if !projectedTaken && !referencedTaken && !allocatedTaken && !textTaken {
 						break
 					}
@@ -7842,6 +8044,24 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 				carryQualified = append(carryQualified, carryQualifiedCol{qual: qual, col: col, alias: cqAlias})
 				qualRenames[qual+"\x00"+col] = cqAlias
 			}
+		}
+		for _, nm := range shadowNames {
+			// P2-1: the alias-shadowed input column carries under its own
+			// hidden alias through the same reserved allocator.
+			cqSh := ""
+			for {
+				cqSh = fmt.Sprintf("ordinary_carry_q%d", cqCursor)
+				cqCursor++
+				_, qTaken := cqAllocated[cqSh]
+				_, qReserved := orderReserved[strings.ToLower(cqSh)]
+				_, qProjected := projected[cqSh]
+				if !qTaken && !qReserved && !qProjected {
+					break
+				}
+			}
+			cqAllocated[cqSh] = struct{}{}
+			qualRenames["\x00"+strings.ToLower(nm)] = cqSh
+			carryQualified = append(carryQualified, carryQualifiedCol{qual: "", col: nm, alias: cqSh})
 		}
 		if len(missing) == 0 && len(carryQualified) == 0 {
 
@@ -7862,6 +8082,28 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 		scClone, okClone := termClone.Select.(*tree.SelectClause)
 		if !okClone {
 			return nil, nil, nil, nil, false
+		}
+		// Review 6103121699 P2-3: anonymous authored output slots get a
+		// POSITIONAL alias in the clone so the name-based downstream trim
+		// and any positional CTE column list can reference them without
+		// ambiguity; a CTE with a duplicate declared name list stays
+		// positional too.
+		for i := range scClone.Exprs {
+			if i >= len(sc.Exprs) {
+				break
+			}
+			if scClone.Exprs[i].As == nil || scClone.Exprs[i].As.Compare() == "" {
+				if _, isBareCol := sc.Exprs[i].Expr.(*tree.UnresolvedName); !isBareCol {
+					scClone.Exprs[i].As = tree.NewCStr(fmt.Sprintf("ordinary_trim_%d", i), 1)
+				}
+			} else if dupAs := scClone.Exprs[i].As.Compare(); dupAs != "" {
+				for j := 0; j < i; j++ {
+					if sc.Exprs[j].As != nil && sc.Exprs[j].As.Compare() == dupAs {
+						scClone.Exprs[i].As = tree.NewCStr(fmt.Sprintf("ordinary_trim_%d", i), 1)
+						break
+					}
+				}
+			}
 		}
 		for _, nm := range missing {
 			scClone.Exprs = append(scClone.Exprs, tree.SelectExpr{Expr: tree.NewUnresolvedColName(nm)})
@@ -8070,7 +8312,25 @@ func ordinaryPaginationWrap(builder *QueryBuilder, s *tree.Select, captureOrigin
 						return false
 					}
 					un, okU := e.(*tree.UnresolvedName)
-					if !okU || un.NumParts != 2 || un.CStrParts[1] == nil {
+					if !okU || un.NumParts < 1 || un.CStrParts[0] == nil {
+						return true
+					}
+					// P2-1: a 1-part shadow rename resolves the alias-shadowed
+					// INPUT column reference; bare alias keys (the whole item is
+					// the name) are never rewritten.
+					if un.NumParts == 1 {
+						if alias, rw := stageQualRenames["\x00"+strings.ToLower(un.ColName())]; rw {
+							root := orderClone.Expr
+							if pe, pok := root.(*tree.ParenExpr); pok && pe.Expr != nil {
+								root = pe.Expr
+							}
+							if bun, bkok := root.(*tree.UnresolvedName); !bkok || bun.Star || bun.NumParts != 1 || !strings.EqualFold(bun.ColName(), un.ColName()) {
+								un.CStrParts[0] = tree.NewCStr(alias, 1)
+							}
+						}
+						return true
+					}
+					if un.NumParts != 2 || un.CStrParts[1] == nil {
 						return true
 					}
 					if alias, rewrite := stageQualRenames[un.CStrParts[1].Compare()+"\x00"+un.ColName()]; rewrite {
@@ -8275,6 +8535,40 @@ func (builder *QueryBuilder) bindCte(
 		if ctx.legacyCTEScope {
 			bodyForBinding = s
 		} else if wrapped, pages, clauseMemo, rewritten := ordinaryPaginationWrap(builder, fullBody, ctx.captureViewStarExpansion, nil, nil, func(tn *tree.TableName) []string {
+			// Review 6103121699: the terminal FROM's unqualified relation may be
+			// an EARLIER-SIBLING CTE declaration at the outer definition level -
+			// invisible to the carry's own AST scope walk but exactly what the
+			// binder's mask-aware declaration registry resolves. Consult
+			// ctx.findCTE before the physical catalog and supply the
+			// declaration's AUTHORED OUTPUT NAMES derived from the CTE's own AST
+			// (explicit Name.Cols when present, else the first-set-arm headings
+			// through the bare star). A ctx-visible CTE never falls through to a
+			// same-name physical; qualified names bypass per the binder's rule.
+			if tn.SchemaName == "" {
+				// Review 6103121699: the binder lazily binds CTEs at USE
+				// (bindNoRecursiveCte), so a first-use declaration has no
+				// occurrence yet; the declaration's OWN AUTHORED OUTPUT
+				// names derive from the AST (explicit Name.Cols, else the
+				// first-set-arm headings through a bare star over a single
+				// derived FROM). A ctx-visible CTE returns its own proven
+				// output here - no same-name physical fallback, because the
+				// binder binds the CTE for an unqualified reference.
+				// ctx here is bindCte's use-site entry, so a local redeclaration
+				// in the CONSUMER's scope wins the walk. The body being composed
+				// was authored in the CTE's own declaration scope - the same
+				// construction the lazy bindNoRecursiveCte binds it in. Resolve
+				// the proven output through THAT scope so the pre-bind proof
+				// matches the consumer's actual binding (D3 use-site redeclare).
+				declScope := numericCteBindingContext(ctx, cteRef)
+				if declScope != nil {
+					if declScope != ctx {
+						declScope.legacyCTEScope = ctx.legacyCTEScope
+					}
+					if ref := declScope.findCTE(string(tn.ObjectName)); ref != nil {
+						return builder.cteDeclarationOutputNames(ref)
+					}
+				}
+			}
 			return builder.catalogRelationColumns(ctx, tn)
 		}); rewritten {
 			unregisterSyntheticPages := builder.registerSyntheticPages(pages)
