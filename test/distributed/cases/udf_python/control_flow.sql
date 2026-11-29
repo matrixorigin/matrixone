@@ -39,6 +39,13 @@ select id,
             else 99 end as guarded
 from control_values order by id;
 
+-- COALESCE keeps the fallback selection within each batch, including the three-row tail.
+select cast(sum(coalesce(
+    (case when result in (2, 8192, 8194) then cast(null as bigint) else result end) + 1,
+    python_bvt_add_one(cast(result * 10 as int))
+)) as bigint) as coalesce_sum
+from generate_series(1, 8195) g;
+
 -- An empty input batch must finish without opening a worker invocation.
 select python_bvt_empty_input(value) as never_returned
 from control_values where 1 = 0;
