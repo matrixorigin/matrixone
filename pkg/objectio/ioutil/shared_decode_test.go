@@ -137,9 +137,9 @@ func testFusedTopNSelectedDecodeIsolation(t *testing.T, dimensions int) {
 		op := &objectio.IndexReaderTopOp{Typ: types.T_array_float32, MetricType: metric.Metric_L2Distance,
 			NumVec: types.ArrayToBytes(queryValues), Limit: 1, UpperBoundType: bound, UpperBound: 4}
 		rows, distances, _, err := LoadColumnsDataIntoAndTopN(ctx,
-			[]uint16{3, 0}, []types.Type{typs[0], typs[0]}, fs, location, []*vector.Vector{missing, filter}, materialize,
+			[]uint16{3, 0}, []types.Type{typs[0], typs[0]}, fs, location, []*vector.Vector{missing, filter}, rowsMask(t, materialize),
 			1, typs[1], []uint16{2}, []types.Type{typs[2]}, []*vector.Vector{projection},
-			func() ([]int64, error) { return selectRows(filter) }, op, pool, fileservice.SkipFullFilePreloads)
+			selectRowsInto(func() ([]int64, error) { return selectRows(filter) }), op, pool, fileservice.SkipFullFilePreloads)
 		var projected []float32
 		for i := 0; i < projection.Length(); i++ {
 			projected = append(projected, types.BytesToArray[float32](projection.GetBytesAt(i))...)
@@ -177,7 +177,7 @@ func testFusedTopNSelectedDecodeIsolation(t *testing.T, dimensions int) {
 		})
 		t.Run("materialization error", func(t *testing.T) {
 			_, _, _, err := call(t, 0, plan.BoundType_UNBOUNDED, []int64{99}, all)
-			require.ErrorContains(t, err, "out of range")
+			require.ErrorContains(t, err, "selects rows past")
 		})
 		for _, data := range fs.owners {
 			require.Same(t, owner, data)

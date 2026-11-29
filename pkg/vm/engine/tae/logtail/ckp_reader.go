@@ -24,6 +24,7 @@ import (
 	"time"
 
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -529,20 +530,22 @@ func readMetaWithTableID(
 	for end < len(ids) && ids[end] == tableID {
 		end++
 	}
-	sels := make([]int64, end-start)
-	for i := range sels {
-		sels[i] = int64(start + i)
+	var rows bitmap.Bitmap
+	defer rows.Free()
+	if err = rows.InitWithSize(int64(end), mp); err != nil {
+		return
 	}
+	rows.AddRange(uint64(start), uint64(end))
 
 	metaBatch := ckputil.NewMetaBatch(mp)
 	defer metaBatch.Clean(mp)
 	if _, _, err = ioutil.LoadColumnsDataInto(
 		ctx, ckputil.MetaSeqnums, ckputil.MetaTypes, fs, location,
-		metaBatch.Vecs, sels, nil, mp, 0,
+		metaBatch.Vecs, &rows, nil, mp, 0,
 	); err != nil {
 		return
 	}
-	metaBatch.SetRowCount(len(sels))
+	metaBatch.SetRowCount(end - start)
 	dataRanges = ckputil.ExportToTableRangesByFilter(metaBatch, tableID, ckputil.ObjectType_Data)
 	tombstoneRanges = ckputil.ExportToTableRangesByFilter(metaBatch, tableID, ckputil.ObjectType_Tombstone)
 	return

@@ -154,13 +154,13 @@ func BenchmarkFusedTopN(b *testing.B) {
 				op := &objectio.IndexReaderTopOp{Typ: types.T_array_float32, MetricType: metric.Metric_L2Distance, NumVec: query, Limit: 10}
 				got, _, _, err := LoadColumnsDataIntoAndTopN(ctx, []uint16{0}, []types.Type{typs[0]}, fs, location,
 					[]*vector.Vector{filter}, nil, 1, typs[1], []uint16{2}, []types.Type{typs[2]}, []*vector.Vector{output},
-					func() ([]int64, error) {
+					selectRowsInto(func() ([]int64, error) {
 						if ready != nil {
 							signal()
 							<-start
 						}
 						return selected, nil
-					}, op, mp, fileservice.SkipFullFilePreloads)
+					}), op, mp, fileservice.SkipFullFilePreloads)
 				if err == nil && (len(got) != 10 || output.Length() != 10) {
 					return fmt.Errorf("unexpected winners: %v", got)
 				}

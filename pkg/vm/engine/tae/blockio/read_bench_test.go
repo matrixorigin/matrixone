@@ -18,6 +18,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -354,7 +355,7 @@ type vectorRangeTopNBenchmarkFixture struct {
 	columns     []uint16
 	columnTypes []types.Type
 	ds          engine.DataSource
-	storageRows []int64
+	storageRows *bitmap.Bitmap // every row of the block
 }
 
 func newVectorRangeTopNBenchmarkFixture(b *testing.B) *vectorRangeTopNBenchmarkFixture {
@@ -403,10 +404,11 @@ func newVectorRangeTopNBenchmarkFixture(b *testing.B) *vectorRangeTopNBenchmarkF
 	}
 	mpool.DeleteMPool(mp)
 
-	storageRows := make([]int64, vectorRangeTopNBenchmarkRows)
-	for i := range storageRows {
-		storageRows[i] = int64(i)
+	storageRows := new(bitmap.Bitmap)
+	if err := storageRows.InitWithSize(vectorRangeTopNBenchmarkRows, mpool.MustNewZero()); err != nil {
+		b.Fatal(err)
 	}
+	storageRows.AddRange(0, vectorRangeTopNBenchmarkRows)
 	return &vectorRangeTopNBenchmarkFixture{
 		ctx:         ctx,
 		fs:          fs,
@@ -419,6 +421,7 @@ func newVectorRangeTopNBenchmarkFixture(b *testing.B) *vectorRangeTopNBenchmarkF
 }
 
 func (f *vectorRangeTopNBenchmarkFixture) close() {
+	f.storageRows.Free()
 	f.fs.Close(f.ctx)
 }
 

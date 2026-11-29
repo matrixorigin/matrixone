@@ -16,6 +16,7 @@ package readutil
 
 import (
 	"context"
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"testing"
 	"time"
 
@@ -522,9 +523,11 @@ func (s *clusterCaptureSource) Next(
 }
 
 func (s *clusterCaptureSource) ApplyTombstones(
-	context.Context, *objectio.Blockid, []int64, engine.TombstoneApplyPolicy,
-) ([]int64, error) {
-	return nil, nil
+	_ context.Context, _ *objectio.Blockid, rows *bitmap.Bitmap, _ engine.TombstoneApplyPolicy,
+) error {
+	// The old fake returned no rows left: every row is deleted.
+	rows.Clear()
+	return nil
 }
 func (s *clusterCaptureSource) GetTombstones(
 	context.Context, *objectio.Blockid,
