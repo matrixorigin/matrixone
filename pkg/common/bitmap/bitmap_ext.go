@@ -569,3 +569,42 @@ func (n *Bitmap) cleanWords() []uint64 {
 	}
 	return words
 }
+
+// AndNot clears in n every row set in other: n becomes n AND NOT other. It
+// walks the set rows of the smaller of the two, so removing a block's deletes
+// from a sparse selection costs the selection's size, and a few deletes from
+// a dense one cost the deletes'. other may be read-only; n must be owned.
+func (n *Bitmap) AndNot(other *Bitmap) {
+	if other == nil || n.IsEmpty() || other.IsEmpty() {
+		return
+	}
+	if other.Count() <= n.Count() {
+		itr := other.IteratorValue()
+		for itr.HasNext() {
+			n.Remove(itr.Next())
+		}
+		return
+	}
+	itr := n.IteratorValue()
+	for itr.HasNext() {
+		if row := itr.Next(); other.Contains(row) {
+			n.Remove(row)
+		}
+	}
+}
+
+// First returns the lowest set row of n and whether there is one.
+func (n *Bitmap) First() (uint64, bool) {
+	if n.IsEmpty() {
+		return 0, false
+	}
+	// An owned bitmap's words hold no bits past Len (TailClear): the first
+	// nonzero word has the row.
+	for i, w := range n.OwnedWords() {
+		if w != 0 {
+			return uint64(64*i + bits.TrailingZeros64(w)), true
+		}
+	}
+	itr := n.IteratorValue()
+	return itr.Next(), true
+}

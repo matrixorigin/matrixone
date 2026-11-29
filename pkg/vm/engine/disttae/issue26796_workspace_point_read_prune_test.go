@@ -231,6 +231,7 @@ func issue26796PointReadTable(
 	t.Helper()
 	before := issue26796SnapshotCounters()
 	ls := &LocalDisttaeDataSource{
+		mp:  txn.proc.Mp(),
 		ctx: context.Background(),
 		table: &txnTable{
 			db:        &txnDatabase{op: txn.op, databaseId: dbID, databaseName: issue26796DB},
@@ -240,6 +241,7 @@ func issue26796PointReadTable(
 		txnOffset:   len(txn.writes),
 		memPKFilter: filter,
 	}
+	defer ls.Close()
 	outBatch := batch.NewWithSize(1)
 	outBatch.SetVector(0, vector.NewVec(types.T_int64.ToType(), txn.proc.Mp()))
 	err := ls.filterInMemUnCommittedInserts(context.Background(), []uint16{1}, 0, txn.proc.Mp(), outBatch)

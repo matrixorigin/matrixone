@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"github.com/matrixorigin/matrixone/pkg/util/resource"
 	"math"
 	"slices"
 	"strings"
@@ -26,8 +25,11 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/util/resource"
+
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -3133,10 +3135,33 @@ func (tbl *txnTable) getPartitionState(ctx context.Context) (ps *logtailreplay.P
 // pkCommitTSMatchedInRange narrows PK hits with row-level commit-ts. The second
 // return value is false when the commit-ts vector is unavailable or unusable;
 // callers should keep the original conservative behavior in that case.
+// searchAndCheckCommitTS runs search over the PK column cacheVectors[0] and
+// reports whether a matching row's commit timestamp (cacheVectors[1], aborts
+// in cacheVectors[2]) lies in (from, to]. usable is false when the commit
+// timestamps cannot answer.
+func searchAndCheckCommitTS(
+	cacheVectors containers.Vectors,
+	search objectio.ReadFilterSearchFuncType,
+	from, to types.TS,
+	mp *mpool.MPool,
+) (matched, usable bool, err error) {
+	var sels bitmap.Bitmap
+	defer sels.Free()
+	if err = sels.InitWithSize(int64(cacheVectors[0].Length()), mp.Base()); err != nil {
+		return
+	}
+	search(cacheVectors, &sels)
+	if sels.IsEmpty() {
+		return false, true, nil
+	}
+	matched, usable = pkCommitTSMatchedInRange(&cacheVectors[1], &cacheVectors[2], &sels, from, to)
+	return
+}
+
 func pkCommitTSMatchedInRange(
 	commitTSVec *vector.Vector,
 	abortVec *vector.Vector,
-	sels []int64,
+	sels *bitmap.Bitmap,
 	from, to types.TS,
 ) (bool, bool) {
 	if commitTSVec == nil {
@@ -3151,16 +3176,18 @@ func pkCommitTSMatchedInRange(
 	if err != nil {
 		return false, false
 	}
-	for _, sel := range sels {
-		if sel < 0 || int(sel) >= rowCount {
-			return false, false
-		}
+	if last := sels.Len(); last > int64(rowCount) && sels.CountRange(uint64(rowCount), uint64(last)) > 0 {
+		return false, false
+	}
+	itr := sels.IteratorValue()
+	for itr.HasNext() {
+		sel := int(itr.Next())
 		if abortColumn.IsPresent() {
-			if abortColumn.IsAborted(int(sel)) {
+			if abortColumn.IsAborted(sel) {
 				continue
 			}
 		}
-		ts := timestamps.At(int(sel))
+		ts := timestamps.At(sel)
 		if ts.GT(&from) && ts.LE(&to) {
 			return true, true
 		}
@@ -3453,11 +3480,11 @@ func (tbl *txnTable) PKPersistedBetween(
 
 	buildUnsortedFilter := func() objectio.ReadFilterSearchFuncType {
 		inner := LinearSearchOffsetByValFactory(keys)
-		return func(cacheVectors containers.Vectors) []int64 {
+		return func(cacheVectors containers.Vectors, out *bitmap.Bitmap) {
 			if len(cacheVectors) == 0 || cacheVectors[0].Length() == 0 {
-				return nil
+				return
 			}
-			return inner(&cacheVectors[0])
+			inner(&cacheVectors[0], out)
 		}
 	}
 
@@ -3514,12 +3541,9 @@ func (tbl *txnTable) PKPersistedBetween(
 				fileservice.Policy(0),
 			)
 			if err == nil {
-				sels := searchFunc(cacheVectors)
-				if len(sels) == 0 {
-					matched, usable = false, true
-				} else {
-					matched, usable = pkCommitTSMatchedInRange(&cacheVectors[1], &cacheVectors[2], sels, from, to)
-				}
+				matched, usable, err = searchAndCheckCommitTS(
+					cacheVectors, searchFunc, from, to, tbl.proc.Load().GetMPool(),
+				)
 				release()
 			}
 		}
@@ -3621,7 +3645,8 @@ func tombstonePKExistsInRange(
 				// column. Always use the unsorted-source search even when object
 				// metadata carries a sorted flag.
 				if isCNCreated {
-					hits, _, err := ioutil.LoadColumnDataBySearch(
+					var hits bitmap.Bitmap
+					_, err := ioutil.LoadColumnDataBySearch(
 						ctx,
 						objectio.TombstoneAttr_PK_SeqNum,
 						pkType,
@@ -3630,13 +3655,16 @@ func tombstonePKExistsInRange(
 						cachedSearch,
 						false,
 						nil,
+						&hits,
 						mp,
 						fileservice.Policy(0),
 					)
+					hit := err == nil && !hits.IsEmpty()
+					hits.Free()
 					if err != nil {
 						return readFailure()
 					}
-					if len(hits) > 0 {
+					if hit {
 						return true, "tombstone_cn_hit", nil
 					}
 					continue
@@ -3678,13 +3706,20 @@ func tombstonePKExistsInRange(
 				return readFailure()
 			}
 			pkVec := tombVectors[1]
-			hits := searchKeys(&pkVec)
-			if len(hits) > 0 {
+			var hits bitmap.Bitmap
+			if err = hits.InitWithSize(int64(pkVec.Length()), mp.Base()); err != nil {
+				release()
+				return false, "", err
+			}
+			searchKeys(&pkVec, &hits)
+			if !hits.IsEmpty() {
 				if isCNCreated {
+					hits.Free()
 					release()
 					return true, "tombstone_cn_hit", nil
 				}
-				changed, ok := pkCommitTSMatchedInRange(&tombVectors[2], &tombVectors[3], hits, from, to)
+				changed, ok := pkCommitTSMatchedInRange(&tombVectors[2], &tombVectors[3], &hits, from, to)
+				hits.Free()
 				release()
 				if !ok || changed {
 					if ok {
@@ -3694,6 +3729,7 @@ func tombstonePKExistsInRange(
 				}
 				continue
 			}
+			hits.Free()
 			release()
 		}
 	}

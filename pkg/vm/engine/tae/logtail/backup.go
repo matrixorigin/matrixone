@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -226,9 +227,9 @@ func (d *BackupDeltaLocDataSource) Close() {
 func (d *BackupDeltaLocDataSource) ApplyTombstones(
 	_ context.Context,
 	_ *objectio.Blockid,
-	_ []int64,
+	_ *bitmap.Bitmap,
 	_ engine.TombstoneApplyPolicy,
-) ([]int64, error) {
+) error {
 	panic("Not Support ApplyTombstones")
 }
 func (d *BackupDeltaLocDataSource) SetOrderBy(orderby []*plan.OrderBySpec) {
