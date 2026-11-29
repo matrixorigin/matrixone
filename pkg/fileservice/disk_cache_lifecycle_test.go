@@ -1505,7 +1505,7 @@ func TestDiskCacheCloseDeadlineDoesNotWaitForQueuedCleanup(t *testing.T) {
 	a.mu.Lock()
 	a.slots <- struct{}{}
 	a.mu.idle = make(chan struct{})
-	a.mu.pending[diskPath] = struct{}{}
+	a.mu.pending[diskPath] = nil
 	a.mu.Unlock()
 	a.jobs <- &diskCacheAsyncUpdate{
 		diskPath: diskPath,

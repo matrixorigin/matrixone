@@ -1426,6 +1426,140 @@ func TestS3FSSmallExtentRead(t *testing.T) {
 	require.Len(t, storage.readRanges(), 1)
 }
 
+func TestS3FSSmallExtentReadUnderPressure(t *testing.T) {
+	ctx, cancel := context.WithTimeout(WithSmallExtentReads(t.Context()), 10*time.Second)
+	defer cancel()
+	capacity := toml.ByteSize(1 << 20)
+	fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "extents", Endpoint: "disk", Bucket: t.TempDir()},
+		CacheConfig{MemoryCapacity: &capacity, DiskCapacity: &capacity, DiskPath: ptrTo(t.TempDir())}, nil, false, false)
+	require.NoError(t, err)
+	t.Cleanup(func() { fs.Close(context.Background()) })
+	storage := new(generatedRangeObjectStorage)
+	fs.storage = storage
+
+	// Hold the full memory reservation while the first range is in the async
+	// disk writer. Followers must be able to read before disk publication.
+	held := fs.memCache.AllocateCacheData(ctx, int(capacity))
+	defer held.Release()
+	started, unblock := installBlockedDiskCacheFileSync(fs.diskCache)
+	defer unblock()
+
+	e := IOEntry{Offset: minExpensiveRangeReadSpan, Size: 32 << 10, ToCacheData: CacheOriginalData}
+	leader := &IOVector{FilePath: "obj", Entries: []IOEntry{e}}
+	defer leader.Release()
+	require.NoError(t, fs.Read(ctx, leader))
+	require.False(t, fs.memCache.cacheAdmissionAllowed(leader.Entries[0].CachedData))
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("async range write did not reach file sync")
+	}
+
+	// The range snapshot is private even when the caller's converter fails.
+	bad := e
+	decodeErr := moerr.NewInvalidInputNoCtx("test decode error")
+	bad.ToCacheData = func(_ context.Context, _ io.Reader, data []byte, _ CacheDataAllocator) (fscache.Data, error) {
+		data[0] = 7
+		return nil, decodeErr
+	}
+	badRead := &IOVector{FilePath: "obj", Entries: []IOEntry{bad}}
+	defer badRead.Release()
+	require.ErrorIs(t, fs.Read(ctx, badRead), decodeErr)
+
+	var counters perfcounter.CounterSet
+	ctx = perfcounter.WithCounterSet(ctx, &counters)
+	const followers = 8
+	want := leader.Entries[0].CachedData.Bytes()
+	var group sync.WaitGroup
+	errs := make(chan error, followers)
+	for range followers {
+		group.Go(func() {
+			vec := &IOVector{FilePath: "obj", Entries: []IOEntry{e}}
+			defer vec.Release()
+			err := fs.Read(ctx, vec)
+			if err == nil && !bytes.Equal(want, vec.Entries[0].CachedData.Bytes()) {
+				err = errors.New("follower returned different data")
+			}
+			errs <- err
+		})
+	}
+	group.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	require.EqualValues(t, followers, counters.FileService.Cache.Disk.Hit.Load())
+	require.Zero(t, counters.FileService.DiskReadSize.Load())
+
+	unblock()
+	fs.diskCache.flushAsyncUpdates(ctx)
+	physical := &IOVector{FilePath: "obj", Entries: []IOEntry{e}}
+	defer physical.Release()
+	require.NoError(t, fs.Read(ctx, physical))
+	require.Equal(t, want, physical.Entries[0].CachedData.Bytes())
+	require.EqualValues(t, e.Size, counters.FileService.DiskReadSize.Load())
+	require.Equal(t, []objectStorageReadRange{{key: "obj", min: ptrTo(e.Offset), max: ptrTo(e.Offset + e.Size)}}, storage.readRanges())
+}
+
+func TestSmallExtentFollowerBypassesEmptyGeneration(t *testing.T) {
+	ctx, cancel := context.WithTimeout(WithEventLogger(WithSmallExtentReads(t.Context())), 10*time.Second)
+	defer cancel()
+	capacity := toml.ByteSize(1 << 20)
+	fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "extents", Endpoint: "disk", Bucket: t.TempDir()},
+		CacheConfig{MemoryCapacity: &capacity, DiskCapacity: &capacity, DiskPath: ptrTo(t.TempDir())}, nil, false, false)
+	require.NoError(t, err)
+	t.Cleanup(func() { fs.Close(context.Background()) })
+	storage := &blockingReadObjectStorage{
+		ObjectStorage: new(generatedRangeObjectStorage),
+		readStarted:   make(chan struct{}),
+		releaseRead:   make(chan struct{}),
+	}
+	fs.storage = storage
+	entry := IOEntry{Offset: minExpensiveRangeReadSpan, Size: 32 << 10, ToCacheData: CacheOriginalData}
+	// Seed a leader that will finish without a reusable result.
+	key := fs.readMergeKey(&IOVector{FilePath: "obj", Policy: SkipFullFilePreloads, Entries: []IOEntry{entry}})
+	done, _ := fs.ioMerger.merge(key)
+	require.NotNil(t, done)
+	releaseLeader := sync.OnceFunc(done)
+	releaseRead := sync.OnceFunc(func() { close(storage.releaseRead) })
+	vec := &IOVector{FilePath: "obj", Entries: []IOEntry{entry}}
+	t.Cleanup(vec.Release)
+	result := make(chan error, 1)
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		result <- fs.Read(ctx, vec)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		releaseRead()
+		releaseLeader()
+		<-exited
+	})
+	logger := ctx.Value(EventLoggerKey).(*eventLogger)
+	require.Eventually(t, func() bool {
+		logger.mu.Lock()
+		defer logger.mu.Unlock()
+		for _, e := range *logger.events {
+			if e.ev == str_ioMerger_Merge_wait {
+				return true
+			}
+		}
+		return false
+	}, 5*time.Second, time.Millisecond)
+	releaseLeader()
+	select {
+	case <-storage.readStarted:
+		require.False(t, fs.ioMerger.IsMerging(key), "a follower must not start another generation after a miss")
+	case <-ctx.Done():
+		t.Fatal("the follower did not reach its independent range read")
+	}
+	releaseRead()
+	require.NoError(t, <-result)
+	require.Len(t, vec.Entries[0].CachedData.Bytes(), int(entry.Size))
+	require.Equal(t, int64(1), storage.readCount.Load())
+}
+
 func TestS3FSRangeReadSkipsFullObjectDiskCacheUpdate(t *testing.T) {
 	ctx := context.Background()
 	fs, err := NewS3FS(

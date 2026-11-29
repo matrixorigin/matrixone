@@ -427,6 +427,17 @@ func (d *DiskCache) loadCache(ctx context.Context) {
 
 var _ IOVectorCache = new(DiskCache)
 
+func (d *DiskCache) recordReadCounts(ctx context.Context, numRead, numHit int64) {
+	metric.FSReadHitDiskCounter.Add(float64(numHit))
+	metric.FSReadReadDiskCounter.Add(float64(numRead))
+	perfcounter.Update(ctx, func(c *perfcounter.CounterSet) {
+		c.FileService.Cache.Read.Add(numRead)
+		c.FileService.Cache.Hit.Add(numHit)
+		c.FileService.Cache.Disk.Read.Add(numRead)
+		c.FileService.Cache.Disk.Hit.Add(numHit)
+	}, d.perfCounterSets...)
+}
+
 func (d *DiskCache) Read(
 	ctx context.Context,
 	vector *IOVector,
@@ -442,17 +453,10 @@ func (d *DiskCache) Read(
 	defer func() {
 		LogEvent(ctx, str_update_metrics_begin)
 
-		metric.FSReadHitDiskCounter.Add(float64(numHit))
-		metric.FSReadReadDiskCounter.Add(float64(numRead))
+		d.recordReadCounts(ctx, numRead, numHit)
 		if numError > 0 {
 			metric.FSDiskCacheErrorCounter.Add(float64(numError))
 		}
-		perfcounter.Update(ctx, func(c *perfcounter.CounterSet) {
-			c.FileService.Cache.Read.Add(numRead)
-			c.FileService.Cache.Hit.Add(numHit)
-			c.FileService.Cache.Disk.Read.Add(numRead)
-			c.FileService.Cache.Disk.Hit.Add(numHit)
-		}, d.perfCounterSets...)
 
 		LogEvent(ctx, str_update_metrics_end)
 	}()

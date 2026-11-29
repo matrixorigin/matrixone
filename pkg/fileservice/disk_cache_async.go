@@ -78,7 +78,7 @@ type diskCacheAsyncState struct {
 	mu struct {
 		sync.Mutex
 		closed          bool
-		pending         map[string]struct{}
+		pending         map[string][]byte
 		pendingBytes    int64
 		maxPendingBytes int64
 		dropped         int64
@@ -117,7 +117,7 @@ func (d *DiskCache) initAsyncUpdates() {
 	d.async.jobs = make(chan *diskCacheAsyncUpdate, diskCacheAsyncQueueSize)
 	d.async.slots = make(chan struct{}, diskCacheAsyncQueueSize)
 	d.async.done = make(chan struct{})
-	d.async.mu.pending = make(map[string]struct{})
+	d.async.mu.pending = make(map[string][]byte)
 	d.async.mu.maxPendingBytes = diskCacheAsyncMaxPendingBytes
 	d.async.mu.idle = make(chan struct{})
 	close(d.async.mu.idle)
@@ -248,7 +248,7 @@ func (d *DiskCache) scheduleAsyncUpdate(
 	if len(a.mu.pending) == 0 {
 		a.mu.idle = make(chan struct{})
 	}
-	a.mu.pending[diskPath] = struct{}{}
+	a.mu.pending[diskPath] = nil
 	a.mu.pendingBytes += dataBytes
 	a.submitters.Add(1)
 	a.mu.Unlock()
@@ -267,12 +267,46 @@ func (d *DiskCache) scheduleAsyncUpdate(
 		},
 		callbacks: append([]OnDiskCacheWrittenFunc(nil), callbacks...),
 	}
+	// Publish the existing, budgeted copy before starting asynchronous IO.
+	// Whole-file finalizers and larger entries only reserve the path.
+	if entry.Size == dataBytes && dataBytes <= rangeReadSmall {
+		a.mu.Lock()
+		a.mu.pending[diskPath] = job.entry.Data
+		a.mu.Unlock()
+	}
 	select {
 	case a.jobs <- job:
 	case <-a.ctx.Done():
 		d.releaseAsyncUpdate(job)
 	}
 	a.submitters.Done()
+}
+
+func (d *DiskCache) readPendingSmallExtent(ctx context.Context, path string, entry *IOEntry) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	diskPath := d.pathForIOEntry(path, *entry)
+	a := &d.async
+	a.mu.Lock()
+	var data []byte
+	if pending := a.mu.pending[diskPath]; !a.mu.closed && int64(len(pending)) == entry.Size && entry.Size > 0 {
+		data = bytes.Clone(pending)
+	}
+	a.mu.Unlock()
+	if data == nil {
+		return false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	// The conversion owns its input and can run after the async slot is released.
+	if err := entry.readFrom(ctx, bytes.NewReader(data), d.cacheDataAllocator); err != nil {
+		return false, err
+	}
+	entry.fromCache = d
+	d.recordReadCounts(ctx, 1, 1)
+	return true, nil
 }
 
 func (d *DiskCache) tryReserveAsyncFileFinalize(diskPath string) bool {
@@ -295,7 +329,7 @@ func (d *DiskCache) tryReserveAsyncFileFinalize(diskPath string) bool {
 	if len(a.mu.pending) == 0 {
 		a.mu.idle = make(chan struct{})
 	}
-	a.mu.pending[diskPath] = struct{}{}
+	a.mu.pending[diskPath] = nil
 	// The reservation spans the foreground source copy. Close seals admission
 	// under the same mutex before waiting for submitters, so it cannot miss a
 	// finalizer that was admitted but has not reached the jobs channel yet.

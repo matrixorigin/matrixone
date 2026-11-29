@@ -711,8 +711,7 @@ func (s *S3FS) write(ctx context.Context, vector IOVector) (bytesWritten int, er
 
 // For a small decoded extent far into a cold object, fetching even the
 // prefix of a full fill costs at least 32 times the requested bytes. Keep
-// the full-file default when concurrent reads cannot share a memory entry:
-// an asynchronous disk entry need not be published when its reader returns.
+// the full-file default for other request shapes and explicit cache policies.
 func (s *S3FS) preferSmallExtent(ctx context.Context, vector *IOVector) bool {
 	if s.memCache == nil || s.diskCache == nil || len(vector.Entries) != 1 ||
 		vector.Policy.Any(SkipFullFilePreloads, NarrowRead, SkipMemoryCache, SkipDiskCache, MemoryCacheNoEvict) {
@@ -721,7 +720,7 @@ func (s *S3FS) preferSmallExtent(ctx context.Context, vector *IOVector) bool {
 	e := &vector.Entries[0]
 	return e.Offset >= minExpensiveRangeReadSpan && e.Size > 0 && e.Size <= rangeReadSmall &&
 		e.ToCacheData != nil && e.WriterForRead == nil && e.ReadCloserForRead == nil &&
-		ctx.Value(smallExtentReadsKey{}) != nil
+		e.Offset <= math.MaxInt64-e.Size && ctx.Value(smallExtentReadsKey{}) != nil
 }
 
 func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
@@ -786,7 +785,8 @@ func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
 		return moerr.NewEmptyVectorNoCtx()
 	}
 	vector.resetCacheAdmission()
-	if _, err := parseFilePathAtService(vector.FilePath, s.name); err != nil {
+	path, err := parseFilePathAtService(vector.FilePath, s.name)
+	if err != nil {
 		return err
 	}
 
@@ -823,6 +823,47 @@ func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
 			LogEvent(ctx, str_update_vector_Caches_end)
 			metric.FSReadDurationUpdateVectorCache.Observe(time.Since(t0).Seconds())
 		})
+	}
+
+	readDiskCache := func(recheck bool) error {
+		if smallExtent {
+			entry := &vector.Entries[0]
+			filled, err := s.diskCache.readPendingSmallExtent(ctx, path.File, entry)
+			if err != nil || filled {
+				return err
+			}
+			if recheck && !s.diskCache.cache.Contains(s.diskCache.pathForIOEntry(path.File, *entry)) {
+				return nil
+			}
+		}
+
+		t0 := time.Now()
+		LogEvent(ctx, str_read_disk_cache_Caches_begin)
+		// Record which entries are not done before reading from disk cache
+		undoneBefore := make(map[int]bool)
+		for i, entry := range vector.Entries {
+			undoneBefore[i] = !entry.done
+		}
+		cacheReadErr := readCache(ctx, s.diskCache, vector)
+		LogEvent(ctx, str_read_disk_cache_Caches_end)
+		metric.FSReadDurationReadDiskCache.Observe(time.Since(t0).Seconds())
+		if cacheReadErr != nil {
+			return cacheReadErr
+		}
+		// Count bytes actually read from disk cache (entries that became done and from disk cache)
+		var actualDiskReadBytes int64
+		for i, entry := range vector.Entries {
+			if undoneBefore[i] && entry.done && entry.fromCache == s.diskCache {
+				actualDiskReadBytes += entry.Size
+			}
+		}
+		// Record disk read size
+		if actualDiskReadBytes > 0 {
+			perfcounter.Update(ctx, func(counter *perfcounter.CounterSet) {
+				counter.FileService.DiskReadSize.Add(actualDiskReadBytes)
+			})
+		}
+		return nil
 	}
 
 	mayReadMemoryCache := vector.Policy&SkipMemoryCacheReads == 0
@@ -882,33 +923,9 @@ read_disk_cache:
 		}
 	}
 	if s.diskCache != nil {
-
-		t0 := time.Now()
-		LogEvent(ctx, str_read_disk_cache_Caches_begin)
-		// Record which entries are not done before reading from disk cache
-		undoneBefore := make(map[int]bool)
-		for i, entry := range vector.Entries {
-			undoneBefore[i] = !entry.done
-		}
-		cacheReadErr := readCache(ctx, s.diskCache, vector)
-		LogEvent(ctx, str_read_disk_cache_Caches_end)
-		metric.FSReadDurationReadDiskCache.Observe(time.Since(t0).Seconds())
-		if cacheReadErr != nil {
+		if err := readDiskCache(false); err != nil {
 			finishFill()
-			return cacheReadErr
-		}
-		// Count bytes actually read from disk cache (entries that became done and from disk cache)
-		var actualDiskReadBytes int64
-		for i, entry := range vector.Entries {
-			if undoneBefore[i] && entry.done && entry.fromCache == s.diskCache {
-				actualDiskReadBytes += entry.Size
-			}
-		}
-		// Record disk read size
-		if actualDiskReadBytes > 0 {
-			perfcounter.Update(ctx, func(counter *perfcounter.CounterSet) {
-				counter.FileService.DiskReadSize.Add(actualDiskReadBytes)
-			})
+			return err
 		}
 		if vector.allDone() {
 			return finishCacheUpdates()
@@ -975,9 +992,15 @@ read_disk_cache:
 			LogEvent(ctx, str_ioMerger_Merge_initiate)
 			LogEvent(ctx, str_ioMerger_Merge_end)
 			// A previous range leader can publish after our miss but before
-			// we acquire the next generation. Reuse its decoded entry.
+			// we acquire the next generation. Recheck both cache tiers.
 			if smallExtent {
 				if err := readCache(ctx, s.memCache, vector); err != nil {
+					return err
+				}
+				if vector.allDone() {
+					return finishCacheUpdates()
+				}
+				if err := readDiskCache(true); err != nil {
 					return err
 				}
 				if vector.allDone() {
@@ -1064,6 +1087,9 @@ read_disk_cache:
 				goto read_s3
 			}
 			if completed {
+				// A small-extent leader may finish without publishing to either
+				// cache. Recheck once, then read the range without another wait.
+				forceMinimalRangeRead = smallExtent
 				if mayReadMemoryCache {
 					goto read_memory_cache
 				}
