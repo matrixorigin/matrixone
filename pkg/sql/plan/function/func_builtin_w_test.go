@@ -19,13 +19,18 @@ import (
 	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
+	extism "github.com/extism/go-sdk"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
+	"github.com/tetratelabs/wazero"
+	"golang.org/x/sync/semaphore"
 )
 
 func TestScalarWasmDeadline(t *testing.T) {
@@ -70,4 +75,83 @@ func TestScalarWasmDeadline(t *testing.T) {
 			require.False(t, result.GetResultVector().IsNull(0))
 		})
 	}
+}
+
+func TestWasmInitClosesLateResultBeforeReleasingSlot(t *testing.T) {
+	gate := semaphore.NewWeighted(1)
+	require.True(t, gate.TryAcquire(1))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	deadline, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+
+	started, finish := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	finishInit := func() { once.Do(func() { close(finish) }) }
+	defer finishInit()
+	runtimeClosed := make(chan struct{})
+	plugin := &extism.Plugin{Runtime: &extism.Runtime{Wazero: wasmInitTestRuntime{closed: runtimeClosed}}}
+	result := make(chan error, 1)
+	go func() {
+		_, err := awaitWasmInit(ctx, gate, func() (*extism.Plugin, error) {
+			close(started)
+			<-finish
+			return plugin, nil
+		})
+		result <- err
+	}()
+	select {
+	case <-started:
+	case <-deadline.Done():
+		t.Fatal("initializer did not start")
+	}
+	cancel()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-deadline.Done():
+		t.Fatal("caller waited for canceled initialization")
+	}
+	if gate.TryAcquire(1) {
+		gate.Release(1)
+		t.Fatal("slot was released before initialization completed")
+	}
+	finishInit()
+	require.NoError(t, gate.Acquire(deadline, 1))
+	defer gate.Release(1)
+	select {
+	case <-runtimeClosed:
+	default:
+		t.Fatal("slot was released before the late plugin was closed")
+	}
+}
+
+func TestWasmInitPreservesPanicErrorAndReleasesSlot(t *testing.T) {
+	gate := semaphore.NewWeighted(1)
+	require.True(t, gate.TryAcquire(1))
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	expected := moerr.NewInvalidInput(ctx, "constructor panic")
+	plugin, err := awaitWasmInit(ctx, gate, func() (*extism.Plugin, error) {
+		panic(expected)
+	})
+	require.Nil(t, plugin)
+	var actual *moerr.Error
+	require.ErrorAs(t, err, &actual)
+	require.Equal(t, expected.ErrorCode(), actual.ErrorCode())
+	require.Equal(t, expected.MySQLCode(), actual.MySQLCode())
+	require.Equal(t, expected.SqlState(), actual.SqlState())
+	require.NoError(t, gate.Acquire(ctx, 1))
+	gate.Release(1)
+}
+
+type wasmInitTestRuntime struct {
+	wazero.Runtime
+	closed chan struct{}
+}
+
+func (r wasmInitTestRuntime) Close(context.Context) error {
+	close(r.closed)
+	return nil
 }

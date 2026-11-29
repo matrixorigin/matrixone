@@ -15,7 +15,9 @@
 package function
 
 import (
+	"context"
 	"net/url"
+	"runtime"
 
 	extism "github.com/extism/go-sdk"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -23,11 +25,31 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/datalink"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
+	"github.com/samber/lo"
 	"github.com/tetratelabs/wazero"
+	"golang.org/x/sync/semaphore"
 )
+
+// Native compilation may continue after its query has expired. Limit how many
+// deadline-bearing calls can initialize modules, including those still draining.
+var wasmInitSlots = semaphore.NewWeighted(int64(runtime.GOMAXPROCS(0)))
 
 // buildWasm loads the image from an HTTP URL or a datalink.
 func buildWasm(proc *process.Process, wasmurl string) (*extism.Plugin, error) {
+	ctx := proc.Ctx
+	_, timed := ctx.Deadline()
+	ownsSlot := false
+	if timed {
+		if err := wasmInitSlots.Acquire(ctx, 1); err != nil {
+			return nil, err
+		}
+		ownsSlot = true
+		defer func() {
+			if ownsSlot {
+				wasmInitSlots.Release(1)
+			}
+		}()
+	}
 	u, err := url.Parse(wasmurl)
 	if err != nil {
 		return nil, err
@@ -66,12 +88,56 @@ func buildWasm(proc *process.Process, wasmurl string) (*extism.Plugin, error) {
 	config := extism.PluginConfig{
 		EnableWasi: true,
 	}
-	// Enable guest interruption when the process context has a deadline.
-	// Calls without a deadline retain the default runtime configuration.
-	if _, timed := proc.Ctx.Deadline(); timed {
-		config.RuntimeConfig = wazero.NewRuntimeConfig().WithCloseOnContextDone(true)
+	if !timed {
+		return extism.NewPlugin(ctx, manifest, config, nil)
 	}
-	return extism.NewPlugin(proc.Ctx, manifest, config, nil)
+
+	config.RuntimeConfig = wazero.NewRuntimeConfig().WithCloseOnContextDone(true)
+	// The constructor consumes only the owned manifest. Datalink access and
+	// its process dependencies have already been handled by this goroutine.
+	ownsSlot = false
+	return awaitWasmInit(ctx, wasmInitSlots, func() (*extism.Plugin, error) {
+		return extism.NewPlugin(ctx, manifest, config, nil)
+	})
+}
+
+// awaitWasmInit takes ownership of one acquired slot. The unbuffered handoff
+// transfers the plugin to the caller or leaves cleanup with the constructor.
+func awaitWasmInit(
+	ctx context.Context, slots *semaphore.Weighted, init func() (*extism.Plugin, error),
+) (*extism.Plugin, error) {
+	type outcome struct {
+		plugin *extism.Plugin
+		err    error
+	}
+	done := make(chan outcome)
+	go func() {
+		defer slots.Release(1)
+		var out outcome
+		if out.err = ctx.Err(); out.err == nil {
+			// Extism uses MustInstantiate for WASI initialization. Contain SDK
+			// panics here because this goroutine outlives a canceled query.
+			if value, ok := lo.TryWithErrorValue(func() error {
+				out.plugin, out.err = init()
+				return nil
+			}); !ok {
+				out.err = moerr.ConvertPanicError(ctx, value)
+			}
+		}
+		select {
+		case done <- out:
+		case <-ctx.Done():
+			if out.plugin != nil {
+				_ = out.plugin.Close()
+			}
+		}
+	}()
+	select {
+	case out := <-done:
+		return out.plugin, out.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func wasm(params []*vector.Vector, result vector.FunctionResultWrapper,
