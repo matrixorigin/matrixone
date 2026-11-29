@@ -27,7 +27,7 @@ import (
 // IOMerger merges multiple I/O requests to single one
 type IOMerger struct {
 	flying sync.Map // IOMergeKey -> chan struct{}
-	hedges sync.Map // generation -> struct{}, only while a backup read is active
+	hedges sync.Map // generation -> release signal for the current backup
 }
 
 type IOMergeKey struct {
@@ -58,6 +58,14 @@ func waitForIOGeneration(
 	key IOMergeKey,
 	generation <-chan struct{},
 	maxWaitDuration time.Duration,
+) (completed bool, err error) {
+	return waitForIOGenerationOrRelease(ctx, key, generation, nil, maxWaitDuration)
+}
+
+// Only generation completion means there may be a published result. A backup
+// release merely lets a queued caller try to become the next backup.
+func waitForIOGenerationOrRelease(
+	ctx context.Context, key IOMergeKey, generation, released <-chan struct{}, maxWaitDuration time.Duration,
 ) (completed bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -96,6 +104,8 @@ func waitForIOGeneration(
 		select {
 		case <-generation:
 			return true, nil
+		case <-released:
+			return false, nil
 		case <-ctx.Done():
 			return false, ctx.Err()
 		}
@@ -106,6 +116,8 @@ func waitForIOGeneration(
 		select {
 		case <-generation:
 			return true, nil
+		case <-released:
+			return false, nil
 		case <-ctx.Done():
 			return false, ctx.Err()
 		case <-timer.C:
@@ -150,21 +162,49 @@ func (i *IOMerger) finishGeneration(key IOMergeKey, generation chan struct{}) {
 }
 
 // tryHedge admits one waiting caller, not a background retry. A successful
-// backup publishes before waking the original generation. A failed/cancelled
-// backup must not wake waiters ahead of an original that can still succeed.
-func (i *IOMerger) tryHedge(key IOMergeKey, generation chan struct{}) func(bool) {
-	if _, busy := i.hedges.LoadOrStore(generation, struct{}{}); busy {
-		return nil
+// backup publishes before retiring the generation. An unsuccessful backup
+// releases only its slot, never the primary or a newer generation.
+func (i *IOMerger) tryHedge(key IOMergeKey, generation chan struct{}) (finish func(bool), released <-chan struct{}) {
+	if active, busy := i.hedges.Load(generation); busy {
+		return nil, active.(chan struct{})
+	}
+	slot := make(chan struct{})
+	if active, busy := i.hedges.LoadOrStore(generation, slot); busy {
+		return nil, active.(chan struct{})
+	}
+	release := func() {
+		i.hedges.Delete(generation)
+		close(slot)
 	}
 	if current, _ := i.flying.Load(key); current != generation {
-		i.hedges.Delete(generation)
-		return nil
+		release()
+		return nil, nil
 	}
 	return func(success bool) {
 		if success {
 			i.finishGeneration(key, generation)
 		}
-		i.hedges.Delete(generation)
+		release()
+	}, nil
+}
+
+func (i *IOMerger) waitForHedge(ctx context.Context, key IOMergeKey, generation chan struct{}, deadline time.Time) (func(bool), bool, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return nil, false, nil
+		}
+		finish, released := i.tryHedge(key, generation)
+		if finish != nil {
+			return finish, false, nil
+		}
+		completed, err := waitForIOGenerationOrRelease(ctx, key, generation, released, remaining)
+		if completed || err != nil {
+			return nil, completed, err
+		}
 	}
 }
 

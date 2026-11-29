@@ -1015,15 +1015,10 @@ read_disk_cache:
 			LogEvent(ctx, str_ioMerger_Merge_wait)
 			completed, waitErr := waitForIOGeneration(ctx, mergeKey, generation, waitDuration)
 			if !completed && waitErr == nil && smallExtent {
-				if finish := s.ioMerger.tryHedge(mergeKey, generation); finish != nil {
+				var finish func(bool)
+				finish, completed, waitErr = s.ioMerger.waitForHedge(ctx, mergeKey, generation, startLock.Add(maxIOWaitDuration))
+				if finish != nil {
 					finishMerge = func() { finish(err == nil) }
-				} else {
-					remaining := maxIOWaitDuration - waitDuration
-					if remaining > 0 {
-						completed, waitErr = waitForIOGeneration(ctx, mergeKey, generation, remaining)
-					}
-					// If both reads are still stalled at the original upper
-					// bound, preserve the existing independent-read fallback.
 				}
 			}
 			stats.AddS3FSReadIOMergerTimeConsumption(time.Since(startLock))

@@ -19,6 +19,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -249,17 +250,23 @@ func TestIOMergerHedgeOwnership(t *testing.T) {
 	k := IOMergeKey{Path: "range"}
 	primary, _ := m.merge(k)
 	_, g := m.merge(k)
-	backup := m.tryHedge(k, g)
-	if backup == nil || m.tryHedge(k, g) != nil {
+	backup, _ := m.tryHedge(k, g)
+	other, released := m.tryHedge(k, g)
+	if backup == nil || other != nil || released == nil {
 		t.Fatal("expected exactly one backup")
 	}
 	backup(false)
+	select {
+	case <-released:
+	default:
+		t.Fatal("failed backup did not notify queued callers")
+	}
 	select {
 	case <-g:
 		t.Fatal("failed backup retired an active primary")
 	default:
 	}
-	backup = m.tryHedge(k, g)
+	backup, _ = m.tryHedge(k, g)
 	if backup == nil {
 		t.Fatal("failed backup did not release its slot")
 	}
@@ -275,7 +282,67 @@ func TestIOMergerHedgeOwnership(t *testing.T) {
 	}
 	defer next()
 	primary()
-	if !m.IsMerging(k) || m.tryHedge(k, g) != nil {
+	stale, _ := m.tryHedge(k, g)
+	if !m.IsMerging(k) || stale != nil {
 		t.Fatal("stale completion or hedge affected the next generation")
 	}
+}
+
+func TestQueuedHedgeHandoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := NewIOMerger()
+		key := IOMergeKey{Path: "range"}
+		primary, _ := m.merge(key)
+		defer primary()
+		_, generation := m.merge(key)
+		deadline := time.Now().Add(time.Minute)
+		type result struct {
+			finish    func(bool)
+			completed bool
+			err       error
+		}
+		queue := func(ctx context.Context, out chan<- result) {
+			go func() {
+				f, done, err := m.waitForHedge(ctx, key, generation, deadline)
+				out <- result{f, done, err}
+			}()
+		}
+		backup, _ := m.tryHedge(key, generation)
+		queued := make(chan result, 2)
+		queue(t.Context(), queued)
+		queue(t.Context(), queued)
+		cancelled := make(chan result, 1)
+		ctx, cancel := context.WithCancel(t.Context())
+		queue(ctx, cancelled)
+		synctest.Wait()
+		cancel()
+		if r := <-cancelled; !errors.Is(r.err, context.Canceled) || r.finish != nil || r.completed {
+			t.Fatal("cancelled waiter claimed a backup or completed its generation")
+		}
+		// A shorter local merge budget can expire without stealing the
+		// occupied slot, retiring the primary, or expiring other readers.
+		if f, done, err := m.waitForHedge(t.Context(), key, generation, time.Now().Add(time.Second)); f != nil || done || err != nil {
+			t.Fatal("stalled reads did not preserve the local timeout fallback")
+		}
+
+		// Neither a new reader nor completion of the primary is required.
+		for range 2 {
+			backup(false)
+			r := <-queued
+			if r.finish == nil || r.err != nil || r.completed {
+				t.Fatal("queued reader did not take the released slot")
+			}
+			backup = r.finish
+			synctest.Wait()
+			if len(queued) != 0 {
+				t.Fatal("more than one backup acquired the slot")
+			}
+		}
+		queue(t.Context(), queued)
+		synctest.Wait()
+		backup(true)
+		if r := <-queued; !r.completed || r.finish != nil || r.err != nil {
+			t.Fatal("successful backup did not complete queued reader")
+		}
+	})
 }
