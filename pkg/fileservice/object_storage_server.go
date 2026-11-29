@@ -486,6 +486,9 @@ type requestRoom struct {
 
 	mu   sync.Mutex
 	held bool
+	// unroomed is set for a request a closed server makes without room; it and its
+	// retries take no room.
+	unroomed bool
 }
 
 // pageRequest takes the room of the listing ctx runs under, when it takes room per page,
@@ -515,9 +518,9 @@ func (r *requestRoom) resume(ctx context.Context) error {
 		return nil
 	}
 	r.mu.Lock()
-	held := r.held
+	held, unroomed := r.held, r.unroomed
 	r.mu.Unlock()
-	if held {
+	if held || unroomed {
 		return nil
 	}
 	c, err := r.g.wait(ctx, r.class)
@@ -679,6 +682,9 @@ func (g *objectStorageServer) doHeld(ctx context.Context, r *requestRoom, req re
 		if _, abort := req.(abortMultipartRequest); !abort || err != errServerClosed {
 			return result{}, err
 		}
+		r.mu.Lock()
+		r.unroomed = true
+		r.mu.Unlock()
 	}
 	if err := ctx.Err(); err != nil {
 		return result{}, err

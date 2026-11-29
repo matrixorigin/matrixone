@@ -1017,14 +1017,23 @@ func sameStream(a, b io.ReadCloser) bool {
 }
 
 func (s *S3FS) readOnce(ctx context.Context, vector *IOVector, version *readVersion) (err error) {
-	// A failed read closes the streams it gave its entries.
+	// A read that fails, or ends without returning, closes the streams it gave its
+	// entries.
 	prior := streamsOf(vector)
+	returned := false
 	defer func() {
 		vector.joined = nil
-		if err != nil {
+		if err != nil || !returned {
 			closeStreams(vector, prior)
 		}
 	}()
+	err = s.readEntries(ctx, vector, version)
+	returned = true
+	return err
+}
+
+// readEntries reads the entries of vector for readOnce.
+func (s *S3FS) readEntries(ctx context.Context, vector *IOVector, version *readVersion) (err error) {
 	if s.diskCache != nil {
 		mark := s.diskCache.readDeletes()
 		for i := range vector.Entries {
@@ -1848,8 +1857,9 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead
 					return err
 				}
 
-			} else {
-				// The range is read before the writer runs.
+			} else if err := func() error {
+				// The range is read before the writer runs; its backing is freed once the
+				// writer returns.
 				reader, err := s.openStream(ctx, rangeOf(entryRange(entry)))
 				if err != nil {
 					return sparseErr(err)
@@ -1866,9 +1876,9 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead
 				runCallerCode(ctx, func() { _, err = io.CopyBuffer(w, reader, buf) })
 				LogEvent(ctx, str_io_copybuffer_end)
 				metric.FSReadDurationWriteToWriter.Observe(time.Since(t0).Seconds())
-				if err != nil {
-					return err
-				}
+				return err
+			}(); err != nil {
+				return err
 			}
 		}
 

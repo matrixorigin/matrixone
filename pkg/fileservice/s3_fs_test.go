@@ -6516,3 +6516,113 @@ func TestReadDuringWriteDoesNotPublish(t *testing.T) {
 		})
 	}
 }
+
+type heldStreamStorage struct {
+	ObjectStorage
+	tail *heldTailStorage
+}
+
+func (s heldStreamStorage) Read(ctx context.Context, key string, from, to *int64) (io.ReadCloser, error) {
+	if to != nil && *to == 8 {
+		return s.tail.Read(ctx, key, from, to)
+	}
+	return s.ObjectStorage.Read(ctx, key, from, to)
+}
+
+func TestAbandonedReadClosesStream(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		goexit bool
+	}{
+		{name: "decoder_returns_error"},
+		{name: "decoder_calls_goexit", goexit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, _, _ := newPrefetchRangeFS(t, 0, 16)
+			fs.server.memoryLimit = 1 << 20
+			disk := newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
+			tail := &heldTailStorage{ObjectStorage: disk, head: 1, proceed: make(chan struct{})}
+			fs.server.raw = heldStreamStorage{ObjectStorage: disk, tail: tail}
+			defer close(tail.proceed)
+
+			var stream io.ReadCloser
+			var opened *streamReader
+			decodeErr := errors.New("unable to decode entry")
+			vector := &IOVector{FilePath: "object", Policy: SkipAllCache, Entries: []IOEntry{
+				{Size: 8, ReadCloserForRead: &stream},
+				{Offset: 8, Size: 1, ToCacheData: func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
+					opened = stream.(*streamReader)
+					if tc.goexit {
+						runtime.Goexit()
+					}
+					return nil, decodeErr
+				}},
+			}}
+			defer vector.Release()
+			var err error
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				err = fs.Read(context.Background(), vector)
+			}()
+			<-done
+			require.NotNil(t, opened, "the decoder ran after the first stream opened")
+			defer opened.Close()
+			if !tc.goexit {
+				require.ErrorIs(t, err, decodeErr)
+			}
+			select {
+			case <-opened.f.done:
+			default:
+				t.Error("the abandoned read left a storage stream running")
+			}
+			assert.Nil(t, stream, "the abandoned read must clear its new output stream")
+			assert.Zero(t, heldRoom(fs.server), "the abandoned stream still holds storage room")
+			assert.Equal(t, [2]int64{}, fs.server.memoryInUse(), "the abandoned stream still owns its buffer")
+		})
+	}
+}
+
+func TestWriterStreamReleasesBackingBeforeNextEntry(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		splitRead bool
+	}{
+		{name: "separate_reads", splitRead: true},
+		{name: "same_vector"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const size = 8
+			ctx := context.Background()
+			fs, _, data := newPrefetchRangeFS(t, 0, 2*size)
+			charge := flightBufSize(size)
+			fs.server.memoryLimit = 2 * charge
+			var beforeSecond [2]int64
+			storage := newBlackBoxStorage(fs.server.raw, func(_ string, offset int64) bool {
+				if offset == size {
+					beforeSecond = fs.server.memoryInUse()
+				}
+				return false
+			})
+			fs.server.raw = storage
+			var first, second bytes.Buffer
+			entries := []IOEntry{
+				{Size: size, WriterForRead: &first},
+				{Offset: size, Size: size, WriterForRead: &second},
+			}
+			read := func(entries []IOEntry) {
+				require.NoError(t, fs.Read(ctx, &IOVector{FilePath: "object", Policy: SkipAllCache, Entries: entries}))
+			}
+			if tc.splitRead {
+				read(entries[:1])
+				read(entries[1:])
+			} else {
+				read(entries)
+			}
+			assert.Equal(t, data[:size], first.Bytes())
+			assert.Equal(t, data[size:], second.Bytes())
+			require.Equal(t, [2]int64{}, fs.server.memoryInUse())
+			assert.Equal(t, [2]int64{charge, 0}, beforeSecond, "only the second entry should own a stream buffer")
+		})
+	}
+}

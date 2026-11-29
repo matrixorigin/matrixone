@@ -28,6 +28,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -575,6 +576,131 @@ func TestStreamingWriteCacheCopyFitsMemoryBudget(t *testing.T) {
 				_, _, opens := g.counts(fs.pathToKey("stream"))
 				require.Zero(t, opens, "the disk cache serves the written bytes")
 			}
+		})
+	}
+}
+
+func TestAbortWhileWriteSourceIsBlocked(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		holdSource bool
+	}{
+		{name: "source_finishes_before_part_fails"},
+		{name: "source_blocked_when_part_fails", holdSource: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := context.Background()
+				fs, err := NewS3FS(ctx, ObjectStorageArguments{
+					Name: "s3", Endpoint: "disk", Bucket: t.TempDir(), ObjectStorageMemory: 1,
+				}, CacheConfig{}, nil, true, false)
+				require.NoError(t, err)
+				defer fs.Close(ctx)
+				storage := &abortedPartStorage{
+					partStorage: newPartStorage(), started: make(chan struct{}), proceed: make(chan struct{}),
+				}
+				storage.partStorage.ObjectStorage = newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
+				fs.server.raw = storage
+				sourceEntered, sourceGate := make(chan struct{}), make(chan struct{})
+				releaseSource := sync.OnceFunc(func() { close(sourceGate) })
+				failPart := sync.OnceFunc(func() { close(storage.proceed) })
+				defer releaseSource()
+				defer failPart()
+				remaining := writePartSize
+				source := writeSourceFunc(func(p []byte) (int, error) {
+					if remaining > 0 {
+						n := int(min(int64(len(p)), remaining))
+						clear(p[:n])
+						remaining -= int64(n)
+						return n, nil
+					}
+					close(sourceEntered)
+					<-sourceGate
+					return 0, io.EOF
+				})
+				done := make(chan error, 1)
+				go func() {
+					done <- fs.Write(ctx, IOVector{FilePath: "object", Policy: SkipAllCache,
+						Entries: []IOEntry{{Size: -1, ReaderForWrite: source}}})
+				}()
+				<-storage.started
+				<-sourceEntered
+				require.True(t, storage.active.Load())
+				fs.Close(ctx)
+				if !tc.holdSource {
+					releaseSource()
+				}
+				failPart()
+				synctest.Wait()
+				require.Zero(t, heldRoom(fs.server), "the part request has ended")
+				assert.False(t, storage.active.Load(), "the failed multipart upload must be aborted even while its caller is producing the next part")
+				releaseSource()
+				require.ErrorIs(t, <-done, errUploadPartFailed)
+				require.False(t, storage.active.Load())
+				require.EqualValues(t, 1, storage.outside.Load(), "exactly one abort runs after Close")
+			})
+		})
+	}
+}
+
+type retryAbortStorage struct {
+	*abortedPartStorage
+	attempts int
+}
+
+func (s *retryAbortStorage) abortMultipart(ctx context.Context, key, id string) error {
+	transient := errors.New("temporary abort failure")
+	_, err := DoWithRetryContext(ctx, "abort multipart upload", func() (bool, error) {
+		s.attempts++
+		if s.attempts == 1 {
+			return false, transient
+		}
+		return true, s.abortedPartStorage.abortMultipart(ctx, key, id)
+	}, 2, func(err error) bool { return errors.Is(err, transient) })
+	return err
+}
+
+func TestAbortRetryAfterClose(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		closeService bool
+	}{
+		{name: "server_open"},
+		{name: "server_closed", closeService: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := context.Background()
+				fs, err := NewS3FS(ctx, ObjectStorageArguments{
+					Name: "s3", Endpoint: "disk", Bucket: t.TempDir(),
+				}, CacheConfig{}, nil, true, false)
+				require.NoError(t, err)
+				defer fs.Close(ctx)
+				storage := &retryAbortStorage{abortedPartStorage: &abortedPartStorage{
+					partStorage: newPartStorage(), started: make(chan struct{}), proceed: make(chan struct{}),
+				}}
+				storage.partStorage.ObjectStorage = newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
+				fs.server.raw = storage
+				failPart := sync.OnceFunc(func() { close(storage.proceed) })
+				defer failPart()
+				data := make([]byte, writePartSize+1)
+				done := make(chan error, 1)
+				go func() {
+					done <- fs.Write(ctx, IOVector{FilePath: "object", Policy: SkipAllCache,
+						Entries: []IOEntry{{Size: int64(len(data)), Data: data}}})
+				}()
+				<-storage.started
+				require.True(t, storage.active.Load())
+				if tc.closeService {
+					fs.Close(ctx)
+				}
+				failPart()
+				err = <-done
+				require.ErrorIs(t, err, errUploadPartFailed)
+				assert.Equal(t, 2, storage.attempts, "the abort must retry its transient failure, write error: %v", err)
+				assert.False(t, storage.active.Load(), "the failed write left an active multipart upload")
+				require.Zero(t, heldRoom(fs.server))
+			})
 		})
 	}
 }

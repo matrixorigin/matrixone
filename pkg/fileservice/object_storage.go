@@ -207,8 +207,10 @@ func createUnlinkedTemp(pattern string) (*os.File, error) {
 
 // uploadParts uploads the parts next returns, part by part, at most options.Concurrency at
 // once, each in its own request, and returns them in order. next returns nil after the
-// last part; its error, or a failed upload, cancels the parts under way.
-func uploadParts(ctx context.Context, w partWriter, key, uploadID string, options ParallelMultipartOption, next func() (io.ReaderAt, int64, func(), error)) ([]multipartPart, error) {
+// last part; its error, or a failed upload, cancels the parts under way. On the first
+// failure no part starts any more, and failed runs once the parts started have ended,
+// whether or not next has returned.
+func uploadParts(ctx context.Context, w partWriter, key, uploadID string, options ParallelMultipartOption, next func() (io.ReaderAt, int64, func(), error), failed func()) ([]multipartPart, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	var (
 		parts    []multipartPart
@@ -224,11 +226,15 @@ func uploadParts(ctx context.Context, w partWriter, key, uploadID string, option
 	}()
 	setErr := func(err error) {
 		mu.Lock()
+		defer mu.Unlock()
 		if firstErr == nil {
 			firstErr = err
 			cancel()
+			go func() {
+				wg.Wait()
+				failed()
+			}()
 		}
-		mu.Unlock()
 	}
 	slots := make(chan struct{}, options.Concurrency)
 	for {
@@ -249,12 +255,15 @@ func uploadParts(ctx context.Context, w partWriter, key, uploadID string, option
 		case slots <- struct{}{}:
 		case <-ctx.Done():
 		}
-		if err := ctx.Err(); err != nil {
+		mu.Lock()
+		if err := ctx.Err(); err != nil || firstErr != nil {
+			mu.Unlock()
 			release()
-			setErr(err)
+			setErr(cmp.Or(err, context.Canceled))
 			break
 		}
 		wg.Add(1)
+		mu.Unlock()
 		go func(num int32) {
 			defer wg.Done()
 			defer func() { <-slots }()
@@ -319,17 +328,35 @@ func multipartUpload(ctx context.Context, w partWriter, key string, options Para
 		return err
 	}
 	uploadID := created.id
-	// The upload is aborted unless it completes.
+	// The upload is aborted unless it completes: once, when a part fails, or on return.
+	var (
+		abortMu      sync.Mutex
+		abortStarted bool
+		abortErr     error
+	)
+	abortDone := make(chan struct{})
+	abort := func() {
+		abortMu.Lock()
+		if abortStarted {
+			abortMu.Unlock()
+			<-abortDone
+			return
+		}
+		abortStarted = true
+		abortMu.Unlock()
+		defer close(abortDone)
+		abortCtx, abortCancel := context.WithTimeout(context.WithoutCancel(ctx), multipartAbortTimeout)
+		defer abortCancel()
+		_, abortErr = w.Do(abortCtx, abortMultipartRequest{key: key, uploadID: uploadID})
+	}
 	completed := false
 	defer func() {
 		if !completed {
-			abortCtx, abortCancel := context.WithTimeout(context.WithoutCancel(ctx), multipartAbortTimeout)
-			defer abortCancel()
-			_, abortErr := w.Do(abortCtx, abortMultipartRequest{key: key, uploadID: uploadID})
+			abort()
 			err = errors.Join(err, abortErr)
 		}
 	}()
-	parts, err := uploadParts(ctx, w, key, uploadID, options, next)
+	parts, err := uploadParts(ctx, w, key, uploadID, options, next, abort)
 	if err != nil {
 		return err
 	}
