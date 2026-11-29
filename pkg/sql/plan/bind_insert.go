@@ -23,6 +23,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
@@ -108,7 +109,9 @@ func (builder *QueryBuilder) bindInsert(stmt *tree.Insert, bindCtx *BindContext)
 	// action (plain insert vs ON DUPLICATE KEY UPDATE) is known: plain insert
 	// feeds the pre-dedup new-row image; ODKU feeds the post-merge final image
 	// plus an old-row image for dropping stale entries.
-	return builder.appendDedupAndMultiUpdateNodesForBindInsert(bindCtx, dmlCtx, lastNodeID, colName2Idx, skipUniqueIdx, stmt.OnDuplicateUpdate, irregularIndexes)
+	values, isValues := stmt.Rows.Select.(*tree.ValuesClause)
+	return builder.appendDedupAndMultiUpdateNodesForBindInsert(bindCtx, dmlCtx, lastNodeID, colName2Idx, skipUniqueIdx,
+		stmt.OnDuplicateUpdate, irregularIndexes, isValues && len(values.Rows) == 1)
 }
 
 func (builder *QueryBuilder) canSkipDedup(tableDef *plan.TableDef) bool {
@@ -1676,6 +1679,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 	skipUniqueIdx []bool,
 	astUpdateExprs tree.UpdateExprs,
 	irregularIndexes []*plan.IndexDef,
+	singleInput bool,
 ) (int32, error) {
 	tableDef := dmlCtx.tableDefs[0]
 	pkName := tableDef.Pkey.PkeyColName
@@ -1921,8 +1925,21 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		selectTag = selectNode.BindingTags[0]
 	}
 
+	// Re-keying a stored row changes which target subsequent inputs resolve to.
+	// With only one input, the standard UPDATE lock/dedup path can own the
+	// new key. Keep the immutable-key check for shapes with other key owners.
+	rekeyPrimary := onDupAction == plan.Node_UPDATE && singleInput && !isFakePK &&
+		len(tableDef.Pkey.Names) == 1 && updateExprs[pkName] != nil &&
+		tableDef.Cols[tableDef.Name2ColIndex[pkName]].GeneratedCol != nil &&
+		!types.T(tableDef.Cols[tableDef.Name2ColIndex[pkName]].Typ.Id).IsFloat() &&
+		len(tableDef.RefChildTbls) == 0 && len(irregularIndexes) == 0 &&
+		tableDef.Partition == nil && !builder.canSkipDedup(tableDef) &&
+		!slices.ContainsFunc(tableDef.Indexes, func(idx *plan.IndexDef) bool { return idx.Unique }) &&
+		!slices.ContainsFunc(tableDef.Fkeys, func(fk *plan.ForeignKeyDef) bool { return fk.ForeignTbl == 0 })
+
 	idxNeedUpdate := make([]bool, len(tableDef.Indexes))
 	for i, idxDef := range tableDef.Indexes {
+		idxNeedUpdate[i] = rekeyPrimary
 		for _, part := range idxDef.Parts {
 			resolved := catalog.ResolveAlias(part)
 			if updateExprs[resolved] == nil {
@@ -1971,7 +1988,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 	}
 
 	var oldKey, finalKey, incomingKey *plan.Expr
-	if onDupAction == plan.Node_UPDATE {
+	if onDupAction == plan.Node_UPDATE && !rekeyPrimary {
 		oldKey, err = builder.bindUpsertImmutableKey(tableDef, scanTag, updateExprs,
 			func(name string) int32 { return tableDef.Name2ColIndex[name] })
 		if err != nil {
@@ -2655,6 +2672,11 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 					},
 				},
 			})
+			if rekeyPrimary {
+				oldPk := tableDef.Cols[tableDef.Name2ColIndex[pkName]]
+				delColName2Idx[tableDef.Name+"."+pkName] = [2]int32{finalProjTag, int32(len(newProjList))}
+				newProjList = append(newProjList, GetColExpr(oldPk.Typ, scanTag, tableDef.Name2ColIndex[pkName]))
+			}
 		}
 
 		// append projections for secondary index tables
@@ -2882,6 +2904,31 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		}
 	}
 
+	if rekeyPrimary {
+		pkIdx := colName2Idx[tableDef.Name+"."+pkName]
+		oldPk := delColName2Idx[tableDef.Name+"."+pkName]
+		pkTyp := tableDef.Cols[tableDef.Name2ColIndex[pkName]].Typ
+		lastNodeID = builder.appendNode(&plan.Node{
+			NodeType:    plan.Node_LOCK_OP,
+			Children:    []int32{lastNodeID},
+			TableDef:    tableDef,
+			BindingTags: []int32{builder.genNewBindTag()},
+			LockTargets: []*plan.LockTarget{{
+				TableId:            tableDef.TblId,
+				ObjRef:             DeepCopyObjectRef(objRef),
+				PrimaryColIdxInBat: pkIdx,
+				PrimaryColRelPos:   selectTag,
+				PrimaryColTyp:      pkTyp,
+			}},
+		}, bindCtx)
+		reCheckifNeedLockWholeTable(builder)
+		lastNodeID, err = builder.appendUpdatedPrimaryKeyDedup(bindCtx, tableDef, objRef, lastNodeID,
+			plan.ColRef{RelPos: oldPk[0], ColPos: oldPk[1]}, GetColExpr(pkTyp, selectTag, pkIdx), plan.Node_FAIL)
+		if err != nil {
+			return 0, err
+		}
+	}
+
 	if onDupAction == plan.Node_UPDATE {
 		for i, idxDef := range tableDef.Indexes {
 			if !idxNeedUpdate[i] {
@@ -2938,11 +2985,28 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				rightExpr,
 			})
 
+			conditions := []*Expr{joinCond}
+			if rekeyPrimary {
+				prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idxDef.IndexAlgoParams)
+				if err != nil {
+					return 0, err
+				}
+				if indexNeedsOwnerMatch(tableDef, idxDef, prefixLengths) {
+					oldPk := delColName2Idx[tableDef.Name+"."+pkName]
+					pkTyp := tableDef.Cols[tableDef.Name2ColIndex[pkName]].Typ
+					owner := GetColExpr(pkTyp, oldPk[0], oldPk[1])
+					ownerCond, err := builder.bindIndexOwnerProbe(owner, idxScanNode, idxPkPos)
+					if err != nil {
+						return 0, err
+					}
+					conditions = append(conditions, ownerCond)
+				}
+			}
 			lastNodeID = builder.appendNode(&plan.Node{
 				NodeType: plan.Node_JOIN,
 				Children: []int32{lastNodeID, idxTableNodeID},
 				JoinType: plan.Node_LEFT,
-				OnList:   []*plan.Expr{joinCond},
+				OnList:   conditions,
 			}, bindCtx)
 		}
 	}
@@ -2978,8 +3042,12 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		deleteCols[0].RelPos = delRowIDIdx[0]
 		deleteCols[0].ColPos = delRowIDIdx[1]
 
-		deleteCols[1].RelPos = selectTag
-		deleteCols[1].ColPos = colName2Idx[tableDef.Name+"."+tableDef.Pkey.PkeyColName]
+		if oldPk, ok := delColName2Idx[tableDef.Name+"."+pkName]; ok {
+			deleteCols[1].RelPos, deleteCols[1].ColPos = oldPk[0], oldPk[1]
+		} else {
+			deleteCols[1].RelPos = selectTag
+			deleteCols[1].ColPos = colName2Idx[tableDef.Name+"."+pkName]
+		}
 	}
 
 	dmlNode.UpdateCtxList = append(dmlNode.UpdateCtxList, updateCtx)
