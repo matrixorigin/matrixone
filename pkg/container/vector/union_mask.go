@@ -103,7 +103,8 @@ func gatherFixedByMask[T any](v, w *Vector, mask *bitmap.Bitmap, rows, out, cnt 
 			}
 			if bits.OnesCount64(word) < 16 {
 				// A sparse word, the common word of a search result: the
-				// plain loop, inline.
+				// plain loop, inline. Its bounds checks cost less than setting
+				// up the check-free views gatherWord uses for dense words.
 				for base := 64 * i; word != 0; word &= word - 1 {
 					dst[out] = src[base+bits.TrailingZeros64(word)]
 					out++
@@ -133,6 +134,11 @@ func gatherFixedByMask[T any](v, w *Vector, mask *bitmap.Bitmap, rows, out, cnt 
 // is the plain `x &= x-1` loop; a dense word of runs (a range selection)
 // copies run by run; a dense scattered word is split into two independent
 // chains (see BenchmarkMaskGatherByCount).
+//
+// The dense loops index a 64-row array view of src with a masked bit
+// position and range over the exact destination rows, so they carry no
+// bounds checks. Setting the views up costs two checks per word, more than a
+// sparse word's per-row checks, so the sparse loop keeps them.
 func gatherWord[T any](dst, src []T, word uint64, base, out int) int {
 	if word == ^uint64(0) {
 		return out + copy(dst[out:out+64], src[base:base+64])
@@ -145,42 +151,57 @@ func gatherWord[T any](dst, src []T, word uint64, base, out int) int {
 		}
 		return out
 	}
+	if base+64 > len(src) {
+		return gatherTailWord(dst, src, word, base, out)
+	}
+	s := (*[64]T)(src[base : base+64])
+	d := dst[out : out+n]
 	if bits.OnesCount64(word&(word>>1)) >= n-n/4 {
 		// Mostly runs: copy each run at once.
+		o := 0
 		for word != 0 {
 			t := bits.TrailingZeros64(word)
 			r := bits.TrailingZeros64(^(word >> uint(t)))
-			out += copy(dst[out:out+r], src[base+t:base+t+r])
+			o += copy(d[o:], s[t:t+r])
 			if t+r == 64 {
 				break
 			}
 			word &= ^uint64(0) << uint(t+r)
 		}
-		return out
+		return out + n
 	}
 	// Dense scattered rows: take them from the two 32-row halves in one loop.
 	// The halves' `x &= x-1` chains are independent, so the CPU overlaps them
 	// instead of waiting on one serial chain.
 	lo, hi := uint32(word), uint32(word>>32)
-	o1, o2 := out, out+bits.OnesCount32(lo)
-	b2 := base + 32
-	for lo != 0 && hi != 0 {
-		dst[o1] = src[base+bits.TrailingZeros32(lo)]
-		dst[o2] = src[b2+bits.TrailingZeros32(hi)]
+	d1, d2 := d[:bits.OnesCount32(lo)], d[bits.OnesCount32(lo):]
+	s1, s2 := (*[32]T)(s[:32]), (*[32]T)(s[32:])
+	k := 0
+	for ; k < len(d1) && k < len(d2); k++ {
+		d1[k] = s1[bits.TrailingZeros32(lo)&31]
+		d2[k] = s2[bits.TrailingZeros32(hi)&31]
 		lo &= lo - 1
 		hi &= hi - 1
-		o1++
-		o2++
 	}
-	for ; lo != 0; lo &= lo - 1 {
-		dst[o1] = src[base+bits.TrailingZeros32(lo)]
-		o1++
+	for d1 = d1[k:]; len(d1) > 0; d1 = d1[1:] {
+		d1[0] = s1[bits.TrailingZeros32(lo)&31]
+		lo &= lo - 1
 	}
-	for ; hi != 0; hi &= hi - 1 {
-		dst[o2] = src[b2+bits.TrailingZeros32(hi)]
-		o2++
+	for d2 = d2[k:]; len(d2) > 0; d2 = d2[1:] {
+		d2[0] = s2[bits.TrailingZeros32(hi)&31]
+		hi &= hi - 1
 	}
 	return out + n
+}
+
+// gatherTailWord is gatherWord for the last word of a source shorter than
+// base+64 rows: word has no bits at or past len(src)-base.
+func gatherTailWord[T any](dst, src []T, word uint64, base, out int) int {
+	for ; word != 0; word &= word - 1 {
+		dst[out] = src[base+bits.TrailingZeros64(word)]
+		out++
+	}
+	return out
 }
 
 // selectedCount is the number of rows of mask below rows. A mask that covers
@@ -479,14 +500,37 @@ func scatterFixedByMask[T any](v, w *Vector, mask *bitmap.Bitmap, rows, out int)
 	in := 0
 	for i := 0; i < words; i++ {
 		word := selectedWord(&mr, i, rows)
-		base := 64 * i
-		if word == ^uint64(0) {
-			in += copy(dst[base:base+64], src[in:in+64])
+		if word == 0 {
 			continue
 		}
-		for word != 0 {
-			dst[base+bits.TrailingZeros64(word)] = src[in]
-			in++
+		base := 64 * i
+		n := bits.OnesCount64(word)
+		if n < 16 {
+			// A sparse word: the plain loop (see gatherWord).
+			for ; word != 0; word &= word - 1 {
+				dst[base+bits.TrailingZeros64(word)] = src[in]
+				in++
+			}
+			continue
+		}
+		s := src[in : in+n]
+		in += n
+		if base+64 > len(dst) {
+			// The last word of a row count that is not a multiple of 64.
+			for k := range s {
+				dst[base+bits.TrailingZeros64(word)] = s[k]
+				word &= word - 1
+			}
+			continue
+		}
+		// A 64-row array view and a masked bit position: no bounds checks.
+		d := (*[64]T)(dst[base : base+64])
+		if word == ^uint64(0) {
+			copy(d[:], s)
+			continue
+		}
+		for k := range s {
+			d[bits.TrailingZeros64(word)&63] = s[k]
 			word &= word - 1
 		}
 	}
