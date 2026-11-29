@@ -14,6 +14,19 @@
 
 package tree
 
+import "strings"
+
+const (
+	SQLTVFName        = "sql_tvf"
+	MOPluginTableName = "moplugin_table"
+)
+
+// HasKnownTableExecutionEffect reports table functions that can run external
+// code or SQL capable of writes beyond the statement's transaction.
+func HasKnownTableExecutionEffect(name string) bool {
+	return strings.EqualFold(name, SQLTVFName) || strings.EqualFold(name, MOPluginTableName)
+}
+
 type TableFunction struct {
 	statementImpl
 	Func       *FuncExpr

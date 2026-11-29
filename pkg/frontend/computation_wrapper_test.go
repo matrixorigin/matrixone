@@ -736,8 +736,9 @@ func TestTimedPreparedRebuildDiscardsStaleCompile(t *testing.T) {
 	prepared.needsRebuild = true
 
 	limit := &selectExecutionLimit{
-		deadline:   time.Now().Add(-time.Second),
-		timeoutErr: moerr.NewQueryTimeout(execCtx.reqCtx),
+		deadline:           time.Now().Add(-time.Second),
+		timeoutErr:         moerr.NewQueryTimeout(execCtx.reqCtx),
+		explicitEffectCall: true,
 	}
 	execCtx.selectExecutionLimit = limit
 	_, _, _, _, _, err := initExecuteStmtParam(execCtx, ses, cw, nil, prepared.Name)

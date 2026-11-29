@@ -40,6 +40,9 @@ type Select struct {
 	// HasLockingRead is set by the MySQL parser on the enclosing statement
 	// (including a prepared SELECT) when any query block has a locking clause.
 	HasLockingRead bool
+	// HasExecutionEffectCall records an unqualified, explicitly side-effecting
+	// builtin call in this statement. Binding still decides what will run.
+	HasExecutionEffectCall bool
 }
 
 func (node *Select) Format(ctx *FmtCtx) {

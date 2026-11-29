@@ -4481,7 +4481,9 @@ func dispatchStmt(ses FeSession,
 	defer ses.ExitFPrint(FPDispatchStmt)
 	//5. check plan within txn
 	if !execCtx.input.isBinaryProtExecute && execCtx.cw.Plan() != nil {
-		flag, err := checkModify(execCtx.cw.Plan(), ses.GetTxnCompileCtx().Resolve)
+		flag, err := withMaxExecutionBinding(execCtx, func() (bool, error) {
+			return checkModify(execCtx.cw.Plan(), ses.GetTxnCompileCtx().Resolve)
+		})
 		if err != nil {
 			return err
 		}

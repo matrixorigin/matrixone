@@ -253,6 +253,8 @@ func TestReadOnlySelectPlanUsesReachableEffects(t *testing.T) {
 		TblFunc: &plan.TableFunction{Name: "sql_tvf"},
 	}}
 	require.False(t, IsReadOnlySelectPlan(p), "row-returning foreign SQL can write")
+	query.Nodes[1].TableDef.TblFunc.Name = "moplugin_table"
+	require.False(t, IsReadOnlySelectPlan(p), "a table plugin can write via an allowlisted HTTP host")
 	query.Nodes[1] = &plan.Node{NodeType: plan.Node_EXTERNAL_SCAN, ExternScan: &plan.ExternScan{}}
 	require.True(t, IsReadOnlySelectPlan(p), "file reads remain eligible")
 	query.Nodes[1].ExternScan.ForeignScan = &plan.ForeignScan{Kind: "sql"}

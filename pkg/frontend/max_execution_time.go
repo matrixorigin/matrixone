@@ -27,12 +27,17 @@ import (
 const maxExecutionTime = "max_execution_time"
 
 type selectExecutionLimit struct {
-	deadline   time.Time
-	timeoutErr error
-	finish     func(error) error
+	deadline           time.Time
+	timeoutErr         error
+	finish             func(error) error
+	explicitEffectCall bool
 }
 
 type timedSelectContextKey struct{}
+
+func (limit *selectExecutionLimit) timesBeforeBinding() bool {
+	return limit != nil && !limit.deadline.IsZero() && !limit.explicitEffectCall
+}
 
 func (limit *selectExecutionLimit) deadlineError(ctx context.Context, err error) error {
 	if err != nil && context.Cause(ctx) == limit.timeoutErr && !isErrorRollbackWholeTxn(err) {
@@ -77,13 +82,16 @@ func startMaxExecutionTimer(ses *Session, execCtx *ExecCtx) (func(error) error, 
 		}
 		stmt = prepared.PrepareStmt
 	}
-	if !isReadOnlySelectForTimeout(stmt) {
+	sel, ok := stmt.(*tree.Select)
+	if !ok {
 		return nil, nil
 	}
 
-	limit := &selectExecutionLimit{
-		deadline:   time.Now().Add(time.Duration(milliseconds) * time.Millisecond),
-		timeoutErr: moerr.NewQueryTimeout(execCtx.reqCtx),
+	limit := &selectExecutionLimit{}
+	if isReadOnlySelectForTimeout(sel) {
+		limit.deadline = time.Now().Add(time.Duration(milliseconds) * time.Millisecond)
+		limit.timeoutErr = moerr.NewQueryTimeout(execCtx.reqCtx)
+		limit.explicitEffectCall = sel.HasExecutionEffectCall
 	}
 	execCtx.selectExecutionLimit = limit
 	return func(stmtErr error) error {
@@ -95,31 +103,50 @@ func startMaxExecutionTimer(ses *Session, execCtx *ExecCtx) (func(error) error, 
 	}, nil
 }
 
-// Apply the remaining budget after binding, before compiling or running the
-// resolved plan. The workspace owner restores the contexts before finalization.
-func startMaxExecutionForPlan(execCtx *ExecCtx, bound *plan.Plan) error {
+// Apply the deadline while binding an unresolved SELECT. A successful bind
+// still needs plan classification before any execution timer is installed.
+func startMaxExecutionBinding(execCtx *ExecCtx) func(error) error {
 	limit := execCtx.selectExecutionLimit
-	if limit == nil || !compile.IsReadOnlySelectPlan(bound) {
+	if !limit.timesBeforeBinding() {
 		return nil
 	}
+	return limit.enter(execCtx, execCtx.reqCtx)
+}
 
-	parentCtx := execCtx.reqCtx
+func withMaxExecutionBinding[T any](execCtx *ExecCtx, bind func() (T, error)) (_ T, err error) {
+	if finish := startMaxExecutionBinding(execCtx); finish != nil {
+		defer func() { err = finish(err) }()
+	}
+	return bind()
+}
+
+// Apply the remaining budget after binding a read-only plan, including its
+// authorization and compilation. The workspace owner restores the contexts.
+func startMaxExecutionForPlan(execCtx *ExecCtx, bound *plan.Plan) error {
+	limit := execCtx.selectExecutionLimit
+	if limit == nil || limit.deadline.IsZero() || !compile.IsReadOnlySelectPlan(bound) {
+		return nil
+	}
+	limit.finish = limit.enter(execCtx, context.WithValue(execCtx.reqCtx, timedSelectContextKey{}, true))
+	return execCtx.reqCtx.Err()
+}
+
+func (limit *selectExecutionLimit) enter(execCtx *ExecCtx, parent context.Context) func(error) error {
+	previousReqCtx := execCtx.reqCtx
 	proc := execCtx.proc
 	previousTopCtx := proc.GetTopContext()
-	timedCtx, cancel := context.WithDeadlineCause(
-		context.WithValue(parentCtx, timedSelectContextKey{}, true), limit.deadline, limit.timeoutErr)
+	timedCtx, cancel := context.WithDeadlineCause(parent, limit.deadline, limit.timeoutErr)
 	execCtx.reqCtx = timedCtx
 	proc.ReplaceTopCtx(timedCtx)
 	proc.ResetQueryContext()
-	limit.finish = func(stmtErr error) error {
+	return func(stmtErr error) error {
 		err := limit.deadlineError(timedCtx, stmtErr)
 		cancel()
-		execCtx.reqCtx = parentCtx
+		execCtx.reqCtx = previousReqCtx
 		proc.ReplaceTopCtx(previousTopCtx)
 		proc.ResetQueryContext()
 		return err
 	}
-	return timedCtx.Err()
 }
 
 func isReadOnlySelectForTimeout(stmt tree.Statement) bool {

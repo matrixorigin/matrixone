@@ -475,9 +475,12 @@ func (th *TxnHandler) createTxnOpUnsafe(execCtx *ExecCtx) error {
 	admissionCtx := th.txnCtx
 	limit := execCtx.selectExecutionLimit
 	if limit != nil {
-		var cancel context.CancelFunc
-		admissionCtx, cancel = context.WithDeadlineCause(execCtx.reqCtx, limit.deadline, limit.timeoutErr)
-		defer cancel()
+		admissionCtx = execCtx.reqCtx
+		if limit.timesBeforeBinding() {
+			var cancel context.CancelFunc
+			admissionCtx, cancel = context.WithDeadlineCause(admissionCtx, limit.deadline, limit.timeoutErr)
+			defer cancel()
+		}
 	}
 	tempCtx, tempCancel := context.WithTimeoutCause(admissionCtx, pu.SV.CreateTxnOpTimeout.Duration, moerr.CauseCreateTxnOpUnsafe)
 	defer tempCancel()
@@ -492,7 +495,7 @@ func (th *TxnHandler) createTxnOpUnsafe(execCtx *ExecCtx) error {
 	})
 	if err != nil || hasRecovered {
 		err = moerr.AttachCause(tempCtx, err)
-		if limit != nil {
+		if limit.timesBeforeBinding() {
 			return limit.deadlineError(admissionCtx, err)
 		}
 		return err

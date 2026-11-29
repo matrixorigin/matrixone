@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -430,19 +431,22 @@ func IsUserLevelLockFunctionID(fid int32) bool {
 	}
 }
 
-// HasExecutionSideEffects identifies builtins that can change state outside
-// ordinary read-only SELECT evaluation. Volatility alone does not imply a write.
-func HasExecutionSideEffects(fid int32) bool {
-	switch fid {
-	case SAVE_FILE, PYTHON_UDF, NEXTVAL, SETVAL, GET_LOCK, RELEASE_LOCK, RELEASE_ALL_LOCKS,
-		MO_CTL, PURGE_LOG, MO_FEATURE_REGISTRY_UPSERT, MO_FEATURE_LIMIT_UPSERT,
-		FAULT_INJECT, ENABLE_FAULT_INJECTION, DISABLE_FAULT_INJECTION, ADD_FAULT_POINT, REMOVE_FAULT_POINT, TRIGGER_FAULT_POINT,
-		MO_ENABLE_MEMORY_USAGE_DETAIL, MO_DISABLE_MEMORY_USAGE_DETAIL,
-		ESQL_TVF_CONNECT, ESQL_TVF_DISCONNECT, SQL_TVF_CONNECT, SQL_TVF_DISCONNECT:
-		return true
-	default:
-		return false
+var executionEffectIDs = func() [FUNCTION_END_NUMBER]bool {
+	var effects [FUNCTION_END_NUMBER]bool
+	for name, id := range functionIdRegister {
+		if tree.HasKnownBuiltinExecutionEffect(name) {
+			effects[id] = true
+		}
 	}
+	// Arbitrary external UDF code is known only after resolution.
+	effects[PYTHON_UDF] = true
+	return effects
+}()
+
+// HasExecutionSideEffects reports builtins that can change state outside
+// ordinary read-only SELECT evaluation.
+func HasExecutionSideEffects(fid int32) bool {
+	return fid >= 0 && fid < int32(len(executionEffectIDs)) && executionEffectIDs[fid]
 }
 
 func getFunctionIdByName(ctx context.Context, name string) (int32, error) {

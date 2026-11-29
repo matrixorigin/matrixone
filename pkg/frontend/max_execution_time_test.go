@@ -98,6 +98,61 @@ func TestMaxExecutionTimePlanClassificationAfterDeadline(t *testing.T) {
 	}
 }
 
+func TestMaxExecutionTimeBindingCancellation(t *testing.T) {
+	parent := t.Context()
+	proc := testutil.NewProcess(t)
+	proc.ReplaceTopCtx(parent)
+	execCtx := &ExecCtx{
+		reqCtx: parent,
+		proc:   proc,
+		selectExecutionLimit: &selectExecutionLimit{
+			deadline:   time.Now().Add(10 * time.Millisecond),
+			timeoutErr: moerr.NewQueryTimeout(parent),
+		},
+	}
+	_, err := withMaxExecutionBinding(execCtx, func() (*plan.Plan, error) {
+		compiler := &TxnCompilerContext{execCtx: execCtx}
+		ctx := compiler.GetContext()
+		require.Same(t, ctx, proc.GetTopContext())
+		deadline, ok := ctx.Deadline()
+		require.True(t, ok)
+		require.Equal(t, execCtx.selectExecutionLimit.deadline, deadline)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Second):
+			t.Fatal("catalog lookup did not inherit the statement deadline")
+			return nil, nil
+		}
+	})
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrQueryTimeout))
+	require.Same(t, parent, execCtx.reqCtx)
+	require.Same(t, parent, proc.GetTopContext())
+}
+
+func TestMaxExecutionTimeParsedEffectsSkipSpeculativeDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		sql   string
+		timed bool
+	}{
+		{"select sleep(SAVE_FILE(cast('file:///tmp/example' as datalink), 'data'))", false},
+		{"select nextval('seq')", false},
+		{"select * from SQL_TVF('select 1') tf", false},
+		{"select * from moplugin_table('f', 'file:///plugin.wasm') tf", false},
+		{"select * from esql_tvf('select 1') tf", true},
+		{"select 'save_file(...)'", true},
+		{"select sleep(1) from t", true},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			stmts, err := mysql.Parse(t.Context(), tc.sql+"; select 1", 0)
+			require.NoError(t, err)
+			require.Len(t, stmts, 2)
+			require.Equal(t, !tc.timed, stmts[0].(*tree.Select).HasExecutionEffectCall)
+			require.False(t, stmts[1].(*tree.Select).HasExecutionEffectCall)
+		})
+	}
+}
+
 func maxExecutionTimeTestPlan(nodeType plan.Node_NodeType) *plan.Plan {
 	return &plan.Plan{Plan: &plan.Plan_Query{
 		Query: &plan.Query{StmtType: plan.Query_SELECT, Steps: []int32{0}, Nodes: []*plan.Node{{NodeType: nodeType}}},

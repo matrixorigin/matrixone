@@ -169,18 +169,19 @@ func ParseOneWithSQLMode(ctx context.Context, sql string, lower int64, sqlMode s
 }
 
 type Lexer struct {
-	scanner               *Scanner
-	stmts                 []tree.Statement
-	paramIndex            int
-	lower                 int64
-	lastToken             int
-	previousToken         int
-	topLevelSemicolonEnds []int
-	sqlMode               SQLModeFlags
-	parseFirst            bool
-	stopLexing            bool
-	statementEnd          int
-	hasLockingRead        bool
+	scanner                *Scanner
+	stmts                  []tree.Statement
+	paramIndex             int
+	lower                  int64
+	lastToken              int
+	previousToken          int
+	topLevelSemicolonEnds  []int
+	sqlMode                SQLModeFlags
+	parseFirst             bool
+	stopLexing             bool
+	statementEnd           int
+	hasLockingRead         bool
+	hasExecutionEffectCall bool
 }
 
 // reservedKeywordsAfterAS lists tokens that represent reserved keywords
@@ -222,6 +223,7 @@ func (l *Lexer) setScanner(s *Scanner, lower int64, sqlMode SQLModeFlags) {
 	l.stopLexing = false
 	l.statementEnd = 0
 	l.hasLockingRead = false
+	l.hasExecutionEffectCall = false
 }
 
 func (l *Lexer) HasSQLMode(flag SQLModeFlag) bool {
@@ -334,16 +336,29 @@ func (l *Lexer) selectLockType(lockType tree.SelectLockType) tree.SelectLockType
 	return lockType
 }
 
+func (l *Lexer) selectFunctionName(origin string) *tree.CStr {
+	name := tree.NewCStr(origin, 1)
+	l.hasExecutionEffectCall = l.hasExecutionEffectCall || tree.HasKnownBuiltinExecutionEffect(name.Compare())
+	return name
+}
+
+func (l *Lexer) tableFunctionName(name *tree.CStr) *tree.UnresolvedName {
+	l.hasExecutionEffectCall = l.hasExecutionEffectCall || tree.HasKnownTableExecutionEffect(name.Origin())
+	return tree.NewUnresolvedName(name)
+}
+
 func (l *Lexer) AppendStmt(stmt tree.Statement) {
-	if l.hasLockingRead {
+	if l.hasLockingRead || l.hasExecutionEffectCall {
 		query := stmt
 		if prepared, ok := query.(*tree.PrepareStmt); ok {
 			query = prepared.Stmt
 		}
 		if sel, ok := query.(*tree.Select); ok {
-			sel.HasLockingRead = true
+			sel.HasLockingRead = l.hasLockingRead
+			sel.HasExecutionEffectCall = l.hasExecutionEffectCall
 		}
 		l.hasLockingRead = false
+		l.hasExecutionEffectCall = false
 	}
 	l.stmts = append(l.stmts, stmt)
 	if l.parseFirst && len(l.stmts) == 1 {

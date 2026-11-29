@@ -287,7 +287,32 @@ func TestIssue33378MaxExecutionTimeWhileWaitingForTxnAdmission(t *testing.T) {
 		t.Fatal("statement deadline did not interrupt admission with the slot still occupied")
 	}
 	require.Equal(t, 1, txnClient.GetState().Users)
+	// A parsed SAVE_FILE call keeps ordinary admission even when the only
+	// slot is still occupied beyond the SELECT limit.
+	file := filepath.Join(t.TempDir(), "admission-result.txt")
+	effectQuery := fmt.Sprintf("select save_file(cast('file://%s' as datalink), 'x')", file)
+	go func() {
+		var written int
+		done <- conn.QueryRowContext(queryCtx, effectQuery).Scan(&written)
+	}()
+	require.Eventually(t, func() bool {
+		return len(txnClient.GetState().WaitActiveTxns) > 0
+	}, time.Second, 10*time.Millisecond, "SAVE_FILE must enter transaction admission")
+	select {
+	case err := <-done:
+		t.Fatalf("SAVE_FILE returned with the slot still occupied: %v", err)
+	case <-time.After(1500 * time.Millisecond):
+	}
 	require.NoError(t, holder.Rollback())
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(4 * time.Second):
+		t.Fatal("SAVE_FILE did not finish after the slot was released")
+	}
+	data, err := os.ReadFile(file)
+	require.NoError(t, err)
+	require.Equal(t, "x", string(data))
 	// The task service may also queue work on this CN. Wait for the holders
 	// and any such work to drain before inspecting the recovered transaction.
 	require.Eventually(t, func() bool {

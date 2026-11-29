@@ -4259,8 +4259,8 @@ func isReadOnlySelectNode(query *plan.Query, nodeID int32, seen []bool) bool {
 	case plan.Node_LOCK_OP, plan.Node_EXTERNAL_FUNCTION, plan.Node_INSERT, plan.Node_DELETE, plan.Node_MULTI_UPDATE:
 		return false
 	}
-	// A foreign SQL program can return rows after a write on the remote server.
-	if node.GetTableDef().GetTblFunc().GetName() == "sql_tvf" ||
+	// A foreign SQL program or plugin can return rows after an external write.
+	if tree.HasKnownTableExecutionEffect(node.GetTableDef().GetTblFunc().GetName()) ||
 		node.GetExternScan().GetForeignScan().GetKind() == plan2.ForeignTVFKindSQL {
 		return false
 	}

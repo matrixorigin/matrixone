@@ -22755,7 +22755,7 @@ yydefault:
 		var yyLOCAL tree.TableExpr
 //line mysql_sql.y:7481
 		{
-			name := tree.NewUnresolvedName(yyDollar[1].cstrUnion())
+			name := yylex.(*Lexer).tableFunctionName(yyDollar[1].cstrUnion())
 			yyLOCAL = &tree.TableFunction{
 				Func: &tree.FuncExpr{
 					Func:     tree.FuncName2ResolvableFunctionReference(name),
@@ -30574,7 +30574,7 @@ yydefault:
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
 				Func:     tree.FuncName2ResolvableFunctionReference(name),
-				FuncName: tree.NewCStr(yyDollar[1].str, 1),
+				FuncName: yylex.(*Lexer).selectFunctionName(yyDollar[1].str),
 				Exprs:    yyDollar[3].exprsUnion(),
 			}
 		}
@@ -30697,7 +30697,7 @@ yydefault:
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
 				Func:     tree.FuncName2ResolvableFunctionReference(name),
-				FuncName: tree.NewCStr(yyDollar[1].str, 1),
+				FuncName: yylex.(*Lexer).selectFunctionName(yyDollar[1].str),
 				Exprs:    yyDollar[3].exprsUnion(),
 			}
 		}
@@ -30710,7 +30710,7 @@ yydefault:
 			name := tree.NewUnresolvedColName(yyDollar[1].str)
 			yyLOCAL = &tree.FuncExpr{
 				Func:     tree.FuncName2ResolvableFunctionReference(name),
-				FuncName: tree.NewCStr(yyDollar[1].str, 1),
+				FuncName: yylex.(*Lexer).selectFunctionName(yyDollar[1].str),
 				Exprs:    yyDollar[3].exprsUnion(),
 			}
 		}

@@ -7479,7 +7479,7 @@ table_subquery:
 table_function:
     ident '(' expression_list_opt ')'
     {
-        name := tree.NewUnresolvedName($1)
+        name := yylex.(*Lexer).tableFunctionName($1)
         $$ = &tree.TableFunction{
        	        Func: &tree.FuncExpr{
         	        Func: tree.FuncName2ResolvableFunctionReference(name),
@@ -13044,7 +13044,7 @@ function_call_generic:
         name := tree.NewUnresolvedColName($1)
         $$ = &tree.FuncExpr{
             Func: tree.FuncName2ResolvableFunctionReference(name),
-            FuncName: tree.NewCStr($1, 1),
+            FuncName: yylex.(*Lexer).selectFunctionName($1),
             Exprs: $3,
         }
     }
@@ -13131,7 +13131,7 @@ function_call_generic:
         name := tree.NewUnresolvedColName($1)
         $$ = &tree.FuncExpr{
             Func: tree.FuncName2ResolvableFunctionReference(name),
-            FuncName: tree.NewCStr($1, 1),
+            FuncName: yylex.(*Lexer).selectFunctionName($1),
             Exprs: $3,
         }
     }
@@ -13140,7 +13140,7 @@ function_call_generic:
         name := tree.NewUnresolvedColName($1)
         $$ = &tree.FuncExpr{
             Func: tree.FuncName2ResolvableFunctionReference(name),
-            FuncName: tree.NewCStr($1, 1),
+            FuncName: yylex.(*Lexer).selectFunctionName($1),
             Exprs: $3,
         }
     }
