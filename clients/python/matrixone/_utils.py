@@ -51,14 +51,18 @@ def require_non_empty(value: str, param_name: str) -> str:
     return value
 
 
-# The server rejects these statements with "DATA BRANCH MERGE/PICK is not
-# supported in transactions" (pkg/frontend/data_branch.go) when they arrive
-# inside a transaction. SQLAlchemy keeps pooled pymysql/aiomysql connections
-# in implicit-transaction mode (autocommit=False), and its do_begin is a
-# no-op, so a plain engine.begin() lands these statements in an implicit,
-# never-committed transaction. They must execute on an AUTOCOMMIT-mode
-# connection instead. Classification below is a bounded linear scan, not a
-# regex: every user query passes through it, so it must not backtrack.
+# Client.execute() is documented as per-statement autocommit and must not
+# send a server BEGIN: MatrixOne rejects a large, growing set of DDL/DCL
+# inside an explicit transaction (20101). Only a short allowlist of
+# transactional DML uses engine.begin() (so the existing begin hook can
+# still start a real transaction for that one statement). Everything else
+# is routed onto a STATEMENT_AUTOCOMMIT checkout. engine.begin() and
+# session() keep the hook for multi-statement transactions.
+# Classification is a bounded linear scan, not a regex: every user query
+# passes through it, so it must not backtrack.
+#
+# The historical cases (DATA BRANCH MERGE/PICK, ALTER TABLE/TRUNCATE,
+# CREATE SEQUENCE, ACCOUNT admin) are a subset of this default.
 
 
 def _skip_space_and_comments(sql: str, pos: int) -> int:
@@ -127,16 +131,22 @@ def _read_word(sql: str, pos: int) -> tuple:
     return sql[pos:end], end
 
 
-def is_non_transactional_statement(sql: Optional[str]) -> bool:
-    """True for client-level branch operations and table DDL requiring autocommit.
+# Standalone execute() may start a server transaction only for these.
+_TRANSACTIONAL_DML_LEADERS = frozenset(
+    {
+        'select',
+        'insert',
+        'update',
+        'delete',
+        'replace',
+        'load',
+        'with',
+    }
+)
 
-    Leading and inter-keyword whitespace/comments are consumed with the
-    server's lexical rules, so "data /* trace */ branch merge ...",
-    "// trace\\ndata branch merge ..." and "/*! data branch merge src into
-    dst */" (MySQL executable comment) classify like the server executes
-    them, while a MERGE/PICK-shaped phrase sitting only inside an inert
-    comment (e.g. "-- data branch merge a into b\\nSELECT 1") does not.
-    """
+
+def _leading_sql_words(sql, n: int = 1):
+    """Return up to n leading keywords, or None if *sql* is not textual."""
     if not isinstance(sql, str):
         from sqlalchemy.sql.elements import TextClause
         from sqlalchemy.sql.ddl import DDL
@@ -146,34 +156,43 @@ def is_non_transactional_statement(sql: Optional[str]) -> bool:
         elif isinstance(sql, DDL):
             sql = sql.statement
         else:
-            return False
+            return None
     if not sql:
-        return False
+        return []
     pos = 0
     words = []
-    for _ in range(3):
+    for _ in range(n):
         pos = _skip_space_and_comments(sql, pos)
         word, pos = _read_word(sql, pos)
         if not word:
             break
         words.append(word.lower())
-    # CREATE SEQUENCE and administrative ACCOUNT commands cannot run inside
-    # an explicit MatrixOne transaction (transaction_enhance.result).
-    return (
-        (bool(words) and words[0] == 'truncate')
-        or (len(words) >= 2 and words[:2] == ['alter', 'table'])
-        or (
-            len(words) >= 3
-            and words[:2] == ['data', 'branch']
-            and words[2] in ('merge', 'pick')
-        )
-        or (len(words) >= 2 and words[:2] == ['create', 'sequence'])
-        or (
-            len(words) >= 2
-            and words[0] in ('create', 'drop', 'alter')
-            and words[1] == 'account'
-        )
-    )
+    return words
+
+
+def is_transactional_dml(sql: Optional[str]) -> bool:
+    """True for the short DML allowlist that may use engine.begin()."""
+    words = _leading_sql_words(sql, 1)
+    return bool(words) and words[0] in _TRANSACTIONAL_DML_LEADERS
+
+
+def is_non_transactional_statement(sql: Optional[str]) -> bool:
+    """True when Client.execute() must not start a server transaction.
+
+    Leading and inter-keyword whitespace/comments are consumed with the
+    server's lexical rules, so "data /* trace */ branch merge ...",
+    "// trace\\ndata branch merge ..." and "/*! data branch merge src into
+    dst */" (MySQL executable comment) classify like the server executes
+    them, while a MERGE/PICK-shaped phrase sitting only inside an inert
+    comment (e.g. "-- data branch merge a into b\\nSELECT 1") does not.
+
+    Typed SQLAlchemy Core constructs (select/insert/...) are not standalone
+    SQL text and keep the SQLAlchemy execution path.
+    """
+    words = _leading_sql_words(sql, 1)
+    if words is None:
+        return False
+    return not is_transactional_dml(sql)
 
 
 def discard_unrestored_connection(conn):

@@ -9,8 +9,10 @@ connections run with autocommit=False, and SQLAlchemy's do_begin is a no-op,
 so a plain engine.begin() puts them in an implicit, never-committed
 transaction. Client.execute / AsyncClient._execute must run them on a
 checked-out connection flipped to autocommit and restored afterwards, while
-ordinary statements keep the begin() transaction path, without corrupting the
-baseline of caller-supplied engines (Client.from_engine).
+transactional DML (SELECT/INSERT/UPDATE/DELETE/REPLACE/LOAD/WITH) keeps the
+begin() path. All other standalone statements use a no-BEGIN checkout, so
+MatrixOne DDL/DCL is not rejected inside an explicit transaction. Do not
+corrupt the baseline of caller-supplied engines (Client.from_engine).
 """
 
 import sys
@@ -64,37 +66,64 @@ def test_merge_pick_statements_are_non_transactional(sql):
 @pytest.mark.parametrize(
     "sql",
     [
-        None,
-        "",
-        "   ",
         "select * from merge_t1",
         "select 'data branch merge a into b' as note",
         "insert into log_t values ('data branch merge a into b')",
         "update t set note = 'data branch pick' where id = 1",
-        "explain data branch merge src into dst",
-        "explain data branch pick t2 into t1 keys(4)",
-        "data branch create dst from src",
-        "-- only a merge-shaped comment, no statement",
+        "delete from t where id = 1",
+        "replace into t values (1)",
+        "load data infile 'f' into table t",
+        "with x as (select 1) select * from x",
         "-- data branch merge src into dst\nSELECT 1",
         "/* data branch merge src into dst */ SELECT 1",
-        "/* data branch pick t2 into t1 keys(4) */",
-        "# data branch merge src into dst",
         "// data branch merge src into dst\nSELECT 1",
-        "// only a merge-shaped // comment",
-        "--x data branch merge src into dst",  # bare -- is not a MySQL comment
-        # executable-comment contents participate: 'data /*! trace */ ...'
-        # executes as 'data trace branch merge', which the server rejects
-        "data /*! trace */ branch merge src into dst",
-        "set autocommit = 1; data branch merge src into dst",
-        "data branch mergeability",  # not the MERGE verb
-        "data branch pickerel",  # not the PICK verb
-        "create table dst as select * from src",
-        # repeated leading comments followed by an ordinary statement
+        # repeated leading comments followed by DML
         ("/*c*/" * 32) + " SELECT 1",
     ],
 )
-def test_ordinary_statements_stay_in_transactions(sql):
+def test_transactional_dml_stays_on_begin_path(sql):
     assert not is_non_transactional_statement(sql)
+    from matrixone._utils import is_transactional_dml
+
+    assert is_transactional_dml(sql)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        None,  # typed/unknown objects keep the SQLAlchemy path
+        "explain data branch merge src into dst",
+        "explain data branch pick t2 into t1 keys(4)",
+        "data branch create dst from src",
+        "set autocommit = 1; data branch merge src into dst",
+        "data branch mergeability",  # not the MERGE verb, but also not DML
+        "data branch pickerel",
+        "create table dst as select * from src",
+        "drop sequence bseq",
+        "alter sequence bseq increment by 2",
+        "create user bu1 identified by '111'",
+        "drop user bu1",
+        "create role br1",
+        "drop role br1",
+        "grant br1 to bu1",
+        "revoke br1 from bu1",
+        "alter user bu1 identified by '222'",
+        "create snapshot bsn for account sys",
+        "drop snapshot bsn",
+        "create publication bpub database bpd account all",
+        "drop publication bpub",
+        "create stage bstg url='file:///tmp/'",
+        "drop stage bstg",
+        "create pitr bpitr for account sys range 1 \"d\"",
+        "drop pitr bpitr",
+        "--x data branch merge src into dst",  # bare -- is not a MySQL comment
+        "data /*! trace */ branch merge src into dst",
+    ],
+)
+def test_non_dml_statements_are_non_transactional(sql):
+    assert is_non_transactional_statement(sql) or sql is None
+    if sql is None:
+        assert not is_non_transactional_statement(sql)
 
 
 @pytest.mark.parametrize(
@@ -143,9 +172,11 @@ def _sync_engine():
     engine = MagicMock()
 
     begin_conn = MagicMock()
+    begin_conn.dialect.name = 'mysql'
     engine.begin.return_value.__enter__.return_value = begin_conn
 
     connect_conn = MagicMock()
+    connect_conn.dialect.name = 'mysql'
     connect_conn.closed = False
     connect_conn.invalidated = False
     connect_cm = Mock()
@@ -406,11 +437,13 @@ def _async_engine():
     engine = MagicMock()
 
     begin_conn = MagicMock()
+    begin_conn.dialect.name = 'mysql'
     begin_cm = AsyncMock()
     begin_cm.__aenter__.return_value = begin_conn
     engine.begin.return_value = begin_cm
 
     connect_conn = MagicMock()
+    connect_conn.dialect.name = 'mysql'
     connect_conn.closed = False
     connect_conn.invalidated = False
     connect_conn.sync_connection = connect_conn
@@ -1521,3 +1554,62 @@ async def test_async_non_transactional_sql_awaits_execution_options(sql):
     calls = [c.args[0] for c in conn.exec_driver_sql.await_args_list]
     assert "BEGIN" not in calls
     assert sql in calls
+
+
+# ─── #32572: standalone execute() must not BEGIN for admin/DDL ───────────────
+
+_ADMIN_OR_DDL_SQL = [
+    "DROP SEQUENCE IF EXISTS bseq",
+    "ALTER SEQUENCE bseq INCREMENT BY 2",
+    "DROP USER IF EXISTS bu1",
+    "CREATE USER bu1 IDENTIFIED BY '111'",
+    "DROP ROLE IF EXISTS br1",
+    "CREATE ROLE br1",
+    "GRANT br1 TO bu1",
+    "REVOKE br1 FROM bu1",
+    "ALTER USER bu1 IDENTIFIED BY '222'",
+    "CREATE SNAPSHOT bsn FOR ACCOUNT sys",
+    "DROP SNAPSHOT bsn",
+    "CREATE PUBLICATION bpub DATABASE bpd ACCOUNT ALL",
+    "DROP PUBLICATION bpub",
+    "CREATE STAGE bstg URL='file:///tmp/'",
+    "DROP STAGE bstg",
+    "CREATE PITR bpitr FOR ACCOUNT sys RANGE 1 \"d\"",
+    "DROP PITR bpitr",
+    "CREATE TABLE bt1 (id INT)",
+    "CREATE DATABASE bat_db",
+]
+
+
+@pytest.mark.parametrize("sql", _ADMIN_OR_DDL_SQL)
+def test_sync_admin_ddl_uses_connect_not_begin(sql):
+    """Default execute() must not start a server transaction for DDL/DCL."""
+    engine, begin_conn, connect_conn, _ = _sync_engine()
+    commands = []
+    connect_conn.exec_driver_sql.side_effect = _result(commands, autocommit="1")
+    client = Client(logger=Mock())
+    client._engine = engine
+
+    client.execute(sql)
+
+    engine.connect.assert_called_once_with()
+    engine.begin.assert_not_called()
+    assert sql in commands
+    assert "BEGIN" not in commands
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sql", _ADMIN_OR_DDL_SQL[:6] + ["GRANT br1 TO bu1", "CREATE SNAPSHOT bsn FOR ACCOUNT sys"])
+async def test_async_admin_ddl_uses_connect_not_begin(sql):
+    engine, begin_conn, connect_conn, _ = _async_engine()
+    commands = []
+    connect_conn.exec_driver_sql = AsyncMock(side_effect=_async_result(commands))
+    client = AsyncClient(logger=Mock())
+    client._engine = engine
+
+    await client.execute(sql)
+
+    engine.connect.assert_called_once_with()
+    engine.begin.assert_not_called()
+    assert sql in commands
+    assert "BEGIN" not in commands

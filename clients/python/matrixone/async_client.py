@@ -40,7 +40,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
-from ._connection_options import STATEMENT_AUTOCOMMIT
+from ._connection_options import STATEMENT_AUTOCOMMIT, commit_checkout, connection_uses_mysql_autocommit
 from ._telemetry import observe, pool_wait
 from ._utils import discard_unrestored_connection, is_non_transactional_statement, result_returns_rows
 from .restore import AsyncRestoreManager
@@ -1276,22 +1276,28 @@ class AsyncClient(BaseMatrixOneClient):
                 else None if mode_sensitive else self._substitute_parameters(sql_or_stmt, params)
             )
 
-            # Standalone DDL and MERGE/PICK require autocommit. Change
-            # only this checkout, restoring its baseline before pool reuse.
-            # Ordinary SQL retains the engine.begin() transaction path.
+            # Standalone execute() is per-statement autocommit. Only the
+            # short transactional-DML allowlist uses engine.begin(); all
+            # other statements use a no-BEGIN checkout so MatrixOne DDL/DCL
+            # is not rejected (20101). Change only this checkout, restoring
+            # its baseline before pool reuse.
             pool_wait()
-            async with self._engine.connect() if non_transactional else self._engine.begin() as conn:
+            use_connect = non_transactional and callable(getattr(self._engine, 'connect', None))
+            async with self._engine.connect() if use_connect else self._engine.begin() as conn:
                 restore_autocommit = False
                 prev_autocommit = None
                 if non_transactional:
                     # Keep this checkout in server autocommit: no engine BEGIN hook.
                     # (SQLAlchemy 2.x updates the connection in place.)
-                    applied = conn.execution_options(**{STATEMENT_AUTOCOMMIT: True})
-                    if inspect.isawaitable(applied):
-                        await applied
-                    prev_autocommit = (await conn.exec_driver_sql("SELECT @@autocommit")).scalar()
-                    if isinstance(prev_autocommit, bytes):
-                        prev_autocommit = prev_autocommit.decode()
+                    apply = getattr(conn, 'execution_options', None)
+                    if callable(apply):
+                        applied = apply(**{STATEMENT_AUTOCOMMIT: True})
+                        if inspect.isawaitable(applied):
+                            await applied
+                    if connection_uses_mysql_autocommit(conn):
+                        prev_autocommit = (await conn.exec_driver_sql("SELECT @@autocommit")).scalar()
+                        if isinstance(prev_autocommit, bytes):
+                            prev_autocommit = prev_autocommit.decode()
                 execution_failed = False
                 try:
                     if mode_sensitive:
@@ -1299,7 +1305,11 @@ class AsyncClient(BaseMatrixOneClient):
 
                         mode = await conn.run_sync(connection_sql_mode)
                         final_sql = self._substitute_parameters(sql_or_stmt, params, sql_mode=mode)
-                    if non_transactional and str(prev_autocommit).strip().lower() not in ("1", "true", "on"):
+                    if (
+                        non_transactional
+                        and prev_autocommit is not None
+                        and str(prev_autocommit).strip().lower() not in ("1", "true", "on")
+                    ):
                         # Record restoration responsibility BEFORE flipping, so a
                         # SET whose result read dies after the server applied it
                         # is still restored (or the connection invalidated).
@@ -1344,6 +1354,11 @@ class AsyncClient(BaseMatrixOneClient):
                                     raise
                             if not execution_failed and not isinstance(restore_error, Exception):
                                 raise
+
+                if non_transactional and prev_autocommit is None:
+                    committed = commit_checkout(conn)
+                    if inspect.isawaitable(committed):
+                        await committed
 
                 execution_time = time.time() - start_time
                 sql_display = sql_or_stmt if not typed_statement else f"<SQLAlchemy {type(sql_or_stmt).__name__}>"

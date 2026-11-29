@@ -160,3 +160,27 @@ def hook_skipped_server_begin(connection):
 
 def server_begin_installed(engine):
     return getattr(_sync_engine(engine), '_matrixone_server_begin', False)
+
+
+def connection_uses_mysql_autocommit(connection):
+    """True when the checkout can answer SELECT @@autocommit (MySQL/MatrixOne)."""
+    seen = [connection]
+    sync = getattr(connection, 'sync_connection', None)
+    if sync is not None:
+        seen.append(sync)
+    engine = getattr(connection, 'engine', None)
+    if engine is not None:
+        seen.append(engine)
+    for obj in seen:
+        name = getattr(getattr(obj, 'dialect', None), 'name', None)
+        if isinstance(name, str) and (name.startswith('mysql') or name == 'matrixone'):
+            return True
+    return False
+
+
+def commit_checkout(connection):
+    """Commit a standalone checkout; return any awaitable for the async path."""
+    commit = getattr(connection, 'commit', None)
+    if not callable(commit):
+        return None
+    return commit()
