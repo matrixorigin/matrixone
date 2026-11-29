@@ -49,6 +49,7 @@ const (
 
 type decodedReadKey struct {
 	path                  string
+	epoch                 uint64 // A held decode lease must not span two versions of a cached path.
 	offset, size, decoded int64
 	policy                Policy
 	codec                 DecodeSharing
@@ -481,15 +482,15 @@ func sharedDecodeDiskFillAvailable(d *DiskCache, path string, vector *IOVector) 
 // the enclosing read's deferred cache updates and transfers the ticket to the
 // final entry (which helper reads may have replaced).
 func (s *S3FS) prepareSharedDecode(vector *IOVector) (func(), error) {
-	finish, _, _, err := s.prepareSharedDecodeInternal(vector, false)
+	finish, _, _, err := s.prepareSharedDecodeInternal(vector, false, 0)
 	return finish, err
 }
 
-func (s *S3FS) prepareSharedDecodeForRead(vector *IOVector) (func(), *decodedFillTicket, bool, error) {
-	return s.prepareSharedDecodeInternal(vector, true)
+func (s *S3FS) prepareSharedDecodeForRead(vector *IOVector, epoch uint64) (func(), *decodedFillTicket, bool, error) {
+	return s.prepareSharedDecodeInternal(vector, true, epoch)
 }
 
-func (s *S3FS) prepareSharedDecodeInternal(vector *IOVector, coordinateFill bool) (func(), *decodedFillTicket, bool, error) {
+func (s *S3FS) prepareSharedDecodeInternal(vector *IOVector, coordinateFill bool, epoch uint64) (func(), *decodedFillTicket, bool, error) {
 	if s.decodedReads == nil || len(vector.Caches) != 0 || vector.Policy.Any(SkipMemoryCache) {
 		return nil, nil, false, nil
 	}
@@ -526,7 +527,7 @@ func (s *S3FS) prepareSharedDecodeInternal(vector *IOVector, coordinateFill bool
 	if !s.decodedReads.beginRead() {
 		return nil, nil, false, sharedDecodeClosed()
 	}
-	key := decodedReadKey{path: path.File, offset: entry.Offset, size: entry.Size, decoded: entry.CachedDataSize, policy: vector.Policy, codec: sharing}
+	key := decodedReadKey{path: path.File, epoch: epoch, offset: entry.Offset, size: entry.Size, decoded: entry.CachedDataSize, policy: vector.Policy, codec: sharing}
 	var fill *decodedFillTicket
 	fillAttempted := false
 	if coordinateFill && !vector.Policy.Any(SkipDiskCacheReads) &&

@@ -46,6 +46,7 @@ var eventDiskCacheAsyncCallbackPanic = logutil.Event{
 }
 
 type diskCacheAsyncUpdate struct {
+	fence        rangeCacheFence
 	filePath     string
 	diskPath     string
 	entry        IOEntry
@@ -78,7 +79,7 @@ type diskCacheAsyncState struct {
 	mu struct {
 		sync.Mutex
 		closed          bool
-		pending         map[string][]byte
+		pending         map[string]*diskCacheAsyncUpdate
 		pendingBytes    int64
 		maxPendingBytes int64
 		dropped         int64
@@ -117,7 +118,7 @@ func (d *DiskCache) initAsyncUpdates() {
 	d.async.jobs = make(chan *diskCacheAsyncUpdate, diskCacheAsyncQueueSize)
 	d.async.slots = make(chan struct{}, diskCacheAsyncQueueSize)
 	d.async.done = make(chan struct{})
-	d.async.mu.pending = make(map[string][]byte)
+	d.async.mu.pending = make(map[string]*diskCacheAsyncUpdate)
 	d.async.mu.maxPendingBytes = diskCacheAsyncMaxPendingBytes
 	d.async.mu.idle = make(chan struct{})
 	close(d.async.mu.idle)
@@ -217,6 +218,7 @@ func (d *DiskCache) scheduleAsyncUpdate(
 	diskPath string,
 	entry IOEntry,
 	callbacks []OnDiskCacheWrittenFunc,
+	fence rangeCacheFence,
 ) {
 	dataBytes := int64(len(entry.Data))
 	a := &d.async
@@ -258,6 +260,7 @@ func (d *DiskCache) scheduleAsyncUpdate(
 	})
 
 	job := &diskCacheAsyncUpdate{
+		fence:    fence,
 		filePath: filePath,
 		diskPath: diskPath,
 		entry: IOEntry{
@@ -271,7 +274,7 @@ func (d *DiskCache) scheduleAsyncUpdate(
 	// Whole-file finalizers and larger entries only reserve the path.
 	if entry.Size == dataBytes && dataBytes <= rangeReadSmall {
 		a.mu.Lock()
-		a.mu.pending[diskPath] = job.entry.Data
+		a.mu.pending[diskPath] = job
 		a.mu.Unlock()
 	}
 	select {
@@ -290,8 +293,8 @@ func (d *DiskCache) readPendingSmallExtent(ctx context.Context, path string, ent
 	a := &d.async
 	a.mu.Lock()
 	var data []byte
-	if pending := a.mu.pending[diskPath]; !a.mu.closed && int64(len(pending)) == entry.Size && entry.Size > 0 {
-		data = bytes.Clone(pending)
+	if job := a.mu.pending[diskPath]; !a.mu.closed && job != nil && job.fence.current() && int64(len(job.entry.Data)) == entry.Size && entry.Size > 0 {
+		data = bytes.Clone(job.entry.Data)
 	}
 	a.mu.Unlock()
 	if data == nil {
@@ -417,6 +420,7 @@ func (d *DiskCache) runAsyncUpdates() {
 						job.diskPath,
 						job.entry,
 						d.claimAsyncPublication,
+						job.fence,
 					)
 					retainForCallbacks = written && len(job.callbacks) > 0
 				}

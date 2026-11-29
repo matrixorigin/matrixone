@@ -1046,7 +1046,14 @@ func (d *DiskCache) removeCachePath(path string) error {
 	if d.dirEntries && strings.HasSuffix(path, cacheDirSuffix) {
 		return removeCacheDir(path)
 	}
-	return os.Remove(path)
+	err := os.Remove(path)
+	if err == nil {
+		dir := filepath.Dir(path)
+		if name := filepath.Base(dir); len(name) == len(rangeDirPrefix)+64 && strings.HasPrefix(name, rangeDirPrefix) {
+			d.removeEmptyDirectory(dir)
+		}
+	}
+	return err
 }
 
 // removeCacheDir renames the entry out of its name in one step, then removes it.

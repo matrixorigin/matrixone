@@ -428,8 +428,13 @@ func (l *LocalFS) Read(ctx context.Context, vector *IOVector) (err error) {
 		return moerr.NewEmptyVectorNoCtx()
 	}
 	vector.resetCacheAdmission()
-	if _, err := parseFilePathAtService(vector.FilePath, l.name); err != nil {
+	rangePath, err := parseFilePathAtService(vector.FilePath, l.name)
+	if err != nil {
 		return err
+	}
+	var rangeFence rangeCacheFence
+	if l.diskCache != nil {
+		rangeFence = l.diskCache.rangeFence(rangePath.File)
 	}
 
 	for _, cache := range vector.Caches {
@@ -472,7 +477,7 @@ read_memory_cache:
 				return
 			}
 			t0 := time.Now()
-			err = l.memCache.Update(ctx, vector, l.asyncUpdate)
+			err = l.memCache.update(ctx, vector, rangeFence)
 			metric.FSReadDurationUpdateMemoryCache.Observe(time.Since(t0).Seconds())
 		}()
 	}
@@ -514,7 +519,7 @@ read_disk_cache:
 				return
 			}
 			t0 := time.Now()
-			err = l.diskCache.Update(ctx, vector, l.asyncUpdate)
+			err = l.diskCache.updateRanges(ctx, vector, l.asyncUpdate, rangePath.File, rangeFence)
 			metric.FSReadDurationUpdateDiskCache.Observe(time.Since(t0).Seconds())
 		}()
 	}
@@ -1011,16 +1016,16 @@ func (l *LocalFS) Delete(ctx context.Context, filePaths ...string) error {
 
 	return errors.Join(
 		func() error {
-			if l.memCache == nil {
-				return nil
-			}
-			return l.memCache.DeletePaths(ctx, filePaths)
-		}(),
-		func() error {
 			if l.diskCache == nil {
 				return nil
 			}
 			return l.diskCache.DeletePaths(ctx, filePaths)
+		}(),
+		func() error {
+			if l.memCache == nil {
+				return nil
+			}
+			return l.memCache.DeletePaths(ctx, filePaths)
 		}(),
 		func() error {
 			if l.remoteCache == nil {

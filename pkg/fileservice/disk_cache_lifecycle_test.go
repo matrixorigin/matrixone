@@ -94,6 +94,43 @@ func installBlockedDiskCacheFileSync(cache *DiskCache) (<-chan struct{}, func())
 	return started, unblock
 }
 
+func TestDeleteFencesQueuedAndSyncingRanges(t *testing.T) {
+	c := newLifecycleTestDiskCache(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	started, unblock := installBlockedDiskCacheFileSync(c)
+	defer unblock()
+	const path = "range-object"
+	v := IOVector{FilePath: path, Entries: []IOEntry{
+		{Size: 3, Data: []byte("old")}, {Offset: 3, Size: 3, Data: []byte("old")},
+	}}
+	old := c.rangeFence(path)
+	require.NoError(t, c.Update(ctx, &v, true))
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	// One fill is in fsync, the other is still queued. Delete must not
+	// wait for either; neither may publish or satisfy a pending-byte read.
+	require.NoError(t, c.DeletePaths(ctx, []string{path}))
+	for _, e := range v.Entries {
+		ok, err := c.readPendingSmallExtent(ctx, path, &e)
+		require.NoError(t, err)
+		require.False(t, ok)
+	}
+	unblock()
+	c.Flush(ctx)
+	require.NoError(t, ctx.Err())
+	// A read already fetching from storage at Delete must not enqueue a
+	// new old-generation write when it finally gets its bytes.
+	require.NoError(t, c.updateRanges(ctx, &v, false, path, old))
+	for _, e := range v.Entries {
+		require.NoFileExists(t, c.pathForIOEntry(path, e))
+	}
+	require.NoDirExists(t, c.rangeDir(path))
+}
+
 func (w *blockingDiskCacheWriter) Write(p []byte) (int, error) {
 	w.once.Do(func() { close(w.started) })
 	<-w.release

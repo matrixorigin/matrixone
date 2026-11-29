@@ -1511,6 +1511,77 @@ func TestS3FSSmallExtentReadUnderPressure(t *testing.T) {
 	require.Equal(t, []objectStorageReadRange{{key: "obj", min: ptrTo(e.Offset), max: ptrTo(e.Offset + e.Size)}}, storage.readRanges())
 }
 
+func TestS3FSRangeReadSpanningDeleteCannotRefill(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	capacity := toml.ByteSize(1 << 20)
+	s, err := NewS3FS(ctx, ObjectStorageArguments{Name: "range", Endpoint: "disk", Bucket: t.TempDir()},
+		CacheConfig{MemoryCapacity: &capacity, DiskCapacity: &capacity, DiskPath: ptrTo(t.TempDir())}, nil, false, false)
+	require.NoError(t, err)
+	defer s.Close(context.Background())
+	s.SetAsyncUpdate(false)
+	const key = "overlap"
+	require.NoError(t, s.Write(ctx, IOVector{FilePath: key, Policy: SkipAllCache, Entries: []IOEntry{{Size: 3, Data: []byte("old")}}}))
+	entered, resume := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	done := make(chan struct{})
+	defer func() { release(); <-done }()
+	v := IOVector{FilePath: key, Policy: SkipFullFilePreloads, Entries: []IOEntry{{Size: 3, ToCacheData: func(ctx context.Context, r io.Reader, b []byte, a CacheDataAllocator) (fscache.Data, error) {
+		close(entered)
+		select {
+		case <-resume:
+			return CacheOriginalData(ctx, r, b, a)
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}}}}
+	var readErr error
+	go func() { defer close(done); defer v.Release(); readErr = s.Read(ctx, &v) }()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	require.NoError(t, s.Delete(ctx, key))
+	release()
+	<-done
+	require.NoError(t, readErr) // Overlapping read may finish; its cache fills may not.
+	after := IOVector{FilePath: key, Entries: []IOEntry{{Size: 3, ToCacheData: CacheOriginalData}}}
+	defer after.Release()
+	require.True(t, moerr.IsMoErrCode(s.Read(ctx, &after), moerr.ErrFileNotFound))
+}
+
+func TestRangeDecodeLeaseDoesNotCrossDelete(t *testing.T) {
+	ctx := t.Context()
+	capacity := toml.ByteSize(1 << 20)
+	s, err := NewS3FS(ctx, ObjectStorageArguments{Name: "range", Endpoint: "disk", Bucket: t.TempDir()},
+		CacheConfig{MemoryCapacity: &capacity, DiskCapacity: &capacity, DiskPath: ptrTo(t.TempDir())}, nil, false, false)
+	require.NoError(t, err)
+	defer s.Close(context.Background())
+	s.SetAsyncUpdate(false)
+	const key = "reuse"
+	write := func(data string) {
+		require.NoError(t, s.Write(ctx, IOVector{FilePath: key, Policy: SkipAllCache, Entries: []IOEntry{{Size: 3, Data: []byte(data)}}}))
+	}
+	read := func() *IOVector {
+		v := &IOVector{FilePath: key, Policy: SkipFullFilePreloads, Entries: []IOEntry{{
+			Size: 3, CachedDataSize: 3, DecodeSharing: DecodeSharing{Codec: "bytes"}, ToCacheData: CacheOriginalData,
+		}}}
+		require.NoError(t, s.Read(ctx, v))
+		return v
+	}
+	write("old")
+	old := read()
+	defer old.Release()
+	require.NotNil(t, old.Entries[0].decodeLease)
+	require.NoError(t, s.Delete(ctx, key))
+	write("new")
+	fresh := read()
+	defer fresh.Release()
+	require.Equal(t, "new", string(fresh.Entries[0].CachedData.Bytes()))
+	require.Equal(t, "old", string(old.Entries[0].CachedData.Bytes()))
+}
+
 func TestSmallExtentFollowersCompleteBeforeSlowLeader(t *testing.T) {
 	ctx, cancel := context.WithTimeout(WithSmallExtentReads(t.Context()), 5*time.Second)
 	defer cancel()

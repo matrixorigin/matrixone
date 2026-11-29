@@ -69,7 +69,7 @@ func TestDiskCacheSpreadsFilesAcrossShards(t *testing.T) {
 
 		shardDir := filepath.Join(cache.path, diskCacheShard(path))
 		require.Equal(t, shardDir, filepath.Dir(full))
-		require.Equal(t, shardDir, filepath.Dir(entry))
+		require.Equal(t, shardDir, filepath.Dir(filepath.Dir(entry)))
 		perDir[filepath.Dir(full)]++
 	}
 
@@ -99,6 +99,55 @@ func TestDiskCachePathsNormalizeDotSegments(t *testing.T) {
 		cache.pathForIOEntry("foo/bar", IOEntry{Offset: 1, Size: 2}),
 		cache.pathForIOEntry("foo/./bar", IOEntry{Offset: 1, Size: 2}),
 	)
+}
+
+func TestRangeDeleteAfterReopen(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	open := func() *DiskCache {
+		c, err := NewDiskCache(ctx, dir, fscache.ConstCapacity(1<<20), nil, false, nil, "")
+		require.NoError(t, err)
+		return c
+	}
+	const path = "nested/012-object"
+	const neighbor = path + "-sibling"
+	const old = "old"
+	c := open()
+	fill := func(path, data string) {
+		t.Helper()
+		require.NoError(t, c.Update(ctx, &IOVector{FilePath: path, Entries: []IOEntry{
+			{Offset: 0, Size: 3, Data: []byte(data)}, {Offset: 3, Size: 3, Data: []byte(data)},
+		}}, false))
+	}
+	check := func(path, want string) {
+		t.Helper()
+		v := IOVector{FilePath: path, Entries: []IOEntry{{Offset: 0, Size: 3}, {Offset: 3, Size: 3}}}
+		require.NoError(t, c.Read(ctx, &v))
+		defer v.Release()
+		for _, e := range v.Entries {
+			require.Equal(t, want != "", e.done)
+			require.Equal(t, want, string(e.Data))
+		}
+	}
+	fill(path, old)
+	fill(neighbor, "sib")
+	c.Close(ctx)
+	c = open()
+	defer func() { c.Close(ctx) }()
+	check(path, old) // Healthy ranges are still reusable across restarts.
+	// A pre-upgrade flat entry may coexist with the new namespace but must
+	// never be served, including before the cache loader has indexed a file.
+	legacy := filepath.Join(dir, diskCacheShard(path), "0-3"+path+cacheFileSuffix)
+	require.NoError(t, os.MkdirAll(filepath.Dir(legacy), 0755))
+	require.NoError(t, os.WriteFile(legacy, []byte(old), 0600))
+	require.NoError(t, c.DeletePaths(ctx, []string{"nested/./012-object"}))
+	check(path, "")
+	check(neighbor, "sib")
+	c.Close(ctx)
+	c = open()
+	check(path, "")
+	fill(path, "new")
+	check(path, "new")
 }
 
 // TestDiskCacheAliasDelete and TestDiskCacheS3AliasDelete reproduce a review

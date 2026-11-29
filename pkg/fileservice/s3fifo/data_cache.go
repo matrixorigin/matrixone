@@ -117,11 +117,17 @@ func (d *DataCache) GetWithPinAdmission(_ context.Context, key fscache.CacheKey,
 
 // Set caches data, retaining it; the caller keeps its own reference.
 func (d *DataCache) Set(_ context.Context, key fscache.CacheKey, data fscache.Data) (bool, error) {
+	return d.SetIfCurrent(key, data, nil)
+}
+
+// SetIfCurrent does not retain an obsolete fill.
+// current is checked under the key's index lock and must not block.
+func (d *DataCache) SetIfCurrent(key fscache.CacheKey, data fscache.Data, current func() bool) (bool, error) {
 	logicalSize, size := data.Size(), data.Capacity()
 	if logicalSize < 0 || size < logicalSize {
 		panic("cache data reports an invalid logical size or backing capacity")
 	}
-	inserted, rejected := d.c.Set(key, DataValue{Data: data, LogicalSize: logicalSize}, size)
+	inserted, rejected := d.c.set(key, DataValue{Data: data, LogicalSize: logicalSize}, size, current)
 	if rejected {
 		return false, fscache.ErrCacheAdmissionRejected
 	}

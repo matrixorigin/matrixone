@@ -798,6 +798,10 @@ func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
 	// them in registration order runs them in reverse; if one panics or calls
 	// runtime.Goexit, the remaining registered updates still run.
 	var updatesBuf [4]func()
+	var rangeFence rangeCacheFence
+	if s.diskCache != nil {
+		rangeFence = s.diskCache.rangeFence(path.File)
+	}
 	cacheUpdates := updatesBuf[:0]
 	finishCacheUpdates := func() error {
 		for _, update := range cacheUpdates {
@@ -892,7 +896,7 @@ read_memory_cache:
 		cacheUpdates = append(cacheUpdates, func() {
 			t0 := time.Now()
 			LogEvent(ctx, str_update_memory_cache_begin)
-			_ = s.memCache.Update(ctx, vector, s.asyncUpdate)
+			_ = s.memCache.update(ctx, vector, rangeFence)
 			LogEvent(ctx, str_update_memory_cache_end)
 			metric.FSReadDurationUpdateMemoryCache.Observe(time.Since(t0).Seconds())
 		})
@@ -901,7 +905,7 @@ read_memory_cache:
 read_disk_cache:
 	if !decodePrepared {
 		decodePrepared = true
-		finishDecode, fillTicket, fillAttempted, err = s.prepareSharedDecodeForRead(vector)
+		finishDecode, fillTicket, fillAttempted, err = s.prepareSharedDecodeForRead(vector, rangeFence.epoch)
 		if err != nil {
 			return err
 		}
@@ -940,7 +944,7 @@ read_disk_cache:
 			cacheUpdates = append(cacheUpdates, func() {
 				t0 := time.Now()
 				LogEvent(ctx, str_update_disk_cache_Caches_begin)
-				_ = s.diskCache.Update(ctx, vector, s.asyncUpdate)
+				_ = s.diskCache.updateRanges(ctx, vector, s.asyncUpdate, path.File, rangeFence)
 				LogEvent(ctx, str_update_disk_cache_Caches_end)
 				metric.FSReadDurationUpdateDiskCache.Observe(time.Since(t0).Seconds())
 			})
@@ -1908,16 +1912,16 @@ func (s *S3FS) Delete(ctx context.Context, filePaths ...string) error {
 	return errors.Join(
 		s.storage.Delete(ctx, keys...),
 		func() error {
-			if s.memCache == nil {
-				return nil
-			}
-			return s.memCache.DeletePaths(ctx, filePaths)
-		}(),
-		func() error {
 			if s.diskCache == nil {
 				return nil
 			}
 			return s.diskCache.DeletePaths(ctx, filePaths)
+		}(),
+		func() error {
+			if s.memCache == nil {
+				return nil
+			}
+			return s.memCache.DeletePaths(ctx, filePaths)
 		}(),
 		func() error {
 			if s.remoteCache == nil {

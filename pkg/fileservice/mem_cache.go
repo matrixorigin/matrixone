@@ -786,7 +786,10 @@ func (m *MemCache) Update(
 	vector *IOVector,
 	async bool,
 ) error {
+	return m.update(ctx, vector, rangeCacheFence{})
+}
 
+func (m *MemCache) update(ctx context.Context, vector *IOVector, fence rangeCacheFence) error {
 	if vector.Policy.Any(SkipMemoryCacheWrites) {
 		return nil
 	}
@@ -817,7 +820,9 @@ func (m *MemCache) Update(
 				continue
 			}
 			key := fscache.CacheKey{Path: path.File, Offset: entry.Offset, Sz: entry.Size}
-			_, err := cache.SetWithoutEviction(ctx, key, entry.CachedData, m.nonEvictingPublicationAllowed)
+			_, err := cache.SetWithoutEviction(ctx, key, entry.CachedData, func() bool {
+				return (fence.stripe == nil || fence.current()) && m.nonEvictingPublicationAllowed()
+			})
 			if errors.Is(err, fscache.ErrCacheAdmissionRejected) {
 				metric.FSCachePressureMemorySkipCounter.Inc()
 				continue
@@ -844,7 +849,13 @@ func (m *MemCache) Update(
 			Sz:     entry.Size,
 		}
 		LogEvent(ctx, str_set_memory_cache_entry_begin)
-		_, err := m.cache.Set(ctx, key, entry.CachedData)
+		if cache, ok := m.cache.(*s3fifo.DataCache); ok && fence.stripe != nil {
+			// Delete advances the fence before deleting this memory group.
+			// Check under the FIFO index lock, not around user callbacks.
+			_, err = cache.SetIfCurrent(key, entry.CachedData, fence.current)
+		} else {
+			_, err = m.cache.Set(ctx, key, entry.CachedData)
+		}
 		LogEvent(ctx, str_set_memory_cache_entry_end)
 		if errors.Is(err, fscache.ErrCacheAdmissionRejected) {
 			metric.FSCachePressureMemorySkipCounter.Inc()

@@ -279,6 +279,10 @@ func (c *Cache[K, V]) CurrentSeq(key K) (uint64, bool) {
 // It returns whether the value was cached, and whether Admission rejected it. A key already
 // cached keeps its value.
 func (c *Cache[K, V]) Set(key K, value V, size int64) (inserted bool, rejected bool) {
+	return c.set(key, value, size, nil)
+}
+
+func (c *Cache[K, V]) set(key K, value V, size int64, current func() bool) (inserted bool, rejected bool) {
 	capacity := c.capacity()
 	if size > capacity {
 		return false, false
@@ -318,9 +322,9 @@ func (c *Cache[K, V]) Set(key K, value V, size int64) (inserted bool, rejected b
 	var seq uint64
 	var result insertResult
 	if ghostHit {
-		seq, result = c.evictAndPublish(ps, ix, e, limit)
+		seq, result = c.evictAndPublish(ps, ix, e, limit, current)
 	} else {
-		seq, result = c.publish(ix, e, limit)
+		seq, result = c.publish(ix, e, limit, current)
 	}
 	if result != insertOK {
 		return false, result == insertRejected
@@ -346,19 +350,20 @@ const (
 	insertOK insertResult = iota
 	insertCached
 	insertRejected
+	insertObsolete
 )
 
 // evictAndPublish evicts until e fits within limit and publishes it, each batch under one hold
 // of the evictor, so that the room a batch makes is e's; the evicted values are released after.
-func (c *Cache[K, V]) evictAndPublish(ps *policyShard[K, V], ix *indexShard[K, V], e *entry[K, V], limit int64) (uint64, insertResult) {
+func (c *Cache[K, V]) evictAndPublish(ps *policyShard[K, V], ix *indexShard[K, V], e *entry[K, V], limit int64, current func() bool) (uint64, insertResult) {
 	var buf [evictBatch]removal[K, V]
 	for {
 		c.evictor.Lock()
-		seq, result := c.publish(ix, e, limit)
+		seq, result := c.publish(ix, e, limit, current)
 		removed, done := buf[:0], false
 		if result == insertRejected {
 			removed, _, done = c.evictBatch(c.capacity(), limit-e.size, removed)
-			seq, result = c.publish(ix, e, limit)
+			seq, result = c.publish(ix, e, limit, current)
 		}
 		c.evictor.Unlock()
 		c.finishAll(removed)
@@ -371,9 +376,12 @@ func (c *Cache[K, V]) evictAndPublish(ps *policyShard[K, V], ix *indexShard[K, V
 
 // publish charges e within limit and indexes it, unless its key is already cached, and returns
 // its sequence number. e is not queued yet.
-func (c *Cache[K, V]) publish(ix *indexShard[K, V], e *entry[K, V], limit int64) (uint64, insertResult) {
+func (c *Cache[K, V]) publish(ix *indexShard[K, V], e *entry[K, V], limit int64, current func() bool) (uint64, insertResult) {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
+	if current != nil && !current() {
+		return 0, insertObsolete
+	}
 	if _, cached := ix.index[e.key]; cached {
 		return 0, insertCached
 	}

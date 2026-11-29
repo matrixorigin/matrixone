@@ -775,7 +775,7 @@ func TestS3FSSharedDecodeDiskFillMemoryEligibility(t *testing.T) {
 			}
 			require.Equal(t, kind == "used", sharedDecodeFillMayStart(m, 3))
 			v := selectedDecodeVector(1)
-			finish, ticket, attempted, err := fs.prepareSharedDecodeForRead(&v)
+			finish, ticket, attempted, err := fs.prepareSharedDecodeForRead(&v, 0)
 			if finish != nil {
 				t.Cleanup(finish)
 			}
