@@ -1,0 +1,67 @@
+name: Verify the CS capacity source before enabling first placement
+on:
+  push:
+    branches: [weilu-runner-test]
+    paths: [.github/workflows/verify-cs-capacity-source.yaml]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: >-
+      github.repository == 'matrixorigin/matrixone' &&
+      github.actor == 'Ariznawlll' && github.run_attempt == 1 &&
+      github.ref == 'refs/heads/weilu-runner-test' &&
+      github.event.before == 'f00f8d37a6f66fe5f0ecf5402edc6742889578f0'
+    runs-on: ubuntu-latest
+    environment: ci
+    timeout-minutes: 4
+    steps:
+      - name: Verify that the hosted job received an approved read source
+        env:
+          APPROVED_CAPACITY_SOURCE_CONFIGURED: ${{ secrets.CS_COVERAGE_CAPACITY_READ != '' }}
+        run: |
+          set -euo pipefail
+          if [[ "$APPROVED_CAPACITY_SOURCE_CONFIGURED" != true ]]; then
+            echo "::error::No approved capacity read source injected into the hosted ci job; no Kubernetes request was made."
+            exit 1
+          fi
+      - name: Checkout the same reviewed collector as the production entrypoint
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: matrixorigin/CI
+          ref: 70206949f96aaf1fe76cc2c5e88bbd9450fa9bf0
+          path: capacity
+          sparse-checkout: scripts/coverage_cs_capacity.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Read approved CS capacity without dispatching a job
+        id: capacity
+        timeout-minutes: 1
+        env:
+          CS_COVERAGE_CAPACITY_READ: ${{ secrets.CS_COVERAGE_CAPACITY_READ }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${CS_COVERAGE_CAPACITY_READ:-}" ]]; then
+            echo "::error::Approved CS capacity read source is not configured."
+            exit 1
+          fi
+          python3 -I capacity/scripts/coverage_cs_capacity.py
+      - name: Require a fresh snapshot containing at least one available pool
+        env:
+          CAPACITY_SNAPSHOT: ${{ steps.capacity.outputs.snapshot }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${CAPACITY_SNAPSHOT:-}" ]]; then
+            echo "::error::No verified spare CS slot; keep the production switch off."
+            exit 1
+          fi
+          jq -er '
+            select((.captured_at | type) == "number") |
+            select((now - .captured_at) >= 0 and (now - .captured_at) <= 180) |
+            [.pools[] | select((.pool | test("^cs-(mty|jed|mnl2|ruh)-nc-n[012]-pr-v1$")) and
+              (.pool != "cs-mty-nc-n2-pr-v1") and (.slots | type == "number") and
+              (.pending | type == "number") and .pending >= 0 and .slots > .pending)] |
+            select(length > 0) | .[] | "verified_pool=\(.pool) slots=\(.slots) pending=\(.pending)"
+          ' <<< "$CAPACITY_SNAPSHOT"
