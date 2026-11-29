@@ -6609,7 +6609,72 @@ func (builder *QueryBuilder) registerSyntheticPages(pages []*tree.Select) func()
 	}
 }
 
-func ordinaryPaginationWrap(s *tree.Select, captureOrigins bool, exportOwner *tree.Select, root *tree.Select, enclosing ...*tree.Select) (*tree.Select, []*tree.Select, map[*tree.SelectClause]*tree.SelectClause, bool) {
+// catalogRelationColumns returns a physical relation's actually-cataloged
+// output columns for the ownership proof: a schema-qualified name (and any
+// unqualified one a visible declaration does not supply) binds to the
+// physical table exactly as buildTable routes it, so its bound columns are
+// the terminal FROM's real local outputs. Hidden and foreign/kafka helper
+// columns are excluded, matching the projection a plain bind would expose.
+func (builder *QueryBuilder) catalogRelationColumns(ctx *BindContext, tn *tree.TableName) []string {
+	if tn == nil || builder.compCtx == nil {
+		return nil
+	}
+	if isPlaceholderTableName(string(tn.SchemaName), string(tn.ObjectName)) {
+		// The same nonphysical classification buildTable applies before any
+		// probing: value-only placeholders are never speculatively looked up.
+		return nil
+	}
+	schema := string(tn.SchemaName)
+	if schema == "" {
+		// The EFFECTIVE namespace, never the session-global default: inside a
+		// published view's sub-bind this carries the routed default database
+		// (the same context field buildTable's sub-context installs), so the
+		// lookup rides the same subscription routing the real FROM's bind uses
+		// instead of resolving the subscriber's own catalog.
+		schema = ctx.defaultDatabase
+	}
+	// Resolve exactly as the terminal's real FROM bind resolves: the
+	// EFFECTIVE BindContext snapshot (never a session-global one), the
+	// table's own AT-timestamp hint through the same ResolveTsHint, and
+	// the named-snapshot scope gate the bind enforces. Any hint or scope
+	// failure contributes NOTHING - this proof never bypasses a visibility
+	// error, the real binder stays the sole place that surfaces it.
+	snapshot := ctx.snapshot
+	explicitNamedSnapshot := false
+	if tn.AtTsExpr != nil {
+		if tn.IcebergRef != nil {
+			return nil
+		}
+		hintSnapshot, err := builder.ResolveTsHint(tn.AtTsExpr)
+		if err != nil {
+			return nil
+		}
+		snapshot = hintSnapshot
+		explicitNamedSnapshot = tn.AtTsExpr.Type == tree.ATTIMESTAMPSNAPSHOT
+	}
+	_, tableDef, err := builder.compCtx.Resolve(schema, string(tn.ObjectName), snapshot, nil)
+	if err != nil || tableDef == nil {
+		return nil
+	}
+	if explicitNamedSnapshot {
+		if err := ValidateSnapshotScope(snapshot, schema, string(tn.ObjectName), tableDef.DbId, SnapshotTableID(tableDef)); err != nil {
+			return nil
+		}
+	}
+	cols := make([]string, 0, len(tableDef.Cols))
+	for _, col := range tableDef.Cols {
+		if col == nil || col.Hidden || col.Name == "" ||
+			catalog.ContainExternalHidenCol(col.Name) ||
+			catalog.IsForeignQueryCol(col.Name, col.ColId) ||
+			catalog.IsKafkaHiddenCol(col.Name, col.ColId) {
+			continue
+		}
+		cols = append(cols, string(col.Name))
+	}
+	return cols
+}
+
+func ordinaryPaginationWrap(s *tree.Select, captureOrigins bool, exportOwner *tree.Select, root *tree.Select, catalogOutputs func(tn *tree.TableName) []string, enclosing ...*tree.Select) (*tree.Select, []*tree.Select, map[*tree.SelectClause]*tree.SelectClause, bool) {
 	if s == nil {
 		return nil, nil, nil, false
 	}
@@ -6769,9 +6834,23 @@ func ordinaryPaginationWrap(s *tree.Select, captureOrigins bool, exportOwner *tr
 	// below - and truly correlated references, aliases, qualified names and
 	// ordinals keep their existing resolution. No hidden output columns are
 	// introduced: the subject's projection stays precisely what it authored.
-	adoptAuthoredPageClauses := func(subject *tree.Select, limit *tree.Limit, orderBy tree.OrderBy, capture bool) (*tree.Select, map[*tree.SelectClause]*tree.SelectClause, bool) {
+	// trimPages marks the projection-trim pages this wrap composes so a
+	// later stage's adoption never re-exposes the stage-local carried sort
+	// names through a trim clone's FROM.
+	trimPages := map[*tree.Select]struct{}{}
+	adoptAuthoredPageClauses := func(subject *tree.Select, limit *tree.Limit, orderBy tree.OrderBy, capture bool) (*tree.Select, map[*tree.SelectClause]*tree.SelectClause, bool, bool) {
 		if subject == nil {
-			return nil, nil, false
+			return nil, nil, false, false
+		}
+		if _, isTrim := trimPages[subject]; isTrim {
+			// A trim page carries only the authored output columns; a later
+			// stage adopting into it would resolve its ORDER against the
+			// trim's FROM - which still exposes every carried name through
+			// the composing page below - and re-home the stage-local
+			// plumbing into a foreign scope. Decline so the stage takes the
+			// ordinary fallback whose derived input exposes exactly the
+			// authored outputs.
+			return nil, nil, false, false
 		}
 		// A composed page re-homes an enclosing ORDER BY: bare sort names gain
 		// the subject's authored FROM/WITH scope (the reviewed flattened [2,1]
@@ -7145,11 +7224,11 @@ func ordinaryPaginationWrap(s *tree.Select, captureOrigins bool, exportOwner *tr
 		for {
 			if (chk.Limit != nil || len(chk.OrderBy) > 0) &&
 				!(ownLimitCompose && chk == subject) {
-				return nil, nil, false
+				return nil, nil, false, false
 			}
 			if chk.IntoVars != nil || chk.Ep != nil || chk.RankOption != nil ||
 				chk.TimeWindow != nil || chk.SelectLockInfo != nil {
-				return nil, nil, false
+				return nil, nil, false, false
 			}
 			paren, ok := chk.Select.(*tree.ParenSelect)
 			if !ok || paren.Select == nil {
@@ -7171,15 +7250,15 @@ func ordinaryPaginationWrap(s *tree.Select, captureOrigins bool, exportOwner *tr
 			// and let the subquery keep its authored lexical scope. Only
 			// capturing shapes decline here; a clause-free subject without
 			// such declarations still adopts its clauses exactly as before.
-			return nil, nil, false
+			return nil, nil, false, true
 		}
 		content, memo := cloneTreeSelectCorrespondence(subject, capture)
 		if content == nil {
-			return nil, nil, false
+			return nil, nil, false, false
 		}
 		if ownLimitCompose {
 			content.OrderBy = orderBy
-			return content, memo, true
+			return content, memo, true, false
 		}
 		terminal := content
 		for {
@@ -7191,9 +7270,442 @@ func ordinaryPaginationWrap(s *tree.Select, captureOrigins bool, exportOwner *tr
 		}
 		terminal.Limit = limit
 		terminal.OrderBy = orderBy
-		return content, memo, true
+		return content, memo, true, false
 	}
 	enclosingBoundary := len(enclosing)
+	// carryUnprojectedSortNames clones a PROVEN-SCALAR-CAPTURE declined
+	// stage's subject with the authored terminal projection extended by
+	// exactly the bare one-part sort names this stage's ORDER references
+	// that the subject's own lexical scope PROVABLY provides - the text of
+	// every WITH declaration body on the region, the pre-pass stage WITH
+	// and the subject chain itself, plus the terminal FROM's derived
+	// bodies - yet never projects. A name an enclosing query alone owns is
+	// never moved: it keeps its authored outer resolution exactly. Subquery
+	// bodies, qualified names, stars and any set operand keep their own
+	// scope untouched; distinct or grouped terminals keep their cardinality
+	// and decline the carry; an unnameable projection keeps the prior
+	// behavior. The clone preserves capture correspondence (the
+	// stored-view star-freeze identities) and the returned trim exprs
+	// restore the authored headings - original aliases and original
+	// column spellings.
+	carryUnprojectedSortNames := func(subject *tree.Select, orders tree.OrderBy, capture bool, region *tree.Select, regionWith *tree.With) (*tree.Select, map[*tree.SelectClause]*tree.SelectClause, []tree.SelectExpr, bool) {
+		needed := map[string]struct{}{}
+		var needOrder []string
+		for _, item := range orders {
+			if item == nil || item.Expr == nil {
+				continue
+			}
+			walkGroupingSetOrderByExpr(item.Expr, func(e tree.Expr) bool {
+				if _, isSub := e.(*tree.Subquery); isSub {
+					return false
+				}
+				un, okU := e.(*tree.UnresolvedName)
+				if !okU || un.Star || un.NumParts != 1 {
+					return true
+				}
+				if _, seen := needed[un.ColName()]; !seen {
+					needed[un.ColName()] = struct{}{}
+					needOrder = append(needOrder, un.ColName())
+				}
+				return true
+			})
+		}
+		if len(needed) == 0 {
+			return nil, nil, nil, false
+		}
+		// Proven local ownership resolves the terminal's ACTUAL bound FROM
+		// relations through the binder's own scoping - never against every
+		// visible WITH declaration. Every relation the terminal FROM names
+		// resolves against the scoped declarations (the subject's own WITH
+		// chain, innermost level first, then the pre-pass stage WITH, then
+		// the region's), nearest declaration wins so a shadowing local
+		// declaration keeps its identity; a resolved declaration contributes
+		// EXACTLY its declared output columns - the explicit column list
+		// when present, else the FIRST set-arm's projected names, so a
+		// differently named right arm never widens anything. A derived
+		// body contributes its own visible projection the same way, and a
+		// star inside it falls through to the relations the derived body
+		// names. Unreferenced declarations contribute nothing, so an
+		// outer-only name keeps its authored outer resolution exactly.
+		provided := map[string]struct{}{}
+		addOutputNames := func(scOut *tree.SelectClause) {
+			for i := range scOut.Exprs {
+				if scOut.Exprs[i].Expr == nil {
+					continue
+				}
+				var nm string
+				if scOut.Exprs[i].As != nil && scOut.Exprs[i].As.Compare() != "" {
+					nm = scOut.Exprs[i].As.Compare()
+				} else if u, okUn := scOut.Exprs[i].Expr.(*tree.UnresolvedName); okUn && !u.Star {
+					nm = u.ColName()
+				} else {
+					continue
+				}
+				provided[nm] = struct{}{}
+			}
+		}
+		firstArmClause := func(stmt tree.SelectStatement) *tree.SelectClause {
+			for {
+				switch sNow := stmt.(type) {
+				case *tree.ParenSelect:
+					if sNow.Select == nil {
+						return nil
+					}
+					stmt = sNow.Select
+				case *tree.Select:
+					if sNow.Select == nil {
+						return nil
+					}
+					stmt = sNow.Select
+				case *tree.SelectClause:
+					return sNow
+				case *tree.UnionClause:
+					stmt = sNow.Left
+				default:
+					return nil
+				}
+			}
+		}
+		declaredOutputs := func(cte *tree.CTE) {
+			if cte.Name != nil && len(cte.Name.Cols) > 0 {
+				for _, col := range cte.Name.Cols {
+					if col != "" {
+						provided[string(col)] = struct{}{}
+					}
+				}
+				return
+			}
+			if body, okBody := cte.Stmt.(*tree.Select); okBody {
+				if scBody := firstArmClause(body); scBody != nil {
+					addOutputNames(scBody)
+				}
+			}
+		}
+		var scopes []*tree.With
+		var chainScopes []*tree.With
+		chainWalk := subject
+		for {
+			if chainWalk.With != nil {
+				chainScopes = append(chainScopes, chainWalk.With)
+			}
+			ptScopes, okScopes := chainWalk.Select.(*tree.ParenSelect)
+			if !okScopes || ptScopes.Select == nil {
+				break
+			}
+			chainWalk = ptScopes.Select
+		}
+		for i := len(chainScopes) - 1; i >= 0; i-- {
+			scopes = append(scopes, chainScopes[i])
+		}
+		if regionWith != nil {
+			scopes = append(scopes, regionWith)
+		}
+		if region != nil && region.With != nil {
+			scopes = append(scopes, region.With)
+		}
+		resolveRelation := func(name string) bool {
+			for _, scWith := range scopes {
+				if scWith == nil {
+					continue
+				}
+				for _, cte := range scWith.CTEs {
+					if cte == nil || cte.Name == nil {
+						continue
+					}
+					if string(cte.Name.Alias) == name {
+						declaredOutputs(cte)
+						return true
+					}
+				}
+			}
+			return false
+		}
+		// enclosingDeclares reports whether an ENCLOSING page's WITH
+		// declares the name: the real binder then binds that reference to the
+		// declaration (whose columns this proof has not walked), so the
+		// physical catalog must not be consulted for it.
+		enclosingDeclares := func(name string) bool {
+			for eIdx := len(enclosing) - 1; eIdx >= 0; eIdx-- {
+				enc := enclosing[eIdx]
+				if enc == nil || enc.With == nil {
+					continue
+				}
+				for _, cte := range enc.With.CTEs {
+					if cte == nil || cte.Name == nil {
+						continue
+					}
+					if string(cte.Name.Alias) == name {
+						return true
+					}
+				}
+			}
+			return false
+		}
+		var resolveFromTables func(tables tree.TableExprs)
+		var resolveTableExpr func(te tree.TableExpr)
+		// resolveQualifiedStarSource resolves ONLY the FROM entry a qualified
+		// star unfolds from: the binder matches the star's qualifier against
+		// each entry's effective name (the alias once aliased, else the origin
+		// table name), never against the other join members.
+		var resolveQualifiedStarSource func(tables tree.TableExprs, qualifier string) bool
+		resolveQualifiedStarSource = func(tables tree.TableExprs, qualifier string) bool {
+			for _, te := range tables {
+				if te == nil {
+					continue
+				}
+				switch tbl := te.(type) {
+				case *tree.AliasedTableExpr:
+					if tbl.As.Alias != "" {
+						if string(tbl.As.Alias) == qualifier {
+							resolveTableExpr(tbl)
+							return true
+						}
+						continue
+					}
+					if tn, okT := tbl.Expr.(*tree.TableName); okT && string(tn.ObjectName) == qualifier {
+						resolveTableExpr(tbl)
+						return true
+					}
+				case *tree.TableName:
+					if string(tbl.ObjectName) == qualifier {
+						resolveTableExpr(tbl)
+						return true
+					}
+				case *tree.JoinTableExpr:
+					if resolveQualifiedStarSource(tree.TableExprs{tbl.Left}, qualifier) {
+						return true
+					}
+					if resolveQualifiedStarSource(tree.TableExprs{tbl.Right}, qualifier) {
+						return true
+					}
+				case *tree.ParenTableExpr:
+					if resolveQualifiedStarSource(tree.TableExprs{tbl.Expr}, qualifier) {
+						return true
+					}
+				}
+			}
+			return false
+		}
+		resolveDerived := func(sel *tree.Select) {
+			stmtD := tree.SelectStatement(sel)
+			for {
+				switch sNow := stmtD.(type) {
+				case *tree.ParenSelect:
+					if sNow.Select == nil {
+						return
+					}
+					stmtD = sNow.Select
+				case *tree.Select:
+					if sNow.Select == nil {
+						return
+					}
+					stmtD = sNow.Select
+				case *tree.UnionClause:
+					stmtD = sNow.Left
+				case *tree.SelectClause:
+					anyBareStar, qualStars := false, []string{}
+					for i := range sNow.Exprs {
+						switch ex := sNow.Exprs[i].Expr.(type) {
+						case tree.UnqualifiedStar:
+							anyBareStar = true
+						case *tree.UnresolvedName:
+							if ex.Star {
+								// A bare star (SELECT *) unfolds every FROM member, a
+								// QUALIFIED star (x.*) unfolds only its qualifier's
+								// source - never the other join members'.
+								starQ := ""
+								if ex.CStrParts[1] != nil {
+									starQ = ex.CStrParts[1].Compare()
+								}
+								if starQ != "" {
+									qualStars = append(qualStars, starQ)
+								} else {
+									anyBareStar = true
+								}
+							}
+						}
+					}
+					// A starred derived projection still declares its EXPLICIT
+					// sibling outputs (SELECT *, 2 AS b): the explicit names and
+					// the star's fall-through sources BOTH ride out of the derived
+					// relation, so the ownership proof contributes both.
+					addOutputNames(sNow)
+					if (anyBareStar || len(qualStars) > 0) && sNow.From != nil {
+						if anyBareStar {
+							resolveFromTables(sNow.From.Tables)
+						} else {
+							for _, q := range qualStars {
+								resolveQualifiedStarSource(sNow.From.Tables, q)
+							}
+						}
+					}
+					return
+				default:
+					return
+				}
+			}
+		}
+		resolveTableExpr = func(te tree.TableExpr) {
+			if te == nil {
+				return
+			}
+			switch tbl := te.(type) {
+			case *tree.TableName:
+				if tbl.SchemaName == "" && resolveRelation(string(tbl.ObjectName)) {
+					return
+				}
+				// A schema-qualified reference never binds to a scope
+				// declaration - buildTable routes only UNQUALIFIED names
+				// through findCTE - so it never inherits a same-named
+				// declaration's columns. Both it and an UNQUALIFIED name no
+				// visible declaration (region scopes or an enclosing page's)
+				// supplies bind the PHYSICAL: its cataloged columns are
+				// exactly the local outputs the terminal's real FROM bind
+				// exposes, so a bare sort name they contain is locally
+				// supplied.
+				if catalogOutputs != nil && (tbl.SchemaName != "" || !enclosingDeclares(string(tbl.ObjectName))) {
+					for _, col := range catalogOutputs(tbl) {
+						if col != "" {
+							provided[col] = struct{}{}
+						}
+					}
+				}
+			case *tree.AliasedTableExpr:
+				switch inner := tbl.Expr.(type) {
+				case *tree.TableName:
+					if inner.SchemaName == "" && resolveRelation(string(inner.ObjectName)) {
+						return
+					}
+					if catalogOutputs != nil && (inner.SchemaName != "" || !enclosingDeclares(string(inner.ObjectName))) {
+						for _, col := range catalogOutputs(inner) {
+							if col != "" {
+								provided[col] = struct{}{}
+							}
+						}
+					}
+				case *tree.ParenTableExpr:
+					if dsel, okD := inner.Expr.(*tree.Select); okD {
+						if len(tbl.As.Cols) > 0 {
+							// An explicit alias column list renames the
+							// derived's outputs wholesale: the list IS the
+							// declared output contract, exactly like a CTE
+							// column declaration.
+							for _, col := range tbl.As.Cols {
+								if col != "" {
+									provided[string(col)] = struct{}{}
+								}
+							}
+						} else {
+							resolveDerived(dsel)
+						}
+					} else {
+						resolveTableExpr(inner.Expr)
+					}
+				case *tree.JoinTableExpr:
+					resolveFromTables(tree.TableExprs{inner.Left, inner.Right})
+				}
+			case *tree.JoinTableExpr:
+				resolveFromTables(tree.TableExprs{tbl.Left, tbl.Right})
+			case *tree.ParenTableExpr:
+				resolveTableExpr(tbl.Expr)
+			}
+		}
+		resolveFromTables = func(tables tree.TableExprs) {
+			for _, te := range tables {
+				if te == nil {
+					continue
+				}
+				resolveTableExpr(te)
+			}
+		}
+		terminal := subject
+		for {
+			parenTerm, okTerm := terminal.Select.(*tree.ParenSelect)
+			if !okTerm || parenTerm.Select == nil {
+				break
+			}
+			terminal = parenTerm.Select
+		}
+		// Resolve the terminal's actual bound FROM relations now: every
+		// relation it names is matched through the scoped declarations and
+		// contributes exactly its declared output columns to provided.
+		if scTerm, okTerm2 := terminal.Select.(*tree.SelectClause); okTerm2 && scTerm.From != nil {
+			resolveFromTables(scTerm.From.Tables)
+		}
+		sc, okSc := terminal.Select.(*tree.SelectClause)
+		if !okSc || sc.Distinct || sc.GroupBy != nil || sc.From == nil {
+			return nil, nil, nil, false
+		}
+		trimExprs := make([]tree.SelectExpr, 0, len(sc.Exprs))
+		projected := map[string]struct{}{}
+		for i := range sc.Exprs {
+			if sc.Exprs[i].Expr == nil {
+				return nil, nil, nil, false
+			}
+			var nm string
+			switch expr := sc.Exprs[i].Expr.(type) {
+			case tree.UnqualifiedStar:
+				return nil, nil, nil, false
+			case *tree.UnresolvedName:
+				if expr.Star {
+					return nil, nil, nil, false
+				}
+				nm = expr.ColName()
+				if sc.Exprs[i].As != nil && sc.Exprs[i].As.Compare() != "" {
+					trimExprs = append(trimExprs, tree.SelectExpr{Expr: tree.NewUnresolvedColName(sc.Exprs[i].As.Compare()), As: sc.Exprs[i].As})
+				} else if expr.NumParts == 1 {
+					trimExprs = append(trimExprs, tree.SelectExpr{Expr: tree.NewUnresolvedName(expr.CStrParts[0])})
+				} else {
+					trimExprs = append(trimExprs, tree.SelectExpr{Expr: tree.NewUnresolvedColName(nm)})
+				}
+			default:
+				if sc.Exprs[i].As == nil {
+					return nil, nil, nil, false
+				}
+				nm = sc.Exprs[i].As.Compare()
+				trimExprs = append(trimExprs, tree.SelectExpr{Expr: tree.NewUnresolvedColName(nm), As: sc.Exprs[i].As})
+			}
+			if sc.Exprs[i].As != nil && sc.Exprs[i].As.Compare() != "" {
+				nm = sc.Exprs[i].As.Compare()
+			}
+			if nm == "" {
+				return nil, nil, nil, false
+			}
+			projected[nm] = struct{}{}
+		}
+		var missing []string
+		for _, nm := range needOrder {
+			if _, has := projected[nm]; has {
+				continue
+			}
+			if _, prov := provided[nm]; prov {
+				missing = append(missing, nm)
+			}
+		}
+		if len(missing) == 0 {
+			return nil, nil, nil, false
+		}
+		clone, memo := cloneTreeSelectCorrespondence(subject, capture)
+		if clone == nil {
+			return nil, nil, nil, false
+		}
+		termClone := clone
+		for {
+			parenClone, okClone := termClone.Select.(*tree.ParenSelect)
+			if !okClone || parenClone.Select == nil {
+				break
+			}
+			termClone = parenClone.Select
+		}
+		scClone, okClone := termClone.Select.(*tree.SelectClause)
+		if !okClone {
+			return nil, nil, nil, false
+		}
+		for _, nm := range missing {
+			scClone.Exprs = append(scClone.Exprs, tree.SelectExpr{Expr: tree.NewUnresolvedColName(nm)})
+		}
+		return clone, memo, trimExprs, true
+	}
 	for i := len(stages) - 1; i >= 0; i-- {
 		limit, orderBy := stages[i].limit, stages[i].orderBy
 		hostEnclosingWith := func() {
@@ -7234,8 +7746,10 @@ func ordinaryPaginationWrap(s *tree.Select, captureOrigins bool, exportOwner *tr
 			hostEnclosingWith()
 			continue
 		}
+		capDeclined := false
 		if len(orderBy) > 0 {
-			if adopted, memo, ok := adoptAuthoredPageClauses(inner, limit, orderBy, captureOrigins); ok {
+			adopted, memo, ok, capDecl := adoptAuthoredPageClauses(inner, limit, orderBy, captureOrigins)
+			if ok {
 				if len(memo) > 0 {
 					if clauseMemo == nil {
 						clauseMemo = make(map[*tree.SelectClause]*tree.SelectClause, len(memo))
@@ -7289,6 +7803,7 @@ func ordinaryPaginationWrap(s *tree.Select, captureOrigins bool, exportOwner *tr
 				inner = adopted
 				continue
 			}
+			capDeclined = capDecl
 		}
 		// The adoption declined for this stage - or the stage carries only a
 		// LIMIT - so the synthetic page below will compose over the authored
@@ -7297,7 +7812,83 @@ func ordinaryPaginationWrap(s *tree.Select, captureOrigins bool, exportOwner *tr
 		// placing the region's declaration outside its own scope for
 		// rebinds and captures.
 		hostEnclosingWith()
+		// Review 6100568489 follow-up: a declined ORDER can still reference
+		// names the authored subject's own scope owns but never projects -
+		// the unprojected local sort names this composition binds to the
+		// subject's FROM. The derived boundary below would otherwise
+		// re-home them onto an enclosing relation (silently choosing by
+		// the wrong owner) or fail outright. The carry now runs ONLY on
+		// the PROVEN scalar-capture decline (the same capture verdict the
+		// terminal guard computes), moves ONLY names the subject's own
+		// lexical scope textually provides, keeps the clone's capture
+		// correspondence visible to the stored-view consumers exactly
+		// like the adoption path's, and restores the authored headings
+		// with a stage-local trim so no later authored stage ever sees the
+		// carried columns.
+		carried := false
+		var stageTrimExprs []tree.SelectExpr
+		if capDeclined {
+			if clone, memo, trimForStage, ok := carryUnprojectedSortNames(inner, orderBy, captureOrigins, s, stageWith); ok {
+				inner = clone
+				if captureOrigins && len(memo) > 0 {
+					if clauseMemo == nil {
+						clauseMemo = make(map[*tree.SelectClause]*tree.SelectClause, len(memo))
+					}
+					for k, v := range memo {
+						clauseMemo[k] = v
+					}
+				}
+				stageTrimExprs = trimForStage
+				carried = true
+			}
+		}
 		alias := tree.AliasClause{Alias: tree.Identifier(fmt.Sprintf("ordinary_cte_page_%d", i))}
+		// Review 6100568489: the synthetic page must own its own ORDER
+		// expressions. The binder qualifies references in place - already
+		// resolved names pick up this page's derived alias - and the shared
+		// authored ORDER pointer would leak that dangling ordinary_cte_page
+		// qualification into the stored ViewData, which has no such FROM
+		// alias. Clone every order item so the synthetic bind stays inside
+		// the synthetic page and the persisted tree keeps the authored
+		// ORDER exactly as written. (The adoption sites compose within the
+		// authored FROM chain, so binder qualification there only ever
+		// references authored-visible aliases and persists validly.)
+		//
+		// The freezer recognizes ORIGINAL clause pointers, so the synthetic
+		// clone must not orphan them. The ESTABLISHED cloneTreeValueCapture
+		// machinery tracks EVERY select clause a cloned expression contains -
+		// WITH declaration bodies, set operands, FROM-derived tables,
+		// WHERE/condition subqueries, projections and nested ORDERs alike -
+		// into a clone-to-authored map, exactly the capability the wrap copy
+		// itself composes with. Registering those pairs through the wrap's
+		// correspondence memo keeps every nested subquery clause - including
+		// a star inside an ORDER-subquery's condition or projection - keyed
+		// where the persistence freezer looks, and the collection runs ONLY
+		// under the capture-enabled bind the wrap is already carrying.
+		wrappedOrderBy := make(tree.OrderBy, len(orderBy))
+		for i, order := range orderBy {
+			orderClone := *order
+			if captureOrigins {
+				orderOrigins := make(map[*tree.SelectClause]*tree.SelectClause)
+				visited := make(map[treeClonePointer]reflect.Value)
+				clonedValue := cloneTreeValueCapture(reflect.ValueOf(order.Expr), visited, &orderOrigins)
+				if captured, okE := clonedValue.Interface().(tree.Expr); okE {
+					orderClone.Expr = captured
+					for cloneClause, authoredClause := range orderOrigins {
+						if clauseMemo == nil {
+							clauseMemo = make(map[*tree.SelectClause]*tree.SelectClause)
+						}
+						clauseMemo[cloneClause] = authoredClause
+					}
+				} else {
+					orderClone.Expr = cloneTreeExprs(tree.Exprs{order.Expr})[0]
+				}
+			} else {
+				orderClone.Expr = cloneTreeExprs(tree.Exprs{order.Expr})[0]
+			}
+			wrappedOrderBy[i] = &orderClone
+		}
+
 		wrapped := &tree.Select{
 			Select: &tree.SelectClause{
 				Exprs: tree.SelectExprs{tree.SelectExpr{Expr: tree.UnqualifiedStar{}}},
@@ -7316,13 +7907,35 @@ func ordinaryPaginationWrap(s *tree.Select, captureOrigins bool, exportOwner *tr
 				},
 			},
 			Limit:   limit,
-			OrderBy: orderBy,
+			OrderBy: wrappedOrderBy,
 		}
 		if stageWith != nil && i == len(stages)-1 {
 			wrapped.With = stageWith
 		}
 		inner = wrapped
 		pages = append(pages, wrapped)
+		// The carried names are THIS stage's plumbing only: the trim
+		// restores the authored headings and hides the carried columns
+		// before any later authored stage composes, so no helper leaks
+		// across stage boundaries.
+		if carried {
+			trim := &tree.Select{
+				Select: &tree.SelectClause{
+					Exprs: stageTrimExprs,
+					From: &tree.From{
+						Tables: tree.TableExprs{
+							&tree.AliasedTableExpr{
+								Expr: &tree.ParenTableExpr{Expr: inner},
+								As:   tree.AliasClause{Alias: tree.Identifier("ordinary_cte_page_trim")},
+							},
+						},
+					},
+				},
+			}
+			inner = trim
+			pages = append(pages, trim)
+			trimPages[trim] = struct{}{}
+		}
 	}
 	// Without enclosing pages the body's own WITH declares the fragments
 	// the whole expression reads and lands on the outermost wrapped
@@ -7458,7 +8071,9 @@ func (builder *QueryBuilder) bindCte(
 		// equivalent derived-table nest.
 		if ctx.legacyCTEScope {
 			bodyForBinding = s
-		} else if wrapped, pages, clauseMemo, rewritten := ordinaryPaginationWrap(fullBody, ctx.captureViewStarExpansion, nil, nil); rewritten {
+		} else if wrapped, pages, clauseMemo, rewritten := ordinaryPaginationWrap(fullBody, ctx.captureViewStarExpansion, nil, nil, func(tn *tree.TableName) []string {
+			return builder.catalogRelationColumns(ctx, tn)
+		}); rewritten {
 			unregisterSyntheticPages := builder.registerSyntheticPages(pages)
 			defer unregisterSyntheticPages()
 			if len(clauseMemo) > 0 {
@@ -7780,7 +8395,9 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 			withStmt = paren.Select
 		}
 		if withStmt != nil {
-			if wrapped, pages, clauseMemo, rewritten := ordinaryPaginationWrap(withStmt, ctx.captureViewStarExpansion, owner, rootSelect, enclosing...); rewritten {
+			if wrapped, pages, clauseMemo, rewritten := ordinaryPaginationWrap(withStmt, ctx.captureViewStarExpansion, owner, rootSelect, func(tn *tree.TableName) []string {
+				return builder.catalogRelationColumns(ctx, tn)
+			}, enclosing...); rewritten {
 				unregisterSyntheticPages := builder.registerSyntheticPages(pages)
 				defer unregisterSyntheticPages()
 				if len(clauseMemo) > 0 {
@@ -8252,17 +8869,42 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 			headings = headings[len(headings)-len(selectList):]
 		}
 		captureClause := expandedSelectClause
+		capturedExprs := selectList
+		capturedHeadings := headings
 		if authoredClause, ok := builder.clauseCorrespondence[expandedSelectClause]; ok {
 			// A paginated view binds its authored star through the wrap copy:
 			// the freeze walk looks the expansion up on the authored clause,
 			// so the capture records the authored identity.
 			captureClause = authoredClause
+			// Review 6100568489: an authored clause whose own projection
+			// outputs no star and no SAMPLE wildcard must never persist a
+			// WIDER capture than its authored slots. A pagination-fallback
+			// clone carries unprojected sort names as trailing plumbing for
+			// its own derived boundary, and the stable walk treats a length
+			// mismatch as an expansion, replacing the authored projection
+			// with the widened list - changing the stored view's output
+			// arity (20301 at reopen). The live execution projection and
+			// its headings stay COMPLETE (bindProjection and bindOrderBy
+			// consume the full carried projection); only the capture
+			// derives a separate visible slice, taking exactly the FIRST
+			// authored slots - the carry appends at the tail, so first-slot
+			// slicing preserves every carried slot's provenance - while
+			// genuine star and SAMPLE wildcards keep their full expansion.
+			if !selectClauseOutputHasStar(authoredClause) &&
+				!selectClauseHasSampleExpr(authoredClause) &&
+				len(selectList) > len(authoredClause.Exprs) {
+				visible := len(authoredClause.Exprs)
+				capturedExprs = capturedExprs[:visible]
+				if len(capturedHeadings) > visible {
+					capturedHeadings = capturedHeadings[:visible]
+				}
+			}
 		}
 		ctx.expandedSelectLists[captureClause] = cloneViewSelectExprsForView(
 			ctx,
 			expandedSelectClause,
-			selectList,
-			headings,
+			capturedExprs,
+			capturedHeadings,
 			sampleStarColumns,
 		)
 	}

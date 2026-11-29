@@ -8623,11 +8623,11 @@ join_condition:
     }
 
 column_list:
-    ident
+    ident_or_end
     {
         $$ = tree.IdentifierList{tree.Identifier($1.Compare())}
     }
-|   column_list ',' ident
+|   column_list ',' ident_or_end
     {
         $$ = append($1, tree.Identifier($3.Compare()))
     }

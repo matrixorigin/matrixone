@@ -117,12 +117,12 @@ func TestOrdinaryPaginationWrapExemptsOnlyExplicitExportOwner(t *testing.T) {
 	}
 
 	sNil := getWrapped()
-	if _, _, _, ok := ordinaryPaginationWrap(sNil, false, nil, nil); ok {
+	if _, _, _, ok := ordinaryPaginationWrap(sNil, false, nil, nil, nil); ok {
 		t.Fatalf("a nil export owner must decline the composition when the Ep sits on the walk root")
 	}
 
 	sOwner := getWrapped()
-	wrapped, _, _, ok := ordinaryPaginationWrap(sOwner, false, sOwner, nil)
+	wrapped, _, _, ok := ordinaryPaginationWrap(sOwner, false, sOwner, nil, nil)
 	if !ok {
 		t.Fatalf("the explicitly threaded executable Ep statement must compose its pages")
 	}
@@ -297,7 +297,7 @@ func TestEnclosingAuthoredPagesComposeAtTheWithTerminal(t *testing.T) {
 		withStmt = paren.Select
 	}
 	innerAuthored := withStmt.Select.(*tree.ParenSelect).Select
-	wrapped, pages, _, rewritten := ordinaryPaginationWrap(withStmt, false, nil, nil, enclosing...)
+	wrapped, pages, _, rewritten := ordinaryPaginationWrap(withStmt, false, nil, nil, nil, enclosing...)
 	if !rewritten || wrapped == nil {
 		t.Fatalf("the enclosing authored pages must compose at the WITH terminal")
 	}
@@ -319,7 +319,7 @@ func TestEnclosingAuthoredPagesComposeAtTheWithTerminal(t *testing.T) {
 	// Without the recorded enclosing stages the composition loses the
 	// genuine outer page: this is the discriminating pre-fix behavior, so
 	// the assertion keeps the test honest about which input owns the stage.
-	_, pagesWithout, _, withoutRewritten := ordinaryPaginationWrap(withStmt, false, nil, nil)
+	_, pagesWithout, _, withoutRewritten := ordinaryPaginationWrap(withStmt, false, nil, nil, nil)
 	if withoutRewritten && len(pagesWithout) > 0 && pagesWithout[len(pagesWithout)-1].Limit == sel.Limit {
 		t.Fatalf("the peeled enclosing stage must not appear without the recorded enclosing input")
 	}
@@ -334,7 +334,7 @@ func TestWrapDeclinesANestedExportWithADifferentAction(t *testing.T) {
 	// The production anchor: the WITH sits on the root itself, so the
 	// caller binds s = the rooted statement and threads the same statement
 	// as the export owner.
-	if _, _, _, rewritten := ordinaryPaginationWrap(sel, false, sel, sel); !rewritten {
+	if _, _, _, rewritten := ordinaryPaginationWrap(sel, false, sel, sel, nil); !rewritten {
 		t.Fatalf("the one shared action must stay exempt as the root's own export")
 	}
 	paren, ok := sel.Select.(*tree.ParenSelect)
@@ -345,16 +345,16 @@ func TestWrapDeclinesANestedExportWithADifferentAction(t *testing.T) {
 	// A genuinely different second action on a level the walk visits must
 	// decline: pointer identity is the only authority here.
 	walked.Ep = &tree.ExportParam{}
-	if _, _, _, rewritten := ordinaryPaginationWrap(sel, false, sel, sel); rewritten {
+	if _, _, _, rewritten := ordinaryPaginationWrap(sel, false, sel, sel, nil); rewritten {
 		t.Fatalf("a distinct nested export action must not gain the root's exemption")
 	}
 	// The same pointer copied onto the walked level stays the one action.
 	walked.Ep = sel.Ep
-	if _, _, _, rewritten := ordinaryPaginationWrap(sel, false, sel, sel); !rewritten {
+	if _, _, _, rewritten := ordinaryPaginationWrap(sel, false, sel, sel, nil); !rewritten {
 		t.Fatalf("the same shared pointer must stay exempt on the walked level")
 	}
 	walked.Ep = nil
-	if _, _, _, rewritten := ordinaryPaginationWrap(sel, false, sel, sel); !rewritten {
+	if _, _, _, rewritten := ordinaryPaginationWrap(sel, false, sel, sel, nil); !rewritten {
 		t.Fatalf("the neutral no-export level must compose as before")
 	}
 }
@@ -376,7 +376,7 @@ func TestEnclosingStagesStayOutsideTheWithRegion(t *testing.T) {
 		enclosing = append(enclosing, withStmt)
 		withStmt = paren.Select
 	}
-	wrapped, pages, _, rewritten := ordinaryPaginationWrap(withStmt, false, nil, nil, enclosing...)
+	wrapped, pages, _, rewritten := ordinaryPaginationWrap(withStmt, false, nil, nil, nil, enclosing...)
 	if !rewritten || wrapped == nil {
 		t.Fatalf("the enclosing authored stages must compose at the WITH terminal")
 	}
@@ -420,7 +420,7 @@ func TestSameActionEnclosingChainComposesOneAction(t *testing.T) {
 		enclosing = append(enclosing, withStmt)
 		withStmt = paren.Select
 	}
-	wrapped, pages, _, rewritten := ordinaryPaginationWrap(withStmt, false, sel, nil, enclosing...)
+	wrapped, pages, _, rewritten := ordinaryPaginationWrap(withStmt, false, sel, nil, nil, enclosing...)
 	if !rewritten || wrapped == nil {
 		t.Fatalf("the one shared action's contiguous enclosing chain must compose")
 	}
@@ -443,7 +443,22 @@ func TestSameActionEnclosingChainComposesOneAction(t *testing.T) {
 		}
 	}
 	enclosing[0].Ep = &tree.ExportParam{}
-	if _, _, _, declined := ordinaryPaginationWrap(withStmt, false, sel, nil, enclosing...); declined {
+	if _, _, _, declined := ordinaryPaginationWrap(withStmt, false, sel, nil, nil, enclosing...); declined {
 		t.Fatalf("a different action on the enclosing chain must still decline")
+	}
+}
+
+// Review 6100568489: the physical-catalog resolver is an OPTIONAL input - a
+// nil callback (the plain UT route) must make theQualified terminal's
+// resolution contribute NOTHING and never panic, while the wrap still
+// composes its pages: the qualified branch guards the callback before any
+// catalog call.
+func TestGuardNilResolverQualifiedTerminalContributesNothing(t *testing.T) {
+	stmt := p132ParseOne(t,
+		"with x as (select 9 as q) (with k147x as (select 1 as v) select a from other_db.guard_t limit 2) order by (case when cc = 0 then a else -a end) + (select max(v) from k147x) limit 1")
+	s := stmt.(*tree.Select)
+	wrapped, _, _, ok := ordinaryPaginationWrap(s, false, nil, nil, nil)
+	if !ok || wrapped == nil {
+		t.Fatalf("a nil resolver on a qualified terminal must still compose: ok=%v wrapped=%v", ok, wrapped != nil)
 	}
 }
