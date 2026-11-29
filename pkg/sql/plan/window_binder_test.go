@@ -560,6 +560,69 @@ func TestWindowIntervalFrameRequiresTemporalRange(t *testing.T) {
 	}
 }
 
+// A Year order key with a numeric RANGE offset must bind in the signed integral
+// domain the CAST(... AS SIGNED) control uses (#33171): rule.GetConstantValue has
+// no T_year literal, so folding the offset in the YEAR domain drops it and the
+// executor reports a missing window frame bound parameter.
+func TestYearKeyNumericRangeFrameBindsSignedDomain(t *testing.T) {
+	for _, frame := range []string{
+		"range between 1 preceding and current row",
+		"range between current row and 1 following",
+	} {
+		t.Run(frame, func(t *testing.T) {
+			sql := "select sum(x) over (order by cast(2020 as year) " + frame + ") from (select 1 x) t"
+			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			stmts, err := parsers.Parse(optimizer.CurrentContext().GetContext(), dialect.MYSQL, sql, 1)
+			require.NoError(t, err)
+			queryPlan, err := BuildPlan(optimizer.CurrentContext(), stmts[0], true, nil)
+			require.NoError(t, err)
+			window := firstWindowSpec(t, queryPlan)
+			require.Equal(t, int32(types.T_int64), window.OrderBy[0].Expr.Typ.Id,
+				"YEAR numeric RANGE must install the signed effective order key")
+			bound := window.Frame.Start
+			if bound == nil || bound.Val == nil {
+				bound = window.Frame.End
+			}
+			require.NotNil(t, bound)
+			require.NotNil(t, bound.Val)
+			require.Equal(t, int32(types.T_int64), bound.Val.Typ.Id)
+			lit := bound.Val.GetLit()
+			require.NotNil(t, lit, "numeric offset must fold to a literal")
+			i64, ok := lit.Value.(*planpb.Literal_I64Val)
+			require.True(t, ok, "numeric offset must fold in the signed domain")
+			require.Equal(t, int64(1), i64.I64Val)
+		})
+	}
+}
+
+// MySQL 8 rejects an INTERVAL bound on a Year order key during semantic
+// checking, for EXPLAIN and SELECT alike, with ER 3589 (#33396). Either
+// bounded side with an INTERVAL shape must be rejected at binding time --
+// including a mixed numeric/interval frame -- instead of passing planning and
+// failing in the executor with an internal unsupported-type error.
+func TestYearKeyIntervalRangeFrameRejectedAtBinding(t *testing.T) {
+	const rejection = "SQL parser error: Window '<unnamed window>' with RANGE frame has ORDER BY expression of numeric type, INTERVAL bound value not allowed"
+	for _, frame := range []string{
+		"range between interval 1 year preceding and current row",
+		"range between current row and interval 1 year following",
+		"range between interval 1 year preceding and interval 2 year following",
+		"range between 1 preceding and interval 1 year following",
+	} {
+		t.Run(frame, func(t *testing.T) {
+			sql := "select sum(x) over (order by cast(2020 as year) " + frame + ") from (select 1 x) t"
+			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			stmts, err := parsers.Parse(optimizer.CurrentContext().GetContext(), dialect.MYSQL, sql, 1)
+			require.NoError(t, err)
+			_, err = BuildPlan(optimizer.CurrentContext(), stmts[0], true, nil)
+			require.EqualError(t, err, rejection)
+			var moErr *moerr.Error
+			require.ErrorAs(t, err, &moErr)
+			require.Equal(t, moerr.ER_PARSE_ERROR, moErr.MySQLCode())
+			require.Equal(t, "42000", moErr.SqlState())
+		})
+	}
+}
+
 func TestPreparedWindowNestedIntervalFrameMarkersAreUnsupported(t *testing.T) {
 	for _, frameType := range []string{"rows", "range"} {
 		t.Run(frameType, func(t *testing.T) {

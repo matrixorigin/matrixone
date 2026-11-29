@@ -1147,6 +1147,23 @@ func bindWindowSpec(
 			}
 			w.OrderBy[0].Expr = expr
 		}
+		if isNRange(ws.Frame) && !windowFrameHasIntervalBound(ws.Frame) &&
+			types.T(w.OrderBy[0].Expr.Typ.Id) == types.T_year {
+			// A YEAR key is temporal, yet its bounded numeric RANGE domain is
+			// integral (#33171), and rule.GetConstantValue has no T_year literal,
+			// so binding the offset in the YEAR domain drops it and the executor
+			// reports a missing window frame bound parameter. Install the
+			// effective numeric order key before the offset folds, so the key,
+			// the folded offset and the RANGE search share the signed 64-bit
+			// domain that rangeFrameBoundType widens narrow signed keys to --
+			// the same domain the CAST(order key AS SIGNED) control uses.
+			i64 := types.T_int64.ToType().PlanType()
+			expr, err := appendCastBeforeExpr(b.GetContext(), w.OrderBy[0].Expr, i64)
+			if err != nil {
+				return nil, err
+			}
+			w.OrderBy[0].Expr = expr
+		}
 		typ = rangeFrameBoundType(w.OrderBy[0].Expr.Typ)
 		t := types.Type{Oid: types.T(typ.Id)}
 		if consumerSpecific && !function.GetFunctionIsWinOrderFunByName(funcName) && isNRange(ws.Frame) && !t.IsNumericOrTemporal() {
@@ -1159,14 +1176,25 @@ func bindWindowSpec(
 		if isPreparedWindowIntervalBound(bound.Expr) && !isDirectPreparedWindowIntervalBound(bound.Expr) {
 			return nil, moerr.NewNotSupported(b.GetContext(), "prepared parameter markers in interval window frames")
 		}
-		if interval, ok := bound.Expr.(*tree.FuncExpr); ok && len(interval.Exprs) == 2 {
-			if _, isUnit := interval.Exprs[1].(*tree.TimeUnitExpr); isUnit {
-				if ws.Frame.Type != tree.Range {
-					return nil, moerr.NewParseError(b.GetContext(), "INTERVAL can only be used with RANGE frames")
-				}
-				if typ == nil || !(types.Type{Oid: types.T(typ.Id)}).IsTemporal() {
-					return nil, moerr.NewParseError(b.GetContext(), "RANGE INTERVAL frame requires a temporal ORDER BY expression")
-				}
+		if isWindowIntervalBoundExpr(bound.Expr) {
+			if ws.Frame.Type != tree.Range {
+				return nil, moerr.NewParseError(b.GetContext(), "INTERVAL can only be used with RANGE frames")
+			}
+			if typ == nil || !(types.Type{Oid: types.T(typ.Id)}).IsTemporal() {
+				return nil, moerr.NewParseError(b.GetContext(), "RANGE INTERVAL frame requires a temporal ORDER BY expression")
+			}
+			// MySQL 8 rejects an INTERVAL bound on a YEAR order key during
+			// semantic checking -- for EXPLAIN and SELECT alike -- with ER 3589,
+			// because YEAR orders numerically and has no interval arithmetic.
+			// T_year is the temporal id whose RANGE-search interval key domain
+			// is missing: the shared resolver implements DATE, TIME, DATETIME and
+			// TIMESTAMP only (decision D21). Reject the same frame here with that
+			// meaning instead of passing planning (#33396) and failing in the
+			// executor with an internal unsupported-type error.
+			if types.T(typ.Id) == types.T_year {
+				return nil, moerr.NewParseError(
+					b.GetContext(),
+					"Window '<unnamed window>' with RANGE frame has ORDER BY expression of numeric type, INTERVAL bound value not allowed")
 			}
 		}
 	}
@@ -1462,6 +1490,27 @@ func isPreparedWindowIntervalBound(expr tree.Expr) bool {
 		return false
 	}
 	return hasWindowFrameParam(interval)
+}
+
+// isWindowIntervalBoundExpr reports whether one frame bound is the
+// INTERVAL n unit function form the RANGE binder treats as an interval bound.
+func isWindowIntervalBoundExpr(expr tree.Expr) bool {
+	interval, ok := expr.(*tree.FuncExpr)
+	if !ok || len(interval.Exprs) != 2 {
+		return false
+	}
+	_, ok = interval.Exprs[1].(*tree.TimeUnitExpr)
+	return ok
+}
+
+// windowFrameHasIntervalBound reports whether either bound of the frame is
+// interval-shaped. A YEAR order key keeps its temporal domain for such frames
+// so the binder can distinguish the numeric-offset install from the interval
+// rejection, instead of silently folding the offset into the numeric domain.
+func windowFrameHasIntervalBound(f *tree.FrameClause) bool {
+	return f != nil &&
+		((f.Start != nil && isWindowIntervalBoundExpr(f.Start.Expr)) ||
+			(f.End != nil && isWindowIntervalBoundExpr(f.End.Expr)))
 }
 
 func hasWindowFrameParam(expr tree.Expr) bool {
