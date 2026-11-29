@@ -52,10 +52,12 @@ type S3FS struct {
 	rawStorage ObjectStorage
 	keyPrefix  string
 
-	memCache       *MemCache
-	diskCache      *DiskCache
-	indexFileCache *IndexFileCache
-	remoteCache    *RemoteCache
+	memCache *MemCache
+	// memCachePostSet is set when the memory cache runs PostSet callbacks in its updates.
+	memCachePostSet bool
+	diskCache       *DiskCache
+	indexFileCache  *IndexFileCache
+	remoteCache     *RemoteCache
 
 	perfCounterSets []*perfcounter.CounterSet
 
@@ -346,6 +348,7 @@ func (s *S3FS) initCaches(ctx context.Context, config CacheConfig) error {
 	}
 	s.remoteCache = caches.remote
 	s.memCache = caches.memory
+	s.memCachePostSet = s.memCache != nil && len(config.CacheCallbacks.PostSet) > 0
 	s.diskCache = caches.disk
 	s.indexFileCache = caches.index
 	if s.memCache != nil {
@@ -1164,7 +1167,14 @@ read_memory_cache:
 		cacheUpdates = append(cacheUpdates, func() {
 			t0 := time.Now()
 			LogEvent(ctx, str_update_memory_cache_begin)
-			version.publish(func() { _ = s.memCache.Update(ctx, vector, true) }, func() {
+			version.publish(func() {
+				if !s.memCachePostSet {
+					_ = s.memCache.Update(ctx, vector, true)
+					return
+				}
+				// The PostSet callbacks are caller code of the read.
+				leading.runCallerCode(func() { _ = s.memCache.Update(ctx, vector, true) })
+			}, func() {
 				_ = s.memCache.DeletePaths(ctx, []string{vector.FilePath})
 			})
 			LogEvent(ctx, str_update_memory_cache_end)

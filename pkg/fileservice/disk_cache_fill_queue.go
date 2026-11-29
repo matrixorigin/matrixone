@@ -407,7 +407,7 @@ func (d *DiskCache) startFillsLocked() {
 			d.dropLocked(p)
 			continue
 		}
-		if p.whole && f.rangeRunningLocked(p) {
+		if p.whole && f.rangeRunningLocked(p) != nil {
 			blocked = append(blocked, heap.Pop(&f.waitingFills).(*cacheFill))
 			continue
 		}
@@ -430,18 +430,18 @@ func (d *DiskCache) rangeRunning(filePath string, index bool) bool {
 	f := &d.prefetchObjects
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.rangeRunningLocked(&cacheFill{diskPath: d.objectKey(filePath), index: index})
+	return f.rangeRunningLocked(&cacheFill{diskPath: d.objectKey(filePath), index: index}) != nil
 }
 
-// rangeRunningLocked reports whether a fill of a range of the object of p, into the
-// cache of p, is running.
-func (f *prefetchObjects) rangeRunningLocked(p *cacheFill) bool {
+// rangeRunningLocked returns a running fill of a range of the object of p, into the cache
+// of p, or nil.
+func (f *prefetchObjects) rangeRunningLocked(p *cacheFill) *cacheFill {
 	for _, o := range f.m[p.diskPath] {
 		if o != p && !o.whole && o.index == p.index && o.running && !o.done {
-			return true
+			return o
 		}
 	}
-	return false
+	return nil
 }
 
 // startFillLocked starts p, taken from the waiting fills, on its own goroutine. Its
@@ -509,6 +509,13 @@ func (d *DiskCache) promoteObjectLocked(p *cacheFill) {
 		return
 	}
 	close(p.promoted)
+	// A waiting whole fill that a running range fill of its object holds back starts once
+	// that range ends, which is promoted too.
+	if p.whole && p.pos >= 0 {
+		if r := d.prefetchObjects.rangeRunningLocked(p); r != nil {
+			d.promoteObjectLocked(r)
+		}
+	}
 	if p.pos >= 0 {
 		f := &d.prefetchObjects
 		metric.FSPrefetchMissedCounter.Inc()

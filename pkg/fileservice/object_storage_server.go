@@ -158,6 +158,8 @@ type roomWaiter struct {
 	order   requestOrder
 	seq     uint64
 	granted chan struct{}
+	// promoted, when set, closes when the background request becomes foreground.
+	promoted <-chan struct{}
 	// pos is the index in the waiters of its class, -1 once it does not wait.
 	pos int
 }
@@ -249,7 +251,7 @@ func (g *objectStorageServer) wait(ctx context.Context, c requestClass) (request
 		return c, nil
 	}
 	g.seq++
-	w := &roomWaiter{class: c, order: requestOrderOf(ctx), seq: g.seq, granted: make(chan struct{})}
+	w := &roomWaiter{class: c, order: requestOrderOf(ctx), seq: g.seq, granted: make(chan struct{}), promoted: promoted}
 	heap.Push(&g.waiting[c], w)
 	waitingGauge(c).Inc()
 	g.mu.Unlock()
@@ -283,6 +285,29 @@ func (g *objectStorageServer) promote(w *roomWaiter) {
 	g.grantLocked()
 }
 
+// movePromotedLocked moves the background waiters whose promotion closed to the
+// foreground waiters.
+func (g *objectStorageServer) movePromotedLocked() {
+	var moved []*roomWaiter
+	for _, w := range g.waiting[backgroundRequest] {
+		if w.promoted == nil {
+			continue
+		}
+		select {
+		case <-w.promoted:
+			moved = append(moved, w)
+		default:
+		}
+	}
+	for _, w := range moved {
+		heap.Remove(&g.waiting[backgroundRequest], w.pos)
+		waitingGauge(backgroundRequest).Dec()
+		w.class = foregroundRequest
+		heap.Push(&g.waiting[foregroundRequest], w)
+		waitingGauge(foregroundRequest).Inc()
+	}
+}
+
 // abandon ends the wait of w with err, freeing the room it was granted meanwhile.
 func (g *objectStorageServer) abandon(w *roomWaiter, err error) (requestClass, error) {
 	g.mu.Lock()
@@ -314,10 +339,12 @@ func (g *objectStorageServer) done(c requestClass) {
 
 // grantLocked admits the first waiter of each class in order while it can run, the
 // background ones only once no foreground request waits. A closed server admits none.
+// A background waiter whose promotion closed waits as a foreground one first.
 func (g *objectStorageServer) grantLocked() {
 	if g.closed {
 		return
 	}
+	g.movePromotedLocked()
 	for _, c := range []requestClass{foregroundRequest, backgroundRequest} {
 		for g.waiting[c].Len() > 0 && g.canRunLocked(c) {
 			w := heap.Pop(&g.waiting[c]).(*roomWaiter)

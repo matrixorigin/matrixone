@@ -2495,3 +2495,70 @@ func TestDeleteStopsPrefetchFileBeforeWaitingForRoom(t *testing.T) {
 		})
 	}
 }
+
+func TestForegroundReadPromotesWhatItWaitsFor(t *testing.T) {
+	rangePrefetch := []PrefetchRange{{Offset: 8, Size: 4}}
+	for _, tc := range []struct {
+		name         string
+		ranges       []PrefetchRange
+		queuedWhole  bool
+		prefetchFile bool
+	}{
+		{name: "range_only", ranges: rangePrefetch},
+		{name: "whole_fill_waiting_for_range", ranges: rangePrefetch, queuedWhole: true},
+		{name: "prefetch_object_whole"},
+		{name: "prefetch_file_whole", prefetchFile: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const size = 64
+				fs, _, data := newPrefetchRangeFS(t, 0, size)
+				fs.diskCache.memoryPrefetchMax = 0
+				ctx := context.Background()
+				require.NoError(t, writeUncachedObject(ctx, fs, "other", data))
+				limitRoom(t, fs.server, 2, 1)
+				otherKey := fs.pathToKey("other")
+				storage := newBlackBoxStorage(fs.server.raw, func(k string, _ int64) bool { return k == otherKey })
+				fs.server.raw = storage
+				release := sync.OnceFunc(func() { close(storage.gate) })
+				defer release()
+				otherDone := make(chan error, 1)
+				go func() {
+					vec := &IOVector{FilePath: "other", Policy: SkipAllCache, Entries: []IOEntry{{Size: 4}}}
+					defer vec.Release()
+					otherDone <- fs.Read(withBackgroundRequests(ctx), vec)
+				}()
+				synctest.Wait()
+				active, _, _ := storage.counts(otherKey)
+				require.Equal(t, 1, active, "the unrelated read holds the last background slot")
+
+				prefetchDone := make(chan error, 1)
+				if tc.prefetchFile {
+					go func() { prefetchDone <- fs.PrefetchFile(ctx, "object") }()
+				} else {
+					require.NoError(t, fs.PrefetchObject(ctx, ObjectPrefetch{FilePath: "object", Size: size, Ranges: tc.ranges}))
+				}
+				synctest.Wait()
+				require.True(t, waitingFor(fs.server, backgroundRequest, 1)(), "the fill is waiting for background room")
+				if tc.queuedWhole {
+					require.NoError(t, fs.PrefetchObject(ctx, ObjectPrefetch{FilePath: "object", Size: size}))
+				}
+				child, cancel := context.WithTimeout(ctx, time.Second)
+				defer cancel()
+				vec := &IOVector{FilePath: "object", Policy: ColumnPrefetch | SkipFullFilePreloads | SkipMemoryCache,
+					Entries: []IOEntry{{Offset: 8, Size: 8, Data: make([]byte, 8)}}}
+				defer vec.Release()
+				err := fs.Read(child, vec)
+				_, _, reads := storage.counts(fs.pathToKey("object"))
+				if assert.NoError(t, err, "the foreground read should progress using the free slot, storage reads=%d", reads) {
+					require.Equal(t, data[8:16], vec.Entries[0].Data)
+				}
+				release()
+				require.NoError(t, <-otherDone)
+				if tc.prefetchFile {
+					require.NoError(t, <-prefetchDone)
+				}
+			})
+		})
+	}
+}

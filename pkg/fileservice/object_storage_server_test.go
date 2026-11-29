@@ -30,6 +30,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aliyun/aliyun-oss-go-sdk/oss"
@@ -2130,4 +2131,70 @@ func listAWSStorage(transport roundTripperFunc) *AwsSDKv2 {
 		Region: "us-east-1", BaseEndpoint: aws.String("https://storage.example"),
 		UsePathStyle: true, Credentials: aws.AnonymousCredentials{}, HTTPClient: hc,
 	})}
+}
+
+func TestPromotedRequestTakesNextRoom(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		resumeWaiter bool
+	}{
+		{name: "waiter_observes_promotion_before_room_opens", resumeWaiter: true},
+		{name: "promotion_signaled_before_room_opens"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				fs, _ := newRoomFS(t, 1, nil, 1)
+				g := fs.server
+				ctx := context.Background()
+				free := occupy(t, g, foregroundRequest, 1)
+				defer free()
+				paused := &roomWaitContext{Context: ctx, waiting: make(chan struct{}), proceed: make(chan struct{})}
+				resume := sync.OnceFunc(func() { close(paused.proceed) })
+				defer resume()
+				promoted := make(chan struct{})
+				type grant struct {
+					class requestClass
+					err   error
+				}
+				wait := func(ctx context.Context, done chan<- grant) {
+					c, err := g.wait(ctx, backgroundRequest)
+					done <- grant{class: c, err: err}
+				}
+				const share = 10
+				earlier := make(chan grant, 1)
+				go wait(withRequestOrder(withBackgroundRequests(ctx), requestOrder{share: share, due: 1}), earlier)
+				synctest.Wait()
+				require.True(t, waitingFor(g, backgroundRequest, 1)())
+				// The second waiter pauses once it is queued, so the order of its promotion
+				// and the next grant is set by the test.
+				later := make(chan grant, 1)
+				go wait(withRequestOrder(withPromotion(paused, promoted), requestOrder{share: share, due: 2}), later)
+				synctest.Wait()
+				select {
+				case <-paused.waiting:
+				default:
+					t.Fatal("the second request did not reach the room wait")
+				}
+				require.True(t, waitingFor(g, backgroundRequest, 2)())
+				close(promoted)
+				if tc.resumeWaiter {
+					resume()
+					synctest.Wait()
+					require.True(t, waitingFor(g, foregroundRequest, 1)())
+				}
+				free()
+				synctest.Wait()
+				require.Len(t, earlier, 0, "the earlier background request takes no room while a promoted one waits")
+				resume()
+				got := <-later
+				require.NoError(t, got.err)
+				require.Equal(t, foregroundRequest, got.class, "the promoted request is granted foreground room")
+				g.done(got.class)
+				synctest.Wait()
+				got = <-earlier
+				require.NoError(t, got.err)
+				g.done(got.class)
+			})
+		})
+	}
 }

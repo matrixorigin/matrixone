@@ -3090,3 +3090,56 @@ func TestLargeOutOfBoundsReadReturnsEOF(t *testing.T) {
 		})
 	}
 }
+
+func TestWholePrefetchWaitsForContainedRange(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		file bool
+	}{
+		{name: "prefetch_object_waits_for_range"},
+		{name: "prefetch_file_waits_for_range", file: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const size = 64
+				fs, _, _ := newPrefetchRangeFS(t, 0, size)
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				key := fs.pathToKey("object")
+				storage := newBlackBoxStorage(fs.server.raw, func(k string, _ int64) bool { return k == key })
+				fs.server.raw = storage
+				release := sync.OnceFunc(func() { close(storage.gate) })
+				defer release()
+				require.NoError(t, fs.PrefetchObject(ctx, ObjectPrefetch{
+					FilePath: "object", Size: size, Ranges: []PrefetchRange{{Offset: 8, Size: 4}},
+				}))
+				synctest.Wait()
+				active, _, reads := storage.counts(key)
+				require.Equal(t, 1, active, "the range fill is at the storage gate")
+				require.Equal(t, 1, reads)
+
+				whole := make(chan error, 1)
+				if tc.file {
+					go func() { whole <- fs.PrefetchFile(ctx, "object") }()
+				} else {
+					require.NoError(t, fs.PrefetchObject(ctx, ObjectPrefetch{FilePath: "object", Size: size}))
+				}
+				synctest.Wait()
+				storage.mu.Lock()
+				requests := append([][2]int64(nil), storage.ranges...)
+				storage.mu.Unlock()
+				for _, r := range requests[1:] {
+					assert.False(t, r[0] < 12 && (r[1] < 0 || r[1] > 8),
+						"issued an overlapping storage request while the original range was still active: %v", requests)
+				}
+				release()
+				if tc.file {
+					require.NoError(t, <-whole)
+				}
+				synctest.Wait()
+				_, _, reads = storage.counts(key)
+				require.Greater(t, reads, 1, "the whole prefetch also reaches storage after the range is released")
+			})
+		})
+	}
+}

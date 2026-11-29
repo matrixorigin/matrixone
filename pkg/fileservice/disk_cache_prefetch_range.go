@@ -1383,6 +1383,9 @@ func (d *DiskCache) newWholeObject(ctx context.Context, diskPath string, index b
 	p := &cacheFill{d: d, diskPath: diskPath, index: index, end: math.MaxInt64, whole: true, pos: -1, deletes: &deletes,
 		ready: make(chan struct{}), endedCh: make(chan struct{}), promoted: make(chan struct{})}
 	p.prefetched = ctx.Value(prefetchFileKey{}) != nil
+	if requestClassOf(ctx) == backgroundRequest && promotionOf(ctx) == nil {
+		ctx = withPromotion(ctx, p.promoted)
+	}
 	p.setContext(ctx)
 	return p
 }
@@ -1452,24 +1455,46 @@ func (p *cacheFill) endAt(size int64) {
 // admitWhole registers p, a whole-object download, unless a prefetch registered it. It
 // reports false when the download is skipped, as for a whole object another fill of its
 // cache downloads or publishes, or with why it stopped; a delete of the object or the
-// closing of the cache stops it as a cancel does.
+// closing of the cache stops it as a cancel does. While a fill of a range of the object
+// runs in its cache, p waits for it to end, promoting it when p is foreground.
 func (p *cacheFill) admitWhole() (bool, error) {
 	d := p.d
 	f := &d.prefetchObjects
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if err := p.ctx.Err(); err != nil {
-		return false, err
-	}
-	closing, ok := f.openLocked()
-	if !ok || d.deletes.since(p.diskPath, *p.deletes) {
-		return false, context.Canceled
-	}
-	if j := f.holdingLocked(p); j != nil {
-		if requestClassOf(p.ctx) != backgroundRequest {
-			d.promoteObjectLocked(j)
+	var closing context.Context
+	for {
+		if err := p.ctx.Err(); err != nil {
+			return false, err
 		}
-		return false, nil
+		var ok bool
+		closing, ok = f.openLocked()
+		if !ok || d.deletes.since(p.diskPath, *p.deletes) {
+			return false, context.Canceled
+		}
+		if j := f.holdingLocked(p); j != nil {
+			if requestClassOf(p.ctx) != backgroundRequest {
+				d.promoteObjectLocked(j)
+			}
+			return false, nil
+		}
+		r := f.rangeRunningLocked(p)
+		if p.running || r == nil {
+			break
+		}
+		if requestClassOf(p.ctx) != backgroundRequest {
+			d.promoteObjectLocked(r)
+		}
+		f.mu.Unlock()
+		select {
+		case <-r.endedCh:
+		case <-p.ctx.Done():
+		case <-closing.Done():
+		}
+		f.mu.Lock()
+		if closing.Err() != nil {
+			return false, context.Canceled
+		}
 	}
 	if !p.running {
 		p.closing, p.running, p.counted = closing, true, true

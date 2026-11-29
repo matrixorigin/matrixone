@@ -6626,3 +6626,60 @@ func TestWriterStreamReleasesBackingBeforeNextEntry(t *testing.T) {
 		})
 	}
 }
+
+// writeUncachedObject writes data as the object at path, skipping every cache.
+func writeUncachedObject(ctx context.Context, fs *S3FS, path string, data []byte) error {
+	return fs.Write(ctx, IOVector{
+		FilePath: path,
+		Policy:   SkipAllCache,
+		Entries:  []IOEntry{{Size: int64(len(data)), Data: data}},
+	})
+}
+
+func TestMemoryCacheCallbackReadsItsRange(t *testing.T) {
+	for _, nestedPath := range []string{"other", "object"} {
+		t.Run(nestedPath, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := context.Background()
+				const policy = SkipFullFilePreloads | SkipMemoryCacheReads
+				var fs *S3FS
+				var nestedErr error
+				var nestedData []byte
+				calls := 0
+				callback := func(fscache.CacheKey, fscache.Data) {
+					calls++
+					child, cancel := context.WithTimeout(ctx, time.Second)
+					defer cancel()
+					nested := &IOVector{FilePath: nestedPath, Policy: policy, Entries: []IOEntry{{Offset: 1, Size: 2}}}
+					defer nested.Release()
+					nestedErr = fs.Read(child, nested)
+					nestedData = bytes.Clone(nested.Entries[0].Data)
+				}
+				var err error
+				fs, err = NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: t.TempDir()}, CacheConfig{
+					DiskCapacity:   ptrTo[toml.ByteSize](0),
+					MemoryCapacity: ptrTo[toml.ByteSize](64 << 20),
+					CacheCallbacks: CacheCallbacks{PostSet: []CacheCallbackFunc{callback}},
+				}, nil, false, false)
+				require.NoError(t, err)
+				t.Cleanup(func() { fs.Close(ctx) })
+				require.NoError(t, writeUncachedObject(ctx, fs, "object", []byte("abcd")))
+				require.NoError(t, writeUncachedObject(ctx, fs, "other", []byte("wxyz")))
+				storage := newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
+				fs.server.raw = storage
+				outer := &IOVector{FilePath: "object", Policy: policy, Entries: []IOEntry{{Offset: 1, Size: 2, ToCacheData: CacheOriginalData}}}
+				defer outer.Release()
+				require.NoError(t, fs.Read(ctx, outer))
+				require.Equal(t, "bc", string(outer.Entries[0].CachedData.Bytes()))
+				require.Equal(t, 1, calls)
+				_, _, reads := storage.counts(fs.pathToKey(nestedPath))
+				assert.NoError(t, nestedErr, "the PostSet callback's nested read must finish while the callback is running, storage reads=%d", reads)
+				want := "bc"
+				if nestedPath == "other" {
+					want = "xy"
+				}
+				assert.Equal(t, want, string(nestedData))
+			})
+		})
+	}
+}
