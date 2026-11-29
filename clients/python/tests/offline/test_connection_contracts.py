@@ -632,3 +632,84 @@ async def test_async_session_rolls_back_when_engine_isolation_is_autocommit(monk
             assert (await connection.exec_driver_sql('SELECT COUNT(*) FROM t')).scalar() == 0
     finally:
         await client.disconnect()
+
+
+def test_session_keeps_original_bind_and_isolation(monkeypatch, tmp_path):
+    """session() must not switch isolation: MatrixOne rejects SERIALIZABLE (20105)
+    and a SQLAlchemy isolation checkout can leak autocommit=False into the pool."""
+    from sqlalchemy import text
+
+    client = _connect_sync_autocommit_client(monkeypatch, tmp_path)
+    try:
+        engine = client._engine
+        engine.update_execution_options(isolation_level='AUTOCOMMIT')
+        requested = []
+        dialect = engine.dialect
+        original = dialect.set_connection_execution_options
+
+        def spy(connection, opts):
+            requested.append(dict(opts))
+            return original(connection, opts)
+
+        dialect.set_connection_execution_options = spy
+        try:
+            with pytest.raises(RuntimeError):
+                with client.session() as session:
+                    bind = session.get_bind()
+                    assert bind is engine
+                    assert bind.get_execution_options().get('isolation_level') == 'AUTOCOMMIT'
+                    session.execute(text('INSERT INTO t VALUES (1)'))
+                    raise RuntimeError('abort')
+        finally:
+            dialect.set_connection_execution_options = original
+        assert _count(engine) == 0
+        assert engine.get_execution_options().get('isolation_level') == 'AUTOCOMMIT'
+        assert all(opts.get('isolation_level') in (None, 'AUTOCOMMIT') for opts in requested)
+    finally:
+        client.disconnect()
+
+
+def test_session_write_after_manual_commit_under_autocommit_isolation_commits(monkeypatch, tmp_path):
+    """Residual: engine-wide AUTOCOMMIT makes the hook skip later logical begins,
+    so a write after a manual session.commit() still autocommits. This matches
+    the pre-fix behaviour and is not made atomic by issuing only the first BEGIN.
+    """
+    from sqlalchemy import text
+
+    client = _connect_sync_autocommit_client(monkeypatch, tmp_path)
+    try:
+        client._engine.update_execution_options(isolation_level='AUTOCOMMIT')
+        with pytest.raises(RuntimeError):
+            with client.session() as session:
+                session.execute(text('INSERT INTO t VALUES (1)'))
+                session.commit()
+                session.execute(text('INSERT INTO t VALUES (2)'))
+                raise RuntimeError('abort')
+        with client._engine.connect() as connection:
+            rows = [row[0] for row in connection.exec_driver_sql('SELECT id FROM t ORDER BY id')]
+        assert rows == [1, 2]
+    finally:
+        client.disconnect()
+
+
+def test_server_txn_marker_is_per_checkout_not_connection_info():
+    from sqlalchemy import create_engine as real_create_engine
+
+    from matrixone._connection_options import (
+        _SERVER_TXN_STARTED_ATTR,
+        mark_server_txn_started,
+        server_txn_started,
+    )
+
+    engine = real_create_engine('sqlite://')
+    with engine.connect() as first:
+        mark_server_txn_started(first)
+        assert server_txn_started(first)
+        assert _SERVER_TXN_STARTED_ATTR not in first.info
+        first.info['probe'] = 'keep'
+    with engine.connect() as second:
+        assert not server_txn_started(second)
+        assert not hasattr(second, _SERVER_TXN_STARTED_ATTR)
+        # connection.info is the pooled record and can retain earlier keys;
+        # our marker must not have been stored there.
+        assert _SERVER_TXN_STARTED_ATTR not in second.info

@@ -8,7 +8,6 @@ import math
 import ssl
 
 import pymysql
-from collections.abc import MutableMapping
 from pymysql.constants import CLIENT
 
 
@@ -82,8 +81,10 @@ def connect_required_tls(dialect, record, args, params):
 # Execution option for checkouts that must run statements in server autocommit
 # (standalone DDL, MERGE/PICK): no server BEGIN is sent for them.
 STATEMENT_AUTOCOMMIT = 'matrixone_statement_autocommit'
-# connection.info flag: the begin hook actually issued BEGIN on this checkout.
-SERVER_TXN_STARTED = 'matrixone_server_txn_started'
+# Per-checkout marker: the begin hook (or session()) issued BEGIN on this
+# SQLAlchemy Connection. Stored on the Connection object itself so it does
+# not persist on the pooled DBAPI record the way Connection.info does.
+_SERVER_TXN_STARTED_ATTR = '_matrixone_server_txn_started'
 
 
 def _sync_engine(engine):
@@ -91,15 +92,24 @@ def _sync_engine(engine):
     return getattr(engine, 'engine', engine)
 
 
+def _connections_for_marker(connection):
+    yield connection
+    sync = getattr(connection, 'sync_connection', None)
+    if sync is not None and sync is not connection:
+        yield sync
+
+
 def mark_server_txn_started(connection):
-    info = getattr(connection, 'info', None)
-    if isinstance(info, MutableMapping):
-        info[SERVER_TXN_STARTED] = True
+    for conn in _connections_for_marker(connection):
+        try:
+            setattr(conn, _SERVER_TXN_STARTED_ATTR, True)
+        except AttributeError:
+            # AsyncConnection in some SQLAlchemy versions has no __dict__.
+            continue
 
 
 def server_txn_started(connection):
-    info = getattr(connection, 'info', None)
-    return isinstance(info, MutableMapping) and bool(info.get(SERVER_TXN_STARTED))
+    return any(bool(getattr(conn, _SERVER_TXN_STARTED_ATTR, False)) for conn in _connections_for_marker(connection))
 
 
 def install_server_transaction_begin(engine, autocommit):
@@ -148,14 +158,5 @@ def hook_skipped_server_begin(connection):
     return options.get('isolation_level') == 'AUTOCOMMIT' or options.get(STATEMENT_AUTOCOMMIT)
 
 
-def transactional_bind(engine):
-    """Return a bind that can start a real transaction for client.session()."""
-    options = engine.get_execution_options()
-    if options.get('isolation_level') == 'AUTOCOMMIT':
-        return engine.execution_options(isolation_level='SERIALIZABLE')
-    return engine
-
-
 def server_begin_installed(engine):
-
     return getattr(_sync_engine(engine), '_matrixone_server_begin', False)

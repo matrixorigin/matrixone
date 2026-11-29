@@ -1743,13 +1743,17 @@ class Client(BaseMatrixOneClient):
                 mark_server_txn_started,
                 server_begin_installed,
                 server_txn_started,
-                transactional_bind,
             )
 
-            # isolation_level=AUTOCOMMIT makes the hook skip BEGIN and keeps
-            # SQLAlchemy from owning a transaction. session() still has an
-            # atomic contract, so bind a transactional copy of the engine.
-            session_wrapper = Session(bind=transactional_bind(self._engine), client=self)
+            # Keep the original bind. Changing isolation (e.g. to SERIALIZABLE)
+            # is rejected by MatrixOne and can leak autocommit=False into the
+            # shared pool via the MySQL dialect. When the hook opts out of
+            # this checkout (isolation_level=AUTOCOMMIT), session() issues
+            # BEGIN itself so the first transaction still rolls back.
+            # Residual (unchanged): after a manual session.commit() under
+            # engine-wide AUTOCOMMIT isolation, later writes in the same
+            # session still autocommit because the hook continues to skip.
+            session_wrapper = Session(bind=self._engine, client=self)
             session_wrapper.begin()
             # Logical SQLAlchemy begin alone does not start MatrixOne's DDL
             # transaction. Admit work only after BEGIN on this Session's owner.

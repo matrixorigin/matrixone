@@ -1628,10 +1628,12 @@ class AsyncClient(BaseMatrixOneClient):
                 mark_server_txn_started,
                 server_begin_installed,
                 server_txn_started,
-                transactional_bind,
             )
 
-            tx_wrapper = AsyncSession(bind=transactional_bind(self._engine), client=self)
+            # Keep the original bind; see Client.session() for why isolation
+            # must not be changed, and for the residual write-after-commit
+            # case under AUTOCOMMIT isolation. Issue BEGIN when the hook opted out.
+            tx_wrapper = AsyncSession(bind=self._engine, client=self)
             await tx_wrapper.begin()
             pool_wait()
             connection = await tx_wrapper.connection()
