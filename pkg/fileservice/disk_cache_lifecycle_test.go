@@ -1500,3 +1500,76 @@ func TestWriteClearsRangeFoundAtStartup(t *testing.T) {
 		})
 	}
 }
+
+// A range publication of the old version that passed its delete check before a delete
+// and a write of its object ran is never indexed after them.
+func TestRangePublicationRacingDeleteAndWriteIsNotServed(t *testing.T) {
+	ctx := context.Background()
+	fs, _, old := newPrefetchRangeFS(t, 0, 64<<10)
+	d := fs.diskCache
+	atPublish := make(chan struct{})
+	publish := make(chan struct{})
+	var once sync.Once
+	d.hooks.beforeFilePublication = func() {
+		once.Do(func() {
+			close(atPublish)
+			<-publish
+		})
+	}
+	filled := make(chan error, 1)
+	go func() {
+		vec := &IOVector{FilePath: "object", Policy: SkipFullFilePreloads | SkipMemoryCache,
+			Entries: []IOEntry{{Offset: 100, Size: 10}}}
+		defer vec.Release()
+		filled <- fs.Read(ctx, vec)
+	}()
+	<-atPublish
+
+	// The delete and the write of the next version run while the publication of the old
+	// bytes waits between its delete check and its indexing.
+	require.NoError(t, fs.Delete(ctx, "object"))
+	replacement := bytes.Repeat([]byte{0xee}, len(old))
+	written := make(chan error, 1)
+	go func() {
+		written <- fs.Write(ctx, IOVector{FilePath: "object", Entries: []IOEntry{{Size: int64(len(replacement)), Data: replacement}},
+			Policy: SkipDiskCache | SkipMemoryCache})
+	}()
+	writeDone := false
+	select {
+	case err := <-written:
+		require.NoError(t, err)
+		writeDone = true
+	case <-time.After(time.Second):
+		// The write waits for the old range's removal, behind the publication.
+	}
+
+	served := make(chan []byte, 1)
+	d.hooks.afterFilePublication = func() {
+		// It runs on the publisher, so it writes no cache file to wait for.
+		vec := &IOVector{FilePath: "object", Policy: SkipFullFilePreloads | SkipMemoryCache | SkipDiskCacheWrites,
+			Entries: []IOEntry{{Offset: 100, Size: 10}}}
+		defer vec.Release()
+		if err := fs.Read(ctx, vec); err == nil {
+			served <- slices.Clone(vec.Entries[0].Data)
+		} else {
+			served <- nil
+		}
+	}
+	close(publish)
+	err := <-filled
+	require.True(t, err == nil || objectChangedOrGone(err), "the racing read: %v", err)
+	if !writeDone {
+		require.NoError(t, <-written)
+	}
+	// The publication of the old bytes has run, and the read in its hook with it.
+	flushPublishers(fs)
+	select {
+	case got := <-served:
+		if got != nil {
+			require.Equal(t, replacement[100:110], got, "a read after the write is never served the old bytes")
+		}
+	default:
+	}
+	d.hooks.afterFilePublication = nil
+	require.Equal(t, replacement[100:110], readRangeOfNoWait(t, fs, 100, 10))
+}

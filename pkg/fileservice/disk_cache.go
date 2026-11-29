@@ -1142,14 +1142,43 @@ func (d *DiskCache) copyFrom(
 }
 
 // publishFile publishes f, the file of diskPath into target, on the publisher pub, unless
-// mark is set and its object was deleted since. A delete of the object queued later
-// removes it.
+// mark is set and its object was deleted since: the check and the publication run under
+// the lock a delete is counted under, so a delete counted before the file is indexed
+// drops it, and one counted after it finds the range to make stale.
 func (d *DiskCache) publishFile(ctx context.Context, pub *publisher, diskPath string, f *os.File, target fillTarget, mark readMark) (bool, error) {
 	if mark.set && d.deletes.since(mark.object, mark.deletes) {
 		return false, nil
 	}
+	if mark.set {
+		target = markedTarget{fillTarget: target, d: d, mark: mark}
+	}
 	err := d.finalizeFileTo(ctx, diskPath, f, pub.claim, target)
+	if errors.Is(err, errPublicationDeleted) {
+		return false, nil
+	}
 	return err == nil, err
+}
+
+// errPublicationDeleted is the publication of a file whose object was deleted since its
+// bytes were read.
+var errPublicationDeleted = errors.New("the object of the publication was deleted")
+
+// markedTarget publishes into its fillTarget unless the object of mark was deleted since
+// mark; a delete is counted under the same lock.
+type markedTarget struct {
+	fillTarget
+	d    *DiskCache
+	mark readMark
+}
+
+func (t markedTarget) publish(ctx context.Context, tempPath string, size int64) error {
+	stripe := t.d.deletes.stripe(t.mark.object)
+	stripe.RLock()
+	defer stripe.RUnlock()
+	if t.d.deletes.since(t.mark.object, t.mark.deletes) {
+		return errPublicationDeleted
+	}
+	return t.fillTarget.publish(ctx, tempPath, size)
 }
 
 // sourceFailure returns err when it is a failed read of object storage by a fill whose

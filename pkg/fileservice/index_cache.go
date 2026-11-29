@@ -1113,6 +1113,14 @@ func (d *DiskCache) publishDir(ctx context.Context, diskPath, tmp string, mark u
 	if !d.pub.claim() {
 		return false, nil
 	}
+	// The delete check, the rename and the indexing run under the lock a delete of the
+	// entry is counted under, so a delete counted before the entry is indexed drops it,
+	// and one counted after it finds the entry to make stale.
+	if mark > 0 {
+		stripe := d.deletes.stripe(diskPath)
+		stripe.RLock()
+		defer stripe.RUnlock()
+	}
 	// The hold is checked under the lock that sets it, so no publication starts once it is
 	// set. A delete of the entry queued later removes it.
 	rename := func() (held bool, err error) {
