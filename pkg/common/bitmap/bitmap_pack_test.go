@@ -17,8 +17,8 @@ package bitmap
 import (
 	"math/rand"
 	"testing"
-	"unsafe"
 
+	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/stretchr/testify/require"
 )
 
@@ -30,7 +30,7 @@ func TestPackBools(t *testing.T) {
 		values := make([]bool, n)
 		// Bools backed by arbitrary bytes, as a vector read from storage could
 		// hold; any non-zero byte is true.
-		raw := unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(values))), n)
+		raw := util.UnsafeSliceToBytes(values)
 		for i := range raw {
 			switch rng.Intn(3) {
 			case 0:

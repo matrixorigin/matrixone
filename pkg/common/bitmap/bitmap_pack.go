@@ -16,11 +16,13 @@ package bitmap
 
 import (
 	"encoding/binary"
-	"unsafe"
+
+	"github.com/matrixorigin/matrixone/pkg/common/util"
 )
 
 // Trusted by the Gobra proof (contract in bitmap_pack.gobra): Gobra cannot
-// verify unsafe code, so this file is not part of the verified core.
+// verify the byte view of the bools, so this file is not part of the verified
+// core.
 
 // packMagic gathers bit 0 of each byte of a word into its top byte: byte j
 // of x times packMagic lands in bit 56+j of the product, and no two
@@ -40,7 +42,7 @@ func packBools(values []bool, base, end int) uint64 {
 	if n <= 0 {
 		return 0
 	}
-	bs := unsafe.Slice((*byte)(unsafe.Pointer(&values[base])), n)
+	bs := util.UnsafeToBytesWithLength(&values[base], n)
 	var word uint64
 	k := 0
 	for ; k+8 <= n; k += 8 {
