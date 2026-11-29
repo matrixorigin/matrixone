@@ -800,39 +800,21 @@ func (ctr *container) finalize(ap *DedupJoin, proc *process.Process) error {
 				if ctr.joinBat2 == nil {
 					ctr.joinBat2, ctr.cfs2 = colexec.NewJoinBatch(ctr.batches[0], proc.Mp())
 				}
-				err = ctr.withRestoredJoinBat1Vectors(ap.UpdateColIdxList, func() error {
-					for _, sel := range sels[1:] {
-						idx1, idx2 = sel/colexec.DefaultBatchSize, sel%colexec.DefaultBatchSize
-						if err := colexec.SetJoinBatchValues(ctr.joinBat2, ctr.batches[idx1], int64(idx2), 1, ctr.cfs2); err != nil {
+				for _, sel := range sels[1:] {
+					if err := ap.applyUpdate(proc, uint64(sel)); err != nil {
+						return err
+					}
+				}
+				for j, rp := range ap.Result {
+					if rp.Rel == 1 {
+						if err := ap.ctr.buf[batIdx].Vecs[j].UnionOne(ctr.joinBat1.Vecs[rp.Pos], 0, proc.Mp()); err != nil {
 							return err
 						}
-						vecs := make([]*vector.Vector, len(ctr.exprExecs))
-						for j, exprExec := range ctr.exprExecs {
-							vec, err := exprExec.Eval(proc, []*batch.Batch{ctr.joinBat1, ctr.joinBat2}, nil)
-							if err != nil {
-								return err
-							}
-							vecs[j] = vec
-						}
-						for j, pos := range ap.UpdateColIdxList {
-							ctr.joinBat1.Vecs[pos] = vecs[j]
+					} else {
+						if err := ap.ctr.buf[batIdx].Vecs[j].UnionNull(proc.Mp()); err != nil {
+							return err
 						}
 					}
-					for j, rp := range ap.Result {
-						if rp.Rel == 1 {
-							if err := ap.ctr.buf[batIdx].Vecs[j].UnionOne(ctr.joinBat1.Vecs[rp.Pos], 0, proc.Mp()); err != nil {
-								return err
-							}
-						} else {
-							if err := ap.ctr.buf[batIdx].Vecs[j].UnionNull(proc.Mp()); err != nil {
-								return err
-							}
-						}
-					}
-					return nil
-				})
-				if err != nil {
-					return err
 				}
 			}
 			ap.ctr.buf[batIdx].AddRowCount(1)
@@ -846,26 +828,54 @@ func (ctr *container) finalize(ap *DedupJoin, proc *process.Process) error {
 	return nil
 }
 
-// withRestoredJoinBat1Vectors temporarily permits UPDATE expressions to
-// replace joinBat1 vector pointers. Expression executors retain ownership of
-// their result vectors, so every return path must restore the join batch's
-// original vectors before Reset or Free cleans either owner.
-func (ctr *container) withRestoredJoinBat1Vectors(updateCols []int32, fn func() error) (err error) {
-	if len(updateCols) == 0 {
-		return fn()
+// applyUpdate folds one incoming row into the owned target row. Assignment
+// executors may borrow from either join input or reuse their previous result.
+func (ap *DedupJoin) applyUpdate(proc *process.Process, incoming uint64) error {
+	ctr := &ap.ctr
+	batchIdx, rowIdx := incoming/colexec.DefaultBatchSize, incoming%colexec.DefaultBatchSize
+	if err := colexec.SetJoinBatchValues(ctr.joinBat2, ctr.batches[batchIdx], int64(rowIdx), 1, ctr.cfs2); err != nil {
+		return err
 	}
-	if len(ctr.savedVecs) != len(updateCols) {
-		ctr.savedVecs = make([]*vector.Vector, len(updateCols))
+
+	inputs := []*batch.Batch{ctr.joinBat1, ctr.joinBat2}
+	assignments := len(ctr.exprExecs) - int(ap.GeneratedColCount)
+	if ctr.assignmentVecs == nil {
+		ctr.assignmentVecs = make([]*vector.Vector, assignments)
 	}
-	for i, pos := range updateCols {
-		ctr.savedVecs[i] = ctr.joinBat1.Vecs[pos]
-	}
-	defer func() {
-		for i, pos := range updateCols {
-			ctr.joinBat1.Vecs[pos] = ctr.savedVecs[i]
+	for i, exec := range ctr.exprExecs[:assignments] {
+		pos := ap.UpdateColIdxList[i]
+		if ctr.assignmentVecs[i] == nil {
+			vec, err := ap.newResultVector(*ctr.joinBat1.Vecs[pos].GetType())
+			if err != nil {
+				return err
+			}
+			ctr.assignmentVecs[i] = vec
 		}
-	}()
-	return fn()
+		vec, err := exec.Eval(proc, inputs, nil)
+		if err != nil {
+			return err
+		}
+		if err := ctr.cfs1[pos](ctr.assignmentVecs[i], vec, 0, 1); err != nil {
+			return err
+		}
+	}
+	for i, pos := range ap.UpdateColIdxList[:assignments] {
+		ctr.joinBat1.Vecs[pos], ctr.assignmentVecs[i] = ctr.assignmentVecs[i], ctr.joinBat1.Vecs[pos]
+	}
+
+	// Generated columns refer to the published assignments and earlier generated
+	// columns. Each owns a separate destination slot and cannot reference itself.
+	for i, exec := range ctr.exprExecs[assignments:] {
+		pos := ap.UpdateColIdxList[assignments+i]
+		vec, err := exec.Eval(proc, inputs, nil)
+		if err != nil {
+			return err
+		}
+		if err := ctr.cfs1[pos](ctr.joinBat1.Vecs[pos], vec, 0, 1); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (ctr *container) probe(bat *batch.Batch, ap *DedupJoin, proc *process.Process, analyzer process.Analyzer, result *vm.CallResult) error {
@@ -974,69 +984,34 @@ func (ctr *container) probe(bat *batch.Batch, ap *DedupJoin, proc *process.Proce
 				if err != nil {
 					return err
 				}
-				err = ctr.withRestoredJoinBat1Vectors(ap.UpdateColIdxList, func() error {
-					if ctr.mp.HashOnUnique() {
-						sel := vals[k] - 1
-						idx1, idx2 := sel/colexec.DefaultBatchSize, sel%colexec.DefaultBatchSize
-						if err := colexec.SetJoinBatchValues(ctr.joinBat2, ctr.batches[idx1], int64(idx2), 1, ctr.cfs2); err != nil {
+				if ctr.mp.HashOnUnique() {
+					if err := ap.applyUpdate(proc, vals[k]-1); err != nil {
+						return err
+					}
+				} else {
+					for _, sel := range ctr.mp.GetSels(vals[k]) {
+						if err := ap.applyUpdate(proc, uint64(sel)); err != nil {
 							return err
 						}
-						vecs := make([]*vector.Vector, len(ctr.exprExecs))
-						for j, exprExec := range ctr.exprExecs {
-							vec, err := exprExec.Eval(proc, []*batch.Batch{ctr.joinBat1, ctr.joinBat2}, nil)
-							if err != nil {
-								return err
-							}
-							vecs[j] = vec
+					}
+				}
+				for j, rp := range ap.Result {
+					if rp.Rel == 1 {
+						// Row IDs and build-only conflict keys come from the incoming row.
+						var srcVec *vector.Vector
+						if int(rp.Pos) >= len(ctr.joinBat1.Vecs) || ctr.joinBat1.Vecs[rp.Pos].GetType().Oid == types.T_Rowid {
+							srcVec = ctr.joinBat2.Vecs[rp.Pos]
+						} else {
+							srcVec = ctr.joinBat1.Vecs[rp.Pos]
 						}
-						for j, pos := range ap.UpdateColIdxList {
-							ctr.joinBat1.Vecs[pos] = vecs[j]
+						if err := ctr.rbat.Vecs[j].UnionOne(srcVec, 0, proc.Mp()); err != nil {
+							return err
 						}
 					} else {
-						sels := ctr.mp.GetSels(vals[k])
-						for _, sel := range sels {
-							idx1, idx2 := sel/colexec.DefaultBatchSize, sel%colexec.DefaultBatchSize
-							if err := colexec.SetJoinBatchValues(ctr.joinBat2, ctr.batches[idx1], int64(idx2), 1, ctr.cfs2); err != nil {
-								return err
-							}
-							vecs := make([]*vector.Vector, len(ctr.exprExecs))
-							for j, exprExec := range ctr.exprExecs {
-								vec, err := exprExec.Eval(proc, []*batch.Batch{ctr.joinBat1, ctr.joinBat2}, nil)
-								if err != nil {
-									return err
-								}
-								vecs[j] = vec
-							}
-							for j, pos := range ap.UpdateColIdxList {
-								ctr.joinBat1.Vecs[pos] = vecs[j]
-							}
+						if err := ctr.rbat.Vecs[j].UnionOne(bat.Vecs[rp.Pos], int64(i+k), proc.Mp()); err != nil {
+							return err
 						}
 					}
-					for j, rp := range ap.Result {
-						if rp.Rel == 1 {
-							// UPDATE normally emits the post-update probe row. Row IDs and
-							// columns that exist only in the build row (for example the
-							// planner's conflict-target primary key) must come from the
-							// matched stored row instead.
-							var srcVec *vector.Vector
-							if int(rp.Pos) >= len(ctr.joinBat1.Vecs) || ctr.joinBat1.Vecs[rp.Pos].GetType().Oid == types.T_Rowid {
-								srcVec = ctr.joinBat2.Vecs[rp.Pos]
-							} else {
-								srcVec = ctr.joinBat1.Vecs[rp.Pos]
-							}
-							if err := ctr.rbat.Vecs[j].UnionOne(srcVec, 0, proc.Mp()); err != nil {
-								return err
-							}
-						} else {
-							if err := ctr.rbat.Vecs[j].UnionOne(bat.Vecs[rp.Pos], int64(i+k), proc.Mp()); err != nil {
-								return err
-							}
-						}
-					}
-					return nil
-				})
-				if err != nil {
-					return err
 				}
 				ctr.matched.Add(vals[k] - 1)
 				rowCntInc++

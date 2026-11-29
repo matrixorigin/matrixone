@@ -209,6 +209,57 @@ func (builder *QueryBuilder) makeInsertIndexPartExpr(
 	return builder.makeIndexPartExpr(selectTag, colPos, partName, selectNode.ProjectList[colPos].Typ, prefixLengths)
 }
 
+// bindUpsertImmutableKey encodes the generated identities ODKU cannot re-key.
+// A unique index uses its actual prefix and NULL-eliding composite encoding.
+func (builder *QueryBuilder) bindUpsertImmutableKey(
+	tableDef *plan.TableDef, scanTag int32, updateExprs map[string]*plan.Expr, position func(string) int32,
+) (*plan.Expr, error) {
+	ctx := builder.GetContext()
+	isUpdatedGenerated := func(part string) bool {
+		name := catalog.ResolveAlias(part)
+		pos, ok := tableDef.Name2ColIndex[name]
+		return ok && tableDef.Cols[pos].GeneratedCol != nil && updateExprs[name] != nil
+	}
+
+	keys := make([]*plan.Expr, 0, len(tableDef.Pkey.Names)+len(tableDef.Indexes))
+	if slices.ContainsFunc(tableDef.Pkey.Names, isUpdatedGenerated) {
+		for _, name := range tableDef.Pkey.Names {
+			pos := tableDef.Name2ColIndex[name]
+			keys = append(keys, GetColExpr(tableDef.Cols[pos].Typ, scanTag, position(name)))
+		}
+	}
+	for _, idx := range tableDef.Indexes {
+		if !idx.Unique || !slices.ContainsFunc(idx.Parts, isUpdatedGenerated) {
+			continue
+		}
+		prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idx.IndexAlgoParams)
+		if err != nil {
+			return nil, err
+		}
+		parts := make([]*plan.Expr, len(idx.Parts))
+		for i, part := range idx.Parts {
+			name := catalog.ResolveAlias(part)
+			pos := tableDef.Name2ColIndex[name]
+			parts[i], err = builder.makeIndexPartExpr(scanTag, position(name), name, tableDef.Cols[pos].Typ, prefixLengths)
+			if err != nil {
+				return nil, err
+			}
+		}
+		key := parts[0]
+		if len(parts) > 1 {
+			key, err = BindFuncExprImplByPlanExpr(ctx, "serial", parts)
+			if err != nil {
+				return nil, err
+			}
+		}
+		keys = append(keys, key)
+	}
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	return BindFuncExprImplByPlanExpr(ctx, "serial_full", keys)
+}
+
 func getValidIndexes(tableDef *plan.TableDef) (indexes []*plan.IndexDef, hasIrregularIndex bool) {
 	if tableDef == nil || len(tableDef.Indexes) == 0 {
 		return
@@ -1700,36 +1751,19 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			updateExprs[colName] = updateExpr
 		}
 
-		// Recompute generated columns from the final updated row image, so
-		// ON DUPLICATE KEY UPDATE stays consistent with regular UPDATE behavior.
-		finalRowExprs := make([]*plan.Expr, len(tableDef.Cols))
+		// Generated expressions refer to the accumulated target row. DedupJoin
+		// publishes the assignment slots before evaluating these expressions.
+		targetRow := make([]*plan.Expr, len(tableDef.Cols))
 		for i, col := range tableDef.Cols {
-			if expr, ok := updateExprs[col.Name]; ok {
-				finalRowExprs[i] = expr
-				continue
-			}
-			finalRowExprs[i] = &plan.Expr{
-				Typ: col.Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: scanTag,
-						ColPos: int32(i),
-						Name:   col.Name,
-					},
-				},
-			}
+			targetRow[i] = GetColExpr(col.Typ, scanTag, int32(i))
 		}
-		for i, col := range tableDef.Cols {
+		for _, col := range tableDef.Cols {
 			if col.GeneratedCol == nil {
 				continue
 			}
-			genExpr := builder.applyGeneratedColumnAssignmentCast(
-				DeepCopyExpr(col.GeneratedCol.Expr),
-				builder.isInsertIgnore,
-			)
-			genExpr = substituteColRefsInExpr(genExpr, finalRowExprs, 0)
-			finalRowExprs[i] = genExpr
-			updateExprs[col.Name] = genExpr
+			expr := builder.applyGeneratedColumnAssignmentCast(
+				DeepCopyExpr(col.GeneratedCol.Expr), builder.isInsertIgnore)
+			updateExprs[col.Name] = substituteColRefsInExpr(expr, targetRow, 0)
 		}
 	}
 
@@ -1831,17 +1865,15 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 	for i, idxDef := range tableDef.Indexes {
 		for _, part := range idxDef.Parts {
 			resolved := catalog.ResolveAlias(part)
-			if _, ok := updateExprs[resolved]; ok {
-				// Skip generated columns in unique key check (auto-recomputed, not user-set)
-				if idx, exists := tableDef.Name2ColIndex[resolved]; exists && tableDef.Cols[idx].GeneratedCol != nil {
-					continue
-				}
-				if idxDef.Unique {
-					return 0, moerr.NewUnsupportedDML(builder.GetContext(), "update unique key on duplicate")
-				} else {
-					idxNeedUpdate[i] = true
-					break
-				}
+			if updateExprs[resolved] == nil {
+				continue
+			}
+			if !idxDef.Unique {
+				idxNeedUpdate[i] = true
+				break
+			}
+			if idx, exists := tableDef.Name2ColIndex[resolved]; !exists || tableDef.Cols[idx].GeneratedCol == nil {
+				return 0, moerr.NewUnsupportedDML(builder.GetContext(), "update unique key on duplicate")
 			}
 		}
 	}
@@ -1875,6 +1907,42 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		// its original position under the new tag, so retarget those references.
 		for _, updateExpr := range updateExprs {
 			replaceColRefTag(updateExpr, oldSelectTag, selectTag)
+		}
+	}
+
+	var oldKey, finalKey, incomingKey *plan.Expr
+	if onDupAction == plan.Node_UPDATE {
+		oldKey, err = builder.bindUpsertImmutableKey(tableDef, scanTag, updateExprs,
+			func(name string) int32 { return tableDef.Name2ColIndex[name] })
+		if err != nil {
+			return 0, err
+		}
+	}
+	if oldKey != nil {
+		key, err := builder.bindUpsertImmutableKey(tableDef, selectTag, updateExprs,
+			func(name string) int32 { return colName2Idx[tableDef.Name+"."+name] })
+		if err != nil {
+			return 0, err
+		}
+		projection := make([]*plan.Expr, len(selectNode.ProjectList), len(selectNode.ProjectList)+1)
+		for i, expr := range selectNode.ProjectList {
+			projection[i] = GetColExpr(expr.Typ, selectTag, int32(i))
+		}
+		// Keep the first incoming key when the dedup join folds a group of
+		// new rows. A stored match uses the old scan key instead.
+		snapshotPos := int32(len(projection))
+		oldSelectTag := selectTag
+		selectTag = builder.genNewBindTag()
+		lastNodeID = builder.appendNode(&plan.Node{
+			NodeType: plan.Node_PROJECT, Children: []int32{lastNodeID},
+			ProjectList: append(projection, key), BindingTags: []int32{selectTag},
+		}, bindCtx)
+		selectNode = builder.qry.Nodes[lastNodeID]
+		incomingKey = GetColExpr(key.Typ, selectTag, snapshotPos)
+		finalKey = DeepCopyExpr(key)
+		replaceColRefTag(finalKey, oldSelectTag, selectTag)
+		for _, expr := range updateExprs {
+			replaceColRefTag(expr, oldSelectTag, selectTag)
 		}
 	}
 
@@ -2230,18 +2298,26 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 					oldColList[i].ColPos = int32(i)
 				}
 
-				updateColIdxList := make([]int32, 0, len(astUpdateExprs))
-				updateColExprList := make([]*plan.Expr, 0, len(astUpdateExprs))
-				for colName, updateExpr := range updateExprs {
-					updateColIdxList = append(updateColIdxList, tableDef.Name2ColIndex[colName])
-					updateColExprList = append(updateColExprList, updateExpr)
-				}
-
-				dedupJoinNode.DedupJoinCtx = &plan.DedupJoinCtx{
+				dedupCtx := &plan.DedupJoinCtx{
 					OldColList:        oldColList,
-					UpdateColIdxList:  updateColIdxList,
-					UpdateColExprList: updateColExprList,
+					UpdateColIdxList:  make([]int32, 0, len(updateExprs)),
+					UpdateColExprList: make([]*plan.Expr, 0, len(updateExprs)),
 				}
+				for i, col := range tableDef.Cols {
+					if expr := updateExprs[col.Name]; expr != nil && col.GeneratedCol == nil {
+						dedupCtx.UpdateColIdxList = append(dedupCtx.UpdateColIdxList, int32(i))
+						dedupCtx.UpdateColExprList = append(dedupCtx.UpdateColExprList, expr)
+					}
+				}
+				// DDL orders generated columns after any generated dependencies.
+				for i, col := range tableDef.Cols {
+					if expr := updateExprs[col.Name]; expr != nil && col.GeneratedCol != nil {
+						dedupCtx.UpdateColIdxList = append(dedupCtx.UpdateColIdxList, int32(i))
+						dedupCtx.UpdateColExprList = append(dedupCtx.UpdateColExprList, expr)
+						dedupCtx.GeneratedColCount++
+					}
+				}
+				dedupJoinNode.DedupJoinCtx = dedupCtx
 			}
 
 			lastNodeID = builder.appendNode(dedupJoinNode, bindCtx)
@@ -2492,7 +2568,40 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		}
 	}
 
-	newProjLen := len(selectNode.ProjectList) + len(appendedUniqueProjs)
+	if oldKey != nil {
+		ctx := builder.GetContext()
+		rowID := tableDef.Name2ColIndex[catalog.Row_ID]
+		fresh, err := BindFuncExprImplByPlanExpr(ctx, "isnull", []*plan.Expr{
+			GetColExpr(tableDef.Cols[rowID].Typ, scanTag, rowID),
+		})
+		if err != nil {
+			return 0, err
+		}
+		initial, err := BindFuncExprImplByPlanExpr(ctx, "if", []*plan.Expr{fresh, incomingKey, oldKey})
+		if err != nil {
+			return 0, err
+		}
+		unchanged, err := BindFuncExprImplByPlanExpr(ctx, "<=>", []*plan.Expr{initial, finalKey})
+		if err != nil {
+			return 0, err
+		}
+		assert, err := BindFuncExprImplByPlanExpr(ctx, "assert", []*plan.Expr{
+			unchanged,
+			makePlan2StringConstExprWithType("change generated primary or unique key on duplicate"),
+			makePlan2StringConstExprWithType("unsupported_dml"),
+		})
+		if err != nil {
+			return 0, err
+		}
+		lastNodeID = builder.appendDMLRowFilter(bindCtx, lastNodeID, []*plan.Expr{assert}, nil)
+	}
+
+	inputProjection := selectNode.ProjectList
+	if incomingKey != nil {
+		inputProjection = inputProjection[:incomingKey.GetCol().ColPos]
+	}
+
+	newProjLen := len(inputProjection) + len(appendedUniqueProjs)
 	for _, idxDef := range tableDef.Indexes {
 		if !idxDef.Unique {
 			newProjLen++
@@ -2507,13 +2616,13 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 
 	// IGNORE must publish its post-dedup image even without regular indexes:
 	// discarded primary/unique-key conflicts must never reach fulltext/IVF.
-	if newProjLen > len(selectNode.ProjectList) || onDupAction == plan.Node_IGNORE && len(irregularIndexes) > 0 {
+	if newProjLen > len(inputProjection) || onDupAction == plan.Node_IGNORE && len(irregularIndexes) > 0 {
 		newProjList := make([]*plan.Expr, 0, newProjLen)
 		finalProjTag := builder.genNewBindTag()
 		pkPos := colName2Idx[tableDef.Name+"."+tableDef.Pkey.PkeyColName]
 
 		// input batch columns
-		for i, expr := range selectNode.ProjectList {
+		for i, expr := range inputProjection {
 			newProjList = append(newProjList, &plan.Expr{
 				Typ: expr.Typ,
 				Expr: &plan.Expr_Col{

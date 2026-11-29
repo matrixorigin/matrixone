@@ -243,7 +243,7 @@ type container struct {
 	joinBat2 *batch.Batch
 	cfs2     []func(*vector.Vector, *vector.Vector, int64, int) error
 
-	savedVecs []*vector.Vector
+	assignmentVecs []*vector.Vector
 
 	evecs []evalVector
 	vecs  []*vector.Vector
@@ -305,6 +305,7 @@ type DedupJoin struct {
 	DedupDeleteKeepColIdxList []int32
 	UpdateColIdxList          []int32
 	UpdateColExprList         []*plan.Expr
+	GeneratedColCount         int32
 
 	// OldColCapturePlaceholderIdxList / OldColCaptureProbeIdxList are parallel
 	// arrays. For each i, when probe hits a build bucket the probe-side column
@@ -375,7 +376,7 @@ func (dedupJoin *DedupJoin) ClearAllocationAccount(
 		len(dedupJoin.ctr.evecs) != 0 || len(dedupJoin.ctr.exprExecs) != 0 ||
 		dedupJoin.ctr.matched != nil || dedupJoin.ctr.captured != nil ||
 		len(dedupJoin.ctr.capturedVecs) != 0 || dedupJoin.ctr.rbat != nil ||
-		len(dedupJoin.ctr.buf) != 0 {
+		len(dedupJoin.ctr.buf) != 0 || len(dedupJoin.ctr.assignmentVecs) != 0 {
 		return mpool.ErrAllocationAccountInvariant
 	}
 	dedupJoin.allocationAccount = nil
@@ -454,6 +455,7 @@ func (dedupJoin *DedupJoin) Reset(proc *process.Process, pipelineFailed bool, er
 
 	ctr.cleanResultBatches(proc)
 	ctr.cleanBucketState(proc)
+	ctr.cleanBatch(proc)
 	ctr.cleanExprExecutor()
 	if ctr.spillEngine != nil {
 		ctr.spillEngine.Cleanup(proc)
@@ -540,8 +542,12 @@ func (ctr *container) cleanBatch(proc *process.Process) {
 		ctr.joinBat2.Clean(proc.GetMPool())
 		ctr.joinBat2 = nil
 	}
-	clear(ctr.savedVecs)
-	ctr.savedVecs = nil
+	for _, vec := range ctr.assignmentVecs {
+		if vec != nil {
+			vec.Free(proc.Mp())
+		}
+	}
+	ctr.assignmentVecs = nil
 }
 
 // cleanBucketState releases per-bucket state before advancing to the next

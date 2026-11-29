@@ -14548,6 +14548,9 @@ var supportedOthersBuiltIns = []FuncNew{
 								if errType == "fk_row_is_referenced" {
 									return moerr.NewErrFKRowIsReferenced(proc.Ctx)
 								}
+								if errType == "unsupported_dml" {
+									return moerr.NewUnsupportedDML(proc.Ctx, "%s", errMsg)
+								}
 								if errType == "fk_ambiguous_parent_mapping" || errType == "fk_action_not_supported" {
 									return moerr.NewNotSupported(proc.Ctx, errMsg)
 								}

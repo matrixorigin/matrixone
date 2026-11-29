@@ -114,24 +114,19 @@ func buildTableUpdate(stmt *tree.Update, ctx CompilerContext, isPrepareStmt bool
 	}
 	lastNodeId = appendGeneratedColumnsForUpdate(builder, queryBindCtx, updatePlanCtxs, lastNodeId, stmt.Ignore)
 	if stmt.From != nil && len(stmt.From.Tables) > 0 && tblInfo.needAggFilter {
-		lastNode := builder.qry.Nodes[lastNodeId]
-		lastNodeId, _, _, err = builder.appendRowNumberDedupNode(
-			queryBindCtx,
-			lastNodeId,
-			lastNode,
-			lastNode.BindingTags[0],
-			fallbackUpdateFromDedupPartitionCols(updatePlanCtxs),
-		)
-		if err != nil {
-			return nil, err
-		}
-		// Duplicate source matches are now deduped by the row_number() window
-		// above, so the per-table plan must skip the any_value aggregation. Keep
-		// needAggFilter set, though: it also drives the join-target NULL-row
-		// filter (row_id IS NOT NULL) that must survive for joined-target
-		// UPDATE ... FROM.
-		for _, updatePlanCtx := range updatePlanCtxs {
-			updatePlanCtx.dedupByRowNumber = true
+		partitionCols := fallbackUpdateFromDedupPartitionCols(updatePlanCtxs)
+		// A single target needs one match per row ID. Multiple targets
+		// deduplicate independently after their projections split.
+		if len(partitionCols) == 1 {
+			lastNode := builder.qry.Nodes[lastNodeId]
+			lastNodeId, _, _, err = builder.appendRowNumberDedupNode(
+				queryBindCtx, lastNodeId, lastNode, lastNode.BindingTags[0], partitionCols)
+			if err != nil {
+				return nil, err
+			}
+			for _, updatePlanCtx := range updatePlanCtxs {
+				updatePlanCtx.dedupByRowNumber = true
+			}
 		}
 	}
 

@@ -2774,7 +2774,7 @@ func TestUpdateFallbackGeneratedColumnChainUsesFreshExpr(t *testing.T) {
 	}
 
 	query := logicPlan.GetQuery()
-	assertFallbackUpdateAggDedupWithAnyValue(t, query)
+	assertFallbackUpdateAggDedupWithFirstRow(t, query)
 
 	// Verify the generated-column chain without depending on the order of the
 	// appended update/recompute slots (that order is sensitive to map iteration
@@ -3268,23 +3268,23 @@ func assertFallbackUpdateProjectLength(t *testing.T, query *Query, projectLen in
 	t.Fatalf("missing fallback update project with length %d", projectLen)
 }
 
-func assertFallbackUpdateAggDedupWithAnyValue(t *testing.T, query *Query) {
+func assertFallbackUpdateAggDedupWithFirstRow(t *testing.T, query *Query) {
 	foundAgg := false
-	foundAnyValue := false
+	foundFirstRow := false
 	for _, node := range query.Nodes {
 		if node.NodeType != plan.Node_AGG {
 			continue
 		}
 		foundAgg = true
 		for _, expr := range node.AggList {
-			if exprContainsFuncName(expr, "any_value") {
-				foundAnyValue = true
+			if exprContainsFuncName(expr, "_first_row") {
+				foundFirstRow = true
 				break
 			}
 		}
 	}
-	if !foundAgg || !foundAnyValue {
-		t.Fatalf("fallback update should build agg dedup path with any_value, foundAgg=%v foundAnyValue=%v", foundAgg, foundAnyValue)
+	if !foundAgg || !foundFirstRow {
+		t.Fatalf("fallback update should build agg dedup path with _first_row, foundAgg=%v foundFirstRow=%v", foundAgg, foundFirstRow)
 	}
 }
 

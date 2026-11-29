@@ -171,6 +171,50 @@ set t.x = nextval('check_generated_seq'), p.v = p.v;
 select x, g, h, currval('check_generated_seq') as sequence_value from check_generated_update;
 x    g    h    sequence_value
 12    24    36    12
+insert into check_generated_update(id, x) values (1, 0) on duplicate key update x = nextval('check_generated_seq');
+select x, g, h, currval('check_generated_seq') as sequence_value from check_generated_update where id = 1;
+x    g    h    sequence_value
+13    26    39    13
+insert into check_generated_update(id, x) values (2, 1), (2, 2), (2, 3)
+on duplicate key update x = nextval('check_generated_seq') + g;
+select x, g, h, currval('check_generated_seq') as sequence_value from check_generated_update where id = 2;
+x    g    h    sequence_value
+47    94    141    15
+create table check_match_target(
+id int primary key, x int,
+h int generated always as (if(x is null, 1, null)) stored,
+check(if(x is null, h <=> 1, h is null))
+);
+create table check_match_source(id int primary key, x int);
+insert into check_match_target(id, x) values (1, 99);
+insert into check_match_source values (1, null), (2, 5);
+update check_match_target t join check_match_source s on s.id > 0 join update_peer p on p.id = t.id
+set t.x = s.x, p.v = p.v;
+select if((x <=> 5 and h is null) or (x is null and h <=> 1), 1, 0) as coherent from check_match_target;
+coherent
+1
+create table check_upsert_key(
+id int primary key, x int, v int,
+g int generated always as (x * 2) stored, unique key ug(g),
+check(g = x * 2)
+);
+insert into check_upsert_key(id, x, v) values (1, 0, 0);
+insert into check_upsert_key(id, x, v) values (1, 0, 0) on duplicate key update x = 10;
+unsupported DML: change generated primary or unique key on duplicate
+insert into check_upsert_key(id, x, v) values (1, 0, 0) on duplicate key update x = 0, v = 4;
+select x, g, v from check_upsert_key;
+x    g    v
+0    0    4
+create table check_upsert_noop(
+id int primary key, x int,
+m timestamp default current_timestamp on update current_timestamp,
+g timestamp generated always as (m) stored, unique key ugm(g)
+);
+insert into check_upsert_noop(id, x, m) values (1, 0, '2000-01-01 00:00:00');
+insert into check_upsert_noop(id, x, m) values (1, 0, '2000-01-01 00:00:00') on duplicate key update x = x;
+select count(*) as unchanged from check_upsert_noop where x = 0 and g = '2000-01-01 00:00:00';
+unchanged
+1
 create table fk_check_parent(id int primary key);
 create table fk_check_child(
 id int primary key, pid int, upper_bound int,

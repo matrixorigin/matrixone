@@ -4198,9 +4198,7 @@ func makePreUpdateDeletePlan(
 	}
 	lastNodeId = builder.appendNode(projectNode, bindCtx)
 
-	//when update multi table. we append agg node:
-	//eg: update t1, t2 set t1.a= t1.a+1 where t2.b >10
-	//eg: update t2, (select a from t2) as tt set t2.a= t2.a+1 where t2.b >10
+	// All assignment slots must come from the same match, including NULLs.
 	if delCtx.needAggFilter && !delCtx.dedupByRowNumber {
 		lastNode := builder.qry.Nodes[lastNodeId]
 		groupByExprs := make([]*Expr, len(delCtx.tableDef.Cols))
@@ -4251,7 +4249,7 @@ func makePreUpdateDeletePlan(
 					},
 				},
 			}
-			aggExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "any_value", []*Expr{baseExpr})
+			aggExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "_first_row", []*Expr{baseExpr})
 			if err != nil {
 				return -1, err
 			}
@@ -4282,7 +4280,7 @@ func makePreUpdateDeletePlan(
 	// we need filter null in left join/right join
 	// eg: UPDATE stu s LEFT JOIN class c ON s.class_id = c.id SET s.class_name = 'test22', c.stu_name = 'test22';
 	// we can not let null rows in batch go to insert Node.
-	// This NULL-row safeguard is independent of the any_value dedup above: it must
+	// This NULL-row safeguard is independent of per-target deduplication: it must
 	// still run for joined-target UPDATE ... FROM even when duplicate matches were
 	// already deduped by an upstream row_number() window (dedupByRowNumber).
 	if delCtx.needAggFilter {

@@ -623,6 +623,9 @@ message DedupJoinCtx {
   // dedup_build_keep_last is set only by REPLACE INTO. It allows duplicate
   // keys on the DEDUP JOIN build side and keeps the last source row.
   bool dedup_build_keep_last = 5;
+  // Number of trailing update expressions evaluated after assignments,
+  // in generated-column dependency order.
+  int32 generated_col_count = 6;
 }
 
 message UpdateCtx {

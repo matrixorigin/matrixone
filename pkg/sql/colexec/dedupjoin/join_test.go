@@ -111,28 +111,57 @@ func TestDedupFinalizeCleansConsumedBuffer(t *testing.T) {
 	proc.Free()
 }
 
-func TestWithRestoredJoinBat1VectorsRestoresOwnerOnError(t *testing.T) {
+type failingGeneratedUpdate struct {
+	colexec.ExpressionExecutor
+	err error
+}
+
+func (f failingGeneratedUpdate) Eval(*process.Process, []*batch.Batch, []bool) (*vector.Vector, error) {
+	return nil, f.err
+}
+
+func (failingGeneratedUpdate) Free() {}
+
+func TestDedupUpdateOwnsAssignmentsWhenGenerationFails(t *testing.T) {
 	proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
+	defer proc.Free()
 	baseline := proc.Mp().CurrNB()
-	original := testutil.MakeInt32Vector([]int32{1}, nil, proc.Mp())
-	executorOwned := testutil.MakeInt32Vector([]int32{2}, nil, proc.Mp())
-	joinBat := batch.NewWithSize(1)
-	joinBat.Vecs[0] = original
-	joinBat.SetRowCount(1)
-	ctr := container{joinBat1: joinBat}
-	wantErr := errors.New("injected update expression failure")
 
-	err := ctr.withRestoredJoinBat1Vectors([]int32{0}, func() error {
-		ctr.joinBat1.Vecs[0] = executorOwned
-		return wantErr
+	registry, err := mpool.NewAllocationAccountRegistry(1, 1<<20)
+	require.NoError(t, err)
+	account, err := registry.Open(1 << 20)
+	require.NoError(t, err)
+	arg := &DedupJoin{UpdateColIdxList: []int32{0, 1}, GeneratedColCount: 1}
+	require.NoError(t, arg.SetAllocationAccount(account))
+	defer arg.Free(proc, true, nil)
+
+	src := batch.NewWithSize(2)
+	defer src.Clean(proc.Mp())
+	src.Vecs[0] = testutil.MakeInt32Vector([]int32{7, 11}, nil, proc.Mp())
+	src.Vecs[1] = testutil.MakeInt32Vector([]int32{14, 22}, nil, proc.Mp())
+	src.SetRowCount(2)
+	ctr := &arg.ctr
+	ctr.batches = []*batch.Batch{src}
+	ctr.joinBat1, ctr.cfs1 = colexec.NewJoinBatch(src, proc.Mp())
+	ctr.joinBat2, ctr.cfs2 = colexec.NewJoinBatch(src, proc.Mp())
+	require.NoError(t, colexec.SetJoinBatchValues(ctr.joinBat1, src, 0, 1, ctr.cfs1))
+	assignment, err := colexec.NewExpressionExecutor(proc, &plan.Expr{
+		Typ:  plan.Type{Id: int32(types.T_int32)},
+		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1, ColPos: 0}},
 	})
+	require.NoError(t, err)
+	wantErr := errors.New("injected generated expression failure")
+	ctr.exprExecs = []colexec.ExpressionExecutor{assignment, failingGeneratedUpdate{err: wantErr}}
 
-	require.ErrorIs(t, err, wantErr)
-	require.Same(t, original, ctr.joinBat1.Vecs[0])
-	joinBat.Clean(proc.Mp())
-	executorOwned.Free(proc.Mp())
+	require.ErrorIs(t, arg.applyUpdate(proc, 1), wantErr)
+	require.NotSame(t, ctr.joinBat1.Vecs[0], ctr.joinBat2.Vecs[0])
+	require.Equal(t, int32(11), vector.GetFixedAtNoTypeCheck[int32](ctr.joinBat1.Vecs[0], 0))
+	require.Equal(t, int32(14), vector.GetFixedAtNoTypeCheck[int32](ctr.joinBat1.Vecs[1], 0))
+
+	arg.Reset(proc, true, wantErr)
+	require.NoError(t, arg.ClearAllocationAccount(account))
+	src.Clean(proc.Mp())
 	require.Equal(t, baseline, proc.Mp().CurrNB())
-	proc.Free()
 }
 
 func writeDedupSpillBatch(t *testing.T, proc *process.Process, name string, value int32) *os.File {

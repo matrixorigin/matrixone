@@ -223,6 +223,7 @@ func DeepCopyDedupJoinCtx(ctx *plan.DedupJoinCtx) *plan.DedupJoinCtx {
 		OldColList:         slices.Clone(ctx.OldColList),
 		UpdateColIdxList:   slices.Clone(ctx.UpdateColIdxList),
 		UpdateColExprList:  DeepCopyExprList(ctx.UpdateColExprList),
+		GeneratedColCount:  ctx.GeneratedColCount,
 		OldColCaptureList:  slices.Clone(ctx.OldColCaptureList),
 		DedupBuildKeepLast: ctx.DedupBuildKeepLast,
 	}
