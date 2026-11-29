@@ -270,7 +270,7 @@ func legacyShrink(v *Vector, sels []int64, mp *mpool.MPool) error {
 	case types.T_Blockid:
 		shrinkFixed[types.Blockid](v, sels)
 	default:
-		panic(fmt.Sprintf("unexpect type %s for function vector.Shrink", v.typ))
+		panic(fmt.Sprintf("unexpect type %s for function vector.ShrinkByRows", v.typ))
 	}
 
 	return nil
