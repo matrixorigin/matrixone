@@ -243,3 +243,39 @@ func TestIOMergerWaiterRemainsBoundToGeneration(t *testing.T) {
 		t.Fatalf("first-generation waiter followed a later generation: completed=%v, err=%v", completed, err)
 	}
 }
+
+func TestIOMergerHedgeOwnership(t *testing.T) {
+	m := NewIOMerger()
+	k := IOMergeKey{Path: "range"}
+	primary, _ := m.merge(k)
+	_, g := m.merge(k)
+	backup := m.tryHedge(k, g)
+	if backup == nil || m.tryHedge(k, g) != nil {
+		t.Fatal("expected exactly one backup")
+	}
+	backup(false)
+	select {
+	case <-g:
+		t.Fatal("failed backup retired an active primary")
+	default:
+	}
+	backup = m.tryHedge(k, g)
+	if backup == nil {
+		t.Fatal("failed backup did not release its slot")
+	}
+	backup(true)
+	select {
+	case <-g:
+	default:
+		t.Fatal("successful backup did not wake waiters")
+	}
+	next, _ := m.merge(k)
+	if next == nil {
+		t.Fatal("expected a new generation")
+	}
+	defer next()
+	primary()
+	if !m.IsMerging(k) || m.tryHedge(k, g) != nil {
+		t.Fatal("stale completion or hedge affected the next generation")
+	}
+}

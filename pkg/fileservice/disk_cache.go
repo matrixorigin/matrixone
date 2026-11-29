@@ -692,8 +692,9 @@ func (d *DiskCache) Update(
 			// ignore size unknown entry
 			continue
 		}
-		if entry.fromCache == d {
-			// no need to update
+		if entry.fromCache == d || (entry.fromCache != nil && smallLateExtent(&entry)) {
+			// A decoded cache hit can leave caller-supplied Data untouched.
+			// It is not a source of raw bytes for a shared small range.
 			continue
 		}
 

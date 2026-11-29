@@ -27,6 +27,7 @@ import (
 // IOMerger merges multiple I/O requests to single one
 type IOMerger struct {
 	flying sync.Map // IOMergeKey -> chan struct{}
+	hedges sync.Map // generation -> struct{}, only while a backup read is active
 }
 
 type IOMergeKey struct {
@@ -137,10 +138,34 @@ func (i *IOMerger) merge(key IOMergeKey) (func(), chan struct{}) {
 	metric.IOMergerCounterInitiate.Add(1)
 	t0 := time.Now()
 	return func() {
-		i.flying.Delete(key)
-		close(generation)
+		i.finishGeneration(key, generation)
 		metric.IOMergerDurationInitiate.Observe(time.Since(t0).Seconds())
 	}, nil
+}
+
+func (i *IOMerger) finishGeneration(key IOMergeKey, generation chan struct{}) {
+	if i.flying.CompareAndDelete(key, generation) {
+		close(generation)
+	}
+}
+
+// tryHedge admits one waiting caller, not a background retry. A successful
+// backup publishes before waking the original generation. A failed/cancelled
+// backup must not wake waiters ahead of an original that can still succeed.
+func (i *IOMerger) tryHedge(key IOMergeKey, generation chan struct{}) func(bool) {
+	if _, busy := i.hedges.LoadOrStore(generation, struct{}{}); busy {
+		return nil
+	}
+	if current, _ := i.flying.Load(key); current != generation {
+		i.hedges.Delete(generation)
+		return nil
+	}
+	return func(success bool) {
+		if success {
+			i.finishGeneration(key, generation)
+		}
+		i.hedges.Delete(generation)
+	}
 }
 
 // Merge preserves the original callback API for callers that only need one

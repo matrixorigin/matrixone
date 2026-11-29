@@ -27,6 +27,10 @@ import (
 )
 
 func (i *IOEntry) setCachedData(ctx context.Context, allocator CacheDataAllocator) error {
+	return i.setCachedDataFrom(ctx, allocator, i.Data)
+}
+
+func (i *IOEntry) setCachedDataFrom(ctx context.Context, allocator CacheDataAllocator, data []byte) error {
 	LogEvent(ctx, str_set_cache_data_begin)
 	t0 := time.Now()
 	defer func() {
@@ -36,11 +40,11 @@ func (i *IOEntry) setCachedData(ctx context.Context, allocator CacheDataAllocato
 	if i.ToCacheData == nil {
 		return nil
 	}
-	if len(i.Data) == 0 {
+	if len(data) == 0 {
 		return nil
 	}
 	LogEvent(ctx, str_to_cache_data_begin)
-	cacheData, err := i.ToCacheData(ctx, bytes.NewReader(i.Data), i.Data, i.allocatorForDecode(allocator))
+	cacheData, err := i.ToCacheData(ctx, bytes.NewReader(data), data, i.allocatorForDecode(allocator))
 	LogEvent(ctx, str_to_cache_data_end)
 	if err != nil {
 		return err

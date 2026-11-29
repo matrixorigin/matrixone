@@ -1419,11 +1419,14 @@ func TestS3FSSmallExtentRead(t *testing.T) {
 	require.NoError(t, fs.memCache.Update(ctx, &warm, false))
 	warm.Release()
 	v = IOVector{FilePath: "published", Entries: []IOEntry{e}}
+	v.Entries[0].Data = bytes.Repeat([]byte{0xab}, int(e.Size))
 	require.NoError(t, fs.Read(ctx, &v))
 	defer v.Release()
 	require.True(t, cache.missed)
 	require.Equal(t, want, v.Entries[0].CachedData.Bytes())
 	require.Len(t, storage.readRanges(), 1)
+	fs.diskCache.flushAsyncUpdates(ctx)
+	require.False(t, fs.diskCache.cache.Contains(fs.diskCache.pathForIOEntry("published", e)), "a decoded hit must not publish caller scratch as raw storage")
 }
 
 func TestS3FSSmallExtentReadUnderPressure(t *testing.T) {
@@ -1445,6 +1448,12 @@ func TestS3FSSmallExtentReadUnderPressure(t *testing.T) {
 	defer unblock()
 
 	e := IOEntry{Offset: minExpensiveRangeReadSpan, Size: 32 << 10, ToCacheData: CacheOriginalData}
+	// A converter may modify its input. Pending and published entries must
+	// contain storage bytes, not bytes that have already been converted.
+	e.ToCacheData = func(ctx context.Context, _ io.Reader, raw []byte, a CacheDataAllocator) (fscache.Data, error) {
+		raw[0] ^= 0xff
+		return a.CopyToCacheData(ctx, raw), nil
+	}
 	leader := &IOVector{FilePath: "obj", Entries: []IOEntry{e}}
 	defer leader.Release()
 	require.NoError(t, fs.Read(ctx, leader))
@@ -1470,6 +1479,7 @@ func TestS3FSSmallExtentReadUnderPressure(t *testing.T) {
 	ctx = perfcounter.WithCounterSet(ctx, &counters)
 	const followers = 8
 	want := leader.Entries[0].CachedData.Bytes()
+	require.Equal(t, byte(0xff), want[0])
 	var group sync.WaitGroup
 	errs := make(chan error, followers)
 	for range followers {
@@ -1499,6 +1509,51 @@ func TestS3FSSmallExtentReadUnderPressure(t *testing.T) {
 	require.Equal(t, want, physical.Entries[0].CachedData.Bytes())
 	require.EqualValues(t, e.Size, counters.FileService.DiskReadSize.Load())
 	require.Equal(t, []objectStorageReadRange{{key: "obj", min: ptrTo(e.Offset), max: ptrTo(e.Offset + e.Size)}}, storage.readRanges())
+}
+
+func TestSmallExtentFollowersCompleteBeforeSlowLeader(t *testing.T) {
+	ctx, cancel := context.WithTimeout(WithSmallExtentReads(t.Context()), 5*time.Second)
+	defer cancel()
+	capacity := toml.ByteSize(1 << 20)
+	fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "extents", Endpoint: "disk", Bucket: t.TempDir()},
+		CacheConfig{MemoryCapacity: &capacity, DiskCapacity: &capacity, DiskPath: ptrTo(t.TempDir())}, nil, false, false)
+	require.NoError(t, err)
+	t.Cleanup(func() { fs.Close(context.Background()) })
+	storage := &blockingReadObjectStorage{ObjectStorage: new(generatedRangeObjectStorage),
+		readStarted: make(chan struct{}), releaseRead: make(chan struct{})}
+	fs.storage = storage
+	read := func() error {
+		v := IOVector{FilePath: "obj", Entries: []IOEntry{{Offset: minExpensiveRangeReadSpan, Size: 128, ToCacheData: CacheOriginalData}}}
+		defer v.Release()
+		if err := fs.Read(ctx, &v); err != nil {
+			return err
+		}
+		if !bytes.Equal(v.Entries[0].CachedData.Bytes(), make([]byte, 128)) {
+			return errors.New("unexpected range data")
+		}
+		return nil
+	}
+	var group sync.WaitGroup
+	release := sync.OnceFunc(func() { close(storage.releaseRead) })
+	defer func() { release(); cancel(); group.Wait() }()
+	leader := make(chan error, 1)
+	group.Go(func() { leader <- read() })
+	select {
+	case <-storage.readStarted:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	const n = 16
+	results := make(chan error, n)
+	for range n {
+		group.Go(func() { results <- read() })
+	}
+	for range n {
+		require.NoError(t, <-results)
+	}
+	require.EqualValues(t, 2, storage.readCount.Load(), "only one backup GET while the original is still held")
+	release()
+	require.NoError(t, <-leader)
 }
 
 func TestSmallExtentFollowerBypassesEmptyGeneration(t *testing.T) {

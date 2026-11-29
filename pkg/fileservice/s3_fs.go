@@ -718,9 +718,13 @@ func (s *S3FS) preferSmallExtent(ctx context.Context, vector *IOVector) bool {
 		return false
 	}
 	e := &vector.Entries[0]
-	return e.Offset >= minExpensiveRangeReadSpan && e.Size > 0 && e.Size <= rangeReadSmall &&
+	return smallLateExtent(e) &&
 		e.ToCacheData != nil && e.WriterForRead == nil && e.ReadCloserForRead == nil &&
-		e.Offset <= math.MaxInt64-e.Size && ctx.Value(smallExtentReadsKey{}) != nil
+		ctx.Value(smallExtentReadsKey{}) != nil
+}
+
+func smallLateExtent(e *IOEntry) bool {
+	return e.Size > 0 && e.Size <= rangeReadSmall && e.Offset >= minExpensiveRangeReadSpan && e.Offset <= math.MaxInt64-e.Size
 }
 
 func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
@@ -981,7 +985,7 @@ read_disk_cache:
 		LogEvent(ctx, str_ioMerger_Merge_begin)
 		startLock := time.Now()
 		waitDuration := maxIOWaitDuration
-		if mergeKey.FullObject {
+		if mergeKey.FullObject || smallExtent {
 			waitDuration = shortIOWaitDuration
 		}
 		done, generation := s.ioMerger.merge(mergeKey)
@@ -1010,6 +1014,18 @@ read_disk_cache:
 		} else {
 			LogEvent(ctx, str_ioMerger_Merge_wait)
 			completed, waitErr := waitForIOGeneration(ctx, mergeKey, generation, waitDuration)
+			if !completed && waitErr == nil && smallExtent {
+				if finish := s.ioMerger.tryHedge(mergeKey, generation); finish != nil {
+					finishMerge = func() { finish(err == nil) }
+				} else {
+					remaining := maxIOWaitDuration - waitDuration
+					if remaining > 0 {
+						completed, waitErr = waitForIOGeneration(ctx, mergeKey, generation, remaining)
+					}
+					// If both reads are still stalled at the original upper
+					// bound, preserve the existing independent-read fallback.
+				}
+			}
 			stats.AddS3FSReadIOMergerTimeConsumption(time.Since(startLock))
 			metric.FSReadDurationIOMerger.Observe(time.Since(startLock).Seconds())
 			LogEvent(ctx, str_ioMerger_Merge_end)
@@ -1086,9 +1102,9 @@ read_disk_cache:
 				}
 				goto read_s3
 			}
-			if completed {
-				// A small-extent leader may finish without publishing to either
-				// cache. Recheck once, then read the range without another wait.
+			if completed || finishMerge != nil {
+				// A small-extent leader may finish without publishing. The
+				// backup can also race publication. Recheck before direct IO.
 				forceMinimalRangeRead = smallExtent
 				if mayReadMemoryCache {
 					goto read_memory_cache
@@ -1487,7 +1503,15 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead
 			}
 		}
 
-		if err = entry.setCachedData(ctx, s); err != nil {
+		input := entry.Data
+		if entry.ToCacheData != nil && smallLateExtent(&entry) && s.diskCache != nil &&
+			vector.Policy.CacheIOEntry() && !vector.Policy.Any(SkipDiskCacheWrites) && setData {
+			// The pending and on-disk range share the storage representation.
+			// Any producer of this cache key may use a mutating converter.
+			entry.Data = entry.Data[:entry.Size]
+			input = bytes.Clone(entry.Data)
+		}
+		if err = entry.setCachedDataFrom(ctx, s, input); err != nil {
 			return err
 		}
 
