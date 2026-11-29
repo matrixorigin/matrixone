@@ -11,23 +11,15 @@ jobs:
       github.repository == 'matrixorigin/matrixone' &&
       github.ref == 'refs/heads/codex/cs-s3-timing-xulrbo' &&
       github.actor == 'XuPeng-SH'
-    name: S3 timing (${{ matrix.site }})
+    name: S3 timing (mty)
     environment: ci
     timeout-minutes: 5
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - site: mty
-            runner: cs-mty-nc-n0-pr-v1
-          - site: jed
-            runner: cs-jed-nc-n1-pr-v1
-    runs-on: ${{ matrix.runner }}
+    runs-on: [cs-node-cache-7c14g, cs-mty-node-cache-all]
     steps:
       - name: Time the site-local CI fixture operations
         env:
-          PROBE_SITE: ${{ matrix.site }}
-          TEST_S3FS_CS: ${{ matrix.site == 'mty' && secrets.CS_S3_MTY_CONFIG || matrix.site == 'jed' && secrets.CS_S3_JED_CONFIG || '' }}
+          PROBE_SITE: mty
+          TEST_S3FS_CS: ${{ secrets.CS_S3_MTY_CONFIG }}
         run: |
           python3 - <<'PY'
           import csv
