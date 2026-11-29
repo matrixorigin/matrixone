@@ -4261,9 +4261,6 @@ func TestCloneUnaffectedIndexesRetriesWhenSourceIndexDisappears(t *testing.T) {
 	}
 	sourceDef := &plan.TableDef{Name: "dept", Indexes: []*plan.IndexDef{indexDef}}
 	copyDef := &plan.TableDef{Name: "dept_copy", Indexes: []*plan.IndexDef{indexDef}}
-	copyRel := mock_frontend.NewMockRelation(ctrl)
-	copyRel.EXPECT().GetTableDef(gomock.Any()).Return(copyDef)
-
 	db := mock_frontend.NewMockDatabase(ctrl)
 	db.EXPECT().Relation(gomock.Any(), indexDef.IndexTableName, nil).
 		Return(nil, moerr.NewNoSuchTable(c.proc.Ctx, "test", indexDef.IndexTableName))
@@ -4271,7 +4268,7 @@ func TestCloneUnaffectedIndexesRetriesWhenSourceIndexDisappears(t *testing.T) {
 	eng.EXPECT().Database(gomock.Any(), "test", gomock.Any()).Return(db, nil)
 
 	err := cloneUnaffectedIndexes(
-		c, "test", map[string]bool{"ix": true}, nil, copyRel, sourceDef, nil,
+		c, "test", map[string]bool{"ix": true}, nil, sourceDef, copyDef, nil,
 	)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged))
 }
@@ -4314,6 +4311,65 @@ func TestAlterCopyCreateOptionsDisablesNestedCreateLock(t *testing.T) {
 func TestAlterCopyStatementOptionsDisableNestedStatementLock(t *testing.T) {
 	require.True(t, alterCopyStatementOption(nil).DisableLock())
 	require.True(t, alterCopyStatementOption(&plan2.AlterCopyOpt{}).DisableLock())
+
+	cloneOnly := &plan2.AlterCopyOpt{SkipIndexesCopy: map[string]bool{"idx": true}}
+	require.Same(t, cloneOnly, alterCopyStatementOption(cloneOnly).AlterCopyDedupOpt())
+}
+
+func TestAlterCopyIndexOptionsUseMaterializedMasterKeyEncoding(t *testing.T) {
+	source := &plan2.TableDef{
+		TblId:         10,
+		Version:       3,
+		Cols:          []*plan2.ColDef{{Name: "a", Seqnum: 4}, {Name: "b", Seqnum: 6}},
+		Name2ColIndex: map[string]int32{"a": 0, "b": 1},
+		Indexes: []*plan2.IndexDef{
+			{IndexName: "stable", IndexAlgo: catalog.MOIndexMasterAlgo.ToString(), Parts: []string{"a"}},
+			{IndexName: "shifted", IndexAlgo: catalog.MOIndexMasterAlgo.ToString(), Parts: []string{"a", "b"}},
+			{IndexName: "ordinary", IndexAlgo: catalog.MoIndexDefaultAlgo.ToString(), Parts: []string{"b"}},
+		},
+	}
+	replica := &plan2.TableDef{
+		Cols:          []*plan2.ColDef{{Name: "a", Seqnum: 4}, {Name: "b", Seqnum: 1}},
+		Name2ColIndex: source.Name2ColIndex,
+	}
+	opt := &plan2.AlterCopyOpt{
+		SkipIndexesCopy: map[string]bool{"stable": true, "shifted": true, "ordinary": true},
+	}
+	reads := 0
+	getSourceDef := func(context.Context) *plan2.TableDef {
+		reads++
+		return source
+	}
+	ordinary := &plan2.AlterCopyOpt{SkipIndexesCopy: map[string]bool{"ordinary": true}}
+	unchanged, err := alterCopyIndexOptions(t.Context(), ordinary, source, source, getSourceDef, nil, true)
+	require.NoError(t, err)
+	require.Same(t, ordinary, unchanged)
+	require.Zero(t, reads)
+
+	unchanged, err = alterCopyIndexOptions(t.Context(), opt, source, source, getSourceDef, nil, true)
+	require.NoError(t, err)
+	require.Same(t, opt, unchanged)
+	require.Equal(t, 1, reads)
+
+	effective, err := alterCopyIndexOptions(t.Context(), opt, source, replica, getSourceDef, nil, true)
+	require.NoError(t, err)
+	require.Equal(t, map[string]bool{"stable": true, "ordinary": true}, effective.SkipIndexesCopy)
+	require.True(t, opt.SkipIndexesCopy["shifted"], "the next replica attempt must start with the original options")
+
+	// A matching parent does not certify the encoded keys in a physical child.
+	parts := []alterCopyPartition{{source: replica, replica: source}}
+	effective, err = alterCopyIndexOptions(t.Context(), opt, source, source, getSourceDef, parts, true)
+	require.NoError(t, err)
+	require.Equal(t, map[string]bool{"stable": true, "ordinary": true}, effective.SkipIndexesCopy)
+
+	parts[0].replica = replica
+	_, err = alterCopyIndexOptions(t.Context(), opt, source, source, getSourceDef, parts, true)
+	require.ErrorContains(t, err, "different column sequence numbers in partition")
+
+	stale := *source
+	stale.Version--
+	_, err = alterCopyIndexOptions(t.Context(), opt, &stale, replica, getSourceDef, nil, true)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
 }
 
 func TestCompileInternalStatementOptionInheritsDisableLock(t *testing.T) {
@@ -4582,6 +4638,9 @@ func TestScopeAlterTableCopyInsertTmpDataPipelineFlush(t *testing.T) {
 			originRel.EXPECT().CopyTableDef(gomock.Any()).Return(liveTableDef).Times(1)
 
 			copyRel := mock_frontend.NewMockRelation(ctrl)
+			if !tc.stale && tc.createErr == nil {
+				copyRel.EXPECT().GetTableDef(gomock.Any()).Return(copyTableDef)
+			}
 
 			mockDb := mock_frontend.NewMockDatabase(ctrl)
 			mockDb.EXPECT().Relation(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
@@ -4669,11 +4728,7 @@ func TestScopeAlterTableCopyInsertTmpDataPipelineFlush(t *testing.T) {
 			}
 			assert.NotEqual(t, true, proc.Ctx.Value(ioutil.PipelineFlushKey))
 
-			if tc.skipPkDedup {
-				require.Same(t, alterTable.Options, spyExec.insertOption.AlterCopyDedupOpt())
-			} else {
-				require.Nil(t, spyExec.insertOption.AlterCopyDedupOpt())
-			}
+			require.Same(t, alterTable.Options, spyExec.insertOption.AlterCopyDedupOpt())
 		})
 	}
 }
@@ -4900,7 +4955,7 @@ func TestScopeAlterTableCopyPrecheckPrimaryKeyThenSkipDedup(t *testing.T) {
 		Return(plan.DeepCopyTableDef(tableDef, true)).Times(1)
 
 	copyRel := mock_frontend.NewMockRelation(ctrl)
-	copyRel.EXPECT().CopyTableDef(gomock.Any()).Return(copyTableDef).AnyTimes()
+	copyRel.EXPECT().GetTableDef(gomock.Any()).Return(copyTableDef)
 
 	mockDb := mock_frontend.NewMockDatabase(ctrl)
 	mockDb.EXPECT().Relation(gomock.Any(), "dept", gomock.Any()).Return(originRel, nil).AnyTimes()

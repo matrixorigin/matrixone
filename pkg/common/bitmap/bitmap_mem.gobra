@@ -57,8 +57,8 @@ decreases
 func (n *Bitmap) Free()
 
 // prepareInit makes n owned by mp, or fails and leaves n unchanged. A
-// read-only n drops the words it referenced; an owned n must already
-// belong to mp and keeps its words.
+// read-only n, or one holding no words, drops what it referenced and takes
+// mp; an n holding words must already belong to mp and keeps them.
 requires n.Raw()
 ensures n.Raw()
 ensures err == nil ==> mp != nil && unfolding n.Raw() in n.mp == mp

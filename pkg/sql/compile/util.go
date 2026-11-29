@@ -294,7 +294,7 @@ func genInsertIndexTableSqlForMasterIndex(originTableDef *plan.TableDef, indexDe
 		}
 		pKeyMsg += ")"
 	} else {
-		pKeyMsg = quoteMySQLQualifiedIdent(pkeyName)
+		pKeyMsg = quoteMySQLIdent(pkeyName)
 	}
 
 	colSeqNumMap := make(map[string]string)
@@ -315,7 +315,7 @@ func genInsertIndexTableSqlForMasterIndex(originTableDef *plan.TableDef, indexDe
 		resolvedPart := catalog.ResolveAlias(part)
 		insertSQLs[i] = fmt.Sprintf(insertIntoMasterIndexTableFormat,
 			quotedDBName, quotedIndexTableName,
-			colSeqNumMap[resolvedPart], quoteMySQLQualifiedIdent(resolvedPart), pKeyMsg, pKeyMsg, quotedDBName, quotedTableName)
+			colSeqNumMap[resolvedPart], quoteMySQLIdent(resolvedPart), pKeyMsg, pKeyMsg, quotedDBName, quotedTableName)
 	}
 
 	return insertSQLs

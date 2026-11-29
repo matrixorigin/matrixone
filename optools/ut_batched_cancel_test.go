@@ -737,13 +737,14 @@ exit 81
 	for _, fallbackStatus := range []string{"0", "7"} {
 		t.Run("exit_"+fallbackStatus, func(t *testing.T) {
 			script := batchedOwnerSetup + `
+configure_race_test_flags || exit $?
 status=0
 run_ut_command embedded batched run_race_test_batches example/package "$PREBUILT_RACE_TEST_BINARY" 4 4 2 independent || status=$?
 [[ "$status" == "$FALLBACK_STATUS" && "$CURRENT_UT_DRAIN_FAILED" == 0 ]] || exit 90
 [[ "$(<"$CASE_DIR/fallback-runs")" == run ]] || exit 91
 args=$(<"$CASE_DIR/fallback-args")
-[[ "$args" == 'test -mod=readonly -vet=off -short -v -json -tags matrixone_test -p 1 -timeout '* ]] || exit 92
-[[ "$args" == *'s -race example/package' ]] || exit 93
+[[ "$args" == 'test -mod=readonly -vet=off -race -gcflags=all=-dwarf=false -short -v -json -tags matrixone_test -p 1 -timeout '* ]] || exit 92
+[[ "$args" == *'s example/package' ]] || exit 93
 [[ "$(grep -c 'fallback event' "$UT_REPORT")" == 1 ]] || exit 94
 grep -q 'fallback diagnostic' "$UT_STDERR" || exit 95
 consume_race_report PREBUILT_RACE_REPORT PREBUILT_RACE_TEST_BINARY || exit 96
