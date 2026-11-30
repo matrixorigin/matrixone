@@ -249,9 +249,9 @@ func isSubscribedTable(
 		}
 
 		// check passed, get acc, db, tbl info
-		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-		ctx = defines.AttachAccountId(ctx, uint32(sysAccountID))
+		ctx, cancel := context.WithTimeout(proc.Ctx, time.Minute)
 		defer cancel()
+		ctx = defines.AttachAccount(ctx, catalog.System_Account, catalog.System_User, catalog.System_Role)
 
 		sql = fmt.Sprintf(`
 					select 

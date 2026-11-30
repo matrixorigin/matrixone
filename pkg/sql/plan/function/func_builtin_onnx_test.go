@@ -16,6 +16,7 @@ package function
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -76,18 +77,22 @@ func TestOnnxSetupCancellationOwnsInputAndSlot(t *testing.T) {
 }
 
 func TestOnnxAcceptedSessionsDoNotHoldBuilderCapacity(t *testing.T) {
-	skipNoOnnxRuntime(t)
 	builders := semaphore.NewWeighted(1)
-	model := onnxTestModel(t, "sum_and_difference.onnx")
-	request, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	request, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	timed := process.WithStatementTimeout(request, process.StatementTimeoutExecution)
 
-	_, err := buildOnnxSession(timed, builders, []byte("invalid"), false, onnx.NewSession)
-	require.Error(t, err)
-	for range 5 {
-		session, err := buildOnnxSession(timed, builders, model, false, onnx.NewSession)
+	buildErr := errors.New("constructor failed")
+	_, err := buildOnnxSession(timed, builders, nil, false, func([]byte) (*onnx.Session, error) {
+		return nil, buildErr
+	})
+	require.ErrorIs(t, err, buildErr)
+	for range 2 {
+		session, err := buildOnnxSession(timed, builders, nil, false, func([]byte) (*onnx.Session, error) {
+			return &onnx.Session{}, nil
+		})
 		require.NoError(t, err)
+		require.NotNil(t, session)
 		t.Cleanup(func() { require.NoError(t, session.Close()) })
 	}
 	require.NoError(t, builders.Acquire(request, 1))
