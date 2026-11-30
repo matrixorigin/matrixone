@@ -581,13 +581,13 @@ type readSources struct {
 	// them, through readFromFlights.
 	flights bool
 	// window is set when its range read may read prefetch ranges around it, through
-	// prefetchRead, as prefetchUnit allows.
+	// readFills, as prefetchUnit allows.
 	window bool
 	// caches is set when the read caches the bytes it reads in the disk cache: it joins only
 	// prefetch objects that cache theirs.
 	caches bool
-	// fetch is set when its range read takes its bytes from a prefetch object, joined or
-	// its own, through fetchRange.
+	// fetch is set when its range read takes its bytes from fills, joined or its own,
+	// through readFills.
 	fetch bool
 }
 
@@ -1631,21 +1631,41 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead
 		readFullObject = false
 	}
 
-	// A range read may take its bytes from cached prefetch ranges and reads of them
-	// under way, reading only the missing blocks around it.
+	// A range read takes its bytes from the cached ranges and the fills of its cache: in
+	// the prefetch window around it, as prefetchUnit allows, otherwise as its one range. A
+	// read that streams an entry to its caller opens its own reader.
 	var prefetchContent []byte
 	var prefetchReads int
 	var fetchedUncached bool
 	sources := s.sourcesFor(ctx, vector)
-	if !readFullObject && min != nil && max != nil && sources.window {
-		if unit, ok := s.diskCache.prefetchUnit(vector); ok {
-			content, reads, ok, err := s.diskCache.prefetchRead(ctx, path.File, vector.Policy, vector.Entries, *min, *max, unit, src)
+	if !readFullObject && min != nil && max != nil && (sources.window || sources.fetch) {
+		fills := fillRead{filePath: path.File, policy: vector.Policy, index: vector.indexTier, src: src}
+		if sources.window {
+			if unit, ok := s.diskCache.prefetchUnit(vector); ok {
+				fills.unit, fills.caches = unit, true
+				content, reads, ok, _, err := s.diskCache.readFills(ctx, fills, vector.Entries, *min, *max)
+				if err != nil {
+					return sparseErr(err)
+				}
+				prefetchReads = reads
+				if ok {
+					prefetchContent = content
+				}
+			}
+		}
+		if prefetchContent == nil && sources.fetch {
+			// The read caches its entries unless the fills cache their bytes.
+			fills.unit = 0
+			if sources.tier != diskTier {
+				fills.policy |= SkipDiskCacheWrites
+			}
+			fills.caches = fills.policy.CacheIOEntry() && !fills.policy.Any(SkipDiskCacheWrites)
+			content, _, ok, cached, err := s.diskCache.readFills(ctx, fills, vector.Entries, *min, *max)
 			if err != nil {
 				return sparseErr(err)
 			}
-			prefetchReads = reads
 			if ok {
-				prefetchContent = content
+				prefetchContent, prefetchReads, fetchedUncached = content, 1, !cached
 			}
 		}
 	}
@@ -1683,22 +1703,6 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead
 		return
 	}
 
-	// Any other range read takes its bytes from a prefetch object, which other reads of
-	// them join. A read that streams an entry to its caller opens its own reader.
-	if prefetchContent == nil && !readFullObject && min != nil && max != nil && sources.fetch {
-		// The read caches its entries unless the prefetch object caches its bytes.
-		policy := vector.Policy
-		if sources.tier != diskTier {
-			policy |= SkipDiskCacheWrites
-		}
-		content, ok, cached, err := s.diskCache.fetchRange(ctx, path.File, policy, vector.indexTier, *min, *max, src)
-		if err != nil {
-			return sparseErr(err)
-		}
-		if ok {
-			prefetchContent, prefetchReads, fetchedUncached = content, 1, !cached
-		}
-	}
 	if prefetchContent != nil {
 		contentBytes, getContentDone = prefetchContent, true
 	}

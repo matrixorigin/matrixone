@@ -133,56 +133,80 @@ type readRun struct {
 	copyHolds   bool
 }
 
-// prefetchRead returns a buffer of the bytes [lo, hi) of filePath that holds the bytes
-// of the entries not done, and the number of fills it started. It splits the unit-aligned
-// window around them into blocks, a block fills hold only some bytes of into pieces at
-// their bounds, and takes each block an entry needs from a cached range, from a fill
-// holding it, or from a fill of its own: each run of blocks in units the entries take
-// bytes of that are neither cached nor being read and holds a needed block is one fill,
-// served to other reads as its bytes arrive, and cached. It returns false when the bytes
-// are not all read, and the error of a failed read of object storage it waited on.
-func (d *DiskCache) prefetchRead(
-	ctx context.Context,
-	filePath string,
-	policy Policy,
-	entries []IOEntry,
-	lo, hi, unit int64,
-	src objectSource,
-) ([]byte, int, bool, error) {
-	if lo < 0 || hi <= lo || ctx.Err() != nil {
-		return nil, 0, false, nil
-	}
-	block := int64(prefetchBlockMax)
-	if unit < block || unit%block != 0 {
-		block = unit
-	}
-	windowStart := lo / unit * unit
-	windowEnd := (hi + unit - 1) / unit * unit
-	if (windowEnd-windowStart)/block > prefetchWindowBlocks {
-		return nil, 0, false, nil
-	}
-	diskPath := d.objectKey(filePath)
-	ranges := d.ranges.of(diskPath)
+// fillRead is how a read takes the bytes [lo, hi) of an object from the fills of one
+// cache. With unit, the bytes are the blocks of the unit-aligned window around them, and
+// the blocks in units the read takes bytes of that are neither cached nor being read are
+// read by fills of the read, one for each run of them holding a block the read needs,
+// cached and served to other reads as they arrive. Without, the bytes are the one range
+// [lo, hi), and the bytes no source holds are read each run by a fill of the read: buffered
+// when it fits memory, caching nothing as the read caches its entries; file-backed, caching
+// them. A read of the index-file cache, index, takes no bytes the disk cache holds. A read
+// that caches, caches, joins only fills whose bytes end cached.
+type fillRead struct {
+	filePath string
+	policy   Policy
+	index    bool
+	caches   bool
+	unit     int64
+	src      objectSource
+}
 
-	n := int((windowEnd - windowStart) / block)
-	needed := make([]bool, n)
-	for i := range entries {
-		e := &entries[i]
-		if !e.ranged() {
-			continue
-		}
-		for j := (e.Offset - windowStart) / block; j <= (e.Offset+e.Size-1-windowStart)/block; j++ {
-			needed[j] = true
-		}
+// readFills returns a buffer of the bytes [lo, hi) of the object that holds the bytes of
+// the entries not done, the number of fills it started, and whether the fills cache what
+// they read. It takes each block it needs from the first source holding it: a cached range
+// of its cache, a fill of its cache holding it, a fill of its own. It returns false when
+// the bytes are not all read, and the error of a failed read of object storage it waited
+// on.
+func (d *DiskCache) readFills(ctx context.Context, r fillRead, entries []IOEntry, lo, hi int64) ([]byte, int, bool, bool, error) {
+	if lo < 0 || hi <= lo {
+		return nil, 0, false, false, nil
 	}
-	perUnit := int(unit / block)
-	wanted := make([]bool, (n+perUnit-1)/perUnit)
-	for j := range needed {
-		wanted[j/perUnit] = wanted[j/perUnit] || needed[j]
+	if err := ctx.Err(); err != nil {
+		if r.unit > 0 {
+			return nil, 0, false, false, nil
+		}
+		return nil, 0, false, false, err
+	}
+	diskPath := d.objectKey(r.filePath)
+	var ranges []cachedRange
+	if !r.index {
+		ranges = d.ranges.of(diskPath)
+	}
+	// The grid: the blocks of the window, or the one range.
+	block, windowStart, windowEnd := hi-lo, lo, hi
+	needed := []bool{true}
+	wanted := []bool{true}
+	perUnit := 1
+	if r.unit > 0 {
+		block = int64(prefetchBlockMax)
+		if r.unit < block || r.unit%block != 0 {
+			block = r.unit
+		}
+		windowStart = lo / r.unit * r.unit
+		windowEnd = (hi + r.unit - 1) / r.unit * r.unit
+		if (windowEnd-windowStart)/block > prefetchWindowBlocks {
+			return nil, 0, false, false, nil
+		}
+		n := int((windowEnd - windowStart) / block)
+		needed = make([]bool, n)
+		for i := range entries {
+			e := &entries[i]
+			if !e.ranged() {
+				continue
+			}
+			for j := (e.Offset - windowStart) / block; j <= (e.Offset+e.Size-1-windowStart)/block; j++ {
+				needed[j] = true
+			}
+		}
+		perUnit = int(r.unit / block)
+		wanted = make([]bool, (n+perUnit-1)/perUnit)
+		for j := range needed {
+			wanted[j/perUnit] = wanted[j/perUnit] || needed[j]
+		}
 	}
 
 	// newBlock returns the block of the bytes [start, end), of a grid block needed or
-	// wanted as given, and whether a cached range holds it.
+	// wanted as given, cached when a cached range holds the bytes the read takes of it.
 	newBlock := func(start, end int64, isNeeded, isWanted bool) prefetchBlock {
 		b := prefetchBlock{lo: start, hi: end, start: start, end: end, wanted: isWanted}
 		if isNeeded && start < hi && lo < end {
@@ -191,12 +215,14 @@ func (d *DiskCache) prefetchRead(
 		}
 		if r, ok := smallestContaining(ranges, b.start, b.end-b.start, nil); ok && d.cache.Contains(r.diskPath) {
 			b.state, b.cached = blockCached, r
+		} else if _, ok := d.ranges.covering(diskPath, b.start, b.end-b.start); ok && len(ranges) > 0 {
+			b.state = blockCached
 		}
 		return b
 	}
-	grid := make([]prefetchBlock, 0, n)
+	grid := make([]prefetchBlock, 0, len(needed))
 	for j, start := 0, windowStart; start < windowEnd; j, start = j+1, start+block {
-		grid = append(grid, newBlock(start, start+block, needed[j], wanted[j/perUnit]))
+		grid = append(grid, newBlock(start, min(start+block, windowEnd), needed[j], wanted[j/perUnit]))
 	}
 
 	// Find the bytes being read under one lock: a block a fill holds is joined, and a
@@ -205,7 +231,7 @@ func (d *DiskCache) prefetchRead(
 	f.mu.Lock()
 	if _, ok := f.openLocked(); !ok {
 		f.mu.Unlock()
-		return nil, 0, false, nil
+		return nil, 0, false, false, nil
 	}
 	blocks := make([]prefetchBlock, 0, len(grid))
 	for _, b := range grid {
@@ -213,7 +239,7 @@ func (d *DiskCache) prefetchRead(
 			blocks = append(blocks, b)
 			continue
 		}
-		pieces := f.coverLocked(diskPath, false, b.lo, b.hi, true, nil)
+		pieces := f.coverLocked(diskPath, r.index, b.lo, b.hi, r.caches, nil)
 		if len(pieces) == 1 {
 			if pieces[0].o != nil {
 				b.state = blockJoined
@@ -223,7 +249,7 @@ func (d *DiskCache) prefetchRead(
 		}
 		for _, p := range pieces {
 			piece := newBlock(p.start, p.end, b.needed, b.wanted)
-			if p.o != nil {
+			if p.o != nil && piece.state == blockMissing {
 				piece.state = blockJoined
 			}
 			blocks = append(blocks, piece)
@@ -252,80 +278,95 @@ func (d *DiskCache) prefetchRead(
 		i = j
 	}
 
-	// Each run is a fill of its own, registered at once, or the fill holding its bytes it
-	// joins. Its own fills start in order; each serves its bytes as they arrive and stays
-	// registered until it is cached, outliving the read.
+	// Each run is a fill of the read, registered at once, or the fill holding its bytes it
+	// joins.
 	var runs []*readRun
 	var own []*cacheFill
 	for _, pr := range pending {
 		start, end := blocks[pr[0]].lo, blocks[pr[1]].hi
-		if size, ok := d.prefetched.size(diskPath); ok && start < size && size < end {
+		if size, ok := d.prefetched.size(diskPath); ok && r.unit > 0 && start < size && size < end {
 			// A run reads to the object's end, not past it.
 			end = size
 		}
-		p := d.newFill(filePath, start, end, src)
-		p.setContext(context.WithoutCancel(ctx))
-		// A buffered run outlives the read; one in a file is stopped once no read uses it
-		// before it began.
-		p.readStarted = !d.memoryBacked(end-start, requestClassOf(ctx) == backgroundRequest)
-		p.policy = policy
-		r := &readRun{first: pr[0], last: pr[1]}
-		r.got, r.err = d.registerFill(ctx, p, true)
-		if r.got == p {
+		run := &readRun{first: pr[0], last: pr[1]}
+		p := d.ownFill(ctx, r, start, end)
+		if p == nil {
+			// A read that skips cache writes and does not fit memory only joins.
+			f.mu.Lock()
+			run.got, run.release = heldLocked(f.joinableLocked(diskPath, r.index, start, end, r.caches))
+			f.mu.Unlock()
+			if run.got == nil {
+				for _, r := range runs {
+					r.release()
+				}
+				return nil, 0, false, false, nil
+			}
+			runs = append(runs, run)
+			continue
+		}
+		run.got, run.err = d.registerFill(ctx, p, r.unit > 0)
+		if run.got == p {
 			own = append(own, p)
 		}
-		r.release = func() {}
-		if r.got != nil {
-			r.release = sync.OnceFunc(r.got.release)
+		run.release = func() {}
+		if run.got != nil {
+			run.release = sync.OnceFunc(run.got.release)
 		}
-		if r.got == p && !p.readStarted {
+		if run.got == p && r.unit > 0 && !p.readStarted {
 			// A buffered run holds its buffer only while the read copies from it.
-			r.copyHolds = true
-			r.release()
+			run.copyHolds = true
+			run.release()
 		}
-		for r.last > r.first && blocks[r.last].lo >= end {
-			r.last--
+		for run.last > run.first && blocks[run.last].lo >= p.end {
+			run.last--
 		}
-		runs = append(runs, r)
+		runs = append(runs, run)
 	}
 	defer func() {
 		for _, r := range runs {
 			r.release()
 		}
 	}()
-	startInOrder(own)
+	if r.unit > 0 {
+		startInOrder(own)
+	} else {
+		for _, p := range own {
+			go p.run(nil)
+		}
+	}
 	remaining := make(map[*readRun]int)
-	for _, r := range runs {
-		for j := r.first; j <= r.last; j++ {
+	for _, run := range runs {
+		for j := run.first; j <= run.last; j++ {
 			if blocks[j].needed {
-				blocks[j].state, blocks[j].run = blockInFlight, r
-				remaining[r]++
+				blocks[j].state, blocks[j].run = blockInFlight, run
+				remaining[run]++
 			}
 		}
-		if remaining[r] == 0 {
-			r.release()
+		if remaining[run] == 0 {
+			run.release()
 		}
 	}
 
-	// Assemble the bytes. A fill is released once the last needed block it holds is
-	// copied.
-	out := make([]byte, hi-lo)
-	// copyBlock copies the bytes of b from the fill reading them, holding it while it
-	// copies. It reports false when they are not read, with the error failing the read.
-	copyBlock := func(b *prefetchBlock, dst []byte) (bool, error) {
+	// Take the bytes of each needed block, each once it is known to exist, so bytes past
+	// the end of the object are never allocated. A fill is released once the last needed
+	// block it holds is read.
+	cached := true
+	// fromFill returns the bytes of b from the fill reading them, holding it while it reads.
+	// It returns nil when they are not read, with the error failing the read.
+	fromFill := func(b *prefetchBlock) ([]byte, error) {
 		var o *cacheFill
 		var release func()
-		if r := b.run; r != nil {
-			if r.err != nil {
-				return false, ctx.Err()
+		if run := b.run; run != nil {
+			if run.err != nil {
+				return nil, readFailure(ctx, r.filePath, fromSource, run.err)
 			}
-			o = r.got
+			o = run.got
 			release = func() {
-				if remaining[r]--; remaining[r] == 0 {
-					r.release()
+				if remaining[run]--; remaining[run] == 0 {
+					run.release()
 				}
 			}
-			if r.copyHolds {
+			if run.copyHolds {
 				f.mu.Lock()
 				if o.done {
 					o = nil
@@ -338,54 +379,94 @@ func (d *DiskCache) prefetchRead(
 		} else {
 			// The read joins the block as it chose to when it planned it.
 			f.mu.Lock()
-			o, release = heldLocked(f.joinableLocked(diskPath, false, b.start, b.end, true))
+			o, release = heldLocked(f.joinableLocked(diskPath, r.index, b.start, b.end, r.caches))
 			f.mu.Unlock()
 		}
+		var data []byte
 		var err error = errPrefetchMissed
 		if o != nil {
-			err = o.readAt(ctx, b.start, dst)
+			data, err = o.readBytes(ctx, b.start, b.end)
 		}
 		release()
 		if err == nil {
-			return true, nil
+			cached = cached && o.caches()
+			return data, nil
 		}
 		// A failed read of object storage fails the read. A fill that caches its bytes and
 		// ended before the read reached the block left them in a cached range.
-		if err := readFailure(ctx, filePath, fromSource, err); err != nil {
-			return false, err
+		if err := readFailure(ctx, r.filePath, fromSource, err); err != nil {
+			return nil, err
 		}
-		if o != nil && !o.caches() {
-			return false, nil
+		if r.index || o != nil && !o.caches() {
+			return nil, nil
 		}
-		return d.readCachedBytes(ctx, filePath, b.start, dst), nil
+		data, _ = d.cachedBytes(ctx, r.filePath, b.start, b.end)
+		return data, nil
 	}
+	// A window, bounded by prefetchWindowBlocks, holds each block at its offset, past the
+	// blocks no entry takes; the pieces of the one range follow each other.
+	var out []byte
+	if r.unit > 0 {
+		out = make([]byte, hi-lo)
+	}
+	var parts [][]byte
 	for i := 0; i < len(blocks); i++ {
 		b := &blocks[i]
 		if !b.needed {
 			continue
 		}
-		dst := out[b.start-lo : b.end-lo]
+		var data []byte
 		switch b.state {
 		case blockInFlight, blockJoined:
-			if ok, err := copyBlock(b, dst); !ok {
-				return nil, len(own), false, err
+			var err error
+			if data, err = fromFill(b); err != nil {
+				return nil, len(own), false, false, err
 			}
 		case blockCached:
-			j := i
-			for j+1 < len(blocks) && blocks[j+1].needed && blocks[j+1].state == blockCached &&
-				blocks[j+1].cached.diskPath == b.cached.diskPath {
-				j++
+			data, _ = d.cachedBytes(ctx, r.filePath, b.start, b.end)
+		}
+		if data == nil {
+			return nil, len(own), false, false, nil
+		}
+		if out != nil {
+			copy(out[b.start-lo:], data)
+			continue
+		}
+		parts = append(parts, data)
+	}
+	if out == nil {
+		out = parts[0]
+		if len(parts) > 1 {
+			out = make([]byte, 0, hi-lo)
+			for _, part := range parts {
+				out = append(out, part...)
 			}
-			dst = out[b.start-lo : blocks[j].end-lo]
-			if !d.readCachedRange(ctx, diskPath, b.cached, b.start, dst) {
-				return nil, len(own), false, nil
-			}
-			i = j
-		default:
-			return nil, len(own), false, nil
 		}
 	}
-	return out, len(own), true, nil
+	return out, len(own), true, cached || r.unit > 0, nil
+}
+
+// ownFill returns the fill of the bytes [start, end) of the read r makes, unregistered,
+// or nil when the read only joins fills: a read of the one range that skips cache writes
+// of bytes that do not fit memory.
+func (d *DiskCache) ownFill(ctx context.Context, r fillRead, start, end int64) *cacheFill {
+	p := d.newFill(r.filePath, start, end, r.src)
+	p.setContext(context.WithoutCancel(ctx))
+	p.policy = r.policy
+	memory := d.memoryBacked(end-start, requestClassOf(ctx) == backgroundRequest)
+	if r.unit > 0 {
+		// A buffered run outlives the read; one in a file is stopped once no read uses it
+		// before it began.
+		p.readStarted = !memory
+		return p
+	}
+	if !memory && r.policy.Any(SkipDiskCacheWrites) {
+		return nil
+	}
+	p.index = r.index
+	p.readStarted = true
+	p.skipCache, p.joinsCaching, p.noFile = memory, r.caches, r.policy.Any(SkipDiskCacheWrites)
+	return p
 }
 
 // startInOrder runs the fills, registered, each on its own goroutine, starting each once
@@ -414,158 +495,6 @@ func readDownload(ctx context.Context, o *objectDownload, off int64, dst []byte)
 		return err
 	})
 	return held && err == nil, true
-}
-
-// fetchRange returns the bytes [start, end) of the object at filePath from the fills
-// holding them: it joins each fill holding some of them, and takes the bytes none holds
-// from the cached ranges holding them, and the rest, and those of a joined fill that
-// ended without them, through fetchPiece. It reports whether it returned them, and
-// whether the fills cache them. A read whose cache is the index-file cache, index, joins
-// and starts fills of that cache.
-func (d *DiskCache) fetchRange(
-	ctx context.Context,
-	filePath string,
-	policy Policy,
-	index bool,
-	start, end int64,
-	src objectSource,
-) (content []byte, ok, cached bool, err error) {
-	if start < 0 || end <= start {
-		return nil, false, false, nil
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, false, false, err
-	}
-	key := d.objectKey(filePath)
-	f := &d.prefetchObjects
-	f.mu.Lock()
-	pieces := f.coverLocked(key, index, start, end, policy.CacheIOEntry() && !policy.Any(SkipDiskCacheWrites), nil)
-	if len(pieces) == 1 {
-		f.mu.Unlock()
-		return d.fetchPiece(ctx, filePath, policy, index, start, end, src)
-	}
-	releases := make([]func(), len(pieces))
-	for i := range pieces {
-		pieces[i].o, releases[i] = heldLocked(pieces[i].o)
-	}
-	f.mu.Unlock()
-
-	// Each piece is read into its own buffer once its bytes are known to exist, so bytes
-	// past the end of the object are never allocated.
-	type pieceResult struct {
-		content    []byte
-		ok, cached bool
-		err        error
-	}
-	results := make([]pieceResult, len(pieces))
-	var wg sync.WaitGroup
-	for i, p := range pieces {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if o := p.o; o != nil {
-				content, err := o.readBytes(ctx, p.start, p.end)
-				releases[i]()
-				if err == nil {
-					results[i] = pieceResult{content: content, ok: true, cached: o.caches()}
-					return
-				}
-				if err := readFailure(ctx, filePath, fromSource, err); err != nil {
-					results[i] = pieceResult{err: err}
-					return
-				}
-				// A fill that caches its bytes and ended without them may have left them
-				// cached in a range.
-				if o.caches() && !index {
-					if content, ok := d.cachedBytes(ctx, filePath, p.start, p.end); ok {
-						results[i] = pieceResult{content: content, ok: true, cached: true}
-						return
-					}
-				}
-			}
-			// Bytes no fill holds are read from cached ranges holding them before a fill of
-			// them starts; the ranges of the disk cache hold no bytes of a read of the
-			// index-file cache.
-			if p.o == nil && !index {
-				if content, ok := d.cachedBytes(ctx, filePath, p.start, p.end); ok {
-					results[i] = pieceResult{content: content, ok: true, cached: true}
-					return
-				}
-			}
-			content, ok, cached, err := d.fetchPiece(ctx, filePath, policy, index, p.start, p.end, src)
-			results[i] = pieceResult{content: content, ok: ok, cached: cached, err: err}
-		}()
-	}
-	wg.Wait()
-	cached = true
-	for _, r := range results {
-		if r.err != nil {
-			return nil, false, false, r.err
-		}
-		if !r.ok {
-			return nil, false, false, nil
-		}
-		cached = cached && r.cached
-	}
-	out := make([]byte, 0, end-start)
-	for _, r := range results {
-		out = append(out, r.content...)
-	}
-	return out, true, cached, nil
-}
-
-// fetchPiece returns the bytes [start, end) of the object at filePath from the fill
-// holding them, or from a fill it starts: buffered, it caches nothing, as the read caches
-// its entries; file-backed, it caches them. A read that skips disk-cache writes, of bytes
-// not buffered, only joins a fill. It reports whether it returned them, and whether the
-// fill caches them.
-func (d *DiskCache) fetchPiece(
-	ctx context.Context,
-	filePath string,
-	policy Policy,
-	index bool,
-	start, end int64,
-	src objectSource,
-) (content []byte, ok, cached bool, err error) {
-	caches := policy.CacheIOEntry() && !policy.Any(SkipDiskCacheWrites)
-	f := &d.prefetchObjects
-	var o *cacheFill
-	memory := d.memoryBacked(end-start, requestClassOf(ctx) == backgroundRequest)
-	if !memory && policy.Any(SkipDiskCacheWrites) {
-		f.mu.Lock()
-		o, _ = heldLocked(f.joinableLocked(d.objectKey(filePath), index, start, end, caches))
-		f.mu.Unlock()
-	} else {
-		p := d.newFill(filePath, start, end, src)
-		p.setContext(context.WithoutCancel(ctx))
-		p.index, p.policy = index, policy
-		p.readStarted = true
-		p.skipCache, p.joinsCaching, p.noFile = memory, caches, policy.Any(SkipDiskCacheWrites)
-		if o, err = d.registerFill(ctx, p, false); o == p {
-			go p.run(nil)
-		}
-	}
-	if err != nil || o == nil {
-		return nil, false, false, readFailure(ctx, filePath, fromSource, err)
-	}
-	defer o.release()
-	// A fill that failed to read the bytes fails the read; one that ended without them
-	// leaves the read to the caller.
-	out, err := o.readBytes(ctx, start, end)
-	if err != nil {
-		if err := readFailure(ctx, filePath, fromSource, err); err != nil {
-			return nil, false, false, err
-		}
-		// A fill that caches its bytes and ended without them may have found them cached
-		// in a range.
-		if o.caches() && !index {
-			if out, ok := d.cachedBytes(ctx, filePath, start, end); ok {
-				return out, true, true, nil
-			}
-		}
-		return nil, false, false, nil
-	}
-	return out, true, o.caches(), nil
 }
 
 // errPrefetchMissed is returned by a read of a fill that ended without the bytes.

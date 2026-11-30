@@ -145,19 +145,15 @@ func TestS3FSPrefetchRangeStartsAtTheNeededBlock(t *testing.T) {
 
 // A read whose context is done starts no prefetch range.
 func TestS3FSPrefetchRangeSkipsCanceledRead(t *testing.T) {
-	fs, _, _ := newPrefetchRangeFS(t, 4096, 64<<10)
+	fs, storage, _ := newPrefetchRangeFS(t, 4096, 64<<10)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	var opens atomic.Int64
-	_, reads, ok, _ := fs.diskCache.prefetchRead(ctx, "object", 0, []IOEntry{{Offset: 5000, Size: 2}}, 5000, 5002, 4096,
-		openerSource(func(context.Context, int64, int64) (io.ReadCloser, error) {
-			opens.Add(1)
-			return nil, context.Canceled
-		}))
+	vec := &IOVector{FilePath: "object", Policy: SkipFullFilePreloads | SkipMemoryCache,
+		Entries: []IOEntry{{Offset: 5000, Size: 2}}}
+	require.ErrorIs(t, fs.Read(ctx, vec), context.Canceled)
 	fs.diskCache.prefetchObjects.reads.Wait()
-	require.False(t, ok)
-	require.Zero(t, reads)
-	require.Zero(t, opens.Load())
+	require.Zero(t, storage.reads.Load())
+	require.False(t, fs.diskCache.fillsUnderWay("object"))
 }
 
 // A run of a FilePrefetchObject past the object's end caches nothing and learns the
@@ -257,25 +253,26 @@ func TestPrefetchReadOutlivesItsReader(t *testing.T) {
 	d := fs.diskCache
 	gate := make(chan struct{})
 	var opened, ended atomic.Int64
-	open := func(ctx context.Context, start, end int64) (io.ReadCloser, error) {
+	fs.server.raw = openerStorage{ObjectStorage: fs.server.raw, open: func(ctx context.Context, start, end int64) (io.ReadCloser, error) {
 		opened.Add(1)
-		r, err := fs.server.raw.Read(ctx, "object", &start, &end)
+		r, err := fs.rawStorage.Read(ctx, fs.pathToKey("object"), &start, &end)
 		if err != nil {
 			return nil, err
 		}
 		return &trackedReader{ctx: ctx, r: r, gate: gate, ended: &ended}, nil
-	}
+	}}
 	ctx, cancel := context.WithCancel(context.Background())
-	entries := []IOEntry{{Offset: 100, Size: 10}}
-	content, reads, ok, _ := d.prefetchRead(ctx, "object", SkipFullFilePreloads, entries, 100, 110, 128<<10, openerSource(open))
-	require.True(t, ok)
-	require.Equal(t, 1, reads)
-	require.Equal(t, data[100:110], content)
+	vec := &IOVector{FilePath: "object", Policy: SkipFullFilePreloads | SkipMemoryCache,
+		Entries: []IOEntry{{Offset: 100, Size: 10}}}
+	require.NoError(t, fs.Read(ctx, vec))
+	require.Equal(t, data[100:110], vec.Entries[0].Data)
+	vec.Release()
 	cancel()
 	close(gate)
 	d.prefetchObjects.reads.Wait()
 	require.Equal(t, int64(1), opened.Load())
 	require.Equal(t, int64(1), ended.Load(), "read to its end")
+	flushPublishers(fs)
 	r, ok := d.ranges.containing(d.objectKey("object"), 0, 128<<10, nil)
 	require.True(t, ok, "cached after its reader's context ended")
 	require.Equal(t, int64(128<<10), r.size)
@@ -4040,4 +4037,84 @@ func (g *objectStorageServer) isClosed() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.closed
+}
+
+// The requests a range read makes and the ranges it leaves cached, by policy: a window
+// read reads and caches the unit around its bytes; an exact read reads only its bytes, a
+// buffered one leaving its entries cached by the read, a file-backed one its range; with a
+// fill running over part of an exact read, the read reads only the rest, and caches its
+// entry beside the fill's range.
+func TestReadFillsRequestShapes(t *testing.T) {
+	const size = 512 << 10
+	for _, tc := range []struct {
+		name      string
+		unit      int64
+		policy    Policy
+		memoryMax int64
+		running   [2]int64
+		entries   []IOEntry
+		requests  [][2]int64
+		cached    [][2]int64
+	}{
+		{name: "window", unit: 64 << 10, policy: SkipFullFilePreloads | SkipMemoryCache,
+			entries:  []IOEntry{{Offset: 70 << 10, Size: 10}},
+			requests: [][2]int64{{64 << 10, 128 << 10}}, cached: [][2]int64{{64 << 10, 128 << 10}}},
+		{name: "exact_buffered", policy: ExactColumnsRead | SkipFullFilePreloads | SkipMemoryCache,
+			entries:  []IOEntry{{Offset: 70 << 10, Size: 100}, {Offset: 70<<10 + 100, Size: 100}},
+			requests: [][2]int64{{70 << 10, 70<<10 + 200}}, cached: [][2]int64{{70 << 10, 70<<10 + 100}, {70<<10 + 100, 70<<10 + 200}}},
+		{name: "exact_file", policy: ExactColumnsRead | SkipFullFilePreloads | SkipMemoryCache, memoryMax: 64,
+			entries:  []IOEntry{{Offset: 70 << 10, Size: 100}, {Offset: 70<<10 + 100, Size: 100}},
+			requests: [][2]int64{{70 << 10, 70<<10 + 200}}, cached: [][2]int64{{70 << 10, 70<<10 + 200}}},
+		{name: "exact_beside_running_fill", policy: ExactColumnsRead | SkipFullFilePreloads | SkipMemoryCache,
+			running:  [2]int64{70<<10 + 50, 70<<10 + 150},
+			entries:  []IOEntry{{Offset: 70 << 10, Size: 200}},
+			requests: [][2]int64{{70<<10 + 50, 70<<10 + 150}, {70 << 10, 70<<10 + 50}, {70<<10 + 150, 70<<10 + 200}},
+			cached:   [][2]int64{{70 << 10, 70<<10 + 200}, {70<<10 + 50, 70<<10 + 150}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, _, data := newPrefetchRangeFS(t, tc.unit, size)
+			d := fs.diskCache
+			<-d.load.done
+			if tc.memoryMax > 0 {
+				d.memoryPrefetchMax = tc.memoryMax
+			}
+			gate := tc.running[1] > 0
+			storage := newBlackBoxStorage(fs.server.raw, func(_ string, offset int64) bool { return gate && offset == tc.running[0] })
+			fs.server.raw = storage
+			ctx := context.Background()
+			if gate {
+				require.NoError(t, fs.PrefetchObject(ctx, ObjectPrefetch{FilePath: "object", Size: tc.running[1] - tc.running[0],
+					Ranges: []PrefetchRange{{Offset: tc.running[0], Size: tc.running[1] - tc.running[0]}}}))
+				require.Eventually(t, func() bool { cur, _, _ := storage.counts(fs.pathToKey("object")); return cur == 1 },
+					5*time.Second, time.Millisecond)
+			}
+			vec := &IOVector{FilePath: "object", Policy: tc.policy, Entries: slices.Clone(tc.entries)}
+			done := make(chan error, 1)
+			go func() { done <- fs.Read(ctx, vec) }()
+			if gate {
+				require.Eventually(t, func() bool {
+					storage.mu.Lock()
+					defer storage.mu.Unlock()
+					return len(storage.ranges) >= len(tc.requests)
+				}, 5*time.Second, time.Millisecond)
+				close(storage.gate)
+			}
+			require.NoError(t, <-done)
+			for _, e := range vec.Entries {
+				require.Equal(t, data[e.Offset:e.Offset+e.Size], e.Data)
+			}
+			vec.Release()
+			waitObjectsEnd(d, "object")
+			flushPublishers(fs)
+			storage.mu.Lock()
+			got := slices.Clone(storage.ranges)
+			storage.mu.Unlock()
+			require.ElementsMatch(t, tc.requests, got, "requests")
+			var cached [][2]int64
+			for _, r := range d.ranges.of(d.objectKey("object")) {
+				cached = append(cached, [2]int64{r.offset, r.offset + r.size})
+			}
+			require.ElementsMatch(t, tc.cached, cached, "cached ranges")
+		})
+	}
 }
