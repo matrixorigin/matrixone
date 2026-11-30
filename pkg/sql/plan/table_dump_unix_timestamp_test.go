@@ -141,6 +141,48 @@ func TestTableDumpV1UnixTimestampBoundaryRemainsSensitive(t *testing.T) {
 	}
 }
 
+func TestTableDumpV1UnixTimestampBoundaryRestoresSavedLegacyBinding(t *testing.T) {
+	proc := newPlanTestProcess(t)
+	proc.GetSessionInfo().TimeZone = time.UTC
+	compiler := NewMockCompilerContext(false, proc)
+	stmt, err := mysql.ParseOne(t.Context(),
+		"create table t(a bigint default (unix_timestamp('3001-01-20 00:00:00')))", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	built, err := BuildPlan(compiler, stmt, false, nil)
+	require.NoError(t, err)
+	current := built.GetDdl().GetCreateTable().GetTableDef()
+	legacy := proto.Clone(current).(*planpb.TableDef)
+	changed := false
+	require.NoError(t, planpb.VisitExprTree(legacy.Cols[0].Default.Expr, func(expr *planpb.Expr) error {
+		if fn := expr.GetF(); fn != nil && fn.Func != nil && fn.Func.ObjName == "unix_timestamp" {
+			id, overload := function.DecodeOverloadID(fn.Func.Obj)
+			require.Equal(t, int32(function.UNIX_TIMESTAMP), id)
+			require.Equal(t, int32(6), overload)
+			fn.Func.Obj = function.EncodeOverloadID(id, 2)
+			changed = true
+		}
+		return nil
+	}))
+	require.True(t, changed)
+	encoded, err := proto.Marshal(legacy)
+	require.NoError(t, err)
+	var persisted planpb.TableDef
+	require.NoError(t, proto.Unmarshal(encoded, &persisted))
+	before := proto.Clone(&persisted)
+	restored, changed, err := RecoverTableDumpV1Bindings(compiler, &persisted)
+	require.NoError(t, err)
+	require.False(t, changed)
+	require.Nil(t, restored)
+	require.True(t, proto.Equal(before, &persisted))
+	forged := proto.Clone(&persisted).(*planpb.TableDef)
+	forged.Cols[0].Default.Expr.Typ.Scale++
+	_, _, err = RecoverTableDumpV1Bindings(compiler, forged)
+	require.ErrorContains(t, err, "cannot verify bound default expression")
+	_, _, err = RecoverTableDumpV1Bindings(compiler, current)
+	require.ErrorContains(t, err, "legacy table dump cannot verify persisted expression bindings")
+}
+
 func TestTableDumpV1UnixTimestampDatetimeRemainsSensitive(t *testing.T) {
 	proc := newPlanTestProcess(t)
 	proc.GetSessionInfo().TimeZone = time.UTC

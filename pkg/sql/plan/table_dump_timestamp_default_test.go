@@ -618,6 +618,41 @@ func TestTableDumpCurrentMonthAbbrevLargeExpressionNearZoneBoundary(t *testing.T
 	require.True(t, proto.Equal(before, def))
 }
 
+func TestTableDumpHistoricalJapaneseLargeExpressionNonHourZone(t *testing.T) {
+	proc := newPlanTestProcess(t)
+	proc.GetSessionInfo().TimeZone = time.FixedZone("creation zone", 13*3600+47*60)
+	proc.GetSessionInfo().LCTimeNames = "ja_JP"
+	compiler := NewMockCompilerContext(false, proc)
+	compiler.ResolveVariableFunc = func(name string, _, _ bool) (any, error) {
+		switch name {
+		case "lc_time_names":
+			return proc.GetSessionInfo().LCTimeNames, nil
+		case "div_precision_increment":
+			return int64(0), nil
+		case "explicit_defaults_for_timestamp":
+			return true, nil
+		}
+		return "", nil
+	}
+	defaultSQL := "concat(date_format(from_unixtime(1709251200), '%b %Y-%m-%d %H:%i')" +
+		strings.Repeat(", 'x'", 80) + ")"
+	stmt, err := mysql.ParseOne(t.Context(), "create table t(a varchar(2048) default ("+defaultSQL+"))", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	built, err := BuildPlan(compiler, stmt, false, nil)
+	require.NoError(t, err)
+	legacy := proto.Clone(built.GetDdl().GetCreateTable().GetTableDef()).(*planpb.TableDef)
+	value := legacy.Cols[0].Default.Expr.GetLit().GetSval()
+	require.Contains(t, value, " 3月 2024-03-01 13:47")
+	legacy.Cols[0].Default.Expr.GetLit().Value = &planpb.Literal_Sval{Sval: strings.Replace(value, " 3月", "3月", 1)}
+	before := proto.Clone(legacy)
+	proc.GetSessionInfo().TimeZone = time.UTC
+	proc.GetSessionInfo().LCTimeNames = "en_US"
+	_, err = AnalyzeTableDumpBindings(compiler, legacy, legacy)
+	require.NoError(t, err)
+	require.True(t, proto.Equal(before, legacy))
+}
+
 func TestTableDumpGermanDefaultNearZoneBoundaryWithinBudget(t *testing.T) {
 	for _, verb := range []string{"%M", "%b"} {
 		t.Run(verb, func(t *testing.T) {
