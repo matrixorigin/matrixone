@@ -1,4 +1,4 @@
-// Copyright 2021 Matrix Origin
+// Copyright 2026 Matrix Origin
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,13 +18,11 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/url"
 	"os"
-	"path"
 	"path/filepath"
 	"reflect"
-	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -40,40 +38,39 @@ import (
 )
 
 const (
-	spillCleanupDir      = "cn-spill-cleanup"
-	spillCleanupInterval = 10 * time.Second
-	spillRecordTimeout   = 5 * time.Second
-	spillRecordMaxKeys   = 1000
-	spillRecordPageSize  = 64
-	spillRecordMaxBytes  = spillRecordMaxKeys * (objectio.NameStringLen + 1)
+	// FileService.ParsePath rejects '#', including in local SQL export paths.
+	spillCleanupDirPrefix = "#cn-spill-cleanup-"
+	spillCleanupInterval  = 10 * time.Second
+	spillCleanupPageSize  = 64
+	// An empty marker's execute bit distinguishes it from files created
+	// through SQL exports, including paths that reach the same directory.
+	spillMarkerMode = 0o500
 )
 
 type cnSpillCleanup struct {
-	local  fileservice.FileService
 	shared fileservice.FileService
-	prefix string
 	dir    string
 
-	mu      sync.Mutex
-	pending []spillCleanupRecord
-	blocked atomic.Bool
-
-	// Only the cleanup worker reads or updates these cursors.
-	sharedAfter string
-	localAfter  string
+	mu         sync.Mutex
+	pending    []string
+	generation uint64
+	marking    int
+	blocked    atomic.Bool
 }
 
-type spillCleanupRecord struct {
-	name string
-	data []byte
-}
-
-// StartCNS3Cleanup replays unpublished spill records from the shared store.
-// The CN metadata filesystem can also hold records until shared storage recovers.
+// StartCNS3Cleanup retries abandoned spills using markers on the CN metadata
+// disk. The shared store is available to SQL exporters and cannot authorize
+// deletion of object files.
 func (srv *Server) StartCNS3Cleanup(st *stopper.Stopper, serviceID string, local, shared fileservice.FileService) error {
-	cleanup := &cnSpillCleanup{local: local, shared: shared, prefix: path.Join(spillCleanupDir, serviceID)}
+	cleanup := &cnSpillCleanup{shared: shared}
 	if local, ok := local.(interface{ RootPath() string }); ok {
-		cleanup.dir = filepath.Join(local.RootPath(), filepath.FromSlash(cleanup.prefix))
+		cleanup.dir = filepath.Join(local.RootPath(), spillCleanupDirPrefix+url.PathEscape(serviceID))
+		// Reserve the private path before starting the SQL listeners.
+		if err := cleanup.makeLocalDir(); errors.Is(err, os.ErrExist) {
+			cleanup.blocked.Store(true)
+		} else if err != nil {
+			logutil.Warn("failed to reserve CN spill cleanup directory", zap.Error(err))
+		}
 	}
 	if err := st.RunNamedTask("cn-spill-cleanup", cleanup.run); err != nil {
 		return err
@@ -82,15 +79,14 @@ func (srv *Server) StartCNS3Cleanup(st *stopper.Stopper, serviceID string, local
 	return nil
 }
 
-// WithCNS3SpillCleanup stops new uploads while the CN holds cleanup keys
-// that it could neither delete nor record. Already admitted spills keep their
-// owner until they finish. Reads and spill-free writes can continue.
+// WithCNS3SpillCleanup stops new uploads while abandoned spill objects await
+// deletion so the cleanup backlog cannot fill the CN metadata disk.
 func WithCNS3SpillCleanup(serviceID string) ioutil.SinkerOption {
 	srv := GetServer(serviceID)
 	if srv == nil || srv.spillCleanup == nil {
-		return ioutil.WithSpillCheck(nil)
+		return ioutil.WithSpillCleanup(nil, nil)
 	}
-	return ioutil.WithSpillCheck(srv.spillCleanup.checkSpill)
+	return ioutil.WithSpillCleanup(srv.spillCleanup.checkSpill, srv.spillCleanup.remember)
 }
 
 func (c *cnSpillCleanup) checkSpill() error {
@@ -100,8 +96,7 @@ func (c *cnSpillCleanup) checkSpill() error {
 	return nil
 }
 
-// FlushCNS3Cleanup makes one bounded attempt to retire the in-memory fallback.
-// The CN calls it after stopping the worker and draining pipeline owners.
+// FlushCNS3Cleanup retries the in-memory fallback after pipeline owners stop.
 func (srv *Server) FlushCNS3Cleanup() error {
 	if srv == nil || srv.spillCleanup == nil {
 		return nil
@@ -113,7 +108,6 @@ func (srv *Server) FlushCNS3Cleanup() error {
 
 func (c *cnSpillCleanup) remember(fs fileservice.FileService, stats []objectio.ObjectStats) error {
 	if services, ok := fs.(*fileservice.FileServices); ok {
-		// Unqualified object names are stored in the default service.
 		var err error
 		if fs, err = fileservice.Get[fileservice.FileService](services, services.Name()); err != nil {
 			return err
@@ -123,105 +117,156 @@ func (c *cnSpillCleanup) remember(fs fileservice.FileService, stats []objectio.O
 		return moerr.NewInternalErrorNoCtx("cannot defer spill cleanup for a different file service")
 	}
 
+	names := make([]string, len(stats))
+	for i := range stats {
+		names[i] = stats[i].ObjectName().String()
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	c.mu.Lock()
+	c.generation++
+	c.marking++
+	c.blocked.Store(true)
+	c.mu.Unlock()
 	ctx, cancel := context.WithTimeoutCause(context.Background(), spillCleanupInterval, moerr.CauseCleanUpUselessFiles)
-	defer cancel()
-	var journalErr error
-	for chunk := range slices.Chunk(stats, spillRecordMaxKeys) {
-		var names strings.Builder
-		for i := range chunk {
-			names.WriteString(chunk[i].ObjectName().String())
-			names.WriteByte('\n')
-		}
-		record := spillCleanupRecord{name: uuid.NewString() + ".names", data: []byte(names.String())}
-		if journalErr == nil {
-			journalErr = c.storeRecord(ctx, record)
-			if journalErr == nil {
-				continue
-			}
-		}
-
-		// Keep only compact keys after a failed record write. Close releases
-		// the writer and its buffers once the CN accepts these keys.
-		c.mu.Lock()
-		c.pending = append(c.pending, record)
-		c.blocked.Store(true)
-		c.mu.Unlock()
-		logutil.Warn("CN retained unpublished spill keys in memory",
-			zap.String("objects", names.String()), zap.Error(journalErr))
+	err := c.storeLocal(ctx, names)
+	cancel()
+	c.mu.Lock()
+	c.marking--
+	if err != nil {
+		c.pending = append(c.pending, names...)
+	}
+	c.mu.Unlock()
+	if err != nil {
+		logutil.Warn("CN retained unpublished spill keys in memory", zap.Int("objects", len(names)), zap.Error(err))
 	}
 	return nil
 }
 
-func (c *cnSpillCleanup) storeRecord(ctx context.Context, record spillCleanupRecord) error {
-	err := writeSpillCleanupRecord(ctx, c.shared, spillCleanupDir, record)
-	if err == nil {
+func (c *cnSpillCleanup) storeLocal(ctx context.Context, names []string) error {
+	if len(names) == 0 {
 		return nil
 	}
-	// LOCAL can be discarded with the CN. Keep the in-memory owner and
-	// upload gate until SHARED accepts the record or the objects are deleted.
-	return errors.Join(err, writeSpillCleanupRecord(ctx, c.local, c.prefix, record))
-}
-
-func writeSpillCleanupRecord(ctx context.Context, fs fileservice.FileService, prefix string, record spillCleanupRecord) error {
-	ctx, cancel := context.WithTimeoutCause(ctx, spillRecordTimeout, moerr.CauseCleanUpUselessFiles)
-	defer cancel()
-	err := fs.Write(ctx, fileservice.IOVector{
-		FilePath: path.Join(prefix, record.name),
-		Entries:  []fileservice.IOEntry{{Size: int64(len(record.data)), Data: record.data}},
-	})
-	// Retries and local promotion reuse the same immutable, randomly named record.
-	if moerr.IsMoErrCode(err, moerr.ErrFileAlreadyExists) {
-		return nil
+	if c.dir == "" {
+		return moerr.NewInternalErrorNoCtx("CN spill cleanup has no local metadata directory")
 	}
-	return err
+	if err := c.makeLocalDir(); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	root, err := c.openLocal()
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	for _, name := range names {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		if !validSpillObjectName(name) {
+			return moerr.NewInternalErrorNoCtx("invalid unpublished spill name")
+		}
+		f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, spillMarkerMode)
+		if errors.Is(err, os.ErrExist) {
+			info, statErr := root.Lstat(name)
+			if statErr == nil && isSpillMarker(info) {
+				f, err = root.Open(name)
+			}
+		} else if err == nil {
+			// The execute bit is part of the marker format. A restrictive
+			// umask can mask it at creation time.
+			if err := f.Chmod(spillMarkerMode); err != nil {
+				return errors.Join(err, f.Close(), root.Remove(name))
+			}
+		}
+		if err != nil {
+			return err
+		}
+		if err := errors.Join(f.Sync(), f.Close()); err != nil {
+			return err
+		}
+	}
+	dir, err := root.Open(".")
+	if err != nil {
+		return err
+	}
+	if err := errors.Join(dir.Sync(), dir.Close()); err != nil {
+		return err
+	}
+	parent, err := os.Open(filepath.Dir(c.dir))
+	if err != nil {
+		return err
+	}
+	return errors.Join(parent.Sync(), parent.Close())
 }
 
-func (c *cnSpillCleanup) retryPending(ctx context.Context) error {
+func (c *cnSpillCleanup) makeLocalDir() error {
+	if err := os.Mkdir(c.dir, 0o700); err != nil {
+		return err
+	}
+	if err := os.Chmod(c.dir, 0o700); err != nil {
+		return errors.Join(err, os.Remove(c.dir))
+	}
+	return nil
+}
+
+func (c *cnSpillCleanup) openLocal() (*os.Root, error) {
+	info, err := os.Lstat(c.dir)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() || info.Mode().Perm() != 0o700 {
+		return nil, moerr.NewInternalErrorNoCtx("invalid CN spill cleanup directory")
+	}
+	return os.OpenRoot(c.dir)
+}
+
+func (c *cnSpillCleanup) retryPending(ctx context.Context) (err error) {
 	c.mu.Lock()
 	pending := c.pending
 	c.pending = nil
 	c.mu.Unlock()
-
-	// One drainer runs at a time. Leave the upload gate closed while keys
-	// are in this local slice, including when Close adds another batch.
+	if len(pending) == 0 {
+		return nil
+	}
+	failed := pending[:0]
 	defer func() {
 		c.mu.Lock()
+		c.pending = append(c.pending, failed...)
 		c.pending = append(c.pending, pending...)
-		c.blocked.Store(len(c.pending) > 0)
 		c.mu.Unlock()
 	}()
 
+	storeCtx, cancel := context.WithTimeoutCause(ctx, spillCleanupInterval, moerr.CauseCleanUpUselessFiles)
+	storeErr := c.storeLocal(storeCtx, pending)
+	cancel()
+	if storeErr == nil {
+		pending = nil
+		return nil
+	}
 	for len(pending) > 0 {
-		if err := ctx.Err(); err != nil {
-			return context.Cause(ctx)
+		if ctx.Err() != nil {
+			return errors.Join(err, context.Cause(ctx))
 		}
-		record := pending[0]
-		writeErr := c.storeRecord(ctx, record)
-		if writeErr != nil {
-			deleteCtx, cancel := context.WithTimeoutCause(ctx, spillCleanupInterval, moerr.CauseCleanUpUselessFiles)
-			_, deleteErr := ioutil.DeleteUnpublishedObjects(deleteCtx, c.shared, strings.Fields(string(record.data))...)
-			cancel()
-			if deleteErr != nil {
-				return errors.Join(writeErr, deleteErr)
+		name := pending[0]
+		pending[0] = ""
+		pending = pending[1:]
+		if deleteErr := c.deleteObject(ctx, name); deleteErr != nil {
+			failed = append(failed, name)
+			if err == nil {
+				err = errors.Join(storeErr, deleteErr)
 			}
 		}
-		pending[0] = spillCleanupRecord{}
-		pending = pending[1:]
 	}
-	return nil
+	return err
 }
 
 func (c *cnSpillCleanup) run(ctx context.Context) {
 	ticker := time.NewTicker(spillCleanupInterval)
 	defer ticker.Stop()
 	for {
-		if err := c.retryPending(ctx); err != nil && ctx.Err() == nil {
+		if err := c.replay(ctx); err != nil && ctx.Err() == nil {
 			logutil.Warn("CN spill keys retained for retry", zap.Error(err))
-		}
-		if !c.blocked.Load() {
-			c.sweepLocal(ctx)
-			// Only abandoned keys are recorded here, so any CN can replay them.
-			c.sweepListedRecords(ctx, c.shared, spillCleanupDir, &c.sharedAfter, false)
 		}
 		select {
 		case <-ctx.Done():
@@ -231,139 +276,94 @@ func (c *cnSpillCleanup) run(ctx context.Context) {
 	}
 }
 
-func (c *cnSpillCleanup) sweepLocal(ctx context.Context) {
-	if c.dir == "" {
-		c.sweepListedRecords(ctx, c.local, c.prefix, &c.localAfter, true)
-		return
+func (c *cnSpillCleanup) replay(ctx context.Context) error {
+	c.mu.Lock()
+	generation, marking := c.generation, c.marking
+	c.mu.Unlock()
+	err := c.retryPending(ctx)
+	if c.sweepLocal(ctx) && marking == 0 {
+		c.mu.Lock()
+		// A writer may have added a marker after the scan reached its slot.
+		if generation == c.generation && len(c.pending) == 0 {
+			c.blocked.Store(false)
+		}
+		c.mu.Unlock()
 	}
+	return err
+}
 
-	// Read the disk-backed directory incrementally so an outage backlog does
-	// not have to fit on the Go heap.
-	dir, err := os.Open(c.dir)
-	if os.IsNotExist(err) {
-		return
+func (c *cnSpillCleanup) sweepLocal(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if c.dir == "" {
+		return true
+	}
+	root, err := c.openLocal()
+	if errors.Is(err, os.ErrNotExist) {
+		return true
 	}
 	if err != nil {
 		logutil.Warn("failed to open CN spill cleanup directory", zap.Error(err))
-		return
+		return false
+	}
+	defer root.Close()
+	dir, err := root.Open(".")
+	if err != nil {
+		logutil.Warn("failed to open CN spill cleanup directory", zap.Error(err))
+		return false
 	}
 	defer dir.Close()
+	drained := true
 	for ctx.Err() == nil {
-		entries, err := dir.ReadDir(64)
+		entries, err := dir.ReadDir(spillCleanupPageSize)
 		for _, entry := range entries {
-			if c.blocked.Load() {
-				return
+			if ctx.Err() != nil {
+				return false
 			}
-			if entry.Type().IsRegular() {
-				info, err := c.local.StatFile(ctx, path.Join(c.prefix, entry.Name()))
-				if err == nil {
-					c.sweepFile(ctx, c.local, c.prefix, entry.Name(), info.Size, true)
+			name := entry.Name()
+			if !validSpillObjectName(name) {
+				continue
+			}
+			info, statErr := entry.Info()
+			if statErr != nil {
+				drained = drained && errors.Is(statErr, os.ErrNotExist)
+				continue
+			}
+			if !isSpillMarker(info) {
+				continue
+			}
+			deleteErr := c.deleteObject(ctx, name)
+			if deleteErr == nil {
+				deleteErr = root.Remove(name)
+				if errors.Is(deleteErr, os.ErrNotExist) {
+					continue
 				}
+			}
+			if deleteErr != nil {
+				drained = false
+				logutil.Warn("CN spill marker retained for retry", zap.String("object", name), zap.Error(deleteErr))
 			}
 		}
 		if err != nil {
 			if !errors.Is(err, io.EOF) {
-				logutil.Warn("failed to list CN spill cleanup records", zap.Error(err))
+				logutil.Warn("failed to list CN spill markers", zap.Error(err))
+				return false
 			}
-			return
+			return drained
 		}
 	}
+	return false
 }
 
-func (c *cnSpillCleanup) sweepListedRecords(ctx context.Context, fs fileservice.FileService, prefix string, after *string, local bool) {
-	listCtx, cancel := context.WithTimeoutCause(ctx, spillCleanupInterval, moerr.CauseCleanUpUselessFiles)
-	defer cancel()
-
-	// FileService.List can hold a read lock until iteration finishes. Collect
-	// a bounded page first, then perform reads and deletes outside the iterator.
-	// Use a name cursor so records that fail repeatedly cannot starve later ones.
-	page := make([]fileservice.DirEntry, 0, spillRecordPageSize)
-	for entry, err := range fs.List(listCtx, prefix) {
-		if c.blocked.Load() || ctx.Err() != nil {
-			return
-		}
-		if err != nil {
-			logutil.Warn("failed to list CN spill cleanup records", zap.String("directory", prefix), zap.Error(err))
-			break
-		}
-		if entry.IsDir || entry.Name <= *after {
-			continue
-		}
-		index, found := slices.BinarySearchFunc(page, entry.Name, func(candidate fileservice.DirEntry, name string) int {
-			return strings.Compare(candidate.Name, name)
-		})
-		if found || index == spillRecordPageSize {
-			continue
-		}
-		if len(page) == spillRecordPageSize {
-			page = page[:spillRecordPageSize-1]
-		}
-		page = slices.Insert(page, index, *entry)
-	}
-
-	for _, entry := range page {
-		if c.blocked.Load() || ctx.Err() != nil {
-			return
-		}
-		c.sweepFile(ctx, fs, prefix, entry.Name, entry.Size, local)
-		*after = entry.Name
-	}
-	if len(page) < spillRecordPageSize {
-		*after = ""
-	}
-}
-
-func (c *cnSpillCleanup) sweepFile(ctx context.Context, fs fileservice.FileService, prefix, name string, size int64, local bool) {
-	id, ok := strings.CutSuffix(name, ".names")
-	if !ok || len(id) != 36 || uuid.Validate(id) != nil || ctx.Err() != nil {
-		return
-	}
-	if size <= 0 || size > spillRecordMaxBytes {
-		logutil.Warn("invalid CN spill cleanup record size", zap.String("record", name), zap.Int64("size", size))
-		return
-	}
+func (c *cnSpillCleanup) deleteObject(ctx context.Context, name string) error {
 	ctx, cancel := context.WithTimeoutCause(ctx, spillCleanupInterval, moerr.CauseCleanUpUselessFiles)
 	defer cancel()
-	record := fileservice.IOVector{
-		FilePath: path.Join(prefix, name),
-		Entries:  []fileservice.IOEntry{{Size: size}},
-	}
-	defer record.Release()
-	if err := fs.Read(ctx, &record); err != nil {
-		if !moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
-			logutil.Warn("failed to read CN spill cleanup record", zap.String("record", name), zap.Error(err))
-		}
-		return
-	}
+	return c.shared.Delete(fileservice.WithHDFSOperationDeadline(ctx), name)
+}
 
-	data := record.Entries[0].Data
-	keys := strings.Fields(string(data))
-	if len(keys) == 0 || len(keys) > spillRecordMaxKeys {
-		logutil.Warn("invalid CN spill cleanup record", zap.String("record", name))
-		return
-	}
-	for _, key := range keys {
-		if !validSpillObjectName(key) {
-			logutil.Warn("invalid object name in CN spill cleanup record", zap.String("record", name))
-			return
-		}
-	}
-	// Promote a local record even while object deletion is unavailable. The
-	// same marker may already exist if a previous promotion lost its reply.
-	if local && writeSpillCleanupRecord(ctx, c.shared, spillCleanupDir, spillCleanupRecord{name: name, data: data}) == nil {
-		if err := fs.Delete(ctx, record.FilePath); err != nil {
-			logutil.Warn("failed to remove promoted CN spill cleanup record", zap.String("record", name), zap.Error(err))
-		}
-		return
-	}
-
-	_, err := ioutil.DeleteUnpublishedObjects(ctx, c.shared, keys...)
-	if err == nil {
-		err = fs.Delete(ctx, record.FilePath)
-	}
-	if err != nil {
-		logutil.Warn("CN spill cleanup record retained for retry", zap.String("record", name), zap.Error(err))
-	}
+func isSpillMarker(info os.FileInfo) bool {
+	return info.Mode().IsRegular() && info.Mode().Perm() == spillMarkerMode && info.Size() == 0
 }
 
 func validSpillObjectName(name string) bool {

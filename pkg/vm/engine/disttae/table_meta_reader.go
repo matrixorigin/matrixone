@@ -453,7 +453,7 @@ func (r *TableMetaReader) collectDataOfAObjsAndInMem(
 		if dataReader != nil {
 			dataReader.Close()
 		}
-		s3Writer.CloseForService(r.table.getTxn().proc.GetService())
+		s3Writer.Close()
 	}()
 
 	source, err := NewLocalDataSource(
@@ -520,7 +520,7 @@ func (r *TableMetaReader) collectTombstoneOfAObjsAndInMem(
 		if iter != nil {
 			iter.Close()
 		}
-		s3Writer.CloseForService(r.table.getTxn().proc.GetService())
+		s3Writer.Close()
 
 		if tombstoneReader != nil {
 			tombstoneReader.Close()

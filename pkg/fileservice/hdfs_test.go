@@ -16,16 +16,20 @@ package fileservice
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net"
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/colinmarc/hdfs/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -230,4 +234,64 @@ func TestHDFSDeleteRequiresAbsenceAfterSDKSuccess(t *testing.T) {
 	client.skip = ""
 	require.NoError(t, h.Delete(t.Context(), "file"))
 	require.Empty(t, client.files)
+}
+
+func TestHDFSExistsCancelsInFlightNameNodeRPC(t *testing.T) {
+	clientConn, nameNode := net.Pipe()
+	t.Cleanup(func() { _ = clientConn.Close() })
+	t.Cleanup(func() { _ = nameNode.Close() })
+	// Leave the RPC unanswered after receiving the handshake and request.
+	requestRead := make(chan error, 1)
+	go func() {
+		_, err := io.CopyN(io.Discard, nameNode, 7) // Hadoop RPC handshake header
+		for range 2 {
+			if err != nil {
+				break
+			}
+			var length uint32
+			if err = binary.Read(nameNode, binary.BigEndian, &length); err == nil {
+				_, err = io.CopyN(io.Discard, nameNode, int64(length))
+			}
+		}
+		requestRead <- err
+	}()
+	var dials atomic.Int32
+	client := &HDFS{
+		rootPath: "/root",
+		clientOptions: &hdfs.ClientOptions{
+			Addresses: []string{"namenode:8020"},
+			User:      "mo",
+			NamenodeDialFunc: func(context.Context, string, string) (net.Conn, error) {
+				if dials.Add(1) == 1 {
+					return nil, os.ErrDeadlineExceeded
+				}
+				return clientConn, nil
+			},
+		},
+	}
+	guard, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	t.Cleanup(stop)
+	ctx, cancel := context.WithCancel(WithHDFSOperationDeadline(t.Context()))
+	t.Cleanup(cancel)
+	result := make(chan error, 1)
+	go func() {
+		_, err := client.Exists(ctx, "spill")
+		result <- err
+	}()
+	select {
+	case err := <-requestRead:
+		require.NoError(t, err)
+	case err := <-result:
+		t.Fatalf("existence check failed before retrying the NameNode connection: %v", err)
+	case <-guard.Done():
+		t.Fatal("NameNode did not receive the existence check")
+	}
+	require.Equal(t, int32(2), dials.Load())
+	cancel()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-guard.Done():
+		t.Fatal("existence check still waits for a NameNode response after cancellation")
+	}
 }

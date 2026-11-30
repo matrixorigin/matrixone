@@ -99,10 +99,11 @@ func WithUnpublishedRunCleanup() SinkerOption {
 	}
 }
 
-// WithSpillCheck checks whether a new unpublished spill can start.
-func WithSpillCheck(check func() error) SinkerOption {
+// WithSpillCleanup binds admission and failed terminal cleanup to the same owner.
+func WithSpillCleanup(check func() error, accept func(fileservice.FileService, []objectio.ObjectStats) error) SinkerOption {
 	return func(sinker *Sinker) {
 		sinker.config.spillCheck = check
+		sinker.config.spillCleanup = accept
 	}
 }
 
@@ -405,6 +406,7 @@ type Sinker struct {
 		byteBoundedRuns  bool
 		cleanupFailedRun bool
 		spillCheck       func() error
+		spillCleanup     func(fileservice.FileService, []objectio.ObjectStats) error
 	}
 	fSinker struct {
 		executor FileSinker
@@ -712,7 +714,7 @@ func (sinker *Sinker) cleanupUnpublishedRun(ctx context.Context) error {
 		ctx, failedRunCleanupTimeout, moerr.CauseCleanUpUselessFiles,
 	)
 	defer cancel()
-	_, err := DeleteUnpublishedObjects(cleanupCtx, sinker.fs, names...)
+	_, err := DeleteUnpublishedObjects(fileservice.WithHDFSOperationDeadline(cleanupCtx), sinker.fs, names...)
 	if err != nil {
 		logutil.Error("failed to clean unpublished run objects",
 			zap.Int("objectCount", len(names)),
@@ -810,6 +812,11 @@ func (sinker *Sinker) drainPipeline() error {
 }
 
 func (sinker *Sinker) trySpill(ctx context.Context) error {
+	if sinker.config.cleanupFailedRun && sinker.runSizeLimit() > 0 {
+		// Let cancellation stop the HDFS metadata lookup before a bounded
+		// upload begins. The pinned SDK still owns a write once it starts.
+		ctx = fileservice.WithHDFSOperationDeadline(ctx)
+	}
 	spillStart := time.Now()
 	defer func() {
 		atomic.AddInt64(&sinker.timing.spillCount, 1)
@@ -1112,6 +1119,7 @@ func (sinker *Sinker) Write(
 	limit := sinker.runSizeLimit()
 	inputSize := 0
 	wholeInputFits := false
+	wholeCopySize := math.MaxInt
 	if limit > 0 {
 		if sinker.config.cleanupFailedRun {
 			defer sinker.cleanupRunOnFailure(ctx, &err, &completed)
@@ -1119,6 +1127,9 @@ func (sinker *Sinker) Write(
 		inputSize = materializedBatchSize(data)
 		wholeInputFits = inputSize != math.MaxInt && sinker.staged.inMemorySize <= limit &&
 			inputSize <= limit-sinker.staged.inMemorySize
+		if !wholeInputFits && sinker.schema.sortKeyIdx < 0 && data.RowCount() <= objectio.BlockMaxRows {
+			wholeCopySize = wholeRunCopySize(data)
+		}
 	}
 	defer func() {
 		if curr != nil {
@@ -1165,6 +1176,10 @@ func (sinker *Sinker) Write(
 					beforeAppend = curr.Size()
 					measureAppend = true
 				}
+			} else if offset == 0 && toAdd == data.RowCount() && wholeCopySize < math.MaxInt && wholeCopySize <= remaining {
+				// Unsorted spills serialize the copied vector directly. Preserve
+				// aliases when the whole copy fits rather than expanding them.
+				addedBound = wholeCopySize
 			} else {
 				toAdd, addedBound = boundedRunRows(data, offset, toAdd, remaining)
 				if toAdd == 0 {
@@ -1505,16 +1520,16 @@ func (sinker *Sinker) Close() error {
 
 // TransferFailedCloseCleanup hands off only unpublished objects left by a
 // terminal Close. The caller retains ownership if the handoff fails.
-func (sinker *Sinker) TransferFailedCloseCleanup(accept func(fileservice.FileService, []objectio.ObjectStats) error) error {
-	if !sinker.closed || len(sinker.staged.persisted) == 0 {
-		return nil
+func (sinker *Sinker) TransferFailedCloseCleanup() (bool, error) {
+	if !sinker.closed || len(sinker.staged.persisted) == 0 || sinker.config.spillCleanup == nil {
+		return false, nil
 	}
-	if err := accept(sinker.fs, sinker.staged.persisted); err != nil {
-		return err
+	if err := sinker.config.spillCleanup(sinker.fs, sinker.staged.persisted); err != nil {
+		return false, err
 	}
 	sinker.staged.persisted = nil
 	sinker.fs = nil
-	return nil
+	return true, nil
 }
 
 // A failed run remains aborted until Reset starts retirement. If storage was

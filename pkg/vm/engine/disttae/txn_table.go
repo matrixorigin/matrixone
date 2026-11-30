@@ -1969,7 +1969,7 @@ func (tbl *txnTable) rewriteObjectByDeletion(
 		colexec.WithCNS3SpillCleanup(proc.GetService()),
 	)
 
-	defer s3Writer.CloseForService(proc.GetService())
+	defer s3Writer.Close()
 
 	var (
 		bat      *batch.Batch

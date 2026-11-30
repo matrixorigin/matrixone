@@ -236,6 +236,48 @@ func TestWholeAliasedBatchSpillReadback(t *testing.T) {
 	}
 }
 
+func TestUnsortedSpillPreservesSharedVarlenaPayload(t *testing.T) {
+	ctx := t.Context()
+	fs := testutil.NewSharedFS()
+	t.Cleanup(func() { fs.Close(context.Background()) })
+	mp := mpool.MustNewZero()
+	attrs := []string{"payload"}
+	typs := []types.Type{types.T_text.ToType()}
+	const rows, target = 32, 2048
+	payload := []byte(strings.Repeat("v", 700))
+	constant, err := vector.NewConstBytes(typs[0], payload, rows, mp)
+	require.NoError(t, err)
+	defer constant.Free(mp)
+	input := batch.NewWithSchema(false, attrs, typs)
+	defer input.Clean(mp)
+	require.NoError(t, input.Vecs[0].UnionBatch(constant, 0, rows, nil, mp))
+	input.SetRowCount(rows)
+	require.Less(t, input.Size(), target)
+	require.Greater(t, materializedBatchSize(input), target)
+
+	sink := NewSinker(-1, attrs, typs, NewFSinkerImplFactory([]uint16{0}, -1, false, false, 0), mp, fs,
+		WithMemorySizeThreshold(target), WithByteBoundedRuns(), WithTailSizeCap(0))
+	defer sink.Close()
+	require.NoError(t, sink.Write(ctx, input))
+	require.NoError(t, sink.Sync(ctx))
+	stats, _ := sink.GetResult()
+	require.Len(t, stats, 1)
+	objectio.ForeachBlkInObjStatsList(false, nil, func(info objectio.BlockInfo, _ objectio.BlockObject) bool {
+		loc := objectio.Location(info.MetaLoc[:])
+		reader, err := NewObjectReader(fs, loc)
+		require.NoError(t, err)
+		got, release, err := reader.LoadColumns(ctx, []uint16{0}, typs, loc.ID(), mp)
+		require.NoError(t, err)
+		defer release()
+		require.Equal(t, rows, got.RowCount())
+		require.Equal(t, len(payload), len(got.Vecs[0].GetArea()))
+		for row := range rows {
+			require.Equal(t, payload, got.Vecs[0].GetBytesAt(row))
+		}
+		return true
+	}, stats[0])
+}
+
 func TestSortedRunAvoidsCopyingDeadArea(t *testing.T) {
 	for _, rows := range []int{1, 2} {
 		t.Run(fmt.Sprintf("rows=%d", rows), func(t *testing.T) {

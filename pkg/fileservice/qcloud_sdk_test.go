@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -159,6 +160,7 @@ func TestQCloudSDKCopyObject(t *testing.T) {
 func TestQCloudDeleteReturnsBulkObjectErrors(t *testing.T) {
 	var fail atomic.Bool
 	fail.Store(true)
+	var tailBatches atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || !r.URL.Query().Has("delete") {
 			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
@@ -166,6 +168,17 @@ func TestQCloudDeleteReturnsBulkObjectErrors(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/xml")
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if bytes.Contains(body, []byte("<Key>tail</Key>")) {
+			tailBatches.Add(1)
+			_, _ = io.WriteString(w, "<DeleteResult/>")
+			return
+		}
 		if fail.Load() {
 			_, _ = io.WriteString(w, `<DeleteResult><Deleted><Key>deleted</Key></Deleted><Error><Key>pending</Key><Code>AccessDenied</Code><Message>rejected</Message></Error></DeleteResult>`)
 			return
@@ -175,12 +188,15 @@ func TestQCloudDeleteReturnsBulkObjectErrors(t *testing.T) {
 	t.Cleanup(server.Close)
 	sdk := newTestCOSClient(t, server)
 	ctx := context.Background()
+	keys := append(slices.Repeat([]string{"deleted"}, 999), "pending", "tail")
 
-	err := sdk.Delete(ctx, "deleted", "pending")
+	err := sdk.Delete(ctx, keys...)
 	require.ErrorContains(t, err, "pending")
 	require.ErrorContains(t, err, "AccessDenied")
+	require.Equal(t, int32(1), tailBatches.Load())
 	fail.Store(false)
-	require.NoError(t, sdk.Delete(ctx, "deleted", "pending"))
+	require.NoError(t, sdk.Delete(ctx, keys...))
+	require.Equal(t, int32(2), tailBatches.Load())
 }
 
 func TestQCloudSDKWriteRetriesSeekablePut(t *testing.T) {

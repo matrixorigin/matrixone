@@ -36,6 +36,21 @@ func multiplyRunBytes(a, b int) int {
 	return a * b
 }
 
+// wholeRunCopySize bounds a single UnionWindow over the entire input.
+// The whole-vector copy preserves shared varlena payloads.
+func wholeRunCopySize(bat *batch.Batch) int {
+	rows := bat.RowCount()
+	size := 0
+	for _, vec := range bat.Vecs {
+		if !vec.IsConst() && vec.Length() != rows {
+			return math.MaxInt
+		}
+		size = addRunBytes(size, multiplyRunBytes(rows, vec.GetType().TypeSize()))
+		size = addRunBytes(size, len(vec.GetArea()))
+	}
+	return size
+}
+
 // materializedBatchSize bounds both the staged area and the size after merge
 // expands shared values. Use a per-vector maximum: different columns may have
 // dead area and shared descriptors, respectively. The bound travels with the

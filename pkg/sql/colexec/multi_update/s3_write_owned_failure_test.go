@@ -148,15 +148,7 @@ func (s cleanupTestLockService) GetConfig() lockservice.Config {
 
 type cleanupTestSharedFS struct {
 	fileservice.FileService
-	failDelete  atomic.Bool
-	failJournal atomic.Bool
-}
-
-func (f *cleanupTestSharedFS) Write(ctx context.Context, vector fileservice.IOVector) error {
-	if f.failJournal.Load() && strings.HasPrefix(vector.FilePath, "cn-spill-cleanup/") {
-		return errors.New("injected shared journal outage")
-	}
-	return f.FileService.Write(ctx, vector)
+	failDelete atomic.Bool
 }
 
 func (f *cleanupTestSharedFS) Delete(ctx context.Context, names ...string) error {
@@ -166,31 +158,7 @@ func (f *cleanupTestSharedFS) Delete(ctx context.Context, names ...string) error
 	return f.FileService.Delete(ctx, names...)
 }
 
-type cleanupTestLocalFS struct {
-	*fileservice.LocalFS
-	failWrite atomic.Bool
-}
-
-func (f *cleanupTestLocalFS) Write(ctx context.Context, vector fileservice.IOVector) error {
-	if f.failWrite.Load() {
-		return errors.New("injected local metadata outage")
-	}
-	return f.LocalFS.Write(ctx, vector)
-}
-
 func TestMultiUpdateFreeRetriesUnpublishedSpillAfterCNRestart(t *testing.T) {
-	t.Run("replacement-with-fresh-local-directory", func(t *testing.T) {
-		testMultiUpdateSpillCleanup(t, false, false)
-	})
-	t.Run("local-record-promotes-to-shared", func(t *testing.T) {
-		testMultiUpdateSpillCleanup(t, true, false)
-	})
-	t.Run("shared-recovers", func(t *testing.T) {
-		testMultiUpdateSpillCleanup(t, true, true)
-	})
-}
-
-func testMultiUpdateSpillCleanup(t *testing.T, failJournal, sharedRecoversFirst bool) {
 	ctx := t.Context()
 	id := t.Name()
 	fs := &cleanupTestSharedFS{FileService: testutil.NewSharedFS()}
@@ -199,21 +167,20 @@ func testMultiUpdateSpillCleanup(t *testing.T, failJournal, sharedRecoversFirst 
 	proc.Base.LockService = cleanupTestLockService{id: id}
 	root := t.TempDir()
 
-	startCN := func(serviceID, dir string) (*stopper.Stopper, *colexec.Server, *cleanupTestLocalFS) {
-		runtime.SetupServiceBasedRuntime(serviceID, runtime.NewRuntime(metadata.ServiceType_CN, serviceID, nil))
-		local, err := fileservice.NewLocalFS(ctx, defines.LocalFileServiceName, dir, fileservice.DisabledCacheConfig, nil)
+	startCN := func() (*stopper.Stopper, *colexec.Server) {
+		runtime.SetupServiceBasedRuntime(id, runtime.NewRuntime(metadata.ServiceType_CN, id, nil))
+		local, err := fileservice.NewLocalFS(ctx, defines.LocalFileServiceName, root, fileservice.DisabledCacheConfig, nil)
 		require.NoError(t, err)
-		st := stopper.NewStopper(serviceID)
+		st := stopper.NewStopper(id)
 		t.Cleanup(func() {
 			st.Stop()
 			local.Close(context.Background())
 		})
-		srv := colexec.NewServer(serviceID)
-		metadataFS := &cleanupTestLocalFS{LocalFS: local}
-		require.NoError(t, srv.StartCNS3Cleanup(st, serviceID, metadataFS, fs))
-		return st, srv, metadataFS
+		srv := colexec.NewServer(id)
+		require.NoError(t, srv.StartCNS3Cleanup(st, id, local, fs))
+		return st, srv
 	}
-	st, oldServer, oldLocal := startCN(id, root)
+	st, oldServer := startCN()
 	listObjects := func() []string {
 		files, err := fileservice.SortedList(fs.List(ctx, ""))
 		require.NoError(t, err)
@@ -232,10 +199,7 @@ func testMultiUpdateSpillCleanup(t *testing.T, failJournal, sharedRecoversFirst 
 		Pkey: &planpb.PrimaryKeyDef{PkeyColName: "absent"},
 		Cols: []*planpb.ColDef{{Name: "v", Typ: planpb.Type{Id: int32(types.T_varchar), Width: 256}}},
 	}
-	newWriter := func() *colexec.CNS3Writer {
-		return colexec.NewCNS3DataWriter(proc.Mp(), fs, table, 64, false, colexec.WithCNS3SpillCleanup(id))
-	}
-	s3Writer := newWriter()
+	s3Writer := colexec.NewCNS3DataWriter(proc.Mp(), fs, table, 64, false, colexec.WithCNS3SpillCleanup(id))
 	input := batch.NewWithSchema(false, []string{"v"}, []types.Type{typ})
 	t.Cleanup(func() { input.Clean(proc.Mp()) })
 	require.NoError(t, vector.AppendBytes(input.Vecs[0], []byte(strings.Repeat("x", 80)), false, proc.Mp()))
@@ -250,8 +214,10 @@ func testMultiUpdateSpillCleanup(t *testing.T, failJournal, sharedRecoversFirst 
 	require.Len(t, listObjects(), 2, "one published object and one unpublished spill")
 
 	fs.failDelete.Store(true)
-	fs.failJournal.Store(failJournal)
-	oldLocal.failWrite.Store(failJournal)
+	st.Stop()
+	// A late operator cleanup still belongs to the service that created
+	// the writer even if its runtime registration has been replaced.
+	runtime.SetupServiceBasedRuntime(id, runtime.NewRuntime(metadata.ServiceType_CN, id, nil))
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
 	proc.Ctx = canceled
@@ -260,72 +226,28 @@ func testMultiUpdateSpillCleanup(t *testing.T, failJournal, sharedRecoversFirst 
 	}}}
 	update.Free(proc, true, context.Canceled)
 	require.Nil(t, update.ctr.s3Writer)
-	st.Stop()
+	require.NoError(t, oldServer.FlushCNS3Cleanup())
 	require.Len(t, listObjects(), 2, "the old CN cannot delete during the outage")
-	if failJournal {
-		require.ErrorContains(t, oldServer.FlushCNS3Cleanup(), "injected local metadata outage")
-		blockedWriter := newWriter()
-		t.Cleanup(func() { blockedWriter.Close() })
-		require.ErrorContains(t, blockedWriter.Write(ctx, input), "CN spill cleanup is waiting")
-		require.Len(t, listObjects(), 2, "no new upload may start while keys are held in memory")
-		if sharedRecoversFirst {
-			fs.failDelete.Store(false)
-		} else {
-			oldLocal.failWrite.Store(false)
-		}
-	}
-
-	if failJournal && !sharedRecoversFirst {
-		require.ErrorContains(t, oldServer.FlushCNS3Cleanup(), "injected shared journal outage")
-	} else {
-		require.NoError(t, oldServer.FlushCNS3Cleanup())
-	}
-	records, err := fileservice.SortedList(oldLocal.List(ctx, "cn-spill-cleanup/"+id))
+	sharedRecords, err := fileservice.SortedList(fs.List(ctx, "cn-spill-cleanup"))
 	require.NoError(t, err)
-	if sharedRecoversFirst {
-		require.Empty(t, records)
-		require.Equal(t, []string{publishedName}, listObjects())
-
-		writer := newWriter()
-		t.Cleanup(func() { writer.Close() })
-		require.NoError(t, writer.Write(ctx, input), "the original CN accepts spills after recovery")
-		require.NoError(t, writer.Close())
-		require.Equal(t, []string{publishedName}, listObjects())
-	} else if failJournal {
-		require.Len(t, records, 1, "a local backup is used while shared writes are unavailable")
-		fs.failJournal.Store(false)
-		promoter, _, local := startCN(id, root)
-		require.Eventually(t, func() bool {
-			localRecords, localErr := fileservice.SortedList(local.List(ctx, "cn-spill-cleanup/"+id))
-			sharedRecords, sharedErr := fileservice.SortedList(fs.List(ctx, "cn-spill-cleanup"))
-			return localErr == nil && sharedErr == nil && len(localRecords) == 0 && len(sharedRecords) == 1
-		}, 5*time.Second, 10*time.Millisecond, "a replacement must promote the backup even while shared deletion fails")
-		promoter.Stop()
-		require.Len(t, listObjects(), 2)
-	} else {
-		require.Empty(t, records)
-		sharedRecords, err := fileservice.SortedList(fs.List(ctx, "cn-spill-cleanup"))
-		require.NoError(t, err)
-		require.Len(t, sharedRecords, 1, "terminal cleanup must transfer ownership to shared storage")
-	}
+	require.Empty(t, sharedRecords)
 
 	fs.failDelete.Store(false)
-	startCN(id+"-new", t.TempDir())
+	startCN()
 	require.Eventually(t, func() bool {
 		files, listErr := fileservice.SortedList(fs.List(ctx, ""))
 		if listErr != nil {
 			return false
 		}
-		var liveNames []string
+		var count int
 		for _, file := range files {
 			if !file.IsDir {
-				liveNames = append(liveNames, file.Name)
+				if file.Name != publishedName {
+					return false
+				}
+				count++
 			}
 		}
-		return len(liveNames) == 1 && liveNames[0] == publishedName
-	}, 5*time.Second, 10*time.Millisecond)
-	require.Eventually(t, func() bool {
-		records, listErr := fileservice.SortedList(fs.List(ctx, "cn-spill-cleanup"))
-		return listErr == nil && len(records) == 0
+		return count == 1
 	}, 5*time.Second, 10*time.Millisecond)
 }

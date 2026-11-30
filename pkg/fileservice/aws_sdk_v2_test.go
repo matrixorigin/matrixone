@@ -17,10 +17,12 @@ package fileservice
 import (
 	"bytes"
 	"context"
+	"encoding/xml"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -154,6 +156,44 @@ func TestAwsSDKv2BasicObjectOperations(t *testing.T) {
 	size = int64(4)
 	require.NoError(t, sdk.Write(context.Background(), "dir/file1", bytes.NewReader([]byte("data")), &size, nil))
 	require.NoError(t, sdk.Write(context.Background(), "empty", bytes.NewReader(nil), nil, nil))
+}
+
+func TestAwsSDKv2DeleteFullBatchKeepsMultiDeleteEnabled(t *testing.T) {
+	batchSizes := make(chan int, 4)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !assert.Equal(t, http.MethodPost, r.Method) || !assert.True(t, r.URL.Query().Has("delete")) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var input struct {
+			Objects []struct{ Key string } `xml:"Object"`
+		}
+		if err := xml.NewDecoder(r.Body).Decode(&input); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		batchSizes <- len(input.Objects)
+		w.Header().Set("Content-Type", "application/xml")
+		if len(input.Objects) == 0 {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, "<Error><Code>MalformedXML</Code></Error>")
+			return
+		}
+		_, _ = io.WriteString(w, "<DeleteResult/>")
+	}))
+	t.Cleanup(server.Close)
+	sdk := newTestAWSClient(t, server)
+	keys := make([]string, 1000)
+	for i := range keys {
+		keys[i] = "object-" + strconv.Itoa(i)
+	}
+	require.NoError(t, sdk.Delete(t.Context(), keys...))
+	require.False(t, sdk.disableMultiDelete.Load())
+	require.NoError(t, sdk.Delete(t.Context(), keys[:2]...))
+	require.Len(t, batchSizes, 2)
+	require.Equal(t, 1000, <-batchSizes)
+	require.Equal(t, 2, <-batchSizes)
 }
 
 func TestAwsSDKv2WriteUnknownSizeMultipartCompletes(t *testing.T) {
