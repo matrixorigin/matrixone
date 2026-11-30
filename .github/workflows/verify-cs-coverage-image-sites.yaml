@@ -15,7 +15,6 @@ jobs:
     timeout-minutes: 12
     env:
       SITE: ${{ matrix.site }}
-      ACTUAL_RUNNER: ${{ runner.name }}
       IMAGE: docker.io/matrixorigin/actions-runner@sha256:069a5239026156fe0e61c799b856080824600156c18ad3d78d63772c14131c12
       EXPECTED_CONFIG: sha256:671c3d6c895bacae6803b10bbff1a493450f09a4323ab5a29398422c5d4c7aca
     steps:
@@ -27,6 +26,8 @@ jobs:
           sparse-checkout: scripts/coverage_cs_build_tools.sh
           sparse-checkout-cone-mode: false
       - name: Pull the protected digest and verify platform and config
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
         run: |
           set -euo pipefail
           [[ "$ACTUAL_RUNNER" == cs-"$SITE"-dind-2c8g-* ]]
