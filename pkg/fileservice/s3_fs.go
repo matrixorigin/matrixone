@@ -1565,12 +1565,9 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead
 	min, max, readFullObject := s.readRange(vector)
 	// The full-object policy is a disk-cache fill optimization, not a request
 	// to download unused bytes when no disk cache can retain them; an index object is
-	// cached whole only by a streamed fill. A read of an object with a running fill of a
-	// range of it, into its cache, reads its own range, so no fill reads bytes a running
-	// fill holds.
+	// cached whole only by a streamed fill.
 	if readFullObject && (forceMinimalRangeRead || s.diskCache == nil ||
-		s.tierOf(vector.Policy) == indexTier && !s.shouldStreamFullObjectToDiskCache(vector) ||
-		s.diskCache.rangeRunning(path.File, vector.indexTier)) {
+		s.tierOf(vector.Policy) == indexTier && !s.shouldStreamFullObjectToDiskCache(vector)) {
 		min, max = vector.readMinimalRange()
 		readFullObject = false
 	}

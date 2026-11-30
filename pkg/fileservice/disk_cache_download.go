@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"slices"
 	"sync"
@@ -130,6 +131,13 @@ func newObjectDownload(tempPath string, bounds []int64) *objectDownload {
 // of g.
 func newBufferDownload(buf []byte, g *objectStorageServer, charge int64, c requestClass) *objectDownload {
 	return &objectDownload{parts: []downloadPart{{end: int64(len(buf))}}, began: make(chan struct{}), buf: buf, memory: true, g: g, charge: charge, class: c}
+}
+
+// setParts makes parts the parts of o from the part at, before any of those began.
+func (o *objectDownload) setParts(at int, parts []downloadPart) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.parts = append(o.parts[:at:at], parts...)
 }
 
 // writtenFrom returns the bytes written from off on.
@@ -697,35 +705,163 @@ func (*objectSource) Read([]byte) (int, error) { return 0, errObjectSourceRead }
 
 func (*objectSource) Close() error { return nil }
 
-// leadPart returns the part of bounds starting at the block of splitAt, or 0.
-func leadPart(bounds []int64, splitAt int64) int {
-	at := splitAt / prefetchBlockMax * prefetchBlockMax
-	for i := 1; i < len(bounds)-1; i++ {
-		if bounds[i] == at {
-			return i
-		}
+// firstLen returns the bytes the first part of a download of an object of unknown size
+// reads, whose response tells the size, or 0 when the object is read as one range.
+func (c objectSplitConfig) firstLen() int64 {
+	if c.parts <= 1 {
+		return 0
 	}
-	return 0
+	return max(c.min, prefetchBlockMax)
 }
 
-// copyParts writes the bytes of src into f through download, as one part when bounds is
-// nil, otherwise the parts between bounds at once, each its own request, the others once
-// lead began. It returns the bytes written; a failed part fails the copy.
-func copyParts(ctx context.Context, f *os.File, download *objectDownload, src *objectSource, bounds []int64, lead int) (int64, error) {
-	if bounds == nil {
-		end := int64(-1)
-		if src.end >= 0 {
-			end = src.end - src.start
+// wholePiece is a run of the bytes of a whole-object fill, [start, end): taken from its
+// cached ranges when cached is set, from the running fill o when set, otherwise read from
+// object storage.
+type wholePiece struct {
+	start, end int64
+	cached     bool
+	o          *cacheFill
+}
+
+// cachedRuns returns the runs of [lo, hi) that ranges hold, in order.
+func cachedRuns(ranges []cachedRange, lo, hi int64) [][2]int64 {
+	var runs [][2]int64
+	for _, r := range ranges {
+		if a, b := max(r.offset, lo), min(r.offset+r.size, hi); a < b {
+			runs = append(runs, [2]int64{a, b})
 		}
-		return copyPart(ctx, f, download, src, 0, 0, end)
 	}
+	slices.SortFunc(runs, func(x, y [2]int64) int { return cmp.Compare(x[0], y[0]) })
+	var out [][2]int64
+	for _, r := range runs {
+		if n := len(out); n > 0 && r[0] <= out[n-1][1] {
+			out[n-1][1] = max(out[n-1][1], r[1])
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// planWhole returns the pieces of the bytes [lo, hi) of p, a whole-object fill of an
+// object of size bytes: the runs its cached ranges hold, then the runs a running fill of
+// its cache holds, which p holds and joins, promoted when p is foreground, then the runs
+// none holds, cut at the bounds of the parts of the object's split.
+func (d *DiskCache) planWhole(p *cacheFill, lo, hi, size, splitAt int64) []wholePiece {
+	var cached [][2]int64
+	if !p.index {
+		cached = cachedRuns(d.ranges.of(p.diskPath), lo, hi)
+	}
+	bounds := d.objectSplit.bounds(size, splitAt)
+	var pieces []wholePiece
+	stored := func(a, b int64) {
+		for _, at := range bounds {
+			if a < at && at < b {
+				pieces = append(pieces, wholePiece{start: a, end: at})
+				a = at
+			}
+		}
+		pieces = append(pieces, wholePiece{start: a, end: b})
+	}
+	f := &d.prefetchObjects
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	foreground := requestClassOf(p.ctx) != backgroundRequest || p.isPromoted()
+	uncached := func(a, b int64) {
+		for _, c := range f.coverLocked(p.diskPath, p.index, a, b, false, p) {
+			if c.o != nil {
+				c.o.hold()
+				p.joined = append(p.joined, c.o)
+				if foreground {
+					d.promoteObjectLocked(c.o)
+				}
+				pieces = append(pieces, wholePiece{start: c.start, end: c.end, o: c.o})
+				continue
+			}
+			stored(c.start, c.end)
+		}
+	}
+	pos := lo
+	for _, r := range cached {
+		if pos < r[0] {
+			uncached(pos, r[0])
+		}
+		pieces = append(pieces, wholePiece{start: r[0], end: r[1], cached: true})
+		pos = r[1]
+	}
+	if pos < hi {
+		uncached(pos, hi)
+	}
+	return pieces
+}
+
+// copyWhole writes the object of p, a whole-object fill, into f through download: the
+// bytes its cached ranges hold from them, the bytes a running fill of its cache holds from
+// that fill, and the others from src, the pieces at once, the others once the one holding
+// splitAt began. When the size of the object is not known, it first reads one part, whose
+// response tells it; sized is called with the size once known. It returns the bytes
+// written; a failed piece fails the copy.
+func (d *DiskCache) copyWhole(ctx context.Context, f *os.File, download *objectDownload, src *objectSource, p *cacheFill, splitAt int64, sized func(int64)) (int64, error) {
+	lo, size := int64(0), p.objectEnd()
+	if size == math.MaxInt64 {
+		first := d.objectSplit.firstLen()
+		if first == 0 {
+			return copyPart(ctx, f, download, src, 0, 0, -1)
+		}
+		download.setParts(0, []downloadPart{{start: 0, end: first}})
+		objectSize := new(atomic.Int64)
+		objectSize.Store(-1)
+		n, err := copyFirstPart(ctx, f, download, src, first, objectSize)
+		if err != nil {
+			return n, err
+		}
+		size = objectSize.Load()
+		if n < first {
+			size = n
+		}
+		if size < 0 {
+			// The response did not tell the size: the rest is read as one range.
+			download.setParts(1, []downloadPart{{start: first, end: -1}})
+			m, err := copyPart(ctx, f, download, src, 1, first, -1)
+			return first + m, err
+		}
+		p.endAt(size)
+		if sized != nil {
+			sized(size)
+		}
+		if size <= first {
+			return size, nil
+		}
+		lo = first
+	}
+	pieces := d.planWhole(p, lo, size, size, splitAt)
+	defer func() {
+		for _, piece := range pieces {
+			if piece.o != nil {
+				piece.o.release()
+			}
+		}
+	}()
+	base := 0
+	if lo > 0 {
+		base = 1
+	}
+	parts := make([]downloadPart, len(pieces))
+	lead := 0
+	for i, piece := range pieces {
+		parts[i] = downloadPart{start: piece.start, end: piece.end}
+		if piece.start <= splitAt && splitAt < piece.end {
+			lead = i
+		}
+	}
+	download.setParts(base, parts)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	errs := make([]error, len(bounds)-1)
+	errs := make([]error, len(pieces))
 	var wg sync.WaitGroup
 	leadDone := make(chan struct{})
-	for k := range errs {
-		i := (lead + k) % len(errs)
+	for k := range pieces {
+		i := (lead + k) % len(pieces)
 		if k == 1 {
 			select {
 			case <-download.began:
@@ -738,9 +874,10 @@ func copyParts(ctx context.Context, f *os.File, download *objectDownload, src *o
 			if i == lead {
 				defer close(leadDone)
 			}
-			if _, errs[i] = copyPart(ctx, f, download, src, i, bounds[i], bounds[i+1]); errs[i] != nil {
+			piece := pieces[i]
+			if errs[i] = d.copyPiece(ctx, f, download, src, p, base+i, piece); errs[i] != nil {
 				if !errors.Is(errs[i], context.Canceled) {
-					download.failPart(bounds[i], bounds[i+1])
+					download.failPart(piece.start, piece.end)
 				}
 				cancel()
 			}
@@ -757,7 +894,60 @@ func copyParts(ctx context.Context, f *os.File, download *objectDownload, src *o
 			return 0, err
 		}
 	}
-	return bounds[len(bounds)-1], nil
+	return size, nil
+}
+
+// copyPiece writes piece, the part part of download, into f: from the cached ranges of
+// p's object or from the fill it holds, as far as they have its bytes, and the rest from
+// src.
+func (d *DiskCache) copyPiece(ctx context.Context, f *os.File, download *objectDownload, src *objectSource, p *cacheFill, part int, piece wholePiece) error {
+	pos := piece.start
+	if piece.cached || piece.o != nil {
+		download.begin(part)
+		var buf []byte
+		put := ioBufferPool.Get(&buf)
+		defer put.Put()
+		for pos < piece.end {
+			chunk := buf[:min(int64(len(buf)), piece.end-pos)]
+			if piece.cached {
+				if !d.readCachedBytesOf(ctx, p.diskPath, pos, chunk) {
+					break
+				}
+			} else if err := piece.o.readAt(ctx, pos, chunk); err != nil {
+				if !errors.Is(err, errPrefetchMissed) {
+					return err
+				}
+				break
+			}
+			if _, err := f.WriteAt(chunk, pos); err != nil {
+				return err
+			}
+			download.advance(part, int64(len(chunk)))
+			pos += int64(len(chunk))
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if pos == piece.end {
+		return nil
+	}
+	_, err := copyPart(ctx, f, download, src, part, pos, piece.end)
+	return err
+}
+
+// copyFirstPart writes the bytes [0, first) of src, or as many as the object has, into f
+// in one request, recorded as the first part of download, noting the object's size into
+// objectSize as the response tells it.
+func copyFirstPart(ctx context.Context, f *os.File, download *objectDownload, src *objectSource, first int64, objectSize *atomic.Int64) (int64, error) {
+	ctx, idle := newIdleReader(ctx)
+	defer idle.Close()
+	defer download.idle.add(idle)()
+	res, err := src.g.Do(ctx, rangeRead{
+		key: src.key, start: src.start, end: src.start + first, objectSize: objectSize,
+		file: f, offset: 0, progress: fillProgress{download: download}, idle: idle,
+	})
+	return res.n, err
 }
 
 // copyPart writes the bytes [start, end) of src, to its end when end is negative, into f

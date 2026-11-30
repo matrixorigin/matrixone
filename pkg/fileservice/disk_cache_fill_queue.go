@@ -19,6 +19,7 @@ import (
 	"container/heap"
 	"context"
 	"errors"
+	"math"
 	"slices"
 	"sync/atomic"
 
@@ -166,7 +167,7 @@ func (p *cacheFill) merge(req ObjectPrefetch) {
 func (p *cacheFill) holdsNeeded(vector *IOVector) bool {
 	for i := range vector.Entries {
 		e := &vector.Entries[i]
-		if !e.done && (p.whole || (e.Size < 0 || p.start < e.Offset+e.Size) && e.Offset < p.end) {
+		if !e.done && (e.Size < 0 || p.start < e.Offset+e.Size) && e.Offset < p.end {
 			return true
 		}
 	}
@@ -201,8 +202,7 @@ const rangeFillPolicy = SkipMemoryCacheWrites | SkipFullFilePreloads | ColumnPre
 // addFills makes waiting background fills of the bytes req asks for, have reporting
 // whether they are cached. Bytes a waiting fill of the same cache holds merge into it,
 // bytes a running fill holds need nothing more, and the other bytes get fills of their
-// own; a fill of the whole object takes over the waiting fills of ranges of it no read
-// joined.
+// own.
 func (d *DiskCache) addFills(req ObjectPrefetch, have bool, src objectSource) {
 	if !req.Scan.live() {
 		return
@@ -268,48 +268,30 @@ func (d *DiskCache) addFills(req ObjectPrefetch, have bool, src objectSource) {
 	}
 }
 
-// addWholeLocked is addFills of req, a request of the whole object of key.
+// addWholeLocked is addFills of req, a request of the whole object of key, the range
+// [0, req.Size): it merges into a live fill of the cache holding those bytes, waiting, or
+// is a fill of its own.
 func (d *DiskCache) addWholeLocked(req ObjectPrefetch, key fillKey, src objectSource) {
 	f := &d.prefetchObjects
+	end := req.Size
+	if end <= 0 {
+		end = math.MaxInt64
+	}
+	whole := d.newFill(req.FilePath, 0, end, src)
+	whole.req, whole.index, whole.whole = req, key.index, true
 	for _, o := range f.m[key.diskPath] {
-		if o.whole && o.index == key.index && o.live() {
+		if o.index == key.index && o.live() && o.start <= whole.start && whole.end <= o.end {
 			metric.FSPrefetchMergedCounter.Inc()
 			if o.pos >= 0 {
 				o.merge(req)
 				heap.Fix(&f.waitingFills, o.pos)
+			} else {
+				o.kept = true
 			}
 			return
 		}
 	}
-	whole := d.newFill(req.FilePath, 0, req.Size, src)
-	whole.req, whole.index, whole.whole = req, key.index, true
-	var taken []*cacheFill
-	for _, o := range f.m[key.diskPath] {
-		if o.index == key.index && o.pos >= 0 && o.joiners == 0 && !o.isPromoted() {
-			taken = append(taken, o)
-		}
-	}
-	for _, o := range taken {
-		whole.req.Due = min(whole.req.Due, o.req.Due)
-		whole.scans = append(whole.scans, o.scans...)
-		heap.Remove(&f.waitingFills, o.pos)
-		f.queuedBytes -= o.size()
-		f.forgetLocked(o)
-	}
-	if d.pushFillLocked(whole) {
-		for _, o := range taken {
-			o.done = true
-			close(o.endedCh)
-			o.markReady()
-		}
-		return
-	}
-	// The fills of ranges stay queued when the whole object does not fit.
-	for _, o := range taken {
-		heap.Push(&f.waitingFills, o)
-		f.queuedBytes += o.size()
-		f.registerLocked(o)
-	}
+	d.pushFillLocked(whole)
 }
 
 // pushFillLocked registers p, a new waiting background fill, unless it does not fit the
@@ -392,25 +374,10 @@ func (d *DiskCache) memoryBacked(n int64, background bool) bool {
 // and no read joined is dropped instead.
 func (d *DiskCache) startFillsLocked() {
 	f := &d.prefetchObjects
-	// A whole fill of an object with a running fill of a range of it waits until that
-	// fill ends; a promoted one promotes the running fills of ranges of its object.
-	var blocked []*cacheFill
-	defer func() {
-		for _, p := range blocked {
-			heap.Push(&f.waitingFills, p)
-		}
-	}()
 	for len(f.waitingFills) > 0 && !f.closed {
 		p := f.waitingFills[0]
 		if !p.liveScan() {
 			d.dropLocked(p)
-			continue
-		}
-		if p.whole && f.rangeRunningLocked(p) != nil {
-			blocked = append(blocked, heap.Pop(&f.waitingFills).(*cacheFill))
-			if p.isPromoted() {
-				d.promoteRangesLocked(p)
-			}
 			continue
 		}
 		background := !p.isPromoted()
@@ -426,38 +393,18 @@ func (d *DiskCache) startFillsLocked() {
 	}
 }
 
-// rangeRunning reports whether a fill of a range of the object at filePath, into the
-// index-file cache when index is set, otherwise into the disk cache, is running.
-func (d *DiskCache) rangeRunning(filePath string, index bool) bool {
-	f := &d.prefetchObjects
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.rangeRunningLocked(&cacheFill{diskPath: d.objectKey(filePath), index: index}) != nil
-}
-
-// rangeRunningLocked returns a running fill of a range of the object of p, into the cache
-// of p, or nil.
-func (f *prefetchObjects) rangeRunningLocked(p *cacheFill) *cacheFill {
-	for _, o := range f.m[p.diskPath] {
-		if o != p && !o.whole && o.index == p.index && o.running && !o.done {
-			return o
-		}
-	}
-	return nil
-}
-
 // startFillLocked starts p, taken from the waiting fills, on its own goroutine. Its
 // requests are background until it is promoted and wait in its order: its share, then its
 // due time. A fill of a range that finds its bytes cached or held by another fill ends
 // instead.
 func (d *DiskCache) startFillLocked(p *cacheFill) {
 	f := &d.prefetchObjects
-	if !p.whole && d.rangesCover(p) {
+	if !p.index && d.rangesCover(p) {
 		metric.FSPrefetchCachedCounter.Inc()
 		d.endLocked(p, nil)
 		return
 	}
-	if o := f.holdingLocked(p); o != nil && !p.whole {
+	if o := f.holdingLocked(p); o != nil {
 		o.kept = true
 		metric.FSPrefetchMergedCounter.Inc()
 		d.endLocked(p, nil)
@@ -480,7 +427,7 @@ func (d *DiskCache) startFillLocked(p *cacheFill) {
 	}()
 }
 
-// rangesCover reports whether cached ranges hold the bytes of p.
+// rangesCover reports whether cached ranges of the disk cache hold the bytes of p.
 func (d *DiskCache) rangesCover(p *cacheFill) bool {
 	_, cached := d.ranges.covering(p.diskPath, p.start, p.size())
 	return cached
@@ -495,30 +442,24 @@ func (d *DiskCache) endFill() {
 	d.startFillsLocked()
 }
 
-// promoteObjectLocked makes p, which a read joins, foreground: it starts before every
-// background fill and leaves the bytes of the waiting background fills, and its requests
-// are foreground. Memory it took stays charged to the class it was taken in.
+// promoteObjectLocked makes p, which a read joins, foreground, with the fills it joined:
+// it starts before every background fill and leaves the bytes of the waiting background
+// fills, and its requests are foreground. Memory it took stays charged to the class it was
+// taken in.
 func (d *DiskCache) promoteObjectLocked(p *cacheFill) {
 	if p.isPromoted() {
 		return
 	}
 	close(p.promoted)
+	for _, o := range p.joined {
+		d.promoteObjectLocked(o)
+	}
 	if p.pos >= 0 {
 		f := &d.prefetchObjects
 		metric.FSPrefetchMissedCounter.Inc()
 		f.queuedBytes -= p.size()
 		heap.Fix(&f.waitingFills, p.pos)
 		d.startFillsLocked()
-	}
-}
-
-// promoteRangesLocked promotes the running fills of ranges of the object of p, a whole
-// fill, into its cache.
-func (d *DiskCache) promoteRangesLocked(p *cacheFill) {
-	for _, o := range d.prefetchObjects.m[p.diskPath] {
-		if o != p && !o.whole && o.index == p.index && o.running && !o.done {
-			d.promoteObjectLocked(o)
-		}
 	}
 }
 
@@ -530,11 +471,10 @@ func (d *DiskCache) promoteObject(p *cacheFill) {
 	d.promoteObjectLocked(p)
 }
 
-// joinFills joins the fills of the cache of vector waiting, or running before reads can
-// join their downloads, that hold bytes it needs: each is promoted, and the read waits
-// until reads can join what it downloads, it ends, or ctx ends. A waiting fill of the
-// whole object starts at the first block the read needs. It reports whether it joined
-// one.
+// joinFills joins the fills a prefetch made of the cache of vector, waiting or running
+// before reads can join their downloads, that hold bytes it needs: each is promoted, and
+// the read waits until reads can join what it downloads, it ends, or ctx ends. A waiting
+// fill starts at the first block the read needs. It reports whether it joined one.
 func (s *S3FS) joinFills(ctx context.Context, vector *IOVector, src readSources) bool {
 	if !src.fetch {
 		return false
@@ -549,11 +489,11 @@ func (s *S3FS) joinFills(ctx context.Context, vector *IOVector, src readSources)
 	f.mu.Lock()
 	var joined []*cacheFill
 	for _, p := range f.m[d.objectKey(path.File)] {
-		if !p.queued && !p.whole || p.index != index || p.joinableDownload() != nil || !p.holdsNeeded(vector) {
+		if !p.queued || p.index != index || p.joinableDownload() != nil || !p.holdsNeeded(vector) {
 			continue
 		}
 		p.joiners++
-		if p.whole && p.pos >= 0 && !p.isPromoted() {
+		if p.pos >= 0 && !p.isPromoted() {
 			p.splitAt = firstNeeded(vector)
 		}
 		joined = append(joined, p)
@@ -690,7 +630,9 @@ func (s *S3FS) haveObject(req ObjectPrefetch) bool {
 func (s *S3FS) runWholeFill(ctx context.Context, q *cacheFill) {
 	req := q.req
 	ctx = withBackgroundRequests(ctx)
-	s.diskCache.prefetched.store(s.diskCache.objectKey(req.FilePath), req.Size)
+	if req.Size > 0 {
+		s.diskCache.prefetched.store(s.diskCache.objectKey(req.FilePath), req.Size)
+	}
 	if req.indexObject {
 		ctx = WithFileServicePolicy(ctx, GetFileServicePolicy(ctx)|IndexFileObject)
 	}

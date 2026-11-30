@@ -1035,10 +1035,14 @@ func (d *DiskCache) writeFileTo(
 	}
 	w := fileWrite{pub: pub}
 	defer func() { d.endFileWrite(diskPath, &w, &err) }()
-	// Each part of a whole-object download is its own request.
-	var bounds []int64
-	lead := 0
+	// The size of a whole object the disk cache knows is its end before it registers; one
+	// its layout learns, after.
+	var splitAt int64
+	var sized func(int64)
 	if fill == storageFill {
+		if size, ok := d.prefetched.size(diskPath); ok {
+			whole.endAt(size)
+		}
 		var ok bool
 		if ok, err = whole.admitWhole(); !ok {
 			return false, err
@@ -1046,9 +1050,16 @@ func (d *DiskCache) writeFileTo(
 		if fillOf(ctx) != whole {
 			ctx = whole.ctx
 		}
-		bounds, lead = whole.splitParts(objectSize)
-		if t, ok := target.(*wholeFillTarget); ok && whole.end != math.MaxInt64 {
-			t.sizeAt(whole.end)
+		splitAt = whole.sizeFrom(objectSize)
+		t, isWhole := target.(*wholeFillTarget)
+		sized = func(size int64) {
+			d.prefetched.store(diskPath, size)
+			if isWhole {
+				t.sizeAt(size)
+			}
+		}
+		if end := whole.objectEnd(); end != math.MaxInt64 {
+			sized(end)
 		}
 	}
 
@@ -1075,7 +1086,7 @@ func (d *DiskCache) writeFileTo(
 		if own == nil {
 			own = d.newContentFill(diskPath)
 		}
-		download = newObjectDownload(f.Name(), bounds)
+		download = newObjectDownload(f.Name(), nil)
 		if t, ok := target.(*wholeFillTarget); ok {
 			t.download = download
 		}
@@ -1085,7 +1096,7 @@ func (d *DiskCache) writeFileTo(
 		dst = downloadProgressWriter{w: f, download: download}
 	}
 
-	n, err := d.copyFrom(ctx, openReader, f, dst, download, bounds, lead)
+	n, err := d.copyFrom(ctx, openReader, f, dst, download, whole, splitAt, sized)
 	if err != nil {
 		return false, err
 	}
@@ -1141,15 +1152,16 @@ func (d *DiskCache) writeFileTo(
 }
 
 // copyFrom copies the bytes openReader opens into f, through dst, noting the progress of
-// download when set.
+// download when set; the bytes of whole, a whole-object download, through copyWhole.
 func (d *DiskCache) copyFrom(
 	ctx context.Context,
 	openReader func(context.Context) (io.ReadCloser, error),
 	f *os.File,
 	dst io.Writer,
 	download *objectDownload,
-	bounds []int64,
-	lead int,
+	whole *cacheFill,
+	splitAt int64,
+	sized func(int64),
 ) (n int64, err error) {
 	readCtx, idle := newIdleReader(ctx)
 	defer idle.Close()
@@ -1168,7 +1180,15 @@ func (d *DiskCache) copyFrom(
 	source := &diskCacheSourceReader{Reader: idle}
 
 	if src, ok := from.(*objectSource); ok && download != nil {
-		n, err = copyParts(readCtx, f, download, src, bounds, lead)
+		if whole != nil {
+			n, err = d.copyWhole(readCtx, f, download, src, whole, splitAt, sized)
+		} else {
+			end := int64(-1)
+			if src.end >= 0 {
+				end = src.end - src.start
+			}
+			n, err = copyPart(readCtx, f, download, src, 0, 0, end)
+		}
 	} else {
 		if download != nil {
 			download.begin(0)

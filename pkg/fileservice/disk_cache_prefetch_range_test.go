@@ -2771,7 +2771,7 @@ func (s *probeStallReader) Close() error { return s.r.Close() }
 func (s *probeStallStorage) Read(ctx context.Context, key string, min, max *int64) (io.ReadCloser, error) {
 	s.reads.Add(1)
 	r, err := s.ObjectStorage.Read(ctx, key, min, max)
-	if err != nil || max != nil {
+	if err != nil || min != nil && *min > 0 {
 		return r, err
 	}
 	return &probeStallReader{ctx: ctx, r: r, left: s.n}, nil
@@ -2807,7 +2807,8 @@ func TestDiskCacheTransitionReadDuringCloseKeepsNoOpenFile(t *testing.T) {
 // The whole-object download of a read or a prefetch of an object of at least the split
 // size whose size is known reads its 64KiB-aligned parts, each its own request even with
 // room for one, and caches the whole object, never asking object storage for its size; a
-// smaller object or one of unknown size downloads in one open-ended request.
+// smaller object downloads in one request; one of unknown size reads its first part, whose
+// response tells the size, then the rest in the parts of its split.
 func TestRangeFillProbeOneRequestWholeObjectSplits(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
@@ -2821,7 +2822,7 @@ func TestRangeFillProbeOneRequestWholeObjectSplits(t *testing.T) {
 		{name: "room for one", size: 300 << 10, min: 128 << 10, room: true, starts: []int64{0, 192 << 10}},
 		{name: "prefetch tells the size", size: 300 << 10, min: 128 << 10, unknown: true, prefetch: true, starts: []int64{0, 192 << 10}},
 		{name: "small", size: 300 << 10, min: 1 << 20},
-		{name: "unknown size", size: 300 << 10, min: 128 << 10, unknown: true},
+		{name: "unknown size", size: 300 << 10, min: 128 << 10, unknown: true, starts: []int64{0, 128 << 10, 192 << 10}},
 	} {
 		t.Run("whole/"+tc.name, func(t *testing.T) {
 			fs, storage, data := newObjectSplitFS(t, objectSplitConfig{parts: 2, min: tc.min}, tc.size)
@@ -2848,6 +2849,9 @@ func TestRangeFillProbeOneRequestWholeObjectSplits(t *testing.T) {
 			require.ElementsMatch(t, tc.starts, storage.starts)
 			storage.mu.Unlock()
 			require.Zero(t, stats.stats.Load())
+			size, sized := d.prefetched.size(d.objectKey("object"))
+			require.True(t, sized, "the download learned the object's size")
+			require.Equal(t, int64(tc.size), size)
 			require.Zero(t, heldRoom(fs.server), "its requests free their room")
 			require.True(t, d.cache.Contains(d.wholePath("object", int64(tc.size))))
 			got, err := readFullObjectOf(fs, 0, int64(tc.size))
@@ -2963,7 +2967,10 @@ func TestDeleteEndsWhileFillsOfItsObjectHoldAllRoom(t *testing.T) {
 	}
 }
 
-func TestWholePrefetchWaitsForRunningRangeFill(t *testing.T) {
+// A whole prefetch of an object a range fill of which runs reads the other bytes at once
+// and takes the running range's bytes from it: no byte is read twice and it waits on
+// nothing. Control: a second prefetch of the same range merges into the first.
+func TestWholePrefetchJoinsRunningRangeFill(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		whole bool
@@ -2975,55 +2982,69 @@ func TestWholePrefetchWaitsForRunningRangeFill(t *testing.T) {
 			fs, _, data := newPrefetchRangeFS(t, 0, 64)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			storage := newBlackBoxStorage(fs.server.raw, func(_ string, _ int64) bool { return true })
+			key := fs.pathToKey("object")
+			storage := newBlackBoxStorage(fs.server.raw, func(_ string, offset int64) bool { return offset == 8 })
 			fs.server.raw = storage
-			var release sync.Once
-			unblock := func() { release.Do(func() { close(storage.gate) }) }
+			unblock := sync.OnceFunc(func() { close(storage.gate) })
 			defer unblock()
 
 			req := ObjectPrefetch{FilePath: "object", Size: int64(len(data)),
 				Ranges: []PrefetchRange{{Offset: 8, Size: 8}}}
 			require.NoError(t, fs.PrefetchObject(ctx, req))
 			require.Eventually(t, func() bool {
-				current, _, _ := storage.counts("object")
+				current, _, _ := storage.counts(key)
 				return current == 1
-			}, time.Second, time.Millisecond)
+			}, time.Second, time.Millisecond, "the range fill is at the storage gate")
 
 			if tc.whole {
 				req.Ranges = nil
 			}
 			require.NoError(t, fs.PrefetchObject(ctx, req))
-			// A separate prefetch gives the dispatcher an observable unit of work.
-			require.NoError(t, fs.PrefetchObject(ctx, ObjectPrefetch{FilePath: "bystander", Size: 1,
-				Ranges: []PrefetchRange{{Size: 1}}}))
-			require.Eventually(t, func() bool {
-				current, _, _ := storage.counts("bystander")
-				return current == 1
-			}, time.Second, time.Millisecond)
-
 			if tc.whole {
-				// The second request may run on a different goroutine. Once the
-				// whole fill enters storage it overlaps the still-gated range.
-				// A deadline leaves the gate intact until the overlap is observed.
-				require.Never(t, func() bool {
-					_, peak, _ := storage.counts("object")
-					return peak > 1
-				}, 150*time.Millisecond, time.Millisecond, "covering fills made concurrent reads")
+				require.Eventually(t, func() bool {
+					_, _, total := storage.counts(key)
+					return total == 3
+				}, time.Second, time.Millisecond, "the whole fill reads the bytes around the gated range")
 			}
-			_, peak, _ := storage.counts("object")
-			require.Equal(t, 1, peak)
+			storage.mu.Lock()
+			requests := append([][2]int64(nil), storage.ranges...)
+			storage.mu.Unlock()
+			for _, r := range requests[1:] {
+				require.False(t, r[0] < 16 && (r[1] < 0 || r[1] > 8), "request %v reads bytes of the running range", r)
+			}
 			unblock()
+			lo, hi := int64(8), int64(16)
+			if tc.whole {
+				lo, hi = 0, int64(len(data))
+			}
+			require.Eventually(t, func() bool {
+				_, cached := fs.diskCache.ranges.covering(fs.diskCache.objectKey("object"), lo, hi-lo)
+				return cached && !fs.diskCache.fillsUnderWay("object")
+			}, 5*time.Second, time.Millisecond)
+			flushPublishers(fs)
+			_, _, total := storage.counts(key)
+			require.Equal(t, data[lo:hi], readRangeOf(t, fs, 0, lo, hi-lo))
+			_, peak, after := storage.counts(key)
+			require.Equal(t, total, after, "the bytes are cached")
+			if !tc.whole {
+				require.Equal(t, 1, peak, "the same range merges")
+			}
 		})
 	}
 }
 
+// A whole read of an object a range fill of which runs reads no byte of the range again
+// when the object's size is known; of unknown size, only its first part, whose response
+// tells the size, may. Control: an exact read reads only its own range.
 func TestWholeReadDoesNotDuplicateRunningRange(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		policy Policy
+		sized  bool
 	}{
-		{"exact_read", ExactColumnsRead},
-		{"default_whole_read", 0},
+		{"exact_read", ExactColumnsRead, false},
+		{"default_whole_read", 0, true},
+		{"default_whole_read_unknown_size", 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const size, offset, length = 128 << 10, 32 << 10, 16 << 10
@@ -3032,6 +3053,9 @@ func TestWholeReadDoesNotDuplicateRunningRange(t *testing.T) {
 			defer cancel()
 
 			key := fs.pathToKey("object")
+			if tc.sized {
+				fs.diskCache.prefetched.store(fs.diskCache.objectKey("object"), size)
+			}
 			storage := newBlackBoxStorage(fs.server.raw, func(_ string, start int64) bool { return start == offset })
 			fs.server.raw = storage
 			defer close(storage.gate)
@@ -3054,6 +3078,9 @@ func TestWholeReadDoesNotDuplicateRunningRange(t *testing.T) {
 			require.GreaterOrEqual(t, len(ranges), 2)
 			require.Equal(t, [2]int64{offset, offset + length}, ranges[0])
 			for _, r := range ranges[1:] {
+				if !tc.sized && tc.policy == 0 && r[0] == 0 {
+					continue
+				}
 				require.False(t, r[0] < offset+length && (r[1] < 0 || r[1] > offset),
 					"second request %v overlaps the still-running range %v", r, ranges[0])
 			}
@@ -3091,22 +3118,25 @@ func TestLargeOutOfBoundsReadReturnsEOF(t *testing.T) {
 	}
 }
 
-func TestWholePrefetchWaitsForContainedRange(t *testing.T) {
+// A whole prefetch, by PrefetchObject or PrefetchFile, of an object of known size a range
+// fill of which runs reads the other bytes without waiting for it, and none of its bytes.
+func TestWholePrefetchReadsAroundContainedRange(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		file bool
 	}{
-		{name: "prefetch_object_waits_for_range"},
-		{name: "prefetch_file_waits_for_range", file: true},
+		{name: "prefetch_object"},
+		{name: "prefetch_file", file: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				const size = 64
-				fs, _, _ := newPrefetchRangeFS(t, 0, size)
+				fs, _, data := newPrefetchRangeFS(t, 0, size)
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
 				key := fs.pathToKey("object")
-				storage := newBlackBoxStorage(fs.server.raw, func(k string, _ int64) bool { return k == key })
+				fs.diskCache.prefetched.store(fs.diskCache.objectKey("object"), size)
+				storage := newBlackBoxStorage(fs.server.raw, func(k string, offset int64) bool { return k == key && offset == 8 })
 				fs.server.raw = storage
 				release := sync.OnceFunc(func() { close(storage.gate) })
 				defer release()
@@ -3128,8 +3158,9 @@ func TestWholePrefetchWaitsForContainedRange(t *testing.T) {
 				storage.mu.Lock()
 				requests := append([][2]int64(nil), storage.ranges...)
 				storage.mu.Unlock()
+				require.Len(t, requests, 3, "the whole prefetch read the bytes around the gated range: %v", requests)
 				for _, r := range requests[1:] {
-					assert.False(t, r[0] < 12 && (r[1] < 0 || r[1] > 8),
+					require.False(t, r[0] < 12 && (r[1] < 0 || r[1] > 8),
 						"issued an overlapping storage request while the original range was still active: %v", requests)
 				}
 				release()
@@ -3137,8 +3168,12 @@ func TestWholePrefetchWaitsForContainedRange(t *testing.T) {
 					require.NoError(t, <-whole)
 				}
 				synctest.Wait()
-				_, _, reads = storage.counts(key)
-				require.Greater(t, reads, 1, "the whole prefetch also reaches storage after the range is released")
+				flushPublishers(fs)
+				diskPath := fs.diskCache.wholePath("object", size)
+				require.True(t, fs.diskCache.cache.Contains(diskPath))
+				cached, err := os.ReadFile(diskPath)
+				require.NoError(t, err)
+				require.Equal(t, data, cached)
 			})
 		})
 	}
@@ -3273,10 +3308,10 @@ func TestReadReusesCachedPrefixBesideRunningFill(t *testing.T) {
 	}
 }
 
-// TestJoinedWholeFillPromotesEveryBlockingRange checks that a read joining a whole
-// prefetch held back by background range fills of its object gets its bytes while
+// TestJoinedWholeFillPromotesTheRangesItJoins checks that a read joining a whole prefetch
+// that takes bytes from background range fills of its object gets its bytes while
 // background room stays taken, with one and with two such range fills.
-func TestJoinedWholeFillPromotesEveryBlockingRange(t *testing.T) {
+func TestJoinedWholeFillPromotesTheRangesItJoins(t *testing.T) {
 	for _, ranges := range [][]PrefetchRange{
 		{{Offset: 0, Size: 1 << 10}},
 		{{Offset: 0, Size: 1 << 10}, {Offset: 100 << 10, Size: 1 << 10}},
@@ -3299,8 +3334,8 @@ func TestJoinedWholeFillPromotesEveryBlockingRange(t *testing.T) {
 
 // TestReadJoinsWholeFillBeforeItsDownload checks that a read of a range joins a
 // PrefetchFile whole fill that waits for background room before its download begins, with
-// and without a cached head range that makes the fill stat the object first, so the bytes
-// are read from storage once.
+// and without a cached head range that makes the fill stat the object first and copy the
+// head from the cache, so the bytes are read from storage once.
 func TestReadJoinsWholeFillBeforeItsDownload(t *testing.T) {
 	for _, head := range []bool{false, true} {
 		const size = 300 << 10
@@ -3325,6 +3360,61 @@ func TestReadJoinsWholeFillBeforeItsDownload(t *testing.T) {
 		flushPublishers(fs)
 		require.EqualValues(t, 1, storage.reads.Load()-base, "head range cached: %v", head)
 	}
+}
+
+// Whole reads of an object of unknown size that start at once read its first part at most
+// twice, return the right bytes and cache the object; the first one's response tells the
+// size the rest is read at.
+func TestWholeReadsOfUnknownSizeShareTheFirstPart(t *testing.T) {
+	const size = 300 << 10
+	fs, _, data := newObjectSplitFS(t, objectSplitConfig{parts: 2, min: 128 << 10}, size)
+	d := fs.diskCache
+	d.prefetched = prefetchedObjects{}
+	key := fs.pathToKey("object")
+	storage := newBlackBoxStorage(fs.server.raw, func(_ string, offset int64) bool { return offset == 0 })
+	fs.server.raw = storage
+	release := sync.OnceFunc(func() { close(storage.gate) })
+	defer release()
+	type result struct {
+		data []byte
+		err  error
+	}
+	offsets := []int64{10, 200 << 10}
+	results := make(chan result, len(offsets))
+	for _, offset := range offsets {
+		go func() {
+			got, err := readFullObjectOf(fs, offset, 16)
+			if err == nil && !bytes.Equal(data[offset:offset+16], got) {
+				err = fmt.Errorf("wrong bytes at %d", offset)
+			}
+			results <- result{got, err}
+		}()
+	}
+	require.Eventually(t, func() bool { cur, _, _ := storage.counts(key); return cur >= 1 }, 5*time.Second, time.Millisecond)
+	release()
+	for range offsets {
+		select {
+		case r := <-results:
+			require.NoError(t, r.err)
+		case <-time.After(10 * time.Second):
+			t.Fatal("a whole read of unknown size did not return")
+		}
+	}
+	flushPublishers(fs)
+	require.Eventually(t, func() bool { return d.cache.Contains(d.wholePath("object", size)) && !d.fillsUnderWay("object") },
+		10*time.Second, time.Millisecond)
+	storage.mu.Lock()
+	firsts := 0
+	for _, r := range storage.ranges {
+		if r[0] == 0 {
+			firsts++
+		}
+	}
+	storage.mu.Unlock()
+	require.LessOrEqual(t, firsts, 2, "the first part is read at most twice")
+	learned, sized := d.prefetched.size(d.objectKey("object"))
+	require.True(t, sized)
+	require.Equal(t, int64(size), learned)
 }
 
 func TestOversizedRangeEvictsNoOtherRange(t *testing.T) {

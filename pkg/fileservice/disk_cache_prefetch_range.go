@@ -213,7 +213,7 @@ func (d *DiskCache) prefetchRead(
 			blocks = append(blocks, b)
 			continue
 		}
-		pieces := f.coverLocked(diskPath, false, b.lo, b.hi, true)
+		pieces := f.coverLocked(diskPath, false, b.lo, b.hi, true, nil)
 		if len(pieces) == 1 {
 			if pieces[0].o != nil {
 				b.state = blockJoined
@@ -439,7 +439,7 @@ func (d *DiskCache) fetchRange(
 	key := d.objectKey(filePath)
 	f := &d.prefetchObjects
 	f.mu.Lock()
-	pieces := f.coverLocked(key, index, start, end, policy.CacheIOEntry() && !policy.Any(SkipDiskCacheWrites))
+	pieces := f.coverLocked(key, index, start, end, policy.CacheIOEntry() && !policy.Any(SkipDiskCacheWrites), nil)
 	if len(pieces) == 1 {
 		f.mu.Unlock()
 		return d.fetchPiece(ctx, filePath, policy, index, start, end, src)
@@ -656,7 +656,12 @@ func (d *DiskCache) cachedBytes(ctx context.Context, filePath string, start, end
 }
 
 func (d *DiskCache) readCachedBytes(ctx context.Context, filePath string, offset int64, dst []byte) bool {
-	key, end := d.objectKey(filePath), offset+int64(len(dst))
+	return d.readCachedBytesOf(ctx, d.objectKey(filePath), offset, dst)
+}
+
+// readCachedBytesOf is readCachedBytes of the object with key.
+func (d *DiskCache) readCachedBytesOf(ctx context.Context, key string, offset int64, dst []byte) bool {
+	end := offset + int64(len(dst))
 	if r, ok := smallestContaining(d.ranges.of(key), offset, int64(len(dst)), nil); ok && d.cache.Contains(r.diskPath) {
 		return d.readCachedRange(ctx, key, r, offset, dst)
 	}
@@ -798,9 +803,11 @@ type cacheFill struct {
 	seq   uint64
 	pos   int // in the waiting fills; -1 when not waiting
 	// joiners counts the reads waiting for it to start; splitAt is where the first read
-	// that joined it, waiting and of the whole object, needs its bytes from.
+	// that joined it waiting needs its bytes from; joined are the running fills a fill of
+	// the whole object takes bytes from, promoted with it.
 	joiners int
 	splitAt int64
+	joined  []*cacheFill
 	// queued is set on a fill a prefetch made; running once it started; background while
 	// the server counts it among its background fills; counted while it is counted among
 	// the runs the closing of the cache waits for.
@@ -870,10 +877,6 @@ func (p *cacheFill) stopContext() {
 		p.cancel()
 	}
 }
-
-// joinable reports whether reads can join p: a range once registered, a whole object once
-// its download began.
-func (p *cacheFill) joinable() bool { return !p.whole || p.joinableDownload() != nil }
 
 // live reports whether p was not stopped, or its download wrote every byte and no delete
 // of its object stopped it.
@@ -1289,10 +1292,10 @@ func (d *DiskCache) closePrefetches(ctx context.Context) {
 }
 
 // joinsLocked reports whether a read of the bytes [lo, hi) of the cache index names may
-// join o: o is a live fill of that cache holding them that reads can join and, when cached
-// is set, whose bytes end cached.
+// join o: o is a live fill of that cache holding them and, when cached is set, whose bytes
+// end cached.
 func joinsLocked(o *cacheFill, index bool, lo, hi int64, cached bool) bool {
-	return o.start <= lo && hi <= o.end && o.index == index && o.live() && o.joinable() && o.hasBytes(lo, hi) &&
+	return o.start <= lo && hi <= o.end && o.index == index && o.live() && o.hasBytes(lo, hi) &&
 		(!cached || o.endsCached())
 }
 
@@ -1316,10 +1319,14 @@ type coverPiece struct {
 
 // coverLocked splits [lo, hi) into pieces in order: each run of bytes a fill of diskPath
 // that joinsLocked allows holds, taking at each byte the one that holds the most bytes from
-// it, and each run of bytes none holds.
-func (f *prefetchObjects) coverLocked(diskPath string, index bool, lo, hi int64, cached bool) []coverPiece {
+// it, and each run of bytes none holds. With whole set, the fills are the running ones
+// other than whole.
+func (f *prefetchObjects) coverLocked(diskPath string, index bool, lo, hi int64, cached bool, whole *cacheFill) []coverPiece {
 	var held []*cacheFill
 	for _, o := range f.m[diskPath] {
+		if whole != nil && (o == whole || !o.running) {
+			continue
+		}
 		if o.start < hi && lo < o.end && joinsLocked(o, index, max(o.start, lo), min(o.end, hi), cached) {
 			held = append(held, o)
 		}
@@ -1347,22 +1354,15 @@ func (f *prefetchObjects) coverLocked(diskPath string, index bool, lo, hi int64,
 }
 
 // holdingLocked returns the fill other than p, of its object and cache, holding the bytes
-// of p that p joins instead of downloading them: for a whole object, a live fill of the
-// whole object; for a range, one reads can join that caches them, or a live fill of a
-// range or of a whole object a read started.
+// of p that p joins instead of downloading them: one reads can join that caches them, or a
+// live one that caches them and has them or may still.
 func (f *prefetchObjects) holdingLocked(p *cacheFill) *cacheFill {
 	for _, o := range f.m[p.diskPath] {
 		if o == p || o.index != p.index || !o.live() {
 			continue
 		}
-		if p.whole {
-			if o.whole {
-				return o
-			}
-			continue
-		}
 		if joinsLocked(o, p.index, p.start, p.end, !p.skipCache || p.joinsCaching) ||
-			(o.readStarted || !o.whole) && o.start <= p.start && p.end <= o.end && !o.skipCache {
+			o.start <= p.start && p.end <= o.end && !o.skipCache && o.hasBytes(p.start, p.end) {
 			return o
 		}
 	}
@@ -1403,20 +1403,19 @@ func (d *DiskCache) newContentFill(diskPath string) *cacheFill {
 	return p
 }
 
-// splitParts sets the end of p, the fill of a whole object, at the object's size layout
-// gives, and returns the bounds of the parts it reads at once and the part a read needs
-// first, or nil to read it as one range.
-func (p *cacheFill) splitParts(layout objectLayout) (bounds []int64, lead int) {
+// sizeFrom sets the end of p, the fill of a whole object, at the object's size layout
+// gives, and returns where a read needs its bytes from first; the end stays unknown when
+// layout does not tell the size.
+func (p *cacheFill) sizeFrom(layout objectLayout) (splitAt int64) {
 	if layout == nil {
-		return nil, 0
+		return 0
 	}
 	size, splitAt, err := layout(p.ctx)
 	if err != nil {
-		return nil, 0
+		return 0
 	}
 	p.endAt(size)
-	b := p.d.objectSplit.bounds(size, splitAt)
-	return b, leadPart(b, splitAt)
+	return splitAt
 }
 
 // wholeFill returns the registered fill of the whole object at diskPath whose download
@@ -1437,6 +1436,15 @@ func (f *prefetchObjects) wholeFillLocked(diskPath string, index bool) *cacheFil
 	return nil
 }
 
+// objectEnd returns the end of p: the object's size for the fill of a whole object, or
+// math.MaxInt64 while it is not known.
+func (p *cacheFill) objectEnd() int64 {
+	f := &p.d.prefetchObjects
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return p.end
+}
+
 // endAt sets the end of p, the fill of a whole object, at the object's size.
 func (p *cacheFill) endAt(size int64) {
 	if size <= 0 {
@@ -1449,48 +1457,26 @@ func (p *cacheFill) endAt(size int64) {
 }
 
 // admitWhole registers p, a whole-object download, unless a prefetch registered it. It
-// reports false when the download is skipped, as for a whole object another fill of its
-// cache downloads or publishes, or with why it stopped; a delete of the object or the
-// closing of the cache stops it as a cancel does. While a fill of a range of the object
-// runs in its cache, p waits for it to end, promoting it when p is foreground.
+// reports false when the download is skipped, as for bytes another fill of its cache
+// holds, or with why it stopped; a delete of the object or the closing of the cache stops
+// it as a cancel does.
 func (p *cacheFill) admitWhole() (bool, error) {
 	d := p.d
 	f := &d.prefetchObjects
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	var closing context.Context
-	for {
-		if err := p.ctx.Err(); err != nil {
-			return false, err
-		}
-		var ok bool
-		closing, ok = f.openLocked()
-		if !ok {
-			return false, context.Canceled
-		}
-		if j := f.holdingLocked(p); j != nil {
-			if requestClassOf(p.ctx) != backgroundRequest {
-				d.promoteObjectLocked(j)
-			}
-			return false, nil
-		}
-		r := f.rangeRunningLocked(p)
-		if p.running || r == nil {
-			break
-		}
+	if err := p.ctx.Err(); err != nil {
+		return false, err
+	}
+	closing, ok := f.openLocked()
+	if !ok {
+		return false, context.Canceled
+	}
+	if j := f.holdingLocked(p); j != nil {
 		if requestClassOf(p.ctx) != backgroundRequest {
-			d.promoteObjectLocked(r)
+			d.promoteObjectLocked(j)
 		}
-		f.mu.Unlock()
-		select {
-		case <-r.endedCh:
-		case <-p.ctx.Done():
-		case <-closing.Done():
-		}
-		f.mu.Lock()
-		if closing.Err() != nil {
-			return false, context.Canceled
-		}
+		return false, nil
 	}
 	if !p.running {
 		p.closing, p.running, p.counted = closing, true, true

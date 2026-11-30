@@ -367,11 +367,12 @@ func (c *controlledRangeObjectStorage) Read(
 	if min != nil {
 		start = *min
 	}
+	// A range past the end of the object reads the bytes it has, as object storage does.
 	end := int64(len(c.data))
-	if max != nil {
+	if max != nil && *max < end {
 		end = *max
 	}
-	if start < 0 || end < start || end > int64(len(c.data)) {
+	if start < 0 || end < start {
 		return nil, errors.New("expected a valid bounded range read")
 	}
 	return io.NopCloser(bytes.NewReader(c.data[start:end])), nil
@@ -1198,7 +1199,8 @@ func TestS3FSReadPolicyPreservesFullObjectDefault(t *testing.T) {
 		min          int64
 		max          *int64
 	}{
-		{name: "default full object", disk: true, min: 0},
+		// A whole object of unknown size is read from its start, its first part at most.
+		{name: "default full object", disk: true, min: 0, max: ptrTo(int64(DefaultDiskPrefetchObjectSplitMin))},
 		{name: "explicit range", disk: true, policy: SkipFullFilePreloads, min: 123, max: ptrTo(int64(130))},
 		{name: "zero cache capacities", min: 123, max: ptrTo(int64(130))},
 		{name: "memory cache only", memory: true, min: 123, max: ptrTo(int64(130))},

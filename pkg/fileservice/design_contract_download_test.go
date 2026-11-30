@@ -46,7 +46,7 @@ func (s *gatedStorage) Read(ctx context.Context, key string, min, max *int64) (i
 		return nil, err
 	}
 	s.opens.Add(1)
-	if max != nil {
+	if min != nil && *min > 0 {
 		s.ranges.Add(1)
 		return r, nil
 	}
