@@ -324,6 +324,22 @@ drop table ddl_order_first;
 drop table ddl_order_after;
 drop table ddl_order_drop;
 
+-- More than four object blocks force bounded range replay to spill. Deletes
+-- of rows inserted in this window cancel those inserts across spill runs.
+create table bounded_many_rows (id bigint primary key, payload varchar(32));
+set @bounded_many_after = (select watermark from change_watermark() w);
+insert into bounded_many_rows
+select result, 'row' from generate_series(1, 32769) g;
+delete from bounded_many_rows where id in (1, 32769);
+insert into bounded_many_rows values (32770, 'new');
+set @bounded_many_until = (select watermark from change_watermark() w);
+select count(*) as row_count, min(id) as first_id, max(id) as last_id
+from table_changes(
+    'table_changes_db', 'bounded_many_rows',
+    @bounded_many_after, @bounded_many_until
+) c;
+drop table bounded_many_rows;
+
 drop database table_changes_catalog_marker;
 drop database table_changes_db;
 drop account table_changes_acc;

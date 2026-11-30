@@ -1095,6 +1095,70 @@ func TestChangeRangeSpillRejectsMissingResources(t *testing.T) {
 	require.EqualError(t, err, "internal error: empty change range spill")
 }
 
+func TestRangeSpillMergeOrdersThreeRunsAcrossRecords(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	config, tracker := newTestChangeRangeSpillConfig(t)
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		name, ordering string
+		keys           [][]int64
+		times          [][]int64
+		wantKeys       []int64
+	}{
+		{"primary key", "pk", [][]int64{{1, 3}, {2, 4}, {1, 5}}, [][]int64{{2, 3}, {4, 6}, {5, 1}}, []int64{1, 1, 2, 3, 4, 5}},
+		{"timestamp", "ts", [][]int64{{1, 3}, {2, 4}, {5, 1}}, [][]int64{{2, 3}, {4, 6}, {1, 5}}, []int64{5, 1, 3, 2, 1, 4}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input, err := newRangeSpillFile(ctx, config)
+			require.NoError(t, err)
+			defer input.Close()
+			for run := range tc.keys {
+				bat := batch.NewWithSize(2)
+				bat.SetAttributes([]string{"pk", objectio.DefaultCommitTS_Attr})
+				bat.Vecs[0] = vector.NewVec(types.T_int64.ToType())
+				bat.Vecs[1] = vector.NewVec(types.T_TS.ToType())
+				for row, key := range tc.keys[run] {
+					require.NoError(t, vector.AppendFixed(bat.Vecs[0], key, false, mp))
+					require.NoError(t, vector.AppendFixed(bat.Vecs[1], types.BuildTS(tc.times[run][row], 0), false, mp))
+				}
+				bat.SetRowCount(len(tc.keys[run]))
+				appendErr := input.Append(bat)
+				bat.Clean(mp)
+				require.NoError(t, appendErr)
+			}
+			runs := []rangeSpillRun{{0, 1}, {1, 2}, {2, 3}}
+			var merged *rangeSpillFile
+			if tc.ordering == "pk" {
+				merged, _, err = mergeRangeSpillRunsByPrimaryKey(ctx, input, runs, config, 0, mp, 1, 0)
+			} else {
+				merged, _, err = mergeRangeSpillRuns(ctx, input, runs, config, mp, 1, 0)
+			}
+			require.NoError(t, err)
+			defer merged.Close()
+			var gotKeys, gotTimes []int64
+			for record := range merged.records {
+				bat, readErr := merged.Read(record, mp)
+				require.NoError(t, readErr)
+				for row, key := range vector.MustFixedColWithTypeCheck[int64](bat.Vecs[0]) {
+					gotKeys = append(gotKeys, key)
+					gotTimes = append(gotTimes, vector.GetFixedAtNoTypeCheck[types.TS](bat.Vecs[1], row).Physical())
+				}
+				bat.Clean(mp)
+			}
+			require.Equal(t, tc.wantKeys, gotKeys)
+			if tc.ordering == "ts" {
+				require.Equal(t, []int64{1, 2, 3, 4, 5, 6}, gotTimes)
+			} else {
+				require.Equal(t, []int64{2, 5, 4, 3, 6, 1}, gotTimes)
+			}
+		})
+	}
+	require.Zero(t, mp.CurrNB())
+	tracker.requireReleased(t, true)
+}
+
 type testChangeRangeSpillReservation struct {
 	grown    uint64
 	released bool
