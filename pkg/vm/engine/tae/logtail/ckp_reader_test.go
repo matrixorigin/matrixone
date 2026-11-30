@@ -25,6 +25,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -835,7 +836,6 @@ func TestCompatibilityForV12PropagatesAppendError(t *testing.T) {
 	defer mpool.DeleteMPool(sourceMP)
 
 	source := containers.BuildBatch(
-		[]string{"base0", "base1", "object_stats", "db_id", "table_id", "create_ts", "delete_ts"},
 		[]types.Type{
 			types.T_int8.ToType(),
 			types.T_int8.ToType(),
@@ -935,7 +935,6 @@ func TestCompatibilityForV12PropagatesEveryAppendError(t *testing.T) {
 	defer mpool.DeleteMPool(sourceMP)
 
 	source := containers.BuildBatch(
-		[]string{"base0", "base1", "object_stats", "db_id", "table_id", "create_ts", "delete_ts"},
 		[]types.Type{
 			types.T_int8.ToType(), types.T_int8.ToType(), types.T_char.ToType(),
 			types.T_uint64.ToType(), types.T_uint64.ToType(), types.T_TS.ToType(), types.T_TS.ToType(),
@@ -1064,7 +1063,7 @@ func makeV12DataObjectWithTwoBlocks(t *testing.T, fs fileservice.FileService, to
 	return objectio.BuildLocation(name, extent, 0, blocks[0].GetID())
 }
 
-func makeV12DataObjectBatch(t *testing.T, mp *mpool.MPool, block int) *containers.Batch {
+func makeV12DataObjectBatch(t *testing.T, mp *mpool.MPool, block int) *batch.BatchWithDeletes {
 	t.Helper()
 	bat := makeRespBatchFromSchema(ObjectInfoSchema, mp)
 	stats := objectio.NewObjectStats()

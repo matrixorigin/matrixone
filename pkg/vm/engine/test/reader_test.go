@@ -112,7 +112,7 @@ func Test_ReaderCanReadRangesBlocksWithoutDeletes(t *testing.T) {
 		require.NoError(t, err)
 
 		for idx := 0; idx < blockCnt; idx++ {
-			require.NoError(t, relation.Write(ctx, containers.ToCNBatch(bats[idx]), bats[idx].Attrs))
+			require.NoError(t, relation.Write(ctx, containers.ToCNBatch(bats[idx]), schema.Attrs()))
 		}
 
 		require.NoError(t, txn.Commit(ctx))
@@ -303,7 +303,7 @@ func Test_ReaderCanReadCommittedInMemInsertAndDeletes(t *testing.T) {
 		defer bat.Close()
 		require.NoError(
 			t,
-			testutil.WriteToRelation(ctx, txn, relation, containers.ToCNBatch(bat), bat.Attrs, false, true),
+			testutil.WriteToRelation(ctx, txn, relation, containers.ToCNBatch(bat), schema.Attrs(), false, true),
 		)
 
 		reader, err := testutil.GetRelationReader(

@@ -23,7 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sort"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 type AObjMerger interface {
@@ -36,7 +35,7 @@ type aObjMerger[T comparable] struct {
 	df    dataFetcher[T]
 	nulls []*nulls.Nulls
 
-	bats      []*containers.Batch
+	bats      []*batch.BatchWithDeletes
 	rowIdx    []int64
 	accRowCnt []int64
 	totalRows int
@@ -48,7 +47,7 @@ type aObjMerger[T comparable] struct {
 func MergeAObj(
 	ctx context.Context,
 	vpool DisposableVecPool,
-	batches []*containers.Batch,
+	batches []*batch.BatchWithDeletes,
 	sortKeyPos int,
 	toLayout []uint32) ([]*batch.Batch, func(), []int64, error) {
 	var merger AObjMerger
@@ -247,7 +246,7 @@ func MergeAObj(
 
 func newAObjMerger[T comparable](
 	vpool DisposableVecPool,
-	batches []*containers.Batch,
+	batches []*batch.BatchWithDeletes,
 	lessFunc sort.LessFunc[T],
 	sortKeyPos int,
 	df dataFetcher[T],

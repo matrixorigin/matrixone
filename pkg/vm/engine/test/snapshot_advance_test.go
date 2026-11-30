@@ -116,7 +116,7 @@ func newSnapshotAdvanceHarness(t *testing.T, mode snapshotAdvanceTombstoneMode, 
 	mockBat := testutils.MockSchemaBatch(h.schema, rowCount)
 	insertBat, err := containers.ToCNBatch(mockBat).Dup(pack.Mp)
 	require.NoError(t, err)
-	insertAttrs := mockBat.Attrs
+	insertAttrs := h.schema.Attrs()
 	mockBat.Close()
 	defer insertBat.Clean(pack.Mp)
 	if len(stringKeys) > 0 {

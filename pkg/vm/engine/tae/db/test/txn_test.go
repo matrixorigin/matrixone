@@ -24,6 +24,7 @@ import (
 
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -204,7 +205,7 @@ func (c *APP1Client) GetGoodRepetory(goodId uint64) (id *common.ID, offset uint3
 	for blockIt.Next() {
 		blk := blockIt.GetObject()
 		for j := 0; j < blk.BlkCnt(); j++ {
-			var view *containers.Batch
+			var view *batch.BatchWithDeletes
 			err = blk.HybridScan(context.Background(), &view, uint16(j), []int{repertory.ColDefs[1].Idx}, common.DefaultAllocator)
 			if err != nil {
 				return
@@ -377,7 +378,7 @@ func (app1 *APP1) Init(factor int) {
 	}
 	provider := testutils.NewMockDataProvider()
 	provider.AddColumnProvider(4, balanceData.Vecs[0])
-	userData := testutils.MockBatchWithAttrs(user.Types(), user.Attrs(), conf.Users, user.GetSingleSortKeyIdx(), provider)
+	userData := testutils.MockBatch(user.Types(), conf.Users, user.GetSingleSortKeyIdx(), provider)
 	defer userData.Close()
 
 	for i := 0; i < conf.Users; i++ {
@@ -403,7 +404,7 @@ func (app1 *APP1) Init(factor int) {
 	}
 	provider.Reset()
 	provider.AddColumnProvider(2, price)
-	goodsData := testutils.MockBatchWithAttrs(goods.Types(), goods.Attrs(), conf.GoodKinds, goods.GetSingleSortKeyIdx(), provider)
+	goodsData := testutils.MockBatch(goods.Types(), conf.GoodKinds, goods.GetSingleSortKeyIdx(), provider)
 	defer goodsData.Close()
 	if err = goodsRel.Append(context.Background(), goodsData); err != nil {
 		panic(err)
@@ -425,7 +426,7 @@ func (app1 *APP1) Init(factor int) {
 	provider.Reset()
 	provider.AddColumnProvider(1, goodIds)
 	provider.AddColumnProvider(2, count)
-	repertoryData := testutils.MockBatchWithAttrs(repertory.Types(), repertory.Attrs(), int(conf.GoodKinds), repertory.GetSingleSortKeyIdx(), provider)
+	repertoryData := testutils.MockBatch(repertory.Types(), int(conf.GoodKinds), repertory.GetSingleSortKeyIdx(), provider)
 	defer repertoryData.Close()
 	repertoryRel, err := db.GetRelationByName(repertory.Name)
 	if err != nil {
@@ -497,7 +498,7 @@ func TestWarehouse(t *testing.T) {
 		rel, err := GetWarehouseRelation("test", txn)
 		assert.Nil(t, err)
 		blk := testutil.GetOneObject(rel)
-		var view *containers.Batch
+		var view *batch.BatchWithDeletes
 		blk.Scan(ctx, &view, 0, []int{1}, common.DefaultAllocator)
 		t.Log(view.Vecs[0].String())
 		defer view.Close()

@@ -12,14 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package containers
+package vector
 
 import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/stretchr/testify/require"
 )
 
@@ -35,7 +34,7 @@ func TestCloneConstNullWithReusedPoolVector(t *testing.T) {
 			allocated := mp.CurrNB()
 			require.Positive(t, allocated)
 			ReleaseVector(seed)
-			src := vector.NewConstNull(typ, 2, mp)
+			src := NewConstNull(typ, 2, mp)
 			t.Cleanup(func() { ReleaseVector(src) })
 			cloned := pool.GetVector(src.GetType())
 			require.NoError(t, src.CloneWindowTo(cloned, 0, 2, cloned.MPool()))
@@ -71,7 +70,7 @@ func TestCloneConstNullPoolAllocationLimit(t *testing.T) {
 	t.Cleanup(func() { ReleaseVector(seed) })
 	// Keep this checkout alive so its storage can be used directly as the clone destination.
 	require.NoError(t, seed.PreExtend(1, seed.MPool()))
-	src := vector.NewConstNull(typ, 1, mp)
+	src := NewConstNull(typ, 1, mp)
 	t.Cleanup(func() { ReleaseVector(src) })
 	require.NoError(t, src.CloneWindowTo(seed, 0, 1, mp))
 	ReleaseVector(seed)
@@ -85,7 +84,7 @@ func TestVectorPoolCloneWindow(t *testing.T) {
 	mp := mpool.MustNewZero()
 	pool := NewVectorPool(t.Name(), 2, WithMPool(mp))
 	t.Cleanup(pool.Destory)
-	src := MakeVector(types.T_int32.ToType(), mp)
+	src := NewVec(types.T_int32.ToType(), mp)
 	defer ReleaseVector(src)
 	for i := range 5 {
 		src.MustAppendValue(int32(i), false)

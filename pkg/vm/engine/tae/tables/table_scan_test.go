@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
@@ -32,7 +33,7 @@ import (
 type tombstoneScanCounter struct {
 	data.Object
 	scans       int
-	batch       *containers.Batch
+	batch       *batch.BatchWithDeletes
 	batchOnScan int
 	err         error
 	errorOnScan int
@@ -43,7 +44,7 @@ func (counter *tombstoneScanCounter) CollectObjectTombstoneInRange(
 	_ types.TS,
 	_ types.TS,
 	_ *types.Objectid,
-	bat **containers.Batch,
+	bat **batch.BatchWithDeletes,
 	_ *mpool.MPool,
 	_ *containers.VectorPool,
 ) error {
@@ -121,11 +122,11 @@ func TestTombstoneRangeScanClosesPartialBatchOnError(t *testing.T) {
 
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
-	partial := containers.NewBatch()
+	partial := batch.NewBatchWithDeletes(0)
 	defer partial.Close()
 	values := containers.MakeVector(types.T_int64.ToType(), mp)
 	values.MustAppendValue(int64(1), false)
-	partial.AddVector("value", values)
+	partial.AddVector(values)
 
 	dataObject := &tombstoneScanCounter{
 		batch:       partial,
