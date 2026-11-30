@@ -20,6 +20,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -244,10 +245,22 @@ func TestCTELazyBindingVisibilityGuards(t *testing.T) {
 		require.Error(t, err)
 	})
 
-	t.Run("self reference stays rejected", func(t *testing.T) {
+	t.Run("ordinary self name requires a physical table", func(t *testing.T) {
 		_, err := runOneStmt(mock, t, `
 			with qn as (select * from qn)
 			select * from qn`)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoSuchTable), err)
+	})
+
+	t.Run("recursive self reference in a subquery cannot read a physical table", func(t *testing.T) {
+		_, err := runOneStmt(mock, t, `
+			with recursive nation(a) as (
+				select a from cte_test.t1
+				union all
+				select a from cte_test.t1 where exists (select 1 from nation)
+			)
+			select * from nation`)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrParseError), err)
 		require.ErrorContains(t, err, "recursive table must be referenced only once")
 	})
 
