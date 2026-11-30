@@ -16,6 +16,7 @@ package partition
 
 import (
 	"fmt"
+	"os"
 	"testing"
 	"time"
 
@@ -24,11 +25,19 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/partitionservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
-	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/stretchr/testify/require"
 )
 
 var sharedCluster embed.SharedTestCluster
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if err := sharedCluster.Close(); err != nil {
+		fmt.Fprintf(os.Stderr, "close partition test cluster: %v\n", err)
+		code = 1
+	}
+	os.Exit(code)
+}
 
 func runPartitionTableCreateAndDeleteTestsWithAware(
 	t *testing.T,
@@ -50,62 +59,74 @@ func runPartitionTableCreateAndDeleteTestsWithAware(
 			db := testutils.GetDatabaseName(t)
 			testutils.CreateTestDatabaseWithAccount(t, account, db, cn)
 
-			testutils.ExecSQLWithReadResultAndAccount(
-				t,
-				account,
-				db,
-				cn,
-				func(i int, s string, r executor.Result) {
-
-				},
-				fmt.Sprintf(sql, t.Name()),
-			)
-
-			metadata := getMetadata(
-				t,
-				uint32(account),
-				db,
-				t.Name(),
-				cn,
-			)
-			require.NotEqual(t, 0, len(metadata.Partitions))
-			require.Equal(t, method, metadata.Method)
-
-			tables := make([]string, 0, len(metadata.Partitions))
-			for idx, p := range metadata.Partitions {
-				tables = append(tables, p.PartitionTableName)
-				require.NotEqual(t, uint64(0), p.PartitionID)
-				require.Equal(t, metadata.TableID, p.PrimaryTableID)
-				require.Equal(t, uint32(idx), p.Position)
-				require.Equal(t, partitionservice.GetPartitionTableName(metadata.TableName, p.Name), p.PartitionTableName)
-				validPartition(idx, p)
-			}
-
-			beforeDrop(db, t.Name(), cn, metadata)
-
-			testutils.ExecSQLWithAccount(
-				t,
-				account,
-				db,
-				cn,
-				fmt.Sprintf("drop table %s", t.Name()),
-			)
-			metadata = getMetadata(
-				t,
-				uint32(account),
-				db,
-				t.Name(),
-				cn,
-			)
-			require.Equal(t, partition.PartitionMetadata{}, metadata)
-
-			for _, name := range tables {
-				require.False(t, testutils.TableExistsWithAccount(t, account, db, name, cn))
-			}
-
-			afterDrop(cn, metadata)
+			checkPartitionTableCreateAndDelete(t, cn, account, db, t.Name(), sql, method, validPartition, beforeDrop, afterDrop)
 		},
 	)
+}
+
+func checkPartitionTableCreateAndDelete(
+	t *testing.T,
+	cn embed.ServiceOperator,
+	account int32,
+	db, table, sql string,
+	method partition.PartitionMethod,
+	validPartition func(idx int, p partition.Partition),
+	beforeDrop func(string, string, embed.ServiceOperator, partition.PartitionMetadata),
+	afterDrop func(embed.ServiceOperator, partition.PartitionMetadata),
+) {
+	t.Helper()
+
+	testutils.ExecSQLWithAccount(t, account, db, cn, fmt.Sprintf(sql, table))
+
+	metadata := getMetadata(
+		t,
+		uint32(account),
+		db,
+		table,
+		cn,
+	)
+	require.NotEqual(t, 0, len(metadata.Partitions))
+	require.Equal(t, method, metadata.Method)
+
+	tables := make([]string, 0, len(metadata.Partitions))
+	for idx, p := range metadata.Partitions {
+		tables = append(tables, p.PartitionTableName)
+		require.NotEqual(t, uint64(0), p.PartitionID)
+		require.Equal(t, metadata.TableID, p.PrimaryTableID)
+		require.Equal(t, uint32(idx), p.Position)
+		require.Equal(t, partitionservice.GetPartitionTableName(metadata.TableName, p.Name), p.PartitionTableName)
+		if validPartition != nil {
+			validPartition(idx, p)
+		}
+	}
+
+	if beforeDrop != nil {
+		beforeDrop(db, table, cn, metadata)
+	}
+
+	testutils.ExecSQLWithAccount(
+		t,
+		account,
+		db,
+		cn,
+		fmt.Sprintf("drop table %s", table),
+	)
+	metadata = getMetadata(
+		t,
+		uint32(account),
+		db,
+		table,
+		cn,
+	)
+	require.Equal(t, partition.PartitionMetadata{}, metadata)
+
+	for _, name := range tables {
+		require.False(t, testutils.TableExistsWithAccount(t, account, db, name, cn))
+	}
+
+	if afterDrop != nil {
+		afterDrop(cn, metadata)
+	}
 }
 
 func runPartitionTableCreateAndDeleteTests(
@@ -114,30 +135,14 @@ func runPartitionTableCreateAndDeleteTests(
 	method partition.PartitionMethod,
 	validPartition func(idx int, p partition.Partition),
 ) {
-	runPartitionTableCreateAndDeleteTestsWithPrepare(
+	runPartitionTableCreateAndDeleteTestsWithAware(
 		t,
 		func(c embed.Cluster) int32 { return 0 },
 		sql,
 		method,
 		validPartition,
-	)
-}
-
-func runPartitionTableCreateAndDeleteTestsWithPrepare(
-	t *testing.T,
-	prepare func(c embed.Cluster) int32,
-	sql string,
-	method partition.PartitionMethod,
-	validPartition func(idx int, p partition.Partition),
-) {
-	runPartitionTableCreateAndDeleteTestsWithAware(
-		t,
-		prepare,
-		sql,
-		method,
-		validPartition,
-		func(string, string, embed.ServiceOperator, partition.PartitionMetadata) {},
-		func(embed.ServiceOperator, partition.PartitionMetadata) {},
+		nil,
+		nil,
 	)
 }
 

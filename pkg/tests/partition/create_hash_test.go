@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -40,21 +41,29 @@ func TestCreateAndDeleteHashBased(t *testing.T) {
 	)
 }
 
-func TestCreateAndDeleteHashBasedWithAccount(t *testing.T) {
-	runPartitionTableCreateAndDeleteTestsWithPrepare(
-		t,
-		func(c embed.Cluster) int32 {
-			return testutils.CreateAccount(
-				t,
-				c,
-				"TestCreateAndDeleteHashBasedWithAccount",
-				"123",
+func TestPartitionWithAccount(t *testing.T) {
+	runPartitionClusterTest(t, func(c embed.Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		// The package owns the shared cluster. Use a private tenant so
+		// repeated execution can reuse the cluster and close it once.
+		id := uuid.New()
+		account := testutils.CreateAccount(t, c, fmt.Sprintf("partition_%x", id[:]), "123")
+		db := testutils.GetDatabaseName(t)
+		testutils.ExecSQLWithAccount(t, account, "", cn, "create database "+db)
+		testutils.WaitDatabaseCreatedWithAccount(t, account, db, cn)
+
+		t.Run("create_and_drop", func(t *testing.T) {
+			checkPartitionTableCreateAndDelete(
+				t, cn, account, db, "hash_ddl",
+				"create table %s (c int comment 'abc') partition by hash(c) partitions 2",
+				partition.PartitionMethod_Hash, nil, nil, nil,
 			)
-		},
-		"create table %s (c int comment 'abc') partition by hash(c) partitions 2",
-		partition.PartitionMethod_Hash,
-		func(idx int, p partition.Partition) {},
-	)
+		})
+		t.Run("insert_and_delete", func(t *testing.T) {
+			checkPartitionInsertAndDeleteWithAccount(t, cn, account, db)
+		})
+	})
 }
 
 func TestCreateAndDeleteLinearHashBased(t *testing.T) {
@@ -224,7 +233,8 @@ func TestInsertAndDeleteHashBased(t *testing.T) {
 	)
 }
 
-func TestInsertAndDeleteHashBasedWithAccount(t *testing.T) {
+func checkPartitionInsertAndDeleteWithAccount(t *testing.T, cn embed.ServiceOperator, account int32, db string) {
+	t.Helper()
 	creates := []string{
 		"create table %s (c int) partition by hash(c) partitions 2",
 		"create table %s (c int, b vecf32(2)) partition by hash(c) partitions 2",
@@ -278,116 +288,42 @@ func TestInsertAndDeleteHashBasedWithAccount(t *testing.T) {
 		{4, 0},
 	}
 
-	runPartitionClusterTest(
-		t,
-		func(c embed.Cluster) {
-			account := testutils.CreateAccount(
-				t,
-				c,
-				"TestInsertAndDeleteHashBasedWithAccount",
-				"123",
+	for idx := range creates {
+		table := fmt.Sprintf("partition_dml_%d", idx)
+		testutils.ExecSQLWithAccount(t, account, db, cn, fmt.Sprintf(creates[idx], table))
+
+		physicalCount := partitionCount[idx]
+		queries := make([]string, 0, physicalCount+1)
+		for i := range physicalCount {
+			physical := partitionservice.GetPartitionTableName(table, fmt.Sprintf("p%d", i))
+			queries = append(queries, fmt.Sprintf("select count(1) from `%s`", physical))
+		}
+		queries = append(queries, fmt.Sprintf("select count(1) from %s", table))
+		checkCounts := func(want int64) {
+			var physicalTotal int64
+			testutils.ExecSQLWithReadResultAndAccount(t, account, db, cn,
+				func(i int, _ string, result executor.Result) {
+					result.ReadRows(func(rows int, cols []*vector.Vector) bool {
+						require.Equal(t, 1, rows)
+						count := executor.GetFixedRows[int64](cols[0])[0]
+						if i == physicalCount {
+							require.Equal(t, want, count, table)
+						} else {
+							physicalTotal += count
+						}
+						return true
+					})
+				}, queries...,
 			)
+			require.Equal(t, want, physicalTotal, table)
+		}
 
-			cn, err := c.GetCNService(0)
-			require.NoError(t, err)
+		testutils.ExecSQLWithAccount(t, account, db, cn, fmt.Sprintf(inserts[idx], table))
+		checkCounts(int64(results[idx][0]))
 
-			db := testutils.GetDatabaseName(t)
-			testutils.CreateTestDatabaseWithAccount(t, account, db, cn)
-
-			for idx := range creates {
-				table := fmt.Sprintf("%s_%d", t.Name(), idx)
-				create := fmt.Sprintf(creates[idx], table)
-				insert := fmt.Sprintf(inserts[idx], table)
-				delete := fmt.Sprintf(deletes[idx], table)
-
-				testutils.ExecSQLWithAccount(
-					t,
-					account,
-					db,
-					cn,
-					create,
-				)
-
-				fn := func() int64 {
-					n := int64(0)
-					for i := 0; i < partitionCount[idx]; i++ {
-						testutils.ExecSQLWithReadResultAndAccount(
-							t,
-							account,
-							db,
-							cn,
-							func(i int, s string, r executor.Result) {
-								r.ReadRows(
-									func(rows int, cols []*vector.Vector) bool {
-										n += executor.GetFixedRows[int64](cols[0])[0]
-										return true
-									},
-								)
-							},
-							fmt.Sprintf(
-								"select count(1) from `%s`",
-								partitionservice.GetPartitionTableName(
-									table,
-									fmt.Sprintf("p%d", i),
-								),
-							),
-						)
-					}
-					return n
-				}
-
-				testutils.ExecSQLWithAccount(
-					t,
-					account,
-					db,
-					cn,
-					insert,
-				)
-				require.Equal(t, int64(results[idx][0]), fn())
-
-				testutils.ExecSQLWithReadResultAndAccount(
-					t,
-					account,
-					db,
-					cn,
-					func(i int, s string, r executor.Result) {
-						r.ReadRows(
-							func(rows int, cols []*vector.Vector) bool {
-								require.Equal(t, int64(results[idx][0]), executor.GetFixedRows[int64](cols[0])[0])
-								return true
-							},
-						)
-					},
-					fmt.Sprintf("select count(1) from %s", table),
-				)
-
-				testutils.ExecSQLWithAccount(
-					t,
-					account,
-					db,
-					cn,
-					delete,
-				)
-				require.Equal(t, int64(results[idx][1]), fn())
-
-				testutils.ExecSQLWithReadResultAndAccount(
-					t,
-					account,
-					db,
-					cn,
-					func(i int, s string, r executor.Result) {
-						r.ReadRows(
-							func(rows int, cols []*vector.Vector) bool {
-								require.Equal(t, int64(results[idx][1]), executor.GetFixedRows[int64](cols[0])[0])
-								return true
-							},
-						)
-					},
-					fmt.Sprintf("select count(1) from %s", table),
-				)
-			}
-		},
-	)
+		testutils.ExecSQLWithAccount(t, account, db, cn, fmt.Sprintf(deletes[idx], table))
+		checkCounts(int64(results[idx][1]))
+	}
 }
 
 func TestUpdateHashBased(t *testing.T) {

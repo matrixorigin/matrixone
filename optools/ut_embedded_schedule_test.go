@@ -488,6 +488,10 @@ exit 125
 
 func TestEmbeddedPrebuildCancellation(t *testing.T) {
 	t.Parallel()
+	// The runner can spend 15 seconds waiting for the prebuild owner after
+	// TERM. Leave room for fixture startup, escalation and the other owner
+	// in the join case before the harness itself cancels.
+	const timeout = 30 * time.Second
 	for _, phase := range []string{"build", "launch"} {
 		t.Run(phase, func(t *testing.T) {
 			script := embeddedSetup + `
@@ -529,7 +533,7 @@ kill -TERM "$$"
 					return strings.Replace(text, anchor, "    ut_test_prebuild_spawned\n"+anchor, 1)
 				}
 			}
-			out, err := scheduleHarnessWithMockTransform(t, script, embeddedGoMock, transform, "MODE=build-cancel", "UT_PREBUILD_EMBEDDED=1", "UT_HARD_TIMEOUT=")
+			out, err := scheduleHarnessWithMockTimeout(t, timeout, script, embeddedGoMock, transform, "MODE=build-cancel", "UT_PREBUILD_EMBEDDED=1", "UT_HARD_TIMEOUT=")
 			exit, ok := err.(*exec.ExitError)
 			if !ok || exit.ExitCode() != 143 || !strings.Contains(string(out), "CANCELLED 143") {
 				t.Fatalf("embedded cancellation %s: %v\n%s", phase, err, out)
@@ -634,7 +638,7 @@ run_embedded_tests "$scope"
 `
 			return strings.Replace(text, completion, barrier, 1)
 		}
-		out, err := scheduleHarnessWithMockTransform(t, joinCancelScript, embeddedGoMock, joinCancelTransform, "MODE=build-cancel", "UT_PREBUILD_EMBEDDED=1", "UT_HARD_TIMEOUT=")
+		out, err := scheduleHarnessWithMockTimeout(t, timeout, joinCancelScript, embeddedGoMock, joinCancelTransform, "MODE=build-cancel", "UT_PREBUILD_EMBEDDED=1", "UT_HARD_TIMEOUT=")
 		exit, ok := err.(*exec.ExitError)
 		if !ok || exit.ExitCode() != 143 || !strings.Contains(string(out), "JOIN_CANCELLED 143") || !strings.Contains(string(out), "JOIN_STATE status=143 drain=0 ack=yes retained=no") {
 			t.Fatalf("embedded prebuild join cancellation: %v\n%s", err, out)
