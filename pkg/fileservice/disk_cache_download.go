@@ -799,41 +799,91 @@ func (d *DiskCache) planWhole(p *cacheFill, lo, hi, size, splitAt int64) []whole
 // bytes its cached ranges hold from them, the bytes a running fill of its cache holds from
 // that fill, and the others from src, the pieces at once, the others once the one holding
 // splitAt began. When the size of the object is not known, it first reads one part, whose
-// response tells it; sized is called with the size once known. It returns the bytes
-// written; a failed piece fails the copy.
+// response tells the size; the other pieces start once it does, while that part's bytes
+// still arrive. sized is called with the size once known. It returns the bytes written; a
+// failed piece fails the copy.
 func (d *DiskCache) copyWhole(ctx context.Context, f *os.File, download *objectDownload, src *objectSource, p *cacheFill, splitAt int64, sized func(int64)) (int64, error) {
-	lo, size := int64(0), p.objectEnd()
-	if size == math.MaxInt64 {
-		first := d.objectSplit.firstLen()
-		if first == 0 {
-			return copyPart(ctx, f, download, src, 0, 0, -1)
-		}
-		download.setParts(0, []downloadPart{{start: 0, end: first}})
-		objectSize := new(atomic.Int64)
-		objectSize.Store(-1)
-		n, err := copyFirstPart(ctx, f, download, src, first, objectSize)
-		if err != nil {
-			return n, err
-		}
-		size = objectSize.Load()
-		if n < first {
-			size = n
-		}
-		if size < 0 {
-			// The response did not tell the size: the rest is read as one range.
-			download.setParts(1, []downloadPart{{start: first, end: -1}})
-			m, err := copyPart(ctx, f, download, src, 1, first, -1)
-			return first + m, err
-		}
-		p.endAt(size)
-		if sized != nil {
-			sized(size)
-		}
-		if size <= first {
-			return size, nil
-		}
-		lo = first
+	size := p.objectEnd()
+	if size != math.MaxInt64 {
+		return d.copyPieces(ctx, f, download, src, p, 0, size, splitAt, nil)
 	}
+	first := d.objectSplit.firstLen()
+	if first == 0 {
+		return copyPart(ctx, f, download, src, 0, 0, -1)
+	}
+	download.setParts(0, []downloadPart{{start: 0, end: first}})
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type partResult struct {
+		n   int64
+		err error
+	}
+	note := newObjectSizeNote()
+	firstDone := make(chan partResult, 1)
+	go func() {
+		n, err := copyFirstPart(ctx, f, download, src, first, note)
+		if err != nil {
+			// The pieces started for the rest stop with it.
+			cancel()
+		}
+		firstDone <- partResult{n, err}
+	}()
+	var head partResult
+	headDone := false
+	select {
+	case <-note.known:
+	case head = <-firstDone:
+		headDone = true
+	}
+	if headDone && head.err != nil {
+		return head.n, head.err
+	}
+	// The size is the one the response told, or, for a first part that ended before its
+	// end, where it ended.
+	size = note.size()
+	if headDone && head.n < first {
+		size = head.n
+	}
+	if size < 0 {
+		// The response did not tell the size: the rest is read as one range once the
+		// first part ends.
+		download.setParts(1, []downloadPart{{start: first, end: -1}})
+		m, err := copyPart(ctx, f, download, src, 1, first, -1)
+		return first + m, err
+	}
+	p.endAt(size)
+	if sized != nil {
+		sized(size)
+	}
+	var rest partResult
+	if size > first {
+		rest.n, rest.err = d.copyPieces(ctx, f, download, src, p, first, size, splitAt, cancel)
+	}
+	if !headDone {
+		head = <-firstDone
+	}
+	// The error of the piece that failed first is returned, not the cancel it caused.
+	for _, err := range []error{head.err, rest.err} {
+		if err != nil && !errors.Is(err, context.Canceled) {
+			return 0, err
+		}
+	}
+	for _, err := range []error{head.err, rest.err} {
+		if err != nil {
+			return 0, err
+		}
+	}
+	if head.n != min(first, size) {
+		// The first part ended before the size its response told: the source ended short.
+		return 0, &diskCacheSourceError{err: errSourceShort}
+	}
+	return size, nil
+}
+
+// copyPieces writes the bytes [lo, size) of the object of p, of size bytes, into f
+// through download as copyWhole does, the parts after the one at lo recorded from 1 when lo
+// is not 0. A failed piece cancels the others, and stop, when set.
+func (d *DiskCache) copyPieces(ctx context.Context, f *os.File, download *objectDownload, src *objectSource, p *cacheFill, lo, size, splitAt int64, stop func()) (int64, error) {
 	pieces := d.planWhole(p, lo, size, size, splitAt)
 	defer func() {
 		for _, piece := range pieces {
@@ -880,6 +930,9 @@ func (d *DiskCache) copyWhole(ctx context.Context, f *os.File, download *objectD
 					download.failPart(piece.start, piece.end)
 				}
 				cancel()
+				if stop != nil {
+					stop()
+				}
 			}
 		}()
 	}
@@ -939,7 +992,7 @@ func (d *DiskCache) copyPiece(ctx context.Context, f *os.File, download *objectD
 // copyFirstPart writes the bytes [0, first) of src, or as many as the object has, into f
 // in one request, recorded as the first part of download, noting the object's size into
 // objectSize as the response tells it.
-func copyFirstPart(ctx context.Context, f *os.File, download *objectDownload, src *objectSource, first int64, objectSize *atomic.Int64) (int64, error) {
+func copyFirstPart(ctx context.Context, f *os.File, download *objectDownload, src *objectSource, first int64, objectSize *objectSizeNote) (int64, error) {
 	ctx, idle := newIdleReader(ctx)
 	defer idle.Close()
 	defer download.idle.add(idle)()

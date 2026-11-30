@@ -635,9 +635,27 @@ func (r *mappedErrorReadCloser) Close() error {
 // object it reads.
 type objectSizeKey struct{}
 
+// objectSizeNote is where the provider of a range read notes the size of the object it
+// reads, as the response tells it; known is closed once it is noted.
+type objectSizeNote struct {
+	n     atomic.Int64
+	known chan struct{}
+}
+
+func newObjectSizeNote() *objectSizeNote {
+	s := &objectSizeNote{known: make(chan struct{})}
+	s.n.Store(-1)
+	return s
+}
+
+// size returns the size noted, or -1.
+func (s *objectSizeNote) size() int64 {
+	return s.n.Load()
+}
+
 // withObjectSize returns ctx under which the provider of a range read notes into size the
 // size of the object read, as its first response tells it.
-func withObjectSize(ctx context.Context, size *atomic.Int64) context.Context {
+func withObjectSize(ctx context.Context, size *objectSizeNote) context.Context {
 	if size == nil {
 		return ctx
 	}
@@ -647,8 +665,8 @@ func withObjectSize(ctx context.Context, size *atomic.Int64) context.Context {
 // noteObjectSize notes size, the size of the object a range read under ctx reads, unless
 // it is negative or a size is noted.
 func noteObjectSize(ctx context.Context, size int64) {
-	if n, ok := ctx.Value(objectSizeKey{}).(*atomic.Int64); ok && size >= 0 {
-		n.CompareAndSwap(-1, size)
+	if s, ok := ctx.Value(objectSizeKey{}).(*objectSizeNote); ok && size >= 0 && s.n.CompareAndSwap(-1, size) {
+		close(s.known)
 	}
 }
 

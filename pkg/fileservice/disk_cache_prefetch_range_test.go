@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -32,6 +34,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/aliyun/aliyun-oss-go-sdk/oss"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
@@ -3492,4 +3495,549 @@ func TestOversizedRangeEvictsNoOtherRange(t *testing.T) {
 			require.Equal(t, before, after, "publication should preserve the unrelated warm range")
 		})
 	}
+}
+
+// firstPartStorage is object storage whose read of the first part of an object, from offset
+// 0, can be held before its response (header) or after it (body), fail or end short; whose
+// other reads can be held before they open; and which records each read's range and class.
+type firstPartStorage struct {
+	ObjectStorage
+	// noSize hides the object's size from the read, as MinIO's reader does.
+	noSize bool
+	// header, when set, holds the first part's read until closed.
+	header chan struct{}
+	// body, when set, holds the first part's body until closed.
+	body chan struct{}
+	// bodyErr fails the first part's body once released.
+	bodyErr error
+	// shortBody ends the first part's body after half its bytes.
+	shortBody bool
+	// rest, when set, holds every other read until closed.
+	rest chan struct{}
+
+	mu   sync.Mutex
+	reqs []firstPartRequest
+}
+
+type firstPartRequest struct {
+	start, end int64
+	class      requestClass
+}
+
+func (s *firstPartStorage) Read(ctx context.Context, key string, from, to *int64) (io.ReadCloser, error) {
+	start, end := int64(0), int64(-1)
+	if from != nil {
+		start = *from
+	}
+	if to != nil {
+		end = *to
+	}
+	s.mu.Lock()
+	s.reqs = append(s.reqs, firstPartRequest{start: start, end: end, class: requestClassOf(ctx)})
+	s.mu.Unlock()
+	gate := s.rest
+	if start == 0 {
+		gate = s.header
+	}
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	upstream := ctx
+	if s.noSize {
+		upstream = context.WithValue(ctx, objectSizeKey{}, struct{}{})
+	}
+	r, err := s.ObjectStorage.Read(upstream, key, from, to)
+	if err != nil || start != 0 || s.body == nil && s.bodyErr == nil && !s.shortBody {
+		return r, err
+	}
+	limit := int64(-1)
+	if s.shortBody && end > 0 {
+		limit = (end - start) / 2
+	}
+	return &firstPartBody{r: r, ctx: ctx, gate: s.body, err: s.bodyErr, left: limit}, nil
+}
+
+// requests returns the reads made, in order.
+func (s *firstPartStorage) requests() []firstPartRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.reqs)
+}
+
+// restStarted reports whether a read of bytes past first was made.
+func (s *firstPartStorage) restStarted(first int64) bool {
+	for _, r := range s.requests() {
+		if r.start >= first {
+			return true
+		}
+	}
+	return false
+}
+
+type firstPartBody struct {
+	r    io.ReadCloser
+	ctx  context.Context
+	gate chan struct{}
+	err  error
+	left int64
+}
+
+func (b *firstPartBody) Read(p []byte) (int, error) {
+	if b.gate != nil {
+		select {
+		case <-b.gate:
+		case <-b.ctx.Done():
+			return 0, b.ctx.Err()
+		}
+	}
+	if b.err != nil {
+		return 0, b.err
+	}
+	if b.left == 0 {
+		return 0, io.EOF
+	}
+	if b.left > 0 && int64(len(p)) > b.left {
+		p = p[:b.left]
+	}
+	n, err := b.r.Read(p)
+	if b.left > 0 {
+		b.left -= int64(n)
+	}
+	return n, err
+}
+
+func (b *firstPartBody) Close() error { return b.r.Close() }
+
+const firstPartLen = 128 << 10
+
+// newFirstPartFS returns a file service whose object, of size bytes, has no size the disk
+// cache knows, so its whole download reads a first part of firstPartLen bytes.
+func newFirstPartFS(t *testing.T, size int, storage *firstPartStorage) (*S3FS, []byte) {
+	fs, _, data := newPrefetchRangeFS(t, 0, size)
+	fs.diskCache.objectSplit = objectSplitConfig{parts: 2, min: firstPartLen}
+	fs.diskCache.prefetched = prefetchedObjects{}
+	storage.ObjectStorage = fs.server.raw
+	fs.server.raw = storage
+	<-fs.diskCache.load.done
+	return fs, data
+}
+
+// readOf reads size bytes at offset of the object, whole-object preloads allowed, under ctx.
+func readOf(ctx context.Context, fs *S3FS, offset, size int64) ([]byte, error) {
+	vec := &IOVector{FilePath: "object", Policy: SkipMemoryCache, Entries: []IOEntry{{Offset: offset, Size: size}}}
+	err := fs.Read(ctx, vec)
+	data := slices.Clone(vec.Entries[0].Data)
+	vec.Release()
+	return data, err
+}
+
+type readResult struct {
+	data []byte
+	err  error
+}
+
+func goRead(ctx context.Context, fs *S3FS, offset, size int64) chan readResult {
+	ch := make(chan readResult, 1)
+	go func() {
+		data, err := readOf(ctx, fs, offset, size)
+		ch <- readResult{data, err}
+	}()
+	return ch
+}
+
+func awaitRead(t *testing.T, ch chan readResult) readResult {
+	t.Helper()
+	select {
+	case r := <-ch:
+		return r
+	case <-time.After(20 * time.Second):
+		t.Fatal("a read did not return")
+		return readResult{}
+	}
+}
+
+// settled waits until fs runs no request and holds no memory, and no fill of the object
+// runs.
+func settled(t *testing.T, fs *S3FS) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		running, waiting := fs.server.counts()
+		used := fs.server.memoryInUse()
+		return running[0]+running[1]+waiting[0]+waiting[1] == 0 && used[0]+used[1] == 0 &&
+			!fs.diskCache.fillsUnderWay("object")
+	}, 20*time.Second, time.Millisecond, "the server returns its room and memory and the fills end")
+}
+
+// While the size of an object is unknown, a read of bytes past its end that joins its
+// whole download gets the error a read past the end of a known object gets, and reads
+// joining before and after the size is known get their bytes.
+func TestFirstPartReadsPastTheEnd(t *testing.T) {
+	const size = 300 << 10
+	for _, gate := range []string{"header", "body"} {
+		t.Run(gate, func(t *testing.T) {
+			storage := &firstPartStorage{}
+			if gate == "header" {
+				storage.header = make(chan struct{})
+			} else {
+				storage.body = make(chan struct{})
+			}
+			fs, data := newFirstPartFS(t, size, storage)
+			ctx := context.Background()
+			first := goRead(ctx, fs, 10, 16)
+			require.Eventually(t, func() bool { return len(storage.requests()) > 0 }, 5*time.Second, time.Millisecond)
+			if gate == "body" {
+				require.Eventually(t, func() bool { return storage.restStarted(firstPartLen) }, 5*time.Second, time.Millisecond,
+					"the rest starts once the header tells the size")
+			}
+			past := goRead(ctx, fs, size+100, 16)
+			later := goRead(ctx, fs, 250<<10, 16)
+			if gate == "header" {
+				close(storage.header)
+			} else {
+				close(storage.body)
+			}
+			r := awaitRead(t, first)
+			require.NoError(t, r.err)
+			require.Equal(t, data[10:26], r.data)
+			r = awaitRead(t, later)
+			require.NoError(t, r.err)
+			require.Equal(t, data[250<<10:250<<10+16], r.data)
+			r = awaitRead(t, past)
+			require.Error(t, r.err)
+			settled(t, fs)
+			// Control: a read past the end of the object now cached.
+			_, controlErr := readOf(ctx, fs, size+100, 16)
+			require.Error(t, controlErr)
+			want, _ := moerr.GetMoErrCode(controlErr)
+			got, _ := moerr.GetMoErrCode(r.err)
+			require.Equal(t, want, got, "past the end: %v; control %v", r.err, controlErr)
+		})
+	}
+}
+
+// Once the header told the size and the rest started, a first part whose body fails, ends
+// short or whose read ends ends the download: the rest stops and nothing is published. A
+// failed read of object storage fails the read that made the download and the read joining
+// it; a short body or an ended read only stops the download, so its readers read their
+// bytes themselves. Every read returns, the size known comes only from the header, and the
+// room and memory return.
+func TestFirstPartBodyFailsAfterTheRestStarted(t *testing.T) {
+	const size = 300 << 10
+	for _, how := range []string{"error", "short", "context"} {
+		t.Run(how, func(t *testing.T) {
+			storage := &firstPartStorage{body: make(chan struct{}), rest: make(chan struct{})}
+			switch how {
+			case "error":
+				storage.bodyErr = moerr.NewInternalErrorNoCtx("first part body failed")
+			case "short":
+				storage.shortBody = true
+			}
+			fs, data := newFirstPartFS(t, size, storage)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			first := goRead(ctx, fs, 10, 16)
+			require.Eventually(t, func() bool { return storage.restStarted(firstPartLen) }, 5*time.Second, time.Millisecond)
+			// An exact read joins the download for its bytes: it reads none itself.
+			joined := make(chan readResult, 1)
+			go func() {
+				vec := &IOVector{FilePath: "object", Policy: ExactColumnsRead | SkipMemoryCache,
+					Entries: []IOEntry{{Offset: 200 << 10, Size: 16}}}
+				err := fs.Read(context.Background(), vec)
+				joined <- readResult{slices.Clone(vec.Entries[0].Data), err}
+				vec.Release()
+			}()
+			time.Sleep(100 * time.Millisecond)
+			for _, req := range storage.requests() {
+				require.NotEqual(t, int64(200<<10), req.start, "the exact read joins the download")
+			}
+			select {
+			case <-joined:
+				t.Fatal("the exact read waits for the download")
+			default:
+			}
+			if how == "context" {
+				cancel()
+			}
+			close(storage.body)
+			r := awaitRead(t, first)
+			close(storage.rest)
+			j := awaitRead(t, joined)
+			switch how {
+			case "error":
+				require.Error(t, r.err)
+				require.Error(t, j.err, "the read joining the download gets its failure")
+			case "short":
+				require.NoError(t, r.err)
+				require.Equal(t, data[10:26], r.data)
+				require.NoError(t, j.err)
+				require.Equal(t, data[200<<10:200<<10+16], j.data)
+			case "context":
+				require.ErrorIs(t, r.err, context.Canceled)
+				require.NoError(t, j.err)
+				require.Equal(t, data[200<<10:200<<10+16], j.data)
+			}
+			settled(t, fs)
+			fs.diskCache.Flush(context.Background())
+			require.False(t, fs.diskCache.cache.Contains(fs.diskCache.wholePath("object", size)), "nothing partial is published")
+			if learned, ok := fs.diskCache.prefetched.size(fs.diskCache.objectKey("object")); ok {
+				require.Equal(t, int64(size), learned, "a size known comes from the header")
+			}
+		})
+	}
+}
+
+// An object whose first part's body ends before, at or just after the first part's end is
+// read with one request, one, and two: the rest starts once, and the size learned is the
+// object's. Without the size in the response, the rest is read as one range after it.
+func TestFirstPartSizes(t *testing.T) {
+	for _, tc := range []struct {
+		size   int
+		noSize bool
+		reads  int
+	}{
+		{size: 100 << 10, reads: 1},
+		{size: firstPartLen, reads: 1},
+		{size: firstPartLen + 1, reads: 2},
+		{size: 100 << 10, noSize: true, reads: 1},
+		{size: 300 << 10, noSize: true, reads: 2},
+	} {
+		t.Run(fmt.Sprintf("%d/noSize=%v", tc.size, tc.noSize), func(t *testing.T) {
+			storage := &firstPartStorage{noSize: tc.noSize}
+			fs, data := newFirstPartFS(t, tc.size, storage)
+			got, err := readOf(context.Background(), fs, 1, 16)
+			require.NoError(t, err)
+			require.Equal(t, data[1:17], got)
+			settled(t, fs)
+			reqs := storage.requests()
+			require.Len(t, reqs, tc.reads, "%+v", reqs)
+			require.Equal(t, int64(0), reqs[0].start)
+			if tc.noSize && tc.reads == 2 {
+				require.Equal(t, firstPartRequest{start: firstPartLen, end: -1}, firstPartRequest{start: reqs[1].start, end: reqs[1].end},
+					"the rest of an object of unknown size is read as one range after the first part")
+			}
+			fs.diskCache.Flush(context.Background())
+			learned, ok := fs.diskCache.prefetched.size(fs.diskCache.objectKey("object"))
+			require.True(t, ok)
+			require.Equal(t, int64(tc.size), learned)
+			got, err = readOf(context.Background(), fs, int64(tc.size)-1, 1)
+			require.NoError(t, err)
+			require.Equal(t, data[tc.size-1:], got)
+			require.Len(t, storage.requests(), tc.reads, "the object is cached whole")
+		})
+	}
+}
+
+// A delete or a close in each state of the first part's window stops the download: its
+// readers return, no read starts after the close, and the room returns.
+func TestFirstPartDeleteAndClose(t *testing.T) {
+	const size = 300 << 10
+	for _, state := range []string{"waiting_for_room", "before_header", "streaming", "rest_started"} {
+		for _, event := range []string{"delete", "close"} {
+			t.Run(state+"/"+event, func(t *testing.T) {
+				storage := &firstPartStorage{}
+				switch state {
+				case "before_header":
+					storage.header = make(chan struct{})
+				case "streaming":
+					storage.body = make(chan struct{})
+					storage.rest = make(chan struct{})
+				case "rest_started":
+					storage.rest = make(chan struct{})
+				}
+				fs, _ := newFirstPartFS(t, size, storage)
+				ctx := context.Background()
+				var held *requestRoom
+				if state == "waiting_for_room" {
+					fs.server.capacity = 1
+					var err error
+					held, err = fs.server.acquire(ctx)
+					require.NoError(t, err)
+				}
+				r := goRead(ctx, fs, 10, 16)
+				switch state {
+				case "waiting_for_room":
+					require.Eventually(t, func() bool { _, w := fs.server.counts(); return w[0]+w[1] > 0 }, 5*time.Second, time.Millisecond)
+				case "before_header":
+					require.Eventually(t, func() bool { return len(storage.requests()) > 0 }, 5*time.Second, time.Millisecond)
+				default:
+					require.Eventually(t, func() bool { return storage.restStarted(firstPartLen) }, 5*time.Second, time.Millisecond)
+				}
+				// The delete's own request needs room, so the room held is freed once the
+				// event began.
+				closed := len(storage.requests())
+				done := make(chan error, 1)
+				go func() {
+					if event == "delete" {
+						done <- fs.Delete(ctx, "object")
+						return
+					}
+					fs.Close(ctx)
+					done <- nil
+				}()
+				if event == "close" {
+					require.Eventually(t, func() bool { return fs.server.isClosed() }, 5*time.Second, time.Millisecond)
+					closed = len(storage.requests())
+				}
+				for _, ch := range []chan struct{}{storage.header, storage.body, storage.rest} {
+					if ch != nil {
+						close(ch)
+					}
+				}
+				if held != nil {
+					held.end()
+				}
+				awaitRead(t, r)
+				select {
+				case err := <-done:
+					require.NoError(t, err)
+				case <-time.After(20 * time.Second):
+					t.Fatalf("the %s did not return", event)
+				}
+				if event == "close" {
+					require.Eventually(t, func() bool { running, _ := fs.server.counts(); return running[0]+running[1] == 0 },
+						20*time.Second, time.Millisecond)
+					for _, req := range storage.requests()[closed:] {
+						require.Less(t, req.start, int64(firstPartLen), "no read of the rest starts after the close: %+v", req)
+					}
+					return
+				}
+				settled(t, fs)
+			})
+		}
+	}
+}
+
+// A foreground read joining a background whole download of unknown size promotes the
+// first part and the parts of the rest made later: they take room no background request
+// may. Control: without the read, the rest waits.
+func TestFirstPartPromotion(t *testing.T) {
+	const size = 300 << 10
+	for _, join := range []bool{true, false} {
+		t.Run(map[bool]string{true: "joined", false: "control"}[join], func(t *testing.T) {
+			storage := &firstPartStorage{header: make(chan struct{})}
+			fs, data := newFirstPartFS(t, size, storage)
+			ctx := context.Background()
+			// The background room is held, so a background part of the rest waits.
+			fs.server.backgroundMax = 1
+			held, err := fs.server.acquire(withBackgroundRequests(ctx))
+			require.NoError(t, err)
+			defer held.end()
+			fs.server.backgroundMax = 2
+			prefetched := make(chan error, 1)
+			go func() { prefetched <- fs.PrefetchFile(ctx, "object") }()
+			require.Eventually(t, func() bool { return len(storage.requests()) > 0 }, 5*time.Second, time.Millisecond)
+			fs.server.backgroundMax = 1
+			var r chan readResult
+			if join {
+				r = goRead(ctx, fs, 250<<10, 16)
+				require.Eventually(t, func() bool { return wholePromoted(fs.diskCache) }, 5*time.Second, time.Millisecond,
+					"the read promotes the download")
+			}
+			close(storage.header)
+			if !join {
+				time.Sleep(200 * time.Millisecond)
+				require.False(t, storage.restStarted(firstPartLen), "control: the background rest waits for background room")
+				held.end()
+				require.NoError(t, <-prefetched)
+				return
+			}
+			got := awaitRead(t, r)
+			require.NoError(t, got.err)
+			require.Equal(t, data[250<<10:250<<10+16], got.data)
+			for _, req := range storage.requests() {
+				if req.start >= firstPartLen {
+					require.Equal(t, foregroundRequest, req.class, "a part of the rest made after the promotion is foreground")
+				}
+			}
+			require.NoError(t, <-prefetched)
+		})
+	}
+}
+
+// With one unit of room and memory, under any GOMAXPROCS, the first part holding the only
+// room while the rest waits for it ends once its body ends, whoever reads: no deadlock.
+func TestFirstPartRoomOfOne(t *testing.T) {
+	const size = 300 << 10
+	for _, order := range []string{"body_then_reader", "reader_then_body"} {
+		t.Run(order, func(t *testing.T) {
+			storage := &firstPartStorage{body: make(chan struct{})}
+			fs, data := newFirstPartFS(t, size, storage)
+			fs.server.capacity, fs.server.backgroundMax = 1, 1
+			fs.server.memoryLimit = flightBufSize(prefetchBlockMax)
+			ctx := context.Background()
+			first := goRead(ctx, fs, 10, 16)
+			require.Eventually(t, func() bool { _, w := fs.server.counts(); return w[0]+w[1] > 0 }, 5*time.Second, time.Millisecond,
+				"the rest waits for the room the first part holds")
+			var second chan readResult
+			if order == "reader_then_body" {
+				second = goRead(ctx, fs, 200<<10, 16)
+			}
+			close(storage.body)
+			if order == "body_then_reader" {
+				second = goRead(ctx, fs, 200<<10, 16)
+			}
+			r := awaitRead(t, first)
+			require.NoError(t, r.err)
+			require.Equal(t, data[10:26], r.data)
+			r = awaitRead(t, second)
+			require.NoError(t, r.err)
+			require.Equal(t, data[200<<10:200<<10+16], r.data)
+			settled(t, fs)
+		})
+	}
+}
+
+// A "range not satisfiable" answer to the first part of a whole read is an empty object on
+// every SDK; to any other read it stays the provider's error.
+func TestFirstPartRangeNotSatisfiable(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+		_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>InvalidRange</Code><Message>The requested range is not satisfiable</Message></Error>`)
+	}))
+	defer server.Close()
+	client, err := oss.New(server.URL, "id", "secret", oss.ForcePathStyle(true), oss.HTTPClient(server.Client()))
+	require.NoError(t, err)
+	bucket, err := client.Bucket("bucket")
+	require.NoError(t, err)
+	for name, raw := range map[string]ObjectStorage{
+		"aws": newTestAWSClient(t, server), "cos": newTestCOSClient(t, server), "oss": &AliyunSDK{bucket: bucket},
+	} {
+		g := newObjectStorageServer(raw, 4)
+		for _, firstPart := range []bool{true, false} {
+			res, err := g.Do(context.Background(), rangeRead{key: "object", start: 0, end: firstPartLen, firstPart: firstPart})
+			if firstPart {
+				require.NoError(t, err, name)
+				require.Zero(t, res.n, name)
+				continue
+			}
+			status, ok := objectStorageStatusCode(err)
+			require.True(t, ok, "%s: %v", name, err)
+			require.Equal(t, http.StatusRequestedRangeNotSatisfiable, status, name)
+		}
+	}
+}
+
+// wholePromoted reports whether a whole download of the object is promoted.
+func wholePromoted(d *DiskCache) bool {
+	f := &d.prefetchObjects
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, p := range f.m[d.objectKey("object")] {
+		if p.whole && p.isPromoted() {
+			return true
+		}
+	}
+	return false
+}
+
+// isClosed reports whether g is closed.
+func (g *objectStorageServer) isClosed() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.closed
 }

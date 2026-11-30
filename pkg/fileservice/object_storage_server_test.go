@@ -2245,8 +2245,7 @@ func TestRangeReadNotesObjectSize(t *testing.T) {
 		for name, raw := range map[string]ObjectStorage{
 			"aws": newTestAWSClient(t, server), "cos": newTestCOSClient(t, server), "oss": &AliyunSDK{bucket: bucket},
 		} {
-			size := new(atomic.Int64)
-			size.Store(-1)
+			size := newObjectSizeNote()
 			lo, hi := int64(2), int64(5)
 			r, err := raw.Read(withObjectSize(context.Background(), size), "object", &lo, &hi)
 			require.NoError(t, err, name)
@@ -2254,7 +2253,13 @@ func TestRangeReadNotesObjectSize(t *testing.T) {
 			require.NoError(t, err, name)
 			require.NoError(t, r.Close(), name)
 			require.Equal(t, object[2:5], string(got), name)
-			require.Equal(t, want, size.Load(), "%s with Content-Range %v", name, withRange)
+			require.Equal(t, want, size.size(), "%s with Content-Range %v", name, withRange)
+			select {
+			case <-size.known:
+				require.GreaterOrEqual(t, want, int64(0), "%s signals a size it noted", name)
+			default:
+				require.Equal(t, int64(-1), want, "%s signals no size it did not note", name)
+			}
 		}
 		server.Close()
 	}
@@ -2264,10 +2269,9 @@ func TestRangeReadNotesObjectSize(t *testing.T) {
 	require.NoError(t, err)
 	defer fs.Close(ctx)
 	require.NoError(t, fs.Write(ctx, IOVector{FilePath: "object", Entries: []IOEntry{{Size: int64(len(object)), Data: []byte(object)}}}))
-	size := new(atomic.Int64)
-	size.Store(-1)
+	size := newObjectSizeNote()
 	res, err := fs.server.Do(ctx, rangeRead{key: fs.pathToKey("object"), start: 2, end: 5, objectSize: size})
 	require.NoError(t, err)
 	require.Equal(t, object[2:5], string(res.data))
-	require.Equal(t, int64(len(object)), size.Load(), "disk object storage notes the file's size")
+	require.Equal(t, int64(len(object)), size.size(), "disk object storage notes the file's size")
 }

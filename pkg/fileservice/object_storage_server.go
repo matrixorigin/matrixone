@@ -17,6 +17,7 @@ package fileservice
 import (
 	"container/heap"
 	"context"
+	"errors"
 	"io"
 	"iter"
 	"math"
@@ -791,7 +792,7 @@ type rangeRead struct {
 	identity   *ObjectIdentity
 	// objectSize, when set, is where the provider notes the size of the object, -1 until
 	// its response tells it.
-	objectSize *atomic.Int64
+	objectSize *objectSizeNote
 	// firstPart marks the first part of a read of a whole object of unknown size.
 	firstPart bool
 	buf       []byte
@@ -845,14 +846,18 @@ func readRangeBody(ctx context.Context, raw ObjectStorage, rr rangeRead) ([]byte
 	return data, n, err
 }
 
-// emptyObject reports whether err answers rr, the first part of a read of a whole object,
-// with "range not satisfiable": the object has no bytes, so the read reads none.
+// emptyObject reports whether err answers rr, a read of an object from its start, as one
+// of an object with no bytes, so the read reads none: "range not satisfiable" to the first
+// part of a read of the whole object, or an end of file to a read to the end.
 func emptyObject(rr rangeRead, err error) bool {
-	if err == nil || !rr.firstPart || rr.start != 0 {
+	if err == nil || rr.start != 0 {
 		return false
 	}
+	if rr.end < 0 && errors.Is(err, io.EOF) {
+		return true
+	}
 	status, ok := objectStorageStatusCode(err)
-	return ok && status == http.StatusRequestedRangeNotSatisfiable
+	return rr.firstPart && ok && status == http.StatusRequestedRangeNotSatisfiable
 }
 
 func open(ctx context.Context, raw ObjectStorage, rr rangeRead) (io.ReadCloser, error) {
