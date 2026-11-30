@@ -27,12 +27,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
-	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/common/remaplist"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/hashtable"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
@@ -57,7 +56,7 @@ func validateDecodedAggregateGroupCount(
 func appendSpillGroupByRows(
 	writer io.Writer,
 	gbBatch *batch.Batch,
-	rows []int32,
+	rows []int64,
 ) error {
 	if writer == nil || gbBatch == nil {
 		return io.ErrClosedPipe
@@ -109,13 +108,13 @@ func (w *spillRecordWriter) Write(value []byte) (int, error) {
 func (w *spillRecordWriter) WriteSelectedFixedRows(
 	data []byte,
 	width int,
-	rows []int32,
+	rows []int64,
 ) (int, error) {
 	if w == nil || w.target == nil {
 		return 0, io.ErrClosedPipe
 	}
 	fastWriter, ok := w.target.(interface {
-		WriteSelectedFixedRows([]byte, int, []int32) (int, error)
+		WriteSelectedFixedRows([]byte, int, []int64) (int, error)
 	})
 	if !ok {
 		if width < 0 || (width != 0 && len(data)%width != 0) {
@@ -153,13 +152,13 @@ func (w *spillRecordWriter) WriteSelectedFixedRows(
 func (w *spillRecordWriter) WriteSelectedVarlenaRows(
 	values []types.Varlena,
 	area []byte,
-	rows []int32,
+	rows []int64,
 ) (int, error) {
 	if w == nil || w.target == nil {
 		return 0, io.ErrClosedPipe
 	}
 	if fast, ok := w.target.(interface {
-		WriteSelectedVarlenaRows([]types.Varlena, []byte, []int32) (int, error)
+		WriteSelectedVarlenaRows([]types.Varlena, []byte, []int64) (int, error)
 	}); ok {
 		n, err := fast.WriteSelectedVarlenaRows(values, area, rows)
 		w.written += int64(n)
@@ -601,7 +600,7 @@ func (ctr *container) writeSpillRecord(
 	gb *batch.Batch,
 	nthBatch int,
 	bucket int,
-	rows []int32,
+	rows []int64,
 	bktFlags []uint8,
 ) (int64, int64, error) {
 	if len(rows) == 0 {
@@ -683,12 +682,6 @@ func (ctr *container) writeSpillRecord(
 			}
 		}
 	}
-	// The record keeps its retired row-metadata trailer flag; current writers
-	// never append the trailer.
-	if err := writeSpillBool(&record, false); err != nil {
-		return 0, 0, err
-	}
-
 	const lastMagic = uint64(0xDEADBEEF12345678)
 	if err := types.WriteInt64(&record, cnt); err != nil {
 		return 0, 0, err
@@ -873,24 +866,14 @@ func (ctr *container) spillDataToDiskWithInput(proc *process.Process, opAnalyzer
 			clear(bktFlags)
 		}
 
-		// Partition the batch in two linear passes. Only the counts/cursors are
+		// batchHC already holds each row's bucket (computeBucketIndex), so the
+		// shared counting sort splits the rows directly. Only the offsets are
 		// fixed-size; row ids occupy exactly O(rc) accounted recovery scratch.
-		var bucketCounts [spillMaxNumBuckets]int
-		var bucketOffsets [spillMaxNumBuckets + 1]int
-		var bucketCursors [spillMaxNumBuckets]int
-		for _, hash := range batchHC {
-			bucketCounts[int(hash&uint64(bucketCount-1))]++
+		var bucketOffsets [spillMaxNumBuckets + 1]int64
+		if err := remaplist.SplitBuckets(batchHC, ctr.spillBucketRows, bucketOffsets[:bucketCount+1]); err != nil {
+			return 0, 0, err
 		}
-		for bucket, count := range bucketCounts[:bucketCount] {
-			bucketOffsets[bucket+1] = bucketOffsets[bucket] + count
-			bucketCursors[bucket] = bucketOffsets[bucket]
-		}
-		for row, hash := range batchHC {
-			bucket := int(hash & uint64(bucketCount-1))
-			ctr.spillBucketRows[bucketCursors[bucket]] = int32(row)
-			bucketCursors[bucket]++
-		}
-		writeRows := func(bucket int, rows []int32) error {
+		writeRows := func(bucket int, rows []int64) error {
 			if err, canceled := vm.CancelCheck(proc); canceled {
 				return err
 			}
@@ -908,14 +891,12 @@ func (ctr *container) spillDataToDiskWithInput(proc *process.Process, opAnalyzer
 			}
 			return nil
 		}
-		for bucket, selected := range bucketCounts[:bucketCount] {
-			if selected > 0 {
-				end := bucketOffsets[bucket+1]
-				for start := bucketOffsets[bucket]; start < end; start += hashmap.UnitLimit {
-					rows := ctr.spillBucketRows[start:min(start+hashmap.UnitLimit, end)]
-					if err := writeRows(bucket, rows); err != nil {
-						return 0, 0, err
-					}
+		for bucket := range bucketCount {
+			end := bucketOffsets[bucket+1]
+			for start := bucketOffsets[bucket]; start < end; start += hashmap.UnitLimit {
+				rows := ctr.spillBucketRows[start:min(start+hashmap.UnitLimit, end)]
+				if err := writeRows(bucket, rows); err != nil {
+					return 0, 0, err
 				}
 			}
 		}
@@ -1066,23 +1047,6 @@ func (ctr *container) prepareSpillReloadRecord(
 	record.aggUnmarshalNanos = time.Since(aggStart).Nanoseconds()
 	if aggErr != nil {
 		return record, false, aggErr
-	}
-
-	hasRowMetadataTrailer, err := types.ReadBool(reader)
-	if err != nil {
-		return record, false, err
-	}
-	if hasRowMetadataTrailer {
-		// Written only by older writers; validated and discarded.
-		expectedRows := make([]int, len(ctr.spillAggList))
-		for i, ag := range ctr.spillAggList {
-			expectedRows[i] = ag.GetNumGroups()
-		}
-		if err := readRowMetadataTrailer(
-			proc.Ctx, reader, expectedRows, true, true,
-		); err != nil {
-			return record, false, err
-		}
 	}
 
 	checkMagic, err = types.ReadUint64(reader)
@@ -1705,20 +1669,7 @@ func (ctr *container) makeAggListWithAllocationMode(
 		for j, arg := range agExpr.GetArgExpressions() {
 			typs[j] = types.MustTypeFromPlan(arg.Typ)
 		}
-		if ctr.legacyTextMinMax || ctr.legacyVarianceState ||
-			ctr.legacyDecimalSumState || ctr.legacyDecimalSumResult {
-			if singleGroup {
-				aggList[i], err = aggexec.MakeSingleGroupAggWithLegacyRemoteState(
-					ctr.mp, agExpr.GetAggID(), agExpr.IsDistinct(), ctr.legacyTextMinMax,
-					ctr.legacyVarianceState, ctr.legacyDecimalSumState, ctr.legacyDecimalSumResult,
-					allocation, agExpr.GetExtraInformation(), typs...)
-			} else {
-				aggList[i], err = aggexec.MakeGroupAggWithLegacyRemoteState(
-					ctr.mp, agExpr.GetAggID(), agExpr.IsDistinct(), ctr.legacyTextMinMax,
-					ctr.legacyVarianceState, ctr.legacyDecimalSumState, ctr.legacyDecimalSumResult,
-					allocation, agExpr.GetExtraInformation(), typs...)
-			}
-		} else if singleGroup {
+		if singleGroup {
 			aggList[i], err = aggexec.MakeSingleGroupAgg(
 				ctr.mp, agExpr.GetAggID(), agExpr.IsDistinct(), allocation,
 				agExpr.GetExtraInformation(), typs...)
@@ -1732,29 +1683,6 @@ func (ctr *container) makeAggListWithAllocationMode(
 			return nil, err
 		}
 		aggexec.ConfigureGroupConcatWarningRetention(aggList[i], limit)
-		if ctr.legacyApproxPercentileState {
-			aggexec.ConfigureApproxPercentileLegacyState(aggList[i])
-		}
-		if ctr.legacyHLLState {
-			if ctr.floatZeroHLLState && hllFloatZeroStateSupported(agExpr.GetAggID()) {
-				aggexec.ConfigureHLLFloatZeroState(aggList[i])
-			} else {
-				aggexec.ConfigureHLLLegacyState(aggList[i])
-			}
-		} else if (ctr.legacyVectorHLLState && hllVectorStateSupported(agExpr)) ||
-			(ctr.legacyTextHLLAddState && hllTextAddStateSupported(agExpr)) ||
-			(ctr.legacyFloatHLLAddState && hllFloatAddStateSupported(agExpr)) {
-			// Keep each producer on v2 until its type family's protocol contract
-			// is understood by every peer (vectors at v88, CHAR/JSON at v91,
-			// FLOAT/DOUBLE at v92).
-			aggexec.ConfigureHLLLegacyState(aggList[i])
-		}
-		if ctr.legacyDistinctFloatKeys {
-			if err := aggexec.ConfigureLegacyDistinctFloatKeys(aggList[i], true); err != nil {
-				freeAggListPartial(aggList, i+1)
-				return nil, err
-			}
-		}
 		aggexec.ConfigureGroupConcatWarningBudget(
 			aggList[i], ctr.groupConcatWarnings.WarningBudget())
 		aggexec.ConfigureGroupConcatTimeZone(aggList[i], ctr.timeZone)
@@ -1780,228 +1708,6 @@ func (ctr *container) makeAggListWithAllocationMode(
 	return aggList, nil
 }
 
-// hllFloatZeroStateSupported is deliberately limited to APPROX_COUNT
-// families. Protocol v76 introduced signed-zero canonicalization for those
-// newly versioned states; persisted HLL_ADD_AGG/HLL_MERGE_AGG states retain
-// their v2 raw-value wire contract until a future explicit migration.
-func hllFloatZeroStateSupported(aggID int64) bool {
-	return aggID == aggexec.AggIdOfApproxCount ||
-		aggID == aggexec.AggIdOfApproxCountDistinct
-}
-
-func hllVectorStateSupported(
-	agg aggexec.AggFuncExecExpression,
-) bool {
-	if agg.GetAggID() != aggexec.AggIdOfHllAdd {
-		return false
-	}
-	args := agg.GetArgExpressions()
-	if len(args) == 0 || args[0] == nil {
-		return false
-	}
-	switch types.T(args[0].Typ.Id) {
-	case types.T_array_float32, types.T_array_float64,
-		types.T_array_bf16, types.T_array_float16, types.T_array_float8, types.T_array_float4:
-		return true
-	default:
-		return false
-	}
-}
-
-func hllTextAddStateSupported(agg aggexec.AggFuncExecExpression) bool {
-	if agg.GetAggID() != aggexec.AggIdOfHllAdd {
-		return false
-	}
-	args := agg.GetArgExpressions()
-	if len(args) == 0 || args[0] == nil {
-		return false
-	}
-	return types.T(args[0].Typ.Id) == types.T_char ||
-		types.T(args[0].Typ.Id) == types.T_json
-}
-
-func hllFloatAddStateSupported(agg aggexec.AggFuncExecExpression) bool {
-	if agg.GetAggID() != aggexec.AggIdOfHllAdd {
-		return false
-	}
-	args := agg.GetArgExpressions()
-	if len(args) == 0 || args[0] == nil {
-		return false
-	}
-	return types.T(args[0].Typ.Id) == types.T_float32 ||
-		types.T(args[0].Typ.Id) == types.T_float64
-}
-
-func useLegacyTextMinMaxForRemote(proc *process.Process) bool {
-	if proc == nil || proc.Ctx == nil {
-		return false
-	}
-	remote, _ := proc.Ctx.Value(defines.RemoteRunContext{}).(bool)
-	if !remote {
-		return false
-	}
-	value, ok := moruntime.ServiceRuntime(proc.GetService()).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	version, valid := value.(int64)
-	return !ok || !valid || version < defines.MORPCVersion14
-}
-
-func useLegacyVarianceStateForRemote(proc *process.Process) bool {
-	if proc == nil || proc.Ctx == nil {
-		return false
-	}
-	remote, _ := proc.Ctx.Value(defines.RemoteRunContext{}).(bool)
-	if !remote {
-		return false
-	}
-	value, ok := moruntime.ServiceRuntime(proc.GetService()).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	version, valid := value.(int64)
-	return !ok || !valid || version < defines.MORPCVersion35
-}
-
-// Decimal SUM must use the pre-v73 state on every side of a distributed
-// aggregation while the cluster protocol is still mixed. Unlike the older
-// remote-only gates, this includes the coordinator's local MergeGroup: it may
-// consume a partial produced by an older CN.
-func useLegacyDecimalSumState(proc *process.Process) bool {
-	if proc == nil {
-		return true
-	}
-	rt := moruntime.ServiceRuntime(proc.GetService())
-	if rt == nil {
-		return true
-	}
-	value, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	version, valid := value.(int64)
-	return !ok || !valid || version < defines.MORPCVersion73
-}
-
-func useLegacyApproxPercentileStateForRemote(proc *process.Process) bool {
-	if proc == nil || proc.Ctx == nil {
-		return false
-	}
-	remote, _ := proc.Ctx.Value(defines.RemoteRunContext{}).(bool)
-	if !remote {
-		return false
-	}
-	value, ok := moruntime.ServiceRuntime(proc.GetService()).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	version, valid := value.(int64)
-	return !ok || !valid || version < defines.MORPCVersion76
-}
-
-// An old coordinator can send a final Group to an upgraded worker without
-// running the upgraded shuffle-plan gate. Below v73 that Group must preserve
-// the old Decimal128 result contract. Partial Groups still use the legacy wire
-// state, while local final Groups and coordinator MergeGroups publish the
-// widened result selected by the upgraded plan.
-func useLegacyDecimalSumResultForRemote(proc *process.Process, needEval bool) bool {
-	if !needEval || !useLegacyDecimalSumState(proc) || proc == nil || proc.Ctx == nil {
-		return false
-	}
-	remote, _ := proc.Ctx.Value(defines.RemoteRunContext{}).(bool)
-	return remote
-}
-
-func useLegacyHLLStateForRemote(proc *process.Process) bool {
-	if proc == nil || proc.Ctx == nil {
-		return false
-	}
-	remote, _ := proc.Ctx.Value(defines.RemoteRunContext{}).(bool)
-	if !remote {
-		return false
-	}
-	value, ok := moruntime.ServiceRuntime(proc.GetService()).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	version, valid := value.(int64)
-	return !ok || !valid || version < defines.MORPCVersion77
-}
-
-func useLegacyVectorHLLStateForRemote(proc *process.Process) bool {
-	if proc == nil || proc.Ctx == nil {
-		return false
-	}
-	remote, _ := proc.Ctx.Value(defines.RemoteRunContext{}).(bool)
-	if !remote {
-		return false
-	}
-	value, ok := moruntime.ServiceRuntime(proc.GetService()).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	version, valid := value.(int64)
-	return !ok || !valid || version < defines.MORPCVersion88
-}
-
-func useLegacyTextHLLAddStateForRemote(proc *process.Process) bool {
-	if proc == nil || proc.Ctx == nil {
-		return false
-	}
-	remote, _ := proc.Ctx.Value(defines.RemoteRunContext{}).(bool)
-	if !remote {
-		return false
-	}
-	value, ok := moruntime.ServiceRuntime(proc.GetService()).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	version, valid := value.(int64)
-	return !ok || !valid || version < defines.MORPCVersion91
-}
-
-func useLegacyFloatHLLAddStateForRemote(proc *process.Process) bool {
-	if proc == nil || proc.Ctx == nil {
-		return false
-	}
-	remote, _ := proc.Ctx.Value(defines.RemoteRunContext{}).(bool)
-	if !remote {
-		return false
-	}
-	value, ok := moruntime.ServiceRuntime(proc.GetService()).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	version, valid := value.(int64)
-	return !ok || !valid || version < defines.MORPCVersion92
-}
-
-func useFloatZeroHLLStateForRemote(proc *process.Process) bool {
-	if proc == nil || proc.Ctx == nil {
-		return false
-	}
-	remote, _ := proc.Ctx.Value(defines.RemoteRunContext{}).(bool)
-	if !remote {
-		return false
-	}
-	value, ok := moruntime.ServiceRuntime(proc.GetService()).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	version, valid := value.(int64)
-	return ok && valid && version == defines.MORPCVersion76
-}
-
-func groupHashStringWireEnabled(proc *process.Process) bool {
-	if proc == nil || proc.Ctx == nil {
-		return true
-	}
-	remote, _ := proc.Ctx.Value(defines.RemoteRunContext{}).(bool)
-	if !remote {
-		return true
-	}
-	value, ok := moruntime.ServiceRuntime(proc.GetService()).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	version, valid := value.(int64)
-	return ok && valid && version >= defines.MORPCVersion78
-}
-
-func canonicalDistinctKeyWireEnabled(proc *process.Process) bool {
-	if proc == nil || proc.Ctx == nil {
-		return true
-	}
-	remote, _ := proc.Ctx.Value(defines.RemoteRunContext{}).(bool)
-	if !remote {
-		return true
-	}
-	value, ok := moruntime.ServiceRuntime(proc.GetService()).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	version, valid := value.(int64)
-	return ok && valid && version >= defines.MORPCVersion79
-}
-
 // freeAggListPartial frees the first n aggregators in the list.
 func freeAggListPartial(aggList []aggexec.GroupAggFuncExec, n int) {
 	for i := 0; i < n && i < len(aggList); i++ {
@@ -2014,4 +1720,10 @@ func freeAggListPartial(aggList []aggexec.GroupAggFuncExec, n int) {
 // freeAggList frees all aggregators in the list.
 func freeAggList(aggList []aggexec.GroupAggFuncExec) {
 	freeAggListPartial(aggList, len(aggList))
+}
+
+// groupConcatSourceRowWireEnabled reports whether GROUP_CONCAT partials carry
+// their source rows: only when the statement trusts row provenance.
+func groupConcatSourceRowWireEnabled(proc *process.Process) bool {
+	return proc != nil && proc.GroupConcatSourceRowProvenanceTrusted()
 }

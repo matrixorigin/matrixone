@@ -550,6 +550,7 @@ func (d *DiskCache) Read(
 		return err
 	}
 
+	wait := ReadWaitTrackerFromContext(ctx)
 	openedFiles := make(map[string]openedDiskCacheFile)
 	defer func() {
 		LogEvent(ctx, str_close_disk_files_begin)
@@ -573,7 +574,10 @@ func (d *DiskCache) Read(
 		if _, stale := d.ranges.stale.Load(diskPath); stale {
 			return openedDiskCacheFile{}, false, false
 		}
-		if opened, ok = d.files.open(ctx, diskPath); !ok {
+		start := wait.Start()
+		opened, ok = d.files.open(ctx, diskPath)
+		wait.Stop(start)
+		if !ok {
 			if d.cache.Contains(diskPath) {
 				d.cachedFileExists(ctx, diskPath)
 			}
@@ -1631,6 +1635,41 @@ func (s *rangeSnapshot) startingBy(pos int64) int {
 
 // objectKey returns the key of the object at filePath: the disk path of its range files
 // without the offset and size. No file is published under it.
+// IsWholeObjectCached reports whether the cached ranges of the disk cache of fs cover the
+// object at path from 0 to its size, as the disk cache knows it. It reads no file and
+// changes no eviction order.
+func IsWholeObjectCached(fs FileService, path string) bool {
+	s, ok := fs.(*S3FS)
+	if !ok || s.diskCache == nil {
+		return false
+	}
+	p, err := ParsePath(path)
+	if err != nil {
+		return false
+	}
+	return s.diskCache.wholeObjectCached(p.File)
+}
+
+// wholeObjectCached reports whether the cached ranges of the object at filePath cover it
+// from 0 to its known size.
+func (d *DiskCache) wholeObjectCached(filePath string) bool {
+	key := d.objectKey(filePath)
+	size, ok := d.prefetched.size(key)
+	if !ok || size <= 0 {
+		return false
+	}
+	rs, ok := d.ranges.covering(key, 0, size)
+	if !ok {
+		return false
+	}
+	for _, r := range rs {
+		if _, stale := d.ranges.stale.Load(r.diskPath); stale || !d.cache.Contains(r.diskPath) {
+			return false
+		}
+	}
+	return true
+}
+
 func (d *DiskCache) objectKey(filePath string) string {
 	filePath = pathpkg.Clean(filePath)
 	return filepath.Join(d.path, diskCacheShard(filePath), toOSPath(filePath)+cacheFileSuffix)

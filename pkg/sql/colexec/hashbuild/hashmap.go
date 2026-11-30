@@ -438,10 +438,7 @@ func (hb *HashmapBuilder) hasNonReflexiveFloatKey() bool {
 		if expr == nil {
 			continue
 		}
-		oid := types.T(expr.Typ.Id)
-		if oid == types.T_float32 || oid == types.T_float64 ||
-			oid == types.T_array_float32 || oid == types.T_array_float64 ||
-			oid == types.T_array_bf16 || oid == types.T_array_float16 {
+		if hashmap.KeyNeedsNaNCheck(types.T(expr.Typ.Id)) {
 			return true
 		}
 	}
@@ -1327,7 +1324,6 @@ func (hb *HashmapBuilder) makeDeleteOnlyBatch(rows []int32, proc *process.Proces
 		bat.Clean(proc.Mp())
 		return nil, nil, err
 	}
-	bat.Attrs = hb.Batches.Buf[0].Attrs
 	for colIdx, vec := range hb.Batches.Buf[0].Vecs {
 		bat.SetVector(int32(colIdx), vector.NewVec(*vec.GetType(), deleteOnlyMP))
 	}

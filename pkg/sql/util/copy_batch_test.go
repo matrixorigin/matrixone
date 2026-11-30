@@ -30,7 +30,6 @@ func TestCopyBatchCompactsAndFlattens(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	mp := proc.Mp()
 	src := batch.NewWithSize(4)
-	src.Attrs = []string{"fixed", "varlen", "const", "const_null"}
 
 	fixed := vector.NewVec(types.T_int64.ToType(), mp)
 	require.NoError(t, vector.AppendFixedList(fixed, []int64{11}, []bool{false}, mp))
@@ -44,7 +43,7 @@ func TestCopyBatchCompactsAndFlattens(t *testing.T) {
 	varlen := vector.NewVec(types.T_varchar.ToType(), mp)
 	require.NoError(t, vector.AppendBytes(varlen, dead, false, mp))
 	require.NoError(t, vector.AppendBytes(varlen, live, false, mp))
-	require.NoError(t, varlen.Shrink([]int64{1}, false, mp))
+	require.NoError(t, varlen.ShrinkByRows([]int64{1}, mp))
 	require.Greater(t, len(varlen.GetArea()), len(live))
 
 	constVec, err := vector.NewConstBytes(
@@ -64,7 +63,6 @@ func TestCopyBatchCompactsAndFlattens(t *testing.T) {
 
 	got, err := CopyBatch(src, proc)
 	require.NoError(t, err)
-	require.Equal(t, src.Attrs, got.Attrs)
 	require.Equal(t, src.RowCount(), got.RowCount())
 	for _, vec := range got.Vecs {
 		require.False(t, vec.IsConst())
@@ -137,7 +135,7 @@ func BenchmarkCopyBatchCompact(b *testing.B) {
 		for row := 0; row < 1024; row += 8 {
 			sels = append(sels, int64(row))
 		}
-		require.NoError(b, vec.Shrink(sels, false, mp))
+		require.NoError(b, vec.ShrinkByRows(sels, mp))
 		src.SetVector(int32(col), vec)
 	}
 	src.SetRowCount(128)
@@ -211,7 +209,6 @@ func BenchmarkCopyBatchAlreadyCompact(b *testing.B) {
 
 func copyBatchWithUnionAll(src *batch.Batch, mp *mpool.MPool) (*batch.Batch, error) {
 	dst := batch.NewWithSize(len(src.Vecs))
-	dst.Attrs = append(dst.Attrs, src.Attrs...)
 	for i, srcVec := range src.Vecs {
 		vec := vector.NewVec(*srcVec.GetType(), mp)
 		if err := vector.GetUnionAllFunction(*srcVec.GetType(), mp)(vec, srcVec); err != nil {
@@ -228,7 +225,6 @@ func copyBatchWithUnionAll(src *batch.Batch, mp *mpool.MPool) (*batch.Batch, err
 func TestCopyBatchDestinationAdmission(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	src := batch.NewWithSize(2)
-	src.Attrs = []string{"id", "payload"}
 	src.SetVector(0, vector.NewVec(types.T_int64.ToType(), proc.Mp()))
 	src.SetVector(1, vector.NewVec(types.T_varchar.ToType(), proc.Mp()))
 	require.NoError(t, vector.AppendFixedList(src.Vecs[0], []int64{1, 2}, []bool{false, true}, proc.Mp()))
@@ -266,7 +262,6 @@ func TestCopyBatchDestinationAdmission(t *testing.T) {
 func BenchmarkCopyBatchDestinationAdmission(b *testing.B) {
 	proc := testutil.NewProcess(b)
 	src := batch.NewWithSize(1)
-	src.Attrs = []string{"payload"}
 	src.Vecs[0] = vector.NewVec(types.T_varchar.ToType(), proc.Mp())
 	for range 32 {
 		require.NoError(b, vector.AppendBytes(src.Vecs[0], []byte("a moderately wide variable payload for a workspace batch"), false, proc.Mp()))

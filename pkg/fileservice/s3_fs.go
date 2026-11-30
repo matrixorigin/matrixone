@@ -356,6 +356,16 @@ func (s *S3FS) Name() string {
 	return s.name
 }
 
+func (s *S3FS) SupportsReadCancellation() bool {
+	switch s.rawStorage.(type) {
+	case *AwsSDKv2, *MinioSDK, *AliyunSDK, *QCloudSDK:
+		return true
+	default:
+		// In particular, HDFS Open and FileReader.Read do not take a context.
+		return false
+	}
+}
+
 func (s *S3FS) pathToKey(filePath string) string {
 	return pathpkg.Join(s.keyPrefix, filePath)
 }
@@ -1694,7 +1704,10 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead
 
 		tStart := time.Now()
 		var res result
+		wait := ReadWaitTrackerFromContext(ctx)
+		start := wait.Start()
 		res, err = s.server.Do(ctx, rangeOf(min, max))
+		wait.Stop(start)
 		bs = res.data
 		metric.FSReadDurationIOReadAll.Observe(time.Since(tStart).Seconds())
 		if err != nil {
@@ -1994,7 +2007,11 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 
 	// The download outlives ctx once the reader returned; until then ctx
 	// cancels it. It keeps ctx's deadline and ends when the disk cache closes.
-	fillCtx, cancelFill := context.WithCancel(context.WithoutCancel(ctx))
+	// The request accounts for time waiting for download progress below.
+	// The download worker's own reads can overlap that wait or continue
+	// after this request has returned.
+	wait := ReadWaitTrackerFromContext(ctx)
+	fillCtx, cancelFill := context.WithCancel(withoutReadWaitTracking(context.WithoutCancel(ctx)))
 	if deadline, ok := ctx.Deadline(); ok {
 		fillCtx, cancelFill = context.WithDeadline(fillCtx, deadline)
 	}
@@ -2033,9 +2050,11 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 	}()
 	var setErr error
 	setFinished := false
-	waitSet := func() error {
+	waitSet := func(wait *ReadWaitTracker) error {
 		if !setFinished {
+			start := wait.Start()
 			setErr, setFinished = <-setDone, true
+			wait.Stop(start)
 		}
 		stopOnClose()
 		cancelFill()
@@ -2043,6 +2062,7 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 	}
 
 	var admitted admittedDownload
+	start := wait.Start()
 	select {
 	case admitted = <-started:
 	case setErr = <-setDone:
@@ -2053,13 +2073,14 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 		default:
 		}
 	}
+	wait.Stop(start)
 	// A delete of the object, a close of the cache, a source that stops sending or one that
 	// ends short stops the download, not the read, which then reads its ranges.
 	stopped := func(err error) bool {
 		return sourceStopped(err) && ctx.Err() == nil
 	}
 	if admitted.download == nil {
-		if err := waitSet(); err != nil {
+		if err := waitSet(wait); err != nil {
 			if stopped(err) {
 				return false, nil
 			}
@@ -2079,23 +2100,23 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 	captured, captureErr := read.capture(ctx, download, admitted.file, file)
 	if err := ctx.Err(); err != nil {
 		cancelFill()
-		_ = waitSet()
+		_ = waitSet(wait)
 		return true, err
 	}
 	if captureErr != nil {
 		// The bytes are read elsewhere once the download ends.
-		_ = waitSet()
+		_ = waitSet(wait)
 		return false, nil
 	}
 	if captured && s.server.takeFill(0) {
 		stopCancelFill()
 		go func() {
-			_ = waitSet()
+			_ = waitSet(nil)
 			s.diskCache.endFill()
 		}()
 		return true, read.fillVector(ctx, s, file)
 	}
-	if err := waitSet(); err != nil && !captured {
+	if err := waitSet(wait); err != nil && !captured {
 		if stopped(err) {
 			return false, nil
 		}
@@ -2180,7 +2201,8 @@ func (r *fullObjectDiskCacheReader) capture(
 			}
 			if want > 0 {
 				c.data.Reset()
-				n, err := io.Copy(&c.data, io.NewSectionReader(source, c.offset, want))
+				section := io.NewSectionReader(source, c.offset, want)
+				n, err := io.Copy(&c.data, ReadWaitTrackerFromContext(ctx).wrapReader(section))
 				if ctxErr := ctx.Err(); ctxErr != nil {
 					return false, ctxErr
 				}
@@ -2395,8 +2417,10 @@ func (s *S3FS) openStream(ctx context.Context, rr rangeRead) (*streamReader, err
 	f.at = readerOf(f.buf, f.file)
 	rr.buf, rr.file, rr.progress = f.buf, f.file, fillProgress{stream: f}
 	ctx, f.cancel = context.WithCancel(ctx)
+	// The request runs apart from the read; the read accounts for its waits for the bytes.
+	reqCtx := withoutReadWaitTracking(ctx)
 	go func() {
-		_, err := s.server.Do(ctx, rr)
+		_, err := s.server.Do(reqCtx, rr)
 		var source *diskCacheSourceError
 		if errors.As(err, &source) {
 			err = source.err
@@ -2407,7 +2431,7 @@ func (s *S3FS) openStream(ctx context.Context, rr rangeRead) (*streamReader, err
 		}
 		f.end(err)
 	}()
-	r := &streamReader{f: f}
+	r := &streamReader{f: f, tracker: ReadWaitTrackerFromContext(ctx)}
 	if err := r.wait(ctx, false); err != nil {
 		_ = r.Close()
 		return nil, err
@@ -2541,8 +2565,10 @@ func (f *streamDownload) drop() {
 
 // streamReader reads the bytes of a streamDownload from its start.
 type streamReader struct {
-	f         *streamDownload
-	off       int64
+	f   *streamDownload
+	off int64
+	// tracker records the time its reads wait for bytes.
+	tracker   *ReadWaitTracker
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -2577,7 +2603,9 @@ func (r *streamReader) Read(b []byte) (int, error) {
 			}
 			return 0, io.EOF
 		}
+		start := r.tracker.Start()
 		<-arrived
+		r.tracker.Stop(start)
 	}
 }
 
@@ -2595,9 +2623,12 @@ func (r *streamReader) wait(ctx context.Context, toEnd bool) error {
 		if !toEnd && open {
 			return nil
 		}
+		start := r.tracker.Start()
 		select {
 		case <-arrived:
+			r.tracker.Stop(start)
 		case <-ctx.Done():
+			r.tracker.Stop(start)
 			// A stream that ended returns how it ended, whichever happened first.
 			f.mu.Lock()
 			ended, err := f.ended, f.err

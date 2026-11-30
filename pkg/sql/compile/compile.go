@@ -111,6 +111,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/compute"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/panjf2000/ants/v2"
@@ -258,7 +259,6 @@ func (c *Compile) Release() {
 	c.SetSchedulingTraceRecorder(nil)
 	if c.proc != nil {
 		c.proc.ResetQueryContext()
-		c.proc.ResetCloneTxnOperator()
 		// Compile owns the immutable binding. Process only carries it while this
 		// execution is active; leaving it behind can contaminate a later lock
 		// caller that has no compiled plan.
@@ -361,7 +361,6 @@ func (c *Compile) Reset(proc *process.Process, startAt time.Time, fill func(*bat
 	}
 	// clean up the process for a new query.
 	proc.ResetQueryContext()
-	proc.ResetCloneTxnOperator()
 	c.proc = proc
 	c.sequenceState = captureSequenceStatementState(proc)
 	// Per-statement tier-2 retry state (see NewCompile): a pooled Compile
@@ -492,13 +491,9 @@ func (c *Compile) bindPlanSnapshotForCompile() {
 }
 
 // captureStringShuffleHashAlgorithm starts a new execution owner-mapping
-// generation. MOProtocolVersion is consulted exactly once; operators consume
-// only the frozen Process value afterwards.
+// generation; operators consume only the frozen Process value afterwards.
 func (c *Compile) captureStringShuffleHashAlgorithm() {
-	c.stringShuffleHashAlgorithm = process.StringShuffleHashLegacy
-	if supportsStableStringShuffleHash(c.proc.GetService()) {
-		c.stringShuffleHashAlgorithm = process.StringShuffleHashComplete
-	}
+	c.stringShuffleHashAlgorithm = process.StringShuffleHashComplete
 	c.stringShuffleHashAlgorithmFrozen = true
 	c.applyStringShuffleHashAlgorithm()
 }
@@ -522,16 +517,6 @@ func (c *Compile) bindStringShuffleHashAlgorithmForCompile() {
 		return
 	}
 	c.applyStringShuffleHashAlgorithm()
-}
-
-func supportsStableStringShuffleHash(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	protocolVersion, valid := version.(int64)
-	return ok && valid && protocolVersion >= defines.MORPCVersion33
 }
 
 func UpdateScopeTxnOffset(scope *Scope, txnOffset int) {
@@ -1528,9 +1513,6 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 	if err = c.constrainRemoteExpressionWorkers(qry); err != nil {
 		return nil, err
 	}
-	if err = c.constrainStrictWriteWorkers(); err != nil {
-		return nil, err
-	}
 	if err = c.constrainGroupConcatTimeZoneWorkers(qry); err != nil {
 		return nil, err
 	}
@@ -2134,8 +2116,7 @@ func (c *Compile) compilePlanScopeWithUnionAllDemand(
 		} else if canPreserveParallelUnionAllBranches(childNode) &&
 			c.canCompileParallelUnionAllAggregate(node) {
 			ss, err = c.compileParallelUnionAllInput(step, childNodeID, nodes)
-		} else if isLocalPreAggregationGroup(node, childNode) &&
-			!c.hasUnsupportedRemoteGroupWire(node) {
+		} else if isLocalPreAggregationGroup(node, childNode) {
 			ss, err = c.compileLocalPreAggregationScope(step, curNodeIdx, nodes)
 		} else {
 			ss, err = c.compilePlanScope(step, childNodeID, nodes)
@@ -2176,8 +2157,14 @@ func (c *Compile) compilePlanScopeWithUnionAllDemand(
 			ss = c.compileSort(node, c.compileProjection(node, c.compileRestrict(node, c.compileShuffleGroup(node, ss, nodes))))
 			return ss, nil
 		}
+		remoteScalarCount := len(ss) == 1 && ss[0].HasPartialResults &&
+			isSingleStarCountNoFilterNoGroupBy(childNode) && !c.scopesRunOnCoordinator(ss)
 		ss = c.compileGroupWithoutShuffle(
 			node, ss, nodes, distinctRequiresSingleStage)
+		if remoteScalarCount {
+			// Final projection and statement output remain on the coordinator.
+			ss = []*Scope{c.newMergeScope(ss)}
+		}
 		ss = c.compileSort(node, c.compileProjection(node, c.compileRestrict(node, ss)))
 		return ss, nil
 	case plan.Node_SAMPLE:
@@ -3494,12 +3481,6 @@ func (c *Compile) configureMongoUserQuery(node *plan.Node) error {
 			return moerr.NewNotSupported(c.proc.Ctx, "MongoDB MVP requires __mo_query = <constant>")
 		}
 		scan.IncludeQueryColumn = mongoQueryColumnUsed(node, node.ProjectList)
-		if mongoScanUsesV44Payload(scan) && !supportsRemoteMongoUserQuery(c.proc.GetService()) {
-			return moerr.NewNotSupported(
-				c.proc.Ctx,
-				"MongoDB query semantics require MORPC protocol version 44",
-			)
-		}
 		return nil
 	}
 
@@ -3513,12 +3494,6 @@ func (c *Compile) configureMongoUserQuery(node *plan.Node) error {
 		mongoQueryColumnUsed(node, node.ProjectList)
 	if len(queryList) == 0 {
 		scan.EmptyResult = true
-		if !supportsRemoteMongoUserQuery(c.proc.GetService()) {
-			return moerr.NewNotSupported(
-				c.proc.Ctx,
-				"MongoDB query semantics require MORPC protocol version 44",
-			)
-		}
 		return nil
 	}
 	if len(queryList) != 1 {
@@ -3527,12 +3502,6 @@ func (c *Compile) configureMongoUserQuery(node *plan.Node) error {
 	query, err := sqlmongodb.ParseUserQuery(c.proc.Ctx, queryList[0])
 	if err != nil {
 		return err
-	}
-	if !supportsRemoteMongoUserQuery(c.proc.GetService()) {
-		return moerr.NewNotSupported(
-			c.proc.Ctx,
-			"MongoDB explicit queries require MORPC protocol version 44",
-		)
 	}
 	// The planner retains the selector as a local filter around an opaque
 	// aggregation pipeline. Keep the hidden carrier available even when it is
@@ -5662,20 +5631,8 @@ func (c *Compile) compileIndexSearchScan(node *plan.Node) ([]*Scope, error) {
 				CNIDX: int32(i),
 			}
 		}
-		requiredVersion, err := c.indexSearchScanProtocolVersion(node.IndexSearchScan)
-		if err != nil {
-			return nil, err
-		}
-		supported, err := remoteWorkersSupportProtocol(c.proc, nodes, requiredVersion)
-		if err != nil {
-			return nil, err
-		}
-		if !supported {
-			return nil, moerr.NewNotSupportedNoCtxf(
-				"index search scan requires MORPC protocol version %d on every CN", requiredVersion)
-		}
 		// Keep the query's coordinator-first list intact for other scans.
-		// Object owners depend only on the selected identities, not ingress.
+		// Immutable object owners depend only on the selected identities, not ingress.
 		slices.SortFunc(nodes, func(a, b engine.Node) int {
 			if n := cmp.Compare(a.Id, b.Id); n != 0 {
 				return n
@@ -6193,7 +6150,7 @@ func (c *Compile) compileProjection(node *plan.Node, ss []*Scope) []*Scope {
 
 func (c *Compile) ensureCoordinatorOnlyFunctions(node *plan.Node, ss []*Scope) []*Scope {
 	if (!nodeHasUserLevelLockFunction(node) && !nodeHasCoordinatorSessionFunction(node) &&
-		!c.needsCoordinatorIgnoreCheck(node) && !c.needsCoordinatorConstantFilterDiagnostic(node)) || c.scopesRunOnCoordinator(ss) {
+		!c.needsCoordinatorConstantFilterDiagnostic(node)) || c.scopesRunOnCoordinator(ss) {
 		return ss
 	}
 	return []*Scope{c.newMergeScope(ss)}
@@ -6218,44 +6175,6 @@ func containsStatementInvariantDiagnosticInList(proc *process.Process, exprs []*
 		}
 	}
 	return false
-}
-
-// statementIgnoreEnabled is defensive because a few compile/serialization
-// tests construct a Process shell without its shared BaseProcess.  The normal
-// execution path always has both objects, but a protocol gate must not turn a
-// malformed/incomplete process into a panic while handling an error path.
-func statementIgnoreEnabled(proc *process.Process) bool {
-	return proc != nil && proc.Base != nil && proc.GetStmtProfile().GetStatementIgnore()
-}
-
-// An older CN resolves the same CHECK function ID but throws instead of
-// filtering invalid INSERT IGNORE rows. Keep only this filter local while
-// upgrading; ordinary CHECKs and fully upgraded clusters remain distributed.
-func (c *Compile) needsCoordinatorIgnoreCheck(node *plan.Node) bool {
-	if node == nil || len(node.FilterList) == 0 || !statementIgnoreEnabled(c.proc) ||
-		supportsRemoteIgnoreCheck(c.proc.GetService()) {
-		return false
-	}
-	for _, expr := range node.FilterList {
-		if containsFunctionInExpr(expr, nil, isCheckConstraintFunction) {
-			return true
-		}
-	}
-	return false
-}
-
-func isCheckConstraintFunction(functionID, _ int32) bool {
-	return functionID == function.CHECK_CONSTRAINT_ASSERT
-}
-
-func supportsRemoteIgnoreCheck(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	value, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	version, versionOK := value.(int64)
-	return ok && versionOK && version >= defines.MORPCVersion63
 }
 
 func (c *Compile) scopesRunOnCoordinator(ss []*Scope) bool {
@@ -6722,7 +6641,6 @@ func canPreserveParallelUnionAllBranches(node *plan.Node) bool {
 func (c *Compile) canCompileParallelUnionAllAggregate(node *plan.Node) bool {
 	return !hasOrderedGroupConcat(node) && !hasOrderedSetPercentile(node) &&
 		!hasQuantileExactWeighted(node) &&
-		!c.hasUnsupportedRemoteGroupWire(node) &&
 		!plan2.RequiresSingleStageDistinctAgg(node)
 }
 
@@ -6920,7 +6838,7 @@ func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildSc
 		rs := c.compileProbeSideForBroadcastJoin(node, left, right, probeScopes)
 		return c.compileBuildSideForBroadcastJoin(node, rs, buildScopes)
 	}
-	if containsStatementInvariantDiagnosticInList(c.proc, node.OnList) ||
+	if hasODKUParentLookup(node) || containsStatementInvariantDiagnosticInList(c.proc, node.OnList) ||
 		c.joinNeedsLocalWindow(node, probeScopes, buildScopes) {
 		// Keep WINDOW local: it has no remote encoding. The same local
 		// stage also gives statement-invariant ON diagnostics a single owner.
@@ -7187,6 +7105,7 @@ func constructShuffleJoinOPWithBuildLeft(
 			}
 			for i := range shuffleJoins {
 				op := constructDedupJoin(node, leftTypes, rightTypes, c.proc)
+				op.Parents = c.compileODKUParents(node.GetDedupJoinCtx().GetForeignKeyChecks())
 				op.ShuffleIdx = int32(i)
 				if sharedPool {
 					op.ShuffleIdx = -1
@@ -7467,6 +7386,7 @@ func (c *Compile) compileProbeSideForBroadcastJoin(node, left, right *plan.Node,
 			currentFirstFlag := c.anal.isFirst
 			for i := range rs {
 				op := constructDedupJoin(node, leftTypes, rightTypes, c.proc)
+				op.Parents = c.compileODKUParents(node.GetDedupJoinCtx().GetForeignKeyChecks())
 				op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 				rs[i].setRootOperator(op)
 			}
@@ -7832,11 +7752,7 @@ func (c *Compile) compilePostDml(node *plan.Node, ss []*Scope) []*Scope {
 }
 
 func (c *Compile) compilePartition(node *plan.Node, ss []*Scope) []*Scope {
-	partitionTopNSupported := c.supportsRemotePartitionTopN()
-	if node.PartitionTopNWithTies {
-		partitionTopNSupported = c.supportsRemotePartitionTopNWithTies()
-	}
-	if node.Limit != nil && partitionTopNSupported {
+	if node.Limit != nil {
 		currentFirstFlag := c.anal.isFirst
 		for i := range ss {
 			op := constructPartition(node)
@@ -7854,7 +7770,7 @@ func (c *Compile) compilePartition(node *plan.Node, ss []*Scope) []*Scope {
 		c.anal.isFirst = false
 		return []*Scope{rs}
 	}
-	if node.PartitionAlgorithm == plan.Node_PARTITION_ALGORITHM_HASH && c.supportsRemoteHashPartition() {
+	if node.PartitionAlgorithm == plan.Node_PARTITION_ALGORITHM_HASH {
 		rs := c.newMergeScope(ss)
 		arg := constructPartition(node)
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
@@ -7879,12 +7795,6 @@ func (c *Compile) compilePartition(node *plan.Node, ss []*Scope) []*Scope {
 
 	currentFirstFlag = c.anal.isFirst
 	arg := constructPartition(node)
-	if node.PartitionAlgorithm == plan.Node_PARTITION_ALGORITHM_HASH {
-		// A mixed-version cluster cannot understand the HASH pipeline field.
-		// Keep both its prerequisite local orders and its coordinator algorithm
-		// on the legacy path.
-		arg.Algorithm = plan.Node_PARTITION_ALGORITHM_SORT
-	}
 	if node.PartitionByCount > 0 {
 		arg.OrderBySpecs = node.OrderBy[:node.PartitionByCount]
 		arg.Limit = nil
@@ -8107,8 +8017,7 @@ func shouldUseDistributedOrderedTop(
 }
 
 func (c *Compile) compileTop(node *plan.Node, topN *plan.Expr, ss []*Scope) []*Scope {
-	useOrderedStreams := supportsDistributedOrderedTop(c.proc.GetService()) &&
-		hasMaterializedTopOrderColumns(node.OrderBy) &&
+	useOrderedStreams := hasMaterializedTopOrderColumns(node.OrderBy) &&
 		shouldUseDistributedOrderedTop(node, topN, ss)
 	// use topN TO make scope.
 	if c.IsSingleScope(ss) {
@@ -8465,8 +8374,7 @@ func (c *Compile) compileGroupWithoutShuffle(
 	distinctRequiresSingleStage bool,
 ) []*Scope {
 	if hasOrderedGroupConcat(node) || hasOrderedSetPercentile(node) ||
-		hasQuantileExactWeighted(node) ||
-		c.hasUnsupportedRemoteGroupWire(node) {
+		hasQuantileExactWeighted(node) {
 		return c.compileOrderedAggregateSingleStage(node, ss, ns)
 	}
 	if c.IsSingleScope(ss) {
@@ -8474,17 +8382,6 @@ func (c *Compile) compileGroupWithoutShuffle(
 	}
 	return c.compileMergeGroup(
 		node, ss, ns, distinctRequiresSingleStage)
-}
-
-func (c *Compile) hasUnsupportedRemoteGroupWire(node *plan.Node) bool {
-	return (hasApproxPercentile(node) && !c.supportsRemoteApproxPercentile()) ||
-		(hasHLLAggregate(node) && !c.supportsRemoteHLL()) ||
-		(canonicalHLLAddRequiredVersion(node) > c.remoteProtocolVersion()) ||
-		(hasVariableLengthGroupKey(node) && !c.supportsRemoteGroupHashString()) ||
-		(hasCanonicalDistinctKeyWire(node) && !c.supportsRemoteCanonicalDistinctKeyWire()) ||
-		(hasLegacyFloatDistinctKeyWire(node) && !c.supportsRemoteCanonicalDistinctKeyWire()) ||
-		(hasVarianceAggregate(node) && !c.supportsRemoteVarianceAggregates()) ||
-		(hasQuantileExactWeighted(node) && !c.supportsQuantileExactWeightedDispatch())
 }
 
 // Local reduction may replace a complete child only when the parent establishes
@@ -8769,715 +8666,9 @@ func hasQuantileExactWeighted(node *plan.Node) bool {
 	return false
 }
 
-func hasApproxPercentile(node *plan.Node) bool {
-	for _, agg := range node.AggList {
-		if fn := agg.GetF(); fn != nil && fn.Func.ObjName == plan2.NameApproxPercentile {
-			return true
-		}
-	}
-	return false
-}
-
-func hasHLLAggregate(node *plan.Node) bool {
-	for _, agg := range node.AggList {
-		if fn := agg.GetF(); fn != nil {
-			switch fn.Func.ObjName {
-			case "approx_count", "approx_count_distinct", "hll_add_agg", "hll_merge_agg":
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func hasCanonicalHLLAddAggregate(node *plan.Node) bool {
-	return canonicalHLLAddRequiredVersion(node) != 0
-}
-
-func canonicalHLLAddRequiredVersion(node *plan.Node) int64 {
-	if node == nil {
-		return 0
-	}
-	var required int64
-	for _, agg := range node.AggList {
-		fn := agg.GetF()
-		if fn == nil || fn.Func == nil || fn.Func.ObjName != "hll_add_agg" ||
-			len(fn.Args) == 0 || fn.Args[0] == nil {
-			continue
-		}
-		typ := types.T(fn.Args[0].Typ.Id)
-		switch {
-		case isCanonicalFloatHLLAddType(typ):
-			required = max(required, defines.MORPCVersion92)
-		case isCanonicalTextHLLAddType(typ):
-			required = max(required, defines.MORPCVersion91)
-		case isCanonicalVectorHLLAddType(typ):
-			required = max(required, defines.MORPCVersion88)
-		}
-	}
-	return required
-}
-
-func isCanonicalVectorHLLAddType(typ types.T) bool {
-	switch typ {
-	case types.T_array_float32, types.T_array_float64,
-		types.T_array_bf16, types.T_array_float16, types.T_array_float8, types.T_array_float4:
-		return true
-	default:
-		return false
-	}
-}
-
-func isCanonicalTextHLLAddType(typ types.T) bool {
-	return typ == types.T_char || typ == types.T_json
-}
-
-func isCanonicalFloatHLLAddType(typ types.T) bool {
-	return typ == types.T_float32 || typ == types.T_float64
-}
-
-// hasVariableLengthGroupKey mirrors Group.prepareGroupAndAggArg's v78 fence
-// for a short variable-length physical key. Long variable-length keys already
-// used the historical HStr partial grammar, so they remain remotely usable
-// before v78.
-func hasVariableLengthGroupKey(node *plan.Node) bool {
-	if node == nil {
-		return false
-	}
-	positions := node.GroupByHashKey
-	if len(positions) == 0 {
-		positions = make([]int32, len(node.GroupBy))
-		for i := range node.GroupBy {
-			positions[i] = int32(i)
-		}
-	}
-
-	nullable := false
-	keyWidth := 0
-	variable := false
-	for _, pos := range positions {
-		if pos < 0 || int(pos) >= len(node.GroupBy) {
-			// Let the operator's existing plan validation report the malformed
-			// index; conservatively disable remote compilation here.
-			return true
-		}
-		expr := node.GroupBy[pos]
-		if expr == nil {
-			return true
-		}
-		nullable = nullable || !expr.Typ.NotNullable
-		variable = variable || types.T(expr.Typ.Id).FixedLength() < 0
-		keyWidth += group.GetKeyWidth(
-			types.T(expr.Typ.Id), expr.Typ.Width, nullable)
-		if variable && keyWidth > 8 {
-			return false
-		}
-	}
-	return variable && keyWidth <= 8
-}
-
-// hasCanonicalDistinctKeyWire is the plan-side counterpart of
-// aggexec.RequiresCanonicalDistinctKeyWire. Opaque DISTINCT state is used for
-// multi-argument aggregates and for single variable-length arguments. Keeping
-// that topology local during a pre-v79 rollout lets the receiver continue to
-// accept legacy raw payloads without asking an older peer to parse the marker
-// tagged grammar.
-func hasCanonicalDistinctKeyWire(node *plan.Node) bool {
-	if node == nil {
-		return false
-	}
-	for _, expr := range node.AggList {
-		fn := expr.GetF()
-		if fn == nil || fn.Func == nil ||
-			uint64(fn.Func.Obj)&function.Distinct == 0 {
-			continue
-		}
-		// GROUP_CONCAT has its own ordered/source-row wire contracts and does
-		// not use the canonical DISTINCT marker grammar.
-		if fn.Func.ObjName == plan2.NameGroupConcat {
-			continue
-		}
-		if len(fn.Args) != 1 || types.T(fn.Args[0].Typ.Id).FixedLength() < 0 {
-			return true
-		}
-	}
-	return false
-}
-
-// hasLegacyFloatDistinctKeyWire identifies the fixed-width FLOAT DISTINCT
-// contract that changed with the canonical key fast path. Before MORPC v79 a
-// remote producer must keep every non-zero float bit pattern as a separate
-// key, so a new coordinator keeps this aggregation local until all remote
-// peers understand the modern contract. GROUP_CONCAT has an independent
-// ordered wire format and is intentionally excluded.
-func hasLegacyFloatDistinctKeyWire(node *plan.Node) bool {
-	if node == nil {
-		return false
-	}
-	for _, expr := range node.AggList {
-		fn := expr.GetF()
-		if fn == nil || fn.Func == nil ||
-			uint64(fn.Func.Obj)&function.Distinct == 0 ||
-			fn.Func.ObjName == plan2.NameGroupConcat || len(fn.Args) != 1 {
-			continue
-		}
-		oid := types.T(fn.Args[0].Typ.Id)
-		if oid == types.T_float32 || oid == types.T_float64 {
-			return true
-		}
-	}
-	return false
-}
-
-func hasVarianceAggregate(node *plan.Node) bool {
-	for _, agg := range node.AggList {
-		if fn := agg.GetF(); fn != nil {
-			switch int64(uint64(fn.Func.Obj) & function.DistinctMask) {
-			case aggexec.AggIdOfVarPop, aggexec.AggIdOfVarSample,
-				aggexec.AggIdOfStdDevPop, aggexec.AggIdOfStdDevSample:
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// hasWidenedDecimalSum reports SUM expressions whose public result is
-// Decimal256. Before MORPC v73, a new CN can still exchange the legacy
-// Decimal128 partial state with an old CN, but a final shuffle Group evaluates
-// the state on its remote owner and sends the public result directly. That
-// final batch would be Decimal256 on the new binary and Decimal128 on the old
-// binary, so mixed-version clusters must use Group + coordinator MergeGroup.
-func hasWidenedDecimalSum(node *plan.Node) bool {
-	for _, agg := range node.AggList {
-		fn := agg.GetF()
-		if fn == nil || fn.Func == nil || len(fn.Args) == 0 ||
-			int64(uint64(fn.Func.Obj)&function.DistinctMask) != aggexec.AggIdOfSum {
-			continue
-		}
-
-		input := fn.Args[0].Typ
-		oid := types.T(input.Id)
-		if oid != types.T_decimal64 && oid != types.T_decimal128 && oid != types.T_decimal256 {
-			continue
-		}
-		if aggexec.SumReturnType([]types.Type{types.New(oid, input.Width, input.Scale)}).Oid == types.T_decimal256 {
-			return true
-		}
-	}
-	return false
-}
-
-func (c *Compile) supportsRemoteOrderedAggregates() bool {
-	return supportsRemoteOrderedAggregates(c.proc.GetService())
-}
-
-func (c *Compile) supportsRemoteOrderedSetAggregates() bool {
-	return supportsRemoteOrderedSetAggregates(c.proc.GetService())
-}
-
-func (c *Compile) supportsRemoteApproxPercentile() bool {
-	return supportsRemoteApproxPercentile(c.proc.GetService())
-}
-
-func (c *Compile) supportsRemoteHLL() bool {
-	return supportsRemoteHLL(c.proc.GetService())
-}
-
-func (c *Compile) supportsRemoteCanonicalHLLAdd() bool {
-	return c.remoteProtocolVersion() >= defines.MORPCVersion88
-}
-
-func (c *Compile) supportsRemoteCanonicalTextHLLAdd() bool {
-	return c.remoteProtocolVersion() >= defines.MORPCVersion91
-
-}
-
-func (c *Compile) supportsRemoteCanonicalFloatHLLAdd() bool {
-	return c.remoteProtocolVersion() >= defines.MORPCVersion92
-}
-
-func (c *Compile) remoteProtocolVersion() int64 {
-	version, ok := moruntime.ServiceRuntime(c.proc.GetService()).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return 0
-	}
-	protocolVersion, _ := version.(int64)
-	return protocolVersion
-}
-
-func (c *Compile) supportsRemoteGroupHashString() bool {
-	return supportsRemoteGroupHashString(c.proc.GetService())
-}
-
-func (c *Compile) supportsRemoteCanonicalDistinctKeyWire() bool {
-	return supportsRemoteCanonicalDistinctKeyWire(c.proc.GetService())
-}
-
-func supportsRemoteOrderedAggregates(service string) bool {
-	// MOProtocolVersion is the service-local deployment rollout gate.
-	// Deployment orchestration raises it after participating receivers
-	// understand Aggregate.config_type and lowers it before rollback.
-	version, ok := moruntime.ServiceRuntime(service).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion6
-}
-
-func supportsRemoteOrderedSetAggregates(service string) bool {
-	version, ok := moruntime.ServiceRuntime(service).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion17
-}
-
-func supportsRemoteOrderedSetExtendedTypes(service string) bool {
-	version, ok := moruntime.ServiceRuntime(service).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion84
-}
-
-func supportsRemoteApproxPercentile(service string) bool {
-	version, ok := moruntime.ServiceRuntime(service).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion76
-}
-
-func supportsRemoteHLL(service string) bool {
-	version, ok := moruntime.ServiceRuntime(service).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion77
-}
-
-func supportsRemoteCanonicalHLLAdd(service string) bool {
-	version, ok := moruntime.ServiceRuntime(service).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion88
-}
-
-func supportsRemoteCanonicalTextHLLAdd(service string) bool {
-	version, ok := moruntime.ServiceRuntime(service).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion91
-}
-
-func supportsRemoteCanonicalFloatHLLAdd(service string) bool {
-	version, ok := moruntime.ServiceRuntime(service).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion92
-}
-
-func supportsRemoteGroupHashString(service string) bool {
-	version, ok := moruntime.ServiceRuntime(service).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion78
-}
-
-func supportsRemoteCanonicalDistinctKeyWire(service string) bool {
-	version, ok := moruntime.ServiceRuntime(service).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion79
-}
-
-func (c *Compile) supportsRemoteVarianceAggregates() bool {
-	version, ok := moruntime.ServiceRuntime(c.proc.GetService()).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion35
-}
-
-func (c *Compile) supportsRemoteWidenedDecimalSum() bool {
-	version, ok := moruntime.ServiceRuntime(c.proc.GetService()).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion73
-}
-
-func (c *Compile) supportsRemotePartitionTopN() bool {
-	version, ok := moruntime.ServiceRuntime(c.proc.GetService()).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion19
-}
-
-func (c *Compile) supportsRemotePartitionTopNWithTies() bool {
-	version, ok := moruntime.ServiceRuntime(c.proc.GetService()).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion69
-}
-
-func (c *Compile) supportsRemoteHashPartition() bool {
-	version, ok := moruntime.ServiceRuntime(c.proc.GetService()).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion47
-}
-
-func supportsRemoteTextCollationAggregates(service string) bool {
-	version, ok := moruntime.ServiceRuntime(service).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion14
-}
-
-func supportsRemoteAsofJoin(service string) bool {
-	version, ok := moruntime.ServiceRuntime(service).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion27
-}
-
-// supportsRemoteMongoUserQuery guards the MongoScan payload that carries
-// validated BSON. An older CN would ignore these protobuf fields and silently
-// execute the legacy unfiltered Find path, so explicit queries must wait until
-// deployment has raised the cluster's oldest-live protocol version.
-func supportsRemoteMongoUserQuery(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion44
-}
-
-// mongoScanUsesV44Payload reports whether a scan uses any field introduced by
-// the MongoDB query protocol. Older receivers ignore all three fields, so each
-// one must be rejected during a mixed-version rollout.
-func mongoScanUsesV44Payload(scan *plan.MongoScan) bool {
-	return scan != nil && (scan.UserQueryKind != 0 || scan.IncludeQueryColumn || scan.EmptyResult)
-}
-
-func supportsRemoteTargetAwareUpdate(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion20
-}
-
-func supportsRemoteRightDedupInputKeysUnique(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion21
-}
-
-func supportsRemoteAffectedRowsSelectors(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion24
-}
-
-func supportsRemoteODKUAffectedRows(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion50
-}
-
-func supportsRemoteODKUActionRows(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion51
-}
-
-func supportsRemoteCrossDomainStringLiterals(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion23
-}
-
-func remoteMORPCProtocolVersion(service string) (int64, bool) {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return 0, false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return 0, false
-	}
-	protocolVersion, ok := version.(int64)
-	return protocolVersion, ok
-}
-
-func supportsRemoteStatementLastInsertID(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion26
-}
-
-func supportsRemoteODKUResultTracking(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion134
-}
-
-func supportsRemoteAutoIncrementSessionOptions(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion56
-}
-
-func supportsRemoteUpdateChangedRows(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion25
-}
-
-func supportsRemotePadSpaceSemantics(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion40
-}
-
-func supportsRemoteViewDefinitionFunction(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion126
-}
-
-func supportsRemoteParquetWholeFileFanout(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion45
-}
-
-func supportsRemoteGroupingSetExpansion(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion49
-}
-
-func supportsDistributedOrderedTop(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion53
-}
-
-func supportsRemoteArrowLoadPipeline(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion57
-}
-
 func (c *Compile) canCompileShuffleGroup(node *plan.Node) bool {
 	return node.Stats.HashmapStats != nil &&
-		node.Stats.HashmapStats.Shuffle &&
-		(!hasOrderedGroupConcat(node) || c.supportsRemoteOrderedAggregates()) &&
-		(!hasOrderedSetPercentile(node) || c.supportsRemoteOrderedSetAggregates()) &&
-		(!hasQuantileExactWeighted(node) || c.supportsQuantileExactWeightedDispatch()) &&
-		(!hasApproxPercentile(node) || c.supportsRemoteApproxPercentile()) &&
-		(!hasHLLAggregate(node) || c.supportsRemoteHLL()) &&
-		(canonicalHLLAddRequiredVersion(node) <= c.remoteProtocolVersion()) &&
-		(!hasVariableLengthGroupKey(node) || c.supportsRemoteGroupHashString()) &&
-		(!hasCanonicalDistinctKeyWire(node) || c.supportsRemoteCanonicalDistinctKeyWire()) &&
-		(!hasLegacyFloatDistinctKeyWire(node) || c.supportsRemoteCanonicalDistinctKeyWire()) &&
-		(!hasVarianceAggregate(node) || c.supportsRemoteVarianceAggregates()) &&
-		(!hasWidenedDecimalSum(node) || c.supportsRemoteWidenedDecimalSum()) &&
-		(!hasJSONMinMaxAggregate(node) || c.remoteProtocolVersion() >=
-			requiredExpressionContractProtocolVersion(plan.RemoteExpressionFeatures{JSONMinMaxTypedComparison: true}))
-}
-
-// supportsQuantileExactWeightedDispatch is the compile-time fast-fail layer of
-// the design's D10 mixed-version gate: the exact weighted percentile aggregate
-// is distributed only when the coordinator AND every CN in the cluster
-// inventory advertise the protocol capability (an incomplete inventory counts
-// as unsupported). The destination is additionally verified by the
-// requiredProtocol floor raised during remote-scope encoding and confirmed on
-// the live stream before the pipeline is delivered.
-func (c *Compile) supportsQuantileExactWeightedDispatch() bool {
-	supported, err := AllCNsSupportProtocol(c.proc, defines.MORPCVersion131)
-	return err == nil && supported
-}
-
-// supportsRemoteQuantileExactWeighted supplies only the coordinator-side
-// self-gate and its coherent not-supported message; destination capability is
-// verified by AllCNsSupportProtocol, the encoded requiredProtocol floor and
-// the send-time stream confirmation.
-func supportsRemoteQuantileExactWeighted(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion131
+		node.Stats.HashmapStats.Shuffle
 }
 
 func (c *Compile) compileLocalShuffleGroup(node *plan.Node, inputSS []*Scope, nodes []*plan.Node) []*Scope {
@@ -9916,7 +9107,8 @@ func (c *Compile) compilePreInsertUk(node *plan.Node, ss []*Scope) []*Scope {
 	currentFirstFlag := c.anal.isFirst
 	if (node.PreInsertUkCtx.GetInsertIgnoreMultiDedup() ||
 		node.PreInsertUkCtx.GetOdkuTargetArbitration()) &&
-		(len(ss) > 1 || ss[0].NodeInfo.Mcpu > 1) {
+		(len(ss) > 1 || ss[0].NodeInfo.Mcpu > 1 ||
+			(len(node.PreInsertUkCtx.InsertForeignKeys) > 0 && !c.scopesRunOnCoordinator(ss))) {
 		// Ordered multi-key arbitration is row-global: partitioning by one key
 		// cannot observe conflicts on the other keys. Merge candidate streams before
 		// the stateful arbiter; ordinary index PRE_INSERT_UK stays parallel.
@@ -9924,6 +9116,7 @@ func (c *Compile) compilePreInsertUk(node *plan.Node, ss []*Scope) []*Scope {
 	}
 	for i := range ss {
 		preInsertUkArg := constructPreInsertUk(node)
+		preInsertUkArg.Parents = c.compileODKUParents(node.PreInsertUkCtx.InsertForeignKeys)
 		preInsertUkArg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[i].setRootOperator(preInsertUkArg)
 	}
@@ -11299,265 +10492,55 @@ func (c *Compile) evalAggOptimize(node *plan.Node, blk *objectio.BlockInfo, part
 			col := agg.F.Args[0].Expr.(*plan.Expr_Col)
 			nullCnt := blkMeta.ColumnMeta(uint16(columnMap[int(col.Col.ColPos)])).NullCnt()
 			partialResults[i] = partialResults[i].(int64) - int64(nullCnt)
-		case "min":
+		case "min", "max":
 			col := agg.F.Args[0].Expr.(*plan.Expr_Col)
-			zm := blkMeta.ColumnMeta(uint16(columnMap[int(col.Col.ColPos)])).ZoneMap()
-			if zm.GetType().FixedLength() < 0 {
-				return &moerr.Error{}
-			} else {
-				if partialResults[i] == nil {
-					partialResults[i] = zm.GetMin()
-					partialResultTypes[i] = zm.GetType()
-				} else {
-					switch zm.GetType() {
-					case types.T_bool:
-						partialResults[i] = partialResults[i].(bool) && types.DecodeFixed[bool](zm.GetMinBuf())
-					case types.T_bit:
-						min := types.DecodeFixed[uint64](zm.GetMinBuf())
-						if min < partialResults[i].(uint64) {
-							partialResults[i] = min
-						}
-					case types.T_int8:
-						min := types.DecodeFixed[int8](zm.GetMinBuf())
-						if min < partialResults[i].(int8) {
-							partialResults[i] = min
-						}
-					case types.T_int16:
-						min := types.DecodeFixed[int16](zm.GetMinBuf())
-						if min < partialResults[i].(int16) {
-							partialResults[i] = min
-						}
-					case types.T_int32:
-						min := types.DecodeFixed[int32](zm.GetMinBuf())
-						if min < partialResults[i].(int32) {
-							partialResults[i] = min
-						}
-					case types.T_int64:
-						min := types.DecodeFixed[int64](zm.GetMinBuf())
-						if min < partialResults[i].(int64) {
-							partialResults[i] = min
-						}
-					case types.T_uint8:
-						min := types.DecodeFixed[uint8](zm.GetMinBuf())
-						if min < partialResults[i].(uint8) {
-							partialResults[i] = min
-						}
-					case types.T_uint16:
-						min := types.DecodeFixed[uint16](zm.GetMinBuf())
-						if min < partialResults[i].(uint16) {
-							partialResults[i] = min
-						}
-					case types.T_uint32:
-						min := types.DecodeFixed[uint32](zm.GetMinBuf())
-						if min < partialResults[i].(uint32) {
-							partialResults[i] = min
-						}
-					case types.T_uint64:
-						min := types.DecodeFixed[uint64](zm.GetMinBuf())
-						if min < partialResults[i].(uint64) {
-							partialResults[i] = min
-						}
-					case types.T_float32:
-						min := types.DecodeFixed[float32](zm.GetMinBuf())
-						if min < partialResults[i].(float32) {
-							partialResults[i] = min
-						}
-					case types.T_float64:
-						min := types.DecodeFixed[float64](zm.GetMinBuf())
-						if min < partialResults[i].(float64) {
-							partialResults[i] = min
-						}
-					case types.T_date:
-						min := types.DecodeFixed[types.Date](zm.GetMinBuf())
-						if min < partialResults[i].(types.Date) {
-							partialResults[i] = min
-						}
-					case types.T_time:
-						min := types.DecodeFixed[types.Time](zm.GetMinBuf())
-						if min < partialResults[i].(types.Time) {
-							partialResults[i] = min
-						}
-					case types.T_datetime:
-						min := types.DecodeFixed[types.Datetime](zm.GetMinBuf())
-						if min < partialResults[i].(types.Datetime) {
-							partialResults[i] = min
-						}
-					case types.T_timestamp:
-						min := types.DecodeFixed[types.Timestamp](zm.GetMinBuf())
-						if min < partialResults[i].(types.Timestamp) {
-							partialResults[i] = min
-						}
-					case types.T_enum:
-						min := types.DecodeFixed[types.Enum](zm.GetMinBuf())
-						if min < partialResults[i].(types.Enum) {
-							partialResults[i] = min
-						}
-					case types.T_decimal64:
-						min := types.DecodeFixed[types.Decimal64](zm.GetMinBuf())
-						if min < partialResults[i].(types.Decimal64) {
-							partialResults[i] = min
-						}
-					case types.T_decimal128:
-						min := types.DecodeFixed[types.Decimal128](zm.GetMinBuf())
-						if min.Compare(partialResults[i].(types.Decimal128)) < 0 {
-							partialResults[i] = min
-						}
-					case types.T_uuid:
-						min := types.DecodeFixed[types.Uuid](zm.GetMinBuf())
-						if min.Lt(partialResults[i].(types.Uuid)) {
-							partialResults[i] = min
-						}
-					case types.T_TS:
-						min := types.DecodeFixed[types.TS](zm.GetMinBuf())
-						ts := partialResults[i].(types.TS)
-						if min.LT(&ts) {
-							partialResults[i] = min
-						}
-					case types.T_Rowid:
-						min := types.DecodeFixed[types.Rowid](zm.GetMinBuf())
-						v := partialResults[i].(types.Rowid)
-						if min.LT(&v) {
-							partialResults[i] = min
-						}
-					case types.T_Blockid:
-						min := types.DecodeFixed[types.Blockid](zm.GetMinBuf())
-						v := partialResults[i].(types.Blockid)
-						if min.LT(&v) {
-							partialResults[i] = min
-						}
-					}
-				}
-			}
-		case "max":
-			col := agg.F.Args[0].Expr.(*plan.Expr_Col)
-			zm := blkMeta.ColumnMeta(uint16(columnMap[int(col.Col.ColPos)])).ZoneMap()
-			if zm.GetType().FixedLength() < 0 {
-				return &moerr.Error{}
-			} else {
-				if partialResults[i] == nil {
-					partialResults[i] = zm.GetMax()
-					partialResultTypes[i] = zm.GetType()
-				} else {
-					switch zm.GetType() {
-					case types.T_bool:
-						partialResults[i] = partialResults[i].(bool) || types.DecodeFixed[bool](zm.GetMaxBuf())
-					case types.T_bit:
-						max := types.DecodeFixed[uint64](zm.GetMaxBuf())
-						if max > partialResults[i].(uint64) {
-							partialResults[i] = max
-						}
-					case types.T_int8:
-						max := types.DecodeFixed[int8](zm.GetMaxBuf())
-						if max > partialResults[i].(int8) {
-							partialResults[i] = max
-						}
-					case types.T_int16:
-						max := types.DecodeFixed[int16](zm.GetMaxBuf())
-						if max > partialResults[i].(int16) {
-							partialResults[i] = max
-						}
-					case types.T_int32:
-						max := types.DecodeFixed[int32](zm.GetMaxBuf())
-						if max > partialResults[i].(int32) {
-							partialResults[i] = max
-						}
-					case types.T_int64:
-						max := types.DecodeFixed[int64](zm.GetMaxBuf())
-						if max > partialResults[i].(int64) {
-							partialResults[i] = max
-						}
-					case types.T_uint8:
-						max := types.DecodeFixed[uint8](zm.GetMaxBuf())
-						if max > partialResults[i].(uint8) {
-							partialResults[i] = max
-						}
-					case types.T_uint16:
-						max := types.DecodeFixed[uint16](zm.GetMaxBuf())
-						if max > partialResults[i].(uint16) {
-							partialResults[i] = max
-						}
-					case types.T_uint32:
-						max := types.DecodeFixed[uint32](zm.GetMaxBuf())
-						if max > partialResults[i].(uint32) {
-							partialResults[i] = max
-						}
-					case types.T_uint64:
-						max := types.DecodeFixed[uint64](zm.GetMaxBuf())
-						if max > partialResults[i].(uint64) {
-							partialResults[i] = max
-						}
-					case types.T_float32:
-						max := types.DecodeFixed[float32](zm.GetMaxBuf())
-						if max > partialResults[i].(float32) {
-							partialResults[i] = max
-						}
-					case types.T_float64:
-						max := types.DecodeFixed[float64](zm.GetMaxBuf())
-						if max > partialResults[i].(float64) {
-							partialResults[i] = max
-						}
-					case types.T_date:
-						max := types.DecodeFixed[types.Date](zm.GetMaxBuf())
-						if max > partialResults[i].(types.Date) {
-							partialResults[i] = max
-						}
-					case types.T_time:
-						max := types.DecodeFixed[types.Time](zm.GetMaxBuf())
-						if max > partialResults[i].(types.Time) {
-							partialResults[i] = max
-						}
-					case types.T_datetime:
-						max := types.DecodeFixed[types.Datetime](zm.GetMaxBuf())
-						if max > partialResults[i].(types.Datetime) {
-							partialResults[i] = max
-						}
-					case types.T_timestamp:
-						max := types.DecodeFixed[types.Timestamp](zm.GetMaxBuf())
-						if max > partialResults[i].(types.Timestamp) {
-							partialResults[i] = max
-						}
-					case types.T_enum:
-						max := types.DecodeFixed[types.Enum](zm.GetMaxBuf())
-						if max > partialResults[i].(types.Enum) {
-							partialResults[i] = max
-						}
-					case types.T_decimal64:
-						max := types.DecodeFixed[types.Decimal64](zm.GetMaxBuf())
-						if max > partialResults[i].(types.Decimal64) {
-							partialResults[i] = max
-						}
-					case types.T_decimal128:
-						max := types.DecodeFixed[types.Decimal128](zm.GetMaxBuf())
-						if max.Compare(partialResults[i].(types.Decimal128)) > 0 {
-							partialResults[i] = max
-						}
-					case types.T_uuid:
-						max := types.DecodeFixed[types.Uuid](zm.GetMaxBuf())
-						if max.Gt(partialResults[i].(types.Uuid)) {
-							partialResults[i] = max
-						}
-					case types.T_TS:
-						max := types.DecodeFixed[types.TS](zm.GetMaxBuf())
-						ts := partialResults[i].(types.TS)
-						if max.GT(&ts) {
-							partialResults[i] = max
-						}
-					case types.T_Rowid:
-						max := types.DecodeFixed[types.Rowid](zm.GetMaxBuf())
-						v := partialResults[i].(types.Rowid)
-						if max.GT(&v) {
-							partialResults[i] = max
-						}
-					case types.T_Blockid:
-						max := types.DecodeFixed[types.Blockid](zm.GetMaxBuf())
-						v := partialResults[i].(types.Blockid)
-						if max.GT(&v) {
-							partialResults[i] = max
-						}
-					}
-				}
+			colMeta := blkMeta.ColumnMeta(uint16(columnMap[int(col.Col.ColPos)]))
+			if err := mergeZoneMapPartial(name == "min", colMeta.ZoneMap(), blkMeta.GetRows(), colMeta.NullCnt(), &partialResults[i], &partialResultTypes[i]); err != nil {
+				return err
 			}
 		}
+	}
+	return nil
+}
+
+// mergeZoneMapPartial folds one block's zone map into a metadata-only MIN or
+// MAX partial result, through the shared per-type comparison, so every
+// fixed-size type the zone map records is handled with no case here. A block
+// with no bound contributes nothing when all its rows are NULL; otherwise
+// (values but no zone map, as for decimal256) its values are unknown and the
+// metadata path is declined, so the caller reads the column.
+func mergeZoneMapPartial(isMin bool, zm objectio.ZoneMap, rows, nullCnt uint32, partial *any, partialType *types.T) error {
+	t := zm.GetType()
+	if t.FixedLength() < 0 {
+		return moerr.NewInternalErrorNoCtxf("aggregate metadata optimization: unsupported zone map type %s", t.String())
+	}
+	var bound any
+	if zm.IsInited() {
+		if isMin {
+			bound = zm.GetMin()
+		} else {
+			bound = zm.GetMax()
+		}
+	}
+	if bound == nil {
+		if nullCnt >= rows {
+			return nil
+		}
+		return moerr.NewInternalErrorNoCtx("aggregate metadata optimization: zone map has no bound")
+	}
+	if *partial == nil {
+		*partial, *partialType = bound, t
+		return nil
+	}
+	if *partialType != t {
+		return moerr.NewInternalErrorNoCtxf("aggregate metadata optimization: zone map type %s, partial result type %s", t.String(), partialType.String())
+	}
+	want := 1
+	if isMin {
+		want = -1
+	}
+	if compute.CompareGeneric(bound, *partial, t) == want {
+		*partial = bound
 	}
 	return nil
 }

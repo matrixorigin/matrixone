@@ -469,9 +469,13 @@ func joinedFillFailure(ctx context.Context, filePath string, joined []*cacheFill
 			if p.live() {
 				continue
 			}
+			wait := ReadWaitTrackerFromContext(ctx)
+			start := wait.Start()
 			select {
 			case <-p.endedCh:
+				wait.Stop(start)
 			case <-ctx.Done():
+				wait.Stop(start)
 				return ctx.Err()
 			}
 		}
@@ -799,7 +803,7 @@ func (d *DiskCache) newFill(filePath string, start, end int64, src objectSource)
 }
 
 func (p *cacheFill) setContext(ctx context.Context) {
-	ctx, p.cancel = context.WithCancel(ctx)
+	ctx, p.cancel = context.WithCancel(withoutReadWaitTracking(ctx))
 	p.ctx = context.WithValue(ctx, fillCtxKey{}, p)
 }
 
@@ -904,10 +908,8 @@ func (p *cacheFill) release() {
 // readBytes returns the bytes [off, end) of p once p wrote them; it allocates them only
 // then, so a range past the end of the object is not allocated. It fails as readAt does.
 func (p *cacheFill) readBytes(ctx context.Context, off, end int64) ([]byte, error) {
-	select {
-	case <-p.ready:
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	if err := p.waitReady(ctx); err != nil {
+		return nil, err
 	}
 	o := p.joinableDownload()
 	if o == nil {
@@ -932,11 +934,22 @@ func (p *cacheFill) readBytes(ctx context.Context, off, end int64) ([]byte, erro
 	return out, nil
 }
 
-func (p *cacheFill) readAt(ctx context.Context, off int64, dst []byte) error {
+// waitReady waits until p began its download, or ctx ends.
+func (p *cacheFill) waitReady(ctx context.Context) error {
+	wait := ReadWaitTrackerFromContext(ctx)
+	start := wait.Start()
+	defer wait.Stop(start)
 	select {
 	case <-p.ready:
+		return nil
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+}
+
+func (p *cacheFill) readAt(ctx context.Context, off int64, dst []byte) error {
+	if err := p.waitReady(ctx); err != nil {
+		return err
 	}
 	o := p.joinableDownload()
 	if o == nil {

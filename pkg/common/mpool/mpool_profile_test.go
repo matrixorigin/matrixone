@@ -16,9 +16,11 @@ package mpool
 
 import (
 	"bytes"
+	"sync"
 	"testing"
 	"unsafe"
 
+	"github.com/google/pprof/profile"
 	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 	"github.com/stretchr/testify/require"
 )
@@ -297,4 +299,113 @@ func BenchmarkProfileAllocFree(b *testing.B) {
 			}
 		})
 	}
+}
+
+// Observe the exported profile at quiescent points, including the shared
+// omitted bucket. Sampling must not scale counters or lose frees after a toggle.
+func TestProfileStackFractionExport(t *testing.T) {
+	const objects = 512
+	const bytesPerObject = 64
+	const omittedStack = "| stack omitted |"
+	type counters struct {
+		allocated, bytes, live, liveBytes int64
+	}
+	read := func() (total, omitted counters) {
+		var buf bytes.Buffer
+		require.NoError(t, malloc.GlobalProfiler().Write(&buf))
+		p, err := profile.Parse(&buf)
+		require.NoError(t, err)
+		for _, s := range p.Sample {
+			total.allocated += s.Value[0]
+			total.bytes += s.Value[1]
+			total.live += s.Value[2]
+			total.liveBytes += s.Value[3]
+			if s.Location[0].Line[0].Function.Name == omittedStack {
+				omitted = counters{s.Value[0], s.Value[1], s.Value[2], s.Value[3]}
+			}
+		}
+		return
+	}
+	mp := MustNewZeroNoFixed()
+	defer DeleteMPool(mp)
+	enabled := true
+	fraction := uint32(8)
+	malloc.WithTempDefaultConfig(malloc.Config{MpoolProfiling: &enabled, MpoolFullStackFraction: &fraction}, func() {
+		before, omittedBefore := read()
+		var blocks [][]byte
+		defer func() {
+			for _, b := range blocks {
+				mp.Free(b)
+			}
+		}()
+		for i := 0; i < objects; i++ {
+			b, err := mp.Alloc(bytesPerObject, true)
+			require.NoError(t, err)
+			blocks = append(blocks, b)
+		}
+		after, omittedAfter := read()
+		require.Equal(t, counters{before.allocated + objects, before.bytes + objects*bytesPerObject,
+			before.live + objects, before.liveBytes + objects*bytesPerObject}, after)
+		n := omittedAfter.allocated - omittedBefore.allocated
+		require.Positive(t, n)
+		require.Less(t, n, int64(objects))
+		require.Equal(t, omittedBefore.live+n, omittedAfter.live)
+		require.Equal(t, omittedBefore.liveBytes+n*bytesPerObject, omittedAfter.liveBytes)
+		DisableProfiling()
+		require.Zero(t, malloc.MpoolProfileFraction())
+		for _, b := range blocks {
+			mp.Free(b)
+		}
+		blocks = nil
+		retired, omittedRetired := read()
+		require.Equal(t, counters{after.allocated, after.bytes, before.live, before.liveBytes}, retired)
+		require.Equal(t, counters{omittedAfter.allocated, omittedAfter.bytes, omittedBefore.live, omittedBefore.liveBytes}, omittedRetired)
+		EnableProfiling()
+		require.Equal(t, fraction, malloc.MpoolProfileFraction())
+	})
+}
+
+func TestProfileFractionConcurrentRetirement(t *testing.T) {
+	mp := MustNewZeroNoFixed()
+	defer DeleteMPool(mp)
+	before := ProfileTrackedCount()
+	malloc.WithTempDefaultConfig(malloc.Config{}, func() {
+		var workers sync.WaitGroup
+		start := make(chan struct{})
+		workers.Go(func() {
+			<-start
+			for i := 0; i < 64; i++ {
+				fraction := uint32(1 + i%10)
+				enabled := i%4 != 0
+				malloc.SetDefaultConfig(malloc.Config{MpoolFullStackFraction: &fraction, MpoolProfiling: &enabled})
+			}
+		})
+		workers.Go(func() {
+			<-start
+			for i := 0; i < 4; i++ {
+				var buf bytes.Buffer
+				if err := malloc.GlobalProfiler().Write(&buf); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		})
+		for range 4 {
+			workers.Go(func() {
+				<-start
+				for range 256 {
+					block, err := mp.Alloc(64, true)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					mp.Free(block)
+				}
+			})
+		}
+		close(start)
+		workers.Wait()
+	})
+	require.Equal(t, before, ProfileTrackedCount())
+	require.Zero(t, mp.CurrNB())
 }

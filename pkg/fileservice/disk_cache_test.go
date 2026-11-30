@@ -1825,3 +1825,43 @@ func TestCacheNamesOfWholeObjectAndRangeDoNotAlias(t *testing.T) {
 		})
 	}
 }
+
+// An object is whole in the cache when its cached ranges, one or several, cover it from 0
+// to its known size.
+func TestIsWholeObjectCachedCoversTheObject(t *testing.T) {
+	ctx := t.Context()
+	const path = "test-object"
+	data := []byte("abc")
+	for _, tc := range []struct {
+		name   string
+		ranges [][2]int64
+		sized  bool
+		whole  bool
+	}{
+		{name: "nothing cached", sized: true},
+		{name: "partial", ranges: [][2]int64{{0, 1}}, sized: true},
+		{name: "whole", ranges: [][2]int64{{0, 3}}, sized: true, whole: true},
+		{name: "two adjacent ranges", ranges: [][2]int64{{0, 1}, {1, 3}}, sized: true, whole: true},
+		{name: "size unknown", ranges: [][2]int64{{0, 3}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache, err := NewDiskCache(ctx, t.TempDir(), fscache.ConstCapacity(1<<20), nil, false, nil, "")
+			require.NoError(t, err)
+			t.Cleanup(func() { cache.Close(ctx) })
+			fs := &S3FS{diskCache: cache}
+			for _, r := range tc.ranges {
+				require.NoError(t, cache.Update(ctx, &IOVector{FilePath: path, Entries: []IOEntry{
+					{Offset: r[0], Size: r[1] - r[0], Data: data[r[0]:r[1]]},
+				}}, false))
+			}
+			if tc.sized {
+				cache.prefetched.store(cache.objectKey(path), int64(len(data)))
+			}
+			require.Equal(t, tc.whole, IsWholeObjectCached(fs, path))
+			if tc.whole {
+				cache.cache.Delete(ctx, cache.pathForIOEntry(path, IOEntry{Offset: tc.ranges[0][0], Size: tc.ranges[0][1] - tc.ranges[0][0]}))
+				require.False(t, IsWholeObjectCached(fs, path), "a range left the cache")
+			}
+		})
+	}
+}

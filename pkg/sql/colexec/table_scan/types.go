@@ -20,7 +20,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
-	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -41,17 +40,15 @@ type container struct {
 	// pools) can modify them: the strict mpool check rejects any other pool.
 	// It lives as long as buf.
 	scanMP                    *mpool.MPool
+	readerStartupMeasured     bool
 	maxAllocSize              int
 	buf                       *batch.Batch
 	msgReceiver               *message.MessageReceiver
 	filterExecutors           []colexec.ExpressionExecutor
 	runtimeFilterExecutors    []colexec.ExpressionExecutor
 	allFilterExecutors        []colexec.ExpressionExecutor // runtime + static; elements owned by above slices
-	filterBs                  vector.FunctionParameterWrapper[bool]
 	earlyColumns              []int
 	lateColumns               []int
-	filterRows                []int64
-	flatSels                  []int64
 	filterReadMetrics         bool
 	filterLateMaterialized    bool
 	membershipPrepared        bool
@@ -223,6 +220,7 @@ func (tableScan *TableScan) Release() {
 }
 
 func (tableScan *TableScan) Reset(proc *process.Process, pipelineFailed bool, err error) {
+	tableScan.ctr.readerStartupMeasured = false
 	tableScan.releaseLocalDomains()
 	allocSize := int64(0)
 	allocSize += int64(tableScan.ctr.maxAllocSize)
@@ -245,13 +243,15 @@ func (tableScan *TableScan) Reset(proc *process.Process, pipelineFailed bool, er
 	tableScan.ctr.allFilterExecutors = nil
 	tableScan.ctr.earlyColumns = tableScan.ctr.earlyColumns[:0]
 	tableScan.ctr.lateColumns = tableScan.ctr.lateColumns[:0]
-	tableScan.ctr.filterRows = tableScan.ctr.filterRows[:0]
 	tableScan.ctr.filterReadMetrics = false
 	tableScan.ctr.filterLateMaterialized = false
 	tableScan.ctr.filterActiveDuration = 0
 	if tableScan.ctr.readerFilter != nil && tableScan.ctr.readerFilter.Exact != nil {
 		tableScan.ctr.readerFilter.Exact.Close()
 	}
+	// The scan lends its output batch's borrowed columns: once the request is
+	// dropped nothing reads that batch, so release the cache pins.
+	tableScan.ctr.readerFilter.ReleasePins()
 	tableScan.ctr.readerFilter.FreeMembership(proc.Mp())
 	tableScan.ctr.readerFilter = nil
 	tableScan.ctr.membershipPrepared = false
@@ -262,11 +262,13 @@ func (tableScan *TableScan) Reset(proc *process.Process, pipelineFailed bool, er
 		tableScan.OpAnalyzer.Alloc(allocSize)
 	}
 	tableScan.closeReader()
-	// The output batch is the lender of the cache pins its borrowed columns
-	// alias; nothing reads it after Reset, so do not keep the pins while the
+	// Nothing reads the output batch after Reset; drop its data while the
 	// operator waits to be reused.
 	if tableScan.ctr.buf != nil {
 		tableScan.ctr.buf.CleanOnlyData()
+		// The reader's published selection words go back to this
+		// execution's pool.
+		tableScan.ctr.buf.FreeSelection()
 	}
 	tableScan.ctr.selection.reset()
 	if tableScan.allocationAccount != nil {
@@ -275,6 +277,7 @@ func (tableScan *TableScan) Reset(proc *process.Process, pipelineFailed bool, er
 }
 
 func (tableScan *TableScan) Free(proc *process.Process, pipelineFailed bool, err error) {
+	tableScan.ctr.readerStartupMeasured = false
 	tableScan.ctr.columnUses = nil
 	tableScan.ctr.columnUsesReady = false
 
@@ -312,13 +315,15 @@ func (tableScan *TableScan) Free(proc *process.Process, pipelineFailed bool, err
 	tableScan.ctr.allFilterExecutors = nil
 	tableScan.ctr.earlyColumns = nil
 	tableScan.ctr.lateColumns = nil
-	tableScan.ctr.filterRows = nil
 	tableScan.ctr.filterReadMetrics = false
 	tableScan.ctr.filterLateMaterialized = false
 	tableScan.ctr.filterActiveDuration = 0
 	if tableScan.ctr.readerFilter != nil && tableScan.ctr.readerFilter.Exact != nil {
 		tableScan.ctr.readerFilter.Exact.Close()
 	}
+	// The scan lends its output batch's borrowed columns: once the request is
+	// dropped nothing reads that batch, so release the cache pins.
+	tableScan.ctr.readerFilter.ReleasePins()
 	tableScan.ctr.readerFilter.FreeMembership(proc.Mp())
 	tableScan.ctr.readerFilter = nil
 	tableScan.ctr.membershipPrepared = false

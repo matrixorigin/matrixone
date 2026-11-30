@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/rscthrottler"
@@ -70,11 +71,6 @@ func (update *MultiUpdate) Prepare(proc *process.Process) error {
 			}
 
 			info := new(updateCtxInfo)
-			for _, col := range updateCtx.TableDef.Cols {
-				if col.Name != catalog.Row_ID {
-					info.insertAttrs = append(info.insertAttrs, col.Name)
-				}
-			}
 
 			tableType := UpdateMainTable
 			if catalog.IsUniqueIndexTable(updateCtx.TableDef.Name) {
@@ -83,6 +79,7 @@ func (update *MultiUpdate) Prepare(proc *process.Process) error {
 				tableType = UpdateSecondaryIndexTable
 			}
 			info.tableType = tableType
+			info.writeAttrs = insertWriteAttrs(updateCtx, tableType)
 			info.isContiguous = isContiguousMapping(updateCtx.InsertCols)
 			update.ctr.updateCtxInfos[updateCtxKey(updateCtx)] = info
 		}
@@ -345,9 +342,12 @@ func (update *MultiUpdate) updateFlushS3Info(proc *process.Process, analyzer pro
 			} else {
 				batBufs[actionDelete].CleanOnlyData()
 			}
-			if err := batBufs[actionDelete].UnmarshalBinaryWithAnyMp(batData[i].GetByteSlice(batArea), proc.Mp()); err != nil {
+			blob := batData[i].GetByteSlice(batArea)
+			if err := batBufs[actionDelete].UnmarshalBinaryWithAnyMp(blob, proc.Mp()); err != nil {
 				return input, err
 			}
+			// The blob's layout names it.
+			attrs := colexec.RelayedDeleteAttrs(batBufs[actionDelete])
 			// For REPLACE INTO, we don't count DELETE rows in affected rows
 			// REPLACE INTO should only return the number of INSERT rows
 			name := nameData[i].UnsafeGetString(nameArea)
@@ -356,7 +356,7 @@ func (update *MultiUpdate) updateFlushS3Info(proc *process.Process, analyzer pro
 			newCtx := perfcounter.AttachS3RequestKey(proc.Ctx, crs)
 			newCtx = update.writeContext(newCtx, tables[i])
 			err = process.MeasureFilesystemWaitErr(analyzer, func() error {
-				return source.Delete(newCtx, batBufs[actionDelete], name)
+				return source.Delete(newCtx, batBufs[actionDelete], attrs, name)
 			})
 			if err != nil {
 				return input, err
@@ -372,9 +372,12 @@ func (update *MultiUpdate) updateFlushS3Info(proc *process.Process, analyzer pro
 			} else {
 				batBufs[actionInsert].CleanOnlyData()
 			}
-			if err := batBufs[actionInsert].UnmarshalBinaryWithAnyMp(batData[i].GetByteSlice(batArea), proc.Mp()); err != nil {
+			blob := batData[i].GetByteSlice(batArea)
+			if err := batBufs[actionInsert].UnmarshalBinaryWithAnyMp(blob, proc.Mp()); err != nil {
 				return input, err
 			}
+			// The writer relays only S3 block-info batches for inserts.
+			attrs := colexec.CNS3ResultAttrs
 
 			// For REPLACE INTO, we need to count INSERT rows based on the actual action
 			// Always count INSERT rows for main table, regardless of update.ctr.action
@@ -386,7 +389,7 @@ func (update *MultiUpdate) updateFlushS3Info(proc *process.Process, analyzer pro
 			newCtx := perfcounter.AttachS3RequestKey(ctx, crs)
 			newCtx = update.writeContext(newCtx, tables[i])
 			err = process.MeasureFilesystemWaitErr(analyzer, func() error {
-				return source.Write(newCtx, batBufs[actionInsert])
+				return source.Write(newCtx, batBufs[actionInsert], attrs)
 			})
 			if err != nil {
 				return input, err
@@ -552,7 +555,11 @@ func filterTargetRows(
 			return nil, false, 0, moerr.NewInternalError(proc.Ctx, "invalid UPDATE changed-row column")
 		}
 	}
-	selections := make([]int64, 0, input.RowCount())
+	var keep bitmap.Bitmap
+	if err := keep.InitWithSize(int64(input.RowCount()), proc.Mp()); err != nil {
+		return nil, false, 0, err
+	}
+	defer keep.Free()
 	var matchedSemanticAffectedRows uint64
 	for i := 0; i < input.RowCount(); i++ {
 		if rowIDNulls.Contains(uint64(i)) ||
@@ -582,7 +589,7 @@ func filterTargetRows(
 		if !physicalActive {
 			continue
 		}
-		selections = append(selections, int64(i))
+		keep.Add(uint64(i))
 		matchedSemanticAffectedRows += uint64(activeCount)
 	}
 
@@ -594,11 +601,11 @@ func filterTargetRows(
 	if err != nil {
 		return nil, false, 0, err
 	}
-	if err := filtered.Shrink(selections, false, proc.Mp()); err != nil {
+	if err := filtered.ShrinkByMask(&keep, false, 0, proc.Mp()); err != nil {
 		filtered.Clean(proc.Mp())
 		return nil, false, 0, err
 	}
-	filtered.SetRowCount(len(selections))
+	filtered.SetRowCount(keep.Count())
 	if seen == nil || filtered.RowCount() == 0 {
 		semanticAffectedRows := matchedSemanticAffectedRows
 		if updateCtx.ChangedRowsCol != nil {
@@ -608,7 +615,11 @@ func filterTargetRows(
 			updateCtx, semanticAffectedRows, insertAffectedRows(updateCtx, filtered)), nil
 	}
 
-	physicalSelections := make([]int64, 0, filtered.RowCount())
+	// keep now selects the first row of each target row id among filtered's rows.
+	if err := keep.InitWithSize(int64(filtered.RowCount()), proc.Mp()); err != nil {
+		filtered.Clean(proc.Mp())
+		return nil, false, 0, err
+	}
 	iterator := seen.NewIterator()
 	for offset := 0; offset < filtered.RowCount(); offset += hashmap.UnitLimit {
 		count := min(hashmap.UnitLimit, filtered.RowCount()-offset)
@@ -626,15 +637,15 @@ func filterTargetRows(
 		for i, value := range values {
 			if zValues[i] != 0 && value > nextGroup {
 				nextGroup++
-				physicalSelections = append(physicalSelections, int64(offset+i))
+				keep.Add(uint64(offset + i))
 			}
 		}
 	}
-	if err := filtered.Shrink(physicalSelections, false, proc.Mp()); err != nil {
+	if err := filtered.ShrinkByMask(&keep, false, 0, proc.Mp()); err != nil {
 		filtered.Clean(proc.Mp())
 		return nil, false, 0, err
 	}
-	filtered.SetRowCount(len(physicalSelections))
+	filtered.SetRowCount(keep.Count())
 	semanticAffectedRows := matchedSemanticAffectedRows
 	if updateCtx.ChangedRowsCol != nil {
 		semanticAffectedRows = countSemanticAffectedRows(updateCtx, filtered, activeCols)
@@ -684,21 +695,20 @@ func filterODKUPhysicalRows(
 	if allChanged {
 		return input, false, affectedRows, nil
 	}
-	selections := make([]int64, 0, input.RowCount())
-	for row := 0; row < input.RowCount(); row++ {
-		if changed[row] {
-			selections = append(selections, int64(row))
-		}
+	var keep bitmap.Bitmap
+	if err := keep.InitWithBools(changed[:input.RowCount()], nil, proc.Mp()); err != nil {
+		return nil, false, 0, err
 	}
+	defer keep.Free()
 	filtered, err := input.Clone(proc.Mp())
 	if err != nil {
 		return nil, false, 0, err
 	}
-	if err := filtered.Shrink(selections, false, proc.Mp()); err != nil {
+	if err := filtered.ShrinkByMask(&keep, false, 0, proc.Mp()); err != nil {
 		filtered.Clean(proc.Mp())
 		return nil, false, 0, err
 	}
-	filtered.SetRowCount(len(selections))
+	filtered.SetRowCount(keep.Count())
 	return filtered, true, affectedRows, nil
 }
 
@@ -865,16 +875,32 @@ func (update *MultiUpdate) writeContext(ctx context.Context, tableID uint64) con
 	return ctx
 }
 
+// insertWriteAttrs names the columns of the batches multi_update writes into
+// updateCtx's table: the table's non-rowid columns (by original case for the
+// main table), or the two unique-index columns.
+func insertWriteAttrs(updateCtx *MultiUpdateCtx, tableType UpdateTableType) []string {
+	if tableType == UpdateUniqueIndexTable {
+		return []string{catalog.IndexTableIndexColName, catalog.IndexTablePrimaryColName}
+	}
+	attrs := make([]string, 0, len(updateCtx.TableDef.Cols))
+	for _, col := range updateCtx.TableDef.Cols {
+		if col.Name == catalog.Row_ID {
+			continue
+		}
+		if tableType == UpdateMainTable {
+			attrs = append(attrs, col.GetOriginCaseName())
+		} else {
+			attrs = append(attrs, col.Name)
+		}
+	}
+	return attrs
+}
+
 func (update *MultiUpdate) resetMultiUpdateCtxs() {
 	update.ctr.updateCtxInfos = make(map[string]*updateCtxInfo, len(update.MultiUpdateCtx))
 
 	for _, updateCtx := range update.MultiUpdateCtx {
 		info := new(updateCtxInfo)
-		for _, col := range updateCtx.TableDef.Cols {
-			if col.Name != catalog.Row_ID {
-				info.insertAttrs = append(info.insertAttrs, col.Name)
-			}
-		}
 
 		tableType := UpdateMainTable
 		if catalog.IsUniqueIndexTable(updateCtx.TableDef.Name) {
@@ -883,6 +909,7 @@ func (update *MultiUpdate) resetMultiUpdateCtxs() {
 			tableType = UpdateSecondaryIndexTable
 		}
 		info.tableType = tableType
+		info.writeAttrs = insertWriteAttrs(updateCtx, tableType)
 		update.ctr.updateCtxInfos[updateCtxKey(updateCtx)] = info
 	}
 }

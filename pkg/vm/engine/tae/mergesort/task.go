@@ -265,7 +265,6 @@ type MergeTaskHost interface {
 
 func getSimilarBatch(bat *batch.Batch, capacity int, vpool DisposableVecPool) (*batch.Batch, func()) {
 	newBat := batch.NewWithSize(len(bat.Vecs))
-	newBat.Attrs = bat.Attrs
 	rfs := make([]func(), len(bat.Vecs))
 	releaseF := func() {
 		for _, f := range rfs {
@@ -356,7 +355,7 @@ func AddSortPhaseMapping(b api.TransferMaps, mapIdx int, rowCnt int, mapping []i
 	b[mapIdx] = m
 }
 
-func UpdateMappingAfterMerge(b api.TransferMaps, mapping []int, toLayout []uint32) {
+func UpdateMappingAfterMerge(b api.TransferMaps, mapping []int64, toLayout []uint32) {
 	bisectHaystack := make([]uint32, 0, len(toLayout)+1)
 	bisectHaystack = append(bisectHaystack, 0)
 	for _, x := range toLayout {

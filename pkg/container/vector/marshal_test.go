@@ -25,7 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// After a selection (UnionInt32) or row copy (UnionOne), the marshal plan takes
+// After a selection (Union) or row copy (UnionOne), the marshal plan takes
 // the bulk path when every varlena payload has its own area range, and the
 // canonical path when payloads are shared (const broadcasts); either way the
 // wire decodes to the selected rows.
@@ -50,9 +50,9 @@ func TestUnionSelectionPreservesOwnedDisjointVarlenaLayout(t *testing.T) {
 
 	selected := NewVec(types.T_varchar.ToType(), mp)
 	defer selected.Free(mp)
-	sels := []int32{3, 0, 1, 3, 2}
+	sels := []int64{3, 0, 1, 3, 2}
 	require.NoError(t, selected.PreExtend(len(sels), mp))
-	require.NoError(t, selected.UnionInt32(source, sels, mp))
+	require.NoError(t, selected.Union(source, sels, mp))
 	require.True(t, selected.VarlenaAreaIsDisjoint())
 	plan, err := selected.PrepareMarshalBinary()
 	require.NoError(t, err)
@@ -138,7 +138,7 @@ func TestUnionOneConstVarlenaCopiesIndependentPayloads(t *testing.T) {
 	// Existing const broadcasts share an offset. A later deep copy cannot
 	// make those earlier descriptors independent.
 	destination.ResetWithSameType()
-	require.NoError(t, destination.UnionInt32(source, []int32{0, 0}, mp))
+	require.NoError(t, destination.Union(source, []int64{0, 0}, mp))
 	require.NoError(t, destination.UnionOne(source, 1, mp))
 	require.False(t, destination.VarlenaAreaIsDisjoint())
 	plan, err := destination.PrepareMarshalBinary()
@@ -518,8 +518,8 @@ func TestUnmarshalBinaryTrustedRequiresPriorSemanticValidation(t *testing.T) {
 	require.NoError(t, trusted.UnmarshalBinaryTrusted(corrupted))
 }
 
-// Every vector wire format (protobuf, MarshalBinary with and without copying
-// on decode, and legacy V1) keeps a string type's collation identity and
+// Every vector wire format (MarshalBinary with and without copying on decode,
+// and legacy V1) keeps a string type's collation identity and
 // revision, and every decoder rejects an unknown revision.
 func TestVectorWireFormatsKeepCollationMetadata(t *testing.T) {
 	mp := mpool.MustNewZero()
@@ -528,13 +528,6 @@ func TestVectorWireFormatsKeepCollationMetadata(t *testing.T) {
 		typ.CollationVersion = domain.revision
 		src := NewVec(typ, mp)
 		require.NoError(t, AppendBytes(src, []byte("😀"), false, mp))
-		proto, err := VectorToProtoVector(src)
-		require.NoError(t, err)
-		fromProto, err := ProtoVectorToVector(proto, mp)
-		require.NoError(t, err)
-		require.Equal(t, typ, *fromProto.GetType())
-		require.Equal(t, "😀", fromProto.GetStringAt(0))
-		fromProto.Free(mp)
 		wire, err := src.MarshalBinary()
 		require.NoError(t, err)
 		for _, copyData := range []bool{false, true} {
@@ -555,10 +548,6 @@ func TestVectorWireFormatsKeepCollationMetadata(t *testing.T) {
 		require.NoError(t, restored.UnmarshalBinaryV1(legacy.Bytes()))
 		require.Equal(t, typ, *restored.GetType())
 		restored.Free(mp)
-		proto.Type.CollationVersion = 257
-		bad, err := ProtoVectorToVector(proto, mp)
-		require.Error(t, err)
-		require.Nil(t, bad)
 		// Byte 3 within the native Type is its revision, after the vector class.
 		wire[1+3] = 2
 		for _, decode := range []func(*Vector) error{
@@ -738,16 +727,16 @@ func BenchmarkMarshalBinaryOwnedVarlena(b *testing.B) {
 }
 
 // BenchmarkMarshalBinarySelectedVarlena covers shuffle and hash-build spill
-// batches, which materialize bucket selections through UnionInt32 before
+// batches, which materialize bucket selections through Union before
 // serialization.
 func BenchmarkMarshalBinarySelectedVarlena(b *testing.B) {
 	const rows = 8192
 	mp := mpool.MustNewZero()
 	source := NewVec(types.T_varchar.ToType(), mp)
 	value := bytes.Repeat([]byte{'x'}, 49)
-	sels := make([]int32, rows)
+	sels := make([]int64, rows)
 	for row := 0; row < rows; row++ {
-		sels[row] = int32(row)
+		sels[row] = int64(row)
 		if err := AppendBytes(source, value, false, mp); err != nil {
 			b.Fatal(err)
 		}
@@ -758,7 +747,7 @@ func BenchmarkMarshalBinarySelectedVarlena(b *testing.B) {
 	if err := selected.PreExtend(rows, mp); err != nil {
 		b.Fatal(err)
 	}
-	if err := selected.UnionInt32(source, sels, mp); err != nil {
+	if err := selected.Union(source, sels, mp); err != nil {
 		b.Fatal(err)
 	}
 	defer selected.Free(mp)

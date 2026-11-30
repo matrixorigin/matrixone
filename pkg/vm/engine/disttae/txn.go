@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -167,9 +168,10 @@ func (txn *Transaction) transferWorkspaceWritesForAlterLocked(
 				return err
 			}
 			if len(renameColMap) > 0 {
-				for i, attr := range transferred.bat.Attrs {
+				transferred.attrs = slices.Clone(cur.attrs)
+				for i, attr := range transferred.attrs {
 					if newName, ok := renameColMap[attr]; ok {
-						transferred.bat.Attrs[i] = newName
+						transferred.attrs[i] = newName
 					}
 				}
 			}
@@ -393,8 +395,6 @@ func (txn *Transaction) shrinkWorkspaceEntryBatchLocked(idx int, sels []int64) (
 	}
 	txn.beginCatalogMutation()
 	defer txn.endCatalogMutation()
-	slices.Sort(sels)
-	sels = slices.Compact(sels)
 	txn.unaccountWorkspaceEntryLocked(entry)
 	txn.unaccountInsertKeyOffsetsLocked(entry)
 	if err := shrinkBatchWithRowids(bat, sels, wmp); err != nil {
@@ -548,13 +548,14 @@ func (txn *Transaction) WriteBatch(
 	databaseName string,
 	tableName string,
 	bat *batch.Batch,
+	attrs []string,
 	tnStore DNStore) (genRowidVec *vector.Vector, err error) {
 	ctx := context.Background()
 	if txn.proc != nil && txn.proc.Ctx != nil {
 		ctx = txn.proc.Ctx
 	}
 	return txn.writeBatchWithAutoIncrEpochKnown(ctx, typ, note, accountId, databaseId, tableId,
-		databaseName, tableName, bat, tnStore, 0, false)
+		databaseName, tableName, bat, attrs, tnStore, 0, false)
 }
 
 func (txn *Transaction) writeBatchWithAutoIncrEpoch(
@@ -566,11 +567,12 @@ func (txn *Transaction) writeBatchWithAutoIncrEpoch(
 	databaseName string,
 	tableName string,
 	bat *batch.Batch,
+	attrs []string,
 	tnStore DNStore,
 	autoIncrEpoch uint32,
 ) (genRowidVec *vector.Vector, err error) {
 	return txn.writeBatchWithAutoIncrEpochKnown(ctx, typ, note, accountId, databaseId, tableId,
-		databaseName, tableName, bat, tnStore, autoIncrEpoch, true)
+		databaseName, tableName, bat, attrs, tnStore, autoIncrEpoch, true)
 }
 
 func (txn *Transaction) writeBatchWithAutoIncrEpochKnown(
@@ -582,6 +584,7 @@ func (txn *Transaction) writeBatchWithAutoIncrEpochKnown(
 	databaseName string,
 	tableName string,
 	bat *batch.Batch,
+	attrs []string,
 	tnStore DNStore,
 	autoIncrEpoch uint32,
 	autoIncrEpochKnown bool,
@@ -589,6 +592,8 @@ func (txn *Transaction) writeBatchWithAutoIncrEpochKnown(
 	if ctx == nil {
 		return nil, moerr.NewInvalidInputNoCtx("disttae workspace write context is nil")
 	}
+	// The entry owns its copy of the names: ALTER renames them in place.
+	attrs = slices.Clone(attrs)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -632,6 +637,7 @@ func (txn *Transaction) writeBatchWithAutoIncrEpochKnown(
 			tableName,
 			tableId,
 			bat,
+			attrs,
 		)
 		if err != nil {
 			return nil, err
@@ -669,7 +675,8 @@ func (txn *Transaction) writeBatchWithAutoIncrEpochKnown(
 			return nil, moerr.NewInternalErrorNoCtx("workspace insert batch is not a workspace copy")
 		}
 		genRowidVec = rowIdVec
-		bat.InsertVector(0, objectio.PhysicalAddr_Attr, genRowidVec)
+		bat.InsertVector(0, genRowidVec)
+		attrs = slices.Insert(attrs, 0, objectio.PhysicalAddr_Attr)
 		rowIdVec = nil // the batch is now the sole release owner
 
 	}
@@ -728,6 +735,7 @@ func (txn *Transaction) writeBatchWithAutoIncrEpochKnown(
 		typ:                typ,
 		accountId:          accountId,
 		bat:                bat,
+		attrs:              attrs,
 		tableId:            tableId,
 		databaseId:         databaseId,
 		tableName:          tableName,
@@ -752,186 +760,24 @@ func (txn *Transaction) dumpBatch(ctx context.Context, offset int) error {
 	return txn.dumpBatchLocked(ctx, offset)
 }
 
-func checkPKDupGeneric[T comparable](
-	mp map[any]bool,
-	t *types.Type,
-	pk *vector.Vector,
-	vals []T,
-	start, count int) (bool, string) {
-	nsp := pk.GetNulls()
-	for i, v := range vals[start : start+count] {
-		// SQL standard: NULL != NULL, skip NULLs from duplicate check
-		if nsp.Contains(uint64(start + i)) {
-			continue
-		}
-		if _, ok := mp[v]; ok {
-			entry := common.TypeStringValue(*t, v, false)
-			return true, entry
-		}
-		mp[v] = true
-	}
-	return false, ""
-}
-
-// checkPKDupArray de-duplicates a narrow vector (bf16/f16/int8/uint8) primary-key
-// column by its textual form, mirroring the T_array_float32/float64 cases. Vector
-// columns are rejected as primary keys at DDL admission (build_ddl.go inline,
-// checkPrimaryKeyPartType for ALTER, build_index_util.go for table-level), so this
-// is defense-in-depth: it keeps checkPKDup from reaching its default panic if a
-// narrow-vector pk ever arrives here.
-func checkPKDupArray[T types.ArrayElement](
-	mp map[any]bool,
-	t *types.Type,
-	pk *vector.Vector,
-	start, count int) (bool, string) {
-	nsp := pk.GetNulls()
-	for i := start; i < start+count; i++ {
-		if nsp.Contains(uint64(i)) {
-			continue
-		}
-		v := types.ArrayToString[T](vector.GetArrayAt[T](pk, i))
-		if _, ok := mp[v]; ok {
-			entry := common.TypeStringValue(*t, pk.GetBytesAt(i), false)
-			return true, entry
-		}
-		mp[v] = true
-	}
-	return false, ""
-}
-
 func checkPKDup(
 	mp map[any]bool,
 	pk *vector.Vector,
 	start, count int) (bool, string) {
 	colType := pk.GetType()
-	switch colType.Oid {
-	case types.T_bool:
-		vs := vector.MustFixedColNoTypeCheck[bool](pk)
-		return checkPKDupGeneric[bool](mp, colType, pk, vs, start, count)
-	case types.T_bit:
-		vs := vector.MustFixedColNoTypeCheck[uint64](pk)
-		return checkPKDupGeneric[uint64](mp, colType, pk, vs, start, count)
-	case types.T_int8:
-		vs := vector.MustFixedColNoTypeCheck[int8](pk)
-		return checkPKDupGeneric[int8](mp, colType, pk, vs, start, count)
-	case types.T_int16:
-		vs := vector.MustFixedColNoTypeCheck[int16](pk)
-		return checkPKDupGeneric[int16](mp, colType, pk, vs, start, count)
-	case types.T_int32:
-		vs := vector.MustFixedColNoTypeCheck[int32](pk)
-		return checkPKDupGeneric[int32](mp, colType, pk, vs, start, count)
-	case types.T_int64:
-		vs := vector.MustFixedColNoTypeCheck[int64](pk)
-		return checkPKDupGeneric[int64](mp, colType, pk, vs, start, count)
-	case types.T_uint8:
-		vs := vector.MustFixedColNoTypeCheck[uint8](pk)
-		return checkPKDupGeneric[uint8](mp, colType, pk, vs, start, count)
-	case types.T_uint16:
-		vs := vector.MustFixedColNoTypeCheck[uint16](pk)
-		return checkPKDupGeneric[uint16](mp, colType, pk, vs, start, count)
-	case types.T_uint32:
-		vs := vector.MustFixedColNoTypeCheck[uint32](pk)
-		return checkPKDupGeneric[uint32](mp, colType, pk, vs, start, count)
-	case types.T_uint64:
-		vs := vector.MustFixedColNoTypeCheck[uint64](pk)
-		return checkPKDupGeneric[uint64](mp, colType, pk, vs, start, count)
-	case types.T_decimal64:
-		vs := vector.MustFixedColNoTypeCheck[types.Decimal64](pk)
-		return checkPKDupGeneric[types.Decimal64](mp, colType, pk, vs, start, count)
-	case types.T_decimal128:
-		vs := vector.MustFixedColNoTypeCheck[types.Decimal128](pk)
-		return checkPKDupGeneric[types.Decimal128](mp, colType, pk, vs, start, count)
-	case types.T_uuid:
-		vs := vector.MustFixedColNoTypeCheck[types.Uuid](pk)
-		return checkPKDupGeneric[types.Uuid](mp, colType, pk, vs, start, count)
-	case types.T_float32:
-		vs := vector.MustFixedColNoTypeCheck[float32](pk)
-		return checkPKDupGeneric[float32](mp, colType, pk, vs, start, count)
-	case types.T_float64:
-		vs := vector.MustFixedColNoTypeCheck[float64](pk)
-		return checkPKDupGeneric[float64](mp, colType, pk, vs, start, count)
-	case types.T_date:
-		vs := vector.MustFixedColNoTypeCheck[types.Date](pk)
-		return checkPKDupGeneric[types.Date](mp, colType, pk, vs, start, count)
-	case types.T_timestamp:
-		vs := vector.MustFixedColNoTypeCheck[types.Timestamp](pk)
-		return checkPKDupGeneric[types.Timestamp](mp, colType, pk, vs, start, count)
-	case types.T_time:
-		vs := vector.MustFixedColNoTypeCheck[types.Time](pk)
-		return checkPKDupGeneric[types.Time](mp, colType, pk, vs, start, count)
-	case types.T_datetime:
-		vs := vector.MustFixedColNoTypeCheck[types.Datetime](pk)
-		return checkPKDupGeneric[types.Datetime](mp, colType, pk, vs, start, count)
-	case types.T_enum:
-		vs := vector.MustFixedColNoTypeCheck[types.Enum](pk)
-		return checkPKDupGeneric[types.Enum](mp, colType, pk, vs, start, count)
-	case types.T_TS:
-		vs := vector.MustFixedColNoTypeCheck[types.TS](pk)
-		return checkPKDupGeneric[types.TS](mp, colType, pk, vs, start, count)
-	case types.T_Rowid:
-		vs := vector.MustFixedColNoTypeCheck[types.Rowid](pk)
-		return checkPKDupGeneric[types.Rowid](mp, colType, pk, vs, start, count)
-	case types.T_Blockid:
-		vs := vector.MustFixedColNoTypeCheck[types.Blockid](pk)
-		return checkPKDupGeneric[types.Blockid](mp, colType, pk, vs, start, count)
-	case types.T_char, types.T_varchar, types.T_json,
-		types.T_binary, types.T_varbinary, types.T_blob, types.T_text, types.T_datalink:
-		nsp := pk.GetNulls()
-		for i := start; i < start+count; i++ {
-			if nsp.Contains(uint64(i)) {
-				continue
-			}
-			v := pk.UnsafeGetStringAt(i)
-			if _, ok := mp[v]; ok {
-				entry := common.TypeStringValue(*colType, []byte(v), false)
-				return true, entry
-			}
-			mp[v] = true
+	if !vector.SupportsAny(colType.Oid) {
+		panic(moerr.NewInternalErrorNoCtxf("%s not supported", colType.String()))
+	}
+	for i := start; i < start+count; i++ {
+		// SQL standard: NULL != NULL, skip NULLs from duplicate check
+		if pk.IsNull(uint64(i)) {
+			continue
 		}
-	case types.T_array_float32:
-		nsp := pk.GetNulls()
-		for i := start; i < start+count; i++ {
-			if nsp.Contains(uint64(i)) {
-				continue
-			}
-			v := types.ArrayToString[float32](vector.GetArrayAt[float32](pk, i))
-			if _, ok := mp[v]; ok {
-				entry := common.TypeStringValue(*colType, pk.GetBytesAt(i), false)
-				return true, entry
-			}
-			mp[v] = true
+		key := vector.RowKey(pk, i)
+		if _, ok := mp[key]; ok {
+			return true, common.TypeStringValue(*colType, vector.GetAny(pk, i, false), false)
 		}
-	case types.T_array_float64:
-		nsp := pk.GetNulls()
-		for i := start; i < start+count; i++ {
-			if nsp.Contains(uint64(i)) {
-				continue
-			}
-			v := types.ArrayToString[float64](vector.GetArrayAt[float64](pk, i))
-			if _, ok := mp[v]; ok {
-				entry := common.TypeStringValue(*colType, pk.GetBytesAt(i), false)
-				return true, entry
-			}
-			mp[v] = true
-		}
-	case types.T_array_bf16:
-		if found, entry := checkPKDupArray[types.BF16](mp, colType, pk, start, count); found {
-			return true, entry
-		}
-	case types.T_array_float16:
-		if found, entry := checkPKDupArray[types.Float16](mp, colType, pk, start, count); found {
-			return true, entry
-		}
-	case types.T_array_int8:
-		if found, entry := checkPKDupArray[int8](mp, colType, pk, start, count); found {
-			return true, entry
-		}
-	case types.T_array_uint8:
-		if found, entry := checkPKDupArray[uint8](mp, colType, pk, start, count); found {
-			return true, entry
-		}
-	default:
-		panic(moerr.NewInternalErrorNoCtxf("%s not supported", pk.GetType().String()))
+		mp[key] = true
 	}
 	return false, ""
 }
@@ -1003,9 +849,9 @@ func (txn *Transaction) checkDup(ctx context.Context) error {
 			if e.pkCheckReady {
 				index := e.pkCheckPos
 				if index >= 0 {
-					if index >= len(e.bat.Vecs) || index >= len(e.bat.Attrs) {
+					if index >= len(e.bat.Vecs) || index >= len(e.attrs) {
 						logutil.Warnf("pk check pos out of range, database:%s, table:%s, pos:%d, attrs:%v",
-							e.databaseName, e.tableName, index, e.bat.Attrs)
+							e.databaseName, e.tableName, index, e.attrs)
 						fallbackToLegacy = true
 					} else {
 						if _, ok := insertPks[e.tableId]; !ok {
@@ -1024,7 +870,7 @@ func (txn *Transaction) checkDup(ctx context.Context) error {
 								e.databaseName,
 								e.tableName,
 								"write-entry")
-							return moerr.NewDuplicateEntryNoCtx(pk, e.bat.Attrs[index])
+							return moerr.NewDuplicateEntryNoCtx(pk, e.attrs[index])
 						}
 					}
 				}
@@ -1034,6 +880,7 @@ func (txn *Transaction) checkDup(ctx context.Context) error {
 			}
 
 			bat := e.bat
+			attrs := e.attrs
 			index, err := legacyPKIndex(e)
 			if err != nil {
 				return err
@@ -1041,10 +888,10 @@ func (txn *Transaction) checkDup(ctx context.Context) error {
 			if index != -1 {
 				if *bat.Vecs[0].GetType() == types.T_Rowid.ToType() {
 					bat2 := batch.NewWithSize(len(bat.Vecs) - 1)
-					bat2.SetAttributes(bat.Attrs[1:])
 					bat2.Vecs = bat.Vecs[1:]
 					bat2.SetRowCount(bat.Vecs[0].Length())
 					bat = bat2
+					attrs = attrs[1:]
 				}
 				if _, ok := insertPks[e.tableId]; !ok {
 					insertPks[e.tableId] = make(map[any]bool)
@@ -1062,7 +909,7 @@ func (txn *Transaction) checkDup(ctx context.Context) error {
 						e.databaseName,
 						e.tableName,
 						"legacy-tabledef")
-					return moerr.NewDuplicateEntryNoCtx(pk, bat.Attrs[index])
+					return moerr.NewDuplicateEntryNoCtx(pk, attrs[index])
 				}
 			}
 			continue
@@ -1073,9 +920,9 @@ func (txn *Transaction) checkDup(ctx context.Context) error {
 			if e.pkCheckReady {
 				index := e.pkCheckPos
 				if index >= 0 {
-					if index >= len(e.bat.Vecs) || index >= len(e.bat.Attrs) {
+					if index >= len(e.bat.Vecs) || index >= len(e.attrs) {
 						logutil.Warnf("pk check pos out of range, database:%s, table:%s, pos:%d, attrs:%v",
-							e.databaseName, e.tableName, index, e.bat.Attrs)
+							e.databaseName, e.tableName, index, e.attrs)
 						fallbackToLegacy = true
 					} else {
 						if _, ok := delPks[e.tableId]; !ok {
@@ -1094,7 +941,7 @@ func (txn *Transaction) checkDup(ctx context.Context) error {
 								e.databaseName,
 								e.tableName,
 								"write-entry")
-							return moerr.NewDuplicateEntryNoCtx(pk, e.bat.Attrs[index])
+							return moerr.NewDuplicateEntryNoCtx(pk, e.attrs[index])
 						}
 					}
 				}
@@ -1129,7 +976,7 @@ func (txn *Transaction) checkDup(ctx context.Context) error {
 						e.databaseName,
 						e.tableName,
 						"legacy-tabledef")
-					return moerr.NewDuplicateEntryNoCtx(pk, e.bat.Attrs[1])
+					return moerr.NewDuplicateEntryNoCtx(pk, e.attrs[1])
 				}
 			}
 		}
@@ -2833,7 +2680,6 @@ func (txn *Transaction) dumpInsertBatchLocked(
 		bat := txn.writes[i].bat
 		// skip rowid
 		newBatch := batch.NewWithSize(len(bat.Vecs) - 1)
-		newBatch.SetAttributes(bat.Attrs[1:])
 		newBatch.Vecs = bat.Vecs[1:]
 		newBatch.SetRowCount(bat.Vecs[0].Length())
 		mp[tbKey] = append(mp[tbKey], newBatch)
@@ -2974,6 +2820,7 @@ func (txn *Transaction) dumpInsertBatchLocked(
 			table.tableName,
 			fileName,
 			bat,
+			catalog.ObjectInsertAttrs,
 			table.getTxn().tnStores[0],
 			tbKey.autoIncrEpoch,
 			tbKey.autoIncrEpochKnown,
@@ -3093,7 +2940,6 @@ func (txn *Transaction) dumpDeleteBatchLocked(
 		bat := txn.writes[i].bat
 
 		newBat := batch.NewWithSize(len(bat.Vecs))
-		newBat.SetAttributes(bat.Attrs)
 		newBat.Vecs = bat.Vecs
 		newBat.SetRowCount(bat.Vecs[0].Length())
 
@@ -3241,6 +3087,7 @@ func (txn *Transaction) dumpDeleteBatchLocked(
 			table.tableName,
 			fileName,
 			bat,
+			catalog.ObjectDeleteAttrs,
 			table.getTxn().tnStores[0],
 			tbKey.autoIncrEpoch,
 			tbKey.autoIncrEpochKnown,
@@ -3454,6 +3301,7 @@ func (txn *Transaction) resolvePKCheckPosForWrite(
 	databaseName, tableName string,
 	tableId uint64,
 	bat *batch.Batch,
+	attrs []string,
 ) (int, bool, error) {
 	if bat == nil || bat.RowCount() == 0 {
 		return -1, true, nil
@@ -3496,19 +3344,19 @@ func (txn *Transaction) resolvePKCheckPosForWrite(
 		return 1, true, nil
 	}
 
-	for i, attr := range bat.Attrs {
+	for i, attr := range attrs {
 		if attr == pkName {
 			return i, true, nil
 		}
 	}
-	for i, attr := range bat.Attrs {
+	for i, attr := range attrs {
 		if strings.EqualFold(attr, pkName) {
 			return i, true, nil
 		}
 	}
 
 	logutil.Warnf("pk column %s not found in write attrs, database:%s, table:%s, attrs:%v",
-		pkName, databaseName, tableName, bat.Attrs)
+		pkName, databaseName, tableName, attrs)
 	return -1, false, nil
 }
 
@@ -3579,10 +3427,11 @@ func (txn *Transaction) WriteFileLocked(
 	tableName string,
 	fileName string,
 	inputBat *batch.Batch,
+	attrs []string,
 	tnStore DNStore,
 ) (err error) {
 	return txn.writeFileLockedWithAutoIncrEpochKnown(typ, accountId, databaseId, tableId,
-		databaseName, tableName, fileName, inputBat, tnStore, 0, false)
+		databaseName, tableName, fileName, inputBat, attrs, tnStore, 0, false)
 }
 
 func (txn *Transaction) writeFileLockedWithAutoIncrEpoch(
@@ -3594,11 +3443,12 @@ func (txn *Transaction) writeFileLockedWithAutoIncrEpoch(
 	tableName string,
 	fileName string,
 	inputBat *batch.Batch,
+	attrs []string,
 	tnStore DNStore,
 	autoIncrEpoch uint32,
 ) (err error) {
 	return txn.writeFileLockedWithAutoIncrEpochKnown(typ, accountId, databaseId, tableId,
-		databaseName, tableName, fileName, inputBat, tnStore, autoIncrEpoch, true)
+		databaseName, tableName, fileName, inputBat, attrs, tnStore, autoIncrEpoch, true)
 }
 
 // stagedWorkspaceRecord holds one S3 metadata record between its
@@ -3618,6 +3468,7 @@ type stagedWorkspaceRecord struct {
 	tableName          string
 	fileName           string
 	bat                *batch.Batch
+	attrs              []string
 	tnStore            DNStore
 	skipTransfer       bool
 	autoIncrEpoch      uint32
@@ -3686,6 +3537,7 @@ func (txn *Transaction) stageWorkspaceRecordLocked(
 	tableName string,
 	fileName string,
 	inputBat *batch.Batch,
+	attrs []string,
 	tnStore DNStore,
 	autoIncrEpoch uint32,
 	autoIncrEpochKnown bool,
@@ -3745,6 +3597,7 @@ func (txn *Transaction) stageWorkspaceRecordLocked(
 		tableName:          tableName,
 		fileName:           fileName,
 		bat:                copied,
+		attrs:              slices.Clone(attrs),
 		tnStore:            tnStore,
 		skipTransfer:       skipTransfer,
 		autoIncrEpoch:      autoIncrEpoch,
@@ -3794,6 +3647,7 @@ func (txn *Transaction) publishStagedWorkspaceRecordLocked(s *stagedWorkspaceRec
 		databaseName:       s.databaseName,
 		fileName:           s.fileName,
 		bat:                s.bat,
+		attrs:              s.attrs,
 		tnStore:            s.tnStore,
 		pkCheckPos:         -1,
 		pkCheckReady:       true,
@@ -3835,12 +3689,13 @@ func (txn *Transaction) writeFileLockedWithAutoIncrEpochKnown(
 	tableName string,
 	fileName string,
 	inputBat *batch.Batch,
+	attrs []string,
 	tnStore DNStore,
 	autoIncrEpoch uint32,
 	autoIncrEpochKnown bool,
 ) (err error) {
 	stagedRec, err := txn.stageWorkspaceRecordLocked(typ, accountId, databaseId, tableId,
-		databaseName, tableName, fileName, inputBat, tnStore,
+		databaseName, tableName, fileName, inputBat, attrs, tnStore,
 		autoIncrEpoch, autoIncrEpochKnown, false)
 	if err != nil {
 		return err
@@ -4360,10 +4215,11 @@ func (txn *Transaction) WriteFileLockedSkipTransfer(
 	tableName string,
 	fileName string,
 	inputBat *batch.Batch,
+	attrs []string,
 	tnStore DNStore,
 ) (err error) {
 	return txn.writeFileLockedSkipTransferWithAutoIncrEpochKnown(typ, accountId, databaseId, tableId,
-		databaseName, tableName, fileName, inputBat, tnStore, 0, false)
+		databaseName, tableName, fileName, inputBat, attrs, tnStore, 0, false)
 }
 
 func (txn *Transaction) writeFileLockedSkipTransferWithAutoIncrEpoch(
@@ -4375,11 +4231,12 @@ func (txn *Transaction) writeFileLockedSkipTransferWithAutoIncrEpoch(
 	tableName string,
 	fileName string,
 	inputBat *batch.Batch,
+	attrs []string,
 	tnStore DNStore,
 	autoIncrEpoch uint32,
 ) (err error) {
 	return txn.writeFileLockedSkipTransferWithAutoIncrEpochKnown(typ, accountId, databaseId, tableId,
-		databaseName, tableName, fileName, inputBat, tnStore, autoIncrEpoch, true)
+		databaseName, tableName, fileName, inputBat, attrs, tnStore, autoIncrEpoch, true)
 }
 
 func (txn *Transaction) writeFileLockedSkipTransferWithAutoIncrEpochKnown(
@@ -4391,6 +4248,7 @@ func (txn *Transaction) writeFileLockedSkipTransferWithAutoIncrEpochKnown(
 	tableName string,
 	fileName string,
 	inputBat *batch.Batch,
+	attrs []string,
 	tnStore DNStore,
 	autoIncrEpoch uint32,
 	autoIncrEpochKnown bool,
@@ -4402,7 +4260,7 @@ func (txn *Transaction) writeFileLockedSkipTransferWithAutoIncrEpochKnown(
 	// counting commits so a failed copy leaves the object reachable for
 	// the unwinding retainer.
 	stagedRec, err := txn.stageWorkspaceRecordLocked(typ, accountId, databaseId, tableId,
-		databaseName, tableName, fileName, inputBat, tnStore,
+		databaseName, tableName, fileName, inputBat, attrs, tnStore,
 		autoIncrEpoch, autoIncrEpochKnown, true)
 	if err != nil {
 		return err
@@ -4422,10 +4280,11 @@ func (txn *Transaction) WriteFile(
 	tableName string,
 	fileName string,
 	bat *batch.Batch,
+	attrs []string,
 	tnStore DNStore,
 ) error {
 	return txn.writeFileWithAutoIncrEpochKnown(typ, accountId, databaseId, tableId,
-		databaseName, tableName, fileName, bat, tnStore, 0, false)
+		databaseName, tableName, fileName, bat, attrs, tnStore, 0, false)
 }
 
 func (txn *Transaction) writeFileWithAutoIncrEpoch(
@@ -4437,11 +4296,12 @@ func (txn *Transaction) writeFileWithAutoIncrEpoch(
 	tableName string,
 	fileName string,
 	bat *batch.Batch,
+	attrs []string,
 	tnStore DNStore,
 	autoIncrEpoch uint32,
 ) error {
 	return txn.writeFileWithAutoIncrEpochKnown(typ, accountId, databaseId, tableId,
-		databaseName, tableName, fileName, bat, tnStore, autoIncrEpoch, true)
+		databaseName, tableName, fileName, bat, attrs, tnStore, autoIncrEpoch, true)
 }
 
 func (txn *Transaction) writeFileWithAutoIncrEpochKnown(
@@ -4453,6 +4313,7 @@ func (txn *Transaction) writeFileWithAutoIncrEpochKnown(
 	tableName string,
 	fileName string,
 	bat *batch.Batch,
+	attrs []string,
 	tnStore DNStore,
 	autoIncrEpoch uint32,
 	autoIncrEpochKnown bool,
@@ -4470,6 +4331,7 @@ func (txn *Transaction) writeFileWithAutoIncrEpochKnown(
 		tableName,
 		fileName,
 		bat,
+		attrs,
 		tnStore,
 		autoIncrEpoch,
 		autoIncrEpochKnown,
@@ -4488,13 +4350,20 @@ func (txn *Transaction) deleteBatch(
 	txn.beginCatalogMutation()
 	defer txn.endCatalogMutation()
 	var (
-		mp             = make(map[types.Rowid]uint8)
-		deleteBlkId    = make(map[types.Blockid]bool)
-		rowids         = vector.MustFixedColWithTypeCheck[types.Rowid](bat.GetVector(0))
-		min1           = uint32(math.MaxUint32)
-		max1           = uint32(0)
-		cnRowIdOffsets = make([]int64, 0, len(rowids))
+		mp          = make(map[types.Rowid]uint8)
+		deleteBlkId = make(map[types.Blockid]bool)
+		rowids      = vector.MustFixedColWithTypeCheck[types.Rowid](bat.GetVector(0))
+		min1        = uint32(math.MaxUint32)
+		max1        = uint32(0)
+		// Rows removed from bat: first the CN-written rows, then the rows
+		// that delete uncommitted workspace writes.
+		dels bitmap.Bitmap
 	)
+	dels.Init(batMP)
+	defer dels.Free()
+	if err := dels.InitWithSize(int64(len(rowids)), batMP); err != nil {
+		return bat, err
+	}
 	server := colexec.MustGetServer(txn.engine.service)
 
 	for i, rowid := range rowids {
@@ -4506,7 +4375,7 @@ func (txn *Transaction) deleteBatch(
 
 		if server.GetCnSegmentType(rowid.BorrowSegmentID(), tableId, txn.op.Txn().ID) == colexec.TxnWorkspaceUnCommitType {
 			txn.deletedBlocks.addDeletedBlocks(tableId, &blkid, []int64{int64(rowOffset)})
-			cnRowIdOffsets = append(cnRowIdOffsets, int64(i))
+			dels.Add(uint64(i))
 			continue
 		}
 
@@ -4520,24 +4389,25 @@ func (txn *Transaction) deleteBatch(
 		// update workspace
 	}
 	// cn rowId antiShrink
-	if err := bat.Shrink(cnRowIdOffsets, true, batMP); err != nil {
+	if err := bat.ShrinkByMask(&dels, true, 0, batMP); err != nil {
 		return bat, err
 	}
 	if bat.RowCount() == 0 {
 		return bat, nil
 	}
-	var sels []int64
-	txn.deleteTableWrites(databaseId, tableId, sels, deleteBlkId, min1, max1, mp)
+	txn.deleteTableWrites(databaseId, tableId, nil, deleteBlkId, min1, max1, mp)
 
-	sels = sels[:0]
 	rowids = vector.MustFixedColWithTypeCheck[types.Rowid](bat.GetVector(0))
+	if err := dels.InitWithSize(int64(len(rowids)), batMP); err != nil {
+		return bat, err
+	}
 	for k, rowid := range rowids {
-		// put rowid to be deleted into sels.
+		// mark the rowids deleted in the workspace.
 		if mp[rowid] != 0 {
-			sels = append(sels, int64(k))
+			dels.Add(uint64(k))
 		}
 	}
-	if err := bat.Shrink(sels, true, batMP); err != nil {
+	if err := bat.ShrinkByMask(&dels, true, 0, batMP); err != nil {
 		return bat, err
 	}
 	return bat, nil
@@ -4600,7 +4470,7 @@ func (txn *Transaction) deleteTableWrites(
 		}
 
 		// skip BlockMeta
-		if entry.bat.Attrs[0] == catalog.BlockMeta_BlockInfo {
+		if entry.attrs[0] == catalog.BlockMeta_BlockInfo {
 			continue
 		}
 
@@ -4735,8 +4605,8 @@ func (txn *Transaction) mergeTxnWorkspaceLocked(ctx context.Context) error {
 
 	for i, e := range txn.writes {
 		if e.bat == nil || e.bat.IsEmpty() ||
-			e.bat.Attrs[0] == catalog.BlockMeta_BlockInfo || // inserts object
-			e.bat.Attrs[0] == catalog.ObjectMeta_ObjectStats { // deletes object
+			e.attrs[0] == catalog.BlockMeta_BlockInfo || // inserts object
+			e.attrs[0] == catalog.ObjectMeta_ObjectStats { // deletes object
 			continue
 		}
 
@@ -4817,7 +4687,7 @@ func (txn *Transaction) mergeTxnWorkspaceLocked(ctx context.Context) error {
 				firstColumn = 1
 			}
 			payload := batch.NewWithSize(0)
-			payload.Vecs, payload.Attrs = a.bat.Vecs[firstColumn:], a.bat.Attrs[firstColumn:]
+			payload.Vecs = a.bat.Vecs[firstColumn:]
 			payload.SetRowCount(a.bat.RowCount())
 			payload.Recursive, payload.ShuffleIDX = a.bat.Recursive, a.bat.ShuffleIDX
 			staged, dupErr := txn.copyWorkspaceBatch(payload)
@@ -4829,7 +4699,7 @@ func (txn *Transaction) mergeTxnWorkspaceLocked(ctx context.Context) error {
 			}
 			for _, j := range sources {
 				source := txn.writes[j].bat
-				payload.Vecs, payload.Attrs = source.Vecs[firstColumn:], source.Attrs[firstColumn:]
+				payload.Vecs = source.Vecs[firstColumn:]
 				payload.SetRowCount(source.RowCount())
 				if _, aerr := staged.Append(ctx, txn.workspaceMP(), payload); aerr != nil {
 					staged.Clean(mp)
@@ -4842,7 +4712,7 @@ func (txn *Transaction) mergeTxnWorkspaceLocked(ctx context.Context) error {
 			if rowIdVector != nil {
 				// All fallible work is complete. The staged batch becomes the
 				// sole owner; no old rowid was copied, appended or overwritten.
-				staged.InsertVector(0, objectio.PhysicalAddr_Attr, rowIdVector)
+				staged.InsertVector(0, rowIdVector)
 				staged.SetRowCount(rowCount) // also handles a rowid-only batch
 				rowIdVector = nil
 			}
@@ -5059,6 +4929,7 @@ func (txn *Transaction) publishStagedRepublicationLocked(
 		databaseName:       r.databaseName,
 		fileName:           r.name,
 		bat:                r.bat,
+		attrs:              catalog.ObjectInsertAttrs,
 		tnStore:            r.tnStore,
 		pkCheckPos:         -1,
 		pkCheckReady:       true,
@@ -5213,7 +5084,7 @@ func (txn *Transaction) compactDeletionOnObjsLocked(ctx context.Context) error {
 		}
 
 		if entry.typ != INSERT ||
-			entry.bat.Attrs[0] != catalog.BlockMeta_BlockInfo {
+			entry.attrs[0] != catalog.BlockMeta_BlockInfo {
 			continue
 		}
 
@@ -5433,6 +5304,7 @@ func (txn *Transaction) compactDeletionOnObjsLocked(ctx context.Context) error {
 			r.writeName,
 			r.fileName,
 			r.bat,
+			catalog.ObjectInsertAttrs,
 			txn.tnStores[0],
 			r.tbKey.autoIncrEpoch,
 			r.tbKey.autoIncrEpochKnown,
@@ -5586,7 +5458,7 @@ func collectObjectStatsFromEntry(entry Entry) []objectio.ObjectStats {
 	}
 
 	statsIdx := -1
-	for i, attr := range entry.bat.Attrs {
+	for i, attr := range entry.attrs {
 		if attr == catalog.ObjectMeta_ObjectStats {
 			statsIdx = i
 			break
@@ -5869,14 +5741,14 @@ func (txn *Transaction) pendingCreatedDatabaseWrites() map[databaseKey]uint64 {
 // to TN.  It intentionally derives identity from tuple data instead of Entry.note:
 // notes are diagnostic metadata and must not be able to certify a wrong tenant,
 // name, or allocated database ID.
-func consumeCreatedDatabaseWrites(pending map[databaseKey]uint64, bat *batch.Batch) {
+func consumeCreatedDatabaseWrites(pending map[databaseKey]uint64, bat *batch.Batch, attrs []string) {
 	if len(pending) == 0 || bat == nil || bat.RowCount() == 0 {
 		return
 	}
 
 	findAttr := func(name string) int {
-		for i := range bat.Attrs {
-			if bat.Attrs[i] == name {
+		for i := range attrs {
+			if attrs[i] == name {
 				return i
 			}
 		}
@@ -5934,6 +5806,7 @@ func missingCreatedDatabaseWriteError(ctx context.Context, pending map[databaseK
 }
 
 func (txn *Transaction) FinalizeCommit(ctx context.Context) {
+	txn.releaseCommitPayload()
 	if txn.isCCPRTxn && txn.engine.ccprTxnCache != nil {
 		txn.engine.ccprTxnCache.OnTxnCommit(txn.op.Txn().ID)
 	}
@@ -5962,6 +5835,7 @@ func (txn *Transaction) FinalizeCommit(ctx context.Context) {
 }
 
 func (txn *Transaction) FinalizeCommitWithUnknownResult(ctx context.Context) {
+	txn.releaseCommitPayload()
 	if txn.isCCPRTxn && txn.engine.ccprTxnCache != nil {
 		txn.engine.ccprTxnCache.OnTxnUnknownResult(txn.op.Txn().ID)
 	}
@@ -6155,6 +6029,7 @@ func skipTransfer(ctx context.Context, txn *Transaction) bool {
 }
 
 func (txn *Transaction) Rollback(ctx context.Context) error {
+	txn.releaseCommitPayload()
 	txn.beginCatalogMutation()
 	defer txn.endCatalogMutation()
 	if !txn.ReadOnly() && len(txn.writes) > 0 {

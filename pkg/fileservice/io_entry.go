@@ -77,7 +77,7 @@ func (i *IOEntry) readFromThen(ctx context.Context, from io.Reader, allocator Ca
 	}
 	defer finally(&err)
 
-	r := io.LimitReader(from, i.Size)
+	r := io.LimitReader(ReadWaitTrackerFromContext(ctx).wrapReader(from), i.Size)
 	LogEvent(ctx, str_io_readfull_begin)
 	n, err := io.ReadFull(r, i.Data)
 	LogEvent(ctx, str_io_readfull_end)

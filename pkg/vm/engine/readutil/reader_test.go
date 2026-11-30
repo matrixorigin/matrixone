@@ -17,6 +17,7 @@ package readutil
 import (
 	"context"
 	"errors"
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"math"
 	"sync/atomic"
 	"testing"
@@ -101,9 +102,11 @@ func (s *singleInMemoryVectorSource) Next(
 }
 
 func (*singleInMemoryVectorSource) ApplyTombstones(
-	context.Context, *objectio.Blockid, []int64, engine.TombstoneApplyPolicy,
-) ([]int64, error) {
-	return nil, nil
+	_ context.Context, _ *objectio.Blockid, rows *bitmap.Bitmap, _ engine.TombstoneApplyPolicy,
+) error {
+	// The old fake returned no rows left: every row is deleted.
+	rows.Clear()
+	return nil
 }
 func (*singleInMemoryVectorSource) GetTombstones(
 	context.Context, *objectio.Blockid,
@@ -164,10 +167,10 @@ func (s *singlePersistedBlockSource) Next(
 func (*singlePersistedBlockSource) ApplyTombstones(
 	_ context.Context,
 	_ *objectio.Blockid,
-	rows []int64,
+	_ *bitmap.Bitmap,
 	_ engine.TombstoneApplyPolicy,
-) ([]int64, error) {
-	return rows, nil
+) error {
+	return nil
 }
 
 func (*singlePersistedBlockSource) GetTombstones(
@@ -199,12 +202,14 @@ func (*readerOwnershipDataSource) Next(
 }
 
 func (*readerOwnershipDataSource) ApplyTombstones(
-	context.Context,
-	*objectio.Blockid,
-	[]int64,
-	engine.TombstoneApplyPolicy,
-) ([]int64, error) {
-	return nil, nil
+	_ context.Context,
+	_ *objectio.Blockid,
+	rows *bitmap.Bitmap,
+	_ engine.TombstoneApplyPolicy,
+) error {
+	// The old fake returned no rows left: every row is deleted.
+	rows.Clear()
+	return nil
 }
 
 func (*readerOwnershipDataSource) GetTombstones(
@@ -476,7 +481,10 @@ func TestReaderAppliesInMemoryFilterBeforeVectorTopK(t *testing.T) {
 					sels = append(sels, int64(pos))
 				}
 			}
-			require.NoError(t, bat.Shrink(sels, false, queryMP))
+			for _, vec := range bat.Vecs {
+				require.NoError(t, vec.ShrinkByRows(sels, queryMP))
+			}
+			bat.SetRowCount(len(sels))
 			return engine.ReaderFilterResult{Sels: sels}, nil
 		}},
 		testVectorTopKParam(1, 1),
@@ -849,14 +857,14 @@ func TestMergeReaderReadWithFilterAndTopKDelegatesAndFallsBack(t *testing.T) {
 		reader := NewMergeReader([]engine.Reader{child})
 
 		isEnd, topKApplied, err := reader.ReadWithFilterAndTopK(
-			context.Background(), nil, nil, &engine.ReaderFilterRequest{Apply: filter}, nil, nil, batch.New(nil),
+			context.Background(), nil, nil, &engine.ReaderFilterRequest{Apply: filter}, nil, nil, batch.NewWithSize(0),
 		)
 		require.NoError(t, err)
 		require.False(t, isEnd)
 		require.True(t, topKApplied)
 
 		isEnd, topKApplied, err = reader.ReadWithFilterAndTopK(
-			context.Background(), nil, nil, &engine.ReaderFilterRequest{Apply: filter}, nil, nil, batch.New(nil),
+			context.Background(), nil, nil, &engine.ReaderFilterRequest{Apply: filter}, nil, nil, batch.NewWithSize(0),
 		)
 		require.NoError(t, err)
 		require.True(t, isEnd)
@@ -871,7 +879,7 @@ func TestMergeReaderReadWithFilterAndTopKDelegatesAndFallsBack(t *testing.T) {
 		}
 		reader := NewMergeReader([]engine.Reader{child})
 		isEnd, topKApplied, err := reader.ReadWithFilterAndTopK(
-			context.Background(), nil, nil, &engine.ReaderFilterRequest{Apply: filter}, nil, nil, batch.New(nil),
+			context.Background(), nil, nil, &engine.ReaderFilterRequest{Apply: filter}, nil, nil, batch.NewWithSize(0),
 		)
 		require.NoError(t, err)
 		require.False(t, isEnd)
@@ -884,7 +892,7 @@ func TestMergeReaderReadWithFilterAndTopKDelegatesAndFallsBack(t *testing.T) {
 		child := &countingReader{rows: 1, closeCount: &closeCount}
 		reader := NewMergeReader([]engine.Reader{child})
 		isEnd, topKApplied, err := reader.ReadWithFilterAndTopK(
-			context.Background(), nil, nil, &engine.ReaderFilterRequest{Apply: filter}, nil, nil, batch.New(nil),
+			context.Background(), nil, nil, &engine.ReaderFilterRequest{Apply: filter}, nil, nil, batch.NewWithSize(0),
 		)
 		require.NoError(t, err)
 		require.False(t, isEnd)
@@ -899,7 +907,7 @@ func TestMergeReaderReadWithFilterAndTopKDelegatesAndFallsBack(t *testing.T) {
 		}
 		reader := NewMergeReader([]engine.Reader{child})
 		_, _, err := reader.ReadWithFilterAndTopK(
-			context.Background(), nil, nil, &engine.ReaderFilterRequest{Apply: filter}, nil, nil, batch.New(nil),
+			context.Background(), nil, nil, &engine.ReaderFilterRequest{Apply: filter}, nil, nil, batch.NewWithSize(0),
 		)
 		require.ErrorIs(t, err, readErr)
 		require.Equal(t, int32(1), atomic.LoadInt32(&closeCount))
@@ -1185,7 +1193,7 @@ func testReaderTemporalResidualAfterOptionalPKFilter(t *testing.T, reverse bool)
 							selected = append(selected, int64(i))
 						}
 					}
-					if err := bat.Vecs[0].Shrink(selected, false, proc.Mp()); err != nil {
+					if err := bat.Vecs[0].ShrinkByRows(selected, proc.Mp()); err != nil {
 						return engine.ReaderFilterResult{}, err
 					}
 					bat.SetRowCount(len(selected))

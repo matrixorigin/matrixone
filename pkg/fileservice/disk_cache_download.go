@@ -464,10 +464,13 @@ func (o *objectDownload) waitFor(ctx context.Context, off, end int64) (int64, bo
 		ch := o.waiters.add(off, end)
 		o.mu.Unlock()
 		done := o.idle.wait()
+		wait := ReadWaitTrackerFromContext(ctx)
+		start := wait.Start()
 		select {
 		case <-ch:
 		case <-ctx.Done():
 		}
+		wait.Stop(start)
 		done()
 		o.mu.Lock()
 		o.waiters.remove(ch)

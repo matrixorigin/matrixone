@@ -181,6 +181,12 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
   (the entry is then not cached). A waiting submitter holds nothing the publisher needs.
 - Only the publisher writes, renames or removes a published path. There are no path owners.
 - A whole object is cached as the range `[0, size)`; there is no separate whole-file name.
+  An object counts as cached whole (`IsWholeObjectCached`) when its cached ranges, one or
+  several, cover `[0, size)` for the size the disk cache knows; with no known size, it
+  does not (decision A, 2026-11-30).
+- A read's wait time (`ReadWaitTracker`) counts what the read itself blocks on: its own
+  requests, waits for a fill's bytes, its stream's waits for bytes and cache file opens and
+  reads. A fill or a stream's request runs apart from the read and records nothing.
 
 ### Deletes, eviction and close (decision)
 
@@ -256,11 +262,12 @@ So nothing waits in a cycle, whatever callers do.
 - **Ignored settings** (`disk-download-max-extra-wait`,
   `disk-prefetch-object-split-downloads`) are logged once per file service.
 - **A read racing a delete** may return "not found" or the deleted bytes, as on main.
-- **Paths written again** (audited on main, 2026-11-30). Table data, tombstones and
-  metadata are written under new names and deleted by GC. objectio `Sync` deletes and
-  writes again an object a rolled-back flush left behind, which no read has seen. A UDF
-  import deletes and writes its file again; its reads take the whole file into a writer,
-  which no cache keeps. The snapshot-upgrade decision file is replaced while readers are
+- **Paths written again** (audited on main, 2026-11-30; UDF rechecked after #29152).
+  Table data, tombstones and metadata are written under new names and deleted by GC.
+  objectio `Sync` deletes and writes again an object a rolled-back flush left behind,
+  which no read has seen. Python UDF artifacts and their admission slots are named by
+  their content and written once, never replaced; the older UDF import, which deleted and
+  wrote its file again, has no caller. The snapshot-upgrade decision file is replaced while readers are
   stopped. The SQL diff output and `LocalFS` `Replace`/`Mutator` change files that are not
   cached data. External files (stage, external tables, Iceberg) are assumed immutable.
 - **Deletes by another process are not seen.** An object deleted by another CN or

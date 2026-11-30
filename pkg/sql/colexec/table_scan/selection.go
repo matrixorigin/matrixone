@@ -24,23 +24,69 @@ import (
 )
 
 // selectionState lets the scan publish filtered blocks without copying them.
-// The reader keeps every column a read-only reference to the cache (pinned by
-// the scan's output batch until its next CleanOnlyData) and records the rows
-// the filter kept in rows. The scan's projection then runs on the physical
-// rows, masked to the selection, and the result either keeps the selection,
-// when the parent reads selected batches, or is compacted into compact, a
-// batch owned by the scan's pool. Either way it is valid until the next Call.
+// The reader keeps every column a read-only reference to the cache and records
+// the rows the filter kept as the output batch's own selection. The cache pins
+// belong to the scan's ReaderFilterRequest, the lender: the reader releases
+// them before it reuses the output batch for the next block, and the scan
+// releases them in Reset and Free. The scan's projection then runs on the
+// physical rows, masked to the selection, and the result either keeps the
+// selection, when the parent reads selected batches, or is compacted into
+// compact, a batch owned by the scan's pool. Either way it is valid until the
+// next Call.
 type selectionState struct {
 	// output is set by the parent's preparation (vm.SelectionProducer).
-	output   bool
-	rows     bitmap.Bitmap
-	mask     []bool
-	physical batch.Batch
-	compact  *batch.Batch
-	sels     []int64
+	output bool
+	// keep, pred and dep evaluate the reader filter's predicate chain over a
+	// block: keep is the result over the block's rows, pred one predicate's
+	// TRUE rows over the rows still kept, and dep the composition of the two.
+	// They are allocated from the process pool, kept across Reset and
+	// returned in free.
+	keep, pred, dep bitmap.Bitmap
+	physical        batch.Batch
+	compact         *batch.Batch
 	// uses is the reader column policy for selected reads: the columns the
 	// scan outputs are borrowed (ReaderColumnRetain) instead of copied.
 	uses []engine.ReaderColumnUse
+	// gather holds a selection decoded into row positions, for gathers of
+	// several columns: one decode serves every column, where UnionByMask
+	// scans the bitmap once per column. It is reused across blocks.
+	gather []int64
+}
+
+// minRowListColumns is the number of columns from which a gather decodes
+// the selection into a row list once instead of reading the mask per column.
+const minRowListColumns = 2
+
+// gatherRows decodes the rows set in sel into the scan's row list. It returns
+// nil, and the caller gathers by mask, when sel has a row at or past rows.
+// The list is valid until the next call.
+func (s *selectionState) gatherRows(sel *bitmap.Bitmap, rows int) []int64 {
+	if n := sel.Len(); n > int64(rows) && sel.CountRange(uint64(rows), uint64(n)) != 0 {
+		return nil
+	}
+	s.gather = bitmap.AppendRows(sel, s.gather[:0])
+	return s.gather
+}
+
+// unionSelected appends the rows of src selected by sel to dst: through
+// rows when they are decoded, else by mask.
+func unionSelected(dst, src *vector.Vector, sel *bitmap.Bitmap, rows []int64, mp *mpool.MPool) error {
+	if rows != nil {
+		return dst.Union(src, rows, mp)
+	}
+	return dst.UnionByMask(src, sel, mp)
+}
+
+// countGathered is the number of vecs a selection gather copies: the
+// non-nil ones that are not left empty by the reader.
+func countGathered(vecs []*vector.Vector, physical int) int {
+	n := 0
+	for _, vec := range vecs {
+		if vec != nil && (vec.Length() != 0 || physical == 0) {
+			n++
+		}
+	}
+	return n
 }
 
 // borrowedUses returns columnUses with every owned column borrowed instead.
@@ -84,9 +130,8 @@ func (tableScan *TableScan) execSelectedProjection(proc *process.Process, input 
 	out := input
 	if tableScan.ProjectList != nil {
 		input.PhysicalView(&s.physical)
-		s.mask = input.SelectionMask(s.mask)
 		var err error
-		if out, err = tableScan.EvalProjectionSelected(input, &s.physical, s.mask, proc); err != nil {
+		if out, err = tableScan.EvalProjectionSelected(input, &s.physical, input.Selection(), proc); err != nil {
 			return nil, err
 		}
 	}
@@ -100,15 +145,18 @@ func (tableScan *TableScan) execSelectedProjection(proc *process.Process, input 
 // Columns the reader left empty (unused after the filter) stay empty.
 func (s *selectionState) compactInto(out *batch.Batch, mp *mpool.MPool) (*batch.Batch, error) {
 	if s.compact == nil || len(s.compact.Vecs) != len(out.Vecs) {
-		// out may still read s.rows: free only the compact batch.
+		// out may still read its selection: free only the compact batch.
 		s.freeCompact(mp)
 		s.compact = batch.NewWithSize(len(out.Vecs))
 	}
 	compact := s.compact
 	compact.CleanOnlyData()
 	physical := out.PhysicalRowCount()
-	s.sels = out.SelectionRows(s.sels)
-	sels := s.sels
+	sel := out.Selection()
+	var rows []int64
+	if countGathered(out.Vecs, physical) >= minRowListColumns {
+		rows = s.gatherRows(sel, physical)
+	}
 	for i, vec := range out.Vecs {
 		if vec == nil {
 			compact.Vecs[i] = nil
@@ -125,12 +173,11 @@ func (s *selectionState) compactInto(out *batch.Batch, mp *mpool.MPool) (*batch.
 		if vec.Length() == 0 && physical != 0 {
 			continue
 		}
-		if err := dst.Union(vec, sels, mp); err != nil {
+		if err := unionSelected(dst, vec, sel, rows, mp); err != nil {
 			return nil, err
 		}
 		dst.SetSorted(vec.GetSorted())
 	}
-	compact.Attrs = append(compact.Attrs[:0], out.Attrs...)
 	compact.Recursive, compact.ShuffleIDX = out.Recursive, out.ShuffleIDX
 	compact.SetRowCount(out.RowCount())
 	return compact, nil
@@ -140,11 +187,18 @@ func (s *selectionState) reset() {
 	if s.compact != nil {
 		s.compact.CleanOnlyData()
 	}
+	// keep, pred and dep keep their words across Reset, as compact does,
+	// so a reused scan (a cached prepared statement runs one per execution)
+	// does not allocate them again for every query. free returns them, and
+	// the filters re-home them when the process pool changes.
 }
 
 func (s *selectionState) free(mp *mpool.MPool) {
 	s.uses = nil
-	s.rows.Free()
+	s.keep.Free()
+	s.pred.Free()
+	s.dep.Free()
+	s.gather = nil
 	s.freeCompact(mp)
 }
 

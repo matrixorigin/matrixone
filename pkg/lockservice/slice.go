@@ -15,7 +15,7 @@
 package lockservice
 
 import (
-	"math"
+	"math/bits"
 	"sync"
 	"sync/atomic"
 
@@ -28,9 +28,8 @@ import (
 // and is lock-free. The cowSlice supports a single-write-multiple-read concurrency
 // model for a transaction.
 type cowSlice struct {
-	fsp *fixedSlicePool
-	fs  *atomic.Value // *fixedSlice
-	v   *atomic.Uint64
+	fs *atomic.Value // *fixedSlice
+	v  *atomic.Uint64
 
 	// just for testing
 	hack struct {
@@ -47,7 +46,6 @@ func newCowSlice(
 		return nil, err
 	}
 	cs := reuse.Alloc[cowSlice](nil)
-	cs.fsp = fsp
 	fs.append(values)
 	cs.fs.Store(fs)
 	return cs, nil
@@ -65,7 +63,7 @@ func (cs *cowSlice) append(values [][]byte) error {
 	// COW(copy-on-write), which needs to be copied once for each expansion, but for
 	// [][]byte lock information, only the []byte pointer needs to be copied and the
 	// overhead can be ignored.
-	new, err := cs.fsp.acquire(newLen)
+	new, err := old.sp.acquire(newLen)
 	if err != nil {
 		return err
 	}
@@ -207,67 +205,45 @@ func (s *fixedSlice) close() {
 	s.sp.release(s)
 }
 
-// fixedSlicePool maintains a set of sync.pool, each of which is used to store a specified
-// size of slice. The size of the slice increases in multiples of 2.
+// fixedSlicePool allocates power-of-two size classes on demand.
 type fixedSlicePool struct {
-	slices   []sync.Pool
-	acquireV atomic.Uint64
-	releaseV atomic.Uint64
+	slices     []sync.Pool
+	tablePools map[uint64]*fixedSlicePool
+	acquireV   atomic.Uint64
+	releaseV   atomic.Uint64
 }
 
-func newFixedSlicePool(max int) *fixedSlicePool {
-	sp := &fixedSlicePool{}
-	max = roundUp(max)
-	for i := 1; i <= max; {
-		cap := i
-		sp.slices = append(sp.slices, sync.Pool{
-			New: func() any {
-				s := &fixedSlice{values: make([][]byte, cap), sp: sp}
-				return s
-			}})
-		i = i << 1
+// sizeClass returns the smallest class that fits n positive keys.
+func sizeClass(n int) int { return bits.Len(uint(n - 1)) }
+
+func newFixedSlicePool(maxKeys int) *fixedSlicePool {
+	// Even a one-key budget must be able to retain both ends of a range.
+	classes := sizeClass(max(2, maxKeys)) + 1
+	sp := &fixedSlicePool{slices: make([]sync.Pool, classes)}
+	for i := range sp.slices {
+		sp.slices[i].New = func() any {
+			return &fixedSlice{values: make([][]byte, 1<<i), sp: sp}
+		}
 	}
 	return sp
 }
 
 func (sp *fixedSlicePool) acquire(n int) (*fixedSlice, error) {
-	if n == 0 {
-		n = 4
-	}
 	sp.acquireV.Add(1)
-	n = roundUp(n)
-	i := int(math.Log2(float64(n)))
+	i := sizeClass(max(1, n))
 	if i >= len(sp.slices) {
-		return nil, moerr.NewLockNeedUpgradeNoCtx()
+		return nil, moerr.NewLockCapacityExceededNoCtx()
 	}
 	s := sp.slices[i].Get().(*fixedSlice)
 	s.initRef()
 	return s, nil
 }
 
-func (sp *fixedSlicePool) release(s *fixedSlice) error {
+func (sp *fixedSlicePool) release(s *fixedSlice) {
 	sp.releaseV.Add(1)
-	n := s.cap()
-	i := int(math.Log2(float64(n)))
-	if i >= len(sp.slices) {
-		return moerr.NewLockNeedUpgradeNoCtx()
-	}
+	// The slice goes back to the immutable pool that allocated it.
+	i := sizeClass(s.cap())
 	sp.slices[i].Put(s)
-	return nil
-}
-
-// roundUp takes a int greater than 0 and rounds it up to the next
-// power of 2.
-func roundUp(v int) int {
-	v--
-	v |= v >> 1
-	v |= v >> 2
-	v |= v >> 4
-	v |= v >> 8
-	v |= v >> 16
-	v |= v >> 32
-	v++
-	return v
 }
 
 func (cs cowSlice) TypeName() string {

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -109,7 +110,7 @@ func (tbl *txnTable) pkUpsertPersistedBetween(
 		filterReady = true
 		return nil
 	}
-	var linearSearch func(*vector.Vector) []int64
+	var linearSearch vector.SearchFunc
 	cacheVectors := containers.NewVectors(3)
 	ioCounted := false
 
@@ -283,11 +284,11 @@ func (tbl *txnTable) pkUpsertPersistedBetween(
 				if linearSearch == nil {
 					linearSearch = LinearSearchOffsetByValFactory(keys)
 				}
-				search = func(vs containers.Vectors) []int64 {
+				search = func(vs containers.Vectors, out *bitmap.Bitmap) {
 					if len(vs) == 0 || vs[0].Length() == 0 {
-						return nil
+						return
 					}
-					return linearSearch(&vs[0])
+					linearSearch(&vs[0], out)
 				}
 			}
 			var usable bool
@@ -304,12 +305,7 @@ func (tbl *txnTable) pkUpsertPersistedBetween(
 					fs, blk.MetaLocation(), cacheVectors, mp, fileservice.ExactColumnsRead)
 				if err == nil {
 					if err = ctx.Err(); err == nil {
-						sels := search(cacheVectors)
-						if len(sels) == 0 {
-							matched, usable = false, true
-						} else {
-							matched, usable = pkCommitTSMatchedInRange(&cacheVectors[1], &cacheVectors[2], sels, from, to)
-						}
+						matched, usable, err = searchAndCheckCommitTS(cacheVectors, search, from, to, mp)
 					}
 					release()
 				}

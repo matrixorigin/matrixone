@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -95,7 +96,7 @@ func TestLoadColumnsDataIntoAndTopNRejectsInvalidContract(t *testing.T) {
 	destination := vector.NewVec(types.T_int64.ToType(), mp)
 	defer destination.Free(mp)
 	top := &objectio.IndexReaderTopOp{}
-	selector := func() ([]int64, error) { return []int64{}, nil }
+	selector := func(*bitmap.Bitmap) error { return nil }
 
 	call := func(
 		columns []uint16,
@@ -105,7 +106,7 @@ func TestLoadColumnsDataIntoAndTopNRejectsInvalidContract(t *testing.T) {
 		deferredColumns []uint16,
 		deferredTypes []types.Type,
 		deferredDestinations []*vector.Vector,
-		selectTopRows func() ([]int64, error),
+		selectTopRows func(*bitmap.Bitmap) error,
 		orderByLimit *objectio.IndexReaderTopOp,
 		pool *mpool.MPool,
 	) error {
@@ -220,7 +221,9 @@ func TestAppendableVisibilityFiltersAbortFromMaterializeAndSearch(t *testing.T) 
 		types.T_varchar,
 		[][]byte{[]byte("live"), []byte("aborted"), []byte("future")},
 	)
-	sels, _, err := LoadColumnDataBySearch(
+	var found bitmap.Bitmap
+	defer found.Free()
+	_, err = LoadColumnDataBySearch(
 		ctx,
 		0,
 		types.T_varchar.ToType(),
@@ -229,11 +232,12 @@ func TestAppendableVisibilityFiltersAbortFromMaterializeAndSearch(t *testing.T) 
 		search,
 		false,
 		&snapshot,
+		&found,
 		mp,
 		fileservice.Policy(0),
 	)
 	require.NoError(t, err)
-	require.Equal(t, []int64{0}, sels, "cached search must return only live visible rows")
+	require.Equal(t, []int64{0}, bitmapRows(&found), "cached search must return only live visible rows")
 }
 
 func TestReadDeletesSupportsLegacyTombstoneWithoutAbortColumn(t *testing.T) {
@@ -631,7 +635,7 @@ func TestLoadColumnsDataIntoSelectedRowsUsesHotSealedCache(t *testing.T) {
 		fs,
 		location,
 		warm,
-		[]int64{0},
+		rowsMask(t, []int64{0}),
 		nil,
 		warmMP,
 		fileservice.Policy(0),
@@ -654,7 +658,7 @@ func TestLoadColumnsDataIntoSelectedRowsUsesHotSealedCache(t *testing.T) {
 		fs,
 		location,
 		selected,
-		sels,
+		rowsMask(t, sels),
 		nil,
 		queryMP,
 		fileservice.Policy(0),
@@ -675,7 +679,12 @@ func TestLoadColumnsDataIntoSelectedRowsUsesHotSealedCache(t *testing.T) {
 	target := []byte(fmt.Sprintf("%08d", rowCount-1) + strings.Repeat("c", 111))
 	search := objectio.NewReadFilterSearch(typs[2].Oid, [][]byte{target})
 	beforeSearch := queryMP.CurrNB()
-	found, fromCache, err := LoadColumnDataBySearch(
+	// The result bitmap lives in its own pool so queryMP still measures only
+	// what the search itself allocates.
+	var found bitmap.Bitmap
+	defer found.Free()
+	require.NoError(t, found.InitWithSize(rowCount, testRowsMP))
+	fromCache, err = LoadColumnDataBySearch(
 		ctx,
 		2,
 		typs[2],
@@ -684,12 +693,13 @@ func TestLoadColumnsDataIntoSelectedRowsUsesHotSealedCache(t *testing.T) {
 		search,
 		false,
 		nil,
+		&found,
 		queryMP,
 		fileservice.Policy(0),
 	)
 	require.NoError(t, err)
 	require.True(t, fromCache)
-	require.Equal(t, []int64{rowCount - 1}, found)
+	require.Equal(t, []int64{rowCount - 1}, bitmapRows(&found))
 	require.Equal(t, beforeSearch, queryMP.CurrNB(), "scoped search must not duplicate the full varchar column")
 
 	selected[2].GetBytesAt(0)[0] = 'X'
@@ -701,7 +711,7 @@ func TestLoadColumnsDataIntoSelectedRowsUsesHotSealedCache(t *testing.T) {
 		fs,
 		location,
 		again,
-		sels[:1],
+		rowsMask(t, sels[:1]),
 		nil,
 		queryMP,
 		fileservice.Policy(0),
@@ -779,7 +789,7 @@ func TestLoadColumnsDataIntoSelectedRowsUsesHotSealedCache(t *testing.T) {
 		trackingFS,
 		location,
 		partial,
-		sels[:1],
+		rowsMask(t, sels[:1]),
 		nil,
 		queryMP,
 		fileservice.Policy(0),
@@ -841,8 +851,8 @@ func TestLoadColumns2NeedCopyReleasesSourceCachedData(t *testing.T) {
 	require.Positive(t, trackingFS.tracked.Load())
 	require.Zero(t, trackingFS.outstanding.Load())
 	require.Len(t, vectors, 1)
-	require.Equal(t, types.BuildTS(42, 0), vectors[0].Get(0))
-	vectors[0].Close()
+	require.Equal(t, types.BuildTS(42, 0), vectors[0].GetValue(0))
+	containers.ReleaseVector(vectors[0])
 }
 
 func TestObjectReadersRejectEmptyLocation(t *testing.T) {

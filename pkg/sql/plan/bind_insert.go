@@ -32,7 +32,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	lockpb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	"go.uber.org/zap"
 )
@@ -985,8 +987,10 @@ func (builder *QueryBuilder) buildIrregularIndexInsertMaintenance(
 				// cloned by the ALTER, not rebuilt by this copy insert
 				continue
 			}
-			if alterCopyOpt.NewPluginIndexes[indexdef.IndexName] {
-				// rebuilt after the replacement table contains all source rows
+			if alterCopyOpt.NewPluginIndexes[indexdef.IndexName] ||
+				features.IsPartitioned(tableDef.FeatureFlag) && catalog.IsMasterIndexAlgo(indexdef.IndexAlgo) {
+				// Rebuild after COPY. Partitioned MASTER backfill writes directly
+				// to each replica partition's hidden index table.
 				continue
 			}
 		}
@@ -1507,7 +1511,7 @@ func (builder *QueryBuilder) buildOnDupTargetPkResolution(
 	selectTag int32,
 	colName2Idx map[string]int32,
 	skipUniqueIdx []bool,
-	incomingProjectList []*plan.Expr,
+	incomingProjectList []*plan.Expr, freshFKs []*plan.ForeignKeyDef,
 ) (int32, int32, int32, error) {
 	objRef := dmlCtx.objRefs[0]
 	pkName := tableDef.Pkey.PkeyColName
@@ -1702,6 +1706,15 @@ func (builder *QueryBuilder) buildOnDupTargetPkResolution(
 		targetColumns[i] = int32(len(projectList))
 		projectList = append(projectList, targetExprs[i])
 	}
+	var insertFKs []plan.ODKUForeignKeyCheck
+	for _, fk := range freshFKs {
+		check, err := builder.bindODKUForeignKey(bindCtx, tableDef, fk, projectTag, colName2Idx, true)
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		insertFKs = append(insertFKs, check)
+	}
+
 	// SORT compiles to Order plus a global MergeOrder, so the arbiter receives
 	// one ordered stream even when the lookup joins introduce multiple scopes.
 	// Keep the ordinal private to this sort: the projection and arbiter retain
@@ -1743,6 +1756,7 @@ func (builder *QueryBuilder) buildOnDupTargetPkResolution(
 			PkColumn:              incomingPkPos,
 			PkType:                pkTyp,
 			OdkuTargetArbitration: true,
+			InsertForeignKeys:     insertFKs,
 			KeyColumns:            keyColumns,
 			TargetColumns:         targetColumns,
 			OutputColumns:         int32(len(incomingProjectList)),
@@ -2454,85 +2468,158 @@ func (builder *QueryBuilder) buildModernChildFkAssert(
 	return lastNodeID, newTag, nil
 }
 
-// buildInsertIgnoreFkFilter implements INSERT IGNORE child→parent foreign-key
-// semantics on the modern path: instead of asserting it drops the rows whose foreign
-// key has no matching parent, keeping the rest — MySQL's row-skip behaviour. It shares
-// the binding-tagged MARK-join existence check with buildModernChildFkAssert (so a FK
-// to a non-unique parent column never multiplies the surviving rows), then keeps a row
-// only when every FK is satisfied. A NULL foreign-key value satisfies the constraint
-// (MATCH SIMPLE) and is kept; a self-referencing FK (ForeignTbl == 0) is left to the
-// post-execution DetectSql. The new-row column layout (and colName2Idx positions) is
-// preserved under the returned binding tag.
-func (builder *QueryBuilder) buildInsertIgnoreFkFilter(
-	bindCtx *BindContext,
-	tableDef *plan.TableDef,
-	lastNodeID int32,
-	selectTag int32,
-	colName2Idx map[string]int32,
-	loadWarnings bool,
-) (int32, int32, error) {
-	projLen := len(builder.qry.Nodes[lastNodeID].ProjectList)
-	childTyps := make([]plan.Type, projLen)
-	for i, e := range builder.qry.Nodes[lastNodeID].ProjectList {
-		childTyps[i] = e.Typ
+// bindInsertIgnoreFKPredicate emits one 1452 warning for an offered row that
+// fails one or more parent checks. The consumer filters it or carries the
+// decision to the ordered allocator.
+func (builder *QueryBuilder) bindInsertIgnoreFKPredicate(bindCtx *BindContext, table *plan.TableDef,
+	node, tag int32, columns map[string]int32,
+) (int32, *plan.Expr, error) {
+	node, oks, err := builder.appendModernChildFkMarkOks(bindCtx, table, node, tag,
+		func(name string) int32 { return columns[table.Name+"."+name] }, true, true)
+	if err != nil || len(oks) == 0 {
+		return node, nil, err
 	}
-
-	lastNodeID, oks, err := builder.appendModernChildFkMarkOks(bindCtx, tableDef, lastNodeID, selectTag,
-		func(colName string) int32 { return colName2Idx[tableDef.Name+"."+colName] }, true, true)
-	if err != nil {
-		return 0, 0, err
-	}
-	if len(oks) == 0 {
-		return lastNodeID, selectTag, nil // only self-referencing FKs: nothing to drop here
-	}
-
-	if loadWarnings {
-		if err := requireLoadFKIgnoreProtocol(builder.GetContext(), builder.compCtx.GetProcess()); err != nil {
-			return 0, 0, err
-		}
-		// Diagnose once per rejected candidate, even if several FKs fail.
-		allOK := oks[0]
-		for _, ok := range oks[1:] {
-			allOK, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "and", []*plan.Expr{allOK, ok})
-			if err != nil {
-				return 0, 0, err
-			}
-		}
-		predicate, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "_load_fk_ignore_check", []*plan.Expr{allOK})
+	pass := oks[0]
+	for _, ok := range oks[1:] {
+		pass, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "and", []*plan.Expr{pass, ok})
 		if err != nil {
-			return 0, 0, err
+			return node, nil, err
 		}
-		oks = []*plan.Expr{predicate}
 	}
-	// The LOAD barrier must retain diagnostics before every write fanout.
-	lastNodeID = builder.appendNode(&plan.Node{
-		NodeType:        plan.Node_FILTER,
-		Children:        []int32{lastNodeID},
-		FilterList:      oks,
-		FilterIsBarrier: loadWarnings,
-	}, bindCtx)
-
-	newTag := builder.genNewBindTag()
-	newProjList := make([]*plan.Expr, projLen)
-	for i := 0; i < projLen; i++ {
-		newProjList[i] = &plan.Expr{Typ: childTyps[i], Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: selectTag, ColPos: int32(i)}}}
+	name := "_fk_ignore_check"
+	if builder.qry.LoadTag {
+		// LOAD plans keep their existing versioned function identity.
+		if err := function.RequireLoadFKIgnoreProtocol(builder.GetContext(), builder.compCtx.GetProcess()); err != nil {
+			return node, nil, err
+		}
+		name = "_load_fk_ignore_check"
 	}
-	lastNodeID = builder.appendNode(&plan.Node{
-		NodeType:    plan.Node_PROJECT,
-		ProjectList: newProjList,
-		Children:    []int32{lastNodeID},
-		BindingTags: []int32{newTag},
-	}, bindCtx)
-	return lastNodeID, newTag, nil
+	pass, err = BindFuncExprImplByPlanExpr(builder.GetContext(), name, []*plan.Expr{pass})
+	return node, pass, err
 }
 
-// insertIgnoreAutoIncrementReorderable is deliberately narrow. The ordered
-// candidate policy is only needed for a pure INSERT IGNORE with a real
-// single-column AUTO_INCREMENT primary key combined with another unique
-// constraint. ODKU has a different action/affected-row contract and must keep
-// its established pre-insert shape. Composite/fake keys, generated hidden
-// keys, and tables whose unique checks are bypassed do not have enough
-// provenance here to justify changing their established path.
+// DEDUP tracks changes in table-column order. Fresh-insert admission reads
+// the offered row in its input projection, which can have a different order.
+func (builder *QueryBuilder) bindODKUForeignKey(bindCtx *BindContext, child *plan.TableDef,
+	fk *plan.ForeignKeyDef, tag int32, offeredColumns map[string]int32, lookup bool,
+) (plan.ODKUForeignKeyCheck, error) {
+	var check plan.ODKUForeignKeyCheck
+	for _, id := range fk.Cols {
+		pos := slices.IndexFunc(child.Cols, func(col *plan.ColDef) bool { return col.ColId == id })
+		if pos < 0 {
+			return check, moerr.NewInternalErrorf(builder.GetContext(), "foreign key child column %d not found", id)
+		}
+		check.ColIdxList = append(check.ColIdxList, int32(pos))
+		if offeredColumns != nil {
+			input, ok := offeredColumns[child.Name+"."+child.Cols[pos].Name]
+			if !ok {
+				return check, moerr.NewInternalErrorf(builder.GetContext(), "foreign key input column %s not found", child.Cols[pos].Name)
+			}
+			check.OfferedCols = append(check.OfferedCols, plan.ColRef{RelPos: tag, ColPos: input})
+		}
+	}
+	if !lookup {
+		return check, nil
+	}
+	ref, parent, err := builder.compCtx.ResolveById(fk.ForeignTbl, bindCtx.snapshot)
+	if err != nil {
+		return check, err
+	}
+	if parent == nil {
+		return check, moerr.NewInternalErrorf(builder.GetContext(), "foreign key parent %d not found", fk.ForeignTbl)
+	}
+	projection := &plan.TableDef{TblId: parent.TblId, Name: parent.Name, TableType: parent.TableType, Pkey: parent.Pkey}
+	check.ParentScan = &plan.Node{NodeType: plan.Node_TABLE_SCAN, ObjRef: ref, TableDef: projection, ScanSnapshot: bindCtx.snapshot}
+	for i, id := range fk.ForeignCols {
+		idx := slices.IndexFunc(parent.Cols, func(col *plan.ColDef) bool { return col.ColId == id })
+		if idx < 0 {
+			return check, moerr.NewInternalErrorf(builder.GetContext(), "foreign key parent column %d not found", id)
+		}
+		col := parent.Cols[idx]
+		projection.Cols = append(projection.Cols, col)
+		childPos := check.ColIdxList[i]
+		equal, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{
+			GetColExpr(child.Cols[childPos].Typ, 0, int32(i)), GetColExpr(col.Typ, 0, int32(i)),
+		})
+		if err != nil {
+			return check, err
+		}
+		args := equal.GetF().Args
+		check.ChildKeys = append(check.ChildKeys, args[0])
+		check.ParentKeys = append(check.ParentKeys, args[1])
+	}
+	return check, nil
+}
+
+func (builder *QueryBuilder) buildInsertIgnoreFkFilter(bindCtx *BindContext, table *plan.TableDef,
+	node, tag int32, columns map[string]int32,
+) (int32, int32, error) {
+	row := getProjectionByLastNodeWithTag(builder, node, tag)
+	node, pass, err := builder.bindInsertIgnoreFKPredicate(bindCtx, table, node, tag, columns)
+	if err != nil || pass == nil {
+		return node, tag, err
+	}
+	node = builder.appendNode(&plan.Node{NodeType: plan.Node_FILTER, Children: []int32{node},
+		FilterList: []*plan.Expr{pass}, FilterIsBarrier: true}, bindCtx)
+	tag = builder.genNewBindTag()
+	return builder.appendNode(&plan.Node{NodeType: plan.Node_PROJECT, Children: []int32{node},
+		BindingTags: []int32{tag}, ProjectList: row}, bindCtx), tag, nil
+}
+
+// Keep rejected generated candidates in the ordered allocator's input. The
+// arbiter may reuse their reserved IDs, but must never publish their keys.
+func (builder *QueryBuilder) markInsertIgnoreAdmission(bindCtx *BindContext, table *plan.TableDef,
+	node, tag int32, columns map[string]int32, fkEnabled bool,
+) (int32, int32, int32, error) {
+	row := getProjectionByLastNodeWithTag(builder, node, tag)
+	checks, err := bindRowCheckPredicates(builder, table, tag, func(name string) (int32, bool) {
+		pos, ok := columns[table.Name+"."+name]
+		return pos, ok
+	}, nil)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	var pass *plan.Expr
+	if fkEnabled {
+		node, pass, err = builder.bindInsertIgnoreFKPredicate(bindCtx, table, node, tag, columns)
+		if err != nil {
+			return 0, 0, 0, err
+		}
+	}
+	// CASE evaluates the next constraint only if the preceding one passed.
+	for i := len(checks) - 1; i >= 0; i-- {
+		if pass == nil {
+			pass = checks[i]
+			continue
+		}
+		pass, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "case",
+			[]*plan.Expr{checks[i], pass, makePlan2BoolConstExprWithType(false)})
+		if err != nil {
+			return 0, 0, 0, err
+		}
+	}
+	if pass == nil {
+		return node, tag, -1, nil
+	}
+	tag = builder.genNewBindTag()
+	pos := int32(len(row))
+	node = builder.appendNode(&plan.Node{NodeType: plan.Node_PROJECT, Children: []int32{node},
+		ProjectList: append(row, pass), BindingTags: []int32{tag}}, bindCtx)
+	builder.preserveDMLProject(node)
+	return node, tag, pos, nil
+}
+
+func firstInsertUniqueIndex(table *plan.TableDef, skip []bool) int {
+	for i, index := range table.Indexes {
+		if index.Unique && !skip[i] {
+			return i
+		}
+	}
+	return -1
+}
+
+// insertIgnoreAutoIncrementReorderable tracks reserved IDs for plain INSERT
+// IGNORE when an independent unique key, CHECK or FK can reject a row.
 func (builder *QueryBuilder) insertIgnoreAutoIncrementReorderable(
 	tableDef *plan.TableDef,
 	skipUniqueIdx []bool,
@@ -2543,10 +2630,8 @@ func (builder *QueryBuilder) insertIgnoreAutoIncrementReorderable(
 		tableDef.Pkey.PkeyColName == catalog.FakePrimaryKeyColName {
 		return 0, false
 	}
-	// The arbiter assigns the final generated primary-key value after the
-	// ordinary row filters have run. Do not enable it while a later value change
-	// could invalidate a dependent CHECK/FK or generated-column expression.
-	// Unrelated constraints do not disable the optimized path.
+	// A constraint or generated expression that used the provisional ID must
+	// keep that same value when its row is stored.
 	if len(tableDef.Pkey.Names) != 1 {
 		return 0, false
 	}
@@ -2567,14 +2652,14 @@ func (builder *QueryBuilder) insertIgnoreAutoIncrementReorderable(
 	if autoCount != 1 {
 		return 0, false
 	}
-	hasOtherUnique := false
-	for i, idxDef := range tableDef.Indexes {
-		if idxDef.Unique && !skipUniqueIdx[i] {
-			hasOtherUnique = true
-			break
+
+	if firstInsertUniqueIndex(tableDef, skipUniqueIdx) < 0 && len(tableDef.Checks) == 0 {
+		fkEnabled, _ := builder.modernInsertFkCheckEnabled(tableDef)
+		if !fkEnabled {
+			return 0, false
 		}
 	}
-	if !hasOtherUnique || builder.canSkipDedup(tableDef) {
+	if builder.canSkipDedup(tableDef) {
 		return 0, false
 	}
 	materializedWidth := 0
@@ -2590,27 +2675,15 @@ func hasAutoIncrementDependentConstraint(tableDef *plan.TableDef, autoColPos int
 	if tableDef == nil || autoColPos < 0 || int(autoColPos) >= len(tableDef.Cols) {
 		return true
 	}
-	dependent := make([]bool, len(tableDef.Cols))
-	dependent[autoColPos] = true
-	for {
-		changed := false
-		for colPos, col := range tableDef.Cols {
-			if col == nil || col.GeneratedCol == nil || dependent[colPos] {
-				continue
-			}
-			for _, refPos := range collectRefColPos(col.GeneratedCol.Expr) {
-				if refPos < 0 || int(refPos) >= len(tableDef.Cols) {
+	// Generated values were materialized using the provisional ID. Even a
+	// non-indexed generated column would be stale if the arbiter changed it.
+	for _, col := range tableDef.Cols {
+		if col != nil && col.GeneratedCol != nil {
+			for _, ref := range collectRefColPos(col.GeneratedCol.Expr) {
+				if ref < 0 || int(ref) >= len(tableDef.Cols) || ref == autoColPos {
 					return true
 				}
-				if dependent[refPos] {
-					dependent[colPos] = true
-					changed = true
-					break
-				}
 			}
-		}
-		if !changed {
-			break
 		}
 	}
 
@@ -2624,7 +2697,7 @@ func hasAutoIncrementDependentConstraint(tableDef *plan.TableDef, autoColPos int
 		}
 		for _, part := range idx.Parts {
 			partPos, ok := tableColumnPosition(tableDef, catalog.ResolveAlias(part))
-			if !ok || dependent[partPos] {
+			if !ok || partPos == autoColPos {
 				return true
 			}
 		}
@@ -2635,7 +2708,7 @@ func hasAutoIncrementDependentConstraint(tableDef *plan.TableDef, autoColPos int
 			return true
 		}
 		for _, refPos := range collectRefColPos(check.Check) {
-			if refPos < 0 || int(refPos) >= len(tableDef.Cols) || dependent[refPos] {
+			if refPos < 0 || int(refPos) >= len(tableDef.Cols) || refPos == autoColPos {
 				return true
 			}
 		}
@@ -2646,7 +2719,7 @@ func hasAutoIncrementDependentConstraint(tableDef *plan.TableDef, autoColPos int
 		}
 		for _, childColID := range fk.Cols {
 			for colPos, col := range tableDef.Cols {
-				if col != nil && col.ColId == childColID && dependent[colPos] {
+				if col != nil && col.ColId == childColID && int32(colPos) == autoColPos {
 					return true
 				}
 			}
@@ -2663,7 +2736,7 @@ func (builder *QueryBuilder) appendInsertIgnoreMultiDedup(
 	selectTag int32,
 	selectNode *plan.Node,
 	colName2Idx map[string]int32,
-	autoIncrementGeneratedColumn int32,
+	autoIncrementGeneratedColumn, admissionPos int32,
 	skipUniqueIdx []bool,
 	appendedUniqueProjs map[string]*plan.Expr,
 	idxObjRefs []*plan.ObjectRef,
@@ -2681,6 +2754,9 @@ func (builder *QueryBuilder) appendInsertIgnoreMultiDedup(
 	}
 	outputWidth := baseWidth
 	if autoIncrementReorder {
+		outputWidth--
+	}
+	if admissionPos >= 0 {
 		outputWidth--
 	}
 	keyExprs := make([]*plan.Expr, 0, len(tableDef.Indexes)+1)
@@ -2819,7 +2895,7 @@ func (builder *QueryBuilder) appendInsertIgnoreMultiDedup(
 		conflictExprs = append(conflictExprs, markExpr)
 	}
 
-	if len(keyExprs) < 2 {
+	if len(keyExprs) < 2 && admissionPos < 0 {
 		return 0, 0, nil, moerr.NewInternalError(builder.GetContext(),
 			"INSERT IGNORE multi-key dedup requires at least two unique constraints")
 	}
@@ -2834,7 +2910,7 @@ func (builder *QueryBuilder) appendInsertIgnoreMultiDedup(
 		outputRemapping = make(map[[2]int32][2]int32, outputWidth)
 	}
 	for i, expr := range selectNode.ProjectList {
-		if autoIncrementReorder && int32(i) == markerSelectPos {
+		if (autoIncrementReorder && int32(i) == markerSelectPos) || int32(i) == admissionPos {
 			continue
 		}
 		if autoIncrementReorder {
@@ -2849,6 +2925,12 @@ func (builder *QueryBuilder) appendInsertIgnoreMultiDedup(
 			Typ:  selectNode.ProjectList[markerSelectPos].Typ,
 			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: selectTag, ColPos: markerSelectPos}},
 		})
+	}
+
+	var insertAdmitted *plan.ColRef
+	if admissionPos >= 0 {
+		insertAdmitted = &plan.ColRef{RelPos: projectTag, ColPos: int32(len(projectList))}
+		projectList = append(projectList, GetColExpr(selectNode.ProjectList[admissionPos].Typ, selectTag, admissionPos))
 	}
 
 	for _, exprs := range keyDiagnostics {
@@ -2891,6 +2973,7 @@ func (builder *QueryBuilder) appendInsertIgnoreMultiDedup(
 		BindingTags: []int32{outputTag},
 		PreInsertUkCtx: &plan.PreInsertUkCtx{
 			InsertIgnoreMultiDedup: true,
+			InsertAdmitted:         insertAdmitted,
 			KeyColumns:             keyColumns,
 			ConflictColumns:        conflictColumns,
 			OutputColumns:          int32(outputWidth),
@@ -3080,13 +3163,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 	// index plays the role of the primary key for conflict detection and for
 	// carrying ON DUPLICATE KEY UPDATE. firstUniqueIdxPos == -1 means the table
 	// has neither a real PK nor any usable unique key.
-	firstUniqueIdxPos := -1
-	for i, idxDef := range tableDef.Indexes {
-		if idxDef.Unique && !skipUniqueIdx[i] {
-			firstUniqueIdxPos = i
-			break
-		}
-	}
+	firstUniqueIdxPos := firstInsertUniqueIndex(tableDef, skipUniqueIdx)
 
 	// Vector/text index tables (ivfflat/hnsw/cagra/fulltext) carry an algo-specific
 	// TableType ("metadata"/"hnsw_meta"/"cagra_meta"/"fulltext", ...) that is neither
@@ -3153,18 +3230,15 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		}
 	} else if len(astUpdateExprs) == 1 && astUpdateExprs[0] == nil {
 		onDupAction = plan.Node_IGNORE
-	} else if isFakePK && firstUniqueIdxPos < 0 {
-		// No primary key and no unique key: a duplicate can never occur, so the
-		// modern dedup+MULTI_UPDATE has no key to represent ON DUPLICATE KEY
-		// UPDATE. The statement is semantically a plain INSERT, but a prepared
-		// statement still carries the update clause's parameter markers, which
-		// the modern plan would drop (parameters are collected from the bound
-		// plan tree). Defer this degenerate corner to the legacy planner, which
-		// keeps the parameters and inserts the row. Signalled distinctly so only
-		// this case (not real PK/unique-key ODKU) is allowed to fall back.
-		return 0, moerr.NewUnsupportedDML(builder.GetContext(), noPkOnDupUpdateCause)
 	} else {
+		canConflict := !isFakePK || firstUniqueIdxPos >= 0
 		onDupAction = plan.Node_UPDATE
+		if !canConflict {
+			if !builder.isInsertIgnore {
+				return 0, moerr.NewUnsupportedDML(builder.GetContext(), noPkOnDupUpdateCause)
+			}
+			onDupAction = plan.Node_IGNORE
+		}
 
 		binder := NewOndupUpdateBinder(
 			builder.GetContext(), builder, bindCtx, scanTag, selectTag, tableDef,
@@ -3219,6 +3293,12 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				if radix := boundDecimalRadixAssignmentSource(updateExpr, colDef.Typ); radix != nil {
 					updateExpr = radix
 				}
+			}
+
+			// Resolve the UPDATE arm at bind time even when no key can conflict.
+			// PREPARE already retains every source marker by its parser ordinal.
+			if !canConflict {
+				continue
 			}
 
 			isPrimaryKey := slices.Contains(tableDef.Pkey.Names, colDef.Name)
@@ -3283,6 +3363,8 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			updateColIdxList = append(updateColIdxList, colIdx)
 			updateColExprList = append(updateColExprList, updateExpr)
 		}
+	}
+	if onDupAction == plan.Node_UPDATE {
 		for _, col := range tableDef.Cols {
 			if col.OnUpdate != nil && col.OnUpdate.Expr != nil && updateExprs[col.Name] == nil {
 				newDefExpr := DeepCopyExpr(col.OnUpdate.Expr)
@@ -3375,18 +3457,9 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 	// insert maintenance. ON DUPLICATE KEY UPDATE (onDupAction == UPDATE) is
 	// handled later from the final merged image, after the dedup-update join,
 	// where old entries are also dropped.
-	// Row-scoped child→parent foreign-key handling. Both validate only the
-	// statement's own rows, so neither false-positives on rows inserted earlier
-	// under FOREIGN_KEY_CHECKS=0 nor scales with table size:
-	//   - plain INSERT asserts parent existence in the data flow and fails the
-	//     statement on a missing parent (buildModernChildFkAssert);
-	//   - INSERT IGNORE drops the offending rows in the data flow instead of
-	//     asserting (buildInsertIgnoreFkFilter), so the MULTI_UPDATE inserts only
-	//     the surviving rows — MySQL's row-skip semantics.
-	// ON DUPLICATE KEY UPDATE runs its own in-plan assert over the final merged
-	// image (handled earlier, with appendOnDupIrregularMaintSource).
-	// LOAD constraint rejection is independent of duplicate-key arbitration.
-	filterCheckRows := onDupAction == plan.Node_IGNORE || loadConstraintIgnore
+	// Plain INSERT requires a parent witness. IGNORE and LOAD can reject an
+	// offered row. ODKU resolves the action before checking its resulting FK.
+	filterCheckRows := builder.isInsertIgnore || onDupAction == plan.Node_IGNORE || loadConstraintIgnore
 	fkEnabled := false
 	if onDupAction == plan.Node_FAIL || onDupAction == plan.Node_IGNORE {
 		fkEnabled, err = builder.modernInsertFkCheckEnabled(tableDef)
@@ -3394,6 +3467,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			return 0, err
 		}
 	}
+	updateInputTag := selectTag
 	// Every CHECK/FK fresh-tag projection must carry physical unique-lock
 	// vectors, including ordinary FK LOAD and FK-only composite unique keys.
 	lockKeysMaterializedBeforeConstraints := false
@@ -3419,7 +3493,17 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		}
 	}
 
-	if filterCheckRows {
+	admissionPos := int32(-1)
+	keepGeneratedCandidates := onDupAction == plan.Node_IGNORE && autoIncrementGeneratedColumn >= 0 &&
+		(len(tableDef.Checks) != 0 || fkEnabled)
+	if keepGeneratedCandidates {
+		lastNodeID, selectTag, admissionPos, err = builder.markInsertIgnoreAdmission(
+			bindCtx, tableDef, lastNodeID, selectTag, colName2Idx, fkEnabled)
+		if err != nil {
+			return 0, err
+		}
+		selectNode = builder.qry.Nodes[lastNodeID]
+	} else if filterCheckRows {
 		checkInputID := lastNodeID
 		lastNodeID, err = appendCheckConstraintPlan(
 			builder,
@@ -3448,10 +3532,10 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		}
 	}
 
-	if fkEnabled {
+	if fkEnabled && !keepGeneratedCandidates {
 		if onDupAction == plan.Node_IGNORE || loadConstraintIgnore {
 			lastNodeID, selectTag, err = builder.buildInsertIgnoreFkFilter(
-				bindCtx, tableDef, lastNodeID, selectTag, colName2Idx, loadConstraintIgnore)
+				bindCtx, tableDef, lastNodeID, selectTag, colName2Idx)
 		} else {
 			lastNodeID, selectTag, err = builder.buildModernChildFkAssert(bindCtx, tableDef, lastNodeID, selectTag,
 				func(colName string) int32 { return colName2Idx[tableDef.Name+"."+colName] })
@@ -3492,8 +3576,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 	// ODKU with secondary UNIQUE constraints resolves one target identity per
 	// action, including conflicts created by earlier input rows. The target_pk
 	// re-keys the main DEDUP-update join below for both real and synthetic PKs.
-	useTargetPk := onDupAction == plan.Node_UPDATE &&
-		firstUniqueIdxPos >= 0 && !builder.canSkipDedup(tableDef)
+
 	targetPkPos := int32(-1)
 	affectedRowsInputPos := int32(-1)
 	physicalChangedRowsInputPos := int32(-1)
@@ -3502,6 +3585,8 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 	var odkuActionFkEligibilityInputPos []int32
 	odkuCheckInsertEligibilityInputPos := int32(-1)
 	odkuNeedFkCheck := false
+	var ignoreUpdateChecks []*plan.Expr
+	var replayFKs []*plan.ForeignKeyDef
 	odkuActionConstraintDef := tableDef
 	odkuAllForeignKeyDef := tableDef
 	odkuFinalOnlyCheckDef := *tableDef
@@ -3525,13 +3610,26 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			return 0, err
 		}
 		odkuNeedFkCheck = len(odkuAllForeignKeyDef.Fkeys) > 0
-		affectedChecks := make(map[*plan.CheckDef]struct{}, len(odkuActionConstraintDef.Checks))
-		for _, check := range odkuActionConstraintDef.Checks {
-			affectedChecks[check] = struct{}{}
-		}
-		for _, check := range tableDef.Checks {
-			if _, affected := affectedChecks[check]; !affected {
-				odkuFinalOnlyCheckDef.Checks = append(odkuFinalOnlyCheckDef.Checks, check)
+		if builder.isInsertIgnore {
+			// The offered image already passed CHECK. A duplicate proposes a new
+			// image on each assignment replay, before the next action can read it.
+			ignoreUpdateChecks, err = bindRowCheckPredicates(builder, odkuActionConstraintDef, 0,
+				func(name string) (int32, bool) { pos, ok := tableDef.Name2ColIndex[name]; return pos, ok }, nil)
+			if err != nil {
+				return 0, err
+			}
+			odkuActionConstraintDef.Checks = nil
+			replayFKs = odkuActionConstraintDef.Fkeys
+			odkuActionConstraintDef.Fkeys = nil
+		} else {
+			affectedChecks := make(map[*plan.CheckDef]struct{}, len(odkuActionConstraintDef.Checks))
+			for _, check := range odkuActionConstraintDef.Checks {
+				affectedChecks[check] = struct{}{}
+			}
+			for _, check := range tableDef.Checks {
+				if _, affected := affectedChecks[check]; !affected {
+					odkuFinalOnlyCheckDef.Checks = append(odkuFinalOnlyCheckDef.Checks, check)
+				}
 			}
 		}
 	}
@@ -3598,25 +3696,32 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			selectNode.ProjectList = append(selectNode.ProjectList, MakePlan2BoolConstExprWithType(true))
 		}
 	}
+	useTargetPk := onDupAction == plan.Node_UPDATE && firstUniqueIdxPos >= 0 && !builder.canSkipDedup(tableDef)
+	// A single primary key is already resolved by DEDUP. Only competing keys
+	// need ordered target arbitration before DEDUP sees their resolved identity.
+	checkInsertFK := builder.isInsertIgnore && odkuNeedFkCheck && !useTargetPk
+
 	if useTargetPk {
-		oldSelectTag := selectTag
 		// Append action metadata before target resolution so the stateful arbiter's
 		// resolved target remains the final output column. PRE_INSERT_UK emits a
 		// physical batch directly rather than evaluating its Plan.ProjectList; adding
 		// metadata after this node would shift the runtime target away from the column
 		// consumed by the main DEDUP join.
+		var freshFKs []*plan.ForeignKeyDef
+		if builder.isInsertIgnore && odkuNeedFkCheck {
+			freshFKs = odkuAllForeignKeyDef.Fkeys
+		}
 		lastNodeID, selectTag, targetPkPos, err = builder.buildOnDupTargetPkResolution(
-			bindCtx, dmlCtx, tableDef, lastNodeID, selectTag, colName2Idx, skipUniqueIdx, selectNode.ProjectList)
+			bindCtx, dmlCtx, tableDef, lastNodeID, selectTag, colName2Idx, skipUniqueIdx, selectNode.ProjectList, freshFKs)
 		if err != nil {
 			return 0, err
 		}
 		selectNode = builder.qry.Nodes[lastNodeID]
-
-		// The update expressions (e.g. VALUES(col)) were bound against the original
-		// select tag; the resolution project re-projects every incoming column at
-		// its original position under the new tag, so retarget those references.
-		for _, updateExpr := range updateColExprList {
-			replaceColRefTag(updateExpr, oldSelectTag, selectTag)
+	}
+	// Input CHECKs and target resolution both re-project the offered row.
+	if selectTag != updateInputTag {
+		for _, expr := range updateColExprList {
+			replaceColRefTag(expr, updateInputTag, selectTag)
 		}
 	}
 
@@ -3879,12 +3984,12 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		}
 	}
 	useInsertIgnoreMultiDedup := onDupAction == plan.Node_IGNORE &&
-		uniqueConstraintCount > 1 && !builder.canSkipDedup(tableDef)
+		(uniqueConstraintCount > 1 || admissionPos >= 0) && !builder.canSkipDedup(tableDef)
 	if useInsertIgnoreMultiDedup {
 		oldSelectTag := selectTag
 		lastNodeID, selectTag, selectNode, err = builder.appendInsertIgnoreMultiDedup(
 			bindCtx, tableDef, objRef, lastNodeID, selectTag, selectNode, colName2Idx,
-			autoIncrementGeneratedColumn,
+			autoIncrementGeneratedColumn, admissionPos,
 			skipUniqueIdx, appendedUniqueProjs, idxObjRefs, idxTableDefs)
 		if err != nil {
 			return 0, err
@@ -4092,6 +4197,8 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 					AffectedRowsCol:        &plan.ColRef{RelPos: selectTag, ColPos: affectedRowsInputPos},
 					PhysicalChangedRowsCol: &plan.ColRef{RelPos: selectTag, ColPos: physicalChangedRowsInputPos},
 					UpdateCheckColIdxList:  updateCheckColIdxList,
+					UpdateRowChecks:        ignoreUpdateChecks,
+					CheckInsertFk:          checkInsertFK,
 					CountFoundRows:         countFoundRows,
 					EmitActionRows:         emitODKUActionRows,
 				}
@@ -4140,22 +4247,18 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 					}
 				}
 				if odkuNeedFkCheck {
-					colByID := make(map[uint64]int32, len(tableDef.Cols))
-					for i, col := range tableDef.Cols {
-						colByID[col.ColId] = int32(i)
+					var offeredColumns map[string]int32
+					if checkInsertFK {
+						offeredColumns = colName2Idx
 					}
 					for fkIdx, fk := range odkuAllForeignKeyDef.Fkeys {
-						check := plan.ODKUForeignKeyCheck{EligibilityCol: &plan.ColRef{
-							RelPos: selectTag, ColPos: odkuFkEligibilityInputPos[fkIdx],
-						}}
-						for _, colID := range fk.Cols {
-							pos, ok := colByID[colID]
-							if !ok {
-								return 0, moerr.NewInternalErrorf(builder.GetContext(),
-									"ON DUPLICATE KEY UPDATE cannot locate foreign-key column %d", colID)
-							}
-							check.ColIdxList = append(check.ColIdxList, pos)
+						check, err := builder.bindODKUForeignKey(bindCtx, tableDef, fk, selectTag, offeredColumns,
+							checkInsertFK || slices.Contains(replayFKs, fk))
+						if err != nil {
+							return 0, err
 						}
+						check.EligibilityCol = &plan.ColRef{RelPos: selectTag, ColPos: odkuFkEligibilityInputPos[fkIdx]}
+
 						dedupJoinNode.DedupJoinCtx.ForeignKeyChecks = append(
 							dedupJoinNode.DedupJoinCtx.ForeignKeyChecks, check)
 					}
@@ -6356,7 +6459,8 @@ func (builder *QueryBuilder) appendNodesForInsertStmt(
 	// A table without a user-visible AUTO_INCREMENT column may still carry
 	// MatrixOne's hidden fake primary key. That key is an allocation detail and
 	// must not become LAST_INSERT_ID or an ODKU OK-packet value.
-	trackODKUResult := builder.isODKU && odkuAutoIncrementColumn >= 0
+	trackODKUResult := builder.isODKU && odkuAutoIncrementColumn >= 0 &&
+		(tableDef.Pkey.PkeyColName != catalog.FakePrimaryKeyColName || firstInsertUniqueIndex(tableDef, skipUniqueIdx) >= 0)
 	if trackODKUResult {
 		// ODKU uses the same pre-allocation generated marker as INSERT IGNORE,
 		// but keeps a distinct statement-local ordinal beside it.  The marker is
@@ -6560,6 +6664,7 @@ func (builder *QueryBuilder) buildValueScan(
 	}
 
 	proc := builder.compCtx.GetProcess()
+	strictMode := function.StrictSqlModeForAssignment(proc)
 	lastTag := builder.genNewBindTag()
 	colCount := len(colNames)
 	rowsetData := &plan.RowsetData{
@@ -6681,7 +6786,7 @@ func (builder *QueryBuilder) buildValueScan(
 					literal = unwrapParenExpr(literal)
 				}
 				if nv, ok := literal.(*tree.NumVal); ok && !isEnumOrSetPlanType(&col.Typ) && !isTypedArrayPlanType(&col.Typ) && !isAttributedDecimalPlanType(col.Typ) {
-					expr, err := MakeInsertValueConstExpr(proc, nv, &colTyp, builder.isInsertIgnore)
+					expr, err := makeInsertValueConstExprWithMode(proc, nv, &colTyp, builder.isInsertIgnore, strictMode)
 					if err != nil {
 						return 0, nil, err
 					}

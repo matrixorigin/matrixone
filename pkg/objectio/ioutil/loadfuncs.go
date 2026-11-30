@@ -18,10 +18,10 @@ import (
 	"context"
 	"math"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
-	"github.com/matrixorigin/matrixone/pkg/container/bufferlease"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
@@ -158,7 +158,7 @@ func readColumnsData(
 
 // LoadColumnsDataInto reads a block while its FileService cache entries are
 // pinned and materializes directly into caller-owned destination Vectors. A
-// nil sels copies every row; a non-nil sels copies only the selected rows.
+// nil rows copies every row; a non-nil rows copies only the rows set in it.
 //
 // visibilityTS is non-nil for appendable blocks. In that case the internal
 // commit-ts column is read in the same IOVector and rows newer than the
@@ -172,13 +172,13 @@ func LoadColumnsDataInto(
 	fs fileservice.FileService,
 	location objectio.Location,
 	destinations []*vector.Vector,
-	sels []int64,
+	rows *bitmap.Bitmap,
 	visibilityTS *types.TS,
 	m *mpool.MPool,
 	policy fileservice.Policy,
 ) (deleteMask objectio.Bitmap, fromCache bool, err error) {
 	return loadColumnsDataInto(ctx, columns, typs, fs, location, destinations,
-		sels, visibilityTS, m, policy, false, nil, nil)
+		rows, visibilityTS, m, policy, false, nil, nil)
 }
 
 // LoadColumnsDataIntoReadonly materializes complete, non-appendable columns
@@ -204,11 +204,12 @@ func LoadColumnsDataIntoReadonly(
 // LoadColumnsDataIntoBorrowed borrows only entries with ObjectIO's immutable
 // validation capability and an admitted per-column borrow policy. A nil policy
 // preserves full borrowing; an incompatible policy conservatively copies owned.
-// keeper is the lender of every borrowed destination (normally the batch the
-// destinations belong to): it holds the cache pins until it drops or reuses
-// those vectors. A nil keeper copies every column.
-func LoadColumnsDataIntoBorrowed(ctx context.Context, columns []uint16, typs []types.Type, fs fileservice.FileService, location objectio.Location, destinations []*vector.Vector, m *mpool.MPool, policy fileservice.Policy, allowBorrow []bool, keeper bufferlease.Keeper) (bool, error) {
-	_, hit, err := loadColumnsDataInto(ctx, columns, typs, fs, location, destinations, nil, nil, m, policy, false, keeper, allowBorrow)
+// pins takes the cache pins of every borrowed destination for the lender, the
+// producer that published the destinations (for a scan, its reader request):
+// the producer releases them when it reuses or drops those vectors. Nil pins
+// copy every column.
+func LoadColumnsDataIntoBorrowed(ctx context.Context, columns []uint16, typs []types.Type, fs fileservice.FileService, location objectio.Location, destinations []*vector.Vector, m *mpool.MPool, policy fileservice.Policy, allowBorrow []bool, pins *objectio.CachePins) (bool, error) {
+	_, hit, err := loadColumnsDataInto(ctx, columns, typs, fs, location, destinations, nil, nil, m, policy, false, pins, allowBorrow)
 	return hit, err
 }
 
@@ -233,12 +234,12 @@ func loadColumnsDataInto(
 	fs fileservice.FileService,
 	location objectio.Location,
 	destinations []*vector.Vector,
-	sels []int64,
+	rows *bitmap.Bitmap,
 	visibilityTS *types.TS,
 	m *mpool.MPool,
 	policy fileservice.Policy,
 	readonlyArea bool,
-	keeper bufferlease.Keeper,
+	pins *objectio.CachePins,
 	allowBorrow []bool,
 ) (deleteMask objectio.Bitmap, fromCache bool, err error) {
 	if len(columns) != len(destinations) {
@@ -269,7 +270,7 @@ func loadColumnsDataInto(
 		err = moerr.NewInvalidInputNoCtx("nil mpool for object column materialization")
 		return
 	}
-	if visibilityTS != nil && sels != nil {
+	if visibilityTS != nil && rows != nil {
 		err = moerr.NewInvalidInputNoCtx("selected-row materialization cannot return a block-coordinate visibility mask")
 		return
 	}
@@ -349,9 +350,9 @@ func loadColumnsDataInto(
 		// destination (a column borrowed by an earlier block) becomes an owned
 		// vector of m again.
 		dm := destinationMP(destinations[i], m)
-		if keeper != nil && (allowBorrow == nil || len(allowBorrow) == len(columns) && allowBorrow[i]) {
+		if pins != nil && (allowBorrow == nil || len(allowBorrow) == len(columns) && allowBorrow[i]) {
 			var borrowed bool
-			borrowed, err = objectio.TryBorrowCachedVector(destinations[i], ioVectors.Entries[i].CachedData, dm, keeper)
+			borrowed, err = objectio.TryBorrowCachedVector(destinations[i], ioVectors.Entries[i].CachedData, dm, pins)
 			if err != nil {
 				return
 			}
@@ -365,17 +366,17 @@ func loadColumnsDataInto(
 				ioVectors.Entries[i].CachedData,
 				dm,
 			)
-		} else if sels == nil {
+		} else if rows == nil {
 			err = objectio.CopyCachedVectorAll(
 				destinations[i],
 				ioVectors.Entries[i].CachedData,
 				dm,
 			)
 		} else {
-			err = objectio.CopyCachedVectorRows(
+			err = objectio.CopyCachedVectorMask(
 				destinations[i],
 				ioVectors.Entries[i].CachedData,
-				sels,
+				rows,
 				dm,
 			)
 		}
@@ -388,7 +389,9 @@ func loadColumnsDataInto(
 }
 
 // LoadColumnDataBySearch executes a fixed supported varlen search while the
-// cache entry is pinned. The cache-backed Vector remains private to ObjectIO.
+// cache entry is pinned and sets the visible matching rows in out, which the
+// caller owns (see objectio.SearchCachedVector). The cache-backed Vector
+// remains private to ObjectIO.
 func LoadColumnDataBySearch(
 	ctx context.Context,
 	column uint16,
@@ -398,11 +401,12 @@ func LoadColumnDataBySearch(
 	search *objectio.ReadFilterSearch,
 	sorted bool,
 	visibilityTS *types.TS,
+	out *bitmap.Bitmap,
 	m *mpool.MPool,
 	policy fileservice.Policy,
-) (sels []int64, fromCache bool, err error) {
+) (fromCache bool, err error) {
 	if m == nil {
-		return nil, false, moerr.NewInvalidInputNoCtx("nil mpool for object column search")
+		return false, moerr.NewInvalidInputNoCtx("nil mpool for object column search")
 	}
 	var commitTSColumn *uint16
 	if visibilityTS != nil {
@@ -420,27 +424,27 @@ func LoadColumnDataBySearch(
 		policy,
 	)
 	if err != nil {
-		return nil, false, err
+		return false, err
 	}
 	defer objectio.ReleaseIOVector(&ioVectors)
 
-	sels, err = objectio.SearchCachedVector(
+	if err = objectio.SearchCachedVector(
 		ioVectors.Entries[0],
 		search,
 		sorted,
-	)
-	if err != nil {
-		return nil, false, err
+		out,
+		m,
+	); err != nil {
+		return false, err
 	}
-	if visibilityTS != nil {
-		sels, err = objectio.FilterCachedRowsByCommitTSAndAbort(
+	if visibilityTS != nil && !out.IsEmpty() {
+		if err = objectio.FilterCachedRowsByCommitTSAndAbort(
 			ioVectors.Entries[1].CachedData,
 			ioVectors.Entries[2].CachedData,
-			sels,
+			out,
 			*visibilityTS,
-		)
-		if err != nil {
-			return nil, false, err
+		); err != nil {
+			return false, err
 		}
 	}
 	return
@@ -455,7 +459,7 @@ func LoadColumnDataByTopN(
 	typ types.Type,
 	fs fileservice.FileService,
 	location objectio.Location,
-	selectRows []int64,
+	selectRows *bitmap.Bitmap,
 	orderByLimit *objectio.IndexReaderTopOp,
 	m *mpool.MPool,
 	policy fileservice.Policy,
@@ -469,9 +473,9 @@ func LoadColumnDataByTopN(
 // stay borrowed from pinned cache entries; after TopN only winner rows from the
 // deferred columns are copied into caller-owned destinations.
 //
-// materializeRows and the rows returned by selectTopRows use physical block
-// coordinates. A non-nil row slice is required from selectTopRows so an empty
-// filtered result cannot be confused with TopN's nil meaning "all rows".
+// materializeRows (nil: every row) and the rows selectTopRows sets use
+// physical block coordinates. selectTopRows sets the TopN candidates in a
+// cleared bitmap over the block that this function owns.
 func LoadColumnsDataIntoAndTopN(
 	ctx context.Context,
 	columns []uint16,
@@ -479,13 +483,13 @@ func LoadColumnsDataIntoAndTopN(
 	fs fileservice.FileService,
 	location objectio.Location,
 	destinations []*vector.Vector,
-	materializeRows []int64,
+	materializeRows *bitmap.Bitmap,
 	topColumn uint16,
 	topType types.Type,
 	deferredColumns []uint16,
 	deferredTypes []types.Type,
 	deferredDestinations []*vector.Vector,
-	selectTopRows func() ([]int64, error),
+	selectTopRows func(*bitmap.Bitmap) error,
 	orderByLimit *objectio.IndexReaderTopOp,
 	m *mpool.MPool,
 	policy fileservice.Policy,
@@ -566,7 +570,7 @@ func LoadColumnsDataIntoAndTopN(
 				destinations[i], read.Entry(i).CachedData, m,
 			)
 		} else {
-			err = objectio.CopyCachedVectorRows(
+			err = objectio.CopyCachedVectorMask(
 				destinations[i], read.Entry(i).CachedData, materializeRows, m,
 			)
 		}
@@ -575,16 +579,15 @@ func LoadColumnsDataIntoAndTopN(
 		}
 	}
 
-	selectedRows, err := selectTopRows()
-	if err != nil {
+	var selectedRows bitmap.Bitmap
+	defer selectedRows.Free()
+	if err = selectedRows.InitWithSize(int64(location.Rows()), m.Base()); err != nil {
 		return nil, nil, false, err
 	}
-	if selectedRows == nil {
-		return nil, nil, false, moerr.NewInvalidInputNoCtx(
-			"fused object topn selector returned nil rows",
-		)
+	if err = selectTopRows(&selectedRows); err != nil {
+		return nil, nil, false, err
 	}
-	sels, dists, err = read.TopN(ctx, selectedRows)
+	sels, dists, err = read.TopN(ctx, &selectedRows)
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -637,21 +640,24 @@ func LoadColumnDataBySearchAndCheckTS(
 	}
 	defer objectio.ReleaseIOVector(&ioVectors)
 
-	sels, err := objectio.SearchCachedVector(
+	var rows bitmap.Bitmap
+	defer rows.Free()
+	if err = objectio.SearchCachedVector(
 		ioVectors.Entries[0],
 		search,
 		sorted,
-	)
-	if err != nil {
+		&rows,
+		m.Base(),
+	); err != nil {
 		return false, false, false, err
 	}
-	if len(sels) == 0 {
+	if rows.IsEmpty() {
 		return false, true, fromCache, nil
 	}
 	matched, usable, err = objectio.AnyCachedTSInRangeWithAbort(
 		ioVectors.Entries[1].CachedData,
 		ioVectors.Entries[2].CachedData,
-		sels,
+		&rows,
 		from,
 		to,
 	)
@@ -699,7 +705,7 @@ func LoadColumnsData2(
 		if err != nil {
 			for _, col := range vectors {
 				if col != nil {
-					col.Close()
+					containers.ReleaseVector(col)
 				}
 			}
 			vectors = nil
@@ -715,14 +721,14 @@ func LoadColumnsData2(
 			); err != nil {
 				for _, col := range vectors {
 					if col != nil {
-						col.Close()
+						containers.ReleaseVector(col)
 					}
 				}
 				vectors = nil
 				return
 			}
 		} else {
-			vec = containers.ToTNVector(obj.(*vector.Vector), nil)
+			vec = obj.(*vector.Vector)
 		}
 		vectors[i] = vec
 	}

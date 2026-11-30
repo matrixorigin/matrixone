@@ -1031,7 +1031,7 @@ func TestCOMStmtRegexpRebindExecutesWithWireStringDomain(t *testing.T) {
 			instrExecutor, err := colexec.NewExpressionExecutor(cw.proc, projects[0])
 			require.NoError(t, err)
 			defer instrExecutor.Free()
-			input := batch.New(nil)
+			input := batch.NewWithSize(0)
 			input.SetRowCount(1)
 			instrResult, err := instrExecutor.Eval(cw.proc, []*batch.Batch{input}, nil)
 			require.NoError(t, err)
@@ -1665,7 +1665,7 @@ func TestInitExecuteStmtParamDirectResultSpecializationUsesBoundedCache(t *testi
 	executor, err := colexec.NewExpressionExecutor(cw.proc, resultExpr(reusedPlan))
 	require.NoError(t, err)
 	defer executor.Free()
-	input := batch.New(nil)
+	input := batch.NewWithSize(0)
 	input.SetRowCount(1)
 	result, err := executor.Eval(cw.proc, []*batch.Batch{input}, nil)
 	require.NoError(t, err)
@@ -1778,7 +1778,7 @@ func TestPreparedInetNtoaReusesDecimalRuntimePlan(t *testing.T) {
 		executor, err := colexec.NewExpressionExecutor(cw.proc, inetNtoa)
 		require.NoError(t, err)
 		defer executor.Free()
-		input := batch.New(nil)
+		input := batch.NewWithSize(0)
 		input.SetRowCount(1)
 		defer input.Clean(cw.proc.Mp())
 		result, err := executor.Eval(cw.proc, []*batch.Batch{input}, nil)
@@ -1926,7 +1926,7 @@ func TestSQLPreparedBooleanDirectResultIsIndependentOfNumericSibling(t *testing.
 						t.Helper()
 						executor, err := colexec.NewExpressionExecutor(cw.proc, expr)
 						require.NoError(t, err)
-						input := batch.New(nil)
+						input := batch.NewWithSize(0)
 						input.SetRowCount(1)
 						result, err := executor.Eval(cw.proc, []*batch.Batch{input}, nil)
 						require.NoError(t, err)
@@ -2833,7 +2833,7 @@ func TestInitExecuteStmtParamSpecializesBinaryRuntimePlan(t *testing.T) {
 	executor, execErr := colexec.NewExpressionExecutor(cw.proc, projectNode.ProjectList[0])
 	require.NoError(t, execErr)
 	defer executor.Free()
-	input := batch.New(nil)
+	input := batch.NewWithSize(0)
 	input.SetRowCount(1)
 	vec, evalErr := executor.Eval(cw.proc, []*batch.Batch{input}, nil)
 	require.NoError(t, evalErr)
@@ -2877,7 +2877,7 @@ func TestInitExecuteStmtParamAcceptsPaddedBinaryDecimal(t *testing.T) {
 	executor, err := colexec.NewExpressionExecutor(cw.proc, project)
 	require.NoError(t, err)
 	defer executor.Free()
-	input := batch.New(nil)
+	input := batch.NewWithSize(0)
 	input.SetRowCount(1)
 	result, err := executor.Eval(cw.proc, []*batch.Batch{input}, nil)
 	require.NoError(t, err)
@@ -3062,7 +3062,7 @@ func TestInitExecuteStmtParamSpecializesSQLExecuteCommonTypePlan(t *testing.T) {
 	executor, execErr := colexec.NewExpressionExecutor(cw.proc, project)
 	require.NoError(t, execErr)
 	defer executor.Free()
-	input := batch.New(nil)
+	input := batch.NewWithSize(0)
 	input.SetRowCount(1)
 	vec, evalErr := executor.Eval(cw.proc, []*batch.Batch{input}, nil)
 	require.NoError(t, evalErr)
@@ -3243,7 +3243,7 @@ func TestPreparedBitCountPreservesRepreparedNumericProtocolType(t *testing.T) {
 		executor, execErr := colexec.NewExpressionExecutor(cw.proc, projectNode.ProjectList[0])
 		require.NoError(t, execErr)
 		defer executor.Free()
-		input := batch.New(nil)
+		input := batch.NewWithSize(0)
 		input.SetRowCount(1)
 		result, evalErr := executor.Eval(cw.proc, []*batch.Batch{input}, nil)
 		require.NoError(t, evalErr)
@@ -3534,7 +3534,7 @@ func TestPreparedBitCountStateAdvancesAlongsideOtherNumericOverloads(t *testing.
 	executor, execErr := colexec.NewExpressionExecutor(cw.proc, projectNode.ProjectList[1])
 	require.NoError(t, execErr)
 	defer executor.Free()
-	input := batch.New(nil)
+	input := batch.NewWithSize(0)
 	input.SetRowCount(1)
 	result, evalErr := executor.Eval(cw.proc, []*batch.Batch{input}, nil)
 	require.NoError(t, evalErr)
@@ -5241,7 +5241,7 @@ func TestValidateCapturedPrepareSchemasSkipsPlansRebuiltEveryExecute(t *testing.
 		return nil, nil, assert.AnError
 	}
 	changed, validated, err := validateCapturedPrepareSchemas(
-		7, schemas, resolve, nil, timestamp.Timestamp{}, true, rebuildEveryExecute)
+		7, schemas, resolve, nil, nil, timestamp.Timestamp{}, true, rebuildEveryExecute)
 	require.NoError(t, err)
 	require.False(t, changed)
 	require.False(t, validated)
@@ -5249,7 +5249,7 @@ func TestValidateCapturedPrepareSchemasSkipsPlansRebuiltEveryExecute(t *testing.
 		"a guaranteed rebuild must not resolve stale subscription ObjectRefs")
 
 	changed, validated, err = validateCapturedPrepareSchemas(
-		7, schemas, resolve, nil, timestamp.Timestamp{}, true, false)
+		7, schemas, resolve, nil, nil, timestamp.Timestamp{}, true, false)
 	require.ErrorIs(t, err, assert.AnError)
 	require.False(t, changed)
 	require.True(t, validated)
@@ -5403,7 +5403,7 @@ func TestValidateHistoricalSubscriptionUsesCapturedAlias(t *testing.T) {
 					}
 					require.Same(t, snapshot, got)
 					return tc.ref, tc.def, tc.err
-				}, nil, timestamp.Timestamp{}, true, false)
+				}, nil, nil, timestamp.Timestamp{}, true, false)
 			if tc.err != nil {
 				require.ErrorIs(t, err, tc.err, "captured T must not bypass the corresponding publication's current authorization")
 			} else {
@@ -6847,7 +6847,7 @@ func TestInitExecuteStmtParamSpecializesCOMStmtBinaryFunction(t *testing.T) {
 	executor, err := colexec.NewExpressionExecutor(cw.proc, root.ProjectList[0])
 	require.NoError(t, err)
 	defer executor.Free()
-	input := batch.New(nil)
+	input := batch.NewWithSize(0)
 	input.SetRowCount(1)
 	value, err := executor.Eval(cw.proc, []*batch.Batch{input}, nil)
 	require.NoError(t, err)
@@ -7605,4 +7605,15 @@ func TestExecuteUserParamsForgetsFinishedProcesses(t *testing.T) {
 	require.Nil(t, live.GetPrepareParams())
 	require.Nil(t, other.GetPrepareParams())
 	require.Zero(t, mp.CurrNB())
+}
+
+func TestDatabaseDefaultDependencyDispatchIsMarkerBased(t *testing.T) {
+	// Dispatch must key on the disjoint identity marker, never on the
+	// mo_database_defaults spelling that a permitted user relation can carry
+	// (review 6099442104 collision follow-up).
+	require.False(t, plan2.IsDatabaseDefaultDependency(
+		&plan.ObjectRef{ObjName: "mo_database_defaults", Obj: 27, Server: 3}))
+	require.False(t, plan2.IsDatabaseDefaultDependency(&plan.ObjectRef{ObjName: "mo_database_defaults"}))
+	require.True(t, plan2.IsDatabaseDefaultDependency(
+		&plan.ObjectRef{ObjName: "mo_database_defaults", Obj: plan2.DatabaseDefaultDependencyObjID}))
 }
