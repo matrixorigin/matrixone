@@ -13,5 +13,7 @@ their values. The SQL decoder uses the Go standard library's DEFLATE reader.
 Generated source comes from the official Go 1.26.4 toolchain under its BSD
 license. To reproduce it, run `python3 pkg/internal/sqlcompat/generate.py` from
 the checkout. Stock Go 1.27.1 builds consume the checked-in sources directly.
+The corresponding upstream conformance tests exercise the pinned code under
+the new compiler, including decoding released DEFLATE output with its reader.
 An intentional semantic change must verify the effect on released values,
 identifiers, and dependent indexes before changing the pinned source.

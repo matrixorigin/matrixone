@@ -28,13 +28,13 @@ def write(relative_path, original_path, text):
     written.append(path)
 
 
-def copy_package(original, destination, files):
+def copy_package(original, destination, files, transform=lambda text: text):
     for filename in files.split():
         text = (source / original / filename).read_text()
         text = text.replace('"unicode"', f'"{IMPORT_PATH}/unicode"')
         text = text.replace('"regexp/syntax"', f'"{IMPORT_PATH}/regexp/syntax"')
         text = re.sub(r"^//go:generate .*\n", "", text, flags=re.MULTILINE)
-        write(f"{destination}/{filename}", f"src/{original}/{filename}", text)
+        write(f"{destination}/{filename}", f"src/{original}/{filename}", transform(text))
 
 
 for name in ("LICENSE", "PATENTS"):
@@ -91,5 +91,55 @@ write("case.go", "src/bytes/bytes.go and src/strings/strings.go",
       + 'import (\n\t"bytes"\n\t"strings"\n\t"unicode/utf8"\n\n'
       + f'\t"{IMPORT_PATH}/unicode"\n)\n\n'
       + "\n\n".join(methods) + "\n")
+
+
+def regexp_test(text):
+    # The upstream race builders change the iteration count of benchmarks.
+    return text.replace('\t"internal/testenv"\n', "").replace(
+        'strings.HasSuffix(testenv.Builder(), "-race")', "false")
+
+
+def unicode_test(text):
+    # Exercise the pinned special-case mapping through the same string mapper.
+    return text.replace(
+        'strings.ToLowerSpecial(SpecialCase([]CaseRange{noChangeForCapitalA}), "ABC")',
+        'strings.Map(SpecialCase([]CaseRange{noChangeForCapitalA}).ToLower, "ABC")')
+
+
+def deflate_test(text):
+    # Round-trip the released encoder through the current SQL decoder.
+    return (text.replace('\t"internal/testenv"\n', '\tstdflate "compress/flate"\n')
+            .replace(' && testenv.Builder() == ""', "")
+            .replace("NewReader(", "stdflate.NewReader(")
+            .replace("NewReaderDict(", "stdflate.NewReaderDict(")
+            .replace("../testdata/e.txt", "testdata/e.txt")
+            .replace("../../testdata/Isaac.Newton-Opticks.txt", "testdata/Isaac.Newton-Opticks.txt"))
+
+
+def writer_test(text):
+    # BenchmarkEncode depends on the inflate package's benchmark driver.
+    text = re.sub(r"^func Benchmark[^\n]+ \{\n.*?^\}\n", "", text,
+                  flags=re.MULTILINE | re.DOTALL)
+    return text.replace('\t"runtime"\n', "")
+
+
+copy_package("unicode", "unicode", "digit_test.go graphic_test.go letter_test.go script_test.go", unicode_test)
+copy_package("regexp", "regexp", "all_test.go exec_test.go exec2_test.go find_test.go onepass_test.go", regexp_test)
+copy_package("regexp/syntax", "regexp/syntax", "parse_test.go prog_test.go simplify_test.go")
+copy_package("compress/flate", "flate", "deflate_test.go", deflate_test)
+copy_package("compress/flate", "flate", "huffman_bit_writer_test.go")
+copy_package("compress/flate", "flate", "writer_test.go", writer_test)
+
+for original, destination, patterns in (
+    ("regexp", "regexp", ("*.dat", "re2-search.txt", "re2-exhaustive.txt.bz2")),
+    ("compress/flate", "flate", ("huffman-*", "null-long-match.*")),
+):
+    data_directory = TARGET / destination / "testdata"
+    data_directory.mkdir(exist_ok=True)
+    for pattern in patterns:
+        for entry in (source / original / "testdata").glob(pattern):
+            shutil.copyfile(entry, data_directory / entry.name)
+for name in ("compress/testdata/e.txt", "testdata/Isaac.Newton-Opticks.txt"):
+    shutil.copyfile(source / name, TARGET / "flate/testdata" / Path(name).name)
 
 subprocess.run(["gofmt", "-w", *written], check=True)

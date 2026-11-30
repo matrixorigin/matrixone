@@ -1,0 +1,5 @@
+# The encoder fixtures are raw byte streams, including mixed line endings.
+flate/testdata/* binary
+
+# Keep the upstream test data intact, including whitespace in a comment.
+regexp/testdata/repetition.dat -whitespace
