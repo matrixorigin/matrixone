@@ -60,6 +60,30 @@ func NewBatchWithDeletes(capacity int) *BatchWithDeletes {
 	}
 }
 
+// NewBatchWithDeletesTypes returns a batch of empty vectors of colTypes, all
+// from mp.
+func NewBatchWithDeletesTypes(colTypes []types.Type, mp *mpool.MPool) *BatchWithDeletes {
+	return &BatchWithDeletes{Batch: *NewWithTypes(colTypes, mp)}
+}
+
+// NewBatchWithDeletesFromPool returns a batch of empty vectors of colTypes lent
+// by pool, with room for rows rows.
+func NewBatchWithDeletesFromPool(colTypes []types.Type, rows int, pool *vector.VectorPool) (*BatchWithDeletes, error) {
+	bat := NewBatchWithDeletes(len(colTypes))
+	for i := range colTypes {
+		vec := pool.GetVector(&colTypes[i])
+		bat.AddVector(vec)
+		if rows <= 0 {
+			continue
+		}
+		if err := vec.PreExtend(rows, vec.MPool()); err != nil {
+			bat.Close()
+			return nil, err
+		}
+	}
+	return bat, nil
+}
+
 // AddVector appends a column.
 func (bat *BatchWithDeletes) AddVector(vec *vector.Vector) {
 	bat.Vecs = append(bat.Vecs, vec)

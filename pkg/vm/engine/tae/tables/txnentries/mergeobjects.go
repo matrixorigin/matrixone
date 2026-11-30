@@ -372,10 +372,10 @@ func (entry *mergeObjectsEntry) transferObjectDeletes(
 		id := targetObj.Fingerprint()
 		id.SetBlockOffset(destpos.BlkIdx)
 		if pkVec == nil {
-			pkVec = containers.MakeVector(*deletesPK.GetType(), entry.rt.VectorPool.Small.GetMPool())
+			pkVec = vector.NewVec(*deletesPK.GetType(), entry.rt.VectorPool.Small.GetMPool())
 		}
 		if rowIDVec == nil {
-			rowIDVec = containers.MakeVector(types.T_Rowid.ToType(), entry.rt.VectorPool.Small.GetMPool())
+			rowIDVec = vector.NewVec(types.T_Rowid.ToType(), entry.rt.VectorPool.Small.GetMPool())
 		}
 		rowID := types.NewRowIDWithObjectIDBlkNumAndRowID(*targetObj.GetID(), destpos.BlkIdx, destpos.RowIdx)
 		if err = vector.AppendFixed(rowIDVec, rowID, false, rowIDVec.MPool()); err == nil {

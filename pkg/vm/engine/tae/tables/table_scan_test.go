@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
@@ -124,7 +125,7 @@ func TestTombstoneRangeScanClosesPartialBatchOnError(t *testing.T) {
 	defer mpool.DeleteMPool(mp)
 	partial := batch.NewBatchWithDeletes(0)
 	defer partial.Close()
-	values := containers.MakeVector(types.T_int64.ToType(), mp)
+	values := vector.NewVec(types.T_int64.ToType(), mp)
 	values.MustAppendValue(int64(1), false)
 	partial.AddVector(values)
 

@@ -365,8 +365,8 @@ func (n *AppendMVCCHandle) collectAppendLocked(
 			return
 		}
 		if commitTSVec == nil {
-			commitTSVec = containers.MakeVector(types.T_TS.ToType(), mp)
-			abortVec = containers.MakeVector(types.T_bool.ToType(), mp)
+			commitTSVec = vector.NewVec(types.T_TS.ToType(), mp)
+			abortVec = vector.NewVec(types.T_bool.ToType(), mp)
 		}
 		if preserveOffsets && selection.MaxRow < node.startRow {
 			if err = appendRows(txnif.UncommitTS, true, int(node.startRow-selection.MaxRow)); err != nil {

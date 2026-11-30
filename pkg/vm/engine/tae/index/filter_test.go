@@ -172,7 +172,7 @@ func TestHybridBloomFilter(t *testing.T) {
 	blk3_1 := types.NewBlockidWithObjectID(&obj3, 1)
 	blk3_2 := types.NewBlockidWithObjectID(&obj3, 2)
 	blk3_3 := types.NewBlockidWithObjectID(&obj3, 3)
-	rowids := containers.MakeVector(types.T_Rowid.ToType(), common.DefaultAllocator)
+	rowids := vector.NewVec(types.T_Rowid.ToType(), common.DefaultAllocator)
 	defer containers.ReleaseVector(rowids)
 	for i := 0; i < 10; i++ {
 		rowids.MustAppendValue(types.NewRowid(&blk1_0, uint32(i)), false)

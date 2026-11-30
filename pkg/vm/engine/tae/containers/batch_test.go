@@ -31,9 +31,7 @@ import (
 func TestBatch1a(t *testing.T) {
 	vecTypes := types.MockColTypes()[2:4] // int32, int64
 	attrs := []string{"attr1", "attr2"}
-	opts := containers.Options{}
-	opts.Capacity = 0
-	bat := containers.BuildBatch(vecTypes, opts)
+	bat := batch.NewBatchWithDeletesTypes(vecTypes, common.DefaultAllocator)
 	bat.Vecs[0].MustAppendValue(int32(1), false)
 	bat.Vecs[0].MustAppendValue(int32(2), false)
 	bat.Vecs[0].MustAppendValue(int32(3), false)
@@ -64,9 +62,7 @@ func TestBatch1a(t *testing.T) {
 func TestBatch1b(t *testing.T) {
 	vecTypes := types.MockColTypes()[12:14] // Varchar, Char
 	attrs := []string{"attr1", "attr2"}
-	opts := containers.Options{}
-	opts.Capacity = 0
-	bat := containers.BuildBatch(vecTypes, opts)
+	bat := batch.NewBatchWithDeletesTypes(vecTypes, common.DefaultAllocator)
 	bat.Vecs[0].MustAppendValue([]byte("a"), false)
 	bat.Vecs[0].MustAppendValue([]byte("b"), false)
 	bat.Vecs[0].MustAppendValue([]byte("c"), false)
@@ -134,9 +130,10 @@ func TestBatchWithPool(t *testing.T) {
 	uid := uuid.New()
 	pool := containers.NewVectorPool(uid.String(), 200)
 
-	bat := containers.BuildBatchWithPool(colTypes, 0, pool)
+	bat, err := batch.NewBatchWithDeletesFromPool(colTypes, 0, pool)
+	assert.NoError(t, err)
 
-	err := bat.Append(seedBat)
+	err = bat.Append(seedBat)
 	assert.NoError(t, err)
 	assert.True(t, seedBat.Equals(bat))
 

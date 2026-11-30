@@ -20,6 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/assert"
@@ -32,7 +33,7 @@ import (
 func TestGetOffsetByValNarrowArray(t *testing.T) {
 	mp := mpool.MustNewZero()
 	typ := types.New(types.T_array_int8, 2, 0)
-	vec := containers.MakeVector(typ, mp)
+	vec := vector.NewVec(typ, mp)
 	defer containers.ReleaseVector(vec)
 	// byte-sorted rows so binary search is well-defined
 	vec.MustAppendValue(types.ArrayToBytes([]int8{1, 1}), false)

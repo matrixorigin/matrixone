@@ -51,7 +51,7 @@ func TestReshapeBatches(t *testing.T) {
 	for i := range fromLayout {
 		batches[i] = batch.NewBatchWithDeletes(0)
 		for j := 0; j < batchSize; j++ {
-			vec := containers.MakeVector(types.T_int32.ToType(), common.DefaultAllocator)
+			vec := vector.NewVec(types.T_int32.ToType(), common.DefaultAllocator)
 			for k := uint32(0); k < fromLayout[i]; k++ {
 				vec.MustAppendValue(int32(k), false)
 			}

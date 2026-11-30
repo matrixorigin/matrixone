@@ -22,6 +22,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
@@ -249,7 +250,7 @@ func TestFillInCommitTSVecPreservesPhysicalRowGaps(t *testing.T) {
 	n2.End = ts2
 
 	mp := mpool.MustNewZero()
-	commitTS := containers.MakeVector(types.T_TS.ToType(), mp)
+	commitTS := vector.NewVec(types.T_TS.ToType(), mp)
 	defer containers.ReleaseVector(commitTS)
 	h.RLock()
 	require.NoError(t, h.FillInCommitTSVecLocked(commitTS, 10, mp))

@@ -20,13 +20,14 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/stretchr/testify/require"
 )
 
 // Compact removes the deleted rows from every vector and keeps NULLs aligned.
 func TestBatchCompactByDeletes(t *testing.T) {
 	mp := mpool.MustNewZero()
-	vec := MakeVector(types.T_int32.ToType(), mp)
+	vec := vector.NewVec(types.T_int32.ToType(), mp)
 	for i := 0; i < 10; i++ {
 		vec.MustAppendValue(int32(i), i == 4 || i == 5)
 	}

@@ -31,13 +31,13 @@ func TestLowPrecisionFloatBatchWALRoundTrip(t *testing.T) {
 	mp := mpool.MustNewZero()
 	bat := batch.NewBatchWithDeletes(0)
 	defer bat.Close()
-	id := MakeVector(types.T_int32.ToType(), mp)
+	id := vector.NewVec(types.T_int32.ToType(), mp)
 	id.MustAppendValue(int32(1), false)
 	id.MustAppendValue(int32(2), false)
 	bat.AddVector(id)
 	cols := map[string]types.T{"a": types.T_bf16, "b": types.T_float16, "c": types.T_float8, "d": types.T_float4}
 	for _, name := range []string{"a", "b", "c", "d"} {
-		vec := MakeVector(cols[name].ToType(), mp)
+		vec := vector.NewVec(cols[name].ToType(), mp)
 		switch cols[name] {
 		case types.T_bf16:
 			vec.MustAppendValue(types.BF16FromFloat32(1.5), false)
@@ -85,7 +85,7 @@ func TestLowPrecisionFloatVectorGetUpdate(t *testing.T) {
 		{types.T_float8, types.Float8FromFloat32(1.5), types.Float8FromFloat32(2)},
 		{types.T_float4, types.Float4FromFloat32(1.5), types.Float4FromFloat32(2)},
 	} {
-		vec := MakeVector(tc.oid.ToType(), mp)
+		vec := vector.NewVec(tc.oid.ToType(), mp)
 		vec.MustAppendValue(tc.one, false)
 		vec.MustAppendValue(nil, true)
 		require.Equal(t, tc.one, vec.GetValue(0), tc.oid.String())

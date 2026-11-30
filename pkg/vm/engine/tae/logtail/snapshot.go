@@ -1548,8 +1548,8 @@ func (sm *SnapshotMeta) SaveMeta(name string, fs fileservice.FileService) (uint3
 	bat := batch.NewBatchWithDeletes(0)
 	deltaBat := batch.NewBatchWithDeletes(0)
 	for i := range objectInfoSchemaAttr {
-		bat.AddVector(containers.MakeVector(objectInfoSchemaTypes[i], common.DebugAllocator))
-		deltaBat.AddVector(containers.MakeVector(objectInfoSchemaTypes[i], common.DebugAllocator))
+		bat.AddVector(vector.NewVec(objectInfoSchemaTypes[i], common.DebugAllocator))
+		deltaBat.AddVector(vector.NewVec(objectInfoSchemaTypes[i], common.DebugAllocator))
 	}
 	appendBatForMap := func(
 		bat *batch.BatchWithDeletes,
@@ -1621,10 +1621,10 @@ func (sm *SnapshotMeta) SaveTableInfo(name string, fs fileservice.FileService) (
 	pitrTableBat := batch.NewBatchWithDeletes(0)
 	iscpTableBat := batch.NewBatchWithDeletes(0)
 	for i := range tableInfoSchemaAttr {
-		bat.AddVector(containers.MakeVector(tableInfoSchemaTypes[i], common.DebugAllocator))
-		snapTableBat.AddVector(containers.MakeVector(tableInfoSchemaTypes[i], common.DebugAllocator))
-		pitrTableBat.AddVector(containers.MakeVector(tableInfoSchemaTypes[i], common.DebugAllocator))
-		iscpTableBat.AddVector(containers.MakeVector(tableInfoSchemaTypes[i], common.DebugAllocator))
+		bat.AddVector(vector.NewVec(tableInfoSchemaTypes[i], common.DebugAllocator))
+		snapTableBat.AddVector(vector.NewVec(tableInfoSchemaTypes[i], common.DebugAllocator))
+		pitrTableBat.AddVector(vector.NewVec(tableInfoSchemaTypes[i], common.DebugAllocator))
+		iscpTableBat.AddVector(vector.NewVec(tableInfoSchemaTypes[i], common.DebugAllocator))
 	}
 	appendBat := func(bat *batch.BatchWithDeletes, table *tableInfo) {
 		vector.AppendFixed[uint32](
@@ -1670,7 +1670,7 @@ func (sm *SnapshotMeta) SaveTableInfo(name string, fs fileservice.FileService) (
 
 	aObjDelTsBat := batch.NewBatchWithDeletes(0)
 	for i := range aObjectDelSchemaAttr {
-		aObjDelTsBat.AddVector(containers.MakeVector(aObjectDelSchemaTypes[i], common.DebugAllocator))
+		aObjDelTsBat.AddVector(vector.NewVec(aObjectDelSchemaTypes[i], common.DebugAllocator))
 	}
 
 	for ts := range sm.aobjDelTsMap {
@@ -1925,7 +1925,7 @@ func (sm *SnapshotMeta) ReadMeta(ctx context.Context, name string, fs fileservic
 		pkgVec := mobat.Vecs[i]
 		var vec containers.Vector
 		if pkgVec.Length() == 0 {
-			vec = containers.MakeVector(objectInfoSchemaTypes[i], common.DebugAllocator)
+			vec = vector.NewVec(objectInfoSchemaTypes[i], common.DebugAllocator)
 		} else {
 			vec = pkgVec
 		}
@@ -1952,7 +1952,7 @@ func (sm *SnapshotMeta) ReadMeta(ctx context.Context, name string, fs fileservic
 		pkgVec := moDeltaBat.Vecs[i]
 		var vec containers.Vector
 		if pkgVec.Length() == 0 {
-			vec = containers.MakeVector(objectInfoSchemaTypes[i], common.DebugAllocator)
+			vec = vector.NewVec(objectInfoSchemaTypes[i], common.DebugAllocator)
 		} else {
 			vec = pkgVec
 		}
@@ -1994,7 +1994,7 @@ func (sm *SnapshotMeta) ReadTableInfo(ctx context.Context, name string, fs files
 				pkgVec := mobat.Vecs[i]
 				var vec containers.Vector
 				if pkgVec.Length() == 0 {
-					vec = containers.MakeVector(aObjectDelSchemaTypes[i], common.DebugAllocator)
+					vec = vector.NewVec(aObjectDelSchemaTypes[i], common.DebugAllocator)
 				} else {
 					vec = pkgVec
 				}
@@ -2007,7 +2007,7 @@ func (sm *SnapshotMeta) ReadTableInfo(ctx context.Context, name string, fs files
 			pkgVec := mobat.Vecs[i]
 			var vec containers.Vector
 			if pkgVec.Length() == 0 {
-				vec = containers.MakeVector(tableInfoSchemaTypes[i], common.DebugAllocator)
+				vec = vector.NewVec(tableInfoSchemaTypes[i], common.DebugAllocator)
 			} else {
 				vec = pkgVec
 			}

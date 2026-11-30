@@ -370,7 +370,7 @@ func LoadBlkColumnsByMeta(
 			pkgVec := ioResult.Vecs[i]
 			var vec containers.Vector
 			if pkgVec.Length() == 0 {
-				vec = containers.MakeVector(colTypes[i], mp)
+				vec = vector.NewVec(colTypes[i], mp)
 			} else {
 				srcVec := pkgVec
 				defer containers.ReleaseVector(srcVec)

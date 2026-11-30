@@ -24,6 +24,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
@@ -518,10 +519,10 @@ func TestVacuumOpts(t *testing.T) {
 
 		bat := batch.NewBatchWithDeletes(0)
 		bat.AddVector(
-			containers.MakeVector(types.T_Rowid.ToType(), nil),
+			vector.NewVec(types.T_Rowid.ToType(), common.DefaultAllocator),
 		)
 		bat.AddVector(
-			containers.MakeVector(types.T_int32.ToType(), nil),
+			vector.NewVec(types.T_int32.ToType(), common.DefaultAllocator),
 		)
 
 		for j := 2000 * i; j < 2000*(i+1); j++ {

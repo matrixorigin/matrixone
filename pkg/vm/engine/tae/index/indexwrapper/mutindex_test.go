@@ -31,7 +31,7 @@ import (
 
 func TestMutIndexDeleteAtPreservesOtherPositions(t *testing.T) {
 	idx := NewMutIndex(types.T_int32.ToType())
-	keys := containers.MakeVector(types.T_int32.ToType(), common.DefaultAllocator)
+	keys := vector.NewVec(types.T_int32.ToType(), common.DefaultAllocator)
 	defer containers.ReleaseVector(keys)
 	keys.MustAppendValue(int32(7), false)
 	keys.MustAppendValue(int32(7), false)
@@ -45,14 +45,14 @@ func TestMutIndexDeleteAtPreservesOtherPositions(t *testing.T) {
 
 func TestForeachRowsByKeysSkipsNullAndMissingKeys(t *testing.T) {
 	idx := NewMutIndex(types.T_int32.ToType())
-	indexed := containers.MakeVector(types.T_int32.ToType(), common.DefaultAllocator)
+	indexed := vector.NewVec(types.T_int32.ToType(), common.DefaultAllocator)
 	defer containers.ReleaseVector(indexed)
 	indexed.MustAppendValue(int32(7), false)
 	indexed.MustAppendValue(int32(8), false)
 	indexed.MustAppendValue(int32(7), false)
 	require.NoError(t, idx.BatchUpsert(indexed, 0))
 
-	query := containers.MakeVector(types.T_int32.ToType(), common.DefaultAllocator)
+	query := vector.NewVec(types.T_int32.ToType(), common.DefaultAllocator)
 	defer containers.ReleaseVector(query)
 	query.MustAppendValue(int32(7), false)
 	query.MustAppendValue(nil, true)
@@ -70,17 +70,17 @@ func TestForeachRowsByKeysSkipsNullAndMissingKeys(t *testing.T) {
 
 func TestGetDuplicatedRowsSkipsIneligibleCandidates(t *testing.T) {
 	idx := NewMutIndex(types.T_int32.ToType())
-	indexedKeys := containers.MakeVector(types.T_int32.ToType(), common.DefaultAllocator)
+	indexedKeys := vector.NewVec(types.T_int32.ToType(), common.DefaultAllocator)
 	defer containers.ReleaseVector(indexedKeys)
 	for i := 0; i < 3; i++ {
 		indexedKeys.MustAppendValue(int32(7), false)
 	}
 	require.NoError(t, idx.BatchUpsert(indexedKeys, 0))
 
-	query := containers.MakeVector(types.T_int32.ToType(), common.DefaultAllocator)
+	query := vector.NewVec(types.T_int32.ToType(), common.DefaultAllocator)
 	defer containers.ReleaseVector(query)
 	query.MustAppendValue(int32(7), false)
-	rowIDs := containers.MakeVector(types.T_Rowid.ToType(), common.DefaultAllocator)
+	rowIDs := vector.NewVec(types.T_Rowid.ToType(), common.DefaultAllocator)
 	defer containers.ReleaseVector(rowIDs)
 	rowIDs.MustAppendValue(nil, true)
 
@@ -106,7 +106,7 @@ func TestGetDuplicatedRowsSkipsIneligibleCandidates(t *testing.T) {
 	rid := rowIDs.GetValue(0).(types.Rowid)
 	require.Equal(t, uint32(0), rid.GetRowOffset())
 
-	skippedRowIDs := containers.MakeVector(types.T_Rowid.ToType(), common.DefaultAllocator)
+	skippedRowIDs := vector.NewVec(types.T_Rowid.ToType(), common.DefaultAllocator)
 	defer containers.ReleaseVector(skippedRowIDs)
 	skippedRowIDs.MustAppendValue(nil, true)
 	err = idx.GetDuplicatedRows(
@@ -126,17 +126,17 @@ func TestGetDuplicatedRowsSkipsIneligibleCandidates(t *testing.T) {
 func TestGetDuplicatedRowsChecksOnlyMatchingRows(t *testing.T) {
 	idx := NewMutIndex(types.T_int32.ToType())
 	defer idx.Close()
-	indexed := containers.MakeVector(types.T_int32.ToType(), common.DefaultAllocator)
+	indexed := vector.NewVec(types.T_int32.ToType(), common.DefaultAllocator)
 	defer containers.ReleaseVector(indexed)
 	indexed.MustAppendValue(int32(7), false)
 	indexed.MustAppendValue(int32(9), false)
 	require.NoError(t, idx.BatchUpsert(indexed, 0))
 
-	query := containers.MakeVector(types.T_int32.ToType(), common.DefaultAllocator)
+	query := vector.NewVec(types.T_int32.ToType(), common.DefaultAllocator)
 	defer containers.ReleaseVector(query)
 	query.MustAppendValue(int32(8), false) // Inside the zonemap, absent from ART.
 	query.MustAppendValue(int32(9), false)
-	rowIDs := containers.MakeVector(types.T_Rowid.ToType(), common.DefaultAllocator)
+	rowIDs := vector.NewVec(types.T_Rowid.ToType(), common.DefaultAllocator)
 	defer containers.ReleaseVector(rowIDs)
 	rowIDs.MustAppendValue(nil, true)
 	rowIDs.MustAppendValue(nil, true)
@@ -220,14 +220,14 @@ func TestContainsSkipsIneligibleTombstoneCandidates(t *testing.T) {
 	blkID := types.NewBlockidWithObjectID(&objID, 0)
 	rowID := types.NewRowid(&blkID, 42)
 
-	indexedKeys := containers.MakeVector(types.T_Rowid.ToType(), common.DefaultAllocator)
+	indexedKeys := vector.NewVec(types.T_Rowid.ToType(), common.DefaultAllocator)
 	defer containers.ReleaseVector(indexedKeys)
 	for i := 0; i < 3; i++ {
 		indexedKeys.MustAppendValue(rowID, false)
 	}
 	require.NoError(t, idx.BatchUpsert(indexedKeys, 0))
 
-	query := containers.MakeVector(types.T_Rowid.ToType(), common.DefaultAllocator)
+	query := vector.NewVec(types.T_Rowid.ToType(), common.DefaultAllocator)
 	defer containers.ReleaseVector(query)
 	query.MustAppendValue(rowID, false)
 	err := idx.Contains(
@@ -246,7 +246,7 @@ func TestContainsSkipsIneligibleTombstoneCandidates(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, query.IsNull(0))
 
-	allSkipped := containers.MakeVector(types.T_Rowid.ToType(), common.DefaultAllocator)
+	allSkipped := vector.NewVec(types.T_Rowid.ToType(), common.DefaultAllocator)
 	defer containers.ReleaseVector(allSkipped)
 	allSkipped.MustAppendValue(rowID, false)
 	err = idx.Contains(
@@ -260,7 +260,7 @@ func TestContainsSkipsIneligibleTombstoneCandidates(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, allSkipped.IsNull(0))
 
-	conflicting := containers.MakeVector(types.T_Rowid.ToType(), common.DefaultAllocator)
+	conflicting := vector.NewVec(types.T_Rowid.ToType(), common.DefaultAllocator)
 	defer containers.ReleaseVector(conflicting)
 	conflicting.MustAppendValue(rowID, false)
 	conflictErr := errors.New("prepared tombstone conflict")
@@ -290,7 +290,7 @@ func TestContainsReturnsTombstoneBitmapCapacityError(t *testing.T) {
 	objID := types.NewObjectid()
 	blkID := types.NewBlockidWithObjectID(&objID, 0)
 	rowID := types.NewRowid(&blkID, 42)
-	keys := containers.MakeVector(types.T_Rowid.ToType(), pool)
+	keys := vector.NewVec(types.T_Rowid.ToType(), pool)
 	defer containers.ReleaseVector(keys)
 	keys.MustAppendValue(rowID, false)
 

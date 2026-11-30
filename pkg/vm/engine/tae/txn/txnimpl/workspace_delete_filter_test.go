@@ -37,11 +37,11 @@ import (
 
 func workspaceDeleteFilterFixture(t testing.TB, probes, deletes int) (*txnTable, containers.Vector, containers.Vector) {
 	t.Helper()
-	keys := containers.MakeVector(objectio.RowidType, common.WorkspaceAllocator)
+	keys := vector.NewVec(objectio.RowidType, common.WorkspaceAllocator)
 	t.Cleanup(func() { containers.ReleaseVector(keys) })
 	workspace := batch.NewBatchWithDeletes(0)
 	t.Cleanup(workspace.Close)
-	deleted := containers.MakeVector(objectio.RowidType, common.WorkspaceAllocator)
+	deleted := vector.NewVec(objectio.RowidType, common.WorkspaceAllocator)
 	workspace.AddVector(deleted)
 	for i := range probes {
 		keys.MustAppendValue(types.NewRowIDWithObjectIDBlkNumAndRowID(types.Objectid{}, 0, uint32(i)), false)
@@ -108,7 +108,7 @@ func TestFindDeletesPropagatesWorkspaceTombstoneErrors(t *testing.T) {
 	pool, err := mpool.NewMPool(t.Name(), capacity, mpool.NoFixed)
 	require.NoError(t, err)
 	defer mpool.DeleteMPool(pool)
-	keys := containers.MakeVector(objectio.RowidType, pool)
+	keys := vector.NewVec(objectio.RowidType, pool)
 	defer containers.ReleaseVector(keys)
 	objectID := objectio.NewObjectid()
 	rowID := types.NewRowIDWithObjectIDBlkNumAndRowID(objectID, 0, 0)

@@ -24,9 +24,11 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
+	taecommon "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	driverEntry "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/driver/entry"
@@ -351,7 +353,7 @@ func genRecordWithLocation(num uint16, upstreamLsn uint64) (logservice.LogRecord
 }
 
 func genRecordWithCkpFiles(files []string, upstreamLsn uint64) (logservice.LogRecord, error) {
-	vec := containers.MakeVector(types.T_char.ToType(), nil)
+	vec := vector.NewVec(types.T_char.ToType(), taecommon.DefaultAllocator)
 	for _, file := range files {
 		vec.MustAppendValue([]byte(file), false)
 	}

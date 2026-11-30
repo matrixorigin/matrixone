@@ -19,11 +19,6 @@ import (
 	cnVector "github.com/matrixorigin/matrixone/pkg/container/vector"
 )
 
-type Options struct {
-	Capacity  int
-	Allocator *mpool.MPool
-}
-
 type ItOp = func(v any, isNull bool, row int) error
 type ItOpT[T any] func(v T, isNull bool, row int) error
 

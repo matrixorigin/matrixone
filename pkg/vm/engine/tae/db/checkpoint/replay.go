@@ -539,7 +539,7 @@ func MergeCkpMeta(
 		}
 		var vec containers.Vector
 		if src := bats[0].Vecs[i]; src.Length() == 0 {
-			vec = containers.MakeVector(colTypes[i], common.CheckpointAllocator)
+			vec = vector.NewVec(colTypes[i], common.CheckpointAllocator)
 		} else if src.IsReadOnly() {
 			// rows are appended below: copy a cache-backed vector first
 			if vec, err = src.Dup(common.CheckpointAllocator); err != nil {

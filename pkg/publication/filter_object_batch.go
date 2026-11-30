@@ -231,7 +231,7 @@ func convertObjectToBatch(
 	// Initialize vectors for each column
 	vecs := make([]containers.Vector, len(cols))
 	for i, typ := range typs {
-		vecs[i] = containers.MakeVector(typ, mp)
+		vecs[i] = vector.NewVec(typ, mp)
 	}
 	ownershipTransferred := false
 	defer func() {

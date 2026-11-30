@@ -20,6 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
@@ -186,7 +187,7 @@ func init() {
 func NewMetadataBatch() *batch.BatchWithDeletes {
 	bat := batch.NewBatchWithDeletes(len(CheckpointSchema.ColDefs))
 	for _, def := range CheckpointSchema.ColDefs {
-		bat.AddVector(containers.MakeVector(def.Type, common.CheckpointAllocator))
+		bat.AddVector(vector.NewVec(def.Type, common.CheckpointAllocator))
 	}
 	return bat
 }

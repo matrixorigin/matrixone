@@ -32,7 +32,7 @@ import (
 
 func TestCommitTSLoaderLoadsOnceAndReleases(t *testing.T) {
 	mp := mpool.MustNewZero()
-	commitTS := containers.MakeVector(types.T_TS.ToType(), mp)
+	commitTS := vector.NewVec(types.T_TS.ToType(), mp)
 	commitTS.MustAppendValue(types.BuildTS(5, 0), false)
 
 	loads := 0
@@ -92,9 +92,9 @@ func TestPersistedAppendableDedupSkipsAbortedRow(t *testing.T) {
 	} {
 		for _, typ := range []types.Type{types.T_int64.ToType(), types.T_varchar.ToType()} {
 			t.Run(test.name+"/"+typ.String(), func(t *testing.T) {
-				data := containers.MakeVector(typ, common.DefaultAllocator)
+				data := vector.NewVec(typ, common.DefaultAllocator)
 				defer containers.ReleaseVector(data)
-				keys := containers.MakeVector(typ, common.DefaultAllocator)
+				keys := vector.NewVec(typ, common.DefaultAllocator)
 				defer containers.ReleaseVector(keys)
 				if typ.Oid == types.T_int64 {
 					data.MustAppendValue(int64(42), false)
@@ -103,15 +103,15 @@ func TestPersistedAppendableDedupSkipsAbortedRow(t *testing.T) {
 					data.MustAppendValue([]byte("pk"), false)
 					keys.MustAppendValue([]byte("pk"), false)
 				}
-				rowIDs := containers.MakeVector(types.T_Rowid.ToType(), common.DefaultAllocator)
+				rowIDs := vector.NewVec(types.T_Rowid.ToType(), common.DefaultAllocator)
 				defer containers.ReleaseVector(rowIDs)
 				rowIDs.MustAppendValue(nil, true)
 
-				commitTS := containers.MakeVector(types.T_TS.ToType(), common.DefaultAllocator)
+				commitTS := vector.NewVec(types.T_TS.ToType(), common.DefaultAllocator)
 				commitTS.MustAppendValue(test.commitTS, false)
 				var abort containers.Vector
 				if test.aborted {
-					abort = containers.MakeVector(types.T_bool.ToType(), common.DefaultAllocator)
+					abort = vector.NewVec(types.T_bool.ToType(), common.DefaultAllocator)
 					abort.MustAppendValue(true, false)
 				} else {
 					abort = vector.NewConstNull(
@@ -150,9 +150,9 @@ func TestPersistedTombstoneContainsSkipsAbortedMatches(t *testing.T) {
 	txn := txnbase.MockTxnReaderWithStartTS(types.BuildTS(10, 0))
 
 	check := func(commitTSs []types.TS, aborts []bool) bool {
-		persisted := containers.MakeVector(types.T_Rowid.ToType(), common.DefaultAllocator)
+		persisted := vector.NewVec(types.T_Rowid.ToType(), common.DefaultAllocator)
 		defer containers.ReleaseVector(persisted)
-		commitTS := containers.MakeVector(types.T_TS.ToType(), common.DefaultAllocator)
+		commitTS := vector.NewVec(types.T_TS.ToType(), common.DefaultAllocator)
 		var abortVec containers.Vector
 		if aborts == nil {
 			abortVec = vector.NewConstNull(
@@ -161,7 +161,7 @@ func TestPersistedTombstoneContainsSkipsAbortedMatches(t *testing.T) {
 				common.DefaultAllocator)
 
 		} else {
-			abortVec = containers.MakeVector(types.T_bool.ToType(), common.DefaultAllocator)
+			abortVec = vector.NewVec(types.T_bool.ToType(), common.DefaultAllocator)
 		}
 		for row, ts := range commitTSs {
 			persisted.MustAppendValue(target, false)
@@ -170,7 +170,7 @@ func TestPersistedTombstoneContainsSkipsAbortedMatches(t *testing.T) {
 				abortVec.MustAppendValue(aborts[row], false)
 			}
 		}
-		keys := containers.MakeVector(types.T_Rowid.ToType(), common.DefaultAllocator)
+		keys := vector.NewVec(types.T_Rowid.ToType(), common.DefaultAllocator)
 		defer containers.ReleaseVector(keys)
 		keys.MustAppendValue(target, false)
 
@@ -232,10 +232,7 @@ func TestMissingCommitTSFollowsDedupPolicy(t *testing.T) {
 				{
 					name: "short vector",
 					make: func() containers.Vector {
-						return containers.MakeVector(
-							types.T_TS.ToType(),
-							common.DefaultAllocator,
-						)
+						return vector.NewVec(types.T_TS.ToType(), common.DefaultAllocator)
 					},
 				},
 				{
@@ -250,9 +247,9 @@ func TestMissingCommitTSFollowsDedupPolicy(t *testing.T) {
 				},
 			} {
 				t.Run(typ.String()+"/"+policyCase.name+"/"+commitTSCase.name, func(t *testing.T) {
-					data := containers.MakeVector(typ, common.DefaultAllocator)
+					data := vector.NewVec(typ, common.DefaultAllocator)
 					defer containers.ReleaseVector(data)
-					keys := containers.MakeVector(typ, common.DefaultAllocator)
+					keys := vector.NewVec(typ, common.DefaultAllocator)
 					defer containers.ReleaseVector(keys)
 					if typ.Oid == types.T_int64 {
 						data.MustAppendValue(int64(1), false)
@@ -262,10 +259,7 @@ func TestMissingCommitTSFollowsDedupPolicy(t *testing.T) {
 						keys.MustAppendValue([]byte("pk"), false)
 					}
 
-					rowIDs := containers.MakeVector(
-						types.T_Rowid.ToType(),
-						common.DefaultAllocator,
-					)
+					rowIDs := vector.NewVec(types.T_Rowid.ToType(), common.DefaultAllocator)
 					defer containers.ReleaseVector(rowIDs)
 					rowIDs.MustAppendValue(nil, true)
 
@@ -308,9 +302,9 @@ func TestCommitTSAtDedupLowerBoundIsIncluded(t *testing.T) {
 		types.T_varchar.ToType(),
 	} {
 		t.Run(typ.String(), func(t *testing.T) {
-			data := containers.MakeVector(typ, common.DefaultAllocator)
+			data := vector.NewVec(typ, common.DefaultAllocator)
 			defer containers.ReleaseVector(data)
-			keys := containers.MakeVector(typ, common.DefaultAllocator)
+			keys := vector.NewVec(typ, common.DefaultAllocator)
 			defer containers.ReleaseVector(keys)
 			if typ.Oid == types.T_int64 {
 				data.MustAppendValue(int64(1), false)
@@ -320,17 +314,11 @@ func TestCommitTSAtDedupLowerBoundIsIncluded(t *testing.T) {
 				keys.MustAppendValue([]byte("pk"), false)
 			}
 
-			rowIDs := containers.MakeVector(
-				types.T_Rowid.ToType(),
-				common.DefaultAllocator,
-			)
+			rowIDs := vector.NewVec(types.T_Rowid.ToType(), common.DefaultAllocator)
 			defer containers.ReleaseVector(rowIDs)
 			rowIDs.MustAppendValue(nil, true)
 
-			commitTS := containers.MakeVector(
-				types.T_TS.ToType(),
-				common.DefaultAllocator,
-			)
+			commitTS := vector.NewVec(types.T_TS.ToType(), common.DefaultAllocator)
 			commitTS.MustAppendValue(from, false)
 			loader := &commitTSLoader{
 				load: func() (containers.Vector, containers.Vector, error) {
@@ -365,9 +353,9 @@ func TestCommitTSIsNotLoadedWithoutExactPKMatch(t *testing.T) {
 		types.T_varchar.ToType(),
 	} {
 		t.Run(typ.String(), func(t *testing.T) {
-			data := containers.MakeVector(typ, common.DefaultAllocator)
+			data := vector.NewVec(typ, common.DefaultAllocator)
 			defer containers.ReleaseVector(data)
-			keys := containers.MakeVector(typ, common.DefaultAllocator)
+			keys := vector.NewVec(typ, common.DefaultAllocator)
 			defer containers.ReleaseVector(keys)
 			if typ.Oid == types.T_int64 {
 				data.MustAppendValue(int64(1), false)
@@ -377,10 +365,7 @@ func TestCommitTSIsNotLoadedWithoutExactPKMatch(t *testing.T) {
 				keys.MustAppendValue([]byte("incoming"), false)
 			}
 
-			rowIDs := containers.MakeVector(
-				types.T_Rowid.ToType(),
-				common.DefaultAllocator,
-			)
+			rowIDs := vector.NewVec(types.T_Rowid.ToType(), common.DefaultAllocator)
 			defer containers.ReleaseVector(rowIDs)
 			rowIDs.MustAppendValue(nil, true)
 
@@ -415,7 +400,7 @@ func TestCommitTSIsNotLoadedWithoutExactPKMatch(t *testing.T) {
 func BenchmarkFunctions(b *testing.B) {
 	makeRowIDs := func(b *testing.B, length int) containers.Vector {
 		b.Helper()
-		rowIDs := containers.MakeVector(types.T_Rowid.ToType(), common.DefaultAllocator)
+		rowIDs := vector.NewVec(types.T_Rowid.ToType(), common.DefaultAllocator)
 		b.Cleanup(func() { containers.ReleaseVector(rowIDs) })
 		for range length {
 			rowIDs.MustAppendValue(nil, true)
@@ -432,7 +417,7 @@ func BenchmarkFunctions(b *testing.B) {
 	}
 	vec := testutils.MockVector2(types.T_int64.ToType(), 10000, 0)
 	defer containers.ReleaseVector(vec)
-	vec2 := containers.MakeVector(*vec.GetType(), common.DefaultAllocator)
+	vec2 := vector.NewVec(*vec.GetType(), common.DefaultAllocator)
 	defer containers.ReleaseVector(vec2)
 	for i := 9999999; i < 9999999+1000; i++ {
 		vec2.MustAppendValue(int64(i), false)
@@ -530,10 +515,10 @@ func TestPersistedContainsReturnsTombstoneBitmapCapacityError(t *testing.T) {
 			typ := types.T_Rowid.ToType()
 			var blk types.Blockid
 			rowID := types.NewRowid(&blk, 7)
-			persisted := containers.MakeVector(typ, common.DefaultAllocator)
+			persisted := vector.NewVec(typ, common.DefaultAllocator)
 			defer containers.ReleaseVector(persisted)
 			persisted.MustAppendValue(rowID, false)
-			keys := containers.MakeVector(typ, pool)
+			keys := vector.NewVec(typ, pool)
 			defer containers.ReleaseVector(keys)
 			keys.MustAppendValue(rowID, false)
 
@@ -543,7 +528,7 @@ func TestPersistedContainsReturnsTombstoneBitmapCapacityError(t *testing.T) {
 				op = containers.MakeForeachVectorOp(
 					typ.Oid, containsAlkFunctions, persisted, keys,
 					func(uint16) (containers.Vector, containers.Vector, error) {
-						commitTS := containers.MakeVector(types.T_TS.ToType(), common.DefaultAllocator)
+						commitTS := vector.NewVec(types.T_TS.ToType(), common.DefaultAllocator)
 						commitTS.MustAppendValue(types.BuildTS(5, 0), false)
 						return commitTS, nil, nil
 					},

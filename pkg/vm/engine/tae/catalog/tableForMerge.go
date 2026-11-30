@@ -117,11 +117,12 @@ func (catalog *Catalog) InitSource() iter.Seq[MergeTable] {
 }
 
 func (t TNTombstoneItem) MakeBufferBatch() (any, func()) {
-	bat := containers.BuildBatchWithPool(
-		[]types.Type{types.T_Rowid.ToType()},
-		8192,
-		t.GetObjectData().GetRuntime().VectorPool.Transient,
+	bat, err := batch.NewBatchWithDeletesFromPool(
+		[]types.Type{types.T_Rowid.ToType()}, 8192, t.GetObjectData().GetRuntime().VectorPool.Transient,
 	)
+	if err != nil {
+		panic(err)
+	}
 	return bat, bat.Close
 }
 

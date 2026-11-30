@@ -57,13 +57,13 @@ func ToStringTemplate(vec containers.Vector, printN int, opts ...common.TypePrin
 func makeRespBatchFromSchema(schema *catalog.Schema, mp *mpool.MPool) *batch.BatchWithDeletes {
 	bat := batch.NewBatchWithDeletes(0)
 
-	bat.AddVector(containers.MakeVector(types.T_Rowid.ToType(), mp))
-	bat.AddVector(containers.MakeVector(types.T_TS.ToType(), mp))
+	bat.AddVector(vector.NewVec(types.T_Rowid.ToType(), mp))
+	bat.AddVector(vector.NewVec(types.T_TS.ToType(), mp))
 	for _, def := range schema.ColDefs {
 		if def.Name == catalog.PhyAddrColumnName {
 			continue
 		}
-		bat.AddVector(containers.MakeVector(def.Type, mp))
+		bat.AddVector(vector.NewVec(def.Type, mp))
 	}
 	return bat
 }

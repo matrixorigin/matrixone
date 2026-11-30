@@ -53,9 +53,6 @@ func newMemoryNode(object *baseObject, isTombstone bool) *memoryNode {
 	// Get the lastest schema, it will not be modified, so just keep the pointer
 	schema := object.meta.Load().GetTable().GetLastestSchemaLocked(isTombstone)
 	impl.writeSchema = schema
-	// impl.data = containers.BuildBatchWithPool(
-	// 	schema.AllNames(), schema.AllTypes(), 0, object.rt.VectorPool.Memtable,
-	// )
 	impl.initPKIndex(schema)
 	impl.OnZeroCB = impl.close
 	return impl
@@ -66,10 +63,7 @@ func (node *memoryNode) mustData() *batch.BatchWithDeletes {
 		return node.data
 	}
 	schema := node.writeSchema
-	opts := containers.Options{
-		Allocator: common.MutMemAllocator,
-	}
-	node.data = containers.BuildBatch(schema.AllTypes(), opts)
+	node.data = batch.NewBatchWithDeletesTypes(schema.AllTypes(), common.MutMemAllocator)
 	return node.data
 }
 

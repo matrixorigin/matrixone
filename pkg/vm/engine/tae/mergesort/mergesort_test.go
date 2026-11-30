@@ -40,7 +40,7 @@ func TestSort1(t *testing.T) {
 	// sort not null
 	for _, vecType := range vecTypes {
 		vec := testutils.MockVector(vecType, 10, false, nil)
-		vec2 := containers.MakeVector(vecType, common.DefaultAllocator)
+		vec2 := vector.NewVec(vecType, common.DefaultAllocator)
 		for i := 0; i < 10; i++ {
 			vec2.MustAppendValue(vec.GetValue(i), vec.IsNull(uint64(i)))
 		}
@@ -56,7 +56,7 @@ func TestSort1(t *testing.T) {
 		vec := testutils.MockVector(vecType, 10, false, nil)
 		containers.UpdateValue(vec, uint32(rand.Intn(10)), nil, true, vec.MPool())
 		containers.UpdateValue(vec, uint32(rand.Intn(10)), nil, true, vec.MPool())
-		vec2 := containers.MakeVector(vecType, common.DefaultAllocator)
+		vec2 := vector.NewVec(vecType, common.DefaultAllocator)
 		for i := 0; i < 10; i++ {
 			vec2.MustAppendValue(vec.GetValue(i), vec.IsNull(uint64(i)))
 		}
@@ -80,7 +80,7 @@ func TestSort2(t *testing.T) {
 }
 
 func TestSortBlockColumns(t *testing.T) {
-	vec := containers.MakeVector(types.T_varchar.ToType(), common.DefaultAllocator)
+	vec := vector.NewVec(types.T_varchar.ToType(), common.DefaultAllocator)
 	vec.MustAppendValue([]byte("b"), false)
 	vec.MustAppendValue([]byte("c"), false)
 	vec.MustAppendValue([]byte("a"), false)
@@ -91,7 +91,7 @@ func TestSortBlockColumns(t *testing.T) {
 	require.Equal(t, []int64{2, 0, 1}, columns)
 	require.Equal(t, []string{"a", "b", "c"}, vector.InefficientMustStrCol(vec))
 
-	vecWithNull := containers.MakeVector(types.T_int32.ToType(), common.DefaultAllocator)
+	vecWithNull := vector.NewVec(types.T_int32.ToType(), common.DefaultAllocator)
 	vecWithNull.MustAppendValue(int32(1), false)
 	vecWithNull.MustAppendValue(int32(2), true)
 	vecWithNull.MustAppendValue(int32(3), false)
@@ -113,7 +113,7 @@ func TestJSONClusterKeyPreservesPhysicalOrderThroughWriteAndMerge(t *testing.T) 
 		return encoded
 	}
 
-	input := containers.MakeVector(types.T_json.ToType(), common.DefaultAllocator)
+	input := vector.NewVec(types.T_json.ToType(), common.DefaultAllocator)
 	for _, value := range []string{"0", "1", "false", "true"} {
 		input.MustAppendValue(rawJSON(value), false)
 	}
@@ -126,13 +126,13 @@ func TestJSONClusterKeyPreservesPhysicalOrderThroughWriteAndMerge(t *testing.T) 
 	containers.ReleaseVector(input)
 
 	oldObject := batch.NewBatchWithDeletes(0)
-	oldVector := containers.MakeVector(types.T_json.ToType(), common.DefaultAllocator)
+	oldVector := vector.NewVec(types.T_json.ToType(), common.DefaultAllocator)
 	oldVector.MustAppendValue(rawJSON("true"), false)
 	oldVector.MustAppendValue(rawJSON("0"), false)
 	oldObject.AddVector(oldVector)
 
 	newObject := batch.NewBatchWithDeletes(0)
-	newVector := containers.MakeVector(types.T_json.ToType(), common.DefaultAllocator)
+	newVector := vector.NewVec(types.T_json.ToType(), common.DefaultAllocator)
 	newVector.MustAppendValue(rawJSON("false"), false)
 	newVector.MustAppendValue(rawJSON("1"), false)
 	newObject.AddVector(newVector)
@@ -169,7 +169,7 @@ func TestJSONClusterKeyPreservesDivergentLegacyArrayOrderThroughWriteAndMerge(t 
 		0,
 	)
 
-	newInput := containers.MakeVector(types.T_json.ToType(), common.DefaultAllocator)
+	newInput := vector.NewVec(types.T_json.ToType(), common.DefaultAllocator)
 	newInput.MustAppendValue(hundred, false)
 	newInput.MustAppendValue(zeroZero, false)
 	columns, err := SortBlockColumns([]containers.Vector{newInput}, 0, pool)
@@ -179,7 +179,7 @@ func TestJSONClusterKeyPreservesDivergentLegacyArrayOrderThroughWriteAndMerge(t 
 		vector.InefficientMustBytesCol(newInput))
 
 	oldObject := batch.NewBatchWithDeletes(0)
-	oldVector := containers.MakeVector(types.T_json.ToType(), common.DefaultAllocator)
+	oldVector := vector.NewVec(types.T_json.ToType(), common.DefaultAllocator)
 	oldVector.MustAppendValue(zeroZero, false)
 	oldObject.AddVector(oldVector)
 
@@ -219,12 +219,12 @@ func TestJSONClusterKeyRejectsLegacyRawMergedRunReinterpretation(t *testing.T) {
 	)
 
 	legacyRun := batch.NewBatchWithDeletes(0)
-	legacyVector := containers.MakeVector(types.T_json.ToType(), common.DefaultAllocator)
+	legacyVector := vector.NewVec(types.T_json.ToType(), common.DefaultAllocator)
 	legacyVector.MustAppendValue(hundred, false)
 	legacyVector.MustAppendValue(zeroZero, false)
 	legacyRun.AddVector(legacyVector)
 	newRun := batch.NewBatchWithDeletes(0)
-	newVector := containers.MakeVector(types.T_json.ToType(), common.DefaultAllocator)
+	newVector := vector.NewVec(types.T_json.ToType(), common.DefaultAllocator)
 	newVector.MustAppendValue(threeZeros, false)
 	newRun.AddVector(newVector)
 	defer legacyRun.Close()
@@ -268,7 +268,7 @@ func TestAObjMerge(t *testing.T) {
 	for i := 0; i < batCnt; i++ {
 		batches[i] = batch.NewBatchWithDeletes(0)
 		for j := 0; j < vecCnt; j++ {
-			vec := containers.MakeVector(vecType.ToType(), nil)
+			vec := vector.NewVec(vecType.ToType(), common.DefaultAllocator)
 			for k := 0; k < rowCnt; k++ {
 				vec.MustAppendValue(int32(i*rowCnt+k), false)
 			}
@@ -299,7 +299,7 @@ func TestAObjMergeContainsNull(t *testing.T) {
 	for i := 0; i < batCnt; i++ {
 		batches[i] = batch.NewBatchWithDeletes(0)
 		for j := 0; j < vecCnt; j++ {
-			vec := containers.MakeVector(vecType.ToType(), nil)
+			vec := vector.NewVec(vecType.ToType(), common.DefaultAllocator)
 			for k := 0; k < rowCnt; k++ {
 				if k < 10 {
 					vec.MustAppendValue(0, true)
@@ -383,7 +383,7 @@ func newDecimal256AObjBatch(t *testing.T, decimalTyp types.Type, values []string
 	t.Helper()
 
 	bat := batch.NewBatchWithDeletes(0)
-	vec := containers.MakeVector(decimalTyp, nil)
+	vec := vector.NewVec(decimalTyp, common.DefaultAllocator)
 	for _, value := range values {
 		decimalValue, err := types.ParseDecimal256(value, decimalTyp.Width, decimalTyp.Scale)
 		require.NoError(t, err)
@@ -463,7 +463,7 @@ func TestAObjMergeLowPrecisionSortKey(t *testing.T) {
 		batches := make([]*batch.BatchWithDeletes, len(runs))
 		var want []float32
 		for i, run := range runs {
-			vec := containers.MakeVector(oid.ToType(), nil)
+			vec := vector.NewVec(oid.ToType(), common.DefaultAllocator)
 			for _, x := range run {
 				switch oid {
 				case types.T_bf16:

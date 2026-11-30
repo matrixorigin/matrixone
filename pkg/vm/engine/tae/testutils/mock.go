@@ -85,7 +85,7 @@ func appendMockFloats[T ~float32 | ~float64](
 }
 
 func MockVector(t types.Type, rows int, unique bool, provider containers.Vector) (vec containers.Vector) {
-	vec = containers.MakeVector(t, common.DefaultAllocator)
+	vec = vector.NewVec(t, common.DefaultAllocator)
 	if provider != nil {
 		if n := provider.Length(); n > 0 {
 			if err := vec.UnionBatch(provider, 0, n, nil, vec.MPool()); err != nil {
@@ -308,7 +308,7 @@ func MockVector(t types.Type, rows int, unique bool, provider containers.Vector)
 }
 
 func MockVector2(typ types.Type, rows int, offset int) containers.Vector {
-	vec := containers.MakeVector(typ, common.DefaultAllocator)
+	vec := vector.NewVec(typ, common.DefaultAllocator)
 	// typeswitch:partial default mocks the other fixed-size types and panics on varlen types
 	switch typ.Oid {
 	case types.T_bool:

@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
@@ -97,7 +98,7 @@ func TestCopyBackupTableIDHistory(t *testing.T) {
 					int8(tc.entryType), []byte(locations),
 				}
 				for col := range checkpoint.CheckpointSchema.Attrs() {
-					vec := containers.MakeVector(checkpoint.CheckpointSchema.Types()[col], common.CheckpointAllocator)
+					vec := vector.NewVec(checkpoint.CheckpointSchema.Types()[col], common.CheckpointAllocator)
 					meta.AddVector(vec)
 					vec.MustAppendValue(values[col], false)
 				}

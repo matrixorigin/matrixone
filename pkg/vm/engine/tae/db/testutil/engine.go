@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 
@@ -316,8 +317,8 @@ func (e *TestEngine) TryDeleteByDeltaloc(vals []any) (ok bool, err error) {
 func (e *TestEngine) TryDeleteByDeltalocWithTxn(vals []any, txn txnif.AsyncTxn) (ok bool, err error) {
 	rel := e.GetRelationWithTxn(txn)
 
-	rowIDs := containers.MakeVector(types.T_Rowid.ToType(), common.DebugAllocator)
-	pks := containers.MakeVector(e.schema.GetPrimaryKey().Type, common.DebugAllocator)
+	rowIDs := vector.NewVec(types.T_Rowid.ToType(), common.DebugAllocator)
+	pks := vector.NewVec(e.schema.GetPrimaryKey().Type, common.DebugAllocator)
 	var firstID *common.ID // TODO use table.AsCommonID
 	for i, val := range vals {
 		filter := handle.NewEQFilter(val)

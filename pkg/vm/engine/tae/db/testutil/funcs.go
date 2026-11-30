@@ -25,6 +25,7 @@ import (
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -120,7 +121,7 @@ func makeRespBatchFromSchema(schema *catalog.Schema) *batch.BatchWithDeletes {
 		if attr == catalog.PhyAddrColumnName {
 			continue
 		}
-		bat.AddVector(containers.MakeVector(typs[i], common.CheckpointAllocator))
+		bat.AddVector(vector.NewVec(typs[i], common.CheckpointAllocator))
 	}
 	return bat
 }

@@ -444,7 +444,7 @@ func clusterBySpecTaeBatch(
 	cbType.Width = 65535
 	bat := batch.NewBatchWithDeletes(0)
 	newVec := func(typ types.Type) taeContainers.Vector {
-		return taeContainers.MakeVector(typ, taeCommon.DefaultAllocator)
+		return vector.NewVec(typ, taeCommon.DefaultAllocator)
 	}
 	tenantVec := newVec(types.T_int32.ToType())
 	deviceVec := newVec(types.T_int32.ToType())
@@ -507,7 +507,7 @@ func churnTaeBatch(t *testing.T, rows int) *batch.BatchWithDeletes {
 	t.Helper()
 
 	bat := batch.NewBatchWithDeletes(0)
-	vec := taeContainers.MakeVector(types.T_int32.ToType(), taeCommon.DefaultAllocator)
+	vec := vector.NewVec(types.T_int32.ToType(), taeCommon.DefaultAllocator)
 	for i := 0; i < rows; i++ {
 		vec.MustAppendValue(int32(i), false)
 	}

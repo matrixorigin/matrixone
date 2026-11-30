@@ -332,10 +332,8 @@ func TestHandleCommitImportsMultipleObjects(t *testing.T) {
 	// Import each object through its real precommit entry.
 	attrs := []string{catalog2.ObjectMeta_ObjectStats}
 	vecTypes := []types.Type{types.New(types.T_varchar, types.MaxVarcharLen, 0)}
-	vecOpts := containers.Options{}
-	vecOpts.Capacity = 0
 	for _, stat := range stats {
-		metaLocBat := containers.BuildBatch(vecTypes, vecOpts)
+		metaLocBat := batch.NewBatchWithDeletesTypes(vecTypes, common.DefaultAllocator)
 		// The protobuf entry borrows the vector bytes through payload marshaling.
 		defer metaLocBat.Close()
 		metaLocBat.Vecs[0].MustAppendValue([]byte(stat[:]), false)
@@ -479,9 +477,9 @@ func TestApplyDeltaloc(t *testing.T) {
 		filter := handle.NewEQFilter(val)
 		id, offset, err := rel.GetByFilter(context.Background(), filter)
 		assert.NoError(t, err)
-		rowIDVec := containers.MakeVector(types.T_Rowid.ToType(), common.DefaultAllocator)
+		rowIDVec := vector.NewVec(types.T_Rowid.ToType(), common.DefaultAllocator)
 		rowIDVec.MustAppendValue(objectio.NewRowid(&id.BlockID, offset), false)
-		pkVec := containers.MakeVector(schema.GetPrimaryKey().GetType(), common.DefaultAllocator)
+		pkVec := vector.NewVec(schema.GetPrimaryKey().GetType(), common.DefaultAllocator)
 		pkVec.MustAppendValue(val, false)
 		bat := batch.NewBatchWithDeletes(0)
 		bat.AddVector(rowIDVec)
@@ -510,9 +508,9 @@ func TestApplyDeltaloc(t *testing.T) {
 	}
 	assert.NoError(t, txn0.Commit(context.Background()))
 
-	pkVec := containers.MakeVector(schema.GetPrimaryKey().Type, common.DebugAllocator)
+	pkVec := vector.NewVec(schema.GetPrimaryKey().Type, common.DebugAllocator)
 	defer containers.ReleaseVector(pkVec)
-	rowIDVec := containers.MakeVector(types.T_Rowid.ToType(), common.DebugAllocator)
+	rowIDVec := vector.NewVec(types.T_Rowid.ToType(), common.DebugAllocator)
 	defer containers.ReleaseVector(rowIDVec)
 	for i := 0; i < rowCount; i++ {
 		val := taeBat.Vecs[schema.GetSingleSortKeyIdx()].GetValue(i)
@@ -541,9 +539,7 @@ func TestApplyDeltaloc(t *testing.T) {
 	attrs := []string{catalog2.ObjectMeta_ObjectStats}
 	vecTypes := []types.Type{types.New(types.T_varchar, types.MaxVarcharLen, 0)}
 
-	vecOpts := containers.Options{}
-	vecOpts.Capacity = 0
-	delLocBat := containers.BuildBatch(vecTypes, vecOpts)
+	delLocBat := batch.NewBatchWithDeletesTypes(vecTypes, common.DefaultAllocator)
 	stats, err := testutil.MockCNDeleteInS3(h.db.Runtime.Fs, rowIDVec, pkVec, schema, txn0)
 	assert.NoError(t, err)
 	require.False(t, stats.IsZero())

@@ -107,12 +107,11 @@ func (n *anode) Append(data *batch.BatchWithDeletes, offset uint32) (an uint32, 
 	if n.data == nil {
 		n.schema = schema
 		capacity := data.Length() - int(offset)
-		n.data = containers.BuildBatchWithPool(
-			schema.AllTypes(),
-			capacity,
-			n.table.store.rt.VectorPool.Small,
-		)
-
+		if n.data, err = batch.NewBatchWithDeletesFromPool(
+			schema.AllTypes(), capacity, n.table.store.rt.VectorPool.Small,
+		); err != nil {
+			return
+		}
 	}
 
 	from := uint32(n.data.Length())

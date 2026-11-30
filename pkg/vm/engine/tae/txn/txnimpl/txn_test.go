@@ -150,7 +150,7 @@ func TestIncrementalGetRowsByPKReleasesResultOnError(t *testing.T) {
 			),
 		},
 	})
-	pks := containers.MakeVector(types.T_int64.ToType(), common.DefaultAllocator)
+	pks := vector.NewVec(types.T_int64.ToType(), common.DefaultAllocator)
 	defer containers.ReleaseVector(pks)
 	pks.MustAppendValue(int64(1), false)
 
@@ -195,7 +195,7 @@ func TestFindDeletesForCandidatesRetainsPartialFilteringOnWW(t *testing.T) {
 	// The combined vector can record the delete. Publishing it to the
 	// original candidate requires a separate allocation.
 	containers.ReleaseVector(candidates.appendable)
-	candidates.appendable = containers.MakeVector(objectio.RowidType, candidatePool)
+	candidates.appendable = vector.NewVec(objectio.RowidType, candidatePool)
 	appendableObjectID := objectio.NewObjectid()
 	appendableID := types.NewRowIDWithObjectIDBlkNumAndRowID(appendableObjectID, 0, 0)
 	nonAppendableObjectID := objectio.NewObjectid()
@@ -428,7 +428,7 @@ func TestDedupSnapByPKClosesCandidatesOnWWConflict(t *testing.T) {
 	)
 	entry.AddEntryLocked(object)
 
-	keys := containers.MakeVector(types.T_int64.ToType(), common.DefaultAllocator)
+	keys := vector.NewVec(types.T_int64.ToType(), common.DefaultAllocator)
 	defer containers.ReleaseVector(keys)
 	keys.MustAppendValue(int64(1), false)
 
@@ -1037,7 +1037,7 @@ func TestIndex(t *testing.T) {
 }
 
 func int64KeyVector(vals ...int64) containers.Vector {
-	vec := containers.MakeVector(types.T_int64.ToType(), nil)
+	vec := vector.NewVec(types.T_int64.ToType(), common.DefaultAllocator)
 	for _, v := range vals {
 		vec.MustAppendValue(v, false)
 	}
@@ -2003,7 +2003,7 @@ func TestPrePrepareDedupRangeCoverage(t *testing.T) {
 			conflict := moerr.NewTxnWWConflictNoCtx(0, "")
 			for _, isTombstone := range []bool{false, true} {
 				base := tbl.getBaseTable(isTombstone)
-				bat := containers.BuildBatch(base.schema.Types(), containers.Options{Allocator: common.DefaultAllocator})
+				bat := batch.NewBatchWithDeletesTypes(base.schema.Types(), common.DefaultAllocator)
 				defer bat.Close()
 				for _, vec := range bat.Vecs {
 					vec.MustAppendValue(nil, true)

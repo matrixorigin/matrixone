@@ -18,6 +18,7 @@ import (
 	"context"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
@@ -123,5 +124,5 @@ func (txn *txnImpl) LogTxnEntry(dbId, tableId uint64, entry txnif.TxnEntry, read
 }
 
 func makeWorkspaceVector(typ types.Type) containers.Vector {
-	return containers.MakeVector(typ, common.WorkspaceAllocator)
+	return vector.NewVec(typ, common.WorkspaceAllocator)
 }
