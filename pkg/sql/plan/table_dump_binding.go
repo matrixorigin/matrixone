@@ -1318,7 +1318,7 @@ type tableDumpSessionCandidate struct {
 	folded, stored bool
 }
 
-func tableDumpFoldedStringSimilarity(want, candidate *planpb.Expr) int {
+func tableDumpStringSimilarity(want, candidate *planpb.Expr, maskDigits bool) int {
 	if want == nil || candidate == nil || want.GetLit() == nil || candidate.GetLit() == nil {
 		return 0
 	}
@@ -1327,16 +1327,18 @@ func tableDumpFoldedStringSimilarity(want, candidate *planpb.Expr) int {
 	if !wantOK || !candidateOK {
 		return 0
 	}
-	maskNumbers := func(value string) []rune {
+	characters := func(value string) []rune {
 		result := []rune(strings.ToLower(value))
-		for i, char := range result {
-			if unicode.IsDigit(char) {
-				result[i] = '#'
+		if maskDigits {
+			for i, char := range result {
+				if unicode.IsDigit(char) {
+					result[i] = '#'
+				}
 			}
 		}
 		return result
 	}
-	left, right := maskNumbers(wantValue.Sval), maskNumbers(candidateValue.Sval)
+	left, right := characters(wantValue.Sval), characters(candidateValue.Sval)
 	limit := min(len(left), len(right))
 	var prefix, suffix int
 	for prefix < limit && left[prefix] == right[prefix] {
@@ -1346,6 +1348,10 @@ func tableDumpFoldedStringSimilarity(want, candidate *planpb.Expr) int {
 		suffix++
 	}
 	return prefix + suffix
+}
+
+func tableDumpFoldedStringSimilarity(want, candidate *planpb.Expr) int {
+	return tableDumpStringSimilarity(want, candidate, true)
 }
 
 // Try all cheap locale witnesses before any exhaustive timezone search. The bind
@@ -1366,7 +1372,9 @@ func matchTableDumpSessions(want *planpb.Expr, zone *time.Location, locale strin
 	// A folded literal may include arbitrary constant text from its SQL origin.
 	// Rank locales by complete rebindings at a few fixed zones, so a word in
 	// that constant text cannot mislead the search. Numeric clock fields are
-	// ignored for ranking only; acceptance still compares the full expression.
+	// ignored for the primary rank. Exact digits break ties when a locale's
+	// output includes a number, such as LENGTH of a localized month name.
+	// Acceptance still compares the full expression.
 	if want.GetLit() != nil {
 		var sample *tableDumpSessionCandidate
 		for i := range sessions {
@@ -1376,7 +1384,8 @@ func matchTableDumpSessions(want *planpb.Expr, zone *time.Location, locale strin
 			}
 		}
 		if sample != nil {
-			scores := make(map[string]int, len(locales))
+			type localeScore struct{ folded, exact int }
+			scores := make(map[string]localeScore, len(locales))
 			zones := []*time.Location{zone,
 				time.FixedZone("table dump locale probe", 14*3600),
 				time.FixedZone("table dump locale probe", -(13*3600 + 59*60))}
@@ -1386,11 +1395,19 @@ func matchTableDumpSessions(want *planpb.Expr, zone *time.Location, locale strin
 					if err != nil {
 						return false, err
 					}
-					scores[lc] = max(scores[lc], tableDumpFoldedStringSimilarity(want, candidate))
+					folded := tableDumpFoldedStringSimilarity(want, candidate)
+					exact := tableDumpStringSimilarity(want, candidate, false)
+					if score := scores[lc]; folded > score.folded || folded == score.folded && exact > score.exact {
+						scores[lc] = localeScore{folded, exact}
+					}
 				}
 			}
 			sort.SliceStable(locales, func(i, j int) bool {
-				return scores[locales[i]] > scores[locales[j]]
+				left, right := scores[locales[i]], scores[locales[j]]
+				if left.folded != right.folded {
+					return left.folded > right.folded
+				}
+				return left.exact > right.exact
 			})
 		}
 	}
