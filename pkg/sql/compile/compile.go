@@ -606,6 +606,11 @@ func (c *Compile) IsSingleScope(ss []*Scope) bool {
 	return len(ss) == 1 && ss[0].NodeInfo.Mcpu == 1
 }
 
+// SetClientFoundRows supplies the negotiated MySQL counting mode for ODKU.
+func (c *Compile) SetClientFoundRows(found bool) {
+	c.clientFoundRows = found
+}
+
 func (c *Compile) SetIsPrepare(isPrepare bool) {
 	c.isPrepare = isPrepare
 }

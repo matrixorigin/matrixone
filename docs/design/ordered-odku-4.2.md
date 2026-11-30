@@ -144,10 +144,11 @@ owner update within its current memory budget.
 ## Logical results and final writes
 
 The action owner counts successful actions in a checked uint64: +1 insert,
-+2 effective duplicate update, +0 no-op. A change then reversion can report 4
-while requiring no final write; insert then update reports 3. Preserve 4.2's
-current zero-for-no-op behavior. Although advertised, `CLIENT_FOUND_ROWS` lacks
-planner/compile support on this branch; this change does not add that capability.
++2 effective duplicate update and +0 no-op. If the client negotiated
+`CLIENT_FOUND_ROWS`, a no-op counts as +1. A change then reversion reports 4
+even when it needs no final write. An insert followed by a change reports 3.
+Compile binds the connection's counting mode to the local action owner on every
+attempt, including retry and prepared reuse.
 
 One Compile-owned result slot belongs to each execution attempt. Coordinator
 preparation proves one ordered owner, including inline and empty-source plans.

@@ -297,8 +297,9 @@ type Compile struct {
 	resultSink          ResultSink
 	executionGeneration uint64
 	// affectRows stores the number of rows affected while insert / update / delete
-	affectRows *atomic.Uint64
-	odkuResult *odkuAttemptResult
+	affectRows      *atomic.Uint64
+	odkuResult      *odkuAttemptResult
+	clientFoundRows bool
 	// cn address
 	addr string
 	// db current database name.

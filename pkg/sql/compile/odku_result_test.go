@@ -56,16 +56,20 @@ func TestODKUAttemptResultBindingAndRetry(t *testing.T) {
 	defer scope.release()
 	owner.PreInsertCtx = odkuProtocolLayout()
 	c := &Compile{proc: proc, addr: "local", scopes: []*Scope{scope}}
+	c.SetClientFoundRows(true)
 	boundOwner, err := c.preflightODKU()
 	require.NoError(t, err)
 	require.Same(t, owner, boundOwner)
 	require.NoError(t, c.bindODKUPriorData(boundOwner))
 	first, delayed := c.odkuResult, owner.PublishAffectedRows
 	require.NotNil(t, first)
+	require.True(t, owner.CountMatchedNoops)
 	require.NoError(t, c.closeODKUPriorData())
 	require.Nil(t, owner.PublishAffectedRows)
+	require.False(t, owner.CountMatchedNoops)
 	require.NoError(t, c.bindODKUPriorData(boundOwner))
 	require.NotSame(t, first, c.odkuResult)
+	require.True(t, owner.CountMatchedNoops)
 	// Even an old callback cannot publish into a prepared/retried generation.
 	require.NoError(t, delayed(11))
 	_, err = c.odkuResult.result()

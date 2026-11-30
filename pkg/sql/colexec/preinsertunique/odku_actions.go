@@ -802,6 +802,9 @@ func (preInsertUnique *PreInsertUnique) claimDirectInsertPrefix(proc *process.Pr
 func (preInsertUnique *PreInsertUnique) finishODKUAction(proc *process.Process, weight uint64) error {
 	a, c := preInsertUnique.ctr.actions, preInsertUnique.PreInsertCtx.OdkuActions
 	preInsertUnique.ctr.lastOrdinal = vector.GetFixedAtNoTypeCheck[int64](a.source.Vecs[c.SourceOrdinal.GetCol().ColPos], a.sourceRow)
+	if weight == 0 && preInsertUnique.CountMatchedNoops {
+		weight = 1
+	}
 	if a.logicalAffected > math.MaxUint64-weight {
 		return moerr.NewInternalError(proc.Ctx, "ODKU affected row count overflow")
 	}

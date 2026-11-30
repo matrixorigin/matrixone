@@ -111,6 +111,54 @@ func TestODKUSystematicSQL(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, want, count, q)
 		}
+		t.Run("negotiated found rows preserves ordered action counts", func(t *testing.T) {
+			for _, foundRows := range []bool{false, true} {
+				t.Run(fmt.Sprint(foundRows), func(t *testing.T) {
+					name := fmt.Sprintf("found_rows_%t", foundRows)
+					exec(t, "create table "+name+"(id int primary key, u int unique, v int not null, check(v>=0))")
+					exec(t, "insert into "+name+" values(1,10,2)")
+					dsn := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/odku_systematic?clientFoundRows=%t", cn.GetServiceConfig().CN.Frontend.Port, foundRows)
+					dd, err := sql.Open("mysql", dsn)
+					require.NoError(t, err)
+					defer dd.Close()
+					client, err := dd.Conn(ctx)
+					require.NoError(t, err)
+					defer client.Close()
+					noop := int64(0)
+					if foundRows {
+						noop = 1
+					}
+					check := func(result sql.Result, err error, want int64) {
+						t.Helper()
+						require.NoError(t, err)
+						count, err := result.RowsAffected()
+						require.NoError(t, err)
+						require.Equal(t, want, count)
+						require.Equal(t, []string{fmt.Sprint(want)}, rowsFrom(t, client, "select row_count()"))
+					}
+					result, err := client.ExecContext(ctx, "insert into "+name+" values(1,10,2),(1,10,3),(1,10,3),(2,20,1) on duplicate key update v=values(v)")
+					check(result, err, 3+2*noop)
+					stmt, err := client.PrepareContext(ctx, "insert into "+name+" values(?,?,?),(?,?,?) on duplicate key update v=v+values(v)")
+					require.NoError(t, err)
+					defer stmt.Close()
+					result, err = stmt.ExecContext(ctx, 1, 10, 0, 1, 10, 1)
+					check(result, err, 2+noop)
+					_, err = stmt.ExecContext(ctx, 1, 10, 0, 1, 10, -10)
+					constraintError(t, err, moerr.ER_CHECK_CONSTRAINT_VIOLATED, "violated")
+					result, err = stmt.ExecContext(ctx, 1, 10, 0, 2, 20, 0)
+					check(result, err, 2*noop)
+					require.Equal(t, []string{"1|4", "2|1"}, rowsFrom(t, client, "select id,v from "+name+" force index(u) where u in (10,20) order by id"))
+
+					// This table also exercises the direct no-op optimization.
+					direct := name + "_direct"
+					exec(t, "create table "+direct+"(id int primary key, v int not null)")
+					exec(t, "insert into "+direct+" values(1,7)")
+					result, err = client.ExecContext(ctx, "insert into "+direct+" values(1,7),(1,7) on duplicate key update v=values(v)")
+					check(result, err, 2*noop)
+				})
+			}
+		})
+
 		t.Run("wide insert-only upsert crosses output batches", func(t *testing.T) {
 			cols := []string{"id bigint primary key"}
 			values := []string{"result"}
