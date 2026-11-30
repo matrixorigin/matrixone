@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/mergesort"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables/jobs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -924,6 +925,10 @@ finalCheckArmed:
 		t.Cleanup(func() { task.doneCB.OnExecDone(nil) })
 		require.Equal(t, "headroom recovered", task.note)
 		task.doneCB.OnExecDone(nil)
+		// ExecuteFor publishes the task before the scheduler calls Admit.
+		// Query runs on that scheduler loop after admission has finished.
+		_, err := sched.Query(ctx, table)
+		require.NoError(t, err)
 	case <-ctx.Done():
 		t.Fatal("recovered headroom was missed before the retry deadline")
 	}
@@ -998,6 +1003,60 @@ func TestNamedObjectMergeUsesVisibleStatisticsForAdmission(t *testing.T) {
 			require.Zero(t, rc.reserved.Load())
 		})
 	}
+}
+
+func TestNamedObjectRetryRejectsMissingInputAsAWhole(t *testing.T) {
+	cata := catalog.MockCatalog(nil)
+	table := catalog.MockTableEntryWithDB(catalog.MockDBEntryWithAccInfo(1, 999), 8922)
+	a := catalog.MockCreatedObjectEntry2List(table, cata, false, types.BuildTS(1, 0))
+	b := catalog.MockCreatedObjectEntry2List(table, cata, false, types.BuildTS(2, 0))
+	task := mergeTask{objs: []*objectio.ObjectStats{a.GetObjectStats(), b.GetObjectStats()},
+		resolveNamedObjects: true, kind: taskHostDN}
+	objects, complete := resolveMergeTaskObjects(table, task)
+	require.True(t, complete)
+	require.Equal(t, []*catalog.ObjectEntry{a, b}, objects)
+
+	require.NoError(t, table.RemoveEntry(a)) // another merge replaced A before retry
+	objects, complete = resolveMergeTaskObjects(table, task)
+	require.False(t, complete)
+	require.Empty(t, objects)
+	require.False(t, (&executor{}).executeFor(table, task), "B alone must not be submitted")
+
+	// Admission can race a later drop intent before the transaction factory
+	// runs. The exact task constructor must reject B rather than filter it.
+	dropped := catalog.MockDroppedObjectEntry2List(b, types.BuildTS(3, 0))
+	_, err := jobs.NewMergeObjectsTaskExact(nil, nil,
+		[]*catalog.ObjectEntry{a, dropped}, nil, 0, false)
+	require.ErrorContains(t, err, "specified merge object is no longer available")
+}
+
+func TestManualMergeRetryRetainsExecutorRejection(t *testing.T) {
+	stat := newTestObjectStats(t, 1, 2, 16*common.Const1MBytes, 8192, 1, nil, 0)
+	table := &reservationProbeTable{MergeTable: reservationProbeBaseTable(8923), stats: []*objectio.ObjectStats{stat}}
+	clock := newFakeClock()
+	rc := &reservationProbeRSC{limit: common.Const1GBytes}
+	delayed := &delayedCompletionExecutor{tasks: make(chan mergeTask, 1)}
+	executor := &reservationProbeExecutor{delayed: delayed, rejectAt: 1}
+	sched := NewMergeScheduler(time.Second,
+		&dummyCatalogSource{initTables: []catalog.MergeTable{table}}, executor, clock)
+	sched.PatchTestRscController(rc)
+	sched.handleTaskTrigger(nil, NewMMsgTaskTrigger(table).WithByUser(true).
+		WithAssignedTasks(NewMergeTaskFromSpecObjects([]*objectio.ObjectStats{stat}, 1)))
+	supp := sched.supps[table.ID()]
+	sched.doSched(nil, supp.todo)
+	require.Empty(t, delayed.tasks)
+	require.Len(t, supp.triggers, 1, "a scope conflict must retain the acknowledged request")
+	require.Zero(t, rc.held)
+
+	clock.Advance(time.Second)
+	sched.doSched(nil, supp.todo)
+	require.Len(t, delayed.tasks, 1)
+	accepted := <-delayed.tasks
+	t.Cleanup(func() { accepted.doneCB.OnExecDone(nil) })
+	require.Equal(t, []*objectio.ObjectStats{stat}, accepted.objs)
+	require.Empty(t, supp.triggers)
+	accepted.doneCB.OnExecDone(nil)
+	require.Zero(t, rc.held)
 }
 
 func TestLateDeadlineCheckGetsOneFinalAdmissionAttempt(t *testing.T) {

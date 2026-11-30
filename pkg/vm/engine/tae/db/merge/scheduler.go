@@ -1541,6 +1541,12 @@ func (a *MergeScheduler) doSchedTrigger(
 			supp.lastMergeTime = afterGather
 		} else {
 			rc.Release(int64(task.eSize))
+			if retryable {
+				// The dispatcher can still own an object scope when the
+				// completion observer releases our reservation. Keep the whole
+				// acknowledged request for a bounded retry after that scope exits.
+				denied = append(denied, task)
+			}
 		}
 	}
 
