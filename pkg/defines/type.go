@@ -264,6 +264,18 @@ type AlterCopyOpt struct{}
 // Determine if now is a bg sql.
 type BgKey struct{}
 
+type authorizationViewBindingKey struct{}
+
+// WithAuthorizationViewBinding marks name binding that never executes or costs a query.
+func WithAuthorizationViewBinding(ctx context.Context) context.Context {
+	return context.WithValue(ctx, authorizationViewBindingKey{}, true)
+}
+
+func IsAuthorizationViewBinding(ctx context.Context) bool {
+	value, _ := ctx.Value(authorizationViewBindingKey{}).(bool)
+	return value
+}
+
 // Sp variable scope
 type VarScopeKey struct{}
 

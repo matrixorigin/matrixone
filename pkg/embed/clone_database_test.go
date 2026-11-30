@@ -315,25 +315,31 @@ func TestCloneDatabaseForeignKeySourceInventory(t *testing.T) {
 				exec(t, "drop database "+target)
 			})
 		}
-		t.Run("target binds a preexisting forward reference", func(t *testing.T) {
-			exec(t, "create table "+source+".plain (id int primary key)")
-			exec(t, "insert into "+source+".plain values (1)")
-			exec(t, "create database "+external)
-			exec(t, "set foreign_key_checks = 0")
-			exec(t, "create table "+external+".child (id int primary key, parent_id int, "+
-				"constraint fk_external_plain foreign key (parent_id) references "+target+".plain(id))")
-			exec(t, "set foreign_key_checks = 1")
+		for _, branch := range []bool{false, true} {
+			t.Run(fmt.Sprintf("target binds a preexisting forward reference branch=%t", branch), func(t *testing.T) {
+				cloneSQL := "create database " + target + " clone " + source
+				if branch {
+					cloneSQL = "data branch create database " + target + " from " + source
+				}
+				exec(t, "create table "+source+".plain (id int primary key)")
+				exec(t, "insert into "+source+".plain values (1)")
+				exec(t, "create database "+external)
+				exec(t, "set foreign_key_checks = 0")
+				exec(t, "create table "+external+".child (id int primary key, parent_id int, "+
+					"constraint fk_external_plain foreign key (parent_id) references "+target+".plain(id))")
+				exec(t, "set foreign_key_checks = 1")
 
-			exec(t, "create database "+target+" clone "+source)
-			exec(t, "insert into "+external+".child values (1,1)")
-			_, err := conn.ExecContext(ctx, "insert into "+external+".child values (2,999)")
-			require.ErrorContains(t, err, "foreign key constraint fails")
-			_, err = conn.ExecContext(ctx, "delete from "+target+".plain where id=1")
-			require.ErrorContains(t, err, "foreign key constraint fails")
-			exec(t, "drop database "+external)
-			exec(t, "drop database "+target)
-		})
-
+				exec(t, cloneSQL)
+				exec(t, "insert into "+external+".child values (1,1)")
+				_, err := conn.ExecContext(ctx, "insert into "+external+".child values (2,999)")
+				require.ErrorContains(t, err, "foreign key constraint fails")
+				_, err = conn.ExecContext(ctx, "delete from "+target+".plain where id=1")
+				require.ErrorContains(t, err, "foreign key constraint fails")
+				exec(t, "drop database "+external)
+				exec(t, "drop database "+target)
+				exec(t, "drop table "+source+".plain")
+			})
+		}
 		t.Run("shared objects and the mutable tail keep the source snapshot", func(t *testing.T) {
 			exec(t, "insert into "+source+".native_index values (2,8),(3,9)")
 			exec(t, "select mo_ctl('dn','flush','"+source+".native_index')")
@@ -355,25 +361,30 @@ func TestCloneDatabaseForeignKeySourceInventory(t *testing.T) {
 			exec(t, "drop database "+target)
 		})
 
-		t.Run("a failed independent table aborts all workers", func(t *testing.T) {
-			exec(t, "select enable_fault_injection()")
-			exec(t, "select add_fault_point('fj/cn/clone_fails',':::','echo',40,'"+target+".native_peer_b')")
-			defer func() {
-				_, _ = conn.ExecContext(context.Background(), "select remove_fault_point('fj/cn/clone_fails')")
-			}()
-			_, err := conn.ExecContext(ctx, "create database "+target+" clone "+source)
-			require.ErrorContains(t, err, "injected table clone error")
-			exec(t, "select remove_fault_point('fj/cn/clone_fails')")
-			// Rollback must keep the source's shared immutable objects.
-			count(t, "select count(*) from "+source+".native_index where (id,score) in ((1,7),(2,80),(4,40))", 3)
-			count(t, "select count(*) from mo_catalog.mo_database where datname='"+target+"'", 0)
-			exec(t, "create database "+target+" clone "+source)
-			for _, name := range []string{"native_peer_a", "native_peer_b", "native_peer_c"} {
-				count(t, "select count(*) from "+target+"."+name+" where id=1 and marker='"+name+"'", 1)
-			}
-			exec(t, "drop database "+target)
-		})
-
+		for _, branch := range []bool{false, true} {
+			t.Run(fmt.Sprintf("a failed independent table aborts all workers branch=%t", branch), func(t *testing.T) {
+				cloneSQL := "create database " + target + " clone " + source
+				if branch {
+					cloneSQL = "data branch create database " + target + " from " + source
+				}
+				exec(t, "select enable_fault_injection()")
+				exec(t, "select add_fault_point('fj/cn/clone_fails',':::','echo',40,'"+target+".native_peer_b')")
+				defer func() {
+					_, _ = conn.ExecContext(context.Background(), "select remove_fault_point('fj/cn/clone_fails')")
+				}()
+				_, err := conn.ExecContext(ctx, cloneSQL)
+				require.ErrorContains(t, err, "injected table clone error")
+				exec(t, "select remove_fault_point('fj/cn/clone_fails')")
+				// Rollback must keep the source's shared immutable objects.
+				count(t, "select count(*) from "+source+".native_index where (id,score) in ((1,7),(2,80),(4,40))", 3)
+				count(t, "select count(*) from mo_catalog.mo_database where datname='"+target+"'", 0)
+				exec(t, cloneSQL)
+				for _, name := range []string{"native_peer_a", "native_peer_b", "native_peer_c"} {
+					count(t, "select count(*) from "+target+"."+name+" where id=1 and marker='"+name+"'", 1)
+				}
+				exec(t, "drop database "+target)
+			})
+		}
 		t.Run("cross database foreign keys and nested views preserve dependency scope", func(t *testing.T) {
 			t.Cleanup(func() {
 				for _, statement := range []string{

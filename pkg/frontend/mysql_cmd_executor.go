@@ -3096,7 +3096,9 @@ func buildPlanWithPrepareMode(
 	}()
 
 	// NOTE: The context used by buildPlan comes from the CompilerContext object
-	planContext := ctx.GetContext()
+	baseContext := ctx.GetContext()
+	planContext := baseContext
+	defer ctx.SetContext(baseContext)
 	stats := statistic.StatsInfoFromContext(planContext)
 	stats.PlanStart()
 

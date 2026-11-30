@@ -52,6 +52,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/panjf2000/ants/v2"
 	"go.uber.org/zap"
+	"golang.org/x/sync/errgroup"
 )
 
 //func (txn *Transaction) getObjInfos(
@@ -989,7 +990,7 @@ func (txn *Transaction) dumpBatchLocked(ctx context.Context, offset int) error {
 		return err
 	}
 
-	if err := txn.dumpInsertBatchLocked(ctx, fs, offset, &pkCount); err != nil {
+	if err := txn.dumpInsertBatchLocked(ctx, fs, offset, &pkCount, dumpAll); err != nil {
 		return err
 	}
 	// release the extra quota
@@ -1037,7 +1038,8 @@ func (txn *Transaction) dumpInsertBatchLocked(
 	fs fileservice.FileService,
 	offset int,
 	pkCount *int,
-) error {
+	parallel bool,
+) (err error) {
 
 	// Check if force flush is enabled
 	forceFlush := objectio.CNWorkspaceForceFlushInjected()
@@ -1153,69 +1155,114 @@ func (txn *Transaction) dumpInsertBatchLocked(
 
 	txn.writes = writes[:lastWriteIndex]
 
-	var (
-		stats    []objectio.ObjectStats
-		s3Writer *colexec.CNS3Writer
-		fileName string
-		bat      *batch.Batch
-	)
-
+	// Workers own their writers. Only the transaction owner publishes records.
+	type dumpJob struct {
+		key        workspaceTableKey
+		table      *txnTable
+		definition *plan.TableDef
+		batches    []*batch.Batch
+		size       uint64
+		writer     *colexec.CNS3Writer
+		metadata   *batch.Batch
+		fileName   string
+		published  bool
+	}
+	jobs := make([]dumpJob, 0, len(mp))
+	for key, batches := range mp {
+		relation := tables[key.tableKey]
+		table, ok := relation.(*txnTable)
+		if !ok {
+			table = relation.(*txnTableDelegate).origin
+		}
+		var size uint64
+		for _, bat := range batches {
+			size += uint64(bat.Size())
+		}
+		jobs = append(jobs, dumpJob{key: key, table: table, definition: table.GetTableDef(txn.proc.Ctx), batches: batches, size: size})
+	}
 	defer func() {
-		if s3Writer != nil {
-			s3Writer.Close()
+		cleanup, cancel := context.WithTimeoutCause(context.WithoutCancel(ctx), time.Minute,
+			moerr.NewInternalErrorNoCtx("discarding unpublished workspace spill outputs"))
+		defer cancel()
+		for i := range jobs {
+			job := &jobs[i]
+			if job.writer == nil {
+				continue
+			}
+			if job.published {
+				err = errors.Join(err, job.writer.Close())
+			} else {
+				err = errors.Join(err, job.writer.Discard(cleanup))
+			}
 		}
 	}()
-
-	for tbKey := range mp {
-		// scenario 2 for cn write s3, more info in the comment of S3Writer
-		tbl := tables[tbKey.tableKey]
-
-		tableDef := tbl.GetTableDef(txn.proc.Ctx)
-		s3Writer = colexec.NewCNS3DataWriter(
-			txn.proc.GetMPool(), fs, tableDef, -1, false,
-		)
-
-		for _, bat = range mp[tbKey] {
-			if err = s3Writer.Write(txn.proc.Ctx, bat); err != nil {
+	materialize := func(runCtx context.Context, job *dumpJob) (err error) {
+		defer func() {
+			if failure := recover(); failure != nil {
+				err = moerr.ConvertPanicError(runCtx, failure)
+			}
+		}()
+		job.writer = colexec.NewCNS3DataWriter(txn.proc.GetMPool(), fs, job.definition, -1, false)
+		for _, bat := range job.batches {
+			if err = job.writer.Write(runCtx, bat); err != nil {
 				return err
 			}
 		}
-
-		if stats, err = s3Writer.Sync(txn.proc.Ctx); err != nil {
+		stats, err := job.writer.Sync(runCtx)
+		if err != nil {
 			return err
 		}
-
-		fileName = stats[0].ObjectLocation().String()
-		if bat, err = s3Writer.FillBlockInfoBat(); err != nil {
+		job.fileName = stats[0].ObjectLocation().String()
+		job.metadata, err = job.writer.FillBlockInfoBat()
+		return err
+	}
+	publish := func(job *dumpJob) error {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-
-		var table *txnTable
-		if v, ok := tbl.(*txnTableDelegate); ok {
-			table = v.origin
+		table := job.table
+		if err := txn.writeFileLockedWithAutoIncrEpochKnown(INSERT, table.accountId, table.db.databaseId,
+			table.tableId, table.db.databaseName, table.tableName, job.fileName, job.metadata,
+			txn.tnStores[0], job.key.autoIncrEpoch, job.key.autoIncrEpochKnown); err != nil {
+			return err
+		}
+		job.published = true
+		if err := job.writer.Close(); err != nil {
+			return err
+		}
+		job.writer, job.metadata = nil, nil
+		return nil
+	}
+	limit := min(16, 2*runtime.GOMAXPROCS(0))
+	for start := 0; start < len(jobs); {
+		end := start + 1
+		if parallel && jobs[start].size < txn.writeWorkspaceThreshold {
+			bytes := jobs[start].size
+			for end < len(jobs) && end-start < limit && bytes+jobs[end].size <= txn.writeWorkspaceThreshold {
+				bytes += jobs[end].size
+				end++
+			}
+		}
+		if end-start == 1 {
+			if err := materialize(ctx, &jobs[start]); err != nil {
+				return err
+			}
 		} else {
-			table = tbl.(*txnTable)
+			group, workCtx := errgroup.WithContext(ctx)
+			for i := start; i < end; i++ {
+				job := &jobs[i]
+				group.Go(func() error { return materialize(workCtx, job) })
+			}
+			if err := group.Wait(); err != nil {
+				return err
+			}
 		}
-
-		if err = table.getTxn().writeFileLockedWithAutoIncrEpochKnown(
-			INSERT,
-			table.accountId,
-			table.db.databaseId,
-			table.tableId,
-			table.db.databaseName,
-			table.tableName,
-			fileName,
-			bat,
-			table.getTxn().tnStores[0],
-			tbKey.autoIncrEpoch,
-			tbKey.autoIncrEpochKnown,
-		); err != nil {
-			return err
+		for i := start; i < end; i++ {
+			if err := publish(&jobs[i]); err != nil {
+				return err
+			}
 		}
-
-		s3Writer.Close()
-
-		s3Writer = nil
+		start = end
 	}
 
 	return nil
@@ -1664,13 +1711,16 @@ func (txn *Transaction) writeFileLockedWithAutoIncrEpochKnown(
 	txn.readOnly.Store(false)
 
 	entry := Entry{
-		typ:                typ,
-		accountId:          accountId,
-		tableId:            tableId,
-		databaseId:         databaseId,
-		tableName:          tableName,
-		databaseName:       databaseName,
-		fileName:           fileName,
+		typ:          typ,
+		accountId:    accountId,
+		tableId:      tableId,
+		databaseId:   databaseId,
+		tableName:    tableName,
+		databaseName: databaseName,
+		fileName:     fileName,
+		cloneSourceObjects: txn.isCloneTxn.Load() && typ == INSERT &&
+			(txn.engine.cloneTxnCache.IsSharedFile(txn.op.Txn().ID, fileName) ||
+				txn.engine.cloneTxnCache.IsTxnLocalSharedFile(txn.op.Txn().ID, fileName)),
 		bat:                copied,
 		tnStore:            tnStore,
 		pkCheckPos:         -1,
@@ -2134,6 +2184,18 @@ func (txn *Transaction) mergeTxnWorkspaceLocked(ctx context.Context) error {
 	}
 
 	foo := func(idxes []int64) (err error) {
+		next := make([]int, len(idxes))
+		type physicalTable struct{ database, table uint64 }
+		last := make(map[physicalTable]int)
+		for i := len(idxes) - 1; i >= 0; i-- {
+			entry := txn.writes[idxes[i]]
+			key := physicalTable{entry.databaseId, entry.tableId}
+			next[i] = -1
+			if following, exists := last[key]; exists {
+				next[i] = following
+			}
+			last[key] = i
+		}
 		for i := 0; i < len(idxes); i++ {
 			a := &txn.writes[idxes[i]]
 			if a.bat == nil || a.bat.RowCount() == objectio.BlockMaxRows {
@@ -2141,7 +2203,7 @@ func (txn *Transaction) mergeTxnWorkspaceLocked(ctx context.Context) error {
 			}
 
 			merged := false
-			for j := i + 1; j < len(idxes); j++ {
+			for j := next[i]; j >= 0; j = next[j] {
 				b := &txn.writes[idxes[j]]
 				if b.bat != nil && a.tableId == b.tableId && a.databaseId == b.databaseId &&
 					a.bat.RowCount()+b.bat.RowCount() <= objectio.BlockMaxRows {

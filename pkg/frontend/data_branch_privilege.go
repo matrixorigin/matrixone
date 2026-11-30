@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 )
@@ -505,7 +506,11 @@ func requireBranchReadOnTableName(
 		return stats, err
 	}
 	stmt := branchSelectForTableName(normalized)
-	p, err := buildPlan(ctx, ses, ses.GetTxnCompileCtx(), stmt)
+	compiler := ses.GetTxnCompileCtx()
+	baseContext := compiler.GetContext()
+	compiler.SetContext(ctx)
+	defer compiler.SetContext(baseContext)
+	p, err := plan2.BindSelectForAuthorization(compiler, stmt)
 	if err != nil {
 		return stats, err
 	}

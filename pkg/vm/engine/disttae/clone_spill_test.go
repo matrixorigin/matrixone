@@ -1,0 +1,156 @@
+// Copyright 2026 Matrix Origin
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
+
+package disttae
+
+import (
+	"context"
+	"errors"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
+	"github.com/stretchr/testify/require"
+)
+
+func TestCloneCommitSpillPublishesOrDiscardsWholeWriterGroup(t *testing.T) {
+	for _, mode := range []string{"success", "peer failure", "peer failure after persistence", "caller cancellation"} {
+		t.Run(mode, func(t *testing.T) {
+			txn, _, base, first := newCloneTailFixture(t)
+			first.db.accountId = 1
+			first.extraInfo = &api.SchemaExtra{}
+			second := &txnTable{accountId: 1, tableId: 47, tableName: "clone_peer", db: first.db,
+				eng: txn.engine, tableDef: first.tableDef, extraInfo: &api.SchemaExtra{}}
+			second.proc.Store(txn.proc)
+			txn.tableOps.addCreateTable(genTableKey(1, second.tableName, first.db.databaseId, first.db.databaseName), 0, second)
+			txn.writeWorkspaceThreshold = 5 << 20
+			txn.engine.config.insertEntryMaxCount = 1
+			want := map[string][]int64{first.tableName: {10, 100}, second.tableName: {20, 200}}
+			for _, table := range []*txnTable{first, second} {
+				func() {
+					bat := batch.New([]string{objectio.PhysicalAddr_Attr, "a", "v"})
+					adopted := false
+					defer func() {
+						if !adopted {
+							bat.Clean(txn.proc.Mp())
+						}
+					}()
+					bat.Vecs[0] = vector.NewVec(types.T_Rowid.ToType())
+					bat.Vecs[1] = vector.NewVec(types.T_int64.ToType())
+					bat.Vecs[2] = vector.NewVec(types.T_int64.ToType())
+					require.NoError(t, vector.AppendFixed(bat.Vecs[0], types.RandomRowid(), false, txn.proc.Mp()))
+					require.NoError(t, vector.AppendFixed(bat.Vecs[1], want[table.tableName][0], false, txn.proc.Mp()))
+					require.NoError(t, vector.AppendFixed(bat.Vecs[2], want[table.tableName][1], false, txn.proc.Mp()))
+					bat.SetRowCount(1)
+					txn.appendWorkspaceEntryLocked(Entry{typ: INSERT, accountId: 1, databaseId: first.db.databaseId,
+						tableId: table.tableId, databaseName: first.db.databaseName, tableName: table.tableName, bat: bat})
+					adopted = true
+				}()
+			}
+			before, err := fileservice.SortedList(base.List(t.Context(), ""))
+			require.NoError(t, err)
+			writeErr := errors.New("injected workspace object write failure")
+			fs := &cloneCommitSpillFS{FileService: base, mode: mode, failure: writeErr,
+				first: make(chan struct{}), entered: make(chan struct{}, 2)}
+			ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), 1), 10*time.Second)
+			defer cancel()
+			finished := make(chan error, 1)
+			go func() {
+				txn.Lock()
+				defer txn.Unlock()
+				var count int
+				finished <- txn.dumpInsertBatchLocked(ctx, fs, 0, &count, true)
+			}()
+			if mode == "caller cancellation" {
+				for range 2 {
+					select {
+					case <-fs.entered:
+					case <-ctx.Done():
+						cancel()
+						<-finished
+						t.Fatal("both writers must enter before cancellation")
+					}
+				}
+				cancel()
+			}
+			select {
+			case err = <-finished:
+			case <-ctx.Done():
+				// Join before releasing the fixture even on an assertion failure.
+				cancel()
+				err = <-finished
+			}
+			if mode != "success" {
+				if mode == "caller cancellation" {
+					require.ErrorIs(t, err, context.Canceled)
+				} else {
+					require.ErrorIs(t, err, writeErr)
+				}
+				after, err := fileservice.SortedList(base.List(t.Context(), ""))
+				require.NoError(t, err)
+				require.Equal(t, before, after, "unpublished durable objects must be discarded")
+				return
+			}
+			require.NoError(t, err)
+			got := make(map[string][]int64)
+			for _, entry := range txn.writes {
+				if entry.typ != INSERT || entry.fileName == "" {
+					continue
+				}
+				stat := objectio.ObjectStats(entry.bat.Vecs[1].GetBytesAt(0))
+				reader, err := ioutil.NewObjectReader(base, stat.ObjectLocation())
+				require.NoError(t, err)
+				func() {
+					rows, release, err := reader.LoadColumns(t.Context(), []uint16{0, 1}, nil, 0, txn.proc.Mp())
+					require.NoError(t, err)
+					defer release()
+					got[entry.tableName] = []int64{vector.GetFixedAtNoTypeCheck[int64](rows.Vecs[0], 0),
+						vector.GetFixedAtNoTypeCheck[int64](rows.Vecs[1], 0)}
+				}()
+			}
+			require.Equal(t, want, got)
+		})
+	}
+}
+
+type cloneCommitSpillFS struct {
+	fileservice.FileService
+	mode    string
+	failure error
+	calls   atomic.Int32
+	first   chan struct{}
+	entered chan struct{}
+}
+
+func (fs *cloneCommitSpillFS) Write(ctx context.Context, vec fileservice.IOVector) error {
+	if fs.mode == "success" {
+		return fs.FileService.Write(ctx, vec)
+	}
+	if fs.mode == "caller cancellation" {
+		fs.entered <- struct{}{}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	if fs.calls.Add(1) == 1 {
+		if fs.mode == "peer failure after persistence" {
+			err := fs.FileService.Write(ctx, vec)
+			close(fs.first)
+			return err
+		}
+		close(fs.first)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	<-fs.first
+	return fs.failure
+}
