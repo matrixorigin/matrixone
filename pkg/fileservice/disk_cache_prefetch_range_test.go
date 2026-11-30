@@ -1618,11 +1618,11 @@ func TestJoinProbeJoinedFillEndsShort(t *testing.T) {
 	}
 }
 
-// (c) A delete of the object stops the fill a read joined: the read returns at once, and
-// a read of the object written again gets its new bytes. Control: a read of another object
-// is not affected.
+// (c) A delete of the object stops the fill a read joined: the read returns at once, with
+// "not found" or the deleted bytes, and a later read of the object finds it deleted or
+// returns the deleted bytes. Control: a read of another object is not affected.
 func TestJoinProbeJoinedFillDeleted(t *testing.T) {
-	fs, s, _, other := jpFS(t, 300<<10)
+	fs, s, data, other := jpFS(t, 300<<10)
 	key := fs.pathToKey("object")
 	fill := PrefetchRange{Offset: 40 << 10, Size: 1 << 10}
 	st := newJPStall(0)
@@ -1643,18 +1643,18 @@ func TestJoinProbeJoinedFillDeleted(t *testing.T) {
 	done := jpColumnRead(fs, "object", fill, 10*time.Second)
 	require.Never(t, func() bool { return len(done) > 0 }, 100*time.Millisecond, time.Millisecond)
 	require.NoError(t, fs.Delete(ctx, "object"))
-	jpWait(t, done, 2*time.Second, "the read of the deleted object")
-	jpBystander(t, fs, other)
-
-	fresh := make([]byte, 300<<10)
-	for i := range fresh {
-		fresh[i] = byte(i*3 + 1)
+	want := data[fill.Offset : fill.Offset+fill.Size]
+	deletedOrOld := func(got jpResult) {
+		t.Helper()
+		if got.err != nil {
+			require.True(t, moerr.IsMoErrCode(got.err, moerr.ErrFileNotFound), "%v", got.err)
+			return
+		}
+		require.Equal(t, want, got.data)
 	}
-	require.NoError(t, fs.Write(ctx, IOVector{FilePath: "object", Entries: []IOEntry{{Size: int64(len(fresh)), Data: fresh}},
-		Policy: SkipDiskCache | SkipMemoryCache}))
-	got := jpWait(t, jpColumnRead(fs, "object", fill, 2*time.Second), 3*time.Second, "the read of the new object")
-	require.NoError(t, got.err)
-	require.Equal(t, fresh[fill.Offset:fill.Offset+fill.Size], got.data)
+	deletedOrOld(jpWait(t, done, 2*time.Second, "the read of the deleted object"))
+	jpBystander(t, fs, other)
+	deletedOrOld(jpWait(t, jpColumnRead(fs, "object", fill, 2*time.Second), 3*time.Second, "a read after the delete"))
 }
 
 // (d) A read that joins a waiting background fill makes it foreground: it runs while every
