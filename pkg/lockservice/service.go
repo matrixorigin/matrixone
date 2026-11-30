@@ -49,6 +49,22 @@ func WithWait(wait func(context.Context) error) Option {
 	}
 }
 
+// A catalog name ledger can hold the built-in schema even with small user
+// budgets. 1024 key references occupy 24 KiB on 64-bit systems.
+const minCatalogNameKeys = 1024
+
+// WithCatalogNameTables reserves bounded ledger capacity for the database and
+// relation names shared by catalog DDL, metadata readers and startup.
+func WithCatalogNameTables(databases, relations uint64) Option {
+	return func(s *service) {
+		if len(s.fsp.slices) > sizeClass(minCatalogNameKeys) {
+			return
+		}
+		pool := newFixedSlicePool(minCatalogNameKeys)
+		s.fsp.tablePools = map[uint64]*fixedSlicePool{databases: pool, relations: pool}
+	}
+}
+
 type service struct {
 	cfg                   Config
 	serviceID             string
@@ -2735,7 +2751,6 @@ func (s *service) createLockTableByBind(bind pb.LockTable) lockTable {
 	if bind.ServiceID == s.serviceID {
 		return newLocalLockTable(
 			bind,
-			s.fsp,
 			s.events,
 			s.clock,
 			s.activeTxnHolder,

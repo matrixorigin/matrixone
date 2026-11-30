@@ -370,6 +370,18 @@ func (txn *activeTxn) TypeName() string {
 	return "lockservice.activeTxn"
 }
 
+func (txn *activeTxn) newLockKeys(bind pb.LockTable, keys [][]byte) (*cowSlice, error) {
+	pool := txn.fsp
+	// Row sharding hashes the physical table ID; it can coincide with a
+	// catalog name table even when the origin is a user table.
+	if pool.tablePools != nil && bind.Sharding == pb.Sharding_None {
+		if tablePool := pool.tablePools[bind.Table]; tablePool != nil {
+			pool = tablePool
+		}
+	}
+	return newCowSlice(pool, keys)
+}
+
 func (txn *activeTxn) lockAdded(
 	group uint32,
 	bind pb.LockTable,
@@ -450,7 +462,7 @@ func (txn *activeTxn) addLocks(
 		err = v.append(locks)
 	} else {
 		var cs *cowSlice
-		cs, err = newCowSlice(txn.fsp, locks)
+		cs, err = txn.newLockKeys(bind, locks)
 		if err == nil {
 			h.tableKeys[bind.Table] = cs
 			h.tableBinds[bind.Table] = bind
@@ -608,7 +620,7 @@ func (txn *activeTxn) prepareLockUpdate(
 	for _, key := range added {
 		delete(nextUncertain, util.UnsafeBytesToString(key))
 	}
-	next, err := newCowSlice(txn.fsp, nextValues)
+	next, err := txn.newLockKeys(bind, nextValues)
 	if err != nil {
 		return nil, err
 	}
@@ -649,7 +661,7 @@ func (txn *activeTxn) remoteLockAdded(
 	h := txn.getHoldLocksLocked(group)
 	old := h.tableKeys[bind.Table]
 	if old == nil {
-		cs, err := newCowSlice(txn.fsp, locks)
+		cs, err := txn.newLockKeys(bind, locks)
 		if err != nil {
 			return err
 		}
@@ -663,7 +675,7 @@ func (txn *activeTxn) remoteLockAdded(
 		txn.markTableNonCoarsenableLocked(h, bind.Table, opts)
 		h.markLocksConfirmed(bind.Table, locks)
 		return nil
-	} else if !moerr.IsMoErrCode(err, moerr.ErrLockNeedUpgrade) {
+	} else if !moerr.IsMoErrCode(err, moerr.ErrLockCapacityExceeded) {
 		return err
 	}
 
@@ -688,7 +700,7 @@ func (txn *activeTxn) remoteLockAdded(
 	for _, key := range locks {
 		addDistinct(key)
 	}
-	next, compactErr := newCowSlice(txn.fsp, values)
+	next, compactErr := txn.newLockKeys(bind, values)
 	if compactErr != nil {
 		return compactErr
 	}
@@ -771,7 +783,7 @@ func (txn *activeTxn) ensureRemoteLockTableTracked(
 	}
 	old := h.tableKeys[bind.Table]
 	if old == nil {
-		cs, err := newCowSlice(txn.fsp, locks[:1])
+		cs, err := txn.newLockKeys(bind, locks[:1])
 		if err != nil {
 			return err
 		}

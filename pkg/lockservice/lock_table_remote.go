@@ -419,7 +419,7 @@ func (l *remoteLockTable) lock(
 				// capacity, fence the transaction and retain only its cleanup route.
 				txn.markBindChangedLocked(l.logger)
 			} else if opts.requireOwnerLocalWaitSnapshot && trackingErr == nil &&
-				moerr.IsMoErrCode(err, moerr.ErrLockNeedUpgrade) {
+				moerr.IsMoErrCode(err, moerr.ErrLockCapacityExceeded) {
 				// The physical owner and its authoritative wait snapshot succeeded,
 				// but this origin cannot retain another exact proxy-cache key. Tell
 				// the proxy to complete this transaction through the bounded cleanup
