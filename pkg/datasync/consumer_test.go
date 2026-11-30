@@ -32,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
 	"github.com/panjf2000/ants/v2"
 	"github.com/stretchr/testify/assert"
@@ -230,7 +231,7 @@ func withCheckpointData(t *testing.T, f func(
 	testutil.CreateRelation(t, db.DB, "db", schema, true)
 
 	totalRows := uint64(schema.Extra.BlockMaxRows * 30)
-	bat := catalog.MockBatch(schema, int(totalRows))
+	bat := testutils.MockSchemaBatch(schema, int(totalRows))
 	defer bat.Close()
 	bats := bat.Split(100)
 

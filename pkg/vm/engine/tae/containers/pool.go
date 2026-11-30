@@ -16,9 +16,9 @@ package containers
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"sync"
 	"sync/atomic"
-	_ "unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -249,7 +249,7 @@ func (p *VectorPool) GetVector(t *types.Type) Vector {
 	if t.IsFixedLen() {
 		if len(p.fixSizedPool) > 0 {
 			for i := 0; i < 4; i++ {
-				idx := fastrand() % uint32(len(p.fixSizedPool))
+				idx := rand.IntN(len(p.fixSizedPool))
 				element := p.fixSizedPool[idx]
 				if element.tryReuse(t) {
 					p.fixHitStats.Add(1)
@@ -260,7 +260,7 @@ func (p *VectorPool) GetVector(t *types.Type) Vector {
 	} else {
 		if len(p.varlenPool) > 0 {
 			for i := 0; i < 4; i++ {
-				idx := fastrand() % uint32(len(p.varlenPool))
+				idx := rand.IntN(len(p.varlenPool))
 				element := p.varlenPool[idx]
 				if element.tryReuse(t) {
 					p.varlenHitStats.Add(1)

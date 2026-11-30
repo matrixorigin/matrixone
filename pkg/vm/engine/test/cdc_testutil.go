@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/iscp"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/test/testutil"
 	"github.com/stretchr/testify/assert"
 
@@ -100,7 +101,7 @@ func CreateDBAndTableForCNConsumerAndGetAppendData(
 	_, err = exec.Exec(ctx, createTableSql, executor.Options{})
 	assert.NoError(t, err)
 
-	return containers.MockBatchWithAttrs(
+	return testutils.MockBatchWithAttrs(
 		[]types.Type{
 			types.T_int32.ToType(),
 			types.T_varchar.ToType(),

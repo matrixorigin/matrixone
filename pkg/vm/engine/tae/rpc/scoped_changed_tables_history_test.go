@@ -40,6 +40,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	taelogtail "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
 	"github.com/stretchr/testify/require"
 )
@@ -167,7 +168,7 @@ func TestScopedChangedTablesRetriesRetiredCheckpointIndex(t *testing.T) {
 	schema := catalog.MockSchema(2, 0)
 	relation, err := testutil.CreateRelation2(ctx, write, database, schema)
 	require.NoError(t, err)
-	rows := catalog.MockBatch(schema, 1)
+	rows := testutils.MockSchemaBatch(schema, 1)
 	defer rows.Close()
 	require.NoError(t, relation.Append(ctx, rows))
 	require.NoError(t, write.Commit(ctx))
@@ -418,7 +419,7 @@ func TestScopedChangedTablesReadsIncrementalAppendableHistory(t *testing.T) {
 	insertSchema.Name = "append_target"
 	deleteSchema := catalog.MockSchema(2, 0)
 	deleteSchema.Name = "delete_target"
-	rows := catalog.MockBatch(deleteSchema, 1)
+	rows := testutils.MockSchemaBatch(deleteSchema, 1)
 	defer rows.Close()
 
 	create := startScopedChangedTablesTxn(t, h.Handle)

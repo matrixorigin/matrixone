@@ -57,6 +57,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables/jobs"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/test/testutil"
 )
@@ -283,7 +284,7 @@ func TestChangesHandle1(t *testing.T) {
 	startTS := taeHandler.GetDB().TxnMgr.Now()
 	schema := catalog2.MockSchemaAll(20, 0)
 	schema.Name = tableName
-	bat := catalog2.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 
 	ctx, cancel = context.WithTimeout(ctx, time.Minute*5)
 	defer cancel()
@@ -368,7 +369,7 @@ func TestChangesHandle2(t *testing.T) {
 	startTS := taeHandler.GetDB().TxnMgr.Now()
 	schema := catalog2.MockSchemaAll(10, 0)
 	schema.Name = tableName
-	bat := catalog2.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 	mp := common.DebugAllocator
 
 	ctx, cancel = context.WithTimeout(ctx, time.Minute*5)
@@ -502,7 +503,7 @@ func TestChangesHandle3(t *testing.T) {
 	schema := catalog2.MockSchemaAll(23, 9)
 	schema.Name = tableName
 	rowCount := changesHandleTestRowCount()
-	bat := catalog2.MockBatch(schema, rowCount)
+	bat := testutils.MockSchemaBatch(schema, rowCount)
 	mp := common.DebugAllocator
 
 	ctx, cancel = context.WithTimeout(ctx, time.Minute*5)
@@ -622,7 +623,7 @@ func TestChangesHandleForCNWrite(t *testing.T) {
 
 	blockCnt := 10
 	rowsCount := objectio.BlockMaxRows * blockCnt
-	bat := catalog2.MockBatch(schema, rowsCount)
+	bat := testutils.MockSchemaBatch(schema, rowsCount)
 	bats := bat.Split(blockCnt)
 
 	// write table
@@ -728,7 +729,7 @@ func TestChangesHandle4(t *testing.T) {
 	blockCnt := 10
 	batchCount := blockCnt * 2
 	rowsCount := objectio.BlockMaxRows * blockCnt
-	bat := catalog2.MockBatch(schema, rowsCount)
+	bat := testutils.MockSchemaBatch(schema, rowsCount)
 	bats := bat.Split(batchCount)
 
 	dntxn, dnrel := testutil2.GetRelation(t, accountId, taeEngine.GetDB(), databaseName, tableName)
@@ -852,7 +853,7 @@ func TestChangesHandle5(t *testing.T) {
 	startTS := taeHandler.GetDB().TxnMgr.Now()
 	schema := catalog2.MockSchemaAll(20, 0)
 	schema.Name = tableName
-	bat := catalog2.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 
 	ctx, cancel = context.WithTimeout(ctx, time.Minute*5)
 	defer cancel()
@@ -947,7 +948,7 @@ func TestChangesHandle6(t *testing.T) {
 	startTS := taeHandler.GetDB().TxnMgr.Now()
 	schema := catalog2.MockSchemaAll(20, 0)
 	schema.Name = tableName
-	bat := catalog2.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 
 	ctx, cancel = context.WithTimeout(ctx, time.Minute*5)
 	defer cancel()
@@ -1044,7 +1045,7 @@ func TestChangesHandleStaleFiles1(t *testing.T) {
 	startTS := taeHandler.GetDB().TxnMgr.Now()
 	schema := catalog2.MockSchemaAll(20, 0)
 	schema.Name = tableName
-	bat := catalog2.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 
 	ctx, cancel = context.WithTimeout(ctx, time.Minute*5)
 	defer cancel()
@@ -1150,7 +1151,7 @@ func TestChangesHandleStaleFiles2(t *testing.T) {
 
 	blockCnt := 10
 	rowsCount := objectio.BlockMaxRows * blockCnt
-	bat := catalog2.MockBatch(schema, rowsCount)
+	bat := testutils.MockSchemaBatch(schema, rowsCount)
 	bats := bat.Split(blockCnt)
 
 	// write table
@@ -1236,7 +1237,7 @@ func TestChangesHandleStaleFiles5(t *testing.T) {
 	schema := catalog2.MockSchemaAll(23, 9)
 	schema.Name = tableName
 	rowCount := changesHandleTestRowCount()
-	bat := catalog2.MockBatch(schema, rowCount)
+	bat := testutils.MockSchemaBatch(schema, rowCount)
 	mp := common.DebugAllocator
 
 	ctx, cancel = context.WithTimeout(ctx, time.Minute*5)
@@ -1320,7 +1321,7 @@ func TestChangeHandleFilterBatch1(t *testing.T) {
 	startTS := taeHandler.GetDB().TxnMgr.Now()
 	schema := catalog2.MockSchemaAll(20, 0)
 	schema.Name = tableName
-	bat := catalog2.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 
 	ctx, cancel = context.WithTimeout(ctx, time.Minute*5)
 	defer cancel()
@@ -1450,7 +1451,7 @@ func TestChangeHandleFilterBatch2(t *testing.T) {
 	startTS := taeHandler.GetDB().TxnMgr.Now()
 	schema := catalog2.MockSchemaAll(20, -1)
 	schema.Name = tableName
-	bat := catalog2.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 
 	ctx, cancel = context.WithTimeout(ctx, time.Minute*5)
 	defer cancel()
@@ -1548,7 +1549,7 @@ func TestChangesHandle7(t *testing.T) {
 	startTS := taeHandler.GetDB().TxnMgr.Now()
 	schema := catalog2.MockSchemaAll(20, -1)
 	schema.Name = tableName
-	bat := catalog2.MockBatch(schema, 8192)
+	bat := testutils.MockSchemaBatch(schema, 8192)
 
 	ctx, cancel = context.WithTimeout(ctx, time.Minute*5)
 	defer cancel()
@@ -1625,7 +1626,7 @@ func TestPartitionChangesHandle(t *testing.T) {
 	}()
 	schema := catalog2.MockSchemaAll(20, 0)
 	schema.Name = tableName
-	bat := catalog2.MockBatch(schema, 2)
+	bat := testutils.MockSchemaBatch(schema, 2)
 	defer bat.Close()
 	bats := bat.Split(2)
 
@@ -5870,7 +5871,7 @@ func TestPartitionChangesHandleStaleRead(t *testing.T) {
 
 	schema := catalog2.MockSchemaAll(20, 0)
 	schema.Name = tableName
-	bat := catalog2.MockBatch(schema, 3)
+	bat := testutils.MockSchemaBatch(schema, 3)
 	defer bat.Close()
 	bats := bat.Split(3)
 
@@ -6035,7 +6036,7 @@ func TestPartitionChangesHandleGCKPBoundaryStaleRead(t *testing.T) {
 
 	schema := catalog2.MockSchemaAll(20, 0)
 	schema.Name = tableName
-	bat := catalog2.MockBatch(schema, 3)
+	bat := testutils.MockSchemaBatch(schema, 3)
 	defer bat.Close()
 	bats := bat.Split(3)
 
@@ -6351,7 +6352,7 @@ func TestFileNotFoundFallbackToSnapshotRead(t *testing.T) {
 
 	schema := catalog2.MockSchemaAll(20, 0)
 	schema.Name = tableName
-	bat := catalog2.MockBatch(schema, 3)
+	bat := testutils.MockSchemaBatch(schema, 3)
 	defer bat.Close()
 	bats := bat.Split(3)
 
@@ -6458,7 +6459,7 @@ func TestRealStaleReadStillReturnsError(t *testing.T) {
 
 	schema := catalog2.MockSchemaAll(20, 0)
 	schema.Name = tableName
-	bat := catalog2.MockBatch(schema, 3)
+	bat := testutils.MockSchemaBatch(schema, 3)
 	defer bat.Close()
 	bats := bat.Split(3)
 

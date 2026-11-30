@@ -35,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
 	"github.com/stretchr/testify/require"
 )
@@ -68,7 +69,7 @@ func TestCatalogReplayStreamsPersistedSystemTables(t *testing.T) {
 			rel, e := testutil.CreateRelation2(ctx, txn, db, schema)
 			require.NoError(t, e)
 			if i == tableCount-1 {
-				bat := catalog.MockBatch(schema, 1)
+				bat := testutils.MockSchemaBatch(schema, 1)
 				savedKey = vector.GetFixedAtNoTypeCheck[int32](bat.GetVectorByName("mock_0"), 0)
 				e = rel.Append(ctx, bat)
 				bat.Close()

@@ -1216,15 +1216,16 @@ func DedupSortedBatches(
 	return nil
 }
 
-func VectorsCopyToBatch(
-	vecs Vectors,
+// CopyBatch replaces the rows of outputBat with those of src.
+func CopyBatch(
+	src *batch.Batch,
 	outputBat *batch.Batch,
 	mp *mpool.MPool,
 ) (err error) {
-	if len(vecs) == 0 {
+	if len(src.Vecs) == 0 {
 		return
 	}
-	for i, vec := range vecs {
+	for i, vec := range src.Vecs {
 		if outputBat.Vecs[i] != nil && outputBat.Vecs[i].IsReadOnly() {
 			outputBat.Vecs[i].Free(nil)
 			outputBat.Vecs[i] = nil
@@ -1235,7 +1236,7 @@ func VectorsCopyToBatch(
 			outputBat.Vecs[i].ResetWithNewType(vec.GetType())
 		}
 		if err = outputBat.Vecs[i].UnionBatch(
-			&vec,
+			vec,
 			0,
 			vec.Length(),
 			nil,

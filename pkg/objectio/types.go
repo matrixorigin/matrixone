@@ -25,10 +25,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 )
 
@@ -51,7 +51,7 @@ type ColumnMetaFetcher interface {
 // ReadFilterSearchFuncType sets in out the block rows that match. out is the
 // caller's: a cleared bitmap covering the rows of the search vectors. A
 // storage search result is a bitmap (issue #33181); see vector.SearchFunc.
-type ReadFilterSearchFuncType func(containers.Vectors, *bitmap.Bitmap)
+type ReadFilterSearchFuncType func([]*vector.Vector, *bitmap.Bitmap)
 
 type readFilterSearchKind uint8
 
