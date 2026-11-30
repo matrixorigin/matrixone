@@ -868,6 +868,49 @@ func sameTableDumpV1UnixTimestampBinding(a, b *planpb.Expr) bool {
 	return left != nil && right != nil && sameTableDumpBoundExpression(left, right)
 }
 
+// A v1 archive predating the new string overload can be restored into its
+// original table when the catalog still carries the released overload. The
+// target's complete persisted tree selects that generation; a newly bound
+// target cannot use this exception for a boundary-valued literal.
+func sameTableDumpV1SavedUnixTimestampBinding(target, a, b *planpb.Expr) bool {
+	if target == nil || a == nil || b == nil ||
+		!sameTableDumpBoundExpression(target, a) && !sameTableDumpBoundExpression(target, b) {
+		return false
+	}
+	oldCount, eligible := 0, true
+	_ = planpb.VisitExprTree(target, func(node *planpb.Expr) error {
+		fn := node.GetF()
+		if fn == nil || fn.Func == nil || !strings.EqualFold(fn.Func.ObjName, "unix_timestamp") {
+			return nil
+		}
+		id, overload := function.DecodeOverloadID(fn.Func.Obj)
+		if id != int32(function.UNIX_TIMESTAMP) || (overload != 2 && overload != 3) || len(fn.Args) == 0 || fn.Args[0].GetLit() == nil {
+			eligible = false
+			return nil
+		}
+		oldCount++
+		return nil
+	})
+	if !eligible || oldCount == 0 {
+		return false
+	}
+	normalize := func(expr *planpb.Expr) *planpb.Expr {
+		copy := proto.Clone(expr).(*planpb.Expr)
+		_ = planpb.VisitExprTree(copy, func(node *planpb.Expr) error {
+			fn := node.GetF()
+			if fn != nil && fn.Func != nil && strings.EqualFold(fn.Func.ObjName, "unix_timestamp") {
+				id, overload := function.DecodeOverloadID(fn.Func.Obj)
+				if id == int32(function.UNIX_TIMESTAMP) && (overload == 6 || overload == 7) {
+					fn.Func.Obj = function.EncodeOverloadID(id, overload-4)
+				}
+			}
+			return nil
+		})
+		return copy
+	}
+	return sameTableDumpBoundExpression(normalize(a), normalize(b))
+}
+
 func sameTableDumpBoundType(a, b planpb.Type) bool {
 	return sameTableDumpBoundExpression(&planpb.Expr{Typ: a}, &planpb.Expr{Typ: b})
 }
@@ -1365,13 +1408,56 @@ func matchTableDumpSessions(want *planpb.Expr, zone *time.Location, locale strin
 		legacy = legacy || search.mode&tableDumpBindingLegacyJapaneseMonthAbbrev != 0
 	}
 	if legacy {
-		sort.SliceStable(sessions, func(i, j int) bool {
-			if sessions[i].increment != sessions[j].increment {
-				return sessions[i].increment < sessions[j].increment
+		// A long folded default can exhaust the shared budget while searching
+		// the wrong binding era. Rank complete rebindings at bounded sample
+		// zones before searching every named zone and minute offset. The score
+		// chooses search order only; a full expression match still proves it.
+		type scoredSession struct {
+			search tableDumpSessionCandidate
+			score  int
+			gap    int
+		}
+		ranked := make([]scoredSession, len(sessions))
+		for i, search := range sessions {
+			ranked[i].search = search
+			ranked[i].gap = math.MaxInt
+			for _, tz := range []*time.Location{zone,
+				time.FixedZone("table dump era probe", 14*3600),
+				time.FixedZone("table dump era probe", -(13*3600 + 59*60))} {
+				candidate, err := bind(search, tz, localesFor(search)[0])
+				if err != nil {
+					return false, err
+				}
+				ranked[i].score = max(ranked[i].score, tableDumpFoldedStringSimilarity(want, candidate))
+				if want.GetLit() != nil && candidate != nil && candidate.GetLit() != nil {
+					wantValue, wantOK := want.GetLit().Value.(*planpb.Literal_Sval)
+					candidateValue, candidateOK := candidate.GetLit().Value.(*planpb.Literal_Sval)
+					if wantOK && candidateOK {
+						gap := len(wantValue.Sval) - len(candidateValue.Sval)
+						if gap < 0 {
+							gap = -gap
+						}
+						ranked[i].gap = min(ranked[i].gap, gap)
+					}
+				}
 			}
-			return sessions[i].mode&tableDumpBindingLegacyJapaneseMonthAbbrev == 0 &&
-				sessions[j].mode&tableDumpBindingLegacyJapaneseMonthAbbrev != 0
+		}
+		sort.SliceStable(ranked, func(i, j int) bool {
+			if ranked[i].score != ranked[j].score {
+				return ranked[i].score > ranked[j].score
+			}
+			if ranked[i].gap != ranked[j].gap {
+				return ranked[i].gap < ranked[j].gap
+			}
+			if ranked[i].search.increment != ranked[j].search.increment {
+				return ranked[i].search.increment < ranked[j].search.increment
+			}
+			return ranked[i].search.mode&tableDumpBindingLegacyJapaneseMonthAbbrev == 0 &&
+				ranked[j].search.mode&tableDumpBindingLegacyJapaneseMonthAbbrev != 0
 		})
+		for i := range sessions {
+			sessions[i] = ranked[i].search
+		}
 	}
 	for _, search := range sessions {
 		for _, other := range localesFor(search) {
@@ -1387,12 +1473,12 @@ func matchTableDumpSessions(want *planpb.Expr, zone *time.Location, locale strin
 			}
 		}
 	}
-	if legacy {
-		for _, search := range sessions {
-			if !search.dependency.timeZone && !search.folded && !search.stored {
-				continue
-			}
-			for _, lc := range localesFor(search) {
+	for _, search := range sessions {
+		if !search.dependency.timeZone && !search.folded && !search.stored {
+			continue
+		}
+		for _, lc := range localesFor(search) {
+			if legacy {
 				for hour := -13; hour <= 14; hour++ {
 					tz := time.FixedZone("table dump common offset", hour*3600)
 					rebound, err := bind(search, tz, lc)
@@ -1404,13 +1490,6 @@ func matchTableDumpSessions(want *planpb.Expr, zone *time.Location, locale strin
 					}
 				}
 			}
-		}
-	}
-	for _, search := range sessions {
-		if !search.dependency.timeZone && !search.folded && !search.stored {
-			continue
-		}
-		for _, lc := range localesFor(search) {
 			if search.folded || search.stored {
 				var fatal error
 				matched := matchTableDumpTimestampDefault(want, nil, zone, func(tz *time.Location) (*planpb.Expr, error) {
@@ -2100,7 +2179,8 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 							// A SQL-only v1 archive may reproduce a released UNIX_TIMESTAMP
 							// binding or differ only in declaration/catalog annotations.
 							unixV1 := supplied == nil && visit.hasUnixTimestamp &&
-								sameTableDumpV1UnixTimestampBinding(first, candidate)
+								(sameTableDumpV1UnixTimestampBinding(first, candidate) ||
+									sameTableDumpV1SavedUnixTimestampBinding(want, first, candidate))
 							sameDDLScope := recovery != nil && mode&tableDumpBindingDDLColumnScope != 0 &&
 								sameProjectedBoundExpression(first, candidate, boundExpressionCatalogColumnScope)
 							if !unixV1 && !sameDDLScope {
