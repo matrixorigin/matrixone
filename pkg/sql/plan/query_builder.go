@@ -4768,6 +4768,7 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 		}
 	}
 	applyLockTableFallback(builder)
+	thresholdCatalog := thresholdMembershipCatalog(builder.qry)
 
 	for i := range builder.qry.Steps {
 		rootID := builder.qry.Steps[i]
@@ -4851,6 +4852,7 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 		}
 	}
 	builder.hintQueryType()
+	markThresholdMembershipGroups(builder.qry, thresholdCatalog)
 	if err := builder.validateZeroScalarLiveNodes(); err != nil {
 		return nil, err
 	}

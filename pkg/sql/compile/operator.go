@@ -211,6 +211,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		t := sourceOp.(*group.Group)
 		op := group.NewArgument()
 		op.NeedEval = t.NeedEval
+		op.MembershipThreshold, op.MembershipKeyIndex = t.MembershipThreshold, t.MembershipKeyIndex
 		op.SpillMem = t.SpillMem
 		op.GroupingFlag = t.GroupingFlag
 		op.DynamicGrouping = t.DynamicGrouping
@@ -2021,6 +2022,9 @@ func constructGroup(_ context.Context, node, childNode *plan.Node, needEval bool
 	arg.GroupingFlag = node.GroupingFlag
 	_, arg.DynamicGrouping = plan2.DecodeGroupingSetExpandOption(childNode.ExtraOptions)
 	arg.SortRollup = plan2.IsSortRollupOption(node.ExtraOptions)
+	if needEval && shuffleDop > 0 {
+		arg.MembershipThreshold, arg.MembershipKeyIndex = plan2.RawGroupMembershipThreshold(node)
+	}
 	arg.GroupBy = node.GroupBy
 	arg.GroupByHashKey = node.GroupByHashKey
 	return arg
