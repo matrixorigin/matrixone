@@ -140,9 +140,13 @@ jobs:
     permissions:
       contents: read
       actions: write
-    uses: matrixorigin/CI/.github/workflows/coverage-ut-standby.yaml@4972bd963f4cc9510266323b14446a8edcda2bfc
+    uses: matrixorigin/CI/.github/workflows/coverage-ut-standby.yaml@51450fbf782e8b502de1482ff7398fffefc2ba14
     with:
       bvt_generation: ${{ needs.preflight.outputs.generation }}
+      enable_4_2_dev: ${{ github.base_ref == '4.2-dev' }}
+      # Default off; activate only after the read-only capacity source is approved.
+      enable_cs_first_pool: ${{ vars.CS_COVERAGE_FIRST_POOL_ENABLED == 'true' && (github.base_ref == 'main' || github.base_ref == '4.2-dev') }}
+      enable_cs_site_retry: ${{ github.base_ref == 'main' && github.event.pull_request.number == 32922 }}
     secrets: inherit
 
   matrixone-upgrade-ci:

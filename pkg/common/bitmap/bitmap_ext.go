@@ -117,6 +117,20 @@ func (n *Bitmap) WordsCovering(nbits int) []uint64 {
 	return words
 }
 
+// OwnedWords returns the words of an owned bitmap, for loops that read a
+// selection a word at a time without a call per word; it returns nil for a
+// read-only bitmap, whose words may be shifted or hold stray bits, and the
+// caller then reads through Word. Word i of an owned bitmap is Word(i): the
+// verified invariant (Mem's TailClear) keeps every bit at or beyond Len clear,
+// and words past the slice read as zero. The slice is valid until n is next
+// changed and must not be written.
+func (n *Bitmap) OwnedWords() []uint64 {
+	if n.mp == nil {
+		return nil
+	}
+	return n.data
+}
+
 func (n *Bitmap) ToArray() []uint64 {
 	rows := make([]uint64, 0, n.Count())
 	ToArray(n, &rows)
@@ -554,4 +568,43 @@ func (n *Bitmap) cleanWords() []uint64 {
 		words[i] = n.lword(i)
 	}
 	return words
+}
+
+// AndNot clears in n every row set in other: n becomes n AND NOT other. It
+// walks the set rows of the smaller of the two, so removing a block's deletes
+// from a sparse selection costs the selection's size, and a few deletes from
+// a dense one cost the deletes'. other may be read-only; n must be owned.
+func (n *Bitmap) AndNot(other *Bitmap) {
+	if other == nil || n.IsEmpty() || other.IsEmpty() {
+		return
+	}
+	if other.Count() <= n.Count() {
+		itr := other.IteratorValue()
+		for itr.HasNext() {
+			n.Remove(itr.Next())
+		}
+		return
+	}
+	itr := n.IteratorValue()
+	for itr.HasNext() {
+		if row := itr.Next(); other.Contains(row) {
+			n.Remove(row)
+		}
+	}
+}
+
+// First returns the lowest set row of n and whether there is one.
+func (n *Bitmap) First() (uint64, bool) {
+	if n.IsEmpty() {
+		return 0, false
+	}
+	// An owned bitmap's words hold no bits past Len (TailClear): the first
+	// nonzero word has the row.
+	for i, w := range n.OwnedWords() {
+		if w != 0 {
+			return uint64(64*i + bits.TrailingZeros64(w)), true
+		}
+	}
+	itr := n.IteratorValue()
+	return itr.Next(), true
 }
