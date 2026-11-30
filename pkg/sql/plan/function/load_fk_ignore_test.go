@@ -83,7 +83,7 @@ func TestLoadFKIgnoreCheckConstantRows(t *testing.T) {
 			result := vector.NewFunctionResultWrapper(types.T_bool.ToType(), proc.Mp())
 			defer result.Free()
 			require.NoError(t, result.PreExtendAndReset(tc.length))
-			require.NoError(t, loadFKIgnoreCheck([]*vector.Vector{flags}, result, proc, tc.length))
+			require.NoError(t, fkIgnoreCheck([]*vector.Vector{flags}, result, proc, tc.length))
 			require.Equal(t, tc.count, sink.total)
 			require.Equal(t, tc.length, result.GetResultVector().Length())
 		})
