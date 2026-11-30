@@ -29,7 +29,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/stretchr/testify/require"
@@ -60,7 +59,7 @@ func TestWorkspaceDeleteFilter(t *testing.T) {
 	t.Run("all-null", func(t *testing.T) {
 		table, keys, _ := workspaceDeleteFilterFixture(t, 65, 65)
 		for i := range keys.Length() {
-			containers.UpdateValue(keys, uint32(i), nil, true, keys.MPool())
+			require.NoError(t, vector.UpdateAny(keys, i, nil, true, keys.MPool()))
 		}
 		require.NoError(t, table.contains(t.Context(), keys, index.ZM{}))
 		require.Equal(t, keys.Length(), keys.NullCount())
@@ -72,7 +71,7 @@ func TestWorkspaceDeleteFilter(t *testing.T) {
 				original := append([]types.Rowid(nil), vector.MustFixedColWithTypeCheck[types.Rowid](keys)...)
 				deleted := append([]types.Rowid(nil), vector.MustFixedColWithTypeCheck[types.Rowid](workspace)...)
 				if probes > 3 {
-					containers.UpdateValue(keys, uint32(3), nil, true, keys.MPool())
+					require.NoError(t, vector.UpdateAny(keys, 3, nil, true, keys.MPool()))
 				}
 				for range 2 { // A repeated filtering pass must be idempotent.
 					require.NoError(t, table.contains(t.Context(), keys, index.ZM{}))
@@ -122,7 +121,7 @@ func TestFindDeletesPropagatesWorkspaceTombstoneErrors(t *testing.T) {
 	sink := ioutil.NewTombstoneSinker(objectio.HiddenColumnSelection_None, pkType,
 		common.WorkspaceAllocator, fs, ioutil.WithMemorySizeThreshold(1))
 	defer func() { require.NoError(t, sink.Close()) }()
-	require.NoError(t, sink.Write(ctx, containers.ToCNBatch(tombstones)))
+	require.NoError(t, sink.Write(ctx, tombstones.AsBatch()))
 	require.NoError(t, sink.Sync(ctx))
 	stats, tail := sink.GetResult()
 	require.Len(t, stats, 1)

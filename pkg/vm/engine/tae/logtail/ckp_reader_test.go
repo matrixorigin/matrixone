@@ -36,7 +36,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/stretchr/testify/require"
 )
 
@@ -1047,7 +1046,7 @@ func makeV12DataObjectWithTwoBlocks(t *testing.T, fs fileservice.FileService, to
 			dataType = TombstoneObjectInfoIDX
 		}
 		_, _, err = writer.WriteSubBatch(
-			containers.ToCNBatch(bat),
+			bat.AsBatch(),
 			objectio.ConvertToSchemaType(uint16(dataType)),
 		)
 		require.NoError(t, err)

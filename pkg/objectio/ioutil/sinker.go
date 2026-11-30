@@ -33,7 +33,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/mergeutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 const DefaultInMemoryStagedSize = mpool.MB * 16
@@ -1283,7 +1282,7 @@ func (sinker *Sinker) trySpillMergeSortAccumulate(
 	}
 
 	// dedup
-	if err := containers.DedupSortedBatches(
+	if err := batch.DedupSorted(
 		sinker.schema.sortKeyIdx,
 		sorted,
 		sinker.mp,
@@ -1674,7 +1673,7 @@ func (sinker *Sinker) sync(ctx context.Context) error {
 			return err
 		}
 		if sinker.config.dedupAll {
-			if err := containers.DedupSortedBatches(
+			if err := batch.DedupSorted(
 				sinker.schema.sortKeyIdx,
 				sinker.staged.inMemory,
 				sinker.mp,

@@ -84,6 +84,21 @@ func NewBatchWithDeletesFromPool(colTypes []types.Type, rows int, pool *vector.V
 	return bat, nil
 }
 
+// NewBatchWithDeletesOf returns a batch, without deletes, sharing bat's vectors.
+func NewBatchWithDeletesOf(bat *Batch) *BatchWithDeletes {
+	b := NewBatchWithDeletes(len(bat.Vecs))
+	b.Vecs = append(b.Vecs, bat.Vecs...)
+	return b
+}
+
+// AsBatch returns a Batch sharing bat's vectors, deleted rows included.
+func (bat *BatchWithDeletes) AsBatch() *Batch {
+	b := NewWithSize(len(bat.Vecs))
+	copy(b.Vecs, bat.Vecs)
+	b.SetRowCount(bat.Length())
+	return b
+}
+
 // AddVector appends a column.
 func (bat *BatchWithDeletes) AddVector(vec *vector.Vector) {
 	bat.Vecs = append(bat.Vecs, vec)

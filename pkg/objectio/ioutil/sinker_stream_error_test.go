@@ -25,7 +25,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/require"
 )
@@ -80,13 +79,13 @@ func TestStreamingSpillReleasesMergeBuffer(t *testing.T) {
 				beforeOffHeap := proc.Mp().CurrNB()
 				if mode == "panic" {
 					require.PanicsWithValue(t, wantErr, func() {
-						_ = sinker.Write(context.Background(), containers.ToCNBatch(data))
+						_ = sinker.Write(context.Background(), data.AsBatch())
 					})
 				} else if mode == "error" {
-					err = sinker.Write(context.Background(), containers.ToCNBatch(data))
+					err = sinker.Write(context.Background(), data.AsBatch())
 					require.ErrorIs(t, err, wantErr)
 				} else {
-					err = sinker.Write(context.Background(), containers.ToCNBatch(data))
+					err = sinker.Write(context.Background(), data.AsBatch())
 					require.NoError(t, err)
 					require.Equal(t, rows, file.rows)
 				}

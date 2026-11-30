@@ -34,7 +34,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/data"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
@@ -384,7 +383,7 @@ func (obj *baseObject) getDuplicateRowsWithLoad(
 	}
 	defer data.Close()
 	blkID := objectio.NewBlockidWithObjectID(obj.meta.Load().ID(), blkOffset)
-	var dedupFn any
+	var dedupFn dedupOp
 	if filterByCommitTS {
 		loader := &commitTSLoader{
 			load: func() (*vector.Vector, *vector.Vector, error) {
@@ -392,7 +391,7 @@ func (obj *baseObject) getDuplicateRowsWithLoad(
 			},
 		}
 		defer loader.close()
-		dedupFn = containers.MakeForeachVectorOp(
+		dedupFn, err = makeDedupOp(
 			keys.GetType().Oid,
 			getRowIDAlkFunctions,
 			data.Vecs[0], //
@@ -403,7 +402,7 @@ func (obj *baseObject) getDuplicateRowsWithLoad(
 			from, to,
 		)
 	} else {
-		dedupFn = containers.MakeForeachVectorOp(
+		dedupFn, err = makeDedupOp(
 			keys.GetType().Oid,
 			getDuplicatedRowIDNABlkFunctions,
 			data.Vecs[0],
@@ -411,7 +410,9 @@ func (obj *baseObject) getDuplicateRowsWithLoad(
 			blkID,
 		)
 	}
-	err = containers.ForeachVector(keys, dedupFn, sels)
+	if err == nil {
+		err = dedupFn(keys, sels)
+	}
 	if err != nil {
 		logutil.Info("Dedup-Err",
 			zap.Any("err", err),
@@ -445,9 +446,9 @@ func (obj *baseObject) containsWithLoad(
 		return
 	}
 	defer data.Close()
-	var dedupFn any
+	var dedupFn dedupOp
 	if isAblk {
-		dedupFn = containers.MakeForeachVectorOp(
+		dedupFn, err = makeDedupOp(
 			keys.GetType().Oid, containsAlkFunctions, data.Vecs[0], keys, obj.LoadPersistedMVCC, txn,
 			func(vrowID any, commitTS types.TS) (types.TS, error) {
 				rowID := vrowID.(types.Rowid)
@@ -480,14 +481,16 @@ func (obj *baseObject) containsWithLoad(
 			},
 		)
 	} else {
-		dedupFn = containers.MakeForeachVectorOp(
+		dedupFn, err = makeDedupOp(
 			keys.GetType().Oid,
 			containsNABlkFunctions,
 			data.Vecs[0],
 			keys,
 		)
 	}
-	err = containers.ForeachVector(keys, dedupFn, sels)
+	if err == nil {
+		err = dedupFn(keys, sels)
+	}
 	if err != nil {
 		logutil.Info("Dedup-Err",
 			zap.Any("err", err),

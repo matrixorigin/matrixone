@@ -36,7 +36,6 @@ import (
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
@@ -291,8 +290,7 @@ func (task *mergeObjectsTask) LoadNextBatch(
 
 	if task.isTombstone {
 		mergeStartTS := task.txn.GetStartTS()
-		err = containers.ForeachVectorWindow(data.Vecs[0], 0, data.Vecs[0].Length(), nil, func(v any, isNull bool, row int) error {
-			rowID := v.(types.Rowid)
+		err = vector.ForeachFixed(data.Vecs[0], nil, func(rowID types.Rowid, _ bool, row int) error {
 			objectID := rowID.BorrowObjectID()
 			obj, err := task.tableEntry.GetObjectByID(objectID, false)
 			if err != nil || canPruneTombstoneTarget(obj, mergeStartTS) {
@@ -300,7 +298,7 @@ func (task *mergeObjectsTask) LoadNextBatch(
 				return nil
 			}
 			return nil
-		}, nil)
+		})
 		if err != nil {
 			return nil, nil, nil, err
 		}

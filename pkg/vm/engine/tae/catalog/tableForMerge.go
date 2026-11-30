@@ -30,7 +30,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
@@ -146,7 +145,7 @@ func (t TNTombstoneItem) ForeachRowid(
 		); err != nil {
 			return err
 		}
-		err := containers.ForeachVector(bufferBatch.Vecs[0], each, nil)
+		err := vector.ForeachFixed(bufferBatch.Vecs[0], nil, each)
 		if err != nil {
 			return err
 		}

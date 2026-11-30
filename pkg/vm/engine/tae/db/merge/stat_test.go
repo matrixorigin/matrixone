@@ -29,7 +29,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
@@ -505,7 +504,7 @@ func TestVacuumOpts(t *testing.T) {
 	for i, name := range names {
 		writer, err := ioutil.NewBlockWriterNew(fs, name, 1, nil, false)
 		require.NoError(t, err)
-		_, err = writer.WriteBatch(containers.ToCNBatch(bats[i]))
+		_, err = writer.WriteBatch(bats[i].AsBatch())
 		require.NoError(t, err)
 		blocks, _, err := writer.Sync(context.Background())
 		require.NoError(t, err)
@@ -538,7 +537,7 @@ func TestVacuumOpts(t *testing.T) {
 			true,
 		)
 		require.NoError(t, err)
-		tombwriter.WriteBatch(containers.ToCNBatch(bat))
+		tombwriter.WriteBatch(bat.AsBatch())
 		blocks, _, err = tombwriter.Sync(context.Background())
 		require.NoError(t, err)
 		require.Equal(t, 1, len(blocks))

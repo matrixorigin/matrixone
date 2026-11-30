@@ -26,7 +26,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"github.com/stretchr/testify/require"
@@ -110,8 +109,8 @@ func TestPersistedByteDedupSelectedProbes(t *testing.T) {
 					}
 				}
 				txn := txnbase.MockTxnReaderWithStartTS(types.BuildTS(start, 0))
-				op := containers.MakeForeachVectorOp(oid, getRowIDAlkFunctions, data, rows, types.Blockid{}, loader, txn, types.BuildTS(5, 0), types.BuildTS(12, 0))
-				err := containers.ForeachVector(keys, op, &selected)
+				op := mustDedupOp(t, oid, getRowIDAlkFunctions, data, rows, types.Blockid{}, loader, txn, types.BuildTS(5, 0), types.BuildTS(12, 0))
+				err := op(keys, &selected)
 				if wantErr != nil {
 					require.ErrorIs(t, err, wantErr)
 				} else {
@@ -219,8 +218,8 @@ func TestPersistedByteDedupProbePaths(t *testing.T) {
 				if tc.incremental {
 					txn.SetDedupType(txnif.DedupPolicy_CheckIncremental)
 				}
-				op := containers.MakeForeachVectorOp(types.T_varchar, getRowIDAlkFunctions, data, rows, types.Blockid{}, loader, txn, types.BuildTS(5, 0), types.BuildTS(20, 0))
-				err := containers.ForeachVector(keys, op, nil)
+				op := mustDedupOp(t, types.T_varchar, getRowIDAlkFunctions, data, rows, types.Blockid{}, loader, txn, types.BuildTS(5, 0), types.BuildTS(20, 0))
+				err := op(keys, nil)
 				if tc.loadErr != nil {
 					require.ErrorIs(t, err, tc.loadErr)
 				} else if tc.conflict {
@@ -243,8 +242,8 @@ func TestPersistedByteDedupProbePaths(t *testing.T) {
 					rowID := rows.GetValue(warmup).(types.Rowid)
 					require.Equal(t, uint32(tc.wantRow), rowID.GetRowOffset())
 					// Later probes must not overwrite a row resolved by an earlier block.
-					containers.UpdateValue(keys, uint32(warmup), filler, false, keys.MPool())
-					require.NoError(t, containers.ForeachVector(keys, op, nil))
+					require.NoError(t, vector.UpdateAny(keys, warmup, filler, false, keys.MPool()))
+					require.NoError(t, op(keys, nil))
 					require.Equal(t, rowID, rows.GetValue(warmup))
 					require.Equal(t, 1, loads)
 				}
@@ -292,8 +291,8 @@ func BenchmarkPersistedByteDedup(b *testing.B) {
 			b.ResetTimer()
 			for b.Loop() {
 				rows.GetNulls().AddRange(0, uint64(rows.Length()))
-				op := containers.MakeForeachVectorOp(types.T_varchar, getRowIDAlkFunctions, data, rows, types.Blockid{}, loader, txn, types.TS{}, types.MaxTs())
-				if err := containers.ForeachVector(keys, op, nil); err != nil {
+				op := mustDedupOp(b, types.T_varchar, getRowIDAlkFunctions, data, rows, types.Blockid{}, loader, txn, types.TS{}, types.MaxTs())
+				if err := op(keys, nil); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -328,8 +327,8 @@ func TestPersistedByteDedupConstantBlock(t *testing.T) {
 			loader := &commitTSLoader{loaded: true, commitTS: commitTS}
 			defer loader.close()
 			txn := txnbase.MockTxnReaderWithStartTS(types.BuildTS(10, 0))
-			op := containers.MakeForeachVectorOp(types.T_varchar, getRowIDAlkFunctions, data, rows, types.Blockid{}, loader, txn, types.TS{}, types.MaxTs())
-			require.NoError(t, containers.ForeachVector(keys, op, nil))
+			op := mustDedupOp(t, types.T_varchar, getRowIDAlkFunctions, data, rows, types.Blockid{}, loader, txn, types.TS{}, types.MaxTs())
+			require.NoError(t, op(keys, nil))
 			for i := range rows.Length() {
 				require.False(t, rows.IsNull(uint64(i)))
 				rowID := rows.GetValue(i).(types.Rowid)

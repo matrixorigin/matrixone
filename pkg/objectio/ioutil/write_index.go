@@ -20,7 +20,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 )
 
@@ -67,13 +66,13 @@ func (b *ObjectColumnMetasBuilder) InspectVector(idx int, vec *vector.Vector, is
 	if b.sks[idx] == nil {
 		b.sks[idx] = hll.NewNoSparse()
 	}
-	containers.ForeachWindowBytes(vec, 0, vec.Length(), func(v []byte, isNull bool, row int) (err error) {
+	vector.ForeachRaw(vec, 0, vec.Length(), func(v []byte, isNull bool, row int) (err error) {
 		if isNull {
 			return
 		}
 		b.sks[idx].InsertHash(xxhash.Sum64(v))
 		return
-	}, nil)
+	})
 }
 
 func (b *ObjectColumnMetasBuilder) UpdateZm(idx int, zm index.ZM) {

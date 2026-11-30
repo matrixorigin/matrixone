@@ -32,7 +32,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/data"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
@@ -111,7 +110,9 @@ func (data *dedupConflictObjectData) GetDuplicatedRows(
 	rowIDs *vector.Vector,
 	_ *mpool.MPool,
 ) error {
-	containers.UpdateValue(rowIDs, uint32(0), data.rowID, false, rowIDs.MPool())
+	if err := vector.UpdateFixedAt(rowIDs, 0, data.rowID); err != nil {
+		return err
+	}
 	return moerr.NewTxnWWConflictNoCtx(0, "")
 }
 
@@ -212,7 +213,7 @@ func TestFindDeletesForCandidatesRetainsPartialFilteringOnWW(t *testing.T) {
 		func(*catalog.ObjectEntry) data.Object {
 			return &containsObjectData{
 				contains: func(keys *vector.Vector) error {
-					containers.UpdateValue(keys, 0, nil, true, common.WorkspaceAllocator)
+					require.NoError(t, vector.UpdateAny(keys, 0, nil, true, common.WorkspaceAllocator))
 					return nil
 				},
 			}
@@ -289,7 +290,7 @@ func TestFindDeletesForCandidatesDoesNotPublishPartialFilteringOnError(t *testin
 		func(*catalog.ObjectEntry) data.Object {
 			return &containsObjectData{
 				contains: func(keys *vector.Vector) error {
-					return containers.MarkNull(keys, 0)
+					return keys.TrySetNull(0)
 				},
 			}
 		},
@@ -360,7 +361,7 @@ func TestFindDeletesForCandidatesReturnsCopyBackCapacityError(t *testing.T) {
 		func(*catalog.ObjectEntry) data.Object {
 			return &containsObjectData{
 				contains: func(keys *vector.Vector) error {
-					if err := containers.MarkNull(keys, 0); err != nil {
+					if err := keys.TrySetNull(0); err != nil {
 						return err
 					}
 					var err error
@@ -2009,9 +2010,9 @@ func TestPrePrepareDedupRangeCoverage(t *testing.T) {
 					vec.MustAppendValue(nil, true)
 				}
 				if isTombstone {
-					containers.UpdateValue(bat.Vecs[0], uint32(0), types.Rowid{}, false, bat.Vecs[0].MPool())
+					require.NoError(t, vector.UpdateAny(bat.Vecs[0], 0, types.Rowid{}, false, bat.Vecs[0].MPool()))
 				} else {
-					containers.UpdateValue(bat.Vecs[0], uint32(0), int64(1), false, bat.Vecs[0].MPool())
+					require.NoError(t, vector.UpdateAny(bat.Vecs[0], 0, int64(1), false, bat.Vecs[0].MPool()))
 				}
 				base.tableSpace = &tableSpace{node: &anode{data: bat, rows: 1}}
 				oid := objectio.NewObjectid()

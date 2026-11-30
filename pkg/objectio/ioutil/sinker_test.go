@@ -28,7 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -96,7 +95,7 @@ func TestNewSinker(t *testing.T) {
 	)
 
 	bat := testutils.MockBatch(typs, 1000, 2, nil)
-	err = sinker.Write(context.Background(), containers.ToCNBatch(bat))
+	err = sinker.Write(context.Background(), bat.AsBatch())
 	assert.Nil(t, err)
 
 	err = sinker.Sync(context.Background())
@@ -157,7 +156,7 @@ func TestNewSinker2(t *testing.T) {
 
 	for i := 0; i < 5; i++ {
 		bat := testutils.MockBatch(typs, 8192*2, 2, nil)
-		err = sinker.Write(context.Background(), containers.ToCNBatch(bat))
+		err = sinker.Write(context.Background(), bat.AsBatch())
 		assert.Nil(t, err)
 
 		for j := range sinker.staged.inMemory {
@@ -222,7 +221,7 @@ func TestSinkerDeletePersistedAfterAmbiguousSyncFailure(t *testing.T) {
 	_, typs, _, sinker := makeTestSinker(proc.Mp(), fs)
 	t.Cleanup(func() { require.NoError(t, sinker.Close()) })
 	bat := testutils.MockBatch(typs, 1000, 2, nil)
-	require.NoError(t, sinker.Write(ctx, containers.ToCNBatch(bat)))
+	require.NoError(t, sinker.Write(ctx, bat.AsBatch()))
 	require.ErrorContains(t, sinker.Sync(ctx), "injected post-persist sync failure")
 	require.NotEmpty(t, fs.persisted)
 	_, err = baseFS.StatFile(ctx, fs.persisted)
@@ -246,7 +245,7 @@ func TestSinkerResetDiscardsTransferredFailureNames(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, sinker.Close()) })
 	bat := testutils.MockBatch(typs, 2, 2, nil)
 	t.Cleanup(bat.Close)
-	require.NoError(t, sinker.Write(ctx, containers.ToCNBatch(bat)))
+	require.NoError(t, sinker.Write(ctx, bat.AsBatch()))
 	require.ErrorContains(t, sinker.Sync(ctx), "injected post-persist sync failure")
 	owned := sinker.PersistedNames()
 	require.Equal(t, []string{fs.persisted}, owned)

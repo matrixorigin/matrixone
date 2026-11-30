@@ -31,7 +31,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
@@ -212,8 +211,7 @@ func (c *APP1Client) GetGoodRepetory(goodId uint64) (id *common.ID, offset uint3
 				return
 			}
 			defer view.Close()
-			_ = containers.ForeachVectorWindow(view.Vecs[0], 0, view.Vecs[0].Length(), nil, func(v any, _ bool, row int) (err error) {
-				pk := v.(uint64)
+			_ = vector.ForeachFixed(view.Vecs[0], nil, func(pk uint64, _ bool, row int) (err error) {
 				if pk != goodId {
 					return
 				}
@@ -230,7 +228,7 @@ func (c *APP1Client) GetGoodRepetory(goodId uint64) (id *common.ID, offset uint3
 				offset = uint32(row)
 				count = cntv.(uint64)
 				return moerr.NewInternalErrorNoCtx("stop iteration")
-			}, nil)
+			})
 
 			if found {
 				return

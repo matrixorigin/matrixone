@@ -40,7 +40,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/compute"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 const (
@@ -1594,11 +1593,11 @@ func (sm *SnapshotMeta) SaveMeta(name string, fs fileservice.FileService) (uint3
 	if err != nil {
 		return 0, err
 	}
-	if _, err = writer.WriteWithoutSeqnum(containers.ToCNBatch(bat)); err != nil {
+	if _, err = writer.WriteWithoutSeqnum(bat.AsBatch()); err != nil {
 		return 0, err
 	}
 	if deltaBat.Length() > 0 {
-		if _, err = writer.WriteWithoutSeqnum(containers.ToCNBatch(deltaBat)); err != nil {
+		if _, err = writer.WriteWithoutSeqnum(deltaBat.AsBatch()); err != nil {
 			return 0, err
 		}
 	}
@@ -1684,22 +1683,22 @@ func (sm *SnapshotMeta) SaveTableInfo(name string, fs fileservice.FileService) (
 	if err != nil {
 		return 0, err
 	}
-	if _, err = writer.WriteWithoutSeqnum(containers.ToCNBatch(bat)); err != nil {
+	if _, err = writer.WriteWithoutSeqnum(bat.AsBatch()); err != nil {
 		return 0, err
 	}
-	if _, err = writer.WriteWithoutSeqnum(containers.ToCNBatch(snapTableBat)); err != nil {
-		return 0, err
-	}
-
-	if _, err = writer.WriteWithoutSeqnum(containers.ToCNBatch(aObjDelTsBat)); err != nil {
+	if _, err = writer.WriteWithoutSeqnum(snapTableBat.AsBatch()); err != nil {
 		return 0, err
 	}
 
-	if _, err = writer.WriteWithoutSeqnum(containers.ToCNBatch(pitrTableBat)); err != nil {
+	if _, err = writer.WriteWithoutSeqnum(aObjDelTsBat.AsBatch()); err != nil {
 		return 0, err
 	}
 
-	if _, err = writer.WriteWithoutSeqnum(containers.ToCNBatch(iscpTableBat)); err != nil {
+	if _, err = writer.WriteWithoutSeqnum(pitrTableBat.AsBatch()); err != nil {
+		return 0, err
+	}
+
+	if _, err = writer.WriteWithoutSeqnum(iscpTableBat.AsBatch()); err != nil {
 		return 0, err
 	}
 

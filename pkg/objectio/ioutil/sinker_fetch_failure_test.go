@@ -23,7 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/require"
 )
@@ -61,7 +60,7 @@ func TestFetchBufferPreExtendFailureReleasesBatch(t *testing.T) {
 			if tc.throughWrite {
 				input := testutils.MockBatch(typs, 100, -1, nil)
 				defer input.Close()
-				err = sinker.Write(context.Background(), containers.ToCNBatch(input))
+				err = sinker.Write(context.Background(), input.AsBatch())
 			} else {
 				_, err = sinker.fetchBuffer()
 			}

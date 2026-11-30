@@ -55,7 +55,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/blockio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/merge"
@@ -694,7 +693,7 @@ func TestNonAppendableBlock(t *testing.T) {
 		name := objectio.BuildObjectNameWithObjectID(obj.GetID())
 		writer, err := ioutil.NewBlockWriterNew(dataBlk.GetFs(), name, 0, nil, false)
 		assert.Nil(t, err)
-		_, err = writer.WriteBatch(containers.ToCNBatch(bat))
+		_, err = writer.WriteBatch(bat.AsBatch())
 		assert.Nil(t, err)
 		_, _, err = writer.Sync(context.Background())
 		assert.Nil(t, err)
@@ -3203,7 +3202,7 @@ func TestNull1(t *testing.T) {
 	assert.NoError(t, err)
 	defer vector.ReleaseVector(nullable)
 	bats[0].Vecs[3] = nullable
-	containers.UpdateValue(nullable, uint32(2), nil, true, nullable.MPool())
+	require.NoError(t, vector.UpdateAny(nullable, 2, nil, true, nullable.MPool()))
 	tae.CreateRelAndAppend(bats[0], true)
 
 	txn, rel := tae.GetRelation()
@@ -3710,12 +3709,12 @@ func TestImmutableIndexInAblk(t *testing.T) {
 	err = meta.GetObjectData().Contains(context.Background(), txn, rowIDs, nil, common.DebugAllocator)
 	assert.NoError(t, err)
 	duplicate := false
-	containers.ForeachVectorWindow(rowIDs, 0, rowIDs.Length(), nil, func(v any, isNull bool, row int) error {
+	require.NoError(t, vector.ForeachFixed(rowIDs, nil, func(_ types.Rowid, isNull bool, _ int) error {
 		if !isNull {
 			duplicate = true
 		}
 		return nil
-	}, nil)
+	}))
 
 	assert.True(t, duplicate)
 }
@@ -4477,7 +4476,7 @@ func TestIncrementalDedupChecksCNCreatedObject(t *testing.T) {
 	writer, err := ioutil.NewBlockWriterNew(tae.Runtime.Fs, name, 0, nil, false)
 	require.NoError(t, err)
 	writer.SetPrimaryKey(uint16(schema.GetSingleSortKeyIdx()))
-	_, err = writer.WriteBatch(containers.ToCNBatch(bat))
+	_, err = writer.WriteBatch(bat.AsBatch())
 	require.NoError(t, err)
 	_, _, err = writer.Sync(ctx)
 	require.NoError(t, err)
@@ -4755,9 +4754,9 @@ func TestTruncateZonemap(t *testing.T) {
 	trickyMinv := mockBytes(0, 33)                                               // smaller than minv, not in mut index but in immut index
 	maxv := mockBytes(0xff, 35, Mod{0, 0x61}, Mod{1, 0x62}, Mod{2, 0x63})        // abc0xff0xff...
 	trickyMaxv := []byte("abd")                                                  // bigger than maxv, not in mut index but in immut index
-	containers.UpdateValue(bat.Vecs[12], uint32(8), maxv, false, bat.Vecs[12].MPool())
-	containers.UpdateValue(bat.Vecs[12], uint32(11), minv, false, bat.Vecs[12].MPool())
-	containers.UpdateValue(bat.Vecs[12], uint32(22), []byte("abcc"), false, bat.Vecs[12].MPool())
+	require.NoError(t, vector.UpdateAny(bat.Vecs[12], 8, maxv, false, bat.Vecs[12].MPool()))
+	require.NoError(t, vector.UpdateAny(bat.Vecs[12], 11, minv, false, bat.Vecs[12].MPool()))
+	require.NoError(t, vector.UpdateAny(bat.Vecs[12], 22, []byte("abcc"), false, bat.Vecs[12].MPool()))
 	defer bat.Close()
 
 	checkMinMax := func(rel handle.Relation, minvOffset, maxvOffset uint32) {
@@ -5836,7 +5835,7 @@ func TestICKPPreservesTableIDHistoryWhileGCKPIntentIsPending(t *testing.T) {
 
 	secondBat := testutils.MockSchemaBatch(schema, 4)
 	for i := 0; i < secondBat.Length(); i++ {
-		containers.UpdateValue(secondBat.Vecs[1], uint32(i), int16(i+10), false, secondBat.Vecs[1].MPool())
+		require.NoError(t, vector.UpdateAny(secondBat.Vecs[1], i, int16(i+10), false, secondBat.Vecs[1].MPool()))
 	}
 	t.Cleanup(secondBat.Close)
 	secondCommit := testutil.AppendWithCommitTS(
@@ -5940,7 +5939,7 @@ func TestReplacementRejectsCompetingPredecessor(t *testing.T) {
 			tae.BindSchema(schema)
 			bat := testutils.MockSchemaBatch(schema, 1)
 			defer bat.Close()
-			containers.UpdateValue(bat.Vecs[1], uint32(0), uint32(0), false, bat.Vecs[1].MPool())
+			require.NoError(t, vector.UpdateAny(bat.Vecs[1], 0, uint32(0), false, bat.Vecs[1].MPool()))
 			tae.CreateRelAndAppend2(bat, true)
 			if transferred {
 				tae.CompactBlocks(false)
@@ -5959,7 +5958,7 @@ func TestReplacementRejectsCompetingPredecessor(t *testing.T) {
 				require.NoError(t, rel.RangeDelete(id, offset, offset, handle.DT_Normal))
 				clone := bat.CloneWindow(0, 1, common.DefaultAllocator)
 				defer clone.Close()
-				containers.UpdateValue(clone.Vecs[1], uint32(0), uint32(1), false, clone.Vecs[1].MPool())
+				require.NoError(t, vector.UpdateAny(clone.Vecs[1], 0, uint32(1), false, clone.Vecs[1].MPool()))
 				require.NoError(t, rel.Append(ctx, clone))
 			}
 			stage(firstRel)
@@ -6020,7 +6019,7 @@ func TestDelete4(t *testing.T) {
 	schema.Extra.ObjectMaxBlocks = 5
 	tae.BindSchema(schema)
 	bat := testutils.MockSchemaBatch(schema, 1)
-	containers.UpdateValue(bat.Vecs[1], uint32(0), uint32(0), false, bat.Vecs[1].MPool())
+	require.NoError(t, vector.UpdateAny(bat.Vecs[1], 0, uint32(0), false, bat.Vecs[1].MPool()))
 	defer bat.Close()
 	// Persist the system-catalog rows as well as the user row. Without them a
 	// restart cannot resolve the table and the replay test exercises an invalid
@@ -6061,7 +6060,7 @@ func TestDelete4(t *testing.T) {
 					cloneBat.Close()
 					continue
 				}
-				containers.UpdateValue(cloneBat.Vecs[1], uint32(0), newV, false, cloneBat.Vecs[1].MPool())
+				require.NoError(t, vector.UpdateAny(cloneBat.Vecs[1], 0, newV, false, cloneBat.Vecs[1].MPool()))
 				if err := rel.Append(context.Background(), cloneBat); err != nil {
 					_ = txn.Rollback(context.Background())
 					cloneBat.Close()
@@ -6441,7 +6440,7 @@ func TestUpdate(t *testing.T) {
 
 	bat := testutils.MockSchemaBatch(schema, 1)
 	defer bat.Close()
-	containers.UpdateValue(bat.Vecs[2], uint32(0), int32(0), false, bat.Vecs[2].MPool())
+	require.NoError(t, vector.UpdateAny(bat.Vecs[2], 0, int32(0), false, bat.Vecs[2].MPool()))
 
 	tae.CreateRelAndAppend(bat, true)
 
@@ -6466,7 +6465,7 @@ func TestUpdate(t *testing.T) {
 		tuples := bat.CloneWindow(0, 1, common.DefaultAllocator)
 		defer tuples.Close()
 		updatedV := v.(int32) + 1
-		containers.UpdateValue(tuples.Vecs[2], uint32(0), updatedV, false, tuples.Vecs[2].MPool())
+		require.NoError(t, vector.UpdateAny(tuples.Vecs[2], 0, updatedV, false, tuples.Vecs[2].MPool()))
 		err = rel.Append(context.Background(), tuples)
 		assert.NoError(t, err)
 
@@ -6517,7 +6516,7 @@ func TestCollectDeletesAfterCKP(t *testing.T) {
 	writer, err := ioutil.NewBlockWriterNew(tae.Runtime.Fs, objName1, 0, nil, false)
 	assert.Nil(t, err)
 	writer.SetPrimaryKey(3)
-	_, err = writer.WriteBatch(containers.ToCNBatch(bat))
+	_, err = writer.WriteBatch(bat.AsBatch())
 	assert.Nil(t, err)
 	blocks, _, err := writer.Sync(context.Background())
 	assert.Nil(t, err)
@@ -6553,7 +6552,7 @@ func TestCollectDeletesAfterCKP(t *testing.T) {
 				_ = txn.Rollback(context.Background())
 				return
 			}
-			containers.UpdateValue(tuples.Vecs[3], uint32(0), int64(x), false, tuples.Vecs[3].MPool())
+			require.NoError(t, vector.UpdateAny(tuples.Vecs[3], 0, int64(x), false, tuples.Vecs[3].MPool()))
 			err = rel.Append(context.Background(), tuples)
 			assert.NoError(t, err)
 			assert.NoError(t, txn.Commit(context.Background()))
@@ -6952,11 +6951,14 @@ func TestAlterFakePk(t *testing.T) {
 		require.NotNil(t, view)
 		defer view.Close()
 		require.Len(t, view.Vecs, 1)
-		err = containers.ForeachVectorWindow(view.Vecs[0], 0, view.Vecs[0].Length(), nil, func(v any, isNull bool, row int) error {
+		err = vector.ForeachRaw(view.Vecs[0], 0, view.Vecs[0].Length(), func(_ []byte, isNull bool, row int) error {
+			if !sels.Contains(uint64(row)) {
+				return nil
+			}
 			assert.True(t, isNull)
 			rows = append(rows, row)
 			return nil
-		}, sels)
+		})
 
 		require.NoError(t, err)
 		assert.Equal(t, []int{1, 3}, rows)
@@ -6982,7 +6984,7 @@ func TestAlterFakePk(t *testing.T) {
 
 	dataObjectBat, err := batch.ViewBinary(resp.Commands[0].Bat.Bytes())
 	assert.NoError(t, err)
-	tnDataObjectBat := containers.ToTNBatch(dataObjectBat)
+	tnDataObjectBat := batch.NewBatchWithDeletesOf(dataObjectBat)
 	t.Log(resp.Commands[0].Attrs)
 	assert.Equal(t, 10, len(tnDataObjectBat.Vecs))
 	for _, v := range tnDataObjectBat.Vecs {
@@ -6991,7 +6993,7 @@ func TestAlterFakePk(t *testing.T) {
 
 	tombstoneObjectBat, err := batch.ViewBinary(resp.Commands[1].Bat.Bytes())
 	assert.NoError(t, err)
-	tnTombstoneObjectBat := containers.ToTNBatch(tombstoneObjectBat)
+	tnTombstoneObjectBat := batch.NewBatchWithDeletesOf(tombstoneObjectBat)
 	t.Log(resp.Commands[1].Attrs)
 	assert.Equal(t, 10, len(tnTombstoneObjectBat.Vecs)) // 1 fake pk + 1 rowid + 1 committs
 	for _, v := range tnTombstoneObjectBat.Vecs {
@@ -7000,7 +7002,7 @@ func TestAlterFakePk(t *testing.T) {
 
 	insBat, err := batch.ViewBinary(resp.Commands[2].Bat.Bytes())
 	assert.NoError(t, err)
-	tnInsBat := containers.ToTNBatch(insBat)
+	tnInsBat := batch.NewBatchWithDeletesOf(insBat)
 	t.Log(resp.Commands[2].Attrs)
 	assert.Equal(t, len(tnInsBat.Vecs), len(resp.Commands[2].Attrs))
 	assert.Equal(t, 6, len(tnInsBat.Vecs)) // 3 col + 1 fake pk + 1 rowid + 1 committs
@@ -7011,7 +7013,7 @@ func TestAlterFakePk(t *testing.T) {
 
 	delBat, err := batch.ViewBinary(resp.Commands[3].Bat.Bytes())
 	assert.NoError(t, err)
-	tnDelBat := containers.ToTNBatch(delBat)
+	tnDelBat := batch.NewBatchWithDeletesOf(delBat)
 	assert.Equal(t, []string{
 		objectio.TombstoneAttr_Rowid_Attr, objectio.TombstoneAttr_CommitTs_Attr,
 		objectio.TombstoneAttr_PK_Attr, pkgcatalog.Row_ID,
@@ -9977,7 +9979,7 @@ func TestCommitS3Blocks(t *testing.T) {
 		assert.Nil(t, err)
 		writer.SetPrimaryKey(3)
 		for i := 0; i < 50; i++ {
-			_, err := writer.WriteBatch(containers.ToCNBatch(bat))
+			_, err := writer.WriteBatch(bat.AsBatch())
 			assert.Nil(t, err)
 			//offset++
 		}
@@ -10054,7 +10056,7 @@ func TestDedupSnapshot2(t *testing.T) {
 	writer, err := ioutil.NewBlockWriterNew(tae.Runtime.Fs, name, 0, nil, false)
 	assert.Nil(t, err)
 	writer.SetPrimaryKey(3)
-	_, err = writer.WriteBatch(containers.ToCNBatch(data))
+	_, err = writer.WriteBatch(data.AsBatch())
 	assert.Nil(t, err)
 	blocks, _, err := writer.Sync(context.Background())
 	assert.Nil(t, err)
@@ -10069,7 +10071,7 @@ func TestDedupSnapshot2(t *testing.T) {
 	writer, err = ioutil.NewBlockWriterNew(tae.Runtime.Fs, name2, 0, nil, false)
 	assert.Nil(t, err)
 	writer.SetPrimaryKey(3)
-	_, err = writer.WriteBatch(containers.ToCNBatch(data))
+	_, err = writer.WriteBatch(data.AsBatch())
 	assert.Nil(t, err)
 	blocks, _, err = writer.Sync(context.Background())
 	assert.Nil(t, err)
@@ -10232,7 +10234,7 @@ func TestDeduplication(t *testing.T) {
 	writer, err := ioutil.NewBlockWriterNew(tae.Runtime.Fs, blk1Name, 0, nil, false)
 	assert.NoError(t, err)
 	writer.SetPrimaryKey(3)
-	writer.WriteBatch(containers.ToCNBatch(bats[0]))
+	writer.WriteBatch(bats[0].AsBatch())
 	blocks, _, err := writer.Sync(context.TODO())
 	assert.NoError(t, err)
 	assert.Equal(t, 1, len(blocks))

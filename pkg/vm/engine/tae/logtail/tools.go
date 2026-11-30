@@ -28,7 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 )
 
@@ -234,7 +233,7 @@ func filterAbortedLogtailRows(src *batch.BatchWithDeletes, seqnums []uint16) {
 // is encoded as a constant null of the batch's length, so every vector of
 // the entry holds its row count and the column keeps its seqnum position.
 func marshalContainersBatch(bat *batch.BatchWithDeletes) (api.EncodedBatch, error) {
-	cnBat := containers.ToCNBatch(bat)
+	cnBat := bat.AsBatch()
 	for i, vec := range bat.Vecs {
 		if batch.IsPlaceholder(vec) {
 			cnBat.Vecs[i] = vector.NewConstNull(*vec.GetType(), bat.Length(), nil)

@@ -31,7 +31,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/sort"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 func decompressObjectColumnExtent(
@@ -431,7 +430,7 @@ func createObjectFromBatch(
 	}
 
 	// Step 1: Convert to CN batch for sorting
-	cnBat := containers.ToCNBatch(bat)
+	cnBat := bat.AsBatch()
 	defer cnBat.Clean(mp)
 
 	// Step 2: Sort by primary key (first column, seqnum 0)

@@ -27,7 +27,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/samber/lo"
 	"go.uber.org/zap"
 )
@@ -165,7 +164,7 @@ func NewBloomFilter2(vectors []*vector.Vector, buf *[]uint64, builder *xorfilter
 	}
 	var err error
 	for _, data := range vectors {
-		if err = containers.ForeachWindowBytes(data, 0, data.Length(), op, nil); err != nil {
+		if err = vector.ForeachRaw(data, 0, data.Length(), op); err != nil {
 			return nil, err
 		}
 	}
@@ -190,7 +189,7 @@ func (filter *bloomFilter) MayContainsAny(keys *vector.Vector, lowerBound int, u
 		}
 		return nil
 	}
-	_ = containers.ForeachWindowBytes(keys, lowerBound, upperBound-lowerBound, op, nil)
+	_ = vector.ForeachRaw(keys, lowerBound, upperBound-lowerBound, op)
 	return found
 }
 
@@ -213,7 +212,7 @@ func (filter *bloomFilter) MayContainsAnyKeys(keys *vector.Vector, mp *mpool.MPo
 		return nil
 	}
 
-	if err := containers.ForeachWindowBytes(keys, 0, keys.Length(), op, nil); err != nil {
+	if err := vector.ForeachRaw(keys, 0, keys.Length(), op); err != nil {
 		positive.Free()
 		return false, nil, err
 	}

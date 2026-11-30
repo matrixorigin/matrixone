@@ -24,7 +24,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 type HybridBloomFilter = hybridFilter
@@ -75,9 +74,7 @@ func NewHybridBloomFilter(
 		level2Hashes = append(level2Hashes, hashV1(level2Prefix(v)))
 		return nil
 	}
-	if err := containers.ForeachWindowBytes(
-		data, 0, n, op, nil,
-	); err != nil {
+	if err := vector.ForeachRaw(data, 0, n, op); err != nil {
 		return nil, err
 	}
 	if buf != nil {

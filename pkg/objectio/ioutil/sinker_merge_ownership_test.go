@@ -30,7 +30,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/require"
 )
@@ -94,7 +93,7 @@ func TestMergeSpillReplacementFetchError(t *testing.T) {
 			data := testutils.MockBatch(typs, 100, 2, nil)
 			defer data.Close()
 			baseline := mp.CurrNB()
-			require.NoError(t, sinker.Write(context.Background(), containers.ToCNBatch(data)))
+			require.NoError(t, sinker.Write(context.Background(), data.AsBatch()))
 			target := buf.calls + 2
 			buf.freshAt = target
 			var filler []byte
@@ -343,7 +342,7 @@ func TestPipelineProducerPanicAfterWorkerTakesBatch(t *testing.T) {
 	defer data.Close()
 	bytes, objects := proc.Mp().OnHeapOutstanding()
 	offHeap := proc.Mp().CurrNB()
-	require.NoError(t, sinker.Write(context.Background(), containers.ToCNBatch(data)))
+	require.NoError(t, sinker.Write(context.Background(), data.AsBatch()))
 	sinker.staged.memorySizeThreshold = 1
 	want := errors.New("producer panic after submit")
 	buf.panicValue = want
@@ -405,7 +404,7 @@ func TestStreamingPanicAfterRealSinkClosesWriter(t *testing.T) {
 	defer data.Close()
 	bytes, objects := proc.Mp().OnHeapOutstanding()
 	offHeap := proc.Mp().CurrNB()
-	require.PanicsWithValue(t, want, func() { _ = sinker.Write(context.Background(), containers.ToCNBatch(data)) })
+	require.PanicsWithValue(t, want, func() { _ = sinker.Write(context.Background(), data.AsBatch()) })
 	require.NotNil(t, file.arena)
 	require.NotNil(t, file.writer)
 	require.NoError(t, sinker.Close())
@@ -446,7 +445,7 @@ func TestMergeSpillReplacementFetchPanic(t *testing.T) {
 			defer data.Close()
 			bytes, objects := proc.Mp().OnHeapOutstanding()
 			offHeap := proc.Mp().CurrNB()
-			require.NoError(t, sinker.Write(context.Background(), containers.ToCNBatch(data)))
+			require.NoError(t, sinker.Write(context.Background(), data.AsBatch()))
 			want := errors.New("replacement fetch panic")
 			buf.panicValue = want
 			buf.panicAt = buf.calls + 2 // initial merge buffer succeeds, replacement panics.
@@ -467,7 +466,7 @@ func TestMergeSpillReplacementFetchPanic(t *testing.T) {
 			}
 			sinker.Reset()
 			buf.panicAt = 0
-			require.NoError(t, sinker.Write(context.Background(), containers.ToCNBatch(data)))
+			require.NoError(t, sinker.Write(context.Background(), data.AsBatch()))
 			require.NoError(t, sinker.trySpill(context.Background()))
 			require.NoError(t, sinker.drainPipeline())
 			require.NoError(t, sinker.Close())
@@ -502,8 +501,8 @@ func TestMergeSpillReplacementOwnedOnPanic(t *testing.T) {
 			defer data.Close()
 			bytes, objects := proc.Mp().OnHeapOutstanding()
 			offHeap := proc.Mp().CurrNB()
-			require.NoError(t, sinker.Write(context.Background(), containers.ToCNBatch(data)))
-			require.NoError(t, sinker.Write(context.Background(), containers.ToCNBatch(data)))
+			require.NoError(t, sinker.Write(context.Background(), data.AsBatch()))
+			require.NoError(t, sinker.Write(context.Background(), data.AsBatch()))
 			want := errors.New("source returned after replacement")
 			buf.panicValue = want
 			buf.panicPutAfter = buf.calls + 2

@@ -25,7 +25,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/stretchr/testify/require"
@@ -61,7 +60,7 @@ func TestV9RollbackSentinelDoesNotReachPartitionState(t *testing.T) {
 	logtailBatch, attrs, err := logtail.DataChangeToLogtailBatch(src, schema)
 	require.NoError(t, err)
 	require.Equal(t, 1, logtailBatch.Length())
-	encoded, err := batch.MarshalVectors(containers.ToCNBatch(logtailBatch).Vecs)
+	encoded, err := batch.MarshalVectors(logtailBatch.AsBatch().Vecs)
 	require.NoError(t, err)
 
 	state := logtailreplay.NewPartitionState("test", false, 42, false)

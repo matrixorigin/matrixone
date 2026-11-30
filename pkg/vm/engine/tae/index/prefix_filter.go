@@ -24,7 +24,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 type prefixBloomFilter struct {
@@ -59,9 +58,7 @@ func NewPrefixBloomFilter(
 		hashes = append(hashes, hashV1(prefixFn(v)))
 		return nil
 	}
-	if err := containers.ForeachWindowBytes(
-		data, 0, n, op, nil,
-	); err != nil {
+	if err := vector.ForeachRaw(data, 0, n, op); err != nil {
 		return nil, err
 	}
 	if buf != nil {

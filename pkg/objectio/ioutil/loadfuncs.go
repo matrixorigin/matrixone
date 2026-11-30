@@ -27,7 +27,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 // LoadColumnsData reads columns into the vectors of cacheBat, in order, and
@@ -726,11 +725,7 @@ func LoadColumnsData2(
 
 		var vec *vector.Vector
 		if needCopy {
-			if vec, err = containers.CloneVector(
-				obj.(*vector.Vector),
-				vPool.GetMPool(),
-				vPool,
-			); err != nil {
+			if vec, err = vPool.Clone(obj.(*vector.Vector)); err != nil {
 				for _, col := range vectors {
 					if col != nil {
 						vector.ReleaseVector(col)

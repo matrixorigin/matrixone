@@ -42,7 +42,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/compute"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
@@ -528,7 +527,7 @@ func (tbl *txnTable) TransferDeletes(
 						),
 					}
 				}
-				if err := transferSink.write(ctx, containers.ToCNBatch(currentTransferBatch)); err != nil {
+				if err := transferSink.write(ctx, currentTransferBatch.AsBatch()); err != nil {
 					return err
 				}
 			}
@@ -1265,10 +1264,9 @@ func (tbl *txnTable) Append(ctx context.Context, data *batch.BatchWithDeletes) (
 	return
 }
 func (tbl *txnTable) AddDataFiles(ctx context.Context, stats *vector.Vector) (err error) {
-	return containers.ForeachVectorWindow(stats, 0, stats.Length(), nil, func(v any, isNull bool, row int) error {
-		s := objectio.ObjectStats(v.([]byte))
-		return tbl.addObjsWithMetaLoc(ctx, s, false)
-	}, nil)
+	return vector.ForeachBytes(stats, nil, func(v []byte, _ bool, _ int) error {
+		return tbl.addObjsWithMetaLoc(ctx, objectio.ObjectStats(v), false)
+	})
 }
 func (tbl *txnTable) addObjsWithMetaLoc(
 	ctx context.Context,
@@ -1573,15 +1571,6 @@ func (tbl *txnTable) DedupSnapByPK(
 	return
 }
 
-func markDeletedRow(rows *vector.Vector, row int) error {
-	mask := rows.GetNulls()
-	if err := nulls.TryExpand(mask, row+1); err != nil {
-		return err
-	}
-	mask.Add(uint64(row))
-	return nil
-}
-
 func (tbl *txnTable) findDeletesForCandidates(
 	ctx context.Context,
 	candidates *duplicatedRowIDs,
@@ -1620,7 +1609,7 @@ func (tbl *txnTable) findDeletesForCandidates(
 	copyBack := func() error {
 		for i, ref := range refs {
 			if combined.IsNull(uint64(i)) {
-				if err := containers.MarkNull(ref.rows, uint32(ref.index)); err != nil {
+				if err := ref.rows.TrySetNull(uint64(ref.index)); err != nil {
 					return err
 				}
 			} else {
@@ -2340,7 +2329,7 @@ func (tbl *txnTable) contains(
 			} else if !slices.Contains(workspaceRowids, keyRowids[j]) {
 				continue
 			}
-			if err := markDeletedRow(keys, j); err != nil {
+			if err := keys.TrySetNull(uint64(j)); err != nil {
 				return err
 			}
 		}
@@ -2396,7 +2385,7 @@ func (tbl *txnTable) contains(
 				return err
 			}
 			data := vector.MustFixedColWithTypeCheck[types.Rowid](vectors[0])
-			err = containers.ForeachVector(keys,
+			err = vector.ForeachFixed(keys, sel,
 				func(id types.Rowid, isNull bool, row int) error {
 					if keys.IsNull(uint64(row)) {
 						return nil
@@ -2407,10 +2396,10 @@ func (tbl *txnTable) contains(
 						types.CompareRowidRowidAligned,
 						nil,
 					); existed {
-						return markDeletedRow(keys, row)
+						return keys.TrySetNull(uint64(row))
 					}
 					return nil
-				}, sel)
+				})
 			closeFunc()
 			sel.Free()
 			if err != nil {

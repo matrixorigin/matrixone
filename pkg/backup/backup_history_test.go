@@ -28,7 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/stretchr/testify/require"
@@ -105,7 +104,7 @@ func TestCopyBackupTableIDHistory(t *testing.T) {
 				metaName := path.Clean(ioutil.EncodeCKPMetadataFullName(types.TS{}, predecessorEnd))
 				writer, err := objectio.NewObjectWriterSpecial(objectio.WriterCheckpoint, metaName, dst)
 				require.NoError(t, err)
-				_, err = writer.Write(containers.ToCNBatch(meta))
+				_, err = writer.Write(meta.AsBatch())
 				require.NoError(t, err)
 				_, err = writer.WriteEnd(ctx)
 				require.NoError(t, err)

@@ -20,7 +20,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sort"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 /// merge things
@@ -91,7 +90,7 @@ collect:
 	// left for it, and the first block always.
 	for b := range ret {
 		if ret[b] == nil && (b == 0 || ret[b-1] != nil && uint32(ret[b-1].RowCount()) == toLayout[b-1]) {
-			ret[b], rfs[b] = getSimilarBatch(containers.ToCNBatch(batches[0]), int(toLayout[b]), vpool)
+			ret[b], rfs[b] = getSimilarBatch(batches[0].AsBatch(), int(toLayout[b]), vpool)
 		}
 	}
 	releaseF := func() {

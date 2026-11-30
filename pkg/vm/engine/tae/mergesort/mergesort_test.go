@@ -27,7 +27,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/mocks"
 	"github.com/stretchr/testify/require"
@@ -54,8 +53,8 @@ func TestSort1(t *testing.T) {
 	// sort null
 	for _, vecType := range vecTypes {
 		vec := testutils.MockVector(vecType, 10, false, nil)
-		containers.UpdateValue(vec, uint32(rand.Intn(10)), nil, true, vec.MPool())
-		containers.UpdateValue(vec, uint32(rand.Intn(10)), nil, true, vec.MPool())
+		require.NoError(t, vector.UpdateAny(vec, rand.Intn(10), nil, true, vec.MPool()))
+		require.NoError(t, vector.UpdateAny(vec, rand.Intn(10), nil, true, vec.MPool()))
 		vec2 := vector.NewVec(vecType, common.DefaultAllocator)
 		for i := 0; i < 10; i++ {
 			vec2.MustAppendValue(vec.GetValue(i), vec.IsNull(uint64(i)))
@@ -409,9 +408,9 @@ func TestReshapeBatches1(t *testing.T) {
 	vecTypes := types.MockColTypes()
 	for _, vecType := range vecTypes {
 		vec := testutils.MockVector(vecType, 4, false, nil)
-		containers.UpdateValue(vec, uint32(rand.Intn(4)), nil, true, vec.MPool())
+		require.NoError(t, vector.UpdateAny(vec, rand.Intn(4), nil, true, vec.MPool()))
 		vec2 := testutils.MockVector(vecType, 6, false, nil)
-		containers.UpdateValue(vec2, uint32(rand.Intn(6)), nil, true, vec2.MPool())
+		require.NoError(t, vector.UpdateAny(vec2, rand.Intn(6), nil, true, vec2.MPool()))
 		t.Log(vec)
 		t.Log(vec2)
 		vecs := []*vector.Vector{vec, vec2}

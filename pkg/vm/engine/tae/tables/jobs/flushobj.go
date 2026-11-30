@@ -28,7 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
 	"go.uber.org/zap"
@@ -110,7 +109,7 @@ func (task *flushObjTask) Execute(ctx context.Context) (err error) {
 	waitT := time.Since(task.createAt)
 	seg := task.meta.ID().Segment()
 	name := objectio.BuildObjectName(seg, 0)
-	cnBatch := containers.ToCNBatch(data)
+	cnBatch := data.AsBatch()
 	arena := objectio.GetArena(objectio.ArenaSmall)
 	defer func() {
 		arena.Reset()
