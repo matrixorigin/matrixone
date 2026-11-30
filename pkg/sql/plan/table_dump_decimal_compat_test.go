@@ -38,6 +38,9 @@ func TestTableDumpBindingModeFlagsAreIndependent(t *testing.T) {
 		tableDumpBindingLegacyFloatFormatting,
 		tableDumpBindingFrozenFloatDefaults,
 		tableDumpBindingPreJSONFolding,
+		tableDumpBindingPreTimeNullability,
+		tableDumpBindingPrePowerNullResults,
+		tableDumpBindingPreUnixTimestampBounds,
 	}
 	var seen tableDumpBindingMode
 	for _, flag := range flags {

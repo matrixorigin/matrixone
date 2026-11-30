@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"github.com/matrixorigin/matrixone/pkg/util/resource"
 	"math"
 	"slices"
 	"strings"
@@ -26,8 +25,11 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/util/resource"
+
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -2401,8 +2403,60 @@ func (tbl *txnTable) ensureSeqnumsAndTypesExpectRowid() {
 	tbl.typs = typs
 }
 
-// rewriteObjectByDeletion rewrites obj's surviving rows — every block
-// minus its pending deleted offsets — into a fresh storage object and
+// objectTombstones snapshots the logical table's files that may delete rows of
+// this object. The workspace index lock is released before reading any files.
+func (t *workspaceFlushedTombstones) objectTombstones(tableID uint64, objectID *objectio.ObjectId) []objectio.ObjectStats {
+	var tombstones []objectio.ObjectStats
+	t.forEach(tableID, func(stats objectio.ObjectStats) {
+		if stats.SortKeyZoneMap().RowidPrefixEq(objectID[:]) {
+			tombstones = append(tombstones, stats)
+		}
+	})
+	return tombstones
+}
+
+// mergeTombstoneOffsets applies persisted visibility to the old block ID before
+// its surviving rows receive new RowIDs. It leaves the input offsets untouched.
+func mergeTombstoneOffsets(
+	ctx context.Context,
+	fs fileservice.FileService,
+	snapshot *types.TS,
+	blockID *objectio.Blockid,
+	tombstones []objectio.ObjectStats,
+	deletes []int64,
+	scratch *[]int64,
+) ([]int64, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	mask := objectio.GetReusableBitmap()
+	defer mask.Release()
+
+	next := func() (*objectio.ObjectStats, error) {
+		if len(tombstones) == 0 {
+			return nil, nil
+		}
+		stats := &tombstones[0]
+		tombstones = tombstones[1:]
+		return stats, nil
+	}
+	if err := ioutil.GetTombstonesByBlockId(ctx, snapshot, blockID, next, &mask, fs); err != nil {
+		return nil, err
+	}
+	if mask.IsEmpty() {
+		return deletes, nil
+	}
+	for _, offset := range deletes {
+		mask.Add(uint64(offset))
+	}
+	offsets := mask.ToI64Array(scratch)
+	if scratch != nil {
+		*scratch = offsets
+	}
+	return offsets, nil
+}
+
+// rewriteObjectByDeletion rewrites obj's surviving rows into a fresh object and
 // returns the replacement's metadata batch, its file name, the names of
 // the objects the rewrite persisted (or may have persisted through a
 // commit-ambiguous Sync error; the snapshot is taken BEFORE the writer's
@@ -2428,6 +2482,17 @@ func (tbl *txnTable) rewriteObjectByDeletion(
 		return nil, "", nil, err
 	}
 
+	txn := tbl.getTxn()
+	var tombstones []objectio.ObjectStats
+	var snapshot types.TS
+	var offsetsScratch []int64
+	if txn.isCloneTxn {
+		tombstones = txn.flushedTombstones.objectTombstones(tbl.tableId, obj.ObjectName().ObjectId())
+		if len(tombstones) != 0 {
+			snapshot = types.TimestampToTS(txn.op.SnapshotTS())
+		}
+	}
+
 	s3Writer := colexec.NewCNS3DataWriterForService(
 		proc.GetService(), proc.Mp(), fs, tbl.tableDef, -1, false,
 		tbl.getTxn().SinkerCapacityOption(),
@@ -2450,6 +2515,10 @@ func (tbl *txnTable) rewriteObjectByDeletion(
 	var stats []objectio.ObjectStats
 	var infoBat *batch.Batch
 	var rowsBat *batch.Batch
+	// One delete mask for every block of the object, reinitialized per block.
+	var deleteMask bitmap.Bitmap
+	deleteMask.Init(tbl.getTxn().proc.GetMPool())
+	defer deleteMask.Free()
 
 	defer func() {
 		// The rows batch is the rewrite's scratch — its surviving rows
@@ -2469,8 +2538,22 @@ func (tbl *txnTable) rewriteObjectByDeletion(
 		true,
 		nil,
 		func(blk objectio.BlockInfo, blkMeta objectio.BlockObject) bool {
+			// The mask only needs to reach the last deleted row: rows past
+			// it are kept. (blkMeta is not loaded here.)
 			deletes := blockDeletes[blk.BlockID]
-			slices.Sort(deletes)
+			if len(tombstones) != 0 {
+				deletes, err = mergeTombstoneOffsets(ctx, fs, &snapshot, &blk.BlockID, tombstones, deletes, &offsetsScratch)
+				if err != nil {
+					return false
+				}
+			}
+			var maskLen int64
+			for _, row := range deletes {
+				maskLen = max(maskLen, row+1)
+			}
+			if err = deleteMask.InitWithRows(maskLen, deletes, tbl.getTxn().proc.GetMPool()); err != nil {
+				return false
+			}
 			if rowsBat == nil {
 				rowsBat = batch.NewWithSize(len(tbl.seqnums))
 			}
@@ -2479,7 +2562,7 @@ func (tbl *txnTable) rewriteObjectByDeletion(
 			if err = blockio.CopyBlockData(
 				tbl.getTxn().proc.Ctx,
 				blk.MetaLoc[:],
-				deletes,
+				&deleteMask,
 				tbl.seqnums,
 				tbl.typs,
 				rowsBat,
@@ -3064,10 +3147,33 @@ func (tbl *txnTable) getPartitionState(ctx context.Context) (ps *logtailreplay.P
 // pkCommitTSMatchedInRange narrows PK hits with row-level commit-ts. The second
 // return value is false when the commit-ts vector is unavailable or unusable;
 // callers should keep the original conservative behavior in that case.
+// searchAndCheckCommitTS runs search over the PK column cacheVectors[0] and
+// reports whether a matching row's commit timestamp (cacheVectors[1], aborts
+// in cacheVectors[2]) lies in (from, to]. usable is false when the commit
+// timestamps cannot answer.
+func searchAndCheckCommitTS(
+	cacheVectors containers.Vectors,
+	search objectio.ReadFilterSearchFuncType,
+	from, to types.TS,
+	mp *mpool.MPool,
+) (matched, usable bool, err error) {
+	var sels bitmap.Bitmap
+	defer sels.Free()
+	if err = sels.InitWithSize(int64(cacheVectors[0].Length()), mp.Base()); err != nil {
+		return
+	}
+	search(cacheVectors, &sels)
+	if sels.IsEmpty() {
+		return false, true, nil
+	}
+	matched, usable = pkCommitTSMatchedInRange(&cacheVectors[1], &cacheVectors[2], &sels, from, to)
+	return
+}
+
 func pkCommitTSMatchedInRange(
 	commitTSVec *vector.Vector,
 	abortVec *vector.Vector,
-	sels []int64,
+	sels *bitmap.Bitmap,
 	from, to types.TS,
 ) (bool, bool) {
 	if commitTSVec == nil {
@@ -3082,16 +3188,18 @@ func pkCommitTSMatchedInRange(
 	if err != nil {
 		return false, false
 	}
-	for _, sel := range sels {
-		if sel < 0 || int(sel) >= rowCount {
-			return false, false
-		}
+	if last := sels.Len(); last > int64(rowCount) && sels.CountRange(uint64(rowCount), uint64(last)) > 0 {
+		return false, false
+	}
+	itr := sels.IteratorValue()
+	for itr.HasNext() {
+		sel := int(itr.Next())
 		if abortColumn.IsPresent() {
-			if abortColumn.IsAborted(int(sel)) {
+			if abortColumn.IsAborted(sel) {
 				continue
 			}
 		}
-		ts := timestamps.At(int(sel))
+		ts := timestamps.At(sel)
 		if ts.GT(&from) && ts.LE(&to) {
 			return true, true
 		}
@@ -3384,11 +3492,11 @@ func (tbl *txnTable) PKPersistedBetween(
 
 	buildUnsortedFilter := func() objectio.ReadFilterSearchFuncType {
 		inner := LinearSearchOffsetByValFactory(keys)
-		return func(cacheVectors containers.Vectors) []int64 {
+		return func(cacheVectors containers.Vectors, out *bitmap.Bitmap) {
 			if len(cacheVectors) == 0 || cacheVectors[0].Length() == 0 {
-				return nil
+				return
 			}
-			return inner(&cacheVectors[0])
+			inner(&cacheVectors[0], out)
 		}
 	}
 
@@ -3445,12 +3553,9 @@ func (tbl *txnTable) PKPersistedBetween(
 				fileservice.Policy(0),
 			)
 			if err == nil {
-				sels := searchFunc(cacheVectors)
-				if len(sels) == 0 {
-					matched, usable = false, true
-				} else {
-					matched, usable = pkCommitTSMatchedInRange(&cacheVectors[1], &cacheVectors[2], sels, from, to)
-				}
+				matched, usable, err = searchAndCheckCommitTS(
+					cacheVectors, searchFunc, from, to, tbl.proc.Load().GetMPool(),
+				)
 				release()
 			}
 		}
@@ -3552,7 +3657,8 @@ func tombstonePKExistsInRange(
 				// column. Always use the unsorted-source search even when object
 				// metadata carries a sorted flag.
 				if isCNCreated {
-					hits, _, err := ioutil.LoadColumnDataBySearch(
+					var hits bitmap.Bitmap
+					_, err := ioutil.LoadColumnDataBySearch(
 						ctx,
 						objectio.TombstoneAttr_PK_SeqNum,
 						pkType,
@@ -3561,13 +3667,16 @@ func tombstonePKExistsInRange(
 						cachedSearch,
 						false,
 						nil,
+						&hits,
 						mp,
 						fileservice.Policy(0),
 					)
+					hit := err == nil && !hits.IsEmpty()
+					hits.Free()
 					if err != nil {
 						return readFailure()
 					}
-					if len(hits) > 0 {
+					if hit {
 						return true, "tombstone_cn_hit", nil
 					}
 					continue
@@ -3609,13 +3718,20 @@ func tombstonePKExistsInRange(
 				return readFailure()
 			}
 			pkVec := tombVectors[1]
-			hits := searchKeys(&pkVec)
-			if len(hits) > 0 {
+			var hits bitmap.Bitmap
+			if err = hits.InitWithSize(int64(pkVec.Length()), mp.Base()); err != nil {
+				release()
+				return false, "", err
+			}
+			searchKeys(&pkVec, &hits)
+			if !hits.IsEmpty() {
 				if isCNCreated {
+					hits.Free()
 					release()
 					return true, "tombstone_cn_hit", nil
 				}
-				changed, ok := pkCommitTSMatchedInRange(&tombVectors[2], &tombVectors[3], hits, from, to)
+				changed, ok := pkCommitTSMatchedInRange(&tombVectors[2], &tombVectors[3], &hits, from, to)
+				hits.Free()
 				release()
 				if !ok || changed {
 					if ok {
@@ -3625,6 +3741,7 @@ func tombstonePKExistsInRange(
 				}
 				continue
 			}
+			hits.Free()
 			release()
 		}
 	}

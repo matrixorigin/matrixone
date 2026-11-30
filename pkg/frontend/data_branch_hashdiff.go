@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -282,7 +283,7 @@ func handleDelsOnLCA(
 	if err != nil {
 		return nil, err
 	}
-	if err := tBat.Shrink(missing, false, ses.proc.Mp()); err != nil {
+	if err := shrinkBatchByRowList(tBat, missing, false, ses.proc.Mp()); err != nil {
 		tblStuff.retPool.releaseRetBatch(rows, false)
 		return nil, err
 	}
@@ -1375,7 +1376,7 @@ func hashDiffIfHasLCA(
 			if len(keep) == 0 {
 				return nil
 			}
-			if err := wrapped.batch.Shrink(keep, false, ses.proc.Mp()); err != nil {
+			if err := shrinkBatchByRowList(wrapped.batch, keep, false, ses.proc.Mp()); err != nil {
 				return err
 			}
 		}
@@ -1410,7 +1411,7 @@ func hashDiffIfHasLCA(
 				if stop, err := emitBatch(emit, out, false, tblStuff.retPool); err != nil || stop {
 					return err
 				}
-				if err := wrapped.batch.Shrink(missing, true, mp); err != nil {
+				if err := shrinkBatchByRowList(wrapped.batch, missing, true, mp); err != nil {
 					return err
 				}
 			}
@@ -1570,13 +1571,13 @@ func hashDiffIfHasLCA(
 					return
 				} else {
 					if len(sels1) != 0 {
-						if err3 = wrapped.batch.Shrink(sels1, true, ses.proc.Mp()); err3 != nil {
+						if err3 = shrinkBatchByRowList(wrapped.batch, sels1, true, ses.proc.Mp()); err3 != nil {
 							return
 						}
 					}
 
 					if len(sels2) != 0 {
-						if err3 = baseWrapped.batch.Shrink(sels2, true, ses.proc.Mp()); err3 != nil {
+						if err3 = shrinkBatchByRowList(baseWrapped.batch, sels2, true, ses.proc.Mp()); err3 != nil {
 							return
 						}
 					}
@@ -2165,7 +2166,7 @@ func splitDataBranchBatchForNativeUpdate(
 	}
 
 	nativeBat.SetRowCount(nativeBat.Vecs[0].Length())
-	if err := bat.Shrink(nativeRowIdxes, true, ses.proc.Mp()); err != nil {
+	if err := shrinkBatchByRowList(bat, nativeRowIdxes, true, ses.proc.Mp()); err != nil {
 		tblStuff.retPool.releaseRetBatch(nativeBat, false)
 		return nil, err
 	}
@@ -3048,7 +3049,7 @@ func buildHashmapForTable(
 						return // all rows filtered out
 					}
 					if len(sels) < bat.RowCount() {
-						if taskErr = bat.Shrink(sels, false, mp); taskErr != nil {
+						if taskErr = shrinkBatchByRowList(bat, sels, false, mp); taskErr != nil {
 							atomicErr.Store(taskErr)
 							return
 						}
@@ -3836,4 +3837,26 @@ func projectDataBranchBatchToTarget(
 	out.SetRowCount(sourceBat.RowCount())
 	sourceBat.Clean(mp)
 	return out
+}
+
+// shrinkBatchByRowList keeps (or, with negate, removes) the rows listed in
+// rows, which may be in any order and may repeat. The lists here come from
+// probe queries and conflict checks, so they are turned into a mask once.
+func shrinkBatchByRowList(bat *batch.Batch, rows []int64, negate bool, mp *mpool.MPool) error {
+	length := int64(bat.RowCount())
+	for _, row := range rows {
+		if row < 0 {
+			return moerr.NewInternalErrorNoCtxf("negative row index %d", row)
+		}
+		if row >= length {
+			length = row + 1
+		}
+	}
+	var mask bitmap.Bitmap
+	mask.Init(mp)
+	defer mask.Free()
+	if err := mask.InitWithRows(length, rows, mp); err != nil {
+		return err
+	}
+	return bat.ShrinkByMask(&mask, negate, 0, mp)
 }

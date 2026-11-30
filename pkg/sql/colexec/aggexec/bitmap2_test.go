@@ -157,7 +157,7 @@ func TestAccountedDirectFillBitmapReservationIsNotAValue(t *testing.T) {
 	require.NoError(t, exec.PreflightBatchFill(0, []uint64{2}, []*vector.Vector{input}))
 	// A later aggregate can reject the unit, leaving only this reservation.
 	var spill bytes.Buffer
-	require.NoError(t, exec.SaveSpillIntermediateRows(0, []int32{0, 1}, &spill))
+	require.NoError(t, exec.SaveSpillIntermediateRows(0, []int64{0, 1}, &spill))
 	restored := makeBmpOrExec(mp, AggIdOfBitmapOr, typ)
 	defer restored.Free()
 	require.NoError(t, restored.SetAllocationAccount(allocation))
@@ -323,7 +323,7 @@ func TestAccountedBitmapPortableWireAndLifecycle(t *testing.T) {
 			var spill bytes.Buffer
 			codec := exec.(SpillStateCodec)
 			require.NoError(t, codec.SaveSpillIntermediateRows(
-				0, []int32{0}, &spill))
+				0, []int64{0}, &spill))
 			restored, err := MakeAgg(mp, aggregateID, false, param)
 			require.NoError(t, err)
 			restoredOwner := restored.(AllocationAccountOwner)

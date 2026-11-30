@@ -915,12 +915,7 @@ func isAlterAffectedColumnName(affected []string, name string) bool {
 }
 
 func alterCopyStatementOption(alterOpt *plan.AlterCopyOpt) executor.StatementOption {
-	opt := executor.StatementOption{}.WithDisableLock()
-	if alterOpt != nil &&
-		(alterOpt.SkipPkDedup || len(alterOpt.SkipUniqueIdxDedup) > 0 || len(alterOpt.NewPluginIndexes) > 0) {
-		opt = opt.WithAlterCopyOpt(alterOpt)
-	}
-	return opt
+	return executor.StatementOption{}.WithDisableLock().WithAlterCopyOpt(alterOpt)
 }
 
 func alterCopyPkPrecheckColumns(tableDef *plan.TableDef) []string {
@@ -1137,6 +1132,65 @@ func cloneAlterCopyOpt(opt *plan.AlterCopyOpt) *plan.AlterCopyOpt {
 		}
 	}
 	return &clone
+}
+
+// alterCopyIndexOptions finalizes clone eligibility against the materialized
+// layouts. CREATE assigns sequence numbers, and MASTER stores them in its keys.
+func alterCopyIndexOptions(
+	ctx context.Context,
+	opt *plan.AlterCopyOpt,
+	planned, replica *plan.TableDef,
+	getSourceDef func(context.Context) *plan.TableDef,
+	partitions []alterCopyPartition,
+	samePartitionLayout bool,
+) (*plan.AlterCopyOpt, error) {
+	for _, part := range partitions {
+		for _, index := range replica.GetIndexes() {
+			if catalog.IsMasterIndexAlgo(index.IndexAlgo) && !masterIndexSeqnumsMatch(index, replica, part.replica) {
+				return nil, moerr.NewInternalErrorf(ctx, "ALTER COPY MASTER index %q has different column sequence numbers in partition %q", index.IndexName, part.replica.GetName())
+			}
+		}
+	}
+
+	skip := opt.GetSkipIndexesCopy()
+	if len(skip) == 0 {
+		return opt, nil
+	}
+	effective := opt
+	var source *plan.TableDef
+	for _, index := range planned.GetIndexes() {
+		if !skip[index.IndexName] || !catalog.IsMasterIndexAlgo(index.IndexAlgo) {
+			continue
+		}
+		if source == nil {
+			source = getSourceDef(ctx)
+			if source.GetTblId() != planned.GetTblId() || source.GetVersion() != planned.GetVersion() {
+				return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+			}
+		}
+		if samePartitionLayout && masterIndexSeqnumsMatch(index, source, replica) &&
+			!slices.ContainsFunc(partitions, func(part alterCopyPartition) bool {
+				return !masterIndexSeqnumsMatch(index, part.source, part.replica)
+			}) {
+			continue
+		}
+		if effective == opt {
+			effective = cloneAlterCopyOpt(opt)
+		}
+		delete(effective.SkipIndexesCopy, index.IndexName)
+	}
+	return effective, nil
+}
+
+func masterIndexSeqnumsMatch(index *plan.IndexDef, source, replica *plan.TableDef) bool {
+	for _, name := range index.Parts {
+		oldPos, oldOK := source.GetName2ColIndex()[name]
+		newPos, newOK := replica.GetName2ColIndex()[name]
+		if !oldOK || !newOK || source.Cols[oldPos].Seqnum != replica.Cols[newPos].Seqnum {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *Compile) precheckAlterCopyPkDedup(dbName, tblName string, qry *plan.AlterTable) (*plan.AlterCopyOpt, error) {
@@ -1704,6 +1758,21 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 				zap.Error(err))
 			return err
 		}
+		replica := newRel.GetTableDef(c.proc.Ctx)
+		var copySnapshot *plan.Snapshot
+		if lineagePlan.enabled && lineagePlan.fixedCopyTS {
+			copySnapshot = &plan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: lineagePlan.cloneTS}}
+		}
+		partitions, sameLayout, err := c.resolveAlterCopyPartitions(dbName, dbSource, qry.TableDef, replica, copySnapshot)
+		if err != nil {
+			return err
+		}
+		alterCopyOpt, err = alterCopyIndexOptions(
+			c.proc.Ctx, alterCopyOpt, qry.TableDef, replica, originRel.GetTableDef, partitions, sameLayout,
+		)
+		if err != nil {
+			return err
+		}
 		opt := alterCopyStatementOption(alterCopyOpt)
 		insertTmpDataSQL := alterCopySQLAtLineageSnapshot(qry.InsertTmpDataSql, lineagePlan)
 		err = func() error {
@@ -1758,11 +1827,23 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 			return err
 		}
 
-		//6. copy on writing unaffected index table
-		if err = cloneUnaffectedIndexes(
-			c, dbName, qry.Options.SkipIndexesCopy, qry.AffectedCols, newRel, qry.TableDef, nil,
-		); err != nil {
+		// The parent holds index metadata and plugin seeds. Physical index
+		// rows belong to the corresponding replica partitions.
+		skip := alterCopyOpt.GetSkipIndexesCopy()
+		if err = cloneUnaffectedIndexes(c, dbName, skip, qry.AffectedCols, qry.TableDef, replica, copySnapshot); err != nil {
 			return err
+		}
+		for _, part := range partitions {
+			if err = cloneUnaffectedIndexes(c, dbName, skip, qry.AffectedCols, part.source, part.replica, copySnapshot); err != nil {
+				return err
+			}
+			for _, index := range part.replica.GetIndexes() {
+				if index.TableExist && !skip[index.IndexName] && catalog.IsMasterIndexAlgo(index.IndexAlgo) {
+					if err = c.populateMasterIndexTable(dbName, part.replica, index, executor.StatementOption{}.WithDisableLock()); err != nil {
+						return err
+					}
+				}
+			}
 		}
 		return nil
 	}
@@ -3567,10 +3648,12 @@ func cloneUnaffectedIndexes(
 	dbName string,
 	skipIndexesCopy map[string]bool,
 	affectedCols []string,
-	newRel engine.Relation,
-	oriTblDef *plan.TableDef,
+	oriTblDef, newTblDef *plan.TableDef,
 	cloneSnapshot *plan.Snapshot,
 ) (err error) {
+	if len(skipIndexesCopy) == 0 {
+		return nil
+	}
 
 	type IndexTypeInfo struct {
 		IndexTableName string
@@ -3589,8 +3672,6 @@ func cloneUnaffectedIndexes(
 
 		oriIdxTblDef *plan.TableDef
 		oriIdxObjRef *plan.ObjectRef
-
-		newTblDef = newRel.GetTableDef(c.proc.Ctx)
 
 		oriIdxColNameToTblName = make(map[string]*IndexTableInfo)
 		newIdxColNameToTblName = make(map[string]*IndexTableInfo)
@@ -3613,21 +3694,8 @@ func cloneUnaffectedIndexes(
 
 	for _, idxTbl := range oriTblDef.Indexes {
 
-		// NOTE: The index name of regular, maste, unqiue index is same as affected column name.
-		// SkipIndexesCopy means UnaffectedIndexes[string][bool].
-		// Affected indexes are processed in bind_insert when SkipIndexesCopy = false (UnaffectedIndexes = false)
-		// Unaffected indexes is cloned here.
-		//
-		// 1. If affectedPk == true, SkipIndexesCopy[indexname] always false (empty) and nothing being cloned. All indexes are affected.
-		// 2. If affectedPK == false, SkipIndexesCopy[indexname] will set to true when index is affected with affected column.
-		// The condition is (indexname NOT IN affected_columns) wil set SkipIndexesCopy to true (UnAffectedIndexes == true)
-		//
-		// NOTE for Fulltext/HNSW/Ivfflat Index:
-		// However, fulltext/hnsw/ivfflat index name is user-defined which is not related to column name so
-		// SkipIndexesCopy will always be true in these cases (UnAffectedIndex==true).
-		// Even SkipIndexesCopy is true, it does not mean it is really unaffected Index for fulltext/hnsw/ivfflat index.
-		// check the plan-carried affected index name, Parts, and included columns to determine affected or not.
-		// If unaffected index, try clone.  Otherwise, re-build the index
+		// The copy INSERT skipped these index tables. Plugin indexes also
+		// consult their own rebuild policy below.
 		if !skipIndexesCopy[idxTbl.IndexName] {
 			// This index is affected index, skip it
 			continue
@@ -3814,61 +3882,75 @@ func cloneUnaffectedIndexes(
 
 		}
 	}
-	// Partitioned index parents contain no rows. The copy INSERT skips these
-	// unaffected indexes, so clone each physical member as well as the parent
-	// seeds above. A parent-only metadata reader would publish empty indexes.
+	return nil
+}
+
+type alterCopyPartition struct {
+	source, replica *plan.TableDef
+}
+
+// resolveAlterCopyPartitions retains the same source and replica members for
+// clone eligibility and index population within this preparation attempt.
+func (c *Compile) resolveAlterCopyPartitions(
+	dbName string,
+	replicaDB engine.Database,
+	source, replica *plan.TableDef,
+	snapshot *plan.Snapshot,
+) ([]alterCopyPartition, bool, error) {
 	ps := c.proc.GetPartitionService()
-	if ps.Enabled() && features.IsPartitioned(oriTblDef.FeatureFlag) {
-		sourceOp := c.proc.GetTxnOperator()
-		if cloneSnapshot != nil && cloneSnapshot.TS != nil {
-			sourceOp = sourceOp.CloneSnapshotOp(*cloneSnapshot.TS)
-		}
-		source, err := ps.GetPartitionMetadata(c.proc.Ctx, oriTblDef.TblId, sourceOp)
+	if !ps.Enabled() || !features.IsPartitioned(source.GetFeatureFlag()) {
+		return nil, true, nil
+	}
+	ctx := c.proc.Ctx
+	txn := c.proc.GetTxnOperator()
+	sourceTxn := txn
+	sourceDB := replicaDB
+	if snapshot != nil {
+		sourceTxn = txn.CloneSnapshotOp(*snapshot.TS)
+		var err error
+		sourceDB, err = c.e.Database(ctx, dbName, sourceTxn)
 		if err != nil {
-			return err
-		}
-		target, err := ps.GetPartitionMetadata(c.proc.Ctx, newRel.GetTableID(c.proc.Ctx), c.proc.GetTxnOperator())
-		if err != nil {
-			return err
-		}
-		if len(source.Partitions) == 0 || len(source.Partitions) != len(target.Partitions) {
-			return moerr.NewInternalError(c.proc.Ctx, "ALTER COPY index partition domain changed")
-		}
-		targets := make(map[string]partition.Partition, len(target.Partitions))
-		for _, part := range target.Partitions {
-			targets[part.Name] = part
-		}
-		sourceDB, err := c.e.Database(c.proc.Ctx, dbName, sourceOp)
-		if err != nil {
-			return err
-		}
-		targetDB, err := c.e.Database(c.proc.Ctx, dbName, c.proc.GetTxnOperator())
-		if err != nil {
-			return err
-		}
-		for _, part := range source.Partitions {
-			destination, ok := targets[part.Name]
-			if !ok || part.Position != destination.Position {
-				return moerr.NewInternalError(c.proc.Ctx, "ALTER COPY index partition identity changed")
-			}
-			src, err := sourceDB.Relation(c.proc.Ctx, part.PartitionTableName, nil)
-			if err != nil {
-				return err
-			}
-			dst, err := targetDB.Relation(c.proc.Ctx, destination.PartitionTableName, nil)
-			if err != nil {
-				return err
-			}
-			if src.GetTableID(c.proc.Ctx) != part.PartitionID || dst.GetTableID(c.proc.Ctx) != destination.PartitionID {
-				return moerr.NewTxnNeedRetryWithDefChanged(c.proc.Ctx)
-			}
-			if err = cloneUnaffectedIndexes(c, dbName, skipIndexesCopy, affectedCols, dst, src.CopyTableDef(c.proc.Ctx), cloneSnapshot); err != nil {
-				return err
-			}
+			return nil, false, err
 		}
 	}
-
-	return nil
+	old, err := ps.GetPartitionMetadata(ctx, source.GetTblId(), sourceTxn)
+	if err != nil {
+		return nil, false, err
+	}
+	newLayout, err := ps.GetPartitionMetadata(ctx, replica.GetTblId(), txn)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(old.Partitions) == 0 || len(old.Partitions) != len(newLayout.Partitions) {
+		return nil, false, moerr.NewInternalError(ctx, "ALTER COPY index partition domain changed")
+	}
+	targets := make(map[string]partition.Partition, len(newLayout.Partitions))
+	for _, part := range newLayout.Partitions {
+		targets[part.Name] = part
+	}
+	sameLayout := old.Method == newLayout.Method && old.Description == newLayout.Description &&
+		slices.Equal(old.Columns, newLayout.Columns)
+	pairs := make([]alterCopyPartition, 0, len(old.Partitions))
+	for _, part := range old.Partitions {
+		destination, ok := targets[part.Name]
+		if !ok || part.Position != destination.Position {
+			return nil, false, moerr.NewInternalError(ctx, "ALTER COPY index partition identity changed")
+		}
+		sameLayout = sameLayout && part.ExprStr == destination.ExprStr
+		src, err := sourceDB.Relation(ctx, part.PartitionTableName, nil)
+		if err != nil {
+			return nil, false, err
+		}
+		dst, err := replicaDB.Relation(ctx, destination.PartitionTableName, nil)
+		if err != nil {
+			return nil, false, err
+		}
+		if src.GetTableID(ctx) != part.PartitionID || dst.GetTableID(ctx) != destination.PartitionID {
+			return nil, false, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+		}
+		pairs = append(pairs, alterCopyPartition{source: src.GetTableDef(ctx), replica: dst.GetTableDef(ctx)})
+	}
+	return pairs, sameLayout, nil
 }
 
 // resolveAlterTemporaryTable never falls through to a permanent table when a

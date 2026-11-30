@@ -94,7 +94,7 @@ func TestBlockScaledVectorOps(t *testing.T) {
 			require.NoError(t, err)
 			requireBlockScaledRows(t, dup, texts)
 
-			require.NoError(t, dup.Shrink([]int64{0, 3}, false, mp))
+			require.NoError(t, dup.ShrinkByRows([]int64{0, 3}, mp))
 			requireBlockScaledRows(t, dup, []string{texts[0], texts[3]})
 			dup.Free(mp)
 
@@ -150,7 +150,7 @@ func TestBlockScaledVectorUnmarshalRejectsMalformedCell(t *testing.T) {
 			// A malformed cell in a live vector renders its error instead of panicking.
 			bad := append([]byte(nil), cells[2]...)
 			bad[0] = 0x7f
-			require.Contains(t, blockScaledCellString(bad), "version")
+			require.Contains(t, types.ValueText(types.T_array_float8.ToType(), bad), "version")
 		})
 	}
 }
