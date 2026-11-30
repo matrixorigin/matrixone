@@ -97,7 +97,7 @@ func TestAppendableRowsReorderedVarlen(t *testing.T) {
 	for _, size := range []int{120, 4, 48, 0, 1} {
 		require.NoError(t, vector.AppendBytes(vec, make([]byte, size), size == 0, mp))
 	}
-	require.NoError(t, vec.Shuffle([]int64{2, 1, 3, 0, 0}, mp))
+	require.NoError(t, vec.Permute([]int64{2, 1, 3, 0, 0}, mp))
 	src.SetRowCount(vec.Length())
 
 	// The selected range contains an inline value, NULL, and two references
