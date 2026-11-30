@@ -4890,6 +4890,14 @@ func TestEncodedIndexCostChoosesAcrossCoveringAndBackfill(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := newEncodedExistsPlanTestContext(t, 50)
+			// Hold reader count fixed while comparing candidate costs.
+			base := *ctx.MockCompilerContext
+			ctx.ResolveVariableFunc = func(name string, system, global bool) (any, error) {
+				if name == "max_dop" {
+					return int64(1), nil
+				}
+				return base.ResolveVariable(name, system, global)
+			}
 			activity := ctx.tables["cost_activity"]
 			activity.Indexes = nil
 			parts := []string{"state", "tenant_id", "created_at", "activity_id"}
@@ -4913,6 +4921,7 @@ func TestEncodedIndexCostChoosesAcrossCoveringAndBackfill(t *testing.T) {
 			queryPlan, err := runOneStmt(&encodedIndexPlanTestOptimizer{ctx: ctx}, t,
 				"select amount from cost_activity where state = 'READY'")
 			require.NoError(t, err)
+			require.Equal(t, int64(1), queryPlan.GetQuery().MaxDop)
 			require.Equal(t, test.wantIndex, findFirstIndexScanName(queryPlan))
 			require.Equal(t, test.wantIndex == backfill, planHasIndexJoin(queryPlan))
 		})
