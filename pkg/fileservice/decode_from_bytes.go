@@ -89,14 +89,19 @@ func (s *S3FS) DecodeFromBytes(ctx context.Context, v *IOVector, data []byte) (e
 			v.ReleaseReadResultOnError()
 		}
 	}()
-	if _, err = parseFilePathAtService(v.FilePath, s.name); err != nil {
+	path, err := parseFilePathAtService(v.FilePath, s.name)
+	if err != nil {
 		return err
+	}
+	var fence rangeCacheFence
+	if s.diskCache != nil {
+		fence = s.diskCache.rangeFence(path.File)
 	}
 	v.resetCacheAdmission()
 	if err = s.ReadCache(ctx, v); err != nil || v.allDone() {
 		return err
 	}
-	finish, err := s.prepareSharedDecode(v)
+	finish, err := s.prepareSharedDecodeAtEpoch(v, fence.epoch)
 	if err != nil {
 		return err
 	}
@@ -113,7 +118,7 @@ func (s *S3FS) DecodeFromBytes(ctx context.Context, v *IOVector, data []byte) (e
 		return err
 	}
 	if s.memCache != nil {
-		err = s.memCache.Update(ctx, v, false)
+		err = s.memCache.update(ctx, v, fence)
 	}
 	return err
 }

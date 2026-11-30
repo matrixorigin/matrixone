@@ -729,13 +729,14 @@ func (m *MemCache) Read(
 	if err != nil {
 		return err
 	}
+	cachePath := canonicalFilePath(path.File)
 
 	for i, entry := range vector.Entries {
 		if entry.done {
 			continue
 		}
 		key := fscache.CacheKey{
-			Path:   path.File,
+			Path:   cachePath,
 			Offset: entry.Offset,
 			Sz:     entry.Size,
 		}
@@ -798,9 +799,14 @@ func (m *MemCache) update(ctx context.Context, vector *IOVector, fence rangeCach
 	if err != nil {
 		return err
 	}
+	cachePath := canonicalFilePath(path.File)
 
 	for i := range vector.Entries {
 		entry := &vector.Entries[i]
+		if entry.WriterForRead != nil || entry.ReadCloserForRead != nil {
+			// Streaming results do not guarantee that Data contains source bytes.
+			continue
+		}
 		if entry.CachedData == nil {
 			continue
 		}
@@ -819,7 +825,7 @@ func (m *MemCache) update(ctx context.Context, vector *IOVector, fence rangeCach
 			if !supports || !owns || !reserved || owned.CacheDataOwner() != m.allocator.owner {
 				continue
 			}
-			key := fscache.CacheKey{Path: path.File, Offset: entry.Offset, Sz: entry.Size}
+			key := fscache.CacheKey{Path: cachePath, Offset: entry.Offset, Sz: entry.Size}
 			_, err := cache.SetWithoutEviction(ctx, key, entry.CachedData, func() bool {
 				return (fence.stripe == nil || fence.current()) && m.nonEvictingPublicationAllowed()
 			})
@@ -844,7 +850,7 @@ func (m *MemCache) update(ctx context.Context, vector *IOVector, fence rangeCach
 		}
 
 		key := fscache.CacheKey{
-			Path:   path.File,
+			Path:   cachePath,
 			Offset: entry.Offset,
 			Sz:     entry.Size,
 		}

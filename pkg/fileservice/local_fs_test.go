@@ -152,6 +152,72 @@ func TestLocalFSStatFileReturnsNonNotExistError(t *testing.T) {
 	require.ErrorIs(t, err, syscall.ENOTDIR)
 }
 
+func TestLocalFSDeleteInvalidatesSuccessfullyDeletedPrefix(t *testing.T) {
+	ctx := context.Background()
+	capacity := toml.ByteSize(1 << 20)
+	local, err := NewLocalFS(ctx, "local", t.TempDir(), CacheConfig{
+		MemoryCapacity: ptrTo(capacity),
+		DiskCapacity:   ptrTo(capacity),
+		DiskPath:       ptrTo(t.TempDir()),
+	}, nil)
+	require.NoError(t, err)
+	defer local.Close(ctx)
+	local.SetAsyncUpdate(false)
+	require.NoError(t, local.Write(ctx, IOVector{
+		FilePath: "removed",
+		Entries:  []IOEntry{{Size: 3, Data: []byte("old")}},
+		Policy:   SkipAllCache,
+	}))
+	require.NoError(t, local.Write(ctx, IOVector{
+		FilePath: "blocker",
+		Entries:  []IOEntry{{Size: 1, Data: []byte("x")}},
+		Policy:   SkipAllCache,
+	}))
+	warm := IOVector{FilePath: "removed", Policy: SkipFullFilePreloads, Entries: []IOEntry{{Size: 3, ToCacheData: CacheOriginalData}}}
+	require.NoError(t, local.Read(ctx, &warm))
+	warm.Release()
+
+	require.Error(t, local.Delete(ctx, "removed", "blocker/child"))
+	after := IOVector{FilePath: "removed", Policy: SkipFullFilePreloads, Entries: []IOEntry{{Size: 3, ToCacheData: CacheOriginalData}}}
+	defer after.Release()
+	require.Error(t, local.Read(ctx, &after))
+}
+
+func TestLocalFSDeleteInvalidatesCachesAfterDirectorySyncFailure(t *testing.T) {
+	ctx := context.Background()
+	capacity := toml.ByteSize(1 << 20)
+	root := t.TempDir()
+	local, err := NewLocalFS(ctx, "local", root, CacheConfig{
+		MemoryCapacity: ptrTo(capacity),
+		DiskCapacity:   ptrTo(capacity),
+		DiskPath:       ptrTo(t.TempDir()),
+	}, nil)
+	require.NoError(t, err)
+	defer local.Close(ctx)
+	local.SetAsyncUpdate(false)
+	require.NoError(t, local.Write(ctx, IOVector{
+		FilePath: "removed",
+		Entries:  []IOEntry{{Size: 3, Data: []byte("old")}},
+		Policy:   SkipAllCache,
+	}))
+	warm := IOVector{FilePath: "removed", Policy: SkipFullFilePreloads, Entries: []IOEntry{{Size: 3, ToCacheData: CacheOriginalData}}}
+	require.NoError(t, local.Read(ctx, &warm))
+	warm.Release()
+
+	parentDir, _ := filepath.Split(local.toNativeFilePath("removed"))
+	require.NoError(t, local.syncDir(parentDir))
+	parentFile := local.dirFiles[parentDir]
+	require.NotNil(t, parentFile)
+	require.NoError(t, parentFile.Close())
+
+	require.Error(t, local.Delete(ctx, "removed"), "directory sync fails after unlink committed")
+	_, err = os.Stat(filepath.Join(root, "removed"))
+	require.ErrorIs(t, err, os.ErrNotExist)
+	after := IOVector{FilePath: "removed", Policy: SkipFullFilePreloads, Entries: []IOEntry{{Size: 3, ToCacheData: CacheOriginalData}}}
+	defer after.Release()
+	require.Error(t, local.Read(ctx, &after), "the warmed bytes must not survive a committed unlink")
+}
+
 func TestLocalFSMergeWaitHasBoundedFallback(t *testing.T) {
 	ctx := context.Background()
 	originalMaxWait := maxIOWaitDuration

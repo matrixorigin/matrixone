@@ -20,6 +20,7 @@ import (
 	"encoding/csv"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path"
@@ -45,6 +46,19 @@ type objectStorageReadRange struct {
 	key string
 	min *int64
 	max *int64
+}
+
+type cancelAfterDeleteStorage struct {
+	ObjectStorage
+	cancel context.CancelFunc
+}
+
+func (s *cancelAfterDeleteStorage) Delete(ctx context.Context, keys ...string) error {
+	err := s.ObjectStorage.Delete(ctx, keys...)
+	if err == nil {
+		s.cancel()
+	}
+	return err
 }
 
 type testObjectCopyStorage struct {
@@ -279,6 +293,15 @@ type controlledRangeObjectStorage struct {
 	readCount       atomic.Int64
 }
 
+type deleteRecreateBlockingObjectStorage struct {
+	dummyObjectStorage
+	mu             sync.Mutex
+	data           []byte
+	readStarted    chan struct{}
+	releaseOldRead chan struct{}
+	readCount      atomic.Int64
+}
+
 type heldWriter struct {
 	once    sync.Once
 	started chan struct{}
@@ -367,6 +390,53 @@ func (c *controlledRangeObjectStorage) Read(
 		return nil, errors.New("expected a valid bounded range read")
 	}
 	return io.NopCloser(bytes.NewReader(c.data[start:end])), nil
+}
+
+func (s *deleteRecreateBlockingObjectStorage) Exists(context.Context, string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.data) != 0, nil
+}
+
+func (s *deleteRecreateBlockingObjectStorage) Delete(context.Context, ...string) error {
+	s.mu.Lock()
+	s.data = nil
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *deleteRecreateBlockingObjectStorage) Write(_ context.Context, _ string, r io.Reader, _ *int64, _ *time.Time) error {
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.data = data
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *deleteRecreateBlockingObjectStorage) Read(ctx context.Context, _ string, min, max *int64) (io.ReadCloser, error) {
+	read := s.readCount.Add(1)
+	s.mu.Lock()
+	data := bytes.Clone(s.data)
+	s.mu.Unlock()
+	if read <= 2 {
+		s.readStarted <- struct{}{}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-s.releaseOldRead:
+		}
+	}
+	if min != nil && max != nil && *max >= *min {
+		size := *max - *min
+		if int64(len(data)) < size {
+			return nil, io.ErrUnexpectedEOF
+		}
+		data = data[:int(size)]
+	}
+	return io.NopCloser(bytes.NewReader(data)), nil
 }
 
 func (w *heldWriter) Write(p []byte) (int, error) {
@@ -1551,6 +1621,94 @@ func TestS3FSRangeReadSpanningDeleteCannotRefill(t *testing.T) {
 	require.True(t, moerr.IsMoErrCode(s.Read(ctx, &after), moerr.ErrFileNotFound))
 }
 
+func TestS3FSDeleteFinishesCacheInvalidationAfterStorageCommit(t *testing.T) {
+	ctx := t.Context()
+	capacity := toml.ByteSize(1 << 20)
+	s, err := NewS3FS(ctx, ObjectStorageArguments{Name: "range", Endpoint: "disk", Bucket: t.TempDir()},
+		CacheConfig{MemoryCapacity: &capacity, DiskCapacity: &capacity, DiskPath: ptrTo(t.TempDir())}, nil, false, false)
+	require.NoError(t, err)
+	defer s.Close(context.Background())
+	s.SetAsyncUpdate(false)
+	const key = "cancel-after-delete"
+	require.NoError(t, s.Write(ctx, IOVector{FilePath: key, Policy: SkipAllCache, Entries: []IOEntry{{Size: 3, Data: []byte("old")}}}))
+	readPolicy := Policy(SkipFullFilePreloads | SkipMemoryCacheReads | SkipMemoryCacheWrites)
+	warm := IOVector{FilePath: key, Policy: readPolicy, Entries: []IOEntry{{Size: 3, ToCacheData: CacheOriginalData}}}
+	require.NoError(t, s.Read(ctx, &warm))
+	warm.Release()
+
+	deleteCtx, cancel := context.WithCancel(ctx)
+	s.storage = &cancelAfterDeleteStorage{ObjectStorage: s.storage, cancel: cancel}
+	require.ErrorIs(t, s.Delete(deleteCtx, key), context.Canceled)
+	require.ErrorIs(t, deleteCtx.Err(), context.Canceled)
+
+	after := IOVector{FilePath: key, Policy: readPolicy, Entries: []IOEntry{{Size: 3, ToCacheData: CacheOriginalData}}}
+	defer after.Release()
+	require.True(t, moerr.IsMoErrCode(s.Read(ctx, &after), moerr.ErrFileNotFound))
+}
+
+func TestS3FSStreamingReadDoesNotCacheCallerScratch(t *testing.T) {
+	ctx := t.Context()
+	capacity := toml.ByteSize(1 << 20)
+	for _, cacheMode := range []struct {
+		name     string
+		producer Policy
+		consumer Policy
+	}{
+		{name: "disk", producer: SkipMemoryCacheReads | SkipMemoryCacheWrites, consumer: SkipMemoryCacheReads | SkipMemoryCacheWrites},
+		{name: "memory", producer: SkipDiskCacheWrites, consumer: SkipDiskCacheReads | SkipDiskCacheWrites},
+	} {
+		for _, kind := range []string{"writer", "read-closer"} {
+			t.Run(cacheMode.name+"/"+kind, func(t *testing.T) {
+				s, err := NewS3FS(ctx, ObjectStorageArguments{Name: "stream", Endpoint: "disk", Bucket: t.TempDir()},
+					CacheConfig{MemoryCapacity: &capacity, DiskCapacity: &capacity, DiskPath: ptrTo(t.TempDir())}, nil, false, false)
+				require.NoError(t, err)
+				defer s.Close(context.Background())
+				s.SetAsyncUpdate(false)
+
+				key := "streamed-object-" + cacheMode.name + "-" + kind
+				want := []byte("source")
+				require.NoError(t, s.Write(ctx, IOVector{FilePath: key, Policy: SkipAllCache, Entries: []IOEntry{{Size: int64(len(want)), Data: want}}}))
+
+				scratch := bytes.Repeat([]byte{0xa5}, len(want))
+				entry := IOEntry{Size: int64(len(want)), Data: scratch, ToCacheData: CacheOriginalData}
+				var written bytes.Buffer
+				var reader io.ReadCloser
+				if kind == "writer" {
+					entry.WriterForRead = &written
+				} else {
+					entry.ReadCloserForRead = &reader
+				}
+				producer := IOVector{
+					FilePath: key,
+					Policy:   Policy(SkipFullFilePreloads | cacheMode.producer),
+					Entries:  []IOEntry{entry},
+				}
+				require.NoError(t, s.Read(ctx, &producer))
+				require.Equal(t, bytes.Repeat([]byte{0xa5}, len(want)), scratch, "streaming must leave the caller's scratch buffer untouched")
+				if kind == "writer" {
+					require.Equal(t, want, written.Bytes())
+				} else {
+					data, readErr := io.ReadAll(reader)
+					require.NoError(t, readErr)
+					require.NoError(t, reader.Close())
+					require.Equal(t, want, data)
+				}
+
+				// The stream produced no raw entry.Data. A follow-up read must
+				// miss cache and return bytes from storage.
+				cached := IOVector{
+					FilePath: key,
+					Policy:   Policy(SkipFullFilePreloads | cacheMode.consumer),
+					Entries:  []IOEntry{{Size: int64(len(want)), ToCacheData: CacheOriginalData}},
+				}
+				defer cached.Release()
+				require.NoError(t, s.Read(ctx, &cached))
+				require.Equal(t, want, cached.Entries[0].CachedData.Bytes())
+			})
+		}
+	}
+}
+
 func TestRangeDecodeLeaseDoesNotCrossDelete(t *testing.T) {
 	ctx := t.Context()
 	capacity := toml.ByteSize(1 << 20)
@@ -1580,6 +1738,124 @@ func TestRangeDecodeLeaseDoesNotCrossDelete(t *testing.T) {
 	defer fresh.Release()
 	require.Equal(t, "new", string(fresh.Entries[0].CachedData.Bytes()))
 	require.Equal(t, "old", string(old.Entries[0].CachedData.Bytes()))
+}
+
+func TestDecodeFromBytesDoesNotReuseDataAcrossDelete(t *testing.T) {
+	ctx := t.Context()
+	capacity := toml.ByteSize(1 << 20)
+	s, err := NewS3FS(ctx, ObjectStorageArguments{Name: "range", Endpoint: "disk", Bucket: t.TempDir()},
+		CacheConfig{MemoryCapacity: &capacity, DiskCapacity: &capacity, DiskPath: ptrTo(t.TempDir())}, nil, false, false)
+	require.NoError(t, err)
+	defer s.Close(context.Background())
+	s.SetAsyncUpdate(false)
+	const key = "decode-reuse"
+	write := func(data string) {
+		require.NoError(t, s.Write(ctx, IOVector{FilePath: key, Policy: SkipAllCache, Entries: []IOEntry{{Size: 3, Data: []byte(data)}}}))
+	}
+	read := func() *IOVector {
+		v := &IOVector{FilePath: key, Policy: SkipFullFilePreloads, Entries: []IOEntry{{
+			Size: 3, CachedDataSize: 3, DecodeSharing: DecodeSharing{Codec: "bytes"}, ToCacheData: CacheOriginalData,
+		}}}
+		require.NoError(t, s.Read(ctx, v))
+		return v
+	}
+	write("old")
+	old := read()
+	defer old.Release()
+	require.NotNil(t, old.Entries[0].decodeLease)
+	require.NoError(t, s.Delete(ctx, key))
+	write("new")
+
+	decoded := IOVector{FilePath: key, Policy: SkipFullFilePreloads, Entries: []IOEntry{{
+		Size: 3, CachedDataSize: 3, DecodeSharing: DecodeSharing{Codec: "bytes"}, ToCacheData: CacheOriginalData,
+	}}}
+	defer decoded.Release()
+	require.NoError(t, s.DecodeFromBytes(ctx, &decoded, []byte("new")))
+	require.Equal(t, "new", string(decoded.Entries[0].CachedData.Bytes()))
+
+	fresh := read()
+	defer fresh.Release()
+	require.Equal(t, "new", string(fresh.Entries[0].CachedData.Bytes()))
+	require.Equal(t, "old", string(old.Entries[0].CachedData.Bytes()))
+}
+
+func TestDecodeFromBytesSpanningDeleteCannotRefill(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	capacity := toml.ByteSize(1 << 20)
+	s, err := NewS3FS(ctx, ObjectStorageArguments{Name: "range", Endpoint: "disk", Bucket: t.TempDir()},
+		CacheConfig{MemoryCapacity: &capacity, DiskCapacity: &capacity, DiskPath: ptrTo(t.TempDir())}, nil, false, false)
+	require.NoError(t, err)
+	defer s.Close(context.Background())
+	s.SetAsyncUpdate(false)
+	const key = "decode-spanning-delete"
+	require.NoError(t, s.Write(ctx, IOVector{FilePath: key, Policy: SkipAllCache, Entries: []IOEntry{{Size: 3, Data: []byte("old")}}}))
+
+	entered, resume := make(chan struct{}), make(chan struct{})
+	var release sync.Once
+	finish := func() { release.Do(func() { close(resume) }) }
+	v := IOVector{FilePath: key, Policy: SkipFullFilePreloads, Entries: []IOEntry{{
+		Size: 3, CachedDataSize: 3, DecodeSharing: DecodeSharing{Codec: "bytes"},
+		ToCacheData: func(ctx context.Context, r io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
+			close(entered)
+			select {
+			case <-resume:
+				return CacheOriginalData(ctx, r, data, allocator)
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+	}}}
+	var decodeErr error
+	done := make(chan struct{})
+	go func() { defer close(done); decodeErr = s.DecodeFromBytes(ctx, &v, []byte("old")) }()
+	t.Cleanup(func() { finish(); <-done; v.Release() })
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("byte conversion did not start")
+	}
+	require.NoError(t, s.Delete(ctx, key))
+	require.NoError(t, s.Write(ctx, IOVector{FilePath: key, Policy: SkipAllCache, Entries: []IOEntry{{Size: 3, Data: []byte("new")}}}))
+	finish()
+	<-done
+	require.NoError(t, decodeErr)
+
+	fresh := &IOVector{FilePath: key, Policy: SkipFullFilePreloads, Entries: []IOEntry{{
+		Size: 3, CachedDataSize: 3, DecodeSharing: DecodeSharing{Codec: "bytes"}, ToCacheData: CacheOriginalData,
+	}}}
+	defer fresh.Release()
+	require.NoError(t, s.Read(ctx, fresh))
+	require.Equal(t, "new", string(fresh.Entries[0].CachedData.Bytes()))
+}
+
+func TestS3FSMemoryCacheDeleteUsesStoragePathIdentity(t *testing.T) {
+	ctx := t.Context()
+	capacity := toml.ByteSize(1 << 20)
+	s, err := NewS3FS(ctx, ObjectStorageArguments{Name: "range", Endpoint: "disk", Bucket: t.TempDir()},
+		CacheConfig{MemoryCapacity: &capacity, DiskCapacity: &capacity, DiskPath: ptrTo(t.TempDir())}, nil, false, false)
+	require.NoError(t, err)
+	defer s.Close(context.Background())
+	s.SetAsyncUpdate(false)
+	const canonicalPath = "a/b"
+	const aliasedPath = "a/./b"
+	write := func(data string) {
+		require.NoError(t, s.Write(ctx, IOVector{FilePath: canonicalPath, Policy: SkipAllCache, Entries: []IOEntry{{Size: 3, Data: []byte(data)}}}))
+	}
+	read := func(path string) *IOVector {
+		v := &IOVector{FilePath: path, Policy: SkipFullFilePreloads, Entries: []IOEntry{{Size: 3, ToCacheData: CacheOriginalData}}}
+		require.NoError(t, s.Read(ctx, v))
+		return v
+	}
+	write("old")
+	old := read(aliasedPath)
+	defer old.Release()
+	require.Equal(t, "old", string(old.Entries[0].CachedData.Bytes()))
+	require.NoError(t, s.Delete(ctx, canonicalPath))
+	write("new")
+	fresh := read(aliasedPath)
+	defer fresh.Release()
+	require.Equal(t, "new", string(fresh.Entries[0].CachedData.Bytes()))
 }
 
 func TestSmallExtentFollowersCompleteBeforeSlowLeader(t *testing.T) {
@@ -1625,6 +1901,80 @@ func TestSmallExtentFollowersCompleteBeforeSlowLeader(t *testing.T) {
 	require.EqualValues(t, 2, storage.readCount.Load(), "only one backup GET while the original is still held")
 	release()
 	require.NoError(t, <-leader)
+}
+
+func TestSmallExtentReadAfterDeleteDoesNotJoinOldGeneration(t *testing.T) {
+	ctx, cancel := context.WithTimeout(WithSmallExtentReads(t.Context()), 8*time.Second)
+	defer cancel()
+	capacity := toml.ByteSize(1 << 20)
+	fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "extents", Endpoint: "disk", Bucket: t.TempDir()},
+		CacheConfig{MemoryCapacity: &capacity, DiskCapacity: &capacity, DiskPath: ptrTo(t.TempDir())}, nil, false, false)
+	require.NoError(t, err)
+	t.Cleanup(func() { fs.Close(context.Background()) })
+	storage := &deleteRecreateBlockingObjectStorage{
+		data:           []byte("old!"),
+		readStarted:    make(chan struct{}, 2),
+		releaseOldRead: make(chan struct{}),
+	}
+	fs.storage = storage
+	oldCtx, cancelOld := context.WithCancel(ctx)
+	releaseOldReads := sync.OnceFunc(func() { close(storage.releaseOldRead) })
+	var oldReads sync.WaitGroup
+	oldResults := make(chan error, 2)
+	startOldRead := func() {
+		oldReads.Go(func() {
+			v := IOVector{FilePath: "obj", Entries: []IOEntry{{
+				Offset: minExpensiveRangeReadSpan, Size: 4, ToCacheData: CacheOriginalData,
+			}}}
+			defer v.Release()
+			if err := fs.Read(oldCtx, &v); err != nil {
+				oldResults <- err
+				return
+			}
+			if got := string(v.Entries[0].CachedData.Bytes()); got != "old!" {
+				oldResults <- fmt.Errorf("old read returned %q", got)
+				return
+			}
+			oldResults <- nil
+		})
+	}
+	t.Cleanup(func() {
+		releaseOldReads()
+		cancelOld()
+		oldReads.Wait()
+	})
+
+	for range 2 {
+		startOldRead()
+		select {
+		case <-storage.readStarted:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	require.EqualValues(t, 2, storage.readCount.Load(), "primary and backup reads must both be stalled")
+
+	require.NoError(t, fs.Delete(ctx, "obj"))
+	require.NoError(t, fs.Write(ctx, IOVector{
+		FilePath: "obj",
+		Policy:   SkipAllCache,
+		Entries:  []IOEntry{{Size: 4, Data: []byte("new!")}},
+	}))
+
+	freshCtx, cancelFresh := context.WithTimeout(ctx, 3*time.Second)
+	defer cancelFresh()
+	fresh := IOVector{FilePath: "obj", Entries: []IOEntry{{
+		Offset: minExpensiveRangeReadSpan, Size: 4, ToCacheData: CacheOriginalData,
+	}}}
+	defer fresh.Release()
+	require.NoError(t, fs.Read(freshCtx, &fresh), "new version must not wait for the old merger generation")
+	require.Equal(t, "new!", string(fresh.Entries[0].CachedData.Bytes()))
+	require.EqualValues(t, 3, storage.readCount.Load(), "fresh version should issue its own range read")
+
+	releaseOldReads()
+	for range 2 {
+		require.NoError(t, <-oldResults)
+	}
 }
 
 func TestSmallExtentFollowerBypassesEmptyGeneration(t *testing.T) {

@@ -482,7 +482,11 @@ func sharedDecodeDiskFillAvailable(d *DiskCache, path string, vector *IOVector) 
 // the enclosing read's deferred cache updates and transfers the ticket to the
 // final entry (which helper reads may have replaced).
 func (s *S3FS) prepareSharedDecode(vector *IOVector) (func(), error) {
-	finish, _, _, err := s.prepareSharedDecodeInternal(vector, false, 0)
+	return s.prepareSharedDecodeAtEpoch(vector, 0)
+}
+
+func (s *S3FS) prepareSharedDecodeAtEpoch(vector *IOVector, epoch uint64) (func(), error) {
+	finish, _, _, err := s.prepareSharedDecodeInternal(vector, false, epoch)
 	return finish, err
 }
 

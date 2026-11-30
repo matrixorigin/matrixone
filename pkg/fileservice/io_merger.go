@@ -35,6 +35,9 @@ type IOMergeKey struct {
 	Offset int64
 	End    int64
 	Policy Policy
+	// RangeEpoch separates opted-in range reads across cache invalidations.
+	// A new object version must not wait for a stalled read of the prior one.
+	RangeEpoch uint64
 	// FullObject describes the physical read range. CacheFill additionally
 	// distinguishes requests whose successful leader publishes a reusable
 	// cache entry. Followers must not wait for a generation that cannot publish

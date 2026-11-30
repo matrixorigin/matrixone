@@ -178,9 +178,16 @@ func canonicalFilePaths(paths []string) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		canonical = append(canonical, path.File)
+		canonical = append(canonical, canonicalFilePath(path.File))
 	}
 	return canonical, nil
+}
+
+// canonicalFilePath matches the identity used when a file path is joined to a
+// storage key or cache path. Cache lookups and invalidation must use the same
+// identity for paths containing dot segments.
+func canonicalFilePath(file string) string {
+	return pathpkg.Clean(file)
 }
 
 func parseService(str string) (service string, arguments []string, err error) {

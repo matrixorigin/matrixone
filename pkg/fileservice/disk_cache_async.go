@@ -285,11 +285,14 @@ func (d *DiskCache) scheduleAsyncUpdate(
 	a.submitters.Done()
 }
 
-func (d *DiskCache) readPendingSmallExtent(ctx context.Context, path string, entry *IOEntry) (bool, error) {
+func (d *DiskCache) readPendingSmallExtent(ctx context.Context, path string, entry *IOEntry, fence rangeCacheFence) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	diskPath := d.pathForIOEntry(path, *entry)
+	if !fence.current() {
+		return false, nil
+	}
+	diskPath := d.pathForIOEntryAtEpoch(path, *entry, fence.epoch)
 	a := &d.async
 	a.mu.Lock()
 	var data []byte
@@ -297,7 +300,7 @@ func (d *DiskCache) readPendingSmallExtent(ctx context.Context, path string, ent
 		data = bytes.Clone(job.entry.Data)
 	}
 	a.mu.Unlock()
-	if data == nil {
+	if data == nil || !fence.current() {
 		return false, nil
 	}
 	if err := ctx.Err(); err != nil {

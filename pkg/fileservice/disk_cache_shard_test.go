@@ -150,6 +150,33 @@ func TestRangeDeleteAfterReopen(t *testing.T) {
 	check(path, "new")
 }
 
+func TestSmallDiskCacheDeleteIsColdAfterReopen(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	const capacity = 1 << 15
+	open := func() *DiskCache {
+		cache, err := NewDiskCache(ctx, dir, fscache.ConstCapacity(capacity), nil, false, nil, "")
+		require.NoError(t, err)
+		return cache
+	}
+	cache := open()
+	path := "object"
+	require.NoError(t, cache.Update(ctx, &IOVector{FilePath: path, Entries: []IOEntry{
+		{Offset: 0, Size: 3, Data: []byte("old")},
+	}}, false))
+	require.NoFileExists(t, cache.rangeStatePath, "small caches keep their configured data capacity")
+	require.EqualValues(t, capacity, cache.cache.Capacity())
+	require.NoError(t, cache.DeletePaths(ctx, []string{path}))
+	cache.Close(ctx)
+
+	cache = open()
+	defer cache.Close(ctx)
+	entry := IOVector{FilePath: path, Entries: []IOEntry{{Offset: 0, Size: 3}}}
+	defer entry.Release()
+	require.NoError(t, cache.Read(ctx, &entry))
+	require.False(t, entry.Entries[0].done, "a process-local generation must not reuse old range bytes after restart")
+}
+
 // TestDiskCacheAliasDelete and TestDiskCacheS3AliasDelete reproduce a review
 // finding against the initial version of this change: diskCacheShard hashed
 // the raw, uncleaned object path, so an alias like "foo/./bar" sharded apart

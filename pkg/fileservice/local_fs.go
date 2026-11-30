@@ -1008,18 +1008,65 @@ func (l *LocalFS) Delete(ctx context.Context, filePaths ...string) error {
 		span.End()
 	}()
 
-	for _, filePath := range filePaths {
-		if err := l.deleteSingle(ctx, filePath); err != nil {
+	deleted := make([]string, 0, len(filePaths))
+	validPrefix := filePaths
+	for i, filePath := range filePaths {
+		if _, err := parseFilePathAtService(filePath, l.name); err != nil {
+			validPrefix = filePaths[:i]
+			break
+		}
+	}
+	var retired *rangeCacheDelete
+	if l.diskCache != nil {
+		var err error
+		retired, err = l.diskCache.beginRangeDelete(ctx, validPrefix)
+		if err != nil {
 			return err
+		}
+		defer retired.finish()
+	}
+	finishRangeDelete := func() {
+		if retired != nil {
+			retired.finish()
+		}
+	}
+	for _, filePath := range filePaths {
+		if err := ctx.Err(); err != nil {
+			finishRangeDelete()
+			cacheErr := l.deleteCachesAfterRangeRetired(ctx, deleted)
+			if cacheErr == nil {
+				return err
+			}
+			return errors.Join(err, cacheErr)
+		}
+		invalidate, err := l.deleteSingle(ctx, filePath)
+		if invalidate {
+			deleted = append(deleted, filePath)
+		}
+		if err != nil {
+			finishRangeDelete()
+			cacheErr := l.deleteCachesAfterRangeRetired(ctx, deleted)
+			if cacheErr == nil {
+				return err
+			}
+			return errors.Join(err, cacheErr)
 		}
 	}
 
+	finishRangeDelete()
+	return l.deleteCachesAfterRangeRetired(ctx, deleted)
+}
+
+func (l *LocalFS) deleteCachesAfterRangeRetired(ctx context.Context, filePaths []string) error {
+	if len(filePaths) == 0 {
+		return nil
+	}
 	return errors.Join(
 		func() error {
 			if l.diskCache == nil {
 				return nil
 			}
-			return l.diskCache.DeletePaths(ctx, filePaths)
+			return l.diskCache.deletePathsAfterRangeRetired(ctx, filePaths)
 		}(),
 		func() error {
 			if l.memCache == nil {
@@ -1036,22 +1083,27 @@ func (l *LocalFS) Delete(ctx context.Context, filePaths ...string) error {
 	)
 }
 
-func (l *LocalFS) deleteSingle(_ context.Context, filePath string) error {
+func (l *LocalFS) deleteSingle(_ context.Context, filePath string) (bool, error) {
 	path, err := parseFilePathAtService(filePath, l.name)
 	if err != nil {
-		return err
+		return false, err
 	}
-	return deleteLocalFile(&l.RWMutex, l.dirFiles, l.toNativeFilePath(path.File))
+	return deleteLocalFileWithResult(&l.RWMutex, l.dirFiles, l.toNativeFilePath(path.File))
 }
 
 func deleteLocalFile(mu *sync.RWMutex, dirFiles map[string]*os.File, nativePath string) error {
+	_, err := deleteLocalFileWithResult(mu, dirFiles, nativePath)
+	return err
+}
+
+func deleteLocalFileWithResult(mu *sync.RWMutex, dirFiles map[string]*os.File, nativePath string) (bool, error) {
 	_, err := os.Stat(nativePath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			// ignore not found error
-			return nil
+			return true, nil
 		}
-		return err
+		return false, err
 	}
 
 	err = os.Remove(nativePath)
@@ -1061,18 +1113,13 @@ func deleteLocalFile(mu *sync.RWMutex, dirFiles map[string]*os.File, nativePath 
 		// documented not-found outcome, not an error (the cleanup
 		// subsystem's drains race benignly over one-ownership names).
 		if os.IsNotExist(err) {
-			return nil
+			return true, nil
 		}
-		return err
+		return false, err
 	}
 
 	parentDir, _ := filepath.Split(nativePath)
-	err = syncLocalDir(mu, dirFiles, parentDir)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return true, syncLocalDir(mu, dirFiles, parentDir)
 }
 
 var _ ReaderWriterFileService = new(LocalFS)

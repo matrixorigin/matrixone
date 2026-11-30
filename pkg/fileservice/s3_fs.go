@@ -836,11 +836,11 @@ func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
 	readDiskCache := func(recheck bool) error {
 		if smallExtent {
 			entry := &vector.Entries[0]
-			filled, err := s.diskCache.readPendingSmallExtent(ctx, path.File, entry)
+			filled, err := s.diskCache.readPendingSmallExtent(ctx, path.File, entry, rangeFence)
 			if err != nil || filled {
 				return err
 			}
-			if recheck && !s.diskCache.cache.Contains(s.diskCache.pathForIOEntry(path.File, *entry)) {
+			if recheck && !s.diskCache.cache.Contains(s.diskCache.pathForIOEntryAtEpoch(path.File, *entry, rangeFence.epoch)) {
 				return nil
 			}
 		}
@@ -980,6 +980,9 @@ read_disk_cache:
 	if mayReadMemoryCache || mayReadDiskCache {
 		// may read caches, merge
 		mergeKey := s.readMergeKey(vector)
+		if smallExtent {
+			mergeKey.RangeEpoch = rangeFence.epoch
+		}
 		if mergeKey.FullObject && !mergeKey.CacheFill {
 			// Stream-only reads cannot publish a reusable cache artifact, so
 			// serializing them behind an unrelated request only adds head-of-line
@@ -1070,6 +1073,9 @@ read_disk_cache:
 				}
 				forceMinimalRangeRead = true
 				if rangeKey, ok := s.singleEntryRangeMergeKey(vector); ok {
+					if smallExtent {
+						rangeKey.RangeEpoch = rangeFence.epoch
+					}
 					LogEvent(ctx, str_ioMerger_Merge_begin)
 					rangeMergeStart := time.Now()
 					rangeDone, rangeGeneration := s.ioMerger.merge(rangeKey)
@@ -1909,13 +1915,26 @@ func (s *S3FS) Delete(ctx context.Context, filePaths ...string) error {
 		keys = append(keys, s.pathToKey(path.File))
 	}
 
+	var retired *rangeCacheDelete
+	if s.diskCache != nil {
+		var err error
+		retired, err = s.diskCache.beginRangeDelete(ctx, filePaths)
+		if err != nil {
+			return err
+		}
+		defer retired.finish()
+	}
+	storageErr := s.storage.Delete(ctx, keys...)
+	if retired != nil {
+		retired.finish()
+	}
 	return errors.Join(
-		s.storage.Delete(ctx, keys...),
+		storageErr,
 		func() error {
 			if s.diskCache == nil {
 				return nil
 			}
-			return s.diskCache.DeletePaths(ctx, filePaths)
+			return s.diskCache.deletePathsAfterRangeRetired(ctx, filePaths)
 		}(),
 		func() error {
 			if s.memCache == nil {

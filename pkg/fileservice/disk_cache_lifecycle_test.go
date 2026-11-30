@@ -115,7 +115,7 @@ func TestDeleteFencesQueuedAndSyncingRanges(t *testing.T) {
 	// wait for either; neither may publish or satisfy a pending-byte read.
 	require.NoError(t, c.DeletePaths(ctx, []string{path}))
 	for _, e := range v.Entries {
-		ok, err := c.readPendingSmallExtent(ctx, path, &e)
+		ok, err := c.readPendingSmallExtent(ctx, path, &e, old)
 		require.NoError(t, err)
 		require.False(t, ok)
 	}
@@ -129,6 +129,42 @@ func TestDeleteFencesQueuedAndSyncingRanges(t *testing.T) {
 		require.NoFileExists(t, c.pathForIOEntry(path, e))
 	}
 	require.NoDirExists(t, c.rangeDir(path))
+	read := IOVector{FilePath: path, Entries: []IOEntry{{Size: 3}, {Offset: 3, Size: 3}}}
+	require.NoError(t, c.Read(ctx, &read))
+	for _, entry := range read.Entries {
+		require.False(t, entry.done, "a completed stale publisher must remain outside the current range namespace")
+	}
+}
+
+func TestRangeDeleteKeepsSharedStripeRetiredUntilAllDeletesFinish(t *testing.T) {
+	cache := newLifecycleTestDiskCache(t)
+	ctx := context.Background()
+	first, err := cache.beginRangeDelete(ctx, []string{"same-stripe"})
+	require.NoError(t, err)
+	second, err := cache.beginRangeDelete(ctx, []string{"same-stripe"})
+	require.NoError(t, err)
+	require.False(t, cache.rangeFence("same-stripe").current())
+
+	first.finish()
+	require.False(t, cache.rangeFence("same-stripe").current(), "one delete finishing must not re-enable reads during another delete")
+	second.finish()
+	require.True(t, cache.rangeFence("same-stripe").current())
+}
+
+func TestRangeDeletePersistenceFailureRestoresFence(t *testing.T) {
+	cache := newLifecycleTestDiskCache(t)
+	ctx := context.Background()
+	require.NoError(t, cache.Update(ctx, &IOVector{
+		FilePath: "object",
+		Entries:  []IOEntry{{Offset: 0, Size: 1, Data: []byte("x")}},
+	}, false))
+	old := cache.rangeFence("object")
+	cache.rangeStatePath = filepath.Join(cache.path, "missing", rangeCacheStateFile)
+
+	_, err := cache.beginRangeDelete(ctx, []string{"object"})
+	require.Error(t, err)
+	require.True(t, cache.rangeFence("object").current(), "a failed durable retirement must not leave the stripe disabled")
+	require.True(t, old.current(), "failed persistence must leave the existing generation usable")
 }
 
 func (w *blockingDiskCacheWriter) Write(p []byte) (int, error) {
@@ -330,14 +366,19 @@ func TestDiskCacheSynchronousUpdateWaitHonorsCancellation(t *testing.T) {
 
 func TestDiskCacheDeletePathsWaitHonorsCancellation(t *testing.T) {
 	cache := newLifecycleTestDiskCache(t)
+	ctx := context.Background()
+	require.NoError(t, cache.Update(ctx, &IOVector{
+		FilePath: "foo",
+		Entries:  []IOEntry{{Offset: 0, Size: 1, Data: []byte("x")}},
+	}, false))
 	locker := installNotifyingDiskCacheLocker(cache)
 	release := cache.startUpdate(cache.pathForFile("foo"))
 	requireDiskCacheUnlock(t, locker)
 
-	ctx, cancel := context.WithCancel(context.Background())
+	deleteCtx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		done <- cache.DeletePaths(ctx, []string{"foo"})
+		done <- cache.DeletePaths(deleteCtx, []string{"foo"})
 	}()
 	requireDiskCacheUnlock(t, locker)
 	cancel()
@@ -351,6 +392,9 @@ func TestDiskCacheDeletePathsWaitHonorsCancellation(t *testing.T) {
 		t.Fatal("canceled disk-cache delete remained blocked by an update")
 	}
 	release()
+	read := IOVector{FilePath: "foo", Entries: []IOEntry{{Offset: 0, Size: 1}}}
+	require.NoError(t, cache.Read(context.Background(), &read))
+	require.False(t, read.Entries[0].done, "cancelled physical cleanup must not expose the retired range generation")
 }
 
 func TestDiskCacheCleanupDoesNotBlockIndependentPath(t *testing.T) {
