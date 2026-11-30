@@ -577,8 +577,8 @@ type readSources struct {
 	indexRead bool
 	// tier is where it caches the bytes it reads.
 	tier cacheTier
-	// flights is set when it takes its bytes from the prefetch objects under way that hold
-	// them, through readFromFlights.
+	// flights is set when it is an exact read: its streams read the fills holding them,
+	// through joinStreams, and it waits for no merged read.
 	flights bool
 	// window is set when its range read may read prefetch ranges around it, through
 	// readFills, as prefetchUnit allows.
@@ -1198,22 +1198,8 @@ read_disk_cache:
 		}
 	}
 
-	// An exact read of bytes a flight is reading waits for them instead of reading them.
-	flights := src.flights
-	if flights {
-		if path, perr := parseFilePathAtService(vector.FilePath, s.name); perr == nil {
-			if err := s.diskCache.readFromFlights(ctx, path.File, vector, src.caches); err != nil {
-				finishFill()
-				return err
-			}
-			if vector.allDone() {
-				return finishCacheUpdates()
-			}
-		}
-	}
-
-	// A read that joined a download, or read the flights, reads the caches again.
-	if joined || flights {
+	// A read that joined a download reads the caches again.
+	if joined {
 		if err := s.recheckPublished(ctx, vector); err != nil {
 			return err
 		}
@@ -1233,7 +1219,9 @@ read_disk_cache:
 	if vector.Policy.Any(ColumnPrefetch, ExactRead) && !forcePerEntryRangeRead && vector.sparse() {
 		forcePerEntryRangeRead = true
 	}
-	if forcePerEntryRangeRead || forceMinimalRangeRead {
+	// An exact read takes the bytes fills of its cache read from them, so it waits for no
+	// merged read.
+	if forcePerEntryRangeRead || forceMinimalRangeRead || src.flights {
 		goto read_s3
 	}
 	if mayReadMemoryCache || mayReadDiskCache {
@@ -1492,7 +1480,7 @@ func (s *S3FS) readStorage(ctx context.Context, vector *IOVector, minimal, apart
 			return err
 		}
 		sub := &IOVector{FilePath: vector.FilePath, ExpireAt: vector.ExpireAt, Policy: vector.Policy,
-			indexTier: vector.indexTier, Entries: make([]IOEntry, 0, len(g.entries))}
+			indexTier: vector.indexTier, joined: vector.joined, Entries: make([]IOEntry, 0, len(g.entries))}
 		for _, i := range g.entries {
 			sub.Entries = append(sub.Entries, vector.Entries[i])
 		}
@@ -1638,8 +1626,19 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead
 	var prefetchReads int
 	var fetchedUncached bool
 	sources := s.sourcesFor(ctx, vector)
+	// An exact read's entry that is only a stream reads a file-backed fill holding it
+	// where its bytes are.
+	if sources.flights && !readFullObject {
+		if err := s.diskCache.joinStreams(ctx, path.File, vector, sources.caches); err != nil {
+			return err
+		}
+		if vector.allDone() {
+			return nil
+		}
+		min, max = vector.readMinimalRange()
+	}
 	if !readFullObject && min != nil && max != nil && (sources.window || sources.fetch) {
-		fills := fillRead{filePath: path.File, policy: vector.Policy, index: vector.indexTier, src: src}
+		fills := fillRead{filePath: path.File, policy: vector.Policy, index: vector.indexTier, src: src, joined: vector.joined}
 		if sources.window {
 			if unit, ok := s.diskCache.prefetchUnit(vector); ok {
 				fills.unit, fills.caches = unit, true

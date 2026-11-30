@@ -15,7 +15,6 @@
 package fileservice
 
 import (
-	"bytes"
 	"container/heap"
 	"context"
 	"fmt"
@@ -149,6 +148,9 @@ type fillRead struct {
 	caches   bool
 	unit     int64
 	src      objectSource
+	// joined are the fills the read joined: a storage error one ended with fails the read
+	// of its bytes.
+	joined []*cacheFill
 }
 
 // readFills returns a buffer of the bytes [lo, hi) of the object that holds the bytes of
@@ -256,6 +258,14 @@ func (d *DiskCache) readFills(ctx context.Context, r fillRead, entries []IOEntry
 		}
 	}
 	f.mu.Unlock()
+	// Bytes a fill the read joined failed to read fail the read.
+	for i := range blocks {
+		if b := &blocks[i]; b.state == blockMissing && b.needed {
+			if err := joinedFillFailure(ctx, r.filePath, r.joined, b.start, b.end); err != nil {
+				return nil, 0, false, false, err
+			}
+		}
+	}
 	var pending [][2]int
 	for i := 0; i < len(blocks); {
 		if blocks[i].state != blockMissing || !blocks[i].wanted {
@@ -446,6 +456,37 @@ func (d *DiskCache) readFills(ctx context.Context, r fillRead, entries []IOEntry
 	return out, len(own), true, cached || r.unit > 0, nil
 }
 
+// joinedFillFailure returns the storage error a fill of joined failed with for bytes in
+// [lo, hi) it held, or nil. A fill that stopped is waited for until it ends.
+func joinedFillFailure(ctx context.Context, filePath string, joined []*cacheFill, lo, hi int64) error {
+	for _, p := range joined {
+		a, b := max(lo, p.start), min(hi, p.end)
+		if a >= b {
+			continue
+		}
+		select {
+		case <-p.endedCh:
+		default:
+			if p.live() {
+				continue
+			}
+			select {
+			case <-p.endedCh:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		o := p.joinableDownload()
+		if o == nil {
+			continue
+		}
+		if err := readFailure(ctx, filePath, fromSource, o.failure(a-p.start, b-p.start)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // ownFill returns the fill of the bytes [start, end) of the read r makes, unregistered,
 // or nil when the read only joins fills: a read of the one range that skips cache writes
 // of bytes that do not fit memory.
@@ -511,17 +552,16 @@ func acquireUntil(ctx context.Context, g *objectStorageServer, closing context.C
 	return g.acquire(ctx)
 }
 
-// readFromFlights fills the entries of vector not done, of the object at filePath, from the
-// fills of the read's cache holding their bytes, waiting for the bytes to arrive. Each
-// entry holds its fill only while it waits for and copies its bytes. One no fill holds, or
-// whose fill ends without its bytes, is left to the caller. A read that caches its bytes
-// joins only fills that cache theirs.
-func (d *DiskCache) readFromFlights(ctx context.Context, filePath string, vector *IOVector, caches bool) error {
+// joinStreams gives each entry of vector not done that takes its bytes only as a stream,
+// of bytes a file-backed fill of its cache holds, a stream of the fill's bytes where they
+// are, holding them until it closes. A read that caches, caches, joins only fills whose
+// bytes end cached. The other entries take their bytes from fills through readFills.
+func (d *DiskCache) joinStreams(ctx context.Context, filePath string, vector *IOVector, caches bool) error {
 	diskPath := d.objectKey(filePath)
 	f := &d.prefetchObjects
 	for i := range vector.Entries {
 		e := &vector.Entries[i]
-		if !e.ranged() || !e.materializes(d.memoryPrefetchMax) {
+		if !e.ranged() || !e.streamsOnly() || !e.materializes(d.memoryPrefetchMax) {
 			continue
 		}
 		f.mu.Lock()
@@ -530,37 +570,22 @@ func (d *DiskCache) readFromFlights(ctx context.Context, filePath string, vector
 		if fl == nil {
 			continue
 		}
-		if o := fl.joinableDownload(); o != nil && e.streamsOnly() {
-			// A stream reads the fill's bytes where they are.
-			_, filled, err := d.readDownloadEntry(ctx, fl, o, e, vector)
+		o := fl.joinableDownload()
+		if o == nil {
 			release()
-			if failing, ok := err.(*failingReadError); ok {
-				err = failing.err
-			}
-			if err != nil {
-				return err
-			}
-			if filled {
-				e.fromCache = d
-			}
 			continue
 		}
-		buf := make([]byte, e.Size)
-		err := fl.readAt(ctx, e.Offset, buf)
+		_, filled, err := d.readDownloadEntry(ctx, fl, o, e, vector)
 		release()
-		if err != nil {
-			// A fill that ended without the bytes leaves them to the caller; a failed read
-			// of object storage fails the read.
-			if err := readFailure(ctx, filePath, fromSource, err); err != nil {
-				return err
-			}
-			continue
+		if failing, ok := err.(*failingReadError); ok {
+			err = failing.err
 		}
-		if err := e.readFrom(ctx, bytes.NewReader(buf), d.cacheDataAllocator); err != nil {
+		if err != nil {
 			return err
 		}
-		e.done = true
-		e.fromCache = d
+		if filled {
+			e.fromCache = d
+		}
 	}
 	return nil
 }
