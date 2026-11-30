@@ -8,37 +8,30 @@ const test = require('node:test');
 const { releaseCompletedCoverageWorkers } = require('./cancel-superseded.cjs');
 
 const workflow = file => readFileSync(join(__dirname, '../workflows', file), 'utf8');
+const dir = resolve(process.env.COVERAGE_COMPANION_DIR);
+const pin = execFileSync('git', ['-C', dir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+const fixture = JSON.parse(execFileSync('python3',
+  ['-I', join(__dirname, 'coverage-standby-pinned-fixture.py'), dir], { encoding: 'utf8' }));
 
-test('the protected entry opts both Coverage bases into first placement with one default-off setting', () => {
+test('the protected caller and both worker routes agree with the pinned selector', () => {
   const entry = workflow('entrypoint.yaml');
+  const worker = workflow('coverage-standby-worker.yaml');
+  assert.match(entry, /^on:\n  pull_request_target:/m);
   assert.match(entry, /branches: \[ main, 4\.2-dev,/);
-  const coverage = entry.split('\n  matrixone-ut-coverage:\n')[1].split('\n  matrixone-upgrade-ci:\n')[0];
-  assert.ok(coverage.includes("enable_4_2_dev: ${{ github.base_ref == '4.2-dev' }}"));
-  const firstPool = coverage.trimEnd().split('\n').filter(line => line.trimStart().startsWith('enable_cs_first_pool:'));
-  assert.deepEqual(firstPool.map(line => line.trim()),
-    ["enable_cs_first_pool: ${{ vars.CS_COVERAGE_FIRST_POOL_ENABLED == 'true' && (github.base_ref == 'main' || github.base_ref == '4.2-dev') }}"]);
-  assert.ok(!workflow('coverage-standby-worker.yaml').includes('CS_COVERAGE_CAPACITY_READ'),
+  const allowed = Object.fromEntries([...worker.matchAll(/contains\(fromJSON\('([^']+)'\), fromJSON\(inputs.ticket\)\.(site|scale_set)\)/g)]
+    .map(([, list, field]) => [field, JSON.parse(list).sort()]));
+  assert.deepEqual(allowed, fixture.placements);
+  assert.ok(!worker.includes('CS_COVERAGE_CAPACITY'),
     'the worker must never receive the capacity read credential');
+  assert.match(pin, /^[a-f0-9]{40}$/);
+  assert.ok(entry.includes(`uses: matrixorigin/CI/.github/workflows/coverage-ut.yaml@${pin}\n`));
+  assert.ok(workflow('coverage-identity-contract.yml').includes(`repository: matrixorigin/CI\n          ref: ${pin}\n`),
+    'the contract must run against the same CI pin as the production caller and both workers');
+  assert.ok(worker.includes('uses: ./.github/workflows/coverage-standby-identity.yaml'));
 });
 
 test('pinned failed-group retry and completed-attempt cleanup isolate same-name workers', async () => {
-  const dir = resolve(process.env.COVERAGE_COMPANION_DIR);
-  const pin = execFileSync('git', ['-C', dir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
-  assert.match(pin, /^[a-f0-9]{40}$/);
-  for (const [file, reusable] of [
-    ['entrypoint.yaml', 'coverage-ut-standby.yaml'],
-    ['coverage-standby-worker.yaml', 'coverage-worker-cs.yaml'],
-    ['coverage-standby-worker.yaml', 'coverage-worker-idc.yaml'],
-  ]) {
-    assert.ok(workflow(file).includes(`uses: matrixorigin/CI/.github/workflows/${reusable}@${pin}\n`),
-      `${file} must use the checked companion pin for ${reusable}`);
-  }
-  assert.ok(workflow('coverage-identity-contract.yml').includes(`repository: matrixorigin/CI\n          ref: ${pin}\n`),
-    'the contract must run against the same CI pin as the production caller and both workers');
-  assert.ok(workflow('coverage-standby-worker.yaml').includes('uses: ./.github/workflows/coverage-standby-identity.yaml'));
-
-  const { parent, runs, jobs, artifacts, retry } = JSON.parse(execFileSync('python3',
-    ['-I', join(__dirname, 'coverage-standby-pinned-fixture.py'), dir], { encoding: 'utf8' }));
+  const { parent, runs, jobs, artifacts, retry } = fixture;
   assert.deepEqual(retry, { child: 55, group: 0, attempt: 2, dispatch_count: 1 });
   assert.deepEqual([52, 53, 55].map(id => runs[id].display_title), ['GROUP0', 'GROUP0', 'GROUP0']);
 

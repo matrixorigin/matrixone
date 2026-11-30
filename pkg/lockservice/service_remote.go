@@ -418,7 +418,6 @@ func (s *service) handleRemoteWriterFairLock(
 			resp,
 			moerr.NewNotSupportedNoCtx("writer-fair lock admission is unavailable"),
 			cs,
-			defaultRPCWriteTimeout,
 			remoteLockResponseLogFields(req),
 		)
 		return
@@ -444,7 +443,6 @@ func (s *service) handleRemoteTryLock(
 			resp,
 			moerr.NewNotSupportedNoCtx("nonblocking row lock admission is unavailable"),
 			cs,
-			defaultRPCWriteTimeout,
 			remoteLockResponseLogFields(req),
 		)
 		return
@@ -503,12 +501,12 @@ func (s *service) handleRemoteLock(
 	req.Lock.Options = s.applyLockWaitTimeoutCeiling(req.Lock.Options)
 	logFields := remoteLockResponseLogFields(req)
 	if lockWaitDeadlineExpired(req.Lock.Options, time.Now()) {
-		_ = writeResponseWithDeadline(s.logger, cancel, resp, ErrLockTimeout, cs, defaultRPCWriteTimeout, logFields)
+		_ = writeResponseWithDeadline(s.logger, cancel, resp, ErrLockTimeout, cs, logFields)
 		return
 	}
 	admission, admitted := s.beginLockAdmission(req.Lock.TxnID, req.Lock.Options, req.LockTable.Table, req.Lock.Rows)
 	if !admitted {
-		_ = writeResponseWithDeadline(s.logger, cancel, resp, moerr.NewRetryForCNRollingRestart(), cs, defaultRPCWriteTimeout, logFields)
+		_ = writeResponseWithDeadline(s.logger, cancel, resp, moerr.NewRetryForCNRollingRestart(), cs, logFields)
 		return
 	}
 	ctx, cancelServiceClose := contextWithServiceClose(ctx, admission.serviceCtx)
@@ -532,15 +530,15 @@ func (s *service) handleRemoteLock(
 		l == nil {
 		// means that the lockservice sending the lock request holds a stale
 		// lock table binding.
-		_ = writeResponseWithDeadline(s.logger, cancel, resp, err, cs, defaultRPCWriteTimeout, logFields)
+		_ = writeResponseWithDeadline(s.logger, cancel, resp, err, cs, logFields)
 		return
 	}
 	if err := bindCtx.Err(); err != nil {
-		_ = writeResponseWithDeadline(s.logger, cancel, resp, lockWaitContextError(bindCtx, err), cs, defaultRPCWriteTimeout, logFields)
+		_ = writeResponseWithDeadline(s.logger, cancel, resp, lockWaitContextError(bindCtx, err), cs, logFields)
 		return
 	}
 	if lockWaitDeadlineExpired(req.Lock.Options, time.Now()) {
-		_ = writeResponseWithDeadline(s.logger, cancel, resp, ErrLockTimeout, cs, defaultRPCWriteTimeout, logFields)
+		_ = writeResponseWithDeadline(s.logger, cancel, resp, ErrLockTimeout, cs, logFields)
 		return
 	}
 
@@ -553,14 +551,14 @@ func (s *service) handleRemoteLock(
 	current := s.tableGroups.get(bind.Group, bind.Table)
 	if current == nil {
 		s.bindChangeMu.RUnlock()
-		_ = writeResponseWithDeadline(s.logger, cancel, resp, ErrLockTableNotFound, cs, defaultRPCWriteTimeout, logFields)
+		_ = writeResponseWithDeadline(s.logger, cancel, resp, ErrLockTableNotFound, cs, logFields)
 		return
 	}
 	if current.getBind().Changed(bind) {
 		newBind := current.getBind()
 		resp.NewBind = &newBind
 		s.bindChangeMu.RUnlock()
-		_ = writeResponseWithDeadline(s.logger, cancel, resp, nil, cs, defaultRPCWriteTimeout, logFields)
+		_ = writeResponseWithDeadline(s.logger, cancel, resp, nil, cs, logFields)
 		return
 	}
 	s.activeTxnHolder.keepRemoteActiveTxn(req.Lock.ServiceID)
@@ -572,25 +570,25 @@ func (s *service) handleRemoteLock(
 	if txn.generation != txnGeneration || !bytes.Equal(txn.txnID, req.Lock.TxnID) {
 		txn.Unlock()
 		s.bindChangeMu.RUnlock()
-		_ = writeResponseWithDeadline(s.logger, cancel, resp, ErrTxnNotFound, cs, defaultRPCWriteTimeout, logFields)
+		_ = writeResponseWithDeadline(s.logger, cancel, resp, ErrTxnNotFound, cs, logFields)
 		return
 	}
 	if txn.deadlockFound {
 		txn.Unlock()
 		s.bindChangeMu.RUnlock()
-		_ = writeResponseWithDeadline(s.logger, cancel, resp, ErrDeadLockDetected, cs, defaultRPCWriteTimeout, logFields)
+		_ = writeResponseWithDeadline(s.logger, cancel, resp, ErrDeadLockDetected, cs, logFields)
 		return
 	}
 	if txn.bindChanged {
 		txn.Unlock()
 		s.bindChangeMu.RUnlock()
-		_ = writeResponseWithDeadline(s.logger, cancel, resp, ErrLockTableBindChanged, cs, defaultRPCWriteTimeout, logFields)
+		_ = writeResponseWithDeadline(s.logger, cancel, resp, ErrLockTableBindChanged, cs, logFields)
 		return
 	}
 	if txn.closing.Load() {
 		txn.Unlock()
 		s.bindChangeMu.RUnlock()
-		_ = writeResponseWithDeadline(s.logger, cancel, resp, ErrTxnNotFound, cs, defaultRPCWriteTimeout, logFields)
+		_ = writeResponseWithDeadline(s.logger, cancel, resp, ErrTxnNotFound, cs, logFields)
 		return
 	}
 
@@ -598,7 +596,7 @@ func (s *service) handleRemoteLock(
 		txn.Unlock()
 		s.bindChangeMu.RUnlock()
 		s.detachRejectedRemoteBind(bind)
-		_ = writeResponseWithDeadline(s.logger, cancel, resp, err, cs, defaultRPCWriteTimeout, logFields)
+		_ = writeResponseWithDeadline(s.logger, cancel, resp, err, cs, logFields)
 		return
 	}
 	txnID := append([]byte(nil), req.Lock.TxnID...)
@@ -658,7 +656,7 @@ func (s *service) handleRemoteLock(
 			resp.Lock.BatchUnlockSupported =
 				resp.Lock.BatchUnlockSupported ||
 					err == nil && supportsLockProtocolV31(s.cfg.ServiceID)
-			_ = writeResponseWithDeadline(s.logger, cancel, resp, err, cs, defaultRPCWriteTimeout, logFields)
+			_ = writeResponseWithDeadline(s.logger, cancel, resp, err, cs, logFields)
 		})
 	handlerOwnsAdmission = !completion.transferToCallbackIfPending()
 }
@@ -676,17 +674,17 @@ func (s *service) handleForwardLock(
 	// Reject a stale target before admitting the operation or creating any txn
 	// and bind state; the caller will roll back the now-ownerless transaction.
 	if req.Lock.Options.ForwardTo != s.serviceID {
-		_ = writeResponseWithDeadline(s.logger, cancel, resp, moerr.NewRetryForCNRollingRestart(), cs, defaultRPCWriteTimeout, logFields)
+		_ = writeResponseWithDeadline(s.logger, cancel, resp, moerr.NewRetryForCNRollingRestart(), cs, logFields)
 		return
 	}
 	req.Lock.Options = s.applyLockWaitTimeoutCeiling(req.Lock.Options)
 	if lockWaitDeadlineExpired(req.Lock.Options, time.Now()) {
-		_ = writeResponseWithDeadline(s.logger, cancel, resp, ErrLockTimeout, cs, defaultRPCWriteTimeout, logFields)
+		_ = writeResponseWithDeadline(s.logger, cancel, resp, ErrLockTimeout, cs, logFields)
 		return
 	}
 	admission, admitted := s.beginLockAdmission(req.Lock.TxnID, req.Lock.Options, req.LockTable.Table, req.Lock.Rows)
 	if !admitted {
-		_ = writeResponseWithDeadline(s.logger, cancel, resp, moerr.NewRetryForCNRollingRestart(), cs, defaultRPCWriteTimeout, logFields)
+		_ = writeResponseWithDeadline(s.logger, cancel, resp, moerr.NewRetryForCNRollingRestart(), cs, logFields)
 		return
 	}
 	ctx, cancelServiceClose := contextWithServiceClose(ctx, admission.serviceCtx)
@@ -713,15 +711,15 @@ func (s *service) handleForwardLock(
 		l == nil {
 		// means that the lockservice sending the lock request holds a stale
 		// lock table binding.
-		_ = writeResponseWithDeadline(s.logger, cancel, resp, err, cs, defaultRPCWriteTimeout, logFields)
+		_ = writeResponseWithDeadline(s.logger, cancel, resp, err, cs, logFields)
 		return
 	}
 	if err := bindCtx.Err(); err != nil {
-		_ = writeResponseWithDeadline(s.logger, cancel, resp, lockWaitContextError(bindCtx, err), cs, defaultRPCWriteTimeout, logFields)
+		_ = writeResponseWithDeadline(s.logger, cancel, resp, lockWaitContextError(bindCtx, err), cs, logFields)
 		return
 	}
 	if lockWaitDeadlineExpired(req.Lock.Options, time.Now()) {
-		_ = writeResponseWithDeadline(s.logger, cancel, resp, ErrLockTimeout, cs, defaultRPCWriteTimeout, logFields)
+		_ = writeResponseWithDeadline(s.logger, cancel, resp, ErrLockTimeout, cs, logFields)
 		return
 	}
 
@@ -730,14 +728,14 @@ func (s *service) handleForwardLock(
 	current := s.tableGroups.get(bind.Group, bind.Table)
 	if current == nil {
 		s.bindChangeMu.RUnlock()
-		_ = writeResponseWithDeadline(s.logger, cancel, resp, ErrLockTableNotFound, cs, defaultRPCWriteTimeout, logFields)
+		_ = writeResponseWithDeadline(s.logger, cancel, resp, ErrLockTableNotFound, cs, logFields)
 		return
 	}
 	if current.getBind().Changed(bind) {
 		newBind := current.getBind()
 		resp.NewBind = &newBind
 		s.bindChangeMu.RUnlock()
-		_ = writeResponseWithDeadline(s.logger, cancel, resp, nil, cs, defaultRPCWriteTimeout, logFields)
+		_ = writeResponseWithDeadline(s.logger, cancel, resp, nil, cs, logFields)
 		return
 	}
 	// ForwardTo is the transaction's lock service. The forwarding CN only
@@ -751,25 +749,25 @@ func (s *service) handleForwardLock(
 	if txn.generation != txnGeneration || !bytes.Equal(txn.txnID, req.Lock.TxnID) {
 		txn.Unlock()
 		s.bindChangeMu.RUnlock()
-		_ = writeResponseWithDeadline(s.logger, cancel, resp, ErrTxnNotFound, cs, defaultRPCWriteTimeout, logFields)
+		_ = writeResponseWithDeadline(s.logger, cancel, resp, ErrTxnNotFound, cs, logFields)
 		return
 	}
 	if txn.deadlockFound {
 		txn.Unlock()
 		s.bindChangeMu.RUnlock()
-		_ = writeResponseWithDeadline(s.logger, cancel, resp, ErrDeadLockDetected, cs, defaultRPCWriteTimeout, logFields)
+		_ = writeResponseWithDeadline(s.logger, cancel, resp, ErrDeadLockDetected, cs, logFields)
 		return
 	}
 	if txn.bindChanged {
 		txn.Unlock()
 		s.bindChangeMu.RUnlock()
-		_ = writeResponseWithDeadline(s.logger, cancel, resp, ErrLockTableBindChanged, cs, defaultRPCWriteTimeout, logFields)
+		_ = writeResponseWithDeadline(s.logger, cancel, resp, ErrLockTableBindChanged, cs, logFields)
 		return
 	}
 	if txn.closing.Load() {
 		txn.Unlock()
 		s.bindChangeMu.RUnlock()
-		_ = writeResponseWithDeadline(s.logger, cancel, resp, ErrTxnNotFound, cs, defaultRPCWriteTimeout, logFields)
+		_ = writeResponseWithDeadline(s.logger, cancel, resp, ErrTxnNotFound, cs, logFields)
 		return
 	}
 
@@ -777,7 +775,7 @@ func (s *service) handleForwardLock(
 		txn.Unlock()
 		s.bindChangeMu.RUnlock()
 		s.detachRejectedRemoteBind(bind)
-		_ = writeResponseWithDeadline(s.logger, cancel, resp, err, cs, defaultRPCWriteTimeout, logFields)
+		_ = writeResponseWithDeadline(s.logger, cancel, resp, err, cs, logFields)
 		return
 	}
 	txnID := append([]byte(nil), req.Lock.TxnID...)
@@ -830,7 +828,7 @@ func (s *service) handleForwardLock(
 				}
 			}
 			resp.Lock.Result = result
-			_ = writeResponseWithDeadline(s.logger, cancel, resp, err, cs, defaultRPCWriteTimeout, logFields)
+			_ = writeResponseWithDeadline(s.logger, cancel, resp, err, cs, logFields)
 		})
 	handlerOwnsAdmission = !completion.transferToCallbackIfPending()
 }
@@ -852,7 +850,6 @@ func (s *service) handleForwardTryLock(
 			resp,
 			moerr.NewNotSupportedNoCtx("nonblocking forwarded row lock admission is unavailable"),
 			cs,
-			defaultRPCWriteTimeout,
 			remoteLockResponseLogFields(req),
 		)
 		return

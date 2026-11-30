@@ -61,6 +61,16 @@ func (s *cancelAfterDeleteStorage) Delete(ctx context.Context, keys ...string) e
 	return err
 }
 
+func TestFileServiceReadCancellationCapability(t *testing.T) {
+	require.True(t, SupportsReadCancellation(&S3FS{rawStorage: &AwsSDKv2{}}))
+	require.True(t, SupportsReadCancellation(&S3FS{rawStorage: &MinioSDK{}}))
+	require.True(t, SupportsReadCancellation(&S3FS{rawStorage: &AliyunSDK{}}))
+	require.True(t, SupportsReadCancellation(&S3FS{rawStorage: &QCloudSDK{}}))
+	require.False(t, SupportsReadCancellation(&S3FS{rawStorage: &HDFS{}}))
+	require.False(t, SupportsReadCancellation(&S3FS{rawStorage: &diskObjectStorage{}}))
+	require.False(t, SupportsReadCancellation(&MemoryFS{}))
+}
+
 type testObjectCopyStorage struct {
 	dummyObjectStorage
 	src     ObjectStorage

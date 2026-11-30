@@ -2286,8 +2286,6 @@ func copyBitmapWithinLength(dst, src *nulls.Nulls, length int) {
 // "Storage search results stay lists"). A selection built row by row, or a
 // delete list, is a bitmap and goes through ShrinkByMask.
 func (v *Vector) ShrinkByRows(sels []int64, mp *mpool.MPool) error {
-	assertAscendingSels(sels)
-
 	if v.IsConst() {
 		if v.typ.Oid == types.T_any {
 			if err := v.checkMP(mp); err != nil {
@@ -2365,84 +2363,11 @@ func (v *Vector) ShrinkByMask(sels *bitmap.Bitmap, negate bool, offset uint64, m
 	return nil
 }
 
-// Shuffle use to shrink vectors, sels can be disordered
-func (v *Vector) Shuffle(sels []int64, mp *mpool.MPool) (err error) {
-	if v.IsConst() {
-		if v.typ.Oid == types.T_any {
-			if err := v.checkMP(mp); err != nil {
-				return err
-			}
-			v.length = len(sels)
-		}
-		return nil
-	}
-	// ANY has no value payload; its row metadata still follows the selection.
-	if v.typ.Oid == types.T_any && (v.length == 0 || v.AllNull()) {
-		if err := v.checkMP(mp); err != nil {
-			return err
-		}
-		if err := v.remapShuffleBitmaps(sels, mp); err != nil {
-			return err
-		}
-		v.length = len(sels)
-		return nil
-	}
-	if v.typ.Oid == types.T_any {
-		return moerr.NewNotSupportedNoCtx("non-NULL ANY selection")
-	}
-	ops, ok := opsOf(v)
-	if !ok {
-		panic(fmt.Sprintf("unexpect type %s for function vector.Shuffle", v.typ))
-	}
-	err = ops.shuffle(v, sels, mp)
-
-	if err != nil {
-		return err
-	}
-	return err
-}
-
-// ShuffleWithBuf is like Shuffle but reuses a scratch buffer to avoid
-// alloc/free churn when the permutation preserves the element count.
-// buf is grown as needed and retained across calls.
-func (v *Vector) ShuffleWithBuf(sels []int64, mp *mpool.MPool, buf *[]byte) (err error) {
-	if v.IsConst() || v.typ.Oid == types.T_any {
-		return v.Shuffle(sels, mp)
-	}
-	// The reusable buffer is Go-heap storage and therefore has no physical
-	// allocation provenance. Allocation-accounted vectors must use Shuffle,
-	// whose replacement data and bitmap scratch are admitted to their owner.
-	if mp.IsView() {
-		return v.Shuffle(sels, mp)
-	}
-	// Fall back to allocating Shuffle if the selection changes the element
-	// count.
-	if err := v.checkMP(mp); err != nil {
-		return err
-	}
-	if len(sels) != v.length {
-		return v.Shuffle(sels, mp)
-	}
-	return v.shuffleWithBufData(sels, buf)
-}
-
 // trimVectorBitmap drops stale rows left by a previous shortened view.
 func trimVectorBitmap(bitmap *nulls.Nulls, length int) {
 	if uint64(length) < uint64(bitmap.Len()) {
 		nulls.RemoveRange(bitmap, uint64(length), uint64(bitmap.Len()))
 	}
-}
-
-// shuffleWithBufData performs the common payload/bitmap permutation after all
-// fallible metadata preparation, then updates ordering and area properties.
-func (v *Vector) shuffleWithBufData(sels []int64, buf *[]byte) (err error) {
-	ops, ok := opsOf(v)
-	if !ok {
-		panic(fmt.Sprintf("unexpect type %s for function vector.ShuffleWithBuf", v.typ))
-	}
-	err = ops.shuffleWithBuf(v, sels, buf)
-
-	return err
 }
 
 // Copy simply does v[vi] = w[wi]
@@ -3092,80 +3017,6 @@ func (v *Vector) UnionNull(mp *mpool.MPool) error {
 	return appendOneFixed(v, 0, true, mp)
 }
 
-// FixedSourceRow identifies an immutable source for a single append call.
-type FixedSourceRow struct {
-	Vec *Vector
-	Row int64
-}
-
-// TryUnionFlatFixedRows copies fixed-size payloads across source vectors without
-// changing their order, including inline CHAR/VARCHAR descriptors. A
-// false result leaves v untouched, allowing the caller to use UnionOne.
-// A true result transfers no source ownership; v owns every copied payload.
-func (v *Vector) TryUnionFlatFixedRows(rows []FixedSourceRow, mp *mpool.MPool) (bool, error) {
-	inlineStrings := v.typ.Oid == types.T_char || v.typ.Oid == types.T_varchar
-	if len(rows) < 2 || mp == nil || v.class != FLAT || v.typ.IsVarlen() && !inlineStrings {
-		return false, nil
-	}
-	size := v.typ.TypeSize()
-	if size <= 0 || rows[0].Vec == nil {
-		return false, nil
-	}
-	hasNulls, hasValues := false, false
-	for _, row := range rows {
-		w := row.Vec
-		if w == nil || w == v || w.class != FLAT || w.typ != v.typ ||
-			row.Row < 0 || row.Row >= int64(w.length) {
-			return false, nil
-		}
-		isNull := !w.nsp.IsEmpty() && w.nsp.Contains(uint64(row.Row))
-		if inlineStrings && !isNull && w.data[int(row.Row)*size] > types.VarlenaInlineSize {
-			return false, nil
-		}
-		hasNulls = hasNulls || isNull
-		hasValues = hasValues || !isNull
-	}
-	oldLen := v.length
-	if err := extendWithBitmaps(v, len(rows), mp, hasNulls && mp.IsView()); err != nil {
-		return true, err
-	}
-	// Keep the nullable path separate: ordinary fixed columns need neither
-	// row-by-row NULL checks nor scalar append/admission work in the gather loop.
-	if hasNulls {
-		for i, row := range rows {
-			if !row.Vec.nsp.IsEmpty() && row.Vec.nsp.Contains(uint64(row.Row)) {
-				v.nsp.Add(uint64(oldLen + i))
-				if inlineStrings {
-					clear(v.data[(oldLen+i)*size : (oldLen+i+1)*size])
-				}
-				continue
-			}
-			dst, src := (oldLen+i)*size, int(row.Row)*size
-			copy(v.data[dst:dst+size], row.Vec.data[src:src+size])
-		}
-	} else {
-		switch size {
-		case 8:
-			for i, row := range rows {
-				*(*uint64)(unsafe.Pointer(&v.data[(oldLen+i)*8])) =
-					*(*uint64)(unsafe.Pointer(&row.Vec.data[row.Row*8]))
-			}
-		case 4:
-			for i, row := range rows {
-				*(*uint32)(unsafe.Pointer(&v.data[(oldLen+i)*4])) =
-					*(*uint32)(unsafe.Pointer(&row.Vec.data[row.Row*4]))
-			}
-		default:
-			for i, row := range rows {
-				dst, src := (oldLen+i)*size, int(row.Row)*size
-				copy(v.data[dst:dst+size], row.Vec.data[src:src+size])
-			}
-		}
-	}
-	v.length = oldLen + len(rows)
-	return true, nil
-}
-
 // It is simply append. the purpose of retention is ease of use
 func (v *Vector) UnionOne(w *Vector, sel int64, mp *mpool.MPool) error {
 	if v.dataAliases(w) {
@@ -3304,31 +3155,6 @@ func (v *Vector) unionMultiFlat(w *Vector, sel int64, cnt int, mp *mpool.MPool) 
 // applied. NULLs move with their rows.
 func (v *Vector) Union(w *Vector, sels []int64, mp *mpool.MPool) error {
 	return gatherRows(v, w, sels, mp)
-}
-
-// unionWideFixedSelected handles widths that otherwise require a dynamic copy
-// per row.
-func unionWideFixedSelected(v, w *Vector, oldLen int, sels []int64, width int) {
-	// Bound the byte ranges before constructing typed views. The backing
-	// allocation can contain padding, especially for 12/20/24-byte values.
-	source := w.data[:w.length*width]
-	target := v.data[oldLen*width : (oldLen+len(sels))*width]
-	switch width {
-	case 12:
-		unionFixedSelected[types.TS](target, source, sels)
-	case 16:
-		unionFixedSelected[types.Decimal128](target, source, sels)
-	case 20:
-		unionFixedSelected[types.Blockid](target, source, sels)
-	case 24:
-		unionFixedSelected[types.Rowid](target, source, sels)
-	case 32:
-		unionFixedSelected[types.Decimal256](target, source, sels)
-	default:
-		for i, sel := range sels {
-			copy(target[i*width:(i+1)*width], source[int(sel)*width:(int(sel)+1)*width])
-		}
-	}
 }
 
 // unionFixedSelected copies physical values only. gatherRows owns capacity,
@@ -4997,93 +4823,6 @@ func removeFixedByMask[T any](vs []T, sels *bitmap.Bitmap, offset uint64) {
 	if out != next && next < n {
 		copy(vs[out:], vs[next:n])
 	}
-}
-
-// shuffleWithSortedProof gathers into independent storage while preserving an
-// existing ordering proof only when the selection is nondecreasing.
-func shuffleWithSortedProof[T types.FixedSizeT](src, dst []T, sels []int64, sorted bool) (bool, bool) {
-	if !sorted {
-		shuffle.FixedLengthShuffle(src, dst, sels)
-		return false, false
-	}
-	if len(sels) == 0 {
-		return true, true
-	}
-	start := sels[0]
-	k := 1
-	for k < len(sels) && sels[k] == sels[k-1]+1 {
-		k++
-	}
-	copy(dst[:k], src[start:start+int64(k)])
-	for i := k; i < len(sels); i++ {
-		dst[i] = src[sels[i]]
-		if sels[i] < sels[i-1] {
-			shuffle.FixedLengthShuffle(src, dst[i+1:], sels[i+1:])
-			return false, false
-		}
-	}
-	return true, k == len(sels) && start == 0
-}
-
-// shuffleFixedNoTypeCheck is always used after type check. and we can use ToSliceNoTypeCheck here.
-func shuffleFixedNoTypeCheck[T types.FixedSizeT](v *Vector, sels []int64, mp *mpool.MPool) error {
-	sz := v.typ.TypeSize()
-	olddata := v.data[:v.length*sz]
-	ns := len(sels)
-	var vs []T
-	ToFixedColNoTypeCheck(v, &vs)
-	data, err := v.alloc(mp, ns*v.GetType().TypeSize())
-	if err != nil {
-		return err
-	}
-	ws := util.UnsafeSliceCastToLength[T](data, ns)
-
-	preserved, _ := shuffleWithSortedProof(vs, ws, sels, v.sorted)
-	if err := v.remapShuffleBitmaps(sels, mp); err != nil {
-		mp.Free(data)
-		return err
-	}
-	mp.Free(olddata)
-	v.data = data
-	v.length = ns
-	v.sorted = preserved
-	return nil
-}
-
-// remapShuffleBitmaps preserves Shuffle's arbitrary-selection semantics.
-func (v *Vector) remapShuffleBitmaps(sels []int64, _ *mpool.MPool) error {
-	return nulls.Filter(&v.nsp, sels, false)
-}
-
-// shuffleFixedNoTypeCheckWithBuf permutes elements using a reusable scratch
-// buffer instead of allocating a new data buffer. Only valid when
-// len(sels) == v.length (caller checks).
-func shuffleFixedNoTypeCheckWithBuf[T types.FixedSizeT](v *Vector, sels []int64, buf *[]byte) error {
-	sz := v.typ.TypeSize()
-	ns := len(sels)
-	needed := ns * sz
-
-	if cap(*buf) < needed {
-		*buf = make([]byte, needed)
-	} else {
-		*buf = (*buf)[:needed]
-	}
-
-	var vs []T
-	ToFixedColNoTypeCheck(v, &vs)
-	ws := util.UnsafeSliceCastToLength[T](*buf, ns)
-
-	preserved, identityProven := shuffleWithSortedProof(vs, ws, sels, v.sorted)
-	// Remap the nulls first: it can fail allocating, and v is still intact.
-	if err := nulls.Filter(&v.nsp, sels, false); err != nil {
-		return err
-	}
-	if !identityProven || byteSlicesOverlap(v.data[:needed], *buf) {
-		copy(v.data[:needed], *buf)
-	}
-	v.length = ns
-	v.sorted = preserved
-	return nil
 }
 
 func vecToString[T types.FixedSizeT](v *Vector) string {

@@ -6349,15 +6349,15 @@ func (builder *QueryBuilder) bindCte(
 	var left *tree.SelectStatement
 	var stmts []tree.SelectStatement
 	var distinct bool
-	left, distinct, err = builder.splitRecursiveMember(&s.Select, table, &stmts)
-	if err != nil {
-		return 0, err
+	if cteRef.declaredRecursive {
+		left, distinct, err = builder.splitRecursiveMember(&s.Select, table, &stmts)
+		if err != nil {
+			return 0, err
+		}
 	}
 	isR := len(stmts) > 0
 
-	if isR && !cteRef.isRecursive {
-		return 0, moerr.NewParseErrorf(builder.GetContext(), "not declare RECURSIVE: '%v'", tree.String(stmt, dialect.MYSQL))
-	} else if !isR {
+	if !isR {
 		nodeID, err = builder.bindNoRecursiveCte(ctx, s, cteRef, table)
 		if err != nil {
 			return 0, err
@@ -6407,19 +6407,19 @@ func (builder *QueryBuilder) bindCte(
 // normal binding and optional numeric probes. The parser owns case normalization.
 func cteReferences(with *tree.With) (map[string]*CTERef, string) {
 	refs := make(map[string]*CTERef, len(with.CTEs))
-	later := make([]string, 0, len(with.CTEs))
 	for i := len(with.CTEs) - 1; i >= 0; i-- {
 		cte := with.CTEs[i]
 		name := string(cte.Name.Alias)
 		if refs[name] != nil {
 			return nil, name
 		}
-		masked := make(map[string]bool, len(later))
-		for _, name := range later {
-			masked[name] = true
+		refs[name] = &CTERef{
+			declaredRecursive: with.IsRecursive,
+			isRecursive:       with.IsRecursive,
+			ast:               cte,
+			blockByName:       refs,
+			position:          i,
 		}
-		refs[name] = &CTERef{ast: cte, isRecursive: with.IsRecursive, maskedCTEs: masked}
-		later = append(later, name)
 	}
 	return refs, ""
 }
@@ -13919,9 +13919,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			break
 		}
 
-		if len(schema) == 0 && ctx.bindingNonRecurCte() && table == ctx.cteName {
-			return 0, "", moerr.NewParseErrorf(builder.GetContext(), "In recursive query block of Recursive Common Table Expression %s, the recursive table must be referenced only once, and not in any subquery", table)
-		} else if len(schema) == 0 {
+		if len(schema) == 0 {
 			cteRef := ctx.findCTE(table)
 			if cteRef != nil {
 				// The reference resolved to the very declaration that is being
@@ -13934,10 +13932,11 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 					return 0, "", moerr.NewParseErrorf(builder.GetContext(),
 						"In the initial statement of Recursive Common Table Expression %s, the recursive table must not be referenced", table)
 				}
-				if ctx.cteInBinding(table) {
-					if ctx.bindingNonRecurCte() {
-						return 0, "", moerr.NewParseErrorf(builder.GetContext(), "cte %s reference itself", table)
+				if cteRef.declaredRecursive && ctx.bindingNonRecurCte() && ctx.cteInBinding(table, cteRef) {
+					if ctx.cteState.cte == cteRef {
+						return 0, "", moerr.NewParseErrorf(builder.GetContext(), "In recursive query block of Recursive Common Table Expression %s, the recursive table must be referenced only once, and not in any subquery", table)
 					}
+					return 0, "", moerr.NewParseErrorf(builder.GetContext(), "cte %s reference itself", table)
 				}
 				// An outer recursive CTE can remain active while a nested recursive
 				// CTE replaces the current state. Find the state that owns this

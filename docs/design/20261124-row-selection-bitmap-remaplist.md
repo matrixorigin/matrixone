@@ -132,7 +132,7 @@ Other bitmaps and RemapLists follow the producer rule: the owner allocates once,
 
 Both rules fit the pool-owned bitmaps of #33144, where every bitmap has one owner that frees it. For a batch's own selection that owner is the batch.
 
-Operations that treat physical rows as the logical rows (`Shrink`, `ShrinkByMask`, `Shuffle`, `Union*`, `CloneTo`/`Clone`/`Dup`, `CloneSelectedColumnsTo`, `Append*`) return an error on a selected batch, like the codecs. A caller compacts first.
+Operations that treat physical rows as the logical rows (`Shrink`, `ShrinkByMask`, `Permute`, `Union*`, `CloneTo`/`Clone`/`Dup`, `CloneSelectedColumnsTo`, `Append*`) return an error on a selected batch, like the codecs. A caller compacts first.
 
 **Borrowed vectors and pins.** Selections and vectors follow the same lending rule, and so does the memory under a borrowed vector:
 
@@ -289,6 +289,50 @@ Measured, pinned to one core, minimum of five or more runs (old is PR 7, which s
 
 The whole-operator numbers are within 2.5%: the split is a small part of a spill scatter or a partition. The partition's counting sort alone costs the same as before (271 µs before, 277 µs after, for 65536 rows in 1024 groups).
 
+**Sorts (PR 9).** `Vector.Permute(rows, mp)` and `Batch.Permute` apply a sort's permutation in place on the gather kernel: the value loop per payload width, NULLs a word at a time. They replace `Shuffle` and `Batch.Shuffle`; every caller already had `[]int64` rows, so `pkg/sort` and the callers' row lists are unchanged. `Vector.PermuteWithScratch` replaces `ShuffleWithBuf` for the TN merge sort: it gathers into a Go-heap scratch the caller keeps and copies back, so the column is not reallocated per sort. A scratch that overlaps the vector's own data is replaced rather than kept (the old code handled that alias only for the identity permutation). The identity permutation of the full length is a no-op, the common case when a sort sees data that is already in order. An untyped (ANY) vector keeps `Shuffle`'s rules: only its NULLs and length follow the rows, a constant takes the new length, and one holding values is rejected. `Batch.Permute` rejects a selected batch, as `Batch.Shuffle` did.
+
+Measured, pinned to one core, minimum of five runs, PR 8 → PR 9:
+
+| benchmark | old | new |
+| --- | --- | --- |
+| permute 8192 rows, random order, int64 / int64 with NULLs | 3.5 / 8.6 µs | 3.5 / 8.7 µs |
+| same, decimal128 / varchar with NULLs | 22.6 / 28.9 µs | 22.7 / 29.0 µs |
+| same with a reused scratch (`PermuteWithScratch`), decimal128 / varchar | — | 10.9 / 13.4 µs |
+| scratch permute of already sorted input, int64 / varchar | 2.7 / 4.3 µs | 1.1 / 1.1 µs |
+| scratch permute in reverse order, int64 / varchar | 2.9 / 6.7 µs | 2.7 / 6.8 µs |
+| `BenchmarkTopUnaccountedResident` / `TopAccountedResident` | 1124 / 1139 µs | 1114 / 1126 µs |
+| `BenchmarkReviewSmallVarlenTop` | 5783 µs | 5694 µs |
+| mergetop, `BenchmarkMergeTopUnaccountedResident` | 15.9 ms | 16.0 ms |
+| order, `BenchmarkOrderUnaccountedResident` | 8.79 ms | 8.81 ms |
+| mergeorder, `BenchmarkOrder` / `MergeOrderUnaccountedResident` | 3029 / 724 µs | 3016 / 723 µs |
+| TN `BenchmarkSortBlockColumns` | 636 µs | 638 µs |
+
+The operators are flat: the permutation is a small part of a sort. (`order`'s `BenchmarkOrder` panics with "mismatched multi-column semantic types" before and after this change, so it is left out.)
+
+**Joins (PR 10).** The probe side already gathers with `Union` over one probe batch. The build side is the many-source case: a matched build row is an ordinal over all build batches, so one output column takes rows from several source vectors. `Vector.UnionRowsFrom(srcs, rows, mp)` gathers row `rows[i]` of `srcs[i]`. When every source is a flat vector of the destination's type, it takes one pass per column: NULLs a word at a time, the fixed-width value loop per payload width, and varlena payloads copied into an area grown once for the whole call. Any other source (a constant, a different type, the destination itself) falls back to `UnionOne` per row, with the same result. A row outside its flat source is an error and leaves the destination unchanged. The hash join decodes ordinals into (batch, row) once per output chunk and uses it for every build column, varlena included. `TryUnionFlatFixedRows`, its `FixedSourceRow` type and the run-wise varlena fallback are gone.
+
+Measured, pinned to one core, minimum of six interleaved runs, PR 9 → PR 10. `BenchmarkHashJoinDuplicateFanout` joins 64 probe rows against 4 × 8192 build rows with 128 matches per key, for 8192 output rows and 3 build columns:
+
+| benchmark | old | new |
+| --- | --- | --- |
+| fanout, int64 | 78.9 µs | 69.5 µs |
+| fanout, decimal128 | 109.1 µs | 81.2 µs |
+| fanout, varchar of 8 bytes (inline) | 134.8 µs | 115.3 µs |
+| fanout, varchar of 48 bytes | 287.2 µs | 255.3 µs |
+| `BenchmarkHashJoinUniqueProjection`, 256 rows from alternating build batches, int32 / decimal128 / varchar | 2.87 / 4.20 / 18.3 µs | 2.58 / 3.33 / 15.4 µs |
+| `BenchmarkHashJoinSmallDuplicatePayload`, `HashJoinMembershipProjection`, `RightExistentialRepeatedKeys` | | within ±1.5% |
+
+Single-batch projections still go through `Union` and are unchanged. These runs were on a shared machine with other work running, so only the interleaved minimums are compared.
+
+**Inverse maps (PR 11).** `List.InvertInto(srcRows, dst)` writes the old row → new row map of a forward list into a list the caller owns: `srcRows` entries, -1 for every source row the list leaves out. A repeated or out-of-range source row is an error. The TN merges that feed transfer are its users. `MergeAObj` (merge of appendable objects by sort key) and `ReshapeBatches` (no sort key) used to copy each kept row with `UnionOne` per column and fill a `[]int` map by hand. Now the heap, or the scan in input order, only records the kept rows as global row ids in a List. The columns are then gathered one at a time per output block with `UnionRowsFrom`, and `InvertInto` derives the map, which comes from the merge's pool and is freed by the merge's release function. The map is `[]int64`, so `UpdateMappingAfterMerge` takes `[]int64`. `AddSortPhaseMapping` stays as it is: it inverts straight into the transfer slab's `TransferDestPos` entries, and an `int64` map in between would be an extra pass.
+
+Measured, pinned to one core, minimum of five interleaved runs, PR 10 → PR 11. The input is 4 appendable batches of 8192 rows with an interleaving int64 sort key, an int64, a decimal128 and a varchar column, with every 10th row deleted:
+
+| benchmark | old | new |
+| --- | --- | --- |
+| `BenchmarkMergeAObjGather` | 1864 µs, 265 KB Go heap | 1020 µs, 134 KB |
+| `BenchmarkReshapeBatchesGather` | 1282 µs, 266 KB | 632 µs, 134 KB |
+
 ## Implementation plan
 
 Eleven PRs in two tracks, bitmap and RemapList, each removing a conversion or a duplicate and each measured with its own benchmark. The tracks are independent until the last cleanup. Moving the selection's storage into the batch and the pins out of it comes first, in the `Batch` cleanup PR (#33184, issue #33182). For the selection, it adds `OwnSelection`, makes blockio and filter fill their output batch's own selection, turns `ReaderFilterRequest.PublishSelection` into a flag, and removes the producers' own selection bitmaps; projection and evalProjection already borrow and do not change. For pins, it removes `Batch.leases`: the scan's request holds the cache pins, the Arrow reader retains its record and owns its descriptor scratch, and sirius needs none. With no lender left that needs a shared ref-counted lease, it also removes `pkg/container/bufferlease`: the runtime-filter `KeyPayload` keeps a private reference count, and cache pins are an `objectio.CachePins` list.
@@ -304,14 +348,14 @@ Eleven PRs in two tracks, bitmap and RemapList, each removing a conversion or a 
 | 6b | Bitmap | Remove function select list | delete `FunctionSelectList`, the kernels' masking paths and the kernel parameter | build and full test run |
 | 7 | RemapList | Type and gather | new package `pkg/common/remaplist` with `remaplist.List`; one gather kernel behind `Vector.Union` / `Batch.Union` with the null remap in the same pass | gather microbenchmarks against `Union` and `Shuffle` |
 | 8 | RemapList | Buckets | spill, hash-build spill, group spill, the complete-key shuffle and partition use the one counting sort (`SplitBuckets` / `BuildBuckets`); the typed shuffle kernels keep their fused append (measured); their `int32` lists become `int64` and `UnionInt32` goes away | shuffle and spill benchmarks |
-| 9 | RemapList | Sorts | order, mergeorder, top, mergetop, window, mergesort and logtail sorts use `Identity` → sort → permute with the gather kernel; remove `Shuffle` and `ShuffleWithBuf` | sort and top-k benchmarks |
-| 10 | RemapList | Joins | probe and build gathers use RemapList with global row ids; `TryUnionFlatFixedRows` goes away | hash-join benchmarks; TPC-H join queries |
-| 11 | RemapList | Inverse maps | mergesort and transfer use `InvertInto` | merge benchmarks |
+| 9 | RemapList | Sorts | order, mergeorder, top, mergetop, window, mergesort, logtail and publication sorts apply their permutation with `Permute` / `PermuteWithScratch` on the gather kernel; remove `Shuffle` and `ShuffleWithBuf` | sort and top-k benchmarks |
+| 10 | RemapList | Joins | the probe side keeps `Union`; build gathers over several batches use `UnionRowsFrom` (per-row source and row); `TryUnionFlatFixedRows` goes away | hash-join benchmarks; TPC-H join queries |
+| 11 | RemapList | Inverse maps | `InvertInto`; `MergeAObj` and `ReshapeBatches` record the kept rows in a List, gather columns with `UnionRowsFrom` and derive the transfer map with `InvertInto` | merge benchmarks |
 
 Every PR follows the same checks:
 
 - New code allocates its bitmap or RemapList once per owner and frees it once. Tests run the owner on a pool and assert `CurrNB()` returns to zero after `Free`, as the #33144 tests do.
-- Converted call sites assert ascending input under the race build until the list APIs are removed. This assertion is new: `Shrink` and `nulls.FilterInPlaceOrdered` do not check today, so PR 1 adds the check.
+- Converted call sites must pass strictly ascending input. `ShrinkByRows` and `nulls.FilterInPlaceOrdered` do not check it. PR 1 added a race-build assertion for the conversion; #33464 removed it.
 - Unit tests for each package the PR touches, the affected BVT cases, and a before/after benchmark in the PR description.
 
 ## Storage search results are bitmaps
@@ -371,7 +415,7 @@ A hybrid was tried: gather a selection of up to K rows by position, from a list 
 ## Risks and open questions
 ## Risks and open questions
 
-- **Silent wrong rows.** A selection that was not really ascending, now applied as a bitmap, keeps the wrong rows without an error. Mitigation: the race-build ascending assertion on every converted site, and the three known exceptions (join left rows, TopN with `dists`, `data_branch_hashdiff.go:573`) handled explicitly.
+- **Silent wrong rows.** A selection that was not really ascending, now applied as a bitmap, keeps the wrong rows without an error. Nothing checks this at run time: the race-build ascending assertion used during the conversion was removed in #33464. Mitigation: review of each call site, and the three known exceptions (join left rows, TopN with `dists`, `data_branch_hashdiff.go:573`) handled explicitly.
 - **Sparse selections.** A point lookup is 1 element as a list and 128 words as a bitmap. That is bounded, but hot loops must iterate words, not bits.
 - **Dependency on #33144.** The ownership rule assumes pool-owned bitmaps with an explicit `Free`. If #33144 changes, the allocation details here change with it.
 - **Batches copied by value.** A by-value copy of a `Batch` shares its original's selection storage. Once PR 1 makes re-initialization reuse words, a copy that filled its own selection would overwrite the original's. Mitigation: the rule above, and the only by-value copies today are short-lived codec views that are never selected.

@@ -39,76 +39,72 @@ func runAuthenticatedClusterTest(t *testing.T, fn func(embed.Cluster)) {
 
 func TestAuthenticatedTestsReuseBaseCluster(t *testing.T) {
 	var baseCluster embed.Cluster
-	var authenticatedCluster embed.Cluster
 
 	embed.RunBaseClusterTests(t, func(c embed.Cluster) {
 		baseCluster = c
 	})
-	runAuthenticatedClusterTest(t, func(c embed.Cluster) {
-		authenticatedCluster = c
-	})
+	runAuthenticatedClusterTest(t, func(authenticatedCluster embed.Cluster) {
+		require.Same(t, baseCluster, authenticatedCluster)
 
-	require.Same(t, baseCluster, authenticatedCluster)
+		// Validate the real bootstrap/catalog boundary before other shared scenarios
+		// can modify grants. Reuse this fixture for a fresh ordinary account too.
+		t.Run("initial privilege catalogs", func(t *testing.T) {
+			checkInitialPrivilegeCatalogs(t, authenticatedCluster)
+		})
 
-	// Validate the real bootstrap/catalog boundary before other shared scenarios
-	// can modify grants. Reuse this fixture for a fresh ordinary account too.
-	t.Run("initial privilege catalogs", func(t *testing.T) {
-		checkInitialPrivilegeCatalogs(t, authenticatedCluster)
-	})
-
-	var cnCount, tnCount, logCount int
-	authenticatedCluster.ForeachServices(func(svc embed.ServiceOperator) bool {
-		cfg := svc.GetServiceConfig()
-		require.Equal(t, authenticatedClusterBackendTimeout,
-			cfg.HAKeeperClient.BackendReadTimeout.Duration)
-		switch svc.ServiceType() {
-		case metadata.ServiceType_CN:
-			cnCount++
-			require.False(t, cfg.CN.Frontend.SkipCheckUser)
-			require.Equal(t, authenticatedClusterHeartbeatTimeout,
-				cfg.CN.HAKeeper.HeatbeatTimeout.Duration)
-			require.Less(t, cfg.CN.HAKeeper.HeatbeatTimeout.Duration,
+		var cnCount, tnCount, logCount int
+		authenticatedCluster.ForeachServices(func(svc embed.ServiceOperator) bool {
+			cfg := svc.GetServiceConfig()
+			require.Equal(t, authenticatedClusterBackendTimeout,
 				cfg.HAKeeperClient.BackendReadTimeout.Duration)
-		case metadata.ServiceType_TN:
-			tnCount++
-			require.NotNil(t, cfg.TN_please_use_getTNServiceConfig)
-			require.Equal(t, authenticatedClusterHeartbeatTimeout,
-				cfg.TN_please_use_getTNServiceConfig.HAKeeper.HeatbeatTimeout.Duration)
-			require.Less(t,
-				cfg.TN_please_use_getTNServiceConfig.HAKeeper.HeatbeatTimeout.Duration,
-				cfg.HAKeeperClient.BackendReadTimeout.Duration)
-		case metadata.ServiceType_LOG:
-			logCount++
-			require.Equal(
-				t,
-				authenticatedClusterStoreTimeout,
-				cfg.LogService.HAKeeperConfig.TNStoreTimeout.Duration,
-			)
-			require.Equal(
-				t,
-				authenticatedClusterStoreTimeout,
-				cfg.LogService.HAKeeperConfig.CNStoreTimeout.Duration,
-			)
-			require.Less(t, authenticatedClusterHeartbeatTimeout,
-				cfg.LogService.HAKeeperConfig.TNStoreTimeout.Duration)
-			require.Less(t, authenticatedClusterHeartbeatTimeout,
-				cfg.LogService.HAKeeperConfig.CNStoreTimeout.Duration)
-			require.Less(t, cfg.HAKeeperClient.BackendReadTimeout.Duration,
-				cfg.LogService.HAKeeperConfig.TNStoreTimeout.Duration)
-		}
-		return true
+			switch svc.ServiceType() {
+			case metadata.ServiceType_CN:
+				cnCount++
+				require.False(t, cfg.CN.Frontend.SkipCheckUser)
+				require.Equal(t, authenticatedClusterHeartbeatTimeout,
+					cfg.CN.HAKeeper.HeatbeatTimeout.Duration)
+				require.Less(t, cfg.CN.HAKeeper.HeatbeatTimeout.Duration,
+					cfg.HAKeeperClient.BackendReadTimeout.Duration)
+			case metadata.ServiceType_TN:
+				tnCount++
+				require.NotNil(t, cfg.TN_please_use_getTNServiceConfig)
+				require.Equal(t, authenticatedClusterHeartbeatTimeout,
+					cfg.TN_please_use_getTNServiceConfig.HAKeeper.HeatbeatTimeout.Duration)
+				require.Less(t,
+					cfg.TN_please_use_getTNServiceConfig.HAKeeper.HeatbeatTimeout.Duration,
+					cfg.HAKeeperClient.BackendReadTimeout.Duration)
+			case metadata.ServiceType_LOG:
+				logCount++
+				require.Equal(
+					t,
+					authenticatedClusterStoreTimeout,
+					cfg.LogService.HAKeeperConfig.TNStoreTimeout.Duration,
+				)
+				require.Equal(
+					t,
+					authenticatedClusterStoreTimeout,
+					cfg.LogService.HAKeeperConfig.CNStoreTimeout.Duration,
+				)
+				require.Less(t, authenticatedClusterHeartbeatTimeout,
+					cfg.LogService.HAKeeperConfig.TNStoreTimeout.Duration)
+				require.Less(t, authenticatedClusterHeartbeatTimeout,
+					cfg.LogService.HAKeeperConfig.CNStoreTimeout.Duration)
+				require.Less(t, cfg.HAKeeperClient.BackendReadTimeout.Duration,
+					cfg.LogService.HAKeeperConfig.TNStoreTimeout.Duration)
+			}
+			return true
+		})
+		// The shared base cluster keeps two CNs; dedicated topology tests opt into
+		// three CNs explicitly when that topology is part of the contract.
+		require.Equal(t, 2, cnCount)
+		require.Equal(t, 1, tnCount)
+		require.Equal(t, 1, logCount)
 	})
-	// The shared base cluster keeps two CNs; dedicated topology tests opt into
-	// three CNs explicitly when that topology is part of the contract.
-	require.Equal(t, 2, cnCount)
-	require.Equal(t, 1, tnCount)
-	require.Equal(t, 1, logCount)
 }
 
 func checkInitialPrivilegeCatalogs(t *testing.T, cluster embed.Cluster) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
-	defer cancel()
+	const phaseTimeout = 45 * time.Second
 	cn, err := cluster.GetCNService(0)
 	require.NoError(t, err)
 	open := func(user string) *sql.DB {
@@ -127,7 +123,7 @@ func checkInitialPrivilegeCatalogs(t *testing.T, cluster embed.Cluster) {
 		Operator    uint32
 		Grant       bool
 	}
-	read := func(db *sql.DB, role string, roleID int64, userID uint32) map[string]privilege {
+	read := func(ctx context.Context, db *sql.DB, role string, roleID int64, userID uint32) map[string]privilege {
 		rows, err := db.QueryContext(ctx, "select role_id,role_name,obj_type,obj_id,privilege_id,privilege_name,privilege_level,operation_user_id,with_grant_option,granted_time from mo_catalog.mo_role_privs where role_name = ?", role)
 		require.NoError(t, err)
 		defer rows.Close()
@@ -150,8 +146,11 @@ func checkInitialPrivilegeCatalogs(t *testing.T, cluster embed.Cluster) {
 		return result
 	}
 	sys := open("dump")
-	systemAdmin := read(sys, "moadmin", 0, 0)
-	systemPublic := read(sys, "public", 1, 0)
+	systemCtx, cancelSystem := context.WithTimeout(t.Context(), phaseTimeout)
+	defer cancelSystem()
+	systemAdmin := read(systemCtx, sys, "moadmin", 0, 0)
+	systemPublic := read(systemCtx, sys, "public", 1, 0)
+	cancelSystem()
 	require.Len(t, systemAdmin, 34)
 	require.Len(t, systemPublic, 1)
 	require.Contains(t, systemPublic, "connect")
@@ -160,15 +159,18 @@ func checkInitialPrivilegeCatalogs(t *testing.T, cluster embed.Cluster) {
 		delete(systemAdmin, name)
 	}
 	const account = "initial_privilege_catalog_check"
-	execSQLRequire(t, ctx, sys, "create account "+account+" admin_name 'admin' identified by '111'")
-	defer func() {
-		cleanup, stop := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(func() { require.NoError(t, cleanupIssueAccounts(sys, account)) })
+	func() {
+		createCtx, stop := context.WithTimeout(t.Context(), phaseTimeout)
 		defer stop()
-		execSQLMaybe(t, cleanup, sys, "drop account if exists "+account)
+		execSQLRequire(t, createCtx, sys, "create account "+account+" admin_name 'admin' identified by '111'")
 	}()
+
+	ctx, cancel := context.WithTimeout(t.Context(), phaseTimeout)
+	defer cancel()
 	admin := open(account + "#admin#accountadmin")
-	require.Equal(t, systemAdmin, read(admin, "accountadmin", 2, 2))
-	require.Equal(t, systemPublic, read(admin, "public", 1, 2))
+	require.Equal(t, systemAdmin, read(ctx, admin, "accountadmin", 2, 2))
+	require.Equal(t, systemPublic, read(ctx, admin, "public", 1, 2))
 	execSQLRequire(t, ctx, admin, "create database initial_privilege_probe")
 	execSQLRequire(t, ctx, admin, "create table initial_privilege_probe.t(id int)")
 	public := open(account + "#admin#public")

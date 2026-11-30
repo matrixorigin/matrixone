@@ -128,6 +128,15 @@ RUN if [ -x optools/images/ci-builder-fingerprint.sh ]; then \
       echo "thirdparties_tree=$(git rev-parse HEAD:thirdparties)" >> /mo-prebuilt/thirdparties.fingerprint; \
     fi && cat /mo-prebuilt/thirdparties.fingerprint
 
+# Expose the same verified ONNX bytes to builds whose full native fingerprint
+# differs from the image. The versioned link adds no second copy to the image.
+RUN set -eu; \
+    onnx_path=$(make -s --no-print-directory -C thirdparties onnxruntime-cache-path); \
+    onnx_lib=${onnx_path##*/}; \
+    test -s "thirdparties/install/lib/${onnx_lib}"; \
+    mkdir -p "/mo-prebuilt/onnxruntime/${onnx_path%/*}"; \
+    ln -s "/mo-prebuilt/thirdparties/install/lib/${onnx_lib}" "/mo-prebuilt/onnxruntime/${onnx_path}"
+
 # Keep only the caches and prebuilt native artifacts; dropping the source
 # tree (and its .git) keeps the nightly image as small as the caches allow.
 FROM matrixorigin/golang:1.27.0-ubuntu22.04
@@ -139,6 +148,8 @@ ENV GOFLAGS=-modcacherw
 ARG GOPROXY="https://proxy.golang.org,direct"
 ENV GOPROXY=${GOPROXY}
 
+# The registry cache importer validates the order of the final six layers.
+COPY --from=warm /mo-prebuilt/onnxruntime /opt/matrixone/onnxruntime
 COPY --from=warm /home/runner/go/pkg/mod /go/pkg/mod
 COPY --from=warm /root/.cache/go-build /root/.cache/go-build
 # Seeded into the PR tree before make build; the prerequisite-less file
