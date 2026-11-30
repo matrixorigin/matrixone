@@ -169,6 +169,8 @@ var masks = map[string]func(r *rand.Rand, row int) bool{
 	"mostly valid": func(r *rand.Rand, _ int) bool { return r.Intn(20) != 0 },
 	"half":         func(r *rand.Rand, _ int) bool { return r.Intn(2) == 0 },
 	"mostly null":  func(r *rand.Rand, _ int) bool { return r.Intn(20) == 0 },
+	// About 13 valid rows a word: both sides of the visit thresholds.
+	"sparse words": func(r *rand.Rand, _ int) bool { return r.Intn(5) == 0 },
 }
 
 func validBits(n int, valid func(row int) bool) []uint64 {
