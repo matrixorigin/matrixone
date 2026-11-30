@@ -192,6 +192,9 @@ func (d *diskObjectStorage) Read(ctx context.Context, key string, min *int64, ma
 		return nil, err
 	}
 	defer closeOnError(&err, f)
+	if stat, err := f.Stat(); err == nil {
+		noteObjectSize(ctx, stat.Size())
+	}
 
 	reader, err := readObjectRange(f, key, min, max)
 	if err != nil {

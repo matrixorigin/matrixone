@@ -603,6 +603,7 @@ func (a *AliyunSDK) getObject(
 				return nil, err
 			}
 			retry.read(header.Get("ETag"))
+			noteObjectSize(ctx, responseObjectSize(header.Get("Content-Range"), headerContentLength(header), offset, max == nil))
 			return &readCloser{
 				r: r,
 				closeFunc: func() error {

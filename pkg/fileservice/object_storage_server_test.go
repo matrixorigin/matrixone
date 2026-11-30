@@ -2196,3 +2196,78 @@ func TestStreamMemoryAdmissionDoesNotOverflow(t *testing.T) {
 		})
 	}
 }
+
+// A ranged read notes the size of the object its response tells: from Content-Range for
+// the HTTP providers, from the file for disk object storage. Control: a response with
+// no Content-Range to a bounded read tells none.
+func TestRangeReadNotesObjectSize(t *testing.T) {
+	const object = "abcdefghi"
+	for _, tc := range []struct {
+		contentRange, contentLength string
+		offset                      int64
+		toEnd                       bool
+		want                        int64
+	}{
+		{contentRange: "bytes 2-4/9", offset: 2, want: 9},
+		{contentRange: "bytes 0-8/9", toEnd: true, want: 9},
+		{contentRange: "bytes 2-4/*", offset: 2, want: -1},
+		{contentLength: "9", toEnd: true, want: 9},
+		{contentLength: "7", offset: 2, toEnd: true, want: 9},
+		{contentLength: "3", offset: 2, want: -1},
+	} {
+		n := int64(-1)
+		if tc.contentLength != "" {
+			fmt.Sscan(tc.contentLength, &n)
+		}
+		require.Equal(t, tc.want, responseObjectSize(tc.contentRange, n, tc.offset, tc.toEnd), "%+v", tc)
+	}
+
+	for _, withRange := range []bool{true, false} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var lo, hi int
+			fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &lo, &hi)
+			if withRange {
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", lo, hi, len(object)))
+			}
+			w.Header().Set("Content-Length", fmt.Sprint(hi-lo+1))
+			w.Header().Set("ETag", `"e"`)
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = io.WriteString(w, object[lo:hi+1])
+		}))
+		client, err := oss.New(server.URL, "id", "secret", oss.ForcePathStyle(true), oss.HTTPClient(server.Client()))
+		require.NoError(t, err)
+		bucket, err := client.Bucket("bucket")
+		require.NoError(t, err)
+		want := int64(-1)
+		if withRange {
+			want = int64(len(object))
+		}
+		for name, raw := range map[string]ObjectStorage{
+			"aws": newTestAWSClient(t, server), "cos": newTestCOSClient(t, server), "oss": &AliyunSDK{bucket: bucket},
+		} {
+			size := new(atomic.Int64)
+			size.Store(-1)
+			lo, hi := int64(2), int64(5)
+			r, err := raw.Read(withObjectSize(context.Background(), size), "object", &lo, &hi)
+			require.NoError(t, err, name)
+			got, err := io.ReadAll(r)
+			require.NoError(t, err, name)
+			require.NoError(t, r.Close(), name)
+			require.Equal(t, object[2:5], string(got), name)
+			require.Equal(t, want, size.Load(), "%s with Content-Range %v", name, withRange)
+		}
+		server.Close()
+	}
+
+	ctx := context.Background()
+	fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: t.TempDir()}, DisabledCacheConfig, nil, true, true)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	require.NoError(t, fs.Write(ctx, IOVector{FilePath: "object", Entries: []IOEntry{{Size: int64(len(object)), Data: []byte(object)}}}))
+	size := new(atomic.Int64)
+	size.Store(-1)
+	res, err := fs.server.Do(ctx, rangeRead{key: fs.pathToKey("object"), start: 2, end: 5, objectSize: size})
+	require.NoError(t, err)
+	require.Equal(t, object[2:5], string(res.data))
+	require.Equal(t, int64(len(object)), size.Load(), "disk object storage notes the file's size")
+}

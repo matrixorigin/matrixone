@@ -788,6 +788,9 @@ type rangeRead struct {
 	key        string
 	start, end int64
 	identity   *ObjectIdentity
+	// objectSize, when set, is where the provider notes the size of the object, -1 until
+	// its response tells it.
+	objectSize *atomic.Int64
 	buf        []byte
 	file       *os.File
 	offset     int64
@@ -841,6 +844,7 @@ func open(ctx context.Context, raw ObjectStorage, rr rangeRead) (io.ReadCloser, 
 	}
 	var body io.ReadCloser
 	var err error
+	ctx = withObjectSize(ctx, rr.objectSize)
 	if rr.identity != nil {
 		reader, ok := raw.(objectStorageIdentityReader)
 		if !ok {

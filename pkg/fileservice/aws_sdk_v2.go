@@ -828,6 +828,7 @@ func (a *AwsSDKv2) getObject(ctx context.Context, min *int64, max *int64, params
 				return nil, err
 			}
 			retry.read(aws.ToString(output.ETag))
+			noteObjectSize(ctx, responseObjectSize(aws.ToString(output.ContentRange), aws.ToInt64(output.ContentLength), offset, max == nil))
 			return &readCloser{
 				r: output.Body,
 				closeFunc: func() error {

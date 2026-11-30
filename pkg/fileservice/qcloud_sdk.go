@@ -750,6 +750,7 @@ func (a *QCloudSDK) getObjectWithIdentity(
 						return nil, err
 					}
 					retry.read(resp.Header.Get("ETag"))
+					noteObjectSize(ctx, responseObjectSize(resp.Header.Get("Content-Range"), resp.ContentLength, offset, max == nil))
 					return &readCloser{
 						r: resp.Body,
 						// A caller may stop after a boundary probe. Let the transport

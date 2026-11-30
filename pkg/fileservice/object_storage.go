@@ -23,10 +23,14 @@ import (
 	"errors"
 	"io"
 	"iter"
+	"net/http"
 	"os"
 	"runtime"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -625,6 +629,52 @@ func (r *mappedErrorReadCloser) Close() error {
 		err = r.mapError(err)
 	}
 	return err
+}
+
+// objectSizeKey marks the context of a range read whose provider notes the size of the
+// object it reads.
+type objectSizeKey struct{}
+
+// withObjectSize returns ctx under which the provider of a range read notes into size the
+// size of the object read, as its first response tells it.
+func withObjectSize(ctx context.Context, size *atomic.Int64) context.Context {
+	if size == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, objectSizeKey{}, size)
+}
+
+// noteObjectSize notes size, the size of the object a range read under ctx reads, unless
+// it is negative or a size is noted.
+func noteObjectSize(ctx context.Context, size int64) {
+	if n, ok := ctx.Value(objectSizeKey{}).(*atomic.Int64); ok && size >= 0 {
+		n.CompareAndSwap(-1, size)
+	}
+}
+
+// responseObjectSize returns the size of the object of a response with Content-Range
+// contentRange and Content-Length contentLength to a read from offset to its end when
+// toEnd is set, or -1 when they do not tell it.
+func responseObjectSize(contentRange string, contentLength int64, offset int64, toEnd bool) int64 {
+	if i := strings.LastIndexByte(contentRange, '/'); i >= 0 {
+		if n, err := strconv.ParseInt(strings.TrimSpace(contentRange[i+1:]), 10, 64); err == nil && n >= 0 {
+			return n
+		}
+		return -1
+	}
+	if contentRange == "" && toEnd && contentLength >= 0 {
+		return offset + contentLength
+	}
+	return -1
+}
+
+// headerContentLength returns the Content-Length of h, or -1.
+func headerContentLength(h http.Header) int64 {
+	n, err := strconv.ParseInt(h.Get("Content-Length"), 10, 64)
+	if err != nil {
+		return -1
+	}
+	return n
 }
 
 // bodyRetry is the state of the requests a retryable reader makes for one read: a request
