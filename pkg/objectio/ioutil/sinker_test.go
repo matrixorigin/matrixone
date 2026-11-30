@@ -71,7 +71,7 @@ func TestNewSinker(t *testing.T) {
 
 	attrs, typs, seqnums := mockSchema(3, 2)
 
-	buffer := containers.NewOneSchemaBatchBuffer(mpool.GB, attrs, typs, false)
+	buffer := containers.NewOneSchemaBatchBuffer(mpool.GB, attrs, typs)
 
 	factory := NewFSinkerImplFactory(
 		seqnums,

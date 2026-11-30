@@ -55,7 +55,7 @@ func TestBuildBloomfilter(t *testing.T) {
 			mp := mpool.MustNewZero()
 			t.Cleanup(func() { require.Zero(t, mp.CurrNB()) })
 			typ := types.T_uint64.ToType()
-			buffer := containers.NewOneSchemaBatchBuffer(1024, []string{"id"}, []types.Type{typ}, false)
+			buffer := containers.NewOneSchemaBatchBuffer(1024, []string{"id"}, []types.Type{typ})
 			t.Cleanup(func() { buffer.Close(mp) })
 			ctx, cancel := context.WithCancelCause(context.Background())
 			defer cancel(nil)

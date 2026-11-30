@@ -45,7 +45,7 @@ func StreamBatchProcess(
 	processor func(context.Context, *batch.Batch, *mpool.MPool) error,
 	// sinker always copy the input batch
 	sinker func(context.Context, *batch.Batch) error,
-	buffer containers.IBatchBuffer,
+	buffer *containers.OneSchemaBatchBuffer,
 	mp *mpool.MPool,
 ) error {
 	bat := buffer.Fetch(mp)

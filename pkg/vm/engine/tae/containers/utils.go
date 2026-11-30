@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/RoaringBitmap/roaring/v2"
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -28,16 +27,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
-
-type IBatchBuffer interface {
-	// FetchWithTypes and Fetch return a batch whose vectors belong to mp.
-	FetchWithTypes([]types.Type, *mpool.MPool) *batch.Batch
-	Fetch(*mpool.MPool) *batch.Batch
-	Putback(*batch.Batch, *mpool.MPool)
-	Close(*mpool.MPool)
-	Len() int
-	Usage() (int, int, int, int)
-}
 
 // MarkNull marks an existing row in an owned mutable vector as NULL. Unlike
 // UpdateValue, it returns bitmap allocation errors to the caller.
@@ -52,238 +41,19 @@ func MarkNull(vec *vector.Vector, row uint32) error {
 	return nil
 }
 
-type GeneralBatchBuffer struct {
-	sync.Mutex
-	offHeap          bool
-	sizeCap          int
-	currSize         int
-	highWater        int
-	reuseBytes       int
-	reuseCount       int
-	maxOneFixedSize  int
-	maxOneVarlen     int
-	fixedSizeVectors []*vector.Vector
-	varlenVectors    []*vector.Vector
-}
-
-func (bb *GeneralBatchBuffer) Len() int {
-	bb.Lock()
-	defer bb.Unlock()
-	return len(bb.fixedSizeVectors) + len(bb.varlenVectors)
-}
-
-func (bb *GeneralBatchBuffer) FetchWithTypes(types []types.Type, mp *mpool.MPool) *batch.Batch {
-	bb.Lock()
-	defer bb.Unlock()
-
-	// Create the batch shell with nil vectors — we fill them below,
-	// either from the pool or by allocating fresh ones.  This avoids
-	// wasting vector allocations for positions that the pool can serve.
-	bat := batch.NewWithSize(len(types))
-
-	// if no vectors in buffer, allocate all fresh and return
-	if len(bb.fixedSizeVectors) == 0 && len(bb.varlenVectors) == 0 {
-		for i, t := range types {
-			bat.Vecs[i] = vector.NewVec(t, mp)
-		}
-		return bat
-	}
-
-	var (
-		notReused roaring.Bitmap
-	)
-
-	// if there are vectors in buffer, try to fetch from buffer
-	for i, typ := range types {
-		if typ.IsVarlen() {
-			if len(bb.varlenVectors) == 0 || bb.varlenVectors[len(bb.varlenVectors)-1].MPool() != mp {
-				notReused.Add(uint32(i))
-				continue
-			}
-			vec := bb.varlenVectors[len(bb.varlenVectors)-1]
-			vec.ResetWithNewType(&typ)
-			bat.Vecs[i] = vec
-			bb.varlenVectors = bb.varlenVectors[:len(bb.varlenVectors)-1]
-			bb.reuseBytes += vec.Allocated()
-			bb.reuseCount++
-		} else {
-			if len(bb.fixedSizeVectors) == 0 || bb.fixedSizeVectors[len(bb.fixedSizeVectors)-1].MPool() != mp {
-				notReused.Add(uint32(i))
-				continue
-			}
-			vec := bb.fixedSizeVectors[len(bb.fixedSizeVectors)-1]
-			vec.ResetWithNewType(&typ)
-			bat.Vecs[i] = vec
-			bb.fixedSizeVectors = bb.fixedSizeVectors[:len(bb.fixedSizeVectors)-1]
-			bb.reuseBytes += vec.Allocated()
-			bb.reuseCount++
-		}
-	}
-
-	if !notReused.IsEmpty() && (len(bb.fixedSizeVectors)+len(bb.varlenVectors) > 0) {
-		for i, typ := range types {
-			// if the vector is reused, skip
-			if !notReused.Contains(uint32(i)) {
-				continue
-			}
-
-			var vec *vector.Vector
-			if len(bb.fixedSizeVectors) > 0 && bb.fixedSizeVectors[len(bb.fixedSizeVectors)-1].MPool() == mp {
-				vec = bb.fixedSizeVectors[len(bb.fixedSizeVectors)-1]
-				bb.fixedSizeVectors = bb.fixedSizeVectors[:len(bb.fixedSizeVectors)-1]
-			} else if len(bb.varlenVectors) > 0 && bb.varlenVectors[len(bb.varlenVectors)-1].MPool() == mp {
-				vec = bb.varlenVectors[len(bb.varlenVectors)-1]
-				bb.varlenVectors = bb.varlenVectors[:len(bb.varlenVectors)-1]
-			} else {
-				break
-			}
-
-			vec.ResetWithNewType(&typ)
-			bat.Vecs[i] = vec
-			bb.reuseBytes += vec.Allocated()
-			bb.reuseCount++
-
-			// if the vector is reused, remove it from notReused
-			notReused.Remove(uint32(i))
-
-			// if there are no vectors in buffer or all vectors are reused, break
-			if len(bb.fixedSizeVectors)+len(bb.varlenVectors) == 0 || notReused.IsEmpty() {
-				break
-			}
-		}
-	}
-
-	// Allocate fresh vectors only for positions that were not served by the pool.
-	for i, t := range types {
-		if bat.Vecs[i] != nil {
-			continue
-		}
-		bat.Vecs[i] = vector.NewVec(t, mp)
-	}
-
-	return bat
-}
-
-func (bb *GeneralBatchBuffer) Fetch(*mpool.MPool) *batch.Batch {
-	panic("not supported")
-}
-
-func (bb *GeneralBatchBuffer) Putback(bat *batch.Batch, mp *mpool.MPool) {
-	bb.Lock()
-	defer bb.Unlock()
-	if bat == nil || bat.Vecs == nil {
-		return
-	}
-
-	// varlen vector reuse is more important than fixed size vector
-	for i, vec := range bat.Vecs {
-		if !vec.GetType().IsVarlen() {
-			continue
-		}
-		bat.Vecs[i] = nil
-		vec.CleanOnlyData()
-
-		// check onevec cap size
-		if vec.Allocated() > bb.maxOneVarlen {
-			vec.Free(mp)
-			continue
-		}
-		if bb.currSize+vec.Allocated() > bb.sizeCap {
-			vec.Free(mp)
-			continue
-		}
-		bb.varlenVectors = append(bb.varlenVectors, vec)
-		bb.currSize += vec.Allocated()
-	}
-
-	for i, vec := range bat.Vecs {
-		if vec == nil {
-			continue
-		}
-		bat.Vecs[i] = nil
-		vec.CleanOnlyData()
-		if vec.Allocated() > bb.maxOneFixedSize {
-			vec.Free(mp)
-			continue
-		}
-		if bb.currSize+vec.Allocated() > bb.sizeCap {
-			vec.Free(mp)
-			continue
-		}
-		bb.fixedSizeVectors = append(bb.fixedSizeVectors, vec)
-		bb.currSize += vec.Allocated()
-	}
-
-	bat.Clean(mp)
-	if bb.currSize > bb.highWater {
-		bb.highWater = bb.currSize
-	}
-}
-
-func (bb *GeneralBatchBuffer) Usage() (int, int, int, int) {
-	bb.Lock()
-	defer bb.Unlock()
-	return bb.currSize, bb.highWater, bb.reuseBytes, bb.reuseCount
-}
-
-func (bb *GeneralBatchBuffer) Close(mp *mpool.MPool) {
-	bb.Lock()
-	defer bb.Unlock()
-	for i, vec := range bb.fixedSizeVectors {
-		bb.fixedSizeVectors[i] = nil
-		vec.Free(mp)
-	}
-	for i, vec := range bb.varlenVectors {
-		bb.varlenVectors[i] = nil
-		vec.Free(mp)
-	}
-	bb.fixedSizeVectors = nil
-	bb.varlenVectors = nil
-}
-
-func NewGeneralBatchBuffer(
-	sizeCap int,
-	offHeap bool,
-	maxOneFixedSize int,
-	maxOneVarlen int,
-) *GeneralBatchBuffer {
-	if sizeCap <= 0 {
-		sizeCap = mpool.MB * 32
-	}
-	if maxOneFixedSize <= 0 {
-		maxOneFixedSize = mpool.KB * 128
-	}
-	if maxOneVarlen <= 0 {
-		maxOneVarlen = mpool.MB
-	}
-	return &GeneralBatchBuffer{
-		sizeCap:          sizeCap,
-		offHeap:          offHeap,
-		maxOneFixedSize:  maxOneFixedSize,
-		maxOneVarlen:     maxOneVarlen,
-		fixedSizeVectors: make([]*vector.Vector, 0),
-		varlenVectors:    make([]*vector.Vector, 0),
-	}
-}
-
 type OneSchemaBatchBuffer struct {
 	sync.Mutex
-	offHeap    bool
-	sizeCap    int
-	currSize   int
-	highWater  int
-	reuseBytes int
-	reuseCount int
-	attrs      []string
-	typs       []types.Type
-	buffer     []*batch.Batch
+	sizeCap  int
+	currSize int
+	attrs    []string
+	typs     []types.Type
+	buffer   []*batch.Batch
 }
 
 func NewOneSchemaBatchBuffer(
 	sizeCap int,
 	attrs []string,
 	typs []types.Type,
-	offHeap bool,
 ) *OneSchemaBatchBuffer {
 	if sizeCap <= 0 {
 		sizeCap = mpool.MB * 32
@@ -293,7 +63,6 @@ func NewOneSchemaBatchBuffer(
 		buffer:  make([]*batch.Batch, 0),
 		attrs:   attrs,
 		typs:    typs,
-		offHeap: offHeap,
 	}
 }
 
@@ -326,8 +95,6 @@ func (bb *OneSchemaBatchBuffer) FetchWithTypes(types []types.Type, mp *mpool.MPo
 	bat := bb.buffer[len(bb.buffer)-1]
 	bb.buffer = bb.buffer[:len(bb.buffer)-1]
 	bb.currSize -= bat.Allocated()
-	bb.reuseBytes += bat.Allocated()
-	bb.reuseCount++
 	return bat
 }
 
@@ -340,8 +107,6 @@ func (bb *OneSchemaBatchBuffer) Fetch(mp *mpool.MPool) *batch.Batch {
 	bat := bb.buffer[len(bb.buffer)-1]
 	bb.buffer = bb.buffer[:len(bb.buffer)-1]
 	bb.currSize -= bat.Allocated()
-	bb.reuseBytes += bat.Allocated()
-	bb.reuseCount++
 	return bat
 }
 
@@ -361,15 +126,6 @@ func (bb *OneSchemaBatchBuffer) Putback(bat *batch.Batch, mp *mpool.MPool) {
 
 	bb.buffer = append(bb.buffer, bat)
 	bb.currSize = newSize
-	if newSize > bb.highWater {
-		bb.highWater = newSize
-	}
-}
-
-func (bb *OneSchemaBatchBuffer) Usage() (int, int, int, int) {
-	bb.Lock()
-	defer bb.Unlock()
-	return bb.currSize, bb.highWater, bb.reuseBytes, bb.reuseCount
 }
 
 func (bb *OneSchemaBatchBuffer) Close(mp *mpool.MPool) {

@@ -237,7 +237,7 @@ func TestCheckpointScanFailureReplay(t *testing.T) {
 					return injected
 				}
 			}
-			buffer := containers.NewOneSchemaBatchBuffer(mpool.MB, ObjectTableAttrs, ObjectTableTypes, false)
+			buffer := containers.NewOneSchemaBatchBuffer(mpool.MB, ObjectTableAttrs, ObjectTableTypes)
 			defer buffer.Close(mp)
 			c.mutation.Lock()
 			defer c.mutation.Unlock()

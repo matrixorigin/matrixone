@@ -86,13 +86,17 @@ func WithBoundedRuns() SinkerOption {
 	return func(sinker *Sinker) { sinker.config.boundedRuns = true }
 }
 
-func WithOffHeap() SinkerOption {
-	return func(sinker *Sinker) {
-		sinker.config.offHeap = true
-	}
+// BatchBuffer lends a Sinker the batches it fills and merges into, and takes
+// them back for reuse.
+type BatchBuffer interface {
+	// FetchWithTypes returns an empty batch whose vectors belong to the pool.
+	FetchWithTypes([]types.Type, *mpool.MPool) *batch.Batch
+	Putback(*batch.Batch, *mpool.MPool)
+	Len() int
+	Close(*mpool.MPool)
 }
 
-func WithBuffer(buffer containers.IBatchBuffer, isOwner bool) SinkerOption {
+func WithBuffer(buffer BatchBuffer, isOwner bool) SinkerOption {
 	return func(sinker *Sinker) {
 		sinker.buf.isOwner = isOwner
 		sinker.buf.buffers = buffer
@@ -420,7 +424,6 @@ type Sinker struct {
 		allMergeSorted      bool
 		dedupAll            bool
 		tailSizeCap         int
-		offHeap             bool
 		boundedRuns         bool
 		chunkedColumnPolicy objectio.ChunkedColumnPolicy
 		// capacityHook gates each object right before it persists; nil
@@ -451,7 +454,7 @@ type Sinker struct {
 	buf struct {
 		isOwner  bool
 		bufStats sinkerStats
-		buffers  containers.IBatchBuffer
+		buffers  BatchBuffer
 	}
 
 	pipe struct {
@@ -498,10 +501,7 @@ func (sinker *Sinker) fillDefaults() {
 
 	if sinker.buf.buffers == nil {
 		sinker.buf.isOwner = true
-		sinker.buf.buffers = containers.NewBatchFreeList(
-			sinker.schema.attrTypes,
-			sinker.config.offHeap,
-		)
+		sinker.buf.buffers = batch.NewFreeList()
 	}
 }
 

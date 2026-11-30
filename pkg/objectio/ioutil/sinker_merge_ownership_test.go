@@ -36,7 +36,7 @@ import (
 )
 
 type panicFetchBuffer struct {
-	*containers.BatchFreeList
+	*batch.FreeList
 	calls, panicAt int
 	panicPutAfter  int
 	panicValue     any
@@ -59,7 +59,7 @@ func (b *panicFetchBuffer) FetchWithTypes(typs []types.Type, mp *mpool.MPool) *b
 	if b.calls == b.freshAt {
 		return batch.NewWithTypes(typs, mp)
 	}
-	return b.BatchFreeList.FetchWithTypes(typs, mp)
+	return b.FreeList.FetchWithTypes(typs, mp)
 }
 
 func TestMergeSpillReplacementFetchError(t *testing.T) {
@@ -73,8 +73,8 @@ func TestMergeSpillReplacementFetchError(t *testing.T) {
 			require.NoError(t, err)
 			attrs := []string{"a", "b", "c"}
 			typs := []types.Type{types.T_int32.ToType(), types.T_int32.ToType(), types.T_int32.ToType()}
-			buf := &panicFetchBuffer{BatchFreeList: containers.NewBatchFreeList(typs, true)}
-			opts := []SinkerOption{WithBuffer(buf, true), WithOffHeap(), WithMemorySizeThreshold(1 << 30)}
+			buf := &panicFetchBuffer{FreeList: batch.NewFreeList()}
+			opts := []SinkerOption{WithBuffer(buf, true), WithMemorySizeThreshold(1 << 30)}
 			if mode == "accumulate" {
 				opts = append(opts, WithDedupAll())
 			} else {
@@ -138,7 +138,7 @@ func TestMergeSpillResetKeepsNewData(t *testing.T) {
 			require.NoError(t, err)
 			attrs := []string{"key"}
 			typs := []types.Type{types.T_int64.ToType()}
-			buf := &panicFetchBuffer{BatchFreeList: containers.NewBatchFreeList(typs, true)}
+			buf := &panicFetchBuffer{FreeList: batch.NewFreeList()}
 			file := &keyRecordingSinker{}
 			opts := []SinkerOption{WithBuffer(buf, true), WithMemorySizeThreshold(1 << 30)}
 			if mode == "accumulate" {
@@ -186,7 +186,7 @@ func TestMergeSpillFullBlockFetchPanicByRange(t *testing.T) {
 				require.NoError(t, err)
 				attrs := []string{"key"}
 				typs := []types.Type{types.T_int64.ToType()}
-				buf := &panicFetchBuffer{BatchFreeList: containers.NewBatchFreeList(typs, true)}
+				buf := &panicFetchBuffer{FreeList: batch.NewFreeList()}
 				opts := []SinkerOption{WithBuffer(buf, true), WithMemorySizeThreshold(1 << 30)}
 				if mode == "accumulate" {
 					opts = append(opts, WithDedupAll())
@@ -320,7 +320,7 @@ func TestPipelineProducerPanicAfterWorkerTakesBatch(t *testing.T) {
 	fs, err := fileservice.NewMemoryFS("shared", fileservice.DisabledCacheConfig, nil)
 	require.NoError(t, err)
 	attrs, typs, _ := mockSchema(3, 2)
-	buf := &panicFetchBuffer{BatchFreeList: containers.NewBatchFreeList(typs, true)}
+	buf := &panicFetchBuffer{FreeList: batch.NewFreeList()}
 	worker := &blockingOwnershipSinker{started: make(chan struct{}), release: make(chan struct{}), rows: make(chan int, 1)}
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { close(worker.release) }) }
@@ -407,7 +407,7 @@ func TestStreamingPanicAfterRealSinkClosesWriter(t *testing.T) {
 }
 
 func (b *panicFetchBuffer) Putback(bat *batch.Batch, mp *mpool.MPool) {
-	b.BatchFreeList.Putback(bat, mp)
+	b.FreeList.Putback(bat, mp)
 	if b.panicPutAfter > 0 && b.calls >= b.panicPutAfter {
 		b.panicPutAfter = 0
 		panic(b.panicValue)
@@ -421,7 +421,7 @@ func TestMergeSpillReplacementFetchPanic(t *testing.T) {
 			fs, err := fileservice.NewMemoryFS("shared", fileservice.DisabledCacheConfig, nil)
 			require.NoError(t, err)
 			attrs, typs, _ := mockSchema(3, 2)
-			buf := &panicFetchBuffer{BatchFreeList: containers.NewBatchFreeList(typs, true)}
+			buf := &panicFetchBuffer{FreeList: batch.NewFreeList()}
 			opts := []SinkerOption{WithBuffer(buf, true), WithMemorySizeThreshold(1 << 30)}
 			if mode == "accumulate" {
 				opts = append(opts, WithDedupAll())
@@ -476,7 +476,7 @@ func TestMergeSpillReplacementOwnedOnPanic(t *testing.T) {
 			fs, err := fileservice.NewMemoryFS("shared", fileservice.DisabledCacheConfig, nil)
 			require.NoError(t, err)
 			attrs, typs, _ := mockSchema(3, 2)
-			buf := &panicFetchBuffer{BatchFreeList: containers.NewBatchFreeList(typs, true)}
+			buf := &panicFetchBuffer{FreeList: batch.NewFreeList()}
 			opts := []SinkerOption{WithBuffer(buf, true), WithMemorySizeThreshold(1 << 30)}
 			if mode == "accumulate" {
 				opts = append(opts, WithDedupAll())

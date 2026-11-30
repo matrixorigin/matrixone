@@ -145,7 +145,6 @@ func (e *CheckpointBasedGCJob) Execute(ctx context.Context) error {
 		mpool.MB*16,
 		attrs,
 		attrTypes,
-		false,
 	)
 	defer buffer.Close(e.mp)
 	transObjects := make(map[string]map[uint64]*ObjectEntry, 100)

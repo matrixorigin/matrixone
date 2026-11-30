@@ -151,7 +151,7 @@ func TestGCWindowScanCheckpointsPropagatesReaderError(t *testing.T) {
 	defer mpool.DeleteMPool(mp)
 
 	window := NewGCWindow(mp, nil, WithWindowDir(t.TempDir()))
-	buffer := containers.NewOneSchemaBatchBuffer(16*mpool.MB, ObjectTableAttrs, ObjectTableTypes, false)
+	buffer := containers.NewOneSchemaBatchBuffer(16*mpool.MB, ObjectTableAttrs, ObjectTableTypes)
 	defer buffer.Close(mp)
 	entry := checkpoint.NewCheckpointEntry(
 		"",
@@ -288,7 +288,7 @@ func TestGCWindowScanCheckpointsDeletesSpilledObjectsOnReaderError(t *testing.T)
 	window := NewGCWindow(mp, fs, WithWindowDir(t.TempDir()))
 	// Two rows exercise sorting and a real spill before the next checkpoint fails.
 	window.sinkerMemorySizeThreshold = 1
-	buffer := containers.NewOneSchemaBatchBuffer(32*mpool.MB, ObjectTableAttrs, ObjectTableTypes, false)
+	buffer := containers.NewOneSchemaBatchBuffer(32*mpool.MB, ObjectTableAttrs, ObjectTableTypes)
 	defer buffer.Close(mp)
 	entries := []*checkpoint.CheckpointEntry{
 		checkpoint.NewCheckpointEntry("", types.BuildTS(1, 0), types.BuildTS(2, 0), checkpoint.ET_Incremental),
@@ -334,7 +334,7 @@ func TestGCWindowScanCheckpointsRollsBackPersistedMetadataOnWriteError(t *testin
 	defer mpool.DeleteMPool(mp)
 
 	window := NewGCWindow(mp, fs, WithWindowDir("gc/"))
-	buffer := containers.NewOneSchemaBatchBuffer(32*mpool.MB, ObjectTableAttrs, ObjectTableTypes, false)
+	buffer := containers.NewOneSchemaBatchBuffer(32*mpool.MB, ObjectTableAttrs, ObjectTableTypes)
 	defer buffer.Close(mp)
 	entry := checkpoint.NewCheckpointEntry(
 		"", types.BuildTS(1, 0), types.BuildTS(2, 0), checkpoint.ET_Incremental,
@@ -384,7 +384,7 @@ func TestGCWindowRetainsMetadataWithItsDependencies(t *testing.T) {
 		}),
 	)
 	buffer := containers.NewOneSchemaBatchBuffer(
-		32*mpool.MB, ObjectTableAttrs, ObjectTableTypes, false)
+		32*mpool.MB, ObjectTableAttrs, ObjectTableTypes)
 	defer buffer.Close(mp)
 	entry := checkpoint.NewCheckpointEntry(
 		"", types.BuildTS(1, 0), types.BuildTS(2, 0), checkpoint.ET_Incremental,
@@ -431,7 +431,7 @@ func TestGCWindowScanCheckpointsTransfersCleanupOnDeleteError(t *testing.T) {
 	)
 	// Two rows exercise sorting and a real spill before the next checkpoint fails.
 	window.sinkerMemorySizeThreshold = 1
-	buffer := containers.NewOneSchemaBatchBuffer(32*mpool.MB, ObjectTableAttrs, ObjectTableTypes, false)
+	buffer := containers.NewOneSchemaBatchBuffer(32*mpool.MB, ObjectTableAttrs, ObjectTableTypes)
 	defer buffer.Close(mp)
 	entries := []*checkpoint.CheckpointEntry{
 		checkpoint.NewCheckpointEntry("", types.BuildTS(1, 0), types.BuildTS(2, 0), checkpoint.ET_Incremental),
@@ -490,7 +490,7 @@ func TestCheckpointCleanerRetainsObjectsWhenAdmissionIsFull(t *testing.T) {
 func TestCheckpointCleanerScanRestoresSnapshotOnError(t *testing.T) {
 	cleaner := createTestCheckpointCleaner(t)
 	buffer := containers.NewOneSchemaBatchBuffer(
-		mpool.MB, ObjectTableAttrs, ObjectTableTypes, false)
+		mpool.MB, ObjectTableAttrs, ObjectTableTypes)
 	defer buffer.Close(cleaner.mp)
 	entry := checkpoint.NewCheckpointEntry(
 		"", types.BuildTS(1, 0), types.BuildTS(2, 0), checkpoint.ET_Incremental,
@@ -797,7 +797,7 @@ func TestMultiTableGCWithRealCheckpointData(t *testing.T) {
 	dropTS1 := types.BuildTS(20, 0) // Drop timestamp for table1
 
 	// Create batch buffer
-	buffer := containers.NewOneSchemaBatchBuffer(16*mpool.MB, ObjectTableAttrs, ObjectTableTypes, false)
+	buffer := containers.NewOneSchemaBatchBuffer(16*mpool.MB, ObjectTableAttrs, ObjectTableTypes)
 	defer buffer.Close(mp)
 
 	// Create batch

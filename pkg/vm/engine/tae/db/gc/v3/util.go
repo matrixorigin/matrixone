@@ -72,7 +72,7 @@ func MakeLoadFunc(
 
 func MakeGCWindowBuffer(size int) *containers.OneSchemaBatchBuffer {
 	return containers.NewOneSchemaBatchBuffer(
-		size, ObjectTableAttrs, ObjectTableTypes, false,
+		size, ObjectTableAttrs, ObjectTableTypes,
 	)
 }
 

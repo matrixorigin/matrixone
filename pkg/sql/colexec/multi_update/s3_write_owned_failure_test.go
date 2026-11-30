@@ -34,7 +34,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
@@ -46,13 +45,13 @@ func (f *ownershipFailFS) Write(context.Context, fileservice.IOVector) error {
 }
 
 type ownershipTrackingBuffer struct {
-	*containers.BatchFreeList
+	*batch.FreeList
 	onClose func()
 }
 
 func (b *ownershipTrackingBuffer) Close(mp *mpool.MPool) {
 	b.onClose()
-	b.BatchFreeList.Close(mp)
+	b.FreeList.Close(mp)
 }
 
 func TestSortAndSyncDropsTransferredBatchOnWriteError(t *testing.T) {
@@ -80,7 +79,7 @@ func TestSortAndSyncDropsTransferredBatchOnWriteError(t *testing.T) {
 	input.SetRowCount(int(objectio.BlockMaxRows))
 	bats := []*batch.Batch{input}
 	seenClose, retained := false, false
-	buf := &ownershipTrackingBuffer{BatchFreeList: containers.NewBatchFreeList(nil, true)}
+	buf := &ownershipTrackingBuffer{FreeList: batch.NewFreeList()}
 	buf.onClose = func() { seenClose = true; retained = bats[0] != nil }
 	table := &planpb.TableDef{
 		DbName: "ownership_db", Name: "ownership_table",
@@ -105,7 +104,7 @@ func TestSortAndSyncRetainsUntransferredBatchOnWriteError(t *testing.T) {
 	input.SetRowCount(int(objectio.BlockMaxRows))
 	bats := []*batch.Batch{input}
 	seenClose, retained := false, false
-	buf := &ownershipTrackingBuffer{BatchFreeList: containers.NewBatchFreeList(nil, true)}
+	buf := &ownershipTrackingBuffer{FreeList: batch.NewFreeList()}
 	buf.onClose = func() { seenClose = true; retained = bats[0] != nil }
 	table := &planpb.TableDef{
 		DbName: "ownership_db", Name: "ownership_table",
@@ -159,8 +158,8 @@ func TestPersistentSinkerResetRetriesOrReconstructs(t *testing.T) {
 			failed := colexec.NewCNS3DataWriter(proc.Mp(), fs, table, 1, false)
 			writer := &s3WriterDelegate{
 				insertSinkers: []*colexec.CNS3Writer{first, failed},
-				insertFreeLists: []*containers.BatchFreeList{
-					containers.NewBatchFreeList(nil, true), containers.NewBatchFreeList(nil, true),
+				insertFreeLists: []*batch.FreeList{
+					batch.NewFreeList(), batch.NewFreeList(),
 				},
 				updateCtxs: []*MultiUpdateCtx{
 					{TableDef: table, InsertCols: []int{0}}, {TableDef: table, InsertCols: []int{0}},

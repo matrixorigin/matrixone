@@ -29,12 +29,12 @@ import (
 )
 
 type fetchTrackingBuffer struct {
-	*containers.BatchFreeList
+	*batch.FreeList
 	last *batch.Batch
 }
 
 func (b *fetchTrackingBuffer) FetchWithTypes(typs []types.Type, mp *mpool.MPool) *batch.Batch {
-	b.last = b.BatchFreeList.FetchWithTypes(typs, mp)
+	b.last = b.FreeList.FetchWithTypes(typs, mp)
 	return b.last
 }
 
@@ -55,13 +55,13 @@ func TestFetchBufferPreExtendFailureReleasesBatch(t *testing.T) {
 			defer mp.Free(filler)
 			attrs := []string{"a", "b", "c"}
 			typs := []types.Type{types.T_int32.ToType(), types.T_int32.ToType(), types.T_int32.ToType()}
-			buf := &fetchTrackingBuffer{BatchFreeList: containers.NewBatchFreeList(typs, true)}
+			buf := &fetchTrackingBuffer{FreeList: batch.NewFreeList()}
 			if tc.reuse {
 				bat := buf.FetchWithTypes(typs, mp)
 				require.NoError(t, bat.Vecs[0].PreExtend(objectio.BlockMaxRows, mp))
 				buf.Putback(bat, mp)
 			}
-			sinker := NewSinker(-1, attrs, typs, nil, mp, nil, WithOffHeap(), WithBuffer(buf, true))
+			sinker := NewSinker(-1, attrs, typs, nil, mp, nil, WithBuffer(buf, true))
 			defer sinker.Close()
 			if tc.throughWrite {
 				input := testutils.MockBatch(typs, 100, -1, nil)
