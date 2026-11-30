@@ -617,6 +617,16 @@ where relname in (select index_table_name from mo_catalog.mo_indexes where name=
 analyze table bounded_top;
 -- @regex("approx_count_distinct", true)
 ➤ approx_count_distinct(id)[-5,64,0]  ¦  approx_count_distinct(a)[-5,64,0]  ¦  approx_count_distinct(b)[-5,64,0]  ¦  approx_count_distinct(payload)[-5,64,0]  𝄀
+select id from bounded_top force index(ix_bounded) order by a,b,id limit 3 offset 1;
+➤ id[4,32,0]  𝄀
+2  𝄀
+3  𝄀
+4
+select t.id from bounded_top t force index for order by(ix_bounded)
+join (select 9 as id union all select 12) j on t.id=j.id
+order by t.a,t.b,t.id limit 1;
+➤ id[4,32,0]  𝄀
+9
 explain select id,payload from bounded_top force index(ix_bounded) where a=1 order by b,id limit 2 offset 1;
 -- @regex("Index Table Scan.*ix_bounded", true)
 -- @regex("Limit: 3(?![0-9])", true)
@@ -761,7 +771,7 @@ select id,payload from bounded_top ignore index(ix_bounded) where a=3 order by b
 12  ¦  -20
 set @k=null;
 execute bounded_key using @k;
-➤ id[4,32,0]  ¦  payload[4,32,0]  𝄀
+➤ id[4,32,0]  ¦  payload[4,32,0]
 set @k=1;
 execute bounded_key using @k;
 ➤ id[4,32,0]  ¦  payload[4,32,0]  𝄀
