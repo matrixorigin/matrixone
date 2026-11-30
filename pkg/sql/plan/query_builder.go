@@ -4240,6 +4240,19 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			colRefCnt[autoIncrementRef]++
 			colRefCnt[autoIncrementGeneratedRef]++
 		}
+		var admissionCols []*plan.ColRef
+		if ref := node.PreInsertUkCtx.InsertAdmitted; ref != nil {
+			admissionCols = append(admissionCols, ref)
+		}
+		for _, fk := range node.PreInsertUkCtx.InsertForeignKeys {
+			for i := range fk.OfferedCols {
+				admissionCols = append(admissionCols, &fk.OfferedCols[i])
+			}
+		}
+		for _, ref := range admissionCols {
+			colRefCnt[[2]int32{ref.RelPos, ref.ColPos}]++
+		}
+
 		var pkRef [2]int32
 		if node.PreInsertUkCtx.OdkuTargetArbitration {
 			pkRef = [2]int32{childTag, node.PreInsertUkCtx.PkColumn}
@@ -4262,6 +4275,13 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		childRemapping, err := builder.remapAllColRefs(node.Children[0], step, colRefCnt, colRefBool, sinkColRef)
 		if err != nil {
 			return nil, err
+		}
+
+		for _, admission := range admissionCols {
+			colRefCnt[[2]int32{admission.RelPos, admission.ColPos}]--
+			if err := builder.remapSingleColRef(admission, childRemapping.globalToLocal, &remapInfo); err != nil {
+				return nil, err
+			}
 		}
 
 		for _, exprs := range node.PreInsertUkCtx.KeyDiagnosticExprs {

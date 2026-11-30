@@ -1,0 +1,176 @@
+drop database if exists insert_ignore_constraint_actions;
+create database insert_ignore_constraint_actions;
+use insert_ignore_constraint_actions;
+create table ig_action(id int primary key, v int, key(v), constraint positive_v check(v > 0));
+insert into ig_action values (1,3);
+insert ignore into ig_action values (1,7),(1,1),(1,9),(2,3),(2,2),(2,7)
+on duplicate key update v=values(v)-v;
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  3819  ¦  Check constraint 'positive_v' is violated  𝄀
+Warning  ¦  3819  ¦  Check constraint 'positive_v' is violated
+select id,v from ig_action order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  5  𝄀
+2  ¦  4
+insert ignore into ig_action values (1,-1),(3,3) on duplicate key update v=10;
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  3819  ¦  Check constraint 'positive_v' is violated
+select id,v from ig_action order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  5  𝄀
+2  ¦  4  𝄀
+3  ¦  3
+insert ignore into ig_action values (1,8),(1,1),(1,10)
+on duplicate key update v=(select values(v)-ig_action.v);
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  3819  ¦  Check constraint 'positive_v' is violated
+select id,v from ig_action where id=1;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  7
+drop table ig_action;
+create table pa(id int primary key);
+insert into pa values(1),(2),(3);
+create table childx(id int primary key, u int unique, pid int, v int, key(pid), foreign key(pid) references pa(id));
+insert into childx values(1,11,1,0);
+insert ignore into childx values(1,11,9,6),(1,11,1,1),(1,11,1,1),(2,22,2,0) on duplicate key update pid=pid+values(v),v=v+1;
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  1452  ¦  Cannot add or update a child row: a foreign key constraint fails
+select 'computed_fk',id,u,pid,v from childx order by id;
+➤ computed_fk[12,11,0]  ¦  id[4,32,0]  ¦  u[4,32,0]  ¦  pid[4,32,0]  ¦  v[4,32,0]  𝄀
+computed_fk  ¦  1  ¦  11  ¦  3  ¦  2  𝄀
+computed_fk  ¦  2  ¦  22  ¦  2  ¦  0
+insert ignore into childx values(4,33,9,0),(5,33,1,0),(6,33,9,1) on duplicate key update v=v+1;
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  1452  ¦  Cannot add or update a child row: a foreign key constraint fails
+select 'fresh_conflict',id,u,pid,v from childx where u=33;
+➤ fresh_conflict[12,14,0]  ¦  id[4,32,0]  ¦  u[4,32,0]  ¦  pid[4,32,0]  ¦  v[4,32,0]  𝄀
+fresh_conflict  ¦  5  ¦  33  ¦  1  ¦  1
+insert ignore into childx values(7,77,NULL,1);
+select 'null_fk',id,pid,v from childx where id=7;
+➤ null_fk[12,7,0]  ¦  id[4,32,0]  ¦  pid[4,32,0]  ¦  v[4,32,0]  𝄀
+null_fk  ¦  7  ¦  null  ¦  1
+set foreign_key_checks=0;
+insert into childx values(8,88,99,0);
+set foreign_key_checks=1;
+insert ignore into childx values(8,88,99,0) on duplicate key update pid=values(pid),v=v+1;
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]
+select 'historic',id,pid,v from childx where id=8;
+➤ historic[12,8,0]  ¦  id[4,32,0]  ¦  pid[4,32,0]  ¦  v[4,32,0]  𝄀
+historic  ¦  8  ¦  99  ¦  1
+insert into childx values(1,11,9,0),(9,99,2,0) on duplicate key update pid=values(pid);
+Cannot add or update a child row: a foreign key constraint fails
+select 'strict_sibling',count(*) from childx where id=9;
+➤ strict_sibling[12,14,0]  ¦  count(*)[-5,64,0]  𝄀
+strict_sibling  ¦  0
+start transaction;
+insert into pa values(10);
+insert ignore into childx values(1,11,10,0) on duplicate key update pid=values(pid);
+select 'uncommitted_parent',pid from childx where id=1;
+➤ uncommitted_parent[12,18,0]  ¦  pid[4,32,0]  𝄀
+uncommitted_parent  ¦  10
+rollback;
+select 'after_rollback',pid from childx where id=1;
+➤ after_rollback[12,14,0]  ¦  pid[4,32,0]  𝄀
+after_rollback  ¦  3
+prepare s from 'insert ignore into childx values(1,11,?,0) on duplicate key update pid=values(pid)';
+set @n=20;
+execute s using @n;
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  1452  ¦  Cannot add or update a child row: a foreign key constraint fails
+insert into pa values(20);
+execute s using @n;
+select 'prepared_second',pid from childx where id=1;
+➤ prepared_second[12,15,0]  ¦  pid[4,32,0]  𝄀
+prepared_second  ¦  20
+deallocate prepare s;
+insert ignore into childx values(2,22,1,1),(2,22,1,7),(2,22,1,-1),(12,112,2,0)
+on duplicate key update pid=(select childx.pid+values(v)),v=v+1;
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  1452  ¦  Cannot add or update a child row: a foreign key constraint fails
+select id,pid,v from childx where id in (2,12) order by id;
+➤ id[4,32,0]  ¦  pid[4,32,0]  ¦  v[4,32,0]  𝄀
+2  ¦  2  ¦  2  𝄀
+12  ¦  2  ¦  0
+create table keyless(pid int, v int, foreign key(pid) references pa(id));
+prepare nk from 'insert ignore into keyless values(99,0),(?,1) on duplicate key update v=?';
+set @fk=1, @unused=9;
+execute nk using @fk,@unused;
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  1452  ¦  Cannot add or update a child row: a foreign key constraint fails
+select pid,v from keyless;
+➤ pid[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  1
+deallocate prepare nk;
+create table pk_action(id int primary key, v int, pid int, foreign key(pid) references pa(id));
+insert into pk_action values(1,1,1);
+insert ignore into pk_action values(1,1,99),(2,4,99),(2,5,98),(2,10,1),(2,1,99),(3,1,99)
+on duplicate key update v=v+values(v);
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  1452  ¦  Cannot add or update a child row: a foreign key constraint fails  𝄀
+Warning  ¦  1452  ¦  Cannot add or update a child row: a foreign key constraint fails  𝄀
+Warning  ¦  1452  ¦  Cannot add or update a child row: a foreign key constraint fails
+select id,v,pid from pk_action order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  ¦  pid[4,32,0]  𝄀
+1  ¦  2  ¦  1  𝄀
+2  ¦  11  ¦  1
+insert ignore into pk_action values(4,7,99),(4,10,1),(4,1,99),(4,9,1),(4,1,1)
+on duplicate key update pid=pid+values(v),v=v+1;
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  1452  ¦  Cannot add or update a child row: a foreign key constraint fails  𝄀
+Warning  ¦  1452  ¦  Cannot add or update a child row: a foreign key constraint fails
+select id,v,pid from pk_action where id=4;
+➤ id[4,32,0]  ¦  v[4,32,0]  ¦  pid[4,32,0]  𝄀
+4  ¦  12  ¦  3
+create table composite_parent(a int, b int, primary key(a,b));
+insert into composite_parent values(1,2);
+create table composite_child(id int primary key,a int,b int,foreign key(a,b) references composite_parent(a,b));
+insert into composite_child values(1,1,2);
+insert ignore into composite_child values(1,3,4),(2,3,NULL),(3,1,2) on duplicate key update a=values(a),b=values(b);
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  1452  ¦  Cannot add or update a child row: a foreign key constraint fails
+select 'composite',id,a,b from composite_child order by id;
+➤ composite[12,9,0]  ¦  id[4,32,0]  ¦  a[4,32,0]  ¦  b[4,32,0]  𝄀
+composite  ¦  1  ¦  1  ¦  2  𝄀
+composite  ¦  2  ¦  3  ¦  null  𝄀
+composite  ¦  3  ¦  1  ¦  2
+create table ai(id int auto_increment primary key,u int unique,v int check(v>0),pid int,foreign key(pid) references pa(id));
+insert ignore into ai(u,v,pid) values(1,-2,9),(2,2,1),(1,1,9),(2,1,1),(4,1,2);
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  3819  ¦  Check constraint 'ai_chk_1' is violated  𝄀
+Warning  ¦  1452  ¦  Cannot add or update a child row: a foreign key constraint fails  𝄀
+Warning  ¦  1062  ¦  Duplicate entry '2' for key 'u'
+select 'ai_fks',id,u,v,pid from ai order by id;
+➤ ai_fks[12,6,0]  ¦  id[4,32,0]  ¦  u[4,32,0]  ¦  v[4,32,0]  ¦  pid[4,32,0]  𝄀
+ai_fks  ¦  1  ¦  2  ¦  2  ¦  1  𝄀
+ai_fks  ¦  2  ¦  4  ¦  1  ¦  2
+select 'ai_last',last_insert_id();
+➤ ai_last[12,7,0]  ¦  last_insert_id()[-5,64,0]  𝄀
+ai_last  ¦  1
+insert into ai(u,v,pid) values(5,1,2);
+select 'ai_next',id from ai where u=5;
+➤ ai_next[12,7,0]  ¦  id[4,32,0]  𝄀
+ai_next  ¦  6
+create table ai_one(id int auto_increment primary key,v int check(v>0));
+insert ignore into ai_one(v) values(-1),(5),(-2),(7);
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  3819  ¦  Check constraint 'ai_one_chk_1' is violated  𝄀
+Warning  ¦  3819  ¦  Check constraint 'ai_one_chk_1' is violated
+select 'one',id,v from ai_one order by id;
+➤ one[12,3,0]  ¦  id[4,32,0]  ¦  v[4,32,0]  𝄀
+one  ¦  1  ¦  5  𝄀
+one  ¦  2  ¦  7
+drop database insert_ignore_constraint_actions;
