@@ -4672,6 +4672,9 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 		ReCalcNodeStats(rootID, builder, true, false, true)
 		rootID = builder.pushdownSemiAntiJoins(rootID)
 		rootID = builder.removeImpliedSemiJoins(rootID)
+		if builder.groupUnequalWitnesses(rootID) {
+			ReCalcNodeStats(rootID, builder, true, false, true)
+		}
 		// Keep qualification as SEMI through join ordering and pushdown before
 		// carrying its grouped measure through the surviving dimension joins.
 		if builder.reuseGroupedMeasures(rootID) {
