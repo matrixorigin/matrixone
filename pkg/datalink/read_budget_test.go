@@ -30,20 +30,20 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
-	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
-func readTestProcess(t *testing.T, fs fileservice.FileService, ctx context.Context) *process.Process {
-	t.Helper()
-	proc := testutil.NewProc(t)
-	proc.Base.SessionInfo.Account, proc.Base.SessionInfo.Role = "sys", "moadmin"
-	proc.Base.FileService = fs
-	proc.Ctx = ctx
-	return proc
+func readTestProcess(ctx context.Context, fs fileservice.FileService) *process.Process {
+	return &process.Process{
+		Ctx: ctx,
+		Base: &process.BaseProcess{
+			FileService: fs,
+			SessionInfo: process.SessionInfo{Account: "sys", Role: "moadmin"},
+		},
+	}
 }
 
 func TestStalledLocalReadsLeaveOtherFilesAvailable(t *testing.T) {
@@ -57,7 +57,7 @@ func TestStalledLocalReadsLeaveOtherFilesAvailable(t *testing.T) {
 		defer stop()
 		caller, cancel := context.WithCancel(ctx)
 		defer cancel()
-		proc := readTestProcess(t, nil, caller)
+		proc := readTestProcess(caller, nil)
 		p := perProviderReads
 		blocked := make(chan struct{})
 		unblock := sync.OnceFunc(func() { close(blocked) })
@@ -106,7 +106,7 @@ func TestStalledLocalReadsLeaveOtherFilesAvailable(t *testing.T) {
 			t.Fatal("stalled readers released admission before I/O finished")
 		}
 
-		healthy := readTestProcess(t, nil, ctx)
+		healthy := readTestProcess(ctx, nil)
 		data, err := (Datalink{MoPath: file, Size: -1}).GetBytes(healthy)
 		require.NoError(t, err)
 		require.Equal(t, "healthy", string(data))
@@ -145,7 +145,7 @@ func TestStalledServicesDoNotBlockLocalDatalink(t *testing.T) {
 	defer stop()
 	request, cancel := context.WithCancel(ready)
 	defer cancel()
-	proc := readTestProcess(t, services, request)
+	proc := readTestProcess(request, services)
 	results := make(chan error, n)
 	paths := [...]string{"first:object", "second:object"}
 	for i := range n {
@@ -174,7 +174,7 @@ func TestStalledServicesDoNotBlockLocalDatalink(t *testing.T) {
 
 	path := filepath.Join(t.TempDir(), "data")
 	require.NoError(t, os.WriteFile(path, []byte("local"), 0600))
-	proc = readTestProcess(t, services, ready)
+	proc = readTestProcess(ready, services)
 	data, err := (Datalink{MoPath: path, Size: -1}).GetBytes(proc)
 	require.NoError(t, err)
 	require.Equal(t, "local", string(data))
@@ -208,7 +208,7 @@ func TestStalledProviderLeavesCapacityForAnotherProvider(t *testing.T) {
 	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	proc := readTestProcess(t, fs, ctx)
+	proc := readTestProcess(ctx, fs)
 	results := make(chan error, n)
 	for i := range n {
 		go func() {
@@ -221,7 +221,7 @@ func TestStalledProviderLeavesCapacityForAnotherProvider(t *testing.T) {
 	}
 	other, stop := context.WithTimeout(t.Context(), time.Second)
 	defer stop()
-	data, err := (Datalink{MoPath: "healthy:object", Size: -1}).GetBytes(readTestProcess(t, fs, other))
+	data, err := (Datalink{MoPath: "healthy:object", Size: -1}).GetBytes(readTestProcess(other, fs))
 	require.NoError(t, err)
 	require.Equal(t, "healthy", string(data))
 	require.Len(t, started, n/2)
@@ -258,7 +258,7 @@ func TestResponsiveDatalinkReadsOverlapAndKeepAccounting(t *testing.T) {
 	defer cancel()
 	stats := statistic.NewStatsInfo()
 	counters := new(perfcounter.CounterSet)
-	proc := readTestProcess(t, fs, statistic.ContextWithStatsInfo(perfcounter.WithCounterSet(ctx, counters), stats))
+	proc := readTestProcess(statistic.ContextWithStatsInfo(perfcounter.WithCounterSet(ctx, counters), stats), fs)
 	type outcome struct {
 		value []byte
 		err   error
@@ -289,7 +289,7 @@ func TestResponsiveDatalinkReadsOverlapAndKeepAccounting(t *testing.T) {
 	defer stop()
 	path := filepath.Join(t.TempDir(), "data")
 	require.NoError(t, os.WriteFile(path, []byte("local"), 0600))
-	local, err := (Datalink{MoPath: path, Size: -1}).GetBytes(readTestProcess(t, fs, localCtx))
+	local, err := (Datalink{MoPath: path, Size: -1}).GetBytes(readTestProcess(localCtx, fs))
 	require.NoError(t, err)
 	require.Equal(t, "local", string(local))
 	unblock()
@@ -350,7 +350,7 @@ func TestDetachedReadMergesAccountingBeforeCallerReturns(t *testing.T) {
 				*v.Entries[0].ReadCloserForRead = io.NopCloser(strings.NewReader("object"))
 				return nil
 			}}
-			proc := readTestProcess(t, fs, ctx)
+			proc := readTestProcess(ctx, fs)
 			results := make(chan error, 1)
 			go func() {
 				_, err := (Datalink{MoPath: "shared:object", Size: -1}).GetBytes(proc)

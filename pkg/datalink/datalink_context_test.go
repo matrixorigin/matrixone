@@ -57,7 +57,7 @@ func TestDatalinkReaderOwnsCacheEntryUntilClose(t *testing.T) {
 			*v.Entries[0].ReadCloserForRead = io.NopCloser(strings.NewReader("cached"))
 			return openErr
 		}}
-		r, err := (Datalink{MoPath: "shared:object", Size: 6}).NewReadCloser(readTestProcess(t, fs, t.Context()))
+		r, err := (Datalink{MoPath: "shared:object", Size: 6}).NewReadCloser(readTestProcess(t.Context(), fs))
 		if openErr != nil {
 			require.ErrorIs(t, err, openErr)
 		} else {
@@ -145,7 +145,7 @@ func TestPlainTextCancellationWhileFetchingOrWaitingForConverter(t *testing.T) {
 				*v.Entries[0].ReadCloserForRead = reader
 				return nil
 			}}
-			proc := readTestProcess(t, service, process.WithStatementTimeout(caller, process.StatementTimeoutExecution))
+			proc := readTestProcess(process.WithStatementTimeout(caller, process.StatementTimeoutExecution), service)
 			link := Datalink{Url: &url.URL{Path: "/document.docx"}, MoPath: "documents:document.docx", Size: -1}
 			if phase == "converter admission" {
 				n := int64(perProviderReads)
