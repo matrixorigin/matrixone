@@ -967,7 +967,7 @@ func (s *S3FS) writeObject(ctx context.Context, key string, r io.Reader, body io
 func (s *S3FS) Read(ctx context.Context, vector *IOVector) error {
 	path, err := parseFilePathAtService(vector.FilePath, s.name)
 	if err != nil {
-		return s.readOnce(ctx, vector, nil)
+		return s.readOnce(ctx, vector, readVersion{})
 	}
 	if filePath, file := canonicalFilePath(vector.FilePath, path.File); file != path.File {
 		original := vector.FilePath
@@ -978,7 +978,7 @@ func (s *S3FS) Read(ctx context.Context, vector *IOVector) error {
 	defer s.versions.end(path.File, version)
 	prior := takeStreams(vector)
 	toEnd := readsToEnd(vector)
-	err = s.readOnce(ctx, vector, &version)
+	err = s.readOnce(ctx, vector, version)
 	if !version.changed() || moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
 		restoreStreams(vector, prior)
 		return err
@@ -1059,7 +1059,7 @@ func closeStreams(vector *IOVector, prior []io.ReadCloser) {
 	restoreStreams(vector, prior)
 }
 
-func (s *S3FS) readOnce(ctx context.Context, vector *IOVector, version *readVersion) (err error) {
+func (s *S3FS) readOnce(ctx context.Context, vector *IOVector, version readVersion) (err error) {
 	// A read that fails, or ends without returning, closes the streams it gave its
 	// entries.
 	prior := takeStreams(vector)
@@ -1078,15 +1078,14 @@ func (s *S3FS) readOnce(ctx context.Context, vector *IOVector, version *readVers
 }
 
 // readEntries reads the entries of vector for readOnce.
-func (s *S3FS) readEntries(ctx context.Context, vector *IOVector, version *readVersion) (err error) {
-	if s.diskCache != nil {
-		mark := s.diskCache.readDeletes()
+func (s *S3FS) readEntries(ctx context.Context, vector *IOVector, version readVersion) (err error) {
+	var mark uint64
+	markPending := s.diskCache != nil
+	if markPending {
+		mark = s.diskCache.readDeletes()
 		for i := range vector.Entries {
 			vector.Entries[i].readDeletes = mark
 		}
-		// The fills the read makes are not registered or published after a change of
-		// the object counted since it began.
-		ctx = withDeletesMark(ctx, mark-1)
 	}
 	vector.indexTier = s.indexObject(vector.Policy)
 	// The disk cache's eviction of whole objects says nothing of an object the index-file
@@ -1147,19 +1146,22 @@ func (s *S3FS) readEntries(ctx context.Context, vector *IOVector, version *readV
 		return moerr.NewEmptyVectorNoCtx()
 	}
 	vector.resetCacheAdmission()
-	if _, err := parseFilePathAtService(vector.FilePath, s.name); err != nil {
-		return err
+	// A read that noted a version parsed its path.
+	if version.v == nil {
+		if _, err := parseFilePathAtService(vector.FilePath, s.name); err != nil {
+			return err
+		}
 	}
 
 	// Run queued IOVectorCache updates only after read work succeeds. Deferring
 	// them in registration order runs them in reverse; if one panics or calls
 	// runtime.Goexit, the remaining registered updates still run.
-	var updatesBuf [4]func()
+	var updatesBuf [4]func(context.Context, *ioGeneration)
 	cacheUpdates := updatesBuf[:0]
 	var leading *ioGeneration
 	finishCacheUpdates := func() error {
 		for _, update := range cacheUpdates {
-			defer update()
+			defer update(ctx, leading)
 		}
 		return nil
 	}
@@ -1178,7 +1180,7 @@ func (s *S3FS) readEntries(ctx context.Context, vector *IOVector, version *readV
 			return finishCacheUpdates()
 		}
 
-		cacheUpdates = append(cacheUpdates, func() {
+		cacheUpdates = append(cacheUpdates, func(ctx context.Context, leading *ioGeneration) {
 			t0 := time.Now()
 			LogEvent(ctx, str_update_vector_Caches_begin)
 			if !version.changed() {
@@ -1209,7 +1211,7 @@ read_memory_cache:
 			return finishCacheUpdates()
 		}
 
-		cacheUpdates = append(cacheUpdates, func() {
+		cacheUpdates = append(cacheUpdates, func(ctx context.Context, leading *ioGeneration) {
 			t0 := time.Now()
 			LogEvent(ctx, str_update_memory_cache_begin)
 			version.publish(func() {
@@ -1228,6 +1230,12 @@ read_memory_cache:
 	}
 
 read_disk_cache:
+	if markPending {
+		markPending = false
+		// The fills the read makes are not registered or published after a change of
+		// the object counted since it began.
+		ctx = withDeletesMark(ctx, mark-1)
+	}
 	if !decodePrepared {
 		decodePrepared = true
 		finishDecode, fillTicket, fillAttempted, err = s.prepareSharedDecodeForRead(vector)
@@ -1300,7 +1308,7 @@ read_disk_cache:
 
 		// try to cache IOEntry if not caching the full file, in the disk cache only
 		if vector.Policy.CacheIOEntry() && s.tierOf(vector.Policy) == diskTier {
-			cacheUpdates = append(cacheUpdates, func() {
+			cacheUpdates = append(cacheUpdates, func(ctx context.Context, _ *ioGeneration) {
 				t0 := time.Now()
 				LogEvent(ctx, str_update_disk_cache_Caches_begin)
 				_ = s.diskCache.Update(ctx, vector, true)
@@ -2478,13 +2486,22 @@ func (s *S3FS) clearForWrite(ctx context.Context, filePath, file string) error {
 const objectVersionStripes = 64
 
 // objectVersions holds, by path at the service, the version of each object a read, a
-// write or a delete is under way for.
+// write or a delete is under way for, and of up to objectVersionsIdle objects of each
+// stripe no read or change holds.
 type objectVersions struct {
 	stripes [objectVersionStripes]struct {
 		mu sync.Mutex
 		m  map[string]*objectVersion
 	}
 }
+
+// objectVersionsIdle is the number of versions of a stripe kept while no read or change
+// holds them.
+const objectVersionsIdle = 16
+
+// objectVersionsIdleScan is the number of versions a hold of a new path looks at for one
+// it can take over.
+const objectVersionsIdleScan = 4
 
 // objectVersion counts the changes (writes and deletes) of an object and the changes of
 // it under way.
@@ -2495,7 +2512,8 @@ type objectVersion struct {
 	holds int
 }
 
-// readVersion is an object's change count a read noted.
+// readVersion is an object's change count a read noted. The zero readVersion is of no
+// object.
 type readVersion struct {
 	v       *objectVersion
 	changes uint64
@@ -2504,7 +2522,30 @@ type readVersion struct {
 // objectVersionKey returns the key of the object at path: the path as its object
 // storage key spells it.
 func objectVersionKey(path string) string {
+	if isObjectVersionKey(path) {
+		return path
+	}
 	return strings.TrimLeft(pathpkg.Clean(path), "/")
+}
+
+// isObjectVersionKey reports whether path is spelled as objectVersionKey spells it: not
+// empty, with no leading or trailing slash, no empty element and no "." or ".." element.
+func isObjectVersionKey(path string) bool {
+	if path == "" || path[0] == '/' || path[len(path)-1] == '/' {
+		return false
+	}
+	start := 0
+	for i := 0; i <= len(path); i++ {
+		if i < len(path) && path[i] != '/' {
+			continue
+		}
+		switch path[start:i] {
+		case "", ".", "..":
+			return false
+		}
+		start = i + 1
+	}
+	return true
 }
 
 // canonicalFilePath returns filePath, whose file at the service is file, with that file
@@ -2527,7 +2568,25 @@ func (o *objectVersions) hold(path string) *objectVersion {
 		if st.m == nil {
 			st.m = make(map[string]*objectVersion)
 		}
-		v = new(objectVersion)
+		if len(st.m) >= objectVersionsIdle {
+			// A version no read or change holds is taken over, counted from zero.
+			scanned := 0
+			for key, idle := range st.m {
+				if idle.holds == 0 {
+					delete(st.m, key)
+					idle.changes.Store(0)
+					idle.changing.Store(0)
+					v = idle
+					break
+				}
+				if scanned++; scanned == objectVersionsIdleScan {
+					break
+				}
+			}
+		}
+		if v == nil {
+			v = new(objectVersion)
+		}
 		st.m[path] = v
 	}
 	v.holds++
@@ -2539,7 +2598,7 @@ func (o *objectVersions) release(path string, v *objectVersion) {
 	st := &o.stripes[maphash.String(objectDeletesSeed, path)%objectVersionStripes]
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	if v.holds--; v.holds == 0 {
+	if v.holds--; v.holds == 0 && len(st.m) > objectVersionsIdle {
 		delete(st.m, path)
 	}
 }
@@ -2571,9 +2630,9 @@ func (o *objectVersions) changeEnd(path string, v *objectVersion) {
 }
 
 // changed reports whether a change of the object was counted since r was noted or is
-// under way. A nil r never changes.
-func (r *readVersion) changed() bool {
-	if r == nil {
+// under way. The zero r never changes.
+func (r readVersion) changed() bool {
+	if r.v == nil {
 		return false
 	}
 	return r.v.changes.Load() != r.changes || r.v.changing.Load() > 0
@@ -2582,9 +2641,9 @@ func (r *readVersion) changed() bool {
 // publish runs publish unless the object changed since r was noted, and then runs undo
 // when the object changed while publish ran. A change counts its start before it removes
 // the object from the caches, so a publication either precedes that removal or is
-// undone. A nil r runs publish.
-func (r *readVersion) publish(publish, undo func()) {
-	if r == nil {
+// undone. The zero r runs publish.
+func (r readVersion) publish(publish, undo func()) {
+	if r.v == nil {
 		publish()
 		return
 	}

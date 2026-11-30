@@ -6694,3 +6694,13 @@ func TestMemoryCacheCallbackReadsItsRange(t *testing.T) {
 		})
 	}
 }
+
+func TestObjectVersionKeySpellsCleanedPath(t *testing.T) {
+	for _, p := range []string{
+		"a", "a/b", "./a", "a//b", "/a", "//a", "a/", "a/./b", "a/../b", "..", ".", "",
+		"a..b", ".a", "a/.b", "a/b..", "../a", "a/..", "a/b/.", "...",
+	} {
+		want := strings.TrimLeft(path.Clean(p), "/")
+		require.Equal(t, want, objectVersionKey(p), "path %q", p)
+	}
+}
