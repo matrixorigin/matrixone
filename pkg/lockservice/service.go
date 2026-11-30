@@ -3460,9 +3460,8 @@ func (m *lockTableHolders) set(group uint32, id uint64, new lockTable) lockTable
 	if result.changed {
 		m.version.Add(1)
 	}
-	// Closing can synchronously publish into the bounded waiter-event queue.
-	// The holder mutation and version publication must therefore complete
-	// before lifecycle callbacks run and potentially re-enter table lookup.
+	// Publish the holder update before closing the old table. Its
+	// notifications can resume callbacks that look up the current binding.
 	if result.toClose != nil {
 		result.toClose.close(closeReasonBindChanged)
 	}
@@ -3558,9 +3557,8 @@ func (m *lockTableHolders) detachWithFilter(
 }
 
 func closeLockTables(removed []lockTable, reason closeReason) {
-	// No holder lock is retained across table.close. An event consumer may
-	// need the same holder to finish the callback that frees event-queue
-	// capacity.
+	// Close outside the holder lock so waiter callbacks can look up the
+	// current table.
 	for _, table := range removed {
 		table.close(reason)
 	}
