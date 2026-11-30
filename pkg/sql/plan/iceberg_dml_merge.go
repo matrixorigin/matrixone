@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	icebergapi "github.com/matrixorigin/matrixone/pkg/iceberg/api"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
@@ -319,7 +320,7 @@ func icebergMergeMatchedSelectExprs(ctx CompilerContext, target icebergDeleteTar
 			if col == nil || col.Hidden || col.Name == catalog.Row_ID || col.Name == catalog.ExternalFilePath {
 				continue
 			}
-			if expr, ok := updates[strings.ToLower(col.Name)]; ok {
+			if expr, ok := updates[sqlcompat.ToLower(col.Name)]; ok {
 				out = append(out, tree.SelectExpr{Expr: expr})
 				continue
 			}
@@ -354,7 +355,7 @@ func icebergMergeInsertSelectExprs(ctx CompilerContext, target icebergDeleteTarg
 	}
 	out := make([]tree.SelectExpr, 0, len(visibleCols))
 	for _, col := range visibleCols {
-		out = append(out, tree.SelectExpr{Expr: valuesByColumn[strings.ToLower(col.Name)]})
+		out = append(out, tree.SelectExpr{Expr: valuesByColumn[sqlcompat.ToLower(col.Name)]})
 	}
 	return out, nil
 }
@@ -383,7 +384,7 @@ func icebergMergeInsertExprMap(ctx CompilerContext, target icebergDeleteTarget, 
 			return nil, moerr.NewNotSupportedf(ctx.GetContext(), "Iceberg MERGE INSERT without a column list requires values for every target column: values=%d columns=%d", len(clause.InsertValues), len(visibleCols))
 		}
 		for idx, col := range visibleCols {
-			out[strings.ToLower(col.Name)] = clause.InsertValues[idx]
+			out[sqlcompat.ToLower(col.Name)] = clause.InsertValues[idx]
 		}
 		return out, nil
 	}
@@ -392,10 +393,10 @@ func icebergMergeInsertExprMap(ctx CompilerContext, target icebergDeleteTarget, 
 	}
 	validCols := make(map[string]string, len(visibleCols))
 	for _, col := range visibleCols {
-		validCols[strings.ToLower(col.Name)] = col.Name
+		validCols[sqlcompat.ToLower(col.Name)] = col.Name
 	}
 	for idx, ident := range clause.InsertColumns {
-		colKey := strings.ToLower(strings.TrimSpace(string(ident)))
+		colKey := sqlcompat.ToLower(strings.TrimSpace(string(ident)))
 		if colKey == "" {
 			return nil, moerr.NewInvalidInput(ctx.GetContext(), "Iceberg MERGE INSERT column name is empty")
 		}
@@ -408,7 +409,7 @@ func icebergMergeInsertExprMap(ctx CompilerContext, target icebergDeleteTarget, 
 		out[colKey] = clause.InsertValues[idx]
 	}
 	for _, col := range visibleCols {
-		colKey := strings.ToLower(col.Name)
+		colKey := sqlcompat.ToLower(col.Name)
 		if _, ok := out[colKey]; ok {
 			continue
 		}
@@ -430,7 +431,7 @@ func icebergMergeUpdateExprMap(ctx CompilerContext, target icebergDeleteTarget, 
 		if col == nil || col.Hidden || col.Name == catalog.Row_ID || col.Name == catalog.ExternalFilePath {
 			continue
 		}
-		validCols[strings.ToLower(col.Name)] = col.Name
+		validCols[sqlcompat.ToLower(col.Name)] = col.Name
 	}
 	updates := make(map[string]tree.Expr, len(exprs))
 	for _, assignment := range exprs {
@@ -441,10 +442,10 @@ func icebergMergeUpdateExprMap(ctx CompilerContext, target icebergDeleteTarget, 
 		if name == nil {
 			return nil, moerr.NewInvalidInput(ctx.GetContext(), "Iceberg MERGE UPDATE assignment is missing a column name")
 		}
-		if tbl := strings.TrimSpace(name.TblName()); tbl != "" && !strings.EqualFold(tbl, qualifier) && !strings.EqualFold(tbl, target.tableName) {
+		if tbl := strings.TrimSpace(name.TblName()); tbl != "" && !sqlcompat.EqualFold(tbl, qualifier) && !sqlcompat.EqualFold(tbl, target.tableName) {
 			return nil, moerr.NewNotSupported(ctx.GetContext(), "Iceberg MERGE UPDATE assignment references a different target table")
 		}
-		colKey := strings.ToLower(strings.TrimSpace(name.ColName()))
+		colKey := sqlcompat.ToLower(strings.TrimSpace(name.ColName()))
 		if colKey == "" {
 			return nil, moerr.NewInvalidInput(ctx.GetContext(), "Iceberg MERGE UPDATE assignment is missing a column name")
 		}

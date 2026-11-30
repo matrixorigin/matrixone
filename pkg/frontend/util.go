@@ -412,7 +412,7 @@ func storedProcedureVariableExists(ctx context.Context, name string) bool {
 	if !ok || scopes == nil {
 		return false
 	}
-	name = strings.ToLower(name)
+	name = sqlcompat.ToLower(name)
 	for i := len(*scopes) - 1; i >= 0; i-- {
 		if _, ok := (*scopes)[i][name]; ok {
 			return true

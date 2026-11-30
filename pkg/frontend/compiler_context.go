@@ -919,7 +919,7 @@ func resolveStoredProcedureVariable(ctx context.Context, varName string) (interf
 	if !ok {
 		return nil, false
 	}
-	name := strings.ToLower(varName)
+	name := sqlcompat.ToLower(varName)
 	for i := len(*tmpScope) - 1; i >= 0; i-- {
 		if val, ok := (*tmpScope)[i][name]; ok {
 			return val, true

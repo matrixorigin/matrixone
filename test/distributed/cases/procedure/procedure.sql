@@ -181,4 +181,18 @@ call test_sql_mode_pipes();
 drop procedure test_sql_mode_pipes;
 set sql_mode = default;
 
+-- @case
+-- @desc:SQL variable, parameter, and prepared statement names follow 4.2 case rules
+-- @label:bvt
+create procedure test_case_params(in `Ɤ` int, in `ɤ` int, out r int) 'begin set r = `Ɤ` * 100 + `ɤ`; end';
+set @`Ɤ` = 17, @`ɤ` = 18;
+call test_case_params(@`Ɤ`, @`ɤ`, @r);
+prepare `Ɤ` from 'select @r as answer';
+prepare `ɤ` from 'select 18 as answer';
+execute `Ɤ`;
+deallocate prepare `Ɤ`;
+execute `ɤ`;
+deallocate prepare `ɤ`;
+drop procedure test_case_params;
+
 drop database if exists procedure_test;
