@@ -218,9 +218,8 @@ So nothing waits in a cycle, whatever callers do.
 ## Compatibility and operations
 
 - No persisted data format changes. Range files are named so that one name cannot belong
-  to two objects; range files named by main are still read. Whole objects cached by main
-  under the whole-file name are removed at startup, so the table-data cache starts cold
-  after an upgrade and refills on use.
+  to two objects. A cache file not named so (one cached by main) is removed at startup,
+  so the table-data cache starts cold after an upgrade and refills on use.
 - New setting: `object-storage-memory`. Settings made pointless (e.g. the extra-wait
   setting) are accepted and ignored, with a log.
 - Metrics: the server's room and memory by class; the publisher's queue depth and waits;

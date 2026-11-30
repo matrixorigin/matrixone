@@ -330,7 +330,7 @@ func TestDiskCacheCloseDrainsQueuedFileFinalize(t *testing.T) {
 
 func TestDiskCacheCloseOwnsAsyncLoaderGeneration(t *testing.T) {
 	dir := t.TempDir()
-	diskPath := filepath.Join(dir, diskCacheShard("foo"), "0-3foo"+cacheFileSuffix)
+	diskPath := filepath.Join(dir, diskCacheShard("foo"), rangeFilePrefix+"0-3"+rangeFileSeparator+"foo"+cacheFileSuffix)
 	require.NoError(t, os.MkdirAll(filepath.Dir(diskPath), 0o755))
 	require.NoError(t, os.WriteFile(diskPath, []byte("old"), 0o644))
 

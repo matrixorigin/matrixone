@@ -279,14 +279,15 @@ func newDiskCache(
 	return ret, nil
 }
 
-// loadFile indexes the cache file at diskPath found at startup, unless its object was
+// loadFile indexes the range file at diskPath found at startup, unless its object was
 // deleted while the cache loads: the delete may have missed a file not yet indexed, so the
 // file is removed instead (see removeLoadedFile). A delete after the file is indexed finds
-// it.
+// it. A file not named as a range file of its size is removed.
 func (d *DiskCache) loadFile(ctx context.Context, diskPath string, info fs.FileInfo) {
-	objectPath := diskPath
-	if key, _, _, ok := parseRangeFile(d.path, diskPath, info.Size()); ok {
-		objectPath = key
+	objectPath, _, _, ok := parseRangeFile(d.path, diskPath, info.Size())
+	if !ok {
+		_ = os.Remove(diskPath)
+		return
 	}
 	runPathHook(d.hooks.beforeLoadFile, diskPath)
 	if !d.indexLoadedFile(ctx, objectPath, diskPath, info) {
@@ -453,11 +454,6 @@ func (d *DiskCache) loadCache(ctx context.Context) {
 
 		} else {
 			// plain files
-			if d.isOldWholeFile(path) {
-				_ = os.Remove(path)
-				numDeleted++
-				return nil
-			}
 			if !strings.HasSuffix(entry.Name(), cacheFileSuffix) {
 				// not cache file
 				if strings.HasSuffix(entry.Name(), cacheFileTempSuffix) {
@@ -515,19 +511,6 @@ func (d *DiskCache) loadCache(ctx context.Context) {
 		zap.Any("target", target),
 	)
 
-}
-
-// isOldWholeFile reports whether the file at diskPath is a whole-object cache file of an
-// earlier version: "full" and the object path, in a shard directory or the cache's.
-func (d *DiskCache) isOldWholeFile(diskPath string) bool {
-	rel, err := filepath.Rel(d.path, diskPath)
-	if err != nil {
-		return false
-	}
-	if shard, rest, ok := strings.Cut(rel, string(filepath.Separator)); ok && isDiskCacheShard(shard) {
-		rel = rest
-	}
-	return strings.HasPrefix(rel, "full") && strings.HasSuffix(rel, cacheFileSuffix)
 }
 
 var _ IOVectorCache = new(DiskCache)
@@ -1654,9 +1637,7 @@ func (d *DiskCache) objectKey(filePath string) string {
 }
 
 // parseRangeFile returns the object key, offset and size of the range file at diskPath
-// under the cache directory root, whose length is length. A file named before range
-// files had a prefix has its size digits run into the object path, so its size is the
-// prefix of them that equals the file's length.
+// under the cache directory root, whose length is length.
 func parseRangeFile(root, diskPath string, length int64) (key string, offset, size int64, ok bool) {
 	rel, err := filepath.Rel(root, diskPath)
 	if err != nil {
@@ -1666,29 +1647,11 @@ func parseRangeFile(root, diskPath string, length int64) (key string, offset, si
 	if !cut || !isDiskCacheShard(shard) || !strings.HasSuffix(name, cacheFileSuffix) {
 		return "", 0, 0, false
 	}
-	if rest, ok := strings.CutPrefix(name, rangeFilePrefix); ok {
-		return parseNamedRange(root, shard, rest, length)
-	}
-	dash := strings.IndexByte(name, '-')
-	if dash <= 0 {
+	rest, ok := strings.CutPrefix(name, rangeFilePrefix)
+	if !ok {
 		return "", 0, 0, false
 	}
-	offset, err = strconv.ParseInt(name[:dash], 10, 64)
-	if err != nil {
-		return "", 0, 0, false
-	}
-	digits := name[dash+1:]
-	for i := 1; i <= len(digits) && digits[i-1] >= '0' && digits[i-1] <= '9'; i++ {
-		size, err = strconv.ParseInt(digits[:i], 10, 64)
-		if err != nil || size > length {
-			break
-		}
-		object := strings.TrimSuffix(digits[i:], cacheFileSuffix)
-		if size == length && object != "" && diskCacheShard(fromOSPath(object)) == shard {
-			return filepath.Join(root, shard, digits[i:]), offset, size, true
-		}
-	}
-	return "", 0, 0, false
+	return parseNamedRange(root, shard, rest, length)
 }
 
 // parseNamedRange parses rest, the name of a range file in shard after rangeFilePrefix:
@@ -1736,7 +1699,7 @@ func (c *cachedRanges) add(root, diskPath string) {
 	}
 	if rel, err := filepath.Rel(root, diskPath); err != nil {
 		return
-	} else if _, name, _ := strings.Cut(rel, string(filepath.Separator)); name == "" || !strings.HasPrefix(name, rangeFilePrefix) && (name[0] < '0' || name[0] > '9') {
+	} else if _, name, _ := strings.Cut(rel, string(filepath.Separator)); !strings.HasPrefix(name, rangeFilePrefix) {
 		return
 	}
 	info, err := os.Stat(diskPath)

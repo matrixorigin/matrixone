@@ -2489,12 +2489,18 @@ func TestFillsStartInOrder(t *testing.T) {
 	require.Equal(t, want, rec.keys)
 }
 
-// oldWholeFiles returns the files under dir named as whole objects were before.
-func oldWholeFiles(t *testing.T, d *DiskCache) []string {
+// unnamedRangeFiles returns the cache files under the directory of d not named as range
+// files of their size.
+func unnamedRangeFiles(t *testing.T, d *DiskCache) []string {
 	var found []string
 	require.NoError(t, filepath.WalkDir(d.path, func(path string, entry os.DirEntry, err error) error {
 		require.NoError(t, err)
-		if !entry.IsDir() && d.isOldWholeFile(path) {
+		if entry.IsDir() || !strings.HasSuffix(path, cacheFileSuffix) {
+			return nil
+		}
+		info, err := entry.Info()
+		require.NoError(t, err)
+		if _, _, _, ok := parseRangeFile(d.path, path, info.Size()); !ok {
 			found = append(found, path)
 		}
 		return nil
@@ -2522,7 +2528,7 @@ func TestWholeObjectCachedAsRangeServesSubRange(t *testing.T) {
 
 	whole := cache.wholePath("obj", int64(len(data)))
 	require.Equal(t, []string{whole}, cache.objectFiles("obj"))
-	require.Empty(t, oldWholeFiles(t, cache))
+	require.Empty(t, unnamedRangeFiles(t, cache))
 	require.Equal(t, []cachedRange{{diskPath: whole, offset: 0, size: int64(len(data))}}, cache.ranges.of(cache.objectKey("obj")))
 
 	done, got := readObjectEntry(t, cache, "obj", 10, 20)
@@ -2669,10 +2675,10 @@ func TestWholeObjectDeleteAndEvictionAsOneRange(t *testing.T) {
 	})
 }
 
-// Cache files named as whole objects by an earlier version are removed at startup, from
-// the disk cache and the index-file cache; range files stay, also those of an object named
-// "full", and no whole object is named as an old one.
-func TestStartupRemovesOldWholeFiles(t *testing.T) {
+// Cache files not named as range files are removed at startup, from the disk cache and
+// the index-file cache: whole files and range files of an earlier version. Range files
+// stay, also those of an object named "full".
+func TestStartupRemovesFilesNotNamedAsRanges(t *testing.T) {
 	ctx := context.Background()
 	for _, dirEntries := range []bool{false, true} {
 		name := "disk cache"
@@ -2691,9 +2697,13 @@ func TestStartupRemovesOldWholeFiles(t *testing.T) {
 				write(filepath.Join(diskCacheShard("obj"), "fullobj"+cacheFileSuffix), "whole"),
 				write(filepath.Join(diskCacheShard("dir/obj"), "fulldir", "obj"+cacheFileSuffix), "whole"),
 				write("fullfoo"+cacheFileSuffix, "whole"),
+				write(filepath.Join(diskCacheShard("obj"), "0-3obj"+cacheFileSuffix), "abc"),
 			}
-			kept := write(filepath.Join(diskCacheShard("obj"), "0-3obj"+cacheFileSuffix), "abc")
-			keptFull := write(filepath.Join(diskCacheShard("fullobj"), "0-3fullobj"+cacheFileSuffix), "abc")
+			rangeName := func(object string) string {
+				return filepath.Join(diskCacheShard(object), rangeFilePrefix+"0-3"+rangeFileSeparator+object+cacheFileSuffix)
+			}
+			kept := write(rangeName("obj"), "abc")
+			keptFull := write(rangeName("fullobj"), "abc")
 
 			cache, err := newDiskCache(ctx, dir, fscache.ConstCapacity(1<<20), nil, false, nil, "", "",
 				diskCacheOptions{dirEntries: dirEntries})
@@ -2707,7 +2717,6 @@ func TestStartupRemovesOldWholeFiles(t *testing.T) {
 				require.FileExists(t, path)
 				require.True(t, cache.cache.Contains(path))
 			}
-			require.False(t, cache.isOldWholeFile(cache.wholePath("full", 3)))
 			if !dirEntries {
 				done, got := readObjectEntry(t, cache, "obj", 1, 2)
 				require.True(t, done)

@@ -979,9 +979,9 @@ func (d *DiskCache) fileDownload(objectPath string, lo, hi int64) (*objectDownlo
 	return o, p.start
 }
 
-// The size of a range file is the prefix of the digits after its offset that equals the
-// file's length, also when the object name starts with digits. Only files under the shard
-// directory of their object are range files, also those of objects with nested paths.
+// A range file is named by its offset, its size and its object path, under the shard
+// directory of its object, also for objects with nested paths and names starting with
+// digits; its size is the file's length. Any other name is no range file.
 func TestParseRangeFile(t *testing.T) {
 	root := "cache"
 	in := func(object, name string) string {
@@ -989,42 +989,29 @@ func TestParseRangeFile(t *testing.T) {
 	}
 	require.NotEqual(t, diskCacheShard("123obj"), diskCacheShard("23obj"))
 
-	key, offset, size, ok := parseRangeFile(root, in("123obj", "10-100123obj"), 100)
+	key, offset, size, ok := parseRangeFile(root, in("123obj", "r10-100_123obj"), 100)
 	require.True(t, ok)
 	require.Equal(t, filepath.Join(root, diskCacheShard("123obj"), "123obj"+cacheFileSuffix), key)
 	require.Equal(t, int64(10), offset)
 	require.Equal(t, int64(100), size)
 
-	key, _, size, ok = parseRangeFile(root, in("23obj", "10-100123obj"), 1001)
-	require.True(t, ok)
-	require.Equal(t, filepath.Join(root, diskCacheShard("23obj"), "23obj"+cacheFileSuffix), key)
-	require.Equal(t, int64(1001), size)
-
-	key, offset, size, ok = parseRangeFile(root, filepath.Join(root, diskCacheShard("dir/obj"), "10-7dir", "obj"+cacheFileSuffix), 7)
+	key, offset, size, ok = parseRangeFile(root, filepath.Join(root, diskCacheShard("dir/obj"), "r10-7_dir", "obj"+cacheFileSuffix), 7)
 	require.True(t, ok)
 	require.Equal(t, filepath.Join(root, diskCacheShard("dir/obj"), "dir", "obj"+cacheFileSuffix), key)
 	require.Equal(t, int64(10), offset)
 	require.Equal(t, int64(7), size)
 
-	key, offset, size, ok = parseRangeFile(root, in("123obj", "r10-100_123obj"), 100)
-	require.True(t, ok)
-	require.Equal(t, filepath.Join(root, diskCacheShard("123obj"), "123obj"+cacheFileSuffix), key)
-	require.Equal(t, int64(10), offset)
-	require.Equal(t, int64(100), size)
-
 	for name, path := range map[string]string{
-		"named size is not the length":     in("23obj", "r10-1001_23obj"),
-		"named range without a separator":  in("obj", "r10-7obj"),
-		"named range in another shard":     in("23obj", "r10-7_obj"),
-		"no size prefix equals the length": in("123obj", "10-100123obj"),
-		"another object's shard":           in("23obj", "10-7obj"),
-		"whole file":                       in("full123obj", "full123obj"),
-		"no object name":                   in("", "10-7"),
-		"no offset":                        in("obj", "x-7obj"),
-		"temporary file":                   filepath.Join(root, diskCacheShard("obj"), "10-7obj.tmp"),
-		"nested path in another shard":     filepath.Join(root, diskCacheShard("obj"), "10-7dir", "obj"+cacheFileSuffix),
-		"nested whole file":                filepath.Join(root, diskCacheShard("dir/obj"), "fulldir", "obj"+cacheFileSuffix),
-		"outside a shard":                  filepath.Join(root, "10-7obj"+cacheFileSuffix),
+		"named size is not the length":    in("23obj", "r10-1001_23obj"),
+		"named range without a separator": in("obj", "r10-7obj"),
+		"named range in another shard":    in("23obj", "r10-7_obj"),
+		"range named by an older version": in("obj", "10-7obj"),
+		"whole file":                      in("full123obj", "full123obj"),
+		"no object name":                  in("", "r10-7_"),
+		"no offset":                       in("obj", "rx-7_obj"),
+		"temporary file":                  filepath.Join(root, diskCacheShard("obj"), "r10-7_obj.tmp"),
+		"nested whole file":               filepath.Join(root, diskCacheShard("dir/obj"), "fulldir", "obj"+cacheFileSuffix),
+		"outside a shard":                 filepath.Join(root, "r10-7_obj"+cacheFileSuffix),
 	} {
 		_, _, _, ok := parseRangeFile(root, path, 7)
 		require.False(t, ok, name)

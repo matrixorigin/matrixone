@@ -116,32 +116,31 @@ func TestDiskCacheS3AliasDelete(t *testing.T) {
 	require.Equal(t, []byte("new"), v.Entries[0].Data, "reading rewritten S3 object must not return its deleted predecessor")
 }
 
-func TestDiskCacheLegacyLayoutFilesAreAgedOut(t *testing.T) {
+// Cache files of an earlier layout are removed at startup and never served.
+func TestDiskCacheOldLayoutFilesAreRemovedAtStartup(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	content := []byte("foobar")
 
-	legacyFull := filepath.Join(dir, "fullfoo"+cacheFileSuffix)
-	legacyEntry := filepath.Join(dir, "0-3foo"+cacheFileSuffix)
-	for _, path := range []string{legacyFull, legacyEntry} {
+	old := []string{
+		filepath.Join(dir, "fullfoo"+cacheFileSuffix),
+		filepath.Join(dir, "0-3foo"+cacheFileSuffix),
+		filepath.Join(dir, diskCacheShard("foo"), "0-6foo"+cacheFileSuffix),
+	}
+	for _, path := range old {
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
 		require.NoError(t, os.WriteFile(path, content, 0o644))
 	}
-	stat, err := os.Stat(legacyFull)
-	require.NoError(t, err)
-	fileBytes := fileSize(stat)
 
-	// Exactly full with the two legacy files.
-	cache, err := NewDiskCache(ctx, dir, fscache.ConstCapacity(2*fileBytes), nil, false, nil, "")
+	cache, err := NewDiskCache(ctx, dir, fscache.ConstCapacity(1<<20), nil, false, nil, "")
 	require.NoError(t, err)
 	defer cache.Close(ctx)
 
-	// The whole file of an earlier version is removed at startup. The unsharded
-	// range file is accounted for, so it cannot push the cache over its capacity,
-	// but it is never served.
-	require.False(t, cache.cache.Contains(legacyFull))
-	_, err = os.Stat(legacyFull)
-	require.ErrorIs(t, err, os.ErrNotExist)
-	require.True(t, cache.cache.Contains(legacyEntry))
+	for _, path := range old {
+		require.False(t, cache.cache.Contains(path), path)
+		_, err := os.Stat(path)
+		require.ErrorIs(t, err, os.ErrNotExist, path)
+	}
 	vector := &IOVector{
 		FilePath: "foo",
 		Entries:  []IOEntry{{Offset: 0, Size: 3}},
@@ -149,31 +148,17 @@ func TestDiskCacheLegacyLayoutFilesAreAgedOut(t *testing.T) {
 	require.NoError(t, cache.Read(ctx, vector))
 	require.False(t, vector.Entries[0].done)
 
-	setFile := func(path string) {
-		require.NoError(t, cache.SetFile(ctx, path, func(context.Context) (io.ReadCloser, error) {
-			return io.NopCloser(bytes.NewReader(content)), nil
-		}))
-	}
-	setFile("foo")
-	setFile("bar")
+	require.NoError(t, cache.SetFile(ctx, "foo", func(context.Context) (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(content)), nil
+	}))
 	cache.Flush(ctx)
-
-	// New files displace the never-read legacy files first, which removes them
-	// from disk.
-	for _, path := range []string{legacyFull, legacyEntry} {
-		require.False(t, cache.cache.Contains(path), path)
-		_, err := os.Stat(path)
-		require.ErrorIs(t, err, os.ErrNotExist, path)
+	vector = &IOVector{
+		FilePath: "foo",
+		Entries:  []IOEntry{{Offset: 0, Size: 3}},
 	}
-	for _, path := range []string{"foo", "bar"} {
-		vector := &IOVector{
-			FilePath: path,
-			Entries:  []IOEntry{{Offset: 0, Size: 3}},
-		}
-		require.NoError(t, cache.Read(ctx, vector))
-		require.Equal(t, content[:3], vector.Entries[0].Data, path)
-		vector.Release()
-	}
+	require.NoError(t, cache.Read(ctx, vector))
+	require.Equal(t, content[:3], vector.Entries[0].Data)
+	vector.Release()
 }
 
 func TestClassifyDiskFull(t *testing.T) {
