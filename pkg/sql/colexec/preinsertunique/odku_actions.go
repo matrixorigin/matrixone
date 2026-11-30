@@ -347,29 +347,12 @@ func (preInsertUnique *PreInsertUnique) registerODKUOriginal(proc *process.Proce
 	if err := preInsertUnique.copyODKURow(proc, a.old, a.source, a.sourceRow, c.OldColumns); err != nil {
 		return 0, err
 	}
-	copy(a.image.Vecs, a.old.Vecs)
-	copy(a.proposed.Vecs, a.incoming.Vecs)
-	for i, p := range c.InputColumns {
-		if p >= 0 {
-			a.proposed.Vecs[p] = a.image.Vecs[i]
-		}
-	}
 	if a.staticKeys {
-		rows := preInsertUnique.ctr.actionRows
-		for i, key := range c.Constraints {
-			a.keys.Vecs[i] = a.old.Vecs[key.CurrentKey.GetCol().ColPos]
-		}
-		// Preserve the eager registration's validation/conflict boundary before
-		// input checks or volatile RHSs. Only publication is delayed.
-		for _, layout := range [][2]*batch.Batch{{rows.origins, a.old}, {rows.images, a.proposed}} {
-			if err := validateODKUActionRow(proc, layout[0], layout[1], 1); err != nil {
-				return 0, err
-			}
-		}
-		if err := preInsertUnique.validateODKUActionKeys(proc, a.keys, 1); err != nil {
-			return 0, err
-		}
-		for i, key := range a.keys.Vecs {
+		// The admitted source and the typed scratch share the validated plan
+		// layout. Check unchanged snapshot keys here before any RHS runs;
+		// publication still validates the evaluated image.
+		for i, constraint := range c.Constraints {
+			key := a.old.Vecs[constraint.CurrentKey.GetCol().ColPos]
 			_, found, err := preInsertUnique.lookupODKUKeyVector(proc, i, key, 0)
 			if err != nil {
 				return 0, err
@@ -378,7 +361,14 @@ func (preInsertUnique *PreInsertUnique) registerODKUOriginal(proc *process.Proce
 				return 0, preInsertUnique.odkuDuplicate(proc, i, key, 0)
 			}
 		}
-		return int64(rows.images.RowCount()), nil
+		return int64(preInsertUnique.ctr.actionRows.images.RowCount()), nil
+	}
+	copy(a.image.Vecs, a.old.Vecs)
+	copy(a.proposed.Vecs, a.incoming.Vecs)
+	for i, p := range c.InputColumns {
+		if p >= 0 {
+			a.proposed.Vecs[p] = a.image.Vecs[i]
+		}
 	}
 	if err := preInsertUnique.evalODKUKeys(proc); err != nil {
 		return 0, err
@@ -474,15 +464,15 @@ func (preInsertUnique *PreInsertUnique) applyODKUAction(proc *process.Process) e
 	a, c := preInsertUnique.ctr.actions, preInsertUnique.PreInsertCtx.OdkuActions
 	owner := a.target
 	freshOriginal := a.staticKeys && owner >= 0 && owner == int64(preInsertUnique.ctr.actionRows.images.RowCount())
-	for i, p := range c.InputColumns {
-		a.image.Vecs[i] = a.nullImage.Vecs[i]
-		if p >= 0 {
-			a.image.Vecs[i] = a.incoming.Vecs[p]
-		}
-	}
 	insert := owner < 0
 	changed := insert
 	if insert {
+		for i, p := range c.InputColumns {
+			a.image.Vecs[i] = a.nullImage.Vecs[i]
+			if p >= 0 {
+				a.image.Vecs[i] = a.incoming.Vecs[p]
+			}
+		}
 		owner = int64(preInsertUnique.ctr.actionRows.images.RowCount())
 		if err := odkueval.EvaluateChecks(a.insertChecks, a.image, a.incoming, proc); err != nil {
 			return err

@@ -271,7 +271,7 @@ func TestODKUDirectNoopPublicationFailureAndCancellation(t *testing.T) {
 					a.updateChecks = checks
 					image := arg.ctr.actionRows.images
 					if fresh {
-						image = a.proposed
+						image = a.old
 					}
 					require.NoError(t, image.Vecs[2].PreExtendNulls(1, proc.Mp()))
 					require.NoError(t, a.incoming.Vecs[2].PreExtendNulls(1, proc.Mp()))

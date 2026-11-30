@@ -91,16 +91,18 @@ func (preInsertUnique *PreInsertUnique) tryDirectNoop(proc *process.Process, own
 	image, row := rows.images, int(owner)
 	fresh := row == rows.images.RowCount()
 	if fresh {
-		// registerODKUOriginal has validated the original and assembled this
-		// source-layout image before any RHS or update check executes.
-		image, row = a.proposed, 0
+		image, row = a.old, 0
 	}
 	for i, expr := range c.UpdateExprs {
 		incoming := a.incoming.Vecs[expr.GetCol().ColPos]
 		if incoming.IsConst() || incoming.Length() != 1 {
 			return false, nil
 		}
-		current := image.Vecs[c.InputColumns[c.UpdateColumns[i]]]
+		column := c.UpdateColumns[i]
+		if !fresh {
+			column = c.InputColumns[column]
+		}
+		current := image.Vecs[column]
 		equal, known := odkueval.UpdateValuesEqualAt(current, row, incoming, 0)
 		if !known || !equal {
 			return false, nil
@@ -111,7 +113,13 @@ func (preInsertUnique *PreInsertUnique) tryDirectNoop(proc *process.Process, own
 			return true, err
 		}
 	}
-	if err := odkueval.EvaluateDirectNotNullChecksAt(a.updateChecks, image, c.InputColumns, row, proc); err != nil {
+	var err error
+	if fresh {
+		err = odkueval.EvaluateChecks(a.updateChecks, image, a.incoming, proc)
+	} else {
+		err = odkueval.EvaluateDirectNotNullChecksAt(a.updateChecks, image, c.InputColumns, row, proc)
+	}
+	if err != nil {
 		return true, err
 	}
 	if err := context.Cause(proc.Ctx); err != nil {
