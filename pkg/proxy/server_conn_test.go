@@ -734,6 +734,7 @@ func TestRouter_BackendHandshakeConnectionID(t *testing.T) {
 		entries := logs.FilterMessage("backend handshake failed").All()
 		require.Len(t, entries, 1)
 		require.Equal(t, "read-initial-handshake", entries[0].ContextMap()["stage"])
+		require.Equal(t, result.id, entries[0].ContextMap()["connection_id"])
 		require.Equal(t, err.Error(), entries[0].ContextMap()["error"])
 		require.Equal(t, 1, manager.count())
 		require.True(t, manager.getCNTunnels(oldCN.hash)[oldCN.uuid].exists(tun))
@@ -763,6 +764,8 @@ func TestRouter_BackendHandshakeConnectionID(t *testing.T) {
 	t.Run("migration with a Unix address alias keeps the source indexed", func(t *testing.T) {
 		tp := newTestProxyHandler(t)
 		t.Cleanup(tp.closeFn)
+		core, logs := observer.New(zapcore.WarnLevel)
+		tp.re.diagnosticLogger = logutil.NewRateLimitedLogger(zap.New(core))
 		addr, observed := startBackend(t, "same", true)
 		const uuid = "same-cn"
 		labels := map[string]metadata.LabelList{tenantLabelKey: {Labels: []string{"t1"}}}
@@ -796,6 +799,9 @@ func TestRouter_BackendHandshakeConnectionID(t *testing.T) {
 		require.Equal(t, source.connID, result.id)
 		require.Empty(t, result.login)
 		require.ErrorIs(t, result.err, io.EOF)
+		entries := logs.FilterMessage("backend handshake failed").All()
+		require.Len(t, entries, 1)
+		require.Equal(t, result.id, entries[0].ContextMap()["connection_id"])
 
 		current, err := manager.GetCNServerByConnID(source.connID)
 		require.NoError(t, err)

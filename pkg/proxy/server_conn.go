@@ -574,12 +574,15 @@ func (s *serverConn) logBackendHandshakeEvent(
 	stage, stageDuration := tracker.snapshot()
 	stageName := stage.String()
 	cn := ""
+	connID := s.connID
 	if s.cnServer != nil {
 		cn = s.cnServer.addr
+		// The handshake can fail before the greeting sets s.connID.
+		connID = s.cnServer.connID
 	}
 	fields := []zap.Field{
 		zap.String("cn", cn),
-		zap.Uint32("connection_id", s.connID),
+		zap.Uint32("connection_id", connID),
 		zap.String("stage", stageName),
 		zap.Duration("stage_duration", stageDuration),
 	}
