@@ -75,8 +75,9 @@ var sparse = map[int]int{8: 4, 16: 4, 32: 8, 64: 16}
 // the scalar loop beats the float32 and float64 valid kernels. On AVX2 the
 // scalar loop runs no 256-bit code, and at high NULL density it is faster:
 // measured on an Intel Core Ultra 9 275HX, float32 crosses at about 75% NULLs,
-// float64, whose vectors hold half as many lanes, at about 60%. arm64 has not
-// been measured, so it keeps the kernels.
+// float64, whose vectors hold half as many lanes, at about 60%. On NEON there is
+// no crossover: on an Apple M2 Max the kernels are faster up to 90% NULLs and
+// equal to the scalar loop at 95% and above, so arm64 always runs them.
 var scalarBelow = map[string][2]int{
 	"AVX2": {25, 40},
 	"NEON": {0, 0},
