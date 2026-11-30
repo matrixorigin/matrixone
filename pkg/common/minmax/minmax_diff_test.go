@@ -202,8 +202,10 @@ func TestFloatDifferential(t *testing.T) {
 }
 
 // fuzzColumn splits data into a column of T, made by of from each element's
-// little-endian bytes, and a valid mask over it.
-func fuzzColumn[T IntegerT | FloatT](data []byte, of func(uint64) T) ([]T, []uint64) {
+// little-endian bytes, and a valid mask over it. The low bits of full make
+// every even and every odd word all valid, which mask bytes seldom do by
+// chance.
+func fuzzColumn[T IntegerT | FloatT](data []byte, full uint8, of func(uint64) T) ([]T, []uint64) {
 	size := int(util.UnsafeSizeOf[T]())
 	n := len(data) / (size + 1) // one mask byte per 8 rows is plenty
 	col := make([]T, n)
@@ -215,7 +217,7 @@ func fuzzColumn[T IntegerT | FloatT](data []byte, of func(uint64) T) ([]T, []uin
 	masks := data[n*size:]
 	valid := make([]uint64, (n+63)/64)
 	for row := range n {
-		if len(masks) > 0 && masks[row/8%len(masks)]>>(row%8)&1 == 1 {
+		if full>>(row/64%2)&1 == 1 || len(masks) > 0 && masks[row/8%len(masks)]>>(row%8)&1 == 1 {
 			valid[row/64] |= 1 << (row % 64)
 		}
 	}
@@ -228,40 +230,41 @@ func FuzzMinMax(f *testing.F) {
 	f.Add(uint8(9), []byte{0, 0, 0xc0, 0x7f, 0, 0, 0x80, 0xff, 0xff})
 	seed := make([]byte, 2000)
 	rand.New(rand.NewSource(1)).Read(seed)
-	for k := range uint8(10) {
+	for k := range uint8(40) { // each type with each value of full
 		f.Add(k, seed)
 	}
 	f.Fuzz(func(t *testing.T, kind uint8, data []byte) {
+		full := kind / 10
 		switch kind % 10 {
 		case 0:
-			col, valid := fuzzColumn(data, intBits[int8])
+			col, valid := fuzzColumn(data, full, intBits[int8])
 			checkInteger(t, col, valid)
 		case 1:
-			col, valid := fuzzColumn(data, intBits[int16])
+			col, valid := fuzzColumn(data, full, intBits[int16])
 			checkInteger(t, col, valid)
 		case 2:
-			col, valid := fuzzColumn(data, intBits[int32])
+			col, valid := fuzzColumn(data, full, intBits[int32])
 			checkInteger(t, col, valid)
 		case 3:
-			col, valid := fuzzColumn(data, intBits[int64])
+			col, valid := fuzzColumn(data, full, intBits[int64])
 			checkInteger(t, col, valid)
 		case 4:
-			col, valid := fuzzColumn(data, intBits[uint8])
+			col, valid := fuzzColumn(data, full, intBits[uint8])
 			checkInteger(t, col, valid)
 		case 5:
-			col, valid := fuzzColumn(data, intBits[uint16])
+			col, valid := fuzzColumn(data, full, intBits[uint16])
 			checkInteger(t, col, valid)
 		case 6:
-			col, valid := fuzzColumn(data, intBits[uint32])
+			col, valid := fuzzColumn(data, full, intBits[uint32])
 			checkInteger(t, col, valid)
 		case 7:
-			col, valid := fuzzColumn(data, intBits[uint64])
+			col, valid := fuzzColumn(data, full, intBits[uint64])
 			checkInteger(t, col, valid)
 		case 8:
-			col, valid := fuzzColumn(data, floatBits[float32])
+			col, valid := fuzzColumn(data, full, floatBits[float32])
 			checkFloat(t, col, valid, float32(math.Inf(1)), float32(math.Inf(-1)))
 		case 9:
-			col, valid := fuzzColumn(data, floatBits[float64])
+			col, valid := fuzzColumn(data, full, floatBits[float64])
 			checkFloat(t, col, valid, math.Inf(1), math.Inf(-1))
 		}
 	})
