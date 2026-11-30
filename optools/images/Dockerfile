@@ -1,3 +1,5 @@
+FROM golang:1.27.1-bookworm AS go-toolchain
+
 FROM matrixorigin/golang:1.26.4-ubuntu22.04-matrixone-native-1 AS build-base
 
 ENV GOWORK=off
@@ -16,6 +18,10 @@ COPY cgo cgo
 RUN make -C cgo
 
 FROM build-base AS builder
+
+RUN rm -rf /usr/local/go
+COPY --from=go-toolchain /usr/local/go /usr/local/go
+ENV GOTOOLCHAIN=local
 
 # GOPROXY affects Go modules, not native dependencies. Keeping it out of the
 # native stage preserves that expensive cache when build environments differ.

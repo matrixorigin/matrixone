@@ -1,4 +1,4 @@
-//go:build amd64 && go1.26 && goexperiment.simd
+//go:build amd64 && go1.27 && goexperiment.simd
 
 // Copyright 2023 Matrix Origin
 //
@@ -21,7 +21,7 @@
 // (and the native VDPBF16PS is therefore unreachable from Go), but we don't need
 // it: load the raw bf16 bytes as Uint32x16 (32 bf16 per load), split the even and
 // odd 16-bit halves into two Float32x16 vectors via one shift + one and-mask +
-// AsFloat32x16 bitcast, then reuse the existing AVX-512 float32 reduction
+// bit reinterpretation as Float32x16, then reuse the existing AVX-512 float32 reduction
 // (sumF32x16 / hasAVX512 from distance_func_amd64.go — same package + build tag).
 //
 // The pure-Go kernels in distance_func_narrow.go stay the fallback (non-AVX512
@@ -76,10 +76,10 @@ func l2sqBF16SIMD(a, b []types.BF16) (float64, error) {
 	acc0, acc1 := archsimd.Float32x16{}, archsimd.Float32x16{}
 	np, j := len(au), 0
 	for ; j <= np-16; j += 16 {
-		ua := archsimd.LoadUint32x16Slice(au[j : j+16])
-		ub := archsimd.LoadUint32x16Slice(bu[j : j+16])
-		dE := ua.ShiftAllLeft(16).AsFloat32x16().Sub(ub.ShiftAllLeft(16).AsFloat32x16())
-		dO := ua.And(hi).AsFloat32x16().Sub(ub.And(hi).AsFloat32x16())
+		ua := archsimd.LoadUint32x16(au[j : j+16])
+		ub := archsimd.LoadUint32x16(bu[j : j+16])
+		dE := ua.ShiftAllLeft(16).BitsToFloat32().Sub(ub.ShiftAllLeft(16).BitsToFloat32())
+		dO := ua.And(hi).BitsToFloat32().Sub(ub.And(hi).BitsToFloat32())
 		acc0 = dE.MulAdd(dE, acc0)
 		acc1 = dO.MulAdd(dO, acc1)
 	}
@@ -101,10 +101,10 @@ func innerProductBF16SIMD(a, b []types.BF16) (float64, error) {
 	acc0, acc1 := archsimd.Float32x16{}, archsimd.Float32x16{}
 	np, j := len(au), 0
 	for ; j <= np-16; j += 16 {
-		ua := archsimd.LoadUint32x16Slice(au[j : j+16])
-		ub := archsimd.LoadUint32x16Slice(bu[j : j+16])
-		acc0 = ua.ShiftAllLeft(16).AsFloat32x16().MulAdd(ub.ShiftAllLeft(16).AsFloat32x16(), acc0)
-		acc1 = ua.And(hi).AsFloat32x16().MulAdd(ub.And(hi).AsFloat32x16(), acc1)
+		ua := archsimd.LoadUint32x16(au[j : j+16])
+		ub := archsimd.LoadUint32x16(bu[j : j+16])
+		acc0 = ua.ShiftAllLeft(16).BitsToFloat32().MulAdd(ub.ShiftAllLeft(16).BitsToFloat32(), acc0)
+		acc1 = ua.And(hi).BitsToFloat32().MulAdd(ub.And(hi).BitsToFloat32(), acc1)
 	}
 	sum := sumF32x16(acc0.Add(acc1))
 	for i := j * 2; i < n; i++ {
@@ -124,12 +124,12 @@ func l1DistanceBF16SIMD(a, b []types.BF16) (float64, error) {
 	acc0, acc1 := archsimd.Float32x16{}, archsimd.Float32x16{}
 	np, j := len(au), 0
 	for ; j <= np-16; j += 16 {
-		ua := archsimd.LoadUint32x16Slice(au[j : j+16])
-		ub := archsimd.LoadUint32x16Slice(bu[j : j+16])
-		dE := ua.ShiftAllLeft(16).AsFloat32x16().Sub(ub.ShiftAllLeft(16).AsFloat32x16())
-		dO := ua.And(hi).AsFloat32x16().Sub(ub.And(hi).AsFloat32x16())
-		acc0 = acc0.Add(dE.AsUint32x16().And(absMask).AsFloat32x16())
-		acc1 = acc1.Add(dO.AsUint32x16().And(absMask).AsFloat32x16())
+		ua := archsimd.LoadUint32x16(au[j : j+16])
+		ub := archsimd.LoadUint32x16(bu[j : j+16])
+		dE := ua.ShiftAllLeft(16).BitsToFloat32().Sub(ub.ShiftAllLeft(16).BitsToFloat32())
+		dO := ua.And(hi).BitsToFloat32().Sub(ub.And(hi).BitsToFloat32())
+		acc0 = acc0.Add(dE.ToBits().And(absMask).BitsToFloat32())
+		acc1 = acc1.Add(dO.ToBits().And(absMask).BitsToFloat32())
 	}
 	sum := sumF32x16(acc0.Add(acc1))
 	for i := j * 2; i < n; i++ {
@@ -157,12 +157,12 @@ func cosineDistanceBF16SIMD(a, b []types.BF16) (float64, error) {
 	nb0, nb1 := archsimd.Float32x16{}, archsimd.Float32x16{}
 	np, j := len(au), 0
 	for ; j <= np-16; j += 16 {
-		ua := archsimd.LoadUint32x16Slice(au[j : j+16])
-		ub := archsimd.LoadUint32x16Slice(bu[j : j+16])
-		aE := ua.ShiftAllLeft(16).AsFloat32x16()
-		aO := ua.And(hi).AsFloat32x16()
-		bE := ub.ShiftAllLeft(16).AsFloat32x16()
-		bO := ub.And(hi).AsFloat32x16()
+		ua := archsimd.LoadUint32x16(au[j : j+16])
+		ub := archsimd.LoadUint32x16(bu[j : j+16])
+		aE := ua.ShiftAllLeft(16).BitsToFloat32()
+		aO := ua.And(hi).BitsToFloat32()
+		bE := ub.ShiftAllLeft(16).BitsToFloat32()
+		bO := ub.And(hi).BitsToFloat32()
 		dot0 = aE.MulAdd(bE, dot0)
 		dot1 = aO.MulAdd(bO, dot1)
 		na0 = aE.MulAdd(aE, na0)

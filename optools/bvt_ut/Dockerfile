@@ -1,7 +1,11 @@
+FROM golang:1.27.1-bookworm AS go-toolchain
+
 FROM matrixorigin/tester:go1.26.4-jdk8
+RUN rm -rf /usr/local/go
+COPY --from=go-toolchain /usr/local/go /usr/local/go
 
 ARG GOPROXY="https://proxy.golang.org,direct"
-ENV GOWORK=off
+ENV GOWORK=off GOTOOLCHAIN=local
 
 ENV UT_PARALLEL=1
 ENV LC_ALL="C.UTF-8"
