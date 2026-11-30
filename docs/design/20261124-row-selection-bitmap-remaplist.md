@@ -289,7 +289,7 @@ Eleven PRs in two tracks, bitmap and RemapList, each removing a conversion or a 
 Every PR follows the same checks:
 
 - New code allocates its bitmap or RemapList once per owner and frees it once. Tests run the owner on a pool and assert `CurrNB()` returns to zero after `Free`, as the #33144 tests do.
-- Converted call sites assert ascending input under the race build until the list APIs are removed. This assertion is new: `Shrink` and `nulls.FilterInPlaceOrdered` do not check today, so PR 1 adds the check.
+- Converted call sites must pass strictly ascending input. `ShrinkByRows` and `nulls.FilterInPlaceOrdered` do not check it. PR 1 added a race-build assertion for the conversion; #33464 removed it.
 - Unit tests for each package the PR touches, the affected BVT cases, and a before/after benchmark in the PR description.
 
 ## Storage search results are bitmaps
@@ -349,7 +349,7 @@ A hybrid was tried: gather a selection of up to K rows by position, from a list 
 ## Risks and open questions
 ## Risks and open questions
 
-- **Silent wrong rows.** A selection that was not really ascending, now applied as a bitmap, keeps the wrong rows without an error. Mitigation: the race-build ascending assertion on every converted site, and the three known exceptions (join left rows, TopN with `dists`, `data_branch_hashdiff.go:573`) handled explicitly.
+- **Silent wrong rows.** A selection that was not really ascending, now applied as a bitmap, keeps the wrong rows without an error. Nothing checks this at run time: the race-build ascending assertion used during the conversion was removed in #33464. Mitigation: review of each call site, and the three known exceptions (join left rows, TopN with `dists`, `data_branch_hashdiff.go:573`) handled explicitly.
 - **Sparse selections.** A point lookup is 1 element as a list and 128 words as a bitmap. That is bounded, but hot loops must iterate words, not bits.
 - **Dependency on #33144.** The ownership rule assumes pool-owned bitmaps with an explicit `Free`. If #33144 changes, the allocation details here change with it.
 - **Batches copied by value.** A by-value copy of a `Batch` shares its original's selection storage. Once PR 1 makes re-initialization reuse words, a copy that filled its own selection would overwrite the original's. Mitigation: the rule above, and the only by-value copies today are short-lived codec views that are never selected.
