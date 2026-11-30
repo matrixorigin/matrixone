@@ -178,6 +178,9 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
   have received bytes before the read returns "object changed", and discards them. A
   stream (`ReadCloserForRead`) holds the version its request read; a change after the
   read returned is not reported.
+- A read owns the stream slots of its entries. It empties them when it starts; a stream a
+  slot held before is neither closed nor kept. A read that fails closes the streams it
+  opened and leaves their slots empty. Each read is a new request with its own entries.
 - Callers detect "object changed" with `errors.Is`. Where only a delete of retired data
   can change a path, a caller treats it as not found; where a path is written again
   with new content, the statement fails or the caller retries.

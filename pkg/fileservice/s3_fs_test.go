@@ -6362,7 +6362,6 @@ func TestCanceledReadKeepsAnExistingOutputStream(t *testing.T) {
 			defer original.Close()
 
 			output := tc.output(original)
-			want := output
 			canceled, cancel := context.WithCancel(ctx)
 			cancel()
 			rejected := &IOVector{FilePath: "object", Policy: SkipAllCache,
@@ -6373,11 +6372,7 @@ func TestCanceledReadKeepsAnExistingOutputStream(t *testing.T) {
 			got, err := io.ReadAll(original)
 			require.NoError(t, err, "the canceled read must leave the previously delivered stream usable")
 			require.Equal(t, data[:8], got)
-			if want == nil {
-				require.Nil(t, output)
-			} else {
-				require.NotNil(t, output)
-			}
+			require.Nil(t, output, "a failed read leaves its stream slot empty")
 		})
 	}
 }
@@ -6757,7 +6752,7 @@ func TestMixedReadRejectsShortWriterEntry(t *testing.T) {
 	}
 }
 
-func TestRejectedReadRestoresPriorStream(t *testing.T) {
+func TestRejectedReadLeavesPriorStreamOpen(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		callerData bool
@@ -6805,12 +6800,12 @@ func TestRejectedReadRestoresPriorStream(t *testing.T) {
 			got, err := io.ReadAll(prior)
 			require.NoError(t, err)
 			require.Equal(t, data[:8], got, "the prior stream remains usable through another reference")
-			require.True(t, output == prior, "the rejected read cleared or replaced the caller's prior stream (output %[1]T: %[1]v)", output)
+			require.Nil(t, output, "a rejected read leaves its stream slot empty")
 		})
 	}
 }
 
-func TestAbandonedReadRestoresPriorStream(t *testing.T) {
+func TestAbandonedReadLeavesPriorStreamOpen(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		abandon bool
@@ -6868,7 +6863,7 @@ func TestAbandonedReadRestoresPriorStream(t *testing.T) {
 			got, err := io.ReadAll(prior)
 			require.NoError(t, err)
 			require.Equal(t, data[:4], got, "the prior stream remains usable through another reference")
-			require.True(t, output == prior, "the abandoned read cleared or replaced the caller's prior stream (output %[1]T: %[1]v)", output)
+			require.Nil(t, output, "an abandoned read leaves its stream slot empty")
 		})
 	}
 }

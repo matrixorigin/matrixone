@@ -971,7 +971,7 @@ func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
 		version = s.versions.begin(path.File)
 		defer s.versions.end(path.File, version)
 	}
-	prior := takeStreams(vector)
+	clearStreams(vector)
 	toEnd := readsToEnd(vector)
 	returned, rejected := false, false
 	defer func() {
@@ -982,7 +982,6 @@ func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
 		if rejected {
 			rejectRead(vector, toEnd)
 		}
-		restoreStreams(vector, prior)
 	}()
 	err = s.readEntries(ctx, vector, version)
 	returned = true
@@ -1022,42 +1021,32 @@ func readsToEnd(vector *IOVector) []int {
 	return toEnd
 }
 
-// takeStreams returns the streams the entries of vector hold and clears them, so a stream
-// an entry holds afterwards is one the read gave it; nil when no entry reads into a
-// stream.
-func takeStreams(vector *IOVector) []io.ReadCloser {
-	if !slices.ContainsFunc(vector.Entries, func(e IOEntry) bool { return e.ReadCloserForRead != nil }) {
-		return nil
-	}
-	streams := make([]io.ReadCloser, len(vector.Entries))
+// clearStreams empties the stream slots of the entries of vector, so a stream an entry
+// holds afterwards is one the read gave it. A stream a slot held before is not closed.
+func clearStreams(vector *IOVector) {
 	for i := range vector.Entries {
 		if r := vector.Entries[i].ReadCloserForRead; r != nil {
-			streams[i] = *r
 			*r = nil
 		}
 	}
-	return streams
 }
 
-// restoreStreams gives the entries of vector the read gave no stream their streams of
-// prior.
-func restoreStreams(vector *IOVector, prior []io.ReadCloser) {
-	for i := range prior {
-		if r := vector.Entries[i].ReadCloserForRead; r != nil && *r == nil {
-			*r = prior[i]
-		}
-	}
-}
-
-// closeStreams closes the streams the read gave the entries of vector and clears them.
+// closeStreams closes the streams the read gave the entries of vector, clears them and
+// releases the buffers they read.
 func closeStreams(vector *IOVector) {
 	for i := range vector.Entries {
-		r := vector.Entries[i].ReadCloserForRead
+		e := &vector.Entries[i]
+		r := e.ReadCloserForRead
 		if r == nil || *r == nil {
 			continue
 		}
 		_ = (*r).Close()
 		*r = nil
+		if e.releaseData != nil {
+			e.releaseData()
+			e.releaseData = nil
+			e.Data = nil
+		}
 	}
 }
 

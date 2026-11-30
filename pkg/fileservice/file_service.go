@@ -142,7 +142,9 @@ type IOEntry struct {
 	// when reading, if Writer is not nil, write data to it instead of setting Data field
 	WriterForRead io.Writer
 
-	// when reading, if ReadCloser is not nil, set an io.ReadCloser instead of setting Data field
+	// when reading, if ReadCloser is not nil, set an io.ReadCloser instead of setting Data field.
+	// A read empties the slot when it starts: a stream it held before is neither closed nor
+	// kept. A read that fails leaves it empty.
 	ReadCloserForRead *io.ReadCloser
 
 	// when writing, if Reader is not nil, read data from it instead of reading Data field
