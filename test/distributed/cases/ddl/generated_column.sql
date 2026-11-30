@@ -385,6 +385,13 @@ select count(*) as bad_rows from t42_churn where c != a + b;
 select * from t42_churn where id between 1 and 5 order by id;
 
 -- ============================================================
--- 44. Cleanup
+-- 44. Stored keys retain the release's case and pattern semantics
+-- ============================================================
+create table t43_case_key (id int primary key, s varchar(8), k varchar(16) generated always as (hex(upper(s))) stored, unique key uk_k(k));
+insert into t43_case_key (id, s) values (1, 'ɤ');
+select count(*) as compatible_rows from t43_case_key where k = 'C9A4' and not (s ilike 'Ɤ') and not regexp_like(s, '^Ɤ$', 'i');
+
+-- ============================================================
+-- 45. Cleanup
 -- ============================================================
 drop database test_generated_col;

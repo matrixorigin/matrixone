@@ -17,6 +17,7 @@ package frontend
 import (
 	"context"
 	"encoding/hex"
+	"fmt"
 	"math/rand"
 	"reflect"
 	"strings"
@@ -988,6 +989,12 @@ func TestParseSessionRewrites(t *testing.T) {
 		_, _, err := parseSessionRewrites(ctx, `{not json}`)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "invalid remap_rewrites value")
+	})
+	t.Run("wrong document type", func(t *testing.T) {
+		for _, value := range []string{`[]`, `123`, `"text"`, `false`} {
+			_, _, err := parseSessionRewrites(ctx, value)
+			require.EqualError(t, err, fmt.Sprintf("invalid input: invalid remap_rewrites value %q: expected a JSON object", value))
+		}
 	})
 	t.Run("array (chain) rewrite value is rejected", func(t *testing.T) {
 		// A table must map to a single SQL string, not a list.

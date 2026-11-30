@@ -19,6 +19,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -30,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	pbtxn "github.com/matrixorigin/matrixone/pkg/pb/txn"
@@ -876,6 +878,9 @@ func parseSessionRewrites(ctx context.Context, value string) (rewrites map[strin
 
 	var bare map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(value), &bare); err != nil {
+		if _, ok := errors.AsType[*json.UnmarshalTypeError](err); ok {
+			return nil, nil, moerr.NewInvalidInputf(ctx, "invalid remap_rewrites value %q: expected a JSON object", value)
+		}
 		return nil, nil, moerr.NewInvalidInputf(ctx, "invalid remap_rewrites value %q: %v", value, err)
 	}
 	rules, derr := stringRewrites(ctx, value, bare)
@@ -1091,7 +1096,7 @@ func proveFoldedRoleTargets(ctx context.Context, storage engine.Engine, txn TxnO
 	targets := make(map[string][]string)
 	for key := range rules {
 		db, table, valid := parsers.SplitRewriteKey(key)
-		if valid && key == db+"."+table && key == strings.ToLower(key) && !parsers.RoleRuleAlwaysFolds(db) {
+		if valid && key == db+"."+table && key == sqlcompat.ToLower(key) && !parsers.RoleRuleAlwaysFolds(db) {
 			targets[db] = append(targets[db], table)
 		}
 	}
@@ -1104,7 +1109,7 @@ func proveFoldedRoleTargets(ctx context.Context, storage engine.Engine, txn TxnO
 	}
 	dbMatches := make(map[string]int, len(targets))
 	for _, name := range names {
-		folded := strings.ToLower(name)
+		folded := sqlcompat.ToLower(name)
 		if _, wanted := targets[folded]; wanted {
 			dbMatches[folded]++
 		}
@@ -1124,7 +1129,7 @@ func proveFoldedRoleTargets(ctx context.Context, storage engine.Engine, txn TxnO
 		}
 		counts := make(map[string]int, len(relations))
 		for _, relation := range relations {
-			counts[strings.ToLower(relation)]++
+			counts[sqlcompat.ToLower(relation)]++
 		}
 		for _, table := range tables {
 			if counts[table] != 1 || !slices.Contains(relations, table) {

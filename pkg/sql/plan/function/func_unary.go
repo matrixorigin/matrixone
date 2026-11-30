@@ -55,6 +55,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/datalink"
 	"github.com/matrixorigin/matrixone/pkg/geo"
+	sqlflate "github.com/matrixorigin/matrixone/pkg/internal/sqlcompat/flate"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	lockpb "github.com/matrixorigin/matrixone/pkg/pb/lock"
@@ -6016,8 +6017,8 @@ func VecFromBase64[T types.ArrayElement](parameters []*vector.Vector, result vec
 	return nil
 }
 
-// Compress: COMPRESS(string) - Compresses a string using zlib compression
-// MySQL format: 4-byte length (little-endian) + compressed data
+// Compress encodes the 4.2 format: a 4-byte little-endian length followed
+// by the released raw DEFLATE stream. Stored generated keys can depend on its bytes.
 func Compress(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	source := vector.GenerateFunctionStrParameter(parameters[0])
 	rs := vector.MustFunctionResult[types.Varlena](result)
@@ -6039,9 +6040,8 @@ func Compress(parameters []*vector.Vector, result vector.FunctionResultWrapper, 
 			continue
 		}
 
-		// Compress using zlib (flate)
 		var buf bytes.Buffer
-		writer, err := flate.NewWriter(&buf, flate.DefaultCompression)
+		writer, err := sqlflate.NewWriter(&buf, sqlflate.DefaultCompression)
 		if err != nil {
 			if err := rs.AppendBytes(nil, true); err != nil {
 				return err
@@ -6068,7 +6068,6 @@ func Compress(parameters []*vector.Vector, result vector.FunctionResultWrapper, 
 
 		compressed := buf.Bytes()
 
-		// MySQL format: 4-byte length (little-endian) + compressed data
 		originalLen := uint32(len(data))
 		result := make([]byte, 4+len(compressed))
 		binary.LittleEndian.PutUint32(result[0:4], originalLen)

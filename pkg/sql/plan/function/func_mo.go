@@ -23,7 +23,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"go.uber.org/zap"
@@ -36,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/functionUtil"
@@ -1220,7 +1220,7 @@ func buildEnumMemberIndex(values types.EnumMembers) *enumValueIndex {
 		foldedIndexes: make(map[string]types.Enum, len(values)),
 	}
 	for i, value := range values {
-		foldKey := enumEqualFoldKey(value)
+		foldKey := sqlcompat.FoldKey(value)
 		firstIndex, ok := index.foldedIndexes[foldKey]
 		if !ok {
 			firstIndex = types.Enum(i + 1)
@@ -1235,7 +1235,7 @@ func (index *enumValueIndex) parse(value string) (types.Enum, error) {
 	if enumIndex := index.exactIndexes[value]; enumIndex != 0 {
 		return enumIndex, nil
 	}
-	if enumIndex := index.foldedIndexes[enumEqualFoldKey(value)]; enumIndex != 0 {
+	if enumIndex := index.foldedIndexes[sqlcompat.FoldKey(value)]; enumIndex != 0 {
 		return enumIndex, nil
 	}
 
@@ -1252,20 +1252,6 @@ func (index *enumValueIndex) parse(value string) (types.Enum, error) {
 
 	return 0, moerr.NewInternalErrorNoCtxf(
 		"convert to MySQL enum failed: item %s is not in enum %v", value, index.values)
-}
-
-func enumEqualFoldKey(value string) string {
-	var folded strings.Builder
-	for _, r := range value {
-		min := r
-		for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
-			if next < min {
-				min = next
-			}
-		}
-		folded.WriteRune(min)
-	}
-	return folded.String()
 }
 
 // CastIndexValueToIndex checks a numeric input against the actual member count.
