@@ -147,18 +147,21 @@ jobs:
         if: steps.static-check-tool-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          make install-static-check-tools
+          # Make recipes install through both GOPATH/bin and GOBIN. Give this
+          # bundle its own binaries while reusing the runner's module cache.
+          tool_root="$(mktemp -d "$RUNNER_TEMP/sca-tools.XXXXXX")"
+          GOMODCACHE="$(go env GOMODCACHE)" GOPATH="$tool_root" GOBIN="$tool_root/bin" \
+            make install-static-check-tools
           mkdir .sca-static-check-tools
-          tool_bin="$(go env GOPATH)/bin"
-          cp "$tool_bin/golangci-lint" "$tool_bin/molint" "$tool_bin/license-eye" .sca-static-check-tools/
+          mv "$tool_root/bin/"{golangci-lint,molint,license-eye} .sca-static-check-tools/
       - &verify-tools
         name: Verify static-check tools
         if: env.SCA_TOOLS_LOOKUP_ONLY != 'true' || steps.static-check-tool-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          test -x .sca-static-check-tools/golangci-lint
-          test -x .sca-static-check-tools/molint
-          test -x .sca-static-check-tools/license-eye
+          .sca-static-check-tools/golangci-lint --version
+          .sca-static-check-tools/molint -flags > /dev/null
+          .sca-static-check-tools/license-eye --help > /dev/null
       - &save-tools
         name: Save static-check tools
         if: steps.static-check-tool-cache.outputs.cache-hit != 'true'
