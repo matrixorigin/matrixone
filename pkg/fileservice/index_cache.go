@@ -167,6 +167,9 @@ type sharedIndexFileCache struct {
 	cache    *IndexFileCache
 	settings indexFileCacheSettings
 	refs     int
+	// closed is non-nil while the last release closes the cache, and is closed when it
+	// has.
+	closed chan struct{}
 }
 
 // sharedIndexFileCaches holds one index-file cache per directory in the process, shared
@@ -196,6 +199,18 @@ func acquireIndexFileCache(
 	p := &sharedIndexFileCaches
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	// A cache of the directory that is closing is waited for, and then made again.
+	for e := p.m[key]; e != nil && e.closed != nil; e = p.m[key] {
+		closed := e.closed
+		p.mu.Unlock()
+		select {
+		case <-closed:
+		case <-ctx.Done():
+			p.mu.Lock()
+			return nil, ctx.Err()
+		}
+		p.mu.Lock()
+	}
 	if e := p.m[key]; e != nil {
 		if settings != e.settings {
 			logutil.Warn("index file cache: directory already in use in this process; its first settings are kept",
@@ -229,21 +244,36 @@ func acquireIndexFileCache(
 }
 
 // releaseIndexFileCache releases a reference from acquireIndexFileCache and closes the
-// cache with the last one.
+// cache with the last one, outside the registry's lock; the directory stays registered
+// as closing until it has.
 func releaseIndexFileCache(ctx context.Context, c *IndexFileCache) {
 	p := &sharedIndexFileCaches
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	for key, e := range p.m {
-		if e.cache != c {
-			continue
+	var key string
+	var e *sharedIndexFileCache
+	for k, v := range p.m {
+		if v.cache == c && v.closed == nil {
+			key, e = k, v
+			break
 		}
-		if e.refs--; e.refs == 0 {
-			delete(p.m, key)
-			c.Close(ctx)
-		}
+	}
+	if e == nil {
+		p.mu.Unlock()
 		return
 	}
+	if e.refs--; e.refs > 0 {
+		p.mu.Unlock()
+		return
+	}
+	e.closed = make(chan struct{})
+	p.mu.Unlock()
+	c.Close(ctx)
+	p.mu.Lock()
+	if p.m[key] == e {
+		delete(p.m, key)
+	}
+	close(e.closed)
+	p.mu.Unlock()
 }
 
 // startGC collects entries every interval until Close: those idle past the idle TTL, and

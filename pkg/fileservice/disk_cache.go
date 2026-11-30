@@ -1183,6 +1183,23 @@ type markedTarget struct {
 	mark readMark
 }
 
+// reserve makes room for the file unless the object of mark was deleted since mark: such
+// a file is not published.
+func (t markedTarget) reserve(ctx context.Context, size int64) {
+	if t.deleted() {
+		return
+	}
+	t.fillTarget.reserve(ctx, size)
+}
+
+// deleted reports whether the object of mark was deleted since mark.
+func (t markedTarget) deleted() bool {
+	stripe := t.d.deletes.stripe(t.mark.object)
+	stripe.RLock()
+	defer stripe.RUnlock()
+	return t.d.deletes.since(t.mark.object, t.mark.deletes)
+}
+
 func (t markedTarget) publish(ctx context.Context, tempPath string, size int64) error {
 	stripe := t.d.deletes.stripe(t.mark.object)
 	stripe.RLock()
@@ -1287,7 +1304,11 @@ func (d *DiskCache) Flush(ctx context.Context) {
 }
 
 const (
-	cacheFileSuffix     = ".mofscache"
+	cacheFileSuffix = ".mofscache"
+	// A range file is named rangeFilePrefix, its offset, "-", its size,
+	// rangeFileSeparator and its object path.
+	rangeFilePrefix     = "r"
+	rangeFileSeparator  = "_"
 	cacheFileTempSuffix = cacheFileSuffix + ".tmp"
 )
 
@@ -1348,7 +1369,7 @@ func (d *DiskCache) pathForIOEntry(path string, entry IOEntry) string {
 	return filepath.Join(
 		d.path,
 		diskCacheShard(path),
-		fmt.Sprintf("%d-%d%s%s", entry.Offset, entry.Size, toOSPath(path), cacheFileSuffix),
+		fmt.Sprintf("%s%d-%d%s%s%s", rangeFilePrefix, entry.Offset, entry.Size, rangeFileSeparator, toOSPath(path), cacheFileSuffix),
 	)
 }
 
@@ -1686,8 +1707,9 @@ func (d *DiskCache) objectKey(filePath string) string {
 }
 
 // parseRangeFile returns the object key, offset and size of the range file at diskPath
-// under the cache directory root. The size digits run into the object path, so the size
-// is the prefix of them that equals the file's length.
+// under the cache directory root, whose length is length. A file named before range
+// files had a prefix has its size digits run into the object path, so its size is the
+// prefix of them that equals the file's length.
 func parseRangeFile(root, diskPath string, length int64) (key string, offset, size int64, ok bool) {
 	rel, err := filepath.Rel(root, diskPath)
 	if err != nil {
@@ -1696,6 +1718,9 @@ func parseRangeFile(root, diskPath string, length int64) (key string, offset, si
 	shard, name, cut := strings.Cut(rel, string(filepath.Separator))
 	if !cut || !isDiskCacheShard(shard) || !strings.HasSuffix(name, cacheFileSuffix) {
 		return "", 0, 0, false
+	}
+	if rest, ok := strings.CutPrefix(name, rangeFilePrefix); ok {
+		return parseNamedRange(root, shard, rest, length)
 	}
 	dash := strings.IndexByte(name, '-')
 	if dash <= 0 {
@@ -1719,6 +1744,44 @@ func parseRangeFile(root, diskPath string, length int64) (key string, offset, si
 	return "", 0, 0, false
 }
 
+// parseNamedRange parses rest, the name of a range file in shard after rangeFilePrefix:
+// its offset, "-", its size, rangeFileSeparator and its object path.
+func parseNamedRange(root, shard, rest string, length int64) (key string, offset, size int64, ok bool) {
+	offsetDigits, rest, ok := strings.Cut(rest, "-")
+	if !ok {
+		return "", 0, 0, false
+	}
+	sizeDigits, object, ok := strings.Cut(rest, rangeFileSeparator)
+	if !ok || !allDigits(offsetDigits) || !allDigits(sizeDigits) {
+		return "", 0, 0, false
+	}
+	offset, err := strconv.ParseInt(offsetDigits, 10, 64)
+	if err != nil {
+		return "", 0, 0, false
+	}
+	size, err = strconv.ParseInt(sizeDigits, 10, 64)
+	if err != nil || size != length {
+		return "", 0, 0, false
+	}
+	if strings.TrimSuffix(object, cacheFileSuffix) == "" || diskCacheShard(fromOSPath(strings.TrimSuffix(object, cacheFileSuffix))) != shard {
+		return "", 0, 0, false
+	}
+	return filepath.Join(root, shard, object), offset, size, true
+}
+
+// allDigits reports whether s is a non-empty run of decimal digits.
+func allDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // add indexes the range file at diskPath under root, if it is one.
 func (c *cachedRanges) add(root, diskPath string) {
 	if !strings.HasSuffix(diskPath, cacheFileSuffix) {
@@ -1726,7 +1789,7 @@ func (c *cachedRanges) add(root, diskPath string) {
 	}
 	if rel, err := filepath.Rel(root, diskPath); err != nil {
 		return
-	} else if _, name, _ := strings.Cut(rel, string(filepath.Separator)); name == "" || name[0] < '0' || name[0] > '9' {
+	} else if _, name, _ := strings.Cut(rel, string(filepath.Separator)); name == "" || !strings.HasPrefix(name, rangeFilePrefix) && (name[0] < '0' || name[0] > '9') {
 		return
 	}
 	info, err := os.Stat(diskPath)

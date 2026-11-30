@@ -966,7 +966,7 @@ func (d *DiskCache) wholePath(filePath string, size int64) string {
 // objectFiles returns the range files on disk of the object at filePath.
 func (d *DiskCache) objectFiles(filePath string) []string {
 	filePath = pathpkg.Clean(filePath)
-	files, _ := filepath.Glob(filepath.Join(d.path, diskCacheShard(filePath), "[0-9]*-[0-9]*"+toOSPath(filePath)+cacheFileSuffix))
+	files, _ := filepath.Glob(filepath.Join(d.path, diskCacheShard(filePath), rangeFilePrefix+"[0-9]*-[0-9]*"+rangeFileSeparator+toOSPath(filePath)+cacheFileSuffix))
 	return files
 }
 
@@ -1007,7 +1007,16 @@ func TestParseRangeFile(t *testing.T) {
 	require.Equal(t, int64(10), offset)
 	require.Equal(t, int64(7), size)
 
+	key, offset, size, ok = parseRangeFile(root, in("123obj", "r10-100_123obj"), 100)
+	require.True(t, ok)
+	require.Equal(t, filepath.Join(root, diskCacheShard("123obj"), "123obj"+cacheFileSuffix), key)
+	require.Equal(t, int64(10), offset)
+	require.Equal(t, int64(100), size)
+
 	for name, path := range map[string]string{
+		"named size is not the length":     in("23obj", "r10-1001_23obj"),
+		"named range without a separator":  in("obj", "r10-7obj"),
+		"named range in another shard":     in("23obj", "r10-7_obj"),
 		"no size prefix equals the length": in("123obj", "10-100123obj"),
 		"another object's shard":           in("23obj", "10-7obj"),
 		"whole file":                       in("full123obj", "full123obj"),
@@ -1876,6 +1885,36 @@ func TestRangeReplacementReservesOnlyNewSpace(t *testing.T) {
 			require.True(t, d.cache.Contains(oldPath), "the requested range was published")
 			require.Empty(t, d.ranges.staleOf(d.objectKey("object")))
 			require.True(t, d.cache.Contains(otherPath), "a same-size replacement needs no extra published cache capacity")
+		})
+	}
+}
+
+// The cache files of a whole object and of a range of another object have distinct names,
+// also when the size and path of one spell the size and path of the other.
+func TestCacheNamesOfWholeObjectAndRangeDoNotAlias(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{name: "distinct_cache_name", path: "2627whole"},
+		{name: "same_cache_name", path: "2626whole"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, _, _ := newPrefetchRangeFS(t, 0, 16)
+			fs.server.raw = newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
+			ctx := t.Context()
+			// "whole" and "2626whole" have the same shard. The length and path
+			// concatenate to "12626whole" for these two cache files.
+			data := bytes.Repeat([]byte("x"), 12626)
+			require.NoError(t, fs.Write(ctx, IOVector{FilePath: "whole", Entries: []IOEntry{{Size: int64(len(data)), Data: data}}}))
+			fs.diskCache.Flush(ctx)
+			require.NoError(t, writeUncached(ctx, fs, tc.path, []byte("y")))
+			for _, policy := range []Policy{SkipAllCache, SkipMemoryCache} {
+				vector := &IOVector{FilePath: tc.path, Policy: policy | SkipFullFilePreloads, Entries: []IOEntry{{Size: 1}}}
+				defer vector.Release()
+				require.NoError(t, fs.Read(ctx, vector))
+				require.Equal(t, "y", string(vector.Entries[0].Data), "read with policy %d", policy)
+			}
 		})
 	}
 }

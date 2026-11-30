@@ -3394,3 +3394,90 @@ func TestOversizedRangeEvictsNoOtherRange(t *testing.T) {
 		})
 	}
 }
+
+// A publication whose object was deleted since its bytes were read evicts nothing.
+func TestDeletedPublicationEvictsNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		deletePath string
+	}{
+		{name: "unrelated_delete_allows_publication", deletePath: "unrelated"},
+		{name: "same_path_delete_discards_publication", deletePath: "candidate"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const candidate = "candidate"
+			const warm = "warm"
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			fs, _, data := newPrefetchRangeFS(t, 0, 32<<10)
+			disk := fs.diskCache
+			awaitTransition(t, ctx, disk.load.done)
+			fs.server.memoryLimit = 1
+			storage := newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
+			fs.server.raw = storage
+			write := func(path string) error {
+				return fs.Write(ctx, IOVector{
+					FilePath: path,
+					Entries:  []IOEntry{{Size: int64(len(data)), Data: data}},
+				})
+			}
+
+			require.NoError(t, writeUncached(ctx, fs, "unrelated", []byte("x")))
+			require.NoError(t, write(warm))
+			disk.Flush(ctx)
+			require.NoError(t, ctx.Err())
+			warmPath := disk.pathForIOEntry(warm, IOEntry{Size: int64(len(data))})
+			warmCharge, ok := disk.cache.Size(warmPath)
+			require.True(t, ok, "the warm range must be indexed")
+			require.Positive(t, warmCharge)
+			previous := GlobalDiskCacheSizeHint.Swap(warmCharge)
+			defer GlobalDiskCacheSizeHint.Store(previous)
+
+			beforeReserve := make(chan int64, 1)
+			proceed := make(chan struct{})
+			resume := sync.OnceFunc(func() { close(proceed) })
+			defer resume()
+			disk.fileSync = func(f *os.File) error {
+				if err := f.Sync(); err != nil {
+					return err
+				}
+				info, err := f.Stat()
+				if err != nil {
+					return err
+				}
+				beforeReserve <- fileSize(info)
+				select {
+				case <-proceed:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+
+			written := make(chan error, 1)
+			go func() { written <- write(candidate) }()
+			candidateCharge := awaitTransition(t, ctx, beforeReserve)
+			require.Equal(t, warmCharge, candidateCharge, "either range fits on its own")
+			require.Equal(t, warmCharge, disk.cache.Used(), "reservation is still gated")
+			require.NoError(t, fs.Delete(ctx, tc.deletePath))
+			resume()
+			require.NoError(t, awaitTransition(t, ctx, written))
+			disk.Flush(ctx)
+			require.NoError(t, ctx.Err())
+
+			candidatePath := disk.pathForIOEntry(candidate, IOEntry{Size: int64(len(data))})
+			if tc.deletePath != candidate {
+				require.True(t, disk.cache.Contains(candidatePath), "the live candidate was published")
+				require.False(t, disk.cache.Contains(warmPath), "admitting the live file requires room")
+				return
+			}
+			require.False(t, disk.cache.Contains(candidatePath), "the deleted candidate must not be cached")
+			cached := &IOVector{FilePath: warm, Entries: []IOEntry{{Size: int64(len(data))}}}
+			defer cached.Release()
+			require.NoError(t, disk.Read(ctx, cached))
+			require.True(t, cached.allDone(), "deleted publication evicted the unrelated %d-byte range even though it used no cache space (capacity=%d, used=%d)",
+				warmCharge, disk.cache.Capacity(), disk.cache.Used())
+			require.True(t, bytes.Equal(data, cached.Entries[0].Data))
+		})
+	}
+}

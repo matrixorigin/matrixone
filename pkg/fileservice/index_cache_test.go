@@ -3147,3 +3147,101 @@ func TestIndexObjectReadWithoutCacheWritesSkipsTableCache(t *testing.T) {
 		})
 	}
 }
+
+// The last release of an index-file cache closes it outside the registry lock, so a file
+// service with another index-file cache directory can be made while it drains.
+func TestIndexCacheCloseAllowsIndependentConstruction(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		indexCache bool
+	}{
+		{name: "second_service_without_index_cache"},
+		{name: "second_service_with_separate_index_cache", indexCache: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			closing, cancelClose := context.WithCancel(ctx)
+			closeWaiting := make(chan struct{})
+			closeCtx := closeWaitContext{Context: closing, called: sync.OnceFunc(func() { close(closeWaiting) })}
+
+			config := indexCacheConfig(t, 0, 64<<20)
+			config.MemoryCapacity = ptrTo[toml.ByteSize](0)
+			fs, err := NewS3FS(ctx, ObjectStorageArguments{
+				Name: "first", Endpoint: "disk", Bucket: t.TempDir(),
+			}, config, nil, false, false)
+			require.NoError(t, err)
+			t.Cleanup(func() { fs.Close(context.Background()) })
+			defer cancelClose()
+			cache := fs.IndexFileCache()
+			require.NotNil(t, cache)
+
+			otherConfig := indexCacheConfig(t, 0, 64<<20)
+			otherConfig.MemoryCapacity = ptrTo[toml.ByteSize](0)
+			otherConfig.IndexFileCacheEnabled = tc.indexCache
+			otherArgs := ObjectStorageArguments{Name: "second", Endpoint: "disk", Bucket: t.TempDir()}
+			type creation struct {
+				fs  *S3FS
+				err error
+			}
+			created := make(chan creation, 1)
+			entered, proceed, constructing := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			resume := sync.OnceFunc(func() { close(proceed) })
+			defer resume()
+			put := make(chan error, 1)
+			go func() {
+				_, err := cache.Put(ctx, "object", []IndexCacheFile{{
+					Name: "data",
+					Open: func(context.Context) (io.ReadCloser, error) {
+						close(entered)
+						<-proceed
+						close(constructing)
+						other, err := NewS3FS(ctx, otherArgs, otherConfig, nil, false, false)
+						created <- creation{fs: other, err: err}
+						return io.NopCloser(bytes.NewReader([]byte("data"))), nil
+					},
+				}})
+				put <- err
+			}()
+			awaitTransition(t, ctx, entered)
+			closed := make(chan struct{})
+			go func() {
+				fs.Close(closeCtx)
+				close(closed)
+			}()
+			awaitTransition(t, ctx, closeWaiting)
+
+			resume()
+			awaitTransition(t, ctx, constructing)
+			var result creation
+			neededCancel := false
+			guard := time.NewTimer(time.Second)
+			defer guard.Stop()
+			select {
+			case result = <-created:
+			case <-guard.C:
+				neededCancel = true
+				cancelClose()
+				result = awaitTransition(t, ctx, created)
+			}
+			if result.fs != nil {
+				defer result.fs.Close(context.Background())
+			}
+			awaitTransition(t, ctx, closed)
+			require.NoError(t, awaitTransition(t, ctx, put))
+			require.NoError(t, result.err)
+			require.False(t, neededCancel, "construction of an independent file service stalled until Close's context was canceled")
+		})
+	}
+}
+
+// closeWaitContext calls called when its Done is first waited on.
+type closeWaitContext struct {
+	context.Context
+	called func()
+}
+
+func (c closeWaitContext) Done() <-chan struct{} {
+	c.called()
+	return c.Context.Done()
+}
