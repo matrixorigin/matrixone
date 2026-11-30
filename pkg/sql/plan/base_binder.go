@@ -2794,7 +2794,7 @@ func mysqlNumericPrefixFunctionArg(name string, idx, argCount int, source, targe
 
 func (b *baseBinder) numericColumnType(astExpr *tree.UnresolvedName) (Type, bool) {
 	if b.ctx == nil {
-		return Type{}, false
+		return b.numericColumnTypeForPersistedExpressionBinder(astExpr)
 	}
 	ctx := b.ctx
 	for ctx != nil {
@@ -2804,6 +2804,34 @@ func (b *baseBinder) numericColumnType(astExpr *tree.UnresolvedName) (Type, bool
 		ctx = ctx.parent
 		for ctx != nil && ctx.binder == nil {
 			ctx = ctx.parent
+		}
+	}
+	return Type{}, false
+}
+
+// numericColumnTypeForPersistedExpressionBinder resolves a column's declared
+// type for the display-opt-in persisted-expression binder (CHECK constraints
+// and generated columns), which binds without a BindContext but carries the
+// table's own column types. The resolution is ENUM/SET-aware only so
+// unrelated numeric expressions keep their historical generic discovery, and
+// no-opt-in persisted binders (functional indices, raw-era rebind) resolve
+// nothing at all — their bindings stay byte-identical to the pre-change
+// behavior.
+func (b *baseBinder) numericColumnTypeForPersistedExpressionBinder(astExpr *tree.UnresolvedName) (Type, bool) {
+	if astExpr.NumParts > 1 {
+		return Type{}, false
+	}
+	persisted, ok := b.impl.(interface {
+		persistedExpressionColumnTypes() ([]string, []plan.Type)
+	})
+	if !ok {
+		return Type{}, false
+	}
+	names, types := persisted.persistedExpressionColumnTypes()
+	col := astExpr.ColName()
+	for i, c := range names {
+		if i < len(types) && c == col && isEnumOrSetPlanType(&types[i]) {
+			return types[i], true
 		}
 	}
 	return Type{}, false

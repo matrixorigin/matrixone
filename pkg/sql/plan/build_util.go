@@ -1534,9 +1534,13 @@ func buildGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ p
 	// A bare ENUM/SET reference feeding a storage-coercion target keeps the
 	// raw stored reference: INT/numeric targets consume the ordinal or
 	// bitmap, and BOOL keeps the mode-gated storage-truth contract,
-	// preserving the established DDL admission and target coercion. String
-	// and ENUM/SET targets keep the displayed label semantics of this repair.
-	if !types.T(typ.Id).IsMySQLString() && !isEnumOrSetPlanType(&typ) {
+	// preserving the established DDL admission and target coercion. An
+	// ENUM/SET target with exactly the source's declaration keeps the raw
+	// stored reference too, so the bitmap passes through unmodified; string
+	// targets and differing ENUM/SET declarations keep the displayed label
+	// semantics of this repair.
+	if !types.T(typ.Id).IsMySQLString() && !isEnumOrSetPlanType(&typ) ||
+		bareEnumSetSourceSharesDeclaration(genAttr.Expr, typ, colNames, colTypes) {
 		if raw, unwrapped := bareColumnDisplayRootToStorageRef(genAttr.Expr, planExpr, colNames, colTypes); unwrapped {
 			planExpr = raw
 		}

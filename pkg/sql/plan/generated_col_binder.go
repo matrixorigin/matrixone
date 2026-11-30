@@ -56,6 +56,19 @@ func (b *GeneratedColBinder) enableDisplayMySQLSpecialTypes() {
 	b.displayMySQLSpecialTypes = true
 }
 
+// persistedExpressionColumnTypes exposes the owning table's column
+// declarations to shared numeric type discovery, which runs without a
+// BindContext for persisted CHECK and generated-column expressions. The
+// exposure is display-opt-in only: functional-index construction and raw-era
+// rebind keep the historical no-op-in behavior with no resolved columns and
+// their exact pre-change bindings.
+func (b *GeneratedColBinder) persistedExpressionColumnTypes() ([]string, []plan.Type) {
+	if !b.displayMySQLSpecialTypes {
+		return nil, nil
+	}
+	return b.colNames, b.colTypes
+}
+
 func (b *GeneratedColBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool) (*plan.Expr, error) {
 	return b.baseBindExpr(astExpr, depth, isRoot)
 }
@@ -79,10 +92,23 @@ func (b *GeneratedColBinder) BindColRef(astExpr *tree.UnresolvedName, _ int32, _
 			// Mirror baseBinder.BindColRef's context-sensitive ENUM/SET binding:
 			// binding a displayed reference adds the label wrapper carrying this
 			// column's own declaration, while a numeric/bitwise context that set
-			// bindRawMySQLSpecialType keeps the stored ordinal/bitmap. The shared
-			// function-argument machinery recovers raw storage for numeric and
-			// boolean-truth contracts afterwards, exactly as in ordinary SELECT.
-			if !b.displayMySQLSpecialTypes || b.bindRawMySQLSpecialType || !isEnumOrSetPlanType(&b.colTypes[i]) {
+			// bindRawMySQLSpecialType keeps the stored ordinal/bitmap. A raw SET
+			// reference exposes its physical uint64 bitmap with the member
+			// metadata cleared — the same shape the ordinary physical recovery
+			// produces — so downstream numeric contracts never convert back
+			// through SET semantics; a raw ENUM reference keeps its stored type
+			// and members. The shared function-argument machinery then applies
+			// numeric and boolean-truth contracts afterwards, exactly as in
+			// ordinary SELECT.
+			if !b.displayMySQLSpecialTypes || !isEnumOrSetPlanType(&b.colTypes[i]) {
+				return ref, nil
+			}
+			if b.bindRawMySQLSpecialType {
+				if isSetPlanType(&b.colTypes[i]) {
+					bitmap := DeepCopyExpr(ref)
+					bitmap.Typ.Enumvalues = ""
+					return bitmap, nil
+				}
 				return ref, nil
 			}
 			return makeEnumOrSetDisplayValue(b.GetContext(), ref)

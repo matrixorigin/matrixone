@@ -3212,3 +3212,206 @@ func TestTableDumpRejectsResolvedInternalIndex(t *testing.T) {
 		})
 	}
 }
+
+// The recovered-binding acceptance reproduces the released v1 manifest's
+// fingerprint, and only that fingerprint: a manifest whose schema hash and
+// main relation carry the recovered binding's hash accepts; a foreign schema
+// hash, a missing main-relation fingerprint, or no recovered binding rejects.
+// Nothing bypasses the strict schema gate.
+func TestTableDumpRecoveredBindingMainHashAuthenticatesLegacyV1(t *testing.T) {
+	def := &plan.TableDef{
+		Name:      "src",
+		Createsql: "CREATE TABLE src (id INT PRIMARY KEY)",
+	}
+	recoveredHash, err := tableSchemaHash(def)
+	require.NoError(t, err)
+	require.NotEmpty(t, recoveredHash)
+
+	manifest := &tableDumpManifest{
+		Version:     tableDumpFormatVersion,
+		SourceTable: "src",
+		SchemaHash:  recoveredHash,
+		Relations: []tableDumpRelation{{
+			Role: "main", SourceTable: "src", SchemaHash: recoveredHash,
+		}},
+	}
+	got, err := tableDumpRecoveredBindingMainHash(context.Background(), def, manifest)
+	require.NoError(t, err)
+	require.Equal(t, recoveredHash, got, "a manifest carrying the recovered binding's fingerprint accepts")
+
+	foreign := &tableDumpManifest{
+		Version:     tableDumpFormatVersion,
+		SourceTable: "src",
+		SchemaHash:  "e6fd1c0e19cb21fa26d1dcb1cd6fee7b17ab57ef68cf4b9b17f70e1f1f8a4e7",
+		Relations: []tableDumpRelation{{
+			Role: "main", SourceTable: "src", SchemaHash: recoveredHash,
+		}},
+	}
+	got, err = tableDumpRecoveredBindingMainHash(context.Background(), def, foreign)
+	require.NoError(t, err)
+	require.Empty(t, got, "a foreign manifest fingerprint rejects without a waiver")
+
+	missingRelation := &tableDumpManifest{
+		Version:     tableDumpFormatVersion,
+		SourceTable: "src",
+		SchemaHash:  recoveredHash,
+	}
+	got, err = tableDumpRecoveredBindingMainHash(context.Background(), def, missingRelation)
+	require.NoError(t, err)
+	require.Empty(t, got, "a manifest whose main relation does not carry the fingerprint rejects")
+
+	got, err = tableDumpRecoveredBindingMainHash(context.Background(), nil, manifest)
+	require.NoError(t, err)
+	require.Empty(t, got, "no recovered binding never waives the strict gate")
+}
+
+// The retained supported-release artifact (v4.2.8-hotfix-20261126, ZIP
+// SHA-256 da2f83f766..., archive digest 3d989acb..., manifest v1) recorded
+// the released fingerprint 52c86213bd12c006b4e4178567945461e0077afa97cbee547be176eb977b81e0.
+// The regression pins the deterministic release-emission renderer to the
+// measured emission format and that real released fingerprint — not a
+// fabricated hash — and pins the restricted-family refusals that keep the
+// strict 20301 gate intact: distinct schemas emit distinct text, and
+// unproven shapes refuse instead of guessing.
+func TestTableDumpReleasedV1FingerprintMatchesReleasedArtifact(t *testing.T) {
+	def := &plan.TableDef{
+		Name: "src",
+		Pkey: &plan.PrimaryKeyDef{PkeyColName: "id", Names: []string{"id"}},
+		Cols: []*plan.ColDef{
+			{
+				Name:       "id",
+				OriginName: "id",
+				Primary:    true,
+				// Scale -1 is the live engine's unset marker on int32
+				// definitions (confirmed by the instrumented loader probe);
+				// it must not refuse the released emission.
+				Typ:     plan.Type{Id: int32(types.T_int32), Scale: -1},
+				Default: &plan.Default{NullAbility: false, OriginString: ""},
+			},
+			{
+				Name:       "e",
+				OriginName: "e",
+				Typ:        plan.Type{Id: int32(types.T_enum), Enumvalues: "a,b"},
+				Default:    &plan.Default{NullAbility: true, OriginString: "null"},
+			},
+			{
+				Name:       "s",
+				OriginName: "s",
+				Typ:        plan.Type{Id: int32(types.T_uint64), Enumvalues: "a,b"},
+				Default:    &plan.Default{NullAbility: true, OriginString: "null"},
+			},
+			{
+				Name:       "ge",
+				OriginName: "ge",
+				Typ:        plan.Type{Id: int32(types.T_varchar), Width: 16, Charset: uint32(types.CharsetType(types.T_varchar))},
+				Default:    &plan.Default{NullAbility: true, OriginString: "null"},
+				GeneratedCol: &plan.GeneratedCol{
+					OriginString: "concat(e, '!')", IsStored: true, Expr: &plan.Expr{},
+				},
+			},
+			{
+				Name:       "gs",
+				OriginName: "gs",
+				Typ:        plan.Type{Id: int32(types.T_varchar), Width: 16, Charset: uint32(types.CharsetType(types.T_varchar))},
+				Default:    &plan.Default{NullAbility: true, OriginString: "null"},
+				GeneratedCol: &plan.GeneratedCol{
+					OriginString: "concat(s, '!')", IsStored: true, Expr: &plan.Expr{},
+				},
+			},
+		},
+	}
+	emission, ok := tableDumpReleasedV1Emission(def)
+	require.True(t, ok, "the archived release table family must render")
+	require.Equal(t,
+		"CREATE TABLE `__table_dump_target__` (\n"+
+			"  `id` int NOT NULL,\n"+
+			"  `e` enum('a','b') DEFAULT NULL,\n"+
+			"  `s` set('a','b') DEFAULT NULL,\n"+
+			"  `ge` varchar(16) GENERATED ALWAYS AS (concat(e, '!')) STORED,\n"+
+			"  `gs` varchar(16) GENERATED ALWAYS AS (concat(s, '!')) STORED,\n"+
+			"  PRIMARY KEY (`id`)\n"+
+			")",
+		emission)
+	hash, err := tableDumpReleasedV1Fingerprint(def)
+	require.NoError(t, err)
+	require.Equal(t,
+		"52c86213bd12c006b4e4178567945461e0077afa97cbee547be176eb977b81e0",
+		hash,
+		"the deterministic emission must reproduce the measured released fingerprint")
+
+	// Field changes must not collapse distinct target schemas: shifting a
+	// member list changes the emitted text.
+	shifted := proto.Clone(def).(*plan.TableDef)
+	shifted.Cols[1].Typ.Enumvalues = "a,b,c"
+	shiftedEmission, ok := tableDumpReleasedV1Emission(shifted)
+	require.True(t, ok)
+	require.NotEqual(t, emission, shiftedEmission)
+
+	// Unproven shapes refuse instead of guessing: an explicit default, a
+	// column comment, a secondary index, and a composite primary key all
+	// leave the proven family and keep the strict schema gate applied.
+	explicitDefault := proto.Clone(def).(*plan.TableDef)
+	explicitDefault.Cols[2].Default.OriginString = "0"
+	refused, err := tableDumpReleasedV1Fingerprint(explicitDefault)
+	require.NoError(t, err)
+	require.Empty(t, refused)
+
+	commented := proto.Clone(def).(*plan.TableDef)
+	commented.Cols[0].Comment = "keep"
+	refused, err = tableDumpReleasedV1Fingerprint(commented)
+	require.NoError(t, err)
+	require.Empty(t, refused)
+
+	indexed := proto.Clone(def).(*plan.TableDef)
+	indexed.Indexes = []*plan.IndexDef{{IndexName: "idx"}}
+	refused, err = tableDumpReleasedV1Fingerprint(indexed)
+	require.NoError(t, err)
+	require.Empty(t, refused)
+
+	composite := proto.Clone(def).(*plan.TableDef)
+	composite.Pkey.Names = []string{"id", "e"}
+	composite.Pkey.PkeyColName = catalog.CPrimaryKeyColName
+	refused, err = tableDumpReleasedV1Fingerprint(composite)
+	require.NoError(t, err)
+	require.Empty(t, refused)
+
+	// The discovered collation discriminator: a same-shape target whose
+	// generated varchar column carries an explicit utf8mb4_bin declaration
+	// renders the released explicit clause and can never match the authentic
+	// archive's implicit fingerprint, while any other unproven effective
+	// text collation refuses instead of guessing.
+	explicitBin := proto.Clone(def).(*plan.TableDef)
+	explicitBin.Cols[3].Typ.Charset = uint32(types.CharsetUTF8MB4Bin)
+	binEmission, ok := tableDumpReleasedV1Emission(explicitBin)
+	require.True(t, ok)
+	require.Contains(t, binEmission,
+		"`ge` varchar(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin GENERATED ALWAYS AS (concat(e, '!')) STORED")
+	require.NotEqual(t, emission, binEmission)
+	binHash, err := tableDumpReleasedV1Fingerprint(explicitBin)
+	require.NoError(t, err)
+	require.NotEqual(t, hash, binHash,
+		"an explicit-collation target must not reproduce the released implicit fingerprint")
+
+	unprovedCollation := proto.Clone(def).(*plan.TableDef)
+	unprovedCollation.Cols[4].Typ.Charset = uint32(types.CharsetUTF8MB4UnicodeCI)
+	refused, err = tableDumpReleasedV1Fingerprint(unprovedCollation)
+	require.NoError(t, err)
+	require.Empty(t, refused)
+
+	// A fenced collation revision with equal Charset bytes is a differing
+	// effective revision: the live probe proved the post-ALTER family
+	// reachable — the table carried CollationVersion V1 while the columns'
+	// Charset bytes stayed equal — and that family took the legacy fallback
+	// before the revision pin. Both revision dimensions now refuse.
+	fencedTable := proto.Clone(def).(*plan.TableDef)
+	fencedTable.CollationVersion = 1
+	refused, err = tableDumpReleasedV1Fingerprint(fencedTable)
+	require.NoError(t, err)
+	require.Empty(t, refused)
+
+	fencedColumn := proto.Clone(def).(*plan.TableDef)
+	fencedColumn.Cols[3].Typ.CollationVersion = 1
+	refused, err = tableDumpReleasedV1Fingerprint(fencedColumn)
+	require.NoError(t, err)
+	require.Empty(t, refused)
+}

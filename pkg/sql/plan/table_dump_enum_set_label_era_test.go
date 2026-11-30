@@ -18,9 +18,11 @@ import (
 	"context"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 )
@@ -398,4 +400,95 @@ func requireEqualEraTrees(t *testing.T, compiler *MockCompilerContext, schema st
 		tableDumpLabelEraGeneratedExpr(t, current),
 		tableDumpLabelEraGeneratedExpr(t, enumRaw)),
 		"a numeric-only ENUM position binds byte-identical era trees")
+}
+
+// A bare ENUM/SET source feeding a generated target with exactly the same
+// declaration keeps the raw stored reference, so bitmaps 0 and 1 pass through
+// unmodified; genuinely different declarations keep the displayed label so
+// member mapping stays explicit, and parenthesized roots unwrap the same way.
+func TestBareSameDeclarationEnumSetTargetKeepsStoredBitmap(t *testing.T) {
+	const sameSet = `create table t (s SET('') , g SET('') generated always as (s) stored)`
+	const parenSet = `create table t (s SET('') , g SET('') generated always as ((s)) stored)`
+	const diffSet = `create table t (s SET('') , g SET('a','b') generated always as (s) stored)`
+	const sameEnum = `create table t (n ENUM('x','y') , g ENUM('x','y') generated always as (n) stored)`
+	const diffEnum = `create table t (n ENUM('x','y') , g ENUM('y','x') generated always as (n) stored)`
+
+	for _, tc := range []struct {
+		schema  string
+		wrapper string
+		raw     bool
+	}{
+		{sameSet, moSetCastIndexToValueFun, true},
+		{parenSet, moSetCastIndexToValueFun, true},
+		{diffSet, moSetCastIndexToValueFun, false},
+		{sameEnum, moEnumCastIndexToValueFun, true},
+		{diffEnum, moEnumCastIndexToValueFun, false},
+	} {
+		proc := newPlanTestProcess(t)
+		compiler := NewMockCompilerContext(false, proc)
+		compiler.tables["t"] = &planpb.TableDef{Name: "t"}
+		def := buildTableDumpLabelEraTableDef(t, compiler, tc.schema)
+		fns := generatedColEnumSetFnsForTest(tableDumpLabelEraGeneratedExpr(t, def), tc.wrapper)
+		if tc.raw {
+			require.Empty(t, fns,
+				"the same-declaration bare root binds the raw stored reference: %s", tc.schema)
+		} else {
+			require.NotEmpty(t, fns,
+				"a differing declaration keeps the displayed label conversion: %s", tc.schema)
+		}
+	}
+}
+
+// The persisted CHECK expression under an explicit numeric cast root binds the
+// same raw storage as ordinary SELECT: shared context-sensitive rules resolve
+// the owning column's declared type for the persisted binder, so
+// CAST(CONCAT(e,'0') AS UNSIGNED) consumes the stored ordinal inside the
+// CONCAT subtree and the constraint accepts exactly what the matching SELECT
+// predicate accepts. A plain display reference keeps the label in the same
+// table.
+func TestPersistedCheckNumericCastAlignsWithSelectBinding(t *testing.T) {
+	const schema = `create table t (k int primary key, e ENUM('11','22'),
+  g VARCHAR(20) generated always as (CAST(e AS CHAR)),
+  constraint c1 check (CAST(CONCAT(e,'0') AS UNSIGNED)=220))`
+	proc := newPlanTestProcess(t)
+	compiler := NewMockCompilerContext(false, proc)
+	compiler.tables["t"] = &planpb.TableDef{Name: "t"}
+	def := buildTableDumpLabelEraTableDef(t, compiler, schema)
+
+	require.NotEmpty(t,
+		generatedColEnumSetFnsForTest(tableDumpLabelEraGeneratedExpr(t, def), moEnumCastIndexToValueFun),
+		"the generated display reference keeps its label semantics")
+	require.NotEmpty(t, def.Checks, "fixture binds a CHECK constraint")
+	require.Empty(t,
+		generatedColEnumSetFnsForTest(def.Checks[0].Check, moEnumCastIndexToValueFun),
+		"the numeric cast root binds raw storage, matching ordinary SELECT semantics")
+}
+
+// The persisted-binder type discovery is display-opt-in and ENUM/SET-aware
+// only: no-opt-in persisted binders (functional indices, raw-era rebind)
+// resolve no columns at all and keep their exact pre-change bindings, and
+// unrelated numeric expressions stay on the historical generic discovery,
+// while the opted-in CHECK/generated binder resolves exactly the special
+// columns its table declares.
+func TestPersistedBinderDiscoveryIsOptInAndEnumSetScoped(t *testing.T) {
+	proc := newPlanTestProcess(t)
+	enumT := planpb.Type{Id: int32(types.T_enum), Enumvalues: "11,22"}
+	intT := planpb.Type{Id: int32(types.T_int32)}
+	unresolved := func(col string) *tree.UnresolvedName {
+		return tree.NewUnresolvedName(tree.NewCStr(col, 1))
+	}
+
+	optedIn := NewGeneratedColBinder(proc.Ctx, []string{"e", "i"}, []planpb.Type{enumT, intT})
+	optedIn.enableDisplayMySQLSpecialTypes()
+	typ, ok := optedIn.numericColumnType(unresolved("e"))
+	require.True(t, ok, "the opted-in persisted binder resolves its special columns")
+	require.True(t, isEnumOrSetPlanType(&typ))
+	_, ok = optedIn.numericColumnType(unresolved("i"))
+	require.False(t, ok, "unrelated numeric columns stay on the historical generic resolver")
+
+	noOptIn := NewGeneratedColBinder(proc.Ctx, []string{"e", "i"}, []planpb.Type{enumT, intT})
+	_, ok = noOptIn.numericColumnType(unresolved("e"))
+	require.False(t, ok, "functional-index and raw-era consumers resolve no special columns")
+	_, ok = noOptIn.numericColumnType(unresolved("i"))
+	require.False(t, ok)
 }

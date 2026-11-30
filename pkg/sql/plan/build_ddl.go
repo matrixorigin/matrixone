@@ -5119,6 +5119,41 @@ func bareColumnDisplayRootToStorageRef(astRoot tree.Expr, bound *plan.Expr, colN
 	return DeepCopyExpr(fn.Args[1]), true
 }
 
+// bareEnumSetSourceSharesDeclaration reports whether the bare generated
+// expression root references the owning column with exactly the generated
+// target's ENUM/SET declaration. The raw stored reference then carries the
+// target's semantics directly, preserving bitmaps 0 and 1 unchanged; a
+// differing declaration keeps the displayed label so member mapping stays
+// explicit.
+func bareEnumSetSourceSharesDeclaration(astRoot tree.Expr, target plan.Type, colNames []string, colTypes []plan.Type) bool {
+	if !isEnumOrSetPlanType(&target) {
+		return false
+	}
+	name := astRoot
+	for {
+		paren, isParen := name.(*tree.ParenExpr)
+		if !isParen {
+			break
+		}
+		name = paren.Expr
+	}
+	col, ok := name.(*tree.UnresolvedName)
+	if !ok || col.NumParts > 1 {
+		return false
+	}
+	colMatch := col.ColName()
+	for i, c := range colNames {
+		if c != colMatch {
+			continue
+		}
+		if i >= len(colTypes) || !isEnumOrSetPlanType(&colTypes[i]) {
+			return false
+		}
+		return colTypes[i].Id == target.Id && colTypes[i].Enumvalues == target.Enumvalues
+	}
+	return false
+}
+
 func formatCheckConstraintExpr(expr tree.Expr) string {
 	opts := []tree.FmtCtxOption{
 		tree.WithSingleQuoteString(),
