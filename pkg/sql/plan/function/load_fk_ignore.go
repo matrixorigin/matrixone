@@ -36,13 +36,13 @@ func RequireLoadFKIgnoreProtocol(ctx context.Context, proc *process.Process) err
 			}
 		}
 	}
-	return moerr.NewNotSupported(ctx, "IGNORE foreign-key filtering requires MORPC protocol version 125")
+	return moerr.NewNotSupported(ctx, "LOAD IGNORE foreign-key filtering requires MORPC protocol version 125")
 }
 
-// loadFKIgnoreCheck is used by INSERT IGNORE and LOAD DATA IGNORE.
+// fkIgnoreCheck is used by INSERT IGNORE and LOAD DATA IGNORE.
 // Parent existence and MATCH SIMPLE are resolved before this predicate. One
 // combined FK result yields exactly one warning per rejected candidate.
-func loadFKIgnoreCheck(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+func fkIgnoreCheck(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	flags := vector.GenerateFunctionFixedTypeParameter[bool](parameters[0])
 	res := vector.MustFunctionResult[bool](result)
 	var warnings process.WarningAccumulator

@@ -1,5 +1,5 @@
+drop database if exists insert_ignore_constraint_actions;
 create database insert_ignore_constraint_actions;
-database insert_ignore_constraint_actions already exists
 use insert_ignore_constraint_actions;
 create table ig_action(id int primary key, v int, key(v), constraint positive_v check(v > 0));
 insert into ig_action values (1,3);

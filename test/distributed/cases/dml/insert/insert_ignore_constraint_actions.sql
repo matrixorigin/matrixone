@@ -1,3 +1,4 @@
+drop database if exists insert_ignore_constraint_actions;
 create database insert_ignore_constraint_actions;
 use insert_ignore_constraint_actions;
 

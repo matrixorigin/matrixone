@@ -2479,27 +2479,23 @@ func (builder *QueryBuilder) bindInsertIgnoreFKPredicate(bindCtx *BindContext, t
 	if err != nil || len(oks) == 0 {
 		return node, nil, err
 	}
-	pass, err := builder.allInsertFKs(oks)
-	if err != nil {
-		return node, nil, err
-	}
-	if err := function.RequireLoadFKIgnoreProtocol(builder.GetContext(), builder.compCtx.GetProcess()); err != nil {
-		return node, nil, err
-	}
-	pass, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "_load_fk_ignore_check", []*plan.Expr{pass})
-	return node, pass, err
-}
-
-func (builder *QueryBuilder) allInsertFKs(oks []*plan.Expr) (*plan.Expr, error) {
-	pass := DeepCopyExpr(oks[0])
+	pass := oks[0]
 	for _, ok := range oks[1:] {
-		var err error
-		pass, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "and", []*plan.Expr{pass, DeepCopyExpr(ok)})
+		pass, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "and", []*plan.Expr{pass, ok})
 		if err != nil {
-			return nil, err
+			return node, nil, err
 		}
 	}
-	return pass, nil
+	name := "_fk_ignore_check"
+	if builder.qry.LoadTag {
+		// LOAD plans keep their existing versioned function identity.
+		if err := function.RequireLoadFKIgnoreProtocol(builder.GetContext(), builder.compCtx.GetProcess()); err != nil {
+			return node, nil, err
+		}
+		name = "_load_fk_ignore_check"
+	}
+	pass, err = BindFuncExprImplByPlanExpr(builder.GetContext(), name, []*plan.Expr{pass})
+	return node, pass, err
 }
 
 // DEDUP tracks changes in table-column order. Fresh-insert admission reads
