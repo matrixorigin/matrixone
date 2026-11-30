@@ -14,105 +14,110 @@
 
 package vector
 
-import "math"
+import (
+	"math"
+	"math/bits"
 
-// minMaxUnrollRows is the column length from which the unrolled min/max
-// kernels are used. Below it the plain loop is as fast.
-const minMaxUnrollRows = 32
-
-// integerT is every fixed-size type that orders like its integer
-// representation, including the temporal and enum types built on integers.
-type integerT interface {
-	~int8 | ~int16 | ~int32 | ~int64 | ~uint8 | ~uint16 | ~uint32 | ~uint64
-}
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
+	"github.com/matrixorigin/matrixone/pkg/common/minmax"
+)
 
 // IntegerGetMinAndMax returns the min and max of an integer-backed vector
 // that has at least one non-NULL row.
-func IntegerGetMinAndMax[T integerT](vec *Vector) (minv, maxv T) {
-	if vec.class == FLAT && vec.length >= minMaxUnrollRows && !vec.HasNull() {
-		return integerMinMaxNoNull(MustFixedColNoTypeCheck[T](vec))
+func IntegerGetMinAndMax[T minmax.IntegerT](vec *Vector) (minv, maxv T) {
+	col := MustFixedColNoTypeCheck[T](vec)
+	if vec.IsConst() || !vec.HasNull() {
+		return minmax.Integer(col)
 	}
-	return OrderedGetMinAndMax[T](vec)
+
+	np := vec.nsp.GetBitmap()
+	found := false
+	for start := 0; start < len(col); {
+		end, valid := validRun(np, start, len(col))
+		rows := col[start:end]
+		start = end
+		if valid == 0 {
+			continue
+		}
+		var lo, hi T
+		if valid == math.MaxUint64 {
+			lo, hi = minmax.Integer(rows)
+		} else {
+			lo, hi = integerMinMaxValid(rows, valid)
+		}
+		if !found {
+			minv, maxv, found = lo, hi, true
+		} else {
+			minv, maxv = min(minv, lo), max(maxv, hi)
+		}
+	}
+	return
 }
 
-// integerMinMaxNoNull scans a column of at least four values. Four
-// independent accumulators remove the serial min/max dependency without
-// changing integer ordering.
-func integerMinMaxNoNull[T integerT](col []T) (T, T) {
-	lo0, hi0 := col[0], col[0]
-	lo1, hi1 := col[1], col[1]
-	lo2, hi2 := col[2], col[2]
-	lo3, hi3 := col[3], col[3]
-	col = col[4:]
-	for len(col) >= 4 {
-		a, b, c, d := col[0], col[1], col[2], col[3]
-		lo0, hi0 = min(lo0, a), max(hi0, a)
-		lo1, hi1 = min(lo1, b), max(hi1, b)
-		lo2, hi2 = min(lo2, c), max(hi2, c)
-		lo3, hi3 = min(lo3, d), max(hi3, d)
-		col = col[4:]
+// FloatGetMinAndMax returns the min and max of a float vector, ignoring NULL
+// and NaN. NaN is not equal to any SQL value, including itself, so it cannot
+// widen a useful min/max summary. ok is false for an all-NULL/all-NaN vector,
+// which keeps the zonemap uninitialized instead of publishing NaN bounds. When
+// +0 and -0 tie for a bound either may be returned; they are equal as values.
+func FloatGetMinAndMax[T minmax.FloatT](vec *Vector) (minv, maxv T, ok bool) {
+	col := MustFixedColNoTypeCheck[T](vec)
+	// The bounds of no values: minv > maxv until a value is seen.
+	minv, maxv = T(math.Inf(1)), T(math.Inf(-1))
+	if vec.IsConst() || !vec.HasNull() {
+		minv, maxv = minmax.Float(col, minv, maxv)
+		return minv, maxv, minv <= maxv
 	}
-	lo, hi := min(lo0, lo1, lo2, lo3), max(hi0, hi1, hi2, hi3)
-	for _, value := range col {
+
+	np := vec.nsp.GetBitmap()
+	for start := 0; start < len(col); {
+		end, valid := validRun(np, start, len(col))
+		rows := col[start:end]
+		start = end
+		if valid == math.MaxUint64 {
+			minv, maxv = minmax.Float(rows, minv, maxv)
+			continue
+		}
+		for ; valid != 0; valid &= valid - 1 {
+			value := rows[bits.TrailingZeros64(valid)]
+			if value < minv {
+				minv = value
+			}
+			if value > maxv {
+				maxv = value
+			}
+		}
+	}
+	return minv, maxv, minv <= maxv
+}
+
+// validRun returns the end of the next rows to scan among rows [start, n),
+// where start is a multiple of 64 below n. When valid is all ones, every row
+// of [start, end) is valid and the run spans whole null-bitmap words up to the
+// first one with a NULL. Otherwise the run is the one word at start, and bit b
+// of valid is set when row start+b is below n and not NULL.
+func validRun(np *bitmap.Bitmap, start, n int) (end int, valid uint64) {
+	for end = start; end < n; end += 64 {
+		rows := uint64(math.MaxUint64) >> (64 - min(64, n-end))
+		valid = ^np.Word(end/64) & rows
+		if valid == rows {
+			continue
+		}
+		if end > start {
+			return end, math.MaxUint64
+		}
+		return min(start+64, n), valid
+	}
+	return n, math.MaxUint64
+}
+
+// integerMinMaxValid scans the rows of block, at most 64, whose bit is set in
+// valid. valid is not zero.
+func integerMinMaxValid[T minmax.IntegerT](block []T, valid uint64) (T, T) {
+	lo := block[bits.TrailingZeros64(valid)]
+	hi := lo
+	for ; valid != 0; valid &= valid - 1 {
+		value := block[bits.TrailingZeros64(valid)]
 		lo, hi = min(lo, value), max(hi, value)
 	}
 	return lo, hi
-}
-
-// floatMinMaxNoNull scans a column without NULLs, skipping NaN like
-// FloatGetMinAndMax: comparisons with NaN are false, so NaN never replaces an
-// accumulator. ok is false when every value is NaN. When +0 and -0 tie for a
-// bound either may be returned; they are equal as values.
-func floatMinMaxNoNull[T ~float32 | ~float64](col []T) (lo, hi T, ok bool) {
-	inf, negInf := T(math.Inf(1)), T(math.Inf(-1))
-	lo0, lo1, lo2, lo3 := inf, inf, inf, inf
-	hi0, hi1, hi2, hi3 := negInf, negInf, negInf, negInf
-	for len(col) >= 4 {
-		a, b, c, d := col[0], col[1], col[2], col[3]
-		if a < lo0 {
-			lo0 = a
-		}
-		if a > hi0 {
-			hi0 = a
-		}
-		if b < lo1 {
-			lo1 = b
-		}
-		if b > hi1 {
-			hi1 = b
-		}
-		if c < lo2 {
-			lo2 = c
-		}
-		if c > hi2 {
-			hi2 = c
-		}
-		if d < lo3 {
-			lo3 = d
-		}
-		if d > hi3 {
-			hi3 = d
-		}
-		col = col[4:]
-	}
-	lo, hi = lo0, hi0
-	for _, l := range [...]T{lo1, lo2, lo3} {
-		if l < lo {
-			lo = l
-		}
-	}
-	for _, h := range [...]T{hi1, hi2, hi3} {
-		if h > hi {
-			hi = h
-		}
-	}
-	for _, value := range col {
-		if value < lo {
-			lo = value
-		}
-		if value > hi {
-			hi = value
-		}
-	}
-	return lo, hi, lo <= hi
 }
