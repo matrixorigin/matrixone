@@ -22,6 +22,8 @@ import (
 	"math"
 	"math/bits"
 	"simd/archsimd"
+
+	"github.com/matrixorigin/matrixone/pkg/common/util"
 )
 
 var select8 = [1][32]uint8{
@@ -1108,6 +1110,11 @@ func float32ValidSIMD(col []float32, valid []uint64, lo, hi float32) (_, _ float
 // float32ValidAVX2 widens lo and hi with the valid rows of col, which has 64 rows per
 // word of valid. NULL lanes are replaced by NaN, which widens nothing.
 func float32ValidAVX2(col []float32, valid []uint64, lo, hi float32) (float32, float32) {
+	// The keys order like the floats: a negative value's other bits flip.
+	allBits := util.UnsafeSliceCast[int32](col)
+	loKey, hiKey := int32(math.Float32bits(lo)), int32(math.Float32bits(hi))
+	loKey ^= loKey >> 31 & 0x7fffffff
+	hiKey ^= hiKey >> 31 & 0x7fffffff
 	fill := archsimd.BroadcastFloat32x8(float32(math.NaN()))
 	lo0, hi0 := archsimd.BroadcastFloat32x8(lo), archsimd.BroadcastFloat32x8(hi)
 	lo1, hi1 := lo0, hi0
@@ -1115,7 +1122,9 @@ func float32ValidAVX2(col []float32, valid []uint64, lo, hi float32) (float32, f
 	sel1 := archsimd.LoadUint32x8Array(&select32[1])
 	for _, w := range valid {
 		rows := col[:64]
+		rowBits := allBits[:64]
 		col = col[64:]
+		allBits = allBits[64:]
 		if n := bits.OnesCount64(w); n == 64 {
 			for ; len(rows) >= 16; rows = rows[16:] {
 				v0 := archsimd.LoadFloat32x8(rows[0:8])
@@ -1126,15 +1135,17 @@ func float32ValidAVX2(col []float32, valid []uint64, lo, hi float32) (float32, f
 				hi1 = v1.IfElse(v1.Greater(hi1), hi1)
 			}
 			continue
-		} else if n <= 8 {
+		} else if n <= 12 {
+			// Visit the few valid rows in integer registers: Go encodes scalar float
+			// code as legacy SSE, and switching between it and the 256-bit loops
+			// costs hundreds of cycles.
 			for ; w != 0; w &= w - 1 {
-				v := rows[bits.TrailingZeros64(w)]
-				if v < lo {
-					lo = v
+				x := rowBits[bits.TrailingZeros64(w)]
+				if x&0x7fffffff > 0x7f800000 {
+					continue // NaN
 				}
-				if v > hi {
-					hi = v
-				}
+				x ^= x >> 31 & 0x7fffffff
+				loKey, hiKey = min(loKey, x), max(hiKey, x)
 			}
 			continue
 		}
@@ -1151,6 +1162,9 @@ func float32ValidAVX2(col []float32, valid []uint64, lo, hi float32) (float32, f
 			hi1 = v1.IfElse(v1.Greater(hi1), hi1)
 		}
 	}
+	loKey ^= loKey >> 31 & 0x7fffffff
+	hiKey ^= hiKey >> 31 & 0x7fffffff
+	lo, hi = math.Float32frombits(uint32(loKey)), math.Float32frombits(uint32(hiKey))
 	lo0 = lo1.IfElse(lo0.Greater(lo1), lo0)
 	hi0 = hi1.IfElse(hi1.Greater(hi0), hi0)
 	lo128, hi128 := lo0.GetLo(), hi0.GetLo()
@@ -1227,6 +1241,11 @@ func float64ValidSIMD(col []float64, valid []uint64, lo, hi float64) (_, _ float
 // float64ValidAVX2 widens lo and hi with the valid rows of col, which has 64 rows per
 // word of valid. NULL lanes are replaced by NaN, which widens nothing.
 func float64ValidAVX2(col []float64, valid []uint64, lo, hi float64) (float64, float64) {
+	// The keys order like the floats: a negative value's other bits flip.
+	allBits := util.UnsafeSliceCast[int64](col)
+	loKey, hiKey := int64(math.Float64bits(lo)), int64(math.Float64bits(hi))
+	loKey ^= loKey >> 63 & 0x7fffffffffffffff
+	hiKey ^= hiKey >> 63 & 0x7fffffffffffffff
 	fill := archsimd.BroadcastFloat64x4(float64(math.NaN()))
 	lo0, hi0 := archsimd.BroadcastFloat64x4(lo), archsimd.BroadcastFloat64x4(hi)
 	lo1, hi1 := lo0, hi0
@@ -1234,7 +1253,9 @@ func float64ValidAVX2(col []float64, valid []uint64, lo, hi float64) (float64, f
 	sel1 := archsimd.LoadUint64x4Array(&select64[1])
 	for _, w := range valid {
 		rows := col[:64]
+		rowBits := allBits[:64]
 		col = col[64:]
+		allBits = allBits[64:]
 		if n := bits.OnesCount64(w); n == 64 {
 			for ; len(rows) >= 8; rows = rows[8:] {
 				v0 := archsimd.LoadFloat64x4(rows[0:4])
@@ -1246,14 +1267,16 @@ func float64ValidAVX2(col []float64, valid []uint64, lo, hi float64) (float64, f
 			}
 			continue
 		} else if n <= 16 {
+			// Visit the few valid rows in integer registers: Go encodes scalar float
+			// code as legacy SSE, and switching between it and the 256-bit loops
+			// costs hundreds of cycles.
 			for ; w != 0; w &= w - 1 {
-				v := rows[bits.TrailingZeros64(w)]
-				if v < lo {
-					lo = v
+				x := rowBits[bits.TrailingZeros64(w)]
+				if x&0x7fffffffffffffff > 0x7ff0000000000000 {
+					continue // NaN
 				}
-				if v > hi {
-					hi = v
-				}
+				x ^= x >> 63 & 0x7fffffffffffffff
+				loKey, hiKey = min(loKey, x), max(hiKey, x)
 			}
 			continue
 		}
@@ -1270,6 +1293,9 @@ func float64ValidAVX2(col []float64, valid []uint64, lo, hi float64) (float64, f
 			hi1 = v1.IfElse(v1.Greater(hi1), hi1)
 		}
 	}
+	loKey ^= loKey >> 63 & 0x7fffffffffffffff
+	hiKey ^= hiKey >> 63 & 0x7fffffffffffffff
+	lo, hi = math.Float64frombits(uint64(loKey)), math.Float64frombits(uint64(hiKey))
 	lo0 = lo1.IfElse(lo0.Greater(lo1), lo0)
 	hi0 = hi1.IfElse(hi1.Greater(hi0), hi0)
 	lo128, hi128 := lo0.GetLo(), hi0.GetLo()
