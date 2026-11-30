@@ -85,9 +85,7 @@ func (op *opBuiltInRegexp) iLikeFn(parameters []*vector.Vector, result vector.Fu
 
 	// optimize rule for some special case.
 	if parameters[1].IsConst() && !selectList.IgnoreAllRow() && selectList.ShouldEvalAllRow() {
-		canOptimize, err := optimizeRuleForLike(proc.Ctx, p1, p2, rs, length, func(i []byte) []byte {
-			return bytes.ToLower(i)
-		})
+		canOptimize, err := optimizeRuleForLike(proc.Ctx, p1, p2, rs, length, sqlcompat.ToLowerBytes)
 		if canOptimize {
 			return err
 		}
@@ -787,7 +785,7 @@ func (rs *regexpSet) regularMatchForLikeOpWithEscape(
 		return false, nil
 	}
 	if caseInsensitive {
-		str = []byte(sqlcompat.ToLower(util.UnsafeBytesToString(str)))
+		str = sqlcompat.ToLowerBytes(str)
 	}
 	return reg.Match(str), nil
 }

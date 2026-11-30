@@ -17,11 +17,11 @@ package cache
 import (
 	"cmp"
 	"slices"
-	"strings"
 	"sync"
 
 	"go.uber.org/zap"
 
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 
@@ -830,7 +830,7 @@ func getTableDef(tblItem *TableItem, coldefs []engine.TableDef) (*plan.TableDef,
 	name2index := make(map[string]int32)
 	for _, def := range coldefs {
 		if attr, ok := def.(*engine.AttributeDef); ok {
-			name := strings.ToLower(attr.Attr.Name)
+			name := sqlcompat.ToLower(attr.Attr.Name)
 			name2index[name] = i
 			cols = append(cols, &plan.ColDef{
 				ColId:      attr.Attr.ID,

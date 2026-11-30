@@ -37,6 +37,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -122,7 +123,7 @@ func dataBranchGeneratedColumnsLogicallyEqual(
 		if col == nil {
 			return "", false
 		}
-		return strings.ToLower(col.Name), true
+		return sqlcompat.ToLower(col.Name), true
 	})
 	return leftOK && rightOK && proto.Equal(leftExpr, rightExpr)
 }
@@ -1630,7 +1631,7 @@ func checkSchemaCompatibilityWithResolver(
 		if col.Name == catalog.Row_ID {
 			continue
 		}
-		name := strings.ToLower(col.Name)
+		name := sqlcompat.ToLower(col.Name)
 		if isDataBranchUserVisibleColumn(col) {
 			baseVisibleColMap[name] = col
 		}

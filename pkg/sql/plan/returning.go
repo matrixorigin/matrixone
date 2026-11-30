@@ -19,6 +19,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -182,7 +183,7 @@ func (builder *QueryBuilder) recordReturningSource(
 	builder.returningSourceStep = step
 	builder.returningTableDef = tableDef
 	builder.returningObjRef = objRef
-	builder.returningTableName = strings.ToLower(tableName)
+	builder.returningTableName = sqlcompat.ToLower(tableName)
 	builder.returningAlias = strings.ToLower(alias)
 	builder.returningColPos = makeReturningColPos(tableDef, colPos)
 }

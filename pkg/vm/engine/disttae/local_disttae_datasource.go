@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
@@ -241,7 +242,7 @@ func (ls *LocalDisttaeDataSource) getBlockZMs() {
 	// A literal dotted name can share its suffix with a different column.
 	for _, col := range def.Cols {
 		if col != nil {
-			name := strings.ToLower(col.Name)
+			name := sqlcompat.ToLower(col.Name)
 			if strings.Contains(name, ".") && strings.HasSuffix(name, "."+orderByColName) {
 				return
 			}
@@ -287,7 +288,7 @@ func (ls *LocalDisttaeDataSource) getBlockZMs() {
 	// If Name2ColIndex is not available or lookup failed, search by name
 	if orderByColIDX == -1 {
 		for _, col := range def.Cols {
-			if col != nil && strings.ToLower(col.Name) == orderByColName {
+			if col != nil && sqlcompat.ToLower(col.Name) == orderByColName {
 				// Verify type match before using this column
 				if col.Typ.Id == ls.OrderBy[0].Expr.Typ.Id {
 					orderByColIDX = int(col.Seqnum)

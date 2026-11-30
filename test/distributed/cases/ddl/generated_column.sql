@@ -387,9 +387,9 @@ select * from t42_churn where id between 1 and 5 order by id;
 -- ============================================================
 -- 44. Stored keys retain the release's case and pattern semantics
 -- ============================================================
-create table t43_case_key (id int primary key, s varchar(8), k varchar(16) generated always as (hex(upper(s))) stored, unique key uk_k(k));
-insert into t43_case_key (id, s) values (1, 'ɤ');
-select count(*) as compatible_rows from t43_case_key where k = 'C9A4' and not (s ilike 'Ɤ') and not regexp_like(s, '^Ɤ$', 'i');
+create table t43_case_key (id int primary key, s varchar(8), k varchar(16) generated always as (hex(upper(s))) stored, `Ɤ` int, `ɤ` int, unique key uk_k(k));
+insert into t43_case_key (id, s, `Ɤ`, `ɤ`) values (1, 'ɤ', 17, 18);
+select count(*) as compatible_rows from t43_case_key where k = 'C9A4' and not (s ilike 'Ɤ') and not regexp_like(s, '^Ɤ$', 'i') and `Ɤ` = 17 and `ɤ` = 18;
 
 -- ============================================================
 -- 45. Cleanup
