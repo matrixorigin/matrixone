@@ -689,6 +689,40 @@ func TestTableDumpGermanDefaultNearZoneBoundaryWithinBudget(t *testing.T) {
 	}
 }
 
+func TestTableDumpGermanMonthLengthRanksLocaleWithinBudget(t *testing.T) {
+	proc := newPlanTestProcess(t)
+	proc.GetSessionInfo().TimeZone = time.FixedZone("creation zone", 13*3600+47*60)
+	proc.GetSessionInfo().LCTimeNames = "de_DE"
+	compiler := NewMockCompilerContext(false, proc)
+	compiler.ResolveVariableFunc = func(name string, _, _ bool) (any, error) {
+		switch name {
+		case "lc_time_names":
+			return proc.GetSessionInfo().LCTimeNames, nil
+		case "div_precision_increment":
+			return int64(0), nil
+		case "explicit_defaults_for_timestamp":
+			return true, nil
+		}
+		return "", nil
+	}
+	defaultSQL := "concat(length(date_format(from_unixtime(1706745600), '%M')), ':', " +
+		"date_format(from_unixtime(1706745600), '%Y-%m-%d %H:%i')" +
+		strings.Repeat(", 'x'", 120) + ")"
+	stmt, err := mysql.ParseOne(t.Context(), "create table t(a varchar(2048) default ("+defaultSQL+"))", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	built, err := BuildPlan(compiler, stmt, false, nil)
+	require.NoError(t, err)
+	def := built.GetDdl().GetCreateTable().GetTableDef()
+	require.Contains(t, def.Cols[0].Default.Expr.GetLit().GetSval(), "7:2024-02-01 13:47")
+	before := proto.Clone(def)
+	proc.GetSessionInfo().TimeZone = time.UTC
+	proc.GetSessionInfo().LCTimeNames = "en_US"
+	_, err = AnalyzeTableDumpBindings(compiler, def, def)
+	require.NoError(t, err)
+	require.True(t, proto.Equal(before, def))
+}
+
 func TestTableDumpSharedTimezoneWitnessAcrossDefaults(t *testing.T) {
 	proc := newPlanTestProcess(t)
 	proc.GetSessionInfo().TimeZone = time.FixedZone("creation zone", 5*3600+30*60)
