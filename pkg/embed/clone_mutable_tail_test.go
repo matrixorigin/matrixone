@@ -75,6 +75,33 @@ func TestDataBranchDatabaseMutableTail(t *testing.T) {
 		exec(target, "data branch create database clone_tail_history from clone_tail_source{snapshot='clone_tail_snapshot'}")
 		assertRows := func(db *sql.DB) {
 			t.Helper()
+			for _, database := range []string{"clone_tail_now", "clone_tail_history"} {
+				func() {
+					rows, err := db.QueryContext(ctx, "select t.relname,s.table_name,s.kind,s.level,b.level,s.account_name,s.database_name,"+
+						"s.obj_id=b.p_table_id,b.p_table_id=p.rel_id,s.ts=b.clone_ts "+
+						"from mo_catalog.mo_tables t join mo_catalog.mo_branch_metadata b on b.table_id=t.rel_id "+
+						"join mo_catalog.mo_snapshots s on s.sname=concat('__mo_branch_',t.rel_id) "+
+						"join mo_catalog.mo_tables p on p.rel_id=b.p_table_id "+
+						"where t.reldatabase=? and t.relname in ('child','heap','parent') order by t.relname", database)
+					require.NoError(t, err)
+					defer rows.Close()
+					var got []string
+					for rows.Next() {
+						var name, original, kind, snapshotLevel, branchLevel, account, sourceDB string
+						var sameParent, resolvesParent, sameTimestamp bool
+						require.NoError(t, rows.Scan(&name, &original, &kind, &snapshotLevel, &branchLevel, &account, &sourceDB,
+							&sameParent, &resolvesParent, &sameTimestamp))
+						require.True(t, sameParent && resolvesParent && sameTimestamp, database+"."+name)
+						got = append(got, fmt.Sprintf("%s:%s:%s:%s:%s:%s:%s", name, original, kind, snapshotLevel, branchLevel, account, sourceDB))
+					}
+					require.NoError(t, rows.Err())
+					require.Equal(t, []string{
+						"child:child:branch:table:database:sys:clone_tail_source",
+						"heap:heap:branch:table:database:sys:clone_tail_source",
+						"parent:parent:branch:table:database:sys:clone_tail_source",
+					}, got)
+				}()
+			}
 			for _, test := range []struct{ query, want string }{
 				{"select group_concat(concat(id,':',v) order by id separator ',') from clone_tail_now.parent", "1:changed,3:gamma,4:delta"},
 				{"select group_concat(concat(id,':',parent_id) order by id separator ',') from clone_tail_now.child", "1:1,3:3,4:4"},
@@ -101,12 +128,16 @@ func TestDataBranchDatabaseMutableTail(t *testing.T) {
 		source = open(0)
 		assertRows(source)
 		exec(source, "begin")
+		exec(source, "insert into clone_tail_source.heap values ('prior transaction write')")
 		exec(source, "data branch create database clone_tail_aborted from clone_tail_source")
 		exec(source, "rollback")
 		var remains bool
 		require.NoError(t, source.QueryRowContext(ctx,
 			"select exists(select 1 from mo_catalog.mo_database where datname='clone_tail_aborted')").Scan(&remains))
 		require.False(t, remains, "rollback must not publish a partly cloned database")
+		require.NoError(t, source.QueryRowContext(ctx,
+			"select exists(select 1 from clone_tail_source.heap where v='prior transaction write')").Scan(&remains))
+		require.False(t, remains, "clone must not commit earlier writes in an explicit transaction")
 		// Mutating the clone must not alter the shared source or its history.
 		exec(source, "update clone_tail_now.parent set v='target-only' where id=1")
 		var value string

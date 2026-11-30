@@ -4411,13 +4411,14 @@ func buildPlanWithStats(reqCtx context.Context, ses FeSession, ctx plan2.Compile
 	// an ExecCtx which is closed before a later statement in the same packet is
 	// planned.  Keep planning and the tracing helpers on the current request
 	// context instead of passing nil to context.WithValue.
-	planContext := ctx.GetContext()
-	if planContext == nil {
-		planContext = reqCtx
+	baseContext := ctx.GetContext()
+	if baseContext == nil {
+		baseContext = reqCtx
 	}
-	if planContext == nil {
-		planContext = context.Background()
+	if baseContext == nil {
+		baseContext = context.Background()
 	}
+	planContext := baseContext
 	warningOrigin, ok := plan2.JSONMergeWarningOriginFromContext(planContext)
 	if !ok {
 		warningOrigin = plan2.JSONMergeWarningUser
@@ -4433,6 +4434,7 @@ func buildPlanWithStats(reqCtx context.Context, ses FeSession, ctx plan2.Compile
 	crs := new(perfcounter.CounterSet)
 	planContext = perfcounter.AttachBuildPlanMarkKey(planContext, crs)
 	ctx.SetContext(planContext)
+	defer ctx.SetContext(baseContext)
 	defer func() {
 		stats.AddBuildPlanS3Request(statistic.S3Request{
 			List:      crs.FileService.S3.List.Load(),

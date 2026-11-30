@@ -102,7 +102,7 @@ func TestCloneImportedObjectsPrecedeRowDeletes(t *testing.T) {
 			name = "clone"
 		}
 		t.Run(name, func(t *testing.T) {
-			txn := &Transaction{isCloneTxn: clone, statementID: 1,
+			txn := &Transaction{statementID: 1,
 				writes: []Entry{
 					{typ: INSERT, databaseId: 7, fileName: "new rows"},
 					{typ: DELETE, databaseId: 7, fileName: "row deletes"},
@@ -110,6 +110,7 @@ func TestCloneImportedObjectsPrecedeRowDeletes(t *testing.T) {
 					{typ: ALTER, databaseId: 7, fileName: "schema"},
 					{typ: INSERT, databaseId: 1, tableId: 1, fileName: "catalog"},
 				}}
+			txn.isCloneTxn.Store(clone)
 			require.NoError(t, txn.adjustUpdateOrderLocked(0))
 			var sequence []string
 			for _, entry := range txn.writes {

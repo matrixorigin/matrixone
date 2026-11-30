@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -221,6 +222,7 @@ func TestFrontendPlanningUsesCurrentRequestContext(t *testing.T) {
 				bound, bindErr = binder.BindExpr(expr, 0, false)
 				return nil, bindErr
 			})
+			require.Same(t, current, compiler.GetContext(), "planning must restore the current request context")
 			value, simpleErr := GetSimpleExprValue(current, expr, ses)
 			if test.canceled {
 				require.ErrorIs(t, err, context.Canceled)
@@ -270,4 +272,41 @@ func TestCloneSnapshotBindingUsesCurrentRequestContext(t *testing.T) {
 	require.Nil(t, snapshot)
 	require.Same(t, previous, proc.Ctx)
 	require.Same(t, current, proc.GetTopContext())
+}
+
+// Nested metadata planning must retire its counters before the caller continues.
+func TestBuildPlanWithStatsRestoresNestedPlanningScope(t *testing.T) {
+	ses := newTestSession(t, gomock.NewController(t))
+	defer ses.Close()
+	callerCounters := new(perfcounter.CounterSet)
+	original := perfcounter.AttachBuildPlanMarkKey(defines.AttachAccountId(t.Context(), 0), callerCounters)
+	compiler := ses.GetTxnCompileCtx()
+	compiler.SetExecCtx(&ExecCtx{reqCtx: original, ses: ses, proc: ses.proc})
+	for _, tc := range []struct {
+		name  string
+		cause error
+	}{{name: "success"}, {name: "nested failure", cause: fmt.Errorf("nested planning failed")}} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := buildPlanWithStats(original, nil, compiler, func() (*plan.Plan, error) {
+				outerContext := compiler.GetContext()
+				outerCounters := outerContext.Value(perfcounter.BuildPlanMarkKey{}).(*perfcounter.CounterSet)
+				require.NotSame(t, callerCounters, outerCounters)
+				_, nestedErr := buildPlanWithStats(outerContext, nil, compiler, func() (*plan.Plan, error) {
+					nestedCounters := compiler.GetContext().Value(perfcounter.BuildPlanMarkKey{}).(*perfcounter.CounterSet)
+					require.NotSame(t, outerCounters, nestedCounters)
+					nestedCounters.FileService.S3.Get.Add(3)
+					return nil, tc.cause
+				})
+				require.ErrorIs(t, nestedErr, tc.cause)
+				require.Same(t, outerContext, compiler.GetContext())
+				compiler.GetContext().Value(perfcounter.BuildPlanMarkKey{}).(*perfcounter.CounterSet).FileService.S3.Head.Add(2)
+				require.Equal(t, int64(2), outerCounters.FileService.S3.Head.Load())
+				require.Zero(t, callerCounters.FileService.S3.Head.Load())
+				return nil, nestedErr
+			})
+			require.ErrorIs(t, err, tc.cause)
+			require.Same(t, original, compiler.GetContext())
+			require.Same(t, callerCounters, compiler.GetContext().Value(perfcounter.BuildPlanMarkKey{}))
+		})
+	}
 }

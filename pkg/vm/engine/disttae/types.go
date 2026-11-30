@@ -1385,7 +1385,7 @@ func (txn *Transaction) adjustUpdateOrderLocked(writeOffset uint64) error {
 			// A clone's row deletes address the imported source objects. Admit
 			// those objects before deletes, while retaining the usual rule that
 			// deletes precede newly inserted rows. Ordinary DML is unchanged.
-			if !aIsCatalog && txn.isCloneTxn && a.typ <= DELETE && b.typ <= DELETE {
+			if !aIsCatalog && txn.isCloneTxn.Load() && a.typ <= DELETE && b.typ <= DELETE {
 				aShared, bShared := a.cloneSourceObjects, b.cloneSourceObjects
 				if aShared != bShared {
 					if aShared {

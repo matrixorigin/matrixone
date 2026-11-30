@@ -3841,7 +3841,7 @@ func (txn *Transaction) publishStagedWorkspaceRecordLocked(s *stagedWorkspaceRec
 
 	txn.readOnly.Store(false)
 
-	cloneSourceObjects := txn.isCloneTxn && s.typ == INSERT &&
+	cloneSourceObjects := txn.isCloneTxn.Load() && s.typ == INSERT &&
 		(txn.engine.cloneTxnCache.IsSharedFile(txn.op.Txn().ID, s.fileName) ||
 			txn.engine.cloneTxnCache.IsTxnLocalSharedFile(txn.op.Txn().ID, s.fileName))
 	txn.appendWorkspaceEntryLocked(Entry{

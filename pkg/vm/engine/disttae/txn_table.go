@@ -2646,7 +2646,7 @@ func (tbl *txnTable) rewriteObjectByDeletion(
 // although clone borrows the committed source objects without rewriting them.
 func (tbl *txnTable) writeClonedTombstoneRows(ctx context.Context, bat *batch.Batch) error {
 	txn := tbl.getTxn()
-	if !txn.isCloneTxn {
+	if !txn.isCloneTxn.Load() {
 		return moerr.NewInternalErrorNoCtx("clone row deletion requires a clone transaction")
 	}
 	if err := ctx.Err(); err != nil {
