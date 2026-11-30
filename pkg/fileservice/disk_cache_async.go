@@ -803,6 +803,8 @@ type wholeFillTarget struct {
 	key      string
 	// mark is the delete count the size of the object is stored at.
 	mark uint64
+	// own is the change whose bytes the fill writes.
+	own *objectChange
 	// size is the object's size, once known.
 	size     int64
 	sized    bool
@@ -820,7 +822,7 @@ func (d *DiskCache) newWholeFillTarget(ctx context.Context, filePath string) *wh
 	if !ok {
 		mark = d.deletes.now()
 	}
-	t := &wholeFillTarget{diskFillTarget: diskFillTarget{d: d}, filePath: filePath, key: d.objectKey(filePath), mark: mark}
+	t := &wholeFillTarget{diskFillTarget: diskFillTarget{d: d}, filePath: filePath, key: d.objectKey(filePath), mark: mark, own: ownChange(ctx)}
 	t.size, t.sized = d.prefetched.size(t.key)
 	return t
 }

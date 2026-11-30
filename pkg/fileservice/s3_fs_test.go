@@ -6703,4 +6703,218 @@ func TestObjectVersionKeySpellsCleanedPath(t *testing.T) {
 		want := strings.TrimLeft(path.Clean(p), "/")
 		require.Equal(t, want, objectVersionKey(p), "path %q", p)
 	}
+	// objectFile spells every file of one object storage key the same way.
+	for _, tc := range []struct {
+		prefix string
+		files  []string
+	}{
+		{prefix: "", files: []string{"a/b", "./a/b", "a//b", "a/c/../b"}},
+		{prefix: "", files: []string{"/a/b", "/a//b", "//a/./b"}},
+		{prefix: "p", files: []string{"a/b", "../p/a/b", "/a/b", "./a/./b"}},
+		{prefix: "p/q", files: []string{"../r/x", "../../p/r/x", "../q/../r/x"}},
+		{prefix: "p/q", files: []string{"../../x", "../q/../../x"}},
+		{prefix: "p/q", files: []string{"../../../x", "../../../p/../x"}},
+	} {
+		fs := &S3FS{keyPrefix: tc.prefix}
+		want := fs.objectFile(tc.files[0])
+		for _, f := range tc.files {
+			got := fs.objectFile(f)
+			require.Equal(t, want, got, "prefix %q, file %q", tc.prefix, f)
+			require.Equal(t, fs.pathToKey(f), fs.pathToKey(got), "prefix %q, file %q", tc.prefix, f)
+		}
+	}
+}
+
+func TestMixedReadRejectsShortWriterEntry(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size int64
+	}{
+		{name: "range_fits", size: 2},
+		{name: "range_crosses_eof", size: 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, _, data := newPrefetchRangeFS(t, 0, 16)
+			fs.server.raw = newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
+			fs.diskCache.memoryPrefetchMax = 1
+			var writer bytes.Buffer
+			vector := &IOVector{
+				FilePath: "object", Policy: SkipFullFilePreloads | SkipMemoryCache,
+				Entries: []IOEntry{{Offset: 12, Size: 2}, {Offset: 14, Size: tc.size, WriterForRead: &writer}},
+			}
+			defer vector.Release()
+			err := fs.Read(t.Context(), vector)
+			require.Equal(t, data[12:14], vector.Entries[0].Data)
+			if tc.size == 2 {
+				require.NoError(t, err)
+				require.Equal(t, data[14:], writer.Bytes())
+				return
+			}
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrUnexpectedEOF),
+				"expected unexpected EOF for a %d-byte writer entry, got %v after delivering %d bytes", tc.size, err, writer.Len())
+			require.Empty(t, writer.Bytes())
+		})
+	}
+}
+
+func TestRejectedReadRestoresPriorStream(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		callerData bool
+	}{
+		{name: "caller_buffer", callerData: true},
+		{name: "cache_read_buffer"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			fs, _, data := newPrefetchRangeFS(t, 0, 64)
+			fs.server.memoryLimit = 1 << 20
+			fs.server.raw = newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
+			awaitTransition(t, ctx, fs.diskCache.load.done)
+
+			require.NoError(t, fs.Write(ctx, IOVector{FilePath: "cached", Entries: []IOEntry{
+				{Size: int64(len(data)), Data: data},
+			}}))
+			fs.FlushCache(ctx)
+			require.NoError(t, ctx.Err())
+
+			var prior io.ReadCloser
+			require.NoError(t, fs.Read(ctx, &IOVector{FilePath: "object", Policy: SkipAllCache,
+				Entries: []IOEntry{{Size: 8, ReadCloserForRead: &prior}},
+			}))
+			defer prior.Close()
+			output := prior
+			diskHit := false
+			vector := &IOVector{FilePath: "cached", Policy: SkipMemoryCache, Entries: []IOEntry{
+				{Size: 8, ReadCloserForRead: &output},
+				{Offset: 8, Size: 8, ToCacheData: func(ctx context.Context, r io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
+					diskHit = output != nil && output != prior
+					if err := fs.Delete(ctx, "cached"); err != nil {
+						return nil, err
+					}
+					return CacheOriginalData(ctx, r, data, a)
+				}},
+			}}
+			if tc.callerData {
+				vector.Entries[0].Data = make([]byte, 8)
+			}
+			defer vector.Release()
+			require.ErrorIs(t, fs.Read(ctx, vector), ErrObjectChanged)
+			require.True(t, diskHit, "the disk cache supplied a new stream before the delete")
+			got, err := io.ReadAll(prior)
+			require.NoError(t, err)
+			require.Equal(t, data[:8], got, "the prior stream remains usable through another reference")
+			require.True(t, output == prior, "the rejected read cleared or replaced the caller's prior stream (output %[1]T: %[1]v)", output)
+		})
+	}
+}
+
+func TestAbandonedReadRestoresPriorStream(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		abandon bool
+	}{
+		{name: "decoder_returns_error"},
+		{name: "decoder_panics", abandon: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			fs, _, data := newPrefetchRangeFS(t, 0, 64)
+			fs.server.memoryLimit = 1 << 20
+			disk := newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
+			fs.server.raw = disk
+
+			var prior io.ReadCloser
+			require.NoError(t, fs.Read(ctx, &IOVector{FilePath: "object", Policy: SkipAllCache,
+				Entries: []IOEntry{{Size: 4, ReadCloserForRead: &prior}},
+			}))
+			defer prior.Close()
+
+			tail := &heldTailStorage{ObjectStorage: disk, head: 1, proceed: make(chan struct{})}
+			fs.server.raw = heldStreamStorage{ObjectStorage: disk, tail: tail}
+			defer close(tail.proceed)
+			output := prior
+			var fresh io.ReadCloser
+			var opened *streamReader
+			decodeErr := moerr.NewInternalErrorNoCtx("review decoder failure")
+			vector := &IOVector{FilePath: "object", Policy: SkipAllCache, Entries: []IOEntry{
+				{Size: 8, ReadCloserForRead: &fresh},
+				{Offset: 8, Size: 1, ToCacheData: func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
+					opened = fresh.(*streamReader)
+					if tc.abandon {
+						panic(decodeErr)
+					}
+					return nil, decodeErr
+				}},
+				{Offset: 9, Size: 4, ReadCloserForRead: &output},
+			}}
+			defer vector.Release()
+			if tc.abandon {
+				require.PanicsWithValue(t, decodeErr, func() { _ = fs.Read(ctx, vector) })
+			} else {
+				require.ErrorIs(t, fs.Read(ctx, vector), decodeErr)
+			}
+			require.NotNil(t, opened)
+			defer opened.Close()
+			require.NotSame(t, prior, opened)
+			select {
+			case <-opened.f.done:
+			default:
+				t.Fatal("the abandoned read left the replacement stream running")
+			}
+			require.Nil(t, fresh, "the abandoned read must clear its new stream")
+			got, err := io.ReadAll(prior)
+			require.NoError(t, err)
+			require.Equal(t, data[:4], got, "the prior stream remains usable through another reference")
+			require.True(t, output == prior, "the abandoned read cleared or replaced the caller's prior stream (output %[1]T: %[1]v)", output)
+		})
+	}
+}
+
+func TestMixedReadStreamUsesBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		mixed bool
+	}{
+		{name: "standalone_stream"},
+		{name: "stream_after_buffered_entry", mixed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const streamSize = 128 << 10
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			fs, _, data := newPrefetchRangeFS(t, 0, streamSize+1)
+			awaitTransition(t, ctx, fs.diskCache.load.done)
+			fs.server.memoryLimit = 1
+			storage := newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
+			fs.server.raw = storage
+
+			var stream io.ReadCloser
+			entry := IOEntry{Offset: 1, Size: streamSize, ReadCloserForRead: &stream}
+			vector := &IOVector{FilePath: "object", Policy: SkipAllCache, Entries: []IOEntry{entry}}
+			var first [1]byte
+			if tc.mixed {
+				vector.Entries = []IOEntry{{Size: 1, Data: first[:]}, entry}
+			}
+			defer vector.Release()
+			require.NoError(t, fs.Read(ctx, vector))
+			require.NotNil(t, stream)
+			defer stream.Close()
+			if tc.mixed {
+				require.Equal(t, data[:1], first[:])
+			}
+			vector.Release()
+
+			got, err := io.ReadAll(stream)
+			require.NoError(t, err)
+			require.True(t, bytes.Equal(data[1:], got), "the stream returned the wrong bytes")
+			require.Zero(t, fs.server.memoryInUse(), "the one-byte budget cannot admit a stream buffer")
+			reader, ok := stream.(*streamReader)
+			require.True(t, ok, "expected a file-backed stream for %d bytes with a %d-byte budget and no memory charge, got %T",
+				len(got), fs.server.memoryBudget(), stream)
+			require.NotNil(t, reader.f.file, "an over-budget stream must use a temporary file")
+		})
+	}
 }

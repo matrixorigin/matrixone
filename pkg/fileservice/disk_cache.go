@@ -961,6 +961,9 @@ type readMark struct {
 	object  string
 	deletes uint64
 	set     bool
+	// own is the change whose bytes the fill writes, which publishes them while it is
+	// under way.
+	own *objectChange
 }
 
 // writeFileTo writes the file of the object at diskPath and has the publisher of target
@@ -1057,7 +1060,7 @@ func (d *DiskCache) writeFileTo(
 		if !t.place(ctx, n) {
 			return false, nil
 		}
-		mark = readMark{object: t.key, deletes: t.mark, set: true}
+		mark = readMark{object: t.key, deletes: t.mark, set: true, own: t.own}
 	}
 	if download != nil && fill != rangeFill {
 		target.noteWritten(n)
@@ -1155,7 +1158,7 @@ func (d *DiskCache) copyFrom(
 // the lock a delete is counted under, so a delete counted before the file is indexed
 // drops it, and one counted after it finds the range to make stale.
 func (d *DiskCache) publishFile(ctx context.Context, pub *publisher, diskPath string, f *os.File, target fillTarget, mark readMark) (bool, error) {
-	if mark.set && d.deletes.since(mark.object, mark.deletes) {
+	if mark.set && d.deletes.sinceMark(mark) {
 		return false, nil
 	}
 	if mark.set {
@@ -1184,7 +1187,7 @@ func (t markedTarget) publish(ctx context.Context, tempPath string, size int64) 
 	stripe := t.d.deletes.stripe(t.mark.object)
 	stripe.RLock()
 	defer stripe.RUnlock()
-	if t.d.deletes.since(t.mark.object, t.mark.deletes) {
+	if t.d.deletes.sinceMark(t.mark) {
 		return errPublicationDeleted
 	}
 	return t.fillTarget.publish(ctx, tempPath, size)
@@ -1458,6 +1461,7 @@ func (d *DiskCache) fillFileTo(
 	if deletes, ok := ctx.Value(deletesMarkKey{}).(uint64); ok {
 		mark.deletes, mark.set = deletes, true
 	}
+	mark.own = ownChange(ctx)
 	// The publisher observes the result of a publication.
 	if _, err = d.writeFileTo(ctx, diskPath, openReader, async, fill, objectSize, target, mark); err != nil {
 		return d.observeWriteResult(diskPath, err)
@@ -1504,15 +1508,15 @@ func (d *DiskCache) retire(key string) func() error {
 }
 
 // changeStart begins a change of the object at path: until changeEnd, nothing read of it
-// before or during the change is published. It returns the delete count after it.
-func (d *DiskCache) changeStart(path string) uint64 {
+// before or during the change is published, except what a fill under withOwnChange of the
+// change publishes.
+func (d *DiskCache) changeStart(path string) *objectChange {
 	return d.deletes.changeStart(d.objectKey(path))
 }
 
-// changeEnd ends a change changeStart began and returned start for. It returns the delete
-// count after it, or start when another change of the object was counted after start.
-func (d *DiskCache) changeEnd(path string, start uint64) uint64 {
-	return d.deletes.changeEnd(d.objectKey(path), start)
+// changeEnd ends the change c changeStart began.
+func (d *DiskCache) changeEnd(path string, c *objectChange) {
+	d.deletes.changeEnd(d.objectKey(path), c)
 }
 
 // clearForWrite retires the object at path, which a change changeStart began is under
@@ -1908,31 +1912,59 @@ func (o *objectDeletes) now() uint64 {
 
 // deleted counts a delete of the object at diskPath.
 func (o *objectDeletes) deleted(diskPath string) {
-	o.change(diskPath, 0)
+	o.change(diskPath, 0, nil)
+}
+
+// objectChange is a change of an object changeStart began. Its fields are guarded by the
+// mutex of its objectDeletes.
+type objectChange struct {
+	// start is the count after the change started; end the count after it ended, 0 while
+	// it is under way.
+	start, end uint64
+	// broken is set when another change of the object was counted during it.
+	broken bool
 }
 
 // changeStart counts the start of a change of the object at diskPath: until changeEnd,
-// the object is deleted since any count. It returns the count after it.
-func (o *objectDeletes) changeStart(diskPath string) uint64 {
-	_, count := o.change(diskPath, 1)
-	return count
+// the object is deleted since any count.
+func (o *objectDeletes) changeStart(diskPath string) *objectChange {
+	c := new(objectChange)
+	o.change(diskPath, 1, c)
+	return c
 }
 
-// changeEnd counts the end of a change changeStart began and returned start for. It
-// returns the count after it, or start when the last change of the object counted before
-// it is not the one at start.
-func (o *objectDeletes) changeEnd(diskPath string, start uint64) uint64 {
-	last, count := o.change(diskPath, -1)
-	if last != start {
-		return start
+// changeEnd counts the end of the change c of the object at diskPath.
+func (o *objectDeletes) changeEnd(diskPath string, c *objectChange) {
+	o.change(diskPath, -1, c)
+}
+
+// sinceOwn reports whether the object at diskPath may have been deleted after the start
+// of its change c, or a change of it other than c is under way: what c publishes of the
+// bytes it wrote is dropped then.
+func (o *objectDeletes) sinceOwn(diskPath string, c *objectChange) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if c.broken || c.start < o.floor {
+		return true
 	}
-	return count
+	if c.end == 0 {
+		return o.under[diskPath] > 1 || o.last[diskPath] != c.start
+	}
+	return o.under[diskPath] > 0 || o.last[diskPath] != c.end
+}
+
+// sinceMark reports whether the object of mark may have been deleted since mark.
+func (o *objectDeletes) sinceMark(mark readMark) bool {
+	if mark.own != nil {
+		return o.sinceOwn(mark.object, mark.own)
+	}
+	return o.since(mark.object, mark.deletes)
 }
 
 // change counts a delete of the object at diskPath and adds under to its changes under
-// way. It returns the count after the object's last delete before it, 0 when forgotten,
-// and the count after it.
-func (o *objectDeletes) change(diskPath string, under int) (last, count uint64) {
+// way; c, when set, is the change whose start or end it counts. It returns the count after
+// the object's last delete before it, 0 when forgotten, and the count after it.
+func (o *objectDeletes) change(diskPath string, under int, c *objectChange) (last, count uint64) {
 	stripe := o.stripe(diskPath)
 	stripe.Lock()
 	defer stripe.Unlock()
@@ -1957,6 +1989,14 @@ func (o *objectDeletes) change(diskPath string, under int) (last, count uint64) 
 	last = o.last[diskPath]
 	count = o.count.Add(1)
 	o.last[diskPath] = count
+	if c != nil {
+		if under > 0 {
+			c.start = count
+		} else {
+			c.broken = c.broken || last != c.start
+			c.end = count
+		}
+	}
 	return last, count
 }
 

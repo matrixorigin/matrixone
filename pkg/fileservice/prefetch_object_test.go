@@ -2886,3 +2886,125 @@ func TestRejectedReadCachesNoRangeFill(t *testing.T) {
 		})
 	}
 }
+
+func TestReadAcrossDeleteWithStorageKeyAlias(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		mutation string
+	}{
+		{name: "same_relative_path", mutation: "object"},
+		{name: "same_storage_key", mutation: "../prefix/object"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			fs, err := NewS3FS(ctx, ObjectStorageArguments{
+				Name: "s3", Endpoint: "disk", Bucket: t.TempDir(), KeyPrefix: "prefix",
+			}, CacheConfig{MemoryCapacity: ptrTo[toml.ByteSize](0)}, nil, false, false)
+			require.NoError(t, err)
+			t.Cleanup(func() { fs.Close(context.Background()) })
+			fs.server.raw = newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
+
+			const path, old, replacement = "object", "old!", "new!"
+			require.NoError(t, writeUncached(ctx, fs, path, []byte(old)))
+			atDecode := make(chan struct{})
+			resume := make(chan struct{})
+			release := sync.OnceFunc(func() { close(resume) })
+			defer release()
+			vector := &IOVector{
+				FilePath: path, Policy: SkipAllCache,
+				Entries: []IOEntry{{Size: 4, ToCacheData: func(ctx context.Context, r io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
+					close(atDecode)
+					select {
+					case <-resume:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+					return CacheOriginalData(ctx, r, data, allocator)
+				}}},
+			}
+			done := make(chan error, 1)
+			go func() { done <- fs.Read(ctx, vector) }()
+			awaitTransition(t, ctx, atDecode)
+			require.NoError(t, fs.Delete(ctx, tc.mutation))
+			require.NoError(t, writeUncached(ctx, fs, tc.mutation, []byte(replacement)))
+			release()
+			err = awaitTransition(t, ctx, done)
+			defer vector.Release()
+
+			fresh := &IOVector{FilePath: path, Policy: SkipAllCache, Entries: []IOEntry{{Size: 4}}}
+			defer fresh.Release()
+			require.NoError(t, fs.Read(ctx, fresh))
+			require.Equal(t, replacement, string(fresh.Entries[0].Data), "the alias replaced the stored object")
+			require.ErrorIs(t, err, ErrObjectChanged, "overlapping read returned %q", vector.Entries[0].Data)
+			require.Empty(t, vector.Entries[0].Data)
+			require.Nil(t, vector.Entries[0].CachedData)
+		})
+	}
+}
+
+func TestReadDuringWriteCacheCopyDoesNotPublish(t *testing.T) {
+	for _, readPath := range []string{"object", "created"} {
+		t.Run(readPath, func(t *testing.T) {
+			const writePath = "created"
+			const offset, size = 8, 16
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			fs, _, original := newPrefetchRangeFS(t, 0, 64)
+			awaitTransition(t, ctx, fs.diskCache.load.done)
+			fs.server.memoryLimit = 1
+			fs.server.raw = newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
+			data := bytes.Repeat([]byte("new!"), 16)
+			atWriteCopy := make(chan struct{})
+			resume := make(chan struct{})
+			release := sync.OnceFunc(func() { close(resume) })
+			defer release()
+
+			// The writer creates the file for its cache copy after storage acknowledges
+			// its upload. Allow a later read's range fill to create its own file.
+			var gated atomic.Bool
+			fs.diskCache.hooks.beforeCacheTempFileCreate = func() {
+				if gated.CompareAndSwap(false, true) {
+					close(atWriteCopy)
+					select {
+					case <-resume:
+					case <-ctx.Done():
+					}
+				}
+			}
+			written := make(chan error, 1)
+			go func() {
+				written <- fs.Write(ctx, IOVector{FilePath: writePath, Entries: []IOEntry{
+					{Size: int64(len(data)), Data: data},
+				}})
+			}()
+			awaitTransition(t, ctx, atWriteCopy)
+			vector := &IOVector{FilePath: readPath, Policy: ExactColumnsRead | SkipMemoryCache, Entries: []IOEntry{{Offset: offset, Size: size}}}
+			defer vector.Release()
+			err := fs.Read(ctx, vector)
+			waitFillsIdle(t, fs.diskCache)
+			// A no-op removal follows the read's publications for this object.
+			// The writer is gated before queueing its own publication.
+			key := fs.diskCache.objectKey(readPath)
+			require.NoError(t, fs.diskCache.pub.remove(ctx, key, func() error { return nil }))
+			require.NoError(t, ctx.Err())
+
+			cached := &IOVector{FilePath: readPath, Entries: []IOEntry{{Offset: offset, Size: size}}}
+			defer cached.Release()
+			require.NoError(t, fs.diskCache.Read(ctx, cached))
+			release()
+			require.NoError(t, awaitTransition(t, ctx, written))
+
+			if readPath == writePath {
+				require.ErrorIs(t, err, ErrObjectChanged)
+				require.Empty(t, vector.Entries[0].Data)
+				require.False(t, cached.allDone(), "the rejected read cached %q before the overlapping write could publish", cached.Entries[0].Data)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, original[offset:offset+size], vector.Entries[0].Data)
+			require.True(t, cached.allDone())
+			require.Equal(t, original[offset:offset+size], cached.Entries[0].Data)
+		})
+	}
+}

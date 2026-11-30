@@ -680,17 +680,22 @@ func (c *IndexFileCache) Delete(ctx context.Context, name string) error {
 }
 
 // changeStart begins a change of entry name: until changeEnd, nothing read of its object
-// before or during the change is published as the entry.
-func (c *IndexFileCache) changeStart(name string) {
+// before or during the change is published as the entry. It returns the change, nil when
+// name has no disk path.
+func (c *IndexFileCache) changeStart(name string) *objectChange {
 	if diskPath, err := c.disk.pathForDir(name); err == nil {
-		c.disk.deletes.changeStart(diskPath)
+		return c.disk.deletes.changeStart(diskPath)
 	}
+	return nil
 }
 
-// changeEnd ends a change changeStart began.
-func (c *IndexFileCache) changeEnd(name string) {
+// changeEnd ends the change ch changeStart began.
+func (c *IndexFileCache) changeEnd(name string, ch *objectChange) {
+	if ch == nil {
+		return
+	}
 	if diskPath, err := c.disk.pathForDir(name); err == nil {
-		c.disk.deletes.changeEnd(diskPath, 0)
+		c.disk.deletes.changeEnd(diskPath, ch)
 	}
 }
 

@@ -1402,6 +1402,21 @@ func withDeletesMark(ctx context.Context, mark uint64) context.Context {
 	return context.WithValue(ctx, deletesMarkKey{}, mark)
 }
 
+type ownChangeKey struct{}
+
+// withOwnChange returns ctx under which a fill writes the bytes the change c uploaded: it
+// publishes them unless a delete of their object was counted after the start of c, or
+// another change of it is under way.
+func withOwnChange(ctx context.Context, c *objectChange) context.Context {
+	return context.WithValue(withDeletesMark(ctx, c.start), ownChangeKey{}, c)
+}
+
+// ownChange returns the change of ctx, or nil.
+func ownChange(ctx context.Context) *objectChange {
+	c, _ := ctx.Value(ownChangeKey{}).(*objectChange)
+	return c
+}
+
 // deletesMark returns the mark of ctx, or the delete count now.
 func (d *DiskCache) deletesMark(ctx context.Context) uint64 {
 	if mark, ok := ctx.Value(deletesMarkKey{}).(uint64); ok {

@@ -679,7 +679,7 @@ func (s *S3FS) Write(ctx context.Context, vector IOVector) (err error) {
 		return err
 	}
 	// The write keys its object as its object storage key spells it.
-	vector.FilePath, path.File = canonicalFilePath(vector.FilePath, path.File)
+	vector.FilePath, path.File = s.canonicalFilePath(vector.FilePath, path.File)
 	key := s.pathToKey(path.File)
 	existsStart := time.Now()
 	exists := false
@@ -697,44 +697,38 @@ func (s *S3FS) Write(ctx context.Context, vector IOVector) (err error) {
 	}
 
 	// A path written again: the caches hold nothing of its old object once the write
-	// uploads, nothing read of it before the upload ends is published, and a read
-	// overlapping the write returns ErrObjectChanged.
+	// uploads, nothing read of it during the write is published, and a read overlapping
+	// the write returns ErrObjectChanged. The write publishes its own cache copy.
 	v := s.versions.changeStart(path.File)
 	defer s.versions.changeEnd(path.File, v)
-	uploaded := s.cacheChangeStart(path.File)
-	defer uploaded()
+	own, ended := s.cacheChangeStart(path.File)
+	defer ended()
 	if err := s.clearForWrite(ctx, vector.FilePath, path.File); err != nil {
 		return err
 	}
-	bytesWritten, err = s.write(ctx, vector, uploaded)
+	bytesWritten, err = s.write(ctx, vector, own)
 	return err
 }
 
 // cacheChangeStart begins a change of the object at file in the disk and index-file
-// caches, and returns its end, which runs once and returns the disk cache's delete count
-// after it, or, when another change of the object was counted during it, a count the
-// object was deleted since.
-func (s *S3FS) cacheChangeStart(file string) func() uint64 {
-	var start uint64
+// caches, and returns the disk cache's change, nil without a disk cache, and its end.
+func (s *S3FS) cacheChangeStart(file string) (*objectChange, func()) {
+	var own *objectChange
 	if s.diskCache != nil {
-		start = s.diskCache.changeStart(file)
+		own = s.diskCache.changeStart(file)
 	}
+	var indexChange *objectChange
 	indexed := s.cachesIndexObjects()
 	if indexed {
-		s.indexFileCache.changeStart(IndexObjectEntry(file))
+		indexChange = s.indexFileCache.changeStart(IndexObjectEntry(file))
 	}
-	var once sync.Once
-	var after uint64
-	return func() uint64 {
-		once.Do(func() {
-			if indexed {
-				s.indexFileCache.changeEnd(IndexObjectEntry(file))
-			}
-			if s.diskCache != nil {
-				after = s.diskCache.changeEnd(file, start)
-			}
-		})
-		return after
+	return own, func() {
+		if indexed {
+			s.indexFileCache.changeEnd(IndexObjectEntry(file), indexChange)
+		}
+		if s.diskCache != nil {
+			s.diskCache.changeEnd(file, own)
+		}
 	}
 }
 
@@ -752,9 +746,8 @@ func canReplayWriteEntries(entries []IOEntry) bool {
 	return true
 }
 
-// write uploads vector, then calls uploaded, which returns the disk cache's delete count
-// the write fills the disk cache under.
-func (s *S3FS) write(ctx context.Context, vector IOVector, uploaded func() uint64) (bytesWritten int, err error) {
+// write uploads vector, then fills the disk cache under own, the change of the write.
+func (s *S3FS) write(ctx context.Context, vector IOVector, own *objectChange) (bytesWritten int, err error) {
 	ctx, span := trace.Start(ctx, "S3FS.write")
 	defer span.End()
 
@@ -838,9 +831,11 @@ func (s *S3FS) write(ctx context.Context, vector IOVector, uploaded func() uint6
 	}
 	metric.FSWriteDurationStorage.Observe(time.Since(storageStart).Seconds())
 	bytesWritten = int(n.Load())
-	// The cache fill is dropped when another change of the object is under way or comes
-	// after the upload.
-	ctx = withDeletesMark(ctx, uploaded())
+	// The cache fill is dropped when another change of the object is counted during the
+	// write, or comes after it.
+	if own != nil {
+		ctx = withOwnChange(ctx, own)
+	}
 
 	// write to disk cache
 	if writeDiskCache {
@@ -963,35 +958,44 @@ func (s *S3FS) writeObject(ctx context.Context, key string, r io.Reader, body io
 // it read its entries or failed, unless it found no object: it withholds what it read,
 // and the caches it filled are only those the object did not change for. The read keys
 // its object as its object storage key spells it, and gives the caller's spelling back
-// when it returns.
-func (s *S3FS) Read(ctx context.Context, vector *IOVector) error {
-	path, err := parseFilePathAtService(vector.FilePath, s.name)
-	if err != nil {
-		return s.readOnce(ctx, vector, readVersion{})
+// when it returns. A read that fails, or ends without returning, closes the streams it
+// gave its entries; every entry it gave no stream keeps the stream it held.
+func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
+	var version readVersion
+	if path, perr := parseFilePathAtService(vector.FilePath, s.name); perr == nil {
+		if filePath, file := s.canonicalFilePath(vector.FilePath, path.File); file != path.File {
+			original := vector.FilePath
+			vector.FilePath, path.File = filePath, file
+			defer func() { vector.FilePath = original }()
+		}
+		version = s.versions.begin(path.File)
+		defer s.versions.end(path.File, version)
 	}
-	if filePath, file := canonicalFilePath(vector.FilePath, path.File); file != path.File {
-		original := vector.FilePath
-		vector.FilePath, path.File = filePath, file
-		defer func() { vector.FilePath = original }()
-	}
-	version := s.versions.begin(path.File)
-	defer s.versions.end(path.File, version)
 	prior := takeStreams(vector)
 	toEnd := readsToEnd(vector)
-	err = s.readOnce(ctx, vector, version)
-	if !version.changed() || moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
+	returned, rejected := false, false
+	defer func() {
+		vector.joined = nil
+		if err != nil || !returned {
+			closeStreams(vector)
+		}
+		if rejected {
+			rejectRead(vector, toEnd)
+		}
 		restoreStreams(vector, prior)
+	}()
+	err = s.readEntries(ctx, vector, version)
+	returned = true
+	if !version.changed() || moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
 		return err
 	}
-	rejectRead(vector, prior, toEnd)
+	rejected = true
 	return errors.Join(ErrObjectChanged, moerr.NewInternalErrorNoCtxf("object %s changed during the read", vector.FilePath))
 }
 
-// rejectRead closes the streams a read gave its entries and gives them back prior,
-// releases what it read, clears the bytes of every entry, so the caller holds none of
-// them, and gives the entries at toEnd back their size of -1.
-func rejectRead(vector *IOVector, prior []io.ReadCloser, toEnd []int) {
-	closeStreams(vector, prior)
+// rejectRead releases what a read read, clears the bytes of every entry, so the caller
+// holds none of them, and gives the entries at toEnd back their size of -1.
+func rejectRead(vector *IOVector, toEnd []int) {
 	vector.ReleaseReadResultOnError()
 	for i := range vector.Entries {
 		e := &vector.Entries[i]
@@ -1045,9 +1049,8 @@ func restoreStreams(vector *IOVector, prior []io.ReadCloser) {
 	}
 }
 
-// closeStreams closes the streams the read gave the entries of vector, then gives them
-// their streams of prior.
-func closeStreams(vector *IOVector, prior []io.ReadCloser) {
+// closeStreams closes the streams the read gave the entries of vector and clears them.
+func closeStreams(vector *IOVector) {
 	for i := range vector.Entries {
 		r := vector.Entries[i].ReadCloserForRead
 		if r == nil || *r == nil {
@@ -1056,28 +1059,9 @@ func closeStreams(vector *IOVector, prior []io.ReadCloser) {
 		_ = (*r).Close()
 		*r = nil
 	}
-	restoreStreams(vector, prior)
 }
 
-func (s *S3FS) readOnce(ctx context.Context, vector *IOVector, version readVersion) (err error) {
-	// A read that fails, or ends without returning, closes the streams it gave its
-	// entries.
-	prior := takeStreams(vector)
-	returned := false
-	defer func() {
-		vector.joined = nil
-		if err != nil || !returned {
-			closeStreams(vector, prior)
-		} else {
-			restoreStreams(vector, prior)
-		}
-	}()
-	err = s.readEntries(ctx, vector, version)
-	returned = true
-	return err
-}
-
-// readEntries reads the entries of vector for readOnce.
+// readEntries reads the entries of vector for Read.
 func (s *S3FS) readEntries(ctx context.Context, vector *IOVector, version readVersion) (err error) {
 	var mark uint64
 	markPending := s.diskCache != nil
@@ -1669,7 +1653,7 @@ func (s *S3FS) ReadCache(ctx context.Context, vector *IOVector) (err error) {
 	if err != nil {
 		return err
 	}
-	if filePath, file := canonicalFilePath(vector.FilePath, path.File); file != path.File {
+	if filePath, file := s.canonicalFilePath(vector.FilePath, path.File); file != path.File {
 		original := vector.FilePath
 		vector.FilePath = filePath
 		defer func() { vector.FilePath = original }()
@@ -1937,6 +1921,9 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead
 				if err := reader.wait(ctx, true); err != nil {
 					return sparseErr(err)
 				}
+				if entry.Size > 0 && reader.length() < entry.Size {
+					return moerr.NewUnexpectedEOFNoCtx(path.File)
+				}
 				var buf []byte
 				put := ioBufferPool.Get(&buf)
 				defer put.Put()
@@ -1959,7 +1946,11 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead
 				if err != nil {
 					return err
 				}
-				*ptr = io.NopCloser(bytes.NewReader(data))
+				reader, err := s.streamOf(ctx, data)
+				if err != nil {
+					return err
+				}
+				*ptr = reader
 
 			} else {
 				reader, err := s.openStream(ctx, rangeOf(entryRange(entry)))
@@ -2418,7 +2409,7 @@ func (s *S3FS) Delete(ctx context.Context, filePaths ...string) error {
 		if err != nil {
 			return err
 		}
-		filePath, file := canonicalFilePath(filePath, path.File)
+		filePath, file := s.canonicalFilePath(filePath, path.File)
 		keys = append(keys, s.pathToKey(file))
 		files = append(files, file)
 		canonical = append(canonical, filePath)
@@ -2549,13 +2540,47 @@ func isObjectVersionKey(path string) bool {
 }
 
 // canonicalFilePath returns filePath, whose file at the service is file, with that file
-// spelled as objectVersionKey spells it, and that file.
-func canonicalFilePath(filePath, file string) (string, string) {
-	canonical := objectVersionKey(file)
+// spelled as objectFile spells it, and that file.
+func (s *S3FS) canonicalFilePath(filePath, file string) (string, string) {
+	canonical := s.objectFile(file)
 	if canonical == file || !strings.HasSuffix(filePath, file) {
 		return filePath, file
 	}
 	return filePath[:len(filePath)-len(file)] + canonical, canonical
+}
+
+// objectFile returns the one spelling of the files of the service whose object storage
+// key is the key of file: the key relative to the key prefix.
+func (s *S3FS) objectFile(file string) string {
+	if isObjectVersionKey(file) {
+		return file
+	}
+	key := s.pathToKey(file)
+	prefix := pathpkg.Clean(s.keyPrefix)
+	if prefix == "." {
+		if key == "." {
+			return objectVersionKey(file)
+		}
+		return key
+	}
+	if strings.HasPrefix(key, prefix+"/") {
+		return key[len(prefix)+1:]
+	}
+	if key == prefix {
+		return objectVersionKey(file)
+	}
+	// A key outside the prefix is spelled from the prefix: ".." for each element of the
+	// prefix past the elements they share.
+	prefixElems, keyElems := strings.Split(prefix, "/"), strings.Split(key, "/")
+	shared := 0
+	for shared < len(prefixElems) && shared < len(keyElems) && prefixElems[shared] == keyElems[shared] {
+		shared++
+	}
+	elems := make([]string, 0, len(prefixElems)-shared+len(keyElems)-shared)
+	for range prefixElems[shared:] {
+		elems = append(elems, "..")
+	}
+	return pathpkg.Join(append(elems, keyElems[shared:]...)...)
 }
 
 func (o *objectVersions) hold(path string) *objectVersion {
@@ -2766,6 +2791,31 @@ func (s *S3FS) openStream(ctx context.Context, rr rangeRead) (*streamReader, err
 	return r, nil
 }
 
+// streamOf returns the reader of a stream of data, which it copies into a buffer taken
+// of the memory of the server, or into an unlinked temporary file when that does not fit.
+func (s *S3FS) streamOf(ctx context.Context, data []byte) (*streamReader, error) {
+	f := &streamDownload{arrived: make(chan struct{}), done: make(chan struct{}), free: func() {},
+		cancel: func() {}, written: int64(len(data)), open: true, ended: true}
+	if buf, free := s.streamBuffer(ctx, int64(len(data))); buf != nil {
+		copy(buf, data)
+		f.buf, f.free = buf, free
+	} else {
+		file, err := s.streamFile()
+		if err != nil {
+			return nil, err
+		}
+		if _, err := file.WriteAt(data, 0); err != nil {
+			_ = file.Close()
+			return nil, err
+		}
+		f.file = file
+	}
+	close(f.done)
+	r := &streamReader{f: f}
+	runtime.SetFinalizer(r, func(r *streamReader) { _ = r.Close() })
+	return r, nil
+}
+
 // streamBuffer returns a buffer of size bytes taken of the memory of the server, for a
 // stream under ctx, and the function freeing it, or nil when size is past the memory limit
 // of the disk cache or the buffer does not fit the memory now.
@@ -2910,6 +2960,13 @@ func (r *streamReader) wait(ctx context.Context, toEnd bool) error {
 			return ctx.Err()
 		}
 	}
+}
+
+// length returns the number of bytes of the stream written so far.
+func (r *streamReader) length() int64 {
+	r.f.mu.Lock()
+	defer r.f.mu.Unlock()
+	return r.f.written
 }
 
 // Close stops the fill, and returns the error closing the body of its read, once ended.
