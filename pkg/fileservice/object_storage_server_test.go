@@ -110,11 +110,6 @@ func (o openerStorage) Read(ctx context.Context, _ string, min, max *int64) (io.
 	return o.open(ctx, *min, end)
 }
 
-// openerSource returns the source of an object whose ranges open through open.
-func openerSource(open func(ctx context.Context, start, end int64) (io.ReadCloser, error)) objectSource {
-	return objectSource{g: newObjectStorageServer(openerStorage{open: open}, 1024), key: "object", end: -1}
-}
-
 // admitted reports whether a wait of class c on g is admitted within a short time.
 func admitted(g *objectStorageServer, c requestClass) (func(), bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)

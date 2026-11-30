@@ -2259,7 +2259,8 @@ func probeWaiting(fs *S3FS, filePath string) []probeFill {
 }
 
 // probeJoinedRunning reports whether a read joined a started fill a prefetch made of the
-// object at filePath: it holds its download, or, unless download is set, waits for it.
+// object at filePath: it holds the fill; with download, it waits for the fill's download's
+// bytes; without, it waits for the fill to start.
 func probeJoinedRunning(fs *S3FS, filePath string, download bool) bool {
 	f := &fs.diskCache.prefetchObjects
 	f.mu.Lock()
@@ -2267,8 +2268,15 @@ func probeJoinedRunning(fs *S3FS, filePath string, download bool) bool {
 	for _, q := range f.m[fs.diskCache.objectKey(filePath)] {
 		q.mu.Lock()
 		holds := q.holds
+		o := q.download
 		q.mu.Unlock()
-		if q.queued && q.pos < 0 && (holds > 0 || !download && q.joiners > 0) {
+		waiting := false
+		if o != nil {
+			o.mu.Lock()
+			waiting = len(o.waiters) > 0
+			o.mu.Unlock()
+		}
+		if q.queued && q.pos < 0 && (holds > 0 || download && waiting || !download && q.joiners > 0) {
 			return true
 		}
 	}
