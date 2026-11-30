@@ -17,6 +17,4 @@
 package vector
 
 // assertAscendingSels checks only in race builds; see sels_assert_race.go.
-const raceBuild = false
-
 func assertAscendingSels([]int64) {}

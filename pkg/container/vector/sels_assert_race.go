@@ -21,8 +21,6 @@ import "fmt"
 // assertAscendingSels panics, in race builds only, when sels is not strictly
 // increasing and non-negative. ShrinkByRows and the ordered null filter assume it
 // without checking; a selection moving to a bitmap relies on it too (#33181).
-const raceBuild = true
-
 func assertAscendingSels(sels []int64) {
 	for i, r := range sels {
 		if r < 0 || i > 0 && r <= sels[i-1] {
