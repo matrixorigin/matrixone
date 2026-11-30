@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	plan2 "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/order"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -587,11 +588,14 @@ func (mergeOrder *MergeOrder) Call(proc *process.Process) (vm.CallResult, error)
 				continue
 			}
 
-			bat, err := input.Batch.Dup(proc.GetMPool())
-			if err != nil {
-				return vm.CancelResult, err
+			bat := input.Batch
+			if child, ok := mergeOrder.GetChildren(0).(*order.Order); !ok || !child.TakeOutput(bat) {
+				bat, err = bat.Dup(proc.Mp())
+				if err != nil {
+					return vm.CancelResult, err
+				}
+				analyzer.Alloc(int64(bat.Size()))
 			}
-			analyzer.Alloc(int64(bat.Size()))
 			ctr.batchList = append(ctr.batchList, bat)
 			ctr.orderCols = append(ctr.orderCols, nil)
 			ctr.spillMemUsage += int64(bat.Size())
