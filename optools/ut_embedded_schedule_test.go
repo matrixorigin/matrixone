@@ -114,16 +114,7 @@ if [[ " $* " == *' -c '* ]]; then
   trap 'touch "$CASE_DIR/stopped-$leaf"; exit 143' TERM
   printf '%s\n' "$$" > "$CASE_DIR/pid-$leaf"
   printf 'ready\n' >&8
-  if [[ "$MODE" == build-cancel && -n "${RUNNER_PID:-}" ]]; then
-   while :; do
-    if [[ -e "$CASE_DIR/join-waiting" ]]; then
-     if mkdir "$CASE_DIR/term-sent" 2>/dev/null; then kill -TERM "$RUNNER_PID"; fi
-    fi
-    read -r -t 1 _ <&9 || true
-   done
-  else
-   read -r _ <&9
-  fi
+  read -r _ <&9
  fi
  if [[ "$MODE" == reclaim ]]; then
   if [[ "$leaf" == a ]]; then read -r _ <&7; fi
@@ -488,6 +479,10 @@ exit 125
 
 func TestEmbeddedPrebuildCancellation(t *testing.T) {
 	t.Parallel()
+	// The runner can spend 15 seconds waiting for the prebuild owner after
+	// TERM. Leave room for fixture startup, escalation and the other owner
+	// in the join case before the harness itself cancels.
+	const timeout = 30 * time.Second
 	for _, phase := range []string{"build", "launch"} {
 		t.Run(phase, func(t *testing.T) {
 			script := embeddedSetup + `
@@ -529,7 +524,7 @@ kill -TERM "$$"
 					return strings.Replace(text, anchor, "    ut_test_prebuild_spawned\n"+anchor, 1)
 				}
 			}
-			out, err := scheduleHarnessWithMockTransform(t, script, embeddedGoMock, transform, "MODE=build-cancel", "UT_PREBUILD_EMBEDDED=1", "UT_HARD_TIMEOUT=")
+			out, err := scheduleHarnessWithMockTimeout(t, timeout, script, embeddedGoMock, transform, "MODE=build-cancel", "UT_PREBUILD_EMBEDDED=1", "UT_HARD_TIMEOUT=")
 			exit, ok := err.(*exec.ExitError)
 			if !ok || exit.ExitCode() != 143 || !strings.Contains(string(out), "CANCELLED 143") {
 				t.Fatalf("embedded cancellation %s: %v\n%s", phase, err, out)
@@ -592,7 +587,6 @@ cleanup_check() {
  exit "$status"
 }
 trap cleanup_check EXIT
-export RUNNER_PID=$$
 start_embedded_prebuild "$scope" 2
 artifact_dir=$CLUSTER_PREBUILD_DIR
 [[ -n "$CLUSTER_PREBUILD_JOB_PID" && -d "$artifact_dir" ]] || exit 96
@@ -605,15 +599,16 @@ start_ut_command serial issues bash -c '
 '
 issues_pid=$CURRENT_UT_PID
 while [[ ! -e "$CASE_DIR/issues-active" ]]; do sleep 0.01; done
+# Signal the parent after join_ut_owner has installed its TERM trap.
+wait() {
+ if (( $# == 1 && UT_TERMINATING == 0 )) && [[ "$1" == "$CLUSTER_PREBUILD_JOB_PID" ]]; then
+  kill -TERM "$$"
+ fi
+ builtin wait "$@"
+}
 run_embedded_tests "$scope"
 `
 		joinCancelTransform := func(text string) string {
-			const anchor = `    join_ut_owner CLUSTER_PREBUILD_JOB_PID CLUSTER_PREBUILD_DRAIN_FAILED || prebuild_status=$?
-`
-			if strings.Count(text, anchor) != 1 {
-				t.Fatalf("missing unique embedded prebuild join wait")
-			}
-			text = strings.Replace(text, anchor, "    : > \"$CASE_DIR/join-waiting\"\n"+anchor, 1)
 			const completion = `        wait 2>/dev/null || true
         publish_ut_helper_completion 143 || exit 125
         exit 143
@@ -634,7 +629,7 @@ run_embedded_tests "$scope"
 `
 			return strings.Replace(text, completion, barrier, 1)
 		}
-		out, err := scheduleHarnessWithMockTransform(t, joinCancelScript, embeddedGoMock, joinCancelTransform, "MODE=build-cancel", "UT_PREBUILD_EMBEDDED=1", "UT_HARD_TIMEOUT=")
+		out, err := scheduleHarnessWithMockTimeout(t, timeout, joinCancelScript, embeddedGoMock, joinCancelTransform, "MODE=build-cancel", "UT_PREBUILD_EMBEDDED=1", "UT_HARD_TIMEOUT=")
 		exit, ok := err.(*exec.ExitError)
 		if !ok || exit.ExitCode() != 143 || !strings.Contains(string(out), "JOIN_CANCELLED 143") || !strings.Contains(string(out), "JOIN_STATE status=143 drain=0 ack=yes retained=no") {
 			t.Fatalf("embedded prebuild join cancellation: %v\n%s", err, out)
