@@ -1711,42 +1711,6 @@ func assertEventuallyBytes(t *testing.T, fs *S3FS, want int64) bool {
 		"the buffer of the copied, ended flight is still charged: %d", prefetchBytes(fs))
 }
 
-// offsetGateStorage blocks the first read at offset 0 until open0 is closed, and every
-// read at offset gated, or made while held is set, until openGated is closed, or their
-// contexts end.
-type offsetGateStorage struct {
-	ObjectStorage
-	gated     int64
-	first0    atomic.Bool
-	open0     chan struct{}
-	openGated chan struct{}
-	started   chan int64
-	held      atomic.Bool
-}
-
-func (s *offsetGateStorage) Read(ctx context.Context, key string, min, max *int64) (io.ReadCloser, error) {
-	var gate chan struct{}
-	switch {
-	case min != nil && *min == 0 && s.first0.CompareAndSwap(false, true):
-		gate = s.open0
-	case min != nil && *min == s.gated:
-		gate = s.openGated
-	}
-	if gate != nil {
-		s.started <- *min
-	} else if s.held.Load() {
-		gate = s.openGated
-	}
-	if gate != nil {
-		select {
-		case <-gate:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-	return s.ObjectStorage.Read(ctx, key, min, max)
-}
-
 // /debug/prefetch_objects lists the prefetch objects, the download holding background room
 // and the server's requests: a range waiting for room is registered while its request
 // waits.
