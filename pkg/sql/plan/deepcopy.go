@@ -223,8 +223,19 @@ func DeepCopyDedupJoinCtx(ctx *plan.DedupJoinCtx) *plan.DedupJoinCtx {
 		OldColList:         slices.Clone(ctx.OldColList),
 		UpdateColIdxList:   slices.Clone(ctx.UpdateColIdxList),
 		UpdateColExprList:  DeepCopyExprList(ctx.UpdateColExprList),
+		GeneratedColCount:  ctx.GeneratedColCount,
 		OldColCaptureList:  slices.Clone(ctx.OldColCaptureList),
 		DedupBuildKeepLast: ctx.DedupBuildKeepLast,
+	}
+
+	if fold := ctx.OdkuFold; fold != nil {
+		newCtx.OdkuFold = &plan.OdkuFold{
+			CheckAssertions:       DeepCopyExprList(fold.CheckAssertions),
+			Unchanged:             DeepCopyExpr(fold.Unchanged),
+			ImplicitUpdateSlots:   slices.Clone(fold.ImplicitUpdateSlots),
+			ImmutableKey:          DeepCopyExpr(fold.ImmutableKey),
+			ImmutableKeyAssertion: DeepCopyExpr(fold.ImmutableKeyAssertion),
+		}
 	}
 
 	return newCtx

@@ -68,7 +68,7 @@ func TestInsertIrregularMaintenanceAction(t *testing.T) {
 				dml.tableDefs = []*planpb.TableDef{def}
 				node, cols, skip, err := b.initInsertReplaceStmt(ctx, stmt.Rows, stmt.Columns, ref, def, false, false)
 				require.NoError(t, err)
-				_, err = b.appendDedupAndMultiUpdateNodesForBindInsert(ctx, dml, node, cols, skip, stmt.OnDuplicateUpdate, irregular)
+				_, err = b.appendDedupAndMultiUpdateNodesForBindInsert(ctx, dml, node, cols, skip, stmt.OnDuplicateUpdate, irregular, false)
 				require.NoError(t, err)
 				require.GreaterOrEqual(t, b.irregularMaintSourceStep, int32(0), "all actions still insert the new fulltext entries")
 				require.Equal(t, tc.wantDelete, b.irregularMaintDeleteStep >= 0, "only ODKU needs to delete conflicting rows' old entries")
