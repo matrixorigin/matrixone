@@ -47,5 +47,13 @@ def load():
                 copy(base,target,old,new)
             copy(delta,target,'layer',names[-1])
 
+def verify():
+    with tarfile.open(sys.argv[2]) as archive:
+        config,layers=metadata(archive)
+        digest='sha256:'+hashlib.sha256(config).hexdigest()
+        print('Re-exported linux/amd64 configuration',digest,'with',len(layers),'layers')
+        if digest!=sys.argv[3]:
+            raise ValueError('imported configuration differs from the tested producer image')
+
 if __name__=='__main__':
-    {'pack':pack,'load':load}[sys.argv[1]]()
+    {'pack':pack,'load':load,'verify':verify}[sys.argv[1]]()

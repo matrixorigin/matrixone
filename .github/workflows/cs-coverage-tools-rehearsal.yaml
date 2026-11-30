@@ -7,37 +7,13 @@ concurrency:
   cancel-in-progress: true
 permissions:
   contents: read
+  actions: read
 env:
   IMAGE: cs-coverage-tools:probe
   BASE: ghcr.io/actions/actions-runner@sha256:6d0b2d80d80f143f77dcb676e50920100bbb547e39e883454d57f45ab8c31300
   PROBE: .github/ci/cs-tool-image-probe
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    outputs:
-      image_id: ${{ steps.id.outputs.image_id }}
-    steps:
-      - &checkout
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
-        with:
-          persist-credentials: false
-          sparse-checkout: .github/ci/cs-tool-image-probe
-      - name: Build exactly the candidate submitted to ci-images
-        id: id
-        run: |
-          docker build --platform linux/amd64 -t "$IMAGE" - < "$PROBE/Dockerfile"
-          echo "image_id=$(docker image inspect "$IMAGE" --format '{{.Id}}')" >> "$GITHUB_OUTPUT"
-          docker save "$IMAGE" -o "$RUNNER_TEMP/complete.tar"
-          python3 "$PROBE/delta.py" pack "$RUNNER_TEMP/complete.tar" "$RUNNER_TEMP/tools.tgz"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: tested-tool-layer
-          path: ${{ runner.temp }}/tools.tgz
-          compression-level: 0
-          retention-days: 1
   probe:
-    needs: build
     strategy:
       fail-fast: false
       matrix:
@@ -45,9 +21,12 @@ jobs:
     runs-on: ${{ format('cs-{0}-dind-2c8g', matrix.site) }}
     timeout-minutes: 25
     env:
-      EXPECTED_IMAGE: ${{ needs.build.outputs.image_id }}
+      EXPECTED_CONFIG: sha256:ee766e3fa87b52c88e8b84a04bbbc2b8e8ba92eef35ffc9403ec97cc1ea5942b
     steps:
-      - *checkout
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/ci/cs-tool-image-probe
       - name: Load the production provisioning helper
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
@@ -59,6 +38,8 @@ jobs:
           sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
+          run-id: 46426150011
+          github-token: ${{ github.token }}
           name: tested-tool-layer
           path: ${{ runner.temp }}/candidate
       - name: Load the exact producer image on this CS site
@@ -68,9 +49,9 @@ jobs:
           docker pull --platform linux/amd64 "$BASE"
           docker save "$BASE" -o "$RUNNER_TEMP/base.tar"
           python3 "$PROBE/delta.py" load "$RUNNER_TEMP/base.tar" "$RUNNER_TEMP/candidate/tools.tgz" | docker load
-          actual=$(docker image inspect "$IMAGE" --format '{{.Id}}')
-          echo "Loaded $actual"
-          test "$actual" = "$EXPECTED_IMAGE"
+          rm "$RUNNER_TEMP/base.tar"
+          docker save "$IMAGE" -o "$RUNNER_TEMP/imported.tar"
+          python3 "$PROBE/delta.py" verify "$RUNNER_TEMP/imported.tar" "$EXPECTED_CONFIG"
       - name: Execute the unchanged Coverage preflight offline
         run: |
           docker run -i --rm --network none "$IMAGE" env RUNNER_TEMP=/tmp GITHUB_PATH=/tmp/paths bash -ec '
