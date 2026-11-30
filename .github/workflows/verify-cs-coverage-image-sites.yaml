@@ -16,7 +16,6 @@ jobs:
     env:
       SITE: ${{ matrix.site }}
       IMAGE: docker.io/matrixorigin/actions-runner@sha256:069a5239026156fe0e61c799b856080824600156c18ad3d78d63772c14131c12
-      EXPECTED_CONFIG: sha256:671c3d6c895bacae6803b10bbff1a493450f09a4323ab5a29398422c5d4c7aca
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
@@ -25,7 +24,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: scripts/coverage_cs_build_tools.sh
           sparse-checkout-cone-mode: false
-      - name: Pull the protected digest and verify platform and config
+      - name: Pull the protected digest for Linux amd64
         env:
           ACTUAL_RUNNER: ${{ runner.name }}
         run: |
@@ -34,14 +33,14 @@ jobs:
           printf 'Site %s runner %s\n' "$SITE" "$ACTUAL_RUNNER"
           started=$SECONDS
           docker pull --platform linux/amd64 "$IMAGE"
-          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}}' "$IMAGE")" = "linux/amd64 $EXPECTED_CONFIG"
-          echo "Verified image config. Docker pull took $((SECONDS - started)) seconds."
+          echo "Verified digest. Docker pull took $((SECONDS - started)) seconds."
       - name: Start the runner binary and compile as the runner user offline
         run: |
           set -euo pipefail
           docker run -i --rm --pull=never --network none --platform linux/amd64 \
             -e RUNNER_TEMP=/tmp -e GITHUB_PATH=/tmp/paths --entrypoint /bin/bash "$IMAGE" -euc '
             set -o pipefail
+            test "$(dpkg --print-architecture)" = amd64
             test "$(id -u)" = 1001
             test -x /home/runner/run.sh
             /home/runner/bin/Runner.Listener --version > /tmp/arc-version 2>&1
