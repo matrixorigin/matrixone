@@ -2440,7 +2440,14 @@ type readVersion struct {
 	changes uint64
 }
 
+// objectVersionKey returns the key of the object at path: the path as its object
+// storage key spells it.
+func objectVersionKey(path string) string {
+	return strings.TrimLeft(pathpkg.Clean(path), "/")
+}
+
 func (o *objectVersions) hold(path string) *objectVersion {
+	path = objectVersionKey(path)
 	st := &o.stripes[maphash.String(objectDeletesSeed, path)%objectVersionStripes]
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -2457,6 +2464,7 @@ func (o *objectVersions) hold(path string) *objectVersion {
 }
 
 func (o *objectVersions) release(path string, v *objectVersion) {
+	path = objectVersionKey(path)
 	st := &o.stripes[maphash.String(objectDeletesSeed, path)%objectVersionStripes]
 	st.mu.Lock()
 	defer st.mu.Unlock()

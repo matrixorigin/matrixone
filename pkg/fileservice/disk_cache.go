@@ -1552,9 +1552,11 @@ func (d *DiskCache) removeRanges(key string) error {
 		if d.cache.Contains(path) {
 			d.preloads.deleted(path)
 		}
+		// The file leaves the cache while the index maps it to its object, so the
+		// eviction it queues is ordered with the publications of the object.
+		d.cache.Delete(ctx, path)
 		d.ranges.remove(path)
 		d.ranges.stale.Delete(path)
-		d.cache.Delete(ctx, path)
 	}
 	return errors.Join(errs...)
 }

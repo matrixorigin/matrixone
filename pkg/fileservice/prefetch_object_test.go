@@ -1833,6 +1833,52 @@ func TestReadJoiningPrefetchObjectsAcrossDeleteReturnsOneVersion(t *testing.T) {
 	require.Equal(t, v2, data)
 }
 
+// A read of an object spelled with another path that names it is overlapped by a delete
+// and a rewrite of the object between its entries, and returns object changed. The
+// control, with no change, returns the object's bytes.
+func TestReadOfOtherSpellingAcrossRewriteReturnsOneVersion(t *testing.T) {
+	for _, rewrite := range []bool{true, false} {
+		t.Run(map[bool]string{true: "rewrite", false: "control"}[rewrite], func(t *testing.T) {
+			const suffix = 32
+			ctx := context.Background()
+			fs, _, v1 := newPrefetchRangeFS(t, 0, 64)
+			key := fs.pathToKey("object")
+			storage := newBlackBoxStorage(fs.server.raw, func(k string, offset int64) bool {
+				return k == key && offset == suffix
+			})
+			fs.server.raw = storage
+			release := sync.OnceFunc(func() { close(storage.gate) })
+			defer release()
+			vec := &IOVector{
+				FilePath: "./object",
+				Policy:   ExactColumnsRead | SkipAllCache,
+				Entries:  []IOEntry{{Offset: 1, Size: 4}, {Offset: suffix, Size: 4}},
+			}
+			done := make(chan error, 1)
+			go func() { done <- fs.Read(ctx, vec) }()
+			require.Eventually(t, func() bool {
+				active, _, reads := storage.counts(key)
+				return active == 1 && reads == 2
+			}, 5*time.Second, time.Millisecond)
+			if rewrite {
+				require.NoError(t, fs.Delete(ctx, "object"))
+				require.NoError(t, writeUncached(ctx, fs, "object", bytes.Repeat([]byte{0xff}, 64)))
+			}
+			release()
+			err := <-done
+			if rewrite {
+				vec.ReleaseReadResultOnError()
+				require.ErrorIs(t, err, ErrObjectChanged)
+				return
+			}
+			defer vec.Release()
+			require.NoError(t, err)
+			require.Equal(t, v1[1:5], vec.Entries[0].Data)
+			require.Equal(t, v1[suffix:suffix+4], vec.Entries[1].Data)
+		})
+	}
+}
+
 // A read whose entry is held together by cached ranges, one opened for an earlier entry
 // of the same read and the other published after a delete and rewrite of the object
 // meanwhile, returns object changed. The control, with no delete, reads the entry from

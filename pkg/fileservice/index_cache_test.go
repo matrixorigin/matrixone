@@ -1417,6 +1417,28 @@ func readIndexObjectRange(t *testing.T, fs *S3FS, policy Policy, offset, size in
 	return slices.Clone(vec.Entries[0].Data)
 }
 
+// A read of a cached index object with an entry past the object's end fails as a read of
+// storage does and keeps the cached object, which then serves a read in range.
+func TestIndexObjectReadPastEndKeepsEntry(t *testing.T) {
+	fs, storage, data := newIndexObjectFS(t, true)
+	cacheIndexObject(t, fs, "object", data)
+	dir, ok := fs.indexObjectCached("object")
+	require.True(t, ok)
+	before, err := os.Stat(filepath.Join(dir, IndexObjectFile))
+	require.NoError(t, err)
+	vec := &IOVector{FilePath: "object", Policy: IndexFileObject | SkipMemoryCache, Entries: []IOEntry{{Offset: int64(len(data)) - 5, Size: 10}}}
+	err = fs.Read(context.Background(), vec)
+	vec.ReleaseReadResultOnError()
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrUnexpectedEOF), "%v", err)
+	flushPublishers(fs)
+	after, err := os.Stat(filepath.Join(dir, IndexObjectFile))
+	require.NoError(t, err)
+	require.True(t, os.SameFile(before, after), "the cached object is kept")
+	storage.reads.Store(0)
+	require.Equal(t, data[2000:2010], readIndexObjectRange(t, fs, IndexFileObject, 2000, 10))
+	require.Zero(t, storage.reads.Load())
+}
+
 // IndexFileObject reads of an object the index-file cache holds are served from there;
 // without an index-file cache they take the normal path.
 func TestIndexObjectServesReads(t *testing.T) {

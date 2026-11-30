@@ -1808,6 +1808,10 @@ func (s *S3FS) readIndexObject(ctx context.Context, vector *IOVector) error {
 	}
 	defer entry.done()
 	s.indexFileCache.touch(diskPath)
+	info, err := file.Stat()
+	if err != nil {
+		return nil
+	}
 	var read int64
 	for i := range vector.Entries {
 		e := &vector.Entries[i]
@@ -1819,6 +1823,16 @@ func (s *S3FS) readIndexObject(ctx context.Context, vector *IOVector) error {
 		}
 		if e.Size < 0 {
 			// The entry's file cannot tell its end from the object's: storage reads it.
+			continue
+		}
+		if e.Offset+e.Size > info.Size() {
+			// An entry past the end of a file as long as the object is read from
+			// storage; a file shorter than the object is dropped.
+			res, err := s.server.Do(ctx, statRequest{key: s.pathToKey(p.File)})
+			if err == nil && res.n > info.Size() {
+				s.indexFileCache.dropBroken(ctx, name, "", info, IndexObjectFile)
+				return nil
+			}
 			continue
 		}
 		from := &sourceErrReader{Reader: io.NewSectionReader(file, e.Offset, e.Size)}
