@@ -851,7 +851,7 @@ func (d *DiskCache) copyWhole(ctx context.Context, f *os.File, download *objectD
 		// The response did not tell the size: the rest is read as one range once the
 		// first part ends.
 		download.setParts(1, []downloadPart{{start: first, end: -1}})
-		m, err := copyPart(ctx, f, download, src, 1, first, -1)
+		m, err := copyRest(ctx, f, download, src, first)
 		return first + m, err
 	}
 	p.endAt(size)
@@ -1002,6 +1002,20 @@ func copyFirstPart(ctx context.Context, f *os.File, download *objectDownload, sr
 	res, err := src.g.Do(ctx, rangeRead{
 		key: src.key, start: src.start, end: src.start + first, objectSize: objectSize, firstPart: true,
 		file: f, offset: 0, progress: fillProgress{download: download}, idle: idle,
+	})
+	return res.n, err
+}
+
+// copyRest writes the bytes of src from start, where a first part that read all its bytes
+// ended, to the object's end into f at start, recorded as the second part of download. An
+// object that ends at start gives no bytes.
+func copyRest(ctx context.Context, f *os.File, download *objectDownload, src *objectSource, start int64) (int64, error) {
+	ctx, idle := newIdleReader(ctx)
+	defer idle.Close()
+	defer download.idle.add(idle)()
+	res, err := src.g.Do(ctx, rangeRead{
+		key: src.key, start: src.start + start, end: src.end, rest: true,
+		file: f, offset: start, progress: fillProgress{download: download, part: 1}, idle: idle,
 	})
 	return res.n, err
 }

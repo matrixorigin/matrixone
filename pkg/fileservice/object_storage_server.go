@@ -795,11 +795,14 @@ type rangeRead struct {
 	objectSize *objectSizeNote
 	// firstPart marks the first part of a read of a whole object of unknown size.
 	firstPart bool
-	buf       []byte
-	file      *os.File
-	offset    int64
-	progress  fillProgress
-	idle      *idleReader
+	// rest marks the read to the end of a whole object of unknown size after a first part
+	// that read all its bytes.
+	rest     bool
+	buf      []byte
+	file     *os.File
+	offset   int64
+	progress fillProgress
+	idle     *idleReader
 }
 
 // readRangeBody makes rr and returns the bytes it read into neither buf nor file, and how
@@ -846,18 +849,18 @@ func readRangeBody(ctx context.Context, raw ObjectStorage, rr rangeRead) ([]byte
 	return data, n, err
 }
 
-// emptyObject reports whether err answers rr, a read of an object from its start, as one
-// of an object with no bytes, so the read reads none: "range not satisfiable" to the first
-// part of a read of the whole object, or an end of file to a read to the end.
+// emptyObject reports whether err answers rr as a read of no bytes past its start: "range
+// not satisfiable" to the first part of a read of a whole object or to the read of its
+// rest, or an end of file to a read to the end from the object's start or of its rest.
 func emptyObject(rr rangeRead, err error) bool {
-	if err == nil || rr.start != 0 {
+	if err == nil || rr.start != 0 && !rr.rest {
 		return false
 	}
 	if rr.end < 0 && errors.Is(err, io.EOF) {
 		return true
 	}
 	status, ok := objectStorageStatusCode(err)
-	return rr.firstPart && ok && status == http.StatusRequestedRangeNotSatisfiable
+	return (rr.firstPart || rr.rest) && ok && status == http.StatusRequestedRangeNotSatisfiable
 }
 
 func open(ctx context.Context, raw ObjectStorage, rr rangeRead) (io.ReadCloser, error) {

@@ -6584,7 +6584,7 @@ func TestWholeReadOfSmallObjects(t *testing.T) {
 	}
 	splitMin := toml.ByteSize(1 << 20)
 	for name, args := range backends {
-		for _, size := range []int{0, 1, 1 << 10, 3<<20 + 7} {
+		for _, size := range []int{0, 1, 1 << 10, 1 << 20, 2 << 20, 3<<20 + 7} {
 			for _, how := range []string{"read", "prefetch_file"} {
 				t.Run(fmt.Sprintf("%s/%d/%s", name, size, how), func(t *testing.T) {
 					ctx := context.Background()

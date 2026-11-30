@@ -78,7 +78,9 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
   others are read from object storage. It waits on no other fill to end; a fill it takes
   bytes from is promoted with it. The first part of a whole object of unknown size may
   read bytes another fill holds; the rest starts once that part's response tells the size,
-  while its bytes still arrive. A first part answered as of an object with no bytes reads
+  while its bytes still arrive. When the response tells no size, the rest is read to the
+  object's end after the first part, and an object that ends where the first part ends
+  gives the rest no bytes. A first part answered as of an object with no bytes reads
   none, so a whole read of an empty object fails as on the disk backend.
 - A fill is waiting, running or ended. All fills, in every state, are in one registry. There
   is no separate prefetch queue, live queue or worker pool; a waiting fill holds no
