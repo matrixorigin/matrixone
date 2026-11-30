@@ -1,4 +1,4 @@
-//go:build amd64 && go1.26 && goexperiment.simd
+//go:build amd64 && go1.27 && goexperiment.simd
 
 // Copyright 2026 Matrix Origin
 //
@@ -21,7 +21,7 @@
 // per lane) and split the four byte lanes. The ONLY difference from int8 is the
 // unpack: uint8 is ZERO-extended (mask each byte with 0xFF / logical shift),
 // whereas int8 sign-extends with arithmetic shifts. The values land in [0,255]
-// so reinterpreting the masked Uint32 lanes as Int32 (AsInt32x16) is exact, and
+// so reinterpreting the masked Uint32 lanes as Int32 is exact, and
 // all subsequent arithmetic (Sub/Mul/Add/Max) stays in signed int32 lanes —
 // d=a-b is in [-255,255], d*d <= 65025, a*b in [0,65025]. For the max dimension
 // (65535) a lane accumulates < 1100 terms each <= 65025, i.e. < 2^28, far under
@@ -74,10 +74,10 @@ func uint8AsU32(s []uint8) []uint32 {
 // into four Int32x16 vectors. Lane k of vJ holds uint8[4k+J] as a value in
 // [0,255]. mask is BroadcastUint32x16(0xFF); the top byte (>>24) needs no mask.
 func unpackU8(u, mask archsimd.Uint32x16) (v0, v1, v2, v3 archsimd.Int32x16) {
-	v0 = u.And(mask).AsInt32x16()
-	v1 = u.ShiftAllRight(8).And(mask).AsInt32x16()
-	v2 = u.ShiftAllRight(16).And(mask).AsInt32x16()
-	v3 = u.ShiftAllRight(24).AsInt32x16()
+	v0 = u.And(mask).BitsToInt32()
+	v1 = u.ShiftAllRight(8).And(mask).BitsToInt32()
+	v2 = u.ShiftAllRight(16).And(mask).BitsToInt32()
+	v3 = u.ShiftAllRight(24).BitsToInt32()
 	return
 }
 
@@ -91,8 +91,8 @@ func l2sqUint8SIMD(a, b []uint8) (float64, error) {
 	acc := archsimd.Int32x16{}
 	nq, j := len(au), 0
 	for ; j <= nq-16; j += 16 {
-		a0, a1, a2, a3 := unpackU8(archsimd.LoadUint32x16Slice(au[j:j+16]), mask)
-		b0, b1, b2, b3 := unpackU8(archsimd.LoadUint32x16Slice(bu[j:j+16]), mask)
+		a0, a1, a2, a3 := unpackU8(archsimd.LoadUint32x16(au[j:j+16]), mask)
+		b0, b1, b2, b3 := unpackU8(archsimd.LoadUint32x16(bu[j:j+16]), mask)
 		d0, d1, d2, d3 := a0.Sub(b0), a1.Sub(b1), a2.Sub(b2), a3.Sub(b3)
 		acc = acc.Add(d0.Mul(d0).Add(d1.Mul(d1)).Add(d2.Mul(d2).Add(d3.Mul(d3))))
 	}
@@ -114,8 +114,8 @@ func innerProductUint8SIMD(a, b []uint8) (float64, error) {
 	acc := archsimd.Int32x16{}
 	nq, j := len(au), 0
 	for ; j <= nq-16; j += 16 {
-		a0, a1, a2, a3 := unpackU8(archsimd.LoadUint32x16Slice(au[j:j+16]), mask)
-		b0, b1, b2, b3 := unpackU8(archsimd.LoadUint32x16Slice(bu[j:j+16]), mask)
+		a0, a1, a2, a3 := unpackU8(archsimd.LoadUint32x16(au[j:j+16]), mask)
+		b0, b1, b2, b3 := unpackU8(archsimd.LoadUint32x16(bu[j:j+16]), mask)
 		acc = acc.Add(a0.Mul(b0).Add(a1.Mul(b1)).Add(a2.Mul(b2).Add(a3.Mul(b3))))
 	}
 	sum := sumI32x16(acc)
@@ -137,8 +137,8 @@ func l1DistanceUint8SIMD(a, b []uint8) (float64, error) {
 	abs := func(d archsimd.Int32x16) archsimd.Int32x16 { return d.Max(zero.Sub(d)) }
 	nq, j := len(au), 0
 	for ; j <= nq-16; j += 16 {
-		a0, a1, a2, a3 := unpackU8(archsimd.LoadUint32x16Slice(au[j:j+16]), mask)
-		b0, b1, b2, b3 := unpackU8(archsimd.LoadUint32x16Slice(bu[j:j+16]), mask)
+		a0, a1, a2, a3 := unpackU8(archsimd.LoadUint32x16(au[j:j+16]), mask)
+		b0, b1, b2, b3 := unpackU8(archsimd.LoadUint32x16(bu[j:j+16]), mask)
 		acc = acc.Add(abs(a0.Sub(b0)).Add(abs(a1.Sub(b1))).Add(abs(a2.Sub(b2)).Add(abs(a3.Sub(b3)))))
 	}
 	sum := sumI32x16(acc)
@@ -165,8 +165,8 @@ func cosineDistanceUint8SIMD(a, b []uint8) (float64, error) {
 	dotA, naA, nbA := archsimd.Int32x16{}, archsimd.Int32x16{}, archsimd.Int32x16{}
 	nq, j := len(au), 0
 	for ; j <= nq-16; j += 16 {
-		a0, a1, a2, a3 := unpackU8(archsimd.LoadUint32x16Slice(au[j:j+16]), mask)
-		b0, b1, b2, b3 := unpackU8(archsimd.LoadUint32x16Slice(bu[j:j+16]), mask)
+		a0, a1, a2, a3 := unpackU8(archsimd.LoadUint32x16(au[j:j+16]), mask)
+		b0, b1, b2, b3 := unpackU8(archsimd.LoadUint32x16(bu[j:j+16]), mask)
 		dotA = dotA.Add(a0.Mul(b0).Add(a1.Mul(b1)).Add(a2.Mul(b2).Add(a3.Mul(b3))))
 		naA = naA.Add(a0.Mul(a0).Add(a1.Mul(a1)).Add(a2.Mul(a2).Add(a3.Mul(a3))))
 		nbA = nbA.Add(b0.Mul(b0).Add(b1.Mul(b1)).Add(b2.Mul(b2).Add(b3.Mul(b3))))
@@ -189,10 +189,10 @@ func cosineDistanceUint8SIMD(a, b []uint8) (float64, error) {
 
 // unpackU8x8 is the 256-bit (8-lane) twin of unpackU8.
 func unpackU8x8(u, mask archsimd.Uint32x8) (v0, v1, v2, v3 archsimd.Int32x8) {
-	v0 = u.And(mask).AsInt32x8()
-	v1 = u.ShiftAllRight(8).And(mask).AsInt32x8()
-	v2 = u.ShiftAllRight(16).And(mask).AsInt32x8()
-	v3 = u.ShiftAllRight(24).AsInt32x8()
+	v0 = u.And(mask).BitsToInt32()
+	v1 = u.ShiftAllRight(8).And(mask).BitsToInt32()
+	v2 = u.ShiftAllRight(16).And(mask).BitsToInt32()
+	v3 = u.ShiftAllRight(24).BitsToInt32()
 	return
 }
 
@@ -206,8 +206,8 @@ func l2sqUint8AVX2(a, b []uint8) (float64, error) {
 	acc := archsimd.Int32x8{}
 	nq, j := len(au), 0
 	for ; j <= nq-8; j += 8 {
-		a0, a1, a2, a3 := unpackU8x8(archsimd.LoadUint32x8Slice(au[j:j+8]), mask)
-		b0, b1, b2, b3 := unpackU8x8(archsimd.LoadUint32x8Slice(bu[j:j+8]), mask)
+		a0, a1, a2, a3 := unpackU8x8(archsimd.LoadUint32x8(au[j:j+8]), mask)
+		b0, b1, b2, b3 := unpackU8x8(archsimd.LoadUint32x8(bu[j:j+8]), mask)
 		d0, d1, d2, d3 := a0.Sub(b0), a1.Sub(b1), a2.Sub(b2), a3.Sub(b3)
 		acc = acc.Add(d0.Mul(d0).Add(d1.Mul(d1)).Add(d2.Mul(d2).Add(d3.Mul(d3))))
 	}
@@ -229,8 +229,8 @@ func innerProductUint8AVX2(a, b []uint8) (float64, error) {
 	acc := archsimd.Int32x8{}
 	nq, j := len(au), 0
 	for ; j <= nq-8; j += 8 {
-		a0, a1, a2, a3 := unpackU8x8(archsimd.LoadUint32x8Slice(au[j:j+8]), mask)
-		b0, b1, b2, b3 := unpackU8x8(archsimd.LoadUint32x8Slice(bu[j:j+8]), mask)
+		a0, a1, a2, a3 := unpackU8x8(archsimd.LoadUint32x8(au[j:j+8]), mask)
+		b0, b1, b2, b3 := unpackU8x8(archsimd.LoadUint32x8(bu[j:j+8]), mask)
 		acc = acc.Add(a0.Mul(b0).Add(a1.Mul(b1)).Add(a2.Mul(b2).Add(a3.Mul(b3))))
 	}
 	sum := sumI32x8(acc)
@@ -252,8 +252,8 @@ func l1DistanceUint8AVX2(a, b []uint8) (float64, error) {
 	abs := func(d archsimd.Int32x8) archsimd.Int32x8 { return d.Max(zero.Sub(d)) }
 	nq, j := len(au), 0
 	for ; j <= nq-8; j += 8 {
-		a0, a1, a2, a3 := unpackU8x8(archsimd.LoadUint32x8Slice(au[j:j+8]), mask)
-		b0, b1, b2, b3 := unpackU8x8(archsimd.LoadUint32x8Slice(bu[j:j+8]), mask)
+		a0, a1, a2, a3 := unpackU8x8(archsimd.LoadUint32x8(au[j:j+8]), mask)
+		b0, b1, b2, b3 := unpackU8x8(archsimd.LoadUint32x8(bu[j:j+8]), mask)
 		acc = acc.Add(abs(a0.Sub(b0)).Add(abs(a1.Sub(b1))).Add(abs(a2.Sub(b2)).Add(abs(a3.Sub(b3)))))
 	}
 	sum := sumI32x8(acc)
@@ -280,8 +280,8 @@ func cosineDistanceUint8AVX2(a, b []uint8) (float64, error) {
 	dotA, naA, nbA := archsimd.Int32x8{}, archsimd.Int32x8{}, archsimd.Int32x8{}
 	nq, j := len(au), 0
 	for ; j <= nq-8; j += 8 {
-		a0, a1, a2, a3 := unpackU8x8(archsimd.LoadUint32x8Slice(au[j:j+8]), mask)
-		b0, b1, b2, b3 := unpackU8x8(archsimd.LoadUint32x8Slice(bu[j:j+8]), mask)
+		a0, a1, a2, a3 := unpackU8x8(archsimd.LoadUint32x8(au[j:j+8]), mask)
+		b0, b1, b2, b3 := unpackU8x8(archsimd.LoadUint32x8(bu[j:j+8]), mask)
 		dotA = dotA.Add(a0.Mul(b0).Add(a1.Mul(b1)).Add(a2.Mul(b2).Add(a3.Mul(b3))))
 		naA = naA.Add(a0.Mul(a0).Add(a1.Mul(a1)).Add(a2.Mul(a2).Add(a3.Mul(a3))))
 		nbA = nbA.Add(b0.Mul(b0).Add(b1.Mul(b1)).Add(b2.Mul(b2).Add(b3.Mul(b3))))

@@ -50,7 +50,7 @@
 #  % MO_CL_CUDA=1 make
 
 # Go toolchain (override with `make GO=/path/to/go ...`); defaults to `go`.
-# Requires Go 1.26+ for the arch-specific SIMD kernels (built by default on x86_64).
+# Requires Go 1.27+ for the arch-specific SIMD kernels (built by default on x86_64).
 ifeq ($(GO),)
 	GO=go
 endif
@@ -236,7 +236,7 @@ TAGS :=
 # Env-var prefix for the build command. On x86_64 the arch-specific SIMD kernels in
 # pkg/vectorindex/metric are compiled by default (ARCHSIMD=1): GOAMD64 defaults to v3
 # (Haswell baseline -- AVX2/FMA/BMI, required by the Go simd experiment) and
-# GOEXPERIMENT defaults to simd (enables the goexperiment.simd build tag on Go 1.26+).
+# GOEXPERIMENT defaults to simd (enables the goexperiment.simd build tag on Go 1.27+).
 # Disable the SIMD kernels with:
 #   make ARCHSIMD=0 build                       # plain x86 build, no SIMD kernels
 # Either default can still be overridden individually, e.g. `make GOAMD64=v4 build`.
@@ -1297,7 +1297,7 @@ fmt:
 
 .PHONY: install-static-check-tools
 install-static-check-tools:
-	@GOBIN="$(GOPATH)/bin" go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.6.2
+	@GOBIN="$(GOPATH)/bin" go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.14.0
 	@go install github.com/matrixorigin/linter/cmd/molint@v0.0.0-20260602145143-222a0b8adf07
 	@go install github.com/apache/skywalking-eyes/cmd/license-eye@v0.4.0
 
