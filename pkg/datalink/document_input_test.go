@@ -63,15 +63,24 @@ func TestDocumentInputBudgetIsolatesSources(t *testing.T) {
 				}
 				verifyBlocked(fileservice.SQLReadBlocking, "hdfs-a")
 				defer admit(fileservice.SQLReadBlocking, "hdfs-b")()
-				defer admit(fileservice.SQLReadInline, "cloud-a")()
-				// A cached range from cloud-a uses the same reservation.
-				verifyBlocked(fileservice.SQLReadDiskCache, "cloud-a")
-				release := admit(fileservice.SQLReadDiskCache, "cloud-b")
+
+				awsProvider := func(region string) string {
+					mode, provider := fileservice.SQLReadModeForPath(nil, fileservice.Path{
+						Service: "s3-opts", ServiceArguments: []string{"endpoint=", "region=" + region, "bucket=docs"},
+					}, false, true)
+					require.Equal(t, fileservice.SQLReadInline, mode)
+					return provider
+				}
+				east, west, europe := awsProvider("us-east-1"), awsProvider("us-west-2"), awsProvider("eu-west-1")
+				defer admit(fileservice.SQLReadInline, east)()
+				// A cached range on the same provider uses the same reservation.
+				verifyBlocked(fileservice.SQLReadDiskCache, east)
+				release := admit(fileservice.SQLReadInline, west)
 				defer admit(fileservice.SQLReadLocal, "")()
-				verifyBlocked(fileservice.SQLReadInline, "cloud-c")
+				verifyBlocked(fileservice.SQLReadInline, europe)
 
 				release()
-				defer admit(fileservice.SQLReadInline, "cloud-c")()
+				defer admit(fileservice.SQLReadInline, europe)()
 			})
 		})
 	}

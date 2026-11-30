@@ -180,15 +180,24 @@ func objectStorageSQLReadSource(backend objectStorageBackend, args ObjectStorage
 	if mode == SQLReadLocal || mode != SQLReadBlocking && !identifyProvider {
 		return mode, ""
 	}
-	u, err := url.Parse(args.Endpoint)
+	if backend == objectStorageAWS && args.Endpoint == "" {
+		return mode, awsRegionalReadProvider(explicitAWSRegion(args.Region), false, false)
+	}
+	return mode, sqlReadEndpointProvider(args.Endpoint)
+}
+
+const sqlReadEndpointPrefix = "endpoint:"
+
+func sqlReadEndpointProvider(endpoint string) string {
+	u, err := url.Parse(endpoint)
 	if err != nil || u.Host == "" {
 		// A bare host:port parses as a scheme and opaque path.
-		u, err = url.Parse("//" + args.Endpoint)
+		u, err = url.Parse("//" + endpoint)
 	}
 	if err != nil {
-		return mode, "endpoint:"
+		return sqlReadEndpointPrefix
 	}
-	return mode, "endpoint:" + strings.ToLower(u.Host)
+	return sqlReadEndpointPrefix + strings.ToLower(u.Host)
 }
 
 // Some SDKs acquire credentials before executing the context-bound request.

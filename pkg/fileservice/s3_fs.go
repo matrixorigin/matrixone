@@ -117,7 +117,7 @@ func NewS3FS(
 		parallelMode:    args.ParallelMode,
 	}
 
-	fs.sqlReadMode, fs.sqlReadProvider = objectStorageSQLReadSource(backend, args, true)
+	fs.sqlReadMode, fs.sqlReadProvider = objectStorageSQLReadSource(backend, args, backend != objectStorageAWS)
 
 	var err error
 	switch backend {
@@ -158,10 +158,14 @@ func NewS3FS(
 		}
 
 	default:
-		// AWS SDK
-		fs.storage, err = NewAwsSDKv2(ctx, args, perfCounterSets)
+		storage, err := NewAwsSDKv2(ctx, args, perfCounterSets)
 		if err != nil {
 			return nil, err
+		}
+		fs.storage = storage
+		// Dynamic SQL services already resolved their provider at admission.
+		if !args.callerCredentialsOnly {
+			fs.sqlReadProvider = storage.sqlReadProvider()
 		}
 
 	}

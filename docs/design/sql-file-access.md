@@ -115,8 +115,10 @@ Document conversion and WASM compilation have their own worker capacity.
 Timed document reads reserve input capacity from fetch through conversion.
 For an initial GOMAXPROCS of P, there are P−1 shared input slots, one reserved
 for local reads and two each for blocking and cooperative remote reads.
-An endpoint can use one reservation in its class. After the read and close
-succeed, the request can take one of P converter slots. A canceled request
+An endpoint can use one reservation in its class. AWS reads use the SDK's S3
+service authority resolved from the endpoint or region without the bucket
+prefix. After the read and close succeed, the request can take one of P
+converter slots. A canceled request
 releases its input when the worker that still owns it finishes.
 WASM fetches an image before taking a compiler slot, so a stalled fetch
 cannot occupy compiler capacity.
