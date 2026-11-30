@@ -54,9 +54,15 @@ func TestBootstrapLeaderRetakeStartsNewTermBudget(t *testing.T) {
 		a := stores[first]
 		second := (first + 1) % len(stores)
 		b := stores[second]
-		state, err := a.getCheckerState()
-		require.NoError(t, err)
-		require.NoError(t, a.bootstrap(termA, state))
+		readState := func(s *store) *pb.CheckerState {
+			t.Helper()
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			state, err := s.getCheckerStateWithContext(ctx)
+			require.NoError(t, err)
+			return state
+		}
+		require.NoError(t, a.bootstrap(termA, readState(a)))
 		initialDeadline := a.bootstrapCheckDeadline
 		require.False(t, initialDeadline.IsZero())
 		checkTerm := func(term uint64) {
@@ -69,12 +75,9 @@ func TestBootstrapLeaderRetakeStartsNewTermBudget(t *testing.T) {
 		checkTerm(termA)
 		require.Equal(t, initialDeadline, a.bootstrapCheckDeadline)
 
-		const readTimeout = 10 * time.Second
-		transfer := func(from *store, target int, previousTerm uint64) (uint64, *pb.CheckerState) {
+		transfer := func(from *store, target int, previousTerm uint64) uint64 {
 			t.Helper()
 			require.NoError(t, from.requestLeaderTransfer(hakeeper.DefaultHAKeeperShardID, uint64(target+1)))
-			ctx, cancel := context.WithTimeout(t.Context(), readTimeout)
-			defer cancel()
 			var term uint64
 			require.Eventually(t, func() bool {
 				leader, currentTerm, err := stores[target].isLeaderHAKeeper()
@@ -83,15 +86,14 @@ func TestBootstrapLeaderRetakeStartsNewTermBudget(t *testing.T) {
 				}
 				term = currentTerm
 				return true
-			}, readTimeout, 20*time.Millisecond, "replica %d did not become leader", target+1)
+			}, 10*time.Second, 20*time.Millisecond, "replica %d did not become leader", target+1)
 			require.Greater(t, term, previousTerm)
-			state, err := stores[target].getCheckerStateWithContext(ctx)
-			require.NoError(t, err, "reading state after transfer to replica %d", target+1)
-			require.Equal(t, pb.HAKeeperBootstrapCommandsReceived, state.State)
-			return term, state
+			return term
 		}
 
-		termB, stateB := transfer(a, second, termA)
+		termB := transfer(a, second, termA)
+		stateB := readState(b)
+		require.Equal(t, pb.HAKeeperBootstrapCommandsReceived, stateB.State)
 		require.NoError(t, b.checkBootstrap(stateB))
 		bDeadline := b.bootstrapCheckDeadline
 		require.True(t, bDeadline.After(initialDeadline))
@@ -100,15 +102,11 @@ func TestBootstrapLeaderRetakeStartsNewTermBudget(t *testing.T) {
 		// budget while it is a follower, without waiting on the wall clock.
 		a.bootstrapCheckDeadline = time.Now().Add(-time.Second)
 		require.True(t, time.Now().Before(bDeadline))
-		newTermA, _ := transfer(b, first, termB)
+		newTermA := transfer(b, first, termB)
 		checkTerm(newTermA)
 		require.True(t, a.bootstrapCheckDeadline.After(initialDeadline))
 		require.True(t, time.Now().Before(a.bootstrapCheckDeadline))
 
-		finalCtx, stop := context.WithTimeout(t.Context(), readTimeout)
-		defer stop()
-		state, err = a.getCheckerStateWithContext(finalCtx)
-		require.NoError(t, err)
-		require.Equal(t, pb.HAKeeperBootstrapCommandsReceived, state.State)
+		require.Equal(t, pb.HAKeeperBootstrapCommandsReceived, readState(a).State)
 	})
 }

@@ -5251,6 +5251,9 @@ func TestIssue25590CloseWaitsForParkedGCProducer(t *testing.T) {
 
 		closeReturned := make(chan error, 1)
 		go func() { closeReturned <- e.Close() }()
+		// Let the drain poll the empty queue while the admitted producer is
+		// still parked. Inside synctest this advances only the virtual clock.
+		time.Sleep(100 * time.Millisecond)
 		synctest.Wait()
 		require.True(t, pool.IsClosed())
 		select {

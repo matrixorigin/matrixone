@@ -41,7 +41,6 @@ func TestMain(m *testing.M) {
 
 func runPartitionTableCreateAndDeleteTestsWithAware(
 	t *testing.T,
-	prepare func(c embed.Cluster) int32,
 	sql string,
 	method partition.PartitionMethod,
 	validPartition func(idx int, p partition.Partition),
@@ -51,15 +50,13 @@ func runPartitionTableCreateAndDeleteTestsWithAware(
 	runPartitionClusterTest(
 		t,
 		func(c embed.Cluster) {
-			account := prepare(c)
-
 			cn, err := c.GetCNService(0)
 			require.NoError(t, err)
 
 			db := testutils.GetDatabaseName(t)
-			testutils.CreateTestDatabaseWithAccount(t, account, db, cn)
+			testutils.CreateTestDatabase(t, db, cn)
 
-			checkPartitionTableCreateAndDelete(t, cn, account, db, t.Name(), sql, method, validPartition, beforeDrop, afterDrop)
+			checkPartitionTableCreateAndDelete(t, cn, 0, db, t.Name(), sql, method, validPartition, beforeDrop, afterDrop)
 		},
 	)
 }
@@ -137,7 +134,6 @@ func runPartitionTableCreateAndDeleteTests(
 ) {
 	runPartitionTableCreateAndDeleteTestsWithAware(
 		t,
-		func(c embed.Cluster) int32 { return 0 },
 		sql,
 		method,
 		validPartition,
@@ -146,41 +142,14 @@ func runPartitionTableCreateAndDeleteTests(
 	)
 }
 
-func runPartitionClusterTest(
-	t *testing.T,
-	fn func(embed.Cluster),
-	options ...embed.Option,
-) error {
-	return runPartitionClusterTestWithReuse(
-		t,
-		fn,
-		true,
-		options...,
-	)
-}
-
-func runPartitionClusterTestWithReuse(
-	t *testing.T,
-	fn func(embed.Cluster),
-	reuse bool,
-	options ...embed.Option,
-) error {
-	createFunc := func() (embed.Cluster, error) {
-		options = append(
-			[]embed.Option{
-				// These SQL and metadata contracts only use CN0. Distributed
-				// shard contracts belong to the shard test package.
-				embed.WithCNCount(1),
-				// Keep the test-only RPC deadline above transient
-				// scheduling stalls without changing production defaults.
-				embed.WithHAKeeperHeartbeatTimeout(15 * time.Second),
-			},
-			options...,
+func runPartitionClusterTest(t *testing.T, fn func(embed.Cluster)) {
+	t.Helper()
+	sharedCluster.Run(t, func() (embed.Cluster, error) {
+		return embed.StartTestCluster(
+			embed.WithCNCount(1),
+			embed.WithHAKeeperHeartbeatTimeout(15*time.Second),
 		)
-		return embed.StartTestCluster(options...)
-	}
-
-	run := func(c embed.Cluster) {
+	}, func(c embed.Cluster) {
 		cn, err := c.GetCNService(0)
 		require.NoError(t, err)
 		if !testutils.TableExists(t, catalog.MO_CATALOG, catalog.MOPartitionMetadata, cn) {
@@ -192,17 +161,5 @@ func runPartitionClusterTestWithReuse(
 			)
 		}
 		fn(c)
-	}
-
-	if reuse {
-		sharedCluster.Run(t, createFunc, run)
-		return nil
-	}
-	c, err := createFunc()
-	if c != nil {
-		t.Cleanup(func() { require.NoError(t, c.Close()) })
-	}
-	require.NoError(t, err)
-	run(c)
-	return nil
+	})
 }

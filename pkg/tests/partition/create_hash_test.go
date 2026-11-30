@@ -16,11 +16,11 @@ package partition
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"testing"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -45,11 +45,21 @@ func TestPartitionWithAccount(t *testing.T) {
 	runPartitionClusterTest(t, func(c embed.Cluster) {
 		cn, err := c.GetCNService(0)
 		require.NoError(t, err)
-		// The package owns the shared cluster. Use a private tenant so
-		// repeated execution can reuse the cluster and close it once.
-		id := uuid.New()
-		account := testutils.CreateAccount(t, c, fmt.Sprintf("partition_%x", id[:]), "123")
-		db := testutils.GetDatabaseName(t)
+		const accountName = "partition_hash_test"
+		// Hold the fixture through DROP, including when account creation
+		// commits and a later setup assertion fails.
+		defer func() {
+			sys, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+			require.NoError(t, err)
+			defer sys.Close()
+			const drop = "drop account if exists " + accountName
+			ctx, cancel := context.WithTimeout(context.Background(), testutils.SQLCleanupTimeout(drop))
+			defer cancel()
+			_, err = sys.ExecContext(ctx, drop)
+			require.NoError(t, err)
+		}()
+		account := testutils.CreateAccount(t, c, accountName, "123")
+		const db = "hash_partitions"
 		testutils.ExecSQLWithAccount(t, account, "", cn, "create database "+db)
 		testutils.WaitDatabaseCreatedWithAccount(t, account, db, cn)
 
@@ -61,7 +71,7 @@ func TestPartitionWithAccount(t *testing.T) {
 			)
 		})
 		t.Run("insert_and_delete", func(t *testing.T) {
-			checkPartitionInsertAndDeleteWithAccount(t, cn, account, db)
+			checkPartitionInsertAndDelete(t, cn, account, db)
 		})
 	})
 }
@@ -76,254 +86,102 @@ func TestCreateAndDeleteLinearHashBased(t *testing.T) {
 }
 
 func TestInsertAndDeleteHashBased(t *testing.T) {
-	creates := []string{
-		"create table %s (c int) partition by hash(c) partitions 2",
-		"create table %s (c int, b vecf32(2)) partition by hash(c) partitions 2",
-		"create table %s (c int, b vecf32(2)) partition by hash(c) partitions 3",
-		"create table %s (c int primary key) partition by range columns(c) (partition p0 values less than (1), partition p1 values less than (5))",
-		"create table %s (c int primary key) partition by list (c) (partition p0 values in (1, 2), partition p1 values in (3, 4))",
-		"create table %s (a int unsigned, c int) partition by range columns(c) (partition p0 values less than (1), partition p1 values less than (5))",
-		"create table %s (b vecf32(2), c int) partition by hash(c) partitions 2",
-		"create table %s (c datetime) partition by hash(year(c)) partitions 2",
-		"create table %s(col1 int,col2 varchar(25),col3 decimal(6,2))partition by key(col2)partitions 4",
-	}
-	inserts := []string{
-		"insert into %s values(1)",
-		"insert into %s values(1, '[1.1, 2.2]')",
-		"insert into %s values(1, '[1.1, 2.2]'), (2, '[1.1, 2.2]'), (3, '[1.1, 2.2]')",
-		"insert into %s values(1), (2), (3), (4)",
-		"insert into %s values(1), (2), (3), (4)",
-		"insert into %s values(1, 1), (2,2), (3,3), (6,4)",
-		"insert into %s values('[1.1, 2.2]', 1), ('[1.1, 2.2]', 2), ('[1.1, 2.2]', 3)",
-		"insert into %s values('1996-01-01'), ('1997-01-01'), ('1998-01-01'), ('1999-01-01')",
-		"insert into %s values (1,'mod',78.9),(2,'proto',0.34),(3,'mod',6.5),(4,'mode',9.0),(5,'make',662.9),(6,'io',88.92)",
-	}
-	deletes := []string{
-		"delete from %s where c = 1",
-		"delete from %s where c = 1",
-		"delete from %s where c > 0",
-		"delete from %s where c > 0",
-		"delete from %s where c > 0",
-		"delete from %s where c > 0",
-		"delete from %s where c > 0",
-		"delete from %s where c > '1995-01-01'",
-		"delete from %s where col1 > 3",
-	}
+	runPartitionClusterTest(t, func(c embed.Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db := testutils.GetDatabaseName(t)
+		testutils.CreateTestDatabase(t, db, cn)
 
-	partitionCount := []int{
-		2,
-		2,
-		3,
-		2,
-		2,
-		2,
-		2,
-		2,
-		4,
-	}
-
-	results := [][]int{
-		{1, 0},
-		{1, 0},
-		{3, 0},
-		{4, 0},
-		{4, 0},
-		{4, 0},
-		{3, 0},
-		{4, 0},
-		{6, 3},
-	}
-
-	runPartitionClusterTest(
-		t,
-		func(c embed.Cluster) {
-			cn, err := c.GetCNService(0)
-			require.NoError(t, err)
-
-			db := testutils.GetDatabaseName(t)
-			testutils.CreateTestDatabase(t, db, cn)
-
-			for idx := range creates {
-				table := fmt.Sprintf("%s_%d", t.Name(), idx)
-				create := fmt.Sprintf(creates[idx], table)
-				insert := fmt.Sprintf(inserts[idx], table)
-				delete := fmt.Sprintf(deletes[idx], table)
-
-				testutils.ExecSQL(
-					t,
-					db,
-					cn,
-					create,
-				)
-
-				fn := func() int64 {
-					n := int64(0)
-					for i := 0; i < partitionCount[idx]; i++ {
-						testutils.ExecSQLWithReadResult(
-							t,
-							db,
-							cn,
-							func(i int, s string, r executor.Result) {
-								r.ReadRows(
-									func(rows int, cols []*vector.Vector) bool {
-										n += executor.GetFixedRows[int64](cols[0])[0]
-										return true
-									},
-								)
-							},
-							fmt.Sprintf(
-								"select count(1) from `%s`",
-								partitionservice.GetPartitionTableName(
-									table,
-									fmt.Sprintf("p%d", i),
-								),
-							),
-						)
-					}
-					return n
-				}
-
-				testutils.ExecSQL(
-					t,
-					db,
-					cn,
-					insert,
-				)
-				require.Equal(t, int64(results[idx][0]), fn())
-
-				testutils.ExecSQLWithReadResult(
-					t,
-					db,
-					cn,
-					func(i int, s string, r executor.Result) {
-						r.ReadRows(
-							func(rows int, cols []*vector.Vector) bool {
-								require.Equal(t, int64(results[idx][0]), executor.GetFixedRows[int64](cols[0])[0])
-								return true
-							},
-						)
-					},
-					fmt.Sprintf("select count(1) from %s", table),
-				)
-
-				testutils.ExecSQL(
-					t,
-					db,
-					cn,
-					delete,
-				)
-				require.Equal(t, int64(results[idx][1]), fn())
-
-				testutils.ExecSQLWithReadResult(
-					t,
-					db,
-					cn,
-					func(i int, s string, r executor.Result) {
-						r.ReadRows(
-							func(rows int, cols []*vector.Vector) bool {
-								require.Equal(t, int64(results[idx][1]), executor.GetFixedRows[int64](cols[0])[0])
-								return true
-							},
-						)
-					},
-					fmt.Sprintf("select count(1) from %s", table),
-				)
-			}
-		},
-	)
+		checkPartitionInsertAndDelete(t, cn, 0, db)
+		key := partitionDMLCase{
+			table: "varchar_key", definition: "(col1 int, col2 varchar(25), col3 decimal(6,2)) partition by key(col2) partitions 4",
+			values:    "(1,'mod',78.9),(2,'proto',0.34),(3,'mod',6.5),(4,'mode',9.0),(5,'make',662.9),(6,'io',88.92)",
+			predicate: "col1 > 3", partitions: 4, inserted: 6, remaining: 3,
+		}
+		key.check(t, cn, 0, db)
+	})
 }
 
-func checkPartitionInsertAndDeleteWithAccount(t *testing.T, cn embed.ServiceOperator, account int32, db string) {
+type partitionDMLCase struct {
+	table, definition, values, predicate string
+	partitions                           int
+	inserted, remaining                  int64
+}
+
+func checkPartitionInsertAndDelete(t *testing.T, cn embed.ServiceOperator, account int32, db string) {
 	t.Helper()
-	creates := []string{
-		"create table %s (c int) partition by hash(c) partitions 2",
-		"create table %s (c int, b vecf32(2)) partition by hash(c) partitions 2",
-		"create table %s (c int, b vecf32(2)) partition by hash(c) partitions 3",
-		"create table %s (c int primary key) partition by range columns(c) (partition p0 values less than (1), partition p1 values less than (5))",
-		"create table %s (c int primary key) partition by list (c) (partition p0 values in (1, 2), partition p1 values in (3, 4))",
-		"create table %s (a int unsigned, c int) partition by range columns(c) (partition p0 values less than (1), partition p1 values less than (5))",
-		"create table %s (b vecf32(2), c int) partition by hash(c) partitions 2",
-		"create table %s (c datetime) partition by hash(year(c)) partitions 2",
+	for _, tc := range []partitionDMLCase{
+		{
+			table: "int_hash", definition: "(c int) partition by hash(c) partitions 2",
+			values: "(1)", predicate: "c = 1", partitions: 2, inserted: 1,
+		},
+		{
+			table: "vector_hash", definition: "(c int, b vecf32(2)) partition by hash(c) partitions 2",
+			values: "(1, '[1.1, 2.2]')", predicate: "c = 1", partitions: 2, inserted: 1,
+		},
+		{
+			table: "vector_hash_three", definition: "(c int, b vecf32(2)) partition by hash(c) partitions 3",
+			values: "(1, '[1.1, 2.2]'), (2, '[1.1, 2.2]'), (3, '[1.1, 2.2]')", predicate: "c > 0", partitions: 3, inserted: 3,
+		},
+		{
+			table: "int_range", definition: "(c int primary key) partition by range columns(c) (partition p0 values less than (1), partition p1 values less than (5))",
+			values: "(1), (2), (3), (4)", predicate: "c > 0", partitions: 2, inserted: 4,
+		},
+		{
+			table: "int_list", definition: "(c int primary key) partition by list (c) (partition p0 values in (1, 2), partition p1 values in (3, 4))",
+			values: "(1), (2), (3), (4)", predicate: "c > 0", partitions: 2, inserted: 4,
+		},
+		{
+			table: "unsigned_range", definition: "(a int unsigned, c int) partition by range columns(c) (partition p0 values less than (1), partition p1 values less than (5))",
+			values: "(1, 1), (2,2), (3,3), (6,4)", predicate: "c > 0", partitions: 2, inserted: 4,
+		},
+		{
+			table: "vector_first_hash", definition: "(b vecf32(2), c int) partition by hash(c) partitions 2",
+			values: "('[1.1, 2.2]', 1), ('[1.1, 2.2]', 2), ('[1.1, 2.2]', 3)", predicate: "c > 0", partitions: 2, inserted: 3,
+		},
+		{
+			table: "datetime_hash", definition: "(c datetime) partition by hash(year(c)) partitions 2",
+			values: "('1996-01-01'), ('1997-01-01'), ('1998-01-01'), ('1999-01-01')", predicate: "c > '1995-01-01'", partitions: 2, inserted: 4,
+		},
+	} {
+		tc.check(t, cn, account, db)
 	}
-	inserts := []string{
-		"insert into %s values(1)",
-		"insert into %s values(1, '[1.1, 2.2]')",
-		"insert into %s values(1, '[1.1, 2.2]'), (2, '[1.1, 2.2]'), (3, '[1.1, 2.2]')",
-		"insert into %s values(1), (2), (3), (4)",
-		"insert into %s values(1), (2), (3), (4)",
-		"insert into %s values(1, 1), (2,2), (3,3), (6,4)",
-		"insert into %s values('[1.1, 2.2]', 1), ('[1.1, 2.2]', 2), ('[1.1, 2.2]', 3)",
-		"insert into %s values('1996-01-01'), ('1997-01-01'), ('1998-01-01'), ('1999-01-01')",
+}
+
+func (tc partitionDMLCase) check(t *testing.T, cn embed.ServiceOperator, account int32, db string) {
+	t.Helper()
+	testutils.ExecSQLWithAccount(t, account, db, cn, "create table "+tc.table+" "+tc.definition)
+
+	queries := make([]string, 0, tc.partitions+1)
+	for i := range tc.partitions {
+		physical := partitionservice.GetPartitionTableName(tc.table, fmt.Sprintf("p%d", i))
+		queries = append(queries, fmt.Sprintf("select count(1) from `%s`", physical))
 	}
-	deletes := []string{
-		"delete from %s where c = 1",
-		"delete from %s where c = 1",
-		"delete from %s where c > 0",
-		"delete from %s where c > 0",
-		"delete from %s where c > 0",
-		"delete from %s where c > 0",
-		"delete from %s where c > 0",
-		"delete from %s where c > '1995-01-01'",
+	queries = append(queries, "select count(1) from "+tc.table)
+	checkCounts := func(want int64) {
+		t.Helper()
+		var physicalTotal int64
+		testutils.ExecSQLWithReadResultAndAccount(t, account, db, cn,
+			func(i int, _ string, result executor.Result) {
+				result.ReadRows(func(rows int, cols []*vector.Vector) bool {
+					require.Equal(t, 1, rows)
+					count := executor.GetFixedRows[int64](cols[0])[0]
+					if i == tc.partitions {
+						require.Equal(t, want, count, tc.table)
+					} else {
+						physicalTotal += count
+					}
+					return true
+				})
+			}, queries...,
+		)
+		require.Equal(t, want, physicalTotal, tc.table)
 	}
 
-	partitionCount := []int{
-		2,
-		2,
-		3,
-		2,
-		2,
-		2,
-		2,
-		2,
-	}
-
-	results := [][]int{
-		{1, 0},
-		{1, 0},
-		{3, 0},
-		{4, 0},
-		{4, 0},
-		{4, 0},
-		{3, 0},
-		{4, 0},
-	}
-
-	for idx := range creates {
-		table := fmt.Sprintf("partition_dml_%d", idx)
-		testutils.ExecSQLWithAccount(t, account, db, cn, fmt.Sprintf(creates[idx], table))
-
-		physicalCount := partitionCount[idx]
-		queries := make([]string, 0, physicalCount+1)
-		for i := range physicalCount {
-			physical := partitionservice.GetPartitionTableName(table, fmt.Sprintf("p%d", i))
-			queries = append(queries, fmt.Sprintf("select count(1) from `%s`", physical))
-		}
-		queries = append(queries, fmt.Sprintf("select count(1) from %s", table))
-		checkCounts := func(want int64) {
-			var physicalTotal int64
-			testutils.ExecSQLWithReadResultAndAccount(t, account, db, cn,
-				func(i int, _ string, result executor.Result) {
-					result.ReadRows(func(rows int, cols []*vector.Vector) bool {
-						require.Equal(t, 1, rows)
-						count := executor.GetFixedRows[int64](cols[0])[0]
-						if i == physicalCount {
-							require.Equal(t, want, count, table)
-						} else {
-							physicalTotal += count
-						}
-						return true
-					})
-				}, queries...,
-			)
-			require.Equal(t, want, physicalTotal, table)
-		}
-
-		testutils.ExecSQLWithAccount(t, account, db, cn, fmt.Sprintf(inserts[idx], table))
-		checkCounts(int64(results[idx][0]))
-
-		testutils.ExecSQLWithAccount(t, account, db, cn, fmt.Sprintf(deletes[idx], table))
-		checkCounts(int64(results[idx][1]))
-	}
+	testutils.ExecSQLWithAccount(t, account, db, cn, "insert into "+tc.table+" values "+tc.values)
+	checkCounts(tc.inserted)
+	testutils.ExecSQLWithAccount(t, account, db, cn, "delete from "+tc.table+" where "+tc.predicate)
+	checkCounts(tc.remaining)
 }
 
 func TestUpdateHashBased(t *testing.T) {

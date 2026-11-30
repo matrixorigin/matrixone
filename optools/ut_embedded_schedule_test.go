@@ -114,16 +114,7 @@ if [[ " $* " == *' -c '* ]]; then
   trap 'touch "$CASE_DIR/stopped-$leaf"; exit 143' TERM
   printf '%s\n' "$$" > "$CASE_DIR/pid-$leaf"
   printf 'ready\n' >&8
-  if [[ "$MODE" == build-cancel && -n "${RUNNER_PID:-}" ]]; then
-   while :; do
-    if [[ -e "$CASE_DIR/join-waiting" ]]; then
-     if mkdir "$CASE_DIR/term-sent" 2>/dev/null; then kill -TERM "$RUNNER_PID"; fi
-    fi
-    read -r -t 1 _ <&9 || true
-   done
-  else
-   read -r _ <&9
-  fi
+  read -r _ <&9
  fi
  if [[ "$MODE" == reclaim ]]; then
   if [[ "$leaf" == a ]]; then read -r _ <&7; fi
@@ -596,7 +587,6 @@ cleanup_check() {
  exit "$status"
 }
 trap cleanup_check EXIT
-export RUNNER_PID=$$
 start_embedded_prebuild "$scope" 2
 artifact_dir=$CLUSTER_PREBUILD_DIR
 [[ -n "$CLUSTER_PREBUILD_JOB_PID" && -d "$artifact_dir" ]] || exit 96
@@ -609,15 +599,16 @@ start_ut_command serial issues bash -c '
 '
 issues_pid=$CURRENT_UT_PID
 while [[ ! -e "$CASE_DIR/issues-active" ]]; do sleep 0.01; done
+# Signal the parent after join_ut_owner has installed its TERM trap.
+wait() {
+ if (( $# == 1 && UT_TERMINATING == 0 )) && [[ "$1" == "$CLUSTER_PREBUILD_JOB_PID" ]]; then
+  kill -TERM "$$"
+ fi
+ builtin wait "$@"
+}
 run_embedded_tests "$scope"
 `
 		joinCancelTransform := func(text string) string {
-			const anchor = `    join_ut_owner CLUSTER_PREBUILD_JOB_PID CLUSTER_PREBUILD_DRAIN_FAILED || prebuild_status=$?
-`
-			if strings.Count(text, anchor) != 1 {
-				t.Fatalf("missing unique embedded prebuild join wait")
-			}
-			text = strings.Replace(text, anchor, "    : > \"$CASE_DIR/join-waiting\"\n"+anchor, 1)
 			const completion = `        wait 2>/dev/null || true
         publish_ut_helper_completion 143 || exit 125
         exit 143

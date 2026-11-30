@@ -23,7 +23,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
-	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -160,12 +159,7 @@ func checkInitialPrivilegeCatalogs(t *testing.T, cluster embed.Cluster) {
 		delete(systemAdmin, name)
 	}
 	const account = "initial_privilege_catalog_check"
-	t.Cleanup(func() {
-		drop := "drop account if exists " + account
-		cleanup, stop := context.WithTimeout(context.Background(), testutils.SQLCleanupTimeout(drop))
-		defer stop()
-		execSQLRequire(t, cleanup, sys, drop)
-	})
+	t.Cleanup(func() { require.NoError(t, cleanupIssueAccounts(sys, account)) })
 	func() {
 		createCtx, stop := context.WithTimeout(t.Context(), phaseTimeout)
 		defer stop()
