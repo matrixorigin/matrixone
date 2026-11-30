@@ -54,6 +54,14 @@ var select64 = [4][2]uint64{
 	{1 << 6, 1 << 7},
 }
 
+// scalarBelow32 and scalarBelow64 are the percentages of valid rows below
+// which the scalar loop beats the float32 and float64 valid kernels; 0
+// never takes it.
+const (
+	scalarBelow32 = 0
+	scalarBelow64 = 0
+)
+
 func int8SIMD(col []int8) (_, _ int8, ok bool) {
 	if len(col) < 32 {
 		return
