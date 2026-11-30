@@ -359,9 +359,10 @@ type PrepareStmt struct {
 	rewritePolicyInvalidated atomic.Bool
 	// rewritePolicyGeneration identifies the session policy snapshot used to
 	// build this handle. It is checked while the handle is published.
-	rewritePolicyGeneration uint64
-	rewritePolicyCaptured   bool
-	rewritePolicyEnabled    bool
+	rewritePolicyGeneration   uint64
+	rewritePolicyCaptured     bool
+	rewritePolicyEnabled      bool
+	rewritePolicyHasRoleRules bool
 	// compileNeedsRebuild remembers that this statement had an eligible cached
 	// topology before it was invalidated, even after that topology is released.
 	compileNeedsRebuild bool
@@ -1271,6 +1272,9 @@ type ExecCtx struct {
 	returning         *returningState
 	selectInto        *selectIntoUserVariables
 	isIssue3482       bool
+
+	// Captured after the successful EXPLAIN execution and consumed by its response.
+	explainResultRowsLine string
 	// remapDb is the effective database remap (role/session/inline merged) for
 	// this statement. It is applied at the AST level to qualified references by
 	// applyRemapDb, and to the current database (for unqualified references) by
@@ -1286,6 +1290,7 @@ type ExecCtx struct {
 
 func (execCtx *ExecCtx) beginStatementGeneration(input *UserInput) {
 	execCtx.resultMetadata = nil
+	execCtx.explainResultRowsLine = ""
 	execCtx.effectiveTxnDefaultDatabase = ""
 	execCtx.effectiveTxnStatement = nil
 	execCtx.implicitCommitBefore = false
@@ -1374,6 +1379,7 @@ func (execCtx *ExecCtx) Close() {
 	execCtx.prepareColDef = nil
 	execCtx.resultMetadata = nil
 	execCtx.selectInto = nil
+	execCtx.explainResultRowsLine = ""
 	execCtx.rewriteEnabled = false
 }
 

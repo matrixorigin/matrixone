@@ -39,14 +39,12 @@ type typeOps struct {
 	// varlen reports that elements are Varlena descriptors.
 	varlen bool
 
-	getAny         func(v *Vector, i int, deepCopy bool) any
-	appendAny      func(v *Vector, val any, mp *mpool.MPool) error        // a non-null value
-	setAny         func(v *Vector, i int, val any, mp *mpool.MPool) error // a non-null value
-	appendRaw      func(v *Vector, raw []byte, isNull bool, mp *mpool.MPool) error
-	shrink         func(v *Vector, sels []int64)
-	shrinkByMask   func(v *Vector, sels *bitmap.Bitmap, negate bool, offset uint64)
-	shuffle        func(v *Vector, sels []int64, mp *mpool.MPool) error
-	shuffleWithBuf func(v *Vector, sels []int64, buf *[]byte) error
+	getAny       func(v *Vector, i int, deepCopy bool) any
+	appendAny    func(v *Vector, val any, mp *mpool.MPool) error        // a non-null value
+	setAny       func(v *Vector, i int, val any, mp *mpool.MPool) error // a non-null value
+	appendRaw    func(v *Vector, raw []byte, isNull bool, mp *mpool.MPool) error
+	shrink       func(v *Vector, sels []int64)
+	shrinkByMask func(v *Vector, sels *bitmap.Bitmap, negate bool, offset uint64)
 
 	// rowKey is row i as a comparable map key: equal keys mean equal
 	// values. A fixed-size value is itself, a varlena one a string, a copy
@@ -92,10 +90,8 @@ func fixedOps[T types.FixedSizeT]() typeOps {
 			}
 			return AppendFixed(v, val, isNull, mp)
 		},
-		shrink:         shrinkFixed[T],
-		shrinkByMask:   shrinkFixedByMask[T],
-		shuffle:        shuffleFixedNoTypeCheck[T],
-		shuffleWithBuf: shuffleFixedNoTypeCheckWithBuf[T],
+		shrink:       shrinkFixed[T],
+		shrinkByMask: shrinkFixedByMask[T],
 		rowKey: func(v *Vector, i int, _ bool) any {
 			return GetFixedAtNoTypeCheck[T](v, i)
 		},
