@@ -5004,10 +5004,23 @@ func appendCheckDef(
 
 	binder := NewGeneratedColBinder(ddlExpressionContext(ctx, ctx.GetContext()), colNames, colTypes)
 	binder.enableCanonicalNameConstValueCast()
-	binder.enableDisplayMySQLSpecialTypes()
+	if !tableDumpEnumSetOrdinalBinding(ctx.GetContext()) {
+		binder.enableDisplayMySQLSpecialTypes()
+	}
 	checkExpr, err := binder.bindPersistedExpr(canonicalClause.Exprs[0].Expr, 0, true)
 	if err != nil {
 		return err
+	}
+	// Explicit Boolean casts evaluate ENUM/SET storage truth in both session
+	// modes, never the displayed label text; only the opt-in path synthesizes
+	// the wrappers this recovery recognizes, so a raw-era table-dump binding and
+	// every no-opt-in binder pass through unchanged.
+	if binder.displayMySQLSpecialTypes {
+		var walkErr error
+		checkExpr, walkErr = restoreRawStorageUnderBooleanCast(ctx.GetContext(), checkExpr)
+		if walkErr != nil {
+			return walkErr
+		}
 	}
 	// A bare ENUM/SET column as the CHECK root keeps its raw storage reference:
 	// CHECK(e)/CHECK(s) evaluates the same MySQL numeric truth on the stored

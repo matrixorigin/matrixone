@@ -1513,10 +1513,23 @@ func buildGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ p
 	}
 
 	binder := NewGeneratedColBinder(bindCtx, colNames, colTypes)
-	binder.enableDisplayMySQLSpecialTypes()
+	if !tableDumpEnumSetOrdinalBinding(bindCtx) {
+		binder.enableDisplayMySQLSpecialTypes()
+	}
 	planExpr, err := binder.bindPersistedExpr(genAttr.Expr, 0, false)
 	if err != nil {
 		return nil, err
+	}
+	// Explicit Boolean casts evaluate ENUM/SET storage truth in both session
+	// modes, never the displayed label text; only the opt-in path synthesizes
+	// the wrappers this recovery recognizes, so a raw-era table-dump binding and
+	// every no-opt-in binder pass through unchanged.
+	if binder.displayMySQLSpecialTypes {
+		var walkErr error
+		planExpr, walkErr = restoreRawStorageUnderBooleanCast(bindCtx, planExpr)
+		if walkErr != nil {
+			return nil, walkErr
+		}
 	}
 	// A bare ENUM/SET reference feeding a storage-coercion target keeps the
 	// raw stored reference: INT/numeric targets consume the ordinal or

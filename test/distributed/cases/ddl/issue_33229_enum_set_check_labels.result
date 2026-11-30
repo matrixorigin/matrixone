@@ -1,0 +1,41 @@
+drop database if exists issue_33229;
+create database issue_33229;
+use issue_33229;
+create table es (
+id int primary key,
+e enum('a','b') default 'a',
+s set('a','b') default 'a',
+gs varchar(16) generated always as (concat(s,'!')) virtual,
+constraint ec check (e='b'),
+constraint sc check (s='a,b')
+);
+insert into es (id,e,s) values (1,'b','a,b');
+select id,e,s,gs from es order by id;
+id    e    s    gs
+1    b    a,b    a,b!
+insert into es (id,e,s) values (2,'x','a,b');
+Data truncated for ENUM value: 'x'
+insert into es (id,e,s) values (3,'b','x');
+Data truncated for SET value: 'x'
+insert into es (id,e,s) values (4,'a','a,b');
+constraint violation: Check constraint 'ec' is violated
+update es set e='a' where id=1;
+constraint violation: Check constraint 'ec' is violated
+update es set s='a' where id=1;
+constraint violation: Check constraint 'sc' is violated
+select id,e,s,gs from es order by id;
+id    e    s    gs
+1    b    a,b    a,b!
+update es set e='b', s='a,b' where id=1;
+select id,e,s,gs from es order by id;
+id    e    s    gs
+1    b    a,b    a,b!
+select id, e+0 as e_ord, s+0 as s_ord from es order by id;
+id    e_ord    s_ord
+1    2    3
+create table es2 (id int, e enum('b','a') default 'b');
+insert into es2 (id,e) values (1,'b');
+select e, e+0 as e_ord from es2 order by id;
+e    e_ord
+b    1
+drop database if exists issue_33229;

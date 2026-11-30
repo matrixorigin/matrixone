@@ -488,6 +488,68 @@ func (b *baseBinder) generatedColBinderDisplayOptIn() bool {
 	return ok && gc.displayMySQLSpecialTypes
 }
 
+// restoreRawStorageUnderBooleanCast rewalks a bound persisted expression and
+// restores the raw stored reference under explicitly authored Boolean casts:
+// CAST(ENUM/SET AS BOOL) evaluates storage truth in both session modes, never
+// the displayed label text. Recovery rebinds the cast over the raw reference
+// through the ordinary cast resolution, so the recovered tree is exactly the
+// binding the raw reference alone produces. Within the supported stored
+// ENUM/SET-to-BOOL contract the rebind cannot fail; a failure would mean an
+// unsupported combination, and it surfaces as a typed error instead of
+// persisting a mismatched cast identity. Only display wrappers binding itself
+// synthesizes are recognized, so authored conversions and every no-opt-in
+// binder are unaffected.
+func restoreRawStorageUnderBooleanCast(ctx context.Context, expr *plan.Expr) (*plan.Expr, error) {
+	if expr == nil {
+		return expr, nil
+	}
+	if fn := expr.GetF(); fn != nil && fn.Func != nil {
+		for i, arg := range fn.Args {
+			if arg == nil {
+				continue
+			}
+			recovered, err := restoreRawStorageUnderBooleanCast(ctx, arg)
+			if err != nil {
+				return nil, err
+			}
+			fn.Args[i] = recovered
+		}
+		if fn.GetSyntaxExplicitCast() && expr.Typ.Id == int32(types.T_bool) && len(fn.Args) > 0 && fn.Args[0] != nil {
+			if raw, injected := binderInjectedMySQLSpecialTypeDisplayRef(fn.Args[0]); injected {
+				rebound, err := makePlan2CastExpr(ctx, DeepCopyExpr(raw), expr.Typ)
+				if err != nil {
+					return nil, moerr.NewInvalidInputf(ctx,
+						"explicit boolean cast over stored ENUM/SET cannot rebind: %s", err.Error())
+				}
+				if rf := rebound.GetF(); rf != nil {
+					rf.SyntaxExplicitCast = true
+					if len(rf.Args) > 0 && rf.Args[0] != nil {
+						// Cast re-resolution can normalize the operand's
+						// declared type; restore the raw reference's
+						// complete stored declaration so the recovered
+						// tree keeps the legacy binding's shape.
+						rf.Args[0].Typ = raw.Typ
+					}
+				}
+				return rebound, nil
+			}
+		}
+	}
+	if list := expr.GetList(); list != nil {
+		for i, entry := range list.List {
+			if entry == nil {
+				continue
+			}
+			recovered, err := restoreRawStorageUnderBooleanCast(ctx, entry)
+			if err != nil {
+				return nil, err
+			}
+			list.List[i] = recovered
+		}
+	}
+	return expr, nil
+}
+
 // binderInjectedMySQLSpecialTypeDisplayRef reports whether expr is exactly the
 // display wrapper binding synthesizes around one raw stored ENUM/SET column
 // reference — cast_index_to_value / cast_index_to_set_value carrying that
