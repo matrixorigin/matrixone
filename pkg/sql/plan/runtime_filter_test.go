@@ -294,6 +294,85 @@ func TestRightSingleRuntimeFilterSemanticAndDeliveryContract(t *testing.T) {
 	})
 }
 
+func TestIrregularDeleteRuntimeFilterFinalizesAfterShufflePlacement(t *testing.T) {
+	t.Run("broadcast keeps producer and scan colocated", func(t *testing.T) {
+		builder := newRuntimeFilterSingleTestBuilder(t, false)
+		builder.qry.Steps = []int32{2}
+		join, scan := builder.qry.Nodes[2], builder.qry.Nodes[0]
+		join.JoinType = planpb.Node_INNER
+		join.RuntimeFilterBuildList = []*planpb.RuntimeFilterSpec{{Tag: 42, Expr: GetColExpr(scan.TableDef.Cols[0].Typ, 2, 0)}}
+		scan.RuntimeFilterProbeList = []*planpb.RuntimeFilterSpec{{Tag: 42, Expr: GetColExpr(scan.TableDef.Cols[0].Typ, 1, 0)}}
+		builder.irregularDeleteRuntimeFilters = []irregularDeleteRuntimeFilter{{scanID: 0, joinID: 2, tag: 42}}
+
+		builder.forceJoinOnOneCN(2, false)
+		builder.finalizeIrregularDeleteRuntimeFilters()
+
+		require.True(t, scan.Stats.ForceOneCN)
+		require.Len(t, scan.RuntimeFilterProbeList, 1)
+		require.Len(t, join.RuntimeFilterBuildList, 1)
+		require.NotEqual(t, ExecTypeAP_MULTICN, GetExecType(builder.qry, false, false))
+	})
+
+	t.Run("shuffle replaces scan filter with shuffle dependency", func(t *testing.T) {
+		builder := newRuntimeFilterSingleTestBuilder(t, false)
+		join, scan := builder.qry.Nodes[2], builder.qry.Nodes[0]
+		join.JoinType = planpb.Node_INNER
+		join.Stats.HashmapStats.Shuffle = true
+		join.RuntimeFilterBuildList = []*planpb.RuntimeFilterSpec{{Tag: 42}}
+		scan.RuntimeFilterProbeList = []*planpb.RuntimeFilterSpec{{Tag: 42}}
+		builder.irregularDeleteRuntimeFilters = []irregularDeleteRuntimeFilter{{scanID: 0, joinID: 2, tag: 42}}
+
+		builder.forceJoinOnOneCN(2, false)
+		builder.finalizeIrregularDeleteRuntimeFilters()
+		builder.generateRuntimeFilters(2)
+
+		require.Empty(t, scan.RuntimeFilterProbeList)
+		require.Len(t, join.RuntimeFilterBuildList, 1)
+		require.NotEqual(t, int32(42), join.RuntimeFilterBuildList[0].Tag)
+		require.Len(t, join.RuntimeFilterProbeList, 1)
+		require.Equal(t, join.RuntimeFilterBuildList[0].Tag, join.RuntimeFilterProbeList[0].Tag)
+	})
+
+	t.Run("forced multi-CN drops the scan consumer", func(t *testing.T) {
+		builder := newRuntimeFilterSingleTestBuilder(t, false)
+		join, scan := builder.qry.Nodes[2], builder.qry.Nodes[0]
+		join.JoinType = planpb.Node_INNER
+		join.RuntimeFilterBuildList = []*planpb.RuntimeFilterSpec{{Tag: 42}}
+		scan.RuntimeFilterProbeList = []*planpb.RuntimeFilterSpec{{Tag: 42}}
+		builder.irregularDeleteRuntimeFilters = []irregularDeleteRuntimeFilter{{scanID: 0, joinID: 2, tag: 42}}
+		builder.optimizerHints = &OptimizerHints{forceOneCN: 1}
+
+		builder.finalizeIrregularDeleteRuntimeFilters()
+
+		require.Empty(t, scan.RuntimeFilterProbeList)
+		require.Len(t, join.RuntimeFilterBuildList, 1)
+		require.False(t, scan.Stats.ForceOneCN)
+		require.Nil(t, join.RuntimeFilterBuildList[0].Expr)
+		require.Nil(t, join.RuntimeFilterBuildList[0].BuildExpr)
+	})
+
+	t.Run("global force multi-CN drops the scan consumer", func(t *testing.T) {
+		old := GetForceScanOnMultiCN()
+		SetForceScanOnMultiCN(true)
+		t.Cleanup(func() { SetForceScanOnMultiCN(old) })
+
+		builder := newRuntimeFilterSingleTestBuilder(t, false)
+		join, scan := builder.qry.Nodes[2], builder.qry.Nodes[0]
+		join.JoinType = planpb.Node_INNER
+		join.RuntimeFilterBuildList = []*planpb.RuntimeFilterSpec{{Tag: 42}}
+		scan.RuntimeFilterProbeList = []*planpb.RuntimeFilterSpec{{Tag: 42}}
+		builder.irregularDeleteRuntimeFilters = []irregularDeleteRuntimeFilter{{scanID: 0, joinID: 2, tag: 42}}
+
+		builder.forceJoinOnOneCN(2, false)
+		builder.finalizeIrregularDeleteRuntimeFilters()
+
+		require.Empty(t, scan.RuntimeFilterProbeList)
+		require.Len(t, join.RuntimeFilterBuildList, 1)
+		require.False(t, scan.Stats.ForceOneCN)
+		require.Equal(t, ExecTypeAP_MULTICN, GetExecType(builder.qry, false, false))
+	})
+}
+
 func TestScalarPredicateRuntimeFilterPreservesSinglePosition(t *testing.T) {
 	logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, `
 		select n.n_name

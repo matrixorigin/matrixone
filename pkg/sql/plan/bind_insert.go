@@ -1142,6 +1142,12 @@ func (builder *QueryBuilder) deletePkColExpr(relPos, sourceStep int32) *plan.Exp
 // appendIrregularDeleteRuntimeFilter limits the hidden-table scan of a
 // delete-by-key join to the keys of the build side. scanKey is the scan's
 // origin-key column and deleteKey the build-side key column.
+type irregularDeleteRuntimeFilter struct {
+	scanID int32
+	joinID int32
+	tag    int32
+}
+
 func (builder *QueryBuilder) appendIrregularDeleteRuntimeFilter(scanID, joinID int32, scanKey, deleteKey *plan.Expr) {
 	buildKey := deleteKey.GetCol()
 	if buildKey == nil {
@@ -1160,8 +1166,9 @@ func (builder *QueryBuilder) appendIrregularDeleteRuntimeFilter(scanID, joinID i
 	}
 	scan := builder.qry.Nodes[scanID]
 	scan.RuntimeFilterProbeList = []*plan.RuntimeFilterSpec{probeSpec}
-	scan.Stats.ForceOneCN = true
 	builder.qry.Nodes[joinID].RuntimeFilterBuildList = []*plan.RuntimeFilterSpec{buildSpec}
+	builder.irregularDeleteRuntimeFilters = append(builder.irregularDeleteRuntimeFilters,
+		irregularDeleteRuntimeFilter{scanID: scanID, joinID: joinID, tag: buildSpec.Tag})
 }
 
 // buildIrregularIvfDeleteByPk drops the stale IVF entries keyed by the recorded PK
@@ -1483,6 +1490,7 @@ func (builder *QueryBuilder) determineShuffleForDMLSteps() {
 		determineShuffleMethod2(rootID, -1, builder)
 		builder.forceJoinOnOneCN(rootID, false)
 	}
+	builder.finalizeIrregularDeleteRuntimeFilters()
 
 	// createQuery generates runtime filters after the final shuffle decision.
 	// Repeat that pass only after every late DML step has finalized shuffle:
@@ -1490,6 +1498,55 @@ func (builder *QueryBuilder) determineShuffleForDMLSteps() {
 	// side is a SINK_SCAN and no data filtering can be pushed into it.
 	for i := range builder.qry.Steps {
 		builder.generateRuntimeFilters(builder.qry.Steps[i])
+	}
+}
+
+// The late placement pass overwrites scan-local ForceOneCN flags. Restore the
+// locality of a preinstalled exact filter only after its join is known to be
+// broadcast. A shuffle build publishes PASS, so its old exact scan filter
+// cannot prune anything and must not leave a remote scan waiting for a local
+// message. Preserve the hash-build dependency with a PASS-only spec instead.
+func (builder *QueryBuilder) finalizeIrregularDeleteRuntimeFilters() {
+	for _, pair := range builder.irregularDeleteRuntimeFilters {
+		join := builder.qry.Nodes[pair.joinID]
+		scan := builder.qry.Nodes[pair.scanID]
+		shuffle := join.Stats != nil && join.Stats.HashmapStats != nil && join.Stats.HashmapStats.Shuffle
+		noLocalPlacement := GetForceScanOnMultiCN() ||
+			builder.optimizerHints != nil && builder.optimizerHints.forceOneCN != 0
+		if shuffle || noLocalPlacement {
+			join.RuntimeFilterBuildList = slices.DeleteFunc(join.RuntimeFilterBuildList, func(spec *plan.RuntimeFilterSpec) bool {
+				return spec != nil && spec.Tag == pair.tag
+			})
+			scan.RuntimeFilterProbeList = slices.DeleteFunc(scan.RuntimeFilterProbeList, func(spec *plan.RuntimeFilterSpec) bool {
+				return spec != nil && spec.Tag == pair.tag
+			})
+			if shuffle {
+				// Let the ordinary pass add the correct shuffle dependency.
+				continue
+			}
+			// Keep a PASS-only build spec to suppress regeneration of an optional
+			// scan filter whose consumer could run on another CN.
+			join.RuntimeFilterBuildList = append(join.RuntimeFilterBuildList,
+				&plan.RuntimeFilterSpec{Tag: pair.tag})
+			continue
+		}
+		// GetExecType observes this final flag and runs both sides on one CN.
+		placementForceOneCN := scan.Stats.ForceOneCN
+		scan.Stats.ForceOneCN = true
+		if GetExecType(builder.qry, false, false) == ExecTypeAP_MULTICN {
+			// Placement exceptions (for example distributed IVF PRE) can keep
+			// this scan distributed even with ForceOneCN. Do not leave a local
+			// message dependency in that case.
+			join.RuntimeFilterBuildList = slices.DeleteFunc(join.RuntimeFilterBuildList, func(spec *plan.RuntimeFilterSpec) bool {
+				return spec != nil && spec.Tag == pair.tag
+			})
+			scan.RuntimeFilterProbeList = slices.DeleteFunc(scan.RuntimeFilterProbeList, func(spec *plan.RuntimeFilterSpec) bool {
+				return spec != nil && spec.Tag == pair.tag
+			})
+			scan.Stats.ForceOneCN = placementForceOneCN
+			join.RuntimeFilterBuildList = append(join.RuntimeFilterBuildList,
+				&plan.RuntimeFilterSpec{Tag: pair.tag})
+		}
 	}
 }
 

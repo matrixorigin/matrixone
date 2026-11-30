@@ -686,6 +686,9 @@ type QueryBuilder struct {
 	irregularMaintObjRef                  *plan.ObjectRef
 	irregularMaintSkipInsert              bool
 	irregularUpdateMaints                 []irregularUpdateMaintenance
+	// These exact filters are attached before late DML shuffle/placement passes.
+	// Finalize their delivery after those passes have made the physical decision.
+	irregularDeleteRuntimeFilters []irregularDeleteRuntimeFilter
 	// queryCreated is set once createQuery has run. Irregular-index
 	// maintenance planned before it is queued for finishIrregularIndexMaintenance.
 	queryCreated bool
