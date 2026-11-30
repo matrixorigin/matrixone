@@ -38,6 +38,7 @@ import (
 	logpb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/txn/clock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -1006,6 +1007,16 @@ func (s queuedResponseSession) Write(ctx context.Context, response morpc.Message
 	return s.ClientSession.Write(agedCtx, response)
 }
 
+type responseEncodingClock struct {
+	clock.Clock
+	encoding chan<- struct{}
+}
+
+func (c responseEncodingClock) Now() (timestamp.Timestamp, timestamp.Timestamp) {
+	c.encoding <- struct{}{}
+	return c.Clock.Now()
+}
+
 func TestLockRPCServerBoundsSocketWrite(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 	dir, err := createTestSocketDir()
@@ -1013,51 +1024,65 @@ func TestLockRPCServerBoundsSocketWrite(t *testing.T) {
 	defer func() { assert.NoError(t, removeTestSocketDir(dir)) }()
 
 	address := testSocketAddress(dir, "rpc.sock")
-	s, err := NewServer("", address, morpc.Config{})
+	encoding := make(chan struct{}, 1)
+	// The HLC header calls Now when the MORPC writer encodes a response.
+	s, err := NewServer("", address, morpc.Config{CodecOptions: []morpc.CodecOption{
+		morpc.WithCodecIntegrationHLC(responseEncodingClock{runtime.DefaultRuntime().Clock(), encoding}),
+	}})
 	require.NoError(t, err)
 	defer func() { assert.NoError(t, s.Close()) }()
 
 	writeDone := make(chan error, 1)
-	logger := getLogger("")
+	conflictKey := make([]byte, 2<<20)
 	s.RegisterMethodHandler(lock.Method_Lock, func(_ context.Context, cancel context.CancelFunc, _ *lock.Request, resp *lock.Response, cs morpc.ClientSession) {
-		// A small receive buffer and a large response make Flush block when the
-		// peer stops reading.
-		resp.Lock.Result.ConflictKey = make([]byte, 2<<20)
-		writeDone <- writeResponseWithDeadline(logger, cancel, resp, nil, cs, nil)
+		defer cancel()
+		resp.Lock.Result.ConflictKey = conflictKey
+		// Outlast both the wait for encoding and the socket observation window.
+		delivery, cancelDelivery := context.WithTimeout(context.Background(), time.Minute)
+		defer cancelDelivery()
+		writeDone <- cs.Write(delivery, resp)
 	})
 	require.NoError(t, s.Start())
 
 	conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: strings.TrimPrefix(address, "unix://"), Net: "unix"})
 	require.NoError(t, err)
-	codec := morpc.NewMessageCodec("", func() morpc.Message { return &lock.Response{} }, morpc.WithCodecEnableChecksum())
+	codec := morpc.NewMessageCodec("", func() morpc.Message { return &lock.Response{} },
+		morpc.WithCodecEnableChecksum(), morpc.WithCodecIntegrationHLC(runtime.DefaultRuntime().Clock()))
 	peer := goetty.NewIOSession(goetty.WithSessionConn(1, conn), goetty.WithSessionCodec(codec))
 	defer func() { assert.NoError(t, peer.Close()) }()
-	require.NoError(t, conn.SetReadBuffer(4<<10))
-
-	// Leave headroom for the 3s socket limit while still detecting writes that
-	// use the full 10s response budget.
-	const guard = 7 * time.Second
-	ctx, cancel := context.WithTimeout(context.Background(), guard)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	deadline, _ := ctx.Deadline()
-	require.NoError(t, conn.SetReadDeadline(deadline))
-	require.NoError(t, peer.Write(morpc.RPCMessage{
-		Ctx:     ctx,
-		Message: &lock.Request{RequestID: 1, Method: lock.Method_Lock},
-	}, goetty.WriteOptions{Flush: true, Timeout: guard}))
 
-	// Observe the response on the wire before withholding further reads.
-	var firstByte [1]byte
-	_, err = io.ReadFull(conn, firstByte[:])
-	require.NoError(t, err)
-	select {
-	case err := <-writeDone:
-		var socketErr *net.OpError
-		require.ErrorAs(t, err, &socketErr)
-		require.Equal(t, "write", socketErr.Op)
-		require.True(t, socketErr.Timeout(), "expected socket write timeout, got %v", err)
-	case <-ctx.Done():
-		t.Fatal("socket write did not time out before the response delivery deadline")
+	// Never read responses. Send one request at a time until the kernel
+	// buffers fill, regardless of how many responses fit in them.
+	for requestID := uint64(1); ; requestID++ {
+		require.NoError(t, ctx.Err(), "socket did not reach backpressure after %d responses", requestID-1)
+		require.NoError(t, peer.Write(morpc.RPCMessage{
+			Ctx:     ctx,
+			Message: &lock.Request{RequestID: requestID, Method: lock.Method_Lock},
+		}, goetty.WriteOptions{Flush: true, Timeout: 7 * time.Second}))
+		select {
+		case <-encoding:
+		case <-ctx.Done():
+			t.Fatalf("writer did not start encoding response %d", requestID)
+		}
+
+		// Exclude time spent handling the request and waiting in the queue.
+		timer := time.NewTimer(7 * time.Second)
+		select {
+		case err := <-writeDone:
+			timer.Stop()
+			if err == nil {
+				continue
+			}
+			var socketErr *net.OpError
+			require.ErrorAs(t, err, &socketErr)
+			require.Equal(t, "write", socketErr.Op)
+			require.True(t, socketErr.Timeout(), "expected socket write timeout, got %v", err)
+			return
+		case <-timer.C:
+			t.Fatalf("socket write for response %d did not time out before the response delivery deadline", requestID)
+		}
 	}
 }
 
