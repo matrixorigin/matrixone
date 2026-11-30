@@ -318,11 +318,16 @@ func (task *flushTableTailTask) Execute(ctx context.Context) (err error) {
 
 	phaseDesc = "1-flushing appendable objects for snapshot"
 	inst := time.Now()
-	snapshotSubtasks, err := task.flushAObjsForSnapshot(ctx, false)
-	statFlushAobj := time.Since(inst)
+	var snapshotSubtasks, tombstoneSnapshotSubtasks []*flushObjTask
 	defer func() {
-		releaseTasks(task.Name(), snapshotSubtasks, err)
+		if err != nil {
+			// A slow backend may delay the final FLUSH-ERR until the writers drain.
+			logutil.Info("[FLUSH-AOBJ-ERR]", zap.String("task", task.Name()), zap.String("phase", phaseDesc), zap.Error(err))
+			abortSnapshotWrites(snapshotSubtasks, tombstoneSnapshotSubtasks)
+		}
 	}()
+	snapshotSubtasks, err = task.flushAObjsForSnapshot(ctx, false)
+	statFlushAobj := time.Since(inst)
 	if err != nil {
 		return
 	}
@@ -333,14 +338,11 @@ func (task *flushTableTailTask) Execute(ctx context.Context) (err error) {
 
 	phaseDesc = "1-flushing appendable tombstones for snapshot"
 	inst = time.Now()
-	tombstoneSnapshotSubtasks, err := task.flushAObjsForSnapshot(ctx, true)
+	tombstoneSnapshotSubtasks, err = task.flushAObjsForSnapshot(ctx, true)
 	statFlushTombStone := time.Since(inst)
 	if err != nil {
 		return
 	}
-	defer func() {
-		releaseTasks(task.Name(), tombstoneSnapshotSubtasks, err)
-	}()
 
 	/////////////////////
 	//// phase separator
@@ -808,11 +810,6 @@ func (task *flushTableTailTask) mergeAObjs(ctx context.Context, isTombstone bool
 
 // flushAObjsForSnapshot schedule io task to flush aobjects for snapshot read. this function will not release any data in io task
 func (task *flushTableTailTask) flushAObjsForSnapshot(ctx context.Context, isTombstone bool) (subtasks []*flushObjTask, err error) {
-	defer func() {
-		if err != nil {
-			releaseTasks(task.Name(), subtasks, err)
-		}
-	}()
 
 	var metas []*catalog.ObjectEntry
 	if isTombstone {
@@ -904,16 +901,20 @@ func (task *flushTableTailTask) waitFlushAObjForSnapshot(ctx context.Context, su
 	return nil
 }
 
-func releaseTasks(taskName string, subtasks []*flushObjTask, err error) {
-	if err != nil {
-		logutil.Info(
-			"[FLUSH-AOBJ-ERR]",
-			zap.String("task", taskName),
-			zap.Error(err),
-		)
+// Stop both sets before waiting. The parent owns the object scopes until all
+// writers have returned, including a backend that is slow to honor cancellation.
+func abortSnapshotWrites(groups ...[]*flushObjTask) {
+	for _, group := range groups {
+		for _, subtask := range group {
+			subtask.release()
+		}
 	}
-	for _, subTask := range subtasks {
-		subTask.release()
+	for _, group := range groups {
+		for _, subtask := range group {
+			if subtask != nil {
+				subtask.running.Wait()
+			}
+		}
 	}
 }
 
