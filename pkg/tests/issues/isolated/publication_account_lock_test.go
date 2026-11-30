@@ -24,9 +24,17 @@ import (
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
+	"github.com/google/uuid"
+	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/clusterservice"
+	"github.com/matrixorigin/matrixone/pkg/cnservice"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
+	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -63,9 +71,23 @@ func openAccountLockSQL(t *testing.T, cluster embed.Cluster, index int) (*sql.DB
 	return db, cn.ServiceID()
 }
 
+// A different CN can pick a snapshot before the writer's commit is applied.
+func waitAccountLockCommit(t *testing.T, cluster embed.Cluster, writerIndex, readerIndex int) {
+	t.Helper()
+	writer, err := cluster.GetCNService(writerIndex)
+	require.NoError(t, err)
+	reader, err := cluster.GetCNService(readerIndex)
+	require.NoError(t, err)
+
+	commit := writer.RawService().(cnservice.Service).GetTxnClient().GetLatestCommitTS()
+	require.False(t, commit.IsEmpty())
+	testutils.WaitLogtailApplied(t, commit, reader)
+}
+
 func TestDropAccountWithMinimumRowLockCount(t *testing.T) {
-	cluster := startAccountLockCluster(t, 1, lockservice.Config{MaxLockRowCount: 1})
-	db, _ := openAccountLockSQL(t, cluster, 0)
+	// Force accumulated metadata keys to span multiple lock-service segments.
+	cluster := startAccountLockCluster(t, 1, lockservice.Config{MaxLockRowCount: 1, MaxFixedSliceSize: 4})
+	db, cn := openAccountLockSQL(t, cluster, 0)
 	ctx := t.Context()
 	exec := func(stmt string) {
 		t.Helper()
@@ -79,8 +101,30 @@ func TestDropAccountWithMinimumRowLockCount(t *testing.T) {
 		return n
 	}
 
+	withSharedAccountCatalogRow := func(stmt string) {
+		t.Helper()
+		// Account removal locks the mo_account catalog entry in shared mode.
+		// Keep another holder so a covering range cannot absorb that point.
+		packer := types.NewPacker()
+		defer packer.Close()
+		packer.EncodeUint32(0)
+		packer.EncodeStringType([]byte(catalog.MO_CATALOG))
+		packer.EncodeStringType([]byte("mo_account"))
+		serial := packer.Bytes()
+		packer.Reset()
+		packer.EncodeStringType(serial)
+		service := lockservice.GetLockServiceByServiceID(cn)
+		holder := uuid.New()
+		defer func() { require.NoError(t, service.Unlock(context.Background(), holder[:], timestamp.Timestamp{})) }()
+		_, err := service.Lock(ctx, catalog.MO_TABLES_ID, [][]byte{packer.Bytes()}, holder[:], lock.LockOptions{
+			Mode: lock.LockMode_Shared, Granularity: lock.Granularity_Row,
+		})
+		require.NoError(t, err)
+		exec(stmt)
+	}
+
 	exec("create account direct_drop admin_name 'admin' identified by '111'")
-	exec("drop account direct_drop")
+	withSharedAccountCatalogRow("drop account direct_drop")
 	require.Zero(t, count("select count(*) from mo_catalog.mo_account where account_name='direct_drop'"))
 
 	// Cluster restore drops accounts created after the snapshot inside its own transaction.
@@ -90,7 +134,7 @@ func TestDropAccountWithMinimumRowLockCount(t *testing.T) {
 	exec("create snapshot before_account for cluster")
 	exec("create account restore_drop admin_name 'admin' identified by '111'")
 	exec("update restore_scope.t set id=2 where id=1")
-	exec("restore cluster {snapshot='before_account'}")
+	withSharedAccountCatalogRow("restore cluster {snapshot='before_account'}")
 	require.Zero(t, count("select count(*) from mo_catalog.mo_account where account_name='restore_drop'"))
 	require.Equal(t, 1, count("select id from restore_scope.t"))
 }
@@ -102,6 +146,25 @@ func TestAlterPublicationExplicitTargetLockScope(t *testing.T) {
 	left, leftID := openAccountLockSQL(t, cluster, 0)
 	right, rightID := openAccountLockSQL(t, cluster, 1)
 	ctx := t.Context()
+
+	// The lock views on CN0 query the CNs in its local discovery snapshot.
+	inventory := clusterservice.GetMOCluster(leftID)
+	refresher, ok := inventory.(clusterservice.AuthoritativeRefresher)
+	require.True(t, ok)
+	require.NoError(t, refresher.Refresh(ctx))
+	var visibleCNs []string
+	inventory.GetCNService(clusterservice.NewSelector(), func(cn metadata.CNService) bool {
+		visibleCNs = append(visibleCNs, cn.ServiceID)
+		return true
+	})
+	require.ElementsMatch(t, []string{leftID, rightID}, visibleCNs)
+
+	writer, err := cluster.GetCNService(0)
+	require.NoError(t, err)
+	reader, err := cluster.GetCNService(1)
+	require.NoError(t, err)
+	writerTxnClient := writer.RawService().(cnservice.Service).GetTxnClient()
+
 	exec := func(t *testing.T, stmt string) {
 		t.Helper()
 		_, err := left.ExecContext(ctx, stmt)
@@ -144,6 +207,10 @@ func TestAlterPublicationExplicitTargetLockScope(t *testing.T) {
 			target := tc.targets[len(tc.targets)-1]
 			deletedID := number(t, accountID, target)
 			exec(t, "create publication "+pub+" database scope_db account scope_first")
+			// ALTER runs on the other CN and must see the committed publication.
+			commit := writerTxnClient.GetLatestCommitTS()
+			require.False(t, commit.IsEmpty())
+			testutils.WaitLogtailApplied(t, commit, reader)
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			var wg sync.WaitGroup
 			defer wg.Wait()
@@ -251,6 +318,7 @@ func TestCreatePublicationBeyondLockSliceCapacity(t *testing.T) {
 	publisher, _ := openAccountLockSQL(t, cluster, 1)
 	_, err = publisher.ExecContext(ctx, "create publication wide_pub database wide_db account "+strings.Join(names, ","))
 	require.NoError(t, err)
+	waitAccountLockCommit(t, cluster, 1, 0)
 	rows, err := owner.QueryContext(ctx, `select sub_account_name from mo_catalog.mo_subs where pub_account_id=0 and pub_name='wide_pub' and status=0 order by sub_account_name`)
 	require.NoError(t, err)
 	defer rows.Close()
@@ -349,9 +417,15 @@ func TestRestoreClusterRemotePublicationLocks(t *testing.T) {
 	restore, restoreCN := openAccountLockSQL(t, cluster, 1)
 	require.True(t, lockservice.GetLockServiceByServiceID(restoreCN).GetConfig().EnableRemoteLocalProxy)
 	exec(restore, "restore cluster {snapshot='pub_lock_snapshot'}")
+	waitAccountLockCommit(t, cluster, 1, 0)
 	var pubs, grants int
 	require.NoError(t, owner.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_pubs where account_id=0 and database_name='restore_pub_db' and pub_name in ('a_all','b_named')").Scan(&pubs))
 	require.NoError(t, owner.QueryRowContext(ctx, "select count(distinct pub_name) from mo_catalog.mo_subs where pub_account_id=0 and pub_name in ('a_all','b_named') and sub_account_name='restore_sub' and status=0").Scan(&grants))
 	require.Equal(t, 2, pubs)
 	require.Equal(t, 2, grants)
+
+	exec(restore, "drop account restore_sub")
+	var accounts int
+	require.NoError(t, restore.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_account where account_name='restore_sub'").Scan(&accounts))
+	require.Zero(t, accounts)
 }

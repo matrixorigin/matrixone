@@ -57,4 +57,33 @@ EXECUTE parameter_group USING @projection_value, @group_value;
 ➤ projection_value[12,0,0]  ¦  total[-5,64,0]  𝄀
 13  ¦  60
 DEALLOCATE PREPARE parameter_group;
+CREATE TABLE pending_tasks (
+id BIGINT UNSIGNED NOT NULL PRIMARY KEY AUTO_INCREMENT,
+upgrade_id BIGINT UNSIGNED NOT NULL,
+INDEX by_upgrade (upgrade_id)
+);
+INSERT INTO pending_tasks (id, upgrade_id) VALUES (2, 42), (1, 42);
+CREATE TABLE saved_events (
+id BIGINT UNSIGNED NOT NULL PRIMARY KEY AUTO_INCREMENT,
+task_id BIGINT UNSIGNED NOT NULL,
+label VARCHAR(32) NOT NULL,
+created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+INDEX by_task (task_id, created_at),
+INDEX by_label (label, created_at)
+);
+PREPARE capture_labels FROM
+'INSERT INTO saved_events (task_id, label, created_at)
+SELECT t.id, ?, CURRENT_TIMESTAMP() FROM pending_tasks t
+WHERE t.upgrade_id = ? AND NOT EXISTS (
+SELECT 1 FROM saved_events e WHERE e.task_id = t.id AND e.label = ?
+)
+ORDER BY t.id';
+SET @projection_value = 'created', @upgrade_id = 42;
+EXECUTE capture_labels USING @projection_value, @upgrade_id, @projection_value;
+EXECUTE capture_labels USING @projection_value, @upgrade_id, @projection_value;
+SELECT task_id, label FROM saved_events ORDER BY task_id;
+➤ task_id[-5,64,0]  ¦  label[12,-1,0]  𝄀
+1  ¦  created  𝄀
+2  ¦  created
+DEALLOCATE PREPARE capture_labels;
 DROP DATABASE prepared_projection_cardinality;
