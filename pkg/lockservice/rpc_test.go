@@ -982,10 +982,11 @@ func TestQueuedRemoteLockErrorsReachCaller(t *testing.T) {
 		owner.tableGroups = &lockTableHolders{holders: make(map[uint32]*lockTableHolder)}
 		owner.tableGroups.set(hasBind.Group, hasBind.Table, &localLockTable{bind: hasBind})
 		allocating := make(chan struct{})
-		defer close(allocating)
 		owner.mu.allocating = map[uint32]map[uint64]chan struct{}{
 			allocatingBind.Group: {allocatingBind.Table: allocating},
 		}
+
+		txnSessions := make(chan morpc.ClientSession, 5) // four terminal requests and the follow-up
 
 		for method, handler := range map[lock.Method]RequestHandleFunc{
 			lock.Method_Lock:           owner.handleRemoteLock,
@@ -995,7 +996,9 @@ func TestQueuedRemoteLockErrorsReachCaller(t *testing.T) {
 			lock.Method_ForwardTryLock: owner.handleForwardTryLock,
 		} {
 			s.RegisterMethodHandler(method, func(ctx context.Context, cancel context.CancelFunc, req *lock.Request, resp *lock.Response, cs morpc.ClientSession) {
-				if req.LockTable.Table == hasBind.Table || req.LockTable.Table == allocatingBind.Table {
+				if len(req.Lock.TxnID) > 0 {
+					txnSessions <- cs
+				} else if req.LockTable.Table == hasBind.Table || req.LockTable.Table == allocatingBind.Table {
 					// Cancel the request at the server while keeping the socket and
 					// the client's response Future live.
 					var cancelRequest context.CancelFunc
@@ -1005,6 +1008,19 @@ func TestQueuedRemoteLockErrorsReachCaller(t *testing.T) {
 				handler(ctx, cancel, req, resp, queuedResponseSession{cs, 4 * time.Second})
 			})
 		}
+
+		owner.activeTxnHolder = newMapBasedTxnHandler(owner.serviceID, owner.logger, newFixedSlicePool(32), nil, nil, nil)
+		defer func() {
+			// Unblock allocation before joining any server handlers.
+			close(allocating)
+			assert.NoError(t, c.Close())
+			assert.NoError(t, s.Close())
+			owner.activeTxnHolder.close()
+		}()
+		s.RegisterMethodHandler(lock.Method_Unlock, func(_ context.Context, cancel context.CancelFunc, _ *lock.Request, resp *lock.Response, cs morpc.ClientSession) {
+			txnSessions <- cs
+			writeResponse(owner.logger, cancel, resp, nil, cs)
+		})
 
 		expired := time.Now().Add(-time.Second).UnixNano()
 		for _, tc := range []struct {
@@ -1065,6 +1081,68 @@ func TestQueuedRemoteLockErrorsReachCaller(t *testing.T) {
 			}
 		}
 
+		terminalRequests := 0
+		for _, terminal := range []struct {
+			name string
+			want *moerr.Error
+			mark func(*activeTxn)
+		}{
+			{"deadlock", ErrDeadLockDetected, func(txn *activeTxn) {
+				txn.markDeadlockLocked(ErrDeadLockDetected, owner.logger)
+			}},
+			{"bind changed", ErrLockTableBindChanged, func(txn *activeTxn) {
+				txn.markBindChangedLocked(owner.logger)
+			}},
+		} {
+			for _, method := range []struct {
+				value         lock.Method
+				remoteService string
+			}{
+				{lock.Method_Lock, "s2"},
+				{lock.Method_ForwardLock, ""},
+			} {
+				name := method.value.String() + "/" + terminal.name
+				t.Run(name, func(t *testing.T) {
+					terminalRequests++
+					txnID := []byte(name)
+					txn := owner.activeTxnHolder.getActiveTxn(txnID, true, method.remoteService)
+					txn.Lock()
+					terminal.mark(txn)
+					txn.Unlock()
+					ctx, cancel := context.WithTimeout(context.Background(), rpcTestResponseTimeout)
+					defer cancel()
+					resp, err := c.Send(ctx, &lock.Request{
+						Method:    method.value,
+						LockTable: hasBind,
+						Lock: lock.LockRequest{
+							TxnID:     txnID,
+							ServiceID: "s2",
+							Options:   lock.LockOptions{ForwardTo: owner.serviceID},
+						},
+					})
+					if resp != nil {
+						defer releaseResponse(resp)
+					}
+					require.True(t, moerr.IsMoErrCode(err, terminal.want.ErrorCode()), "got %v, want %v", err, terminal.want)
+					require.NoError(t, ctx.Err())
+				})
+			}
+		}
+
+		if terminalRequests == 0 {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), rpcTestResponseTimeout)
+		defer cancel()
+		resp, err := c.Send(ctx, &lock.Request{Method: lock.Method_Unlock, LockTable: hasBind})
+		require.NoError(t, err)
+		defer releaseResponse(resp)
+		require.Equal(t, lock.Method_Unlock, resp.Method)
+		require.Len(t, txnSessions, terminalRequests+1)
+		first := <-txnSessions
+		for range terminalRequests {
+			require.Same(t, first, <-txnSessions)
+		}
 	})
 }
 
