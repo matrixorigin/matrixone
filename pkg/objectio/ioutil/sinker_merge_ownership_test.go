@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -81,7 +82,7 @@ func TestMergeSpillReplacementFetchError(t *testing.T) {
 			}
 			sinker := NewSinker(2, attrs, typs, mockFactory(nil, nil), mp, fs, opts...)
 			defer sinker.Close()
-			data := containers.MockBatch(typs, 100, 2, nil)
+			data := testutils.MockBatch(typs, 100, 2, nil)
 			defer data.Close()
 			baseline := mp.CurrNB()
 			require.NoError(t, sinker.Write(context.Background(), containers.ToCNBatch(data)))
@@ -326,7 +327,7 @@ func TestPipelineProducerPanicAfterWorkerTakesBatch(t *testing.T) {
 	factory := func(*mpool.MPool, fileservice.FileService) FileSinker { return worker }
 	sinker := NewSinker(2, attrs, typs, factory, proc.Mp(), fs, WithBuffer(buf, true), WithMemorySizeThreshold(1<<30), WithPipelineFlush())
 	t.Cleanup(func() { release(); _ = sinker.Close() })
-	data := containers.MockBatch(typs, 100, 2, nil)
+	data := testutils.MockBatch(typs, 100, 2, nil)
 	defer data.Close()
 	bytes, objects := proc.Mp().OnHeapOutstanding()
 	offHeap := proc.Mp().CurrNB()
@@ -388,7 +389,7 @@ func TestStreamingPanicAfterRealSinkClosesWriter(t *testing.T) {
 	file := &panicAfterRealSink{FSinkerImpl: base, want: want}
 	sinker := NewSinker(2, attrs, typs, func(*mpool.MPool, fileservice.FileService) FileSinker { return file }, proc.Mp(), fs, WithMemorySizeThreshold(1))
 	t.Cleanup(func() { _ = sinker.Close() })
-	data := containers.MockBatch(typs, 100, 2, nil)
+	data := testutils.MockBatch(typs, 100, 2, nil)
 	defer data.Close()
 	bytes, objects := proc.Mp().OnHeapOutstanding()
 	offHeap := proc.Mp().CurrNB()
@@ -429,7 +430,7 @@ func TestMergeSpillReplacementFetchPanic(t *testing.T) {
 			}
 			sinker := NewSinker(2, attrs, typs, mockFactory(nil, nil), proc.Mp(), fs, opts...)
 			t.Cleanup(func() { _ = sinker.Close() })
-			data := containers.MockBatch(typs, 100, 2, nil)
+			data := testutils.MockBatch(typs, 100, 2, nil)
 			defer data.Close()
 			bytes, objects := proc.Mp().OnHeapOutstanding()
 			offHeap := proc.Mp().CurrNB()
@@ -484,7 +485,7 @@ func TestMergeSpillReplacementOwnedOnPanic(t *testing.T) {
 			}
 			sinker := NewSinker(2, attrs, typs, mockFactory(nil, nil), proc.Mp(), fs, opts...)
 			t.Cleanup(func() { _ = sinker.Close() })
-			data := containers.MockBatch(typs, int(objectio.BlockMaxRows), 2, nil)
+			data := testutils.MockBatch(typs, int(objectio.BlockMaxRows), 2, nil)
 			defer data.Close()
 			bytes, objects := proc.Mp().OnHeapOutstanding()
 			offHeap := proc.Mp().CurrNB()

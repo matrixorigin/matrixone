@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"github.com/stretchr/testify/require"
 )
@@ -429,7 +430,7 @@ func BenchmarkFunctions(b *testing.B) {
 			}
 		}
 	}
-	vec := containers.MockVector2(types.T_int64.ToType(), 10000, 0)
+	vec := testutils.MockVector2(types.T_int64.ToType(), 10000, 0)
 	defer containers.ReleaseVector(vec)
 	vec2 := containers.MakeVector(*vec.GetType(), common.DefaultAllocator)
 	defer containers.ReleaseVector(vec2)
@@ -450,7 +451,7 @@ func BenchmarkFunctions(b *testing.B) {
 		checkNoMatches(b, rowIDs)
 	})
 
-	vec3 := containers.MockVector(types.T_decimal128.ToType(), 20000, true, nil)
+	vec3 := testutils.MockVector(types.T_decimal128.ToType(), 20000, true, nil)
 	defer containers.ReleaseVector(vec3)
 	vec4, err := vec3.CloneWindow(0, 10000, vec3.MPool())
 	require.NoError(b, err)
@@ -472,7 +473,7 @@ func BenchmarkFunctions(b *testing.B) {
 		checkNoMatches(b, rowIDs)
 	})
 
-	vec6 := containers.MockVector2(types.T_varchar.ToType(), 12000, 0)
+	vec6 := testutils.MockVector2(types.T_varchar.ToType(), 12000, 0)
 	defer containers.ReleaseVector(vec6)
 	vec7, err := vec6.CloneWindow(0, 10000, vec6.MPool())
 	require.NoError(b, err)

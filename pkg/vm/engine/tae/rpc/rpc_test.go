@@ -41,6 +41,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables/jobs"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
 	"github.com/panjf2000/ants/v2"
 	"github.com/stretchr/testify/assert"
@@ -63,7 +64,7 @@ func TestAutoIncrEpochFenceIsModeIndependent(t *testing.T) {
 			require.NoError(t, alterRel.AlterTable(ctx, api.NewUpdateAutoIncrementReq(0, tableID, 10, 1)))
 			require.NoError(t, alterTxn.Commit(ctx))
 
-			insertBatch := catalog.MockBatch(schema, 1)
+			insertBatch := testutils.MockSchemaBatch(schema, 1)
 			defer insertBatch.Close()
 			entry, err := makePBEntry(INSERT, databaseID, tableID, testutil.DefaultTestDB,
 				schema.Name, "", containers.ToCNBatch(insertBatch), insertBatch.Attrs)
@@ -124,7 +125,7 @@ func TestHandleCommitStaleTableGenerationRequestsDefinitionRetry(t *testing.T) {
 	require.NoError(t, replaceTxn.Commit(ctx))
 	require.NotEqual(t, oldTableID, replacement.ID())
 
-	insertBatch := catalog.MockBatch(schema, 1)
+	insertBatch := testutils.MockSchemaBatch(schema, 1)
 	defer insertBatch.Close()
 	insertEntry, err := makePBEntry(INSERT, databaseID, oldTableID,
 		testutil.DefaultTestDB, schema.Name, "", containers.ToCNBatch(insertBatch), insertBatch.Attrs)
@@ -248,7 +249,7 @@ func TestHandleCommitImportsMultipleObjects(t *testing.T) {
 	// Exercise repeated objects and blocks, including an imported object larger
 	// than the table's ObjectMaxBlocks. Bulk throughput belongs in benchmarks.
 	const objects, blocksPerObject, rowsPerBlock = 3, 3, 10
-	taeBat := catalog.MockBatch(schema, objects*blocksPerObject*rowsPerBlock)
+	taeBat := testutils.MockSchemaBatch(schema, objects*blocksPerObject*rowsPerBlock)
 	defer taeBat.Close()
 	taeBats := taeBat.Split(objects * blocksPerObject)
 
@@ -417,7 +418,7 @@ func TestApplyDeltaloc(t *testing.T) {
 	schema.Extra.ObjectMaxBlocks = 2
 	//5 objs, one obj contains 2 blocks, one block contains 10 rows.
 	rowCount := 100 * 2 * 5
-	taeBat := catalog.MockBatch(schema, rowCount)
+	taeBat := testutils.MockSchemaBatch(schema, rowCount)
 	defer taeBat.Close()
 	// taeBats := taeBat.Split(rowCount)
 

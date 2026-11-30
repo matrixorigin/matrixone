@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
 	"github.com/stretchr/testify/assert"
 )
@@ -106,7 +107,7 @@ func (pc PrepareCase) GetSchema(t *testing.T) *catalog.Schema {
 
 func (pc PrepareCase) GetBatch(t *testing.T) *containers.Batch {
 	schema := pc.GetSchema(t)
-	bat := catalog.MockBatch(schema, pc.batchSize)
+	bat := testutils.MockSchemaBatch(schema, pc.batchSize)
 	return bat
 }
 

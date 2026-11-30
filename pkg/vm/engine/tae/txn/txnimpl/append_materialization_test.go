@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/data"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 )
@@ -133,7 +134,7 @@ func TestFreezeMaterializationDoesNotHoldAllocatorLocks(t *testing.T) {
 	require.NoError(t, err)
 	seedRel, err := db.CreateRelation(schema)
 	require.NoError(t, err)
-	input := catalog.MockBatch(schema, 3)
+	input := testutils.MockSchemaBatch(schema, 3)
 	defer input.Close()
 	seed := input.CloneWindow(0, 1)
 	err = seedRel.Append(ctx, seed)
@@ -242,7 +243,7 @@ func TestFreezeReservationDoesNotBlockOtherObjectKind(t *testing.T) {
 			defer mgr.Stop()
 			defer unblock()
 			schema := catalog.MockSchema(2, 0)
-			input := catalog.MockBatch(schema, 3)
+			input := testutils.MockSchemaBatch(schema, 3)
 			defer input.Close()
 			setup, err := mgr.StartTxn(nil)
 			require.NoError(t, err)
@@ -353,7 +354,7 @@ func TestFreezeSelectedOwnersRollOverWithoutExtraCarriers(t *testing.T) {
 	defer unblock()
 	schema := catalog.MockSchema(2, 0)
 	schema.Extra.BlockMaxRows = 2
-	input := catalog.MockBatch(schema, owners+2)
+	input := testutils.MockSchemaBatch(schema, owners+2)
 	defer input.Close()
 	setup, err := mgr.StartTxn(nil)
 	require.NoError(t, err)
@@ -459,7 +460,7 @@ func TestFreezeCancelledCreatorLeavesSharedCarrierUsable(t *testing.T) {
 	defer unblock()
 	schema := catalog.MockSchema(2, 0)
 	schema.Extra.BlockMaxRows = 4
-	input := catalog.MockBatch(schema, 3)
+	input := testutils.MockSchemaBatch(schema, 3)
 	defer input.Close()
 	setup, err := mgr.StartTxn(nil)
 	require.NoError(t, err)

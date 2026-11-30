@@ -37,6 +37,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/publication"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	taetestutil "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/test/testutil"
 	"github.com/prashantv/gostub"
 	"github.com/stretchr/testify/assert"
@@ -285,7 +286,7 @@ func PrepareDataAppend(
 	schema.Name = "testTable"
 	schema.Extra.BlockMaxRows = 50
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 50)
+	bat := testutils.MockSchemaBatch(schema, 50)
 	taetestutil.CreateRelationAndAppend(t, 0, tae.DB, "db", schema, bat, true)
 	tae.ForceCheckpoint()
 

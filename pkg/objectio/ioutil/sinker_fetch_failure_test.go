@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -63,7 +64,7 @@ func TestFetchBufferPreExtendFailureReleasesBatch(t *testing.T) {
 			sinker := NewSinker(-1, attrs, typs, nil, mp, nil, WithOffHeap(), WithBuffer(buf, true))
 			defer sinker.Close()
 			if tc.throughWrite {
-				input := containers.MockBatch(typs, 100, -1, nil)
+				input := testutils.MockBatch(typs, 100, -1, nil)
 				defer input.Close()
 				err = sinker.Write(context.Background(), containers.ToCNBatch(input))
 			} else {

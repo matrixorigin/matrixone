@@ -243,7 +243,7 @@ func TestAppend1(t *testing.T) {
 	schema.Extra.BlockMaxRows = objectio.BlockMaxRows
 	schema.Extra.ObjectMaxBlocks = uint32(options.DefaultBlocksPerObject)
 	tae.BindSchema(schema)
-	data := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows*2))
+	data := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows*2))
 	defer data.Close()
 	bats := data.Split(4)
 	now := time.Now()
@@ -361,7 +361,7 @@ func TestAppend2(t *testing.T) {
 	testutil.CreateRelation(t, db.DB, "db", schema, true)
 
 	totalRows := uint64(schema.Extra.BlockMaxRows * 30)
-	bat := catalog.MockBatch(schema, int(totalRows))
+	bat := testutils.MockSchemaBatch(schema, int(totalRows))
 	defer bat.Close()
 	bats := bat.Split(100)
 
@@ -413,7 +413,7 @@ func TestTruncate1(t *testing.T) {
 	schema.Extra.ObjectMaxBlocks = 10
 	db.BindSchema(schema)
 
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 	defer bat.Close()
 
 	db.CreateRelAndAppend(bat, true)
@@ -455,7 +455,7 @@ func TestAppend3(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
 	testutil.CreateRelation(t, tae, "db", schema, true)
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows))
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows))
 	defer bat.Close()
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -498,7 +498,7 @@ func TestAppend4(t *testing.T) {
 	schemas := []*catalog.Schema{schema1, schema2, schema3, schema4}
 	testutil.CreateDB(t, tae, testutil.DefaultTestDB)
 	for _, schema := range schemas {
-		bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows*3-1))
+		bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows*3-1))
 		defer bat.Close()
 		bats := bat.Split(1)
 		testutil.CreateRelation(t, tae, testutil.DefaultTestDB, schema, false)
@@ -532,7 +532,7 @@ func TestAppend4(t *testing.T) {
 }
 
 func testCRUD(t *testing.T, tae *db.DB, schema *catalog.Schema) {
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows*(uint32(schema.Extra.ObjectMaxBlocks)+1)-1))
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows*(uint32(schema.Extra.ObjectMaxBlocks)+1)-1))
 	defer bat.Close()
 	bats := bat.Split(4)
 
@@ -675,7 +675,7 @@ func TestNonAppendableBlock(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
 
-	bat := catalog.MockBatch(schema, 8)
+	bat := testutils.MockSchemaBatch(schema, 8)
 	defer bat.Close()
 
 	testutil.CreateRelation(t, db, "db", schema, true)
@@ -761,7 +761,7 @@ func TestCreateObject(t *testing.T) {
 	assert.Nil(t, err)
 	assert.Nil(t, txn.Commit(context.Background()))
 
-	bat := catalog.MockBatch(schema, 5)
+	bat := testutils.MockSchemaBatch(schema, 5)
 	defer bat.Close()
 	testutil.AppendClosure(t, bat, schema.Name, tae, nil)()
 
@@ -799,7 +799,7 @@ func TestAddObjsWithMetaLoc(t *testing.T) {
 	schema.Name = "tb-0"
 	schema.Extra.BlockMaxRows = 20
 	schema.Extra.ObjectMaxBlocks = 2
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows*4))
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows*4))
 	defer bat.Close()
 	bats := bat.Split(4)
 	{
@@ -974,7 +974,7 @@ func TestCompactMemAlter(t *testing.T) {
 	schema := catalog.MockSchemaAll(5, 2)
 	schema.Extra.BlockMaxRows = 20
 	schema.Extra.ObjectMaxBlocks = 2
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows))
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows))
 	defer bat.Close()
 	testutil.CreateRelationAndAppend(t, 0, db, "db", schema, bat, true)
 
@@ -1181,7 +1181,7 @@ func TestFlushTableNoPk(t *testing.T) {
 	schema.Extra.BlockMaxRows = 20
 	schema.Extra.ObjectMaxBlocks = 10
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 2*(int(schema.Extra.BlockMaxRows)*2+int(schema.Extra.BlockMaxRows/2)))
+	bat := testutils.MockSchemaBatch(schema, 2*(int(schema.Extra.BlockMaxRows)*2+int(schema.Extra.BlockMaxRows/2)))
 	defer bat.Close()
 	testutil.CreateRelationAndAppend(t, 0, tae.DB, "db", schema, bat, true)
 
@@ -1213,7 +1213,7 @@ func TestFlushTableDroppedEntry(t *testing.T) {
 	schema := catalog.MockSchemaAll(3, 1)
 	schema.Name = "table"
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 50)
+	bat := testutils.MockSchemaBatch(schema, 50)
 	defer bat.Close()
 	testutil.CreateRelationAndAppend(t, 0, tae.DB, "db", schema, bat, true)
 
@@ -1280,7 +1280,7 @@ func TestFlushTableErrorHandle(t *testing.T) {
 	schema.Name = "table"
 	schema.Extra.BlockMaxRows = 20
 	schema.Extra.ObjectMaxBlocks = 10
-	bat := catalog.MockBatch(schema, (int(schema.Extra.BlockMaxRows)*2 + int(schema.Extra.BlockMaxRows/2)))
+	bat := testutils.MockSchemaBatch(schema, (int(schema.Extra.BlockMaxRows)*2 + int(schema.Extra.BlockMaxRows/2)))
 	defer bat.Close()
 
 	txn, _ := tae.StartTxn(nil)
@@ -1341,7 +1341,7 @@ func TestFlushTableErrorHandle2(t *testing.T) {
 	schema := catalog.MockSchemaAll(13, 2)
 	schema.Name = "table"
 	schema.Extra.BlockMaxRows = 20
-	bats := catalog.MockBatch(schema, (int(schema.Extra.BlockMaxRows)*2 + int(schema.Extra.BlockMaxRows/2))).Split(2)
+	bats := testutils.MockSchemaBatch(schema, (int(schema.Extra.BlockMaxRows)*2 + int(schema.Extra.BlockMaxRows/2))).Split(2)
 	bat1, bat2 := bats[0], bats[1]
 	defer bat1.Close()
 	defer bat2.Close()
@@ -1388,7 +1388,7 @@ func TestFlushTabletail(t *testing.T) {
 	schema.Name = "table"
 	schema.Extra.BlockMaxRows = 20
 	schema.Extra.ObjectMaxBlocks = 10
-	bats := catalog.MockBatch(schema, 2*(int(schema.Extra.BlockMaxRows)*2+int(schema.Extra.BlockMaxRows/2))).Split(2)
+	bats := testutils.MockSchemaBatch(schema, 2*(int(schema.Extra.BlockMaxRows)*2+int(schema.Extra.BlockMaxRows/2))).Split(2)
 	bat := bats[0]  // 50 rows
 	bat2 := bats[1] // 50 rows
 
@@ -1635,7 +1635,7 @@ func TestFlushEmptyAppendableObjectReplay(t *testing.T) {
 			require.Zero(t, tae.Runtime.TransferTable.Len())
 			testutil.CheckAllColRowsByScan(t, beforeFlushRel, 0, true)
 
-			dedupBat := catalog.MockBatch(schema, 1)
+			dedupBat := testutils.MockSchemaBatch(schema, 1)
 			beforeFlushIt := beforeFlushRel.MakeObjectIt(false)
 			require.True(t, beforeFlushIt.Next())
 			require.False(t, beforeFlushIt.Next())
@@ -1651,7 +1651,7 @@ func TestFlushEmptyAppendableObjectReplay(t *testing.T) {
 			dedupBat.Close()
 
 			if tc.checkpoint {
-				anchor := catalog.MockBatch(schema, 1)
+				anchor := testutils.MockSchemaBatch(schema, 1)
 				txn, rel = tae.GetRelation()
 				require.NoError(t, rel.Append(ctx, anchor))
 				require.NoError(t, txn.Commit(ctx))
@@ -1688,7 +1688,7 @@ func TestMVCC1(t *testing.T) {
 	schema := catalog.MockSchemaAll(13, 2)
 	schema.Extra.BlockMaxRows = 40
 	schema.Extra.ObjectMaxBlocks = 2
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows*10))
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows*10))
 	defer bat.Close()
 	bats := bat.Split(40)
 
@@ -1763,7 +1763,7 @@ func TestMVCC2(t *testing.T) {
 	schema := catalog.MockSchemaAll(13, 2)
 	schema.Extra.BlockMaxRows = 100
 	schema.Extra.ObjectMaxBlocks = 2
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows))
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows))
 	defer bat.Close()
 	bats := bat.Split(10)
 	{
@@ -1818,7 +1818,7 @@ func TestUnload1(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
 
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows*2))
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows*2))
 	defer bat.Close()
 	bats := bat.Split(int(schema.Extra.BlockMaxRows))
 	testutil.CreateRelation(t, db, "db", schema, true)
@@ -1876,7 +1876,7 @@ func TestUnload2(t *testing.T) {
 		assert.Nil(t, txn.Commit(context.Background()))
 	}
 
-	bat := catalog.MockBatch(schema1, int(schema1.Extra.BlockMaxRows*5+5))
+	bat := testutils.MockSchemaBatch(schema1, int(schema1.Extra.BlockMaxRows*5+5))
 	defer bat.Close()
 	bats := bat.Split(bat.Length())
 
@@ -1926,7 +1926,7 @@ func TestDelete1(t *testing.T) {
 
 	schema := catalog.MockSchemaAll(3, 2)
 	schema.Extra.BlockMaxRows = 10
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows))
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows))
 	defer bat.Close()
 	testutil.CreateRelationAndAppend(t, 0, tae, "db", schema, bat, true)
 	var id *common.ID
@@ -2009,7 +2009,7 @@ func TestLogIndex1(t *testing.T) {
 	defer tae.Close()
 	schema := catalog.MockSchemaAll(13, 0)
 	schema.Extra.BlockMaxRows = 10
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows))
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows))
 	defer bat.Close()
 	bats := bat.Split(int(schema.Extra.BlockMaxRows))
 	testutil.CreateRelation(t, tae, "db", schema, true)
@@ -2081,8 +2081,8 @@ func TestCrossDBTxn(t *testing.T) {
 
 	rows1 := schema1.Extra.BlockMaxRows * 5 / 2
 	rows2 := schema1.Extra.BlockMaxRows * 3 / 2
-	bat1 := catalog.MockBatch(schema1, int(rows1))
-	bat2 := catalog.MockBatch(schema2, int(rows2))
+	bat1 := testutils.MockSchemaBatch(schema1, int(rows1))
+	bat2 := testutils.MockSchemaBatch(schema2, int(rows2))
 	defer bat1.Close()
 	defer bat2.Close()
 
@@ -2137,7 +2137,7 @@ func TestSystemDB2(t *testing.T) {
 	schema := catalog.MockSchema(2, 0)
 	schema.Extra.BlockMaxRows = 100
 	schema.Extra.ObjectMaxBlocks = 2
-	bat := catalog.MockBatch(schema, 1000)
+	bat := testutils.MockSchemaBatch(schema, 1000)
 	defer bat.Close()
 
 	rel, err := sysDB.CreateRelation(schema)
@@ -2164,7 +2164,7 @@ func TestSystemDB3(t *testing.T) {
 	schema := catalog.MockSchemaAll(13, 12)
 	schema.Extra.BlockMaxRows = 100
 	schema.Extra.ObjectMaxBlocks = 2
-	bat := catalog.MockBatch(schema, 20)
+	bat := testutils.MockSchemaBatch(schema, 20)
 	defer bat.Close()
 	db, err := txn.GetDatabase(pkgcatalog.MO_CATALOG)
 	assert.NoError(t, err)
@@ -2184,7 +2184,7 @@ func TestScan1(t *testing.T) {
 	schema.Extra.BlockMaxRows = 100
 	schema.Extra.ObjectMaxBlocks = 2
 
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows-1))
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows-1))
 	defer bat.Close()
 	txn, _, rel := testutil.CreateRelationNoCommit(t, tae, testutil.DefaultTestDB, schema, true)
 	err := rel.Append(context.Background(), bat)
@@ -2203,7 +2203,7 @@ func TestDedup(t *testing.T) {
 	schema.Extra.BlockMaxRows = 100
 	schema.Extra.ObjectMaxBlocks = 2
 
-	bat := catalog.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 	defer bat.Close()
 	txn, _, rel := testutil.CreateRelationNoCommit(t, tae, testutil.DefaultTestDB, schema, true)
 	err := rel.Append(context.Background(), bat)
@@ -2225,7 +2225,7 @@ func TestScan2(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 10
 	rows := schema.Extra.BlockMaxRows * 5 / 2
-	bat := catalog.MockBatch(schema, int(rows))
+	bat := testutils.MockSchemaBatch(schema, int(rows))
 	defer bat.Close()
 	bats := bat.Split(2)
 
@@ -2266,7 +2266,7 @@ func TestADA(t *testing.T) {
 	defer tae.Close()
 	schema := catalog.MockSchemaAll(13, 3)
 	schema.Extra.BlockMaxRows = 1000
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 	defer bat.Close()
 
 	// Append to a block
@@ -2371,7 +2371,7 @@ func TestUpdateByFilter(t *testing.T) {
 	tae := testutil.InitTestDB(ctx, ModuleName, t, nil)
 	defer tae.Close()
 	schema := catalog.MockSchemaAll(13, 3)
-	bat := catalog.MockBatch(schema, 100)
+	bat := testutils.MockSchemaBatch(schema, 100)
 	defer bat.Close()
 
 	testutil.CreateRelationAndAppend(t, 0, tae, "db", schema, bat, true)
@@ -2409,7 +2409,7 @@ func TestGetByFilter(t *testing.T) {
 	tae := testutil.InitTestDB(ctx, ModuleName, t, nil)
 	defer tae.Close()
 	schema := catalog.MockSchemaAll(13, 12)
-	bat := catalog.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 	defer bat.Close()
 
 	// Step 1
@@ -2459,7 +2459,7 @@ func TestChaos1(t *testing.T) {
 	schema := catalog.MockSchemaAll(13, 12)
 	schema.Extra.BlockMaxRows = 100000
 	schema.Extra.ObjectMaxBlocks = 2
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 	defer bat.Close()
 
 	testutil.CreateRelation(t, tae, "db", schema, true)
@@ -2543,7 +2543,7 @@ func TestSnapshotIsolation1(t *testing.T) {
 	defer tae.Close()
 	schema := catalog.MockSchemaAll(13, 12)
 	schema.Extra.BlockMaxRows = 100
-	bat := catalog.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 	defer bat.Close()
 	v := bat.Vecs[schema.GetSingleSortKeyIdx()].GetValue(3)
 	filter := handle.NewEQFilter(v)
@@ -2602,7 +2602,7 @@ func TestSnapshotIsolation2(t *testing.T) {
 	defer tae.Close()
 	schema := catalog.MockSchemaAll(13, 12)
 	schema.Extra.BlockMaxRows = 100
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 	defer bat.Close()
 	v := bat.Vecs[schema.GetSingleSortKeyIdx()].GetValue(0)
 	filter := handle.NewEQFilter(v)
@@ -2642,7 +2642,7 @@ func TestReshapeBlocks(t *testing.T) {
 	schema := catalog.MockSchemaAll(1, -1)
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 3
-	bat := catalog.MockBatch(schema, 30)
+	bat := testutils.MockSchemaBatch(schema, 30)
 	defer bat.Close()
 
 	testutil.CreateRelationAndAppend(t, 0, tae, "db", schema, bat, true)
@@ -2716,7 +2716,7 @@ func TestMergeBlocks(t *testing.T) {
 	schema := catalog.MockSchemaAll(1, 0)
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 3
-	bat := catalog.MockBatch(schema, 30)
+	bat := testutils.MockSchemaBatch(schema, 30)
 	defer bat.Close()
 
 	testutil.CreateRelationAndAppend(t, 0, tae, "db", schema, bat, true)
@@ -2801,7 +2801,7 @@ func TestSegDelLogtail(t *testing.T) {
 	schema := catalog.MockSchemaAll(13, -1)
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 3
-	bat := catalog.MockBatch(schema, 30)
+	bat := testutils.MockSchemaBatch(schema, 30)
 	defer bat.Close()
 
 	testutil.CreateRelationAndAppend2(t, 0, tae.DB, "db", schema, bat, true)
@@ -2912,7 +2912,7 @@ func TestMergeblocks2(t *testing.T) {
 	schema.Extra.BlockMaxRows = 3
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 6)
+	bat := testutils.MockSchemaBatch(schema, 6)
 	bats := bat.Split(2)
 	defer bat.Close()
 
@@ -3005,7 +3005,7 @@ func TestMergeBlocksIntoMultipleObjects(t *testing.T) {
 	schema.Extra.BlockMaxRows = 3
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 12)
+	bat := testutils.MockSchemaBatch(schema, 12)
 	bats := bat.Split(2)
 	defer bat.Close()
 
@@ -3118,7 +3118,7 @@ func TestMergeEmptyBlocks(t *testing.T) {
 	schema.Extra.BlockMaxRows = 3
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 6)
+	bat := testutils.MockSchemaBatch(schema, 6)
 	bats := bat.Split(2)
 	defer bat.Close()
 
@@ -3169,7 +3169,7 @@ func TestDelete2(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 5)
+	bat := testutils.MockSchemaBatch(schema, 5)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 
@@ -3194,7 +3194,7 @@ func TestNull1(t *testing.T) {
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
 
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows*3+1))
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows*3+1))
 	defer bat.Close()
 	bats := bat.Split(4)
 	// bats are windows of bat: update a copy
@@ -3319,7 +3319,7 @@ func TestTruncate(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows*5+1))
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows*5+1))
 	defer bat.Close()
 	bats := bat.Split(20)
 	tae.CreateRelAndAppend(bats[0], true)
@@ -3365,7 +3365,7 @@ func TestGetColumnData(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 39)
+	bat := testutils.MockSchemaBatch(schema, 39)
 	bats := bat.Split(4)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bats[0], true)
@@ -3431,7 +3431,7 @@ func TestCompactBlk1(t *testing.T) {
 	schema.Extra.BlockMaxRows = 5
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 5)
+	bat := testutils.MockSchemaBatch(schema, 5)
 	bats := bat.Split(5)
 	defer bat.Close()
 
@@ -3510,7 +3510,7 @@ func TestCompactBlk2(t *testing.T) {
 	schema.Extra.BlockMaxRows = 5
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 5)
+	bat := testutils.MockSchemaBatch(schema, 5)
 	bats := bat.Split(5)
 	defer bat.Close()
 
@@ -3598,7 +3598,7 @@ func TestCompactblk3(t *testing.T) {
 	schema.Extra.BlockMaxRows = 5
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 3)
+	bat := testutils.MockSchemaBatch(schema, 3)
 	defer bat.Close()
 
 	tae.CreateRelAndAppend(bat, true)
@@ -3656,7 +3656,7 @@ func TestImmutableIndexInAblk(t *testing.T) {
 	schema.Extra.BlockMaxRows = 5
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 5)
+	bat := testutils.MockSchemaBatch(schema, 5)
 	bats := bat.Split(5)
 	defer bat.Close()
 
@@ -3741,7 +3741,7 @@ func TestDelete3(t *testing.T) {
 	tae.BindSchema(schema)
 	// rows := int(schema.Extra.BlockMaxRows * 1)
 	rows := int(schema.Extra.BlockMaxRows*3) + 1
-	bat := catalog.MockBatch(schema, rows)
+	bat := testutils.MockSchemaBatch(schema, rows)
 
 	tae.CreateRelAndAppend(bat, true)
 	tae.CheckRowsByScan(rows, false)
@@ -3821,7 +3821,7 @@ func newFlushTransferScenario(
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 31)
+	bat := testutils.MockSchemaBatch(schema, 31)
 	tae.CreateRelAndAppend(bat, true)
 	bat.Close()
 
@@ -4016,7 +4016,7 @@ func TestTombstoneMergeKeepsTargetDroppedAfterSnapshot(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
-	rows := catalog.MockBatch(schema, 10)
+	rows := testutils.MockSchemaBatch(schema, 10)
 	defer rows.Close()
 	tae.CreateRelAndAppend(rows, true)
 
@@ -4101,7 +4101,7 @@ func TestTransferredTombstonesSyncFailureRollsBack(t *testing.T) {
 	schema := catalog.MockSchemaAll(2, 1)
 	schema.Extra.BlockMaxRows = 10
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, rows)
+	bat := testutils.MockSchemaBatch(schema, rows)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 	tae.CompactBlocks(true)
@@ -4188,9 +4188,9 @@ func TestTransferredTombstonesPublishedBeforeConflictRollBack(t *testing.T) {
 	schema := catalog.MockSchemaAll(2, 1)
 	schema.Extra.BlockMaxRows = 10
 	tae.BindSchema(schema)
-	base := containers.MockBatchWithAttrsAndOffset(schema.Types(), schema.Attrs(), 100, 0)
+	base := testutils.MockBatchWithAttrsAndOffset(schema.Types(), schema.Attrs(), 100, 0)
 	defer base.Close()
-	candidate := containers.MockBatchWithAttrsAndOffset(schema.Types(), schema.Attrs(), 1, 100)
+	candidate := testutils.MockBatchWithAttrsAndOffset(schema.Types(), schema.Attrs(), 1, 100)
 	defer candidate.Close()
 	tae.CreateRelAndAppend(base, true)
 	tae.CompactBlocks(true)
@@ -4257,7 +4257,7 @@ func TestV9FlushPreservesRowIDAcrossAbortHole(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
-	rows := catalog.MockBatch(schema, 4)
+	rows := testutils.MockSchemaBatch(schema, 4)
 	defer rows.Close()
 	first := rows.CloneWindow(0, 1)
 	defer first.Close()
@@ -4363,7 +4363,7 @@ func TestV9PersistedTombstoneContainsSkipsRollback(t *testing.T) {
 	schema := catalog.MockSchemaAll(3, 2)
 	schema.Extra.BlockMaxRows = 10
 	tae.BindSchema(schema)
-	rows := catalog.MockBatch(schema, 2)
+	rows := testutils.MockSchemaBatch(schema, 2)
 	defer rows.Close()
 	tae.CreateRelAndAppend(rows, true)
 
@@ -4424,7 +4424,7 @@ func TestIncrementalDedupIgnoresOldRowsInTNRewrite(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows*3)+1)
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows*3)+1)
 	defer bat.Close()
 
 	tae.CreateRelAndAppend(bat, true)
@@ -4468,7 +4468,7 @@ func TestIncrementalDedupChecksCNCreatedObject(t *testing.T) {
 	tae.BindSchema(schema)
 	testutil.CreateRelation(t, tae.DB, "db", schema, true)
 
-	bat := catalog.MockBatch(schema, 31)
+	bat := testutils.MockSchemaBatch(schema, 31)
 	defer bat.Close()
 
 	objectID := objectio.NewObjectid()
@@ -4510,7 +4510,7 @@ func TestStrictDedupIgnoresOldRowsInTNRewrite(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows*3)+1)
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows*3)+1)
 	defer bat.Close()
 
 	tae.CreateRelAndAppend(bat, true)
@@ -4560,7 +4560,7 @@ func TestDedupDetectsConcurrentRowAfterTNRewrite(t *testing.T) {
 			schema.Extra.BlockMaxRows = 10
 			schema.Extra.ObjectMaxBlocks = 2
 			tae.BindSchema(schema)
-			bat := catalog.MockBatch(schema, 64)
+			bat := testutils.MockSchemaBatch(schema, 64)
 			defer bat.Close()
 			oldRows := bat.CloneWindow(0, 31)
 			defer oldRows.Close()
@@ -4749,11 +4749,11 @@ func TestTruncateZonemap(t *testing.T) {
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
 
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows*2+9))  // 2.9 blocks
-	minv := mockBytes(0, 35)                                              // 0x00000000
-	trickyMinv := mockBytes(0, 33)                                        // smaller than minv, not in mut index but in immut index
-	maxv := mockBytes(0xff, 35, Mod{0, 0x61}, Mod{1, 0x62}, Mod{2, 0x63}) // abc0xff0xff...
-	trickyMaxv := []byte("abd")                                           // bigger than maxv, not in mut index but in immut index
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows*2+9)) // 2.9 blocks
+	minv := mockBytes(0, 35)                                                     // 0x00000000
+	trickyMinv := mockBytes(0, 33)                                               // smaller than minv, not in mut index but in immut index
+	maxv := mockBytes(0xff, 35, Mod{0, 0x61}, Mod{1, 0x62}, Mod{2, 0x63})        // abc0xff0xff...
+	trickyMaxv := []byte("abd")                                                  // bigger than maxv, not in mut index but in immut index
 	containers.UpdateValue(bat.Vecs[12], uint32(8), maxv, false, bat.Vecs[12].MPool())
 	containers.UpdateValue(bat.Vecs[12], uint32(11), minv, false, bat.Vecs[12].MPool())
 	containers.UpdateValue(bat.Vecs[12], uint32(22), []byte("abcc"), false, bat.Vecs[12].MPool())
@@ -4897,7 +4897,7 @@ func TestMultiTenantMoCatalogOps(t *testing.T) {
 	tae.BindSchema(schema11)
 	tae.BindTenantID(1)
 
-	bat1 := catalog.MockBatch(schema11, int(schema11.Extra.BlockMaxRows*2+9))
+	bat1 := testutils.MockSchemaBatch(schema11, int(schema11.Extra.BlockMaxRows*2+9))
 	tae.CreateRelAndAppend(bat1, true)
 	// pretend 'mo_users'
 	s = catalog.MockSchemaAll(1, 0)
@@ -4916,7 +4916,7 @@ func TestMultiTenantMoCatalogOps(t *testing.T) {
 	tae.BindSchema(schema21)
 	tae.BindTenantID(2)
 
-	bat2 := catalog.MockBatch(schema21, int(schema21.Extra.BlockMaxRows*3+5))
+	bat2 := testutils.MockSchemaBatch(schema21, int(schema21.Extra.BlockMaxRows*3+5))
 	tae.CreateRelAndAppend(bat2, true)
 	txn21, sysDB := tae.GetDB(pkgcatalog.MO_CATALOG)
 	s = catalog.MockSchemaAll(1, 0)
@@ -4967,7 +4967,7 @@ func TestGetLastAppender(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 14)
+	bat := testutils.MockSchemaBatch(schema, 14)
 	bats := bat.Split(2)
 
 	tae.CreateRelAndAppend(bats[0], true)
@@ -4998,7 +4998,7 @@ func TestCollectInsert(t *testing.T) {
 	schema := catalog.MockSchemaAll(1, -1)
 	schema.Extra.BlockMaxRows = 20
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 12)
+	bat := testutils.MockSchemaBatch(schema, 12)
 	bats := bat.Split(4)
 
 	tae.CreateRelAndAppend(bats[0], true)
@@ -5079,7 +5079,7 @@ func TestAppendnode(t *testing.T) {
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
 	appendCnt := 20
-	bat := catalog.MockBatch(schema, appendCnt)
+	bat := testutils.MockSchemaBatch(schema, appendCnt)
 	bats := bat.Split(appendCnt)
 
 	tae.CreateRelAndAppend(bats[0], true)
@@ -5123,7 +5123,7 @@ func TestTxnIdempotent(t *testing.T) {
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
 	appendCnt := 20
-	bat := catalog.MockBatch(schema, appendCnt)
+	bat := testutils.MockSchemaBatch(schema, appendCnt)
 	bats := bat.Split(appendCnt)
 
 	var wg sync.WaitGroup
@@ -5165,7 +5165,7 @@ func TestWatchDirty(t *testing.T) {
 	schema.Name = "testtest"
 	tae.BindSchema(schema)
 	appendCnt := 200
-	bat := catalog.MockBatch(schema, appendCnt)
+	bat := testutils.MockSchemaBatch(schema, appendCnt)
 	bats := bat.Split(appendCnt)
 
 	tae.CreateRelAndAppend(bats[0], true)
@@ -5220,7 +5220,7 @@ func TestDirtyWatchRace(t *testing.T) {
 	schema.Extra.ObjectMaxBlocks = 5
 	tae.BindSchema(schema)
 
-	tae.CreateRelAndAppend(catalog.MockBatch(schema, 1), true)
+	tae.CreateRelAndAppend(testutils.MockSchemaBatch(schema, 1), true)
 
 	visitor := &catalog.LoopProcessor{}
 	watcher := logtail.NewDirtyCollector(tae.LogtailMgr, opts.Clock, tae.Catalog, visitor)
@@ -5231,7 +5231,7 @@ func TestDirtyWatchRace(t *testing.T) {
 		txn, _ := tae.StartTxn(nil)
 		db, _ := txn.GetDatabase("db")
 		tbl, _ := db.GetRelationByName("test")
-		tbl.Append(context.Background(), catalog.MockBatch(schema, 1))
+		tbl.Append(context.Background(), testutils.MockSchemaBatch(schema, 1))
 		assert.NoError(t, txn.Commit(context.Background()))
 		wg.Done()
 	}
@@ -5272,7 +5272,7 @@ func TestBlockRead(t *testing.T) {
 			schema.Extra.BlockMaxRows = 20
 			schema.Extra.ObjectMaxBlocks = 2
 			tae.BindSchema(schema)
-			bat := catalog.MockBatch(schema, 40)
+			bat := testutils.MockSchemaBatch(schema, 40)
 
 			tae.CreateRelAndAppend(bat, true)
 
@@ -5410,7 +5410,7 @@ func TestBlockRead2(t *testing.T) {
 			schema.Extra.BlockMaxRows = 20
 			schema.Extra.ObjectMaxBlocks = 2
 			tae.BindSchema(schema)
-			bat := catalog.MockBatch(schema, 40)
+			bat := testutils.MockSchemaBatch(schema, 40)
 
 			tae.CreateRelAndAppend(bat, true)
 			tae.CompactBlocks(false)
@@ -5557,7 +5557,7 @@ func TestCompactDeltaBlk(t *testing.T) {
 	schema.Extra.BlockMaxRows = 6
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 5)
+	bat := testutils.MockSchemaBatch(schema, 5)
 
 	tae.CreateRelAndAppend(bat, true)
 
@@ -5644,7 +5644,7 @@ func TestFlushTable(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 21)
+	bat := testutils.MockSchemaBatch(schema, 21)
 	defer bat.Close()
 
 	tae.CreateRelAndAppend(bat, true)
@@ -5690,7 +5690,7 @@ func TestReadCheckpoint(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 21)
+	bat := testutils.MockSchemaBatch(schema, 21)
 	defer bat.Close()
 
 	tae.CreateRelAndAppend(bat, true)
@@ -5777,7 +5777,7 @@ func TestICKPPreservesTableIDHistoryWhileGCKPIntentIsPending(t *testing.T) {
 
 	schema := catalog.MockSchemaAll(2, 1)
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 4)
+	bat := testutils.MockSchemaBatch(schema, 4)
 	t.Cleanup(bat.Close)
 	tae.CreateRelAndAppend2(bat, true)
 
@@ -5833,7 +5833,7 @@ func TestICKPPreservesTableIDHistoryWhileGCKPIntentIsPending(t *testing.T) {
 		return ok && waiters == 1
 	}, testutil.TestCheckpointTimeout, 10*time.Millisecond)
 
-	secondBat := catalog.MockBatch(schema, 4)
+	secondBat := testutils.MockSchemaBatch(schema, 4)
 	for i := 0; i < secondBat.Length(); i++ {
 		containers.UpdateValue(secondBat.Vecs[1], uint32(i), int16(i+10), false, secondBat.Vecs[1].MPool())
 	}
@@ -5895,7 +5895,7 @@ func TestReplacementChecksConcurrentDestinationKey(t *testing.T) {
 	schema.AppendCol("offset", types.T_uint32.ToType())
 	schema.Finalize(false)
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 2)
+	bat := testutils.MockSchemaBatch(schema, 2)
 	defer bat.Close()
 	old := bat.CloneWindow(0, 1)
 	defer old.Close()
@@ -5937,7 +5937,7 @@ func TestReplacementRejectsCompetingPredecessor(t *testing.T) {
 			schema.AppendCol("offset", types.T_uint32.ToType())
 			schema.Finalize(false)
 			tae.BindSchema(schema)
-			bat := catalog.MockBatch(schema, 1)
+			bat := testutils.MockSchemaBatch(schema, 1)
 			defer bat.Close()
 			containers.UpdateValue(bat.Vecs[1], uint32(0), uint32(0), false, bat.Vecs[1].MPool())
 			tae.CreateRelAndAppend2(bat, true)
@@ -6018,7 +6018,7 @@ func TestDelete4(t *testing.T) {
 	schema.Extra.BlockMaxRows = 50
 	schema.Extra.ObjectMaxBlocks = 5
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 	containers.UpdateValue(bat.Vecs[1], uint32(0), uint32(0), false, bat.Vecs[1].MPool())
 	defer bat.Close()
 	// Persist the system-catalog rows as well as the user row. Without them a
@@ -6172,7 +6172,7 @@ func TestGetActiveRow(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 	defer bat.Close()
 
 	tae.CreateRelAndAppend(bat, true)
@@ -6215,7 +6215,7 @@ func TestTransfer(t *testing.T) {
 	schema.Extra.ObjectMaxBlocks = 10
 	tae.BindSchema(schema)
 
-	bat := catalog.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 	defer bat.Close()
 
 	tae.CreateRelAndAppend(bat, true)
@@ -6257,7 +6257,7 @@ func TestTransfer2(t *testing.T) {
 	schema.Extra.ObjectMaxBlocks = 10
 	tae.BindSchema(schema)
 
-	bat := catalog.MockBatch(schema, 200)
+	bat := testutils.MockSchemaBatch(schema, 200)
 	defer bat.Close()
 
 	tae.CreateRelAndAppend(bat, true)
@@ -6296,7 +6296,7 @@ func TestMergeBlocks3(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 5
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 100)
+	bat := testutils.MockSchemaBatch(schema, 100)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 
@@ -6400,7 +6400,7 @@ func TestTransfer3(t *testing.T) {
 	schema.Extra.ObjectMaxBlocks = 10
 	tae.BindSchema(schema)
 
-	bat := catalog.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 	defer bat.Close()
 
 	tae.CreateRelAndAppend(bat, true)
@@ -6438,7 +6438,7 @@ func TestUpdate(t *testing.T) {
 	schema.Extra.ObjectMaxBlocks = 4
 	tae.BindSchema(schema)
 
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 	defer bat.Close()
 	containers.UpdateValue(bat.Vecs[2], uint32(0), int32(0), false, bat.Vecs[2].MPool())
 
@@ -6509,7 +6509,7 @@ func TestCollectDeletesAfterCKP(t *testing.T) {
 	schema.Extra.ObjectMaxBlocks = 20
 	tae.BindSchema(schema)
 
-	bat := catalog.MockBatch(schema, 400)
+	bat := testutils.MockSchemaBatch(schema, 400)
 	// write only one block by apply metaloc
 	nobjid := objectio.NewObjectid()
 	objName1 := objectio.BuildObjectNameWithObjectID(&nobjid)
@@ -6599,7 +6599,7 @@ func TestAppendBat(t *testing.T) {
 	var wg sync.WaitGroup
 
 	schema := catalog.MockSchema(7, 2)
-	bat := catalog.MockBatch(schema, 1000)
+	bat := testutils.MockSchemaBatch(schema, 1000)
 	defer bat.Close()
 
 	run := func() {
@@ -6899,7 +6899,7 @@ func TestAlterFakePk(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
-	bats := catalog.MockBatch(schema, 12).Split(3)
+	bats := testutils.MockSchemaBatch(schema, 12).Split(3)
 	tae.CreateRelAndAppend(bats[0], true)
 
 	var did, tid uint64
@@ -7096,7 +7096,7 @@ func TestAutoIncrEpochCommitFence(t *testing.T) {
 		t.Helper()
 		txn, rel := testutil.GetDefaultRelation(t, tae, schema.Name)
 		require.NoError(t, rel.(autoIncrEpochSetter).SetAutoIncrEpoch(version))
-		bat := catalog.MockBatch(schema, 1)
+		bat := testutils.MockSchemaBatch(schema, 1)
 		t.Cleanup(bat.Close)
 		require.NoError(t, rel.Append(ctx, bat))
 		return txn
@@ -7143,7 +7143,7 @@ func TestAutoIncrEpochCommitFence(t *testing.T) {
 		defer tae.Close()
 		txn, rel := testutil.GetDefaultRelation(t, tae, schema.Name)
 		require.NoError(t, rel.(autoIncrEpochSetter).SetAutoIncrEpoch(version))
-		bat := containers.MockBatchWithAttrsAndOffset(schema.Types(), schema.Attrs(), 1, 0)
+		bat := testutils.MockBatchWithAttrsAndOffset(schema.Types(), schema.Attrs(), 1, 0)
 		defer bat.Close()
 		require.NoError(t, rel.Append(ctx, bat))
 		_, _, err := rel.GetByFilter(ctx, handle.NewEQFilter(bat.Vecs[schema.GetSingleSortKeyIdx()].GetValue(0)))
@@ -7160,7 +7160,7 @@ func TestAutoIncrEpochCommitFence(t *testing.T) {
 		localEpoch := rel.Schema(false).(*catalog.Schema).Extra.AutoIncrEpoch
 		require.Equal(t, version+1, localEpoch)
 		require.NoError(t, rel.(autoIncrEpochSetter).SetAutoIncrEpoch(localEpoch))
-		bat := containers.MockBatchWithAttrsAndOffset(schema.Types(), schema.Attrs(), 1, 0)
+		bat := testutils.MockBatchWithAttrsAndOffset(schema.Types(), schema.Attrs(), 1, 0)
 		defer bat.Close()
 		require.NoError(t, rel.Append(ctx, bat))
 		_, _, err := rel.GetByFilter(ctx, handle.NewEQFilter(bat.Vecs[schema.GetSingleSortKeyIdx()].GetValue(0)))
@@ -7173,14 +7173,14 @@ func TestAutoIncrEpochCommitFence(t *testing.T) {
 		defer tae.Close()
 		txn, rel := testutil.GetDefaultRelation(t, tae, schema.Name)
 		require.NoError(t, rel.(autoIncrEpochSetter).SetAutoIncrEpoch(version))
-		before := containers.MockBatchWithAttrsAndOffset(schema.Types(), schema.Attrs(), 1, 0)
+		before := testutils.MockBatchWithAttrsAndOffset(schema.Types(), schema.Attrs(), 1, 0)
 		defer before.Close()
 		require.NoError(t, rel.Append(ctx, before))
 		require.NoError(t, rel.AlterTable(ctx, api.NewUpdateAutoIncrementReq(0, rel.ID(), 20, version+1)))
 		localEpoch := rel.Schema(false).(*catalog.Schema).Extra.AutoIncrEpoch
 		require.Equal(t, version+1, localEpoch)
 		require.NoError(t, rel.(autoIncrEpochSetter).SetAutoIncrEpoch(localEpoch))
-		after := containers.MockBatchWithAttrsAndOffset(schema.Types(), schema.Attrs(), 1, 10)
+		after := testutils.MockBatchWithAttrsAndOffset(schema.Types(), schema.Attrs(), 1, 10)
 		defer after.Close()
 		require.NoError(t, rel.Append(ctx, after))
 		_, _, err := rel.GetByFilter(ctx, handle.NewEQFilter(before.Vecs[schema.GetSingleSortKeyIdx()].GetValue(0)))
@@ -7276,7 +7276,7 @@ func TestAlterColumnAndFreeze(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
-	bats := catalog.MockBatch(schema, 8).Split(2)
+	bats := testutils.MockSchemaBatch(schema, 8).Split(2)
 	tae.CreateRelAndAppend(bats[0], true)
 
 	{
@@ -7332,7 +7332,7 @@ func TestAlterColumnAndFreeze(t *testing.T) {
 
 	txn, rel = tae.GetRelation()
 	schema1 := rel.Schema(false).(*catalog.Schema)
-	bats = catalog.MockBatch(schema1, 16).Split(4)
+	bats = testutils.MockSchemaBatch(schema1, 16).Split(4)
 	assert.Error(t, rel.Append(context.Background(), bats[0])) // dup error
 	assert.NoError(t, rel.Append(context.Background(), bats[1]))
 	require.NoError(t, txn.Commit(context.Background()))
@@ -7381,7 +7381,7 @@ func TestAlterColumnAndFreeze(t *testing.T) {
 
 	txn, rel = tae.GetRelation()
 	schema2 := rel.Schema(false).(*catalog.Schema)
-	bats = catalog.MockBatch(schema2, 20).Split(5)
+	bats = testutils.MockSchemaBatch(schema2, 20).Split(5)
 	assert.NoError(t, rel.Append(context.Background(), bats[4])) // new 4th block and append 4 blocks
 
 	testutil.CheckAllColRowsByScan(t, rel, 20, true)
@@ -7449,7 +7449,7 @@ func TestGlobalCheckpoint1(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 400)
+	bat := testutils.MockSchemaBatch(schema, 400)
 
 	tae.CreateRelAndAppend2(bat, true)
 
@@ -7503,7 +7503,7 @@ func TestAppendAndGC(t *testing.T) {
 		assert.Nil(t, err)
 		assert.Nil(t, txn.Commit(context.Background()))
 	}
-	bat := catalog.MockBatch(schema1, int(schema1.Extra.BlockMaxRows*10-1))
+	bat := testutils.MockSchemaBatch(schema1, int(schema1.Extra.BlockMaxRows*10-1))
 	defer bat.Close()
 	bats := bat.Split(bat.Length())
 
@@ -7567,7 +7567,7 @@ func TestAppendAndGC2(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, txn.Commit(ctx))
 	}
-	bat := catalog.MockBatch(schema1, int(schema1.Extra.BlockMaxRows*10-1))
+	bat := testutils.MockSchemaBatch(schema1, int(schema1.Extra.BlockMaxRows*10-1))
 	defer bat.Close()
 	bats := bat.Split(bat.Length())
 
@@ -7832,7 +7832,7 @@ func TestSnapshotGC(t *testing.T) {
 	testutil.WaitAllCheckpointsFinished(t, db)
 	db.DiskCleaner.GetCleaner().SetTid(rel3.ID())
 	db.DiskCleaner.GetCleaner().DisableGC()
-	bat := catalog.MockBatch(schema1, int(schema1.Extra.BlockMaxRows*10-1))
+	bat := testutils.MockSchemaBatch(schema1, int(schema1.Extra.BlockMaxRows*10-1))
 	defer bat.Close()
 	bats := bat.Split(bat.Length())
 
@@ -8188,7 +8188,7 @@ func TestPitrMeta(t *testing.T) {
 		}
 	}
 	appendPitr("mo_catalog", rel3.ID())
-	bat := catalog.MockBatch(schema1, int(schema1.Extra.BlockMaxRows*10-1))
+	bat := testutils.MockSchemaBatch(schema1, int(schema1.Extra.BlockMaxRows*10-1))
 	defer bat.Close()
 	bats := bat.Split(bat.Length())
 	pool, err := ants.NewPool(20)
@@ -8454,7 +8454,7 @@ func TestIscpMeta(t *testing.T) {
 	appendIscpRecord(1, testTableID, "account1_backup", 3001, ts6.ToString(), false)
 
 	// Insert test data into the test table
-	testBat := catalog.MockBatch(testSchema, int(testSchema.Extra.BlockMaxRows*5-1))
+	testBat := testutils.MockSchemaBatch(testSchema, int(testSchema.Extra.BlockMaxRows*5-1))
 	defer testBat.Close()
 	testBats := testBat.Split(testBat.Length())
 
@@ -8608,7 +8608,7 @@ func TestMergeGC(t *testing.T) {
 	}
 	db.DiskCleaner.GetCleaner().SetTid(rel3.ID())
 	db.DiskCleaner.GetCleaner().DisableGC()
-	bat := catalog.MockBatch(schema1, int(schema1.Extra.BlockMaxRows*10-1))
+	bat := testutils.MockSchemaBatch(schema1, int(schema1.Extra.BlockMaxRows*10-1))
 	defer bat.Close()
 	bats := bat.Split(bat.Length())
 
@@ -8689,7 +8689,7 @@ func TestCkpLeak(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, txn.Commit(context.Background()))
 	}
-	bat := catalog.MockBatch(schema1, int(schema1.Extra.BlockMaxRows*10-1))
+	bat := testutils.MockSchemaBatch(schema1, int(schema1.Extra.BlockMaxRows*10-1))
 	defer bat.Close()
 	bats := bat.Split(bat.Length())
 
@@ -8786,7 +8786,7 @@ func TestGlobalCheckpoint2(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 40)
+	bat := testutils.MockSchemaBatch(schema, 40)
 
 	fault.Enable()
 	defer fault.Disable()
@@ -8888,7 +8888,7 @@ func TestGlobalCheckpoint5(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 60)
+	bat := testutils.MockSchemaBatch(schema, 60)
 	bats := bat.Split(3)
 
 	txn, err := tae.StartTxn(nil)
@@ -9548,7 +9548,7 @@ func TestGCCatalog2(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 33)
+	bat := testutils.MockSchemaBatch(schema, 33)
 
 	var lastAppendableCount atomic.Int64
 	checkCompactAndGCFn := func() bool {
@@ -9604,7 +9604,7 @@ func TestGCCatalog3(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 33)
+	bat := testutils.MockSchemaBatch(schema, 33)
 
 	var lastDBCount atomic.Int64
 	checkCompactAndGCFn := func() bool {
@@ -9670,7 +9670,7 @@ func TestForceCheckpoint(t *testing.T) {
 	schema.Extra.BlockMaxRows = 5
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 50)
+	bat := testutils.MockSchemaBatch(schema, 50)
 
 	tae.CreateRelAndAppend(bat, true)
 	err = tae.BGFlusher.ForceFlushWithInterval(context.Background(), tae.TxnMgr.Now(), time.Millisecond*10)
@@ -9721,7 +9721,7 @@ func TestForceCheckpointWithFullyReservedWAL(t *testing.T) {
 
 	schema := catalog.MockSchemaAll(18, 2)
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 
@@ -9796,7 +9796,7 @@ func TestLogailAppend(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
-	batch := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows*uint32(schema.Extra.ObjectMaxBlocks)-1))
+	batch := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows*uint32(schema.Extra.ObjectMaxBlocks)-1))
 	//create database, create table, append
 	tae.CreateRelAndAppend(batch, true)
 	//delete
@@ -9825,7 +9825,7 @@ func TestSnapshotLag1(t *testing.T) {
 	schema.Extra.ObjectMaxBlocks = 10
 	tae.BindSchema(schema)
 
-	data := catalog.MockBatch(schema, 20)
+	data := testutils.MockSchemaBatch(schema, 20)
 	defer data.Close()
 
 	bats := data.Split(4)
@@ -9861,7 +9861,7 @@ func TestMarshalPartioned(t *testing.T) {
 	schema.Partitioned = 1
 	tae.BindSchema(schema)
 
-	data := catalog.MockBatch(schema, 20)
+	data := testutils.MockSchemaBatch(schema, 20)
 	defer data.Close()
 
 	bats := data.Split(4)
@@ -9912,7 +9912,7 @@ func TestDedup2(t *testing.T) {
 		// while avoiding the quadratic 50-row stress volume in the short suite.
 		count = int(schema.Extra.BlockMaxRows*schema.Extra.ObjectMaxBlocks) + 1
 	}
-	data := catalog.MockBatch(schema, count)
+	data := testutils.MockSchemaBatch(schema, count)
 	defer data.Close()
 	datas := data.Split(count)
 
@@ -9941,7 +9941,7 @@ func TestCompactLargeTable(t *testing.T) {
 	schema.Partitioned = 1
 	tae.BindSchema(schema)
 
-	data := catalog.MockBatch(schema, 10)
+	data := testutils.MockSchemaBatch(schema, 10)
 
 	tae.CreateRelAndAppend2(data, true)
 
@@ -9970,7 +9970,7 @@ func TestCommitS3Blocks(t *testing.T) {
 	schema.Partitioned = 1
 	tae.BindSchema(schema)
 
-	data := catalog.MockBatch(schema, 200)
+	data := testutils.MockSchemaBatch(schema, 200)
 	datas := data.Split(10)
 	tae.CreateRelAndAppend(datas[0], true)
 	datas = datas[1:]
@@ -10021,7 +10021,7 @@ func TestDedupSnapshot1(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 3
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 	tae.CreateRelAndAppend(bat, true)
 
 	targetLSN := tae.Wal.GetLSNWatermark()
@@ -10052,7 +10052,7 @@ func TestDedupSnapshot2(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 3
 	tae.BindSchema(schema)
-	data := catalog.MockBatch(schema, 200)
+	data := testutils.MockSchemaBatch(schema, 200)
 	testutil.CreateRelation(t, tae.DB, "db", schema, true)
 
 	nobjid := objectio.NewObjectid()
@@ -10114,7 +10114,7 @@ func TestDedupSnapshot3(t *testing.T) {
 
 	totalRows := 100
 
-	bat := catalog.MockBatch(schema, int(totalRows))
+	bat := testutils.MockSchemaBatch(schema, int(totalRows))
 	bats := bat.Split(totalRows)
 	var wg sync.WaitGroup
 	pool, _ := ants.NewPool(80)
@@ -10177,7 +10177,7 @@ func TestSoftDeleteRollback(t *testing.T) {
 	schema.Extra.BlockMaxRows = 20
 	schema.Name = "testtable"
 	tae.BindSchema(schema)
-	bats := catalog.MockBatch(schema, 100).Split(2)
+	bats := testutils.MockSchemaBatch(schema, 100).Split(2)
 	bat := bats[0]
 	defer bat.Close()
 	defer bats[1].Close()
@@ -10224,7 +10224,7 @@ func TestDeduplication(t *testing.T) {
 	testutil.CreateRelation(t, tae.DB, "db", schema, true)
 
 	rows := 10
-	bat := catalog.MockBatch(schema, rows)
+	bat := testutils.MockSchemaBatch(schema, rows)
 	bats := bat.Split(rows)
 
 	ObjectIDs := make([]types.Objectid, 2)
@@ -10299,7 +10299,7 @@ func TestRW(t *testing.T) {
 	schema := catalog.MockSchemaAll(5, 2)
 	schema.Extra.BlockMaxRows = uint32(rows)
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, rows)
+	bat := testutils.MockSchemaBatch(schema, rows)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 
@@ -10353,7 +10353,7 @@ func TestReplayDeletes(t *testing.T) {
 	schema := catalog.MockSchemaAll(2, 1)
 	schema.Extra.BlockMaxRows = 50
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, rows)
+	bat := testutils.MockSchemaBatch(schema, rows)
 	defer bat.Close()
 	bats := bat.Split(5)
 	tae.CreateRelAndAppend(bats[0], true)
@@ -10390,7 +10390,7 @@ func TestApplyDeltalocation1(t *testing.T) {
 	schema := catalog.MockSchemaAll(2, 1)
 	schema.Extra.BlockMaxRows = 10
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, rows)
+	bat := testutils.MockSchemaBatch(schema, rows)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 
@@ -10442,7 +10442,7 @@ func TestApplyDeltalocation2(t *testing.T) {
 	schema := catalog.MockSchemaAll(2, 1)
 	schema.Extra.BlockMaxRows = 10
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, rows)
+	bat := testutils.MockSchemaBatch(schema, rows)
 	bats := bat.Split(10)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
@@ -10505,7 +10505,7 @@ func TestApplyDeltalocation3(t *testing.T) {
 	schema := catalog.MockSchemaAll(2, 1)
 	schema.Extra.BlockMaxRows = 10
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, rows)
+	bat := testutils.MockSchemaBatch(schema, rows)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 	tae.CompactBlocks(false)
@@ -10564,7 +10564,7 @@ func TestApplyDeltalocation4(t *testing.T) {
 	schema := catalog.MockSchemaAll(2, 1)
 	schema.Extra.BlockMaxRows = 10
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, rows)
+	bat := testutils.MockSchemaBatch(schema, rows)
 	defer bat.Close()
 	bats := bat.Split(rows)
 	tae.CreateRelAndAppend(bat, true)
@@ -10604,7 +10604,7 @@ func TestReplayPersistedDelete(t *testing.T) {
 	schema := catalog.MockSchemaAll(2, 1)
 	schema.Extra.BlockMaxRows = 10
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, rows)
+	bat := testutils.MockSchemaBatch(schema, rows)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 	tae.CompactBlocks(false)
@@ -10658,7 +10658,7 @@ func TestSnapshotCheckpoint(t *testing.T) {
 				assert.Nil(t, err)
 				assert.Nil(t, txn.Commit(context.Background()))
 			}
-			bat := catalog.MockBatch(schema1, int(schema1.Extra.BlockMaxRows*10-1))
+			bat := testutils.MockSchemaBatch(schema1, int(schema1.Extra.BlockMaxRows*10-1))
 			defer bat.Close()
 			bats := bat.Split(bat.Length())
 
@@ -10760,7 +10760,7 @@ func TestEstimateMemSize(t *testing.T) {
 	schema50rowSize := 0
 	{
 		tae.BindSchema(schema)
-		bat := catalog.MockBatch(schema, 50)
+		bat := testutils.MockSchemaBatch(schema, 50)
 		testutil.CreateRelationAndAppend(t, 0, tae.DB, "db", schema, bat, true)
 		txn, rel := tae.GetRelation()
 		blk := testutil.GetOneBlockMeta(rel)
@@ -10784,7 +10784,7 @@ func TestEstimateMemSize(t *testing.T) {
 
 	{
 		tae.BindSchema(schemaBig)
-		bat := catalog.MockBatch(schemaBig, 50)
+		bat := testutils.MockSchemaBatch(schemaBig, 50)
 		testutil.CreateRelationAndAppend(t, 0, tae.DB, "db", schemaBig, bat, false)
 		txn, rel := tae.GetRelation()
 		blk := testutil.GetOneBlockMeta(rel)
@@ -10824,7 +10824,7 @@ func TestColumnCount(t *testing.T) {
 	schema := catalog.MockSchemaAll(2, 1)
 	schema.Extra.BlockMaxRows = 50
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 	defer bat.Close()
 
 	tae.CreateRelAndAppend(bat, true)
@@ -10860,7 +10860,7 @@ func TestCollectDeletesInRange1(t *testing.T) {
 	schema := catalog.MockSchemaAll(2, 1)
 	schema.Extra.BlockMaxRows = 50
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 2)
+	bat := testutils.MockSchemaBatch(schema, 2)
 	defer bat.Close()
 
 	tae.CreateRelAndAppend(bat, true)
@@ -10892,7 +10892,7 @@ func TestCollectDeletesInRangeWithActiveTombstoneDrop(t *testing.T) {
 	defer tae.Close()
 	schema := catalog.MockSchemaAll(2, 1)
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 2)
+	bat := testutils.MockSchemaBatch(schema, 2)
 	defer bat.Close()
 
 	tae.CreateRelAndAppend(bat, true)
@@ -10938,7 +10938,7 @@ func TestCollectDeletesInRangeWithUninitializedTombstoneZoneMap(t *testing.T) {
 	defer engine.Close()
 	schema := catalog.MockSchemaAll(2, 1)
 	engine.BindSchema(schema)
-	rows := catalog.MockBatch(schema, 2)
+	rows := testutils.MockSchemaBatch(schema, 2)
 	defer rows.Close()
 	engine.CreateRelAndAppend(rows, true)
 
@@ -11020,7 +11020,7 @@ func TestCollectDeletesInRangeAfterEmptyTombstoneFlush(t *testing.T) {
 	defer engine.Close()
 	schema := catalog.MockSchemaAll(2, 1)
 	engine.BindSchema(schema)
-	rows := catalog.MockBatch(schema, 1)
+	rows := testutils.MockSchemaBatch(schema, 1)
 	defer rows.Close()
 	engine.CreateRelAndAppend(rows, true)
 
@@ -11109,7 +11109,7 @@ func TestCollectDeletesInRange2(t *testing.T) {
 	schema := catalog.MockSchemaAll(2, 1)
 	schema.Extra.BlockMaxRows = 50
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 50)
+	bat := testutils.MockSchemaBatch(schema, 50)
 	defer bat.Close()
 
 	tae.CreateRelAndAppend(bat, true)
@@ -11325,7 +11325,7 @@ func TestSplitCommand(t *testing.T) {
 	schema := catalog.MockSchemaAll(2, 1)
 	schema.Extra.BlockMaxRows = 50
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 50)
+	bat := testutils.MockSchemaBatch(schema, 50)
 	defer bat.Close()
 
 	tae.CreateRelAndAppend(bat, true)
@@ -11346,7 +11346,7 @@ func TestFlushAndAppend(t *testing.T) {
 	schema := catalog.MockSchemaAll(2, 1)
 	schema.Extra.BlockMaxRows = 50
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 50)
+	bat := testutils.MockSchemaBatch(schema, 50)
 	defer bat.Close()
 
 	tae.CreateRelAndAppend(bat, true)
@@ -11391,7 +11391,7 @@ func TestFlushAndAppend2(t *testing.T) {
 	schema := catalog.MockSchemaAll(2, 1)
 	schema.Extra.BlockMaxRows = 50
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 50)
+	bat := testutils.MockSchemaBatch(schema, 50)
 	defer bat.Close()
 
 	tae.CreateRelAndAppend(bat, true)
@@ -11443,7 +11443,7 @@ func TestDeletesInMerge(t *testing.T) {
 	schema := catalog.MockSchemaAll(2, 1)
 	schema.Extra.BlockMaxRows = 50
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 50)
+	bat := testutils.MockSchemaBatch(schema, 50)
 	defer bat.Close()
 
 	tae.CreateRelAndAppend(bat, true)
@@ -11482,7 +11482,7 @@ func TestDedupAndFlush(t *testing.T) {
 	schema := catalog.MockSchemaAll(2, 1)
 	schema.Extra.BlockMaxRows = 50
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 	defer bat.Close()
 
 	tae.CreateRelAndAppend(bat, true)
@@ -11522,7 +11522,7 @@ func TestTransferDeletes(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 10
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 
 	tae.CreateRelAndAppend(bat, true)
 
@@ -11561,7 +11561,7 @@ func TestFreezeTransferIncludesMergeAtUpperBound(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 10
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 	tae.CompactBlocks(true)
@@ -11611,7 +11611,7 @@ func TestFreezeConflictingUpdatesAfterMergeReturnWW(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 10
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 	tae.CompactBlocks(true)
@@ -11669,7 +11669,7 @@ func TestGetByFilterAfterMergeKeepsTheNewAppendBeforeMergeCommit(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 10
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 	tae.CompactBlocks(true)
@@ -11734,7 +11734,7 @@ func TestFreezeMissedMergeTransferReturnsWW(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 10
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 	tae.CompactBlocks(true)
@@ -11799,7 +11799,7 @@ func TestCommitTransfersDeleteAcrossMergeAfterFreeze(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 10
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 	tae.CompactBlocks(true)
@@ -11849,7 +11849,7 @@ func TestMergePrepareCommitAppliesDeleteCreatedAfterFreeze(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 10
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 	tae.CompactBlocks(true)
@@ -11893,7 +11893,7 @@ func TestPersistedDeleteTransfersWhenSourceDropsAfterTxnStart(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 10
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 	tae.CompactBlocks(true)
@@ -11950,7 +11950,7 @@ func TestTPCCStockMultiRowUpdateAcrossMerge(t *testing.T) {
 	schema.Extra.BlockMaxRows = 4
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 40)
+	bat := testutils.MockSchemaBatch(schema, 40)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 	tae.CompactBlocks(true)
@@ -12009,7 +12009,7 @@ func TestTPCCStockOverlappingUpdatesAcrossMerge(t *testing.T) {
 	schema.Extra.BlockMaxRows = 4
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 40)
+	bat := testutils.MockSchemaBatch(schema, 40)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 	tae.CompactBlocks(true)
@@ -12113,7 +12113,7 @@ func TestTPCCStockUpdateAfterConcurrentWinnerReturnsWW(t *testing.T) {
 	schema.Extra.BlockMaxRows = 20
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 40)
+	bat := testutils.MockSchemaBatch(schema, 40)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 	tae.CompactBlocks(true)
@@ -12169,7 +12169,7 @@ func TestTPCCStockUpdateAcrossFlush(t *testing.T) {
 	schema.Extra.BlockMaxRows = 20
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 40)
+	bat := testutils.MockSchemaBatch(schema, 40)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 	tae.CompactBlocks(true)
@@ -12208,7 +12208,7 @@ func TestFreezePersistedStaleRowIDAfterConcurrentUpdateReturnsWW(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 10
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 	tae.CompactBlocks(true)
@@ -12278,7 +12278,7 @@ func testConcurrentUpdateByPreviousRowIDWithFlushMerge(
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
 
-	initial := catalog.MockBatch(schema, keyCount)
+	initial := testutils.MockSchemaBatch(schema, keyCount)
 	defer initial.Close()
 	keyBatches := make([]*containers.Batch, keyCount)
 	for i := range keyBatches {
@@ -12501,7 +12501,7 @@ func TestTransferDeleteVectorRealloc(t *testing.T) {
 	tae.BindSchema(schema)
 
 	// Create 10 rows with unique PKs, split into 2 batches of 5.
-	bat := catalog.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 	defer bat.Close()
 	bats := bat.Split(2)
 
@@ -12574,7 +12574,7 @@ func TestGCKP(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 10
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 
 	tae.CreateRelAndAppend(bat, true)
 
@@ -12601,7 +12601,7 @@ func TestCKPCollectObject(t *testing.T) {
 			schema.Extra.BlockMaxRows = 10
 			schema.Extra.ObjectMaxBlocks = 10
 			tae.BindSchema(schema)
-			bat := catalog.MockBatch(schema, 1)
+			bat := testutils.MockSchemaBatch(schema, 1)
 			defer bat.Close()
 
 			tae.CreateRelAndAppend(bat, true)
@@ -12641,7 +12641,7 @@ func TestGCCatalog4(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 10
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 
 	tae.CreateRelAndAppend(bat, true)
 
@@ -12806,7 +12806,7 @@ func TestTryDeleteByDeltaloc1(t *testing.T) {
 	schema := catalog.MockSchemaAll(2, 1)
 	schema.Extra.BlockMaxRows = 10
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, rows)
+	bat := testutils.MockSchemaBatch(schema, rows)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 	tae.CompactBlocks(true)
@@ -12839,7 +12839,7 @@ func TestTryDeleteByDeltaloc2(t *testing.T) {
 	schema := catalog.MockSchemaAll(2, 1)
 	schema.Extra.BlockMaxRows = 10
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, rows)
+	bat := testutils.MockSchemaBatch(schema, rows)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 	tae.CompactBlocks(true)
@@ -12888,7 +12888,7 @@ func TestMergeBlocks4(t *testing.T) {
 	schema.Extra.BlockMaxRows = 8
 	schema.Extra.ObjectMaxBlocks = 5
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 	tae.CompactBlocks(true)
@@ -12940,7 +12940,7 @@ func TestMergeBlocksWithConcurrentTombstoneMergeCommit(t *testing.T) {
 	schema.Extra.BlockMaxRows = 8
 	schema.Extra.ObjectMaxBlocks = 5
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 	tae.CompactBlocks(true)
@@ -13065,7 +13065,7 @@ func TestMergeBlocksWithTombstoneMergeCommittedInsideTransferRange(t *testing.T)
 	schema.Extra.BlockMaxRows = 8
 	schema.Extra.ObjectMaxBlocks = 5
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 	tae.CompactBlocks(true)
@@ -13140,7 +13140,7 @@ func TestMergeBlocksWithTombstoneMergeAfterCNDeleteRollback(t *testing.T) {
 	schema.Extra.BlockMaxRows = 8
 	schema.Extra.ObjectMaxBlocks = 5
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 	tae.CompactBlocks(true)
@@ -13221,7 +13221,7 @@ func TestMergeBlocksWithCNRewrittenTombstoneInsideTransferRange(t *testing.T) {
 	schema.Extra.BlockMaxRows = 8
 	schema.Extra.ObjectMaxBlocks = 5
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 	tae.CompactBlocks(true)
@@ -13342,7 +13342,7 @@ func TestMergeBlocksWithCNRewriteAcrossTransferPhases(t *testing.T) {
 	schema.Extra.BlockMaxRows = 8
 	schema.Extra.ObjectMaxBlocks = 5
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 	tae.CompactBlocks(true)
@@ -13489,7 +13489,7 @@ func TestDedup3(t *testing.T) {
 	schema.Extra.BlockMaxRows = 8
 	schema.Extra.ObjectMaxBlocks = 5
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 	tae.DeleteAll(true)
@@ -13518,7 +13518,7 @@ func TestDedup4(t *testing.T) {
 	schema.Extra.BlockMaxRows = 1
 	schema.Extra.ObjectMaxBlocks = 5
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 	tae.DeleteAll(true)
@@ -13540,7 +13540,7 @@ func TestDeleteWithObjectStats(t *testing.T) {
 	schema := catalog.MockSchemaAll(2, 1)
 	schema.Extra.BlockMaxRows = 20
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 20)
+	bat := testutils.MockSchemaBatch(schema, 20)
 	defer bat.Close()
 	bats := bat.Split(10)
 	tae.CreateRelAndAppend(bats[0], true)
@@ -13590,7 +13590,7 @@ func TestFillBlockTombstonesPersistedAobj(t *testing.T) {
 	schema.Extra.BlockMaxRows = 1
 	schema.Extra.ObjectMaxBlocks = 5
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 	tae.DeleteAll(true)
@@ -13628,7 +13628,7 @@ func TestTransferS3Deletes(t *testing.T) {
 	schema := catalog.MockSchemaAll(2, 1)
 	schema.Extra.BlockMaxRows = 10
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, rows)
+	bat := testutils.MockSchemaBatch(schema, rows)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 
@@ -13656,7 +13656,7 @@ func TestDeleteByPhyAddrKeys(t *testing.T) {
 	schema.Extra.BlockMaxRows = 1
 	schema.Extra.ObjectMaxBlocks = 5
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 
@@ -13685,7 +13685,7 @@ func TestRollbackMergeInQueue(t *testing.T) {
 	schema.Extra.BlockMaxRows = 20
 	schema.Extra.ObjectMaxBlocks = 5
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 	tae.CompactBlocks(true)
@@ -13742,7 +13742,7 @@ func TestRollbackMergeOnTransferError(t *testing.T) {
 	schema.Extra.BlockMaxRows = 20
 	schema.Extra.ObjectMaxBlocks = 5
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 	tae.CompactBlocks(true)
@@ -13788,7 +13788,7 @@ func TestRollbackMergeAfterTransferredDeleteError(t *testing.T) {
 	schema.Extra.BlockMaxRows = 20
 	schema.Extra.ObjectMaxBlocks = 5
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 	tae.CompactBlocks(true)
@@ -13857,7 +13857,7 @@ func TestRollbackMergeBeforeRegistrationCleansTransferState(t *testing.T) {
 	schema.Extra.BlockMaxRows = 20
 	schema.Extra.ObjectMaxBlocks = 5
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 	tae.CompactBlocks(true)
@@ -13921,7 +13921,7 @@ func TestTransferInMerge(t *testing.T) {
 		// non-short runs keep the original production-scale stress workload.
 		rowCount = int(schema.Extra.BlockMaxRows) * 8
 	}
-	bat := catalog.MockBatch(schema, rowCount)
+	bat := testutils.MockSchemaBatch(schema, rowCount)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 	tae.CompactBlocks(true)
@@ -13948,7 +13948,7 @@ func TestDeleteAndMerge(t *testing.T) {
 	schema.Extra.BlockMaxRows = 5
 	schema.Extra.ObjectMaxBlocks = 256
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 	tae.CompactBlocks(true)
@@ -13990,7 +13990,7 @@ func TestDeleteAndMerge2(t *testing.T) {
 	schema.Extra.BlockMaxRows = 5
 	schema.Extra.ObjectMaxBlocks = 256
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 	bats := bat.Split(10)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
@@ -14039,7 +14039,7 @@ func TestTransferInMerge2(t *testing.T) {
 	schema.Extra.BlockMaxRows = 5
 	schema.Extra.ObjectMaxBlocks = 256
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 	tae.CompactBlocks(true)
@@ -14073,7 +14073,7 @@ func TestMergeAndTransfer(t *testing.T) {
 	schema.Extra.BlockMaxRows = 5
 	schema.Extra.ObjectMaxBlocks = 256
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 	tae.CompactBlocks(true)
@@ -14136,7 +14136,7 @@ func TestS3TransferInMerge(t *testing.T) {
 	schema.Extra.BlockMaxRows = 5
 	schema.Extra.ObjectMaxBlocks = 256
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 	tae.CompactBlocks(true)
@@ -14195,7 +14195,7 @@ func TestDedup5(t *testing.T) {
 	schema.Extra.BlockMaxRows = 5
 	schema.Extra.ObjectMaxBlocks = 256
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 5)
+	bat := testutils.MockSchemaBatch(schema, 5)
 	bats := bat.Split(5)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
@@ -14233,7 +14233,7 @@ func TestCheckpointObjectList(t *testing.T) {
 		schema.Name = fmt.Sprintf("tbl%d", tblNameIndex.Add(1))
 		schema.Extra.BlockMaxRows = 1
 		schema.Extra.ObjectMaxBlocks = 256
-		bat := catalog.MockBatch(schema, 1)
+		bat := testutils.MockSchemaBatch(schema, 1)
 		txn, _ := tae.StartTxn(nil)
 		db, _ := txn.GetDatabase("db")
 		testutil.CreateRelation2(ctx, txn, db, schema)
@@ -14274,7 +14274,7 @@ func TestReplayDebugLog(t *testing.T) {
 	schema.Extra.BlockMaxRows = 5
 	schema.Extra.ObjectMaxBlocks = 256
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 5)
+	bat := testutils.MockSchemaBatch(schema, 5)
 	tae.CreateRelAndAppend(bat, true)
 
 	fault.Enable()
@@ -14294,7 +14294,7 @@ func TestRW2(t *testing.T) {
 	schema.Extra.BlockMaxRows = 2
 	schema.Extra.ObjectMaxBlocks = 4
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 	defer bat.Close()
 	/*
 		create obj
@@ -14486,7 +14486,7 @@ func TestObjectList(t *testing.T) {
 	schema.Extra.BlockMaxRows = 5
 	schema.Extra.ObjectMaxBlocks = 256
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 	tae.CreateRelAndAppend(bat, true)
 	tae.CompactBlocks(false)
 
@@ -14506,7 +14506,7 @@ func TestRW3(t *testing.T) {
 	schema.Extra.BlockMaxRows = 1
 	schema.Extra.ObjectMaxBlocks = 4
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, objCount)
+	bat := testutils.MockSchemaBatch(schema, objCount)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 
@@ -14572,7 +14572,7 @@ func TestFlushCommitAndSchedRace(t *testing.T) {
 
 	schema := catalog.MockSchemaAll(2, 1)
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 20)
+	bat := testutils.MockSchemaBatch(schema, 20)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 
@@ -14773,7 +14773,7 @@ func TestDedupx(t *testing.T) {
 	schema.Extra.BlockMaxRows = 5
 	schema.Extra.ObjectMaxBlocks = 256
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 21)
+	bat := testutils.MockSchemaBatch(schema, 21)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 
@@ -14809,7 +14809,7 @@ func TestCheckpointCompatibility(t *testing.T) {
 	schema.Extra.BlockMaxRows = 5
 	schema.Extra.ObjectMaxBlocks = 5
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 21)
+	bat := testutils.MockSchemaBatch(schema, 21)
 	defer bat.Close()
 	tae.CreateRelAndAppend2(bat, true)
 
@@ -15111,7 +15111,7 @@ func Test_RWDB3(t *testing.T) {
 	schema := catalog.MockSchemaAll(4, 2)
 	schema.Extra.BlockMaxRows = 5
 	schema.Extra.ObjectMaxBlocks = 256
-	bat := catalog.MockBatch(schema, 5)
+	bat := testutils.MockSchemaBatch(schema, 5)
 	pkv := bat.Vecs[schema.GetSingleSortKeyIdx()].GetValue(0)
 	filter := handle.NewEQFilter(pkv)
 	var wg sync.WaitGroup
@@ -15218,7 +15218,7 @@ func Test_RWDB4(t *testing.T) {
 	schema := catalog.MockSchemaAll(4, 2)
 	schema.Extra.BlockMaxRows = 5
 	schema.Extra.ObjectMaxBlocks = 256
-	bat := catalog.MockBatch(schema, 5)
+	bat := testutils.MockSchemaBatch(schema, 5)
 	pkv := bat.Vecs[schema.GetSingleSortKeyIdx()].GetValue(0)
 	filter := handle.NewEQFilter(pkv)
 
@@ -15323,7 +15323,7 @@ func Test_ReplayGlobalCheckpoint(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 
 	tae.CreateRelAndAppend2(bat, true)
 
@@ -15501,7 +15501,7 @@ func TestTNCatalogEventSource(t *testing.T) {
 	assert.NoError(t, err)
 	schema := catalog.MockSchemaAll(4, 2)
 	schema.Name = pkgcatalog.MO_MERGE_SETTINGS
-	initData := catalog.MockBatch(schema, 1)
+	initData := testutils.MockSchemaBatch(schema, 1)
 	rel, err := db.CreateRelation(schema)
 	assert.NoError(t, err)
 	rel.Append(ctx, initData)
@@ -15529,7 +15529,7 @@ func TestCheckpointTableIDBatch1(t *testing.T) {
 	schema := catalog.MockSchemaAll(2, 1)
 	schema.Extra.BlockMaxRows = 50
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 5)
+	bat := testutils.MockSchemaBatch(schema, 5)
 	defer bat.Close()
 	bats := bat.Split(5)
 
@@ -15733,7 +15733,7 @@ func TestCheckpointTableIDBatch2(t *testing.T) {
 
 	schema := catalog.MockSchemaAll(2, 1)
 	schema.Extra.BlockMaxRows = 50
-	bat := catalog.MockBatch(schema, 2)
+	bat := testutils.MockSchemaBatch(schema, 2)
 	defer bat.Close()
 	bats := bat.Split(2)
 
@@ -15802,7 +15802,7 @@ func TestRepeatedForceGCKPUsesFreshICKPBoundary(t *testing.T) {
 
 	schema := catalog.MockSchemaAll(2, 1)
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 5)
+	bat := testutils.MockSchemaBatch(schema, 5)
 	t.Cleanup(bat.Close)
 	tae.CreateRelAndAppend2(bat, true)
 
@@ -15870,7 +15870,7 @@ func TestGlobalCheckpointTableIDHistoryFallbackAndFailClosed(t *testing.T) {
 	schema := catalog.MockSchemaAll(2, 1)
 	schema.Extra.BlockMaxRows = 50
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 5)
+	bat := testutils.MockSchemaBatch(schema, 5)
 	defer bat.Close()
 	tae.CreateRelAndAppend2(bat, true)
 
@@ -16020,7 +16020,7 @@ func TestGetByFilterAfterMergeKeepsTheNewAppend(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 10
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 	tae.CompactBlocks(true)
@@ -16093,7 +16093,7 @@ func TestFlushLegacyAnyReturnsErrorAndWorkerContinues(t *testing.T) {
 	defer worker.Stop()
 	schema := catalog.MockSchemaAll(13, 2)
 	schema.Name = "legacy_any"
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 	defer bat.Close()
 	testutil.CreateRelationAndAppend(t, 0, tae.DB, "db", schema, bat, true)
 	txn, rel := testutil.GetDefaultRelation(t, tae.DB, schema.Name)
@@ -16167,7 +16167,7 @@ func transferChainFixture(t *testing.T, expiry transferExpiry) (*testutil.TestEn
 	t.Cleanup(func() { _ = e.Close() })
 	s := catalog.MockSchemaAll(1, 0)
 	e.BindSchema(s)
-	b := catalog.MockBatch(s, 1)
+	b := testutils.MockSchemaBatch(s, 1)
 	t.Cleanup(b.Close)
 	e.CreateRelAndAppend(b, true)
 	e.CompactBlocks(true)

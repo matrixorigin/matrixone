@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/compute"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -840,7 +841,7 @@ func testDecimal64Sum(t *testing.T) {
 }
 
 func BenchmarkZM(b *testing.B) {
-	vec := containers.MockVector(types.T_char.ToType(), 10000, true, nil)
+	vec := testutils.MockVector(types.T_char.ToType(), 10000, true, nil)
 	defer containers.ReleaseVector(vec)
 	var bs [][]byte
 	for i := 0; i < vec.Length(); i++ {
@@ -861,7 +862,7 @@ func BenchmarkZM(b *testing.B) {
 		}
 	})
 
-	vec = containers.MockVector(types.T_float64.ToType(), 10000, true, nil)
+	vec = testutils.MockVector(types.T_float64.ToType(), 10000, true, nil)
 	defer containers.ReleaseVector(vec)
 	var vs []float64
 	for i := 0; i < vec.Length(); i++ {
@@ -886,7 +887,7 @@ func BenchmarkZM(b *testing.B) {
 
 func BenchmarkUpdateZMVector(b *testing.B) {
 	zm := NewZM(types.T_int64, 0)
-	tnVec := containers.MockVector(types.T_int64.ToType(), 10000, false, nil)
+	tnVec := testutils.MockVector(types.T_int64.ToType(), 10000, false, nil)
 	defer containers.ReleaseVector(tnVec)
 	vec := tnVec
 

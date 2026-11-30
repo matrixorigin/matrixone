@@ -15,12 +15,15 @@
 package containers
 
 import (
+	"math/rand"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/stretchr/testify/require"
 )
 
@@ -184,4 +187,23 @@ func TestCopyBatch(t *testing.T) {
 	require.NoError(t, CopyBatch(src, bat2, mp2))
 	require.Equal(t, 70000, bat2.RowCount())
 	require.Equal(t, int64(69999), vector.GetFixedAtNoTypeCheck[int64](bat2.Vecs[1], 69999))
+}
+
+func TestApproxSize(t *testing.T) {
+	vec := MakeVector(types.T_uint8.ToType(), common.DefaultAllocator)
+	defer ReleaseVector(vec)
+	for i := 0; i < 1024; i++ {
+		vec.MustAppendValue(uint8(i), false)
+	}
+	t.Log(approxSize(vec))
+
+	svec := MakeVector(types.T_varchar.ToType(), common.DefaultAllocator)
+	defer ReleaseVector(svec)
+	sizeCnt := 0
+	for i := 0; i < 1024; i++ {
+		l := rand.Intn(100)
+		sizeCnt += l
+		svec.MustAppendValue([]byte(strings.Repeat("x", l)), false)
+	}
+	t.Log(approxSize(svec), sizeCnt)
 }

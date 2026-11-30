@@ -41,6 +41,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index/indexwrapper"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables/updates"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -186,7 +187,7 @@ func TestAppendableUpgradeAfterSnapshotPublication(t *testing.T) {
 }
 
 func TestCompactAbortRowsRemapsDeletes(t *testing.T) {
-	bat := containers.MockBatch([]types.Type{types.T_int32.ToType()}, 6, -1, nil)
+	bat := testutils.MockBatch([]types.Type{types.T_int32.ToType()}, 6, -1, nil)
 	defer bat.Close()
 	// Rows 0, 1, 3, and 4 are aborted append holes. Row 2 is a committed row
 	// deleted by a tombstone; row 5 remains visible.
