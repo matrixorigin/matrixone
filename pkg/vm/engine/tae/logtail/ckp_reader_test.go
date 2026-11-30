@@ -786,7 +786,7 @@ func TestReadMetaWithTableIDFailureCleanup(t *testing.T) {
 }
 
 func BenchmarkReadMetaWithTableID(b *testing.B) {
-	for _, rows := range []int{4096, 32768, 131072} {
+	for _, rows := range []int{64, 4096, 32768, 131072} {
 		b.Run(fmt.Sprint(rows), func(b *testing.B) {
 			ranges := make([]ckputil.TableRange, rows)
 			for i := range ranges {

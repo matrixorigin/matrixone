@@ -43,7 +43,6 @@ import (
 	metricv2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 const (
@@ -338,22 +337,23 @@ func forEachVisibleCommitTS(
 	}
 	cols := []uint16{objectio.SEQNUM_COMMITTS, objectio.SEQNUM_ABORT}
 	typs := []types.Type{types.T_TS.ToType(), types.T_bool.ToType()}
-	cacheVectors := containers.NewVectors(len(cols))
+	var cacheBat batch.Batch
+	cacheBat.InitVectors(len(cols))
 	var loadErr error
 	objectio.ForeachBlkInObjStatsList(true, nil,
 		func(blk objectio.BlockInfo, _ objectio.BlockObject) bool {
 			_, release, _, err := ioutil.LoadColumnsData(
-				ctx, cols, typs, fs, blk.MetaLocation(), cacheVectors, mp, fileservice.Policy(0))
+				ctx, cols, typs, fs, blk.MetaLocation(), &cacheBat, mp, fileservice.Policy(0))
 			if err != nil {
 				loadErr = err
 				return false
 			}
 			defer release()
-			if cacheVectors[0].Length() == 0 {
+			if cacheBat.RowCount() == 0 {
 				return true
 			}
-			commitTSCol := vector.MustFixedColWithTypeCheck[types.TS](&cacheVectors[0])
-			abortColumn, err := ioutil.ValidateTombstoneAbortColumn(len(commitTSCol), &cacheVectors[1])
+			commitTSCol := vector.MustFixedColWithTypeCheck[types.TS](cacheBat.Vecs[0])
+			abortColumn, err := ioutil.ValidateTombstoneAbortColumn(len(commitTSCol), cacheBat.Vecs[1])
 			if err != nil {
 				loadErr = err
 				return false
@@ -1976,7 +1976,8 @@ func (p *PartitionState) countTombstoneStatsLinear(
 		hidden = objectio.HiddenColumnSelection_None
 	}
 	attrs := objectio.GetTombstoneAttrs(hidden)
-	persistedDeletes := containers.NewVectors(len(attrs))
+	var persistedDeletes batch.Batch
+	persistedDeletes.InitVectors(len(attrs))
 
 	var readErr error
 	var lastRowId types.Rowid
@@ -1986,23 +1987,23 @@ func (p *PartitionState) countTombstoneStatsLinear(
 		func(blk objectio.BlockInfo, blkMeta objectio.BlockObject) bool {
 			var release func()
 			if _, release, readErr = ioutil.ReadDeletes(
-				ctx, blk.MetaLoc[:], fs, cnCreated, persistedDeletes, nil,
+				ctx, blk.MetaLoc[:], fs, cnCreated, &persistedDeletes, nil,
 			); readErr != nil {
 				return false
 			}
 			defer release()
 
-			rowIds := vector.MustFixedColNoTypeCheck[types.Rowid](&persistedDeletes[0])
+			rowIds := vector.MustFixedColNoTypeCheck[types.Rowid](persistedDeletes.Vecs[0])
 
 			var commitTSs ioutil.TombstoneCommitTSColumn
 			var abortColumn ioutil.TombstoneAbortColumn
 			// ReadDeletes exposes commitTS only for TN-created tombstones.
-			if needCheckCommitTs && !cnCreated && len(persistedDeletes) > 2 {
-				commitTSs, readErr = ioutil.ValidateTombstoneCommitTSColumn(len(rowIds), &persistedDeletes[1])
+			if needCheckCommitTs && !cnCreated && len(persistedDeletes.Vecs) > 2 {
+				commitTSs, readErr = ioutil.ValidateTombstoneCommitTSColumn(len(rowIds), persistedDeletes.Vecs[1])
 				if readErr != nil {
 					return false
 				}
-				abortColumn, readErr = ioutil.ValidateTombstoneAbortColumn(len(rowIds), &persistedDeletes[2])
+				abortColumn, readErr = ioutil.ValidateTombstoneAbortColumn(len(rowIds), persistedDeletes.Vecs[2])
 				if readErr != nil {
 					return false
 				}
@@ -2087,7 +2088,8 @@ func (p *PartitionState) countTombstoneStatsWithMap(
 			hidden = objectio.HiddenColumnSelection_None
 		}
 		attrs := objectio.GetTombstoneAttrs(hidden)
-		persistedDeletes := containers.NewVectors(len(attrs))
+		var persistedDeletes batch.Batch
+		persistedDeletes.InitVectors(len(attrs))
 
 		var readErr error
 		var lastRowId types.Rowid
@@ -2097,23 +2099,23 @@ func (p *PartitionState) countTombstoneStatsWithMap(
 			func(blk objectio.BlockInfo, blkMeta objectio.BlockObject) bool {
 				var release func()
 				if _, release, readErr = ioutil.ReadDeletes(
-					ctx, blk.MetaLoc[:], fs, cnCreated, persistedDeletes, nil,
+					ctx, blk.MetaLoc[:], fs, cnCreated, &persistedDeletes, nil,
 				); readErr != nil {
 					return false
 				}
 				defer release()
 
-				rowIds := vector.MustFixedColNoTypeCheck[types.Rowid](&persistedDeletes[0])
+				rowIds := vector.MustFixedColNoTypeCheck[types.Rowid](persistedDeletes.Vecs[0])
 
 				var commitTSs ioutil.TombstoneCommitTSColumn
 				var abortColumn ioutil.TombstoneAbortColumn
 				// ReadDeletes exposes commitTS only for TN-created tombstones.
-				if needCheckCommitTs && !cnCreated && len(persistedDeletes) > 2 {
-					commitTSs, readErr = ioutil.ValidateTombstoneCommitTSColumn(len(rowIds), &persistedDeletes[1])
+				if needCheckCommitTs && !cnCreated && len(persistedDeletes.Vecs) > 2 {
+					commitTSs, readErr = ioutil.ValidateTombstoneCommitTSColumn(len(rowIds), persistedDeletes.Vecs[1])
 					if readErr != nil {
 						return false
 					}
-					abortColumn, readErr = ioutil.ValidateTombstoneAbortColumn(len(rowIds), &persistedDeletes[2])
+					abortColumn, readErr = ioutil.ValidateTombstoneAbortColumn(len(rowIds), persistedDeletes.Vecs[2])
 					if readErr != nil {
 						return false
 					}
@@ -2216,7 +2218,7 @@ type tombstoneBlockIterator struct {
 	rowIdx       int
 	needCheckTS  bool
 	snapshot     types.TS
-	persistedDel containers.Vectors
+	persistedDel []*vector.Vector
 	ctx          context.Context
 	fs           fileservice.FileService
 	err          error
@@ -2242,20 +2244,21 @@ func (it *tombstoneBlockIterator) loadNextBlock() bool {
 	it.blockIdx++
 
 	cnCreated := it.obj.GetCNCreated()
+	persistedDel := batch.Batch{Vecs: it.persistedDel}
 	if _, it.release, it.err = ioutil.ReadDeletes(
-		it.ctx, blk.MetaLoc[:], it.fs, cnCreated, it.persistedDel, nil,
+		it.ctx, blk.MetaLoc[:], it.fs, cnCreated, &persistedDel, nil,
 	); it.err != nil {
 		return false
 	}
 
-	it.rowIds = vector.MustFixedColNoTypeCheck[types.Rowid](&it.persistedDel[0])
+	it.rowIds = vector.MustFixedColNoTypeCheck[types.Rowid](it.persistedDel[0])
 
 	if it.needCheckTS && !cnCreated && len(it.persistedDel) > 2 {
-		it.commitTSs, it.err = ioutil.ValidateTombstoneCommitTSColumn(len(it.rowIds), &it.persistedDel[1])
+		it.commitTSs, it.err = ioutil.ValidateTombstoneCommitTSColumn(len(it.rowIds), it.persistedDel[1])
 		if it.err != nil {
 			return false
 		}
-		it.abortColumn, it.err = ioutil.ValidateTombstoneAbortColumn(len(it.rowIds), &it.persistedDel[2])
+		it.abortColumn, it.err = ioutil.ValidateTombstoneAbortColumn(len(it.rowIds), it.persistedDel[2])
 		if it.err != nil {
 			return false
 		}
@@ -2387,7 +2390,8 @@ func (p *PartitionState) countTombstoneStatsWithMerge(
 			hidden = objectio.HiddenColumnSelection_None
 		}
 		attrs := objectio.GetTombstoneAttrs(hidden)
-		persistedDeletes := containers.NewVectors(len(attrs))
+		var persistedDeletes batch.Batch
+		persistedDeletes.InitVectors(len(attrs))
 
 		var blocks []objectio.BlockInfo
 		objectio.ForeachBlkInObjStatsList(true, nil,
@@ -2406,7 +2410,7 @@ func (p *PartitionState) countTombstoneStatsWithMerge(
 			blockIdx:     0,
 			needCheckTS:  needCheckCommitTs,
 			snapshot:     snapshot,
-			persistedDel: persistedDeletes,
+			persistedDel: persistedDeletes.Vecs,
 			ctx:          ctx,
 			fs:           fs,
 			p:            p,

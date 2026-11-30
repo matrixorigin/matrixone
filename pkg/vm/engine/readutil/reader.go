@@ -43,7 +43,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/blockio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"go.uber.org/zap"
 )
 
@@ -294,8 +293,10 @@ type reader struct {
 	readBlockCnt uint64 // count of blocks this reader has read
 	threshHold   uint64 //if read block cnt > threshold, will skip memcache write for reader
 
-	// cacheVectors is used for vector reuse
-	cacheVectors containers.Vectors
+	// cacheVecs are the vectors of the scratch batch block reads load columns
+	// into, kept for reuse; nil until a read loads one. They hold no memory
+	// between reads.
+	cacheVecs []*vector.Vector
 
 	explainVectorTopStats *objectio.IndexReaderTopStats
 }
@@ -598,10 +599,10 @@ func (r *reader) Close() error {
 	r.source.Close()
 	r.withFilterMixin.reset()
 	r.explainVectorTopStats = nil
-	if r.cacheVectors.Allocated() > 0 {
+	if cacheBat := (batch.Batch{Vecs: r.cacheVecs}); cacheBat.Allocated() > 0 {
 		logutil.Fatal("cache vector is not empty")
 	}
-	r.cacheVectors = nil
+	r.cacheVecs = nil
 	return nil
 }
 
@@ -1071,9 +1072,7 @@ func (r *reader) read(
 	}
 	r.readBlockCnt++
 
-	if len(r.cacheVectors) == 0 {
-		r.cacheVectors = containers.NewVectors(len(r.columns.seqnums) + 2)
-	}
+	cacheBat := batch.Batch{Vecs: r.cacheVecs}
 	if r.orderByLimit != nil && !r.orderByLimit.OrderedLimit && detachedDistVec != nil {
 		// Re-attach the detached distVec so BlockDataRead can take its fast reuse branch.
 		outBatch.Vecs = append(outBatch.Vecs, detachedDistVec)
@@ -1102,7 +1101,7 @@ func (r *reader) read(
 			policy,
 			r.name,
 			outBatch,
-			r.cacheVectors,
+			&cacheBat,
 			mp,
 			r.fs,
 			earlyColumns,
@@ -1129,11 +1128,12 @@ func (r *reader) read(
 			policy,
 			r.name,
 			outBatch,
-			r.cacheVectors,
+			&cacheBat,
 			mp,
 			r.fs,
 		)
 	}
+	r.cacheVecs = cacheBat.Vecs
 	if err != nil {
 		return false, lateMaterialized, err
 	}

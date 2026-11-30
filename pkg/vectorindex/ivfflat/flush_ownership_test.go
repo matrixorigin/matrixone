@@ -31,7 +31,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/stretchr/testify/require"
 )
@@ -159,15 +158,15 @@ func TestIVFFlushPreservesPartitionOwnership(t *testing.T) {
 		for i := 0; i < blocks.Len(); i++ {
 			loc := blocks.Get(i).MetaLocation()
 			require.Equal(t, wantObject, loc.ObjectId(), "physical version must match the retained snapshot")
-			cols := containers.NewVectors(2)
+			cols := batch.NewWithVectors(2)
 			_, release, _, readErr := ioutil.LoadColumnsData(ctx, []uint16{0, objectio.SEQNUM_COMMITTS}, []types.Type{types.T_varchar.ToType(), types.T_TS.ToType()}, fs, loc, cols, mp, 0)
 			require.NoError(t, readErr)
 			func() {
 				defer release()
-				commits := vector.MustFixedColWithTypeCheck[types.TS](&cols[1])
+				commits := vector.MustFixedColWithTypeCheck[types.TS](cols.Vecs[1])
 				for i, ts := range commits {
 					if ts.LE(&tsRead) {
-						out = append(out, cols[0].GetStringAt(i))
+						out = append(out, cols.Vecs[0].GetStringAt(i))
 					}
 				}
 			}()
