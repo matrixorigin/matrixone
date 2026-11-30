@@ -4,53 +4,77 @@ on:
     branches: [codex/validate-cs-coverage-tools]
 permissions:
   contents: read
+env:
+  IMAGE: cs-coverage-tools:probe
+  BASE: ghcr.io/actions/actions-runner@sha256:6d0b2d80d80f143f77dcb676e50920100bbb547e39e883454d57f45ab8c31300
+  PROBE: .github/ci/cs-tool-image-probe
 jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      image_id: ${{ steps.id.outputs.image_id }}
+    steps:
+      - &checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/ci/cs-tool-image-probe
+      - name: Build exactly the candidate submitted to ci-images
+        id: id
+        run: |
+          docker build --platform linux/amd64 -t "$IMAGE" - < "$PROBE/Dockerfile"
+          echo "image_id=$(docker image inspect "$IMAGE" --format '{{.Id}}')" >> "$GITHUB_OUTPUT"
+          docker save "$IMAGE" -o "$RUNNER_TEMP/complete.tar"
+          python3 "$PROBE/delta.py" pack "$RUNNER_TEMP/complete.tar" "$RUNNER_TEMP/tools.tgz"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: tested-tool-layer
+          path: ${{ runner.temp }}/tools.tgz
+          compression-level: 0
+          retention-days: 1
   probe:
+    needs: build
     strategy:
       fail-fast: false
       matrix:
         site: [ruh, mty]
     runs-on: ${{ format('cs-{0}-dind-2c8g', matrix.site) }}
-    timeout-minutes: 35
+    timeout-minutes: 25
     env:
-      IMAGE: cs-coverage-tools:probe
+      EXPECTED_IMAGE: ${{ needs.build.outputs.image_id }}
     steps:
+      - *checkout
       - name: Load the production provisioning helper
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
           repository: matrixorigin/CI
           ref: b1516cf9a12017cf5e763036dc42fdbca881d661
           persist-credentials: false
+          path: worker-ci
           sparse-checkout: scripts/coverage_cs_build_tools.sh
           sparse-checkout-cone-mode: false
-      - name: Check anonymous registry access from this CS site
-        run: docker manifest inspect docker.io/matrixorigin/actions-runner:dind > /dev/null
-      - name: Build from the current Coverage base on this CS site
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: tested-tool-layer
+          path: ${{ runner.temp }}/candidate
+      - name: Load the exact producer image on this CS site
         run: |
-          docker build --platform linux/amd64 -t "$IMAGE" - <<'DOCKERFILE'
-          FROM ghcr.io/actions/actions-runner:2.338.2@sha256:6d0b2d80d80f143f77dcb676e50920100bbb547e39e883454d57f45ab8c31300
-
-          USER root
-          # Use Ubuntu's Azure mirror on the hosted image builder.
-          RUN sources=/etc/apt/sources.list.d/ubuntu.sources \
-              && sed -E -i.orig 's#https?://(archive|security)\.ubuntu\.com/ubuntu#https://azure.archive.ubuntu.com/ubuntu#g' "$sources" \
-              && apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update \
-              && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
-                  build-essential cmake pkg-config python3 \
-              && mv "$sources.orig" "$sources" \
-              && rm -rf /var/lib/apt/lists/*
-
-          USER runner
-          DOCKERFILE
+          set -euo pipefail
+          docker manifest inspect docker.io/matrixorigin/actions-runner:dind > /dev/null
+          docker pull --platform linux/amd64 "$BASE"
+          docker save "$BASE" -o "$RUNNER_TEMP/base.tar"
+          python3 "$PROBE/delta.py" load "$RUNNER_TEMP/base.tar" "$RUNNER_TEMP/candidate/tools.tgz" | docker load
+          actual=$(docker image inspect "$IMAGE" --format '{{.Id}}')
+          echo "Loaded $actual"
+          test "$actual" = "$EXPECTED_IMAGE"
       - name: Execute the unchanged Coverage preflight offline
         run: |
           docker run -i --rm --network none "$IMAGE" env RUNNER_TEMP=/tmp GITHUB_PATH=/tmp/paths bash -ec '
             bash -s
-            dpkg-query -W | wc -l
-            python_dir=$(cat /tmp/paths)
-            "$python_dir/python" --version
-          ' < scripts/coverage_cs_build_tools.sh
-      - name: Compile and link with the image under the production user
+            "$(cat /tmp/paths)/python" --version
+          ' < worker-ci/scripts/coverage_cs_build_tools.sh
+      - name: Compile and link with the image as the runner user
         run: |
           docker run --rm --network none "$IMAGE" bash -euc '
             test "$(id -un)" = runner
