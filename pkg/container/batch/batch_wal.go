@@ -91,9 +91,11 @@ func (bat *BatchWithDeletes) WriteWAL(w io.Writer, attrs []string, mp *mpool.MPo
 }
 
 // ReadWAL reads what WriteWAL wrote, and returns the batch and its column
-// names. The vectors are read-only; the deletes are from mp.
+// names. The vectors are read-only; the deletes are from mp. On an error it
+// returns the part that could be read, which the caller closes.
 func ReadWAL(r io.Reader, mp *mpool.MPool) (bat *BatchWithDeletes, attrs []string, n int64, err error) {
 	var tmpn int64
+	bat = NewBatchWithDeletes(0)
 	buffer := vector.NewVec(types.T_varchar.ToType(), nil)
 	if tmpn, err = readVector(buffer, r); err != nil {
 		return
@@ -116,20 +118,12 @@ func ReadWAL(r io.Reader, mp *mpool.MPool) (bat *BatchWithDeletes, attrs []strin
 		vecTypes[i] = types.DecodeType(buf)
 		pos++
 	}
-	read := NewBatchWithDeletes(len(vecTypes))
-	defer func() {
-		if err != nil {
-			read.Close()
-		} else {
-			bat = read
-		}
-	}()
 	for _, vecType := range vecTypes {
 		vec := vector.NewVec(vecType, nil)
 		if tmpn, err = readVector(vec, r); err != nil {
 			return
 		}
-		read.Vecs = append(read.Vecs, vec)
+		bat.Vecs = append(bat.Vecs, vec)
 		n += tmpn
 	}
 	// Read Deletes
@@ -146,9 +140,9 @@ func ReadWAL(r io.Reader, mp *mpool.MPool) (bat *BatchWithDeletes, attrs []strin
 	if _, err = io.ReadFull(r, buf); err != nil {
 		return
 	}
-	read.SetDeletes(&nulls.Nulls{})
-	read.Deletes.Init(mp)
-	if err = read.Deletes.Read(buf); err != nil {
+	bat.SetDeletes(&nulls.Nulls{})
+	bat.Deletes.Init(mp)
+	if err = bat.Deletes.Read(buf); err != nil {
 		return
 	}
 	n += int64(size)

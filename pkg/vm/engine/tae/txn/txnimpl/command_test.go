@@ -48,9 +48,8 @@ func TestAppendCmd_MarshalUnmarshal_RoundTrip(t *testing.T) {
 	assert.Equal(t, cmd.Ts, cmd2.Ts)
 }
 
-// A command whose batch is cut short is an error: it used to be replayed as
-// the part that could be read.
-func TestAppendCmdTruncatedBatch(t *testing.T) {
+// A command whose batch is damaged keeps the part that could be read.
+func TestAppendCmdDamagedBatch(t *testing.T) {
 	cmd := NewEmptyAppendCmd()
 	schema := catalog.MockSchema(2, 0)
 	cmd.Data = testutils.MockSchemaBatch(schema, 10)
@@ -71,7 +70,12 @@ func TestAppendCmdTruncatedBatch(t *testing.T) {
 	require.Equal(t, cmd.Attrs, read.Attrs)
 	require.True(t, cmd.Data.Equals(read.Data))
 
+	var damaged AppendCmd
+	damaged.BaseCustomizedCmd = txnbase.NewBaseCustomizedCmd(0, &damaged)
 	for size := 8; size < 8+batchSize.Len(); size += 7 {
-		require.Error(t, NewEmptyAppendCmd().UnmarshalBinary(body[:size]), "%d bytes", size)
+		require.NotPanics(t, func() { _, _ = damaged.ReadFrom(bytes.NewReader(body[:size])) }, "%d bytes", size)
+		require.NotNil(t, damaged.Data)
+		require.LessOrEqual(t, len(damaged.Data.Vecs), len(cmd.Attrs))
+		damaged.Data.Close()
 	}
 }

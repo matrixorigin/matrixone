@@ -36,7 +36,7 @@ func TestCollationMetadataBatchReadersRejectBeforeAllocation(t *testing.T) {
 	var bat *BatchWithDeletes
 	require.NotPanics(t, func() { bat, _, _, err = ReadWAL(bytes.NewReader(wire.Bytes()), mp) })
 	require.ErrorContains(t, err, "collation")
-	require.Nil(t, bat)
+	require.Empty(t, bat.Vecs)
 }
 
 func TestCollationMetadataBatchPayloadRejection(t *testing.T) {
@@ -62,7 +62,7 @@ func TestCollationMetadataBatchPayloadRejection(t *testing.T) {
 	require.NoError(t, err)
 	bat, _, _, err := ReadWAL(bytes.NewReader(wire.Bytes()), mp)
 	require.ErrorContains(t, err, "collation")
-	require.Nil(t, bat)
+	require.Empty(t, bat.Vecs)
 }
 
 func TestCollationMetadataBatchEnvelopeShape(t *testing.T) {

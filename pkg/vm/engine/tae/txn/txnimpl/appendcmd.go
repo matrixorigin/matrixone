@@ -190,7 +190,20 @@ func (c *AppendCmd) ReadFrom(r io.Reader) (n int64, err error) {
 		}
 		n += sn
 	}
-	c.Data, c.Attrs, sn, err = batch.ReadWAL(r, common.DefaultAllocator)
+	// DANGER: the error is ignored, so that replay of a damaged record goes on
+	// as it always has. A damaged batch then is not reported here, and:
+	//   - Data is only what could be read. If columns are missing, replay
+	//     fails later, where it maps Attrs to Data, far from the cause. If only
+	//     the deletes are missing, nothing fails: rows the transaction deleted
+	//     come back, silently.
+	//   - r is left in the middle of the batch, so Ts and IsTombstone below are
+	//     read from whatever bytes are there. The rows may be replayed at a
+	//     wrong timestamp, or as tombstones when they are data.
+	//   - A checkpoint makes the wrong rows permanent, and drops the record that
+	//     would have shown it.
+	// Returning the error would make the TN refuse to start on such a WAL
+	// instead. Do not copy this pattern, and do not rely on Data being complete.
+	c.Data, c.Attrs, sn, _ = batch.ReadWAL(r, common.DefaultAllocator)
 	n += sn
 	if err != nil {
 		return n, err

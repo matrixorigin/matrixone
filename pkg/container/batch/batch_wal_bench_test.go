@@ -115,7 +115,7 @@ func BenchmarkAttrBatch(b *testing.B) {
 	}
 }
 
-// A record cut short anywhere is an error, and leaves nothing allocated.
+// A record cut short anywhere is an error, with the part that could be read.
 func TestReadWALTruncated(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
@@ -131,7 +131,11 @@ func TestReadWALTruncated(t *testing.T) {
 	for size := range w.Len() {
 		got, _, _, err := ReadWAL(bytes.NewReader(w.Bytes()[:size]), mp)
 		require.Error(t, err, "%d bytes", size)
-		require.Nil(t, got)
+		require.LessOrEqual(t, len(got.Vecs), 2)
+		for _, vec := range got.Vecs {
+			require.Equal(t, 70, vec.Length())
+		}
+		got.Close()
 		require.Zero(t, mp.CurrNB())
 	}
 }
