@@ -3894,7 +3894,7 @@ func TestRegularIndexSelectorEncodedCostControls(t *testing.T) {
 		{
 			name:  "selective encoded projection wins",
 			parts: wideParts, leadingSel: 0.001, outcnt: 800, cost: 800_000,
-			colRefs: map[int32]int{1: 1, 2: 1}, wantIndex: true, wantBackfill: true,
+			colRefs: map[int32]int{1: 1, 2: 1}, wantIndex: true,
 		},
 		{
 			name:  "broad encoded projection loses",
@@ -3914,7 +3914,7 @@ func TestRegularIndexSelectorEncodedCostControls(t *testing.T) {
 		{
 			name:  "one extraction consumer stays below crossover",
 			parts: wideParts, leadingSel: 0.05, outcnt: 40_000, cost: 800_000,
-			colRefs: map[int32]int{1: 1, 2: 1}, wantIndex: true, wantBackfill: true,
+			colRefs: map[int32]int{1: 1, 2: 1}, wantIndex: true,
 		},
 		{
 			name:  "repeated extraction consumers cross",
@@ -4876,21 +4876,56 @@ func TestEncodedIndexCostChoosesNarrowCoveringSiblingIndependentOfDDLOrder(t *te
 }
 
 func TestEncodedIndexCostChoosesAcrossCoveringAndBackfill(t *testing.T) {
-	ctx := newEncodedExistsPlanTestContext(t, 50)
-	ctx.tables["cost_activity"].Indexes = nil
-	addCostActivityRegularIndex(t, ctx, "idx_state_wide_covering", []string{
-		"state", "tenant_id", "created_at", "activity_id", "amount",
-		catalog.CreateAlias(catalog.CPrimaryKeyColName),
-	}, false)
-	addCostActivityRegularIndex(t, ctx, "idx_state_narrow_backfill", []string{
-		"state", catalog.CreateAlias(catalog.CPrimaryKeyColName),
-	}, false)
+	const covering = "idx_state_covering"
+	const backfill = "idx_state_backfill"
+	for _, test := range []struct {
+		name          string
+		backfillFirst bool
+		wideKey       bool
+		wantIndex     string
+	}{
+		{name: "covering first", wantIndex: covering},
+		{name: "backfill first", backfillFirst: true, wantIndex: covering},
+		{name: "wide encoded key favors backfill", wideKey: true, wantIndex: backfill},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := newEncodedExistsPlanTestContext(t, 50)
+			// Hold reader count fixed while comparing candidate costs.
+			base := *ctx.MockCompilerContext
+			ctx.ResolveVariableFunc = func(name string, system, global bool) (any, error) {
+				if name == "max_dop" {
+					return int64(1), nil
+				}
+				return base.ResolveVariable(name, system, global)
+			}
+			activity := ctx.tables["cost_activity"]
+			activity.Indexes = nil
+			parts := []string{"state", "tenant_id", "created_at", "activity_id"}
+			if test.wideKey {
+				const name = "details"
+				colPos := len(activity.Cols)
+				activity.Cols = append(activity.Cols, &planpb.ColDef{
+					ColId: uint64(colPos), Name: name, OriginName: name,
+					Typ:     planpb.Type{Id: int32(types.T_varchar), Width: 512, NotNullable: true},
+					Default: &planpb.Default{},
+				})
+				activity.Name2ColIndex[name] = int32(colPos)
+				stats := ctx.statsByID[activity.TblId]
+				stats.SizeMap[name] = uint64(stats.TableCnt) * 256
+				parts = append(parts, name)
+			}
+			pk := catalog.CreateAlias(catalog.CPrimaryKeyColName)
+			addCostActivityRegularIndex(t, ctx, covering, append(parts, "amount", pk), false)
+			addCostActivityRegularIndex(t, ctx, backfill, []string{"state", pk}, test.backfillFirst)
 
-	queryPlan, err := runOneStmt(&encodedIndexPlanTestOptimizer{ctx: ctx}, t,
-		"select amount from cost_activity where state = 'READY'")
-	require.NoError(t, err)
-	require.Equal(t, "idx_state_narrow_backfill", findFirstIndexScanName(queryPlan))
-	require.True(t, planHasIndexJoin(queryPlan))
+			queryPlan, err := runOneStmt(&encodedIndexPlanTestOptimizer{ctx: ctx}, t,
+				"select amount from cost_activity where state = 'READY'")
+			require.NoError(t, err)
+			require.Equal(t, int64(1), queryPlan.GetQuery().MaxDop)
+			require.Equal(t, test.wantIndex, findFirstIndexScanName(queryPlan))
+			require.Equal(t, test.wantIndex == backfill, planHasIndexJoin(queryPlan))
+		})
+	}
 }
 
 func TestEncodedIndexCostChoosesAcrossPointAndRange(t *testing.T) {
