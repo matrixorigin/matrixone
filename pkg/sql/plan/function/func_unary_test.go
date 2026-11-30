@@ -3661,6 +3661,21 @@ func TestLoadFileBorrowedServiceLifetime(t *testing.T) {
 	}
 }
 
+func TestReadLoadFileKeepsBlobOverflowError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "oversized")
+	file, err := os.Create(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = file.Close() })
+	require.NoError(t, file.Truncate(int64(types.MaxBlobLen)+1))
+	require.NoError(t, file.Close())
+
+	proc := newSQLFileAccessTestProc(t)
+	data, err := readLoadFileContents(path, proc)
+	require.Nil(t, data)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInternal))
+	require.ErrorContains(t, err, "Data too long for blob")
+}
+
 func TestReadLoadFileContentsHonorsContext(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "owned.txt")
 	require.NoError(t, os.WriteFile(path, []byte("owned"), 0o600))

@@ -160,7 +160,7 @@ func (st *loadFileChunksState) call(tf *TableFunction, proc *process.Process) (v
 		dl := st.dl
 		dl.Offset = st.curOffset
 		dl.Size = size
-		data, err := dl.GetBytesLimit(proc, size)
+		data, err := dl.ReadUpTo(proc, size+1)
 		if err != nil {
 			return vm.CancelResult, err
 		}

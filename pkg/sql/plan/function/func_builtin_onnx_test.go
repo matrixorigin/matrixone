@@ -34,7 +34,7 @@ import (
 const onnxTestdata = "../../../mlai/onnx/testdata/"
 
 func TestOnnxSetupCancellationOwnsInputAndSlot(t *testing.T) {
-	pool := onnxSessionPool{live: semaphore.NewWeighted(1), builders: semaphore.NewWeighted(1)}
+	builders := semaphore.NewWeighted(1)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	started, finish := make(chan struct{}), make(chan struct{})
@@ -45,7 +45,7 @@ func TestOnnxSetupCancellationOwnsInputAndSlot(t *testing.T) {
 	observed := make(chan string, 1)
 	go func() {
 		timed := process.WithStatementTimeout(ctx, process.StatementTimeoutExecution)
-		_, err := pool.build(timed, model, true, func(data []byte) (*onnx.Session, error) {
+		_, err := buildOnnxSession(timed, builders, model, true, func(data []byte) (*onnx.Session, error) {
 			close(started)
 			<-finish
 			observed <- string(data)
@@ -53,76 +53,45 @@ func TestOnnxSetupCancellationOwnsInputAndSlot(t *testing.T) {
 		})
 		result <- err
 	}()
-	<-started
-	cancel()
-	require.ErrorIs(t, <-result, context.Canceled)
-	model[0] = 'X'
-	require.False(t, pool.live.TryAcquire(1))
-	release()
-	require.Equal(t, "model", <-observed)
-	wait, stop := context.WithTimeout(t.Context(), 5*time.Second)
-	defer stop()
-	require.NoError(t, pool.builders.Acquire(wait, 1))
-	pool.builders.Release(1)
-	require.True(t, pool.live.TryAcquire(1), "the late result must be destroyed before the builder is released")
-	pool.live.Release(1)
-}
-
-func TestOnnxSessionCapacityAndReuse(t *testing.T) {
-	skipNoOnnxRuntime(t)
-	pool := onnxSessionPool{live: semaphore.NewWeighted(1), builders: semaphore.NewWeighted(1)}
-	model := onnxTestModel(t, "sum_and_difference.onnx")
-	request, cancel := context.WithTimeout(t.Context(), time.Minute)
-	defer cancel()
-	timed := process.WithStatementTimeout(request, process.StatementTimeoutExecution)
-	session, err := pool.build(timed, model, false, onnx.NewSession)
-	require.NoError(t, err)
-	_, err = pool.build(timed, model, false, onnx.NewSession)
-	require.ErrorContains(t, err, "resource exhausted: ONNX session limit")
-
-	// The ordinary request deadline does not consume a SQL-timeout slot.
-	ordinary, err := pool.build(request, model, false, onnx.NewSession)
-	require.NoError(t, err)
-	require.NoError(t, ordinary.Close())
-	require.NoError(t, session.Close())
-	_, err = pool.build(timed, []byte("invalid"), false, onnx.NewSession)
-	require.Error(t, err)
-	session, err = pool.build(timed, model, false, onnx.NewSession)
-	require.NoError(t, err)
-	require.NoError(t, session.Close())
-}
-
-func TestOnnxRetiringSessionKeepsItsSlotAfterCancellation(t *testing.T) {
-	slots := semaphore.NewWeighted(1)
-	require.True(t, slots.TryAcquire(1))
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	started, finish := make(chan struct{}), make(chan struct{})
-	release := sync.OnceFunc(func() { close(finish) })
-	defer release()
-	op := &opOnnxRun{queryDone: ctx.Done(), sess: &boundedOnnxSession{Session: &onnx.Session{}, release: func() {
-		close(started)
-		<-finish
-		slots.Release(1)
-	}}}
-	result := make(chan error, 1)
-	go func() { result <- op.Reset() }()
-	<-started
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("constructor did not start")
+	}
 	cancel()
 	select {
 	case err := <-result:
-		require.NoError(t, err)
+		require.ErrorIs(t, err, context.Canceled)
 	case <-time.After(5 * time.Second):
-		t.Fatal("reset waited for native retirement")
+		t.Fatal("query waited for the constructor")
 	}
-	require.Nil(t, op.sess)
-	require.NoError(t, op.Close())
-	require.False(t, slots.TryAcquire(1))
+	model[0] = 'X'
+	require.False(t, builders.TryAcquire(1))
 	release()
 	wait, stop := context.WithTimeout(t.Context(), 5*time.Second)
 	defer stop()
-	require.NoError(t, slots.Acquire(wait, 1))
-	slots.Release(1)
+	require.NoError(t, builders.Acquire(wait, 1))
+	defer builders.Release(1)
+	require.Equal(t, "model", <-observed)
+}
+
+func TestOnnxAcceptedSessionsDoNotHoldBuilderCapacity(t *testing.T) {
+	skipNoOnnxRuntime(t)
+	builders := semaphore.NewWeighted(1)
+	model := onnxTestModel(t, "sum_and_difference.onnx")
+	request, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	timed := process.WithStatementTimeout(request, process.StatementTimeoutExecution)
+
+	_, err := buildOnnxSession(timed, builders, []byte("invalid"), false, onnx.NewSession)
+	require.Error(t, err)
+	for range 5 {
+		session, err := buildOnnxSession(timed, builders, model, false, onnx.NewSession)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, session.Close()) })
+	}
+	require.NoError(t, builders.Acquire(request, 1))
+	builders.Release(1)
 }
 
 func skipNoOnnxRuntime(t *testing.T) {

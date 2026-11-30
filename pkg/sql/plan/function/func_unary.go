@@ -4275,8 +4275,18 @@ func Soundex(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *
 }
 
 func readLoadFileContents(filePath string, proc *process.Process) ([]byte, error) {
-	dl := datalink.Datalink{MoPath: filePath, Size: -1}
-	return dl.GetBytesLimit(proc, int64(types.MaxBlobLen))
+	return readLoadFileBlob(datalink.Datalink{MoPath: filePath, Size: -1}, proc)
+}
+
+func readLoadFileBlob(dl datalink.Datalink, proc *process.Process) ([]byte, error) {
+	contents, err := dl.ReadUpTo(proc, int64(types.MaxBlobLen)+1)
+	if err != nil {
+		return nil, err
+	}
+	if len(contents) > types.MaxBlobLen {
+		return nil, moerr.NewInternalError(proc.Ctx, "Data too long for blob")
+	}
+	return contents, nil
 }
 
 // Too confused.
@@ -4358,7 +4368,7 @@ func readLoadFileDatalinkContents(filePath string, proc *process.Process) ([]byt
 	if size > int64(types.MaxBlobLen) {
 		return nil, moerr.NewInternalError(proc.Ctx, "Data too long for blob")
 	}
-	return dl.GetBytesLimit(proc, int64(types.MaxBlobLen))
+	return readLoadFileBlob(dl, proc)
 }
 
 // LoadFileDatalink reads a file from the file service and returns the content as a blob.

@@ -42,10 +42,11 @@ import (
 
 // S3FS is a FileService implementation backed by S3
 type S3FS struct {
-	name       string
-	storage    ObjectStorage
-	rawStorage ObjectStorage
-	keyPrefix  string
+	sqlReadMode SQLReadMode
+	name        string
+	storage     ObjectStorage
+	rawStorage  ObjectStorage
+	keyPrefix   string
 
 	memCache    *MemCache
 	diskCache   *DiskCache
@@ -105,7 +106,9 @@ func NewS3FS(
 
 	args.NoDefaultCredentials = args.NoDefaultCredentials || noDefaultCredential || args.callerCredentialsOnly
 
+	backend := selectObjectStorageBackend(args)
 	fs := &S3FS{
+		sqlReadMode:     objectStorageReadMode(backend, args),
 		name:            args.Name,
 		keyPrefix:       args.KeyPrefix,
 		asyncUpdate:     true,
@@ -115,7 +118,7 @@ func NewS3FS(
 	}
 
 	var err error
-	switch selectObjectStorageBackend(args) {
+	switch backend {
 
 	case objectStorageHDFS:
 		// HDFS

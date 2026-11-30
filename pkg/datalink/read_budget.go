@@ -16,81 +16,75 @@ package datalink
 
 import (
 	"context"
-	"crypto/sha256"
 	"runtime"
-	"strings"
-	"sync"
+	"sync/atomic"
+	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/async"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/perfcounter"
+	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"golang.org/x/sync/semaphore"
 )
 
-type sourceBudget struct {
-	slots *semaphore.Weighted
-	refs  int
-}
+var localReadSlots = semaphore.NewWeighted(int64(2 * runtime.GOMAXPROCS(0)))
+var blockingReadSlots = semaphore.NewWeighted(int64(2 * runtime.GOMAXPROCS(0)))
 
-var readBudget = struct {
-	sync.Mutex
-	blocking   *semaphore.Weighted
-	responsive *semaphore.Weighted
-	perSource  int64
-	sources    map[[32]byte]*sourceBudget
-}{
-	blocking:   semaphore.NewWeighted(int64(2 * runtime.GOMAXPROCS(0))),
-	responsive: semaphore.NewWeighted(int64(2 * runtime.GOMAXPROCS(0))),
-	perSource:  int64(runtime.GOMAXPROCS(0)),
-	sources:    make(map[[32]byte]*sourceBudget),
-}
-
-// AcquireRead bounds outstanding reads, including canceled reads still being
-// cleaned up. Context-responsive and potentially blocking providers have
-// separate budgets, and each source has its own share. Keys contain no secrets.
-func (d Datalink) AcquireRead(ctx context.Context, fs fileservice.FileService) (func(), error) {
-	path, err := d.parsedPath()
+func readDatalink[T any](proc *process.Process, source Datalink, cachedRange bool, read func(context.Context, fileservice.FileService) (T, error)) (T, error) {
+	ctx, fs := proc.Ctx, proc.GetFileService()
+	if err := ctx.Err(); err != nil {
+		var zero T
+		return zero, err
+	}
+	if _, timed := ctx.Deadline(); !timed {
+		return read(process.SQLFileAccessContext(ctx, proc), fs)
+	}
+	path, err := source.parsedPath()
 	if err != nil {
-		return nil, err
+		var zero T
+		return zero, err
 	}
-	source := strings.ToLower(path.Service) + "\x00" + strings.Join(path.ServiceArguments, "\x00")
-	if path.Service == "" {
-		source = path.File
+	var slots *semaphore.Weighted
+	switch fileservice.SQLReadModeForPath(fs, path, cachedRange) {
+	case fileservice.SQLReadLocal:
+		slots = localReadSlots
+	case fileservice.SQLReadBlocking:
+		slots = blockingReadSlots
+	default:
+		return read(process.SQLFileAccessContext(ctx, proc), fs)
 	}
-	global := readBudget.blocking
-	if fileservice.SQLReadUsesContext(fs, path) {
-		global = readBudget.responsive
-		source = "\x01" + source
-	} else {
-		source = "\x00" + source
+
+	if err := slots.Acquire(ctx, 1); err != nil {
+		var zero T
+		return zero, err
 	}
-	key := sha256.Sum256([]byte(source))
-	readBudget.Lock()
-	entry := readBudget.sources[key]
-	if entry == nil {
-		entry = &sourceBudget{slots: semaphore.NewWeighted(readBudget.perSource)}
-		readBudget.sources[key] = entry
-	}
-	entry.refs++
-	readBudget.Unlock()
-	releaseRef := func() {
-		readBudget.Lock()
-		entry.refs--
-		if entry.refs == 0 {
-			delete(readBudget.sources, key)
+	account, role := proc.GetSessionInfo().Account, proc.GetSessionInfo().Role
+	counters := new(perfcounter.CounterSet)
+	stats := statistic.NewStatsInfo()
+	started := time.Now()
+	result, err := async.Await(ctx, func() { slots.Release(1) }, func(worker context.Context) (T, error) {
+		worker = fileservice.WithSQLFileAccess(worker, account, role)
+		worker = perfcounter.WithCounterSet(worker, counters)
+		worker = statistic.ContextWithStatsInfo(worker, stats)
+		return read(worker, fs)
+	}, nil)
+
+	// A canceled worker may still update its private counters. Only the
+	// caller merges the snapshot, before its query statistics can be reused.
+	perfcounter.MergeStatementFileServiceCounters(ctx, counters)
+	if current := statistic.StatsInfoFromContext(ctx); current != nil {
+		ioTime := time.Duration(atomic.LoadInt64(&stats.IOAccessTimeConsumption))
+		prefetch := time.Duration(atomic.LoadInt64(&stats.S3FSPrefetchFileIOMergerTimeConsumption))
+		if ctx.Err() != nil {
+			// A stalled read may not have reached the backend's accounting
+			// defer yet. Count the wait observed by this query once.
+			ioTime = max(ioTime, time.Since(started)-prefetch)
 		}
-		readBudget.Unlock()
+		current.AddIOAccessTimeConsumption(ioTime)
+		current.AddS3FSPrefetchFileIOMergerTimeConsumption(prefetch)
+		current.AddLocalFSReadIOMergerTimeConsumption(time.Duration(atomic.LoadInt64(&stats.LocalFSReadIOMergerTimeConsumption)))
+		current.AddS3FSReadIOMergerTimeConsumption(time.Duration(atomic.LoadInt64(&stats.S3FSReadIOMergerTimeConsumption)))
 	}
-	if err := entry.slots.Acquire(ctx, 1); err != nil {
-		releaseRef()
-		return nil, err
-	}
-	if err := global.Acquire(ctx, 1); err != nil {
-		entry.slots.Release(1)
-		releaseRef()
-		return nil, err
-	}
-	return func() {
-		global.Release(1)
-		entry.slots.Release(1)
-		releaseRef()
-	}, nil
+	return result, err
 }

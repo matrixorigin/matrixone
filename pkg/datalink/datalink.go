@@ -17,7 +17,6 @@ package datalink
 import (
 	"context"
 	"io"
-	"math"
 	"net/url"
 	"path/filepath"
 	"runtime"
@@ -27,7 +26,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/async"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/datalink/docx"
 	"github.com/matrixorigin/matrixone/pkg/datalink/pdf"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
@@ -116,35 +114,19 @@ func validateAsyncPath(path fileservice.Path) error {
 }
 
 func (d Datalink) GetBytes(proc *process.Process) ([]byte, error) {
-	return d.GetBytesLimit(proc, -1)
+	return d.ReadUpTo(proc, -1)
 }
 
-func (d Datalink) GetBytesLimit(proc *process.Process, maxBytes int64) ([]byte, error) {
-	ctx, fs := proc.Ctx, proc.GetFileService()
-	if _, timed := ctx.Deadline(); !timed {
-		return d.GetBytesWithContext(process.SQLFileAccessContext(ctx, proc), fs, maxBytes)
-	}
-	account, role := proc.GetSessionInfo().Account, proc.GetSessionInfo().Role
-	read := func(ctx context.Context) ([]byte, error) {
-		return d.GetBytesWithContext(fileservice.WithSQLFileAccess(ctx, account, role), fs, maxBytes)
-	}
-	return awaitFileRead(ctx, d, fs, read)
+// ReadUpTo returns at most limit bytes. A negative limit reads all the input.
+func (d Datalink) ReadUpTo(proc *process.Process, limit int64) ([]byte, error) {
+	// A single unknown-size ReadCloserForRead entry bypasses the S3 disk
+	// cache lookup and cannot publish a cache fill.
+	return readDatalink(proc, d, d.Size >= 0, func(ctx context.Context, fs fileservice.FileService) ([]byte, error) {
+		return d.readBytes(ctx, fs, limit)
+	})
 }
 
-// Some file operations do not respond to cancellation. Limit detached work and
-// retain its slot until the backend returns, even after the query has expired.
-func awaitFileRead[T any](ctx context.Context, source Datalink, fs fileservice.FileService, read func(context.Context) (T, error)) (T, error) {
-	release, err := source.AcquireRead(ctx, fs)
-	if err != nil {
-		var zero T
-		return zero, err
-	}
-	return async.Await(ctx, release, read, nil)
-}
-
-// GetBytesWithContext reads an already authorized datalink using a captured
-// request identity and file service. It does not retain the query process.
-func (d Datalink) GetBytesWithContext(ctx context.Context, fs fileservice.FileService, maxBytes int64) (data []byte, err error) {
+func (d Datalink) readBytes(ctx context.Context, fs fileservice.FileService, limit int64) (data []byte, err error) {
 	r, err := d.newReadCloser(ctx, fs)
 	if err != nil {
 		return nil, err
@@ -163,17 +145,10 @@ func (d Datalink) GetBytesWithContext(ctx context.Context, fs fileservice.FileSe
 	if ctx.Done() != nil {
 		reader = datalinkContextReader{ctx: ctx, reader: r}
 	}
-	if maxBytes >= 0 && maxBytes < math.MaxInt64 {
-		reader = io.LimitReader(reader, maxBytes+1)
+	if limit >= 0 {
+		reader = io.LimitReader(reader, limit)
 	}
-	fileBytes, err := io.ReadAll(reader)
-	if err != nil {
-		return nil, err
-	}
-	if maxBytes >= 0 && int64(len(fileBytes)) > maxBytes {
-		return nil, moerr.NewInvalidInputNoCtxf("datalink exceeds the %d-byte limit", maxBytes)
-	}
-	return fileBytes, nil
+	return io.ReadAll(reader)
 }
 
 type datalinkContextReader struct {
@@ -218,7 +193,7 @@ func (d Datalink) GetPlainText(proc *process.Process) ([]byte, error) {
 		return nil, err
 	}
 	release := func() { documentSlots.Release(1) }
-	data, err := d.GetBytesLimit(proc, int64(types.MaxBlobLen))
+	data, err := d.GetBytes(proc)
 	if err != nil {
 		release()
 		return nil, err
@@ -383,15 +358,7 @@ func (d Datalink) newReadCloser(ctx context.Context, fs fileservice.FileService)
 // ETL service on every exit path. Configured named services are borrowed and
 // remain owned by the process registry.
 func (d Datalink) StatFile(proc *process.Process) (*fileservice.DirEntry, error) {
-	ctx, fs := proc.Ctx, proc.GetFileService()
-	if _, timed := ctx.Deadline(); !timed {
-		return d.statFile(process.SQLFileAccessContext(ctx, proc), fs)
-	}
-	account, role := proc.GetSessionInfo().Account, proc.GetSessionInfo().Role
-	stat := func(ctx context.Context) (*fileservice.DirEntry, error) {
-		return d.statFile(fileservice.WithSQLFileAccess(ctx, account, role), fs)
-	}
-	return awaitFileRead(ctx, d, fs, stat)
+	return readDatalink(proc, d, false, d.statFile)
 }
 
 func (d Datalink) statFile(ctx context.Context, fs fileservice.FileService) (*fileservice.DirEntry, error) {

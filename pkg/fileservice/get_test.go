@@ -24,23 +24,35 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-func TestSQLReadUsesContext(t *testing.T) {
+func TestSQLReadModeForPath(t *testing.T) {
+	cloud := &S3FS{name: "shared", sqlReadMode: SQLReadInline, diskCache: &DiskCache{}}
+	opaque := &S3FS{name: "shared", sqlReadMode: SQLReadBlocking, diskCache: &DiskCache{}}
+	named := Path{Service: "shared"}
 	for _, tc := range []struct {
-		name string
-		fs   FileService
-		path Path
-		want bool
+		name        string
+		fs          FileService
+		path        Path
+		cachedRange bool
+		want        SQLReadMode
 	}{
-		{"local", nil, Path{File: "/tmp/object"}, false},
-		{"hdfs", nil, Path{Service: "hdfs", ServiceArguments: []string{"endpoint=host:9000"}}, false},
-		{"disk", nil, Path{Service: "s3-opts", ServiceArguments: []string{"endpoint=disk", "bucket=/tmp"}}, false},
-		{"s3", nil, Path{Service: "s3-opts", ServiceArguments: []string{"endpoint=https://example.invalid", "bucket=test"}}, true},
-		{"named hdfs", &S3FS{name: "shared", rawStorage: &HDFS{}}, Path{Service: "shared"}, false},
-		{"named S3", &S3FS{name: "shared", rawStorage: &AwsSDKv2{}}, Path{Service: "shared"}, true},
-		{"unknown backend", &S3FS{name: "shared", rawStorage: dummyObjectStorage{}}, Path{Service: "shared"}, false},
+		{"local", nil, Path{File: "/tmp/object"}, false, SQLReadLocal},
+		{"hdfs", nil, Path{Service: "hdfs", ServiceArguments: []string{"endpoint=host:9000"}}, false, SQLReadBlocking},
+		{"dynamic disk", nil, Path{Service: "s3-opts", ServiceArguments: []string{"endpoint=disk", "bucket=/tmp"}}, false, SQLReadLocal},
+		{"dynamic Aliyun keys", nil, Path{Service: "s3-opts", ServiceArguments: []string{"endpoint=oss-cn.aliyuncs.com", "key=test", "secret=test"}}, false, SQLReadInline},
+		{"dynamic Aliyun role", nil, Path{Service: "s3-opts", ServiceArguments: []string{"endpoint=oss-cn.aliyuncs.com", "key=test", "secret=test", "role-arn=role"}}, false, SQLReadBlocking},
+		{"dynamic MinIO role", nil, Path{Service: "s3-opts", ServiceArguments: []string{"endpoint=https://example.invalid", "is-minio=true", "role-arn=role"}}, false, SQLReadInline},
+		{"configured stream", cloud, named, false, SQLReadInline},
+		{"configured range", cloud, named, true, SQLReadLocal},
+		{"opaque refresh beats the cache", opaque, named, true, SQLReadBlocking},
+		{"unknown named service", &S3FS{name: "shared"}, named, true, SQLReadBlocking},
 	} {
-		t.Run(tc.name, func(t *testing.T) { assert.Equal(t, tc.want, SQLReadUsesContext(tc.fs, tc.path)) })
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, SQLReadModeForPath(tc.fs, tc.path, tc.cachedRange))
+		})
 	}
+	assert.Equal(t, SQLReadBlocking, objectStorageReadMode(objectStorageMinio, ObjectStorageArguments{RoleARN: "role"}))
+	assert.Equal(t, SQLReadBlocking, objectStorageReadMode(objectStorageAliyun, ObjectStorageArguments{RAMRole: "role"}))
+	assert.Equal(t, SQLReadInline, objectStorageReadMode(objectStorageAliyun, ObjectStorageArguments{BearerToken: "test"}))
 }
 
 func TestGetForBackup(t *testing.T) {

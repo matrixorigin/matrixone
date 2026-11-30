@@ -23,7 +23,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -175,17 +174,40 @@ func TestWasmDatalinkBlockedOpenDoesNotBlockHTTP(t *testing.T) {
 	}
 }
 
-func TestWasmTimedURLRejectsOversizedResponse(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Length", strconv.Itoa(maxTimedWasmBytes+1))
+func TestWasmDownloadUsesStatementContext(t *testing.T) {
+	started, stopped := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, req *http.Request) {
+		close(started)
+		<-req.Context().Done()
+		close(stopped)
 	}))
 	defer server.Close()
 	proc := testutil.NewProcess(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	proc.Ctx = process.WithStatementTimeout(ctx, process.StatementTimeoutBinding)
-	_, err := buildWasm(proc, server.URL)
-	require.ErrorContains(t, err, "Wasm module exceeds")
+	result := make(chan error, 1)
+	go func() {
+		_, err := buildWasm(proc, server.URL)
+		result <- err
+	}()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("download did not start")
+	}
+	cancel()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("download did not return")
+	}
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("HTTP request was not canceled")
+	}
 }
 
 func TestWasmInitClosesLateResultBeforeReleasingSlot(t *testing.T) {

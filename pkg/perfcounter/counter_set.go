@@ -60,29 +60,22 @@ type FileServiceCounterSet struct {
 	DiskReadSize atomic.Int64
 }
 
+const fileServiceCounterCount = 18
+
+func (c *FileServiceCounterSet) atomicCounters() [fileServiceCounterCount]*atomic.Int64 {
+	return [...]*atomic.Int64{
+		&c.S3.List, &c.S3.Head, &c.S3.Put, &c.S3.Get, &c.S3.Delete, &c.S3.DeleteMulti,
+		&c.Cache.Read, &c.Cache.Hit,
+		&c.Cache.Memory.Read, &c.Cache.Memory.Hit,
+		&c.Cache.Disk.Read, &c.Cache.Disk.Hit,
+		&c.Cache.Remote.Read, &c.Cache.Remote.Hit,
+		&c.ReadSize, &c.S3ReadSize, &c.S3WriteSize, &c.DiskReadSize,
+	}
+}
+
 func (c *CounterSet) Reset() {
-	// FileService.S3
-	c.FileService.S3.List.Store(0)
-	c.FileService.S3.Head.Store(0)
-	c.FileService.S3.Put.Store(0)
-	c.FileService.S3.Get.Store(0)
-	c.FileService.S3.Delete.Store(0)
-	c.FileService.S3.DeleteMulti.Store(0)
-
-	// FileService.Cache
-	c.FileService.Cache.Read.Store(0)
-	c.FileService.Cache.Hit.Store(0)
-	c.FileService.Cache.Memory.Read.Store(0)
-	c.FileService.Cache.Memory.Hit.Store(0)
-	c.FileService.Cache.Disk.Read.Store(0)
-	c.FileService.Cache.Disk.Hit.Store(0)
-	c.FileService.Cache.Remote.Read.Store(0)
-	c.FileService.Cache.Remote.Hit.Store(0)
-
-	// FileService top-level
-	c.FileService.ReadSize.Store(0)
-	c.FileService.S3ReadSize.Store(0)
-	c.FileService.S3WriteSize.Store(0)
-	c.FileService.DiskReadSize.Store(0)
+	for _, counter := range c.FileService.atomicCounters() {
+		counter.Store(0)
+	}
 	c.ProtocolOutputWaitNS.Store(0)
 }

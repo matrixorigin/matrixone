@@ -129,38 +129,68 @@ func GetForETLWithParsedPath(ctx context.Context, fs FileService, rawPath string
 	return getForETLWithParsedPath(ctx, fs, rawPath, actual)
 }
 
-// SQLReadUsesContext reports whether a SQL file target uses a network object
-// store whose request and response body are controlled by its context. Local,
-// HDFS and unknown named services may remain blocked after cancellation.
-func SQLReadUsesContext(fs FileService, path Path) bool {
+// SQLReadMode identifies work that can outlive the requesting statement.
+// Local syscalls use a different budget from blocking remote providers.
+type SQLReadMode uint8
+
+const (
+	SQLReadBlocking SQLReadMode = iota
+	SQLReadInline
+	SQLReadLocal
+)
+
+func SQLReadModeForPath(fs FileService, path Path, cachedRange bool) SQLReadMode {
 	if path.Service == "" {
-		return false
+		return SQLReadLocal
 	}
 	if len(path.ServiceArguments) != 0 {
 		args, err := parseFileServiceArguments(path, true)
 		if err != nil {
-			return false
+			return SQLReadInline // The normal path reports the argument error.
 		}
-		backend := selectObjectStorageBackend(args)
-		return backend != objectStorageHDFS && backend != objectStorageDisk
+		// Dynamic SQL construction uses request-owned credentials.
+		args.callerCredentialsOnly = true
+		return objectStorageReadMode(selectObjectStorageBackend(args), args)
 	}
-	if fs == nil {
-		return false
-	}
-	service, err := Get[FileService](fs, path.Service)
+
+	service, err := Get[ETLFileService](fs, path.Service)
 	if err != nil {
-		return false
+		return SQLReadInline // The lookup error is synchronous.
 	}
-	s3, ok := service.(*S3FS)
-	if !ok || s3.rawStorage == nil {
-		return false
-	}
-	switch s3.rawStorage.(type) {
-	case *AwsSDKv2, *MinioSDK, *AliyunSDK, *QCloudSDK:
-		return true
+	switch service := service.(type) {
+	case *LocalETLFS:
+		return SQLReadLocal
+	case *S3FS:
+		if service.sqlReadMode == SQLReadInline && cachedRange && service.diskCache != nil {
+			return SQLReadLocal
+		}
+		return service.sqlReadMode
 	default:
-		return false
+		return SQLReadBlocking
 	}
+}
+
+// Some SDKs acquire credentials before executing the context-bound request.
+// Classify that work as well as the object I/O.
+func objectStorageReadMode(backend objectStorageBackend, args ObjectStorageArguments) SQLReadMode {
+	switch backend {
+	case objectStorageDisk:
+		return SQLReadLocal
+	case objectStorageAWS, objectStorageQCloud:
+		return SQLReadInline
+	case objectStorageAliyun:
+		if args.RoleARN != "" {
+			return SQLReadBlocking
+		}
+		if args.KeyID != "" && args.KeySecret != "" || args.RAMRole == "" && args.BearerToken != "" {
+			return SQLReadInline
+		}
+	case objectStorageMinio:
+		if args.RoleARN == "" || args.callerCredentialsOnly {
+			return SQLReadInline
+		}
+	}
+	return SQLReadBlocking
 }
 
 func getForETLWithParsedPath(ctx context.Context, fs FileService, rawPath string, fsPath Path) (res ETLFileService, readPath string, err error) {

@@ -37,7 +37,8 @@ import (
 
 type blockedReadService struct {
 	fileservice.ETLFileService
-	open func(*fileservice.IOVector) error
+	name string
+	open func(context.Context, *fileservice.IOVector) error
 }
 
 func TestPlainTextReturnsWhilePDFExtractionIsBlocked(t *testing.T) {
@@ -84,7 +85,7 @@ func TestPlainTextReturnsWhilePDFExtractionIsBlocked(t *testing.T) {
 	require.Eventually(t, func() bool { _, err := os.Stat(done); return err == nil }, 5*time.Second, 10*time.Millisecond)
 }
 
-func TestPlainTextInputLimitRequiresStatementTimeout(t *testing.T) {
+func TestPlainTextLargeInputWithStatementTimeout(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "document.docx")
 	file, err := os.Create(path)
 	require.NoError(t, err)
@@ -116,8 +117,9 @@ func TestPlainTextInputLimitRequiresStatementTimeout(t *testing.T) {
 	require.Equal(t, "hello", strings.TrimSpace(string(result)))
 
 	proc.Ctx = process.WithStatementTimeout(ctx, process.StatementTimeoutExecution)
-	_, err = dl.GetPlainText(proc)
-	require.ErrorContains(t, err, "datalink exceeds")
+	timed, err := dl.GetPlainText(proc)
+	require.NoError(t, err)
+	require.Equal(t, result, timed)
 }
 
 func TestHDFSDatalinkDeadlineUnblocksOpen(t *testing.T) {
@@ -137,10 +139,11 @@ func TestHDFSDatalinkDeadlineUnblocksOpen(t *testing.T) {
 	proc.Base.SessionInfo.Account, proc.Base.SessionInfo.Role = "tenant", "public"
 	dl, err := NewDatalink("hdfs://"+listener.Addr().String()+"/model", proc)
 	require.NoError(t, err)
-	ctx, cancel := context.WithTimeout(fileservice.WithSQLFileAccess(t.Context(), "tenant", "public"), time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
+	proc.Ctx = process.WithStatementTimeout(ctx, process.StatementTimeoutExecution)
 	started := time.Now()
-	_, err = dl.GetBytesWithContext(ctx, proc.GetFileService(), 64)
+	_, err = dl.ReadUpTo(proc, 64)
 	t.Logf("HDFS read returned: %v", err)
 	require.Error(t, err)
 	require.Less(t, time.Since(started), 5*time.Second)
@@ -151,9 +154,14 @@ func TestHDFSDatalinkDeadlineUnblocksOpen(t *testing.T) {
 	}
 }
 
-func (*blockedReadService) Name() string { return "shared" }
-func (s *blockedReadService) Read(_ context.Context, v *fileservice.IOVector) error {
-	return s.open(v)
+func (s *blockedReadService) Name() string {
+	if s.name != "" {
+		return s.name
+	}
+	return "shared"
+}
+func (s *blockedReadService) Read(ctx context.Context, v *fileservice.IOVector) error {
+	return s.open(ctx, v)
 }
 
 type blockedReader struct {
@@ -178,7 +186,7 @@ func TestBorrowedDatalinkReadReturnsOnCancellation(t *testing.T) {
 				return 0, io.EOF
 			}}
 			proc := testutil.NewProc(t)
-			proc.Base.FileService = &blockedReadService{open: func(v *fileservice.IOVector) error {
+			proc.Base.FileService = &blockedReadService{open: func(_ context.Context, v *fileservice.IOVector) error {
 				*v.Entries[0].ReadCloserForRead = reader
 				if phase == "open" {
 					block()
@@ -191,7 +199,7 @@ func TestBorrowedDatalinkReadReturnsOnCancellation(t *testing.T) {
 			proc.Ctx = ctx
 			dl := Datalink{MoPath: "shared:object", Size: -1}
 			result := make(chan error, 1)
-			go func() { _, err := dl.GetBytesLimit(proc, 64); result <- err }()
+			go func() { _, err := dl.ReadUpTo(proc, 64); result <- err }()
 			select {
 			case <-started:
 			case <-ctx.Done():
@@ -214,16 +222,17 @@ func TestBorrowedDatalinkReadReturnsOnCancellation(t *testing.T) {
 	}
 }
 
-func TestGetBytesWithContextSizeLimit(t *testing.T) {
-	fs := &blockedReadService{open: func(v *fileservice.IOVector) error {
+func TestReadUpTo(t *testing.T) {
+	fs := &blockedReadService{open: func(_ context.Context, v *fileservice.IOVector) error {
 		*v.Entries[0].ReadCloserForRead = io.NopCloser(strings.NewReader("content"))
 		return nil
 	}}
 	ctx := fileservice.WithSQLFileAccess(t.Context(), "sys", "moadmin")
 	dl := Datalink{MoPath: "shared:object", Size: -1}
-	data, err := dl.GetBytesWithContext(ctx, fs, 7)
+	data, err := dl.readBytes(ctx, fs, 7)
 	require.NoError(t, err)
 	require.Equal(t, "content", string(data))
-	_, err = dl.GetBytesWithContext(ctx, fs, 6)
-	require.ErrorContains(t, err, "exceeds")
+	data, err = dl.readBytes(ctx, fs, 6)
+	require.NoError(t, err)
+	require.Equal(t, "conten", string(data))
 }

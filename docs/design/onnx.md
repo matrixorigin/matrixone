@@ -28,11 +28,11 @@ database should start normally.
 For each sql query calling `onnx_run`, the colexec should try to cache a onnx session, and reuse the session to evaluate model on each
 input.  The session should be closed when the function expression is Released. 
 
-For statements using `max_execution_time`, each CN admits up to four live
-ONNX sessions and one constructor per `GOMAXPROCS` unit. If a statement cannot
-reserve a live slot for another expression, it receives a resource-exhausted
-error. Each slot remains occupied until native destruction finishes, including
-after a query timeout. Ordinary statements construct and close sessions inline.
+For statements using `max_execution_time`, each CN admits one native
+constructor per `GOMAXPROCS` unit. An abandoned build keeps its permit until
+it finishes and releases any unclaimed session. On successful handoff, the
+expression caches and closes its session as usual after inference has returned.
+Native destruction runs inline and has no separate cancellation mechanism.
 
 ## Test
 

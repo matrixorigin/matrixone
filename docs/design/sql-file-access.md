@@ -98,18 +98,20 @@ below; background work never reconstructs a foreground administrator grant.
 
 ### Reads with a statement deadline
 
-A timed SQL file read returns when the statement expires. Local files and
-HDFS may finish later. The read worker keeps its admission slot and closes
-its reader and any temporary service when the operation finishes. Configured
-services remain owned by their registry. Object-store reads have separate
-capacity from providers that may stay blocked.
+Context-aware object streams and metadata requests use the statement context
+directly. Local reads and disk-cache-eligible ranges use a separate worker
+budget from HDFS and backends with noninterruptible credential refresh. A worker
+that outlives the request retains its slot until it closes the reader and any
+temporary service. Configured services remain owned by their registry. The
+caller records the worker's observed I/O statistics before returning.
 
-With `max_execution_time` active, scalar WASM module images and PDF or DOCX
-inputs are limited to 64 MiB. Converters and native compilation have their own
-concurrency limits so they can finish cleanup after a client has received its
-timeout. Ordinary request deadlines keep the usual input and result limits.
-The coordinator passes the statement-timeout setting to remote pipeline workers
-along with the existing RPC deadline.
+Document conversion and WASM compilation have their own worker capacity.
+A document slot covers both reading and conversion so the worker count also
+bounds the number of retained input images. WASM fetches an image before
+taking a compiler slot, so a stalled fetch cannot occupy compiler capacity.
+The usual result limits apply with or without `max_execution_time`.
+The coordinator carries the statement-timeout scope alongside the remote
+pipeline's RPC deadline.
 
 ### Asynchronous Datalink source lifecycle
 

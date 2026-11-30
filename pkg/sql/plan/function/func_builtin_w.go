@@ -27,97 +27,57 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/datalink"
-	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/tetratelabs/wazero"
 	"golang.org/x/sync/semaphore"
 )
 
-// Native compilation may continue after its query has expired. Limit how many
-// deadline-bearing calls can initialize modules, including those still draining.
-const maxTimedWasmBytes = 64 << 20
-
+// Native compilation may continue after its query has expired.
 var wasmInitSlots = semaphore.NewWeighted(int64(runtime.GOMAXPROCS(0)))
-var wasmURLSlots = semaphore.NewWeighted(int64(runtime.GOMAXPROCS(0)))
 
-// buildWasm loads the image from an HTTP URL or a datalink.
+// buildWasm reads under the provider's I/O owner, then bounds native work
+// separately so a blocked source cannot occupy a compiler slot.
 func buildWasm(proc *process.Process, wasmurl string) (*extism.Plugin, error) {
 	ctx := proc.Ctx
-	timed := process.StatementTimeoutFromContext(ctx) != process.StatementTimeoutNone
 	u, err := url.Parse(wasmurl)
 	if err != nil {
 		return nil, err
 	}
-
-	var wasm extism.Wasm
-	var read func(context.Context) ([]byte, error)
-	var releaseInput func()
+	var image []byte
 	if u.Scheme == "http" || u.Scheme == "https" {
-		if !timed {
-			image, err := readWasmURL(ctx, wasmurl, -1)
-			if err != nil {
-				return nil, err
-			}
-			wasm = extism.WasmData{Data: image}
-		} else {
-			if err := wasmURLSlots.Acquire(ctx, 1); err != nil {
-				return nil, err
-			}
-			releaseInput = func() { wasmURLSlots.Release(1) }
-			read = func(ctx context.Context) ([]byte, error) { return readWasmURL(ctx, wasmurl, maxTimedWasmBytes) }
-		}
+		image, err = readWasmURL(ctx, wasmurl)
 	} else {
-		dl, err := datalink.NewDatalink(wasmurl, proc)
-		if err != nil {
-			return nil, err
+		dl, linkErr := datalink.NewDatalink(wasmurl, proc)
+		if linkErr != nil {
+			return nil, linkErr
 		}
-		if !timed {
-			image, err := dl.GetBytes(proc)
-			if err != nil {
-				return nil, err
-			}
-			wasm = extism.WasmData{Data: image}
-		} else {
-			fs := proc.GetFileService()
-			releaseInput, err = dl.AcquireRead(ctx, fs)
-			if err != nil {
-				return nil, err
-			}
-			account, role := proc.GetSessionInfo().Account, proc.GetSessionInfo().Role
-			read = func(ctx context.Context) ([]byte, error) {
-				return dl.GetBytesWithContext(fileservice.WithSQLFileAccess(ctx, account, role), fs, maxTimedWasmBytes)
-			}
-		}
+		image, err = dl.GetBytes(proc)
 	}
+	if err != nil {
+		return nil, err
+	}
+
 	config := extism.PluginConfig{EnableWasi: true}
 	if _, hasDeadline := ctx.Deadline(); hasDeadline {
 		config.RuntimeConfig = wazero.NewRuntimeConfig().WithCloseOnContextDone(true)
 	}
-	if !timed {
-		return extism.NewPlugin(ctx, extism.Manifest{Wasm: []extism.Wasm{wasm}}, config, nil)
-	}
-	// The worker owns the image through compilation. Transfer its admission
-	// once the compiler accepts it so a slow compile cannot occupy file I/O.
-	release := releaseInput
-	return async.Await(ctx, func() { release() }, func(ctx context.Context) (*extism.Plugin, error) {
+	build := func(ctx context.Context) (*extism.Plugin, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		image, err := read(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if err := wasmInitSlots.Acquire(ctx, 1); err != nil {
-			return nil, err
-		}
-		releaseInput()
-		release = func() { wasmInitSlots.Release(1) }
 		manifest := extism.Manifest{Wasm: []extism.Wasm{extism.WasmData{Data: image}}}
 		return extism.NewPlugin(ctx, manifest, config, nil)
-	}, closeWasm)
+	}
+	if process.StatementTimeoutFromContext(ctx) == process.StatementTimeoutNone {
+		return build(ctx)
+	}
+	if err := wasmInitSlots.Acquire(ctx, 1); err != nil {
+		return nil, err
+	}
+	return async.Await(ctx, func() { wasmInitSlots.Release(1) }, build, closeWasm)
 }
 
-func readWasmURL(ctx context.Context, url string, maxBytes int64) ([]byte, error) {
+func readWasmURL(ctx context.Context, url string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
@@ -130,19 +90,7 @@ func readWasmURL(ctx context.Context, url string, maxBytes int64) ([]byte, error
 	if resp.StatusCode != http.StatusOK {
 		return nil, moerr.NewInternalErrorf(ctx, "failed to fetch Wasm data from URL: HTTP %d", resp.StatusCode)
 	}
-	if maxBytes < 0 {
-		return io.ReadAll(resp.Body)
-	}
-	if resp.ContentLength <= maxBytes {
-		image, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
-		if err != nil {
-			return nil, err
-		}
-		if int64(len(image)) <= maxBytes {
-			return image, nil
-		}
-	}
-	return nil, moerr.NewInvalidInputNoCtxf("Wasm module exceeds the %d-byte limit", maxBytes)
+	return io.ReadAll(resp.Body)
 }
 
 func closeWasm(plugin *extism.Plugin) {

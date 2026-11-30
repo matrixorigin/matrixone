@@ -16,62 +16,225 @@ package datalink
 
 import (
 	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/perfcounter"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/util/toml"
+	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
-func TestReadBudgetIsolatesSourcesAndRecovers(t *testing.T) {
-	blocked := Datalink{MoPath: "shared:first"}
-	otherFile := Datalink{MoPath: "shared:second"}
-	healthy := Datalink{MoPath: "another:file"}
-	releases := make([]func(), 0, readBudget.perSource)
-	defer func() {
-		for _, release := range releases {
-			release()
-		}
-	}()
-	for range readBudget.perSource {
-		release, err := blocked.AcquireRead(t.Context(), nil)
-		require.NoError(t, err)
-		releases = append(releases, release)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-	defer cancel()
-	_, err := otherFile.AcquireRead(ctx, nil)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	release, err := healthy.AcquireRead(t.Context(), nil)
-	require.NoError(t, err)
-	release()
-	releases[0]()
-	releases = releases[1:]
-	release, err = otherFile.AcquireRead(t.Context(), nil)
-	require.NoError(t, err)
-	release()
+func readTestProcess(t *testing.T, fs fileservice.FileService, ctx context.Context) *process.Process {
+	t.Helper()
+	proc := testutil.NewProc(t)
+	proc.Base.SessionInfo.Account, proc.Base.SessionInfo.Role = "sys", "moadmin"
+	proc.Base.FileService = fs
+	proc.Ctx = ctx
+	return proc
 }
 
-func TestReadBudgetSeparatesBlockingAndResponsiveProviders(t *testing.T) {
-	blocked := []Datalink{{MoPath: "first:file"}, {MoPath: "second:file"}}
-	releases := make([]func(), 0, int64(len(blocked))*readBudget.perSource)
-	defer func() {
-		for _, release := range releases {
-			release()
-		}
-	}()
-	for _, source := range blocked {
-		for range readBudget.perSource {
-			release, err := source.AcquireRead(t.Context(), nil)
-			require.NoError(t, err)
-			releases = append(releases, release)
+func TestStalledServicesDoNotBlockLocalDatalink(t *testing.T) {
+	n := 2 * runtime.GOMAXPROCS(0)
+	started := make(chan struct{}, n)
+	blocked := make(chan struct{})
+	release := sync.OnceFunc(func() { close(blocked) })
+	defer release()
+	open := func(_ context.Context, v *fileservice.IOVector) error {
+		started <- struct{}{}
+		<-blocked
+		*v.Entries[0].ReadCloserForRead = io.NopCloser(strings.NewReader("remote"))
+		return nil
+	}
+	services, err := fileservice.NewFileServices("first", &blockedReadService{name: "first", open: open}, &blockedReadService{name: "second", open: open})
+	require.NoError(t, err)
+	ready, stop := context.WithTimeout(t.Context(), 15*time.Second)
+	defer stop()
+	request, cancel := context.WithCancel(ready)
+	defer cancel()
+	proc := readTestProcess(t, services, request)
+	results := make(chan error, n)
+	paths := [...]string{"first:object", "second:object"}
+	for i := range n {
+		link := Datalink{MoPath: paths[i%len(paths)], Size: -1}
+		go func() {
+			_, err := link.GetBytes(proc)
+			results <- err
+		}()
+	}
+	for range n {
+		select {
+		case <-started:
+		case <-ready.Done():
+			t.Fatal("remote reader did not start")
 		}
 	}
-	path, err := fileservice.EncodeServicePath([]string{"s3-opts", "endpoint=https://example.invalid", "bucket=test"}, "object")
+	cancel()
+	for range n {
+		select {
+		case err := <-results:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-ready.Done():
+			t.Fatal("request still waiting on the backend")
+		}
+	}
+
+	path := filepath.Join(t.TempDir(), "data")
+	require.NoError(t, os.WriteFile(path, []byte("local"), 0600))
+	proc = readTestProcess(t, services, ready)
+	data, err := (Datalink{MoPath: path, Size: -1}).GetBytes(proc)
 	require.NoError(t, err)
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	release, err := (Datalink{MoPath: path}).AcquireRead(ctx, nil)
-	require.NoError(t, err)
+	require.Equal(t, "local", string(data))
+	if blockingReadSlots.TryAcquire(1) {
+		blockingReadSlots.Release(1)
+		t.Fatal("abandoned reads released their permits")
+	}
+
 	release()
+	require.NoError(t, blockingReadSlots.Acquire(ready, int64(n)))
+	blockingReadSlots.Release(int64(n))
+}
+
+func TestResponsiveDatalinkReadsOverlapAndKeepAccounting(t *testing.T) {
+	n := 2 * runtime.GOMAXPROCS(0)
+	started := make(chan struct{}, n)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		started <- struct{}{}
+		select {
+		case <-release:
+			_, _ = io.WriteString(w, "data")
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	cachePath := t.TempDir()
+	cacheSize := toml.ByteSize(8 << 20)
+	fs, err := fileservice.NewS3FS(t.Context(), fileservice.ObjectStorageArguments{
+		Name: "s3", Endpoint: srv.URL, Bucket: "bucket", Region: "us-east-1",
+		KeyID: "test", KeySecret: "test", NoBucketValidation: true, Concurrency: int64(n), MaxConnsPerHost: n,
+	}, fileservice.CacheConfig{DiskPath: &cachePath, DiskCapacity: &cacheSize}, nil, false, true)
+	require.NoError(t, err)
+	defer fs.Close(t.Context())
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	stats := statistic.NewStatsInfo()
+	counters := new(perfcounter.CounterSet)
+	proc := readTestProcess(t, fs, statistic.ContextWithStatsInfo(perfcounter.WithCounterSet(ctx, counters), stats))
+	type outcome struct {
+		value []byte
+		err   error
+	}
+	results := make(chan outcome, n)
+	link := Datalink{MoPath: "s3:object", Size: -1}
+	for range n {
+		go func() {
+			value, err := link.GetBytes(proc)
+			results <- outcome{value, err}
+		}()
+	}
+	// Do not release any request until the backend has received all reads.
+	for range n {
+		select {
+		case <-started:
+		case out := <-results:
+			t.Fatalf("read returned before the barrier: %v", out.err)
+		case <-ctx.Done():
+			t.Fatal("responsive read stalled before reaching the backend")
+		}
+	}
+	unblock()
+	for range n {
+		select {
+		case out := <-results:
+			require.NoError(t, out.err)
+			require.Equal(t, "data", string(out.value))
+		case <-ctx.Done():
+			t.Fatal("read did not return")
+		}
+	}
+	require.EqualValues(t, n, counters.FileService.S3.Get.Load())
+	require.Positive(t, stats.IOAccessTimeConsumption)
+	t.Logf("%d reads reached the same provider before release", n)
+}
+
+func TestDetachedReadMergesAccountingBeforeCallerReturns(t *testing.T) {
+	for _, abandoned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("abandoned=%t", abandoned), func(t *testing.T) {
+			counters := new(perfcounter.CounterSet)
+			stats := statistic.NewStatsInfo()
+			ctx, cancel := context.WithTimeout(
+				statistic.ContextWithStatsInfo(perfcounter.WithCounterSet(t.Context(), counters), stats),
+				5*time.Second)
+			defer cancel()
+			started, blocked := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(blocked) })
+			defer release()
+			fs := &blockedReadService{open: func(worker context.Context, v *fileservice.IOVector) error {
+				perfcounter.Update(worker, func(c *perfcounter.CounterSet) { c.FileService.S3.Get.Add(1) })
+				statistic.StatsInfoFromContext(worker).AddIOAccessTimeConsumption(time.Millisecond)
+				close(started)
+				if abandoned {
+					<-blocked
+					perfcounter.Update(worker, func(c *perfcounter.CounterSet) { c.FileService.S3.Get.Add(1) })
+					statistic.StatsInfoFromContext(worker).AddIOAccessTimeConsumption(time.Millisecond)
+				}
+				*v.Entries[0].ReadCloserForRead = io.NopCloser(strings.NewReader("object"))
+				return nil
+			}}
+			proc := readTestProcess(t, fs, ctx)
+			results := make(chan error, 1)
+			go func() {
+				_, err := (Datalink{MoPath: "shared:object", Size: -1}).GetBytes(proc)
+				results <- err
+			}()
+			select {
+			case <-started:
+			case <-ctx.Done():
+				t.Fatal("read did not start")
+			}
+			if abandoned {
+				cancel()
+			}
+			select {
+			case err := <-results:
+				if abandoned {
+					require.ErrorIs(t, err, context.Canceled)
+				} else {
+					require.NoError(t, err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("read did not return")
+			}
+			require.EqualValues(t, 1, counters.FileService.S3.Get.Load())
+			require.GreaterOrEqual(t, stats.IOAccessTimeConsumption, int64(time.Millisecond))
+			if abandoned {
+				counters.Reset()
+				stats.Reset()
+				release()
+				drain, stop := context.WithTimeout(t.Context(), 5*time.Second)
+				defer stop()
+				n := int64(2 * runtime.GOMAXPROCS(0))
+				require.NoError(t, blockingReadSlots.Acquire(drain, n))
+				blockingReadSlots.Release(n)
+				require.Zero(t, counters.FileService.S3.Get.Load())
+				require.Zero(t, stats.IOAccessTimeConsumption)
+			}
+		})
+	}
 }

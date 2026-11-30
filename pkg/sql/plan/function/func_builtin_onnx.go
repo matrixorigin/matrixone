@@ -39,31 +39,10 @@ import (
 // bounded by the same constant.
 const maxOnnxModelBytes = int64(onnx.MaxModelBytes)
 
-type onnxSessionPool struct {
-	live, builders *semaphore.Weighted
-}
+var onnxBuilders = semaphore.NewWeighted(int64(runtime.GOMAXPROCS(0)))
 
-var onnxSessions = onnxSessionPool{
-	live:     semaphore.NewWeighted(int64(4 * runtime.GOMAXPROCS(0))),
-	builders: semaphore.NewWeighted(int64(runtime.GOMAXPROCS(0))),
-}
-
-type boundedOnnxSession struct {
-	*onnx.Session
-	release func()
-}
-
-func (s *boundedOnnxSession) Close() error {
-	if s.release != nil {
-		defer s.release()
-	}
-	return s.Session.Close()
-}
-
-// Sessions owned by deadline-bound queries reserve capacity for late native
-// teardown. A query might hold other sessions already, so only builders wait.
-func (p onnxSessionPool) build(ctx context.Context, model []byte, borrowed bool,
-	create func([]byte) (*onnx.Session, error)) (*boundedOnnxSession, error) {
+func buildOnnxSession(ctx context.Context, builders *semaphore.Weighted, model []byte, borrowed bool,
+	create func([]byte) (*onnx.Session, error)) (*onnx.Session, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -71,41 +50,24 @@ func (p onnxSessionPool) build(ctx context.Context, model []byte, borrowed bool,
 		return nil, moerr.NewInvalidInputNoCtxf("onnx: model is %d bytes, exceeds the %d MB limit", len(model), onnx.MaxModelBytes>>20)
 	}
 	if process.StatementTimeoutFromContext(ctx) == process.StatementTimeoutNone {
-		session, err := create(model)
-		if err != nil {
-			return nil, err
-		}
-		return &boundedOnnxSession{Session: session}, nil
+		return create(model)
 	}
-	if !p.live.TryAcquire(1) {
-		return nil, moerr.NewResourceExhaustedf(ctx, "ONNX session limit reached on this CN")
-	}
-	if err := p.builders.Acquire(ctx, 1); err != nil {
-		p.live.Release(1)
+	if err := builders.Acquire(ctx, 1); err != nil {
 		return nil, err
-	}
-	releaseBuilder := func() { p.builders.Release(1) }
-	construct := func(ctx context.Context) (result *boundedOnnxSession, err error) {
-		defer func() {
-			if result == nil {
-				p.live.Release(1)
-			}
-		}()
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		session, err := create(model)
-		if err != nil {
-			return nil, err
-		}
-		return &boundedOnnxSession{Session: session, release: func() { p.live.Release(1) }}, nil
 	}
 	if borrowed {
 		model = bytes.Clone(model)
 	}
-	return async.Await(ctx, releaseBuilder, construct, func(s *boundedOnnxSession) {
-		if s != nil {
-			_ = s.Close()
+	// A late constructor keeps its permit through destruction. A session
+	// handed to the expression retains the original inline Close ownership.
+	return async.Await(ctx, func() { builders.Release(1) }, func(worker context.Context) (*onnx.Session, error) {
+		if err := worker.Err(); err != nil {
+			return nil, err
+		}
+		return create(model)
+	}, func(session *onnx.Session) {
+		if err := session.Close(); err != nil {
+			logutil.Error("onnx: late session cleanup failed", zap.Error(err))
 		}
 	})
 }
@@ -124,10 +86,9 @@ func (p onnxSessionPool) build(ctx context.Context, model []byte, borrowed bool,
 // (Close) or reset for the next query (Reset). See the serial/serial_full
 // builtins for the same newOpWithFree lifecycle.
 type opOnnxRun struct {
-	sess      *boundedOnnxSession
-	queryDone <-chan struct{}
-	lastArg   []byte // raw model argument (datalink string or bytes) of the cached session
-	hasArg    bool
+	sess    *onnx.Session
+	lastArg []byte // raw model argument (datalink string or bytes) of the cached session
+	hasArg  bool
 
 	// Parsed-shape caches: the shape arguments are almost always constant
 	// literals, so avoid re-parsing their json on every row.
@@ -143,28 +104,9 @@ func newOpOnnxRun() *opOnnxRun {
 
 // Close releases the cached session (freeFn).
 func (op *opOnnxRun) Close() error {
-	sess, queryDone := op.sess, op.queryDone
+	session := op.sess
 	*op = opOnnxRun{}
-	if sess == nil {
-		return nil
-	}
-	if sess.release == nil || queryDone == nil {
-		return sess.Close()
-	}
-	done := make(chan error, 1)
-	go func() {
-		err := sess.Close()
-		if err != nil {
-			logutil.Error("onnx: session cleanup failed", zap.Error(err))
-		}
-		done <- err
-	}()
-	select {
-	case err := <-done:
-		return err
-	case <-queryDone:
-		return nil
-	}
+	return session.Close()
 }
 
 // cachedShape parses a shape json, memoizing on the raw bytes. raw/shape are
@@ -226,16 +168,16 @@ func (op *opOnnxRun) ensureSession(proc *process.Process, rawArg []byte, isDatal
 		if size > maxOnnxModelBytes {
 			return moerr.NewInvalidInputNoCtxf("onnx: model file is %d bytes, exceeds the %d MB limit", size, maxOnnxModelBytes>>20)
 		}
-		model, err = dl.GetBytesLimit(proc, maxOnnxModelBytes)
+		model, err = dl.ReadUpTo(proc, maxOnnxModelBytes+1)
 		if err != nil {
 			return err
 		}
 	}
-	session, err := onnxSessions.build(ctx, model, !isDatalink, onnx.NewSession)
+	session, err := buildOnnxSession(ctx, onnxBuilders, model, !isDatalink, onnx.NewSession)
 	if err != nil {
 		return err
 	}
-	op.sess, op.queryDone = session, ctx.Done()
+	op.sess = session
 	if !isConst {
 		op.lastArg, op.hasArg = bytes.Clone(rawArg), true
 	}
@@ -247,7 +189,6 @@ func (op *opOnnxRun) onnxRun(params []*vector.Vector, result vector.FunctionResu
 	if proc.Ctx == nil {
 		return moerr.NewInternalErrorNoCtx("onnx: missing query context")
 	}
-	op.queryDone = proc.Ctx.Done()
 	if err := onnx.Available(proc.Ctx); err != nil {
 		return err
 	}
