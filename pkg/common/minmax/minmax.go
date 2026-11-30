@@ -94,6 +94,9 @@ func integerValid[T IntegerT](col []T, valid []uint64, lo, hi T) (T, T) {
 // set bits of the others.
 
 func integerValidScalar[T IntegerT](col []T, valid []uint64, lo, hi T) (T, T) {
+	if narrow[T]() {
+		return integerValidScalarWide(col, valid, lo, hi)
+	}
 	for _, w := range valid {
 		rows := col[:min(64, len(col))]
 		col = col[len(rows):]
@@ -134,6 +137,9 @@ func floatValidScalar[T FloatT](col []T, valid []uint64, lo, hi T) (T, T) {
 // integerScalar uses two accumulators, each taking a pair of values, to shorten
 // the serial min/max dependency.
 func integerScalar[T IntegerT](col []T) (T, T) {
+	if narrow[T]() {
+		return integerScalarWide(col)
+	}
 	lo0, hi0 := col[0], col[0]
 	lo1, hi1 := lo0, hi0
 	for ; len(col) >= 4; col = col[4:] {
@@ -145,6 +151,49 @@ func integerScalar[T IntegerT](col []T) (T, T) {
 		lo0, hi0 = min(lo0, value), max(hi0, value)
 	}
 	return min(lo0, lo1), max(hi0, hi1)
+}
+
+// narrow reports whether T is one byte wide. Go compiles min and max of a
+// one-byte integer to branches, as amd64 has no 8-bit conditional move, and
+// random bytes mispredict them; the Wide loops compare int32 copies instead,
+// whose order is the same.
+func narrow[T IntegerT]() bool {
+	var one T = 1
+	return one<<8 == 0
+}
+
+// integerScalarWide is integerScalar on int32 copies of the values.
+func integerScalarWide[T IntegerT](col []T) (T, T) {
+	lo0, hi0 := int32(col[0]), int32(col[0])
+	lo1, hi1 := lo0, hi0
+	for ; len(col) >= 4; col = col[4:] {
+		a, b, c, d := int32(col[0]), int32(col[1]), int32(col[2]), int32(col[3])
+		lo0, hi0 = min(lo0, min(a, b)), max(hi0, max(a, b))
+		lo1, hi1 = min(lo1, min(c, d)), max(hi1, max(c, d))
+	}
+	for _, value := range col {
+		lo0, hi0 = min(lo0, int32(value)), max(hi0, int32(value))
+	}
+	return T(min(lo0, lo1)), T(max(hi0, hi1))
+}
+
+// integerValidScalarWide is integerValidScalar on int32 copies of the values.
+func integerValidScalarWide[T IntegerT](col []T, valid []uint64, lo, hi T) (T, T) {
+	l32, h32 := int32(lo), int32(hi)
+	for _, w := range valid {
+		rows := col[:min(64, len(col))]
+		col = col[len(rows):]
+		if bits.OnesCount64(w) == len(rows) {
+			l, h := integerScalarWide(rows)
+			l32, h32 = min(l32, int32(l)), max(h32, int32(h))
+			continue
+		}
+		for ; w != 0; w &= w - 1 {
+			value := int32(rows[bits.TrailingZeros64(w)])
+			l32, h32 = min(l32, value), max(h32, value)
+		}
+	}
+	return T(l32), T(h32)
 }
 
 // floatScalar relies on comparisons with NaN being false, so that NaN never
