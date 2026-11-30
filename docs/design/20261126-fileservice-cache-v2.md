@@ -267,6 +267,17 @@ So nothing waits in a cycle, whatever callers do.
 - **A file-backed stream needs a writable cache directory.** A stream whose buffer does
   not fit in memory reads into a temporary file in its cache's directory, also when the
   read skips the caches.
+- **A read racing a write that creates its object** may return "not found": the object
+  did not exist when object storage was read.
+- **A read to the end of an object reads its own range.** An entry of size -1 does not
+  join a fill of part of its bytes, and a storage error of such a fill does not fail it.
+- **A partly cached range is read whole.** A read or prefetch of a range the cache holds
+  only part of fetches the whole range, as on main.
+- **Caller code does not close its file service.** A callback of an operation (an index
+  file's `Open`, a decoder) that closes the file service waits for that operation.
+- **A merge follower waits for its leader's caller code.** A read that joined a merged
+  read before its leader started a decoder waits for that decoder, up to the merge wait,
+  as on main.
 
 ## Open questions
 
