@@ -74,6 +74,15 @@ func WithServerBatchSendSize(size int) ServerOption {
 	}
 }
 
+// WithServerBatchWriteTimeout limits I/O for application responses from the
+// start of their write batch. Each response context still bounds its delivery,
+// including time in the send queue. Zero uses the message deadlines alone.
+func WithServerBatchWriteTimeout(timeout time.Duration) ServerOption {
+	return func(s *server) {
+		s.options.batchWriteTimeout = timeout
+	}
+}
+
 // WithServerDisableAutoCancelContext disable automatic cancel messaging for the context.
 // The server will receive RPC messages from the client, each message comes with a Context,
 // and morpc will call the handler to process it, and when the handler returns, the Context
@@ -122,6 +131,7 @@ type server struct {
 		goettyOptions            []goetty.Option
 		bufferSize               int
 		batchSendSize            int
+		batchWriteTimeout        time.Duration
 		filter                   func(Message) bool
 		releaseMessageFunc       func(Message)
 		disableAutoCancelContext bool
@@ -385,6 +395,10 @@ func (s *server) startWriteLoop(cs *clientSession) error {
 
 				written := responses[:0]
 				var writeDeadline time.Time
+				var batchDeadline time.Time
+				if s.options.batchWriteTimeout > 0 {
+					batchDeadline = start.Add(s.options.batchWriteTimeout)
+				}
 				closeNeedClose := func() {
 					for _, f := range needClose {
 						f.Close()
@@ -418,13 +432,14 @@ func (s *server) startWriteLoop(cs *clientSession) error {
 						continue
 					}
 
-					v, err := f.send.GetTimeoutFromContext()
+					now := time.Now()
+					v, err := f.send.getTimeoutFromContext(now)
 					if err != nil {
 						cs.releaseMessage(f.send)
 						f.messageSent(err)
 						continue
 					}
-					deadline := time.Now().Add(v)
+					deadline := now.Add(v)
 
 					if !cs.assignStreamSequence(&f.send) {
 						cs.releaseMessage(f.send)
@@ -432,6 +447,10 @@ func (s *server) startWriteLoop(cs *clientSession) error {
 						continue
 					}
 					writeDeadline = earliestDeadline(writeDeadline, deadline)
+					if !batchDeadline.IsZero() && !f.send.InternalMessage() {
+						writeDeadline = earliestDeadline(writeDeadline, batchDeadline)
+						deadline = writeDeadline // payloads can write to the socket before Flush
+					}
 					// Record the information of some responses in advance, because after flush,
 					// these responses will be released, thus avoiding causing data race.
 					if ce != nil {

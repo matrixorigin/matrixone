@@ -753,7 +753,7 @@ func TestWriteResponseWithDeadlineUsesSyncWrite(t *testing.T) {
 
 	extraFieldsCalled := false
 	cs := &testClientSession{ctx: context.Background()}
-	err := writeResponseWithDeadline(getLogger(""), nil, resp, nil, cs, time.Second, func() []zap.Field {
+	err := writeResponseWithDeadline(getLogger(""), nil, resp, nil, cs, func() []zap.Field {
 		extraFieldsCalled = true
 		return nil
 	})
@@ -791,7 +791,7 @@ func TestWriteResponseWithDeadlineClosesSessionOnWriteError(t *testing.T) {
 		writeErr: context.DeadlineExceeded,
 	}
 	extraFieldsCalled := false
-	err := writeResponseWithDeadline(getLogger(""), nil, resp, nil, cs, time.Second, func() []zap.Field {
+	err := writeResponseWithDeadline(getLogger(""), nil, resp, nil, cs, func() []zap.Field {
 		extraFieldsCalled = true
 		return nil
 	})
@@ -985,6 +985,112 @@ func TestServerCloseWakesSaturatedAdmission(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("saturated admission did not observe server close")
 	}
+}
+
+// queuedResponseSession models time spent waiting for the server writer without
+// making a socket test depend on wall-clock scheduling.
+type queuedResponseSession struct {
+	morpc.ClientSession
+	queueDelay time.Duration
+}
+
+func (s queuedResponseSession) Write(ctx context.Context, response morpc.Message) error {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return errors.New("lock response has no delivery deadline")
+	}
+	agedCtx, cancel := context.WithDeadline(ctx, deadline.Add(-s.queueDelay))
+	defer cancel()
+	return s.ClientSession.Write(agedCtx, response)
+}
+
+func TestRPCQueuedLockResponsesKeepSession(t *testing.T) {
+	runRPCTests(t, func(c Client, s Server) {
+		sessions := make(chan morpc.ClientSession, 3)
+		gate := make(chan struct{})
+		resume := sync.OnceFunc(func() { close(gate) })
+		defer resume()
+		handle := func(_ context.Context, cancel context.CancelFunc, _ *lock.Request, resp *lock.Response, cs morpc.ClientSession) {
+			sessions <- cs
+			<-gate
+			writeResponse(getLogger(""), cancel, resp, nil, queuedResponseSession{cs, 4 * time.Second})
+		}
+		s.RegisterMethodHandler(lock.Method_Lock, handle)
+		s.RegisterMethodHandler(lock.Method_Unlock, handle)
+
+		ctx, cancel := context.WithTimeout(context.Background(), rpcTestResponseTimeout)
+		defer cancel()
+		nextSession := func() morpc.ClientSession {
+			select {
+			case cs := <-sessions:
+				return cs
+			case <-ctx.Done():
+				t.Fatal("server did not receive the lock RPC")
+				return nil
+			}
+		}
+		bind := lock.LockTable{ServiceID: "s1"}
+		methods := []lock.Method{lock.Method_Lock, lock.Method_Unlock}
+		var futures []*morpc.Future
+		for _, method := range methods {
+			f, err := c.AsyncSend(ctx, &lock.Request{LockTable: bind, Method: method})
+			require.NoError(t, err)
+			defer f.Close()
+			futures = append(futures, f)
+		}
+		first := nextSession()
+		require.Same(t, first, nextSession())
+		resume()
+		for i, f := range futures {
+			message, err := f.Get()
+			require.NoError(t, err)
+			resp := message.(*lock.Response)
+			method, rpcErr := resp.Method, resp.UnwrapError()
+			releaseResponse(resp)
+			require.NoError(t, rpcErr)
+			require.Equal(t, methods[i], method)
+		}
+		resp, err := c.Send(ctx, &lock.Request{LockTable: bind, Method: lock.Method_Lock})
+		require.NoError(t, err)
+		releaseResponse(resp)
+		require.Same(t, first, nextSession())
+	})
+}
+
+func TestQueuedRemoteLockErrorsReachCaller(t *testing.T) {
+	runRPCTests(t, func(c Client, s Server) {
+		owner := &service{serviceID: "s1", logger: getLogger("")}
+		owner.cfg.ForwardedLockAdmission = func([]byte) bool { return true }
+		for method, handler := range map[lock.Method]RequestHandleFunc{
+			lock.Method_Lock:        owner.handleRemoteLock,
+			lock.Method_ForwardLock: owner.handleForwardLock,
+		} {
+			s.RegisterMethodHandler(method, func(ctx context.Context, cancel context.CancelFunc, req *lock.Request, resp *lock.Response, cs morpc.ClientSession) {
+				handler(ctx, cancel, req, resp, queuedResponseSession{cs, 4 * time.Second})
+			})
+		}
+
+		expired := time.Now().Add(-time.Second).UnixNano()
+		for _, tc := range []struct {
+			method  lock.Method
+			options lock.LockOptions
+			want    *moerr.Error
+		}{
+			{lock.Method_Lock, lock.LockOptions{LockWaitDeadline: expired}, ErrLockTimeout},
+			{lock.Method_ForwardLock, lock.LockOptions{ForwardTo: "s1", LockWaitDeadline: expired}, ErrLockTimeout},
+			{lock.Method_ForwardLock, lock.LockOptions{ForwardTo: "s2"}, ErrTxnNotFound},
+		} {
+			ctx, cancel := context.WithTimeout(context.Background(), rpcTestResponseTimeout)
+			_, err := c.Send(ctx, &lock.Request{
+				Method:    tc.method,
+				LockTable: lock.LockTable{ServiceID: owner.serviceID},
+				Lock:      lock.LockRequest{Options: tc.options},
+			})
+			cancel()
+			require.EqualError(t, err, tc.want.Error(), "%s", tc.method)
+			require.True(t, moerr.IsMoErrCode(err, tc.want.ErrorCode()), "%s: %v", tc.method, err)
+		}
+	})
 }
 
 func TestRPCSend(t *testing.T) {
