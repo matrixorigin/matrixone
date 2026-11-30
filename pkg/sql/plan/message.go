@@ -21,11 +21,14 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 )
 
-func (builder *QueryBuilder) gatherLeavesForMessageFromTopToScan(nodeID int32, orderExpr *plan.Expr, throughIndex *bool) (scanID int32, scanOrderExpr *plan.Expr, staticLimitSafe bool, shuffleJoins []int32) {
+func (builder *QueryBuilder) gatherLeavesForMessageFromTopToScan(nodeID int32, orderExpr *plan.Expr, throughIndex *bool, singleConsumer func(int32) bool) (scanID int32, scanOrderExpr *plan.Expr, staticLimitSafe bool, shuffleJoins []int32) {
 	node := builder.qry.Nodes[nodeID]
+	if node.Limit != nil || node.Offset != nil || node.SampleFunc != nil || !singleConsumer(nodeID) {
+		return -1, nil, false, nil
+	}
 	switch node.NodeType {
 	case plan.Node_PROJECT:
-		if len(node.Children) != 1 || len(node.BindingTags) == 0 || node.Limit != nil || node.Offset != nil || len(node.FilterList) != 0 {
+		if len(node.Children) != 1 || len(node.BindingTags) == 0 || len(node.FilterList) != 0 {
 			return -1, nil, false, nil
 		}
 		orderCol := orderExpr.GetCol()
@@ -36,13 +39,14 @@ func (builder *QueryBuilder) gatherLeavesForMessageFromTopToScan(nodeID int32, o
 		if projectedExpr.GetCol() == nil {
 			return -1, nil, false, nil
 		}
-		return builder.gatherLeavesForMessageFromTopToScan(node.Children[0], projectedExpr, throughIndex)
+		scanID, scanOrderExpr, staticLimitSafe, shuffleJoins = builder.gatherLeavesForMessageFromTopToScan(node.Children[0], projectedExpr, throughIndex, singleConsumer)
+		return scanID, scanOrderExpr, staticLimitSafe && preservesOrderedCandidates(node), shuffleJoins
 	case plan.Node_JOIN:
-		if len(node.Children) != 2 || node.Limit != nil || node.Offset != nil {
+		if len(node.Children) != 2 {
 			return -1, nil, false, nil
 		}
 		if node.JoinType == plan.Node_INDEX {
-			scanID, scanOrderExpr, _, shuffleJoins = builder.gatherLeavesForMessageFromTopToScan(node.Children[0], orderExpr, throughIndex)
+			scanID, scanOrderExpr, _, shuffleJoins = builder.gatherLeavesForMessageFromTopToScan(node.Children[0], orderExpr, throughIndex, singleConsumer)
 			if scanID == -1 {
 				return -1, nil, false, nil
 			}
@@ -54,7 +58,7 @@ func (builder *QueryBuilder) gatherLeavesForMessageFromTopToScan(nodeID int32, o
 		if node.JoinType == plan.Node_INNER || node.JoinType == plan.Node_SEMI {
 			// for now, only support inner join and semi join.
 			// for left join, top operator can directly push down over this
-			scanID, scanOrderExpr, _, shuffleJoins = builder.gatherLeavesForMessageFromTopToScan(node.Children[0], orderExpr, throughIndex)
+			scanID, scanOrderExpr, _, shuffleJoins = builder.gatherLeavesForMessageFromTopToScan(node.Children[0], orderExpr, throughIndex, singleConsumer)
 			if scanID == -1 {
 				return -1, nil, false, nil
 			}
@@ -64,15 +68,12 @@ func (builder *QueryBuilder) gatherLeavesForMessageFromTopToScan(nodeID int32, o
 			return scanID, scanOrderExpr, false, shuffleJoins
 		}
 	case plan.Node_FILTER:
-		if len(node.Children) != 1 || node.Limit != nil || node.Offset != nil {
+		if len(node.Children) != 1 {
 			return -1, nil, false, nil
 		}
-		scanID, scanOrderExpr, _, shuffleJoins = builder.gatherLeavesForMessageFromTopToScan(node.Children[0], orderExpr, throughIndex)
+		scanID, scanOrderExpr, _, shuffleJoins = builder.gatherLeavesForMessageFromTopToScan(node.Children[0], orderExpr, throughIndex, singleConsumer)
 		return scanID, scanOrderExpr, false, shuffleJoins
 	case plan.Node_TABLE_SCAN:
-		if node.Limit != nil || node.Offset != nil {
-			return -1, nil, false, nil
-		}
 		return nodeID, DeepCopyExpr(orderExpr), true, nil
 	}
 	return -1, nil, false, nil
@@ -80,17 +81,17 @@ func (builder *QueryBuilder) gatherLeavesForMessageFromTopToScan(nodeID int32, o
 
 // send message from top to scan. if block node(like group or window), no need to send this message
 func (builder *QueryBuilder) handleMessageFromTopToScan(nodeID int32) {
-	builder.handleMessageFromTopToScanInRoot(nodeID, nodeID)
-}
-
-func (builder *QueryBuilder) handleMessageFromTopToScanInRoot(nodeID, rootID int32) {
 	if builder.optimizerHints != nil && builder.optimizerHints.sendMessageFromTopToScan != 0 {
 		return
 	}
+	builder.attachTopScanMessages(nodeID, builder.singleConsumerCheck(nodeID))
+}
+
+func (builder *QueryBuilder) attachTopScanMessages(nodeID int32, singleConsumer func(int32) bool) {
 	node := builder.qry.Nodes[nodeID]
 	if len(node.Children) > 0 {
 		for _, child := range node.Children {
-			builder.handleMessageFromTopToScanInRoot(child, rootID)
+			builder.attachTopScanMessages(child, singleConsumer)
 		}
 	}
 	if node.NodeType != plan.Node_SORT {
@@ -107,11 +108,11 @@ func (builder *QueryBuilder) handleMessageFromTopToScanInRoot(nodeID, rootID int
 		return
 	}
 	throughIndex := false
-	scanID, scanOrderExpr, staticLimitSafe, shuffleJoins := builder.gatherLeavesForMessageFromTopToScan(node.Children[0], node.OrderBy[0].Expr, &throughIndex)
+	scanID, scanOrderExpr, staticLimitSafe, shuffleJoins := builder.gatherLeavesForMessageFromTopToScan(node.Children[0], node.OrderBy[0].Expr, &throughIndex, singleConsumer)
 	if scanID == -1 || scanOrderExpr == nil {
 		return
 	}
-	if throughIndex && (len(shuffleJoins) != 0 || builder.topValueScanHasMultiplePaths(rootID, scanID)) {
+	if throughIndex && len(shuffleJoins) != 0 {
 		// A shuffled parent may own an RF consumed by the index scan. Do
 		// not remove its build while leaving that probe waiting for a message.
 		return
@@ -139,13 +140,14 @@ func (builder *QueryBuilder) handleMessageFromTopToScanInRoot(nodeID, rootID int
 	}
 	scanOrderBy := DeepCopyOrderBySpec(node.OrderBy[0])
 	scanOrderBy.Expr = scanOrderExpr
-	enableOrderedLimit := false
 	// A leading-key block order is not a complete multi-key row order: retain
 	// the original Top comparator and never install a static reader limit.
+	bound := blockTopLimit(node.Limit, node.Offset)
+	eligibleOrderedLimit := !builder.isForUpdate && !builder.sqlCalcFoundRows && len(node.OrderBy) == 1 && staticLimitSafe && node.RankOption == nil && bound != nil
+	enableOrderedLimit := eligibleOrderedLimit && packedOrderMatchesColumn(scanOrderBy, scanOrderExpr.Typ) &&
+		canPushPrimaryKeyOrderedLimit(scanNode, scanOrderByCol)
 	if scanOrderExpr.Typ.NotNullable && len(node.OrderBy) == 1 && canUseRegularIndexHiddenSortKey(scanNode, scanOrderByCol) {
-		eligibleOrderedLimit := staticLimitSafe && node.Offset == nil && node.RankOption == nil &&
-			isPositiveLiteralLimit(node.Limit)
-		if eligibleOrderedLimit {
+		if eligibleOrderedLimit && node.Offset == nil {
 			enableOrderedLimit = canPushRegularIndexOrderedLimit(scanNode)
 			if !enableOrderedLimit {
 				enableOrderedLimit = builder.rewriteRegularIndexCursorRangeFilter(scanNode)
@@ -180,51 +182,8 @@ func (builder *QueryBuilder) handleMessageFromTopToScanInRoot(nodeID, rootID int
 	scanNode.RecvMsgList = append(scanNode.RecvMsgList, msgHeader)
 	scanNode.OrderBy = append(scanNode.OrderBy, scanOrderBy)
 	if enableOrderedLimit {
-		applyRegularIndexOrderedLimitParam(scanNode, scanOrderBy, node.Limit)
+		applyRegularIndexOrderedLimitParam(scanNode, scanOrderBy, bound)
 	}
-}
-
-// A TopValue bound belongs to one consumer. Count reachable paths only for
-// the new INDEX case so a shared probe scan cannot be pruned for another path.
-func (builder *QueryBuilder) topValueScanHasMultiplePaths(rootID, scanID int32) bool {
-	paths := make([]int8, len(builder.qry.Nodes))
-	for i := range paths {
-		paths[i] = -1
-	}
-	var count func(int32) int8
-	count = func(id int32) int8 {
-		if id < 0 || int(id) >= len(paths) || builder.qry.Nodes[id] == nil {
-			return 0
-		}
-		if id == scanID {
-			return 1
-		}
-		if paths[id] >= 0 {
-			return paths[id]
-		}
-		paths[id] = 0
-		for _, child := range builder.qry.Nodes[id].Children {
-			paths[id] += count(child)
-			if paths[id] >= 2 {
-				paths[id] = 2
-				break
-			}
-		}
-		return paths[id]
-	}
-	total := count(rootID)
-	rootSeen := false
-	for _, step := range builder.qry.Steps {
-		if step == rootID && !rootSeen {
-			rootSeen = true
-			continue
-		}
-		total += count(step)
-		if total >= 2 {
-			return true
-		}
-	}
-	return total != 1
 }
 
 func (builder *QueryBuilder) handleHashMapMessages(nodeID int32) {
