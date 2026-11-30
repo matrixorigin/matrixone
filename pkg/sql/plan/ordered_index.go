@@ -15,9 +15,14 @@
 package plan
 
 import (
+	"math"
+
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
 // applyScanOrder considers a bounded Sort together with its input before filter-only
@@ -127,13 +132,9 @@ func (builder *QueryBuilder) orderedCoveringIndex(scan, sort *plan.Node, positio
 	if !ok {
 		return nil
 	}
-	// In the absence of block pruning every block contributes up to N packed keys.
-	// A large page or an already selective lookup is cheaper on its normal path.
 	hints := builder.indexHintsByScan[scan.NodeId]
 	forced := hints != nil && hints.order.forceSpecified
-	if forced && indexAllowedByHintScope(PrimaryKeyName, hints.order) ||
-		!forced && (!hasKnownScanCardinality(scan.Stats) || scan.Stats.TableCnt <= float64(objectio.BlockMaxRows) ||
-			!(float64(n)*float64(max(1, scan.Stats.BlockNum)) < min(scan.Stats.Outcnt, scan.Stats.TableCnt))) {
+	if forced && indexAllowedByHintScope(PrimaryKeyName, hints.order) {
 		return nil
 	}
 	for _, filter := range scan.FilterList {
@@ -142,20 +143,95 @@ func (builder *QueryBuilder) orderedCoveringIndex(scan, sort *plan.Node, positio
 			return nil
 		}
 	}
+	var stats *statsinfo.StatsInfo
+	var candidates, topRows float64
+	if !forced {
+		if !hasKnownScanCardinality(scan.Stats) {
+			return nil
+		}
+		candidates = float64(n) * float64(max(1, scan.Stats.BlockNum))
+		topRows = min(scan.Stats.Outcnt, scan.Stats.TableCnt)
+		if !(candidates < topRows) {
+			return nil
+		}
+		if cached := builder.getStatsInfoByTableID(scan.TableDef.TblId); cached != nil && StatsCacheEligible(builder.compCtx.GetProcess(), scan.ScanSnapshot) {
+			stats = cached.GetStats()
+		}
+	}
+
 	var best *plan.IndexDef
+	bestWidth := math.Inf(1)
 	for _, idx := range scan.TableDef.Indexes {
-		if !usableRegularHintIndex(idx) || !indexLeadingColumnsMatch(idx, scan.TableDef, positions) ||
-			best != nil && len(idx.Parts) >= len(best.Parts) || indexUnsafeForRead(idx, scan.TableDef) ||
-			!hintedIndexContainsQualifyingRows(idx, scan) || !indexCoversScan(idx, scan, refs) {
+		if !usableRegularHintIndex(idx) || !indexLeadingColumnsMatch(idx, scan.TableDef, positions) || indexUnsafeForRead(idx, scan.TableDef) {
 			continue
 		}
 		if hints != nil &&
 			(!indexAllowedByHintScope(idx.IndexName, hints.order) || !indexAllowedByHintScope(idx.IndexName, hints.scan) || !indexAllowedByHintScope(idx.IndexName, hints.join)) {
 			continue
 		}
-		best = idx
+		width := float64(len(idx.Parts))
+		if !forced {
+			width = orderedIndexKeyBytes(scan, idx, refs, stats)
+		}
+		if width < bestWidth && hintedIndexContainsQualifyingRows(idx, scan) && indexCoversScan(idx, scan, refs) {
+			best, bestWidth = idx, width
+		}
 	}
-	return best
+	if best == nil || forced {
+		return best
+	}
+
+	if indexTableStoresSerializedKey(best) {
+		bestWidth = max(bestWidth, types.VarlenaSize)
+	}
+	var projection float64
+	for i, col := range scan.TableDef.Cols {
+		if refs[[2]int32{scan.BindingTags[0], int32(i)}] == 0 {
+			continue
+		}
+		width := estimatedRegularIndexColumnBytes(col, stats.GetSizeMap(), stats.GetTableCnt())
+		projection += width
+		if col.Name == scan.TableDef.Pkey.PkeyColName {
+			bestWidth += width // the covering scan reads the stored PK separately
+		}
+	}
+	// The reader fetches whole key blocks before applying its row cap. Charge
+	// at least the blocks needed for the candidates, and budget for surplus
+	// out-of-line payload if the remaining blocks overlap.
+	scanRows := min(scan.Stats.TableCnt, max(topRows, scan.Stats.Cost))
+	blockRows := indexBlockInputRows(scan.Stats.TableCnt, candidates)
+	surplus := max(0, bestWidth-max(projection, types.VarlenaSize))
+	indexWork := bestWidth*(blockRows+candidates) + surplus*max(0, scanRows-blockRows)
+	if indexWork < projection*(scanRows+topRows) {
+		return best
+	}
+	return nil
+}
+
+func orderedIndexKeyBytes(scan *plan.Node, idx *plan.IndexDef, refs map[[2]int32]int, stats *statsinfo.StatsInfo) float64 {
+	sizes, rows := stats.GetSizeMap(), stats.GetTableCnt()
+	var width float64
+	for _, part := range idx.Parts {
+		pos, ok := scan.TableDef.Name2ColIndex[catalog.ResolveAlias(part)]
+		if !ok || pos < 0 || int(pos) >= len(scan.TableDef.Cols) || scan.TableDef.Cols[pos] == nil {
+			return math.Inf(1)
+		}
+		col := scan.TableDef.Cols[pos]
+		if !indexTableStoresSerializedKey(idx) {
+			return estimatedRegularIndexColumnBytes(col, sizes, rows)
+		}
+		// A vector descriptor cannot price an unmeasured, unneeded key part.
+		if (rows <= 0 || sizes[col.Name] == 0) && refs[[2]int32{scan.BindingTags[0], pos}] == 0 {
+			bound, ok := function.SerialEncodedTypeSizeBound(types.New(types.T(col.Typ.Id), col.Typ.Width, col.Typ.Scale))
+			if !ok {
+				return math.Inf(1)
+			}
+			width += float64(bound)
+		} else {
+			width += estimatedRegularIndexPartBytes(col, sizes, rows)
+		}
+	}
+	return width
 }
 
 func (builder *QueryBuilder) projectIndexSortKey(project *plan.Node, key *plan.Expr, name string) *plan.Expr {
