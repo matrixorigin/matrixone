@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -43,6 +44,7 @@ import (
 	colexecdeletion "github.com/matrixorigin/matrixone/pkg/sql/colexec/deletion"
 	colexecinsert "github.com/matrixorigin/matrixone/pkg/sql/colexec/insert"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/panjf2000/ants/v2"
@@ -5208,81 +5210,64 @@ func TestIssue25590AdmissionPreservesTotalAcrossOwnershipTransfers(t *testing.T)
 // queue, must NOT conclude behind it, waits for the handoff, and
 // collects the parked caller's name before Close returns.
 func TestIssue25590CloseWaitsForParkedGCProducer(t *testing.T) {
-	colexec.NewServer("")
-	txn := newTransactionWithActivePKTableForTest(t, "pk")
-	e := txn.engine
-	e.pClient = PushClient{}
+	synctest.Test(t, func(t *testing.T) {
+		fs := newCleanFS(t)
+		const name = "producer-orphan"
+		issue25590WriteRawFile(t, fs, name)
 
-	pool, err := ants.NewPool(GCPoolSize)
-	require.NoError(t, err)
-	t.Cleanup(func() { pool.Release() })
+		pool, err := ants.NewPool(1)
+		require.NoError(t, err)
+		op, stop := client.NewTestTxnOperator(t.Context())
+		defer stop()
+		e := &Engine{gcPool: pool, fs: fs}
+		txn := &Transaction{engine: e, op: op}
 
-	failFS := issue25590SwapProcSharedFS(t, txn)
-	e.fs = failFS
-	require.NoError(t, e.ResetGCWorkerPool(pool))
-	issue25590WithCleanupKnob(
-		t, &unpublishedPendingCloseDrainTimeout, 10*time.Second)
+		admitted := make(chan struct{})
+		releaseProducer := make(chan struct{})
+		release := sync.OnceFunc(func() { close(releaseProducer) })
+		gcFilesAfterAdmit = func() {
+			close(admitted)
+			<-releaseProducer
+		}
 
-	unique := "issue25590-" + uuid.NewString()[:8]
-	producerName := unique + "-producer-orphan"
-	issue25590WriteRawFile(t, failFS.FileService, producerName)
+		gcReturned := make(chan error, 1)
+		go func() {
+			defer close(gcReturned)
+			gcReturned <- gcFiles(txn, cloneGCTxnRollback, name)
+		}()
+		defer func() {
+			release()
+			<-gcReturned
+			gcFilesAfterAdmit = nil
+			_ = e.Close()
+		}()
+		synctest.Wait()
+		select {
+		case <-admitted:
+		default:
+			t.Fatal("GC caller did not reach the admission barrier")
+		}
+		require.Empty(t, issue25590QueuedNames(e), "the parked producer still owns the orphan")
 
-	// Park a real gcFiles caller between its admission snapshot and its
-	// first pool submission — the descheduled-caller window round 14
-	// arms exactly.
-	hookHit := make(chan struct{})
-	releaseProducer := make(chan struct{})
-	gcFilesAfterAdmit = func() {
-		close(hookHit)
-		<-releaseProducer
-	}
-	defer func() { gcFilesAfterAdmit = nil }()
+		closeReturned := make(chan error, 1)
+		go func() { closeReturned <- e.Close() }()
+		// Let the drain poll the empty queue while the admitted producer is
+		// still parked. Inside synctest this advances only the virtual clock.
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+		require.True(t, pool.IsClosed())
+		select {
+		case err := <-closeReturned:
+			t.Fatalf("Close returned while the admitted producer still owned the orphan: %v", err)
+		default:
+		}
 
-	gcReturned := make(chan error, 1)
-	go func() {
-		gcReturned <- gcFiles(txn, cloneGCTxnRollback, producerName)
-	}()
-	<-hookHit
-	e.gcMu.Lock()
-	producers := e.gcProducers
-	e.gcMu.Unlock()
-	require.Equal(t, int64(1), producers,
-		"the parked caller is registered as an outstanding producer")
-	require.Empty(t, issue25590QueuedNames(e),
-		"the parked producer owns the name: no owner sees it yet")
-
-	closeReturned := make(chan error, 1)
-	go func() { closeReturned <- e.Close() }()
-	require.Eventually(t, pool.IsClosed, 5*time.Second, 5*time.Millisecond,
-		"Close released the idle pool and entered the coordinated final drain")
-	// The final drain sees the empty queue — and must not conclude
-	// while the producer count is above zero.
-	select {
-	case closeErr := <-closeReturned:
-		t.Fatalf("Close concluded on the empty queue while an admitted GC producer was still parked: %v", closeErr)
-	case <-time.After(2 * time.Second):
-	}
-	require.Empty(t, issue25590QueuedNames(e),
-		"the parked producer still owes its handoff: the queue stayed empty")
-
-	// Resume the producer: the pool release already refused its
-	// submission — the lossless handoff is its landing, and Close's
-	// coordinated drain collects it inside the same shutdown deadline.
-	close(releaseProducer)
-	require.NoError(t, <-gcReturned,
-		"gcFiles returns nil through the lossless handoff")
-	require.Eventually(t, func() bool {
-		return len(issue25590QueuedNames(e)) == 1
-	}, 5*time.Second, 5*time.Millisecond,
-		"the resumed producer's handoff reached the queue")
-
-	closeErr := <-closeReturned
-	require.NoError(t, closeErr,
-		"Close concluded only after the parked producer's handoff was collected")
-	require.Empty(t, issue25590QueuedNames(e),
-		"queue empty at Close return")
-	issue25590RequireGone(t, failFS.FileService, producerName,
-		"the coordinated final drain deleted the parked producer's name before Close returned")
+		release()
+		require.NoError(t, <-gcReturned, "GC hands off the orphan after the pool closes")
+		require.NoError(t, <-closeReturned)
+		require.Empty(t, issue25590QueuedNames(e), "queue empty at Close return")
+		issue25590RequireGone(t, fs, name, "Close deleted the producer's orphan before returning")
+	})
 }
 
 // TestIssue25590AdmissionBoundedWhileCleanupDeletionStalls pins the
@@ -7684,9 +7669,10 @@ func TestIssue25590RecordedBeforeBoundaryKeepsObjectOutofQueue(t *testing.T) {
 
 	// The consumer records INSIDE the statement.
 	bat := issue25590Round21TombstoneStatsBatch(t, txn.proc.Mp(), stats)
+	defer bat.Clean(txn.proc.Mp())
 	require.NoError(t, txn.writeFileWithAutoIncrEpoch(DELETE, 1, issue25590DBID,
 		issue25590TableID, "db", "tbl", name, bat, issue25590TombstoneStatsAttrs,
-		metadata.TNService{ServiceID: "issue25590-dn"}, 0))
+		catalogCreateTNStoreForTest(), 0))
 
 	// Commit preparation drafts the payload: the quiesced handoff runs
 	// first (recorded-recheck), nothing moves to the queue, and — G3 — the
@@ -7771,9 +7757,10 @@ func TestIssue25590ParkedCommitKeepsUnitAndFailureTransfersOnce(t *testing.T) {
 	txnA.UpdateSnapshotWriteOffset()
 	nameA, statsA, wA := issue25590Round21PushTombstone(t, txnA, failFS)
 	batA := issue25590Round21TombstoneStatsBatch(t, txnA.proc.Mp(), statsA)
+	defer batA.Clean(txnA.proc.Mp())
 	require.NoError(t, txnA.writeFileWithAutoIncrEpoch(DELETE, 1, issue25590DBID,
-		issue25590TableID, "db", "tbl", nameA, batA, catalog.ObjectDeleteAttrs,
-		metadata.TNService{ServiceID: "issue25590-dn"}, 0))
+		issue25590TableID, "db", "tbl", nameA, batA, issue25590TombstoneStatsAttrs,
+		catalogCreateTNStoreForTest(), 0))
 	wA.Close()
 	_, live, _ := issue25590LedgerNow(e)
 	require.Equal(t, int64(1), live, "the recorded object holds the bound's one unit")
@@ -7827,9 +7814,10 @@ func TestIssue25590ParkedCommitKeepsUnitAndFailureTransfersOnce(t *testing.T) {
 	issue25590BindRound21Txn(t, txnC)
 	nameC, statsC, wC := issue25590Round21PushTombstone(t, txnC, failFS)
 	batC := issue25590Round21TombstoneStatsBatch(t, txnC.proc.Mp(), statsC)
+	defer batC.Clean(txnC.proc.Mp())
 	require.NoError(t, txnC.writeFileWithAutoIncrEpoch(DELETE, 1, issue25590DBID,
-		issue25590TableID, "db", "tbl", nameC, batC, catalog.ObjectDeleteAttrs,
-		metadata.TNService{ServiceID: "issue25590-dn"}, 0))
+		issue25590TableID, "db", "tbl", nameC, batC, issue25590TombstoneStatsAttrs,
+		catalogCreateTNStoreForTest(), 0))
 	wC.Close()
 	_, err = txnC.Commit(ctx)
 	require.NoError(t, err)
@@ -7854,9 +7842,10 @@ func TestIssue25590ParkedCommitKeepsUnitAndFailureTransfersOnce(t *testing.T) {
 	issue25590BindRound21Txn(t, txnD)
 	nameD, statsD, wD := issue25590Round21PushTombstone(t, txnD, failFS)
 	batD := issue25590Round21TombstoneStatsBatch(t, txnD.proc.Mp(), statsD)
+	defer batD.Clean(txnD.proc.Mp())
 	require.NoError(t, txnD.writeFileWithAutoIncrEpoch(DELETE, 1, issue25590DBID,
-		issue25590TableID, "db", "tbl", nameD, batD, catalog.ObjectDeleteAttrs,
-		metadata.TNService{ServiceID: "issue25590-dn"}, 0))
+		issue25590TableID, "db", "tbl", nameD, batD, issue25590TombstoneStatsAttrs,
+		catalogCreateTNStoreForTest(), 0))
 	wD.Close()
 	_, err = txnD.Commit(ctx)
 	require.NoError(t, err)

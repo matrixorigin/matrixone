@@ -89,3 +89,54 @@ id    k_label    f_c    f_s    p_c    p_s
 3    -9223372036854775808    1    30    1    30
 4    9223372036854775807    1    40    1    40
 drop database window_signed_range_27574;
+drop database if exists window_year_range_33171;
+create database window_year_range_33171;
+use window_year_range_33171;
+create table years(id int primary key, k year, v int);
+insert into years values
+(1, 2020, 10),
+(2, 2021, 20);
+select id, sum(v) over (order by k range between 1 preceding and current row) as s
+from years order by id;
+id    s
+1    10
+2    30
+select id, sum(v) over (order by k range between 0.75 preceding and current row) as s
+from years order by id;
+id    s
+1    10
+2    20
+select id, sum(v) over (order by k range between 0.999999999999 preceding and current row) as s
+from years order by id;
+id    s
+1    10
+2    20
+select id, sum(v) over (order by k range between unbounded preceding and 1 preceding) as s
+from years order by id;
+id    s
+1    NULL
+2    10
+select id, sum(v) over (order by k desc range between current row and 1 following) as s
+from years order by id;
+id    s
+1    10
+2    30
+select id, sum(v) over (order by k range between interval 1 year preceding and current row) as s
+from years order by id;
+SQL parser error: Window '<unnamed window>' with RANGE frame has ORDER BY expression of numeric type, INTERVAL bound value not allowed
+prepare year_neg from 'select id, sum(v) over (order by k range between unbounded preceding and ? preceding) as s from years order by id';
+set @p = -0.1;
+execute year_neg using @p;
+invalid input: window RANGE frame bound must be a finite non-negative numeric value
+set @p = 0.75;
+execute year_neg using @p;
+id    s
+1    NULL
+2    10
+set @p = 1.25;
+execute year_neg using @p;
+id    s
+1    NULL
+2    NULL
+deallocate prepare year_neg;
+drop database window_year_range_33171;

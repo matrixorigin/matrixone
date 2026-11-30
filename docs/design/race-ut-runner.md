@@ -174,11 +174,19 @@ conservative three-task fallback; an external wrapper is not silently replaced.
 `UT_LINK_PARALLEL=0` explicitly disables the adapter. Invalid configuration or
 unexpected locking/filesystem errors fail closed.
 
-Temporary prebuilt race binaries use `-ldflags=-w`, without applying it to
-production binaries or exporting it through unrelated `GOFLAGS`. Runtime stack
-and race-report metadata remain available; rebuild without the flag for DWARF
-variable inspection. This is not a guarantee for every external debugger or
-evidence of a Go link-cache hit.
+The race runner omits compiler DWARF by default. Ordinary Go test links already
+discard it, and temporary prebuilt race binaries use `-ldflags=-w` explicitly.
+Go runtime stack and race-report metadata remain available. Other caller
+`GOFLAGS`, such as `-modcacherw`, leave the compact profile enabled. An explicit
+`-gcflags` in the effective `GOFLAGS` selects the caller's compiler settings.
+Set `UT_RACE_COMPILE_DWARF=1` to use the original compiler profile, for example
+when testing an older cache producer.
+Use a separate debug build for DWARF variable inspection.
+
+The nightly builder warms race dependencies with the same compiler flag and
+records it in `race_gcflags` in the cache manifest. Go validates build keys when
+using the archives. Cache timing comparisons need matching producer and
+consumer settings and must include acquisition and import.
 
 ## Cancellation, completion and report transfer
 

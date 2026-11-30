@@ -147,7 +147,7 @@ func (bs *BatchSet) Append(mp *mpool.MPool, src *Batch, offset, count int, reuse
 // AppendSels copies the rows of src at sels, in that order, like Append.
 // sels must not repeat a row: a selection of every row of src is copied as
 // the whole batch.
-func (bs *BatchSet) AppendSels(mp *mpool.MPool, src *Batch, sels []int32, reuse *Batch) (bool, error) {
+func (bs *BatchSet) AppendSels(mp *mpool.MPool, src *Batch, sels []int64, reuse *Batch) (bool, error) {
 	if len(sels) > src.RowCount() {
 		panic("batch set selection is longer than its batch")
 	}
@@ -156,7 +156,7 @@ func (bs *BatchSet) AppendSels(mp *mpool.MPool, src *Batch, sels []int32, reuse 
 	}
 	if tail := bs.roomyTail(src, mp, len(sels)); tail != nil {
 		for i, vec := range tail.Vecs {
-			if err := vec.UnionInt32(src.Vecs[i], sels, mp); err != nil {
+			if err := vec.Union(src.Vecs[i], sels, mp); err != nil {
 				return false, err
 			}
 			vec.SetSorted(false)
@@ -186,7 +186,7 @@ func (bs *BatchSet) appendRows(
 	mp *mpool.MPool,
 	src *Batch,
 	offset, count int,
-	sels []int32,
+	sels []int64,
 	reuse *Batch,
 ) (consumed bool, err error) {
 	for done := 0; done < count; {
@@ -199,7 +199,7 @@ func (bs *BatchSet) appendRows(
 			bs.batches = append(bs.batches, dst)
 		}
 		n := min(count-done, bs.maxRows-dst.rowCount)
-		var part []int32
+		var part []int64
 		if sels != nil {
 			part = sels[done : done+n]
 		}
@@ -214,14 +214,14 @@ func (bs *BatchSet) appendRows(
 // copyRows copies n rows of src into dst: those at sels, or if sels is nil
 // the run from offset. A contiguous run into an empty batch keeps each
 // column's sorted flag; anything else may be unsorted.
-func copyRows(dst, src *Batch, offset int, sels []int32, n int, mp *mpool.MPool, fresh bool) error {
+func copyRows(dst, src *Batch, offset int, sels []int64, n int, mp *mpool.MPool, fresh bool) error {
 	keepSorted := fresh && sels == nil
 	for i, vec := range dst.Vecs {
 		var err error
 		if sels == nil {
 			err = vec.UnionBatch(src.Vecs[i], int64(offset), n, nil, mp)
 		} else {
-			err = vec.UnionInt32(src.Vecs[i], sels, mp)
+			err = vec.Union(src.Vecs[i], sels, mp)
 		}
 		if err != nil {
 			return err
