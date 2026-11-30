@@ -41,6 +41,17 @@ set enable_remap_hint = 1;
 set remap_rewrites = '{"remapdb":{"rr_src_29222":"rr_dst_29222"}}';
 select id, tenant from rr_src_29222.t order by id;
 
+-- EXPLAIN must agree with the authorized SELECT after remapping and hide
+-- operator statistics for rows read before the role filter.
+select id from rr_src_29222.t where id = 2;
+-- @regex("Result: outputRows=0\b",true)
+-- @regex("inputRows=|InRows:|OutRows:|ScanBytes:",false)
+explain analyze select id from rr_src_29222.t where id = 2;
+-- @regex("DataSource: rr_dst_29222[.]t\[",true)
+-- @regex("Result: outputRows=1\b",true)
+-- @regex("inputRows=|InRows:|OutRows:|ScanBytes:",false)
+explain phyplan analyze select id, tenant from rr_src_29222.t order by id;
+
 -- Remapped DML must write to the target as well. The later root query proves
 -- that the row was inserted into the remapped target, not the source table.
 insert into rr_src_29222.t values (3, 3);
