@@ -257,7 +257,24 @@ const (
 	tableDumpBindingPreDecimalPrecision      tableDumpBindingMode = 1 << 16
 	tableDumpBindingPreTimeNullability       tableDumpBindingMode = 1 << 17
 	tableDumpBindingPrePowerNullResults      tableDumpBindingMode = 1 << 18
+	tableDumpBindingPreEnumSetLabelDisplay   tableDumpBindingMode = 1 << 19
 )
+
+// The ENUM/SET display-label era changed how generated and CHECK expressions
+// bind column references: a binding produced before the change stored the raw
+// column reference, binding one today synthesizes the display wrapper. The era
+// bit makes the legacy binding reproducible for verification and v1 recovery,
+// and the context key below carries the era into the persisted-expression
+// binders, mirroring the other legacy-era flags.
+type tableDumpEnumSetOrdinalBindingKey struct{}
+
+func withTableDumpEnumSetOrdinalBinding(ctx context.Context) context.Context {
+	return context.WithValue(ctx, tableDumpEnumSetOrdinalBindingKey{}, true)
+}
+
+func tableDumpEnumSetOrdinalBinding(ctx context.Context) bool {
+	return ctx.Value(tableDumpEnumSetOrdinalBindingKey{}) != nil
+}
 
 const tableDumpBindingLegacyFloat tableDumpBindingMode = 1 << 11
 const tableDumpBindingLegacyFloatFormatting tableDumpBindingMode = 1 << 12
@@ -446,9 +463,28 @@ func bindFloatTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, ite
 	return bindTableDumpExpression(ctx, def, item, ast, increment, mode, &tableDumpDefaultSession{})
 }
 
+// tableDumpReferencesEnumSetColumn reports whether a persisted expression
+// tree references a stored ENUM/SET column directly or through the display
+// wrapper around one. Only generated and CHECK expressions bind those
+// references through the display opt-in, so this predicate bounds the era
+// candidate census and its verification budget.
+func tableDumpReferencesEnumSetColumn(expr *planpb.Expr) bool {
+	found := false
+	_ = planpb.VisitExprTree(expr, func(expr *planpb.Expr) error {
+		if expr.GetCol() != nil && isEnumOrSetPlanType(&expr.Typ) {
+			found = true
+		}
+		return nil
+	})
+	return found
+}
+
 func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tableDumpExpression, ast tree.Expr, increment int64, mode tableDumpBindingMode, session *tableDumpDefaultSession) (*planpb.Expr, error) {
 	bindCtx := function.WithDivPrecisionIncrement(ctx.GetContext(), int32(increment))
-	baseMode := mode &^ (tableDumpBindingPreTemporalNullability | tableDumpBindingPreJSON | tableDumpBindingPreUnixTimestampDatetime | tableDumpBindingPreIntegerDecimal | tableDumpBindingPreDecimalPrecision | tableDumpBindingPreIncompleteTemporal | tableDumpBindingDDLColumnScope | tableDumpBindingLegacyFloat | tableDumpBindingLegacyFloatFormatting | tableDumpBindingFrozenFloatDefaults | tableDumpBindingPreJSONFolding | tableDumpBindingPreTimeNullability | tableDumpBindingPrePowerNullResults)
+	baseMode := mode &^ (tableDumpBindingPreTemporalNullability | tableDumpBindingPreJSON | tableDumpBindingPreUnixTimestampDatetime | tableDumpBindingPreIntegerDecimal | tableDumpBindingPreDecimalPrecision | tableDumpBindingPreIncompleteTemporal | tableDumpBindingDDLColumnScope | tableDumpBindingLegacyFloat | tableDumpBindingLegacyFloatFormatting | tableDumpBindingFrozenFloatDefaults | tableDumpBindingPreJSONFolding | tableDumpBindingPreTimeNullability | tableDumpBindingPrePowerNullResults | tableDumpBindingPreEnumSetLabelDisplay)
+	if mode&tableDumpBindingPreEnumSetLabelDisplay != 0 {
+		bindCtx = withTableDumpEnumSetOrdinalBinding(bindCtx)
+	}
 	if mode&tableDumpBindingPrePowerNullResults != 0 {
 		bindCtx = function.WithLegacyPowerForTableDump(bindCtx)
 	}
@@ -818,7 +854,7 @@ func AnalyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 // reports whether at least one matches a released POW binding.
 func ProveTableDumpReleasedPower(ctx CompilerContext, target, supplied *planpb.TableDef) (bool, error) {
 	releasedPower := false
-	_, err := analyzeTableDumpBindings(ctx, target, supplied, tableDumpMaxCandidateVisits, nil, &releasedPower)
+	_, err := analyzeTableDumpBindings(ctx, target, supplied, tableDumpMaxCandidateVisits, nil, &releasedPower, nil)
 	return releasedPower && err == nil, err
 }
 
@@ -827,7 +863,8 @@ func ProveTableDumpReleasedPower(ctx CompilerContext, target, supplied *planpb.T
 // or column expression changes, plus whether a released binding was proved.
 func RecoverTableDumpV1Bindings(ctx CompilerContext, target *planpb.TableDef) (*planpb.TableDef, bool, error) {
 	recovered := make(map[int]*planpb.Expr)
-	sensitive, err := analyzeTableDumpBindings(ctx, target, nil, tableDumpMaxCandidateVisits, recovered, nil)
+	releasedWitness := make(map[int]bool)
+	sensitive, err := analyzeTableDumpBindings(ctx, target, nil, tableDumpMaxCandidateVisits, recovered, nil, releasedWitness)
 	if err != nil {
 		return nil, false, err
 	}
@@ -836,6 +873,14 @@ func RecoverTableDumpV1Bindings(ctx CompilerContext, target *planpb.TableDef) (*
 	}
 	if len(recovered) == 0 {
 		return nil, false, nil
+	}
+	// Explicit analyzer provenance: only a released POW witness — recorded by
+	// the released-power capture itself, not inferred from any expression
+	// shape — may claim the released-power return, including when the
+	// matching catalog already stores that binding.
+	releasedRecovered := false
+	for _, proved := range releasedWitness {
+		releasedRecovered = releasedRecovered || proved
 	}
 	var replacement *planpb.TableDef
 	var owners []tableDumpExpression
@@ -859,7 +904,7 @@ func RecoverTableDumpV1Bindings(ctx CompilerContext, target *planpb.TableDef) (*
 			owner.col.GeneratedCol.Expr = expr
 		}
 	}
-	return replacement, true, nil
+	return replacement, releasedRecovered, nil
 }
 
 func tableDumpHasPower(expr *planpb.Expr, releasedOnly bool) bool {
@@ -1033,11 +1078,12 @@ func tableDumpBindingScope(target, ddlScope *planpb.TableDef, item tableDumpExpr
 }
 
 func analyzeTableDumpBindingsWithCandidateVisitLimit(ctx CompilerContext, target, supplied *planpb.TableDef, candidateVisitLimit int) (bool, error) {
-	return analyzeTableDumpBindings(ctx, target, supplied, candidateVisitLimit, nil, nil)
+	return analyzeTableDumpBindings(ctx, target, supplied, candidateVisitLimit, nil, nil, nil)
 }
 
 func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.TableDef, candidateVisitLimit int,
 	recoverExpressions map[int]*planpb.Expr, matchedReleasedPower *bool,
+	recoverReleasedWitness map[int]bool,
 ) (bool, error) {
 	if ctx == nil || target == nil {
 		return false, moerr.NewInvalidInputNoCtx("table dump binding context is unavailable")
@@ -1086,6 +1132,11 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 			decimalPrecision = decimalPrecision || tableDumpHasLegacyDecimalPrecision(sourceItems[i].expr)
 			normalizedDecimal = normalizedDecimal || item.kind == "default" && tableDumpHasIntegerNumericOperand(sourceItems[i].expr)
 		}
+		// The display-label era can rebind only generated and CHECK
+		// expressions that reference an ENUM/SET column; defaults never opt in.
+		enumSetLabelDisplay := item.kind != "default" &&
+			(tableDumpReferencesEnumSetColumn(item.expr) ||
+				supplied != nil && tableDumpReferencesEnumSetColumn(sourceItems[i].expr))
 		if len(item.origin) == 0 {
 			return false, moerr.NewInvalidInputNoCtx("persisted table expression has no SQL origin")
 		}
@@ -1223,6 +1274,16 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 					for _, mode := range baseModes {
 						modes = append(modes, mode|tableDumpBindingPreIntegerDecimal)
 					}
+				}
+			}
+			if enumSetLabelDisplay {
+				// Compose the label era with every other applicable era so the
+				// whole-tree comparison below stays complete; the raw era binds
+				// the same generated/CHECK expression with the display opt-in
+				// disabled, exactly the pre-change binding.
+				baseModes := append([]tableDumpBindingMode(nil), modes...)
+				for _, mode := range baseModes {
+					modes = append(modes, mode|tableDumpBindingPreEnumSetLabelDisplay)
 				}
 			}
 			primaryMode := tableDumpBindingCurrent
@@ -1390,7 +1451,14 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 						stmt.Free()
 						return false, fatal
 					}
+					// Release detection needs an authentic storage-era witness.
+					// A label-era candidate that rebinds the released POWER
+					// overload proves current-target reachability, not
+					// pre-label release provenance, so it must not raise the
+					// released-power flag alone; byte-identical eras keep
+					// proving through their reachable raw candidate.
 					if matchedReleasedPower != nil && !*matchedReleasedPower && mode&tableDumpBindingPrePowerNullResults != 0 && err == nil &&
+						(mode&tableDumpBindingPreEnumSetLabelDisplay != 0 || !enumSetLabelDisplay) &&
 						(dependency.releasedPower || tableDumpHasPower(candidate, true)) && sameTableDumpBoundExpression(want, candidate) {
 						*matchedReleasedPower = true
 					}
@@ -1399,15 +1467,33 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 						if mode&tableDumpBindingDDLColumnScope != 0 {
 							proof = &releasedCatalog
 						}
+						// A SQL-only v1 manifest predates the ENUM/SET label
+						// change, so only a storage-era candidate is an
+						// authentic released witness; its recovered tree is
+						// exactly the binding the v1 writer stored. Treating
+						// the label-era tree as an alternative released
+						// author would reject valid pre-label archives the
+						// base accepted. The label-era candidate still
+						// proves current-target reachability below and never
+						// supplies the ancient recovered tree.
+						releasedWitness := mode&tableDumpBindingPreEnumSetLabelDisplay != 0 || !enumSetLabelDisplay
 						if err != nil {
-							proof.ambiguous = true
-						} else {
-							if proof.expr == nil {
-								proof.expr = candidate
-							} else if !proto.Equal(proof.expr, candidate) {
+							if releasedWitness {
 								proof.ambiguous = true
 							}
-							proof.found = proof.found || dependency.releasedPower || tableDumpHasPower(candidate, true)
+						} else {
+							if releasedWitness {
+								if proof.expr == nil {
+									proof.expr = candidate
+								} else if !proto.Equal(proof.expr, candidate) {
+									proof.ambiguous = true
+								}
+								// The released-overload witness has the same
+								// era scoping as the tree witness: state that
+								// a released POWER binding was found only
+								// from an authentic storage-era candidate.
+								proof.found = proof.found || dependency.releasedPower || tableDumpHasPower(candidate, true)
+							}
 							if !proof.matched {
 								proof.matched = sameTableDumpBoundExpression(want, candidate)
 								if !proof.matched {
@@ -1435,7 +1521,23 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 					} else if first == nil {
 						first = candidate
 					} else if !sameTableDumpBoundExpression(first, candidate) {
-						sensitive = true
+						if mode&tableDumpBindingPreEnumSetLabelDisplay != 0 && recoverExpressions != nil && enumSetLabelDisplay {
+							// A SQL-only v1 manifest predates the label change, and
+							// the shipping writer never emits an ambiguous SQL-only
+							// archive, so only the raw era can have written these
+							// generated or CHECK expressions. Capture the proved
+							// legacy binding; further raw-era witnesses (for
+							// example the DDL-scope variants) must agree with it,
+							// and every other era divergence keeps its own
+							// sensitivity rules.
+							if recoverExpressions[i] == nil {
+								recoverExpressions[i] = candidate
+							} else if !sameTableDumpBoundExpression(recoverExpressions[i], candidate) {
+								sensitive = true
+							}
+						} else {
+							sensitive = true
+						}
 					}
 					if !matched {
 						var matchErr error
@@ -1538,10 +1640,18 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 			}
 			if releasedDeclaration.matched && releasedDeclaration.found {
 				recoverExpressions[i] = releasedDeclaration.expr
+				if recoverReleasedWitness != nil {
+					// Provenance, not shape: only this released POW
+					// capture may claim the released-power return.
+					recoverReleasedWitness[i] = true
+				}
 			}
 			if releasedCatalog.matched && releasedCatalog.found && (recoverExpressions[i] == nil ||
 				proto.Equal(item.expr, releasedCatalog.expr)) {
 				recoverExpressions[i] = releasedCatalog.expr
+				if recoverReleasedWitness != nil {
+					recoverReleasedWitness[i] = true
+				}
 			}
 		}
 		if !parsed || !matched {
