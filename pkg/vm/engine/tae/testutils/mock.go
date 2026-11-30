@@ -95,6 +95,7 @@ func MockVector(t types.Type, rows int, unique bool, provider containers.Vector)
 		return
 	}
 
+	// typeswitch:partial default mocks the other fixed-size types and panics on varlen types
 	switch t.Oid {
 	case types.T_bool:
 		for i := 0; i < rows; i++ {
@@ -308,6 +309,7 @@ func MockVector(t types.Type, rows int, unique bool, provider containers.Vector)
 
 func MockVector2(typ types.Type, rows int, offset int) containers.Vector {
 	vec := containers.MakeVector(typ, common.DefaultAllocator)
+	// typeswitch:partial default mocks the other fixed-size types and panics on varlen types
 	switch typ.Oid {
 	case types.T_bool:
 		for i := 0; i < rows; i++ {
