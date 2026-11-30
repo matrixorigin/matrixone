@@ -91,6 +91,65 @@ func TestODKUDirectNoopAfterInsertRun(t *testing.T) {
 	require.Equal(t, 1, arg.ctr.actionRows.images.RowCount(), "the unchanged owner's image stays in the snapshot")
 }
 
+func TestODKUFirstSeenUpdatesAndRepeatedTargets(t *testing.T) {
+	arg, proc, child, account := odkuActionFixture(t, 16<<20)
+	c := arg.PreInsertCtx.OdkuActions
+	directNoopUpdate(c)
+	c.SourceColumns[1], c.SourceColumns[2] = c.SourceColumns[2], c.SourceColumns[1]
+	c.InputColumns[1], c.InputColumns[2] = 2, 1
+	c.UpdateExprs[0].GetCol().ColPos = c.InputColumns[2]
+	c.UpdateChecks = []*plan.Expr{noopNotNull(t, proc, 2, c.OldColumns[2].Typ)}
+	for _, fail := range []bool{true, false} {
+		first := odkuActionInput(t, proc, [][9]int64{
+			{99, 10, 10, 1, 0, 7, 7, 10, 5}, // The UK selects original 7.
+			{8, 10, 5, 2, 8, 7, 8, 20, 2},   // The PK takes precedence over the UK.
+			{77, 10, 6, 3, 0, 7, 7, 10, 5},  // Same original as the first row.
+			{8, 20, 5, 4, 8, 8, 8, 20, 2},   // No change to the current image.
+		})
+		second := odkuActionInput(t, proc, [][9]int64{
+			{9, 30, 8, 5, 9, 9, 9, 30, 4},
+			{7, 10, 5, 6, 7, 7, 7, 10, 5}, // Revert original 7 across batches.
+		})
+		for _, b := range []*batch.Batch{first, second} {
+			for row, pk := range vector.MustFixedColWithTypeCheck[int64](b.Vecs[6]) {
+				require.NoError(t, vector.SetFixedAtNoTypeCheck(b.Vecs[9], row, types.Rowid{0: byte(pk)}))
+			}
+		}
+		if fail {
+			second.Vecs[2].GetNulls().Add(1) // Fail after the new original and the earlier batch.
+		}
+		child.WithBatchs([]*batch.Batch{first, second})
+		var published []uint64
+		arg.PublishAffectedRows = func(n uint64) error { published = append(published, n); return nil }
+		require.NoError(t, arg.Prepare(proc))
+		out, err := arg.Call(proc)
+		if fail {
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrConstraintViolation), "%v", err)
+			require.Nil(t, out.Batch)
+			require.Empty(t, published)
+			_, err = arg.Call(proc)
+			require.ErrorContains(t, err, "require Reset")
+		} else {
+			require.NoError(t, err)
+			require.NotNil(t, out.Batch)
+			require.Equal(t, 2, out.Batch.RowCount())
+			// Writer order is id, updated n, stored u, last ordinal, original id/u/n, RowID.
+			want := [][]int64{{8, 9}, {5, 8}, {20, 30}, {4, 5}, {8, 9}, {20, 30}, {2, 4}}
+			for col, values := range want {
+				require.Equal(t, values, vector.MustFixedColWithTypeCheck[int64](out.Batch.Vecs[col]))
+			}
+			require.Equal(t, []types.Rowid{{0: 8}, {0: 9}}, vector.MustFixedColWithTypeCheck[types.Rowid](out.Batch.Vecs[7]))
+			out, err = arg.Call(proc)
+			require.NoError(t, err)
+			require.Nil(t, out.Batch)
+			require.Equal(t, []uint64{10}, published)
+		}
+		arg.Reset(proc, false, nil)
+		child.Free(proc, false, nil)
+		require.Zero(t, account.Snapshot().Used)
+	}
+}
+
 func TestODKUDirectNoopMatchesNormalActions(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

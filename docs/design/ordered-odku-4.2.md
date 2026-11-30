@@ -127,7 +127,13 @@ accounted copy path. A newly resolved, unchanged original stays in the frozen
 snapshot instead of acquiring a retained image and RowID entry. Later actions
 can resolve it again: keys cannot move and physical writes wait until EOF.
 Conflict arbitration precedes the update expressions. Table CHECKs see the completed action image.
-Both paths share count/ordinal finalization and preserve image bytes and locks.
+When the same direct projection changes distinct snapshot rows at the start of
+a batch, the owner can copy their original and final columns in bulk. This
+requires empty statement-insert key claims. Each row resolves conflicts in
+constraint order and claims its existing RowID in the same index that the
+scalar path reads. A repeated target, no-op, or unproven row ends the prefix.
+The scalar loop resumes at that row. A failed copy aborts the attempt before
+the writer receives rows or the client receives an affected-row count.
 
 ## Logical results and final writes
 

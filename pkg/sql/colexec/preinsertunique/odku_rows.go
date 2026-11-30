@@ -250,19 +250,7 @@ func (preInsertUnique *PreInsertUnique) publishODKUAction(proc *process.Process,
 		}
 		rows.origins.AddRowCount(1)
 		if origin != nil {
-			key := &rows.originKey
-			err = func() error {
-				previous := key.key[0]
-				key.key[0] = origin.Vecs[rows.originRowIDColumn]
-				defer func() { key.key[0] = previous }()
-				if key.index == nil {
-					if err := preInsertUnique.initODKUKeyIndex(proc, key); err != nil {
-						return err
-					}
-				}
-				return preInsertUnique.claimODKUKeyIndex(proc, key, 0, owner)
-			}()
-			if err != nil {
+			if err = preInsertUnique.claimODKUOrigin(proc, origin.Vecs[rows.originRowIDColumn], 0, owner); err != nil {
 				return -1, 0, err
 			}
 		}
@@ -271,22 +259,47 @@ func (preInsertUnique *PreInsertUnique) publishODKUAction(proc *process.Process,
 	// assignment. An original needs a writer only after a logical change or
 	// a physical key move. The mask costs one bit per owner only on that path.
 	if (changed || (!inserting && !keysUnchanged)) && rows.hasOrigin(int(owner)) {
-		if rows.writeMask == nil {
-			rows.writeMask, err = vector.NewOffHeapVecWithTypeAndAllocation(types.T_uint64.ToType(), preInsertUnique.retainedAllocation)
-			if err != nil {
-				return -1, 0, err
-			}
+		if err = preInsertUnique.markODKUWrites(proc, int(owner), 1); err != nil {
+			return -1, 0, err
 		}
-		word := int(owner) / 64
-		if n := word + 1 - rows.writeMask.Length(); n > 0 {
-			if err = vector.AppendMultiFixed(rows.writeMask, uint64(0), false, n, proc.Mp()); err != nil {
-				return -1, 0, err
-			}
-		}
-		vector.MustFixedColNoTypeCheck[uint64](rows.writeMask)[word] |= 1 << uint(owner%64)
 	}
 	completed = true
 	return -1, 0, nil
+}
+
+func (preInsertUnique *PreInsertUnique) claimODKUOrigin(proc *process.Process, rowID *vector.Vector, row int, owner int64) error {
+	key := &preInsertUnique.ctr.actionRows.originKey
+	previous := key.key[0]
+	key.key[0] = rowID
+	defer func() { key.key[0] = previous }()
+	if key.index == nil {
+		if err := preInsertUnique.initODKUKeyIndex(proc, key); err != nil {
+			return err
+		}
+	}
+	return preInsertUnique.claimODKUKeyIndex(proc, key, row, owner)
+}
+
+func (preInsertUnique *PreInsertUnique) markODKUWrites(proc *process.Process, start, count int) error {
+	rows := preInsertUnique.ctr.actionRows
+	if rows.writeMask == nil {
+		var err error
+		rows.writeMask, err = vector.NewOffHeapVecWithTypeAndAllocation(types.T_uint64.ToType(), preInsertUnique.retainedAllocation)
+		if err != nil {
+			return err
+		}
+	}
+	end := start + count
+	if n := (end-1)/64 + 1 - rows.writeMask.Length(); n > 0 {
+		if err := vector.AppendMultiFixed(rows.writeMask, uint64(0), false, n, proc.Mp()); err != nil {
+			return err
+		}
+	}
+	words := vector.MustFixedColNoTypeCheck[uint64](rows.writeMask)
+	for row := start; row < end; row++ {
+		words[row/64] |= 1 << uint(row%64)
+	}
+	return nil
 }
 
 func (rows *odkuActionRows) hasOrigin(row int) bool {

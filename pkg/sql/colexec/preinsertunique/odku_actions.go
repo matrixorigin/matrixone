@@ -910,6 +910,12 @@ func (preInsertUnique *PreInsertUnique) callODKUActions(proc *process.Process) (
 						return vm.CancelResult, err
 					}
 				}
+				if err := preInsertUnique.appendDirectSnapshotPrefix(proc); err != nil {
+					return vm.CancelResult, err
+				}
+				if a.sourceRow == a.source.RowCount() {
+					continue
+				}
 			}
 			if !a.targetReady {
 				if err := preInsertUnique.prepareODKUTarget(proc, nil); err != nil {
