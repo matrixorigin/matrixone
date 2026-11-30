@@ -11,6 +11,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
@@ -44,22 +45,22 @@ func TestDeleteRowsOfImportedWorkspaceObject(t *testing.T) {
 	table.dataTable.tableSpace.registerStats(*stats)
 	rowID := types.NewRowIDWithObjectIDBlkNumAndRowID(objectID, 0, 0)
 	rows := containers.MakeVector(objectio.RowidType, common.WorkspaceAllocator)
-	defer rows.Close()
-	rows.Append(rowID, false)
+	defer rows.Free(common.WorkspaceAllocator)
+	require.NoError(t, vector.AppendFixed(rows, rowID, false, common.WorkspaceAllocator))
 	keys := containers.MakeVector(types.T_int32.ToType(), common.WorkspaceAllocator)
-	defer keys.Close()
-	keys.Append(int32(7), false)
+	defer keys.Free(common.WorkspaceAllocator)
+	require.NoError(t, vector.AppendFixed(keys, int32(7), false, common.WorkspaceAllocator))
 	require.NoError(t, relation.DeleteByPhyAddrKeys(rows, keys, handle.DT_Normal))
 	probe := containers.MakeVector(objectio.RowidType, common.WorkspaceAllocator)
-	defer probe.Close()
-	probe.Append(rowID, false)
+	defer probe.Free(common.WorkspaceAllocator)
+	require.NoError(t, vector.AppendFixed(probe, rowID, false, common.WorkspaceAllocator))
 	require.NoError(t, table.contains(ctx, probe, nil))
 	require.True(t, probe.IsNull(0), "the pending-object delete participates in workspace visibility")
 
 	unknown := objectio.NewObjectid()
 	unknownRows := containers.MakeVector(objectio.RowidType, common.WorkspaceAllocator)
-	defer unknownRows.Close()
-	unknownRows.Append(types.NewRowIDWithObjectIDBlkNumAndRowID(unknown, 0, 0), false)
+	defer unknownRows.Free(common.WorkspaceAllocator)
+	require.NoError(t, vector.AppendFixed(unknownRows, types.NewRowIDWithObjectIDBlkNumAndRowID(unknown, 0, 0), false, common.WorkspaceAllocator))
 	err = relation.DeleteByPhyAddrKeys(unknownRows, keys, handle.DT_Normal)
 	require.True(t, moerr.IsMoErrCode(err, moerr.OkExpectedEOB), "unregistered objects must still be rejected: %v", err)
 }

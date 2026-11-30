@@ -2753,13 +2753,13 @@ func (tbl *txnTable) writeClonedTombstoneRows(ctx context.Context, bat *batch.Ba
 		}
 	}
 	txn.Unlock()
-	if err = copy.Shrink(selected, false, txn.workspaceMP()); err != nil {
-		release()
-		return err
-	}
-	if copy.IsEmpty() {
+	if len(selected) == 0 {
 		release()
 		return nil
+	}
+	if err = copy.Permute(selected, txn.workspaceMP()); err != nil {
+		release()
+		return err
 	}
 	return tbl.writeTnPartitionCopy(ctx, copy, colexec.DeleteRowsAttrs)
 }
