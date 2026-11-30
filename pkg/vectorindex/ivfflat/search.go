@@ -16,6 +16,7 @@ package ivfflat
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -50,9 +51,8 @@ const exactPkFilterThreshold = 100
 // filter is required for correctness. A required non-integer-PK membership
 // filter cannot use the approximate Bloom fallback: a false positive can occupy
 // the pre-filter Top-K and be removed only after the limit. The bound prevents
-// that correctness path from creating an unbounded SQL statement; callers get
-// an explicit error and the query is not allowed to continue with a weaker
-// filter.
+// any one statement from growing without bound. The exact path merges Top-K
+// across disjoint batches instead of treating a statement budget as a query limit.
 const maxExactPkFilterBytes = 8 << 20
 
 var runSql = sqlexec.RunSql
@@ -281,7 +281,7 @@ so the per-centroid bloom build/merge (and its preload path) has been removed.
 Required non-integer keys use the bounded exact predicate below so that
 approximation cannot alter pre-filter Top-K semantics.
 */
-func (idx *IvfflatSearchIndex[T]) getBloomFilter(sqlproc *sqlexec.SqlProcess) (err error) {
+func (idx *IvfflatSearchIndex[T]) getBloomFilter(sqlproc *sqlexec.SqlProcess, visitExact func(string) error) (err error) {
 
 	if sqlproc == nil || sqlproc.Proc == nil {
 		return
@@ -323,12 +323,11 @@ func (idx *IvfflatSearchIndex[T]) getBloomFilter(sqlproc *sqlexec.SqlProcess) (e
 	// results. The bounded builder makes this correctness requirement explicit
 	// instead of allowing an unbounded SQL statement.
 	requiresExactNonInteger := membershipMustApply && !docfilter.SupportsBitset(keys.Type())
-	if (exactPkFilterThreshold > 0 && keys.Rows() <= uint64(exactPkFilterThreshold)) || requiresExactNonInteger {
-		maxBytes := 0
-		if requiresExactNonInteger {
-			maxBytes = maxExactPkFilterBytes
-		}
-		exactPk, buildErr := sqlexec.BuildExactPkFilterKeys(sqlproc.GetContext(), keys, maxBytes)
+	if requiresExactNonInteger {
+		return sqlexec.VisitExactPkFilters(sqlproc.GetContext(), keys, maxExactPkFilterBytes, visitExact)
+	}
+	if exactPkFilterThreshold > 0 && keys.Rows() <= uint64(exactPkFilterThreshold) {
+		exactPk, buildErr := sqlexec.BuildExactPkFilterKeys(sqlproc.GetContext(), keys, 0)
 		if buildErr != nil {
 			err = buildErr
 			return
@@ -677,14 +676,13 @@ func (idx *IvfflatSearchIndex[T]) Search(
 		}()
 	}
 
-	includeMode := rt.SearchCursor != nil ||
-		rt.IncludeResult != nil ||
-		len(rt.RequestedIncludeColumns) > 0 ||
-		rt.PushdownFilterSQL != "" ||
-		rt.SearchRoundLimit > 0
-
+	includeMode := rt.SearchCursor != nil || rt.IncludeResult != nil || len(rt.RequestedIncludeColumns) > 0 ||
+		rt.PushdownFilterSQL != "" || rt.SearchRoundLimit > 0
+	var includeCols []string
+	var centroidIDs []int64
+	cursor := rt.SearchCursor
+	limit := rt.Limit
 	if includeMode {
-		cursor := rt.SearchCursor
 		if cursor == nil {
 			cursor = &vectorindex.IvfSearchCursor{}
 		}
@@ -694,274 +692,124 @@ func (idx *IvfflatSearchIndex[T]) Search(
 				return nil, nil, err
 			}
 		}
-
-		activeCentroidIDs := buildActiveCentroidIDs(cursor, rt.Probe)
-		if len(activeCentroidIDs) == 0 {
+		centroidIDs = buildActiveCentroidIDs(cursor, rt.Probe)
+		if len(centroidIDs) == 0 {
 			return []any{}, []float64{}, nil
 		}
 		cursor.Round++
-
-		roundLimit := rt.SearchRoundLimit
-		if roundLimit == 0 {
-			roundLimit = rt.Limit
+		if rt.SearchRoundLimit > 0 {
+			limit = rt.SearchRoundLimit
 		}
-		if roundLimit == 0 {
-			roundLimit = 1
+		limit = max(1, limit)
+		includeCols = filterRequestedIncludeColumns(rt.RequestedIncludeColumns, tblcfg.IncludeColumns)
+		if r := rt.IncludeResult; r != nil {
+			r.ColNames = append(r.ColNames[:0], includeCols...)
+			r.Data = make(map[string][]any, len(includeCols))
+			r.Nulls = make(map[string][]bool, len(includeCols))
 		}
-
-		includeCols := filterRequestedIncludeColumns(rt.RequestedIncludeColumns, tblcfg.IncludeColumns)
-		if rt.IncludeResult != nil {
-			rt.IncludeResult.ColNames = append(rt.IncludeResult.ColNames[:0], includeCols...)
-			rt.IncludeResult.Data = make(map[string][]any, len(includeCols))
-			rt.IncludeResult.Nulls = make(map[string][]bool, len(includeCols))
-			for _, col := range includeCols {
-				rt.IncludeResult.Data[col] = make([]any, 0, roundLimit)
-				rt.IncludeResult.Nulls[col] = make([]bool, 0, roundLimit)
-			}
-		}
-
-		if err = idx.getBloomFilter(sqlproc); err != nil {
+	} else {
+		centroidIDs, err = idx.findCentroids(sqlproc, query, idxcfg, rt.Probe, 0)
+		if err != nil {
 			return nil, nil, err
 		}
-
-		var sql string
-		if sqlproc != nil && sqlproc.ExactPkFilter != "" {
-			sql, err = idx.buildExactSearchSQL(
-				idxcfg,
-				tblcfg,
-				query,
-				idx.Version,
-				sqlproc.ExactPkFilter,
-				includeCols,
-				rt.PushdownFilterSQL,
-			)
-			if err != nil {
-				return nil, nil, err
-			}
-			if cursor != nil {
-				cursor.Exhausted = true
-			}
-		} else {
-			sql, err = idx.buildSearchRoundSQL(
-				idxcfg,
-				tblcfg,
-				query,
-				activeCentroidIDs,
-				idx.Version,
-				includeCols,
-				rt.PushdownFilterSQL,
-				roundLimit,
-			)
-			if err != nil {
-				return nil, nil, err
-			}
-		}
-
-		res, runErr := runSql(sqlproc, sql)
-		if runErr != nil {
-			return nil, nil, runErr
-		}
-		defer res.Close()
-
-		if len(rt.BackgroundQueries) > 0 {
-			if len(res.LogicalPlan.Nodes) > 0 && len(res.LogicalPlan.Steps) > 0 {
-				rootID := res.LogicalPlan.Steps[0]
-				if int(rootID) < len(res.LogicalPlan.Nodes) && res.LogicalPlan.Nodes[rootID] != nil {
-					if res.LogicalPlan.Nodes[rootID].Stats == nil {
-						res.LogicalPlan.Nodes[rootID].Stats = &plan.Stats{}
-					}
-					res.LogicalPlan.Nodes[rootID].Stats.Sql = sql
-				}
-			}
-			rt.BackgroundQueries[0] = res.LogicalPlan
-		}
-
-		if len(res.Batches) == 0 {
-			return []any{}, []float64{}, nil
-		}
-
-		resultCap := 0
-		for _, bat := range res.Batches {
-			resultCap += bat.RowCount()
-		}
-		distances = make([]float64, 0, resultCap)
-		resid := make([]any, 0, resultCap)
-		for _, bat := range res.Batches {
-			distVec := bat.Vecs[1]
-			pkVec := bat.Vecs[0]
-			for i := 0; i < bat.RowCount(); i++ {
-				if distVec.IsNull(uint64(i)) {
-					continue
-				}
-
-				pk := vector.GetAny(pkVec, i, true)
-				resid = append(resid, pk)
-
-				dist := vector.GetFixedAtNoTypeCheck[float64](distVec, i)
-				dist = idx.scoreFromQuantized(dist, rt.OrigFuncName, metric.MetricType(idxcfg.Ivfflat.Metric))
-				distances = append(distances, dist)
-
-				if rt.IncludeResult != nil {
-					for j, col := range includeCols {
-						includeVec := bat.Vecs[2+j]
-						isNull := includeVec.IsNull(uint64(i))
-						rt.IncludeResult.Nulls[col] = append(rt.IncludeResult.Nulls[col], isNull)
-						if isNull {
-							rt.IncludeResult.Data[col] = append(rt.IncludeResult.Data[col], nil)
-							continue
-						}
-						rt.IncludeResult.Data[col] = append(rt.IncludeResult.Data[col], vector.GetAny(includeVec, i, true))
-					}
-				}
-			}
-		}
-
-		if sqlproc != nil && sqlproc.ExactPkFilter != "" {
-			var sortedInclude map[string][]any
-			var sortedNulls map[string][]bool
-			exactLimit := exactResultLimit(sqlproc, roundLimit)
-			var includeData map[string][]any
-			var includeNulls map[string][]bool
-			if rt.IncludeResult != nil {
-				includeData = rt.IncludeResult.Data
-				includeNulls = rt.IncludeResult.Nulls
-			}
-			resid, distances, sortedInclude, sortedNulls = sortAndLimitExactResults(resid, distances, includeCols, includeData, includeNulls, exactLimit)
-			if rt.IncludeResult != nil {
-				rt.IncludeResult.Data = sortedInclude
-				rt.IncludeResult.Nulls = sortedNulls
-			}
-		}
-
-		return resid, distances, nil
 	}
 
-	centroidsIDs, err := idx.findCentroids(sqlproc, query, idxcfg, rt.Probe, 0)
-	if err != nil {
-		return
-	}
-
-	var instr string
-	for i, c := range centroidsIDs {
-		if i > 0 {
-			instr += ","
+	var ids []any
+	exact := false
+	visit := func(predicate string) error {
+		exact = true
+		if predicate == "" {
+			return nil
 		}
-		instr += strconv.FormatInt(c, 10)
+		// No inner ORDER BY/LIMIT: the scan's distance Top-K could otherwise
+		// displace eligible rows before IN has been applied.
+		sql, err := idx.buildExactSearchSQL(idxcfg, tblcfg, query, idx.Version, predicate, includeCols, rt.PushdownFilterSQL)
+		if err != nil {
+			return err
+		}
+		ids, distances, err = idx.readSearchRows(sqlproc, sql, idxcfg, rt, includeCols, ids, distances)
+		if err != nil {
+			return err
+		}
+		// TopK(A ∪ B) = TopK(TopK(A) ∪ B) for disjoint unique-key batches.
+		// Limit includes OFFSET. Keep INCLUDE values and NULLs in the same permutation.
+		var data map[string][]any
+		var nulls map[string][]bool
+		if r := rt.IncludeResult; r != nil {
+			data, nulls = r.Data, r.Nulls
+		}
+		ids, distances, data, nulls = sortAndLimitExactResults(ids, distances, includeCols, data, nulls, exactResultLimit(sqlproc, limit))
+		if r := rt.IncludeResult; r != nil {
+			r.Data, r.Nulls = data, nulls
+		}
+		return nil
+	}
+	if err = idx.getBloomFilter(sqlproc, visit); err != nil {
+		return nil, nil, err
+	}
+	if !exact && sqlproc != nil && sqlproc.ExactPkFilter != "" {
+		if err = visit(sqlproc.ExactPkFilter); err != nil {
+			return nil, nil, err
+		}
+	}
+	if exact {
+		if cursor != nil {
+			cursor.Exhausted = true
+		}
+		return ids, distances, nil
 	}
 
-	err = idx.getBloomFilter(sqlproc)
-	if err != nil {
-		return
-	}
-
-	// Re-rank distance. The ENTRY must stay a plain column so the ORDER BY
-	// index-param pushdown (readutil.SetIndexParam) can identify it — wrapping it
-	// in a CAST makes Args[0] a function and panics. The query must be a CONSTANT
-	// vec literal of the SAME (narrow) type as the entries, or the pushdown can't
-	// fold it and the pushed top-limit stays 0 ("top limit must be positive"). A
-	// cast of vecf32_from_base64(...) does NOT fold (vector casts aren't constant-
-	// folded), so for narrow entries quantize the f32 query to the entry type here
-	// and pass it via vec{bf16,f16,int8}_from_base64 — a STRICT decode that folds
-	// to a narrow literal, the narrow sibling of vecf32_from_base64. f32/f64 use
-	// their matching base64 decoders.
-	entryCol := sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_entry)
-	queryExpr, err := idx.entryQueryExpression(idxcfg, query)
+	sql, err := idx.buildSearchRoundSQL(idxcfg, tblcfg, query, centroidIDs, idx.Version, includeCols, rt.PushdownFilterSQL, limit)
 	if err != nil {
 		return nil, nil, err
 	}
+	return idx.readSearchRows(sqlproc, sql, idxcfg, rt, includeCols, nil, nil)
+}
 
-	var sql string
-	if sqlproc != nil && sqlproc.ExactPkFilter != "" {
-		// Exact PK path: WaitUniqueJoinKeys converted small key set into ExactPkFilter.
-		// Query entries directly by pk list, skip centroid-based filtering.
-		//
-		// Do NOT add ORDER BY vec_dist / LIMIT here. Adding "ORDER BY vec_dist LIMIT k"
-		// makes the planner push the sort+limit INTO this entries Table Scan (EXPLAIN
-		// shows "Index Reader Param: Sort Key ... Limit: k" on the scan), which applies
-		// the LIMIT *before* the "pk IN (...)" / prefix_eq filter -- i.e. it turns our
-		// intended pre-filter into a POST-filter: it takes the global top-k by distance
-		// over ALL entries, then keeps only the candidates, so fewer than k matching rows
-		// survive (regressed vector_ivf_mode.sql). With no ORDER BY/LIMIT the scan stays
-		// a plain filtered read that returns the full candidate set; the downstream
-		// Node_SORT + LIMIT k does the ranking and truncation.
-		sql = fmt.Sprintf(
-			"SELECT %s, %s(%s, %s) as vec_dist FROM %s WHERE %s = %d AND %s IN (%s)",
-			sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_pk),
-			metric.MetricTypeToDistFuncName[metric.MetricType(idxcfg.Ivfflat.Metric)],
-			entryCol,
-			queryExpr,
-			sqlquote.QualifiedIdent(tblcfg.DbName, tblcfg.EntriesTable),
-			sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_version),
-			idx.Version,
-			sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_pk),
-			sqlproc.ExactPkFilter,
-		)
-	} else {
-		sql = fmt.Sprintf(
-			"SELECT %s, %s(%s, %s) as vec_dist FROM %s WHERE %s = %d AND %s IN (%s) ORDER BY vec_dist LIMIT %d",
-			sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_pk),
-			metric.MetricTypeToDistFuncName[metric.MetricType(idxcfg.Ivfflat.Metric)],
-			entryCol,
-			queryExpr,
-			sqlquote.QualifiedIdent(tblcfg.DbName, tblcfg.EntriesTable),
-			sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_version),
-			idx.Version,
-			sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_id),
-			instr,
-			rt.Limit,
-		)
-	}
-
+// readSearchRows releases each SQL result before starting the next key batch.
+func (idx *IvfflatSearchIndex[T]) readSearchRows(sqlproc *sqlexec.SqlProcess, sql string, idxcfg vectorindex.IndexConfig,
+	rt vectorindex.RuntimeConfig, includeCols []string, ids []any, distances []float64) ([]any, []float64, error) {
 	res, err := runSql(sqlproc, sql)
 	if err != nil {
-		return
+		return nil, nil, err
 	}
 	defer res.Close()
-
-	if len(rt.BackgroundQueries) > 0 {
-		if len(res.LogicalPlan.Nodes) > 0 && len(res.LogicalPlan.Steps) > 0 {
-			rootID := res.LogicalPlan.Steps[0]
-			if int(rootID) < len(res.LogicalPlan.Nodes) && res.LogicalPlan.Nodes[rootID] != nil {
-				if res.LogicalPlan.Nodes[rootID].Stats == nil {
-					res.LogicalPlan.Nodes[rootID].Stats = &plan.Stats{}
+	if len(rt.BackgroundQueries) > 0 && res.LogicalPlan != nil {
+		if steps := res.LogicalPlan.Steps; len(steps) > 0 && steps[0] >= 0 && int(steps[0]) < len(res.LogicalPlan.Nodes) {
+			if root := res.LogicalPlan.Nodes[steps[0]]; root != nil {
+				if root.Stats == nil {
+					root.Stats = &plan.Stats{}
 				}
-				res.LogicalPlan.Nodes[rootID].Stats.Sql = sql
+				root.Stats.Sql = sql
 			}
 		}
 		rt.BackgroundQueries[0] = res.LogicalPlan
 	}
-
-	resultCapacity := vectorindex.SearchResultPreallocate(uint64(rt.Limit))
-	distances = make([]float64, 0, resultCapacity)
-	resid := make([]any, 0, resultCapacity)
-
-	if len(res.Batches) == 0 {
-		return resid, distances, nil
-	}
-
 	for _, bat := range res.Batches {
-		distVec := bat.Vecs[1]
-		pkVec := bat.Vecs[0]
+		ids = slices.Grow(ids, bat.RowCount())
+		distances = slices.Grow(distances, bat.RowCount())
 		for i := 0; i < bat.RowCount(); i++ {
-			if distVec.IsNull(uint64(i)) {
+			if bat.Vecs[1].IsNull(uint64(i)) {
 				continue
 			}
-
-			pk := vector.GetAny(pkVec, i, true)
-			resid = append(resid, pk)
-
-			dist := vector.GetFixedAtNoTypeCheck[float64](distVec, i)
-			dist = idx.scoreFromQuantized(dist, rt.OrigFuncName, metric.MetricType(idxcfg.Ivfflat.Metric))
-			distances = append(distances, dist)
+			ids = append(ids, vector.GetAny(bat.Vecs[0], i, true))
+			dist := vector.GetFixedAtNoTypeCheck[float64](bat.Vecs[1], i)
+			distances = append(distances, idx.scoreFromQuantized(dist, rt.OrigFuncName, metric.MetricType(idxcfg.Ivfflat.Metric)))
+			if r := rt.IncludeResult; r != nil {
+				for j, col := range includeCols {
+					v := bat.Vecs[2+j]
+					isNull := v.IsNull(uint64(i))
+					r.Nulls[col] = append(r.Nulls[col], isNull)
+					var val any
+					if !isNull {
+						val = vector.GetAny(v, i, true)
+					}
+					r.Data[col] = append(r.Data[col], val)
+				}
+			}
 		}
 	}
-
-	if sqlproc != nil && sqlproc.ExactPkFilter != "" {
-		exactLimit := exactResultLimit(sqlproc, rt.Limit)
-		resid, distances, _, _ = sortAndLimitExactResults(resid, distances, nil, nil, nil, exactLimit)
-	}
-
-	return resid, distances, nil
+	return ids, distances, nil
 }
 
 // scoreFromQuantized converts a raw distance the SQL entries query measured in

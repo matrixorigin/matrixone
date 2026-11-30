@@ -17,11 +17,9 @@ package sqlexec
 import (
 	"context"
 	"encoding/hex"
-	"math"
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -137,43 +135,99 @@ func BuildExactPkFilterKeys(ctx context.Context, keys *keycodec.KeyPayload, maxB
 	return string(buf), nil
 }
 
+// VisitExactPkFilters partitions the unique domain into disjoint IN lists.
+// The budget bounds each statement, not the cardinality of the SQL query.
+// A single unrepresentable key or a failed batch must fail the entire search.
+func VisitExactPkFilters(ctx context.Context, keys *keycodec.KeyPayload, maxBytes int, visit func(string) error) error {
+	if maxBytes <= 0 {
+		return moerr.NewInvalidInputNoCtx("invalid exact PK predicate budget")
+	}
+	var buf []byte
+	rows := 0
+	flush := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := visit(string(buf))
+		buf, rows = buf[:0], 0
+		return err
+	}
+	err := keys.Visit(ctx, func(v *vector.Vector) error {
+		for i := 0; i < v.Length(); i++ {
+			if v.IsNull(uint64(i)) {
+				continue
+			}
+			// Bound parser nodes as well as SQL bytes for many short keys.
+			if rows == keycodec.KeyChunkRows {
+				if err := flush(); err != nil {
+					return err
+				}
+			}
+			next, fits, err := appendExactPkLiteral(ctx, v, i, buf, maxBytes)
+			if err != nil {
+				return err
+			}
+			if !fits && rows != 0 {
+				if err := flush(); err != nil {
+					return err
+				}
+				next, fits, err = appendExactPkLiteral(ctx, v, i, buf, maxBytes)
+				if err != nil {
+					return err
+				}
+			}
+			if !fits {
+				return moerr.NewInvalidInputf(ctx, "ivf_search: one primary-key literal exceeds %d bytes", maxBytes)
+			}
+			buf, rows = next, rows+1
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	// An empty domain is still an exact result, never permission to search
+	// without a predicate. Empty string is the explicit no-rows callback.
+	return flush()
+}
+
 func appendExactPkFilter(ctx context.Context, vec *vector.Vector, maxBytes int, buf []byte) ([]byte, error) {
-	rowCount := vec.Length()
-	for i := 0; i < rowCount; i++ {
+	for i := 0; i < vec.Length(); i++ {
 		if vec.IsNull(uint64(i)) {
 			continue
 		}
-		separatorBytes := 0
-		if len(buf) > 0 {
-			separatorBytes = 1
-		}
-		if maxBytes > 0 {
-			if literalBytes, bounded := exactPkLiteralBytes(vec, i); bounded &&
-				literalBytes > maxBytes-len(buf)-separatorBytes {
-				return nil, moerr.NewInvalidInputf(
-					ctx,
-					"ivf_search: exact primary-key filter exceeds %d bytes",
-					maxBytes,
-				)
-			}
-		}
-		if len(buf) > 0 {
-			buf = append(buf, ',')
-		}
-		var err error
-		buf, err = AppendVectorSQLLiteral(ctx, vec, i, buf)
+		next, fits, err := appendExactPkLiteral(ctx, vec, i, buf, maxBytes)
 		if err != nil {
 			return nil, err
 		}
-		if maxBytes > 0 && len(buf) > maxBytes {
-			return nil, moerr.NewInvalidInputf(
-				ctx,
-				"ivf_search: exact primary-key filter exceeds %d bytes",
-				maxBytes,
-			)
+		if !fits {
+			return nil, moerr.NewInvalidInputf(ctx, "ivf_search: exact primary-key filter exceeds %d bytes", maxBytes)
 		}
+		buf = next
 	}
 	return buf, nil
+}
+
+// On budget exhaustion the caller's predicate is unchanged and can be flushed.
+func appendExactPkLiteral(ctx context.Context, v *vector.Vector, row int, buf []byte, maxBytes int) ([]byte, bool, error) {
+	if maxBytes > 0 {
+		remaining := maxBytes - len(buf)
+		if len(buf) > 0 {
+			remaining-- // comma
+		}
+		if n, bounded := exactPkLiteralBytes(v, row); bounded && n > remaining {
+			return buf, false, nil
+		}
+	}
+	out := buf
+	if len(out) > 0 {
+		out = append(out, ',')
+	}
+	out, err := AppendVectorSQLLiteral(ctx, v, row, out)
+	if err != nil || (maxBytes > 0 && len(out) > maxBytes) {
+		return buf, false, err
+	}
+	return out, true, nil
 }
 
 // exactPkLiteralBytes returns the exact encoded length for variable-width
@@ -288,23 +342,28 @@ func AppendVectorSQLLiteral(ctx context.Context, vec *vector.Vector, row int, bu
 		buf = append(buf, value...)
 		buf = append(buf, '\'')
 	case types.T_timestamp:
-		scale := typ.Scale
-		value := vector.GetFixedAtWithTypeCheck[types.Timestamp](vec, row).String2(time.UTC, scale)
-		buf = append(buf, '\'')
-		buf = append(buf, value...)
-		buf = append(buf, '\'')
+		// A wall-clock literal loses the instant (even using the session zone,
+		// the two sides of a DST fold have the same wall clock). Use MO's
+		// existing typed tuple codec, not Unix nanoseconds with a limited range.
+		var scratch [16]byte // type tag, integer tag, and at most eight value bytes
+		p := types.NewPackerWithFixedBuffer(scratch[:])
+		p.EncodeTimestamp(vector.GetFixedAtWithTypeCheck[types.Timestamp](vec, row))
+		if err := p.Err(); err != nil {
+			return nil, err
+		}
+		buf = append(buf, "serial_extract("...)
+		buf = AppendHex(buf, p.GetBuf())
+		buf = append(buf, ",0 as timestamp(6))"...)
+	case types.T_year:
+		buf = append(buf, "cast("...)
+		buf = AppendInt64(buf, vector.GetFixedAtWithTypeCheck[types.MoYear](vec, row).ToInt64())
+		buf = append(buf, " as year)"...)
 	case types.T_decimal64:
-		scale := typ.Scale
-		value := vector.GetFixedAtWithTypeCheck[types.Decimal64](vec, row).Format(scale)
-		buf = append(buf, '\'')
-		buf = append(buf, value...)
-		buf = append(buf, '\'')
+		buf = appendDecimalPK(buf, vector.GetFixedAtWithTypeCheck[types.Decimal64](vec, row).Format(typ.Scale), typ)
 	case types.T_decimal128:
-		scale := typ.Scale
-		value := vector.GetFixedAtWithTypeCheck[types.Decimal128](vec, row).Format(scale)
-		buf = append(buf, '\'')
-		buf = append(buf, value...)
-		buf = append(buf, '\'')
+		buf = appendDecimalPK(buf, vector.GetFixedAtWithTypeCheck[types.Decimal128](vec, row).Format(typ.Scale), typ)
+	case types.T_decimal256:
+		buf = appendDecimalPK(buf, vector.GetFixedAtWithTypeCheck[types.Decimal256](vec, row).Format(typ.Scale), typ)
 	case types.T_uuid:
 		value := vector.GetFixedAtWithTypeCheck[types.Uuid](vec, row).String()
 		buf = append(buf, '\'')
@@ -337,6 +396,18 @@ func AppendVectorSQLLiteral(ctx context.Context, vec *vector.Vector, row int, bu
 	return buf, nil
 }
 
+// Keep IN comparisons in the decimal domain: comparing a quoted string with
+// a DECIMAL column can coerce both to DOUBLE and collapse adjacent keys.
+func appendDecimalPK(buf []byte, value string, typ *types.Type) []byte {
+	buf = append(buf, "cast('"...)
+	buf = append(buf, value...)
+	buf = append(buf, "' as decimal("...)
+	buf = strconv.AppendInt(buf, int64(typ.Width), 10)
+	buf = append(buf, ',')
+	buf = strconv.AppendInt(buf, int64(typ.Scale), 10)
+	return append(buf, ')', ')')
+}
+
 // AppendHex appends hex-encoded binary literal to buf.
 func AppendHex(dst []byte, src []byte) []byte {
 	dst = append(dst, "x'"...)
@@ -355,13 +426,14 @@ func AppendUint64(buf []byte, value uint64) []byte {
 	return strconv.AppendUint(buf, value, 10)
 }
 
-// AppendFloat64 appends a float64 value, handling infinities.
+// AppendFloat64 emits a round-trippable SQL constant of the key's own type.
+// Bare fixed-point literals go through MO's decimal parser, which can round
+// a tiny key to zero or reject a large one before it is compared.
 func AppendFloat64(buf []byte, value float64, bitSize int) []byte {
-	if !math.IsInf(value, 0) {
-		return strconv.AppendFloat(buf, value, 'f', -1, bitSize)
+	buf = append(buf, "cast('"...)
+	buf = strconv.AppendFloat(buf, value, 'g', -1, bitSize)
+	if bitSize == 32 {
+		return append(buf, "' as float)"...)
 	}
-	if math.IsInf(value, 1) {
-		return append(buf, "+Infinity"...)
-	}
-	return append(buf, "-Infinity"...)
+	return append(buf, "' as double)"...)
 }

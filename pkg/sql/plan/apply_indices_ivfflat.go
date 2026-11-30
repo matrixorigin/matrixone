@@ -1303,14 +1303,15 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	}
 
 	rangeFilters := scanNode.FilterList
-	if vecCtx.hasMembership {
-		// 距离提取会原地压缩切片；隔离底层数组，避免普通谓词覆盖仍需执行的距离谓词。
+	// Extraction compacts its input in place. Preserve the original predicates
+	// when they can be needed to build the exact domain before ranking.
+	keepRangePredicate := vecCtx.hasMembership || ivfCtx.pushdownEnabled ||
+		(vecCtx.rankOption != nil && vecCtx.rankOption.Mode == "include")
+	if keepRangePredicate {
 		rangeFilters = append([]*plan.Expr(nil), rangeFilters...)
 	}
 	newFilterList, distRange := builder.getDistRangeFromFilters(rangeFilters, ivfCtx.partPos, ivfCtx.origFuncName, ivfCtx.vecLitArg)
-	// 4.2 的 ivf_search 不消费 IndexReaderParam.DistRange；资格域必须
-	// 保留原谓词，不能只留下尚无执行语义的计划注解。
-	if vecCtx.hasMembership && distRange != nil {
+	if keepRangePredicate && distRange != nil {
 		newFilterList = scanNode.FilterList
 	}
 	includeColumns, err := getVectorIndexIncludedColumns(multiTableIndex)
@@ -1568,18 +1569,12 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		}
 
 		if builder.canApplyRegularIndex(secondScanNode) {
-			// Remove filters that reference the vector column (e.g. "embedding IS NOT NULL").
-			// The copied second scan only needs to produce PKs for the inner BloomFilter join;
-			// the original outer scan still keeps the full filter list as the safety net.
-			partPos := ivfCtx.partPos
-			var cleanedFilters []*plan.Expr
-			for _, expr := range secondScanNode.FilterList {
-				if !vecCtx.hasMembership && refsColumn(expr, newTag, partPos) {
-					continue
-				}
-				cleanedFilters = append(cleanedFilters, expr)
+			// Only a synchronous index candidate already implies v IS NOT NULL.
+			// Other vector predicates must constrain the PK domain before Top-K.
+			if !vecCtx.hasMembership && !asyncIndex {
+				secondScanNode.FilterList, _ = removeIvfCandidateImpliedNotNullFilter(
+					secondScanNode.FilterList, newTag, ivfCtx.partPos)
 			}
-			secondScanNode.FilterList = cleanedFilters
 
 			// Build a minimal colRefCnt for the copied scan so index-only planning is still
 			// possible after removing vector-column-only filters.
@@ -1667,7 +1662,9 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 			// Don't set Limit/Offset on JOIN - they should be applied after SORT
 		}, ctx)
 
-		// Construct BloomFilter type runtime filter for inner join + table function
+		// The filtered PKs are the PRE search domain, even for a plain scalar
+		// predicate. A missing or approximate domain lets nonmembers displace
+		// candidates before LIMIT; the joins above cannot recover those rows.
 		rfTag := builder.genNewMsgTag()
 
 		// build side: primary key from secondScanNode (consistent with BloomFilter build column)
@@ -1682,7 +1679,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		}
 		buildSpec := MakeRuntimeFilter(rfTag, false, 0, buildExpr, false)
 		buildSpec.UseMembershipFilter = true
-		buildSpec.MustApply = vecCtx.hasMembership
+		buildSpec.MustApply = true
 		innerJoinNode := builder.qry.Nodes[innerJoinNodeID]
 		innerJoinNode.RuntimeFilterBuildList = []*plan.RuntimeFilterSpec{buildSpec}
 
@@ -1698,7 +1695,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		}
 		probeSpec := MakeRuntimeFilter(rfTag, false, 0, probeExpr, false)
 		probeSpec.UseMembershipFilter = true
-		probeSpec.MustApply = vecCtx.hasMembership
+		probeSpec.MustApply = true
 		tableFuncNode.RuntimeFilterProbeList = []*plan.RuntimeFilterSpec{probeSpec}
 		// Runtime-filter messages only travel within one CN message board. Keep
 		// this outer join tree on the current CN; the background entries query can
@@ -2105,29 +2102,4 @@ func extractColRefs(expr *plan.Expr, tag int32, colRefCnt map[[2]int32]int) {
 			extractColRefs(sub, tag, colRefCnt)
 		}
 	}
-}
-
-func refsColumn(expr *plan.Expr, tag int32, colPos int32) bool {
-	if expr == nil {
-		return false
-	}
-	switch impl := expr.Expr.(type) {
-	case *plan.Expr_Col:
-		return impl.Col.RelPos == tag && impl.Col.ColPos == colPos
-	case *plan.Expr_F:
-		for _, arg := range impl.F.Args {
-			if refsColumn(arg, tag, colPos) {
-				return true
-			}
-		}
-	case *plan.Expr_Sub:
-		return false
-	case *plan.Expr_List:
-		for _, sub := range impl.List.List {
-			if refsColumn(sub, tag, colPos) {
-				return true
-			}
-		}
-	}
-	return false
 }

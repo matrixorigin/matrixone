@@ -1,0 +1,54 @@
+-- One list, no distance ties: the generator fixes the exact order independently of IVF.
+drop database if exists ivf_pre_keys;
+create database ivf_pre_keys;
+use ivf_pre_keys;
+set @old_zone = @@session.time_zone;
+set @old_pre = @@session.enable_vector_prefilter_by_default;
+set @old_probe = @@session.probe_limit;
+set time_zone = '+00:00';
+set enable_vector_prefilter_by_default = 1;
+set probe_limit = 1;
+create table tskeys(id timestamp(6) primary key, seq int, v vecf32(2));
+insert into tskeys
+select timestampadd(microsecond, result, cast('2024-02-01 00:00:00' as datetime(6))),
+result, cast(concat('[',result,',0]') as vecf32(2)) from generate_series(1,200) g;
+create index vt using ivfflat on tskeys(v) lists=1 op_type 'vector_l2_ops';
+create table dkeys(id decimal(28,6) primary key, seq int, v vecf32(2));
+insert into dkeys select cast('123456789012345678.123456' as decimal(28,6)) + seq, seq, v from tskeys;
+create index vd using ivfflat on dkeys(v) lists=1 op_type 'vector_l2_ops';
+create table bigkeys(id decimal(65,0) primary key, seq int, v vecf32(2));
+insert into bigkeys select cast(concat('123456789012345678901234567890123456789012345678901234567890',lpad(seq,4,'0')) as decimal(65,0)), seq, v from tskeys;
+create index vb using ivfflat on bigkeys(v) lists=1 op_type 'vector_l2_ops';
+create table yearkeys(id year primary key, seq int, v vecf32(2));
+insert into yearkeys select 1900+seq, seq, v from tskeys;
+create index vy using ivfflat on yearkeys(v) lists=1 op_type 'vector_l2_ops';
+create table sink(seq int);
+set time_zone = '+08:00';
+start transaction;
+insert into sink select seq from tskeys where seq>40 order by l2_distance(v,'[0,0]') limit 10;
+select seq from sink order by seq;
+select seq from dkeys where seq>100 order by l2_distance(v,'[0,0]') limit 3;
+select seq from dkeys where seq>99 order by l2_distance(v,'[0,0]') limit 3;
+select seq from bigkeys where seq>40 order by l2_distance(v,'[0,0]') limit 3;
+select seq from yearkeys where seq>40 order by l2_distance(v,'[0,0]') limit 3;
+select seq from tskeys where seq>40 and abs(l2_distance(v,'[0,0]')-180)<3
+order by l2_distance(v,'[0,0]') limit 3 by rank with option 'mode=pre';
+select seq from tskeys where l2_distance(v,'[0,0]')>150 and seq>40
+order by l2_distance(v,'[0,0]') limit 3 by rank with option 'mode=pre';
+rollback;
+-- Both extremes must survive the internal PK predicate. Check committed rows from a new session.
+create table fpkeys(id double primary key, seq int, v vecf32(2));
+insert into fpkeys select cast(concat(seq,'e-80') as double), seq, v from tskeys;
+insert into fpkeys select cast(concat('-',seq,'e90') as double), -seq, v from tskeys;
+create index vf using ivfflat on fpkeys(v) lists=1 op_type 'vector_l2_ops';
+select seq from fpkeys where seq between -171 and -1 order by l2_distance(v,'[0,0]') limit 3;
+start transaction;
+insert into sink select seq from fpkeys where seq between 1 and 171 order by l2_distance(v,'[0,0]') limit 10;
+commit;
+-- @session:id=1{
+select seq from ivf_pre_keys.sink order by seq;
+-- @session}
+set time_zone = @old_zone;
+set enable_vector_prefilter_by_default = @old_pre;
+set probe_limit = @old_probe;
+drop database ivf_pre_keys;
