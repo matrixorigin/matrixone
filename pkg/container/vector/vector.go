@@ -2279,8 +2279,13 @@ func copyBitmapWithinLength(dst, src *nulls.Nulls, length int) {
 	})
 }
 
-// Shrink compacts a vector. For nonconstant vectors, sels must be ordered.
-func (v *Vector) Shrink(sels []int64, negate bool, mp *mpool.MPool) error {
+// ShrinkByRows keeps rows sels, in place. sels must be strictly increasing.
+//
+// It is only for rows that already arrive as a list: storage search results
+// and TopN positions (see docs/design/20261124-row-selection-bitmap-remaplist.md,
+// "Storage search results stay lists"). A selection built row by row, or a
+// delete list, is a bitmap and goes through ShrinkByMask.
+func (v *Vector) ShrinkByRows(sels []int64, mp *mpool.MPool) error {
 	assertAscendingSels(sels)
 
 	if v.IsConst() {
@@ -2289,26 +2294,16 @@ func (v *Vector) Shrink(sels []int64, negate bool, mp *mpool.MPool) error {
 				return err
 			}
 		}
-		if negate {
-			v.length -= len(sels)
-		} else {
-			v.length = len(sels)
-		}
+		v.length = len(sels)
 		return nil
 	}
 	if err := v.checkMP(mp); err != nil {
 		return err
 	}
 	if v.typ.Oid == types.T_any && (v.length == 0 || v.AllNull()) {
-		newLength := len(sels)
-		if negate {
-			newLength = v.length - len(sels)
-		}
-		if !negate || len(sels) > 0 {
-			nulls.FilterInPlaceOrdered(&v.nsp, sels, negate)
-		}
-		v.length = newLength
-		trimVectorBitmap(&v.nsp, newLength)
+		nulls.FilterInPlaceOrdered(&v.nsp, sels)
+		v.length = len(sels)
+		trimVectorBitmap(&v.nsp, v.length)
 		return nil
 	}
 	if v.typ.Oid == types.T_any {
@@ -2316,12 +2311,12 @@ func (v *Vector) Shrink(sels []int64, negate bool, mp *mpool.MPool) error {
 	}
 	ops, ok := opsOf(v)
 	if !ok {
-		panic(fmt.Sprintf("unexpect type %s for function vector.Shrink", v.typ))
+		panic(fmt.Sprintf("unexpect type %s for function vector.ShrinkByRows", v.typ))
 	}
 	// A varlena vector shrinks its descriptors, not its area. For our
 	// vector, this may well be the right thing. To shrink the area as well,
 	// each varlena value would have to be copied and its pointer swizzled.
-	ops.shrink(v, sels, negate)
+	ops.shrink(v, sels)
 
 	return nil
 }
@@ -3304,200 +3299,16 @@ func (v *Vector) unionMultiFlat(w *Vector, sel int64, cnt int, mp *mpool.MPool) 
 	return nil
 }
 
+// Union appends rows of w to v: output row v.Length()+i is w row sels[i].
+// Rows may be in any order and may repeat; this is how a remaplist.List is
+// applied. NULLs move with their rows.
 func (v *Vector) Union(w *Vector, sels []int64, mp *mpool.MPool) error {
-	return unionT[int64](v, w, sels, mp)
+	return gatherRows[int64](v, w, sels, mp)
 }
+
+// UnionInt32 is Union for the callers whose row lists are still []int32.
 func (v *Vector) UnionInt32(w *Vector, sels []int32, mp *mpool.MPool) error {
-	return unionT[int32](v, w, sels, mp)
-}
-
-func unionT[T int32 | int64](v, w *Vector, sels []T, mp *mpool.MPool) error {
-
-	if len(sels) == 0 {
-		return nil
-	}
-	if v.dataAliases(w) {
-		// Keep source row indices unchanged, including reordered selections.
-		return v.withClonedSource(w, 0, w.length, mp, func(source *Vector) error {
-			return unionT(v, source, sels, mp)
-		})
-	}
-	// Classify the source cheaply before considering a reused destination.
-	// Metadata-bearing, nullable and constant sources keep the ordinary path.
-	if cap(v.data) > 0 && w.class == FLAT && w.nsp.IsEmpty() {
-		width := v.typ.TypeSize()
-		if (width == 4 || width == 8) && v.class == FLAT && v.typ == w.typ &&
-			len(sels) <= cap(v.data)/width-v.length && v.nsp.IsEmpty() {
-			oldLen := v.length
-			v.data = v.data[:cap(v.data)]
-			if width == 8 {
-				unionFixedSelected[uint64](v.data[oldLen*8:(oldLen+len(sels))*8], w.data, sels)
-			} else {
-				unionFixedSelected[uint32](v.data[oldLen*4:(oldLen+len(sels))*4], w.data, sels)
-			}
-			v.length = oldLen + len(sels)
-			return nil
-		}
-	}
-	if err := v.checkMP(mp); err != nil {
-		return err
-	}
-
-	if err := extendWithBitmaps(
-		v,
-		len(sels),
-		mp,
-		w.IsConstNull() || !w.nsp.IsEmpty(),
-	); err != nil {
-		return err
-	}
-
-	oldLen := v.length
-	v.setLengthAfterExtend(v.length + len(sels))
-	if w.IsConst() {
-		if w.IsConstNull() {
-			v.nsp.AddRange(uint64(oldLen), uint64(oldLen+len(sels)))
-		} else if v.GetType().IsVarlen() {
-			var err error
-			var va types.Varlena
-			var ws []types.Varlena
-			ToSliceNoTypeCheck(w, &ws)
-			err = BuildVarlenaFromVarlena(v, &va, &ws[0], &w.area, mp)
-			if err != nil {
-				return err
-			}
-			var col []types.Varlena
-			ToSliceNoTypeCheck(v, &col)
-			fillSlice(col, oldLen, v.length, va)
-		} else {
-			tlen := v.GetType().TypeSize()
-			dst := v.data[oldLen*tlen : v.length*tlen]
-			copy(dst[:tlen], w.data[:tlen])
-			broadcastFixed(dst, tlen)
-		}
-
-		return nil
-	}
-
-	if v.GetType().IsVarlen() {
-		var err error
-		var vCol, wCol []types.Varlena
-		ToSliceNoTypeCheck(v, &vCol)
-		ToSliceNoTypeCheck(w, &wCol)
-		// pre-grow the area once for the selected non-inline, non-null rows so the
-		// per-row BuildVarlenaNoInline appends below never realloc. Null rows are NOT
-		// copied (the loop below skips them via w.nsp), and a reused vector can retain
-		// a stale non-inline header in a null slot — counting those would reserve area
-		// for dead payload (large needless mp.Grow / alloc failure), so exclude them.
-		total := 0
-		hasNull := !w.GetNulls().IsEmpty()
-		// With both areas empty, valid non-NULL descriptors are either inline
-		// or empty non-inline values at offset zero. Neither needs area growth
-		// or rebasing, so copy them directly without a separate sizing pass.
-		emptyAreas := !hasNull && len(w.area) == 0 && len(v.area) == 0
-		if !emptyAreas {
-			for _, sel := range sels {
-				if hasNull && w.nsp.Contains(uint64(sel)) {
-					continue
-				}
-				if !wCol[sel].IsSmall() {
-					_, l := wCol[sel].OffsetLen()
-					total += int(l)
-				}
-			}
-			if err = pregrowVarlenaArea(v, total, mp); err != nil {
-				return err
-			}
-		}
-		// Reuse the area sizing pass to select an inline-copy batch. The small
-		// check still handles non-inline zero-length descriptors correctly.
-		// Mixed/area payloads keep the original loops.
-		if emptyAreas {
-			target := vCol[oldLen : oldLen+len(sels)]
-			for i, sel := range sels {
-				target[i] = wCol[sel]
-			}
-		} else if total == 0 {
-			if hasNull {
-				for i, sel := range sels {
-					if w.nsp.Contains(uint64(sel)) {
-						v.nsp.Add(uint64(oldLen + i))
-						continue
-					}
-					if wCol[sel].IsSmall() {
-						vCol[oldLen+i] = wCol[sel]
-					} else if err = BuildVarlenaFromVarlena(v, &vCol[oldLen+i], &wCol[sel], &w.area, mp); err != nil {
-						return err
-					}
-				}
-			} else {
-				for i, sel := range sels {
-					if wCol[sel].IsSmall() {
-						vCol[oldLen+i] = wCol[sel]
-					} else if err = BuildVarlenaFromVarlena(v, &vCol[oldLen+i], &wCol[sel], &w.area, mp); err != nil {
-						return err
-					}
-				}
-			}
-		} else if hasNull {
-			for i, sel := range sels {
-				if w.nsp.Contains(uint64(sel)) {
-					v.nsp.Add(uint64(oldLen + i))
-					continue
-				}
-				err = BuildVarlenaFromVarlena(v, &vCol[oldLen+i], &wCol[sel], &w.area, mp)
-				if err != nil {
-					return err
-				}
-			}
-		} else {
-			for i, sel := range sels {
-				err = BuildVarlenaFromVarlena(v, &vCol[oldLen+i], &wCol[sel], &w.area, mp)
-				if err != nil {
-					return err
-				}
-			}
-		}
-		// Selection materialization copies every non-inline value into a fresh
-		// destination range. It cannot introduce aliases for a non-const source,
-		// even when source rows repeat or arrive out of order.
-	} else {
-		tlen := v.GetType().TypeSize()
-		if !w.nsp.IsEmpty() {
-			for i, sel := range sels {
-				if w.nsp.Contains(uint64(sel)) {
-					v.nsp.Add(uint64(oldLen + i))
-					continue
-				}
-				dstOffset, srcOffset := (oldLen+i)*tlen, int(sel)*tlen
-				copy(v.data[dstOffset:dstOffset+tlen], w.data[srcOffset:srcOffset+tlen])
-			}
-		} else {
-			// Cases are payload widths in bytes; len(sels) is the output row count.
-			// Typed carriers copy physical bits without per-row byte offsets.
-			// Logical type and metadata remain owned by this append path.
-			switch tlen {
-			case 8:
-				unionFixedSelected[uint64](v.data[oldLen*8:(oldLen+len(sels))*8], w.data, sels)
-			case 4:
-				unionFixedSelected[uint32](v.data[oldLen*4:(oldLen+len(sels))*4], w.data, sels)
-			case 2:
-				for i, sel := range sels {
-					p1 := unsafe.Pointer(&v.data[(oldLen+i)*2])
-					p2 := unsafe.Pointer(&w.data[int(sel)*2])
-					*(*int16)(p1) = *(*int16)(p2)
-				}
-			case 1:
-				for i, sel := range sels {
-					v.data[(oldLen + i)] = w.data[int(sel)]
-				}
-			default:
-				unionWideFixedSelected(v, w, oldLen, sels, tlen)
-			}
-		}
-	}
-
-	return nil
+	return gatherRows[int32](v, w, sels, mp)
 }
 
 // unionWideFixedSelected handles widths that otherwise require a dynamic copy
@@ -3525,7 +3336,7 @@ func unionWideFixedSelected[S int32 | int64](v, w *Vector, oldLen int, sels []S,
 	}
 }
 
-// unionFixedSelected copies physical values only. unionT owns capacity,
+// unionFixedSelected copies physical values only. gatherRows owns capacity,
 // logical length and metadata; the representative type has the selected width,
 // but need not be the vector's logical SQL type (e.g. UUID and Decimal128).
 func unionFixedSelected[T types.FixedSizeT, S int32 | int64](target, source []byte, sels []S) {
@@ -5114,34 +4925,13 @@ func appendArrayList[T types.ArrayElement](vec *Vector, vals [][]T, isNulls []bo
 	return nil
 }
 
-func shrinkFixed[T types.FixedSizeT](v *Vector, sels []int64, negate bool) {
+func shrinkFixed[T types.FixedSizeT](v *Vector, sels []int64) {
 	vs := MustFixedColNoTypeCheck[T](v)
-	if !negate {
-		for i, sel := range sels {
-			vs[i] = vs[sel]
-		}
-		nulls.FilterInPlaceOrdered(&v.nsp, sels, false)
-		v.length = len(sels)
-	} else if len(sels) > 0 {
-		for oldIdx, newIdx, selIdx, sel, length := 0, 0, 0, sels[0], v.length; oldIdx < length; oldIdx++ {
-			if oldIdx != int(sel) {
-				vs[newIdx] = vs[oldIdx]
-				newIdx++
-			} else {
-				selIdx++
-				if selIdx >= len(sels) {
-					for idx := oldIdx + 1; idx < v.length; idx++ {
-						vs[newIdx] = vs[idx]
-						newIdx++
-					}
-					break
-				}
-				sel = sels[selIdx]
-			}
-		}
-		nulls.FilterInPlaceOrdered(&v.nsp, sels, true)
-		v.length -= len(sels)
+	for i, sel := range sels {
+		vs[i] = vs[sel]
 	}
+	nulls.FilterInPlaceOrdered(&v.nsp, sels)
+	v.length = len(sels)
 }
 
 func shrinkFixedByMask[T types.FixedSizeT](v *Vector, sels *bitmap.Bitmap, negate bool, offset uint64) {

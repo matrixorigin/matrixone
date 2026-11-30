@@ -174,8 +174,8 @@ func TestTypeOpsMatchLegacy(t *testing.T) {
 				name        string
 				legacy, new func(v *Vector) error
 			}{
-				{"Shrink", func(v *Vector) error { return legacyShrink(v, []int64{0}, false, mp) },
-					func(v *Vector) error { return v.Shrink([]int64{0}, false, mp) }},
+				{"ShrinkByRows", func(v *Vector) error { return legacyShrink(v, []int64{0}, mp) },
+					func(v *Vector) error { return v.ShrinkByRows([]int64{0}, mp) }},
 				{"ShrinkByMask", func(v *Vector) error { return legacyShrinkByMask(v, oneRow, false, 0, mp) },
 					func(v *Vector) error { return v.ShrinkByMask(oneRow, false, 0, mp) }},
 				{"Shuffle", func(v *Vector) error { return legacyShuffle(v, []int64{0}, mp) },
@@ -236,10 +236,10 @@ func TestTypeOpsMatchLegacy(t *testing.T) {
 			func(v *Vector) error { return AppendAny(v, struct{}{}, false, mp) })
 
 		sels := randomSels(rng, n)
+		check("ShrinkByRows",
+			func(v *Vector) error { return legacyShrink(v, sels, mp) },
+			func(v *Vector) error { return v.ShrinkByRows(sels, mp) })
 		for _, negate := range []bool{false, true} {
-			check(fmt.Sprintf("Shrink negate=%v", negate),
-				func(v *Vector) error { return legacyShrink(v, sels, negate, mp) },
-				func(v *Vector) error { return v.Shrink(sels, negate, mp) })
 			mask := bitmapOf(t, mp, n, sels...)
 			check(fmt.Sprintf("ShrinkByMask negate=%v", negate),
 				func(v *Vector) error { return legacyShrinkByMask(v, mask, negate, 0, mp) },
@@ -498,17 +498,17 @@ func BenchmarkTypeOpsDispatch(b *testing.B) {
 			}
 		})
 		sels := []int64{1, 5, 9}
-		b.Run(oid.OidString()+"/Shrink/table", func(b *testing.B) {
+		b.Run(oid.OidString()+"/ShrinkByRows/table", func(b *testing.B) {
 			for i := 0; i < b.N; i++ {
 				w, _ := v.Dup(mp)
-				_ = w.Shrink(sels, false, mp)
+				_ = w.ShrinkByRows(sels, mp)
 				w.Free(mp)
 			}
 		})
 		b.Run(oid.OidString()+"/Shrink/switch", func(b *testing.B) {
 			for i := 0; i < b.N; i++ {
 				w, _ := v.Dup(mp)
-				_ = legacyShrink(w, sels, false, mp)
+				_ = legacyShrink(w, sels, mp)
 				w.Free(mp)
 			}
 		})

@@ -121,7 +121,7 @@ func TestMutatingReadOnlyPanics(t *testing.T) {
 	require.NoError(t, err)
 	require.Panics(t, func() { view.MustAppendValue(int32(2), false) })
 	require.Panics(t, func() { UpdateValue(view, uint32(0), int32(2), false, view.MPool()) })
-	require.Error(t, view.Shrink([]int64{0}, true, view.MPool()))
+	require.Error(t, view.ShrinkByRows([]int64{0}, view.MPool()))
 	require.Equal(t, int32(1), owner.GetValue(0), "the owner is untouched")
 }
 

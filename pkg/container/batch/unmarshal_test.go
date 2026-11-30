@@ -45,7 +45,7 @@ func TestUnmarshalFromReaderAcceptsBitmapCapacityBeyondLogicalRows(t *testing.T)
 	mp := mpool.MustNewZero()
 	source := newTwoColumnTestBatch(t, mp)
 	source.Vecs[0].GetNulls().Add(31)
-	require.NoError(t, source.Shrink([]int64{0, 1, 2, 3, 4}, false, mp))
+	require.NoError(t, shrinkRows(t, source, []int64{0, 1, 2, 3, 4}, false, mp))
 
 	var encoded bytes.Buffer
 	require.NoError(t, source.MarshalBinaryTo(&encoded))

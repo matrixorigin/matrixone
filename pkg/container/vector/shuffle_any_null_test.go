@@ -223,6 +223,9 @@ func TestShrinkAllNullAny(t *testing.T) {
 			name := tc.name
 			if byMask {
 				name += "/by_mask"
+			} else if tc.negate {
+				// ShrinkByRows only keeps rows; removal goes through a mask.
+				continue
 			}
 			t.Run(name, func(t *testing.T) {
 				mp := mpool.MustNewZero()
@@ -247,7 +250,7 @@ func TestShrinkAllNullAny(t *testing.T) {
 							mask.AddMany(positions)
 							err = v.ShrinkByMask(&mask, tc.negate, 0, mp)
 						} else {
-							err = v.Shrink(tc.sels, tc.negate, mp)
+							err = v.ShrinkByRows(tc.sels, mp)
 						}
 					})
 					require.NoError(t, err)
@@ -287,7 +290,7 @@ func TestShrinkRejectsNonNullAny(t *testing.T) {
 					mask.AddMany([]uint64{0})
 					require.Error(t, v.ShrinkByMask(&mask, false, 0, mp))
 				} else {
-					require.Error(t, v.Shrink([]int64{0}, false, mp))
+					require.Error(t, v.ShrinkByRows([]int64{0}, mp))
 				}
 			}()
 			require.Equal(t, int64(0), mp.CurrNB())
@@ -370,7 +373,7 @@ func TestNullAnySelectionsPreserveRowMetadata(t *testing.T) {
 					require.NoError(t, AppendNull(v, mp))
 				}
 			}
-			require.NoError(t, v.Shrink([]int64{1, 2, 3}, false, mp))
+			require.NoError(t, v.ShrinkByRows([]int64{1, 2, 3}, mp))
 			var mask bitmap.Bitmap
 			require.NoError(t, mask.InitWithSize(1, mp))
 			defer mask.Reset()
@@ -473,7 +476,7 @@ func TestDomainlessAnyRejectsReadOnlyOrForeignPool(t *testing.T) {
 	t.Cleanup(func() { ro.Free(nil) })
 	require.True(t, ro.IsReadOnly())
 	require.Error(t, ro.Shuffle([]int64{2, 0}, mp))
-	require.Error(t, ro.Shrink([]int64{0}, false, mp))
+	require.Error(t, ro.ShrinkByRows([]int64{0}, mp))
 	require.Equal(t, 3, ro.Length())
 	require.True(t, ro.AllNull())
 	require.Error(t, src.Shuffle([]int64{2, 0}, other))
