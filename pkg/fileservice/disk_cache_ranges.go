@@ -28,6 +28,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"go.uber.org/zap"
 )
@@ -279,7 +280,7 @@ func (d *DiskCache) beginRangeDelete(ctx context.Context, paths []string) (*rang
 				d.rangeStripes[rollback].state.Store(oldStates[rollback])
 			}
 			d.rangeStateMu.Unlock()
-			return nil, errors.New("disk-cache range generation exhausted")
+			return nil, moerr.NewInternalError(ctx, "disk-cache range generation exhausted")
 		}
 		oldStates[index] = state
 		d.rangeStripes[index].state.Store(((epoch + 1) << 1) | 1)
