@@ -25,7 +25,6 @@ import (
 	"math"
 	"os"
 	pathpkg "path"
-	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -679,6 +678,8 @@ func (s *S3FS) Write(ctx context.Context, vector IOVector) (err error) {
 	if err != nil {
 		return err
 	}
+	// The write keys its object as its object storage key spells it.
+	vector.FilePath, path.File = canonicalFilePath(vector.FilePath, path.File)
 	key := s.pathToKey(path.File)
 	existsStart := time.Now()
 	exists := false
@@ -711,10 +712,12 @@ func (s *S3FS) Write(ctx context.Context, vector IOVector) (err error) {
 
 // cacheChangeStart begins a change of the object at file in the disk and index-file
 // caches, and returns its end, which runs once and returns the disk cache's delete count
-// after it.
+// after it, or, when another change of the object was counted during it, a count the
+// object was deleted since.
 func (s *S3FS) cacheChangeStart(file string) func() uint64 {
+	var start uint64
 	if s.diskCache != nil {
-		s.diskCache.changeStart(file)
+		start = s.diskCache.changeStart(file)
 	}
 	indexed := s.cachesIndexObjects()
 	if indexed {
@@ -728,7 +731,7 @@ func (s *S3FS) cacheChangeStart(file string) func() uint64 {
 				s.indexFileCache.changeEnd(IndexObjectEntry(file))
 			}
 			if s.diskCache != nil {
-				after = s.diskCache.changeEnd(file)
+				after = s.diskCache.changeEnd(file, start)
 			}
 		})
 		return after
@@ -783,14 +786,19 @@ func (s *S3FS) write(ctx context.Context, vector IOVector, uploaded func() uint6
 		reader = &countingReader{R: reader, C: &n}
 		if writeDiskCache && !replayDiskCache {
 			// The bytes read for the upload are copied into a temporary file of the disk
-			// cache, removed when the write returns.
+			// cache, removed when the write returns. A file the cache cannot create is a
+			// disk-cache error: the write uploads without filling the cache.
 			f, err := s.diskCache.createCacheTempFile(s.diskCache.path)
 			if err != nil {
-				return 0, err
+				if err := s.diskCache.observeWriteResult(s.diskCache.path, err); err != nil {
+					return 0, err
+				}
+				writeDiskCache = false
+			} else {
+				diskCacheCopy = &cacheCopy{f: f}
+				defer diskCacheCopy.remove()
+				reader = io.TeeReader(reader, diskCacheCopy)
 			}
-			diskCacheCopy = &cacheCopy{f: f}
-			defer diskCacheCopy.remove()
-			reader = io.TeeReader(reader, diskCacheCopy)
 		}
 		// some SDKs can't handle unknown reader type
 		if size != nil {
@@ -843,7 +851,9 @@ func (s *S3FS) write(ctx context.Context, vector IOVector, uploaded func() uint6
 			cacheErr = s.diskCache.fillFile(ctx, vector.FilePath, func(context.Context) (io.ReadCloser, error) {
 				return io.NopCloser(&replayDataReader{ctx: context.Background(), entries: vector.Entries, remaining: consumed}), nil
 			}, true, contentFill, nil)
-		} else if cacheErr = diskCacheCopy.err; cacheErr == nil {
+		} else if diskCacheCopy.err != nil {
+			cacheErr = s.diskCache.observeWriteResult(diskCacheCopy.f.Name(), diskCacheCopy.err)
+		} else {
 			cacheErr = s.diskCache.fillFile(ctx, vector.FilePath, func(context.Context) (io.ReadCloser, error) {
 				return io.NopCloser(io.NewSectionReader(diskCacheCopy.f, 0, diskCacheCopy.n)), nil
 			}, true, contentFill, nil)
@@ -951,26 +961,36 @@ func (s *S3FS) writeObject(ctx context.Context, key string, r io.Reader, body io
 // Read reads the entries of vector. A read during which a write or delete of its object
 // was counted, or that ended while one was under way, returns ErrObjectChanged, whether
 // it read its entries or failed, unless it found no object: it withholds what it read,
-// and the caches it filled are only those the object did not change for.
+// and the caches it filled are only those the object did not change for. The read keys
+// its object as its object storage key spells it, and gives the caller's spelling back
+// when it returns.
 func (s *S3FS) Read(ctx context.Context, vector *IOVector) error {
 	path, err := parseFilePathAtService(vector.FilePath, s.name)
 	if err != nil {
 		return s.readOnce(ctx, vector, nil)
 	}
+	if filePath, file := canonicalFilePath(vector.FilePath, path.File); file != path.File {
+		original := vector.FilePath
+		vector.FilePath, path.File = filePath, file
+		defer func() { vector.FilePath = original }()
+	}
 	version := s.versions.begin(path.File)
 	defer s.versions.end(path.File, version)
-	prior := streamsOf(vector)
+	prior := takeStreams(vector)
+	toEnd := readsToEnd(vector)
 	err = s.readOnce(ctx, vector, &version)
 	if !version.changed() || moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
+		restoreStreams(vector, prior)
 		return err
 	}
-	rejectRead(vector, prior)
+	rejectRead(vector, prior, toEnd)
 	return errors.Join(ErrObjectChanged, moerr.NewInternalErrorNoCtxf("object %s changed during the read", vector.FilePath))
 }
 
-// rejectRead closes the streams a read gave its entries, other than prior, releases what
-// it read and clears the bytes of every entry, so the caller holds none of them.
-func rejectRead(vector *IOVector, prior []io.ReadCloser) {
+// rejectRead closes the streams a read gave its entries and gives them back prior,
+// releases what it read, clears the bytes of every entry, so the caller holds none of
+// them, and gives the entries at toEnd back their size of -1.
+func rejectRead(vector *IOVector, prior []io.ReadCloser, toEnd []int) {
 	closeStreams(vector, prior)
 	vector.ReleaseReadResultOnError()
 	for i := range vector.Entries {
@@ -981,11 +1001,27 @@ func rejectRead(vector *IOVector, prior []io.ReadCloser) {
 		}
 		e.Data = nil
 	}
+	for _, i := range toEnd {
+		vector.Entries[i].Size = -1
+	}
 }
 
-// streamsOf returns the streams the entries of vector hold, or nil when none reads into a
+// readsToEnd returns the indexes of the entries of vector that read to the end of the
+// object, or nil when none does.
+func readsToEnd(vector *IOVector) []int {
+	var toEnd []int
+	for i := range vector.Entries {
+		if vector.Entries[i].Size < 0 {
+			toEnd = append(toEnd, i)
+		}
+	}
+	return toEnd
+}
+
+// takeStreams returns the streams the entries of vector hold and clears them, so a stream
+// an entry holds afterwards is one the read gave it; nil when no entry reads into a
 // stream.
-func streamsOf(vector *IOVector) []io.ReadCloser {
+func takeStreams(vector *IOVector) []io.ReadCloser {
 	if !slices.ContainsFunc(vector.Entries, func(e IOEntry) bool { return e.ReadCloserForRead != nil }) {
 		return nil
 	}
@@ -993,41 +1029,47 @@ func streamsOf(vector *IOVector) []io.ReadCloser {
 	for i := range vector.Entries {
 		if r := vector.Entries[i].ReadCloserForRead; r != nil {
 			streams[i] = *r
+			*r = nil
 		}
 	}
 	return streams
 }
 
-// closeStreams closes the streams the entries of vector hold that are not the ones prior
-// says they held before the read.
+// restoreStreams gives the entries of vector the read gave no stream their streams of
+// prior.
+func restoreStreams(vector *IOVector, prior []io.ReadCloser) {
+	for i := range prior {
+		if r := vector.Entries[i].ReadCloserForRead; r != nil && *r == nil {
+			*r = prior[i]
+		}
+	}
+}
+
+// closeStreams closes the streams the read gave the entries of vector, then gives them
+// their streams of prior.
 func closeStreams(vector *IOVector, prior []io.ReadCloser) {
 	for i := range vector.Entries {
 		r := vector.Entries[i].ReadCloserForRead
-		if r == nil || *r == nil || i < len(prior) && sameStream(prior[i], *r) {
+		if r == nil || *r == nil {
 			continue
 		}
 		_ = (*r).Close()
 		*r = nil
 	}
-}
-
-// sameStream reports whether a and b are the same stream.
-func sameStream(a, b io.ReadCloser) bool {
-	if a == nil || reflect.TypeOf(a) != reflect.TypeOf(b) || !reflect.TypeOf(a).Comparable() {
-		return false
-	}
-	return a == b
+	restoreStreams(vector, prior)
 }
 
 func (s *S3FS) readOnce(ctx context.Context, vector *IOVector, version *readVersion) (err error) {
 	// A read that fails, or ends without returning, closes the streams it gave its
 	// entries.
-	prior := streamsOf(vector)
+	prior := takeStreams(vector)
 	returned := false
 	defer func() {
 		vector.joined = nil
 		if err != nil || !returned {
 			closeStreams(vector, prior)
+		} else {
+			restoreStreams(vector, prior)
 		}
 	}()
 	err = s.readEntries(ctx, vector, version)
@@ -1612,8 +1654,14 @@ func (s *S3FS) ReadCache(ctx context.Context, vector *IOVector) (err error) {
 	if len(vector.Entries) == 0 {
 		return moerr.NewEmptyVectorNoCtx()
 	}
-	if _, err := parseFilePathAtService(vector.FilePath, s.name); err != nil {
+	path, err := parseFilePathAtService(vector.FilePath, s.name)
+	if err != nil {
 		return err
+	}
+	if filePath, file := canonicalFilePath(vector.FilePath, path.File); file != path.File {
+		original := vector.FilePath
+		vector.FilePath = filePath
+		defer func() { vector.FilePath = original }()
 	}
 
 	for _, cache := range vector.Caches {
@@ -2349,20 +2397,30 @@ func (s *S3FS) Delete(ctx context.Context, filePaths ...string) error {
 	ctx, span := trace.Start(ctx, "S3FS.Delete")
 	defer span.End()
 
+	// Every path is checked before any change starts; each is keyed as its object storage
+	// key spells it.
 	keys := make([]string, 0, len(filePaths))
+	files := make([]string, 0, len(filePaths))
+	canonical := make([]string, 0, len(filePaths))
 	for _, filePath := range filePaths {
 		path, err := parseFilePathAtService(filePath, s.name)
 		if err != nil {
 			return err
 		}
-		keys = append(keys, s.pathToKey(path.File))
+		filePath, file := canonicalFilePath(filePath, path.File)
+		keys = append(keys, s.pathToKey(file))
+		files = append(files, file)
+		canonical = append(canonical, filePath)
+	}
+	filePaths = canonical
+	for _, file := range files {
 		// Counted when the delete starts and again when it ends.
-		v := s.versions.changeStart(path.File)
-		defer s.versions.changeEnd(path.File, v)
+		v := s.versions.changeStart(file)
+		defer s.versions.changeEnd(file, v)
 		if s.diskCache != nil {
 			// The delete is counted before its fills stop.
-			s.diskCache.deletes.deleted(s.diskCache.objectKey(path.File))
-			s.diskCache.dropFills(path.File)
+			s.diskCache.deletes.deleted(s.diskCache.objectKey(file))
+			s.diskCache.dropFills(file)
 		}
 	}
 
@@ -2444,6 +2502,16 @@ type readVersion struct {
 // storage key spells it.
 func objectVersionKey(path string) string {
 	return strings.TrimLeft(pathpkg.Clean(path), "/")
+}
+
+// canonicalFilePath returns filePath, whose file at the service is file, with that file
+// spelled as objectVersionKey spells it, and that file.
+func canonicalFilePath(filePath, file string) (string, string) {
+	canonical := objectVersionKey(file)
+	if canonical == file || !strings.HasSuffix(filePath, file) {
+		return filePath, file
+	}
+	return filePath[:len(filePath)-len(file)] + canonical, canonical
 }
 
 func (o *objectVersions) hold(path string) *objectVersion {

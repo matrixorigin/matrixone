@@ -690,7 +690,7 @@ func (c *IndexFileCache) changeStart(name string) {
 // changeEnd ends a change changeStart began.
 func (c *IndexFileCache) changeEnd(name string) {
 	if diskPath, err := c.disk.pathForDir(name); err == nil {
-		c.disk.deletes.changeEnd(diskPath)
+		c.disk.deletes.changeEnd(diskPath, 0)
 	}
 }
 

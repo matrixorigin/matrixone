@@ -704,3 +704,43 @@ func TestAbortRetryAfterClose(t *testing.T) {
 		})
 	}
 }
+
+func TestStreamingWriteSurvivesUnavailableDiskCache(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		unavailable bool
+	}{
+		{name: "writable_cache"},
+		{name: "cache_directory_unavailable", unavailable: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, _, data := newPrefetchRangeFS(t, 0, 256)
+			cacheDir := fs.diskCache.path
+			<-fs.diskCache.load.done
+			if tc.unavailable {
+				// An ordinary file at the cache root makes staging fail without relying on
+				// permissions. The object-storage bucket is in a separate directory.
+				require.NoError(t, os.Rename(cacheDir, cacheDir+".saved"))
+				t.Cleanup(func() {
+					require.NoError(t, os.Remove(cacheDir))
+					require.NoError(t, os.Rename(cacheDir+".saved", cacheDir))
+				})
+				require.NoError(t, os.WriteFile(cacheDir, nil, 0600))
+			}
+			storage := newBlackBoxStorage(fs.rawStorage, func(string, int64) bool { return false })
+			fs.server.raw = storage
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			writeErr := fs.Write(ctx, IOVector{FilePath: "stream", Policy: SkipMemoryCache,
+				Entries: []IOEntry{{Size: -1, ReaderForWrite: bytes.NewReader(data)}}})
+			exists, statErr := storage.Exists(ctx, fs.pathToKey("stream"))
+			require.NoError(t, statErr)
+			require.NoError(t, writeErr, "writing the object should succeed (present in storage: %t)", exists)
+			require.True(t, exists)
+			read := &IOVector{FilePath: "stream", Policy: SkipAllCache, Entries: []IOEntry{{Size: int64(len(data))}}}
+			defer read.Release()
+			require.NoError(t, fs.Read(ctx, read))
+			require.Equal(t, data, read.Entries[0].Data)
+		})
+	}
+}

@@ -35,6 +35,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/stretchr/testify/assert"
@@ -2605,6 +2606,212 @@ func TestForegroundReadPromotesWhatItWaitsFor(t *testing.T) {
 					require.NoError(t, <-prefetchDone)
 				}
 			})
+		})
+	}
+}
+
+func TestReplacementInvalidatesMemoryCacheAliases(t *testing.T) {
+	for _, spelling := range []string{"object", "dir/../object"} {
+		t.Run(spelling, func(t *testing.T) {
+			ctx := context.Background()
+			fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: t.TempDir()},
+				CacheConfig{MemoryCapacity: ptrTo[toml.ByteSize](1 << 20)}, nil, false, false)
+			require.NoError(t, err)
+			t.Cleanup(func() { fs.Close(ctx) })
+			storage := newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
+			fs.server.raw = storage
+			old, replacement := []byte("old!"), []byte("new!")
+			require.NoError(t, writeUncached(ctx, fs, "object", old))
+			read := func(policy Policy) string {
+				vec := &IOVector{FilePath: "object", Policy: ExactColumnsRead | policy,
+					Entries: []IOEntry{{Size: 4, ToCacheData: CacheOriginalData}}}
+				defer vec.Release()
+				require.NoError(t, fs.Read(ctx, vec))
+				return string(vec.Entries[0].CachedData.Bytes())
+			}
+			require.Equal(t, string(old), read(SkipDiskCache))
+			_, _, before := storage.counts(fs.pathToKey("object"))
+			require.Equal(t, string(old), read(SkipDiskCache))
+			_, _, after := storage.counts(fs.pathToKey("object"))
+			require.Equal(t, before, after, "the original version should be warm in memory")
+
+			require.NoError(t, fs.Delete(ctx, spelling))
+			require.NoError(t, writeUncached(ctx, fs, spelling, replacement))
+			require.Equal(t, string(replacement), read(SkipAllCache), "the replacement is present in storage")
+			require.Equal(t, string(replacement), read(SkipDiskCache), "a read after replacement must return the new bytes")
+		})
+	}
+}
+
+func TestRejectedReadToEndPreservesRetryRange(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reuse bool
+	}{
+		{name: "fresh_vector"},
+		{name: "retry_same_vector", reuse: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const offset = 8
+			fs, _, old := newPrefetchRangeFS(t, 0, 16)
+			fs.server.raw = newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			atDecode := make(chan struct{})
+			resume := make(chan struct{})
+			release := sync.OnceFunc(func() { close(resume) })
+			defer release()
+			pauseDecode := sync.OnceFunc(func() {
+				close(atDecode)
+				select {
+				case <-resume:
+				case <-ctx.Done():
+				}
+			})
+			newVector := func() *IOVector {
+				return &IOVector{FilePath: "object", Policy: ExactColumnsRead | SkipAllCache,
+					Entries: []IOEntry{{Offset: offset, Size: -1}}}
+			}
+			vec := newVector()
+			vec.Entries[0].ToCacheData = func(ctx context.Context, r io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
+				pauseDecode()
+				return CacheOriginalData(ctx, r, data, allocator)
+			}
+			done := make(chan error, 1)
+			go func() { done <- fs.Read(ctx, vec) }()
+			awaitTransition(t, ctx, atDecode)
+			replacement := bytes.Repeat([]byte("new!"), len(old))
+			require.NoError(t, fs.Delete(ctx, "object"))
+			require.NoError(t, writeUncached(ctx, fs, "object", replacement))
+			release()
+			require.ErrorIs(t, awaitTransition(t, ctx, done), ErrObjectChanged)
+			require.Empty(t, vec.Entries[0].Data)
+			require.Nil(t, vec.Entries[0].CachedData)
+
+			if !tc.reuse {
+				vec = newVector()
+			}
+			defer vec.Release()
+			require.NoError(t, fs.Read(ctx, vec))
+			require.Equal(t, string(replacement[offset:]), string(vec.Entries[0].Data), "retry must read to the replacement's end")
+		})
+	}
+}
+
+type delayedWriteAcknowledgment struct {
+	ObjectStorage
+	committed chan struct{}
+	resume    chan struct{}
+}
+
+func (s *delayedWriteAcknowledgment) Write(ctx context.Context, key string, r io.Reader, size *int64, expire *time.Time) error {
+	if err := s.ObjectStorage.Write(ctx, key, r, size, expire); err != nil {
+		return err
+	}
+	close(s.committed)
+	select {
+	case <-s.resume:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestLateWriteAcknowledgmentDoesNotRestoreDeletedCacheBytes(t *testing.T) {
+	for _, deletePath := range []string{"object", "new-object"} {
+		t.Run(deletePath, func(t *testing.T) {
+			const path, content = "new-object", "written before delete"
+			fs, _, _ := newPrefetchRangeFS(t, 0, 64)
+			upstream := newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
+			storage := &delayedWriteAcknowledgment{
+				ObjectStorage: upstream,
+				committed:     make(chan struct{}),
+				resume:        make(chan struct{}),
+			}
+			fs.server.raw = storage
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			resume := sync.OnceFunc(func() { close(storage.resume) })
+			defer resume()
+
+			written := make(chan error, 1)
+			go func() {
+				written <- fs.Write(ctx, IOVector{FilePath: path,
+					Entries: []IOEntry{{Size: int64(len(content)), Data: []byte(content)}}})
+			}()
+			awaitTransition(t, ctx, storage.committed)
+			require.NoError(t, fs.Delete(ctx, deletePath))
+			fs.diskCache.Flush(ctx)
+			resume()
+			require.NoError(t, awaitTransition(t, ctx, written))
+			fs.diskCache.Flush(ctx)
+			require.NoError(t, ctx.Err())
+
+			read := func(policy Policy) (string, error) {
+				vec := &IOVector{FilePath: path, Policy: ExactColumnsRead | policy,
+					Entries: []IOEntry{{Size: int64(len(content))}}}
+				defer vec.Release()
+				err := fs.Read(ctx, vec)
+				return string(vec.Entries[0].Data), err
+			}
+			fromStorage, storageErr := read(SkipAllCache)
+			fromCache, readErr := read(SkipMemoryCache)
+			if deletePath == path {
+				require.True(t, moerr.IsMoErrCode(storageErr, moerr.ErrFileNotFound), "storage should report the deleted object missing: %v", storageErr)
+				require.True(t, moerr.IsMoErrCode(readErr, moerr.ErrFileNotFound), "cached read returned %q, error %v after the completed delete", fromCache, readErr)
+				return
+			}
+			require.NoError(t, storageErr)
+			require.NoError(t, readErr)
+			require.Equal(t, content, fromStorage)
+			require.Equal(t, content, fromCache)
+			_, _, reads := upstream.counts(fs.pathToKey(path))
+			require.Equal(t, 1, reads, "the successful unrelated write should populate the disk cache")
+		})
+	}
+}
+
+func TestRejectedDeleteBatchDoesNotInvalidateConcurrentRead(t *testing.T) {
+	const invalidPath = "other-service:object"
+	for _, tc := range []struct {
+		name  string
+		paths []string
+	}{
+		{name: "invalid_first", paths: []string{invalidPath, "object"}},
+		{name: "invalid_last", paths: []string{"object", invalidPath}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, _, data := newPrefetchRangeFS(t, 0, 64)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			key := fs.pathToKey("object")
+			opened := make(chan struct{})
+			signalOpen := sync.OnceFunc(func() { close(opened) })
+			storage := newBlackBoxStorage(fs.server.raw, func(k string, _ int64) bool {
+				if k != key {
+					return false
+				}
+				signalOpen()
+				return true
+			})
+			fs.server.raw = storage
+			resume := sync.OnceFunc(func() { close(storage.gate) })
+			defer resume()
+
+			vec := &IOVector{FilePath: "object", Policy: ExactColumnsRead | SkipAllCache,
+				Entries: []IOEntry{{Size: 8}}}
+			read := make(chan error, 1)
+			go func() { read <- fs.Read(ctx, vec) }()
+			awaitTransition(t, ctx, opened)
+			require.Error(t, fs.Delete(ctx, tc.paths...))
+			resume()
+			err := awaitTransition(t, ctx, read)
+			defer vec.Release()
+
+			_, statErr := fs.StatFile(ctx, "object")
+			require.NoError(t, statErr, "the invalid batch did not delete the object")
+			require.NoError(t, err, "validation of a delete batch must not invalidate a concurrent read")
+			require.Equal(t, data[:8], vec.Entries[0].Data)
 		})
 	}
 }

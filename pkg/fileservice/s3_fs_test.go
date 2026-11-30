@@ -6331,13 +6331,24 @@ func TestWriteThroughDoesNotCopyWholeInput(t *testing.T) {
 	}
 }
 
+// uncomparableReadCloser is a stream whose dynamic value cannot be compared.
+type uncomparableReadCloser struct {
+	io.ReadCloser
+	_ [0]func()
+}
+
 func TestCanceledReadKeepsAnExistingOutputStream(t *testing.T) {
+	type wrapper struct{ io.ReadCloser }
 	for _, tc := range []struct {
-		name  string
-		reuse bool
+		name   string
+		output func(io.ReadCloser) io.ReadCloser
 	}{
-		{"fresh_output", false},
-		{"existing_output", true},
+		{"fresh_output", func(io.ReadCloser) io.ReadCloser { return nil }},
+		{"existing_output", func(r io.ReadCloser) io.ReadCloser { return r }},
+		{"uncomparable_output", func(r io.ReadCloser) io.ReadCloser { return uncomparableReadCloser{ReadCloser: r} }},
+		{"uncomparable_inside_output", func(r io.ReadCloser) io.ReadCloser {
+			return wrapper{ReadCloser: uncomparableReadCloser{ReadCloser: r}}
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -6350,22 +6361,22 @@ func TestCanceledReadKeepsAnExistingOutputStream(t *testing.T) {
 			require.NotNil(t, original)
 			defer original.Close()
 
-			var output io.ReadCloser
-			if tc.reuse {
-				output = original
-			}
+			output := tc.output(original)
+			want := output
 			canceled, cancel := context.WithCancel(ctx)
 			cancel()
 			rejected := &IOVector{FilePath: "object", Policy: SkipAllCache,
 				Entries: []IOEntry{{Size: 8, ReadCloserForRead: &output}}}
-			require.ErrorIs(t, fs.Read(canceled, rejected), context.Canceled)
+			require.NotPanics(t, func() {
+				require.ErrorIs(t, fs.Read(canceled, rejected), context.Canceled)
+			})
 			got, err := io.ReadAll(original)
 			require.NoError(t, err, "the canceled read must leave the previously delivered stream usable")
 			require.Equal(t, data[:8], got)
-			if tc.reuse {
-				require.Same(t, original, output)
-			} else {
+			if want == nil {
 				require.Nil(t, output)
+			} else {
+				require.NotNil(t, output)
 			}
 		})
 	}

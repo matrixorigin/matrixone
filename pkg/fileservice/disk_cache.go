@@ -1488,35 +1488,42 @@ func (d *DiskCache) clearPath(path string) (string, func() error) {
 	key := d.objectKey(path)
 	// Counted first: an entry read before it is not cached after it.
 	d.deletes.deleted(key)
+	return key, d.retire(key)
+}
+
+// retire stops the fills of the object with key without waiting for them, forgets its
+// prefetched size and makes its cached ranges stale, so no read opens them. It returns the
+// removal of its ranges, for the publisher.
+func (d *DiskCache) retire(key string) func() error {
 	d.stopFills(key)
 	d.prefetched.forget(key)
 	for _, r := range d.ranges.of(key) {
 		d.ranges.retire(r.diskPath, key)
 	}
-	return key, func() error { return d.removeRanges(key) }
+	return func() error { return d.removeRanges(key) }
 }
 
 // changeStart begins a change of the object at path: until changeEnd, nothing read of it
-// before or during the change is published.
-func (d *DiskCache) changeStart(path string) {
-	d.deletes.changeStart(d.objectKey(path))
+// before or during the change is published. It returns the delete count after it.
+func (d *DiskCache) changeStart(path string) uint64 {
+	return d.deletes.changeStart(d.objectKey(path))
 }
 
-// changeEnd ends a change changeStart began, and returns the delete count after it.
-func (d *DiskCache) changeEnd(path string) uint64 {
-	d.deletes.changeEnd(d.objectKey(path))
-	return d.deletes.now()
+// changeEnd ends a change changeStart began and returned start for. It returns the delete
+// count after it, or start when another change of the object was counted after start.
+func (d *DiskCache) changeEnd(path string, start uint64) uint64 {
+	return d.deletes.changeEnd(d.objectKey(path), start)
 }
 
-// clearForWrite clears the object at path, as clearPath does, and waits for the removal
-// of its ranges on the publisher, or ctx, when the cache holds a range of it, stale or
-// not, or a fill of it.
+// clearForWrite retires the object at path, which a change changeStart began is under
+// way for, and waits for the removal of its ranges on the publisher, or ctx, when the cache
+// holds a range of it, stale or not, or a fill of it.
 func (d *DiskCache) clearForWrite(ctx context.Context, path string) error {
-	if !d.holdsObject(d.objectKey(path)) {
+	key := d.objectKey(path)
+	if !d.holdsObject(key) {
 		return nil
 	}
-	key, remove := d.clearPath(path)
-	return d.pub.remove(ctx, key, remove)
+	return d.pub.remove(ctx, key, d.retire(key))
 }
 
 // holdsObject reports whether the cache holds a range, stale or not, or a fill of the
@@ -1905,19 +1912,27 @@ func (o *objectDeletes) deleted(diskPath string) {
 }
 
 // changeStart counts the start of a change of the object at diskPath: until changeEnd,
-// the object is deleted since any count.
-func (o *objectDeletes) changeStart(diskPath string) {
-	o.change(diskPath, 1)
+// the object is deleted since any count. It returns the count after it.
+func (o *objectDeletes) changeStart(diskPath string) uint64 {
+	_, count := o.change(diskPath, 1)
+	return count
 }
 
-// changeEnd counts the end of a change changeStart began.
-func (o *objectDeletes) changeEnd(diskPath string) {
-	o.change(diskPath, -1)
+// changeEnd counts the end of a change changeStart began and returned start for. It
+// returns the count after it, or start when the last change of the object counted before
+// it is not the one at start.
+func (o *objectDeletes) changeEnd(diskPath string, start uint64) uint64 {
+	last, count := o.change(diskPath, -1)
+	if last != start {
+		return start
+	}
+	return count
 }
 
 // change counts a delete of the object at diskPath and adds under to its changes under
-// way.
-func (o *objectDeletes) change(diskPath string, under int) {
+// way. It returns the count after the object's last delete before it, 0 when forgotten,
+// and the count after it.
+func (o *objectDeletes) change(diskPath string, under int) (last, count uint64) {
 	stripe := o.stripe(diskPath)
 	stripe.Lock()
 	defer stripe.Unlock()
@@ -1939,7 +1954,10 @@ func (o *objectDeletes) change(diskPath string, under int) {
 	if o.last == nil {
 		o.last = make(map[string]uint64)
 	}
-	o.last[diskPath] = o.count.Add(1)
+	last = o.last[diskPath]
+	count = o.count.Add(1)
+	o.last[diskPath] = count
+	return last, count
 }
 
 // setLoading sets whether the cache loads its files.
