@@ -1617,9 +1617,9 @@ func (s *S3FS) indexObjectFillable(policy Policy) bool {
 }
 
 // readsDiskCache reports whether a read under policy reads the disk cache: a read of an
-// index object the index-file cache keeps reads that cache only.
+// index object the index-file cache keeps reads that cache only, whatever its skips.
 func (s *S3FS) readsDiskCache(policy Policy) bool {
-	return s.diskCache != nil && s.tierOf(policy) != indexTier
+	return s.diskCache != nil && !s.indexObject(policy)
 }
 
 // cacheTier is the cache on disk the bytes a read takes from object storage are cached in.

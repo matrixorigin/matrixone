@@ -30,6 +30,11 @@ func (i *IOEntry) streams() bool {
 	return i.WriterForRead != nil || i.ReadCloserForRead != nil
 }
 
+// streamsOnly reports whether the entry takes its bytes only as a ReadCloserForRead.
+func (i *IOEntry) streamsOnly() bool {
+	return i.ReadCloserForRead != nil && i.WriterForRead == nil && i.ToCacheData == nil
+}
+
 // ranged reports whether the entry is not done and reads a known positive size.
 func (i *IOEntry) ranged() bool {
 	return !i.done && i.Size > 0

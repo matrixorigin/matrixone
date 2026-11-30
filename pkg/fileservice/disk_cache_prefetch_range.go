@@ -163,7 +163,7 @@ func (d *DiskCache) prefetchRead(
 		return nil, 0, false, nil
 	}
 	// No fill of the read starts after a change of the object counted since it began.
-	deletes := d.deletes.now()
+	deletes := d.deletesMark(ctx)
 	diskPath := d.objectKey(filePath)
 	ranges := d.ranges.of(diskPath)
 
@@ -480,7 +480,7 @@ func (d *DiskCache) fetchRange(
 				}
 				// A fill that caches its bytes and ended without them may have left them
 				// cached in a range.
-				if o.caches() {
+				if o.caches() && !index {
 					if content, ok := d.cachedBytes(ctx, filePath, p.start, p.end); ok {
 						results[i] = pieceResult{content: content, ok: true, cached: true}
 						return
@@ -488,8 +488,9 @@ func (d *DiskCache) fetchRange(
 				}
 			}
 			// Bytes no fill holds are read from cached ranges holding them before a fill of
-			// them starts.
-			if p.o == nil {
+			// them starts; the ranges of the disk cache hold no bytes of a read of the
+			// index-file cache.
+			if p.o == nil && !index {
 				if content, ok := d.cachedBytes(ctx, filePath, p.start, p.end); ok {
 					results[i] = pieceResult{content: content, ok: true, cached: true}
 					return
@@ -539,7 +540,7 @@ func (d *DiskCache) fetchPiece(
 		o, _ = heldLocked(f.joinableLocked(d.objectKey(filePath), index, start, end, caches))
 		f.mu.Unlock()
 	} else {
-		deletes := d.deletes.now()
+		deletes := d.deletesMark(ctx)
 		p := d.newFill(filePath, start, end, src)
 		p.setContext(context.WithoutCancel(ctx))
 		p.index, p.policy, p.deletes = index, policy, &deletes
@@ -562,7 +563,7 @@ func (d *DiskCache) fetchPiece(
 		}
 		// A fill that caches its bytes and ended without them may have found them cached
 		// in a range.
-		if o.caches() {
+		if o.caches() && !index {
 			if out, ok := d.cachedBytes(ctx, filePath, start, end); ok {
 				return out, true, true, nil
 			}
@@ -606,6 +607,21 @@ func (d *DiskCache) readFromFlights(ctx context.Context, filePath string, vector
 		fl, release := heldLocked(f.joinableLocked(diskPath, vector.indexTier, e.Offset, e.Offset+e.Size, caches))
 		f.mu.Unlock()
 		if fl == nil {
+			continue
+		}
+		if o := fl.joinableDownload(); o != nil && e.streamsOnly() {
+			// A stream reads the fill's bytes where they are.
+			_, filled, err := d.readDownloadEntry(ctx, fl, o, e, vector)
+			release()
+			if failing, ok := err.(*failingReadError); ok {
+				err = failing.err
+			}
+			if err != nil {
+				return err
+			}
+			if filled {
+				e.fromCache = d
+			}
 			continue
 		}
 		buf := make([]byte, e.Size)
@@ -1137,7 +1153,16 @@ func (p *cacheFill) run(admitted func()) {
 		return
 	}
 	once()
-	_, _ = d.downloadFile(p.ctx, p.filePath, p.start, p.end, p.src, p.finish)
+	_, _ = d.downloadFile(p.ctx, p.filePath, p.start, p.end, p.src, p.mark(), p.finish)
+}
+
+// mark returns the delete count after which nothing p reads is published: the mark it
+// was registered with, or the count now.
+func (p *cacheFill) mark() uint64 {
+	if p.deletes != nil {
+		return *p.deletes
+	}
+	return p.d.deletes.now()
 }
 
 // runBuffered reads the bytes of p into a buffer in one request, once its request holds
@@ -1155,7 +1180,7 @@ func (p *cacheFill) runBuffered(admitted func()) (bool, error) {
 		return false, nil
 	}
 	o := newBufferDownload(getFlightBuf(n), d.server, charge, room.class)
-	readDeletes := d.readDeletes()
+	readDeletes := p.mark() + 1
 	p.started(o)
 	admitted()
 	ctx, idle := newIdleReader(p.ctx)
@@ -1371,10 +1396,18 @@ func (f *prefetchObjects) holdingLocked(p *cacheFill) *cacheFill {
 
 type deletesMarkKey struct{}
 
-// withDeletesMark returns ctx under which a whole-object download is not registered after
-// a delete of its object counted since mark.
+// withDeletesMark returns ctx under which a fill is not registered or published after a
+// delete of its object counted since mark.
 func withDeletesMark(ctx context.Context, mark uint64) context.Context {
 	return context.WithValue(ctx, deletesMarkKey{}, mark)
+}
+
+// deletesMark returns the mark of ctx, or the delete count now.
+func (d *DiskCache) deletesMark(ctx context.Context) uint64 {
+	if mark, ok := ctx.Value(deletesMarkKey{}).(uint64); ok {
+		return mark
+	}
+	return d.deletes.now()
 }
 
 // newWholeObject returns the fill of the whole object at diskPath, into the index-file
@@ -1527,13 +1560,13 @@ func (p *cacheFill) endWhole(err error) {
 }
 
 // downloadFile downloads under ctx, the context of a fill, its bytes [start, end) of the
-// object at filePath from src, waits for the publication of their file, and ends it
-// through done.
-func (d *DiskCache) downloadFile(ctx context.Context, filePath string, start, end int64, src objectSource, done func(error)) (bool, error) {
+// object at filePath from src, waits for the publication of their file, unless the
+// object changed since the delete count deletes, and ends it through done.
+func (d *DiskCache) downloadFile(ctx context.Context, filePath string, start, end int64, src objectSource, deletes uint64, done func(error)) (bool, error) {
 	var written bool
 	var err error
 	defer func() { done(err) }()
-	readDeletes := d.readDeletes()
+	readDeletes := deletes + 1
 	diskPath := d.pathForIOEntry(filePath, IOEntry{Offset: start, Size: end - start})
 	// objectEnd is where a source ended before its range did: the object's size.
 	var objectEnd atomic.Int64

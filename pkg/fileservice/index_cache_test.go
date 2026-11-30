@@ -3120,3 +3120,30 @@ func TestIndexEvictionRetiresUnremovableEntry(t *testing.T) {
 		})
 	}
 }
+
+func TestIndexObjectReadWithoutCacheWritesSkipsTableCache(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		warmTableCache bool
+	}{
+		{name: "cold_table_cache"},
+		{name: "warm_table_cache", warmTableCache: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			fs, _, data := newIndexObjectFS(t, true)
+			if tc.warmTableCache {
+				require.NoError(t, fs.diskCache.setFileContent(ctx, "object", data, false))
+			}
+			storage := newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
+			fs.server.raw = storage
+			vec := &IOVector{FilePath: "object", Policy: IndexFileObject | ExactColumnsRead | SkipCacheWrites,
+				Entries: []IOEntry{{Offset: 16, Size: 8}}}
+			defer vec.Release()
+			require.NoError(t, fs.Read(ctx, vec))
+			require.Equal(t, data[16:24], vec.Entries[0].Data)
+			_, _, reads := storage.counts(fs.pathToKey("object"))
+			require.Equal(t, 1, reads, "an index-object read must miss when only the table cache has the bytes")
+		})
+	}
+}

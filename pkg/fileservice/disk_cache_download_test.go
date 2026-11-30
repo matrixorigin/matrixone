@@ -1077,3 +1077,66 @@ func TestReadReturnsErrorOfEveryJoinedFill(t *testing.T) {
 		})
 	}
 }
+
+func TestStreamJoiningFileFillReadsTheFill(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		policy Policy
+	}{
+		{name: "standalone_file_backed_stream", policy: SkipDiskCacheReads},
+		{name: "stream_joins_file_backed_fill"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const budget, offset, size = 64 << 10, 4096, 256 << 10
+			fs, _, data := newPrefetchRangeFS(t, 0, 512<<10)
+			fs.server.memoryLimit = budget
+			key := fs.pathToKey("object")
+			storage := newBlackBoxStorage(fs.server.raw, func(k string, start int64) bool {
+				return k == key && start == 0
+			})
+			fs.server.raw = storage
+			unblock := sync.OnceFunc(func() { close(storage.gate) })
+			defer unblock()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			require.NoError(t, fs.PrefetchObject(ctx, ObjectPrefetch{
+				FilePath: "object", Size: int64(len(data)),
+				Ranges: []PrefetchRange{{Size: offset + size}},
+			}))
+			require.Eventually(t, func() bool {
+				cur, _, _ := storage.counts(key)
+				return cur == 1
+			}, 5*time.Second, time.Millisecond, "the prefetch is reading into a file")
+			_, download := fs.diskCache.fileFill(fs.diskCache.objectKey("object"), false, offset, offset+size)
+			require.NotNil(t, download)
+
+			var stream io.ReadCloser
+			vector := &IOVector{FilePath: "object", Policy: ExactColumnsRead | SkipMemoryCache | tc.policy,
+				Entries: []IOEntry{{Offset: offset, Size: size, ReadCloserForRead: &stream}}}
+			allocator := &limitedReadAllocator{successes: 1}
+			readCtx := context.WithValue(ctx, ioEntryAllocatorKey{}, allocator)
+			done := make(chan error, 1)
+			go func() { done <- fs.Read(readCtx, vector) }()
+			if tc.policy == 0 {
+				require.Eventually(t, func() bool {
+					download.mu.Lock()
+					defer download.mu.Unlock()
+					return len(download.waiters) == 1
+				}, 5*time.Second, time.Millisecond, "the stream joined the active fill")
+			}
+			unblock()
+			require.NoError(t, awaitTransition(t, ctx, done))
+			defer vector.Release()
+			require.NotNil(t, stream)
+			defer stream.Close()
+			got, err := io.ReadAll(stream)
+			require.NoError(t, err)
+			require.Equal(t, data[offset:offset+size], got)
+
+			buffered := len(vector.Entries[0].Data)
+			require.LessOrEqual(t, buffered, budget,
+				"the open stream retained %d bytes with a %d-byte server budget, %d entry allocations, and server charges %v",
+				buffered, budget, allocator.calls, fs.server.memoryInUse())
+		})
+	}
+}

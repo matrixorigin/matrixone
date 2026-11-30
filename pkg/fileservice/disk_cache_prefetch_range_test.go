@@ -3326,3 +3326,71 @@ func TestReadJoinsWholeFillBeforeItsDownload(t *testing.T) {
 		require.EqualValues(t, 1, storage.reads.Load()-base, "head range cached: %v", head)
 	}
 }
+
+func TestOversizedRangeEvictsNoOtherRange(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size int64
+	}{
+		{name: "both_ranges_fit", size: 16 << 10},
+		{name: "new_range_exceeds_capacity", size: 96 << 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const warmSize = 16 << 10
+			fs, _, data := newPrefetchRangeFS(t, 0, 128<<10)
+			<-fs.diskCache.load.done
+			fs.server.memoryLimit = 1
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			require.NoError(t, writeUncached(ctx, fs, "warm", data[:warmSize]))
+
+			storage := newBlackBoxStorage(fs.server.raw, func(key string, _ int64) bool {
+				return key == fs.pathToKey("object")
+			})
+			fs.server.raw = storage
+			unblock := sync.OnceFunc(func() { close(storage.gate) })
+			defer unblock()
+
+			vector := func(path string, size int64) *IOVector {
+				return &IOVector{FilePath: path, Policy: ExactColumnsRead | SkipMemoryCache,
+					Entries: []IOEntry{{Size: size}}}
+			}
+			warm := vector("warm", warmSize)
+			require.NoError(t, fs.Read(ctx, warm))
+			warm.Release()
+			waitObjectsEnd(fs.diskCache, "warm")
+			flushPublishers(fs)
+			warmPath := fs.diskCache.pathForIOEntry("warm", IOEntry{Size: warmSize})
+			charge, present := fs.diskCache.cache.Size(warmPath)
+			require.True(t, present, "the warm range was published")
+			require.Positive(t, charge)
+			capacity := 2 * charge
+			require.Less(t, capacity, int64(96<<10))
+			previousHint := GlobalDiskCacheSizeHint.Swap(capacity)
+			t.Cleanup(func() { GlobalDiskCacheSizeHint.Store(previousHint) })
+
+			large := vector("object", tc.size)
+			done := make(chan error, 1)
+			go func() { done <- fs.Read(ctx, large) }()
+			require.Eventually(t, func() bool {
+				cur, _, _ := storage.counts(fs.pathToKey("object"))
+				return cur == 1
+			}, 5*time.Second, time.Millisecond, "the range entered gated disk storage")
+			unblock()
+			require.NoError(t, awaitTransition(t, ctx, done))
+			require.Equal(t, data[:tc.size], large.Entries[0].Data)
+			large.Release()
+			waitObjectsEnd(fs.diskCache, "object")
+			flushPublishers(fs)
+			require.LessOrEqual(t, fs.diskCache.cache.Used(), capacity)
+
+			_, _, before := storage.counts(fs.pathToKey("warm"))
+			warm = vector("warm", warmSize)
+			defer warm.Release()
+			require.NoError(t, fs.Read(ctx, warm))
+			require.Equal(t, data[:warmSize], warm.Entries[0].Data)
+			_, _, after := storage.counts(fs.pathToKey("warm"))
+			require.Equal(t, before, after, "publication should preserve the unrelated warm range")
+		})
+	}
+}

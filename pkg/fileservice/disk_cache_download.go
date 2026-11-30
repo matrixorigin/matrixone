@@ -21,6 +21,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -880,6 +881,20 @@ func joinedFailure(ctx context.Context, vector *IOVector, entry *IOEntry) error 
 func (d *DiskCache) readDownloadEntry(ctx context.Context, p *cacheFill, o *objectDownload, entry *IOEntry, vector *IOVector) (downloading, filled bool, err error) {
 	base := p.start
 	end := entry.Offset + entry.Size
+	// A stream reads the fill's bytes where they are, holding them from before it waits
+	// until it closes.
+	var stream io.ReaderAt
+	if entry.streamsOnly() {
+		var ok bool
+		if stream, ok = o.acquire(); !ok {
+			return false, false, nil
+		}
+		defer func() {
+			if stream != nil {
+				o.release()
+			}
+		}()
+	}
 	if o.writtenTo(entry.Offset-base, end-base) {
 		metric.FSDiskCacheDownloadReadWrittenCounter.Inc()
 	} else {
@@ -892,6 +907,13 @@ func (d *DiskCache) readDownloadEntry(ctx context.Context, p *cacheFill, o *obje
 			return true, false, nil
 		}
 		metric.FSDiskCacheDownloadReadWaitedCounter.Inc()
+	}
+	if stream != nil {
+		*entry.ReadCloserForRead = newDownloadStream(io.NewSectionReader(stream, entry.Offset-base, entry.Size), o.release)
+		stream = nil
+		entry.done = true
+		o.serve(entry.Size)
+		return true, true, nil
 	}
 	held, err := o.with(func(f io.ReaderAt) error {
 		if _, err := d.readEntryFrom(ctx, entry, io.NewSectionReader(f, entry.Offset-base, entry.Size)); err != nil {
@@ -906,6 +928,34 @@ func (d *DiskCache) readDownloadEntry(ctx context.Context, p *cacheFill, o *obje
 		return false, false, nil
 	}
 	return true, err == nil, err
+}
+
+// downloadStream is a stream of bytes of a download it holds until it closes.
+type downloadStream struct {
+	r       *io.SectionReader
+	closed  atomic.Bool
+	release func()
+}
+
+func newDownloadStream(r *io.SectionReader, release func()) *downloadStream {
+	s := &downloadStream{r: r, release: release}
+	runtime.SetFinalizer(s, func(s *downloadStream) { _ = s.Close() })
+	return s
+}
+
+func (s *downloadStream) Read(b []byte) (int, error) {
+	if s.closed.Load() {
+		return 0, os.ErrClosed
+	}
+	return s.r.Read(b)
+}
+
+func (s *downloadStream) Close() error {
+	if s.closed.CompareAndSwap(false, true) {
+		runtime.SetFinalizer(s, nil)
+		s.release()
+	}
+	return nil
 }
 
 const (

@@ -1084,6 +1084,9 @@ func (s *S3FS) readEntries(ctx context.Context, vector *IOVector, version *readV
 		for i := range vector.Entries {
 			vector.Entries[i].readDeletes = mark
 		}
+		// The fills the read makes are not registered or published after a change of
+		// the object counted since it began.
+		ctx = withDeletesMark(ctx, mark-1)
 	}
 	vector.indexTier = s.indexObject(vector.Policy)
 	// The disk cache's eviction of whole objects says nothing of an object the index-file

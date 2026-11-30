@@ -740,8 +740,12 @@ func (t diskFillTarget) held(ctx context.Context) bool {
 }
 
 // reserve evicts for the bytes the file adds to the cache: a file that replaces one
-// indexed at diskPath adds only what it is larger by.
+// indexed at diskPath adds only what it is larger by. A file larger than the cache evicts
+// nothing: the cache evicts it before any other.
 func (t diskFillTarget) reserve(ctx context.Context, size int64) {
+	if size > t.d.cache.Capacity() {
+		return
+	}
 	if charged, ok := t.d.cache.Size(t.diskPath); ok {
 		size -= charged
 	}

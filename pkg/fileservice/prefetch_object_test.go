@@ -2815,3 +2815,74 @@ func TestRejectedDeleteBatchDoesNotInvalidateConcurrentRead(t *testing.T) {
 		})
 	}
 }
+
+func TestRejectedReadCachesNoRangeFill(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		mutatePath string
+	}{
+		{name: "unrelated_write", mutatePath: "other"},
+		{name: "same_path_replacement", mutatePath: "object"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const offset, size = 8, 16
+			fs, _, old := newPrefetchRangeFS(t, 0, 64)
+			// A range larger than the memory budget makes a fill that publishes its own file.
+			fs.server.memoryLimit = 1
+			storage := newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
+			fs.server.raw = storage
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			atCache := make(chan struct{})
+			resume := make(chan struct{})
+			release := sync.OnceFunc(func() { close(resume) })
+			defer release()
+			vec := &IOVector{
+				FilePath: "object",
+				Policy:   ExactColumnsRead | SkipMemoryCache,
+				Entries:  []IOEntry{{Offset: offset, Size: size}},
+				Caches: []IOVectorCache{&callbackVectorCache{onRead: func(*IOVector) {
+					close(atCache)
+					select {
+					case <-resume:
+					case <-ctx.Done():
+					}
+				}}},
+			}
+			done := make(chan error, 1)
+			go func() { done <- fs.Read(ctx, vec) }()
+			awaitTransition(t, ctx, atCache)
+			if tc.mutatePath == "object" {
+				require.NoError(t, fs.Delete(ctx, "object"))
+			}
+			replacement := bytes.Repeat([]byte{0xff}, len(old))
+			require.NoError(t, writeUncached(ctx, fs, tc.mutatePath, replacement))
+			release()
+			err := awaitTransition(t, ctx, done)
+			defer vec.Release()
+			if tc.mutatePath == "object" {
+				require.ErrorIs(t, err, ErrObjectChanged)
+				require.Empty(t, vec.Entries[0].Data)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, old[offset:offset+size], vec.Entries[0].Data)
+			}
+
+			waitObjectsEnd(fs.diskCache, "object")
+			flushPublishers(fs)
+			fresh := &IOVector{FilePath: "object", Policy: vec.Policy, Entries: []IOEntry{{Offset: offset, Size: size}}}
+			defer fresh.Release()
+			key := fs.pathToKey("object")
+			_, _, before := storage.counts(key)
+			require.NoError(t, fs.Read(ctx, fresh))
+			_, _, after := storage.counts(key)
+			if tc.mutatePath == "object" {
+				require.Equal(t, replacement[offset:offset+size], fresh.Entries[0].Data)
+				require.Greater(t, after, before, "the rejected read populated the disk cache")
+			} else {
+				require.Equal(t, old[offset:offset+size], fresh.Entries[0].Data)
+				require.Equal(t, before, after, "the successful read should have populated the disk cache")
+			}
+		})
+	}
+}
