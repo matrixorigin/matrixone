@@ -32,15 +32,7 @@ jobs:
           [[ $ACTUAL_RUNNER == "cs-${EXPECTED_SITE}-nc-n${BASH_REMATCH[1]}-pr-v1-"* ]]
           test "$(id -u)" = 1001
           awk '$5 == "/ci-cache" && $6 ~ /(^|,)ro(,|$)/ {found=1} END {exit !found}' /proc/self/mountinfo
-          # Establish the production baseline without installing anything on a stock worker.
-          missing=()
-          for tool in gcc g++ make pkg-config cmake python3; do
-            if ! command -v "$tool"; then missing+=("$tool"); fi
-          done
-          if (( ${#missing[@]} )); then
-            printf 'Native baseline %s on %s in %s: missing %s; the production preflight would require apt.\n' "$ACTUAL_RUNNER" "$CS_CACHE_NODE" "$CS_CACHE_ENV" "${missing[*]}"
-            exit 0
-          fi
+          for tool in gcc g++ make pkg-config cmake python3; do command -v "$tool"; done
           bash scripts/coverage_cs_build_tools.sh | tee "$RUNNER_TEMP/build-tools.txt"
           grep -Fxq 'Build dependencies are already available.' "$RUNNER_TEMP/build-tools.txt"
           printf 'int main(void) { return 0; }\n' | cc -x c -o "$RUNNER_TEMP/test-reader" -
