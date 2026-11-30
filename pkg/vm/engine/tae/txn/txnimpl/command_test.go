@@ -15,10 +15,14 @@
 package txnimpl
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -42,4 +46,32 @@ func TestAppendCmd_MarshalUnmarshal_RoundTrip(t *testing.T) {
 	cmd2, ok := cmdInterface.(*AppendCmd)
 	require.True(t, ok)
 	assert.Equal(t, cmd.Ts, cmd2.Ts)
+}
+
+// A command whose batch is cut short is an error: it used to be replayed as
+// the part that could be read.
+func TestAppendCmdTruncatedBatch(t *testing.T) {
+	cmd := NewEmptyAppendCmd()
+	schema := catalog.MockSchema(2, 0)
+	cmd.Data = testutils.MockSchemaBatch(schema, 10)
+	defer cmd.Data.Close()
+	cmd.Attrs = schema.Attrs()
+	var batchSize bytes.Buffer
+	_, err := cmd.Data.WriteWAL(&batchSize, cmd.Attrs, common.DefaultAllocator)
+	require.NoError(t, err)
+	buf, err := cmd.MarshalBinary()
+	require.NoError(t, err)
+
+	body := buf[4:] // without the IO entry header
+	var read AppendCmd
+	read.BaseCustomizedCmd = txnbase.NewBaseCustomizedCmd(0, &read)
+	n, err := read.ReadFrom(bytes.NewReader(body))
+	require.NoError(t, err)
+	require.Equal(t, int64(len(body)), n)
+	require.Equal(t, cmd.Attrs, read.Attrs)
+	require.True(t, cmd.Data.Equals(read.Data))
+
+	for size := 8; size < 8+batchSize.Len(); size += 7 {
+		require.Error(t, NewEmptyAppendCmd().UnmarshalBinary(body[:size]), "%d bytes", size)
+	}
 }

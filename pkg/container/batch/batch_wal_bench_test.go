@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package containers
+package batch
 
 import (
 	"bytes"
@@ -22,20 +22,20 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
-	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/stretchr/testify/require"
 )
 
 // The append command's batches are in the WAL: their bytes must not change.
 // The hash was computed with containers.Batch.WriteTo, which this replaced.
-func TestWriteBatchGolden(t *testing.T) {
+func TestWriteWALGolden(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
-	bat := batch.NewBatchWithDeletes(0)
+	bat := NewBatchWithDeletes(0)
 	defer bat.Close()
-	ints := MakeVector(types.T_int64.ToType(), mp)
-	strs := MakeVector(types.T_varchar.ToType(), mp)
+	ints := vector.NewVec(types.T_int64.ToType(), mp)
+	strs := vector.NewVec(types.T_varchar.ToType(), mp)
 	for i := range 100 {
 		ints.MustAppendValue(int64(i*7), i%9 == 0)
 		strs.MustAppendValue([]byte(fmt.Sprintf("value-%d-longer-than-an-inline-varlena", i)), i%11 == 0)
@@ -47,32 +47,32 @@ func TestWriteBatchGolden(t *testing.T) {
 	}
 	var w bytes.Buffer
 	attrs := []string{"id", "name"}
-	_, err := WriteBatch(bat, attrs, &w)
+	_, err := bat.WriteWAL(&w, attrs, mp)
 	require.NoError(t, err)
 	sum := sha256.Sum256(w.Bytes())
 	require.Equal(t, "7ff486e21786b420dbacc3eae3dd10694c36c0bfde304dfa9a111e36958d5af5", hex.EncodeToString(sum[:]))
 
-	got := batch.NewBatchWithDeletes(0)
-	defer got.Close()
-	names, _, err := ReadBatch(got, bytes.NewReader(w.Bytes()))
+	got, names, n, err := ReadWAL(bytes.NewReader(w.Bytes()), mp)
 	require.NoError(t, err)
+	defer got.Close()
+	require.Equal(t, int64(w.Len()), n)
 	require.Equal(t, attrs, names)
 	require.True(t, bat.Equals(got))
 }
 
-func benchBatch(b *testing.B, cols int, mp *mpool.MPool) ([]string, []Vector) {
+func benchBatch(b *testing.B, cols int, mp *mpool.MPool) ([]string, []*vector.Vector) {
 	attrs := make([]string, cols)
-	vecs := make([]Vector, cols)
+	vecs := make([]*vector.Vector, cols)
 	for i := range cols {
 		attrs[i] = fmt.Sprintf("column_name_%04d", i)
-		vecs[i] = MakeVector(types.T_int64.ToType(), mp)
+		vecs[i] = vector.NewVec(types.T_int64.ToType(), mp)
 		for r := range 64 {
 			vecs[i].MustAppendValue(int64(r), false)
 		}
 	}
 	b.Cleanup(func() {
 		for _, v := range vecs {
-			ReleaseVector(v)
+			vector.ReleaseVector(v)
 		}
 	})
 	return attrs, vecs
@@ -82,8 +82,8 @@ func BenchmarkAttrBatch(b *testing.B) {
 	for _, cols := range []int{4, 16, 100, 1000} {
 		mp := mpool.MustNewZero()
 		attrs, vecs := benchBatch(b, cols, mp)
-		build := func() (bat *batch.BatchWithDeletes) {
-			bat = batch.NewBatchWithDeletes(0)
+		build := func() (bat *BatchWithDeletes) {
+			bat = NewBatchWithDeletes(0)
 			for i := range attrs {
 				bat.AddVector(vecs[i])
 			}
@@ -101,7 +101,7 @@ func BenchmarkAttrBatch(b *testing.B) {
 			var w bytes.Buffer
 			for b.Loop() {
 				w.Reset()
-				if _, err := WriteBatch(bat, attrs, &w); err != nil {
+				if _, err := bat.WriteWAL(&w, attrs, mp); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -112,5 +112,26 @@ func BenchmarkAttrBatch(b *testing.B) {
 				bat.CloneWindow(0, 64, mp).Close()
 			}
 		})
+	}
+}
+
+// A record cut short anywhere is an error, and leaves nothing allocated.
+func TestReadWALTruncated(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	bat := deletesTestBatch(t, mp, 2, 70)
+	bat.Delete(3, mp)
+	var w bytes.Buffer
+	_, err := bat.WriteWAL(&w, []string{"a"}, mp)
+	require.Error(t, err, "a name for each column")
+	require.Zero(t, w.Len())
+	_, err = bat.WriteWAL(&w, []string{"a", "b"}, mp)
+	require.NoError(t, err)
+	bat.Close()
+	for size := range w.Len() {
+		got, _, _, err := ReadWAL(bytes.NewReader(w.Bytes()[:size]), mp)
+		require.Error(t, err, "%d bytes", size)
+		require.Nil(t, got)
+		require.Zero(t, mp.CurrNB())
 	}
 }

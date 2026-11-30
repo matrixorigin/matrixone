@@ -49,12 +49,11 @@ func TestBatch1a(t *testing.T) {
 	assert.True(t, bat.IsDeleted(1))
 
 	w := new(bytes.Buffer)
-	_, err := containers.WriteBatch(bat, attrs, w)
+	_, err := bat.WriteWAL(w, attrs, common.DefaultAllocator)
 	assert.NoError(t, err)
 
 	r := bytes.NewBuffer(w.Bytes())
-	bat2 := batch.NewBatchWithDeletes(0)
-	names, _, err := containers.ReadBatch(bat2, r)
+	bat2, names, _, err := batch.ReadWAL(r, common.DefaultAllocator)
 	assert.NoError(t, err)
 	assert.Equal(t, attrs, names)
 	assert.True(t, bat.Equals(bat2))
@@ -83,12 +82,11 @@ func TestBatch1b(t *testing.T) {
 	assert.True(t, bat.IsDeleted(1))
 
 	w := new(bytes.Buffer)
-	_, err := containers.WriteBatch(bat, attrs, w)
+	_, err := bat.WriteWAL(w, attrs, common.DefaultAllocator)
 	assert.NoError(t, err)
 
 	r := bytes.NewBuffer(w.Bytes())
-	bat2 := batch.NewBatchWithDeletes(0)
-	names, _, err := containers.ReadBatch(bat2, r)
+	bat2, names, _, err := batch.ReadWAL(r, common.DefaultAllocator)
 	assert.NoError(t, err)
 	assert.Equal(t, attrs, names)
 	assert.True(t, bat.Equals(bat2))
@@ -159,38 +157,4 @@ func TestBatchWithPool(t *testing.T) {
 	assert.Equal(t, 0, usedCnt)
 
 	pool.Destory()
-}
-
-func TestCompatibilityV2(t *testing.T) {
-	vecTypes := types.MockColTypes()[2:4] // int32, int64
-	attrs := []string{"attr1", "attr2"}
-	opts := containers.Options{}
-	opts.Capacity = 0
-	bat := containers.BuildBatch(vecTypes, opts)
-	bat.Vecs[0].MustAppendValue(int32(1), false)
-	bat.Vecs[0].MustAppendValue(int32(2), false)
-	bat.Vecs[0].MustAppendValue(int32(3), true)
-	bat.Vecs[1].MustAppendValue(int64(11), false)
-	bat.Vecs[1].MustAppendValue(int64(12), true)
-	bat.Vecs[1].MustAppendValue(int64(13), false)
-
-	assert.Equal(t, 3, bat.Length())
-	assert.False(t, bat.HasDelete())
-	bat.Delete(1, common.DefaultAllocator)
-	assert.Equal(t, 3, bat.Length())
-	assert.True(t, bat.HasDelete())
-	assert.True(t, bat.IsDeleted(1))
-
-	w := new(bytes.Buffer)
-	_, err := containers.WriteBatchV2(bat, attrs, w)
-	assert.NoError(t, err)
-
-	r := bytes.NewBuffer(w.Bytes())
-	bat2 := batch.NewBatchWithDeletes(0)
-	names, _, err := containers.ReadBatchV2(bat2, r)
-	assert.NoError(t, err)
-	assert.Equal(t, attrs, names)
-	assert.True(t, bat.Equals(bat2))
-
-	bat.Close()
 }

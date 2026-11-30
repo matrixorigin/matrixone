@@ -23,7 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 )
@@ -150,7 +150,7 @@ func (c *AppendCmd) WriteTo(w io.Writer) (n int64, err error) {
 		}
 		n += sn
 	}
-	sn, err = containers.WriteBatch(c.Data, c.Attrs, w)
+	sn, err = c.Data.WriteWAL(w, c.Attrs, common.DefaultAllocator)
 	n += sn
 	if err != nil {
 		return n, err
@@ -164,7 +164,7 @@ func (c *AppendCmd) WriteTo(w io.Writer) (n int64, err error) {
 	if _, err = w.Write(ts[:]); err != nil {
 		return
 	}
-	n += 16
+	n += int64(len(ts))
 	if _, err = w.Write(types.EncodeBool(&c.IsTombstone)); err != nil {
 		return
 	}
@@ -190,8 +190,7 @@ func (c *AppendCmd) ReadFrom(r io.Reader) (n int64, err error) {
 		}
 		n += sn
 	}
-	c.Data = batch.NewBatchWithDeletes(0)
-	c.Attrs, _, _ = containers.ReadBatch(c.Data, r)
+	c.Data, c.Attrs, sn, err = batch.ReadWAL(r, common.DefaultAllocator)
 	n += sn
 	if err != nil {
 		return n, err
@@ -199,7 +198,7 @@ func (c *AppendCmd) ReadFrom(r io.Reader) (n int64, err error) {
 	if _, err = r.Read(c.Ts[:]); err != nil {
 		return
 	}
-	n += 16
+	n += int64(len(c.Ts))
 	if _, err = r.Read(
 		types.EncodeBool(&c.IsTombstone),
 	); err != nil {

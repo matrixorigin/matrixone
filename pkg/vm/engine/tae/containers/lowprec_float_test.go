@@ -53,12 +53,11 @@ func TestLowPrecisionFloatBatchWALRoundTrip(t *testing.T) {
 	}
 	var buf bytes.Buffer
 	attrs := []string{"id", "a", "b", "c", "d"}
-	_, err := WriteBatch(bat, attrs, &buf)
+	_, err := bat.WriteWAL(&buf, attrs, mp)
 	require.NoError(t, err)
-	got := batch.NewBatchWithDeletes(0)
+	got, names, _, err := batch.ReadWAL(bytes.NewReader(buf.Bytes()), mp)
+	require.NoError(t, err)
 	defer got.Close()
-	names, _, err := ReadBatch(got, bytes.NewReader(buf.Bytes()))
-	require.NoError(t, err)
 	require.Equal(t, attrs, names)
 	require.Len(t, got.Vecs, len(bat.Vecs))
 	w := got.CloneWindow(1, 1, mp)
