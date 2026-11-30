@@ -1177,6 +1177,7 @@ func (s *service) initLockService() {
 	cfg := s.getLockServiceConfig()
 	s.lockService = lockservice.NewLockService(
 		cfg,
+		lockservice.WithCatalogNameTables(catalog.MO_DATABASE_ID, catalog.MO_TABLES_ID),
 		lockservice.WithWait(func(ctx context.Context) error {
 			select {
 			case <-s.hakeeperConnected:

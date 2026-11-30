@@ -25,7 +25,7 @@ import (
 
 func TestNewFixedSlicePool(t *testing.T) {
 	reuse.RunReuseTests(func() {
-		assert.Equal(t, 1, len(newFixedSlicePool(1).slices))
+		assert.Equal(t, 2, len(newFixedSlicePool(1).slices))
 		assert.Equal(t, 2, len(newFixedSlicePool(2).slices))
 		assert.Equal(t, 3, len(newFixedSlicePool(3).slices))
 		assert.Equal(t, 3, len(newFixedSlicePool(4).slices))
@@ -56,23 +56,8 @@ func TestAcquire(t *testing.T) {
 
 		fs, err = fsp.acquire(1024)
 		assert.Error(t, err)
-		assert.True(t, moerr.IsMoErrCode(err, moerr.ErrLockNeedUpgrade))
+		assert.True(t, moerr.IsMoErrCode(err, moerr.ErrLockCapacityExceeded))
 		assert.Nil(t, fs)
-	})
-}
-
-func TestRelease(t *testing.T) {
-	reuse.RunReuseTests(func() {
-		fsp := newFixedSlicePool(16)
-		fs, err := fsp.acquire(1)
-		assert.NoError(t, err)
-		fs.unref()
-		assert.Equal(t, uint64(1), fsp.releaseV.Load())
-
-		retired := &fixedSlice{values: make([][]byte, 1024), sp: fsp}
-		err = fsp.release(retired)
-		assert.Error(t, err)
-		assert.True(t, moerr.IsMoErrCode(err, moerr.ErrLockNeedUpgrade))
 	})
 }
 

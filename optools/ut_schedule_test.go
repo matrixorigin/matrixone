@@ -582,6 +582,7 @@ UT_SHARD=heavy-plan
 function list_embedded_cluster_test_packages() { echo example/embed; }
 function go() {
  if [[ "$1" == clean ]]; then return 0; fi
+ if [[ "$*" == "env GOFLAGS" ]]; then return 0; fi
  shift 2
  if [[ "$1" == ./... ]]; then
   printf '%s\n' example/embed github.com/matrixorigin/matrixone/pkg/{sql/plan,vm/engine/test,vectorindex/hnsw,tests/issues,backup,fileservice,sql/plan/function,vm/engine/tae/db/test}
@@ -953,17 +954,19 @@ func TestRaceBinaryBuildPolicyAndFailure(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			script := `source ./run_ut.sh UT
+configure_race_test_flags || exit $?
 ENGINE_RACE_REPORT="$CASE_DIR/engine-report"
 ENGINE_RACE_TEST_BINARY="$CASE_DIR/engine.test"
 ` + tc.command
 			mock := `#!/bin/bash
 if [[ "$1" == version ]]; then exit 0; fi
+if [[ "$*" == "env GOFLAGS" ]]; then exit 0; fi
 if [[ "$1" == list ]]; then
     printf '%s\t%s\n' "$CASE_DIR" example/package
     exit 0
 fi
 if [[ "$1" == test ]]; then
-    for flag in -ldflags=-w -race -short -c -mod=readonly -vet=off; do
+    for flag in -ldflags=-w -gcflags=all=-dwarf=false -race -short -c -mod=readonly -vet=off; do
         [[ " $* " == *" $flag "* ]] || exit 98
     done
     [[ " $* " == *' -tags matrixone_test '* && " $* " == *' -p 1 '* ]] || exit 99
@@ -976,6 +979,51 @@ exit 97
 			exit, ok := err.(*exec.ExitError)
 			if !ok || exit.ExitCode() != 42 || !strings.Contains(string(out), "COMPILE_POLICY_VERIFIED") {
 				t.Fatalf("compile policy/failure propagation: %v\n%s", err, out)
+			}
+		})
+	}
+}
+
+func TestRaceCompilerFlagOverrides(t *testing.T) {
+	t.Parallel()
+	const script = `source ./run_ut.sh UT
+configure_race_test_flags || exit $?
+printf 'selected %s\n' "${GO_RACE_TEST_FLAGS[@]}"
+`
+	const mock = `#!/bin/bash
+case "$*" in
+    version) exit 0 ;;
+    'env GOFLAGS') printf '%s\n' "$EFFECTIVE_GOFLAGS"; exit "$GO_ENV_STATUS" ;;
+    *) exit 97 ;;
+esac
+`
+	for _, tc := range []struct {
+		name, compileDwarf, goFlags, goEnvStatus string
+		wantCompact, wantError                   bool
+	}{
+		{name: "default", compileDwarf: "0", goEnvStatus: "0", wantCompact: true},
+		{name: "classic", compileDwarf: "1", goEnvStatus: "97"},
+		{name: "caller-compiler-flags", compileDwarf: "0", goFlags: "-gcflags=all=-N", goEnvStatus: "0"},
+		{name: "unrelated-flags", compileDwarf: "0", goFlags: "-modcacherw -p=4", goEnvStatus: "0", wantCompact: true},
+		{name: "quoted-unrelated-flags", compileDwarf: "0", goFlags: `'-ldflags=-X "main.value= -gcflags=all=-N"'`, goEnvStatus: "0", wantCompact: true},
+		{name: "quoted-package-override", compileDwarf: "0", goFlags: "-modcacherw\t\"--gcflags=example/pkg=-N -l\"", goEnvStatus: "0"},
+		{name: "empty-compiler-override", compileDwarf: "0", goFlags: "-modcacherw --gcflags=", goEnvStatus: "0"},
+		{name: "override-after-non-utf8-flag", compileDwarf: "0", goFlags: "-ldflags=-X=main.value=\xff -gcflags=-N", goEnvStatus: "0"},
+		{name: "invalid-profile", compileDwarf: "unexpected", goEnvStatus: "0", wantError: true},
+		{name: "go-env-failure", compileDwarf: "0", goEnvStatus: "97", wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := scheduleHarnessWithMock(t, script, mock, "UT_RACE_COMPILE_DWARF="+tc.compileDwarf,
+				"EFFECTIVE_GOFLAGS="+tc.goFlags, "GO_ENV_STATUS="+tc.goEnvStatus)
+			if (err != nil) != tc.wantError {
+				t.Fatalf("compiler flag selection: %v\n%s", err, out)
+			}
+			if tc.wantError {
+				return
+			}
+			if !strings.Contains(string(out), "selected -race\n") ||
+				(strings.Contains(string(out), "selected -gcflags=all=-dwarf=false\n") != tc.wantCompact) {
+				t.Fatalf("unexpected compiler flags:\n%s", out)
 			}
 		})
 	}

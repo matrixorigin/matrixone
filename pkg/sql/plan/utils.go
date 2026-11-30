@@ -466,6 +466,17 @@ func splitAndBindCondition(astExpr tree.Expr, expandAlias ExpandAliasMode, ctx *
 	return exprs, nil
 }
 
+// PredicateExpr returns the bound condition expr as the BOOL predicate a
+// WHERE clause evaluates, for callers that bind a condition outside a query
+// (the SHOW ... WHERE filters): a non-boolean condition, such as an untyped
+// NULL or a number, is cast to BOOL with MySQL truth semantics.
+func PredicateExpr(ctx context.Context, expr *plan.Expr) (*plan.Expr, error) {
+	if err := rejectStandaloneIntervalExpr(ctx, expr, "predicate"); err != nil {
+		return nil, err
+	}
+	return makePlan2CastExpr(ctx, expr, plan.Type{Id: int32(types.T_bool)})
+}
+
 // splitAstConjunction split a expression to a list of AND conditions.
 func splitAstConjunction(astExpr tree.Expr) []tree.Expr {
 	var astExprs []tree.Expr
@@ -2166,7 +2177,14 @@ func constantFoldWithPreparedExactSource(
 			},
 		}, nil
 	}
-	c := rule.GetConstantValue(vec, false, 0, rule.ExprStringSource(expr, proc))
+	source := rule.ExprStringSource(expr, proc)
+	if function.LegacyPowerForTableDump(proc.Ctx) {
+		// The released DEFAULT folder did not annotate computed scalar
+		// literals with string-source provenance. Reproduce that encoding
+		// when proving its POW binding, leaving current folding unchanged.
+		source = types.StringSourceLiteral
+	}
+	c := rule.GetConstantValue(vec, false, 0, source)
 	if c == nil {
 		constant, err := rule.MaterializeDecimal256Constant(proc, expr, vec)
 		if err != nil {

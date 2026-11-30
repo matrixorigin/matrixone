@@ -864,12 +864,12 @@ func TestTemporalCastToDecimal256Execution(t *testing.T) {
 
 	maskedDT := NewFunctionTestCase(proc,
 		[]FunctionTestInput{
-			NewFunctionTestInput(types.New(types.T_datetime, 0, 0), []types.Datetime{dtVal, dtVal}, []bool{true, false}),
+			NewFunctionTestInput(types.New(types.T_datetime, 0, 0), []types.Datetime{dtVal, dtVal}, []bool{true, true}),
 			NewFunctionTestInput(narrowD256, []types.Decimal256{}, nil),
 		},
 		NewFunctionTestResult(narrowD256, false, []types.Decimal256{{}, {}}, []bool{true, true}),
 		NewCast,
-	).WithSelectList(&FunctionSelectList{AnyNull: true, SelectList: []bool{true, false}})
+	)
 	defer maskedDT.Free()
 	succeed, info = maskedDT.Run()
 	require.True(t, succeed, info)

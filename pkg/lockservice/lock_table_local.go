@@ -43,7 +43,6 @@ var errCoarseningInvalidated = moerr.NewInternalErrorNoCtx("lock coarsening inva
 // a localLockTable instance manages the locks on a table
 type localLockTable struct {
 	bind      pb.LockTable
-	fsp       *fixedSlicePool
 	clock     clock.Clock
 	events    *waiterEvents
 	txnHolder activeTxnHolder
@@ -68,7 +67,6 @@ type localLockTable struct {
 
 func newLocalLockTable(
 	bind pb.LockTable,
-	fsp *fixedSlicePool,
 	events *waiterEvents,
 	clock clock.Clock,
 	txnHolder activeTxnHolder,
@@ -76,7 +74,6 @@ func newLocalLockTable(
 ) lockTable {
 	l := &localLockTable{
 		bind:      bind,
-		fsp:       fsp,
 		clock:     clock,
 		events:    events,
 		txnHolder: txnHolder,
@@ -1015,11 +1012,8 @@ func (l *localLockTable) close(reason closeReason) {
 	}
 	l.mu.closed = true
 
-	// Detach the terminal snapshot while holding l.mu, then notify waiters
-	// outside the lock. Async waiter notification can block on waiterEvents'
-	// bounded admission queue, while its consumers may need l.mu to finish the
-	// notified lock context. Holding l.mu across notification would therefore
-	// create a close -> eventC -> worker -> l.mu wait cycle.
+	// Detach the terminal snapshot under l.mu. Notify outside the mutex so
+	// asynchronous waiters can re-enter the table to finish cleanup.
 	store := l.mu.store
 	l.mu.store = newBtreeBasedStorage()
 	ownerLocalWaits := l.mu.ownerLocalWaits
@@ -1060,7 +1054,7 @@ func (l *localLockTable) doAcquireLock(c *lockContext) error {
 		}
 		if h := c.txn.lockHolders[l.bind.Group]; h != nil {
 			if _, coarsened := h.coarsenedTables()[l.bind.Table]; coarsened && !c.opts.ReuseOwnedRange {
-				return moerr.NewLockNeedUpgradeNoCtx()
+				return errExactRowsOwnedRange
 			}
 		}
 	}
@@ -1250,13 +1244,7 @@ func (l *localLockTable) setTableDefChangedAtLocked(c *lockContext) {
 func (l *localLockTable) addRowLockLocked(
 	c *lockContext,
 	row []byte) error {
-	lock := newRowLock(l.logger, c)
-
-	// new lock added, use last committed ts to update keys last commit ts.
-	lock.waiters.resetCommittedAt(l.mu.tableCommittedAt)
-
-	// we must first add the lock to txn to ensure that the
-	// lock can be read when the deadlock is detected.
+	// Reserve bookkeeping before allocating and publishing the physical lock.
 	err := c.txn.lockAdded(
 		l.bind.Group,
 		l.bind,
@@ -1267,6 +1255,8 @@ func (l *localLockTable) addRowLockLocked(
 	if err != nil {
 		return err
 	}
+	lock := newRowLock(l.logger, c)
+	lock.waiters.resetCommittedAt(l.mu.tableCommittedAt)
 	c.result.NewLockAdd = true
 	l.mu.store.Add(row, lock)
 	return nil

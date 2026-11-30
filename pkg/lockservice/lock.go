@@ -22,7 +22,6 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/log"
-	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/util"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 )
@@ -161,7 +160,7 @@ func (l Lock) tryHold(
 	// txn already hold the lock
 	if l.holders.contains(c.txn.txnID) {
 		if c.opts.KeepRows && !l.isLockRow() && !c.opts.ReuseOwnedRange {
-			return false, false, moerr.NewLockNeedUpgradeNoCtx()
+			return false, false, errExactRowsOwnedRange
 		}
 		// Re-entry is immediately compatible except for a Shared -> Exclusive
 		// promotion. That promotion is safe only after every other Shared holder
