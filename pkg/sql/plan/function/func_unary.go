@@ -6020,65 +6020,31 @@ func VecFromBase64[T types.ArrayElement](parameters []*vector.Vector, result vec
 // Compress encodes the 4.2 format: a 4-byte little-endian length followed
 // by the released raw DEFLATE stream. Stored generated keys can depend on its bytes.
 func Compress(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	source := vector.GenerateFunctionStrParameter(parameters[0])
-	rs := vector.MustFunctionResult[types.Varlena](result)
+	var buf bytes.Buffer
+	var writer *sqlflate.Writer
+	return opUnaryBytesToBytesWithNullOnError(parameters, result, proc, length, func(data []byte) ([]byte, error) {
+		buf.Reset()
+		var header [4]byte
+		binary.LittleEndian.PutUint32(header[:], uint32(len(data)))
+		buf.Write(header[:])
 
-	rowCount := uint64(length)
-	for i := uint64(0); i < rowCount; i++ {
-		if selectList != nil && selectList.Contains(i) {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
+		if writer == nil {
+			var err error
+			writer, err = sqlflate.NewWriter(&buf, sqlflate.DefaultCompression)
+			if err != nil {
+				return nil, err
 			}
-			continue
+		} else {
+			writer.Reset(&buf)
 		}
-
-		data, null := source.GetStrValue(i)
-		if null {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
+		if _, err := writer.Write(data); err != nil {
+			return nil, err
 		}
-
-		var buf bytes.Buffer
-		writer, err := sqlflate.NewWriter(&buf, sqlflate.DefaultCompression)
-		if err != nil {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
+		if err := writer.Close(); err != nil {
+			return nil, err
 		}
-
-		_, err = writer.Write(data)
-		if err != nil {
-			writer.Close()
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		err = writer.Close()
-		if err != nil {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		compressed := buf.Bytes()
-
-		originalLen := uint32(len(data))
-		result := make([]byte, 4+len(compressed))
-		binary.LittleEndian.PutUint32(result[0:4], originalLen)
-		copy(result[4:], compressed)
-
-		if err := rs.AppendBytes(result, false); err != nil {
-			return err
-		}
-	}
-
-	return nil
+		return buf.Bytes(), nil
+	}, selectList)
 }
 
 // Uncompress: UNCOMPRESS(string) - Uncompresses a string compressed by COMPRESS()
