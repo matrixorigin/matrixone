@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -64,7 +65,7 @@ func NewFlushObjTask(
 		// [data rowId, pk, tombstone rowId, commitTS]
 		// remove the `tombstone rowId`
 		seqnums = append(seqnums[:2], seqnums[3:]...)
-		containers.ReleaseVector(data.Vecs[2])
+		vector.ReleaseVector(data.Vecs[2])
 		data.Vecs = append(data.Vecs[:2], data.Vecs[3:]...)
 	}
 

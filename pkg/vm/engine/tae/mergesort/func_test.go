@@ -23,18 +23,17 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/mocks"
 	"github.com/stretchr/testify/require"
 )
 
 type testPool struct {
-	pool *containers.VectorPool
+	pool *vector.VectorPool
 }
 
 func (p *testPool) GetVector(typ *types.Type) (ret *vector.Vector, release func()) {
 	v := p.pool.GetVector(typ)
-	return v, func() { containers.ReleaseVector(v) }
+	return v, func() { vector.ReleaseVector(v) }
 }
 
 func (p *testPool) GetMPool() *mpool.MPool {

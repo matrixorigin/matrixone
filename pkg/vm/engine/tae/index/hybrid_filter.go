@@ -42,7 +42,7 @@ type hybridFilter struct {
 // non-overlapping sub-slices — one allocation for all three hash arrays.
 // builder is an optional BinaryFuseBuilder for reusing internal buffers.
 func NewHybridBloomFilter(
-	data containers.Vector,
+	data *vector.Vector,
 	level1PrefixFnId uint8,
 	level1Prefix func([]byte) []byte,
 	level2PrefixFnId uint8,
@@ -189,7 +189,7 @@ func (bf *hybridFilter) MayContainsKey(key []byte) (bool, error) {
 }
 
 func (bf *hybridFilter) MayContainsAnyKeys(
-	keys containers.Vector, mp *mpool.MPool,
+	keys *vector.Vector, mp *mpool.MPool,
 ) (bool, *nulls.Nulls, error) {
 	return bf.bloomFilter.MayContainsAnyKeys(keys, mp)
 }

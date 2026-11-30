@@ -158,11 +158,11 @@ func ToTNBatch(cnBat *batch.Batch) *batch.BatchWithDeletes {
 
 // CloneVector copies src into a vector lent by vp, or owned by mp when vp is
 // nil.
-func CloneVector(src *vector.Vector, mp *mpool.MPool, vp *VectorPool) (Vector, error) {
+func CloneVector(src *vector.Vector, mp *mpool.MPool, vp *vector.VectorPool) (*vector.Vector, error) {
 	if vp != nil {
 		vec := vp.GetVector(src.GetType())
 		if err := src.CloneWindowTo(vec, 0, src.Length(), vp.GetMPool()); err != nil {
-			ReleaseVector(vec)
+			vector.ReleaseVector(vec)
 			return nil, err
 		}
 		return vec, nil
@@ -205,15 +205,15 @@ func UpdateValue(col *vector.Vector, row uint32, val any, isNull bool, mp *mpool
 	}
 }
 
-func ForeachVector(vec Vector, op any, sel *nulls.Nulls) (err error) {
+func ForeachVector(vec *vector.Vector, op any, sel *nulls.Nulls) (err error) {
 	return ForeachVectorWindow(vec, 0, vec.Length(), op, nil, sel)
 }
 
 func ForeachVectorWindow(
-	vec Vector,
+	vec *vector.Vector,
 	start, length int,
 	op1 any,
-	op2 ItOp,
+	op2 func(v any, isNull bool, row int) error,
 	sel *nulls.Nulls,
 ) (err error) {
 	typ := vec.GetType()
@@ -554,7 +554,7 @@ func ForeachVectorWindow(
 func ForeachWindowBytes(
 	vec *vector.Vector,
 	start, length int,
-	op ItOpT[[]byte],
+	op func(v []byte, isNull bool, row int) error,
 	sels *nulls.Nulls,
 ) (err error) {
 	typ := vec.GetType()
@@ -593,8 +593,8 @@ func ForeachWindowFixed[T any](
 	vec *vector.Vector,
 	start, length int,
 	reverse bool,
-	op ItOpT[T],
-	opAny ItOp,
+	op func(v T, isNull bool, row int) error,
+	opAny func(v any, isNull bool, row int) error,
 	sels *nulls.Nulls,
 ) (err error) {
 	if vec.IsConst() {
@@ -724,8 +724,8 @@ func ForeachWindowVarlen(
 	vec *vector.Vector,
 	start, length int,
 	reverse bool,
-	op ItOpT[[]byte],
-	opAny ItOp,
+	op func(v []byte, isNull bool, row int) error,
+	opAny func(v any, isNull bool, row int) error,
 	sels *nulls.Nulls,
 ) (err error) {
 	if vec.IsConst() {

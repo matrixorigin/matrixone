@@ -113,10 +113,10 @@ var containsAlkFunctions = map[types.T]any{
 	types.T_Rowid: containsABlkFuncFactory(types.CompareRowidRowidAligned),
 }
 
-func parseNAGetDuplicatedArgs(args ...any) (vec *vector.Vector, rowIDs containers.Vector, blkID types.Blockid) {
-	vec = args[0].(containers.Vector)
+func parseNAGetDuplicatedArgs(args ...any) (vec *vector.Vector, rowIDs *vector.Vector, blkID types.Blockid) {
+	vec = args[0].(*vector.Vector)
 	if args[1] != nil {
-		rowIDs = args[1].(containers.Vector)
+		rowIDs = args[1].(*vector.Vector)
 	}
 	if args[2] != nil {
 		blkID = args[2].(types.Blockid)
@@ -124,21 +124,21 @@ func parseNAGetDuplicatedArgs(args ...any) (vec *vector.Vector, rowIDs container
 	return
 }
 
-func parseNAContainsArgs(args ...any) (vec *vector.Vector, rowIDs containers.Vector) {
-	vec = args[0].(containers.Vector)
+func parseNAContainsArgs(args ...any) (vec *vector.Vector, rowIDs *vector.Vector) {
+	vec = args[0].(*vector.Vector)
 	if args[1] != nil {
-		rowIDs = args[1].(containers.Vector)
+		rowIDs = args[1].(*vector.Vector)
 	}
 	return
 }
 
 func parseAGetDuplicateRowIDsArgs(args ...any) (
-	vec containers.Vector, rowIDs containers.Vector, blkID types.Blockid,
+	vec *vector.Vector, rowIDs *vector.Vector, blkID types.Blockid,
 	loader *commitTSLoader, txn txnif.TxnReader, from, to types.TS,
 ) {
-	vec = args[0].(containers.Vector)
+	vec = args[0].(*vector.Vector)
 	if args[1] != nil {
-		rowIDs = args[1].(containers.Vector)
+		rowIDs = args[1].(*vector.Vector)
 	}
 	if args[2] != nil {
 		blkID = args[2].(types.Blockid)
@@ -163,14 +163,14 @@ func parseAGetDuplicateRowIDsArgs(args ...any) (
 // loaded for blocks without an actual candidate. Both success and failure are
 // cached to keep the storage read bounded to once per candidate block.
 type commitTSLoader struct {
-	load     func() (containers.Vector, containers.Vector, error)
-	commitTS containers.Vector
-	abort    containers.Vector
+	load     func() (*vector.Vector, *vector.Vector, error)
+	commitTS *vector.Vector
+	abort    *vector.Vector
 	err      error
 	loaded   bool
 }
 
-func (loader *commitTSLoader) get() (containers.Vector, containers.Vector, error) {
+func (loader *commitTSLoader) get() (*vector.Vector, *vector.Vector, error) {
 	if !loader.loaded {
 		loader.commitTS, loader.abort, loader.err = loader.load()
 		loader.loaded = true
@@ -178,7 +178,7 @@ func (loader *commitTSLoader) get() (containers.Vector, containers.Vector, error
 	return loader.commitTS, loader.abort, loader.err
 }
 
-func isAborted(abort containers.Vector, row int) bool {
+func isAborted(abort *vector.Vector, row int) bool {
 	if abort == nil || abort.IsConstNull() || row >= abort.Length() {
 		return false
 	}
@@ -187,30 +187,30 @@ func isAborted(abort containers.Vector, row int) bool {
 
 func (loader *commitTSLoader) close() {
 	if loader.commitTS != nil {
-		containers.ReleaseVector(loader.commitTS)
+		vector.ReleaseVector(loader.commitTS)
 		loader.commitTS = nil
 	}
 	if loader.abort != nil {
-		containers.ReleaseVector(loader.abort)
+		vector.ReleaseVector(loader.abort)
 		loader.abort = nil
 	}
 }
 
-func missingCommitTS(vec containers.Vector, row int) bool {
+func missingCommitTS(vec *vector.Vector, row int) bool {
 	return vec == nil || row >= vec.Length() || vec.IsNull(uint64(row))
 }
 
 func parseAContainsArgs(args ...any) (
-	vec containers.Vector, rowIDs containers.Vector,
-	scanFn func(uint16) (commitTS, abort containers.Vector, err error),
+	vec *vector.Vector, rowIDs *vector.Vector,
+	scanFn func(uint16) (commitTS, abort *vector.Vector, err error),
 	txn txnif.TxnReader, delsFn func(rowID any, ts types.TS) (types.TS, error),
 ) {
-	vec = args[0].(containers.Vector)
+	vec = args[0].(*vector.Vector)
 	if args[1] != nil {
-		rowIDs = args[1].(containers.Vector)
+		rowIDs = args[1].(*vector.Vector)
 	}
 	if args[2] != nil {
-		scanFn = args[2].(func(bid uint16) (commitTS, abort containers.Vector, err error))
+		scanFn = args[2].(func(bid uint16) (commitTS, abort *vector.Vector, err error))
 	}
 	if args[3] != nil {
 		txn = args[3].(txnif.TxnReader)
@@ -499,14 +499,14 @@ func containsABlkFuncFactory[T types.FixedSizeT](comp func(T, T) int) func(args 
 			if rowIDs.IsNull(uint64(rowOffset)) {
 				return nil
 			}
-			var tsVec, abortVec containers.Vector
+			var tsVec, abortVec *vector.Vector
 			defer func() {
 				if tsVec != nil {
-					containers.ReleaseVector(tsVec)
+					vector.ReleaseVector(tsVec)
 					tsVec = nil
 				}
 				if abortVec != nil {
-					containers.ReleaseVector(abortVec)
+					vector.ReleaseVector(abortVec)
 					abortVec = nil
 				}
 			}()

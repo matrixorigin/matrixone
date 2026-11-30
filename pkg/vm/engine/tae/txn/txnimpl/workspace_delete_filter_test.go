@@ -35,10 +35,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func workspaceDeleteFilterFixture(t testing.TB, probes, deletes int) (*txnTable, containers.Vector, containers.Vector) {
+func workspaceDeleteFilterFixture(t testing.TB, probes, deletes int) (*txnTable, *vector.Vector, *vector.Vector) {
 	t.Helper()
 	keys := vector.NewVec(objectio.RowidType, common.WorkspaceAllocator)
-	t.Cleanup(func() { containers.ReleaseVector(keys) })
+	t.Cleanup(func() { vector.ReleaseVector(keys) })
 	workspace := batch.NewBatchWithDeletes(0)
 	t.Cleanup(workspace.Close)
 	deleted := vector.NewVec(objectio.RowidType, common.WorkspaceAllocator)
@@ -109,7 +109,7 @@ func TestFindDeletesPropagatesWorkspaceTombstoneErrors(t *testing.T) {
 	require.NoError(t, err)
 	defer mpool.DeleteMPool(pool)
 	keys := vector.NewVec(objectio.RowidType, pool)
-	defer containers.ReleaseVector(keys)
+	defer vector.ReleaseVector(keys)
 	objectID := objectio.NewObjectid()
 	rowID := types.NewRowIDWithObjectIDBlkNumAndRowID(objectID, 0, 0)
 	keys.MustAppendValue(rowID, false)

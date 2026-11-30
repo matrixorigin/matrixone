@@ -509,9 +509,9 @@ func TestApplyDeltaloc(t *testing.T) {
 	assert.NoError(t, txn0.Commit(context.Background()))
 
 	pkVec := vector.NewVec(schema.GetPrimaryKey().Type, common.DebugAllocator)
-	defer containers.ReleaseVector(pkVec)
+	defer vector.ReleaseVector(pkVec)
 	rowIDVec := vector.NewVec(types.T_Rowid.ToType(), common.DebugAllocator)
-	defer containers.ReleaseVector(rowIDVec)
+	defer vector.ReleaseVector(rowIDVec)
 	for i := 0; i < rowCount; i++ {
 		val := taeBat.Vecs[schema.GetSingleSortKeyIdx()].GetValue(i)
 		if i%5 == 0 {

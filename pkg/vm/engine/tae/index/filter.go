@@ -71,8 +71,8 @@ type bloomFilter struct {
 // buf is an optional scratch buffer; pass &mySlice to reuse it across calls.
 // builder is an optional BinaryFuseBuilder; pass &myBuilder to reuse internal
 // buffers across filter builds.
-func NewBloomFilter(vec containers.Vector, buf *[]uint64, builder *xorfilter.BinaryFuseBuilder, alloc func(int) []byte) (StaticFilter, error) {
-	return NewBloomFilter2([]containers.Vector{vec}, buf, builder, alloc)
+func NewBloomFilter(vec *vector.Vector, buf *[]uint64, builder *xorfilter.BinaryFuseBuilder, alloc func(int) []byte) (StaticFilter, error) {
+	return NewBloomFilter2([]*vector.Vector{vec}, buf, builder, alloc)
 }
 
 func buildFuseFilterReuse(b *xorfilter.BinaryFuseBuilder, hashes []uint64, alloc func(int) []byte) (*bloomFilter, error) {
@@ -143,7 +143,7 @@ func buildWithBuilder(b *xorfilter.BinaryFuseBuilder, hashes []uint64, alloc fun
 // NewBloomFilter2 builds a BinaryFuse8 bloom filter over multiple vectors.
 // buf is an optional scratch buffer; pass &mySlice to reuse it across calls.
 // builder is an optional BinaryFuseBuilder for reusing internal buffers.
-func NewBloomFilter2(vectors []containers.Vector, buf *[]uint64, builder *xorfilter.BinaryFuseBuilder, alloc func(int) []byte) (StaticFilter, error) {
+func NewBloomFilter2(vectors []*vector.Vector, buf *[]uint64, builder *xorfilter.BinaryFuseBuilder, alloc func(int) []byte) (StaticFilter, error) {
 	totalLen := 0
 	for _, v := range vectors {
 		totalLen += v.Length()
@@ -194,7 +194,7 @@ func (filter *bloomFilter) MayContainsAny(keys *vector.Vector, lowerBound int, u
 	return found
 }
 
-func (filter *bloomFilter) MayContainsAnyKeys(keys containers.Vector, mp *mpool.MPool) (bool, *nulls.Nulls, error) {
+func (filter *bloomFilter) MayContainsAnyKeys(keys *vector.Vector, mp *mpool.MPool) (bool, *nulls.Nulls, error) {
 	var positive *nulls.Nulls
 
 	row := uint32(0)
@@ -286,7 +286,7 @@ func (filter *bloomFilter) PrefixMayContainsKey(key []byte, prefixFnId uint8, le
 	panic("not supported")
 }
 
-func (filter *bloomFilter) PrefixMayContainsAnyKeys(keys containers.Vector, prefixFnId uint8, level uint8) (bool, *nulls.Nulls, error) {
+func (filter *bloomFilter) PrefixMayContainsAnyKeys(keys *vector.Vector, prefixFnId uint8, level uint8) (bool, *nulls.Nulls, error) {
 	panic("not supported")
 }
 

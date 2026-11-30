@@ -23,11 +23,11 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/util/metric/stats"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
@@ -36,13 +36,13 @@ import (
 
 type RuntimeOption func(*Runtime)
 
-func WithRuntimeSmallPool(vp *containers.VectorPool) RuntimeOption {
+func WithRuntimeSmallPool(vp *vector.VectorPool) RuntimeOption {
 	return func(r *Runtime) {
 		r.VectorPool.Small = vp
 	}
 }
 
-func WithRuntimeTransientPool(vp *containers.VectorPool) RuntimeOption {
+func WithRuntimeTransientPool(vp *vector.VectorPool) RuntimeOption {
 	return func(r *Runtime) {
 		r.VectorPool.Transient = vp
 	}
@@ -150,8 +150,8 @@ func (l *BDRecordService) Prune() {
 type Runtime struct {
 	Now        func() types.TS
 	VectorPool struct {
-		Small     *containers.VectorPool
-		Transient *containers.VectorPool
+		Small     *vector.VectorPool
+		Transient *vector.VectorPool
 	}
 
 	Fs      fileservice.FileService

@@ -22,7 +22,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
@@ -123,6 +122,6 @@ func (txn *txnImpl) LogTxnEntry(dbId, tableId uint64, entry txnif.TxnEntry, read
 	return txn.Store.LogTxnEntry(dbId, tableId, entry, readedObject, readedTombstone)
 }
 
-func makeWorkspaceVector(typ types.Type) containers.Vector {
+func makeWorkspaceVector(typ types.Type) *vector.Vector {
 	return vector.NewVec(typ, common.WorkspaceAllocator)
 }

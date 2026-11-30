@@ -394,7 +394,7 @@ func (app1 *APP1) Init(factor int) {
 		panic(err)
 	}
 	price := vector.NewVec(goods.ColDefs[2].Type, common.DefaultAllocator)
-	defer containers.ReleaseVector(price)
+	defer vector.ReleaseVector(price)
 	for i := 0; i < conf.GoodKinds; i++ {
 		goodPrice := float64(rand.Intn(1000)+20) / float64(rand.Intn(10)+1) / float64(20)
 		price.MustAppendValue(goodPrice, false)
@@ -413,7 +413,7 @@ func (app1 *APP1) Init(factor int) {
 
 	goodIds := goodsData.Vecs[0]
 	count := vector.NewVec(repertory.ColDefs[2].Type, common.DefaultAllocator)
-	defer containers.ReleaseVector(count)
+	defer vector.ReleaseVector(count)
 	for i := 0; i < conf.GoodKinds; i++ {
 		goodCount := rand.Intn(1000) + 100
 		count.MustAppendValue(uint64(goodCount), false)

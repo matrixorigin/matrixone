@@ -42,7 +42,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	taeCatalog "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	taeCommon "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	taeContainers "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	taeDBTestutil "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	taeLogtail "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	taeConfig "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
@@ -443,7 +442,7 @@ func clusterBySpecTaeBatch(
 	cbType := types.T_varchar.ToType()
 	cbType.Width = 65535
 	bat := batch.NewBatchWithDeletes(0)
-	newVec := func(typ types.Type) taeContainers.Vector {
+	newVec := func(typ types.Type) *vector.Vector {
 		return vector.NewVec(typ, taeCommon.DefaultAllocator)
 	}
 	tenantVec := newVec(types.T_int32.ToType())

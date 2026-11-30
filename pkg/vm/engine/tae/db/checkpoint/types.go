@@ -23,7 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 var ErrPendingCheckpoint = moerr.NewPrevCheckpointNotFinished()
@@ -193,6 +192,6 @@ func NewMetadataBatch() *batch.BatchWithDeletes {
 }
 
 // MetadataVector returns column attr of bat, a batch of CheckpointSchema.
-func MetadataVector(bat *batch.BatchWithDeletes, attr string) containers.Vector {
+func MetadataVector(bat *batch.BatchWithDeletes, attr string) *vector.Vector {
 	return bat.Vecs[CheckpointSchema.GetColIdx(attr)]
 }

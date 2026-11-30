@@ -25,7 +25,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/data"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/stretchr/testify/require"
@@ -47,7 +46,7 @@ func (counter *tombstoneScanCounter) CollectObjectTombstoneInRange(
 	_ *types.Objectid,
 	bat **batch.BatchWithDeletes,
 	_ *mpool.MPool,
-	_ *containers.VectorPool,
+	_ *vector.VectorPool,
 ) error {
 	counter.scans++
 	if counter.batch != nil && counter.scans == counter.batchOnScan {

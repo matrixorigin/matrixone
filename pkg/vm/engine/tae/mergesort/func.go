@@ -18,6 +18,7 @@ import (
 	"context"
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sort"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
@@ -25,7 +26,7 @@ import (
 /// merge things
 
 func SortBlockColumns(
-	cols []containers.Vector, pk int, pool *containers.VectorPool,
+	cols []*vector.Vector, pk int, pool *vector.VectorPool,
 ) ([]int64, error) {
 	pkCol := cols[pk]
 	sortedIdx := make([]int64, pkCol.Length())

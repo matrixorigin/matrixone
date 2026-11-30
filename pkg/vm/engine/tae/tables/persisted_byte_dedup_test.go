@@ -51,11 +51,11 @@ func TestPersistedByteDedupSelectedProbes(t *testing.T) {
 					return key
 				}
 				data := vector.NewVec(oid.ToType(), common.DefaultAllocator)
-				defer containers.ReleaseVector(data)
+				defer vector.ReleaseVector(data)
 				keys := vector.NewVec(oid.ToType(), common.DefaultAllocator)
-				defer containers.ReleaseVector(keys)
+				defer vector.ReleaseVector(keys)
 				rows := vector.NewVec(objectio.RowidType, common.DefaultAllocator)
-				defer containers.ReleaseVector(rows)
+				defer vector.ReleaseVector(rows)
 				loader := &commitTSLoader{loaded: true}
 				defer loader.close()
 				loader.commitTS = vector.NewVec(types.T_TS.ToType(), common.DefaultAllocator)
@@ -155,7 +155,7 @@ func TestPersistedByteDedupProbePaths(t *testing.T) {
 		for _, warmup := range []int{0, 32} {
 			t.Run(fmt.Sprintf("%s/warmup=%d", tc.name, warmup), func(t *testing.T) {
 				data := vector.NewVec(types.T_varchar.ToType(), common.DefaultAllocator)
-				defer containers.ReleaseVector(data)
+				defer vector.ReleaseVector(data)
 				for i := 0; i < 65; i++ {
 					key := filler
 					if i < 7 {
@@ -167,9 +167,9 @@ func TestPersistedByteDedupProbePaths(t *testing.T) {
 					data.MustAppendValue(key, tc.empty && i == 6)
 				}
 				keys := vector.NewVec(types.T_varchar.ToType(), common.DefaultAllocator)
-				defer containers.ReleaseVector(keys)
+				defer vector.ReleaseVector(keys)
 				rows := vector.NewVec(objectio.RowidType, common.DefaultAllocator)
-				defer containers.ReleaseVector(rows)
+				defer vector.ReleaseVector(rows)
 				for i := 0; i <= warmup; i++ {
 					key := []byte("absent")
 					if i == warmup && !tc.miss {
@@ -187,7 +187,7 @@ func TestPersistedByteDedupProbePaths(t *testing.T) {
 				loads := 0
 				loader := &commitTSLoader{}
 				defer loader.close()
-				loader.load = func() (containers.Vector, containers.Vector, error) {
+				loader.load = func() (*vector.Vector, *vector.Vector, error) {
 					loads++
 					if tc.loadErr != nil {
 						return nil, nil, tc.loadErr
@@ -264,11 +264,11 @@ func BenchmarkPersistedByteDedup(b *testing.B) {
 	} {
 		b.Run(fmt.Sprintf("rows=%d/probes=%d/bytes=%d/miss=%t", shape.rows, shape.probes, shape.width, shape.miss), func(b *testing.B) {
 			data := vector.NewVec(types.T_varchar.ToType(), common.DefaultAllocator)
-			b.Cleanup(func() { containers.ReleaseVector(data) })
+			b.Cleanup(func() { vector.ReleaseVector(data) })
 			keys := vector.NewVec(types.T_varchar.ToType(), common.DefaultAllocator)
-			b.Cleanup(func() { containers.ReleaseVector(keys) })
+			b.Cleanup(func() { vector.ReleaseVector(keys) })
 			rows := vector.NewVec(objectio.RowidType, common.DefaultAllocator)
-			b.Cleanup(func() { containers.ReleaseVector(rows) })
+			b.Cleanup(func() { vector.ReleaseVector(rows) })
 			loader := &commitTSLoader{loaded: true}
 			b.Cleanup(loader.close)
 			loader.commitTS = vector.NewVec(types.T_TS.ToType(), common.DefaultAllocator)
@@ -305,7 +305,7 @@ func TestPersistedByteDedupConstantBlock(t *testing.T) {
 	for _, nullBlock := range []bool{false, true} {
 		t.Run(fmt.Sprintf("null=%t", nullBlock), func(t *testing.T) {
 			key := []byte("pk")
-			var data containers.Vector
+			var data *vector.Vector
 			if nullBlock {
 				data = vector.NewConstNull(types.T_varchar.ToType(), 65, common.DefaultAllocator)
 				key = nil
@@ -314,12 +314,12 @@ func TestPersistedByteDedupConstantBlock(t *testing.T) {
 				data, err = vector.NewConstBytes(types.T_varchar.ToType(), key, 65, common.DefaultAllocator)
 				require.NoError(t, err)
 			}
-			defer containers.ReleaseVector(data)
+			defer vector.ReleaseVector(data)
 			keys, err := vector.NewConstBytes(types.T_varchar.ToType(), key, 33, common.DefaultAllocator)
 			require.NoError(t, err)
-			defer containers.ReleaseVector(keys)
+			defer vector.ReleaseVector(keys)
 			rows := vector.NewVec(objectio.RowidType, common.DefaultAllocator)
-			defer containers.ReleaseVector(rows)
+			defer vector.ReleaseVector(rows)
 			for range 33 {
 				rows.MustAppendValue(nil, true)
 			}

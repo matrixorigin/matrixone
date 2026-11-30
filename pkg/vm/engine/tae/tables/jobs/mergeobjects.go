@@ -219,7 +219,7 @@ func (task *mergeObjectsTask) GetSortKeyType() types.Type {
 // impl DisposableVecPool
 func (task *mergeObjectsTask) GetVector(typ *types.Type) (*vector.Vector, func()) {
 	v := task.rt.VectorPool.Transient.GetVector(typ)
-	return v, func() { containers.ReleaseVector(v) }
+	return v, func() { vector.ReleaseVector(v) }
 }
 
 func (task *mergeObjectsTask) GetMPool() *mpool.MPool {

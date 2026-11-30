@@ -21,6 +21,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
@@ -225,7 +226,7 @@ func TestHidden2(t *testing.T) {
 	err := rel.Append(context.Background(), bats[0])
 	{
 		blk := testutil.GetOneObject(rel)
-		var hidden containers.Vector
+		var hidden *vector.Vector
 		for _, def := range schema.ColDefs {
 			var view *batch.BatchWithDeletes
 			err := blk.Scan(ctx, &view, 0, []int{def.Idx}, common.DefaultAllocator)
@@ -265,7 +266,7 @@ func TestHidden2(t *testing.T) {
 	txn, rel = testutil.GetDefaultRelation(t, tae, schema.Name)
 	{
 		blk := testutil.GetOneObject(rel)
-		var hidden containers.Vector
+		var hidden *vector.Vector
 		for _, def := range schema.ColDefs {
 			var view *batch.BatchWithDeletes
 			err := blk.Scan(ctx, &view, 0, []int{def.Idx}, common.DefaultAllocator)

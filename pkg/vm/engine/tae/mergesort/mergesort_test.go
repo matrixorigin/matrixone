@@ -44,11 +44,11 @@ func TestSort1(t *testing.T) {
 		for i := 0; i < 10; i++ {
 			vec2.MustAppendValue(vec.GetValue(i), vec.IsNull(uint64(i)))
 		}
-		vecs := []containers.Vector{vec, vec2}
+		vecs := []*vector.Vector{vec, vec2}
 		_, _ = SortBlockColumns(vecs, 0, pool)
 		require.True(t, vecs[0].Equal(vecs[1]), vecType)
-		containers.ReleaseVector(vec)
-		containers.ReleaseVector(vec2)
+		vector.ReleaseVector(vec)
+		vector.ReleaseVector(vec2)
 	}
 
 	// sort null
@@ -60,11 +60,11 @@ func TestSort1(t *testing.T) {
 		for i := 0; i < 10; i++ {
 			vec2.MustAppendValue(vec.GetValue(i), vec.IsNull(uint64(i)))
 		}
-		vecs := []containers.Vector{vec, vec2}
+		vecs := []*vector.Vector{vec, vec2}
 		_, _ = SortBlockColumns(vecs, 0, mocks.GetTestVectorPool())
 		require.True(t, vecs[0].Equal(vecs[1]), vecType)
-		containers.ReleaseVector(vec)
-		containers.ReleaseVector(vec2)
+		vector.ReleaseVector(vec)
+		vector.ReleaseVector(vec2)
 	}
 }
 func TestSort2(t *testing.T) {
@@ -72,10 +72,10 @@ func TestSort2(t *testing.T) {
 	for _, vecType := range vecTypes {
 		vec := testutils.MockVector(vecType, 10000, false, nil)
 		t0 := time.Now()
-		vecs := []containers.Vector{vec}
+		vecs := []*vector.Vector{vec}
 		_, _ = SortBlockColumns(vecs, 0, mocks.GetTestVectorPool())
 		t.Logf("%-20v takes %v", vecType.String(), time.Since(t0))
-		containers.ReleaseVector(vec)
+		vector.ReleaseVector(vec)
 	}
 }
 
@@ -84,7 +84,7 @@ func TestSortBlockColumns(t *testing.T) {
 	vec.MustAppendValue([]byte("b"), false)
 	vec.MustAppendValue([]byte("c"), false)
 	vec.MustAppendValue([]byte("a"), false)
-	vecSlice := []containers.Vector{vec}
+	vecSlice := []*vector.Vector{vec}
 
 	columns, err := SortBlockColumns(vecSlice, 0, mocks.GetTestVectorPool())
 	require.NoError(t, err)
@@ -96,7 +96,7 @@ func TestSortBlockColumns(t *testing.T) {
 	vecWithNull.MustAppendValue(int32(2), true)
 	vecWithNull.MustAppendValue(int32(3), false)
 
-	vecSlice = []containers.Vector{vecWithNull}
+	vecSlice = []*vector.Vector{vecWithNull}
 	columns, err = SortBlockColumns(vecSlice, 0, mocks.GetTestVectorPool())
 	require.NoError(t, err)
 	require.Equal(t, []int64{1, 0, 2}, columns)
@@ -117,13 +117,13 @@ func TestJSONClusterKeyPreservesPhysicalOrderThroughWriteAndMerge(t *testing.T) 
 	for _, value := range []string{"0", "1", "false", "true"} {
 		input.MustAppendValue(rawJSON(value), false)
 	}
-	columns, err := SortBlockColumns([]containers.Vector{input}, 0, pool)
+	columns, err := SortBlockColumns([]*vector.Vector{input}, 0, pool)
 	require.NoError(t, err)
 	require.Equal(t, []int64{3, 2, 0, 1}, columns)
 	require.Equal(t,
 		[][]byte{rawJSON("true"), rawJSON("false"), rawJSON("0"), rawJSON("1")},
 		vector.InefficientMustBytesCol(input))
-	containers.ReleaseVector(input)
+	vector.ReleaseVector(input)
 
 	oldObject := batch.NewBatchWithDeletes(0)
 	oldVector := vector.NewVec(types.T_json.ToType(), common.DefaultAllocator)
@@ -172,7 +172,7 @@ func TestJSONClusterKeyPreservesDivergentLegacyArrayOrderThroughWriteAndMerge(t 
 	newInput := vector.NewVec(types.T_json.ToType(), common.DefaultAllocator)
 	newInput.MustAppendValue(hundred, false)
 	newInput.MustAppendValue(zeroZero, false)
-	columns, err := SortBlockColumns([]containers.Vector{newInput}, 0, pool)
+	columns, err := SortBlockColumns([]*vector.Vector{newInput}, 0, pool)
 	require.NoError(t, err)
 	require.Equal(t, []int64{1, 0}, columns)
 	require.Equal(t, [][]byte{zeroZero, hundred},
@@ -246,10 +246,10 @@ func BenchmarkSortBlockColumns(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		b.StopTimer()
-		var vecs []containers.Vector
+		var vecs []*vector.Vector
 		for _, vecType := range vecTypes {
 			vec := testutils.MockVector(vecType, 10000, false, nil)
-			vecs = []containers.Vector{vec}
+			vecs = []*vector.Vector{vec}
 		}
 		b.StartTimer()
 		_, _ = SortBlockColumns(vecs, 0, mocks.GetTestVectorPool())
@@ -414,7 +414,7 @@ func TestReshapeBatches1(t *testing.T) {
 		containers.UpdateValue(vec2, uint32(rand.Intn(6)), nil, true, vec2.MPool())
 		t.Log(vec)
 		t.Log(vec2)
-		vecs := []containers.Vector{vec, vec2}
+		vecs := []*vector.Vector{vec, vec2}
 
 		inputBatches := make([]*batch.BatchWithDeletes, 2)
 		for i := range inputBatches {
@@ -438,7 +438,7 @@ func TestReshapeBatches3(t *testing.T) {
 	for _, vecType := range vecTypes {
 		vec := testutils.MockVector(vecType, 50000, false, nil)
 		vec2 := testutils.MockVector(vecType, 50000, false, nil)
-		vecs := []containers.Vector{vec, vec2}
+		vecs := []*vector.Vector{vec, vec2}
 		inputBatches := make([]*batch.BatchWithDeletes, 2)
 		for i := range inputBatches {
 			bat := batch.NewBatchWithDeletes(0)

@@ -20,6 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/require"
@@ -28,7 +29,7 @@ import (
 // collectRows iterates vec[start, start+length) with an untyped op, checks
 // each value against src at row+bias, and returns the visited rows.
 func collectRows(
-	t *testing.T, vec, src containers.Vector, bias, start, length int, sels *nulls.Nulls,
+	t *testing.T, vec, src *vector.Vector, bias, start, length int, sels *nulls.Nulls,
 ) []int {
 	rows := []int{}
 	op := func(v any, isNull bool, row int) error {
@@ -75,7 +76,7 @@ func TestForeachVectorWindowSelections(t *testing.T) {
 				got := collectRows(t, vec, vec, 0, c.start, c.length, c.sels)
 				require.Equal(t, c.want, got, "%s nullable=%v %s", typ.String(), nullable, c.name)
 			}
-			containers.ReleaseVector(vec)
+			vector.ReleaseVector(vec)
 		}
 	}
 }
@@ -102,7 +103,7 @@ func TestForeachVectorWindowOnView(t *testing.T) {
 			require.Equal(t, []int{6}, collectRows(t, view, vec, bias, 3, 4, sels), name)
 			require.Equal(t, []int{}, collectRows(t, view, vec, bias, 3, 3, sels), name)
 		}
-		containers.ReleaseVector(vec)
+		vector.ReleaseVector(vec)
 	}
 }
 
@@ -115,7 +116,7 @@ func TestForeachVectorWindowTypedSelections(t *testing.T) {
 	sels.Add(2, 6)
 
 	ints := testutils.MockVector(types.T_int64.ToType(), 10, false, nil)
-	defer containers.ReleaseVector(ints)
+	defer vector.ReleaseVector(ints)
 	var intRows []int
 	require.NoError(t, containers.ForeachVectorWindow(ints, 1, 8, func(v int64, _ bool, row int) error {
 		intRows = append(intRows, row)
@@ -125,7 +126,7 @@ func TestForeachVectorWindowTypedSelections(t *testing.T) {
 	require.Equal(t, []int{2, 6}, intRows)
 
 	strs := testutils.MockVector(types.T_varchar.ToType(), 10, false, nil)
-	defer containers.ReleaseVector(strs)
+	defer vector.ReleaseVector(strs)
 	var strRows []int
 	require.NoError(t, containers.ForeachVectorWindow(strs, 3, 7, func(v []byte, _ bool, row int) error {
 		strRows = append(strRows, row)

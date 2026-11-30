@@ -19,7 +19,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/require"
 )
@@ -34,11 +34,11 @@ func TestARTIndexNumeric(t *testing.T) {
 	_, err = idx.Search(types.EncodeInt32(&val))
 	require.Error(t, err)
 
-	var vecs []containers.Vector
+	var vecs []*vector.Vector
 	for i := 0; i < 10; i++ {
 		vec := testutils.MockVector2(typ, 100, i*100)
 		vecs = append(vecs, vec)
-		defer containers.ReleaseVector(vec)
+		defer vector.ReleaseVector(vec)
 	}
 
 	val = int32(55)
@@ -95,11 +95,11 @@ func TestArtIndexString(t *testing.T) {
 	_, err = idx.Search([]byte(strconv.Itoa(0)))
 	require.Error(t, err)
 
-	var vecs []containers.Vector
+	var vecs []*vector.Vector
 	for i := 0; i < 10; i++ {
 		vec := testutils.MockVector2(typ, 100, i*100)
 		vecs = append(vecs, vec)
-		defer containers.ReleaseVector(vec)
+		defer vector.ReleaseVector(vec)
 	}
 
 	_, err = idx.Search([]byte(strconv.Itoa(55)))

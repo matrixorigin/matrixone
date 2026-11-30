@@ -1923,7 +1923,7 @@ func (sm *SnapshotMeta) ReadMeta(ctx context.Context, name string, fs fileservic
 	defer bat.Close()
 	for i := range objectInfoSchemaAttr {
 		pkgVec := mobat.Vecs[i]
-		var vec containers.Vector
+		var vec *vector.Vector
 		if pkgVec.Length() == 0 {
 			vec = vector.NewVec(objectInfoSchemaTypes[i], common.DebugAllocator)
 		} else {
@@ -1950,7 +1950,7 @@ func (sm *SnapshotMeta) ReadMeta(ctx context.Context, name string, fs fileservic
 	defer deltaBat.Close()
 	for i := range objectInfoSchemaAttr {
 		pkgVec := moDeltaBat.Vecs[i]
-		var vec containers.Vector
+		var vec *vector.Vector
 		if pkgVec.Length() == 0 {
 			vec = vector.NewVec(objectInfoSchemaTypes[i], common.DebugAllocator)
 		} else {
@@ -1992,7 +1992,7 @@ func (sm *SnapshotMeta) ReadTableInfo(ctx context.Context, name string, fs files
 		if id == int(AObjectDelIdx) {
 			for i := range aObjectDelSchemaAttr {
 				pkgVec := mobat.Vecs[i]
-				var vec containers.Vector
+				var vec *vector.Vector
 				if pkgVec.Length() == 0 {
 					vec = vector.NewVec(aObjectDelSchemaTypes[i], common.DebugAllocator)
 				} else {
@@ -2005,7 +2005,7 @@ func (sm *SnapshotMeta) ReadTableInfo(ctx context.Context, name string, fs files
 		}
 		for i := range tableInfoSchemaAttr {
 			pkgVec := mobat.Vecs[i]
-			var vec containers.Vector
+			var vec *vector.Vector
 			if pkgVec.Length() == 0 {
 				vec = vector.NewVec(tableInfoSchemaTypes[i], common.DebugAllocator)
 			} else {

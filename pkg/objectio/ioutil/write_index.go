@@ -18,6 +18,7 @@ import (
 	hll "github.com/axiomhq/hyperloglog"
 	"github.com/cespare/xxhash/v2"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
@@ -46,7 +47,7 @@ func (b *ObjectColumnMetasBuilder) AddRowCnt(rows int) {
 	b.totalRow += uint32(rows)
 }
 
-func (b *ObjectColumnMetasBuilder) InspectVector(idx int, vec containers.Vector, isPK bool) {
+func (b *ObjectColumnMetasBuilder) InspectVector(idx int, vec *vector.Vector, isPK bool) {
 	nulls := 0
 	if vec.HasNull() {
 		nulls = vec.NullCount()

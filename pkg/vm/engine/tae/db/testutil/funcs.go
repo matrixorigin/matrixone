@@ -694,8 +694,8 @@ func GetSingleSortKeyValue(bat *batch.BatchWithDeletes, schema *catalog.Schema, 
 
 func MockCNDeleteInS3(
 	fs fileservice.FileService,
-	rowIDVec containers.Vector,
-	pkVec containers.Vector,
+	rowIDVec *vector.Vector,
+	pkVec *vector.Vector,
 	schema *catalog.Schema,
 	txn txnif.AsyncTxn,
 ) (stats objectio.ObjectStats, err error) {

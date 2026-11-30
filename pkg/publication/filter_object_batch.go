@@ -229,7 +229,7 @@ func convertObjectToBatch(
 
 	// Step 4: Read column data from ALL blocks and merge
 	// Initialize vectors for each column
-	vecs := make([]containers.Vector, len(cols))
+	vecs := make([]*vector.Vector, len(cols))
 	for i, typ := range typs {
 		vecs[i] = vector.NewVec(typ, mp)
 	}
@@ -238,7 +238,7 @@ func convertObjectToBatch(
 		if !ownershipTransferred {
 			for _, vec := range vecs {
 				if vec != nil {
-					containers.ReleaseVector(vec)
+					vector.ReleaseVector(vec)
 				}
 			}
 		}

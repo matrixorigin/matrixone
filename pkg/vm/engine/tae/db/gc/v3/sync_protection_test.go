@@ -23,7 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -32,9 +31,9 @@ import (
 // buildTestBF creates a BloomFilter from object names and returns base64 encoded data
 // Uses index.BloomFilter (xorfilter based) which is deterministic across processes
 func buildTestBF(t *testing.T, objects []string) string {
-	// Create a containers.Vector with all object names
+	// Create a vector with all object names
 	vec := vector.NewVec(types.T_varchar.ToType(), common.DefaultAllocator)
-	defer containers.ReleaseVector(vec)
+	defer vector.ReleaseVector(vec)
 
 	for _, obj := range objects {
 		vec.MustAppendValue([]byte(obj), false)

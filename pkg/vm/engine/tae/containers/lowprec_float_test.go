@@ -99,7 +99,7 @@ func TestLowPrecisionFloatVectorGetUpdate(t *testing.T) {
 		require.Equal(t, tc.one, vec.GetValue(1), tc.oid.String())
 		UpdateValue(vec, uint32(0), nil, true, vec.MPool())
 		require.True(t, vec.IsNull(0), tc.oid.String())
-		ReleaseVector(vec)
+		vector.ReleaseVector(vec)
 	}
 	require.Zero(t, mp.CurrNB())
 }

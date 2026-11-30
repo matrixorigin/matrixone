@@ -29,7 +29,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	taecommon "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	driverEntry "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/driver/entry"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/driver/logservicedriver"
@@ -357,7 +356,7 @@ func genRecordWithCkpFiles(files []string, upstreamLsn uint64) (logservice.LogRe
 	for _, file := range files {
 		vec.MustAppendValue([]byte(file), false)
 	}
-	defer containers.ReleaseVector(vec)
+	defer vector.ReleaseVector(vec)
 	buf, err := vec.MarshalBinary()
 	if err != nil {
 		return logservice.LogRecord{}, err

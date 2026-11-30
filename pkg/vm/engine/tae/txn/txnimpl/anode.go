@@ -24,7 +24,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 )
 
@@ -160,14 +159,14 @@ func (n *anode) FillPhyAddrColumn(startRow, length uint32) (err error) {
 		&blkID, startRow, length,
 		col.MPool(),
 	); err != nil {
-		containers.ReleaseVector(col)
+		cnvector.ReleaseVector(col)
 		return
 	}
 	dst := n.data.Vecs[n.table.GetLocalSchema(n.isTombstone).PhyAddrKey.Idx]
 	if col.Length() > 0 {
 		err = dst.UnionBatch(col, 0, col.Length(), nil, dst.MPool())
 	}
-	containers.ReleaseVector(col)
+	cnvector.ReleaseVector(col)
 	return
 }
 
@@ -200,7 +199,7 @@ func (n *anode) PrintDeletes() string {
 	return nulls.String(n.data.Deletes)
 }
 
-func (n *anode) WindowColumn(start, end uint32, pos int) (vec containers.Vector, err error) {
+func (n *anode) WindowColumn(start, end uint32, pos int) (vec *cnvector.Vector, err error) {
 	data := n.data
 	deletes := data.WindowDeletes(int(start), int(end-start))
 	if deletes != nil {

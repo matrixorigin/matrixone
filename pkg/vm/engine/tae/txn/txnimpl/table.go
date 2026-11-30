@@ -440,7 +440,7 @@ func (tbl *txnTable) TransferDeletes(
 			v2.TxnS3TombstoneTransferStatsCounter.Add(float64(sel.Count()))
 			iter := sel.Iterator()
 			pkType := &tbl.GetLocalSchema(false).GetPrimaryKey().Type
-			transferFn := func(pkVec, rowIDVec containers.Vector) (err error) {
+			transferFn := func(pkVec, rowIDVec *vector.Vector) (err error) {
 				rowids := vector.MustFixedColWithTypeCheck[types.Rowid](rowIDVec)
 				for i := 0; i < rowIDVec.Length(); i++ {
 					rowID := rowids[i]
@@ -699,12 +699,12 @@ func (tbl *txnTable) recurTransferDelete(
 	)
 	if err == nil {
 		pkVec := tbl.store.rt.VectorPool.Small.GetVector(pkType)
-		defer containers.ReleaseVector(pkVec)
+		defer vector.ReleaseVector(pkVec)
 		if err = vector.AppendAny(pkVec, pk, false, pkVec.MPool()); err != nil {
 			return err
 		}
 		rowIDVec := tbl.store.rt.VectorPool.Small.GetVector(&objectio.RowidType)
-		defer containers.ReleaseVector(rowIDVec)
+		defer vector.ReleaseVector(rowIDVec)
 		rowID := types.NewRowid(&newID.BlockID, offset)
 		if err = vector.AppendFixed(rowIDVec, rowID, false, rowIDVec.MPool()); err != nil {
 			return err
@@ -1226,7 +1226,7 @@ func (tbl *txnTable) newTransferredTombstoneCleanupContext() (context.Context, c
 	)
 }
 
-func (tbl *txnTable) dedup(ctx context.Context, pk containers.Vector, isTombstone bool) (err error) {
+func (tbl *txnTable) dedup(ctx context.Context, pk *vector.Vector, isTombstone bool) (err error) {
 	dedupType := tbl.store.txn.GetDedupType()
 	if !dedupType.SkipWorkSpace() {
 		//do PK deduplication check against txn's work space.
@@ -1264,7 +1264,7 @@ func (tbl *txnTable) Append(ctx context.Context, data *batch.BatchWithDeletes) (
 	_, err = tbl.dataTable.tableSpace.Append(data)
 	return
 }
-func (tbl *txnTable) AddDataFiles(ctx context.Context, stats containers.Vector) (err error) {
+func (tbl *txnTable) AddDataFiles(ctx context.Context, stats *vector.Vector) (err error) {
 	return containers.ForeachVectorWindow(stats, 0, stats.Length(), nil, func(v any, isNull bool, row int) error {
 		s := objectio.ObjectStats(v.([]byte))
 		return tbl.addObjsWithMetaLoc(ctx, s, false)
@@ -1300,7 +1300,7 @@ func (tbl *txnTable) GetByFilter(
 	}
 	pkType := &tbl.dataTable.schema.GetPrimaryKey().Type
 	pks := tbl.store.rt.VectorPool.Small.GetVector(pkType)
-	defer containers.ReleaseVector(pks)
+	defer vector.ReleaseVector(pks)
 	if err = vector.AppendAny(pks, filter.Val, false, pks.MPool()); err != nil {
 		return
 	}
@@ -1325,7 +1325,7 @@ func (tbl *txnTable) GetByFilter(
 	if err != nil {
 		return
 	}
-	defer containers.ReleaseVector(rowIDs)
+	defer vector.ReleaseVector(rowIDs)
 	if rowIDs.IsNull(0) {
 		err = moerr.NewNotFoundNoCtx()
 		return
@@ -1348,7 +1348,7 @@ func (tbl *txnTable) GetByFilter(
 
 func (tbl *txnTable) waitTombstoneRowsCommittedBefore(
 	ts types.TS,
-	rowIDs containers.Vector,
+	rowIDs *vector.Vector,
 	rowIDsZM index.ZM,
 ) (waited bool) {
 	// Resolve catalog-level creation/deletion first. The per-object wait below
@@ -1508,14 +1508,14 @@ func (tbl *txnTable) PrePrepareDedup(ctx context.Context, isTombstone bool, phas
 		zm = index.NewZM(pkType.Oid, pkType.Scale)
 	}
 	if err = index.BatchUpdateZM(zm, pkVec); err != nil {
-		containers.ReleaseVector(pkVec)
+		vector.ReleaseVector(pkVec)
 		return err
 	}
 	if err = tbl.DoPrecommitDedupByPK(pkVec, zm, isTombstone, phase, ts); err != nil {
-		containers.ReleaseVector(pkVec)
+		vector.ReleaseVector(pkVec)
 		return err
 	}
-	containers.ReleaseVector(pkVec)
+	vector.ReleaseVector(pkVec)
 	baseTable.dedupTS = ts
 	return
 }
@@ -1525,7 +1525,7 @@ func (tbl *txnTable) PrePrepareDedup(ctx context.Context, isTombstone bool, phas
 // 2. It is called when appending data into this table.
 func (tbl *txnTable) DedupSnapByPK(
 	ctx context.Context,
-	keys containers.Vector,
+	keys *vector.Vector,
 	isTombstone bool,
 ) (err error) {
 	r := trace.StartRegion(ctx, "DedupSnapByPK")
@@ -1550,7 +1550,7 @@ func (tbl *txnTable) DedupSnapByPK(
 	if err != nil {
 		return
 	}
-	defer containers.ReleaseVector(rowIDs)
+	defer vector.ReleaseVector(rowIDs)
 	for i := 0; i < rowIDs.Length(); i++ {
 		colName := tbl.getBaseTable(isTombstone).schema.GetPrimaryKey().Name
 		if !rowIDs.IsNull(uint64(i)) {
@@ -1573,7 +1573,7 @@ func (tbl *txnTable) DedupSnapByPK(
 	return
 }
 
-func markDeletedRow(rows containers.Vector, row int) error {
+func markDeletedRow(rows *vector.Vector, row int) error {
 	mask := rows.GetNulls()
 	if err := nulls.TryExpand(mask, row+1); err != nil {
 		return err
@@ -1589,13 +1589,13 @@ func (tbl *txnTable) findDeletesForCandidates(
 	metricPhase string,
 ) error {
 	combined := tbl.store.rt.VectorPool.Small.GetVector(&objectio.RowidType)
-	defer containers.ReleaseVector(combined)
+	defer vector.ReleaseVector(combined)
 	type candidateRef struct {
-		rows  containers.Vector
+		rows  *vector.Vector
 		index int
 	}
 	refs := make([]candidateRef, 0)
-	appendCandidates := func(rows containers.Vector, byKey [][]int) error {
+	appendCandidates := func(rows *vector.Vector, byKey [][]int) error {
 		for _, indexes := range byKey {
 			for _, index := range indexes {
 				isNull := rows.IsNull(uint64(index))
@@ -1657,7 +1657,7 @@ candidates:
 */
 func (tbl *txnTable) findDeletes(
 	ctx context.Context,
-	rowIDs containers.Vector,
+	rowIDs *vector.Vector,
 	from, to types.TS,
 	metricPhase string,
 ) (err error) {
@@ -1737,7 +1737,7 @@ retryScan:
 //  3. we should make this function run quickly as soon as possible.
 //     TODO::it would be used to do deduplication with the logtail.
 func (tbl *txnTable) DoPrecommitDedupByPK(
-	pks containers.Vector,
+	pks *vector.Vector,
 	pksZM index.ZM,
 	isTombstone bool,
 	phase string,
@@ -1750,12 +1750,12 @@ func (tbl *txnTable) DoPrecommitDedupByPK(
 		if base.dedupTS.IsEmpty() {
 			base.dedupTS = tbl.store.txn.GetStartTS()
 		}
-		var rowIDs containers.Vector
+		var rowIDs *vector.Vector
 		rowIDs, err = base.incrementalGetRowsByPK(tbl.store.ctx, pks, base.dedupTS.Next(), ts, metricPhase)
 		if err != nil {
 			return
 		}
-		defer containers.ReleaseVector(rowIDs)
+		defer vector.ReleaseVector(rowIDs)
 		if !isTombstone {
 			err = tbl.findDeletes(tbl.store.ctx, rowIDs, base.dedupTS.Next(), now, metricPhase)
 			if err != nil {
@@ -1841,7 +1841,7 @@ func (tbl *txnTable) DoPrecommitDedupByNode(ctx context.Context, stats objectio.
 	}
 
 	for _, loc := range metaLocs {
-		var vectors []containers.Vector
+		var vectors []*vector.Vector
 		var closeFunc func()
 		vectors, closeFunc, err = ioutil.LoadColumns2(
 			ctx,
@@ -1858,8 +1858,8 @@ func (tbl *txnTable) DoPrecommitDedupByNode(ctx context.Context, stats objectio.
 		}
 		pks := vectors[0]
 		defer closeFunc()
-		defer containers.ReleaseVector(pks)
-		var rowIDs containers.Vector
+		defer vector.ReleaseVector(pks)
+		var rowIDs *vector.Vector
 		now := tbl.store.rt.Now()
 		if base.dedupTS.IsEmpty() {
 			base.dedupTS = tbl.store.txn.GetStartTS()
@@ -1868,7 +1868,7 @@ func (tbl *txnTable) DoPrecommitDedupByNode(ctx context.Context, stats objectio.
 		if err != nil {
 			return
 		}
-		defer containers.ReleaseVector(rowIDs)
+		defer vector.ReleaseVector(rowIDs)
 		if !isTombstone {
 			err = tbl.findDeletes(ctx, rowIDs, base.dedupTS, now, metricPhase)
 		}
@@ -1893,7 +1893,7 @@ func (tbl *txnTable) getSchema(isTombstone bool) *catalog.Schema {
 		return tbl.dataTable.schema
 	}
 }
-func (tbl *txnTable) DedupWorkSpace(key containers.Vector, isTombstone bool) (err error) {
+func (tbl *txnTable) DedupWorkSpace(key *vector.Vector, isTombstone bool) (err error) {
 	if tbl.getBaseTable(isTombstone) == nil {
 		return nil
 	}
@@ -1916,7 +1916,7 @@ func (tbl *txnTable) DedupWorkSpace(key containers.Vector, isTombstone bool) (er
 	}
 }
 
-func (tbl *txnTable) DoBatchDedup(key containers.Vector) (err error) {
+func (tbl *txnTable) DoBatchDedup(key *vector.Vector) (err error) {
 	index := NewSimpleTableIndex()
 	//Check whether primary key is duplicated.
 	if err = index.BatchInsert(
@@ -2191,7 +2191,7 @@ func (tbl *txnTable) RangeDelete(
 	id *common.ID,
 	start,
 	end uint32,
-	pk containers.Vector,
+	pk *vector.Vector,
 	dt handle.DeleteType) (err error) {
 	if tbl.dataTable.tableSpace != nil && id.ObjectID().EQ(tbl.dataTable.tableSpace.entry.ID()) {
 		err = tbl.RangeDeleteLocalRows(start, end)
@@ -2201,7 +2201,7 @@ func (tbl *txnTable) RangeDelete(
 	for i := start; i <= end; i++ {
 		rowID := types.NewRowIDWithObjectIDBlkNumAndRowID(*id.ObjectID(), id.BlockID.Sequence(), i)
 		if err = vector.AppendFixed(rowIDVec, rowID, false, rowIDVec.MPool()); err != nil {
-			containers.ReleaseVector(rowIDVec)
+			vector.ReleaseVector(rowIDVec)
 			return
 		}
 	}
@@ -2209,8 +2209,8 @@ func (tbl *txnTable) RangeDelete(
 }
 
 func (tbl *txnTable) DeleteByPhyAddrKeys(
-	rowIDVec containers.Vector,
-	pk containers.Vector,
+	rowIDVec *vector.Vector,
+	pk *vector.Vector,
 	dt handle.DeleteType) (err error) {
 	var rowIDStr string
 	defer func() {
@@ -2252,7 +2252,7 @@ func (tbl *txnTable) DeleteByPhyAddrKeys(
 			rowIDStr = common.MoVectorToString(rowIDVec, 1)
 		}
 		// not close pk
-		containers.ReleaseVector(deleteBatch.Vecs[objectio.TombstoneAttr_Rowid_Idx])
+		vector.ReleaseVector(deleteBatch.Vecs[objectio.TombstoneAttr_Rowid_Idx])
 	}()
 	if tbl.tombstoneTable == nil {
 		tbl.tombstoneTable = newBaseTable(tbl.entry.GetLastestSchema(true), true, tbl)
@@ -2293,7 +2293,7 @@ func (tbl *txnTable) DeleteByPhyAddrKeys(
 }
 func (tbl *txnTable) contains(
 	ctx context.Context,
-	keys containers.Vector,
+	keys *vector.Vector,
 	keysZM index.ZM,
 ) (err error) {
 	if tbl.tombstoneTable == nil || tbl.tombstoneTable.tableSpace == nil {
@@ -2421,8 +2421,8 @@ func (tbl *txnTable) contains(
 	return nil
 }
 func (tbl *txnTable) createTombstoneBatch(
-	rowIDs containers.Vector,
-	pk containers.Vector) *batch.BatchWithDeletes {
+	rowIDs *vector.Vector,
+	pk *vector.Vector) *batch.BatchWithDeletes {
 	if pk.Length() != rowIDs.Length() {
 		panic(fmt.Sprintf("logic err, invalid pkVec length, pk length = %d, rowid length %d", pk.Length(), rowIDs.Length()))
 	}

@@ -34,7 +34,6 @@ import (
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
@@ -208,14 +207,14 @@ func (entry *flushTableTailEntry) collectDelsAndTransfer(
 	if entry.createdObjHandle == nil {
 		return
 	}
-	var rowIDVec, pkVec containers.Vector
+	var rowIDVec, pkVec *vector.Vector
 	pendingDels := make(transferredDeleteSet)
 	defer func() {
 		if rowIDVec != nil {
-			containers.ReleaseVector(rowIDVec)
+			vector.ReleaseVector(rowIDVec)
 		}
 		if pkVec != nil {
-			containers.ReleaseVector(pkVec)
+			vector.ReleaseVector(pkVec)
 		}
 	}()
 	for i, obj := range entry.aobjMetas {
@@ -275,8 +274,8 @@ func (entry *flushTableTailEntry) collectDelsAndTransfer(
 			}
 			if err != nil {
 				bat.Close()
-				containers.ReleaseVector(rowIDVec)
-				containers.ReleaseVector(pkVec)
+				vector.ReleaseVector(rowIDVec)
+				vector.ReleaseVector(pkVec)
 				return
 			}
 			pendingDels.add(rowid[i])

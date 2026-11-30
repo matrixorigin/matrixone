@@ -21,11 +21,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	apipb "github.com/matrixorigin/matrixone/pkg/pb/api"
 
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 type Relation interface {
@@ -40,7 +40,7 @@ type Relation interface {
 
 	DeleteByPhyAddrKey(key any) error
 	GetValueByPhyAddrKey(key any, col int) (any, bool, error)
-	DeleteByPhyAddrKeys(keys containers.Vector, pkVec containers.Vector, dt DeleteType) error
+	DeleteByPhyAddrKeys(keys *vector.Vector, pkVec *vector.Vector, dt DeleteType) error
 	RangeDelete(id *common.ID, start, end uint32, dt DeleteType) error
 	AddPersistedTombstoneFile(id *common.ID, stats objectio.ObjectStats) (ok bool, err error)
 	GetByFilter(ctx context.Context, filter *Filter) (id *common.ID, offset uint32, err error)
@@ -49,9 +49,9 @@ type Relation interface {
 	UpdateByFilter(ctx context.Context, filter *Filter, col uint16, v any, isNull bool) error
 	DeleteByFilter(ctx context.Context, filter *Filter) error
 
-	BatchDedup(col containers.Vector) error
+	BatchDedup(col *vector.Vector) error
 	Append(ctx context.Context, data *batch.BatchWithDeletes) error
-	AddDataFiles(ctx context.Context, stats containers.Vector) error
+	AddDataFiles(ctx context.Context, stats *vector.Vector) error
 
 	GetMeta() any
 	CreateObject(bool) (Object, error)

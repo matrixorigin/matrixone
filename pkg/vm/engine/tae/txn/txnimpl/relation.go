@@ -30,7 +30,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
@@ -161,7 +160,7 @@ func (h *txnRelation) GetMeta() any { return h.table.entry }
 // Schema return schema in txnTable, not the lastest schema in TableEntry
 func (h *txnRelation) Schema(isTombstone bool) any { return h.table.GetLocalSchema(isTombstone) }
 
-func (h *txnRelation) BatchDedup(col containers.Vector) error {
+func (h *txnRelation) BatchDedup(col *vector.Vector) error {
 	return h.Txn.GetStore().BatchDedup(h.table.entry.GetDB().ID, h.table.entry.GetID(), col)
 }
 
@@ -172,7 +171,7 @@ func (h *txnRelation) Append(ctx context.Context, data *batch.BatchWithDeletes) 
 	return h.Txn.GetStore().Append(ctx, h.table.entry.GetDB().ID, h.table.entry.GetID(), data)
 }
 
-func (h *txnRelation) AddDataFiles(ctx context.Context, stats containers.Vector) error {
+func (h *txnRelation) AddDataFiles(ctx context.Context, stats *vector.Vector) error {
 	return h.Txn.GetStore().AddDataFiles(
 		ctx,
 		h.table.entry.GetDB().ID,
@@ -256,7 +255,7 @@ func (h *txnRelation) UpdateByFilter(ctx context.Context, filter *handle.Filter,
 	schema := h.table.GetLocalSchema(false)
 	pkDef := schema.GetPrimaryKey()
 	pkVec := makeWorkspaceVector(pkDef.Type)
-	defer containers.ReleaseVector(pkVec)
+	defer vector.ReleaseVector(pkVec)
 	pkVal, _, err := h.table.GetValue(ctx, id, row, uint16(pkDef.Idx), true)
 	if err != nil {
 		return err
@@ -306,7 +305,7 @@ func (h *txnRelation) DeleteByFilter(ctx context.Context, filter *handle.Filter)
 	return h.RangeDelete(id, row, row, handle.DT_Normal)
 }
 
-func (h *txnRelation) DeleteByPhyAddrKeys(keys containers.Vector, pkVec containers.Vector, dt handle.DeleteType) (err error) {
+func (h *txnRelation) DeleteByPhyAddrKeys(keys *vector.Vector, pkVec *vector.Vector, dt handle.DeleteType) (err error) {
 	if err := h.Txn.GetStore().WantWrite("DeleteByPhyAddrKeys"); err != nil {
 		return err
 	}
@@ -331,7 +330,7 @@ func (h *txnRelation) DeleteByPhyAddrKey(key any) error {
 	schema := h.table.GetLocalSchema(false)
 	pkDef := schema.GetPrimaryKey()
 	pkVec := makeWorkspaceVector(pkDef.Type)
-	defer containers.ReleaseVector(pkVec)
+	defer vector.ReleaseVector(pkVec)
 	val, _, err := h.table.GetValue(h.table.store.ctx, id, row, uint16(pkDef.Idx), true)
 	if err != nil {
 		return err
@@ -349,7 +348,7 @@ func (h *txnRelation) RangeDelete(id *common.ID, start, end uint32, dt handle.De
 	schema := h.table.GetLocalSchema(false)
 	pkDef := schema.GetPrimaryKey()
 	pkVec := h.table.store.rt.VectorPool.Small.GetVector(&pkDef.Type)
-	defer containers.ReleaseVector(pkVec)
+	defer vector.ReleaseVector(pkVec)
 	for row := start; row <= end; row++ {
 		pkVal, _, err := h.table.GetValue(h.table.store.GetContext(), id, row, uint16(pkDef.Idx), true)
 		if err != nil {

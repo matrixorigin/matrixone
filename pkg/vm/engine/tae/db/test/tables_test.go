@@ -26,7 +26,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
@@ -218,7 +217,7 @@ func TestTxn4(t *testing.T) {
 		database, _ := txn.CreateDatabase("db", "", "")
 		rel, _ := database.CreateRelation(schema)
 		pk := vector.NewVec(schema.GetSingleSortKey().Type, common.DefaultAllocator)
-		defer containers.ReleaseVector(pk)
+		defer vector.ReleaseVector(pk)
 		for _, v := range []int32{1, 2, 1} {
 			pk.MustAppendValue(v, false)
 		}
@@ -437,9 +436,9 @@ func TestFlushAblkMerge(t *testing.T) {
 	// col3Data := []int64{2, 9, 11, 13, 15, 1, 4, 7, 10, 14, 3, 5, 6, 8, 12}
 	pkData := []int32{2, 9, 11, 13, 15, 1, 4, 7, 10, 14, 3, 5, 6, 8, 12}
 	pk := vector.NewVec(schema.GetSingleSortKey().Type, common.DefaultAllocator)
-	defer containers.ReleaseVector(pk)
+	defer vector.ReleaseVector(pk)
 	col3 := vector.NewVec(schema.ColDefs[3].Type, common.DefaultAllocator)
-	defer containers.ReleaseVector(col3)
+	defer vector.ReleaseVector(col3)
 	mapping := make(map[int32]int64)
 	for i, v := range pkData {
 		pk.MustAppendValue(v, false)
@@ -568,8 +567,8 @@ func TestMergeBlocks2(t *testing.T) {
 		assert.Nil(t, err)
 		assert.Nil(t, txn.Commit(context.Background()))
 	}
-	containers.ReleaseVector(pk)
-	containers.ReleaseVector(col3)
+	vector.ReleaseVector(pk)
+	vector.ReleaseVector(col3)
 	bat.Close()
 	start := time.Now()
 	testutils.WaitExpect(2000, func() bool {

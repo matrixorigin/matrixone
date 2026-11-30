@@ -20,7 +20,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 type EntryState int8
@@ -79,7 +78,7 @@ func GetTombstoneSchema(objectSchema *Schema) *Schema {
 
 // rowid, pk
 // used in range delete
-func NewTombstoneBatchWithPKVector(pkVec, rowIDVec containers.Vector, mp *mpool.MPool) *batch.BatchWithDeletes {
+func NewTombstoneBatchWithPKVector(pkVec, rowIDVec *vector.Vector, mp *mpool.MPool) *batch.BatchWithDeletes {
 	bat := batch.NewBatchWithDeletes(2)
 	bat.AddVector(rowIDVec)
 	bat.AddVector(pkVec)

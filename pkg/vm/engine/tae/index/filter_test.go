@@ -23,7 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/require"
 )
@@ -31,7 +30,7 @@ import (
 func TestStaticFilterNumeric(t *testing.T) {
 	typ := types.T_int32.ToType()
 	data := testutils.MockVector2(typ, 40000, 0)
-	defer containers.ReleaseVector(data)
+	defer vector.ReleaseVector(data)
 	sf, err := NewBloomFilter(data, nil, nil, nil)
 	require.NoError(t, err)
 	var positive *nulls.Nulls
@@ -55,14 +54,14 @@ func TestStaticFilterNumeric(t *testing.T) {
 	})
 
 	query := testutils.MockVector2(typ, 2000, 1000)
-	defer containers.ReleaseVector(query)
+	defer vector.ReleaseVector(query)
 	exist, positive, err = sf.MayContainsAnyKeys(query, bitmapTestMP)
 	require.NoError(t, err)
 	require.Equal(t, 2000, positive.Count())
 	require.True(t, exist)
 
 	query = testutils.MockVector2(typ, 20000, 40000)
-	defer containers.ReleaseVector(query)
+	defer vector.ReleaseVector(query)
 	_, positive, err = sf.MayContainsAnyKeys(query, bitmapTestMP)
 	require.NoError(t, err)
 	fpRate := float32(positive.Count()) / float32(20000)
@@ -73,14 +72,14 @@ func TestStaticFilterNumeric(t *testing.T) {
 	require.NoError(t, err)
 
 	vec := testutils.MockVector2(typ, 0, 0)
-	defer containers.ReleaseVector(vec)
+	defer vector.ReleaseVector(vec)
 	sf1, err := NewBloomFilter(vec, nil, nil, nil)
 	require.NoError(t, err)
 	err = sf1.Unmarshal(buf)
 	require.NoError(t, err)
 
 	query = testutils.MockVector2(typ, 40000, 0)
-	defer containers.ReleaseVector(query)
+	defer vector.ReleaseVector(query)
 	exist, positive, err = sf.MayContainsAnyKeys(query, bitmapTestMP)
 	require.NoError(t, err)
 	require.Equal(t, 40000, positive.Count())
@@ -90,7 +89,7 @@ func TestStaticFilterNumeric(t *testing.T) {
 func TestNewBinaryFuseFilter(t *testing.T) {
 	typ := types.T_uint32.ToType()
 	data := testutils.MockVector2(typ, 2000, 0)
-	defer containers.ReleaseVector(data)
+	defer vector.ReleaseVector(data)
 	_, err := NewBloomFilter(data, nil, nil, nil)
 	require.NoError(t, err)
 }
@@ -98,7 +97,7 @@ func TestNewBinaryFuseFilter(t *testing.T) {
 func BenchmarkCreateFilter(b *testing.B) {
 	rows := 1000
 	data := testutils.MockVector2(types.T_int64.ToType(), rows, 0)
-	defer containers.ReleaseVector(data)
+	defer vector.ReleaseVector(data)
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		NewBloomFilter(data, nil, nil, nil)
@@ -108,7 +107,7 @@ func BenchmarkCreateFilter(b *testing.B) {
 func BenchmarkHybridBloomFilter(b *testing.B) {
 	rows := 8192
 	data := testutils.MockVector(types.T_Rowid.ToType(), rows, true, nil)
-	defer containers.ReleaseVector(data)
+	defer vector.ReleaseVector(data)
 
 	prefixFn := func(in []byte) []byte {
 		return in
@@ -173,7 +172,7 @@ func TestHybridBloomFilter(t *testing.T) {
 	blk3_2 := types.NewBlockidWithObjectID(&obj3, 2)
 	blk3_3 := types.NewBlockidWithObjectID(&obj3, 3)
 	rowids := vector.NewVec(types.T_Rowid.ToType(), common.DefaultAllocator)
-	defer containers.ReleaseVector(rowids)
+	defer vector.ReleaseVector(rowids)
 	for i := 0; i < 10; i++ {
 		rowids.MustAppendValue(types.NewRowid(&blk1_0, uint32(i)), false)
 		rowids.MustAppendValue(types.NewRowid(&blk1_1, uint32(i)), false)
@@ -265,7 +264,7 @@ func TestHybridBloomFilter(t *testing.T) {
 func TestStaticFilterString(t *testing.T) {
 	typ := types.T_varchar.ToType()
 	data := testutils.MockVector2(typ, 40000, 0)
-	defer containers.ReleaseVector(data)
+	defer vector.ReleaseVector(data)
 	sf, err := NewBloomFilter(data, nil, nil, nil)
 	require.NoError(t, err)
 	var positive *nulls.Nulls
@@ -281,14 +280,14 @@ func TestStaticFilterString(t *testing.T) {
 	require.False(t, res)
 
 	query := testutils.MockVector2(typ, 2000, 1000)
-	defer containers.ReleaseVector(query)
+	defer vector.ReleaseVector(query)
 	exist, positive, err = sf.MayContainsAnyKeys(query, bitmapTestMP)
 	require.NoError(t, err)
 	require.Equal(t, 2000, positive.Count())
 	require.True(t, exist)
 
 	query = testutils.MockVector2(typ, 20000, 40000)
-	defer containers.ReleaseVector(query)
+	defer vector.ReleaseVector(query)
 	_, positive, err = sf.MayContainsAnyKeys(query, bitmapTestMP)
 	require.NoError(t, err)
 	fpRate := float32(positive.Count()) / float32(20000)
@@ -299,14 +298,14 @@ func TestStaticFilterString(t *testing.T) {
 	require.NoError(t, err)
 
 	query = testutils.MockVector2(typ, 0, 0)
-	defer containers.ReleaseVector(query)
+	defer vector.ReleaseVector(query)
 	sf1, err := NewBloomFilter(query, nil, nil, nil)
 	require.NoError(t, err)
 	err = sf1.Unmarshal(buf)
 	require.NoError(t, err)
 
 	query = testutils.MockVector2(typ, 40000, 0)
-	defer containers.ReleaseVector(query)
+	defer vector.ReleaseVector(query)
 	exist, positive, err = sf.MayContainsAnyKeys(query, bitmapTestMP)
 	require.NoError(t, err)
 	require.Equal(t, 40000, positive.Count())
@@ -329,7 +328,7 @@ func TestBloomFilterBuilderReuse(t *testing.T) {
 		sf, err := NewBloomFilter(data, &hashBuf, &builder, nil)
 		require.NoError(t, err)
 		filters[i] = sf
-		containers.ReleaseVector(data)
+		vector.ReleaseVector(data)
 	}
 
 	// Each filter must contain its own keys

@@ -319,7 +319,7 @@ func (zm ZM) FastContainsAny(keys *vector.Vector) (ok bool) {
 	if !zm.IsInited() {
 		return false
 	}
-	var op containers.ItOpT[[]byte]
+	var op func(v []byte, isNull bool, row int) error
 	if zm.IsString() {
 		op = func(key []byte, isNull bool, _ int) (err error) {
 			if isNull || zm.containsString(key, false) {

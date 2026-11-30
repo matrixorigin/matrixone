@@ -537,7 +537,7 @@ func MergeCkpMeta(
 		if len(bats) == 0 {
 			continue
 		}
-		var vec containers.Vector
+		var vec *vector.Vector
 		if src := bats[0].Vecs[i]; src.Length() == 0 {
 			vec = vector.NewVec(colTypes[i], common.CheckpointAllocator)
 		} else if src.IsReadOnly() {

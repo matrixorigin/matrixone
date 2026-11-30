@@ -22,8 +22,8 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/assert"
 )
@@ -128,7 +128,7 @@ func TestBatchWithPool(t *testing.T) {
 	defer seedBat.Close()
 
 	uid := uuid.New()
-	pool := containers.NewVectorPool(uid.String(), 200)
+	pool := vector.NewVectorPool(uid.String(), 200)
 
 	bat, err := batch.NewBatchWithDeletesFromPool(colTypes, 0, pool)
 	assert.NoError(t, err)

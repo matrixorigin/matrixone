@@ -19,13 +19,13 @@ import (
 	"runtime"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/shirou/gopsutil/v3/mem"
 )
 
-func MakeDefaultSmallPool(name string) *containers.VectorPool {
+func MakeDefaultSmallPool(name string) *vector.VectorPool {
 	var (
 		limit            int
 		memtableCapacity int
@@ -48,15 +48,15 @@ func MakeDefaultSmallPool(name string) *containers.VectorPool {
 		memtableCapacity = 10240
 	}
 
-	return containers.NewVectorPool(
+	return vector.NewVectorPool(
 		name,
 		memtableCapacity,
-		containers.WithAllocationLimit(limit),
-		containers.WithMPool(common.SmallAllocator),
+		vector.WithAllocationLimit(limit),
+		vector.WithMPool(common.SmallAllocator),
 	)
 }
 
-func MakeDefaultTransientPool(name string) *containers.VectorPool {
+func MakeDefaultTransientPool(name string) *vector.VectorPool {
 	var (
 		limit            int
 		trasientCapacity int
@@ -79,11 +79,11 @@ func MakeDefaultTransientPool(name string) *containers.VectorPool {
 		trasientCapacity = 256
 	}
 
-	return containers.NewVectorPool(
+	return vector.NewVectorPool(
 		name,
 		trasientCapacity,
-		containers.WithAllocationLimit(limit),
-		containers.WithMPool(common.SmallAllocator),
+		vector.WithAllocationLimit(limit),
+		vector.WithMPool(common.SmallAllocator),
 	)
 }
 func FormatMemStats(memstats runtime.MemStats) string {

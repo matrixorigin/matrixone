@@ -32,7 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 )
 
-func ToStringTemplate(vec containers.Vector, printN int, opts ...common.TypePrintOpt) string {
+func ToStringTemplate(vec *vector.Vector, printN int, opts ...common.TypePrintOpt) string {
 	var w bytes.Buffer
 	_, _ = w.WriteString(fmt.Sprintf("[%d]: ", vec.Length()))
 	if printN < 0 || printN > vec.Length() {
@@ -81,7 +81,7 @@ func respAttrs(schema *catalog.Schema) []string {
 }
 
 // respVector returns column attr of bat, made by makeRespBatchFromSchema(schema).
-func respVector(bat *batch.BatchWithDeletes, schema *catalog.Schema, attr string) containers.Vector {
+func respVector(bat *batch.BatchWithDeletes, schema *catalog.Schema, attr string) *vector.Vector {
 	idx := schema.GetColIdx(attr)
 	if idx < 0 {
 		panic(fmt.Sprintf("schema %s has no column %s", schema.Name, attr))
@@ -122,7 +122,7 @@ func DataChangeToLogtailBatch(
 	attrs = append(attrs, schema.ColDefs[rowIDPos].Name, objectio.TombstoneAttr_CommitTs_Attr)
 
 	// converted holds the flat copies made here, released on failure.
-	var converted []containers.Vector
+	var converted []*vector.Vector
 	for _, i := range columnsBySeqnum(seqnums) {
 		seqnum := seqnums[i]
 		if seqnum >= objectio.SEQNUM_UPPER {
@@ -144,7 +144,7 @@ func DataChangeToLogtailBatch(
 			if err := flat.UnionBatch(vec, 0, vec.Length(), nil, mp); err != nil {
 				flat.Free(mp)
 				for _, v := range converted {
-					containers.ReleaseVector(v)
+					vector.ReleaseVector(v)
 				}
 				return nil, nil, err
 			}
