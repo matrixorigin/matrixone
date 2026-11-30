@@ -937,7 +937,7 @@ func clearStreams(vector *IOVector) {
 }
 
 // closeStreams closes the streams the read gave the entries of vector, clears them and
-// releases the buffers they read.
+// releases the entry buffers they read.
 func closeStreams(vector *IOVector) {
 	for i := range vector.Entries {
 		e := &vector.Entries[i]
@@ -2343,15 +2343,18 @@ func (s *S3FS) Cost() *CostAttr {
 	}
 }
 
-// streamDownload reads a range of an object in one request on its own goroutine: into a
-// buffer when its size is known and its buffer fits the memory of the server when it
-// opens, otherwise into an unlinked temporary file. Its reader reads the bytes as they arrive.
+// streamDownload is the backing of a stream: the bytes of one range, read as they arrive by
+// a request on its own goroutine into a buffer of the memory of the server or an unlinked
+// temporary file it owns, or held where they already are: a buffer, or a section of a cache
+// or fill file it holds until it closes.
 type streamDownload struct {
 	cancel context.CancelFunc
 	// done is closed once the request ends.
 	done chan struct{}
 	buf  []byte
 	file *os.File
+	// at reads the bytes written.
+	at   io.ReaderAt
 	free func()
 
 	mu sync.Mutex
@@ -2384,6 +2387,7 @@ func (s *S3FS) openStream(ctx context.Context, rr rangeRead) (*streamReader, err
 		}
 		f.file = file
 	}
+	f.at = readerOf(f.buf, f.file)
 	rr.buf, rr.file, rr.progress = f.buf, f.file, fillProgress{stream: f}
 	ctx, f.cancel = context.WithCancel(ctx)
 	go func() {
@@ -2410,26 +2414,40 @@ func (s *S3FS) openStream(ctx context.Context, rr rangeRead) (*streamReader, err
 // streamOf returns the reader of a stream of data, which it copies into a buffer taken
 // of the memory of the server, or into an unlinked temporary file when that does not fit.
 func (s *S3FS) streamOf(ctx context.Context, data []byte) (*streamReader, error) {
-	f := &streamDownload{arrived: make(chan struct{}), done: make(chan struct{}), free: func() {},
-		cancel: func() {}, written: int64(len(data)), open: true, ended: true}
 	if buf, free := s.streamBuffer(ctx, int64(len(data))); buf != nil {
 		copy(buf, data)
-		f.buf, f.free = buf, free
-	} else {
-		file, err := s.streamFile()
-		if err != nil {
-			return nil, err
-		}
-		if _, err := file.WriteAt(data, 0); err != nil {
-			_ = file.Close()
-			return nil, err
-		}
-		f.file = file
+		return heldStream(bytes.NewReader(buf), int64(len(data)), free), nil
 	}
+	file, err := s.streamFile()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := file.WriteAt(data, 0); err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	r := heldStream(file, int64(len(data)), func() {})
+	r.f.file = file
+	return r, nil
+}
+
+// heldStream returns the reader of a stream of the size bytes of at, which release gives
+// back once the stream closes.
+func heldStream(at io.ReaderAt, size int64, release func()) *streamReader {
+	f := &streamDownload{arrived: make(chan struct{}), done: make(chan struct{}), cancel: func() {},
+		at: at, free: release, written: size, open: true, ended: true}
 	close(f.done)
 	r := &streamReader{f: f}
 	runtime.SetFinalizer(r, func(r *streamReader) { _ = r.Close() })
-	return r, nil
+	return r
+}
+
+// readerOf returns the reader of buf, or of file when buf is nil.
+func readerOf(buf []byte, file *os.File) io.ReaderAt {
+	if buf != nil {
+		return bytes.NewReader(buf)
+	}
+	return file
 }
 
 // streamBuffer returns a buffer of size bytes taken of the memory of the server, for a
@@ -2538,13 +2556,15 @@ func (r *streamReader) Read(b []byte) (int, error) {
 		}
 		if r.off < written {
 			n := int(min(int64(len(b)), written-r.off))
-			if f.buf != nil {
-				copy(b, f.buf[r.off:r.off+int64(n)])
-			} else if n, err = f.file.ReadAt(b[:n], r.off); err != nil {
-				return n, err
+			m, err := f.at.ReadAt(b[:n], r.off)
+			r.off += int64(m)
+			if m < n {
+				if err == nil || err == io.EOF {
+					err = io.ErrUnexpectedEOF
+				}
+				return m, err
 			}
-			r.off += int64(n)
-			return n, nil
+			return m, nil
 		}
 		if ended {
 			if err != nil {

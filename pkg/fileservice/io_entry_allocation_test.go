@@ -253,29 +253,24 @@ func TestDiskCacheAllocationFailureKeepsEarlierHitOwned(t *testing.T) {
 	}, false))
 	allocator := &limitedReadAllocator{successes: 1}
 	readCtx := context.WithValue(ctx, ioEntryAllocatorKey{}, allocator)
-	var reader io.ReadCloser
 	vector := &IOVector{FilePath: name, Entries: []IOEntry{
-		{Size: 1, ReadCloserForRead: &reader}, {Offset: 1, Size: 1},
+		{Size: 1}, {Offset: 1, Size: 1},
 	}}
 	t.Cleanup(vector.ReleaseReadResultOnError)
 	err = cache.Read(readCtx, vector)
 	require.ErrorIs(t, err, syscall.ENOMEM)
 	require.True(t, vector.Entries[0].done)
 	require.Equal(t, []byte("x"), vector.Entries[0].Data)
-	require.NotNil(t, reader)
 	require.False(t, vector.Entries[1].done)
 	require.Zero(t, allocator.releases)
 	vector.ReleaseReadResultOnError()
 	require.Equal(t, 1, allocator.releases)
 	require.Nil(t, vector.Entries[0].Data)
-	require.Nil(t, reader)
 
 	// A retry must allocate a fresh buffer instead of reusing released memory.
 	allocator.successes = allocator.calls + 2
 	require.NoError(t, cache.Read(readCtx, vector))
-	got, err := io.ReadAll(reader)
-	require.NoError(t, err)
-	require.Equal(t, []byte("x"), got)
+	require.Equal(t, []byte("x"), vector.Entries[0].Data)
 	require.Equal(t, []byte("y"), vector.Entries[1].Data)
 	vector.ReleaseReadResultOnError()
 	require.Equal(t, 3, allocator.releases)

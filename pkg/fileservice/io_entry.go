@@ -100,19 +100,19 @@ func (i *IOEntry) readFromThen(ctx context.Context, from io.Reader, allocator Ca
 			return err
 		}
 	}
-	if i.ReadCloserForRead != nil {
-		*i.ReadCloserForRead = io.NopCloser(bytes.NewReader(i.Data))
-	}
 	if err := i.setCachedData(ctx, allocator); err != nil {
 		return err
 	}
 
-	// Release the IO buffer early when CachedData holds the decompressed/copied result.
-	// After setCachedData, i.Data (compressed/raw IO buffer) is only needed by
-	// diskCache.Update (which skips entries with fromCache == diskCache) and
-	// ReadCloserForRead (which we guard above). Releasing early avoids holding
-	// both compressed and decompressed data simultaneously under high concurrency.
-	if i.CachedData != nil && i.ReadCloserForRead == nil && i.releaseData != nil {
+	if i.ReadCloserForRead != nil {
+		// The stream reads the entry's bytes, which the entry keeps until it is released.
+		*i.ReadCloserForRead = heldStream(bytes.NewReader(i.Data), int64(len(i.Data)), func() {})
+	} else if i.CachedData != nil && i.releaseData != nil {
+		// Release the IO buffer early when CachedData holds the decompressed/copied result.
+		// After setCachedData, i.Data (compressed/raw IO buffer) is only needed by
+		// diskCache.Update, which skips entries with fromCache == diskCache. Releasing early
+		// avoids holding both compressed and decompressed data simultaneously under high
+		// concurrency.
 		i.releaseData()
 		i.releaseData = nil
 		i.Data = nil

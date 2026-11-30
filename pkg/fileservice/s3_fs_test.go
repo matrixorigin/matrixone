@@ -6530,3 +6530,29 @@ func TestMixedReadStreamUsesBudget(t *testing.T) {
 		})
 	}
 }
+
+func TestDiskCacheHitStreamHoldsCacheFile(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	fs, counting, data := newPrefetchRangeFS(t, 0, 64)
+	warm := &IOVector{FilePath: "object", Policy: SkipMemoryCache, Entries: []IOEntry{{Offset: 8, Size: 16}}}
+	require.NoError(t, fs.Read(ctx, warm))
+	warm.Release()
+	fs.FlushCache(ctx)
+	before := counting.reads.Load()
+
+	var stream io.ReadCloser
+	vector := &IOVector{FilePath: "object", Policy: SkipMemoryCache, Entries: []IOEntry{{Offset: 10, Size: 8, ReadCloserForRead: &stream}}}
+	require.NoError(t, fs.Read(ctx, vector))
+	require.Equal(t, before, counting.reads.Load(), "the stream is served from the disk cache")
+	require.Nil(t, vector.Entries[0].Data, "the stream reads the cache file, not a copy")
+	require.Zero(t, fs.server.memoryInUse())
+
+	require.NoError(t, fs.Delete(ctx, "object"))
+	fs.FlushCache(ctx)
+	got, err := io.ReadAll(stream)
+	require.NoError(t, err)
+	require.Equal(t, data[10:18], got, "an open stream keeps the bytes of the file it holds")
+	require.NoError(t, stream.Close())
+	vector.Release()
+}

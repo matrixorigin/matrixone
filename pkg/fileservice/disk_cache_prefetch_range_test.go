@@ -2044,8 +2044,8 @@ func TestFillProbeFlightBytesWithinBudget(t *testing.T) {
 		_, err := probeRead(fs, inMemory)
 		joined <- err
 	}()
-	require.Eventually(t, func() bool { _, background := probeFlightBytes(fs); return background == buf }, 2*time.Second,
-		time.Millisecond, "the joined fill's buffer moves to the foreground charge")
+	_, background = probeFlightBytes(fs)
+	require.Equal(t, 2*buf, background, "a joined fill's buffer stays charged to the class it was taken in")
 	release()
 	require.NoError(t, <-joined)
 	probeWaitIdle(t, fs)

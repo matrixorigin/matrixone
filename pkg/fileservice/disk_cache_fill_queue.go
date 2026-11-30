@@ -496,12 +496,9 @@ func (d *DiskCache) endFill() {
 }
 
 // promoteObjectLocked makes p, which a read joins, foreground: it starts before every
-// background fill and leaves the bytes of the waiting background fills, its requests are
-// foreground, and its buffer moves to the foreground memory.
+// background fill and leaves the bytes of the waiting background fills, and its requests
+// are foreground. Memory it took stays charged to the class it was taken in.
 func (d *DiskCache) promoteObjectLocked(p *cacheFill) {
-	if o := p.joinableDownload(); o != nil {
-		o.promote()
-	}
 	if p.isPromoted() {
 		return
 	}

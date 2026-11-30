@@ -21,7 +21,6 @@ import (
 	"errors"
 	"io"
 	"os"
-	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -153,16 +152,6 @@ func (o *objectDownload) acquire() (io.ReaderAt, bool) {
 		return bytes.NewReader(o.buf), true
 	}
 	return o.file, true
-}
-
-// promote moves the memory of the buffer of o to the foreground.
-func (o *objectDownload) promote() {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if o.charge > 0 && o.class == backgroundRequest {
-		o.g.promoteMemory(o.charge)
-		o.class = foregroundRequest
-	}
 }
 
 // with calls fn with the download's bytes while it holds them, reporting false once they
@@ -909,7 +898,7 @@ func (d *DiskCache) readDownloadEntry(ctx context.Context, p *cacheFill, o *obje
 		metric.FSDiskCacheDownloadReadWaitedCounter.Inc()
 	}
 	if stream != nil {
-		*entry.ReadCloserForRead = newDownloadStream(io.NewSectionReader(stream, entry.Offset-base, entry.Size), o.release)
+		*entry.ReadCloserForRead = heldStream(io.NewSectionReader(stream, entry.Offset-base, entry.Size), entry.Size, o.release)
 		stream = nil
 		entry.done = true
 		o.serve(entry.Size)
@@ -928,34 +917,6 @@ func (d *DiskCache) readDownloadEntry(ctx context.Context, p *cacheFill, o *obje
 		return false, false, nil
 	}
 	return true, err == nil, err
-}
-
-// downloadStream is a stream of bytes of a download it holds until it closes.
-type downloadStream struct {
-	r       *io.SectionReader
-	closed  atomic.Bool
-	release func()
-}
-
-func newDownloadStream(r *io.SectionReader, release func()) *downloadStream {
-	s := &downloadStream{r: r, release: release}
-	runtime.SetFinalizer(s, func(s *downloadStream) { _ = s.Close() })
-	return s
-}
-
-func (s *downloadStream) Read(b []byte) (int, error) {
-	if s.closed.Load() {
-		return 0, os.ErrClosed
-	}
-	return s.r.Read(b)
-}
-
-func (s *downloadStream) Close() error {
-	if s.closed.CompareAndSwap(false, true) {
-		runtime.SetFinalizer(s, nil)
-		s.release()
-	}
-	return nil
 }
 
 const (

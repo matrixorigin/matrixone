@@ -605,6 +605,41 @@ func (d *DiskCache) Read(
 			delete(openedFiles, diskPath)
 		}
 	}
+	// holdPath returns the file the read opened at diskPath, holding it until release: a
+	// file kept open gets one more hold; another one leaves the read, which opens it
+	// again when it needs it.
+	holdPath := func(diskPath string) (file *os.File, release func()) {
+		opened := openedFiles[diskPath]
+		if opened.kept != nil {
+			d.files.hold(opened.kept)
+			return opened.file, func() { d.files.release(opened.kept) }
+		}
+		delete(openedFiles, diskPath)
+		return opened.file, func() { _ = opened.file.Close() }
+	}
+	// streamFrom gives entry, which takes its bytes only as a stream, a stream of the
+	// sections of the cache files at diskPaths, which it holds until it closes, when every
+	// file holds its section. It reports whether it did.
+	streamFrom := func(entry *IOEntry, diskPaths []string, sections []fileSection) bool {
+		for i, s := range sections {
+			stat, err := openedFiles[diskPaths[i]].file.Stat()
+			if err != nil || stat.Size() < s.off+s.size {
+				return false
+			}
+		}
+		at := make(sectionsAt, len(sections))
+		releases := make([]func(), len(sections))
+		for i, s := range sections {
+			file, release := holdPath(diskPaths[i])
+			at[i], releases[i] = io.NewSectionReader(file, s.off, s.size), release
+		}
+		*entry.ReadCloserForRead = heldStream(at, entry.Size, func() {
+			for _, release := range releases {
+				release()
+			}
+		})
+		return true
+	}
 
 	fillEntry := func(entry *IOEntry) error {
 		LogEvent(ctx, str_disk_cache_fill_entry_begin)
@@ -670,6 +705,8 @@ func (d *DiskCache) Read(
 			if !openedOK {
 				if rs, ok := d.ranges.covering(objectKey(), entry.Offset, entry.Size); ok && len(rs) > 1 {
 					readers := make([]io.Reader, 0, len(rs))
+					paths := make([]string, 0, len(rs))
+					sections := make([]fileSection, 0, len(rs))
 					pos, end := entry.Offset, entry.Offset+entry.Size
 					for _, r := range rs {
 						if !d.cache.Contains(r.diskPath) {
@@ -687,7 +724,18 @@ func (d *DiskCache) Read(
 						}
 						next := min(r.offset+r.size, end)
 						readers = append(readers, io.NewSectionReader(f.file, pos-r.offset, next-pos))
+						paths = append(paths, r.diskPath)
+						sections = append(sections, fileSection{off: pos - r.offset, size: next - pos})
 						pos = next
+					}
+					if readers != nil && entry.streamsOnly() && streamFrom(entry, paths, sections) {
+						for _, r := range rs {
+							d.cache.Get(ctx, r.diskPath)
+						}
+						entry.done = true
+						entry.fromCache = d
+						numHit++
+						return nil
 					}
 					if readers != nil {
 						if local, err := d.readEntryFrom(ctx, entry, io.MultiReader(readers...)); err != nil {
@@ -757,6 +805,12 @@ func (d *DiskCache) Read(
 		// Only a file from the object's start can be its whole object.
 		if readOffset == entry.Offset {
 			d.preloads.read(diskPath, entry.Size)
+		}
+		if entry.streamsOnly() && streamFrom(entry, []string{diskPath}, []fileSection{{off: readOffset, size: readSize}}) {
+			entry.done = true
+			entry.fromCache = d
+			numHit++
+			return nil
 		}
 		// Reads of a file kept open share it, so each reads at its own offset. A file that
 		// fails the read, an entry's or a range's, is removed.
@@ -1967,6 +2021,13 @@ func (o *openFilePool) keep(path string, seq uint64, file *os.File) *openCacheFi
 	return kept
 }
 
+// hold holds f, which a read holds, once more.
+func (o *openFilePool) hold(f *openCacheFile) {
+	o.mu.Lock()
+	f.refs++
+	o.mu.Unlock()
+}
+
 // release ends a read's hold of f, and closes it when it was dropped and no read holds it.
 func (o *openFilePool) release(f *openCacheFile) {
 	o.mu.Lock()
@@ -2074,4 +2135,36 @@ func (o *openFilePool) closeAll() {
 	for _, f := range files {
 		_ = f.Close()
 	}
+}
+
+// fileSection is a section of a file: size bytes from off.
+type fileSection struct {
+	off, size int64
+}
+
+// sectionsAt reads its sections one after the other as one range.
+type sectionsAt []*io.SectionReader
+
+func (s sectionsAt) ReadAt(p []byte, off int64) (int, error) {
+	n := 0
+	for _, r := range s {
+		if off >= r.Size() {
+			off -= r.Size()
+			continue
+		}
+		want := min(len(p)-n, int(r.Size()-off))
+		m, err := r.ReadAt(p[n:n+want], off)
+		n += m
+		if m < want {
+			if err == nil || err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return n, err
+		}
+		if n == len(p) {
+			return n, nil
+		}
+		off = 0
+	}
+	return n, io.EOF
 }

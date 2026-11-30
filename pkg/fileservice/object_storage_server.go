@@ -486,16 +486,6 @@ func (g *objectStorageServer) freeMemory(n int64, c requestClass) {
 	g.memory[c].Sub(float64(n))
 }
 
-// promoteMemory moves n bytes of background memory to foreground.
-func (g *objectStorageServer) promoteMemory(n int64) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	g.memoryUsed[backgroundRequest] -= n
-	g.memoryUsed[foregroundRequest] += n
-	g.memory[backgroundRequest].Sub(float64(n))
-	g.memory[foregroundRequest].Add(float64(n))
-}
-
 // memoryInUse returns the memory taken of each class.
 func (g *objectStorageServer) memoryInUse() [2]int64 {
 	g.mu.Lock()
