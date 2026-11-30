@@ -6825,7 +6825,7 @@ func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildSc
 		rs := c.compileProbeSideForBroadcastJoin(node, left, right, probeScopes)
 		return c.compileBuildSideForBroadcastJoin(node, rs, buildScopes)
 	}
-	if containsStatementInvariantDiagnosticInList(c.proc, node.OnList) ||
+	if hasODKUParentLookup(node) || containsStatementInvariantDiagnosticInList(c.proc, node.OnList) ||
 		c.joinNeedsLocalWindow(node, probeScopes, buildScopes) {
 		// Keep WINDOW local: it has no remote encoding. The same local
 		// stage also gives statement-invariant ON diagnostics a single owner.
@@ -7092,6 +7092,7 @@ func constructShuffleJoinOPWithBuildLeft(
 			}
 			for i := range shuffleJoins {
 				op := constructDedupJoin(node, leftTypes, rightTypes, c.proc)
+				op.Parents = c.compileODKUParents(node)
 				op.ShuffleIdx = int32(i)
 				if sharedPool {
 					op.ShuffleIdx = -1
@@ -7372,6 +7373,7 @@ func (c *Compile) compileProbeSideForBroadcastJoin(node, left, right *plan.Node,
 			currentFirstFlag := c.anal.isFirst
 			for i := range rs {
 				op := constructDedupJoin(node, leftTypes, rightTypes, c.proc)
+				op.Parents = c.compileODKUParents(node)
 				op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 				rs[i].setRootOperator(op)
 			}

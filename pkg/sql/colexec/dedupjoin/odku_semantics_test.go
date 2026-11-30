@@ -15,9 +15,11 @@
 package dedupjoin
 
 import (
+	"context"
 	"math"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -25,13 +27,15 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
 func TestODKUAffectedRowsRules(t *testing.T) {
-	require.EqualValues(t, 2, odkuAffectedRows(true, false))
-	require.EqualValues(t, 0, odkuAffectedRows(false, false))
-	require.EqualValues(t, 1, odkuAffectedRows(false, true))
+	require.EqualValues(t, 2, updateChanged.affectedRows(false))
+	require.EqualValues(t, 0, updateUnchanged.affectedRows(false))
+	require.EqualValues(t, 1, updateUnchanged.affectedRows(true))
+	require.EqualValues(t, 0, updateRejected.affectedRows(true))
 }
 
 func TestODKUResultTrackingRecordsGeneratedAndPerActionValidity(t *testing.T) {
@@ -62,9 +66,11 @@ func TestODKUResultTrackingRecordsGeneratedAndPerActionValidity(t *testing.T) {
 		ODKUTargetAutoIncrementCol:    0,
 	}
 	ctr := &container{}
+	ctr.recordODKUAction(ap, input, 0, target, 0, updateRejected, proc)
+	require.Equal(t, process.ODKUResultSummary{}, ctr.odkuSummary)
 	ctr.recordODKUGenerated(ap, input, 0, proc)
-	ctr.recordODKUAction(ap, input, 0, target, 0, true, proc)
-	ctr.recordODKUAction(ap, input, 0, target, 0, false, proc)
+	ctr.recordODKUAction(ap, input, 0, target, 0, updateChanged, proc)
+	ctr.recordODKUAction(ap, input, 0, target, 0, updateUnchanged, proc)
 	ctr.flushODKUResult(proc)
 
 	summary := proc.GetODKUResultSummary()
@@ -408,7 +414,7 @@ func TestODKUNoOpActionRestoresImplicitColumnsImmediately(t *testing.T) {
 			defer ctr.cleanStableUpdateVecs(proc)
 			changed, err := ctr.applyUpdateExpressions(proc, []int32{0, 1}, []int32{0})
 			require.NoError(t, err)
-			require.Equal(t, tc.changed, changed)
+			require.Equal(t, tc.changed, changed == updateChanged)
 			if !tc.changed {
 				require.Same(t, storedValue, ctr.joinBat1.Vecs[0])
 				require.Same(t, storedTimestamp, ctr.joinBat1.Vecs[1], "no-op must restore implicit values immediately")
@@ -589,7 +595,7 @@ func TestODKUSequentialValuesSurviveProbeAdvance(t *testing.T) {
 
 	changed, err := ctr.applyUpdateExpressions(proc, []int32{0}, []int32{0})
 	require.NoError(t, err)
-	require.True(t, changed)
+	require.Equal(t, updateChanged, changed)
 	require.Equal(t, int32(11), vector.GetFixedAtNoTypeCheck[int32](ctr.joinBat1.Vecs[0], 0))
 	require.NotSame(t, rightValue, ctr.joinBat1.Vecs[0],
 		"the current row must not alias the next incoming VALUES vector")
@@ -600,7 +606,7 @@ func TestODKUSequentialValuesSurviveProbeAdvance(t *testing.T) {
 		"advancing the probe row must not mutate the prior logical result")
 	changed, err = ctr.applyUpdateExpressions(proc, []int32{0}, []int32{0})
 	require.NoError(t, err)
-	require.True(t, changed)
+	require.Equal(t, updateChanged, changed)
 	require.Equal(t, int32(12), vector.GetFixedAtNoTypeCheck[int32](ctr.joinBat1.Vecs[0], 0))
 
 	for value := int32(13); value < 100; value++ {
@@ -608,7 +614,7 @@ func TestODKUSequentialValuesSurviveProbeAdvance(t *testing.T) {
 		require.NoError(t, vector.AppendFixed(rightValue, value, false, proc.Mp()))
 		changed, err = ctr.applyUpdateExpressions(proc, []int32{0}, []int32{0})
 		require.NoError(t, err)
-		require.True(t, changed)
+		require.Equal(t, updateChanged, changed)
 	}
 	require.LessOrEqual(t, len(ctr.stableUpdateVecs[0]), 2,
 		"replaying an arbitrarily long duplicate group must use bounded scratch vectors")
@@ -689,4 +695,46 @@ func TestODKUOrdinalRejectsSignedIDReinterpretation(t *testing.T) {
 		require.False(t, validOrdinal)
 		vec.Free(proc.Mp())
 	}
+}
+
+func TestODKUParentMembershipLifetime(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	registry, err := mpool.NewAllocationAccountRegistry(1, 64)
+	require.NoError(t, err)
+	account, err := registry.Open(32 << 20)
+	require.NoError(t, err)
+	row := batch.NewWithSize(1)
+	row.Vecs[0] = vector.NewVec(types.T_int32.ToType(), proc.Mp())
+	defer row.Clean(proc.Mp())
+	require.NoError(t, vector.AppendFixed(row.Vecs[0], int32(7), false, proc.Mp()))
+	row.SetRowCount(1)
+	key := &plan.Expr{Typ: plan.Type{Id: int32(types.T_int32)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{}}}
+	opens := 0
+	p := parentMembership{account: account, allocation: proc.Mp(), constraint: &ParentConstraint{
+		Cols: []int32{0}, ParentKeys: []*plan.Expr{key}, ChildKeys: []*plan.Expr{key},
+		Visit: func(_ *process.Process, _ *mpool.MPool, _ *mpool.AllocationAccount, visit func(*batch.Batch) error) error {
+			opens++
+			if err := visit(row); err != nil {
+				return err
+			}
+			if opens == 1 {
+				return context.Canceled
+			}
+			return nil
+		},
+	}}
+	_, err = p.contains(proc, row, nil)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, account.Snapshot().Used)
+	ok, err := p.contains(proc, row, nil)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.NoError(t, vector.SetFixedAtNoTypeCheck(row.Vecs[0], 0, int32(9)))
+	ok, err = p.contains(proc, row, nil)
+	require.NoError(t, err)
+	require.False(t, ok)
+	require.Equal(t, 2, opens)
+	p.free()
+	require.Zero(t, account.Snapshot().Used)
 }

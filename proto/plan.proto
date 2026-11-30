@@ -870,6 +870,8 @@ message DedupJoinCtx {
   // Real candidates carry their preceding accepted key as the old key; the
   // delete marker distinguishes release evidence from reservations.
   ColRef auxiliary_row_id_col = 17;
+  // Evaluate on the proposed target image before accepting an IGNORE update.
+  repeated Expr update_row_checks = 18;
 }
 
 message UpdateCtx {
@@ -1684,6 +1686,8 @@ message PreInsertUkCtx {
   repeated int32 key_type_counts = 18;
   // Parallel to key_columns. Empty lists retain legacy diagnostic rendering.
   repeated ExprList key_diagnostic_exprs = 19;
+  // Optional projected admission result for a proposed INSERT, before its keys are published.
+  ColRef insert_admitted = 20;
 }
 
 message PreInsertCtx {
@@ -2617,6 +2621,11 @@ message ODKUForeignKeyCheck {
   // Boolean output column set by DEDUP JOIN for each logical action. It is
   // true for a new INSERT action or when this action changed the FK tuple.
   ColRef eligibility_col = 2;
+  // Only changed FK tuples in an IGNORE update need a replay-time lookup.
+  Node parent_scan = 3;
+  repeated Expr parent_keys = 4;
+  repeated Expr child_keys = 5;
+  repeated ColRef offered_cols = 6 [(gogoproto.nullable) = false];
 }
 
 // Physical input work is separate from the scan's narrow output cardinality.

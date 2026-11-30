@@ -266,39 +266,36 @@ func (dedupJoin *DedupJoin) Prepare(proc *process.Process) (err error) {
 	}
 	dedupJoin.ctr.autoSpill = dedupJoin.SpillThreshold == 0
 	dedupJoin.ctr.spillThreshold = colexec.ResolveSpillThreshold(dedupJoin.SpillThreshold)
-	newEvalVectors := len(dedupJoin.ctr.vecs) == 0
-	newUpdateExecs := dedupJoin.UpdateExpressions == nil && len(dedupJoin.ctr.exprExecs) == 0 && len(dedupJoin.UpdateColExprList) > 0
-	var evalExecs, updateExecs []colexec.ExpressionExecutor
-	if newEvalVectors {
-		evalExecs, err = hashbuild.NewExpressionExecutors(
-			proc,
-			dedupJoin.Conditions[0],
-			dedupJoin.allocationAccount,
-		)
+	if len(dedupJoin.ctr.evecs) == 0 {
+		dedupJoin.ctr.evecs, err = hashbuild.NewExpressionExecutors(proc, dedupJoin.Conditions[0], dedupJoin.allocationAccount)
 		if err != nil {
 			return err
 		}
+		dedupJoin.ctr.vecs = make([]*vector.Vector, len(dedupJoin.ctr.evecs))
 	}
-	if newUpdateExecs {
-		updateExecs, err = hashbuild.NewExpressionExecutors(
-			proc,
-			dedupJoin.UpdateColExprList,
-			dedupJoin.allocationAccount,
-		)
+	if dedupJoin.UpdateExpressions == nil && len(dedupJoin.ctr.exprExecs) == 0 && len(dedupJoin.UpdateColExprList) > 0 {
+		dedupJoin.ctr.exprExecs, err = hashbuild.NewExpressionExecutors(proc, dedupJoin.UpdateColExprList, dedupJoin.allocationAccount)
 		if err != nil {
-			for _, exec := range evalExecs {
-				exec.Free()
-			}
+			dedupJoin.ctr.cleanEvalVectors()
 			return err
 		}
 	}
-	if newEvalVectors {
-		dedupJoin.ctr.vecs = make([]*vector.Vector, len(evalExecs))
-		dedupJoin.ctr.evecs = evalExecs
+	if len(dedupJoin.ctr.rowChecks) == 0 && len(dedupJoin.UpdateRowChecks) > 0 {
+		dedupJoin.ctr.rowChecks, err = hashbuild.NewExpressionExecutors(proc, dedupJoin.UpdateRowChecks, dedupJoin.allocationAccount)
+		if err != nil {
+			dedupJoin.ctr.cleanEvalVectors()
+			dedupJoin.ctr.cleanExprExecutor()
+			return err
+		}
 	}
-	if newUpdateExecs {
-		dedupJoin.ctr.exprExecs = updateExecs
+	for i := len(dedupJoin.ctr.parentChecks); i < len(dedupJoin.Parents); i++ {
+		mp, err := dedupJoin.stateMP(proc)
+		if err != nil {
+			return err
+		}
+		dedupJoin.ctr.parentChecks = append(dedupJoin.ctr.parentChecks, parentMembership{allocation: mp, constraint: &dedupJoin.Parents[i], account: dedupJoin.allocationAccount})
 	}
+
 	return err
 }
 func (dedupJoin *DedupJoin) Call(proc *process.Process) (vm.CallResult, error) {
@@ -741,7 +738,7 @@ func (ctr *container) finalizeODKUActionRows(
 					return err
 				}
 				ctr.snapshotForeignKeys(ap.ForeignKeyChecks)
-				changed, err := ctr.applyUpdateExpressions(
+				outcome, err := ctr.applyUpdateExpressions(
 					proc, ap.UpdateColIdxList, ap.UpdateCheckColIdxList)
 				if err != nil {
 					return err
@@ -750,11 +747,11 @@ func (ctr *container) finalizeODKUActionRows(
 					return nil
 				}
 				ctr.recordODKUAction(
-					ap, ctr.batches[idx1], int(idx2), ctr.joinBat1, 0, changed, proc)
+					ap, ctr.batches[idx1], int(idx2), ctr.joinBat1, 0, outcome, proc)
 				ctr.finalizeCurrentVecs = snapshotVectors(
 					ctr.finalizeCurrentVecs, ctr.joinBat1, ap.UpdateColIdxList)
-				ctr.finalizeAnyChanged = ctr.finalizeAnyChanged || changed
-				ctr.finalizeLogicalAffect += odkuAffectedRows(changed, ap.CountFoundRows)
+				ctr.finalizeAnyChanged = ctr.finalizeAnyChanged || outcome == updateChanged
+				ctr.finalizeLogicalAffect += outcome.affectedRows(ap.CountFoundRows)
 				isFinal := ctr.finalizeActionIdx == len(sels)-1
 				// This group starts with a successful INSERT.  Its final image must
 				// be written even when later UPDATE actions are no-ops or restore the
@@ -1178,14 +1175,14 @@ func (ctr *container) finalize(ap *DedupJoin, proc *process.Process) error {
 							return err
 						}
 						ctr.snapshotForeignKeys(ap.ForeignKeyChecks)
-						changed, err := ctr.applyUpdateExpressions(
+						outcome, err := ctr.applyUpdateExpressions(
 							proc, ap.UpdateColIdxList, ap.UpdateCheckColIdxList)
 						if err != nil {
 							return err
 						}
 						ctr.recordODKUAction(
-							ap, ctr.batches[idx1], int(idx2), ctr.joinBat1, 0, changed, proc)
-						logicalAffectedRows += odkuAffectedRows(changed, ap.CountFoundRows)
+							ap, ctr.batches[idx1], int(idx2), ctr.joinBat1, 0, outcome, proc)
+						logicalAffectedRows += outcome.affectedRows(ap.CountFoundRows)
 						isFinal := actionIdx == len(sels[1:])-1
 						affectedRows := uint64(0)
 						if isFinal {
@@ -1241,15 +1238,16 @@ func (ctr *container) finalize(ap *DedupJoin, proc *process.Process) error {
 						if err := colexec.SetJoinBatchValues(ctr.joinBat2, ctr.batches[idx1], int64(idx2), 1, ctr.cfs2); err != nil {
 							return err
 						}
-						changed, err := ctr.applyUpdateExpressions(
+						ctr.snapshotForeignKeys(ap.ForeignKeyChecks)
+						outcome, err := ctr.applyUpdateExpressions(
 							proc, ap.UpdateColIdxList, ap.UpdateCheckColIdxList)
 						if err != nil {
 							return err
 						}
-						logicalAffectedRows += odkuAffectedRows(changed, ap.CountFoundRows)
-						anyActionChanged = anyActionChanged || changed
+						logicalAffectedRows += outcome.affectedRows(ap.CountFoundRows)
+						anyActionChanged = anyActionChanged || outcome == updateChanged
 						ctr.recordODKUAction(
-							ap, ctr.batches[idx1], int(idx2), ctr.joinBat1, 0, changed, proc)
+							ap, ctr.batches[idx1], int(idx2), ctr.joinBat1, 0, outcome, proc)
 					}
 					for j, rp := range ap.Result {
 						if handled, err := appendODKUMetadata(
@@ -1317,7 +1315,7 @@ func (ctr *container) withRestoredJoinBat1Vectors(updateCols []int32, fn func() 
 func (ctr *container) applyUpdateExpressions(
 	proc *process.Process,
 	updateCols, checkCols []int32,
-) (bool, error) {
+) (updateOutcome, error) {
 	// Callers seed joinBat1 from SetJoinBatchValues; after the first action this
 	// method leaves it materialized in stableUpdateVecs. Thus the current image
 	// is stable here and needs no pre-Eval copy.
@@ -1330,14 +1328,14 @@ func (ctr *container) applyUpdateExpressions(
 	if ctr.updateExpressions != nil {
 		values, err := ctr.updateExpressions(proc, ctr.joinBat1, ctr.joinBat2)
 		if err != nil {
-			return false, err
+			return updateUnchanged, err
 		}
 		ctr.updateSuspended = values == nil
 		if ctr.updateSuspended {
-			return false, nil
+			return updateUnchanged, nil
 		}
 		if len(values) != len(updateCols) {
-			return false, moerr.NewInternalError(proc.Ctx, "ODKU assignment result count mismatch")
+			return updateUnchanged, moerr.NewInternalError(proc.Ctx, "ODKU assignment result count mismatch")
 		}
 		for i, vec := range values {
 			ctr.joinBat1.Vecs[updateCols[i]] = vec
@@ -1346,7 +1344,7 @@ func (ctr *container) applyUpdateExpressions(
 		for i, exprExec := range ctr.exprExecs {
 			vec, err := exprExec.Eval(proc, []*batch.Batch{ctr.joinBat1, ctr.joinBat2}, nil)
 			if err != nil {
-				return false, err
+				return updateUnchanged, err
 			}
 			ctr.joinBat1.Vecs[updateCols[i]] = vec
 		}
@@ -1358,15 +1356,44 @@ func (ctr *container) applyUpdateExpressions(
 	// current value and the before/after decision.
 	changed := snapshotChanged(ctr.actionBeforeVecs, ctr.joinBat1, checkCols)
 	if !changed {
-		for i, pos := range updateCols {
-			ctr.joinBat1.Vecs[pos] = actionImageBefore[i]
+		restoreUpdateVectors(ctr.joinBat1, updateCols, actionImageBefore)
+		return updateUnchanged, nil
+	}
+	for _, check := range ctr.rowChecks {
+		value, err := check.Eval(proc, []*batch.Batch{ctr.joinBat1, ctr.joinBat2}, nil)
+		if err != nil {
+			return updateUnchanged, err
 		}
-		return false, nil
+		if !vector.GetFixedAtNoTypeCheck[bool](value, 0) {
+			restoreUpdateVectors(ctr.joinBat1, updateCols, actionImageBefore)
+			return updateRejected, nil
+		}
 	}
+	for i := range ctr.parentChecks {
+		parent := &ctr.parentChecks[i]
+		c := parent.constraint
+		if !snapshotChanged(ctr.foreignKeyBeforeVecs[c.Index], ctr.joinBat1, c.Cols) {
+			continue
+		}
+		ok, err := parent.contains(proc, ctr.joinBat1, ctr.joinBat2)
+		if err != nil {
+			return updateUnchanged, err
+		}
+		if !ok {
+			var warning process.WarningAccumulator
+			warning.SetWarningRetentionForProcess(proc)
+			warning.Add(moerr.ER_NO_REFERENCED_ROW_2, moerr.MessageOf(moerr.ErrFKNoReferencedRow2))
+			warning.Flush(proc)
+			warning.Reset()
+			restoreUpdateVectors(ctr.joinBat1, updateCols, actionImageBefore)
+			return updateRejected, nil
+		}
+	}
+
 	if err := ctr.stabilizeUpdateVectors(proc); err != nil {
-		return false, err
+		return updateUnchanged, err
 	}
-	return changed, nil
+	return updateChanged, nil
 }
 
 func (ctr *container) stabilizeUpdateVectors(proc *process.Process) error {
@@ -1425,13 +1452,16 @@ func snapshotVectors(dst []*vector.Vector, bat *batch.Batch, cols []int32) []*ve
 
 func snapshotChanged(before []*vector.Vector, after *batch.Batch, cols []int32) bool {
 	for i, pos := range cols {
-		left, right := before[i], after.Vecs[pos]
-		leftNull, rightNull := left.IsNull(0), right.IsNull(0)
-		if leftNull != rightNull || (!leftNull && !odkuValuesEqual(left, right)) {
+		if odkuValueChanged(before[i], after.Vecs[pos]) {
 			return true
 		}
 	}
 	return false
+}
+
+func odkuValueChanged(left, right *vector.Vector) bool {
+	leftNull, rightNull := left.IsNull(0), right.IsNull(0)
+	return leftNull != rightNull || (!leftNull && !odkuValuesEqual(left, right))
 }
 
 func odkuPhysicalChanged(
@@ -1623,11 +1653,19 @@ func odkuNarrowFloatArrayEqual[T interface{ ToFloat32() float32 }](left, right [
 	return true
 }
 
-func odkuAffectedRows(changed, countFoundRows bool) uint64 {
-	if changed {
+type updateOutcome uint8
+
+const (
+	updateUnchanged updateOutcome = iota
+	updateChanged
+	updateRejected
+)
+
+func (outcome updateOutcome) affectedRows(countFoundRows bool) uint64 {
+	if outcome == updateChanged {
 		return 2
 	}
-	if countFoundRows {
+	if outcome == updateUnchanged && countFoundRows {
 		return 1
 	}
 	return 0
@@ -1673,6 +1711,26 @@ func (ctr *container) foreignKeyChanges(checks []ODKUForeignKeyCheck) []bool {
 			ctr.foreignKeyBeforeVecs[i], ctr.joinBat1, checks[i].ColIdxList)
 	}
 	return ctr.foreignKeyEligibility
+}
+
+// The final FK witness protects the stored change from the start of the
+// statement, even if its last proposal was rejected or touched another column.
+func (ctr *container) probeForeignKeyChanges(ap *DedupJoin, final bool) []bool {
+	eligible := ctr.foreignKeyChanges(ap.ForeignKeyChecks)
+	if final {
+		for _, p := range ctr.parentChecks {
+			c := p.constraint
+			eligible[c.Index] = false
+			for _, pos := range c.Cols {
+				i := slices.Index(ap.UpdateColIdxList, pos)
+				if i >= 0 && odkuValueChanged(ctr.groupBeforeVecs[i], ctr.joinBat1.Vecs[pos]) {
+					eligible[c.Index] = true
+					break
+				}
+			}
+		}
+	}
+	return eligible
 }
 
 func (ctr *container) allForeignKeysEligible(checks []ODKUForeignKeyCheck) []bool {
@@ -1802,9 +1860,9 @@ func (ctr *container) recordODKUInsertAction(
 
 func (ctr *container) recordODKUAction(
 	ap *DedupJoin, input *batch.Batch, inputRow int, target *batch.Batch, targetRow int,
-	successful bool, proc *process.Process,
+	outcome updateOutcome, proc *process.Process,
 ) {
-	if !ap.ODKUResultTracking || input == nil || target == nil ||
+	if outcome == updateRejected || !ap.ODKUResultTracking || input == nil || target == nil ||
 		ap.ODKUOrdinalCol < 0 || ap.ODKUTargetAutoIncrementCol < 0 ||
 		ap.ODKUOrdinalCol >= int32(len(input.Vecs)) ||
 		ap.ODKUTargetAutoIncrementCol >= int32(len(target.Vecs)) {
@@ -1818,7 +1876,7 @@ func (ctr *container) recordODKUAction(
 	if !ok {
 		return
 	}
-	ctr.odkuSummary.RecordAction(ordinal, id, successful)
+	ctr.odkuSummary.RecordAction(ordinal, id, outcome == updateChanged)
 }
 
 func (ctr *container) recordODKUExplicitAction(
@@ -2028,7 +2086,7 @@ func (ctr *container) probeODKUActionRows(
 						return err
 					}
 					ctr.snapshotForeignKeys(ap.ForeignKeyChecks)
-					changed, err := ctr.applyUpdateExpressions(
+					outcome, err := ctr.applyUpdateExpressions(
 						proc, ap.UpdateColIdxList, ap.UpdateCheckColIdxList)
 					if err != nil {
 						return err
@@ -2038,9 +2096,9 @@ func (ctr *container) probeODKUActionRows(
 					}
 					ctr.probeCurrentVecs = snapshotVectors(
 						ctr.probeCurrentVecs, ctr.joinBat1, ap.UpdateColIdxList)
-					ctr.probeLogicalAffected += odkuAffectedRows(changed, ap.CountFoundRows)
-					ctr.probeAnyChanged = ctr.probeAnyChanged || changed
-					ctr.recordODKUAction(ap, ctr.batches[idx1], int(idx2), ctr.joinBat1, 0, changed, proc)
+					ctr.probeLogicalAffected += outcome.affectedRows(ap.CountFoundRows)
+					ctr.probeAnyChanged = ctr.probeAnyChanged || outcome == updateChanged
+					ctr.recordODKUAction(ap, ctr.batches[idx1], int(idx2), ctr.joinBat1, 0, outcome, proc)
 					isFinal := ctr.probeActionIdx == actionCount-1
 					physicalChanged := isFinal && odkuPhysicalChanged(
 						false, ctr.probeAnyChanged, ctr.groupBeforeVecs, ctr.joinBat1, ap.UpdateColIdxList)
@@ -2050,7 +2108,7 @@ func (ctr *container) probeODKUActionRows(
 					}
 					if err := ctr.appendProbeActionRow(
 						ap, ctr.rbat, bat, int64(ctr.probeRow), affectedRows,
-						physicalChanged, isFinal, ctr.foreignKeyChanges(ap.ForeignKeyChecks), proc); err != nil {
+						physicalChanged, isFinal, ctr.probeForeignKeyChanges(ap, isFinal), proc); err != nil {
 						return err
 					}
 					ctr.probeActionIdx++
@@ -2245,14 +2303,14 @@ func (ctr *container) probe(bat *batch.Batch, ap *DedupJoin, proc *process.Proce
 						if len(ap.ForeignKeyChecks) > 0 {
 							ctr.snapshotForeignKeys(ap.ForeignKeyChecks)
 						}
-						changed, err := ctr.applyUpdateExpressions(
+						outcome, err := ctr.applyUpdateExpressions(
 							proc, ap.UpdateColIdxList, ap.UpdateCheckColIdxList)
 						if err != nil {
 							return err
 						}
-						logicalAffectedRows += odkuAffectedRows(changed, ap.CountFoundRows)
-						anyActionChanged = anyActionChanged || changed
-						ctr.recordODKUAction(ap, ctr.batches[idx1], int(idx2), ctr.joinBat1, 0, changed, proc)
+						logicalAffectedRows += outcome.affectedRows(ap.CountFoundRows)
+						anyActionChanged = anyActionChanged || outcome == updateChanged
+						ctr.recordODKUAction(ap, ctr.batches[idx1], int(idx2), ctr.joinBat1, 0, outcome, proc)
 						isFinal := actionIdx == len(actionSels)-1
 						if ap.EmitActionRows || isFinal {
 							physicalChanged := isFinal && odkuPhysicalChanged(
@@ -2263,7 +2321,7 @@ func (ctr *container) probe(bat *batch.Batch, ap *DedupJoin, proc *process.Proce
 							}
 							var fkEligibility []bool
 							if len(ap.ForeignKeyChecks) > 0 {
-								fkEligibility = ctr.foreignKeyChanges(ap.ForeignKeyChecks)
+								fkEligibility = ctr.probeForeignKeyChanges(ap, isFinal)
 							}
 							if err := ctr.appendProbeActionRow(
 								ap, ctr.rbat, bat, int64(i+k), affectedRows,

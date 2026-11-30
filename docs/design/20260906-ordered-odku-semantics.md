@@ -61,7 +61,7 @@ replays it against a stable row image and emits:
 - when action validation is required, an action-final marker and constraint
   eligibility markers.
 
-Action validation is enabled only when a changed target (including its
+For strict ODKU, action validation is enabled only when a changed target (including its
 generated-column closure) can affect CHECK, FK, or NOT NULL semantics.
 CHECK/FK/NOT NULL assertions are barriered before the action-final filter. The
 filter then reduces each key group to its final row. Constraints independent of
@@ -76,6 +76,20 @@ disabled; those states must never manufacture or consume FK metadata.
 `MULTI_UPDATE` consumes the count marker independently and applies the physical
 marker uniformly to base, regular-index, irregular-index, partition, direct,
 and S3 writers.
+
+With `INSERT IGNORE`, CHECK first evaluates the offered row. On a duplicate,
+the replay operator evaluates affected CHECKs on the completed left-to-right
+assignment image. A rejected proposal leaves the preceding accepted row and
+its counters intact. A later input for the same target sees that accepted row.
+A new row publishes its unique keys only after its parent references pass.
+
+An updated FK tuple that matches the offered tuple reuses its parent MARK.
+A computed tuple that differs from both the old and offered values can depend
+on an earlier accepted action. Its first non-null probe opens a projected
+parent reader in the statement transaction on the coordinator. The distinct
+parent keys live in the execution allocation account until reset or free.
+Subsequent proposals reuse the membership set. The final accepted change
+takes the ordinary parent witness lock and revalidates before storage.
 
 For tables with secondary UNIQUE constraints, the planner also emits one
 ordered target-arbitration stage before DEDUP. Each constraint contributes its

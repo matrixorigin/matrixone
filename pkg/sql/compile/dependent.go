@@ -16,7 +16,6 @@ package compile
 
 import (
 	"context"
-	"errors"
 	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -100,6 +99,10 @@ func (c *Compile) compileDependentSource(node *plan.Node) (dependent.SourceFacto
 			return op, nil
 		}), nil
 	}
+	return c.compileTableSource(node), nil
+}
+
+func (c *Compile) compileTableSource(node *plan.Node) dependent.SourceFactory {
 	if node.ObjRef != nil {
 		c.appendMetaTables(node.ObjRef)
 	}
@@ -151,7 +154,7 @@ func (c *Compile) compileDependentSource(node *plan.Node) (dependent.SourceFacto
 		op.Reader, op.Attrs, op.TableID = readers[0], attrs, node.TableDef.TblId
 		op.SetAnalyzeControl(int(node.NodeId), true)
 		return op, nil
-	}), nil
+	})
 }
 
 // Admission precedes operator construction and source I/O. The factory hands
@@ -185,7 +188,7 @@ func dependentSourceFactory(metadata uint64, open func(*process.Process, *mpool.
 			err = vm.Prepare(s.op, proc)
 		}
 		if err != nil {
-			return nil, errors.Join(err, s.CloseWithCause(err))
+			return nil, joinAllocationLifecycleErrors(err, s.CloseWithCause(err))
 		}
 		return s, nil
 	}
@@ -226,15 +229,15 @@ func (s *dependentNativeSource) CloseWithCause(cause error) error {
 		scan.Reader = nil
 	}
 	if closer, ok := s.op.(interface{ CloseReader() error }); ok {
-		err = errors.Join(err, closer.CloseReader())
+		err = joinAllocationLifecycleErrors(err, closer.CloseReader())
 	}
-	terminal := errors.Join(cause, err)
+	terminal := joinAllocationLifecycleErrors(cause, err)
 	vm.Reset(s.op, s.proc, terminal != nil, terminal)
 	vm.Free(s.op, s.proc, terminal != nil, terminal)
 	if owner, ok := s.op.(interface {
 		ClearAllocationAccount(*mpool.AllocationAccount) error
 	}); ok && s.account != nil {
-		err = errors.Join(err, owner.ClearAllocationAccount(s.account))
+		err = joinAllocationLifecycleErrors(err, owner.ClearAllocationAccount(s.account))
 	}
 	s.op.Release()
 	s.op = nil

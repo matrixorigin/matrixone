@@ -540,10 +540,13 @@ func (c *Compile) compileDependentHashJoin(n *plan.Node, children []*plan.Node) 
 			inputTypes[side] = append(inputTypes[side], typ)
 		}
 	}
+	parents := c.compileODKUParents(n)
 	return func(proc *process.Process, ports []*dependent.DemandInput) (vm.Operator, error) {
 		var join vm.Operator
 		if n.JoinType == plan.Node_DEDUP {
-			join = constructDedupJoin(n, inputTypes[0], inputTypes[1], proc)
+			op := constructDedupJoin(n, inputTypes[0], inputTypes[1], proc)
+			op.Parents = parents
+			join = op
 		} else {
 			var hashJoin *hashjoin.HashJoin
 			if n.JoinType == plan.Node_MARK {

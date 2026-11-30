@@ -234,6 +234,17 @@ func (preInsertUnique *PreInsertUnique) Call(proc *process.Process) (vm.CallResu
 	return result, nil
 }
 
+func insertAdmission(proc *process.Process, input *batch.Batch, ref *plan.ColRef) (vector.FunctionParameterWrapper[bool], error) {
+	if ref == nil {
+		return nil, nil
+	}
+	col := int(ref.ColPos)
+	if col < 0 || col >= len(input.Vecs) || !input.Vecs[col].GetType().IsBoolean() {
+		return nil, moerr.NewInternalError(proc.Ctx, "invalid INSERT admission column")
+	}
+	return vector.GenerateFunctionFixedTypeParameter[bool](input.Vecs[col]), nil
+}
+
 // callODKUTargetArbitration assigns one stable target primary key to each
 // logical ODKU action. Constraint order is significant: for each input row the
 // first pre-statement or statement-local conflict wins. Only a row with no
@@ -285,11 +296,18 @@ func (preInsertUnique *PreInsertUnique) callODKUTargetArbitration(
 	} else {
 		preInsertUnique.ctr.buf.CleanOnlyData()
 	}
-	for i := 0; i < outputColumns; i++ {
-		if err := preInsertUnique.ctr.buf.Vecs[i].UnionBatch(
-			inputBat.Vecs[i], 0, inputBat.RowCount(), nil, proc.Mp()); err != nil {
+	admission, err := insertAdmission(proc, inputBat, ctx.InsertAdmitted)
+	if err != nil {
+		return vm.CancelResult, err
+	}
+	var warnings process.WarningAccumulator
+	sels := &preInsertUnique.ctr.sels
+	if admission != nil {
+		if err := sels.InitWithSize(int64(inputBat.RowCount()), proc.Mp()); err != nil {
 			return vm.CancelResult, err
 		}
+		warnings.SetWarningRetentionForProcess(proc)
+		defer warnings.Reset()
 	}
 	targetOutput := preInsertUnique.ctr.buf.Vecs[outputColumns]
 
@@ -337,6 +355,12 @@ func (preInsertUnique *PreInsertUnique) callODKUTargetArbitration(
 				return vm.CancelResult, err
 			}
 		default:
+			if admission != nil {
+				if ok, null := admission.GetValue(uint64(row)); null || !ok {
+					warnings.Add(moerr.ER_NO_REFERENCED_ROW_2, moerr.MessageOf(moerr.ErrFKNoReferencedRow2))
+					continue
+				}
+			}
 			if inputBat.Vecs[pkColumn].IsNull(uint64(row)) {
 				return vm.CancelResult, moerr.NewInvalidInput(proc.Ctx, "NULL ODKU insertion target primary key")
 			}
@@ -368,8 +392,23 @@ func (preInsertUnique *PreInsertUnique) callODKUTargetArbitration(
 				}
 			}
 		}
+		if admission != nil {
+			sels.Add(uint64(row))
+		}
 	}
-	preInsertUnique.ctr.buf.SetRowCount(inputBat.RowCount())
+	allSelected := admission == nil || sels.Count() == inputBat.RowCount()
+	for i, dest := range preInsertUnique.ctr.buf.Vecs[:outputColumns] {
+		if allSelected {
+			err = dest.UnionBatch(inputBat.Vecs[i], 0, inputBat.RowCount(), nil, proc.Mp())
+		} else {
+			err = dest.UnionByMask(inputBat.Vecs[i], sels, proc.Mp())
+		}
+		if err != nil {
+			return vm.CancelResult, err
+		}
+	}
+	preInsertUnique.ctr.buf.SetRowCount(targetOutput.Length())
+	warnings.Flush(proc)
 	result.Batch = preInsertUnique.ctr.buf
 	return result, nil
 }
@@ -496,6 +535,10 @@ func (preInsertUnique *PreInsertUnique) callInsertIgnoreMultiDedup(
 	if err := sels.InitWithSize(int64(inputBat.RowCount()), proc.Mp()); err != nil {
 		return vm.CancelResult, err
 	}
+	admission, err := insertAdmission(proc, inputBat, ctx.InsertAdmitted)
+	if err != nil {
+		return vm.CancelResult, err
+	}
 	var firstGenerated uint64
 	for row := 0; row < inputBat.RowCount(); row++ {
 		generated := false
@@ -515,10 +558,20 @@ func (preInsertUnique *PreInsertUnique) callInsertIgnoreMultiDedup(
 				return vm.CancelResult, err
 			}
 		}
-		accepted := true
+		admitted := true
+		if admission != nil {
+			ok, null := admission.GetValue(uint64(row))
+			admitted = !null && ok
+		}
+		accepted := admitted
 		primaryKeyConflict := false
 		conflictKey := -1
 		for keyIdx, conflictPos := range conflictColumns {
+			// For a rejected generated row only primary-key occupancy matters:
+			// it determines whether this reservation can safely return to the FIFO.
+			if !admitted && (!generated || keyIdx != int(ctx.AutoIncrementKeyIndex)) {
+				continue
+			}
 			conflictVec := inputBat.Vecs[conflictPos]
 			conflictRow := vectorRowIndex(conflictVec, row)
 			if !conflictVec.IsNull(uint64(conflictRow)) &&
@@ -556,7 +609,9 @@ func (preInsertUnique *PreInsertUnique) callInsertIgnoreMultiDedup(
 			}
 		}
 		if !accepted {
-			recordDuplicateWarning(conflictKey, row)
+			if admitted {
+				recordDuplicateWarning(conflictKey, row)
+			}
 			if autoIncrementReorder && generated && !primaryKeyConflict {
 				if !preInsertUnique.hasAcceptedAutoIncrementValue(autoValue) {
 					if err := preInsertUnique.appendAutoIncrementCandidate(proc, autoIncrementVec, row); err != nil {

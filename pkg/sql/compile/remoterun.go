@@ -1082,6 +1082,7 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 			AffectedRowsResultPos:           t.AffectedRowsResultPos,
 			PhysicalChangedRowsResultPos:    t.PhysicalChangedResultPos,
 			UpdateCheckColIdxList:           t.UpdateCheckColIdxList,
+			UpdateRowChecks:                 t.UpdateRowChecks,
 			CountFoundRows:                  t.CountFoundRows,
 			EmitActionRows:                  t.EmitActionRows,
 			ActionFinalResultPos:            t.ActionFinalResultPos,
@@ -1747,6 +1748,7 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		arg.HasODKUAffectedRows = t.HasOdkuAffectedRows
 		arg.AffectedRowsResultPos = t.AffectedRowsResultPos
 		arg.PhysicalChangedResultPos = t.PhysicalChangedRowsResultPos
+		arg.UpdateRowChecks = t.UpdateRowChecks
 		arg.UpdateCheckColIdxList = t.UpdateCheckColIdxList
 		arg.CountFoundRows = t.CountFoundRows
 		arg.EmitActionRows = t.EmitActionRows

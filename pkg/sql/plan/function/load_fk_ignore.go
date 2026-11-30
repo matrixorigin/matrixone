@@ -36,10 +36,10 @@ func RequireLoadFKIgnoreProtocol(ctx context.Context, proc *process.Process) err
 			}
 		}
 	}
-	return moerr.NewNotSupported(ctx, "LOAD IGNORE foreign-key filtering requires MORPC protocol version 125")
+	return moerr.NewNotSupported(ctx, "IGNORE foreign-key filtering requires MORPC protocol version 125")
 }
 
-// loadFKIgnoreCheck is emitted only at explicit LOAD IGNORE's admission barrier.
+// loadFKIgnoreCheck is used by INSERT IGNORE and LOAD DATA IGNORE.
 // Parent existence and MATCH SIMPLE are resolved before this predicate. One
 // combined FK result yields exactly one warning per rejected candidate.
 func loadFKIgnoreCheck(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
@@ -52,7 +52,7 @@ func loadFKIgnoreCheck(parameters []*vector.Vector, result vector.FunctionResult
 		flag, isNull := flags.GetValue(i)
 		pass := !isNull && flag
 		if !pass {
-			warnings.Add(moerr.ER_NO_REFERENCED_ROW_2, "Cannot add or update a child row: a foreign key constraint fails")
+			warnings.Add(moerr.ER_NO_REFERENCED_ROW_2, moerr.MessageOf(moerr.ErrFKNoReferencedRow2))
 		}
 		if err := res.Append(pass, false); err != nil {
 			return err

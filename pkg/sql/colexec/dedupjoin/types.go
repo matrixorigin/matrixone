@@ -267,6 +267,8 @@ type container struct {
 	batchRowCount int64
 
 	exprExecs         []colexec.ExpressionExecutor
+	rowChecks         []colexec.ExpressionExecutor
+	parentChecks      []parentMembership
 	updateExpressions func(*process.Process, *batch.Batch, *batch.Batch) ([]*vector.Vector, error)
 	updateSuspended   bool
 
@@ -356,6 +358,8 @@ type DedupJoin struct {
 	DedupDeleteKeepColIdxList []int32
 	UpdateColIdxList          []int32
 	UpdateColExprList         []*plan.Expr
+	UpdateRowChecks           []*plan.Expr
+	Parents                   []ParentConstraint
 	// UpdateExpressions evaluates one ordered action against its current row
 	// image. A nil result requests ExecYield without publishing that action.
 	// Results remain borrowed until the next invocation or operator cleanup.
@@ -439,7 +443,7 @@ func (dedupJoin *DedupJoin) ClearAllocationAccount(
 		return mpool.ErrAllocationAccountMismatch
 	}
 	if dedupJoin.ctr.mp != nil || dedupJoin.ctr.spillEngine != nil ||
-		len(dedupJoin.ctr.evecs) != 0 || len(dedupJoin.ctr.exprExecs) != 0 ||
+		len(dedupJoin.ctr.evecs) != 0 || len(dedupJoin.ctr.exprExecs) != 0 || len(dedupJoin.ctr.rowChecks) != 0 || len(dedupJoin.ctr.parentChecks) != 0 ||
 		dedupJoin.ctr.matched != nil || dedupJoin.ctr.captured != nil ||
 		len(dedupJoin.ctr.capturedVecs) != 0 || dedupJoin.ctr.rbat != nil ||
 		len(dedupJoin.ctr.buf) != 0 {
@@ -563,6 +567,14 @@ func (ctr *container) cleanExprExecutor() {
 		}
 	}
 	ctr.exprExecs = nil
+	for _, check := range ctr.rowChecks {
+		check.Free()
+	}
+	ctr.rowChecks = nil
+	for i := range ctr.parentChecks {
+		ctr.parentChecks[i].free()
+	}
+	ctr.parentChecks = nil
 }
 
 func (ctr *container) cleanStableUpdateVecs(proc *process.Process) {
