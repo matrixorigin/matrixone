@@ -110,7 +110,7 @@ func TestPlainTextReturnsWhilePDFExtractionIsBlocked(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("PDF extraction blocked the query")
 	}
-	releaseInput, _ := documentInputs.local.acquireOrWait("")
+	releaseInput, _ := documentInputs.local.acquireOrWait(file)
 	if releaseInput != nil {
 		releaseInput()
 		t.Fatal("the converter still owns the document input")
@@ -167,8 +167,8 @@ func TestPlainTextCancellationWhileFetchingOrWaitingForConverter(t *testing.T) {
 			}
 			joinFetch := func() {
 				n := int64(2 * perProviderReads)
-				require.NoError(t, blockingReadSlots.Acquire(ctx, n))
-				blockingReadSlots.Release(n)
+				require.NoError(t, blockingReads.slots.Acquire(ctx, n))
+				blockingReads.slots.Release(n)
 			}
 			if phase == "converter admission" {
 				select {

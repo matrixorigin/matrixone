@@ -47,7 +47,7 @@ func TestSQLReadModeForPath(t *testing.T) {
 		{"unknown named service", &S3FS{name: "shared"}, named, true, SQLReadBlocking},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mode, _ := SQLReadModeForPath(tc.fs, tc.path, tc.cachedRange, false)
+			mode, _ := SQLReadModeForPath(tc.fs, tc.path.File, tc.path, tc.cachedRange, false)
 			assert.Equal(t, tc.want, mode)
 		})
 	}
@@ -56,15 +56,38 @@ func TestSQLReadModeForPath(t *testing.T) {
 	assert.Equal(t, SQLReadInline, objectStorageReadMode(objectStorageAliyun, ObjectStorageArguments{BearerToken: "test"}))
 }
 
+func TestSQLReadLocalKeyMatchesFileMapping(t *testing.T) {
+	local := &LocalETLFS{name: "local", rootPath: "/data"}
+	disk := &S3FS{name: "disk", rawStorage: &diskObjectStorage{path: "/data"}, keyPrefix: "docs"}
+	services, err := NewFileServices("local", local, disk)
+	assert.NoError(t, err)
+	for _, tc := range []struct{ raw, key string }{
+		{"/data/docs/./a", "/data/docs/a"},
+		{"local:docs/a", "/data/docs/a"},
+		{"disk:a", "/data/docs/a"},
+		{"s3-opts,endpoint=disk,bucket=/data,key-prefix=docs:a", "/data/docs/a"},
+		{"/data/other/a", "/data/other/a"},
+		{"data/docs/a", "data/docs/a"},
+	} {
+		parsed, err := ParsePath(tc.raw)
+		if !assert.NoError(t, err) {
+			continue
+		}
+		mode, key := SQLReadModeForPath(services, tc.raw, parsed, false, false)
+		assert.Equal(t, SQLReadLocal, mode, tc.raw)
+		assert.Equal(t, tc.key, key, tc.raw)
+	}
+}
+
 func TestBlockingSQLReadsShareTheProviderAuthority(t *testing.T) {
 	mode, configured := objectStorageSQLReadSource(objectStorageHDFS, ObjectStorageArguments{Endpoint: "HOST:9000"}, true)
 	assert.Equal(t, SQLReadBlocking, mode)
-	mode, dynamic := SQLReadModeForPath(nil, Path{Service: "hdfs", File: "another-object",
+	mode, dynamic := SQLReadModeForPath(nil, "", Path{Service: "hdfs", File: "another-object",
 		ServiceArguments: []string{"endpoint=hdfs://caller@host:9000/path?user=other", "user=tenant"}}, false, false)
 	assert.Equal(t, SQLReadBlocking, mode)
 	assert.Equal(t, "endpoint:host:9000", configured)
 	assert.Equal(t, configured, dynamic)
-	_, other := SQLReadModeForPath(nil, Path{Service: "hdfs", ServiceArguments: []string{"endpoint=other:9000"}}, false, false)
+	_, other := SQLReadModeForPath(nil, "", Path{Service: "hdfs", ServiceArguments: []string{"endpoint=other:9000"}}, false, false)
 	assert.NotEqual(t, configured, other)
 }
 
@@ -73,9 +96,9 @@ func TestSQLDocumentReadsShareTheProviderAuthority(t *testing.T) {
 	assert.Equal(t, SQLReadInline, mode)
 	assert.Equal(t, "endpoint:host:9000", key)
 	fs := &S3FS{name: "store", sqlReadMode: mode, sqlReadProvider: key, diskCache: &DiskCache{}}
-	mode, named := SQLReadModeForPath(fs, Path{Service: "store", File: "range"}, true, true)
+	mode, named := SQLReadModeForPath(fs, "", Path{Service: "store", File: "range"}, true, true)
 	assert.Equal(t, SQLReadDiskCache, mode)
-	mode, dynamic := SQLReadModeForPath(nil, Path{Service: "s3-opts", File: "object",
+	mode, dynamic := SQLReadModeForPath(nil, "", Path{Service: "s3-opts", File: "object",
 		ServiceArguments: []string{"endpoint=https://host:9000", "bucket=other", "key=test", "secret=test"}}, false, true)
 	assert.Equal(t, SQLReadInline, mode)
 	assert.Equal(t, key, named)

@@ -195,12 +195,12 @@ func (d Datalink) GetPlainText(proc *process.Process) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	mode, provider := fileservice.SQLReadModeForPath(proc.GetFileService(), path, d.Size >= 0, true)
-	releaseInput, err := documentInputs.acquire(ctx, mode, provider)
+	mode, source := fileservice.SQLReadModeForPath(proc.GetFileService(), d.MoPath, path, d.Size >= 0, true)
+	releaseInput, err := documentInputs.acquire(ctx, mode, source)
 	if err != nil {
 		return nil, err
 	}
-	data, err := readClassifiedDatalink(proc, mode, provider, func(ctx context.Context, fs fileservice.FileService) ([]byte, error) {
+	data, err := readClassifiedDatalink(proc, mode, source, func(ctx context.Context, fs fileservice.FileService) ([]byte, error) {
 		return d.readBytes(ctx, fs, -1)
 	}, releaseInput)
 	if err != nil {

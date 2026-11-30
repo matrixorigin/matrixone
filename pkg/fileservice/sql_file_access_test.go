@@ -204,7 +204,7 @@ func TestSQLFileS3UsesEnvironmentRegionWhenNotSpecified(t *testing.T) {
 	spec := "s3-opts,bucket=owned-bucket-123456,key=caller-key,secret=caller-secret:object"
 	parsed, err := ParsePath(spec)
 	require.NoError(t, err)
-	mode, provider := SQLReadModeForPath(nil, parsed, false, true)
+	mode, provider := SQLReadModeForPath(nil, spec, parsed, false, true)
 	require.Equal(t, SQLReadInline, mode)
 	require.Equal(t, "endpoint:s3.us-east-2.amazonaws.com", provider)
 	require.Zero(t, calls)
@@ -259,19 +259,19 @@ func TestSQLDocumentConfiguredAWSProviderUsesClientEndpoint(t *testing.T) {
 			u, err := url.Parse(req.URL)
 			require.NoError(t, err)
 			require.Equal(t, tc.host, u.Host)
-			mode, provider := SQLReadModeForPath(fs, Path{Service: "documents"}, false, true)
+			mode, provider := SQLReadModeForPath(fs, "", Path{Service: "documents"}, false, true)
 			require.Equal(t, SQLReadInline, mode)
 			require.Equal(t, "endpoint:"+u.Host, provider)
 
 			dynamic := Path{Service: "s3-opts", ServiceArguments: []string{
 				"endpoint=https://" + u.Host, "region=us-east-2", "bucket=other",
 			}}
-			_, explicit := SQLReadModeForPath(nil, dynamic, false, true)
+			_, explicit := SQLReadModeForPath(nil, "", dynamic, false, true)
 			require.Equal(t, provider, explicit)
 			if tc.checkImplicit {
 				dynamic.ServiceArguments[0] = "endpoint="
 				dynamic.ServiceArguments[1] = "region=" + client.Options().Region
-				_, implicit := SQLReadModeForPath(nil, dynamic, false, true)
+				_, implicit := SQLReadModeForPath(nil, "", dynamic, false, true)
 				require.Equal(t, provider, implicit)
 			}
 		})

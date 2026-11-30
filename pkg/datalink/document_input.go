@@ -24,9 +24,8 @@ import (
 var documentInputs = newDocumentInputBudget(perProviderReads)
 
 // The input permit covers fetching, waiting for a converter, and converting.
-// One local reservation and two per remote class preserve progress across
-// independent sources. The shared capacity lets a single source still use
-// the full converter concurrency without reserving that much for each class.
+// Two reservations per class preserve progress across independent sources.
+// The shared capacity lets one source still use the full converter concurrency.
 type documentInputBudget struct {
 	shared      chan struct{}
 	local       documentInputReservations
@@ -37,13 +36,13 @@ type documentInputBudget struct {
 func newDocumentInputBudget(parallelism int) *documentInputBudget {
 	return &documentInputBudget{
 		shared:      make(chan struct{}, parallelism-1),
-		local:       documentInputReservations{slots: make([]documentInputSlot, 1)},
+		local:       documentInputReservations{slots: make([]documentInputSlot, 2)},
 		cooperative: documentInputReservations{slots: make([]documentInputSlot, 2)},
 		blocking:    documentInputReservations{slots: make([]documentInputSlot, 2)},
 	}
 }
 
-func (b *documentInputBudget) acquire(ctx context.Context, mode fileservice.SQLReadMode, provider string) (func(), error) {
+func (b *documentInputBudget) acquire(ctx context.Context, mode fileservice.SQLReadMode, source string) (func(), error) {
 	reservations := &b.cooperative
 	switch mode {
 	case fileservice.SQLReadLocal:
@@ -55,7 +54,7 @@ func (b *documentInputBudget) acquire(ctx context.Context, mode fileservice.SQLR
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		release, room := reservations.acquireOrWait(provider)
+		release, room := reservations.acquireOrWait(source)
 		if release != nil {
 			return release, nil
 		}
@@ -70,8 +69,8 @@ func (b *documentInputBudget) acquire(ctx context.Context, mode fileservice.SQLR
 }
 
 type documentInputSlot struct {
-	provider string
-	inUse    bool
+	source string
+	inUse  bool
 }
 
 type documentInputReservations struct {
@@ -80,14 +79,14 @@ type documentInputReservations struct {
 	room  chan struct{}
 }
 
-func (r *documentInputReservations) acquireOrWait(provider string) (func(), <-chan struct{}) {
+func (r *documentInputReservations) acquireOrWait(source string) (func(), <-chan struct{}) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	var free *documentInputSlot
 	for i := range r.slots {
 		slot := &r.slots[i]
-		if slot.inUse && slot.provider == provider {
-			// A provider may occupy only one reservation within its class.
+		if slot.inUse && slot.source == source {
+			// A source may occupy only one reservation within its class.
 			free = nil
 			break
 		}
@@ -101,7 +100,7 @@ func (r *documentInputReservations) acquireOrWait(provider string) (func(), <-ch
 		}
 		return nil, r.room
 	}
-	*free = documentInputSlot{provider: provider, inUse: true}
+	*free = documentInputSlot{source: source, inUse: true}
 	return func() {
 		r.mu.Lock()
 		defer r.mu.Unlock()

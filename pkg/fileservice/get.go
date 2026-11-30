@@ -18,6 +18,7 @@ import (
 	"context"
 	"net/url"
 	"os"
+	pathpkg "path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -141,12 +142,14 @@ const (
 	SQLReadDiskCache
 )
 
-// SQLReadModeForPath identifies the I/O mode and the provider for blocking
-// reads. Callers that also admit buffered input can request a provider for
-// cooperative reads. The key excludes object paths, options and credentials.
-func SQLReadModeForPath(fs FileService, path Path, cachedRange, identifyProvider bool) (SQLReadMode, string) {
+// SQLReadModeForPath identifies the I/O mode and its admission source. Local
+// keys are lexical paths. Remote keys identify providers without object paths
+// or credentials. Callers admitting buffered input can request a key for
+// cooperative reads as well.
+func SQLReadModeForPath(fs FileService, rawPath string, path Path, cachedRange, identifyProvider bool) (SQLReadMode, string) {
 	if path.Service == "" {
-		return SQLReadLocal, ""
+		// The parsed file omits leading slashes. Local ETL uses the raw path.
+		return SQLReadLocal, filepath.Clean(rawPath)
 	}
 	if len(path.ServiceArguments) != 0 {
 		args, err := parseFileServiceArguments(path, true)
@@ -154,7 +157,11 @@ func SQLReadModeForPath(fs FileService, path Path, cachedRange, identifyProvider
 			return SQLReadInline, "" // The normal path reports the argument error.
 		}
 		args.callerCredentialsOnly = true
-		return objectStorageSQLReadSource(selectObjectStorageBackend(args), args, identifyProvider)
+		backend := selectObjectStorageBackend(args)
+		if backend == objectStorageDisk {
+			return SQLReadLocal, filepath.Join(args.Bucket, pathpkg.Join(args.KeyPrefix, path.File))
+		}
+		return objectStorageSQLReadSource(backend, args, identifyProvider)
 	}
 
 	service, err := Get[ETLFileService](fs, path.Service)
@@ -163,8 +170,11 @@ func SQLReadModeForPath(fs FileService, path Path, cachedRange, identifyProvider
 	}
 	switch service := service.(type) {
 	case *LocalETLFS:
-		return SQLReadLocal, ""
+		return SQLReadLocal, service.toNativeFilePath(path.File)
 	case *S3FS:
+		if disk, ok := service.rawStorage.(*diskObjectStorage); ok {
+			return SQLReadLocal, filepath.Join(disk.path, service.pathToKey(path.File))
+		}
 		if service.sqlReadMode == SQLReadInline && cachedRange && service.diskCache != nil {
 			return SQLReadDiskCache, service.sqlReadProvider
 		}

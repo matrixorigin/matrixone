@@ -65,7 +65,7 @@ func TestDocumentInputBudgetIsolatesSources(t *testing.T) {
 				defer admit(fileservice.SQLReadBlocking, "hdfs-b")()
 
 				awsProvider := func(region string) string {
-					mode, provider := fileservice.SQLReadModeForPath(nil, fileservice.Path{
+					mode, provider := fileservice.SQLReadModeForPath(nil, "", fileservice.Path{
 						Service: "s3-opts", ServiceArguments: []string{"endpoint=", "region=" + region, "bucket=docs"},
 					}, false, true)
 					require.Equal(t, fileservice.SQLReadInline, mode)
@@ -76,7 +76,10 @@ func TestDocumentInputBudgetIsolatesSources(t *testing.T) {
 				// A cached range on the same provider uses the same reservation.
 				verifyBlocked(fileservice.SQLReadDiskCache, east)
 				release := admit(fileservice.SQLReadInline, west)
-				defer admit(fileservice.SQLReadLocal, "")()
+				defer admit(fileservice.SQLReadLocal, "/local/a.docx")()
+				verifyBlocked(fileservice.SQLReadLocal, "/local/a.docx")
+				defer admit(fileservice.SQLReadLocal, "/local/b.docx")()
+				verifyBlocked(fileservice.SQLReadLocal, "/local/c.docx")
 				verifyBlocked(fileservice.SQLReadInline, europe)
 
 				release()

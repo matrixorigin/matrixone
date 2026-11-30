@@ -30,61 +30,83 @@ import (
 )
 
 var perProviderReads = runtime.GOMAXPROCS(0)
-var localReadSlots = semaphore.NewWeighted(int64(2 * perProviderReads))
-var blockingReadSlots = semaphore.NewWeighted(int64(2 * perProviderReads))
+var localReads = newReadBudget(perProviderReads)
+var blockingReads = newReadBudget(perProviderReads)
 
-// Only admitted workers have entries. Waiters on a full provider return their
-// global slot before sleeping, leaving capacity for other providers.
-var blockingProviders = struct {
+// Optional cache reads share one source distinct from filesystem paths.
+const diskCacheReadSource = "\x00"
+
+// Only admitted workers have entries. A waiter releases its shared permit
+// before waiting for room at its source.
+type readBudget struct {
 	sync.Mutex
-	active map[string]*providerReads
-}{active: make(map[string]*providerReads)}
+	slots     *semaphore.Weighted
+	perSource int
+	active    map[string]sourceReads
+}
 
-type providerReads struct {
+type sourceReads struct {
 	count int
 	room  chan struct{}
 }
 
-func acquireBlockingRead(ctx context.Context, key string) (func(), error) {
+func newReadBudget(parallelism int) *readBudget {
+	return &readBudget{
+		slots:     semaphore.NewWeighted(int64(2 * parallelism)),
+		perSource: parallelism,
+		active:    make(map[string]sourceReads),
+	}
+}
+
+func (b *readBudget) acquire(ctx context.Context, source string, wait bool) (func(), error) {
 	for {
-		if err := blockingReadSlots.Acquire(ctx, 1); err != nil {
-			return nil, err
+		if wait {
+			if err := b.slots.Acquire(ctx, 1); err != nil {
+				return nil, err
+			}
+		} else if !b.slots.TryAcquire(1) {
+			return nil, nil
 		}
-		blockingProviders.Lock()
-		p := blockingProviders.active[key]
-		if p == nil {
-			p = new(providerReads)
-			blockingProviders.active[key] = p
+		b.Lock()
+		state := b.active[source]
+		if state.count < b.perSource {
+			state.count++
+			b.active[source] = state
+			b.Unlock()
+			return func() { b.release(source) }, nil
 		}
-		if p.count < perProviderReads {
-			p.count++
-			blockingProviders.Unlock()
-			return func() {
-				blockingProviders.Lock()
-				p.count--
-				if p.room != nil {
-					close(p.room)
-					p.room = nil
-				}
-				if p.count == 0 {
-					delete(blockingProviders.active, key)
-				}
-				blockingProviders.Unlock()
-				blockingReadSlots.Release(1)
-			}, nil
+		if wait && state.room == nil {
+			state.room = make(chan struct{})
+			b.active[source] = state
 		}
-		if p.room == nil {
-			p.room = make(chan struct{})
+		b.Unlock()
+		b.slots.Release(1)
+		if !wait {
+			return nil, nil
 		}
-		room := p.room
-		blockingProviders.Unlock()
-		blockingReadSlots.Release(1)
 		select {
-		case <-room:
+		case <-state.room:
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
 	}
+}
+
+func (b *readBudget) release(source string) {
+	b.Lock()
+	state := b.active[source]
+	if state.room != nil {
+		close(state.room)
+		state.room = nil
+	}
+	state.count--
+	if state.count == 0 {
+		delete(b.active, source)
+	} else {
+		b.active[source] = state
+	}
+	b.Unlock()
+	b.slots.Release(1)
 }
 
 func readDatalink[T any](proc *process.Process, source Datalink, cachedRange bool, read func(context.Context, fileservice.FileService) (T, error)) (T, error) {
@@ -101,13 +123,13 @@ func readDatalink[T any](proc *process.Process, source Datalink, cachedRange boo
 		var zero T
 		return zero, err
 	}
-	mode, provider := fileservice.SQLReadModeForPath(fs, path, cachedRange, false)
-	return readClassifiedDatalink(proc, mode, provider, read, nil)
+	mode, key := fileservice.SQLReadModeForPath(fs, source.MoPath, path, cachedRange, false)
+	return readClassifiedDatalink(proc, mode, key, read, nil)
 }
 
 // A successful read returns ownership of the input permit to its caller.
 // An unsuccessful read releases it only when any detached I/O has finished.
-func readClassifiedDatalink[T any](proc *process.Process, mode fileservice.SQLReadMode, provider string,
+func readClassifiedDatalink[T any](proc *process.Process, mode fileservice.SQLReadMode, source string,
 	read func(context.Context, fileservice.FileService) (T, error), releaseInput func(),
 ) (result T, err error) {
 	if releaseInput != nil {
@@ -124,16 +146,16 @@ func readClassifiedDatalink[T any](proc *process.Process, mode fileservice.SQLRe
 	var releaseIO func()
 	switch mode {
 	case fileservice.SQLReadLocal:
-		err = localReadSlots.Acquire(ctx, 1)
-		releaseIO = func() { localReadSlots.Release(1) }
+		releaseIO, err = localReads.acquire(ctx, source, true)
 	case fileservice.SQLReadDiskCache:
-		if localReadSlots.TryAcquire(1) {
-			releaseIO = sync.OnceFunc(func() { localReadSlots.Release(1) })
+		releaseIO, err = localReads.acquire(ctx, diskCacheReadSource, false)
+		if releaseIO != nil {
+			releaseIO = sync.OnceFunc(releaseIO)
 		} else {
 			ctx = fileservice.WithSQLDiskCacheRead(ctx, nil)
 		}
 	case fileservice.SQLReadBlocking:
-		releaseIO, err = acquireBlockingRead(ctx, provider)
+		releaseIO, err = blockingReads.acquire(ctx, source, true)
 	}
 	if err != nil {
 		return result, err
