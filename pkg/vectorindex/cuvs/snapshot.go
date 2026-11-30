@@ -30,8 +30,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 )
 
-const GPUMultiSimulationVar = "gpu_multi_simulation"
-
 // ReindexChangesStorageType reports whether the new decoder needs the model
 // to be published atomically with the index parameters.
 func ReindexChangesStorageType(table *plan.TableDef, index *plan.IndexDef, oldQuantization, newQuantization string) bool {
@@ -53,19 +51,21 @@ func ReindexChangesStorageType(table *plan.TableDef, index *plan.IndexDef, oldQu
 // ResolveIndexIncludeColumns uses the stored index parameters and source schema
 // to derive the CDC frame header and row layout.
 func ResolveIndexIncludeColumns(table *plan.TableDef, algoParams string) ([]IncludeBinding, string, int, error) {
-	if algoParams == "" {
-		return nil, "", 0, nil
-	}
-	node, err := sonic.Get([]byte(algoParams), catalog.IncludedColumns)
-	if err != nil {
-		return nil, "", 0, nil
-	}
-	names, err := node.StrictString()
-	if err != nil {
-		return nil, "", 0, nil
-	}
-	return ResolveIncludeColumns(names, table.Name2ColIndex,
+	return ResolveIncludeColumns(IncludeColumnsParam(algoParams), table.GetName2ColIndex(),
 		func(pos int32) int32 { return table.Cols[pos].Typ.Id })
+}
+
+// IncludeColumnsParam reads the comma-separated INCLUDE names stored by cuVS indexes.
+func IncludeColumnsParam(params string) string {
+	if params == "" {
+		return ""
+	}
+	value, err := sonic.Get([]byte(params), catalog.IncludedColumns)
+	if err != nil {
+		return ""
+	}
+	names, _ := value.StrictString()
+	return names
 }
 
 // PrepareSnapshotMarker captures the old chunk floor before a full rebuild.

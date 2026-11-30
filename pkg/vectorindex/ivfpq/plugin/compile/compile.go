@@ -12,105 +12,35 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package compile implements the IVF-PQ plugin's compile-layer (DDL) hooks.
-//
-// Scope: anything that runs during DDL execution — CREATE INDEX, ALTER
-// REINDEX, DROP INDEX, ALTER TABLE column changes that touch an indexed
-// column. The four Hooks methods cover those four operations.
-//
-// The lifted logic operates through a CompileContext provided by the SQL
-// layer (pkg/sql/compile/plugin_context.go), so this package does not
-// import pkg/sql/compile — that would create a cycle.
-//
-// What CompileContext exposes (see pkg/indexplugin/compile/hooks.go
-// for the contract):
-//
-//	Ctx()                   — request context.Context
-//	Database()              — engine.Database for the indexed table's db
-//	QryDatabase()           — database name from the parsed query
-//	OriginalTableDef()      — plan.TableDef of the parent (indexed) table
-//	IndexInfo()             — plan.CreateTable carrying the hidden-table
-//	                          DDL during CREATE; nil during ALTER REINDEX
-//	MainTableID()           — parent table ID
-//	MainExtra()             — parent table SchemaExtra (gets mutated to
-//	                          record new index-table IDs)
-//	RunSql(sql)             — execute a SQL statement in the current txn
-//	BuildIndexTable(def)    — create one hidden table from its TableDef
-//	ResolveVariable(...)    — system-variable lookup (proc.GetResolveVar)
-//
-// Lifted from:
-//   - pkg/sql/compile/ddl_index_algo.go:802 (handleVectorIvfpqIndex)
-//   - pkg/sql/compile/util.go:740,757      (gen{Delete,Build}IvfpqIndex)
+// Package compile implements the IVF-PQ index's DDL hooks.
 package compile
 
 import (
-	"encoding/json"
-	"fmt"
-	"strings"
-
-	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	compileplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/compile"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/cache"
 	cuvscdc "github.com/matrixorigin/matrixone/pkg/vectorindex/cuvs"
+	cuvscompile "github.com/matrixorigin/matrixone/pkg/vectorindex/cuvs/compile"
 	ivfpqruntime "github.com/matrixorigin/matrixone/pkg/vectorindex/ivfpq/plugin/runtime"
 )
-
-// insertIntoIvfpqIndexTableFormat is the SQL template used to populate the
-// IVF-PQ index storage table. Lifted from pkg/sql/compile/util.go:126.
-// The %s placeholders are pre-quoted/escaped via pkg/common/sqlquote: the
-// source table and alias are quoted identifiers, params + config are escaped
-// string literals, and the pk / part are quoted column references.
-const insertIntoIvfpqIndexTableFormat = "SELECT f.* from %s AS %s CROSS APPLY ivfpq_create(%s, %s, %s, %s) AS f;"
 
 // actionIvfpqReindex mirrors idxcron.Action_*. Inlined to avoid an
 // import cycle through pkg/vectorindex/idxcron. Stays in lock-step with
 // pkg/vectorindex/ivfpq/plugin/runtime/runtime.go:48.
 const actionIvfpqReindex = "ivfpq_reindex"
 
-// Hooks implements plugin/compile.Hooks for IVF-PQ.
-//
-// All four methods below are required by the framework. If you add a hook
-// to plugin/compile/hooks.go and don't implement it here, the
-// `var _ compileplugin.Hooks = Hooks{}` interface check (at the bottom of
-// this file) breaks the build.
+// Hooks implements the IVF-PQ DDL hooks.
 type Hooks struct{}
 
 const threadsBuildVar = "ivfpq_threads_build"
 
-// HandleCreateIndex runs during CREATE INDEX (and as the worker for
-// HandleReindex). Called once per multi-table index; indexDefs is keyed by
-// IndexAlgoTableType (the same strings CatalogHooks.HiddenTableTypes()
-// returns). For IVF-PQ that's {"ivfpq_meta", "ivfpq_index"}.
-//
-// Responsibilities:
-//  1. Validate the indexDefs shape (number of tables, key parts).
-//  2. Create the hidden tables via ctx.BuildIndexTable.
-//  3. Clear stale runtime cache entries (vectorindex/cache).
-//  4. Wipe any pre-existing rows in the hidden tables (DELETE FROM ...).
-//  5. Populate the storage table from the source table — IVF-PQ uses
-//     CROSS APPLY ivfpq_create(...) which the engine routes to the
-//     ivfpq_create table-function builder in pkg/sql/plan/ivfpq.go.
-//
-// The sync-vs-async branch is driven by the index's `async`
-// IndexAlgoParam (catalog.IndexParamAsync). Default (key missing or
-// "false"): forceSync=true — ivfpq_create runs inline before the CDC
-// task is registered. Explicit async="true": forceSync=false — the
-// first CDC iteration builds the model.
-//
-// Lifted from Scope.handleVectorIvfpqIndex
-// (pkg/sql/compile/ddl_index_algo.go:802).
+// HandleCreateIndex builds inline by default. ASYNC defers the initial build
+// to the CDC job's source snapshot.
 func (h Hooks) HandleCreateIndex(ctx compileplugin.CompileContext, indexDefs map[string]*plan.IndexDef) error {
-	metaDef, ok := indexDefs[catalog.Ivfpq_TblType_Metadata]
-	if !ok || metaDef == nil {
-		return h.handleCreate(ctx, indexDefs, true, false)
-	}
-	async, err := catalog.IndexParamAsync(metaDef.IndexAlgoParams)
+	async, err := catalog.IndexParamAsync(indexDefs[catalog.Ivfpq_TblType_Metadata].GetIndexAlgoParams())
 	if err != nil {
 		return err
 	}
@@ -153,12 +83,12 @@ func (h Hooks) handleCreate(ctx compileplugin.CompileContext, indexDefs map[stri
 	if len(indexDefs) != 2 {
 		return moerr.NewInternalErrorNoCtx("invalid ivfpq index table definition")
 	}
-	metaDef, ok := indexDefs[catalog.Ivfpq_TblType_Metadata]
-	if !ok {
+	metaDef := indexDefs[catalog.Ivfpq_TblType_Metadata]
+	if metaDef == nil {
 		return moerr.NewInternalErrorNoCtx("ivfpq_meta index definition not found")
 	}
-	storageDef, ok := indexDefs[catalog.Ivfpq_TblType_Storage]
-	if !ok {
+	storageDef := indexDefs[catalog.Ivfpq_TblType_Storage]
+	if storageDef == nil {
 		return moerr.NewInternalErrorNoCtx("ivfpq_index index definition not found")
 	}
 	if len(metaDef.Parts) != 1 {
@@ -183,11 +113,11 @@ func (h Hooks) handleCreate(ctx compileplugin.CompileContext, indexDefs map[stri
 	}
 
 	if forceSync {
-		cache.Cache.RemoveCuvs(storageDef.IndexTableName)
 		statements, err := h.SourceSnapshotInitSQL(ctx, indexDefs)
 		if err != nil {
 			return err
 		}
+		cache.Cache.RemoveCuvs(storageDef.IndexTableName)
 		if reindex {
 			if err := cuvscdc.ReplaceSnapshot(ctx.QryDatabase(), originalTableDef, storageDef, statements, ctx.RunSqlWithResult); err != nil {
 				return err
@@ -218,20 +148,13 @@ func (h Hooks) handleCreate(ctx compileplugin.CompileContext, indexDefs map[stri
 }
 
 func (Hooks) SourceSnapshotBuildVars() []string {
-	return []string{threadsBuildVar, cuvscdc.GPUMultiSimulationVar}
+	return []string{threadsBuildVar, cuvscompile.GPUMultiSimulationVar}
 }
 
 // SourceSnapshotInitSQL replaces the complete model from a single source snapshot.
 func (Hooks) SourceSnapshotInitSQL(ctx compileplugin.SourceSnapshotContext, defs map[string]*plan.IndexDef) ([]string, error) {
-	clear, err := genDeleteSQL(defs, ctx.QryDatabase())
-	if err != nil {
-		return nil, err
-	}
-	build, err := genBuildSQL(ctx, defs)
-	if err != nil {
-		return nil, err
-	}
-	return append(clear, build...), nil
+	return cuvscompile.SourceSnapshotSQL(ctx, catalog.MoIndexIvfpqAlgo, threadsBuildVar,
+		defs[catalog.Ivfpq_TblType_Metadata], defs[catalog.Ivfpq_TblType_Storage])
 }
 
 // registerIdxcronUpdate writes the cron task's frozen-metadata row into
@@ -302,7 +225,7 @@ func (Hooks) HandleDropIndex(_ compileplugin.CompileContext, defs map[string]*pl
 	logutil.Infof("[plugin] ivfpq HandleDropIndex: defs=%d", len(defs))
 	// Evict the cached search index so its GPU resources are freed NOW, rather
 	// than lingering until the 5-min VectorIndexCacheTTL housekeeping reaps it.
-	if storageDef, ok := defs[catalog.Ivfpq_TblType_Storage]; ok {
+	if storageDef := defs[catalog.Ivfpq_TblType_Storage]; storageDef != nil {
 		cache.Cache.RemoveCuvs(storageDef.IndexTableName)
 	}
 	return nil
@@ -312,16 +235,7 @@ func (Hooks) HiddenTableDropPriority(_ string) int {
 	return 0
 }
 
-// IdxcronMetadata pins IVF-PQ's build-time params into the cron task's
-// metadata blob — see CAGRA's compile.go for the rationale.
-// kmeans_train_percent is consumed at rebuild time by the cuvs
-// ivfpq_create table function (pkg/sql/colexec/table_function/
-// ivfpq_create_gpu.go:310 — read via proc.GetResolveVariableFunc),
-// so it must be pinned here for the value the user picked at
-// CREATE INDEX to survive into the cron-triggered rebuild.
-// kmeans_max_iteration is captured for parity with kmeans_train_percent
-// and to future-proof against a downstream cuvs ivfpq_create that
-// consumes it.
+// IdxcronMetadata captures the session settings used by scheduled rebuilds.
 func (Hooks) IdxcronMetadata(ctx compileplugin.CompileContext) ([]byte, error) {
 	logutil.Infof("[plugin] ivfpq IdxcronMetadata: isFrontend=%v", ctx.IsFrontend())
 	return compileplugin.BuildIdxcronMetadata(ctx, compileplugin.IdxcronVarSpec{
@@ -331,7 +245,7 @@ func (Hooks) IdxcronMetadata(ctx compileplugin.CompileContext) ([]byte, error) {
 		// idxcron reindex. The experimental flag is NOT captured either: the
 		// background reindex (IsFrontend=false) skips the experimental gate.
 		Capture: []string{
-			"ivfpq_threads_build",
+			threadsBuildVar,
 			"lower_case_table_names",
 		},
 	})
@@ -339,108 +253,3 @@ func (Hooks) IdxcronMetadata(ctx compileplugin.CompileContext) ([]byte, error) {
 
 // Compile-time interface check.
 var _ compileplugin.Hooks = Hooks{}
-
-// genDeleteSQL is lifted from pkg/sql/compile/util.go:740.
-func genDeleteSQL(indexDefs map[string]*plan.IndexDef, qryDatabase string) ([]string, error) {
-	meta, ok := indexDefs[catalog.Ivfpq_TblType_Metadata]
-	if !ok {
-		return nil, moerr.NewInternalErrorNoCtx("ivfpq_meta index definition not found")
-	}
-	idx, ok := indexDefs[catalog.Ivfpq_TblType_Storage]
-	if !ok {
-		return nil, moerr.NewInternalErrorNoCtx("ivfpq_index index definition not found")
-	}
-	return []string{
-		fmt.Sprintf("DELETE FROM %s WHERE TRUE", sqlquote.QualifiedIdent(qryDatabase, meta.IndexTableName)),
-		fmt.Sprintf("DELETE FROM %s WHERE TRUE", sqlquote.QualifiedIdent(qryDatabase, idx.IndexTableName)),
-	}, nil
-}
-
-// genBuildSQL is lifted from pkg/sql/compile/util.go:757.
-func genBuildSQL(ctx compileplugin.SourceSnapshotContext, indexDefs map[string]*plan.IndexDef) ([]string, error) {
-	originalTableDef := ctx.OriginalTableDef()
-	qryDatabase := ctx.QryDatabase()
-	const srcAlias = "src"
-	pkCol := originalTableDef.Pkey.PkeyColName
-
-	meta, ok := indexDefs[catalog.Ivfpq_TblType_Metadata]
-	if !ok {
-		return nil, moerr.NewInternalErrorNoCtx("ivfpq_meta index definition not found")
-	}
-	idx, ok := indexDefs[catalog.Ivfpq_TblType_Storage]
-	if !ok {
-		return nil, moerr.NewInternalErrorNoCtx("ivfpq_index index definition not found")
-	}
-
-	cfg := vectorindex.IndexTableConfig{
-		MetadataTable: meta.IndexTableName,
-		IndexTable:    idx.IndexTableName,
-		DbName:        qryDatabase,
-		SrcTable:      originalTableDef.Name,
-		PKey:          srcAlias + "." + pkCol,
-		KeyPart:       idx.Parts[0],
-	}
-
-	threads, err := ctx.ResolveVariable(threadsBuildVar, true, false)
-	if err != nil {
-		return nil, err
-	}
-	cfg.ThreadsBuild = threads.(int64)
-
-	// max_index_capacity now rides algo_params as a flat key (written at
-	// CREATE INDEX); ivfpq_create reads it from there.
-	gpusim, err := ctx.ResolveVariable(cuvscdc.GPUMultiSimulationVar, true, false)
-	if err != nil {
-		return nil, err
-	}
-	cfg.GpuMultiSimulation = gpusim.(int64)
-
-	cfgbytes, err := json.Marshal(cfg)
-	if err != nil {
-		return nil, err
-	}
-
-	params := idx.IndexAlgoParams
-
-	// Quoted column references for the ivfpq_create CROSS APPLY args: `src`.`pk`
-	// and `src`.`vec`[, `src`.`inc`...]. Quoting via sqlquote keeps identifiers
-	// containing backticks or reserved words valid.
-	pkColExpr := sqlquote.QualifiedIdent(srcAlias, pkCol)
-	part := sqlquote.QualifiedIdent(srcAlias, idx.Parts[0]) + filterColumnsFromParams(params, srcAlias)
-
-	sql := fmt.Sprintf(insertIntoIvfpqIndexTableFormat,
-		sqlquote.QualifiedIdent(qryDatabase, originalTableDef.Name),
-		sqlquote.Ident(srcAlias),
-		sqlquote.String(params),
-		sqlquote.String(string(cfgbytes)),
-		pkColExpr,
-		part)
-	return []string{sql}, nil
-}
-
-// filterColumnsFromParams is lifted from pkg/sql/compile/util.go:640.
-// Reads the comma-joined "included_columns" entry from the JSON algo-params
-// blob and returns ", src.col1, src.col2, …".
-func filterColumnsFromParams(indexAlgoParams, srcAlias string) string {
-	if len(indexAlgoParams) == 0 {
-		return ""
-	}
-	val, err := sonic.Get([]byte(indexAlgoParams), catalog.IncludedColumns)
-	if err != nil {
-		return ""
-	}
-	joined, err := val.StrictString()
-	if err != nil || len(joined) == 0 {
-		return ""
-	}
-	var sb strings.Builder
-	for _, name := range strings.Split(joined, ",") {
-		name = strings.TrimSpace(name)
-		if name == "" {
-			continue
-		}
-		sb.WriteString(", ")
-		sb.WriteString(sqlquote.QualifiedIdent(srcAlias, name))
-	}
-	return sb.String()
-}

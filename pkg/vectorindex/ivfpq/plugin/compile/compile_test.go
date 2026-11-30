@@ -15,7 +15,6 @@
 package compile
 
 import (
-	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -29,8 +28,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// stubCompileContext implements compileplugin.CompileContext for genBuildSQL
-// + the trivial hook tests. Methods not needed by the tests panic when called.
 type stubCompileContext struct {
 	testTxn          *testTxn
 	originalTableDef *plan.TableDef
@@ -137,101 +134,6 @@ func ivfpqIndexDefs() map[string]*plan.IndexDef {
 			IndexAlgoParams: `{"op_type":"vector_l2_ops"}`,
 		},
 	}
-}
-
-func TestIvfpqGenDeleteSQL(t *testing.T) {
-	defs := ivfpqIndexDefs()
-	sqls, err := genDeleteSQL(defs, "db1")
-	require.NoError(t, err)
-	require.Len(t, sqls, 2)
-	require.Contains(t, sqls[0], "DELETE FROM `db1`.`__mo_meta_001` WHERE TRUE")
-	require.Contains(t, sqls[1], "DELETE FROM `db1`.`__mo_idx_001` WHERE TRUE")
-}
-
-func TestIvfpqGenDeleteSQL_MissingMeta(t *testing.T) {
-	defs := ivfpqIndexDefs()
-	delete(defs, catalog.Ivfpq_TblType_Metadata)
-	_, err := genDeleteSQL(defs, "db1")
-	require.Error(t, err)
-}
-
-func TestIvfpqGenDeleteSQL_MissingStorage(t *testing.T) {
-	defs := ivfpqIndexDefs()
-	delete(defs, catalog.Ivfpq_TblType_Storage)
-	_, err := genDeleteSQL(defs, "db1")
-	require.Error(t, err)
-}
-
-func TestIvfpqFilterColumnsFromParams_Empty(t *testing.T) {
-	require.Equal(t, "", filterColumnsFromParams("", "src"))
-	require.Equal(t, "", filterColumnsFromParams(`{"op_type":"vector_l2_ops"}`, "src"))
-	require.Equal(t, "", filterColumnsFromParams(`not-json`, "src"))
-}
-
-func TestIvfpqFilterColumnsFromParams_OK(t *testing.T) {
-	got := filterColumnsFromParams(`{"included_columns":"price, name"}`, "src")
-	require.Equal(t, ", `src`.`price`, `src`.`name`", got)
-}
-
-func TestIvfpqFilterColumnsFromParams_SkipsBlank(t *testing.T) {
-	got := filterColumnsFromParams(`{"included_columns":"price, ,name"}`, "src")
-	require.Equal(t, ", `src`.`price`, `src`.`name`", got)
-}
-
-func TestIvfpqGenBuildSQL_OK(t *testing.T) {
-	ctx := &stubCompileContext{
-		qryDatabase: "db1",
-		originalTableDef: &plan.TableDef{
-			Name: "t",
-			Pkey: &plan.PrimaryKeyDef{PkeyColName: "id"},
-		},
-		vars: map[string]any{
-			"ivfpq_threads_build":      int64(4),
-			"ivfpq_max_index_capacity": int64(1024),
-		},
-	}
-	sqls, err := genBuildSQL(ctx, ivfpqIndexDefs())
-	require.NoError(t, err)
-	require.Len(t, sqls, 1)
-	// Golden skeleton: pin the EXACT rewritten template (the real risk in the #16
-	// migration is a transcription slip in the format string, not the quoting).
-	// Only the cfgbytes JSON (2nd literal) varies, so assert prefix + suffix.
-	require.True(t, strings.HasPrefix(sqls[0],
-		"SELECT f.* from `db1`.`t` AS `src` CROSS APPLY ivfpq_create('{\"op_type\":\"vector_l2_ops\"}', '"),
-		"build SQL prefix mismatch: %s", sqls[0])
-	require.True(t, strings.HasSuffix(sqls[0],
-		"', `src`.`id`, `src`.`v`) AS f;"),
-		"build SQL suffix mismatch: %s", sqls[0])
-}
-
-func TestIvfpqGenBuildSQL_MissingMeta(t *testing.T) {
-	defs := ivfpqIndexDefs()
-	delete(defs, catalog.Ivfpq_TblType_Metadata)
-	ctx := &stubCompileContext{
-		qryDatabase: "db1",
-		originalTableDef: &plan.TableDef{
-			Name: "t",
-			Pkey: &plan.PrimaryKeyDef{PkeyColName: "id"},
-		},
-	}
-	_, err := genBuildSQL(ctx, defs)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "ivfpq_meta")
-}
-
-func TestIvfpqGenBuildSQL_MissingStorage(t *testing.T) {
-	defs := ivfpqIndexDefs()
-	delete(defs, catalog.Ivfpq_TblType_Storage)
-	ctx := &stubCompileContext{
-		qryDatabase: "db1",
-		originalTableDef: &plan.TableDef{
-			Name: "t",
-			Pkey: &plan.PrimaryKeyDef{PkeyColName: "id"},
-		},
-	}
-	_, err := genBuildSQL(ctx, defs)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "ivfpq_index")
 }
 
 func TestIvfpqValidateReindexParams(t *testing.T) {
@@ -446,16 +348,4 @@ func TestIvfpqHandleReindex_DelegatesToCreate(t *testing.T) {
 	// now reads catalog.IndexParamAsync).
 	err := Hooks{}.HandleReindex(newHandleCtx(true), ivfpqIndexDefs(), false, false)
 	require.NoError(t, err)
-}
-
-func TestSourceSnapshotInitializerIncludesResetAndFullBuild(t *testing.T) {
-	ctx := newHandleCtx(true)
-	sqls, err := Hooks{}.SourceSnapshotInitSQL(ctx, ivfpqIndexDefs())
-	require.NoError(t, err)
-	require.Len(t, sqls, 3)
-	require.Contains(t, sqls[0], "DELETE FROM `db1`.`__mo_meta_001` WHERE TRUE")
-	require.Contains(t, sqls[1], "DELETE FROM `db1`.`__mo_idx_001` WHERE TRUE")
-	require.Contains(t, sqls[2], "`db1`.`t`")
-	require.Contains(t, sqls[2], "ivfpq_create")
-	require.NotContains(t, sqls[2], "REINDEX")
 }
