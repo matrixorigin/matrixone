@@ -140,7 +140,7 @@ func DecorateWithDefaultConfig(allocator Allocator) Allocator {
 }
 
 func loadDefaultConfig(delta *Config) Config {
-	config := *defaultConfig.Load()
+	config := GetDefaultConfig()
 	if delta != nil {
 		config = patchConfig(config, *delta)
 	}
