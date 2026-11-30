@@ -4853,41 +4853,6 @@ var lockIndexTable = func(ctx context.Context, dbSource engine.Database, eng eng
 	return doLockTable(eng, proc, rel, defChanged)
 }
 
-func lockRows(
-	eng engine.Engine,
-	proc *process.Process,
-	rel engine.Relation,
-	bat *batch.Batch,
-	idx int32,
-	lockMode lock.LockMode,
-	sharding lock.Sharding,
-	group uint32,
-) error {
-	var vec *vector.Vector
-	if bat != nil {
-		vec = bat.GetVector(idx)
-	}
-	if vec == nil || vec.Length() == 0 {
-		panic("lock rows is empty")
-	}
-
-	id := rel.GetTableID(proc.Ctx)
-
-	return lockop.LockRows(
-		eng,
-		proc,
-		rel,
-		id,
-		bat,
-		idx,
-		*vec.GetType(),
-		lockMode,
-		sharding,
-		group,
-		false,
-	)
-}
-
 var maybeCreateAutoIncrement = func(
 	ctx context.Context,
 	sid string,
@@ -5044,49 +5009,35 @@ func getLockBatch(proc *process.Process, accountId uint32, names []string) (*bat
 }
 
 var lockMoDatabase = func(c *Compile, dbName string, lockMode lock.LockMode) error {
-	dbRel, err := getRelFromMoCatalog(c, catalog.MO_DATABASE)
-	if err != nil {
-		return err
-	}
-	accountID, err := defines.GetAccountId(c.proc.Ctx)
-	if err != nil {
-		return err
-	}
-	bat, err := getLockBatch(c.proc, accountID, []string{dbName})
-	if err != nil {
-		return err
-	}
-	defer bat.GetVector(0).Free(c.proc.Mp())
-	if err := lockRows(c.e, c.proc, dbRel, bat, 0, lockMode, lock.Sharding_None, accountID); err != nil {
-		return err
-	}
-	return nil
+	return lockCatalogRow(c, catalog.MO_DATABASE, []string{dbName}, lockMode)
 }
 
-var lockMoTable = func(
-	c *Compile,
-	dbName string,
-	tblName string,
-	lockMode lock.LockMode,
-) error {
-	dbRel, err := getRelFromMoCatalog(c, catalog.MO_TABLES)
-	if err != nil {
-		return err
-	}
-	accountID, err := defines.GetAccountId(c.proc.Ctx)
-	if err != nil {
-		return err
-	}
-	bat, err := getLockBatch(c.proc, accountID, []string{dbName, tblName})
-	if err != nil {
-		return err
-	}
-	defer bat.GetVector(0).Free(c.proc.Mp())
+var lockMoTable = func(c *Compile, dbName, tblName string, lockMode lock.LockMode) error {
+	return lockCatalogRow(c, catalog.MO_TABLES, []string{dbName, tblName}, lockMode)
+}
 
-	if err := lockRows(c.e, c.proc, dbRel, bat, 0, lockMode, lock.Sharding_None, accountID); err != nil {
+func lockCatalogRow(c *Compile, catalogTable string, names []string, lockMode lock.LockMode) error {
+	rel, err := getRelFromMoCatalog(c, catalogTable)
+	if err != nil {
 		return err
 	}
-	return nil
+	proc := c.proc
+	accountID, err := defines.GetAccountId(proc.Ctx)
+	if err != nil {
+		return err
+	}
+	keys, err := getLockBatch(proc, accountID, names)
+	if err != nil {
+		return err
+	}
+	key := keys.GetVector(0)
+	defer key.Free(proc.Mp())
+
+	// DDL and metadata prelocks in a maintenance transaction share one
+	// lock-key ledger. Keep both as exact rows when the ledger grows.
+	exactRows := proc.GetTxnOperator().TxnOptions().CatalogMaintenance()
+	return lockop.LockRows(c.e, proc, rel, rel.GetTableID(proc.Ctx), keys, 0,
+		*key.GetType(), lockMode, lock.Sharding_None, accountID, exactRows)
 }
 
 func (s *Scope) CreatePitr(c *Compile) error {

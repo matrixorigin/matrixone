@@ -101,11 +101,10 @@ func TestDropAccountWithMinimumRowLockCount(t *testing.T) {
 		return n
 	}
 
-	exec("create account direct_drop admin_name 'admin' identified by '111'")
-	func() {
-		// Pin the catalog entry for mo_account in another transaction. DROP
-		// first shares this point, then its final DELETE also locks the
-		// metadata for the unique index.
+	withSharedAccountCatalogRow := func(stmt string) {
+		t.Helper()
+		// Account removal locks the mo_account catalog entry in shared mode.
+		// Keep another holder so a covering range cannot absorb that point.
 		packer := types.NewPacker()
 		defer packer.Close()
 		packer.EncodeUint32(0)
@@ -121,8 +120,11 @@ func TestDropAccountWithMinimumRowLockCount(t *testing.T) {
 			Mode: lock.LockMode_Shared, Granularity: lock.Granularity_Row,
 		})
 		require.NoError(t, err)
-		exec("drop account direct_drop")
-	}()
+		exec(stmt)
+	}
+
+	exec("create account direct_drop admin_name 'admin' identified by '111'")
+	withSharedAccountCatalogRow("drop account direct_drop")
 	require.Zero(t, count("select count(*) from mo_catalog.mo_account where account_name='direct_drop'"))
 
 	// Cluster restore drops accounts created after the snapshot inside its own transaction.
@@ -132,7 +134,7 @@ func TestDropAccountWithMinimumRowLockCount(t *testing.T) {
 	exec("create snapshot before_account for cluster")
 	exec("create account restore_drop admin_name 'admin' identified by '111'")
 	exec("update restore_scope.t set id=2 where id=1")
-	exec("restore cluster {snapshot='before_account'}")
+	withSharedAccountCatalogRow("restore cluster {snapshot='before_account'}")
 	require.Zero(t, count("select count(*) from mo_catalog.mo_account where account_name='restore_drop'"))
 	require.Equal(t, 1, count("select id from restore_scope.t"))
 }
