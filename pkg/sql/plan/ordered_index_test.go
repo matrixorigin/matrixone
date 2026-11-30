@@ -17,6 +17,7 @@ package plan
 import (
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/stretchr/testify/require"
@@ -54,6 +55,48 @@ func TestOrderedCoveringIndexTop(t *testing.T) {
 			require.NotEmpty(t, scan.RecvMsgList)
 			require.True(t, planHasSort(p))
 		})
+	}
+}
+
+func TestOrderedCoveringIndexReadCost(t *testing.T) {
+	mock := NewMockOptimizer(true)
+	addIndexHintChoiceTableForTest(mock)
+	table := mock.ctxt.tables["index_hint_t"]
+	// Both indexes have two physical parts. Put the wide unique key first.
+	table.Indexes = []*pb.IndexDef{table.Indexes[2], table.Indexes[0]}
+	table.Cols[1].Typ.NotNullable = true
+	table.Cols[2].Typ = pb.Type{Id: int32(types.T_varbinary), Width: 4096, NotNullable: true}
+	ctx := &backfillCachedStatsContext{
+		backfillTopStatsContext: &backfillTopStatsContext{MockCompilerContext: &mock.ctxt},
+		cache:                   NewStatsCache(),
+	}
+	for _, tc := range []struct {
+		rows, bytesPerB uint64
+		query, want     string
+	}{
+		{1000000, 1024, "select a from index_hint_t order by a limit 10", "idx_a"},
+		{1000000, 1024, "select a from index_hint_t ignore index(idx_a) order by a limit 10", ""},
+		{1000000, 1024, "select a from index_hint_t force index(uk_ab) order by a limit 10", "uk_ab"},
+		{1000000, 4, "select a from index_hint_t ignore index(idx_a) order by a limit 10", "uk_ab"},
+		{1000000, 0, "select a from index_hint_t ignore index(idx_a) order by a limit 10", ""},
+		{6000, 1024, "select a from index_hint_t order by a limit 3", ""},
+		{6000, 1024, "select b from index_hint_t order by a limit 3", "uk_ab"},
+	} {
+		ctx.rows = float64(tc.rows)
+		stats := NewStatsInfo()
+		stats.TableCnt = ctx.rows
+		stats.SizeMap["b"] = tc.rows * tc.bytesPerB
+		ctx.cache.Set(table.TblId, stats)
+		stmts, err := mysql.Parse(ctx.GetContext(), tc.query, 1)
+		require.NoError(t, err)
+		p, err := BuildPlan(ctx, stmts[0], false)
+		require.NoError(t, err)
+		names := reachableIndexScanNames(p.GetQuery())
+		if tc.want == "" {
+			require.Empty(t, names, tc)
+		} else {
+			require.Equal(t, []string{tc.want}, names, tc)
+		}
 	}
 }
 

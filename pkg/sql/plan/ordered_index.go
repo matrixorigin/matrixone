@@ -15,10 +15,13 @@
 package plan
 
 import (
+	"math"
+
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 )
 
 // applyScanOrder considers a bounded Sort together with its input before filter-only
@@ -136,13 +139,9 @@ func (builder *QueryBuilder) orderedCoveringIndex(scan, sort *plan.Node, positio
 	if !ok {
 		return nil
 	}
-	// In the absence of block pruning every block contributes up to N packed keys.
-	// A large page or an already selective lookup is cheaper on its normal path.
 	hints := builder.indexHintsByScan[scan.NodeId]
 	forced := hints != nil && hints.order.forceSpecified
-	if forced && indexAllowedByHintScope(PrimaryKeyName, hints.order) ||
-		!forced && (!hasKnownScanCardinality(scan.Stats) || scan.Stats.TableCnt <= float64(objectio.BlockMaxRows) ||
-			!(float64(n)*float64(max(1, scan.Stats.BlockNum)) < min(scan.Stats.Outcnt, scan.Stats.TableCnt))) {
+	if forced && indexAllowedByHintScope(PrimaryKeyName, hints.order) {
 		return nil
 	}
 	for _, filter := range scan.FilterList {
@@ -151,20 +150,95 @@ func (builder *QueryBuilder) orderedCoveringIndex(scan, sort *plan.Node, positio
 			return nil
 		}
 	}
+	var stats *statsinfo.StatsInfo
+	var candidates, rows float64
+	if !forced {
+		if !hasKnownScanCardinality(scan.Stats) {
+			return nil
+		}
+		candidates = float64(n) * float64(max(1, scan.Stats.BlockNum))
+		rows = min(scan.Stats.Outcnt, scan.Stats.TableCnt)
+		if !(candidates < rows) {
+			return nil
+		}
+		if cached := builder.getStatsInfoByTableID(scan.TableDef.TblId); cached != nil {
+			stats = cached.GetStats()
+		}
+	}
+
+	bestWidth := math.Inf(1)
 	var best *plan.IndexDef
 	for _, idx := range scan.TableDef.Indexes {
 		if !usableRegularHintIndex(idx) || !indexLeadingColumnsMatch(idx, scan.TableDef, positions) ||
-			best != nil && len(idx.Parts) >= len(best.Parts) || !regularIndexHasFullValueParts(idx) ||
-			!hintedIndexScanComplete(idx, scan) || !indexCoversScan(idx, scan, refs) {
+			!regularIndexHasFullValueParts(idx) {
 			continue
 		}
 		if hints != nil &&
 			(!indexAllowedByHintScope(idx.IndexName, hints.order) || !indexAllowedByHintScope(idx.IndexName, hints.scan) || !indexAllowedByHintScope(idx.IndexName, hints.join)) {
 			continue
 		}
-		best = idx
+		width := float64(len(idx.Parts))
+		if !forced {
+			width = orderedKeyWidth(scan.TableDef, idx, stats)
+		}
+		if width < bestWidth && hintedIndexScanComplete(idx, scan) && indexCoversScan(idx, scan, refs) {
+			best, bestWidth = idx, width
+		}
 	}
-	return best
+	if best == nil || forced {
+		return best
+	}
+
+	if len(best.Parts) > 1 {
+		bestWidth = max(bestWidth, types.VarlenaSize)
+	}
+	var projection float64
+	for i, col := range scan.TableDef.Cols {
+		if refs[[2]int32{scan.BindingTags[0], int32(i)}] == 0 {
+			continue
+		}
+		width := orderedColumnWidth(col, stats)
+		projection += width
+		if col.Name == scan.TableDef.Pkey.PkeyColName {
+			bestWidth += width // the covering projection reads the stored PK separately
+		}
+	}
+	// Both paths feed a final Top. The reader loads an entire key block before
+	// truncating it. Charge one block even with ideal pruning. For payload beyond
+	// the projection or inline slot, budget for overlap across all visited blocks.
+	scanRows := min(scan.Stats.TableCnt, max(rows, scan.Stats.Cost))
+	blockRows := min(scan.Stats.TableCnt, objectio.BlockMaxRows)
+	surplus := max(0, bestWidth-max(projection, types.VarlenaSize))
+	indexWork := bestWidth*(blockRows+candidates) + surplus*max(0, scanRows-blockRows)
+	if indexWork < projection*(scanRows+rows) {
+		return best
+	}
+	return nil
+}
+
+func orderedKeyWidth(table *plan.TableDef, idx *plan.IndexDef, stats *statsinfo.StatsInfo) float64 {
+	var width float64
+	for _, part := range idx.Parts {
+		pos, ok := table.Name2ColIndex[catalog.ResolveAlias(part)]
+		if !ok || pos < 0 || int(pos) >= len(table.Cols) || table.Cols[pos] == nil {
+			return math.Inf(1)
+		}
+		width += orderedColumnWidth(table.Cols[pos], stats)
+	}
+	return width
+}
+
+func orderedColumnWidth(col *plan.ColDef, stats *statsinfo.StatsInfo) float64 {
+	if size := stats.GetSizeMap()[col.Name]; size > 0 && stats.GetTableCnt() > 0 {
+		return float64(size) / stats.TableCnt
+	}
+	if size := types.T(col.Typ.Id).FixedLength(); size > 0 {
+		return float64(size)
+	}
+	if col.Typ.Width > 0 {
+		return float64(col.Typ.Width)
+	}
+	return math.Inf(1)
 }
 
 func (builder *QueryBuilder) projectIndexSortKey(project *plan.Node, key *plan.Expr) *plan.Expr {
