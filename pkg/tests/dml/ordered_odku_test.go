@@ -192,6 +192,14 @@ func TestODKUSystematicSQL(t *testing.T) {
 					}
 				}
 			}
+			t.Run("SQL-equal assignment moves a physical generated key", func(t *testing.T) {
+				exec(t, "create table generated_zero(id int primary key,x double,g double generated always as(x) stored,v int,unique key ug(g))")
+				exec(t, "insert into generated_zero(id,x,v) values(1,0,10)")
+				affected(t, 0, "insert into generated_zero(id,x,v) values(?,?,?) on duplicate key update x=values(x)", 1, math.Copysign(0, -1), 10)
+				// The positive key is free, and the negative key still resolves to id 1.
+				affected(t, 3, "insert into generated_zero(id,x,v) values(?,?,?),(?,?,?) on duplicate key update v=values(v)", 2, float64(0), 20, 3, math.Copysign(0, -1), 30)
+				require.Equal(t, []string{"1|30", "2|20"}, rows(t, "select id,v from generated_zero force index(ug) where g between -1 and 1 order by id"))
+			})
 			t.Run("captured unique workspace keeps both zero owners", func(t *testing.T) {
 				exec(t, "create table physical_zero_workspace(id int primary key,a double,g double generated always as(a) stored,v int,unique key ug(g))")
 				exec(t, "begin")
