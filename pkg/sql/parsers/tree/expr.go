@@ -937,6 +937,21 @@ func FuncName2ResolvableFunctionReference(funcName *UnresolvedName) ResolvableFu
 	return ResolvableFunctionReference{FunctionReference: funcName}
 }
 
+// HasKnownBuiltinExecutionEffect reports a builtin with an explicit effect
+// outside read-only query execution. name is a normalized, unqualified identifier.
+func HasKnownBuiltinExecutionEffect(name string) bool {
+	switch name {
+	case "save_file", "nextval", "setval", "get_lock", "release_lock", "release_all_locks",
+		"mo_ctl", "purge_log", "mo_feature_registry_upsert", "mo_feature_limit_upsert",
+		"fault_inject", "enable_fault_injection", "disable_fault_injection", "add_fault_point", "remove_fault_point", "trigger_fault_point",
+		"mo_enable_memory_usage_detail", "mo_disable_memory_usage_detail",
+		"esql_tvf_connect", "esql_tvf_disconnect", "sql_tvf_connect", "sql_tvf_disconnect":
+		return true
+	default:
+		return false
+	}
+}
+
 // function call expression
 type FuncExpr struct {
 	exprImpl

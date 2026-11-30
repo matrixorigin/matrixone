@@ -268,13 +268,13 @@ func TestQCloudRegion(t *testing.T) {
 	args := ObjectStorageArguments{
 		Endpoint: "http://cos.foobar.myqcloud.com",
 	}
-	args.validate()
+	args.validate(t.Context())
 	assert.Equal(t, "foobar", args.Region)
 }
 
 func TestAWSRegion(t *testing.T) {
 	origHead := objectStorageHTTPHead
-	objectStorageHTTPHead = func(url string) (*http.Response, error) {
+	objectStorageHTTPHead = func(_ context.Context, url string) (*http.Response, error) {
 		resp := &http.Response{Header: make(http.Header)}
 		switch url {
 		case "https://aws.s3.amazonaws.com":
@@ -295,7 +295,7 @@ func TestAWSRegion(t *testing.T) {
 
 		Bucket: "aws", // hope it will not change its region
 	}
-	assert.Nil(t, args.validate())
+	assert.Nil(t, args.validate(t.Context()))
 	assert.Equal(t, "us-east-1", args.Region)
 
 	args = ObjectStorageArguments{
@@ -303,7 +303,7 @@ func TestAWSRegion(t *testing.T) {
 
 		Bucket: "fdsafdsafasdfsdafsadfsdafdsafewrewqrweqrewrwerwqrew", // invalid bucket
 	}
-	assert.Nil(t, args.validate())
+	assert.Nil(t, args.validate(t.Context()))
 	assert.Equal(t, "", args.Region)
 
 	args = ObjectStorageArguments{
@@ -311,7 +311,20 @@ func TestAWSRegion(t *testing.T) {
 
 		Bucket: "a/b/c", // invalid bucket
 	}
-	assert.NotNil(t, args.validate())
+	assert.NotNil(t, args.validate(t.Context()))
+}
+
+func TestAWSRegionLookupRespectsCancellation(t *testing.T) {
+	previous := objectStorageHTTPHead
+	objectStorageHTTPHead = func(ctx context.Context, _ string) (*http.Response, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	t.Cleanup(func() { objectStorageHTTPHead = previous })
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	args := ObjectStorageArguments{Endpoint: "amazonaws.com", Bucket: "test"}
+	assert.ErrorIs(t, args.validate(ctx), context.Canceled)
 }
 
 func TestSetFromStringParallelMode(t *testing.T) {
@@ -330,7 +343,7 @@ func TestObjectStorageArgumentsValidateDefaults(t *testing.T) {
 	args := ObjectStorageArguments{
 		Endpoint: "example.com",
 	}
-	assert.NoError(t, args.validate())
+	assert.NoError(t, args.validate(t.Context()))
 	assert.Equal(t, "https://example.com", args.Endpoint)
 	assert.Equal(t, "mo-service", args.RoleSessionName)
 }

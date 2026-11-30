@@ -668,6 +668,9 @@ message ProcessInfo {
   // Statement-level INSERT IGNORE semantics used by casts in remote pipelines.
   // Absent in messages from older CNs, which safely decodes as false.
   bool statement_runtime_ignore = 13;
+  // The coordinator installed max_execution_time for this read-only statement.
+  // The RPC context separately carries the effective timeout.
+  bool max_execution_time_active = 14;
 }
 
 message QuerySchedulingIntent {

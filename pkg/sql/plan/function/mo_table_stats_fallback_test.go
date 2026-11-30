@@ -17,8 +17,11 @@ package function
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/golang/mock/gomock"
+	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -29,7 +32,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-type fallbackSubscriptionSQL struct{ meta, queries int }
+type fallbackSubscriptionSQL struct {
+	meta, queries int
+	catalogQuery  func(context.Context) ([][]interface{}, error)
+}
 
 func (s *fallbackSubscriptionSQL) GetCompilerContext() any                          { return nil }
 func (s *fallbackSubscriptionSQL) CheckDatabaseWrite(context.Context, string) error { return nil }
@@ -40,9 +46,65 @@ func (s *fallbackSubscriptionSQL) GetSubscriptionMeta(string) (*plan.Subscriptio
 	s.meta++
 	return &plan.SubscriptionMeta{AccountId: 2, AccountName: "publisher", DbName: "origin", Tables: "*"}, nil
 }
-func (s *fallbackSubscriptionSQL) ExecSqlWithCtx(context.Context, string) ([][]interface{}, error) {
+func (s *fallbackSubscriptionSQL) ExecSqlWithCtx(ctx context.Context, _ string) ([][]interface{}, error) {
 	s.queries++
+	if s.catalogQuery != nil {
+		return s.catalogQuery(ctx)
+	}
 	return [][]interface{}{{uint64(10), uint64(20)}}, nil
+}
+
+func TestSubscribedTableCatalogUsesStatementContext(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+	}{
+		{name: "statement deadline", timeout: 30 * time.Second},
+		{name: "catalog deadline"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := mock_frontend.NewMockDatabase(gomock.NewController(t))
+			db.EXPECT().IsSubscription(gomock.Any()).Return(true)
+			proc := testutil.NewProcess(t)
+			defer proc.Free()
+
+			parent := defines.AttachAccount(t.Context(), 11, 12, 13)
+			start := time.Now()
+			if tc.timeout > 0 {
+				var stop context.CancelFunc
+				parent, stop = context.WithDeadline(parent, start.Add(tc.timeout))
+				defer stop()
+			}
+			request, cancel := context.WithCancelCause(parent)
+			defer cancel(nil)
+			proc.Ctx = request
+			cause := moerr.NewQueryTimeout(request)
+			helper := &fallbackSubscriptionSQL{catalogQuery: func(ctx context.Context) ([][]interface{}, error) {
+				deadline, ok := ctx.Deadline()
+				require.True(t, ok)
+				if tc.timeout > 0 {
+					require.True(t, deadline.Equal(start.Add(tc.timeout)))
+				} else {
+					require.False(t, deadline.Before(start.Add(time.Minute)))
+					require.False(t, deadline.After(time.Now().Add(time.Minute)))
+				}
+				account, err := defines.GetAccountId(ctx)
+				require.NoError(t, err)
+				require.Equal(t, catalog.System_Account, account)
+				require.Equal(t, catalog.System_User, defines.GetUserId(ctx))
+				require.Equal(t, catalog.System_Role, defines.GetRoleId(ctx))
+				cancel(cause)
+				require.Same(t, cause, context.Cause(ctx))
+				return nil, ctx.Err()
+			}}
+			proc.Base.SessionInfo.SqlHelper = helper
+
+			sub, err := isSubscribedTable(proc, 11, db, "app", "table")
+			require.ErrorContains(t, err, "exec get subscribed tbl info sql failed")
+			require.False(t, sub.valid)
+			require.Equal(t, 1, helper.queries)
+		})
+	}
 }
 
 // Invoke real public scalar entries and real old-function fallback. Only

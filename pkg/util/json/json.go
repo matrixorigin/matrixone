@@ -15,6 +15,7 @@
 package json
 
 import (
+	"context"
 	"encoding/json"
 	"strconv"
 
@@ -47,6 +48,14 @@ func Pretty(v interface{}) []byte {
 // RunJQOnString run jq on data.  If the result is a single value, return the value.
 // otherwise, return the array of values.  The input data must be a valid json string.
 func RunJQOnString(jq string, data string) (any, error) {
+	return RunJQOnStringWithContext(context.Background(), jq, data)
+}
+
+// RunJQOnStringWithContext evaluates jq and stops iteration when ctx is done.
+func RunJQOnStringWithContext(ctx context.Context, jq, data string) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var v any
 	if data != "" {
 		err := json.Unmarshal([]byte(data), &v)
@@ -54,13 +63,17 @@ func RunJQOnString(jq string, data string) (any, error) {
 			return nil, err
 		}
 	}
-	return RunJQOnAny(jq, v)
+	return runJQOnAny(ctx, jq, v)
 }
 
 // RunJQOnAny run jq on data.  If the result is a single value, return the value.
 // otherwise, return the array of values.  The input data must be a value that
 // is unmarshalled from a valid json string.
 func RunJQOnAny(jq string, data any) (any, error) {
+	return runJQOnAny(context.Background(), jq, data)
+}
+
+func runJQOnAny(ctx context.Context, jq string, data any) (any, error) {
 	if jq == "" {
 		return data, nil
 	}
@@ -70,14 +83,17 @@ func RunJQOnAny(jq string, data any) (any, error) {
 		return nil, err
 	}
 
-	return RunJQ(pq, data)
+	return collectJQ(pq.RunWithContext(ctx, data))
 }
 
 // RunJQ run jq on data.  If the result is a single value, return the value.
 // otherwise, return the array of values.
 func RunJQ(jq *gojq.Query, data any) (any, error) {
+	return collectJQ(jq.Run(data))
+}
+
+func collectJQ(iter gojq.Iter) (any, error) {
 	var res []any
-	iter := jq.Run(data)
 	for {
 		v, ok := iter.Next()
 		if !ok {

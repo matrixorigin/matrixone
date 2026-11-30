@@ -15,7 +15,6 @@
 package fileservice
 
 import (
-	"context"
 	"errors"
 	"io"
 	"strings"
@@ -33,14 +32,7 @@ type ownedServiceTestReader struct {
 
 func (r *ownedServiceTestReader) Close() error { return r.close() }
 
-type ownedReaderTestService struct {
-	FileService
-	close func(context.Context)
-}
-
-func (f *ownedReaderTestService) Close(ctx context.Context) { f.close(ctx) }
-
-func TestReadCloserWithOwnedFileService(t *testing.T) {
+func TestReadCloserWithCleanup(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		err  error
@@ -49,8 +41,6 @@ func TestReadCloserWithOwnedFileService(t *testing.T) {
 		{name: "reader close failure", err: errors.New("reader close failed")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
 			started, release := make(chan struct{}), make(chan struct{})
 			var releaseOnce sync.Once
 			var group sync.WaitGroup
@@ -60,7 +50,6 @@ func TestReadCloserWithOwnedFileService(t *testing.T) {
 			})
 			var readerCloses, serviceCloses atomic.Int32
 			var readerFinished, serviceAfterReader atomic.Bool
-			contexts := make(chan context.Context, 5)
 			reader := &ownedServiceTestReader{Reader: strings.NewReader("owned content"), close: func() error {
 				if readerCloses.Add(1) == 1 {
 					close(started)
@@ -69,16 +58,13 @@ func TestReadCloserWithOwnedFileService(t *testing.T) {
 				readerFinished.Store(true)
 				return tc.err
 			}}
-			service := &ownedReaderTestService{close: func(ctx context.Context) {
+			wrapped := NewReadCloserWithCleanup(reader, func() {
 				serviceCloses.Add(1)
 				serviceAfterReader.Store(readerFinished.Load())
-				contexts <- ctx
-			}}
-			wrapped := NewReadCloserWithOwnedFileService(ctx, reader, service)
+			})
 			data, err := io.ReadAll(wrapped)
 			require.NoError(t, err)
 			require.Equal(t, "owned content", string(data))
-			cancel() // The operation's original context, including cancellation, is retained.
 
 			results := make(chan error, 4)
 			for range 4 {
@@ -99,8 +85,6 @@ func TestReadCloserWithOwnedFileService(t *testing.T) {
 			require.Equal(t, int32(1), readerCloses.Load())
 			require.Equal(t, int32(1), serviceCloses.Load())
 			require.True(t, serviceAfterReader.Load())
-			require.Len(t, contexts, 1)
-			require.Same(t, ctx, <-contexts)
 		})
 	}
 }

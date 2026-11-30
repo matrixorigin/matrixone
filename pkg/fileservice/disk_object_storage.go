@@ -37,12 +37,12 @@ type diskObjectStorage struct {
 }
 
 func newDiskObjectStorage(
-	_ context.Context,
+	ctx context.Context,
 	args ObjectStorageArguments,
 	perfCounterSets []*perfcounter.CounterSet,
 ) (*diskObjectStorage, error) {
 
-	if err := args.validate(); err != nil {
+	if err := args.validate(ctx); err != nil {
 		return nil, err
 	}
 

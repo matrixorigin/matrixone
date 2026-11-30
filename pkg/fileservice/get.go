@@ -16,7 +16,9 @@ package fileservice
 
 import (
 	"context"
+	"net/url"
 	"os"
+	pathpkg "path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -127,6 +129,108 @@ func GetForETLWithParsedPath(ctx context.Context, fs FileService, rawPath string
 		return nil, "", moerr.NewInvalidInputNoCtx("SQL file target disagrees with its parsed path")
 	}
 	return getForETLWithParsedPath(ctx, fs, rawPath, actual)
+}
+
+// SQLReadMode identifies work that can outlive the requesting statement.
+// Local syscalls use a different budget from blocking remote providers.
+type SQLReadMode uint8
+
+const (
+	SQLReadBlocking SQLReadMode = iota
+	SQLReadInline
+	SQLReadLocal
+	SQLReadDiskCache
+)
+
+// SQLReadModeForPath identifies the I/O mode and its admission source. Local
+// keys are lexical paths. Remote keys identify providers without object paths
+// or credentials. Callers admitting buffered input can request a key for
+// cooperative reads as well.
+func SQLReadModeForPath(fs FileService, rawPath string, path Path, cachedRange, identifyProvider bool) (SQLReadMode, string) {
+	if path.Service == "" {
+		// The parsed file omits leading slashes. Local ETL uses the raw path.
+		return SQLReadLocal, filepath.Clean(rawPath)
+	}
+	if len(path.ServiceArguments) != 0 {
+		args, err := parseFileServiceArguments(path, true)
+		if err != nil {
+			return SQLReadInline, "" // The normal path reports the argument error.
+		}
+		args.callerCredentialsOnly = true
+		backend := selectObjectStorageBackend(args)
+		if backend == objectStorageDisk {
+			return SQLReadLocal, filepath.Join(args.Bucket, pathpkg.Join(args.KeyPrefix, path.File))
+		}
+		return objectStorageSQLReadSource(backend, args, identifyProvider)
+	}
+
+	service, err := Get[ETLFileService](fs, path.Service)
+	if err != nil {
+		return SQLReadInline, "" // The lookup error is synchronous.
+	}
+	switch service := service.(type) {
+	case *LocalETLFS:
+		return SQLReadLocal, service.toNativeFilePath(path.File)
+	case *S3FS:
+		if disk, ok := service.rawStorage.(*diskObjectStorage); ok {
+			return SQLReadLocal, filepath.Join(disk.path, service.pathToKey(path.File))
+		}
+		if service.sqlReadMode == SQLReadInline && cachedRange && service.diskCache != nil {
+			return SQLReadDiskCache, service.sqlReadProvider
+		}
+		return service.sqlReadMode, service.sqlReadProvider
+	}
+	return SQLReadBlocking, service.Name()
+}
+
+// Name an endpoint by its authority, shared across configured and
+// dynamic instances. File names, userinfo and credentials are not identities.
+func objectStorageSQLReadSource(backend objectStorageBackend, args ObjectStorageArguments, identifyProvider bool) (SQLReadMode, string) {
+	mode := objectStorageReadMode(backend, args)
+	if mode == SQLReadLocal || mode != SQLReadBlocking && !identifyProvider {
+		return mode, ""
+	}
+	if backend == objectStorageAWS && args.Endpoint == "" {
+		return mode, awsRegionalReadProvider(explicitAWSRegion(args.Region), false, false)
+	}
+	return mode, sqlReadEndpointProvider(args.Endpoint)
+}
+
+const sqlReadEndpointPrefix = "endpoint:"
+
+func sqlReadEndpointProvider(endpoint string) string {
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Host == "" {
+		// A bare host:port parses as a scheme and opaque path.
+		u, err = url.Parse("//" + endpoint)
+	}
+	if err != nil {
+		return sqlReadEndpointPrefix
+	}
+	return sqlReadEndpointPrefix + strings.ToLower(u.Host)
+}
+
+// Some SDKs acquire credentials before executing the context-bound request.
+// Classify that work as well as the object I/O.
+func objectStorageReadMode(backend objectStorageBackend, args ObjectStorageArguments) SQLReadMode {
+	switch backend {
+	case objectStorageDisk:
+		return SQLReadLocal
+	case objectStorageAWS, objectStorageQCloud:
+		return SQLReadInline
+	case objectStorageAliyun:
+		if args.RoleARN != "" {
+			return SQLReadBlocking
+		}
+		if args.KeyID != "" && args.KeySecret != "" || args.RAMRole == "" && args.BearerToken != "" {
+			return SQLReadInline
+		}
+	case objectStorageMinio:
+		if args.RoleARN == "" || args.callerCredentialsOnly {
+			return SQLReadInline
+		}
+	}
+	return SQLReadBlocking
 }
 
 func getForETLWithParsedPath(ctx context.Context, fs FileService, rawPath string, fsPath Path) (res ETLFileService, readPath string, err error) {
