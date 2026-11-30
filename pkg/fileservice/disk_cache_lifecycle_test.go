@@ -15,7 +15,6 @@
 package fileservice
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -36,7 +35,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
-	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/stretchr/testify/require"
 )
 
@@ -1455,121 +1453,4 @@ func TestDeleteQueuesRemovalsAndWriteClears(t *testing.T) {
 			require.Equal(t, v2[100:110], readRangeOf(t, fs, 0, 100, 10))
 		})
 	}
-}
-
-// A range of an object cached before the cache was opened again is read from the cache
-// while the object is unchanged; once another process deleted the object, a write of the
-// path through this file service clears the range, and its bytes are read back.
-func TestWriteClearsRangeFoundAtStartup(t *testing.T) {
-	for _, rewrite := range []bool{false, true} {
-		t.Run(map[bool]string{false: "unchanged", true: "rewritten"}[rewrite], func(t *testing.T) {
-			ctx := context.Background()
-			bucket, cacheDir := t.TempDir(), t.TempDir()
-			open := func() *S3FS {
-				fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: bucket}, CacheConfig{
-					DiskPath: ptrTo(cacheDir), DiskCapacity: ptrTo[toml.ByteSize](64 << 20),
-					MemoryCapacity: ptrTo[toml.ByteSize](0),
-				}, nil, false, false)
-				require.NoError(t, err)
-				<-fs.diskCache.load.done
-				return fs
-			}
-			v1 := bytes.Repeat([]byte{1}, 64<<10)
-			first := open()
-			require.NoError(t, first.Write(ctx, IOVector{FilePath: "object", Entries: []IOEntry{{Size: int64(len(v1)), Data: v1}},
-				Policy: SkipDiskCache | SkipMemoryCache}))
-			require.Equal(t, v1[100:110], readRangeOf(t, first, 0, 100, 10))
-			first.Close(ctx)
-
-			fs := open()
-			t.Cleanup(func() { fs.Close(ctx) })
-			storage := &countingStorage{ObjectStorage: fs.server.raw}
-			fs.server.raw = storage
-			want := v1
-			if rewrite {
-				require.NoError(t, storage.ObjectStorage.Delete(ctx, fs.pathToKey("object")))
-				want = bytes.Repeat([]byte{2}, len(v1))
-				require.NoError(t, fs.Write(ctx, IOVector{FilePath: "object", Entries: []IOEntry{{Size: int64(len(want)), Data: want}},
-					Policy: SkipDiskCache | SkipMemoryCache}))
-			}
-			reads := storage.reads.Load()
-			require.Equal(t, want[100:110], readRangeOf(t, fs, 0, 100, 10))
-			if !rewrite {
-				require.Equal(t, reads, storage.reads.Load(), "the range found at startup serves the read")
-			}
-		})
-	}
-}
-
-// A range publication of the old version that passed its delete check before a delete
-// and a write of its object ran is never indexed after them.
-func TestRangePublicationRacingDeleteAndWriteIsNotServed(t *testing.T) {
-	ctx := context.Background()
-	fs, _, old := newPrefetchRangeFS(t, 0, 64<<10)
-	d := fs.diskCache
-	atPublish := make(chan struct{})
-	publish := make(chan struct{})
-	var once sync.Once
-	d.hooks.beforeFilePublication = func() {
-		once.Do(func() {
-			close(atPublish)
-			<-publish
-		})
-	}
-	filled := make(chan error, 1)
-	go func() {
-		vec := &IOVector{FilePath: "object", Policy: SkipFullFilePreloads | SkipMemoryCache,
-			Entries: []IOEntry{{Offset: 100, Size: 10}}}
-		defer vec.Release()
-		filled <- fs.Read(ctx, vec)
-	}()
-	<-atPublish
-
-	// The delete and the write of the next version run while the publication of the old
-	// bytes waits between its delete check and its indexing.
-	require.NoError(t, fs.Delete(ctx, "object"))
-	replacement := bytes.Repeat([]byte{0xee}, len(old))
-	written := make(chan error, 1)
-	go func() {
-		written <- fs.Write(ctx, IOVector{FilePath: "object", Entries: []IOEntry{{Size: int64(len(replacement)), Data: replacement}},
-			Policy: SkipDiskCache | SkipMemoryCache})
-	}()
-	writeDone := false
-	select {
-	case err := <-written:
-		require.NoError(t, err)
-		writeDone = true
-	case <-time.After(time.Second):
-		// The write waits for the old range's removal, behind the publication.
-	}
-
-	served := make(chan []byte, 1)
-	d.hooks.afterFilePublication = func() {
-		// It runs on the publisher, so it writes no cache file to wait for.
-		vec := &IOVector{FilePath: "object", Policy: SkipFullFilePreloads | SkipMemoryCache | SkipDiskCacheWrites,
-			Entries: []IOEntry{{Offset: 100, Size: 10}}}
-		defer vec.Release()
-		if err := fs.Read(ctx, vec); err == nil {
-			served <- slices.Clone(vec.Entries[0].Data)
-		} else {
-			served <- nil
-		}
-	}
-	close(publish)
-	err := <-filled
-	require.True(t, err == nil || objectChangedOrGone(err), "the racing read: %v", err)
-	if !writeDone {
-		require.NoError(t, <-written)
-	}
-	// The publication of the old bytes has run, and the read in its hook with it.
-	flushPublishers(fs)
-	select {
-	case got := <-served:
-		if got != nil {
-			require.Equal(t, replacement[100:110], got, "a read after the write is never served the old bytes")
-		}
-	default:
-	}
-	d.hooks.afterFilePublication = nil
-	require.Equal(t, replacement[100:110], readRangeOfNoWait(t, fs, 100, 10))
 }

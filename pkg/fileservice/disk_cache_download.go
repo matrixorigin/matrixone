@@ -416,7 +416,7 @@ func readFailure(ctx context.Context, filePath string, origin errOrigin, err err
 	switch {
 	case origin == fromConsumer:
 		return err
-	case origin == fromLocalCache, errors.Is(err, errPrefetchMissed), errors.Is(err, errPrefetchClosed), errors.Is(err, errPrefetchDeleted):
+	case origin == fromLocalCache, errors.Is(err, errPrefetchMissed), errors.Is(err, errPrefetchClosed):
 		return nil
 	}
 	return objectReadError(err, filePath)

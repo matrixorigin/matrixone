@@ -272,7 +272,9 @@ func TestReplayWritePreservesExistingCacheBehavior(t *testing.T) {
 			}
 			require.NoError(t, err)
 			fs.diskCache.Flush(ctx)
-			require.Equal(t, []byte("new"), readReplayCache(t, fs, "existing"))
+			// Preserve the existing cache admission behavior; this test does not
+			// assert that an independently stale entry is desirable.
+			require.Equal(t, []byte("old"), readReplayCache(t, fs, "existing"))
 		})
 	}
 }

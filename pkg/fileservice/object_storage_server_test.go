@@ -1794,49 +1794,6 @@ type keepOnDeleteStorage struct{ ObjectStorage }
 
 func (keepOnDeleteStorage) Delete(context.Context, ...string) error { return nil }
 
-// A read whose run waits for room while its object is deleted leaves no range of the
-// deleted object cached, even while storage still serves it.
-func TestPrefetchReadRunWaitingAcrossDeleteCachesNothing(t *testing.T) {
-	const unit = 64 << 10
-	fs, _, data := newPrefetchRangeFS(t, unit, 4*unit)
-	ctx := context.Background()
-	require.NoError(t, fs.Write(ctx, IOVector{FilePath: "other", Entries: []IOEntry{{Size: int64(len(data)), Data: data}},
-		Policy: SkipDiskCache | SkipMemoryCache}))
-	fs.server.memoryLimit = flightBufSize(unit)
-	otherKey := fs.pathToKey("other")
-	g := newBlackBoxStorage(keepOnDeleteStorage{fs.server.raw}, func(key string, _ int64) bool { return key == otherKey })
-	fs.server.raw = g
-	release := sync.OnceFunc(func() { close(g.gate) })
-	defer release()
-	read := func(name string, done chan<- error) {
-		vec := &IOVector{FilePath: name, Policy: SkipFullFilePreloads | SkipMemoryCache, Entries: []IOEntry{{Offset: 100, Size: 10}}}
-		done <- fs.Read(ctx, vec)
-		vec.Release()
-	}
-	other := make(chan error, 1)
-	go read("other", other)
-	require.Eventually(t, func() bool { cur, _, _ := g.counts(otherKey); return cur == 1 }, 5*time.Second, time.Millisecond,
-		"the read of other holds its room")
-	freeRoom := fillRoom(t, fs.server)
-	object := make(chan error, 1)
-	go read("object", object)
-	f := &fs.diskCache.prefetchObjects
-	require.Eventually(t, waitingFor(fs.server, foregroundRequest, 1), 5*time.Second, time.Millisecond,
-		"the read of object waits for room")
-	// The delete's own request waits for room behind the run.
-	deleted := make(chan error, 1)
-	go func() { deleted <- fs.Delete(ctx, "object") }()
-	require.Eventually(t, waitingFor(fs.server, foregroundRequest, 2), 5*time.Second, time.Millisecond)
-	freeRoom()
-	require.NoError(t, <-deleted)
-	release()
-	require.NoError(t, <-other)
-	<-object
-	f.reads.Wait()
-	_, cached := fs.diskCache.ranges.covering(fs.diskCache.objectKey("object"), 0, unit)
-	require.False(t, cached, "no range of the deleted object is cached")
-}
-
 // A read of a run past the bytes of a MemoryPrefetchObject whose part, cut at a stale
 // object size, holds none of its blocks returns.
 func TestPrefetchReadOfRunCutAtStaleSizeReturns(t *testing.T) {

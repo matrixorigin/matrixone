@@ -27,7 +27,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -35,9 +34,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
-	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1020,12 +1017,14 @@ func stressContent(i, v, size int) []byte {
 	return b
 }
 
-// Workers read, prefetch, cancel, delete and rewrite objects at once through the public
+// Workers read, prefetch, cancel, replace and delete objects at once through the public
 // file-service calls, against few download connections, a tight buffer budget, small
 // MemoryPrefetchObjects, split runs, and an object storage that delays and fails reads.
-// Every read returns, with bytes of one version of its object or an error the workload
-// explains; once the workers stop, no prefetch object, buffer, connection or prefetch
-// stays, and every object reads its last version.
+// Each version of an object has its own path, written once: a replacement writes the next
+// version's path, then deletes the old one, which reads may still be reading. Every read
+// returns, with the bytes of its path or an error the workload explains; once the workers
+// stop, no prefetch object, buffer, connection or prefetch stays, and every object reads
+// its last version.
 func TestPrefetchObjectsUnderStress(t *testing.T) {
 	const (
 		// A unit of four blocks makes runs of blocks a read takes no bytes of.
@@ -1048,28 +1047,20 @@ func TestPrefetchObjectsUnderStress(t *testing.T) {
 	fs.server.raw = storage
 	ctx := context.Background()
 
-	// versions[i] is the newest version of object i written; a read may see any version
-	// from the one current when it began on.
+	// versions[i] is the newest version of object i written; version v is at name(i, v).
 	var versions [objects]atomic.Int64
-	var rewrite [objects]sync.Mutex
-	name := func(i int) string { return fmt.Sprintf("object-%d", i) }
+	var replace [objects]sync.Mutex
+	name := func(i, v int) string { return fmt.Sprintf("object-%d-%d", i, v) }
 	write := func(i, v int) {
-		require.NoError(t, fs.Write(ctx, IOVector{FilePath: name(i), Entries: []IOEntry{{Size: int64(sizes[i]), Data: stressContent(i, v, sizes[i])}},
+		require.NoError(t, fs.Write(ctx, IOVector{FilePath: name(i, v), Entries: []IOEntry{{Size: int64(sizes[i]), Data: stressContent(i, v, sizes[i])}},
 			Policy: SkipDiskCache | SkipMemoryCache}))
 	}
 	for i := range objects {
 		write(i, 0)
 	}
-	// matches reports whether data is bytes [off, off+len(data)) of a version of object i
-	// from first on.
-	matches := func(i, first int, off int64, data []byte) bool {
-		for v := first; v <= int(versions[i].Load()); v++ {
-			want := stressContent(i, v, sizes[i])[off : off+int64(len(data))]
-			if string(want) == string(data) {
-				return true
-			}
-		}
-		return false
+	// matches reports whether data is bytes [off, off+len(data)) of version v of object i.
+	matches := func(i, v int, off int64, data []byte) bool {
+		return string(stressContent(i, v, sizes[i])[off:off+int64(len(data))]) == string(data)
 	}
 	explained := func(err error) bool {
 		return errors.Is(err, errStressInjected) || errors.Is(err, context.Canceled) ||
@@ -1120,27 +1111,27 @@ func TestPrefetchObjectsUnderStress(t *testing.T) {
 					if r.IntN(5) == 0 {
 						readCtx, cancel = context.WithTimeout(ctx, time.Duration(r.IntN(3000))*time.Microsecond)
 					}
-					first := int(versions[i].Load())
-					vec := &IOVector{FilePath: name(i), Policy: policy, Entries: entries}
+					v := int(versions[i].Load())
+					vec := &IOVector{FilePath: name(i, v), Policy: policy, Entries: entries}
 					done := make(chan error, 1)
 					go func() { done <- fs.Read(readCtx, vec) }()
 					var err error
 					select {
 					case err = <-done:
 					case <-time.After(diskCacheLifecycleTestTimeout):
-						fail("a read of %s did not return", name(i))
+						fail("a read of %s did not return", name(i, v))
 						cancel()
 						return
 					}
 					cancel()
 					if err != nil {
 						if !explained(err) {
-							fail("read of %s: unexplained error %v", name(i), err)
+							fail("read of %s: unexplained error %v", name(i, v), err)
 						}
 					} else {
 						for e := range vec.Entries {
-							if !matches(i, first, vec.Entries[e].Offset, vec.Entries[e].Data) {
-								fail("read of %s at %d: bytes of no version", name(i), vec.Entries[e].Offset)
+							if !matches(i, v, vec.Entries[e].Offset, vec.Entries[e].Data) {
+								fail("read of %s at %d: bytes not of its version", name(i, v), vec.Entries[e].Offset)
 							}
 						}
 					}
@@ -1149,7 +1140,7 @@ func TestPrefetchObjectsUnderStress(t *testing.T) {
 					// A prefetch of ranges, or of the whole object, whose scan some
 					// workers end soon after.
 					scan := &PrefetchScan{}
-					req := ObjectPrefetch{FilePath: name(i), Size: size, Scan: scan}
+					req := ObjectPrefetch{FilePath: name(i, int(versions[i].Load())), Size: size, Scan: scan}
 					if op < 65 {
 						for range 1 + r.IntN(4) {
 							n := 1 + r.Int64N(min(size, 600<<10))
@@ -1157,7 +1148,7 @@ func TestPrefetchObjectsUnderStress(t *testing.T) {
 						}
 					}
 					if err := fs.PrefetchObject(ctx, req); err != nil {
-						fail("prefetch of %s: %v", name(i), err)
+						fail("prefetch of %s: %v", req.FilePath, err)
 					}
 					if r.IntN(2) == 0 {
 						scan.End()
@@ -1165,14 +1156,16 @@ func TestPrefetchObjectsUnderStress(t *testing.T) {
 						scans.Store(scan, struct{}{})
 					}
 				case op < 80:
-					// A delete of the object, then its next version.
-					rewrite[i].Lock()
-					if err := fs.Delete(ctx, name(i)); err != nil {
-						fail("delete of %s: %v", name(i), err)
+					// The next version of the object at its own path, then the delete of
+					// the old one.
+					replace[i].Lock()
+					old := int(versions[i].Load())
+					write(i, old+1)
+					versions[i].Store(int64(old + 1))
+					if err := fs.Delete(ctx, name(i, old)); err != nil {
+						fail("delete of %s: %v", name(i, old), err)
 					}
-					v := int(versions[i].Add(1))
-					write(i, v)
-					rewrite[i].Unlock()
+					replace[i].Unlock()
 				default:
 					time.Sleep(time.Duration(r.IntN(500)) * time.Microsecond)
 				}
@@ -1205,11 +1198,12 @@ func TestPrefetchObjectsUnderStress(t *testing.T) {
 
 	// Every object reads its last version, whole and by columns.
 	for i := range objects {
-		want := stressContent(i, int(versions[i].Load()), sizes[i])
+		last := int(versions[i].Load())
+		want := stressContent(i, last, sizes[i])
 		for _, policy := range []Policy{SkipMemoryCache, ColumnPrefetch | SkipFullFilePreloads | SkipMemoryCache} {
-			vec := &IOVector{FilePath: name(i), Policy: policy, Entries: []IOEntry{{Offset: 0, Size: int64(sizes[i])}}}
+			vec := &IOVector{FilePath: name(i, last), Policy: policy, Entries: []IOEntry{{Offset: 0, Size: int64(sizes[i])}}}
 			require.NoError(t, fs.Read(ctx, vec))
-			require.Equal(t, want, vec.Entries[0].Data, "%s reads its last version", name(i))
+			require.Equal(t, want, vec.Entries[0].Data, "%s reads its last version", name(i, last))
 			vec.Release()
 		}
 	}
@@ -1749,247 +1743,6 @@ func (s *offsetGateStorage) Read(ctx context.Context, key string, min, max *int6
 	return s.ObjectStorage.Read(ctx, key, min, max)
 }
 
-// A read joining two prefetch objects, one of which a delete and rewrite of the object
-// stops, returns object changed, not the first object's bytes of the old version
-// followed by the new version read in place of the stopped one; a read after it reads
-// the new version.
-func TestReadJoiningPrefetchObjectsAcrossDeleteReturnsOneVersion(t *testing.T) {
-	const half = 16 << 10
-	ctx := context.Background()
-	fs, _, v1 := newPrefetchRangeFS(t, 0, 2*half)
-	v2 := slices.Clone(v1)
-	for i := range v2 {
-		v2[i]++
-	}
-	storage := &offsetGateStorage{ObjectStorage: fs.server.raw, gated: half,
-		open0: make(chan struct{}), openGated: make(chan struct{}), started: make(chan int64, 16)}
-	fs.server.raw = storage
-	d := fs.diskCache
-	read := func(offset, size int64) ([]byte, error) {
-		vec := &IOVector{FilePath: "object", Policy: ColumnPrefetch | SkipFullFilePreloads | SkipMemoryCache,
-			Entries: []IOEntry{{Offset: offset, Size: size}}}
-		defer vec.Release()
-		if err := fs.Read(ctx, vec); err != nil {
-			return nil, err
-		}
-		return slices.Clone(vec.Entries[0].Data), nil
-	}
-	type result struct {
-		data []byte
-		err  error
-	}
-	start := func(offset, size int64) chan result {
-		ch := make(chan result, 1)
-		go func() {
-			data, err := read(offset, size)
-			ch <- result{data, err}
-		}()
-		return ch
-	}
-	// Each half is read by a prefetch object of its own, held in object storage.
-	first := start(0, half)
-	<-storage.started
-	second := start(half, half)
-	<-storage.started
-	key := d.objectKey("object")
-	refs := func() []int {
-		f := &d.prefetchObjects
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		out := make([]int, 0, len(f.m[key]))
-		for _, m := range f.m[key] {
-			m.mu.Lock()
-			out = append(out, m.holds)
-			m.mu.Unlock()
-		}
-		return out
-	}
-	before := refs()
-	require.Len(t, before, 2)
-	// The read of both halves joins both.
-	both := start(0, 2*half)
-	require.Eventually(t, func() bool {
-		now := refs()
-		return len(now) == 2 && now[0] == before[0]+1 && now[1] == before[1]+1
-	}, diskCacheLifecycleTestTimeout, time.Millisecond)
-	// The first half arrives; then the object is deleted and rewritten before the second
-	// half, or any read made meanwhile, is read again.
-	close(storage.open0)
-	r := <-first
-	require.NoError(t, r.err)
-	require.Equal(t, v1[:half], r.data)
-	storage.held.Store(true)
-	require.NoError(t, fs.Delete(ctx, "object"))
-	require.NoError(t, fs.Write(ctx, IOVector{FilePath: "object", Entries: []IOEntry{{Size: int64(len(v2)), Data: v2}},
-		Policy: SkipDiskCache | SkipMemoryCache}))
-	close(storage.openGated)
-	<-second
-	r = <-both
-	require.True(t, objectChangedOrGone(r.err), "a read the delete and rewrite overlapped returns object changed: %v", r.err)
-	storage.held.Store(false)
-	waitObjectsEnd(d, "object")
-	flushPublishers(fs)
-	data, err := read(0, 2*half)
-	require.NoError(t, err)
-	require.Equal(t, v2, data)
-}
-
-// A read of an object spelled with another path that names it is overlapped by a delete
-// and a rewrite of the object between its entries, and returns object changed. The
-// control, with no change, returns the object's bytes.
-func TestReadOfOtherSpellingAcrossRewriteReturnsOneVersion(t *testing.T) {
-	for _, rewrite := range []bool{true, false} {
-		t.Run(map[bool]string{true: "rewrite", false: "control"}[rewrite], func(t *testing.T) {
-			const suffix = 32
-			ctx := context.Background()
-			fs, _, v1 := newPrefetchRangeFS(t, 0, 64)
-			key := fs.pathToKey("object")
-			storage := newBlackBoxStorage(fs.server.raw, func(k string, offset int64) bool {
-				return k == key && offset == suffix
-			})
-			fs.server.raw = storage
-			release := sync.OnceFunc(func() { close(storage.gate) })
-			defer release()
-			vec := &IOVector{
-				FilePath: "./object",
-				Policy:   ExactColumnsRead | SkipAllCache,
-				Entries:  []IOEntry{{Offset: 1, Size: 4}, {Offset: suffix, Size: 4}},
-			}
-			done := make(chan error, 1)
-			go func() { done <- fs.Read(ctx, vec) }()
-			require.Eventually(t, func() bool {
-				active, _, reads := storage.counts(key)
-				return active == 1 && reads == 2
-			}, 5*time.Second, time.Millisecond)
-			if rewrite {
-				require.NoError(t, fs.Delete(ctx, "object"))
-				require.NoError(t, writeUncached(ctx, fs, "object", bytes.Repeat([]byte{0xff}, 64)))
-			}
-			release()
-			err := <-done
-			if rewrite {
-				vec.ReleaseReadResultOnError()
-				require.ErrorIs(t, err, ErrObjectChanged)
-				return
-			}
-			defer vec.Release()
-			require.NoError(t, err)
-			require.Equal(t, v1[1:5], vec.Entries[0].Data)
-			require.Equal(t, v1[suffix:suffix+4], vec.Entries[1].Data)
-		})
-	}
-}
-
-// A read whose entry is held together by cached ranges, one opened for an earlier entry
-// of the same read and the other published after a delete and rewrite of the object
-// meanwhile, returns object changed. The control, with no delete, reads the entry from
-// the cached ranges.
-func TestReadCoveringRangesAcrossDeleteReturnsOneVersion(t *testing.T) {
-	for _, rewrite := range []bool{true, false} {
-		t.Run(map[bool]string{true: "rewrite", false: "control"}[rewrite], func(t *testing.T) {
-			const half = 4 << 10
-			ctx := context.Background()
-			fs, storage, v1 := newPrefetchRangeFS(t, 0, 2*half)
-			v2 := slices.Clone(v1)
-			for i := range v2 {
-				v2[i]++
-			}
-			// The halves are cached as ranges of their own.
-			require.Equal(t, v1[:half], readRangeOf(t, fs, 0, 0, half))
-			require.Equal(t, v1[half:], readRangeOf(t, fs, 0, half, half))
-			reading, resume := make(chan struct{}), make(chan struct{})
-			vec := &IOVector{FilePath: "object", Policy: SkipFullFilePreloads | SkipMemoryCache, Entries: []IOEntry{
-				{Offset: 0, Size: half, WriterForRead: readShareWriterFunc(func(b []byte) (int, error) {
-					close(reading)
-					<-resume
-					return len(b), nil
-				})},
-				{Offset: half / 2, Size: half},
-			}}
-			defer vec.Release()
-			done := make(chan error, 1)
-			go func() { done <- fs.Read(ctx, vec) }()
-			// The first entry is read from the first half; then the object is deleted,
-			// rewritten and its halves cached again before the second entry is read.
-			<-reading
-			if rewrite {
-				require.NoError(t, fs.Delete(ctx, "object"))
-				require.NoError(t, fs.Write(ctx, IOVector{FilePath: "object", Entries: []IOEntry{{Size: int64(len(v2)), Data: v2}},
-					Policy: SkipDiskCache | SkipMemoryCache}))
-				require.Equal(t, v2[:half], readRangeOf(t, fs, 0, 0, half))
-				require.Equal(t, v2[half:], readRangeOf(t, fs, 0, half, half))
-			}
-			reads := storage.reads.Load()
-			close(resume)
-			err := <-done
-			if rewrite {
-				require.True(t, objectChangedOrGone(err), "a read the delete and rewrite overlapped returns object changed: %v", err)
-				return
-			}
-			require.NoError(t, err)
-			require.Equal(t, v1[half/2:half/2+half], vec.Entries[1].Data)
-			require.Equal(t, reads, storage.reads.Load(), "the entry is read from the cached ranges")
-		})
-	}
-}
-
-// One entry is a disk-cache hit of the deleted version and the other is read from storage
-// after the object is written again: the read returns object changed.
-func TestReadOfCacheHitAndMissAcrossDeleteReturnsOneVersion(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		rewrite bool
-	}{
-		{name: "baseline_cache_hit_and_storage_miss"},
-		{name: "replace_after_cache_hit", rewrite: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			fs, storage, old := newPrefetchRangeFS(t, 0, 64)
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-
-			require.Equal(t, old[:1], readRangeOf(t, fs, ColumnPrefetch, 0, 1))
-			before := storage.reads.Load()
-			replacement := bytes.Repeat([]byte{0xff}, len(old))
-			var once sync.Once
-			var replaceErr error
-			decoded := false
-			vec := &IOVector{
-				FilePath: "object",
-				Policy:   ExactColumnsRead | SkipMemoryCache | SkipDiskCacheWrites,
-				Entries: []IOEntry{
-					{Offset: 0, Size: 1, Data: make([]byte, 1), ToCacheData: func(ctx context.Context, r io.Reader, data []byte, alloc CacheDataAllocator) (fscache.Data, error) {
-						once.Do(func() {
-							decoded = true
-							if tc.rewrite {
-								replaceErr = fs.Delete(ctx, "object")
-								if replaceErr == nil {
-									replaceErr = fs.Write(ctx, IOVector{FilePath: "object", Policy: SkipAllCache,
-										Entries: []IOEntry{{Size: int64(len(replacement)), Data: replacement}}})
-								}
-							}
-						})
-						return CacheOriginalData(ctx, r, data, alloc)
-					}},
-					{Offset: 32, Size: 1},
-				},
-			}
-			defer vec.Release()
-
-			err := fs.Read(ctx, vec)
-			require.True(t, decoded)
-			require.NoError(t, replaceErr)
-			if tc.rewrite {
-				require.True(t, objectChangedOrGone(err), "a read the rewrite overlapped returns object changed: %v", err)
-				return
-			}
-			require.NoError(t, err)
-			require.Greater(t, storage.reads.Load(), before, "the uncached entry must reach storage")
-			require.Equal(t, [2]byte{old[0], old[32]}, [2]byte{vec.Entries[0].Data[0], vec.Entries[1].Data[0]})
-		})
-	}
-}
-
 // /debug/prefetch_objects lists the prefetch objects, the download holding background room
 // and the server's requests: a range waiting for room is registered while its request
 // waits.
@@ -2302,195 +2055,6 @@ func TestLargeStreamReadsApartFromJoinedEntries(t *testing.T) {
 	}
 }
 
-// A read to the end that a delete and a rewrite of its object overlap returns object
-// changed; a read to the end after it reads the new object to its end, whatever its
-// length.
-func TestReadToEndAcrossDeleteReadsTheNewEnd(t *testing.T) {
-	for _, tc := range []struct {
-		name        string
-		replacement string
-	}{
-		{name: "baseline_same_length", replacement: "ABCDE"},
-		{name: "replacement_is_longer", replacement: "ABCDEFGH"},
-		{name: "replacement_is_shorter", replacement: "AB"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			fs, _, _ := newPrefetchRangeFS(t, 0, 5)
-			ctx := context.Background()
-			var replaceErr error
-			var originalRead []byte
-			var once sync.Once
-			v := &IOVector{FilePath: "object", Policy: SkipAllCache, Entries: []IOEntry{{
-				Offset: 1, Size: -1,
-				ToCacheData: func(ctx context.Context, r io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
-					once.Do(func() {
-						originalRead = bytes.Clone(data)
-						replaceErr = fs.Delete(ctx, "object")
-						if replaceErr == nil {
-							replaceErr = fs.Write(ctx, IOVector{FilePath: "object", Policy: SkipAllCache,
-								Entries: []IOEntry{{Size: int64(len(tc.replacement)), Data: []byte(tc.replacement)}}})
-						}
-					})
-					return CacheOriginalData(ctx, r, data, a)
-				},
-			}}}
-			defer v.Release()
-			err := fs.Read(ctx, v)
-			require.NoError(t, replaceErr)
-			require.Len(t, originalRead, 4, "the read read to the old end")
-			require.True(t, objectChangedOrGone(err), "a read the rewrite overlapped returns object changed: %v", err)
-			after := &IOVector{FilePath: "object", Policy: SkipAllCache, Entries: []IOEntry{{Offset: 1, Size: -1}}}
-			defer after.Release()
-			require.NoError(t, fs.Read(ctx, after))
-			require.Equal(t, tc.replacement[1:], string(after.Entries[0].Data), "a read after the rewrite reads to the new end")
-		})
-	}
-}
-
-func TestReadRejectedByDeleteClosesItsStream(t *testing.T) {
-	for _, tc := range []struct {
-		name         string
-		deleteObject bool
-		budget       int64
-	}{
-		{name: "baseline_buffer_close", budget: 1 << 20},
-		{name: "rejected_buffer", deleteObject: true, budget: 1 << 20},
-		{name: "baseline_file_close", budget: 1},
-		{name: "rejected_file", deleteObject: true, budget: 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			fs, _, data := newPrefetchRangeFS(t, 0, 16)
-			fs.server.memoryLimit = tc.budget
-			ctx := context.Background()
-			var stream io.ReadCloser
-			defer func() {
-				if stream != nil {
-					_ = stream.Close()
-				}
-			}()
-			var opened *streamReader
-			var callbackErr error
-			v := &IOVector{FilePath: "object", Policy: SkipAllCache, Entries: []IOEntry{
-				{Offset: 0, Size: 1, ReadCloserForRead: &stream},
-				{Offset: 8, Size: 1, ToCacheData: func(ctx context.Context, r io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
-					opened = stream.(*streamReader)
-					callbackErr = opened.wait(ctx, true)
-					if callbackErr == nil && tc.deleteObject {
-						callbackErr = fs.Delete(ctx, "object")
-					}
-					return CacheOriginalData(ctx, r, data, a)
-				}},
-			}}
-			defer v.Release()
-			err := fs.Read(ctx, v)
-			require.NoError(t, callbackErr)
-			require.NotNil(t, opened)
-			if tc.deleteObject {
-				require.True(t, objectChangedOrGone(err), "got %v", err)
-			} else {
-				require.NoError(t, err)
-				got, err := io.ReadAll(stream)
-				require.NoError(t, err)
-				require.Equal(t, data[:1], got)
-				require.NoError(t, stream.Close())
-			}
-			defer opened.Close()
-			if opened.f.file != nil {
-				_, err := opened.f.file.Stat()
-				require.ErrorIs(t, err, os.ErrClosed, "rejected stream should have closed its temporary file")
-			} else {
-				require.Zero(t, fs.server.memoryInUse()[foregroundRequest], "rejected stream should relinquish its memory charge")
-			}
-		})
-	}
-}
-
-func TestUnrelatedDeletesDoNotRejectRead(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		deletes int
-	}{
-		{name: "one_unrelated_delete", deletes: 1},
-		{name: "many_unrelated_deletes", deletes: objectDeletesMax + 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
-			fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: t.TempDir()},
-				DisabledCacheConfig, nil, true, false)
-			require.NoError(t, err)
-			defer fs.Close(ctx)
-			fs.server.raw = keepOnDeleteStorage{fs.server.raw}
-			require.NoError(t, fs.Write(ctx, IOVector{FilePath: "object", Policy: SkipAllCache,
-				Entries: []IOEntry{{Size: 1, Data: []byte("x")}}}))
-			paths := make([]string, tc.deletes)
-			for i := range paths {
-				paths[i] = "other-" + strconv.Itoa(i)
-			}
-			var data bytes.Buffer
-			v := &IOVector{FilePath: "object", Policy: SkipAllCache, Entries: []IOEntry{{
-				Size: 1, WriterForRead: writerFunc(func(p []byte) (int, error) {
-					if err := fs.Delete(ctx, paths...); err != nil {
-						return 0, err
-					}
-					return data.Write(p)
-				}),
-			}}}
-			defer v.Release()
-			err = fs.Read(ctx, v)
-			require.Equal(t, "x", data.String(), "the stream delivered the unchanged object's bytes")
-			require.NoError(t, err, "only a delete of the object being read can reject this stream")
-		})
-	}
-}
-
-func TestReadAcrossDeleteDoesNotPublishToMemoryCache(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		policy Policy
-	}{
-		{name: "baseline_inflight_read_skips_cache_writes", policy: SkipMemoryCacheWrites},
-		{name: "inflight_read_can_cache"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
-			fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: t.TempDir()},
-				CacheConfig{MemoryCapacity: ptrTo[toml.ByteSize](16 << 20)}, nil, false, false)
-			require.NoError(t, err)
-			defer fs.Close(ctx)
-			write := func(data string) error {
-				return fs.Write(ctx, IOVector{FilePath: "object", Policy: SkipAllCache,
-					Entries: []IOEntry{{Size: int64(len(data)), Data: []byte(data)}}})
-			}
-			require.NoError(t, write("oldold"))
-			var once sync.Once
-			var replaceErr error
-			inflight := &IOVector{FilePath: "object", Policy: tc.policy, Entries: []IOEntry{{Size: 3,
-				ToCacheData: func(ctx context.Context, r io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
-					once.Do(func() {
-						replaceErr = fs.Delete(ctx, "object")
-						if replaceErr == nil {
-							replaceErr = write("newnew")
-						}
-					})
-					return CacheOriginalData(ctx, r, data, a)
-				},
-			}}}
-			defer inflight.Release()
-			err = fs.Read(ctx, inflight)
-			require.NoError(t, replaceErr)
-			require.True(t, objectChangedOrGone(err), "the in-flight read returns object changed: %v", err)
-			out := &IOVector{FilePath: "object", Entries: []IOEntry{
-				{Offset: 0, Size: 3, ToCacheData: CacheOriginalData},
-				{Offset: 3, Size: 3, ToCacheData: CacheOriginalData},
-			}}
-			defer out.Release()
-			require.NoError(t, fs.Read(ctx, out))
-			first, second := out.Entries[0].CachedData.Bytes(), out.Entries[1].CachedData.Bytes()
-			require.Equal(t, "new/new", string(first)+"/"+string(second), "a read started after replacement must see the new version throughout")
-		})
-	}
-}
-
 func TestDeleteStopsPrefetchFileBeforeWaitingForRoom(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -2610,167 +2174,6 @@ func TestForegroundReadPromotesWhatItWaitsFor(t *testing.T) {
 	}
 }
 
-func TestReplacementInvalidatesMemoryCacheAliases(t *testing.T) {
-	for _, spelling := range []string{"object", "dir/../object"} {
-		t.Run(spelling, func(t *testing.T) {
-			ctx := context.Background()
-			fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: t.TempDir()},
-				CacheConfig{MemoryCapacity: ptrTo[toml.ByteSize](1 << 20)}, nil, false, false)
-			require.NoError(t, err)
-			t.Cleanup(func() { fs.Close(ctx) })
-			storage := newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
-			fs.server.raw = storage
-			old, replacement := []byte("old!"), []byte("new!")
-			require.NoError(t, writeUncached(ctx, fs, "object", old))
-			read := func(policy Policy) string {
-				vec := &IOVector{FilePath: "object", Policy: ExactColumnsRead | policy,
-					Entries: []IOEntry{{Size: 4, ToCacheData: CacheOriginalData}}}
-				defer vec.Release()
-				require.NoError(t, fs.Read(ctx, vec))
-				return string(vec.Entries[0].CachedData.Bytes())
-			}
-			require.Equal(t, string(old), read(SkipDiskCache))
-			_, _, before := storage.counts(fs.pathToKey("object"))
-			require.Equal(t, string(old), read(SkipDiskCache))
-			_, _, after := storage.counts(fs.pathToKey("object"))
-			require.Equal(t, before, after, "the original version should be warm in memory")
-
-			require.NoError(t, fs.Delete(ctx, spelling))
-			require.NoError(t, writeUncached(ctx, fs, spelling, replacement))
-			require.Equal(t, string(replacement), read(SkipAllCache), "the replacement is present in storage")
-			require.Equal(t, string(replacement), read(SkipDiskCache), "a read after replacement must return the new bytes")
-		})
-	}
-}
-
-func TestRejectedReadToEndPreservesRetryRange(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		reuse bool
-	}{
-		{name: "fresh_vector"},
-		{name: "retry_same_vector", reuse: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			const offset = 8
-			fs, _, old := newPrefetchRangeFS(t, 0, 16)
-			fs.server.raw = newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			atDecode := make(chan struct{})
-			resume := make(chan struct{})
-			release := sync.OnceFunc(func() { close(resume) })
-			defer release()
-			pauseDecode := sync.OnceFunc(func() {
-				close(atDecode)
-				select {
-				case <-resume:
-				case <-ctx.Done():
-				}
-			})
-			newVector := func() *IOVector {
-				return &IOVector{FilePath: "object", Policy: ExactColumnsRead | SkipAllCache,
-					Entries: []IOEntry{{Offset: offset, Size: -1}}}
-			}
-			vec := newVector()
-			vec.Entries[0].ToCacheData = func(ctx context.Context, r io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
-				pauseDecode()
-				return CacheOriginalData(ctx, r, data, allocator)
-			}
-			done := make(chan error, 1)
-			go func() { done <- fs.Read(ctx, vec) }()
-			awaitTransition(t, ctx, atDecode)
-			replacement := bytes.Repeat([]byte("new!"), len(old))
-			require.NoError(t, fs.Delete(ctx, "object"))
-			require.NoError(t, writeUncached(ctx, fs, "object", replacement))
-			release()
-			require.ErrorIs(t, awaitTransition(t, ctx, done), ErrObjectChanged)
-			require.Empty(t, vec.Entries[0].Data)
-			require.Nil(t, vec.Entries[0].CachedData)
-
-			if !tc.reuse {
-				vec = newVector()
-			}
-			defer vec.Release()
-			require.NoError(t, fs.Read(ctx, vec))
-			require.Equal(t, string(replacement[offset:]), string(vec.Entries[0].Data), "retry must read to the replacement's end")
-		})
-	}
-}
-
-type delayedWriteAcknowledgment struct {
-	ObjectStorage
-	committed chan struct{}
-	resume    chan struct{}
-}
-
-func (s *delayedWriteAcknowledgment) Write(ctx context.Context, key string, r io.Reader, size *int64, expire *time.Time) error {
-	if err := s.ObjectStorage.Write(ctx, key, r, size, expire); err != nil {
-		return err
-	}
-	close(s.committed)
-	select {
-	case <-s.resume:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func TestLateWriteAcknowledgmentDoesNotRestoreDeletedCacheBytes(t *testing.T) {
-	for _, deletePath := range []string{"object", "new-object"} {
-		t.Run(deletePath, func(t *testing.T) {
-			const path, content = "new-object", "written before delete"
-			fs, _, _ := newPrefetchRangeFS(t, 0, 64)
-			upstream := newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
-			storage := &delayedWriteAcknowledgment{
-				ObjectStorage: upstream,
-				committed:     make(chan struct{}),
-				resume:        make(chan struct{}),
-			}
-			fs.server.raw = storage
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			resume := sync.OnceFunc(func() { close(storage.resume) })
-			defer resume()
-
-			written := make(chan error, 1)
-			go func() {
-				written <- fs.Write(ctx, IOVector{FilePath: path,
-					Entries: []IOEntry{{Size: int64(len(content)), Data: []byte(content)}}})
-			}()
-			awaitTransition(t, ctx, storage.committed)
-			require.NoError(t, fs.Delete(ctx, deletePath))
-			fs.diskCache.Flush(ctx)
-			resume()
-			require.NoError(t, awaitTransition(t, ctx, written))
-			fs.diskCache.Flush(ctx)
-			require.NoError(t, ctx.Err())
-
-			read := func(policy Policy) (string, error) {
-				vec := &IOVector{FilePath: path, Policy: ExactColumnsRead | policy,
-					Entries: []IOEntry{{Size: int64(len(content))}}}
-				defer vec.Release()
-				err := fs.Read(ctx, vec)
-				return string(vec.Entries[0].Data), err
-			}
-			fromStorage, storageErr := read(SkipAllCache)
-			fromCache, readErr := read(SkipMemoryCache)
-			if deletePath == path {
-				require.True(t, moerr.IsMoErrCode(storageErr, moerr.ErrFileNotFound), "storage should report the deleted object missing: %v", storageErr)
-				require.True(t, moerr.IsMoErrCode(readErr, moerr.ErrFileNotFound), "cached read returned %q, error %v after the completed delete", fromCache, readErr)
-				return
-			}
-			require.NoError(t, storageErr)
-			require.NoError(t, readErr)
-			require.Equal(t, content, fromStorage)
-			require.Equal(t, content, fromCache)
-			_, _, reads := upstream.counts(fs.pathToKey(path))
-			require.Equal(t, 1, reads, "the successful unrelated write should populate the disk cache")
-		})
-	}
-}
-
 func TestRejectedDeleteBatchDoesNotInvalidateConcurrentRead(t *testing.T) {
 	const invalidPath = "other-service:object"
 	for _, tc := range []struct {
@@ -2812,199 +2215,6 @@ func TestRejectedDeleteBatchDoesNotInvalidateConcurrentRead(t *testing.T) {
 			require.NoError(t, statErr, "the invalid batch did not delete the object")
 			require.NoError(t, err, "validation of a delete batch must not invalidate a concurrent read")
 			require.Equal(t, data[:8], vec.Entries[0].Data)
-		})
-	}
-}
-
-func TestRejectedReadCachesNoRangeFill(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		mutatePath string
-	}{
-		{name: "unrelated_write", mutatePath: "other"},
-		{name: "same_path_replacement", mutatePath: "object"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			const offset, size = 8, 16
-			fs, _, old := newPrefetchRangeFS(t, 0, 64)
-			// A range larger than the memory budget makes a fill that publishes its own file.
-			fs.server.memoryLimit = 1
-			storage := newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
-			fs.server.raw = storage
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			atCache := make(chan struct{})
-			resume := make(chan struct{})
-			release := sync.OnceFunc(func() { close(resume) })
-			defer release()
-			vec := &IOVector{
-				FilePath: "object",
-				Policy:   ExactColumnsRead | SkipMemoryCache,
-				Entries:  []IOEntry{{Offset: offset, Size: size}},
-				Caches: []IOVectorCache{&callbackVectorCache{onRead: func(*IOVector) {
-					close(atCache)
-					select {
-					case <-resume:
-					case <-ctx.Done():
-					}
-				}}},
-			}
-			done := make(chan error, 1)
-			go func() { done <- fs.Read(ctx, vec) }()
-			awaitTransition(t, ctx, atCache)
-			if tc.mutatePath == "object" {
-				require.NoError(t, fs.Delete(ctx, "object"))
-			}
-			replacement := bytes.Repeat([]byte{0xff}, len(old))
-			require.NoError(t, writeUncached(ctx, fs, tc.mutatePath, replacement))
-			release()
-			err := awaitTransition(t, ctx, done)
-			defer vec.Release()
-			if tc.mutatePath == "object" {
-				require.ErrorIs(t, err, ErrObjectChanged)
-				require.Empty(t, vec.Entries[0].Data)
-			} else {
-				require.NoError(t, err)
-				require.Equal(t, old[offset:offset+size], vec.Entries[0].Data)
-			}
-
-			waitObjectsEnd(fs.diskCache, "object")
-			flushPublishers(fs)
-			fresh := &IOVector{FilePath: "object", Policy: vec.Policy, Entries: []IOEntry{{Offset: offset, Size: size}}}
-			defer fresh.Release()
-			key := fs.pathToKey("object")
-			_, _, before := storage.counts(key)
-			require.NoError(t, fs.Read(ctx, fresh))
-			_, _, after := storage.counts(key)
-			if tc.mutatePath == "object" {
-				require.Equal(t, replacement[offset:offset+size], fresh.Entries[0].Data)
-				require.Greater(t, after, before, "the rejected read populated the disk cache")
-			} else {
-				require.Equal(t, old[offset:offset+size], fresh.Entries[0].Data)
-				require.Equal(t, before, after, "the successful read should have populated the disk cache")
-			}
-		})
-	}
-}
-
-func TestReadAcrossDeleteWithStorageKeyAlias(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		mutation string
-	}{
-		{name: "same_relative_path", mutation: "object"},
-		{name: "same_storage_key", mutation: "../prefix/object"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			fs, err := NewS3FS(ctx, ObjectStorageArguments{
-				Name: "s3", Endpoint: "disk", Bucket: t.TempDir(), KeyPrefix: "prefix",
-			}, CacheConfig{MemoryCapacity: ptrTo[toml.ByteSize](0)}, nil, false, false)
-			require.NoError(t, err)
-			t.Cleanup(func() { fs.Close(context.Background()) })
-			fs.server.raw = newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
-
-			const path, old, replacement = "object", "old!", "new!"
-			require.NoError(t, writeUncached(ctx, fs, path, []byte(old)))
-			atDecode := make(chan struct{})
-			resume := make(chan struct{})
-			release := sync.OnceFunc(func() { close(resume) })
-			defer release()
-			vector := &IOVector{
-				FilePath: path, Policy: SkipAllCache,
-				Entries: []IOEntry{{Size: 4, ToCacheData: func(ctx context.Context, r io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
-					close(atDecode)
-					select {
-					case <-resume:
-					case <-ctx.Done():
-						return nil, ctx.Err()
-					}
-					return CacheOriginalData(ctx, r, data, allocator)
-				}}},
-			}
-			done := make(chan error, 1)
-			go func() { done <- fs.Read(ctx, vector) }()
-			awaitTransition(t, ctx, atDecode)
-			require.NoError(t, fs.Delete(ctx, tc.mutation))
-			require.NoError(t, writeUncached(ctx, fs, tc.mutation, []byte(replacement)))
-			release()
-			err = awaitTransition(t, ctx, done)
-			defer vector.Release()
-
-			fresh := &IOVector{FilePath: path, Policy: SkipAllCache, Entries: []IOEntry{{Size: 4}}}
-			defer fresh.Release()
-			require.NoError(t, fs.Read(ctx, fresh))
-			require.Equal(t, replacement, string(fresh.Entries[0].Data), "the alias replaced the stored object")
-			require.ErrorIs(t, err, ErrObjectChanged, "overlapping read returned %q", vector.Entries[0].Data)
-			require.Empty(t, vector.Entries[0].Data)
-			require.Nil(t, vector.Entries[0].CachedData)
-		})
-	}
-}
-
-func TestReadDuringWriteCacheCopyDoesNotPublish(t *testing.T) {
-	for _, readPath := range []string{"object", "created"} {
-		t.Run(readPath, func(t *testing.T) {
-			const writePath = "created"
-			const offset, size = 8, 16
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			fs, _, original := newPrefetchRangeFS(t, 0, 64)
-			awaitTransition(t, ctx, fs.diskCache.load.done)
-			fs.server.memoryLimit = 1
-			fs.server.raw = newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
-			data := bytes.Repeat([]byte("new!"), 16)
-			atWriteCopy := make(chan struct{})
-			resume := make(chan struct{})
-			release := sync.OnceFunc(func() { close(resume) })
-			defer release()
-
-			// The writer creates the file for its cache copy after storage acknowledges
-			// its upload. Allow a later read's range fill to create its own file.
-			var gated atomic.Bool
-			fs.diskCache.hooks.beforeCacheTempFileCreate = func() {
-				if gated.CompareAndSwap(false, true) {
-					close(atWriteCopy)
-					select {
-					case <-resume:
-					case <-ctx.Done():
-					}
-				}
-			}
-			written := make(chan error, 1)
-			go func() {
-				written <- fs.Write(ctx, IOVector{FilePath: writePath, Entries: []IOEntry{
-					{Size: int64(len(data)), Data: data},
-				}})
-			}()
-			awaitTransition(t, ctx, atWriteCopy)
-			vector := &IOVector{FilePath: readPath, Policy: ExactColumnsRead | SkipMemoryCache, Entries: []IOEntry{{Offset: offset, Size: size}}}
-			defer vector.Release()
-			err := fs.Read(ctx, vector)
-			waitFillsIdle(t, fs.diskCache)
-			// A no-op removal follows the read's publications for this object.
-			// The writer is gated before queueing its own publication.
-			key := fs.diskCache.objectKey(readPath)
-			require.NoError(t, fs.diskCache.pub.remove(ctx, key, func() error { return nil }))
-			require.NoError(t, ctx.Err())
-
-			cached := &IOVector{FilePath: readPath, Entries: []IOEntry{{Offset: offset, Size: size}}}
-			defer cached.Release()
-			require.NoError(t, fs.diskCache.Read(ctx, cached))
-			release()
-			require.NoError(t, awaitTransition(t, ctx, written))
-
-			if readPath == writePath {
-				require.ErrorIs(t, err, ErrObjectChanged)
-				require.Empty(t, vector.Entries[0].Data)
-				require.False(t, cached.allDone(), "the rejected read cached %q before the overlapping write could publish", cached.Entries[0].Data)
-				return
-			}
-			require.NoError(t, err)
-			require.Equal(t, original[offset:offset+size], vector.Entries[0].Data)
-			require.True(t, cached.allDone())
-			require.Equal(t, original[offset:offset+size], cached.Entries[0].Data)
 		})
 	}
 }

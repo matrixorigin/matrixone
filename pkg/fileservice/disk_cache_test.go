@@ -29,7 +29,6 @@ import (
 	"slices"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -835,7 +834,7 @@ func TestDiskCacheBadWrite(t *testing.T) {
 			// bad reader
 			return nil, io.ErrUnexpectedEOF
 		},
-		false, notWholeFill, nil, diskFillTarget{d: cache, diskPath: filepath.Join(dir, "foo")}, readMark{},
+		false, notWholeFill, nil, diskFillTarget{d: cache, diskPath: filepath.Join(dir, "foo")}, "foo",
 	)
 	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	if written {
@@ -1234,56 +1233,6 @@ func TestExactColumnsReadNeverDownloadsTheObject(t *testing.T) {
 			require.Equal(t, int64(20), storage.bytes.Load(), "only the entries")
 		} else {
 			require.True(t, fs.diskCache.cache.Contains(fs.diskCache.wholePath("object", int64(len(data)))), "policy 0 caches the whole object")
-		}
-	}
-}
-
-// An entry read before a delete and published while the delete runs is removed after
-// it: the delete does not wait for the publication, and its removal, ordered after the
-// publication, leaves nothing cached.
-func TestDeleteWaitsForPublicationOfEarlierRead(t *testing.T) {
-	for _, async := range []bool{false, true} {
-		for _, claimed := range []bool{false, true} {
-			fs, _, data := newPrefetchRangeFS(t, 64<<10, 300<<10)
-			d := fs.diskCache
-			ctx := context.Background()
-			key := d.objectKey("object")
-			entry := IOEntry{Offset: 100, Size: 10, Data: slices.Clone(data[100:110]), readDeletes: d.readDeletes()}
-
-			deleted := make(chan struct{})
-			var deleteErr error
-			deleteObject := func() { defer close(deleted); deleteErr = d.DeletePaths(ctx, []string{"object"}) }
-			var published atomic.Bool
-			if claimed {
-				d.hooks.afterPublicationClaim = func() {
-					go deleteObject()
-					select {
-					case <-deleted:
-					case <-time.After(100 * time.Millisecond):
-					}
-				}
-				d.hooks.afterFilePublication = func() { published.Store(true) }
-			} else {
-				d.hooks.beforeFilePublication = func() {
-					counted := d.deletes.now()
-					go deleteObject()
-					for d.deletes.now() == counted {
-						time.Sleep(time.Millisecond)
-					}
-				}
-			}
-			require.NoError(t, d.Update(ctx, &IOVector{FilePath: "object", Entries: []IOEntry{entry}}, async))
-			d.Flush(ctx)
-			<-deleted
-			require.NoError(t, deleteErr)
-
-			if claimed {
-				// A delete counted before the claimed publication is indexed drops it.
-				require.False(t, published.Load(), "async %v", async)
-			}
-			d.Flush(ctx)
-			_, cached := d.ranges.covering(key, 100, 10)
-			require.False(t, cached, "async %v claimed %v", async, claimed)
 		}
 	}
 }
@@ -1751,11 +1700,7 @@ func TestReadCloserReturnsBeforeReadingBody(t *testing.T) {
 
 // A Delete waits for no publication I/O of a put, only for its publishing rename.
 func TestIndexFileCacheDeleteReturnsWhilePutIsStalled(t *testing.T) {
-	for _, protectedPut := range []bool{false, true} {
-		name := "ordinary_put"
-		if protectedPut {
-			name = "put_with_delete_mark"
-		}
+	for _, name := range []string{"ordinary_put"} {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
 			fs, _, data := newIndexObjectFS(t, true)
@@ -1770,12 +1715,7 @@ func TestIndexFileCacheDeleteReturnsWhilePutIsStalled(t *testing.T) {
 			}
 			putDone := make(chan error, 1)
 			go func() {
-				var err error
-				if protectedPut {
-					_, err = cache.PutUnlessDeleted(ctx, "entry", cache.DeleteMark(), recoveryFiles(data[:64]))
-				} else {
-					_, err = cache.Put(ctx, "entry", recoveryFiles(data[:64]))
-				}
+				_, err := cache.Put(ctx, "entry", recoveryFiles(data[:64]))
 				putDone <- err
 			}()
 			defer func() {
@@ -1802,26 +1742,6 @@ func TestIndexFileCacheDeleteReturnsWhilePutIsStalled(t *testing.T) {
 			}
 		})
 	}
-}
-
-// A delete is seen by the reads begun before it and only for its object; once the
-// remembered deletes are forgotten, every read begun before then counts as deleted.
-func TestObjectDeletesSince(t *testing.T) {
-	var o objectDeletes
-	start := o.now()
-	require.False(t, o.since("a", start))
-	o.deleted("a")
-	require.True(t, o.since("a", start))
-	require.False(t, o.since("b", start))
-	require.False(t, o.since("a", o.now()))
-
-	before := o.now()
-	for i := range objectDeletesMax {
-		o.deleted(strconv.Itoa(i))
-	}
-	o.deleted("c")
-	require.True(t, o.since("b", before), "the deletes since are forgotten")
-	require.False(t, o.since("b", o.now()))
 }
 
 func TestRangeReplacementReservesOnlyNewSpace(t *testing.T) {

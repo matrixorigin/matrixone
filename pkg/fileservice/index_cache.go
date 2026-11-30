@@ -503,21 +503,6 @@ func (c *IndexFileCache) CreateTempFile() (f *os.File, remove func(), err error)
 // Put publishes entry name with files. It returns false, with no error, when the entry
 // already exists or the cache could not be written; a source error is returned.
 func (c *IndexFileCache) Put(ctx context.Context, name string, files []IndexCacheFile) (bool, error) {
-	return c.put(ctx, name, 0, files)
-}
-
-// DeleteMark returns the mark of content read now, for PutUnlessDeleted.
-func (c *IndexFileCache) DeleteMark() uint64 {
-	return c.disk.readDeletes()
-}
-
-// PutUnlessDeleted is Put, except that it publishes nothing, and returns false, when entry
-// name was deleted after mark was taken.
-func (c *IndexFileCache) PutUnlessDeleted(ctx context.Context, name string, mark uint64, files []IndexCacheFile) (bool, error) {
-	return c.put(ctx, name, mark, files)
-}
-
-func (c *IndexFileCache) put(ctx context.Context, name string, mark uint64, files []IndexCacheFile) (bool, error) {
 	diskPath, err := c.disk.pathForDir(name)
 	if err != nil {
 		return false, err
@@ -525,13 +510,10 @@ func (c *IndexFileCache) put(ctx context.Context, name string, mark uint64, file
 	if err := checkCacheDirFiles(files); err != nil {
 		return false, err
 	}
-	if mark > 0 && c.disk.deletes.since(diskPath, mark-1) {
-		return false, nil
-	}
 	if c.disk.trashHoldsPublications() {
 		return false, nil
 	}
-	return c.disk.putDir(ctx, diskPath, mark, files)
+	return c.disk.putDir(ctx, diskPath, files)
 }
 
 // Open opens files of entry name. A missing entry or file returns a file-not-found
@@ -699,8 +681,7 @@ func (d *DiskCache) dirCached(diskPath string) bool {
 }
 
 // Delete makes entry name, held or not, unreadable at once and removes it after every
-// publication of it queued before; files already open stay readable. A PutUnlessDeleted
-// of content read before the delete publishes nothing.
+// publication of it queued before; files already open stay readable.
 func (c *IndexFileCache) Delete(ctx context.Context, name string) error {
 	diskPath, remove, err := c.clearEntry(name)
 	if err != nil {
@@ -709,47 +690,14 @@ func (c *IndexFileCache) Delete(ctx context.Context, name string) error {
 	return c.disk.pub.remove(ctx, diskPath, remove)
 }
 
-// changeStart begins a change of entry name: until changeEnd, nothing read of its object
-// before or during the change is published as the entry. It returns the change, nil when
-// name has no disk path.
-func (c *IndexFileCache) changeStart(name string) *objectChange {
-	if diskPath, err := c.disk.pathForDir(name); err == nil {
-		return c.disk.deletes.changeStart(diskPath)
-	}
-	return nil
-}
-
-// changeEnd ends the change ch changeStart began.
-func (c *IndexFileCache) changeEnd(name string, ch *objectChange) {
-	if ch == nil {
-		return
-	}
-	if diskPath, err := c.disk.pathForDir(name); err == nil {
-		c.disk.deletes.changeEnd(diskPath, ch)
-	}
-}
-
-// clearForWrite removes entry name, as Delete does, before a write of its object uploads,
-// when the cache holds it, stale or not.
-func (c *IndexFileCache) clearForWrite(ctx context.Context, name string) error {
-	diskPath, err := c.disk.pathForDir(name)
-	if err != nil {
-		return err
-	}
-	if !c.disk.dirCached(diskPath) && !c.disk.dirStale(diskPath) {
-		return nil
-	}
-	return c.Delete(ctx, name)
-}
-
-// clearEntry counts a change of entry name and makes it stale, so no read opens it. It
-// returns the entry's disk path and its removal, for the publisher.
+// clearEntry makes entry name stale, so no read opens it. It returns the entry's disk path
+// and its removal, for the publisher.
 func (c *IndexFileCache) clearEntry(name string) (string, func() error, error) {
 	diskPath, err := c.disk.pathForDir(name)
 	if err != nil {
 		return "", nil, err
 	}
-	c.disk.deletes.deleted(diskPath)
+	c.disk.loadDeletes.deleted(diskPath)
 	c.disk.ranges.stale.Store(diskPath, diskPath)
 	return diskPath, func() error { return c.disk.removeEntry(diskPath) }, nil
 }
@@ -1073,9 +1021,8 @@ func checkCacheDirFiles(files []IndexCacheFile) error {
 }
 
 // putDir writes files into a temporary directory and has the publisher publish it as the
-// entry directory diskPath, unless its entry was deleted after mark; it waits for the
-// publication.
-func (d *DiskCache) putDir(ctx context.Context, diskPath string, mark uint64, files []IndexCacheFile) (written bool, err error) {
+// entry directory diskPath; it waits for the publication.
+func (d *DiskCache) putDir(ctx context.Context, diskPath string, files []IndexCacheFile) (written bool, err error) {
 	if d.cache.Contains(diskPath) && !d.dirStale(diskPath) && cacheDirHasFiles(diskPath, files) {
 		return false, nil
 	}
@@ -1120,7 +1067,7 @@ func (d *DiskCache) putDir(ctx context.Context, diskPath string, mark uint64, fi
 		diskPath: diskPath,
 		object:   diskPath,
 		publish: func(ctx context.Context) (bool, error) {
-			return d.publishDir(ctx, diskPath, dir, mark, files, size)
+			return d.publishDir(ctx, diskPath, dir, files, size)
 		},
 		release: func() error { return os.RemoveAll(dir) },
 		done:    make(chan publishResult, 1),
@@ -1133,9 +1080,9 @@ func (d *DiskCache) putDir(ctx context.Context, diskPath string, mark uint64, fi
 }
 
 // publishDir publishes, on the publisher, the temporary directory tmp holding files, of
-// size bytes, as the entry directory diskPath, unless its entry was deleted after mark. An
-// entry already there with the files is kept unless it is stale.
-func (d *DiskCache) publishDir(ctx context.Context, diskPath, tmp string, mark uint64, files []IndexCacheFile, size int64) (written bool, err error) {
+// size bytes, as the entry directory diskPath. An entry already there with the files is
+// kept unless it is stale.
+func (d *DiskCache) publishDir(ctx context.Context, diskPath, tmp string, files []IndexCacheFile, size int64) (written bool, err error) {
 	if existing, err := cacheDirSize(diskPath); err == nil {
 		if !d.dirStale(diskPath) && cacheDirHasFiles(diskPath, files) {
 			if _, ok := d.cache.Get(ctx, diskPath); !ok {
@@ -1165,20 +1112,12 @@ func (d *DiskCache) publishDir(ctx context.Context, diskPath, tmp string, mark u
 	if !d.pub.claim() {
 		return false, nil
 	}
-	// The delete check, the rename and the indexing run under the lock a delete of the
-	// entry is counted under, so a delete counted before the entry is indexed drops it,
-	// and one counted after it finds the entry to make stale.
-	if mark > 0 {
-		stripe := d.deletes.stripe(diskPath)
-		stripe.RLock()
-		defer stripe.RUnlock()
-	}
 	// The hold is checked under the lock that sets it, so no publication starts once it is
 	// set. A delete of the entry queued later removes it.
 	rename := func() (held bool, err error) {
 		d.trash.mu.Lock()
 		defer d.trash.mu.Unlock()
-		if d.trashHoldsPublicationsLocked() || mark > 0 && d.deletes.since(diskPath, mark-1) {
+		if d.trashHoldsPublicationsLocked() {
 			return true, nil
 		}
 		err = os.Rename(tmp, diskPath)
@@ -1712,17 +1651,16 @@ func (s *S3FS) fillTarget(policy Policy, filePath string) fillTarget {
 	if err != nil {
 		return nil
 	}
-	return indexFillTarget{s: s, filePath: filePath, name: name, dir: dir, mark: s.indexFileCache.DeleteMark()}
+	return indexFillTarget{s: s, filePath: filePath, name: name, dir: dir}
 }
 
 // indexFillTarget publishes the object at filePath into the index-file cache, as entry
-// name at the entry directory dir, unless the object was deleted after mark.
+// name at the entry directory dir.
 type indexFillTarget struct {
 	s        *S3FS
 	filePath string
 	name     string
 	dir      string
-	mark     uint64
 }
 
 func (t indexFillTarget) held(context.Context) bool {
@@ -1747,9 +1685,6 @@ func (t indexFillTarget) createTemp() (*os.File, error) {
 func (t indexFillTarget) publish(ctx context.Context, tempPath string, size int64) error {
 	c := t.s.indexFileCache
 	diskPath := t.dir
-	if t.mark > 0 && c.disk.deletes.since(diskPath, t.mark-1) {
-		return nil
-	}
 	tmp, err := c.disk.createCacheTempDir(filepath.Dir(diskPath))
 	if err != nil {
 		return err
@@ -1758,7 +1693,7 @@ func (t indexFillTarget) publish(ctx context.Context, tempPath string, size int6
 	if err := os.Rename(tempPath, filepath.Join(tmp, IndexObjectFile)); err != nil {
 		return err
 	}
-	_, err = c.disk.publishDir(ctx, diskPath, tmp, t.mark, []IndexCacheFile{{Name: IndexObjectFile}}, size)
+	_, err = c.disk.publishDir(ctx, diskPath, tmp, []IndexCacheFile{{Name: IndexObjectFile}}, size)
 	return err
 }
 

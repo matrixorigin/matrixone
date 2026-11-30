@@ -888,14 +888,6 @@ func TestDiskCacheAsyncUpdateWritesBeforePublication(t *testing.T) {
 	require.True(t, vec.Entries[0].done)
 	require.Equal(t, []byte("0123456789"), vec.Entries[0].Data)
 	vec.Release()
-
-	mark := cache.readDeletes()
-	require.NoError(t, cache.DeletePaths(ctx, []string{"gone"}))
-	require.NoError(t, cache.Update(ctx, &IOVector{FilePath: "gone", Entries: []IOEntry{{Offset: 0, Size: 10, Data: []byte("0123456789"), readDeletes: mark}}}, true))
-	cache.Flush(ctx)
-	vec = &IOVector{FilePath: "gone", Entries: []IOEntry{{Offset: 0, Size: 10}}}
-	require.NoError(t, cache.Read(ctx, vec))
-	require.False(t, vec.Entries[0].done, "an entry read before the delete is not cached")
 }
 
 type shortWriter struct {

@@ -801,10 +801,6 @@ type wholeFillTarget struct {
 	diskFillTarget
 	filePath string
 	key      string
-	// mark is the delete count the size of the object is stored at.
-	mark uint64
-	// own is the change whose bytes the fill writes.
-	own *objectChange
 	// size is the object's size, once known.
 	size     int64
 	sized    bool
@@ -818,11 +814,7 @@ type wholePublication struct {
 }
 
 func (d *DiskCache) newWholeFillTarget(ctx context.Context, filePath string) *wholeFillTarget {
-	mark, ok := ctx.Value(deletesMarkKey{}).(uint64)
-	if !ok {
-		mark = d.deletes.now()
-	}
-	t := &wholeFillTarget{diskFillTarget: diskFillTarget{d: d}, filePath: filePath, key: d.objectKey(filePath), mark: mark, own: ownChange(ctx)}
+	t := &wholeFillTarget{diskFillTarget: diskFillTarget{d: d}, filePath: filePath, key: d.objectKey(filePath)}
 	t.size, t.sized = d.prefetched.size(t.key)
 	return t
 }
@@ -840,7 +832,7 @@ func (t *wholeFillTarget) cached(ctx context.Context) bool {
 	if !(diskFillTarget{d: t.d, diskPath: path}).held(ctx) {
 		return false
 	}
-	t.d.storePrefetchedSize(t.key, t.size, t.mark)
+	t.d.prefetched.store(t.key, t.size)
 	return true
 }
 
@@ -855,7 +847,7 @@ func (t *wholeFillTarget) createTemp() (*os.File, error) {
 func (t *wholeFillTarget) place(ctx context.Context, n int64) bool {
 	t.sizeAt(n)
 	t.diskPath = t.d.pathForIOEntry(t.filePath, IOEntry{Size: n})
-	t.d.storePrefetchedSize(t.key, n, t.mark)
+	t.d.prefetched.store(t.key, n)
 	return !t.diskFillTarget.held(ctx)
 }
 

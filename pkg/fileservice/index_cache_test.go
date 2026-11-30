@@ -2143,44 +2143,6 @@ func TestIndexObjectStaleOpenRepairKeepsReplacement(t *testing.T) {
 	}
 }
 
-// The repair of a missing entry file is no delete of the object: it waits for no
-// publication holding the entry's delete stripe, and keeps the delete mark.
-func TestIndexObjectMissingFileRepairWaitsForNoPublication(t *testing.T) {
-	fs, storage, data := newIndexObjectFS(t, true)
-	cacheIndexObject(t, fs, "object", data)
-	diskPath, ok := fs.indexObjectCached("object")
-	require.True(t, ok)
-	require.NoError(t, os.Remove(filepath.Join(diskPath, IndexObjectFile)))
-	stripe := fs.indexFileCache.disk.deletes.stripe(diskPath)
-	stripe.RLock()
-	unlocked := false
-	unlock := func() {
-		if !unlocked {
-			unlocked = true
-			stripe.RUnlock()
-		}
-	}
-	defer unlock()
-	mark := fs.indexFileCache.DeleteMark()
-	storage.reads.Store(0)
-	done := make(chan []byte, 1)
-	go func() {
-		// The read fills no cache, so the dropped entry stays dropped.
-		done <- readIndexObjectRange(t, fs, IndexFileObject|SkipCacheWrites, 2000, 10)
-	}()
-	select {
-	case got := <-done:
-		require.Equal(t, data[2000:2010], got)
-	case <-time.After(10 * time.Second):
-		unlock()
-		t.Fatal("the repair waited for the publication")
-	}
-	fs.indexFileCache.disk.Flush(context.Background())
-	_, cached := fs.indexObjectCached("object")
-	require.False(t, cached, "the entry is dropped")
-	require.Equal(t, mark, fs.indexFileCache.DeleteMark())
-}
-
 // An entry whose file cannot be opened, is missing or is a directory, is dropped and read
 // from storage, and the read fills it again, also when the load indexed the entry between
 // the failed open and its repair.
@@ -2836,21 +2798,6 @@ func TestIndexFileCacheLoadFinishesWhenEvictionCannotRemove(t *testing.T) {
 			}
 		})
 	}
-}
-
-// The fill of an object deleted after its download started publishes nothing, and its
-// file is removed.
-func TestIndexObjectFillOfDeletedObjectIsNotPublished(t *testing.T) {
-	fs, _, data := newIndexObjectFS(t, true)
-	target := fs.fillTarget(IndexFileObject, "object").(indexFillTarget)
-	require.NoError(t, fs.Delete(context.Background(), "object"))
-	tempPath := t.TempDir() + "/object.tmp"
-	require.NoError(t, os.WriteFile(tempPath, data, 0o644))
-	require.NoError(t, target.publish(context.Background(), tempPath, int64(len(data))))
-	_, cached := fs.indexObjectCached("object")
-	require.False(t, cached)
-	_, err := os.Stat(tempPath)
-	require.NoError(t, err, "the file stays its fill's to remove")
 }
 
 // An asynchronous finalize of a fill publishes into the index-file cache once the disk

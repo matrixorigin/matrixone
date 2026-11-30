@@ -18,9 +18,11 @@ import (
 	"cmp"
 	"container/heap"
 	"context"
+	"errors"
 	"slices"
 	"sync/atomic"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"go.uber.org/zap"
@@ -38,8 +40,6 @@ type ObjectPrefetch struct {
 	Blocks   int
 	Ranges   []PrefetchRange
 	Scan     *PrefetchScan
-	// deletes is the disk cache's count of deleted objects when the request was made.
-	deletes uint64
 	// indexObject publishes the download of the whole object into the index-file cache.
 	indexObject bool
 }
@@ -153,7 +153,6 @@ func (p *cacheFill) before(o *cacheFill) bool {
 // the larger share and its scan.
 func (p *cacheFill) merge(req ObjectPrefetch) {
 	p.req.Due = min(p.req.Due, req.Due)
-	p.req.deletes = min(p.req.deletes, req.deletes)
 	if req.share() > p.req.share() {
 		p.req.Reads, p.req.Blocks = req.Reads, req.Blocks
 	}
@@ -449,16 +448,11 @@ func (f *prefetchObjects) rangeRunningLocked(p *cacheFill) *cacheFill {
 
 // startFillLocked starts p, taken from the waiting fills, on its own goroutine. Its
 // requests are background until it is promoted and wait in its order: its share, then its
-// due time. A fill of a range that finds its bytes cached, held by another fill or its
-// object deleted ends instead.
+// due time. A fill of a range that finds its bytes cached or held by another fill ends
+// instead.
 func (d *DiskCache) startFillLocked(p *cacheFill) {
 	f := &d.prefetchObjects
-	switch {
-	case !p.whole && d.deletes.since(p.diskPath, p.req.deletes):
-		metric.FSPrefetchEndedCounter.Inc()
-		d.endLocked(p, nil)
-		return
-	case !p.whole && d.rangesCover(p):
+	if !p.whole && d.rangesCover(p) {
 		metric.FSPrefetchCachedCounter.Inc()
 		d.endLocked(p, nil)
 		return
@@ -471,7 +465,7 @@ func (d *DiskCache) startFillLocked(p *cacheFill) {
 	}
 	p.closing, _ = f.openLocked()
 	p.running, p.counted = true, true
-	p.deletes, p.policy = &p.req.deletes, rangeFillPolicy
+	p.policy = rangeFillPolicy
 	f.reads.Add(1)
 	p.setContext(withRequestOrder(withPromotion(context.Background(), p.promoted), requestOrder{share: p.req.share(), due: p.req.Due}))
 	if !p.whole {
@@ -636,7 +630,6 @@ func (s *S3FS) PrefetchObject(ctx context.Context, req ObjectPrefetch) error {
 		req.indexObject = true
 	}
 	if s.diskCache != nil && req.Size > 0 && req.Scan.live() {
-		req.deletes = s.diskCache.deletes.now()
 		s.diskCache.addFills(req, s.haveObject(req), s.source(req.FilePath))
 	}
 	return nil
@@ -700,15 +693,7 @@ func (s *S3FS) haveObject(req ObjectPrefetch) bool {
 func (s *S3FS) runWholeFill(ctx context.Context, q *cacheFill) {
 	req := q.req
 	ctx = withBackgroundRequests(ctx)
-	// A fill started after its object was deleted downloads nothing.
-	objectPath := s.diskCache.objectKey(req.FilePath)
-	if s.diskCache.deletes.since(objectPath, req.deletes) {
-		metric.FSPrefetchEndedCounter.Inc()
-		return
-	}
-	// A size told before an object was deleted may be another object's at that path.
-	s.diskCache.storePrefetchedSize(objectPath, req.Size, req.deletes)
-	ctx = withDeletesMark(ctx, req.deletes)
+	s.diskCache.prefetched.store(s.diskCache.objectKey(req.FilePath), req.Size)
 	if req.indexObject {
 		ctx = WithFileServicePolicy(ctx, GetFileServicePolicy(ctx)|IndexFileObject)
 	}
@@ -716,12 +701,12 @@ func (s *S3FS) runWholeFill(ctx context.Context, q *cacheFill) {
 }
 
 // countPrefetch counts the outcome of the prefetch of req that ended with err: a prefetch
-// of an object deleted since it was asked for ended.
+// stopped, or of an object no longer in object storage, ended.
 func (d *DiskCache) countPrefetch(req ObjectPrefetch, err error) {
 	switch {
 	case err == nil:
 		metric.FSPrefetchDownloadedCounter.Inc()
-	case d.deletes.since(d.objectKey(req.FilePath), req.deletes):
+	case errors.Is(err, context.Canceled) || moerr.IsMoErrCode(err, moerr.ErrFileNotFound):
 		metric.FSPrefetchEndedCounter.Inc()
 	default:
 		metric.FSPrefetchFailedCounter.Inc()

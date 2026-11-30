@@ -91,8 +91,8 @@ type DiskCache struct {
 		done   chan struct{}
 	}
 	hooks diskCacheHooks
-	// deletes counts the deletes of objects; see objectDeletes.
-	deletes objectDeletes
+	// loadDeletes holds the objects deleted while the cache loads its files.
+	loadDeletes loadDeletes
 }
 
 // diskCacheHooks are test-only phase barriers; production instances leave them nil.
@@ -257,10 +257,9 @@ func newDiskCache(
 	loadCtx, loadCancel := context.WithCancel(ctx)
 	ret.load.cancel = loadCancel
 	ret.load.done = make(chan struct{})
-	ret.deletes.setLoading(true)
+	ret.loadDeletes.setLoading(true)
 	runLoad := func() {
 		defer func() {
-			ret.deletes.setLoading(false)
 			loadCancel()
 			close(ret.load.done)
 		}()
@@ -281,9 +280,9 @@ func newDiskCache(
 }
 
 // loadFile indexes the cache file at diskPath found at startup, unless its object was
-// deleted since the cache was created: the delete may have missed a file not yet
-// indexed, so the file is removed instead (see removeLoadedFile). As for the publication
-// of an entry, a delete counted later finds the file indexed.
+// deleted while the cache loads: the delete may have missed a file not yet indexed, so the
+// file is removed instead (see removeLoadedFile). A delete after the file is indexed finds
+// it.
 func (d *DiskCache) loadFile(ctx context.Context, diskPath string, info fs.FileInfo) {
 	objectPath := diskPath
 	if key, _, _, ok := parseRangeFile(d.path, diskPath, info.Size()); ok {
@@ -296,12 +295,12 @@ func (d *DiskCache) loadFile(ctx context.Context, diskPath string, info fs.FileI
 }
 
 // indexLoadedFile indexes the file at diskPath found at startup and reports true, unless
-// the object at objectPath was deleted since the cache was created.
+// the object at objectPath was deleted while the cache loads.
 func (d *DiskCache) indexLoadedFile(ctx context.Context, objectPath, diskPath string, info fs.FileInfo) bool {
-	stripe := d.deletes.stripe(objectPath)
+	stripe := d.loadDeletes.stripe(objectPath)
 	stripe.RLock()
 	defer stripe.RUnlock()
-	if d.deletes.since(objectPath, 0) {
+	if d.loadDeletes.has(objectPath) {
 		return false
 	}
 	d.cache.SetOldest(ctx, diskPath, struct{}{}, int64(fileSize(info)))
@@ -329,10 +328,10 @@ func sameFileAt(info fs.FileInfo, path string) bool {
 
 // reindexRead reports whether the cache file at diskPath that a read opened and the cache
 // does not hold may be read, and has the publisher index it while it is still that file.
-// As in loadFile, a file of an object deleted since the cache was created is neither read
-// nor indexed: a delete during the load may have missed it.
+// As in loadFile, a file of an object deleted while the cache loads is neither read nor
+// indexed: the delete may have missed it.
 func (d *DiskCache) reindexRead(ctx context.Context, diskPath, objectPath string, file *os.File) (bool, error) {
-	if d.deletes.since(objectPath, 0) {
+	if d.loadDeletes.has(objectPath) {
 		return false, nil
 	}
 	LogEvent(ctx, str_disk_cache_file_stat_begin)
@@ -342,7 +341,7 @@ func (d *DiskCache) reindexRead(ctx context.Context, diskPath, objectPath string
 		return false, err
 	}
 	d.pub.queue(objectPath, queuedJob{"reindex", diskPath}, func() error {
-		if !d.cache.Contains(diskPath) && !d.deletes.since(objectPath, 0) && sameFileAt(stat, diskPath) {
+		if !d.cache.Contains(diskPath) && !d.loadDeletes.has(objectPath) && sameFileAt(stat, diskPath) {
 			d.cache.Set(context.Background(), diskPath, struct{}{}, fileSize(stat))
 		}
 		return nil
@@ -351,6 +350,8 @@ func (d *DiskCache) reindexRead(ctx context.Context, diskPath, objectPath string
 }
 
 func (d *DiskCache) loadCache(ctx context.Context) {
+	d.loadDeletes.setLoading(true)
+	defer d.loadDeletes.setLoading(false)
 	t0 := time.Now()
 	d.startLoading()
 
@@ -566,9 +567,6 @@ func (d *DiskCache) Read(
 		return err
 	}
 
-	// The files opened are of one version of the object while no delete of it is counted
-	// since deletes.
-	deletes := d.deletes.now()
 	openedFiles := make(map[string]openedDiskCacheFile)
 	defer func() {
 		LogEvent(ctx, str_close_disk_files_begin)
@@ -690,9 +688,6 @@ func (d *DiskCache) Read(
 						next := min(r.offset+r.size, end)
 						readers = append(readers, io.NewSectionReader(f.file, pos-r.offset, next-pos))
 						pos = next
-					}
-					if readers != nil && d.deletes.since(objectKey(), deletes) {
-						readers = nil
 					}
 					if readers != nil {
 						if local, err := d.readEntryFrom(ctx, entry, io.MultiReader(readers...)); err != nil {
@@ -860,13 +855,11 @@ func (d *DiskCache) Update(
 }
 
 // writeEntry writes entry, of the object with key, to a file and has the publisher publish
-// it, unless the object was deleted after the entry was read. Unless async is set, it
-// waits for the publication.
+// it. Unless async is set, it waits for the publication.
 func (d *DiskCache) writeEntry(ctx context.Context, key, diskPath string, entry IOEntry, async bool) error {
-	mark := readMark{object: key, deletes: entry.readDeletes - 1, set: entry.readDeletes > 0}
 	_, err := d.writeFileTo(ctx, diskPath, func(context.Context) (io.ReadCloser, error) {
 		return io.NopCloser(bytes.NewReader(entry.Data)), nil
-	}, async, notWholeFill, nil, diskFillTarget{d: d, diskPath: diskPath}, mark)
+	}, async, notWholeFill, nil, diskFillTarget{d: d, diskPath: diskPath}, key)
 	if err != nil {
 		return d.observeWriteResult(diskPath, err)
 	}
@@ -955,21 +948,9 @@ func (d *DiskCache) createCacheTempFile(dir string) (*os.File, error) {
 	return os.CreateTemp(dir, "*"+cacheFileTempSuffix)
 }
 
-// readMark is the object of a file and, when set, the delete count its bytes were read
-// at: the file is not published once the object was deleted since.
-type readMark struct {
-	object  string
-	deletes uint64
-	set     bool
-	// own is the change whose bytes the fill writes, which publishes them while it is
-	// under way.
-	own *objectChange
-}
-
-// writeFileTo writes the file of the object at diskPath and has the publisher of target
-// publish it, unless mark is set and its object was deleted since. Unless async is set,
-// it waits for the publication; written reports that the file was published, or, under
-// async, queued.
+// writeFileTo writes the file of diskPath, of the object with key object, and has the
+// publisher of target publish it. Unless async is set, it waits for the publication;
+// written reports that the file was published, or, under async, queued.
 func (d *DiskCache) writeFileTo(
 	ctx context.Context,
 	diskPath string,
@@ -978,14 +959,13 @@ func (d *DiskCache) writeFileTo(
 	fill wholeFill,
 	objectSize objectLayout,
 	target fillTarget,
-	mark readMark,
+	object string,
 ) (written bool, err error) {
 	callerCtx := ctx
 	defer func() {
 		target.cache().evictForDiskFull(callerCtx, err)
 	}()
-	// A whole-object download is a FilePrefetchObject, not registered after a delete of
-	// the object since the mark of ctx.
+	// A whole-object download is a FilePrefetchObject.
 	var whole *cacheFill
 	if fill == storageFill {
 		_, index := target.(indexFillTarget)
@@ -1060,15 +1040,14 @@ func (d *DiskCache) writeFileTo(
 		if !t.place(ctx, n) {
 			return false, nil
 		}
-		mark = readMark{object: t.key, deletes: t.mark, set: true, own: t.own}
+		object = t.key
 	}
 	if download != nil && fill != rangeFill {
 		target.noteWritten(n)
 	}
 	if whole != nil {
-		mark = readMark{object: diskPath, deletes: *whole.deletes, set: true}
+		object = diskPath
 	}
-	object := mark.object
 	if t, ok := target.(indexFillTarget); ok {
 		object = t.dir
 	}
@@ -1078,7 +1057,8 @@ func (d *DiskCache) writeFileTo(
 		diskPath: diskPath,
 		object:   object,
 		publish: func(ctx context.Context) (bool, error) {
-			return d.publishFile(ctx, pub, diskPath, f, target, mark)
+			err := d.finalizeFileTo(ctx, diskPath, f, pub.claim, target)
+			return err == nil, err
 		},
 		release: func() error {
 			err := cleanupDiskCacheTempFile(f)
@@ -1151,63 +1131,6 @@ func (d *DiskCache) copyFrom(
 		download.endWith(err == nil, sourceFailure(readCtx, err))
 	}
 	return n, err
-}
-
-// publishFile publishes f, the file of diskPath into target, on the publisher pub, unless
-// mark is set and its object was deleted since: the check and the publication run under
-// the lock a delete is counted under, so a delete counted before the file is indexed
-// drops it, and one counted after it finds the range to make stale.
-func (d *DiskCache) publishFile(ctx context.Context, pub *publisher, diskPath string, f *os.File, target fillTarget, mark readMark) (bool, error) {
-	if mark.set && d.deletes.sinceMark(mark) {
-		return false, nil
-	}
-	if mark.set {
-		target = markedTarget{fillTarget: target, d: d, mark: mark}
-	}
-	err := d.finalizeFileTo(ctx, diskPath, f, pub.claim, target)
-	if errors.Is(err, errPublicationDeleted) {
-		return false, nil
-	}
-	return err == nil, err
-}
-
-// errPublicationDeleted is the publication of a file whose object was deleted since its
-// bytes were read.
-var errPublicationDeleted = moerr.NewInternalErrorNoCtx("the object of the publication was deleted")
-
-// markedTarget publishes into its fillTarget unless the object of mark was deleted since
-// mark; a delete is counted under the same lock.
-type markedTarget struct {
-	fillTarget
-	d    *DiskCache
-	mark readMark
-}
-
-// reserve makes room for the file unless the object of mark was deleted since mark: such
-// a file is not published.
-func (t markedTarget) reserve(ctx context.Context, size int64) {
-	if t.deleted() {
-		return
-	}
-	t.fillTarget.reserve(ctx, size)
-}
-
-// deleted reports whether the object of mark was deleted since mark.
-func (t markedTarget) deleted() bool {
-	stripe := t.d.deletes.stripe(t.mark.object)
-	stripe.RLock()
-	defer stripe.RUnlock()
-	return t.d.deletes.since(t.mark.object, t.mark.deletes)
-}
-
-func (t markedTarget) publish(ctx context.Context, tempPath string, size int64) error {
-	stripe := t.d.deletes.stripe(t.mark.object)
-	stripe.RLock()
-	defer stripe.RUnlock()
-	if t.d.deletes.sinceMark(t.mark) {
-		return errPublicationDeleted
-	}
-	return t.fillTarget.publish(ctx, tempPath, size)
 }
 
 // sourceFailure returns err when it is a failed read of object storage by a fill whose
@@ -1478,13 +1401,8 @@ func (d *DiskCache) fillFileTo(
 		d.wholeFills.Add(1)
 		defer d.wholeFills.Add(-1)
 	}
-	mark := readMark{object: diskPath}
-	if deletes, ok := ctx.Value(deletesMarkKey{}).(uint64); ok {
-		mark.deletes, mark.set = deletes, true
-	}
-	mark.own = ownChange(ctx)
 	// The publisher observes the result of a publication.
-	if _, err = d.writeFileTo(ctx, diskPath, openReader, async, fill, objectSize, target, mark); err != nil {
+	if _, err = d.writeFileTo(ctx, diskPath, openReader, async, fill, objectSize, target, diskPath); err != nil {
 		return d.observeWriteResult(diskPath, err)
 	}
 	return nil
@@ -1506,61 +1424,18 @@ func (d *DiskCache) DeletePaths(
 	return nil
 }
 
-// clearPath counts a change of the object at path, stops its fills without waiting for
-// them, forgets its prefetched size and makes its cached ranges stale, so no read opens
-// them. It returns the object's key and the removal of its ranges, for the publisher.
+// clearPath stops the fills of the object at path without waiting for them, forgets its
+// prefetched size and makes its cached ranges stale, so no read opens them. It returns the
+// object's key and the removal of its ranges, for the publisher.
 func (d *DiskCache) clearPath(path string) (string, func() error) {
 	key := d.objectKey(path)
-	// Counted first: an entry read before it is not cached after it.
-	d.deletes.deleted(key)
-	return key, d.retire(key)
-}
-
-// retire stops the fills of the object with key without waiting for them, forgets its
-// prefetched size and makes its cached ranges stale, so no read opens them. It returns the
-// removal of its ranges, for the publisher.
-func (d *DiskCache) retire(key string) func() error {
+	d.loadDeletes.deleted(key)
 	d.stopFills(key)
 	d.prefetched.forget(key)
 	for _, r := range d.ranges.of(key) {
 		d.ranges.retire(r.diskPath, key)
 	}
-	return func() error { return d.removeRanges(key) }
-}
-
-// changeStart begins a change of the object at path: until changeEnd, nothing read of it
-// before or during the change is published, except what a fill under withOwnChange of the
-// change publishes.
-func (d *DiskCache) changeStart(path string) *objectChange {
-	return d.deletes.changeStart(d.objectKey(path))
-}
-
-// changeEnd ends the change c changeStart began.
-func (d *DiskCache) changeEnd(path string, c *objectChange) {
-	d.deletes.changeEnd(d.objectKey(path), c)
-}
-
-// clearForWrite retires the object at path, which a change changeStart began is under
-// way for, and waits for the removal of its ranges on the publisher, or ctx, when the cache
-// holds a range of it, stale or not, or a fill of it.
-func (d *DiskCache) clearForWrite(ctx context.Context, path string) error {
-	key := d.objectKey(path)
-	if !d.holdsObject(key) {
-		return nil
-	}
-	return d.pub.remove(ctx, key, d.retire(key))
-}
-
-// holdsObject reports whether the cache holds a range, stale or not, or a fill of the
-// object with key.
-func (d *DiskCache) holdsObject(key string) bool {
-	if len(d.ranges.of(key)) > 0 || len(d.ranges.staleOf(key)) > 0 {
-		return true
-	}
-	f := &d.prefetchObjects
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return len(f.m[key]) > 0
+	return key, func() error { return d.removeRanges(key) }
 }
 
 // removeRanges removes the cached ranges of the object with key, stale or not, each one
@@ -1584,8 +1459,6 @@ func (d *DiskCache) removeRanges(key string) error {
 		if d.cache.Contains(path) {
 			d.preloads.deleted(path)
 		}
-		// The file leaves the cache while the index maps it to its object, so the
-		// eviction it queues is ordered with the publications of the object.
 		d.cache.Delete(ctx, path)
 		d.ranges.remove(path)
 		d.ranges.stale.Delete(path)
@@ -1936,169 +1809,56 @@ func smallestContaining(ranges []cachedRange, offset, size int64, tried []string
 	return found, ok
 }
 
-// objectDeletesMax is the most deleted objects remembered; past it they are forgotten.
-const objectDeletesMax = 1 << 16
+// loadDeletesStripes is the number of locks the deletes of objects share by their disk
+// paths while the cache loads.
+const loadDeletesStripes = 64
 
-// objectDeletesStripes is the number of locks the deletes of objects share by their disk
-// paths.
-const objectDeletesStripes = 64
-
-// objectDeletes counts the deletes of objects, so an entry read before its object was
-// deleted is not cached after the delete.
-type objectDeletes struct {
-	count atomic.Uint64
-	mu    sync.Mutex
-	// last holds, by object disk path, the count after the object's last delete.
-	last map[string]uint64
-	// floor is the count when last was cleared: earlier deletes are forgotten.
-	floor uint64
-	// loading keeps every delete while the cache loads its files: a file found by the load
-	// is indexed only when its object was not deleted since the cache was created.
+// loadDeletes holds the objects deleted while the cache loads its files: a file of one the
+// load finds is removed instead of indexed, since the delete may have missed it.
+type loadDeletes struct {
+	mu      sync.Mutex
 	loading bool
-	// stripes are held shared by the stores of prefetched sizes and the indexing of files
-	// found on disk, and exclusively by the counting of deletes, by object disk path.
-	stripes [objectDeletesStripes]sync.RWMutex
-	// changing counts the changes under way; under holds them by object disk path.
-	changing atomic.Int64
-	under    map[string]int
+	deletes map[string]struct{}
+	// stripes are held shared by the indexing of a file found by the load, and
+	// exclusively by a delete, by object disk path.
+	stripes [loadDeletesStripes]sync.RWMutex
 }
 
-var objectDeletesSeed = maphash.MakeSeed()
+var objectPathSeed = maphash.MakeSeed()
 
-func (o *objectDeletes) stripe(diskPath string) *sync.RWMutex {
-	return &o.stripes[maphash.String(objectDeletesSeed, diskPath)%objectDeletesStripes]
+func (o *loadDeletes) stripe(diskPath string) *sync.RWMutex {
+	return &o.stripes[maphash.String(objectPathSeed, diskPath)%loadDeletesStripes]
 }
 
-func (o *objectDeletes) now() uint64 {
-	return o.count.Load()
-}
-
-// deleted counts a delete of the object at diskPath.
-func (o *objectDeletes) deleted(diskPath string) {
-	o.change(diskPath, 0, nil)
-}
-
-// objectChange is a change of an object changeStart began. Its fields are guarded by the
-// mutex of its objectDeletes.
-type objectChange struct {
-	// start is the count after the change started; end the count after it ended, 0 while
-	// it is under way.
-	start, end uint64
-	// broken is set when another change of the object was counted during it.
-	broken bool
-}
-
-// changeStart counts the start of a change of the object at diskPath: until changeEnd,
-// the object is deleted since any count.
-func (o *objectDeletes) changeStart(diskPath string) *objectChange {
-	c := new(objectChange)
-	o.change(diskPath, 1, c)
-	return c
-}
-
-// changeEnd counts the end of the change c of the object at diskPath.
-func (o *objectDeletes) changeEnd(diskPath string, c *objectChange) {
-	o.change(diskPath, -1, c)
-}
-
-// sinceOwn reports whether the object at diskPath may have been deleted after the start
-// of its change c, or a change of it other than c is under way: what c publishes of the
-// bytes it wrote is dropped then.
-func (o *objectDeletes) sinceOwn(diskPath string, c *objectChange) bool {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if c.broken || c.start < o.floor {
-		return true
-	}
-	if c.end == 0 {
-		return o.under[diskPath] > 1 || o.last[diskPath] != c.start
-	}
-	return o.under[diskPath] > 0 || o.last[diskPath] != c.end
-}
-
-// sinceMark reports whether the object of mark may have been deleted since mark.
-func (o *objectDeletes) sinceMark(mark readMark) bool {
-	if mark.own != nil {
-		return o.sinceOwn(mark.object, mark.own)
-	}
-	return o.since(mark.object, mark.deletes)
-}
-
-// change counts a delete of the object at diskPath and adds under to its changes under
-// way; c, when set, is the change whose start or end it counts. It returns the count after
-// the object's last delete before it, 0 when forgotten, and the count after it.
-func (o *objectDeletes) change(diskPath string, under int, c *objectChange) (last, count uint64) {
+// deleted notes a delete of the object at diskPath while the cache loads.
+func (o *loadDeletes) deleted(diskPath string) {
 	stripe := o.stripe(diskPath)
 	stripe.Lock()
 	defer stripe.Unlock()
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if under != 0 {
-		if o.under == nil {
-			o.under = make(map[string]int)
-		}
-		if o.under[diskPath] += under; o.under[diskPath] <= 0 {
-			delete(o.under, diskPath)
-		}
-		o.changing.Add(int64(under))
+	if !o.loading {
+		return
 	}
-	if len(o.last) >= objectDeletesMax && !o.loading {
-		clear(o.last)
-		o.floor = o.count.Load()
+	if o.deletes == nil {
+		o.deletes = make(map[string]struct{})
 	}
-	if o.last == nil {
-		o.last = make(map[string]uint64)
-	}
-	last = o.last[diskPath]
-	count = o.count.Add(1)
-	o.last[diskPath] = count
-	if c != nil {
-		if under > 0 {
-			c.start = count
-		} else {
-			c.broken = c.broken || last != c.start
-			c.end = count
-		}
-	}
-	return last, count
+	o.deletes[diskPath] = struct{}{}
+}
+
+// has reports whether the object at diskPath was deleted while the cache loads.
+func (o *loadDeletes) has(diskPath string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	_, ok := o.deletes[diskPath]
+	return ok
 }
 
 // setLoading sets whether the cache loads its files.
-func (o *objectDeletes) setLoading(loading bool) {
+func (o *loadDeletes) setLoading(loading bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.loading = loading
-}
-
-// since reports whether the object at diskPath may have been deleted after the count
-// was start, or a change of it is under way.
-func (o *objectDeletes) since(diskPath string, start uint64) bool {
-	if o.count.Load() == start && o.changing.Load() == 0 {
-		return false
-	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if o.under[diskPath] > 0 || start < o.floor {
-		return true
-	}
-	return o.last[diskPath] > start
-}
-
-// storePrefetchedSize stores the size of the object at objectPath, told by a prefetch made
-// when the delete count was mark, unless the object was deleted since. The delete of the
-// object forgets a size stored before it.
-func (d *DiskCache) storePrefetchedSize(objectPath string, size int64, mark uint64) {
-	stripe := d.deletes.stripe(objectPath)
-	stripe.RLock()
-	defer stripe.RUnlock()
-	if !d.deletes.since(objectPath, mark) {
-		d.prefetched.store(objectPath, size)
-	}
-}
-
-// readDeletes returns the mark of an entry read now: 1 plus the delete count.
-func (d *DiskCache) readDeletes() uint64 {
-	return d.deletes.now() + 1
 }
 
 // diskCacheMissingPathsMax is the most paths noted missing; past it they are forgotten.
@@ -2141,7 +1901,7 @@ type openedDiskCacheFile struct {
 }
 
 func (o *openFilePool) stripe(path string) *uint64 {
-	return &o.changes[maphash.String(objectDeletesSeed, path)%openFileStripes]
+	return &o.changes[maphash.String(objectPathSeed, path)%openFileStripes]
 }
 
 // seq returns the count of changes of the stripe of path.
