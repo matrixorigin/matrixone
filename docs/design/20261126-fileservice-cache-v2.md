@@ -69,6 +69,15 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
   `disk-prefetch-memory-max` and its memory fits now (see Memory), else a temporary file in
   its cache. A whole-object fill is file-backed.
 - Only a whole-object fill splits into parts read at once; a range fill is one part.
+- The size of a whole object is known before its fill registers, from the request, the
+  cache, or the response to the first part the fill reads; the fill makes no request of
+  its own for it, except when a cached range starts at the object's start and nothing told
+  the size.
+- A whole-object fill is planned as a read is: the bytes its cache holds are copied from
+  it, the bytes a running fill of its cache holds are taken from that fill, and only the
+  others are read from object storage. It waits on no other fill to end; a fill it takes
+  bytes from is promoted with it. The first part of a whole object of unknown size may
+  read bytes another fill holds.
 - A fill is waiting, running or ended. All fills, in every state, are in one registry. There
   is no separate prefetch queue, live queue or worker pool; a waiting fill holds no
   goroutine and no resource.
@@ -94,7 +103,8 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
   There is no estimate of arrival time and no choice of the fastest fill.
 - The two caches never join or cover each other.
 - At most one fill of the same bytes into the same cache runs at a time when one covers the
-  other; partly overlapping fills may each download their overlap.
+  other; partly overlapping fills may each download their overlap, except a whole-object
+  fill, which takes the bytes of the running fills it overlaps from them.
 
 ### The object storage server (decision)
 
