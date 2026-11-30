@@ -17,7 +17,6 @@ package rpc
 import (
 	"bytes"
 	"context"
-	"errors"
 	"math"
 	"sync"
 	"time"
@@ -249,9 +248,8 @@ func (h *Handle) scanScopedChangedTableIndex(
 	}
 	locations := checkpoint.GetTableIDLocation()
 	err := scanScopedChangedTableIndexLocations(ctx, locations, h.db.Runtime.Fs, from, to, add)
-	if moerr.IsMoErrCode(err, moerr.ErrFileNotFound) || errors.Is(err, fileservice.ErrObjectChanged) {
-		// Disk GC can retire the selected index once a successor is published, also during
-		// its read.
+	if moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
+		// Disk GC can retire the selected index once a successor is published.
 		current := h.db.BGCheckpointRunner.MaxCheckpoint()
 		if current != nil && !bytes.Equal(current.GetTableIDLocation(), locations) {
 			return moerr.NewChangeWatchRetry(ctx, "checkpoint index was replaced during scoped changed-table scan")

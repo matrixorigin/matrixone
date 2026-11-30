@@ -153,29 +153,12 @@ func (r *scopedCheckpointRunner) MaxCheckpoint() *checkpoint.CheckpointEntry {
 	return r.latest.Load()
 }
 
-// objectChangedFS fails a read of path with fileservice.ErrObjectChanged once fail is set.
-type objectChangedFS struct {
-	*scopedIndexReadFS
-	path atomic.Pointer[string]
-	fail atomic.Bool
-}
-
-func (fs *objectChangedFS) Read(ctx context.Context, request *fileservice.IOVector) error {
-	err := fs.scopedIndexReadFS.Read(ctx, request)
-	if path := fs.path.Load(); err == nil && path != nil && request.FilePath == *path && fs.fail.Load() {
-		return errors.Join(fileservice.ErrObjectChanged,
-			moerr.NewInternalErrorNoCtxf("object %s changed during the read", *path))
-	}
-	return err
-}
-
 func TestScopedChangedTablesRetriesRetiredCheckpointIndex(t *testing.T) {
 	ctx := t.Context()
 	fs := &scopedIndexReadFS{FileService: objectio.TmpNewFileservice(ctx, t.TempDir())}
 	t.Cleanup(func() { fs.Close(context.Background()) })
-	changed := &objectChangedFS{scopedIndexReadFS: fs}
 	opts := config.WithLongScanAndCKPOpts(nil)
-	opts.Fs = changed
+	opts.Fs = fs
 	h := newScopedCheckpointTestHandle(t, opts)
 
 	write := startScopedChangedTablesTxn(t, h.Handle)
@@ -228,21 +211,6 @@ func TestScopedChangedTablesRetriesRetiredCheckpointIndex(t *testing.T) {
 		require.NoError(t, cmd_util.ValidateScopedChangedTablesResponse(t.Context(), &req, &resp))
 		require.Equal(t, []cmd_util.ScopedChangedTable{table}, resp.Tables)
 	}
-	check(t)
-
-	t.Run("index changed during its read", func(t *testing.T) {
-		changed.path.Store(&oldPath)
-		failed, err := readScopedChangedTablesWithIndexPaused(t, h.Handle, fs, oldPath, &req, func(ctx context.Context) {
-			// Model GC deleting the old object while it is read, after the covering
-			// checkpoint is published.
-			selection.latest.Store(successor)
-			changed.fail.Store(true)
-		})
-		changed.fail.Store(false)
-		selection.latest.Store(predecessor)
-		require.Empty(t, failed)
-		require.True(t, moerr.IsMoErrCode(err, moerr.ErrChangeWatchRetry), "%v", err)
-	})
 	check(t)
 
 	t.Run("retired index", func(t *testing.T) {

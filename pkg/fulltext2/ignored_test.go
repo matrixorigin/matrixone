@@ -28,7 +28,6 @@ import (
 	smithy "github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/stretchr/testify/require"
 )
 
@@ -55,7 +54,6 @@ func TestDatalinkError(t *testing.T) {
 	for _, err := range []error{
 		context.DeadlineExceeded,
 		fmt.Errorf("read: %w", context.Canceled),
-		errors.Join(fileservice.ErrObjectChanged, moerr.NewInternalErrorNoCtx("object docs/a.pdf changed during the read")),
 		io.ErrUnexpectedEOF,
 		errors.New("dial tcp: i/o timeout"),
 		moerr.NewInternalErrorNoCtx("read tcp: connection reset by peer"),

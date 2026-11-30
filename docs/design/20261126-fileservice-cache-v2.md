@@ -157,33 +157,34 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
 - Only the publisher writes, renames or removes a published path. There are no path owners.
 - A whole object is cached as the range `[0, size)`; there is no separate whole-file name.
 
-### Deletes, eviction and close
+### Deletes, eviction and close (decision)
 
-- A path can be written again after it is deleted (an object writer replaces a file it
-  finds, a statement retry writes its results again), possibly with other bytes.
+- **A cached object is immutable.** A path is written once. It is written again only
+  after it is deleted, and nothing reads it in between: as on main, a write refuses a path
+  that exists, and the caches keep no version of an object. A read that overlaps a write
+  or delete of its own path has no defined result, as on main.
+- Where MatrixOne writes a path again (audited on main, 2026-11-30):
+  - table data, tombstones and metadata are written under new names (a new object id or
+    timestamp) and deleted by GC;
+  - objectio `Sync` deletes and writes again an object a rolled-back flush left behind,
+    which no read has seen;
+  - a UDF import deletes and writes its file again; its reads take the whole file into a
+    writer, which no cache keeps;
+  - the snapshot-upgrade decision file is replaced while readers are stopped;
+  - the SQL diff output and `LocalFS` `Replace`/`Mutator` change files that are not cached
+    data (user output, local metadata);
+  - external files (stage, external tables, Iceberg) are assumed immutable.
 - A delete stops every fill a prefetch made of the object before its object-storage
-  request, so it never waits for room held by fills it stops. It then stops the fills
-  reads made, makes the object's cached ranges unreadable, and has each publisher remove
-  its files, ordered after every publication of that object submitted before the delete,
-  without waiting for them; a publication of the object under way when the delete starts
-  is removed by that removal. A delete whose context ends still has them removed.
-- A write of a path clears the path from the caches of its file service before it
-  uploads, waiting for the removal of its cached files, so no cache serves the bytes of
-  a version it replaces.
-- A read returns bytes of one version of its object. A read that a write or delete of
-  its path in the same file service overlaps returns "object changed"; it does not read
-  again, and caches nothing it read.
-- A read never combines bytes of two versions. Bytes returned in the read's entries are
-  withheld when it returns "object changed". A writer of an entry (`WriterForRead`) may
-  have received bytes before the read returns "object changed", and discards them. A
-  stream (`ReadCloserForRead`) holds the version its request read; a change after the
-  read returned is not reported.
+  request, so it never waits for room held by fills it stops. Before it returns, it stops
+  the fills reads made and makes the object's cached bytes unreadable (memory cache,
+  disk-cache ranges, index-file entry). It has each publisher remove the files without
+  waiting for them. A delete whose context ends still has them removed.
+- Removing the files is cleanup: the bytes are unreadable before it runs. A publication of
+  a deleted object that lands after the delete holds bytes no read asks for, and evicts
+  like any file.
 - A read owns the stream slots of its entries. It empties them when it starts; a stream a
   slot held before is neither closed nor kept. A read that fails closes the streams it
   opened and leaves their slots empty. Each read is a new request with its own entries.
-- Callers detect "object changed" with `errors.Is`. Where only a delete of retired data
-  can change a path, a caller treats it as not found; where a path is written again
-  with new content, the statement fails or the caller retries.
 - Eviction removes ranges. A range whose file cannot be removed is never read again and
   still counts against the capacity; eviction skips it. A later delete of the object, or a
   publication over its path, removes it. An index-file entry whose file cannot be removed
@@ -242,11 +243,10 @@ So nothing waits in a cycle, whatever callers do.
   has the same limit.
 - **Ignored settings** (`disk-download-max-extra-wait`,
   `disk-prefetch-object-split-downloads`) are logged once per file service.
-- **A read racing a delete** may return "not found", as on main, or "object changed".
-- **Changes from another process are not seen.** A path written again by another CN or
-  process, or while this one was down, may be read from this file service's caches with
-  its old bytes until they evict them; the remote cache's deletes do nothing. Main has
-  the same limit.
+- **A read racing a delete** may return "not found", as on main.
+- **Deletes by another process are not seen.** An object deleted by another CN or
+  process, or while this one was down, stays readable from this file service's caches
+  until they evict it; the remote cache's deletes do nothing. Main has the same limit.
 - **A whole-object fill is file-backed.** Memory buffers are for range fills; a whole
   object splits into parts read at once into one file.
 - **The bucket validation runs before the server exists.** It is the one request made at
@@ -270,8 +270,6 @@ So nothing waits in a cycle, whatever callers do.
 - **A file-backed stream needs a writable cache directory.** A stream whose buffer does
   not fit in memory reads into a temporary file in its cache's directory, also when the
   read skips the caches.
-- **A read racing a write that creates its object** may return "not found": the object
-  did not exist when object storage was read.
 - **A read to the end of an object reads its own range.** An entry of size -1 does not
   join a fill of part of its bytes, and a storage error of such a fill does not fail it.
 - **A partly cached range is read whole.** A read or prefetch of a range the cache holds
