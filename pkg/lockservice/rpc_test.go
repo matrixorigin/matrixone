@@ -24,6 +24,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/fagongzi/goetty/v2"
@@ -769,6 +770,62 @@ func TestWriteResponseWithDeadlineUsesSyncWrite(t *testing.T) {
 	require.True(t, ok)
 }
 
+type delayedTestResponseSession struct {
+	testClientSession
+	delay time.Duration
+}
+
+func (s *delayedTestResponseSession) Write(ctx context.Context, response morpc.Message) error {
+	ready := time.NewTimer(s.delay)
+	defer ready.Stop()
+	select {
+	case <-ready.C:
+		return s.testClientSession.Write(ctx, response)
+	case <-ctx.Done():
+		s.writeCtx = ctx
+		return ctx.Err()
+	}
+}
+
+func TestWriteResponseWithDeadlineUsesRPCDeliveryBudget(t *testing.T) {
+	const deliveryBudget = 10 * time.Second
+	logger := getLogger("")
+	for _, tc := range []struct {
+		name        string
+		delay       time.Duration
+		wantElapsed time.Duration
+		wantErr     error
+	}{
+		{"delivery near deadline", 9500 * time.Millisecond, 9500 * time.Millisecond, nil},
+		{"delivery after deadline", 10500 * time.Millisecond, deliveryBudget, context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cs := &delayedTestResponseSession{
+					testClientSession: testClientSession{ctx: context.Background()},
+					delay:             tc.delay,
+				}
+				resp := &lock.Response{RequestID: 42, Method: lock.Method_Lock}
+				start := time.Now()
+				err := writeResponseWithDeadline(logger, nil, resp, nil, cs, nil)
+				require.ErrorIs(t, err, tc.wantErr)
+				require.Equal(t, tc.wantElapsed, time.Since(start))
+				require.NotNil(t, cs.writeCtx)
+				deadline, ok := cs.writeCtx.Deadline()
+				require.True(t, ok)
+				require.Equal(t, start.Add(deliveryBudget), deadline)
+				if tc.wantErr == nil {
+					require.Same(t, resp, cs.response)
+					require.False(t, cs.closeCalled)
+				} else {
+					require.Nil(t, cs.response)
+					require.True(t, cs.closeCalled)
+				}
+			})
+		})
+	}
+}
+
 func TestWriteResponseUsesSyncWrite(t *testing.T) {
 	resp := acquireResponse()
 	defer releaseResponse(resp)
@@ -1095,7 +1152,7 @@ func TestRPCQueuedLockResponsesKeepSession(t *testing.T) {
 		handle := func(_ context.Context, cancel context.CancelFunc, _ *lock.Request, resp *lock.Response, cs morpc.ClientSession) {
 			sessions <- cs
 			<-gate
-			writeResponse(getLogger(""), cancel, resp, nil, queuedResponseSession{cs, 4 * time.Second})
+			writeResponse(getLogger(""), cancel, resp, nil, queuedResponseSession{cs, 6 * time.Second})
 		}
 		s.RegisterMethodHandler(lock.Method_Lock, handle)
 		s.RegisterMethodHandler(lock.Method_Unlock, handle)
