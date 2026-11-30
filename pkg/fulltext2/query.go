@@ -17,12 +17,13 @@ package fulltext2
 import (
 	"strconv"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/fulltext"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat/unicode"
 	"github.com/matrixorigin/matrixone/pkg/monlp/tokenizer"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
@@ -74,7 +75,7 @@ const (
 
 // normalizeParser lowercases/trims and maps "" to the default parser.
 func normalizeParser(p string) string {
-	p = strings.ToLower(strings.TrimSpace(p))
+	p = sqlcompat.ToLower(strings.TrimSpace(p))
 	if p == "" {
 		return ParserDefault
 	}
@@ -491,7 +492,7 @@ func ngramPhraseSlots(pattern string) []phraseSlot {
 			for j < n && !isBreakerRune(runes[j]) && isLatinRune(runes[j]) {
 				j++
 			}
-			slots = append(slots, phraseSlot{term: strings.ToLower(string(runes[i:j])), off: bpos[i]})
+			slots = append(slots, phraseSlot{term: sqlcompat.ToLower(string(runes[i:j])), off: bpos[i]})
 			i = j
 			continue
 		}
