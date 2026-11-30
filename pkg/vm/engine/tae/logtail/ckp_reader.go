@@ -178,7 +178,7 @@ func (r *ckpObjectReaderForV12) Read(
 	for i, vec := range destBatch.Vecs {
 		typs[i] = *vec.GetType()
 	}
-	var bats []*batch.BatchWithAttr
+	var bats []*batch.BatchWithDeletes
 	if bats, err = LoadBlkColumnsByMeta(
 		CheckpointVersion12, ctx, typs, ckputil.DataScan_TableIDAtrrs, batchIndex, reader, mp,
 	); err != nil {
@@ -345,7 +345,7 @@ func readMetaForV12(
 	}
 	attrs := append(BaseAttr, MetaSchemaAttr...)
 	typs := append(BaseTypes, MetaShcemaTypes...)
-	var bats []*batch.BatchWithAttr
+	var bats []*batch.BatchWithDeletes
 	if bats, err = LoadBlkColumnsByMeta(
 		CheckpointVersion12, ctx, typs, attrs, MetaIDX, reader, mp,
 	); err != nil {
@@ -393,7 +393,7 @@ func readMetaForV12WithTableID(
 	}
 	attrs := append(BaseAttr, MetaSchemaAttr...)
 	typs := append(BaseTypes, MetaShcemaTypes...)
-	var bats []*batch.BatchWithAttr
+	var bats []*batch.BatchWithDeletes
 	if bats, err = LoadBlkColumnsByMeta(
 		CheckpointVersion12, ctx, typs, attrs, MetaIDX, reader, mp,
 	); err != nil {
@@ -652,7 +652,7 @@ func (reader *CKPReader) LoadBatchData(
 
 func compatibilityForV12(
 	blockID *objectio.Blockid,
-	dataBatch, tombstoneBatch *batch.BatchWithAttr,
+	dataBatch, tombstoneBatch *batch.BatchWithDeletes,
 	ckpData *batch.Batch,
 	mp *mpool.MPool,
 ) (err error) {
@@ -661,7 +661,7 @@ func compatibilityForV12(
 	}
 	encoder := types.NewPacker()
 	defer encoder.Close()
-	compatibilityFn := func(src *batch.BatchWithAttr, dataType int8) error {
+	compatibilityFn := func(src *batch.BatchWithDeletes, dataType int8) error {
 		sels := make([]int64, src.Length())
 		for i := 0; i < src.Length(); i++ {
 			sels[i] = int64(i)

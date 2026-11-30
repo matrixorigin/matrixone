@@ -175,7 +175,7 @@ func (obj *txnObject) Fingerprint() *common.ID { return obj.entry.AsCommonID() }
 
 func (obj *txnObject) Scan(
 	ctx context.Context,
-	bat **batch.BatchWithAttr,
+	bat **batch.BatchWithDeletes,
 	blkID uint16,
 	colIdxes []int,
 	mp *mpool.MPool,
@@ -188,7 +188,7 @@ func (obj *txnObject) Scan(
 
 func (obj *txnObject) HybridScan(
 	ctx context.Context,
-	bat **batch.BatchWithAttr,
+	bat **batch.BatchWithDeletes,
 	blkOffset uint16,
 	colIdxs []int,
 	mp *mpool.MPool,

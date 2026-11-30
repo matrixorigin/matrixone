@@ -39,9 +39,9 @@ func TestCollationMetadataBatchReadersRejectBeforeAllocation(t *testing.T) {
 				_, err = writeVectorV1(envelope, &wire)
 			}
 			require.NoError(t, err)
-			bat := batch.NewBatchWithAttr(0)
+			bat := batch.NewBatchWithDeletes(0)
 			defer bat.Close()
-			var read func(*batch.BatchWithAttr, io.Reader) (int64, error)
+			var read func(*batch.BatchWithDeletes, io.Reader) ([]string, int64, error)
 			switch variant {
 			case "current":
 				read = ReadBatch
@@ -50,10 +50,9 @@ func TestCollationMetadataBatchReadersRejectBeforeAllocation(t *testing.T) {
 			case "v2":
 				read = ReadBatchV2
 			}
-			require.NotPanics(t, func() { _, err = read(bat, bytes.NewReader(wire.Bytes())) })
+			require.NotPanics(t, func() { _, _, err = read(bat, bytes.NewReader(wire.Bytes())) })
 			require.ErrorContains(t, err, "collation")
 			require.Empty(t, bat.Vecs)
-			require.Empty(t, bat.Attrs)
 		})
 	}
 }
@@ -86,7 +85,7 @@ func TestCollationMetadataBatchPayloadRejection(t *testing.T) {
 			payload.Bytes()[8+1+3] = 2
 			_, err = wire.Write(payload.Bytes())
 			require.NoError(t, err)
-			bat := batch.NewBatchWithAttr(0)
+			bat := batch.NewBatchWithDeletes(0)
 			defer bat.Close()
 			read := ReadBatch
 			if variant == "v1" {
@@ -94,7 +93,7 @@ func TestCollationMetadataBatchPayloadRejection(t *testing.T) {
 			} else if variant == "v2" {
 				read = ReadBatchV2
 			}
-			_, err = read(bat, bytes.NewReader(wire.Bytes()))
+			_, _, err = read(bat, bytes.NewReader(wire.Bytes()))
 			require.ErrorContains(t, err, "collation")
 			require.Empty(t, bat.Vecs, "failed vector must not transfer into the batch")
 		})

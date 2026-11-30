@@ -32,11 +32,11 @@ import (
 // mergeInput builds batches of key (sorted within each batch), id (the
 // global row id), a varchar payload with short and long values, and a
 // nullable int32. Rows whose id satisfies deleted are deleted.
-func mergeInput(sizes []int, key func(id int) int64, deleted func(id int) bool) []*batch.BatchWithAttr {
-	bats := make([]*batch.BatchWithAttr, len(sizes))
+func mergeInput(sizes []int, key func(id int) int64, deleted func(id int) bool) []*batch.BatchWithDeletes {
+	bats := make([]*batch.BatchWithDeletes, len(sizes))
 	id := 0
 	for b, n := range sizes {
-		bat := batch.NewBatchWithAttr(0)
+		bat := batch.NewBatchWithDeletes(0)
 		keys := containers.MakeVector(types.T_int64.ToType(), common.DefaultAllocator)
 		ids := containers.MakeVector(types.T_int64.ToType(), common.DefaultAllocator)
 		strs := containers.MakeVector(types.T_varchar.ToType(), common.DefaultAllocator)
@@ -51,10 +51,10 @@ func mergeInput(sizes []int, key func(id int) int64, deleted func(id int) bool) 
 			}
 			id++
 		}
-		bat.AddVector("key", keys)
-		bat.AddVector("id", ids)
-		bat.AddVector("s", strs)
-		bat.AddVector("opt", opt)
+		bat.AddVector(keys)
+		bat.AddVector(ids)
+		bat.AddVector(strs)
+		bat.AddVector(opt)
 		bats[b] = bat
 	}
 	return bats
@@ -67,7 +67,7 @@ func mergePayload(id int) string {
 	return fmt.Sprintf("s%d", id)
 }
 
-func closeBatches(bats []*batch.BatchWithAttr) {
+func closeBatches(bats []*batch.BatchWithDeletes) {
 	for _, bat := range bats {
 		bat.Close()
 	}

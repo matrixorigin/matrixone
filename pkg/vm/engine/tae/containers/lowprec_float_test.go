@@ -29,12 +29,12 @@ import (
 // float4 columns as an append command does and reads it back as WAL replay does.
 func TestLowPrecisionFloatBatchWALRoundTrip(t *testing.T) {
 	mp := mpool.MustNewZero()
-	bat := batch.NewBatchWithAttr(0)
+	bat := batch.NewBatchWithDeletes(0)
 	defer bat.Close()
 	id := MakeVector(types.T_int32.ToType(), mp)
 	id.MustAppendValue(int32(1), false)
 	id.MustAppendValue(int32(2), false)
-	bat.AddVector("id", id)
+	bat.AddVector(id)
 	cols := map[string]types.T{"a": types.T_bf16, "b": types.T_float16, "c": types.T_float8, "d": types.T_float4}
 	for _, name := range []string{"a", "b", "c", "d"} {
 		vec := MakeVector(cols[name].ToType(), mp)
@@ -49,20 +49,21 @@ func TestLowPrecisionFloatBatchWALRoundTrip(t *testing.T) {
 			vec.MustAppendValue(types.Float4FromFloat32(1.5), false)
 		}
 		vec.MustAppendValue(nil, true)
-		bat.AddVector(name, vec)
+		bat.AddVector(vec)
 	}
 	var buf bytes.Buffer
-	_, err := WriteBatch(bat, &buf)
+	attrs := []string{"id", "a", "b", "c", "d"}
+	_, err := WriteBatch(bat, attrs, &buf)
 	require.NoError(t, err)
-	got := batch.NewBatchWithAttr(0)
+	got := batch.NewBatchWithDeletes(0)
 	defer got.Close()
-	_, err = ReadBatch(got, bytes.NewReader(buf.Bytes()))
+	names, _, err := ReadBatch(got, bytes.NewReader(buf.Bytes()))
 	require.NoError(t, err)
-	require.Equal(t, bat.Attrs, got.Attrs)
+	require.Equal(t, attrs, names)
 	require.Len(t, got.Vecs, len(bat.Vecs))
 	w := got.CloneWindow(1, 1, mp)
 	defer w.Close()
-	for i, name := range got.Attrs {
+	for i, name := range names {
 		require.Equal(t, bat.Vecs[i].GetType().Oid, got.Vecs[i].GetType().Oid, name)
 		require.Equal(t, 2, got.Vecs[i].Length(), name)
 		require.Equal(t, bat.Vecs[i].GetValue(0), got.Vecs[i].GetValue(0), name)

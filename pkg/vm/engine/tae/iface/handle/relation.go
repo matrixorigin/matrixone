@@ -50,7 +50,7 @@ type Relation interface {
 	DeleteByFilter(ctx context.Context, filter *Filter) error
 
 	BatchDedup(col containers.Vector) error
-	Append(ctx context.Context, data *batch.BatchWithAttr) error
+	Append(ctx context.Context, data *batch.BatchWithDeletes) error
 	AddDataFiles(ctx context.Context, stats containers.Vector) error
 
 	GetMeta() any

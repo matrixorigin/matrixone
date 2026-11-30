@@ -481,7 +481,7 @@ func (task *flushTableTailTask) Execute(ctx context.Context) (err error) {
 // prepareAObjSortedData read the data from appendable blocks, sort them if sort key exists
 func (task *flushTableTailTask) prepareAObjSortedData(
 	ctx context.Context, objIdx int, idxs []int, sortKeyPos int, isTombstone bool,
-) (bat *batch.BatchWithAttr, empty bool, err error) {
+) (bat *batch.BatchWithDeletes, empty bool, err error) {
 	defer func() {
 		if err != nil && bat != nil {
 			bat.Close()
@@ -532,7 +532,11 @@ func (task *flushTableTailTask) prepareAObjSortedData(
 	var sortMapping []int64
 	if sortKeyPos >= 0 {
 		if objIdx == 0 {
-			logutil.Info("[FLUSH-STEP]", zap.String("task", task.Name()), common.AnyField("sort-key", bat.Attrs[sortKeyPos]))
+			sortKey := task.schema.ColDefs[idxs[sortKeyPos]].Name
+			if isTombstone {
+				sortKey = task.tombstoneSchema.ColDefs[idxs[sortKeyPos]].Name
+			}
+			logutil.Info("[FLUSH-STEP]", zap.String("task", task.Name()), common.AnyField("sort-key", sortKey))
 		}
 		sortMapping, err = mergesort.SortBlockColumns(bat.Vecs, sortKeyPos, task.rt.VectorPool.Transient)
 		if bat.Deletes != nil && err == nil {
@@ -596,7 +600,7 @@ func (task *flushTableTailTask) mergeAObjs(ctx context.Context, isTombstone bool
 	seqnums = append(seqnums, objectio.SEQNUM_COMMITTS)
 
 	// read from aobjects
-	readedBats := make([]*batch.BatchWithAttr, 0, len(objHandles))
+	readedBats := make([]*batch.BatchWithDeletes, 0, len(objHandles))
 	defer func() {
 		for i := range readedBats {
 			readedBats[i].Close()
@@ -824,7 +828,7 @@ func (task *flushTableTailTask) flushAObjsForSnapshot(ctx context.Context, isTom
 	subtasks = make([]*flushObjTask, len(metas))
 	// fire flush task
 	for i, obj := range metas {
-		dataVers := make(map[uint32]*batch.BatchWithAttr)
+		dataVers := make(map[uint32]*batch.BatchWithDeletes)
 		if err = tables.RangeScanInMemoryByObject(
 			ctx, obj, dataVers, types.TS{}, task.txn.GetStartTS(), common.MergeAllocator,
 		); err != nil {
@@ -838,7 +842,7 @@ func (task *flushTableTailTask) flushAObjsForSnapshot(ctx context.Context, isTom
 		if len(dataVers) != 1 {
 			panic("logic err")
 		}
-		var dataVer *batch.BatchWithAttr
+		var dataVer *batch.BatchWithDeletes
 		var version uint32
 		for ver, data := range dataVers {
 			dataVer, version = data, ver
@@ -860,10 +864,21 @@ func (task *flushTableTailTask) flushAObjsForSnapshot(ctx context.Context, isTom
 			}
 		}
 
+		schema := obj.GetTable().GetLastestSchema(true)
+		if !isTombstone {
+			if schema = obj.GetTable().GetVersionSchema(version); schema == nil {
+				dataVer.Close()
+				return subtasks, moerr.NewInternalErrorNoCtxf("table %d has no schema of version %d", obj.GetTable().ID, version)
+			}
+		}
+		seqnums := append(schema.AllSeqnums(), objectio.SEQNUM_COMMITTS)
+		if len(dataVer.Vecs) > len(seqnums) {
+			seqnums = append(seqnums, objectio.SEQNUM_ABORT)
+		}
 		aobjectTask := NewFlushObjTask(
 			tasks.WaitableCtx,
 			version,
-			dataVer.Seqnums,
+			seqnums,
 			task.rt.Fs,
 			obj,
 			dataVer,

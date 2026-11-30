@@ -516,13 +516,11 @@ func TestVacuumOpts(t *testing.T) {
 			break // only 3 objects have tombstone
 		}
 
-		bat := batch.NewBatchWithAttr(0)
+		bat := batch.NewBatchWithDeletes(0)
 		bat.AddVector(
-			objectio.TombstoneAttrs_CN_Created[0],
 			containers.MakeVector(types.T_Rowid.ToType(), nil),
 		)
 		bat.AddVector(
-			objectio.TombstoneAttrs_CN_Created[1],
 			containers.MakeVector(types.T_int32.ToType(), nil),
 		)
 

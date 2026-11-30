@@ -30,7 +30,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
@@ -156,7 +155,7 @@ func MergeCheckpoint(
 	}
 
 	newFiles = append(newFiles, files...)
-	bat := makeBatchFromSchema(checkpoint.CheckpointSchema)
+	bat := checkpoint.NewMetadataBatch()
 	var cptLocation objectio.LocationSlice
 	defer bat.Close()
 	for _, col := range []struct {
@@ -174,7 +173,7 @@ func MergeCheckpoint(
 		{checkpoint.CheckpointAttr_Type, int8(checkpoint.ET_Compacted)},
 		{checkpoint.CheckpointAttr_TableIDLocation, []byte(cptLocation)},
 	} {
-		vec := bat.GetVectorByName(col.attr)
+		vec := checkpoint.MetadataVector(bat, col.attr)
 		if err = vector.AppendAny(vec, col.val, false, vec.MPool()); err != nil {
 			return
 		}
@@ -202,20 +201,6 @@ func MergeCheckpoint(
 	checkpointEntry.SetVersion(logtail.CheckpointCurrentVersion)
 	newFiles = append(newFiles, name)
 	return
-}
-
-func makeBatchFromSchema(schema *catalog.Schema) *batch.BatchWithAttr {
-	bat := batch.NewBatchWithAttr(0)
-	// Types() is not used, then empty schema can also be handled here
-	typs := schema.AllTypes()
-	attrs := schema.AllNames()
-	for i, attr := range attrs {
-		if attr == catalog.PhyAddrColumnName {
-			continue
-		}
-		bat.AddVector(attr, containers.MakeVector(typs[i], common.CheckpointAllocator))
-	}
-	return bat
 }
 
 func appendValToBatchForObjectListBatch(src, dst *batch.Batch, row int, mp *mpool.MPool) {

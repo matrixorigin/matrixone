@@ -19,8 +19,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
@@ -28,13 +26,7 @@ import (
 )
 
 func TestV9RollbackSentinelDoesNotReachTombstoneLogtail(t *testing.T) {
-	src := batch.NewBatchWithAttr(4)
-	src.Seqnums = []uint16{
-		objectio.TombstoneAttr_Rowid_SeqNum,
-		objectio.TombstoneAttr_PK_SeqNum,
-		objectio.SEQNUM_ROWID,
-		objectio.SEQNUM_COMMITTS,
-	}
+	src := batch.NewBatchWithDeletes(4)
 	defer src.Close()
 
 	deletedRowIDs := containers.MakeVector(types.T_Rowid.ToType(), common.DefaultAllocator)
@@ -52,12 +44,12 @@ func TestV9RollbackSentinelDoesNotReachTombstoneLogtail(t *testing.T) {
 			commitTSs.MustAppendValue(types.BuildTS(5, 0), false)
 		}
 	}
-	src.AddVector(objectio.TombstoneAttr_Rowid_Attr, deletedRowIDs)
-	src.AddVector(objectio.TombstoneAttr_PK_Attr, primaryKeys)
-	src.AddVector(catalog.PhyAddrColumnName, physicalRowIDs)
-	src.AddVector(objectio.TombstoneAttr_CommitTs_Attr, commitTSs)
+	src.AddVector(deletedRowIDs)
+	src.AddVector(primaryKeys)
+	src.AddVector(physicalRowIDs)
+	src.AddVector(commitTSs)
 
 	output := TombstoneChangeToLogtailBatch(src)
 	require.Equal(t, 1, output.Length())
-	require.Equal(t, int64(7), output.GetVectorByName(objectio.TombstoneAttr_PK_Attr).GetValue(0))
+	require.Equal(t, int64(7), output.Vecs[2].GetValue(0))
 }

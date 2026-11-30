@@ -62,6 +62,9 @@ func execSql(
 	return result, nil
 }
 
+// cnConsumerAttrs names the columns of CreateDBAndTableForCNConsumerAndGetAppendData.
+var cnConsumerAttrs = []string{"id", "name", "i1", "i2", "i3", "i4", "i5", "i6", "i7", "i8", "i9", "i10", "i11"}
+
 func CreateDBAndTableForCNConsumerAndGetAppendData(
 	t *testing.T,
 	de *testutil.TestDisttaeEngine,
@@ -69,7 +72,7 @@ func CreateDBAndTableForCNConsumerAndGetAppendData(
 	databaseName string,
 	tableName string,
 	rowCount int,
-) *batch.BatchWithAttr {
+) *batch.BatchWithDeletes {
 	createDBSql := fmt.Sprintf("create database if not exists %s", databaseName)
 	createTableSql := fmt.Sprintf(
 		`create table %s.%s (
@@ -100,7 +103,7 @@ func CreateDBAndTableForCNConsumerAndGetAppendData(
 	_, err = exec.Exec(ctx, createTableSql, executor.Options{})
 	assert.NoError(t, err)
 
-	return testutils.MockBatchWithAttrs(
+	return testutils.MockBatch(
 		[]types.Type{
 			types.T_int32.ToType(),
 			types.T_varchar.ToType(),
@@ -116,7 +119,6 @@ func CreateDBAndTableForCNConsumerAndGetAppendData(
 			types.T_uint32.ToType(),
 			types.T_uint64.ToType(), //i11
 		},
-		[]string{"id", "name", "i1", "i2", "i3", "i4", "i5", "i6", "i7", "i8", "i9", "i10", "i11"},
 		rowCount,
 		0,
 		nil,

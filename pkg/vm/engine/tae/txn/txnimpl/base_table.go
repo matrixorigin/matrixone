@@ -196,11 +196,11 @@ func (tbl *baseTable) approxSize() int {
 	}
 	return tbl.tableSpace.node.data.ApproxSize()
 }
-func (tbl *baseTable) BatchDedupLocal(bat *batch.BatchWithAttr) error {
+func (tbl *baseTable) BatchDedupLocal(bat *batch.BatchWithDeletes) error {
 	if tbl.tableSpace == nil || !tbl.schema.HasPK() {
 		return nil
 	}
-	return tbl.DedupWorkSpace(bat.GetVectorByName(tbl.schema.GetPrimaryKey().Name))
+	return tbl.DedupWorkSpace(bat.Vecs[tbl.schema.GetPrimaryKey().Idx])
 }
 
 func (tbl *baseTable) addObjsWithMetaLoc(ctx context.Context, stats objectio.ObjectStats) (err error) {

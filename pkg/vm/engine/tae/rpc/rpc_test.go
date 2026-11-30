@@ -67,7 +67,7 @@ func TestAutoIncrEpochFenceIsModeIndependent(t *testing.T) {
 			insertBatch := testutils.MockSchemaBatch(schema, 1)
 			defer insertBatch.Close()
 			entry, err := makePBEntry(INSERT, databaseID, tableID, testutil.DefaultTestDB,
-				schema.Name, "", containers.ToCNBatch(insertBatch), insertBatch.Attrs)
+				schema.Name, "", containers.ToCNBatch(insertBatch), schema.Attrs())
 			require.NoError(t, err)
 			entry.AutoIncrEpoch = 0
 			entry.AutoIncrEpochKnown = true
@@ -128,7 +128,7 @@ func TestHandleCommitStaleTableGenerationRequestsDefinitionRetry(t *testing.T) {
 	insertBatch := testutils.MockSchemaBatch(schema, 1)
 	defer insertBatch.Close()
 	insertEntry, err := makePBEntry(INSERT, databaseID, oldTableID,
-		testutil.DefaultTestDB, schema.Name, "", containers.ToCNBatch(insertBatch), insertBatch.Attrs)
+		testutil.DefaultTestDB, schema.Name, "", containers.ToCNBatch(insertBatch), schema.Attrs())
 	require.NoError(t, err)
 
 	softDeleteBatch := batch.NewWithSize(1)
@@ -335,7 +335,7 @@ func TestHandleCommitImportsMultipleObjects(t *testing.T) {
 	vecOpts := containers.Options{}
 	vecOpts.Capacity = 0
 	for _, stat := range stats {
-		metaLocBat := containers.BuildBatch(attrs, vecTypes, vecOpts)
+		metaLocBat := containers.BuildBatch(vecTypes, vecOpts)
 		// The protobuf entry borrows the vector bytes through payload marshaling.
 		defer metaLocBat.Close()
 		metaLocBat.Vecs[0].MustAppendValue([]byte(stat[:]), false)
@@ -383,7 +383,7 @@ func TestHandleCommitImportsMultipleObjects(t *testing.T) {
 		require.Equal(t, blocksPerObject, meta.BlockCnt())
 		for block := 0; block < meta.BlockCnt(); block++ {
 			func() {
-				var view *batch.BatchWithAttr
+				var view *batch.BatchWithDeletes
 				err := obj.HybridScan(ctx, &view, uint16(block), []int{0, 1}, common.DefaultAllocator)
 				if view != nil {
 					defer view.Close()
@@ -483,10 +483,11 @@ func TestApplyDeltaloc(t *testing.T) {
 		rowIDVec.MustAppendValue(objectio.NewRowid(&id.BlockID, offset), false)
 		pkVec := containers.MakeVector(schema.GetPrimaryKey().GetType(), common.DefaultAllocator)
 		pkVec.MustAppendValue(val, false)
-		bat := batch.NewBatchWithAttr(0)
-		bat.AddVector(objectio.TombstoneAttr_Rowid_Attr, rowIDVec)
-		bat.AddVector(schema.GetPrimaryKey().GetName(), pkVec)
-		insertEntry, err := makePBEntry(DELETE, dbID, tid, "db", schema.Name, "", containers.ToCNBatch(bat), bat.Attrs)
+		bat := batch.NewBatchWithDeletes(0)
+		bat.AddVector(rowIDVec)
+		bat.AddVector(pkVec)
+		insertEntry, err := makePBEntry(DELETE, dbID, tid, "db", schema.Name, "", containers.ToCNBatch(bat),
+			[]string{objectio.TombstoneAttr_Rowid_Attr, schema.GetPrimaryKey().GetName()})
 		assert.NoError(t, err)
 
 		txn := mock1PCTxn(h.db)
@@ -542,12 +543,12 @@ func TestApplyDeltaloc(t *testing.T) {
 
 	vecOpts := containers.Options{}
 	vecOpts.Capacity = 0
-	delLocBat := containers.BuildBatch(attrs, vecTypes, vecOpts)
+	delLocBat := containers.BuildBatch(vecTypes, vecOpts)
 	stats, err := testutil.MockCNDeleteInS3(h.db.Runtime.Fs, rowIDVec, pkVec, schema, txn0)
 	assert.NoError(t, err)
 	require.False(t, stats.IsZero())
 	delLocBat.Vecs[0].MustAppendValue(stats.Marshal(), false)
-	deleteS3Entry, err := makePBEntry(DELETE, dbID, tid, "db", schema.Name, "file", containers.ToCNBatch(delLocBat), delLocBat.Attrs)
+	deleteS3Entry, err := makePBEntry(DELETE, dbID, tid, "db", schema.Name, "file", containers.ToCNBatch(delLocBat), attrs)
 	assert.NoError(t, err)
 	deleteS3Txn := mock1PCTxn(h.db)
 	precommitWriteCmd := &api.PrecommitWriteCmd{EntryList: []*api.Entry{deleteS3Entry}}
@@ -603,7 +604,7 @@ func TestApplyDeltaloc(t *testing.T) {
 			blk := it.GetObject()
 			meta := blk.GetMeta().(*catalog.ObjectEntry)
 			for j := 0; j < blk.BlkCnt(); j++ {
-				var view *batch.BatchWithAttr
+				var view *batch.BatchWithDeletes
 				blkID := objectio.NewBlockidWithObjectID(meta.ID(), uint16(j))
 				err := tables.HybridScanByBlock(ctx, meta.GetTable(), txn0, &view, schema, []int{def.Idx}, &blkID, common.DefaultAllocator)
 				assert.NoError(t, err)
@@ -655,4 +656,32 @@ func TestColumnSequenceExhaustionRollsBackEarlierDDL(t *testing.T) {
 	require.Equal(t, schema.AllNames(), restored.AllNames())
 	require.Equal(t, uint32(objectio.SEQNUM_UPPER), restored.Extra.NextColSeqnum)
 	require.NoError(t, check.Commit(ctx))
+}
+
+func TestAppendDataToTableChecksColumns(t *testing.T) {
+	ctx := context.Background()
+	h := mockTAEHandle(ctx, t, config.WithLongScanAndCKPOpts(nil))
+	defer h.HandleClose(ctx)
+	schema := catalog.MockSchemaAll(3, 1)
+	schema.Name = "append_columns"
+	testutil.CreateRelation(t, h.db, testutil.DefaultTestDB, schema, true)
+	attrs := schema.Attrs()
+	for name, bad := range map[string][]string{
+		"swapped":       {attrs[1], attrs[0], attrs[2]},
+		"unknown":       {attrs[0], attrs[1], "no_such_column"},
+		"missing names": attrs[:2],
+	} {
+		t.Run(name, func(t *testing.T) {
+			txn, rel := testutil.GetDefaultRelation(t, h.db, schema.Name)
+			bat := testutils.MockSchemaBatch(schema, 2)
+			defer bat.Close()
+			require.Error(t, AppendDataToTable(ctx, rel, containers.ToCNBatch(bat), bad))
+			require.NoError(t, txn.Rollback(ctx))
+		})
+	}
+	txn, rel := testutil.GetDefaultRelation(t, h.db, schema.Name)
+	bat := testutils.MockSchemaBatch(schema, 2)
+	require.NoError(t, AppendDataToTable(ctx, rel, containers.ToCNBatch(bat), attrs))
+	require.NoError(t, txn.Commit(ctx))
+	testutil.CheckAllColRowsByScan(t, func() handle.Relation { _, r := testutil.GetDefaultRelation(t, h.db, schema.Name); return r }(), 2, true)
 }

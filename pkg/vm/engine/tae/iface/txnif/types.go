@@ -234,7 +234,7 @@ type TxnStore interface {
 
 	BatchDedup(dbId, id uint64, pk containers.Vector) error
 
-	Append(ctx context.Context, dbId, id uint64, data *batch.BatchWithAttr) error
+	Append(ctx context.Context, dbId, id uint64, data *batch.BatchWithDeletes) error
 	AddDataFiles(ctx context.Context, dbId, id uint64, stats containers.Vector) error
 
 	RangeDelete(
@@ -289,7 +289,7 @@ type TxnStore interface {
 		visitTable func(tbl any),
 		rotateTable func(aid uint32, dbName, tblName string, dbid, tid uint64, pkSeqnum uint16),
 		visitObject func(obj any),
-		visitAppend func(bat any, isTombstone bool))
+		visitAppend func(bat, schema any, isTombstone bool))
 	IsHeartbeat() bool
 	UpdateObjectStats(*common.ID, *objectio.ObjectStats, bool) error
 	FillInWorkspaceDeletes(id *common.ID, deletes **nulls.Nulls, deleteStartOffset uint64) error

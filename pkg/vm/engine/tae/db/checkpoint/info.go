@@ -60,8 +60,8 @@ type RunnerReader interface {
 	GetDirtyCollector() logtail.Collector
 }
 
-func (r *runner) collectCheckpointMetadata(start, end types.TS) (*batch.BatchWithAttr, error) {
-	bat := makeRespBatchFromSchema(CheckpointSchema)
+func (r *runner) collectCheckpointMetadata(start, end types.TS) (*batch.BatchWithDeletes, error) {
+	bat := NewMetadataBatch()
 	appendEntries := func(entries []*CheckpointEntry, isIncremental bool, typ EntryType) error {
 		for _, entry := range entries {
 			if !entry.IsFinished() && !entry.end.Equal(&end) {
@@ -82,7 +82,7 @@ func (r *runner) collectCheckpointMetadata(start, end types.TS) (*batch.BatchWit
 				{CheckpointAttr_Type, int8(typ)},
 				{CheckpointAttr_TableIDLocation, []byte(entry.tableIDLocation)},
 			} {
-				vec := bat.GetVectorByName(col.attr)
+				vec := MetadataVector(bat, col.attr)
 				if err := vector.AppendAny(vec, col.val, false, vec.MPool()); err != nil {
 					return err
 				}

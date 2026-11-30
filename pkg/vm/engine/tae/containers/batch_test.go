@@ -33,7 +33,7 @@ func TestBatch1a(t *testing.T) {
 	attrs := []string{"attr1", "attr2"}
 	opts := containers.Options{}
 	opts.Capacity = 0
-	bat := containers.BuildBatch(attrs, vecTypes, opts)
+	bat := containers.BuildBatch(vecTypes, opts)
 	bat.Vecs[0].MustAppendValue(int32(1), false)
 	bat.Vecs[0].MustAppendValue(int32(2), false)
 	bat.Vecs[0].MustAppendValue(int32(3), false)
@@ -49,13 +49,14 @@ func TestBatch1a(t *testing.T) {
 	assert.True(t, bat.IsDeleted(1))
 
 	w := new(bytes.Buffer)
-	_, err := containers.WriteBatch(bat, w)
+	_, err := containers.WriteBatch(bat, attrs, w)
 	assert.NoError(t, err)
 
 	r := bytes.NewBuffer(w.Bytes())
-	bat2 := batch.NewBatchWithAttr(0)
-	_, err = containers.ReadBatch(bat2, r)
+	bat2 := batch.NewBatchWithDeletes(0)
+	names, _, err := containers.ReadBatch(bat2, r)
 	assert.NoError(t, err)
+	assert.Equal(t, attrs, names)
 	assert.True(t, bat.Equals(bat2))
 
 	bat.Close()
@@ -66,7 +67,7 @@ func TestBatch1b(t *testing.T) {
 	attrs := []string{"attr1", "attr2"}
 	opts := containers.Options{}
 	opts.Capacity = 0
-	bat := containers.BuildBatch(attrs, vecTypes, opts)
+	bat := containers.BuildBatch(vecTypes, opts)
 	bat.Vecs[0].MustAppendValue([]byte("a"), false)
 	bat.Vecs[0].MustAppendValue([]byte("b"), false)
 	bat.Vecs[0].MustAppendValue([]byte("c"), false)
@@ -82,13 +83,14 @@ func TestBatch1b(t *testing.T) {
 	assert.True(t, bat.IsDeleted(1))
 
 	w := new(bytes.Buffer)
-	_, err := containers.WriteBatch(bat, w)
+	_, err := containers.WriteBatch(bat, attrs, w)
 	assert.NoError(t, err)
 
 	r := bytes.NewBuffer(w.Bytes())
-	bat2 := batch.NewBatchWithAttr(0)
-	_, err = containers.ReadBatch(bat2, r)
+	bat2 := batch.NewBatchWithDeletes(0)
+	names, _, err := containers.ReadBatch(bat2, r)
 	assert.NoError(t, err)
+	assert.Equal(t, attrs, names)
 	assert.True(t, bat.Equals(bat2))
 
 	bat.Close()
@@ -134,7 +136,7 @@ func TestBatchWithPool(t *testing.T) {
 	uid := uuid.New()
 	pool := containers.NewVectorPool(uid.String(), 200)
 
-	bat := containers.BuildBatchWithPool(seedBat.Attrs, colTypes, 0, pool)
+	bat := containers.BuildBatchWithPool(colTypes, 0, pool)
 
 	err := bat.Append(seedBat)
 	assert.NoError(t, err)
@@ -164,7 +166,7 @@ func TestCompatibilityV2(t *testing.T) {
 	attrs := []string{"attr1", "attr2"}
 	opts := containers.Options{}
 	opts.Capacity = 0
-	bat := containers.BuildBatch(attrs, vecTypes, opts)
+	bat := containers.BuildBatch(vecTypes, opts)
 	bat.Vecs[0].MustAppendValue(int32(1), false)
 	bat.Vecs[0].MustAppendValue(int32(2), false)
 	bat.Vecs[0].MustAppendValue(int32(3), true)
@@ -180,13 +182,14 @@ func TestCompatibilityV2(t *testing.T) {
 	assert.True(t, bat.IsDeleted(1))
 
 	w := new(bytes.Buffer)
-	_, err := containers.WriteBatchV2(bat, w)
+	_, err := containers.WriteBatchV2(bat, attrs, w)
 	assert.NoError(t, err)
 
 	r := bytes.NewBuffer(w.Bytes())
-	bat2 := batch.NewBatchWithAttr(0)
-	_, err = containers.ReadBatchV2(bat2, r)
+	bat2 := batch.NewBatchWithDeletes(0)
+	names, _, err := containers.ReadBatchV2(bat2, r)
 	assert.NoError(t, err)
+	assert.Equal(t, attrs, names)
 	assert.True(t, bat.Equals(bat2))
 
 	bat.Close()

@@ -31,7 +31,7 @@ import (
 
 // deletesMP is the pool a decoded delete bitmap of bat allocates from: its
 // vectors' allocator, or TAE's default allocator if they have none.
-func deletesMP(bat *batch.BatchWithAttr) *mpool.MPool {
+func deletesMP(bat *batch.BatchWithDeletes) *mpool.MPool {
 	for _, vec := range bat.Vecs {
 		if vec != nil {
 			if mp := vec.MPool(); mp != nil {
@@ -42,9 +42,9 @@ func deletesMP(bat *batch.BatchWithAttr) *mpool.MPool {
 	return common.DefaultAllocator
 }
 
-// WriteBatch writes bat in the format of the WAL: names, types, vectors and
-// deletes.
-func WriteBatch(bat *batch.BatchWithAttr, w io.Writer) (n int64, err error) {
+// WriteBatch writes bat, whose columns attrs names, in the format of the WAL:
+// names, types, vectors and deletes.
+func WriteBatch(bat *batch.BatchWithDeletes, attrs []string, w io.Writer) (n int64, err error) {
 	var nr int
 	var tmpn int64
 	buffer := MakeVector(types.T_varchar.ToType(), common.DefaultAllocator)
@@ -59,9 +59,9 @@ func WriteBatch(bat *batch.BatchWithAttr, w io.Writer) (n int64, err error) {
 	for i, vec := range bat.Vecs {
 		// Use UnsafeStringToBytes to avoid allocation: string -> []byte conversion
 		// This is safe because:
-		// 1. bat.Attrs[i] is valid during Batch's lifetime
+		// 1. attrs[i] is valid until this function returns
 		// 2. vector.AppendBytes copies data to vector, doesn't depend on buf's lifetime
-		if err = vector.AppendBytes(bufVec, util.UnsafeStringToBytes(bat.Attrs[i]), false, mp); err != nil {
+		if err = vector.AppendBytes(bufVec, util.UnsafeStringToBytes(attrs[i]), false, mp); err != nil {
 			return
 		}
 		vt := vec.GetType()
@@ -104,7 +104,7 @@ func WriteBatch(bat *batch.BatchWithAttr, w io.Writer) (n int64, err error) {
 }
 
 // WriteBatchV2: in version 2, vector.Nulls.Bitmap is v1
-func WriteBatchV2(bat *batch.BatchWithAttr, w io.Writer) (n int64, err error) {
+func WriteBatchV2(bat *batch.BatchWithDeletes, attrs []string, w io.Writer) (n int64, err error) {
 	var nr int
 	var tmpn int64
 	buffer := MakeVector(types.T_varchar.ToType(), common.DefaultAllocator)
@@ -119,9 +119,9 @@ func WriteBatchV2(bat *batch.BatchWithAttr, w io.Writer) (n int64, err error) {
 	for i, vec := range bat.Vecs {
 		// Use UnsafeStringToBytes to avoid allocation: string -> []byte conversion
 		// This is safe because:
-		// 1. bat.Attrs[i] is valid during Batch's lifetime
+		// 1. attrs[i] is valid until this function returns
 		// 2. vector.AppendBytes copies data to vector, doesn't depend on buf's lifetime
-		if err = vector.AppendBytes(bufVec, util.UnsafeStringToBytes(bat.Attrs[i]), false, mp); err != nil {
+		if err = vector.AppendBytes(bufVec, util.UnsafeStringToBytes(attrs[i]), false, mp); err != nil {
 			return
 		}
 		vt := vec.GetType()
@@ -163,8 +163,9 @@ func WriteBatchV2(bat *batch.BatchWithAttr, w io.Writer) (n int64, err error) {
 	return
 }
 
-// ReadBatch reads what WriteBatch wrote into bat, which must be empty.
-func ReadBatch(bat *batch.BatchWithAttr, r io.Reader) (n int64, err error) {
+// ReadBatch reads what WriteBatch wrote into bat, which must be empty, and
+// returns the column names.
+func ReadBatch(bat *batch.BatchWithDeletes, r io.Reader) (attrs []string, n int64, err error) {
 	var tmpn int64
 	buffer := MakeVector(types.T_varchar.ToType(), common.DefaultAllocator)
 	defer ReleaseVector(buffer)
@@ -180,7 +181,7 @@ func ReadBatch(bat *batch.BatchWithAttr, r io.Reader) (n int64, err error) {
 	pos++
 	cnt := types.DecodeFixed[uint16](buf)
 	vecTypes := make([]types.Type, cnt)
-	attrs := make([]string, cnt)
+	attrs = make([]string, cnt)
 	for i := 0; i < int(cnt); i++ {
 		buf = buffer.GetValue(pos).([]byte)
 		pos++
@@ -189,7 +190,6 @@ func ReadBatch(bat *batch.BatchWithAttr, r io.Reader) (n int64, err error) {
 		vecTypes[i] = types.DecodeType(buf)
 		pos++
 	}
-	bat.SetAttrs(attrs)
 	for _, vecType := range vecTypes {
 		vec := MakeVector(vecType, common.DefaultAllocator)
 		if tmpn, err = readVector(vec, r); err != nil {
@@ -253,7 +253,7 @@ func validateBatchTypeMetadata(buffer Vector) error {
 }
 
 // ReadBatchV1: in version 1, batch.Deletes is roaring.Bitmap
-func ReadBatchV1(bat *batch.BatchWithAttr, r io.Reader) (n int64, err error) {
+func ReadBatchV1(bat *batch.BatchWithDeletes, r io.Reader) (attrs []string, n int64, err error) {
 	var tmpn int64
 	buffer := MakeVector(types.T_varchar.ToType(), common.DefaultAllocator)
 	defer ReleaseVector(buffer)
@@ -269,7 +269,7 @@ func ReadBatchV1(bat *batch.BatchWithAttr, r io.Reader) (n int64, err error) {
 	pos++
 	cnt := types.DecodeFixed[uint16](buf)
 	vecTypes := make([]types.Type, cnt)
-	attrs := make([]string, cnt)
+	attrs = make([]string, cnt)
 	for i := 0; i < int(cnt); i++ {
 		buf = buffer.GetValue(pos).([]byte)
 		pos++
@@ -278,7 +278,6 @@ func ReadBatchV1(bat *batch.BatchWithAttr, r io.Reader) (n int64, err error) {
 		vecTypes[i] = types.DecodeType(buf)
 		pos++
 	}
-	bat.SetAttrs(attrs)
 	for _, vecType := range vecTypes {
 		vec := MakeVector(vecType, common.DefaultAllocator)
 		if tmpn, err = readVectorV1(vec, r); err != nil {
@@ -313,7 +312,7 @@ func ReadBatchV1(bat *batch.BatchWithAttr, r io.Reader) (n int64, err error) {
 }
 
 // ReadBatchV2: in version 2, vector.nulls.bitmap is v1
-func ReadBatchV2(bat *batch.BatchWithAttr, r io.Reader) (n int64, err error) {
+func ReadBatchV2(bat *batch.BatchWithDeletes, r io.Reader) (attrs []string, n int64, err error) {
 	var tmpn int64
 	buffer := MakeVector(types.T_varchar.ToType(), common.DefaultAllocator)
 	defer ReleaseVector(buffer)
@@ -329,7 +328,7 @@ func ReadBatchV2(bat *batch.BatchWithAttr, r io.Reader) (n int64, err error) {
 	pos++
 	cnt := types.DecodeFixed[uint16](buf)
 	vecTypes := make([]types.Type, cnt)
-	attrs := make([]string, cnt)
+	attrs = make([]string, cnt)
 	for i := 0; i < int(cnt); i++ {
 		buf = buffer.GetValue(pos).([]byte)
 		pos++
@@ -338,7 +337,6 @@ func ReadBatchV2(bat *batch.BatchWithAttr, r io.Reader) (n int64, err error) {
 		vecTypes[i] = types.DecodeType(buf)
 		pos++
 	}
-	bat.SetAttrs(attrs)
 	for _, vecType := range vecTypes {
 		vec := MakeVector(vecType, common.DefaultAllocator)
 		if tmpn, err = readVectorV1(vec, r); err != nil {

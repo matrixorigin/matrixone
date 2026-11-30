@@ -399,7 +399,7 @@ func (space *tableSpace) CloseAppends() {
 }
 
 // Append appends batch of data into anode.
-func (space *tableSpace) Append(data *batch.BatchWithAttr) (dur float64, err error) {
+func (space *tableSpace) Append(data *batch.BatchWithDeletes) (dur float64, err error) {
 	if space.appendable == nil {
 		space.registerANode()
 	}
@@ -417,7 +417,7 @@ func (space *tableSpace) Append(data *batch.BatchWithAttr) (dur float64, err err
 		if schema.HasPK() && !dedupType.SkipWorkSpace() {
 			now := time.Now()
 			if err = space.index.BatchInsert(
-				data.Attrs[schema.GetSingleSortKeyIdx()],
+				schema.GetSingleSortKey().Name,
 				data.Vecs[schema.GetSingleSortKeyIdx()],
 				int(offset),
 				int(appended),
@@ -545,13 +545,13 @@ func (space *tableSpace) BatchDedup(key containers.Vector) error {
 }
 
 func (space *tableSpace) Scan(
-	ctx context.Context, bat **batch.BatchWithAttr, colIdxes []int, mp *mpool.MPool,
+	ctx context.Context, bat **batch.BatchWithDeletes, colIdxes []int, mp *mpool.MPool,
 ) error {
 	return space.node.Scan(ctx, bat, colIdxes, mp)
 }
 
 func (space *tableSpace) HybridScan(
-	ctx context.Context, bat **batch.BatchWithAttr, colIdxes []int, mp *mpool.MPool,
+	ctx context.Context, bat **batch.BatchWithDeletes, colIdxes []int, mp *mpool.MPool,
 ) error {
 	if err := space.node.Scan(ctx, bat, colIdxes, mp); err != nil {
 		return err

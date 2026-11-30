@@ -54,7 +54,9 @@ func init() {
 
 type AppendCmd struct {
 	*txnbase.BaseCustomizedCmd
-	Data        *batch.BatchWithAttr
+	Data *batch.BatchWithDeletes
+	// Attrs names the columns of Data.
+	Attrs       []string
 	Infos       []*appendInfo
 	Ts          types.TS
 	Node        *anode
@@ -67,11 +69,12 @@ func NewEmptyAppendCmd() *AppendCmd {
 	return cmd
 }
 
-func NewAppendCmd(id uint32, node *anode, data *batch.BatchWithAttr, isTombstone bool) *AppendCmd {
+func NewAppendCmd(id uint32, node *anode, data *batch.BatchWithDeletes, isTombstone bool) *AppendCmd {
 	impl := &AppendCmd{
 		Node:        node,
 		Infos:       node.GetAppends(),
 		Data:        data,
+		Attrs:       node.schema.AllNames(),
 		IsTombstone: isTombstone,
 	}
 	impl.BaseCustomizedCmd = txnbase.NewBaseCustomizedCmd(id, impl)
@@ -147,7 +150,7 @@ func (c *AppendCmd) WriteTo(w io.Writer) (n int64, err error) {
 		}
 		n += sn
 	}
-	sn, err = containers.WriteBatch(c.Data, w)
+	sn, err = containers.WriteBatch(c.Data, c.Attrs, w)
 	n += sn
 	if err != nil {
 		return n, err
@@ -187,8 +190,8 @@ func (c *AppendCmd) ReadFrom(r io.Reader) (n int64, err error) {
 		}
 		n += sn
 	}
-	c.Data = batch.NewBatchWithAttr(0)
-	containers.ReadBatch(c.Data, r)
+	c.Data = batch.NewBatchWithDeletes(0)
+	c.Attrs, _, _ = containers.ReadBatch(c.Data, r)
 	n += sn
 	if err != nil {
 		return n, err

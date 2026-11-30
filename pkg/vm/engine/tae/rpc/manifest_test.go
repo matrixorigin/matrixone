@@ -461,7 +461,7 @@ func TestGenerateManifest_DuringUncommittedMerge(t *testing.T) {
 	tae.CreateRelAndAppend(bat1, true)
 	tae.CompactBlocks(true)
 
-	bat2 := testutils.MockBatchWithAttrsAndOffset(schema.Types(), schema.Attrs(), 2, 2)
+	bat2 := testutils.MockBatchWithOffset(schema.Types(), 2, 2)
 	defer bat2.Close()
 	tae.DoAppend(bat2)
 	tae.CompactBlocks(true)
@@ -591,7 +591,7 @@ func TestGenerateManifest_DuringCommittingMerge(t *testing.T) {
 	tae.CreateRelAndAppend(bat1, true)
 	tae.CompactBlocks(true)
 
-	bat2 := testutils.MockBatchWithAttrsAndOffset(schema.Types(), schema.Attrs(), 2, 2)
+	bat2 := testutils.MockBatchWithOffset(schema.Types(), 2, 2)
 	defer bat2.Close()
 	tae.DoAppend(bat2)
 	tae.CompactBlocks(true)

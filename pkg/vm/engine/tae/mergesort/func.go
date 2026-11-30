@@ -50,7 +50,7 @@ func SortBlockColumns(
 // also returns the old → new map: entry r is where global row r (the rows of
 // all batches numbered one after another) went, or -1 if it was dropped. The
 // map is valid until the returned release function is called.
-func ReshapeBatches(batches []*batch.BatchWithAttr, toLayout []uint32, vpool DisposableVecPool) ([]*batch.Batch, func(), []int64, error) {
+func ReshapeBatches(batches []*batch.BatchWithDeletes, toLayout []uint32, vpool DisposableVecPool) ([]*batch.Batch, func(), []int64, error) {
 	accRowCnt := make([]int64, len(batches))
 	totalRowCnt := 0
 	for i, blk := range batches {

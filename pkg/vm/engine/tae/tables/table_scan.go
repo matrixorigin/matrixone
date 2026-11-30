@@ -47,7 +47,7 @@ func preservePhysicalRows(ctx context.Context) bool {
 }
 
 // compactInvisibleAppendRows takes ownership of invisibleRows.
-func compactInvisibleAppendRows(bat *batch.BatchWithAttr, invisibleRows *nulls.Nulls, mp *mpool.MPool) error {
+func compactInvisibleAppendRows(bat *batch.BatchWithDeletes, invisibleRows *nulls.Nulls, mp *mpool.MPool) error {
 	if bat == nil || invisibleRows.IsEmpty() {
 		invisibleRows.Free()
 		return nil
@@ -86,7 +86,7 @@ func compactInvisibleAppendRows(bat *batch.BatchWithAttr, invisibleRows *nulls.N
 // closeBatchOnError closes *bat and sets it to nil when err is set and the
 // caller is responsible for the batch (own), so a partly built batch is
 // neither leaked nor handed back closed.
-func closeBatchOnError(err error, own bool, bat **batch.BatchWithAttr) {
+func closeBatchOnError(err error, own bool, bat **batch.BatchWithDeletes) {
 	if err != nil && own && *bat != nil {
 		(*bat).Close()
 		*bat = nil
@@ -97,7 +97,7 @@ func HybridScanByBlock(
 	ctx context.Context,
 	tableEntry *catalog.TableEntry,
 	txn txnif.TxnReader,
-	bat **batch.BatchWithAttr,
+	bat **batch.BatchWithDeletes,
 	readSchema *catalog.Schema,
 	colIdxs []int,
 	blkID *objectio.Blockid,
@@ -188,7 +188,7 @@ func TombstoneRangeScanByObject(
 	start, end types.TS,
 	mp *mpool.MPool,
 	vpool *containers.VectorPool,
-) (bat *batch.BatchWithAttr, err error) {
+) (bat *batch.BatchWithDeletes, err error) {
 	tableEntry.WaitTombstoneObjectCommitted(end)
 	snapshot := tableEntry.MakeTombstoneObjectSnapshot()
 	// CreatedAt orders catalog publication, not the commit timestamps of rows
@@ -280,7 +280,7 @@ func TombstoneRangeScanByObject(
 func RangeScanInMemoryByObject(
 	ctx context.Context,
 	objEntry *catalog.ObjectEntry,
-	batches map[uint32]*batch.BatchWithAttr,
+	batches map[uint32]*batch.BatchWithDeletes,
 	start, end types.TS,
 	mp *mpool.MPool,
 ) (err error) {
@@ -290,7 +290,7 @@ func RangeScanInMemoryByObject(
 
 // ScanSysTable visits snapshot-visible rows one block at a time. The callback
 // must copy anything it retains; the batch is released before the next block.
-func ScanSysTable(ctx context.Context, entry *catalog.TableEntry, readTxn txnif.AsyncTxn, visit func(*batch.BatchWithAttr, int) error) error {
+func ScanSysTable(ctx context.Context, entry *catalog.TableEntry, readTxn txnif.AsyncTxn, visit func(*batch.BatchWithDeletes, int) error) error {
 	if entry.ID > 3 {
 		panic(fmt.Sprintf("unsupported sys table id %v", entry))
 	}
@@ -311,7 +311,7 @@ func ScanSysTable(ctx context.Context, entry *catalog.TableEntry, readTxn txnif.
 				return context.Cause(ctx)
 			}
 			blkid := objectio.NewBlockidWithObjectID(obj.ID(), uint16(blkOffset))
-			var bat *batch.BatchWithAttr
+			var bat *batch.BatchWithDeletes
 			err := HybridScanByBlock(ctx, entry, readTxn, &bat, schema, colIdxes, &blkid, common.CheckpointAllocator)
 			if err != nil {
 				if bat != nil {
@@ -347,7 +347,7 @@ func ScanSysTable(ctx context.Context, entry *catalog.TableEntry, readTxn txnif.
 	return context.Cause(ctx)
 }
 
-func ReadMergeSettingsBatch(ctx context.Context, entry *catalog.TableEntry, readTxn txnif.AsyncTxn) *batch.BatchWithAttr {
+func ReadMergeSettingsBatch(ctx context.Context, entry *catalog.TableEntry, readTxn txnif.AsyncTxn) *batch.BatchWithDeletes {
 	schema := entry.GetLastestSchema(false)
 	it := entry.MakeDataVisibleObjectIt(readTxn)
 	defer it.Release()
@@ -358,7 +358,7 @@ func ReadMergeSettingsBatch(ctx context.Context, entry *catalog.TableEntry, read
 		}
 		colIdxes = append(colIdxes, col.Idx)
 	}
-	var bat *batch.BatchWithAttr
+	var bat *batch.BatchWithDeletes
 	prevLen := 0
 	for it.Next() {
 		obj := it.Item()

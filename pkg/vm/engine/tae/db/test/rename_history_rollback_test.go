@@ -71,8 +71,8 @@ func TestHistoricalRenameRollback(t *testing.T) {
 				rel, err := db.CreateRelation(schema)
 				require.NoError(t, err)
 				ids[name] = rel.ID()
-				bat := batch.NewBatchWithAttr(0)
-				bat.AddVector("id", containers.MakeVector(types.T_int64.ToType(), nil))
+				bat := batch.NewBatchWithDeletes(0)
+				bat.AddVector(containers.MakeVector(types.T_int64.ToType(), nil))
 				bat.Vecs[0].MustAppendValue(int64((i+1)*100), false)
 				err = rel.Append(ctx, bat)
 				bat.Close()
@@ -98,7 +98,7 @@ func TestHistoricalRenameRollback(t *testing.T) {
 				rel, err := db.GetRelationByID(entry.ID)
 				require.NoError(t, err)
 				var values []int64
-				testutil.ForEachColumnView(t, rel, 0, func(view *batch.BatchWithAttr) error {
+				testutil.ForEachColumnView(t, rel, 0, func(view *batch.BatchWithDeletes) error {
 					view.Compact()
 					for i := 0; i < view.Length(); i++ {
 						values = append(values, view.Vecs[0].GetValue(i).(int64))

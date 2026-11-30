@@ -30,8 +30,8 @@ func TestBatchCompactByDeletes(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		vec.MustAppendValue(int32(i), i == 4 || i == 5)
 	}
-	bat := batch.NewBatchWithAttr(0)
-	bat.AddVector("a", vec)
+	bat := batch.NewBatchWithDeletes(0)
+	bat.AddVector(vec)
 	bat.Delete(1, mp)
 	bat.Delete(5, mp)
 	bat.Delete(9, mp)

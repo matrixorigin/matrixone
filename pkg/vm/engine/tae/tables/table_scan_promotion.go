@@ -31,7 +31,7 @@ func ReadMergeSettingsBatchForPromotion(
 	ctx context.Context,
 	entry *catalog.TableEntry,
 	txn txnif.AsyncTxn,
-) (bat *batch.BatchWithAttr, err error) {
+) (bat *batch.BatchWithDeletes, err error) {
 	defer func() {
 		if err != nil && bat != nil {
 			bat.Close()
@@ -74,7 +74,7 @@ func scanMergeSettingsBlockForPromotion(
 	ctx context.Context,
 	entry *catalog.TableEntry,
 	txn txnif.AsyncTxn,
-	bat **batch.BatchWithAttr,
+	bat **batch.BatchWithDeletes,
 	schema *catalog.Schema,
 	colIdxes []int,
 	blkID *objectio.Blockid,

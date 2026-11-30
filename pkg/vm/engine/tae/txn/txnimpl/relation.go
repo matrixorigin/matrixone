@@ -165,7 +165,7 @@ func (h *txnRelation) BatchDedup(col containers.Vector) error {
 	return h.Txn.GetStore().BatchDedup(h.table.entry.GetDB().ID, h.table.entry.GetID(), col)
 }
 
-func (h *txnRelation) Append(ctx context.Context, data *batch.BatchWithAttr) error {
+func (h *txnRelation) Append(ctx context.Context, data *batch.BatchWithDeletes) error {
 	if !h.table.GetLocalSchema(false).IsSameColumns(h.table.GetMeta().GetLastestSchemaLocked(false)) {
 		return moerr.NewInternalErrorNoCtx("schema changed, please rollback and retry")
 	}
@@ -264,7 +264,7 @@ func (h *txnRelation) UpdateByFilter(ctx context.Context, filter *handle.Filter,
 	if err = vector.AppendAny(pkVec, pkVal, false, pkVec.MPool()); err != nil {
 		return err
 	}
-	bat := batch.NewBatchWithAttr(0)
+	bat := batch.NewBatchWithDeletes(0)
 	defer bat.Close()
 	for _, def := range schema.ColDefs {
 		if def.IsPhyAddr() {
@@ -282,7 +282,7 @@ func (h *txnRelation) UpdateByFilter(ctx context.Context, filter *handle.Filter,
 			}
 		}
 		vec := makeWorkspaceVector(def.Type)
-		bat.AddVector(def.Name, vec)
+		bat.AddVector(vec)
 		if err = vector.AppendAny(vec, colVal, colValIsNull, vec.MPool()); err != nil {
 			return err
 		}

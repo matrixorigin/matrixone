@@ -61,7 +61,7 @@ const (
 
 func appendBatchesConcurrently(
 	t *testing.T,
-	batches []*batch.BatchWithAttr,
+	batches []*batch.BatchWithDeletes,
 	relation string,
 	engine *db.DB,
 ) {

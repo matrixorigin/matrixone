@@ -95,7 +95,7 @@ func Test_Append(t *testing.T) {
 
 	var wg sync.WaitGroup
 	now := time.Now()
-	doAppend := func(b *batch.BatchWithAttr) func() {
+	doAppend := func(b *batch.BatchWithDeletes) func() {
 		return func() {
 			defer wg.Done()
 
@@ -215,7 +215,7 @@ func Test_Bug_CheckpointInsertObjectOverwrittenMergeDeletedObject(t *testing.T) 
 				dbBatch := testutils.MockSchemaBatch(schema, rowsCnt)
 				defer dbBatch.Close()
 				bat := containers.ToCNBatch(dbBatch)
-				batAttrs := dbBatch.Attrs
+				batAttrs := schema.Attrs()
 				txnOp := p.StartCNTxn()
 				_, handles := p.CreateDBAndTables(txnOp, databaseName, schema)
 				tH := handles[0]
@@ -328,7 +328,7 @@ func Test_Bug_MissCleanDirtyBlockFlag(t *testing.T) {
 		dbBatch := testutils.MockSchemaBatch(schema, rowsCnt)
 		defer dbBatch.Close()
 		bat := containers.ToCNBatch(dbBatch)
-		batAttrs := dbBatch.Attrs
+		batAttrs := schema.Attrs()
 		txnOp := p.StartCNTxn()
 		_, handles := p.CreateDBAndTables(txnOp, databaseName, schema)
 		tH := handles[0]
@@ -449,7 +449,7 @@ func Test_EmptyObjectStats(t *testing.T) {
 		dbBatch := testutils.MockSchemaBatch(schema, rowsCnt)
 		defer dbBatch.Close()
 		bat := containers.ToCNBatch(dbBatch)
-		batAttrs := dbBatch.Attrs
+		batAttrs := schema.Attrs()
 		txnOp := p.StartCNTxn()
 		_, handles := p.CreateDBAndTables(txnOp, databaseName, schema)
 		tH := handles[0]
@@ -534,7 +534,7 @@ func Test_SubscribeUnsubscribeConsistency(t *testing.T) {
 		txnOp := p.StartCNTxn()
 		_, handles := p.CreateDBAndTables(txnOp, databaseName, schema)
 		tH := handles[0]
-		require.Nil(t, tH.Write(p.Ctx, containers.ToCNBatch(bats[0]), bats[0].Attrs))
+		require.Nil(t, tH.Write(p.Ctx, containers.ToCNBatch(bats[0]), schema.Attrs()))
 		require.Nil(t, txnOp.Commit(p.Ctx))
 		testutil2.CompactBlocks(t, accountId, taeEngine.GetDB(), databaseName, schema, false)
 	}

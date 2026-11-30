@@ -182,16 +182,16 @@ func init() {
 	}
 }
 
-func makeRespBatchFromSchema(schema *catalog.Schema) *batch.BatchWithAttr {
-	bat := batch.NewBatchWithAttr(0)
-	// Types() is not used, then empty schema can also be handled here
-	typs := schema.AllTypes()
-	attrs := schema.AllNames()
-	for i, attr := range attrs {
-		if attr == catalog.PhyAddrColumnName {
-			continue
-		}
-		bat.AddVector(attr, containers.MakeVector(typs[i], common.CheckpointAllocator))
+// NewMetadataBatch returns an empty batch of CheckpointSchema.
+func NewMetadataBatch() *batch.BatchWithDeletes {
+	bat := batch.NewBatchWithDeletes(len(CheckpointSchema.ColDefs))
+	for _, def := range CheckpointSchema.ColDefs {
+		bat.AddVector(containers.MakeVector(def.Type, common.CheckpointAllocator))
 	}
 	return bat
+}
+
+// MetadataVector returns column attr of bat, a batch of CheckpointSchema.
+func MetadataVector(bat *batch.BatchWithDeletes, attr string) containers.Vector {
+	return bat.Vecs[CheckpointSchema.GetColIdx(attr)]
 }

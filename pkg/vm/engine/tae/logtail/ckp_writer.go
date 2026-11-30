@@ -357,8 +357,8 @@ func MockCheckpointV12(
 	dataBatch := makeRespBatchFromSchema(ObjectInfoSchema, mp)
 	tombstoneBatch := makeRespBatchFromSchema(ObjectInfoSchema, mp)
 
-	visitObjFn := func(objectEntry *catalog.ObjectEntry, dstBatch *batch.BatchWithAttr, metaIdx int) error {
-		dataStart := dstBatch.GetVectorByName(catalog.ObjectAttr_ObjectStats).Length()
+	visitObjFn := func(objectEntry *catalog.ObjectEntry, dstBatch *batch.BatchWithDeletes, metaIdx int) error {
+		dataStart := dstBatch.Vecs[respColumns+ObjectInfo_ObjectStats_Idx].Length()
 		if err := objectEntry.ForeachMVCCNodeInRange(start, end, func(node *txnbase.TxnMVCCNode) error {
 			if node.IsAborted() {
 				return nil
@@ -368,7 +368,7 @@ func MockCheckpointV12(
 		}); err != nil {
 			return err
 		}
-		dataEnd := dstBatch.GetVectorByName(catalog.ObjectAttr_ObjectStats).Length()
+		dataEnd := dstBatch.Vecs[respColumns+ObjectInfo_ObjectStats_Idx].Length()
 		if dataEnd <= dataStart {
 			return nil
 		}
@@ -423,7 +423,7 @@ func MockCheckpointV12(
 
 func mockCheckpointV12_writeTo(
 	ctx context.Context,
-	dataBatch, tombstoneBatch *batch.BatchWithAttr,
+	dataBatch, tombstoneBatch *batch.BatchWithDeletes,
 	meta map[uint64]*CheckpointMeta,
 	checkpointSize int,
 	blockRows int,
@@ -446,14 +446,14 @@ func mockCheckpointV12_writeTo(
 	tombstoneIndexes := make([]blockIndexes, 0)
 	var objectSize int
 	batFn := func(
-		srcBatch *batch.BatchWithAttr,
+		srcBatch *batch.BatchWithDeletes,
 		dataType uint16, //5 for data, 7 for tombstone
 		indexes *[]blockIndexes,
 	) {
 		offset := 0
 		formatBatch(srcBatch)
 		var block objectio.BlockObject
-		var bat *batch.BatchWithAttr
+		var bat *batch.BatchWithDeletes
 		var size int
 		var blks []objectio.BlockObject
 		if objectSize > checkpointSize {
@@ -614,16 +614,16 @@ func mockCheckpointV12_writeTo(
 	return
 }
 
-func prepareCNMeta(meta map[uint64]*CheckpointMeta, mp *mpool.MPool) (bat *batch.BatchWithAttr) {
+func prepareCNMeta(meta map[uint64]*CheckpointMeta, mp *mpool.MPool) (bat *batch.BatchWithDeletes) {
 
 	bat = makeRespBatchFromSchema(MetaSchema, mp)
-	blkInsLoc := bat.GetVectorByName(SnapshotMetaAttr_BlockInsertBatchLocation)
-	blkDelLoc := bat.GetVectorByName(SnapshotMetaAttr_BlockDeleteBatchLocation)
-	dataObjectLoc := bat.GetVectorByName(SnapshotMetaAttr_DataObjectBatchLocation)
-	tombstoneObjectLoc := bat.GetVectorByName(SnapshotMetaAttr_TombstoneObjectBatchLocation)
-	tidVec := bat.GetVectorByName(SnapshotAttr_TID)
-	usageInsLoc := bat.GetVectorByName(CheckpointMetaAttr_StorageUsageInsLocation)
-	usageDelLoc := bat.GetVectorByName(CheckpointMetaAttr_StorageUsageDelLocation)
+	blkInsLoc := respVector(bat, MetaSchema, SnapshotMetaAttr_BlockInsertBatchLocation)
+	blkDelLoc := respVector(bat, MetaSchema, SnapshotMetaAttr_BlockDeleteBatchLocation)
+	dataObjectLoc := respVector(bat, MetaSchema, SnapshotMetaAttr_DataObjectBatchLocation)
+	tombstoneObjectLoc := respVector(bat, MetaSchema, SnapshotMetaAttr_TombstoneObjectBatchLocation)
+	tidVec := respVector(bat, MetaSchema, SnapshotAttr_TID)
+	usageInsLoc := respVector(bat, MetaSchema, CheckpointMetaAttr_StorageUsageInsLocation)
+	usageDelLoc := respVector(bat, MetaSchema, CheckpointMetaAttr_StorageUsageDelLocation)
 
 	sortMeta := make([]int, 0, len(meta))
 	for tid := range meta {
@@ -674,10 +674,10 @@ func prepareTNMeta(
 	objectBlocks [][]objectio.BlockObject,
 	schemaTypes [][]uint16,
 	mp *mpool.MPool,
-) (dstBatch *batch.BatchWithAttr, err error) {
+) (dstBatch *batch.BatchWithDeletes, err error) {
 	dstBatch = makeRespBatchFromSchema(TNMetaSchema, mp)
-	locations := dstBatch.GetVectorByName(CheckpointMetaAttr_BlockLocation)
-	schemas := dstBatch.GetVectorByName(CheckpointMetaAttr_SchemaType)
+	locations := respVector(dstBatch, TNMetaSchema, CheckpointMetaAttr_BlockLocation)
+	schemas := respVector(dstBatch, TNMetaSchema, CheckpointMetaAttr_SchemaType)
 	for i, blks := range objectBlocks {
 		for y, blk := range blks {
 			location := objectio.BuildLocation(checkpointNames[i], blk.GetExtent(), 0, blk.GetID())

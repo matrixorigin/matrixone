@@ -61,7 +61,7 @@ func (o *mergeOrder) add(batIdx int, row int64) error {
 // The order must not hold more rows than the layout. ctx is checked before each
 // chunk; on cancellation the partial output is released.
 func (o *mergeOrder) gather(
-	ctx context.Context, bats []*batch.BatchWithAttr, toLayout []uint32, vpool DisposableVecPool,
+	ctx context.Context, bats []*batch.BatchWithDeletes, toLayout []uint32, vpool DisposableVecPool,
 ) ([]*batch.Batch, []func(), error) {
 	ret := make([]*batch.Batch, len(toLayout))
 	rfs := make([]func(), len(toLayout))

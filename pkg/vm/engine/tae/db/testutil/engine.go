@@ -143,12 +143,12 @@ func (e *TestEngine) Close() error {
 	return err
 }
 
-func (e *TestEngine) CreateRelAndAppend(bat *batch.BatchWithAttr, createDB bool) {
+func (e *TestEngine) CreateRelAndAppend(bat *batch.BatchWithDeletes, createDB bool) {
 	clonedSchema := e.schema.Clone()
 	CreateRelationAndAppend(e.T, e.tenantID, e.DB, DefaultTestDB, clonedSchema, bat, createDB)
 }
 
-func (e *TestEngine) CreateRelAndAppend2(bat *batch.BatchWithAttr, createDB bool) {
+func (e *TestEngine) CreateRelAndAppend2(bat *batch.BatchWithDeletes, createDB bool) {
 	clonedSchema := e.schema.Clone()
 	CreateRelationAndAppend2(e.T, e.tenantID, e.DB, DefaultTestDB, clonedSchema, bat, createDB)
 }
@@ -213,14 +213,14 @@ func (e *TestEngine) GetTestDB() (txn txnif.AsyncTxn, db handle.Database) {
 	return e.GetDB(DefaultTestDB)
 }
 
-func (e *TestEngine) DoAppend(bat *batch.BatchWithAttr) {
+func (e *TestEngine) DoAppend(bat *batch.BatchWithDeletes) {
 	txn, rel := e.GetRelation()
 	err := rel.Append(context.Background(), bat)
 	assert.NoError(e.T, err)
 	assert.NoError(e.T, txn.Commit(context.Background()))
 }
 
-func (e *TestEngine) DoAppendWithTxn(bat *batch.BatchWithAttr, txn txnif.AsyncTxn, skipConflict bool) (err error) {
+func (e *TestEngine) DoAppendWithTxn(bat *batch.BatchWithDeletes, txn txnif.AsyncTxn, skipConflict bool) (err error) {
 	rel := e.GetRelationWithTxn(txn)
 	err = rel.Append(context.Background(), bat)
 	if !skipConflict {
@@ -229,7 +229,7 @@ func (e *TestEngine) DoAppendWithTxn(bat *batch.BatchWithAttr, txn txnif.AsyncTx
 	return
 }
 
-func (e *TestEngine) TryAppend(bat *batch.BatchWithAttr) {
+func (e *TestEngine) TryAppend(bat *batch.BatchWithDeletes) {
 	txn, err := e.DB.StartTxn(nil)
 	txn.BindAccessInfo(e.tenantID, 0, 0)
 	assert.NoError(e.T, err)
@@ -259,7 +259,7 @@ func (e *TestEngine) DeleteAll(skipConflict bool) error {
 		defer blk.Close()
 		blkCnt := uint16(blk.BlkCnt())
 		for i := uint16(0); i < blkCnt; i++ {
-			var view *batch.BatchWithAttr
+			var view *batch.BatchWithDeletes
 			err := blk.HybridScan(context.Background(), &view, i, []int{rowIDIdx, pkIdx}, common.DefaultAllocator)
 			assert.NoError(e.T, err)
 			defer view.Close()
@@ -402,7 +402,7 @@ func (e *TestEngine) CheckCollectTombstoneInRange() {
 		meta := obj.GetMeta().(*catalog.ObjectEntry)
 		blkCnt := obj.BlkCnt()
 		for i := 0; i < blkCnt; i++ {
-			var deleteBatch *batch.BatchWithAttr
+			var deleteBatch *batch.BatchWithDeletes
 			err := meta.GetObjectData().Scan(
 				context.Background(), &deleteBatch, txn, e.schema, uint16(i), []int{0, 1}, common.DefaultAllocator,
 			)

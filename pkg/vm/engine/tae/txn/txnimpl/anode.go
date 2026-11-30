@@ -32,7 +32,9 @@ import (
 // which belongs to txn's workspace and can be appended data into.
 type anode struct {
 	*baseNode
-	data        *batch.BatchWithAttr
+	data *batch.BatchWithDeletes
+	// schema is the one data was built with: its columns in order.
+	schema      *catalog.Schema
 	rows        uint32
 	appends     []*appendInfo
 	isTombstone bool
@@ -94,48 +96,37 @@ func (n *anode) Close() (err error) {
 	return
 }
 
-func (n *anode) PrepareAppend(data *batch.BatchWithAttr, offset uint32) uint32 {
+func (n *anode) PrepareAppend(data *batch.BatchWithDeletes, offset uint32) uint32 {
 	return uint32(data.Length()) - offset
 }
 
-func (n *anode) Append(data *batch.BatchWithAttr, offset uint32) (an uint32, err error) {
+// Append appends the rows of data from offset. Its columns are the first
+// columns of the schema, in order; the physical address is filled in here.
+func (n *anode) Append(data *batch.BatchWithDeletes, offset uint32) (an uint32, err error) {
 	schema := n.table.GetLocalSchema(n.isTombstone)
 	if n.data == nil {
+		n.schema = schema
 		capacity := data.Length() - int(offset)
 		n.data = containers.BuildBatchWithPool(
-			schema.AllNames(),
 			schema.AllTypes(),
 			capacity,
 			n.table.store.rt.VectorPool.Small,
 		)
 
-		// n.data = containers.BuildBatch(
-		// 	schema.AllNames(),
-		// 	schema.AllTypes(),
-		// 	containers.Options{
-		// 		Capacity: capacity,
-		// 	},
-		// )
 	}
 
 	from := uint32(n.data.Length())
 	an = n.PrepareAppend(data, offset)
 	fakePKProvided := false
-	for _, attr := range data.Attrs {
-		if attr == catalog.PhyAddrColumnName {
+	for i, src := range data.Vecs {
+		def := schema.ColDefs[i]
+		if def.IsPhyAddr() {
 			continue
 		}
-		// if n.isTombstone {
-		// 	if attr == objectio.TombstoneAttr_CommitTs_Attr || attr == catalog.AttrAborted {
-		// 		continue
-		// 	}
-		// }
-		def := schema.ColDefs[schema.GetColIdx(attr)]
 		fakePKProvided = fakePKProvided || def.FakePK
-		destVec := n.data.Vecs[def.Idx]
-		// logutil.Infof("destVec: %s, %d, %d", destVec.String(), cnt, data.Length())
+		destVec := n.data.Vecs[i]
 		if an > 0 {
-			if err = destVec.UnionBatch(data.Vecs[def.Idx], int64(offset), int(an), nil, destVec.MPool()); err != nil {
+			if err = destVec.UnionBatch(src, int64(offset), int(an), nil, destVec.MPool()); err != nil {
 				return
 			}
 		}
@@ -179,16 +170,6 @@ func (n *anode) FillPhyAddrColumn(startRow, length uint32) (err error) {
 	}
 	containers.ReleaseVector(col)
 	return
-}
-
-// dataWithSeqnums is a view of the node's data that also carries its columns'
-// seqnums. It owns nothing.
-func (n *anode) dataWithSeqnums(isTombstone bool) *batch.BatchWithAttr {
-	view := batch.NewBatchWithAttr(0)
-	view.Vecs = n.data.Vecs
-	view.Attrs = n.data.Attrs
-	view.Seqnums = n.table.GetLocalSchema(isTombstone).AllSeqnums()
-	return view
 }
 
 func (n *anode) Compact() {
@@ -238,7 +219,7 @@ func (n *anode) WindowColumn(start, end uint32, pos int) (vec containers.Vector,
 	return data.Vecs[pos].Window(int(start), int(end))
 }
 
-func (n *anode) Window(start, end uint32) (bat *batch.BatchWithAttr, err error) {
+func (n *anode) Window(start, end uint32) (bat *batch.BatchWithDeletes, err error) {
 	data := n.data
 	if data.HasDelete() {
 		bat = data.CloneWindow(int(start), int(end-start), common.DefaultAllocator)
@@ -249,28 +230,27 @@ func (n *anode) Window(start, end uint32) (bat *batch.BatchWithAttr, err error) 
 	return
 }
 
-func (n *anode) Scan(ctx context.Context, bat **batch.BatchWithAttr, colIdxes []int, mp *mpool.MPool) error {
+func (n *anode) Scan(ctx context.Context, bat **batch.BatchWithDeletes, colIdxes []int, mp *mpool.MPool) error {
 	if *bat == nil {
-		newBat := batch.NewBatchWithAttr(0)
+		newBat := batch.NewBatchWithDeletes(0)
 		for _, colIdx := range colIdxes {
 			orig := n.data.Vecs[colIdx]
-			attr := n.data.Attrs[colIdx]
 			vec, err := orig.CloneWindow(0, orig.Length(), mp)
 			if err != nil {
 				newBat.Close()
 				return err
 			}
-			newBat.AddVector(attr, vec)
+			newBat.AddVector(vec)
 		}
 		*bat = newBat
 		return nil
 	}
-	for _, colIdx := range colIdxes {
+	for pos, colIdx := range colIdxes {
 		orig := n.data.Vecs[colIdx]
 		if orig.Length() == 0 {
 			continue
 		}
-		dst := (*bat).GetVectorByName(n.data.Attrs[colIdx])
+		dst := (*bat).Vecs[pos]
 		if err := dst.UnionBatch(orig, 0, orig.Length(), nil, dst.MPool()); err != nil {
 			return err
 		}

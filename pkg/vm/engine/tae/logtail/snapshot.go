@@ -1536,44 +1536,49 @@ func (sm *SnapshotMeta) SetTid(tid uint64) {
 	sm.snapshotTableIDs[tid] = struct{}{}
 }
 
+// attrVector returns column attr of bat, whose columns are attrs.
+func attrVector(bat *batch.BatchWithDeletes, attrs []string, attr string) *vector.Vector {
+	return bat.Vecs[slices.Index(attrs, attr)]
+}
+
 func (sm *SnapshotMeta) SaveMeta(name string, fs fileservice.FileService) (uint32, error) {
 	if len(sm.objects) == 0 && len(sm.pitr.objects) == 0 && len(sm.iscp.objects) == 0 {
 		return 0, nil
 	}
-	bat := batch.NewBatchWithAttr(0)
-	deltaBat := batch.NewBatchWithAttr(0)
-	for i, attr := range objectInfoSchemaAttr {
-		bat.AddVector(attr, containers.MakeVector(objectInfoSchemaTypes[i], common.DebugAllocator))
-		deltaBat.AddVector(attr, containers.MakeVector(objectInfoSchemaTypes[i], common.DebugAllocator))
+	bat := batch.NewBatchWithDeletes(0)
+	deltaBat := batch.NewBatchWithDeletes(0)
+	for i := range objectInfoSchemaAttr {
+		bat.AddVector(containers.MakeVector(objectInfoSchemaTypes[i], common.DebugAllocator))
+		deltaBat.AddVector(containers.MakeVector(objectInfoSchemaTypes[i], common.DebugAllocator))
 	}
 	appendBatForMap := func(
-		bat *batch.BatchWithAttr,
+		bat *batch.BatchWithDeletes,
 		tid uint64,
 		objectMap map[objectio.Segmentid]*objectInfo) {
 		for _, entry := range objectMap {
 			vector.AppendBytes(
-				bat.GetVectorByName(catalog.ObjectAttr_ObjectStats),
+				attrVector(bat, objectInfoSchemaAttr, catalog.ObjectAttr_ObjectStats),
 				entry.stats[:], false, common.DebugAllocator)
 			vector.AppendFixed[types.TS](
-				bat.GetVectorByName(catalog.EntryNode_CreateAt),
+				attrVector(bat, objectInfoSchemaAttr, catalog.EntryNode_CreateAt),
 				entry.createAt, false, common.DebugAllocator)
 			vector.AppendFixed[types.TS](
-				bat.GetVectorByName(catalog.EntryNode_DeleteAt),
+				attrVector(bat, objectInfoSchemaAttr, catalog.EntryNode_DeleteAt),
 				entry.deleteAt, false, common.DebugAllocator)
 			vector.AppendFixed[uint64](
-				bat.GetVectorByName(SnapshotAttr_TID),
+				attrVector(bat, objectInfoSchemaAttr, SnapshotAttr_TID),
 				tid, false, common.DebugAllocator)
 		}
 	}
 	appendBat := func(
-		bat *batch.BatchWithAttr,
+		bat *batch.BatchWithDeletes,
 		objects map[uint64]map[objectio.Segmentid]*objectInfo) {
 		for tid, objectMap := range objects {
 			appendBatForMap(bat, tid, objectMap)
 		}
 	}
 	appendSpecialObjects := func(
-		bat *batch.BatchWithAttr,
+		bat *batch.BatchWithDeletes,
 		pitrTid uint64, pitrObjects map[objectio.Segmentid]*objectInfo,
 		iscpTid uint64, iscpObjects map[objectio.Segmentid]*objectInfo) {
 		appendBatForMap(bat, pitrTid, pitrObjects)
@@ -1611,33 +1616,33 @@ func (sm *SnapshotMeta) SaveTableInfo(name string, fs fileservice.FileService) (
 	if len(sm.tables) == 0 {
 		return 0, nil
 	}
-	bat := batch.NewBatchWithAttr(0)
-	snapTableBat := batch.NewBatchWithAttr(0)
-	pitrTableBat := batch.NewBatchWithAttr(0)
-	iscpTableBat := batch.NewBatchWithAttr(0)
-	for i, attr := range tableInfoSchemaAttr {
-		bat.AddVector(attr, containers.MakeVector(tableInfoSchemaTypes[i], common.DebugAllocator))
-		snapTableBat.AddVector(attr, containers.MakeVector(tableInfoSchemaTypes[i], common.DebugAllocator))
-		pitrTableBat.AddVector(attr, containers.MakeVector(tableInfoSchemaTypes[i], common.DebugAllocator))
-		iscpTableBat.AddVector(attr, containers.MakeVector(tableInfoSchemaTypes[i], common.DebugAllocator))
+	bat := batch.NewBatchWithDeletes(0)
+	snapTableBat := batch.NewBatchWithDeletes(0)
+	pitrTableBat := batch.NewBatchWithDeletes(0)
+	iscpTableBat := batch.NewBatchWithDeletes(0)
+	for i := range tableInfoSchemaAttr {
+		bat.AddVector(containers.MakeVector(tableInfoSchemaTypes[i], common.DebugAllocator))
+		snapTableBat.AddVector(containers.MakeVector(tableInfoSchemaTypes[i], common.DebugAllocator))
+		pitrTableBat.AddVector(containers.MakeVector(tableInfoSchemaTypes[i], common.DebugAllocator))
+		iscpTableBat.AddVector(containers.MakeVector(tableInfoSchemaTypes[i], common.DebugAllocator))
 	}
-	appendBat := func(bat *batch.BatchWithAttr, table *tableInfo) {
+	appendBat := func(bat *batch.BatchWithDeletes, table *tableInfo) {
 		vector.AppendFixed[uint32](
-			bat.GetVectorByName(catalog2.SystemColAttr_AccID),
+			attrVector(bat, tableInfoSchemaAttr, catalog2.SystemColAttr_AccID),
 			table.accountID, false, common.DebugAllocator)
 		vector.AppendFixed[uint64](
-			bat.GetVectorByName(catalog2.SystemRelAttr_DBID),
+			attrVector(bat, tableInfoSchemaAttr, catalog2.SystemRelAttr_DBID),
 			table.dbID, false, common.DebugAllocator)
 		vector.AppendFixed[uint64](
-			bat.GetVectorByName(SnapshotAttr_TID),
+			attrVector(bat, tableInfoSchemaAttr, SnapshotAttr_TID),
 			table.tid, false, common.DebugAllocator)
 		vector.AppendFixed[types.TS](
-			bat.GetVectorByName(catalog2.SystemRelAttr_CreateAt),
+			attrVector(bat, tableInfoSchemaAttr, catalog2.SystemRelAttr_CreateAt),
 			table.createAt, false, common.DebugAllocator)
 		vector.AppendFixed[types.TS](
-			bat.GetVectorByName(catalog.EntryNode_DeleteAt),
+			attrVector(bat, tableInfoSchemaAttr, catalog.EntryNode_DeleteAt),
 			table.deleteAt, false, common.DebugAllocator)
-		vector.AppendBytes(bat.GetVectorByName(MoTablesPK),
+		vector.AppendBytes(attrVector(bat, tableInfoSchemaAttr, MoTablesPK),
 			[]byte(table.pk), false, common.DebugAllocator)
 	}
 	for _, entry := range sm.tables {
@@ -1663,14 +1668,14 @@ func (sm *SnapshotMeta) SaveTableInfo(name string, fs fileservice.FileService) (
 	defer pitrTableBat.Close()
 	defer iscpTableBat.Close()
 
-	aObjDelTsBat := batch.NewBatchWithAttr(0)
-	for i, attr := range aObjectDelSchemaAttr {
-		aObjDelTsBat.AddVector(attr, containers.MakeVector(aObjectDelSchemaTypes[i], common.DebugAllocator))
+	aObjDelTsBat := batch.NewBatchWithDeletes(0)
+	for i := range aObjectDelSchemaAttr {
+		aObjDelTsBat.AddVector(containers.MakeVector(aObjectDelSchemaTypes[i], common.DebugAllocator))
 	}
 
 	for ts := range sm.aobjDelTsMap {
 		vector.AppendFixed[types.TS](
-			aObjDelTsBat.GetVectorByName(catalog.EntryNode_DeleteAt),
+			attrVector(aObjDelTsBat, aObjectDelSchemaAttr, catalog.EntryNode_DeleteAt),
 			ts, false, common.DebugAllocator)
 	}
 	defer aObjDelTsBat.Close()
@@ -1708,11 +1713,11 @@ func (sm *SnapshotMeta) SaveTableInfo(name string, fs fileservice.FileService) (
 }
 
 // General special table rebuild functions
-func (sm *SnapshotMeta) rebuildSpecialTable(ins *batch.BatchWithAttr, tableInfo *specialTableInfo, tableName string) {
+func (sm *SnapshotMeta) rebuildSpecialTable(ins *batch.BatchWithDeletes, tableInfo *specialTableInfo, tableName string) {
 	sm.Lock()
 	defer sm.Unlock()
 	insTIDs := vector.MustFixedColWithTypeCheck[uint64](
-		ins.GetVectorByName(catalog.SnapshotAttr_TID))
+		attrVector(ins, tableInfoSchemaAttr, catalog.SnapshotAttr_TID))
 	if ins.Length() < 1 {
 		logutil.Warnf("Rebuild%s unexpected length %d", tableName, ins.Length())
 		return
@@ -1724,26 +1729,26 @@ func (sm *SnapshotMeta) rebuildSpecialTable(ins *batch.BatchWithAttr, tableInfo 
 	}
 }
 
-func (sm *SnapshotMeta) RebuildTableInfo(ins *batch.BatchWithAttr) {
+func (sm *SnapshotMeta) RebuildTableInfo(ins *batch.BatchWithDeletes) {
 	sm.Lock()
 	defer sm.Unlock()
 	insTIDs := vector.MustFixedColWithTypeCheck[uint64](
-		ins.GetVectorByName(catalog.SnapshotAttr_TID))
+		attrVector(ins, tableInfoSchemaAttr, catalog.SnapshotAttr_TID))
 	insAccIDs := vector.MustFixedColWithTypeCheck[uint32](
-		ins.GetVectorByName(catalog2.SystemColAttr_AccID))
+		attrVector(ins, tableInfoSchemaAttr, catalog2.SystemColAttr_AccID))
 	insDBIDs := vector.MustFixedColWithTypeCheck[uint64](
-		ins.GetVectorByName(catalog2.SystemRelAttr_DBID))
+		attrVector(ins, tableInfoSchemaAttr, catalog2.SystemRelAttr_DBID))
 	insCreateTSs := vector.MustFixedColWithTypeCheck[types.TS](
-		ins.GetVectorByName(catalog2.SystemRelAttr_CreateAt))
+		attrVector(ins, tableInfoSchemaAttr, catalog2.SystemRelAttr_CreateAt))
 	insDeleteTSs := vector.MustFixedColWithTypeCheck[types.TS](
-		ins.GetVectorByName(catalog.EntryNode_DeleteAt))
+		attrVector(ins, tableInfoSchemaAttr, catalog.EntryNode_DeleteAt))
 	for i := 0; i < ins.Length(); i++ {
 		tid := insTIDs[i]
 		dbid := insDBIDs[i]
 		accid := insAccIDs[i]
 		createTS := insCreateTSs[i]
 		deleteTS := insDeleteTSs[i]
-		pk := string(ins.GetVectorByName(MoTablesPK).GetRawBytesAt(i))
+		pk := string(attrVector(ins, tableInfoSchemaAttr, MoTablesPK).GetRawBytesAt(i))
 		if sm.tables[accid] == nil {
 			sm.tables[accid] = make(map[uint64]*tableInfo)
 		}
@@ -1771,13 +1776,13 @@ func (sm *SnapshotMeta) RebuildTableInfo(ins *batch.BatchWithAttr) {
 	}
 }
 
-func (sm *SnapshotMeta) RebuildTid(ins *batch.BatchWithAttr) {
+func (sm *SnapshotMeta) RebuildTid(ins *batch.BatchWithDeletes) {
 	sm.Lock()
 	defer sm.Unlock()
 	insTIDs := vector.MustFixedColWithTypeCheck[uint64](
-		ins.GetVectorByName(catalog.SnapshotAttr_TID))
+		attrVector(ins, tableInfoSchemaAttr, catalog.SnapshotAttr_TID))
 	accIDs := vector.MustFixedColWithTypeCheck[uint32](
-		ins.GetVectorByName(catalog2.SystemColAttr_AccID))
+		attrVector(ins, tableInfoSchemaAttr, catalog2.SystemColAttr_AccID))
 	if ins.Length() < 1 {
 		logutil.Warnf("RebuildTid unexpected length %d", ins.Length())
 		return
@@ -1793,15 +1798,15 @@ func (sm *SnapshotMeta) RebuildTid(ins *batch.BatchWithAttr) {
 	}
 }
 
-func (sm *SnapshotMeta) RebuildPitr(ins *batch.BatchWithAttr) {
+func (sm *SnapshotMeta) RebuildPitr(ins *batch.BatchWithDeletes) {
 	sm.rebuildSpecialTable(ins, &sm.pitr, "Pitr")
 }
 
-func (sm *SnapshotMeta) RebuildIscp(ins *batch.BatchWithAttr) {
+func (sm *SnapshotMeta) RebuildIscp(ins *batch.BatchWithDeletes) {
 	sm.rebuildSpecialTable(ins, &sm.iscp, "Iscp")
 }
 
-func (sm *SnapshotMeta) RebuildAObjectDel(ins *batch.BatchWithAttr) {
+func (sm *SnapshotMeta) RebuildAObjectDel(ins *batch.BatchWithDeletes) {
 	sm.Lock()
 	defer sm.Unlock()
 	if ins.Length() < 1 {
@@ -1809,7 +1814,7 @@ func (sm *SnapshotMeta) RebuildAObjectDel(ins *batch.BatchWithAttr) {
 		return
 	}
 	sm.aobjDelTsMap = make(map[types.TS]struct{})
-	commitTsVec := vector.MustFixedColWithTypeCheck[types.TS](ins.GetVectorByName(EntryNode_DeleteAt))
+	commitTsVec := vector.MustFixedColWithTypeCheck[types.TS](attrVector(ins, aObjectDelSchemaAttr, EntryNode_DeleteAt))
 	for i := 0; i < ins.Length(); i++ {
 		commitTs := commitTsVec[i]
 		if _, ok := sm.aobjDelTsMap[commitTs]; ok {
@@ -1820,18 +1825,18 @@ func (sm *SnapshotMeta) RebuildAObjectDel(ins *batch.BatchWithAttr) {
 }
 
 func (sm *SnapshotMeta) Rebuild(
-	ins *batch.BatchWithAttr,
+	ins *batch.BatchWithDeletes,
 	objects *map[uint64]map[objectio.Segmentid]*objectInfo,
 	objects2 *map[objectio.Segmentid]*objectInfo,
 	objects3 *map[objectio.Segmentid]*objectInfo,
 ) {
 	sm.Lock()
 	defer sm.Unlock()
-	insCreateTSs := vector.MustFixedColWithTypeCheck[types.TS](ins.GetVectorByName(catalog.EntryNode_CreateAt))
-	insTides := vector.MustFixedColWithTypeCheck[uint64](ins.GetVectorByName(SnapshotAttr_TID))
+	insCreateTSs := vector.MustFixedColWithTypeCheck[types.TS](attrVector(ins, objectInfoSchemaAttr, catalog.EntryNode_CreateAt))
+	insTides := vector.MustFixedColWithTypeCheck[uint64](attrVector(ins, objectInfoSchemaAttr, SnapshotAttr_TID))
 	for i := 0; i < ins.Length(); i++ {
 		var objectStats objectio.ObjectStats
-		buf := ins.GetVectorByName(catalog.ObjectAttr_ObjectStats).GetValue(i).([]byte)
+		buf := attrVector(ins, objectInfoSchemaAttr, catalog.ObjectAttr_ObjectStats).GetValue(i).([]byte)
 		objectStats.UnMarshal(buf)
 		createTS := insCreateTSs[i]
 		tid := insTides[i]
@@ -1914,7 +1919,7 @@ func (sm *SnapshotMeta) ReadMeta(ctx context.Context, name string, fs fileservic
 		return err
 	}
 	defer release()
-	bat := batch.NewBatchWithAttr(0)
+	bat := batch.NewBatchWithDeletes(0)
 	defer bat.Close()
 	for i := range objectInfoSchemaAttr {
 		pkgVec := mobat.Vecs[i]
@@ -1924,7 +1929,7 @@ func (sm *SnapshotMeta) ReadMeta(ctx context.Context, name string, fs fileservic
 		} else {
 			vec = pkgVec
 		}
-		bat.AddVector(objectInfoSchemaAttr[i], vec)
+		bat.AddVector(vec)
 	}
 	sm.Rebuild(bat, &sm.objects, &sm.pitr.objects, &sm.iscp.objects)
 
@@ -1941,7 +1946,7 @@ func (sm *SnapshotMeta) ReadMeta(ctx context.Context, name string, fs fileservic
 		return err
 	}
 	defer releaseDelta()
-	deltaBat := batch.NewBatchWithAttr(0)
+	deltaBat := batch.NewBatchWithDeletes(0)
 	defer deltaBat.Close()
 	for i := range objectInfoSchemaAttr {
 		pkgVec := moDeltaBat.Vecs[i]
@@ -1951,7 +1956,7 @@ func (sm *SnapshotMeta) ReadMeta(ctx context.Context, name string, fs fileservic
 		} else {
 			vec = pkgVec
 		}
-		deltaBat.AddVector(objectInfoSchemaAttr[i], vec)
+		deltaBat.AddVector(vec)
 	}
 	sm.Rebuild(deltaBat, &sm.tombstones, &sm.pitr.tombstones, &sm.pitr.tombstones)
 	return nil
@@ -1982,7 +1987,7 @@ func (sm *SnapshotMeta) ReadTableInfo(ctx context.Context, name string, fs files
 			return err
 		}
 		defer release()
-		bat := batch.NewBatchWithAttr(0)
+		bat := batch.NewBatchWithDeletes(0)
 		defer bat.Close()
 		if id == int(AObjectDelIdx) {
 			for i := range aObjectDelSchemaAttr {
@@ -1993,7 +1998,7 @@ func (sm *SnapshotMeta) ReadTableInfo(ctx context.Context, name string, fs files
 				} else {
 					vec = pkgVec
 				}
-				bat.AddVector(aObjectDelSchemaAttr[i], vec)
+				bat.AddVector(vec)
 			}
 			sm.RebuildAObjectDel(bat)
 			continue
@@ -2006,7 +2011,7 @@ func (sm *SnapshotMeta) ReadTableInfo(ctx context.Context, name string, fs files
 			} else {
 				vec = pkgVec
 			}
-			bat.AddVector(tableInfoSchemaAttr[i], vec)
+			bat.AddVector(vec)
 		}
 
 		if id == int(TableInfoTypeIdx) {

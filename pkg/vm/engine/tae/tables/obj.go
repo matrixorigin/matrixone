@@ -122,7 +122,7 @@ func (obj *object) GetDuplicatedRows(
 func (obj *object) GetMaxRowByTS(ts types.TS) (uint32, error) {
 	panic("not support")
 }
-func (obj *object) ApplyDebugBatch(bat *batch.BatchWithAttr, txn txnif.AsyncTxn) (ans []txnif.TxnEntry, err error) {
+func (obj *object) ApplyDebugBatch(bat *batch.BatchWithDeletes, txn txnif.AsyncTxn) (ans []txnif.TxnEntry, err error) {
 	return
 }
 func (obj *object) Contains(

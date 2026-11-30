@@ -324,9 +324,9 @@ func (entry *mergeObjectsEntry) transferObjectDeletes(
 	inst = time.Now()
 	defer func() { transfer = time.Since(inst) }()
 
-	rowid := vector.MustFixedColWithTypeCheck[types.Rowid](bat.GetVectorByName(objectio.TombstoneAttr_Rowid_Attr))
-	ts := vector.MustFixedColWithTypeCheck[types.TS](bat.GetVectorByName(objectio.TombstoneAttr_CommitTs_Attr))
-	deletesPK := bat.GetVectorByName(objectio.TombstoneAttr_PK_Attr)
+	rowid := vector.MustFixedColWithTypeCheck[types.Rowid](bat.Vecs[objectio.TombstoneAttr_Rowid_Idx])
+	ts := vector.MustFixedColWithTypeCheck[types.TS](bat.Vecs[objectio.TombstoneAttr_NA_CommitTs_Idx])
+	deletesPK := bat.Vecs[objectio.TombstoneAttr_PK_Idx]
 
 	count := len(rowid)
 	pendingDels := make(transferredDeleteSet)

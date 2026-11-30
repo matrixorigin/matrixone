@@ -103,7 +103,7 @@ func TestConvertObjectToBatchSupportsChunkedColumnExtents(t *testing.T) {
 	require.NoError(t, err)
 	defer converted.Close()
 	require.Equal(t, 3, converted.Length())
-	require.Len(t, converted.GetVectorByName("tmp_0").GetBytesAt(0), len(payload))
+	require.Len(t, converted.Vecs[0].GetBytesAt(0), len(payload))
 
 	filtered, offsets, err := filterBatchBySnapshotTS(
 		ctx, converted, types.BuildTS(200, 0), mp,
@@ -232,7 +232,7 @@ func TestRewriteTombstoneRowidsBatch_WithMapping(t *testing.T) {
 }
 
 // ============================================================
-// Tests for filterBatchBySnapshotTS (batch.BatchWithAttr version)
+// Tests for filterBatchBySnapshotTS (batch.BatchWithDeletes version)
 // ============================================================
 
 func TestFilterBatchBySnapshotTS_NilBatch(t *testing.T) {
@@ -248,13 +248,17 @@ func TestFilterBatchBySnapshotTS_NoDeletes(t *testing.T) {
 	defer mp.Free(nil)
 
 	// Create batch with commit TS column where all TS <= snapshotTS
-	bat := batch.NewBatchWithAttr(0)
+	bat := batch.NewBatchWithDeletes(0)
 	tsVec := containers.MakeVector(types.T_TS.ToType(), mp)
 	ts1 := types.BuildTS(100, 0)
 	ts2 := types.BuildTS(200, 0)
 	tsVec.MustAppendValue(ts1, false)
 	tsVec.MustAppendValue(ts2, false)
-	bat.AddVector(objectio.TombstoneAttr_CommitTs_Attr, tsVec)
+	bat.AddVector(tsVec)
+	abortVec := containers.MakeVector(types.T_bool.ToType(), mp)
+	abortVec.MustAppendValue(false, false)
+	abortVec.MustAppendValue(false, false)
+	bat.AddVector(abortVec)
 
 	snapshotTS := types.BuildTS(300, 0)
 	result, offsets, err := filterBatchBySnapshotTS(context.Background(), bat, snapshotTS, mp)
@@ -269,7 +273,7 @@ func TestFilterBatchBySnapshotTS_WithDeletes(t *testing.T) {
 	require.NoError(t, err)
 	defer mp.Free(nil)
 
-	bat := batch.NewBatchWithAttr(0)
+	bat := batch.NewBatchWithDeletes(0)
 	tsVec := containers.MakeVector(types.T_TS.ToType(), mp)
 	ts1 := types.BuildTS(100, 0)
 	ts2 := types.BuildTS(500, 0) // > snapshotTS, should be filtered
@@ -277,12 +281,12 @@ func TestFilterBatchBySnapshotTS_WithDeletes(t *testing.T) {
 	tsVec.MustAppendValue(ts1, false)
 	tsVec.MustAppendValue(ts2, false)
 	tsVec.MustAppendValue(ts3, false)
-	bat.AddVector(objectio.TombstoneAttr_CommitTs_Attr, tsVec)
+	bat.AddVector(tsVec)
 	abortVec := containers.MakeVector(types.T_bool.ToType(), mp)
 	abortVec.MustAppendValue(false, false)
 	abortVec.MustAppendValue(false, false)
 	abortVec.MustAppendValue(true, false) // visible commit TS, but rolled back
-	bat.AddVector(objectio.TombstoneAttr_Abort_Attr, abortVec)
+	bat.AddVector(abortVec)
 
 	snapshotTS := types.BuildTS(300, 0)
 	result, offsets, err := filterBatchBySnapshotTS(context.Background(), bat, snapshotTS, mp)
@@ -297,13 +301,17 @@ func TestFilterBatchBySnapshotTS_AllDeleted(t *testing.T) {
 	require.NoError(t, err)
 	defer mp.Free(nil)
 
-	bat := batch.NewBatchWithAttr(0)
+	bat := batch.NewBatchWithDeletes(0)
 	tsVec := containers.MakeVector(types.T_TS.ToType(), mp)
 	ts1 := types.BuildTS(500, 0)
 	ts2 := types.BuildTS(600, 0)
 	tsVec.MustAppendValue(ts1, false)
 	tsVec.MustAppendValue(ts2, false)
-	bat.AddVector(objectio.TombstoneAttr_CommitTs_Attr, tsVec)
+	bat.AddVector(tsVec)
+	abortVec := containers.MakeVector(types.T_bool.ToType(), mp)
+	abortVec.MustAppendValue(false, false)
+	abortVec.MustAppendValue(false, false)
+	bat.AddVector(abortVec)
 
 	snapshotTS := types.BuildTS(100, 0)
 	result, offsets, err := filterBatchBySnapshotTS(context.Background(), bat, snapshotTS, mp)
@@ -318,7 +326,7 @@ func TestPublicationOffsetMapPreservesInteriorAbortProvenance(t *testing.T) {
 	require.NoError(t, err)
 	defer mp.Free(nil)
 
-	bat := batch.NewBatchWithAttr(0)
+	bat := batch.NewBatchWithDeletes(0)
 	pkVec := containers.MakeVector(types.T_int32.ToType(), mp)
 	commitTSVec := containers.MakeVector(types.T_TS.ToType(), mp)
 	abortVec := containers.MakeVector(types.T_bool.ToType(), mp)
@@ -327,9 +335,9 @@ func TestPublicationOffsetMapPreservesInteriorAbortProvenance(t *testing.T) {
 		commitTSVec.MustAppendValue(types.BuildTS(1, 0), false)
 		abortVec.MustAppendValue(row == 1, false)
 	}
-	bat.AddVector("pk", pkVec)
-	bat.AddVector(objectio.TombstoneAttr_CommitTs_Attr, commitTSVec)
-	bat.AddVector(objectio.TombstoneAttr_Abort_Attr, abortVec)
+	bat.AddVector(pkVec)
+	bat.AddVector(commitTSVec)
+	bat.AddVector(abortVec)
 
 	filtered, originalOffsets, err := filterBatchBySnapshotTS(
 		context.Background(), bat, types.BuildTS(2, 0), mp,
@@ -379,7 +387,7 @@ func TestPublicationOffsetMapPreservesInteriorAbortProvenance(t *testing.T) {
 }
 
 // ============================================================
-// Tests for rewriteTombstoneRowids (batch.BatchWithAttr version)
+// Tests for rewriteTombstoneRowids (batch.BatchWithDeletes version)
 // ============================================================
 
 func TestRewriteTombstoneRowids_NilBatch(t *testing.T) {
@@ -392,10 +400,10 @@ func TestRewriteTombstoneRowids_EmptyBatch(t *testing.T) {
 	require.NoError(t, err)
 	defer mp.Free(nil)
 
-	// An empty batch.BatchWithAttr with a zero-length vector
-	bat := batch.NewBatchWithAttr(0)
+	// An empty batch.BatchWithDeletes with a zero-length vector
+	bat := batch.NewBatchWithDeletes(0)
 	rowidVec := containers.MakeVector(types.T_Rowid.ToType(), mp)
-	bat.AddVector("rowid", rowidVec)
+	bat.AddVector(rowidVec)
 
 	err = rewriteTombstoneRowids(context.Background(), bat, nil, mp)
 	assert.NoError(t, err)
@@ -407,11 +415,11 @@ func TestRewriteTombstoneRowids_NilAObjectMap(t *testing.T) {
 	require.NoError(t, err)
 	defer mp.Free(nil)
 
-	bat := batch.NewBatchWithAttr(0)
+	bat := batch.NewBatchWithDeletes(0)
 	rowidVec := containers.MakeVector(types.T_Rowid.ToType(), mp)
 	rid := types.BuildTestRowid(1, 2)
 	rowidVec.MustAppendValue(rid, false)
-	bat.AddVector("rowid", rowidVec)
+	bat.AddVector(rowidVec)
 
 	err = rewriteTombstoneRowids(context.Background(), bat, nil, mp)
 	assert.NoError(t, err)
@@ -423,9 +431,9 @@ func TestRewriteTombstoneRowids_EmptyVec(t *testing.T) {
 	require.NoError(t, err)
 	defer mp.Free(nil)
 
-	bat := batch.NewBatchWithAttr(0)
+	bat := batch.NewBatchWithDeletes(0)
 	rowidVec := containers.MakeVector(types.T_Rowid.ToType(), mp)
-	bat.AddVector("rowid", rowidVec)
+	bat.AddVector(rowidVec)
 	amap := NewAObjectMap()
 
 	err = rewriteTombstoneRowids(context.Background(), bat, amap, mp)
@@ -438,10 +446,10 @@ func TestRewriteTombstoneRowids_WrongType(t *testing.T) {
 	require.NoError(t, err)
 	defer mp.Free(nil)
 
-	bat := batch.NewBatchWithAttr(0)
+	bat := batch.NewBatchWithDeletes(0)
 	intVec := containers.MakeVector(types.T_int32.ToType(), mp)
 	intVec.MustAppendValue(int32(1), false)
-	bat.AddVector("col", intVec)
+	bat.AddVector(intVec)
 	amap := NewAObjectMap()
 
 	err = rewriteTombstoneRowids(context.Background(), bat, amap, mp)
@@ -458,10 +466,10 @@ func TestRewriteTombstoneRowids_WithMapping(t *testing.T) {
 	upstreamObjID := types.NewObjectid()
 	rid := types.NewRowIDWithObjectIDBlkNumAndRowID(upstreamObjID, 0, 10)
 
-	bat := batch.NewBatchWithAttr(0)
+	bat := batch.NewBatchWithDeletes(0)
 	rowidVec := containers.MakeVector(types.T_Rowid.ToType(), mp)
 	rowidVec.MustAppendValue(rid, false)
-	bat.AddVector("rowid", rowidVec)
+	bat.AddVector(rowidVec)
 
 	downstreamObjID := types.NewObjectid()
 	var downstreamStats objectio.ObjectStats
@@ -492,10 +500,10 @@ func TestRewriteTombstoneRowids_NoMatchingMapping(t *testing.T) {
 	upstreamObjID := types.NewObjectid()
 	rid := types.NewRowIDWithObjectIDBlkNumAndRowID(upstreamObjID, 0, 5)
 
-	bat := batch.NewBatchWithAttr(0)
+	bat := batch.NewBatchWithDeletes(0)
 	rowidVec := containers.MakeVector(types.T_Rowid.ToType(), mp)
 	rowidVec.MustAppendValue(rid, false)
-	bat.AddVector("rowid", rowidVec)
+	bat.AddVector(rowidVec)
 
 	// AObjectMap with a different object ID
 	amap := NewAObjectMap()

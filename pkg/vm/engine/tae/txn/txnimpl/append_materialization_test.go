@@ -213,7 +213,7 @@ func allocatorRelation(t *testing.T, txn txnif.AsyncTxn, schema *catalog.Schema)
 	return rel
 }
 
-func appendAllocatorRow(t *testing.T, ctx context.Context, txn txnif.AsyncTxn, schema *catalog.Schema, input *batch.BatchWithAttr, row int) {
+func appendAllocatorRow(t *testing.T, ctx context.Context, txn txnif.AsyncTxn, schema *catalog.Schema, input *batch.BatchWithDeletes, row int) {
 	t.Helper()
 	rel := allocatorRelation(t, txn, schema)
 	batch := input.CloneWindow(row, 1, common.DefaultAllocator)

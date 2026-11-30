@@ -25,7 +25,7 @@ import (
 )
 
 func TestAppendCmd_MarshalUnmarshal_RoundTrip(t *testing.T) {
-	bat := batch.NewBatchWithAttr(0)
+	bat := batch.NewBatchWithDeletes(0)
 	defer bat.Close()
 
 	cmd := NewEmptyAppendCmd()

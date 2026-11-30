@@ -79,7 +79,7 @@ type mergeObjectsTask struct {
 	num       uint16
 
 	arena      *objectio.WriteArena
-	tnDataBats []*batch.BatchWithAttr // cached TN batch wrappers, one per merged object
+	tnDataBats []*batch.BatchWithDeletes // cached TN batch wrappers, one per merged object
 }
 
 func NewMergeObjectsTask(
@@ -114,7 +114,7 @@ func NewMergeObjectsTask(
 		isTombstone:      isTombstone,
 		nMergedBlk:       make([]int, len(mergedObjs)),
 		blkCnt:           make([]int, len(mergedObjs)),
-		tnDataBats:       make([]*batch.BatchWithAttr, len(mergedObjs)),
+		tnDataBats:       make([]*batch.BatchWithDeletes, len(mergedObjs)),
 		targetObjSize:    targetObjSize,
 		createAt:         time.Now(),
 		segmentID:        objectio.NewSegmentid(),
@@ -236,7 +236,7 @@ func (task *mergeObjectsTask) LoadNextBatch(
 		return nil, nil, nil, mergesort.ErrNoMoreBlocks
 	}
 	var err error
-	var data *batch.BatchWithAttr
+	var data *batch.BatchWithDeletes
 	var retBatch *batch.Batch
 
 	// Zero-copy mode: always get a fresh TN batch so vectors wrap

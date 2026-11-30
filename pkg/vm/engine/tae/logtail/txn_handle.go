@@ -57,12 +57,14 @@ type TxnLogtailRespBuilder struct {
 	currentPkSeqnum           uint32
 	txn                       txnif.AsyncTxn
 
-	batches []*batch.BatchWithAttr
+	batches []*batch.BatchWithDeletes
+	// attrs names the columns of batches.
+	attrs [][]string
 
 	logtails       *[]logtail.TableLogtail
 	currentLogtail *logtail.TableLogtail
 
-	batchToClose []*batch.BatchWithAttr
+	batchToClose []*batch.BatchWithDeletes
 	insertBatch  *roaring.Bitmap
 }
 
@@ -70,9 +72,10 @@ func NewTxnLogtailRespBuilder(rt *dbutils.Runtime) *TxnLogtailRespBuilder {
 	logtails := make([]logtail.TableLogtail, 0)
 	return &TxnLogtailRespBuilder{
 		rt:           rt,
-		batches:      make([]*batch.BatchWithAttr, batchTotalNum),
+		batches:      make([]*batch.BatchWithDeletes, batchTotalNum),
+		attrs:        make([][]string, batchTotalNum),
 		logtails:     &logtails,
-		batchToClose: make([]*batch.BatchWithAttr, 0),
+		batchToClose: make([]*batch.BatchWithDeletes, 0),
 		insertBatch:  roaring.New(),
 	}
 }
@@ -115,6 +118,7 @@ func (b *TxnLogtailRespBuilder) visitObject(iobj any) {
 	if !obj.DeletedAt.Equal(&txnif.UncommitTS) {
 		if b.batches[batchIdx] == nil {
 			b.batches[batchIdx] = makeRespBatchFromSchema(ObjectInfoSchema, common.LogtailAllocator)
+			b.attrs[batchIdx] = respAttrs(ObjectInfoSchema)
 		}
 		if err := visitObject(b.batches[batchIdx], obj, node, true, true, b.txn.GetPrepareTS()); err != nil {
 			panic(err) // the visitors have no error result
@@ -124,18 +128,19 @@ func (b *TxnLogtailRespBuilder) visitObject(iobj any) {
 
 	if b.batches[batchIdx] == nil {
 		b.batches[batchIdx] = makeRespBatchFromSchema(ObjectInfoSchema, common.LogtailAllocator)
+		b.attrs[batchIdx] = respAttrs(ObjectInfoSchema)
 	}
 	if err := visitObject(b.batches[batchIdx], obj, node, false, true, b.txn.GetPrepareTS()); err != nil {
 		panic(err) // the visitors have no error result
 	}
 }
 
-func (b *TxnLogtailRespBuilder) visitAppend(ibat any, isTombstone bool) {
-	src := ibat.(*batch.BatchWithAttr)
+func (b *TxnLogtailRespBuilder) visitAppend(ibat, ischema any, isTombstone bool) {
+	src := ibat.(*batch.BatchWithDeletes)
 	if isTombstone {
 		b.visitAppendTombstone(src)
 	} else {
-		b.visitAppendData(src)
+		b.visitAppendData(src, ischema.(*catalog.Schema))
 	}
 }
 
@@ -149,12 +154,11 @@ func (b *TxnLogtailRespBuilder) cloneSmall(vec containers.Vector, n int) contain
 	return cloned
 }
 
-func (b *TxnLogtailRespBuilder) visitAppendTombstone(src *batch.BatchWithAttr) {
+func (b *TxnLogtailRespBuilder) visitAppendTombstone(src *batch.BatchWithDeletes) {
 
-	mybat := batch.NewBatchWithAttr(3)
+	mybat := batch.NewBatchWithDeletes(3)
 	mybat.AddVector(
-		objectio.TombstoneAttr_Rowid_Attr,
-		b.cloneSmall(src.GetVectorByName(objectio.TombstoneAttr_Rowid_Attr), src.Length()),
+		b.cloneSmall(src.Vecs[objectio.TombstoneAttr_Rowid_Idx], src.Length()),
 	)
 	tsType := types.T_TS.ToType()
 	commitVec := b.rt.VectorPool.Small.GetVector(&tsType)
@@ -162,28 +166,28 @@ func (b *TxnLogtailRespBuilder) visitAppendTombstone(src *batch.BatchWithAttr) {
 	if err := vector.AppendMultiFixed(commitVec, b.txn.GetPrepareTS(), false, src.Length(), commitVec.MPool()); err != nil {
 		panic(err)
 	}
-	mybat.AddVector(objectio.DefaultCommitTS_Attr, commitVec)
+	mybat.AddVector(commitVec)
 	mybat.AddVector(
-		objectio.TombstoneAttr_PK_Attr,
-		b.cloneSmall(src.GetVectorByName(objectio.TombstoneAttr_PK_Attr), src.Length()),
+		b.cloneSmall(src.Vecs[objectio.TombstoneAttr_PK_Idx], src.Length()),
 	)
 	mybat.AddVector(
-		catalog.PhyAddrColumnName,
-		b.cloneSmall(src.GetVectorByName(catalog.PhyAddrColumnName), src.Length()),
+		b.cloneSmall(src.Vecs[objectio.TombstoneAttr_A_PhyAddr_Idx], src.Length()),
 	)
 
 	if b.batches[dataDelBatch] == nil {
 		b.batches[dataDelBatch] = mybat
+		b.attrs[dataDelBatch] = tombstoneLogtailAttrs
 	} else {
 		b.batches[dataDelBatch].Extend(mybat)
 		mybat.Close()
 	}
 }
-func (b *TxnLogtailRespBuilder) visitAppendData(src *batch.BatchWithAttr) {
-	mybat := batch.NewBatchWithAttr(len(src.Seqnums) + 2)
+func (b *TxnLogtailRespBuilder) visitAppendData(src *batch.BatchWithDeletes, schema *catalog.Schema) {
+	seqnums := schema.AllSeqnums()
+	mybat := batch.NewBatchWithDeletes(len(seqnums) + 2)
+	attrs := []string{catalog.PhyAddrColumnName, objectio.DefaultCommitTS_Attr}
 	mybat.AddVector(
-		catalog.PhyAddrColumnName,
-		b.cloneSmall(src.GetVectorByName(catalog.PhyAddrColumnName), src.Length()),
+		b.cloneSmall(src.Vecs[schema.PhyAddrKey.Idx], src.Length()),
 	)
 	tsType := types.T_TS.ToType()
 	commitVec := b.rt.VectorPool.Small.GetVector(&tsType)
@@ -191,22 +195,25 @@ func (b *TxnLogtailRespBuilder) visitAppendData(src *batch.BatchWithAttr) {
 	if err := vector.AppendMultiFixed(commitVec, b.txn.GetPrepareTS(), false, src.Length(), commitVec.MPool()); err != nil {
 		panic(err)
 	}
-	mybat.AddVector(objectio.DefaultCommitTS_Attr, commitVec)
+	mybat.AddVector(commitVec)
 
-	for _, i := range columnsBySeqnum(src.Seqnums) {
-		seqnum := src.Seqnums[i]
+	for _, i := range columnsBySeqnum(seqnums) {
+		seqnum := seqnums[i]
 		if seqnum >= objectio.SEQNUM_UPPER {
 			continue
 		}
 		for len(mybat.Vecs) < 2+int(seqnum) {
 			mybat.AppendPlaceholder()
+			attrs = append(attrs, "")
 		}
 		vec := b.cloneSmall(src.Vecs[i], src.Length())
-		mybat.AddVector(src.Attrs[i], vec)
+		mybat.AddVector(vec)
+		attrs = append(attrs, schema.ColDefs[i].Name)
 	}
 
 	if b.batches[dataInsBatch] == nil {
 		b.batches[dataInsBatch] = mybat
+		b.attrs[dataInsBatch] = attrs
 	} else {
 		b.batches[dataInsBatch].Extend(mybat)
 		mybat.Close()
@@ -254,7 +261,7 @@ func (b *TxnLogtailRespBuilder) buildLogtailEntry(tid, dbid uint64, tableName, d
 		TableName:    tableName,
 		DatabaseId:   dbid,
 		DatabaseName: dbName,
-		Attrs:        bat.Attrs,
+		Attrs:        b.attrs[batchIdx],
 		Bat:          apiBat,
 	}
 	ts := b.txn.GetPrepareTS().ToTimestamp()

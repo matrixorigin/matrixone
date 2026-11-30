@@ -191,16 +191,16 @@ func MakeImmuIndex(
 // appendTombstoneRow appends one tombstone row (rowID, row pkRow of pk,
 // commitTS) to a batch made by catalog.NewTombstoneBatchByPKType.
 func appendTombstoneRow(
-	bat *batch.BatchWithAttr, rowID types.Rowid, pk containers.Vector, pkRow int, commitTS types.TS,
+	bat *batch.BatchWithDeletes, rowID types.Rowid, pk containers.Vector, pkRow int, commitTS types.TS,
 ) error {
-	rowIDs := bat.GetVectorByName(objectio.TombstoneAttr_Rowid_Attr)
+	rowIDs := bat.Vecs[objectio.TombstoneAttr_Rowid_Idx]
 	if err := vector.AppendFixed(rowIDs, rowID, false, rowIDs.MPool()); err != nil {
 		return err
 	}
-	pks := bat.GetVectorByName(objectio.TombstoneAttr_PK_Attr)
+	pks := bat.Vecs[objectio.TombstoneAttr_PK_Idx]
 	if err := pks.UnionOne(pk, int64(pkRow), pks.MPool()); err != nil {
 		return err
 	}
-	commitTSs := bat.GetVectorByName(objectio.TombstoneAttr_CommitTs_Attr)
+	commitTSs := bat.Vecs[objectio.TombstoneAttr_NA_CommitTs_Idx]
 	return vector.AppendFixed(commitTSs, commitTS, false, commitTSs.MPool())
 }

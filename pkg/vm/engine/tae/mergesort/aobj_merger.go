@@ -35,7 +35,7 @@ type aObjMerger[T comparable] struct {
 	df    dataFetcher[T]
 	nulls []*nulls.Nulls
 
-	bats      []*batch.BatchWithAttr
+	bats      []*batch.BatchWithDeletes
 	rowIdx    []int64
 	accRowCnt []int64
 	totalRows int
@@ -47,7 +47,7 @@ type aObjMerger[T comparable] struct {
 func MergeAObj(
 	ctx context.Context,
 	vpool DisposableVecPool,
-	batches []*batch.BatchWithAttr,
+	batches []*batch.BatchWithDeletes,
 	sortKeyPos int,
 	toLayout []uint32) ([]*batch.Batch, func(), []int64, error) {
 	var merger AObjMerger
@@ -246,7 +246,7 @@ func MergeAObj(
 
 func newAObjMerger[T comparable](
 	vpool DisposableVecPool,
-	batches []*batch.BatchWithAttr,
+	batches []*batch.BatchWithDeletes,
 	lessFunc sort.LessFunc[T],
 	sortKeyPos int,
 	df dataFetcher[T],

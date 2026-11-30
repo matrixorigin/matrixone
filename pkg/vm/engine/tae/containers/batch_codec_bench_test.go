@@ -32,7 +32,7 @@ import (
 func TestWriteBatchGolden(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
-	bat := batch.NewBatchWithAttr(0)
+	bat := batch.NewBatchWithDeletes(0)
 	defer bat.Close()
 	ints := MakeVector(types.T_int64.ToType(), mp)
 	strs := MakeVector(types.T_varchar.ToType(), mp)
@@ -40,21 +40,23 @@ func TestWriteBatchGolden(t *testing.T) {
 		ints.MustAppendValue(int64(i*7), i%9 == 0)
 		strs.MustAppendValue([]byte(fmt.Sprintf("value-%d-longer-than-an-inline-varlena", i)), i%11 == 0)
 	}
-	bat.AddVector("id", ints)
-	bat.AddVector("name", strs)
+	bat.AddVector(ints)
+	bat.AddVector(strs)
 	for _, i := range []int{3, 64, 99} {
 		bat.Delete(i, mp)
 	}
 	var w bytes.Buffer
-	_, err := WriteBatch(bat, &w)
+	attrs := []string{"id", "name"}
+	_, err := WriteBatch(bat, attrs, &w)
 	require.NoError(t, err)
 	sum := sha256.Sum256(w.Bytes())
 	require.Equal(t, "7ff486e21786b420dbacc3eae3dd10694c36c0bfde304dfa9a111e36958d5af5", hex.EncodeToString(sum[:]))
 
-	got := batch.NewBatchWithAttr(0)
+	got := batch.NewBatchWithDeletes(0)
 	defer got.Close()
-	_, err = ReadBatch(got, bytes.NewReader(w.Bytes()))
+	names, _, err := ReadBatch(got, bytes.NewReader(w.Bytes()))
 	require.NoError(t, err)
+	require.Equal(t, attrs, names)
 	require.True(t, bat.Equals(got))
 }
 
@@ -80,10 +82,10 @@ func BenchmarkAttrBatch(b *testing.B) {
 	for _, cols := range []int{4, 16, 100, 1000} {
 		mp := mpool.MustNewZero()
 		attrs, vecs := benchBatch(b, cols, mp)
-		build := func() (bat *batch.BatchWithAttr) {
-			bat = batch.NewBatchWithAttr(0)
+		build := func() (bat *batch.BatchWithDeletes) {
+			bat = batch.NewBatchWithDeletes(0)
 			for i := range attrs {
-				bat.AddVector(attrs[i], vecs[i])
+				bat.AddVector(vecs[i])
 			}
 			return
 		}
@@ -94,22 +96,12 @@ func BenchmarkAttrBatch(b *testing.B) {
 				build()
 			}
 		})
-		b.Run(fmt.Sprintf("lookup_all/cols_%d", cols), func(b *testing.B) {
-			b.ReportAllocs()
-			for b.Loop() {
-				for _, attr := range attrs {
-					if bat.GetVectorByName(attr) == nil {
-						b.Fatal()
-					}
-				}
-			}
-		})
 		b.Run(fmt.Sprintf("write/cols_%d", cols), func(b *testing.B) {
 			b.ReportAllocs()
 			var w bytes.Buffer
 			for b.Loop() {
 				w.Reset()
-				if _, err := WriteBatch(bat, &w); err != nil {
+				if _, err := WriteBatch(bat, attrs, &w); err != nil {
 					b.Fatal(err)
 				}
 			}

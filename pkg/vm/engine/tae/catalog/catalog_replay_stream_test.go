@@ -124,11 +124,11 @@ func TestReplaySystemTablesOwnsRowsAcrossBlocks(t *testing.T) {
 			makeColumns(col(101, 11, "alpha", "db1", PhyAddrColumnName, 3, rowIDBytes), col(102, 12, "beta", "db2", PhyAddrColumnName, 3, rowIDBytes)),
 		},
 	}
-	scan := func(ctx context.Context, entry *TableEntry, _ txnif.AsyncTxn, visit func(*batch.BatchWithAttr, int) error) error {
+	scan := func(ctx context.Context, entry *TableEntry, _ txnif.AsyncTxn, visit func(*batch.BatchWithDeletes, int) error) error {
 		for _, source := range blocks[entry.ID] {
-			b := containers.ToTNBatch(source, catalogTupleAttrsForTest(entry.ID), mp)
+			b := containers.ToTNBatch(source)
 			if source == legacyLabel {
-				b.Attrs[b.ColumnIndex(pkgcatalog.SystemColAttr_Seqnum)] = ""
+				b.Vecs[entry.GetLastestSchema(false).GetColIdx(pkgcatalog.SystemColAttr_Seqnum)] = nil
 			}
 			for row := 0; row < b.Length(); row++ {
 				if err := visit(b, row); err != nil {
@@ -212,7 +212,7 @@ func TestReplaySystemTablesStopsOnScannerError(t *testing.T) {
 	defer packer.Close()
 	want := errors.New("read system table failed")
 	replayer := &deferredCatalogReplay{jobs: make(map[uint64][]func())}
-	scan := func(_ context.Context, entry *TableEntry, _ txnif.AsyncTxn, visit func(*batch.BatchWithAttr, int) error) error {
+	scan := func(_ context.Context, entry *TableEntry, _ txnif.AsyncTxn, visit func(*batch.BatchWithDeletes, int) error) error {
 		var source *batch.Batch
 		var err error
 		switch entry.ID {
@@ -224,7 +224,7 @@ func TestReplaySystemTablesStopsOnScannerError(t *testing.T) {
 			return want
 		}
 		require.NoError(t, err)
-		b := containers.ToTNBatch(source, catalogTupleAttrsForTest(entry.ID), mp)
+		b := containers.ToTNBatch(source)
 		defer b.Close()
 		return visit(b, 0)
 	}
@@ -290,7 +290,7 @@ func TestReplaySystemTablesRejectsIncompleteCatalog(t *testing.T) {
 				cols = append(cols, pkgcatalog.Column{DatabaseId: 11, DatabaseName: "db", TableId: 101, TableName: "t", Name: PhyAddrColumnName, Num: int32(len(cols) + 1), Typ: rowIDBytes})
 			}
 			replayer := &deferredCatalogReplay{jobs: make(map[uint64][]func())}
-			scan := func(_ context.Context, entry *TableEntry, _ txnif.AsyncTxn, visit func(*batch.BatchWithAttr, int) error) error {
+			scan := func(_ context.Context, entry *TableEntry, _ txnif.AsyncTxn, visit func(*batch.BatchWithDeletes, int) error) error {
 				var source *batch.Batch
 				var e error
 				switch entry.ID {
@@ -325,7 +325,7 @@ func TestReplaySystemTablesRejectsIncompleteCatalog(t *testing.T) {
 					}
 				}
 				require.NoError(t, e)
-				b := containers.ToTNBatch(source, catalogTupleAttrsForTest(entry.ID), mp)
+				b := containers.ToTNBatch(source)
 				defer b.Close()
 				for row := 0; row < b.Length(); row++ {
 					if err := visit(b, row); err != nil {
@@ -344,18 +344,5 @@ func TestReplaySystemTablesRejectsIncompleteCatalog(t *testing.T) {
 				require.Empty(t, replayer.jobs)
 			}
 		})
-	}
-}
-
-// catalogTupleAttrsForTest names the columns of a catalog tuple batch built
-// for the catalog table id.
-func catalogTupleAttrsForTest(id uint64) []string {
-	switch id {
-	case pkgcatalog.MO_DATABASE_ID:
-		return pkgcatalog.MoDatabaseSchema
-	case pkgcatalog.MO_TABLES_ID:
-		return pkgcatalog.MoTablesSchema
-	default:
-		return pkgcatalog.MoColumnsSchema
 	}
 }

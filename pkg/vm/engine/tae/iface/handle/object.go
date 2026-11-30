@@ -68,14 +68,14 @@ type ObjectReader interface {
 	GetMeta() any
 	Scan(
 		ctx context.Context,
-		bat **batch.BatchWithAttr,
+		bat **batch.BatchWithDeletes,
 		blkID uint16,
 		colIdxes []int,
 		mp *mpool.MPool,
 	) (err error)
 	HybridScan(
 		ctx context.Context,
-		bat **batch.BatchWithAttr,
+		bat **batch.BatchWithDeletes,
 		blkOffset uint16,
 		colIdxs []int,
 		mp *mpool.MPool,

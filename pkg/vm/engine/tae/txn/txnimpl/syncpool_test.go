@@ -27,7 +27,7 @@ import (
 // TestAppendCmd_MarshalBinary_WithSyncPool tests AppendCmd.MarshalBinary uses sync.Pool
 func TestAppendCmd_MarshalBinary_WithSyncPool(t *testing.T) {
 	// Create a simple batch
-	bat := batch.NewBatchWithAttr(0)
+	bat := batch.NewBatchWithDeletes(0)
 	defer bat.Close()
 
 	// Create AppendCmd
@@ -48,7 +48,7 @@ func TestAppendCmd_MarshalBinary_WithSyncPool(t *testing.T) {
 // TestAppendCmd_MarshalBinaryWithBuffer tests AppendCmd.MarshalBinaryWithBuffer
 func TestAppendCmd_MarshalBinaryWithBuffer(t *testing.T) {
 	// Create a simple batch
-	bat := batch.NewBatchWithAttr(0)
+	bat := batch.NewBatchWithDeletes(0)
 	defer bat.Close()
 
 	// Create AppendCmd

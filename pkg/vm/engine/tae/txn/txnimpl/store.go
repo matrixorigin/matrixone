@@ -298,7 +298,7 @@ func (store *txnStore) BatchDedup(dbId, id uint64, pk containers.Vector) (err er
 	return db.BatchDedup(id, pk)
 }
 
-func (store *txnStore) Append(ctx context.Context, dbId, id uint64, data *batch.BatchWithAttr) error {
+func (store *txnStore) Append(ctx context.Context, dbId, id uint64, data *batch.BatchWithDeletes) error {
 	if err := store.IncreateWriteCnt("append"); err != nil {
 		return err
 	}
@@ -504,7 +504,7 @@ func (store *txnStore) ObserveTxn(
 	visitTable func(tbl any),
 	rotateTable func(aid uint32, dbName, tblName string, dbid, tid uint64, pkSeqnum uint16),
 	visitObject func(obj any),
-	visitAppend func(bat any, isTombstone bool)) {
+	visitAppend func(bat, schema any, isTombstone bool)) {
 	for _, db := range store.dbs {
 		if db.createEntry != nil || db.dropEntry != nil {
 			visitDatabase(db.entry)
@@ -537,11 +537,11 @@ func (store *txnStore) ObserveTxn(
 			}
 			if tbl.dataTable.tableSpace != nil && tbl.dataTable.tableSpace.node != nil {
 				anode := tbl.dataTable.tableSpace.node
-				visitAppend(anode.dataWithSeqnums(false), false)
+				visitAppend(anode.data, anode.schema, false)
 			}
 			if tbl.tombstoneTable != nil && tbl.tombstoneTable.tableSpace != nil && tbl.tombstoneTable.tableSpace.node != nil {
 				anode := tbl.tombstoneTable.tableSpace.node
-				visitAppend(anode.dataWithSeqnums(true), true)
+				visitAppend(anode.data, anode.schema, true)
 			}
 		}
 	}

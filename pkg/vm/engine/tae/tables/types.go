@@ -57,7 +57,7 @@ type NodeT interface {
 
 	Scan(
 		ctx context.Context,
-		bat **batch.BatchWithAttr,
+		bat **batch.BatchWithDeletes,
 		txn txnif.TxnReader,
 		readSchema *catalog.Schema,
 		blkID uint16,
@@ -68,7 +68,7 @@ type NodeT interface {
 		ctx context.Context,
 		start, end types.TS,
 		objID *types.Objectid,
-		bat **batch.BatchWithAttr,
+		bat **batch.BatchWithDeletes,
 		mp *mpool.MPool,
 		vpool *containers.VectorPool,
 	) (err error)

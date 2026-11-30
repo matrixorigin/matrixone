@@ -90,7 +90,7 @@ func (node *persistedNode) GetDuplicatedRows(
 
 func (node *persistedNode) GetDataWindow(
 	readSchema *catalog.Schema, colIdxes []int, from, to uint32, mp *mpool.MPool,
-) (bat *batch.BatchWithAttr, err error) {
+) (bat *batch.BatchWithDeletes, err error) {
 	panic("to be implemented")
 }
 
@@ -98,7 +98,7 @@ func (node *persistedNode) IsPersisted() bool { return true }
 
 func (node *persistedNode) Scan(
 	ctx context.Context,
-	bat **batch.BatchWithAttr,
+	bat **batch.BatchWithDeletes,
 	txn txnif.TxnReader,
 	readSchema *catalog.Schema,
 	blkID uint16,
@@ -132,26 +132,25 @@ func (node *persistedNode) Scan(
 	}
 	// TODO: check visibility
 	if *bat == nil {
-		*bat = batch.NewBatchWithAttr(0)
+		*bat = batch.NewBatchWithDeletes(0)
 		(*bat).Deletes = deletes
 		(*bat).SetRelease(release)
 		for i, idx := range colIdxes {
 			var attr string
 			if idx == objectio.SEQNUM_COMMITTS {
-				attr = objectio.TombstoneAttr_CommitTs_Attr
 				if vecs[i].IsConstNull() {
 					replaceCommitts(vecs, i)
 				}
 				/// TODO: Read old version of nonappendable block?
-			} else if idx == objectio.SEQNUM_ABORT {
-				attr = objectio.TombstoneAttr_Abort_Attr
-			} else {
+			} else if idx != objectio.SEQNUM_ABORT {
 				attr = readSchema.ColDefs[idx].Name
 			}
 
 			// RelLogicalID COMPAT
 			if attr == pkgcatalog.SystemRelAttr_LogicalID && vecs[i].IsConstNull() {
-				dup, err := (*bat).GetVectorByName(pkgcatalog.SystemRelAttr_ID).Dup(mp)
+				// rel_id precedes it in the schema and in colIdxes
+				relID := slices.Index(colIdxes, readSchema.GetColIdx(pkgcatalog.SystemRelAttr_ID))
+				dup, err := (*bat).Vecs[relID].Dup(mp)
 				if err != nil {
 					// vecs[:i] are in *bat, which the caller closes.
 					for _, v := range vecs[i:] {
@@ -162,7 +161,7 @@ func (node *persistedNode) Scan(
 				containers.ReleaseVector(vecs[i])
 				vecs[i] = dup
 			}
-			(*bat).AddVector(attr, vecs[i])
+			(*bat).AddVector(vecs[i])
 		}
 	} else {
 		len := (*bat).Length()
@@ -198,13 +197,10 @@ func (node *persistedNode) Scan(
 		for i, idx := range colIdxes {
 			var attr string
 			if idx == objectio.SEQNUM_COMMITTS {
-				attr = objectio.TombstoneAttr_CommitTs_Attr
 				if vecs[i].IsConstNull() {
 					replaceCommitts(vecs, i)
 				}
-			} else if idx == objectio.SEQNUM_ABORT {
-				attr = objectio.TombstoneAttr_Abort_Attr
-			} else {
+			} else if idx != objectio.SEQNUM_ABORT {
 				attr = readSchema.ColDefs[idx].Name
 			}
 			// RelLogicalID COMPAT
@@ -217,8 +213,7 @@ func (node *persistedNode) Scan(
 			// const null vectors when reading old data blocks. The batch
 			// vector from the first block may be const; convert it to a
 			// regular vector so Extend (which panics on const dest) works.
-			if destVec := (*bat).GetVectorByName(attr); destVec.IsConst() {
-				destIdx := (*bat).ColumnIndex(attr)
+			if destVec := (*bat).Vecs[i]; destVec.IsConst() {
 				constInner := destVec
 				length := constInner.Length()
 				newInner := vector.NewVec(*constInner.GetType(), mp)
@@ -238,9 +233,9 @@ func (node *persistedNode) Scan(
 					return
 				}
 				containers.ReleaseVector(destVec)
-				(*bat).Vecs[destIdx] = newInner
+				(*bat).Vecs[i] = newInner
 			}
-			if destVec := (*bat).GetVectorByName(attr); vecs[i].Length() > 0 {
+			if destVec := (*bat).Vecs[i]; vecs[i].Length() > 0 {
 				if err = destVec.UnionBatch(vecs[i], 0, vecs[i].Length(), nil, destVec.MPool()); err != nil {
 					// Same cleanup as above: release every input vector.
 					for _, v := range vecs {
@@ -281,7 +276,7 @@ func (node *persistedNode) CollectObjectTombstoneInRange(
 	ctx context.Context,
 	start, end types.TS,
 	objID *types.Objectid,
-	bat **batch.BatchWithAttr,
+	bat **batch.BatchWithDeletes,
 	mp *mpool.MPool,
 	vpool *containers.VectorPool,
 ) (err error) {

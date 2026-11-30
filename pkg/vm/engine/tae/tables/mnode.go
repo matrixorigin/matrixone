@@ -40,7 +40,7 @@ type memoryNode struct {
 	common.RefHelper
 	object      *baseObject
 	writeSchema *catalog.Schema
-	data        *batch.BatchWithAttr
+	data        *batch.BatchWithDeletes
 
 	//index for primary key : Art tree + ZoneMap.
 	pkIndex *indexwrapper.MutIndex
@@ -61,7 +61,7 @@ func newMemoryNode(object *baseObject, isTombstone bool) *memoryNode {
 	return impl
 }
 
-func (node *memoryNode) mustData() *batch.BatchWithAttr {
+func (node *memoryNode) mustData() *batch.BatchWithDeletes {
 	if node.data != nil {
 		return node.data
 	}
@@ -69,9 +69,7 @@ func (node *memoryNode) mustData() *batch.BatchWithAttr {
 	opts := containers.Options{
 		Allocator: common.MutMemAllocator,
 	}
-	node.data = containers.BuildBatch(
-		schema.AllNames(), schema.AllTypes(), opts,
-	)
+	node.data = containers.BuildBatch(schema.AllTypes(), opts)
 	return node.data
 }
 
@@ -158,7 +156,7 @@ func (node *memoryNode) EstimateMemSizeLocked() int {
 
 func (node *memoryNode) getDataWindowOnWriteSchema(
 	ctx context.Context,
-	batches map[uint32]*batch.BatchWithAttr,
+	batches map[uint32]*batch.BatchWithDeletes,
 	start, end types.TS, mp *mpool.MPool,
 ) (err error) {
 	node.object.RLock()
@@ -181,7 +179,7 @@ func (node *memoryNode) getDataWindowOnWriteSchema(
 	if commitTSVec == nil {
 		return nil
 	}
-	var inner *batch.BatchWithAttr
+	var inner *batch.BatchWithDeletes
 	if preserveOffsets {
 		inner = node.data.CloneWindowWithPool(0, int(selection.MaxRow), node.object.rt.VectorPool.Transient)
 	} else {
@@ -206,11 +204,11 @@ func (node *memoryNode) getDataWindowOnWriteSchema(
 	if ok {
 		// One range collection may visit multiple objects while the rollout gate
 		// changes. Keep the schema chosen by the first batch internally stable.
-		persistAbort = dest.ColumnIndex(objectio.TombstoneAttr_Abort_Attr) >= 0
+		persistAbort = len(dest.Vecs) == len(inner.Vecs)+2
 	}
-	inner.AddVector(objectio.TombstoneAttr_CommitTs_Attr, commitTSVec)
+	inner.AddVector(commitTSVec)
 	if persistAbort {
-		inner.AddVector(objectio.TombstoneAttr_Abort_Attr, abort)
+		inner.AddVector(abort)
 	} else {
 		// Old readers interpret every non-rowid/non-TS physical column as user
 		// data. Keep their commitTS-only layout, preserve the original physical
@@ -242,17 +240,13 @@ func (node *memoryNode) getDataWindowOnWriteSchema(
 		dest.Extend(inner)
 		inner.Close()
 	} else {
-		inner.Seqnums = append(node.writeSchema.AllSeqnums(), objectio.SEQNUM_COMMITTS)
-		if persistAbort {
-			inner.Seqnums = append(inner.Seqnums, objectio.SEQNUM_ABORT)
-		}
 		batches[node.writeSchema.Version] = inner
 	}
 	return
 }
 
 func (node *memoryNode) getDataWindowLocked(
-	bat **batch.BatchWithAttr,
+	bat **batch.BatchWithDeletes,
 	readSchema *catalog.Schema,
 	colIdxes []int,
 	from, to uint32,
@@ -267,18 +261,18 @@ func (node *memoryNode) getDataWindowLocked(
 		// bat.Deletes = bat.WindowDeletes(int(from), int(to-from), false)
 	}
 	if *bat == nil {
-		*bat = batch.NewBatchWithAttr(len(colIdxes))
+		*bat = batch.NewBatchWithDeletes(len(colIdxes))
 		for _, colIdx := range colIdxes {
 			if colIdx == objectio.SEQNUM_COMMITTS {
 				typ := types.T_TS.ToType()
 				vec := node.object.rt.VectorPool.Transient.GetVector(&typ)
-				(*bat).AddVector(objectio.TombstoneAttr_CommitTs_Attr, vec)
+				(*bat).AddVector(vec)
 				continue
 			}
 			if colIdx == objectio.SEQNUM_ABORT {
 				typ := types.T_bool.ToType()
 				vec := node.object.rt.VectorPool.Transient.GetVector(&typ)
-				(*bat).AddVector(objectio.TombstoneAttr_Abort_Attr, vec)
+				(*bat).AddVector(vec)
 				continue
 			}
 			colDef := readSchema.ColDefs[colIdx]
@@ -297,10 +291,10 @@ func (node *memoryNode) getDataWindowLocked(
 					return
 				}
 			}
-			(*bat).AddVector(colDef.Name, vec)
+			(*bat).AddVector(vec)
 		}
 	} else {
-		for _, colIdx := range colIdxes {
+		for pos, colIdx := range colIdxes {
 			if colIdx == objectio.SEQNUM_COMMITTS || colIdx == objectio.SEQNUM_ABORT {
 				continue
 			}
@@ -309,12 +303,12 @@ func (node *memoryNode) getDataWindowLocked(
 			var vec containers.Vector
 			if !ok {
 				vec = vector.NewConstNull(colDef.Type, int(to-from), mp)
-				dst := (*bat).GetVectorByName(colDef.Name)
+				dst := (*bat).Vecs[pos]
 				err = dst.UnionBatch(vec, 0, vec.Length(), nil, dst.MPool()) // TODO
 				vec.Free(mp)
 			} else {
 				src := node.data.Vecs[idx]
-				dst := (*bat).GetVectorByName(colDef.Name)
+				dst := (*bat).Vecs[pos]
 				err = dst.UnionBatch(src, 0, src.Length(), nil, dst.MPool())
 			}
 			if err != nil {
@@ -326,21 +320,21 @@ func (node *memoryNode) getDataWindowLocked(
 }
 
 func (node *memoryNode) ApplyAppendLocked(
-	bat *batch.BatchWithAttr,
+	bat *batch.BatchWithDeletes,
 ) (from int, err error) {
-	schema := node.writeSchema
 	from = int(node.mustData().Length())
 	rows := bat.Length()
-	for srcPos, attr := range bat.Attrs {
-		def := schema.ColDefs[schema.GetColIdx(attr)]
-		destVec := node.data.Vecs[def.Idx]
-		src := bat.Vecs[srcPos]
+	for i, src := range bat.Vecs {
+		if src == nil {
+			continue
+		}
+		destVec := node.data.Vecs[i]
 		if err = destVec.UnionBatch(src, 0, src.Length(), nil, destVec.MPool()); err != nil {
 			return
 		}
 	}
 	if logicalID := node.legacyLogicalID(bat); logicalID != nil {
-		destVec := node.data.GetVectorByName(pkgcatalog.SystemRelAttr_LogicalID)
+		destVec := node.data.Vecs[node.writeSchema.GetColIdx(pkgcatalog.SystemRelAttr_LogicalID)]
 		if err = destVec.UnionBatch(logicalID, 0, logicalID.Length(), nil, destVec.MPool()); err != nil {
 			return
 		}
@@ -352,23 +346,24 @@ func (node *memoryNode) ApplyAppendLocked(
 	return
 }
 
-func (node *memoryNode) ApplyAppendAtLocked(bat *batch.BatchWithAttr, offset uint32) (err error) {
-	schema := node.writeSchema
+func (node *memoryNode) ApplyAppendAtLocked(bat *batch.BatchWithDeletes, offset uint32) (err error) {
 	data := node.mustData()
 	if err = node.ReserveRowsLocked(offset + uint32(bat.Length())); err != nil {
 		return
 	}
-	for srcPos, attr := range bat.Attrs {
-		def := schema.ColDefs[schema.GetColIdx(attr)]
-		destVec := data.Vecs[def.Idx]
+	for i, src := range bat.Vecs {
+		if src == nil {
+			continue
+		}
+		destVec := data.Vecs[i]
 		for row := 0; row < bat.Length(); row++ {
-			if err = destVec.Copy(bat.Vecs[srcPos], int64(int(offset)+row), int64(row), destVec.MPool()); err != nil {
+			if err = destVec.Copy(src, int64(int(offset)+row), int64(row), destVec.MPool()); err != nil {
 				return
 			}
 		}
 	}
 	if logicalID := node.legacyLogicalID(bat); logicalID != nil {
-		destVec := data.GetVectorByName(pkgcatalog.SystemRelAttr_LogicalID)
+		destVec := data.Vecs[node.writeSchema.GetColIdx(pkgcatalog.SystemRelAttr_LogicalID)]
 		for row := range bat.Length() {
 			if err = destVec.Copy(logicalID, int64(int(offset)+row), int64(row), destVec.MPool()); err != nil {
 				return
@@ -381,15 +376,39 @@ func (node *memoryNode) ApplyAppendAtLocked(bat *batch.BatchWithAttr, offset uin
 // legacyLogicalID preserves the pre-logical-ID mo_tables WAL contract for
 // both sequential and positional installation. An explicit column, even NULL,
 // is authoritative; only an absent legacy column is derived from rel_id.
-func (node *memoryNode) legacyLogicalID(bat *batch.BatchWithAttr) containers.Vector {
-	if node.writeSchema.GetColIdx(pkgcatalog.SystemRelAttr_LogicalID) < 0 ||
-		node.object.meta.Load().GetTable().ID != pkgcatalog.MO_TABLES_ID {
+func (node *memoryNode) legacyLogicalID(bat *batch.BatchWithDeletes) containers.Vector {
+	idx := node.writeSchema.GetColIdx(pkgcatalog.SystemRelAttr_LogicalID)
+	if idx < 0 || node.object.meta.Load().GetTable().ID != pkgcatalog.MO_TABLES_ID {
 		return nil
 	}
-	if bat.ColumnIndex(pkgcatalog.SystemRelAttr_LogicalID) >= 0 {
+	if hasColumn(bat, idx) {
 		return nil
 	}
-	return bat.GetVectorByName(pkgcatalog.SystemRelAttr_ID)
+	return bat.Vecs[node.writeSchema.GetColIdx(pkgcatalog.SystemRelAttr_ID)]
+}
+
+// hasColumn reports whether bat, in schema order, has column idx.
+func hasColumn(bat *batch.BatchWithDeletes, idx int) bool {
+	return idx < len(bat.Vecs) && bat.Vecs[idx] != nil
+}
+
+// schemaOrder returns a view of bat, whose columns attrs names, with the
+// columns in the order of schema and nil for those bat does not have. WAL
+// records need it: they may have been written with an older schema.
+func schemaOrder(bat *batch.BatchWithDeletes, attrs []string, schema *catalog.Schema) (*batch.BatchWithDeletes, error) {
+	if len(attrs) != len(bat.Vecs) {
+		return nil, moerr.NewInternalErrorNoCtxf("%d column names for %d columns", len(attrs), len(bat.Vecs))
+	}
+	ordered := batch.NewBatchWithDeletes(0)
+	ordered.Vecs = make([]*vector.Vector, len(schema.ColDefs))
+	for i, attr := range attrs {
+		idx := schema.GetColIdx(attr)
+		if idx < 0 {
+			return nil, moerr.NewInternalErrorNoCtxf("schema %s has no column %s", schema.Name, attr)
+		}
+		ordered.Vecs[idx] = bat.Vecs[i]
+	}
+	return ordered, nil
 }
 
 // ReserveRowsLocked pads every vector with NULLs up to rows.
@@ -471,7 +490,7 @@ func (node *memoryNode) checkConflictLocked(
 
 func (node *memoryNode) Scan(
 	ctx context.Context,
-	bat **batch.BatchWithAttr,
+	bat **batch.BatchWithDeletes,
 	txn txnif.TxnReader,
 	readSchema *catalog.Schema,
 	blkID uint16,
@@ -504,10 +523,10 @@ func (node *memoryNode) Scan(
 	if err != nil {
 		return
 	}
-	for _, idx := range colIdxes {
+	for pos, idx := range colIdxes {
 		if idx == objectio.SEQNUM_COMMITTS {
 			if err = node.object.appendMVCC.FillInCommitTSVecLocked(
-				(*bat).GetVectorByName(objectio.TombstoneAttr_CommitTs_Attr), selection.MaxRow, mp); err != nil {
+				(*bat).Vecs[pos], selection.MaxRow, mp); err != nil {
 				return
 			}
 		}
@@ -525,7 +544,7 @@ func (node *memoryNode) CollectObjectTombstoneInRange(
 	ctx context.Context,
 	start, end types.TS,
 	objID *types.Objectid,
-	bat **batch.BatchWithAttr,
+	bat **batch.BatchWithDeletes,
 	mp *mpool.MPool,
 	vpool *containers.VectorPool,
 ) (err error) {
@@ -543,10 +562,10 @@ func (node *memoryNode) CollectObjectTombstoneInRange(
 	defer containers.ReleaseVector(commitTSVec)
 	defer containers.ReleaseVector(abort)
 	rowIDs := vector.MustFixedColWithTypeCheck[types.Rowid](
-		node.data.GetVectorByName(objectio.TombstoneAttr_Rowid_Attr))
+		node.data.Vecs[objectio.TombstoneAttr_Rowid_Idx])
 	commitTSs := vector.MustFixedColWithTypeCheck[types.TS](commitTSVec)
 	aborts := vector.MustFixedColWithTypeCheck[bool](abort)
-	pkVec := node.data.GetVectorByName(objectio.TombstoneAttr_PK_Attr)
+	pkVec := node.data.Vecs[objectio.TombstoneAttr_PK_Idx]
 	selectedOffset := 0
 	for i := selection.MinRow; i < selection.MaxRow; i++ {
 		if !selection.Contains(i) {
@@ -584,7 +603,7 @@ func (node *memoryNode) FillBlockTombstones(
 		// blk.RUnlock()
 		return err
 	}
-	rowIDVec := node.data.GetVectorByName(objectio.TombstoneAttr_Rowid_Attr)
+	rowIDVec := node.data.Vecs[objectio.TombstoneAttr_Rowid_Idx]
 	rowIDs := vector.MustFixedColWithTypeCheck[types.Rowid](rowIDVec)
 	for i := 0; i < int(selection.MaxRow); i++ {
 		if !selection.Contains(uint32(i)) {

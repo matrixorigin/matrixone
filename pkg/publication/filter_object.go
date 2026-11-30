@@ -321,7 +321,7 @@ func (am *AObjectMap) Range(f func(upstreamID string, mapping *AObjectMapping)) 
 // If found, replace the segment ID in rowid with the downstream object's segment ID
 func rewriteTombstoneRowids(
 	ctx context.Context,
-	bat *batch.BatchWithAttr,
+	bat *batch.BatchWithDeletes,
 	aobjectMap *AObjectMap,
 	mp *mpool.MPool,
 ) error {

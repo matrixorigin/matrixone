@@ -294,15 +294,15 @@ func (blk *TimedSliceBlock[R]) Close() {
 }
 
 type BatchBlock struct {
-	*batch.BatchWithAttr
+	*batch.BatchWithDeletes
 	ID uint64
 }
 
-func NewBatchBlock(id uint64, attrs []string, colTypes []types.Type, opts containers.Options) *BatchBlock {
-	bat := containers.BuildBatch(attrs, colTypes, opts)
+func NewBatchBlock(id uint64, colTypes []types.Type, opts containers.Options) *BatchBlock {
+	bat := containers.BuildBatch(colTypes, opts)
 	block := &BatchBlock{
-		BatchWithAttr: bat,
-		ID:            id,
+		BatchWithDeletes: bat,
+		ID:               id,
 	}
 	return block
 }

@@ -37,14 +37,14 @@ import (
 type hybridScanObject struct {
 	data.Object
 	scans   int
-	partial *batch.BatchWithAttr
+	partial *batch.BatchWithDeletes
 	scanErr error
 	fillErr error
 }
 
 func (o *hybridScanObject) Scan(
 	_ context.Context,
-	bat **batch.BatchWithAttr,
+	bat **batch.BatchWithDeletes,
 	_ txnif.TxnReader,
 	_ any,
 	_ uint16,
@@ -92,11 +92,11 @@ func addHybridScanObject(
 	return id
 }
 
-func partialScanBatch(mp *mpool.MPool) *batch.BatchWithAttr {
-	bat := batch.NewBatchWithAttr(0)
+func partialScanBatch(mp *mpool.MPool) *batch.BatchWithDeletes {
+	bat := batch.NewBatchWithDeletes(0)
 	values := containers.MakeVector(types.T_int64.ToType(), mp)
 	values.MustAppendValue(int64(1), false)
-	bat.AddVector("value", values)
+	bat.AddVector(values)
 	return bat
 }
 
@@ -111,7 +111,7 @@ func TestHybridScanByBlockClosesBatchWhenScanFails(t *testing.T) {
 	id := addHybridScanObject(t, table, obj, false)
 	blkID := objectio.NewBlockidWithObjectID(&id, 0)
 
-	var bat *batch.BatchWithAttr
+	var bat *batch.BatchWithDeletes
 	err := HybridScanByBlock(context.Background(), table, nil, &bat, table.GetLastestSchema(false), []int{0}, &blkID, mp)
 	require.EqualError(t, err, "injected scan failure")
 	require.Nil(t, bat)
@@ -130,7 +130,7 @@ func TestHybridScanByBlockClosesBatchWhenTombstonesFail(t *testing.T) {
 	addHybridScanObject(t, table, &hybridScanObject{fillErr: errors.New("injected tombstone failure")}, true)
 	blkID := objectio.NewBlockidWithObjectID(&id, 0)
 
-	var bat *batch.BatchWithAttr
+	var bat *batch.BatchWithDeletes
 	err := HybridScanByBlock(
 		context.Background(), table, txnbase.MockTxnReaderWithNow(), &bat,
 		table.GetLastestSchema(false), []int{0}, &blkID, mp,

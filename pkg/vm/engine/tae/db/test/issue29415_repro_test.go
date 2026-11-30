@@ -142,7 +142,6 @@ func runReplayPromotionLateSettings(t *testing.T, tc replayPromotionCase) {
 			encoded, err := types.EncodeJson(jsonValue)
 			require.NoError(t, err)
 			bat := containers.BuildBatch(
-				[]string{"account_id", "tid", "version", "settings", "extra_info"},
 				[]types.Type{types.T_uint32.ToType(), types.T_uint64.ToType(), types.T_uint32.ToType(), types.T_json.ToType(), types.T_varchar.ToType()},
 				containers.Options{},
 			)

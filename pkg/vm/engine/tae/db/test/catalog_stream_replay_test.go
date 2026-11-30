@@ -71,7 +71,7 @@ func TestCatalogReplayStreamsPersistedSystemTables(t *testing.T) {
 			require.NoError(t, e)
 			if i == tableCount-1 {
 				bat := testutils.MockSchemaBatch(schema, 1)
-				savedKey = vector.GetFixedAtNoTypeCheck[int32](bat.GetVectorByName("mock_0"), 0)
+				savedKey = vector.GetFixedAtNoTypeCheck[int32](bat.Vecs[0], 0)
 				e = rel.Append(ctx, bat)
 				bat.Close()
 				require.NoError(t, e)
@@ -102,11 +102,11 @@ func TestCatalogReplayStreamsPersistedSystemTables(t *testing.T) {
 	colTable, err := catDB.GetTableEntryByID(pkgcatalog.MO_COLUMNS_ID)
 	require.NoError(t, err)
 	countColumns := func(readTxn txnif.AsyncTxn) (int, int, error) {
-		blocks := make(map[*batch.BatchWithAttr]struct{})
+		blocks := make(map[*batch.BatchWithDeletes]struct{})
 		visible := 0
-		err := tables.ScanSysTable(ctx, colTable, readTxn, func(b *batch.BatchWithAttr, row int) error {
+		err := tables.ScanSysTable(ctx, colTable, readTxn, func(b *batch.BatchWithDeletes, row int) error {
 			blocks[b] = struct{}{}
-			if b.GetVectorByName(pkgcatalog.SystemColAttr_DBName).GetStringAt(row) == "stream_replay" {
+			if b.Vecs[catalog.SystemColumnSchema.GetColIdx(pkgcatalog.SystemColAttr_DBName)].GetStringAt(row) == "stream_replay" {
 				visible++
 			}
 			return nil
@@ -122,12 +122,12 @@ func TestCatalogReplayStreamsPersistedSystemTables(t *testing.T) {
 	require.Equal(t, tableCount*(columns+1), oldColumns)
 	require.NoError(t, oldSnapshot.Commit(ctx))
 	visitError := errors.New("stop visiting")
-	err = tables.ScanSysTable(ctx, colTable, txn, func(*batch.BatchWithAttr, int) error { return visitError })
+	err = tables.ScanSysTable(ctx, colTable, txn, func(*batch.BatchWithDeletes, int) error { return visitError })
 	require.ErrorIs(t, err, visitError)
 	cancelled, cancelScan := context.WithCancelCause(ctx)
 	cancelCause := errors.New("replay cancelled")
 	cancelScan(cancelCause)
-	err = tables.ScanSysTable(cancelled, colTable, txn, func(*batch.BatchWithAttr, int) error {
+	err = tables.ScanSysTable(cancelled, colTable, txn, func(*batch.BatchWithDeletes, int) error {
 		t.Fatal("visitor invoked after cancellation")
 		return nil
 	})

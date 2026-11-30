@@ -613,11 +613,11 @@ func (m *TNUsageMemo) EstablishFromCKPs() {
 
 // the returned order:
 // [account_id_vec, db_id_vec, tbl_id_vec, size_vec]
-func getStorageUsageBatVectors(bat *batch.BatchWithAttr) []*vector.Vector {
-	accIDVec := bat.GetVectorByName(pkgcatalog.SystemColAttr_AccID)
-	dbIDVec := bat.GetVectorByName(SnapshotAttr_DBID)
-	tblIDVec := bat.GetVectorByName(SnapshotAttr_TID)
-	sizeVec := bat.GetVectorByName(CheckpointMetaAttr_ObjectSize)
+func getStorageUsageBatVectors(bat *batch.BatchWithDeletes) []*vector.Vector {
+	accIDVec := respVector(bat, StorageUsageSchema, pkgcatalog.SystemColAttr_AccID)
+	dbIDVec := respVector(bat, StorageUsageSchema, SnapshotAttr_DBID)
+	tblIDVec := respVector(bat, StorageUsageSchema, SnapshotAttr_TID)
+	sizeVec := respVector(bat, StorageUsageSchema, CheckpointMetaAttr_ObjectSize)
 
 	return []*vector.Vector{
 		accIDVec, dbIDVec, tblIDVec, nil, sizeVec,

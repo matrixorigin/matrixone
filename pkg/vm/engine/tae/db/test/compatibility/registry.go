@@ -105,7 +105,7 @@ func (pc PrepareCase) GetSchema(t *testing.T) *catalog.Schema {
 	return schema
 }
 
-func (pc PrepareCase) GetBatch(t *testing.T) *batch.BatchWithAttr {
+func (pc PrepareCase) GetBatch(t *testing.T) *batch.BatchWithDeletes {
 	schema := pc.GetSchema(t)
 	bat := testutils.MockSchemaBatch(schema, pc.batchSize)
 	return bat

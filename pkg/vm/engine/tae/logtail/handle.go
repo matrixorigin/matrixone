@@ -73,11 +73,11 @@ import (
 	"slices"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
-	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
@@ -185,13 +185,14 @@ type TableLogtailRespBuilder struct {
 	ctx context.Context
 	*catalog.LoopProcessor
 	start, end         types.TS
+	tbl                *catalog.TableEntry
 	did, tid           uint64
 	dname, tname       string
 	checkpoint         string
-	dataMetaBatch      *batch.BatchWithAttr
-	tombstoneMetaBatch *batch.BatchWithAttr
-	dataInsBatches     map[uint32]*batch.BatchWithAttr // schema version -> data batch
-	dataDelBatches     map[uint32]*batch.BatchWithAttr
+	dataMetaBatch      *batch.BatchWithDeletes
+	tombstoneMetaBatch *batch.BatchWithDeletes
+	dataInsBatches     map[uint32]*batch.BatchWithDeletes // schema version -> data batch
+	dataDelBatches     map[uint32]*batch.BatchWithDeletes
 }
 
 func NewTableLogtailRespBuilder(ctx context.Context, ckp string, start, end types.TS, tbl *catalog.TableEntry) *TableLogtailRespBuilder {
@@ -205,13 +206,14 @@ func NewTableLogtailRespBuilder(ctx context.Context, ckp string, start, end type
 	b.ObjectFn = b.VisitObj
 	b.TombstoneFn = b.VisitObj
 
+	b.tbl = tbl
 	b.did = tbl.GetDB().GetID()
 	b.tid = tbl.ID
 	b.dname = tbl.GetDB().GetName()
 	b.tname = tbl.GetLastestSchemaLocked(false).Name
 
-	b.dataInsBatches = make(map[uint32]*batch.BatchWithAttr)
-	b.dataDelBatches = make(map[uint32]*batch.BatchWithAttr)
+	b.dataInsBatches = make(map[uint32]*batch.BatchWithDeletes)
+	b.dataDelBatches = make(map[uint32]*batch.BatchWithDeletes)
 	b.dataMetaBatch = makeRespBatchFromSchema(ObjectInfoSchema, common.LogtailAllocator)
 	b.tombstoneMetaBatch = makeRespBatchFromSchema(ObjectInfoSchema, common.LogtailAllocator)
 	return b
@@ -250,7 +252,7 @@ func (b *TableLogtailRespBuilder) VisitObj(e *catalog.ObjectEntry) error {
 }
 
 func (b *TableLogtailRespBuilder) visitObjMeta(e *catalog.ObjectEntry) (bool, error) {
-	var destBatch *batch.BatchWithAttr
+	var destBatch *batch.BatchWithDeletes
 	if e.IsTombstone {
 		destBatch = b.tombstoneMetaBatch
 	} else {
@@ -269,7 +271,7 @@ func (b *TableLogtailRespBuilder) visitObjMeta(e *catalog.ObjectEntry) (bool, er
 }
 
 func (b *TableLogtailRespBuilder) visitObjData(e *catalog.ObjectEntry) error {
-	var destBatches map[uint32]*batch.BatchWithAttr
+	var destBatches map[uint32]*batch.BatchWithDeletes
 	if e.IsTombstone {
 		destBatches = b.dataDelBatches
 	} else {
@@ -278,43 +280,49 @@ func (b *TableLogtailRespBuilder) visitObjData(e *catalog.ObjectEntry) error {
 	return tables.RangeScanInMemoryByObject(b.ctx, e, destBatches, b.start, b.end, common.LogtailAllocator)
 }
 
-func visitObject(batch *batch.BatchWithAttr, entry *catalog.ObjectEntry, txnMVCCNode *txnbase.TxnMVCCNode, create bool, push bool, committs types.TS) error {
+func visitObject(batch *batch.BatchWithDeletes, entry *catalog.ObjectEntry, txnMVCCNode *txnbase.TxnMVCCNode, create bool, push bool, committs types.TS) error {
 	// refer to ObjectInfoAttr for batch schema
 	if !push {
 		committs = txnMVCCNode.End
 		// createAt and deleteAt for pull
-		if err := entry.EntryMVCCNode.AppendObjectTuple(batch, create); err != nil {
+		if err := entry.EntryMVCCNode.AppendObjectTuple(
+			batch.Vecs[respColumns+ObjectInfo_CreateAt_Idx], batch.Vecs[respColumns+ObjectInfo_DeleteAt_Idx], create); err != nil {
 			return err
 		}
 	} else {
 		// createAt and deleteAt for push
-		if err := entry.EntryMVCCNode.AppendTupleWithCommitTS(batch, committs); err != nil {
+		if err := entry.EntryMVCCNode.AppendTupleWithCommitTS(
+			batch.Vecs[respColumns+ObjectInfo_CreateAt_Idx], batch.Vecs[respColumns+ObjectInfo_DeleteAt_Idx], committs); err != nil {
 			return err
 		}
 	}
 	// two padding columns
-	rowIDs := batch.GetVectorByName(catalog.PhyAddrColumnName)
+	rowIDs := batch.Vecs[respRowID]
 	if err := vector.AppendFixed(rowIDs, types.Rowid{}, false, rowIDs.MPool()); err != nil {
 		return err
 	}
-	commitTSs := batch.GetVectorByName(objectio.DefaultCommitTS_Attr)
+	commitTSs := batch.Vecs[respCommitTS]
 	if err := vector.AppendFixed(commitTSs, committs, false, commitTSs.MPool()); err != nil {
 		return err
 	}
-	dbIDs := batch.GetVectorByName(SnapshotAttr_DBID)
+	dbIDs := batch.Vecs[respColumns+ObjectInfo_DBID_Idx]
 	if err := vector.AppendFixed(dbIDs, entry.GetTable().GetDB().ID, false, dbIDs.MPool()); err != nil {
 		return err
 	}
-	tableIDs := batch.GetVectorByName(SnapshotAttr_TID)
+	tableIDs := batch.Vecs[respColumns+ObjectInfo_TID_Idx]
 	if err := vector.AppendFixed(tableIDs, entry.GetTable().ID, false, tableIDs.MPool()); err != nil {
 		return err
 	}
-	stats := batch.GetVectorByName(ObjectAttr_ObjectStats)
+	stats := batch.Vecs[respColumns+ObjectInfo_ObjectStats_Idx]
 	if err := vector.AppendBytes(stats, entry.ObjectMVCCNode.ObjectStats[:], false, stats.MPool()); err != nil {
 		return err
 	}
 	// start prepare and commit ts
-	return txnMVCCNode.AppendTupleWithCommitTS(batch, committs)
+	return txnMVCCNode.AppendTupleWithCommitTS(
+		batch.Vecs[respColumns+ObjectInfo_StartTS_Idx],
+		batch.Vecs[respColumns+ObjectInfo_PrepareTS_Idx],
+		batch.Vecs[respColumns+ObjectInfo_CommitTS_Idx],
+		committs)
 }
 
 type TableRespKind int
@@ -327,7 +335,7 @@ const (
 
 func (b *TableLogtailRespBuilder) BuildResp() (api.SyncLogTailResp, error) {
 	entries := make([]*api.Entry, 0)
-	tryAppendEntry := func(typ api.Entry_EntryType, kind TableRespKind, batch *batch.BatchWithAttr, version uint32) error {
+	tryAppendEntry := func(typ api.Entry_EntryType, kind TableRespKind, batch *batch.BatchWithDeletes, attrs []string, version uint32) error {
 		if batch == nil || batch.Length() == 0 {
 			return nil
 		}
@@ -337,17 +345,6 @@ func (b *TableLogtailRespBuilder) BuildResp() (api.SyncLogTailResp, error) {
 		}
 
 		tableName := b.tname
-		// switch kind {
-		// case TableRespKind_Data:
-		// 	logutil.Infof("[logtail] table data [%v] %d-%s-%d: %s", typ, b.tid, b.tname, version,
-		// 		DebugBatchToString("data", batch, false, zap.InfoLevel))
-		// case TableRespKind_DataMeta:
-		// 	logutil.Infof("[logtail] table data meta [%v] %d-%s: %s", typ, b.tid, b.tname,
-		// 		DebugBatchToString("object", batch, false, zap.InfoLevel))
-		// case TableRespKind_TombstoneMeta:
-		// 	logutil.Infof("[logtail] table tombstone meta [%v] %d-%s: %s", typ, b.tid, b.tname,
-		// 		DebugBatchToString("object", batch, false, zap.InfoLevel))
-		// }
 
 		entry := &api.Entry{
 			EntryType:    typ,
@@ -355,7 +352,7 @@ func (b *TableLogtailRespBuilder) BuildResp() (api.SyncLogTailResp, error) {
 			TableName:    tableName,
 			DatabaseId:   b.did,
 			DatabaseName: b.dname,
-			Attrs:        batch.Attrs,
+			Attrs:        attrs,
 			Bat:          bat,
 		}
 		entries = append(entries, entry)
@@ -363,10 +360,10 @@ func (b *TableLogtailRespBuilder) BuildResp() (api.SyncLogTailResp, error) {
 	}
 
 	empty := api.SyncLogTailResp{}
-	if err := tryAppendEntry(api.Entry_DataObject, TableRespKind_DataMeta, b.dataMetaBatch, 0); err != nil {
+	if err := tryAppendEntry(api.Entry_DataObject, TableRespKind_DataMeta, b.dataMetaBatch, respAttrs(ObjectInfoSchema), 0); err != nil {
 		return empty, err
 	}
-	if err := tryAppendEntry(api.Entry_TombstoneObject, TableRespKind_TombstoneMeta, b.tombstoneMetaBatch, 0); err != nil {
+	if err := tryAppendEntry(api.Entry_TombstoneObject, TableRespKind_TombstoneMeta, b.tombstoneMetaBatch, respAttrs(ObjectInfoSchema), 0); err != nil {
 		return empty, err
 	}
 	keys := make([]uint32, 0, len(b.dataInsBatches))
@@ -375,11 +372,15 @@ func (b *TableLogtailRespBuilder) BuildResp() (api.SyncLogTailResp, error) {
 	}
 	slices.Sort(keys)
 	for _, k := range keys {
-		bat, err := DataChangeToLogtailBatch(b.dataInsBatches[k])
+		schema := b.tbl.GetVersionSchema(k)
+		if schema == nil {
+			return empty, moerr.NewInternalErrorNoCtxf("table %d has no schema of version %d", b.tid, k)
+		}
+		bat, attrs, err := DataChangeToLogtailBatch(b.dataInsBatches[k], schema)
 		if err != nil {
 			return empty, err
 		}
-		if err := tryAppendEntry(api.Entry_Insert, TableRespKind_Data, bat, k); err != nil {
+		if err := tryAppendEntry(api.Entry_Insert, TableRespKind_Data, bat, attrs, k); err != nil {
 			return empty, err
 		}
 	}
@@ -387,7 +388,7 @@ func (b *TableLogtailRespBuilder) BuildResp() (api.SyncLogTailResp, error) {
 		panic(fmt.Sprintf("logic err, batch %v", b.dataDelBatches))
 	}
 	for _, bat := range b.dataDelBatches {
-		if err := tryAppendEntry(api.Entry_Delete, TableRespKind_Data, TombstoneChangeToLogtailBatch(bat), 0); err != nil {
+		if err := tryAppendEntry(api.Entry_Delete, TableRespKind_Data, TombstoneChangeToLogtailBatch(bat), tombstoneLogtailAttrs, 0); err != nil {
 			return empty, err
 		}
 	}

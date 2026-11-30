@@ -44,14 +44,14 @@ type ObjectAppender interface {
 		txn txnif.AsyncTxn) (
 		node txnif.AppendNode, created bool, n uint32, err error)
 	ReserveAppend(offset, rows uint32)
-	ApplyAppend(bat *batch.BatchWithAttr,
+	ApplyAppend(bat *batch.BatchWithDeletes,
 		txn txnif.AsyncTxn,
 	) (int, error)
-	ApplyAppendAt(bat *batch.BatchWithAttr, offset uint32,
+	ApplyAppendAt(bat *batch.BatchWithDeletes, offset uint32,
 		txn txnif.AsyncTxn,
 	) error
 	IsAppendable() bool
-	ReplayAppend(bat *batch.BatchWithAttr,
+	ReplayAppend(bat *batch.BatchWithDeletes,
 		txn txnif.AsyncTxn) (int, error)
 	Close()
 	PPString() string
@@ -59,7 +59,8 @@ type ObjectAppender interface {
 
 type ObjectReplayer interface {
 	OnReplayAppend(node txnif.AppendNode) (err error)
-	OnReplayAppendPayload(bat *batch.BatchWithAttr, offset uint32) (err error)
+	// OnReplayAppendPayload installs bat, whose columns attrs names.
+	OnReplayAppendPayload(bat *batch.BatchWithDeletes, attrs []string, offset uint32) (err error)
 }
 
 type Object interface {
@@ -78,7 +79,7 @@ type Object interface {
 	GetMeta() any
 
 	MakeAppender() (ObjectAppender, error)
-	ApplyDebugBatch(bat *batch.BatchWithAttr, txn txnif.AsyncTxn) (ans []txnif.TxnEntry, err error)
+	ApplyDebugBatch(bat *batch.BatchWithDeletes, txn txnif.AsyncTxn) (ans []txnif.TxnEntry, err error)
 
 	TryUpgrade() error
 
@@ -129,7 +130,7 @@ type Object interface {
 	Close()
 	Scan(
 		ctx context.Context,
-		bat **batch.BatchWithAttr,
+		bat **batch.BatchWithDeletes,
 		txn txnif.TxnReader,
 		readSchema any,
 		blkID uint16,
@@ -147,13 +148,13 @@ type Object interface {
 		ctx context.Context,
 		start, end types.TS,
 		objID *types.Objectid,
-		bat **batch.BatchWithAttr,
+		bat **batch.BatchWithDeletes,
 		mp *mpool.MPool,
 		vpool *containers.VectorPool,
 	) (err error)
 	ScanInMemory(
 		ctx context.Context,
-		batches map[uint32]*batch.BatchWithAttr,
+		batches map[uint32]*batch.BatchWithDeletes,
 		start, end types.TS,
 		mp *mpool.MPool,
 	) (err error)

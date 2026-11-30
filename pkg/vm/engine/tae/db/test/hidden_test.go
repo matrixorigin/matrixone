@@ -56,7 +56,7 @@ func TestHiddenWithPK1(t *testing.T) {
 		it := rel.MakeObjectIt(false)
 		for it.Next() {
 			blk := it.GetObject()
-			var view *batch.BatchWithAttr
+			var view *batch.BatchWithDeletes
 			err := blk.Scan(ctx, &view, 0, []int{schema.PhyAddrKey.Idx}, common.DefaultAllocator)
 			assert.NoError(t, err)
 			fp := blk.Fingerprint()
@@ -80,7 +80,7 @@ func TestHiddenWithPK1(t *testing.T) {
 	txn, rel = testutil.GetDefaultRelation(t, tae, schema.Name)
 	{
 		blk := testutil.GetOneObject(rel)
-		var view *batch.BatchWithAttr
+		var view *batch.BatchWithDeletes
 		err := blk.Scan(ctx, &view, 0, []int{schema.GetColIdx(catalog.PhyAddrColumnName)}, common.DefaultAllocator)
 		assert.NoError(t, err)
 		defer view.Close()
@@ -125,7 +125,7 @@ func TestHiddenWithPK1(t *testing.T) {
 		for it.Next() {
 			blk := it.GetObject()
 			for j := 0; j < blk.BlkCnt(); j++ {
-				var view *batch.BatchWithAttr
+				var view *batch.BatchWithDeletes
 				err := blk.Scan(ctx, &view, uint16(j), []int{schema.GetColIdx(catalog.PhyAddrColumnName)}, common.DefaultAllocator)
 				assert.NoError(t, err)
 				defer view.Close()
@@ -170,7 +170,7 @@ func TestHiddenWithPK1(t *testing.T) {
 			blk := it.GetObject()
 			objIdx++
 			for j := 0; j < blk.BlkCnt(); j++ {
-				var view *batch.BatchWithAttr
+				var view *batch.BatchWithDeletes
 				err := blk.Scan(ctx, &view, uint16(j), []int{schema.GetColIdx(catalog.PhyAddrColumnName)}, common.DefaultAllocator)
 				assert.NoError(t, err)
 				defer view.Close()
@@ -227,7 +227,7 @@ func TestHidden2(t *testing.T) {
 		blk := testutil.GetOneObject(rel)
 		var hidden containers.Vector
 		for _, def := range schema.ColDefs {
-			var view *batch.BatchWithAttr
+			var view *batch.BatchWithDeletes
 			err := blk.Scan(ctx, &view, 0, []int{def.Idx}, common.DefaultAllocator)
 			assert.NoError(t, err)
 			defer view.Close()
@@ -251,7 +251,7 @@ func TestHidden2(t *testing.T) {
 		}, nil)
 
 		for _, def := range schema.ColDefs {
-			var view *batch.BatchWithAttr
+			var view *batch.BatchWithDeletes
 			err := blk.HybridScan(ctx, &view, 0, []int{def.Idx}, common.DefaultAllocator)
 			assert.NoError(t, err)
 			defer view.Close()
@@ -267,7 +267,7 @@ func TestHidden2(t *testing.T) {
 		blk := testutil.GetOneObject(rel)
 		var hidden containers.Vector
 		for _, def := range schema.ColDefs {
-			var view *batch.BatchWithAttr
+			var view *batch.BatchWithDeletes
 			err := blk.Scan(ctx, &view, 0, []int{def.Idx}, common.DefaultAllocator)
 			assert.NoError(t, err)
 			defer view.Close()
@@ -317,7 +317,7 @@ func TestHidden2(t *testing.T) {
 		for it.Next() {
 			blk := it.GetObject()
 			for j := 0; j < blk.BlkCnt(); j++ {
-				var hidden *batch.BatchWithAttr
+				var hidden *batch.BatchWithDeletes
 				err := blk.HybridScan(ctx, &hidden, uint16(j), []int{schema.PhyAddrKey.Idx}, common.DefaultAllocator)
 				assert.NoError(t, err)
 				defer hidden.Close()
