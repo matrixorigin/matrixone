@@ -1302,7 +1302,7 @@ func buildDeletePlans(ctx CompilerContext, builder *QueryBuilder, bindCtx *BindC
 				if isUpdate {
 					return inputNodeID, nil
 				}
-				if delCtx.skipTargetDelete {
+				if delCtx.skipTargetDelete || delCtx.sourceTag != 0 {
 					if candidateTag == 0 {
 						return inputNodeID, nil
 					}

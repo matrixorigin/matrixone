@@ -92,6 +92,24 @@ func TestIssue33109ReplaceCascadeSetNullRuntime(t *testing.T) {
 			require.Equal(t, []gRow{{gid: n(100), pid: null}, {gid: n(101), pid: null}, {gid: n(200), pid: n(20)}}, got)
 		})
 
+		t.Run("cascade deletes overlapping set null rows", func(t *testing.T) {
+			mustExec(t, "create table mp (id int primary key)")
+			mustExec(t, "create table mc (id int primary key, p int, foreign key (p) references mp(id) on delete cascade)")
+			mustExec(t, "create table mg (gid int primary key, n int, d int, foreign key (n) references mc(id) on delete set null, foreign key (d) references mc(id) on delete cascade)")
+			mustExec(t, "insert into mp values (1), (2)")
+			mustExec(t, "insert into mc values (10, 1), (20, 2)")
+			mustExec(t, "insert into mg values (100, 10, 10), (101, 10, 20), (200, 20, 20)")
+			mustExec(t, "replace into mp values (1)")
+
+			other, err := sql.Open("mysql", dsn)
+			require.NoError(t, err)
+			defer other.Close()
+			require.Equal(t, []gRow{{gid: n(20), pid: n(2)}},
+				scan(t, other, "select id, p from issue_33109_rt.mc order by id", 2))
+			require.Equal(t, []gRow{{gid: n(101), pid: null, payload: n(20)}, {gid: n(200), pid: n(20), payload: n(20)}},
+				scan(t, other, "select gid, n, d from issue_33109_rt.mg order by gid", 3))
+		})
+
 		t.Run("composite secondary index on nulled column", func(t *testing.T) {
 			mustExec(t, "create table ip (id int primary key)")
 			mustExec(t, "create table ic (id int primary key, p int, foreign key (p) references ip(id) on delete cascade)")
