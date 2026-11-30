@@ -2070,12 +2070,13 @@ message UpdateUniqueCheck {
   bool not_null = 3;
 }
 
-// Operator-local expressions for effective rows in repeated upsert conflicts.
-// Relation 0 is the current target row, whose table-order slots are retained
-// by OldColList; relation 1 is the previous values in assignment-list order.
+// Upsert expressions read the current target in table order. For unchanged,
+// the second input holds previous assignment values; for immutable_key_assertion
+// it holds the original encoded key in slot 0.
 message OdkuFold {
   repeated Expr check_assertions = 1;
   Expr unchanged = 2;
+  // Sorted assignment slots for implicit ON UPDATE columns and their generated dependents.
   repeated int32 implicit_update_slots = 3;
   Expr immutable_key = 4;
   Expr immutable_key_assertion = 5;

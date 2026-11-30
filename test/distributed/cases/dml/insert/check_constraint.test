@@ -191,6 +191,27 @@ insert into check_fold_signed_zero values (1, 0, 1), (1, 0, 2)
 select count(*) as retained_negative_zero from check_fold_signed_zero
     where s = 1 and serial_full(x) = serial_full(cast('-0' as double));
 
+-- CHECK sees each effective representation before a later conflict or the write filter discards it.
+create table check_fold_image(
+    id int primary key, x double,
+    m timestamp default '2000-01-01 00:00:00' on update current_timestamp,
+    g tinyint generated always as(if(m = '2000-01-01 00:00:00', 0, if(x = 7, 256, 1))) stored,
+    constraint ck_zero check(serial_full(x) <> serial_full(cast('-0' as double)))
+);
+insert into check_fold_image(id, x) values (1, 0), (2, 7);
+insert into check_fold_image(id, x) values (3, 5), (1, cast('-0' as double)), (1, 0)
+    on duplicate key update x = values(x);
+insert into check_fold_image(id, x) values (4, 0), (4, cast('-0' as double)), (4, 0)
+    on duplicate key update x = values(x);
+insert into check_fold_image(id, x) values (1, cast('-0' as double)) on duplicate key update x = values(x);
+-- A no-op keeps the old timestamp, on which the generated cast is valid.
+insert into check_fold_image(id, x) values (2, 7), (2, 7) on duplicate key update x = values(x);
+insert into check_fold_image(id, x) values (2, 9) on duplicate key update g = default;
+-- Returning x to its original value still publishes the timestamp of the preceding change.
+insert into check_fold_image(id, x) values (1, 2), (1, 0) on duplicate key update x = values(x);
+insert into check_fold_image(id, x) values (1, 7) on duplicate key update x = values(x);
+select id, cast(x as signed) as x, g from check_fold_image order by id;
+
 -- A later duplicate cannot hide an intermediate generated-key move.
 create table check_fold_generated_key(
     id int primary key, x int, v int check(v >= 0),

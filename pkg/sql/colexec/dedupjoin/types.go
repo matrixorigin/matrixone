@@ -237,6 +237,7 @@ type container struct {
 
 	exprExecs []colexec.ExpressionExecutor
 	foldExecs []colexec.ExpressionExecutor
+	unchanged colexec.ExpressionExecutor
 
 	joinBat1 *batch.Batch
 	cfs1     []func(*vector.Vector, *vector.Vector, int64, int) error
@@ -244,8 +245,8 @@ type container struct {
 	joinBat2 *batch.Batch
 	cfs2     []func(*vector.Vector, *vector.Vector, int64, int) error
 
-	assignmentVecs []*vector.Vector
-	foldKey        *vector.Vector
+	staged  batch.Batch
+	foldKey *batch.Batch
 
 	evecs []evalVector
 	vecs  []*vector.Vector
@@ -379,7 +380,8 @@ func (dedupJoin *DedupJoin) ClearAllocationAccount(
 		len(dedupJoin.ctr.evecs) != 0 || len(dedupJoin.ctr.exprExecs) != 0 || len(dedupJoin.ctr.foldExecs) != 0 ||
 		dedupJoin.ctr.matched != nil || dedupJoin.ctr.captured != nil ||
 		len(dedupJoin.ctr.capturedVecs) != 0 || dedupJoin.ctr.rbat != nil ||
-		len(dedupJoin.ctr.buf) != 0 || len(dedupJoin.ctr.assignmentVecs) != 0 {
+		len(dedupJoin.ctr.buf) != 0 || len(dedupJoin.ctr.staged.Vecs) != 0 ||
+		dedupJoin.ctr.unchanged != nil || dedupJoin.ctr.foldKey != nil {
 		return mpool.ErrAllocationAccountInvariant
 	}
 	dedupJoin.allocationAccount = nil
@@ -499,6 +501,10 @@ func (ctr *container) cleanExprExecutor() {
 		}
 	}
 	ctr.exprExecs = nil
+	if ctr.unchanged != nil {
+		ctr.unchanged.Free()
+		ctr.unchanged = nil
+	}
 	for _, exec := range ctr.foldExecs {
 		exec.Free()
 	}
@@ -549,14 +555,9 @@ func (ctr *container) cleanBatch(proc *process.Process) {
 		ctr.joinBat2.Clean(proc.GetMPool())
 		ctr.joinBat2 = nil
 	}
-	for _, vec := range ctr.assignmentVecs {
-		if vec != nil {
-			vec.Free(proc.Mp())
-		}
-	}
-	ctr.assignmentVecs = nil
+	ctr.staged.Clean(proc.Mp())
 	if ctr.foldKey != nil {
-		ctr.foldKey.Free(proc.Mp())
+		ctr.foldKey.Clean(proc.Mp())
 		ctr.foldKey = nil
 	}
 }

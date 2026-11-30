@@ -15205,12 +15205,13 @@ func (m *UpdateUniqueCheck) GetNotNull() bool {
 	return false
 }
 
-// Operator-local expressions for effective rows in repeated upsert conflicts.
-// Relation 0 is the current target row, whose table-order slots are retained
-// by OldColList; relation 1 is the previous values in assignment-list order.
+// Upsert expressions read the current target in table order. For unchanged,
+// the second input holds previous assignment values; for immutable_key_assertion
+// it holds the original encoded key in slot 0.
 type OdkuFold struct {
-	CheckAssertions       []*Expr  `protobuf:"bytes,1,rep,name=check_assertions,json=checkAssertions,proto3" json:"check_assertions,omitempty"`
-	Unchanged             *Expr    `protobuf:"bytes,2,opt,name=unchanged,proto3" json:"unchanged,omitempty"`
+	CheckAssertions []*Expr `protobuf:"bytes,1,rep,name=check_assertions,json=checkAssertions,proto3" json:"check_assertions,omitempty"`
+	Unchanged       *Expr   `protobuf:"bytes,2,opt,name=unchanged,proto3" json:"unchanged,omitempty"`
+	// Sorted assignment slots for implicit ON UPDATE columns and their generated dependents.
 	ImplicitUpdateSlots   []int32  `protobuf:"varint,3,rep,packed,name=implicit_update_slots,json=implicitUpdateSlots,proto3" json:"implicit_update_slots,omitempty"`
 	ImmutableKey          *Expr    `protobuf:"bytes,4,opt,name=immutable_key,json=immutableKey,proto3" json:"immutable_key,omitempty"`
 	ImmutableKeyAssertion *Expr    `protobuf:"bytes,5,opt,name=immutable_key_assertion,json=immutableKeyAssertion,proto3" json:"immutable_key_assertion,omitempty"`

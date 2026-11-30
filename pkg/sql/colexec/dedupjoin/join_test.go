@@ -154,7 +154,7 @@ func TestDedupUpdateOwnsAssignmentsWhenGenerationFails(t *testing.T) {
 	wantErr := errors.New("injected generated expression failure")
 	ctr.exprExecs = []colexec.ExpressionExecutor{assignment, failingGeneratedUpdate{err: wantErr}}
 
-	require.ErrorIs(t, arg.applyUpdate(proc, 1, false), wantErr)
+	require.ErrorIs(t, arg.applyUpdate(proc, 1), wantErr)
 	require.NotSame(t, ctr.joinBat1.Vecs[0], ctr.joinBat2.Vecs[0])
 	require.Equal(t, int32(11), vector.GetFixedAtNoTypeCheck[int32](ctr.joinBat1.Vecs[0], 0))
 	require.Equal(t, int32(14), vector.GetFixedAtNoTypeCheck[int32](ctr.joinBat1.Vecs[1], 0))
@@ -208,6 +208,8 @@ func TestDedupFoldChecksOnlyEffectiveRows(t *testing.T) {
 				},
 			}
 			account := installTestAllocation(t, arg)
+			arg.Conditions = [][]*plan.Expr{{x}}
+			require.NoError(t, arg.Prepare(proc))
 			src := batch.NewWithSize(2)
 			defer src.Clean(proc.Mp())
 			defer arg.Free(proc, false, nil)
@@ -219,8 +221,6 @@ func TestDedupFoldChecksOnlyEffectiveRows(t *testing.T) {
 			ctr.joinBat1, ctr.cfs1 = colexec.NewJoinBatch(src, proc.Mp())
 			ctr.joinBat2, ctr.cfs2 = colexec.NewJoinBatch(src, proc.Mp())
 			require.NoError(t, colexec.SetJoinBatchValues(ctr.joinBat1, src, 0, 1, ctr.cfs1))
-			ctr.exprExecs, err = hashbuild.NewExpressionExecutors(proc, arg.UpdateColExprList, account)
-			require.NoError(t, err)
 			err = arg.foldUpdates(proc, tc.rows, tc.fresh)
 			if tc.wantError {
 				require.True(t, moerr.IsMoErrCode(err, moerr.ErrConstraintViolation), "%v", err)

@@ -161,9 +161,13 @@ func (dedupJoin *DedupJoin) Prepare(proc *process.Process) (err error) {
 		}
 	}
 	if newUpdateExecs {
+		exprs := dedupJoin.UpdateColExprList
+		if unchanged := dedupJoin.OdkuFold.GetUnchanged(); unchanged != nil {
+			exprs = append(slices.Clone(exprs), unchanged)
+		}
 		updateExecs, err = hashbuild.NewExpressionExecutors(
 			proc,
-			dedupJoin.UpdateColExprList,
+			exprs,
 			dedupJoin.allocationAccount,
 		)
 		if err != nil {
@@ -182,7 +186,11 @@ func (dedupJoin *DedupJoin) Prepare(proc *process.Process) (err error) {
 		dedupJoin.ctr.evecs = evecs
 	}
 	if newUpdateExecs {
-		dedupJoin.ctr.exprExecs = updateExecs
+		n := len(dedupJoin.UpdateColExprList)
+		dedupJoin.ctr.exprExecs = updateExecs[:n]
+		if len(updateExecs) > n {
+			dedupJoin.ctr.unchanged = updateExecs[n]
+		}
 	}
 	return err
 }
@@ -827,23 +835,21 @@ func (ctr *container) finalize(ap *DedupJoin, proc *process.Process) error {
 	return nil
 }
 
-// A repeated group can discard row images before the final write filter.
+// foldUpdates checks rows that another conflict is about to replace. The plan
+// checks the emitted row before its no-op filter, including singleton groups.
 func (dedupJoin *DedupJoin) foldUpdates(proc *process.Process, sels []int32, startsWithInsert bool) error {
 	ctr := &dedupJoin.ctr
 	fold := dedupJoin.OdkuFold
 	var inputs []*batch.Batch
-	var previous *batch.Batch
-	var checks []colexec.ExpressionExecutor
-	var unchanged colexec.ExpressionExecutor
-	var keySnapshot, keyAssertion colexec.ExpressionExecutor
-	if fold != nil && (startsWithInsert || len(sels) > 1) {
+	var checks, updateChecks []colexec.ExpressionExecutor
+	checkRows := len(fold.GetCheckAssertions()) > 0 && (startsWithInsert || len(sels) > 1)
+	checkKeys := fold.GetImmutableKey() != nil && len(sels) > 1
+	if checkRows || checkKeys {
+		inputs = []*batch.Batch{ctr.joinBat1}
 		if ctr.foldExecs == nil {
-			exprs := slices.Clone(fold.CheckAssertions)
-			if fold.Unchanged != nil {
-				exprs = append(exprs, fold.Unchanged)
-			}
+			exprs := fold.CheckAssertions
 			if fold.ImmutableKey != nil {
-				exprs = append(exprs, fold.ImmutableKey, fold.ImmutableKeyAssertion)
+				exprs = append(slices.Clone(exprs), fold.ImmutableKeyAssertion, fold.ImmutableKey)
 			}
 			execs, err := hashbuild.NewExpressionExecutors(proc, exprs, dedupJoin.allocationAccount)
 			if err != nil {
@@ -851,118 +857,50 @@ func (dedupJoin *DedupJoin) foldUpdates(proc *process.Process, sels []int32, sta
 			}
 			ctr.foldExecs = execs
 		}
-		checks = ctr.foldExecs[:len(fold.CheckAssertions)]
-		previous = &batch.Batch{}
-		previous.SetRowCount(1)
-		inputs = []*batch.Batch{ctr.joinBat1, previous}
-		if fold.Unchanged != nil {
-			unchanged = ctr.foldExecs[len(checks)]
+		updateChecks = ctr.foldExecs[:len(fold.CheckAssertions)]
+		if startsWithInsert {
+			checks = updateChecks
 		}
-		keyIndex := len(checks)
-		if fold.Unchanged != nil {
-			keyIndex++
-		}
-		if fold.ImmutableKey != nil {
-			keySnapshot = ctr.foldExecs[keyIndex]
-			keyAssertion = ctr.foldExecs[keyIndex+1]
+		if checkKeys {
 			if ctr.foldKey == nil {
-				var err error
-				ctr.foldKey, err = dedupJoin.newResultVector(types.T_varchar.ToType())
+				vec, err := dedupJoin.newResultVector(types.T_varchar.ToType())
 				if err != nil {
 					return err
 				}
+				ctr.foldKey = &batch.Batch{Vecs: []*vector.Vector{vec}}
+				ctr.foldKey.SetRowCount(1)
 			}
-			key, err := keySnapshot.Eval(proc, []*batch.Batch{ctr.joinBat1, ctr.joinBat2}, nil)
+			snapshot := ctr.foldExecs[len(updateChecks)+1]
+			key, err := snapshot.Eval(proc, inputs, nil)
 			if err != nil {
 				return err
 			}
-			ctr.foldKey.CleanOnlyData()
-			if err := ctr.foldKey.UnionOne(key, 0, proc.Mp()); err != nil {
+			original := ctr.foldKey.Vecs[0]
+			original.CleanOnlyData()
+			if err := original.UnionOne(key, 0, proc.Mp()); err != nil {
 				return err
 			}
-			previous.Vecs = make([]*vector.Vector, len(dedupJoin.UpdateColIdxList)+1)
-			previous.Vecs[len(dedupJoin.UpdateColIdxList)] = ctr.foldKey
-		}
-		if startsWithInsert {
-			if err := checkFoldedRow(proc, inputs, checks); err != nil {
-				return err
-			}
+			inputs = append(inputs, ctr.foldKey)
+			updateChecks = ctr.foldExecs[:len(updateChecks)+1]
 		}
 	}
 	for _, sel := range sels {
-		if err := dedupJoin.applyUpdate(proc, uint64(sel), unchanged != nil); err != nil {
-			return err
-		}
-		if unchanged != nil {
-			if keyAssertion == nil {
-				previous.Vecs = ctr.assignmentVecs
-			} else {
-				copy(previous.Vecs, ctr.assignmentVecs)
-				previous.Vecs[len(dedupJoin.UpdateColIdxList)] = ctr.foldKey
-			}
-			result, err := unchanged.Eval(proc, inputs, nil)
-			if err != nil {
-				return err
-			}
-			if vector.GetFixedAtNoTypeCheck[bool](result, 0) {
-				// Preserve the user's evaluated values, but a no-op must not publish
-				// implicit ON UPDATE values or generated values derived from them.
-				for _, slot := range fold.ImplicitUpdateSlots {
-					pos := dedupJoin.UpdateColIdxList[slot]
-					ctr.joinBat1.Vecs[pos], ctr.assignmentVecs[slot] = ctr.assignmentVecs[slot], ctr.joinBat1.Vecs[pos]
-				}
-				if err := dedupJoin.recomputeGenerated(proc); err != nil {
-					return err
-				}
-				if keyAssertion != nil {
-					if _, err := keyAssertion.Eval(proc, inputs, nil); err != nil {
-						return err
-					}
-				}
-				continue
-			}
-		}
-		if err := checkFoldedRow(proc, inputs, checks); err != nil {
-			return err
-		}
-		if keyAssertion != nil {
-			if _, err := keyAssertion.Eval(proc, inputs, nil); err != nil {
+		for _, check := range checks {
+			if _, err := check.Eval(proc, inputs, nil); err != nil {
 				return err
 			}
 		}
-	}
-	return nil
-}
-
-func (dedupJoin *DedupJoin) recomputeGenerated(proc *process.Process) error {
-	ctr := &dedupJoin.ctr
-	inputs := []*batch.Batch{ctr.joinBat1, ctr.joinBat2}
-	assignments := len(ctr.exprExecs) - int(dedupJoin.GeneratedColCount)
-	for i, exec := range ctr.exprExecs[assignments:] {
-		pos := dedupJoin.UpdateColIdxList[assignments+i]
-		vec, err := exec.Eval(proc, inputs, nil)
-		if err != nil {
+		if err := dedupJoin.applyUpdate(proc, uint64(sel)); err != nil {
 			return err
 		}
-		if err := ctr.cfs1[pos](ctr.joinBat1.Vecs[pos], vec, 0, 1); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func checkFoldedRow(proc *process.Process, inputs []*batch.Batch, checks []colexec.ExpressionExecutor) error {
-	for _, check := range checks {
-		if _, err := check.Eval(proc, inputs, nil); err != nil {
-			return err
-		}
+		checks = updateChecks
 	}
 	return nil
 }
 
 // applyUpdate folds one incoming row into the owned target row. Assignment
 // executors may borrow from either join input or reuse their previous result.
-func (dedupJoin *DedupJoin) applyUpdate(proc *process.Process, incoming uint64, preservePrevious bool) error {
+func (dedupJoin *DedupJoin) applyUpdate(proc *process.Process, incoming uint64) error {
 	ctr := &dedupJoin.ctr
 	batchIdx, rowIdx := incoming/colexec.DefaultBatchSize, incoming%colexec.DefaultBatchSize
 	if err := colexec.SetJoinBatchValues(ctr.joinBat2, ctr.batches[batchIdx], int64(rowIdx), 1, ctr.cfs2); err != nil {
@@ -972,11 +910,11 @@ func (dedupJoin *DedupJoin) applyUpdate(proc *process.Process, incoming uint64, 
 	inputs := []*batch.Batch{ctr.joinBat1, ctr.joinBat2}
 	assignments := len(ctr.exprExecs) - int(dedupJoin.GeneratedColCount)
 	scratchSize := assignments
-	if preservePrevious {
+	if ctr.unchanged != nil {
 		scratchSize = len(ctr.exprExecs)
 	}
-	if scratchSize > len(ctr.assignmentVecs) {
-		ctr.assignmentVecs = slices.Grow(ctr.assignmentVecs, scratchSize-len(ctr.assignmentVecs))[:scratchSize]
+	if scratchSize > len(ctr.staged.Vecs) {
+		ctr.staged.Vecs = slices.Grow(ctr.staged.Vecs, scratchSize-len(ctr.staged.Vecs))[:scratchSize]
 	}
 	for i, exec := range ctr.exprExecs[:assignments] {
 		vec, err := exec.Eval(proc, inputs, nil)
@@ -988,40 +926,77 @@ func (dedupJoin *DedupJoin) applyUpdate(proc *process.Process, incoming uint64, 
 		}
 	}
 	for i, pos := range dedupJoin.UpdateColIdxList[:assignments] {
-		ctr.joinBat1.Vecs[pos], ctr.assignmentVecs[i] = ctr.assignmentVecs[i], ctr.joinBat1.Vecs[pos]
+		ctr.joinBat1.Vecs[pos], ctr.staged.Vecs[i] = ctr.staged.Vecs[i], ctr.joinBat1.Vecs[pos]
 	}
 
-	// Generated columns refer to the published assignments and earlier generated
-	// columns. Each owns a separate destination slot and cannot reference itself.
-	for i, exec := range ctr.exprExecs[assignments:] {
-		pos := dedupJoin.UpdateColIdxList[assignments+i]
-		vec, err := exec.Eval(proc, inputs, nil)
+	// Independent generated columns participate in the change comparison.
+	// Columns derived from an implicit value must wait for its final value.
+	slots := dedupJoin.OdkuFold.GetImplicitUpdateSlots()
+	firstGenerated, _ := slices.BinarySearch(slots, int32(assignments))
+	deferred := slots[firstGenerated:]
+	remaining := deferred
+	for slot := assignments; slot < len(ctr.exprExecs); slot++ {
+		if len(remaining) > 0 && int(remaining[0]) == slot {
+			remaining = remaining[1:]
+			continue
+		}
+		if err := dedupJoin.applyGenerated(proc, inputs, slot, ctr.unchanged != nil); err != nil {
+			return err
+		}
+	}
+	if ctr.unchanged != nil {
+		ctr.staged.SetRowCount(1)
+		inputs[1] = &ctr.staged
+		result, err := ctr.unchanged.Eval(proc, inputs, nil)
+		inputs[1] = ctr.joinBat2
 		if err != nil {
 			return err
 		}
-		if preservePrevious {
-			if err := dedupJoin.stageAssignment(assignments+i, vec); err != nil {
-				return err
+		if vector.GetFixedAtNoTypeCheck[bool](result, 0) {
+			// SQL equality can hide observable differences in explicit assignments.
+			// Restore only the implicit assignments.
+			for _, slot := range slots[:firstGenerated] {
+				pos := dedupJoin.UpdateColIdxList[slot]
+				ctr.joinBat1.Vecs[pos], ctr.staged.Vecs[slot] = ctr.staged.Vecs[slot], ctr.joinBat1.Vecs[pos]
 			}
-			ctr.joinBat1.Vecs[pos], ctr.assignmentVecs[assignments+i] = ctr.assignmentVecs[assignments+i], ctr.joinBat1.Vecs[pos]
-		} else if err := ctr.cfs1[pos](ctr.joinBat1.Vecs[pos], vec, 0, 1); err != nil {
+		}
+	}
+	for _, slot := range deferred {
+		if err := dedupJoin.applyGenerated(proc, inputs, int(slot), false); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+func (dedupJoin *DedupJoin) applyGenerated(proc *process.Process, inputs []*batch.Batch, slot int, preservePrevious bool) error {
+	ctr := &dedupJoin.ctr
+	vec, err := ctr.exprExecs[slot].Eval(proc, inputs, nil)
+	if err != nil {
+		return err
+	}
+	pos := dedupJoin.UpdateColIdxList[slot]
+	if !preservePrevious {
+		return ctr.cfs1[pos](ctr.joinBat1.Vecs[pos], vec, 0, 1)
+	}
+	if err := dedupJoin.stageAssignment(slot, vec); err != nil {
+		return err
+	}
+	ctr.joinBat1.Vecs[pos], ctr.staged.Vecs[slot] = ctr.staged.Vecs[slot], ctr.joinBat1.Vecs[pos]
+	return nil
+}
+
 func (dedupJoin *DedupJoin) stageAssignment(i int, result *vector.Vector) error {
 	ctr := &dedupJoin.ctr
 	pos := dedupJoin.UpdateColIdxList[i]
-	if ctr.assignmentVecs[i] == nil {
+	if ctr.staged.Vecs[i] == nil {
 		vec, err := dedupJoin.newResultVector(*ctr.joinBat1.Vecs[pos].GetType())
 		if err != nil {
 			return err
 		}
-		ctr.assignmentVecs[i] = vec
+		ctr.staged.Vecs[i] = vec
 	}
-	return ctr.cfs1[pos](ctr.assignmentVecs[i], result, 0, 1)
+	return ctr.cfs1[pos](ctr.staged.Vecs[i], result, 0, 1)
 }
 
 func (ctr *container) probe(bat *batch.Batch, ap *DedupJoin, proc *process.Process, analyzer process.Analyzer, result *vm.CallResult) error {
@@ -1131,7 +1106,7 @@ func (ctr *container) probe(bat *batch.Batch, ap *DedupJoin, proc *process.Proce
 					return err
 				}
 				if ctr.mp.HashOnUnique() {
-					if err := ap.applyUpdate(proc, vals[k]-1, false); err != nil {
+					if err := ap.applyUpdate(proc, vals[k]-1); err != nil {
 						return err
 					}
 				} else {

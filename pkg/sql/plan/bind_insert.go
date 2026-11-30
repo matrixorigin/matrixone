@@ -17,6 +17,7 @@ package plan
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -1628,41 +1629,11 @@ func (builder *QueryBuilder) buildInsertIgnoreFkFilter(
 	return lastNodeID, newTag, nil
 }
 
-// Exclude implicit ON UPDATE columns and their generated dependents when
-// deciding whether the user's assignments changed a row.
-func odkuCompareColumns(tableDef *TableDef, updates map[string]*Expr, autoUpdateCols map[string]bool, positions map[string]int32) []int32 {
-	noopSkipCols := make(map[string]bool, len(autoUpdateCols))
-	for name := range autoUpdateCols {
-		noopSkipCols[name] = true
-	}
-	for changed := true; changed; {
-		changed = false
-		for _, col := range tableDef.Cols {
-			if col.GeneratedCol == nil || noopSkipCols[col.Name] {
-				continue
-			}
-			for _, pos := range collectRefColPos(col.GeneratedCol.Expr) {
-				if int(pos) < len(tableDef.Cols) && noopSkipCols[tableDef.Cols[pos].Name] {
-					noopSkipCols[col.Name] = true
-					changed = true
-					break
-				}
-			}
-		}
-	}
-	var cols []int32
-	for i, col := range tableDef.Cols {
-		if col.Hidden || col.Name == catalog.Row_ID || noopSkipCols[col.Name] || updates[col.Name] == nil {
-			continue
-		}
-		if _, ok := positions[tableDef.Name+"."+col.Name]; ok {
-			cols = append(cols, int32(i))
-		}
-	}
-	return cols
-}
-
 func bindOdkuUnchanged(ctx context.Context, cols []int32, operands func(int32) (*Expr, *Expr)) *Expr {
+	// SET generated_col = DEFAULT can leave no explicit assignments to compare.
+	if len(cols) == 0 {
+		return makePlan2BoolConstExprWithType(true)
+	}
 	var unchanged *Expr
 	for _, col := range cols {
 		oldValue, newValue := operands(col)
@@ -1847,11 +1818,6 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			}
 			return 0, moerr.NewUnsupportedDML(builder.GetContext(), "update primary key on duplicate")
 		}
-	}
-
-	var compareCols []int32
-	if onDupAction == plan.Node_UPDATE {
-		compareCols = odkuCompareColumns(tableDef, updateExprs, autoUpdateCols, colName2Idx)
 	}
 
 	// Irregular-index (IVF/fulltext) maintenance source for plain INSERT/LOAD (no
@@ -2406,37 +2372,44 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 						dedupCtx.GeneratedColCount++
 					}
 				}
-				compareFoldRows := len(tableDef.Checks) > 0 || len(autoUpdateCols) > 0
-				if compareFoldRows || oldKey != nil {
+				if len(tableDef.Checks) > 0 || len(autoUpdateCols) > 0 || oldKey != nil {
 					fold := &plan.OdkuFold{}
-					if compareFoldRows {
-						fold.CheckAssertions, err = builder.bindCheckConstraintFilters(tableDef, 0,
-							func(_ string, pos int32) (int32, bool) { return pos, true }, false)
+					fold.CheckAssertions, err = builder.bindCheckConstraintFilters(tableDef, 0,
+						func(_ string, pos int32) (int32, bool) { return pos, true }, false)
+					if err != nil {
+						return 0, err
+					}
+					if len(autoUpdateCols) > 0 {
+						dependents, err := affectedGeneratedColumns(tableDef, slices.Collect(maps.Keys(autoUpdateCols)))
 						if err != nil {
 							return 0, err
 						}
-						assignmentSlots := make(map[int32]int32, len(dedupCtx.UpdateColIdxList))
-						for i, pos := range dedupCtx.UpdateColIdxList {
-							assignmentSlots[pos] = int32(i)
+						for _, pos := range dependents {
+							autoUpdateCols[tableDef.Cols[pos].Name] = true
 						}
-						fold.Unchanged = bindOdkuUnchanged(builder.GetContext(), compareCols, func(pos int32) (*Expr, *Expr) {
-							typ := tableDef.Cols[pos].Typ
-							return GetColExpr(typ, 1, assignmentSlots[pos]), GetColExpr(typ, 0, pos)
-						})
-						if fold.Unchanged != nil && len(autoUpdateCols) > 0 {
-							fold.ImplicitUpdateSlots = make([]int32, 0, len(autoUpdateCols))
-							for slot, pos := range dedupCtx.UpdateColIdxList {
-								if autoUpdateCols[tableDef.Cols[pos].Name] {
-									fold.ImplicitUpdateSlots = append(fold.ImplicitUpdateSlots, int32(slot))
-								}
+						var compareSlots, implicitSlots []int32
+						for slot, pos := range dedupCtx.UpdateColIdxList {
+							col := tableDef.Cols[pos]
+							if autoUpdateCols[col.Name] {
+								implicitSlots = append(implicitSlots, int32(slot))
+							} else if !col.Hidden {
+								compareSlots = append(compareSlots, int32(slot))
 							}
+						}
+						fold.Unchanged = bindOdkuUnchanged(builder.GetContext(), compareSlots, func(slot int32) (*Expr, *Expr) {
+							pos := dedupCtx.UpdateColIdxList[slot]
+							typ := tableDef.Cols[pos].Typ
+							return GetColExpr(typ, 1, slot), GetColExpr(typ, 0, pos)
+						})
+						if fold.Unchanged != nil {
+							fold.ImplicitUpdateSlots = implicitSlots
 						}
 					}
 					if oldKey != nil {
 						// The first fold input has the scan row's column order.
 						fold.ImmutableKey = DeepCopyExpr(oldKey)
 						replaceColRefTag(fold.ImmutableKey, scanTag, 0)
-						baseline := GetColExpr(fold.ImmutableKey.Typ, 1, int32(len(dedupCtx.UpdateColIdxList)))
+						baseline := GetColExpr(fold.ImmutableKey.Typ, 1, 0)
 						fold.ImmutableKeyAssertion, err = bindOdkuImmutableKeyAssertion(
 							builder.GetContext(), baseline, DeepCopyExpr(fold.ImmutableKey))
 						if err != nil {
@@ -2585,12 +2558,47 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		}
 	}
 
+	// Validate the emitted logical row before suppressing a zero-affected-row
+	// write. SQL equality does not imply equivalence for CHECK expressions.
+	if onDupAction == plan.Node_UPDATE {
+		lastNodeID, err = appendCheckConstraintPlan(builder, bindCtx, tableDef, lastNodeID, selectTag, colName2Idx, false)
+		if err != nil {
+			return 0, err
+		}
+	}
+
+	if oldKey != nil {
+		ctx := builder.GetContext()
+		rowID := tableDef.Name2ColIndex[catalog.Row_ID]
+		fresh, err := BindFuncExprImplByPlanExpr(ctx, "isnull", []*plan.Expr{
+			GetColExpr(tableDef.Cols[rowID].Typ, scanTag, rowID),
+		})
+		if err != nil {
+			return 0, err
+		}
+		initial, err := BindFuncExprImplByPlanExpr(ctx, "if", []*plan.Expr{fresh, incomingKey, oldKey})
+		if err != nil {
+			return 0, err
+		}
+		assert, err := bindOdkuImmutableKeyAssertion(ctx, initial, finalKey)
+		if err != nil {
+			return 0, err
+		}
+		lastNodeID = builder.appendDMLRowFilter(bindCtx, lastNodeID, []*plan.Expr{assert}, nil)
+	}
+
 	// ODKU no-op guard: drop rows where every column the update actually writes
 	// is NULL-safe-equal between the old image (scanTag) and the final written
 	// value the dedup-update join materialized into the new image (selectTag).
 	// MySQL returns affected-rows=0 for such rows.
 	// Placed before the final PROJECT so scanTag columns survive column remapping.
 	if onDupAction == plan.Node_UPDATE {
+		var compareCols []int32
+		for i, col := range tableDef.Cols {
+			if !col.Hidden && col.Name != catalog.Row_ID && updateExprs[col.Name] != nil {
+				compareCols = append(compareCols, int32(i))
+			}
+		}
 		allColsEqual := bindOdkuUnchanged(builder.GetContext(), compareCols, func(pos int32) (*Expr, *Expr) {
 			col := tableDef.Cols[pos]
 			return GetColExpr(col.Typ, scanTag, pos),
@@ -2623,26 +2631,6 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 				FilterList: []*plan.Expr{keepExpr},
 			}, bindCtx)
 		}
-	}
-
-	if oldKey != nil {
-		ctx := builder.GetContext()
-		rowID := tableDef.Name2ColIndex[catalog.Row_ID]
-		fresh, err := BindFuncExprImplByPlanExpr(ctx, "isnull", []*plan.Expr{
-			GetColExpr(tableDef.Cols[rowID].Typ, scanTag, rowID),
-		})
-		if err != nil {
-			return 0, err
-		}
-		initial, err := BindFuncExprImplByPlanExpr(ctx, "if", []*plan.Expr{fresh, incomingKey, oldKey})
-		if err != nil {
-			return 0, err
-		}
-		assert, err := bindOdkuImmutableKeyAssertion(ctx, initial, finalKey)
-		if err != nil {
-			return 0, err
-		}
-		lastNodeID = builder.appendDMLRowFilter(bindCtx, lastNodeID, []*plan.Expr{assert}, nil)
 	}
 
 	inputProjection := selectNode.ProjectList
@@ -2863,14 +2851,6 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			Children:    []int32{lastNodeID},
 			BindingTags: []int32{selectTag},
 		}, bindCtx)
-
-		if onDupAction == plan.Node_UPDATE {
-			lastNodeID, err = appendCheckConstraintPlan(
-				builder, bindCtx, tableDef, lastNodeID, selectTag, colName2Idx, false)
-			if err != nil {
-				return 0, err
-			}
-		}
 
 		// ON DUPLICATE KEY UPDATE: materialize the final merged image (this PROJECT)
 		// so the main plan, the irregular-index maintenance, and the row-scoped
