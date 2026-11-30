@@ -159,6 +159,150 @@ func testFloat[T FloatT](t *testing.T) {
 	})
 }
 
+// masks are the null patterns of the Valid tests: whether row r is valid.
+var masks = map[string]func(r *rand.Rand, row int) bool{
+	"all":          func(*rand.Rand, int) bool { return true },
+	"none":         func(*rand.Rand, int) bool { return false },
+	"one null":     func(_ *rand.Rand, row int) bool { return row != 5 },
+	"mixed words":  func(r *rand.Rand, row int) bool { return row/64%3 == 0 || row/64%3 == 1 && r.Intn(2) == 0 },
+	"null words":   func(r *rand.Rand, row int) bool { return row/64%2 == 1 && r.Intn(10) != 0 },
+	"mostly valid": func(r *rand.Rand, _ int) bool { return r.Intn(20) != 0 },
+	"half":         func(r *rand.Rand, _ int) bool { return r.Intn(2) == 0 },
+	"mostly null":  func(r *rand.Rand, _ int) bool { return r.Intn(20) == 0 },
+}
+
+func validBits(n int, valid func(row int) bool) []uint64 {
+	words := make([]uint64, (n+63)/64)
+	for row := range n {
+		if valid(row) {
+			words[row/64] |= 1 << (row % 64)
+		}
+	}
+	return words
+}
+
+var validSizes = []int{1, 2, 63, 64, 65, 127, 128, 129, 192, 200, 320, 450}
+
+func TestIntegerValid(t *testing.T) {
+	testIntegerValid[int8](t, math.MinInt8, math.MaxInt8)
+	testIntegerValid[int16](t, math.MinInt16, math.MaxInt16)
+	testIntegerValid[int32](t, math.MinInt32, math.MaxInt32)
+	testIntegerValid[int64](t, math.MinInt64, math.MaxInt64)
+	testIntegerValid[uint8](t, 0, math.MaxUint8)
+	testIntegerValid[uint16](t, 0, math.MaxUint16)
+	testIntegerValid[uint32](t, 0, math.MaxUint32)
+	testIntegerValid[uint64](t, 0, math.MaxUint64)
+	testIntegerValid[date](t, math.MinInt32, math.MaxInt32)
+}
+
+func testIntegerValid[T IntegerT](t *testing.T, lowest, highest T) {
+	t.Run(fmt.Sprintf("%T", lowest), func(t *testing.T) {
+		r := rand.New(rand.NewSource(1))
+		check := func(col []T, valid []uint64) {
+			t.Helper()
+			var wantLo, wantHi T
+			wantOK := false
+			for row, v := range col {
+				if valid[row/64]>>(row%64)&1 == 0 {
+					continue
+				}
+				if !wantOK {
+					wantLo, wantHi, wantOK = v, v, true
+				}
+				wantLo, wantHi = min(wantLo, v), max(wantHi, v)
+			}
+			lo, hi, ok := IntegerValid(col, valid)
+			if ok != wantOK || lo != wantLo || hi != wantHi {
+				t.Fatalf("n=%d: got %v, %v, %v, want %v, %v, %v, valid %x in %v",
+					len(col), lo, hi, ok, wantLo, wantHi, wantOK, valid, col)
+			}
+		}
+		mid := lowest/2 + highest/2
+		for _, n := range validSizes {
+			for _, mask := range masks {
+				valid := validBits(n, func(row int) bool { return mask(r, row) })
+				// Each row in turn is the smallest or largest, valid or not. The
+				// other NULL rows are extreme too.
+				col := make([]T, n)
+				for row := range col {
+					col[row] = mid
+					if valid[row/64]>>(row%64)&1 == 0 {
+						col[row] = []T{lowest, highest}[r.Intn(2)]
+					}
+				}
+				check(col, valid)
+				for row := range col {
+					was := col[row]
+					for _, x := range []T{mid - 1, mid + 1, lowest, highest} {
+						col[row] = x
+						check(col, valid)
+					}
+					col[row] = was
+				}
+				for row := range col {
+					col[row] = T(r.Uint64())
+				}
+				check(col, valid)
+			}
+		}
+	})
+}
+
+func TestFloatValid(t *testing.T) {
+	testFloatValid[float32](t)
+	testFloatValid[float64](t)
+}
+
+func testFloatValid[T FloatT](t *testing.T) {
+	inf, nan := T(math.Inf(1)), T(math.NaN())
+	t.Run(fmt.Sprintf("%T", inf), func(t *testing.T) {
+		r := rand.New(rand.NewSource(1))
+		check := func(col []T, valid []uint64) {
+			t.Helper()
+			for _, from := range []T{inf, -1, -10} {
+				wantLo, wantHi := from, -from
+				for row, v := range col {
+					if valid[row/64]>>(row%64)&1 == 0 {
+						continue
+					}
+					if v < wantLo {
+						wantLo = v
+					}
+					if v > wantHi {
+						wantHi = v
+					}
+				}
+				if lo, hi := FloatValid(col, valid, from, -from); lo != wantLo || hi != wantHi {
+					t.Fatalf("n=%d: got %v, %v, want %v, %v, valid %x in %v", len(col), lo, hi, wantLo, wantHi, valid, col)
+				}
+			}
+		}
+		for _, n := range validSizes {
+			for _, mask := range masks {
+				valid := validBits(n, func(row int) bool { return mask(r, row) })
+				for _, fill := range []T{0.5, nan} {
+					col := make([]T, n)
+					for row := range col {
+						col[row] = fill
+						if valid[row/64]>>(row%64)&1 == 0 {
+							col[row] = []T{inf, -inf, nan}[r.Intn(3)]
+						}
+					}
+					check(col, valid)
+					for row := range col {
+						was := col[row]
+						for _, x := range []T{nan, inf, -inf, 7, -7} {
+							col[row] = x
+							check(col, valid)
+						}
+						col[row] = was
+					}
+				}
+			}
+		}
+	})
+}
+
 func BenchmarkMinMax(b *testing.B) {
 	for _, n := range []int{8, 16, 32, 64, 128, 1024, 8192} {
 		benchInteger[int8](b, n)
@@ -212,6 +356,68 @@ func benchFloat[T FloatT](b *testing.B, n int) {
 	b.Run(fmt.Sprintf("%T/%d/default", lo, n), func(b *testing.B) {
 		for b.Loop() {
 			lo, hi = Float(col, inf, -inf)
+		}
+	})
+	_, _ = lo, hi
+}
+
+// BenchmarkValid has one block of rows, of which the given percentage is NULL
+// at random places. 0% has a single NULL.
+func BenchmarkValid(b *testing.B) {
+	for _, percent := range []int{0, 1, 10, 50, 80, 90, 95, 99} {
+		benchIntegerValid[int8](b, percent)
+		benchIntegerValid[int16](b, percent)
+		benchIntegerValid[int32](b, percent)
+		benchIntegerValid[int64](b, percent)
+		benchIntegerValid[uint64](b, percent)
+		benchFloatValid[float32](b, percent)
+		benchFloatValid[float64](b, percent)
+	}
+}
+
+func randomValid(n, percent int) []uint64 {
+	r := rand.New(rand.NewSource(2))
+	return validBits(n, func(row int) bool { return row != 1 && r.Intn(100) >= percent })
+}
+
+func benchIntegerValid[T IntegerT](b *testing.B, percent int) {
+	r := rand.New(rand.NewSource(1))
+	col := make([]T, 8192)
+	for i := range col {
+		col[i] = T(r.Uint64())
+	}
+	valid := randomValid(len(col), percent)
+	var lo, hi T
+	b.Run(fmt.Sprintf("%T/%d%%/scalar", lo, percent), func(b *testing.B) {
+		for b.Loop() {
+			lo, hi = integerValidScalar(col, valid, col[0], col[0])
+		}
+	})
+	b.Run(fmt.Sprintf("%T/%d%%/default", lo, percent), func(b *testing.B) {
+		for b.Loop() {
+			lo, hi, _ = IntegerValid(col, valid)
+		}
+	})
+	_, _ = lo, hi
+}
+
+func benchFloatValid[T FloatT](b *testing.B, percent int) {
+	r := rand.New(rand.NewSource(1))
+	col := make([]T, 8192)
+	for i := range col {
+		col[i] = T(r.NormFloat64())
+	}
+	valid := randomValid(len(col), percent)
+	inf := T(math.Inf(1))
+	var lo, hi T
+	b.Run(fmt.Sprintf("%T/%d%%/scalar", lo, percent), func(b *testing.B) {
+		for b.Loop() {
+			lo, hi = floatValidScalar(col, valid, inf, -inf)
+		}
+	})
+	b.Run(fmt.Sprintf("%T/%d%%/default", lo, percent), func(b *testing.B) {
+		for b.Loop() {
+			lo, hi = FloatValid(col, valid, inf, -inf)
 		}
 	})
 	_, _ = lo, hi

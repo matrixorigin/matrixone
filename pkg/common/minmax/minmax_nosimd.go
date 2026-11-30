@@ -19,3 +19,7 @@ package minmax
 func integerSIMD[T IntegerT]([]T) (lo, hi T, ok bool) { return }
 
 func floatSIMD[T FloatT]([]T, T, T) (lo, hi T, ok bool) { return }
+
+func integerValidSIMD[T IntegerT]([]T, []uint64, T, T) (lo, hi T, ok bool) { return }
+
+func floatValidSIMD[T FloatT]([]T, []uint64, T, T) (lo, hi T, ok bool) { return }

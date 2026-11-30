@@ -18,7 +18,34 @@
 
 package minmax
 
-import "simd/archsimd"
+import (
+	"math"
+	"math/bits"
+	"simd/archsimd"
+)
+
+var select8 = [1][32]uint8{
+	{1 << 0, 1 << 1, 1 << 2, 1 << 3, 1 << 4, 1 << 5, 1 << 6, 1 << 7, 1 << 0, 1 << 1, 1 << 2, 1 << 3, 1 << 4, 1 << 5, 1 << 6, 1 << 7, 1 << 0, 1 << 1, 1 << 2, 1 << 3, 1 << 4, 1 << 5, 1 << 6, 1 << 7, 1 << 0, 1 << 1, 1 << 2, 1 << 3, 1 << 4, 1 << 5, 1 << 6, 1 << 7},
+}
+
+var spread8 = [2][32]int8{
+	{0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3},
+	{4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7},
+}
+
+var select16 = [1][16]uint16{
+	{1 << 0, 1 << 1, 1 << 2, 1 << 3, 1 << 4, 1 << 5, 1 << 6, 1 << 7, 1 << 8, 1 << 9, 1 << 10, 1 << 11, 1 << 12, 1 << 13, 1 << 14, 1 << 15},
+}
+
+var select32 = [2][8]uint32{
+	{1 << 0, 1 << 1, 1 << 2, 1 << 3, 1 << 4, 1 << 5, 1 << 6, 1 << 7},
+	{1 << 8, 1 << 9, 1 << 10, 1 << 11, 1 << 12, 1 << 13, 1 << 14, 1 << 15},
+}
+
+var select64 = [2][4]uint64{
+	{1 << 0, 1 << 1, 1 << 2, 1 << 3},
+	{1 << 4, 1 << 5, 1 << 6, 1 << 7},
+}
 
 func int8SIMD(col []int8) (_, _ int8, ok bool) {
 	if len(col) < 32 {
@@ -76,6 +103,72 @@ func int8AVX2(col []int8) (lo, hi int8) {
 	archsimd.ClearAVXUpperBits()
 	lo, hi = los[0], his[0]
 	for i := 1; i < len(los); i++ {
+		lo, hi = min(lo, los[i]), max(hi, his[i])
+	}
+	return lo, hi
+}
+
+func int8ValidSIMD(col []int8, valid []uint64, lo, hi int8) (_, _ int8) {
+	return int8ValidAVX2(col, valid, lo, hi)
+}
+
+// int8ValidAVX2 widens lo and hi with the valid rows of col, which has 64 rows per
+// word of valid. lo and hi are both a value of col: NULL lanes are replaced by
+// it, which widens nothing.
+func int8ValidAVX2(col []int8, valid []uint64, lo, hi int8) (int8, int8) {
+	fill := archsimd.BroadcastInt8x32(lo)
+	lo0, hi0 := fill, fill
+	lo1, hi1 := lo0, hi0
+	sel0 := archsimd.LoadUint8x32Array(&select8[0])
+	idx0 := archsimd.LoadInt8x32Array(&spread8[0])
+	idx1 := archsimd.LoadInt8x32Array(&spread8[1])
+	for _, w := range valid {
+		rows := col[:64]
+		col = col[64:]
+		if n := bits.OnesCount64(w); n == 64 {
+			for ; len(rows) >= 64; rows = rows[64:] {
+				v0 := archsimd.LoadInt8x32(rows[0:32])
+				v1 := archsimd.LoadInt8x32(rows[32:64])
+				lo0 = lo0.Min(v0)
+				hi0 = hi0.Max(v0)
+				lo1 = lo1.Min(v1)
+				hi1 = hi1.Max(v1)
+			}
+			continue
+		} else if n <= 4 {
+			for ; w != 0; w &= w - 1 {
+				v := rows[bits.TrailingZeros64(w)]
+				if v < lo {
+					lo = v
+				}
+				if v > hi {
+					hi = v
+				}
+			}
+			continue
+		}
+		b := archsimd.BroadcastUint64x4(w).AsUint8x32()
+		for ; len(rows) >= 64; rows = rows[64:] {
+			v0 := archsimd.LoadInt8x32(rows[0:32])
+			v1 := archsimd.LoadInt8x32(rows[32:64])
+			v0 = v0.IfElse(b.PermuteOrZeroGrouped(idx0).And(sel0).Equal(sel0), fill)
+			v1 = v1.IfElse(b.PermuteOrZeroGrouped(idx1).And(sel0).Equal(sel0), fill)
+			lo0 = lo0.Min(v0)
+			hi0 = hi0.Max(v0)
+			lo1 = lo1.Min(v1)
+			hi1 = hi1.Max(v1)
+		}
+	}
+	lo0 = lo0.Min(lo1)
+	hi0 = hi0.Max(hi1)
+	lo128, hi128 := lo0.GetLo(), hi0.GetLo()
+	lo128 = lo128.Min(lo0.GetHi())
+	hi128 = hi128.Max(hi0.GetHi())
+	var los, his [16]int8
+	lo128.StoreArray(&los)
+	hi128.StoreArray(&his)
+	archsimd.ClearAVXUpperBits()
+	for i := range los {
 		lo, hi = min(lo, los[i]), max(hi, his[i])
 	}
 	return lo, hi
@@ -142,6 +235,72 @@ func int16AVX2(col []int16) (lo, hi int16) {
 	return lo, hi
 }
 
+func int16ValidSIMD(col []int16, valid []uint64, lo, hi int16) (_, _ int16) {
+	return int16ValidAVX2(col, valid, lo, hi)
+}
+
+// int16ValidAVX2 widens lo and hi with the valid rows of col, which has 64 rows per
+// word of valid. lo and hi are both a value of col: NULL lanes are replaced by
+// it, which widens nothing.
+func int16ValidAVX2(col []int16, valid []uint64, lo, hi int16) (int16, int16) {
+	fill := archsimd.BroadcastInt16x16(lo)
+	lo0, hi0 := fill, fill
+	lo1, hi1 := lo0, hi0
+	sel0 := archsimd.LoadUint16x16Array(&select16[0])
+	for _, w := range valid {
+		rows := col[:64]
+		col = col[64:]
+		if n := bits.OnesCount64(w); n == 64 {
+			for ; len(rows) >= 32; rows = rows[32:] {
+				v0 := archsimd.LoadInt16x16(rows[0:16])
+				v1 := archsimd.LoadInt16x16(rows[16:32])
+				lo0 = lo0.Min(v0)
+				hi0 = hi0.Max(v0)
+				lo1 = lo1.Min(v1)
+				hi1 = hi1.Max(v1)
+			}
+			continue
+		} else if n <= 4 {
+			for ; w != 0; w &= w - 1 {
+				v := rows[bits.TrailingZeros64(w)]
+				if v < lo {
+					lo = v
+				}
+				if v > hi {
+					hi = v
+				}
+			}
+			continue
+		}
+		for ; len(rows) >= 32; rows = rows[32:] {
+			b0 := archsimd.BroadcastUint16x16(uint16(w >> 0))
+			b1 := archsimd.BroadcastUint16x16(uint16(w >> 16))
+			w >>= 32
+			v0 := archsimd.LoadInt16x16(rows[0:16])
+			v1 := archsimd.LoadInt16x16(rows[16:32])
+			v0 = v0.IfElse(b0.And(sel0).Equal(sel0), fill)
+			v1 = v1.IfElse(b1.And(sel0).Equal(sel0), fill)
+			lo0 = lo0.Min(v0)
+			hi0 = hi0.Max(v0)
+			lo1 = lo1.Min(v1)
+			hi1 = hi1.Max(v1)
+		}
+	}
+	lo0 = lo0.Min(lo1)
+	hi0 = hi0.Max(hi1)
+	lo128, hi128 := lo0.GetLo(), hi0.GetLo()
+	lo128 = lo128.Min(lo0.GetHi())
+	hi128 = hi128.Max(hi0.GetHi())
+	var los, his [8]int16
+	lo128.StoreArray(&los)
+	hi128.StoreArray(&his)
+	archsimd.ClearAVXUpperBits()
+	for i := range los {
+		lo, hi = min(lo, los[i]), max(hi, his[i])
+	}
+	return lo, hi
+}
+
 func int32SIMD(col []int32) (_, _ int32, ok bool) {
 	if len(col) < 32 {
 		return
@@ -203,6 +362,72 @@ func int32AVX2(col []int32) (lo, hi int32) {
 	return lo, hi
 }
 
+func int32ValidSIMD(col []int32, valid []uint64, lo, hi int32) (_, _ int32) {
+	return int32ValidAVX2(col, valid, lo, hi)
+}
+
+// int32ValidAVX2 widens lo and hi with the valid rows of col, which has 64 rows per
+// word of valid. lo and hi are both a value of col: NULL lanes are replaced by
+// it, which widens nothing.
+func int32ValidAVX2(col []int32, valid []uint64, lo, hi int32) (int32, int32) {
+	fill := archsimd.BroadcastInt32x8(lo)
+	lo0, hi0 := fill, fill
+	lo1, hi1 := lo0, hi0
+	sel0 := archsimd.LoadUint32x8Array(&select32[0])
+	sel1 := archsimd.LoadUint32x8Array(&select32[1])
+	for _, w := range valid {
+		rows := col[:64]
+		col = col[64:]
+		if n := bits.OnesCount64(w); n == 64 {
+			for ; len(rows) >= 16; rows = rows[16:] {
+				v0 := archsimd.LoadInt32x8(rows[0:8])
+				v1 := archsimd.LoadInt32x8(rows[8:16])
+				lo0 = lo0.Min(v0)
+				hi0 = hi0.Max(v0)
+				lo1 = lo1.Min(v1)
+				hi1 = hi1.Max(v1)
+			}
+			continue
+		} else if n <= 8 {
+			for ; w != 0; w &= w - 1 {
+				v := rows[bits.TrailingZeros64(w)]
+				if v < lo {
+					lo = v
+				}
+				if v > hi {
+					hi = v
+				}
+			}
+			continue
+		}
+		for ; len(rows) >= 16; rows = rows[16:] {
+			b0 := archsimd.BroadcastUint32x8(uint32(w >> 0))
+			w >>= 16
+			v0 := archsimd.LoadInt32x8(rows[0:8])
+			v1 := archsimd.LoadInt32x8(rows[8:16])
+			v0 = v0.IfElse(b0.And(sel0).Equal(sel0), fill)
+			v1 = v1.IfElse(b0.And(sel1).Equal(sel1), fill)
+			lo0 = lo0.Min(v0)
+			hi0 = hi0.Max(v0)
+			lo1 = lo1.Min(v1)
+			hi1 = hi1.Max(v1)
+		}
+	}
+	lo0 = lo0.Min(lo1)
+	hi0 = hi0.Max(hi1)
+	lo128, hi128 := lo0.GetLo(), hi0.GetLo()
+	lo128 = lo128.Min(lo0.GetHi())
+	hi128 = hi128.Max(hi0.GetHi())
+	var los, his [4]int32
+	lo128.StoreArray(&los)
+	hi128.StoreArray(&his)
+	archsimd.ClearAVXUpperBits()
+	for i := range los {
+		lo, hi = min(lo, los[i]), max(hi, his[i])
+	}
+	return lo, hi
+}
+
 func int64SIMD(col []int64) (_, _ int64, ok bool) {
 	if len(col) < 32 {
 		return
@@ -253,6 +478,72 @@ func int64AVX2(col []int64) (lo, hi int64) {
 	archsimd.ClearAVXUpperBits()
 	lo, hi = los[0], his[0]
 	for i := 1; i < len(los); i++ {
+		lo, hi = min(lo, los[i]), max(hi, his[i])
+	}
+	return lo, hi
+}
+
+func int64ValidSIMD(col []int64, valid []uint64, lo, hi int64) (_, _ int64) {
+	return int64ValidAVX2(col, valid, lo, hi)
+}
+
+// int64ValidAVX2 widens lo and hi with the valid rows of col, which has 64 rows per
+// word of valid. lo and hi are both a value of col: NULL lanes are replaced by
+// it, which widens nothing.
+func int64ValidAVX2(col []int64, valid []uint64, lo, hi int64) (int64, int64) {
+	fill := archsimd.BroadcastInt64x4(lo)
+	lo0, hi0 := fill, fill
+	lo1, hi1 := lo0, hi0
+	sel0 := archsimd.LoadUint64x4Array(&select64[0])
+	sel1 := archsimd.LoadUint64x4Array(&select64[1])
+	for _, w := range valid {
+		rows := col[:64]
+		col = col[64:]
+		if n := bits.OnesCount64(w); n == 64 {
+			for ; len(rows) >= 8; rows = rows[8:] {
+				v0 := archsimd.LoadInt64x4(rows[0:4])
+				v1 := archsimd.LoadInt64x4(rows[4:8])
+				lo0 = v0.IfElse(lo0.Greater(v0), lo0)
+				hi0 = v0.IfElse(v0.Greater(hi0), hi0)
+				lo1 = v1.IfElse(lo1.Greater(v1), lo1)
+				hi1 = v1.IfElse(v1.Greater(hi1), hi1)
+			}
+			continue
+		} else if n <= 16 {
+			for ; w != 0; w &= w - 1 {
+				v := rows[bits.TrailingZeros64(w)]
+				if v < lo {
+					lo = v
+				}
+				if v > hi {
+					hi = v
+				}
+			}
+			continue
+		}
+		for ; len(rows) >= 8; rows = rows[8:] {
+			b0 := archsimd.BroadcastUint64x4(uint64(w >> 0))
+			w >>= 8
+			v0 := archsimd.LoadInt64x4(rows[0:4])
+			v1 := archsimd.LoadInt64x4(rows[4:8])
+			v0 = v0.IfElse(b0.And(sel0).Equal(sel0), fill)
+			v1 = v1.IfElse(b0.And(sel1).Equal(sel1), fill)
+			lo0 = v0.IfElse(lo0.Greater(v0), lo0)
+			hi0 = v0.IfElse(v0.Greater(hi0), hi0)
+			lo1 = v1.IfElse(lo1.Greater(v1), lo1)
+			hi1 = v1.IfElse(v1.Greater(hi1), hi1)
+		}
+	}
+	lo0 = lo1.IfElse(lo0.Greater(lo1), lo0)
+	hi0 = hi1.IfElse(hi1.Greater(hi0), hi0)
+	lo128, hi128 := lo0.GetLo(), hi0.GetLo()
+	lo128 = lo0.GetHi().IfElse(lo128.Greater(lo0.GetHi()), lo128)
+	hi128 = hi0.GetHi().IfElse(hi0.GetHi().Greater(hi128), hi128)
+	var los, his [2]int64
+	lo128.StoreArray(&los)
+	hi128.StoreArray(&his)
+	archsimd.ClearAVXUpperBits()
+	for i := range los {
 		lo, hi = min(lo, los[i]), max(hi, his[i])
 	}
 	return lo, hi
@@ -319,6 +610,72 @@ func uint8AVX2(col []uint8) (lo, hi uint8) {
 	return lo, hi
 }
 
+func uint8ValidSIMD(col []uint8, valid []uint64, lo, hi uint8) (_, _ uint8) {
+	return uint8ValidAVX2(col, valid, lo, hi)
+}
+
+// uint8ValidAVX2 widens lo and hi with the valid rows of col, which has 64 rows per
+// word of valid. lo and hi are both a value of col: NULL lanes are replaced by
+// it, which widens nothing.
+func uint8ValidAVX2(col []uint8, valid []uint64, lo, hi uint8) (uint8, uint8) {
+	fill := archsimd.BroadcastUint8x32(lo)
+	lo0, hi0 := fill, fill
+	lo1, hi1 := lo0, hi0
+	sel0 := archsimd.LoadUint8x32Array(&select8[0])
+	idx0 := archsimd.LoadInt8x32Array(&spread8[0])
+	idx1 := archsimd.LoadInt8x32Array(&spread8[1])
+	for _, w := range valid {
+		rows := col[:64]
+		col = col[64:]
+		if n := bits.OnesCount64(w); n == 64 {
+			for ; len(rows) >= 64; rows = rows[64:] {
+				v0 := archsimd.LoadUint8x32(rows[0:32])
+				v1 := archsimd.LoadUint8x32(rows[32:64])
+				lo0 = lo0.Min(v0)
+				hi0 = hi0.Max(v0)
+				lo1 = lo1.Min(v1)
+				hi1 = hi1.Max(v1)
+			}
+			continue
+		} else if n <= 4 {
+			for ; w != 0; w &= w - 1 {
+				v := rows[bits.TrailingZeros64(w)]
+				if v < lo {
+					lo = v
+				}
+				if v > hi {
+					hi = v
+				}
+			}
+			continue
+		}
+		b := archsimd.BroadcastUint64x4(w).AsUint8x32()
+		for ; len(rows) >= 64; rows = rows[64:] {
+			v0 := archsimd.LoadUint8x32(rows[0:32])
+			v1 := archsimd.LoadUint8x32(rows[32:64])
+			v0 = v0.IfElse(b.PermuteOrZeroGrouped(idx0).And(sel0).Equal(sel0), fill)
+			v1 = v1.IfElse(b.PermuteOrZeroGrouped(idx1).And(sel0).Equal(sel0), fill)
+			lo0 = lo0.Min(v0)
+			hi0 = hi0.Max(v0)
+			lo1 = lo1.Min(v1)
+			hi1 = hi1.Max(v1)
+		}
+	}
+	lo0 = lo0.Min(lo1)
+	hi0 = hi0.Max(hi1)
+	lo128, hi128 := lo0.GetLo(), hi0.GetLo()
+	lo128 = lo128.Min(lo0.GetHi())
+	hi128 = hi128.Max(hi0.GetHi())
+	var los, his [16]uint8
+	lo128.StoreArray(&los)
+	hi128.StoreArray(&his)
+	archsimd.ClearAVXUpperBits()
+	for i := range los {
+		lo, hi = min(lo, los[i]), max(hi, his[i])
+	}
+	return lo, hi
+}
+
 func uint16SIMD(col []uint16) (_, _ uint16, ok bool) {
 	if len(col) < 32 {
 		return
@@ -375,6 +732,72 @@ func uint16AVX2(col []uint16) (lo, hi uint16) {
 	archsimd.ClearAVXUpperBits()
 	lo, hi = los[0], his[0]
 	for i := 1; i < len(los); i++ {
+		lo, hi = min(lo, los[i]), max(hi, his[i])
+	}
+	return lo, hi
+}
+
+func uint16ValidSIMD(col []uint16, valid []uint64, lo, hi uint16) (_, _ uint16) {
+	return uint16ValidAVX2(col, valid, lo, hi)
+}
+
+// uint16ValidAVX2 widens lo and hi with the valid rows of col, which has 64 rows per
+// word of valid. lo and hi are both a value of col: NULL lanes are replaced by
+// it, which widens nothing.
+func uint16ValidAVX2(col []uint16, valid []uint64, lo, hi uint16) (uint16, uint16) {
+	fill := archsimd.BroadcastUint16x16(lo)
+	lo0, hi0 := fill, fill
+	lo1, hi1 := lo0, hi0
+	sel0 := archsimd.LoadUint16x16Array(&select16[0])
+	for _, w := range valid {
+		rows := col[:64]
+		col = col[64:]
+		if n := bits.OnesCount64(w); n == 64 {
+			for ; len(rows) >= 32; rows = rows[32:] {
+				v0 := archsimd.LoadUint16x16(rows[0:16])
+				v1 := archsimd.LoadUint16x16(rows[16:32])
+				lo0 = lo0.Min(v0)
+				hi0 = hi0.Max(v0)
+				lo1 = lo1.Min(v1)
+				hi1 = hi1.Max(v1)
+			}
+			continue
+		} else if n <= 4 {
+			for ; w != 0; w &= w - 1 {
+				v := rows[bits.TrailingZeros64(w)]
+				if v < lo {
+					lo = v
+				}
+				if v > hi {
+					hi = v
+				}
+			}
+			continue
+		}
+		for ; len(rows) >= 32; rows = rows[32:] {
+			b0 := archsimd.BroadcastUint16x16(uint16(w >> 0))
+			b1 := archsimd.BroadcastUint16x16(uint16(w >> 16))
+			w >>= 32
+			v0 := archsimd.LoadUint16x16(rows[0:16])
+			v1 := archsimd.LoadUint16x16(rows[16:32])
+			v0 = v0.IfElse(b0.And(sel0).Equal(sel0), fill)
+			v1 = v1.IfElse(b1.And(sel0).Equal(sel0), fill)
+			lo0 = lo0.Min(v0)
+			hi0 = hi0.Max(v0)
+			lo1 = lo1.Min(v1)
+			hi1 = hi1.Max(v1)
+		}
+	}
+	lo0 = lo0.Min(lo1)
+	hi0 = hi0.Max(hi1)
+	lo128, hi128 := lo0.GetLo(), hi0.GetLo()
+	lo128 = lo128.Min(lo0.GetHi())
+	hi128 = hi128.Max(hi0.GetHi())
+	var los, his [8]uint16
+	lo128.StoreArray(&los)
+	hi128.StoreArray(&his)
+	archsimd.ClearAVXUpperBits()
+	for i := range los {
 		lo, hi = min(lo, los[i]), max(hi, his[i])
 	}
 	return lo, hi
@@ -441,6 +864,72 @@ func uint32AVX2(col []uint32) (lo, hi uint32) {
 	return lo, hi
 }
 
+func uint32ValidSIMD(col []uint32, valid []uint64, lo, hi uint32) (_, _ uint32) {
+	return uint32ValidAVX2(col, valid, lo, hi)
+}
+
+// uint32ValidAVX2 widens lo and hi with the valid rows of col, which has 64 rows per
+// word of valid. lo and hi are both a value of col: NULL lanes are replaced by
+// it, which widens nothing.
+func uint32ValidAVX2(col []uint32, valid []uint64, lo, hi uint32) (uint32, uint32) {
+	fill := archsimd.BroadcastUint32x8(lo)
+	lo0, hi0 := fill, fill
+	lo1, hi1 := lo0, hi0
+	sel0 := archsimd.LoadUint32x8Array(&select32[0])
+	sel1 := archsimd.LoadUint32x8Array(&select32[1])
+	for _, w := range valid {
+		rows := col[:64]
+		col = col[64:]
+		if n := bits.OnesCount64(w); n == 64 {
+			for ; len(rows) >= 16; rows = rows[16:] {
+				v0 := archsimd.LoadUint32x8(rows[0:8])
+				v1 := archsimd.LoadUint32x8(rows[8:16])
+				lo0 = lo0.Min(v0)
+				hi0 = hi0.Max(v0)
+				lo1 = lo1.Min(v1)
+				hi1 = hi1.Max(v1)
+			}
+			continue
+		} else if n <= 8 {
+			for ; w != 0; w &= w - 1 {
+				v := rows[bits.TrailingZeros64(w)]
+				if v < lo {
+					lo = v
+				}
+				if v > hi {
+					hi = v
+				}
+			}
+			continue
+		}
+		for ; len(rows) >= 16; rows = rows[16:] {
+			b0 := archsimd.BroadcastUint32x8(uint32(w >> 0))
+			w >>= 16
+			v0 := archsimd.LoadUint32x8(rows[0:8])
+			v1 := archsimd.LoadUint32x8(rows[8:16])
+			v0 = v0.IfElse(b0.And(sel0).Equal(sel0), fill)
+			v1 = v1.IfElse(b0.And(sel1).Equal(sel1), fill)
+			lo0 = lo0.Min(v0)
+			hi0 = hi0.Max(v0)
+			lo1 = lo1.Min(v1)
+			hi1 = hi1.Max(v1)
+		}
+	}
+	lo0 = lo0.Min(lo1)
+	hi0 = hi0.Max(hi1)
+	lo128, hi128 := lo0.GetLo(), hi0.GetLo()
+	lo128 = lo128.Min(lo0.GetHi())
+	hi128 = hi128.Max(hi0.GetHi())
+	var los, his [4]uint32
+	lo128.StoreArray(&los)
+	hi128.StoreArray(&his)
+	archsimd.ClearAVXUpperBits()
+	for i := range los {
+		lo, hi = min(lo, los[i]), max(hi, his[i])
+	}
+	return lo, hi
+}
+
 func uint64SIMD(col []uint64) (_, _ uint64, ok bool) {
 	if len(col) < 32 {
 		return
@@ -491,6 +980,71 @@ func uint64AVX2(col []uint64) (lo, hi uint64) {
 	hi128.StoreArray(&his)
 	archsimd.ClearAVXUpperBits()
 	return uint64(min(los[0], los[1])) ^ 1<<63, uint64(max(his[0], his[1])) ^ 1<<63
+}
+
+func uint64ValidSIMD(col []uint64, valid []uint64, lo, hi uint64) (_, _ uint64) {
+	return uint64ValidAVX2(col, valid, lo, hi)
+}
+
+// uint64ValidAVX2 widens lo and hi with the valid rows of col, which has 64 rows per
+// word of valid. lo and hi are both a value of col: NULL lanes are replaced by
+// it, which widens nothing.
+func uint64ValidAVX2(col []uint64, valid []uint64, lo, hi uint64) (uint64, uint64) {
+	sign := archsimd.BroadcastInt64x4(-1 << 63)
+	fill := archsimd.BroadcastInt64x4(int64(lo ^ 1<<63))
+	lo0, hi0 := fill, fill
+	lo1, hi1 := lo0, hi0
+	sel0 := archsimd.LoadUint64x4Array(&select64[0])
+	sel1 := archsimd.LoadUint64x4Array(&select64[1])
+	for _, w := range valid {
+		rows := col[:64]
+		col = col[64:]
+		if n := bits.OnesCount64(w); n == 64 {
+			for ; len(rows) >= 8; rows = rows[8:] {
+				v0 := archsimd.LoadUint64x4(rows[0:4]).AsInt64x4().Xor(sign)
+				v1 := archsimd.LoadUint64x4(rows[4:8]).AsInt64x4().Xor(sign)
+				lo0 = v0.IfElse(lo0.Greater(v0), lo0)
+				hi0 = v0.IfElse(v0.Greater(hi0), hi0)
+				lo1 = v1.IfElse(lo1.Greater(v1), lo1)
+				hi1 = v1.IfElse(v1.Greater(hi1), hi1)
+			}
+			continue
+		} else if n <= 16 {
+			for ; w != 0; w &= w - 1 {
+				v := rows[bits.TrailingZeros64(w)]
+				if v < lo {
+					lo = v
+				}
+				if v > hi {
+					hi = v
+				}
+			}
+			continue
+		}
+		for ; len(rows) >= 8; rows = rows[8:] {
+			b0 := archsimd.BroadcastUint64x4(uint64(w >> 0))
+			w >>= 8
+			v0 := archsimd.LoadUint64x4(rows[0:4]).AsInt64x4().Xor(sign)
+			v1 := archsimd.LoadUint64x4(rows[4:8]).AsInt64x4().Xor(sign)
+			v0 = v0.IfElse(b0.And(sel0).Equal(sel0), fill)
+			v1 = v1.IfElse(b0.And(sel1).Equal(sel1), fill)
+			lo0 = v0.IfElse(lo0.Greater(v0), lo0)
+			hi0 = v0.IfElse(v0.Greater(hi0), hi0)
+			lo1 = v1.IfElse(lo1.Greater(v1), lo1)
+			hi1 = v1.IfElse(v1.Greater(hi1), hi1)
+		}
+	}
+	lo0 = lo1.IfElse(lo0.Greater(lo1), lo0)
+	hi0 = hi1.IfElse(hi1.Greater(hi0), hi0)
+	lo128, hi128 := lo0.GetLo(), hi0.GetLo()
+	lo128 = lo0.GetHi().IfElse(lo128.Greater(lo0.GetHi()), lo128)
+	hi128 = hi0.GetHi().IfElse(hi0.GetHi().Greater(hi128), hi128)
+	var los, his [2]int64
+	lo128.StoreArray(&los)
+	hi128.StoreArray(&his)
+	archsimd.ClearAVXUpperBits()
+	lo, hi = min(lo, uint64(los[0])^1<<63, uint64(los[1])^1<<63), max(hi, uint64(his[0])^1<<63, uint64(his[1])^1<<63)
+	return lo, hi
 }
 
 func float32SIMD(col []float32, lo, hi float32) (_, _ float32, ok bool) {
@@ -547,6 +1101,71 @@ func float32AVX2(col []float32, lo, hi float32) (float32, float32) {
 	return lo, hi
 }
 
+func float32ValidSIMD(col []float32, valid []uint64, lo, hi float32) (_, _ float32) {
+	return float32ValidAVX2(col, valid, lo, hi)
+}
+
+// float32ValidAVX2 widens lo and hi with the valid rows of col, which has 64 rows per
+// word of valid. NULL lanes are replaced by NaN, which widens nothing.
+func float32ValidAVX2(col []float32, valid []uint64, lo, hi float32) (float32, float32) {
+	fill := archsimd.BroadcastFloat32x8(float32(math.NaN()))
+	lo0, hi0 := archsimd.BroadcastFloat32x8(lo), archsimd.BroadcastFloat32x8(hi)
+	lo1, hi1 := lo0, hi0
+	sel0 := archsimd.LoadUint32x8Array(&select32[0])
+	sel1 := archsimd.LoadUint32x8Array(&select32[1])
+	for _, w := range valid {
+		rows := col[:64]
+		col = col[64:]
+		if n := bits.OnesCount64(w); n == 64 {
+			for ; len(rows) >= 16; rows = rows[16:] {
+				v0 := archsimd.LoadFloat32x8(rows[0:8])
+				v1 := archsimd.LoadFloat32x8(rows[8:16])
+				lo0 = v0.IfElse(lo0.Greater(v0), lo0)
+				hi0 = v0.IfElse(v0.Greater(hi0), hi0)
+				lo1 = v1.IfElse(lo1.Greater(v1), lo1)
+				hi1 = v1.IfElse(v1.Greater(hi1), hi1)
+			}
+			continue
+		} else if n <= 8 {
+			for ; w != 0; w &= w - 1 {
+				v := rows[bits.TrailingZeros64(w)]
+				if v < lo {
+					lo = v
+				}
+				if v > hi {
+					hi = v
+				}
+			}
+			continue
+		}
+		for ; len(rows) >= 16; rows = rows[16:] {
+			b0 := archsimd.BroadcastUint32x8(uint32(w >> 0))
+			w >>= 16
+			v0 := archsimd.LoadFloat32x8(rows[0:8])
+			v1 := archsimd.LoadFloat32x8(rows[8:16])
+			v0 = v0.IfElse(b0.And(sel0).Equal(sel0), fill)
+			v1 = v1.IfElse(b0.And(sel1).Equal(sel1), fill)
+			lo0 = v0.IfElse(lo0.Greater(v0), lo0)
+			hi0 = v0.IfElse(v0.Greater(hi0), hi0)
+			lo1 = v1.IfElse(lo1.Greater(v1), lo1)
+			hi1 = v1.IfElse(v1.Greater(hi1), hi1)
+		}
+	}
+	lo0 = lo1.IfElse(lo0.Greater(lo1), lo0)
+	hi0 = hi1.IfElse(hi1.Greater(hi0), hi0)
+	lo128, hi128 := lo0.GetLo(), hi0.GetLo()
+	lo128 = lo0.GetHi().IfElse(lo128.Greater(lo0.GetHi()), lo128)
+	hi128 = hi0.GetHi().IfElse(hi0.GetHi().Greater(hi128), hi128)
+	var los, his [4]float32
+	lo128.StoreArray(&los)
+	hi128.StoreArray(&his)
+	archsimd.ClearAVXUpperBits()
+	for i := range los {
+		lo, hi = min(lo, los[i]), max(hi, his[i])
+	}
+	return lo, hi
+}
+
 func float64SIMD(col []float64, lo, hi float64) (_, _ float64, ok bool) {
 	if len(col) < 32 {
 		return
@@ -596,6 +1215,71 @@ func float64AVX2(col []float64, lo, hi float64) (float64, float64) {
 	archsimd.ClearAVXUpperBits()
 	lo, hi = los[0], his[0]
 	for i := 1; i < len(los); i++ {
+		lo, hi = min(lo, los[i]), max(hi, his[i])
+	}
+	return lo, hi
+}
+
+func float64ValidSIMD(col []float64, valid []uint64, lo, hi float64) (_, _ float64) {
+	return float64ValidAVX2(col, valid, lo, hi)
+}
+
+// float64ValidAVX2 widens lo and hi with the valid rows of col, which has 64 rows per
+// word of valid. NULL lanes are replaced by NaN, which widens nothing.
+func float64ValidAVX2(col []float64, valid []uint64, lo, hi float64) (float64, float64) {
+	fill := archsimd.BroadcastFloat64x4(float64(math.NaN()))
+	lo0, hi0 := archsimd.BroadcastFloat64x4(lo), archsimd.BroadcastFloat64x4(hi)
+	lo1, hi1 := lo0, hi0
+	sel0 := archsimd.LoadUint64x4Array(&select64[0])
+	sel1 := archsimd.LoadUint64x4Array(&select64[1])
+	for _, w := range valid {
+		rows := col[:64]
+		col = col[64:]
+		if n := bits.OnesCount64(w); n == 64 {
+			for ; len(rows) >= 8; rows = rows[8:] {
+				v0 := archsimd.LoadFloat64x4(rows[0:4])
+				v1 := archsimd.LoadFloat64x4(rows[4:8])
+				lo0 = v0.IfElse(lo0.Greater(v0), lo0)
+				hi0 = v0.IfElse(v0.Greater(hi0), hi0)
+				lo1 = v1.IfElse(lo1.Greater(v1), lo1)
+				hi1 = v1.IfElse(v1.Greater(hi1), hi1)
+			}
+			continue
+		} else if n <= 16 {
+			for ; w != 0; w &= w - 1 {
+				v := rows[bits.TrailingZeros64(w)]
+				if v < lo {
+					lo = v
+				}
+				if v > hi {
+					hi = v
+				}
+			}
+			continue
+		}
+		for ; len(rows) >= 8; rows = rows[8:] {
+			b0 := archsimd.BroadcastUint64x4(uint64(w >> 0))
+			w >>= 8
+			v0 := archsimd.LoadFloat64x4(rows[0:4])
+			v1 := archsimd.LoadFloat64x4(rows[4:8])
+			v0 = v0.IfElse(b0.And(sel0).Equal(sel0), fill)
+			v1 = v1.IfElse(b0.And(sel1).Equal(sel1), fill)
+			lo0 = v0.IfElse(lo0.Greater(v0), lo0)
+			hi0 = v0.IfElse(v0.Greater(hi0), hi0)
+			lo1 = v1.IfElse(lo1.Greater(v1), lo1)
+			hi1 = v1.IfElse(v1.Greater(hi1), hi1)
+		}
+	}
+	lo0 = lo1.IfElse(lo0.Greater(lo1), lo0)
+	hi0 = hi1.IfElse(hi1.Greater(hi0), hi0)
+	lo128, hi128 := lo0.GetLo(), hi0.GetLo()
+	lo128 = lo0.GetHi().IfElse(lo128.Greater(lo0.GetHi()), lo128)
+	hi128 = hi0.GetHi().IfElse(hi0.GetHi().Greater(hi128), hi128)
+	var los, his [2]float64
+	lo128.StoreArray(&los)
+	hi128.StoreArray(&his)
+	archsimd.ClearAVXUpperBits()
+	for i := range los {
 		lo, hi = min(lo, los[i]), max(hi, his[i])
 	}
 	return lo, hi

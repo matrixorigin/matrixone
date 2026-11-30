@@ -25,6 +25,8 @@
 //	GOEXPERIMENT=simd go test -bench . ./pkg/common/minmax   # GOAMD64=v3 on amd64
 package minmax
 
+import "math/bits"
+
 //go:generate go run mkminmax.go
 
 // IntegerT is every type that orders like its integer representation,
@@ -54,6 +56,79 @@ func Float[T FloatT](col []T, lo, hi T) (T, T) {
 		return lo, hi
 	}
 	return floatScalar(col, lo, hi)
+}
+
+// IntegerValid is Integer over the valid rows of col: row r is valid when bit
+// r%64 of valid[r/64] is set. valid has a bit for every row, and no bit set at
+// or beyond len(col). ok is false when no row is valid.
+func IntegerValid[T IntegerT](col []T, valid []uint64) (lo, hi T, ok bool) {
+	for i, w := range valid {
+		if w != 0 {
+			lo = col[64*i+bits.TrailingZeros64(w)]
+			lo, hi = integerValid(col, valid, lo, lo)
+			return lo, hi, true
+		}
+	}
+	return
+}
+
+// FloatValid is Float over the valid rows of col, as IntegerValid describes.
+func FloatValid[T FloatT](col []T, valid []uint64, lo, hi T) (T, T) {
+	n := len(col) / 64
+	if lo, hi, ok := floatValidSIMD(col[:64*n], valid[:n], lo, hi); ok {
+		return floatValidScalar(col[64*n:], valid[n:], lo, hi)
+	}
+	return floatValidScalar(col, valid, lo, hi)
+}
+
+// integerValid widens lo and hi, which are the same valid row of col.
+func integerValid[T IntegerT](col []T, valid []uint64, lo, hi T) (T, T) {
+	n := len(col) / 64
+	if lo, hi, ok := integerValidSIMD(col[:64*n], valid[:n], lo, hi); ok {
+		return integerValidScalar(col[64*n:], valid[n:], lo, hi)
+	}
+	return integerValidScalar(col, valid, lo, hi)
+}
+
+// The scalar loops scan whole words without NULLs as a column, and visit the
+// set bits of the others.
+
+func integerValidScalar[T IntegerT](col []T, valid []uint64, lo, hi T) (T, T) {
+	for _, w := range valid {
+		rows := col[:min(64, len(col))]
+		col = col[len(rows):]
+		if bits.OnesCount64(w) == len(rows) {
+			l, h := integerScalar(rows)
+			lo, hi = min(lo, l), max(hi, h)
+			continue
+		}
+		for ; w != 0; w &= w - 1 {
+			value := rows[bits.TrailingZeros64(w)]
+			lo, hi = min(lo, value), max(hi, value)
+		}
+	}
+	return lo, hi
+}
+
+func floatValidScalar[T FloatT](col []T, valid []uint64, lo, hi T) (T, T) {
+	for _, w := range valid {
+		rows := col[:min(64, len(col))]
+		col = col[len(rows):]
+		if bits.OnesCount64(w) == len(rows) {
+			lo, hi = floatScalar(rows, lo, hi)
+			continue
+		}
+		for ; w != 0; w &= w - 1 {
+			value := rows[bits.TrailingZeros64(w)]
+			if value < lo {
+				lo = value
+			}
+			if value > hi {
+				hi = value
+			}
+		}
+	}
+	return lo, hi
 }
 
 // integerScalar uses two accumulators, each taking a pair of values, to shorten
