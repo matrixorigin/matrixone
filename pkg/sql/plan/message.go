@@ -22,8 +22,16 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 )
 
-func (builder *QueryBuilder) gatherLeavesForMessageFromTopToScan(nodeID int32, orderExpr *plan.Expr) (scanID int32, scanOrderExpr *plan.Expr, staticLimitSafe bool, shuffleJoins []int32) {
+func (builder *QueryBuilder) gatherLeavesForMessageFromTopToScan(nodeID int32, orderExpr *plan.Expr, singleConsumer func(int32) bool) (scanID int32, scanOrderExpr *plan.Expr, staticLimitSafe bool, shuffleJoins []int32) {
+	if !singleConsumer(nodeID) {
+		return -1, nil, false, nil
+	}
 	node := builder.qry.Nodes[nodeID]
+	// These operators select their own input rows. An outer Top must only
+	// prune rows after that selection has taken place.
+	if node.Limit != nil || node.Offset != nil || node.SampleFunc != nil {
+		return -1, nil, false, nil
+	}
 	switch node.NodeType {
 	case plan.Node_PROJECT:
 		if len(node.Children) != 1 || len(node.BindingTags) == 0 {
@@ -37,12 +45,13 @@ func (builder *QueryBuilder) gatherLeavesForMessageFromTopToScan(nodeID int32, o
 		if projectedExpr.GetCol() == nil {
 			return -1, nil, false, nil
 		}
-		return builder.gatherLeavesForMessageFromTopToScan(node.Children[0], projectedExpr)
+		scanID, scanOrderExpr, staticLimitSafe, shuffleJoins = builder.gatherLeavesForMessageFromTopToScan(node.Children[0], projectedExpr, singleConsumer)
+		return scanID, scanOrderExpr, staticLimitSafe && preservesOrderedCandidates(node), shuffleJoins
 	case plan.Node_JOIN:
 		if node.JoinType == plan.Node_INNER || node.JoinType == plan.Node_SEMI {
 			// for now, only support inner join and semi join.
 			// for left join, top operator can directly push down over this
-			scanID, scanOrderExpr, _, shuffleJoins = builder.gatherLeavesForMessageFromTopToScan(node.Children[0], orderExpr)
+			scanID, scanOrderExpr, _, shuffleJoins = builder.gatherLeavesForMessageFromTopToScan(node.Children[0], orderExpr, singleConsumer)
 			if scanID == -1 {
 				return -1, nil, false, nil
 			}
@@ -52,7 +61,7 @@ func (builder *QueryBuilder) gatherLeavesForMessageFromTopToScan(nodeID int32, o
 			return scanID, scanOrderExpr, false, shuffleJoins
 		}
 	case plan.Node_FILTER:
-		scanID, scanOrderExpr, _, shuffleJoins = builder.gatherLeavesForMessageFromTopToScan(node.Children[0], orderExpr)
+		scanID, scanOrderExpr, _, shuffleJoins = builder.gatherLeavesForMessageFromTopToScan(node.Children[0], orderExpr, singleConsumer)
 		return scanID, scanOrderExpr, false, shuffleJoins
 	case plan.Node_TABLE_SCAN:
 		return nodeID, DeepCopyExpr(orderExpr), true, nil
@@ -65,10 +74,14 @@ func (builder *QueryBuilder) handleMessageFromTopToScan(nodeID int32) {
 	if builder.optimizerHints != nil && builder.optimizerHints.sendMessageFromTopToScan != 0 {
 		return
 	}
+	builder.attachTopScanMessages(nodeID, builder.singleConsumerCheck(nodeID))
+}
+
+func (builder *QueryBuilder) attachTopScanMessages(nodeID int32, singleConsumer func(int32) bool) {
 	node := builder.qry.Nodes[nodeID]
 	if len(node.Children) > 0 {
 		for _, child := range node.Children {
-			builder.handleMessageFromTopToScan(child)
+			builder.attachTopScanMessages(child, singleConsumer)
 		}
 	}
 	if node.NodeType != plan.Node_SORT {
@@ -84,7 +97,7 @@ func (builder *QueryBuilder) handleMessageFromTopToScan(nodeID int32) {
 	if orderByCol == nil {
 		return
 	}
-	scanID, scanOrderExpr, staticLimitSafe, shuffleJoins := builder.gatherLeavesForMessageFromTopToScan(node.Children[0], node.OrderBy[0].Expr)
+	scanID, scanOrderExpr, staticLimitSafe, shuffleJoins := builder.gatherLeavesForMessageFromTopToScan(node.Children[0], node.OrderBy[0].Expr, singleConsumer)
 	if scanID == -1 || scanOrderExpr == nil {
 		return
 	}
@@ -124,12 +137,12 @@ func (builder *QueryBuilder) handleMessageFromTopToScan(nodeID int32) {
 	scanOrderBy.Expr = scanOrderExpr
 	// A leading-key block order is not a complete multi-key row order: retain
 	// the original Top comparator and never install a static reader limit.
-	eligibleOrderedLimit := len(node.OrderBy) == 1 && staticLimitSafe && node.Offset == nil && node.RankOption == nil &&
-		isPositiveLiteralLimit(node.Limit)
-	enableOrderedLimit := eligibleOrderedLimit &&
-		canPushCompositePrimaryKeyOrderedLimit(scanNode, scanOrderByCol)
+	bound := blockTopLimit(node.Limit, node.Offset)
+	eligibleOrderedLimit := !builder.isForUpdate && len(node.OrderBy) == 1 && staticLimitSafe && node.RankOption == nil && bound != nil
+	enableOrderedLimit := eligibleOrderedLimit && packedOrderMatchesColumn(scanOrderBy, scanOrderExpr.Typ) &&
+		canPushPrimaryKeyOrderedLimit(scanNode, scanOrderByCol)
 	if len(node.OrderBy) == 1 && canUseRegularIndexHiddenSortKey(scanNode, scanOrderByCol) {
-		if eligibleOrderedLimit {
+		if eligibleOrderedLimit && node.Offset == nil {
 			enableOrderedLimit = canPushRegularIndexOrderedLimit(scanNode)
 			if !enableOrderedLimit {
 				enableOrderedLimit = builder.rewriteRegularIndexCursorRangeFilter(scanNode)
@@ -164,7 +177,7 @@ func (builder *QueryBuilder) handleMessageFromTopToScan(nodeID int32) {
 	scanNode.RecvMsgList = append(scanNode.RecvMsgList, msgHeader)
 	scanNode.OrderBy = append(scanNode.OrderBy, scanOrderBy)
 	if enableOrderedLimit {
-		builder.applyRegularIndexOrderedLimitParam(scanNode, scanOrderBy, node.Limit)
+		builder.applyRegularIndexOrderedLimitParam(scanNode, scanOrderBy, bound)
 	}
 }
 
