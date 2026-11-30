@@ -484,7 +484,8 @@ func TestBlackBoxEndedPrefetchRangeFreesItsBuffer(t *testing.T) {
 	require.Eventually(t, func() bool {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		return len(f.m[diskPath]) == 1 && heldMemory(d) <= flightBufSize(unit)
+		cur, _, _ := g.counts(key)
+		return cur == 1 && len(f.m[diskPath]) == 1 && heldMemory(d) <= flightBufSize(unit)
 	}, 5*time.Second, time.Millisecond, "the second range ended and freed its buffer while the first reads")
 
 	read := make(chan []byte, 1)
