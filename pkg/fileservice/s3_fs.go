@@ -42,11 +42,12 @@ import (
 
 // S3FS is a FileService implementation backed by S3
 type S3FS struct {
-	sqlReadMode SQLReadMode
-	name        string
-	storage     ObjectStorage
-	rawStorage  ObjectStorage
-	keyPrefix   string
+	sqlReadMode     SQLReadMode
+	sqlReadProvider string
+	name            string
+	storage         ObjectStorage
+	rawStorage      ObjectStorage
+	keyPrefix       string
 
 	memCache    *MemCache
 	diskCache   *DiskCache
@@ -108,7 +109,6 @@ func NewS3FS(
 
 	backend := selectObjectStorageBackend(args)
 	fs := &S3FS{
-		sqlReadMode:     objectStorageReadMode(backend, args),
 		name:            args.Name,
 		keyPrefix:       args.KeyPrefix,
 		asyncUpdate:     true,
@@ -116,6 +116,8 @@ func NewS3FS(
 		ioMerger:        NewIOMerger(),
 		parallelMode:    args.ParallelMode,
 	}
+
+	fs.sqlReadMode, fs.sqlReadProvider = objectStorageSQLReadSource(backend, args)
 
 	var err error
 	switch backend {
@@ -1020,6 +1022,17 @@ read_s3:
 }
 
 func (s *S3FS) readDiskCache(ctx context.Context, vector *IOVector, fullFileOnly bool) (openedFullFile bool, err error) {
+	// This hook is installed only for a deadline-bound, read-only stream.
+	// Its disk files are closed before the cache returns. Any subsequent
+	// remote cache or object request runs with its normal concurrency.
+	if len(vector.Entries) == 1 && vector.Entries[0].ReadCloserForRead != nil {
+		if release, ok := ctx.Value(sqlDiskCacheReadKey{}).(func()); ok {
+			if release == nil {
+				return false, nil
+			}
+			defer release()
+		}
+	}
 	diskBytes := func() (total int64) {
 		for _, entry := range vector.Entries {
 			if entry.done && entry.fromCache == s.diskCache {

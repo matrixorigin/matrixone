@@ -343,10 +343,15 @@ func (d Datalink) newReadCloser(ctx context.Context, fs fileservice.FileService)
 		if r != nil {
 			_ = r.Close()
 		}
+		vec.Release()
 		if release != nil {
 			release()
 		}
 		return nil, err
+	}
+	// A disk-cache reader may borrow the entry's allocated data until Close.
+	if vec.Entries[0].Data != nil || vec.Entries[0].CachedData != nil {
+		r = fileservice.NewReadCloserWithCleanup(r, vec.Release)
 	}
 	if release != nil {
 		return fileservice.NewReadCloserWithCleanup(r, release), nil

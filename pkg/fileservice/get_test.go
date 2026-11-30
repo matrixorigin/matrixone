@@ -42,17 +42,30 @@ func TestSQLReadModeForPath(t *testing.T) {
 		{"dynamic Aliyun role", nil, Path{Service: "s3-opts", ServiceArguments: []string{"endpoint=oss-cn.aliyuncs.com", "key=test", "secret=test", "role-arn=role"}}, false, SQLReadBlocking},
 		{"dynamic MinIO role", nil, Path{Service: "s3-opts", ServiceArguments: []string{"endpoint=https://example.invalid", "is-minio=true", "role-arn=role"}}, false, SQLReadInline},
 		{"configured stream", cloud, named, false, SQLReadInline},
-		{"configured range", cloud, named, true, SQLReadLocal},
+		{"configured range", cloud, named, true, SQLReadDiskCache},
 		{"opaque refresh beats the cache", opaque, named, true, SQLReadBlocking},
 		{"unknown named service", &S3FS{name: "shared"}, named, true, SQLReadBlocking},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, SQLReadModeForPath(tc.fs, tc.path, tc.cachedRange))
+			mode, _ := SQLReadModeForPath(tc.fs, tc.path, tc.cachedRange)
+			assert.Equal(t, tc.want, mode)
 		})
 	}
 	assert.Equal(t, SQLReadBlocking, objectStorageReadMode(objectStorageMinio, ObjectStorageArguments{RoleARN: "role"}))
 	assert.Equal(t, SQLReadBlocking, objectStorageReadMode(objectStorageAliyun, ObjectStorageArguments{RAMRole: "role"}))
 	assert.Equal(t, SQLReadInline, objectStorageReadMode(objectStorageAliyun, ObjectStorageArguments{BearerToken: "test"}))
+}
+
+func TestBlockingSQLReadsShareTheProviderAuthority(t *testing.T) {
+	mode, configured := objectStorageSQLReadSource(objectStorageHDFS, ObjectStorageArguments{Endpoint: "HOST:9000"})
+	assert.Equal(t, SQLReadBlocking, mode)
+	mode, dynamic := SQLReadModeForPath(nil, Path{Service: "hdfs", File: "another-object",
+		ServiceArguments: []string{"endpoint=hdfs://caller@host:9000/path?user=other", "user=tenant"}}, false)
+	assert.Equal(t, SQLReadBlocking, mode)
+	assert.Equal(t, "endpoint:host:9000", configured)
+	assert.Equal(t, configured, dynamic)
+	_, other := SQLReadModeForPath(nil, Path{Service: "hdfs", ServiceArguments: []string{"endpoint=other:9000"}}, false)
+	assert.NotEqual(t, configured, other)
 }
 
 func TestGetForBackup(t *testing.T) {

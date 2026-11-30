@@ -24,6 +24,15 @@ import (
 type sqlFileAccessKey struct{}
 type sqlFileAccessPolicy struct{ serverData bool }
 
+type sqlDiskCacheReadKey struct{}
+
+// WithSQLDiskCacheRead scopes a local permit to the lookup of a streamed SQL
+// range. A nil release skips an optional lookup when local capacity is busy.
+// The caller also releases its slot if the read exits before reaching the cache.
+func WithSQLDiskCacheRead(ctx context.Context, release func()) context.Context {
+	return context.WithValue(ctx, sqlDiskCacheReadKey{}, release)
+}
+
 // WithSQLFileAccess binds a statement identity, never an account-number grant.
 // The snapshot must be rebound after the caller installs its current identity.
 func WithSQLFileAccess(ctx context.Context, account, role string) context.Context {

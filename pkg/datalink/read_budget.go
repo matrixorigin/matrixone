@@ -17,6 +17,7 @@ package datalink
 import (
 	"context"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -28,8 +29,63 @@ import (
 	"golang.org/x/sync/semaphore"
 )
 
-var localReadSlots = semaphore.NewWeighted(int64(2 * runtime.GOMAXPROCS(0)))
-var blockingReadSlots = semaphore.NewWeighted(int64(2 * runtime.GOMAXPROCS(0)))
+var perProviderReads = runtime.GOMAXPROCS(0)
+var localReadSlots = semaphore.NewWeighted(int64(2 * perProviderReads))
+var blockingReadSlots = semaphore.NewWeighted(int64(2 * perProviderReads))
+
+// Only admitted workers have entries. Waiters on a full provider return their
+// global slot before sleeping, leaving capacity for other providers.
+var blockingProviders = struct {
+	sync.Mutex
+	active map[string]*providerReads
+}{active: make(map[string]*providerReads)}
+
+type providerReads struct {
+	count int
+	room  chan struct{}
+}
+
+func acquireBlockingRead(ctx context.Context, key string) (func(), error) {
+	for {
+		if err := blockingReadSlots.Acquire(ctx, 1); err != nil {
+			return nil, err
+		}
+		blockingProviders.Lock()
+		p := blockingProviders.active[key]
+		if p == nil {
+			p = new(providerReads)
+			blockingProviders.active[key] = p
+		}
+		if p.count < perProviderReads {
+			p.count++
+			blockingProviders.Unlock()
+			return func() {
+				blockingProviders.Lock()
+				p.count--
+				if p.room != nil {
+					close(p.room)
+					p.room = nil
+				}
+				if p.count == 0 {
+					delete(blockingProviders.active, key)
+				}
+				blockingProviders.Unlock()
+				blockingReadSlots.Release(1)
+			}, nil
+		}
+		if p.room == nil {
+			p.room = make(chan struct{})
+		}
+		room := p.room
+		blockingProviders.Unlock()
+		blockingReadSlots.Release(1)
+		select {
+		case <-room:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
 
 func readDatalink[T any](proc *process.Process, source Datalink, cachedRange bool, read func(context.Context, fileservice.FileService) (T, error)) (T, error) {
 	ctx, fs := proc.Ctx, proc.GetFileService()
@@ -45,17 +101,24 @@ func readDatalink[T any](proc *process.Process, source Datalink, cachedRange boo
 		var zero T
 		return zero, err
 	}
-	var slots *semaphore.Weighted
-	switch fileservice.SQLReadModeForPath(fs, path, cachedRange) {
+	mode, provider := fileservice.SQLReadModeForPath(fs, path, cachedRange)
+	var release func()
+	switch mode {
 	case fileservice.SQLReadLocal:
-		slots = localReadSlots
+		err = localReadSlots.Acquire(ctx, 1)
+		release = func() { localReadSlots.Release(1) }
+	case fileservice.SQLReadDiskCache:
+		if !localReadSlots.TryAcquire(1) {
+			ctx = fileservice.WithSQLDiskCacheRead(process.SQLFileAccessContext(ctx, proc), nil)
+			return read(ctx, fs)
+		}
+		release = sync.OnceFunc(func() { localReadSlots.Release(1) })
 	case fileservice.SQLReadBlocking:
-		slots = blockingReadSlots
+		release, err = acquireBlockingRead(ctx, provider)
 	default:
 		return read(process.SQLFileAccessContext(ctx, proc), fs)
 	}
-
-	if err := slots.Acquire(ctx, 1); err != nil {
+	if err != nil {
 		var zero T
 		return zero, err
 	}
@@ -63,8 +126,11 @@ func readDatalink[T any](proc *process.Process, source Datalink, cachedRange boo
 	counters := new(perfcounter.CounterSet)
 	stats := statistic.NewStatsInfo()
 	started := time.Now()
-	result, err := async.Await(ctx, func() { slots.Release(1) }, func(worker context.Context) (T, error) {
+	result, err := async.Await(ctx, release, func(worker context.Context) (T, error) {
 		worker = fileservice.WithSQLFileAccess(worker, account, role)
+		if mode == fileservice.SQLReadDiskCache {
+			worker = fileservice.WithSQLDiskCacheRead(worker, release)
+		}
 		worker = perfcounter.WithCounterSet(worker, counters)
 		worker = statistic.ContextWithStatsInfo(worker, stats)
 		return read(worker, fs)

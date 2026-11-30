@@ -16,6 +16,7 @@ package fileservice
 
 import (
 	"context"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -137,37 +138,57 @@ const (
 	SQLReadBlocking SQLReadMode = iota
 	SQLReadInline
 	SQLReadLocal
+	SQLReadDiskCache
 )
 
-func SQLReadModeForPath(fs FileService, path Path, cachedRange bool) SQLReadMode {
+// SQLReadModeForPath also identifies the source of opaque work. Only an
+// admitted blocking read needs a provider key. Object paths, options and
+// credentials never participate in that key.
+func SQLReadModeForPath(fs FileService, path Path, cachedRange bool) (SQLReadMode, string) {
 	if path.Service == "" {
-		return SQLReadLocal
+		return SQLReadLocal, ""
 	}
 	if len(path.ServiceArguments) != 0 {
 		args, err := parseFileServiceArguments(path, true)
 		if err != nil {
-			return SQLReadInline // The normal path reports the argument error.
+			return SQLReadInline, "" // The normal path reports the argument error.
 		}
-		// Dynamic SQL construction uses request-owned credentials.
 		args.callerCredentialsOnly = true
-		return objectStorageReadMode(selectObjectStorageBackend(args), args)
+		return objectStorageSQLReadSource(selectObjectStorageBackend(args), args)
 	}
 
 	service, err := Get[ETLFileService](fs, path.Service)
 	if err != nil {
-		return SQLReadInline // The lookup error is synchronous.
+		return SQLReadInline, "" // The lookup error is synchronous.
 	}
 	switch service := service.(type) {
 	case *LocalETLFS:
-		return SQLReadLocal
+		return SQLReadLocal, ""
 	case *S3FS:
 		if service.sqlReadMode == SQLReadInline && cachedRange && service.diskCache != nil {
-			return SQLReadLocal
+			return SQLReadDiskCache, ""
 		}
-		return service.sqlReadMode
-	default:
-		return SQLReadBlocking
+		return service.sqlReadMode, service.sqlReadProvider
 	}
+	return SQLReadBlocking, service.Name()
+}
+
+// Name a blocking endpoint by its authority, shared across configured and
+// dynamic instances. File names, userinfo and credentials are not identities.
+func objectStorageSQLReadSource(backend objectStorageBackend, args ObjectStorageArguments) (SQLReadMode, string) {
+	mode := objectStorageReadMode(backend, args)
+	if mode != SQLReadBlocking {
+		return mode, ""
+	}
+	u, err := url.Parse(args.Endpoint)
+	if err != nil || u.Host == "" {
+		// A bare host:port parses as a scheme and opaque path.
+		u, err = url.Parse("//" + args.Endpoint)
+	}
+	if err != nil {
+		return mode, "endpoint:"
+	}
+	return mode, "endpoint:" + strings.ToLower(u.Host)
 }
 
 // Some SDKs acquire credentials before executing the context-bound request.

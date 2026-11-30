@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/datalink/pdf"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -39,6 +40,34 @@ type blockedReadService struct {
 	fileservice.ETLFileService
 	name string
 	open func(context.Context, *fileservice.IOVector) error
+}
+
+type countedReadData struct {
+	fscache.Data
+	releases int
+}
+
+func (c *countedReadData) Release() { c.releases++ }
+
+func TestDatalinkReaderOwnsCacheEntryUntilClose(t *testing.T) {
+	for _, openErr := range []error{nil, io.ErrUnexpectedEOF} {
+		data := new(countedReadData)
+		fs := &blockedReadService{open: func(_ context.Context, v *fileservice.IOVector) error {
+			v.Entries[0].CachedData = data
+			*v.Entries[0].ReadCloserForRead = io.NopCloser(strings.NewReader("cached"))
+			return openErr
+		}}
+		r, err := (Datalink{MoPath: "shared:object", Size: 6}).NewReadCloser(readTestProcess(t, fs, t.Context()))
+		if openErr != nil {
+			require.ErrorIs(t, err, openErr)
+		} else {
+			require.NoError(t, err)
+			require.Zero(t, data.releases)
+			require.NoError(t, r.Close())
+			require.NoError(t, r.Close())
+		}
+		require.Equal(t, 1, data.releases)
+	}
 }
 
 func TestPlainTextReturnsWhilePDFExtractionIsBlocked(t *testing.T) {

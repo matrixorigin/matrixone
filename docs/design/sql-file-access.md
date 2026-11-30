@@ -99,11 +99,17 @@ below; background work never reconstructs a foreground administrator grant.
 ### Reads with a statement deadline
 
 Context-aware object streams and metadata requests use the statement context
-directly. Local reads and disk-cache-eligible ranges use a separate worker
-budget from HDFS and backends with noninterruptible credential refresh. A worker
-that outlives the request retains its slot until it closes the reader and any
-temporary service. Configured services remain owned by their registry. The
-caller records the worker's observed I/O statistics before returning.
+directly. A finite stream can use an available local worker for its disk-cache
+lookup. A miss releases the slot before the remote request. If local workers are
+busy, the stream goes straight to the origin through the normal read path.
+
+Noninterruptible reads, including HDFS and synchronous credential refresh,
+share a process limit of twice the initial GOMAXPROCS. A single provider can
+occupy at most half that capacity. Configured and dynamic object stores
+share a limit by endpoint authority. Other borrowed services use their registered
+name. Active reads retain admission through cleanup, even after their caller
+returns. Configured services remain owned by their registry. The caller records
+the worker's observed I/O statistics before returning.
 
 Document conversion and WASM compilation have their own worker capacity.
 A document slot covers both reading and conversion so the worker count also

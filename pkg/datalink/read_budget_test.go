@@ -22,7 +22,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -47,7 +46,7 @@ func readTestProcess(t *testing.T, fs fileservice.FileService, ctx context.Conte
 }
 
 func TestStalledServicesDoNotBlockLocalDatalink(t *testing.T) {
-	n := 2 * runtime.GOMAXPROCS(0)
+	n := 2 * perProviderReads
 	started := make(chan struct{}, n)
 	blocked := make(chan struct{})
 	release := sync.OnceFunc(func() { close(blocked) })
@@ -107,15 +106,57 @@ func TestStalledServicesDoNotBlockLocalDatalink(t *testing.T) {
 	blockingReadSlots.Release(int64(n))
 }
 
+func TestStalledProviderLeavesCapacityForAnotherProvider(t *testing.T) {
+	n := 2 * perProviderReads
+	started := make(chan struct{}, n)
+	blocked := make(chan struct{})
+	release := sync.OnceFunc(func() { close(blocked) })
+	defer release()
+	stalled := &blockedReadService{name: "stalled", open: func(_ context.Context, v *fileservice.IOVector) error {
+		started <- struct{}{}
+		<-blocked
+		*v.Entries[0].ReadCloserForRead = io.NopCloser(strings.NewReader("late"))
+		return nil
+	}}
+	healthy := &blockedReadService{name: "healthy", open: func(_ context.Context, v *fileservice.IOVector) error {
+		*v.Entries[0].ReadCloserForRead = io.NopCloser(strings.NewReader("healthy"))
+		return nil
+	}}
+	fs, err := fileservice.NewFileServices("stalled", stalled, healthy)
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	proc := readTestProcess(t, fs, ctx)
+	results := make(chan error, n)
+	for i := range n {
+		go func() {
+			_, err := (Datalink{MoPath: fmt.Sprintf("stalled:object%d", i), Size: -1}).GetBytes(proc)
+			results <- err
+		}()
+	}
+	for range n {
+		require.ErrorIs(t, <-results, context.DeadlineExceeded)
+	}
+	other, stop := context.WithTimeout(t.Context(), time.Second)
+	defer stop()
+	data, err := (Datalink{MoPath: "healthy:object", Size: -1}).GetBytes(readTestProcess(t, fs, other))
+	require.NoError(t, err)
+	require.Equal(t, "healthy", string(data))
+	require.Len(t, started, n/2)
+	release()
+	require.NoError(t, blockingReadSlots.Acquire(other, int64(n)))
+	blockingReadSlots.Release(int64(n))
+}
+
 func TestResponsiveDatalinkReadsOverlapAndKeepAccounting(t *testing.T) {
-	n := 2 * runtime.GOMAXPROCS(0)
+	n := 2*perProviderReads + 1
 	started := make(chan struct{}, n)
 	release := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		started <- struct{}{}
 		select {
 		case <-release:
-			_, _ = io.WriteString(w, "data")
+			http.ServeContent(w, r, "object", time.Time{}, strings.NewReader("data"))
 		case <-r.Context().Done():
 		}
 	}))
@@ -141,8 +182,11 @@ func TestResponsiveDatalinkReadsOverlapAndKeepAccounting(t *testing.T) {
 		err   error
 	}
 	results := make(chan outcome, n)
-	link := Datalink{MoPath: "s3:object", Size: -1}
-	for range n {
+	for i := range n {
+		link := Datalink{MoPath: "s3:object", Size: 4}
+		if i == n-1 {
+			link.Size = -1
+		}
 		go func() {
 			value, err := link.GetBytes(proc)
 			results <- outcome{value, err}
@@ -158,6 +202,14 @@ func TestResponsiveDatalinkReadsOverlapAndKeepAccounting(t *testing.T) {
 			t.Fatal("responsive read stalled before reaching the backend")
 		}
 	}
+	// All disk probes missed and every GET is still pending.
+	localCtx, stop := context.WithTimeout(ctx, time.Second)
+	defer stop()
+	path := filepath.Join(t.TempDir(), "data")
+	require.NoError(t, os.WriteFile(path, []byte("local"), 0600))
+	local, err := (Datalink{MoPath: path, Size: -1}).GetBytes(readTestProcess(t, fs, localCtx))
+	require.NoError(t, err)
+	require.Equal(t, "local", string(local))
 	unblock()
 	for range n {
 		select {
@@ -170,7 +222,24 @@ func TestResponsiveDatalinkReadsOverlapAndKeepAccounting(t *testing.T) {
 	}
 	require.EqualValues(t, n, counters.FileService.S3.Get.Load())
 	require.Positive(t, stats.IOAccessTimeConsumption)
-	t.Logf("%d reads reached the same provider before release", n)
+	fs.SetAsyncUpdate(false)
+	require.NoError(t, fs.PrefetchFile(ctx, "s3:object"))
+	reads := counters.FileService.S3.Get.Load()
+	link := Datalink{MoPath: "s3:object", Offset: 1, Size: 2}
+	data, err := link.GetBytes(proc)
+	require.NoError(t, err)
+	require.Equal(t, "at", string(data))
+	require.EqualValues(t, reads, counters.FileService.S3.Get.Load())
+	require.Positive(t, counters.FileService.Cache.Disk.Hit.Load())
+
+	// Even a cached range can use the origin when local calls occupy all slots.
+	slots := int64(2 * perProviderReads)
+	require.NoError(t, localReadSlots.Acquire(ctx, slots))
+	defer localReadSlots.Release(slots)
+	data, err = link.GetBytes(proc)
+	require.NoError(t, err)
+	require.Equal(t, "at", string(data))
+	require.EqualValues(t, reads+1, counters.FileService.S3.Get.Load())
 }
 
 func TestDetachedReadMergesAccountingBeforeCallerReturns(t *testing.T) {
@@ -229,7 +298,7 @@ func TestDetachedReadMergesAccountingBeforeCallerReturns(t *testing.T) {
 				release()
 				drain, stop := context.WithTimeout(t.Context(), 5*time.Second)
 				defer stop()
-				n := int64(2 * runtime.GOMAXPROCS(0))
+				n := int64(2 * perProviderReads)
 				require.NoError(t, blockingReadSlots.Acquire(drain, n))
 				blockingReadSlots.Release(n)
 				require.Zero(t, counters.FileService.S3.Get.Load())
