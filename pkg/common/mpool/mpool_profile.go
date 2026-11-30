@@ -22,18 +22,22 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 )
 
-var profilingEnabled atomic.Bool
-
 // EnableProfiling turns on tracking for off-heap mpool allocations. Ordinary
 // allocations are grouped by sampled call stack; accounted allocations are
 // grouped by their explicit owner/site provenance.
-func EnableProfiling() { profilingEnabled.Store(true) }
+func EnableProfiling() {
+	enabled := true
+	malloc.SetDefaultConfig(malloc.Config{MpoolProfiling: &enabled})
+}
 
 // DisableProfiling turns off per-allocation stack tracking.
-func DisableProfiling() { profilingEnabled.Store(false) }
+func DisableProfiling() {
+	enabled := false
+	malloc.SetDefaultConfig(malloc.Config{MpoolProfiling: &enabled})
+}
 
 // ProfilingEnabled reports whether mpool profiling is active.
-func ProfilingEnabled() bool { return profilingEnabled.Load() }
+func ProfilingEnabled() bool { return malloc.MpoolProfileFraction() != 0 }
 
 // Sharded map to track per-pointer profile sample values for inuse tracking.
 const numProfileShards = 128
@@ -65,11 +69,6 @@ func init() {
 	for i := range globalProfileShards {
 		globalProfileShards[i].m = make(map[uintptr]*malloc.HeapSampleValues, 64)
 	}
-	// Register with the malloc config system so that patching MpoolProfiling
-	// via malloc.SetDefaultConfig dynamically enables/disables profiling.
-	malloc.SetMpoolProfilingHandler(func(enabled bool) {
-		profilingEnabled.Store(enabled)
-	})
 }
 
 func getProfileShard(ptr uintptr) *profileShard {
@@ -83,11 +82,12 @@ func getProfileShard(ptr uintptr) *profileShard {
 }
 
 func profileRecordAlloc(skip int, ptr uintptr, sz int64) {
-	if !profilingEnabled.Load() {
+	fraction := malloc.MpoolProfileFraction()
+	if fraction == 0 {
 		return
 	}
 	profiler := malloc.GlobalProfiler()
-	values := profiler.Sample(skip, 1)
+	values := profiler.Sample(skip, fraction)
 	values.Bytes.Allocated.Add(uint64(sz))
 	values.Objects.Allocated.Add(1)
 	values.Bytes.Inuse.Add(sz)

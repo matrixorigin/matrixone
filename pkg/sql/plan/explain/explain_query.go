@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/models"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
+	"github.com/matrixorigin/matrixone/pkg/vm"
 )
 
 const (
@@ -159,12 +160,49 @@ func (e *ExplainQueryImpl) ExplainPlan(ctx context.Context, buffer *ExplainDataB
 		buffer.Lines = []string{string(data)}
 		return nil
 	}
+	if options.Analyze && options.ResultRowsOnly {
+		outline := *options
+		outline.Analyze = false
+		outline.Verbose = false
+		// Avoid reporting background-query outcomes or per-operator estimates
+		// and counts. Those operators may run before the role-rule filter.
+		if err := explainSinglePlan(e.QueryPlan, ctx, buffer, &outline); err != nil {
+			return err
+		}
+		buffer.PushNewLine("Execution details hidden by role policy", false, 0)
+		if options.ResultRowsLine != "" {
+			buffer.PushNewLine(options.ResultRowsLine, false, 0)
+		}
+		return checkPlan(ctx, buffer.Lines, options.CheckExpr)
+	}
 	err := explainPlanTree(e.QueryPlan, ctx, buffer, options)
 	if err != nil {
 		return err
 	}
 
 	return checkPlan(ctx, buffer.Lines, options.CheckExpr)
+}
+
+// ResultRowsLine reports the completed SELECT's client output. The compiler
+// places the coordinator Output above execution-time limits and remote merges.
+// Dependent and producer operators do not write to that output.
+func ResultRowsLine(qry *plan.Query, phy *models.PhyPlan) string {
+	if qry == nil || qry.StmtType != plan.Query_SELECT || phy == nil {
+		return ""
+	}
+	var rows int64
+	found := false
+	for _, scope := range phy.LocalScope {
+		root := scope.RootOperator
+		if root != nil && root.OpName == vm.Output.String() && root.OpStats != nil {
+			rows += root.OpStats.OutputRows
+			found = true
+		}
+	}
+	if found {
+		return fmt.Sprintf("Result: outputRows=%d", rows)
+	}
+	return ""
 }
 
 func explainPlanTree(qry *plan.Query, ctx context.Context, buffer *ExplainDataBuffer, options *ExplainOptions) error {
