@@ -2,6 +2,9 @@ name: Rehearse CS Coverage image
 on:
   push:
     branches: [codex/validate-cs-coverage-tools]
+concurrency:
+  group: cs-coverage-tools-rehearsal
+  cancel-in-progress: true
 permissions:
   contents: read
 env:
