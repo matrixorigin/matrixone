@@ -217,7 +217,7 @@ func projectedSelectedRange(src *batch.Batch, start, rows int) (uint64, error) {
 }
 
 // projectedUnionArea mirrors the logical payload that UnionBatch retains and
-// UnionInt32 later materializes. The physical result is retained for focused
+// Union later materializes. The physical result is retained for focused
 // allocation tests and documents the const/full-vector distinction.
 func unionBatchAreaProjection(
 	src *vector.Vector,
