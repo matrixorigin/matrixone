@@ -86,17 +86,7 @@ func WithBoundedRuns() SinkerOption {
 	return func(sinker *Sinker) { sinker.config.boundedRuns = true }
 }
 
-// BatchBuffer lends a Sinker the batches it fills and merges into, and takes
-// them back for reuse.
-type BatchBuffer interface {
-	// FetchWithTypes returns an empty batch whose vectors belong to the pool.
-	FetchWithTypes([]types.Type, *mpool.MPool) *batch.Batch
-	Putback(*batch.Batch, *mpool.MPool)
-	Len() int
-	Close(*mpool.MPool)
-}
-
-func WithBuffer(buffer BatchBuffer, isOwner bool) SinkerOption {
+func WithBuffer(buffer *batch.FreeList, isOwner bool) SinkerOption {
 	return func(sinker *Sinker) {
 		sinker.buf.isOwner = isOwner
 		sinker.buf.buffers = buffer
@@ -452,9 +442,12 @@ type Sinker struct {
 	}
 
 	buf struct {
-		isOwner  bool
-		bufStats sinkerStats
-		buffers  BatchBuffer
+		isOwner bool
+		buffers *batch.FreeList
+		// onGet replaces buffers.Get, and onPut runs after buffers.Put, where
+		// tests inject failures. Both are nil outside tests.
+		onGet func() *batch.Batch
+		onPut func()
 	}
 
 	pipe struct {
@@ -497,7 +490,6 @@ func (sinker *Sinker) fillDefaults() {
 	}
 
 	sinker.staged.inMemStats.Name = "staged inmem stats"
-	sinker.buf.bufStats.Name = "buffer stats"
 
 	if sinker.buf.buffers == nil {
 		sinker.buf.isOwner = true
@@ -814,15 +806,12 @@ func (sinker *Sinker) cleanupRunOnFailure(ctx context.Context, operationErr *err
 }
 
 func (sinker *Sinker) fetchBuffer() (*batch.Batch, error) {
-	x := sinker.buf.buffers.Len()
-	bat := sinker.buf.buffers.FetchWithTypes(sinker.schema.attrTypes, sinker.mp)
-	y := sinker.buf.buffers.Len()
-
-	if x < y {
-		sinker.buf.bufStats.updateCount(-1)
-		sinker.buf.bufStats.updateBytes(-bat.Size())
+	var bat *batch.Batch
+	if sinker.buf.onGet != nil {
+		bat = sinker.buf.onGet()
+	} else {
+		bat = sinker.buf.buffers.Get(sinker.schema.attrTypes, sinker.mp)
 	}
-
 	if err := bat.PreExtend(sinker.mp, objectio.BlockMaxRows); err != nil {
 		// Earlier vectors may already have allocated before a later one failed.
 		// The fetched batch is no longer owned by the freelist, so release it.
@@ -837,13 +826,9 @@ func (sinker *Sinker) putBackBuffer(bat *batch.Batch) {
 		bat.Clean(sinker.mp)
 		return
 	}
-	x := sinker.buf.buffers.Len()
-	sinker.buf.buffers.Putback(bat, sinker.mp)
-	y := sinker.buf.buffers.Len()
-
-	if x > y {
-		sinker.buf.bufStats.updateCount(1)
-		sinker.buf.bufStats.updateBytes(bat.Size())
+	sinker.buf.buffers.Put(bat, sinker.mp)
+	if sinker.buf.onPut != nil {
+		sinker.buf.onPut()
 	}
 }
 

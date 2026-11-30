@@ -25,7 +25,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 func MakeLoadFunc(
@@ -70,10 +69,9 @@ func MakeLoadFunc(
 	}, releaseFn
 }
 
-func MakeGCWindowBuffer(size int) *containers.OneSchemaBatchBuffer {
-	return containers.NewOneSchemaBatchBuffer(
-		size, ObjectTableAttrs, ObjectTableTypes,
-	)
+// MakeGCWindowBuffer returns a buffer of batches of ObjectTableTypes.
+func MakeGCWindowBuffer(size int) *batch.FreeList {
+	return batch.NewFreeListWithLimit(size)
 }
 
 func DeleteObjects(

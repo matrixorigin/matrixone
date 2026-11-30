@@ -22,14 +22,12 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -38,20 +36,26 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-type ownershipFailFS struct{ fileservice.FileService }
+// ownershipFailFS fails writes, and the first delete of what they may have
+// left: that one runs inside the failed write, so the writer deletes again as
+// it closes. onDelete runs on each delete.
+type ownershipFailFS struct {
+	fileservice.FileService
+	deletes  int
+	onDelete func()
+}
 
 func (f *ownershipFailFS) Write(context.Context, fileservice.IOVector) error {
 	return errors.New("injected object write failure")
 }
 
-type ownershipTrackingBuffer struct {
-	*batch.FreeList
-	onClose func()
-}
-
-func (b *ownershipTrackingBuffer) Close(mp *mpool.MPool) {
-	b.onClose()
-	b.FreeList.Close(mp)
+func (f *ownershipFailFS) Delete(ctx context.Context, names ...string) error {
+	f.deletes++
+	f.onDelete()
+	if f.deletes == 1 {
+		return errors.New("injected object delete failure")
+	}
+	return f.FileService.Delete(ctx, names...)
 }
 
 func TestSortAndSyncDropsTransferredBatchOnWriteError(t *testing.T) {
@@ -67,7 +71,8 @@ func TestSortAndSyncDropsTransferredBatchOnWriteError(t *testing.T) {
 	fs, err := fileservice.NewMemoryFS(defines.SharedFileServiceName, fileservice.DisabledCacheConfig, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { fs.Close(ctx) })
-	proc := testutil.NewProcess(t, testutil.WithFileService(&ownershipFailFS{fs}))
+	failFS := &ownershipFailFS{FileService: fs}
+	proc := testutil.NewProcess(t, testutil.WithFileService(failFS))
 	columnType := types.New(types.T_varchar, 256, 0)
 	input := batch.NewWithSize(1)
 	input.Vecs[0] = vector.NewVec(columnType, proc.Mp())
@@ -78,18 +83,17 @@ func TestSortAndSyncDropsTransferredBatchOnWriteError(t *testing.T) {
 	}
 	input.SetRowCount(int(objectio.BlockMaxRows))
 	bats := []*batch.Batch{input}
-	seenClose, retained := false, false
-	buf := &ownershipTrackingBuffer{FreeList: batch.NewFreeList()}
-	buf.onClose = func() { seenClose = true; retained = bats[0] != nil }
+	retained := false
+	failFS.onDelete = func() { retained = bats[0] != nil }
 	table := &planpb.TableDef{
 		DbName: "ownership_db", Name: "ownership_table",
 		Pkey: &planpb.PrimaryKeyDef{PkeyColName: "absent"},
 		Cols: []*planpb.ColDef{{Name: "v", Typ: planpb.Type{Id: int32(types.T_varchar), Width: 256}}},
 	}
 	writer := &s3WriterDelegate{}
-	err = writer.sortAndSyncOneTable(proc, table, process.NewTempAnalyzer(), 0, false, bats, true, ioutil.WithBuffer(buf, true))
+	err = writer.sortAndSyncOneTable(proc, table, process.NewTempAnalyzer(), 0, false, bats, true)
 	require.ErrorContains(t, err, "injected object write failure")
-	require.True(t, seenClose, "the sinker must have closed after the failed write")
+	require.Greater(t, failFS.deletes, 1, "the writer must have closed after the failed write")
 	require.False(t, retained, "the caller must drop a batch as soon as the sinker takes ownership")
 }
 
@@ -99,24 +103,28 @@ func TestSortAndSyncRetainsUntransferredBatchOnWriteError(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { fs.Close(ctx) })
 	proc := testutil.NewProcess(t, testutil.WithFileService(fs))
-	input := batch.NewWithSize(1)
+	baseline := proc.Mp().CurrNB()
+	input := batch.NewWithSize(2)
+	input.Vecs[1] = vector.NewVec(types.New(types.T_varchar, 256, 0), proc.Mp())
+	require.NoError(t, input.Vecs[1].PreExtend(int(objectio.BlockMaxRows), proc.Mp()))
+	require.Greater(t, proc.Mp().CurrNB(), baseline)
 	input.Vecs[0] = nil // Validation fails before ownership is transferred.
 	input.SetRowCount(int(objectio.BlockMaxRows))
 	bats := []*batch.Batch{input}
-	seenClose, retained := false, false
-	buf := &ownershipTrackingBuffer{FreeList: batch.NewFreeList()}
-	buf.onClose = func() { seenClose = true; retained = bats[0] != nil }
 	table := &planpb.TableDef{
 		DbName: "ownership_db", Name: "ownership_table",
 		Pkey: &planpb.PrimaryKeyDef{PkeyColName: "absent"},
-		Cols: []*planpb.ColDef{{Name: "v", Typ: planpb.Type{Id: int32(types.T_varchar), Width: 256}}},
+		Cols: []*planpb.ColDef{
+			{Name: "v", Typ: planpb.Type{Id: int32(types.T_varchar), Width: 256}},
+			{Name: "w", Typ: planpb.Type{Id: int32(types.T_varchar), Width: 256}, Seqnum: 1},
+		},
 	}
 	writer := &s3WriterDelegate{}
-	err = writer.sortAndSyncOneTable(proc, table, process.NewTempAnalyzer(), 0, false, bats, true, ioutil.WithBuffer(buf, true))
+	err = writer.sortAndSyncOneTable(proc, table, process.NewTempAnalyzer(), 0, false, bats, true)
 	require.ErrorContains(t, err, "nil vector")
-	require.True(t, seenClose)
-	require.True(t, retained, "the caller retains a batch rejected before transfer")
-	require.Nil(t, bats[0], "the caller's deferred cleanup releases the batch")
+	require.Nil(t, bats[0])
+	require.Equal(t, baseline, proc.Mp().CurrNB(),
+		"the caller retains a batch rejected before transfer, and its deferred cleanup releases it")
 }
 
 type resetFailureFS struct {

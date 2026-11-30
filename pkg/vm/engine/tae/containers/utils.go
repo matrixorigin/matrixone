@@ -17,7 +17,6 @@ package containers
 import (
 	"bytes"
 	"fmt"
-	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -39,105 +38,6 @@ func MarkNull(vec *vector.Vector, row uint32) error {
 	}
 	mask.Add(uint64(row))
 	return nil
-}
-
-type OneSchemaBatchBuffer struct {
-	sync.Mutex
-	sizeCap  int
-	currSize int
-	attrs    []string
-	typs     []types.Type
-	buffer   []*batch.Batch
-}
-
-func NewOneSchemaBatchBuffer(
-	sizeCap int,
-	attrs []string,
-	typs []types.Type,
-) *OneSchemaBatchBuffer {
-	if sizeCap <= 0 {
-		sizeCap = mpool.MB * 32
-	}
-	return &OneSchemaBatchBuffer{
-		sizeCap: sizeCap,
-		buffer:  make([]*batch.Batch, 0),
-		attrs:   attrs,
-		typs:    typs,
-	}
-}
-
-// Attrs returns the column names of the buffer's schema.
-func (bb *OneSchemaBatchBuffer) Attrs() []string {
-	return bb.attrs
-}
-
-func (bb *OneSchemaBatchBuffer) Len() int {
-	bb.Lock()
-	defer bb.Unlock()
-	return len(bb.buffer)
-}
-
-func (bb *OneSchemaBatchBuffer) FetchWithTypes(types []types.Type, mp *mpool.MPool) *batch.Batch {
-	bb.Lock()
-	defer bb.Unlock()
-	if len(types) != len(bb.typs) {
-		panic(fmt.Sprintf("the length of types not match: bb.types=%v, types=%v",
-			bb.typs, types))
-	}
-	for i := range types {
-		if types[i].Oid != bb.typs[i].Oid {
-			panic(fmt.Sprintf("types not match: %s %s", types[i].String(), bb.typs[i].String()))
-		}
-	}
-	if len(bb.buffer) == 0 || !batchOfPool(bb.buffer[len(bb.buffer)-1], mp) {
-		return batch.NewWithTypes(bb.typs, mp)
-	}
-	bat := bb.buffer[len(bb.buffer)-1]
-	bb.buffer = bb.buffer[:len(bb.buffer)-1]
-	bb.currSize -= bat.Allocated()
-	return bat
-}
-
-func (bb *OneSchemaBatchBuffer) Fetch(mp *mpool.MPool) *batch.Batch {
-	bb.Lock()
-	defer bb.Unlock()
-	if len(bb.buffer) == 0 || !batchOfPool(bb.buffer[len(bb.buffer)-1], mp) {
-		return batch.NewWithTypes(bb.typs, mp)
-	}
-	bat := bb.buffer[len(bb.buffer)-1]
-	bb.buffer = bb.buffer[:len(bb.buffer)-1]
-	bb.currSize -= bat.Allocated()
-	return bat
-}
-
-func (bb *OneSchemaBatchBuffer) Putback(bat *batch.Batch, mp *mpool.MPool) {
-	bb.Lock()
-	defer bb.Unlock()
-	if bat == nil || bat.Vecs == nil {
-		return
-	}
-
-	bat.CleanOnlyData()
-	newSize := bb.currSize + bat.Allocated()
-	if newSize > bb.sizeCap {
-		bat.Clean(mp)
-		return
-	}
-
-	bb.buffer = append(bb.buffer, bat)
-	bb.currSize = newSize
-}
-
-func (bb *OneSchemaBatchBuffer) Close(mp *mpool.MPool) {
-	bb.Lock()
-	defer bb.Unlock()
-	for i := range bb.buffer {
-		if bb.buffer[i] != nil {
-			bb.buffer[i].Clean(mp)
-			bb.buffer[i] = nil
-		}
-	}
-	bb.buffer = nil
 }
 
 // ### Shallow copy Functions
@@ -990,15 +890,4 @@ func CopyBatch(
 	}
 	outputBat.SetRowCount(outputBat.Vecs[0].Length())
 	return
-}
-
-// batchOfPool reports whether every vector of bat belongs to mp, so bat can
-// be handed to a caller that allocates through mp.
-func batchOfPool(bat *batch.Batch, mp *mpool.MPool) bool {
-	for _, vec := range bat.Vecs {
-		if vec != nil && vec.MPool() != mp {
-			return false
-		}
-	}
-	return true
 }

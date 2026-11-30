@@ -32,7 +32,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/util"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 var ErrNoMore = moerr.NewInternalErrorNoCtx("no more")
@@ -45,11 +44,13 @@ func StreamBatchProcess(
 	processor func(context.Context, *batch.Batch, *mpool.MPool) error,
 	// sinker always copy the input batch
 	sinker func(context.Context, *batch.Batch) error,
-	buffer *containers.OneSchemaBatchBuffer,
+	// typs are the input batch's, which comes from buffer
+	typs []types.Type,
+	buffer *batch.FreeList,
 	mp *mpool.MPool,
 ) error {
-	bat := buffer.Fetch(mp)
-	defer buffer.Putback(bat, mp)
+	bat := buffer.Get(typs, mp)
+	defer buffer.Put(bat, mp)
 	for {
 		bat.CleanOnlyData()
 		done, err := sourcer(ctx, bat, mp)

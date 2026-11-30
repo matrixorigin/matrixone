@@ -45,7 +45,15 @@ type panicFetchBuffer struct {
 	freshAt        int
 }
 
-func (b *panicFetchBuffer) FetchWithTypes(typs []types.Type, mp *mpool.MPool) *batch.Batch {
+// hook makes sinker get batches from, and put them back to, b.
+func (b *panicFetchBuffer) hook(sinker *Sinker) {
+	sinker.buf.onGet = func() *batch.Batch {
+		return b.get(sinker.schema.attrTypes, sinker.mp)
+	}
+	sinker.buf.onPut = b.afterPut
+}
+
+func (b *panicFetchBuffer) get(typs []types.Type, mp *mpool.MPool) *batch.Batch {
 	b.calls++
 	if b.beforeFetch != nil {
 		b.beforeFetch(b.calls)
@@ -59,7 +67,7 @@ func (b *panicFetchBuffer) FetchWithTypes(typs []types.Type, mp *mpool.MPool) *b
 	if b.calls == b.freshAt {
 		return batch.NewWithTypes(typs, mp)
 	}
-	return b.FreeList.FetchWithTypes(typs, mp)
+	return b.FreeList.Get(typs, mp)
 }
 
 func TestMergeSpillReplacementFetchError(t *testing.T) {
@@ -74,13 +82,14 @@ func TestMergeSpillReplacementFetchError(t *testing.T) {
 			attrs := []string{"a", "b", "c"}
 			typs := []types.Type{types.T_int32.ToType(), types.T_int32.ToType(), types.T_int32.ToType()}
 			buf := &panicFetchBuffer{FreeList: batch.NewFreeList()}
-			opts := []SinkerOption{WithBuffer(buf, true), WithMemorySizeThreshold(1 << 30)}
+			opts := []SinkerOption{WithBuffer(buf.FreeList, true), WithMemorySizeThreshold(1 << 30)}
 			if mode == "accumulate" {
 				opts = append(opts, WithDedupAll())
 			} else {
 				opts = append(opts, WithPipelineFlush())
 			}
 			sinker := NewSinker(2, attrs, typs, mockFactory(nil, nil), mp, fs, opts...)
+			buf.hook(sinker)
 			defer sinker.Close()
 			data := testutils.MockBatch(typs, 100, 2, nil)
 			defer data.Close()
@@ -140,13 +149,14 @@ func TestMergeSpillResetKeepsNewData(t *testing.T) {
 			typs := []types.Type{types.T_int64.ToType()}
 			buf := &panicFetchBuffer{FreeList: batch.NewFreeList()}
 			file := &keyRecordingSinker{}
-			opts := []SinkerOption{WithBuffer(buf, true), WithMemorySizeThreshold(1 << 30)}
+			opts := []SinkerOption{WithBuffer(buf.FreeList, true), WithMemorySizeThreshold(1 << 30)}
 			if mode == "accumulate" {
 				opts = append(opts, WithDedupAll())
 			} else {
 				opts = append(opts, WithPipelineFlush())
 			}
 			sinker := NewSinker(0, attrs, typs, func(*mpool.MPool, fileservice.FileService) FileSinker { return file }, proc.Mp(), fs, opts...)
+			buf.hook(sinker)
 			defer sinker.Close()
 			input := batch.NewWithTypes(typs, proc.Mp())
 			defer input.Clean(proc.Mp())
@@ -187,13 +197,14 @@ func TestMergeSpillFullBlockFetchPanicByRange(t *testing.T) {
 				attrs := []string{"key"}
 				typs := []types.Type{types.T_int64.ToType()}
 				buf := &panicFetchBuffer{FreeList: batch.NewFreeList()}
-				opts := []SinkerOption{WithBuffer(buf, true), WithMemorySizeThreshold(1 << 30)}
+				opts := []SinkerOption{WithBuffer(buf.FreeList, true), WithMemorySizeThreshold(1 << 30)}
 				if mode == "accumulate" {
 					opts = append(opts, WithDedupAll())
 				} else {
 					opts = append(opts, WithPipelineFlush())
 				}
 				sinker := NewSinker(0, attrs, typs, mockFactory(nil, nil), proc.Mp(), fs, opts...)
+				buf.hook(sinker)
 				defer sinker.Close()
 				input := batch.NewWithTypes(typs, proc.Mp())
 				defer input.Clean(proc.Mp())
@@ -325,7 +336,8 @@ func TestPipelineProducerPanicAfterWorkerTakesBatch(t *testing.T) {
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { close(worker.release) }) }
 	factory := func(*mpool.MPool, fileservice.FileService) FileSinker { return worker }
-	sinker := NewSinker(2, attrs, typs, factory, proc.Mp(), fs, WithBuffer(buf, true), WithMemorySizeThreshold(1<<30), WithPipelineFlush())
+	sinker := NewSinker(2, attrs, typs, factory, proc.Mp(), fs, WithBuffer(buf.FreeList, true), WithMemorySizeThreshold(1<<30), WithPipelineFlush())
+	buf.hook(sinker)
 	t.Cleanup(func() { release(); _ = sinker.Close() })
 	data := testutils.MockBatch(typs, 100, 2, nil)
 	defer data.Close()
@@ -406,8 +418,7 @@ func TestStreamingPanicAfterRealSinkClosesWriter(t *testing.T) {
 	require.Equal(t, offHeap, proc.Mp().CurrNB())
 }
 
-func (b *panicFetchBuffer) Putback(bat *batch.Batch, mp *mpool.MPool) {
-	b.FreeList.Putback(bat, mp)
+func (b *panicFetchBuffer) afterPut() {
 	if b.panicPutAfter > 0 && b.calls >= b.panicPutAfter {
 		b.panicPutAfter = 0
 		panic(b.panicValue)
@@ -422,13 +433,14 @@ func TestMergeSpillReplacementFetchPanic(t *testing.T) {
 			require.NoError(t, err)
 			attrs, typs, _ := mockSchema(3, 2)
 			buf := &panicFetchBuffer{FreeList: batch.NewFreeList()}
-			opts := []SinkerOption{WithBuffer(buf, true), WithMemorySizeThreshold(1 << 30)}
+			opts := []SinkerOption{WithBuffer(buf.FreeList, true), WithMemorySizeThreshold(1 << 30)}
 			if mode == "accumulate" {
 				opts = append(opts, WithDedupAll())
 			} else {
 				opts = append(opts, WithPipelineFlush())
 			}
 			sinker := NewSinker(2, attrs, typs, mockFactory(nil, nil), proc.Mp(), fs, opts...)
+			buf.hook(sinker)
 			t.Cleanup(func() { _ = sinker.Close() })
 			data := testutils.MockBatch(typs, 100, 2, nil)
 			defer data.Close()
@@ -445,7 +457,7 @@ func TestMergeSpillReplacementFetchPanic(t *testing.T) {
 			batches := make([]*batch.Batch, 0, count)
 			seen := make(map[*batch.Batch]bool)
 			for i := 0; i < count; i++ {
-				b := buf.FetchWithTypes(typs, proc.Mp())
+				b := buf.get(typs, proc.Mp())
 				batches = append(batches, b)
 				require.False(t, seen[b], "batch returned more than once")
 				seen[b] = true
@@ -477,13 +489,14 @@ func TestMergeSpillReplacementOwnedOnPanic(t *testing.T) {
 			require.NoError(t, err)
 			attrs, typs, _ := mockSchema(3, 2)
 			buf := &panicFetchBuffer{FreeList: batch.NewFreeList()}
-			opts := []SinkerOption{WithBuffer(buf, true), WithMemorySizeThreshold(1 << 30)}
+			opts := []SinkerOption{WithBuffer(buf.FreeList, true), WithMemorySizeThreshold(1 << 30)}
 			if mode == "accumulate" {
 				opts = append(opts, WithDedupAll())
 			} else {
 				opts = append(opts, WithPipelineFlush())
 			}
 			sinker := NewSinker(2, attrs, typs, mockFactory(nil, nil), proc.Mp(), fs, opts...)
+			buf.hook(sinker)
 			t.Cleanup(func() { _ = sinker.Close() })
 			data := testutils.MockBatch(typs, int(objectio.BlockMaxRows), 2, nil)
 			defer data.Close()

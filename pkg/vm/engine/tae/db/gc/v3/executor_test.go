@@ -26,7 +26,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
@@ -55,7 +54,7 @@ func TestBuildBloomfilter(t *testing.T) {
 			mp := mpool.MustNewZero()
 			t.Cleanup(func() { require.Zero(t, mp.CurrNB()) })
 			typ := types.T_uint64.ToType()
-			buffer := containers.NewOneSchemaBatchBuffer(1024, []string{"id"}, []types.Type{typ})
+			buffer := batch.NewFreeListWithLimit(1024)
 			t.Cleanup(func() { buffer.Close(mp) })
 			ctx, cancel := context.WithCancelCause(context.Background())
 			defer cancel(nil)
@@ -82,7 +81,7 @@ func TestBuildBloomfilter(t *testing.T) {
 				}
 				return false, nil
 			}
-			bf, err := BuildBloomfilter(ctx, tc.rows, tc.probability, 0, source, buffer, mp)
+			bf, err := BuildBloomfilter(ctx, tc.rows, tc.probability, 0, source, []string{"id"}, []types.Type{typ}, buffer, mp)
 			if bf != nil {
 				t.Cleanup(bf.Free)
 			}

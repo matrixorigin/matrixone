@@ -31,34 +31,69 @@ func TestFreeList(t *testing.T) {
 	typs := []types.Type{types.T_int64.ToType(), types.T_varchar.ToType()}
 	fl := NewFreeList()
 
-	bat := fl.FetchWithTypes(typs, mp)
+	bat := fl.Get(typs, mp)
 	require.Equal(t, typs, bat.Types())
 	require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(1), false, mp))
 	require.NoError(t, vector.AppendBytes(bat.Vecs[1], make([]byte, 100), false, mp))
 	bat.SetRowCount(1)
 	grown := bat.Allocated()
-	fl.Putback(bat, mp)
-	fl.Putback(nil, mp)
+	fl.Put(bat, mp)
+	fl.Put(nil, mp)
 	require.Equal(t, 1, fl.Len())
 
 	// another pool, another width, or other types get a new batch
 	for _, fresh := range []*Batch{
-		fl.FetchWithTypes(typs, other),
-		fl.FetchWithTypes(typs[:1], mp),
-		fl.FetchWithTypes([]types.Type{typs[1], typs[0]}, mp),
+		fl.Get(typs, other),
+		fl.Get(typs[:1], mp),
+		fl.Get([]types.Type{typs[1], typs[0]}, mp),
 	} {
 		require.NotSame(t, bat, fresh)
 	}
 	require.Equal(t, 1, fl.Len())
 
-	require.Same(t, bat, fl.FetchWithTypes(typs, mp))
+	require.Same(t, bat, fl.Get(typs, mp))
 	require.Zero(t, fl.Len())
 	require.Zero(t, bat.RowCount())
 	require.Zero(t, bat.Vecs[0].Length())
 	require.Equal(t, grown, bat.Allocated(), "capacity is kept")
 
-	fl.Putback(bat, mp)
+	fl.Put(bat, mp)
 	fl.Close(mp)
 	require.Zero(t, fl.Len())
+	require.Zero(t, mp.CurrNB())
+}
+
+func TestFreeListLimit(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	typs := []types.Type{types.T_int64.ToType()}
+	grown := func() *Batch {
+		bat := NewWithTypes(typs, mp)
+		require.NoError(t, bat.PreExtend(mp, 1000))
+		return bat
+	}
+	a, b, c := grown(), grown(), grown()
+	size := a.Allocated()
+	require.Positive(t, size)
+
+	require.Panics(t, func() { NewFreeListWithLimit(0) })
+	fl := NewFreeListWithLimit(2 * size)
+	for _, bat := range []*Batch{a, b, c} {
+		fl.Put(bat, mp)
+	}
+	require.Equal(t, 2, fl.Len(), "the third would take the list over its limit")
+	require.Equal(t, int64(2*size), mp.CurrNB(), "and is freed")
+
+	// what is taken out no longer counts
+	require.Same(t, b, fl.Get(typs, mp))
+	d := grown()
+	fl.Put(d, mp)
+	require.Equal(t, 2, fl.Len())
+	fl.Put(b, mp)
+	require.Equal(t, 2, fl.Len())
+	require.Same(t, d, fl.Get(typs, mp))
+	fl.Put(d, mp)
+
+	fl.Close(mp)
 	require.Zero(t, mp.CurrNB())
 }

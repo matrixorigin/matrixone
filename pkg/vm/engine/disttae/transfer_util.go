@@ -28,7 +28,6 @@ import (
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"go.uber.org/zap"
 )
 
@@ -223,7 +222,9 @@ type TransferFlow struct {
 	sourcer           engine.Reader
 	isObjectDeletedFn func(*objectio.ObjectId) bool
 	newDataObjects    []objectio.ObjectStats
-	buffer            *containers.OneSchemaBatchBuffer
+	attrs             []string
+	attrTypes         []types.Type
+	buffer            *batch.FreeList // batches of attrTypes
 	staged            *batch.Batch
 	sinker            *ioutil.Sinker
 	// sinkerOpts ride through WithTransferSinkerOption: fillDefaults
@@ -242,15 +243,11 @@ type TransferFlow struct {
 
 func (flow *TransferFlow) fillDefaults() {
 	pkType := plan2.ExprType2Type(&flow.table.tableDef.Cols[flow.table.primaryIdx].Typ)
+	flow.attrs, flow.attrTypes = objectio.GetTombstoneSchema(
+		pkType, flow.hiddenSelection,
+	)
 	if flow.buffer == nil {
-		attrs, attrTypes := objectio.GetTombstoneSchema(
-			pkType, flow.hiddenSelection,
-		)
-		flow.buffer = containers.NewOneSchemaBatchBuffer(
-			mpool.MB*8,
-			attrs,
-			attrTypes,
-		)
+		flow.buffer = batch.NewFreeListWithLimit(mpool.MB * 8)
 	}
 	if flow.sinker == nil {
 		opts := make([]ioutil.SinkerOption, 0, len(flow.sinkerOpts)+3)
@@ -274,18 +271,18 @@ func (flow *TransferFlow) fillDefaults() {
 }
 
 func (flow *TransferFlow) getBuffer() *batch.Batch {
-	return flow.buffer.Fetch(flow.mp)
+	return flow.buffer.Get(flow.attrTypes, flow.mp)
 }
 
 func (flow *TransferFlow) putBuffer(bat *batch.Batch) {
-	flow.buffer.Putback(bat, flow.mp)
+	flow.buffer.Put(bat, flow.mp)
 }
 
 func (flow *TransferFlow) Process(ctx context.Context) error {
 	for {
 		buffer := flow.getBuffer()
 		defer flow.putBuffer(buffer)
-		done, err := flow.sourcer.Read(ctx, flow.buffer.Attrs(), nil, flow.mp, buffer)
+		done, err := flow.sourcer.Read(ctx, flow.attrs, nil, flow.mp, buffer)
 		if err != nil {
 			return err
 		}

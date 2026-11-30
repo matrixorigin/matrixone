@@ -28,16 +28,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-type fetchTrackingBuffer struct {
-	*batch.FreeList
-	last *batch.Batch
-}
-
-func (b *fetchTrackingBuffer) FetchWithTypes(typs []types.Type, mp *mpool.MPool) *batch.Batch {
-	b.last = b.FreeList.FetchWithTypes(typs, mp)
-	return b.last
-}
-
 func TestFetchBufferPreExtendFailureReleasesBatch(t *testing.T) {
 	for _, tc := range []struct{ reuse, throughWrite bool }{
 		{}, {reuse: true}, {throughWrite: true},
@@ -55,13 +45,18 @@ func TestFetchBufferPreExtendFailureReleasesBatch(t *testing.T) {
 			defer mp.Free(filler)
 			attrs := []string{"a", "b", "c"}
 			typs := []types.Type{types.T_int32.ToType(), types.T_int32.ToType(), types.T_int32.ToType()}
-			buf := &fetchTrackingBuffer{FreeList: batch.NewFreeList()}
+			buf := batch.NewFreeList()
 			if tc.reuse {
-				bat := buf.FetchWithTypes(typs, mp)
+				bat := buf.Get(typs, mp)
 				require.NoError(t, bat.Vecs[0].PreExtend(objectio.BlockMaxRows, mp))
-				buf.Putback(bat, mp)
+				buf.Put(bat, mp)
 			}
 			sinker := NewSinker(-1, attrs, typs, nil, mp, nil, WithBuffer(buf, true))
+			var last *batch.Batch
+			sinker.buf.onGet = func() *batch.Batch {
+				last = buf.Get(typs, mp)
+				return last
+			}
 			defer sinker.Close()
 			if tc.throughWrite {
 				input := testutils.MockBatch(typs, 100, -1, nil)
@@ -71,11 +66,11 @@ func TestFetchBufferPreExtendFailureReleasesBatch(t *testing.T) {
 				_, err = sinker.fetchBuffer()
 			}
 			require.Error(t, err)
-			require.NotNil(t, buf.last)
+			require.NotNil(t, last)
 			got := mp.CurrNB()
 			if got != int64(fillerSize) {
 				// Avoid carrying the leaked baseline allocation into other tests.
-				buf.last.Clean(mp)
+				last.Clean(mp)
 			}
 			require.Equal(t, int64(fillerSize), got, "failed pre-extension must release all fetched vector allocations")
 		})

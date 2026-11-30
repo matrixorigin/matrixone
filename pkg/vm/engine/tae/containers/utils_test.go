@@ -24,43 +24,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestOneSchemaBatchBuffer(t *testing.T) {
-	mp := mpool.MustNewZero()
-
-	attr := []string{"a", "b", "c"}
-	typs := []types.Type{types.T_int16.ToType(), types.T_int32.ToType(), types.T_int64.ToType()}
-
-	buffer := NewOneSchemaBatchBuffer(mpool.GB, attr, typs)
-	require.NotNil(t, buffer)
-
-	var bats []*batch.Batch
-	for i := 0; i < 10; i++ {
-		bat := buffer.FetchWithTypes(typs, mp)
-		bats = append(bats, bat)
-		require.NotNil(t, bat)
-	}
-
-	for i := range bats {
-		buffer.Putback(bats[i], mp)
-	}
-
-	bats = bats[:0]
-	for i := 0; i < 10; i += 2 {
-		bat := buffer.FetchWithTypes(typs, mp)
-		require.NotNil(t, bat)
-		bats = append(bats, bat)
-
-		bat = buffer.Fetch(mp)
-		require.NotNil(t, bat)
-		bats = append(bats, bat)
-	}
-
-	for i := range bats {
-		buffer.Putback(bats[i], mp)
-	}
-
-}
-
 // TestNarrowArrayValue covers getNonNullValue + UpdateValue for the narrow
 // vector array types (vecbf16/vecf16/vecint8/vecuint8). Both switch on the
 // element type and previously listed only vecf32/vecf64, so a narrow array

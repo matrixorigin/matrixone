@@ -30,7 +30,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/stretchr/testify/require"
@@ -237,7 +236,7 @@ func TestCheckpointScanFailureReplay(t *testing.T) {
 					return injected
 				}
 			}
-			buffer := containers.NewOneSchemaBatchBuffer(mpool.MB, ObjectTableAttrs, ObjectTableTypes)
+			buffer := MakeGCWindowBuffer(mpool.MB)
 			defer buffer.Close(mp)
 			c.mutation.Lock()
 			defer c.mutation.Unlock()

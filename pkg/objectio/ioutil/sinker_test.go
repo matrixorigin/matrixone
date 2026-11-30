@@ -71,7 +71,7 @@ func TestNewSinker(t *testing.T) {
 
 	attrs, typs, seqnums := mockSchema(3, 2)
 
-	buffer := containers.NewOneSchemaBatchBuffer(mpool.GB, attrs, typs)
+	buffer := batch.NewFreeListWithLimit(mpool.GB)
 
 	factory := NewFSinkerImplFactory(
 		seqnums,
@@ -185,7 +185,6 @@ func TestNewSinker2(t *testing.T) {
 	require.NoError(t, sinker.Close())
 
 	fmt.Println(sinker.staged.inMemStats.String())
-	fmt.Println(sinker.buf.bufStats.String())
 
 	require.Equal(t, 0, int(proc.Mp().CurrNB()))
 }

@@ -19,40 +19,59 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 )
 
-// FreeList keeps emptied batches for reuse, last in first out. It never evicts:
-// the vectors keep the capacity they grew to until Close. It is not safe for
-// concurrent use.
+// FreeList keeps emptied batches for reuse, last in first out, so their vectors
+// keep the capacity they grew to. It is not safe for concurrent use.
 type FreeList struct {
-	batches []*Batch
+	batches  []*Batch
+	bytes    int // allocated by batches
+	maxBytes int // 0 is no limit
 }
 
+// NewFreeList returns a list that keeps every batch put in it until Close.
 func NewFreeList() *FreeList {
 	return &FreeList{}
+}
+
+// NewFreeListWithLimit returns a list that keeps at most maxBytes of memory: it
+// frees a batch put in it that would take it over.
+func NewFreeListWithLimit(maxBytes int) *FreeList {
+	if maxBytes <= 0 {
+		panic("free list needs a positive limit")
+	}
+	return &FreeList{maxBytes: maxBytes}
 }
 
 func (fl *FreeList) Len() int {
 	return len(fl.batches)
 }
 
-// FetchWithTypes returns an empty batch of typs whose vectors belong to mp: the
+// Get returns an empty batch of typs whose vectors belong to mp: the
 // last one put back if it has those column types and that pool, else a new one.
-func (fl *FreeList) FetchWithTypes(typs []types.Type, mp *mpool.MPool) *Batch {
+func (fl *FreeList) Get(typs []types.Type, mp *mpool.MPool) *Batch {
 	if n := len(fl.batches); n > 0 && reusable(fl.batches[n-1], typs, mp) {
 		bat := fl.batches[n-1]
 		fl.batches[n-1] = nil
 		fl.batches = fl.batches[:n-1]
+		fl.bytes -= bat.Allocated()
 		return bat
 	}
 	return NewWithTypes(typs, mp)
 }
 
-// Putback empties bat and gives it to the list.
-func (fl *FreeList) Putback(bat *Batch, _ *mpool.MPool) {
+// Put empties bat and gives it to the list. mp is bat's pool, to free it
+// through when it would take the list over its limit.
+func (fl *FreeList) Put(bat *Batch, mp *mpool.MPool) {
 	if bat == nil || bat.Vecs == nil {
 		return
 	}
 	bat.CleanOnlyData()
+	size := bat.Allocated()
+	if fl.maxBytes > 0 && fl.bytes+size > fl.maxBytes {
+		bat.Clean(mp)
+		return
+	}
 	fl.batches = append(fl.batches, bat)
+	fl.bytes += size
 }
 
 // Close frees the batches in the list.
@@ -62,6 +81,7 @@ func (fl *FreeList) Close(mp *mpool.MPool) {
 		fl.batches[i] = nil
 	}
 	fl.batches = nil
+	fl.bytes = 0
 }
 
 // reusable reports whether bat has columns of typs, all from mp.
