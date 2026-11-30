@@ -266,10 +266,35 @@ func TestFailedRangeAdmissionDoesNotUndoEarlierDelete(t *testing.T) {
 	prior.finish()
 	// The prior backing deletion committed while the second admission was
 	// writing its state. Roll back only the stripe newly claimed by it.
-	cache.releaseRangeDeletes(pending.stripes, map[uint32]uint64{diskCacheShardNumber(b): preB.epoch << 1})
+	pending.release(map[uint32]uint64{diskCacheShardNumber(b): preB.epoch << 1})
+	require.Empty(t, cache.deletingPaths)
 	require.False(t, preA.current())
 	require.True(t, cache.rangeFence(a).current())
 	require.True(t, preB.current())
+}
+
+func TestMemoryPublicationDuringOverlappingPathDeletes(t *testing.T) {
+	d := newLifecycleTestDiskCache(t)
+	retire := func(path string) *rangeCacheDelete {
+		del, err := d.beginRangeDelete(t.Context(), []string{path})
+		require.NoError(t, err)
+		t.Cleanup(del.finish)
+		return del
+	}
+	retire(collisionNeighbor)
+	old := d.readFence(collisionObject)
+	require.False(t, old.current(), "persistent stripe is still retired")
+	require.True(t, old.memoryCurrent(), "the neighbor does not own this memory cache path")
+	b1, b2 := retire(collisionObject), retire("data/./object-0100")
+	during := d.readFence(collisionObject)
+	require.False(t, old.memoryCurrent())
+	b1.finish()
+	require.False(t, d.readFence(collisionObject).memoryCurrent())
+	b2.finish()
+	require.False(t, during.memoryCurrent())
+	after := d.readFence(collisionObject)
+	require.True(t, after.memoryCurrent())
+	require.False(t, after.current())
 }
 
 func (w *blockingDiskCacheWriter) Write(p []byte) (int, error) {

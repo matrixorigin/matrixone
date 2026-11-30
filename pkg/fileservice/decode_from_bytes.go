@@ -95,13 +95,13 @@ func (s *S3FS) DecodeFromBytes(ctx context.Context, v *IOVector, data []byte) (e
 	}
 	var fence rangeCacheFence
 	if s.diskCache != nil {
-		fence = s.diskCache.rangeFence(path.File)
+		fence = s.diskCache.readFence(path.File)
 	}
 	v.resetCacheAdmission()
 	if err = s.ReadCache(ctx, v); err != nil || v.allDone() {
 		return err
 	}
-	finish, err := s.prepareSharedDecodeAtEpoch(v, fence.epoch)
+	finish, err := s.prepareSharedDecodeAtEpoch(v, fence.readEpoch)
 	if err != nil {
 		return err
 	}

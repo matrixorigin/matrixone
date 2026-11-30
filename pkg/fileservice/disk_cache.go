@@ -67,6 +67,7 @@ type DiskCache struct {
 	rangeStateStored             atomic.Bool
 	rangeStatePersistenceEnabled bool
 	rangeDeleteRefs              [diskCacheShardCount]uint32
+	deletingPaths                map[string]int // only in-flight deletes; protected by rangeRefsMu
 	// diskFullEviction is held by the single eviction that responds to
 	// disk-full write failures.
 	diskFullEviction     atomic.Bool

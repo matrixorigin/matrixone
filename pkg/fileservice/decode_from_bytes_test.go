@@ -70,6 +70,30 @@ func TestDecodeFromBytesCacheAndSharing(t *testing.T) {
 	v.Release()
 }
 
+func TestDecodeFromBytesDuringOverlappingDeletes(t *testing.T) {
+	fs := newSelectedDecodeFS(t, true)
+	ctx := t.Context()
+	const path = collisionObject
+	holdNeighborDelete(t, fs)
+	// Keep each decode leased until cleanup; a later version must not reuse it.
+	decode := func(want string) {
+		v := byteDecodeVector()
+		v.FilePath = path
+		t.Cleanup(v.Release)
+		require.NoError(t, fs.DecodeFromBytes(ctx, &v, []byte(want)))
+		require.Equal(t, want, string(v.Entries[0].CachedData.Bytes()))
+		require.NotNil(t, v.Entries[0].decodeLease)
+	}
+	decode("old")
+	b, err := fs.diskCache.beginRangeDelete(ctx, []string{path})
+	require.NoError(t, err)
+	defer b.finish()
+	require.NoError(t, fs.memCache.DeletePaths(ctx, []string{path}))
+	decode("old")
+	b.finish()
+	decode("new")
+}
+
 func TestDecodeFromBytesErrors(t *testing.T) {
 	fs := newSelectedDecodeFS(t, false)
 	for _, change := range []func(*IOVector){

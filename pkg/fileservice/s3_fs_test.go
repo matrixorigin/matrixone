@@ -1909,6 +1909,24 @@ func TestS3FSMemoryCacheDeleteUsesStoragePathIdentity(t *testing.T) {
 }
 
 func TestSmallExtentFollowersCompleteBeforeSlowLeader(t *testing.T) {
+	t.Run("healthy", func(t *testing.T) { testSmallExtentFollowers(t, false) })
+	t.Run("neighbor retiring", func(t *testing.T) { testSmallExtentFollowers(t, true) })
+}
+
+const (
+	collisionObject   = "data/object-0100"
+	collisionNeighbor = "data/neighbor-12041"
+)
+
+func holdNeighborDelete(t *testing.T, fs *S3FS) {
+	t.Helper()
+	require.Equal(t, diskCacheShardNumber(collisionObject), diskCacheShardNumber(collisionNeighbor))
+	retired, err := fs.diskCache.beginRangeDelete(t.Context(), []string{collisionNeighbor})
+	require.NoError(t, err)
+	t.Cleanup(retired.finish)
+}
+
+func testSmallExtentFollowers(t *testing.T, overlap bool) {
 	ctx, cancel := context.WithTimeout(WithSmallExtentReads(t.Context()), 5*time.Second)
 	defer cancel()
 	capacity := toml.ByteSize(1 << 20)
@@ -1919,8 +1937,11 @@ func TestSmallExtentFollowersCompleteBeforeSlowLeader(t *testing.T) {
 	storage := &blockingReadObjectStorage{ObjectStorage: new(generatedRangeObjectStorage),
 		readStarted: make(chan struct{}), releaseRead: make(chan struct{})}
 	fs.storage = storage
+	if overlap {
+		holdNeighborDelete(t, fs)
+	}
 	read := func() error {
-		v := IOVector{FilePath: "obj", Entries: []IOEntry{{Offset: minExpensiveRangeReadSpan, Size: 128, ToCacheData: CacheOriginalData}}}
+		v := IOVector{FilePath: collisionObject, Entries: []IOEntry{{Offset: minExpensiveRangeReadSpan, Size: 128, ToCacheData: CacheOriginalData}}}
 		defer v.Release()
 		if err := fs.Read(ctx, &v); err != nil {
 			return err
@@ -1954,6 +1975,11 @@ func TestSmallExtentFollowersCompleteBeforeSlowLeader(t *testing.T) {
 }
 
 func TestSmallExtentReadAfterDeleteDoesNotJoinOldGeneration(t *testing.T) {
+	t.Run("single delete", func(t *testing.T) { testSmallExtentReadAfterDelete(t, false) })
+	t.Run("overlapping stripe deletes", func(t *testing.T) { testSmallExtentReadAfterDelete(t, true) })
+}
+
+func testSmallExtentReadAfterDelete(t *testing.T, overlap bool) {
 	ctx, cancel := context.WithTimeout(WithSmallExtentReads(t.Context()), 8*time.Second)
 	defer cancel()
 	capacity := toml.ByteSize(1 << 20)
@@ -1967,13 +1993,17 @@ func TestSmallExtentReadAfterDeleteDoesNotJoinOldGeneration(t *testing.T) {
 		releaseOldRead: make(chan struct{}),
 	}
 	fs.storage = storage
+	const path = collisionObject
+	if overlap {
+		holdNeighborDelete(t, fs)
+	}
 	oldCtx, cancelOld := context.WithCancel(ctx)
 	releaseOldReads := sync.OnceFunc(func() { close(storage.releaseOldRead) })
 	var oldReads sync.WaitGroup
 	oldResults := make(chan error, 2)
 	startOldRead := func() {
 		oldReads.Go(func() {
-			v := IOVector{FilePath: "obj", Entries: []IOEntry{{
+			v := IOVector{FilePath: path, Entries: []IOEntry{{
 				Offset: minExpensiveRangeReadSpan, Size: 4, ToCacheData: CacheOriginalData,
 			}}}
 			defer v.Release()
@@ -2004,16 +2034,16 @@ func TestSmallExtentReadAfterDeleteDoesNotJoinOldGeneration(t *testing.T) {
 	}
 	require.EqualValues(t, 2, storage.readCount.Load(), "primary and backup reads must both be stalled")
 
-	require.NoError(t, fs.Delete(ctx, "obj"))
+	require.NoError(t, fs.Delete(ctx, path))
 	require.NoError(t, fs.Write(ctx, IOVector{
-		FilePath: "obj",
+		FilePath: path,
 		Policy:   SkipAllCache,
 		Entries:  []IOEntry{{Size: 4, Data: []byte("new!")}},
 	}))
 
 	freshCtx, cancelFresh := context.WithTimeout(ctx, 3*time.Second)
 	defer cancelFresh()
-	fresh := IOVector{FilePath: "obj", Entries: []IOEntry{{
+	fresh := IOVector{FilePath: path, Entries: []IOEntry{{
 		Offset: minExpensiveRangeReadSpan, Size: 4, ToCacheData: CacheOriginalData,
 	}}}
 	defer fresh.Release()

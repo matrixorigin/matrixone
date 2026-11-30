@@ -800,7 +800,7 @@ func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
 	var updatesBuf [4]func()
 	var rangeFence rangeCacheFence
 	if s.diskCache != nil {
-		rangeFence = s.diskCache.rangeFence(path.File)
+		rangeFence = s.diskCache.readFence(path.File)
 	}
 	cacheUpdates := updatesBuf[:0]
 	finishCacheUpdates := func() error {
@@ -905,7 +905,7 @@ read_memory_cache:
 read_disk_cache:
 	if !decodePrepared {
 		decodePrepared = true
-		finishDecode, fillTicket, fillAttempted, err = s.prepareSharedDecodeForRead(vector, rangeFence.epoch)
+		finishDecode, fillTicket, fillAttempted, err = s.prepareSharedDecodeForRead(vector, rangeFence.readEpoch)
 		if err != nil {
 			return err
 		}
@@ -980,9 +980,7 @@ read_disk_cache:
 	if mayReadMemoryCache || mayReadDiskCache {
 		// may read caches, merge
 		mergeKey := s.readMergeKey(vector)
-		if smallExtent {
-			mergeKey.RangeEpoch = rangeFence.epoch
-		}
+		mergeKey.RangeEpoch = rangeFence.readEpoch
 		if mergeKey.FullObject && !mergeKey.CacheFill {
 			// Stream-only reads cannot publish a reusable cache artifact, so
 			// serializing them behind an unrelated request only adds head-of-line
@@ -1073,9 +1071,7 @@ read_disk_cache:
 				}
 				forceMinimalRangeRead = true
 				if rangeKey, ok := s.singleEntryRangeMergeKey(vector); ok {
-					if smallExtent {
-						rangeKey.RangeEpoch = rangeFence.epoch
-					}
+					rangeKey.RangeEpoch = rangeFence.readEpoch
 					LogEvent(ctx, str_ioMerger_Merge_begin)
 					rangeMergeStart := time.Now()
 					rangeDone, rangeGeneration := s.ioMerger.merge(rangeKey)

@@ -434,7 +434,7 @@ func (l *LocalFS) Read(ctx context.Context, vector *IOVector) (err error) {
 	}
 	var rangeFence rangeCacheFence
 	if l.diskCache != nil {
-		rangeFence = l.diskCache.rangeFence(rangePath.File)
+		rangeFence = l.diskCache.readFence(rangePath.File)
 	}
 
 	for _, cache := range vector.Caches {

@@ -35,6 +35,9 @@ import (
 
 type rangeCacheStripe struct {
 	state atomic.Uint64
+	// Process-local identity of decodes and in-flight reads. Unlike the
+	// disk epoch, it changes for each delete even when retirements overlap.
+	readEpoch atomic.Uint64
 }
 
 // A stripe generation keeps deletion state bounded without retaining one
@@ -43,7 +46,9 @@ type rangeCacheStripe struct {
 type rangeCacheFence struct {
 	stripe         *rangeCacheStripe
 	epoch          uint64
+	readEpoch      uint64
 	active         bool
+	otherPath      bool
 	namespaceReady bool
 }
 
@@ -54,6 +59,7 @@ func (d *DiskCache) rangeFence(path string) rangeCacheFence {
 	return rangeCacheFence{
 		stripe:         stripe,
 		epoch:          state >> 1,
+		readEpoch:      stripe.readEpoch.Load(),
 		active:         state&1 != 0,
 		namespaceReady: d.rangeNamespaceInitialized.Load(),
 	}
@@ -61,6 +67,25 @@ func (d *DiskCache) rangeFence(path string) rangeCacheFence {
 
 func (f rangeCacheFence) current() bool {
 	return f.matchesGeneration()
+}
+
+// Disk entries share a persistent stripe generation, but the memory cache
+// invalidates exact paths. A read of a neighbor may still populate memory.
+func (d *DiskCache) readFence(path string) rangeCacheFence {
+	f := d.rangeFence(path)
+	if f.active {
+		d.rangeRefsMu.Lock()
+		f.otherPath = d.deletingPaths[canonicalFilePath(path)] == 0
+		d.rangeRefsMu.Unlock()
+	}
+	return f
+}
+
+func (f rangeCacheFence) memoryCurrent() bool {
+	if f.active {
+		return f.otherPath && f.stripe.readEpoch.Load() == f.readEpoch
+	}
+	return f.current()
 }
 
 func (f rangeCacheFence) matchesGeneration() bool {
@@ -233,6 +258,7 @@ func (d *DiskCache) writeRangeCacheState(durable bool) error {
 type rangeCacheDelete struct {
 	d        *DiskCache
 	stripes  []uint32
+	paths    []string
 	finished atomic.Bool
 }
 
@@ -288,35 +314,56 @@ func (d *DiskCache) beginRangeDelete(ctx context.Context, paths []string) (*rang
 	}
 	for _, index := range stripes {
 		d.rangeDeleteRefs[index]++
+		d.rangeStripes[index].readEpoch.Add(1)
+	}
+	if d.deletingPaths == nil {
+		d.deletingPaths = make(map[string]int, len(canonical))
+	}
+	for _, path := range canonical {
+		d.deletingPaths[path]++
 	}
 	d.rangeRefsMu.Unlock()
+	retired := &rangeCacheDelete{d: d, stripes: stripes, paths: canonical}
 	// Until the first namespace is persisted, no earlier range can be
 	// reopened. An in-memory fence still invalidates in-flight publishers;
 	// a concurrent first fill snapshots these stripes under the same I/O gate.
 	if len(oldStates) > 0 && d.rangeStateStored.Load() {
 		if err := d.writeRangeCacheState(true); err != nil {
-			d.releaseRangeDeletes(stripes, oldStates)
+			retired.release(oldStates)
 			return nil, err
 		}
 		d.rangeNamespaceInitialized.Store(true)
 	}
-	return &rangeCacheDelete{d: d, stripes: stripes}, nil
+	return retired, nil
 }
 
 // finish retires the active generation in memory. The durable active marker
 // intentionally remains until the next open, where recovery selects this same
 // post-delete generation even if the process stopped during the delete.
-func (d *rangeCacheDelete) finish() {
-	if d == nil || d.d == nil || !d.finished.CompareAndSwap(false, true) {
+func (retired *rangeCacheDelete) finish() {
+	if retired == nil || retired.d == nil || !retired.finished.CompareAndSwap(false, true) {
 		return
 	}
-	d.d.releaseRangeDeletes(d.stripes, nil)
+	retired.release(nil)
 }
 
-func (d *DiskCache) releaseRangeDeletes(stripes []uint32, rollback map[uint32]uint64) {
+func (retired *rangeCacheDelete) release(rollback map[uint32]uint64) {
+	d := retired.d
 	d.rangeRefsMu.Lock()
 	defer d.rangeRefsMu.Unlock()
-	for _, index := range stripes {
+	for _, path := range retired.paths {
+		d.deletingPaths[path]--
+		if d.deletingPaths[path] == 0 {
+			delete(d.deletingPaths, path)
+		}
+	}
+	if len(d.deletingPaths) == 0 {
+		d.deletingPaths = nil
+	}
+	for _, index := range retired.stripes {
+		// A read started during invalidation can still hold old bytes.
+		// Isolate it from reads after this delete, not just the last owner.
+		d.rangeStripes[index].readEpoch.Add(1)
 		d.rangeDeleteRefs[index]--
 		if d.rangeDeleteRefs[index] == 0 {
 			// Roll back only a stripe first retired by a failed admission.
