@@ -26,6 +26,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -401,4 +402,43 @@ func TestWriteExclusiveCancellation(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, entries)
 	require.NoError(t, WriteExclusive(context.Background(), fs, publicationVector("manifest.json", "B")))
+}
+
+// TestDiskObjectStorageWriteFailuresLeaveNoFile checks that a write the disk backend cannot
+// stage or publish returns an error and leaves neither the object nor a temporary file.
+func TestDiskObjectStorageWriteFailuresLeaveNoFile(t *testing.T) {
+	noTemp := func(t *testing.T, root string) {
+		t.Helper()
+		temps, err := filepath.Glob(filepath.Join(root, "*.mofstemp"))
+		require.NoError(t, err)
+		require.Empty(t, temps)
+	}
+	t.Run("canceled", func(t *testing.T) {
+		root := t.TempDir()
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		err := (&diskObjectStorage{path: root}).Write(ctx, "object", strings.NewReader("x"), nil, nil)
+		require.ErrorIs(t, err, context.Canceled)
+		_, err = os.Stat(filepath.Join(root, "object"))
+		require.ErrorIs(t, err, os.ErrNotExist)
+	})
+	t.Run("missing root", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "missing")
+		require.Error(t, (&diskObjectStorage{path: root}).Write(context.Background(), "object", strings.NewReader("x"), nil, nil))
+	})
+	t.Run("parent is a file", func(t *testing.T) {
+		root := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(root, "dir"), []byte("x"), 0o644))
+		require.Error(t, (&diskObjectStorage{path: root}).Write(context.Background(), "dir/object", strings.NewReader("x"), nil, nil))
+		noTemp(t, root)
+	})
+	t.Run("key is a directory", func(t *testing.T) {
+		root := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "object", "child"), 0o755))
+		require.Error(t, (&diskObjectStorage{path: root}).Write(context.Background(), "object", strings.NewReader("x"), nil, nil))
+		noTemp(t, root)
+		info, err := os.Stat(filepath.Join(root, "object"))
+		require.NoError(t, err)
+		require.True(t, info.IsDir())
+	})
 }

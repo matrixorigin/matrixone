@@ -3623,3 +3623,64 @@ func TestStatFileClosesOwnedFileService(t *testing.T) {
 	require.False(t, OwnsETLWithType(named, "etl:/a.csv"))
 	require.True(t, OwnsETLWithType(named, "/a.csv"))
 }
+
+// TestNewHiveInferListDir lists hive directories through the S3 and local branches: the S3
+// branch lists through the file service it holds until its close func closes it, a param
+// without S3 settings fails, and the local branch stops when its caller stops.
+func TestNewHiveInferListDir(t *testing.T) {
+	ctx := fileservice.WithSQLFileAccess(context.Background(), "sys", "moadmin")
+	bucket := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(bucket, "table", "year=2024"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(bucket, "table", "year=2025"), 0o755))
+
+	param := &tree.ExternParam{}
+	param.Ctx = ctx
+	param.ScanType = tree.S3
+	param.S3Param = &tree.S3Parameter{Endpoint: "disk", Bucket: bucket, APIKey: "id", APISecret: "secret"}
+	list, closeList, err := newHiveInferListDir(param, "table")
+	require.NoError(t, err)
+	var names []string
+	for entry, err := range list(ctx, "table") {
+		require.NoError(t, err)
+		names = append(names, entry.Name)
+	}
+	require.ElementsMatch(t, []string{"year=2024", "year=2025"}, names)
+	closeList()
+	var listErr error
+	for _, err := range list(ctx, "table") {
+		if err != nil {
+			listErr = err
+			break
+		}
+	}
+	require.Error(t, listErr)
+
+	missing := &tree.ExternParam{}
+	missing.Ctx = ctx
+	missing.ScanType = tree.S3
+	_, _, err = newHiveInferListDir(missing, "table")
+	require.Error(t, err)
+
+	local := &tree.ExternParam{}
+	local.Ctx = ctx
+	dir := filepath.Join(bucket, "table")
+	list, closeList, err = newHiveInferListDir(local, dir)
+	require.NoError(t, err)
+	defer closeList()
+	seen := 0
+	for _, err := range list(ctx, dir) {
+		require.NoError(t, err)
+		seen++
+		break
+	}
+	require.Equal(t, 1, seen)
+	bad := &tree.ExternParam{}
+	bad.Ctx = context.Background()
+	list, _, err = newHiveInferListDir(bad, dir)
+	require.NoError(t, err)
+	var badErr error
+	for _, err := range list(context.Background(), dir) {
+		badErr = err
+	}
+	require.Error(t, badErr)
+}
