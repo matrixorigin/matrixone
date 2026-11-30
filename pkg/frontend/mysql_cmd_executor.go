@@ -43,6 +43,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
@@ -2340,6 +2341,10 @@ func doShowVariables(ses *Session, execCtx *ExecCtx, sv *tree.ShowVariables) err
 		if err != nil {
 			return err
 		}
+		// The condition is a predicate: a NULL or a number filters as WHERE does.
+		if planExpr, err = plan2.PredicateExpr(execCtx.reqCtx, planExpr); err != nil {
+			return err
+		}
 
 		err = func() error {
 			restore := bindFrontendExpressionContext(execCtx.proc, execCtx.reqCtx)
@@ -2354,15 +2359,13 @@ func doShowVariables(ses *Session, execCtx *ExecCtx, sv *tree.ShowVariables) err
 				return err
 			}
 
-			bs := vector.MustFixedColWithTypeCheck[bool](vec)
-			var sels []int64
-			for i, b := range bs {
-				if b {
-					sels = append(sels, int64(i))
-				}
+			// The rows where the WHERE condition is TRUE (not NULL).
+			var sels bitmap.Bitmap
+			if err = colexec.InitBoolSelection(&sels, vec, bat.RowCount(), ses.proc.Mp()); err != nil {
+				return err
 			}
-
-			err = bat.Shrink(sels, false, ses.proc.Mp())
+			defer sels.Free()
+			err = bat.ShrinkByMask(&sels, false, 0, ses.proc.Mp())
 			if err != nil {
 				return err
 			}
@@ -3318,6 +3321,7 @@ func createPrepareStmtInSession(
 		prepareStmt.rewritePolicyGeneration = execCtx.input.rewritePolicy.generation
 		prepareStmt.rewritePolicyCaptured = true
 		prepareStmt.rewritePolicyEnabled = execCtx.input.rewritePolicy.enabled
+		prepareStmt.rewritePolicyHasRoleRules = len(execCtx.input.rewritePolicy.roleRules) > 0
 	}
 
 	_, ok := preparePlan.GetDcl().Control.(*plan.DataControl_Prepare)
@@ -3935,6 +3939,10 @@ func doShowCollation(ses *Session, execCtx *ExecCtx, proc *process.Process, sc *
 		if err != nil {
 			return err
 		}
+		// The condition is a predicate: a NULL or a number filters as WHERE does.
+		if planExpr, err = plan2.PredicateExpr(execCtx.reqCtx, planExpr); err != nil {
+			return err
+		}
 
 		err = func() error {
 			restore := bindFrontendExpressionContext(proc, execCtx.reqCtx)
@@ -3949,15 +3957,13 @@ func doShowCollation(ses *Session, execCtx *ExecCtx, proc *process.Process, sc *
 				return err
 			}
 
-			bs := vector.MustFixedColWithTypeCheck[bool](vec)
-			var sels []int64
-			for i, b := range bs {
-				if b {
-					sels = append(sels, int64(i))
-				}
+			// The rows where the WHERE condition is TRUE (not NULL).
+			var sels bitmap.Bitmap
+			if err = colexec.InitBoolSelection(&sels, vec, bat.RowCount(), proc.Mp()); err != nil {
+				return err
 			}
-
-			err = bat.Shrink(sels, false, proc.Mp())
+			defer sels.Free()
+			err = bat.ShrinkByMask(&sels, false, 0, proc.Mp())
 			if err != nil {
 				return err
 			}
@@ -6470,7 +6476,17 @@ func executeStmt(ses *Session,
 			if analyzeModule != nil {
 				phyPlan = analyzeModule.GetPhyPlan()
 				partialQuery = analyzeModule.GetPartialExecutionQuery()
-				execCtx.cw.SetExplainBuffer(analyzeModule.GetExplainPhyBuffer())
+				physical := analyzeModule.GetExplainPhyBuffer()
+				switch stmt := execCtx.stmt.(type) {
+				case *tree.ExplainAnalyze, *tree.ExplainPhyPlan:
+					if err == nil && execCtx.hasExplainRoleRules() {
+						execCtx.explainResultRowsLine = explain.ResultRowsLine(c.GetPlan().GetQuery(), phyPlan)
+						if phyStmt, ok := stmt.(*tree.ExplainPhyPlan); ok {
+							physical = protectedPhyPlanBuffer(execCtx.reqCtx, phyStmt, phyPlan, execCtx.explainResultRowsLine)
+						}
+					}
+				}
+				execCtx.cw.SetExplainBuffer(physical)
 			}
 
 			if txnCw, ok := execCtx.cw.(*TxnComputationWrapper); ok {
@@ -6537,6 +6553,20 @@ func executeStmt(ses *Session,
 	}
 
 	return
+}
+
+func protectedPhyPlanBuffer(ctx context.Context, stmt *tree.ExplainPhyPlan, phy *models.PhyPlan, resultRowsLine string) *bytes.Buffer {
+	buf := &bytes.Buffer{}
+	if phy != nil {
+		fmt.Fprintln(buf, models.ExplainPhyPlan(phy, nil, models.NormalOption))
+	}
+	// The PHYPLAN reader expects a final nonempty line without a trailing newline.
+	buf.WriteString("Execution details hidden by role policy")
+	if opts, err := getExplainOption(ctx, stmt.Options); err == nil && opts.Analyze && resultRowsLine != "" {
+		buf.WriteByte('\n')
+		buf.WriteString(resultRowsLine)
+	}
+	return buf
 }
 
 // execute query

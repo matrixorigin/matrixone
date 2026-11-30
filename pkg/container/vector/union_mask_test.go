@@ -312,18 +312,3 @@ func benchUnionSelectionAt(b *testing.B, byMask bool, p float64) {
 		}
 	}
 }
-
-func TestShrinkAssertsAscendingSelsUnderRace(t *testing.T) {
-	if !raceBuild {
-		t.Skip("the ascending-sels check runs only in race builds")
-	}
-	mp := mpool.MustNewZero()
-	v := NewVec(types.T_int64.ToType(), mp)
-	for i := 0; i < 4; i++ {
-		require.NoError(t, AppendFixed(v, int64(i), false, mp))
-	}
-	require.Panics(t, func() { _ = v.Shrink([]int64{2, 1}, false, mp) })
-	require.Panics(t, func() { _ = v.Shrink([]int64{1, 1}, true, mp) })
-	require.NoError(t, v.Shrink([]int64{0, 2}, false, mp))
-	v.Free(mp)
-}

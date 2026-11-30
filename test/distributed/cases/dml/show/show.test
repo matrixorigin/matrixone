@@ -99,6 +99,16 @@ select * from t1;
 show collation like 'utf8mb4_general_ci';
 show collation like 'utf8mb4_general_ci%';
 show collation where Charset='utf8mb4'and Collation ='utf8mb4_general_ci';
+-- The WHERE condition is a predicate: NULL and false numbers select no rows,
+-- a true number keeps the rows the rest of the condition selects.
+show collation where null;
+show collation where 0;
+show collation where 1 and Collation = 'utf8mb4_bin';
+show collation where 2.5 and Collation = 'utf8mb4_bin';
+show collation where null or Collation = 'utf8mb4_bin';
+show variables where null;
+show variables where 0.0;
+show variables where 1 and value = 'MatrixOne';
 
 -- @case
 -- @desc:test for set and show variables

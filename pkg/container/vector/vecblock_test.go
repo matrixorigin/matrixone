@@ -94,13 +94,13 @@ func TestBlockScaledVectorOps(t *testing.T) {
 			require.NoError(t, err)
 			requireBlockScaledRows(t, dup, texts)
 
-			require.NoError(t, dup.Shrink([]int64{0, 3}, false, mp))
+			require.NoError(t, dup.ShrinkByRows([]int64{0, 3}, mp))
 			requireBlockScaledRows(t, dup, []string{texts[0], texts[3]})
 			dup.Free(mp)
 
 			shuffled, err := vec.Dup(mp)
 			require.NoError(t, err)
-			require.NoError(t, shuffled.Shuffle([]int64{3, 1, 2}, mp))
+			require.NoError(t, shuffled.Permute([]int64{3, 1, 2}, mp))
 			requireBlockScaledRows(t, shuffled, []string{texts[3], texts[1], texts[2]})
 			shuffled.Free(mp)
 

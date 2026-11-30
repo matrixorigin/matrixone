@@ -101,13 +101,21 @@ func gatherFixedByMask[T any](v, w *Vector, mask *bitmap.Bitmap, rows, out, cnt 
 			if word == 0 {
 				continue
 			}
-			if bits.OnesCount64(word) < 16 {
-				// A sparse word, the common word of a search result: the
-				// plain loop, inline.
+			// The common words of a search result, inline. The sparsest
+			// test comes first: it is the most common word and gets one
+			// comparison.
+			n := bits.OnesCount64(word)
+			if n < maskViewMinRows {
 				for base := 64 * i; word != 0; word &= word - 1 {
 					dst[out] = src[base+bits.TrailingZeros64(word)]
 					out++
 				}
+				continue
+			}
+			if n < 16 {
+				// Every word before the last covers 64 rows of src.
+				gatherSparseView(dst[out:out+n], (*[64]T)(src[64*i:64*i+64]), word)
+				out += n
 				continue
 			}
 			out = gatherWord(dst, src, word, 64*i, out)
@@ -133,54 +141,86 @@ func gatherFixedByMask[T any](v, w *Vector, mask *bitmap.Bitmap, rows, out, cnt 
 // is the plain `x &= x-1` loop; a dense word of runs (a range selection)
 // copies run by run; a dense scattered word is split into two independent
 // chains (see BenchmarkMaskGatherByCount).
+//
+// Words of maskViewMinRows rows or more are read through a 64-row array view
+// of src indexed by a masked bit position and written to a destination slice
+// of exactly the selected rows, so their per-row loops carry no bounds
+// checks. Setting the views up costs two checks per word, more than a word of
+// fewer rows saves, so those keep the plain loop.
 func gatherWord[T any](dst, src []T, word uint64, base, out int) int {
 	if word == ^uint64(0) {
 		return out + copy(dst[out:out+64], src[base:base+64])
 	}
 	n := bits.OnesCount64(word)
+	if n < maskViewMinRows || base+64 > len(src) {
+		return gatherTailWord(dst, src, word, base, out)
+	}
+	s := (*[64]T)(src[base : base+64])
+	d := dst[out : out+n]
 	if n < 16 {
-		for ; word != 0; word &= word - 1 {
-			dst[out] = src[base+bits.TrailingZeros64(word)]
-			out++
-		}
-		return out
+		gatherSparseView(d, s, word)
+		return out + n
 	}
 	if bits.OnesCount64(word&(word>>1)) >= n-n/4 {
 		// Mostly runs: copy each run at once.
+		o := 0
 		for word != 0 {
 			t := bits.TrailingZeros64(word)
 			r := bits.TrailingZeros64(^(word >> uint(t)))
-			out += copy(dst[out:out+r], src[base+t:base+t+r])
+			o += copy(d[o:], s[t:t+r])
 			if t+r == 64 {
 				break
 			}
 			word &= ^uint64(0) << uint(t+r)
 		}
-		return out
+		return out + n
 	}
 	// Dense scattered rows: take them from the two 32-row halves in one loop.
 	// The halves' `x &= x-1` chains are independent, so the CPU overlaps them
 	// instead of waiting on one serial chain.
 	lo, hi := uint32(word), uint32(word>>32)
-	o1, o2 := out, out+bits.OnesCount32(lo)
-	b2 := base + 32
-	for lo != 0 && hi != 0 {
-		dst[o1] = src[base+bits.TrailingZeros32(lo)]
-		dst[o2] = src[b2+bits.TrailingZeros32(hi)]
+	d1, d2 := d[:bits.OnesCount32(lo)], d[bits.OnesCount32(lo):]
+	s1, s2 := (*[32]T)(s[:32]), (*[32]T)(s[32:])
+	k := 0
+	for ; k < len(d1) && k < len(d2); k++ {
+		d1[k] = s1[bits.TrailingZeros32(lo)&31]
+		d2[k] = s2[bits.TrailingZeros32(hi)&31]
 		lo &= lo - 1
 		hi &= hi - 1
-		o1++
-		o2++
 	}
-	for ; lo != 0; lo &= lo - 1 {
-		dst[o1] = src[base+bits.TrailingZeros32(lo)]
-		o1++
+	for d1 = d1[k:]; len(d1) > 0; d1 = d1[1:] {
+		d1[0] = s1[bits.TrailingZeros32(lo)&31]
+		lo &= lo - 1
 	}
-	for ; hi != 0; hi &= hi - 1 {
-		dst[o2] = src[b2+bits.TrailingZeros32(hi)]
-		o2++
+	for d2 = d2[k:]; len(d2) > 0; d2 = d2[1:] {
+		d2[0] = s2[bits.TrailingZeros32(hi)&31]
+		hi &= hi - 1
 	}
 	return out + n
+}
+
+// maskViewMinRows is the fewest selected rows in a 64-row word for which
+// the gather and scatter use the check-free array views.
+const maskViewMinRows = 8
+
+// gatherSparseView copies the rows of s set in word to d, which has exactly
+// one row per set bit.
+func gatherSparseView[T any](d []T, s *[64]T, word uint64) {
+	for k := range d {
+		d[k] = s[bits.TrailingZeros64(word)&63]
+		word &= word - 1
+	}
+}
+
+// gatherTailWord is the plain gather loop: for a word of few rows, and for
+// the last word of a source shorter than base+64 rows (word has no bits at
+// or past len(src)-base).
+func gatherTailWord[T any](dst, src []T, word uint64, base, out int) int {
+	for ; word != 0; word &= word - 1 {
+		dst[out] = src[base+bits.TrailingZeros64(word)]
+		out++
+	}
+	return out
 }
 
 // selectedCount is the number of rows of mask below rows. A mask that covers
@@ -318,28 +358,9 @@ func unionNullsByMask(v, w *Vector, mask *bitmap.Bitmap, rows, out int) {
 
 func (v *Vector) unionVarlenByMask(w *Vector, mask *bitmap.Bitmap, rows, cnt int, hasNull bool, mp *mpool.MPool) error {
 	if len(w.area) == 0 {
-		// Every value of w is inline (or empty), so a descriptor is a plain
-		// 24-byte value: gather them as fixed-width rows, then clear the
-		// descriptors of NULL rows, which may be stale.
-		out := v.length
-		gatherFixedByMask[types.Varlena](v, w, mask, rows, out, cnt)
-		if hasNull {
-			vCol := toSliceOfLengthNoTypeCheck[types.Varlena](v, out+cnt)
-			mr := newMaskReader(mask)
-			nw := newNullWords(w)
-			words := maskWords(mask, rows)
-			for i := 0; i < words; i++ {
-				m := selectedWord(&mr, i, rows)
-				for x := m & nw.word(i); x != 0; x &= x - 1 {
-					t := uint(bits.TrailingZeros64(x))
-					p := out + bits.OnesCount64(m&(uint64(1)<<t-1))
-					vCol[p] = types.Varlena{}
-					v.nsp.Add(uint64(p))
-				}
-				out += bits.OnesCount64(m)
-			}
-		}
-		v.setLengthAfterExtend(v.length + cnt)
+		// Every value of w is inline (or empty): its descriptors are plain
+		// 24-byte values.
+		gatherVarlenaDescriptorsByMask(v, w, mask, rows, cnt, hasNull)
 		return nil
 	}
 	vCol := toSliceOfLengthNoTypeCheck[types.Varlena](v, v.length+cnt)
@@ -393,6 +414,32 @@ func (v *Vector) unionVarlenByMask(w *Vector, mask *bitmap.Bitmap, rows, cnt int
 	}
 	v.setLengthAfterExtend(out)
 	return nil
+}
+
+// gatherVarlenaDescriptorsByMask appends the selected descriptors of w to v
+// unchanged, as fixed-width rows, and clears the descriptors of NULL rows,
+// which may be stale. v must be extended by cnt rows. The appended rows are
+// valid values of v only when they are inline or v reads w's area.
+func gatherVarlenaDescriptorsByMask(v, w *Vector, mask *bitmap.Bitmap, rows, cnt int, hasNull bool) {
+	out := v.length
+	gatherFixedByMask[types.Varlena](v, w, mask, rows, out, cnt)
+	if hasNull {
+		vCol := toSliceOfLengthNoTypeCheck[types.Varlena](v, out+cnt)
+		mr := newMaskReader(mask)
+		nw := newNullWords(w)
+		words := maskWords(mask, rows)
+		for i := 0; i < words; i++ {
+			m := selectedWord(&mr, i, rows)
+			for x := m & nw.word(i); x != 0; x &= x - 1 {
+				t := uint(bits.TrailingZeros64(x))
+				p := out + bits.OnesCount64(m&(uint64(1)<<t-1))
+				vCol[p] = types.Varlena{}
+				v.nsp.Add(uint64(p))
+			}
+			out += bits.OnesCount64(m)
+		}
+	}
+	v.setLengthAfterExtend(v.length + cnt)
 }
 
 // ScatterByMask appends rows rows to v, the inverse of UnionByMask: the rows
@@ -472,14 +519,37 @@ func scatterFixedByMask[T any](v, w *Vector, mask *bitmap.Bitmap, rows, out int)
 	in := 0
 	for i := 0; i < words; i++ {
 		word := selectedWord(&mr, i, rows)
-		base := 64 * i
-		if word == ^uint64(0) {
-			in += copy(dst[base:base+64], src[in:in+64])
+		if word == 0 {
 			continue
 		}
-		for word != 0 {
-			dst[base+bits.TrailingZeros64(word)] = src[in]
-			in++
+		base := 64 * i
+		n := bits.OnesCount64(word)
+		if n < maskViewMinRows {
+			// A sparse word: the plain loop (see gatherWord).
+			for ; word != 0; word &= word - 1 {
+				dst[base+bits.TrailingZeros64(word)] = src[in]
+				in++
+			}
+			continue
+		}
+		s := src[in : in+n]
+		in += n
+		if base+64 > len(dst) {
+			// The last word of a row count that is not a multiple of 64.
+			for k := range s {
+				dst[base+bits.TrailingZeros64(word)] = s[k]
+				word &= word - 1
+			}
+			continue
+		}
+		// A 64-row array view and a masked bit position: no bounds checks.
+		d := (*[64]T)(dst[base : base+64])
+		if word == ^uint64(0) {
+			copy(d[:], s)
+			continue
+		}
+		for k := range s {
+			d[bits.TrailingZeros64(word)&63] = s[k]
 			word &= word - 1
 		}
 	}

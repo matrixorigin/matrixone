@@ -72,7 +72,7 @@ func TestWaiterEventsTimeoutDoesNotSendToFullOwnEventChannel(t *testing.T) {
 			resultC <- c.w.wait(context.Background(), logger).err
 		},
 	}
-	w.event = event{c: c, eventC: events.eventC}
+	w.event = event{c: c, queue: events}
 	events.addToLazyCheckDeadlockC(w)
 
 	checked := make(chan struct{})
@@ -87,6 +87,7 @@ func TestWaiterEventsTimeoutDoesNotSendToFullOwnEventChannel(t *testing.T) {
 	}
 	require.ErrorIs(t, <-resultC, ErrLockTimeout)
 	require.Len(t, events.eventC, 1)
+	require.Nil(t, events.ready.head, "timeout completion also queued a notification")
 	require.Equal(t, int32(1), w.refCount.Load())
 }
 
@@ -111,21 +112,58 @@ func TestWaiterEventsCloseDropsBlockedWaiters(t *testing.T) {
 	require.Equal(t, int32(1), w.refCount.Load())
 }
 
-func TestWaiterEventsCloseDrainsAdmittedContextsWithoutWorkers(t *testing.T) {
-	events := newWaiterEvents(0, nil, nil, time.Second, nil, getLogger(""))
-	handled := make(chan struct{}, 1)
-	events.eventC <- &lockContext{
-		txn: &activeTxn{RWMutex: &sync.RWMutex{}},
-		lockFunc: func(_ *lockContext, _ bool) {
-			handled <- struct{}{}
-		},
-	}
+func TestWaiterEventsDeliverAdmittedContexts(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		workers int
+	}{
+		{name: "worker", workers: 1},
+		{name: "close", workers: 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			events := newWaiterEvents(test.workers, nil, nil, time.Second, nil, getLogger(""))
+			events.eventC = make(chan *lockContext, 1)
+			closeEvents := sync.OnceFunc(events.close)
+			handled := make(chan int, 4)
+			timeout := time.NewTimer(5 * time.Second)
+			defer timeout.Stop()
+			dispatched := make(chan struct{})
+			go func() {
+				defer close(dispatched)
+				for i := range 3 {
+					c := &lockContext{
+						txn: &activeTxn{RWMutex: &sync.RWMutex{}},
+						lockFunc: func(_ *lockContext, _ bool) {
+							handled <- i
+						},
+					}
+					event{c: c, queue: events}.notified()
+				}
+				if test.workers == 0 {
+					closeEvents()
+				} else {
+					events.start()
+				}
+			}()
+			select {
+			case <-dispatched:
+			case <-timeout.C:
+				t.Fatal("notification admission or close did not finish")
+			}
+			defer closeEvents()
 
-	events.close()
-
-	select {
-	case <-handled:
-	default:
-		t.Fatal("waiter events close left an admitted lock context unhandled")
+			var received []int
+			for range 3 {
+				select {
+				case i := <-handled:
+					received = append(received, i)
+				case <-timeout.C:
+					t.Fatal("an admitted context was not handled")
+				}
+			}
+			closeEvents()
+			require.ElementsMatch(t, []int{0, 1, 2}, received)
+			require.Empty(t, handled)
+		})
 	}
 }

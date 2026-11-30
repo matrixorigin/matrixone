@@ -815,47 +815,42 @@ func (bat *Batch) ShrinkByMask(sels *bitmap.Bitmap, negate bool, offset uint64, 
 	return nil
 }
 
-func (bat *Batch) Shrink(sels []int64, negate bool, mp *mpool.MPool) error {
-	if err := requireCompacted("Shrink", bat); err != nil {
+// Permute reorders every column of bat in place: row i becomes old row
+// rows[i] (see Vector.Permute). A vector that appears in several columns is
+// permuted once.
+func (bat *Batch) Permute(rows []int64, m *mpool.MPool) error {
+	if err := requireCompacted("Permute", bat); err != nil {
 		return err
 	}
-	if !negate {
-		if len(sels) == bat.rowCount {
-			return nil
-		}
+	if len(rows) == 0 {
+		return nil
 	}
-	for _, vec := range bat.Vecs {
-		if err := vec.Shrink(sels, negate, mp); err != nil {
+	// A narrow batch scans the columns before it for a repeat; a wide one
+	// keeps a set, so that the check stays linear in the width.
+	var seen map[*vector.Vector]struct{}
+	if len(bat.Vecs) > permuteScanWidth {
+		seen = make(map[*vector.Vector]struct{}, len(bat.Vecs))
+	}
+	for i, vec := range bat.Vecs {
+		if seen != nil {
+			if _, ok := seen[vec]; ok {
+				continue
+			}
+			seen[vec] = struct{}{}
+		} else if slices.Contains(bat.Vecs[:i], vec) {
+			continue
+		}
+		if err := vec.Permute(rows, m); err != nil {
 			return err
 		}
 	}
-	if negate {
-		bat.rowCount -= len(sels)
-		return nil
-	}
-	bat.rowCount = len(sels)
+	bat.rowCount = len(rows)
 	return nil
 }
 
-func (bat *Batch) Shuffle(sels []int64, m *mpool.MPool) error {
-	if err := requireCompacted("Shuffle", bat); err != nil {
-		return err
-	}
-	if len(sels) > 0 {
-		mp := make(map[*vector.Vector]uint8)
-		for _, vec := range bat.Vecs {
-			if _, ok := mp[vec]; ok {
-				continue
-			}
-			mp[vec]++
-			if err := vec.Shuffle(sels, m); err != nil {
-				return err
-			}
-		}
-		bat.rowCount = len(sels)
-	}
-	return nil
-}
+// permuteScanWidth is the widest batch whose repeated columns Permute finds
+// by scanning, without allocating a set.
+const permuteScanWidth = 16
 
 func (bat *Batch) Size() int {
 	var size int
@@ -1264,6 +1259,9 @@ func (bat *Batch) Dup(mp *mpool.MPool) (*Batch, error) {
 	return bat.Clone(mp)
 }
 
+// Union appends rows of bat2 to every column of bat: output row
+// bat.RowCount()+i is bat2 row sels[i]. Rows may be in any order and may
+// repeat; this is how a remaplist.List is applied to a batch.
 func (bat *Batch) Union(bat2 *Batch, sels []int64, m *mpool.MPool) error {
 	if err := requireCompacted("Union", bat, bat2); err != nil {
 		return err
