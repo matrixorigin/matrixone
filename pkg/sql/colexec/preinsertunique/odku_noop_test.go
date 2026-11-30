@@ -99,7 +99,7 @@ func TestODKUDirectNoopMatchesNormalActions(t *testing.T) {
 		nullable bool
 	}{
 		{"insert then repeats and changes", [][9]int64{{1, 10, 5, 1}, {1, 10, 5, 2}, {1, 10, 6, 3}, {1, 10, 6, 4}, {1, 10, 5, 5}}, 5, false},
-		{"snapshot changes then reverts", [][9]int64{{99, 10, 5, 1, 0, 7, 7, 10, 5}, {99, 10, 5, 2, 0, 7, 7, 10, 5}, {99, 10, 6, 3, 0, 7, 7, 10, 5}, {99, 10, 6, 4, 0, 7, 7, 10, 5}, {99, 10, 5, 5, 0, 7, 7, 10, 5}}, 4, false},
+		{"snapshot changes then reverts", [][9]int64{{99, 10, 10, 1, 0, 7, 7, 10, 5}, {99, 10, 10, 2, 0, 7, 7, 10, 5}, {99, 10, 5, 3, 0, 7, 7, 10, 5}, {99, 10, 5, 4, 0, 7, 7, 10, 5}, {99, 10, 5, 5, 0, 7, 7, 10, 5}}, 4, false},
 		{"insert then snapshot no-op and change", [][9]int64{{1, 10, 5, 1}, {99, 20, 5, 2, 0, 7, 7, 20, 5}, {99, 20, 5, 3, 0, 7, 7, 20, 5}, {99, 20, 6, 4, 0, 7, 7, 20, 5}}, 3, false},
 		{"multiple owners across batches", [][9]int64{{1, 10, 5, 1}, {2, 20, 8, 2}, {1, 10, 5, 3}, {2, 20, 8, 4}, {1, 10, 6, 5}, {2, 20, 8, 6}}, 4, false},
 		{"nullable nonzero owner", [][9]int64{{1, 10, 5, 1}, {2, 20, 7, 2}, {2, 20, 7, 3}, {2, 20, 7, 4}}, 2, true},
@@ -110,6 +110,10 @@ func TestODKUDirectNoopMatchesNormalActions(t *testing.T) {
 				arg, proc, child, account := odkuActionFixture(t, 16<<20)
 				c := arg.PreInsertCtx.OdkuActions
 				directNoopUpdate(c)
+				// The incoming projection and the original table use different column orders.
+				c.SourceColumns[1], c.SourceColumns[2] = c.SourceColumns[2], c.SourceColumns[1]
+				c.InputColumns[1], c.InputColumns[2] = 2, 1
+				c.UpdateExprs[0].GetCol().ColPos = c.InputColumns[2]
 				if !tc.nullable {
 					c.UpdateChecks = []*plan.Expr{noopNotNull(t, proc, 2, c.OldColumns[2].Typ)}
 				}
