@@ -2594,6 +2594,13 @@ func (r *streamReader) wait(ctx context.Context, toEnd bool) error {
 		select {
 		case <-arrived:
 		case <-ctx.Done():
+			// A stream that ended returns how it ended, whichever happened first.
+			f.mu.Lock()
+			ended, err := f.ended, f.err
+			f.mu.Unlock()
+			if ended {
+				return err
+			}
 			return ctx.Err()
 		}
 	}
