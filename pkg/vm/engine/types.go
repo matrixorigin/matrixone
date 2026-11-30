@@ -23,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/compress"
@@ -888,27 +889,26 @@ type Tombstoner interface {
 		bid []objectio.Blockid,
 	)
 
-	// it applies the block related in-memory tombstones to the rowsOffset
-	// `bid` is the block id
-	// `rowsOffset` is the input rows offset to apply
-	// `deleted` is the rows that are deleted from this apply
-	// `left` is the rows that are left after this apply
+	// ApplyInMemTombstones applies the in-memory tombstones of block bid.
+	// With a non-nil rows (a selection of the block's rows) it removes the
+	// deleted rows from rows in place; otherwise it adds the block's deleted
+	// rows to deleted.
 	ApplyInMemTombstones(
 		bid *types.Blockid,
-		rowsOffset []int64,
+		rows *bitmap.Bitmap,
 		deleted *objectio.Bitmap,
-	) (left []int64)
+	)
 
-	// it applies the block related tombstones from the persisted tombstone file
-	// to the rowsOffset
+	// ApplyPersistedTombstones applies the tombstones of block bid from the
+	// persisted tombstone files, like ApplyInMemTombstones.
 	ApplyPersistedTombstones(
 		ctx context.Context,
 		fs fileservice.FileService,
 		snapshot *types.TS,
 		bid *types.Blockid,
-		rowsOffset []int64,
+		rows *bitmap.Bitmap,
 		deletedMask *objectio.Bitmap,
-	) (left []int64, err error)
+	) error
 
 	// a.merge(b) => a = a U b
 	// a and b must be sorted ascendingly
@@ -1000,12 +1000,14 @@ type DataSource interface {
 		bat *batch.Batch,
 	) (*objectio.BlockInfo, DataState, error)
 
+	// ApplyTombstones removes the deleted rows of block bid from rows, a
+	// selection of the block's rows (a storage search result), in place.
 	ApplyTombstones(
 		ctx context.Context,
 		bid *objectio.Blockid,
-		rowsOffset []int64,
+		rows *bitmap.Bitmap,
 		applyPolicy TombstoneApplyPolicy,
-	) ([]int64, error)
+	) error
 
 	GetTombstones(
 		ctx context.Context, bid *objectio.Blockid,
@@ -1187,6 +1189,10 @@ type Relation interface {
 
 	PrimaryKeysMayBeUpserted(ctx context.Context, from types.TS, to types.TS, batch *batch.Batch, pkIndex int32) (bool, error)
 
+	// VisibleObjectCount counts persisted data and tombstone objects at the relation snapshot.
+	// Index diagnostics currently call it only on local, non-partitioned relations.
+	VisibleObjectCount(ctx context.Context) (int, error)
+
 	ApproxObjectsNum(ctx context.Context) int
 
 	// GetFlushTS returns the flush timestamp of the relation.
@@ -1209,6 +1215,12 @@ type RelationHandleFactory interface {
 // relation cache do not implement it.
 type RelationCreatedInCurrentTxn interface {
 	CreatedInCurrentTxn(context.Context) (bool, error)
+}
+
+// HistoricalSourceProvider checks whether the build snapshot can reproduce the
+// source seen by this transaction, including local DDL and DML.
+type HistoricalSourceProvider interface {
+	SourceVisibleAtSnapshot(context.Context) (bool, error)
 }
 
 // SourceCommitTSProvider is an optional relation capability used by async
@@ -1277,9 +1289,34 @@ type ExplainVectorTopStatsReader interface {
 // length must equal the filtered batch row count. Sels is borrowed from the
 // callback and is only valid until the next callback. When All is true, every
 // row survived, the callback must not change the row count, and Sels is ignored.
+// ReaderFilterResult is the rows a reader filter keeps. All means every row.
+// Otherwise the kept rows, ascending, are Mask, a bitmap over the input rows
+// (issue #33181: a selection is a bitmap), or Sels, a row list, for
+// producers that build a list. Both are borrowed until the next callback.
 type ReaderFilterResult struct {
 	Sels []int64
+	Mask *bitmap.Bitmap
 	All  bool
+}
+
+// Count returns the number of kept rows of an input of rows rows.
+func (r ReaderFilterResult) Count(rows int) int {
+	switch {
+	case r.All:
+		return rows
+	case r.Mask != nil:
+		return r.Mask.Count()
+	}
+	return len(r.Sels)
+}
+
+// RowList returns the kept rows as a list: Sels itself, or Mask's rows
+// appended to dst[:0]. It is for consumers that load rows by list.
+func (r ReaderFilterResult) RowList(dst []int64) []int64 {
+	if r.Mask != nil {
+		return bitmap.AppendRows(r.Mask, dst[:0])
+	}
+	return r.Sels
 }
 
 // ReaderFilter evaluates a residual predicate over the columns listed in
@@ -1347,6 +1384,7 @@ type ReaderFilterRequest struct {
 	// Missing/unknown policies retain all columns. It never changes filter inputs.
 	ColumnUses       []ReaderColumnUse
 	selectionScratch *ReaderSelectionScratch
+	rowList          []int64
 	borrowColumns    []bool
 	scopedColumns    *objectio.CachedColumnScope
 	// pins keeps the shared cache entries that borrowed (read-only) output
@@ -1492,6 +1530,18 @@ func (r *ReaderFilterRequest) ReleasePins() {
 }
 
 // SelectionScratch is execution-lane local and bounded by the scan schema.
+// RowList returns res's kept rows as a list, for loaders that read rows by
+// list (storage search results stay lists; see the row-selection design).
+// A Mask's rows go into a buffer the request reuses across blocks, valid
+// until the next call.
+func (r *ReaderFilterRequest) RowList(res ReaderFilterResult) []int64 {
+	if res.Mask == nil {
+		return res.Sels
+	}
+	r.rowList = res.RowList(r.rowList)
+	return r.rowList
+}
+
 func (r *ReaderFilterRequest) SelectionScratch(width int) *ReaderSelectionScratch {
 	if r.selectionScratch == nil {
 		r.selectionScratch = &ReaderSelectionScratch{}

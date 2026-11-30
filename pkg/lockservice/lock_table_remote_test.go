@@ -2435,7 +2435,7 @@ func TestRemoteNewBindRefreshFailureDoesNotPublishResponse(t *testing.T) {
 	)
 }
 
-func TestLockRemoteWithNeedUpgrade(t *testing.T) {
+func TestRemoteLockPreservesCleanupRouteOnCapacityError(t *testing.T) {
 	runRemoteLockTableTests(
 		t,
 		pb.LockTable{ServiceID: "s1"},
@@ -2465,7 +2465,7 @@ func TestLockRemoteWithNeedUpgrade(t *testing.T) {
 			defer txn.Unlock()
 			l.lock(ctx, txn, rows, LockOptions{}, func(r pb.Result, err error) {
 				assert.Error(t, err)
-				assert.True(t, moerr.IsMoErrCode(err, moerr.ErrLockNeedUpgrade))
+				assert.True(t, moerr.IsMoErrCode(err, moerr.ErrLockCapacityExceeded))
 			})
 			holder := txn.lockHolders[l.bind.Group]
 			require.NotNil(t, holder)

@@ -24,7 +24,6 @@ import (
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
-	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 )
 
@@ -40,7 +39,6 @@ type dependentScope struct {
 	board     *message.MessageBoard
 	context   QueryBaseContext
 	runtime   bool
-	cloneTxn  client.TxnOperator
 	groupRows []atomic.Uint64
 	closed    atomic.Bool
 }
@@ -120,7 +118,6 @@ func (proc *Process) CloseDependentProcess() {
 	}
 	d.slots = nil
 	d.groupRows = nil
-	d.cloneTxn = nil
 	d.budget.ReleaseAllocationCapacity(d.charged)
 	d.charged = 0
 }

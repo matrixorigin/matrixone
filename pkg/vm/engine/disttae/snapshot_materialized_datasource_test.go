@@ -19,13 +19,13 @@ import (
 	"context"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
@@ -117,9 +117,9 @@ func TestMaterializedSnapshotDataSourceUsesSnapshotTSForPersistedTombstones(t *t
 	rowID := buildTestMaterializedSnapshotRowID(t, 9)
 	bid := rowID.BorrowBlockID()
 
-	left, err := ds.ApplyTombstones(context.Background(), bid, []int64{1, 2}, engine.Policy_CheckAll)
-	require.NoError(t, err)
-	require.Equal(t, []int64{1, 2}, left)
+	rows := rowsMask(t, []int64{1, 2}, 0)
+	require.NoError(t, ds.ApplyTombstones(context.Background(), bid, rows, engine.Policy_CheckAll))
+	require.Equal(t, []int64{1, 2}, maskRows(rows))
 
 	bm, err := ds.GetTombstones(context.Background(), bid)
 	require.NoError(t, err)
@@ -165,15 +165,7 @@ func newTestMaterializedSnapshotPartitionState(
 
 	packer := types.NewPacker()
 	defer packer.Close()
-	pState.HandleRowsInsert(context.Background(), &api.Batch{
-		Attrs: []string{"rowid", "time", "id", "payload"},
-		Vecs: []api.Vector{
-			mustVectorToProtoForMaterializedSnapshotTest(t, rowIDVec),
-			mustVectorToProtoForMaterializedSnapshotTest(t, tsVec),
-			mustVectorToProtoForMaterializedSnapshotTest(t, idVec),
-			mustVectorToProtoForMaterializedSnapshotTest(t, payloadVec),
-		},
-	}, 0, packer, mp)
+	pState.HandleRowsInsert(context.Background(), mustMarshalVectors(rowIDVec, tsVec, idVec, payloadVec), []string{"rowid", "time", "id", "payload"}, 0, packer, mp)
 
 	return pState
 }
@@ -224,13 +216,6 @@ func buildTestMaterializedSnapshotRowID(t *testing.T, rowIdx uint32) types.Rowid
 	return types.NewRowid(blkID, rowIdx)
 }
 
-func mustVectorToProtoForMaterializedSnapshotTest(t *testing.T, vec *vector.Vector) api.Vector {
-	t.Helper()
-	ret, err := vector.VectorToProtoVector(vec)
-	require.NoError(t, err)
-	return ret
-}
-
 type recordingTombstoner struct {
 	snapshots []types.TS
 }
@@ -270,8 +255,7 @@ func (r *recordingTombstoner) UnmarshalBinary([]byte) error {
 func (r *recordingTombstoner) PrefetchTombstones(context.Context, string, fileservice.FileService, []objectio.Blockid) {
 }
 
-func (r *recordingTombstoner) ApplyInMemTombstones(_ *types.Blockid, rowsOffset []int64, _ *objectio.Bitmap) []int64 {
-	return rowsOffset
+func (r *recordingTombstoner) ApplyInMemTombstones(*types.Blockid, *bitmap.Bitmap, *objectio.Bitmap) {
 }
 
 func (r *recordingTombstoner) ApplyPersistedTombstones(
@@ -279,11 +263,11 @@ func (r *recordingTombstoner) ApplyPersistedTombstones(
 	_ fileservice.FileService,
 	snapshot *types.TS,
 	_ *types.Blockid,
-	rowsOffset []int64,
+	_ *bitmap.Bitmap,
 	_ *objectio.Bitmap,
-) ([]int64, error) {
+) error {
 	r.snapshots = append(r.snapshots, *snapshot)
-	return rowsOffset, nil
+	return nil
 }
 
 func (r *recordingTombstoner) Merge(engine.Tombstoner) error {
@@ -313,29 +297,27 @@ func (t *tsFilteringTombstoner) MarshalBinaryWithBuffer(*bytes.Buffer) error { r
 func (t *tsFilteringTombstoner) UnmarshalBinary([]byte) error                { return nil }
 func (t *tsFilteringTombstoner) PrefetchTombstones(context.Context, string, fileservice.FileService, []objectio.Blockid) {
 }
-func (t *tsFilteringTombstoner) ApplyInMemTombstones(_ *types.Blockid, rowsOffset []int64, _ *objectio.Bitmap) []int64 {
-	return rowsOffset
+func (t *tsFilteringTombstoner) ApplyInMemTombstones(*types.Blockid, *bitmap.Bitmap, *objectio.Bitmap) {
 }
 func (t *tsFilteringTombstoner) ApplyPersistedTombstones(
 	_ context.Context,
 	_ fileservice.FileService,
 	snapshot *types.TS,
 	_ *types.Blockid,
-	rowsOffset []int64,
+	rows *bitmap.Bitmap,
 	deletedRows *objectio.Bitmap,
-) ([]int64, error) {
-	left := rowsOffset[:0]
-	for _, off := range rowsOffset {
-		ts, ok := t.tombstones[off]
-		if ok && !ts.GT(snapshot) {
-			if deletedRows != nil {
-				deletedRows.Add(uint64(off))
-			}
+) error {
+	for off, ts := range t.tombstones {
+		if ts.GT(snapshot) {
 			continue
 		}
-		left = append(left, off)
+		if rows != nil {
+			rows.Remove(uint64(off))
+		} else if deletedRows != nil {
+			deletedRows.Add(uint64(off))
+		}
 	}
-	return left, nil
+	return nil
 }
 func (t *tsFilteringTombstoner) Merge(engine.Tombstoner) error { return nil }
 func (t *tsFilteringTombstoner) SortInMemory()                 {}
@@ -364,8 +346,9 @@ func TestMaterializedSnapshotDataSourcePersistedTombstoneFiltersBySnapshotTS(t *
 	rowID := buildTestMaterializedSnapshotRowID(t, 9)
 	bid := rowID.BorrowBlockID()
 
-	left, err := ds.ApplyTombstones(context.Background(), bid, []int64{0, 1}, engine.Policy_CheckAll)
-	require.NoError(t, err)
+	rows := rowsMask(t, []int64{0, 1}, 0)
+	require.NoError(t, ds.ApplyTombstones(context.Background(), bid, rows, engine.Policy_CheckAll))
+	left := maskRows(rows)
 	// snapshotTS=20 < tombstone(25), so row 1 must NOT be filtered out.
 	// If this test sees [0] only, the production code is reading at currentTS.
 	require.Equal(t, []int64{0, 1}, left, "snapshotTS must shield row 1 from a future tombstone at TS=25")

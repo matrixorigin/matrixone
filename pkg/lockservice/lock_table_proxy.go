@@ -200,7 +200,7 @@ func (lp *localLockTableProxy) lock(
 			return
 		}
 		lp.mu.Unlock()
-		if moerr.IsMoErrCode(err, moerr.ErrLockNeedUpgrade) {
+		if moerr.IsMoErrCode(err, moerr.ErrLockCapacityExceeded) {
 			// This transaction cannot retain another exact proxy membership, but
 			// the negotiated owner snapshot and transaction-scoped remote unlock
 			// make a direct, uncached Shared acquisition fully representable.
@@ -318,13 +318,14 @@ func (lp *localLockTableProxy) lock(
 		lp.logger,
 	)
 	if err != nil {
+		capacityExceeded := moerr.IsMoErrCode(err, moerr.ErrLockCapacityExceeded)
 		admissionErr := err
-		if moerr.IsMoErrCode(err, moerr.ErrLockNeedUpgrade) {
+		if capacityExceeded {
 			admissionErr = errRetryUncachedProxyLock
 		}
 		lp.removeTxnLocked(key, v, txn, admissionErr)
 		lp.mu.Unlock()
-		if moerr.IsMoErrCode(err, moerr.ErrLockNeedUpgrade) {
+		if capacityExceeded {
 			lp.remote.lock(ctx, txn, rows, options, cb)
 			return
 		}

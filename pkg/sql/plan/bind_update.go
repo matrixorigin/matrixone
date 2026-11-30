@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/internal/materialized"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	planutil "github.com/matrixorigin/matrixone/pkg/sql/util"
 )
 
@@ -319,7 +320,9 @@ func (builder *QueryBuilder) appendSequentialSingleTableUpdateAssignments(
 		rhsBindCtx, rhsBinder := builder.newSequentialUpdateProjectionBinder(
 			bindCtx, currentNodeID, currentTag, tableDef, alias, currentProjectList, stageLegacy,
 		)
-		if target := tableDef.Cols[columnIndex].Typ; useNumericAssignmentContext(target, ignore) &&
+		_, columnAssignment := unwrapParenExpr(astExpr).(*tree.UnresolvedName)
+		if target := tableDef.Cols[columnIndex].Typ; (useNumericAssignmentContext(target, ignore) ||
+			columnAssignment && isEnumOrSetPlanType(&target)) &&
 			!isPreparedAssignmentParam(builder, astExpr) && !builder.deferSpecialUpdateConversion(target, astExpr) {
 			rhsBinder.numericTargetType = &target
 		}
@@ -435,6 +438,9 @@ func (builder *QueryBuilder) newSequentialUpdateProjectionBinder(
 		ctx.bindingByCol[col] = binding
 	}
 	ctx.bindingTree = &BindingTreeNode{binding: binding}
+	if source := parent.bindingByTable[alias]; source != nil && source.dmlStorageColumns != nil {
+		ctx.restrictDMLBinding(binding, source.colIdByName)
+	}
 	havingBinder := NewHavingBinder(builder, ctx)
 	binder := NewProjectionBinder(builder, ctx, havingBinder)
 	ctx.binder = binder
@@ -468,6 +474,9 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 		}
 	}
 	if err = validateRepeatedPhysicalTargetPrimaryKeyUpdate(builder.GetContext(), dmlCtx); err != nil {
+		return 0, err
+	}
+	if err = builder.enableDMLTargetRewrites(bindCtx, dmlCtx.updateRewrites, dmlCtx.updateCol2Expr); err != nil {
 		return 0, err
 	}
 	if stmt.HasReturning() {
@@ -518,9 +527,10 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 		for _, col := range tableDef.Cols {
 			oldColName2Idx[alias+"."+col.Name] = int32(len(selectList))
 			e := tree.NewUnresolvedName(tree.NewCStr(alias, bindCtx.lower), tree.NewCStr(col.Name, 1))
-			if sequentialAssignments && isEnumOrSetPlanType(&col.Typ) {
-				// Sequential projections must retain the storage ordinal/bitmap.
-				// A display string cannot recover an empty-label ENUM member.
+			bindCtx.markDMLPhysicalRef(e)
+			if isEnumOrSetPlanType(&col.Typ) {
+				// DML row images keep the storage ordinal/bitmap, including
+				// ENUM members that share an empty display string.
 				if bindCtx.physicalMySQLSpecialRefs == nil {
 					bindCtx.physicalMySQLSpecialRefs = make(map[*tree.UnresolvedName]struct{})
 				}
@@ -605,10 +615,13 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 			}
 
 			deferSpecial := false
+			_, columnAssignment := unwrapParenExpr(updateExpr).(*tree.UnresolvedName)
 			for _, colDef := range tableDef.Cols {
 				if colDef.Name == colName {
 					deferSpecial = builder.deferSpecialUpdateConversion(colDef.Typ, updateExpr)
-					if isEnumOrSetPlanType(&colDef.Typ) && !deferSpecial {
+					// A column assignment must bind in the source row scope.
+					// Projection supplies the storage type for the later cast.
+					if isEnumOrSetPlanType(&colDef.Typ) && !deferSpecial && !columnAssignment {
 						updateExpr, err = wrapAstExprForMySQLSpecialType(builder.GetContext(), colDef.Typ, updateExpr)
 						if err != nil {
 							return 0, err
@@ -636,14 +649,18 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 			}
 
 			oldPos := oldColName2Idx[alias+"."+colName]
-			if typ := tableDef.Cols[tableDef.Name2ColIndex[colName]].Typ; useNumericAssignmentContext(typ, stmt.Ignore) && !deferSpecial && !isPreparedAssignmentParam(builder, updateExpr) {
+			if typ := tableDef.Cols[tableDef.Name2ColIndex[colName]].Typ; (useNumericAssignmentContext(typ, stmt.Ignore) ||
+				columnAssignment && isEnumOrSetPlanType(&typ)) && !deferSpecial && !isPreparedAssignmentParam(builder, updateExpr) {
 				updateNumericTargets[oldPos] = typ
 			}
 			newColName2Idx[alias+"."+colName] = oldPos
 			oldColName2Idx[alias+"."+colName] = int32(len(selectList))
-			selectList = append(selectList, tree.SelectExpr{
-				Expr: tree.NewUnresolvedName(tree.NewCStr(alias, bindCtx.lower), tree.NewCStr(colName, 1)),
-			})
+			oldColumn := tree.NewUnresolvedName(tree.NewCStr(alias, bindCtx.lower), tree.NewCStr(colName, 1))
+			bindCtx.markDMLPhysicalRef(oldColumn)
+			if typ := tableDef.Cols[tableDef.Name2ColIndex[colName]].Typ; isEnumOrSetPlanType(&typ) {
+				bindCtx.physicalMySQLSpecialRefs[oldColumn] = struct{}{}
+			}
+			selectList = append(selectList, tree.SelectExpr{Expr: oldColumn})
 			selectList[oldPos] = tree.SelectExpr{Expr: updateExpr}
 		}
 	}
@@ -674,9 +691,10 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 			},
 			Where: stmt.Where,
 		},
-		OrderBy: stmt.OrderBy,
-		Limit:   stmt.Limit,
-		With:    stmt.With,
+		OrderBy:       stmt.OrderBy,
+		Limit:         stmt.Limit,
+		With:          stmt.With,
+		RewriteOption: stmt.RewriteOption,
 	}
 	bindCtx.numericProjectionTypes = make([]Type, len(selectList))
 	for pos, typ := range updateNumericTargets {
@@ -2720,7 +2738,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 		}
 		return lockTargets[i].PrimaryColIdxInBat < lockTargets[j].PrimaryColIdxInBat
 	})
-	if !builder.hasExistingLockTargets() &&
+	if len(builder.dmlRewriteTargets) == 0 && !builder.hasExistingLockTargets() &&
 		isUnrestrictedSingleTargetUpdate(stmt, dmlCtx, updatedTargetCount) &&
 		lockTargetsCoverCompleteKeyspaces(lockTargets) {
 		if builder.fullTableUpdateLockTargets == nil {
@@ -3078,15 +3096,29 @@ func collectPartitionExprColumnNames(expr *plan.Expr, tableDef *plan.TableDef, n
 	switch e := expr.Expr.(type) {
 	case *plan.Expr_Col:
 		colName := e.Col.Name
-		if dot := strings.LastIndexByte(colName, '.'); dot >= 0 {
-			colName = colName[dot+1:]
+		pos := e.Col.ColPos
+		if pos >= 0 && int(pos) < len(tableDef.Cols) {
+			bound := tableDef.Cols[pos].Name
+			if colName == "" || colName == bound || strings.HasSuffix(colName, "."+bound) {
+				names[bound] = struct{}{}
+				return
+			}
 		}
-		if _, ok := tableDef.Name2ColIndex[colName]; ok {
-			names[colName] = struct{}{}
-			return
+		// A dot can be part of a column identifier. Prefer the longest
+		// matching name when recovering a qualified column reference.
+		for {
+			if _, ok := tableDef.Name2ColIndex[colName]; ok {
+				names[colName] = struct{}{}
+				return
+			}
+			_, suffix, qualified := strings.Cut(colName, ".")
+			if !qualified {
+				break
+			}
+			colName = suffix
 		}
-		if e.Col.ColPos >= 0 && int(e.Col.ColPos) < len(tableDef.Cols) {
-			names[tableDef.Cols[e.Col.ColPos].Name] = struct{}{}
+		if pos >= 0 && int(pos) < len(tableDef.Cols) {
+			names[tableDef.Cols[pos].Name] = struct{}{}
 		}
 	case *plan.Expr_F:
 		for _, arg := range e.F.Args {
@@ -5087,11 +5119,25 @@ func (builder *QueryBuilder) guardTargetLocalExpr(
 	newExpr *plan.Expr,
 	oldExpr *plan.Expr,
 ) (*plan.Expr, error) {
-	return BindFuncExprImplByPlanExpr(
-		builder.GetContext(),
-		"if",
-		[]*plan.Expr{DeepCopyExpr(targetSelected), newExpr, DeepCopyExpr(oldExpr)},
-	)
+	args := []*plan.Expr{DeepCopyExpr(targetSelected), newExpr, DeepCopyExpr(oldExpr)}
+	newType, oldType := newExpr.Typ, oldExpr.Typ
+	sameLabels := isEnumOrSetPlanType(&newType) && isEnumOrSetPlanType(&oldType) &&
+		newType.Id == oldType.Id && newType.Enumvalues == oldType.Enumvalues
+	sameGeometry := isGeometryPlanType(&newType) && isGeometryPlanType(&oldType) &&
+		makeTypeByPlan2Type(newType).Eq(makeTypeByPlan2Type(oldType))
+	if sameLabels || sameGeometry {
+		// Both arms are already normalized to the destination storage
+		// type. Select the exact value without ordinary SQL IF coercion.
+		newType.NotNullable = newType.NotNullable && oldType.NotNullable
+		return &plan.Expr{
+			Typ: newType,
+			Expr: &plan.Expr_F{F: &plan.Function{
+				Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(function.IFF, 0), ObjName: "if"},
+				Args: args,
+			}},
+		}, nil
+	}
+	return BindFuncExprImplByPlanExpr(builder.GetContext(), "if", args)
 }
 
 func (builder *QueryBuilder) appendSelectedTargetNotNullAssertions(
@@ -5872,6 +5918,9 @@ func validateUpdateAssignmentTargets(builder *QueryBuilder, bindCtx *BindContext
 				return err
 			}
 
+			if target := dmlCtx.updateRewrites[binding.table]; target != nil && target.visible == nil {
+				return rewritePrivilegeError(builder.GetContext())
+			}
 			idx, writable := dmlCtx.aliasMap[binding.table]
 			if !writable || binding.tableID != dmlCtx.tableDefs[idx].TblId {
 				return moerr.NewInvalidInputf(builder.GetContext(), "UPDATE target table '%s' is not updatable", binding.table)
@@ -5883,8 +5932,8 @@ func validateUpdateAssignmentTargets(builder *QueryBuilder, bindCtx *BindContext
 
 // Use the existing source identity owner for SET, never SELECT projection aliases.
 func resolveUpdateAssignmentTarget(ctx context.Context, bindCtx *BindContext, lhs *tree.UnresolvedName) (*Binding, error) {
-	binding, _, ok := resolveColumnIdentity(bindCtx, lhs)
-	if !ok {
+	binding, pos, ok := resolveColumnIdentity(bindCtx, lhs)
+	if !ok || pos == NotFound {
 		if lhs.TblName() == "" {
 			if value, found := bindCtx.bindingByCol[lhs.ColName()]; found && value == nil {
 				return nil, moerr.NewInvalidInputf(ctx, "ambiguous column reference '%s'", lhs.ColNameOrigin())

@@ -11,6 +11,7 @@ Replace every row-selection index list with a bitmap, and move every reordering 
 3. **A selection is owned or borrowed by its batch, like a vector.** A batch carries storage for its own selection. A producer, or a consumer that narrows a selection, fills its output batch's storage; a consumer that forwards a selection unchanged, and every view, borrows the input's bitmap read-only until the producer's next `Call`, exactly as batches already borrow vectors. Copy only to modify. `Clean` frees only the batch's own storage. A batch never pins anything: whoever lends memory to a batch keeps it alive (decision 4). Every other bitmap and every RemapList keeps one owner: the operator or reader that produces it allocates it once (sized for the largest batch), re-initializes it per batch without reallocating, and frees it in `Free`.
 4. **The lender keeps borrowed memory alive; the batch holds no leases.** A borrowed (read-only) vector is valid until its producer's next `Call`. Memory the producer owns (the Arrow reader's record, a native result window) needs no lease: the producer keeps it until it reuses or releases the batch. Only memory from a shared resource, such as the FileService cache, is pinned, and the producer holds the pins, not the batch. A consumer that keeps a batch longer copies it.
 5. **Each phase is its own PR with a benchmark.** The work is split so each step removes a conversion and can be measured on its own.
+6. **RemapList lives in its own package, `pkg/common/remaplist`.** A bitmap stays only "which rows survive"; the package that reorders rows is separate and depends only on `mpool`.
 
 ## Findings
 
@@ -36,7 +37,7 @@ Other findings:
 - **The function select list is dead weight.** A partial selection always takes `evalSelectedRows`, which calls the function with a nil list. Function bodies only ever see "all rows", yet every call copies the list row by row into `FunctionSelectList` (`evalExpression.go`, around line 1917).
 - **The storage read path turns delete masks into lists.** `BlockDataReadInner` and `blockDataReadWithFilter` convert the delete bitmap to `[]int64` with `ToI64Array` and then call `Shrink(neg)` per column. The code carries a `TODO: avoid this transformation`, and `ShrinkByMask` already exists.
 - **Storage search functions are bitmaps in disguise.** The PK filter's bloom-filter hit bytes and `combineOffsetFuncs`' dense marks array are converted to `[]int64`. The tombstone chain then runs up to five `DeleteFunc(Contains)` passes over those sels per block.
-- **Bitmap re-initialization allocates.** On main, `Bitmap.InitWithSize` calls `make` on every call, so the filter allocates a new selection bitmap for every batch. `InitWithRows` already reuses capacity.
+- **Bitmap re-initialization allocates on main.** There, `Bitmap.InitWithSize` calls `make` on every call, so the filter allocates a new selection bitmap for every batch. #33144 fixes this: `InitWithSize` on an owned bitmap clears and reuses its words when they are large enough (`resetWords`), as `InitWithRows` already did.
 - **Bucket splitting is implemented three times.** shuffle appends into `[][]int32`, spill runs a counting sort into a flat array plus offsets (`classifyRows`), and partition keeps a flat `[]int64` plus boundaries.
 - **The vector has six gather entry points.** `Union`, `UnionInt32`, `Shuffle`, `ShuffleWithBuf`, `UnionMulti` and `TryUnionFlatFixedRows` each have their own per-type switch over the same copy.
 
@@ -153,7 +154,52 @@ Every path that keeps a batch past the producer's next `Call` already copies: pS
 | Compose (map a selection over live rows back to physical rows) | rank/select loops over the delete mask | blockio (`read.go:1270`, `positionsOfSelectedRows`), `compactInvisibleAppendRows` |
 | Take the first N set bits | positional split of `ls.sels` | disttae workspace reads |
 
+**The verified core.** `bitmap.go` is formally verified with Gobra (`pkg/common/bitmap/gobra`). A new primitive that works on words (build from bools, compose, take first N) is verified too, with a contract stated in terms of `Has`, and the PR runs `gobra/verify.sh`. New primitives live in `bitmap_select.go`, which `verify.sh` verifies with `bitmap.go` loaded but leaves out of the runs for `bitmap.go`'s own members, so they do not change existing proofs' context. Code that needs `unsafe`, generics, or vector types stays out of the core: `UnionByMask` belongs to the vector package and only reads the bitmap through its verified methods.
+
 **Expression evaluation.** `ExpressionExecutor.Eval` takes the bitmap instead of `[]bool`. `evalSelectedRows` gathers its inputs by mask and scatters the result by mask. The per-call copy into `FunctionSelectList` goes away, and the list becomes nil or a single "all rows" flag.
+
+PR 4 does this:
+
+- `Eval(proc, batches, sel *bitmap.Bitmap)`. nil selects every row. Filter, projection and table_scan pass their selection bitmap directly, so `Batch.SelectionMask` (the `ExpandBools` conversion) is gone.
+- IF, CASE, COALESCE and JSON ELT build each branch's rows in two executor-owned bitmaps (`branchRows`, `branchScratch`), allocated from the executor's pool on first use and freed in `Free`. COALESCE narrows the remaining rows with each argument's NULL bitmap a word at a time.
+- `evalSelectedRows` gathers with `UnionByMask` and scatters with the new `Vector.ScatterByMask`, its inverse: fixed-width values a word at a time, unselected rows marked NULL a run at a time.
+- A kernel is called only when every row is selected, so it receives one constant all-rows `FunctionSelectList` instead of a per-call copy. It stays non-nil: some kernels choose their path by whether the list is nil.
+
+`BenchmarkEvalSelection` (one 8192-row batch, µs, PR 3 → PR 4):
+
+| expression | all rows | half | tenth |
+| --- | --- | --- | --- |
+| `a + b` | 52.9 → 52.8 | 218 → 84 | 29.7 → 19.7 |
+| `IF(a > 0, a + b, b)` | 317 → 207 | 573 → 257 | 94 → 63 |
+| `CASE` with two conditions | 294 → 202 | 750 → 282 | 144 → 73 |
+| `COALESCE(a, b)` | 84 → 40 | 250 → 55 | 38 → 14 |
+
+The kernels' own masking paths (`FunctionSelectList` with `AnyNull`) are no longer reached from the executor. PR 6b removes them.
+
+**Remaining selections (PR 5).** Each of these sites built an ascending list a row at a time and then shrank or gathered by it. Each now builds a bitmap owned by the operator (allocated once, freed in `Reset` and `Free`) and uses `ShrinkByMask` or `UnionByMask`:
+
+- DML: the INSERT IGNORE NULL-PK filter (`IgnoreFill.DropNullPkRows`, whose kept rows are the complement of the key's NULL bitmap), DELETE's row-id dedup, the MULTI_UPDATE target and ODKU filters (the ODKU one straight from its bool column), PREINSERT's target selector, PREINSERT_UNIQUE's accepted rows and LOCK_OP's SKIP LOCKED rows.
+- MERGE_CTE's newly inserted rows, which the CTE cache filters by. TIME_WINDOW's non-NULL time rows and the Iceberg delete filter.
+- table_scan's Apply path (`evalFilter`) now works on the same bitmaps as the Select path. Each predicate builds its bitmap with `InitWithBools`, the batch shrinks in place by mask, and the kept rows over the input compose with `InitDeposit`. It returns `ReaderFilterResult.Mask`, so only the membership and exact-scan producers still return lists. The selection bitmaps come from the process pool, not the scan's output allocation.
+- OFFSET keeps a contiguous tail, so it copies that window instead of copying the batch and shrinking it.
+- The frontend's `SHOW VARIABLES` and `SHOW COLLATION` WHERE filters use `colexec.InitBoolSelection`, which also treats a NULL or constant condition correctly. Before, NULLs were ignored and a constant condition kept only row 0.
+
+`InitWithBools` now packs eight bools per multiply (`packBools`, trusted by the Gobra proof with a contract), about 4x faster than a bit at a time. On table_scan's eager filter (`BenchmarkBooleanFilterSelection`, 8192 rows, µs, PR 4 → PR 5): all rows true 12.0 → 2.0, a quarter NULL 31.9 → 21.5, all false 2.15 → 2.06, two thirds true 8.9 → 10.2. The last is slower because the in-place mask shrink of a 1-byte column costs more than shrinking by a list.
+
+Left for later: the set operators' `[]uint8` flags (built per 256-row hash chunk, so a bitmap needs an offset gather and showed no clear gain), the join gathers (RemapList, PR 10), `data_branch_hashdiff` (its removal lists come from conflict checks and one relies on ORDER BY), and the storage and TAE sites (logtail replay, checkpoint reader, collector, GC). PR 6 removes the list APIs, which forces the rest.
+
+**Removing the list APIs (PR 6).** `Vector.Shrink(sels, negate)`, `Batch.Shrink` and the negate form of `nulls.FilterInPlaceOrdered` are gone. Every caller that built a delete list or a selection a row at a time now fills a bitmap and calls `ShrinkByMask`:
+
+- TAE: `containers.vectorWrapper.Compact` (from its roaring deletes), the sorted-batch dedup, the GC executor (which already held a bitmap and listed it twice), and the backup reader's visible rows and tombstone ranges.
+- disttae: `deleteBatch`'s CN rows and workspace deletes, the workspace entry shrink (its pending delete offsets may be unordered and repeat; the mask takes each once, so the sort and compact are gone), and the object rewrite's per-block deletes (`blockio.CopyBlockData` takes a mask).
+- Logtail replay (`change_handle.go`): the cancelled-change filter and the three commit-time filters.
+- readutil's PK `IN` normalization drops NULL rows through a copy of the null bitmap.
+- IVF-FLAT's relation filters build their kept rows with `InitBoolSelection` and return `ReaderFilterResult.Mask`.
+- `data_branch_hashdiff` turns its probe and conflict lists into a mask once (`shrinkBatchByRowList`). The LCA probe no longer relies on `ORDER BY` for ascending rows.
+
+One keep-only gather by list stays, as `Vector.ShrinkByRows(sels, mp)`: rows that arrive as a list from a storage search, a membership filter or a TopN (see "Storage search results stay lists"). Its callers are blockio's reader selection, scoped owned read and TopN winner positions, and table_scan's local-domain membership. PR 7 folds it into the RemapList gather.
+
+**Removing the function select list (PR 6b).** The kernels' `FunctionSelectList` masking paths, dead since PR 4, are gone, and so is the type: a function implementation is `func(parameters, result, proc, length) error` and evaluates every row it is given. The change was made mechanically. Every check was folded with the value the executor has passed since PR 4 (non-nil, nothing masked), then the parameter and its arguments were dropped. Row-skip helpers that became constant were inlined and deleted. Constant folding and zone-map evaluation used to pass a nil list. Folding both ways shows one kernel that took a different path for nil: string equality used a header-compare fast path (`compareVarlenaEqual`) only then. That path is deleted, so folding now takes the same path as execution. Tests whose subject was masked or all-NULL selections are removed with the code they tested.
 
 ## Design: RemapList
 
@@ -167,40 +213,81 @@ Every list that reorders or repeats rows does one of five things, and the first 
 | Split into buckets | `[][]int32` per bucket; flat ids + offsets; flat `[]int64` + boundaries | shuffle (`BatchSet.Union`), spill (`classifyRows`), partition |
 | Inverse map (old row → new row, -1 if dropped) | `mapping []int`, transfer maps | mergesort `ReshapeBatches`, aobj merger, transfer |
 
-**The type** (`remaplist.go`):
+**The type** lives in its own package, `pkg/common/remaplist` (`list.go`). The concept is called RemapList in this document; the Go type is `remaplist.List`, so callers do not write `remaplist.RemapList`. The package imports only `mpool`; the gathers that read a list live in the vector and batch packages.
 
 ```go
-// RemapList maps output rows to source rows: output row i is source row Rows()[i].
+// List maps output rows to source rows: output row i is source row Rows()[i].
 // Rows may be in any order and may repeat. Optional bucket offsets split it into
 // contiguous runs, one per bucket.
-type RemapList struct {
-    rows []int32        // source row per output row
-    offs []int32        // bucket boundaries; nil when there are no buckets
+type List struct {
+    rows []int64        // source row per output row; words from mp
+    offs []int64        // bucket boundaries; nil when there are no buckets
     mp   *mpool.MPool   // owner's pool; allocated once, reused, freed once
 }
 
-func (r *RemapList) Init(mp *mpool.MPool, capacity int) error
-func (r *RemapList) Free()
-func (r *RemapList) Reset()                    // length 0, keep capacity
-func (r *RemapList) Identity(n int) error      // 0..n-1, the starting point for a sort
-func (r *RemapList) Append(row int32) error
-func (r *RemapList) Repeat(row int32, n int) error
-func (r *RemapList) Rows() []int32             // pkg/sort sorts this in place
-func (r *RemapList) BuildBuckets(hashes []uint64, buckets int, shift uint64) error // the one counting sort
-func (r *RemapList) Bucket(b int) []int32
-func (r *RemapList) Invert(srcRows int, dst []int32) []int32 // old→new with -1, for mergesort/transfer
+func (r *List) Init(mp *mpool.MPool, capacity int) error
+func (r *List) Free()
+func (r *List) Reset()                    // length 0, keep capacity
+func (r *List) Identity(n int) error      // 0..n-1, the starting point for a sort
+func (r *List) Append(row int64) error
+func (r *List) Repeat(row int64, n int) error
+func (r *List) Rows() []int64             // pkg/sort sorts this in place
+func (r *List) BuildBuckets(ids []uint64, buckets int) error // the one counting sort; ids[i] is row i's bucket
+func (r *List) Bucket(b int) []int64
+func (r *List) InvertInto(srcRows int, dst *List) error // old→new with -1, for mergesort/transfer
 ```
 
-**Consumers.** One `Vector.Gather(src, rows []int32, mp)` per type, plus `Batch.Gather`, replaces `Union`, `UnionInt32` and the gather inside `Shuffle`, and remaps the null bitmap in the same pass so `nulls.Filter(sels)` disappears. An in-place permutation is a gather into scratch followed by a swap, which is what `Shuffle` does today. `BatchSet.Union`, the spill scatter and partition's materialization take `Bucket(b)`.
+`InvertInto` writes into another list the caller owns, so the inverse map follows the same allocate-once rule instead of taking a heap slice.
+
+**Consumers.** One gather, `Vector.Union(src, rows []int64, mp)` plus `Batch.Union`, replaces `UnionInt32` and the gather inside `Shuffle`, and remaps the null bitmap in the same pass so `nulls.Filter(sels)` disappears. An in-place permutation is a gather into scratch followed by a swap, which is what `Shuffle` does today. `BatchSet.AppendSels` (formerly `BatchSet.Union`), the spill scatter and partition's materialization take `Bucket(b)`.
 
 **Choices.**
 
-- **Element type `int32`.** Per-batch lists are bounded at 8192 rows, and the hashmap and spill already use `int32`. Whole-input sorts (order, window, partition) use `int64` today; with `int32` they cap at 2^31 rows per sort, past the point where they must spill. `Append` and `Identity` return an overflow error instead of keeping two element types.
-- **`pkg/sort` sorts `[]int32`** (or becomes generic over `int32 | int64`). About 15 callers change mechanically.
+- **Element type `int64`.** The row index's width does not change speed, measured pinned to one core: gathering 8192 `int64` values in random order takes 7.5 µs with `int32` rows and 7.1 µs with `int64` rows (2.17 and 2.21 ms for 1M rows), and sorting a permutation of 8192 rows takes 456 and 457 µs (109 ms for 1M rows either way). The cost is in the data moved and compared, not in the index. `int64` has no 2^31-row cap on whole-input sorts (order, window, partition), and it is what most code already uses: `pkg/sort`, `Union`, every `Shuffle` caller, the top heaps. `int32` would save only memory, 32 KB per 8192-row list. The few `int32` lists (spill row ids, shuffle buckets, `UnionInt32`) move to `int64`.
+- **`pkg/sort` stays as it is**, sorting `[]int64`.
 - **Many-source gathers use global row ids** (`batch<<13 | row`, as `JoinBatches` decodes them) instead of `[]FixedSourceRow`.
-- **Inverse maps get only `Invert`.** They point the other way and are used only by TN merge and transfer, so their structure stays.
-- **Location.** Next to bitmap (`pkg/common/bitmap/remaplist.go`) shares the pool-ownership helpers; a sibling package (`pkg/common/remap`) keeps "a bitmap is a selection" clean. Recommendation: the sibling package.
+- **Inverse maps get only `InvertInto`.** They point the other way and are used only by TN merge and transfer, so their structure stays.
+- **Location: its own package, `pkg/common/remaplist`.** Putting it next to bitmap would share the pool-ownership helpers, but would mix "which rows survive" with "which rows go where". The few lines of pool handling (allocate `int64` words from `mp`, free them) are duplicated instead. The package stays outside the Gobra proof.
 - **Ownership** follows the bitmap rule: one owner allocates once per query, re-initializes per batch, frees in `Free`. Lists for whole-input sorts are sized once, when the input is complete.
+
+**The type and the gather (PR 7).** `pkg/common/remaplist` has `List` with `Init`, `Free`, `Reset`, `Identity`, `Append`, `Repeat`, `Len` and `Rows`. `BuildBuckets`/`Bucket` come with their first user in PR 8, and `InvertInto` in PR 11. `Vector.Union(src, rows []int64, mp)` and `Batch.Union` are the one gather kernel. `UnionInt32` is the same kernel for the `int32` lists until PR 8 moves them. `ShrinkByRows` keeps its entry in the vector type-ops table.
+
+- **Values.** Fixed-width values are copied by one typed loop per payload width (1, 2, 4, 8 and the wide 12–32 byte types), NULL rows included. A NULL row's value is never read, so copying it keeps the loop branch-free.
+- **NULLs.** `gatherNulls` builds each output word of the NULL bitmap in a register, 64 output rows at a time, reading the source words directly. It publishes the word with the new Gobra-verified `Bitmap.OrWord`, instead of a `Contains` and an `Add` per row. The varlena loops read the destination's new NULL words inline to skip NULL rows. A read-only (view) source bitmap is read through `Word`.
+
+`BenchmarkUnionRows`: 8192 source rows, gathered into a reused destination, µs (PR 6b → PR 7), the minimum of five interleaved runs pinned to one core. The machine was shared with another load, so read the ratios rather than the times. One row in ten is NULL in the `-null` cases. `perm` is a random permutation; `half` keeps a random half in order.
+
+| column | perm | half |
+| --- | --- | --- |
+| int64, no NULLs | 5.92 → 6.01 | 2.61 → 2.61 |
+| int64 | 60.6 → 17.6 | 31.3 → 7.7 |
+| int32 | 59.8 → 16.2 | 31.0 → 8.0 |
+| decimal128 | 63.3 → 21.5 | 32.1 → 11.2 |
+| varchar (inline) | 93.1 → 48.0 | 45.8 → 22.3 |
+
+`BenchmarkPermute` puts the same 8192 rows in a random order in place, µs: `Shuffle` against a `Union` into a scratch vector and a swap. The gather is as fast as Shuffle or faster for every type except int32, where they are within noise: int64 8.7 → 5.7, int64 with NULLs 21.1 → 18.0, int32 15.6 → 16.6, decimal128 25.4 → 10.1, varchar 33.0 → 23.5. That is the case for PR 9 replacing `Shuffle` with the gather kernel.
+
+**Buckets (PR 8).** The counting sort is `remaplist.SplitBuckets(ids, rows, offs)`: `ids[i]` is the bucket of row i, and it writes the rows grouped by bucket, ascending within each bucket, with the boundaries in `offs`. `List.BuildBuckets(ids, buckets)` and `Bucket(b)` run it on List-owned storage. The function form exists because spill and shuffle charge their row buffers to an allocation account (`GrowAccountedSlice`, `MakeSliceAccounted`), which a List's plain pool allocation would bypass. The ids replace the hashes in place, so no extra buffer is needed. With at most 32 buckets (and at least 256 rows), `SplitBuckets` counts and places the rows in four contiguous lanes, each with its own counters and cursors on the stack. With few buckets, consecutive rows mostly hit one counter, and every increment waited for the store before it; four lanes make four independent chains. On 8192 rows the split went from 13.0 to 7.5 µs at 2 buckets, 14.7 to 7.4 at 4, 9.8 to 7.2 at 16 and 9.6 to 7.6 at 32; more buckets keep the one-lane loop. A bitmap per bucket was measured as the alternative and rejected: at 2–16 buckets it only matched the list after this change, and at 64 or more buckets its gather costs 3–6× more, because every bucket's gather scans a batch-length bitmap.
+
+- **Spill** (`classifyRows`) turns each hash into `(hash>>shift)&mask` and calls `SplitBuckets`. The scatter gathers each bucket with `Union`.
+- **Hash-build spill** had its own copy of the same counting sort; it now turns each hash into its low bits and calls `SplitBuckets`.
+- **Group spill** had a third copy. `computeBucketIndex` already overwrites the hashes with bucket numbers, so it calls `SplitBuckets` on them directly.
+- **Shuffle, complete key** (`enqueueOwnedKey`) turns each hash into `hash % buckets`, which also tells it when every row is in one bucket. It used to take the modulo twice per row.
+- **Partition** (`finalize`) calls `List.BuildBuckets` on its 1-based group ids with `groupCount+1` buckets. The sort rejects an id above the group count and bucket 0 must stay empty, which validates every id in the same pass; the separate validation pass is gone. It gathers with `Batch.Union`.
+- **The typed shuffle kernels keep appending per bucket.** They compute a bucket per row and append the row straight to that bucket's slice. Writing the bucket ids first and then sorting was slower in a prototype: 8192 random `int64` keys, 4–256 buckets, 19.2–19.7 µs appending against 25.5–32.0 µs. The appends overlap with the hash computation, while a separate pass cannot. A counting sort pays only when the ids exist before the split.
+- **The `int32` row lists become `int64`:** shuffle's buckets (the kernels, `ShufflePool.tryWrite`, `BatchSet.AppendSels`), the spill row ids, and group spill's rows through the aggregate spill writers (`SaveSpillIntermediateRows`, `MarshalSelectedRowsTo`, `WriteSelected*Rows`). Group spill's recovery floor now reserves 8 bytes per row id. `UnionInt32` is gone, and the gather kernel takes only `[]int64`.
+
+Measured, pinned to one core, minimum of five or more runs (old is PR 7, which still had `int32` row ids here):
+
+| step | old | new |
+| --- | --- | --- |
+| split 4096 hashes into 32 buckets, alone | 8.1 µs | 5.6 µs |
+| split 4096 hashes into 4 buckets, alone | 8.4 µs | 8.6 µs |
+| complete-key shuffle split, 8192 rows, 4 / 24 / 64 buckets | 37.9 / 40.0 / 38.9 µs | 32.0 / 26.3 / 26.1 µs |
+| `BenchmarkSpillScatterAccounting` (whole scatter) | 231–233 µs | 230–234 µs |
+| `BenchmarkHashPartition` (whole operator, 64K rows, 1 / 64 / 1024 groups) | 1.78 / 2.06 / 2.09 ms | 1.76 / 2.07 / 2.14 ms |
+
+The whole-operator numbers are within 2.5%: the split is a small part of a spill scatter or a partition. The partition's counting sort alone costs the same as before (271 µs before, 277 µs after, for 65536 rows in 1024 groups).
 
 ## Implementation plan
 
@@ -208,30 +295,84 @@ Eleven PRs in two tracks, bitmap and RemapList, each removing a conversion or a 
 
 | # | Track | PR | What changes | Measured by |
 | --- | --- | --- | --- | --- |
-| 1 | Bitmap | Primitives | `InitWithSize` reuses words; build from bool vector word-wise; `UnionByMask`; compose; take-first-N | bitmap microbenchmarks; filter allocation count per batch |
-| 2 | Bitmap | Storage read path | delete masks via `ShrinkByMask`; search functions and bloom-filter hits fill a bitmap; tombstone chain works on the bitmap; TAE `CompactByBitmap` stops building lists | blockio and readutil benchmarks; TPC-H scan with deletes |
+| 1 | Bitmap | Primitives | build from bool vector word-wise; `UnionByMask`; compose; take-first-N (`InitWithSize` reuse is already in #33144); all Gobra-verified, in `bitmap_select.go` | bitmap microbenchmarks; filter allocation count per batch; `gobra/verify.sh` |
+| 2 | Bitmap | Storage read path | delete masks via `ShrinkByMask`; TAE `CompactByBitmap` stops building lists; `UnionBatch` moves NULLs a word at a time (`OrShifted`); mask loops read owned words directly. Storage search results became bitmaps in a follow-up (see "Storage search results are bitmaps") | shrink, `UnionBatch` and gather microbenchmarks; block read with deletes |
 | 3 | Bitmap | Scan, filter, projection | the selection stays a bitmap from blockio through filter and projection; compaction uses `UnionByMask` | filtered scan benchmark; conversions per batch reach zero |
 | 4 | Bitmap | Expression evaluation | `Eval` takes the bitmap; `evalSelectedRows` gathers and scatters by mask; the `FunctionSelectList` copy goes away | expression benchmarks under partial selection |
 | 5 | Bitmap | Remaining selections | DML operators, join finalize, set operators' `[]uint8` flags, frontend loops; contiguous ranges become window copies | per-operator benchmarks; BVT |
-| 6 | Bitmap | Remove list APIs | delete `Shrink([]int64)`, `Union`-as-filter and `FilterInPlaceOrdered` | build and full test run |
-| 7 | RemapList | Type and gather | `RemapList`, generic `Vector.Gather` / `Batch.Gather` with the null remap in the same pass | gather microbenchmarks against `Union` and `Shuffle` |
-| 8 | RemapList | Buckets | shuffle, spill and partition use `BuildBuckets` | shuffle and spill benchmarks |
-| 9 | RemapList | Sorts | order, mergeorder, top, mergetop, window, mergesort and logtail sorts use `Identity` → sort → `Gather`; remove `Shuffle`, `ShuffleWithBuf`, `UnionInt32` | sort and top-k benchmarks |
+| 6 | Bitmap | Remove list APIs | delete `Shrink([]int64)` and the negate form of `FilterInPlaceOrdered`; a keep-only `ShrinkByRows` stays for search and TopN lists | build and full test run |
+| 6b | Bitmap | Remove function select list | delete `FunctionSelectList`, the kernels' masking paths and the kernel parameter | build and full test run |
+| 7 | RemapList | Type and gather | new package `pkg/common/remaplist` with `remaplist.List`; one gather kernel behind `Vector.Union` / `Batch.Union` with the null remap in the same pass | gather microbenchmarks against `Union` and `Shuffle` |
+| 8 | RemapList | Buckets | spill, hash-build spill, group spill, the complete-key shuffle and partition use the one counting sort (`SplitBuckets` / `BuildBuckets`); the typed shuffle kernels keep their fused append (measured); their `int32` lists become `int64` and `UnionInt32` goes away | shuffle and spill benchmarks |
+| 9 | RemapList | Sorts | order, mergeorder, top, mergetop, window, mergesort and logtail sorts use `Identity` → sort → permute with the gather kernel; remove `Shuffle` and `ShuffleWithBuf` | sort and top-k benchmarks |
 | 10 | RemapList | Joins | probe and build gathers use RemapList with global row ids; `TryUnionFlatFixedRows` goes away | hash-join benchmarks; TPC-H join queries |
-| 11 | RemapList | Inverse maps | mergesort and transfer use `Invert` | merge benchmarks |
+| 11 | RemapList | Inverse maps | mergesort and transfer use `InvertInto` | merge benchmarks |
 
 Every PR follows the same checks:
 
-- New code allocates its bitmap or RemapList once per owner and frees it once; the `bitmapleak` build from #33144 confirms no leaks.
-- Converted call sites assert ascending input under the race build, as `Shrink` does today, until the list APIs are removed.
+- New code allocates its bitmap or RemapList once per owner and frees it once. Tests run the owner on a pool and assert `CurrNB()` returns to zero after `Free`, as the #33144 tests do.
+- Converted call sites must pass strictly ascending input. `ShrinkByRows` and `nulls.FilterInPlaceOrdered` do not check it. PR 1 added a race-build assertion for the conversion; #33464 removed it.
 - Unit tests for each package the PR touches, the affected BVT cases, and a before/after benchmark in the PR description.
 
+## Storage search results are bitmaps
+
+PR 2 kept the storage search results as `[]int64`, on a gather microbenchmark. A follow-up converted them and measured the whole chain instead. The PK and bloom/membership searches, the cached varlen search, the commit-ts filter, `ApplyTombstones` and the `Tombstoner`, the block read path, the TopN candidate input and the in-memory workspace scan all take a `*bitmap.Bitmap`. A search sets bits in a cleared bitmap its caller owns (`vector.SearchFunc`, `objectio.ReadFilterSearchFuncType`).
+
+Why the gather microbenchmark misled:
+
+- **The producers did not build lists natively.** OR-ed PK disjuncts and multi-term cached searches already marked rows in a dense array and then compacted it. Sorted range searches wrote out every row of the range. `pk > x` returned rows in descending order, so `ApplyTombstones` sorted every result.
+- **With a bitmap these become cheap.** A range is one `AddRange`, and a sorted `<`/`>` sets its prefix or suffix once. Disjuncts OR into one bitmap. A result is a set, so it needs no sort and holds no duplicates.
+- **The tombstone chain gets cheaper.** A persisted pass is `AndNot` over the smaller side. A sorted in-memory pass merges the selected rows with the block's deletes, galloping, when the selection is smaller than the deletes; otherwise it walks the deletes.
+- **Downstream composition is word-wise.** The residual filter's kept rows map back to physical rows with `InitDeposit`, ordered limits use `KeepFirstN`, and live rows are the complement of the delete mask.
+
+Measured with `BenchmarkStorageSearchChain` (readutil): a persisted block of 8192 rows, a sorted int64 PK and int64 and varchar payloads, read through `BlockDataRead`. Every seventh row is deleted in the `tomb_7` cases, through the production `FastApplyDeletesByRowIds` on both sides. The figures are medians of 6 alternating runs on an Apple M2 Max; the spread is at most 6%.
+
+| case (sorted block) | main | bitmaps | allocated |
+| --- | --- | --- | --- |
+| `pk = c` | 2.5 µs | 2.8 µs | 1.9 → 2.0 KB |
+| `pk in (16)` | 3.2 µs | 3.7 µs | 2.2 → 2.0 KB |
+| `pk in (16)`, deletes | 7.7 µs | 4.1 µs | 2.2 → 2.0 KB |
+| range, 82 rows | 2.8 µs | 2.8 µs | 2.6 → 2.0 KB |
+| range, 4096 rows | 18.2 µs | 7.4 µs | 35 → 2.0 KB |
+| range, 4096 rows, deletes | 51.2 µs | 17.8 µs | 35 → 2.0 KB |
+| `pk >= c`, 4096 rows | 27.9 µs | 12.1 µs | 130 → 2.0 KB |
+| two ranges OR-ed, 1600 rows | 15.7 µs | 4.9 µs | 81 → 2.0 KB |
+
+On unsorted blocks (linear searches) every case is 1–53% faster, and every read allocates the same 2.0 KB. The search bitmap comes from objectio's reusable bitmap pool (`GetSearchBitmap`). The one loss is a sorted point or IN lookup without deletes, at about 0.3–0.5 µs. Most of that is the gather's scan for the few set bits among a block's 128 words.
+
+### Mask gather (issue #33444)
+
+`UnionByMask` had a fixed cost of about 330 ns even for one row (`BenchmarkMaskGatherByCount`, 8192 rows). Three sources:
+
+- **`CountRange`.** It counted the whole mask when the mask's own count already answers.
+- **Per-word branching.** Every word was read through an indirect reader, including the all-zero words.
+- **No early stop.** The loop kept scanning after the last selected row.
+
+The gather now works as follows:
+
+- **Owned words.** It reads an owned mask's words directly, with the last word's tail clear taken out of the loop, and stops once every selected row is copied.
+- **Per-word strategy.** It picks one for each nonzero word:
+  - a full word is one copy;
+  - a sparse word (under 16 rows) is the plain loop, inline;
+  - a word that is mostly runs (a range result) copies run by run;
+  - a dense scattered word is split into two 32-row halves. Their `x &= x-1` chains are independent, so the CPU overlaps them (loop unrolling for ILP).
+
+| rows selected of 8192 | list `Union` | mask before | mask after |
+| --- | --- | --- | --- |
+| 1 | 7 ns | 324 ns | 29 ns |
+| 16 scattered | 12 ns | 350 ns | 79 ns |
+| 64 scattered | 35 ns | 374 ns | 127 ns |
+| 128 in one run | 70 ns | 367 ns | 45 ns |
+| 1024 in one run | 539 ns | 463 ns | 173 ns |
+| 4096 scattered | 2.1 µs | 4.1 µs | 2.6 µs |
+
+A hybrid was tried: gather a selection of up to K rows by position, from a list collected out of the mask. At K = 32, and at smaller K, it lost or tied against the optimized mask path at every count, for both int64 and varchar. Collecting the positions takes the same word scan the gather does, and then adds a second pass. A hybrid that pays off would have to keep a small selection as a list inside `Bitmap` itself, so that no word scan is needed. That changes the Gobra-verified core and every bitmap user, and it would save at most the 20–60 ns scan per gathered column. It is left as an open question.
+
+## Risks and open questions
 ## Risks and open questions
 
-- **Silent wrong rows.** A selection that was not really ascending, now applied as a bitmap, keeps the wrong rows without an error. Mitigation: the race-build ascending assertion on every converted site, and the three known exceptions (join left rows, TopN with `dists`, `data_branch_hashdiff.go:573`) handled explicitly.
+- **Silent wrong rows.** A selection that was not really ascending, now applied as a bitmap, keeps the wrong rows without an error. Nothing checks this at run time: the race-build ascending assertion used during the conversion was removed in #33464. Mitigation: review of each call site, and the three known exceptions (join left rows, TopN with `dists`, `data_branch_hashdiff.go:573`) handled explicitly.
 - **Sparse selections.** A point lookup is 1 element as a list and 128 words as a bitmap. That is bounded, but hot loops must iterate words, not bits.
-- **The `int32` cap.** Whole-input sorts above 2^31 rows would now fail instead of running. Open question: is there any path that sorts that many rows in memory without spilling?
 - **Dependency on #33144.** The ownership rule assumes pool-owned bitmaps with an explicit `Free`. If #33144 changes, the allocation details here change with it.
 - **Batches copied by value.** A by-value copy of a `Batch` shares its original's selection storage. Once PR 1 makes re-initialization reuse words, a copy that filled its own selection would overwrite the original's. Mitigation: the rule above, and the only by-value copies today are short-lived codec views that are never selected.
 - **Join hot path.** PR 10 touches the most performance-sensitive code; it goes last and only with a benchmark showing no regression.
-- **Open question: location.** `pkg/common/bitmap/remaplist.go` or a sibling `pkg/common/remap` package.
