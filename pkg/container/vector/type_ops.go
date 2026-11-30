@@ -43,7 +43,7 @@ type typeOps struct {
 	appendAny      func(v *Vector, val any, mp *mpool.MPool) error        // a non-null value
 	setAny         func(v *Vector, i int, val any, mp *mpool.MPool) error // a non-null value
 	appendRaw      func(v *Vector, raw []byte, isNull bool, mp *mpool.MPool) error
-	shrink         func(v *Vector, sels []int64, negate bool)
+	shrink         func(v *Vector, sels []int64)
 	shrinkByMask   func(v *Vector, sels *bitmap.Bitmap, negate bool, offset uint64)
 	shuffle        func(v *Vector, sels []int64, mp *mpool.MPool) error
 	shuffleWithBuf func(v *Vector, sels []int64, buf *[]byte) error

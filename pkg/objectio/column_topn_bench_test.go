@@ -24,6 +24,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -57,7 +58,7 @@ func (f *topNBenchFS) Read(ctx context.Context, v *fileservice.IOVector) error {
 	return f.FileService.Read(ctx, v)
 }
 
-func benchmarkReadWholeTopN(ctx context.Context, typ types.Type, fs fileservice.FileService, location Location, selected []int64, top *IndexReaderTopOp, mp *mpool.MPool) ([]int64, []float64, bool, error) {
+func benchmarkReadWholeTopN(ctx context.Context, typ types.Type, fs fileservice.FileService, location Location, selected *bitmap.Bitmap, top *IndexReaderTopOp, mp *mpool.MPool) ([]int64, []float64, bool, error) {
 	meta, err := FastLoadObjectMeta(ctx, &location, false, fs)
 	if err != nil {
 		return nil, nil, false, err
@@ -127,12 +128,13 @@ func BenchmarkReadColumnTopN(b *testing.B) {
 						b.Cleanup(pinned.Release)
 					}
 					query := make([]float32, dimensions)
-					var selected []int64
+					var selectedRows []int64
 					if mode == "chunk_sparse" {
 						for row := 3072; row < rows; row += 16 {
-							selected = append(selected, int64(row))
+							selectedRows = append(selectedRows, int64(row))
 						}
 					}
+					selected := rowsMask(b, selectedRows)
 					newOp := func() *IndexReaderTopOp { op := newTopNTestOp(10); op.NumVec = types.ArrayToBytes(query); return op }
 					if mode == "hot_cache" {
 						_, _, _, err := benchmarkReadWholeTopN(ctx, *source.GetType(), fs, location, selected, newOp(), mp)

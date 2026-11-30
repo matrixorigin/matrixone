@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -168,9 +169,9 @@ func BenchmarkConstructedMembershipBlockTopN(b *testing.B) {
 type membershipTopNBenchSource struct{ engine.DataSource }
 
 func (*membershipTopNBenchSource) ApplyTombstones(
-	_ context.Context, _ *objectio.Blockid, rows []int64, _ engine.TombstoneApplyPolicy,
-) ([]int64, error) {
-	return rows, nil
+	_ context.Context, _ *objectio.Blockid, _ *bitmap.Bitmap, _ engine.TombstoneApplyPolicy,
+) error {
+	return nil
 }
 
 type membershipTopNBenchFixture struct {

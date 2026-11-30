@@ -1,3 +1,5 @@
+//go:build !((amd64 || arm64) && go1.27 && goexperiment.simd)
+
 // Copyright 2026 Matrix Origin
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -12,11 +14,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build !race
+package minmax
 
-package vector
+func integerSIMD[T IntegerT]([]T) (lo, hi T, ok bool) { return }
 
-// assertAscendingSels checks only in race builds; see sels_assert_race.go.
-const raceBuild = false
+func floatSIMD[T FloatT]([]T, T, T) (lo, hi T, ok bool) { return }
 
-func assertAscendingSels([]int64) {}
+func integerValidSIMD[T IntegerT]([]T, []uint64, T, T) (lo, hi T, ok bool) { return }
+
+func floatValidSIMD[T FloatT]([]T, []uint64, T, T) (lo, hi T, ok bool) { return }

@@ -100,7 +100,7 @@ func TestSharedDecodedColumnTopNIsolation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			top := &IndexReaderTopOp{Typ: types.T_array_float32, MetricType: metric.Metric_L2Distance,
 				NumVec: types.ArrayToBytes([]float32{tc.query}), Limit: 1, UpperBoundType: tc.bound, UpperBound: tc.upper}
-			rows, distances, err := SearchCachedVectorTopN(ctx, second.Entries[0], tc.rows, top)
+			rows, distances, err := SearchCachedVectorTopN(ctx, second.Entries[0], rowsMask(t, tc.rows), top)
 			require.NoError(t, err)
 			require.EqualValues(t, tc.wantRows, rows)
 			require.EqualValues(t, tc.wantDistances, distances)

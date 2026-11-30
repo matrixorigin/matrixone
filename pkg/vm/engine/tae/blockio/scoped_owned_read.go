@@ -16,6 +16,9 @@ package blockio
 
 import (
 	"context"
+	"slices"
+
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -25,7 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
-	"slices"
 )
 
 func scopedOwnedColumns(request *engine.ReaderFilterRequest, width int) bool {
@@ -113,7 +115,7 @@ func blockDataReadScopedOwned(ctx context.Context, info *objectio.BlockInfo, col
 				if selected.Mask != nil {
 					err = destination.ShrinkByMask(selected.Mask, false, 0, mp)
 				} else {
-					err = destination.Shrink(selected.Sels, false, mp)
+					err = destination.ShrinkByRows(selected.Sels, mp)
 				}
 				if err != nil {
 					return err
@@ -129,10 +131,16 @@ func blockDataReadScopedOwned(ctx context.Context, info *objectio.BlockInfo, col
 	if output.RowCount() == 0 {
 		return nil
 	}
-	var physicalRows []int64
+	var (
+		physicalRows *bitmap.Bitmap // nil: every row
+		keptBuf      bitmap.Bitmap
+	)
+	defer keptBuf.Free()
 	if !selected.All {
-		// The late columns load by row list.
-		physicalRows = request.RowList(selected)
+		// The late columns load by the kept rows' mask.
+		if physicalRows, err = filterResultMask(selected, int(info.MetaLocation().Rows()), &keptBuf, mp); err != nil {
+			return err
+		}
 	}
 	// The pinned early read has ended; reuse its non-owning operands for the
 	// same late materialization helper, retaining only schema-sized storage.

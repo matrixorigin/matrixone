@@ -724,20 +724,16 @@ type FunctionExpressionExecutor struct {
 	// first use, re-initialized per batch, and freed in Free.
 	branchRows    bitmap.Bitmap
 	branchScratch bitmap.Bitmap
-	// allRows is the select list kernels receive: the executor calls a kernel
-	// only when every row is selected (partial selections are compacted
-	// first). It stays the zero value, which selects every row; some kernels
-	// choose their path by whether the list is nil, so it is never nil.
-	allRows function.FunctionSelectList
-
-	// A function implementation cannot be required to interpret selectList
-	// correctly: many built-ins predate it, and evaluating them on masked rows
-	// can still raise errors or perform side effects. For a partial selection we
-	// therefore compact row-aligned parameters, evaluate only selected rows, and
-	// scatter the result back to the original row positions. These buffers are
-	// allocated lazily and reused across batches.
+	// Function implementations evaluate every row they are given: evaluating
+	// an unselected row could raise an error or perform a side effect. For a
+	// partial selection we therefore compact row-aligned parameters, evaluate
+	// only selected rows, and scatter the result back to the original row
+	// positions. These buffers are allocated lazily and reused across batches.
 	selectedParameterResults []*vector.Vector
 	selectedParameterVectors []*vector.Vector
+	// selectedParameterGathers gather variable-length arguments without
+	// copying their payload; see vector.AreaBorrowingGather.
+	selectedParameterGathers []vector.AreaBorrowingGather
 	selectedResult           vector.FunctionResultWrapper
 	selectedNullResult       *vector.Vector
 
@@ -1630,7 +1626,14 @@ func (expr *FunctionExpressionExecutor) EvalCoalesce(proc *process.Process, batc
 		case result.IsConst() || result.GetNulls().IsEmpty():
 			remaining.Clear()
 		default:
-			remaining.And(result.GetNulls().GetBitmap())
+			nullRows := result.GetNulls().GetBitmap()
+			if nullRows.Len() > remaining.Len() {
+				// A reused result can retain a NULL bitmap longer than this batch.
+				var currentRows bitmap.Bitmap
+				currentRows.InitView(nullRows, 0, remaining.Len())
+				nullRows = &currentRows
+			}
+			remaining.And(nullRows)
 		}
 	}
 	return nil
@@ -1706,6 +1709,7 @@ func (expr *FunctionExpressionExecutor) evalSelectedRows(
 	if len(expr.selectedParameterResults) == 0 && len(expr.parameterResults) > 0 {
 		expr.selectedParameterResults = make([]*vector.Vector, len(expr.parameterResults))
 		expr.selectedParameterVectors = make([]*vector.Vector, len(expr.parameterResults))
+		expr.selectedParameterGathers = make([]vector.AreaBorrowingGather, len(expr.parameterResults))
 	}
 	for i, parameter := range expr.parameterResults {
 		// Constants, folded vectors, and list/vector literals are not row-aligned.
@@ -1714,6 +1718,17 @@ func (expr *FunctionExpressionExecutor) evalSelectedRows(
 		// its result back to the caller's row domain before returning.
 		rowAligned := isRowAlignedExpressionExecutor(expr.parameterExecutor[i])
 		if rowAligned && !parameter.IsConst() {
+			if parameter.GetType().IsVarlen() {
+				// The kernel reads the compact argument only during the call
+				// below, while parameter is unchanged: borrow its area instead
+				// of copying the selected payload.
+				view, err := expr.selectedParameterGathers[i].Gather(parameter, selectList, expr.m)
+				if err != nil {
+					return nil, err
+				}
+				expr.selectedParameterResults[i] = view
+				continue
+			}
 			selected := expr.selectedParameterVectors[i]
 			if selected == nil {
 				var err error
@@ -1750,7 +1765,7 @@ func (expr *FunctionExpressionExecutor) evalSelectedRows(
 	parameters := expr.selectedParameterResults
 	expr.publishArgumentIsBin(expr.selectedResult)
 	if err := expr.evalFn(
-		expr.semanticParameterVectors(parameters), expr.selectedResult, proc, selectedCount, nil); err != nil {
+		expr.semanticParameterVectors(parameters), expr.selectedResult, proc, selectedCount); err != nil {
 		return nil, err
 	}
 
@@ -1775,7 +1790,9 @@ func (expr *FunctionExpressionExecutor) evalSelectedRows(
 	}
 	if !result.IsReadOnly() {
 		// Selected rows take the compact results in order; the rest are NULL.
-		if err := result.ScatterByMask(selectedResult, selectList, rowCount, expr.m); err != nil {
+		// The compact result is dead after this, so a variable-length result
+		// takes its area instead of copying the payload.
+		if err := result.ScatterByMaskTakingArea(selectedResult, selectList, rowCount, expr.m); err != nil {
 			return nil, err
 		}
 	} else {
@@ -1906,7 +1923,7 @@ func (expr *FunctionExpressionExecutor) Eval(proc *process.Process, batches []*b
 	parameters := expr.parameterResults
 	expr.publishArgumentIsBin(expr.resultVector)
 	if err = expr.evalFn(
-		expr.semanticParameterVectors(parameters), expr.resultVector, proc, rowCount, &expr.allRows); err != nil {
+		expr.semanticParameterVectors(parameters), expr.resultVector, proc, rowCount); err != nil {
 		return nil, err
 	}
 	// Partial selections returned through evalSelectedRows above.
@@ -1992,6 +2009,9 @@ func (expr *FunctionExpressionExecutor) Free() {
 		if parameter != nil {
 			parameter.Free(expr.m)
 		}
+	}
+	for i := range expr.selectedParameterGathers {
+		expr.selectedParameterGathers[i].Free(expr.m)
 	}
 
 	for _, p := range expr.parameterExecutor {
@@ -3311,7 +3331,7 @@ func GetExprZoneMap(
 					typ := types.MustTypeFromPlan(expr.Typ)
 
 					zms[expr.AuxId] = evaluateZoneMapFunction(child, typ, zms[expr.AuxId], func(result vector.FunctionResultWrapper) error {
-						return fn(ivecs, result, child, 2, nil)
+						return fn(ivecs, result, child, 2)
 					}, fnFree, func(output *vector.Vector) bool {
 						return !probe.Warned() && (kind != function.ZoneMapTemporal || zoneMapTemporalEndpoints(proc, args, ivecs, output))
 					})
