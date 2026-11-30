@@ -158,8 +158,9 @@ func integerScalar[T IntegerT](col []T) (T, T) {
 // random bytes mispredict them; the Wide loops compare int32 copies instead,
 // whose order is the same.
 func narrow[T IntegerT]() bool {
-	var one T = 1
-	return one<<8 == 0
+	// 256 truncates to 0 only in a one-byte T; the compiler folds this.
+	var x uint16 = 256
+	return T(x) == 0
 }
 
 // integerScalarWide is integerScalar on int32 copies of the values.
