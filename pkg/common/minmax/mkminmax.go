@@ -71,6 +71,17 @@ const minRows = 32
 // them one by one is faster than masking the whole word, by element size.
 var sparse = map[int]int{8: 4, 16: 4, 32: 8, 64: 16}
 
+// scalarBelow holds, per architecture, the percentages of valid rows below which
+// the scalar loop beats the float32 and float64 valid kernels. On AVX2 the
+// scalar loop runs no 256-bit code, and at high NULL density it is faster:
+// measured on an Intel Core Ultra 9 275HX, float32 crosses at about 75% NULLs,
+// float64, whose vectors hold half as many lanes, at about 60%. arm64 has not
+// been measured, so it keeps the kernels.
+var scalarBelow = map[string][2]int{
+	"AVX2": {25, 40},
+	"NEON": {0, 0},
+}
+
 // sparseKeys is sparse for the kernels that visit with integer keys.
 var sparseKeys = map[int]int{32: 12, 64: 16}
 
@@ -90,6 +101,10 @@ func main() {
 		for _, bits := range []int{8, 16, 32, 64} {
 			tables(p, a, bits)
 		}
+		p("// scalarBelow32 and scalarBelow64 are the percentages of valid rows below")
+		p("// which the scalar loop beats the float32 and float64 valid kernels; 0")
+		p("// never takes it.")
+		p("const (\nscalarBelow32 = %d\nscalarBelow64 = %d\n)\n", scalarBelow[a.name][0], scalarBelow[a.name][1])
 		for _, e := range elems {
 			k := newKernel(p, a, e.name, e.bits)
 			params, args := "", ""
