@@ -20,11 +20,13 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/fagongzi/goetty/v2"
 	"github.com/lni/goutils/leaktest"
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -1002,6 +1004,61 @@ func (s queuedResponseSession) Write(ctx context.Context, response morpc.Message
 	agedCtx, cancel := context.WithDeadline(ctx, deadline.Add(-s.queueDelay))
 	defer cancel()
 	return s.ClientSession.Write(agedCtx, response)
+}
+
+func TestLockRPCServerBoundsSocketWrite(t *testing.T) {
+	defer leaktest.AfterTest(t)()
+	dir, err := createTestSocketDir()
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, removeTestSocketDir(dir)) }()
+
+	address := testSocketAddress(dir, "rpc.sock")
+	s, err := NewServer("", address, morpc.Config{})
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, s.Close()) }()
+
+	writeDone := make(chan error, 1)
+	logger := getLogger("")
+	s.RegisterMethodHandler(lock.Method_Lock, func(_ context.Context, cancel context.CancelFunc, _ *lock.Request, resp *lock.Response, cs morpc.ClientSession) {
+		// A small receive buffer and a large response make Flush block when the
+		// peer stops reading.
+		resp.Lock.Result.ConflictKey = make([]byte, 2<<20)
+		writeDone <- writeResponseWithDeadline(logger, cancel, resp, nil, cs, nil)
+	})
+	require.NoError(t, s.Start())
+
+	conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: strings.TrimPrefix(address, "unix://"), Net: "unix"})
+	require.NoError(t, err)
+	codec := morpc.NewMessageCodec("", func() morpc.Message { return &lock.Response{} }, morpc.WithCodecEnableChecksum())
+	peer := goetty.NewIOSession(goetty.WithSessionConn(1, conn), goetty.WithSessionCodec(codec))
+	defer func() { assert.NoError(t, peer.Close()) }()
+	require.NoError(t, conn.SetReadBuffer(4<<10))
+
+	// Leave headroom for the 3s socket limit while still detecting writes that
+	// use the full 10s response budget.
+	const guard = 7 * time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), guard)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	require.NoError(t, conn.SetReadDeadline(deadline))
+	require.NoError(t, peer.Write(morpc.RPCMessage{
+		Ctx:     ctx,
+		Message: &lock.Request{RequestID: 1, Method: lock.Method_Lock},
+	}, goetty.WriteOptions{Flush: true, Timeout: guard}))
+
+	// Observe the response on the wire before withholding further reads.
+	var firstByte [1]byte
+	_, err = io.ReadFull(conn, firstByte[:])
+	require.NoError(t, err)
+	select {
+	case err := <-writeDone:
+		var socketErr *net.OpError
+		require.ErrorAs(t, err, &socketErr)
+		require.Equal(t, "write", socketErr.Op)
+		require.True(t, socketErr.Timeout(), "expected socket write timeout, got %v", err)
+	case <-ctx.Done():
+		t.Fatal("socket write did not time out before the response delivery deadline")
+	}
 }
 
 func TestRPCQueuedLockResponsesKeepSession(t *testing.T) {
