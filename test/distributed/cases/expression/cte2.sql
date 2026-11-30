@@ -64,4 +64,27 @@ from
 
 select * from v3;
 
+-- The inner c is a separate declaration.
+with c as (with c as (select 7 as a) select a from c) select a from c;
+
+-- Both arms of an ordinary UNION read the physical t1.
+with t1 as (select a from t1 union all select a + 10 from t1) select a from t1 order by a;
+
+-- A later sibling masks its name while binding picked, including in its nested WITH.
+create view v_masked_cte as with picked as (
+    with t1 as (select 7 as a) select a from t1
+), t1 as (select 9 as a) select a from picked;
+select a from v_masked_cte order by a;
+
+create table cte_sink(a int);
+insert into cte_sink with t1 as (select a + 20 as a from t1) select a from t1;
+select a from cte_sink order by a;
+
+prepare scope_sum from 'with t1 as (select a + ? as a from t1) select sum(a) as total from t1';
+set @scope_delta = 4;
+execute scope_sum using @scope_delta;
+set @scope_delta = 1;
+execute scope_sum using @scope_delta;
+deallocate prepare scope_sum;
+
 drop database if exists cte_test;
