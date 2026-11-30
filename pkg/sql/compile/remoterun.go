@@ -846,6 +846,8 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 			RightTypes:                      convertToPlanTypes(t.RightTypes),
 			UpdateColIdxList:                t.UpdateColIdxList,
 			UpdateColExprList:               t.UpdateColExprList,
+			GeneratedColCount:               t.GeneratedColCount,
+			OdkuFold:                        t.OdkuFold,
 			OldColCapturePlaceholderIdxList: t.OldColCapturePlaceholderIdxList,
 			OldColCaptureProbeIdxList:       t.OldColCaptureProbeIdxList,
 		}
@@ -1353,6 +1355,8 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		arg.DedupDeleteKeepColIdxList = t.DedupDeleteKeepColIdxList
 		arg.UpdateColIdxList = t.UpdateColIdxList
 		arg.UpdateColExprList = t.UpdateColExprList
+		arg.GeneratedColCount = t.GeneratedColCount
+		arg.OdkuFold = t.OdkuFold
 		arg.OldColCapturePlaceholderIdxList = t.OldColCapturePlaceholderIdxList
 		arg.OldColCaptureProbeIdxList = t.OldColCaptureProbeIdxList
 		arg.SpillThreshold = opr.SpillMem

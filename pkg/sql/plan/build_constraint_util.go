@@ -166,11 +166,41 @@ func appendCheckConstraintPlan(
 	colName2Idx map[string]int32,
 	ignoreMode bool,
 ) (int32, error) {
+	return appendCheckConstraintPlanWithColLookup(builder, bindCtx, tableDef, lastNodeID, inputTag,
+		func(name string, _ int32) (int32, bool) {
+			pos, ok := colName2Idx[tableDef.Name+"."+name]
+			return pos, ok
+		}, ignoreMode)
+}
+
+func appendCheckConstraintPlanWithColLookup(
+	builder *QueryBuilder,
+	bindCtx *BindContext,
+	tableDef *TableDef,
+	lastNodeID int32,
+	inputTag int32,
+	lookupColPos func(name string, tablePos int32) (int32, bool),
+	ignoreMode bool,
+) (int32, error) {
+	filterList, err := builder.bindCheckConstraintFilters(tableDef, inputTag, lookupColPos, ignoreMode)
+	if err != nil || len(filterList) == 0 {
+		return lastNodeID, err
+	}
+	return builder.appendDMLRowFilter(bindCtx, lastNodeID, filterList,
+		getProjectionByLastNodeIfAvailable(builder, lastNodeID)), nil
+}
+
+func (builder *QueryBuilder) bindCheckConstraintFilters(
+	tableDef *TableDef,
+	inputTag int32,
+	lookupColPos func(name string, tablePos int32) (int32, bool),
+	ignoreMode bool,
+) ([]*Expr, error) {
 	if len(tableDef.Checks) == 0 {
-		return lastNodeID, nil
+		return nil, nil
 	}
 	if err := requireCheckConstraintProtocol(builder.GetContext(), builder.compCtx.GetProcess()); err != nil {
-		return 0, err
+		return nil, err
 	}
 
 	tableColProjList := make([]*plan.Expr, len(tableDef.Cols))
@@ -178,9 +208,9 @@ func appendCheckConstraintPlan(
 		if col.Name == catalog.Row_ID {
 			continue
 		}
-		colPos, ok := colName2Idx[tableDef.Name+"."+col.Name]
+		colPos, ok := lookupColPos(col.Name, int32(i))
 		if !ok {
-			return 0, moerr.NewInternalErrorf(
+			return nil, moerr.NewInternalErrorf(
 				builder.GetContext(),
 				"cannot find column %s.%s for check constraint",
 				tableDef.Name,
@@ -208,7 +238,7 @@ func appendCheckConstraintPlan(
 			[]*plan.Expr{checkExpr, makePlan2BoolConstExprWithType(true)},
 		)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
 		if ignoreMode {
 			filterList = append(filterList, passExpr)
@@ -223,17 +253,12 @@ func appendCheckConstraintPlan(
 			[]*plan.Expr{passExpr, errMsg},
 		)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
 		filterList = append(filterList, assertExpr)
 	}
 
-	return builder.appendNode(&plan.Node{
-		NodeType:    plan.Node_FILTER,
-		Children:    []int32{lastNodeID},
-		FilterList:  filterList,
-		ProjectList: getProjectionByLastNodeIfAvailable(builder, lastNodeID),
-	}, bindCtx), nil
+	return filterList, nil
 }
 
 func requireCheckConstraintProtocol(ctx context.Context, proc *process.Process) error {
