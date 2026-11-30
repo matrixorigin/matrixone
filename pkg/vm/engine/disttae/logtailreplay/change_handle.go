@@ -57,8 +57,10 @@ const (
 	JTCDCLoad tasks.JobType = 300 + iota
 )
 
-func objectPrefetchWidth(maxRows, maxBytes int) int {
-	if maxRows > 0 || maxBytes > 0 {
+func objectPrefetchWidth(fs fileservice.FileService, maxRows, maxBytes int) int {
+	// Replay joins submitted jobs before returning. A backend that cannot
+	// cancel in-flight reads must only load the current block.
+	if maxRows > 0 || maxBytes > 0 || !fileservice.SupportsReadCancellation(fs) {
 		return 1
 	}
 	return LoadParallism
@@ -1320,7 +1322,7 @@ func (h *CNObjectHandle) prefetch(ctx context.Context) error {
 	jobs := make([]*tasks.Job, 0)
 	blks := make([]types.Blockid, 0)
 	tsStart := len(h.TSs)
-	prefetchWidth := objectPrefetchWidth(h.maxRows, h.maxBytes)
+	prefetchWidth := objectPrefetchWidth(h.fs, h.maxRows, h.maxBytes)
 	bounded := h.maxRows > 0 || h.maxBytes > 0
 	for i := 0; i < prefetchWidth; i++ {
 		if h.objectOffsetCursor >= len(h.objects) {
@@ -1981,18 +1983,12 @@ func (h *AObjectHandle) prefetch(ctx context.Context) error {
 
 	readCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	width := LoadParallism
+	width := objectPrefetchWidth(h.fs, h.maxRows, h.maxBytes)
 	var metadata *aobjPlanPrefetch
 	changes := h.p.changesHandle
-	if changes.enableCommitTSBlockPrune && changes.pkFilter != nil && changes.pkFilter.PrefetchObjectMeta {
-		if fileservice.SupportsReadCancellation(h.fs) {
-			metadata = &aobjPlanPrefetch{}
-			defer h.finishBlockPlanPrefetch(metadata)
-		} else {
-			// An unrelated read must not delay the caller's snapshot fallback.
-			// Read one block at a time when we cannot cancel in-flight I/O.
-			width = 1
-		}
+	if width > 1 && changes.enableCommitTSBlockPrune && changes.pkFilter != nil && changes.pkFilter.PrefetchObjectMeta {
+		metadata = &aobjPlanPrefetch{}
+		defer h.finishBlockPlanPrefetch(metadata)
 	}
 
 	var blockIDs [LoadParallism]uint16
@@ -2131,7 +2127,7 @@ func (h *AObjectHandle) prefetchWindows(ctx context.Context) error {
 
 	jobs := make([]*tasks.Job, 0)
 	blks := make([]types.Blockid, 0)
-	prefetchWidth := objectPrefetchWidth(h.maxRows, h.maxBytes)
+	prefetchWidth := objectPrefetchWidth(h.fs, h.maxRows, h.maxBytes)
 	bounded := h.maxRows > 0 || h.maxBytes > 0
 	var planningErr error
 	for i := 0; i < prefetchWidth; i++ {

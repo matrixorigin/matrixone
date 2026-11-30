@@ -42,6 +42,10 @@ type replayReadRecorder struct {
 	reads atomic.Int64
 }
 
+func (*replayReadRecorder) SupportsReadCancellation() bool {
+	return true
+}
+
 func (fs *replayReadRecorder) Read(ctx context.Context, v *fileservice.IOVector) error {
 	if len(v.Entries) > 1 {
 		fs.reads.Add(1)
@@ -309,11 +313,13 @@ func (fs *replayUninterruptibleFS) Read(ctx context.Context, v *fileservice.IOVe
 
 func TestHistoricalChangesAvoidUninterruptibleReadAhead(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		metadata bool
+		name         string
+		blockedMeta  bool
+		prefetchMeta bool
 	}{
-		{name: "later object metadata", metadata: true},
-		{name: "later object payload"},
+		{name: "later object metadata", blockedMeta: true, prefetchMeta: true},
+		{name: "later object payload", prefetchMeta: true},
+		{name: "later payload without metadata prefetch"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
@@ -327,7 +333,7 @@ func TestHistoricalChangesAvoidUninterruptibleReadAhead(t *testing.T) {
 			ts := types.BuildTS(100, 0)
 			first := writeReplayTestObject(t, ctx, mp, mem, ts, 11)
 			later := writeReplayTestObject(t, ctx, mp, mem, ts.Next(), 11)
-			filter := &engine.PKFilter{Segments: [][]byte{index.NewZM(types.T_int32, 0)}, PrefetchObjectMeta: true}
+			filter := &engine.PKFilter{Segments: [][]byte{index.NewZM(types.T_int32, 0)}, PrefetchObjectMeta: tc.prefetchMeta}
 			key := int32(11)
 			index.UpdateZM(filter.Segments[0], types.EncodeInt32(&key))
 			ctx = engine.WithPKFilter(ctx, filter)
@@ -340,7 +346,7 @@ func TestHistoricalChangesAvoidUninterruptibleReadAhead(t *testing.T) {
 			fs := &replayUninterruptibleFS{
 				FileService: mem,
 				object:      later.ObjectName().String(),
-				metadata:    tc.metadata,
+				metadata:    tc.blockedMeta,
 				started:     make(chan struct{}),
 				release:     make(chan struct{}),
 			}
@@ -383,6 +389,71 @@ func (s replayWindowScheduler) Schedule(job *tasks.Job) error {
 
 func (replayWindowScheduler) Stop() {}
 
+func TestHistoricalChangesReturnMissingFileBeforeUninterruptibleReadAhead(t *testing.T) {
+	for _, mode := range []string{"CN", "appendable window"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			mp := mpool.MustNewZero()
+			defer mpool.DeleteMPool(mp)
+			fs, err := fileservice.NewMemoryFS(defines.SharedFileServiceName, fileservice.DisabledCacheConfig, nil)
+			require.NoError(t, err)
+			defer fs.Close(ctx)
+
+			ts := types.BuildTS(100, 0)
+			first := writeReplayTestObject(t, ctx, mp, fs, ts, 11)
+			later := writeReplayTestObject(t, ctx, mp, fs, ts.Next(), 11)
+			objects := []*objectio.ObjectEntry{first, later}
+			missing := moerr.NewFileNotFoundNoCtx(first.ObjectName().String())
+			laterStarted := make(chan struct{})
+			releaseLater := make(chan struct{})
+			base := &baseHandle{changesHandle: &ChangeHandler{
+				scheduler: replayWindowScheduler{schedule: func(job *tasks.Job) {
+					if job.ID() == first.ObjectName().String() {
+						job.DoneWithErr(missing)
+						return
+					}
+					close(laterStarted)
+					// Model an in-flight storage read that cannot be canceled.
+					go func() {
+						<-releaseLater
+						job.DoneWithErr(context.Canceled)
+					}()
+				}},
+			}}
+			var prefetch func(context.Context) error
+			if mode == "CN" {
+				handle := NewCNObjectHandle(false, objects, fs, base, mp)
+				defer handle.Close()
+				prefetch = handle.prefetch
+			} else {
+				handle := NewAObjectHandle(ctx, base, false, ts, ts.Next(), objects, fs, mp)
+				defer handle.Close()
+				prefetch = handle.prefetch
+			}
+
+			done := make(chan struct{})
+			defer func() {
+				close(releaseLater)
+				<-done
+			}()
+			go func() {
+				err = prefetch(ctx)
+				close(done)
+			}()
+			select {
+			case <-laterStarted:
+				t.Fatal("an unrelated uncancellable read blocked the missing-file error")
+			case <-ctx.Done():
+				t.Fatal("the missing-file error did not reach the caller")
+			case <-done:
+				require.ErrorIs(t, err, missing)
+				require.NoError(t, ctx.Err(), "the caller can still read the snapshot")
+			}
+		})
+	}
+}
+
 func TestHistoricalChangesReclaimAbortedWindows(t *testing.T) {
 	for _, scenario := range []string{"canceled after final window", "appendable read failure", "CN read failure"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -424,12 +495,13 @@ func TestHistoricalChangesReclaimAbortedWindows(t *testing.T) {
 				}
 			}}
 			base := &baseHandle{changesHandle: &ChangeHandler{scheduler: scheduler}}
+			fs := &replayReadRecorder{FileService: mem}
 			if scenario == "CN read failure" {
-				handle := NewCNObjectHandle(false, objects, mem, base, mp)
+				handle := NewCNObjectHandle(false, objects, fs, base, mp)
 				defer handle.Close()
 				require.ErrorIs(t, handle.prefetch(ctx), missing)
 			} else {
-				handle := NewAObjectHandle(ctx, base, false, ts, ts, objects, mem, mp)
+				handle := NewAObjectHandle(ctx, base, false, ts, ts, objects, fs, mp)
 				defer handle.Close()
 				err := handle.prefetch(ctx)
 				if canceled {

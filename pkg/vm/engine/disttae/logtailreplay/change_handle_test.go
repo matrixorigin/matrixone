@@ -221,10 +221,11 @@ func TestPartitionStateRangeHandlerPropagatesPKFilter(t *testing.T) {
 }
 
 func TestObjectPrefetchWidthHonorsOptionalRangeBudget(t *testing.T) {
-	require.Equal(t, LoadParallism, objectPrefetchWidth(0, 0))
-	require.Equal(t, LoadParallism, objectPrefetchWidth(-1, -1))
-	require.Equal(t, 1, objectPrefetchWidth(1, 0))
-	require.Equal(t, 1, objectPrefetchWidth(0, 1))
+	fs := &replayReadRecorder{}
+	require.Equal(t, LoadParallism, objectPrefetchWidth(fs, 0, 0))
+	require.Equal(t, LoadParallism, objectPrefetchWidth(fs, -1, -1))
+	require.Equal(t, 1, objectPrefetchWidth(fs, 1, 0))
+	require.Equal(t, 1, objectPrefetchWidth(fs, 0, 1))
 }
 
 func TestPersistedObjectPrefetchSlicesToProgressWithinBudget(t *testing.T) {
