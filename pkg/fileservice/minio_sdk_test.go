@@ -47,9 +47,7 @@ func TestMinioSDK(t *testing.T) {
 			if cmd == nil {
 				t.SkipNow()
 			}
-			t.Cleanup(func() {
-				cmd.Process.Kill()
-			})
+			t.Cleanup(func() { stopMinio(cmd) })
 
 			ret, err := NewMinioSDK(
 				context.Background(),
@@ -76,7 +74,7 @@ func TestMinioSDK(t *testing.T) {
 		if cmd == nil {
 			t.SkipNow()
 		}
-		defer cmd.Process.Kill()
+		defer stopMinio(cmd)
 
 		testFileService(t, 0, func(name string) FileService {
 			ctx := context.Background()
@@ -247,6 +245,13 @@ func TestMinioPutObjectPhysicalAccounting(t *testing.T) {
 	require.Zero(t, failed.FileService.S3WriteSize.Load())
 }
 
+// stopMinio kills the MinIO server cmd runs and waits for it to exit, so its port is free
+// for the next one.
+func stopMinio(cmd *exec.Cmd) {
+	_ = cmd.Process.Kill()
+	_ = cmd.Wait()
+}
+
 func startMinio(dir string) (*exec.Cmd, error) {
 	// find minio executable
 	exePath, err := exec.LookPath("minio")
@@ -291,7 +296,7 @@ func startMinio(dir string) (*exec.Cmd, error) {
 		break
 	}
 	if lastErr != nil {
-		cmd.Process.Kill()
+		stopMinio(cmd)
 		return nil, lastErr
 	}
 
@@ -331,7 +336,7 @@ func TestMinioSDKWriteInParts(t *testing.T) {
 	if cmd == nil {
 		t.SkipNow()
 	}
-	t.Cleanup(func() { _ = cmd.Process.Kill() })
+	t.Cleanup(func() { stopMinio(cmd) })
 	ctx := context.Background()
 	sdk, err := NewMinioSDK(ctx, ObjectStorageArguments{
 		Endpoint: "http://localhost:9007", Bucket: "test", KeyID: "minioadmin", KeySecret: "minioadmin",
