@@ -13415,3 +13415,43 @@ func TestTemporalCacheCancelledAfterDependencyCheckKeepsGeneration(t *testing.T)
 	require.Same(t, cached, cw.Plan())
 	require.Same(t, originalAST, cw.GetAst())
 }
+
+// The WHERE condition of SHOW VARIABLES and SHOW COLLATION is a SQL
+// predicate: an untyped NULL or a false number selects no rows, a true
+// number selects every row, as in a query's WHERE.
+func TestShowWhereConditionIsPredicate(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
+	ses := newSes(nil, ctrl)
+	ec := newTestExecCtx(ctx, ctrl)
+	ec.proc = ses.proc
+
+	rows := func(sql string) uint64 {
+		stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 1)
+		require.NoError(t, err, sql)
+		ses.SetMysqlResultSet(&MysqlResultSet{})
+		switch st := stmt.(type) {
+		case *tree.ShowVariables:
+			require.NoError(t, doShowVariables(ses, ec, st), sql)
+		case *tree.ShowCollation:
+			require.NoError(t, handleShowCollation(ses, ec, st), sql)
+		default:
+			t.Fatalf("%s: unexpected statement %T", sql, stmt)
+		}
+		return ses.GetMysqlResultSet().GetRowCount()
+	}
+	for _, show := range []string{"show variables", "show collation"} {
+		all := rows(show)
+		require.Positive(t, all, show)
+		for _, cond := range []string{"null", "0", "0.0", "null and 1"} {
+			require.Zero(t, rows(show+" where "+cond), "%s where %s", show, cond)
+		}
+		for _, cond := range []string{"1", "2.5", "true", "null or 1"} {
+			require.Equal(t, all, rows(show+" where "+cond), "%s where %s", show, cond)
+		}
+	}
+	require.Equal(t, uint64(1), rows("show variables where variable_name = 'interactive_timeout'"))
+	require.Equal(t, uint64(1), rows("show collation where collation = 'utf8mb4_bin'"))
+}

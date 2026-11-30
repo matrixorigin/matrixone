@@ -21,6 +21,7 @@ import (
 	"math"
 
 	"github.com/RoaringBitmap/roaring/v2"
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/compress"
@@ -386,13 +387,18 @@ func filterBatchBySnapshotTS(
 	}
 
 	// Compact all vectors to remove deleted rows
-	dels := make([]int64, 0, deletes.GetCardinality())
+	var dels bitmap.Bitmap
+	dels.Init(mp)
+	defer dels.Free()
+	if err := dels.InitWithSize(int64(len(commitTSs)), mp); err != nil {
+		return nil, nil, err
+	}
 	itr := deletes.Iterator()
 	for itr.HasNext() {
-		dels = append(dels, int64(itr.Next()))
+		dels.Add(uint64(itr.Next()))
 	}
 	for _, vec := range bat.Vecs {
-		if err := vec.Shrink(dels, true, vec.MPool()); err != nil {
+		if err := vec.ShrinkByMask(&dels, true, 0, vec.MPool()); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -459,7 +465,7 @@ func createObjectFromBatch(
 	}
 
 	for i := 0; i < len(cnBat.Vecs); i++ {
-		if err := cnBat.Vecs[i].Shuffle(sortedIdx, mp); err != nil {
+		if err := cnBat.Vecs[i].Permute(sortedIdx, mp); err != nil {
 			return objectio.ObjectStats{}, nil, moerr.NewInternalErrorf(ctx, "failed to shuffle vector: %v", err)
 		}
 	}

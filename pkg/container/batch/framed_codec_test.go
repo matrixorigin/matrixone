@@ -41,7 +41,7 @@ func TestFramedRecordsRoundTrip(t *testing.T) {
 	require.NoError(t, source.MarshalFramedTo(&encoded))
 	require.Equal(t, framedSize, encoded.Len())
 	second := newTwoColumnTestBatch(t, mp)
-	require.NoError(t, second.Shrink([]int64{0, 1, 2}, false, mp))
+	require.NoError(t, shrinkRows(t, second, []int64{0, 1, 2}, false, mp))
 	require.NoError(t, second.MarshalFramedTo(&encoded))
 
 	decoded := NewWithSize(0)

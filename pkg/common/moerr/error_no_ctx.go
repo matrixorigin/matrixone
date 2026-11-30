@@ -433,8 +433,8 @@ func NewLockWaitTimeoutNoCtx() *Error {
 	return newError(Context(), ErrLockWaitTimeout)
 }
 
-func NewLockNeedUpgradeNoCtx() *Error {
-	return newError(Context(), ErrLockNeedUpgrade)
+func NewLockCapacityExceededNoCtx() *Error {
+	return newError(Context(), ErrLockCapacityExceeded)
 }
 
 func NewUDFAlreadyExistsNoCtx(f string) *Error {

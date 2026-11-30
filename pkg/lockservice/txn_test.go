@@ -17,6 +17,7 @@ package lockservice
 import (
 	"context"
 	"errors"
+	"strconv"
 	"testing"
 	"time"
 	"unsafe"
@@ -100,6 +101,37 @@ func (l *retryableUnlockTestTable) getBind() pb.LockTable { return l.bind }
 
 func (l *retryableUnlockTestTable) close(closeReason) {}
 
+func TestCatalogNameLedgerBounds(t *testing.T) {
+	const nameTable = 17
+	for _, tc := range []struct {
+		name  string
+		bind  pb.LockTable
+		limit int
+		want  int
+	}{
+		{"catalog", pb.LockTable{Table: nameTable}, 2, minCatalogNameKeys},
+		{"larger-config", pb.LockTable{Table: nameTable}, 2048, 2048},
+		{"row-shard", pb.LockTable{Table: nameTable, OriginTable: 23, Sharding: pb.Sharding_ByRow}, 2, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &service{fsp: newFixedSlicePool(tc.limit)}
+			WithCatalogNameTables(nameTable-1, nameTable)(s)
+			txn := activeTxn{fsp: s.fsp}
+			keys := make([][]byte, tc.want)
+			for i := range keys {
+				keys[i] = []byte(strconv.Itoa(i))
+			}
+			ledger, err := txn.newLockKeys(tc.bind, keys[:1])
+			require.NoError(t, err)
+			defer ledger.close()
+			require.NoError(t, ledger.append(keys[1:]))
+			err = ledger.append([][]byte{[]byte("overflow")})
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockCapacityExceeded), "%v", err)
+			require.Equal(t, keys, ledger.mustGet().all())
+		})
+	}
+}
+
 func TestLockAdded(t *testing.T) {
 	reuse.RunReuseTests(func() {
 		id := []byte("t1")
@@ -172,7 +204,7 @@ func TestLockAddedThatShouldFail(t *testing.T) {
 		defer reuse.Free(txn, nil)
 		err := txn.lockAdded(0, pb.LockTable{Table: 1}, [][]byte{[]byte("k2"), []byte("k22"), []byte("k222")}, pb.LockOptions{}, getLogger(""))
 		assert.Error(t, err)
-		assert.True(t, moerr.IsMoErrCode(err, moerr.ErrLockNeedUpgrade))
+		assert.True(t, moerr.IsMoErrCode(err, moerr.ErrLockCapacityExceeded))
 	})
 }
 
@@ -483,7 +515,7 @@ func TestReplaceLocksFailurePreservesOwnership(t *testing.T) {
 			newTestRows(1, 2, 3, 4, 5, 6, 7, 8, 9),
 			getLogger(""),
 		)
-		require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockNeedUpgrade))
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockCapacityExceeded))
 		locks = txn.lockHolders[bind.Group].tableKeys[bind.Table].slice()
 		require.Equal(t, original, locks.all())
 		locks.unref()
@@ -564,7 +596,6 @@ func TestFetchWhoWaitingMeSkipsInactiveWaiters(t *testing.T) {
 
 		lt := newLocalLockTable(
 			bind,
-			nil,
 			nil,
 			runtime.DefaultRuntime().Clock(),
 			nil,
@@ -652,7 +683,6 @@ func TestFetchWhoWaitingMeKeepsLogicalMergeDependency(t *testing.T) {
 		lt := newLocalLockTable(
 			bind,
 			nil,
-			nil,
 			runtime.DefaultRuntime().Clock(),
 			nil,
 			logger,
@@ -724,8 +754,8 @@ func TestClose(t *testing.T) {
 		fsp := newFixedSlicePool(2)
 		txn := newActiveTxn(id, string(id), fsp, "")
 		tables := map[uint64]lockTable{
-			1: newLocalLockTable(pb.LockTable{Table: 1}, nil, events, runtime.DefaultRuntime().Clock(), nil, getLogger("")),
-			2: newLocalLockTable(pb.LockTable{Table: 2}, nil, events, runtime.DefaultRuntime().Clock(), nil, getLogger("")),
+			1: newLocalLockTable(pb.LockTable{Table: 1}, events, runtime.DefaultRuntime().Clock(), nil, getLogger("")),
+			2: newLocalLockTable(pb.LockTable{Table: 2}, events, runtime.DefaultRuntime().Clock(), nil, getLogger("")),
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
 		defer cancel()
