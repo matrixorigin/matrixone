@@ -6558,3 +6558,56 @@ func TestDiskCacheHitStreamHoldsCacheFile(t *testing.T) {
 	require.NoError(t, stream.Close())
 	vector.Release()
 }
+
+// TestWholeReadOfSmallObjects reads small objects whole, cold and from the cache, on the
+// disk backend and on MinIO when it is installed: every size reads its bytes, and an empty
+// object fails with the same error on both, as on the disk backend of main.
+func TestWholeReadOfSmallObjects(t *testing.T) {
+	backends := map[string]ObjectStorageArguments{
+		"disk": {Name: "s3", Endpoint: "disk", Bucket: t.TempDir()},
+	}
+	if cmd, err := startMinio(t.TempDir()); err == nil && cmd != nil {
+		t.Cleanup(func() { stopMinio(cmd) })
+		backends["minio"] = ObjectStorageArguments{Name: "s3", Endpoint: "http://localhost:9007", Region: "us-east-1",
+			Bucket: "test", KeyID: "minioadmin", KeySecret: "minioadmin", IsMinio: true,
+			KeyPrefix: fmt.Sprintf("small-%d", time.Now().UnixNano())}
+	}
+	splitMin := toml.ByteSize(1 << 20)
+	for name, args := range backends {
+		for _, size := range []int{0, 1, 1 << 10, 3<<20 + 7} {
+			for _, how := range []string{"read", "prefetch_file"} {
+				t.Run(fmt.Sprintf("%s/%d/%s", name, size, how), func(t *testing.T) {
+					ctx := context.Background()
+					a := args
+					a.KeyPrefix = fmt.Sprintf("%s-%d-%s", args.KeyPrefix, size, how)
+					fs, err := NewS3FS(ctx, a, CacheConfig{DiskPath: ptrTo(t.TempDir()),
+						DiskCapacity: ptrTo[toml.ByteSize](64 << 20), MemoryCapacity: ptrTo[toml.ByteSize](0),
+						DiskPrefetchObjectSplitMin: &splitMin}, nil, false, true)
+					require.NoError(t, err)
+					defer fs.Close(ctx)
+					data := make([]byte, size)
+					for i := range data {
+						data[i] = byte(i % 251)
+					}
+					require.NoError(t, fs.Write(ctx, IOVector{FilePath: "obj", Policy: SkipAllCache,
+						Entries: []IOEntry{{Size: int64(size), Data: data}}}))
+					if how == "prefetch_file" {
+						require.NoError(t, fs.PrefetchFile(ctx, "obj"))
+					}
+					for i := 0; i < 2; i++ {
+						vec := &IOVector{FilePath: "obj", Entries: []IOEntry{{Offset: 0, Size: -1}}}
+						err := fs.Read(ctx, vec)
+						if size == 0 {
+							require.True(t, moerr.IsMoErrCode(err, moerr.ErrEmptyRange), "read %d of an empty object: %v", i, err)
+							continue
+						}
+						require.NoError(t, err, "read %d", i)
+						require.Equal(t, data, vec.Entries[0].Data, "read %d", i)
+						vec.Release()
+						fs.FlushCache(ctx)
+					}
+				})
+			}
+		}
+	}
+}

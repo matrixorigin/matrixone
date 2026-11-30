@@ -20,6 +20,7 @@ import (
 	"io"
 	"iter"
 	"math"
+	"net/http"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -791,11 +792,13 @@ type rangeRead struct {
 	// objectSize, when set, is where the provider notes the size of the object, -1 until
 	// its response tells it.
 	objectSize *atomic.Int64
-	buf        []byte
-	file       *os.File
-	offset     int64
-	progress   fillProgress
-	idle       *idleReader
+	// firstPart marks the first part of a read of a whole object of unknown size.
+	firstPart bool
+	buf       []byte
+	file      *os.File
+	offset    int64
+	progress  fillProgress
+	idle      *idleReader
 }
 
 // readRangeBody makes rr and returns the bytes it read into neither buf nor file, and how
@@ -804,6 +807,10 @@ func readRangeBody(ctx context.Context, raw ObjectStorage, rr rangeRead) ([]byte
 	rr.progress.began()
 	t0 := time.Now()
 	body, err := open(ctx, raw, rr)
+	if emptyObject(rr, err) {
+		noteObjectSize(withObjectSize(ctx, rr.objectSize), 0)
+		return nil, 0, nil
+	}
 	if err != nil {
 		if rr.file != nil {
 			err = &diskCacheSourceError{err: err}
@@ -824,6 +831,10 @@ func readRangeBody(ctx context.Context, raw ObjectStorage, rr rangeRead) ([]byte
 		data, err = io.ReadAll(body)
 		n = int64(len(data))
 	}
+	if n == 0 && emptyObject(rr, err) {
+		noteObjectSize(withObjectSize(ctx, rr.objectSize), 0)
+		data, err = nil, nil
+	}
 	if closeErr := body.Close(); err == nil && closeErr != nil && rr.progress.stream != nil {
 		err = &bodyCloseError{err: closeErr}
 	}
@@ -832,6 +843,16 @@ func readRangeBody(ctx context.Context, raw ObjectStorage, rr rangeRead) ([]byte
 		rangeReadCosts.observe(n, time.Since(t0))
 	}
 	return data, n, err
+}
+
+// emptyObject reports whether err answers rr, the first part of a read of a whole object,
+// with "range not satisfiable": the object has no bytes, so the read reads none.
+func emptyObject(rr rangeRead, err error) bool {
+	if err == nil || !rr.firstPart || rr.start != 0 {
+		return false
+	}
+	status, ok := objectStorageStatusCode(err)
+	return ok && status == http.StatusRequestedRangeNotSatisfiable
 }
 
 func open(ctx context.Context, raw ObjectStorage, rr rangeRead) (io.ReadCloser, error) {

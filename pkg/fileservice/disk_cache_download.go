@@ -944,7 +944,7 @@ func copyFirstPart(ctx context.Context, f *os.File, download *objectDownload, sr
 	defer idle.Close()
 	defer download.idle.add(idle)()
 	res, err := src.g.Do(ctx, rangeRead{
-		key: src.key, start: src.start, end: src.start + first, objectSize: objectSize,
+		key: src.key, start: src.start, end: src.start + first, objectSize: objectSize, firstPart: true,
 		file: f, offset: 0, progress: fillProgress{download: download}, idle: idle,
 	})
 	return res.n, err
