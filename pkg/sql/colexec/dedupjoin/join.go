@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/fklookup"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/spillutil"
 	"github.com/matrixorigin/matrixone/pkg/util/resource"
@@ -288,12 +289,15 @@ func (dedupJoin *DedupJoin) Prepare(proc *process.Process) (err error) {
 			return err
 		}
 	}
-	for i := len(dedupJoin.ctr.parentChecks); i < len(dedupJoin.Parents); i++ {
+	if dedupJoin.CheckInsertFK && len(dedupJoin.Parents) == 0 {
+		return moerr.NewInternalError(proc.Ctx, "missing INSERT foreign-key checks")
+	}
+	if len(dedupJoin.Parents) > 0 && len(dedupJoin.ctr.parentChecks) == 0 {
 		mp, err := dedupJoin.stateMP(proc)
 		if err != nil {
 			return err
 		}
-		dedupJoin.ctr.parentChecks = append(dedupJoin.ctr.parentChecks, parentMembership{allocation: mp, constraint: &dedupJoin.Parents[i], account: dedupJoin.allocationAccount})
+		dedupJoin.ctr.parentChecks = fklookup.Bind(dedupJoin.Parents, mp, dedupJoin.allocationAccount)
 	}
 
 	return err
@@ -377,7 +381,7 @@ func (dedupJoin *DedupJoin) Call(proc *process.Process) (vm.CallResult, error) {
 				}
 			}
 			if dedupJoin.ctr.lastPos >= len(dedupJoin.ctr.buf) {
-				if dedupJoin.EmitActionRows && !ctr.finalizeDone {
+				if dedupJoin.replaysUnmatchedGroups() && !ctr.finalizeDone {
 					ctr.cleanBuf(proc)
 					ctr.lastPos = 0
 					continue
@@ -616,6 +620,32 @@ func (ctr *container) appendBuildSelectionRow(
 	return nil
 }
 
+func (ap *DedupJoin) replaysUnmatchedGroups() bool {
+	return ap.EmitActionRows || ap.CheckInsertFK
+}
+
+// Only INSERT proposals can establish a new PK group. Once a row is admitted
+// the remaining offers are duplicate updates against its accepted image.
+func (ctr *container) admitInsert(ap *DedupJoin, proc *process.Process, sel int32) (bool, error) {
+	if !ap.CheckInsertFK {
+		return true, nil
+	}
+	bat, row := ctr.batches[sel/colexec.DefaultBatchSize], int(sel%colexec.DefaultBatchSize)
+	ok, err := fklookup.Admit(ctr.parentChecks, proc, bat, row)
+	if err == nil && !ok {
+		warnMissingParent(proc)
+	}
+	return ok, err
+}
+
+func warnMissingParent(proc *process.Process) {
+	var warning process.WarningAccumulator
+	warning.SetWarningRetentionForProcess(proc)
+	warning.Add(moerr.ER_NO_REFERENCED_ROW_2, moerr.MessageOf(moerr.ErrFKNoReferencedRow2))
+	warning.Flush(proc)
+	warning.Reset()
+}
+
 // finalizeODKUActionRows emits at most one bounded batch. finalizeGroup and
 // finalizeActionIdx are the durable cursor; result rows themselves are released
 // on the next Call and are never retained for the whole build bucket.
@@ -636,13 +666,20 @@ func (ctr *container) finalizeODKUActionRows(
 	zeroSels := ctr.mp.GetSels(0)
 	for ctr.finalizeZeroIdx < len(zeroSels) {
 		sel := zeroSels[ctr.finalizeZeroIdx]
+		ctr.finalizeZeroIdx++
+		ok, err := ctr.admitInsert(ap, proc, sel)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			continue
+		}
 		if err := ctr.appendBuildSelectionRow(
 			ap, ctr.rbat, sel, proc); err != nil {
 			return err
 		}
 		idx1, idx2 := sel/colexec.DefaultBatchSize, sel%colexec.DefaultBatchSize
 		ctr.recordODKUInsertAction(ap, ctr.batches[idx1], int(idx2), proc)
-		ctr.finalizeZeroIdx++
 		if ctr.actionResultBatchFull() {
 			ctr.buf = []*batch.Batch{ctr.rbat}
 			ctr.lastPos = 0
@@ -656,42 +693,41 @@ func (ctr *container) finalizeODKUActionRows(
 			ctr.finalizeGroup++
 			continue
 		}
-		if ctr.mp.HashOnUnique() {
-			sel := int32(ctr.finalizeGroup)
-			if err := ctr.appendBuildSelectionRow(ap, ctr.rbat, sel, proc); err != nil {
-				return err
+		count := ctr.actionCount(ctr.finalizeGroup + 1)
+		if count == 0 {
+			return moerr.NewInternalError(proc.Ctx, "ODKU finalize group has no actions")
+		}
+		if !ctr.finalizeActionActive {
+			first := 0
+			var sel int32
+			for ; first < count; first++ {
+				sel = ctr.actionSelection(ctr.finalizeGroup+1, first)
+				ok, err := ctr.admitInsert(ap, proc, sel)
+				if err != nil {
+					return err
+				}
+				if ok {
+					break
+				}
+			}
+			if first == count {
+				ctr.finalizeGroup++
+				continue
 			}
 			idx1, idx2 := sel/colexec.DefaultBatchSize, sel%colexec.DefaultBatchSize
 			ctr.recordODKUInsertAction(ap, ctr.batches[idx1], int(idx2), proc)
-			ctr.finalizeGroup++
-			if ctr.actionResultBatchFull() {
-				ctr.buf = []*batch.Batch{ctr.rbat}
-				ctr.lastPos = 0
-				return nil
+			if first+1 == count {
+				if err := ctr.appendBuildSelectionRow(ap, ctr.rbat, sel, proc); err != nil {
+					return err
+				}
+				ctr.finalizeGroup++
+				if ctr.actionResultBatchFull() {
+					ctr.buf = []*batch.Batch{ctr.rbat}
+					ctr.lastPos = 0
+					return nil
+				}
+				continue
 			}
-			continue
-		}
-		sels := ctr.mp.GetSels(ctr.finalizeGroup + 1)
-		if len(sels) == 0 {
-			return moerr.NewInternalError(proc.Ctx, "ODKU finalize group has no actions")
-		}
-		if len(sels) == 1 {
-			if err := ctr.appendBuildSelectionRow(ap, ctr.rbat, sels[0], proc); err != nil {
-				return err
-			}
-			idx1, idx2 := sels[0]/colexec.DefaultBatchSize, sels[0]%colexec.DefaultBatchSize
-			ctr.recordODKUInsertAction(ap, ctr.batches[idx1], int(idx2), proc)
-			ctr.finalizeGroup++
-			if ctr.actionResultBatchFull() {
-				ctr.buf = []*batch.Batch{ctr.rbat}
-				ctr.lastPos = 0
-				return nil
-			}
-			continue
-		}
-
-		if !ctr.finalizeActionActive {
-			idx1, idx2 := sels[0]/colexec.DefaultBatchSize, sels[0]%colexec.DefaultBatchSize
 			if ctr.joinBat1 == nil {
 				ctr.joinBat1, ctr.cfs1 = colexec.NewJoinBatch(ctr.batches[0], proc.Mp())
 			}
@@ -706,12 +742,7 @@ func (ctr *container) finalizeODKUActionRows(
 				ctr.finalizeCurrentVecs, ctr.joinBat1, ap.UpdateColIdxList)
 			ctr.finalizeBeforeVecs = snapshotVectors(
 				ctr.finalizeBeforeVecs, ctr.joinBat1, ap.UpdateColIdxList)
-			// The first row in a duplicate group is the successful INSERT
-			// action. Later rows replay UPDATE actions against that row; keep
-			// this event even when action-row emission splits the group across
-			// batches.
-			ctr.recordODKUInsertAction(ap, ctr.batches[idx1], int(idx2), proc)
-			ctr.finalizeActionIdx = 1
+			ctr.finalizeActionIdx = first + 1
 			ctr.finalizeLogicalAffect = 1
 			ctr.finalizeAnyChanged = false
 			ctr.finalizeActionActive = true
@@ -730,8 +761,8 @@ func (ctr *container) finalizeODKUActionRows(
 		yield := false
 		err := ctr.withRestoredJoinBat1Vectors(ap.UpdateColIdxList, func() error {
 			restoreUpdateVectors(ctr.joinBat1, ap.UpdateColIdxList, ctr.finalizeCurrentVecs)
-			for ctr.finalizeActionIdx < len(sels) {
-				sel := sels[ctr.finalizeActionIdx]
+			for ctr.finalizeActionIdx < count {
+				sel := ctr.actionSelection(ctr.finalizeGroup+1, ctr.finalizeActionIdx)
 				idx1, idx2 := sel/colexec.DefaultBatchSize, sel%colexec.DefaultBatchSize
 				if err := colexec.SetJoinBatchValues(
 					ctr.joinBat2, ctr.batches[idx1], int64(idx2), 1, ctr.cfs2); err != nil {
@@ -752,7 +783,7 @@ func (ctr *container) finalizeODKUActionRows(
 					ctr.finalizeCurrentVecs, ctr.joinBat1, ap.UpdateColIdxList)
 				ctr.finalizeAnyChanged = ctr.finalizeAnyChanged || outcome == updateChanged
 				ctr.finalizeLogicalAffect += outcome.affectedRows(ap.CountFoundRows)
-				isFinal := ctr.finalizeActionIdx == len(sels)-1
+				isFinal := ctr.finalizeActionIdx == count-1
 				// This group starts with a successful INSERT.  Its final image must
 				// be written even when later UPDATE actions are no-ops or restore the
 				// inserted values; the first INSERT is the physical write owner.
@@ -781,7 +812,7 @@ func (ctr *container) finalizeODKUActionRows(
 		if ctr.updateSuspended {
 			return nil
 		}
-		if ctr.finalizeActionIdx == len(sels) {
+		if ctr.finalizeActionIdx == count {
 			ctr.finalizeActionActive = false
 			ctr.finalizeCurrentVecs = nil
 			ctr.finalizeGroup++
@@ -806,7 +837,7 @@ func (ctr *container) finalize(ap *DedupJoin, proc *process.Process) error {
 	if err != nil {
 		return err
 	}
-	if ap.EmitActionRows && ctr.finalizePrepared {
+	if ap.replaysUnmatchedGroups() && ctr.finalizePrepared {
 		return ctr.finalizeODKUActionRows(ap, proc)
 	}
 	if ap.needsFinalizeMerge() {
@@ -904,7 +935,7 @@ func (ctr *container) finalize(ap *DedupJoin, proc *process.Process) error {
 		// worker's status for this bucket has been collected.
 		ap.Mailbox.completeRound()
 	}
-	if ap.EmitActionRows {
+	if ap.replaysUnmatchedGroups() {
 		// Probe and build batches can have different schemas. The probe replay
 		// cache is no longer needed once finalize begins; rebuild it lazily from
 		// the build schema instead of reusing incompatible setters.
@@ -1055,14 +1086,6 @@ func (ctr *container) finalize(ap *DedupJoin, proc *process.Process) error {
 	} else {
 		sels := ctr.mp.GetSels(0)
 		count := int(ctr.mp.GetGroupCount()) - ctr.matched.Count() + len(sels)
-		if ap.EmitActionRows {
-			count = len(sels)
-			for group := uint64(0); group < uint64(ctr.matched.Len()); group++ {
-				if !ctr.matched.Contains(group) {
-					count += len(ctr.mp.GetSels(group + 1))
-				}
-			}
-		}
 		if count == 0 {
 			return nil
 		}
@@ -1136,76 +1159,6 @@ func (ctr *container) finalize(ap *DedupJoin, proc *process.Process) error {
 			}
 			sels = ctr.mp.GetSels(i + 1)
 			idx1, idx2 := sels[0]/colexec.DefaultBatchSize, sels[0]%colexec.DefaultBatchSize
-			if ap.EmitActionRows && len(sels) > 1 {
-				if err := colexec.SetJoinBatchValues(ctr.joinBat1, ctr.batches[idx1], int64(idx2), 1, ctr.cfs1); err != nil {
-					return err
-				}
-				ctr.recordODKUInsertAction(ap, ctr.batches[idx1], int(idx2), proc)
-				if ctr.joinBat2 == nil {
-					ctr.joinBat2, ctr.cfs2 = colexec.NewJoinBatch(ctr.batches[0], proc.Mp())
-				}
-				err = ctr.withRestoredJoinBat1Vectors(ap.UpdateColIdxList, func() error {
-					if err := ctr.appendFinalizeActionRow(
-						ap, ap.ctr.buf[batIdx], 0, false, false,
-						ctr.allForeignKeysEligible(ap.ForeignKeyChecks), proc); err != nil {
-						return err
-					}
-					rowIdx++
-					if rowIdx == colexec.DefaultBatchSize {
-						batIdx++
-						rowIdx = 0
-					}
-					logicalAffectedRows := uint64(1)
-					for actionIdx, sel := range sels[1:] {
-						if rowIdx == 0 {
-							ap.ctr.buf[batIdx] = batch.NewWithSize(len(ap.Result))
-							for j, rp := range ap.Result {
-								if rp.Rel == 1 {
-									ap.ctr.buf[batIdx].Vecs[j], err = ap.newResultVector(ap.RightTypes[rp.Pos], proc)
-								} else {
-									ap.ctr.buf[batIdx].Vecs[j], err = ap.newResultVector(ap.LeftTypes[rp.Pos], proc)
-								}
-								if err != nil {
-									return err
-								}
-							}
-						}
-						idx1, idx2 = sel/colexec.DefaultBatchSize, sel%colexec.DefaultBatchSize
-						if err := colexec.SetJoinBatchValues(ctr.joinBat2, ctr.batches[idx1], int64(idx2), 1, ctr.cfs2); err != nil {
-							return err
-						}
-						ctr.snapshotForeignKeys(ap.ForeignKeyChecks)
-						outcome, err := ctr.applyUpdateExpressions(
-							proc, ap.UpdateColIdxList, ap.UpdateCheckColIdxList)
-						if err != nil {
-							return err
-						}
-						ctr.recordODKUAction(
-							ap, ctr.batches[idx1], int(idx2), ctr.joinBat1, 0, outcome, proc)
-						logicalAffectedRows += outcome.affectedRows(ap.CountFoundRows)
-						isFinal := actionIdx == len(sels[1:])-1
-						affectedRows := uint64(0)
-						if isFinal {
-							affectedRows = logicalAffectedRows
-						}
-						if err := ctr.appendFinalizeActionRow(
-							ap, ap.ctr.buf[batIdx], affectedRows, isFinal, isFinal,
-							ctr.finalizeInsertConstraintEligibility(ap.ForeignKeyChecks, isFinal), proc); err != nil {
-							return err
-						}
-						rowIdx++
-						if rowIdx == colexec.DefaultBatchSize {
-							batIdx++
-							rowIdx = 0
-						}
-					}
-					return nil
-				})
-				if err != nil {
-					return err
-				}
-				continue
-			}
 			if len(sels) == 1 {
 				for j, rp := range ap.Result {
 					if rp.Rel == 1 {
@@ -1371,20 +1324,16 @@ func (ctr *container) applyUpdateExpressions(
 	}
 	for i := range ctr.parentChecks {
 		parent := &ctr.parentChecks[i]
-		c := parent.constraint
+		c := parent.Constraint
 		if !snapshotChanged(ctr.foreignKeyBeforeVecs[c.Index], ctr.joinBat1, c.Cols) {
 			continue
 		}
-		ok, err := parent.contains(proc, ctr.joinBat1, ctr.joinBat2)
+		ok, err := parent.Lookup(proc, ctr.joinBat1, 0, c.Cols)
 		if err != nil {
 			return updateUnchanged, err
 		}
 		if !ok {
-			var warning process.WarningAccumulator
-			warning.SetWarningRetentionForProcess(proc)
-			warning.Add(moerr.ER_NO_REFERENCED_ROW_2, moerr.MessageOf(moerr.ErrFKNoReferencedRow2))
-			warning.Flush(proc)
-			warning.Reset()
+			warnMissingParent(proc)
 			restoreUpdateVectors(ctr.joinBat1, updateCols, actionImageBefore)
 			return updateRejected, nil
 		}
@@ -1719,7 +1668,7 @@ func (ctr *container) probeForeignKeyChanges(ap *DedupJoin, final bool) []bool {
 	eligible := ctr.foreignKeyChanges(ap.ForeignKeyChecks)
 	if final {
 		for _, p := range ctr.parentChecks {
-			c := p.constraint
+			c := p.Constraint
 			eligible[c.Index] = false
 			for _, pos := range c.Cols {
 				i := slices.Index(ap.UpdateColIdxList, pos)
@@ -1957,6 +1906,9 @@ func (ctr *container) appendFinalizeActionRow(
 	fkEligibility []bool,
 	proc *process.Process,
 ) error {
+	if !actionFinal && !ap.EmitActionRows {
+		return nil
+	}
 	resMP, err := ap.resultMP(proc)
 	if err != nil {
 		return err
@@ -2311,21 +2263,16 @@ func (ctr *container) probe(bat *batch.Batch, ap *DedupJoin, proc *process.Proce
 						logicalAffectedRows += outcome.affectedRows(ap.CountFoundRows)
 						anyActionChanged = anyActionChanged || outcome == updateChanged
 						ctr.recordODKUAction(ap, ctr.batches[idx1], int(idx2), ctr.joinBat1, 0, outcome, proc)
-						isFinal := actionIdx == len(actionSels)-1
-						if ap.EmitActionRows || isFinal {
-							physicalChanged := isFinal && odkuPhysicalChanged(
+						if actionIdx == len(actionSels)-1 {
+							physicalChanged := odkuPhysicalChanged(
 								false, anyActionChanged, ctr.groupBeforeVecs, ctr.joinBat1, ap.UpdateColIdxList)
-							affectedRows := uint64(0)
-							if isFinal {
-								affectedRows = logicalAffectedRows
-							}
 							var fkEligibility []bool
 							if len(ap.ForeignKeyChecks) > 0 {
-								fkEligibility = ctr.probeForeignKeyChanges(ap, isFinal)
+								fkEligibility = ctr.probeForeignKeyChanges(ap, true)
 							}
 							if err := ctr.appendProbeActionRow(
-								ap, ctr.rbat, bat, int64(i+k), affectedRows,
-								physicalChanged, isFinal, fkEligibility, proc); err != nil {
+								ap, ctr.rbat, bat, int64(i+k), logicalAffectedRows,
+								physicalChanged, true, fkEligibility, proc); err != nil {
 								return err
 							}
 						}

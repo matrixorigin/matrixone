@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/fklookup"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/spillutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
@@ -268,7 +269,7 @@ type container struct {
 
 	exprExecs         []colexec.ExpressionExecutor
 	rowChecks         []colexec.ExpressionExecutor
-	parentChecks      []parentMembership
+	parentChecks      []fklookup.Membership
 	updateExpressions func(*process.Process, *batch.Batch, *batch.Batch) ([]*vector.Vector, error)
 	updateSuspended   bool
 
@@ -359,7 +360,8 @@ type DedupJoin struct {
 	UpdateColIdxList          []int32
 	UpdateColExprList         []*plan.Expr
 	UpdateRowChecks           []*plan.Expr
-	Parents                   []ParentConstraint
+	Parents                   []fklookup.Constraint
+	CheckInsertFK             bool
 	// UpdateExpressions evaluates one ordered action against its current row
 	// image. A nil result requests ExecYield without publishing that action.
 	// Results remain borrowed until the next invocation or operator cleanup.
@@ -572,7 +574,7 @@ func (ctr *container) cleanExprExecutor() {
 	}
 	ctr.rowChecks = nil
 	for i := range ctr.parentChecks {
-		ctr.parentChecks[i].free()
+		ctr.parentChecks[i].Free()
 	}
 	ctr.parentChecks = nil
 }

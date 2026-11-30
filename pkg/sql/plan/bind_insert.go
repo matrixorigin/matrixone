@@ -1511,7 +1511,7 @@ func (builder *QueryBuilder) buildOnDupTargetPkResolution(
 	selectTag int32,
 	colName2Idx map[string]int32,
 	skipUniqueIdx []bool,
-	incomingProjectList []*plan.Expr, fkInputs []int32,
+	incomingProjectList []*plan.Expr, freshFKs []*plan.ForeignKeyDef,
 ) (int32, int32, int32, error) {
 	objRef := dmlCtx.objRefs[0]
 	pkName := tableDef.Pkey.PkeyColName
@@ -1546,16 +1546,6 @@ func (builder *QueryBuilder) buildOnDupTargetPkResolution(
 		BindingTags: []int32{ordinalTag},
 		SpillMem:    builder.sortSpillMem,
 	}, bindCtx)
-
-	var inputFKs []*plan.Expr
-	if len(fkInputs) > 0 {
-		// The final accepted image takes its parent witness locks downstream.
-		lastNodeID, inputFKs, err = builder.appendModernChildFkMarkOks(bindCtx, tableDef, lastNodeID, selectTag,
-			func(name string) int32 { return colName2Idx[tableDef.Name+"."+name] }, false, true)
-		if err != nil {
-			return 0, 0, 0, err
-		}
-	}
 
 	keyExprs := make([]*plan.Expr, 0, len(tableDef.Indexes)+1)
 	targetExprs := make([]*plan.Expr, 0, len(tableDef.Indexes)+1)
@@ -1716,17 +1706,13 @@ func (builder *QueryBuilder) buildOnDupTargetPkResolution(
 		targetColumns[i] = int32(len(projectList))
 		projectList = append(projectList, targetExprs[i])
 	}
-	var insertAdmitted *plan.ColRef
-	if len(inputFKs) > 0 {
-		for i, ok := range inputFKs {
-			projectList[fkInputs[i]] = ok
-		}
-		pass, err := builder.allInsertFKs(inputFKs)
+	var insertFKs []plan.ODKUForeignKeyCheck
+	for _, fk := range freshFKs {
+		check, err := builder.bindODKUForeignKey(bindCtx, tableDef, fk, projectTag, colName2Idx, true)
 		if err != nil {
 			return 0, 0, 0, err
 		}
-		insertAdmitted = &plan.ColRef{RelPos: projectTag, ColPos: int32(len(projectList))}
-		projectList = append(projectList, pass)
+		insertFKs = append(insertFKs, check)
 	}
 
 	// SORT compiles to Order plus a global MergeOrder, so the arbiter receives
@@ -1770,7 +1756,7 @@ func (builder *QueryBuilder) buildOnDupTargetPkResolution(
 			PkColumn:              incomingPkPos,
 			PkType:                pkTyp,
 			OdkuTargetArbitration: true,
-			InsertAdmitted:        insertAdmitted,
+			InsertForeignKeys:     insertFKs,
 			KeyColumns:            keyColumns,
 			TargetColumns:         targetColumns,
 			OutputColumns:         int32(len(incomingProjectList)),
@@ -2516,39 +2502,57 @@ func (builder *QueryBuilder) allInsertFKs(oks []*plan.Expr) (*plan.Expr, error) 
 	return pass, nil
 }
 
-// bindODKUParentKeys gives the replay operator the same typed equality operands
-// as an FK MARK join. The scan reads only referenced columns at this statement's snapshot.
-func (builder *QueryBuilder) bindODKUParentKeys(bindCtx *BindContext, child *plan.TableDef,
-	fk *plan.ForeignKeyDef, check *plan.ODKUForeignKeyCheck,
-) error {
+// DEDUP tracks changes in table-column order. Fresh-insert admission reads
+// the offered row in its input projection, which can have a different order.
+func (builder *QueryBuilder) bindODKUForeignKey(bindCtx *BindContext, child *plan.TableDef,
+	fk *plan.ForeignKeyDef, tag int32, offeredColumns map[string]int32, lookup bool,
+) (plan.ODKUForeignKeyCheck, error) {
+	var check plan.ODKUForeignKeyCheck
+	for _, id := range fk.Cols {
+		pos := slices.IndexFunc(child.Cols, func(col *plan.ColDef) bool { return col.ColId == id })
+		if pos < 0 {
+			return check, moerr.NewInternalErrorf(builder.GetContext(), "foreign key child column %d not found", id)
+		}
+		check.ColIdxList = append(check.ColIdxList, int32(pos))
+		if offeredColumns != nil {
+			input, ok := offeredColumns[child.Name+"."+child.Cols[pos].Name]
+			if !ok {
+				return check, moerr.NewInternalErrorf(builder.GetContext(), "foreign key input column %s not found", child.Cols[pos].Name)
+			}
+			check.OfferedCols = append(check.OfferedCols, plan.ColRef{RelPos: tag, ColPos: input})
+		}
+	}
+	if !lookup {
+		return check, nil
+	}
 	ref, parent, err := builder.compCtx.ResolveById(fk.ForeignTbl, bindCtx.snapshot)
 	if err != nil {
-		return err
+		return check, err
 	}
 	if parent == nil {
-		return moerr.NewInternalErrorf(builder.GetContext(), "foreign key parent %d not found", fk.ForeignTbl)
+		return check, moerr.NewInternalErrorf(builder.GetContext(), "foreign key parent %d not found", fk.ForeignTbl)
 	}
-	projection := &plan.TableDef{TblId: parent.TblId, Name: parent.Name, TableType: parent.TableType}
+	projection := &plan.TableDef{TblId: parent.TblId, Name: parent.Name, TableType: parent.TableType, Pkey: parent.Pkey}
 	check.ParentScan = &plan.Node{NodeType: plan.Node_TABLE_SCAN, ObjRef: ref, TableDef: projection, ScanSnapshot: bindCtx.snapshot}
 	for i, id := range fk.ForeignCols {
 		idx := slices.IndexFunc(parent.Cols, func(col *plan.ColDef) bool { return col.ColId == id })
 		if idx < 0 {
-			return moerr.NewInternalErrorf(builder.GetContext(), "foreign key parent column %d not found", id)
+			return check, moerr.NewInternalErrorf(builder.GetContext(), "foreign key parent column %d not found", id)
 		}
 		col := parent.Cols[idx]
 		projection.Cols = append(projection.Cols, col)
 		childPos := check.ColIdxList[i]
 		equal, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{
-			GetColExpr(child.Cols[childPos].Typ, 0, childPos), GetColExpr(col.Typ, 0, int32(i)),
+			GetColExpr(child.Cols[childPos].Typ, 0, int32(i)), GetColExpr(col.Typ, 0, int32(i)),
 		})
 		if err != nil {
-			return err
+			return check, err
 		}
 		args := equal.GetF().Args
 		check.ChildKeys = append(check.ChildKeys, args[0])
 		check.ParentKeys = append(check.ParentKeys, args[1])
 	}
-	return nil
+	return check, nil
 }
 
 func (builder *QueryBuilder) buildInsertIgnoreFkFilter(bindCtx *BindContext, table *plan.TableDef,
@@ -3696,12 +3700,10 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			selectNode.ProjectList = append(selectNode.ProjectList, MakePlan2BoolConstExprWithType(true))
 		}
 	}
-	var freshFKInputs []int32
-	if builder.isInsertIgnore {
-		freshFKInputs = odkuFkEligibilityInputPos
-	}
-	useTargetPk := onDupAction == plan.Node_UPDATE && !builder.canSkipDedup(tableDef) &&
-		(firstUniqueIdxPos >= 0 || (len(freshFKInputs) > 0 && tableDef.Pkey.PkeyColName != catalog.FakePrimaryKeyColName))
+	useTargetPk := onDupAction == plan.Node_UPDATE && firstUniqueIdxPos >= 0 && !builder.canSkipDedup(tableDef)
+	// A single primary key is already resolved by DEDUP. Only competing keys
+	// need ordered target arbitration before DEDUP sees their resolved identity.
+	checkInsertFK := builder.isInsertIgnore && odkuNeedFkCheck && !useTargetPk
 
 	if useTargetPk {
 		// Append action metadata before target resolution so the stateful arbiter's
@@ -3709,8 +3711,12 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 		// physical batch directly rather than evaluating its Plan.ProjectList; adding
 		// metadata after this node would shift the runtime target away from the column
 		// consumed by the main DEDUP join.
+		var freshFKs []*plan.ForeignKeyDef
+		if builder.isInsertIgnore && odkuNeedFkCheck {
+			freshFKs = odkuAllForeignKeyDef.Fkeys
+		}
 		lastNodeID, selectTag, targetPkPos, err = builder.buildOnDupTargetPkResolution(
-			bindCtx, dmlCtx, tableDef, lastNodeID, selectTag, colName2Idx, skipUniqueIdx, selectNode.ProjectList, freshFKInputs)
+			bindCtx, dmlCtx, tableDef, lastNodeID, selectTag, colName2Idx, skipUniqueIdx, selectNode.ProjectList, freshFKs)
 		if err != nil {
 			return 0, err
 		}
@@ -4195,6 +4201,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 					PhysicalChangedRowsCol: &plan.ColRef{RelPos: selectTag, ColPos: physicalChangedRowsInputPos},
 					UpdateCheckColIdxList:  updateCheckColIdxList,
 					UpdateRowChecks:        ignoreUpdateChecks,
+					CheckInsertFk:          checkInsertFK,
 					CountFoundRows:         countFoundRows,
 					EmitActionRows:         emitODKUActionRows,
 				}
@@ -4243,31 +4250,17 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 					}
 				}
 				if odkuNeedFkCheck {
-					colByID := make(map[uint64]int32, len(tableDef.Cols))
-					for i, col := range tableDef.Cols {
-						colByID[col.ColId] = int32(i)
+					var offeredColumns map[string]int32
+					if checkInsertFK {
+						offeredColumns = colName2Idx
 					}
 					for fkIdx, fk := range odkuAllForeignKeyDef.Fkeys {
-						check := plan.ODKUForeignKeyCheck{EligibilityCol: &plan.ColRef{
-							RelPos: selectTag, ColPos: odkuFkEligibilityInputPos[fkIdx],
-						}}
-						for _, colID := range fk.Cols {
-							pos, ok := colByID[colID]
-							if !ok {
-								return 0, moerr.NewInternalErrorf(builder.GetContext(),
-									"ON DUPLICATE KEY UPDATE cannot locate foreign-key column %d", colID)
-							}
-							check.ColIdxList = append(check.ColIdxList, pos)
+						check, err := builder.bindODKUForeignKey(bindCtx, tableDef, fk, selectTag, offeredColumns,
+							checkInsertFK || slices.Contains(replayFKs, fk))
+						if err != nil {
+							return 0, err
 						}
-						if slices.Contains(replayFKs, fk) {
-							for _, pos := range check.ColIdxList {
-								input := colName2Idx[tableDef.Name+"."+tableDef.Cols[pos].Name]
-								check.OfferedCols = append(check.OfferedCols, plan.ColRef{RelPos: selectTag, ColPos: input})
-							}
-							if err := builder.bindODKUParentKeys(bindCtx, tableDef, fk, &check); err != nil {
-								return 0, err
-							}
-						}
+						check.EligibilityCol = &plan.ColRef{RelPos: selectTag, ColPos: odkuFkEligibilityInputPos[fkIdx]}
 
 						dedupJoinNode.DedupJoinCtx.ForeignKeyChecks = append(
 							dedupJoinNode.DedupJoinCtx.ForeignKeyChecks, check)

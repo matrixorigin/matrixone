@@ -99,10 +99,10 @@ func (c *Compile) compileDependentSource(node *plan.Node) (dependent.SourceFacto
 			return op, nil
 		}), nil
 	}
-	return c.compileTableSource(node), nil
+	return c.compileTableSource(node)(nil), nil
 }
 
-func (c *Compile) compileTableSource(node *plan.Node) dependent.SourceFactory {
+func (c *Compile) compileTableSource(node *plan.Node) func(*plan.Expr) dependent.SourceFactory {
 	if node.ObjRef != nil {
 		c.appendMetaTables(node.ObjRef)
 	}
@@ -111,7 +111,7 @@ func (c *Compile) compileTableSource(node *plan.Node) dependent.SourceFactory {
 	for i, col := range node.TableDef.Cols {
 		attrs[i], typs[i] = col.GetOriginCaseName(), col.Typ
 	}
-	return dependentSourceFactory(uint64(unsafe.Sizeof(table_scan.TableScan{})), func(proc *process.Process, sourceAllocation *mpool.MPool) (vm.Operator, error) {
+	open := func(proc *process.Process, sourceAllocation *mpool.MPool, filter *plan.Expr) (vm.Operator, error) {
 		ctx, txn := proc.Ctx, proc.GetTxnOperator()
 		if node.ScanSnapshot != nil && node.ScanSnapshot.TS != nil && !node.ScanSnapshot.TS.IsEmpty() && node.ScanSnapshot.TS.Less(txn.Txn().SnapshotTS) {
 			txn = txn.CloneSnapshotOp(*node.ScanSnapshot.TS)
@@ -133,11 +133,15 @@ func (c *Compile) compileTableSource(node *plan.Node) dependent.SourceFactory {
 		if err != nil {
 			return nil, err
 		}
-		data, err := relation.Ranges(ctx, engine.RangesParam{PreAllocBlocks: 2, TxnOffset: c.TxnOffset, Policy: engine.Policy_CollectAllData})
+		ranges := engine.RangesParam{PreAllocBlocks: 2, TxnOffset: c.TxnOffset, Policy: engine.Policy_CollectAllData}
+		if filter != nil {
+			ranges.BlockFilters = []*plan.Expr{filter}
+		}
+		data, err := relation.Ranges(ctx, ranges)
 		if err != nil {
 			return nil, err
 		}
-		readers, err := relation.BuildReaders(ctx, proc, nil, data, 1, c.TxnOffset, false, engine.Policy_CheckAll, engine.FilterHint{})
+		readers, err := relation.BuildReaders(ctx, proc, filter, data, 1, c.TxnOffset, false, engine.Policy_CheckAll, engine.FilterHint{})
 		if err != nil || len(readers) != 1 {
 			for _, reader := range readers {
 				if reader != nil {
@@ -151,10 +155,16 @@ func (c *Compile) compileTableSource(node *plan.Node) dependent.SourceFactory {
 		}
 		op := table_scan.NewArgument().WithTypes(typs)
 		op.OutputAllocation = sourceAllocation
+		op.FilterExprs = ranges.BlockFilters
 		op.Reader, op.Attrs, op.TableID = readers[0], attrs, node.TableDef.TblId
 		op.SetAnalyzeControl(int(node.NodeId), true)
 		return op, nil
-	})
+	}
+	return func(filter *plan.Expr) dependent.SourceFactory {
+		return dependentSourceFactory(uint64(unsafe.Sizeof(table_scan.TableScan{})), func(proc *process.Process, mp *mpool.MPool) (vm.Operator, error) {
+			return open(proc, mp, filter)
+		})
+	}
 }
 
 // Admission precedes operator construction and source I/O. The factory hands

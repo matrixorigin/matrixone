@@ -83,13 +83,20 @@ assignment image. A rejected proposal leaves the preceding accepted row and
 its counters intact. A later input for the same target sees that accepted row.
 A new row publishes its unique keys only after its parent references pass.
 
-An updated FK tuple that matches the offered tuple reuses its parent MARK.
-A computed tuple that differs from both the old and offered values can depend
-on an earlier accepted action. Its first non-null probe opens a projected
-parent reader in the statement transaction on the coordinator. The distinct
-parent keys live in the execution allocation account until reset or free.
-Subsequent proposals reuse the membership set. The final accepted change
-takes the ordinary parent witness lock and revalidates before storage.
+On a primary-key-only target, DEDUP already distinguishes existing rows from
+fresh groups. Only a fresh group checks offered FKs and takes its first valid
+row as the INSERT. A duplicate checks a non-null FK only when its assignment
+changes that tuple. With competing UNIQUE keys, the ordered arbiter checks the
+offered FK before publishing a fresh identity. An existing target skips that
+check, including when only a secondary UNIQUE key identified the target.
+
+For a directly comparable scalar parent primary key, the first lookup for a
+distinct tuple opens a filtered reader at the current statement snapshot and
+transaction write offset. A bounded per-execution memo retains hits and
+misses. Once the memo fills, further distinct demand builds one accounted
+parent membership set. Key representations that require canonical comparison
+use that set on first demand. The final accepted change still takes the parent
+witness lock and revalidates before storage.
 
 For tables with secondary UNIQUE constraints, the planner also emits one
 ordered target-arbitration stage before DEDUP. Each constraint contributes its

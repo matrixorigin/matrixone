@@ -67,6 +67,18 @@ execute nk using @fk,@unused;
 show warnings;
 select pid,v from keyless;
 deallocate prepare nk;
+-- Only an accepted insert may seed a previously unseen primary key. On an
+-- existing key the offered FK is irrelevant when UPDATE changes only v.
+create table pk_action(id int primary key, v int, pid int, foreign key(pid) references pa(id));
+insert into pk_action values(1,1,1);
+insert ignore into pk_action values(1,1,99),(2,4,99),(2,5,98),(2,10,1),(2,1,99),(3,1,99)
+on duplicate key update v=v+values(v);
+show warnings;
+select id,v,pid from pk_action order by id;
+insert ignore into pk_action values(4,7,99),(4,10,1),(4,1,99),(4,9,1),(4,1,1)
+on duplicate key update pid=pid+values(v),v=v+1;
+show warnings;
+select id,v,pid from pk_action where id=4;
 create table composite_parent(a int, b int, primary key(a,b));
 insert into composite_parent values(1,2);
 create table composite_child(id int primary key,a int,b int,foreign key(a,b) references composite_parent(a,b));

@@ -872,6 +872,8 @@ message DedupJoinCtx {
   ColRef auxiliary_row_id_col = 17;
   // Evaluate on the proposed target image before accepting an IGNORE update.
   repeated Expr update_row_checks = 18;
+  // A primary-key group with no stored target admits its first FK-valid input.
+  bool check_insert_fk = 19;
 }
 
 message UpdateCtx {
@@ -1688,6 +1690,8 @@ message PreInsertUkCtx {
   repeated ExprList key_diagnostic_exprs = 19;
   // Optional projected admission result for a proposed INSERT, before its keys are published.
   ColRef insert_admitted = 20;
+  // Checked by ordered ODKU arbitration only after all candidate keys miss.
+  repeated ODKUForeignKeyCheck insert_foreign_keys = 21 [(gogoproto.nullable) = false];
 }
 
 message PreInsertCtx {
@@ -2621,7 +2625,7 @@ message ODKUForeignKeyCheck {
   // Boolean output column set by DEDUP JOIN for each logical action. It is
   // true for a new INSERT action or when this action changed the FK tuple.
   ColRef eligibility_col = 2;
-  // Only changed FK tuples in an IGNORE update need a replay-time lookup.
+  // A parent lookup is evaluated only for a fresh or changed non-null FK.
   Node parent_scan = 3;
   repeated Expr parent_keys = 4;
   repeated Expr child_keys = 5;

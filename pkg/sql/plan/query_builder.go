@@ -4240,9 +4240,17 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			colRefCnt[autoIncrementRef]++
 			colRefCnt[autoIncrementGeneratedRef]++
 		}
-		admission := node.PreInsertUkCtx.InsertAdmitted
-		if admission != nil {
-			colRefCnt[[2]int32{admission.RelPos, admission.ColPos}]++
+		var admissionCols []*plan.ColRef
+		if ref := node.PreInsertUkCtx.InsertAdmitted; ref != nil {
+			admissionCols = append(admissionCols, ref)
+		}
+		for _, fk := range node.PreInsertUkCtx.InsertForeignKeys {
+			for i := range fk.OfferedCols {
+				admissionCols = append(admissionCols, &fk.OfferedCols[i])
+			}
+		}
+		for _, ref := range admissionCols {
+			colRefCnt[[2]int32{ref.RelPos, ref.ColPos}]++
 		}
 
 		var pkRef [2]int32
@@ -4269,7 +4277,7 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			return nil, err
 		}
 
-		if admission != nil {
+		for _, admission := range admissionCols {
 			colRefCnt[[2]int32{admission.RelPos, admission.ColPos}]--
 			if err := builder.remapSingleColRef(admission, childRemapping.globalToLocal, &remapInfo); err != nil {
 				return nil, err

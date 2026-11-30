@@ -731,6 +731,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.AuxiliaryRowIdColIdx = t.AuxiliaryRowIdColIdx
 		op.UpdateRowChecks = t.UpdateRowChecks
 		op.Parents = t.Parents
+		op.CheckInsertFK = t.CheckInsertFK
 		op.UpdateColIdxList = t.UpdateColIdxList
 		op.UpdateColExprList = t.UpdateColExprList
 		op.HasODKUAffectedRows = t.HasODKUAffectedRows
@@ -1684,6 +1685,7 @@ func constructDedupJoin(node *plan.Node, leftTypes, rightTypes []types.Type, pro
 	if node.DedupJoinCtx != nil {
 		arg.DedupBuildKeepLast = node.DedupJoinCtx.DedupBuildKeepLast
 		arg.UpdateRowChecks = node.DedupJoinCtx.UpdateRowChecks
+		arg.CheckInsertFK = node.DedupJoinCtx.CheckInsertFk
 		arg.UpdateColIdxList = node.DedupJoinCtx.UpdateColIdxList
 		arg.UpdateColExprList = node.DedupJoinCtx.UpdateColExprList
 		if node.DedupJoinCtx.AuxiliaryRowIdCol != nil {

@@ -15,11 +15,9 @@
 package dedupjoin
 
 import (
-	"context"
 	"math"
 	"testing"
 
-	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -695,46 +693,4 @@ func TestODKUOrdinalRejectsSignedIDReinterpretation(t *testing.T) {
 		require.False(t, validOrdinal)
 		vec.Free(proc.Mp())
 	}
-}
-
-func TestODKUParentMembershipLifetime(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
-	registry, err := mpool.NewAllocationAccountRegistry(1, 64)
-	require.NoError(t, err)
-	account, err := registry.Open(32 << 20)
-	require.NoError(t, err)
-	row := batch.NewWithSize(1)
-	row.Vecs[0] = vector.NewVec(types.T_int32.ToType(), proc.Mp())
-	defer row.Clean(proc.Mp())
-	require.NoError(t, vector.AppendFixed(row.Vecs[0], int32(7), false, proc.Mp()))
-	row.SetRowCount(1)
-	key := &plan.Expr{Typ: plan.Type{Id: int32(types.T_int32)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{}}}
-	opens := 0
-	p := parentMembership{account: account, allocation: proc.Mp(), constraint: &ParentConstraint{
-		Cols: []int32{0}, ParentKeys: []*plan.Expr{key}, ChildKeys: []*plan.Expr{key},
-		Visit: func(_ *process.Process, _ *mpool.MPool, _ *mpool.AllocationAccount, visit func(*batch.Batch) error) error {
-			opens++
-			if err := visit(row); err != nil {
-				return err
-			}
-			if opens == 1 {
-				return context.Canceled
-			}
-			return nil
-		},
-	}}
-	_, err = p.contains(proc, row, nil)
-	require.ErrorIs(t, err, context.Canceled)
-	require.Zero(t, account.Snapshot().Used)
-	ok, err := p.contains(proc, row, nil)
-	require.NoError(t, err)
-	require.True(t, ok)
-	require.NoError(t, vector.SetFixedAtNoTypeCheck(row.Vecs[0], 0, int32(9)))
-	ok, err = p.contains(proc, row, nil)
-	require.NoError(t, err)
-	require.False(t, ok)
-	require.Equal(t, 2, opens)
-	p.free()
-	require.Zero(t, account.Snapshot().Used)
 }

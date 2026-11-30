@@ -1417,6 +1417,9 @@ func (v *legacyCollationVisitor) walkPreInsertUkCtx(p *PreInsertUkCtx) error {
 	if p == nil {
 		return nil
 	}
+	if v.visited(p) {
+		return nil
+	}
 	if err := v.walkType(&p.PkType); err != nil {
 		return err
 	}
@@ -1430,6 +1433,11 @@ func (v *legacyCollationVisitor) walkPreInsertUkCtx(p *PreInsertUkCtx) error {
 	}
 	for _, item0 := range p.KeyDiagnosticExprs {
 		if err := v.walkExprList(item0); err != nil {
+			return err
+		}
+	}
+	for _, item0 := range p.InsertForeignKeys {
+		if err := v.walkODKUForeignKeyCheck(&item0); err != nil {
 			return err
 		}
 	}

@@ -729,6 +729,9 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 			Targets: t.CopyToPipelineTarget(),
 		}
 	case *preinsertunique.PreInsertUnique:
+		if len(t.PreInsertCtx.GetInsertForeignKeys()) > 0 {
+			return ctxId, nil, moerr.NewInternalErrorNoCtx("ODKU foreign-key lookups must execute on the transaction coordinator")
+		}
 		in.PreInsertUnique = &pipeline.PreInsertUnique{
 			PreInsertUkCtx: t.PreInsertCtx,
 		}
