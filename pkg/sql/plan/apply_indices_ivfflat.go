@@ -1667,7 +1667,9 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 			// Don't set Limit/Offset on JOIN - they should be applied after SORT
 		}, ctx)
 
-		// Construct BloomFilter type runtime filter for inner join + table function
+		// The filtered PKs are the PRE search domain, even for a plain scalar
+		// predicate. A missing or approximate domain lets nonmembers displace
+		// candidates before LIMIT; the joins above cannot recover those rows.
 		rfTag := builder.genNewMsgTag()
 
 		// build side: primary key from secondScanNode (consistent with BloomFilter build column)
@@ -1682,7 +1684,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		}
 		buildSpec := MakeRuntimeFilter(rfTag, false, 0, buildExpr, false)
 		buildSpec.UseMembershipFilter = true
-		buildSpec.MustApply = vecCtx.hasMembership
+		buildSpec.MustApply = true
 		innerJoinNode := builder.qry.Nodes[innerJoinNodeID]
 		innerJoinNode.RuntimeFilterBuildList = []*plan.RuntimeFilterSpec{buildSpec}
 
@@ -1698,7 +1700,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		}
 		probeSpec := MakeRuntimeFilter(rfTag, false, 0, probeExpr, false)
 		probeSpec.UseMembershipFilter = true
-		probeSpec.MustApply = vecCtx.hasMembership
+		probeSpec.MustApply = true
 		tableFuncNode.RuntimeFilterProbeList = []*plan.RuntimeFilterSpec{probeSpec}
 		// Runtime-filter messages only travel within one CN message board. Keep
 		// this outer join tree on the current CN; the background entries query can

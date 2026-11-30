@@ -373,6 +373,39 @@ func TestApplyIndicesForSortUsingIvfflat_ElidesImpliedVectorNotNullOnlyForSyncPo
 	})
 }
 
+func TestIvfScalarPreRequiresExactDomain(t *testing.T) {
+	for _, mode := range []string{"pre", "post"} {
+		t.Run(mode, func(t *testing.T) {
+			builder, _, scan, scanID, index := newIvfIncludeModeTestBuilder(t)
+			scan.TableDef.Cols[0].Typ = plan.Type{Id: int32(types.T_varchar), Width: 32}
+			scan.FilterList = []*plan.Expr{makeIvfIncludeModeIsNotNullFilter(scan, 4)} // non-covered note
+			ctx := newIvfIncludeModeVectorSortContext(scan, scanID, mode, 0, 2)
+			_, err := builder.applyIndicesForSortUsingIvfflat(scanID, ctx, index, nil, nil)
+			require.NoError(t, err)
+			root := ctx.projNode.Children[0]
+			search := findIvfTableFunctionNode(builder, root)
+			require.NotNil(t, search)
+			if mode == "post" {
+				require.Empty(t, search.RuntimeFilterProbeList)
+				return
+			}
+			require.Len(t, search.RuntimeFilterProbeList, 1)
+			probe := search.RuntimeFilterProbeList[0]
+			require.True(t, probe.UseMembershipFilter && probe.MustApply)
+			builds := 0
+			for id := range reachableVectorJoinNodeIDs(builder.qry, root) {
+				for _, build := range builder.qry.Nodes[id].RuntimeFilterBuildList {
+					if build.Tag == probe.Tag {
+						require.True(t, build.UseMembershipFilter && build.MustApply)
+						builds++
+					}
+				}
+			}
+			require.Equal(t, 1, builds)
+		})
+	}
+}
+
 func TestApplyIndicesForSortUsingIvfflat_IncludeModePartialPushdownKeepsResidualFilter(t *testing.T) {
 	builder, _, scanNode, scanNodeID, multiTableIndex := newIvfIncludeModeTestBuilder(t)
 
