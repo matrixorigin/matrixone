@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
@@ -350,7 +351,7 @@ func (obj *baseObject) ResolvePersistedColumnData(
 	blkOffset uint16,
 	col int,
 	mp *mpool.MPool,
-) (bat *containers.Batch, err error) {
+) (bat *batch.BatchWithAttr, err error) {
 	err = obj.Scan(
 		ctx, &bat, txn, readSchema, blkOffset, []int{col}, mp)
 	return
@@ -596,7 +597,7 @@ func (obj *baseObject) OnReplayAppend(_ txnif.AppendNode) (err error) {
 	panic("not supported")
 }
 
-func (obj *baseObject) OnReplayAppendPayload(_ *containers.Batch, _ uint32) (err error) {
+func (obj *baseObject) OnReplayAppendPayload(_ *batch.BatchWithAttr, _ uint32) (err error) {
 	panic("not supported")
 }
 
@@ -630,7 +631,7 @@ func (obj *baseObject) PPString(level common.PPLevel, depth int, prefix string, 
 }
 func (obj *baseObject) Scan(
 	ctx context.Context,
-	bat **containers.Batch,
+	bat **batch.BatchWithAttr,
 	txn txnif.TxnReader,
 	readSchema any,
 	blkID uint16,
@@ -665,7 +666,7 @@ func (obj *baseObject) FillBlockTombstones(
 
 func (obj *baseObject) ScanInMemory(
 	ctx context.Context,
-	batches map[uint32]*containers.BatchWithVersion,
+	batches map[uint32]*batch.BatchWithAttr,
 	start, end types.TS,
 	mp *mpool.MPool,
 ) (err error) {
@@ -682,7 +683,7 @@ func (obj *baseObject) CollectObjectTombstoneInRange(
 	ctx context.Context,
 	start, end types.TS,
 	objID *types.Objectid,
-	bat **containers.Batch,
+	bat **batch.BatchWithAttr,
 	mp *mpool.MPool,
 	vpool *containers.VectorPool,
 ) (err error) {
@@ -705,7 +706,7 @@ func (obj *baseObject) GetValue(
 	mp *mpool.MPool,
 ) (v any, isNull bool, err error) {
 	if !obj.meta.Load().IsTombstone && !skipCheckDelete {
-		var bat *containers.Batch
+		var bat *batch.BatchWithAttr
 		// Row is a physical RowID offset. HybridScanByBlock may compact
 		// aborted rows for ordinary scans, but doing that here would shift the
 		// vector and make the physical offset invalid.
@@ -736,7 +737,7 @@ func (obj *baseObject) GetValue(
 		}
 		return
 	}
-	var bat *containers.Batch
+	var bat *batch.BatchWithAttr
 	err = obj.Scan(
 		ctx, &bat, txn, readSchema, blkOffset, []int{col}, mp)
 	if err != nil {

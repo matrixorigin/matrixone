@@ -703,7 +703,7 @@ func TestNonAppendableBlock(t *testing.T) {
 		expectVal := bat.Vecs[2].GetValue(4)
 		assert.Equal(t, expectVal, v)
 
-		var view *containers.Batch
+		var view *batch.BatchWithAttr
 		tbl := rel.GetMeta().(*catalog.TableEntry)
 		blkID := objectio.NewBlockidWithObjectID(obj.GetID(), 0)
 		err = tables.HybridScanByBlock(context.Background(), tbl, txn, &view, schema, []int{2}, &blkID, common.DefaultAllocator)
@@ -846,7 +846,7 @@ func TestAddObjsWithMetaLoc(t *testing.T) {
 		assert.True(t, newBlockFp2.ObjectID().EQ(newBlockFp1.ObjectID()))
 		obj, err := rel.GetObject(newBlockFp1.ObjectID(), false)
 		assert.Nil(t, err)
-		var view *containers.Batch
+		var view *batch.BatchWithAttr
 		err = obj.Scan(ctx, &view, 0, []int{2}, common.DefaultAllocator)
 		assert.NoError(t, err)
 		assert.True(t, view.Vecs[0].Equal(bats[0].Vecs[2]))
@@ -912,7 +912,7 @@ func TestAddObjsWithMetaLoc(t *testing.T) {
 		cntOfAblk := 0
 		cntOfblk := 0
 		testutil.ForEachObject(t, rel, func(blk handle.Object) (err error) {
-			var view *containers.Batch
+			var view *batch.BatchWithAttr
 			if blk.IsAppendable() {
 				err := blk.Scan(ctx, &view, 0, []int{3}, common.DefaultAllocator)
 				assert.NoError(t, err)
@@ -1003,7 +1003,7 @@ func TestCompactMemAlter(t *testing.T) {
 		obj, err := rel.GetObject(newBlockFp.ObjectID(), false)
 		assert.Nil(t, err)
 		for i := 0; i <= 5; i++ {
-			var view *containers.Batch
+			var view *batch.BatchWithAttr
 			err := obj.Scan(ctx, &view, 0, []int{i}, common.DefaultAllocator)
 			assert.NoError(t, err)
 			if i < 5 {
@@ -1041,7 +1041,7 @@ func TestFlushTableMergeOrder(t *testing.T) {
 	tae.BindSchema(schema)
 
 	// new bacth for aa and bb vector, and fill aa and bb with some random values
-	bat := containers.NewBatch()
+	bat := batch.NewBatchWithAttr(0)
 	bat.AddVector("aa", containers.MakeVector(types.T_int64.ToType(), nil))
 	bat.AddVector("bb", containers.MakeVector(types.T_int32.ToType(), nil))
 
@@ -1112,7 +1112,7 @@ func TestFlushTableMergeOrderPK(t *testing.T) {
 	tae.BindSchema(schema)
 
 	// new bacth for aa and bb vector, and fill aa and bb with some random values
-	bat := containers.NewBatch()
+	bat := batch.NewBatchWithAttr(0)
 	bat.AddVector("aa", containers.MakeVector(types.T_int64.ToType(), nil))
 	bat.AddVector("bb", containers.MakeVector(types.T_int32.ToType(), nil))
 
@@ -1468,7 +1468,7 @@ func TestFlushTabletail(t *testing.T) {
 		for it.Next() {
 			obj := it.GetObject()
 			for j := uint16(0); j < uint16(obj.BlkCnt()); j++ {
-				var view *containers.Batch
+				var view *batch.BatchWithAttr
 				err := obj.HybridScan(ctx, &view, j, []int{2}, common.DefaultAllocator)
 				assert.NoError(t, err)
 				defer view.Close()
@@ -1504,7 +1504,7 @@ func TestFlushTabletail(t *testing.T) {
 		tblEntry := rel.GetMeta().(*catalog.TableEntry)
 		for it.Next() {
 			obj := it.GetObject()
-			var views *containers.Batch
+			var views *batch.BatchWithAttr
 			for j := uint16(0); j < uint16(obj.BlkCnt()); j++ {
 				blkID := objectio.NewBlockidWithObjectID(obj.GetID(), j)
 				err := tables.HybridScanByBlock(ctx, tblEntry, txn, &views, schema, idxs, &blkID, common.DefaultAllocator)
@@ -1738,7 +1738,7 @@ func TestMVCC1(t *testing.T) {
 		bid := block.Fingerprint()
 		_, targetBlkOffset := id.BlockID.Offsets()
 		if bid.ObjectID() == id.ObjectID() {
-			var view *containers.Batch
+			var view *batch.BatchWithAttr
 			err := block.HybridScan(ctx, &view, targetBlkOffset, []int{schema.GetSingleSortKeyIdx()}, common.DefaultAllocator)
 			assert.Nil(t, err)
 			defer view.Close()
@@ -1795,7 +1795,7 @@ func TestMVCC2(t *testing.T) {
 		it := rel.MakeObjectIt(false)
 		for it.Next() {
 			obj := it.GetObject()
-			var view *containers.Batch
+			var view *batch.BatchWithAttr
 			err := obj.HybridScan(ctx, &view, 0, []int{schema.GetSingleSortKey().Idx}, common.DefaultAllocator)
 			assert.Nil(t, err)
 			assert.Nil(t, view.Deletes)
@@ -1839,7 +1839,7 @@ func TestUnload1(t *testing.T) {
 			for it.Next() {
 				blk := it.GetObject()
 				for j := 0; j < blk.BlkCnt(); j++ {
-					var view *containers.Batch
+					var view *batch.BatchWithAttr
 					err := blk.Scan(ctx, &view, uint16(j), []int{schema.GetSingleSortKey().Idx}, common.DefaultAllocator)
 					assert.Nil(t, err)
 					defer view.Close()
@@ -1962,7 +1962,7 @@ func TestDelete1(t *testing.T) {
 		assert.NoError(t, txn.Commit(context.Background()))
 	}
 	{
-		var view *containers.Batch
+		var view *batch.BatchWithAttr
 		txn, rel := testutil.GetDefaultRelation(t, tae, schema.Name)
 		blk := testutil.GetOneObject(rel)
 		err := blk.HybridScan(ctx, &view, 0, []int{schema.GetSingleSortKeyIdx()}, common.DefaultAllocator)
@@ -1987,7 +1987,7 @@ func TestDelete1(t *testing.T) {
 	{
 		txn, rel := testutil.GetDefaultRelation(t, tae, schema.Name)
 		blk := testutil.GetOneObject(rel)
-		var view *containers.Batch
+		var view *batch.BatchWithAttr
 		err := blk.HybridScan(ctx, &view, 0, []int{schema.GetSingleSortKeyIdx()}, common.DefaultAllocator)
 		assert.NoError(t, err)
 		defer view.Close()
@@ -2014,7 +2014,7 @@ func TestLogIndex1(t *testing.T) {
 	bats := bat.Split(int(schema.Extra.BlockMaxRows))
 	testutil.CreateRelation(t, tae, "db", schema, true)
 	txns := make([]txnif.AsyncTxn, 0)
-	doAppend := func(data *containers.Batch) func() {
+	doAppend := func(data *batch.BatchWithAttr) func() {
 		return func() {
 			txn, rel := testutil.GetDefaultRelation(t, tae, schema.Name)
 			err := rel.Append(context.Background(), data)
@@ -2044,7 +2044,7 @@ func TestLogIndex1(t *testing.T) {
 		blk := testutil.GetOneObject(rel)
 		meta := blk.GetMeta().(*catalog.ObjectEntry)
 
-		var view *containers.Batch
+		var view *batch.BatchWithAttr
 		err := blk.HybridScan(ctx, &view, 0, []int{schema.GetSingleSortKeyIdx()}, common.DefaultAllocator)
 		assert.Nil(t, err)
 		defer view.Close()
@@ -2353,7 +2353,7 @@ func TestADA(t *testing.T) {
 	for it.Next() {
 		blk := it.GetObject()
 		for j := 0; j < blk.BlkCnt(); j++ {
-			var view *containers.Batch
+			var view *batch.BatchWithAttr
 			err := blk.HybridScan(ctx, &view, uint16(j), []int{schema.GetSingleSortKeyIdx()}, common.DefaultAllocator)
 			assert.NoError(t, err)
 			assert.Equal(t, 4, view.Length())
@@ -2518,7 +2518,7 @@ func TestChaos1(t *testing.T) {
 	assert.True(t, appendCnt-deleteCnt <= 1)
 	_, rel := testutil.GetDefaultRelation(t, tae, schema.Name)
 	blk := testutil.GetOneObject(rel)
-	var view *containers.Batch
+	var view *batch.BatchWithAttr
 	err := blk.HybridScan(ctx, &view, 0, []int{schema.GetSingleSortKeyIdx()}, common.DefaultAllocator)
 	assert.NoError(t, err)
 	defer view.Close()
@@ -2670,7 +2670,7 @@ func TestReshapeBlocks(t *testing.T) {
 	for it.Next() {
 		testutil.CheckAllColRowsByScan(t, rel, bat.Length(), false)
 		obj := it.GetObject()
-		var view *containers.Batch
+		var view *batch.BatchWithAttr
 		for j := 0; j < obj.BlkCnt(); j++ {
 			err := obj.Scan(ctx, &view, uint16(j), []int{0}, common.DefaultAllocator)
 			assert.NoError(t, err)
@@ -2694,7 +2694,7 @@ func TestReshapeBlocks(t *testing.T) {
 	for it.Next() {
 		testutil.CheckAllColRowsByScan(t, rel, bat.Length()-5, false)
 		obj := it.GetObject()
-		var view *containers.Batch
+		var view *batch.BatchWithAttr
 		for j := 0; j < obj.BlkCnt(); j++ {
 			err := obj.Scan(ctx, &view, uint16(j), []int{0}, common.DefaultAllocator)
 			assert.NoError(t, err)
@@ -2742,7 +2742,7 @@ func TestMergeBlocks(t *testing.T) {
 	for it.Next() {
 		testutil.CheckAllColRowsByScan(t, rel, bat.Length(), false)
 		obj := it.GetObject()
-		var view *containers.Batch
+		var view *batch.BatchWithAttr
 		for j := 0; j < obj.BlkCnt(); j++ {
 			err := obj.Scan(ctx, &view, uint16(j), []int{0}, common.DefaultAllocator)
 			assert.NoError(t, err)
@@ -2766,7 +2766,7 @@ func TestMergeBlocks(t *testing.T) {
 	for it.Next() {
 		testutil.CheckAllColRowsByScan(t, rel, bat.Length()-5, false)
 		obj := it.GetObject()
-		var view *containers.Batch
+		var view *batch.BatchWithAttr
 		for j := 0; j < obj.BlkCnt(); j++ {
 			err := obj.Scan(ctx, &view, uint16(j), []int{0}, common.DefaultAllocator)
 			assert.NoError(t, err)
@@ -3207,7 +3207,7 @@ func TestNull1(t *testing.T) {
 
 	txn, rel := tae.GetRelation()
 	blk := testutil.GetOneObject(rel)
-	var view *containers.Batch
+	var view *batch.BatchWithAttr
 	err = blk.Scan(ctx, &view, 0, []int{3}, common.DefaultAllocator)
 	assert.NoError(t, err)
 	//v := view.GetData().Get(2)
@@ -3371,7 +3371,7 @@ func TestGetColumnData(t *testing.T) {
 	tae.CreateRelAndAppend(bats[0], true)
 	txn, rel := tae.GetRelation()
 	blk := testutil.GetOneObject(rel)
-	var view *containers.Batch
+	var view *batch.BatchWithAttr
 	blk.Scan(ctx, &view, 0, []int{2}, common.DefaultAllocator)
 	assert.Equal(t, bats[0].Length(), view.Length())
 	assert.NotZero(t, view.Vecs[0].Allocated())
@@ -3632,7 +3632,7 @@ func TestCompactblk3(t *testing.T) {
 		}
 		tblEntry := be.GetTable()
 		for j := 0; j < be.BlockCnt(); j++ {
-			var view *containers.Batch
+			var view *batch.BatchWithAttr
 			blkID := objectio.NewBlockidWithObjectID(be.ID(), uint16(j))
 			err := tables.HybridScanByBlock(ctx, tblEntry, txn, &view, schema, []int{0}, &blkID, common.DefaultAllocator)
 			assert.NoError(t, err)
@@ -4259,11 +4259,11 @@ func TestV9FlushPreservesRowIDAcrossAbortHole(t *testing.T) {
 	tae.BindSchema(schema)
 	rows := testutils.MockSchemaBatch(schema, 4)
 	defer rows.Close()
-	first := rows.CloneWindow(0, 1)
+	first := rows.CloneWindow(0, 1, common.DefaultAllocator)
 	defer first.Close()
-	aborted := rows.CloneWindow(1, 1)
+	aborted := rows.CloneWindow(1, 1, common.DefaultAllocator)
 	defer aborted.Close()
-	tail := rows.CloneWindow(2, 2)
+	tail := rows.CloneWindow(2, 2, common.DefaultAllocator)
 	defer tail.Close()
 
 	tae.CreateRelAndAppend(first, true)
@@ -4323,7 +4323,7 @@ func TestV9FlushPreservesRowIDAcrossAbortHole(t *testing.T) {
 		require.False(t, isNull)
 		require.Equal(t, rows.Vecs[sortKeyIdx].GetValue(3), value)
 	}
-	var view *containers.Batch
+	var view *batch.BatchWithAttr
 	err = tables.HybridScanByBlock(
 		ctx,
 		snapshotRel.GetMeta().(*catalog.TableEntry),
@@ -4562,9 +4562,9 @@ func TestDedupDetectsConcurrentRowAfterTNRewrite(t *testing.T) {
 			tae.BindSchema(schema)
 			bat := testutils.MockSchemaBatch(schema, 64)
 			defer bat.Close()
-			oldRows := bat.CloneWindow(0, 31)
+			oldRows := bat.CloneWindow(0, 31, common.DefaultAllocator)
 			defer oldRows.Close()
-			concurrentRow := bat.CloneWindow(63, 1)
+			concurrentRow := bat.CloneWindow(63, 1, common.DefaultAllocator)
 			defer concurrentRow.Close()
 
 			tae.CreateRelAndAppend(oldRows, true)
@@ -5027,7 +5027,7 @@ func TestCollectInsert(t *testing.T) {
 	_, rel = tae.GetRelation()
 	objEntry := testutil.GetOneObject(rel).GetMeta().(*catalog.ObjectEntry)
 
-	batches := make(map[uint32]*containers.BatchWithVersion)
+	batches := make(map[uint32]*batch.BatchWithAttr)
 	err := tables.RangeScanInMemoryByObject(ctx, objEntry, batches, types.TS{}, p1, common.DefaultAllocator)
 	assert.NoError(t, err)
 	t.Log((batches[schema.Version].Attrs))
@@ -5037,7 +5037,7 @@ func TestCollectInsert(t *testing.T) {
 	}
 	batches[schema.Version].Close()
 
-	batches = make(map[uint32]*containers.BatchWithVersion)
+	batches = make(map[uint32]*batch.BatchWithAttr)
 	err = tables.RangeScanInMemoryByObject(ctx, objEntry, batches, types.TS{}, p2, common.DefaultAllocator)
 	assert.NoError(t, err)
 	t.Log((batches[schema.Version].Attrs))
@@ -5047,7 +5047,7 @@ func TestCollectInsert(t *testing.T) {
 	}
 	batches[schema.Version].Close()
 
-	batches = make(map[uint32]*containers.BatchWithVersion)
+	batches = make(map[uint32]*batch.BatchWithAttr)
 	err = tables.RangeScanInMemoryByObject(ctx, objEntry, batches, p1.Next(), p2, common.DefaultAllocator)
 	assert.NoError(t, err)
 	t.Log((batches[schema.Version].Attrs))
@@ -5057,7 +5057,7 @@ func TestCollectInsert(t *testing.T) {
 	}
 	batches[schema.Version].Close()
 
-	batches = make(map[uint32]*containers.BatchWithVersion)
+	batches = make(map[uint32]*batch.BatchWithAttr)
 	err = tables.RangeScanInMemoryByObject(ctx, objEntry, batches, p1.Next(), p3, common.DefaultAllocator)
 	assert.NoError(t, err)
 	t.Log((batches[schema.Version].Attrs))
@@ -5897,9 +5897,9 @@ func TestReplacementChecksConcurrentDestinationKey(t *testing.T) {
 	tae.BindSchema(schema)
 	bat := testutils.MockSchemaBatch(schema, 2)
 	defer bat.Close()
-	old := bat.CloneWindow(0, 1)
+	old := bat.CloneWindow(0, 1, common.DefaultAllocator)
 	defer old.Close()
-	fresh := bat.CloneWindow(1, 1)
+	fresh := bat.CloneWindow(1, 1, common.DefaultAllocator)
 	defer fresh.Close()
 	tae.CreateRelAndAppend2(old, true)
 	updateTxn, updateRel := tae.GetRelation()
@@ -5914,7 +5914,7 @@ func TestReplacementChecksConcurrentDestinationKey(t *testing.T) {
 	_ = updateTxn.Rollback(ctx)
 	readTxn, readRel := tae.GetRelation()
 	defer readTxn.Rollback(ctx)
-	for _, row := range []*containers.Batch{old, fresh} {
+	for _, row := range []*batch.BatchWithAttr{old, fresh} {
 		value, _, err := readRel.GetValueByFilter(ctx, handle.NewEQFilter(row.Vecs[0].GetValue(0)), 1)
 		require.NoError(t, err)
 		require.Equal(t, row.Vecs[1].GetValue(0), value)
@@ -5956,7 +5956,7 @@ func TestReplacementRejectsCompetingPredecessor(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, uint32(0), value)
 				require.NoError(t, rel.RangeDelete(id, offset, offset, handle.DT_Normal))
-				clone := bat.CloneWindow(0, 1)
+				clone := bat.CloneWindow(0, 1, common.DefaultAllocator)
 				defer clone.Close()
 				containers.UpdateValue(clone.Vecs[1], uint32(0), uint32(1), false, clone.Vecs[1].MPool())
 				require.NoError(t, rel.Append(ctx, clone))
@@ -6039,7 +6039,7 @@ func TestDelete4(t *testing.T) {
 			defer wg.Done()
 			<-start
 			for i := 0; i < updates; i++ {
-				cloneBat := bat.CloneWindow(0, 1)
+				cloneBat := bat.CloneWindow(0, 1, common.DefaultAllocator)
 				txn, rel := tae.GetRelation()
 				id, offset, err := rel.GetByFilter(context.Background(), filter)
 				if err != nil {
@@ -6116,7 +6116,7 @@ func TestDelete4(t *testing.T) {
 			blk := it.GetObject()
 			for j := 0; j < blk.BlkCnt(); j++ {
 				func() {
-					var view *containers.Batch
+					var view *batch.BatchWithAttr
 					defer func() {
 						if view != nil {
 							view.Close()
@@ -6322,12 +6322,12 @@ func TestMergeBlocks3(t *testing.T) {
 		objHandle, err := rel.GetObject(obj1.ID(), false)
 		assert.NoError(t, err)
 
-		var view *containers.Batch
+		var view *batch.BatchWithAttr
 		err = objHandle.Scan(ctx, &view, 0, []int{schema.GetColIdx(catalog.PhyAddrColumnName)}, common.DefaultAllocator)
 		assert.NoError(t, err)
 		assert.NotNil(t, *view)
 		pkDef := schema.GetPrimaryKey()
-		var pkView *containers.Batch
+		var pkView *batch.BatchWithAttr
 		err = objHandle.Scan(ctx, &pkView, 0, []int{pkDef.Idx}, common.DefaultAllocator)
 		assert.NoError(t, err)
 		err = rel.DeleteByPhyAddrKeys(view.Vecs[0], pkView.Vecs[0], handle.DT_Normal)
@@ -6462,7 +6462,7 @@ func TestUpdate(t *testing.T) {
 			_ = txn.Rollback(context.Background())
 			return
 		}
-		tuples := bat.CloneWindow(0, 1)
+		tuples := bat.CloneWindow(0, 1, common.DefaultAllocator)
 		defer tuples.Close()
 		updatedV := v.(int32) + 1
 		containers.UpdateValue(tuples.Vecs[2], uint32(0), updatedV, false, tuples.Vecs[2].MPool())
@@ -6537,7 +6537,7 @@ func TestCollectDeletesAfterCKP(t *testing.T) {
 	}
 
 	updateFn := func(round, i, j int) {
-		tuples := bat.CloneWindow(0, 1)
+		tuples := bat.CloneWindow(0, 1, common.DefaultAllocator)
 		defer tuples.Close()
 		for x := i; x < j; x++ {
 			txn, rel := tae.GetRelation()
@@ -6563,10 +6563,10 @@ func TestCollectDeletesAfterCKP(t *testing.T) {
 	{
 		txn, rel := tae.GetRelation()
 		meta := testutil.GetOneTombstoneMeta(rel)
-		batches := make(map[uint32]*containers.BatchWithVersion)
+		batches := make(map[uint32]*batch.BatchWithAttr)
 		err := tables.RangeScanInMemoryByObject(ctx, meta, batches, types.TS{}, types.MaxTs(), common.DefaultAllocator)
 		assert.NoError(t, err)
-		bat = batches[schema.Version].Batch
+		bat = batches[schema.Version]
 		assert.Equal(t, 10, bat.Length())
 		bat.Close()
 		assert.NoError(t, txn.Commit(ctx))
@@ -6945,7 +6945,7 @@ func TestAlterFakePk(t *testing.T) {
 		sels.Add(3)
 		rows := make([]int, 0, 4)
 		tbl := rel.GetMeta().(*catalog.TableEntry)
-		var view *containers.Batch
+		var view *batch.BatchWithAttr
 		blkID := objectio.NewBlockidWithObjectID(obj.GetID(), 0)
 		err = tables.HybridScanByBlock(ctx, tbl, txn, &view, newSchema.(*catalog.Schema), []int{1}, &blkID, common.DefaultAllocator)
 		require.NoError(t, err)
@@ -7732,7 +7732,7 @@ func appendBatchesConcurrently(
 	t *testing.T,
 	pool *ants.Pool,
 	database *db.DB,
-	batches []*containers.Batch,
+	batches []*batch.BatchWithAttr,
 	tableNames ...string,
 ) {
 	t.Helper()
@@ -11160,7 +11160,7 @@ func TestCollectDeletesInRange2(t *testing.T) {
 	require.Equal(t, persistedCommitTS, persistedTombstone.GetCreatedAt())
 	require.True(t, persistedTombstone.SortKeyZoneMap().IsInited())
 	expectedCommitTS := persistedTombstone.GetCreatedAt()
-	assertPersistedRows := func(deletes *containers.Batch) {
+	assertPersistedRows := func(deletes *batch.BatchWithAttr) {
 		t.Helper()
 		require.NotNil(t, deletes)
 		defer deletes.Close()
@@ -12280,15 +12280,15 @@ func testConcurrentUpdateByPreviousRowIDWithFlushMerge(
 
 	initial := testutils.MockSchemaBatch(schema, keyCount)
 	defer initial.Close()
-	keyBatches := make([]*containers.Batch, keyCount)
+	keyBatches := make([]*batch.BatchWithAttr, keyCount)
 	for i := range keyBatches {
-		keyBatches[i] = initial.CloneWindow(i, 1)
+		keyBatches[i] = initial.CloneWindow(i, 1, common.DefaultAllocator)
 		defer keyBatches[i].Close()
 	}
 	objectRows := int(schema.Extra.BlockMaxRows * schema.Extra.ObjectMaxBlocks)
 	for offset := 0; offset < keyCount; offset += objectRows {
 		windowRows := min(objectRows, keyCount-offset)
-		window := initial.CloneWindow(offset, windowRows)
+		window := initial.CloneWindow(offset, windowRows, common.DefaultAllocator)
 		if offset == 0 {
 			tae.CreateRelAndAppend(window, true)
 		} else {
@@ -15160,7 +15160,7 @@ func Test_RWDB3(t *testing.T) {
 				found := false
 				currentVal := int64(0)
 				testutil.ForEachObject(t, rel, func(obj handle.Object) error {
-					var view *containers.Batch
+					var view *batch.BatchWithAttr
 					err := obj.HybridScan(context.Background(), &view, 0, []int{2, 3}, common.DefaultAllocator)
 					if err != nil {
 						return err
@@ -15272,7 +15272,7 @@ func Test_RWDB4(t *testing.T) {
 				found := false
 				currentVal := int64(0)
 				testutil.ForEachObject(t, rel, func(obj handle.Object) error {
-					var view *containers.Batch
+					var view *batch.BatchWithAttr
 					err := obj.HybridScan(context.Background(), &view, 0, []int{2, 3}, common.DefaultAllocator)
 					if err != nil {
 						return err
@@ -16099,7 +16099,7 @@ func TestFlushLegacyAnyReturnsErrorAndWorkerContinues(t *testing.T) {
 	txn, rel := testutil.GetDefaultRelation(t, tae.DB, schema.Name)
 	metas := testutil.GetAllBlockMetas(rel, false)
 	require.Len(t, metas, 1)
-	legacy := containers.NewBatch()
+	legacy := batch.NewBatchWithAttr(0)
 	allocated := containers.MakeVector(types.T_int64.ToType(), ownedMP)
 	allocated.MustAppendValue(int64(7), false)
 	legacy.AddVector("supported", allocated)

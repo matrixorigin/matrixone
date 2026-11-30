@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
@@ -416,14 +417,14 @@ func MockVector2(typ types.Type, rows int, offset int) containers.Vector {
 	return vec
 }
 
-func MockBatchWithAttrs(vecTypes []types.Type, attrs []string, rows int, uniqueIdx int, provider *MockDataProvider) (bat *containers.Batch) {
+func MockBatchWithAttrs(vecTypes []types.Type, attrs []string, rows int, uniqueIdx int, provider *MockDataProvider) (bat *batch.BatchWithAttr) {
 	bat = MockBatch(vecTypes, rows, uniqueIdx, provider)
-	bat.Attrs = attrs
+	bat.SetAttrs(attrs)
 	return
 }
 
-func MockBatch(vecTypes []types.Type, rows int, uniqueIdx int, provider *MockDataProvider) (bat *containers.Batch) {
-	bat = containers.NewEmptyBatch()
+func MockBatch(vecTypes []types.Type, rows int, uniqueIdx int, provider *MockDataProvider) (bat *batch.BatchWithAttr) {
+	bat = batch.NewBatchWithAttr(0)
 	for idx := range vecTypes {
 		attr := "mock_" + strconv.Itoa(idx)
 		unique := uniqueIdx == idx
@@ -433,8 +434,8 @@ func MockBatch(vecTypes []types.Type, rows int, uniqueIdx int, provider *MockDat
 	return bat
 }
 
-func MockBatchWithAttrsAndOffset(vecTypes []types.Type, attrs []string, rows int, offset int) (bat *containers.Batch) {
-	bat = containers.NewEmptyBatch()
+func MockBatchWithAttrsAndOffset(vecTypes []types.Type, attrs []string, rows int, offset int) (bat *batch.BatchWithAttr) {
+	bat = batch.NewBatchWithAttr(0)
 	for idx := range vecTypes {
 		vec := MockVector2(vecTypes[idx], rows, offset)
 		bat.AddVector(attrs[idx], vec)
@@ -458,7 +459,7 @@ type MockSchema interface {
 
 // MockSchemaBatch returns rows mock rows of schema, unique in the sort key or,
 // without one, in the fake primary key.
-func MockSchemaBatch(schema MockSchema, rows int) *containers.Batch {
+func MockSchemaBatch(schema MockSchema, rows int) *batch.BatchWithAttr {
 	var uniqueIdx int
 	if schema.HasSortKey() {
 		uniqueIdx = schema.GetSingleSortKeyIdx()

@@ -35,11 +35,8 @@ func TestV9RollbackSentinelDoesNotReachPartitionState(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
 
-	src := &containers.BatchWithVersion{
-		Batch:      containers.NewBatchWithCapacity(3),
-		Seqnums:    []uint16{0, objectio.SEQNUM_ROWID, objectio.SEQNUM_COMMITTS},
-		NextSeqnum: 1,
-	}
+	src := batch.NewBatchWithAttr(3)
+	src.Seqnums = []uint16{0, objectio.SEQNUM_ROWID, objectio.SEQNUM_COMMITTS}
 	defer src.Close()
 
 	primaryKeys := containers.MakeVector(types.T_int64.ToType(), mp)

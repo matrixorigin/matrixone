@@ -21,6 +21,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
@@ -38,7 +39,7 @@ func workspaceDeleteFilterFixture(t testing.TB, probes, deletes int) (*txnTable,
 	t.Helper()
 	keys := containers.MakeVector(objectio.RowidType, common.WorkspaceAllocator)
 	t.Cleanup(func() { containers.ReleaseVector(keys) })
-	workspace := containers.NewBatch()
+	workspace := batch.NewBatchWithAttr(0)
 	t.Cleanup(workspace.Close)
 	deleted := containers.MakeVector(objectio.RowidType, common.WorkspaceAllocator)
 	workspace.AddVector(objectio.TombstoneAttr_Rowid_Attr, deleted)

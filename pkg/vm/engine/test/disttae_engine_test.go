@@ -182,7 +182,7 @@ func TestSystemDB1(t *testing.T) {
 	tableSchema := table.GetMeta().(*catalog2.TableEntry).GetLastestSchema(false)
 	for it.Next() {
 		blk := it.GetObject()
-		var view *containers.Batch
+		var view *batch.BatchWithAttr
 		err := blk.Scan(p.Ctx, &view, 0, []int{
 			tableSchema.GetColIdx(catalog.SystemDBAttr_Name)}, common.DefaultAllocator)
 		require.Equal(t, 2, view.Length())
@@ -201,7 +201,7 @@ func TestSystemDB1(t *testing.T) {
 	it = table.MakeObjectIt(false)
 	for it.Next() {
 		blk := it.GetObject()
-		var view *containers.Batch
+		var view *batch.BatchWithAttr
 		err := blk.Scan(p.Ctx, &view, 0, []int{
 			tableSchema.GetColIdx(catalog.SystemDBAttr_Name)}, common.DefaultAllocator)
 		require.Nil(t, err)
@@ -218,7 +218,7 @@ func TestSystemDB1(t *testing.T) {
 	table, err = catalogDB.GetRelationByName(catalog.MO_COLUMNS)
 	require.Nil(t, err)
 	tableSchema = table.GetMeta().(*catalog2.TableEntry).GetLastestSchema(false)
-	var bat *containers.Batch
+	var bat *batch.BatchWithAttr
 	it = table.MakeObjectIt(false)
 	for it.Next() {
 		blk := it.GetObject()
@@ -229,7 +229,7 @@ func TestSystemDB1(t *testing.T) {
 		require.NoError(t, err)
 	}
 	require.Equal(t, 3, bat.Length())
-	t.Log(bat.PPString(10))
+	t.Log(bat.String())
 	bat.Close()
 }
 

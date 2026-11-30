@@ -21,6 +21,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -233,7 +234,7 @@ type TxnStore interface {
 
 	BatchDedup(dbId, id uint64, pk containers.Vector) error
 
-	Append(ctx context.Context, dbId, id uint64, data *containers.Batch) error
+	Append(ctx context.Context, dbId, id uint64, data *batch.BatchWithAttr) error
 	AddDataFiles(ctx context.Context, dbId, id uint64, stats containers.Vector) error
 
 	RangeDelete(

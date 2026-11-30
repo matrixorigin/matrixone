@@ -481,7 +481,7 @@ func (task *flushTableTailTask) Execute(ctx context.Context) (err error) {
 // prepareAObjSortedData read the data from appendable blocks, sort them if sort key exists
 func (task *flushTableTailTask) prepareAObjSortedData(
 	ctx context.Context, objIdx int, idxs []int, sortKeyPos int, isTombstone bool,
-) (bat *containers.Batch, empty bool, err error) {
+) (bat *batch.BatchWithAttr, empty bool, err error) {
 	defer func() {
 		if err != nil && bat != nil {
 			bat.Close()
@@ -596,7 +596,7 @@ func (task *flushTableTailTask) mergeAObjs(ctx context.Context, isTombstone bool
 	seqnums = append(seqnums, objectio.SEQNUM_COMMITTS)
 
 	// read from aobjects
-	readedBats := make([]*containers.Batch, 0, len(objHandles))
+	readedBats := make([]*batch.BatchWithAttr, 0, len(objHandles))
 	defer func() {
 		for i := range readedBats {
 			readedBats[i].Close()
@@ -824,7 +824,7 @@ func (task *flushTableTailTask) flushAObjsForSnapshot(ctx context.Context, isTom
 	subtasks = make([]*flushObjTask, len(metas))
 	// fire flush task
 	for i, obj := range metas {
-		dataVers := make(map[uint32]*containers.BatchWithVersion)
+		dataVers := make(map[uint32]*batch.BatchWithAttr)
 		if err = tables.RangeScanInMemoryByObject(
 			ctx, obj, dataVers, types.TS{}, task.txn.GetStartTS(), common.MergeAllocator,
 		); err != nil {
@@ -838,9 +838,10 @@ func (task *flushTableTailTask) flushAObjsForSnapshot(ctx context.Context, isTom
 		if len(dataVers) != 1 {
 			panic("logic err")
 		}
-		var dataVer *containers.BatchWithVersion
-		for _, data := range dataVers {
-			dataVer = data
+		var dataVer *batch.BatchWithAttr
+		var version uint32
+		for ver, data := range dataVers {
+			dataVer, version = data, ver
 			break
 		}
 
@@ -861,11 +862,11 @@ func (task *flushTableTailTask) flushAObjsForSnapshot(ctx context.Context, isTom
 
 		aobjectTask := NewFlushObjTask(
 			tasks.WaitableCtx,
-			dataVer.Version,
+			version,
 			dataVer.Seqnums,
 			task.rt.Fs,
 			obj,
-			dataVer.Batch,
+			dataVer,
 			task.Name(),
 		)
 		subtasks[i] = aobjectTask

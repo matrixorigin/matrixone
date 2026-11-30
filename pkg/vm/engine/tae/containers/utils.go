@@ -386,7 +386,7 @@ func (bb *OneSchemaBatchBuffer) Close(mp *mpool.MPool) {
 
 // ### Shallow copy Functions
 
-func ToCNBatch(tnBat *Batch) *batch.Batch {
+func ToCNBatch(tnBat *batch.BatchWithAttr) *batch.Batch {
 	cnBat := batch.NewWithSize(len(tnBat.Attrs))
 	copy(cnBat.Vecs, tnBat.Vecs)
 	cnBat.SetRowCount(tnBat.Length())
@@ -395,8 +395,8 @@ func ToCNBatch(tnBat *Batch) *batch.Batch {
 
 // ToTNBatch wraps cnBat's vectors in a TN batch whose columns are named by
 // attrs, one name per vector.
-func ToTNBatch(cnBat *batch.Batch, attrs []string, mp *mpool.MPool) *Batch {
-	tnBat := NewEmptyBatch()
+func ToTNBatch(cnBat *batch.Batch, attrs []string, mp *mpool.MPool) *batch.BatchWithAttr {
+	tnBat := batch.NewBatchWithAttr(len(attrs))
 	for i, vec := range cnBat.Vecs {
 		tnBat.AddVector(attrs[i], vec)
 	}
@@ -454,8 +454,8 @@ func UpdateValue(col *vector.Vector, row uint32, val any, isNull bool, mp *mpool
 
 // ### Only used in testcases
 
-func NewNonNullBatchWithSharedMemory(b *batch.Batch, attrs []string, mp *mpool.MPool) *Batch {
-	bat := NewBatch()
+func NewNonNullBatchWithSharedMemory(b *batch.Batch, attrs []string, mp *mpool.MPool) *batch.BatchWithAttr {
+	bat := batch.NewBatchWithAttr(len(attrs))
 	for i, attr := range attrs {
 		bat.AddVector(attr, b.Vecs[i])
 	}

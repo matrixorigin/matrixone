@@ -232,7 +232,7 @@ func TestRewriteTombstoneRowidsBatch_WithMapping(t *testing.T) {
 }
 
 // ============================================================
-// Tests for filterBatchBySnapshotTS (containers.Batch version)
+// Tests for filterBatchBySnapshotTS (batch.BatchWithAttr version)
 // ============================================================
 
 func TestFilterBatchBySnapshotTS_NilBatch(t *testing.T) {
@@ -248,7 +248,7 @@ func TestFilterBatchBySnapshotTS_NoDeletes(t *testing.T) {
 	defer mp.Free(nil)
 
 	// Create batch with commit TS column where all TS <= snapshotTS
-	bat := containers.NewBatch()
+	bat := batch.NewBatchWithAttr(0)
 	tsVec := containers.MakeVector(types.T_TS.ToType(), mp)
 	ts1 := types.BuildTS(100, 0)
 	ts2 := types.BuildTS(200, 0)
@@ -269,7 +269,7 @@ func TestFilterBatchBySnapshotTS_WithDeletes(t *testing.T) {
 	require.NoError(t, err)
 	defer mp.Free(nil)
 
-	bat := containers.NewBatch()
+	bat := batch.NewBatchWithAttr(0)
 	tsVec := containers.MakeVector(types.T_TS.ToType(), mp)
 	ts1 := types.BuildTS(100, 0)
 	ts2 := types.BuildTS(500, 0) // > snapshotTS, should be filtered
@@ -297,7 +297,7 @@ func TestFilterBatchBySnapshotTS_AllDeleted(t *testing.T) {
 	require.NoError(t, err)
 	defer mp.Free(nil)
 
-	bat := containers.NewBatch()
+	bat := batch.NewBatchWithAttr(0)
 	tsVec := containers.MakeVector(types.T_TS.ToType(), mp)
 	ts1 := types.BuildTS(500, 0)
 	ts2 := types.BuildTS(600, 0)
@@ -318,7 +318,7 @@ func TestPublicationOffsetMapPreservesInteriorAbortProvenance(t *testing.T) {
 	require.NoError(t, err)
 	defer mp.Free(nil)
 
-	bat := containers.NewBatch()
+	bat := batch.NewBatchWithAttr(0)
 	pkVec := containers.MakeVector(types.T_int32.ToType(), mp)
 	commitTSVec := containers.MakeVector(types.T_TS.ToType(), mp)
 	abortVec := containers.MakeVector(types.T_bool.ToType(), mp)
@@ -379,7 +379,7 @@ func TestPublicationOffsetMapPreservesInteriorAbortProvenance(t *testing.T) {
 }
 
 // ============================================================
-// Tests for rewriteTombstoneRowids (containers.Batch version)
+// Tests for rewriteTombstoneRowids (batch.BatchWithAttr version)
 // ============================================================
 
 func TestRewriteTombstoneRowids_NilBatch(t *testing.T) {
@@ -392,8 +392,8 @@ func TestRewriteTombstoneRowids_EmptyBatch(t *testing.T) {
 	require.NoError(t, err)
 	defer mp.Free(nil)
 
-	// An empty containers.Batch with a zero-length vector
-	bat := containers.NewBatch()
+	// An empty batch.BatchWithAttr with a zero-length vector
+	bat := batch.NewBatchWithAttr(0)
 	rowidVec := containers.MakeVector(types.T_Rowid.ToType(), mp)
 	bat.AddVector("rowid", rowidVec)
 
@@ -407,7 +407,7 @@ func TestRewriteTombstoneRowids_NilAObjectMap(t *testing.T) {
 	require.NoError(t, err)
 	defer mp.Free(nil)
 
-	bat := containers.NewBatch()
+	bat := batch.NewBatchWithAttr(0)
 	rowidVec := containers.MakeVector(types.T_Rowid.ToType(), mp)
 	rid := types.BuildTestRowid(1, 2)
 	rowidVec.MustAppendValue(rid, false)
@@ -423,7 +423,7 @@ func TestRewriteTombstoneRowids_EmptyVec(t *testing.T) {
 	require.NoError(t, err)
 	defer mp.Free(nil)
 
-	bat := containers.NewBatch()
+	bat := batch.NewBatchWithAttr(0)
 	rowidVec := containers.MakeVector(types.T_Rowid.ToType(), mp)
 	bat.AddVector("rowid", rowidVec)
 	amap := NewAObjectMap()
@@ -438,7 +438,7 @@ func TestRewriteTombstoneRowids_WrongType(t *testing.T) {
 	require.NoError(t, err)
 	defer mp.Free(nil)
 
-	bat := containers.NewBatch()
+	bat := batch.NewBatchWithAttr(0)
 	intVec := containers.MakeVector(types.T_int32.ToType(), mp)
 	intVec.MustAppendValue(int32(1), false)
 	bat.AddVector("col", intVec)
@@ -458,7 +458,7 @@ func TestRewriteTombstoneRowids_WithMapping(t *testing.T) {
 	upstreamObjID := types.NewObjectid()
 	rid := types.NewRowIDWithObjectIDBlkNumAndRowID(upstreamObjID, 0, 10)
 
-	bat := containers.NewBatch()
+	bat := batch.NewBatchWithAttr(0)
 	rowidVec := containers.MakeVector(types.T_Rowid.ToType(), mp)
 	rowidVec.MustAppendValue(rid, false)
 	bat.AddVector("rowid", rowidVec)
@@ -492,7 +492,7 @@ func TestRewriteTombstoneRowids_NoMatchingMapping(t *testing.T) {
 	upstreamObjID := types.NewObjectid()
 	rid := types.NewRowIDWithObjectIDBlkNumAndRowID(upstreamObjID, 0, 5)
 
-	bat := containers.NewBatch()
+	bat := batch.NewBatchWithAttr(0)
 	rowidVec := containers.MakeVector(types.T_Rowid.ToType(), mp)
 	rowidVec.MustAppendValue(rid, false)
 	bat.AddVector("rowid", rowidVec)

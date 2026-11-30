@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
@@ -56,7 +57,7 @@ func TestAOT1(t *testing.T) {
 
 func TestAOT2(t *testing.T) {
 	schema := catalog.MockSchemaAll(14, 3)
-	factory := func(_ *containers.Batch) *model.BatchBlock {
+	factory := func(_ *batch.BatchWithAttr) *model.BatchBlock {
 		id := common.NextGlobalSeqNum()
 		return model.NewBatchBlock(id, schema.Attrs(), schema.Types(), containers.Options{})
 	}

@@ -445,7 +445,7 @@ func checkTombstoneBatch(bat *batch.Batch, pkType types.Type, t *testing.T) {
 	assert.Equal(t, bat.Vecs[0].Length(), bat.Vecs[1].Length())
 }
 
-func checkInsertBatch(userBatch *containers.Batch, bat *batch.Batch, t *testing.T) {
+func checkInsertBatch(userBatch *batch.BatchWithAttr, bat *batch.Batch, t *testing.T) {
 	if bat == nil {
 		return
 	}
@@ -1479,7 +1479,7 @@ func TestChangeHandleFilterBatch2(t *testing.T) {
 			defer blk.Close()
 			blkCnt := uint16(blk.BlkCnt())
 			for i := uint16(0); i < blkCnt; i++ {
-				var view *containers.Batch
+				var view *batch.BatchWithAttr
 				err := blk.HybridScan(context.Background(), &view, i, []int{rowIDIdx, pkIdx}, common.DefaultAllocator)
 				assert.NoError(t, err)
 				defer view.Close()
@@ -2836,7 +2836,7 @@ func TestISCPExecutor5(t *testing.T) {
 	rows := 3
 	tableCount := 2
 	tableIDs := make([]uint64, tableCount)
-	bats := make([]*containers.Batch, tableCount)
+	bats := make([]*batch.BatchWithAttr, tableCount)
 	for i := 0; i < tableCount; i++ {
 
 		tableName := fmt.Sprintf("src_table_%d", i)

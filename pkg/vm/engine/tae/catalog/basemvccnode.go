@@ -19,9 +19,9 @@ import (
 	"io"
 	"unsafe"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 )
@@ -107,7 +107,7 @@ func (un *EntryMVCCNode) ApplyCommit(ts types.TS) (err error) {
 	return nil
 }
 
-func (un EntryMVCCNode) AppendObjectTuple(bat *containers.Batch, create bool) error {
+func (un EntryMVCCNode) AppendObjectTuple(bat *batch.BatchWithAttr, create bool) error {
 	if err := appendTS(bat, EntryNode_CreateAt, un.CreatedAt); err != nil {
 		return err
 	}
@@ -117,7 +117,7 @@ func (un EntryMVCCNode) AppendObjectTuple(bat *containers.Batch, create bool) er
 	return appendTS(bat, EntryNode_DeleteAt, un.DeletedAt)
 }
 
-func (un EntryMVCCNode) AppendTupleWithCommitTS(bat *containers.Batch, ts types.TS) error {
+func (un EntryMVCCNode) AppendTupleWithCommitTS(bat *batch.BatchWithAttr, ts types.TS) error {
 	createTS := un.CreatedAt
 	if createTS.Equal(&txnif.UncommitTS) {
 		createTS = ts
@@ -133,7 +133,7 @@ func (un EntryMVCCNode) AppendTupleWithCommitTS(bat *containers.Batch, ts types.
 }
 
 // appendTS appends ts to the vector named attr.
-func appendTS(bat *containers.Batch, attr string, ts types.TS) error {
+func appendTS(bat *batch.BatchWithAttr, attr string, ts types.TS) error {
 	vec := bat.GetVectorByName(attr)
 	return vector.AppendFixed(vec, ts, false, vec.MPool())
 }

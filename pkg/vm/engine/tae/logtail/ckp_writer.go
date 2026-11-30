@@ -357,7 +357,7 @@ func MockCheckpointV12(
 	dataBatch := makeRespBatchFromSchema(ObjectInfoSchema, mp)
 	tombstoneBatch := makeRespBatchFromSchema(ObjectInfoSchema, mp)
 
-	visitObjFn := func(objectEntry *catalog.ObjectEntry, dstBatch *containers.Batch, metaIdx int) error {
+	visitObjFn := func(objectEntry *catalog.ObjectEntry, dstBatch *batch.BatchWithAttr, metaIdx int) error {
 		dataStart := dstBatch.GetVectorByName(catalog.ObjectAttr_ObjectStats).Length()
 		if err := objectEntry.ForeachMVCCNodeInRange(start, end, func(node *txnbase.TxnMVCCNode) error {
 			if node.IsAborted() {
@@ -423,7 +423,7 @@ func MockCheckpointV12(
 
 func mockCheckpointV12_writeTo(
 	ctx context.Context,
-	dataBatch, tombstoneBatch *containers.Batch,
+	dataBatch, tombstoneBatch *batch.BatchWithAttr,
 	meta map[uint64]*CheckpointMeta,
 	checkpointSize int,
 	blockRows int,
@@ -446,14 +446,14 @@ func mockCheckpointV12_writeTo(
 	tombstoneIndexes := make([]blockIndexes, 0)
 	var objectSize int
 	batFn := func(
-		srcBatch *containers.Batch,
+		srcBatch *batch.BatchWithAttr,
 		dataType uint16, //5 for data, 7 for tombstone
 		indexes *[]blockIndexes,
 	) {
 		offset := 0
 		formatBatch(srcBatch)
 		var block objectio.BlockObject
-		var bat *containers.Batch
+		var bat *batch.BatchWithAttr
 		var size int
 		var blks []objectio.BlockObject
 		if objectSize > checkpointSize {
@@ -488,12 +488,8 @@ func mockCheckpointV12_writeTo(
 			schemaTypes = append(schemaTypes, uint16(dataType-2))
 			objectSize += size
 		} else {
-			split := containers.NewBatchSplitter(srcBatch, blockRows)
-			for {
-				bat, err = split.Next()
-				if err != nil {
-					break
-				}
+			for offset < srcBatch.Length() {
+				bat = srcBatch.CloneWindow(offset, min(blockRows, srcBatch.Length()-offset), mp)
 				defer bat.Close()
 				if block, size, err = writer.WriteSubBatch(containers.ToCNBatch(bat), objectio.DataMetaType(dataType)); err != nil {
 					return
@@ -618,7 +614,7 @@ func mockCheckpointV12_writeTo(
 	return
 }
 
-func prepareCNMeta(meta map[uint64]*CheckpointMeta, mp *mpool.MPool) (bat *containers.Batch) {
+func prepareCNMeta(meta map[uint64]*CheckpointMeta, mp *mpool.MPool) (bat *batch.BatchWithAttr) {
 
 	bat = makeRespBatchFromSchema(MetaSchema, mp)
 	blkInsLoc := bat.GetVectorByName(SnapshotMetaAttr_BlockInsertBatchLocation)
@@ -678,7 +674,7 @@ func prepareTNMeta(
 	objectBlocks [][]objectio.BlockObject,
 	schemaTypes [][]uint16,
 	mp *mpool.MPool,
-) (dstBatch *containers.Batch, err error) {
+) (dstBatch *batch.BatchWithAttr, err error) {
 	dstBatch = makeRespBatchFromSchema(TNMetaSchema, mp)
 	locations := dstBatch.GetVectorByName(CheckpointMetaAttr_BlockLocation)
 	schemas := dstBatch.GetVectorByName(CheckpointMetaAttr_SchemaType)

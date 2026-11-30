@@ -19,6 +19,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
@@ -121,7 +122,7 @@ func (obj *object) GetDuplicatedRows(
 func (obj *object) GetMaxRowByTS(ts types.TS) (uint32, error) {
 	panic("not support")
 }
-func (obj *object) ApplyDebugBatch(bat *containers.Batch, txn txnif.AsyncTxn) (ans []txnif.TxnEntry, err error) {
+func (obj *object) ApplyDebugBatch(bat *batch.BatchWithAttr, txn txnif.AsyncTxn) (ans []txnif.TxnEntry, err error) {
 	return
 }
 func (obj *object) Contains(

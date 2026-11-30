@@ -15,6 +15,7 @@ import (
 	"io"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/stretchr/testify/require"
@@ -38,18 +39,18 @@ func TestCollationMetadataBatchReadersRejectBeforeAllocation(t *testing.T) {
 				_, err = writeVectorV1(envelope, &wire)
 			}
 			require.NoError(t, err)
-			bat := NewBatch()
+			bat := batch.NewBatchWithAttr(0)
 			defer bat.Close()
-			var read func(io.Reader) (int64, error)
+			var read func(*batch.BatchWithAttr, io.Reader) (int64, error)
 			switch variant {
 			case "current":
-				read = bat.ReadFrom
+				read = ReadBatch
 			case "v1":
-				read = bat.ReadFromV1
+				read = ReadBatchV1
 			case "v2":
-				read = bat.ReadFromV2
+				read = ReadBatchV2
 			}
-			require.NotPanics(t, func() { _, err = read(bytes.NewReader(wire.Bytes())) })
+			require.NotPanics(t, func() { _, err = read(bat, bytes.NewReader(wire.Bytes())) })
 			require.ErrorContains(t, err, "collation")
 			require.Empty(t, bat.Vecs)
 			require.Empty(t, bat.Attrs)
@@ -85,15 +86,15 @@ func TestCollationMetadataBatchPayloadRejection(t *testing.T) {
 			payload.Bytes()[8+1+3] = 2
 			_, err = wire.Write(payload.Bytes())
 			require.NoError(t, err)
-			bat := NewBatch()
+			bat := batch.NewBatchWithAttr(0)
 			defer bat.Close()
-			read := bat.ReadFrom
+			read := ReadBatch
 			if variant == "v1" {
-				read = bat.ReadFromV1
+				read = ReadBatchV1
 			} else if variant == "v2" {
-				read = bat.ReadFromV2
+				read = ReadBatchV2
 			}
-			_, err = read(bytes.NewReader(wire.Bytes()))
+			_, err = read(bat, bytes.NewReader(wire.Bytes()))
 			require.ErrorContains(t, err, "collation")
 			require.Empty(t, bat.Vecs, "failed vector must not transfer into the batch")
 		})

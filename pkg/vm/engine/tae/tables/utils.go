@@ -18,6 +18,7 @@ import (
 	"context"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -190,7 +191,7 @@ func MakeImmuIndex(
 // appendTombstoneRow appends one tombstone row (rowID, row pkRow of pk,
 // commitTS) to a batch made by catalog.NewTombstoneBatchByPKType.
 func appendTombstoneRow(
-	bat *containers.Batch, rowID types.Rowid, pk containers.Vector, pkRow int, commitTS types.TS,
+	bat *batch.BatchWithAttr, rowID types.Rowid, pk containers.Vector, pkRow int, commitTS types.TS,
 ) error {
 	rowIDs := bat.GetVectorByName(objectio.TombstoneAttr_Rowid_Attr)
 	if err := vector.AppendFixed(rowIDs, rowID, false, rowIDs.MPool()); err != nil {

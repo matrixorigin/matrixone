@@ -18,6 +18,7 @@ import (
 	"context"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
@@ -181,8 +182,8 @@ func init() {
 	}
 }
 
-func makeRespBatchFromSchema(schema *catalog.Schema) *containers.Batch {
-	bat := containers.NewBatch()
+func makeRespBatchFromSchema(schema *catalog.Schema) *batch.BatchWithAttr {
+	bat := batch.NewBatchWithAttr(0)
 	// Types() is not used, then empty schema can also be handled here
 	typs := schema.AllTypes()
 	attrs := schema.AllNames()

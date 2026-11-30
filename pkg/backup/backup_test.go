@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
@@ -42,7 +43,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
@@ -61,7 +61,7 @@ const (
 
 func appendBatchesConcurrently(
 	t *testing.T,
-	batches []*containers.Batch,
+	batches []*batch.BatchWithAttr,
 	relation string,
 	engine *db.DB,
 ) {
@@ -744,7 +744,7 @@ func TestBackupRestoreGlobalCheckpointWithFreshWAL(t *testing.T) {
 				} else {
 					rel = source.GetRelationWithTxn(txn)
 				}
-				rows := data.CloneWindow(offset, 5)
+				rows := data.CloneWindow(offset, 5, common.DefaultAllocator)
 				defer rows.Close()
 				require.NoError(t, rel.Append(ctx, rows))
 				require.NoError(t, txn.Commit(ctx))
@@ -873,7 +873,7 @@ func TestBackupRestoreGlobalCheckpointWithFreshWAL(t *testing.T) {
 			}
 		}()
 		require.NoError(t, rel.DeleteByFilter(ctx, handle.NewEQFilter(data.Vecs[0].GetValue(0))))
-		row := data.CloneWindow(sourceRows, 1)
+		row := data.CloneWindow(sourceRows, 1, common.DefaultAllocator)
 		defer row.Close()
 		require.NoError(t, rel.Append(ctx, row))
 		require.NoError(t, txn.Commit(ctx))

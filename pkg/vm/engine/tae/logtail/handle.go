@@ -73,6 +73,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
@@ -81,7 +82,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"go.uber.org/zap"
@@ -188,10 +188,10 @@ type TableLogtailRespBuilder struct {
 	did, tid           uint64
 	dname, tname       string
 	checkpoint         string
-	dataMetaBatch      *containers.Batch
-	tombstoneMetaBatch *containers.Batch
-	dataInsBatches     map[uint32]*containers.BatchWithVersion // schema version -> data batch
-	dataDelBatches     map[uint32]*containers.BatchWithVersion
+	dataMetaBatch      *batch.BatchWithAttr
+	tombstoneMetaBatch *batch.BatchWithAttr
+	dataInsBatches     map[uint32]*batch.BatchWithAttr // schema version -> data batch
+	dataDelBatches     map[uint32]*batch.BatchWithAttr
 }
 
 func NewTableLogtailRespBuilder(ctx context.Context, ckp string, start, end types.TS, tbl *catalog.TableEntry) *TableLogtailRespBuilder {
@@ -210,8 +210,8 @@ func NewTableLogtailRespBuilder(ctx context.Context, ckp string, start, end type
 	b.dname = tbl.GetDB().GetName()
 	b.tname = tbl.GetLastestSchemaLocked(false).Name
 
-	b.dataInsBatches = make(map[uint32]*containers.BatchWithVersion)
-	b.dataDelBatches = make(map[uint32]*containers.BatchWithVersion)
+	b.dataInsBatches = make(map[uint32]*batch.BatchWithAttr)
+	b.dataDelBatches = make(map[uint32]*batch.BatchWithAttr)
 	b.dataMetaBatch = makeRespBatchFromSchema(ObjectInfoSchema, common.LogtailAllocator)
 	b.tombstoneMetaBatch = makeRespBatchFromSchema(ObjectInfoSchema, common.LogtailAllocator)
 	return b
@@ -250,7 +250,7 @@ func (b *TableLogtailRespBuilder) VisitObj(e *catalog.ObjectEntry) error {
 }
 
 func (b *TableLogtailRespBuilder) visitObjMeta(e *catalog.ObjectEntry) (bool, error) {
-	var destBatch *containers.Batch
+	var destBatch *batch.BatchWithAttr
 	if e.IsTombstone {
 		destBatch = b.tombstoneMetaBatch
 	} else {
@@ -269,7 +269,7 @@ func (b *TableLogtailRespBuilder) visitObjMeta(e *catalog.ObjectEntry) (bool, er
 }
 
 func (b *TableLogtailRespBuilder) visitObjData(e *catalog.ObjectEntry) error {
-	var destBatches map[uint32]*containers.BatchWithVersion
+	var destBatches map[uint32]*batch.BatchWithAttr
 	if e.IsTombstone {
 		destBatches = b.dataDelBatches
 	} else {
@@ -278,7 +278,7 @@ func (b *TableLogtailRespBuilder) visitObjData(e *catalog.ObjectEntry) error {
 	return tables.RangeScanInMemoryByObject(b.ctx, e, destBatches, b.start, b.end, common.LogtailAllocator)
 }
 
-func visitObject(batch *containers.Batch, entry *catalog.ObjectEntry, txnMVCCNode *txnbase.TxnMVCCNode, create bool, push bool, committs types.TS) error {
+func visitObject(batch *batch.BatchWithAttr, entry *catalog.ObjectEntry, txnMVCCNode *txnbase.TxnMVCCNode, create bool, push bool, committs types.TS) error {
 	// refer to ObjectInfoAttr for batch schema
 	if !push {
 		committs = txnMVCCNode.End
@@ -327,7 +327,7 @@ const (
 
 func (b *TableLogtailRespBuilder) BuildResp() (api.SyncLogTailResp, error) {
 	entries := make([]*api.Entry, 0)
-	tryAppendEntry := func(typ api.Entry_EntryType, kind TableRespKind, batch *containers.Batch, version uint32) error {
+	tryAppendEntry := func(typ api.Entry_EntryType, kind TableRespKind, batch *batch.BatchWithAttr, version uint32) error {
 		if batch == nil || batch.Length() == 0 {
 			return nil
 		}

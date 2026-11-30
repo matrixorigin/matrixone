@@ -17,6 +17,7 @@ package txnbase
 import (
 	"context"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -61,17 +62,17 @@ func (db *TxnDatabase) Relations() (rels []handle.Relation)                     
 func (db *TxnDatabase) MakeRelationIt() (it handle.RelationIt)                          { return }
 func (db *TxnDatabase) GetMeta() any                                                    { return nil }
 
-func (rel *TxnRelation) SimplePPString(_ common.PPLevel) string                   { return "" }
-func (rel *TxnRelation) String() string                                           { return "" }
-func (rel *TxnRelation) Close() error                                             { return nil }
-func (rel *TxnRelation) ID() uint64                                               { return 0 }
-func (rel *TxnRelation) Rows() int64                                              { return 0 }
-func (rel *TxnRelation) Size(attr string) int64                                   { return 0 }
-func (rel *TxnRelation) Schema(bool) any                                          { return nil }
-func (rel *TxnRelation) MakeObjectIt(bool) handle.ObjectIt                        { return nil }
-func (rel *TxnRelation) MakeObjectItOnSnap(bool) handle.ObjectIt                  { return nil }
-func (rel *TxnRelation) BatchDedup(containers.Vector) error                       { return nil }
-func (rel *TxnRelation) Append(ctx context.Context, data *containers.Batch) error { return nil }
+func (rel *TxnRelation) SimplePPString(_ common.PPLevel) string                      { return "" }
+func (rel *TxnRelation) String() string                                              { return "" }
+func (rel *TxnRelation) Close() error                                                { return nil }
+func (rel *TxnRelation) ID() uint64                                                  { return 0 }
+func (rel *TxnRelation) Rows() int64                                                 { return 0 }
+func (rel *TxnRelation) Size(attr string) int64                                      { return 0 }
+func (rel *TxnRelation) Schema(bool) any                                             { return nil }
+func (rel *TxnRelation) MakeObjectIt(bool) handle.ObjectIt                           { return nil }
+func (rel *TxnRelation) MakeObjectItOnSnap(bool) handle.ObjectIt                     { return nil }
+func (rel *TxnRelation) BatchDedup(containers.Vector) error                          { return nil }
+func (rel *TxnRelation) Append(ctx context.Context, data *batch.BatchWithAttr) error { return nil }
 func (rel *TxnRelation) AddDataFiles(context.Context, containers.Vector) error {
 	return nil
 }
@@ -162,6 +163,6 @@ func (blk *TxnBlock) GetByFilter(*handle.Filter) (offset uint32, err error) { re
 
 func (blk *TxnBlock) GetObject() (obj handle.Object) { return }
 
-func (blk *TxnBlock) Append(*containers.Batch, uint32) (n uint32, err error)    { return }
+func (blk *TxnBlock) Append(*batch.BatchWithAttr, uint32) (n uint32, err error) { return }
 func (blk *TxnBlock) Update(uint32, uint16, any) (err error)                    { return }
 func (blk *TxnBlock) RangeDelete(uint32, uint32, handle.DeleteType) (err error) { return }

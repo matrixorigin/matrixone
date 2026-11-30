@@ -23,6 +23,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
@@ -244,7 +245,7 @@ func (obj *aobject) GetDuplicatedRows(
 	}
 }
 
-func (obj *aobject) ApplyDebugBatch(bat *containers.Batch, txn txnif.AsyncTxn) (ans []txnif.TxnEntry, err error) {
+func (obj *aobject) ApplyDebugBatch(bat *batch.BatchWithAttr, txn txnif.AsyncTxn) (ans []txnif.TxnEntry, err error) {
 	node := obj.PinNode()
 	defer node.Unref()
 	if node.IsPersisted() {
@@ -324,7 +325,7 @@ func (obj *aobject) OnReplayAppend(node txnif.AppendNode) (err error) {
 	return
 }
 
-func (obj *aobject) OnReplayAppendPayload(bat *containers.Batch, offset uint32) (err error) {
+func (obj *aobject) OnReplayAppendPayload(bat *batch.BatchWithAttr, offset uint32) (err error) {
 	// MakeAppender returns a lightweight view and does not acquire an object
 	// reference.  Replay owns the appender only for this call, so acquire the
 	// matching reference before Close releases it.

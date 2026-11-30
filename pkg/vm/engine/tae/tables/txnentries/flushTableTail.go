@@ -24,6 +24,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
@@ -225,7 +226,7 @@ func (entry *flushTableTailEntry) collectDelsAndTransfer(
 			// empty frozen aobjects, it can not has any more deletes
 			continue
 		}
-		var bat *containers.Batch
+		var bat *batch.BatchWithAttr
 		if bat, err = tables.TombstoneRangeScanByObject(
 			ctx,
 			entry.tableEntry,

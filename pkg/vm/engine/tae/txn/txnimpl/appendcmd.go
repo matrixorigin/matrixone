@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 
@@ -53,7 +54,7 @@ func init() {
 
 type AppendCmd struct {
 	*txnbase.BaseCustomizedCmd
-	Data        *containers.Batch
+	Data        *batch.BatchWithAttr
 	Infos       []*appendInfo
 	Ts          types.TS
 	Node        *anode
@@ -66,7 +67,7 @@ func NewEmptyAppendCmd() *AppendCmd {
 	return cmd
 }
 
-func NewAppendCmd(id uint32, node *anode, data *containers.Batch, isTombstone bool) *AppendCmd {
+func NewAppendCmd(id uint32, node *anode, data *batch.BatchWithAttr, isTombstone bool) *AppendCmd {
 	impl := &AppendCmd{
 		Node:        node,
 		Infos:       node.GetAppends(),
@@ -146,7 +147,7 @@ func (c *AppendCmd) WriteTo(w io.Writer) (n int64, err error) {
 		}
 		n += sn
 	}
-	sn, err = c.Data.WriteTo(w)
+	sn, err = containers.WriteBatch(c.Data, w)
 	n += sn
 	if err != nil {
 		return n, err
@@ -186,8 +187,8 @@ func (c *AppendCmd) ReadFrom(r io.Reader) (n int64, err error) {
 		}
 		n += sn
 	}
-	c.Data = containers.NewBatch()
-	c.Data.ReadFrom(r)
+	c.Data = batch.NewBatchWithAttr(0)
+	containers.ReadBatch(c.Data, r)
 	n += sn
 	if err != nil {
 		return n, err

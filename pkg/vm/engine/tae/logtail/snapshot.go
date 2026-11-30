@@ -1540,14 +1540,14 @@ func (sm *SnapshotMeta) SaveMeta(name string, fs fileservice.FileService) (uint3
 	if len(sm.objects) == 0 && len(sm.pitr.objects) == 0 && len(sm.iscp.objects) == 0 {
 		return 0, nil
 	}
-	bat := containers.NewBatch()
-	deltaBat := containers.NewBatch()
+	bat := batch.NewBatchWithAttr(0)
+	deltaBat := batch.NewBatchWithAttr(0)
 	for i, attr := range objectInfoSchemaAttr {
 		bat.AddVector(attr, containers.MakeVector(objectInfoSchemaTypes[i], common.DebugAllocator))
 		deltaBat.AddVector(attr, containers.MakeVector(objectInfoSchemaTypes[i], common.DebugAllocator))
 	}
 	appendBatForMap := func(
-		bat *containers.Batch,
+		bat *batch.BatchWithAttr,
 		tid uint64,
 		objectMap map[objectio.Segmentid]*objectInfo) {
 		for _, entry := range objectMap {
@@ -1566,14 +1566,14 @@ func (sm *SnapshotMeta) SaveMeta(name string, fs fileservice.FileService) (uint3
 		}
 	}
 	appendBat := func(
-		bat *containers.Batch,
+		bat *batch.BatchWithAttr,
 		objects map[uint64]map[objectio.Segmentid]*objectInfo) {
 		for tid, objectMap := range objects {
 			appendBatForMap(bat, tid, objectMap)
 		}
 	}
 	appendSpecialObjects := func(
-		bat *containers.Batch,
+		bat *batch.BatchWithAttr,
 		pitrTid uint64, pitrObjects map[objectio.Segmentid]*objectInfo,
 		iscpTid uint64, iscpObjects map[objectio.Segmentid]*objectInfo) {
 		appendBatForMap(bat, pitrTid, pitrObjects)
@@ -1611,17 +1611,17 @@ func (sm *SnapshotMeta) SaveTableInfo(name string, fs fileservice.FileService) (
 	if len(sm.tables) == 0 {
 		return 0, nil
 	}
-	bat := containers.NewBatch()
-	snapTableBat := containers.NewBatch()
-	pitrTableBat := containers.NewBatch()
-	iscpTableBat := containers.NewBatch()
+	bat := batch.NewBatchWithAttr(0)
+	snapTableBat := batch.NewBatchWithAttr(0)
+	pitrTableBat := batch.NewBatchWithAttr(0)
+	iscpTableBat := batch.NewBatchWithAttr(0)
 	for i, attr := range tableInfoSchemaAttr {
 		bat.AddVector(attr, containers.MakeVector(tableInfoSchemaTypes[i], common.DebugAllocator))
 		snapTableBat.AddVector(attr, containers.MakeVector(tableInfoSchemaTypes[i], common.DebugAllocator))
 		pitrTableBat.AddVector(attr, containers.MakeVector(tableInfoSchemaTypes[i], common.DebugAllocator))
 		iscpTableBat.AddVector(attr, containers.MakeVector(tableInfoSchemaTypes[i], common.DebugAllocator))
 	}
-	appendBat := func(bat *containers.Batch, table *tableInfo) {
+	appendBat := func(bat *batch.BatchWithAttr, table *tableInfo) {
 		vector.AppendFixed[uint32](
 			bat.GetVectorByName(catalog2.SystemColAttr_AccID),
 			table.accountID, false, common.DebugAllocator)
@@ -1663,7 +1663,7 @@ func (sm *SnapshotMeta) SaveTableInfo(name string, fs fileservice.FileService) (
 	defer pitrTableBat.Close()
 	defer iscpTableBat.Close()
 
-	aObjDelTsBat := containers.NewBatch()
+	aObjDelTsBat := batch.NewBatchWithAttr(0)
 	for i, attr := range aObjectDelSchemaAttr {
 		aObjDelTsBat.AddVector(attr, containers.MakeVector(aObjectDelSchemaTypes[i], common.DebugAllocator))
 	}
@@ -1708,7 +1708,7 @@ func (sm *SnapshotMeta) SaveTableInfo(name string, fs fileservice.FileService) (
 }
 
 // General special table rebuild functions
-func (sm *SnapshotMeta) rebuildSpecialTable(ins *containers.Batch, tableInfo *specialTableInfo, tableName string) {
+func (sm *SnapshotMeta) rebuildSpecialTable(ins *batch.BatchWithAttr, tableInfo *specialTableInfo, tableName string) {
 	sm.Lock()
 	defer sm.Unlock()
 	insTIDs := vector.MustFixedColWithTypeCheck[uint64](
@@ -1724,7 +1724,7 @@ func (sm *SnapshotMeta) rebuildSpecialTable(ins *containers.Batch, tableInfo *sp
 	}
 }
 
-func (sm *SnapshotMeta) RebuildTableInfo(ins *containers.Batch) {
+func (sm *SnapshotMeta) RebuildTableInfo(ins *batch.BatchWithAttr) {
 	sm.Lock()
 	defer sm.Unlock()
 	insTIDs := vector.MustFixedColWithTypeCheck[uint64](
@@ -1771,7 +1771,7 @@ func (sm *SnapshotMeta) RebuildTableInfo(ins *containers.Batch) {
 	}
 }
 
-func (sm *SnapshotMeta) RebuildTid(ins *containers.Batch) {
+func (sm *SnapshotMeta) RebuildTid(ins *batch.BatchWithAttr) {
 	sm.Lock()
 	defer sm.Unlock()
 	insTIDs := vector.MustFixedColWithTypeCheck[uint64](
@@ -1793,15 +1793,15 @@ func (sm *SnapshotMeta) RebuildTid(ins *containers.Batch) {
 	}
 }
 
-func (sm *SnapshotMeta) RebuildPitr(ins *containers.Batch) {
+func (sm *SnapshotMeta) RebuildPitr(ins *batch.BatchWithAttr) {
 	sm.rebuildSpecialTable(ins, &sm.pitr, "Pitr")
 }
 
-func (sm *SnapshotMeta) RebuildIscp(ins *containers.Batch) {
+func (sm *SnapshotMeta) RebuildIscp(ins *batch.BatchWithAttr) {
 	sm.rebuildSpecialTable(ins, &sm.iscp, "Iscp")
 }
 
-func (sm *SnapshotMeta) RebuildAObjectDel(ins *containers.Batch) {
+func (sm *SnapshotMeta) RebuildAObjectDel(ins *batch.BatchWithAttr) {
 	sm.Lock()
 	defer sm.Unlock()
 	if ins.Length() < 1 {
@@ -1820,7 +1820,7 @@ func (sm *SnapshotMeta) RebuildAObjectDel(ins *containers.Batch) {
 }
 
 func (sm *SnapshotMeta) Rebuild(
-	ins *containers.Batch,
+	ins *batch.BatchWithAttr,
 	objects *map[uint64]map[objectio.Segmentid]*objectInfo,
 	objects2 *map[objectio.Segmentid]*objectInfo,
 	objects3 *map[objectio.Segmentid]*objectInfo,
@@ -1914,7 +1914,7 @@ func (sm *SnapshotMeta) ReadMeta(ctx context.Context, name string, fs fileservic
 		return err
 	}
 	defer release()
-	bat := containers.NewBatch()
+	bat := batch.NewBatchWithAttr(0)
 	defer bat.Close()
 	for i := range objectInfoSchemaAttr {
 		pkgVec := mobat.Vecs[i]
@@ -1941,7 +1941,7 @@ func (sm *SnapshotMeta) ReadMeta(ctx context.Context, name string, fs fileservic
 		return err
 	}
 	defer releaseDelta()
-	deltaBat := containers.NewBatch()
+	deltaBat := batch.NewBatchWithAttr(0)
 	defer deltaBat.Close()
 	for i := range objectInfoSchemaAttr {
 		pkgVec := moDeltaBat.Vecs[i]
@@ -1982,7 +1982,7 @@ func (sm *SnapshotMeta) ReadTableInfo(ctx context.Context, name string, fs files
 			return err
 		}
 		defer release()
-		bat := containers.NewBatch()
+		bat := batch.NewBatchWithAttr(0)
 		defer bat.Close()
 		if id == int(AObjectDelIdx) {
 			for i := range aObjectDelSchemaAttr {

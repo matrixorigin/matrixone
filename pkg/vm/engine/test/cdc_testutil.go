@@ -21,6 +21,7 @@ import (
 	"time"
 
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/iscp"
@@ -28,8 +29,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/test/testutil"
 	"github.com/stretchr/testify/assert"
-
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 func execSql(
@@ -70,7 +69,7 @@ func CreateDBAndTableForCNConsumerAndGetAppendData(
 	databaseName string,
 	tableName string,
 	rowCount int,
-) *containers.Batch {
+) *batch.BatchWithAttr {
 	createDBSql := fmt.Sprintf("create database if not exists %s", databaseName)
 	createTableSql := fmt.Sprintf(
 		`create table %s.%s (

@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -536,7 +537,7 @@ func TestMemoryNodeRollbackHoleVisibilityAndWriteLayout(t *testing.T) {
 
 	ctx := context.Background()
 	end := types.BuildTS(4, 0)
-	denseBatches := make(map[uint32]*containers.BatchWithVersion)
+	denseBatches := make(map[uint32]*batch.BatchWithAttr)
 	require.NoError(t, mnode.getDataWindowOnWriteSchema(ctx, denseBatches, types.TS{}, end, common.DefaultAllocator))
 	dense := denseBatches[schema.Version]
 	require.NotNil(t, dense)
@@ -544,7 +545,7 @@ func TestMemoryNodeRollbackHoleVisibilityAndWriteLayout(t *testing.T) {
 	require.Equal(t, 3, dense.Length(), "range readers only receive records with an append node")
 	require.Equal(t, int32(13), dense.Vecs[0].GetValue(2))
 
-	flushBatches := make(map[uint32]*containers.BatchWithVersion)
+	flushBatches := make(map[uint32]*batch.BatchWithAttr)
 	err = mnode.getDataWindowOnWriteSchema(
 		WithPreservePhysicalRows(ctx),
 		flushBatches,
@@ -566,7 +567,7 @@ func TestMemoryNodeRollbackHoleVisibilityAndWriteLayout(t *testing.T) {
 	// During a rolling upgrade, the TN keeps the legacy layout and marks abort
 	// holes uncommitted so old readers hide them without shifting RowID offsets.
 	rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion10)
-	legacyBatches := make(map[uint32]*containers.BatchWithVersion)
+	legacyBatches := make(map[uint32]*batch.BatchWithAttr)
 	err = mnode.getDataWindowOnWriteSchema(
 		WithPreservePhysicalRows(ctx),
 		legacyBatches,
@@ -579,7 +580,7 @@ func TestMemoryNodeRollbackHoleVisibilityAndWriteLayout(t *testing.T) {
 	require.NotNil(t, legacyBatch)
 	defer legacyBatch.Close()
 	require.NotContains(t, legacyBatch.Seqnums, uint16(objectio.SEQNUM_ABORT))
-	require.NotContains(t, legacyBatch.Nameidx, objectio.TombstoneAttr_Abort_Attr)
+	require.NotContains(t, legacyBatch.Attrs, objectio.TombstoneAttr_Abort_Attr)
 	require.Contains(t, legacyBatch.Seqnums, uint16(objectio.SEQNUM_COMMITTS))
 	require.Equal(t, 4, legacyBatch.Length())
 	legacyCommitTS := vector.MustFixedColWithTypeCheck[types.TS](
@@ -592,7 +593,7 @@ func TestMemoryNodeRollbackHoleVisibilityAndWriteLayout(t *testing.T) {
 	require.Equal(t, types.BuildTS(4, 0), legacyCommitTS[3])
 	require.Equal(t, int32(13), legacyBatch.Vecs[0].GetValue(3))
 
-	var output *containers.Batch
+	var output *batch.BatchWithAttr
 	err = mnode.Scan(
 		context.Background(),
 		&output,
@@ -761,7 +762,7 @@ func TestApplyAppendAtLockedOutOfOrder(t *testing.T) {
 			schema := catalog.MockSchema(2, 0)
 			schema.ColDefs[0].Type = tc.typ
 			mnode := &memoryNode{writeSchema: schema}
-			makeBatch := func(value any) *containers.Batch {
+			makeBatch := func(value any) *batch.BatchWithAttr {
 				bat := containers.BuildBatch(schema.AllNames(), schema.AllTypes(), containers.Options{Allocator: common.DefaultAllocator})
 				t.Cleanup(bat.Close)
 				for i, vec := range bat.Vecs {
@@ -954,8 +955,8 @@ func TestReplayAppendPayloadPreservesLegacyLogicalID(t *testing.T) {
 			meta := catalog.MockObjectEntry(table, stats, false, nil, types.BuildTS(1, 0))
 			obj := newAObject(meta, nil, false)
 			t.Cleanup(func() { obj.node.Load().Unref() })
-			makeBatch := func(id uint64, logical any, includeLogical bool) *containers.Batch {
-				bat := containers.NewBatch()
+			makeBatch := func(id uint64, logical any, includeLogical bool) *batch.BatchWithAttr {
+				bat := batch.NewBatchWithAttr(0)
 				t.Cleanup(bat.Close)
 				ids := containers.MakeVector(types.T_uint64.ToType(), common.DefaultAllocator)
 				ids.MustAppendValue(id, false)

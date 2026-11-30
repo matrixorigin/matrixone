@@ -16,11 +16,11 @@ package logtail
 
 import (
 	"fmt"
-	"sort"
 	"time"
 
 	"github.com/RoaringBitmap/roaring/v2"
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
@@ -57,12 +57,12 @@ type TxnLogtailRespBuilder struct {
 	currentPkSeqnum           uint32
 	txn                       txnif.AsyncTxn
 
-	batches []*containers.Batch
+	batches []*batch.BatchWithAttr
 
 	logtails       *[]logtail.TableLogtail
 	currentLogtail *logtail.TableLogtail
 
-	batchToClose []*containers.Batch
+	batchToClose []*batch.BatchWithAttr
 	insertBatch  *roaring.Bitmap
 }
 
@@ -70,9 +70,9 @@ func NewTxnLogtailRespBuilder(rt *dbutils.Runtime) *TxnLogtailRespBuilder {
 	logtails := make([]logtail.TableLogtail, 0)
 	return &TxnLogtailRespBuilder{
 		rt:           rt,
-		batches:      make([]*containers.Batch, batchTotalNum),
+		batches:      make([]*batch.BatchWithAttr, batchTotalNum),
 		logtails:     &logtails,
-		batchToClose: make([]*containers.Batch, 0),
+		batchToClose: make([]*batch.BatchWithAttr, 0),
 		insertBatch:  roaring.New(),
 	}
 }
@@ -131,8 +131,7 @@ func (b *TxnLogtailRespBuilder) visitObject(iobj any) {
 }
 
 func (b *TxnLogtailRespBuilder) visitAppend(ibat any, isTombstone bool) {
-	src := ibat.(*containers.BatchWithVersion)
-	// sort by seqnums
+	src := ibat.(*batch.BatchWithAttr)
 	if isTombstone {
 		b.visitAppendTombstone(src)
 	} else {
@@ -150,9 +149,9 @@ func (b *TxnLogtailRespBuilder) cloneSmall(vec containers.Vector, n int) contain
 	return cloned
 }
 
-func (b *TxnLogtailRespBuilder) visitAppendTombstone(src *containers.BatchWithVersion) {
+func (b *TxnLogtailRespBuilder) visitAppendTombstone(src *batch.BatchWithAttr) {
 
-	mybat := containers.NewBatchWithCapacity(3)
+	mybat := batch.NewBatchWithAttr(3)
 	mybat.AddVector(
 		objectio.TombstoneAttr_Rowid_Attr,
 		b.cloneSmall(src.GetVectorByName(objectio.TombstoneAttr_Rowid_Attr), src.Length()),
@@ -180,9 +179,8 @@ func (b *TxnLogtailRespBuilder) visitAppendTombstone(src *containers.BatchWithVe
 		mybat.Close()
 	}
 }
-func (b *TxnLogtailRespBuilder) visitAppendData(src *containers.BatchWithVersion) {
-	sort.Sort(src)
-	mybat := containers.NewBatchWithCapacity(int(src.NextSeqnum) + 2)
+func (b *TxnLogtailRespBuilder) visitAppendData(src *batch.BatchWithAttr) {
+	mybat := batch.NewBatchWithAttr(len(src.Seqnums) + 2)
 	mybat.AddVector(
 		catalog.PhyAddrColumnName,
 		b.cloneSmall(src.GetVectorByName(catalog.PhyAddrColumnName), src.Length()),
@@ -195,7 +193,8 @@ func (b *TxnLogtailRespBuilder) visitAppendData(src *containers.BatchWithVersion
 	}
 	mybat.AddVector(objectio.DefaultCommitTS_Attr, commitVec)
 
-	for i, seqnum := range src.Seqnums {
+	for _, i := range columnsBySeqnum(src.Seqnums) {
+		seqnum := src.Seqnums[i]
 		if seqnum >= objectio.SEQNUM_UPPER {
 			continue
 		}

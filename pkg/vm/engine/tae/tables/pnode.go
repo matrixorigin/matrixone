@@ -20,6 +20,7 @@ import (
 
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -89,7 +90,7 @@ func (node *persistedNode) GetDuplicatedRows(
 
 func (node *persistedNode) GetDataWindow(
 	readSchema *catalog.Schema, colIdxes []int, from, to uint32, mp *mpool.MPool,
-) (bat *containers.Batch, err error) {
+) (bat *batch.BatchWithAttr, err error) {
 	panic("to be implemented")
 }
 
@@ -97,7 +98,7 @@ func (node *persistedNode) IsPersisted() bool { return true }
 
 func (node *persistedNode) Scan(
 	ctx context.Context,
-	bat **containers.Batch,
+	bat **batch.BatchWithAttr,
 	txn txnif.TxnReader,
 	readSchema *catalog.Schema,
 	blkID uint16,
@@ -131,9 +132,9 @@ func (node *persistedNode) Scan(
 	}
 	// TODO: check visibility
 	if *bat == nil {
-		*bat = containers.NewBatch()
+		*bat = batch.NewBatchWithAttr(0)
 		(*bat).Deletes = deletes
-		(*bat).DataRelease = release
+		(*bat).SetRelease(release)
 		for i, idx := range colIdxes {
 			var attr string
 			if idx == objectio.SEQNUM_COMMITTS {
@@ -217,7 +218,7 @@ func (node *persistedNode) Scan(
 			// vector from the first block may be const; convert it to a
 			// regular vector so Extend (which panics on const dest) works.
 			if destVec := (*bat).GetVectorByName(attr); destVec.IsConst() {
-				destIdx := (*bat).Nameidx[attr]
+				destIdx := (*bat).ColumnIndex(attr)
 				constInner := destVec
 				length := constInner.Length()
 				newInner := vector.NewVec(*constInner.GetType(), mp)
@@ -280,7 +281,7 @@ func (node *persistedNode) CollectObjectTombstoneInRange(
 	ctx context.Context,
 	start, end types.TS,
 	objID *types.Objectid,
-	bat **containers.Batch,
+	bat **batch.BatchWithAttr,
 	mp *mpool.MPool,
 	vpool *containers.VectorPool,
 ) (err error) {

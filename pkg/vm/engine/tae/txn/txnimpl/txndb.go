@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -113,7 +114,7 @@ func (db *txnDB) BatchDedup(id uint64, pk containers.Vector) (err error) {
 	return table.DoBatchDedup(pk)
 }
 
-func (db *txnDB) Append(ctx context.Context, id uint64, bat *containers.Batch) error {
+func (db *txnDB) Append(ctx context.Context, id uint64, bat *batch.BatchWithAttr) error {
 	table, err := db.getOrSetTable(id)
 	if err != nil {
 		return err

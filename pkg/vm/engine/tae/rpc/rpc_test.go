@@ -383,7 +383,7 @@ func TestHandleCommitImportsMultipleObjects(t *testing.T) {
 		require.Equal(t, blocksPerObject, meta.BlockCnt())
 		for block := 0; block < meta.BlockCnt(); block++ {
 			func() {
-				var view *containers.Batch
+				var view *batch.BatchWithAttr
 				err := obj.HybridScan(ctx, &view, uint16(block), []int{0, 1}, common.DefaultAllocator)
 				if view != nil {
 					defer view.Close()
@@ -483,7 +483,7 @@ func TestApplyDeltaloc(t *testing.T) {
 		rowIDVec.MustAppendValue(objectio.NewRowid(&id.BlockID, offset), false)
 		pkVec := containers.MakeVector(schema.GetPrimaryKey().GetType(), common.DefaultAllocator)
 		pkVec.MustAppendValue(val, false)
-		bat := containers.NewBatch()
+		bat := batch.NewBatchWithAttr(0)
 		bat.AddVector(objectio.TombstoneAttr_Rowid_Attr, rowIDVec)
 		bat.AddVector(schema.GetPrimaryKey().GetName(), pkVec)
 		insertEntry, err := makePBEntry(DELETE, dbID, tid, "db", schema.Name, "", containers.ToCNBatch(bat), bat.Attrs)
@@ -603,7 +603,7 @@ func TestApplyDeltaloc(t *testing.T) {
 			blk := it.GetObject()
 			meta := blk.GetMeta().(*catalog.ObjectEntry)
 			for j := 0; j < blk.BlkCnt(); j++ {
-				var view *containers.Batch
+				var view *batch.BatchWithAttr
 				blkID := objectio.NewBlockidWithObjectID(meta.ID(), uint16(j))
 				err := tables.HybridScanByBlock(ctx, meta.GetTable(), txn0, &view, schema, []int{def.Idx}, &blkID, common.DefaultAllocator)
 				assert.NoError(t, err)

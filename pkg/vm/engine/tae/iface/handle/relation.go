@@ -18,6 +18,7 @@ import (
 	"context"
 	"io"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -49,7 +50,7 @@ type Relation interface {
 	DeleteByFilter(ctx context.Context, filter *Filter) error
 
 	BatchDedup(col containers.Vector) error
-	Append(ctx context.Context, data *containers.Batch) error
+	Append(ctx context.Context, data *batch.BatchWithAttr) error
 	AddDataFiles(ctx context.Context, stats containers.Vector) error
 
 	GetMeta() any

@@ -207,3 +207,17 @@ func TestApproxSize(t *testing.T) {
 	}
 	t.Log(approxSize(svec), sizeCnt)
 }
+
+// Mutating a read-only vector fails instead of copying it.
+func TestMutatingReadOnlyPanics(t *testing.T) {
+	mp := mpool.MustNewZero()
+	owner := vector.NewVec(types.T_int32.ToType(), mp)
+	defer owner.Free(mp)
+	require.NoError(t, vector.AppendFixed(owner, int32(1), false, mp))
+	view, err := owner.Window(0, 1)
+	require.NoError(t, err)
+	require.Panics(t, func() { view.MustAppendValue(int32(2), false) })
+	require.Panics(t, func() { UpdateValue(view, uint32(0), int32(2), false, view.MPool()) })
+	require.Error(t, view.ShrinkByRows([]int64{0}, view.MPool()))
+	require.Equal(t, int32(1), owner.GetValue(0), "the owner is untouched")
+}

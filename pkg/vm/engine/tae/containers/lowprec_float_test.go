@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/stretchr/testify/require"
@@ -28,7 +29,7 @@ import (
 // float4 columns as an append command does and reads it back as WAL replay does.
 func TestLowPrecisionFloatBatchWALRoundTrip(t *testing.T) {
 	mp := mpool.MustNewZero()
-	bat := NewBatch()
+	bat := batch.NewBatchWithAttr(0)
 	defer bat.Close()
 	id := MakeVector(types.T_int32.ToType(), mp)
 	id.MustAppendValue(int32(1), false)
@@ -51,15 +52,15 @@ func TestLowPrecisionFloatBatchWALRoundTrip(t *testing.T) {
 		bat.AddVector(name, vec)
 	}
 	var buf bytes.Buffer
-	_, err := bat.WriteTo(&buf)
+	_, err := WriteBatch(bat, &buf)
 	require.NoError(t, err)
-	got := NewBatch()
+	got := batch.NewBatchWithAttr(0)
 	defer got.Close()
-	_, err = got.ReadFrom(bytes.NewReader(buf.Bytes()))
+	_, err = ReadBatch(got, bytes.NewReader(buf.Bytes()))
 	require.NoError(t, err)
 	require.Equal(t, bat.Attrs, got.Attrs)
 	require.Len(t, got.Vecs, len(bat.Vecs))
-	w := got.CloneWindow(1, 1)
+	w := got.CloneWindow(1, 1, mp)
 	defer w.Close()
 	for i, name := range got.Attrs {
 		require.Equal(t, bat.Vecs[i].GetType().Oid, got.Vecs[i].GetType().Oid, name)

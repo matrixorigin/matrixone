@@ -19,8 +19,8 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
@@ -105,7 +105,7 @@ func (pc PrepareCase) GetSchema(t *testing.T) *catalog.Schema {
 	return schema
 }
 
-func (pc PrepareCase) GetBatch(t *testing.T) *containers.Batch {
+func (pc PrepareCase) GetBatch(t *testing.T) *batch.BatchWithAttr {
 	schema := pc.GetSchema(t)
 	bat := testutils.MockSchemaBatch(schema, pc.batchSize)
 	return bat

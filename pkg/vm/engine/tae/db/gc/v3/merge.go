@@ -204,8 +204,8 @@ func MergeCheckpoint(
 	return
 }
 
-func makeBatchFromSchema(schema *catalog.Schema) *containers.Batch {
-	bat := containers.NewBatch()
+func makeBatchFromSchema(schema *catalog.Schema) *batch.BatchWithAttr {
+	bat := batch.NewBatchWithAttr(0)
 	// Types() is not used, then empty schema can also be handled here
 	typs := schema.AllTypes()
 	attrs := schema.AllNames()

@@ -17,6 +17,7 @@ package logtail
 import (
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
@@ -27,15 +28,12 @@ import (
 )
 
 func TestV9RollbackSentinelDoesNotReachTombstoneLogtail(t *testing.T) {
-	src := &containers.BatchWithVersion{
-		Batch: containers.NewBatchWithCapacity(4),
-		Seqnums: []uint16{
-			objectio.TombstoneAttr_Rowid_SeqNum,
-			objectio.TombstoneAttr_PK_SeqNum,
-			objectio.SEQNUM_ROWID,
-			objectio.SEQNUM_COMMITTS,
-		},
-		NextSeqnum: 2,
+	src := batch.NewBatchWithAttr(4)
+	src.Seqnums = []uint16{
+		objectio.TombstoneAttr_Rowid_SeqNum,
+		objectio.TombstoneAttr_PK_SeqNum,
+		objectio.SEQNUM_ROWID,
+		objectio.SEQNUM_COMMITTS,
 	}
 	defer src.Close()
 

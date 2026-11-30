@@ -16,6 +16,7 @@ package containers
 
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
@@ -30,13 +31,8 @@ func MakeVector(typ types.Type, mp *mpool.MPool) (vec Vector) {
 
 func BuildBatchWithPool(
 	attrs []string, colTypes []types.Type, capacity int, pool *VectorPool,
-) *Batch {
-	bat := &Batch{
-		Attrs:   make([]string, 0, len(attrs)),
-		Nameidx: make(map[string]int, len(attrs)),
-		Vecs:    make([]Vector, 0, len(attrs)),
-		Pool:    pool,
-	}
+) *batch.BatchWithAttr {
+	bat := batch.NewBatchWithAttr(len(attrs))
 	for i, attr := range attrs {
 		vec := pool.GetVector(&colTypes[i])
 		if capacity > 0 {
@@ -49,12 +45,8 @@ func BuildBatchWithPool(
 	return bat
 }
 
-func BuildBatch(attrs []string, colTypes []types.Type, opts Options) *Batch {
-	bat := &Batch{
-		Attrs:   make([]string, 0, len(attrs)),
-		Nameidx: make(map[string]int, len(attrs)),
-		Vecs:    make([]Vector, 0, len(attrs)),
-	}
+func BuildBatch(attrs []string, colTypes []types.Type, opts Options) *batch.BatchWithAttr {
+	bat := batch.NewBatchWithAttr(len(attrs))
 	for i, attr := range attrs {
 		vec := MakeVector(colTypes[i], opts.Allocator)
 		if opts.Capacity > 0 {
@@ -65,12 +57,4 @@ func BuildBatch(attrs []string, colTypes []types.Type, opts Options) *Batch {
 		bat.AddVector(attr, vec)
 	}
 	return bat
-}
-
-func NewEmptyBatch() *Batch {
-	return &Batch{
-		Attrs:   make([]string, 0),
-		Vecs:    make([]Vector, 0),
-		Nameidx: make(map[string]int),
-	}
 }

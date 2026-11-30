@@ -18,6 +18,7 @@ import (
 	"context"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	cnvector "github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -31,7 +32,7 @@ import (
 // which belongs to txn's workspace and can be appended data into.
 type anode struct {
 	*baseNode
-	data        *containers.Batch
+	data        *batch.BatchWithAttr
 	rows        uint32
 	appends     []*appendInfo
 	isTombstone bool
@@ -93,11 +94,11 @@ func (n *anode) Close() (err error) {
 	return
 }
 
-func (n *anode) PrepareAppend(data *containers.Batch, offset uint32) uint32 {
+func (n *anode) PrepareAppend(data *batch.BatchWithAttr, offset uint32) uint32 {
 	return uint32(data.Length()) - offset
 }
 
-func (n *anode) Append(data *containers.Batch, offset uint32) (an uint32, err error) {
+func (n *anode) Append(data *batch.BatchWithAttr, offset uint32) (an uint32, err error) {
 	schema := n.table.GetLocalSchema(n.isTombstone)
 	if n.data == nil {
 		capacity := data.Length() - int(offset)
@@ -180,6 +181,16 @@ func (n *anode) FillPhyAddrColumn(startRow, length uint32) (err error) {
 	return
 }
 
+// dataWithSeqnums is a view of the node's data that also carries its columns'
+// seqnums. It owns nothing.
+func (n *anode) dataWithSeqnums(isTombstone bool) *batch.BatchWithAttr {
+	view := batch.NewBatchWithAttr(0)
+	view.Vecs = n.data.Vecs
+	view.Attrs = n.data.Attrs
+	view.Seqnums = n.table.GetLocalSchema(isTombstone).AllSeqnums()
+	return view
+}
+
 func (n *anode) Compact() {
 	if n.data == nil {
 		return
@@ -194,7 +205,7 @@ func (n *anode) GetValue(col int, row uint32) (any, bool, error) {
 }
 
 func (n *anode) RangeDelete(start, end uint32) error {
-	n.data.RangeDelete(int(start), int(end+1))
+	n.data.RangeDelete(int(start), int(end+1), common.DefaultAllocator)
 	return nil
 }
 
@@ -211,7 +222,7 @@ func (n *anode) PrintDeletes() string {
 
 func (n *anode) WindowColumn(start, end uint32, pos int) (vec containers.Vector, err error) {
 	data := n.data
-	deletes := data.WindowDeletes(int(start), int(end-start), false)
+	deletes := data.WindowDeletes(int(start), int(end-start))
 	if deletes != nil {
 		defer deletes.Free()
 		src := data.Vecs[pos]
@@ -227,10 +238,10 @@ func (n *anode) WindowColumn(start, end uint32, pos int) (vec containers.Vector,
 	return data.Vecs[pos].Window(int(start), int(end))
 }
 
-func (n *anode) Window(start, end uint32) (bat *containers.Batch, err error) {
+func (n *anode) Window(start, end uint32) (bat *batch.BatchWithAttr, err error) {
 	data := n.data
 	if data.HasDelete() {
-		bat = data.CloneWindow(int(start), int(end-start))
+		bat = data.CloneWindow(int(start), int(end-start), common.DefaultAllocator)
 		bat.Compact()
 	} else {
 		bat = data.Window(int(start), int(end-start))
@@ -238,9 +249,9 @@ func (n *anode) Window(start, end uint32) (bat *containers.Batch, err error) {
 	return
 }
 
-func (n *anode) Scan(ctx context.Context, bat **containers.Batch, colIdxes []int, mp *mpool.MPool) error {
+func (n *anode) Scan(ctx context.Context, bat **batch.BatchWithAttr, colIdxes []int, mp *mpool.MPool) error {
 	if *bat == nil {
-		newBat := containers.NewBatch()
+		newBat := batch.NewBatchWithAttr(0)
 		for _, colIdx := range colIdxes {
 			orig := n.data.Vecs[colIdx]
 			attr := n.data.Attrs[colIdx]

@@ -20,6 +20,7 @@ import (
 	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	apipb "github.com/matrixorigin/matrixone/pkg/pb/api"
 
@@ -164,7 +165,7 @@ func (h *txnRelation) BatchDedup(col containers.Vector) error {
 	return h.Txn.GetStore().BatchDedup(h.table.entry.GetDB().ID, h.table.entry.GetID(), col)
 }
 
-func (h *txnRelation) Append(ctx context.Context, data *containers.Batch) error {
+func (h *txnRelation) Append(ctx context.Context, data *batch.BatchWithAttr) error {
 	if !h.table.GetLocalSchema(false).IsSameColumns(h.table.GetMeta().GetLastestSchemaLocked(false)) {
 		return moerr.NewInternalErrorNoCtx("schema changed, please rollback and retry")
 	}
@@ -263,7 +264,7 @@ func (h *txnRelation) UpdateByFilter(ctx context.Context, filter *handle.Filter,
 	if err = vector.AppendAny(pkVec, pkVal, false, pkVec.MPool()); err != nil {
 		return err
 	}
-	bat := containers.NewBatch()
+	bat := batch.NewBatchWithAttr(0)
 	defer bat.Close()
 	for _, def := range schema.ColDefs {
 		if def.IsPhyAddr() {

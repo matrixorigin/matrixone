@@ -18,9 +18,9 @@ import (
 	"context"
 	"slices"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 )
 
@@ -138,7 +138,7 @@ func (appender *objectAppender) ReserveAppend(offset, rows uint32) {
 	}
 }
 func (appender *objectAppender) ReplayAppend(
-	bat *containers.Batch,
+	bat *batch.BatchWithAttr,
 	txn txnif.AsyncTxn) (from int, err error) {
 	if from, err = appender.ApplyAppend(bat, txn); err != nil {
 		return
@@ -148,7 +148,7 @@ func (appender *objectAppender) ReplayAppend(
 	return
 }
 func (appender *objectAppender) ApplyAppend(
-	bat *containers.Batch,
+	bat *batch.BatchWithAttr,
 	txn txnif.AsyncTxn) (from int, err error) {
 	n := appender.obj.PinNode()
 	defer n.Unref()
@@ -173,7 +173,7 @@ func (appender *objectAppender) ApplyAppend(
 }
 
 func (appender *objectAppender) ApplyAppendAt(
-	bat *containers.Batch,
+	bat *batch.BatchWithAttr,
 	offset uint32,
 	txn txnif.AsyncTxn,
 ) (err error) {

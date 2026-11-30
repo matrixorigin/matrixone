@@ -21,6 +21,7 @@ import (
 	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/tidwall/btree"
@@ -293,15 +294,15 @@ func (blk *TimedSliceBlock[R]) Close() {
 }
 
 type BatchBlock struct {
-	*containers.Batch
+	*batch.BatchWithAttr
 	ID uint64
 }
 
 func NewBatchBlock(id uint64, attrs []string, colTypes []types.Type, opts containers.Options) *BatchBlock {
 	bat := containers.BuildBatch(attrs, colTypes, opts)
 	block := &BatchBlock{
-		Batch: bat,
-		ID:    id,
+		BatchWithAttr: bat,
+		ID:            id,
 	}
 	return block
 }

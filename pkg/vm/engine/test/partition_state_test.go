@@ -28,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
@@ -94,7 +95,7 @@ func Test_Append(t *testing.T) {
 
 	var wg sync.WaitGroup
 	now := time.Now()
-	doAppend := func(b *containers.Batch) func() {
+	doAppend := func(b *batch.BatchWithAttr) func() {
 		return func() {
 			defer wg.Done()
 

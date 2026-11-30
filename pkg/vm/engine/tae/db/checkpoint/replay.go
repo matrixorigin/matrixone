@@ -530,7 +530,7 @@ func MergeCkpMeta(
 			closeCB()
 		}
 	}()
-	bat := containers.NewBatch()
+	bat := batch.NewBatchWithAttr(0)
 	defer bat.Close()
 	colNames := CheckpointSchema.Attrs()
 	colTypes := CheckpointSchema.Types()
@@ -586,7 +586,7 @@ func MergeCkpMeta(
 	return name, err
 }
 
-func ReplayCheckpointEntries(bat *containers.Batch, checkpointVersion int) (entries []*CheckpointEntry, maxGlobalEnd types.TS) {
+func ReplayCheckpointEntries(bat *batch.BatchWithAttr, checkpointVersion int) (entries []*CheckpointEntry, maxGlobalEnd types.TS) {
 	entries = make([]*CheckpointEntry, bat.Length())
 	for i := 0; i < bat.Length(); i++ {
 		start := bat.GetVectorByName(CheckpointAttr_StartTS).GetValue(i).(types.TS)

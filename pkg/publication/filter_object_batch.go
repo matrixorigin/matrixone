@@ -205,7 +205,7 @@ func convertObjectToBatch(
 	snapshotTS types.TS,
 	localFS fileservice.FileService,
 	mp *mpool.MPool,
-) (*containers.Batch, error) {
+) (*batch.BatchWithAttr, error) {
 	decompressedMetaBytes, err := readObjectMetadataBytes(ctx, objectContent, stats)
 	if err != nil {
 		return nil, err
@@ -216,7 +216,7 @@ func convertObjectToBatch(
 	dataMeta := meta.MustGetMeta(objectio.SchemaData)
 	blkCnt := dataMeta.BlockCount()
 	if blkCnt == 0 {
-		return containers.NewBatch(), nil
+		return batch.NewBatchWithAttr(0), nil
 	}
 
 	// Reserve space for the commit and abort columns of appendable objects.
@@ -310,7 +310,7 @@ func convertObjectToBatch(
 	}
 
 	// Step 5: Create batch with columns
-	bat := containers.NewBatch()
+	bat := batch.NewBatchWithAttr(0)
 	for i, vec := range vecs {
 		var attr string
 		if cols[i] == objectio.SEQNUM_COMMITTS {
@@ -331,10 +331,10 @@ func convertObjectToBatch(
 // the snapshot, including rows whose persisted abort marker is set.
 func filterBatchBySnapshotTS(
 	ctx context.Context,
-	bat *containers.Batch,
+	bat *batch.BatchWithAttr,
 	snapshotTS types.TS,
 	mp *mpool.MPool,
-) (*containers.Batch, []uint32, error) {
+) (*batch.BatchWithAttr, []uint32, error) {
 	if bat == nil {
 		return nil, nil, nil
 	}
@@ -353,7 +353,7 @@ func filterBatchBySnapshotTS(
 	// Get commit TS values
 	commitTSs := vector.MustFixedColWithTypeCheck[types.TS](commitTSVec)
 	var aborts []bool
-	if abortPos, ok := bat.Nameidx[objectio.TombstoneAttr_Abort_Attr]; ok {
+	if abortPos := bat.ColumnIndex(objectio.TombstoneAttr_Abort_Attr); abortPos >= 0 {
 		abortVec := bat.Vecs[abortPos]
 		if abortVec.GetType().Oid != types.T_bool {
 			return nil, nil, moerr.NewInternalErrorf(ctx, "abort column has invalid type")
@@ -414,7 +414,7 @@ func filterBatchBySnapshotTS(
 // Also returns rowOffsetMap: maps original rowoffset to new rowoffset after sorting
 func createObjectFromBatch(
 	ctx context.Context,
-	bat *containers.Batch,
+	bat *batch.BatchWithAttr,
 	originalRowOffsets []uint32,
 	originalStats *objectio.ObjectStats,
 	snapshotTS types.TS,

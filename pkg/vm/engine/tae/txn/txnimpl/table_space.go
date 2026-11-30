@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -398,7 +399,7 @@ func (space *tableSpace) CloseAppends() {
 }
 
 // Append appends batch of data into anode.
-func (space *tableSpace) Append(data *containers.Batch) (dur float64, err error) {
+func (space *tableSpace) Append(data *batch.BatchWithAttr) (dur float64, err error) {
 	if space.appendable == nil {
 		space.registerANode()
 	}
@@ -544,13 +545,13 @@ func (space *tableSpace) BatchDedup(key containers.Vector) error {
 }
 
 func (space *tableSpace) Scan(
-	ctx context.Context, bat **containers.Batch, colIdxes []int, mp *mpool.MPool,
+	ctx context.Context, bat **batch.BatchWithAttr, colIdxes []int, mp *mpool.MPool,
 ) error {
 	return space.node.Scan(ctx, bat, colIdxes, mp)
 }
 
 func (space *tableSpace) HybridScan(
-	ctx context.Context, bat **containers.Batch, colIdxes []int, mp *mpool.MPool,
+	ctx context.Context, bat **batch.BatchWithAttr, colIdxes []int, mp *mpool.MPool,
 ) error {
 	if err := space.node.Scan(ctx, bat, colIdxes, mp); err != nil {
 		return err

@@ -355,7 +355,7 @@ func clusterTaeIssueRow(i int) clusterByTaeRow {
 
 // clusterByIssueTaeBatches retains the reported predicate boundaries in a 64-row dataset
 // into append batches (10 x 10,000 rows) in the reported shuffled order.
-func clusterByIssueTaeBatches(t *testing.T, total int) []*taeContainers.Batch {
+func clusterByIssueTaeBatches(t *testing.T, total int) []*batch.BatchWithAttr {
 	t.Helper()
 
 	order := make([]int, total)
@@ -372,7 +372,7 @@ func clusterByIssueTaeBatches(t *testing.T, total int) []*taeContainers.Batch {
 
 	packer := types.NewPacker()
 	defer packer.Close()
-	batches := make([]*taeContainers.Batch, 0, (total+9999)/10000)
+	batches := make([]*batch.BatchWithAttr, 0, (total+9999)/10000)
 	for start := 0; start < total; start += 10000 {
 		end := start + 10000
 		if end > total {
@@ -438,12 +438,12 @@ func clusterBySpecTaeBatch(
 	packer *types.Packer,
 	rows []clusterByTaeRow,
 	fakePkBase uint64,
-) *taeContainers.Batch {
+) *batch.BatchWithAttr {
 	t.Helper()
 
 	cbType := types.T_varchar.ToType()
 	cbType.Width = 65535
-	bat := taeContainers.NewBatch()
+	bat := batch.NewBatchWithAttr(0)
 	newVec := func(typ types.Type) taeContainers.Vector {
 		return taeContainers.MakeVector(typ, taeCommon.DefaultAllocator)
 	}
@@ -510,10 +510,10 @@ func shuffleClusterOrder(order []int) {
 // churnTaeBatch builds one small single-column batch for a second table
 // whose writes and flush recycle TAE's pooled buffers while the first
 // table's replay state is held in memory.
-func churnTaeBatch(t *testing.T, rows int) *taeContainers.Batch {
+func churnTaeBatch(t *testing.T, rows int) *batch.BatchWithAttr {
 	t.Helper()
 
-	bat := taeContainers.NewBatch()
+	bat := batch.NewBatchWithAttr(0)
 	vec := taeContainers.MakeVector(types.T_int32.ToType(), taeCommon.DefaultAllocator)
 	for i := 0; i < rows; i++ {
 		vec.MustAppendValue(int32(i), false)

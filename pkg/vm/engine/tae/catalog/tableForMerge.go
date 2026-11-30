@@ -131,7 +131,7 @@ func (t TNTombstoneItem) ForeachRowid(
 	reuseBatch any,
 	each func(rowid types.Rowid, isNull bool, rowIdx int) error,
 ) error {
-	bufferBatch := reuseBatch.(*containers.Batch)
+	bufferBatch := reuseBatch.(*batch.BatchWithAttr)
 
 	obj := t.GetObjectData()
 	for blk := range t.BlockCnt() {

@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -88,7 +89,7 @@ func TestCopyBackupTableIDHistory(t *testing.T) {
 			// index interpretation. Real history ranges are covered by the restore
 			// regression; only the durable metadata format is needed here.
 			func() {
-				meta := containers.NewBatch()
+				meta := batch.NewBatchWithAttr(0)
 				defer meta.Close()
 				values := []any{
 					types.TS{}, predecessorEnd, []byte(nil), tc.entryType != checkpoint.ET_Global,

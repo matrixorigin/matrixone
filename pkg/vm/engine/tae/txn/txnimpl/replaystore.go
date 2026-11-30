@@ -224,7 +224,7 @@ func (store *replayTxnStore) replayAppendData(cmd *AppendCmd, observer wal.Repla
 			continue
 		}
 		start := info.GetSrcOff()
-		bat := data.CloneWindow(int(start), int(info.GetSrcLen()))
+		bat := data.CloneWindow(int(start), int(info.GetSrcLen()), common.DefaultAllocator)
 		bat.Compact()
 		defer bat.Close()
 		if err = blk.GetObjectData().OnReplayAppendPayload(bat, info.GetDestOff()); err != nil || sarg != "" {

@@ -28,6 +28,7 @@ import (
 
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -37,7 +38,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 )
 
@@ -660,7 +660,7 @@ func (s *Schema) Marshal() (buf []byte, err error) {
 }
 
 // readReplayColumn copies a catalog row before the scanner releases its block.
-func (s *Schema) readReplayColumn(bat *containers.Batch, row int) error {
+func (s *Schema) readReplayColumn(bat *batch.BatchWithAttr, row int) error {
 	def := new(ColDef)
 	def.Name = replayString(bat, pkgcatalog.SystemColAttr_Name, row)
 	if err := types.Decode(replayBytes(bat, pkgcatalog.SystemColAttr_Type, row), &def.Type); err != nil {

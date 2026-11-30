@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
@@ -121,7 +122,7 @@ func TestTxn1(t *testing.T) {
 	}
 	var wg sync.WaitGroup
 	now := time.Now()
-	doAppend := func(b *containers.Batch) func() {
+	doAppend := func(b *batch.BatchWithAttr) func() {
 		return func() {
 			defer wg.Done()
 			txn, _ := db.StartTxn(nil)
@@ -407,7 +408,7 @@ func TestTxn6(t *testing.T) {
 			for it.Next() {
 				obj := it.GetObject()
 				for j := 0; j < obj.BlkCnt(); j++ {
-					var view *containers.Batch
+					var view *batch.BatchWithAttr
 					err := obj.HybridScan(ctx, &view, uint16(j), []int{schema.ColDefs[3].Idx}, common.DefaultAllocator)
 					assert.Nil(t, err)
 					defer view.Close()
@@ -507,7 +508,7 @@ func TestFlushAblkMerge(t *testing.T) {
 		for it.Next() {
 			blk := it.GetObject()
 			for j := 0; j < blk.BlkCnt(); j++ {
-				var view *containers.Batch
+				var view *batch.BatchWithAttr
 				blk.HybridScan(ctx, &view, uint16(j), []int{3, schema.GetSingleSortKeyIdx()}, common.DefaultAllocator)
 				assert.NotNil(t, view)
 				defer view.Close()
@@ -610,7 +611,7 @@ func TestCompaction1(t *testing.T) {
 		for it.Next() {
 			blk := it.GetObject()
 			for j := 0; j < blk.BlkCnt(); j++ {
-				var view *containers.Batch
+				var view *batch.BatchWithAttr
 				blk.Scan(ctx, &view, uint16(j), []int{3}, common.DefaultAllocator)
 				assert.NotNil(t, view)
 				view.Close()
@@ -635,7 +636,7 @@ func TestCompaction1(t *testing.T) {
 		for it.Next() {
 			blk := it.GetObject()
 			for j := 0; j < blk.BlkCnt(); j++ {
-				var view *containers.Batch
+				var view *batch.BatchWithAttr
 				blk.Scan(ctx, &view, uint16(0), []int{3}, common.DefaultAllocator)
 				assert.NotNil(t, view)
 				view.Close()
@@ -683,7 +684,7 @@ func TestCompaction2(t *testing.T) {
 		for it.Next() {
 			blk := it.GetObject()
 			for j := 0; j < blk.BlkCnt(); j++ {
-				var view *containers.Batch
+				var view *batch.BatchWithAttr
 				blk.Scan(ctx, &view, uint16(j), []int{3}, common.DefaultAllocator)
 				assert.NotNil(t, view)
 				view.Close()
@@ -702,7 +703,7 @@ func TestCompaction2(t *testing.T) {
 		for it.Next() {
 			blk := it.GetObject()
 			for j := 0; j < blk.BlkCnt(); j++ {
-				var view *containers.Batch
+				var view *batch.BatchWithAttr
 				blk.Scan(ctx, &view, uint16(j), []int{3}, common.DefaultAllocator)
 				assert.NotNil(t, view)
 				view.Close()

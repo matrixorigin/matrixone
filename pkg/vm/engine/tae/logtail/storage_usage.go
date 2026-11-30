@@ -35,7 +35,6 @@ import (
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/tidwall/btree"
 	"go.uber.org/zap"
 )
@@ -614,7 +613,7 @@ func (m *TNUsageMemo) EstablishFromCKPs() {
 
 // the returned order:
 // [account_id_vec, db_id_vec, tbl_id_vec, size_vec]
-func getStorageUsageBatVectors(bat *containers.Batch) []*vector.Vector {
+func getStorageUsageBatVectors(bat *batch.BatchWithAttr) []*vector.Vector {
 	accIDVec := bat.GetVectorByName(pkgcatalog.SystemColAttr_AccID)
 	dbIDVec := bat.GetVectorByName(SnapshotAttr_DBID)
 	tblIDVec := bat.GetVectorByName(SnapshotAttr_TID)

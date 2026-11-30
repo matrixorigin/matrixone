@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	apipb "github.com/matrixorigin/matrixone/pkg/pb/api"
 
@@ -893,7 +894,7 @@ func TestConcurrentDedupSamePK(t *testing.T) {
 
 	const txnCount = 16
 	txns := make([]txnif.AsyncTxn, txnCount)
-	batches := make([]*containers.Batch, txnCount)
+	batches := make([]*batch.BatchWithAttr, txnCount)
 	for i := range txns {
 		txns[i], err = mgr.StartTxn(nil)
 		require.NoError(t, err)
