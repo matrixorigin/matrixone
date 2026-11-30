@@ -16,6 +16,7 @@ const fixture = JSON.parse(execFileSync('python3',
 test('the protected caller and both worker routes agree with the pinned selector', () => {
   const entry = workflow('entrypoint.yaml');
   const worker = workflow('coverage-standby-worker.yaml');
+  assert.match(entry, /^on:\n  pull_request_target:/m);
   assert.match(entry, /branches: \[ main, 4\.2-dev,/);
   const allowed = Object.fromEntries([...worker.matchAll(/contains\(fromJSON\('([^']+)'\), fromJSON\(inputs.ticket\)\.(site|scale_set)\)/g)]
     .map(([, list, field]) => [field, JSON.parse(list).sort()]));

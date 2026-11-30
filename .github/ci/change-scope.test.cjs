@@ -227,9 +227,28 @@ function workflowJobs(filename) {
 
 const entrypointJobs = () => workflowJobs('entrypoint.yaml');
 
-test('Coverage opts in only for the 4.2-dev base and pins both worker routes to the dispatcher revision', () => {
+test('the default-branch workflow dispatches Coverage for main and 4.2-dev PRs', () => {
   const dispatcher = entrypointJobs()['matrixone-ut-coverage'];
-  assert.match(dispatcher, /^      enable_4_2_dev: \$\{\{ github\.base_ref == '4\.2-dev' \}\}$/m);
+  const condition = dispatcher.match(/^    if: \$\{\{ (.*) \}\}$/m)[1];
+  const releaseOptIn = dispatcher.match(/^      enable_4_2_dev: \$\{\{ (.*) \}\}$/m)[1];
+  for (const [base, scope, valid, dispatched, release] of [
+    ['main', 'full', 'true', true, false],
+    ['4.2-dev', 'full', 'true', true, true],
+    ['v4.2.8-hotfix', 'full', 'true', true, false],
+    ['4.2-dev', 'docs', 'true', false],
+    ['4.2-dev', 'full', 'false', false],
+  ]) {
+    const context = {
+      github: { event_name: 'pull_request_target', ref: 'refs/heads/main', base_ref: base },
+      needs: { preflight: { outputs: { scope, pr_valid: valid } } },
+    };
+    assert.equal(runInNewContext(condition, context), dispatched, `${base} / ${scope} / valid=${valid}`);
+    if (dispatched) assert.equal(runInNewContext(releaseOptIn, context), release, base);
+  }
+});
+
+test('both Coverage worker routes use the dispatcher revision', () => {
+  const dispatcher = entrypointJobs()['matrixone-ut-coverage'];
   const worker = workflowJobs('coverage-standby-worker.yaml');
   assert.ok(worker.cs.includes("runner_label: ${{ fromJSON(inputs.ticket).scale_set || 'cs-node-cache-7c14g' }}"));
   assert.ok(worker.idc.includes('runner_label: amd64-mo-shanghai-ut-safe'));
