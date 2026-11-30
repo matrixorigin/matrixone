@@ -43,7 +43,6 @@ var errCoarseningInvalidated = moerr.NewInternalErrorNoCtx("lock coarsening inva
 // a localLockTable instance manages the locks on a table
 type localLockTable struct {
 	bind      pb.LockTable
-	fsp       *fixedSlicePool
 	clock     clock.Clock
 	events    *waiterEvents
 	txnHolder activeTxnHolder
@@ -68,7 +67,6 @@ type localLockTable struct {
 
 func newLocalLockTable(
 	bind pb.LockTable,
-	fsp *fixedSlicePool,
 	events *waiterEvents,
 	clock clock.Clock,
 	txnHolder activeTxnHolder,
@@ -76,7 +74,6 @@ func newLocalLockTable(
 ) lockTable {
 	l := &localLockTable{
 		bind:      bind,
-		fsp:       fsp,
 		clock:     clock,
 		events:    events,
 		txnHolder: txnHolder,
@@ -1057,7 +1054,7 @@ func (l *localLockTable) doAcquireLock(c *lockContext) error {
 		}
 		if h := c.txn.lockHolders[l.bind.Group]; h != nil {
 			if _, coarsened := h.coarsenedTables()[l.bind.Table]; coarsened && !c.opts.ReuseOwnedRange {
-				return moerr.NewLockNeedUpgradeNoCtx()
+				return errExactRowsOwnedRange
 			}
 		}
 	}
@@ -1247,13 +1244,7 @@ func (l *localLockTable) setTableDefChangedAtLocked(c *lockContext) {
 func (l *localLockTable) addRowLockLocked(
 	c *lockContext,
 	row []byte) error {
-	lock := newRowLock(l.logger, c)
-
-	// new lock added, use last committed ts to update keys last commit ts.
-	lock.waiters.resetCommittedAt(l.mu.tableCommittedAt)
-
-	// we must first add the lock to txn to ensure that the
-	// lock can be read when the deadlock is detected.
+	// Reserve bookkeeping before allocating and publishing the physical lock.
 	err := c.txn.lockAdded(
 		l.bind.Group,
 		l.bind,
@@ -1264,6 +1255,8 @@ func (l *localLockTable) addRowLockLocked(
 	if err != nil {
 		return err
 	}
+	lock := newRowLock(l.logger, c)
+	lock.waiters.resetCommittedAt(l.mu.tableCommittedAt)
 	c.result.NewLockAdd = true
 	l.mu.store.Add(row, lock)
 	return nil
