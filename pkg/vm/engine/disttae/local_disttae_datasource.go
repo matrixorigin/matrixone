@@ -232,7 +232,7 @@ func (ls *LocalDisttaeDataSource) getBlockZMs() {
 	// In JOIN scenarios, ColPos points to the projection list position,
 	// not the table column position. We need to find the column by name.
 	var orderByColIDX int = -1
-	orderByColName := strings.ToLower(orderByCol.Col.Name)
+	orderByColName := sqlcompat.ToLower(orderByCol.Col.Name)
 
 	// Extract column name from qualified name format (e.g., "db.table.column" -> "column")
 	// Use LastIndex to handle cases where column name itself might contain dots
@@ -270,7 +270,7 @@ func (ls *LocalDisttaeDataSource) getBlockZMs() {
 			if colIdx >= 0 && int(colIdx) < len(def.Cols) {
 				// Verify the found column's type matches the ORDER BY expression type
 				foundCol := def.Cols[colIdx]
-				if foundCol == nil || strings.ToLower(foundCol.Name) != orderByColName {
+				if foundCol == nil || sqlcompat.ToLower(foundCol.Name) != orderByColName {
 					return
 				}
 				if foundCol.Typ.Id == ls.OrderBy[0].Expr.Typ.Id {

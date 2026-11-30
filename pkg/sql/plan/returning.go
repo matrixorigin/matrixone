@@ -165,8 +165,8 @@ func validateReturningTarget(builder *QueryBuilder, tableDef *planpb.TableDef, o
 func makeReturningColPos(tableDef *planpb.TableDef, positions map[string]int32) map[string]int32 {
 	ret := make(map[string]int32, len(tableDef.Cols))
 	for _, col := range tableDef.Cols {
-		if pos, ok := positions[strings.ToLower(col.Name)]; ok {
-			ret[strings.ToLower(col.Name)] = pos
+		if pos, ok := positions[sqlcompat.ToLower(col.Name)]; ok {
+			ret[sqlcompat.ToLower(col.Name)] = pos
 		}
 	}
 	return ret
@@ -184,7 +184,7 @@ func (builder *QueryBuilder) recordReturningSource(
 	builder.returningTableDef = tableDef
 	builder.returningObjRef = objRef
 	builder.returningTableName = sqlcompat.ToLower(tableName)
-	builder.returningAlias = strings.ToLower(alias)
+	builder.returningAlias = sqlcompat.ToLower(alias)
 	builder.returningColPos = makeReturningColPos(tableDef, colPos)
 }
 
@@ -290,7 +290,7 @@ func (v *returningQualifierVisitor) Enter(expr tree.Expr) (tree.Expr, bool) {
 	if !ok || name.NumParts < 2 || v.feature != "" {
 		return expr, v.feature != ""
 	}
-	qualifier := strings.ToLower(name.TblName())
+	qualifier := sqlcompat.ToLower(name.TblName())
 	if qualifier == "old" || qualifier == "new" {
 		v.feature = "old/new pseudo namespace"
 	} else if name.NumParts > 2 || qualifier != v.tableName && qualifier != v.alias {
@@ -351,7 +351,7 @@ func (builder *QueryBuilder) appendReturningProjection(exprs tree.SelectExprs, b
 		if col.Hidden || col.Name == catalog.Row_ID {
 			continue
 		}
-		pos, ok := builder.returningColPos[strings.ToLower(col.Name)]
+		pos, ok := builder.returningColPos[sqlcompat.ToLower(col.Name)]
 		if !ok || pos < 0 || int(pos) >= len(sourceSink.ProjectList) {
 			return moerr.NewInternalErrorf(builder.GetContext(), "DML RETURNING cannot locate final image column %s", col.Name)
 		}

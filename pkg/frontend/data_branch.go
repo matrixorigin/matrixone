@@ -116,7 +116,7 @@ func dataBranchGeneratedColumnsLogicallyEqual(
 		if resolved == nil {
 			return "", false
 		}
-		return strings.ToLower(resolved.Name), true
+		return sqlcompat.ToLower(resolved.Name), true
 	})
 	rightOK := canonicalizeDataBranchGeneratedExpr(rightExpr, func(pos int32) (string, bool) {
 		col := dataBranchGeneratedExprColumn(baseDef, pos)
@@ -1329,7 +1329,7 @@ func reconcileDataBranchEndpointSchema(
 			}
 		}
 		resolveBaseColumn = func(tarCol *plan.ColDef) *plan.ColDef {
-			if baseCol := endpointColumns[strings.ToLower(tarCol.Name)]; baseCol != nil {
+			if baseCol := endpointColumns[sqlcompat.ToLower(tarCol.Name)]; baseCol != nil {
 				return baseCol
 			}
 			if !isDataBranchUserVisibleColumn(tarCol) {
@@ -1381,7 +1381,7 @@ func reconcileDataBranchEndpointSchema(
 			tables.def.baseColNames[tarIdx] = baseCol.Name
 		}
 		for i, candidate := range baseDataCols {
-			if strings.EqualFold(candidate.Name, baseCol.Name) {
+			if sqlcompat.EqualFold(candidate.Name, baseCol.Name) {
 				tables.def.baseColToTarIdx[i] = tarIdx
 				break
 			}
@@ -1392,7 +1392,7 @@ func reconcileDataBranchEndpointSchema(
 
 func dataBranchColumnIndexByName(colNames []string, name string) int {
 	for i, colName := range colNames {
-		if strings.EqualFold(colName, name) {
+		if sqlcompat.EqualFold(colName, name) {
 			return i
 		}
 	}
@@ -1582,7 +1582,7 @@ func checkDataBranchPrimaryKeyCompatibilityWithResolver(
 				break
 			}
 			baseCol := resolveBaseColumn(tarCol)
-			if baseCol == nil || !strings.EqualFold(baseCol.Name, baseNames[i]) {
+			if baseCol == nil || !sqlcompat.EqualFold(baseCol.Name, baseNames[i]) {
 				compatible = false
 				break
 			}
@@ -1649,7 +1649,7 @@ func checkSchemaCompatibilityWithResolver(
 			continue
 		}
 
-		name := strings.ToLower(tarCol.Name)
+		name := sqlcompat.ToLower(tarCol.Name)
 		baseCol := resolveBaseColumn(tarCol)
 		if baseCol != nil {
 			if !dataBranchGeneratedColumnsLogicallyEqual(
@@ -1678,11 +1678,11 @@ func checkSchemaCompatibilityWithResolver(
 				}
 				commonIdxes = append(commonIdxes, dataIdx)
 				commonColNameSet[name] = true
-				commonColNameSet[strings.ToLower(baseCol.Name)] = true
+				commonColNameSet[sqlcompat.ToLower(baseCol.Name)] = true
 				if isDataBranchUserVisibleColumn(tarCol) {
 					commonVisibleIdxes = append(commonVisibleIdxes, dataIdx)
 				}
-				delete(baseVisibleColMap, strings.ToLower(baseCol.Name))
+				delete(baseVisibleColMap, sqlcompat.ToLower(baseCol.Name))
 			} else {
 				err = moerr.NewInternalErrorNoCtxf(
 					"schema compatibility check: column '%s' exists in both schemas but has different types (target: %d, base: %d)",
@@ -1708,7 +1708,7 @@ func checkSchemaCompatibilityWithResolver(
 		// No specific PK name to verify.
 	} else if baseDef.Pkey.CompPkeyCol != nil {
 		for _, pkName := range baseDef.Pkey.Names {
-			if !commonColNameSet[strings.ToLower(pkName)] {
+			if !commonColNameSet[sqlcompat.ToLower(pkName)] {
 				err = moerr.NewInternalErrorNoCtxf(
 					"schema compatibility check: composite primary key column '%s' is not present in common columns",
 					pkName,
@@ -1718,7 +1718,7 @@ func checkSchemaCompatibilityWithResolver(
 		}
 	} else {
 		pkName := baseDef.Pkey.PkeyColName
-		if !commonColNameSet[strings.ToLower(pkName)] {
+		if !commonColNameSet[sqlcompat.ToLower(pkName)] {
 			err = moerr.NewInternalErrorNoCtxf(
 				"schema compatibility check: primary key column '%s' is not present in common columns",
 				pkName,
@@ -2289,7 +2289,7 @@ func dataBranchColumnDefByRenameIdentity(
 	currentCol *plan.ColDef,
 ) *plan.ColDef {
 	previousCol := dataBranchColumnDefByIdentity(previousDef, currentCol)
-	if previousCol == nil || strings.EqualFold(previousCol.Name, currentCol.Name) ||
+	if previousCol == nil || sqlcompat.EqualFold(previousCol.Name, currentCol.Name) ||
 		dataBranchColumnDefByName(currentDef, previousCol.Name) != nil {
 		return nil
 	}
@@ -2337,7 +2337,7 @@ func dataBranchLCASchemaContainsColumn(lcaDef *plan.TableDef, col *plan.ColDef) 
 		return true
 	}
 	originName := col.GetOriginCaseName()
-	return !strings.EqualFold(originName, col.Name) &&
+	return !sqlcompat.EqualFold(originName, col.Name) &&
 		dataBranchColumnDefByName(lcaDef, originName) != nil
 }
 
@@ -2422,7 +2422,7 @@ func dataBranchLineageEndpointColumns(
 				tarCol.Name,
 			)
 		}
-		endpointColumns[strings.ToLower(tarCol.Name)] = baseCol
+		endpointColumns[sqlcompat.ToLower(tarCol.Name)] = baseCol
 	}
 	return endpointColumns, nil
 }
@@ -3378,7 +3378,7 @@ func tryBuildCurrentMoTablesCPKeyFilter(
 		return nil, "missing-mo-tables-table-def", nil
 	}
 
-	cpkeyIdx, ok := moTablesDef.Name2ColIndex[strings.ToLower(catalog.SystemRelAttr_CPKey)]
+	cpkeyIdx, ok := moTablesDef.Name2ColIndex[sqlcompat.ToLower(catalog.SystemRelAttr_CPKey)]
 	if !ok {
 		cpkeyIdx, ok = moTablesDef.Name2ColIndex[catalog.SystemRelAttr_CPKey]
 	}

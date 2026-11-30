@@ -35,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/incrservice"
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
 	catalogplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/catalog"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
@@ -854,7 +855,7 @@ func alterCopySameStatementColumnReplacement(qry *plan.AlterTable) (string, bool
 		}
 		inherited := false
 		for _, mappedCol := range qry.ChangeTblColIdMap {
-			if mappedCol != nil && strings.EqualFold(mappedCol.Name, newCol.Name) {
+			if mappedCol != nil && sqlcompat.EqualFold(mappedCol.Name, newCol.Name) {
 				inherited = true
 				break
 			}
@@ -1663,7 +1664,7 @@ func (c *Compile) reconcileAlterCopyAutoIncrement(
 			})
 		}()
 
-		name := strings.ToLower(col.ColName)
+		name := sqlcompat.ToLower(col.ColName)
 		effectiveOffset := max(copyDef.AutoIncrOffset, copiedMax, sourceOffsets[name])
 		if err := incrservice.ValidateAutoColumnOffset(
 			c.proc.Ctx,

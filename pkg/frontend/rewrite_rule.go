@@ -1569,16 +1569,16 @@ func rewriteRuleProjectionKey(exprs *tree.SelectExprs, lower int64, sqlMode stri
 	key.Grow(len(sql))
 	start := 0
 	for _, literal := range literals {
-		key.WriteString(strings.ToLower(sql[start:literal.Start]))
+		key.WriteString(sqlcompat.ToLower(sql[start:literal.Start]))
 		key.WriteString(sql[literal.Start:literal.End])
 		start = literal.End
 	}
-	key.WriteString(strings.ToLower(sql[start:]))
+	key.WriteString(sqlcompat.ToLower(sql[start:]))
 	return strings.TrimSpace(key.String())
 }
 
 func normalizeRewriteSQL(sql string) string {
-	return strings.ToLower(strings.TrimSpace(sql))
+	return sqlcompat.ToLower(strings.TrimSpace(sql))
 }
 
 func rewriteExprIsMergeSafe(expr tree.Expr) bool {
@@ -1690,7 +1690,7 @@ func rewriteFuncExprName(fn *tree.FuncExpr) string {
 		return strings.ToLower(fn.FuncName.Origin())
 	}
 	if name, ok := fn.Func.FunctionReference.(*tree.UnresolvedName); ok {
-		return strings.ToLower(name.ColName())
+		return sqlcompat.ToLower(name.ColName())
 	}
 	return ""
 }
