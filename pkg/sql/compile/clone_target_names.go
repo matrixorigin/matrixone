@@ -62,6 +62,8 @@ func LockCloneTargetNames(proc *process.Process, account uint32, database string
 	rows := batch.NewWithSize(1)
 	rows.SetVector(0, keys)
 	rows.SetRowCount(len(names))
+	// Match catalog DDL locks when this transaction also owns restore work.
+	exactRows := proc.GetTxnOperator().TxnOptions().CatalogMaintenance()
 	return lockop.LockRows(proc.GetSessionInfo().StorageEngine, proc, rel, catalog.MO_TABLES_ID, rows, 0,
-		*keys.GetType(), lock.LockMode_Exclusive, lock.Sharding_None, account)
+		*keys.GetType(), lock.LockMode_Exclusive, lock.Sharding_None, account, exactRows)
 }

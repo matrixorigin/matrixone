@@ -716,13 +716,18 @@ func TestPreparedParamExpressionExecutorRemainsConst(t *testing.T) {
 			executor, err := colexec.NewExpressionExecutor(proc, expr)
 			require.NoError(t, err)
 			defer executor.Free()
-			input := testutil.NewBatch([]types.Type{types.T_int32.ToType()}, true, colexec.DefaultBatchSize, proc.Mp())
-			defer input.Clean(proc.Mp())
-
-			result, err := executor.Eval(proc, []*batch.Batch{input}, nil)
-			require.NoError(t, err)
-			require.True(t, result.IsConst())
-			require.Equal(t, 1, result.Length())
+			input := batch.New(nil)
+			for _, rows := range []int{4, 2, 0} {
+				input.SetRowCount(rows)
+				result, err := executor.Eval(proc, []*batch.Batch{input}, nil)
+				require.NoError(t, err)
+				require.True(t, result.IsConst())
+				require.Equal(t, rows, result.Length())
+				require.Equal(t, tc.null, result.IsConstNull())
+				if !tc.null && rows > 0 {
+					require.Equal(t, string(tc.value), result.GetStringAt(rows-1))
+				}
+			}
 		})
 	}
 }

@@ -75,6 +75,47 @@ func (builder *QueryBuilder) makeUpdatedClusterByExpr(
 	return BindFuncExprImplByPlanExpr(builder.GetContext(), "serial_full", args)
 }
 
+// Check a new physical key while excluding the row whose old key is deleted.
+func (builder *QueryBuilder) appendUpdatedPrimaryKeyDedup(
+	bindCtx *BindContext, tableDef *TableDef, objRef *ObjectRef, input int32,
+	oldKey plan.ColRef, newKey *Expr, action plan.Node_OnDuplicateAction,
+) (int32, error) {
+	scanTag := builder.genNewBindTag()
+	scan := builder.appendNode(&plan.Node{
+		NodeType:     plan.Node_TABLE_SCAN,
+		TableDef:     tableDef,
+		ObjRef:       objRef,
+		BindingTags:  []int32{scanTag},
+		ScanSnapshot: bindCtx.snapshot,
+	}, bindCtx)
+
+	pkPos := tableDef.Name2ColIndex[tableDef.Pkey.PkeyColName]
+	cond, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{
+		GetColExpr(tableDef.Cols[pkPos].Typ, scanTag, pkPos), newKey,
+	})
+	if err != nil {
+		return 0, err
+	}
+	name := tableDef.Pkey.Names[0]
+	if len(tableDef.Pkey.Names) > 1 {
+		name = "(" + strings.Join(tableDef.Pkey.Names, ",") + ")"
+	}
+	keyTypes := make([]plan.Type, len(tableDef.Pkey.Names))
+	for i, part := range tableDef.Pkey.Names {
+		keyTypes[i] = tableDef.Cols[tableDef.Name2ColIndex[part]].Typ
+	}
+	return builder.appendNode(&plan.Node{
+		NodeType:          plan.Node_JOIN,
+		Children:          []int32{scan, input},
+		JoinType:          plan.Node_DEDUP,
+		OnList:            []*Expr{cond},
+		OnDuplicateAction: action,
+		DedupColName:      name,
+		DedupColTypes:     keyTypes,
+		DedupJoinCtx:      &plan.DedupJoinCtx{OldColList: []plan.ColRef{oldKey}},
+	}, bindCtx), nil
+}
+
 func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext) (int32, error) {
 	if err := validateUpdateWindowFunctions(builder.compCtx, stmt); err != nil {
 		return 0, err
@@ -352,6 +393,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 		}
 	}
 
+	var generatedProject []*plan.Expr
 	for i, alias := range dmlCtx.aliases {
 		if len(dmlCtx.updateCol2Expr[i]) == 0 {
 			continue
@@ -359,24 +401,37 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 
 		tableDef := dmlCtx.tableDefs[i]
 
-		// Recompute generated columns after UPDATE FROM dedup so generated
-		// expressions read the same deduped base values that will be written.
+		// Generate from the evaluated assignment slots after UPDATE FROM dedup,
+		// not by copying expressions like NEXTVAL into the generated columns.
 		for _, col := range tableDef.Cols {
 			if col.GeneratedCol == nil {
 				continue
+			}
+			if generatedProject == nil {
+				generatedProject = getProjectionByLastNodeWithTag(builder, lastNodeID, selectNodeTag)
 			}
 			genExpr := builder.applyGeneratedColumnAssignmentCast(
 				DeepCopyExpr(col.GeneratedCol.Expr),
 				stmt.Ignore,
 			)
-			genExpr = substituteColRefsInExpr(genExpr, selectNode.ProjectList, colOffsets[i])
+			genExpr = substituteColRefsInExpr(genExpr, generatedProject, colOffsets[i])
 
 			oldPos := oldColName2Idx[alias+"."+col.Name]
 			newColName2Idx[alias+"."+col.Name] = oldPos
-			oldColName2Idx[alias+"."+col.Name] = int32(len(selectNode.ProjectList))
-			selectNode.ProjectList = append(selectNode.ProjectList, selectNode.ProjectList[oldPos])
-			selectNode.ProjectList[oldPos] = genExpr
+			oldColName2Idx[alias+"."+col.Name] = int32(len(generatedProject))
+			generatedProject = append(generatedProject, generatedProject[oldPos])
+			generatedProject[oldPos] = genExpr
 		}
+	}
+	if generatedProject != nil {
+		selectNodeTag = builder.genNewBindTag()
+		selectNode = &plan.Node{
+			NodeType:    plan.Node_PROJECT,
+			Children:    []int32{lastNodeID},
+			BindingTags: []int32{selectNodeTag},
+			ProjectList: generatedProject,
+		}
+		lastNodeID = builder.appendNode(selectNode, bindCtx)
 	}
 
 	fkChecksEnabled, err := IsForeignKeyChecksEnabled(builder.compCtx)
@@ -410,11 +465,33 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 	}
 
 	for i, tableDef := range dmlCtx.tableDefs {
-		columns := asyncDatalinkUpdateColumns(dmlCtx, i, newColName2Idx)
-		if len(dmlCtx.updateCol2Expr[i]) == 0 || len(columns) == 0 {
+		if len(dmlCtx.updateCol2Expr[i]) == 0 {
 			continue
 		}
 		alias := dmlCtx.aliases[i]
+		lookup := func(name string) (int32, bool) {
+			key := alias + "." + name
+			if pos, ok := newColName2Idx[key]; ok {
+				return pos, true
+			}
+			pos, ok := oldColName2Idx[key]
+			return pos, ok
+		}
+		// Nullable join targets use the legacy per-target path. Here each row
+		// belongs to the one writable target and already has its final values.
+		if len(tableDef.Checks) > 0 {
+			lastNodeID, err = appendCheckConstraintPlanWithColLookup(
+				builder, bindCtx, tableDef, lastNodeID, selectNodeTag,
+				func(name string, _ int32) (int32, bool) { return lookup(name) }, stmt.Ignore)
+			if err != nil {
+				return 0, err
+			}
+		}
+
+		columns := asyncDatalinkUpdateColumns(dmlCtx, i, newColName2Idx)
+		if len(columns) == 0 {
+			continue
+		}
 		rowIDPos, ok := oldColName2Idx[alias+"."+catalog.Row_ID]
 		if !ok {
 			return 0, moerr.NewInternalErrorf(builder.GetContext(), "missing row_id for Datalink target %s", alias)
@@ -423,14 +500,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 		if err != nil {
 			return 0, err
 		}
-		lastNodeID, err = appendAsyncDatalinkAdmission(builder, bindCtx, tableDef, columns, lastNodeID, selectNodeTag, func(name string) (int32, bool) {
-			key := alias + "." + name
-			if pos, ok := newColName2Idx[key]; ok {
-				return pos, true
-			}
-			pos, ok := oldColName2Idx[key]
-			return pos, ok
-		}, eligible)
+		lastNodeID, err = appendAsyncDatalinkAdmission(builder, bindCtx, tableDef, columns, lastNodeID, selectNodeTag, lookup, eligible)
 		if err != nil {
 			return 0, err
 		}
@@ -594,74 +664,14 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 					newProjNode.ProjectList = append(newProjNode.ProjectList, newPkExpr)
 				}
 
-				scanTag := builder.genNewBindTag()
-				scanNodeID := builder.appendNode(&plan.Node{
-					NodeType:     plan.Node_TABLE_SCAN,
-					TableDef:     tableDef,
-					ObjRef:       dmlCtx.objRefs[i],
-					BindingTags:  []int32{scanTag},
-					ScanSnapshot: bindCtx.snapshot,
-				}, bindCtx)
-
-				pkPos := tableDef.Name2ColIndex[tableDef.Pkey.PkeyColName]
-				pkTyp := tableDef.Cols[pkPos].Typ
-				leftExpr := &plan.Expr{
-					Typ: pkTyp,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: scanTag,
-							ColPos: pkPos,
-						},
-					},
+				pkName := tableDef.Pkey.PkeyColName
+				pkTyp := tableDef.Cols[tableDef.Name2ColIndex[pkName]].Typ
+				lastNodeID, err = builder.appendUpdatedPrimaryKeyDedup(bindCtx, tableDef, dmlCtx.objRefs[i], lastNodeID,
+					plan.ColRef{RelPos: newProjTag, ColPos: oldColName2Idx[alias+"."+pkName]},
+					GetColExpr(pkTyp, newProjTag, newColName2Idx[alias+"."+pkName]), onDuplicateAction)
+				if err != nil {
+					return 0, err
 				}
-
-				rightExpr := &plan.Expr{
-					Typ: pkTyp,
-					Expr: &plan.Expr_Col{
-						Col: &plan.ColRef{
-							RelPos: newProjTag,
-							ColPos: newColName2Idx[alias+"."+tableDef.Pkey.PkeyColName],
-						},
-					},
-				}
-
-				joinCond, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{
-					leftExpr,
-					rightExpr,
-				})
-
-				var dedupColName string
-				dedupColTypes := make([]plan.Type, len(tableDef.Pkey.Names))
-
-				if len(tableDef.Pkey.Names) == 1 {
-					dedupColName = tableDef.Pkey.Names[0]
-				} else {
-					dedupColName = "(" + strings.Join(tableDef.Pkey.Names, ",") + ")"
-				}
-
-				for j, part := range tableDef.Pkey.Names {
-					dedupColTypes[j] = tableDef.Cols[tableDef.Name2ColIndex[part]].Typ
-				}
-
-				dedupJoinNode := &plan.Node{
-					NodeType:          plan.Node_JOIN,
-					Children:          []int32{scanNodeID, lastNodeID},
-					JoinType:          plan.Node_DEDUP,
-					OnList:            []*plan.Expr{joinCond},
-					OnDuplicateAction: onDuplicateAction,
-					DedupColName:      dedupColName,
-					DedupColTypes:     dedupColTypes,
-					DedupJoinCtx: &plan.DedupJoinCtx{
-						OldColList: []plan.ColRef{
-							{
-								RelPos: newProjTag,
-								ColPos: oldColName2Idx[alias+"."+tableDef.Pkey.PkeyColName],
-							},
-						},
-					},
-				}
-
-				lastNodeID = builder.appendNode(dedupJoinNode, bindCtx)
 			}
 
 			idxScanNodes[i] = make([]*plan.Node, len(tableDef.Indexes))

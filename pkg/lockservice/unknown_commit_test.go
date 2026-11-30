@@ -763,6 +763,46 @@ func TestRollbackCleanupRetainsConfirmedLockUntilOwnerRecovers(t *testing.T) {
 	})
 }
 
+func TestRollbackReadinessTimeoutTransfersCleanup(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var waitForReadiness atomic.Bool
+	runLockServiceTests(t, []string{"source"}, func(_ *lockTableAllocator, nodes []*service) {
+		s := nodes[0]
+		id, row := []byte("rollback"), []byte("row")
+		opts := newTestRowExclusiveOptions()
+		const table = 1
+		_, err := s.Lock(ctx, table, [][]byte{row}, id, opts)
+		require.NoError(t, err)
+
+		waitForReadiness.Store(true)
+		resolved := make(chan struct{})
+		pending, err := s.ResolveRollbackCleanup(id, func() { close(resolved) })
+		require.NoError(t, err)
+		require.True(t, pending)
+		select {
+		case <-resolved:
+		case <-ctx.Done():
+			t.Fatal("resolver did not finish the transferred cleanup")
+		}
+		_, held, err := s.GetLockHolder(ctx, table, row, opts)
+		require.NoError(t, err)
+		require.False(t, held)
+	}, WithWait(func(cleanupCtx context.Context) error {
+		if !waitForReadiness.CompareAndSwap(true, false) {
+			return nil
+		}
+		select {
+		case <-cleanupCtx.Done():
+			require.ErrorIs(t, cleanupCtx.Err(), context.DeadlineExceeded)
+			return cleanupCtx.Err()
+		case <-ctx.Done():
+			t.Fatal("foreground cleanup did not time out while waiting for readiness")
+			return ctx.Err()
+		}
+	}))
+}
+
 func TestRollbackCleanupYieldsWhileTableBusy(t *testing.T) {
 	for _, remoteProxy := range []bool{false, true} {
 		name := "local"

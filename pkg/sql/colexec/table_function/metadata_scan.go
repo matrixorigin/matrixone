@@ -159,8 +159,14 @@ func (s *metadataScanState) start(tf *TableFunction, proc *process.Process, nthR
 }
 
 func handleDataSource(source, col *vector.Vector) (string, string, string, string, bool, error) {
-	if source.Length() != 1 || col.Length() != 1 {
+	if !isMetadataScanArgument(source) || !isMetadataScanArgument(col) {
 		return "", "", "", "", false, moerr.NewInternalErrorNoCtx("wrong input len")
+	}
+	if source.IsNull(0) || col.IsNull(0) {
+		return "", "", "", "", false, moerr.NewInvalidInputNoCtx("metadata_scan arguments cannot be NULL")
+	}
+	if !source.GetType().IsVarlen() || !col.GetType().IsVarlen() {
+		return "", "", "", "", false, moerr.NewInvalidInputNoCtx("metadata_scan arguments must be strings")
 	}
 	sourceStr := source.GetStringAt(0)
 	parts := strings.Split(sourceStr, ".")
@@ -196,6 +202,10 @@ func handleDataSource(source, col *vector.Vector) (string, string, string, strin
 	default:
 		return "", "", "", "", false, moerr.NewInternalErrorNoCtx("source must be in db_name.table_name or db_name.table_name.?index_name or db_name.table_name.# or db_name.table_name.?index_name.# format")
 	}
+}
+
+func isMetadataScanArgument(vec *vector.Vector) bool {
+	return vec != nil && vec.Length() > 0 && (vec.IsConst() || vec.Length() == 1)
 }
 
 func fillMetadataInfoBat(opBat *batch.Batch, proc *process.Process, tableFunction *TableFunction, info *plan.MetadataScanInfo) error {

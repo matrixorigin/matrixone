@@ -279,6 +279,9 @@ type QueryBuilder struct {
 	qry     *plan.Query
 	compCtx CompilerContext
 
+	// A write admitted by its row-local shape cannot fall back to a UDF.
+	roleRuleRowLocalWrite bool
+
 	ctxByNode                        []*BindContext
 	nameByColRef                     map[[2]int32]string
 	protectedScans                   map[int32]int
@@ -294,6 +297,7 @@ type QueryBuilder struct {
 	preserveInsertProjection         map[int32]struct{}
 	preserveScanProjection           map[int32]struct{}
 	positionalSinkScans              map[int32]struct{}
+	dmlRowFilters                    map[int32]struct{}
 	repeatedUpdateStats              map[int32]repeatedUpdateStatsHint
 	equalityRowBounds                map[*plan.Expr]float64
 
