@@ -218,10 +218,10 @@ func (bc *BindContext) findCTE(name string) *CTERef {
 			return nil
 		}
 		if ref := scope.cteByName[name]; ref != nil {
-			// An ordinary declaration is hidden from its own definition.
-			// An independent inner declaration with the same name can bind.
+			// A plain declaration cannot see itself. Keep looking for a
+			// visible enclosing declaration before falling back to the catalog.
 			if !ref.declaredRecursive && bc.cteInBinding(name, ref) {
-				return nil
+				continue
 			}
 			return ref
 		}

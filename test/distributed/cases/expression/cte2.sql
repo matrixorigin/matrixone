@@ -70,6 +70,9 @@ with c as (with c as (select 7 as a) select a from c) select a from c;
 -- Both arms of an ordinary UNION read the physical t1.
 with t1 as (select a from t1 union all select a + 10 from t1) select a from t1 order by a;
 
+-- The plain inner t1 reads the enclosing declaration before the physical table.
+with t1 as (select 99 as a) select a from (with t1 as (select a from t1) select a from t1) d;
+
 -- A later sibling masks its name while binding picked, including in its nested WITH.
 create view v_masked_cte as with picked as (
     with t1 as (select 7 as a) select a from t1

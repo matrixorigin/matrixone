@@ -72,6 +72,9 @@ a
 2
 11
 12
+with t1 as (select 99 as a) select a from (with t1 as (select a from t1) select a from t1) d;
+a
+99
 create view v_masked_cte as with picked as (
 with t1 as (select 7 as a) select a from t1
 ), t1 as (select 9 as a) select a from picked;
