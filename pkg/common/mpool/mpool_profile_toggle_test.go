@@ -194,11 +194,8 @@ func TestProfileConfigSwitchParityRetiresOnFree(t *testing.T) {
 
 	poolBefore := mp.CurrNB()
 
-	// The runtime config path through malloc.SetDefaultConfig
-	// must behave exactly like EnableProfiling /
-	// DisableProfiling for retirement. WithTempDefaultConfig restores the
-	// untouched default config pointer, including a nil MpoolProfiling field,
-	// when the test is done.
+	// A config patch must behave like the direct switch for retirement.
+	// Restore the original config snapshot after the test.
 	malloc.WithTempDefaultConfig(malloc.GetDefaultConfig(), func() {
 		enabled := true
 		malloc.SetDefaultConfig(malloc.Config{MpoolProfiling: &enabled})

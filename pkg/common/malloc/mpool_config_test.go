@@ -51,19 +51,3 @@ func TestMpoolProfileFractionConfig(t *testing.T) {
 	})
 	require.Equal(t, initial, MpoolProfileFraction())
 }
-
-func TestMpoolProfileDirectToggleFromHandler(t *testing.T) {
-	old := mpoolProfilingHandler.Load()
-	defer mpoolProfilingHandler.Store(old)
-	WithTempDefaultConfig(Config{MpoolFullStackFraction: ptrTo(uint32(10))}, func() {
-		calls := 0
-		SetMpoolProfilingHandler(func(enabled bool) {
-			calls++
-			require.Equal(t, 1, calls)
-			SetMpoolProfilingEnabled(enabled)
-		})
-		SetDefaultConfig(Config{MpoolProfiling: ptrTo(true)})
-		require.Equal(t, 1, calls)
-		require.Equal(t, uint32(10), MpoolProfileFraction())
-	})
-}

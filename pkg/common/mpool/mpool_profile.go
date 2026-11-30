@@ -26,12 +26,14 @@ import (
 // allocations are grouped by sampled call stack; accounted allocations are
 // grouped by their explicit owner/site provenance.
 func EnableProfiling() {
-	malloc.SetMpoolProfilingEnabled(true)
+	enabled := true
+	malloc.SetDefaultConfig(malloc.Config{MpoolProfiling: &enabled})
 }
 
 // DisableProfiling turns off per-allocation stack tracking.
 func DisableProfiling() {
-	malloc.SetMpoolProfilingEnabled(false)
+	enabled := false
+	malloc.SetDefaultConfig(malloc.Config{MpoolProfiling: &enabled})
 }
 
 // ProfilingEnabled reports whether mpool profiling is active.

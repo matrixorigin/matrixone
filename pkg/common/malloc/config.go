@@ -86,15 +86,6 @@ var defaultConfig = func() *atomic.Pointer[configSnapshot] {
 	return ret
 }()
 
-var mpoolProfilingHandler atomic.Pointer[func(bool)]
-
-// SetMpoolProfilingHandler registers an observer of explicit MpoolProfiling
-// patches via SetDefaultConfig. Concurrent callers may notify concurrently.
-// The current sampling policy is available through MpoolProfileFraction.
-func SetMpoolProfilingHandler(fn func(bool)) {
-	mpoolProfilingHandler.Store(&fn)
-}
-
 func patchConfig(config Config, delta Config) Config {
 	if delta.CheckFraction != nil {
 		config.CheckFraction = delta.CheckFraction
@@ -130,28 +121,12 @@ func patchConfig(config Config, delta Config) Config {
 	return config
 }
 
-// updateDefaultConfig serializes partial updates and publishes a single
-// snapshot. User callbacks run outside the critical section.
-func updateDefaultConfig(delta Config) {
+// SetDefaultConfig serializes partial updates and publishes a single snapshot.
+func SetDefaultConfig(delta Config) {
 	configMu.Lock()
 	config := patchConfig(GetDefaultConfig(), delta)
 	defaultConfig.Store(snapshot(config))
 	configMu.Unlock()
-}
-
-// SetMpoolProfilingEnabled is the direct MPool enable/disable operation.
-// It retains the configured fraction and does not notify patch observers.
-func SetMpoolProfilingEnabled(enabled bool) {
-	updateDefaultConfig(Config{MpoolProfiling: &enabled})
-}
-
-func SetDefaultConfig(delta Config) {
-	updateDefaultConfig(delta)
-	if delta.MpoolProfiling != nil {
-		if fn := mpoolProfilingHandler.Load(); fn != nil {
-			(*fn)(*delta.MpoolProfiling)
-		}
-	}
 	logutil.Info("malloc: set default config", zap.Any("config", delta))
 }
 

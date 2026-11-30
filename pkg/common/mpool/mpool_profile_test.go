@@ -352,6 +352,7 @@ func TestProfileStackFractionExport(t *testing.T) {
 		require.Equal(t, omittedBefore.live+n, omittedAfter.live)
 		require.Equal(t, omittedBefore.liveBytes+n*bytesPerObject, omittedAfter.liveBytes)
 		DisableProfiling()
+		require.Zero(t, malloc.MpoolProfileFraction())
 		for _, b := range blocks {
 			mp.Free(b)
 		}
@@ -359,6 +360,8 @@ func TestProfileStackFractionExport(t *testing.T) {
 		retired, omittedRetired := read()
 		require.Equal(t, counters{after.allocated, after.bytes, before.live, before.liveBytes}, retired)
 		require.Equal(t, counters{omittedAfter.allocated, omittedAfter.bytes, omittedBefore.live, omittedBefore.liveBytes}, omittedRetired)
+		EnableProfiling()
+		require.Equal(t, fraction, malloc.MpoolProfileFraction())
 	})
 }
 
