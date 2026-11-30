@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        site: [mty, jed, ruh]
+        site: [mty, jed]
     runs-on: ${{ format('cs-{0}-node-cache-all', matrix.site) }}
     timeout-minutes: 5
     steps:
