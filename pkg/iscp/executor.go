@@ -1421,7 +1421,7 @@ func (exec *ISCPTaskExecutor) FlushWatermarkForAllTables(ttl time.Duration) (err
 		for _, update := range updates {
 			update.table.mu.Lock()
 			current := update.table.jobs[JobKey{JobName: update.job.jobName, JobID: update.job.jobID}]
-			if current == update.job && current.currentLSN == update.lsn && current.state == ISCPJobState_Completed {
+			if current == update.job && current.currentLSN == update.lsn && current.isActiveAndCompleted() {
 				current.state = ISCPJobState_Pending
 				current.currentLSN = update.lsn + 1
 				current.persistedWatermark = update.watermark

@@ -29,7 +29,8 @@ import (
 
 func TestInternalInsertPurposeAndQualifiedTarget(t *testing.T) {
 	dedup := &plan.AlterCopyOpt{TargetTableName: "target", SkipPkDedup: true}
-	copyOpts := StatementOption{}.WithAlterTableCopy("db", dedup).InternalInsertOptions()
+	require.Nil(t, StatementOption{}.WithAlterTableCopy("db", nil, nil).InternalInsertOptions())
+	copyOpts := StatementOption{}.WithAlterTableCopy("db", dedup, nil).InternalInsertOptions()
 	require.Same(t, dedup, copyOpts.DedupFor("db", "target"))
 	require.True(t, copyOpts.IsCopyTarget("db", "target"))
 	require.False(t, copyOpts.IsCopyTarget("other", "target"))

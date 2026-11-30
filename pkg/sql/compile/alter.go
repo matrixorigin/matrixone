@@ -729,10 +729,6 @@ func shouldEnableAlterCopyPipelineFlush(opt *plan.AlterCopyOpt) bool {
 	return opt != nil && opt.SkipPkDedup
 }
 
-func alterCopyStatementOption(database string, alterOpt *plan.AlterCopyOpt) executor.StatementOption {
-	return executor.StatementOption{}.WithAlterTableCopy(database, alterOpt)
-}
-
 func alterCopyVisibleColumns(cols []*plan.ColDef) (map[string]*plan.ColDef, bool) {
 	byName := make(map[string]*plan.ColDef, len(cols))
 	for _, col := range cols {
@@ -799,10 +795,10 @@ func getAlterCopyPkPrecheck(qry *plan.AlterTable) (pkCols []string, checkNotNull
 		if typ := types.T(newCol.Typ.Id); typ == types.T_float32 || typ == types.T_float64 {
 			return nil, false
 		}
-		if oldCol.Typ.AutoIncr && !oldCol.GetNotNull() && !oldCol.Typ.NotNullable {
-			return nil, false
-		}
-		if !oldCol.GetNotNull() && !oldCol.GetTyp().NotNullable {
+		if !plan2.AlterCopyColumnNotNull(oldCol) {
+			if oldCol.Typ.AutoIncr {
+				return nil, false
+			}
 			checkNotNull = true
 		}
 	}
@@ -1366,7 +1362,8 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 			zap.Error(err))
 		return err
 	}
-	opt := alterCopyStatementOption(dbName, alterCopyOpt)
+	sourceAutoCols := mapCloneAutoIncrColumns(qry.TableDef, qry.CopyTableDef, true)
+	opt := executor.StatementOption{}.WithAlterTableCopy(dbName, alterCopyOpt, sourceAutoCols)
 	insertTmpDataSQL := alterCopySQLAtLineageSnapshot(qry.InsertTmpDataSql, lineagePlan)
 	err = func() error {
 		if !shouldEnableAlterCopyPipelineFlush(alterCopyOpt) {
@@ -1399,11 +1396,7 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 		return err
 	}
 	if err = c.reconcileAlterCopyAutoIncrement(
-		dbName,
-		qry.TableDef,
-		qry.CopyTableDef,
-		newRel,
-		cleanup,
+		dbName, qry.TableDef.TblId, sourceAutoCols, qry.CopyTableDef, newRel, cleanup,
 	); err != nil {
 		return err
 	}
@@ -1690,7 +1683,8 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 // a reused name.
 func (c *Compile) reconcileAlterCopyAutoIncrement(
 	dbName string,
-	srcDef *plan.TableDef,
+	srcTableID uint64,
+	sourceNames map[int32]string,
 	copyDef *plan.TableDef,
 	newRel engine.Relation,
 	cleanup *alterCopyAutoIncrementCleanup,
@@ -1710,11 +1704,10 @@ func (c *Compile) reconcileAlterCopyAutoIncrement(
 	}
 
 	sourceOffsets := make(map[string]uint64)
-	sourceNames := mapCloneAutoIncrColumns(srcDef, copyDef, true)
 	if len(sourceNames) > 0 {
 		sql := fmt.Sprintf(
 			"select col_index, offset from mo_catalog.mo_increment_columns where table_id = %d",
-			srcDef.TblId,
+			srcTableID,
 		)
 		result, err := c.runSqlWithResultAndOptions(
 			sql,

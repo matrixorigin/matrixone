@@ -35,7 +35,8 @@ type container struct {
 	// tblId is a local copy of TableDef.TblId, refreshed by
 	// refreshAutoIncrementTableID.  Storing it here avoids mutating the
 	// shared *plan.TableDef that other operators may read concurrently.
-	tblId uint64
+	tblId          uint64
+	zeroToNullCols []int32
 }
 type PreInsert struct {
 	ctr container
@@ -53,7 +54,7 @@ type PreInsert struct {
 	ClusterByExpr      *plan.Expr
 	ColOffset          int32
 	RejectZeroTemporal bool
-	PreserveAutoValues bool
+	PreservedAutoCols  []string
 
 	vm.OperatorBase
 }

@@ -145,10 +145,7 @@ func (t *TableEntry) getCandidate() (iter []*IterationContext, minFromTS types.T
 	defer t.mu.RUnlock()
 	candidates := make([]*JobEntry, 0, len(t.jobs))
 	for _, sinker := range t.jobs {
-		if !sinker.IsInitedAndFinished() {
-			continue
-		}
-		if sinker.dropAt != 0 {
+		if !sinker.isActiveAndCompleted() {
 			continue
 		}
 		if t.exec != nil && t.exec.IsJobFenced(NewJobRuntimeKey(t.accountID, t.tableID, sinker.jobName, sinker.jobID)) {
@@ -159,7 +156,7 @@ func (t *TableEntry) getCandidate() (iter []*IterationContext, minFromTS types.T
 	iterations := make([]*IterationContext, 0, len(candidates))
 	minFromTS = types.MaxTs()
 	for _, sinker := range candidates {
-		if sinker.watermark.IsEmpty() && sinker.state == ISCPJobState_Completed {
+		if sinker.watermark.IsEmpty() {
 			iterations = append(iterations, &IterationContext{
 				tableID:   t.tableID,
 				accountID: t.accountID,
@@ -254,7 +251,7 @@ func (t *TableEntry) UpdateWatermark(iter *IterationContext) error {
 			JobName: jobName,
 			JobID:   iter.jobIDs[i],
 		}]
-		if jobEntry == nil || jobEntry.dropAt != 0 || jobEntry.state != ISCPJobState_Completed || jobEntry.currentLSN+1 != iter.lsn[i] || (t.exec != nil && t.exec.IsJobFenced(NewJobRuntimeKey(t.accountID, t.tableID, jobName, iter.jobIDs[i]))) {
+		if jobEntry == nil || !jobEntry.isActiveAndCompleted() || jobEntry.currentLSN+1 != iter.lsn[i] || (t.exec != nil && t.exec.IsJobFenced(NewJobRuntimeKey(t.accountID, t.tableID, jobName, iter.jobIDs[i]))) {
 			return nil
 		}
 		next := jobEntry.watermark.Next()

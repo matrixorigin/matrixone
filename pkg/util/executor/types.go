@@ -59,9 +59,10 @@ const (
 )
 
 type InternalInsertOptions struct {
-	Purpose  InternalInsertPurpose
-	Database string
-	Dedup    *plan.AlterCopyOpt
+	Purpose           InternalInsertPurpose
+	Database          string
+	Dedup             *plan.AlterCopyOpt
+	PreservedAutoCols []string // Sorted destination names of inherited auto-increment columns.
 }
 
 func (o *InternalInsertOptions) DedupFor(database, tableName string) *plan.AlterCopyOpt {

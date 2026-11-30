@@ -144,17 +144,27 @@ func AlterCopyKeyColumnValueUnchanged(oldCol, newCol *ColDef, sameNullability bo
 	if oldCol.GeneratedCol != nil || newCol.GeneratedCol != nil {
 		return false
 	}
-	return alterCopyTypeValueUnchanged(&oldCol.Typ, &newCol.Typ, sameNullability)
+	return alterCopyTypeValueUnchanged(oldCol, newCol, sameNullability)
 }
 
 // alterCopyTypeValueUnchanged compares value semantics, not type provenance.
-func alterCopyTypeValueUnchanged(oldTyp, newTyp *Type, sameNullability bool) bool {
+func alterCopyTypeValueUnchanged(oldCol, newCol *ColDef, sameNullability bool) bool {
+	oldTyp, newTyp := &oldCol.Typ, &newCol.Typ
 	return oldTyp.Id == newTyp.Id &&
-		(!sameNullability || oldTyp.NotNullable == newTyp.NotNullable) &&
+		(!sameNullability || AlterCopyColumnNotNull(oldCol) == AlterCopyColumnNotNull(newCol)) &&
 		oldTyp.AutoIncr == newTyp.AutoIncr &&
 		oldTyp.Width == newTyp.Width &&
 		oldTyp.Scale == newTyp.Scale &&
 		sameTypeMemberDomain(oldTyp, newTyp)
+}
+
+// AlterCopyColumnNotNull reads the DDL constraint used by COPY INSERT and the
+// catalog. A new plan column may not carry the catalog's derived Type.NotNullable.
+func AlterCopyColumnNotNull(col *ColDef) bool {
+	if col.Default != nil {
+		return !col.Default.NullAbility
+	}
+	return col.NotNull || col.Typ.NotNullable
 }
 
 func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext) (*Plan, error) {

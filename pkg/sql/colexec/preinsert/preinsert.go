@@ -70,6 +70,17 @@ func (preInsert *PreInsert) Prepare(proc *process.Process) (err error) {
 		}
 	}
 	if preInsert.HasAutoCol {
+		preInsert.ctr.zeroToNullCols = preInsert.ctr.zeroToNullCols[:0]
+		if !preInsert.IsOldUpdate && !preInsert.IsNewUpdate && shouldTreatZeroAsAutoIncr(proc) {
+			for i, col := range preInsert.TableDef.Cols {
+				if !col.Typ.AutoIncr {
+					continue
+				}
+				if _, inherited := slices.BinarySearch(preInsert.PreservedAutoCols, col.Name); !inherited {
+					preInsert.ctr.zeroToNullCols = append(preInsert.ctr.zeroToNullCols, preInsert.ColOffset+int32(i))
+				}
+			}
+		}
 		preInsert.ctr.tblId = preInsert.TableDef.TblId
 		if err = preInsert.refreshAutoIncrementTableID(proc); err != nil {
 			return
@@ -251,9 +262,7 @@ func (preInsert *PreInsert) Call(proc *proc) (vm.CallResult, error) {
 	preInsert.ctr.buf.AddRowCount(bat.RowCount())
 
 	if preInsert.HasAutoCol {
-		if shouldConvertZeroToNull(preInsert, proc) {
-			convertZeroToNull(preInsert.ctr.buf, preInsert)
-		}
+		convertZeroToNull(preInsert.ctr.buf, preInsert.ctr.zeroToNullCols)
 		start := time.Now()
 		err = genAutoIncrCol(preInsert.ctr.buf, proc, preInsert)
 		if err != nil {
@@ -277,33 +286,16 @@ func (preInsert *PreInsert) Call(proc *proc) (vm.CallResult, error) {
 }
 
 func shouldTreatZeroAsAutoIncr(proc *proc) bool {
-	if proc != nil {
-		if ses := proc.GetSession(); ses != nil {
-			if hasNoAutoValueOnZero, ok := ses.GetSqlModeNoAutoValueOnZero(); ok {
-				return !hasNoAutoValueOnZero
-			}
+	if proc == nil {
+		return false
+	}
+	if ses := proc.GetSession(); ses != nil {
+		if noAutoOnZero, ok := ses.GetSqlModeNoAutoValueOnZero(); ok {
+			return !noAutoOnZero
 		}
 	}
-	resolve := proc.GetResolveVariableFunc()
-	if resolve == nil {
-		return false
-	}
-	value, err := resolve("sql_mode", true, false)
-	if err != nil {
-		return false
-	}
-	mode, ok := value.(string)
-	if !ok {
-		return false
-	}
-	return !strings.Contains(strings.ToUpper(mode), "NO_AUTO_VALUE_ON_ZERO")
-}
-
-func shouldConvertZeroToNull(preInsert *PreInsert, proc *proc) bool {
-	if preInsert.IsOldUpdate || preInsert.IsNewUpdate || preInsert.PreserveAutoValues {
-		return false
-	}
-	return shouldTreatZeroAsAutoIncr(proc)
+	mode := process.ResolveSQLMode(proc)
+	return mode != "" && !strings.Contains(strings.ToUpper(mode), "NO_AUTO_VALUE_ON_ZERO")
 }
 
 // checkZeroTemporalInStrictMode covers expression-produced values that bypass
@@ -324,12 +316,8 @@ func checkZeroTemporalInStrictMode(preInsert *PreInsert, bat *batch.Batch, proc 
 	return nil
 }
 
-func convertZeroToNull(bat *batch.Batch, preInsert *PreInsert) {
-	for i, col := range preInsert.TableDef.Cols {
-		if !col.Typ.AutoIncr {
-			continue
-		}
-		idx := preInsert.ColOffset + int32(i)
+func convertZeroToNull(bat *batch.Batch, cols []int32) {
+	for _, idx := range cols {
 		vec := bat.GetVector(idx)
 		if vec == nil || vec.Length() == 0 {
 			continue

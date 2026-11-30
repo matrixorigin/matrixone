@@ -104,20 +104,19 @@ func (jobEntry *JobEntry) update(
 	}
 }
 
-func (jobEntry *JobEntry) IsInitedAndFinished() bool {
-	return jobEntry.state == ISCPJobState_Completed
+func (jobEntry *JobEntry) isActiveAndCompleted() bool {
+	return jobEntry.dropAt == 0 && jobEntry.state == ISCPJobState_Completed
 }
 
 func (jobEntry *JobEntry) tryFlushWatermark(
 	ctx context.Context,
 	txn client.TxnOperator,
 	threshold time.Duration,
-) (needFlush bool, err error) {
-	if jobEntry.state != ISCPJobState_Completed ||
+) (bool, error) {
+	if !jobEntry.isActiveAndCompleted() ||
 		jobEntry.watermark.Physical()-jobEntry.persistedWatermark.Physical() < threshold.Nanoseconds() {
-		return
+		return false, nil
 	}
-	needFlush = true
 	sql := cdc.CDCSQLBuilder.ISCPLogAdvanceWatermarkSQL(
 		jobEntry.tableInfo.accountID,
 		jobEntry.tableInfo.tableID,
@@ -144,14 +143,13 @@ func (jobEntry *JobEntry) tryFlushWatermark(
 			zap.String("persistedWatermark", jobEntry.persistedWatermark.ToString()),
 			zap.Error(err),
 		)
-		return
+		return false, err
 	}
+	defer result.Close()
 	if result.AffectedRows != 1 {
-		result.Close()
-		return true, moerr.NewInternalErrorNoCtxf("iscp flush watermark: update affected %d rows for job %s (id=%d), expected 1", result.AffectedRows, jobEntry.jobName, jobEntry.jobID)
+		return false, moerr.NewInternalErrorNoCtxf("iscp flush watermark: update affected %d rows for job %s (id=%d), expected 1", result.AffectedRows, jobEntry.jobName, jobEntry.jobID)
 	}
-	result.Close()
-	return
+	return true, nil
 }
 
 func (jobEntry *JobEntry) StringLocked() string {

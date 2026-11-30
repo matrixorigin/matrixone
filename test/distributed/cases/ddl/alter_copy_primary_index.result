@@ -193,6 +193,14 @@ Cannot change column 'id': used in a foreign key constraint 'fk_generated_change
 select c.id,c.pid,p.id from generated_child_changed c left join generated_parent_changed p on c.pid=p.id;
 ➤ id[4,32,0]  ¦  pid[3,6,2]  ¦  id[3,6,2]  𝄀
 1  ¦  2.42  ¦  2.42
+alter table generated_parent_changed algorithm=copy, modify id decimal(6,2) not null;
+insert into generated_child_changed values (2,2.42);
+insert into generated_child_changed values (3,2.40);
+internal error: Cannot add or update a child row: a foreign key constraint fails
+select c.id,p.id from generated_child_changed c join generated_parent_changed p on c.pid=p.id order by c.id;
+➤ id[4,32,0]  ¦  id[3,6,2]  𝄀
+1  ¦  2.42  𝄀
+2  ¦  2.42
 create table generated_ref_parent (id decimal(6,2) primary key);
 insert into generated_ref_parent values (2.42),(2.40);
 create table generated_ref_child (a decimal(5,2), g decimal(6,2) generated always as (a*2) stored, constraint fk_generated_ref foreign key(g) references generated_ref_parent(id));
@@ -295,6 +303,29 @@ insert into auto_added(v) values (30);
 select count(*),count(distinct id),min(id)>0 from auto_added;
 ➤ count(*)[-5,64,0]  ¦  count(distinct id)[-5,64,0]  ¦  min(id) > 0[-7,1,0]  𝄀
 3  ¦  3  ¦  1
+create table auto_mixed (kept int auto_increment, id int not null, tag int);
+set sql_mode = 'NO_AUTO_VALUE_ON_ZERO';
+insert into auto_mixed values (0,0,10),(8,0,20);
+alter table auto_mixed algorithm=copy, change kept renamed int auto_increment after tag, modify id int auto_increment, add primary key(id);
+Duplicate entry '0' for key 'id'
+select kept,id,tag from auto_mixed order by tag;
+➤ kept[4,32,0]  ¦  id[4,32,0]  ¦  tag[4,32,0]  𝄀
+0  ¦  0  ¦  10  𝄀
+8  ¦  0  ¦  20
+set sql_mode = '';
+alter table auto_mixed algorithm=copy, change kept renamed int auto_increment after tag, modify id int auto_increment, add primary key(id);
+select renamed from auto_mixed order by tag;
+➤ renamed[4,32,0]  𝄀
+0  𝄀
+8
+select id from auto_mixed order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2
+insert into auto_mixed(tag) values (30);
+select renamed>8,id>2 from auto_mixed where tag=30;
+➤ renamed > 8[-7,1,0]  ¦  id > 2[-7,1,0]  𝄀
+1  ¦  1
 set sql_mode = @saved_sql_mode;
 create table enum_copy (id int primary key, e enum('a','b',''), unique key ux(e));
 insert ignore into enum_copy values (1,'bad'),(2,'');

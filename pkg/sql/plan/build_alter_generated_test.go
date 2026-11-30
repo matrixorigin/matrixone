@@ -38,6 +38,14 @@ func TestAlterCopyPreservedGeneratedSourceProof(t *testing.T) {
 				old.Cols[1].GeneratedCol.Expr, {Expr: &pb.Expr_T{T: &pb.TargetType{}}},
 			}}}}
 		}, map[string]bool{"g": true, "h": true}},
+		{"materialized g becomes ordinary while its old input changes", func(_, target *TableDef, _ *AlterTableContext) {
+			target.Cols[0].Typ.Scale++
+			target.Cols[1].GeneratedCol = nil
+		}, map[string]bool{"g": true, "h": true}},
+		{"destination acquires a non-null constraint", func(_, target *TableDef, _ *AlterTableContext) {
+			target.Cols[1].GeneratedCol = nil
+			target.Cols[1].Default = &pb.Default{NullAbility: false}
+		}, map[string]bool{}},
 		{"source type changed", func(_, target *TableDef, _ *AlterTableContext) { target.Cols[0].Typ.Scale++ }, map[string]bool{}},
 		{"column reorder", func(_, target *TableDef, _ *AlterTableContext) {
 			target.Cols[0], target.Cols[2] = target.Cols[2], target.Cols[0]

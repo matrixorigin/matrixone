@@ -96,6 +96,12 @@ insert into generated_child_changed select 1,id from generated_parent_changed;
 alter table generated_parent_changed algorithm=copy, change a a decimal(5,1);
 select c.id,c.pid,p.id from generated_child_changed c left join generated_parent_changed p on c.pid=p.id;
 
+-- Removing the expression copies the existing parent keys and keeps the FK live.
+alter table generated_parent_changed algorithm=copy, modify id decimal(6,2) not null;
+insert into generated_child_changed values (2,2.42);
+insert into generated_child_changed values (3,2.40);
+select c.id,p.id from generated_child_changed c join generated_parent_changed p on c.pid=p.id order by c.id;
+
 -- Child-side recomputation uses the ordinary foreign-key check on COPY INSERT.
 create table generated_ref_parent (id decimal(6,2) primary key);
 insert into generated_ref_parent values (2.42),(2.40);
@@ -179,6 +185,18 @@ insert into auto_added values (10),(20);
 alter table auto_added algorithm=copy, add column id bigint not null auto_increment, add primary key(id);
 insert into auto_added(v) values (30);
 select count(*),count(distinct id),min(id)>0 from auto_added;
+-- A promoted column follows the session mode while a renamed auto column keeps its stored zero.
+create table auto_mixed (kept int auto_increment, id int not null, tag int);
+set sql_mode = 'NO_AUTO_VALUE_ON_ZERO';
+insert into auto_mixed values (0,0,10),(8,0,20);
+alter table auto_mixed algorithm=copy, change kept renamed int auto_increment after tag, modify id int auto_increment, add primary key(id);
+select kept,id,tag from auto_mixed order by tag;
+set sql_mode = '';
+alter table auto_mixed algorithm=copy, change kept renamed int auto_increment after tag, modify id int auto_increment, add primary key(id);
+select renamed from auto_mixed order by tag;
+select id from auto_mixed order by id;
+insert into auto_mixed(tag) values (30);
+select renamed>8,id>2 from auto_mixed where tag=30;
 set sql_mode = @saved_sql_mode;
 
 -- Equal ENUM/SET definitions must copy ordinals and bitmaps, not display text.

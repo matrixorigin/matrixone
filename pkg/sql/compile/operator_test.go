@@ -298,11 +298,11 @@ func TestDupOperatorMultiUpdateCountDeleteAffectRows(t *testing.T) {
 func TestDupOperatorPreInsertRejectZeroTemporal(t *testing.T) {
 	op := preinsert.NewArgument()
 	op.RejectZeroTemporal = true
-	op.PreserveAutoValues = true
+	op.PreservedAutoCols = []string{"a", "c"}
 	result := dupOperator(op, 0, 1)
 	require.NotNil(t, result)
 	require.True(t, result.(*preinsert.PreInsert).RejectZeroTemporal)
-	require.True(t, result.(*preinsert.PreInsert).PreserveAutoValues)
+	require.Equal(t, op.PreservedAutoCols, result.(*preinsert.PreInsert).PreservedAutoCols)
 }
 
 func TestConstructPreInsertPreservesAutoValuesOnlyForCopyTarget(t *testing.T) {
@@ -316,22 +316,22 @@ func TestConstructPreInsertPreservesAutoValuesOnlyForCopyTarget(t *testing.T) {
 		name   string
 		copy   bool
 		target string
-		want   bool
+		want   []string
 	}{
-		{"copy target", true, "t_copy", true},
-		{"other target", true, "index_table", false},
-		{"index backfill", false, "t_copy", false},
+		{"copy target", true, "t_copy", []string{"kept"}},
+		{"other target", true, "index_table", nil},
+		{"index backfill", false, "t_copy", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opts := executor.StatementOption{}.WithIndexBackfillOpt("", &plan.AlterCopyOpt{TargetTableName: tc.target})
 			if tc.copy {
-				opts = executor.StatementOption{}.WithAlterTableCopy("", &plan.AlterCopyOpt{TargetTableName: tc.target})
+				opts = executor.StatementOption{}.WithAlterTableCopy("", &plan.AlterCopyOpt{TargetTableName: tc.target}, map[int32]string{2: "kept"})
 			}
 			ctx := context.WithValue(context.Background(), defines.InternalInsertOptionsKey{}, opts.InternalInsertOptions())
 			proc.Ctx = ctx
 			op, err := constructPreInsert(nodes, node, nil, proc)
 			require.NoError(t, err)
-			require.Equal(t, tc.want, op.PreserveAutoValues)
+			require.Equal(t, tc.want, op.PreservedAutoCols)
 		})
 	}
 }

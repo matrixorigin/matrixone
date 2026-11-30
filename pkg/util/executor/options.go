@@ -17,6 +17,7 @@ package executor
 import (
 	"context"
 	"maps"
+	"slices"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -173,11 +174,14 @@ func (opts StatementOption) WithAccountID(accountID uint32) StatementOption {
 	return opts
 }
 
-func (opts StatementOption) WithAlterTableCopy(database string, opt *plan.AlterCopyOpt) StatementOption {
+func (opts StatementOption) WithAlterTableCopy(database string, opt *plan.AlterCopyOpt, sourceAutoCols map[int32]string) StatementOption {
 	if opt == nil {
 		opts.internalInsertOptions = nil
 	} else {
-		opts.internalInsertOptions = &InternalInsertOptions{Purpose: InternalInsertCopy, Database: database, Dedup: opt}
+		opts.internalInsertOptions = &InternalInsertOptions{
+			Purpose: InternalInsertCopy, Database: database, Dedup: opt,
+			PreservedAutoCols: slices.Sorted(maps.Values(sourceAutoCols)),
+		}
 	}
 	return opts
 }
