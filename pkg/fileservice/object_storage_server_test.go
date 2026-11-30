@@ -1246,7 +1246,7 @@ func TestServerProbeCallerMemoryBlocksNothing(t *testing.T) {
 		pr, pw := io.Pipe()
 		go func() {
 			<-gate
-			r := PrefetchRange{Offset: int64(i) * 10 << 10, Size: 4 << 10}
+			r := PrefetchRange{Offset: int64(i%25) * 10 << 10, Size: 4 << 10}
 			b, err := probeRead(fs, r)
 			if err != nil {
 				_ = pw.CloseWithError(err)
