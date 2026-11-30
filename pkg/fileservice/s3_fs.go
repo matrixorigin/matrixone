@@ -1369,14 +1369,7 @@ read_s3:
 		}
 	}
 	s3ReadStart := time.Now()
-	if forcePerEntryRangeRead {
-		err = s.readEntriesIndividually(ctx, vector)
-	} else if s.streamsApart(ctx, vector) {
-		err = s.readStreamsApart(ctx, vector, forceMinimalRangeRead)
-	} else {
-		err = s.read(ctx, vector, forceMinimalRangeRead, false)
-	}
-	if err != nil {
+	if err = s.readStorage(ctx, vector, forceMinimalRangeRead, forcePerEntryRangeRead); err != nil {
 		return err
 	}
 	metric.FSReadDurationS3Read.Observe(time.Since(s3ReadStart).Seconds())
@@ -1427,86 +1420,97 @@ func (s *S3FS) streamsApart(ctx context.Context, vector *IOVector) bool {
 	return joins && streams
 }
 
-// readStreamsApart reads the entries of vector not done that materialize as one vector,
-// then each streamed entry that does not by itself.
-func (s *S3FS) readStreamsApart(ctx context.Context, vector *IOVector, forceMinimalRangeRead bool) error {
-	max := s.diskCache.memoryPrefetchMax
-	sub := func(entries []IOEntry) *IOVector {
-		return &IOVector{FilePath: vector.FilePath, Entries: entries, ExpireAt: vector.ExpireAt,
-			Policy: vector.Policy, indexTier: vector.indexTier}
-	}
-	var joined, streamed []int
+// storageGroup is entries of a read that one read of object storage serves.
+type storageGroup struct {
+	entries []int
+	// minimal reads only the range of its entries, never the whole object.
+	minimal bool
+	// alone is one entry read by itself.
+	alone bool
+}
+
+// errReadApart is what read returns for a vector whose entries are read each by itself.
+var errReadApart = moerr.NewInternalErrorNoCtx("fileservice: read entries apart")
+
+// planStorage returns the groups the entries of vector not done read object storage in,
+// in order: with apart, each entry alone, by offset; with streamed entries that do not take
+// their bytes from the fills holding them beside entries that do, the entries that do, then
+// each such streamed entry alone; otherwise all of them. minimal is set on every group but
+// the entries read alone, which read only their own range.
+func (s *S3FS) planStorage(ctx context.Context, vector *IOVector, minimal, apart bool) []storageGroup {
+	var undone []int
 	for i := range vector.Entries {
-		if e := &vector.Entries[i]; !e.done {
-			if e.materializes(max) {
+		if !vector.Entries[i].done {
+			undone = append(undone, i)
+		}
+	}
+	alone := func(entries []int) []storageGroup {
+		groups := make([]storageGroup, len(entries))
+		for j, i := range entries {
+			groups[j] = storageGroup{entries: []int{i}, minimal: true, alone: true}
+		}
+		return groups
+	}
+	if apart {
+		slices.SortStableFunc(undone, func(a, b int) int {
+			return cmp.Compare(vector.Entries[a].Offset, vector.Entries[b].Offset)
+		})
+		return alone(undone)
+	}
+	if s.streamsApart(ctx, vector) {
+		max := s.diskCache.memoryPrefetchMax
+		var joined, streamed []int
+		for _, i := range undone {
+			if vector.Entries[i].materializes(max) {
 				joined = append(joined, i)
 			} else {
 				streamed = append(streamed, i)
 			}
 		}
+		return append([]storageGroup{{entries: joined, minimal: minimal}}, alone(streamed)...)
 	}
-	rest := sub(make([]IOEntry, 0, len(joined)))
-	firstValidated := int64(math.MaxInt64)
-	for _, i := range joined {
-		rest.Entries = append(rest.Entries, vector.Entries[i])
-		firstValidated = min(firstValidated, vector.Entries[i].Offset)
-	}
-	err := s.read(ctx, rest, forceMinimalRangeRead, false)
-	for j, i := range joined {
-		vector.Entries[i] = rest.Entries[j]
-	}
-	if err != nil {
+	return []storageGroup{{entries: undone, minimal: minimal}}
+}
+
+// readStorage reads the entries of vector not done from object storage, the groups of
+// planStorage in order, each by read; a group read finds to read entry by entry is planned
+// again so. Once a group proved the object readable, a 416 for an entry read alone past its
+// first byte is a short object: a group of several entries proves it from the least
+// offset of its entries, an entry read alone that does not stream from its offset.
+func (s *S3FS) readStorage(ctx context.Context, vector *IOVector, minimal, apart bool) error {
+	groups := s.planStorage(ctx, vector, minimal, apart)
+	if len(groups) == 1 && !groups[0].alone {
+		err := s.read(ctx, vector, minimal, false)
+		if errors.Is(err, errReadApart) {
+			return s.readStorage(ctx, vector, true, true)
+		}
 		return err
 	}
-	for _, i := range streamed {
+	validated := int64(math.MaxInt64)
+	for _, g := range groups {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		single := sub([]IOEntry{vector.Entries[i]})
-		err := s.read(ctx, single, true, single.Entries[0].Offset > firstValidated)
-		vector.Entries[i] = single.Entries[0]
+		sub := &IOVector{FilePath: vector.FilePath, ExpireAt: vector.ExpireAt, Policy: vector.Policy,
+			indexTier: vector.indexTier, Entries: make([]IOEntry, 0, len(g.entries))}
+		for _, i := range g.entries {
+			sub.Entries = append(sub.Entries, vector.Entries[i])
+		}
+		later := g.alone && sub.Entries[0].Offset > validated
+		err := s.read(ctx, sub, g.minimal, later)
+		if errors.Is(err, errReadApart) {
+			err = s.readStorage(ctx, sub, true, true)
+		}
+		for j, i := range g.entries {
+			vector.Entries[i] = sub.Entries[j]
+		}
 		if err != nil {
 			return err
 		}
-	}
-	return nil
-}
-
-func (s *S3FS) readEntriesIndividually(ctx context.Context, vector *IOVector) error {
-	// Read exact entry ranges when a full-object cache fill cannot serve this
-	// request, without fetching the potentially much larger sparse envelope.
-	// Only a fully consumed and validated buffered entry proves that later
-	// offsets are beyond an otherwise readable object.
-	// The entries are read by offset, so an entry beyond the object's end is read after
-	// one before it proved the object readable.
-	firstValidatedOffset := int64(math.MaxInt64)
-	order := make([]int, 0, len(vector.Entries))
-	for i := range vector.Entries {
-		if !vector.Entries[i].done {
-			order = append(order, i)
-		}
-	}
-	slices.SortStableFunc(order, func(a, b int) int {
-		return cmp.Compare(vector.Entries[a].Offset, vector.Entries[b].Offset)
-	})
-	for _, i := range order {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		single := &IOVector{
-			FilePath:  vector.FilePath,
-			Entries:   []IOEntry{vector.Entries[i]},
-			ExpireAt:  vector.ExpireAt,
-			Policy:    vector.Policy,
-			indexTier: vector.indexTier,
-		}
-		if err := s.read(ctx, single, true, single.Entries[0].Offset > firstValidatedOffset); err != nil {
-			return err
-		}
-		vector.Entries[i] = single.Entries[0]
-		entry := &vector.Entries[i]
-		if !entry.streams() {
-			firstValidatedOffset = min(firstValidatedOffset, entry.Offset)
+		for _, e := range sub.Entries {
+			if !g.alone || !e.streams() {
+				validated = min(validated, e.Offset)
+			}
 		}
 	}
 	return nil
@@ -1576,7 +1580,7 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead
 	// backend-specific error rather than HTTP 416.
 	if !readFullObject {
 		if _, isHDFS := s.rawStorage.(*HDFS); !isHDFS && vector.shouldSplitSparseRead(min, max) {
-			return s.readEntriesIndividually(ctx, vector)
+			return errReadApart
 		}
 	}
 
@@ -1621,7 +1625,7 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead
 		// I/O merge. Fetch only the missing ranges instead of reading the whole
 		// object again without a cache publication to amortize that read.
 		if _, _, expensive := vector.expensiveMinimalRangeRead(); expensive {
-			return s.readEntriesIndividually(ctx, vector)
+			return errReadApart
 		}
 		min, max = vector.readMinimalRange()
 		readFullObject = false

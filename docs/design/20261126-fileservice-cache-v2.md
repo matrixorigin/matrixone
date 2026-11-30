@@ -77,7 +77,9 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
   it, the bytes a running fill of its cache holds are taken from that fill, and only the
   others are read from object storage. It waits on no other fill to end; a fill it takes
   bytes from is promoted with it. The first part of a whole object of unknown size may
-  read bytes another fill holds.
+  read bytes another fill holds; the rest starts once that part's response tells the size,
+  while its bytes still arrive. A first part answered as of an object with no bytes reads
+  none, so a whole read of an empty object fails as on the disk backend.
 - A fill is waiting, running or ended. All fills, in every state, are in one registry. There
   is no separate prefetch queue, live queue or worker pool; a waiting fill holds no
   goroutine and no resource.
@@ -94,6 +96,11 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
 
 ### Reads join fills (decision)
 
+- A read takes each byte it needs from the first of these that holds it: the memory
+  cache, a range published in its own cache, a fill of its own cache, object storage.
+- What a read reads from object storage, it groups by policy only: one range around its
+  entries, each entry by itself (exact reads, sparse entries), or a whole object. The
+  sources and their order do not depend on the grouping.
 - A read that misses the cache joins every fill of its own cache that holds bytes it needs,
   waiting or running, each for the bytes it holds, and makes foreground fills only for the
   gaps. A fill that ended holds only the bytes it wrote.
