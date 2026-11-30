@@ -1194,3 +1194,124 @@ func TestReview6103121699SiblingCTEPositionalConsumer(t *testing.T) {
 		require.Equal(t, []string{"c", "d"}, cols)
 	})
 }
+
+// TestReview6105226098StarCarryOrdinalNestedDeclarations guards the
+// star-carry pagination contract: an authored x.* expands to bound,
+// ordered, collision-free slots (never a hidden leak), the standalone
+// ORDER-BY ordinals keep their authored-visible arity, the bare
+// same-heading ORDER stays the plain engine's typed ambiguity, and a
+// declaration body carrying its OWN mixed star (SELECT 7 AS first, t.*,
+// 5 AS last) provisions through the paginated consumer exactly like its
+// explicit twin. Every case runs as an independent subtest: a failure in
+// one never hides the evidence of the others.
+func TestReview6105226098StarCarryOrdinalNestedDeclarations(t *testing.T) {
+	runSQLIntegration(t, func(cluster embed.Cluster) {
+		rt, rc := context.WithTimeout(t.Context(), 3*time.Minute)
+		defer rc()
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		_, err = db.ExecContext(rt, "create database if not exists r6095_sort_db")
+		require.NoError(t, err)
+		defer cleanupSQLIntegration(t, cn, "drop database if exists r6095_sort_db")
+		for _, ddl := range []string{"create table if not exists r6095_sort_db.k147x (v int)", "delete from r6095_sort_db.k147x", "insert into r6095_sort_db.k147x values (-1)"} {
+			_, err = db.ExecContext(rt, ddl)
+			require.NoError(t, err)
+		}
+		conn, cerr := db.Conn(rt)
+		require.NoError(t, cerr)
+		defer conn.Close()
+		_, uerr := conn.ExecContext(rt, "use r6095_sort_db")
+		require.NoError(t, uerr)
+
+		X1 := "select * from (select 1 as a union all select 2 as a) t0"
+		X2 := "select * from (select 1 as a, 2 as b union all select 2 as a, 1 as b) t0"
+		Yc := "select * from (select 1 as a, 9 as c union all select 2 as a, 8 as c) t2"
+		mixedDecl := "select 7 as first, t.*, 5 as last from (select 1 as a, 2 as b union all select 2 as a, 1 as b) t"
+		mixedTwin := "select 7 as first, t.a, t.b, 5 as last from (select 1 as a, 2 as b union all select 2 as a, 1 as b) t"
+
+		rowsCase := func(tt *testing.T, query string) (string, []string) {
+			tt.Helper()
+			qctx, cancel := context.WithTimeout(rt, 20*time.Second)
+			defer cancel()
+			rows, qerr := conn.QueryContext(qctx, query)
+			require.NoError(tt, qerr)
+			defer rows.Close()
+			cols, cerr := rows.Columns()
+			require.NoError(tt, cerr)
+			var pairs string
+			for rows.Next() {
+				vals := make([]sql.RawBytes, len(cols))
+				ptrs := make([]any, len(cols))
+				for i := range vals {
+					ptrs[i] = &vals[i]
+				}
+				require.NoError(tt, rows.Scan(ptrs...))
+				part := "("
+				for i, v := range vals {
+					if i > 0 {
+						part += ","
+					}
+					if v == nil {
+						part += "NULL"
+					} else {
+						part += string(v)
+					}
+				}
+				pairs += part + ")"
+			}
+			require.NoError(tt, rows.Err())
+			return pairs, cols
+		}
+		expectRows := func(name, query, wantRow, wantCols string) {
+			t.Run(name, func(ts *testing.T) {
+				gotRow, gotCols := rowsCase(ts, query)
+				require.Equal(ts, wantRow, gotRow)
+				require.Equal(ts, wantCols, fmt.Sprint(gotCols))
+			})
+		}
+		expectTyped := func(name, query string, wantErr int, msgPart string) {
+			t.Run(name, func(t *testing.T) {
+				qctx, cancel := context.WithTimeout(rt, 20*time.Second)
+				defer cancel()
+				var sink string
+				qerr := conn.QueryRowContext(qctx, query).Scan(&sink)
+				require.Error(t, qerr)
+				me, ok := qerr.(*mysql.MySQLError)
+				require.True(t, ok, "not a typed mysql error: %v", qerr)
+				require.Equal(t, wantErr, int(me.Number))
+				require.Contains(t, me.Message, msgPart)
+			})
+		}
+
+		// The exact reviewed star witness plus its matched controls.
+		expectRows("star_carry_with_colliding_scalar", fmt.Sprintf(`select ((with x as (%s), y as (%s) (with k147x as (select 1 as v) select x.* from x join y on x.a = y.a) order by c + (select max(v) from k147x) limit 2) limit 1) as w from (select 5 as c) o`, X1, Yc), "(2)", "[w]")
+		expectRows("explicit_xa_control", fmt.Sprintf(`select ((with x as (%s), y as (%s) (with k147x as (select 1 as v) select x.a from x join y on x.a = y.a) order by c + (select max(v) from k147x) limit 2) limit 1) as w from (select 5 as c) o`, X1, Yc), "(2)", "[w]")
+		expectRows("schema_qualified_physical_scalar", fmt.Sprintf(`select ((with x as (%s), y as (%s) (with k147x as (select 1 as v) select x.* from x join y on x.a = y.a) order by c + (select max(v) from r6095_sort_db.k147x) limit 2) limit 1) as w from (select 5 as c) o`, X1, Yc), "(2)", "[w]")
+		expectRows("no_outer", fmt.Sprintf(`select ((with x as (%s), y as (%s) (with k147x as (select 1 as v) select x.* from x join y on x.a = y.a) order by c + (select max(v) from k147x) limit 2) limit 1) as w`, X1, Yc), "(2)", "[w]")
+		// The wide and mixed-placement projections through the relation.
+		expectRows("wide_multicol_relation", fmt.Sprintf(`with x as (%s), y as (%s), q as (((with k147x as (select 1 as v) select x.* from x join y on x.a = y.a) order by c + (select max(v) from k147x) limit 2) limit 1) select * from q`, X2, Yc), "(2,1)", "[a b]")
+		expectRows("mixed_placement_relation", fmt.Sprintf(`with x as (%s), y as (%s), q as (((with k147x as (select 1 as v) select 7 as first, x.*, 5 as last from x join y on x.a = y.a) order by c + (select max(v) from k147x) limit 2) limit 1) select * from q`, X2, Yc), "(7,2,1,5)", "[first a b last]")
+		// The nested mixed-star declaration and its explicit twin: identical
+		// columns, values, width and order.
+		expectRows("nested_mixed_star_declaration", fmt.Sprintf(`with t as (select 1 as a, 2 as b union all select 2 as a, 1 as b), x as (%s), y as (%s), q as (((with k147x as (select 1 as v) select x.* from x join y on x.a = y.a) order by c + (select max(v) from k147x) limit 2) limit 1) select * from q`, mixedDecl, Yc), "(7,2,1,5)", "[first a b last]")
+		expectRows("nested_mixed_star_explicit_twin", fmt.Sprintf(`with t as (select 1 as a, 2 as b union all select 2 as a, 1 as b), x as (%s), y as (%s), q as (((with k147x as (select 1 as v) select x.* from x join y on x.a = y.a) order by c + (select max(v) from k147x) limit 2) limit 1) select * from q`, mixedTwin, Yc), "(7,2,1,5)", "[first a b last]")
+		// Valid authored ordinal versus the standalone out-of-range one:
+		// hidden carried inputs never legalize a position.
+		expectRows("valid_ordinal_one_leading_key", fmt.Sprintf(`with x as (%s), y as (%s), q as (((with k147x as (select 1 as v) select x.* from x join y on x.a = y.a) order by 1, c + (select max(v) from k147x) limit 2) limit 1) select * from q`, X1, Yc), "(1)", "[a]")
+		expectRows("valid_ordinal_two_two_column", fmt.Sprintf(`with x as (%s), y as (%s), q as (((with k147x as (select 1 as v) select x.* from x join y on x.a = y.a) order by 2, c + (select max(v) from k147x) limit 2) limit 1) select * from q`, X2, Yc), "(2,1)", "[a b]")
+		expectTyped("standalone_ordinal_out_of_range", fmt.Sprintf(`with x as (%s), y as (%s), q as (((with k147x as (select 1 as v) select x.* from x join y on x.a = y.a) order by 2, c + (select max(v) from k147x) limit 2) limit 1) select * from q`, X1, Yc), 1149, "ORDER BY position 2 is not in select list")
+		// The validated grouping/aggregate/trim pairings for this family.
+		expectRows("qualified_group_key_carried", fmt.Sprintf(`select ((with x as (%s) (with k147x as (select 1 as v) select max(a) as a from x group by x.b) order by b + (select max(v) from k147x) limit 2) limit 1) as a from (select 0 as b) o`, X2), "(2)", "[a]")
+		expectRows("aggregate_alias_mixed_with_group_key", fmt.Sprintf(`select ((with x as (%s) (with k147x as (select 1 as v) select max(a) as m from x group by b) order by m + b*2 + (select max(v) from k147x) limit 2) limit 1) as m from (select 0 as b) o`, X2), "(2)", "[m]")
+		expectTyped("invalid_non_grouped_input_rejected", fmt.Sprintf(`select ((with x as (%s) (with k147x as (select 1 as v) select max(a) as a from x group by b) order by c + (select max(v) from k147x) limit 2) limit 1) as a`, X2), 1054, "does not exist")
+		expectRows("trim_alias_collision_two_rows", fmt.Sprintf(`with x as (%s), q as (((with k147x as (select 1 as v) select a+0, b as ordinary_trim_0 from x) order by b + (select max(v) from k147x) limit 2) limit 2) select * from q`, X2), "(2,1)(1,2)", "[a + 0 ordinary_trim_0]")
+
+		// The bare same-heading ORDER keeps the plain typed ambiguity, and the
+		// qualified spelling binds the authored input.
+		expectTyped("bare_same_heading_ambiguous", fmt.Sprintf(`with x as (%s), y as (%s), q as (((with k147x as (select 1 as v) select x.* from x join y on x.a = y.a) order by a + (select max(v) from k147x) limit 2) limit 1) select * from q`, X2, Yc), 20301, "ambiguous column reference to 'a'")
+		expectRows("qualified_same_heading_binds_input", fmt.Sprintf(`with x as (%s), y as (%s), q as (((with k147x as (select 1 as v) select x.* from x join y on x.a = y.a) order by x.a + (select max(v) from k147x) limit 2) limit 1) select * from q`, X2, Yc), "(1,2)", "[a b]")
+	})
+}
