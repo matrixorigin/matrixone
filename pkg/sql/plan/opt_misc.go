@@ -892,6 +892,9 @@ func dedupJoinMetadataCols(ctx *plan.DedupJoinCtx) []*plan.ColRef {
 	cols = append(cols, ctx.AuxiliaryRowIdCol)
 	for i := range ctx.ForeignKeyChecks {
 		cols = append(cols, ctx.ForeignKeyChecks[i].EligibilityCol)
+		for j := range ctx.ForeignKeyChecks[i].OfferedCols {
+			cols = append(cols, &ctx.ForeignKeyChecks[i].OfferedCols[j])
+		}
 	}
 	return cols
 }
