@@ -2454,7 +2454,7 @@ func TestIndexReadSeesConcurrentPublication(t *testing.T) {
 			var readCtx context.Context = ctx
 			if overlap {
 				// With disk reads skipped, the first lookup of fillCtxKey is
-				// inside readIndexDownload, after the index-file lookup missed.
+				// the read's choice of sources, after the index-file lookup missed.
 				readCtx = reviewIndexJoinContext{Context: ctx, beforeJoin: sync.OnceFunc(func() {
 					close(atJoin)
 					<-resumeJoin

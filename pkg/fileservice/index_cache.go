@@ -1734,12 +1734,6 @@ func (s *S3FS) indexObjectHeld(filePath string) bool {
 // readIndexObject fills the entries of vector not done from the object's entry in the
 // index-file cache, when it holds the object.
 func (s *S3FS) readIndexObject(ctx context.Context, vector *IOVector) error {
-	// The download registry is read before the cache, so an entry its download published
-	// in between is found in the cache; the entries a download no longer serves are read
-	// from the file it published.
-	if err := s.readIndexDownload(ctx, vector); err != nil || vector.allDone() {
-		return err
-	}
 	diskPath, ok := s.indexObjectCached(vector.FilePath)
 	if !ok {
 		return nil
@@ -1828,33 +1822,6 @@ func (s *S3FS) readIndexObject(ctx context.Context, vector *IOVector) error {
 		perfcounter.Update(ctx, func(counter *perfcounter.CounterSet) {
 			counter.FileService.DiskReadSize.Add(read)
 		})
-	}
-	return nil
-}
-
-// readIndexDownload fills the entries of vector not done from the fills of the object into
-// the index-file cache under way, as a read of the disk cache does, whatever the read's
-// skip of disk-cache reads.
-func (s *S3FS) readIndexDownload(ctx context.Context, vector *IOVector) error {
-	p, err := parseFilePathAtService(vector.FilePath, s.name)
-	if err != nil || isDownload(ctx) {
-		return nil
-	}
-	d := s.diskCache
-	diskPath := d.objectKey(p.File)
-	for i := range vector.Entries {
-		e := &vector.Entries[i]
-		if !e.ranged() || !e.materializes(d.memoryPrefetchMax) {
-			continue
-		}
-		_, filled, err := d.readFromDownload(ctx, diskPath, true, e, vector)
-		var failing *failingReadError
-		if errors.As(err, &failing) {
-			return failing.err
-		}
-		if filled {
-			e.done, e.fromCache = true, d
-		}
 	}
 	return nil
 }

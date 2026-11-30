@@ -594,10 +594,11 @@ type readSources struct {
 // sourcesFor returns the shared sources a read of vector under ctx may take its bytes from.
 func (s *S3FS) sourcesFor(ctx context.Context, vector *IOVector) readSources {
 	p := vector.Policy
-	// A read that skips the disk cache cannot read what a download puts there. The reads
-	// of a download join no prefetch object.
+	// A read that skips the disk cache cannot read what a download puts there; a read of an
+	// index object joins the fills of the index-file cache whatever it skips. The reads of
+	// a download join no prefetch object.
 	// A streamed entry past the bytes a prefetch object buffers opens its own reader.
-	join := s.diskCache != nil && !p.Any(SkipDiskCacheReads) && !isDownload(ctx) &&
+	join := s.diskCache != nil && (!p.Any(SkipDiskCacheReads) || s.indexObject(p)) && !isDownload(ctx) &&
 		vector.materializes(s.diskCache.memoryPrefetchMax)
 	columns := p.Any(ColumnPrefetch, ExactRead)
 	tier := s.tierOf(p)
