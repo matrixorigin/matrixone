@@ -76,4 +76,19 @@ constraint violation: Check constraint 'c5' is violated
 select count(*) as label_rows from b5;
 label_rows
 1
+create table es6 (
+id int primary key,
+e enum('a','b') default 'a',
+s set('a','b') default 'a',
+ge_stored varchar(16) generated always as (cast(e as char)) stored,
+gs_stored varchar(16) generated always as (concat(s,'!')) stored
+);
+insert into es6 (id,e,s) values (1,'b','a,b');
+select id,e,s,ge_stored,gs_stored from es6 order by id;
+id    e    s    ge_stored    gs_stored
+1    b    a,b    b    a,b!
+update es6 set e='a', s='a' where id=1;
+select id,e,s,ge_stored,gs_stored from es6 order by id;
+id    e    s    ge_stored    gs_stored
+1    a    a    a    a!
 drop database if exists issue_33229;

@@ -79,4 +79,18 @@ insert into b5 (k,e) values (1,'22');
 insert into b5 (k,e) values (2,'11');
 select count(*) as label_rows from b5;
 
+-- stored label materialization: authored ENUM/SET label text persists through
+-- INSERT and UPDATE in a STORED VARCHAR (review 6118256363)
+create table es6 (
+  id int primary key,
+  e enum('a','b') default 'a',
+  s set('a','b') default 'a',
+  ge_stored varchar(16) generated always as (cast(e as char)) stored,
+  gs_stored varchar(16) generated always as (concat(s,'!')) stored
+);
+insert into es6 (id,e,s) values (1,'b','a,b');
+select id,e,s,ge_stored,gs_stored from es6 order by id;
+update es6 set e='a', s='a' where id=1;
+select id,e,s,ge_stored,gs_stored from es6 order by id;
+
 drop database if exists issue_33229;

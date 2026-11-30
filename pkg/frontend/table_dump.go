@@ -1989,24 +1989,26 @@ func tableDumpReleasedV1TypeText(typ *plan.Type) (string, bool) {
 			typ.CollationVersion != 0 {
 			return "", false
 		}
-		// The released formatter rendered the column's effective text
-		// collation via ColumnCharsetClause: the implicit table-default
-		// identity (types.CharsetType(T_varchar)) carried no clause, while
-		// the explicit utf8mb4_bin declaration emitted
-		// " CHARACTER SET utf8mb4 COLLATE utf8mb4_bin". Reproduce exactly
-		// those two proven states so a collation-incompatible target can
-		// never collapse onto the released fingerprint; any other
-		// effective collation is unproven and refuses. The column's
-		// CollationVersion is pinned to the proven family state because the
-		// planner itself compares type identity as the (Charset,
-		// CollationVersion) pair: equal Charset bytes under a fenced
-		// revision are a differing effective revision and refuse.
-		switch typ.Charset {
-		case uint32(types.CharsetType(types.T_varchar)):
-		case uint32(types.CharsetUTF8MB4Bin):
-			return fmt.Sprintf("varchar(%d)", typ.Width) +
-				" CHARACTER SET utf8mb4 COLLATE utf8mb4_bin", true
-		default:
+		// The released emission rendered its own text columns clause-less:
+		// the release catalog tracked no per-column collation (SHOW FULL
+		// COLUMNS reported Collation NULL), its effective comparisons were
+		// bytewise, and its server default registered utf8mb4_bin — while a
+		// historical explicit utf8mb4_bin declaration carried a distinct
+		// scale marker (UTF8MB4BinColumnScale) that made the release emit
+		// " CHARACTER SET utf8mb4 COLLATE utf8mb4_bin". That marker no
+		// longer exists in current identity bytes: current columns carry
+		// only the collation identity, and this system's own replay owner
+		// maps the bytewise legacy text that the release emitted clause-less
+		// to the utf8mb4_bin identity. Only the proven clause-less
+		// era-default family may reproduce the released fingerprint, so the
+		// utf8mb4_bin identity renders clause-less and every other
+		// effective identity — including the general_ci label that would
+		// change the table's comparison regime — is unproven and refuses.
+		// The CollationVersion stays pinned to the proven state because the
+		// planner compares type identity as the (Charset, CollationVersion)
+		// pair: equal Charset bytes under a fenced revision are a differing
+		// effective revision and refuse.
+		if typ.Charset != uint32(types.CharsetUTF8MB4Bin) {
 			return "", false
 		}
 		return fmt.Sprintf("varchar(%d)", typ.Width), true
@@ -2033,12 +2035,14 @@ func tableDumpReleasedV1MemberListType(keyword string, typ *plan.Type) (string, 
 }
 
 // tableDumpRecoveredBindingMainHash proves that the recovered pre-label legacy
-// binding reproduces the released v1 manifest's schema fingerprint. A v1
+// binding reproduces the released v1 manifest's schema fingerprint, with the
+// source's table-default identity authenticated before acceptance. A v1
 // writer stored the manifest hash over exactly the binding recovered by
 // RecoverTableDumpV1Bindings, so the load is accepted only when the recovered
 // binding hashes to the manifest's schema hash — under the current fingerprint
 // contract or the released v1 emission — and the manifest's main relation
-// carries that same fingerprint. Any other target schema never reproduces a
+// carries that same fingerprint, and the target's effective table default is
+// identity-equal to the source's. Any other target schema never reproduces a
 // foreign manifest fingerprint and keeps the strict 20301 rejection; nothing
 // is waived globally.
 func tableDumpRecoveredBindingMainHash(
@@ -2053,7 +2057,8 @@ func tableDumpRecoveredBindingMainHash(
 	if err != nil {
 		return "", err
 	}
-	if hash != manifest.SchemaHash {
+	currentMatched := hash == manifest.SchemaHash
+	if !currentMatched {
 		released, releaseErr := tableDumpReleasedV1Fingerprint(recovered)
 		if releaseErr != nil {
 			return "", releaseErr
@@ -2066,7 +2071,34 @@ func tableDumpRecoveredBindingMainHash(
 	if !tableDumpMainRelationHasHash(manifest, hash) {
 		return "", nil
 	}
+	if !currentMatched && !tableDumpReleasedV1DefaultMatches(recovered) {
+		return "", nil
+	}
 	return hash, nil
+}
+
+// tableDumpReleasedV1DefaultMatches proves the target's effective table
+// default is the measured release-family default, and only for the lossy
+// released fingerprint. The release-era writer persisted no table-default
+// identity of its own — its DDL build assigned no DefaultCharset and
+// discarded charset/collate table options entirely (an option-declaring
+// source dumps the identical released fingerprint), its catalog reported
+// every per-column Collation as NULL, and its effective text comparisons
+// were bytewise with the server default utf8mb4_bin. On this system the
+// era's bytewise default text replays as the utf8mb4_bin identity (the
+// same mapping the SHOW CREATE replay owner documents for bytewise legacy
+// text), so a lossy released archive may restore only into a target whose
+// table default and text columns are that measured family; a general_ci
+// default would impose a different, unauthorized comparison regime, a
+// bin-default target with explicitly general_ci columns mixes identities,
+// and both keep the strict 20301 rejection before any write. A previously
+// accepted restore into a general_ci-default target does not authorize
+// the regime change: the archival numeric results (ordinals, bitmaps,
+// generated values) were never collation evidence. The canonical current
+// fingerprint never reaches this check: it already authenticates
+// DefaultCharset bit-exactly.
+func tableDumpReleasedV1DefaultMatches(recovered *plan.TableDef) bool {
+	return recovered != nil && recovered.DefaultCharset == uint32(types.CharsetUTF8MB4Bin)
 }
 
 // Released regular packed indexes stored the same serialized tuples under

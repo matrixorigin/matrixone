@@ -3219,48 +3219,127 @@ func TestTableDumpRejectsResolvedInternalIndex(t *testing.T) {
 // hash, a missing main-relation fingerprint, or no recovered binding rejects.
 // Nothing bypasses the strict schema gate.
 func TestTableDumpRecoveredBindingMainHashAuthenticatesLegacyV1(t *testing.T) {
+	// The released v1 family: an optionless archive whose raw CREATE text is
+	// never authoritative for collation identity. Only the lossy released
+	// fingerprint consults the re-presented default family; the canonical
+	// current hash carries DefaultCharset bit-exactly on its own.
+	// The retained supported-release family: int32, ENUM and SET members and
+	// sized generated varchars, exactly the shape whose released emission
+	// reproduces the authentic artifact fingerprint. The committed restore
+	// contract re-presents these archives into the current system's default
+	// family, receiver-independent.
 	def := &plan.TableDef{
-		Name:      "src",
-		Createsql: "CREATE TABLE src (id INT PRIMARY KEY)",
+		Name: "src",
+		Pkey: &plan.PrimaryKeyDef{PkeyColName: "id", Names: []string{"id"}},
+		Cols: []*plan.ColDef{
+			{
+				Name: "id", OriginName: "id", Primary: true,
+				Typ:     plan.Type{Id: int32(types.T_int32), Scale: -1},
+				Default: &plan.Default{NullAbility: false, OriginString: ""},
+			},
+			{
+				Name: "e", OriginName: "e",
+				Typ:     plan.Type{Id: int32(types.T_enum), Enumvalues: "a,b"},
+				Default: &plan.Default{NullAbility: true, OriginString: "null"},
+			},
+			{
+				Name: "s", OriginName: "s",
+				Typ:     plan.Type{Id: int32(types.T_uint64), Enumvalues: "a,b"},
+				Default: &plan.Default{NullAbility: true, OriginString: "null"},
+			},
+			{
+				Name: "ge", OriginName: "ge",
+				Typ:     plan.Type{Id: int32(types.T_varchar), Width: 16, Charset: uint32(types.CharsetUTF8MB4Bin)},
+				Default: &plan.Default{NullAbility: true, OriginString: "null"},
+				GeneratedCol: &plan.GeneratedCol{
+					OriginString: "concat(e, '!')", IsStored: true, Expr: &plan.Expr{},
+				},
+			},
+			{
+				Name: "gs", OriginName: "gs",
+				Typ:     plan.Type{Id: int32(types.T_varchar), Width: 16, Charset: uint32(types.CharsetUTF8MB4Bin)},
+				Default: &plan.Default{NullAbility: true, OriginString: "null"},
+				GeneratedCol: &plan.GeneratedCol{
+					OriginString: "concat(s, '!')", IsStored: true, Expr: &plan.Expr{},
+				},
+			},
+		},
+		DefaultCharset: uint32(types.CharsetUTF8MB4Bin),
 	}
-	recoveredHash, err := tableSchemaHash(def)
+	releasedHash, err := tableDumpReleasedV1Fingerprint(def)
 	require.NoError(t, err)
-	require.NotEmpty(t, recoveredHash)
+	require.NotEmpty(t, releasedHash)
 
-	manifest := &tableDumpManifest{
+	manifest := tableDumpManifest{
 		Version:     tableDumpFormatVersion,
 		SourceTable: "src",
-		SchemaHash:  recoveredHash,
+		SchemaHash:  releasedHash,
+		CreateSQL:   "create table drel3.src (id int primary key, e ENUM('a','b'), s SET('a','b'), ge VARCHAR(16) generated always as (concat(e,'!')) stored, gs VARCHAR(16) generated always as (concat(s,'!')) stored)",
 		Relations: []tableDumpRelation{{
-			Role: "main", SourceTable: "src", SchemaHash: recoveredHash,
+			Role: "main", SourceTable: "src", SchemaHash: releasedHash,
 		}},
 	}
-	got, err := tableDumpRecoveredBindingMainHash(context.Background(), def, manifest)
+	got, err := tableDumpRecoveredBindingMainHash(context.Background(), def, &manifest)
 	require.NoError(t, err)
-	require.Equal(t, recoveredHash, got, "a manifest carrying the recovered binding's fingerprint accepts")
+	require.Equal(t, releasedHash, got, "the lossy released fingerprint accepts the measured release-family default, whatever the receiving session")
 
-	foreign := &tableDumpManifest{
+	gciDefault := proto.Clone(def).(*plan.TableDef)
+	gciDefault.DefaultCharset = uint32(types.CharsetUTF8)
+	currentHash, err := tableSchemaHash(gciDefault)
+	require.NoError(t, err)
+	require.NotEmpty(t, currentHash)
+	require.NotEqual(t, releasedHash, currentHash, "the canonical current hash must carry the default identity")
+
+	got, err = tableDumpRecoveredBindingMainHash(context.Background(), gciDefault, &manifest)
+	require.NoError(t, err)
+	require.Empty(t, got, "a general_ci table default would impose an unauthorized comparison regime and rejects on the lossy fingerprint before any write")
+
+	mixedColumns := proto.Clone(def).(*plan.TableDef)
+	mixedColumns.Cols[3].Typ.Charset = uint32(types.CharsetUTF8)
+	fingerprintRefused, err := tableDumpReleasedV1Fingerprint(mixedColumns)
+	require.NoError(t, err)
+	require.Empty(t, fingerprintRefused, "an explicitly general_ci generated column refuses the proven clause-less family")
+	got, err = tableDumpRecoveredBindingMainHash(context.Background(), mixedColumns, &manifest)
+	require.NoError(t, err)
+	require.Empty(t, got, "a bin-default target with explicit general_ci columns never reproduces the released fingerprint")
+
+	canonical := tableDumpManifest{
+		Version:     tableDumpFormatVersion,
+		SourceTable: "src",
+		SchemaHash:  currentHash,
+		CreateSQL:   manifest.CreateSQL,
+		Relations: []tableDumpRelation{{
+			Role: "main", SourceTable: "src", SchemaHash: currentHash,
+		}},
+	}
+	got, err = tableDumpRecoveredBindingMainHash(context.Background(), gciDefault, &canonical)
+	require.NoError(t, err)
+	require.Equal(t, currentHash, got, "a canonically hashed current binding accepts through the current fingerprint that already authenticates DefaultCharset")
+
+	foreign := tableDumpManifest{
 		Version:     tableDumpFormatVersion,
 		SourceTable: "src",
 		SchemaHash:  "e6fd1c0e19cb21fa26d1dcb1cd6fee7b17ab57ef68cf4b9b17f70e1f1f8a4e7",
+		CreateSQL:   manifest.CreateSQL,
 		Relations: []tableDumpRelation{{
-			Role: "main", SourceTable: "src", SchemaHash: recoveredHash,
+			Role: "main", SourceTable: "src", SchemaHash: releasedHash,
 		}},
 	}
-	got, err = tableDumpRecoveredBindingMainHash(context.Background(), def, foreign)
+	got, err = tableDumpRecoveredBindingMainHash(context.Background(), def, &foreign)
 	require.NoError(t, err)
 	require.Empty(t, got, "a foreign manifest fingerprint rejects without a waiver")
 
-	missingRelation := &tableDumpManifest{
+	missingRelation := tableDumpManifest{
 		Version:     tableDumpFormatVersion,
 		SourceTable: "src",
-		SchemaHash:  recoveredHash,
+		SchemaHash:  releasedHash,
+		CreateSQL:   manifest.CreateSQL,
 	}
-	got, err = tableDumpRecoveredBindingMainHash(context.Background(), def, missingRelation)
+	got, err = tableDumpRecoveredBindingMainHash(context.Background(), def, &missingRelation)
 	require.NoError(t, err)
 	require.Empty(t, got, "a manifest whose main relation does not carry the fingerprint rejects")
 
-	got, err = tableDumpRecoveredBindingMainHash(context.Background(), nil, manifest)
+	got, err = tableDumpRecoveredBindingMainHash(context.Background(), nil, &manifest)
 	require.NoError(t, err)
 	require.Empty(t, got, "no recovered binding never waives the strict gate")
 }
@@ -3303,7 +3382,7 @@ func TestTableDumpReleasedV1FingerprintMatchesReleasedArtifact(t *testing.T) {
 			{
 				Name:       "ge",
 				OriginName: "ge",
-				Typ:        plan.Type{Id: int32(types.T_varchar), Width: 16, Charset: uint32(types.CharsetType(types.T_varchar))},
+				Typ:        plan.Type{Id: int32(types.T_varchar), Width: 16, Charset: uint32(types.CharsetUTF8MB4Bin)},
 				Default:    &plan.Default{NullAbility: true, OriginString: "null"},
 				GeneratedCol: &plan.GeneratedCol{
 					OriginString: "concat(e, '!')", IsStored: true, Expr: &plan.Expr{},
@@ -3312,7 +3391,7 @@ func TestTableDumpReleasedV1FingerprintMatchesReleasedArtifact(t *testing.T) {
 			{
 				Name:       "gs",
 				OriginName: "gs",
-				Typ:        plan.Type{Id: int32(types.T_varchar), Width: 16, Charset: uint32(types.CharsetType(types.T_varchar))},
+				Typ:        plan.Type{Id: int32(types.T_varchar), Width: 16, Charset: uint32(types.CharsetUTF8MB4Bin)},
 				Default:    &plan.Default{NullAbility: true, OriginString: "null"},
 				GeneratedCol: &plan.GeneratedCol{
 					OriginString: "concat(s, '!')", IsStored: true, Expr: &plan.Expr{},
@@ -3375,22 +3454,31 @@ func TestTableDumpReleasedV1FingerprintMatchesReleasedArtifact(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, refused)
 
-	// The discovered collation discriminator: a same-shape target whose
-	// generated varchar column carries an explicit utf8mb4_bin declaration
-	// renders the released explicit clause and can never match the authentic
-	// archive's implicit fingerprint, while any other unproven effective
-	// text collation refuses instead of guessing.
-	explicitBin := proto.Clone(def).(*plan.TableDef)
-	explicitBin.Cols[3].Typ.Charset = uint32(types.CharsetUTF8MB4Bin)
-	binEmission, ok := tableDumpReleasedV1Emission(explicitBin)
+	// The discovered collation discriminators, traced to the historic bytes:
+	// the release emitted its own bytewise default text clause-less, while
+	// the historical explicit utf8mb4_bin declaration carried a scale marker
+	// (UTF8MB4BinColumnScale) that no longer exists in current identity
+	// bytes — current columns carry only the collation identity, and this
+	// system replays the era's bytewise text as utf8mb4_bin. The bin
+	// identity therefore remains the proven clause-less family; an explicit
+	// general_ci identity would change the comparison regime and refuses
+	// instead of collapsing onto the released fingerprint.
+	binIdentity := proto.Clone(def).(*plan.TableDef)
+	require.True(t, binIdentity.Cols[3].Typ.Charset == uint32(types.CharsetUTF8MB4Bin))
+	binEmission, ok := tableDumpReleasedV1Emission(binIdentity)
 	require.True(t, ok)
-	require.Contains(t, binEmission,
-		"`ge` varchar(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin GENERATED ALWAYS AS (concat(e, '!')) STORED")
-	require.NotEqual(t, emission, binEmission)
-	binHash, err := tableDumpReleasedV1Fingerprint(explicitBin)
+	require.Equal(t, emission, binEmission)
+	binHash, err := tableDumpReleasedV1Fingerprint(binIdentity)
 	require.NoError(t, err)
-	require.NotEqual(t, hash, binHash,
-		"an explicit-collation target must not reproduce the released implicit fingerprint")
+	require.Equal(t, hash, binHash,
+		"the era-default bytewise identity renders within the proven clause-less family")
+
+	generalCI := proto.Clone(def).(*plan.TableDef)
+	generalCI.Cols[3].Typ.Charset = uint32(types.CharsetUTF8)
+	fingerprintRefused, err := tableDumpReleasedV1Fingerprint(generalCI)
+	require.NoError(t, err)
+	require.Empty(t, fingerprintRefused,
+		"a general_ci identity never reproduces the released implicit fingerprint")
 
 	unprovedCollation := proto.Clone(def).(*plan.TableDef)
 	unprovedCollation.Cols[4].Typ.Charset = uint32(types.CharsetUTF8MB4UnicodeCI)
