@@ -224,10 +224,10 @@ func (store *replayTxnStore) replayAppendData(cmd *AppendCmd, observer wal.Repla
 			continue
 		}
 		start := info.GetSrcOff()
-		bat := data.CloneWindow(int(start), int(info.GetSrcLen()))
+		bat := data.CloneWindow(int(start), int(info.GetSrcLen()), common.DefaultAllocator)
 		bat.Compact()
 		defer bat.Close()
-		if err = blk.GetObjectData().OnReplayAppendPayload(bat, info.GetDestOff()); err != nil || sarg != "" {
+		if err = blk.GetObjectData().OnReplayAppendPayload(bat, cmd.Attrs, info.GetDestOff()); err != nil || sarg != "" {
 			logutil.Infof("cmd %v\ncatalog: %v", cmd.String(), store.catalog.SimplePPString(3))
 			if sarg == "" {
 				panic(err)

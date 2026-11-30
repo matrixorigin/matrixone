@@ -16,7 +16,6 @@ package containers
 
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
-	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	cnVector "github.com/matrixorigin/matrixone/pkg/container/vector"
 )
 
@@ -34,28 +33,17 @@ type ItOpT[T any] func(v T, isNull bool, row int) error
 // vector.go are what the wrapper's methods were.
 type Vector = *cnVector.Vector
 
-type Batch struct {
-	Attrs   []string
-	Vecs    []Vector
-	Deletes *nulls.Nulls
-	Nameidx map[string]int
-	Pool    *VectorPool
-	// DataRelease is called to free external data buffers (e.g. fileservice IOVectors)
-	// when the batch was loaded with zero-copy (needCopy=false).
-	DataRelease func()
+// VectorPool and the functions below are vector's.
+type VectorPool = cnVector.VectorPool
+
+type VectorPoolOption = cnVector.VectorPoolOption
+
+func NewVectorPool(name string, cnt int, opts ...VectorPoolOption) *VectorPool {
+	return cnVector.NewVectorPool(name, cnt, opts...)
 }
 
-// BatchSplitter is used to split a batch into several batches
-// with the same size.
-type BatchSplitter struct {
-	internal  *Batch
-	sliceSize int
-	offset    int
-}
+func WithAllocationLimit(maxv int) VectorPoolOption { return cnVector.WithAllocationLimit(maxv) }
 
-type BatchWithVersion struct {
-	*Batch
-	Seqnums    []uint16
-	NextSeqnum uint16
-	Version    uint32
-}
+func WithMPool(mp *mpool.MPool) VectorPoolOption { return cnVector.WithMPool(mp) }
+
+func ReleaseVector(vec Vector) { cnVector.ReleaseVector(vec) }

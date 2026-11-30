@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
@@ -37,7 +38,7 @@ type rangeBenchmarkObject struct {
 }
 
 func (d *rangeBenchmarkObject) GetAppendMaxCommitTS() (types.TS, bool) { return types.TS{}, false }
-func (d *rangeBenchmarkObject) ScanInMemory(_ context.Context, _ map[uint32]*containers.BatchWithVersion, start, end types.TS, mp *mpool.MPool) error {
+func (d *rangeBenchmarkObject) ScanInMemory(_ context.Context, _ map[uint32]*batch.BatchWithDeletes, start, end types.TS, mp *mpool.MPool) error {
 	d.history.RLock()
 	_, commits, aborts, err := d.history.CollectAppendLocked(start, end, mp)
 	d.history.RUnlock()

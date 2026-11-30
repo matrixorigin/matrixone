@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
@@ -46,16 +47,15 @@ func TestReshapeBatches(t *testing.T) {
 	fromLayout := []uint32{2000, 4000, 6000}
 	toLayout := []uint32{8192, 3808}
 
-	batches := make([]*containers.Batch, len(fromLayout))
+	batches := make([]*batch.BatchWithDeletes, len(fromLayout))
 	for i := range fromLayout {
-		batches[i] = containers.NewBatch()
+		batches[i] = batch.NewBatchWithDeletes(0)
 		for j := 0; j < batchSize; j++ {
 			vec := containers.MakeVector(types.T_int32.ToType(), common.DefaultAllocator)
 			for k := uint32(0); k < fromLayout[i]; k++ {
 				vec.MustAppendValue(int32(k), false)
 			}
 			batches[i].Vecs = append(batches[i].Vecs, vec)
-			batches[i].Attrs = append(batches[i].Attrs, "")
 		}
 	}
 

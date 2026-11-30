@@ -16,12 +16,13 @@ package containers_test
 
 import (
 	"bytes"
-	"fmt"
 	"testing"
 
 	"github.com/google/uuid"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/assert"
@@ -32,7 +33,7 @@ func TestBatch1a(t *testing.T) {
 	attrs := []string{"attr1", "attr2"}
 	opts := containers.Options{}
 	opts.Capacity = 0
-	bat := containers.BuildBatch(attrs, vecTypes, opts)
+	bat := containers.BuildBatch(vecTypes, opts)
 	bat.Vecs[0].MustAppendValue(int32(1), false)
 	bat.Vecs[0].MustAppendValue(int32(2), false)
 	bat.Vecs[0].MustAppendValue(int32(3), false)
@@ -42,19 +43,19 @@ func TestBatch1a(t *testing.T) {
 
 	assert.Equal(t, 3, bat.Length())
 	assert.False(t, bat.HasDelete())
-	bat.Delete(1)
+	bat.Delete(1, common.DefaultAllocator)
 	assert.Equal(t, 3, bat.Length())
 	assert.True(t, bat.HasDelete())
 	assert.True(t, bat.IsDeleted(1))
 
 	w := new(bytes.Buffer)
-	_, err := bat.WriteTo(w)
+	_, err := bat.WriteWAL(w, attrs, common.DefaultAllocator)
 	assert.NoError(t, err)
 
 	r := bytes.NewBuffer(w.Bytes())
-	bat2 := containers.NewEmptyBatch()
-	_, err = bat2.ReadFrom(r)
+	bat2, names, _, err := batch.ReadWAL(r, common.DefaultAllocator)
 	assert.NoError(t, err)
+	assert.Equal(t, attrs, names)
 	assert.True(t, bat.Equals(bat2))
 
 	bat.Close()
@@ -65,7 +66,7 @@ func TestBatch1b(t *testing.T) {
 	attrs := []string{"attr1", "attr2"}
 	opts := containers.Options{}
 	opts.Capacity = 0
-	bat := containers.BuildBatch(attrs, vecTypes, opts)
+	bat := containers.BuildBatch(vecTypes, opts)
 	bat.Vecs[0].MustAppendValue([]byte("a"), false)
 	bat.Vecs[0].MustAppendValue([]byte("b"), false)
 	bat.Vecs[0].MustAppendValue([]byte("c"), false)
@@ -75,19 +76,19 @@ func TestBatch1b(t *testing.T) {
 
 	assert.Equal(t, 3, bat.Length())
 	assert.False(t, bat.HasDelete())
-	bat.Delete(1)
+	bat.Delete(1, common.DefaultAllocator)
 	assert.Equal(t, 3, bat.Length())
 	assert.True(t, bat.HasDelete())
 	assert.True(t, bat.IsDeleted(1))
 
 	w := new(bytes.Buffer)
-	_, err := bat.WriteTo(w)
+	_, err := bat.WriteWAL(w, attrs, common.DefaultAllocator)
 	assert.NoError(t, err)
 
 	r := bytes.NewBuffer(w.Bytes())
-	bat2 := containers.NewEmptyBatch()
-	_, err = bat2.ReadFrom(r)
+	bat2, names, _, err := batch.ReadWAL(r, common.DefaultAllocator)
 	assert.NoError(t, err)
+	assert.Equal(t, attrs, names)
 	assert.True(t, bat.Equals(bat2))
 
 	bat.Close()
@@ -97,11 +98,11 @@ func TestBatch2(t *testing.T) {
 	bat := testutils.MockBatch(vecTypes, 10, 3, nil)
 	assert.Equal(t, 10, bat.Length())
 
-	cloned := bat.CloneWindow(0, 5)
+	cloned := bat.CloneWindow(0, 5, common.DefaultAllocator)
 	assert.Equal(t, 5, cloned.Length())
 	t.Log(cloned.Allocated())
 	cloned.Close()
-	cloned = bat.CloneWindow(0, bat.Length())
+	cloned = bat.CloneWindow(0, bat.Length(), common.DefaultAllocator)
 	assert.True(t, bat.Equals(cloned))
 	cloned.Close()
 	bat.Close()
@@ -133,13 +134,13 @@ func TestBatchWithPool(t *testing.T) {
 	uid := uuid.New()
 	pool := containers.NewVectorPool(uid.String(), 200)
 
-	bat := containers.BuildBatchWithPool(seedBat.Attrs, colTypes, 0, pool)
+	bat := containers.BuildBatchWithPool(colTypes, 0, pool)
 
 	err := bat.Append(seedBat)
 	assert.NoError(t, err)
 	assert.True(t, seedBat.Equals(bat))
 
-	bat.Reset()
+	bat.CleanOnlyData()
 
 	usedCnt, _ := pool.FixedSizeUsed(false)
 	assert.True(t, usedCnt > 0)
@@ -156,110 +157,4 @@ func TestBatchWithPool(t *testing.T) {
 	assert.Equal(t, 0, usedCnt)
 
 	pool.Destory()
-}
-
-func BenchmarkBatchReset(b *testing.B) {
-	colTypes := types.MockColTypes()
-
-	// Test with different batch sizes
-	for _, size := range []int{100, 1000, 10000} {
-		b.Run(fmt.Sprintf("Size_%d", size), func(b *testing.B) {
-			// Create a batch with the specified size
-			seedBat := testutils.MockBatch(colTypes, size, 3, nil)
-			defer seedBat.Close()
-
-			// Create a pool for testing with pool
-			uid := uuid.New()
-			pool := containers.NewVectorPool(uid.String(), 200)
-			defer pool.Destory()
-
-			batWithPool := containers.BuildBatchWithPool(seedBat.Attrs, colTypes, 0, pool)
-			batWoPool := containers.BuildBatch(seedBat.Attrs, colTypes, containers.Options{})
-
-			// Test without pool
-			b.Run("WithoutPool", func(b *testing.B) {
-				b.ResetTimer()
-				for i := 0; i < b.N; i++ {
-					batWoPool.Append(seedBat)
-					batWoPool.Reset()
-					batWoPool.Append(seedBat)
-				}
-			})
-
-			// Test with pool
-			b.Run("WithPool", func(b *testing.B) {
-				// Set the pool for the batch
-				b.ResetTimer()
-				for i := 0; i < b.N; i++ {
-					batWithPool.Append(seedBat)
-					batWithPool.Reset()
-					batWithPool.Append(seedBat)
-				}
-			})
-		})
-	}
-}
-
-func TestBatchSpliter(t *testing.T) {
-	vecTypes := types.MockColTypes()
-	bat := testutils.MockBatch(vecTypes, 11, 3, nil)
-	defer bat.Close()
-	spliter := containers.NewBatchSplitter(bat, 5)
-	expects_1 := []int{5, 5, 1}
-	var actuals_1 []int
-	for {
-		bat, err := spliter.Next()
-		if err != nil {
-			break
-		}
-		actuals_1 = append(actuals_1, bat.Length())
-	}
-	assert.Equal(t, expects_1, actuals_1)
-
-	bat2 := testutils.MockBatch(vecTypes, 10, 3, nil)
-	defer bat2.Close()
-	spliter = containers.NewBatchSplitter(bat2, 5)
-	expects_2 := []int{5, 5}
-	var actuals_2 []int
-	for {
-		bat, err := spliter.Next()
-		if err != nil {
-			break
-		}
-		actuals_2 = append(actuals_2, bat.Length())
-	}
-	assert.Equal(t, expects_2, actuals_2)
-}
-
-func TestCompatibilityV2(t *testing.T) {
-	vecTypes := types.MockColTypes()[2:4] // int32, int64
-	attrs := []string{"attr1", "attr2"}
-	opts := containers.Options{}
-	opts.Capacity = 0
-	bat := containers.BuildBatch(attrs, vecTypes, opts)
-	bat.Vecs[0].MustAppendValue(int32(1), false)
-	bat.Vecs[0].MustAppendValue(int32(2), false)
-	bat.Vecs[0].MustAppendValue(int32(3), true)
-	bat.Vecs[1].MustAppendValue(int64(11), false)
-	bat.Vecs[1].MustAppendValue(int64(12), true)
-	bat.Vecs[1].MustAppendValue(int64(13), false)
-
-	assert.Equal(t, 3, bat.Length())
-	assert.False(t, bat.HasDelete())
-	bat.Delete(1)
-	assert.Equal(t, 3, bat.Length())
-	assert.True(t, bat.HasDelete())
-	assert.True(t, bat.IsDeleted(1))
-
-	w := new(bytes.Buffer)
-	_, err := bat.WriteToV2(w)
-	assert.NoError(t, err)
-
-	r := bytes.NewBuffer(w.Bytes())
-	bat2 := containers.NewEmptyBatch()
-	_, err = bat2.ReadFromV2(r)
-	assert.NoError(t, err)
-	assert.True(t, bat.Equals(bat2))
-
-	bat.Close()
 }

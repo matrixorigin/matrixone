@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package containers
+package vector
 
 import (
 	"sync"
@@ -22,7 +22,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
 
 // A lent vector returns its buffers to the pool, and a stale second release
@@ -71,7 +70,7 @@ func TestReleaseVectorPooled(t *testing.T) {
 // A vector the pool did not lend is freed, and releasing it again is a no-op.
 func TestReleaseVectorUnpooled(t *testing.T) {
 	mp := mpool.MustNewZero()
-	vec := MakeVector(types.T_varchar.ToType(), mp)
+	vec := NewVec(types.T_varchar.ToType(), mp)
 	vec.MustAppendValue([]byte("a value longer than an inline varlena"), false)
 	require.Greater(t, mp.CurrNB(), int64(0))
 	ReleaseVector(vec)
@@ -80,8 +79,8 @@ func TestReleaseVectorUnpooled(t *testing.T) {
 	require.Zero(t, mp.CurrNB())
 
 	// a read-only vector only drops its references
-	owner := vector.NewVec(types.T_int32.ToType(), mp)
-	require.NoError(t, vector.AppendFixed(owner, int32(1), false, mp))
+	owner := NewVec(types.T_int32.ToType(), mp)
+	require.NoError(t, AppendFixed(owner, int32(1), false, mp))
 	view, err := owner.Window(0, 1)
 	require.NoError(t, err)
 	require.True(t, view.IsReadOnly())
@@ -90,9 +89,6 @@ func TestReleaseVectorUnpooled(t *testing.T) {
 	owner.Free(mp)
 	require.Zero(t, mp.CurrNB())
 
-	// the shared placeholder is never released
-	ReleaseVector(EMPTY_VECTOR)
-	require.Equal(t, types.T_int8, EMPTY_VECTOR.GetType().Oid)
 	ReleaseVector(nil)
 }
 
@@ -109,20 +105,6 @@ func TestReleaseVectorAfterPoolClose(t *testing.T) {
 	require.Equal(t, int64(1), vec.GetValue(0))
 	ReleaseVector(vec)
 	require.Zero(t, mp.CurrNB(), "the lent buffers are freed once returned to a closed pool")
-}
-
-// Mutating a read-only vector fails instead of copying it.
-func TestMutatingReadOnlyPanics(t *testing.T) {
-	mp := mpool.MustNewZero()
-	owner := vector.NewVec(types.T_int32.ToType(), mp)
-	defer owner.Free(mp)
-	require.NoError(t, vector.AppendFixed(owner, int32(1), false, mp))
-	view, err := owner.Window(0, 1)
-	require.NoError(t, err)
-	require.Panics(t, func() { view.MustAppendValue(int32(2), false) })
-	require.Panics(t, func() { UpdateValue(view, uint32(0), int32(2), false, view.MPool()) })
-	require.Error(t, view.ShrinkByRows([]int64{0}, view.MPool()))
-	require.Equal(t, int32(1), owner.GetValue(0), "the owner is untouched")
 }
 
 // Overlapping releases of one lent vector return its buffers to the pool

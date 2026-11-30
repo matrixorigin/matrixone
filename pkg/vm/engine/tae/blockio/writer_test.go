@@ -159,9 +159,8 @@ func TestWriter_WriteBlockAfterAlter(t *testing.T) {
 				seqnums = append(seqnums, col.SeqNum)
 			}
 			t.Log(seqnums)
-			bats := testutils.MockBatchWithAttrs(
+			bats := testutils.MockBatch(
 				schema.AllTypes(),
-				schema.AllNames(),
 				40000*2,
 				schema.GetSingleSortKey().Idx, nil).Split(2)
 

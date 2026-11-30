@@ -21,6 +21,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
@@ -38,10 +39,10 @@ func workspaceDeleteFilterFixture(t testing.TB, probes, deletes int) (*txnTable,
 	t.Helper()
 	keys := containers.MakeVector(objectio.RowidType, common.WorkspaceAllocator)
 	t.Cleanup(func() { containers.ReleaseVector(keys) })
-	workspace := containers.NewBatch()
+	workspace := batch.NewBatchWithDeletes(0)
 	t.Cleanup(workspace.Close)
 	deleted := containers.MakeVector(objectio.RowidType, common.WorkspaceAllocator)
-	workspace.AddVector(objectio.TombstoneAttr_Rowid_Attr, deleted)
+	workspace.AddVector(deleted)
 	for i := range probes {
 		keys.MustAppendValue(types.NewRowIDWithObjectIDBlkNumAndRowID(types.Objectid{}, 0, uint32(i)), false)
 	}
@@ -116,8 +117,8 @@ func TestFindDeletesPropagatesWorkspaceTombstoneErrors(t *testing.T) {
 	pkType := types.T_int32.ToType()
 	tombstones := catalog.NewCNTombstoneBatchByPKType(pkType, common.WorkspaceAllocator)
 	defer tombstones.Close()
-	tombstones.GetVectorByName(objectio.TombstoneAttr_Rowid_Attr).MustAppendValue(rowID, false)
-	tombstones.GetVectorByName(objectio.TombstoneAttr_PK_Attr).MustAppendValue(int32(1), false)
+	tombstones.Vecs[objectio.TombstoneAttr_Rowid_Idx].MustAppendValue(rowID, false)
+	tombstones.Vecs[objectio.TombstoneAttr_PK_Idx].MustAppendValue(int32(1), false)
 	sink := ioutil.NewTombstoneSinker(objectio.HiddenColumnSelection_None, pkType,
 		common.WorkspaceAllocator, fs, ioutil.WithMemorySizeThreshold(1))
 	defer func() { require.NoError(t, sink.Close()) }()

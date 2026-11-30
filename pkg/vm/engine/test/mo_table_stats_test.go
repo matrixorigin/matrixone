@@ -330,7 +330,7 @@ func TestHandleGetChangedList(t *testing.T) {
 	dbBatch := testutils.MockSchemaBatch(schema, rowsCnt)
 	defer dbBatch.Close()
 	bat := containers.ToCNBatch(dbBatch)
-	batAttrs := dbBatch.Attrs
+	batAttrs := schema.Attrs()
 
 	dbName := "db1"
 	tblNames := []string{"test1", "test2", "test3"}

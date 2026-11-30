@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
@@ -418,28 +419,18 @@ func MockVector2(typ types.Type, rows int, offset int) containers.Vector {
 	return vec
 }
 
-func MockBatchWithAttrs(vecTypes []types.Type, attrs []string, rows int, uniqueIdx int, provider *MockDataProvider) (bat *containers.Batch) {
-	bat = MockBatch(vecTypes, rows, uniqueIdx, provider)
-	bat.Attrs = attrs
-	return
-}
-
-func MockBatch(vecTypes []types.Type, rows int, uniqueIdx int, provider *MockDataProvider) (bat *containers.Batch) {
-	bat = containers.NewEmptyBatch()
+func MockBatch(vecTypes []types.Type, rows int, uniqueIdx int, provider *MockDataProvider) (bat *batch.BatchWithDeletes) {
+	bat = batch.NewBatchWithDeletes(len(vecTypes))
 	for idx := range vecTypes {
-		attr := "mock_" + strconv.Itoa(idx)
-		unique := uniqueIdx == idx
-		vec := MockVector(vecTypes[idx], rows, unique, provider.GetColumnProvider(idx))
-		bat.AddVector(attr, vec)
+		bat.AddVector(MockVector(vecTypes[idx], rows, uniqueIdx == idx, provider.GetColumnProvider(idx)))
 	}
 	return bat
 }
 
-func MockBatchWithAttrsAndOffset(vecTypes []types.Type, attrs []string, rows int, offset int) (bat *containers.Batch) {
-	bat = containers.NewEmptyBatch()
+func MockBatchWithOffset(vecTypes []types.Type, rows int, offset int) (bat *batch.BatchWithDeletes) {
+	bat = batch.NewBatchWithDeletes(len(vecTypes))
 	for idx := range vecTypes {
-		vec := MockVector2(vecTypes[idx], rows, offset)
-		bat.AddVector(attrs[idx], vec)
+		bat.AddVector(MockVector2(vecTypes[idx], rows, offset))
 	}
 	return bat
 }
@@ -452,7 +443,6 @@ const fakePrimaryKeyColName = "__mo_fake_pk_col"
 // MockSchema is the part of *catalog.Schema that MockSchemaBatch needs.
 type MockSchema interface {
 	Types() []types.Type
-	Attrs() []string
 	HasSortKey() bool
 	GetSingleSortKeyIdx() int
 	GetColIdx(attr string) int
@@ -460,12 +450,12 @@ type MockSchema interface {
 
 // MockSchemaBatch returns rows mock rows of schema, unique in the sort key or,
 // without one, in the fake primary key.
-func MockSchemaBatch(schema MockSchema, rows int) *containers.Batch {
+func MockSchemaBatch(schema MockSchema, rows int) *batch.BatchWithDeletes {
 	var uniqueIdx int
 	if schema.HasSortKey() {
 		uniqueIdx = schema.GetSingleSortKeyIdx()
 	} else if uniqueIdx = schema.GetColIdx(fakePrimaryKeyColName); uniqueIdx < 0 {
 		panic("schema has neither a sort key nor a fake primary key")
 	}
-	return MockBatchWithAttrs(schema.Types(), schema.Attrs(), rows, uniqueIdx, nil)
+	return MockBatch(schema.Types(), rows, uniqueIdx, nil)
 }
