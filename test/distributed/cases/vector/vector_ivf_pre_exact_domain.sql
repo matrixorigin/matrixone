@@ -36,6 +36,18 @@ order by l2_distance(v,'[0,0]') limit 3 by rank with option 'mode=pre';
 select seq from tskeys where l2_distance(v,'[0,0]')>150 and seq>40
 order by l2_distance(v,'[0,0]') limit 3 by rank with option 'mode=pre';
 rollback;
+-- Both extremes must survive the internal PK predicate. Check committed rows from a new session.
+create table fpkeys(id double primary key, seq int, v vecf32(2));
+insert into fpkeys select cast(concat(seq,'e-80') as double), seq, v from tskeys;
+insert into fpkeys select cast(concat('-',seq,'e90') as double), -seq, v from tskeys;
+create index vf using ivfflat on fpkeys(v) lists=1 op_type 'vector_l2_ops';
+select seq from fpkeys where seq between -171 and -1 order by l2_distance(v,'[0,0]') limit 3;
+start transaction;
+insert into sink select seq from fpkeys where seq between 1 and 171 order by l2_distance(v,'[0,0]') limit 10;
+commit;
+-- @session:id=1{
+select seq from ivf_pre_keys.sink order by seq;
+-- @session}
 set time_zone = @old_zone;
 set enable_vector_prefilter_by_default = @old_pre;
 set probe_limit = @old_probe;

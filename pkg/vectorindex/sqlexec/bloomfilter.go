@@ -17,7 +17,6 @@ package sqlexec
 import (
 	"context"
 	"encoding/hex"
-	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -427,13 +426,14 @@ func AppendUint64(buf []byte, value uint64) []byte {
 	return strconv.AppendUint(buf, value, 10)
 }
 
-// AppendFloat64 appends a float64 value, handling infinities.
+// AppendFloat64 emits a round-trippable SQL constant of the key's own type.
+// Bare fixed-point literals go through MO's decimal parser, which can round
+// a tiny key to zero or reject a large one before it is compared.
 func AppendFloat64(buf []byte, value float64, bitSize int) []byte {
-	if !math.IsInf(value, 0) {
-		return strconv.AppendFloat(buf, value, 'f', -1, bitSize)
+	buf = append(buf, "cast('"...)
+	buf = strconv.AppendFloat(buf, value, 'g', -1, bitSize)
+	if bitSize == 32 {
+		return append(buf, "' as float)"...)
 	}
-	if math.IsInf(value, 1) {
-		return append(buf, "+Infinity"...)
-	}
-	return append(buf, "-Infinity"...)
+	return append(buf, "' as double)"...)
 }

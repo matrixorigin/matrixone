@@ -497,10 +497,18 @@ func TestAppendFloat64(t *testing.T) {
 		bitSize  int
 		expected string
 	}{
-		{1.23, 64, "1.23"},
-		{math.Inf(1), 64, "+Infinity"},
-		{math.Inf(-1), 64, "-Infinity"},
-		{3.1415926, 32, "3.1415925"}, // float32 precision
+		{1.23, 64, "cast('1.23' as double)"},
+		{1e-80, 64, "cast('1e-80' as double)"},
+		{-1e90, 64, "cast('-1e+90' as double)"},
+		{math.SmallestNonzeroFloat64, 64, "cast('5e-324' as double)"},
+		{math.MaxFloat64, 64, "cast('1.7976931348623157e+308' as double)"},
+		{3.1415926, 32, "cast('3.1415925' as float)"},
+		{math.SmallestNonzeroFloat32, 32, "cast('1e-45' as float)"},
+		{math.MaxFloat32, 32, "cast('3.4028235e+38' as float)"},
+		{math.Copysign(0, -1), 64, "cast('-0' as double)"},
+		{math.Inf(1), 64, "cast('+Inf' as double)"},
+		{math.Inf(-1), 32, "cast('-Inf' as float)"},
+		{math.NaN(), 64, "cast('NaN' as double)"},
 	}
 
 	for _, c := range cases {
@@ -580,11 +588,11 @@ func TestAppendVectorSQLLiteral(t *testing.T) {
 	t.Run("floats", func(t *testing.T) {
 		vec32 := testutil.MakeFloat32Vector([]float32{1.5}, nil, proc.Mp())
 		buf, _ := AppendVectorSQLLiteral(ctx, vec32, 0, nil)
-		require.Equal(t, "1.5", string(buf))
+		require.Equal(t, "cast('1.5' as float)", string(buf))
 
 		vec64 := testutil.MakeFloat64Vector([]float64{2.5}, nil, proc.Mp())
 		buf, _ = AppendVectorSQLLiteral(ctx, vec64, 0, nil)
-		require.Equal(t, "2.5", string(buf))
+		require.Equal(t, "cast('2.5' as double)", string(buf))
 	})
 
 	t.Run("binary", func(t *testing.T) {
