@@ -4907,11 +4907,11 @@ func (ctx *encodedRegularIndexCostContext) scoreWithPointSample(
 			inputRows = indexBlockInputRows(ctx.node.Stats.TableCnt, candidateRows)
 		}
 		hiddenScanInput := inputRows * hiddenInputWidth
-		prefixScanInput := hiddenScanInput
+		admissionScanInput := hiddenScanInput
 		if prefixAccess && ctx.builder.optimizerHints != nil && ctx.builder.optimizerHints.blockFilter == 2 {
 			// Only new prefix access requires the conservative disabled-pruning
 			// admission check. All candidates retain the common ranking score.
-			prefixScanInput = max(hiddenScanInput, ctx.node.Stats.TableCnt*encodedWidth+candidateRows*(hiddenInputWidth-encodedWidth))
+			admissionScanInput = max(hiddenScanInput, ctx.node.Stats.TableCnt*encodedWidth+candidateRows*(hiddenInputWidth-encodedWidth))
 		}
 		hiddenScanOutput := hiddenRows * hiddenOutputWidth
 		hiddenPredicates := candidateRows * float64(hiddenFilterCount) * regularIndexPredicateRowWork
@@ -4941,7 +4941,7 @@ func (ctx *encodedRegularIndexCostContext) scoreWithPointSample(
 			}
 		}
 
-		rankingBaseInput, prefixBaseInput := 0.0, 0.0
+		rankingBackfillWork, admissionBackfillWork := 0.0, 0.0
 		if shape == encodedRegularIndexCostBackfill {
 			compoundPrefixWidth := 0.0
 			for _, name := range ctx.node.TableDef.Pkey.Names {
@@ -4956,46 +4956,44 @@ func (ctx *encodedRegularIndexCostContext) scoreWithPointSample(
 				}
 			}
 
-			rankingBaseInput = hiddenRows * ctx.baseWidth
-			prefixBaseInput = rankingBaseInput
-			// Preserve the relative ranking of index candidates. Build and
-			// physical probe estimates below are admission-only costs.
-			commonWork += hiddenRows * regularIndexPredicateRowWork
-			admissionExtra := 0.0
-			if !optimistic {
+			baseInput := hiddenRows * ctx.baseWidth
+			// Every backfill prepares a PK filter. Rank candidates at one reader
+			// without guessing the selected keys' physical locality.
+			rankingBackfillWork = baseInput + regularIndexBackfillPrepareWork(hiddenRows, packedPKWidth, 1)
+			if optimistic {
+				// Unknown range bounds retain the optimistic per-key estimate.
+				admissionBackfillWork = baseInput + hiddenRows*regularIndexPredicateRowWork
+			} else {
 				lookupRows := hiddenRows
 				probeRows := hiddenRows
 				if hiddenRows > 0 && (!sortedPK || ctx.builder.optimizerHints != nil && ctx.builder.optimizerHints.blockFilter == 2) {
 					probeRows = ctx.baseRows
 				}
-				prefixBaseInput = max(prefixBaseInput, lookupRows*lookupOtherWidth+probeRows*pkWidth)
+				probeInput := max(baseInput, lookupRows*lookupOtherWidth+probeRows*pkWidth)
 				if prefixAccess {
 					// Retain the established conservative prefix admission guard.
 					lookupRows = regularIndexBackfillInputRows(ctx.baseRows, hiddenRows)
 					if sortedPK && (ctx.builder.optimizerHints == nil || ctx.builder.optimizerHints.blockFilter != 2) {
 						probeRows = lookupRows
 					}
-					prefixBaseInput = max(prefixBaseInput, lookupRows*lookupOtherWidth+probeRows*pkWidth)
+					probeInput = max(probeInput, lookupRows*lookupOtherWidth+probeRows*pkWidth)
 				}
-				candidateBuild := regularIndexBackfillPrepareWork(hiddenRows, packedPKWidth, ctx.localScanReaders())
-				// Replace, rather than duplicate, the ranking's per-key proxy.
-				admissionExtra = candidateBuild - hiddenRows*regularIndexPredicateRowWork
+				admissionBackfillWork = probeInput + regularIndexBackfillPrepareWork(hiddenRows, packedPKWidth, ctx.localScanReaders())
 				if !sortedPK {
-					admissionExtra += probeRows * regularIndexInSearchComparisons(hiddenRows) * regularIndexPredicateRowWork
+					admissionBackfillWork += probeRows * regularIndexInSearchComparisons(hiddenRows) * regularIndexPredicateRowWork
 				}
 			}
 			baseChildPredicates := hiddenRows * float64(len(ctx.node.FilterList)) * regularIndexPredicateRowWork
 			joinFixed := regularIndexJoinFixedWork + ctx.outputWidth + float64(ctx.outputCols)*regularIndexPredicateRowWork
 			joinRows := outputRows * (ctx.outputWidth + regularIndexPredicateRowWork)
 			commonWork += baseChildPredicates + joinFixed + joinRows
-			prefixBaseInput += admissionExtra
 		}
 
-		rankingWork := hiddenScanInput + commonWork + rankingBaseInput
-		prefixWork := prefixScanInput + commonWork + prefixBaseInput
+		rankingWork := hiddenScanInput + commonWork + rankingBackfillWork
+		admissionWork := admissionScanInput + commonWork + admissionBackfillWork
 		valid := !math.IsNaN(rankingWork) && !math.IsInf(rankingWork, 0) && rankingWork >= 0 &&
-			!math.IsNaN(prefixWork) && !math.IsInf(prefixWork, 0) && prefixWork >= 0
-		return rankingWork, prefixWork, valid
+			!math.IsNaN(admissionWork) && !math.IsInf(admissionWork, 0) && admissionWork >= 0
+		return rankingWork, admissionWork, valid
 	}
 
 	// Prefix-correlated output estimates cannot discount downstream extraction
