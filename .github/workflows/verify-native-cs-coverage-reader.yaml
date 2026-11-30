@@ -1,0 +1,40 @@
+name: Verify native CS Coverage reader
+on:
+  push:
+    branches: [codex/verify-native-coverage-readers]
+permissions:
+  contents: read
+jobs:
+  reader:
+    name: Native Coverage reader in ${{ matrix.site }}
+    strategy:
+      fail-fast: false
+      matrix:
+        site: [mnl2]
+    runs-on: ${{ format('cs-{0}-node-cache-all', matrix.site) }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: matrixorigin/CI
+          ref: b1516cf9a12017cf5e763036dc42fdbca881d661
+          persist-credentials: false
+          sparse-checkout: scripts/coverage_cs_build_tools.sh
+          sparse-checkout-cone-mode: false
+      - name: Verify registered worker, build tools and cache mount
+        env:
+          ACTUAL_RUNNER: ${{ runner.name }}
+          EXPECTED_SITE: ${{ matrix.site }}
+        run: |
+          set -euo pipefail
+          [[ $CS_CACHE_ENV == "$EXPECTED_SITE" && $CS_CACHE_NODE == "$CS_CACHE_EXPECTED_NODE" ]]
+          [[ $CS_CACHE_NODE =~ ^mo-standard-([0-2])$ ]]
+          [[ $ACTUAL_RUNNER == "cs-${EXPECTED_SITE}-nc-n${BASH_REMATCH[1]}-pr-v1-"* ]]
+          test "$(id -u)" = 1001
+          awk '$5 == "/ci-cache" && $6 ~ /(^|,)ro(,|$)/ {found=1} END {exit !found}' /proc/self/mountinfo
+          for tool in gcc g++ make pkg-config cmake python3; do command -v "$tool"; done
+          bash scripts/coverage_cs_build_tools.sh | tee "$RUNNER_TEMP/build-tools.txt"
+          grep -Fxq 'Build dependencies are already available.' "$RUNNER_TEMP/build-tools.txt"
+          printf 'int main(void) { return 0; }\n' | cc -x c -o "$RUNNER_TEMP/test-reader" -
+          "$RUNNER_TEMP/test-reader"
+          printf 'Registered runner %s on %s in %s compiled and ran C using the preinstalled tools.\n' "$ACTUAL_RUNNER" "$CS_CACHE_NODE" "$CS_CACHE_ENV"
