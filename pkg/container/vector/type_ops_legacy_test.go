@@ -180,7 +180,7 @@ func legacyAppendAny(vec *Vector, val any, isNull bool, mp *mpool.MPool) error {
 	return nil
 }
 
-func legacyShrink(v *Vector, sels []int64, negate bool, mp *mpool.MPool) error {
+func legacyShrink(v *Vector, sels []int64, mp *mpool.MPool) error {
 
 	if v.IsConst() {
 		if v.typ.Oid == types.T_any {
@@ -188,11 +188,7 @@ func legacyShrink(v *Vector, sels []int64, negate bool, mp *mpool.MPool) error {
 				return err
 			}
 		}
-		if negate {
-			v.length -= len(sels)
-		} else {
-			v.length = len(sels)
-		}
+		v.length = len(sels)
 		return nil
 	}
 	if err := v.checkMP(mp); err != nil {
@@ -200,12 +196,7 @@ func legacyShrink(v *Vector, sels []int64, negate bool, mp *mpool.MPool) error {
 	}
 	if v.typ.Oid == types.T_any && (v.length == 0 || v.AllNull()) {
 		newLength := len(sels)
-		if negate {
-			newLength = v.length - len(sels)
-		}
-		if !negate || len(sels) > 0 {
-			nulls.FilterInPlaceOrdered(&v.nsp, sels, negate)
-		}
+		nulls.FilterInPlaceOrdered(&v.nsp, sels)
 		v.length = newLength
 		trimVectorBitmap(&v.nsp, newLength)
 		return nil
@@ -215,71 +206,71 @@ func legacyShrink(v *Vector, sels []int64, negate bool, mp *mpool.MPool) error {
 	}
 	switch v.typ.Oid {
 	case types.T_bool:
-		shrinkFixed[bool](v, sels, negate)
+		shrinkFixed[bool](v, sels)
 	case types.T_bit:
-		shrinkFixed[uint64](v, sels, negate)
+		shrinkFixed[uint64](v, sels)
 	case types.T_int8:
-		shrinkFixed[int8](v, sels, negate)
+		shrinkFixed[int8](v, sels)
 	case types.T_int16:
-		shrinkFixed[int16](v, sels, negate)
+		shrinkFixed[int16](v, sels)
 	case types.T_int32:
-		shrinkFixed[int32](v, sels, negate)
+		shrinkFixed[int32](v, sels)
 	case types.T_int64:
-		shrinkFixed[int64](v, sels, negate)
+		shrinkFixed[int64](v, sels)
 	case types.T_uint8:
-		shrinkFixed[uint8](v, sels, negate)
+		shrinkFixed[uint8](v, sels)
 	case types.T_uint16:
-		shrinkFixed[uint16](v, sels, negate)
+		shrinkFixed[uint16](v, sels)
 	case types.T_uint32:
-		shrinkFixed[uint32](v, sels, negate)
+		shrinkFixed[uint32](v, sels)
 	case types.T_uint64:
-		shrinkFixed[uint64](v, sels, negate)
+		shrinkFixed[uint64](v, sels)
 	case types.T_float32:
-		shrinkFixed[float32](v, sels, negate)
+		shrinkFixed[float32](v, sels)
 	case types.T_float64:
-		shrinkFixed[float64](v, sels, negate)
+		shrinkFixed[float64](v, sels)
 	case types.T_bf16:
-		shrinkFixed[types.BF16](v, sels, negate)
+		shrinkFixed[types.BF16](v, sels)
 	case types.T_float16:
-		shrinkFixed[types.Float16](v, sels, negate)
+		shrinkFixed[types.Float16](v, sels)
 	case types.T_float8:
-		shrinkFixed[types.Float8](v, sels, negate)
+		shrinkFixed[types.Float8](v, sels)
 	case types.T_float4:
-		shrinkFixed[types.Float4](v, sels, negate)
+		shrinkFixed[types.Float4](v, sels)
 	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary, types.T_json, types.T_blob, types.T_text,
 		types.T_array_float32, types.T_array_float64, types.T_array_bf16, types.T_array_float16, types.T_array_int8, types.T_array_uint8, types.T_array_float8, types.T_array_float4, types.T_datalink, types.T_geometry, types.T_geometry32:
 		// XXX shrink varlena, but did not shrink area.  For our vector, this
 		// may well be the right thing.  If want to shrink area as well, we
 		// have to copy each varlena value and swizzle pointer.
-		shrinkFixed[types.Varlena](v, sels, negate)
+		shrinkFixed[types.Varlena](v, sels)
 	case types.T_date:
-		shrinkFixed[types.Date](v, sels, negate)
+		shrinkFixed[types.Date](v, sels)
 	case types.T_datetime:
-		shrinkFixed[types.Datetime](v, sels, negate)
+		shrinkFixed[types.Datetime](v, sels)
 	case types.T_time:
-		shrinkFixed[types.Time](v, sels, negate)
+		shrinkFixed[types.Time](v, sels)
 	case types.T_timestamp:
-		shrinkFixed[types.Timestamp](v, sels, negate)
+		shrinkFixed[types.Timestamp](v, sels)
 	case types.T_year:
-		shrinkFixed[types.MoYear](v, sels, negate)
+		shrinkFixed[types.MoYear](v, sels)
 	case types.T_enum:
-		shrinkFixed[types.Enum](v, sels, negate)
+		shrinkFixed[types.Enum](v, sels)
 	case types.T_decimal64:
-		shrinkFixed[types.Decimal64](v, sels, negate)
+		shrinkFixed[types.Decimal64](v, sels)
 	case types.T_decimal128:
-		shrinkFixed[types.Decimal128](v, sels, negate)
+		shrinkFixed[types.Decimal128](v, sels)
 	case types.T_decimal256:
-		shrinkFixed[types.Decimal256](v, sels, negate)
+		shrinkFixed[types.Decimal256](v, sels)
 	case types.T_uuid:
-		shrinkFixed[types.Uuid](v, sels, negate)
+		shrinkFixed[types.Uuid](v, sels)
 	case types.T_TS:
-		shrinkFixed[types.TS](v, sels, negate)
+		shrinkFixed[types.TS](v, sels)
 	case types.T_Rowid:
-		shrinkFixed[types.Rowid](v, sels, negate)
+		shrinkFixed[types.Rowid](v, sels)
 	case types.T_Blockid:
-		shrinkFixed[types.Blockid](v, sels, negate)
+		shrinkFixed[types.Blockid](v, sels)
 	default:
-		panic(fmt.Sprintf("unexpect type %s for function vector.Shrink", v.typ))
+		panic(fmt.Sprintf("unexpect type %s for function vector.ShrinkByRows", v.typ))
 	}
 
 	return nil

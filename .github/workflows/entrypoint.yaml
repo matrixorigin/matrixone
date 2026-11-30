@@ -140,11 +140,11 @@ jobs:
     permissions:
       contents: read
       actions: write
-    uses: matrixorigin/CI/.github/workflows/coverage-ut-standby.yaml@1f3fcaf713bd56722031a72068469fd2f5ba417b
+    # Updating this pin on main rolls out Coverage to eligible main and 4.2-dev PRs together.
+    uses: matrixorigin/CI/.github/workflows/coverage-ut.yaml@d1dd33c68b25d1c57f0b4d154de98a6f9dbc711d
     with:
       bvt_generation: ${{ needs.preflight.outputs.generation }}
       enable_4_2_dev: ${{ github.base_ref == '4.2-dev' }}
-      enable_cs_site_retry: ${{ github.base_ref == 'main' && github.event.pull_request.number == 32922 }}
     secrets: inherit
 
   matrixone-upgrade-ci:

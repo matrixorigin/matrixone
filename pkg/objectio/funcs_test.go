@@ -23,6 +23,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -654,7 +655,7 @@ func TestCopyCachedVectorRowsMaterializesOnlySelectedRows(t *testing.T) {
 	probeSearch := &validatedVectorBytesProbe{
 		backing: cacheData.(validatedVectorCacheDataMarker).validatedVectorBackingForScope(),
 	}
-	searched, err := SearchCachedVector(
+	searched, err := searchCachedRows(
 		fileservice.IOEntry{CachedData: probeSearch},
 		search,
 		false,
@@ -668,7 +669,7 @@ func TestCopyCachedVectorRowsMaterializesOnlySelectedRows(t *testing.T) {
 	require.Equal(t, expectedSearch, searched)
 
 	require.NotPanics(t, func() {
-		_, err = SearchCachedVector(
+		_, err = searchCachedRows(
 			fileservice.IOEntry{},
 			search,
 			false,
@@ -677,7 +678,7 @@ func TestCopyCachedVectorRowsMaterializesOnlySelectedRows(t *testing.T) {
 	require.Error(t, err)
 
 	wrongOIDSearch := NewReadFilterSearch(types.T_char, [][]byte{[]byte("not present")})
-	allRows, err := SearchCachedVector(
+	allRows, err := searchCachedRows(
 		fileservice.IOEntry{CachedData: cacheData},
 		wrongOIDSearch,
 		false,
@@ -778,9 +779,9 @@ func TestReadFilterSearchMatchesLegacyVarlenPredicates(t *testing.T) {
 			search: NewReadFilterSearch(types.T_varchar, exactValues),
 			expected: func(vec *vector.Vector, sorted bool) []int64 {
 				if sorted {
-					return vector.VarlenBinarySearchOffsetByValFactory(exactValues)(vec)
+					return searchRows(vector.VarlenBinarySearchOffsetByValFactory(exactValues), vec)
 				}
-				return vector.VarlenLinearSearchOffsetByValFactory(exactValues)(vec)
+				return searchRows(vector.VarlenLinearSearchOffsetByValFactory(exactValues), vec)
 			},
 		},
 		{
@@ -788,9 +789,9 @@ func TestReadFilterSearchMatchesLegacyVarlenPredicates(t *testing.T) {
 			search: NewReadFilterPrefixSearch(types.T_varchar, [][]byte{[]byte("ab")}),
 			expected: func(vec *vector.Vector, sorted bool) []int64 {
 				if sorted {
-					return vector.CollectOffsetsByPrefixEqFactory([]byte("ab"))(vec)
+					return searchRows(vector.CollectOffsetsByPrefixEqFactory([]byte("ab")), vec)
 				}
-				return vector.LinearCollectOffsetsByPrefixEqFactory([]byte("ab"))(vec)
+				return searchRows(vector.LinearCollectOffsetsByPrefixEqFactory([]byte("ab")), vec)
 			},
 		},
 		{
@@ -798,37 +799,37 @@ func TestReadFilterSearchMatchesLegacyVarlenPredicates(t *testing.T) {
 			search: NewReadFilterPrefixSearch(types.T_varchar, prefixValues),
 			expected: func(vec *vector.Vector, sorted bool) []int64 {
 				if sorted {
-					return vector.CollectOffsetsByPrefixInFactory(prefixNeedles)(vec)
+					return searchRows(vector.CollectOffsetsByPrefixInFactory(prefixNeedles), vec)
 				}
-				return vector.LinearCollectOffsetsByPrefixInFactory(prefixNeedles)(vec)
+				return searchRows(vector.LinearCollectOffsetsByPrefixInFactory(prefixNeedles), vec)
 			},
 		},
 		{
 			name:   "less-open",
 			search: NewReadFilterLessSearch(types.T_varchar, []byte("b"), false),
 			expected: func(vec *vector.Vector, sorted bool) []int64 {
-				return vector.VarlenSearchOffsetByLess([]byte("b"), false, sorted)(vec)
+				return searchRows(vector.VarlenSearchOffsetByLess([]byte("b"), false, sorted), vec)
 			},
 		},
 		{
 			name:   "less-closed",
 			search: NewReadFilterLessSearch(types.T_varchar, []byte("b"), true),
 			expected: func(vec *vector.Vector, sorted bool) []int64 {
-				return vector.VarlenSearchOffsetByLess([]byte("b"), true, sorted)(vec)
+				return searchRows(vector.VarlenSearchOffsetByLess([]byte("b"), true, sorted), vec)
 			},
 		},
 		{
 			name:   "greater-open",
 			search: NewReadFilterGreaterSearch(types.T_varchar, []byte("ab"), false),
 			expected: func(vec *vector.Vector, sorted bool) []int64 {
-				return vector.VarlenSearchOffsetByGreat([]byte("ab"), false, sorted)(vec)
+				return searchRows(vector.VarlenSearchOffsetByGreat([]byte("ab"), false, sorted), vec)
 			},
 		},
 		{
 			name:   "greater-closed",
 			search: NewReadFilterGreaterSearch(types.T_varchar, []byte("ab"), true),
 			expected: func(vec *vector.Vector, sorted bool) []int64 {
-				return vector.VarlenSearchOffsetByGreat([]byte("ab"), true, sorted)(vec)
+				return searchRows(vector.VarlenSearchOffsetByGreat([]byte("ab"), true, sorted), vec)
 			},
 		},
 	}
@@ -838,9 +839,9 @@ func TestReadFilterSearchMatchesLegacyVarlenPredicates(t *testing.T) {
 			search: NewReadFilterBetweenSearch(types.T_varchar, []byte("aa"), []byte("ba"), hint),
 			expected: func(vec *vector.Vector, sorted bool) []int64 {
 				if sorted {
-					return vector.CollectOffsetsByBetweenString("aa", "ba", hint)(vec)
+					return searchRows(vector.CollectOffsetsByBetweenString("aa", "ba", hint), vec)
 				}
-				return vector.LinearCollectOffsetsByBetweenString("aa", "ba", hint)(vec)
+				return searchRows(vector.LinearCollectOffsetsByBetweenString("aa", "ba", hint), vec)
 			},
 		})
 		cases = append(cases, searchCase{
@@ -849,14 +850,14 @@ func TestReadFilterSearchMatchesLegacyVarlenPredicates(t *testing.T) {
 			expected: func(vec *vector.Vector, sorted bool) []int64 {
 				if hint == 0 {
 					if sorted {
-						return vector.CollectOffsetsByPrefixBetweenFactory([]byte("a"), []byte("b"))(vec)
+						return searchRows(vector.CollectOffsetsByPrefixBetweenFactory([]byte("a"), []byte("b")), vec)
 					}
-					return vector.LinearCollectOffsetsByPrefixBetweenFactory([]byte("a"), []byte("b"))(vec)
+					return searchRows(vector.LinearCollectOffsetsByPrefixBetweenFactory([]byte("a"), []byte("b")), vec)
 				}
 				if sorted {
-					return vector.CollectOffsetsByPrefixInRangeFactory([]byte("a"), []byte("b"), hint)(vec)
+					return searchRows(vector.CollectOffsetsByPrefixInRangeFactory([]byte("a"), []byte("b"), hint), vec)
 				}
-				return vector.LinearCollectOffsetsByPrefixInRangeFactory([]byte("a"), []byte("b"), hint)(vec)
+				return searchRows(vector.LinearCollectOffsetsByPrefixInRangeFactory([]byte("a"), []byte("b"), hint), vec)
 			},
 		})
 	}
@@ -868,7 +869,7 @@ func TestReadFilterSearchMatchesLegacyVarlenPredicates(t *testing.T) {
 				if sorted {
 					vec = sortedVec
 				}
-				require.Equal(t, test.expected(vec, sorted), test.search.search(vec, sorted))
+				require.Equal(t, test.expected(vec, sorted), filterSearchRows(test.search, vec, sorted))
 			})
 		}
 	}
@@ -877,36 +878,37 @@ func TestReadFilterSearchMatchesLegacyVarlenPredicates(t *testing.T) {
 		NewReadFilterSearch(types.T_varchar, [][]byte{[]byte("aa"), []byte("b")}),
 		NewReadFilterPrefixSearch(types.T_varchar, [][]byte{[]byte("a")}),
 	)
-	require.Equal(t, []int64{0, 1, 2, 3, 4}, combined.search(sortedVec, true))
+	require.Equal(t, []int64{0, 1, 2, 3, 4}, filterSearchRows(combined, sortedVec, true))
 
 	constVec, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte("ab"), 4, mp)
 	require.NoError(t, err)
-	require.Equal(t, []int64{0, 1, 2, 3}, NewReadFilterSearch(
+	require.Equal(t, []int64{0, 1, 2, 3}, filterSearchRows(NewReadFilterSearch(
 		types.T_varchar, [][]byte{[]byte("ab")},
-	).search(constVec, true))
-	require.Equal(t, []int64{3, 2, 1, 0}, NewReadFilterGreaterSearch(
+	), constVec, true))
+	// A greater search sets rows in a bitmap, so its rows are ascending.
+	require.Equal(t, []int64{0, 1, 2, 3}, filterSearchRows(NewReadFilterGreaterSearch(
 		types.T_varchar, []byte("aa"), false,
-	).search(constVec, true))
+	), constVec, true))
 	constVec.Free(mp)
 
 	constNull := vector.NewConstNull(types.T_varchar.ToType(), 4, mp)
-	require.Equal(t, []int64{0, 1, 2, 3}, NewReadFilterSearch(
+	require.Equal(t, []int64{0, 1, 2, 3}, filterSearchRows(NewReadFilterSearch(
 		types.T_varchar, [][]byte{[]byte("ab")},
-	).search(constNull, true))
+	), constNull, true))
 	constNull.Free(mp)
 	flatNull := vector.NewVec(types.T_varchar.ToType(), mp)
 	require.NoError(t, vector.AppendBytes(flatNull, []byte("ab"), false, mp))
 	require.NoError(t, vector.AppendBytes(flatNull, nil, true, mp))
-	require.Equal(t, []int64{0, 1}, NewReadFilterSearch(
+	require.Equal(t, []int64{0, 1}, filterSearchRows(NewReadFilterSearch(
 		types.T_varchar, [][]byte{[]byte("missing")},
-	).search(flatNull, false))
+	), flatNull, false))
 	flatNull.Free(mp)
 
 	wrongOID := vector.NewVec(types.T_char.ToType(), mp)
 	require.NoError(t, vector.AppendBytes(wrongOID, []byte("missing"), false, mp))
-	require.Equal(t, []int64{0}, NewReadFilterSearch(
+	require.Equal(t, []int64{0}, filterSearchRows(NewReadFilterSearch(
 		types.T_varchar, [][]byte{[]byte("ab")},
-	).search(wrongOID, false))
+	), wrongOID, false))
 	wrongOID.Free(mp)
 }
 
@@ -936,7 +938,7 @@ func TestCachedCommitTSHelpersBroadcastConstants(t *testing.T) {
 
 	matched, usable, err := AnyCachedTSInRange(
 		constData,
-		[]int64{3},
+		rowsMask(t, []int64{3}),
 		types.BuildTS(15, 0),
 		types.BuildTS(20, 0),
 	)
@@ -954,7 +956,7 @@ func TestCachedCommitTSHelpersBroadcastConstants(t *testing.T) {
 	matched, usable, err = AnyCachedTSInRangeWithAbort(
 		constData,
 		abortData,
-		[]int64{3},
+		rowsMask(t, []int64{3}),
 		types.BuildTS(15, 0),
 		types.BuildTS(20, 0),
 	)
@@ -964,7 +966,7 @@ func TestCachedCommitTSHelpersBroadcastConstants(t *testing.T) {
 
 	matched, usable, err = AnyCachedTSInRange(
 		constData,
-		[]int64{3},
+		rowsMask(t, []int64{3}),
 		types.BuildTS(20, 0),
 		types.BuildTS(30, 0),
 	)
@@ -972,24 +974,20 @@ func TestCachedCommitTSHelpersBroadcastConstants(t *testing.T) {
 	require.True(t, usable)
 	require.False(t, matched, "the commit range is left-open")
 
-	visible, err := FilterCachedRowsByCommitTS(
-		constData,
-		[]int64{0, 1, 2, 3},
-		types.BuildTS(19, 0),
-	)
+	visible, err := filterCommitRows(t, []int64{0, 1, 2, 3}, func(rows *bitmap.Bitmap) error {
+		return FilterCachedRowsByCommitTS(constData, rows, types.BuildTS(19, 0))
+	})
 	require.NoError(t, err)
 	require.Empty(t, visible)
-	visible, err = FilterCachedRowsByCommitTS(
-		constData,
-		[]int64{0, 1, 2, 3},
-		commit,
-	)
+	visible, err = filterCommitRows(t, []int64{0, 1, 2, 3}, func(rows *bitmap.Bitmap) error {
+		return FilterCachedRowsByCommitTS(constData, rows, commit)
+	})
 	require.NoError(t, err)
 	require.Equal(t, []int64{0, 1, 2, 3}, visible)
 
 	matched, usable, err = AnyCachedTSInRange(
 		constData,
-		[]int64{4},
+		rowsMask(t, []int64{4}),
 		types.BuildTS(15, 0),
 		types.BuildTS(25, 0),
 	)
@@ -1001,15 +999,13 @@ func TestCachedCommitTSHelpersBroadcastConstants(t *testing.T) {
 	constNullData := encode(constNull)
 	constNull.Free(mp)
 	defer constNullData.Release()
-	_, err = FilterCachedRowsByCommitTS(
-		constNullData,
-		[]int64{0},
-		commit,
-	)
+	_, err = filterCommitRows(t, []int64{0}, func(rows *bitmap.Bitmap) error {
+		return FilterCachedRowsByCommitTS(constNullData, rows, commit)
+	})
 	require.Error(t, err)
 	matched, usable, err = AnyCachedTSInRange(
 		constNullData,
-		[]int64{0},
+		rowsMask(t, []int64{0}),
 		types.BuildTS(15, 0),
 		types.BuildTS(25, 0),
 	)
@@ -1038,11 +1034,15 @@ func TestReadFilterPrefixSearchDoesNotAllocatePerBlockRow(t *testing.T) {
 	}
 	search := NewReadFilterPrefixSearch(types.T_varchar, values)
 
+	var out bitmap.Bitmap
+	defer out.Free()
+	require.NoError(t, out.InitWithSize(rowCount, mp))
 	result := testing.Benchmark(func(b *testing.B) {
 		for i := 0; i < b.N; i++ {
-			rows := search.search(source, true)
-			if len(rows) != len(values) {
-				b.Fatalf("unexpected prefix hits: %v", rows)
+			out.Clear()
+			search.search(source, true, &out)
+			if out.Count() != len(values) {
+				b.Fatalf("unexpected prefix hits: %v", bitmapRows(&out))
 			}
 		}
 	})
@@ -1073,11 +1073,15 @@ func TestCombinedReadFilterSearchDoesNotAllocatePerBlockRow(t *testing.T) {
 		NewReadFilterSearch(types.T_varchar, [][]byte{[]byte("key-07111")}),
 	)
 
+	var out bitmap.Bitmap
+	defer out.Free()
+	require.NoError(t, out.InitWithSize(rowCount, mp))
 	result := testing.Benchmark(func(b *testing.B) {
 		for i := 0; i < b.N; i++ {
-			rows := search.search(source, true)
-			if len(rows) != 2 || rows[0] != 123 || rows[1] != 7111 {
-				b.Fatalf("unexpected exact hits: %v", rows)
+			out.Clear()
+			search.search(source, true, &out)
+			if out.Count() != 2 || !out.Contains(123) || !out.Contains(7111) {
+				b.Fatalf("unexpected exact hits: %v", bitmapRows(&out))
 			}
 		}
 	})

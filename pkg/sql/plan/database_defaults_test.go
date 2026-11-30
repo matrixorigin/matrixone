@@ -287,3 +287,23 @@ func TestDatabaseDefaultsPreserveReplayedTableCollation(t *testing.T) {
 		})
 	}
 }
+
+func TestDatabaseDefaultOmitSafeCollationClassification(t *testing.T) {
+	// The SHOW CREATE renderer omits the table-level collation exactly while
+	// the database's defaults still supply utf8mb4_general_ci (review
+	// 6099442104). Prepared reuse revalidates this class, so the
+	// classification must stay identical to the renderer's emission rule.
+	require.True(t, DatabaseDefaultOmitSafeCollation(nil),
+		"an unread default keeps the omission supply class")
+	require.True(t, DatabaseDefaultOmitSafeCollation(&planpb.DatabaseDefaults{DatabaseId: 7}),
+		"an absent defaults row stays in the omission supply class")
+	require.True(t, DatabaseDefaultOmitSafeCollation(
+		&planpb.DatabaseDefaults{DatabaseId: 7, Version: 3, Collation: "utf8mb4_general_ci"}),
+		"a row whose collation is exactly general_ci still supplies the omission")
+	require.False(t, DatabaseDefaultOmitSafeCollation(
+		&planpb.DatabaseDefaults{DatabaseId: 7, Version: 3, Collation: "utf8mb4_bin"}),
+		"any other committed default flips the render to the explicit class")
+	require.False(t, DatabaseDefaultOmitSafeCollation(
+		&planpb.DatabaseDefaults{DatabaseId: 7, Version: 3, Collation: "utf8mb4_0900_ai_ci"}),
+		"a non-general_ci collation never supplies the omission")
+}

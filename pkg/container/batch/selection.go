@@ -138,10 +138,9 @@ func (bat *Batch) PhysicalView(dst *Batch) {
 
 // CompactInto copies the selected rows of bat into dst, which must be an
 // owned batch with the same column layout (its vectors are reset and
-// refilled). An unselected bat is copied whole. rows, when not nil, is the
-// caller's scratch for the selected row list, reused across calls so a
-// steady stream of batches does not allocate one per call.
-func (bat *Batch) CompactInto(dst *Batch, mp *mpool.MPool, rows *[]int64) error {
+// refilled). An unselected bat is copied whole. The rows are gathered by the
+// selection bitmap itself; no row list is built.
+func (bat *Batch) CompactInto(dst *Batch, mp *mpool.MPool) error {
 	if len(dst.Vecs) != len(bat.Vecs) {
 		return moerr.NewInternalErrorNoCtx("compact batch column count mismatch")
 	}
@@ -156,19 +155,11 @@ func (bat *Batch) CompactInto(dst *Batch, mp *mpool.MPool, rows *[]int64) error 
 			}
 		}
 	} else {
-		var scratch []int64
-		if rows != nil {
-			scratch = *rows
-		}
-		sels := bat.SelectionRows(scratch)
-		if rows != nil {
-			*rows = sels
-		}
 		for i, vec := range bat.Vecs {
 			if vec == nil {
 				continue
 			}
-			if err := dst.Vecs[i].Union(vec, sels, mp); err != nil {
+			if err := dst.Vecs[i].UnionByMask(vec, bat.selection, mp); err != nil {
 				return err
 			}
 		}
@@ -176,20 +167,6 @@ func (bat *Batch) CompactInto(dst *Batch, mp *mpool.MPool, rows *[]int64) error 
 	dst.Recursive, dst.ShuffleIDX = bat.Recursive, bat.ShuffleIDX
 	dst.SetRowCount(bat.rowCount)
 	return nil
-}
-
-// SelectionMask sets mask[physical] to true for every selected row and
-// returns it sized to the physical row count; nil means every row.
-func (bat *Batch) SelectionMask(mask []bool) []bool {
-	if bat.selection == nil {
-		return nil
-	}
-	return SelectionMaskOf(bat.selection, int(bat.selection.Len()), mask)
-}
-
-// SelectionMaskOf expands sel into a per-row mask of length physicalRows.
-func SelectionMaskOf(sel *bitmap.Bitmap, physicalRows int, mask []bool) []bool {
-	return sel.ExpandBools(mask, physicalRows)
 }
 
 func errSelectedBatch() error {

@@ -815,28 +815,6 @@ func (bat *Batch) ShrinkByMask(sels *bitmap.Bitmap, negate bool, offset uint64, 
 	return nil
 }
 
-func (bat *Batch) Shrink(sels []int64, negate bool, mp *mpool.MPool) error {
-	if err := requireCompacted("Shrink", bat); err != nil {
-		return err
-	}
-	if !negate {
-		if len(sels) == bat.rowCount {
-			return nil
-		}
-	}
-	for _, vec := range bat.Vecs {
-		if err := vec.Shrink(sels, negate, mp); err != nil {
-			return err
-		}
-	}
-	if negate {
-		bat.rowCount -= len(sels)
-		return nil
-	}
-	bat.rowCount = len(sels)
-	return nil
-}
-
 func (bat *Batch) Shuffle(sels []int64, m *mpool.MPool) error {
 	if err := requireCompacted("Shuffle", bat); err != nil {
 		return err
@@ -1264,12 +1242,32 @@ func (bat *Batch) Dup(mp *mpool.MPool) (*Batch, error) {
 	return bat.Clone(mp)
 }
 
+// Union appends rows of bat2 to every column of bat: output row
+// bat.RowCount()+i is bat2 row sels[i]. Rows may be in any order and may
+// repeat; this is how a remaplist.List is applied to a batch.
 func (bat *Batch) Union(bat2 *Batch, sels []int64, m *mpool.MPool) error {
 	if err := requireCompacted("Union", bat, bat2); err != nil {
 		return err
 	}
 	for i, vec := range bat.Vecs {
 		if err := vec.Union(bat2.Vecs[i], sels, m); err != nil {
+			return err
+		}
+	}
+	if len(bat.Vecs) > 0 {
+		bat.rowCount = bat.Vecs[0].Length()
+	}
+	return nil
+}
+
+// UnionByMask appends, in order, the rows of bat2 set in mask to every
+// column of bat: the row-selection form of Union, with no row list.
+func (bat *Batch) UnionByMask(bat2 *Batch, mask *bitmap.Bitmap, m *mpool.MPool) error {
+	if err := requireCompacted("UnionByMask", bat, bat2); err != nil {
+		return err
+	}
+	for i, vec := range bat.Vecs {
+		if err := vec.UnionByMask(bat2.Vecs[i], mask, m); err != nil {
 			return err
 		}
 	}

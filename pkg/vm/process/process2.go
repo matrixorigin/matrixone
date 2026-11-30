@@ -57,7 +57,7 @@ func NewTopProcess(
 	fileService fileservice.FileService,
 	lockService lockservice.LockService,
 	queryClient qclient.QueryClient, HAKeeper logservice.CNHAKeeperClient,
-	udfService udf.Service,
+	udfService udf.Runtime,
 	autoIncrease *defines.AutoIncrCacheManager,
 	taskService taskservice.TaskService) *Process {
 
@@ -305,17 +305,6 @@ func (proc *Process) ResetQueryContext() {
 	}
 	proc.ResetGroupConcatInputRowCounters()
 	proc.doPrepareForRunningWithoutPipeline()
-}
-
-// ResetCloneTxnOperator cleans the clone txn operator for process reuse.
-func (proc *Process) ResetCloneTxnOperator() {
-	if proc.dependent != nil {
-		proc.dependent.cloneTxn = nil
-		return
-	}
-	if proc.Base.CloneTxnOperator != nil {
-		proc.Base.CloneTxnOperator = nil
-	}
 }
 
 // Free do memory clean for the process.

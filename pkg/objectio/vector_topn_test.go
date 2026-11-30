@@ -116,8 +116,9 @@ func TestTopNVectorDoesNotMutateSelectedRows(t *testing.T) {
 	require.NoError(t, vector.AppendArray(entries, []float32(nil), true, mp))
 	require.NoError(t, vector.AppendArray(entries, []float32{2}, false, mp))
 
-	selected := []int64{-1, 0, 3, 1, 2}
-	wantSelected := append([]int64(nil), selected...)
+	// Row 3 is past the vector; a negative row is unrepresentable in a bitmap.
+	selected := rowsMask(t, []int64{0, 3, 1, 2})
+	wantSelected := bitmapRows(selected)
 	top := &IndexReaderTopOp{
 		Typ:        types.T_array_float32,
 		MetricType: metric.Metric_L2sqDistance,
@@ -128,7 +129,7 @@ func TestTopNVectorDoesNotMutateSelectedRows(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []int64{0, 2}, rows)
 	require.Equal(t, []float64{1, 4}, distances)
-	require.Equal(t, wantSelected, selected)
+	require.Equal(t, wantSelected, bitmapRows(selected))
 }
 
 func TestTopNVectorBoundsDescendingCandidatesByLimit(t *testing.T) {
