@@ -32,12 +32,22 @@ connect_timeout=${MO_DOWNLOAD_CONNECT_TIMEOUT_SECONDS:-15}
 max_time=${MO_DOWNLOAD_MAX_TIME_SECONDS:-120}
 max_bytes=${MO_DOWNLOAD_MAX_BYTES:-134217728}
 retry_delay=${MO_DOWNLOAD_RETRY_DELAY_SECONDS:-1}
+fallback_url=${MO_DOWNLOAD_FALLBACK_URL:-}
+local_source=${MO_DOWNLOAD_PREBUILT_FILE:-}
+local_message="using verified prebuilt dependency"
 curl_bin=${MO_DOWNLOAD_CURL_BIN:-curl}
 
 case "$url" in
 	https://*) ;;
 	*)
 		echo "dependency URL must use HTTPS" >&2
+		exit 2
+		;;
+esac
+case "$fallback_url" in
+	'' | https://*) ;;
+	*)
+		echo "fallback dependency URL must use HTTPS" >&2
 		exit 2
 		;;
 esac
@@ -110,15 +120,18 @@ verify_file() {
 }
 
 if [ -f "$destination" ] && verify_file "$destination"; then
-	chmod 0644 "$destination"
-	echo "using verified cached download: $destination"
-	exit 0
+	local_message="using verified cached download"
+	# A verified cache entry may belong to the image or another build user.
+	# Keep public read access without group/other writes or special mode bits.
+	if [ -n "$(find -L "$destination" -prune -perm -0444 \
+		! \( -perm -0020 -o -perm -0002 -o -perm -4000 -o -perm -2000 -o -perm -1000 \) -print)" ] ||
+		chmod 0644 "$destination" 2>/dev/null; then
+		echo "$local_message: $destination"
+		exit 0
+	fi
+	# The build user can replace an unowned file in a writable directory.
+	local_source=$destination
 fi
-
-command -v "$curl_bin" >/dev/null 2>&1 || {
-	echo "curl command not found: $curl_bin" >&2
-	exit 2
-}
 
 destination_dir=$(dirname "$destination")
 [ -d "$destination_dir" ] || {
@@ -136,16 +149,14 @@ trap 'exit 129' HUP
 trap 'exit 143' TERM
 tmp=$(mktemp "${destination}.download.XXXXXX")
 
-# curl versions before 8.4 only honor --max-filesize when the server declares
-# Content-Length. A POSIX file-size limit also bounds chunked/unknown-length
-# responses. The checksum/byte verification below enforces the exact limit;
-# ulimit has the POSIX-mandated 512-byte granularity.
+# Bound writes from both local and HTTPS sources. The final byte check
+# enforces the exact limit below the 512-byte ulimit granularity.
 max_file_blocks=$((max_bytes / 512))
 if [ $((max_bytes % 512)) -ne 0 ]; then
 	max_file_blocks=$((max_file_blocks + 1))
 fi
 
-run_curl() (
+limit_file_size() {
 	current_file_blocks=$(ulimit -f)
 	case "$current_file_blocks" in
 		unlimited)
@@ -162,7 +173,33 @@ run_curl() (
 			fi
 			;;
 	esac
+}
 
+publish_verified() {
+	if ! verify_file "$tmp"; then
+		echo "$verification_error" >&2
+		exit 1
+	fi
+	chmod 0644 "$tmp"
+	mv -f "$tmp" "$destination"
+	echo "$1: $destination"
+}
+
+if [ -f "$local_source" ] && [ -r "$local_source" ]; then
+	# Verify the local bytes again after copying into an owned temporary file.
+	(limit_file_size; cat < "$local_source" > "$tmp")
+	publish_verified "$local_message"
+	exit 0
+fi
+
+command -v "$curl_bin" >/dev/null 2>&1 || {
+	echo "curl command not found: $curl_bin" >&2
+	exit 2
+}
+
+run_curl() (
+	# Older curl only checks --max-filesize when Content-Length is available.
+	limit_file_size
 	exec "$curl_bin" --disable --fail --location --show-error \
 		--proto '=https' --proto-redir '=https' \
 		--connect-timeout "$connect_timeout" --max-time "$max_time" \
@@ -171,49 +208,61 @@ run_curl() (
 		--output "$tmp" "$url"
 )
 
-# curl 7.71 added --retry-all-errors. Prefer curl's native retry engine when
-# available because it understands Retry-After. Ubuntu 20.04 ships curl 7.68,
-# so retain a bounded POSIX fallback for otherwise retryable transport errors.
-if "$curl_bin" --disable --help all 2>/dev/null \
-	| grep -q -- '--retry-all-errors'; then
+download_with_native_retry() {
 	retry_count=$((attempts - 1))
 	retry_max_time=$((max_time * attempts))
 	echo "downloading dependency (up to $attempts attempts)"
-	if run_curl \
+	run_curl \
 		--retry "$retry_count" --retry-all-errors \
-		--retry-max-time "$retry_max_time"; then
-		:
-	else
-		status=$?
-		echo "dependency download failed with curl exit code $status" >&2
-		exit 1
-	fi
-else
+		--retry-max-time "$retry_max_time"
+}
+
+download_with_legacy_retry() {
 	attempt=1
 	while :; do
 		# Do not let bytes from a failed legacy attempt influence the next one.
 		: > "$tmp"
 		echo "downloading dependency (attempt $attempt/$attempts; legacy curl retry)"
 		if run_curl; then
-			break
+			return 0
 		else
-			status=$?
+			last_curl_status=$?
 		fi
 		if [ "$attempt" -ge "$attempts" ]; then
-			echo "dependency download failed with curl exit code $status after $attempt attempts" >&2
-			exit 1
+			return "$last_curl_status"
 		fi
 		if [ "$retry_delay" -gt 0 ]; then
 			sleep "$retry_delay"
 		fi
 		attempt=$((attempt + 1))
 	done
-fi
-if ! verify_file "$tmp"; then
-	echo "$verification_error" >&2
-	exit 1
+}
+
+# curl 7.71 added --retry-all-errors. Prefer curl's native retry engine when
+# available because it understands Retry-After. Ubuntu 20.04 ships curl 7.68.
+if "$curl_bin" --disable --help all 2>/dev/null \
+	| grep -q -- '--retry-all-errors'; then
+	download=download_with_native_retry
+else
+	download=download_with_legacy_retry
 fi
 
-chmod 0644 "$tmp"
-mv -f "$tmp" "$destination"
-echo "downloaded and verified: $destination"
+status=0
+"$download" || status=$?
+case "$status" in
+	# Curl may report a proxy's HTTP 504 as a receive error (56).
+	22 | 28 | 56)
+		if [ -n "$fallback_url" ]; then
+			echo "dependency download failed with curl exit code $status; trying configured HTTPS fallback" >&2
+			url=$fallback_url
+			: > "$tmp"
+			status=0
+			"$download" || status=$?
+		fi
+		;;
+esac
+if [ "$status" -ne 0 ]; then
+	echo "dependency download failed with curl exit code $status" >&2
+	exit 1
+fi
+publish_verified "downloaded and verified"
