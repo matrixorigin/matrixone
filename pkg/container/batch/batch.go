@@ -825,8 +825,19 @@ func (bat *Batch) Permute(rows []int64, m *mpool.MPool) error {
 	if len(rows) == 0 {
 		return nil
 	}
+	// A narrow batch scans the columns before it for a repeat; a wide one
+	// keeps a set, so that the check stays linear in the width.
+	var seen map[*vector.Vector]struct{}
+	if len(bat.Vecs) > permuteScanWidth {
+		seen = make(map[*vector.Vector]struct{}, len(bat.Vecs))
+	}
 	for i, vec := range bat.Vecs {
-		if slices.Contains(bat.Vecs[:i], vec) {
+		if seen != nil {
+			if _, ok := seen[vec]; ok {
+				continue
+			}
+			seen[vec] = struct{}{}
+		} else if slices.Contains(bat.Vecs[:i], vec) {
 			continue
 		}
 		if err := vec.Permute(rows, m); err != nil {
@@ -836,6 +847,10 @@ func (bat *Batch) Permute(rows []int64, m *mpool.MPool) error {
 	bat.rowCount = len(rows)
 	return nil
 }
+
+// permuteScanWidth is the widest batch whose repeated columns Permute finds
+// by scanning, without allocating a set.
+const permuteScanWidth = 16
 
 func (bat *Batch) Size() int {
 	var size int

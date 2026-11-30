@@ -235,4 +235,18 @@ func TestAObjMergeErrors(t *testing.T) {
 	cancel()
 	_, _, _, err = MergeAObj(ctx, pool, bats, 0, []uint32{20})
 	require.ErrorIs(t, err, context.Canceled)
+	// Cancellation after the order is built stops the gather, which releases
+	// the blocks it made.
+	var order mergeOrder
+	require.NoError(t, order.init(pool, []int64{0, 10}, 20))
+	defer order.free()
+	for b := range bats {
+		for r := int64(0); r < 10; r++ {
+			require.NoError(t, order.add(b, r))
+		}
+	}
+	got, rfs, err := order.gather(ctx, bats, []uint32{20}, pool)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, got)
+	require.Nil(t, rfs)
 }

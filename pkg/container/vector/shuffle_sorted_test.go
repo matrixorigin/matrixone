@@ -139,6 +139,7 @@ func TestPermuteWithScratchAliasFallsBack(t *testing.T) {
 			offset, length, capacity int
 		}{
 			{"same", 0, 32, 32}, {"offset", 8, 32, 32}, {"last byte", 31, 32, 32}, {"zero length", 8, 0, 32},
+			{"spare capacity", 32, 32, 32},
 		} {
 			t.Run(fmt.Sprintf("%v/%s", perm, tc.name), func(t *testing.T) {
 				mp := mpool.MustNewZero()

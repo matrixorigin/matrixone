@@ -306,9 +306,11 @@ func (v *Vector) PermuteWithScratch(rows []int64, mp *mpool.MPool, scratch *[]by
 	}
 	width := v.typ.TypeSize()
 	need := len(rows) * width
-	if cap(*scratch) >= need && byteSlicesOverlap((*scratch)[:need], v.data[:need]) {
+	if byteSlicesOverlap((*scratch)[:cap(*scratch)], v.data[:cap(v.data)]) {
 		// The gather reads v while it writes the scratch, so they must not
-		// share memory. Replace the scratch instead of keeping the alias.
+		// share memory, and a kept scratch must not alias v's spare capacity,
+		// which later appends make live (or a Free releases). Replace the
+		// scratch instead of keeping the alias.
 		*scratch = nil
 	}
 	if cap(*scratch) < need {

@@ -964,3 +964,42 @@ func TestBatchPermute(t *testing.T) {
 	bat.Clean(mp)
 	require.Zero(t, mp.CurrNB())
 }
+
+// A batch wider than permuteScanWidth finds a repeated vector with a set and
+// still permutes it once.
+func TestBatchPermuteWide(t *testing.T) {
+	mp := mpool.MustNewZero()
+	const width = permuteScanWidth + 4
+	bat := NewWithSize(width)
+	shared := vector.NewVec(types.T_int64.ToType(), mp)
+	for i := range bat.Vecs {
+		if i%2 == 1 {
+			bat.Vecs[i] = shared
+			continue
+		}
+		bat.Vecs[i] = vector.NewVec(types.T_int64.ToType(), mp)
+	}
+	for _, vec := range bat.Vecs {
+		if vec == shared && vec.Length() > 0 {
+			continue
+		}
+		for r := 0; r < 4; r++ {
+			require.NoError(t, vector.AppendFixed(vec, int64(r), false, mp))
+		}
+	}
+	bat.SetRowCount(4)
+	rows := []int64{3, 1, 1}
+	require.NoError(t, bat.Permute(rows, mp))
+	require.Equal(t, 3, bat.RowCount())
+	for i, vec := range bat.Vecs {
+		require.Equal(t, rows, vector.MustFixedColWithTypeCheck[int64](vec), "column %d", i)
+	}
+	for i, vec := range bat.Vecs {
+		if vec != shared {
+			vec.Free(mp)
+		}
+		bat.Vecs[i] = nil
+	}
+	shared.Free(mp)
+	require.Zero(t, mp.CurrNB())
+}

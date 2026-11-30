@@ -15,6 +15,8 @@
 package mergesort
 
 import (
+	"context"
+
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/sort"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
@@ -80,7 +82,7 @@ collect:
 		}
 	}
 
-	ret, rfs, err := order.gather(batches, toLayout, vpool)
+	ret, rfs, err := order.gather(context.Background(), batches, toLayout, vpool)
 	if err != nil {
 		return nil, nil, nil, err
 	}

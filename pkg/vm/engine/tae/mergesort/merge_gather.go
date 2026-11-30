@@ -15,6 +15,8 @@
 package mergesort
 
 import (
+	"context"
+
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/remaplist"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -56,9 +58,10 @@ func (o *mergeOrder) add(batIdx int, row int64) error {
 
 // gather builds the output of a merge: block b takes the next toLayout[b]
 // rows of the order, column by column. A block that gets no rows is left nil.
-// The order must not hold more rows than the layout.
+// The order must not hold more rows than the layout. ctx is checked before each
+// chunk; on cancellation the partial output is released.
 func (o *mergeOrder) gather(
-	bats []*containers.Batch, toLayout []uint32, vpool DisposableVecPool,
+	ctx context.Context, bats []*containers.Batch, toLayout []uint32, vpool DisposableVecPool,
 ) ([]*batch.Batch, []func(), error) {
 	ret := make([]*batch.Batch, len(toLayout))
 	rfs := make([]func(), len(toLayout))
@@ -83,6 +86,10 @@ func (o *mergeOrder) gather(
 		}
 		ret[b], rfs[b] = getSimilarBatch(cnBat, int(size), vpool)
 		for at := start; at < start+n; at += mergeGatherChunk {
+			if err := ctx.Err(); err != nil {
+				releaseAll()
+				return nil, nil, err
+			}
 			m := min(mergeGatherChunk, start+n-at)
 			global := o.rows.Rows()[at : at+m]
 			from := o.batches.Rows()[at : at+m]

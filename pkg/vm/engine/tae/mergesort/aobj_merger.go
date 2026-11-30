@@ -319,7 +319,7 @@ func (am *aObjMerger[T]) Merge(ctx context.Context) ([]*batch.Batch, func(), []i
 		am.pushNewElem(blkIdx)
 	}
 
-	batches, releaseFs, err := order.gather(am.bats, am.toLayout, am.vpool)
+	batches, releaseFs, err := order.gather(ctx, am.bats, am.toLayout, am.vpool)
 	if err != nil {
 		return nil, nil, nil, err
 	}
