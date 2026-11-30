@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/models"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
+	"github.com/matrixorigin/matrixone/pkg/vm"
 )
 
 const (
@@ -169,8 +170,8 @@ func (e *ExplainQueryImpl) ExplainPlan(ctx context.Context, buffer *ExplainDataB
 			return err
 		}
 		buffer.PushNewLine("Execution details hidden by role policy", false, 0)
-		if result := ResultRowsLine(e.QueryPlan); result != "" {
-			buffer.PushNewLine(result, false, 0)
+		if options.ResultRowsLine != "" {
+			buffer.PushNewLine(options.ResultRowsLine, false, 0)
 		}
 		return checkPlan(ctx, buffer.Lines, options.CheckExpr)
 	}
@@ -182,22 +183,24 @@ func (e *ExplainQueryImpl) ExplainPlan(ctx context.Context, buffer *ExplainDataB
 	return checkPlan(ctx, buffer.Lines, options.CheckExpr)
 }
 
-// ResultRowsLine reports the main SELECT output. A correlated plan can have
-// dependent steps after its main output step.
-func ResultRowsLine(qry *plan.Query) string {
-	if qry == nil || qry.StmtType != plan.Query_SELECT {
+// ResultRowsLine reports the completed SELECT's client output. The compiler
+// places the coordinator Output above execution-time limits and remote merges.
+// Dependent and producer operators do not write to that output.
+func ResultRowsLine(qry *plan.Query, phy *models.PhyPlan) string {
+	if qry == nil || qry.StmtType != plan.Query_SELECT || phy == nil {
 		return ""
 	}
-	output := qry.MainOutputStep()
-	if output < 0 || int(output) >= len(qry.Steps) {
-		return ""
+	var rows int64
+	found := false
+	for _, scope := range phy.LocalScope {
+		root := scope.RootOperator
+		if root != nil && root.OpName == vm.Output.String() && root.OpStats != nil {
+			rows += root.OpStats.OutputRows
+			found = true
+		}
 	}
-	root := qry.Steps[output]
-	if root < 0 || int(root) >= len(qry.Nodes) {
-		return ""
-	}
-	if stats := qry.Nodes[root].GetAnalyzeInfo(); stats != nil {
-		return fmt.Sprintf("Result: outputRows=%d", stats.OutputRows)
+	if found {
+		return fmt.Sprintf("Result: outputRows=%d", rows)
 	}
 	return ""
 }

@@ -6477,18 +6477,12 @@ func executeStmt(ses *Session,
 				phyPlan = analyzeModule.GetPhyPlan()
 				partialQuery = analyzeModule.GetPartialExecutionQuery()
 				physical := analyzeModule.GetExplainPhyBuffer()
-				if stmt, ok := execCtx.stmt.(*tree.ExplainPhyPlan); ok && execCtx.hasExplainRoleRules() && err == nil {
-					physical = &bytes.Buffer{}
-					if phyPlan != nil {
-						fmt.Fprintln(physical, models.ExplainPhyPlan(phyPlan, nil, models.NormalOption))
-					}
-					// The existing PHYPLAN reader expects a final nonempty
-					// line without a trailing newline.
-					physical.WriteString("Execution details hidden by role policy")
-					if opts, optionErr := getExplainOption(execCtx.reqCtx, stmt.Options); optionErr == nil && opts.Analyze {
-						if result := explain.ResultRowsLine(c.GetPlan().GetQuery()); result != "" {
-							physical.WriteByte('\n')
-							physical.WriteString(result)
+				switch stmt := execCtx.stmt.(type) {
+				case *tree.ExplainAnalyze, *tree.ExplainPhyPlan:
+					if err == nil && execCtx.hasExplainRoleRules() {
+						execCtx.explainResultRowsLine = explain.ResultRowsLine(c.GetPlan().GetQuery(), phyPlan)
+						if phyStmt, ok := stmt.(*tree.ExplainPhyPlan); ok {
+							physical = protectedPhyPlanBuffer(execCtx.reqCtx, phyStmt, phyPlan, execCtx.explainResultRowsLine)
 						}
 					}
 				}
@@ -6559,6 +6553,20 @@ func executeStmt(ses *Session,
 	}
 
 	return
+}
+
+func protectedPhyPlanBuffer(ctx context.Context, stmt *tree.ExplainPhyPlan, phy *models.PhyPlan, resultRowsLine string) *bytes.Buffer {
+	buf := &bytes.Buffer{}
+	if phy != nil {
+		fmt.Fprintln(buf, models.ExplainPhyPlan(phy, nil, models.NormalOption))
+	}
+	// The PHYPLAN reader expects a final nonempty line without a trailing newline.
+	buf.WriteString("Execution details hidden by role policy")
+	if opts, err := getExplainOption(ctx, stmt.Options); err == nil && opts.Analyze && resultRowsLine != "" {
+		buf.WriteByte('\n')
+		buf.WriteString(resultRowsLine)
+	}
+	return buf
 }
 
 // execute query

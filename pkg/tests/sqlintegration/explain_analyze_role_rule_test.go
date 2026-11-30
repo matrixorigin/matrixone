@@ -162,20 +162,29 @@ func TestExplainAnalyzeCarriesRoleRule(t *testing.T) {
 		execSQLRequire(t, ctx, admin, "insert into "+filtered+" values (9, 2)")
 		assertAuthorizedStats()
 
+		execSQLRequire(t, ctx, admin, "insert into "+filtered+" values (10, 1)")
 		for _, prefix := range []string{"explain analyze ", "explain phyplan analyze "} {
 			func() {
 				stmt, err := conn.PrepareContext(ctx, prefix+filteredQuery)
 				require.NoError(t, err)
 				defer stmt.Close()
-				assertPlanStats(readColumn(func() (*sql.Rows, error) {
-					return stmt.QueryContext(ctx)
-				}), 1)
+				// Reuse the handle while the execution-time limit changes.
+				for _, tc := range []struct {
+					limit string
+					rows  int
+				}{{"default", 2}, {"1", 1}, {"0", 0}, {"default", 2}} {
+					_, err := conn.ExecContext(ctx, "set sql_select_limit = "+tc.limit)
+					require.NoError(t, err)
+					require.Len(t, queryColumn(filteredQuery), tc.rows)
+					assertPlanStats(readColumn(func() (*sql.Rows, error) {
+						return stmt.QueryContext(ctx)
+					}), tc.rows)
+				}
 			}()
 		}
 
 		// The nested correlated SELECT adds dependent plan steps. The
 		// reported cardinality must describe the authorized outer result.
-		execSQLRequire(t, ctx, admin, "insert into "+filtered+" values (10, 1)")
 		correlatedQuery := "select (select (select o.id)) from " + filtered + " o order by o.id"
 		require.Equal(t, []string{"7", "10"}, queryColumn(correlatedQuery))
 		for _, prefix := range []string{"explain analyze ", "explain phyplan analyze "} {
