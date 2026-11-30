@@ -576,10 +576,6 @@ func (s *stateMachine) handleUpdateCommandsCmd(cmd []byte) sm.Result {
 				continue
 			}
 		}
-		// A later terminal operation supersedes an undelivered start for the
-		// same replica. Otherwise a retained start could revive it after a
-		// RemoveReplica or KillZombie command has been admitted.
-		s.discardSupersededLogStarts(c)
 		if c.Bootstrapping {
 			s.handleSetStateCmd(GetSetStateCmd(pb.HAKeeperBootstrapCommandsReceived))
 		}
@@ -637,17 +633,34 @@ func (s *stateMachine) handleUpdateCommandsCmd(cmd []byte) sm.Result {
 	return sm.Result{}
 }
 
-func (s *stateMachine) discardSupersededLogStarts(command pb.ScheduleCommand) {
+func isLogTerminalCommand(command pb.ScheduleCommand) bool {
 	if command.ServiceType != pb.LogService || command.ConfigChange == nil {
-		return
+		return false
 	}
-	change := command.ConfigChange
-	switch change.ChangeType {
+	switch command.ConfigChange.ChangeType {
 	case pb.RemoveReplica, pb.RemoveNonVotingReplica,
 		pb.StopReplica, pb.StopNonVotingReplica, pb.KillZombie:
+		return true
 	default:
-		return
+		return false
 	}
+}
+
+func logTerminalSupersedesStart(command, pending pb.ScheduleCommand) bool {
+	if !isLogTerminalCommand(command) {
+		return false
+	}
+	change := command.ConfigChange
+	return pending.ServiceType == pb.LogService && pending.ConfigChange != nil &&
+		(pending.ConfigChange.ChangeType == pb.StartReplica ||
+			pending.ConfigChange.ChangeType == pb.StartNonVotingReplica) &&
+		pending.ConfigChange.Replica.ShardID == change.Replica.ShardID &&
+		pending.ConfigChange.Replica.UUID == change.Replica.UUID &&
+		(change.Replica.ReplicaID == 0 ||
+			pending.ConfigChange.Replica.ReplicaID == change.Replica.ReplicaID)
+}
+
+func (s *stateMachine) discardSupersededLogStarts(command pb.ScheduleCommand) {
 	for uuid, batch := range s.state.ScheduleCommands {
 		kept := make([]pb.ScheduleCommand, 0, len(batch.Commands))
 		var ids []pb.ScheduleCommandID
@@ -655,13 +668,7 @@ func (s *stateMachine) discardSupersededLogStarts(command pb.ScheduleCommand) {
 			ids = make([]pb.ScheduleCommandID, 0, len(batch.CommandIDs))
 		}
 		for i, pending := range batch.Commands {
-			if pending.ServiceType == pb.LogService && pending.ConfigChange != nil &&
-				(pending.ConfigChange.ChangeType == pb.StartReplica ||
-					pending.ConfigChange.ChangeType == pb.StartNonVotingReplica) &&
-				pending.ConfigChange.Replica.ShardID == change.Replica.ShardID &&
-				pending.ConfigChange.Replica.UUID == change.Replica.UUID &&
-				(change.Replica.ReplicaID == 0 ||
-					pending.ConfigChange.Replica.ReplicaID == change.Replica.ReplicaID) {
+			if logTerminalSupersedesStart(command, pending) {
 				continue
 			}
 			kept = append(kept, pending)
@@ -872,6 +879,7 @@ func (s *stateMachine) getCommandBatchFiltered(
 		}
 		deliver := make([]pb.ScheduleCommand, 0, len(batch.Commands))
 		pending := make([]pb.ScheduleCommand, 0, len(batch.Commands))
+		var deliveredTerminals []pb.ScheduleCommand
 		var deliverIDs, pendingIDs []pb.ScheduleCommandID
 		if len(batch.CommandIDs) == len(batch.Commands) {
 			deliverIDs = make([]pb.ScheduleCommandID, 0, len(batch.CommandIDs))
@@ -917,8 +925,10 @@ func (s *stateMachine) getCommandBatchFiltered(
 				delivery, allowed = s.logStartForDelivery(cmd, hb)
 			}
 			if allowed {
-				s.bindOrdinaryLogStartIncarnation(cmd)
 				deliver = append(deliver, delivery)
+				if isLogTerminalCommand(cmd) {
+					deliveredTerminals = append(deliveredTerminals, cmd)
+				}
 				if deliverIDs != nil {
 					deliverIDs = append(deliverIDs, batch.CommandIDs[i])
 				}
@@ -930,6 +940,35 @@ func (s *stateMachine) getCommandBatchFiltered(
 				}
 			}
 		}
+		// A terminal command can be rejected by the heartbeat-time membership
+		// guard after admission. Revoke a retained Start only for terminals that
+		// passed delivery, and do not return a superseded Start in the same batch.
+		if len(deliveredTerminals) > 0 {
+			kept := deliver[:0]
+			var keptIDs []pb.ScheduleCommandID
+			if deliverIDs != nil {
+				keptIDs = deliverIDs[:0]
+			}
+			for i, cmd := range deliver {
+				superseded := false
+				for _, terminal := range deliveredTerminals {
+					if logTerminalSupersedesStart(terminal, cmd) {
+						superseded = true
+						break
+					}
+				}
+				if !superseded {
+					kept = append(kept, cmd)
+					if keptIDs != nil {
+						keptIDs = append(keptIDs, deliverIDs[i])
+					}
+				}
+			}
+			deliver, deliverIDs = kept, keptIDs
+		}
+		for _, cmd := range deliver {
+			s.bindOrdinaryLogStartIncarnation(cmd)
+		}
 
 		if len(pending) == 0 {
 			delete(s.state.ScheduleCommands, uuid)
@@ -938,6 +977,9 @@ func (s *stateMachine) getCommandBatchFiltered(
 			retained.Commands = pending
 			retained.CommandIDs = pendingIDs
 			s.state.ScheduleCommands[uuid] = retained
+		}
+		for _, terminal := range deliveredTerminals {
+			s.discardSupersededLogStarts(terminal)
 		}
 
 		batch.Commands = deliver

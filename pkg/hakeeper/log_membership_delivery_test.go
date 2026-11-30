@@ -328,3 +328,81 @@ func TestGuardedMembershipRechecksQueuedVoterRemoval(t *testing.T) {
 		})
 	}
 }
+
+func TestRejectedRemovalRetainsLostResponseStart(t *testing.T) {
+	for _, returning := range []bool{false, true} {
+		t.Run(fmt.Sprintf("target-returning=%t", returning), func(t *testing.T) {
+			s := NewStateMachine(0, 1).(*stateMachine)
+			s.state.CommandDeliveryEnabled = true
+			installMembershipPolicy(t, s, 1)
+			shard := pb.LogShardInfo{ShardID: 1, Epoch: 7, Replicas: map[uint64]string{1: "a", 2: "b", 3: "c"}}
+			s.state.ClusterInfo.LogShards = []metadata.LogShardRecord{{ShardID: 1, NumberOfReplicas: 3}}
+			heartbeat := func(uuid string, id uint64) pb.CommandBatch {
+				t.Helper()
+				hb := pb.LogStoreHeartbeat{UUID: uuid, CommandDeliverySupported: true}
+				if uuid == "b" {
+					hb.StoreIncarnation = "original-disk"
+				}
+				if id != 0 {
+					hb.Replicas = []pb.LogReplicaInfo{{LogShardInfo: shard, ReplicaID: id}}
+				}
+				return membershipHeartbeat(t, s, hb, true)
+			}
+			heartbeat("a", 1)
+			heartbeat("b", 0)
+			heartbeat("c", 3)
+			start := pb.ScheduleCommand{UUID: "b", ServiceType: pb.LogService,
+				ConfigChange: &pb.ConfigChange{ChangeType: pb.StartReplica,
+					Replica: pb.Replica{UUID: "b", ShardID: 1, ReplicaID: 2, Epoch: 7}}}
+			unhappyQueue(t, s, start)
+			first := heartbeat("b", 0)
+			require.Equal(t, []pb.ScheduleCommand{start}, first.Commands)
+			require.Len(t, first.CommandIDs, 1)
+			// The committed heartbeat response is lost before the disk starts b.
+			for range 2 {
+				_, err := s.Update(sm.Entry{Index: s.state.Index + 1, Cmd: GetTickCmd()})
+				require.NoError(t, err)
+			}
+			heartbeat("a", 1)
+			heartbeat("c", 3)
+			remove := pb.ScheduleCommand{UUID: "a", ServiceType: pb.LogService,
+				ConfigChange: &pb.ConfigChange{ChangeType: pb.RemoveReplica,
+					Replica: pb.Replica{UUID: "b", ShardID: 1, ReplicaID: 2, Epoch: 7}}}
+			require.True(t, s.logMembershipDeliverable("a", remove))
+			unhappyQueue(t, s, remove)
+			s = runtimeRestore(t, s)
+			if returning {
+				retry := heartbeat("b", 0)
+				require.Equal(t, first.Commands, retry.Commands)
+				require.Equal(t, first.CommandIDs, retry.CommandIDs)
+				require.Empty(t, heartbeat("a", 1).Commands, "the removal is stale after b returns")
+				require.Equal(t, []pb.ScheduleCommand{start}, s.state.ScheduleCommands["b"].Commands)
+			} else {
+				require.Equal(t, []pb.ScheduleCommand{remove}, heartbeat("a", 1).Commands)
+				require.NotContains(t, s.state.ScheduleCommands, "b", "an accepted removal fences the retained Start")
+			}
+		})
+	}
+}
+
+func TestDeliveredStopSuppressesSameBatchStart(t *testing.T) {
+	s := NewStateMachine(0, 1).(*stateMachine)
+	s.state.CommandDeliveryEnabled = true
+	s.state.LogState.Shards[1] = pb.LogShardInfo{ShardID: 1, Epoch: 7,
+		Replicas: map[uint64]string{2: "b"}}
+	hb := pb.LogStoreHeartbeat{UUID: "b", StoreIncarnation: "disk-1", CommandDeliverySupported: true}
+	membershipHeartbeat(t, s, hb, true)
+	start := pb.ScheduleCommand{UUID: "b", ServiceType: pb.LogService,
+		ConfigChange: &pb.ConfigChange{ChangeType: pb.StartReplica,
+			Replica: pb.Replica{UUID: "b", ShardID: 1, ReplicaID: 2, Epoch: 7}}}
+	stop := pb.ScheduleCommand{UUID: "b", ServiceType: pb.LogService,
+		ConfigChange: &pb.ConfigChange{ChangeType: pb.StopReplica,
+			Replica: pb.Replica{UUID: "b", ShardID: 1, ReplicaID: 2, Epoch: 7}}}
+	unhappyQueue(t, s, start, stop)
+	delivered := membershipHeartbeat(t, s, hb, true)
+	require.Equal(t, []pb.ScheduleCommand{stop}, delivered.Commands)
+	require.Len(t, delivered.CommandIDs, 1)
+	require.NotContains(t, s.state.ScheduleCommands, "b")
+	require.Empty(t, s.state.LogState.Shards[1].ReplicaStoreIncarnations,
+		"the suppressed Start must not bind a disk incarnation")
+}
