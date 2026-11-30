@@ -57,9 +57,11 @@ create table t_gen(id int primary key, t text, g varchar(1) generated always as 
 insert into t_gen(id, t) values (1, 'x');
 select length(g) from t_gen order by id;
 insert into t_gen(id, t) values (2, 'ab');
+-- The generated cast can see a constant or a materialized TEXT value.
+-- @regex("^Data truncation: Can't cast ('cd' to VARCHAR type|column from TEXT type to VARCHAR type because of one or more values in that column)[.] Src length 2 is larger than Dest length 1$",true)
 update t_gen set t = 'cd' where id = 1;
 replace into t_gen(id, t) values (1, 'ef');
-select length(g) from t_gen order by id;
+select id, t, g from t_gen order by id;
 drop table t_gen;
 
 drop table t1;

@@ -623,6 +623,10 @@ message DedupJoinCtx {
   // dedup_build_keep_last is set only by REPLACE INTO. It allows duplicate
   // keys on the DEDUP JOIN build side and keeps the last source row.
   bool dedup_build_keep_last = 5;
+  // Number of trailing update expressions evaluated after assignments,
+  // in generated-column dependency order.
+  int32 generated_col_count = 6;
+  OdkuFold odku_fold = 7;
 }
 
 message UpdateCtx {
@@ -2064,4 +2068,16 @@ message UpdateUniqueCheck {
   int32 column = 1;
   string name = 2;
   bool not_null = 3;
+}
+
+// Upsert expressions read the current target in table order. For unchanged,
+// the second input holds previous assignment values; for immutable_key_assertion
+// it holds the original encoded key in slot 0.
+message OdkuFold {
+  repeated Expr check_assertions = 1;
+  Expr unchanged = 2;
+  // Sorted assignment slots for implicit ON UPDATE columns and their generated dependents.
+  repeated int32 implicit_update_slots = 3;
+  Expr immutable_key = 4;
+  Expr immutable_key_assertion = 5;
 }

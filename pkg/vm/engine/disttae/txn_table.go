@@ -2025,7 +2025,7 @@ func (tbl *txnTable) rewriteObjectByDeletion(
 	var tombstones []objectio.ObjectStats
 	var snapshot types.TS
 	var offsetsScratch []int64
-	if txn.isCloneTxn {
+	if txn.isCloneTxn.Load() {
 		tombstones = txn.flushedTombstones.objectTombstones(tbl.tableId, obj.ObjectName().ObjectId())
 		if len(tombstones) != 0 {
 			snapshot = types.TimestampToTS(txn.op.SnapshotTS())
