@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
 	"github.com/stretchr/testify/require"
 )
@@ -101,7 +102,7 @@ func TestPartialFlushPreservesDeletesAndWriter(t *testing.T) {
 			schema := catalog.MockSchema(2, 0)
 			schema.Extra.BlockMaxRows = 2
 			engine.BindSchema(schema)
-			rows := catalog.MockBatch(schema, 6)
+			rows := testutils.MockSchemaBatch(schema, 6)
 			t.Cleanup(rows.Close)
 			initial := rows.CloneWindow(0, 5)
 			t.Cleanup(initial.Close)

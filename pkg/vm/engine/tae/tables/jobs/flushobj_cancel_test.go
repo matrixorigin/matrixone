@@ -23,8 +23,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -61,7 +61,7 @@ func TestAbortSnapshotWrites(t *testing.T) {
 	newTask := func() *flushObjTask {
 		table := catalog.MockStaloneTableEntry(42, catalog.MockSchema(1, 0))
 		meta := catalog.NewStandaloneObject(table, types.TS{}, false)
-		bat := containers.MockBatch([]types.Type{types.T_int32.ToType()}, 3, 0, nil)
+		bat := testutils.MockBatch([]types.Type{types.T_int32.ToType()}, 3, 0, nil)
 		return NewFlushObjTask(tasks.WaitableCtx, 0, []uint16{0}, fs, meta, bat, "test")
 	}
 	a, b, pending := newTask(), newTask(), newTask()
@@ -97,7 +97,7 @@ func TestSnapshotWriteStartDuringAbort(t *testing.T) {
 	for i := 0; i < 50; i++ {
 		table := catalog.MockStaloneTableEntry(42, catalog.MockSchema(1, 0))
 		meta := catalog.NewStandaloneObject(table, types.TS{}, false)
-		bat := containers.MockBatch([]types.Type{types.T_int32.ToType()}, 3, 0, nil)
+		bat := testutils.MockBatch([]types.Type{types.T_int32.ToType()}, 3, 0, nil)
 		task := NewFlushObjTask(tasks.WaitableCtx, 0, []uint16{0}, fs, meta, bat, "start-race")
 		start := make(chan struct{})
 		result := make(chan error, 1)

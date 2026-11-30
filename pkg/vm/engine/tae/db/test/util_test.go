@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -67,7 +68,7 @@ func TestAOT2(t *testing.T) {
 		})
 	defer aot.Close()
 
-	bat := catalog.MockBatch(schema, 42)
+	bat := testutils.MockSchemaBatch(schema, 42)
 	defer bat.Close()
 
 	assert.NoError(t, aot.Append(bat))

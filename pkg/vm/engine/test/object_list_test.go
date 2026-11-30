@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	testutil2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/test/testutil"
 	"github.com/prashantv/gostub"
 	"github.com/stretchr/testify/assert"
@@ -64,7 +65,7 @@ func TestCollectObjectListFromCheckpointStaleRead(t *testing.T) {
 
 	schema := catalog2.MockSchemaAll(20, 0)
 	schema.Name = tableName
-	bat := catalog2.MockBatch(schema, 30)
+	bat := testutils.MockSchemaBatch(schema, 30)
 	defer bat.Close()
 	bats := bat.Split(3)
 

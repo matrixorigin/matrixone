@@ -19,13 +19,14 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/require"
 )
 
 // A DECIMAL(p > 38) primary key is a decimal256 vector. The in-memory table
 // index used to panic on it ("type not supported").
 func TestSimpleTableIndexDecimal256Key(t *testing.T) {
-	keys := containers.MockVector2(types.New(types.T_decimal256, 50, 0), 100, 0)
+	keys := testutils.MockVector2(types.New(types.T_decimal256, 50, 0), 100, 0)
 	defer containers.ReleaseVector(keys)
 
 	idx := NewSimpleTableIndex()
@@ -39,7 +40,7 @@ func TestSimpleTableIndexDecimal256Key(t *testing.T) {
 	require.Error(t, err, "inserting a key already in the index fails")
 	require.Contains(t, err.Error(), "10", "the duplicate key is named")
 
-	fresh := containers.MockVector2(types.New(types.T_decimal256, 50, 0), 5, 1000)
+	fresh := testutils.MockVector2(types.New(types.T_decimal256, 50, 0), 5, 1000)
 	defer containers.ReleaseVector(fresh)
 	require.NoError(t, idx.BatchDedup("pk", fresh))
 }

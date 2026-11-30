@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/mocks"
 	"github.com/stretchr/testify/require"
 )
@@ -39,7 +40,7 @@ func TestSort1(t *testing.T) {
 
 	// sort not null
 	for _, vecType := range vecTypes {
-		vec := containers.MockVector(vecType, 10, false, nil)
+		vec := testutils.MockVector(vecType, 10, false, nil)
 		vec2 := containers.MakeVector(vecType, common.DefaultAllocator)
 		for i := 0; i < 10; i++ {
 			vec2.MustAppendValue(vec.GetValue(i), vec.IsNull(uint64(i)))
@@ -53,7 +54,7 @@ func TestSort1(t *testing.T) {
 
 	// sort null
 	for _, vecType := range vecTypes {
-		vec := containers.MockVector(vecType, 10, false, nil)
+		vec := testutils.MockVector(vecType, 10, false, nil)
 		containers.UpdateValue(vec, uint32(rand.Intn(10)), nil, true, vec.MPool())
 		containers.UpdateValue(vec, uint32(rand.Intn(10)), nil, true, vec.MPool())
 		vec2 := containers.MakeVector(vecType, common.DefaultAllocator)
@@ -70,7 +71,7 @@ func TestSort1(t *testing.T) {
 func TestSort2(t *testing.T) {
 	vecTypes := types.MockColTypes()
 	for _, vecType := range vecTypes {
-		vec := containers.MockVector(vecType, 10000, false, nil)
+		vec := testutils.MockVector(vecType, 10000, false, nil)
 		t0 := time.Now()
 		vecs := []containers.Vector{vec}
 		_, _ = SortBlockColumns(vecs, 0, mocks.GetTestVectorPool())
@@ -248,7 +249,7 @@ func BenchmarkSortBlockColumns(b *testing.B) {
 		b.StopTimer()
 		var vecs []containers.Vector
 		for _, vecType := range vecTypes {
-			vec := containers.MockVector(vecType, 10000, false, nil)
+			vec := testutils.MockVector(vecType, 10000, false, nil)
 			vecs = []containers.Vector{vec}
 		}
 		b.StartTimer()
@@ -364,8 +365,8 @@ func TestAObjMergeAllTypes(t *testing.T) {
 	vecTypes := types.MockColTypes()
 	testPool := &testPool{pool: mocks.GetTestVectorPool()}
 	for _, vecType := range vecTypes {
-		vec := containers.MockVector(vecType, 50000, false, nil)
-		vec2 := containers.MockVector(vecType, 50000, false, nil)
+		vec := testutils.MockVector(vecType, 50000, false, nil)
+		vec2 := testutils.MockVector(vecType, 50000, false, nil)
 		t0 := time.Now()
 		batches := make([]*containers.Batch, 2)
 		batches[0] = containers.NewBatch()
@@ -408,9 +409,9 @@ func TestReshapeBatches1(t *testing.T) {
 	pool := &testPool{pool: mocks.GetTestVectorPool()}
 	vecTypes := types.MockColTypes()
 	for _, vecType := range vecTypes {
-		vec := containers.MockVector(vecType, 4, false, nil)
+		vec := testutils.MockVector(vecType, 4, false, nil)
 		containers.UpdateValue(vec, uint32(rand.Intn(4)), nil, true, vec.MPool())
-		vec2 := containers.MockVector(vecType, 6, false, nil)
+		vec2 := testutils.MockVector(vecType, 6, false, nil)
 		containers.UpdateValue(vec2, uint32(rand.Intn(6)), nil, true, vec2.MPool())
 		t.Log(vec)
 		t.Log(vec2)
@@ -437,8 +438,8 @@ func TestReshapeBatches3(t *testing.T) {
 	pool := &testPool{pool: mocks.GetTestVectorPool()}
 	vecTypes := types.MockColTypes()
 	for _, vecType := range vecTypes {
-		vec := containers.MockVector(vecType, 50000, false, nil)
-		vec2 := containers.MockVector(vecType, 50000, false, nil)
+		vec := testutils.MockVector(vecType, 50000, false, nil)
+		vec2 := testutils.MockVector(vecType, 50000, false, nil)
 		vecs := []containers.Vector{vec, vec2}
 		inputBatches := make([]*containers.Batch, 2)
 		for i := range inputBatches {

@@ -444,24 +444,20 @@ func readMetaBatch(
 	mp *mpool.MPool,
 	fs fileservice.FileService,
 ) (metaBatch *batch.Batch, release func(), err error) {
-	metaVecs := containers.NewVectors(len(ckputil.MetaAttrs))
+	bat := batch.NewWithVectors(len(ckputil.MetaAttrs))
 	if _, release, _, err = ioutil.LoadColumnsData(
 		ctx,
 		ckputil.MetaSeqnums,
 		ckputil.MetaTypes,
 		fs,
 		location,
-		metaVecs,
+		bat,
 		mp,
 		0,
 	); err != nil {
 		return
 	}
-	metaBatch = batch.NewWithSize(len(ckputil.MetaAttrs))
-	for i, vec := range metaVecs {
-		metaBatch.Vecs[i] = &vec
-	}
-	metaBatch.SetRowCount(metaVecs.Rows())
+	metaBatch = bat
 	return
 }
 
@@ -509,10 +505,11 @@ func readMetaWithTableID(
 		}
 	}
 
-	tableIDs := containers.NewVectors(1)
+	var tableIDs batch.Batch
+	tableIDs.InitVectors(1)
 	release, _, err := ioutil.LoadColumnsDataFromMeta(
 		ctx, dataMeta, ckputil.MetaSeqnums[:1], ckputil.MetaTypes[:1],
-		fs, location, tableIDs, mp, 0,
+		fs, location, &tableIDs, mp, 0,
 	)
 	if err != nil {
 		return
@@ -521,7 +518,7 @@ func readMetaWithTableID(
 
 	// Select while the fixed-width ID column is pinned; do not duplicate the
 	// global checkpoint's varlen metadata for each subscribing table.
-	ids := vector.MustFixedColNoTypeCheck[uint64](&tableIDs[0])
+	ids := vector.MustFixedColNoTypeCheck[uint64](tableIDs.Vecs[0])
 	start := vector.OrderedFindFirstIndexInSortedSlice(tableID, ids)
 	if start == -1 {
 		return nil, nil, nil
@@ -1217,24 +1214,20 @@ func (reader *SyncTableIDReader) Read(ctx context.Context) (release func(), bat 
 		reader.objectOffset++
 	}
 
-	preTableIDVecs := containers.NewVectors(len(TableIDAttrs))
+	tableIDBat := batch.NewWithVectors(len(TableIDAttrs))
 	if _, release, _, err = ioutil.LoadColumnsData(
 		ctx,
 		TableIDSeqnums,
 		TableIDTypes,
 		reader.fs,
 		blkLocation,
-		preTableIDVecs,
+		tableIDBat,
 		reader.cp,
 		0,
 	); err != nil {
 		return
 	}
-	bat = batch.NewWithSize(len(TableIDAttrs))
-	for i, vec := range preTableIDVecs {
-		bat.Vecs[i] = &vec
-	}
-	bat.SetRowCount(preTableIDVecs.Rows())
+	bat = tableIDBat
 	return
 }
 

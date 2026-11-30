@@ -58,7 +58,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/blockio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"go.uber.org/zap"
@@ -1231,7 +1230,8 @@ func (tbl *txnTable) countSingleTombstoneObject(
 
 	// Read only rowid column, no need for commit timestamp
 	attrs := objectio.GetTombstoneAttrs(objectio.HiddenColumnSelection_None)
-	persistedDeletes := containers.NewVectors(len(attrs))
+	var persistedDeletes batch.Batch
+	persistedDeletes.InitVectors(len(attrs))
 
 	var readErr error
 
@@ -1240,13 +1240,13 @@ func (tbl *txnTable) countSingleTombstoneObject(
 			var release func()
 			// cnCreated=true because uncommitted tombstones are always CN-created
 			if _, release, readErr = ioutil.ReadDeletes(
-				ctx, blk.MetaLoc[:], fs, true, persistedDeletes, nil,
+				ctx, blk.MetaLoc[:], fs, true, &persistedDeletes, nil,
 			); readErr != nil {
 				return false
 			}
 			defer release()
 
-			rowIds := vector.MustFixedColNoTypeCheck[types.Rowid](&persistedDeletes[0])
+			rowIds := vector.MustFixedColNoTypeCheck[types.Rowid](persistedDeletes.Vecs[0])
 
 			// Cache visibility check result for consecutive rowids from same object
 			var lastObjId types.Objectid
@@ -3152,7 +3152,7 @@ func (tbl *txnTable) getPartitionState(ctx context.Context) (ps *logtailreplay.P
 // in cacheVectors[2]) lies in (from, to]. usable is false when the commit
 // timestamps cannot answer.
 func searchAndCheckCommitTS(
-	cacheVectors containers.Vectors,
+	cacheVectors []*vector.Vector,
 	search objectio.ReadFilterSearchFuncType,
 	from, to types.TS,
 	mp *mpool.MPool,
@@ -3166,7 +3166,7 @@ func searchAndCheckCommitTS(
 	if sels.IsEmpty() {
 		return false, true, nil
 	}
-	matched, usable = pkCommitTSMatchedInRange(&cacheVectors[1], &cacheVectors[2], &sels, from, to)
+	matched, usable = pkCommitTSMatchedInRange(cacheVectors[1], cacheVectors[2], &sels, from, to)
 	return
 }
 
@@ -3492,15 +3492,16 @@ func (tbl *txnTable) PKPersistedBetween(
 
 	buildUnsortedFilter := func() objectio.ReadFilterSearchFuncType {
 		inner := LinearSearchOffsetByValFactory(keys)
-		return func(cacheVectors containers.Vectors, out *bitmap.Bitmap) {
+		return func(cacheVectors []*vector.Vector, out *bitmap.Bitmap) {
 			if len(cacheVectors) == 0 || cacheVectors[0].Length() == 0 {
 				return
 			}
-			inner(&cacheVectors[0], out)
+			inner(cacheVectors[0], out)
 		}
 	}
 
-	cacheVectors := containers.NewVectors(3)
+	var cacheBat batch.Batch
+	cacheBat.InitVectors(3)
 	pkDef := tbl.tableDef.Cols[tbl.primaryIdx]
 	pkSeq := pkDef.Seqnum
 	pkType := plan2.ExprType2Type(&pkDef.Typ)
@@ -3548,13 +3549,13 @@ func (tbl *txnTable) PKPersistedBetween(
 				[]types.Type{pkType, objectio.TSType, types.T_bool.ToType()},
 				fs,
 				blk.MetaLocation(),
-				cacheVectors,
+				&cacheBat,
 				tbl.proc.Load().GetMPool(),
 				fileservice.Policy(0),
 			)
 			if err == nil {
 				matched, usable, err = searchAndCheckCommitTS(
-					cacheVectors, searchFunc, from, to, tbl.proc.Load().GetMPool(),
+					cacheBat.Vecs, searchFunc, from, to, tbl.proc.Load().GetMPool(),
 				)
 				release()
 			}
@@ -3712,25 +3713,26 @@ func tombstonePKExistsInRange(
 			if isCNCreated {
 				vecCount = 2
 			}
-			tombVectors := containers.NewVectors(vecCount)
-			_, release, err := ioutil.ReadDeletes(ctx, loc, fs, isCNCreated, tombVectors, &pkType)
+			var tombBat batch.Batch
+			tombBat.InitVectors(vecCount)
+			_, release, err := ioutil.ReadDeletes(ctx, loc, fs, isCNCreated, &tombBat, &pkType)
 			if err != nil {
 				return readFailure()
 			}
-			pkVec := tombVectors[1]
+			pkVec := tombBat.Vecs[1]
 			var hits bitmap.Bitmap
 			if err = hits.InitWithSize(int64(pkVec.Length()), mp.Base()); err != nil {
 				release()
 				return false, "", err
 			}
-			searchKeys(&pkVec, &hits)
+			searchKeys(pkVec, &hits)
 			if !hits.IsEmpty() {
 				if isCNCreated {
 					hits.Free()
 					release()
 					return true, "tombstone_cn_hit", nil
 				}
-				changed, ok := pkCommitTSMatchedInRange(&tombVectors[2], &tombVectors[3], &hits, from, to)
+				changed, ok := pkCommitTSMatchedInRange(tombBat.Vecs[2], tombBat.Vecs[3], &hits, from, to)
 				hits.Free()
 				release()
 				if !ok || changed {

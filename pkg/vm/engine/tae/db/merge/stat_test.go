@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -489,7 +490,7 @@ func TestVacuumOpts(t *testing.T) {
 
 	schema := catalog.MockSchema(3, 1)
 	schema.Name = "test"
-	batch := catalog.MockBatch(schema, 8192*4)
+	batch := testutils.MockSchemaBatch(schema, 8192*4)
 	bats := batch.Split(4)
 	names := []objectio.ObjectName{
 		objectio.BuildObjectName(objectio.NewSegmentid(), 0),
