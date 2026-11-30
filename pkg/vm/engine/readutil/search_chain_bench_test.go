@@ -32,7 +32,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/blockio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/stretchr/testify/require"
 )
 
@@ -95,15 +94,15 @@ func BenchmarkStorageSearchChain(b *testing.B) {
 						output.Vecs[i] = vector.NewVec(typ, mp)
 					}
 					b.Cleanup(func() { output.Clean(mp) })
-					cacheVectors := containers.NewVectors(len(fixture.columns) + 1)
-					b.Cleanup(func() { cacheVectors.Free(mp) })
+					cacheBat := batch.NewWithVectors(len(fixture.columns) + 1)
+					b.Cleanup(func() { cacheBat.FreeColumns(mp) })
 					ds := newSearchChainSource(tombEvery)
 					read := func() error {
 						output.CleanOnlyData()
 						return blockio.BlockDataRead(
 							fixture.ctx, &fixture.info, ds, fixture.columns, fixture.types, -1,
 							timestamp.Timestamp{}, []uint16{0}, fixture.types[:1], filter, nil,
-							fileservice.Policy(0), "search-chain-benchmark", output, cacheVectors, mp, fixture.fs,
+							fileservice.Policy(0), "search-chain-benchmark", output, cacheBat, mp, fixture.fs,
 						)
 					}
 					want := c.want
@@ -135,12 +134,12 @@ func expectedAfterTombstones(b *testing.B, f *searchChainFixture, filter objecti
 		output.Vecs[i] = vector.NewVec(typ, mp)
 	}
 	defer output.Clean(mp)
-	cacheVectors := containers.NewVectors(len(f.columns) + 1)
-	defer cacheVectors.Free(mp)
+	cacheBat := batch.NewWithVectors(len(f.columns) + 1)
+	defer cacheBat.FreeColumns(mp)
 	require.NoError(b, blockio.BlockDataRead(
 		f.ctx, &f.info, newSearchChainSource(0), f.columns, f.types, -1,
 		timestamp.Timestamp{}, []uint16{0}, f.types[:1], filter, nil,
-		fileservice.Policy(0), "search-chain-benchmark", output, cacheVectors, mp, f.fs,
+		fileservice.Policy(0), "search-chain-benchmark", output, cacheBat, mp, f.fs,
 	))
 	n := 0
 	for _, pk := range vector.MustFixedColNoTypeCheck[int64](output.Vecs[0]) {

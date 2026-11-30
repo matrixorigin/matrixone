@@ -40,7 +40,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"go.uber.org/zap"
 )
@@ -1861,7 +1860,8 @@ func (ls *LocalDisttaeDataSource) batchApplyTombstoneObjects(
 	}
 
 	attrs := objectio.GetTombstoneAttrs(objectio.HiddenColumnSelection_CommitTS)
-	cacheVectors := containers.NewVectors(len(attrs))
+	var cacheBat batch.Batch
+	cacheBat.InitVectors(len(attrs))
 
 	for iter.Next() && deletedMask.Count() < len(rowIds) {
 		obj := iter.Entry()
@@ -1886,7 +1886,7 @@ func (ls *LocalDisttaeDataSource) batchApplyTombstoneObjects(
 			location = obj.ObjectStats.BlockLocation(uint16(idx), objectio.BlockMaxRows)
 
 			if _, release, err = ioutil.ReadDeletes(
-				ls.ctx, location, ls.fs, obj.GetCNCreated(), cacheVectors, nil,
+				ls.ctx, location, ls.fs, obj.GetCNCreated(), &cacheBat, nil,
 			); err != nil {
 				return err
 			}
@@ -1895,15 +1895,15 @@ func (ls *LocalDisttaeDataSource) batchApplyTombstoneObjects(
 			var commit ioutil.TombstoneCommitTSColumn
 			var abortColumn ioutil.TombstoneAbortColumn
 
-			deletedRowIds = vector.MustFixedColWithTypeCheck[objectio.Rowid](&cacheVectors[0])
+			deletedRowIds = vector.MustFixedColWithTypeCheck[objectio.Rowid](cacheBat.Vecs[0])
 			if !obj.GetCNCreated() {
 				var commitErr, abortErr error
-				commit, commitErr = ioutil.ValidateTombstoneCommitTSColumn(len(deletedRowIds), &cacheVectors[1])
+				commit, commitErr = ioutil.ValidateTombstoneCommitTSColumn(len(deletedRowIds), cacheBat.Vecs[1])
 				if commitErr != nil {
 					release()
 					return commitErr
 				}
-				abortColumn, abortErr = ioutil.ValidateTombstoneAbortColumn(len(deletedRowIds), &cacheVectors[2])
+				abortColumn, abortErr = ioutil.ValidateTombstoneAbortColumn(len(deletedRowIds), cacheBat.Vecs[2])
 				if abortErr != nil {
 					release()
 					return abortErr

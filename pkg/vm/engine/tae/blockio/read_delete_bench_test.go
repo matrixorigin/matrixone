@@ -26,7 +26,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/stretchr/testify/require"
 )
 
@@ -77,7 +76,7 @@ func benchBlockReadWithDeletes(b *testing.B, p float64) {
 	for c := range ncols {
 		output.Vecs[c] = vector.NewVec(colTypes[c], mp)
 	}
-	cacheVectors := containers.NewVectors(ncols)
+	cacheBat := batch.NewWithVectors(ncols)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -86,7 +85,7 @@ func benchBlockReadWithDeletes(b *testing.B, p float64) {
 		}
 		if err := BlockDataReadInner(
 			ctx, &info, ds, seqnums, colTypes, -1, types.TS{}, nil, nil,
-			fileservice.Policy(0), output, cacheVectors, mp, fs,
+			fileservice.Policy(0), output, cacheBat, mp, fs,
 		); err != nil {
 			b.Fatal(err)
 		}
@@ -95,7 +94,7 @@ func benchBlockReadWithDeletes(b *testing.B, p float64) {
 		}
 	}
 	b.StopTimer()
-	cacheVectors.Free(mp)
+	cacheBat.FreeColumns(mp)
 	for _, vec := range output.Vecs {
 		vec.Free(mp)
 	}

@@ -1003,3 +1003,38 @@ func TestBatchPermuteWide(t *testing.T) {
 	shared.Free(mp)
 	require.Zero(t, mp.CurrNB())
 }
+
+func TestBatchInitVectors(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	for n := range 12 {
+		var bat Batch
+		bat.InitVectors(n)
+		require.Len(t, bat.Vecs, n)
+		require.Equal(t, n, cap(bat.Vecs))
+		for round := range 2 { // FreeColumns leaves the vectors for the next fill
+			for i, vec := range bat.Vecs {
+				require.Zero(t, vec.Length())
+				*vec = *vector.NewVec(types.T_int64.ToType(), mp)
+				require.NoError(t, vector.AppendFixed(vec, int64(100*round+i), false, mp))
+			}
+			bat.SetRowCount(1)
+			for i, vec := range bat.Vecs {
+				require.Equal(t, int64(100*round+i), vector.GetFixedAtNoTypeCheck[int64](vec, 0))
+			}
+			bat.FreeColumns(mp)
+			require.Zero(t, bat.RowCount())
+			require.Zero(t, bat.Allocated())
+			require.Zero(t, mp.CurrNB())
+		}
+	}
+	for n := 1; n <= 8; n++ {
+		require.Equal(t, 1.0, testing.AllocsPerRun(100, func() {
+			var bat Batch
+			bat.InitVectors(n)
+			vecsSink = bat.Vecs
+		}), "%d vectors", n)
+	}
+}
+
+var vecsSink []*vector.Vector

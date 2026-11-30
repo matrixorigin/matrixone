@@ -44,6 +44,7 @@ import (
 	catalog2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	testutil2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/test/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/prometheus/client_golang/prometheus"
@@ -112,7 +113,7 @@ func newSnapshotAdvanceHarness(t *testing.T, mode snapshotAdvanceTombstoneMode, 
 	require.NoError(t, err)
 	h.trackTxn(insertTxn)
 	// Copy the mock batch into pack.Mp, the pool the test grows and frees with.
-	mockBat := catalog2.MockBatch(h.schema, rowCount)
+	mockBat := testutils.MockSchemaBatch(h.schema, rowCount)
 	insertBat, err := containers.ToCNBatch(mockBat).Dup(pack.Mp)
 	require.NoError(t, err)
 	insertAttrs := mockBat.Attrs

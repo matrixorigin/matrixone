@@ -722,7 +722,7 @@ func TestTable(t *testing.T) {
 		db, err := txn.CreateDatabase("db", "", "")
 		assert.Nil(t, err)
 		rel, _ := db.CreateRelation(schema)
-		bat := catalog.MockBatch(schema, int(mpool.KB)*100)
+		bat := testutils.MockSchemaBatch(schema, int(mpool.KB)*100)
 		defer bat.Close()
 		bats := bat.Split(100)
 		for _, data := range bats {
@@ -771,7 +771,7 @@ func TestAppend(t *testing.T) {
 	rows := uint64(MaxNodeRows) / 8 * 3
 	brows := rows / 3
 
-	bat := catalog.MockBatch(tbl.GetLocalSchema(false), int(rows))
+	bat := testutils.MockSchemaBatch(tbl.GetLocalSchema(false), int(rows))
 	defer bat.Close()
 	bats := bat.Split(3)
 
@@ -822,7 +822,7 @@ func TestConcurrentFreezeAppendReservations(t *testing.T) {
 
 	const txnCount = 8
 	const rowsPerTxn = 16
-	allRows := catalog.MockBatch(schema, txnCount*rowsPerTxn)
+	allRows := testutils.MockSchemaBatch(schema, txnCount*rowsPerTxn)
 	defer allRows.Close()
 	batches := allRows.Split(txnCount)
 	txns := make([]txnif.AsyncTxn, txnCount)
@@ -902,7 +902,7 @@ func TestConcurrentDedupSamePK(t *testing.T) {
 		txnRel, err := txnDB.GetRelationByName(schema.Name)
 		require.NoError(t, err)
 		// Offset zero makes every batch contain the same primary key.
-		batches[i] = containers.MockBatchWithAttrsAndOffset(schema.Types(), schema.Attrs(), 1, 0)
+		batches[i] = testutils.MockBatchWithAttrsAndOffset(schema.Types(), schema.Attrs(), 1, 0)
 		require.NoError(t, txnRel.Append(ctx, batches[i]))
 	}
 	defer func() {
@@ -983,7 +983,7 @@ func TestIndex(t *testing.T) {
 	assert.NotNil(t, err)
 
 	schema := catalog.MockSchemaAll(14, 1)
-	bat := catalog.MockBatch(schema, 500)
+	bat := testutils.MockSchemaBatch(schema, 500)
 	defer bat.Close()
 
 	idx := NewSimpleTableIndex()
@@ -1004,7 +1004,7 @@ func TestIndex(t *testing.T) {
 	assert.NotNil(t, err)
 
 	schema = catalog.MockSchemaAll(14, 12)
-	bat = catalog.MockBatch(schema, 500)
+	bat = testutils.MockSchemaBatch(schema, 500)
 	defer bat.Close()
 	idx = NewSimpleTableIndex()
 	err = idx.BatchDedup(bat.Attrs[12], bat.Vecs[12])
@@ -1020,7 +1020,7 @@ func TestIndex(t *testing.T) {
 
 	// T_array
 	schema = catalog.MockSchemaAll(20, 12)
-	bat = catalog.MockBatch(schema, 500)
+	bat = testutils.MockSchemaBatch(schema, 500)
 	defer bat.Close()
 	idx = NewSimpleTableIndex()
 	err = idx.BatchDedup(bat.Attrs[19], bat.Vecs[19])
@@ -1204,7 +1204,7 @@ func TestLoad(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10000
 	schema.Extra.ObjectMaxBlocks = 10
 
-	bat := catalog.MockBatch(schema, 60000)
+	bat := testutils.MockSchemaBatch(schema, 60000)
 	defer bat.Close()
 	bats := bat.Split(5)
 
@@ -1235,7 +1235,7 @@ func TestNodeCommand(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10000
 	schema.Extra.ObjectMaxBlocks = 10
 
-	bat := catalog.MockBatch(schema, 15000)
+	bat := testutils.MockSchemaBatch(schema, 15000)
 	defer bat.Close()
 
 	txn, _ := mgr.StartTxn(nil)
@@ -1598,7 +1598,7 @@ func TestIsEmptyDroppedAppendableObject(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, txn.Commit(ctx))
 
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 	defer bat.Close()
 	txn, err = mgr.StartTxn(nil)
 	require.NoError(t, err)
@@ -1664,7 +1664,7 @@ func TestDedup1(t *testing.T) {
 	schema.Extra.ObjectMaxBlocks = 4
 	cnt := uint64(10)
 	rows := uint64(schema.Extra.BlockMaxRows) / 2 * cnt
-	bat := catalog.MockBatch(schema, int(rows))
+	bat := testutils.MockSchemaBatch(schema, int(rows))
 	defer bat.Close()
 	bats := bat.Split(int(cnt))
 	{

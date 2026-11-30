@@ -20,6 +20,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -35,7 +36,7 @@ func TestARTIndexNumeric(t *testing.T) {
 
 	var vecs []containers.Vector
 	for i := 0; i < 10; i++ {
-		vec := containers.MockVector2(typ, 100, i*100)
+		vec := testutils.MockVector2(typ, 100, i*100)
 		vecs = append(vecs, vec)
 		defer containers.ReleaseVector(vec)
 	}
@@ -96,7 +97,7 @@ func TestArtIndexString(t *testing.T) {
 
 	var vecs []containers.Vector
 	for i := 0; i < 10; i++ {
-		vec := containers.MockVector2(typ, 100, i*100)
+		vec := testutils.MockVector2(typ, 100, i*100)
 		vecs = append(vecs, vec)
 		defer containers.ReleaseVector(vec)
 	}

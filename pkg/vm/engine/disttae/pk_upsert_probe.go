@@ -21,6 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
@@ -31,7 +32,6 @@ import (
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"go.uber.org/zap"
 )
@@ -111,7 +111,8 @@ func (tbl *txnTable) pkUpsertPersistedBetween(
 		return nil
 	}
 	var linearSearch vector.SearchFunc
-	cacheVectors := containers.NewVectors(3)
+	var cacheBat batch.Batch
+	cacheBat.InitVectors(3)
 	ioCounted := false
 
 	type objectCandidate struct {
@@ -284,11 +285,11 @@ func (tbl *txnTable) pkUpsertPersistedBetween(
 				if linearSearch == nil {
 					linearSearch = LinearSearchOffsetByValFactory(keys)
 				}
-				search = func(vs containers.Vectors, out *bitmap.Bitmap) {
+				search = func(vs []*vector.Vector, out *bitmap.Bitmap) {
 					if len(vs) == 0 || vs[0].Length() == 0 {
 						return
 					}
-					linearSearch(&vs[0], out)
+					linearSearch(vs[0], out)
 				}
 			}
 			var usable bool
@@ -302,10 +303,10 @@ func (tbl *txnTable) pkUpsertPersistedBetween(
 				release, _, err = ioutil.LoadColumns(ctx,
 					[]uint16{pkSeq, objectio.SEQNUM_COMMITTS, objectio.SEQNUM_ABORT},
 					[]types.Type{pkType, objectio.TSType, types.T_bool.ToType()},
-					fs, blk.MetaLocation(), cacheVectors, mp, fileservice.ExactColumnsRead)
+					fs, blk.MetaLocation(), &cacheBat, mp, fileservice.ExactColumnsRead)
 				if err == nil {
 					if err = ctx.Err(); err == nil {
-						matched, usable, err = searchAndCheckCommitTS(cacheVectors, search, from, to, mp)
+						matched, usable, err = searchAndCheckCommitTS(cacheBat.Vecs, search, from, to, mp)
 					}
 					release()
 				}

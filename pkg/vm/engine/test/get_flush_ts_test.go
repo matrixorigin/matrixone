@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/incrservice"
 	catalog2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/test/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -81,7 +82,7 @@ func TestGetFlushTS(t *testing.T) {
 	require.NoError(t, err)
 
 	// Insert data into table
-	bat := catalog2.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 	defer bat.Close()
 	bats := bat.Split(10)
 	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]), bats[0].Attrs)

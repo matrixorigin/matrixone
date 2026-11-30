@@ -33,6 +33,7 @@ import (
 	catalog2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	testutil2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/test/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -109,7 +110,7 @@ func TestStarCountBasic(t *testing.T) {
 	require.NoError(t, err)
 
 	// Insert 100 rows
-	bat := catalog2.MockBatch(schema, 100)
+	bat := testutils.MockSchemaBatch(schema, 100)
 	err = rel.Write(ctx, containers.ToCNBatch(bat), bat.Attrs)
 	require.NoError(t, err)
 
@@ -153,7 +154,7 @@ func TestStarCountBasic(t *testing.T) {
 	require.NoError(t, err)
 	rel, err = db.Relation(ctx, emptyTable, nil)
 	require.NoError(t, err)
-	bat = catalog2.MockBatch(emptySchema, 50)
+	bat = testutils.MockSchemaBatch(emptySchema, 50)
 	require.NoError(t, rel.Write(ctx, containers.ToCNBatch(bat), bat.Attrs))
 	count, err = rel.StarCount(ctx)
 	require.NoError(t, err)
@@ -209,7 +210,7 @@ func TestStarCountWithPersistedInserts(t *testing.T) {
 	rel, err := db.Relation(ctx, "test_table", nil)
 	require.NoError(t, err)
 
-	bat := catalog2.MockBatch(schema, 100)
+	bat := testutils.MockSchemaBatch(schema, 100)
 	err = rel.Write(ctx, containers.ToCNBatch(bat), bat.Attrs)
 	require.NoError(t, err)
 
@@ -229,7 +230,7 @@ func TestStarCountWithPersistedInserts(t *testing.T) {
 	// Insert enough data to trigger persist (> 1KB)
 	// Each row is ~100 bytes, so 20 rows should be enough
 	for i := 0; i < 5; i++ {
-		bat = catalog2.MockBatch(schema, 20)
+		bat = testutils.MockSchemaBatch(schema, 20)
 		err = rel.Write(ctx, containers.ToCNBatch(bat), bat.Attrs)
 		require.NoError(t, err)
 	}
@@ -292,7 +293,7 @@ func TestStarCountPersistedInsertsMultipleObjectStatsInOneBatch(t *testing.T) {
 	rel, err := db.Relation(ctx, "test_table", nil)
 	require.NoError(t, err)
 
-	bat := catalog2.MockBatch(schema, 100)
+	bat := testutils.MockSchemaBatch(schema, 100)
 	err = rel.Write(ctx, containers.ToCNBatch(bat), bat.Attrs)
 	require.NoError(t, err)
 
@@ -397,7 +398,7 @@ func TestStarCountInMemoryLarge(t *testing.T) {
 	totalRows := 10000
 	batchSize := 1000
 	for i := 0; i < totalRows/batchSize; i++ {
-		bat := catalog2.MockBatch(schema, batchSize)
+		bat := testutils.MockSchemaBatch(schema, batchSize)
 		err = rel.Write(ctx, containers.ToCNBatch(bat), bat.Attrs)
 		require.NoError(t, err)
 	}
@@ -419,7 +420,7 @@ func TestStarCountInMemoryLarge(t *testing.T) {
 	require.Equal(t, uint64(totalRows), count, "new transaction should see all committed rows")
 
 	uncommittedRows := 1000
-	bat := catalog2.MockBatch(schema, uncommittedRows)
+	bat := testutils.MockSchemaBatch(schema, uncommittedRows)
 	err = rel.Write(ctx, containers.ToCNBatch(bat), bat.Attrs)
 	require.NoError(t, err)
 
@@ -470,7 +471,7 @@ func TestStarCountMixedInMemoryAndPersisted(t *testing.T) {
 	rel, err := db.Relation(ctx, "test_table", nil)
 	require.NoError(t, err)
 
-	bat := catalog2.MockBatch(schema, 100)
+	bat := testutils.MockSchemaBatch(schema, 100)
 	err = rel.Write(ctx, containers.ToCNBatch(bat), bat.Attrs)
 	require.NoError(t, err)
 
@@ -494,7 +495,7 @@ func TestStarCountMixedInMemoryAndPersisted(t *testing.T) {
 
 	// Write batches with fault injection enabled - these will be persisted
 	for i := 0; i < 3; i++ {
-		bat = catalog2.MockBatch(schema, 20)
+		bat = testutils.MockSchemaBatch(schema, 20)
 		err = rel.Write(ctx, containers.ToCNBatch(bat), bat.Attrs)
 		require.NoError(t, err)
 	}
@@ -505,7 +506,7 @@ func TestStarCountMixedInMemoryAndPersisted(t *testing.T) {
 
 	// Write more batches without fault injection - these will stay in-memory
 	for i := 0; i < 2; i++ {
-		bat = catalog2.MockBatch(schema, 25)
+		bat = testutils.MockSchemaBatch(schema, 25)
 		err = rel.Write(ctx, containers.ToCNBatch(bat), bat.Attrs)
 		require.NoError(t, err)
 	}
@@ -676,7 +677,7 @@ func TestStarCountWithInMemoryTombstones(t *testing.T) {
 		txn, _ := tae.StartTxn(nil)
 		db, _ := txn.GetDatabase("db")
 		rel, _ := db.GetRelationByName(schema.Name)
-		bat := catalog2.MockBatch(schema, 100)
+		bat := testutils.MockSchemaBatch(schema, 100)
 		require.NoError(t, rel.Append(p.Ctx, bat))
 		require.NoError(t, txn.Commit(p.Ctx))
 	}
@@ -793,7 +794,7 @@ func TestStarCountWithMixedInsertsAndTombstones(t *testing.T) {
 		txn, _ := tae.StartTxn(nil)
 		db, _ := txn.GetDatabase("db")
 		rel, _ := db.GetRelationByName(schema.Name)
-		bat := catalog2.MockBatch(schema, 100)
+		bat := testutils.MockSchemaBatch(schema, 100)
 		require.NoError(t, rel.Append(p.Ctx, bat))
 		require.NoError(t, txn.Commit(p.Ctx))
 	}
@@ -837,7 +838,7 @@ func TestStarCountWithMixedInsertsAndTombstones(t *testing.T) {
 	require.NoError(t, err)
 
 	// Insert 50 new rows
-	bat := catalog2.MockBatch(schema, 50)
+	bat := testutils.MockSchemaBatch(schema, 50)
 	require.NoError(t, rel.Write(p.Ctx, containers.ToCNBatch(bat), bat.Attrs))
 
 	// Delete 20 rows
@@ -906,7 +907,7 @@ func TestStarCountWithPersistedTombstones(t *testing.T) {
 		txn, _ := tae.StartTxn(nil)
 		db, _ := txn.GetDatabase("db")
 		rel, _ := db.GetRelationByName(schema.Name)
-		bat := catalog2.MockBatch(schema, 100)
+		bat := testutils.MockSchemaBatch(schema, 100)
 		require.NoError(t, rel.Append(p.Ctx, bat))
 		require.NoError(t, txn.Commit(p.Ctx))
 	}
@@ -1023,7 +1024,7 @@ func TestStarCountDeleteUncommittedInserts(t *testing.T) {
 		txn, _ := tae.StartTxn(nil)
 		db, _ := txn.GetDatabase("db")
 		rel, _ := db.GetRelationByName(schema.Name)
-		bat := catalog2.MockBatch(schema, 100)
+		bat := testutils.MockSchemaBatch(schema, 100)
 		require.NoError(t, rel.Append(p.Ctx, bat))
 		require.NoError(t, txn.Commit(p.Ctx))
 	}
@@ -1041,7 +1042,7 @@ func TestStarCountDeleteUncommittedInserts(t *testing.T) {
 	require.NoError(t, err)
 
 	// Insert 50 rows
-	bat := catalog2.MockBatch(schema, 50)
+	bat := testutils.MockSchemaBatch(schema, 50)
 	require.NoError(t, rel.Write(p.Ctx, containers.ToCNBatch(bat), bat.Attrs))
 
 	// Note: We cannot easily get rowids of uncommitted inserts to delete them
@@ -1142,7 +1143,7 @@ func TestStarCountMixedInMemoryAndPersistedTombstones(t *testing.T) {
 		txn, _ := tae.StartTxn(nil)
 		db, _ := txn.GetDatabase("db")
 		rel, _ := db.GetRelationByName(schema.Name)
-		bat := catalog2.MockBatch(schema, 100)
+		bat := testutils.MockSchemaBatch(schema, 100)
 		require.NoError(t, rel.Append(p.Ctx, bat))
 		require.NoError(t, txn.Commit(p.Ctx))
 	}
@@ -1299,7 +1300,7 @@ func TestStarCountEmptyTableWithTombstones(t *testing.T) {
 		txn, _ := tae.StartTxn(nil)
 		db, _ := txn.GetDatabase("db")
 		rel, _ := db.GetRelationByName(schema.Name)
-		bat := catalog2.MockBatch(schema, 100)
+		bat := testutils.MockSchemaBatch(schema, 100)
 		require.NoError(t, rel.Append(p.Ctx, bat))
 		require.NoError(t, txn.Commit(p.Ctx))
 	}
@@ -1405,7 +1406,7 @@ func TestStarCountMultipleDeletes(t *testing.T) {
 		txn, _ := tae.StartTxn(nil)
 		db, _ := txn.GetDatabase("db")
 		rel, _ := db.GetRelationByName(schema.Name)
-		bat := catalog2.MockBatch(schema, 100)
+		bat := testutils.MockSchemaBatch(schema, 100)
 		require.NoError(t, rel.Append(p.Ctx, bat))
 		require.NoError(t, txn.Commit(p.Ctx))
 	}
@@ -1619,7 +1620,7 @@ func TestStarCountWithTransferredTombstones(t *testing.T) {
 	tableID := rel.GetTableID(p.Ctx)
 	require.NoError(t, txnop.Commit(p.Ctx))
 
-	bat := catalog2.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 
 	// Insert data via TN and compact
 	{
@@ -1730,7 +1731,7 @@ func TestStarCountWithTransferredInMemoryTombstones(t *testing.T) {
 	_, _ = p.CreateDBAndTable(txnop, "db", schema)
 	require.NoError(t, txnop.Commit(p.Ctx))
 
-	bat := catalog2.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 
 	// Insert data via TN and compact
 	{

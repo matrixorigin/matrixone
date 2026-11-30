@@ -45,6 +45,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables/jobs"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
 	ops "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks/worker"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/test/testutil"
 )
@@ -74,7 +75,7 @@ func Test_Append(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10000
 	batchRows := schema.Extra.BlockMaxRows * 2 / 5
 	cnt := uint32(20)
-	bat := catalog.MockBatch(schema, int(batchRows*cnt))
+	bat := testutils.MockSchemaBatch(schema, int(batchRows*cnt))
 	defer bat.Close()
 	bats := bat.Split(20)
 
@@ -210,7 +211,7 @@ func Test_Bug_CheckpointInsertObjectOverwrittenMergeDeletedObject(t *testing.T) 
 
 			rowsCnt := 40
 			{
-				dbBatch := catalog.MockBatch(schema, rowsCnt)
+				dbBatch := testutils.MockSchemaBatch(schema, rowsCnt)
 				defer dbBatch.Close()
 				bat := containers.ToCNBatch(dbBatch)
 				batAttrs := dbBatch.Attrs
@@ -323,7 +324,7 @@ func Test_Bug_MissCleanDirtyBlockFlag(t *testing.T) {
 
 	rowsCnt := 40
 	{
-		dbBatch := catalog.MockBatch(schema, rowsCnt)
+		dbBatch := testutils.MockSchemaBatch(schema, rowsCnt)
 		defer dbBatch.Close()
 		bat := containers.ToCNBatch(dbBatch)
 		batAttrs := dbBatch.Attrs
@@ -444,7 +445,7 @@ func Test_EmptyObjectStats(t *testing.T) {
 	rowsCnt := 40
 
 	{
-		dbBatch := catalog.MockBatch(schema, rowsCnt)
+		dbBatch := testutils.MockSchemaBatch(schema, rowsCnt)
 		defer dbBatch.Close()
 		bat := containers.ToCNBatch(dbBatch)
 		batAttrs := dbBatch.Attrs
@@ -525,7 +526,7 @@ func Test_SubscribeUnsubscribeConsistency(t *testing.T) {
 
 	rowsCnt := 40
 
-	bat := catalog.MockBatch(schema, rowsCnt)
+	bat := testutils.MockSchemaBatch(schema, rowsCnt)
 	defer bat.Close()
 	bats := bat.Split(2)
 	{
@@ -756,7 +757,7 @@ func TestConsumeCheckpointEntry(t *testing.T) {
 	}()
 	schema := catalog.MockSchemaAll(20, 0)
 	schema.Name = tableName
-	bat := catalog.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 
 	ctx, cancel = context.WithTimeout(ctx, time.Minute*5)
 	defer cancel()

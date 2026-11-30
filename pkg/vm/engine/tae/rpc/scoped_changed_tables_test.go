@@ -37,6 +37,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	taelogtail "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
 	"github.com/stretchr/testify/require"
 )
@@ -71,7 +72,7 @@ func TestScopedChangedTablesReadDirtyAndReplay(t *testing.T) {
 
 	schema := catalog.MockSchema(2, 0)
 	schema.Name = "scoped"
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 	defer bat.Close()
 	create := startScopedChangedTablesTxn(t, h.Handle)
 	database, err := testutil.CreateDatabase2(ctx, create, "watch")
@@ -348,7 +349,7 @@ func TestScopedChangedTablesIncludesWALAtGlobalCheckpointEnd(t *testing.T) {
 	require.NoError(t, err)
 	relation, err = database.GetRelationByName(schema.Name)
 	require.NoError(t, err)
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 	defer bat.Close()
 	require.NoError(t, relation.Append(ctx, bat))
 	require.NoError(t, write.Commit(ctx))
@@ -428,7 +429,7 @@ func TestScopedChangedTablesExcludesStandaloneFlushAndKeepsDML(t *testing.T) {
 
 	schema := catalog.MockSchema(2, 0)
 	schema.Name = "watch_maintenance"
-	data := catalog.MockBatch(schema, 2)
+	data := testutils.MockSchemaBatch(schema, 2)
 	defer data.Close()
 	create := startScopedChangedTablesTxn(t, h.Handle)
 	database, err := testutil.CreateDatabase2(ctx, create, "watch_maintenance")

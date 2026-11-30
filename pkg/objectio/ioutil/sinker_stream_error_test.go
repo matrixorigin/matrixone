@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -77,7 +78,7 @@ func TestStreamingSpillReleasesMergeBuffer(t *testing.T) {
 					}
 					sinker := NewSinker(2, attrs, typs, func(*mpool.MPool, fileservice.FileService) FileSinker { return file }, proc.Mp(), fs, opts...)
 					t.Cleanup(func() { _ = sinker.Close() })
-					data := containers.MockBatch(typs, rows, 2, nil)
+					data := testutils.MockBatch(typs, rows, 2, nil)
 					defer data.Close()
 					beforeBytes, beforeObjects := proc.Mp().OnHeapOutstanding()
 					beforeOffHeap := proc.Mp().CurrNB()

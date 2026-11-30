@@ -272,15 +272,16 @@ func TestReadDeletesSupportsLegacyTombstoneWithoutAbortColumn(t *testing.T) {
 		uint32(input.RowCount()),
 		blocks[0].GetID(),
 	)
-	cacheVectors := containers.NewVectors(3)
-	_, release, err := ReadDeletes(ctx, location, fs, false, cacheVectors, nil)
+	cacheBat := batch.NewWithVectors(3)
+	_, release, err := ReadDeletes(ctx, location, fs, false, cacheBat, nil)
 	require.NoError(t, err)
 	defer release()
-	require.Equal(t, 2, cacheVectors[0].Length())
-	require.Equal(t, 2, cacheVectors[1].Length())
-	require.Equal(t, 2, cacheVectors[2].Length())
-	require.True(t, cacheVectors[2].IsConstNull())
-	abortColumn, err := ValidateTombstoneAbortColumn(2, &cacheVectors[2])
+	require.Equal(t, 2, cacheBat.RowCount())
+	require.Equal(t, 2, cacheBat.Vecs[0].Length())
+	require.Equal(t, 2, cacheBat.Vecs[1].Length())
+	require.Equal(t, 2, cacheBat.Vecs[2].Length())
+	require.True(t, cacheBat.Vecs[2].IsConstNull())
+	abortColumn, err := ValidateTombstoneAbortColumn(2, cacheBat.Vecs[2])
 	require.NoError(t, err)
 	require.False(t, abortColumn.IsPresent())
 }
@@ -339,12 +340,12 @@ func TestLegacyBackupTombstoneUsesTrailingCommitTS(t *testing.T) {
 	trackingFS := &releaseTrackingFS{FileService: fs}
 
 	t.Run("timestamp primary key remains distinct", func(t *testing.T) {
-		cacheVectors := containers.NewVectors(4)
+		cacheBat := batch.NewWithVectors(4)
 		pkType := types.T_TS.ToType()
-		_, release, err := ReadDeletes(ctx, location, trackingFS, false, cacheVectors, &pkType)
+		_, release, err := ReadDeletes(ctx, location, trackingFS, false, cacheBat, &pkType)
 		require.NoError(t, err)
-		primaryKeys := vector.MustFixedColWithTypeCheck[types.TS](&cacheVectors[1])
-		commitTSs := vector.MustFixedColWithTypeCheck[types.TS](&cacheVectors[2])
+		primaryKeys := vector.MustFixedColWithTypeCheck[types.TS](cacheBat.Vecs[1])
+		commitTSs := vector.MustFixedColWithTypeCheck[types.TS](cacheBat.Vecs[2])
 		require.Equal(t, []types.TS{types.BuildTS(100, 0), types.BuildTS(100, 0)}, primaryKeys)
 		require.Equal(t, []types.TS{types.BuildTS(5, 0), types.BuildTS(20, 0)}, commitTSs)
 		release()
@@ -372,8 +373,8 @@ func TestLegacyBackupTombstoneUsesTrailingCommitTS(t *testing.T) {
 		failingFS := &failLegacyReloadFS{
 			releaseTrackingFS: &releaseTrackingFS{FileService: fs},
 		}
-		cacheVectors := containers.NewVectors(3)
-		_, release, err := ReadDeletes(ctx, location, failingFS, false, cacheVectors, nil)
+		cacheBat := batch.NewWithVectors(3)
+		_, release, err := ReadDeletes(ctx, location, failingFS, false, cacheBat, nil)
 		require.ErrorContains(t, err, "injected legacy commit-ts reload failure")
 		require.Nil(t, release)
 		require.True(t, failingFS.failed.Load())
@@ -420,11 +421,11 @@ func TestReadDeletesBroadcastsPersistedConstantCommitTS(t *testing.T) {
 	location := objectio.BuildLocation(
 		name, blocks[0].GetExtent(), uint32(input.RowCount()), blocks[0].GetID(),
 	)
-	cacheVectors := containers.NewVectors(3)
-	_, release, err := ReadDeletes(ctx, location, fs, false, cacheVectors, nil)
+	cacheBat := batch.NewWithVectors(3)
+	_, release, err := ReadDeletes(ctx, location, fs, false, cacheBat, nil)
 	require.NoError(t, err)
-	require.True(t, cacheVectors[1].IsConst())
-	validated, err := ValidateTombstoneCommitTSColumn(2, &cacheVectors[1])
+	require.True(t, cacheBat.Vecs[1].IsConst())
+	validated, err := ValidateTombstoneCommitTSColumn(2, cacheBat.Vecs[1])
 	require.NoError(t, err)
 	require.Equal(t, commitTS, validated.At(0))
 	require.Equal(t, commitTS, validated.At(1))
@@ -534,8 +535,8 @@ func TestReadDeletesRejectsMalformedAbortColumn(t *testing.T) {
 		uint32(input.RowCount()),
 		blocks[0].GetID(),
 	)
-	cacheVectors := containers.NewVectors(3)
-	_, release, err := ReadDeletes(ctx, location, fs, false, cacheVectors, nil)
+	cacheBat := batch.NewWithVectors(3)
+	_, release, err := ReadDeletes(ctx, location, fs, false, cacheBat, nil)
 	require.Error(t, err)
 	require.Nil(t, release)
 }

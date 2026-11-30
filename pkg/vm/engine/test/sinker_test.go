@@ -31,6 +31,7 @@ import (
 	testutil3 "github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -52,7 +53,7 @@ func Test_Sinker(t *testing.T) {
 
 	blkCnt := 5
 	blkRows := 8192
-	pkVec := containers.MockVector2(
+	pkVec := testutils.MockVector2(
 		pkType,
 		blkCnt*blkRows,
 		0,
