@@ -15,6 +15,7 @@
 package ivfflat
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -517,7 +518,7 @@ func TestGetBloomFilterUsesRuntimeFilterPayloadForExactPk(t *testing.T) {
 	sqlproc.IvfRuntimeFilterData = testutil.RuntimeKeyPayload(t, rawPayload)
 
 	idx := &IvfflatSearchIndex[float32]{Version: 3}
-	err = idx.getBloomFilter(sqlproc)
+	err = idx.getBloomFilter(sqlproc, nil) // optional integer filter uses one small IN list
 	require.NoError(t, err)
 	require.Equal(t, "11,22", sqlproc.ExactPkFilter)
 	require.Nil(t, sqlproc.IvfMembershipFilter)
@@ -595,6 +596,58 @@ func TestIvfSearchIncludeModeConvertsRuntimePayloadBeforeRunSql(t *testing.T) {
 	require.NotContains(t, capturedSQL, "ORDER BY vec_dist")
 	require.NotContains(t, capturedSQL, "LIMIT 3")
 	require.True(t, rt.SearchCursor.Exhausted)
+}
+
+func TestRequiredExactBatchesPublishOnlyGlobalTopK(t *testing.T) {
+	oldRunSQL := runSql
+	t.Cleanup(func() { runSql = oldRunSQL })
+	for _, failSecond := range []bool{false, true} {
+		sqlproc := setupVarcharKeyFilter(t, 8193, true)
+		rt := vectorindex.RuntimeConfig{
+			Limit: 1, Probe: 1, OrigFuncName: "l2_distance",
+			RequestedIncludeColumns: []string{"label"}, IncludeResult: &vectorindex.IvfIncludeResult{},
+			SearchCursor: &vectorindex.IvfSearchCursor{RankedCentroidIDs: []int64{1}},
+		}
+		calls := 0
+		runSql = func(p *sqlexec.SqlProcess, sql string) (executor.Result, error) {
+			calls++
+			pk, score := "key-000001", 10.0
+			if calls == 2 {
+				require.Contains(t, sql, "IN ('key-008193')")
+				if failSecond {
+					return executor.Result{}, context.Canceled
+				}
+				pk, score = "key-008193", 1.0
+			}
+			mp := p.Proc.Mp()
+			b := batch.NewWithSize(3)
+			b.Vecs[0] = testutil.MakeVarcharVector([]string{pk}, nil, mp)
+			b.Vecs[1] = testutil.MakeFloat64Vector([]float64{score}, nil, mp)
+			b.Vecs[2] = testutil.MakeInt32Vector([]int32{7}, nil, mp)
+			if calls == 2 {
+				b.Vecs[2].GetNulls().Add(0)
+			}
+			b.SetRowCount(1)
+			return executor.Result{Mp: mp, Batches: []*batch.Batch{b}}, nil
+		}
+		idx := &IvfflatSearchIndex[float32]{Version: 1}
+		cfg := vectorindex.IndexConfig{}
+		cfg.Ivfflat.Metric = uint16(metric.Metric_L2Distance)
+		got, distances, err := idx.Search(sqlproc, cfg, vectorindex.IndexTableConfig{IncludeColumns: []string{"label"}}, []float32{0, 0}, rt, 1)
+		require.Equal(t, 2, calls)
+		if failSecond {
+			require.ErrorIs(t, err, context.Canceled)
+			require.Nil(t, got)
+			require.Nil(t, distances)
+			continue
+		}
+		require.NoError(t, err)
+		require.Equal(t, []any{[]byte("key-008193")}, got)
+		require.Equal(t, []float64{1}, distances)
+		require.Equal(t, []any{nil}, rt.IncludeResult.Data["label"])
+		require.Equal(t, []bool{true}, rt.IncludeResult.Nulls["label"])
+		require.True(t, rt.SearchCursor.Exhausted)
+	}
 }
 
 func TestBuildActiveCentroidIDsUsesNonOverlappingBucketSlices(t *testing.T) {

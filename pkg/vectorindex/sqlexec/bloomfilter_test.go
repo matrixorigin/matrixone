@@ -311,6 +311,37 @@ func TestBuildExactPkFilterKeysGlobalLimit(t *testing.T) {
 	require.Zero(t, mp.CurrNB())
 }
 
+func TestVisitExactPkFiltersBoundaries(t *testing.T) {
+	mp := mpool.MustNewZero()
+	v := testutil.MakeVarcharVector([]string{"x", "a'b", "y"}, nil, mp)
+	defer v.Free(mp)
+	data, err := v.MarshalBinary()
+	require.NoError(t, err)
+	keys, err := keycodec.NewKeyPayload(t.Context(), [][]byte{data}, 0, nil)
+	require.NoError(t, err)
+	defer keys.Release()
+	const first = "'x','a\\'b'"
+	var groups []string
+	require.NoError(t, VisitExactPkFilters(t.Context(), keys, len(first), func(s string) error {
+		groups = append(groups, s)
+		return nil
+	}))
+	require.Equal(t, []string{first, "'y'"}, groups)
+	require.ErrorContains(t, VisitExactPkFilters(t.Context(), keys, 2, func(string) error {
+		t.Fatal("oversized single key emitted")
+		return nil
+	}), "one primary-key literal")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	calls := 0
+	require.ErrorIs(t, VisitExactPkFilters(ctx, keys, len(first), func(string) error {
+		calls++
+		cancel()
+		return nil
+	}), context.Canceled)
+	require.Equal(t, 1, calls)
+}
+
 func TestBuildExactPkFilter(t *testing.T) {
 	mp := mpool.MustNewZero()
 	proc := testutil.NewProcessWithMPool(t, "", mp)
@@ -585,7 +616,7 @@ func TestAppendVectorSQLLiteral(t *testing.T) {
 
 		vecTs := testutil.MakeTimestampVector([]string{"2023-01-01 12:00:00"}, nil, proc.Mp())
 		buf, _ = AppendVectorSQLLiteral(ctx, vecTs, 0, nil)
-		require.Equal(t, "'2023-01-01 12:00:00'", string(buf))
+		require.Equal(t, "serial_extract(x'431be2b1319224b000',0 as timestamp(6))", string(buf))
 	})
 
 	t.Run("decimal", func(t *testing.T) {
@@ -593,13 +624,13 @@ func TestAppendVectorSQLLiteral(t *testing.T) {
 		vec64 := vector.NewVec(types.New(types.T_decimal64, 10, 2))
 		vector.AppendFixed(vec64, d64, false, proc.Mp())
 		buf, _ := AppendVectorSQLLiteral(ctx, vec64, 0, nil)
-		require.Equal(t, "'1.23'", string(buf))
+		require.Equal(t, "cast('1.23' as decimal(10,2))", string(buf))
 
 		d128, _ := types.Decimal128FromFloat64(1.23, 10, 2)
 		vec128 := vector.NewVec(types.New(types.T_decimal128, 10, 2))
 		vector.AppendFixed(vec128, d128, false, proc.Mp())
 		buf, _ = AppendVectorSQLLiteral(ctx, vec128, 0, nil)
-		require.Equal(t, "'1.23'", string(buf))
+		require.Equal(t, "cast('1.23' as decimal(10,2))", string(buf))
 	})
 
 	t.Run("uuid and others", func(t *testing.T) {

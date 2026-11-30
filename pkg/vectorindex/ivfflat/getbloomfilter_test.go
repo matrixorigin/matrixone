@@ -105,7 +105,15 @@ func setupVarcharKeyFilter(t *testing.T, n int, mustApply bool) *sqlexec.SqlProc
 func runGetBloomFilter(t *testing.T, sqlproc *sqlexec.SqlProcess) {
 	idx := &IvfflatSearchIndex[float32]{}
 	done := make(chan error, 1)
-	go func() { done <- idx.getBloomFilter(sqlproc) }()
+	go func() {
+		done <- idx.getBloomFilter(sqlproc, func(predicate string) error {
+			if sqlproc.ExactPkFilter != "" {
+				sqlproc.ExactPkFilter += ","
+			}
+			sqlproc.ExactPkFilter += predicate
+			return nil
+		})
+	}()
 	select {
 	case err := <-done:
 		require.NoError(t, err)
