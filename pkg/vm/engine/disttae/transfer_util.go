@@ -279,19 +279,8 @@ func (flow *TransferFlow) putBuffer(bat *batch.Batch) {
 }
 
 func (flow *TransferFlow) Process(ctx context.Context) error {
-	for {
-		buffer := flow.getBuffer()
-		defer flow.putBuffer(buffer)
-		done, err := flow.sourcer.Read(ctx, flow.attrs, nil, flow.mp, buffer)
-		if err != nil {
-			return err
-		}
-		if done {
-			break
-		}
-		if err := flow.processOneBatch(ctx, buffer); err != nil {
-			return err
-		}
+	if err := flow.processSource(ctx); err != nil {
+		return err
 	}
 
 	if err := flow.transferStaged(ctx); err != nil {
@@ -299,6 +288,23 @@ func (flow *TransferFlow) Process(ctx context.Context) error {
 	}
 
 	return flow.sinker.Sync(ctx)
+}
+
+// processSource stages the rows of every batch the source reads, one batch at
+// a time in the same buffer.
+func (flow *TransferFlow) processSource(ctx context.Context) error {
+	buffer := flow.getBuffer()
+	defer flow.putBuffer(buffer)
+	for {
+		buffer.CleanOnlyData()
+		done, err := flow.sourcer.Read(ctx, flow.attrs, nil, flow.mp, buffer)
+		if err != nil || done {
+			return err
+		}
+		if err := flow.processOneBatch(ctx, buffer); err != nil {
+			return err
+		}
+	}
 }
 
 func (flow *TransferFlow) getStaged() *batch.Batch {
