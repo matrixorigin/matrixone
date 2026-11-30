@@ -135,6 +135,12 @@ scalar path reads. A repeated target, no-op, or unproven row ends the prefix.
 The scalar loop resumes at that row. A failed copy aborts the attempt before
 the writer receives rows or the client receives an affected-row count.
 
+For direct inserts with one immutable arbitration key, each new key can be
+looked up and claimed in one hash probe. The first repeated key, snapshot
+match, or unverified check returns to ordered resolution at that same row.
+At the hash table's growth boundary, a read-only lookup lets an existing
+owner update within its current memory budget.
+
 ## Logical results and final writes
 
 The action owner counts successful actions in a checked uint64: +1 insert,

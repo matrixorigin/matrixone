@@ -384,14 +384,21 @@ func (preInsertUnique *PreInsertUnique) registerODKUOriginal(proc *process.Proce
 	return owner, nil
 }
 
+// Source ordinals start at one. A constant NULL vector has no value storage.
+func odkuSourceOrdinalAt(v *vector.Vector, row int) int64 {
+	if v.IsNull(uint64(row)) {
+		return 0
+	}
+	return vector.GetFixedAtNoTypeCheck[int64](v, row)
+}
+
 // Keep the most recent image pending until it is superseded or emitted as a
 // final row. Only superseded images need transient FK validation; final images
 // must reach the existing parent-lock/retry path before a missing-parent error.
 func (preInsertUnique *PreInsertUnique) prepareODKUTarget(proc *process.Process, beforeExisting func() error) error {
 	a, c := preInsertUnique.ctr.actions, preInsertUnique.PreInsertCtx.OdkuActions
 	ordinal := a.source.Vecs[c.SourceOrdinal.GetCol().ColPos]
-	ord := vector.GetFixedAtNoTypeCheck[int64](ordinal, a.sourceRow)
-	if ordinal.IsNull(uint64(a.sourceRow)) || ord <= preInsertUnique.ctr.lastOrdinal {
+	if odkuSourceOrdinalAt(ordinal, a.sourceRow) <= preInsertUnique.ctr.lastOrdinal {
 		return moerr.NewInternalError(proc.Ctx, "ODKU source ordinals must be positive and strictly increasing")
 	}
 	if !a.directInsert {
@@ -653,11 +660,10 @@ func (preInsertUnique *PreInsertUnique) insertODKUSourceRun(proc *process.Proces
 	if err := preInsertUnique.validateODKUActionKeys(proc, a.keys, count); err != nil {
 		return err
 	}
-	flush := func() error {
+	flush := func(n int) error {
 		if err := context.Cause(proc.Ctx); err != nil {
 			return err
 		}
-		n := a.sourceRow - start
 		for i, dst := range rows.images.Vecs {
 			if err := dst.UnionBatch(a.proposed.Vecs[i], int64(start), n, nil, proc.Mp()); err != nil {
 				return err
@@ -673,6 +679,26 @@ func (preInsertUnique *PreInsertUnique) insertODKUSourceRun(proc *process.Proces
 		rows.images.AddRowCount(n)
 		resetInput() // Original registration reuses the one-row scratch.
 		return nil
+	}
+	// With one immutable arbitration key and no snapshot target, a successful
+	// insertion in the existing key index proves that this action is an insert.
+	// Stop at the first repeat so normal target resolution owns the update.
+	if start == 0 && count > 1 && len(c.Constraints) == 1 && rows.changes[0].knownMiss {
+		n, err := preInsertUnique.claimDirectInsertPrefix(proc)
+		if err != nil {
+			return err
+		}
+		if n > 0 {
+			if err := flush(n); err != nil {
+				return err
+			}
+			a.sourceRow += n
+			a.targetReady = false
+			preInsertUnique.ctr.lastOrdinal = odkuSourceOrdinalAt(a.source.Vecs[c.SourceOrdinal.GetCol().ColPos], a.sourceRow-1)
+			a.logicalAffected += uint64(n)
+			completed = true
+			return nil
+		}
 	}
 	for {
 		if err := odkueval.EvaluateDirectNotNullChecksAt(a.insertChecks, a.proposed, c.InputColumns, a.sourceRow, proc); err != nil {
@@ -697,12 +723,12 @@ func (preInsertUnique *PreInsertUnique) insertODKUSourceRun(proc *process.Proces
 		a.sourceRow++
 		a.targetReady = false
 		if a.sourceRow == count {
-			if err = flush(); err != nil {
+			if err = flush(a.sourceRow - start); err != nil {
 				return err
 			}
 			break
 		}
-		if err = preInsertUnique.prepareODKUTarget(proc, flush); err != nil {
+		if err = preInsertUnique.prepareODKUTarget(proc, func() error { return flush(a.sourceRow - start) }); err != nil {
 			return err
 		}
 		if a.target >= 0 {
@@ -711,6 +737,66 @@ func (preInsertUnique *PreInsertUnique) insertODKUSourceRun(proc *process.Proces
 	}
 	completed = true
 	return nil
+}
+
+func (preInsertUnique *PreInsertUnique) claimDirectInsertPrefix(proc *process.Process) (int, error) {
+	a, c := preInsertUnique.ctr.actions, preInsertUnique.PreInsertCtx.OdkuActions
+	key, v := &preInsertUnique.ctr.acceptedKeys[0], a.keys.Vecs[0]
+	// Floating keys use a separate physical-identity encoder. Grouping can
+	// change the index representation. Both go through the canonical resolver.
+	if key.identity != nil || v.HasGrouping() || v.HasNull() {
+		return 0, nil
+	}
+	prior := a.source.Vecs[c.Constraints[0].PriorTarget.GetCol().ColPos]
+	ordinals := a.source.Vecs[c.SourceOrdinal.GetCol().ColPos]
+	last := preInsertUnique.ctr.lastOrdinal
+	owner := int64(preInsertUnique.ctr.actionRows.images.RowCount())
+	capacity := key.index.GroupCapacity()
+	n := 0
+	for ; n < v.Length(); n++ {
+		if err := context.Cause(proc.Ctx); err != nil {
+			return 0, err
+		}
+		ord := odkuSourceOrdinalAt(ordinals, n)
+		if !prior.IsNull(uint64(n)) || ord <= last || uint64(n) >= math.MaxUint64-a.logicalAffected {
+			break
+		}
+		if err := odkueval.EvaluateDirectNotNullChecksAt(a.insertChecks, a.proposed, c.InputColumns, n, proc); err != nil {
+			break // A duplicate may still take the update branch.
+		}
+		// DetectDup reserves for a new group before probing. At the growth
+		// boundary a repeat must still succeed with no spare query memory.
+		full := uint64(key.rows.Length()) >= capacity
+		if full {
+			groups, _, err := key.iterator.Find(n, 1, a.keys.Vecs)
+			if err != nil {
+				return 0, err
+			}
+			if groups[0] != 0 {
+				break
+			}
+		}
+		fresh, err := key.iterator.DetectDup(a.keys.Vecs, n)
+		if err != nil {
+			return 0, err
+		}
+		if !fresh {
+			break
+		}
+		if full {
+			capacity = key.index.GroupCapacity()
+		}
+		if err := vector.AppendFixed(key.rows, owner+int64(n), false, proc.Mp()); err != nil {
+			return 0, err
+		}
+		last = ord
+	}
+	if n != 0 && key.fixedKeys != nil {
+		if err := key.fixedKeys.UnionBatch(v, 0, n, nil, proc.Mp()); err != nil {
+			return 0, err
+		}
+	}
+	return n, nil
 }
 
 func (preInsertUnique *PreInsertUnique) finishODKUAction(proc *process.Process, weight uint64) error {

@@ -576,6 +576,13 @@ func TestODKUSystematicSQL(t *testing.T) {
 			}
 		})
 		t.Run("not null applies to the selected action", func(t *testing.T) {
+			exec(t, "create table pk_nn (id int primary key,v int not null)")
+			exec(t, "insert into pk_nn values(3,1),(1,2),(3,null) on duplicate key update v=v+1")
+			require.Equal(t, []string{"1|2", "3|2"}, rows(t, "select * from pk_nn order by id"))
+			_, late := conn.ExecContext(ctx, "insert into pk_nn values(8,1),(9,null) on duplicate key update v=v+1")
+			constraintError(t, late, moerr.ER_CHECK_CONSTRAINT_VIOLATED, "v")
+			require.Equal(t, []string{"1|2", "3|2"}, rows(t, "select * from pk_nn order by id"))
+
 			exec(t, "create table declared_nn (id int primary key,u int unique,v int not null)")
 			exec(t, "insert into declared_nn values(1,10,1)")
 			exec(t, "insert into declared_nn values(9,10,null) on duplicate key update v=2")

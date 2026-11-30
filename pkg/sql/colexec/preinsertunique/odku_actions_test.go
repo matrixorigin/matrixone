@@ -23,9 +23,11 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/hashtable"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -143,6 +145,61 @@ func TestODKUActionsOrderPriorityAndReset(t *testing.T) {
 	}
 }
 
+// A repeated input must update the first insert, even after the batch that
+// introduced it has been released. Keys are deliberately out of order.
+func TestODKURepeatedInsertKeyAcrossBatches(t *testing.T) {
+	arg, proc, child, _ := odkuActionFixture(t, 16<<20)
+	c := arg.PreInsertCtx.OdkuActions
+	c.Constraints = c.Constraints[:1]
+	first := odkuActionInput(t, proc, [][9]int64{{9, 90, 3, 1}, {2, 20, 7, 2}, {9, 99, 4, 3}})
+	second := odkuActionInput(t, proc, [][9]int64{{4, 40, 5, 4}, {2, 22, 6, 5}})
+	// Truncation can leave a NULL bit beyond the logical range. The second
+	// row still has a real snapshot target and must update its stored value.
+	mixed := odkuActionInput(t, proc, [][9]int64{{6, 60, 1, 6}, {8, 80, 2, 7, 8, 0, 8, 80, 10}, {5, 50, 99, 8}})
+	batch.SetLength(mixed, 2)
+	child.WithBatchs([]*batch.Batch{first, second, mixed})
+	var affected uint64
+	arg.PublishAffectedRows = func(n uint64) error { affected = n; return nil }
+	require.NoError(t, arg.Prepare(proc))
+	out, err := arg.Call(proc)
+	require.NoError(t, err)
+	require.Equal(t, []int64{9, 2, 4, 6, 8}, vector.MustFixedColWithTypeCheck[int64](out.Batch.Vecs[0]))
+	require.Equal(t, []int64{7, 13, 5, 1, 12}, vector.MustFixedColWithTypeCheck[int64](out.Batch.Vecs[2]))
+	out, err = arg.Call(proc)
+	require.NoError(t, err)
+	require.Nil(t, out.Batch)
+	require.Equal(t, uint64(10), affected)
+}
+
+func TestODKURepeatedKeyAtCapacityNeedsNoHashGrowth(t *testing.T) {
+	arg, proc, child, _ := odkuActionFixture(t, 16<<20)
+	c := arg.PreInsertCtx.OdkuActions
+	c.Constraints = c.Constraints[:1]
+	empty, err := hashmap.NewIntHashMap(false, proc.Mp())
+	require.NoError(t, err)
+	limit := int64(empty.GroupCapacity())
+	empty.Free()
+	seed := odkuActionInput(t, proc, [][9]int64{{1, 10, 1, 1}})
+	var source [][9]int64
+	for id := int64(2); id <= limit; id++ {
+		source = append(source, [9]int64{id, 10, 1, id})
+	}
+	source = append(source, [9]int64{1, 10, 2, limit + 1})
+	child.WithBatchs([]*batch.Batch{seed, odkuActionInput(t, proc, source)}).WithBatchCallback(func(i int) {
+		if i == 1 {
+			index := arg.ctr.acceptedKeys[0].index.(*hashmap.IntHashMap)
+			index.SetResizeAdmission(func(hashtable.ResizePlan) (hashtable.ResizeReservation, error) {
+				return nil, mpool.ErrAllocationAccountCapacity
+			})
+		}
+	})
+	require.NoError(t, arg.Prepare(proc))
+	out, err := arg.Call(proc)
+	require.NoError(t, err)
+	require.EqualValues(t, limit, out.Batch.RowCount())
+	require.Equal(t, int64(3), vector.GetFixedAtNoTypeCheck[int64](out.Batch.Vecs[2], 0))
+}
+
 func TestODKUStaticClaimsPreserveGroupedInsertSemantics(t *testing.T) {
 	var native []byte
 	for _, static := range []bool{false, true} {
@@ -235,10 +292,14 @@ func TestODKUActionsCheckFailureThenReset(t *testing.T) {
 }
 
 func TestODKUBulkAdmissionFailureAfterKeyClaims(t *testing.T) {
-	for _, existing := range []bool{false, true} {
-		t.Run(fmt.Sprintf("existing=%t", existing), func(t *testing.T) {
+	for _, workload := range []string{"single key insert", "multiple key insert", "snapshot update"} {
+		t.Run(workload, func(t *testing.T) {
 			a, proc, child, account := odkuActionFixture(t, 256<<10)
 			c := a.PreInsertCtx.OdkuActions
+			existing := workload == "snapshot update"
+			if workload == "single key insert" {
+				c.Constraints = c.Constraints[:1]
+			}
 			varchar := types.T_varchar.ToType()
 			textType := plan.Type{Id: int32(varchar.Oid), Width: varchar.Width, Scale: varchar.Scale}
 			c.SourceColumns[2].Typ, c.OldColumns[2].Typ = textType, textType
@@ -281,7 +342,7 @@ func TestODKUBulkAdmissionFailureAfterKeyClaims(t *testing.T) {
 }
 
 func TestODKUActionsFailureAndCleanup(t *testing.T) {
-	for _, name := range []string{"ordinal", "key type", "short old vector", "canceled", "budget-1", "budget-4096"} {
+	for _, name := range []string{"ordinal", "null ordinal", "key type", "short old vector", "canceled", "budget-1", "budget-4096"} {
 		t.Run(name, func(t *testing.T) {
 			limit := uint64(16 << 20)
 			if name == "budget-1" {
@@ -294,6 +355,10 @@ func TestODKUActionsFailureAndCleanup(t *testing.T) {
 			b := odkuActionInput(t, proc, [][9]int64{{1, 10, 3, 1}})
 			if name == "ordinal" {
 				vector.SetFixedAtNoTypeCheck(b.Vecs[3], 0, int64(0))
+			}
+			if name == "null ordinal" {
+				b.Vecs[3].Free(proc.Mp())
+				b.Vecs[3] = vector.NewConstNull(types.T_int64.ToType(), b.RowCount(), proc.Mp())
 			}
 			if name == "key type" {
 				a.PreInsertCtx.OdkuActions.Constraints[0].InputKey.GetCol().ColPos = 9
@@ -321,7 +386,7 @@ func TestODKUActionsFailureAndCleanup(t *testing.T) {
 			if name == "canceled" {
 				require.Same(t, context.Cause(proc.Ctx), err)
 			}
-			if name == "ordinal" {
+			if name == "ordinal" || name == "null ordinal" {
 				require.ErrorContains(t, err, "strictly increasing")
 			}
 			if name == "key type" || name == "short old vector" {

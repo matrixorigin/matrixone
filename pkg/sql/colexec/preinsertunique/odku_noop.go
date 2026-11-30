@@ -198,8 +198,8 @@ prefix:
 		if err := context.Cause(proc.Ctx); err != nil {
 			return err
 		}
-		ord := vector.GetFixedAtNoTypeCheck[int64](ordinals, count)
-		if ordinals.IsNull(uint64(count)) || ord <= last || rowID.IsNull(uint64(count)) {
+		ord := odkuSourceOrdinalAt(ordinals, count)
+		if ord <= last || rowID.IsNull(uint64(count)) {
 			break
 		}
 		var prior *vector.Vector
