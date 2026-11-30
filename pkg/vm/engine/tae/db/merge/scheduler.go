@@ -1868,7 +1868,9 @@ func controlTaskMemInPlace(
 		task := &tasks[i]
 		original := len(task.objs)
 		estSize := mergesort.EstimateMergeSize(IterStats(task.objs))
-		for ; !resourceAvailable(int64(estSize), rc) && len(task.objs) > 1; estSize = mergesort.EstimateMergeSize(IterStats(task.objs)) {
+		// A named-object merge is one user request. Let admission reject and
+		// retry the complete task instead of silently merging a subset.
+		for ; !task.resolveNamedObjects && !resourceAvailable(int64(estSize), rc) && len(task.objs) > 1; estSize = mergesort.EstimateMergeSize(IterStats(task.objs)) {
 			task.objs = task.objs[:len(task.objs)/2]
 		}
 		if original-len(task.objs) > 0 {

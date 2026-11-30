@@ -946,20 +946,31 @@ func TestNamedObjectMergeUsesVisibleStatisticsForAdmission(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		visible     []*objectio.ObjectStats
+		headroom    int64
 		budget      int64
 		wantAsk     bool
 		wantGranted bool
 	}{
 		{name: "capacity denied", visible: real, budget: estimate - 1, wantAsk: true},
+		{name: "headroom permits only one object", visible: real, headroom: estimate, budget: estimate - 1, wantAsk: true},
 		{name: "capacity available", visible: real, budget: estimate + 1, wantAsk: true, wantGranted: true},
 		{name: "one removed", visible: real[:1]},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			table := &reservationProbeTable{MergeTable: reservationProbeBaseTable(8918), stats: tc.visible}
+			headroom := tc.headroom
+			if headroom == 0 {
+				headroom = 6 * common.Const1GBytes
+			}
 			rc := &manualMergeAdmissionProbe{
-				simRscController: newSimRscController(6 * common.Const1GBytes),
+				simRscController: newSimRscController(headroom),
 				budget:           tc.budget,
 				decisions:        make(chan reservationProbeDecision, 2),
+			}
+			if tc.headroom != 0 {
+				require.False(t, resourceAvailable(estimate, rc), "the complete request must exceed the gathering threshold")
+				require.True(t, resourceAvailable(int64(mergesort.EstimateMergeSize(IterStats(real[:1]))), rc),
+					"one object must fit so the old gathering path would have trimmed the request")
 			}
 			executor := &delayedCompletionExecutor{tasks: make(chan mergeTask, 1)}
 			sched := NewMergeScheduler(time.Hour,
