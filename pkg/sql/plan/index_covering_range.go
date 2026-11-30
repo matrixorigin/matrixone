@@ -77,9 +77,9 @@ func indexRangeFiltersAreTotal(node *plan.Node) bool {
 	return true
 }
 
-// A hinted covering scan already owns the chosen index and mapped SQL filters.
+// A covering scan already owns the chosen index and mapped SQL filters.
 // Add an optional physical bound without changing its metadata or error path.
-func (builder *QueryBuilder) tightenHintedCoveringRange(idx *IndexDef, scan, indexScan *plan.Node, colMap map[[2]int32]*plan.Expr) {
+func (builder *QueryBuilder) tightenCoveringIndexRange(idx *IndexDef, scan, indexScan *plan.Node, colMap map[[2]int32]*plan.Expr) {
 	if idx == nil || idx.Unique || len(idx.Parts) < 2 || !indexRangeFiltersAreTotal(scan) ||
 		builder.optimizerHints != nil && builder.optimizerHints.blockFilter == 2 {
 		return

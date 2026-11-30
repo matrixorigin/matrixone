@@ -384,7 +384,7 @@ func (s *Scope) Run(c *Compile) (err error) {
 
 				s.DataSource.R = readers[0]
 				s.DataSource.R.SetOrderBy(s.DataSource.OrderBy)
-				s.DataSource.R.SetIndexParam(s.DataSource.IndexReaderParam)
+				s.DataSource.R.SetIndexParam(s.DataSource.readerIndexParam())
 			}
 
 			var tag int32
@@ -978,7 +978,7 @@ func buildScanParallelRun(s *Scope, c *Compile) (*Scope, error) {
 	if s.NodeInfo.Mcpu == 1 {
 		s.DataSource.R = readers[0]
 		s.DataSource.R.SetOrderBy(s.DataSource.OrderBy)
-		s.DataSource.R.SetIndexParam(s.DataSource.IndexReaderParam)
+		s.DataSource.R.SetIndexParam(s.DataSource.readerIndexParam())
 		return s, nil
 	}
 
@@ -992,7 +992,7 @@ func buildScanParallelRun(s *Scope, c *Compile) (*Scope, error) {
 		}
 
 		readers[i].SetOrderBy(s.DataSource.OrderBy)
-		readers[i].SetIndexParam(s.DataSource.IndexReaderParam)
+		readers[i].SetIndexParam(s.DataSource.readerIndexParam())
 
 		ss[i].DataSource = &Source{
 			R:            readers[i],

@@ -65,9 +65,9 @@ func TestForceOrderPortPlans(t *testing.T) {
 		{"bounded plain force", "select id,a,b from index_hint_t force index(idx_ab) where a=1 and b in (1,2) order by id", "idx_ab", true},
 		{"fixed prefix order scope", "select id,a,b from index_hint_t force index for order by(idx_ab) where a=1 order by b", "idx_ab", true},
 		{"ignored primary", "select id,a,b from index_hint_t force index(primary,idx_ab) ignore index(primary) where a=1 and b in (1,2) order by id", "idx_ab", true},
-		{"nullable unique incomplete", "select id from index_hint_t force index for order by(uk_ab) where a=1 order by a", "", true},
+		{"nullable unique incomplete", "select id from index_hint_t force index for order by(uk_ab) where a=1 order by a", "", false},
 		{"nullable unique group", "select a,b,count(*) from index_hint_t force index for group by(uk_ab) group by a,b", "", false},
-		{"nullable unique fully constrained", "select id,a,b from index_hint_t force index for order by(uk_ab) where a=1 and b=2 order by a,b", "uk_ab", true},
+		{"nullable unique fully constrained", "select id,a,b from index_hint_t force index for order by(uk_ab) where a=1 and b=2 order by a,b", "uk_ab", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -251,7 +251,7 @@ func TestForceOrderSharedScanUsesOneAccess(t *testing.T) {
 			}
 			refs := map[[2]int32]int{{tag, 0}: 1, {tag, 1}: 1, {tag, 2}: 1}
 			colMap := make(map[[2]int32]*planpb.Expr)
-			_, err = builder.applyForceIndexHints(root, nil, refs, colMap)
+			_, err = builder.applyScanOrderingAndHints(root, refs, colMap)
 			require.NoError(t, err)
 			if tc.single {
 				require.False(t, builder.isScanProtected(scanID))
