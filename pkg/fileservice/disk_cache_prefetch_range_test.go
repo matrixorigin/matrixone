@@ -4126,3 +4126,51 @@ func TestReadFillsRequestShapes(t *testing.T) {
 		})
 	}
 }
+
+// An exact read whose later piece only joins and finds no fill still runs the fill it
+// registered for an earlier piece, so Close does not wait on it.
+func TestExactReadRunsItsFillsWhenAPieceOnlyJoins(t *testing.T) {
+	const size = 512 << 10
+	fs, _, data := newPrefetchRangeFS(t, 0, size)
+	d := fs.diskCache
+	<-d.load.done
+	d.memoryPrefetchMax = 1000
+	run := [2]int64{70<<10 + 50, 70<<10 + 150}
+	gate := true
+	storage := newBlackBoxStorage(fs.server.raw, func(_ string, offset int64) bool { return gate && offset == run[0] })
+	fs.server.raw = storage
+	ctx := context.Background()
+	require.NoError(t, fs.PrefetchObject(ctx, ObjectPrefetch{FilePath: "object", Size: run[1] - run[0],
+		Ranges: []PrefetchRange{{Offset: run[0], Size: run[1] - run[0]}}}))
+	require.Eventually(t, func() bool { cur, _, _ := storage.counts(fs.pathToKey("object")); return cur == 1 },
+		5*time.Second, time.Millisecond)
+	vec := &IOVector{FilePath: "object", Policy: ExactColumnsRead | SkipFullFilePreloads | SkipMemoryCache | SkipDiskCacheWrites,
+		Entries: []IOEntry{{Offset: 70 << 10, Size: 4000}}}
+	done := make(chan error, 1)
+	go func() { done <- fs.Read(ctx, vec) }()
+	finished := false
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+		finished = true
+	case <-time.After(3 * time.Second):
+	}
+	close(storage.gate)
+	if !finished {
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("read hung")
+		}
+	}
+	require.Equal(t, data[70<<10:70<<10+4000], vec.Entries[0].Data)
+	vec.Release()
+	closed := make(chan struct{})
+	go func() { fs.Close(ctx); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("close hung")
+	}
+}

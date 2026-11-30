@@ -317,6 +317,9 @@ func (d *DiskCache) readFills(ctx context.Context, r fillRead, entries []IOEntry
 		run.got, run.err = d.registerFill(ctx, p, r.unit > 0)
 		if run.got == p {
 			own = append(own, p)
+			if r.unit == 0 {
+				go p.run(nil)
+			}
 		}
 		run.release = func() {}
 		if run.got != nil {
@@ -339,10 +342,6 @@ func (d *DiskCache) readFills(ctx context.Context, r fillRead, entries []IOEntry
 	}()
 	if r.unit > 0 {
 		startInOrder(own)
-	} else {
-		for _, p := range own {
-			go p.run(nil)
-		}
 	}
 	remaining := make(map[*readRun]int)
 	for _, run := range runs {
