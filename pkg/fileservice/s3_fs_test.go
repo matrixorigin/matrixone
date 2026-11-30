@@ -1621,6 +1621,56 @@ func TestS3FSRangeReadSpanningDeleteCannotRefill(t *testing.T) {
 	require.True(t, moerr.IsMoErrCode(s.Read(ctx, &after), moerr.ErrFileNotFound))
 }
 
+type observingDeleteCache struct {
+	memoryCacheBacking
+	observe func([]string)
+}
+
+func (c observingDeleteCache) DeletePaths(ctx context.Context, paths []string) {
+	c.observe(paths)
+	c.memoryCacheBacking.DeletePaths(ctx, paths)
+}
+
+func TestBatchDeleteFencesReadersThroughCacheInvalidation(t *testing.T) {
+	for _, backend := range []string{"S3", "Local"} {
+		t.Run(backend, func(t *testing.T) {
+			ctx := t.Context()
+			capacity := toml.ByteSize(1 << 20)
+			config := CacheConfig{MemoryCapacity: &capacity, DiskCapacity: &capacity, DiskPath: ptrTo(t.TempDir())}
+			var fs FileService
+			var disk *DiskCache
+			var mem *MemCache
+			if backend == "S3" {
+				s, err := NewS3FS(ctx, ObjectStorageArguments{Name: "test", Endpoint: "disk", Bucket: t.TempDir()}, config, nil, false, false)
+				require.NoError(t, err)
+				fs, disk, mem = s, s.diskCache, s.memCache
+			} else {
+				config.enableDiskCacheForLocalFS = true
+				l, err := NewLocalFS(ctx, "test", t.TempDir(), config, nil)
+				require.NoError(t, err)
+				fs, disk, mem = l, l.diskCache, l.memCache
+			}
+			defer fs.Close(context.Background())
+			paths := []string{"first", "second"}
+			for _, path := range paths {
+				require.NoError(t, fs.Write(ctx, IOVector{FilePath: path, Policy: SkipAllCache, Entries: []IOEntry{{Size: 1, Data: []byte("x")}}}))
+			}
+			var captured []rangeCacheFence
+			mem.cache = observingDeleteCache{mem.cache, func(deleting []string) {
+				for _, path := range deleting {
+					captured = append(captured, disk.rangeFence(path))
+				}
+			}}
+			require.NoError(t, fs.Delete(ctx, paths...))
+			require.Len(t, captured, len(paths))
+			for i, old := range captured {
+				require.False(t, old.current(), "an overlapping decode must never publish after delete")
+				require.True(t, disk.rangeFence(paths[i]).current())
+			}
+		})
+	}
+}
+
 func TestS3FSDeleteFinishesCacheInvalidationAfterStorageCommit(t *testing.T) {
 	ctx := t.Context()
 	capacity := toml.ByteSize(1 << 20)

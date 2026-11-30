@@ -151,6 +151,53 @@ func TestRangeDeleteKeepsSharedStripeRetiredUntilAllDeletesFinish(t *testing.T) 
 	require.True(t, cache.rangeFence("same-stripe").current())
 }
 
+func TestFirstRangeFillKeepsOriginalGeneration(t *testing.T) {
+	ctx := t.Context()
+	const path = "object"
+	var cache *DiskCache
+	var retireOnCapacity atomic.Bool
+	var err error
+	cache, err = NewDiskCache(ctx, t.TempDir(), func() int64 {
+		// First initialization charges capacity after persisting the
+		// namespace, outside the state mutex and before publishing bytes.
+		if retireOnCapacity.Load() && cache.rangeStateStored.Load() && retireOnCapacity.Swap(false) {
+			retired, err := cache.beginRangeDelete(ctx, []string{path})
+			require.NoError(t, err)
+			retired.finish()
+		}
+		return 1 << 20
+	}, nil, false, nil, "")
+	require.NoError(t, err)
+	defer cache.Close(context.Background())
+	<-cache.load.done
+	retireOnCapacity.Store(true)
+	entry := IOEntry{Size: 3, Data: []byte("old")}
+	require.NoError(t, cache.Update(ctx, &IOVector{FilePath: path, Entries: []IOEntry{entry}}, false))
+	require.False(t, retireOnCapacity.Load())
+	require.NoFileExists(t, cache.pathForIOEntry(path, entry))
+}
+
+func TestRangeDeleteBeforeFirstFillNeedsNoStateFile(t *testing.T) {
+	cache := newLifecycleTestDiskCache(t)
+	old := cache.rangeFence("object")
+	cache.rangeStatePath = filepath.Join(cache.path, "missing", rangeCacheStateFile)
+	require.NoError(t, cache.DeletePaths(t.Context(), []string{"object"}))
+	require.False(t, old.current())
+	require.False(t, cache.rangeStateStored.Load())
+}
+
+func TestEvictLastRangeRemovesObjectDirectory(t *testing.T) {
+	cache := newLifecycleTestDiskCache(t)
+	ctx := t.Context()
+	<-cache.load.done
+	entry := IOEntry{Size: 3, Data: []byte("one")}
+	require.NoError(t, cache.Update(ctx, &IOVector{FilePath: "object", Entries: []IOEntry{entry}}, false))
+	dir := filepath.Dir(cache.pathForIOEntry("object", entry))
+	require.DirExists(t, dir)
+	cache.cache.EvictToTargetWithWait(ctx, 0)
+	require.NoDirExists(t, dir)
+}
+
 func TestRangeDeletePersistenceFailureRestoresFence(t *testing.T) {
 	cache := newLifecycleTestDiskCache(t)
 	ctx := context.Background()
@@ -165,6 +212,64 @@ func TestRangeDeletePersistenceFailureRestoresFence(t *testing.T) {
 	require.Error(t, err)
 	require.True(t, cache.rangeFence("object").current(), "a failed durable retirement must not leave the stripe disabled")
 	require.True(t, old.current(), "failed persistence must leave the existing generation usable")
+}
+
+func TestRangeDeleteDoesNotAssumeUnreadableStateIsAbsent(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(dir, rangeCacheStateFile), 0700))
+	ctx := t.Context()
+	cache, err := NewDiskCache(ctx, dir, fscache.ConstCapacity(1<<20), nil, false, nil, "")
+	require.NoError(t, err)
+	defer cache.Close(context.Background())
+	// The state file cannot be read or atomically replaced. Skipping the
+	// fence here could expose a previous namespace on the next startup.
+	_, err = cache.beginRangeDelete(ctx, []string{"object"})
+	require.Error(t, err)
+}
+
+func TestRangeStateIOWaitCancelsWithoutBlockingRetirement(t *testing.T) {
+	cache := newLifecycleTestDiskCache(t)
+	retired, err := cache.beginRangeDelete(t.Context(), []string{"committed"})
+	require.NoError(t, err)
+	synctest.Test(t, func(t *testing.T) {
+		// Model the owner of the single durable I/O slot stalled in sync.
+		require.NoError(t, cache.rangeStateIO.Acquire(t.Context(), 1))
+		defer cache.rangeStateIO.Release(1)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		errs := make(chan error, 2)
+		go func() { errs <- cache.ensureRangeCacheState(ctx) }()
+		go func() {
+			_, err := cache.beginRangeDelete(ctx, []string{"waiting"})
+			errs <- err
+		}()
+		synctest.Wait()
+		require.Empty(t, errs)
+		retired.finish()
+		require.True(t, cache.rangeFence("committed").current())
+		cancel()
+		require.ErrorIs(t, <-errs, context.Canceled)
+		require.ErrorIs(t, <-errs, context.Canceled)
+	})
+}
+
+func TestFailedRangeAdmissionDoesNotUndoEarlierDelete(t *testing.T) {
+	cache := newLifecycleTestDiskCache(t)
+	ctx := t.Context()
+	const a, b = "prior", "new"
+	require.NotEqual(t, diskCacheShardNumber(a), diskCacheShardNumber(b))
+	preA, preB := cache.rangeFence(a), cache.rangeFence(b)
+	prior, err := cache.beginRangeDelete(ctx, []string{a})
+	require.NoError(t, err)
+	pending, err := cache.beginRangeDelete(ctx, []string{a, b})
+	require.NoError(t, err)
+	prior.finish()
+	// The prior backing deletion committed while the second admission was
+	// writing its state. Roll back only the stripe newly claimed by it.
+	cache.releaseRangeDeletes(pending.stripes, map[uint32]uint64{diskCacheShardNumber(b): preB.epoch << 1})
+	require.False(t, preA.current())
+	require.True(t, cache.rangeFence(a).current())
+	require.True(t, preB.current())
 }
 
 func (w *blockingDiskCacheWriter) Write(p []byte) (int, error) {

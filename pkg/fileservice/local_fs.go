@@ -1016,23 +1016,15 @@ func (l *LocalFS) Delete(ctx context.Context, filePaths ...string) error {
 			break
 		}
 	}
-	var retired *rangeCacheDelete
 	if l.diskCache != nil {
-		var err error
-		retired, err = l.diskCache.beginRangeDelete(ctx, validPrefix)
+		retired, err := l.diskCache.beginRangeDelete(ctx, validPrefix)
 		if err != nil {
 			return err
 		}
 		defer retired.finish()
 	}
-	finishRangeDelete := func() {
-		if retired != nil {
-			retired.finish()
-		}
-	}
 	for _, filePath := range filePaths {
 		if err := ctx.Err(); err != nil {
-			finishRangeDelete()
 			cacheErr := l.deleteCachesAfterRangeRetired(ctx, deleted)
 			if cacheErr == nil {
 				return err
@@ -1044,7 +1036,6 @@ func (l *LocalFS) Delete(ctx context.Context, filePaths ...string) error {
 			deleted = append(deleted, filePath)
 		}
 		if err != nil {
-			finishRangeDelete()
 			cacheErr := l.deleteCachesAfterRangeRetired(ctx, deleted)
 			if cacheErr == nil {
 				return err
@@ -1053,7 +1044,6 @@ func (l *LocalFS) Delete(ctx context.Context, filePaths ...string) error {
 		}
 	}
 
-	finishRangeDelete()
 	return l.deleteCachesAfterRangeRetired(ctx, deleted)
 }
 

@@ -1915,19 +1915,14 @@ func (s *S3FS) Delete(ctx context.Context, filePaths ...string) error {
 		keys = append(keys, s.pathToKey(path.File))
 	}
 
-	var retired *rangeCacheDelete
 	if s.diskCache != nil {
-		var err error
-		retired, err = s.diskCache.beginRangeDelete(ctx, filePaths)
+		retired, err := s.diskCache.beginRangeDelete(ctx, filePaths)
 		if err != nil {
 			return err
 		}
 		defer retired.finish()
 	}
 	storageErr := s.storage.Delete(ctx, keys...)
-	if retired != nil {
-		retired.finish()
-	}
 	return errors.Join(
 		storageErr,
 		func() error {

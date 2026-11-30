@@ -115,6 +115,10 @@ func (d *DiskCache) loadRangeCacheState() error {
 		d.rangeNamespaceInitialized.Store(true)
 		return nil
 	case err != nil && !errors.Is(err, os.ErrNotExist):
+		// A temporarily unreadable state could become readable on reopen.
+		// Treat it like persisted state until we can durably replace it.
+		d.rangeStatePersistenceEnabled = true
+		d.rangeStateStored.Store(true)
 		logutil.Warn("read disk-cache range state; starting a cold range namespace", zap.Error(err))
 	}
 	if _, err := io.ReadFull(rand.Reader, d.rangeNamespace[:]); err != nil {
@@ -136,32 +140,32 @@ func (d *DiskCache) ensureRangeCacheState(ctx context.Context) error {
 	if d.dirEntries {
 		return nil
 	}
-	d.rangeStateMu.Lock()
-	if d.rangeNamespaceInitialized.Load() {
-		d.rangeStateMu.Unlock()
-		return nil
-	}
-	if err := ctx.Err(); err != nil {
-		d.rangeStateMu.Unlock()
+	if err := d.rangeStateIO.Acquire(ctx, 1); err != nil {
 		return err
+	}
+	var newlyStored bool
+	defer func() {
+		d.rangeStateIO.Release(1)
+		if newlyStored {
+			d.evictForRangeState(ctx)
+		}
+	}()
+	if d.rangeNamespaceInitialized.Load() {
+		return nil
 	}
 	if !d.rangeStatePersistenceEnabled {
 		d.rangeNamespaceInitialized.Store(true)
-		d.rangeStateMu.Unlock()
 		return nil
 	}
 	if err := d.writeRangeCacheState(false); err != nil {
-		// A random namespace remains safe in this process; the cache just stays
-		// cold after restart until its state can be persisted by a later delete.
+		// The fresh namespace remains usable in this process only.
 		d.rangeNamespaceInitialized.Store(true)
-		d.rangeStateMu.Unlock()
 		logutil.Warn("persist disk-cache range namespace; ranges will be process-local", zap.Error(err))
 		return nil
 	}
 	d.rangeStateStored.Store(true)
 	d.rangeNamespaceInitialized.Store(true)
-	d.rangeStateMu.Unlock()
-	d.evictForRangeState(ctx)
+	newlyStored = true
 	return nil
 }
 
@@ -232,9 +236,9 @@ type rangeCacheDelete struct {
 	finished atomic.Bool
 }
 
-// beginRangeDelete durably fences cached ranges before the backing object is
-// deleted. It performs one bounded state-file replacement per DeletePaths
-// call; it never walks cache directories or waits for a range publisher.
+// beginRangeDelete fences cached ranges before backing deletion. It replaces
+// a previously persisted state file at most once per batch and never waits
+// for an in-flight range publisher.
 func (d *DiskCache) beginRangeDelete(ctx context.Context, paths []string) (*rangeCacheDelete, error) {
 	canonical, err := canonicalFilePaths(paths)
 	if err != nil {
@@ -261,13 +265,11 @@ func (d *DiskCache) beginRangeDelete(ctx context.Context, paths []string) (*rang
 		return &rangeCacheDelete{d: d}, nil
 	}
 
-	d.rangeStateMu.Lock()
-	if err := ctx.Err(); err != nil {
-		d.rangeStateMu.Unlock()
+	if err := d.rangeStateIO.Acquire(ctx, 1); err != nil {
 		return nil, err
 	}
-	wasStored := d.rangeStateStored.Load()
-	var changed []uint32
+	defer d.rangeStateIO.Release(1)
+	d.rangeRefsMu.Lock()
 	oldStates := make(map[uint32]uint64, len(stripes))
 	for _, index := range stripes {
 		if d.rangeDeleteRefs[index] != 0 {
@@ -276,37 +278,27 @@ func (d *DiskCache) beginRangeDelete(ctx context.Context, paths []string) (*rang
 		state := d.rangeStripes[index].state.Load()
 		epoch := state >> 1
 		if epoch >= (^uint64(0)>>1)-1 {
-			for _, rollback := range changed {
-				d.rangeStripes[rollback].state.Store(oldStates[rollback])
-			}
-			d.rangeStateMu.Unlock()
+			d.rangeRefsMu.Unlock()
 			return nil, moerr.NewInternalError(ctx, "disk-cache range generation exhausted")
 		}
 		oldStates[index] = state
-		d.rangeStripes[index].state.Store(((epoch + 1) << 1) | 1)
-		changed = append(changed, index)
 	}
-	if len(changed) > 0 && d.rangeStatePersistenceEnabled {
-		if err := d.writeRangeCacheState(true); err != nil {
-			for _, index := range changed {
-				d.rangeStripes[index].state.Store(oldStates[index])
-			}
-			if _, statErr := os.Stat(d.rangeStatePath); statErr == nil {
-				d.rangeStateStored.Store(true)
-			}
-			d.rangeStateMu.Unlock()
-			return nil, err
-		}
-		d.rangeStateStored.Store(true)
-		d.rangeNamespaceInitialized.Store(true)
+	for index, state := range oldStates {
+		d.rangeStripes[index].state.Store((state + 2) | 1)
 	}
 	for _, index := range stripes {
 		d.rangeDeleteRefs[index]++
 	}
-	becameStored := !wasStored && d.rangeStateStored.Load()
-	d.rangeStateMu.Unlock()
-	if becameStored {
-		d.evictForRangeState(ctx)
+	d.rangeRefsMu.Unlock()
+	// Until the first namespace is persisted, no earlier range can be
+	// reopened. An in-memory fence still invalidates in-flight publishers;
+	// a concurrent first fill snapshots these stripes under the same I/O gate.
+	if len(oldStates) > 0 && d.rangeStateStored.Load() {
+		if err := d.writeRangeCacheState(true); err != nil {
+			d.releaseRangeDeletes(stripes, oldStates)
+			return nil, err
+		}
+		d.rangeNamespaceInitialized.Store(true)
 	}
 	return &rangeCacheDelete{d: d, stripes: stripes}, nil
 }
@@ -318,17 +310,23 @@ func (d *rangeCacheDelete) finish() {
 	if d == nil || d.d == nil || !d.finished.CompareAndSwap(false, true) {
 		return
 	}
-	cache := d.d
-	cache.rangeStateMu.Lock()
-	defer cache.rangeStateMu.Unlock()
-	for _, index := range d.stripes {
-		if cache.rangeDeleteRefs[index] == 0 {
-			continue
-		}
-		cache.rangeDeleteRefs[index]--
-		if cache.rangeDeleteRefs[index] == 0 {
-			state := cache.rangeStripes[index].state.Load()
-			cache.rangeStripes[index].state.Store(((state >> 1) + 1) << 1)
+	d.d.releaseRangeDeletes(d.stripes, nil)
+}
+
+func (d *DiskCache) releaseRangeDeletes(stripes []uint32, rollback map[uint32]uint64) {
+	d.rangeRefsMu.Lock()
+	defer d.rangeRefsMu.Unlock()
+	for _, index := range stripes {
+		d.rangeDeleteRefs[index]--
+		if d.rangeDeleteRefs[index] == 0 {
+			// Roll back only a stripe first retired by a failed admission.
+			// A prior successful owner may have finished during this write.
+			if old, ok := rollback[index]; ok {
+				d.rangeStripes[index].state.Store(old)
+				continue
+			}
+			state := d.rangeStripes[index].state.Load()
+			d.rangeStripes[index].state.Store(((state >> 1) + 1) << 1)
 		}
 	}
 }

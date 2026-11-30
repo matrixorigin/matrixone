@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/lrucache"
@@ -58,7 +59,8 @@ type DiskCache struct {
 	// held counts the holds on entry directories.
 	held                         dirHolds
 	directoryMu                  sync.RWMutex
-	rangeStateMu                 sync.Mutex
+	rangeStateIO                 *semaphore.Weighted // serializes state-file writes; waiting callers can cancel
+	rangeRefsMu                  sync.Mutex          // guards stripe transitions and delete refs, never held across I/O
 	rangeStatePath               string
 	rangeNamespace               [16]byte
 	rangeNamespaceInitialized    atomic.Bool
@@ -210,6 +212,7 @@ func newDiskCache(
 	ret = &DiskCache{
 		path:               path,
 		rangeStatePath:     filepath.Join(path, rangeCacheStateFile),
+		rangeStateIO:       semaphore.NewWeighted(1),
 		cacheDataAllocator: cacheDataAllocator,
 		perfCounterSets:    perfCounterSets,
 		fileSync:           func(file *os.File) error { return file.Sync() },
@@ -727,6 +730,7 @@ func (d *DiskCache) updateRanges(ctx context.Context, vector *IOVector, async bo
 	if d.dirEntries {
 		return nil
 	}
+	// Keep the original generation if a delete overlaps first-fill initialization.
 	if !fence.namespaceReady {
 		if !fence.matchesGeneration() {
 			return nil
@@ -738,7 +742,6 @@ func (d *DiskCache) updateRanges(ctx context.Context, vector *IOVector, async bo
 			logutil.Warn("initialize disk-cache range state; skip range cache fill", zap.Error(err))
 			return nil
 		}
-		fence = d.rangeFence(path)
 	}
 
 	if vector.Policy.Any(SkipDiskCacheWrites) || !fence.current() {

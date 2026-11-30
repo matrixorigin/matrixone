@@ -1049,7 +1049,11 @@ func (d *DiskCache) removeCachePath(path string) error {
 	err := os.Remove(path)
 	if err == nil {
 		dir := filepath.Dir(path)
-		if name := filepath.Base(dir); len(name) == len(rangeDirPrefix)+64 && strings.HasPrefix(name, rangeDirPrefix) {
+		// Both legacy and generation-qualified range directories live
+		// directly under a shard. Never walk up a whole-file object's path.
+		shard := filepath.Dir(dir)
+		if strings.HasPrefix(filepath.Base(dir), rangeDirPrefix) &&
+			isDiskCacheShard(filepath.Base(shard)) && filepath.Dir(shard) == filepath.Clean(d.path) {
 			d.removeEmptyDirectory(dir)
 		}
 	}
