@@ -111,7 +111,7 @@ func TestStarCountBasic(t *testing.T) {
 
 	// Insert 100 rows
 	bat := testutils.MockSchemaBatch(schema, 100)
-	err = rel.Write(ctx, containers.ToCNBatch(bat), bat.Attrs)
+	err = rel.Write(ctx, containers.ToCNBatch(bat), schema.Attrs())
 	require.NoError(t, err)
 
 	err = txn.Commit(ctx)
@@ -155,7 +155,7 @@ func TestStarCountBasic(t *testing.T) {
 	rel, err = db.Relation(ctx, emptyTable, nil)
 	require.NoError(t, err)
 	bat = testutils.MockSchemaBatch(emptySchema, 50)
-	require.NoError(t, rel.Write(ctx, containers.ToCNBatch(bat), bat.Attrs))
+	require.NoError(t, rel.Write(ctx, containers.ToCNBatch(bat), emptySchema.Attrs()))
 	count, err = rel.StarCount(ctx)
 	require.NoError(t, err)
 	require.Equal(t, uint64(50), count, "empty table should count uncommitted inserts")
@@ -211,7 +211,7 @@ func TestStarCountWithPersistedInserts(t *testing.T) {
 	require.NoError(t, err)
 
 	bat := testutils.MockSchemaBatch(schema, 100)
-	err = rel.Write(ctx, containers.ToCNBatch(bat), bat.Attrs)
+	err = rel.Write(ctx, containers.ToCNBatch(bat), schema.Attrs())
 	require.NoError(t, err)
 
 	err = txn.Commit(ctx)
@@ -231,7 +231,7 @@ func TestStarCountWithPersistedInserts(t *testing.T) {
 	// Each row is ~100 bytes, so 20 rows should be enough
 	for i := 0; i < 5; i++ {
 		bat = testutils.MockSchemaBatch(schema, 20)
-		err = rel.Write(ctx, containers.ToCNBatch(bat), bat.Attrs)
+		err = rel.Write(ctx, containers.ToCNBatch(bat), schema.Attrs())
 		require.NoError(t, err)
 	}
 
@@ -294,7 +294,7 @@ func TestStarCountPersistedInsertsMultipleObjectStatsInOneBatch(t *testing.T) {
 	require.NoError(t, err)
 
 	bat := testutils.MockSchemaBatch(schema, 100)
-	err = rel.Write(ctx, containers.ToCNBatch(bat), bat.Attrs)
+	err = rel.Write(ctx, containers.ToCNBatch(bat), schema.Attrs())
 	require.NoError(t, err)
 
 	err = txn.Commit(ctx)
@@ -399,7 +399,7 @@ func TestStarCountInMemoryLarge(t *testing.T) {
 	batchSize := 1000
 	for i := 0; i < totalRows/batchSize; i++ {
 		bat := testutils.MockSchemaBatch(schema, batchSize)
-		err = rel.Write(ctx, containers.ToCNBatch(bat), bat.Attrs)
+		err = rel.Write(ctx, containers.ToCNBatch(bat), schema.Attrs())
 		require.NoError(t, err)
 	}
 
@@ -421,7 +421,7 @@ func TestStarCountInMemoryLarge(t *testing.T) {
 
 	uncommittedRows := 1000
 	bat := testutils.MockSchemaBatch(schema, uncommittedRows)
-	err = rel.Write(ctx, containers.ToCNBatch(bat), bat.Attrs)
+	err = rel.Write(ctx, containers.ToCNBatch(bat), schema.Attrs())
 	require.NoError(t, err)
 
 	count, err = rel.StarCount(ctx)
@@ -472,7 +472,7 @@ func TestStarCountMixedInMemoryAndPersisted(t *testing.T) {
 	require.NoError(t, err)
 
 	bat := testutils.MockSchemaBatch(schema, 100)
-	err = rel.Write(ctx, containers.ToCNBatch(bat), bat.Attrs)
+	err = rel.Write(ctx, containers.ToCNBatch(bat), schema.Attrs())
 	require.NoError(t, err)
 
 	err = txn.Commit(ctx)
@@ -496,7 +496,7 @@ func TestStarCountMixedInMemoryAndPersisted(t *testing.T) {
 	// Write batches with fault injection enabled - these will be persisted
 	for i := 0; i < 3; i++ {
 		bat = testutils.MockSchemaBatch(schema, 20)
-		err = rel.Write(ctx, containers.ToCNBatch(bat), bat.Attrs)
+		err = rel.Write(ctx, containers.ToCNBatch(bat), schema.Attrs())
 		require.NoError(t, err)
 	}
 
@@ -507,7 +507,7 @@ func TestStarCountMixedInMemoryAndPersisted(t *testing.T) {
 	// Write more batches without fault injection - these will stay in-memory
 	for i := 0; i < 2; i++ {
 		bat = testutils.MockSchemaBatch(schema, 25)
-		err = rel.Write(ctx, containers.ToCNBatch(bat), bat.Attrs)
+		err = rel.Write(ctx, containers.ToCNBatch(bat), schema.Attrs())
 		require.NoError(t, err)
 	}
 
@@ -839,7 +839,7 @@ func TestStarCountWithMixedInsertsAndTombstones(t *testing.T) {
 
 	// Insert 50 new rows
 	bat := testutils.MockSchemaBatch(schema, 50)
-	require.NoError(t, rel.Write(p.Ctx, containers.ToCNBatch(bat), bat.Attrs))
+	require.NoError(t, rel.Write(p.Ctx, containers.ToCNBatch(bat), schema.Attrs()))
 
 	// Delete 20 rows
 	vec1 := vector.NewVec(types.T_Rowid.ToType(), p.Mp)
@@ -1043,7 +1043,7 @@ func TestStarCountDeleteUncommittedInserts(t *testing.T) {
 
 	// Insert 50 rows
 	bat := testutils.MockSchemaBatch(schema, 50)
-	require.NoError(t, rel.Write(p.Ctx, containers.ToCNBatch(bat), bat.Attrs))
+	require.NoError(t, rel.Write(p.Ctx, containers.ToCNBatch(bat), schema.Attrs()))
 
 	// Note: We cannot easily get rowids of uncommitted inserts to delete them
 	// because they don't have stable rowids yet. This scenario is actually

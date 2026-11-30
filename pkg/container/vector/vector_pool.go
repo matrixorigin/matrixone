@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package containers
+package vector
 
 import (
 	"fmt"
@@ -22,7 +22,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/util/metric/stats"
 )
 
@@ -66,10 +65,10 @@ func WithMPool(mp *mpool.MPool) VectorPoolOption {
 type vectorPoolElement struct {
 	pool  *VectorPool
 	mp    *mpool.MPool
-	vec   *vector.Vector
+	vec   *Vector
 	inUse atomic.Bool
 	// lent is the vector holding vec's buffers while they are lent.
-	lent atomic.Pointer[vector.Vector]
+	lent atomic.Pointer[Vector]
 }
 
 // allocated is the memory of the element's buffers, lent or not. Reading a
@@ -85,7 +84,7 @@ func (e *vectorPoolElement) allocated() int {
 // to its element. A lent vector is a fresh struct holding the element's
 // buffers (see lend), so a stale second release of it can never reach a
 // later borrower of the same buffers.
-var lentVectors sync.Map // *vector.Vector -> *vectorPoolElement
+var lentVectors sync.Map // *Vector -> *vectorPoolElement
 
 func (e *vectorPoolElement) tryReuse(t *types.Type) bool {
 	if e.inUse.CompareAndSwap(false, true) {
@@ -97,10 +96,10 @@ func (e *vectorPoolElement) tryReuse(t *types.Type) bool {
 
 // lend moves the element's buffers into a new vector struct and records it
 // as lent. The element must be in use (tryReuse).
-func (e *vectorPoolElement) lend() *vector.Vector {
-	lent := new(vector.Vector)
+func (e *vectorPoolElement) lend() *Vector {
+	lent := new(Vector)
 	*lent = *e.vec
-	*e.vec = vector.Vector{}
+	*e.vec = Vector{}
 	e.lent.Store(lent)
 	lentVectors.Store(lent, e)
 	return lent
@@ -115,7 +114,7 @@ func (e *vectorPoolElement) lend() *vector.Vector {
 // take-back has finished, no entry and an empty vec, which frees nothing.
 // The entry is deleted only after vec has been emptied, so no release can
 // see vec unregistered while it still holds the element's buffers.
-func returnToPool(vec *vector.Vector) bool {
+func returnToPool(vec *Vector) bool {
 	v, ok := lentVectors.Load(vec)
 	if !ok {
 		return false
@@ -127,21 +126,21 @@ func returnToPool(vec *vector.Vector) bool {
 		return true
 	}
 	*e.vec = *vec
-	*vec = vector.Vector{}
+	*vec = Vector{}
 	lentVectors.Delete(vec)
 	e.put()
 	return true
 }
 
 // isLent reports whether vec was lent by a VectorPool and not yet returned.
-func isLent(vec *vector.Vector) bool {
+func isLent(vec *Vector) bool {
 	_, ok := lentVectors.Load(vec)
 	return ok
 }
 
 func (e *vectorPoolElement) put() {
 	if e.vec.Allocated() > e.pool.maxAlloc {
-		newVec := vector.NewVec(*e.vec.GetType(), e.mp)
+		newVec := NewVec(*e.vec.GetType(), e.mp)
 		e.vec.Free(e.mp)
 		e.vec = newVec
 		e.pool.resetStats.Add(1)
@@ -241,10 +240,10 @@ func (p *VectorPool) String() string {
 
 // GetVector lends a vector of type t; release it with ReleaseVector, which
 // returns it to the pool.
-func (p *VectorPool) GetVector(t *types.Type) Vector {
+func (p *VectorPool) GetVector(t *types.Type) *Vector {
 	p.totalStats.Add(1)
 	if p.closed.Load() {
-		return MakeVector(*t, p.mp)
+		return NewVec(*t, p.mp)
 	}
 	if t.IsFixedLen() {
 		if len(p.fixSizedPool) > 0 {
@@ -270,12 +269,12 @@ func (p *VectorPool) GetVector(t *types.Type) Vector {
 		}
 	}
 
-	return MakeVector(*t, p.mp)
+	return NewVec(*t, p.mp)
 }
 
 // CloneWindow copies rows [offset, offset+length) of src into a vector lent
 // by p; release it with ReleaseVector.
-func (p *VectorPool) CloneWindow(src Vector, offset, length int) (Vector, error) {
+func (p *VectorPool) CloneWindow(src *Vector, offset, length int) (*Vector, error) {
 	cloned := p.GetVector(src.GetType())
 	if err := src.CloneWindowTo(cloned, offset, offset+length, cloned.MPool()); err != nil {
 		ReleaseVector(cloned)
@@ -382,7 +381,7 @@ func (p *VectorPool) Destory() {
 }
 
 func newVectorElement(pool *VectorPool, t *types.Type, mp *mpool.MPool) *vectorPoolElement {
-	vec := vector.NewVec(*t, mp)
+	vec := NewVec(*t, mp)
 	element := &vectorPoolElement{
 		pool: pool,
 		mp:   mp,
@@ -392,10 +391,9 @@ func newVectorElement(pool *VectorPool, t *types.Type, mp *mpool.MPool) *vectorP
 }
 
 // ReleaseVector releases vec: a vector lent by a VectorPool goes back to its
-// pool, any other vector is freed. Releasing a vector again, or the shared
-// EMPTY_VECTOR, does nothing.
-func ReleaseVector(vec Vector) {
-	if vec == nil || vec == EMPTY_VECTOR {
+// pool, any other vector is freed. Releasing a vector again does nothing.
+func ReleaseVector(vec *Vector) {
+	if vec == nil {
 		return
 	}
 	if returnToPool(vec) {

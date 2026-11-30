@@ -413,7 +413,7 @@ func TestExecuteIteration1(t *testing.T) {
 	// Create a batch with 10 rows
 	bat := testutils.MockSchemaBatch(schema, 10)
 	defer bat.Close()
-	err = rel.Write(srcCtxWithTimeout, containers.ToCNBatch(bat), bat.Attrs)
+	err = rel.Write(srcCtxWithTimeout, containers.ToCNBatch(bat), schema.Attrs())
 	require.NoError(t, err)
 
 	err = txn.Commit(srcCtxWithTimeout)
@@ -939,7 +939,7 @@ func TestExecuteIterationDatabaseLevel(t *testing.T) {
 	// Create a batch with 10 rows
 	bat1 := testutils.MockSchemaBatch(schema1, 10)
 	defer bat1.Close()
-	err = rel1.Write(srcCtxWithTimeout, containers.ToCNBatch(bat1), bat1.Attrs)
+	err = rel1.Write(srcCtxWithTimeout, containers.ToCNBatch(bat1), schema1.Attrs())
 	require.NoError(t, err)
 
 	// Create second table
@@ -956,7 +956,7 @@ func TestExecuteIterationDatabaseLevel(t *testing.T) {
 	// Create a batch with 15 rows
 	bat2 := testutils.MockSchemaBatch(schema2, 15)
 	defer bat2.Close()
-	err = rel2.Write(srcCtxWithTimeout, containers.ToCNBatch(bat2), bat2.Attrs)
+	err = rel2.Write(srcCtxWithTimeout, containers.ToCNBatch(bat2), schema2.Attrs())
 	require.NoError(t, err)
 
 	err = txn.Commit(srcCtxWithTimeout)
@@ -1856,7 +1856,7 @@ func TestExecuteIterationWithSnapshotFinishedInjection(t *testing.T) {
 	// Insert data into source table
 	bat := testutils.MockSchemaBatch(schema, 10)
 	defer bat.Close()
-	err = rel.Write(srcCtxWithTimeout, containers.ToCNBatch(bat), bat.Attrs)
+	err = rel.Write(srcCtxWithTimeout, containers.ToCNBatch(bat), schema.Attrs())
 	require.NoError(t, err)
 
 	err = txn.Commit(srcCtxWithTimeout)
@@ -2184,7 +2184,7 @@ func TestExecuteIterationWithCommitFailedInjection(t *testing.T) {
 	// Insert data into source table
 	bat := testutils.MockSchemaBatch(schema, 10)
 	defer bat.Close()
-	err = rel.Write(srcCtxWithTimeout, containers.ToCNBatch(bat), bat.Attrs)
+	err = rel.Write(srcCtxWithTimeout, containers.ToCNBatch(bat), schema.Attrs())
 	require.NoError(t, err)
 
 	err = txn.Commit(srcCtxWithTimeout)
@@ -2726,7 +2726,7 @@ func TestCCPRCreateDelete(t *testing.T) {
 	// Create a batch with 10 rows
 	bat := testutils.MockSchemaBatch(schema, 10)
 	defer bat.Close()
-	err = rel.Write(srcCtxWithTimeout, containers.ToCNBatch(bat), bat.Attrs)
+	err = rel.Write(srcCtxWithTimeout, containers.ToCNBatch(bat), schema.Attrs())
 	require.NoError(t, err)
 
 	err = txn.Commit(srcCtxWithTimeout)
@@ -3125,7 +3125,7 @@ func TestCCPRAlterTable(t *testing.T) {
 	// Create a batch with 10 rows
 	bat := testutils.MockSchemaBatch(schema, 10)
 	defer bat.Close()
-	err = rel.Write(srcCtxWithTimeout, containers.ToCNBatch(bat), bat.Attrs)
+	err = rel.Write(srcCtxWithTimeout, containers.ToCNBatch(bat), schema.Attrs())
 	require.NoError(t, err)
 
 	err = txn.Commit(srcCtxWithTimeout)
@@ -3323,7 +3323,7 @@ func TestCCPRAlterTable(t *testing.T) {
 	// Create a batch with 15 rows (different from first iteration)
 	bat2 := testutils.MockSchemaBatch(schema, 15)
 	defer bat2.Close()
-	err = rel.Write(srcCtxWithTimeout, containers.ToCNBatch(bat2), bat2.Attrs)
+	err = rel.Write(srcCtxWithTimeout, containers.ToCNBatch(bat2), schema.Attrs())
 	require.NoError(t, err)
 
 	err = txnRecreate.Commit(srcCtxWithTimeout)
@@ -3566,7 +3566,7 @@ func TestCCPRErrorHandling1(t *testing.T) {
 	// Insert data into source table
 	bat := testutils.MockSchemaBatch(schema, 10)
 	defer bat.Close()
-	err = rel.Write(srcCtxWithTimeout, containers.ToCNBatch(bat), bat.Attrs)
+	err = rel.Write(srcCtxWithTimeout, containers.ToCNBatch(bat), schema.Attrs())
 	require.NoError(t, err)
 
 	err = txn.Commit(srcCtxWithTimeout)
@@ -4485,7 +4485,7 @@ func TestCCPRExecutorWithGC(t *testing.T) {
 	// Insert data into source table
 	bat := testutils.MockSchemaBatch(schema, 10)
 	defer bat.Close()
-	err = rel.Write(srcCtxWithTimeout, containers.ToCNBatch(bat), bat.Attrs)
+	err = rel.Write(srcCtxWithTimeout, containers.ToCNBatch(bat), schema.Attrs())
 	require.NoError(t, err)
 
 	err = txn.Commit(srcCtxWithTimeout)
@@ -4868,7 +4868,7 @@ func TestCCPRErrorHandling2(t *testing.T) {
 	// Insert data into source table
 	bat := testutils.MockSchemaBatch(schema, 10)
 	defer bat.Close()
-	err = rel.Write(srcCtxWithTimeout, containers.ToCNBatch(bat), bat.Attrs)
+	err = rel.Write(srcCtxWithTimeout, containers.ToCNBatch(bat), schema.Attrs())
 	require.NoError(t, err)
 
 	err = txn.Commit(srcCtxWithTimeout)
@@ -5232,7 +5232,7 @@ func TestExecuteIterationWithStaleRead(t *testing.T) {
 	// Insert data into source table
 	bat := testutils.MockSchemaBatch(schema, 10)
 	defer bat.Close()
-	err = rel.Write(srcCtxWithTimeout, containers.ToCNBatch(bat), bat.Attrs)
+	err = rel.Write(srcCtxWithTimeout, containers.ToCNBatch(bat), schema.Attrs())
 	require.NoError(t, err)
 
 	err = txn.Commit(srcCtxWithTimeout)
@@ -5668,7 +5668,7 @@ func TestCCPRSyncProtectionRetry(t *testing.T) {
 	// Insert data into source table
 	bat := testutils.MockSchemaBatch(schema, 10)
 	defer bat.Close()
-	err = rel.Write(srcCtxWithTimeout, containers.ToCNBatch(bat), bat.Attrs)
+	err = rel.Write(srcCtxWithTimeout, containers.ToCNBatch(bat), schema.Attrs())
 	require.NoError(t, err)
 
 	err = txn.Commit(srcCtxWithTimeout)

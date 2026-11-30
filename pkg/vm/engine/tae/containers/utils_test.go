@@ -15,15 +15,12 @@
 package containers
 
 import (
-	"math/rand"
-	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/stretchr/testify/require"
 )
 
@@ -189,21 +186,16 @@ func TestCopyBatch(t *testing.T) {
 	require.Equal(t, int64(69999), vector.GetFixedAtNoTypeCheck[int64](bat2.Vecs[1], 69999))
 }
 
-func TestApproxSize(t *testing.T) {
-	vec := MakeVector(types.T_uint8.ToType(), common.DefaultAllocator)
-	defer ReleaseVector(vec)
-	for i := 0; i < 1024; i++ {
-		vec.MustAppendValue(uint8(i), false)
-	}
-	t.Log(approxSize(vec))
-
-	svec := MakeVector(types.T_varchar.ToType(), common.DefaultAllocator)
-	defer ReleaseVector(svec)
-	sizeCnt := 0
-	for i := 0; i < 1024; i++ {
-		l := rand.Intn(100)
-		sizeCnt += l
-		svec.MustAppendValue([]byte(strings.Repeat("x", l)), false)
-	}
-	t.Log(approxSize(svec), sizeCnt)
+// Mutating a read-only vector fails instead of copying it.
+func TestMutatingReadOnlyPanics(t *testing.T) {
+	mp := mpool.MustNewZero()
+	owner := vector.NewVec(types.T_int32.ToType(), mp)
+	defer owner.Free(mp)
+	require.NoError(t, vector.AppendFixed(owner, int32(1), false, mp))
+	view, err := owner.Window(0, 1)
+	require.NoError(t, err)
+	require.Panics(t, func() { view.MustAppendValue(int32(2), false) })
+	require.Panics(t, func() { UpdateValue(view, uint32(0), int32(2), false, view.MPool()) })
+	require.Error(t, view.ShrinkByRows([]int64{0}, view.MPool()))
+	require.Equal(t, int32(1), owner.GetValue(0), "the owner is untouched")
 }

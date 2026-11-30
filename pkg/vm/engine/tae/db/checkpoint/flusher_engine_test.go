@@ -104,7 +104,7 @@ func TestPartialFlushPreservesDeletesAndWriter(t *testing.T) {
 			engine.BindSchema(schema)
 			rows := testutils.MockSchemaBatch(schema, 6)
 			t.Cleanup(rows.Close)
-			initial := rows.CloneWindow(0, 5)
+			initial := rows.CloneWindow(0, 5, common.DefaultAllocator)
 			t.Cleanup(initial.Close)
 			setupTxn, finishSetup := flushProgressTxn(t, ctx, engine)
 			db, err := setupTxn.CreateDatabase(testutil.DefaultTestDB, "", "")
@@ -160,7 +160,7 @@ func TestPartialFlushPreservesDeletesAndWriter(t *testing.T) {
 
 			writer, finishWriter := flushProgressTxn(t, ctx, engine)
 			writerRel := flushProgressRelation(t, writer, schema.Name)
-			pending := rows.CloneWindow(5, 1)
+			pending := rows.CloneWindow(5, 1, common.DefaultAllocator)
 			t.Cleanup(pending.Close)
 			require.NoError(t, writerRel.Append(ctx, pending))
 

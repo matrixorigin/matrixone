@@ -986,7 +986,7 @@ func TestReplay8(t *testing.T) {
 	assert.NoError(t, txn.Commit(context.Background()))
 
 	txn, rel = tae.GetRelation()
-	window := bat.CloneWindow(2, 1)
+	window := bat.CloneWindow(2, 1, common.DefaultAllocator)
 	defer window.Close()
 	err = rel.Append(context.Background(), window)
 	assert.NoError(t, err)

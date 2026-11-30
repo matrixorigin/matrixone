@@ -530,9 +530,8 @@ func MergeCkpMeta(
 			closeCB()
 		}
 	}()
-	bat := containers.NewBatch()
+	bat := batch.NewBatchWithDeletes(0)
 	defer bat.Close()
-	colNames := CheckpointSchema.Attrs()
 	colTypes := CheckpointSchema.Types()
 	for i := range bats[0].Vecs {
 		if len(bats) == 0 {
@@ -549,7 +548,7 @@ func MergeCkpMeta(
 		} else {
 			vec = src
 		}
-		bat.AddVector(colNames[i], vec)
+		bat.AddVector(vec)
 	}
 	last := bat.Vecs[0].Length() - 1
 	for _, col := range []struct {
@@ -560,14 +559,14 @@ func MergeCkpMeta(
 		{CheckpointAttr_EndTS, ts},
 		{CheckpointAttr_MetaLocation, []byte(cnLocation)},
 		{CheckpointAttr_EntryType, true},
-		{CheckpointAttr_Version, bat.GetVectorByName(CheckpointAttr_Version).GetValue(last)},
+		{CheckpointAttr_Version, MetadataVector(bat, CheckpointAttr_Version).GetValue(last)},
 		{CheckpointAttr_AllLocations, []byte(tnLocation)},
-		{CheckpointAttr_CheckpointLSN, bat.GetVectorByName(CheckpointAttr_CheckpointLSN).GetValue(last)},
-		{CheckpointAttr_TruncateLSN, bat.GetVectorByName(CheckpointAttr_TruncateLSN).GetValue(last)},
+		{CheckpointAttr_CheckpointLSN, MetadataVector(bat, CheckpointAttr_CheckpointLSN).GetValue(last)},
+		{CheckpointAttr_TruncateLSN, MetadataVector(bat, CheckpointAttr_TruncateLSN).GetValue(last)},
 		{CheckpointAttr_Type, int8(ET_Backup)},
 		{CheckpointAttr_TableIDLocation, []byte(tableIDLocation)},
 	} {
-		vec := bat.GetVectorByName(col.attr)
+		vec := MetadataVector(bat, col.attr)
 		if err = vector.AppendAny(vec, col.val, false, vec.MPool()); err != nil {
 			return "", err
 		}
@@ -586,30 +585,30 @@ func MergeCkpMeta(
 	return name, err
 }
 
-func ReplayCheckpointEntries(bat *containers.Batch, checkpointVersion int) (entries []*CheckpointEntry, maxGlobalEnd types.TS) {
+func ReplayCheckpointEntries(bat *batch.BatchWithDeletes, checkpointVersion int) (entries []*CheckpointEntry, maxGlobalEnd types.TS) {
 	entries = make([]*CheckpointEntry, bat.Length())
 	for i := 0; i < bat.Length(); i++ {
-		start := bat.GetVectorByName(CheckpointAttr_StartTS).GetValue(i).(types.TS)
-		end := bat.GetVectorByName(CheckpointAttr_EndTS).GetValue(i).(types.TS)
-		cnLoc := objectio.Location(bat.GetVectorByName(CheckpointAttr_MetaLocation).GetValue(i).([]byte))
+		start := MetadataVector(bat, CheckpointAttr_StartTS).GetValue(i).(types.TS)
+		end := MetadataVector(bat, CheckpointAttr_EndTS).GetValue(i).(types.TS)
+		cnLoc := objectio.Location(MetadataVector(bat, CheckpointAttr_MetaLocation).GetValue(i).([]byte))
 		typ := ET_Global
 		if checkpointVersion > 2 {
-			typ = EntryType(bat.GetVectorByName(CheckpointAttr_Type).GetValue(i).(int8))
+			typ = EntryType(MetadataVector(bat, CheckpointAttr_Type).GetValue(i).(int8))
 		} else {
-			isIncremental := bat.GetVectorByName(CheckpointAttr_EntryType).GetValue(i).(bool)
+			isIncremental := MetadataVector(bat, CheckpointAttr_EntryType).GetValue(i).(bool)
 			if isIncremental {
 				typ = ET_Incremental
 			}
 		}
 		var tableIDLocation objectio.LocationSlice
 		if checkpointVersion > 3 {
-			tableIDLocation = objectio.LocationSlice(bat.GetVectorByName(CheckpointAttr_TableIDLocation).GetValue(i).([]byte))
+			tableIDLocation = objectio.LocationSlice(MetadataVector(bat, CheckpointAttr_TableIDLocation).GetValue(i).([]byte))
 		}
-		version := bat.GetVectorByName(CheckpointAttr_Version).GetValue(i).(uint32)
-		tnLoc := objectio.Location(bat.GetVectorByName(CheckpointAttr_AllLocations).GetValue(i).([]byte))
+		version := MetadataVector(bat, CheckpointAttr_Version).GetValue(i).(uint32)
+		tnLoc := objectio.Location(MetadataVector(bat, CheckpointAttr_AllLocations).GetValue(i).([]byte))
 		var ckpLSN, truncateLSN uint64
-		ckpLSN = bat.GetVectorByName(CheckpointAttr_CheckpointLSN).GetValue(i).(uint64)
-		truncateLSN = bat.GetVectorByName(CheckpointAttr_TruncateLSN).GetValue(i).(uint64)
+		ckpLSN = MetadataVector(bat, CheckpointAttr_CheckpointLSN).GetValue(i).(uint64)
+		truncateLSN = MetadataVector(bat, CheckpointAttr_TruncateLSN).GetValue(i).(uint64)
 		checkpointEntry := &CheckpointEntry{
 			start:           start,
 			end:             end,
