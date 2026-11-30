@@ -16,51 +16,51 @@
 
 package minmax
 
-import "unsafe"
+import "github.com/matrixorigin/matrixone/pkg/common/util"
 
 // integerSIMD runs the kernel of T's representation. ok is false when col is
 // too short for the kernel.
 func integerSIMD[T IntegerT](col []T) (lo, hi T, ok bool) {
 	var zero T
 	signed := zero-1 < zero
-	switch unsafe.Sizeof(zero) {
+	switch util.UnsafeSizeOf[T]() {
 	case 1:
 		if signed {
-			l, h, ok := int8SIMD(cast[int8](col))
+			l, h, ok := int8SIMD(util.UnsafeSliceCast[int8](col))
 			return T(l), T(h), ok
 		}
-		l, h, ok := uint8SIMD(cast[uint8](col))
+		l, h, ok := uint8SIMD(util.UnsafeSliceCast[uint8](col))
 		return T(l), T(h), ok
 	case 2:
 		if signed {
-			l, h, ok := int16SIMD(cast[int16](col))
+			l, h, ok := int16SIMD(util.UnsafeSliceCast[int16](col))
 			return T(l), T(h), ok
 		}
-		l, h, ok := uint16SIMD(cast[uint16](col))
+		l, h, ok := uint16SIMD(util.UnsafeSliceCast[uint16](col))
 		return T(l), T(h), ok
 	case 4:
 		if signed {
-			l, h, ok := int32SIMD(cast[int32](col))
+			l, h, ok := int32SIMD(util.UnsafeSliceCast[int32](col))
 			return T(l), T(h), ok
 		}
-		l, h, ok := uint32SIMD(cast[uint32](col))
+		l, h, ok := uint32SIMD(util.UnsafeSliceCast[uint32](col))
 		return T(l), T(h), ok
 	default:
 		if signed {
-			l, h, ok := int64SIMD(cast[int64](col))
+			l, h, ok := int64SIMD(util.UnsafeSliceCast[int64](col))
 			return T(l), T(h), ok
 		}
-		l, h, ok := uint64SIMD(cast[uint64](col))
+		l, h, ok := uint64SIMD(util.UnsafeSliceCast[uint64](col))
 		return T(l), T(h), ok
 	}
 }
 
 func floatSIMD[T FloatT](col []T, lo, hi T) (T, T, bool) {
-	if unsafe.Sizeof(lo) == 4 {
-		l, h, ok := float32SIMD(cast[float32](col), float32(lo), float32(hi))
+	if util.UnsafeSizeOf[T]() == 4 {
+		l, h, ok := float32SIMD(util.UnsafeSliceCast[float32](col), float32(lo), float32(hi))
 		return T(l), T(h), ok
 	}
-	l, h, ok := float64SIMD(cast[float64](col), float64(lo), float64(hi))
+	l, h, ok := float64SIMD(util.UnsafeSliceCast[float64](col), float64(lo), float64(hi))
 	return T(l), T(h), ok
 }
 
@@ -72,34 +72,34 @@ func integerValidSIMD[T IntegerT](col []T, valid []uint64, lo, hi T) (_, _ T, ok
 		return
 	}
 	signed := ^T(0) < 0
-	switch unsafe.Sizeof(lo) {
+	switch util.UnsafeSizeOf[T]() {
 	case 1:
 		if signed {
-			l, h := int8ValidSIMD(cast[int8](col), valid, int8(lo), int8(hi))
+			l, h := int8ValidSIMD(util.UnsafeSliceCast[int8](col), valid, int8(lo), int8(hi))
 			return T(l), T(h), true
 		}
-		l, h := uint8ValidSIMD(cast[uint8](col), valid, uint8(lo), uint8(hi))
+		l, h := uint8ValidSIMD(util.UnsafeSliceCast[uint8](col), valid, uint8(lo), uint8(hi))
 		return T(l), T(h), true
 	case 2:
 		if signed {
-			l, h := int16ValidSIMD(cast[int16](col), valid, int16(lo), int16(hi))
+			l, h := int16ValidSIMD(util.UnsafeSliceCast[int16](col), valid, int16(lo), int16(hi))
 			return T(l), T(h), true
 		}
-		l, h := uint16ValidSIMD(cast[uint16](col), valid, uint16(lo), uint16(hi))
+		l, h := uint16ValidSIMD(util.UnsafeSliceCast[uint16](col), valid, uint16(lo), uint16(hi))
 		return T(l), T(h), true
 	case 4:
 		if signed {
-			l, h := int32ValidSIMD(cast[int32](col), valid, int32(lo), int32(hi))
+			l, h := int32ValidSIMD(util.UnsafeSliceCast[int32](col), valid, int32(lo), int32(hi))
 			return T(l), T(h), true
 		}
-		l, h := uint32ValidSIMD(cast[uint32](col), valid, uint32(lo), uint32(hi))
+		l, h := uint32ValidSIMD(util.UnsafeSliceCast[uint32](col), valid, uint32(lo), uint32(hi))
 		return T(l), T(h), true
 	default:
 		if signed {
-			l, h := int64ValidSIMD(cast[int64](col), valid, int64(lo), int64(hi))
+			l, h := int64ValidSIMD(util.UnsafeSliceCast[int64](col), valid, int64(lo), int64(hi))
 			return T(l), T(h), true
 		}
-		l, h := uint64ValidSIMD(cast[uint64](col), valid, uint64(lo), uint64(hi))
+		l, h := uint64ValidSIMD(util.UnsafeSliceCast[uint64](col), valid, uint64(lo), uint64(hi))
 		return T(l), T(h), true
 	}
 }
@@ -108,15 +108,10 @@ func floatValidSIMD[T FloatT](col []T, valid []uint64, lo, hi T) (_, _ T, ok boo
 	if len(valid) == 0 {
 		return
 	}
-	if unsafe.Sizeof(lo) == 4 {
-		l, h := float32ValidSIMD(cast[float32](col), valid, float32(lo), float32(hi))
+	if util.UnsafeSizeOf[T]() == 4 {
+		l, h := float32ValidSIMD(util.UnsafeSliceCast[float32](col), valid, float32(lo), float32(hi))
 		return T(l), T(h), true
 	}
-	l, h := float64ValidSIMD(cast[float64](col), valid, float64(lo), float64(hi))
+	l, h := float64ValidSIMD(util.UnsafeSliceCast[float64](col), valid, float64(lo), float64(hi))
 	return T(l), T(h), true
-}
-
-// cast views col as its underlying type; From and To have the same size.
-func cast[To, From any](col []From) []To {
-	return unsafe.Slice((*To)(unsafe.Pointer(unsafe.SliceData(col))), len(col))
 }
