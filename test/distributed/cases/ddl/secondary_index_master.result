@@ -223,6 +223,17 @@ select * from t1 where a="Congress";
 ➤ a[12,-1,0]  ¦  b[12,-1,0]  ¦  c[12,-1,0]  𝄀
 Congress  ¦  Lane  ¦  4  𝄀
 Congress  ¦  Lane  ¦  7
+drop table if exists mst_copy_first;
+create table mst_copy_first(a varchar(30), b varchar(30), index mi using master(a));
+insert into mst_copy_first values ('x','payload'),('y','other');
+alter table mst_copy_first add column lead int default 7 first, algorithm=copy;
+select a,b,lead from mst_copy_first ignore index(mi) where a='x';
+➤ a[12,30,0]  ¦  b[12,30,0]  ¦  lead[4,32,0]  𝄀
+x  ¦  payload  ¦  7
+select a,b,lead from mst_copy_first force index(mi) where a='x';
+➤ a[12,30,0]  ¦  b[12,30,0]  ¦  lead[4,32,0]  𝄀
+x  ¦  payload  ¦  7
+drop table mst_copy_first;
 drop table if exists t1;
 create table t1(a varchar(30), b bigint, c varchar(30) primary key);
 create index idx1 using master on t1(a,b);

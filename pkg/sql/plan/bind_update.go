@@ -3096,15 +3096,29 @@ func collectPartitionExprColumnNames(expr *plan.Expr, tableDef *plan.TableDef, n
 	switch e := expr.Expr.(type) {
 	case *plan.Expr_Col:
 		colName := e.Col.Name
-		if dot := strings.LastIndexByte(colName, '.'); dot >= 0 {
-			colName = colName[dot+1:]
+		pos := e.Col.ColPos
+		if pos >= 0 && int(pos) < len(tableDef.Cols) {
+			bound := tableDef.Cols[pos].Name
+			if colName == "" || colName == bound || strings.HasSuffix(colName, "."+bound) {
+				names[bound] = struct{}{}
+				return
+			}
 		}
-		if _, ok := tableDef.Name2ColIndex[colName]; ok {
-			names[colName] = struct{}{}
-			return
+		// A dot can be part of a column identifier. Prefer the longest
+		// matching name when recovering a qualified column reference.
+		for {
+			if _, ok := tableDef.Name2ColIndex[colName]; ok {
+				names[colName] = struct{}{}
+				return
+			}
+			_, suffix, qualified := strings.Cut(colName, ".")
+			if !qualified {
+				break
+			}
+			colName = suffix
 		}
-		if e.Col.ColPos >= 0 && int(e.Col.ColPos) < len(tableDef.Cols) {
-			names[tableDef.Cols[e.Col.ColPos].Name] = struct{}{}
+		if pos >= 0 && int(pos) < len(tableDef.Cols) {
+			names[tableDef.Cols[pos].Name] = struct{}{}
 		}
 	case *plan.Expr_F:
 		for _, arg := range e.F.Args {

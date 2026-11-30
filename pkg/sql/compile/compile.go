@@ -259,7 +259,6 @@ func (c *Compile) Release() {
 	c.SetSchedulingTraceRecorder(nil)
 	if c.proc != nil {
 		c.proc.ResetQueryContext()
-		c.proc.ResetCloneTxnOperator()
 		// Compile owns the immutable binding. Process only carries it while this
 		// execution is active; leaving it behind can contaminate a later lock
 		// caller that has no compiled plan.
@@ -362,7 +361,6 @@ func (c *Compile) Reset(proc *process.Process, startAt time.Time, fill func(*bat
 	}
 	// clean up the process for a new query.
 	proc.ResetQueryContext()
-	proc.ResetCloneTxnOperator()
 	c.proc = proc
 	c.sequenceState = captureSequenceStatementState(proc)
 	// Per-statement tier-2 retry state (see NewCompile): a pooled Compile

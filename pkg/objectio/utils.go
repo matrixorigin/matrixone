@@ -21,6 +21,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/util"
@@ -170,6 +171,30 @@ func ConstructRowidColumnTo(
 	}
 	for i := uint32(0); i < length; i++ {
 		rid := NewRowid(id, start+i)
+		if err = vector.AppendFixed(vec, rid, false, mp); err != nil {
+			break
+		}
+	}
+	if err != nil {
+		vec.Free(mp)
+	}
+	return
+}
+
+// ConstructRowidColumnToWithMask appends the rowids of the rows set in mask,
+// in row order.
+func ConstructRowidColumnToWithMask(
+	vec *vector.Vector,
+	id *Blockid,
+	mask *bitmap.Bitmap,
+	mp *mpool.MPool,
+) (err error) {
+	if err = vec.PreExtend(mask.Count(), mp); err != nil {
+		return
+	}
+	itr := mask.IteratorValue()
+	for itr.HasNext() {
+		rid := NewRowid(id, uint32(itr.Next()))
 		if err = vector.AppendFixed(vec, rid, false, mp); err != nil {
 			break
 		}

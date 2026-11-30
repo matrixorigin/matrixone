@@ -177,7 +177,7 @@ func pythonUdfRetType(parameters []types.Type) types.Type {
 // rejectPythonJSONPlan is kept as the explicit stale-plan boundary for the
 // historical overload id. Long-term execution enters through the typed
 // RoutineCall field and ExternalRoutineEval.
-func rejectPythonJSONPlan(_ []*vector.Vector, _ vector.FunctionResultWrapper, _ *process.Process, _ int, _ *FunctionSelectList) error {
+func rejectPythonJSONPlan(_ []*vector.Vector, _ vector.FunctionResultWrapper, _ *process.Process, _ int) error {
 	return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: Python JSON plan execution is not supported; reprepare the statement")
 }
 

@@ -26,6 +26,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
@@ -44,7 +45,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 )
 
-func LinearSearchOffsetByValFactory(pk *vector.Vector) func(*vector.Vector) []int64 {
+func LinearSearchOffsetByValFactory(pk *vector.Vector) vector.SearchFunc {
 	if !vector.SupportsAny(pk.GetType().Oid) {
 		panic(moerr.NewInternalErrorNoCtxf("%s not supported", pk.GetType().String()))
 	}
@@ -52,14 +53,12 @@ func LinearSearchOffsetByValFactory(pk *vector.Vector) func(*vector.Vector) []in
 	for i := 0; i < pk.Length(); i++ {
 		mp[vector.RowKey(pk, i)] = true
 	}
-	return func(vec *vector.Vector) []int64 {
-		var sels []int64
+	return func(vec *vector.Vector, out *bitmap.Bitmap) {
 		for i := 0; i < vec.Length(); i++ {
 			if mp[vector.RowKey(vec, i)] {
-				sels = append(sels, int64(i))
+				out.Add(uint64(i))
 			}
 		}
-		return sels
 	}
 }
 
@@ -509,7 +508,7 @@ func fillTsVecForSysTableQueryBatchWithAppend(bat *batch.Batch, ts types.TS, m *
 //	[blk0-0, blk0-1, blk0-2, blk0-3, blk0-4]
 //	[1, 2, 3, 4, 5]
 //
-// toDeleteOffsets: [1, 3]
+// toDeleteOffsets: [1, 3], in any order, possibly repeated
 // result:
 //
 //	[blk0-0, blk0-1, blk0-2]
@@ -519,7 +518,14 @@ func shrinkBatchWithRowids(
 	toDeleteOffsets []int64,
 	mp *mpool.MPool,
 ) error {
-	if err := bat.Shrink(toDeleteOffsets, true, mp); err != nil {
+	// The offsets may be unordered and repeat; the mask takes each row once.
+	var dels bitmap.Bitmap
+	dels.Init(mp)
+	defer dels.Free()
+	if err := dels.InitWithRows(int64(bat.RowCount()), toDeleteOffsets, mp); err != nil {
+		return err
+	}
+	if err := bat.ShrinkByMask(&dels, true, 0, mp); err != nil {
 		return err
 	}
 	if bat.RowCount() == 0 {

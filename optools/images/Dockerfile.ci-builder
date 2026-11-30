@@ -66,9 +66,10 @@ ENV GOMODCACHE=/home/runner/go/pkg/mod
 #
 # Flavor 1: race + matrixone_test, as optools/run_ut.sh compiles for the UT
 # job in ci.yaml.
+ENV CI_RACE_GCFLAGS=all=-dwarf=false
 RUN if CGO_CFLAGS="-I${PWD}/cgo -I${PWD}/thirdparties/install/include" \
       CGO_LDFLAGS="-Wl,-rpath,${PWD}/thirdparties/install/lib:${PWD}/cgo -L${PWD}/thirdparties/install/lib -L${PWD}/cgo -lmo -lusearch_c -lm" \
-      go test -mod=readonly -short -race -tags matrixone_test -vet=off -exec /bin/true ./...; then \
+      go test -mod=readonly -short -race -tags matrixone_test -vet=off -gcflags="$CI_RACE_GCFLAGS" -exec /bin/true ./...; then \
       echo "warm-race=ok" >> /mo-prebuilt/warm-status; \
     else \
       echo "warm-race=FAILED" >> /mo-prebuilt/warm-status; \
@@ -109,8 +110,8 @@ RUN set -eu; \
     coverage=$(sed -n 's/^warm-coverage=//p' /mo-prebuilt/warm-status); \
     case "$race" in ok|FAILED) ;; *) exit 1 ;; esac; \
     case "$coverage" in ok|FAILED) ;; *) exit 1 ;; esac; \
-    printf '{"schema":2,"profile":"host-ut-v1","checkout":"/home/runner/_work/matrixone/matrixone","go_env":%s,"flavors":{"race":"%s","coverage":"%s"},"race_contract":"readonly-short-matrixone_test-vetoff-race-v1","coverage_contract":"short-matrixone_test-vetoff-covermode-set-filter-driver-aoe-memEngine-catalog-v1"}\n' \
-      "$go_env" "$race" "$coverage" > /mo-prebuilt/go-cache-manifest.json
+    printf '{"schema":2,"profile":"host-ut-v1","checkout":"/home/runner/_work/matrixone/matrixone","go_env":%s,"flavors":{"race":"%s","coverage":"%s"},"race_contract":"readonly-short-matrixone_test-vetoff-race-v1","race_gcflags":"%s","coverage_contract":"short-matrixone_test-vetoff-covermode-set-filter-driver-aoe-memEngine-catalog-v1"}\n' \
+      "$go_env" "$race" "$coverage" "$CI_RACE_GCFLAGS" > /mo-prebuilt/go-cache-manifest.json
 
 # Fingerprint the native inputs the prebuilt thirdparties were produced
 # from. Consumers restore thirdparties/install only on an exact match, so a

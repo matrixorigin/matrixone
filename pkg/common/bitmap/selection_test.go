@@ -15,6 +15,7 @@
 package bitmap
 
 import (
+	"math"
 	"math/rand"
 	"testing"
 
@@ -274,4 +275,125 @@ func BenchmarkInitDeposit(b *testing.B) {
 	bm.Free()
 	base.Free()
 	sel.Free()
+}
+
+// OrShifted against a per-row model, with views as sources, unaligned source
+// and destination starts, ranges past the source's length, and growth.
+func TestOrShifted(t *testing.T) {
+	mp := mpool.MustNewZero()
+	rng := rand.New(rand.NewSource(11))
+	for iter := 0; iter < 3000; iter++ {
+		srcRows := randomBools(rng, rng.Intn(300), rng.Float64())
+		dstLen := rng.Intn(300)
+		dstRows := randomBools(rng, dstLen, rng.Float64()*0.3)
+		src := rng.Intn(len(srcRows) + 70)
+		dst := rng.Intn(dstLen + 140)
+		cnt := rng.Intn(300)
+
+		b, freeB := selMaybeView(t, rng, srcRows, mp)
+		n := selOwnedFrom(t, dstRows, mp)
+		require.NoError(t, n.OrShifted(b, src, dst, cnt))
+
+		wantLen := dstLen
+		if cnt > 0 && dst+cnt > wantLen {
+			wantLen = dst + cnt
+		}
+		want := make([]bool, wantLen)
+		copy(want, dstRows)
+		for k := 0; k < cnt; k++ {
+			if s := src + k; s < len(srcRows) && srcRows[s] {
+				want[dst+k] = true
+			}
+		}
+		requireSelRows(t, want, n)
+		n.Free()
+		freeB()
+	}
+	require.Zero(t, mp.CurrNB())
+}
+
+func TestAndNotAndFirst(t *testing.T) {
+	mp := mpool.MustNewZero()
+	r := rand.New(rand.NewSource(7))
+	for iter := 0; iter < 500; iter++ {
+		n := int64(1 + r.Intn(700))
+		var a, b Bitmap
+		require.NoError(t, a.InitWithSize(n, mp))
+		require.NoError(t, b.InitWithSize(int64(r.Intn(int(n)+64)), mp))
+		want := map[uint64]bool{}
+		da, db := r.Float64(), r.Float64()
+		for i := uint64(0); i < uint64(n); i++ {
+			if r.Float64() < da {
+				a.Add(i)
+				want[i] = true
+			}
+		}
+		for i := uint64(0); i < uint64(b.Len()); i++ {
+			if r.Float64() < db {
+				b.Add(i)
+				delete(want, i)
+			}
+		}
+		// other may be a read-only view of b.
+		other := &b
+		var view Bitmap
+		if iter%3 == 0 && b.Len() > 1 {
+			view.InitView(&b, 1, b.Len())
+			other = &view
+			// rows of b's row 0 are not in the view; shift the model.
+			want = map[uint64]bool{}
+			for i := uint64(0); i < uint64(n); i++ {
+				if a.Contains(i) && !(i+1 < uint64(b.Len()) && b.Contains(i+1)) {
+					want[i] = true
+				}
+			}
+		}
+		a.AndNot(other)
+		require.Equal(t, len(want), a.Count(), "iter %d", iter)
+		first, ok := a.First()
+		require.Equal(t, len(want) > 0, ok)
+		lowest := uint64(math.MaxUint64)
+		for i := uint64(0); i < uint64(n); i++ {
+			require.Equal(t, want[i], a.Contains(i), "iter %d row %d", iter, i)
+			if want[i] && i < lowest {
+				lowest = i
+			}
+		}
+		if ok {
+			require.Equal(t, lowest, first)
+		}
+		a.Free()
+		b.Free()
+		view.Free()
+	}
+	require.Zero(t, mp.CurrNB())
+}
+
+// OrWord sets a word's bits on top of the rows already set, and keeps the
+// set-row count.
+func TestOrWord(t *testing.T) {
+	mp := mpool.MustNewZero()
+	rng := rand.New(rand.NewSource(12))
+	for iter := 0; iter < 500; iter++ {
+		length := 1 + rng.Intn(300)
+		rows := randomBools(rng, length, rng.Float64()*0.3)
+		n := selOwnedFrom(t, rows, mp)
+		i := rng.Intn((length + 63) / 64)
+		mask := rng.Uint64()
+		if rem := length - 64*i; rem < 64 {
+			mask &= uint64(1)<<rem - 1
+		}
+		n.OrWord(i, mask)
+		want := 0
+		for r := 0; r < length; r++ {
+			set := rows[r] || (r/64 == i && mask>>(r%64)&1 != 0)
+			require.Equal(t, set, n.Contains(uint64(r)), "row %d", r)
+			if set {
+				want++
+			}
+		}
+		require.Equal(t, want, n.Count())
+		n.Free()
+	}
+	require.Zero(t, mp.CurrNB())
 }

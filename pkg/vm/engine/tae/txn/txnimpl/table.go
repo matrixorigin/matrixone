@@ -632,11 +632,6 @@ func (tbl *txnTable) TransferDeletes(
 		tbl.transferChanged = true
 	}
 	if !transferd.IsEmpty() {
-		dels := make([]int64, 0, transferd.Count())
-		transferd.Foreach(func(i uint64) bool {
-			dels = append(dels, int64(i))
-			return true
-		})
 		for i, attr := range deletes.Attrs {
 			// Skip the rowid column.
 			// The rowid column is always empty in the delete node.
@@ -644,7 +639,7 @@ func (tbl *txnTable) TransferDeletes(
 				continue
 			}
 			vec := deletes.Vecs[i]
-			if err = vec.Shrink(dels, true, vec.MPool()); err != nil {
+			if err = vec.ShrinkByMask(transferd.GetBitmap(), true, 0, vec.MPool()); err != nil {
 				return
 			}
 		}
