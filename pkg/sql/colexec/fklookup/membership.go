@@ -198,7 +198,7 @@ func (p *Membership) build(proc *process.Process) (retErr error) {
 		} else {
 			width += t.TypeLen()
 		}
-		rejectNaN = rejectNaN || t == types.T_float32 || t == types.T_float64 || t.IsArrayRelate()
+		rejectNaN = rejectNaN || hashmap.KeyNeedsNaNCheck(t)
 	}
 	var err error
 	p.index, err = hashbuild.NewAccountedEmptyJoinMap(width, rejectNaN, p.account, proc.Mp())

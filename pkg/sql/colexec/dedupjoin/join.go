@@ -620,8 +620,8 @@ func (ctr *container) appendBuildSelectionRow(
 	return nil
 }
 
-func (ap *DedupJoin) replaysUnmatchedGroups() bool {
-	return ap.EmitActionRows || ap.CheckInsertFK
+func (dedupJoin *DedupJoin) replaysUnmatchedGroups() bool {
+	return dedupJoin.EmitActionRows || dedupJoin.CheckInsertFK
 }
 
 // Only INSERT proposals can establish a new PK group. Once a row is admitted

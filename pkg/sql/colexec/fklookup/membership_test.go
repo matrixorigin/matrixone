@@ -17,6 +17,7 @@ package fklookup
 import (
 	"bytes"
 	"context"
+	"math"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -114,6 +115,40 @@ func TestMembershipLifetime(t *testing.T) {
 	}
 	require.Equal(t, 1, scans)
 	require.Less(t, points, input.RowCount())
+}
+
+func TestFloatMembershipUsesJoinEquality(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	registry, err := mpool.NewAllocationAccountRegistry(1, 64)
+	require.NoError(t, err)
+	account, err := registry.Open(32 << 20)
+	require.NoError(t, err)
+
+	parent := batch.NewWithSize(1)
+	parent.Vecs[0] = testutil.MakeFloat64Vector([]float64{0, math.NaN()}, nil, proc.Mp())
+	parent.SetRowCount(2)
+	defer parent.Clean(proc.Mp())
+	child := batch.NewWithSize(1)
+	child.Vecs[0] = testutil.MakeFloat64Vector([]float64{math.Copysign(0, -1), math.NaN()}, nil, proc.Mp())
+	child.SetRowCount(2)
+	defer child.Clean(proc.Mp())
+
+	key := &plan.Expr{Typ: plan.Type{Id: int32(types.T_float64)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{}}}
+	cols := []int32{0}
+	p := Membership{account: account, allocation: proc.Mp(), Constraint: &Constraint{
+		ParentKeys: []*plan.Expr{key}, ChildKeys: []*plan.Expr{key},
+		Visit: func(_ *process.Process, _ *mpool.MPool, _ *mpool.AllocationAccount, _ *vector.Vector, visit func(*batch.Batch) error) error {
+			return visit(parent)
+		},
+	}}
+	defer p.Free()
+	found, err := p.Lookup(proc, child, 0, cols)
+	require.NoError(t, err)
+	require.True(t, found, "-0 must match +0")
+	found, err = p.Lookup(proc, child, 1, cols)
+	require.NoError(t, err)
+	require.False(t, found, "NaN must not match itself")
 }
 
 func TestPointFilterCarriesOnlyTheRequestedString(t *testing.T) {
