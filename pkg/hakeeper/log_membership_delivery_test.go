@@ -406,3 +406,27 @@ func TestDeliveredStopSuppressesSameBatchStart(t *testing.T) {
 	require.Empty(t, s.state.LogState.Shards[1].ReplicaStoreIncarnations,
 		"the suppressed Start must not bind a disk incarnation")
 }
+
+func TestDeliveredRemovalSuppressesSameBatchStart(t *testing.T) {
+	s := NewStateMachine(0, 1).(*stateMachine)
+	s.state.CommandDeliveryEnabled = true
+	s.state.LogState.Shards[1] = pb.LogShardInfo{ShardID: 1, Epoch: 7,
+		Replicas: map[uint64]string{2: "b"}}
+	hb := pb.LogStoreHeartbeat{UUID: "b", StoreIncarnation: "disk-1", CommandDeliverySupported: true}
+	membershipHeartbeat(t, s, hb, false)
+	start := pb.ScheduleCommand{UUID: "b", ServiceType: pb.LogService,
+		ConfigChange: &pb.ConfigChange{ChangeType: pb.StartReplica,
+			Replica: pb.Replica{UUID: "b", ShardID: 1, ReplicaID: 2, Epoch: 7}}}
+	remove := pb.ScheduleCommand{UUID: "b", ServiceType: pb.LogService,
+		ConfigChange: &pb.ConfigChange{ChangeType: pb.RemoveReplica,
+			Replica: pb.Replica{UUID: "b", ShardID: 1, ReplicaID: 2, Epoch: 7}}}
+	unhappyQueue(t, s, start, remove)
+	require.Equal(t, []pb.ScheduleCommand{start, remove}, s.state.ScheduleCommands["b"].Commands,
+		"the removal must retain Start until delivery")
+	delivered := membershipHeartbeat(t, s, hb, false)
+	require.Equal(t, []pb.ScheduleCommand{remove}, delivered.Commands)
+	require.Len(t, delivered.CommandIDs, 1)
+	require.NotContains(t, s.state.ScheduleCommands, "b")
+	require.Empty(t, s.state.LogState.Shards[1].ReplicaStoreIncarnations,
+		"the suppressed Start must not bind a disk incarnation")
+}

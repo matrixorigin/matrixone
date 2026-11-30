@@ -576,6 +576,12 @@ func (s *stateMachine) handleUpdateCommandsCmd(cmd []byte) sm.Result {
 				continue
 			}
 		}
+		// Stop/Kill fence an earlier Start as soon as they are admitted.
+		// Membership removals can become stale before delivery, so defer
+		// their fence until the heartbeat-time membership guard accepts them.
+		if isLogTerminalCommand(c) && !isLogMembershipRemoval(c) {
+			s.discardSupersededLogStarts(c)
+		}
 		if c.Bootstrapping {
 			s.handleSetStateCmd(GetSetStateCmd(pb.HAKeeperBootstrapCommandsReceived))
 		}
@@ -644,6 +650,14 @@ func isLogTerminalCommand(command pb.ScheduleCommand) bool {
 	default:
 		return false
 	}
+}
+
+func isLogMembershipRemoval(command pb.ScheduleCommand) bool {
+	if command.ServiceType != pb.LogService || command.ConfigChange == nil {
+		return false
+	}
+	return command.ConfigChange.ChangeType == pb.RemoveReplica ||
+		command.ConfigChange.ChangeType == pb.RemoveNonVotingReplica
 }
 
 func logTerminalSupersedesStart(command, pending pb.ScheduleCommand) bool {
@@ -879,7 +893,7 @@ func (s *stateMachine) getCommandBatchFiltered(
 		}
 		deliver := make([]pb.ScheduleCommand, 0, len(batch.Commands))
 		pending := make([]pb.ScheduleCommand, 0, len(batch.Commands))
-		var deliveredTerminals []pb.ScheduleCommand
+		var deliveredRemovals []pb.ScheduleCommand
 		var deliverIDs, pendingIDs []pb.ScheduleCommandID
 		if len(batch.CommandIDs) == len(batch.Commands) {
 			deliverIDs = make([]pb.ScheduleCommandID, 0, len(batch.CommandIDs))
@@ -926,8 +940,8 @@ func (s *stateMachine) getCommandBatchFiltered(
 			}
 			if allowed {
 				deliver = append(deliver, delivery)
-				if isLogTerminalCommand(cmd) {
-					deliveredTerminals = append(deliveredTerminals, cmd)
+				if isLogMembershipRemoval(cmd) {
+					deliveredRemovals = append(deliveredRemovals, cmd)
 				}
 				if deliverIDs != nil {
 					deliverIDs = append(deliverIDs, batch.CommandIDs[i])
@@ -940,10 +954,10 @@ func (s *stateMachine) getCommandBatchFiltered(
 				}
 			}
 		}
-		// A terminal command can be rejected by the heartbeat-time membership
-		// guard after admission. Revoke a retained Start only for terminals that
-		// passed delivery, and do not return a superseded Start in the same batch.
-		if len(deliveredTerminals) > 0 {
+		// A removal can be rejected by the heartbeat-time membership guard
+		// after admission. Revoke a retained Start only for removals that
+		// passed delivery, including a Start in the same batch.
+		if len(deliveredRemovals) > 0 {
 			kept := deliver[:0]
 			var keptIDs []pb.ScheduleCommandID
 			if deliverIDs != nil {
@@ -951,7 +965,7 @@ func (s *stateMachine) getCommandBatchFiltered(
 			}
 			for i, cmd := range deliver {
 				superseded := false
-				for _, terminal := range deliveredTerminals {
+				for _, terminal := range deliveredRemovals {
 					if logTerminalSupersedesStart(terminal, cmd) {
 						superseded = true
 						break
@@ -978,7 +992,7 @@ func (s *stateMachine) getCommandBatchFiltered(
 			retained.CommandIDs = pendingIDs
 			s.state.ScheduleCommands[uuid] = retained
 		}
-		for _, terminal := range deliveredTerminals {
+		for _, terminal := range deliveredRemovals {
 			s.discardSupersededLogStarts(terminal)
 		}
 
