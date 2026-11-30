@@ -141,7 +141,7 @@ jobs:
       contents: read
       actions: write
     # Updating this pin on main rolls out Coverage to eligible main and 4.2-dev PRs together.
-    uses: matrixorigin/CI/.github/workflows/coverage-ut.yaml@d1dd33c68b25d1c57f0b4d154de98a6f9dbc711d
+    uses: matrixorigin/CI/.github/workflows/coverage-ut.yaml@b1516cf9a12017cf5e763036dc42fdbca881d661
     with:
       bvt_generation: ${{ needs.preflight.outputs.generation }}
       enable_4_2_dev: ${{ github.base_ref == '4.2-dev' }}
