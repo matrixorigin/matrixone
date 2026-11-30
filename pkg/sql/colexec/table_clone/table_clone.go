@@ -373,6 +373,7 @@ func clone(
 	var (
 		err error
 	)
+	metaReader := reader.(*disttae.TableMetaReader)
 
 	if writeRows {
 		reader.(*disttae.TableMetaReader).UseCloneRowWrites(dstCtx, dstRel)
@@ -426,7 +427,7 @@ func clone(
 
 	// copy data
 	{
-		if _, err = reader.Read(srcCtx, nil, nil, mp, dataObjBat); err != nil {
+		if _, err = metaReader.ReadForClone(srcCtx, mp, dataObjBat); err != nil {
 			return err
 		}
 
@@ -443,7 +444,7 @@ func clone(
 
 	// copy tombstone
 	{
-		if _, err = reader.Read(srcCtx, nil, nil, mp, tombstoneObjBat); err != nil {
+		if _, err = metaReader.ReadForClone(srcCtx, mp, tombstoneObjBat); err != nil {
 			return err
 		}
 
@@ -458,7 +459,7 @@ func clone(
 		}
 	}
 
-	return nil
+	return metaReader.FlushCloneTail(dstCtx, dstRel)
 }
 
 func (tc *TableClone) Call(proc *process.Process) (vm.CallResult, error) {

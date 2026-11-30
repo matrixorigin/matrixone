@@ -253,6 +253,34 @@ func TestTableMetaReaderMaterializesAppendableVisibility(t *testing.T) {
 	}
 	require.Equal(t, []int64{2, 3}, live)
 
+	t.Run("transaction tail preserves appendable visibility", func(t *testing.T) {
+		reader := &TableMetaReader{table: tbl, fs: fs, snapshot: types.BuildTS(2, 0),
+			txnOffset: len(txn.writes), pState: state, sinkerOption: txn.SinkerCapacityOption()}
+		defer reader.Close()
+		data := colexec.AllocCNS3ResultBat(false, mp)
+		defer data.Clean(mp)
+		_, err := reader.ReadForClone(ctx, mp, data)
+		require.NoError(t, err)
+		keys := make([]int64, 0, 1)
+		for _, bat := range reader.cloneTail.data {
+			keys = append(keys, vector.MustFixedColWithTypeCheck[int64](bat.Vecs[0])...)
+		}
+		require.Equal(t, []int64{2}, keys, "future and deleted appendable rows must not enter the transaction tail")
+		for i := range data.RowCount() {
+			stats := objectio.ObjectStats(data.Vecs[1].GetBytesAt(i))
+			require.Equal(t, shared.ObjectName(), stats.ObjectName(), "the immutable source remains a reference")
+		}
+		tombstones := colexec.AllocCNS3ResultBat(true, mp)
+		defer tombstones.Clean(mp)
+		_, err = reader.ReadForClone(ctx, mp, tombstones)
+		require.NoError(t, err)
+		ids := make([]types.Rowid, 0, 2)
+		for _, bat := range reader.cloneTail.tombstones {
+			ids = append(ids, vector.MustFixedColWithTypeCheck[types.Rowid](bat.Vecs[0])...)
+		}
+		require.ElementsMatch(t, []types.Rowid{id, sharedID}, ids)
+	})
+
 	// Fail the actual mixed-object collection after the replacement object is
 	// persisted. The already committed shared source must survive cleanup.
 	fs.armPostPersistFailure(func() bool { return true })

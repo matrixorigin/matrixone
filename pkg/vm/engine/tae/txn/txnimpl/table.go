@@ -2285,6 +2285,14 @@ func (tbl *txnTable) DeleteByPhyAddrKeys(
 	}
 	rowIDs := vector.MustFixedColNoTypeCheck[types.Rowid](rowIDVec)
 	for _, rowID := range rowIDs {
+		// Imported metadata is still in this table's workspace, not the
+		// catalog. Deletes of these transaction-owned objects need no WAR
+		// dependency; every other object still requires the catalog check.
+		if space := tbl.dataTable.tableSpace; space != nil {
+			if _, pending := space.statsMap[objectio.ObjectNameShort(*rowID.BorrowObjectID())]; pending {
+				continue
+			}
+		}
 		obj, err := tbl.store.warChecker.CacheGet(
 			tbl.entry.GetDB().ID,
 			tbl.GetID(), rowID.BorrowObjectID(),

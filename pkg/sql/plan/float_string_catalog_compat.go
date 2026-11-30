@@ -45,7 +45,7 @@ func MigrateLegacyFloatStringTableDef(ctx CompilerContext, def *planpb.TableDef)
 	// This repair may fold stored DEFAULT expressions. A bind-only view probe
 	// needs the relation's column types, not rewritten execution expressions;
 	// the later ordinary compilation performs the repair as usual.
-	if defines.IsIndexMaintenanceViewBinding(ctx.GetContext()) {
+	if defines.IsNoEvaluationViewBinding(ctx.GetContext()) {
 		return nil
 	}
 	var budget *tableDumpBindingBudget

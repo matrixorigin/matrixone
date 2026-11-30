@@ -94,28 +94,35 @@ func TestCloneDatabaseForeignKeySourceInventory(t *testing.T) {
 		}
 
 		t.Run("owner panic rolls back and permits retry", func(t *testing.T) {
-			defer func() {
-				cleanupCtx, cancel := context.WithTimeout(context.Background(), time.Minute)
-				defer cancel()
-				_, err := conn.ExecContext(cleanupCtx, "drop database if exists "+target)
-				assert.NoError(t, err)
-			}()
-			var fired atomic.Bool
-			var cloneErr error
-			func() {
-				restore := frontend.SetLifecycleAdmissionLockEventHookForTest(func(label string, acquired bool) {
-					if !acquired && strings.HasPrefix(label, "mo_tables#") && strings.HasSuffix(label, "#Exclusive") && fired.CompareAndSwap(false, true) {
-						panic("injected clone owner panic")
-					}
+			for _, entry := range []struct{ name, sql string }{
+				{"plain clone", "create database " + target + " clone " + source},
+				{"data branch", "data branch create database " + target + " from " + source},
+			} {
+				t.Run(entry.name, func(t *testing.T) {
+					defer func() {
+						cleanupCtx, cancel := context.WithTimeout(context.Background(), time.Minute)
+						defer cancel()
+						_, err := conn.ExecContext(cleanupCtx, "drop database if exists "+target)
+						assert.NoError(t, err)
+					}()
+					var fired atomic.Bool
+					var cloneErr error
+					func() {
+						restore := frontend.SetLifecycleAdmissionLockEventHookForTest(func(label string, acquired bool) {
+							if !acquired && strings.HasPrefix(label, "mo_tables#") && strings.HasSuffix(label, "#Exclusive") && fired.CompareAndSwap(false, true) {
+								panic("injected clone owner panic")
+							}
+						})
+						defer restore()
+						_, cloneErr = conn.ExecContext(ctx, entry.sql)
+					}()
+					require.True(t, fired.Load(), "the private clone must reach target-table admission")
+					require.ErrorContains(t, cloneErr, "injected clone owner panic")
+					count(t, "select count(*) from mo_catalog.mo_database where datname='"+target+"'", 0)
+					exec(t, entry.sql)
+					count(t, "select count(*) from "+target+".native_index where id=1 and score=7", 1)
 				})
-				defer restore()
-				_, cloneErr = conn.ExecContext(ctx, "create database "+target+" clone "+source)
-			}()
-			require.True(t, fired.Load(), "the private clone must reach target-table admission")
-			require.ErrorContains(t, cloneErr, "injected clone owner panic")
-			count(t, "select count(*) from mo_catalog.mo_database where datname='"+target+"'", 0)
-			exec(t, "create database "+target+" clone "+source)
-			count(t, "select count(*) from "+target+".native_index where id=1 and score=7", 1)
+			}
 		})
 
 		t.Run("hidden allocator keeps user auto increment independent", func(t *testing.T) {
@@ -239,20 +246,26 @@ func TestCloneDatabaseForeignKeySourceInventory(t *testing.T) {
 		t.Run("target binds a preexisting forward reference", func(t *testing.T) {
 			exec(t, "create table "+source+".plain (id int primary key)")
 			exec(t, "insert into "+source+".plain values (1)")
-			exec(t, "create database "+external)
-			exec(t, "set foreign_key_checks = 0")
-			exec(t, "create table "+external+".child (id int primary key, parent_id int, "+
-				"constraint fk_external_plain foreign key (parent_id) references "+target+".plain(id))")
-			exec(t, "set foreign_key_checks = 1")
+			for _, cloneSQL := range []string{
+				"create database " + target + " clone " + source,
+				"data branch create database " + target + " from " + source,
+			} {
+				exec(t, "create database "+external)
+				exec(t, "set foreign_key_checks = 0")
+				exec(t, "create table "+external+".child (id int primary key, parent_id int, "+
+					"constraint fk_external_plain foreign key (parent_id) references "+target+".plain(id))")
+				exec(t, "set foreign_key_checks = 1")
 
-			exec(t, "create database "+target+" clone "+source)
-			exec(t, "insert into "+external+".child values (1,1)")
-			_, err := conn.ExecContext(ctx, "insert into "+external+".child values (2,999)")
-			require.ErrorContains(t, err, "foreign key constraint fails")
-			_, err = conn.ExecContext(ctx, "delete from "+target+".plain where id=1")
-			require.ErrorContains(t, err, "foreign key constraint fails")
-			exec(t, "drop database "+external)
-			exec(t, "drop database "+target)
+				exec(t, cloneSQL)
+				exec(t, "insert into "+external+".child values (1,1)")
+				_, err := conn.ExecContext(ctx, "insert into "+external+".child values (2,999)")
+				require.ErrorContains(t, err, "foreign key constraint fails")
+				_, err = conn.ExecContext(ctx, "delete from "+target+".plain where id=1")
+				require.ErrorContains(t, err, "foreign key constraint fails")
+				exec(t, "drop database "+external)
+				exec(t, "drop database "+target)
+			}
+
 		})
 
 		t.Run("shared objects and the mutable tail keep the source snapshot", func(t *testing.T) {
