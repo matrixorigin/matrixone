@@ -10387,7 +10387,7 @@ func (builder *QueryBuilder) buildTableFunction(tbl *tree.TableFunction, ctx *Bi
 			nodeId, err = builder.buildFullTextIndexTokenize(tbl, ctx, exprs, nil, inputNodeID)
 		case "stage_list":
 			nodeId, err = builder.buildStageList(tbl, ctx, exprs, nil)
-		case "moplugin_table":
+		case tree.MOPluginTableName:
 			nodeId, err = builder.buildPluginExec(tbl, ctx, exprs, nil)
 		case "parse_jsonl_data":
 			nodeId, err = builder.buildParseJsonlData(tbl, ctx, exprs, nil)
@@ -10395,7 +10395,7 @@ func (builder *QueryBuilder) buildTableFunction(tbl *tree.TableFunction, ctx *Bi
 			nodeId, err = builder.buildParseJsonlFile(tbl, ctx, exprs, nil)
 		case "esql_tvf":
 			nodeId, err = builder.buildEsqlTvf(tbl, ctx, exprs, nil)
-		case "sql_tvf":
+		case tree.SQLTVFName:
 			nodeId, err = builder.buildSqlTvf(tbl, ctx, exprs, nil)
 		case "table_stats":
 			nodeId = builder.buildTableStats(tbl, ctx, exprs, nil)

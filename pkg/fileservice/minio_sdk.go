@@ -74,7 +74,7 @@ func NewMinioSDK(
 	perfCounterSets []*perfcounter.CounterSet,
 ) (*MinioSDK, error) {
 
-	if err := args.validate(); err != nil {
+	if err := args.validate(ctx); err != nil {
 		return nil, err
 	}
 

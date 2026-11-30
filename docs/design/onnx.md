@@ -28,6 +28,12 @@ database should start normally.
 For each sql query calling `onnx_run`, the colexec should try to cache a onnx session, and reuse the session to evaluate model on each
 input.  The session should be closed when the function expression is Released. 
 
+For statements using `max_execution_time`, each CN admits one native
+constructor per `GOMAXPROCS` unit. An abandoned build keeps its permit until
+it finishes and releases any unclaimed session. On successful handoff, the
+expression caches and closes its session as usual after inference has returned.
+Native destruction runs inline and has no separate cancellation mechanism.
+
 ## Test
 
 Convert the examples in [onnxruntime go examples](https://github.com/yalue/onnxruntime_go_examples) to bvt tests.   

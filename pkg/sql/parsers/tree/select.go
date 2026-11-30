@@ -37,6 +37,12 @@ type Select struct {
 	With           *With
 	Ep             *ExportParam
 	SelectLockInfo *SelectLockInfo
+	// HasLockingRead is set on the enclosing statement when a query block
+	// with a locking clause may be reached, including in a prepared SELECT.
+	HasLockingRead bool
+	// HasExecutionEffectCall records an unqualified, explicitly side-effecting
+	// builtin call in this statement. Binding still decides what will run.
+	HasExecutionEffectCall bool
 }
 
 func (node *Select) Format(ctx *FmtCtx) {

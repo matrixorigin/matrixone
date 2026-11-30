@@ -42,10 +42,12 @@ import (
 
 // S3FS is a FileService implementation backed by S3
 type S3FS struct {
-	name       string
-	storage    ObjectStorage
-	rawStorage ObjectStorage
-	keyPrefix  string
+	sqlReadMode     SQLReadMode
+	sqlReadProvider string
+	name            string
+	storage         ObjectStorage
+	rawStorage      ObjectStorage
+	keyPrefix       string
 
 	memCache    *MemCache
 	diskCache   *DiskCache
@@ -105,6 +107,7 @@ func NewS3FS(
 
 	args.NoDefaultCredentials = args.NoDefaultCredentials || noDefaultCredential || args.callerCredentialsOnly
 
+	backend := selectObjectStorageBackend(args)
 	fs := &S3FS{
 		name:            args.Name,
 		keyPrefix:       args.KeyPrefix,
@@ -114,8 +117,10 @@ func NewS3FS(
 		parallelMode:    args.ParallelMode,
 	}
 
+	fs.sqlReadMode, fs.sqlReadProvider = objectStorageSQLReadSource(backend, args, backend != objectStorageAWS)
+
 	var err error
-	switch selectObjectStorageBackend(args) {
+	switch backend {
 
 	case objectStorageHDFS:
 		// HDFS
@@ -153,10 +158,14 @@ func NewS3FS(
 		}
 
 	default:
-		// AWS SDK
-		fs.storage, err = NewAwsSDKv2(ctx, args, perfCounterSets)
+		storage, err := NewAwsSDKv2(ctx, args, perfCounterSets)
 		if err != nil {
 			return nil, err
+		}
+		fs.storage = storage
+		// Dynamic SQL services already resolved their provider at admission.
+		if !args.callerCredentialsOnly {
+			fs.sqlReadProvider = storage.sqlReadProvider()
 		}
 
 	}
@@ -185,6 +194,7 @@ func NewS3FS(
 	// cache
 	if !noCache {
 		if err := fs.initCaches(ctx, cacheConfig); err != nil {
+			fs.Close(ctx)
 			return nil, err
 		}
 	}
@@ -1016,6 +1026,17 @@ read_s3:
 }
 
 func (s *S3FS) readDiskCache(ctx context.Context, vector *IOVector, fullFileOnly bool) (openedFullFile bool, err error) {
+	// This hook is installed only for a deadline-bound, read-only stream.
+	// Its disk files are closed before the cache returns. Any subsequent
+	// remote cache or object request runs with its normal concurrency.
+	if len(vector.Entries) == 1 && vector.Entries[0].ReadCloserForRead != nil {
+		if release, ok := ctx.Value(sqlDiskCacheReadKey{}).(func()); ok {
+			if release == nil {
+				return false, nil
+			}
+			defer release()
+		}
+	}
 	diskBytes := func() (total int64) {
 		for _, entry := range vector.Entries {
 			if entry.done && entry.fromCache == s.diskCache {
@@ -1714,6 +1735,9 @@ func (s *S3FS) Close(ctx context.Context) {
 	// generation on every Close so a caller can retry with a live context.
 	if s.diskCache != nil {
 		s.diskCache.Close(ctx)
+	}
+	if closer, ok := s.rawStorage.(interface{ Close(context.Context) error }); ok {
+		_ = closer.Close(ctx)
 	}
 }
 

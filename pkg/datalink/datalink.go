@@ -15,12 +15,15 @@
 package datalink
 
 import (
+	"context"
 	"io"
 	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
+	"github.com/matrixorigin/matrixone/pkg/common/async"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/datalink/docx"
 	"github.com/matrixorigin/matrixone/pkg/datalink/pdf"
@@ -28,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/stage"
 	"github.com/matrixorigin/matrixone/pkg/stage/stageutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
+	"golang.org/x/sync/semaphore"
 )
 
 type Datalink struct {
@@ -109,36 +113,113 @@ func validateAsyncPath(path fileservice.Path) error {
 }
 
 func (d Datalink) GetBytes(proc *process.Process) ([]byte, error) {
-	r, err := d.NewReadCloser(proc)
-	if err != nil {
-		return nil, err
-	}
-
-	defer r.Close()
-
-	fileBytes, err := io.ReadAll(r)
-	if err != nil {
-		return nil, err
-	}
-	return fileBytes, nil
+	return d.ReadUpTo(proc, -1)
 }
 
-func (d Datalink) GetPlainText(proc *process.Process) ([]byte, error) {
+// ReadUpTo returns at most limit bytes. A negative limit reads all the input.
+func (d Datalink) ReadUpTo(proc *process.Process, limit int64) ([]byte, error) {
+	// A single unknown-size ReadCloserForRead entry bypasses the S3 disk
+	// cache lookup and cannot publish a cache fill.
+	return readDatalink(proc, d, d.Size >= 0, func(ctx context.Context, fs fileservice.FileService) ([]byte, error) {
+		return d.readBytes(ctx, fs, limit)
+	})
+}
 
-	fileBytes, err := d.GetBytes(proc)
+func (d Datalink) readBytes(ctx context.Context, fs fileservice.FileService, limit int64) (data []byte, err error) {
+	r, err := d.newReadCloser(ctx, fs)
 	if err != nil {
 		return nil, err
 	}
 
-	ext := strings.ToLower(filepath.Ext(d.Url.Path))
-	switch ext {
-	case ".pdf":
-		return pdf.GetPlainText(fileBytes)
-	case ".docx":
-		return docx.GetPlainText(fileBytes)
-	default:
-		return fileBytes, nil
+	defer func() {
+		if closeErr := r.Close(); err == nil {
+			err = closeErr
+			if closeErr != nil {
+				data = nil
+			}
+		}
+	}()
+
+	var reader io.Reader = r
+	if ctx.Done() != nil {
+		reader = datalinkContextReader{ctx: ctx, reader: r}
 	}
+	if limit >= 0 {
+		reader = io.LimitReader(reader, limit)
+	}
+	return io.ReadAll(reader)
+}
+
+type datalinkContextReader struct {
+	ctx    context.Context
+	reader io.Reader
+}
+
+func (r datalinkContextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	n, err := r.reader.Read(p)
+	if ctxErr := r.ctx.Err(); ctxErr != nil {
+		return 0, ctxErr
+	}
+	return n, err
+}
+
+// Document converters may outlive cancellation. A stalled conversion must not
+// reserve an I/O slot or prevent other SQL file reads.
+var documentSlots = semaphore.NewWeighted(int64(perProviderReads))
+
+func (d Datalink) GetPlainText(proc *process.Process) ([]byte, error) {
+	var extract func([]byte) ([]byte, error)
+	switch strings.ToLower(filepath.Ext(d.Url.Path)) {
+	case ".pdf":
+		extract = pdf.GetPlainText
+	case ".docx":
+		extract = docx.GetPlainText
+	default:
+		return d.GetBytes(proc)
+	}
+	ctx := proc.Ctx
+	if process.StatementTimeoutFromContext(ctx) == process.StatementTimeoutNone {
+		data, err := d.GetBytes(proc)
+		if err != nil {
+			return nil, err
+		}
+		return extract(data)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	path, err := d.parsedPath()
+	if err != nil {
+		return nil, err
+	}
+	mode, source := fileservice.SQLReadModeForPath(proc.GetFileService(), d.MoPath, path, d.Size >= 0, true)
+	releaseInput, err := documentInputs.acquire(ctx, mode, source)
+	if err != nil {
+		return nil, err
+	}
+	data, err := readClassifiedDatalink(proc, mode, source, func(ctx context.Context, fs fileservice.FileService) ([]byte, error) {
+		return d.readBytes(ctx, fs, -1)
+	}, releaseInput)
+	if err != nil {
+		return nil, err
+	}
+	if err = documentSlots.Acquire(ctx, 1); err != nil {
+		releaseInput()
+		return nil, err
+	}
+	release := func() {
+		documentSlots.Release(1)
+		releaseInput()
+	}
+	return async.Await(ctx, release, func(ctx context.Context) ([]byte, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return extract(data)
+	}, nil)
 }
 
 func (d Datalink) NewWriter(proc *process.Process) (*fileservice.FileServiceWriter, error) {
@@ -251,16 +332,12 @@ func parseDatalinkRange(u *url.URL) (int64, int64, error) {
 }
 
 func (d Datalink) NewReadCloser(proc *process.Process) (io.ReadCloser, error) {
-	path, err := d.parsedPath()
+	return d.newReadCloser(process.SQLFileAccessContext(proc.Ctx, proc), proc.GetFileService())
+}
+
+func (d Datalink) newReadCloser(ctx context.Context, fs fileservice.FileService) (io.ReadCloser, error) {
+	etl, readPath, release, err := d.openService(ctx, fs)
 	if err != nil {
-		return nil, err
-	}
-	fs := proc.GetFileService()
-	fs, readPath, err := fileservice.GetForETLWithParsedPath(process.SQLFileAccessContext(proc.Ctx, proc), fs, d.MoPath, path)
-	if fs == nil || err != nil {
-		if fs != nil && d.ownsService(path) {
-			fs.Close(proc.Ctx)
-		}
 		return nil, err
 	}
 	var r io.ReadCloser
@@ -274,15 +351,26 @@ func (d Datalink) NewReadCloser(proc *process.Process) (io.ReadCloser, error) {
 			},
 		},
 	}
-	err = fs.Read(proc.Ctx, &vec)
+	err = etl.Read(ctx, &vec)
+	if err == nil {
+		err = ctx.Err()
+	}
 	if err != nil {
-		if d.ownsService(path) {
-			fs.Close(proc.Ctx)
+		if r != nil {
+			_ = r.Close()
+		}
+		vec.Release()
+		if release != nil {
+			release()
 		}
 		return nil, err
 	}
-	if d.ownsService(path) {
-		return fileservice.NewReadCloserWithOwnedFileService(proc.Ctx, r, fs), nil
+	// A disk-cache reader may borrow the entry's allocated data until Close.
+	if vec.Entries[0].Data != nil || vec.Entries[0].CachedData != nil {
+		r = fileservice.NewReadCloserWithCleanup(r, vec.Release)
+	}
+	if release != nil {
+		return fileservice.NewReadCloserWithCleanup(r, release), nil
 	}
 	return r, nil
 }
@@ -291,25 +379,44 @@ func (d Datalink) NewReadCloser(proc *process.Process) (io.ReadCloser, error) {
 // ETL service on every exit path. Configured named services are borrowed and
 // remain owned by the process registry.
 func (d Datalink) StatFile(proc *process.Process) (*fileservice.DirEntry, error) {
-	path, err := d.parsedPath()
+	return readDatalink(proc, d, false, d.statFile)
+}
+
+func (d Datalink) statFile(ctx context.Context, fs fileservice.FileService) (*fileservice.DirEntry, error) {
+	etl, readPath, release, err := d.openService(ctx, fs)
 	if err != nil {
 		return nil, err
 	}
-	fs, readPath, err := fileservice.GetForETLWithParsedPath(process.SQLFileAccessContext(proc.Ctx, proc), proc.GetFileService(), d.MoPath, path)
-	if fs == nil || err != nil {
-		if fs != nil && d.ownsService(path) {
-			fs.Close(proc.Ctx)
-		}
-		return nil, err
+	if release != nil {
+		defer release()
 	}
-	if d.ownsService(path) {
-		defer fs.Close(proc.Ctx)
-	}
-	return fs.StatFile(proc.Ctx, readPath)
+	return etl.StatFile(ctx, readPath)
 }
 
-func (d Datalink) ownsService(path fileservice.Path) bool {
-	return path.Service == "" || len(path.ServiceArguments) > 0
+// Named services belong to their registry. For an owned service, cancellation
+// can interrupt a blocked open or read. The worker always joins that cleanup.
+func (d Datalink) openService(ctx context.Context, fs fileservice.FileService) (fileservice.ETLFileService, string, func(), error) {
+	path, err := d.parsedPath()
+	if err != nil {
+		return nil, "", nil, err
+	}
+	etl, readPath, err := fileservice.GetForETLWithParsedPath(ctx, fs, d.MoPath, path)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	if path.Service != "" && len(path.ServiceArguments) == 0 {
+		return etl, readPath, nil, nil
+	}
+	closeService := func() { etl.Close(context.WithoutCancel(ctx)) }
+	if ctx.Done() == nil {
+		return etl, readPath, closeService, nil
+	}
+	closeOnce := sync.OnceFunc(closeService)
+	stop := context.AfterFunc(ctx, closeOnce)
+	return etl, readPath, func() {
+		stop()
+		closeOnce()
+	}, nil
 }
 
 func (d Datalink) parsedPath() (fileservice.Path, error) {
