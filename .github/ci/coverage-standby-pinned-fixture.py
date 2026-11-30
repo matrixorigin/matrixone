@@ -120,6 +120,7 @@ def exercise():
     # Share the same metadata with the real cleanup controller. Omit the
     # fixture nonce and expose only fields normally visible on the Actions API.
     return dict(parent=parent, runs=runs, jobs=jobs, artifacts=artifacts,
+                placements=dict(site=sorted(standby.CS_SITES), scale_set=sorted(standby.FIRST_CS_POOLS)),
                 retry=dict(child=grant["child"], group=grant["ticket"]["group"],
                            attempt=grant["ticket"]["attempt"], dispatch_count=len(dispatches)))
 
