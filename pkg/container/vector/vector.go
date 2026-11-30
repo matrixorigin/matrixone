@@ -2286,8 +2286,6 @@ func copyBitmapWithinLength(dst, src *nulls.Nulls, length int) {
 // "Storage search results stay lists"). A selection built row by row, or a
 // delete list, is a bitmap and goes through ShrinkByMask.
 func (v *Vector) ShrinkByRows(sels []int64, mp *mpool.MPool) error {
-	assertAscendingSels(sels)
-
 	if v.IsConst() {
 		if v.typ.Oid == types.T_any {
 			if err := v.checkMP(mp); err != nil {
