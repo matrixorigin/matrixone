@@ -2358,3 +2358,71 @@ func TestDeleteByAnotherProcessIsNotSeen(t *testing.T) {
 		}
 	}
 }
+
+// Every grouping of what a read reads from object storage keeps the same rules: bytes its
+// cache published are read from it before any request; an index-object read never takes
+// bytes the table cache holds; and every buffer a read takes is charged to the server's
+// memory and freed when the read ends, the reads holding one unit of memory reading
+// through files.
+func TestReadRulesOnEveryGrouping(t *testing.T) {
+	const size = 300 << 10
+	type grouping struct {
+		name    string
+		policy  Policy
+		entries []IOEntry
+		window  bool
+	}
+	groupings := []grouping{
+		{name: "envelope", policy: SkipFullFilePreloads | SkipMemoryCache,
+			entries: []IOEntry{{Offset: 100 << 10, Size: 4 << 10}, {Offset: 104 << 10, Size: 4 << 10}}},
+		{name: "per_entry", policy: ExactColumnsRead | SkipMemoryCache,
+			entries: []IOEntry{{Offset: 10 << 10, Size: 4 << 10}, {Offset: 250 << 10, Size: 4 << 10}}},
+		{name: "window", policy: SkipFullFilePreloads | SkipMemoryCache, window: true,
+			entries: []IOEntry{{Offset: 200 << 10, Size: 4 << 10}}},
+		{name: "whole", policy: SkipMemoryCache,
+			entries: []IOEntry{{Offset: 150 << 10, Size: 4 << 10}}},
+	}
+	read := func(t *testing.T, fs *S3FS, g grouping, policy Policy, data []byte) {
+		t.Helper()
+		vec := &IOVector{FilePath: "object", Policy: policy, Entries: slices.Clone(g.entries)}
+		require.NoError(t, fs.Read(context.Background(), vec))
+		for _, e := range vec.Entries {
+			require.Equal(t, data[e.Offset:e.Offset+e.Size], e.Data)
+		}
+		vec.Release()
+		flushPublishers(fs)
+		waitObjectsEnd(fs.diskCache, "object")
+	}
+	for _, g := range groupings {
+		t.Run(g.name+"/published_first", func(t *testing.T) {
+			unit := int64(0)
+			if g.window {
+				unit = 64 << 10
+			}
+			fs, storage, data := newPrefetchRangeFS(t, unit, size)
+			read(t, fs, g, g.policy, data)
+			before := storage.reads.Load()
+			require.Positive(t, before)
+			read(t, fs, g, g.policy, data)
+			require.Equal(t, before, storage.reads.Load(), "the bytes the cache published are read from it")
+		})
+		t.Run(g.name+"/tier", func(t *testing.T) {
+			fs, storage, data := newIndexObjectFS(t, true)
+			read(t, fs, g, g.policy, data)
+			before := storage.reads.Load()
+			read(t, fs, g, g.policy|IndexFileObject, data)
+			require.Greater(t, storage.reads.Load(), before, "an index-object read takes no bytes of the table cache")
+		})
+		t.Run(g.name+"/budget", func(t *testing.T) {
+			unit := int64(0)
+			if g.window {
+				unit = 64 << 10
+			}
+			fs, _, data := newPrefetchRangeFS(t, unit, size)
+			fs.server.memoryLimit = flightBufSize(prefetchBlockMax)
+			read(t, fs, g, g.policy, data)
+			require.Eventually(t, func() bool { used := fs.server.memoryInUse(); return used[0]+used[1] == 0 },
+				10*time.Second, time.Millisecond, "the read frees every buffer it took")
+		})
+	}
+}
