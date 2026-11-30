@@ -53,7 +53,7 @@ Four owners, each with one job:
 |---|---|
 | **Fills** | Download a range of an object into one cache. One registry of every fill. |
 | **Object storage server** | Make every object-storage request of its file service; own its connections and memory. |
-| **Publisher** | Make each finished file durable, rename it in, index it, evict for room, order deletes. |
+| **Publisher** | Make each finished file durable, rename it in, index it, evict for room, and remove files in order with the publications of the same path. |
 | **Caches** | The disk cache (table data) and the index-file cache (index objects), each a set of immutable range files. |
 
 Callers ask the fills for bytes: a scan prefetches the column ranges of the objects ahead;
@@ -90,8 +90,8 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
   gaps. A fill that ended holds only the bytes it wrote.
 - Joining a waiting fill makes it foreground and puts it before every background fill.
 - A read waits until its own context ends or the fill stops. For bytes a stopped fill did not
-  write, it makes its own fill; a fill that failed with a storage error fails its readers. There is no estimate of arrival time and no choice of the
-  fastest fill.
+  write, it makes its own fill; a fill that failed with a storage error fails its readers.
+  There is no estimate of arrival time and no choice of the fastest fill.
 - The two caches never join or cover each other.
 - At most one fill of the same bytes into the same cache runs at a time when one covers the
   other; partly overlapping fills may each download their overlap.
@@ -127,6 +127,8 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
   re-measured about every second, or 256 MiB when it cannot be measured.
 - **Nobody waits for memory.** Every take is "fits now, otherwise a file": foreground up to
   the whole budget, background up to half.
+- Memory stays charged to the class it was taken in until it is freed. Promotion changes
+  the order of requests, not the charge of memory already taken.
 
 | Memory | When it does not fit now |
 |---|---|
@@ -134,8 +136,6 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
 | A stream's buffer (`ReadCloserForRead`) | the stream reads into a temporary file |
 | A write part read from the caller's reader | the part is read into a temporary file |
 | A write of bytes in memory (`IOEntry.Data`) | takes no memory: sent without a copy |
-
-- Part buffers are reused.
 
 ### Caller code never runs inside a request
 
@@ -145,6 +145,14 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
 | receives bytes (`WriterForRead`, `ToCacheData`) | runs after its request ends |
 | supplies a write (`ReaderForWrite`) | each part is read from the caller first, then one request writes it |
 | handles listed entries (`List`) | one request per page; entries go to the caller between pages |
+
+- A stream holds its own backing until it closes: a buffer of the server's memory, a
+  temporary file, or a section of a cache or fill file it holds open. A stream of a cache
+  hit reads the cache file; an open stream keeps its bytes after the file is evicted or
+  deleted.
+- A read owns the stream slots of its entries. It empties them when it starts; a stream a
+  slot held before is neither closed nor kept. A read that fails closes the streams it
+  opened and leaves their slots empty. Each read is a new request with its own entries.
 
 ### Publication and files (decision)
 
@@ -159,21 +167,10 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
 
 ### Deletes, eviction and close (decision)
 
-- **A cached object is immutable.** A path is written once. It is written again only
-  after it is deleted, and nothing reads it in between: as on main, a write refuses a path
-  that exists, and the caches keep no version of an object. A read that overlaps a write
-  or delete of its own path has no defined result, as on main.
-- Where MatrixOne writes a path again (audited on main, 2026-11-30):
-  - table data, tombstones and metadata are written under new names (a new object id or
-    timestamp) and deleted by GC;
-  - objectio `Sync` deletes and writes again an object a rolled-back flush left behind,
-    which no read has seen;
-  - a UDF import deletes and writes its file again; its reads take the whole file into a
-    writer, which no cache keeps;
-  - the snapshot-upgrade decision file is replaced while readers are stopped;
-  - the SQL diff output and `LocalFS` `Replace`/`Mutator` change files that are not cached
-    data (user output, local metadata);
-  - external files (stage, external tables, Iceberg) are assumed immutable.
+- **A cached object is immutable.** A path is written once, and written again only after
+  it is deleted with nothing reading it in between; the caches keep no version of an
+  object, and a read that overlaps a write or delete of its own path has no defined result,
+  as on main (see "Paths written again").
 - A delete stops every fill a prefetch made of the object before its object-storage
   request, so it never waits for room held by fills it stops. Before it returns, it stops
   the fills reads made and makes the object's cached bytes unreadable (memory cache,
@@ -182,9 +179,6 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
 - Removing the files is cleanup: the bytes are unreadable before it runs. A publication of
   a deleted object that lands after the delete holds bytes no read asks for, and evicts
   like any file.
-- A read owns the stream slots of its entries. It empties them when it starts; a stream a
-  slot held before is neither closed nor kept. A read that fails closes the streams it
-  opened and leaves their slots empty. Each read is a new request with its own entries.
 - Eviction removes ranges. A range whose file cannot be removed is never read again and
   still counts against the capacity; eviction skips it. A later delete of the object, or a
   publication over its path, removes it. An index-file entry whose file cannot be removed
@@ -213,8 +207,10 @@ So nothing waits in a cycle, whatever callers do.
 
 ## Compatibility and operations
 
-- No persisted data format changes. Whole objects cached by main under the whole-file name
-  are removed at startup and refilled on use.
+- No persisted data format changes. Range files are named so that one name cannot belong
+  to two objects; range files named by main are still read. Whole objects cached by main
+  under the whole-file name are removed at startup, so the table-data cache starts cold
+  after an upgrade and refills on use.
 - New setting: `object-storage-memory`. Settings made pointless (e.g. the extra-wait
   setting) are accepted and ignored, with a log.
 - Metrics: the server's room and memory by class; the publisher's queue depth and waits;
@@ -243,7 +239,14 @@ So nothing waits in a cycle, whatever callers do.
   has the same limit.
 - **Ignored settings** (`disk-download-max-extra-wait`,
   `disk-prefetch-object-split-downloads`) are logged once per file service.
-- **A read racing a delete** may return "not found", as on main.
+- **A read racing a delete** may return "not found" or the deleted bytes, as on main.
+- **Paths written again** (audited on main, 2026-11-30). Table data, tombstones and
+  metadata are written under new names and deleted by GC. objectio `Sync` deletes and
+  writes again an object a rolled-back flush left behind, which no read has seen. A UDF
+  import deletes and writes its file again; its reads take the whole file into a writer,
+  which no cache keeps. The snapshot-upgrade decision file is replaced while readers are
+  stopped. The SQL diff output and `LocalFS` `Replace`/`Mutator` change files that are not
+  cached data. External files (stage, external tables, Iceberg) are assumed immutable.
 - **Deletes by another process are not seen.** An object deleted by another CN or
   process, or while this one was down, stays readable from this file service's caches
   until they evict it; the remote cache's deletes do nothing. Main has the same limit.

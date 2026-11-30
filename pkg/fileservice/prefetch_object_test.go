@@ -34,7 +34,11 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
+	"github.com/matrixorigin/matrixone/pkg/perfcounter"
+	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -2216,5 +2220,176 @@ func TestRejectedDeleteBatchDoesNotInvalidateConcurrentRead(t *testing.T) {
 			require.NoError(t, err, "validation of a delete batch must not invalidate a concurrent read")
 			require.Equal(t, data[:8], vec.Entries[0].Data)
 		})
+	}
+}
+
+// readTier is a cache a read can be served from, with the policy that reads through it.
+type readTier struct {
+	name   string
+	config func(t *testing.T) CacheConfig
+	policy Policy
+	decode bool
+}
+
+func readTiers() []readTier {
+	return []readTier{
+		{name: "memory_cache", policy: SkipDiskCache, decode: true, config: func(t *testing.T) CacheConfig {
+			return CacheConfig{MemoryCapacity: ptrTo[toml.ByteSize](64 << 20), DiskCapacity: ptrTo[toml.ByteSize](DisableCacheCapacity)}
+		}},
+		{name: "disk_cache", policy: SkipMemoryCache, config: func(t *testing.T) CacheConfig {
+			return CacheConfig{MemoryCapacity: ptrTo[toml.ByteSize](0), DiskPath: ptrTo(t.TempDir()), DiskCapacity: ptrTo[toml.ByteSize](64 << 20)}
+		}},
+		{name: "index_file_cache", policy: SkipMemoryCache | IndexFileObject, config: func(t *testing.T) CacheConfig {
+			c := indexCacheConfig(t, 64<<20, 64<<20)
+			c.MemoryCapacity = ptrTo[toml.ByteSize](0)
+			return c
+		}},
+	}
+}
+
+func newTieredFS(t *testing.T, bucket string, config CacheConfig) *S3FS {
+	ctx := context.Background()
+	fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: defines.SharedFileServiceName, Endpoint: "disk", Bucket: bucket}, config, nil, false, false)
+	require.NoError(t, err)
+	if fs.diskCache != nil {
+		<-fs.diskCache.load.done
+	}
+	if fs.indexFileCache != nil {
+		<-fs.indexFileCache.disk.load.done
+	}
+	t.Cleanup(func() { fs.Close(ctx) })
+	return fs
+}
+
+// tieredRead reads [100, 110) of path through tier and returns the bytes, the error and the
+// object-storage reads it made.
+func tieredRead(t *testing.T, fs *S3FS, tier readTier, path string) ([]byte, error, int64) {
+	t.Helper()
+	counter := new(perfcounter.CounterSet)
+	ctx := perfcounter.WithCounterSet(context.Background(), counter)
+	entry := IOEntry{Offset: 100, Size: 10}
+	if tier.decode {
+		entry.ToCacheData = func(ctx context.Context, r io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
+			return CacheOriginalData(ctx, r, data, a)
+		}
+	}
+	vec := &IOVector{FilePath: path, Policy: tier.policy, Entries: []IOEntry{entry}}
+	err := fs.Read(ctx, vec)
+	var got []byte
+	if err == nil {
+		if tier.decode {
+			got = slices.Clone(vec.Entries[0].CachedData.Bytes())
+		} else {
+			got = slices.Clone(vec.Entries[0].Data)
+		}
+	}
+	vec.Release()
+	flushPublishers(fs)
+	return got, err, counter.FileService.S3.Get.Load()
+}
+
+func tieredContent(n int, b byte) []byte {
+	data := bytes.Repeat([]byte{b}, n)
+	for i := range data {
+		data[i] += byte(i % 13)
+	}
+	return data
+}
+
+// Deletes, eviction and close: before a delete returns, the object's cached bytes are
+// unreadable in every cache; a path written again after its delete reads its new bytes.
+func TestDeleteHidesCachedBytesInEveryTier(t *testing.T) {
+	for _, tier := range readTiers() {
+		t.Run(tier.name, func(t *testing.T) {
+			ctx := context.Background()
+			fs := newTieredFS(t, t.TempDir(), tier.config(t))
+			v1 := tieredContent(64<<10, 'a')
+			require.NoError(t, writeUncached(ctx, fs, "object", v1))
+
+			got, err, _ := tieredRead(t, fs, tier, "object")
+			require.NoError(t, err)
+			require.Equal(t, v1[100:110], got)
+			got, err, reads := tieredRead(t, fs, tier, "object")
+			require.NoError(t, err)
+			require.Equal(t, v1[100:110], got)
+			require.Zero(t, reads, "control: the cache serves the second read")
+
+			require.NoError(t, fs.Delete(ctx, "object"))
+			_, err, reads = tieredRead(t, fs, tier, "object")
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "a read after the delete finds no cached byte: %v", err)
+			require.NotZero(t, reads, "the read after the delete goes to storage")
+
+			v2 := tieredContent(64<<10, 'k')
+			require.NoError(t, fs.Write(ctx, IOVector{FilePath: "object", Entries: []IOEntry{{Size: int64(len(v2)), Data: v2}}}))
+			got, err, _ = tieredRead(t, fs, tier, "object")
+			require.NoError(t, err)
+			require.Equal(t, v2[100:110], got, "a path written again after its delete reads its new bytes")
+		})
+	}
+}
+
+// Deletes, eviction and close: a write refuses a path that exists, so a cached path never
+// changes in place.
+func TestWriteRefusesExistingPath(t *testing.T) {
+	for _, tier := range readTiers() {
+		t.Run(tier.name, func(t *testing.T) {
+			ctx := context.Background()
+			fs := newTieredFS(t, t.TempDir(), tier.config(t))
+			v1 := tieredContent(64<<10, 'a')
+			require.NoError(t, fs.Write(ctx, IOVector{FilePath: "object", Entries: []IOEntry{{Size: int64(len(v1)), Data: v1}}}))
+			got, err, _ := tieredRead(t, fs, tier, "object")
+			require.NoError(t, err)
+			require.Equal(t, v1[100:110], got)
+
+			v2 := tieredContent(64<<10, 'k')
+			err = fs.Write(ctx, IOVector{FilePath: "object", Entries: []IOEntry{{Size: int64(len(v2)), Data: v2}}})
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileAlreadyExists), "%v", err)
+			got, err, _ = tieredRead(t, fs, tier, "object")
+			require.NoError(t, err)
+			require.Equal(t, v1[100:110], got)
+			fresh := newTieredFS(t, fs.server.raw.(*diskObjectStorage).path, CacheConfig{
+				MemoryCapacity: ptrTo[toml.ByteSize](DisableCacheCapacity), DiskCapacity: ptrTo[toml.ByteSize](DisableCacheCapacity)})
+			stored, err, _ := tieredRead(t, fresh, readTier{name: "storage", policy: SkipAllCache}, "object")
+			require.NoError(t, err)
+			require.Equal(t, v1[100:110], stored, "storage keeps the first bytes")
+		})
+	}
+}
+
+// Decisions and known limits: deletes by another process are not seen; the object stays
+// readable from this file service's caches. A delete by the file service itself is seen.
+func TestDeleteByAnotherProcessIsNotSeen(t *testing.T) {
+	for _, tier := range readTiers() {
+		for _, other := range []bool{false, true} {
+			name := tier.name + "/same_service"
+			if other {
+				name = tier.name + "/other_service"
+			}
+			t.Run(name, func(t *testing.T) {
+				ctx := context.Background()
+				bucket := t.TempDir()
+				fs := newTieredFS(t, bucket, tier.config(t))
+				v1 := tieredContent(64<<10, 'a')
+				require.NoError(t, writeUncached(ctx, fs, "object", v1))
+				_, err, _ := tieredRead(t, fs, tier, "object")
+				require.NoError(t, err)
+
+				deleter := fs
+				if other {
+					deleter = newTieredFS(t, bucket, CacheConfig{
+						MemoryCapacity: ptrTo[toml.ByteSize](DisableCacheCapacity), DiskCapacity: ptrTo[toml.ByteSize](DisableCacheCapacity)})
+				}
+				require.NoError(t, deleter.Delete(ctx, "object"))
+
+				got, err, reads := tieredRead(t, fs, tier, "object")
+				if other {
+					require.NoError(t, err)
+					require.Equal(t, v1[100:110], got, "the cache still serves the object another service deleted")
+					require.Zero(t, reads)
+					return
+				}
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%v", err)
+			})
+		}
 	}
 }
