@@ -2088,14 +2088,29 @@ func TestCheckZombieReplicas_NoAddresses(t *testing.T) {
 	assert.False(t, called, "should not call getShardMembership when no address is configured")
 }
 
-func TestCheckZombieReplicas_DiscoveryOnlyUsesHAKeeperState(t *testing.T) {
+func TestCheckZombieReplicas_DiscoveryOnlyVerifiesCommittedMembership(t *testing.T) {
 	defer leaktest.AfterTest(t)()
-	gossipCalled := false
 	origMembership := getShardMembershipFn
 	defer func() { getShardMembershipFn = origMembership }()
 	getShardMembershipFn = func(ctx context.Context, sid, address string, shardID uint64) (map[uint64]string, uint64, bool, error) {
-		gossipCalled = true
+		assert.Equal(t, "10.0.0.2:32001", address)
 		return nil, 1, false, nil
+	}
+	origCommitted := getCommittedShardMembershipFn
+	defer func() { getCommittedShardMembershipFn = origCommitted }()
+	getCommittedShardMembershipFn = func(ctx context.Context, sid, address string, shardID uint64) (map[uint64]string, uint64, error) {
+		assert.Equal(t, "10.0.0.2:32001", address)
+		switch shardID {
+		case hakeeper.DefaultHAKeeperShardID:
+			return map[uint64]string{8: "store-2"}, 12, nil
+		case 3:
+			// HAKeeper's last heartbeat omits 17, but Raft committed its ADD.
+			return map[uint64]string{17: "uuid-1", 18: "store-2", 19: "uuid-1"}, 22, nil
+		case 4:
+			return map[uint64]string{27: "uuid-1"}, 9, nil
+		}
+		t.Fatalf("unexpected shard %d", shardID)
+		return nil, 0, nil
 	}
 	origState := getHAKeeperStateForZombieCheckFn
 	defer func() { getHAKeeperStateForZombieCheckFn = origState }()
@@ -2106,7 +2121,9 @@ func TestCheckZombieReplicas_DiscoveryOnlyUsesHAKeeperState(t *testing.T) {
 	) (pb.CheckerState, error) {
 		assert.Equal(t, "uuid-1", sid)
 		assert.Equal(t, "10.0.0.100:32001", cfg.DiscoveryAddress)
-		return pb.CheckerState{LogState: pb.LogState{Shards: map[uint64]pb.LogShardInfo{
+		return pb.CheckerState{LogState: pb.LogState{Stores: map[string]pb.LogStoreInfo{
+			"store-2": {ServiceAddress: "10.0.0.2:32001"},
+		}, Shards: map[uint64]pb.LogShardInfo{
 			hakeeper.DefaultHAKeeperShardID: {
 				ShardID:  hakeeper.DefaultHAKeeperShardID,
 				Epoch:    12,
@@ -2155,10 +2172,7 @@ func TestCheckZombieReplicas_DiscoveryOnlyUsesHAKeeperState(t *testing.T) {
 	zombies := l.checkZombieReplicas(context.Background(), shards, nil, nil)
 	assert.Equal(t, map[zombieKey]startupAbsence{
 		{shardID: hakeeper.DefaultHAKeeperShardID, replicaID: 7}: {epoch: 12},
-		{shardID: 3, replicaID: 17}:                              {epoch: 21},
 	}, zombies)
-	assert.False(t, gossipCalled,
-		"discovery-only mode must use HAKeeper state, not one proxy-selected gossip view")
 }
 
 func TestCheckZombieReplicas_PartialGossipWithoutQuorumKeepsReplica(t *testing.T) {
@@ -2247,22 +2261,24 @@ func TestCheckZombieReplicas_DiscoveryFailurePreservesColdStart(t *testing.T) {
 		"an unavailable discovery/HAKeeper path must not block local recovery")
 }
 
-func TestClassifyZombiesFromHAKeeperStateRequiresInitializedShard(t *testing.T) {
+func TestCheckZombieReplicas_DiscoveryOnlyWithoutPeerPreservesReplica(t *testing.T) {
+	origState := getHAKeeperStateForZombieCheckFn
+	t.Cleanup(func() { getHAKeeperStateForZombieCheckFn = origState })
+	getHAKeeperStateForZombieCheckFn = func(context.Context, string, HAKeeperClientConfig) (pb.CheckerState, error) {
+		return pb.CheckerState{LogState: pb.LogState{Shards: map[uint64]pb.LogShardInfo{
+			3: {ShardID: 3, Epoch: 5, Replicas: map[uint64]string{9: "other"}},
+		}}}, nil
+	}
 	shards := []metadata.LogShard{
 		{
 			LogShardRecord: metadata.LogShardRecord{ShardID: 3},
 			ReplicaID:      7,
 		},
-		{
-			LogShardRecord: metadata.LogShardRecord{ShardID: 4},
-			ReplicaID:      8,
-		},
 	}
-	state := pb.CheckerState{LogState: pb.LogState{Shards: map[uint64]pb.LogShardInfo{
-		3: {ShardID: 3, Epoch: 0},
-	}}}
-	assert.Empty(t, classifyZombiesFromHAKeeperState(shards, state, nil, nil, ""),
-		"missing and epoch-zero shards are cold-start state, not authoritative absence")
+	l := &store{cfg: Config{HAKeeperClientConfig: HAKeeperClientConfig{DiscoveryAddress: "10.0.0.100:32001"}}}
+	l.runtime = runtime.DefaultRuntime()
+	assert.Empty(t, l.checkZombieReplicas(context.Background(), shards, nil, nil),
+		"an old heartbeat without a reachable shard peer cannot prove removal")
 }
 
 // TestCheckZombieReplicas_SkipsSelfAddress guards against the first pitfall
@@ -2352,6 +2368,40 @@ func TestCheckZombieReplicas_FallsThroughAddresses(t *testing.T) {
 		"the later peer supplies a quorum-backed absence")
 	assert.Equal(t, []string{"10.0.0.1:32001", "10.0.0.2:32001", "10.0.0.3:32001"}, probed,
 		"probe every seed until one committed answer succeeds")
+}
+
+func TestCheckZombieReplicas_SeedDiscoversVoterServiceAddress(t *testing.T) {
+	const seed = "10.0.0.1:32001"
+	const voter = "10.0.0.8:32001"
+	originalGossip := getShardMembershipFn
+	t.Cleanup(func() { getShardMembershipFn = originalGossip })
+	getShardMembershipFn = getShardMembership
+	originalQuery := queryShardInfoRawFn
+	t.Cleanup(func() { queryShardInfoRawFn = originalQuery })
+	queryShardInfoRawFn = func(_ context.Context, _, address string, shardID uint64, _, _ bool) (pb.ShardInfoQueryResult, bool, error) {
+		assert.Equal(t, uint64(3), shardID)
+		assert.Contains(t, []string{seed, voter}, address)
+		return pb.ShardInfoQueryResult{ShardID: shardID, Epoch: 5, Replicas: map[uint64]pb.ReplicaInfo{
+			8: {UUID: "store-8", ServiceAddress: voter},
+		}}, true, nil
+	}
+	originalCommitted := getCommittedShardMembershipFn
+	t.Cleanup(func() { getCommittedShardMembershipFn = originalCommitted })
+	var probed []string
+	getCommittedShardMembershipFn = func(_ context.Context, _, address string, _ uint64) (map[uint64]string, uint64, error) {
+		probed = append(probed, address)
+		if address == seed {
+			return nil, 0, dragonboat.ErrShardNotFound
+		}
+		assert.Equal(t, voter, address, "the voter UUID is not a dialable address")
+		return map[uint64]string{8: "store-8"}, 5, nil
+	}
+	l := &store{cfg: Config{HAKeeperClientConfig: HAKeeperClientConfig{ServiceAddresses: []string{seed}}}}
+	l.runtime = runtime.DefaultRuntime()
+	shards := []metadata.LogShard{{LogShardRecord: metadata.LogShardRecord{ShardID: 3}, ReplicaID: 7}}
+	zombies := l.checkZombieReplicas(context.Background(), shards, nil, nil)
+	assert.Contains(t, zombies, zombieKey{shardID: 3, replicaID: 7})
+	assert.Equal(t, []string{seed, voter}, probed)
 }
 
 // A quorum-backed answer is sufficient; later gossip views cannot improve it.
@@ -2452,15 +2502,9 @@ func TestCheckZombieReplicas_CommittedAbsenceClassifies(t *testing.T) {
 	assert.True(t, isZombie, "the quorum-backed membership excludes the replica")
 }
 
-// TestCheckZombieReplicas_NonVotingIsNotChecked protects against a gossip
-// asymmetry: dragonboat's ShardView.Nodes is sourced from Membership.Addresses
-// and does not include NonVotings/Witnesses, so the membership map returned
-// by getShardMembership never lists non-voting replicas. Running the absence
-// rule on a non-voting entry would always classify it as a zombie and
-// permanently skip its startup. Non-voting replicas must therefore be
-// excluded from the check entirely; they cannot cause the cascading quorum
-// failure this self-check exists to prevent, and HAKeeper's checkZombie path
-// still cleans up non-voting zombies if they do occur.
+// A lone non-voter does not compete for this store's shard slot, so startup
+// can preserve it without querying membership. Competing local records are
+// checked using the quorum-backed reply, which includes both voting roles.
 func TestCheckZombieReplicas_NonVotingIsNotChecked(t *testing.T) {
 	stubCommittedMembershipFromGossip(t)
 	defer leaktest.AfterTest(t)()
@@ -2489,6 +2533,31 @@ func TestCheckZombieReplicas_NonVotingIsNotChecked(t *testing.T) {
 	assert.Empty(t, zombies, "non-voting replicas must not be classified as zombies")
 	assert.False(t, called,
 		"non-voting replicas must be skipped before any membership RPC is issued")
+}
+
+func TestCheckZombieReplicas_CompetingLiveNonVoter(t *testing.T) {
+	originalGossip := getShardMembershipFn
+	t.Cleanup(func() { getShardMembershipFn = originalGossip })
+	getShardMembershipFn = func(context.Context, string, string, uint64) (map[uint64]string, uint64, bool, error) {
+		return map[uint64]string{2: "10.0.0.2:32001"}, 5, true, nil
+	}
+	originalCommitted := getCommittedShardMembershipFn
+	t.Cleanup(func() { getCommittedShardMembershipFn = originalCommitted })
+	getCommittedShardMembershipFn = func(context.Context, string, string, uint64) (map[uint64]string, uint64, error) {
+		// Replica 3 is an obsolete voter; replica 4 is the current non-voter.
+		return map[uint64]string{2: "other", 4: "local"}, 5, nil
+	}
+	l := &store{cfg: Config{HAKeeperClientConfig: HAKeeperClientConfig{
+		ServiceAddresses: []string{"10.0.0.2:32001"},
+	}}}
+	l.runtime = runtime.DefaultRuntime()
+	shards := []metadata.LogShard{
+		{LogShardRecord: metadata.LogShardRecord{ShardID: 3}, ReplicaID: 3},
+		{LogShardRecord: metadata.LogShardRecord{ShardID: 3}, ReplicaID: 4, NonVoting: true},
+	}
+	zombies := l.checkZombieReplicas(context.Background(), shards, nil, nil)
+	assert.Contains(t, zombies, zombieKey{shardID: 3, replicaID: 3})
+	assert.NotContains(t, zombies, zombieKey{shardID: 3, replicaID: 4})
 }
 
 func TestCheckZombieReplicas_ProbesLaterPeerAfterTimeoutError(t *testing.T) {

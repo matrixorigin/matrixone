@@ -128,8 +128,8 @@ func routableShardInfo(si pb.ShardInfoQueryResult) (ShardInfo, bool) {
 // queryShardInfoRawFn is overridable in tests. Production uses the real RPC.
 var queryShardInfoRawFn = queryShardInfoRaw
 
-// getShardMembership returns the live membership of the given shard as the
-// queried peer sees it. Unlike GetShardInfo it does NOT require an elected
+// getShardMembership returns replica IDs and their service addresses from the
+// queried peer's gossip view. Unlike GetShardInfo it does NOT require an elected
 // leader: as long as the peer's gossip registry knows the shard, ok=true is
 // returned with whatever members the peer has on file. This is the form the
 // zombie self-check needs, because the scenario that produces zombies is
@@ -146,14 +146,17 @@ func getShardMembership(
 	}
 	members := make(map[uint64]string, len(si.Replicas))
 	for replicaID, info := range si.Replicas {
-		members[replicaID] = info.UUID
+		// Gossip is only used to discover RPC peers. Replica UUIDs identify
+		// members but cannot be dialed as service addresses.
+		members[replicaID] = info.ServiceAddress
 	}
 	return members, si.Epoch, true, nil
 }
 
 // getCommittedShardMembership asks a running peer for a linearizable Raft
-// membership read. An unavailable quorum is an unknown result, never proof
-// that a locally persisted voter was removed.
+// membership read. Data-shard replies include voters and non-voters; HAKeeper
+// replies retain the voting-only bootstrap contract. An unavailable quorum
+// is unknown, never proof that a locally persisted replica was removed.
 func getCommittedShardMembership(
 	ctx context.Context,
 	sid string,
@@ -305,14 +308,10 @@ func (s *Service) getShardInfo(
 			md.unmarshal(data)
 			replica.ServiceAddress = md.serviceAddress
 		}
-		// Record every membership entry from the authoritative shard view,
-		// even when gossip has not yet carried that node's metadata. The
-		// zombie self-check consumes this map to decide whether a locally
-		// persisted replicaID is still a cluster member; filtering by
-		// "has metadata" would let gossip skew misclassify a healthy
-		// replica whose meta has not yet propagated. Existing callers that
-		// dial Replicas[id] already handle an empty ServiceAddress (they
-		// treat it as "leader unknown" and fall back).
+		// Preserve membership entries even if gossip has not carried their
+		// service metadata yet. Startup uses available addresses as probe
+		// candidates and lets a quorum-backed Raft read decide removal.
+		// Other callers already handle an empty ServiceAddress.
 		result.Replicas[nodeID] = replica
 	}
 	return result, true

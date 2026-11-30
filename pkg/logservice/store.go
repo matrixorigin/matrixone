@@ -303,56 +303,16 @@ func getHAKeeperStateForZombieCheck(
 	return client.GetClusterState(ctx)
 }
 
-func classifyZombiesFromHAKeeperState(
-	shards []metadata.LogShard,
-	state pb.CheckerState,
-	initial map[uint64]string,
-	bare map[zombieKey]struct{},
-	local string,
-) map[zombieKey]startupAbsence {
-	zombies := make(map[zombieKey]startupAbsence)
-	for _, rec := range shards {
-		if rec.NonVoting {
-			continue
-		}
-		shard, ok := state.LogState.Shards[rec.ShardID]
-		if !ok || shard.Epoch == 0 {
-			// A missing/uninitialized shard is not an authoritative absence.
-			// This is the normal state before the first cluster bootstrap.
-			continue
-		}
-		owner, present := shard.Replicas[rec.ReplicaID]
-		_, orphan := bare[zombieKey{rec.ShardID, rec.ReplicaID}]
-		if !present || orphan && owner != local {
-			zombies[zombieKey{shardID: rec.ShardID, replicaID: rec.ReplicaID}] = startupAbsence{
-				epoch: shard.Epoch,
-				genesisPrefixOnly: orphan && rec.ShardID == hakeeper.DefaultHAKeeperShardID &&
-					pb.IsInitialMembershipPrefix(initial, shard.Replicas, shard.NonVotingReplicas, shard.Epoch),
-			}
-		}
-	}
-	return zombies
-}
-
-// checkZombieReplicas queries live shard membership for each locally-known
-// voting (shardID, replicaID) pair and returns the set of pairs whose
-// replicaID is no longer present in the cluster's membership map.
-//
-// Non-voting replicas are deliberately not checked. The gossip-backed
-// registry that feeds the membership RPC only carries voting nodes
-// (dragonboat's ShardView.Nodes is populated from Membership.Addresses and
-// omits NonVotings and Witnesses), so a zombie check driven by that view
-// cannot distinguish a removed non-voting replica from a legitimate one
-// that simply does not appear in ShardView.Nodes. Skipping non-voting
-// replicas here is safe because a non-voting zombie cannot block raft
-// quorum — the cascading "no HAKeeper leader -> no L/Kill" failure that
-// motivated this fix is specific to voting members. Non-voting zombies
-// remain subject to HAKeeper's existing checkZombie cleanup path.
+// checkZombieReplicas queries live shard membership for locally-known voters
+// and for non-voters that compete with another local record for a data shard.
+// Gossip only lists voters, but the quorum-backed data-shard reply includes
+// both roles. A lone non-voter need not block startup on a quorum read.
 //
 // Gossip provides candidate peer addresses, while a linearizable membership
-// read determines whether a voting replica was removed. Discovery-only
-// deployments use a linearizable HAKeeper state read instead. If neither
-// authority is available, preserve the local replica for cold-start recovery.
+// read determines whether a local replica was removed. Discovery-only
+// deployments use HAKeeper state only to find candidate service addresses;
+// its asynchronously reported shard membership cannot prove removal. If no
+// quorum-backed answer is available, preserve the local replica for recovery.
 func (l *store) checkZombieReplicas(
 	ctx context.Context,
 	shards []metadata.LogShard,
@@ -363,38 +323,54 @@ func (l *store) checkZombieReplicas(
 	if len(shards) == 0 {
 		return zombies
 	}
-	addresses := l.zombieCheckAddresses()
-	if len(addresses) == 0 {
-		if l.cfg.HAKeeperClientConfig.DiscoveryAddress == "" {
-			return zombies
-		}
-		ctx, cancel := context.WithTimeoutCause(ctx, zombieSelfCheckTimeout, moerr.CauseGetCheckerState)
-		defer cancel()
-		state, err := getHAKeeperStateForZombieCheckFn(ctx, l.cfg.UUID, l.cfg.GetHAKeeperClientConfig())
-		if err != nil {
-			l.runtime.Logger().Warn("zombie self-check: get HAKeeper state failed",
-				zap.Error(moerr.AttachCause(ctx, err)))
-			return zombies
-		}
-		local := ""
-		if len(bare) != 0 {
-			local = l.id()
-		}
-		return classifyZombiesFromHAKeeperState(shards, state, initial, bare, local)
+	localCount := make(map[uint64]int)
+	for _, rec := range shards {
+		localCount[rec.ShardID]++
 	}
-
 	ctx, cancel := context.WithTimeout(ctx, zombieSelfCheckTimeout)
 	defer cancel()
+	addresses := l.zombieCheckAddresses()
 	selfAddrs := map[string]struct{}{
 		l.cfg.LogServiceListenAddr():  {},
 		l.cfg.LogServiceServiceAddr(): {},
 	}
 	delete(selfAddrs, "")
+	if len(addresses) == 0 {
+		if l.cfg.HAKeeperClientConfig.DiscoveryAddress == "" {
+			return zombies
+		}
+		stateCtx, cancelState := context.WithTimeoutCause(ctx, zombieSelfCheckTimeout/2, moerr.CauseGetCheckerState)
+		state, err := getHAKeeperStateForZombieCheckFn(stateCtx, l.cfg.UUID, l.cfg.GetHAKeeperClientConfig())
+		if err != nil {
+			l.runtime.Logger().Warn("zombie self-check: get HAKeeper state failed",
+				zap.Error(moerr.AttachCause(stateCtx, err)))
+			cancelState()
+			return zombies
+		}
+		cancelState()
+		// The leader's LogState can lag a committed ADD. Use its store list
+		// only as a set of RPC endpoints, then verify each shard through Raft.
+		seen := make(map[string]struct{}, len(state.LogState.Stores))
+		for _, store := range state.LogState.Stores {
+			address := store.ServiceAddress
+			if address == "" {
+				continue
+			}
+			if _, self := selfAddrs[address]; self {
+				continue
+			}
+			if _, duplicate := seen[address]; !duplicate {
+				seen[address] = struct{}{}
+				addresses = append(addresses, address)
+			}
+		}
+		sort.Strings(addresses)
+	}
 	for _, rec := range shards {
 		if ctx.Err() != nil {
 			break
 		}
-		if rec.NonVoting {
+		if rec.NonVoting && (rec.ShardID == hakeeper.DefaultHAKeeperShardID || localCount[rec.ShardID] < 2) {
 			continue
 		}
 		key := zombieKey{rec.ShardID, rec.ReplicaID}
@@ -477,8 +453,8 @@ func (l *store) checkZombieReplicas(
 
 // zombieCheckAddresses returns concrete configured service addresses as seeds.
 // The local listener is excluded because the RPC server has not started yet.
-// Discovery-only deployments query HAKeeper state instead of a proxy-selected
-// peer's gossip view.
+// Discovery-only deployments obtain service-address candidates from HAKeeper
+// state, then confirm removal through a shard peer's Raft membership.
 func (l *store) zombieCheckAddresses() []string {
 	selfAddrs := map[string]struct{}{
 		l.cfg.LogServiceListenAddr():  {},
@@ -740,26 +716,25 @@ func (l *store) startReplicas(ctx context.Context) error {
 			}
 		}
 	}
-	// A LogStore cannot run two voting replicas of one shard. A replacement
-	// can leave the old local metadata until asynchronous cleanup finishes.
-	// When Raft has no quorum for the authoritative check, use the highest
-	// locally persisted ID, as for historical HAKeeper replicas above. The
-	// checker allocates replacement IDs monotonically after membership ADD.
-	newestDataVoter := make(map[uint64]uint64)
+	// A LogStore cannot run two replicas of one shard, even if their roles
+	// differ. A replacement can leave old metadata until cleanup finishes.
+	// Without quorum, choose the newest locally persisted ID; the checker
+	// allocates replacement IDs monotonically after membership ADD.
+	newestDataReplica := make(map[uint64]uint64)
 	for _, rec := range shards {
 		key := zombieKey{shardID: rec.ShardID, replicaID: rec.ReplicaID}
-		if rec.ShardID == hakeeper.DefaultHAKeeperShardID || rec.NonVoting || rec.Retiring {
+		if rec.ShardID == hakeeper.DefaultHAKeeperShardID || rec.Retiring {
 			continue
 		}
-		if _, zombie := zombies[key]; !zombie && rec.ReplicaID > newestDataVoter[rec.ShardID] {
-			newestDataVoter[rec.ShardID] = rec.ReplicaID
+		if _, zombie := zombies[key]; !zombie && rec.ReplicaID > newestDataReplica[rec.ShardID] {
+			newestDataReplica[rec.ShardID] = rec.ReplicaID
 		}
 	}
 	for _, rec := range shards {
-		if rec.ShardID == hakeeper.DefaultHAKeeperShardID || rec.NonVoting || rec.Retiring {
+		if rec.ShardID == hakeeper.DefaultHAKeeperShardID || rec.Retiring {
 			continue
 		}
-		if newest := newestDataVoter[rec.ShardID]; newest != 0 && rec.ReplicaID != newest {
+		if newest := newestDataReplica[rec.ShardID]; newest != 0 && rec.ReplicaID != newest {
 			key := zombieKey{shardID: rec.ShardID, replicaID: rec.ReplicaID}
 			zombies[key] = startupAbsence{retired: true}
 			superseded[key] = struct{}{}

@@ -279,3 +279,86 @@ func TestRestartSkipsReplacedReplicaOnSameStore(t *testing.T) {
 		return err == nil && current.Nodes[4] == s3c.ID()
 	}, 10*time.Second, 100*time.Millisecond)
 }
+
+func TestRestartSkipsReplacedNonVotingReplicaOnSameStore(t *testing.T) {
+	defer leaktest.AfterTest(t)()
+	logger, _ := captureLogger()
+	s1, s2, s3, cfg1, cfg2, cfg3 := buildZombieCluster(t, logger)
+	services := []*Service{s1, s2, s3}
+	configs := []Config{cfg1, cfg2, cfg3}
+	closed := [3]bool{}
+	defer func() {
+		for i, s := range services {
+			if !closed[i] {
+				require.NoError(t, s.Close())
+			}
+			vfs.ReportLeakedFD(configs[i].FS, t)
+		}
+	}()
+	peers := map[uint64]dragonboat.Target{1: s1.ID(), 2: s2.ID()}
+	require.NoError(t, s1.store.startReplica(1, 1, peers, false))
+	require.NoError(t, s2.store.startReplica(1, 2, peers, false))
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	readMembership := func() (*dragonboat.Membership, error) {
+		return s1.store.nh.SyncGetShardMembership(ctx, 1)
+	}
+	var membership *dragonboat.Membership
+	require.Eventually(t, func() bool {
+		var err error
+		membership, err = readMembership()
+		return err == nil && len(membership.Nodes) == 2
+	}, 5*time.Second, 20*time.Millisecond)
+	require.NoError(t, s1.store.addNonVotingReplica(1, 3, s3.ID(), membership.ConfigChangeID))
+	require.NoError(t, s3.store.startNonVotingReplica(1, 3, nil, true))
+	require.Eventually(t, func() bool {
+		current, err := readMembership()
+		return err == nil && current.NonVotings[3] == s3.ID()
+	}, 5*time.Second, 20*time.Millisecond)
+	committed, _, err := getCommittedShardMembership(ctx, "", cfg1.LogServiceServiceAddr(), 1)
+	require.NoError(t, err)
+	require.Equal(t, s3.ID(), committed[3], "the quorum-backed RPC must expose data-shard non-voters")
+	membership, err = readMembership()
+	require.NoError(t, err)
+	require.NoError(t, s1.store.removeReplica(1, 3, membership.ConfigChangeID))
+	if stopErr := s3.store.stopReplicaRaw(1, 3); stopErr != nil {
+		require.ErrorIs(t, stopErr, dragonboat.ErrShardNotFound)
+	}
+	require.Eventually(t, func() bool {
+		current, readErr := readMembership()
+		return readErr == nil && current.NonVotings[3] == ""
+	}, 5*time.Second, 20*time.Millisecond)
+	membership, err = readMembership()
+	require.NoError(t, err)
+	require.NoError(t, s1.store.addReplica(1, 4, s3.ID(), membership.ConfigChangeID))
+	require.NoError(t, s3.store.startReplica(1, 4, nil, true))
+	require.Eventually(t, func() bool {
+		current, readErr := readMembership()
+		return readErr == nil && current.Nodes[4] == s3.ID()
+	}, 5*time.Second, 20*time.Millisecond)
+	require.NoError(t, s3.Close())
+	closed[2] = true
+
+	s3b := restartService3(t, cfg3, logger)
+	services[2] = s3b
+	closed[2] = false
+	require.True(t, s3b.store.isSkippedZombie(1, 3))
+	require.False(t, s3b.store.localReplicaPresent(1, 3))
+	require.True(t, s3b.store.localReplicaPresent(1, 4))
+
+	// With quorum lost, the newest local ID still restarts as the recovery
+	// candidate, regardless of the old non-voting metadata's disk order.
+	require.NoError(t, s3b.Close())
+	closed[2] = true
+	require.NoError(t, s1.Close())
+	closed[0] = true
+	s3c := restartService3(t, cfg3, logger)
+	services[2] = s3c
+	closed[2] = false
+	require.False(t, s3c.store.localReplicaPresent(1, 3))
+	require.True(t, s3c.store.localReplicaPresent(1, 4))
+	require.Eventually(t, func() bool {
+		current, readErr := s2.store.nh.SyncGetShardMembership(ctx, 1)
+		return readErr == nil && current.Nodes[4] == s3c.ID()
+	}, 5*time.Second, 20*time.Millisecond)
+}

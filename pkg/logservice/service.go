@@ -35,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/hakeeper"
 	"github.com/matrixorigin/matrixone/pkg/hakeeper/checkers/tnservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
@@ -488,6 +489,15 @@ func (s *Service) handleGetCommittedShardMembership(ctx context.Context, req pb.
 	}
 	for replicaID, uuid := range membership.Nodes {
 		result.Replicas[replicaID] = pb.ReplicaInfo{UUID: uuid}
+	}
+	// Data-shard startup may have competing local voting and non-voting
+	// records. Include both roles so a quorum-backed read can identify the
+	// current record. Keep HAKeeper's bootstrap response voting-only: its
+	// initial-membership-prefix check is defined over voters.
+	if req.LogRequest.ShardID != hakeeper.DefaultHAKeeperShardID {
+		for replicaID, uuid := range membership.NonVotings {
+			result.Replicas[replicaID] = pb.ReplicaInfo{UUID: uuid}
+		}
 	}
 	resp.ShardInfo = &result
 	return resp
