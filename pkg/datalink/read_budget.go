@@ -101,40 +101,70 @@ func readDatalink[T any](proc *process.Process, source Datalink, cachedRange boo
 		var zero T
 		return zero, err
 	}
-	mode, provider := fileservice.SQLReadModeForPath(fs, path, cachedRange)
-	var release func()
+	mode, provider := fileservice.SQLReadModeForPath(fs, path, cachedRange, false)
+	return readClassifiedDatalink(proc, mode, provider, read, nil)
+}
+
+// A successful read returns ownership of the input permit to its caller.
+// An unsuccessful read releases it only when any detached I/O has finished.
+func readClassifiedDatalink[T any](proc *process.Process, mode fileservice.SQLReadMode, provider string,
+	read func(context.Context, fileservice.FileService) (T, error), releaseInput func(),
+) (result T, err error) {
+	if releaseInput != nil {
+		defer func() {
+			if releaseInput != nil {
+				releaseInput()
+			}
+		}()
+	}
+	ctx, fs := proc.Ctx, proc.GetFileService()
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	var releaseIO func()
 	switch mode {
 	case fileservice.SQLReadLocal:
 		err = localReadSlots.Acquire(ctx, 1)
-		release = func() { localReadSlots.Release(1) }
+		releaseIO = func() { localReadSlots.Release(1) }
 	case fileservice.SQLReadDiskCache:
-		if !localReadSlots.TryAcquire(1) {
-			ctx = fileservice.WithSQLDiskCacheRead(process.SQLFileAccessContext(ctx, proc), nil)
-			return read(ctx, fs)
+		if localReadSlots.TryAcquire(1) {
+			releaseIO = sync.OnceFunc(func() { localReadSlots.Release(1) })
+		} else {
+			ctx = fileservice.WithSQLDiskCacheRead(ctx, nil)
 		}
-		release = sync.OnceFunc(func() { localReadSlots.Release(1) })
 	case fileservice.SQLReadBlocking:
-		release, err = acquireBlockingRead(ctx, provider)
-	default:
-		return read(process.SQLFileAccessContext(ctx, proc), fs)
+		releaseIO, err = acquireBlockingRead(ctx, provider)
 	}
 	if err != nil {
-		var zero T
-		return zero, err
+		return result, err
+	}
+	if releaseIO == nil {
+		result, err = read(process.SQLFileAccessContext(ctx, proc), fs)
+		if err == nil {
+			releaseInput = nil
+		}
+		return result, err
+	}
+
+	var discard func(T)
+	if releaseInput != nil {
+		release := releaseInput
+		discard = func(T) { release() }
+		releaseInput = nil
 	}
 	account, role := proc.GetSessionInfo().Account, proc.GetSessionInfo().Role
 	counters := new(perfcounter.CounterSet)
 	stats := statistic.NewStatsInfo()
 	started := time.Now()
-	result, err := async.Await(ctx, release, func(worker context.Context) (T, error) {
+	result, err = async.Await(ctx, releaseIO, func(worker context.Context) (T, error) {
 		worker = fileservice.WithSQLFileAccess(worker, account, role)
 		if mode == fileservice.SQLReadDiskCache {
-			worker = fileservice.WithSQLDiskCacheRead(worker, release)
+			worker = fileservice.WithSQLDiskCacheRead(worker, releaseIO)
 		}
 		worker = perfcounter.WithCounterSet(worker, counters)
 		worker = statistic.ContextWithStatsInfo(worker, stats)
 		return read(worker, fs)
-	}, nil)
+	}, discard)
 
 	// A canceled worker may still update its private counters. Only the
 	// caller merges the snapshot, before its query statistics can be reused.

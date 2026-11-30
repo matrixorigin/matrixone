@@ -19,7 +19,6 @@ import (
 	"io"
 	"net/url"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -169,7 +168,7 @@ func (r datalinkContextReader) Read(p []byte) (int, error) {
 
 // Document converters may outlive cancellation. A stalled conversion must not
 // reserve an I/O slot or prevent other SQL file reads.
-var documentSlots = semaphore.NewWeighted(int64(runtime.GOMAXPROCS(0)))
+var documentSlots = semaphore.NewWeighted(int64(perProviderReads))
 
 func (d Datalink) GetPlainText(proc *process.Process) ([]byte, error) {
 	var extract func([]byte) ([]byte, error)
@@ -189,14 +188,31 @@ func (d Datalink) GetPlainText(proc *process.Process) ([]byte, error) {
 		}
 		return extract(data)
 	}
-	if err := documentSlots.Acquire(ctx, 1); err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	release := func() { documentSlots.Release(1) }
-	data, err := d.GetBytes(proc)
+	path, err := d.parsedPath()
 	if err != nil {
-		release()
 		return nil, err
+	}
+	mode, provider := fileservice.SQLReadModeForPath(proc.GetFileService(), path, d.Size >= 0, true)
+	releaseInput, err := documentInputs.acquire(ctx, mode, provider)
+	if err != nil {
+		return nil, err
+	}
+	data, err := readClassifiedDatalink(proc, mode, provider, func(ctx context.Context, fs fileservice.FileService) ([]byte, error) {
+		return d.readBytes(ctx, fs, -1)
+	}, releaseInput)
+	if err != nil {
+		return nil, err
+	}
+	if err = documentSlots.Acquire(ctx, 1); err != nil {
+		releaseInput()
+		return nil, err
+	}
+	release := func() {
+		documentSlots.Release(1)
+		releaseInput()
 	}
 	return async.Await(ctx, release, func(ctx context.Context) ([]byte, error) {
 		if err := ctx.Err(); err != nil {

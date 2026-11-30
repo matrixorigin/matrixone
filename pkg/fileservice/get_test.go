@@ -47,7 +47,7 @@ func TestSQLReadModeForPath(t *testing.T) {
 		{"unknown named service", &S3FS{name: "shared"}, named, true, SQLReadBlocking},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mode, _ := SQLReadModeForPath(tc.fs, tc.path, tc.cachedRange)
+			mode, _ := SQLReadModeForPath(tc.fs, tc.path, tc.cachedRange, false)
 			assert.Equal(t, tc.want, mode)
 		})
 	}
@@ -57,15 +57,29 @@ func TestSQLReadModeForPath(t *testing.T) {
 }
 
 func TestBlockingSQLReadsShareTheProviderAuthority(t *testing.T) {
-	mode, configured := objectStorageSQLReadSource(objectStorageHDFS, ObjectStorageArguments{Endpoint: "HOST:9000"})
+	mode, configured := objectStorageSQLReadSource(objectStorageHDFS, ObjectStorageArguments{Endpoint: "HOST:9000"}, true)
 	assert.Equal(t, SQLReadBlocking, mode)
 	mode, dynamic := SQLReadModeForPath(nil, Path{Service: "hdfs", File: "another-object",
-		ServiceArguments: []string{"endpoint=hdfs://caller@host:9000/path?user=other", "user=tenant"}}, false)
+		ServiceArguments: []string{"endpoint=hdfs://caller@host:9000/path?user=other", "user=tenant"}}, false, false)
 	assert.Equal(t, SQLReadBlocking, mode)
 	assert.Equal(t, "endpoint:host:9000", configured)
 	assert.Equal(t, configured, dynamic)
-	_, other := SQLReadModeForPath(nil, Path{Service: "hdfs", ServiceArguments: []string{"endpoint=other:9000"}}, false)
+	_, other := SQLReadModeForPath(nil, Path{Service: "hdfs", ServiceArguments: []string{"endpoint=other:9000"}}, false, false)
 	assert.NotEqual(t, configured, other)
+}
+
+func TestSQLDocumentReadsShareTheProviderAuthority(t *testing.T) {
+	mode, key := objectStorageSQLReadSource(objectStorageAWS, ObjectStorageArguments{Endpoint: "https://HOST:9000"}, true)
+	assert.Equal(t, SQLReadInline, mode)
+	assert.Equal(t, "endpoint:host:9000", key)
+	fs := &S3FS{name: "store", sqlReadMode: mode, sqlReadProvider: key, diskCache: &DiskCache{}}
+	mode, named := SQLReadModeForPath(fs, Path{Service: "store", File: "range"}, true, true)
+	assert.Equal(t, SQLReadDiskCache, mode)
+	mode, dynamic := SQLReadModeForPath(nil, Path{Service: "s3-opts", File: "object",
+		ServiceArguments: []string{"endpoint=https://host:9000", "bucket=other", "key=test", "secret=test"}}, false, true)
+	assert.Equal(t, SQLReadInline, mode)
+	assert.Equal(t, key, named)
+	assert.Equal(t, key, dynamic)
 }
 
 func TestGetForBackup(t *testing.T) {

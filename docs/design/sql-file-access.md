@@ -112,9 +112,14 @@ returns. Configured services remain owned by their registry. The caller records
 the worker's observed I/O statistics before returning.
 
 Document conversion and WASM compilation have their own worker capacity.
-A document slot covers both reading and conversion so the worker count also
-bounds the number of retained input images. WASM fetches an image before
-taking a compiler slot, so a stalled fetch cannot occupy compiler capacity.
+Timed document reads reserve input capacity from fetch through conversion.
+For an initial GOMAXPROCS of P, there are P−1 shared input slots, one reserved
+for local reads and two each for blocking and cooperative remote reads.
+An endpoint can use one reservation in its class. After the read and close
+succeed, the request can take one of P converter slots. A canceled request
+releases its input when the worker that still owns it finishes.
+WASM fetches an image before taking a compiler slot, so a stalled fetch
+cannot occupy compiler capacity.
 The usual result limits apply with or without `max_execution_time`.
 The coordinator carries the statement-timeout scope alongside the remote
 pipeline's RPC deadline.

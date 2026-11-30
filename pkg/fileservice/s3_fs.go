@@ -117,7 +117,7 @@ func NewS3FS(
 		parallelMode:    args.ParallelMode,
 	}
 
-	fs.sqlReadMode, fs.sqlReadProvider = objectStorageSQLReadSource(backend, args)
+	fs.sqlReadMode, fs.sqlReadProvider = objectStorageSQLReadSource(backend, args, true)
 
 	var err error
 	switch backend {

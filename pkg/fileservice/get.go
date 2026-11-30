@@ -141,10 +141,10 @@ const (
 	SQLReadDiskCache
 )
 
-// SQLReadModeForPath also identifies the source of opaque work. Only an
-// admitted blocking read needs a provider key. Object paths, options and
-// credentials never participate in that key.
-func SQLReadModeForPath(fs FileService, path Path, cachedRange bool) (SQLReadMode, string) {
+// SQLReadModeForPath identifies the I/O mode and the provider for blocking
+// reads. Callers that also admit buffered input can request a provider for
+// cooperative reads. The key excludes object paths, options and credentials.
+func SQLReadModeForPath(fs FileService, path Path, cachedRange, identifyProvider bool) (SQLReadMode, string) {
 	if path.Service == "" {
 		return SQLReadLocal, ""
 	}
@@ -154,7 +154,7 @@ func SQLReadModeForPath(fs FileService, path Path, cachedRange bool) (SQLReadMod
 			return SQLReadInline, "" // The normal path reports the argument error.
 		}
 		args.callerCredentialsOnly = true
-		return objectStorageSQLReadSource(selectObjectStorageBackend(args), args)
+		return objectStorageSQLReadSource(selectObjectStorageBackend(args), args, identifyProvider)
 	}
 
 	service, err := Get[ETLFileService](fs, path.Service)
@@ -166,18 +166,18 @@ func SQLReadModeForPath(fs FileService, path Path, cachedRange bool) (SQLReadMod
 		return SQLReadLocal, ""
 	case *S3FS:
 		if service.sqlReadMode == SQLReadInline && cachedRange && service.diskCache != nil {
-			return SQLReadDiskCache, ""
+			return SQLReadDiskCache, service.sqlReadProvider
 		}
 		return service.sqlReadMode, service.sqlReadProvider
 	}
 	return SQLReadBlocking, service.Name()
 }
 
-// Name a blocking endpoint by its authority, shared across configured and
+// Name an endpoint by its authority, shared across configured and
 // dynamic instances. File names, userinfo and credentials are not identities.
-func objectStorageSQLReadSource(backend objectStorageBackend, args ObjectStorageArguments) (SQLReadMode, string) {
+func objectStorageSQLReadSource(backend objectStorageBackend, args ObjectStorageArguments, identifyProvider bool) (SQLReadMode, string) {
 	mode := objectStorageReadMode(backend, args)
-	if mode != SQLReadBlocking {
+	if mode == SQLReadLocal || mode != SQLReadBlocking && !identifyProvider {
 		return mode, ""
 	}
 	u, err := url.Parse(args.Endpoint)

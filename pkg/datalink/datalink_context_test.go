@@ -19,9 +19,9 @@ import (
 	"context"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -86,7 +86,7 @@ func TestPlainTextReturnsWhilePDFExtractionIsBlocked(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		// Join the converter before restoring its process-wide test setting.
-		n := int64(runtime.GOMAXPROCS(0))
+		n := int64(perProviderReads)
 		require.NoError(t, documentSlots.Acquire(ctx, n))
 		defer documentSlots.Release(n)
 		pdf.PDFTOTEXT_EXISTS = old
@@ -110,8 +110,100 @@ func TestPlainTextReturnsWhilePDFExtractionIsBlocked(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("PDF extraction blocked the query")
 	}
+	releaseInput, _ := documentInputs.local.acquireOrWait("")
+	if releaseInput != nil {
+		releaseInput()
+		t.Fatal("the converter still owns the document input")
+	}
+	n := int64(perProviderReads)
+	if documentSlots.TryAcquire(n) {
+		documentSlots.Release(n)
+		t.Fatal("the running converter released its permit before returning")
+	}
 	require.NoError(t, os.WriteFile(release, nil, 0600))
 	require.Eventually(t, func() bool { _, err := os.Stat(done); return err == nil }, 5*time.Second, 10*time.Millisecond)
+}
+
+func TestPlainTextCancellationWhileFetchingOrWaitingForConverter(t *testing.T) {
+	for _, phase := range []string{"fetch", "converter admission"} {
+		t.Run(phase, func(t *testing.T) {
+			ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
+			defer stop()
+			caller, cancel := context.WithCancel(ctx)
+			defer cancel()
+			started, resume := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(resume) })
+			reader := &blockedReader{
+				closed: make(chan struct{}),
+				read:   func([]byte) (int, error) { return 0, io.EOF },
+			}
+			service := &blockedReadService{name: "documents", open: func(_ context.Context, v *fileservice.IOVector) error {
+				close(started)
+				if phase == "fetch" {
+					<-resume
+				}
+				*v.Entries[0].ReadCloserForRead = reader
+				return nil
+			}}
+			proc := readTestProcess(t, service, process.WithStatementTimeout(caller, process.StatementTimeoutExecution))
+			link := Datalink{Url: &url.URL{Path: "/document.docx"}, MoPath: "documents:document.docx", Size: -1}
+			if phase == "converter admission" {
+				n := int64(perProviderReads)
+				require.NoError(t, documentSlots.Acquire(ctx, n))
+				defer documentSlots.Release(n)
+			}
+			result := make(chan error, 1)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_, err := link.GetPlainText(proc)
+				result <- err
+			}()
+			defer func() { cancel(); unblock(); <-done }()
+			select {
+			case <-started:
+			case <-ctx.Done():
+				t.Fatal("document fetch did not start")
+			}
+			joinFetch := func() {
+				n := int64(2 * perProviderReads)
+				require.NoError(t, blockingReadSlots.Acquire(ctx, n))
+				blockingReadSlots.Release(n)
+			}
+			if phase == "converter admission" {
+				select {
+				case <-reader.closed:
+				case <-ctx.Done():
+					t.Fatal("fetch waited for a converter permit")
+				}
+				joinFetch()
+			}
+			cancel()
+			select {
+			case err := <-result:
+				require.ErrorIs(t, err, context.Canceled)
+			case <-ctx.Done():
+				t.Fatal("canceled request did not return")
+			}
+			if phase == "fetch" {
+				release, _ := documentInputs.blocking.acquireOrWait(service.Name())
+				if release != nil {
+					release()
+					t.Fatal("late fetch released its input permit before returning")
+				}
+				unblock()
+				joinFetch()
+				select {
+				case <-reader.closed:
+				default:
+					t.Fatal("late reader was not closed")
+				}
+			}
+			release, _ := documentInputs.blocking.acquireOrWait(service.Name())
+			require.NotNil(t, release, "the input permit must be reusable after cleanup")
+			release()
+		})
+	}
 }
 
 func TestPlainTextLargeInputWithStatementTimeout(t *testing.T) {
