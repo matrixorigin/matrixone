@@ -12,13 +12,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: sca-go-module-cache
+  group: validate-sca-producer-budget
   cancel-in-progress: false
 
 jobs:
   warm-sca-caches:
     name: Warm SCA caches
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/codex/validate-sca-producer-budget'
     runs-on: ${{ vars.SCA_RUNNER_LABEL || 'arm64-mo-shanghai-4c8g' }}
     timeout-minutes: 90
     steps:
