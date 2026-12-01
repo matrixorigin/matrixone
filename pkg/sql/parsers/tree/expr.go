@@ -1075,6 +1075,10 @@ func (node *FuncExpr) Format(ctx *FmtCtx) {
 		node.Exprs[0].Format(ctx)
 		ctx.WriteString(", ")
 		node.Exprs[1].Format(ctx)
+		if ctx.preserveExecutableSyntax && node.OrderBy != nil && !node.WithinGroup {
+			ctx.WriteByte(' ')
+			node.OrderBy.Format(ctx)
+		}
 	} else if isGroupConcat && len(node.Exprs) > 0 {
 		// The parser stores GROUP_CONCAT's separator as the final expression so
 		// binders can consume it uniformly. It is not a concatenated argument.

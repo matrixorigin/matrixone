@@ -237,6 +237,13 @@ $$
 rows, err = mo.sql("select length(cast(cast(st_geomfromtext('POINT(1 2)') as geometry32) as varbinary)), length(cast(cast(st_geomfromtext('POINT(1 2)') as point32) as varbinary)) from db_join_clone_src.literal_probe")
 out_answer = ":".join(rows[0]) if err == None else err
 $$;
+create table db_join_clone_src.agg_probe(k int, v varchar(8));
+insert into db_join_clone_src.agg_probe values (1,'a'), (2,'b'), (3,'c');
+create procedure db_join_clone_src.p_listagg_order(out answer varchar(128)) language 'starlark'
+$$
+rows, err = mo.sql("select listagg(v, '-' order by k desc), listagg(v, '-') within group (order by k desc) from db_join_clone_src.agg_probe")
+out_answer = ":".join(rows[0]) if err == None else err
+$$;
 create database db_join_clone_dst clone db_join_clone_src;
 call db_join_clone_src.p(@join_source);
 call db_join_clone_dst.p(@join_target);
@@ -303,6 +310,10 @@ use db0_copy_0;
 call db_join_clone_src.p_geo_width(@geo_source);
 call db_join_clone_dst.p_geo_width(@geo_target);
 select @geo_source, @geo_target;
+call db_join_clone_src.p_listagg_order(@listagg_source);
+call db_join_clone_dst.p_listagg_order(@listagg_target);
+select @listagg_source, @listagg_target;
+select count(*) as preserved_inline_sort from mo_catalog.mo_stored_procedure where db = 'db_join_clone_dst' and name = 'p_listagg_order' and body like '%, ''-'' order by `k` desc)%';
 drop database db_join_clone_dst;
 drop database db_join_clone_src;
 
