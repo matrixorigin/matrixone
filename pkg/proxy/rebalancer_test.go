@@ -31,7 +31,42 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
 	"github.com/matrixorigin/matrixone/pkg/frontend"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
+	pluginpb "github.com/matrixorigin/matrixone/pkg/pb/plugin"
 )
+
+type noRefreshCluster struct{ clusterservice.MOCluster }
+
+type failedRefreshCluster struct{ clusterservice.MOCluster }
+
+func (failedRefreshCluster) Refresh(context.Context) error { return context.DeadlineExceeded }
+
+type gatedRefreshCluster struct {
+	clusterservice.MOCluster
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (c gatedRefreshCluster) Refresh(ctx context.Context) error {
+	err := c.MOCluster.(clusterservice.AuthoritativeRefresher).Refresh(ctx)
+	close(c.entered)
+	select {
+	case <-c.release:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+type blockingRefreshCluster struct {
+	clusterservice.MOCluster
+	entered chan struct{}
+}
+
+func (c blockingRefreshCluster) Refresh(ctx context.Context) error {
+	close(c.entered)
+	<-ctx.Done()
+	return ctx.Err()
+}
 
 func testRebalancer(
 	t *testing.T, st *stopper.Stopper, logger *log.MOLogger, mc clusterservice.MOCluster,
@@ -424,6 +459,254 @@ func TestCollectTunnelsMixedRouteOrigins(t *testing.T) {
 	got := re.collectTunnels(hash)
 	require.Len(t, got, 1)
 	require.True(t, got[0] == builtin)
+}
+
+func TestCollectTunnelsPluginSessionsDoNotMaskBuiltinImbalance(t *testing.T) {
+	rt := runtime.DefaultRuntime()
+	runtime.SetupServiceBasedRuntime("", rt)
+	hc := &mockHAKeeperClient{}
+	mc := clusterservice.NewMOCluster("", hc, 3*time.Second)
+	defer mc.Close()
+	rt.SetGlobalVariables(runtime.ClusterService, mc)
+	labels := newLabelInfo("t1", nil)
+	hash := LabelHash("plugin-balance")
+	tenantLabels := map[string]metadata.LabelList{
+		tenantLabelKey: {Labels: []string{"t1"}},
+	}
+	a := prepareCN("a", hc, hash, labels, tenantLabels)
+	prepareCN("b", hc, hash, labels, tenantLabels)
+	shared := prepareCN("shared", hc, hash, labels, nil)
+	shared.pluginSelected = true
+	mc.ForceRefresh(true)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	re := &rebalancer{sid: "", mc: mc, connManager: newConnManager(), tolerance: 0.3}
+	builtin := make(map[*tunnel]bool)
+	for range 10 {
+		tun := newTunnel(ctx, rt.Logger(), nil)
+		builtin[tun] = true
+		re.connManager.connect(a, tun)
+		re.connManager.connect(shared, newTunnel(ctx, rt.Logger(), nil))
+	}
+	got := re.collectTunnels(hash)
+	require.Len(t, got, 3)
+	for _, tun := range got {
+		require.True(t, builtin[tun], "plugin-selected tunnel was rebalanced")
+	}
+}
+
+func TestCollectTunnelsPluginSourceNeedsFreshSnapshot(t *testing.T) {
+	rt := runtime.DefaultRuntime()
+	runtime.SetupServiceBasedRuntime("", rt)
+	hc := &mockHAKeeperClient{}
+	mc := clusterservice.NewMOCluster("", hc, time.Hour)
+	defer mc.Close()
+	rt.SetGlobalVariables(runtime.ClusterService, mc)
+	labels := newLabelInfo("t1", nil)
+	hash := LabelHash("plugin-freshness")
+	prepareCN("target", hc, hash, labels, map[string]metadata.LabelList{
+		tenantLabelKey: {Labels: []string{"t1"}},
+	})
+	mc.ForceRefresh(true)
+	// HAKeeper knows the just-admitted source, but the published snapshot does not.
+	source := prepareCN("source", hc, hash, labels, nil)
+	source.pluginSelected = true
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tun := newTunnel(ctx, rt.Logger(), nil)
+	manager := newConnManager()
+	manager.connect(source, tun)
+	for _, tc := range []struct {
+		name string
+		mc   clusterservice.MOCluster
+	}{
+		{"no authoritative refresh", noRefreshCluster{mc}},
+		{"refresh failed", failedRefreshCluster{mc}},
+		{"refresh succeeds", mc},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re := &rebalancer{sid: "", mc: tc.mc, connManager: manager}
+			require.Empty(t, re.collectTunnels(hash))
+		})
+	}
+	// After a successful refresh confirms actual removal, evacuation is safe.
+	hc.Lock()
+	hc.value.CNStores = hc.value.CNStores[:1]
+	hc.Unlock()
+	mc.ForceRefresh(true)
+	re := &rebalancer{sid: "", mc: mc, connManager: manager}
+	require.Equal(t, []*tunnel{tun}, re.collectTunnels(hash))
+}
+
+func TestCollectTunnelsPluginOnlyTarget(t *testing.T) {
+	rt := runtime.DefaultRuntime()
+	runtime.SetupServiceBasedRuntime("", rt)
+	hc := &mockHAKeeperClient{}
+	mc := clusterservice.NewMOCluster("", hc, time.Hour)
+	defer mc.Close()
+	rt.SetGlobalVariables(runtime.ClusterService, mc)
+	labels := newLabelInfo("t1", map[string]string{"k": "wanted"})
+	hash := LabelHash("plugin-only-target")
+	source := prepareCN("source", hc, hash, labels, map[string]metadata.LabelList{
+		tenantLabelKey: {Labels: []string{"t1"}},
+		"k":            {Labels: []string{"wanted"}},
+	})
+	source.pluginSelected = true
+	target := prepareCN("target", hc, hash, labels, map[string]metadata.LabelList{
+		tenantLabelKey: {Labels: []string{"t1"}},
+		"k":            {Labels: []string{"plugin"}},
+	})
+	hc.Lock()
+	hc.value.CNStores = hc.value.CNStores[1:]
+	hc.Unlock()
+	mc.ForceRefresh(true)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	manager := newConnManager()
+	var recommended *metadata.CNService
+	pr := newPluginRouter("", &mockRouter{}, &mockPlugin{mockRecommendCNFn: func(_ context.Context, ci clientInfo) (*pluginpb.Recommendation, error) {
+		if recommended == nil || ci.username == "blocked" {
+			return &pluginpb.Recommendation{Action: pluginpb.Reject}, nil
+		}
+		return &pluginpb.Recommendation{Action: pluginpb.Select, CN: recommended}, nil
+	}})
+	tun := newTunnel(ctx, rt.Logger(), nil)
+	tun.mu.Lock()
+	tun.cc = &clientConn{router: pr, clientInfo: clientInfo{labelInfo: labels, hash: hash, username: "allowed"}}
+	tun.mu.Unlock()
+	manager.connect(source, tun)
+	re := &rebalancer{sid: "", mc: mc, connManager: manager}
+	require.Empty(t, re.collectTunnels(hash), "plugin rejected the only available target")
+	recommended = &metadata.CNService{ServiceID: "source", SQLAddress: source.addr}
+	require.Empty(t, re.collectTunnels(hash), "plugin still recommends the old source")
+	recommended = &metadata.CNService{ServiceID: target.uuid, SQLAddress: target.addr}
+	require.Equal(t, []*tunnel{tun}, re.collectTunnels(hash))
+	blocked := newTunnel(ctx, rt.Logger(), nil)
+	blocked.mu.Lock()
+	blocked.cc = &clientConn{router: pr, clientInfo: clientInfo{labelInfo: labels, hash: hash, username: "blocked"}}
+	blocked.mu.Unlock()
+	manager.connect(source, blocked)
+	require.Equal(t, []*tunnel{tun}, re.collectTunnels(hash), "plugin must inspect each client's username")
+
+	// The plugin may block on a control-plane call. The manager must remain
+	// usable, and a registration removed during the call must not be queued.
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	pr.plugin = &mockPlugin{mockRecommendCNFn: func(ctx context.Context, _ clientInfo) (*pluginpb.Recommendation, error) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+			return &pluginpb.Recommendation{Action: pluginpb.Select, CN: recommended}, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}}
+	result := make(chan []*tunnel, 1)
+	go func() { result <- re.collectTunnels(hash) }()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("plugin probe did not start")
+	}
+	disconnected := make(chan struct{})
+	go func() {
+		manager.disconnect(source, tun)
+		manager.disconnect(source, blocked)
+		close(disconnected)
+	}()
+	select {
+	case <-disconnected:
+	case <-time.After(3 * time.Second):
+		t.Fatal("plugin probe held the connection-manager lock")
+	}
+	close(release)
+	select {
+	case got := <-result:
+		require.Empty(t, got, "a removed registration was queued")
+	case <-time.After(3 * time.Second):
+		t.Fatal("plugin probe did not finish")
+	}
+}
+
+func TestCollectTunnelsFreshnessAppliesOnlyToObservedRegistrations(t *testing.T) {
+	rt := runtime.DefaultRuntime()
+	runtime.SetupServiceBasedRuntime("", rt)
+	hc := &mockHAKeeperClient{}
+	mc := clusterservice.NewMOCluster("", hc, time.Hour)
+	defer mc.Close()
+	rt.SetGlobalVariables(runtime.ClusterService, mc)
+	labels := newLabelInfo("t1", nil)
+	hash := LabelHash("refresh-registration")
+	prepareCN("target", hc, hash, labels, map[string]metadata.LabelList{
+		tenantLabelKey: {Labels: []string{"t1"}},
+	})
+	mc.ForceRefresh(true)
+	old := &CNServer{uuid: "old", hash: hash, reqLabel: labels, pluginSelected: true}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	manager := newConnManager()
+	oldTunnel := newTunnel(ctx, rt.Logger(), nil)
+	manager.connect(old, oldTunnel)
+	gate := gatedRefreshCluster{MOCluster: mc, entered: make(chan struct{}), release: make(chan struct{})}
+	re := &rebalancer{sid: "", mc: gate, connManager: manager}
+	result := make(chan []*tunnel, 1)
+	go func() { result <- re.collectTunnels(hash) }()
+	select {
+	case <-gate.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("refresh did not finish")
+	}
+	// This source is admitted after the refresh and remains absent from the
+	// published snapshot. It must not borrow the old source's removal evidence.
+	newSource := prepareCN("new", hc, hash, labels, nil)
+	newSource.pluginSelected = true
+	newTunnel := newTunnel(ctx, rt.Logger(), nil)
+	manager.connect(newSource, newTunnel)
+	close(gate.release)
+	select {
+	case got := <-result:
+		require.Equal(t, []*tunnel{oldTunnel}, got)
+	case <-time.After(3 * time.Second):
+		t.Fatal("collection did not finish")
+	}
+}
+
+func TestCollectTunnelsRefreshHonorsCancellation(t *testing.T) {
+	rt := runtime.DefaultRuntime()
+	runtime.SetupServiceBasedRuntime("", rt)
+	hc := &mockHAKeeperClient{}
+	mc := clusterservice.NewMOCluster("", hc, time.Hour)
+	defer mc.Close()
+	rt.SetGlobalVariables(runtime.ClusterService, mc)
+	labels := newLabelInfo("t1", nil)
+	hash := LabelHash("refresh-cancel")
+	prepareCN("target", hc, hash, labels, map[string]metadata.LabelList{
+		tenantLabelKey: {Labels: []string{"t1"}},
+	})
+	mc.ForceRefresh(true)
+	manager := newConnManager()
+	manager.connect(&CNServer{uuid: "missing", hash: hash, reqLabel: labels, pluginSelected: true},
+		newTunnel(context.Background(), rt.Logger(), nil))
+	gate := blockingRefreshCluster{MOCluster: mc, entered: make(chan struct{})}
+	re := &rebalancer{sid: "", mc: gate, connManager: manager}
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan []*tunnel, 1)
+	go func() { result <- re.collectTunnelsContext(ctx, hash) }()
+	select {
+	case <-gate.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("refresh did not start")
+	}
+	cancel()
+	select {
+	case got := <-result:
+		require.Empty(t, got)
+	case <-time.After(3 * time.Second):
+		t.Fatal("collection ignored cancellation")
+	}
 }
 
 func TestDoRebalance(t *testing.T) {
