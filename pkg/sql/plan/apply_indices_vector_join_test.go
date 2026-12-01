@@ -700,12 +700,20 @@ func TestApplyIndicesForSortUsingIvfflat_JoinThroughKeepsProviderChild(t *testin
 	vecCtx := tc.builder.buildVectorSortContextThroughJoin(tc.projNode)
 	require.NotNil(t, vecCtx)
 
-	newNodeID, err := tc.builder.applyIndicesForSortUsingIvfflat(tc.projNodeID, vecCtx, newVectorJoinIvfIndex(), nil, nil)
+	index := newVectorJoinIvfIndex()
+	_, err := tc.builder.applyIndicesForSortUsingIvfflat(tc.projNodeID, vecCtx, index, nil, nil)
+	require.NoError(t, err)
+	require.Nil(t, findIvfTableFunctionNode(tc.builder, tc.projNodeID), "the provider's non-NULL vector only proves one side")
+
+	scan := vecCtx.scanNode
+	scan.FilterList = []*plan.Expr{newVectorJoinIsNotNullFilter(scan.BindingTags[0], 1)}
+	newNodeID, err := tc.builder.applyIndicesForSortUsingIvfflat(tc.projNodeID, vecCtx, index, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, tc.projNodeID, newNodeID)
 
-	funcScan := findFirstNodeByType(tc.builder, plan.Node_FUNCTION_SCAN)
+	funcScan := findIvfTableFunctionNode(tc.builder, tc.projNodeID)
 	require.NotNil(t, funcScan)
+	require.Equal(t, "ivf_search", funcScan.TableDef.TblFunc.Name)
 	require.Equal(t, []int32{tc.providerNodeID}, funcScan.Children)
 	require.Equal(t, int32(1), funcScan.TblFuncExprList[1].GetCol().ColPos)
 }

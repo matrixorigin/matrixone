@@ -207,7 +207,7 @@ func TestIssue27966FrontendIVFInternalSQLPreservesQueryPool(t *testing.T) {
 	execIssue27966SQL(t, ctx, conn, "use `"+dbName+"`")
 	execIssue27966SQL(t, ctx, conn, "set ivf_preload_entries = 0")
 	execIssue27966SQL(t, ctx, conn, "set probe_limit = 4")
-	execIssue27966SQL(t, ctx, conn, "create table t (id bigint primary key, embedding vecf32(4))")
+	execIssue27966SQL(t, ctx, conn, "create table t (id bigint primary key, embedding vecf32(4) not null)")
 	execIssue27966SQL(t, ctx, conn, `insert into t values
 		(1, '[0,0,0,0]'), (2, '[1,0,0,0]'), (3, '[2,0,0,0]'), (4, '[3,0,0,0]'),
 		(5, '[4,0,0,0]'), (6, '[5,0,0,0]'), (7, '[6,0,0,0]'), (8, '[7,0,0,0]')`)

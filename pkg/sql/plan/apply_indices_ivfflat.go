@@ -1224,7 +1224,7 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 	}
 
 	partType := scanNode.TableDef.Cols[partPos].Typ
-	// IVF entries omit NULL embeddings, but ordinary SQL can rank them.
+	// IVF search omits NULL distances, but an ordinary SQL sort can rank them.
 	// Retain the relational plan unless the indexed scan proves they are absent.
 	if vecCtx.rankOption == nil && !partType.NotNullable {
 		if len(scanNode.BindingTags) != 1 || !filterListHasIsNotNullOnCol(scanNode.FilterList, scanNode.BindingTags[0], partPos) {
