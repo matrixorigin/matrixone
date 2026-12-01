@@ -44,6 +44,7 @@ const (
 	bigDataTaskCntThreshold   = 4
 	objectOpsTriggerThreshold = 5
 	manualMergeRetryWindow    = time.Minute
+	maxIdleMergeInterval      = 24 * time.Hour
 	// The deadline timer can fire a little late. Allow one final attempt, then
 	// expire retained candidates at the end of this bounded grace period.
 	manualMergeRetryGrace = 5 * time.Second
@@ -63,14 +64,16 @@ type mergeTask struct {
 }
 
 type mergeSchedulerGeneration struct {
-	stopCh chan struct{}
-	ioChan chan *MMsg
+	stopCh              chan struct{}
+	ioChan              chan *MMsg
+	reservationReleased chan struct{}
 }
 
 func newMergeSchedulerGeneration() *mergeSchedulerGeneration {
 	return &mergeSchedulerGeneration{
-		stopCh: make(chan struct{}),
-		ioChan: make(chan *MMsg, 256),
+		stopCh:              make(chan struct{}),
+		ioChan:              make(chan *MMsg, 256),
+		reservationReleased: make(chan struct{}, 1),
 	}
 }
 
@@ -93,8 +96,8 @@ type MergeScheduler struct {
 	lifecycleMu sync.Mutex // Start must not rearm the queue before Stop joins the old loop
 	stopRecv    chan struct{}
 	stopped     atomic.Bool
-	// Owned by the main loop. Cleared only after scanning every table's queue.
-	mayHaveQueuedOneShots bool
+	// Only tables with queued one-shot work need release notifications or retry timers.
+	pendingOneShots map[*todoSupporter]struct{}
 
 	msgChan      chan *MMsg
 	bootstrapMsg *MMsg
@@ -119,7 +122,8 @@ func NewMergeScheduler(
 		baseInterval: baseInterval,
 		executor:     executor,
 
-		supps: make(map[uint64]*todoSupporter),
+		supps:           make(map[uint64]*todoSupporter),
+		pendingOneShots: make(map[*todoSupporter]struct{}),
 
 		stopRecv: make(chan struct{}, 1),
 		msgChan:  make(chan *MMsg, 4096),
@@ -184,14 +188,7 @@ func (a *MergeScheduler) Start() {
 		}
 		// A task from the previous generation may have completed while stopped.
 		// Recheck retained one-shot work before publishing the new loop.
-		now := a.clock.Now()
-		a.mayHaveQueuedOneShots = false
-		for _, supp := range a.supps {
-			if supp.hasPendingOneShot() {
-				a.mayHaveQueuedOneShots = true
-				a.pq.Update(supp.todo, now)
-			}
-		}
+		a.handleReservationReleased()
 		if a.bootstrapMsg != nil {
 			generation.ioChan <- &MMsg{
 				Kind:       a.bootstrapMsg.Kind,
@@ -257,18 +254,11 @@ func (a *MergeScheduler) notifyReservationReleased() {
 	if generation == nil {
 		return
 	}
-	msg := &MMsg{Kind: MMsgKindReservationReleased, generation: generation}
+	// A single wake rechecks all waiters. Completion may run inline while
+	// the scheduler is submitting work, even with a full command queue.
 	select {
-	case <-generation.stopCh:
-		return
+	case generation.reservationReleased <- struct{}{}:
 	default:
-	}
-	select {
-	case a.msgChan <- msg:
-	default:
-		// Completion can run inline while the scheduler is submitting a task.
-		// Do not wait for that same scheduler to drain a full message queue.
-		go a.sendMsgForGeneration(generation, msg)
 	}
 }
 
@@ -319,7 +309,6 @@ const (
 	MMsgKindConfig
 	MMsgKindVacuumCheck
 	MMsgKindConfigBootstrap
-	MMsgKindReservationReleased
 )
 
 type MMsgSwitch struct {
@@ -739,6 +728,7 @@ func (pq *todoPQ) Pop() any {
 	n := len(*pq)
 	item := (*pq)[n-1]
 	item.index = -1
+	(*pq)[n-1] = nil
 	*pq = (*pq)[0 : n-1]
 	return item
 }
@@ -955,6 +945,10 @@ func (a *MergeScheduler) handleMainLoop(
 	heartbeat := a.clock.NewTicker(time.Second * 60)
 
 	vacuumCheckTicker := a.clock.NewTicker(time.Hour * 1)
+	defer func() { a.stopRecv <- struct{}{} }()
+	defer nextReadyAtTimer.Stop()
+	defer heartbeat.Stop()
+	defer vacuumCheckTicker.Stop()
 
 	a.fallbackSchedVacuumCheck(generation)
 
@@ -1029,10 +1023,9 @@ func (a *MergeScheduler) handleMainLoop(
 
 		select {
 		case <-generation.stopCh:
-			// stop the loop
-			heartbeat.Stop()
-			a.stopRecv <- struct{}{}
 			return
+		case <-generation.reservationReleased:
+			a.handleReservationReleased()
 		case <-nextReadyAt:
 			// continue the loop
 		case <-heartbeat.Chan():
@@ -1082,23 +1075,14 @@ func (a *MergeScheduler) dispatchMsg(
 		} else if tableChange.DoneTask {
 			a.handleMergeDone(tableChange.Table, tableChange.EstSize)
 		}
-	case MMsgKindReservationReleased:
-		a.handleReservationReleased()
 	}
 }
 
 func (a *MergeScheduler) handleReservationReleased() {
-	if !a.mayHaveQueuedOneShots {
-		return
-	}
 	now := a.clock.Now()
-	a.mayHaveQueuedOneShots = false
-	for _, supp := range a.supps {
-		if supp.hasPendingOneShot() {
-			a.mayHaveQueuedOneShots = true
-			if supp.mergingTaskCnt.Load() == 0 {
-				a.pq.Update(supp.todo, now)
-			}
+	for supp := range a.pendingOneShots {
+		if supp.mergingTaskCnt.Load() == 0 {
+			a.pq.Update(supp.todo, now)
 		}
 	}
 }
@@ -1107,12 +1091,13 @@ func (a *MergeScheduler) nextManualRetryDue(supp *todoSupporter, now time.Time) 
 	delay := min(max(a.baseInterval, time.Second), manualMergeRetryWindow/4)
 	var due time.Time
 	for _, trigger := range supp.triggers {
-		if trigger.retryUntil.IsZero() || !now.Before(trigger.retryUntil.Add(manualMergeRetryGrace)) {
+		expiry := trigger.retryUntil.Add(manualMergeRetryGrace)
+		if trigger.retryUntil.IsZero() || !now.Before(expiry) {
 			continue
 		}
-		if !now.Before(trigger.retryUntil) {
-			if due.IsZero() || trigger.retryUntil.Add(manualMergeRetryGrace).Before(due) {
-				due = trigger.retryUntil.Add(manualMergeRetryGrace)
+		if !now.Before(trigger.retryUntil) || (supp.paused && !trigger.byUser) {
+			if due.IsZero() || expiry.Before(due) {
+				due = expiry
 			}
 			continue
 		}
@@ -1134,54 +1119,45 @@ func (a *MergeScheduler) nextManualRetryDue(supp *todoSupporter, now time.Time) 
 }
 
 func (m *todoSupporter) hasPendingOneShot() bool {
-	for _, trigger := range m.triggers {
-		if trigger.expire.IsZero() {
-			// An expired retry still needs the scheduler loop to release it.
-			return true
-		}
-	}
-	return false
+	// A durable policy patch, when present, is always first.
+	return len(m.triggers) > 0 && m.triggers[len(m.triggers)-1].expire.IsZero()
 }
 
 // pruneExpiredManualRetries runs on the scheduler loop, independently of
 // resource admission. It also returns the next expiry for PauseAll's timer.
 func (a *MergeScheduler) pruneExpiredManualRetries(now time.Time) time.Time {
-	if !a.mayHaveQueuedOneShots {
-		return time.Time{}
-	}
-	a.mayHaveQueuedOneShots = false
 	var nextExpiry time.Time
-	for _, supp := range a.supps {
+	for supp := range a.pendingOneShots {
 		kept := supp.triggers[:0]
 		for _, trigger := range supp.triggers {
-			if trigger.expire.IsZero() && !trigger.retryUntil.IsZero() && !now.Before(trigger.retryUntil.Add(manualMergeRetryGrace)) {
-				logutil.Warn("MergeExecutorEvent-DeferredRetryExpired",
-					zap.String("table", supp.todo.table.GetNameDesc()),
-					zap.Int("tasks", len(trigger.assigns)))
-				clear(trigger.assigns)
-				trigger.assigns = nil
-				continue
-			}
-			kept = append(kept, trigger)
-			if trigger.expire.IsZero() {
-				a.mayHaveQueuedOneShots = true
-				if !trigger.retryUntil.IsZero() && (nextExpiry.IsZero() || trigger.retryUntil.Add(manualMergeRetryGrace).Before(nextExpiry)) {
-					nextExpiry = trigger.retryUntil.Add(manualMergeRetryGrace)
+			if !trigger.retryUntil.IsZero() {
+				expiry := trigger.retryUntil.Add(manualMergeRetryGrace)
+				if !now.Before(expiry) {
+					logutil.Warn("MergeExecutorEvent-DeferredRetryExpired",
+						zap.String("table", supp.todo.table.GetNameDesc()),
+						zap.Int("tasks", len(trigger.assigns)))
+					clear(trigger.assigns)
+					trigger.assigns = nil
+					continue
+				}
+				if nextExpiry.IsZero() || expiry.Before(nextExpiry) {
+					nextExpiry = expiry
 				}
 			}
+			kept = append(kept, trigger)
 		}
 		clear(supp.triggers[len(kept):])
 		supp.triggers = kept
+		if !supp.hasPendingOneShot() {
+			delete(a.pendingOneShots, supp)
+		}
 	}
 	return nextExpiry
 }
 
 func (a *MergeScheduler) nextPendingManualRetryDue(now time.Time) (time.Time, bool) {
-	if !a.mayHaveQueuedOneShots {
-		return time.Time{}, false
-	}
 	var due time.Time
-	for _, supp := range a.supps {
+	for supp := range a.pendingOneShots {
 		candidate, ok := a.nextManualRetryDue(supp, now)
 		if ok && (due.IsZero() || candidate.Before(due)) {
 			due = candidate
@@ -1257,7 +1233,7 @@ func (a *MergeScheduler) handleTaskTrigger(
 		)
 	} else {
 		supp.triggers = append(supp.triggers, msg)
-		a.mayHaveQueuedOneShots = true
+		a.pendingOneShots[supp] = struct{}{}
 	}
 
 	// exec the task immediately
@@ -1397,6 +1373,7 @@ func (a *MergeScheduler) handleMergeDone(table catalog.MergeTable, esz int) {
 		supp.DoneTask()
 	}
 	a.rc.Release(int64(esz))
+	a.handleReservationReleased()
 }
 
 // region: schedule
@@ -1407,6 +1384,7 @@ func (a *MergeScheduler) doSched(
 ) {
 	// this table is dropped
 	if todo.table.HasDropCommitted() {
+		delete(a.pendingOneShots, a.supps[todo.table.ID()])
 		delete(a.supps, todo.table.ID())
 		heap.Pop(&a.pq)
 		return
@@ -1449,14 +1427,15 @@ func (a *MergeScheduler) doSched(
 	}
 	if attempts == 0 {
 		attempts = 1 // default policy or a durable policy patch
-	} else {
-		a.mayHaveQueuedOneShots = true
 	}
 	backoffApplied := false
 	for range attempts {
 		if a.doSchedTrigger(generation, todo, supp, &backoffApplied) {
-			return
+			break
 		}
+	}
+	if !supp.hasPendingOneShot() {
+		delete(a.pendingOneShots, supp)
 	}
 }
 
@@ -1502,6 +1481,9 @@ func (a *MergeScheduler) doSchedTrigger(
 	// this table is paused, postpone tasks if it triggered by inner codes.
 	// User triggerd disposal actions is allowed to run even if the table is paused.
 	if supp.paused && !trigger.byUser {
+		if !trigger.retryUntil.IsZero() {
+			supp.requeueManualRetry(trigger)
+		}
 		due := now.Add(time.Hour * 24)
 		if retryDue, ok := a.nextManualRetryDue(supp, now); ok {
 			due = retryDue
@@ -1568,14 +1550,10 @@ func (a *MergeScheduler) doSchedTrigger(
 			retry.retryUntil = afterGather.Add(manualMergeRetryWindow)
 		}
 		if afterGather.Before(retry.retryUntil) {
-			if retry == trigger {
-				retry.assigns = denied
-			} else {
-				// The launch pad reuses its result buffer for the next trigger.
-				retry.assigns = slices.Clone(denied)
-			}
+			// Fresh denials were appended to a separate slice. Subsequent
+			// attempts compact that same retry-owned slice in place.
+			retry.assigns = denied
 			supp.requeueManualRetry(retry)
-			a.mayHaveQueuedOneShots = true
 		} else {
 			logutil.Warn("MergeExecutorEvent-DeferredRetryExpired",
 				zap.String("table", todo.table.GetNameDesc()),
@@ -1607,8 +1585,8 @@ func (a *MergeScheduler) doSchedTrigger(
 
 	if len(tasks) == 0 {
 		// This table has no task to do, lower the priority of it
-		if !trigger.byUser && !*backoffApplied {
-			supp.nextDue = supp.nextDue * 2
+		if !trigger.byUser && !*backoffApplied && supp.nextDue < maxIdleMergeInterval {
+			supp.nextDue = min(supp.nextDue*2, maxIdleMergeInterval)
 			*backoffApplied = true
 		}
 	} else {
@@ -1628,8 +1606,6 @@ type launchPad struct {
 	clock          Clock
 	leveledObjects [MAX_LV_COUNT][]*objectio.ObjectStats
 	tombstoneStats []*objectio.ObjectStats
-	smallTombstone []*objectio.ObjectStats
-	bigTombstone   []*objectio.ObjectStats
 
 	table         catalog.MergeTable
 	lastMergeTime time.Duration
@@ -1638,32 +1614,17 @@ type launchPad struct {
 }
 
 func newLaunchPad(clock Clock) *launchPad {
-	p := &launchPad{
-		clock:          clock,
-		leveledObjects: [MAX_LV_COUNT][]*objectio.ObjectStats{},
-		tombstoneStats: make([]*objectio.ObjectStats, 0),
-		smallTombstone: make([]*objectio.ObjectStats, 0),
-		bigTombstone:   make([]*objectio.ObjectStats, 0),
-		revisedResults: make([]mergeTask, 0),
-	}
-	for i := range p.leveledObjects {
-		p.leveledObjects[i] = make([]*objectio.ObjectStats, 0)
-	}
-	return p
+	return &launchPad{clock: clock}
 }
 
 func (p *launchPad) Reset() {
 	for i := range p.leveledObjects {
-		clear(p.leveledObjects[i][:cap(p.leveledObjects[i])])
+		clear(p.leveledObjects[i])
 		p.leveledObjects[i] = p.leveledObjects[i][:0]
 	}
-	clear(p.smallTombstone[:cap(p.smallTombstone)])
-	p.smallTombstone = p.smallTombstone[:0]
-	clear(p.bigTombstone[:cap(p.bigTombstone)])
-	p.bigTombstone = p.bigTombstone[:0]
-	clear(p.tombstoneStats[:cap(p.tombstoneStats)])
+	clear(p.tombstoneStats)
 	p.tombstoneStats = p.tombstoneStats[:0]
-	clear(p.revisedResults[:cap(p.revisedResults)])
+	clear(p.revisedResults)
 	p.revisedResults = p.revisedResults[:0]
 	p.table = nil
 }

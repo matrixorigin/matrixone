@@ -16,7 +16,6 @@ package merge
 
 import (
 	"errors"
-	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
@@ -68,7 +67,7 @@ func (e *executor) executeFor(entry *catalog.TableEntry, task mergeTask) (succes
 		}
 	}
 
-	return e.scheduleMergeObjects(slices.Clone(objs), entry, task.isTombstone, level, note, task.resolveNamedObjects, doneCB)
+	return e.scheduleMergeObjects(objs, entry, task.isTombstone, level, note, task.resolveNamedObjects, doneCB)
 }
 
 func resolveMergeTaskObjects(entry *catalog.TableEntry, task mergeTask) ([]*catalog.ObjectEntry, bool) {

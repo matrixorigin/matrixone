@@ -126,8 +126,7 @@ func newMergeObjectsTask(
 				return nil, moerr.NewInvalidInputNoCtx("specified merge object is no longer available")
 			}
 			obj = current
-		}
-		if obj.HasDropIntent() {
+		} else if obj.HasDropIntent() {
 			continue
 		}
 		mergedObjs = append(mergedObjs, obj)
