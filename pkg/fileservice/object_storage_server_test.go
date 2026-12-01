@@ -20,13 +20,13 @@ import (
 	"fmt"
 	"io"
 	"iter"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"reflect"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2146,44 +2146,29 @@ func TestPromotedRequestTakesNextRoom(t *testing.T) {
 	}
 }
 
+// A stream's read-ahead takes memory only when it fits: the memory of the server never
+// passes its budget while a stream reads, and every charge is freed once it closes.
 func TestStreamMemoryAdmissionDoesNotOverflow(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		holdBuffer bool
-	}{
-		{name: "empty_budget_spills"},
-		{name: "occupied_budget_spills", holdBuffer: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
-			fs, _, data := newPrefetchRangeFS(t, 0, 16)
-			fs.server.memoryLimit = 2 * flightBufSize(1)
-			fs.diskCache.memoryPrefetchMax = math.MaxInt64
-			storage := newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
-			fs.server.raw = storage
-			open := func(offset, size int64, stream *io.ReadCloser) error {
-				vector := &IOVector{FilePath: "object", Policy: SkipAllCache,
-					Entries: []IOEntry{{Offset: offset, Size: size, ReadCloserForRead: stream}}}
-				return fs.Read(ctx, vector)
-			}
-			if tc.holdBuffer {
-				var held io.ReadCloser
-				require.NoError(t, open(1, 1, &held))
-				defer held.Close()
-				require.Equal(t, [2]int64{flightBufSize(1), 0}, fs.server.memoryInUse())
-			}
-			var stream io.ReadCloser
-			var err error
-			require.NotPanics(t, func() { err = open(0, math.MaxInt64, &stream) },
-				"a range larger than the memory budget must use a temporary file even when another stream holds memory")
-			require.NoError(t, err)
-			defer stream.Close()
-			require.NotNil(t, stream.(*streamReader).f.file)
-			got, err := io.ReadAll(stream)
-			require.NoError(t, err)
-			require.Equal(t, data, got)
-		})
+	SetStreamPartSizeForTest(t, 4<<10)
+	fs, _, objects := newStreamPartFS(t, 64<<10)
+	budget := flightBufSize(4 << 10)
+	fs.server.memoryLimit = budget
+	r := openStream(t, context.Background(), fs, strconv.Itoa(64<<10), 0, -1)
+	var got []byte
+	b := make([]byte, 1000)
+	for {
+		n, err := r.Read(b)
+		got = append(got, b[:n]...)
+		used := fs.server.memoryInUse()
+		require.LessOrEqual(t, used[foregroundRequest]+used[backgroundRequest], budget)
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
 	}
+	require.Equal(t, objects[64<<10], got)
+	require.NoError(t, r.Close())
+	require.Equal(t, [2]int64{}, fs.server.memoryInUse())
 }
 
 // A ranged read notes the size of the object its response tells: from Content-Range for

@@ -3721,7 +3721,9 @@ func (w *firstWriteWriter) bytes() []byte {
 	return bytes.Clone(w.buf.Bytes())
 }
 
-func TestStreamedRangeReadWritesBeforeRangeArrives(t *testing.T) {
+// A streamed entry gets the bytes of a part once the part's request ends, never while it
+// runs.
+func TestStreamedRangeReadWaitsForItsPart(t *testing.T) {
 	const size = minDiskPrefetchMemoryMax + 1<<20
 	for _, tc := range []struct {
 		name   string
@@ -3765,23 +3767,14 @@ func TestStreamedRangeReadWritesBeforeRangeArrives(t *testing.T) {
 				}
 				done <- err
 			}()
-			if tc.writer {
-				// The range is read before the writer runs.
-				require.Never(t, func() bool {
-					select {
-					case <-w.first:
-						return true
-					default:
-						return false
-					}
-				}, 100*time.Millisecond, time.Millisecond)
-			} else {
+			require.Never(t, func() bool {
 				select {
 				case <-w.first:
-				case <-time.After(10 * time.Second):
-					t.Fatal("the streamed entry got no bytes before the rest of its range arrived")
+					return true
+				default:
+					return false
 				}
-			}
+			}, 100*time.Millisecond, time.Millisecond)
 			release()
 			require.NoError(t, <-done)
 			require.NoError(t, <-copied)
@@ -3803,42 +3796,6 @@ func openProbeStreams(t *testing.T, fs *S3FS, n int, size int64) []io.ReadCloser
 		streams[i] = rc
 	}
 	return streams
-}
-
-func probeStreamBytes(fs *S3FS) int64 { return heldMemory(fs.diskCache) }
-
-// Streams take buffers only while their bytes fit the memory budget when they open; the
-// others read into their temporary files, and every stream reads its bytes. Control: once
-// they are closed, a stream takes a buffer again.
-func TestStreamProbeStreamBytesWithinBound(t *testing.T) {
-	fs, _, data := newPrefetchRangeFS(t, 0, 300<<10)
-	const size = 1 << 10
-	buf := flightBufSize(size)
-	bound := 2 * buf
-	fs.server.memoryLimit = bound
-
-	streams := openProbeStreams(t, fs, 6, size)
-	require.Equal(t, bound, probeStreamBytes(fs), "the streams that fit take buffers")
-	memory := 0
-	for _, s := range streams {
-		if s.(*streamReader).f.buf != nil {
-			memory++
-		}
-	}
-	require.Equal(t, 2, memory)
-	for i, s := range streams {
-		b, err := io.ReadAll(s)
-		require.NoError(t, err)
-		require.Equal(t, data[i*size:(i+1)*size], b)
-		require.LessOrEqual(t, probeStreamBytes(fs), bound)
-		require.NoError(t, s.Close())
-	}
-	require.Zero(t, probeStreamBytes(fs))
-
-	again := openProbeStreams(t, fs, 1, size)
-	require.Equal(t, buf, probeStreamBytes(fs))
-	require.NoError(t, again[0].Close())
-	require.Zero(t, probeStreamBytes(fs))
 }
 
 func TestExactReadSkipsGapBeforeTail(t *testing.T) {
@@ -5392,8 +5349,8 @@ func (w *firstWriteSignal) Bytes() []byte {
 }
 
 // A streamed entry larger than a prefetch object buffers opens its own reader: a reader
-// gets its first bytes before a running range download that holds them sends its last, a
-// writer gets its range once it is read; one of at most that many bytes joins the download.
+// or a writer gets its bytes once its part is read, not from a running range download
+// that holds them; one of at most that many bytes joins the download.
 func TestStreamedEntryPastPrefetchBufferReadsItself(t *testing.T) {
 	const max = minDiskPrefetchMemoryMax
 	for _, tc := range []struct {
@@ -5455,14 +5412,16 @@ func TestStreamedEntryPastPrefetchBufferReadsItself(t *testing.T) {
 			}
 			if tc.reader {
 				require.NoError(t, <-result)
-				var first [1]byte
-				_, err := io.ReadFull(stream, first[:])
-				require.NoError(t, err, "the reader returns bytes before the download's tail")
-				require.Equal(t, data[0], first[0])
+				read := make(chan []byte, 1)
+				go func() {
+					got, err := io.ReadAll(stream)
+					assert.NoError(t, err)
+					read <- got
+				}()
+				require.Never(t, func() bool { return len(read) > 0 }, 100*time.Millisecond, time.Millisecond,
+					"the reader gets bytes once its part is read")
 				release()
-				rest, err := io.ReadAll(stream)
-				require.NoError(t, err)
-				require.Equal(t, data[1:tc.size], rest)
+				require.Equal(t, data[:tc.size], <-read)
 				require.NoError(t, stream.Close())
 				return
 			}
@@ -6235,18 +6194,6 @@ func awaitTransition[T any](t *testing.T, ctx context.Context, done <-chan T) T 
 	}
 }
 
-type heldStreamStorage struct {
-	ObjectStorage
-	tail *heldTailStorage
-}
-
-func (s heldStreamStorage) Read(ctx context.Context, key string, from, to *int64) (io.ReadCloser, error) {
-	if to != nil && *to == 8 {
-		return s.tail.Read(ctx, key, from, to)
-	}
-	return s.ObjectStorage.Read(ctx, key, from, to)
-}
-
 func TestAbandonedReadClosesStream(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -6258,18 +6205,15 @@ func TestAbandonedReadClosesStream(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fs, _, _ := newPrefetchRangeFS(t, 0, 16)
 			fs.server.memoryLimit = 1 << 20
-			disk := newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
-			tail := &heldTailStorage{ObjectStorage: disk, head: 1, proceed: make(chan struct{})}
-			fs.server.raw = heldStreamStorage{ObjectStorage: disk, tail: tail}
-			defer close(tail.proceed)
+			fs.server.raw = newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
 
 			var stream io.ReadCloser
-			var opened *streamReader
+			var opened *objectStream
 			decodeErr := errors.New("unable to decode entry")
 			vector := &IOVector{FilePath: "object", Policy: SkipAllCache, Entries: []IOEntry{
 				{Size: 8, ReadCloserForRead: &stream},
 				{Offset: 8, Size: 1, ToCacheData: func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
-					opened = stream.(*streamReader)
+					opened = stream.(*objectStream)
 					if tc.goexit {
 						runtime.Goexit()
 					}
@@ -6289,11 +6233,10 @@ func TestAbandonedReadClosesStream(t *testing.T) {
 			if !tc.goexit {
 				require.ErrorIs(t, err, decodeErr)
 			}
-			select {
-			case <-opened.f.done:
-			default:
-				t.Error("the abandoned read left a storage stream running")
-			}
+			opened.mu.Lock()
+			closed := opened.closed
+			opened.mu.Unlock()
+			assert.True(t, closed, "the abandoned read left its stream open")
 			assert.Nil(t, stream, "the abandoned read must clear its new output stream")
 			assert.Zero(t, heldRoom(fs.server), "the abandoned stream still holds storage room")
 			assert.Equal(t, [2]int64{}, fs.server.memoryInUse(), "the abandoned stream still owns its buffer")
@@ -6340,7 +6283,7 @@ func TestWriterStreamReleasesBackingBeforeNextEntry(t *testing.T) {
 			assert.Equal(t, data[:size], first.Bytes())
 			assert.Equal(t, data[size:], second.Bytes())
 			require.Equal(t, [2]int64{}, fs.server.memoryInUse())
-			assert.Equal(t, [2]int64{charge, 0}, beforeSecond, "only the second entry should own a stream buffer")
+			assert.Equal(t, [2]int64{}, beforeSecond, "a stream's own buffer is not charged and the first entry's read-ahead is freed")
 		})
 	}
 }
@@ -6456,17 +6399,14 @@ func TestAbandonedReadLeavesPriorStreamOpen(t *testing.T) {
 			}))
 			defer prior.Close()
 
-			tail := &heldTailStorage{ObjectStorage: disk, head: 1, proceed: make(chan struct{})}
-			fs.server.raw = heldStreamStorage{ObjectStorage: disk, tail: tail}
-			defer close(tail.proceed)
 			output := prior
 			var fresh io.ReadCloser
-			var opened *streamReader
+			var opened *objectStream
 			decodeErr := moerr.NewInternalErrorNoCtx("review decoder failure")
 			vector := &IOVector{FilePath: "object", Policy: SkipAllCache, Entries: []IOEntry{
 				{Size: 8, ReadCloserForRead: &fresh},
 				{Offset: 8, Size: 1, ToCacheData: func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
-					opened = fresh.(*streamReader)
+					opened = fresh.(*objectStream)
 					if tc.abandon {
 						panic(decodeErr)
 					}
@@ -6483,11 +6423,10 @@ func TestAbandonedReadLeavesPriorStreamOpen(t *testing.T) {
 			require.NotNil(t, opened)
 			defer opened.Close()
 			require.NotSame(t, prior, opened)
-			select {
-			case <-opened.f.done:
-			default:
-				t.Fatal("the abandoned read left the replacement stream running")
-			}
+			opened.mu.Lock()
+			closed := opened.closed
+			opened.mu.Unlock()
+			require.True(t, closed, "the abandoned read left the replacement stream open")
 			require.Nil(t, fresh, "the abandoned read must clear its new stream")
 			got, err := io.ReadAll(prior)
 			require.NoError(t, err)
@@ -6534,11 +6473,8 @@ func TestMixedReadStreamUsesBudget(t *testing.T) {
 			got, err := io.ReadAll(stream)
 			require.NoError(t, err)
 			require.True(t, bytes.Equal(data[1:], got), "the stream returned the wrong bytes")
-			require.Zero(t, fs.server.memoryInUse(), "the one-byte budget cannot admit a stream buffer")
-			reader, ok := stream.(*streamReader)
-			require.True(t, ok, "expected a file-backed stream for %d bytes with a %d-byte budget and no memory charge, got %T",
-				len(got), fs.server.memoryBudget(), stream)
-			require.NotNil(t, reader.f.file, "an over-budget stream must use a temporary file")
+			require.NoError(t, stream.Close())
+			require.Zero(t, fs.server.memoryInUse())
 		})
 	}
 }

@@ -48,6 +48,14 @@ func NewQCloudFileServiceWithTransportForTest(transport http.RoundTripper) *S3FS
 	return &S3FS{name: "etl", server: newObjectStorageServer(NewQCloudSDKWithTransportForTest(transport), 1024), ioMerger: NewIOMerger()}
 }
 
+// SetStreamPartSizeForTest sets the most bytes one request of a stream reads until t
+// ends.
+func SetStreamPartSizeForTest(t *testing.T, n int64) {
+	prev := streamPartSize
+	streamPartSize = n
+	t.Cleanup(func() { streamPartSize = prev })
+}
+
 type qcloudCloseBody struct {
 	io.Reader
 	reads, bytes, closes int

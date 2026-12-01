@@ -820,12 +820,15 @@ type rangeRead struct {
 	firstPart bool
 	// rest marks the read to the end of a whole object of unknown size after a first part
 	// that read all its bytes.
-	rest     bool
-	buf      []byte
-	file     *os.File
-	offset   int64
-	progress fillProgress
-	idle     *idleReader
+	rest bool
+	// reportClose makes an error closing the body after its bytes are read the error of
+	// the read, as a bodyCloseError.
+	reportClose bool
+	buf         []byte
+	file        *os.File
+	offset      int64
+	progress    fillProgress
+	idle        *idleReader
 }
 
 // readRangeBody makes rr and returns the bytes it read into neither buf nor file, and how
@@ -862,7 +865,7 @@ func readRangeBody(ctx context.Context, raw ObjectStorage, rr rangeRead) ([]byte
 		noteObjectSize(withObjectSize(ctx, rr.objectSize), 0)
 		data, err = nil, nil
 	}
-	if closeErr := body.Close(); err == nil && closeErr != nil && rr.progress.stream != nil {
+	if closeErr := body.Close(); err == nil && closeErr != nil && rr.reportClose {
 		err = &bodyCloseError{err: closeErr}
 	}
 	metric.S3ReadIOBytesHistogram.Observe(float64(n))
@@ -964,18 +967,19 @@ func readIntoFile(body io.Reader, rr rangeRead) (int64, error) {
 // activeReads counts the reads whose body is open.
 var activeReads = metric.FSObjectStorageOperations.WithLabelValues("s3", "active-read")
 
-// bodyCloseError is the error closing the body of a stream's read that read its bytes.
+// bodyCloseError is the error closing the body of a read that read its bytes.
 type bodyCloseError struct{ err error }
 
 func (e *bodyCloseError) Error() string { return e.err.Error() }
 func (e *bodyCloseError) Unwrap() error { return e.err }
 
-// fillProgress is where a read records the bytes it writes into a fill: a part of a
-// download or a stream. Recording takes only the fill's own short lock and never waits.
+// fillProgress is where a read records the bytes it writes into a part of a download,
+// or that the request of a stream's part is open. Recording takes only the download's own
+// short lock and never waits.
 type fillProgress struct {
 	download *objectDownload
 	part     int
-	stream   *streamDownload
+	stream   *streamPart
 }
 
 // began records that the read holds room.
@@ -988,16 +992,13 @@ func (p fillProgress) began() {
 // opened records that the read's request is open.
 func (p fillProgress) opened() {
 	if p.stream != nil {
-		p.stream.opened()
+		p.stream.markOpened()
 	}
 }
 
 func (p fillProgress) wrote(n int64) {
-	switch {
-	case p.download != nil:
+	if p.download != nil {
 		p.download.advance(p.part, n)
-	case p.stream != nil:
-		p.stream.wrote(n)
 	}
 }
 

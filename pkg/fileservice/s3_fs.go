@@ -22,6 +22,7 @@ import (
 	"io"
 	"iter"
 	"math"
+	"net/http"
 	"os"
 	pathpkg "path"
 	"runtime"
@@ -505,7 +506,11 @@ func (s *S3FS) OpenReadWithIdentity(
 	if size > 0 {
 		end = offset + size
 	}
-	return s.openStream(ctx, rangeRead{key: s.pathToKey(path.File), start: offset, end: end, identity: &expected})
+	r, err := s.openStream(ctx, rangeRead{key: s.pathToKey(path.File), start: offset, end: end, identity: &expected})
+	if err != nil {
+		return nil, err
+	}
+	return r, nil
 }
 
 func (s *S3FS) WholeObjectPreloadSkipped(filePath string, group uint64) bool {
@@ -1806,21 +1811,21 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead
 					return sparseErr(err)
 				}
 				defer reader.Close()
-				if err := reader.wait(ctx, true); err != nil {
-					return sparseErr(err)
-				}
-				if entry.Size > 0 && reader.length() < entry.Size {
-					return moerr.NewUnexpectedEOFNoCtx(path.File)
-				}
-				var buf []byte
-				put := ioBufferPool.Get(&buf)
-				defer put.Put()
 				t0 := time.Now()
 				LogEvent(ctx, str_io_copybuffer_begin)
-				runCallerCode(ctx, func() { _, err = io.CopyBuffer(w, reader, buf) })
+				n, err, writeErr := reader.writeTo(ctx, w, entry.Size)
 				LogEvent(ctx, str_io_copybuffer_end)
 				metric.FSReadDurationWriteToWriter.Observe(time.Since(t0).Seconds())
-				return err
+				if writeErr != nil {
+					return writeErr
+				}
+				if err != nil {
+					return sparseErr(err)
+				}
+				if entry.Size > 0 && n < entry.Size {
+					return moerr.NewUnexpectedEOFNoCtx(path.File)
+				}
+				return nil
 			}(); err != nil {
 				return err
 			}
@@ -1834,11 +1839,7 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead
 				if err != nil {
 					return err
 				}
-				reader, err := s.streamOf(ctx, data)
-				if err != nil {
-					return err
-				}
-				*ptr = reader
+				*ptr = s.streamOf(data)
 
 			} else {
 				reader, err := s.openStream(ctx, rangeOf(entryRange(entry)))
@@ -2375,289 +2376,377 @@ func (s *S3FS) Cost() *CostAttr {
 	}
 }
 
-// streamDownload is the backing of a stream: the bytes of one range, read as they arrive by
-// a request on its own goroutine into a buffer of the memory of the server or an unlinked
-// temporary file it owns, or held where they already are: a buffer, or a section of a cache
-// or fill file it holds until it closes.
-type streamDownload struct {
-	cancel context.CancelFunc
+// streamPartSize is the most bytes one request of a stream reads.
+var streamPartSize int64 = 8 << 20
+
+// streamPart is a part of a stream: the bytes one request reads into the buffer of its
+// stream, or into a buffer charged to the memory of the server when charge is set.
+type streamPart struct {
+	// opened is closed once the request is open or ends.
+	opened     chan struct{}
+	openedOnce sync.Once
 	// done is closed once the request ends.
 	done chan struct{}
 	buf  []byte
-	file *os.File
-	// at reads the bytes written.
-	at   io.ReaderAt
-	free func()
+	// own is set when buf is the buffer of the stream.
+	own    bool
+	charge int64
+	class  requestClass
+	// last is set when the stream ends with this part.
+	last bool
+	err  error
+}
+
+func (p *streamPart) markOpened() {
+	p.openedOnce.Do(func() { close(p.opened) })
+}
+
+// freeCharged gives back the buffer of p when it is charged to the memory of g.
+func (p *streamPart) freeCharged(g *objectStorageServer) {
+	if p.charge > 0 {
+		putFlightBuf(p.buf)
+		g.freeMemory(p.charge, p.class)
+		p.buf, p.charge = nil, 0
+	}
+}
+
+// objectStream reads the bytes [start, end) of an object, to its end when end is
+// negative, as parts of at most streamPartSize bytes. Each part is one request into a
+// buffer, which ends before the part is read. It owns one part buffer, outside the memory
+// of the server, until it closes, and holds at most two parts: the one read and the next,
+// requested once half of the one read is read into a buffer charged to the memory of the
+// server, only when that fits then.
+type objectStream struct {
+	s      *S3FS
+	ctx    context.Context
+	cancel context.CancelFunc
+	rr     rangeRead
+	size   *objectSizeNote
+	// tracker records the time its reads wait for parts.
+	tracker *ReadWaitTracker
 
 	mu sync.Mutex
-	// arrived is closed and replaced once more bytes are written or the fill ends.
-	arrived chan struct{}
-	written int64
-	open    bool
-	ended   bool
-	err     error
-	// closeErr is the error closing the body of the read, which Close returns.
-	closeErr error
+	// own is the part buffer of the stream; ownUsed is set while a part holds it.
+	own     []byte
+	ownUsed bool
+	// next is the start of the next part to request.
+	next     int64
+	cur      *streamPart
+	pos      int
+	ahead    *streamPart
 	closed   bool
+	closeErr error
 }
 
-// openStream starts the read rr, which sets neither buf nor file, under ctx and returns
-// the reader of its bytes once its request is open, or the error that ended it before.
-func (s *S3FS) openStream(ctx context.Context, rr rangeRead) (*streamReader, error) {
+// openStream returns the stream of the bytes of rr, which sets neither buf nor file,
+// under ctx, once the request of its first part is open, or the error that ended it
+// before.
+func (s *S3FS) openStream(ctx context.Context, rr rangeRead) (*objectStream, error) {
 	t0 := time.Now()
 	defer func() { metric.FSReadDurationGetReader.Observe(time.Since(t0).Seconds()) }()
-	f := &streamDownload{arrived: make(chan struct{}), done: make(chan struct{}), free: func() {}}
+	r := &objectStream{s: s, rr: rr, size: newObjectSizeNote(), next: rr.start, tracker: ReadWaitTrackerFromContext(ctx)}
+	own := streamPartSize
 	if rr.end >= 0 {
-		if buf, free := s.streamBuffer(ctx, rr.end-rr.start); buf != nil {
-			f.buf, f.free = buf, free
+		own = min(own, rr.end-rr.start)
+	}
+	r.own = getFlightBuf(max(own, 0))
+	r.ctx, r.cancel = context.WithCancel(withoutReadWaitTracking(ctx))
+	r.mu.Lock()
+	p := r.startLocked()
+	r.mu.Unlock()
+	if p != nil {
+		start := r.tracker.Start()
+		<-p.opened
+		r.tracker.Stop(start)
+		select {
+		case <-p.done:
+			if p.err != nil {
+				_ = r.Close()
+				return nil, p.err
+			}
+		default:
 		}
 	}
-	if f.buf == nil {
-		file, err := s.streamFile()
-		if err != nil {
-			return nil, err
-		}
-		f.file = file
-	}
-	f.at = readerOf(f.buf, f.file)
-	rr.buf, rr.file, rr.progress = f.buf, f.file, fillProgress{stream: f}
-	ctx, f.cancel = context.WithCancel(ctx)
-	// The request runs apart from the read; the read accounts for its waits for the bytes.
-	reqCtx := withoutReadWaitTracking(ctx)
-	go func() {
-		_, err := s.server.Do(reqCtx, rr)
-		var source *diskCacheSourceError
-		if errors.As(err, &source) {
-			err = source.err
-		}
-		var closeErr *bodyCloseError
-		if errors.As(err, &closeErr) {
-			f.closeErr, err = closeErr.err, nil
-		}
-		f.end(err)
-	}()
-	r := &streamReader{f: f, tracker: ReadWaitTrackerFromContext(ctx)}
-	if err := r.wait(ctx, false); err != nil {
-		_ = r.Close()
-		return nil, err
-	}
-	runtime.SetFinalizer(r, func(r *streamReader) { _ = r.Close() })
+	runtime.SetFinalizer(r, func(r *objectStream) { _ = r.Close() })
 	return r, nil
 }
 
-// streamOf returns the reader of a stream of data, which it copies into a buffer taken
-// of the memory of the server, or into an unlinked temporary file when that does not fit.
-func (s *S3FS) streamOf(ctx context.Context, data []byte) (*streamReader, error) {
-	if buf, free := s.streamBuffer(ctx, int64(len(data))); buf != nil {
-		copy(buf, data)
-		return heldStream(bytes.NewReader(buf), int64(len(data)), free), nil
+// end returns where the stream ends: its end, the size of the object once known when
+// smaller, or -1 when neither is known.
+func (r *objectStream) end() int64 {
+	end, size := r.rr.end, r.size.size()
+	if size >= 0 && (end < 0 || size < end) {
+		end = size
 	}
-	file, err := s.streamFile()
-	if err != nil {
-		return nil, err
+	return end
+}
+
+// startLocked requests the part after the last one requested as r.ahead, into the
+// buffer of r when no part holds it, else into a buffer charged to the memory of the
+// server when it fits now, and returns it; nil when the stream has no more parts or the
+// charged buffer does not fit now.
+func (r *objectStream) startLocked() *streamPart {
+	if r.ahead != nil {
+		return r.ahead
 	}
-	if _, err := file.WriteAt(data, 0); err != nil {
-		_ = file.Close()
-		return nil, err
+	if r.cur != nil && (r.cur.last || r.cur.err != nil) {
+		return nil
 	}
-	r := heldStream(file, int64(len(data)), func() {})
-	r.f.file = file
-	return r, nil
+	start, stop := r.next, r.next+int64(len(r.own))
+	if stop < start {
+		stop = math.MaxInt64
+	}
+	if end := r.end(); end >= 0 {
+		if start >= end {
+			return nil
+		}
+		stop = min(stop, end)
+	}
+	g := r.s.server
+	p := &streamPart{opened: make(chan struct{}), done: make(chan struct{}), class: requestClassOf(r.ctx)}
+	if !r.ownUsed {
+		r.ownUsed, p.own, p.buf = true, true, r.own[:stop-start]
+	} else {
+		charge := flightBufSize(stop - start)
+		if !g.takeMemory(charge, p.class) {
+			return nil
+		}
+		p.buf, p.charge = getFlightBuf(stop-start), charge
+	}
+	first := start == r.rr.start
+	r.next, r.ahead = stop, p
+	go func() {
+		defer p.markOpened()
+		defer close(p.done)
+		rr := r.rr
+		rr.start, rr.end, rr.buf, rr.reportClose = start, stop, p.buf, true
+		rr.progress = fillProgress{stream: p}
+		if first {
+			rr.objectSize = r.size
+			rr.firstPart = start == 0 && r.rr.end < 0
+		}
+		res, err := g.Do(r.ctx, rr)
+		var closeErr *bodyCloseError
+		if errors.As(err, &closeErr) {
+			r.mu.Lock()
+			if r.closeErr == nil {
+				r.closeErr = closeErr.err
+			}
+			r.mu.Unlock()
+			err = nil
+		}
+		if err != nil && (!first || rr.firstPart && errors.Is(err, io.EOF)) && partPastEnd(err) {
+			res.n, err = 0, nil
+		}
+		if err != nil {
+			p.freeCharged(g)
+			p.err = err
+			return
+		}
+		p.buf = p.buf[:res.n]
+		p.last = res.n < stop-start || stop == r.end()
+	}()
+	return p
+}
+
+// releaseLocked gives back the buffer of p, a part of r whose request ended.
+func (r *objectStream) releaseLocked(p *streamPart) {
+	if p.own {
+		r.ownUsed = false
+	}
+	p.freeCharged(r.s.server)
+	p.buf = nil
+}
+
+// partPastEnd reports whether err answers a part of a stream as starting at or past the
+// end of its object.
+func partPastEnd(err error) bool {
+	if errors.Is(err, io.EOF) {
+		return true
+	}
+	status, ok := objectStorageStatusCode(err)
+	return ok && status == http.StatusRequestedRangeNotSatisfiable
+}
+
+// chunk copies the next bytes of r into dst, or, with dst nil, returns at most max of
+// them, valid until the next call of chunk or Close; it waits for their part.
+func (r *objectStream) chunk(dst []byte, max int) ([]byte, int, error) {
+	for {
+		r.mu.Lock()
+		if r.closed {
+			r.mu.Unlock()
+			return nil, 0, os.ErrClosed
+		}
+		if cur := r.cur; cur != nil {
+			if cur.err != nil {
+				r.mu.Unlock()
+				return nil, 0, cur.err
+			}
+			if r.pos < len(cur.buf) {
+				var b []byte
+				n := min(max, len(cur.buf)-r.pos)
+				if dst != nil {
+					n = copy(dst, cur.buf[r.pos:])
+				} else {
+					b = cur.buf[r.pos : r.pos+n]
+				}
+				r.pos += n
+				if r.pos >= len(cur.buf)/2 {
+					r.startLocked()
+				}
+				r.mu.Unlock()
+				return b, n, nil
+			}
+			if cur.last {
+				r.mu.Unlock()
+				return nil, 0, io.EOF
+			}
+			r.releaseLocked(cur)
+			r.cur = nil
+		}
+		p := r.startLocked()
+		r.mu.Unlock()
+		if p == nil {
+			return nil, 0, io.EOF
+		}
+		start := r.tracker.Start()
+		<-p.done
+		r.tracker.Stop(start)
+		r.mu.Lock()
+		if !r.closed {
+			r.cur, r.ahead, r.pos = p, nil, 0
+		}
+		r.mu.Unlock()
+	}
+}
+
+func (r *objectStream) Read(b []byte) (int, error) {
+	if len(b) == 0 {
+		return 0, nil
+	}
+	_, n, err := r.chunk(b, len(b))
+	return n, err
+}
+
+// writeTo writes the bytes of r to w, each part once its request ended, as caller code
+// of the read of ctx, and returns the bytes written and the error of r, or of w as
+// writeErr. With want positive, it writes nothing of a last part that ends the stream
+// short of want bytes.
+func (r *objectStream) writeTo(ctx context.Context, w io.Writer, want int64) (n int64, err, writeErr error) {
+	for {
+		data, _, err := r.chunk(nil, math.MaxInt)
+		r.mu.Lock()
+		last := r.cur != nil && r.cur.last
+		r.mu.Unlock()
+		if want > 0 && last && n+int64(len(data)) < want {
+			return n, nil, nil
+		}
+		if len(data) > 0 {
+			runCallerCode(ctx, func() { writeErr = writeAll(w, data) })
+			if writeErr != nil {
+				return n, nil, writeErr
+			}
+			n += int64(len(data))
+		}
+		if err == io.EOF {
+			return n, nil, nil
+		}
+		if err != nil {
+			return n, err, nil
+		}
+	}
+}
+
+// Close stops the part requested, waits for its request to end, frees every part and
+// the buffer of r, and returns the error closing the body of a request that read its
+// bytes.
+func (r *objectStream) Close() error {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return r.closeErr
+	}
+	r.closed = true
+	cur, ahead := r.cur, r.ahead
+	r.cur, r.ahead = nil, nil
+	r.mu.Unlock()
+	runtime.SetFinalizer(r, nil)
+	r.cancel()
+	if ahead != nil {
+		<-ahead.done
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, p := range []*streamPart{ahead, cur} {
+		if p != nil {
+			r.releaseLocked(p)
+		}
+	}
+	putFlightBuf(r.own)
+	r.own = nil
+	return r.closeErr
+}
+
+// streamOf returns the reader of a stream of a copy of data in a buffer it owns until
+// it closes, outside the memory of the server.
+func (s *S3FS) streamOf(data []byte) *streamReader {
+	buf := getFlightBuf(int64(len(data)))
+	copy(buf, data)
+	return heldStream(bytes.NewReader(buf), int64(len(data)), func() { putFlightBuf(buf) })
+}
+
+// streamReader reads the size bytes of at, held where they are, which release gives back
+// once it closes.
+type streamReader struct {
+	at      io.ReaderAt
+	size    int64
+	release func()
+
+	mu     sync.Mutex
+	off    int64
+	closed bool
 }
 
 // heldStream returns the reader of a stream of the size bytes of at, which release gives
 // back once the stream closes.
 func heldStream(at io.ReaderAt, size int64, release func()) *streamReader {
-	f := &streamDownload{arrived: make(chan struct{}), done: make(chan struct{}), cancel: func() {},
-		at: at, free: release, written: size, open: true, ended: true}
-	close(f.done)
-	r := &streamReader{f: f}
+	r := &streamReader{at: at, size: size, release: release}
 	runtime.SetFinalizer(r, func(r *streamReader) { _ = r.Close() })
 	return r
-}
-
-// readerOf returns the reader of buf, or of file when buf is nil.
-func readerOf(buf []byte, file *os.File) io.ReaderAt {
-	if buf != nil {
-		return bytes.NewReader(buf)
-	}
-	return file
-}
-
-// streamBuffer returns a buffer of size bytes taken of the memory of the server, for a
-// stream under ctx, and the function freeing it, or nil when size is past the memory limit
-// of the disk cache or the buffer does not fit the memory now.
-func (s *S3FS) streamBuffer(ctx context.Context, size int64) ([]byte, func()) {
-	limit := int64(DefaultDiskPrefetchMemoryMax)
-	if s.diskCache != nil {
-		limit = s.diskCache.memoryPrefetchMax
-	}
-	charge, c := flightBufSize(size), requestClassOf(ctx)
-	if size > limit || !s.server.takeMemory(charge, c) {
-		return nil, nil
-	}
-	buf := getFlightBuf(size)
-	return buf, func() {
-		putFlightBuf(buf)
-		s.server.freeMemory(charge, c)
-	}
-}
-
-// streamFile returns an unlinked temporary file in the directory of the disk cache, or in
-// the temporary directory of the process without one.
-func (s *S3FS) streamFile() (*os.File, error) {
-	var file *os.File
-	var err error
-	if s.diskCache != nil {
-		file, err = s.diskCache.createCacheTempFile(s.diskCache.path)
-	} else {
-		file, err = os.CreateTemp("", "mo-fs-stream-*")
-	}
-	if err != nil {
-		return nil, err
-	}
-	if err := os.Remove(file.Name()); err != nil {
-		_ = file.Close()
-		return nil, err
-	}
-	return file, nil
-}
-
-func (f *streamDownload) opened() {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.open = true
-	close(f.arrived)
-	f.arrived = make(chan struct{})
-}
-
-func (f *streamDownload) wrote(n int64) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.written += n
-	close(f.arrived)
-	f.arrived = make(chan struct{})
-}
-
-// end ends the fill with err.
-func (f *streamDownload) end(err error) {
-	f.mu.Lock()
-	f.ended, f.err = true, err
-	close(f.arrived)
-	f.mu.Unlock()
-	f.cancel()
-	close(f.done)
-}
-
-// close stops the fill, waits for its request to end, frees its bytes, and returns the
-// error closing the body of its read.
-func (f *streamDownload) close() error {
-	f.mu.Lock()
-	f.closed = true
-	f.mu.Unlock()
-	f.cancel()
-	<-f.done
-	f.drop()
-	return f.closeErr
-}
-
-func (f *streamDownload) drop() {
-	if f.file != nil {
-		_ = f.file.Close()
-	}
-	f.free()
-}
-
-// streamReader reads the bytes of a streamDownload from its start.
-type streamReader struct {
-	f   *streamDownload
-	off int64
-	// tracker records the time its reads wait for bytes.
-	tracker   *ReadWaitTracker
-	closeOnce sync.Once
-	closeErr  error
 }
 
 func (r *streamReader) Read(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
 	}
-	f := r.f
-	for {
-		f.mu.Lock()
-		written, ended, err, arrived, closed := f.written, f.ended, f.err, f.arrived, f.closed
-		f.mu.Unlock()
-		if closed {
-			return 0, os.ErrClosed
-		}
-		if r.off < written {
-			n := int(min(int64(len(b)), written-r.off))
-			m, err := f.at.ReadAt(b[:n], r.off)
-			r.off += int64(m)
-			if m < n {
-				if err == nil || err == io.EOF {
-					err = io.ErrUnexpectedEOF
-				}
-				return m, err
-			}
-			return m, nil
-		}
-		if ended {
-			if err != nil {
-				return 0, err
-			}
-			return 0, io.EOF
-		}
-		start := r.tracker.Start()
-		<-arrived
-		r.tracker.Stop(start)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return 0, os.ErrClosed
 	}
-}
-
-// wait waits until the fill ends, or, unless toEnd, until its request is open, or until
-// ctx is done, and returns the error that ended the fill.
-func (r *streamReader) wait(ctx context.Context, toEnd bool) error {
-	f := r.f
-	for {
-		f.mu.Lock()
-		ended, err, arrived, open := f.ended, f.err, f.arrived, f.open
-		f.mu.Unlock()
-		if ended {
-			return err
-		}
-		if !toEnd && open {
-			return nil
-		}
-		start := r.tracker.Start()
-		select {
-		case <-arrived:
-			r.tracker.Stop(start)
-		case <-ctx.Done():
-			r.tracker.Stop(start)
-			// A stream that ended returns how it ended, whichever happened first.
-			f.mu.Lock()
-			ended, err := f.ended, f.err
-			f.mu.Unlock()
-			if ended {
-				return err
-			}
-			return ctx.Err()
-		}
+	if r.off >= r.size {
+		return 0, io.EOF
 	}
+	n := int(min(int64(len(b)), r.size-r.off))
+	m, err := r.at.ReadAt(b[:n], r.off)
+	r.off += int64(m)
+	if m < n {
+		if err == nil || err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
+		return m, err
+	}
+	return m, nil
 }
 
-// length returns the number of bytes of the stream written so far.
-func (r *streamReader) length() int64 {
-	r.f.mu.Lock()
-	defer r.f.mu.Unlock()
-	return r.f.written
-}
-
-// Close stops the fill, and returns the error closing the body of its read, once ended.
+// Close gives back the bytes of r.
 func (r *streamReader) Close() error {
-	r.closeOnce.Do(func() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.closed {
+		r.closed = true
 		runtime.SetFinalizer(r, nil)
-		r.closeErr = r.f.close()
-	})
-	return r.closeErr
+		r.release()
+	}
+	return nil
 }

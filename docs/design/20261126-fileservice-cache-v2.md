@@ -150,15 +150,16 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
 
 - One budget per server: `object-storage-memory`; by default 5% of available memory,
   re-measured about every second, or 256 MiB when it cannot be measured.
-- **Nobody waits for memory.** Every take is "fits now, otherwise a file": foreground up to
-  the whole budget, background up to half.
+- **Nobody waits for memory.** Every take is "fits now, otherwise a file" (or, for a
+  stream's read-ahead, otherwise none): foreground up to the whole budget, background up
+  to half.
 - Memory stays charged to the class it was taken in until it is freed. Promotion changes
   the order of requests, not the charge of memory already taken.
 
 | Memory | When it does not fit now |
 |---|---|
 | A fill's buffer | the fill is file-backed |
-| A stream's buffer (`ReadCloserForRead`) | the stream reads into a temporary file |
+| A stream's part read ahead (`ReadCloserForRead`, `WriterForRead`) | the part is not read ahead |
 | A write part read from the caller's reader | the part is read into a temporary file |
 | A write of bytes in memory (`IOEntry.Data`) | takes no memory: sent without a copy |
 
@@ -166,15 +167,28 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
 
 | Caller code | How it runs |
 |---|---|
-| reads a stream | one request reads the range into memory or a temporary file; the caller reads as bytes arrive |
+| reads a stream | parts of at most 8 MiB, each one request into memory that ends before the caller reads it |
 | receives bytes (`WriterForRead`, `ToCacheData`) | runs after its request ends |
 | supplies a write (`ReaderForWrite`) | each part is read from the caller first, then one request writes it |
 | handles listed entries (`List`) | one request per page; entries go to the caller between pages |
 
-- A stream holds its own backing until it closes: a buffer of the server's memory, a
-  temporary file, or a section of a cache or fill file it holds open. A stream of a cache
-  hit reads the cache file; an open stream keeps its bytes after the file is evicted or
-  deleted.
+- A stream holds its own backing until it closes: its part buffer and a part read ahead,
+  a copy of bytes its read held in memory, or a section of a cache or fill file it holds
+  open. A stream of a cache hit reads the cache file; an open stream keeps its bytes after
+  the file is evicted or deleted.
+- **A stream of object storage reads in parts** (decision, 2026-12-01). A stream that
+  reads object storage, not a cache hit or a joined fill, reads its range as parts of at
+  most 8 MiB, each one ranged request admitted on its own. A stream owns one part
+  buffer, outside the server's memory budget, for as long as it is open; a part read
+  ahead is charged to the budget and taken only when it fits. It holds at most two
+  parts: the one its caller reads and the next, read ahead once the caller has read half
+  of the one before; without a part read ahead, the next part is read into its own
+  buffer once the caller has read the one before. The read that opens a stream requests
+  its first part and returns once that request is open, with its error when it ended
+  before. Closing a stream stops its part in flight and frees its parts. A range of
+  unknown length ends with a part shorter than asked, at the object size the first
+  response tells, or with a part answered as past the object's end. A stream of bytes its
+  read already holds in memory owns a copy of them, outside the budget.
 - A read owns the stream slots of its entries. It empties them when it starts; a stream a
   slot held before is neither closed nor kept. A read that fails closes the streams it
   opened and leaves their slots empty. Each read is a new request with its own entries.
@@ -315,7 +329,7 @@ So nothing waits in a cycle, whatever callers do.
   construction, on the file service's own pool, and the only one outside the server.
 - **A large streamed entry reads its own range.** An entry read through `WriterForRead` or
   `ReadCloserForRead` that is larger than `disk-prefetch-memory-max` does not join a
-  covering file-backed fill, so its caller gets bytes as they arrive.
+  covering file-backed fill, so its caller gets its parts as they are read.
 - **`ColumnPrefetch` implies `SkipFullFilePreloads`.** A read that prefetches only its
   columns never preloads the whole object.
 - **A closed server still aborts multipart uploads.** A write whose part fails after
@@ -329,9 +343,9 @@ So nothing waits in a cycle, whatever callers do.
   the disk cache is enabled; with it disabled they are read from the file service.
 - **A read that skips disk-cache writes and does not fit in memory makes no fill.** It
   reads object storage itself; overlapping reads of that kind do not share a download.
-- **A file-backed stream needs a writable cache directory.** A stream whose buffer does
-  not fit in memory reads into a temporary file in its cache's directory, also when the
-  read skips the caches.
+- **A stream gets its bytes a part at a time.** Its caller reads no byte of a part
+  before the part's request ends; a writer of `WriterForRead` gets the parts before a
+  later part fails, as on main.
 - **A read to the end of an object reads its own range.** An entry of size -1 does not
   join a fill of part of its bytes, and a storage error of such a fill does not fail it.
 - **A partly cached range is read whole.** A read or prefetch of a range the cache holds
