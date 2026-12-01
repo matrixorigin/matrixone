@@ -1040,7 +1040,6 @@ func TestParseRangeFile(t *testing.T) {
 		"signed offset":                   in("obj", "r+10-7_obj"),
 		"hex prefix":                      in("obj", "r0x10-7_obj"),
 		"offset beyond int64":             in("obj", "r8000000000000000-7_obj"),
-		"legacy suffix":                   filepath.Join(root, diskCacheShard("obj"), "r10-7_obj"+legacyCacheFileSuffix),
 		"temporary file":                  filepath.Join(root, diskCacheShard("obj"), "r10-7_obj.tmp"),
 		"nested whole file":               filepath.Join(root, diskCacheShard("dir/obj"), "fulldir", "obj"+cacheFileSuffix),
 		"outside a shard":                 filepath.Join(root, "r10-7_obj"+cacheFileSuffix),

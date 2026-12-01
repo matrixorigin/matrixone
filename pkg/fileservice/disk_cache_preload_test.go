@@ -45,8 +45,8 @@ func newTestPreloadUsage() (*preloadUsage, *fakeClock) {
 // evict maps the i-th whole-object file of group to it, caches it, reads served
 // bytes from it and evicts it.
 func evict(p *preloadUsage, group uint64, i int, served, size int64) {
-	key := fmt.Sprintf("/cache/00%d/obj%d-%d.mfc", i%10, group, i)
-	path := fmt.Sprintf("/cache/00%d/0-%dobj%d-%d.mfc", i%10, size, group, i)
+	key := fmt.Sprintf("/cache/00%d/obj%d-%d.mofscache", i%10, group, i)
+	path := fmt.Sprintf("/cache/00%d/0-%dobj%d-%d.mofscache", i%10, size, group, i)
 	p.narrowRead(key, group, roomFor)
 	p.cached(path, key)
 	p.read(path, served)
@@ -157,7 +157,7 @@ func TestPreloadUsageTurnsOffAfterItsQuietPeriod(t *testing.T) {
 		clock.t = clock.t.Add(time.Second)
 		if i == int(preloadQuietPeriod/time.Second)/2 {
 			samples := p.groups[1].samples
-			path := "/cache/001/full-deleted.mfc"
+			path := "/cache/001/full-deleted.mofscache"
 			p.narrowRead(path, 1, roomFor)
 			p.cached(path, path)
 			p.deleted(path)
@@ -167,9 +167,9 @@ func TestPreloadUsageTurnsOffAfterItsQuietPeriod(t *testing.T) {
 			require.Empty(t, p.served)
 		}
 		evict(p, 2, 100+i, 0, 100)
-		p.cached("/cache/001/0-100scan.mfc", "/cache/001/scan.mfc")
-		p.removed("/cache/001/0-100scan.mfc", 100)
-		p.removed(fmt.Sprintf("/cache/001/%d-10obj.mfc", i), 10)
+		p.cached("/cache/001/0-100scan.mofscache", "/cache/001/scan.mofscache")
+		p.removed("/cache/001/0-100scan.mofscache", 100)
+		p.removed(fmt.Sprintf("/cache/001/%d-10obj.mofscache", i), 10)
 	}
 	require.False(t, p.narrowRead("/cache/x", 1, roomFor), "group 1 fits once its own files stop being evicted")
 	require.True(t, p.narrowRead("/cache/y", 2, roomFor))
@@ -241,7 +241,7 @@ func TestPreloadUsageDeferredEvictionUsesEventTime(t *testing.T) {
 	for i := 0; i < preloadUsageMinSamples-1; i++ {
 		evict(p, 7, i, 0, 100)
 	}
-	_, release := pendingPreloadSample(t, p, 7, "/cache/001/full-deferred.mfc")
+	_, release := pendingPreloadSample(t, p, 7, "/cache/001/full-deferred.mofscache")
 	evictedAt := clock.t
 	clock.t = clock.t.Add(time.Hour)
 	release()
@@ -257,7 +257,7 @@ func TestPreloadUsagePendingEvictionSurvivesUntilQuietReset(t *testing.T) {
 	start := clock.t
 	require.True(t, p.narrowRead("/cache/probe", 7, roomFor))
 	clock.t = clock.t.Add(preloadQuietPeriod / 2)
-	o, release := pendingPreloadSample(t, p, 7, "/cache/001/full-pending.mfc")
+	o, release := pendingPreloadSample(t, p, 7, "/cache/001/full-pending.mofscache")
 	evictedAt := clock.t
 	clock.t = start.Add(preloadQuietPeriod + time.Second)
 	require.True(t, p.narrowRead("/cache/probe", 7, roomFor), "the pending eviction extends the quiet period")
@@ -278,11 +278,11 @@ func TestPreloadUsageDeferredSamplesCompleteOutOfOrder(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			p, clock := newTestPreloadUsage()
-			_, releaseOld := pendingPreloadSample(t, p, 7, "/cache/001/full-old.mfc")
+			_, releaseOld := pendingPreloadSample(t, p, 7, "/cache/001/full-old.mofscache")
 			if !sameTime {
 				clock.t = clock.t.Add(time.Second)
 			}
-			newer, releaseNew := pendingPreloadSample(t, p, 7, "/cache/001/full-new.mfc")
+			newer, releaseNew := pendingPreloadSample(t, p, 7, "/cache/001/full-new.mofscache")
 			newestEviction := clock.t
 			newer.serve(100)
 			releaseNew()
@@ -297,7 +297,7 @@ func TestPreloadUsageDeferredSamplesCompleteOutOfOrder(t *testing.T) {
 
 func TestPreloadUsageDeferredSampleDoesNotReviveForgottenGroup(t *testing.T) {
 	p, clock := newTestPreloadUsage()
-	_, release := pendingPreloadSample(t, p, 7, "/cache/001/full-old.mfc")
+	_, release := pendingPreloadSample(t, p, 7, "/cache/001/full-old.mofscache")
 	oldGroup := p.groups[7]
 	clock.t = clock.t.Add(2*preloadQuietPeriod + time.Second)
 	p.mu.Lock()
@@ -504,9 +504,9 @@ func TestS3FSWholeObjectPreloadSkippedByGroup(t *testing.T) {
 
 func TestPreloadUsageNilIsSafe(t *testing.T) {
 	var p *preloadUsage
-	p.cached("/cache/001/0-1obj.mfc", "/cache/001/obj.mfc")
-	p.read("/cache/001/0-1obj.mfc", 1)
-	p.deleted("/cache/001/0-1obj.mfc")
-	p.removed("/cache/001/0-1obj.mfc", 1)
-	require.False(t, p.narrowRead("/cache/001/obj.mfc", 1, roomFor))
+	p.cached("/cache/001/0-1obj.mofscache", "/cache/001/obj.mofscache")
+	p.read("/cache/001/0-1obj.mofscache", 1)
+	p.deleted("/cache/001/0-1obj.mofscache")
+	p.removed("/cache/001/0-1obj.mofscache", 1)
+	require.False(t, p.narrowRead("/cache/001/obj.mofscache", 1, roomFor))
 }

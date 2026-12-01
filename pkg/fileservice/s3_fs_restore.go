@@ -139,10 +139,10 @@ func decodeLegacyFilePath(root, diskPath string) (string, bool) {
 		rel = rest
 	}
 	rel, ok := strings.CutPrefix(rel, legacyFilePrefix)
-	if !ok || !strings.HasSuffix(rel, legacyCacheFileSuffix) {
+	if !ok || !strings.HasSuffix(rel, cacheFileSuffix) {
 		return "", false
 	}
-	rel = strings.TrimSuffix(rel, legacyCacheFileSuffix)
+	rel = strings.TrimSuffix(rel, cacheFileSuffix)
 	if rel == "" {
 		return "", false
 	}

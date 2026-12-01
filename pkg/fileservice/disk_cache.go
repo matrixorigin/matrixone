@@ -462,7 +462,7 @@ func (d *DiskCache) loadCache(ctx context.Context) {
 
 		} else {
 			// plain files
-			if !strings.HasSuffix(entry.Name(), cacheFileSuffix) && !strings.HasSuffix(entry.Name(), legacyCacheFileSuffix) {
+			if !strings.HasSuffix(entry.Name(), cacheFileSuffix) {
 				// not cache file
 				if strings.HasSuffix(entry.Name(), cacheFileTempSuffix) {
 					numTempFiles++
@@ -1296,9 +1296,7 @@ func (d *DiskCache) Flush(ctx context.Context) {
 }
 
 const (
-	cacheFileSuffix = ".mfc"
-	// legacyCacheFileSuffix ends the names of files cached by main.
-	legacyCacheFileSuffix = ".mofscache"
+	cacheFileSuffix = ".mofscache"
 	// A range file is named rangeFilePrefix, its offset in lowercase hexadecimal, "-",
 	// its size in lowercase hexadecimal, rangeFileSeparator, its object path and
 	// cacheFileSuffix.

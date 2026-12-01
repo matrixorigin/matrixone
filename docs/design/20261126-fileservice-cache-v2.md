@@ -270,9 +270,9 @@ So nothing waits in a cycle, whatever callers do.
 ## Compatibility and operations
 
 - No persisted data format changes. A range file is named
-  `r<offset>-<size>_<object path>.mfc`, offset and size in lowercase hexadecimal without
-  leading zeros, so that one name cannot belong to two objects and one range has one
-  name. Main's cache files end in `.mofscache`. A cache file not named as a range file
+  `r<offset>-<size>_<object path>.mofscache`, offset and size in lowercase hexadecimal
+  without leading zeros, so that one name cannot belong to two objects and one range has
+  one name. A cache file not named as a range file
   (one cached by main, or any other) is removed at startup,
   so the table-data cache starts cold after an upgrade and refills on use. With
   fix-missing on, main's whole-object files are kept until the restore has written their
@@ -387,10 +387,10 @@ So nothing waits in a cycle, whatever callers do.
   files only; ranges count only for sizes learned in the running process.
 - **An object name that does not fit in a range file's name is not cached.** The range
   file name adds `r<offset>-<size>_` (at least 5 bytes, at most 35) to the first
-  component of the object's path and `.mfc` (4 bytes) to the last, so a component the
+  component of the object's path and `.mofscache` (10 bytes) to the last, so a component the
   additions push past the file system's 255-byte limit leaves those reads and
   prefetches uncached; the read itself works, from object storage. A single-component
-  name of up to 255 - 4 - len(`r<offset>-<size>_`) bytes is cached. MatrixOne names its
+  name of up to 255 - 10 - len(`r<offset>-<size>_`) bytes is cached. MatrixOne names its
   objects far below this.
 - **Kept files of main are not charged to the disk cache.** A file of main whose object
   the restore could not write stays on disk, outside the capacity, until a delete of its

@@ -2703,10 +2703,10 @@ func TestStartupRemovesFilesNotNamedAsRanges(t *testing.T) {
 				return path
 			}
 			old := []string{
-				write(filepath.Join(diskCacheShard("obj"), "fullobj"+legacyCacheFileSuffix), "whole"),
-				write(filepath.Join(diskCacheShard("dir/obj"), "fulldir", "obj"+legacyCacheFileSuffix), "whole"),
-				write("fullfoo"+legacyCacheFileSuffix, "whole"),
-				write(filepath.Join(diskCacheShard("obj"), "0-3obj"+legacyCacheFileSuffix), "abc"),
+				write(filepath.Join(diskCacheShard("obj"), "fullobj"+cacheFileSuffix), "whole"),
+				write(filepath.Join(diskCacheShard("dir/obj"), "fulldir", "obj"+cacheFileSuffix), "whole"),
+				write("fullfoo"+cacheFileSuffix, "whole"),
+				write(filepath.Join(diskCacheShard("obj"), "0-3obj"+cacheFileSuffix), "abc"),
 			}
 			rangeName := func(object string) string {
 				return filepath.Join(diskCacheShard(object), rangeFilePrefix+"0-3"+rangeFileSeparator+object+cacheFileSuffix)
@@ -2774,7 +2774,7 @@ func TestFixMissingRestoresFromLegacyFile(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cacheDir := t.TempDir()
-			legacy := filepath.Join(cacheDir, diskCacheShard("dir/obj"), "fulldir", "obj"+legacyCacheFileSuffix)
+			legacy := filepath.Join(cacheDir, diskCacheShard("dir/obj"), "fulldir", "obj"+cacheFileSuffix)
 			require.NoError(t, os.MkdirAll(filepath.Dir(legacy), 0o755))
 			require.NoError(t, os.WriteFile(legacy, []byte("whole"), 0o644))
 			if tc.flag {
@@ -2833,7 +2833,7 @@ func (g *gatedWriteStorage) Write(ctx context.Context, key string, r io.Reader, 
 func keepLegacyFiles(t *testing.T, fs *S3FS, objects ...string) {
 	fs.diskCache.legacy.keep = true
 	for _, object := range objects {
-		legacy := filepath.Join(fs.diskCache.path, "full"+object+legacyCacheFileSuffix)
+		legacy := filepath.Join(fs.diskCache.path, "full"+object+cacheFileSuffix)
 		require.NoError(t, os.WriteFile(legacy, []byte("whole"), 0o644))
 		require.True(t, fs.diskCache.keepLegacyFile(legacy))
 	}
@@ -2901,7 +2901,7 @@ func TestFixMissingLegacyFileAfterFailedWriteAndDelete(t *testing.T) {
 	fs := newFixMissingFS(t, cacheDir, false)
 	<-fs.diskCache.load.done
 	fs.diskCache.legacy.keep = true
-	legacy := filepath.Join(cacheDir, "fullobj"+legacyCacheFileSuffix)
+	legacy := filepath.Join(cacheDir, "fullobj"+cacheFileSuffix)
 	require.NoError(t, os.WriteFile(legacy, []byte("whole"), 0o644))
 	require.True(t, fs.diskCache.keepLegacyFile(legacy))
 	raw := fs.server.raw
@@ -4451,7 +4451,7 @@ func TestFixMissingRepeatedDeleteRemovesKeptFile(t *testing.T) {
 			fs := newFixMissingFS(t, cacheDir, false)
 			<-fs.diskCache.load.done
 			keepLegacyFiles(t, fs, "deleted")
-			legacy := filepath.Join(cacheDir, "fulldeleted"+legacyCacheFileSuffix)
+			legacy := filepath.Join(cacheDir, "fulldeleted"+cacheFileSuffix)
 			require.FileExists(t, legacy)
 
 			held, release := holdPublisher(t, fs.diskCache)
@@ -4550,7 +4550,7 @@ func TestFixMissingCanceledDeleteRemovesKeptFile(t *testing.T) {
 			release()
 			waitClosed(t, fs.restore.done, "restore to stop")
 			fs.FlushCache(t.Context())
-			legacy := filepath.Join(cacheDir, "fullrestoring"+legacyCacheFileSuffix)
+			legacy := filepath.Join(cacheDir, "fullrestoring"+cacheFileSuffix)
 			if _, err := os.Stat(legacy); !os.IsNotExist(err) {
 				t.Errorf("after %s and publisher drain, legacy file stat error = %v, want file removed", name, err)
 			}
@@ -4598,7 +4598,7 @@ func TestS3FSLongObjectNameBoundary(t *testing.T) {
 	prefix := fmt.Sprintf("%s%x-%x%s", rangeFilePrefix, 0, size, rangeFileSeparator)
 	require.Equal(t, "r0-1000_", prefix)
 	fits := 255 - len(cacheFileSuffix) - len(prefix)
-	require.Equal(t, 243, fits)
+	require.Equal(t, 237, fits)
 	for _, c := range []struct {
 		length int
 		cached bool
