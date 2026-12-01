@@ -16,8 +16,10 @@ package tables
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
@@ -26,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/util/errutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
@@ -297,6 +300,36 @@ func TestPersistedNodeFiltersCanonicalTombstoneByCommitTS(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("rejects a timestamp outside the supported layouts", func(t *testing.T) {
+		name := objectio.BuildObjectName(objectio.NewSegmentid(), 0)
+		// A timestamp in ordinary seqnum 3 is neither hidden commitTS nor the
+		// trailing physical seqnum 2 used by old Backup artifacts.
+		writer, err := ioutil.NewBlockWriterNew(fs, name, 0, []uint16{0, 1, 3}, true)
+		require.NoError(t, err)
+		_, err = writer.WriteBatch(input)
+		require.NoError(t, err)
+		blocks, _, err := writer.Sync(ctx)
+		require.NoError(t, err)
+		require.Len(t, blocks, 1)
+		require.Equal(t, uint16(3), blocks[0].GetMaxSeqnum())
+
+		stats := writer.GetObjectStats()
+		entry, err := table.CreateCommittedObject(
+			types.BuildTS(10, 0),
+			&objectio.CreateObjOpt{Stats: &stats, IsTombstone: true},
+			NewDataFactory(rt, "").MakeObjectFactory(),
+		)
+		require.NoError(t, err)
+		var result *containers.Batch
+		err = entry.GetObjectData().Scan(ctx, &result, nil, table.GetLastestSchema(true), 0, objectio.TombstoneColumns_TN_Created, mp)
+		if result != nil {
+			defer result.Close()
+		}
+		require.ErrorContains(t, err, "tombstone commit-ts column is unavailable")
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput))
+		require.Nil(t, result)
+	})
 }
 
 func TestPersistedNodeReadsCNCreatedTombstone(t *testing.T) {
@@ -370,6 +403,17 @@ func TestPersistedNodeReadsCNCreatedTombstone(t *testing.T) {
 	)
 	require.NoError(t, err)
 
+	// Errors are reported at construction, even when the read later succeeds.
+	var missingCommitTSReports atomic.Int64
+	previousReporter := errutil.GetReportErrorFunc()
+	errutil.SetErrorReporter(func(ctx context.Context, err error, depth int) {
+		if err != nil && err.Error() == "invalid input: tombstone commit-ts column is unavailable" {
+			missingCommitTSReports.Add(1)
+		}
+		previousReporter(ctx, err, depth)
+	})
+	defer errutil.SetErrorReporter(previousReporter)
+
 	t.Run("scan derives commit timestamp from object creation", func(t *testing.T) {
 		var result *containers.Batch
 		err := entry.GetObjectData().Scan(
@@ -442,4 +486,5 @@ func TestPersistedNodeReadsCNCreatedTombstone(t *testing.T) {
 			})
 		}
 	})
+	require.Zero(t, missingCommitTSReports.Load(), "valid CN-created tombstone reported a missing commit timestamp")
 }
