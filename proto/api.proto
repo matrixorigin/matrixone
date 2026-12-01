@@ -246,6 +246,10 @@ message Entry {
         (gogoproto.customtype) = "EncodedBatch",
         (gogoproto.nullable) = false
     ];
+    // Presence-safe account summary for lazy-catalog push entries. Account 0 is
+    // real, so the boolean is required to distinguish "absent" from "sys".
+    uint32 lazy_catalog_account_id = 13;
+    bool has_lazy_catalog_account_id = 14;
 };
 
 // For AlterTable
