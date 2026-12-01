@@ -31,7 +31,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/compute"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/sm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
@@ -209,21 +208,7 @@ func (c *CkpReplayer) readCheckpointEntries() (
 				allEntries = append(allEntries, loopEntries...)
 			}
 		}
-		allEntries = compute.SortAndDedup(
-			allEntries,
-			func(lh, rh **CheckpointEntry) bool {
-				lhEnd, rhEnd := (*lh).GetEnd(), (*rh).GetEnd()
-				return lhEnd.LT(&rhEnd)
-			},
-			func(lh, rh **CheckpointEntry) bool {
-				lhStart, rhStart := (*lh).GetStart(), (*rh).GetStart()
-				if !lhStart.EQ(&rhStart) {
-					return false
-				}
-				lhEnd, rhEnd := (*lh).GetEnd(), (*rh).GetEnd()
-				return lhEnd.EQ(&rhEnd)
-			},
-		)
+		allEntries = sortAndDedupEntries(allEntries)
 		for _, entry := range allEntries {
 			entry.sid = c.r.rt.SID()
 			logutil.Info(
@@ -233,6 +218,24 @@ func (c *CkpReplayer) readCheckpointEntries() (
 		}
 	}
 	return
+}
+
+// sortAndDedupEntries sorts entries by end and then start, and keeps one of the
+// entries with the same range. Ordering by start too puts them next to each
+// other.
+func sortAndDedupEntries(entries []*CheckpointEntry) []*CheckpointEntry {
+	compare := func(a, b *CheckpointEntry) int {
+		aEnd, bEnd := a.GetEnd(), b.GetEnd()
+		if order := aEnd.Compare(&bEnd); order != 0 {
+			return order
+		}
+		aStart, bStart := a.GetStart(), b.GetStart()
+		return aStart.Compare(&bStart)
+	}
+	slices.SortFunc(entries, compare)
+	return slices.CompactFunc(entries, func(a, b *CheckpointEntry) bool {
+		return compare(a, b) == 0
+	})
 }
 
 func (c *CkpReplayer) ReadCkpFiles() (err error) {

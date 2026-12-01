@@ -60,6 +60,7 @@ func TestTypeOpsRows(t *testing.T) {
 		require.NotNil(t, ops.appendRaw, name)
 		require.NotNil(t, ops.shrink, name)
 		require.NotNil(t, ops.shrinkByMask, name)
+		require.NotNil(t, ops.anyInRange, name)
 		require.NotNil(t, ops.unionAll, name)
 		require.NotNil(t, ops.appendBytes, name)
 		require.NotNil(t, ops.newResult, name)

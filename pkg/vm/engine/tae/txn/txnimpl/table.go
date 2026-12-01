@@ -41,7 +41,6 @@ import (
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/compute"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
@@ -2397,12 +2396,7 @@ func (tbl *txnTable) contains(
 					if keys.IsNull(uint64(row)) {
 						return nil
 					}
-					if _, existed := compute.GetOffsetWithFunc(
-						data,
-						id,
-						types.CompareRowidRowidAligned,
-						nil,
-					); existed {
+					if _, existed := vector.SearchSortedFunc(data, id, types.CompareRowidRowidAligned); existed {
 						return keys.TrySetNull(uint64(row))
 					}
 					return nil

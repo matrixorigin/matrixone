@@ -23,9 +23,6 @@ pkg/container/arrowbridge/bind.go	selectLoadConversion	temporal chain	3	T_date,T
 pkg/container/types/types.go	GetArrayElementSize	vector	1	T_array_float4,T_array_float8
 pkg/container/vector/utils.go	typeCompatible	decimal chain	1	T_decimal256
 pkg/container/vector/vector.go	GetSumValue	decimal	1	T_decimal128,T_decimal256
-pkg/container/vector/vector.go	InplaceSort	vector	1	T_array_float4,T_array_float8
-pkg/container/vector/vector.go	InplaceSortAndCompact	vector	1	T_array_float4,T_array_float8
-pkg/container/vector/vector.go	supportsInplaceSort	vector	1	T_array_float4,T_array_float8
 pkg/container/vector/vector.go	validateVectorBinary	vector	1	T_array_float4,T_array_float8
 pkg/frontend/computation_wrapper.go	isInetNtoaTemporalOrJSONSourceType	temporal	1	T_year
 pkg/frontend/computation_wrapper.go	preparedJSONGenericConcreteTypeSupported	float	1	T_bf16,T_float16,T_float4,T_float8
