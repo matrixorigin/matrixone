@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/compare"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/order"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -1861,6 +1862,34 @@ func TestMergeOrderResetAndOpType(t *testing.T) {
 	require.Nil(t, arg.ctr.spillActiveRun)
 
 	arg.Free(proc, false, nil)
+}
+
+func TestMergeOrderAccountsForRetainedOrderOutput(t *testing.T) {
+	proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
+	specs := []*plan.OrderBySpec{{Expr: newExpression(0, types.T_int8)}}
+	input := colexec.NewMockOperator().WithBatchs([]*batch.Batch{
+		newValuesBatch(proc, []int8{3, 1}), newValuesBatch(proc, []int8{2}),
+	})
+	sorted := &order.Order{OrderBySpec: specs}
+	sorted.AppendChild(input)
+	arg := &MergeOrder{OrderBySpecs: specs}
+	arg.AppendChild(sorted)
+	t.Cleanup(func() {
+		input.Free(proc, false, nil)
+		sorted.Free(proc, false, nil)
+		arg.Free(proc, false, nil)
+		proc.Free()
+		require.Zero(t, proc.Mp().CurrNB())
+	})
+	require.NoError(t, sorted.Prepare(proc))
+	require.NoError(t, arg.Prepare(proc))
+	result, err := vm.Exec(arg, proc)
+	require.NoError(t, err)
+	require.NotNil(t, result.Batch)
+	require.Equal(t, int64(result.Batch.Size()), arg.OpAnalyzer.GetOpStats().MemorySize, "report the retained sorted run once")
+	sorted.Reset(proc, false, nil)
+	require.Equal(t, []int8{1, 2, 3}, vector.MustFixedColWithTypeCheck[int8](result.Batch.Vecs[0]))
+	arg.Reset(proc, false, nil)
 }
 
 func TestMergeOrderResetReleasesAccountedResult(t *testing.T) {

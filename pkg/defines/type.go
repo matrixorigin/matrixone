@@ -300,6 +300,12 @@ type FulltextMembershipFilter struct{}
 // This key is set on context when invoking internal SQL from ivf_search.
 type IvfReaderParam struct{}
 
+// IvfExactSearch marks an internal entries query with a residual membership
+// predicate. The planner must keep Top-K above that predicate.
+type IvfExactSearch struct{}
+
+const IvfExactPkInName = "_ivf_exact_pk_in"
+
 // RemoteRunContext marks a pipeline executing through remote-run RPC.
 type RemoteRunContext struct{}
 

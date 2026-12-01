@@ -741,7 +741,10 @@ var predefinedFunids = map[int]int{
 	// FUNCTION_END_NUMBER is not a function, just a flag to record the max number of function.
 	// TODO: every one should put the new function id in front of this one if you want to make a new function.
 	CHECK_ASYNC_DATALINK_SOURCE: 599,
-	FUNCTION_END_NUMBER:         638,
+	IVF_EXACT_PK_IN:             638,
+	COMPRESS_V2:                 639,
+	UNCOMPRESS_V2:               640,
+	FUNCTION_END_NUMBER:         641,
 }
 
 func Test_funids(t *testing.T) {

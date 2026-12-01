@@ -333,6 +333,8 @@ func (c *Compile) clear() {
 		c.lockMeta = nil
 	}
 
+	_ = c.closeODKUPriorData()
+
 	c.proc.Free()
 	c.proc = nil
 
@@ -380,6 +382,8 @@ func (c *Compile) clear() {
 	for k := range c.materializedSinkScanNodes {
 		delete(c.materializedSinkScanNodes, k)
 	}
+	c.odkuWriterSources = nil
+	c.odkuResult = nil
 	for k, source := range c.materializedSources {
 		source.Close()
 		delete(c.materializedSources, k)
@@ -602,6 +606,11 @@ func (c *Compile) IsSingleScope(ss []*Scope) bool {
 	return len(ss) == 1 && ss[0].NodeInfo.Mcpu == 1
 }
 
+// SetClientFoundRows supplies the negotiated MySQL counting mode for ODKU.
+func (c *Compile) SetClientFoundRows(found bool) {
+	c.clientFoundRows = found
+}
+
 func (c *Compile) SetIsPrepare(isPrepare bool) {
 	c.isPrepare = isPrepare
 }
@@ -632,11 +641,21 @@ func (c *Compile) prePipelineInitializer() (err error) {
 	if err = c.beginImportMemory(); err != nil {
 		return err
 	}
+	// Validate local and remote-bound plans before locks, data-source setup or
+	// any MergeRun prescope can begin evaluating source expressions.
+	owner, err := c.preflightODKU()
+	if err != nil {
+		return err
+	}
 	// do table lock.
 	if err = c.lockMeta.doLock(c.e, c.proc); err != nil {
 		return err
 	}
 	if err = c.lockTable(); err != nil {
+		return err
+	}
+
+	if err = c.bindODKUPriorData(owner); err != nil {
 		return err
 	}
 
@@ -647,19 +666,46 @@ func (c *Compile) prePipelineInitializer() (err error) {
 		}
 	}
 	var spillBudget materialized.SpillBudget
+	var writerAllocation *vector.AllocationAccountSelection
 	if len(c.materializedSources) > 0 {
 		spillBudget = newMaterializedSpillBudget(c.proc)
 	}
+	if len(c.odkuWriterSources) > 0 {
+		if c.allocationAttempt == nil {
+			return mpool.ErrAllocationAccountInvariant
+		}
+		writerAllocation, err = vector.NewAllocationAccountSelection(c.allocationAttempt.account,
+			mpool.AllocationOwnerMin, materializedWriterSiteData, materializedWriterSiteArea,
+			materializedWriterSiteNulls, materializedWriterSiteGrouping)
+		if err != nil {
+			return err
+		}
+	}
 	for _, source := range c.materializedSources {
-		if err = source.Begin(c.proc.Mp(), materialized.SpillConfig{FileFactory: func(name string) (*os.File, error) {
+		budget := spillBudget
+		var allocation *vector.AllocationAccountSelection
+		if slices.Contains(c.odkuWriterSources, source) {
+			allocation = writerAllocation
+			budget.ReserveMemory = func(size uint64) (materialized.Reservation, error) {
+				generation, err := c.proc.GetHashBuildBudget()
+				if err != nil {
+					return nil, err
+				}
+				return generation.ReserveMemory(c.proc.Ctx, size)
+			}
+		}
+		if err = source.Begin(c.proc.Mp(), materialized.SpillConfig{FileFactory: func(ctx context.Context, name string) (*os.File, error) {
 			spillFS, spillErr := c.proc.GetSpillFileService()
 			if spillErr != nil {
 				return nil, spillErr
 			}
-			return spillFS.CreateAndRemoveFile(c.proc.Ctx, name)
-		}, Budget: spillBudget}); err != nil {
+			return spillFS.CreateAndRemoveFile(ctx, name)
+		}, Budget: budget, Allocation: allocation}); err != nil {
 			return err
 		}
+	}
+	for _, source := range c.odkuWriterSources {
+		source.RequireCompletionOf(c.odkuWriterSources)
 	}
 	return nil
 }
@@ -4218,47 +4264,124 @@ func (c *Compile) userLevelLockSideEffectsRunOnCoordinator(ss []*Scope) bool {
 }
 
 func nodeHasUserLevelLockFunction(node *plan.Node) bool {
-	if node == nil {
+	return nodeHasFunction(node, function.IsUserLevelLockFunctionID)
+}
+
+func hasUserLevelLockFunction(exprs []*plan.Expr) bool {
+	return exprsHaveFunction(exprs, function.IsUserLevelLockFunctionID)
+}
+
+func runtimeFilterSpecsHaveUserLevelLockFunction(specs []*plan.RuntimeFilterSpec) bool {
+	return runtimeFilterSpecsHaveFunction(specs, function.IsUserLevelLockFunctionID)
+}
+
+// IsReadOnlySelectPlan classifies the reachable, already bound statement,
+// including table/view expansion, without modifying plan cache entries.
+func IsReadOnlySelectPlan(p *plan.Plan) bool {
+	query := p.GetQuery()
+	if query == nil || query.StmtType != plan.Query_SELECT {
 		return false
 	}
-	if hasUserLevelLockFunction(node.ProjectList) ||
-		hasUserLevelLockFunction(node.OnList) ||
-		hasUserLevelLockFunction(node.FilterList) ||
-		hasUserLevelLockFunction(node.GroupBy) ||
-		hasUserLevelLockFunction(node.AggList) ||
-		hasUserLevelLockFunction(node.WinSpecList) ||
-		orderBySpecsHaveUserLevelLockFunction(node.OrderBy) ||
-		exprHasUserLevelLockFunction(node.Limit) ||
-		exprHasUserLevelLockFunction(node.Offset) ||
-		hasUserLevelLockFunction(node.TblFuncExprList) ||
-		hasUserLevelLockFunction(node.BlockFilterList) ||
-		runtimeFilterSpecsHaveUserLevelLockFunction(node.RuntimeFilterProbeList) ||
-		runtimeFilterSpecsHaveUserLevelLockFunction(node.RuntimeFilterBuildList) ||
-		exprHasUserLevelLockFunction(node.Interval) ||
-		exprHasUserLevelLockFunction(node.Sliding) ||
-		exprHasUserLevelLockFunction(node.Timestamp) ||
-		exprHasUserLevelLockFunction(node.WEnd) ||
-		hasUserLevelLockFunction(node.FillVal) ||
-		hasUserLevelLockFunction(node.OnUpdateExprs) {
+	var local [64]bool
+	seen := local[:]
+	if len(query.Nodes) > len(seen) {
+		seen = make([]bool, len(query.Nodes))
+	}
+	for _, root := range query.Steps {
+		if !isReadOnlySelectNode(query, root, seen) {
+			return false
+		}
+	}
+	return true
+}
+
+func isReadOnlySelectNode(query *plan.Query, nodeID int32, seen []bool) bool {
+	if seen[nodeID] {
 		return true
 	}
-	if node.IndexReaderParam != nil {
-		return orderBySpecsHaveUserLevelLockFunction(node.IndexReaderParam.OrderBy) ||
-			exprHasUserLevelLockFunction(node.IndexReaderParam.Limit)
+	seen[nodeID] = true
+	node := query.Nodes[nodeID]
+	switch node.NodeType {
+	case plan.Node_LOCK_OP, plan.Node_EXTERNAL_FUNCTION, plan.Node_INSERT, plan.Node_DELETE, plan.Node_MULTI_UPDATE:
+		return false
+	}
+	// A foreign SQL program or plugin can return rows after an external write.
+	if tree.HasKnownTableExecutionEffect(node.GetTableDef().GetTblFunc().GetName()) ||
+		node.GetExternScan().GetForeignScan().GetKind() == plan2.ForeignTVFKindSQL {
+		return false
+	}
+	if selectNodeHasEffects(node) {
+		return false
+	}
+	for _, child := range node.Children {
+		if !isReadOnlySelectNode(query, child, seen) {
+			return false
+		}
+	}
+	return true
+}
+
+func selectNodeHasEffects(node *plan.Node) bool {
+	matches := function.HasExecutionSideEffects
+	if nodeHasFunction(node, matches) || exprsHaveFunction(node.TimeWindowPartitionBy, matches) {
+		return true
+	}
+	if param := node.IndexReaderParam; param != nil {
+		if distance := param.DistRange; distance != nil &&
+			(exprHasFunction(distance.LowerBound, matches) || exprHasFunction(distance.UpperBound, matches)) {
+			return true
+		}
+	}
+	for _, col := range node.GetRowsetData().GetCols() {
+		for _, row := range col.GetData() {
+			if exprHasFunction(row.GetExpr(), matches) {
+				return true
+			}
+		}
 	}
 	return false
 }
 
-func hasUserLevelLockFunction(exprs []*plan.Expr) bool {
+func nodeHasFunction(node *plan.Node, matches func(int32) bool) bool {
+	if node == nil {
+		return false
+	}
+	if exprsHaveFunction(node.ProjectList, matches) ||
+		exprsHaveFunction(node.OnList, matches) ||
+		exprsHaveFunction(node.FilterList, matches) ||
+		exprsHaveFunction(node.GroupBy, matches) ||
+		exprsHaveFunction(node.AggList, matches) ||
+		exprsHaveFunction(node.WinSpecList, matches) ||
+		orderBySpecsHaveFunction(node.OrderBy, matches) ||
+		exprHasFunction(node.Limit, matches) ||
+		exprHasFunction(node.Offset, matches) ||
+		exprsHaveFunction(node.TblFuncExprList, matches) ||
+		exprsHaveFunction(node.BlockFilterList, matches) ||
+		runtimeFilterSpecsHaveFunction(node.RuntimeFilterProbeList, matches) ||
+		runtimeFilterSpecsHaveFunction(node.RuntimeFilterBuildList, matches) ||
+		exprHasFunction(node.Interval, matches) ||
+		exprHasFunction(node.Sliding, matches) ||
+		exprHasFunction(node.Timestamp, matches) ||
+		exprHasFunction(node.WEnd, matches) ||
+		exprsHaveFunction(node.FillVal, matches) {
+		return true
+	}
+	if param := node.IndexReaderParam; param != nil {
+		return orderBySpecsHaveFunction(param.OrderBy, matches) || exprHasFunction(param.Limit, matches)
+	}
+	return false
+}
+
+func exprsHaveFunction(exprs []*plan.Expr, matches func(int32) bool) bool {
 	for _, expr := range exprs {
-		if exprHasUserLevelLockFunction(expr) {
+		if exprHasFunction(expr, matches) {
 			return true
 		}
 	}
 	return false
 }
 
-func exprHasUserLevelLockFunction(expr *plan.Expr) bool {
+func exprHasFunction(expr *plan.Expr, matches func(int32) bool) bool {
 	if expr == nil {
 		return false
 	}
@@ -4269,55 +4392,57 @@ func exprHasUserLevelLockFunction(expr *plan.Expr) bool {
 		}
 		if e.F.Func != nil {
 			fid, _ := function.DecodeOverloadID(e.F.Func.Obj)
-			if function.IsUserLevelLockFunctionID(fid) {
+			if matches(fid) {
 				return true
 			}
 		}
-		return hasUserLevelLockFunction(e.F.Args)
+		return exprsHaveFunction(e.F.Args, matches)
 	case *plan.Expr_List:
 		if e.List == nil {
 			return false
 		}
-		return hasUserLevelLockFunction(e.List.List)
+		return exprsHaveFunction(e.List.List, matches)
 	case *plan.Expr_W:
-		return windowSpecHasUserLevelLockFunction(e.W)
+		return windowSpecHasFunction(e.W, matches)
+	case *plan.Expr_Sub:
+		return e.Sub != nil && exprHasFunction(e.Sub.Child, matches)
 	}
 	return false
 }
 
-func windowSpecHasUserLevelLockFunction(spec *plan.WindowSpec) bool {
+func windowSpecHasFunction(spec *plan.WindowSpec, matches func(int32) bool) bool {
 	if spec == nil {
 		return false
 	}
-	if exprHasUserLevelLockFunction(spec.WindowFunc) ||
-		hasUserLevelLockFunction(spec.PartitionBy) ||
-		orderBySpecsHaveUserLevelLockFunction(spec.OrderBy) {
+	if exprHasFunction(spec.WindowFunc, matches) ||
+		exprsHaveFunction(spec.PartitionBy, matches) ||
+		orderBySpecsHaveFunction(spec.OrderBy, matches) {
 		return true
 	}
 	frame := spec.Frame
 	return frame != nil &&
-		(frameBoundHasUserLevelLockFunction(frame.Start) ||
-			frameBoundHasUserLevelLockFunction(frame.End))
+		(frameBoundHasFunction(frame.Start, matches) ||
+			frameBoundHasFunction(frame.End, matches))
 }
 
-func frameBoundHasUserLevelLockFunction(bound *plan.FrameBound) bool {
-	return bound != nil && exprHasUserLevelLockFunction(bound.Val)
+func frameBoundHasFunction(bound *plan.FrameBound, matches func(int32) bool) bool {
+	return bound != nil && exprHasFunction(bound.Val, matches)
 }
 
-func orderBySpecsHaveUserLevelLockFunction(specs []*plan.OrderBySpec) bool {
+func orderBySpecsHaveFunction(specs []*plan.OrderBySpec, matches func(int32) bool) bool {
 	for _, spec := range specs {
-		if spec != nil && exprHasUserLevelLockFunction(spec.Expr) {
+		if spec != nil && exprHasFunction(spec.Expr, matches) {
 			return true
 		}
 	}
 	return false
 }
 
-func runtimeFilterSpecsHaveUserLevelLockFunction(specs []*plan.RuntimeFilterSpec) bool {
+func runtimeFilterSpecsHaveFunction(specs []*plan.RuntimeFilterSpec, matches func(int32) bool) bool {
 	for _, spec := range specs {
 		if spec != nil &&
-			(exprHasUserLevelLockFunction(spec.Expr) ||
-				exprHasUserLevelLockFunction(spec.BuildExpr)) {
+			(exprHasFunction(spec.Expr, matches) ||
+				exprHasFunction(spec.BuildExpr, matches)) {
 			return true
 		}
 	}
@@ -5613,6 +5738,7 @@ func (c *Compile) compilePreInsert(nodes []*plan.Node, node *plan.Node, ss []*Sc
 }
 
 func (c *Compile) compileInsert(nodes []*plan.Node, node *plan.Node, ss []*Scope) ([]*Scope, error) {
+	ss = c.fenceODKUWriterInput(ss)
 	if ok, err := isIcebergAppendInsert(c.proc.Ctx, node); err != nil {
 		return nil, err
 	} else if ok {
@@ -5835,6 +5961,7 @@ func icebergInsertNeedsSingleWriterMerge(ss []*Scope, currentCN engine.Node) boo
 }
 
 func (c *Compile) compileMultiUpdate(node *plan.Node, ss []*Scope) ([]*Scope, error) {
+	ss = c.fenceODKUWriterInput(ss)
 	// Determine whether to Write S3
 	toWriteS3 := node.Stats.GetOutcnt()*float64(SingleLineSizeEstimate) >
 		float64(DistributedThreshold) || c.anal.qry.LoadWriteS3
@@ -5919,6 +6046,15 @@ func (c *Compile) compileMultiUpdate(node *plan.Node, ss []*Scope) ([]*Scope, er
 }
 
 func (c *Compile) compilePreInsertUk(node *plan.Node, ss []*Scope) []*Scope {
+	if node.PreInsertUkCtx.GetOdkuActions() != nil {
+		if len(ss) == 1 && c.canInlineODKUArbiter(ss[0]) {
+			// Keep concurrent dependency scheduling even though this single
+			// local stream needs no additional merge/connector boundary.
+			c.hasMergeOp = true
+		} else {
+			ss = []*Scope{c.newMergeScope(ss)}
+		}
+	}
 	currentFirstFlag := c.anal.isFirst
 	for i := range ss {
 		preInsertUkArg := constructPreInsertUk(node)
@@ -5964,12 +6100,12 @@ func (c *Compile) compileUpdateUnique(node *plan.Node, ss []*Scope) ([]*Scope, e
 			RowID: int(ctx.RowId), Active: int(ctx.Active), Keys: keys, Values: values, Checks: checks,
 			RejectZeroTemporal: rejectZeroTemporal,
 			SpillConfig: materialized.SpillConfig{
-				FileFactory: func(name string) (*os.File, error) {
+				FileFactory: func(ctx context.Context, name string) (*os.File, error) {
 					spillFS, err := c.proc.GetSpillFileService()
 					if err != nil {
 						return nil, err
 					}
-					return spillFS.CreateAndRemoveFile(c.proc.Ctx, name)
+					return spillFS.CreateAndRemoveFile(ctx, name)
 				},
 				Budget: newMaterializedSpillBudget(c.proc),
 			},
@@ -5979,6 +6115,14 @@ func (c *Compile) compileUpdateUnique(node *plan.Node, ss []*Scope) ([]*Scope, e
 	}
 	c.anal.isFirst = false
 	return c.compileProjection(node, ss), nil
+}
+
+func (c *Compile) canInlineODKUArbiter(s *Scope) bool {
+	return s != nil && s.RootOp != nil && s.Proc != nil && s.Proc.Base != nil &&
+		c.proc != nil && c.proc.Base != nil && s.Proc.Base == c.proc.Base &&
+		s.NodeInfo.Addr != "" && c.addr != "" && sameExecutionAddr(s.NodeInfo.Addr, c.addr) &&
+		s.NodeInfo.Mcpu == 1 && (s.Magic == Merge || s.Magic == Remote) &&
+		!s.IsRemote && !s.IsEnd && !s.IsLoad && !s.IsTbFunc && !s.VectorQueryScope
 }
 
 func (c *Compile) compilePreInsertSK(node *plan.Node, ss []*Scope) []*Scope {
@@ -5993,6 +6137,7 @@ func (c *Compile) compilePreInsertSK(node *plan.Node, ss []*Scope) []*Scope {
 }
 
 func (c *Compile) compileDelete(node *plan.Node, ss []*Scope) ([]*Scope, error) {
+	ss = c.fenceODKUWriterInput(ss)
 	currentFirstFlag := c.anal.isFirst
 	op, err := constructDeletion(c.proc, node, c.e)
 	if err != nil {
@@ -6271,8 +6416,9 @@ func (c *Compile) newMergeScope(ss []*Scope) *Scope {
 	ss = c.groupRemoteRunDependenciesByCNIfNeeded(ss, rs.NodeInfo)
 	rs.PreScopes = ss
 
-	rs.Proc = c.proc.NewNoContextChildProc(len(ss))
+	rs.Proc = c.proc.NewNoContextChildProc(0)
 	if len(ss) > 0 {
+		rs.Proc.Reg.MergeReceivers = make([]*process.WaitRegister, len(ss))
 		rs.Proc.Base.LoadTag = ss[0].Proc.Base.LoadTag
 	}
 
@@ -6289,7 +6435,7 @@ func (c *Compile) newMergeScope(ss []*Scope) *Scope {
 		if sameExecutionNode(rs.NodeInfo, ss[i].NodeInfo) {
 			nilBatchCnt = ss[i].NodeInfo.Mcpu
 		}
-		rs.Proc.Reg.MergeReceivers[j].ResetForReuse(mergeReceiverChannelBufferSize(ss[i]), nilBatchCnt)
+		rs.Proc.Reg.MergeReceivers[j] = process.NewPipelineEdge(mergeReceiverChannelBufferSize(ss[i]), nilBatchCnt)
 		// waring: `connector` operator is not used as an input/output analyze,
 		// and `connector` operator cannot play the role of IsFirst/IsLast
 		connArg := connector.NewArgument().WithReg(rs.Proc.Reg.MergeReceivers[j])

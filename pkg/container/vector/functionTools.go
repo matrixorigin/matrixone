@@ -658,6 +658,10 @@ func (fr *FunctionResult[T]) PreExtendAndReset(targetSize int) error {
 }
 
 func (fr *FunctionResult[T]) SetNullResult(length uint64) {
+	if fr.isVarlena && !fr.vec.IsConst() {
+		// Flat vectors serialize their descriptors even when the rows are NULL.
+		clear(fr.vec.data[:int(length)*types.VarlenaSize])
+	}
 	fr.vec.nsp.AddRange(0, length)
 	fr.vec.SetLength(int(length))
 	fr.length = length

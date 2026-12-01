@@ -57,7 +57,7 @@ func (builder *QueryBuilder) buildEsqlTvf(tbl *tree.TableFunction, ctx *BindCont
 }
 
 func (builder *QueryBuilder) buildSqlTvf(tbl *tree.TableFunction, ctx *BindContext, exprs []*plan.Expr, children []int32) (int32, error) {
-	return builder.buildForeignTVF("sql_tvf", ForeignTVFKindSQL, tbl, ctx, exprs, children)
+	return builder.buildForeignTVF(tree.SQLTVFName, ForeignTVFKindSQL, tbl, ctx, exprs, children)
 }
 
 func (builder *QueryBuilder) buildForeignTVF(tvfName, kind string, tbl *tree.TableFunction, ctx *BindContext, exprs []*plan.Expr, children []int32) (int32, error) {

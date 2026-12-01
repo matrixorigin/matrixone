@@ -18,7 +18,7 @@ import (
 	"context"
 )
 
-func Update(ctx context.Context, fn func(*CounterSet), extraCounterSets ...*CounterSet) {
+func updateContextCounters(ctx context.Context, fn func(*CounterSet)) CounterSets {
 	var counterSets CounterSets
 
 	// Check if InternalExecutorKey is present in the context.
@@ -55,6 +55,29 @@ func Update(ctx context.Context, fn func(*CounterSet), extraCounterSets ...*Coun
 		}
 	}
 
+	return counterSets
+}
+
+// MergeStatementFileServiceCounters transfers a private worker snapshot to
+// the caller's statement counters. Service and global counters have already
+// been updated by the worker.
+func MergeStatementFileServiceCounters(ctx context.Context, worker *CounterSet) {
+	var snapshot [fileServiceCounterCount]int64
+	for i, counter := range worker.FileService.atomicCounters() {
+		snapshot[i] = counter.Load()
+	}
+	updateContextCounters(ctx, func(current *CounterSet) {
+		if current == globalCounterSet {
+			return
+		}
+		for i, counter := range current.FileService.atomicCounters() {
+			counter.Add(snapshot[i])
+		}
+	})
+}
+
+func Update(ctx context.Context, fn func(*CounterSet), extraCounterSets ...*CounterSet) {
+	counterSets := updateContextCounters(ctx, fn)
 	// extra
 	for _, set := range extraCounterSets {
 		if set == nil {

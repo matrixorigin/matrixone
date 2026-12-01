@@ -76,6 +76,26 @@ func wkbConstructor(id int, fn executeLogicOfOverload) FuncNew {
 	}
 }
 
+func compressionBuiltin(id int, fn executeLogicOfOverload) FuncNew {
+	// Overload order is part of the catalog format.
+	overloads := make([]overload, 0, 4)
+	for i, typ := range [...]types.T{types.T_varchar, types.T_char, types.T_text, types.T_blob} {
+		overloads = append(overloads, overload{
+			overloadId: i,
+			args:       []types.T{typ},
+			retType:    func([]types.Type) types.Type { return types.T_blob.ToType() },
+			newOp:      func() executeLogicOfOverload { return fn },
+		})
+	}
+	return FuncNew{
+		functionId: id,
+		class:      plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    fixedTypeMatch,
+		Overloads:  overloads,
+	}
+}
+
 var supportedStringBuiltIns = []FuncNew{
 	// function `ascii`
 	{
@@ -1899,7 +1919,7 @@ var supportedStringBuiltIns = []FuncNew{
 					return types.T_varchar.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInWasm().wasm
+					return wasm
 				},
 			},
 		},
@@ -1919,7 +1939,7 @@ var supportedStringBuiltIns = []FuncNew{
 					return types.T_varchar.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInWasm().tryWasm
+					return tryWasm
 				},
 			},
 		},
@@ -3377,56 +3397,9 @@ var supportedStringBuiltIns = []FuncNew{
 		},
 	},
 
-	// compress
-	{
-		functionId: COMPRESS,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_blob.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return Compress
-				},
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_char},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_blob.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return Compress
-				},
-			},
-			{
-				overloadId: 2,
-				args:       []types.T{types.T_text},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_blob.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return Compress
-				},
-			},
-			{
-				overloadId: 3,
-				args:       []types.T{types.T_blob},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_blob.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return Compress
-				},
-			},
-		},
-	},
+	compressionBuiltin(COMPRESS, Compress),
+	compressionBuiltin(COMPRESS_V2, CompressV2),
+	compressionBuiltin(UNCOMPRESS_V2, UncompressV2),
 
 	// uncompress
 	{
@@ -13057,6 +13030,22 @@ var supportedOthersBuiltIns = []FuncNew{
 				newOp: func() executeLogicOfOverload {
 					return builtInIsLegacyTemporaryTable
 				},
+			},
+		},
+	},
+
+	{
+		functionId: IVF_EXACT_PK_IN,
+		class:      plan.Function_INTERNAL,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    checkIvfExactPKIn,
+		Overloads: []overload{
+			{
+				overloadId: 0,
+				retType: func([]types.Type) types.Type {
+					return types.T_bool.ToType()
+				},
+				newOpWithFree: newIvfExactPKIn,
 			},
 		},
 	},

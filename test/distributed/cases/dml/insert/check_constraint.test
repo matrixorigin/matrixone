@@ -152,6 +152,7 @@ create table check_upsert_key(
 );
 insert into check_upsert_key(id, x, v) values (1, 0, 0);
 insert into check_upsert_key(id, x, v) values (1, 0, 0) on duplicate key update x = 10;
+select id, x, g from check_upsert_key force index(ug) where g in (0, 20) order by g;
 insert into check_upsert_key(id, x, v) values (1, 0, 0) on duplicate key update x = 0, v = 4;
 select x, g, v from check_upsert_key;
 
@@ -212,7 +213,7 @@ insert into check_fold_image(id, x) values (1, 2), (1, 0) on duplicate key updat
 insert into check_fold_image(id, x) values (1, 7) on duplicate key update x = values(x);
 select id, cast(x as signed) as x, g from check_fold_image order by id;
 
--- A later duplicate cannot hide an intermediate generated-key move.
+-- A later input finds the moved key. Its failing CHECK rolls back the move.
 create table check_fold_generated_key(
     id int primary key, x int, v int check(v >= 0),
     g int generated always as(x * 2) stored, unique key ug(g)
@@ -222,7 +223,7 @@ insert into check_fold_generated_key(id, x, v) values (1, 1, 0), (3, 2, 0), (1, 
     on duplicate key update x = if(x = 1, 2, 1), v = if(values(id) = 3, -1, v + 1);
 select id, x, v, g from check_fold_generated_key force index(ug) order by id;
 
--- The generated-key guard also applies without a CHECK or an implicit ON UPDATE.
+-- Each input sees the generated key published by the preceding action.
 create table fold_generated_key_only(
     id int primary key, x int, v int,
     g int generated always as(x * 2) stored, unique key ug(g)

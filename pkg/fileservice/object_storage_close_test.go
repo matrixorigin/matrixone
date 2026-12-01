@@ -15,6 +15,7 @@
 package fileservice
 
 import (
+	"context"
 	"errors"
 	"testing"
 
@@ -25,6 +26,20 @@ import (
 type testCloser struct {
 	calls int
 	err   error
+}
+
+type closeableStorage struct {
+	ObjectStorage
+	closed int
+}
+
+func (s *closeableStorage) Close(context.Context) error { s.closed++; return nil }
+
+func TestS3FSCloseClosesOwnedStorage(t *testing.T) {
+	storage := &closeableStorage{}
+	fs := &S3FS{rawStorage: storage}
+	fs.Close(context.Background())
+	require.Equal(t, 1, storage.closed)
 }
 
 func (c *testCloser) Close() error {

@@ -309,8 +309,7 @@ message DedupJoin {
   repeated plan.Type dedup_col_types = 11 [(gogoproto.nullable) = false];
   repeated plan.Type left_types = 12 [(gogoproto.nullable) = false];
   repeated plan.Type right_types = 13 [(gogoproto.nullable) = false];
-  repeated int32 update_col_idx_list = 14;
-  repeated plan.Expr update_col_expr_list = 15;
+  reserved 14, 15, 22, 23;
   int32 del_col_idx = 16;
   // Parallel arrays for the REPLACE INTO merged main-table scan. Each entry
   // at index i means: at probe time, when the build bucket for a row is hit,
@@ -321,8 +320,6 @@ message DedupJoin {
   bool dedup_build_keep_last = 19;
   repeated int32 dedup_delete_keep_col_idx_list = 20;
   int32 dedup_delete_marker_col_idx = 21;
-  int32 generated_col_count = 22;
-  plan.OdkuFold odku_fold = 23;
 }
 
 message RightDedupJoin {
@@ -339,8 +336,7 @@ message RightDedupJoin {
   repeated plan.Type dedup_col_types = 11 [(gogoproto.nullable) = false];
   repeated plan.Type left_types = 12 [(gogoproto.nullable) = false];
   repeated plan.Type right_types = 13 [(gogoproto.nullable) = false];
-  repeated int32 update_col_idx_list = 14;
-  repeated plan.Expr update_col_expr_list = 15;
+  reserved 14, 15;
   int32 del_col_idx = 16;
 }
 
@@ -668,6 +664,9 @@ message ProcessInfo {
   // Statement-level INSERT IGNORE semantics used by casts in remote pipelines.
   // Absent in messages from older CNs, which safely decodes as false.
   bool statement_runtime_ignore = 13;
+  // The coordinator installed max_execution_time for this read-only statement.
+  // The RPC context separately carries the effective timeout.
+  bool max_execution_time_active = 14;
 }
 
 message QuerySchedulingIntent {

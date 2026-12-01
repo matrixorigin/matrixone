@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -592,12 +593,11 @@ func (builder *QueryBuilder) applyJoinFullTextIndicesWithWrapped(nodeID int32, p
 		// 3) Outer join original scanNode with inner join result + IN-list runtime filter
 
 		// secondScanNode: copy original scanNode for pre-filter
-		secondScanNodeID := builder.copyNode(ctx, scanNode.NodeId)
+		secondScanNodeID := builder.copyScanForIndexPrefilter(ctx, scanNode, scanNode.FilterList)
 		secondScanNode := builder.qry.Nodes[secondScanNodeID]
 		baseSecondScan := secondScanNode
 
-		oldTag := secondScanNode.BindingTags[0]
-		builder.rebindScanNode(secondScanNode)
+		oldTag := scanNode.BindingTags[0]
 		newTag := secondScanNode.BindingTags[0]
 
 		if oldTag != newTag {
@@ -723,7 +723,9 @@ func (builder *QueryBuilder) applyJoinFullTextIndicesWithWrapped(nodeID int32, p
 			ftNode.RuntimeFilterProbeList = []*plan.RuntimeFilterSpec{pSpec}
 		}
 
-		// Outer join: (scanNode JOIN innerJoin)
+		// The inner join already checked membership, including when the
+		// runtime filter was approximate. A row fetch must not resample it.
+		scanNode.FilterList = slices.DeleteFunc(scanNode.FilterList, scalarResultMayChangeWhenRepeated)
 		outerOn, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{
 			{
 				Typ: pkType,

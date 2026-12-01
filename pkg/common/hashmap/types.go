@@ -47,6 +47,8 @@ type HashMap interface {
 	AddGroups(uint64)
 	// GroupCount returns the hash map's row count.
 	GroupCount() uint64
+	// GroupCapacity is the number of distinct keys the current storage holds without growing.
+	GroupCapacity() uint64
 	// Size returns the hash map's size
 	Size() int64
 	// MarshalBinary serializes the hash map into a byte slice.

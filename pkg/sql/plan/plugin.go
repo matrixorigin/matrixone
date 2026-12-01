@@ -23,8 +23,6 @@ import (
 
 // coldef shall copy index type
 var (
-	plugin_exec_func_name = "moplugin_table"
-
 	pluginColdefs = []*plan.ColDef{
 		{
 			Name: "result",
@@ -52,7 +50,7 @@ func (builder *QueryBuilder) buildPluginExec(tbl *tree.TableFunction, ctx *BindC
 			TableType: "func_table", //test if ok
 			//Name:               tbl.String(),
 			TblFunc: &plan.TableFunction{
-				Name:  plugin_exec_func_name,
+				Name:  tree.MOPluginTableName,
 				Param: []byte(""),
 			},
 			Cols: colDefs,

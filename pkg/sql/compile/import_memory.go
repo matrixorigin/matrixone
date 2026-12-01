@@ -304,6 +304,7 @@ func (c *Compile) endImportMemory() {
 func (c *Compile) recompileImportMemory(ctx context.Context, parallel int) (*Compile, error) {
 	next := NewCompile(c.addr, c.db, c.sql, c.tenant, c.uid, c.e, c.proc, c.stmt, c.isInternal, c.cnLabel, c.startAt)
 	next.resultSink = c.resultSink
+	next.clientFoundRows = c.clientFoundRows
 	next.executionGeneration = c.executionGeneration
 	next.resourceAttemptOwnerEligible = c.resourceAttemptOwnerEligible
 	c.copyAllocationAccountLifecycleTo(next)
