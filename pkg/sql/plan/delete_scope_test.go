@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	statsinfo "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
@@ -425,6 +426,52 @@ func TestIrregularIndexDeleteJoinIsRowScoped(t *testing.T) {
 	require.True(t, joinScanned, "a join must be evaluated before deleting target rows")
 	require.Equal(t, 1, fulltextDeleteCount, "row-scoped fulltext maintenance must not be skipped")
 	require.True(t, fulltextScanFiltered, "the fulltext index scan must be limited to the deleted keys")
+}
+
+func TestLegacyMultiTargetDeleteKeepsIrregularFilterLocal(t *testing.T) {
+	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	ctx := &updateIndexBuildTestContext{
+		MockCompilerContext: &mock.ctxt,
+		statsCache:          NewStatsCache(),
+		statsByID:           make(map[uint64]*statsinfo.StatsInfo),
+	}
+	for _, name := range []string{"docs_ft", "dept", catalog.FullTextIndexTableNamePrefix + "docs_ft_body"} {
+		table := mock.ctxt.tables[name]
+		require.NotNil(t, table)
+		stats := NewStatsInfo()
+		stats.TableCnt = 10_000_000
+		stats.BlockNumber = 2_048
+		for _, col := range table.Cols {
+			stats.NdvMap[col.Name] = stats.TableCnt
+			stats.SizeMap[col.Name] = uint64(stats.TableCnt * 32)
+		}
+		ctx.statsByID[table.TblId] = stats
+		ctx.statsCache.Set(table.TblId, stats)
+	}
+	stmt, err := mysql.ParseOne(t.Context(),
+		"delete d,s from constraint_test.docs_ft d join constraint_test.dept s on d.id = s.deptno", 1)
+	require.NoError(t, err)
+	t.Cleanup(stmt.Free)
+	logicPlan, err := BuildPlan(ctx, stmt, false, nil)
+	require.NoError(t, err)
+	query := logicPlan.GetQuery()
+	require.NotNil(t, query)
+
+	var hidden *planpb.Node
+	for id := range cteReachablePlanNodes(query) {
+		node := query.Nodes[id]
+		if node.NodeType == planpb.Node_TABLE_SCAN && node.TableDef != nil &&
+			node.TableDef.Name == catalog.FullTextIndexTableNamePrefix+"docs_ft_body" {
+			hidden = node
+			break
+		}
+	}
+	require.NotNil(t, hidden, "the legacy path must maintain the synchronous fulltext index")
+	if len(hidden.RuntimeFilterProbeList) > 0 {
+		require.True(t, hidden.Stats.ForceOneCN,
+			"a scan consuming an exact current-CN filter must run beside its producer")
+		require.NotEqual(t, ExecTypeAP_MULTICN, GetExecType(query, false, false))
+	}
 }
 
 func TestLegacyMultiTableDeleteNormalizesSpecialOldValues(t *testing.T) {
