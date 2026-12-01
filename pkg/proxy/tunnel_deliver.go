@@ -22,9 +22,8 @@ import (
 )
 
 type TunnelDeliver interface {
-	// Deliver enqueues the tunnel to the transfer queue.
-	// It makes sure that if the tunnel is in the queue or being transferred,
-	// the tunnel will not be enqueue into the tunnel queue.
+	// Deliver tries to enqueue a tunnel for transfer. Busy tunnels can be
+	// reconsidered by the next rebalance or scaling pass.
 	Deliver(*tunnel, transferType)
 
 	// Count returns the number of tunnels in the queue.
@@ -52,12 +51,13 @@ func newTunnelDeliver(queue chan<- *tunnel, logger *log.MOLogger) TunnelDeliver 
 
 // Deliver implements the TunnelDeliver interface.
 func (d *tunnelDeliver) Deliver(t *tunnel, typ transferType) {
-	if t == nil {
+	if t == nil || !t.mu.TryLock() {
 		return
 	}
-
-	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.mu.closed {
+		return
+	}
 	if !t.mu.started {
 		d.logger.DebugEvent(eventTunnelTransferSkippedNotStarted)
 		return

@@ -16,6 +16,7 @@ package proxy
 
 import (
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/stretchr/testify/assert"
@@ -44,7 +45,21 @@ func TestTunnelDeliver_Deliver(t *testing.T) {
 
 	// start the tunnel
 	startTunnel(tun1)
-
+	func() {
+		tun1.mu.Lock()
+		defer tun1.mu.Unlock()
+		returned := make(chan struct{})
+		go func() {
+			deliver.Deliver(tun1, transferByRebalance)
+			close(returned)
+		}()
+		select {
+		case <-returned:
+			assert.Empty(t, queue)
+		case <-time.After(3 * time.Second):
+			t.Fatal("delivery waited for a busy tunnel")
+		}
+	}()
 	deliver.Deliver(tun1, transferByRebalance)
 	assert.Equal(t, 1, deliver.Count())
 
