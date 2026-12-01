@@ -68,4 +68,55 @@ select id, leaf_id, x from tips order by id;
 select count(*) - count(distinct id) as duplicate_keys from leaf_keys;
 select id from leaf_keys force index (ix) where x = 101 and tag = 8 order by id;
 
+-- A surviving row receives both a direct SET NULL and an ON UPDATE CASCADE
+-- from a different row in the same table. The cascade changes one key part.
+create table self_keys (id int primary key, a int, tag int, b int, ref_a int, ref_tag int, kill_key int,
+    unique key ua (a, tag), key iref (ref_a, ref_tag),
+    foreign key (a) references root_keys(k) on delete set null,
+    foreign key (b) references root_keys(k) on delete set null,
+    foreign key (ref_a, ref_tag) references self_keys(a, tag) on update cascade,
+    foreign key (kill_key) references root_keys(k) on delete cascade);
+insert into root_keys values (300), (301), (302);
+insert into self_keys values (1, 300, 7, 301, null, null, null), (3, 302, 9, 302, null, null, null);
+insert into self_keys values (2, null, 8, 300, 300, 7, null), (4, null, 10, 302, 302, 9, null),
+    (5, null, 11, 300, 300, 7, 301);
+delete from root_keys where k in (300, 301);
+select row_count() as deleted_roots;
+select id, a, tag, b, ref_a, ref_tag from self_keys order by id;
+select count(*) as orphans from self_keys c left join self_keys p on c.ref_a = p.a and c.ref_tag = p.tag
+where c.ref_a is not null and c.ref_tag is not null and p.id is null;
+select id from self_keys force index (iref) where ref_a = 300 and ref_tag = 7 order by id;
+select id from self_keys force index (iref) where ref_a is null and ref_tag = 7 order by id;
+
+-- The same FK can be visited twice when each hop nulls a different column.
+create table self_chain (id int primary key, a int, b int, c int,
+    d int, unique key uad (a, d), unique key ub (b),
+    foreign key (a) references root_keys(k) on delete set null,
+    foreign key (b, c) references self_chain(a, d) on update cascade,
+    foreign key (d) references self_chain(b) on update cascade);
+insert into root_keys values (400), (401), (402);
+insert into self_chain values (0, null, 500, null, null);
+insert into self_chain values (1, 400, null, null, 500);
+insert into self_chain values (2, 401, 400, 500, null);
+insert into self_chain values (3, 402, null, null, 400);
+insert into self_chain values (4, null, 402, 400, null);
+delete from root_keys where k = 400;
+select * from self_chain order by id;
+
+-- If an update path repeats the same null assignment, reject it atomically.
+create table self_cycle (id int primary key, a int, b int, c int,
+    d int, unique key uad (a, d), unique key ub (b),
+    foreign key (a) references root_keys(k) on delete set null,
+    foreign key (b, c) references self_cycle(a, d) on update set null,
+    foreign key (d) references self_cycle(b) on update cascade);
+insert into root_keys values (410), (411), (412);
+insert into self_cycle values (0, null, 500, null, null);
+insert into self_cycle values (1, 410, null, null, 500);
+insert into self_cycle values (2, 411, 410, 500, null);
+insert into self_cycle values (3, 412, null, null, 410);
+insert into self_cycle values (4, null, 412, 410, null);
+delete from root_keys where k = 410;
+select k from root_keys where k = 410;
+select * from self_cycle order by id;
+
 drop database fk_issue_33500;

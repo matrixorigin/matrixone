@@ -47,8 +47,12 @@ type deleteSetNullTarget struct {
 
 type deleteSetNullMatch struct {
 	node    int32
-	fk      *ForeignKeyDef
 	columns []uint64
+}
+
+type deleteSetNullActionColumn struct {
+	edge   updateForeignKeyActionEdgeKey
+	column uint64
 }
 
 type deleteSetNullRoot struct {
@@ -58,7 +62,7 @@ type deleteSetNullRoot struct {
 }
 
 func (actions *deleteForeignKeyActions) addSetNull(ref *ObjectRef, table *TableDef, node int32, fk *ForeignKeyDef) {
-	actions.roots = append(actions.roots, deleteSetNullRoot{ref, table, deleteSetNullMatch{node, fk, fk.Cols}})
+	actions.roots = append(actions.roots, deleteSetNullRoot{ref, table, deleteSetNullMatch{node, fk.Cols}})
 }
 
 func (actions *deleteForeignKeyActions) addMatch(ref *ObjectRef, table *TableDef, match deleteSetNullMatch) {
@@ -130,7 +134,7 @@ func (actions *deleteForeignKeyActions) buildSetNullUpdates(ctx CompilerContext,
 		return nil
 	}
 	actions.targetIndex = make(map[uint64]int, len(actions.roots))
-	path := make(map[updateForeignKeyActionEdgeKey]bool)
+	path := make(map[deleteSetNullActionColumn]struct{})
 	for _, root := range actions.roots {
 		if err := actions.expandSetNull(builder, bindCtx, root.ref, root.table, root.match, path); err != nil {
 			return err
@@ -152,7 +156,7 @@ func (actions *deleteForeignKeyActions) buildSetNullUpdates(ctx CompilerContext,
 // Propagate its column assignments before building any table or index writer.
 func (actions *deleteForeignKeyActions) expandSetNull(
 	builder *QueryBuilder, bindCtx *BindContext, ref *ObjectRef, table *TableDef,
-	match deleteSetNullMatch, path map[updateForeignKeyActionEdgeKey]bool,
+	match deleteSetNullMatch, path map[deleteSetNullActionColumn]struct{},
 ) error {
 	var err error
 	match.node, err = actions.excludeDeletedRows(builder, bindCtx, match.node, table.TblId, getRowIdPos(table), true)
@@ -178,23 +182,8 @@ func (actions *deleteForeignKeyActions) expandSetNull(
 	parentStep := int32(-1)
 	for _, edge := range edges {
 		fk := edge.fk
-		key := makeUpdateForeignKeyActionEdgeKey(table.TblId, edge.childTableDef.TblId, fk)
-		// The legacy recursive writer skips a self CASCADE and the self
-		// SET NULL edge that supplied its input. Keep that same boundary.
-		if fk.ForeignTbl == 0 && (fk.OnUpdate == plan.ForeignKeyDef_CASCADE ||
-			match.fk.ForeignTbl == 0 && key == makeUpdateForeignKeyActionEdgeKey(table.TblId, table.TblId, match.fk)) {
-			continue
-		}
-		if path[key] {
-			return moerr.NewUnsupportedDML(builder.GetContext(), "cyclic parent foreign key action graph")
-		}
-		if parentStep < 0 {
-			parentStep = builder.appendStep(appendSinkNode(builder, bindCtx, match.node))
-			match.node = appendSinkScanNode(builder, bindCtx, parentStep)
-		}
-		parent := appendSinkScanNode(builder, bindCtx, parentStep)
 		child := edge.childTableDef
-		scan := appendDeleteActionTableScan(builder, bindCtx, edge.childObjRef, child)
+		key := makeUpdateForeignKeyActionEdgeKey(table.TblId, child.TblId, fk)
 		if len(fk.Cols) == 0 || len(fk.Cols) != len(fk.ForeignCols) {
 			return moerr.NewInternalErrorf(builder.GetContext(), "invalid columns for foreign key %s", fk.Name)
 		}
@@ -210,16 +199,31 @@ func (actions *deleteForeignKeyActions) expandSetNull(
 				return err
 			}
 			if _, becomesNull := changed[fk.ForeignCols[i]]; becomesNull || fk.OnUpdate == plan.ForeignKeyDef_SET_NULL {
+				// A composite CASCADE can revisit an edge through a different
+				// key part. Reject repeated edge/column pairs before writing.
+				if _, active := path[deleteSetNullActionColumn{key, id}]; active {
+					return moerr.NewUnsupportedDML(builder.GetContext(), "cyclic parent foreign key action graph")
+				}
 				columns = append(columns, id)
 			}
 		}
+		if parentStep < 0 {
+			parentStep = builder.appendStep(appendSinkNode(builder, bindCtx, match.node))
+			match.node = appendSinkScanNode(builder, bindCtx, parentStep)
+		}
+		parent := appendSinkScanNode(builder, bindCtx, parentStep)
+		scan := appendDeleteActionTableScan(builder, bindCtx, edge.childObjRef, child)
 		node := builder.appendNode(&plan.Node{
 			NodeType: plan.Node_JOIN, JoinType: plan.Node_SEMI, Children: []int32{scan, parent},
 			OnList: predicates, ProjectList: getProjectionByLastNode(builder, scan),
 		}, bindCtx)
-		path[key] = true
-		err = actions.expandSetNull(builder, bindCtx, edge.childObjRef, child, deleteSetNullMatch{node, fk, columns}, path)
-		delete(path, key)
+		for _, column := range columns {
+			path[deleteSetNullActionColumn{key, column}] = struct{}{}
+		}
+		err = actions.expandSetNull(builder, bindCtx, edge.childObjRef, child, deleteSetNullMatch{node, columns}, path)
+		for _, column := range columns {
+			delete(path, deleteSetNullActionColumn{key, column})
+		}
 		if err != nil {
 			return err
 		}
@@ -263,9 +267,6 @@ func (target *deleteSetNullTarget) buildUpdate(
 	for _, match := range target.matches {
 		for _, col := range match.columns {
 			counts[col]++
-		}
-		if match.fk.ForeignTbl == 0 {
-			update.skipForeignKeyActions = cloneSkippedForeignKeyActions(update.skipForeignKeyActions, match.fk)
 		}
 	}
 	var conditional []int
