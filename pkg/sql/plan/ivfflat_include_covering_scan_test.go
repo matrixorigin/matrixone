@@ -71,7 +71,7 @@ func TestApplyIndicesForSortUsingIvfflatBuildsDynamicColsForOptimizerPath(t *tes
 		Name: "t1",
 		Cols: []*plan.ColDef{
 			{Name: "id", Typ: plan.Type{Id: int32(types.T_int64)}},
-			{Name: "v", Typ: plan.Type{Id: int32(types.T_array_float32)}},
+			{Name: "v", Typ: plan.Type{Id: int32(types.T_array_float32), NotNullable: true}},
 			{Name: "title", Typ: plan.Type{Id: int32(types.T_varchar)}},
 		},
 		Pkey:          &plan.PrimaryKeyDef{PkeyColName: "id"},
@@ -130,7 +130,7 @@ func TestApplyIndicesForSortUsingIvfflatBuildsDynamicColsForOptimizerPath(t *tes
 		builder.ctxByNode = append(builder.ctxByNode, ctx)
 	}
 
-	float32Typ := plan.Type{Id: int32(types.T_array_float32)}
+	float32Typ := tableDef.Cols[1].Typ
 	distFnExpr := &plan.Function{
 		Func: &ObjectRef{ObjName: "l2_distance"},
 		Args: []*plan.Expr{
@@ -163,6 +163,8 @@ func TestApplyIndicesForSortUsingIvfflatBuildsDynamicColsForOptimizerPath(t *tes
 	require.NoError(t, err)
 
 	sortNode := builder.qry.Nodes[vecCtx.projNode.Children[0]]
+	require.Equal(t, plan.Node_SORT, sortNode.NodeType)
+	require.Len(t, sortNode.Children, 1)
 	tableFuncNode := builder.qry.Nodes[sortNode.Children[0]]
 
 	require.Equal(t, plan.Node_FUNCTION_SCAN, tableFuncNode.NodeType)
