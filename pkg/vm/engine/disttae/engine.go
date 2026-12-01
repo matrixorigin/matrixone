@@ -1508,6 +1508,11 @@ func (e *Engine) PushClient() *PushClient {
 	return &e.pClient
 }
 
+// ActivateTenantCatalog implements engine.TenantCatalogActivator.
+func (e *Engine) ActivateTenantCatalog(ctx context.Context, accountID uint32) error {
+	return e.pClient.ActivateTenantCatalog(ctx, e, accountID)
+}
+
 // TryToSubscribeTable implements the LogtailEngine interface.
 func (e *Engine) TryToSubscribeTable(ctx context.Context, accId, dbID, tbID uint64, dbName, tblName string) error {
 	return e.PushClient().TryToSubscribeTable(ctx, accId, dbID, tbID, dbName, tblName)
