@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -138,7 +139,9 @@ func TestBindJSONSearchEscapeDoesNotEvaluateForIndexMaintenance(t *testing.T) {
 	require.NoError(t, err)
 	defer stmt.Free()
 
+	compiler.SetContext(defines.WithIndexMaintenanceViewBinding(t.Context()))
 	require.NoError(t, BindIndexMaintenanceView(compiler, stmt.(*tree.Select)))
+	compiler.SetContext(t.Context())
 	_, err = BuildPlan(compiler, stmt, false, nil)
 	require.ErrorContains(t, err, "Incorrect arguments to json_search")
 }
