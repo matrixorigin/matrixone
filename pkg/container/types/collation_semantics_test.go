@@ -32,7 +32,7 @@ func TestUnicodeCollationComparisonKeys(t *testing.T) {
 	require.Less(t, CompareStringValues(mb4, []byte("a"), []byte("b")), 0)
 	legacyChar := NewWithCharset(T_char, 4, 0, CharsetUTF8MB4Bin)
 	require.Equal(t, 0, CompareStringValues(legacyChar, []byte("a "), []byte("a")))
-	require.NotEqual(t, 0, CompareStringOrderValues(legacyChar, []byte("a "), []byte("a")))
+	require.NotEqual(t, 0, StringOrderCompare(legacyChar)([]byte("a "), []byte("a")))
 
 	key, err := CollationKey(CharsetUTF8MB3UnicodeCI, nil, []byte("😀"))
 	require.ErrorIs(t, err, collation.ErrRepertoire)
@@ -76,16 +76,16 @@ func TestUnicodeCollationComparisonKeys(t *testing.T) {
 	require.NotEqual(t, 0, CompareStringValues(unicode, []byte("A"), rawKey))
 }
 
-func TestCompareStringOrderValuesGeneralCI(t *testing.T) {
+func TestStringOrderCompareGeneralCI(t *testing.T) {
 	general := NewWithCharset(T_varchar, 64, 0, CharsetUTF8)
 
 	// Issue #31174: utf8mb4_general_ci ORDER BY folds case per character, so
 	// 'b' sorts before 'C' and case variants tie.
-	require.Less(t, CompareStringOrderValues(general, []byte("b"), []byte("C")), 0)
-	require.Less(t, CompareStringOrderValues(general, []byte("a"), []byte("Z")), 0)
-	require.Less(t, CompareStringOrderValues(general, []byte("aaa"), []byte("BBB")), 0)
-	require.Zero(t, CompareStringOrderValues(general, []byte("ABC"), []byte("abc")))
-	require.Zero(t, CompareStringOrderValues(general, []byte("a "), []byte("a")))
+	require.Less(t, StringOrderCompare(general)([]byte("b"), []byte("C")), 0)
+	require.Less(t, StringOrderCompare(general)([]byte("a"), []byte("Z")), 0)
+	require.Less(t, StringOrderCompare(general)([]byte("aaa"), []byte("BBB")), 0)
+	require.Zero(t, StringOrderCompare(general)([]byte("ABC"), []byte("abc")))
+	require.Zero(t, StringOrderCompare(general)([]byte("a "), []byte("a")))
 
 	// Scalar equality keeps the historical byte domain; the case-insensitive
 	// equality defect is tracked separately from #31174.
@@ -95,7 +95,7 @@ func TestCompareStringOrderValuesGeneralCI(t *testing.T) {
 	// Binary and legacy identities keep raw byte order under ORDER BY.
 	for _, charset := range []uint8{CharsetLegacy, CharsetBinary, CharsetUTF8MB4Bin} {
 		typ := NewWithCharset(T_varchar, 64, 0, charset)
-		require.Positive(t, CompareStringOrderValues(typ, []byte("b"), []byte("C")))
+		require.Positive(t, StringOrderCompare(typ)([]byte("b"), []byte("C")))
 	}
 }
 

@@ -284,10 +284,9 @@ SELECT v FROM dup_no_fk_t WHERE id = 2;
 DROP TABLE dup_no_fk_t;
 DROP TABLE dup_no_fk_s;
 
--- A GEOMETRY32 target column has no comparator, so a dedup key built from the
--- whole old target row would crash Node_PARTITION. Dedup now partitions on the
--- target row_id, so UPDATE ... FROM with duplicate source matches succeeds on
--- the new bindUpdate path (no FK) and updates each target row exactly once.
+-- Dedup partitions on the target row_id, not on the columns, so UPDATE ... FROM
+-- with duplicate source matches updates each row of a target with a GEOMETRY32
+-- column exactly once on the new bindUpdate path (no FK).
 DROP TABLE IF EXISTS geo_dedup_t;
 DROP TABLE IF EXISTS geo_dedup_s;
 CREATE TABLE geo_dedup_t (
