@@ -20,6 +20,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,11 +28,9 @@ import (
 
 	"golang.org/x/exp/constraints"
 
-	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/compute"
 )
 
 const (
@@ -314,48 +313,36 @@ func (zm ZM) Update(v any) (err error) {
 	return
 }
 
-func (zm ZM) FastContainsAny(keys *vector.Vector) (ok bool) {
-	if !zm.IsInited() {
+// FastContainsAny reports whether a key may be in the zone map; a NULL may
+// always be. The bounds cannot be read as another type's, so they rule out no
+// key of one.
+func (zm ZM) FastContainsAny(keys *vector.Vector) bool {
+	if !zm.IsInited() || keys.Length() == 0 {
 		return false
 	}
-	var op func(v []byte, isNull bool, row int) error
-	if zm.IsString() {
-		op = func(key []byte, isNull bool, _ int) (err error) {
-			if isNull || zm.containsString(key, false) {
-				err = moerr.GetOkExpectedEOB()
-				ok = true
-			}
-			return
-		}
-		vector.ForeachRaw(keys, 0, keys.Length(), op)
-	} else {
-		op = func(key []byte, isNull bool, _ int) (err error) {
-			if isNull || zm.containsBytes(key) {
-				err = moerr.GetOkExpectedEOB()
-				ok = true
-			}
-			return
-		}
-		vector.ForeachRaw(keys, 0, keys.Length(), op)
+	if keys.HasNull() || zm.MayHaveUnboundedByteMax() || zm.IsArray() {
+		return true
 	}
-	return
+	if typ := keys.GetType(); typ.Oid != zm.GetType() && !(typ.IsVarlen() && zm.IsString()) {
+		return true
+	}
+	return vector.AnyInRange(keys, zm.GetMinBuf(), zm.GetMaxBuf())
 }
 
-// Optimize me later
 func (zm ZM) containsBytes(k []byte) bool {
 	t := types.T(zm[63])
-	return compute.Compare(k, zm.GetMinBuf(), t, 0, 0) >= 0 &&
-		compute.Compare(k, zm.GetMaxBuf(), t, 0, 0) <= 0
+	return types.CompareRaw(k, zm.GetMinBuf(), t, 0, 0) >= 0 &&
+		types.CompareRaw(k, zm.GetMaxBuf(), t, 0, 0) <= 0
 }
 
 // byteEqualityProved lets a caller use the minimum even when the maximum is
 // ambiguous. Other callers retain the whole zone map in that case.
 func (zm ZM) containsString(k []byte, byteEqualityProved bool) bool {
 	if zm.MayHaveUnboundedByteMax() {
-		return !byteEqualityProved || compute.CompareBytes(k, zm.GetMinBuf()) >= 0
+		return !byteEqualityProved || bytes.Compare(k, zm.GetMinBuf()) >= 0
 	}
-	return compute.CompareBytes(k, zm.GetMinBuf()) >= 0 &&
-		compute.CompareBytes(k, zm.GetMaxBuf()) <= 0
+	return bytes.Compare(k, zm.GetMinBuf()) >= 0 &&
+		bytes.Compare(k, zm.GetMaxBuf()) <= 0
 }
 
 // TODO: remove me later
@@ -380,8 +367,8 @@ func (zm ZM) ContainsKey(k []byte) bool {
 		return zm.containsString(k, false)
 	}
 	t := types.T(zm[63])
-	return compute.Compare(k, zm.GetMinBuf(), t, 0, 0) >= 0 &&
-		compute.Compare(k, zm.GetMaxBuf(), t, 0, 0) <= 0
+	return types.CompareRaw(k, zm.GetMinBuf(), t, 0, 0) >= 0 &&
+		types.CompareRaw(k, zm.GetMaxBuf(), t, 0, 0) <= 0
 }
 
 // zm.min < k
@@ -390,7 +377,7 @@ func (zm ZM) AnyLTByValue(k []byte) bool {
 		return false
 	}
 	if !zm.IsString() || len(k) < 31 {
-		return compute.Compare(zm.GetMinBuf(), k, zm.GetType(), 0, 0) < 0
+		return types.CompareRaw(zm.GetMinBuf(), k, zm.GetType(), 0, 0) < 0
 	}
 	zm2 := BuildZM(zm.GetType(), k)
 	ret, _ := zm.AnyLT(zm2)
@@ -406,7 +393,7 @@ func (zm ZM) AnyGTByValue(k []byte) bool {
 		return true
 	}
 	if !zm.IsString() || len(k) < 31 {
-		return compute.Compare(zm.GetMaxBuf(), k, zm.GetType(), 0, 0) > 0
+		return types.CompareRaw(zm.GetMaxBuf(), k, zm.GetType(), 0, 0) > 0
 	}
 	zm2 := BuildZM(zm.GetType(), k)
 	ret, _ := zm.AnyGT(zm2)
@@ -524,11 +511,11 @@ func (zm ZM) compareCheck(o ZM) (ok bool) {
 
 // caller need to do compareCheck
 func (zm ZM) CompareMax(o ZM) int {
-	return compute.Compare(zm.GetMaxBuf(), o.GetMaxBuf(), zm.GetType(), zm.GetScale(), o.GetScale())
+	return types.CompareRaw(zm.GetMaxBuf(), o.GetMaxBuf(), zm.GetType(), zm.GetScale(), o.GetScale())
 }
 
 func (zm ZM) CompareMin(o ZM) int {
-	return compute.Compare(zm.GetMinBuf(), o.GetMinBuf(), zm.GetType(), zm.GetScale(), o.GetScale())
+	return types.CompareRaw(zm.GetMinBuf(), o.GetMinBuf(), zm.GetType(), zm.GetScale(), o.GetScale())
 }
 
 func (zm ZM) AnyGT(o ZM) (res bool, ok bool) {
@@ -538,7 +525,7 @@ func (zm ZM) AnyGT(o ZM) (res bool, ok bool) {
 	}
 	// zm.max > o.min
 	ok = true
-	res = compute.Compare(zm.GetMaxBuf(), o.GetMinBuf(), zm.GetType(), zm.GetScale(), o.GetScale()) > 0 || zm.MayHaveUnboundedByteMax()
+	res = types.CompareRaw(zm.GetMaxBuf(), o.GetMinBuf(), zm.GetType(), zm.GetScale(), o.GetScale()) > 0 || zm.MayHaveUnboundedByteMax()
 	return
 }
 
@@ -549,7 +536,7 @@ func (zm ZM) AnyGE(o ZM) (res bool, ok bool) {
 	}
 	// zm.max >= o.min
 	ok = true
-	res = compute.Compare(zm.GetMaxBuf(), o.GetMinBuf(), zm.GetType(), zm.GetScale(), o.GetScale()) >= 0 || zm.MayHaveUnboundedByteMax()
+	res = types.CompareRaw(zm.GetMaxBuf(), o.GetMinBuf(), zm.GetType(), zm.GetScale(), o.GetScale()) >= 0 || zm.MayHaveUnboundedByteMax()
 	return
 }
 
@@ -565,7 +552,7 @@ func (zm ZM) AnyGEByValue(k []byte) bool {
 		return true
 	}
 	if !zm.IsString() || len(k) < 31 {
-		return compute.Compare(zm.GetMaxBuf(), k, zm.GetType(), 0, 0) >= 0
+		return types.CompareRaw(zm.GetMaxBuf(), k, zm.GetType(), 0, 0) >= 0
 	}
 	zm2 := BuildZM(zm.GetType(), k)
 	ret, _ := zm.AnyGE(zm2)
@@ -581,7 +568,7 @@ func (zm ZM) AnyLEByValue(k []byte) bool {
 		return true
 	}
 	if !zm.IsString() || len(k) < 31 {
-		return compute.Compare(zm.GetMinBuf(), k, zm.GetType(), 0, 0) <= 0
+		return types.CompareRaw(zm.GetMinBuf(), k, zm.GetType(), 0, 0) <= 0
 	}
 	zm2 := BuildZM(zm.GetType(), k)
 	ret, _ := zm.AnyLE(zm2)
@@ -595,7 +582,7 @@ func (zm ZM) AnyLT(o ZM) (res bool, ok bool) {
 	}
 	// zm.min < o.max
 	ok = true
-	res = compute.Compare(zm.GetMinBuf(), o.GetMaxBuf(), zm.GetType(), zm.GetScale(), o.GetScale()) < 0 || o.MayHaveUnboundedByteMax()
+	res = types.CompareRaw(zm.GetMinBuf(), o.GetMaxBuf(), zm.GetType(), zm.GetScale(), o.GetScale()) < 0 || o.MayHaveUnboundedByteMax()
 	return
 }
 
@@ -606,7 +593,7 @@ func (zm ZM) AnyLE(o ZM) (res bool, ok bool) {
 	}
 	// zm.min <= o.max
 	ok = true
-	res = compute.Compare(zm.GetMinBuf(), o.GetMaxBuf(), zm.GetType(), zm.GetScale(), o.GetScale()) <= 0 || o.MayHaveUnboundedByteMax()
+	res = types.CompareRaw(zm.GetMinBuf(), o.GetMaxBuf(), zm.GetType(), zm.GetScale(), o.GetScale()) <= 0 || o.MayHaveUnboundedByteMax()
 	return
 }
 
@@ -617,8 +604,8 @@ func (zm ZM) AnyBetween(lb, ub ZM) (res bool, ok bool) {
 	}
 	// zm.max >= lb.min && zm.min <= ub.max
 	ok = true
-	res = (compute.Compare(zm.GetMaxBuf(), lb.GetMinBuf(), zm.GetType(), zm.GetScale(), lb.GetScale()) >= 0 || zm.MayHaveUnboundedByteMax()) &&
-		(compute.Compare(zm.GetMinBuf(), ub.GetMaxBuf(), zm.GetType(), zm.GetScale(), ub.GetScale()) <= 0 || ub.MayHaveUnboundedByteMax())
+	res = (types.CompareRaw(zm.GetMaxBuf(), lb.GetMinBuf(), zm.GetType(), zm.GetScale(), lb.GetScale()) >= 0 || zm.MayHaveUnboundedByteMax()) &&
+		(types.CompareRaw(zm.GetMinBuf(), ub.GetMaxBuf(), zm.GetType(), zm.GetScale(), ub.GetScale()) <= 0 || ub.MayHaveUnboundedByteMax())
 	return
 }
 
@@ -627,14 +614,14 @@ func (zm ZM) AnyBetween(lb, ub ZM) (res bool, ok bool) {
 // max <= v
 func (zm ZM) FastLEValue(v []byte, scale int32) (res bool) {
 	t := zm.GetType()
-	return !zm.MayHaveUnboundedByteMax() && compute.Compare(zm.GetMaxBuf(), v, t, zm.GetScale(), scale) <= 0
+	return !zm.MayHaveUnboundedByteMax() && types.CompareRaw(zm.GetMaxBuf(), v, t, zm.GetScale(), scale) <= 0
 }
 
 func (zm ZM) FastIntersect(o ZM) (res bool) {
 	t := zm.GetType()
 	// zm.max >= o.min && zm.min <= v2.max
-	res = (compute.Compare(zm.GetMaxBuf(), o.GetMinBuf(), t, zm.GetScale(), o.GetScale()) >= 0 || zm.MayHaveUnboundedByteMax()) &&
-		(compute.Compare(zm.GetMinBuf(), o.GetMaxBuf(), t, zm.GetScale(), o.GetScale()) <= 0 || o.MayHaveUnboundedByteMax())
+	res = (types.CompareRaw(zm.GetMaxBuf(), o.GetMinBuf(), t, zm.GetScale(), o.GetScale()) >= 0 || zm.MayHaveUnboundedByteMax()) &&
+		(types.CompareRaw(zm.GetMinBuf(), o.GetMaxBuf(), t, zm.GetScale(), o.GetScale()) <= 0 || o.MayHaveUnboundedByteMax())
 	return
 }
 
@@ -1529,7 +1516,7 @@ func checkedArithmeticBounds[T constraints.Integer | constraints.Float](min1, ma
 				return
 			}
 		}
-		minv, maxv = compute.GetOrderedMinAndMax(corners[0], corners[1], corners[2], corners[3])
+		minv, maxv = slices.Min(corners[:]), slices.Max(corners[:])
 	}
 	return
 }
@@ -1675,7 +1662,7 @@ func applyArithmetic(v1, v2, res ZM, op byte, scale1, scale2 int32) (ok bool) {
 				ok = false
 				return
 			}
-			minv, maxv = compute.GetDecimal64MinAndMax(rs)
+			minv, maxv = slices.MinFunc(rs, types.CompareDecimal64), slices.MaxFunc(rs, types.CompareDecimal64)
 		default:
 			ok = false
 			return
@@ -1732,7 +1719,7 @@ func applyArithmetic(v1, v2, res ZM, op byte, scale1, scale2 int32) (ok bool) {
 				ok = false
 				return
 			}
-			minv, maxv = compute.GetDecimal128MinAndMax(rs)
+			minv, maxv = slices.MinFunc(rs, types.CompareDecimal128), slices.MaxFunc(rs, types.CompareDecimal128)
 		default:
 			ok = false
 			return
@@ -1770,39 +1757,61 @@ func adjustBytes(bs []byte) {
 	}
 }
 
+// UpdateZM widens zm to hold the value whose raw bytes are v. A loop over
+// values uses ZMUpdater.
 func UpdateZM(zm ZM, v []byte) {
-	if zm.GetType() == types.T_decimal256 {
-		// Decimal256 values exceed the fixed raw byte budget of the current ZM layout.
-		// Keep the type usable by skipping ZM maintenance instead of panicking in flush.
-		// This means decimal256 currently has no ZM pruning/statistical min-max help.
-		return
-	}
-	if !zm.IsInited() {
-		if zm.IsArray() {
-			// If the zm is of type ARRAY, we don't init it.
-			// vector index will be handled separately using HNSW library etc.
-			return
-		}
-		zm.doInit(v)
+	if !zm.keepsBounds() {
 		return
 	}
 	if zm.IsString() {
-		if compute.CompareBytes(v, zm.GetMinBuf()) < 0 {
-			zm.updateMinString(v)
-		} else if compute.CompareBytes(v, zm.GetMaxBuf()) > 0 {
-			zm.updateMaxString(v)
-		}
-		return
+		zm.widenString(v)
+	} else {
+		zm.widenFixed(v, types.RawComparator(zm.GetType()), zm.GetScale())
 	}
-	t := zm.GetType()
-	scale := zm.GetScale()
+}
 
-	maxv := zm.GetMaxBuf()
-	minv := zm.GetMinBuf()
+// ZMUpdater returns a function that widens zm to hold a value given as its raw
+// bytes, with zm's type resolved. It does nothing for a type whose zone maps
+// hold no bounds.
+func ZMUpdater(zm ZM) func(v []byte) {
+	if !zm.keepsBounds() {
+		return func([]byte) {}
+	}
+	if zm.IsString() {
+		return zm.widenString
+	}
+	compare, scale := types.RawComparator(zm.GetType()), zm.GetScale()
+	return func(v []byte) { zm.widenFixed(v, compare, scale) }
+}
 
-	if compute.Compare(v, minv, t, scale, scale) < 0 {
+// keepsBounds reports whether zone maps of zm's type hold bounds.
+//
+// Decimal256 values exceed the fixed raw byte budget of the current ZM layout.
+// Keep the type usable by skipping ZM maintenance instead of panicking in flush.
+// This means decimal256 currently has no ZM pruning/statistical min-max help.
+//
+// A zone map of type ARRAY is not initialized: vector indexes are handled
+// separately, using the HNSW library etc.
+func (zm ZM) keepsBounds() bool {
+	return zm.GetType() != types.T_decimal256 && (zm.IsInited() || !zm.IsArray())
+}
+
+func (zm ZM) widenString(v []byte) {
+	if !zm.IsInited() {
+		zm.doInit(v)
+	} else if bytes.Compare(v, zm.GetMinBuf()) < 0 {
+		zm.updateMinString(v)
+	} else if bytes.Compare(v, zm.GetMaxBuf()) > 0 {
+		zm.updateMaxString(v)
+	}
+}
+
+func (zm ZM) widenFixed(v []byte, compare types.RawCompareFunc, scale int32) {
+	if !zm.IsInited() {
+		zm.doInit(v)
+	} else if compare(v, zm.GetMinBuf(), scale, scale) < 0 {
 		zm.updateMinFixed(v)
-	} else if compute.Compare(v, maxv, t, scale, scale) > 0 {
+	} else if compare(v, zm.GetMaxBuf(), scale, scale) > 0 {
 		zm.updateMaxFixed(v)
 	}
 }
@@ -1952,7 +1961,7 @@ func VectorToZM(vec *vector.Vector, zm ZM) ZM {
 // indicating a possibly false negative response to the declaration that two ZMs intersect
 func StrictlyCompareZmMaxAndMin(maxBuf, minBuf []byte, t types.T, scale1, scale2 int32) int {
 	if t.FixedLength() >= 0 || len(maxBuf) != 30 {
-		return compute.Compare(maxBuf, minBuf, t, scale1, scale2)
+		return types.CompareRaw(maxBuf, minBuf, t, scale1, scale2)
 	}
 
 	if len(minBuf) < 30 {

@@ -3705,8 +3705,12 @@ func TestImmutableIndexInAblk(t *testing.T) {
 		context.Background(), txn, bat.Vecs[1], nil, types.TS{}, types.MaxTs(), rowIDs, engine.DefaultAllocator,
 	)
 	assert.NoError(t, err)
-	err = meta.GetObjectData().Contains(context.Background(), txn, rowIDs, nil, engine.DebugAllocator)
+	nulls := rowIDs.NullCount()
+	tombstone := testutil.GetOneTombstoneMeta(rel)
+	err = tombstone.GetObjectData().Contains(context.Background(), txn, rowIDs, nil, engine.DebugAllocator)
 	assert.NoError(t, err)
+	// the one deleted row is in the tombstone
+	assert.Equal(t, nulls+1, rowIDs.NullCount())
 	duplicate := false
 	require.NoError(t, vector.ForeachFixed(rowIDs, nil, func(_ types.Rowid, isNull bool, _ int) error {
 		if !isNull {

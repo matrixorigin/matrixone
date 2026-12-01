@@ -29,8 +29,8 @@ import (
 )
 
 // MockPool is the pool of the mocked vectors; whoever frees one passes it.
-// This package cannot use the pools of pkg/vm/engine: the tests of tae/index
-// and tae/compute, which that package depends on, import it.
+// This package cannot use the pools of pkg/vm/engine: the tests of tae/index,
+// which that package depends on, import it.
 var MockPool = mpool.MustNew("tae_mock")
 
 // mockSeq supplies distinct values to the mocked columns of all batches.

@@ -39,7 +39,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/blockio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/compute"
 )
 
 const (
@@ -313,6 +312,12 @@ func (p *SnapshotInfo) MinTS() (ts types.TS) {
 		}
 	}
 	return
+}
+
+// sortAndDedupTS sorts tss and drops repeated timestamps, in place.
+func sortAndDedupTS(tss []types.TS) []types.TS {
+	slices.SortFunc(tss, types.TxntsAscCompare)
+	return slices.Compact(tss)
 }
 
 func (p *SnapshotInfo) ToTsList() []types.TS {
@@ -2078,15 +2083,7 @@ func (sm *SnapshotMeta) AccountToTableSnapshots(
 	var flattenSnapshots []types.TS
 	{
 		allSnapshots := snapshots.ToTsList()
-		flattenSnapshots = compute.SortAndDedup(
-			allSnapshots,
-			func(a, b *types.TS) bool {
-				return a.LT(b)
-			},
-			func(a, b *types.TS) bool {
-				return a.EQ(b)
-			},
-		)
+		flattenSnapshots = sortAndDedupTS(allSnapshots)
 	}
 
 	// 2. get the pitr.MinTS as the pitr for system tables
@@ -2115,15 +2112,7 @@ func (sm *SnapshotMeta) AccountToTableSnapshots(
 
 	// Sort and deduplicate database-level table snapshots
 	for dbID, tsList := range dbTableSnapshots {
-		dbTableSnapshots[dbID] = compute.SortAndDedup(
-			tsList,
-			func(a, b *types.TS) bool {
-				return a.LT(b)
-			},
-			func(a, b *types.TS) bool {
-				return a.EQ(b)
-			},
-		)
+		dbTableSnapshots[dbID] = sortAndDedupTS(tsList)
 	}
 
 	for tid, info := range sm.tableIDIndex {
@@ -2167,15 +2156,7 @@ func (sm *SnapshotMeta) AccountToTableSnapshots(
 
 		// Sort and deduplicate the combined snapshots
 		if len(allApplicableSnapshots) > 0 {
-			tableSnapshots[tid] = compute.SortAndDedup(
-				allApplicableSnapshots,
-				func(a, b *types.TS) bool {
-					return a.LT(b)
-				},
-				func(a, b *types.TS) bool {
-					return a.EQ(b)
-				},
-			)
+			tableSnapshots[tid] = sortAndDedupTS(allApplicableSnapshots)
 		}
 
 		// Every active PITR can require historical mo_catalog metadata during
@@ -2230,15 +2211,7 @@ func (sm *SnapshotMeta) MergeTableInfo(
 
 	// Sort and deduplicate database-level table snapshots
 	for dbID, tsList := range dbTableSnapshots {
-		dbTableSnapshots[dbID] = compute.SortAndDedup(
-			tsList,
-			func(a, b *types.TS) bool {
-				return a.LT(b)
-			},
-			func(a, b *types.TS) bool {
-				return a.EQ(b)
-			},
-		)
+		dbTableSnapshots[dbID] = sortAndDedupTS(tsList)
 	}
 
 	for accID, tables := range sm.tables {
@@ -2273,15 +2246,7 @@ func (sm *SnapshotMeta) MergeTableInfo(
 			}
 			// Sort and deduplicate the combined snapshots
 			if len(applicableSnapshots) > 0 {
-				applicableSnapshots = compute.SortAndDedup(
-					applicableSnapshots,
-					func(a, b *types.TS) bool {
-						return a.LT(b)
-					},
-					func(a, b *types.TS) bool {
-						return a.EQ(b)
-					},
-				)
+				applicableSnapshots = sortAndDedupTS(applicableSnapshots)
 			}
 
 			// If there is no snapshot and PITR is empty, delete the deleted table
