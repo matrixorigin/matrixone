@@ -14,10 +14,6 @@
 
 package refs
 
-import (
-	"sync/atomic"
-)
-
 type PinnedItem[T IRef] struct {
 	Val T
 }
@@ -43,35 +39,27 @@ type IRef interface {
 
 type OnZeroCB func()
 
+// RefHelper is a Count that runs OnZeroCB when the last reference is dropped.
+// Ref also adds the first reference.
 type RefHelper struct {
-	Refs     atomic.Int64
+	refs     Count
 	OnZeroCB OnZeroCB
 }
 
 func (helper *RefHelper) RefCount() int64 {
-	return helper.Refs.Load()
+	return int64(helper.refs.Load())
 }
 
 func (helper *RefHelper) Ref() {
-	helper.Refs.Add(1)
+	helper.refs.Add(1)
 }
 
 func (helper *RefHelper) RefIfHasRef() bool {
-	for val := helper.Refs.Load(); val > 0; val = helper.Refs.Load() {
-		if helper.Refs.CompareAndSwap(val, val+1) {
-			return true
-		}
-	}
-	return false
+	return helper.refs.TryRetain()
 }
 
 func (helper *RefHelper) Unref() {
-	v := helper.Refs.Add(-1)
-	if v == 0 {
-		if helper.OnZeroCB != nil {
-			helper.OnZeroCB()
-		}
-	} else if v < 0 {
-		panic("logic error")
+	if helper.refs.Release() && helper.OnZeroCB != nil {
+		helper.OnZeroCB()
 	}
 }

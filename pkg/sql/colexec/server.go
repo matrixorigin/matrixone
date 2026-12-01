@@ -99,7 +99,7 @@ func (srv *Server) AttachProcByUuidOrWait(
 			waiter = &remoteReceiverWaitState{changed: make(chan struct{})}
 			srv.uuidCsChanMap.waiters[u] = waiter
 		}
-		waiter.refs++
+		waiter.refs.Retain()
 		return nil, nil, RemoteReceiverMissing, &RemoteReceiverWaiter{
 			server: srv,
 			uid:    u,
@@ -156,7 +156,7 @@ func (w *RemoteReceiverWaiter) Close() {
 		if state == nil || state != w.state {
 			return
 		}
-		state.refs--
+		state.refs.TryRelease()
 		if state.refs <= 0 {
 			delete(w.server.uuidCsChanMap.waiters, w.uid)
 			if item, ok := w.server.uuidCsChanMap.mp[w.uid]; ok &&

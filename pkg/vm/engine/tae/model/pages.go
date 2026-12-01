@@ -96,7 +96,7 @@ type persistedTransferFile struct {
 	mu      sync.Mutex
 	fs      fileservice.FileService
 	name    string
-	refs    int
+	refs    refs.LockedCount
 	sealed  bool
 	deleted bool
 }
@@ -454,24 +454,24 @@ func (file *persistedTransferFile) retain() {
 	if file.sealed || file.deleted {
 		panic("cannot retain sealed transfer file")
 	}
-	file.refs++
+	file.refs.Retain()
 }
 
 func (file *persistedTransferFile) release() {
-	file.mu.Lock()
-	file.refs--
-	if file.refs < 0 {
-		file.mu.Unlock()
-		panic("negative transfer file reference count")
-	}
-	deleteFile := file.sealed && file.refs == 0 && !file.deleted
-	if deleteFile {
-		file.deleted = true
-	}
-	file.mu.Unlock()
-	if deleteFile {
+	if file.dropRef() {
 		file.delete()
 	}
+}
+
+// dropRef reports whether the caller must delete the file.
+func (file *persistedTransferFile) dropRef() bool {
+	file.mu.Lock()
+	defer file.mu.Unlock()
+	if !file.refs.Release() || !file.sealed || file.deleted {
+		return false
+	}
+	file.deleted = true
+	return true
 }
 
 func (file *persistedTransferFile) seal() {

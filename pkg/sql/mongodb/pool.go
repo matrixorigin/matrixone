@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 )
 
 const clientCleanupTimeout = 10 * time.Second
@@ -35,7 +36,7 @@ type poolKey struct {
 
 type poolEntry struct {
 	client   Client
-	refs     int
+	refs     refs.LockedCount
 	draining bool
 	lastUsed uint64
 }
@@ -137,7 +138,7 @@ func (p *ClientPool) Acquire(ctx context.Context, connection Connection, credent
 			// statements whose catalog plan already carries this old version can
 			// ask for it. New statements resolve the newer version and cannot land
 			// here.
-			entry.refs++
+			entry.refs.Retain()
 			client := entry.client
 			p.mu.Unlock()
 			return &ClientLease{pool: p, key: key, client: client}, nil
@@ -214,7 +215,7 @@ func (p *ClientPool) Acquire(ctx context.Context, connection Connection, credent
 		return nil, moerr.NewInternalError(ctx, "MongoDB client pool is closed")
 	}
 	if entry := p.entries[key]; entry != nil {
-		entry.refs++
+		entry.refs.Retain()
 		existing := entry.client
 		p.pruneRetirementLocked(sourceKey)
 		p.mu.Unlock()
@@ -271,9 +272,7 @@ func (p *ClientPool) release(_ context.Context, key poolKey) error {
 		p.mu.Unlock()
 		return nil
 	}
-	if entry.refs > 0 {
-		entry.refs--
-	}
+	entry.refs.TryRelease()
 	if entry.refs != 0 {
 		p.mu.Unlock()
 		return nil

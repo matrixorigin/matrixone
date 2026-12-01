@@ -30,6 +30,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/log"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
@@ -144,7 +145,7 @@ type service struct {
 
 type txnClosureAdmission struct {
 	token         chan struct{}
-	refs          int
+	refs          refs.LockedCount
 	txnID         []byte
 	hash          uint64
 	collisionNext *txnClosureAdmission
@@ -236,7 +237,7 @@ func (s *service) refTxnClosureAdmission(txnID []byte) *txnClosureAdmission {
 		entry.collisionNext = shard.entries[hash]
 		shard.entries[hash] = entry
 	}
-	entry.refs++
+	entry.refs.Retain()
 	return entry
 }
 
@@ -255,8 +256,7 @@ func (s *service) unrefTxnClosureAdmission(
 	if current == nil || entry.refs <= 0 {
 		panic("BUG: invalid transaction closure admission reference")
 	}
-	entry.refs--
-	if entry.refs == 0 {
+	if entry.refs.Release() {
 		if previous == nil {
 			if entry.collisionNext == nil {
 				delete(shard.entries, entry.hash)
@@ -380,7 +380,7 @@ type remoteBindKey struct {
 
 type remoteBindRef struct {
 	bind        pb.LockTable
-	refs        uint64
+	refs        refs.LockedCount
 	invalidated bool
 }
 
@@ -1601,7 +1601,7 @@ func (s *service) acquireRemoteBindRefLocked(key remoteBindKey, bind pb.LockTabl
 	if ref.refs == 0 {
 		ref.bind = bind
 	}
-	ref.refs++
+	ref.refs.Retain()
 	s.mu.remoteBindRefs[key] = ref
 	return true
 }
@@ -1613,7 +1613,7 @@ func (s *service) releaseRemoteBindRefLocked(bind pb.LockTable) {
 		return
 	}
 	if ref.refs > 1 {
-		ref.refs--
+		ref.refs.Release()
 		s.mu.remoteBindRefs[key] = ref
 		return
 	}

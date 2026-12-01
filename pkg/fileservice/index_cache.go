@@ -36,6 +36,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
@@ -163,7 +164,7 @@ type indexFileCacheSettings struct {
 type sharedIndexFileCache struct {
 	cache    *IndexFileCache
 	settings indexFileCacheSettings
-	refs     int
+	refs     refs.LockedCount
 }
 
 // sharedIndexFileCaches holds one index-file cache per directory in the process, shared
@@ -203,7 +204,7 @@ func acquireIndexFileCache(
 				zap.Int64("ignored-capacity", settings.capacity),
 			)
 		}
-		e.refs++
+		e.refs.Retain()
 		return e.cache, nil
 	}
 	c, err := newIndexFileCache(ctx, settings.path, fscache.ConstCapacity(settings.capacity),
@@ -235,7 +236,7 @@ func releaseIndexFileCache(ctx context.Context, c *IndexFileCache) {
 		if e.cache != c {
 			continue
 		}
-		if e.refs--; e.refs == 0 {
+		if e.refs.TryRelease() {
 			delete(p.m, key)
 			c.Close(ctx)
 		}
