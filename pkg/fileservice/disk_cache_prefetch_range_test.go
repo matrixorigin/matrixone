@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"math"
@@ -2734,26 +2735,154 @@ func TestStartupRemovesFilesNotNamedAsRanges(t *testing.T) {
 	}
 }
 
-// Fix-missing is accepted and ignored: no object is restored from the disk cache.
-func TestFixMissingIsIgnored(t *testing.T) {
+// newFixMissingFS returns an S3FS on a disk bucket with the disk cache at cacheDir.
+func newFixMissingFS(t *testing.T, cacheDir string, fixMissing bool) *S3FS {
 	ctx := context.Background()
-	cacheDir := t.TempDir()
-	old := filepath.Join(cacheDir, diskCacheShard("obj"), "fullobj"+cacheFileSuffix)
-	require.NoError(t, os.MkdirAll(filepath.Dir(old), 0o755))
-	require.NoError(t, os.WriteFile(old, []byte("whole"), 0o644))
 	fs, err := NewFileService(ctx, Config{
 		Name:       "s3",
 		Backend:    s3FileServiceBackend,
 		S3:         ObjectStorageArguments{Endpoint: "disk", Bucket: t.TempDir()},
 		Cache:      CacheConfig{DiskPath: &cacheDir, DiskCapacity: ptrTo[toml.ByteSize](1 << 20)},
-		FixMissing: true,
+		FixMissing: fixMissing,
 	}, nil)
 	require.NoError(t, err)
-	defer fs.Close(ctx)
-	_, err = fs.StatFile(ctx, "obj")
+	t.Cleanup(func() { fs.Close(ctx) })
+	return fs.(*S3FS)
+}
+
+func readWhole(t *testing.T, fs FileService, path string) (string, error) {
+	vector := &IOVector{FilePath: path, Policy: SkipAllCache, Entries: []IOEntry{{Size: -1}}}
+	defer vector.Release()
+	if err := fs.Read(context.Background(), vector); err != nil {
+		return "", err
+	}
+	return string(vector.Entries[0].Data), nil
+}
+
+// Fix-missing writes an object missing from object storage from a whole-object file
+// cached by main, before the load removes it, set by the config or by -fs-fix-missing;
+// without it the object stays missing and the file is removed.
+func TestFixMissingRestoresFromLegacyFile(t *testing.T) {
+	require.NotNil(t, flag.Lookup("fs-fix-missing"))
+	for _, tc := range []struct {
+		name               string
+		config, flag, sets bool
+	}{
+		{name: "config", config: true, sets: true},
+		{name: "flag", flag: true, sets: true},
+		{name: "off"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cacheDir := t.TempDir()
+			legacy := filepath.Join(cacheDir, diskCacheShard("dir/obj"), "fulldir", "obj"+cacheFileSuffix)
+			require.NoError(t, os.MkdirAll(filepath.Dir(legacy), 0o755))
+			require.NoError(t, os.WriteFile(legacy, []byte("whole"), 0o644))
+			if tc.flag {
+				require.NoError(t, flag.Set("fs-fix-missing", "true"))
+			}
+			fs := newFixMissingFS(t, cacheDir, tc.config)
+			require.NoError(t, flag.Set("fs-fix-missing", "false"))
+			<-fs.diskCache.load.done
+			if tc.sets {
+				require.Eventually(t, func() bool {
+					_, err := os.Stat(legacy)
+					return os.IsNotExist(err)
+				}, 10*time.Second, 10*time.Millisecond)
+				got, err := readWhole(t, fs, "dir/obj")
+				require.NoError(t, err)
+				require.Equal(t, "whole", got)
+				return
+			}
+			require.NoFileExists(t, legacy)
+			_, err := readWhole(t, fs, "dir/obj")
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%v", err)
+		})
+	}
+}
+
+type failWriteStorage struct{ ObjectStorage }
+
+func (failWriteStorage) Write(context.Context, string, io.Reader, *int64, *time.Time) error {
+	return moerr.NewInternalErrorNoCtx("write failed")
+}
+
+// A file cached by main whose object the restore fails to write stays for a later
+// restore; a delete of the object removes it, and a later restore writes nothing.
+func TestFixMissingLegacyFileAfterFailedWriteAndDelete(t *testing.T) {
+	ctx := context.Background()
+	cacheDir := t.TempDir()
+	fs := newFixMissingFS(t, cacheDir, false)
+	<-fs.diskCache.load.done
+	fs.diskCache.legacy.keep = true
+	legacy := filepath.Join(cacheDir, "fullobj"+cacheFileSuffix)
+	require.NoError(t, os.WriteFile(legacy, []byte("whole"), 0o644))
+	require.True(t, fs.diskCache.keepLegacyFile(legacy))
+	raw := fs.server.raw
+	fs.server.raw = failWriteStorage{raw}
+	fs.restoreFromDiskCache(ctx)
+	fs.server.raw = raw
+	require.FileExists(t, legacy)
+
+	require.NoError(t, fs.Delete(ctx, "obj"))
+	fs.diskCache.Flush(ctx)
+	require.NoFileExists(t, legacy)
+	fs.restoreFromDiskCache(ctx)
+	_, err := readWhole(t, fs, "obj")
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%v", err)
-	<-fs.(*S3FS).diskCache.load.done
-	require.NoFileExists(t, old)
+}
+
+// Fix-missing writes an object missing from object storage from its cached ranges when
+// they cover it to the size the cache knows; with no known size, it does not.
+func TestFixMissingRestoresFromCachedRanges(t *testing.T) {
+	ctx := context.Background()
+	const path = "obj"
+	data := []byte("abcde")
+	for _, tc := range []struct {
+		name     string
+		ranges   [][2]int64
+		sized    bool
+		restored bool
+	}{
+		{name: "whole fill", sized: true, restored: true},
+		{name: "overlapping ranges", ranges: [][2]int64{{0, 3}, {1, 5}}, sized: true, restored: true},
+		{name: "size unknown", ranges: [][2]int64{{0, 5}}},
+		{name: "partial", ranges: [][2]int64{{0, 3}}, sized: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := newFixMissingFS(t, t.TempDir(), false)
+			<-fs.diskCache.load.done
+			require.NoError(t, writeUncached(ctx, fs, path, data))
+			if tc.ranges == nil {
+				require.NoError(t, fs.PrefetchFile(ctx, path))
+				fs.diskCache.Flush(ctx)
+				require.True(t, IsWholeObjectCached(fs, path))
+			}
+			for _, r := range tc.ranges {
+				require.NoError(t, fs.diskCache.Update(ctx, &IOVector{FilePath: path, Entries: []IOEntry{
+					{Offset: r[0], Size: r[1] - r[0], Data: data[r[0]:r[1]]},
+				}}, false))
+			}
+			fs.diskCache.Flush(ctx)
+			key := fs.diskCache.objectKey(path)
+			if tc.sized {
+				fs.diskCache.prefetched.store(key, int64(len(data)))
+			} else {
+				fs.diskCache.prefetched.forget(key)
+			}
+			require.NoError(t, fs.server.raw.Delete(ctx, fs.pathToKey(path)))
+			_, err := readWhole(t, fs, path)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%v", err)
+
+			fs.restoreFromDiskCache(ctx)
+			got, err := readWhole(t, fs, path)
+			if !tc.restored {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%v", err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, string(data), got)
+		})
+	}
 }
 
 // ProbeStallStorage returns readers of whole reads that send their first n bytes, then wait

@@ -93,6 +93,8 @@ type DiskCache struct {
 	hooks diskCacheHooks
 	// loadDeletes holds the objects deleted while the cache loads its files.
 	loadDeletes loadDeletes
+	// legacy holds the whole-object files cached by main that the load kept.
+	legacy legacyFiles
 }
 
 // diskCacheHooks are test-only phase barriers; production instances leave them nil.
@@ -153,6 +155,9 @@ type diskCacheOptions struct {
 	// openFilesMax is the most cache files kept open for later reads; 0 is
 	// DefaultDiskOpenFilesMax, and less keeps none.
 	openFilesMax int
+	// keepLegacy keeps the whole-object files cached by main found at startup, for
+	// restoreFromDiskCache, instead of removing them.
+	keepLegacy bool
 }
 
 func newDiskCache(
@@ -205,6 +210,7 @@ func newDiskCache(
 		memoryPrefetchMax: cmp.Or(opts.memoryPrefetchMax, DefaultDiskPrefetchMemoryMax),
 		preloads:          newPreloadUsage(),
 	}
+	ret.legacy.keep = opts.keepLegacy
 	ret.trash.limit.Store(-1)
 
 	postSet := func(_ context.Context, path string, _ struct{}, size int64, _ uint64) {
@@ -286,7 +292,9 @@ func newDiskCache(
 func (d *DiskCache) loadFile(ctx context.Context, diskPath string, info fs.FileInfo) {
 	objectPath, _, _, ok := parseRangeFile(d.path, diskPath, info.Size())
 	if !ok {
-		_ = os.Remove(diskPath)
+		if !d.keepLegacyFile(diskPath) {
+			_ = os.Remove(diskPath)
+		}
 		return
 	}
 	runPathHook(d.hooks.beforeLoadFile, diskPath)
@@ -1497,12 +1505,18 @@ func (d *DiskCache) DeletePaths(
 func (d *DiskCache) clearPath(path string) (string, func() error) {
 	key := d.objectKey(path)
 	d.loadDeletes.deleted(key)
+	legacy := d.legacy.drop(pathpkg.Clean(path))
 	d.stopFills(key)
 	d.prefetched.forget(key)
 	for _, r := range d.ranges.of(key) {
 		d.ranges.retire(r.diskPath, key)
 	}
-	return key, func() error { return d.removeRanges(key) }
+	return key, func() error {
+		for _, p := range legacy {
+			_ = os.Remove(p)
+		}
+		return d.removeRanges(key)
+	}
 }
 
 // removeRanges removes the cached ranges of the object with key, stale or not, each one

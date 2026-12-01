@@ -18,10 +18,8 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 )
 
@@ -49,12 +47,9 @@ type Config struct {
 	Cache CacheConfig `toml:"cache"`
 	// DataDir used to create fileservice using DISK as the backend
 	DataDir string `toml:"data-dir"`
-	// FixMissing is accepted and ignored.
+	// FixMissing inidicates the file service to try its best to fix missing files
 	FixMissing bool `toml:"fix-missing"`
 }
-
-// fixMissingDeprecated logs the deprecation of FixMissing once.
-var fixMissingDeprecated sync.Once
 
 // NewFileServicesFunc creates a new *FileServices
 type NewFileServicesFunc = func(defaultName string) (*FileServices, error)
@@ -181,6 +176,8 @@ func newS3FileService(
 
 	cfg.S3.Name = cfg.Name
 	noteConfiguredMaxConnsPerHost(cfg.S3.MaxConnsPerHost)
+	fixMissing := cfg.FixMissing || *fixMissingFlag || fixMissingFromEnv
+	cfg.Cache.fixMissing = fixMissing
 	fs, err := NewS3FS(
 		ctx,
 		cfg.S3,
@@ -193,10 +190,9 @@ func newS3FileService(
 		return nil, err
 	}
 
-	if cfg.FixMissing {
-		fixMissingDeprecated.Do(func() {
-			logutil.Warn("fileservice: fix-missing is deprecated and ignored")
-		})
+	if fixMissing {
+		//TODO use context.WithoutCancel(ctx)
+		go fs.restoreFromDiskCache(context.Background())
 	}
 
 	return fs, nil
