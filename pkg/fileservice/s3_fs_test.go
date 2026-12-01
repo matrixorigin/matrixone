@@ -6653,10 +6653,9 @@ func TestStreamReadsBoundedParts(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, objects[4*testStreamPart][:10], b)
 		require.NoError(t, r.Close())
-		reads := p.reads()
-		require.LessOrEqual(t, reads, 2)
+		require.Equal(t, 1, p.reads(), "a prefix read and close requested a part read ahead")
 		time.Sleep(50 * time.Millisecond)
-		require.Equal(t, reads, p.reads())
+		require.Equal(t, 1, p.reads())
 		require.Equal(t, [2]int64{}, fs.server.memoryInUse())
 		require.Zero(t, heldRoom(fs.server))
 	})
@@ -6666,19 +6665,41 @@ func TestStreamReadsBoundedParts(t *testing.T) {
 		g := &partGateStorage{ObjectStorage: p}
 		fs.server.raw = g
 		r := openStream(t, ctx, fs, strconv.Itoa(64<<10), 0, -1)
+		g.release(strconv.Itoa(64<<10), 0)
+		_, err := io.ReadFull(r, make([]byte, 4<<10))
+		require.NoError(t, err)
 		require.Eventually(t, func() bool { return g.running() == 2 }, 5*time.Second, time.Millisecond)
 		require.NoError(t, r.Close())
 		require.Zero(t, g.running())
 		require.Equal(t, [2]int64{}, fs.server.memoryInUse())
 		require.Zero(t, heldRoom(fs.server))
 		s := r.(*objectStream)
-		_, err := s.Read(make([]byte, 1))
+		_, err = s.Read(make([]byte, 1))
 		require.ErrorIs(t, err, os.ErrClosed)
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		require.Empty(t, s.parts)
 		require.Equal(t, [streamBufs][]byte{}, s.bufs)
 		require.Equal(t, [streamBufs]bool{}, s.used)
+	})
+	t.Run("an object shorter than a part with no size is one request", func(t *testing.T) {
+		fs, p, objects := newStreamPartFS(t, 100)
+		p.noSize = true
+		g := &partGateStorage{ObjectStorage: p}
+		fs.server.raw = g
+		var got bytes.Buffer
+		done := make(chan error, 1)
+		go func() {
+			done <- fs.Read(ctx, &IOVector{FilePath: "100", Policy: SkipAllCache,
+				Entries: []IOEntry{{Size: -1, WriterForRead: &got}}})
+		}()
+		require.Eventually(t, func() bool { return g.running() == 1 }, 5*time.Second, time.Millisecond)
+		require.Never(t, func() bool { return len(g.opened()) > 1 }, 50*time.Millisecond, time.Millisecond,
+			"a part past an unknown end was requested before the part before ended")
+		g.release("100", 0)
+		require.NoError(t, <-done)
+		require.Equal(t, objects[100], got.Bytes())
+		require.Equal(t, 1, p.reads())
 	})
 	t.Run("reads without memory when the budget is taken", func(t *testing.T) {
 		fs, _, objects := newStreamPartFS(t, 3*testStreamPart+7)
@@ -6800,9 +6821,27 @@ func TestStreamPartsReadOneVersion(t *testing.T) {
 	}
 }
 
-// A stream owns part buffers no larger than its range, or than its object once the first
-// response tells its size: one when the range is one part.
+// A stream owns part buffers no larger than its range from each part's start, or than its
+// object from there once the first response tells its size: one when the range is one
+// part, a full part and the rest when it is one part and a byte.
 func TestStreamBufferFitsSmallObject(t *testing.T) {
+	for _, size := range []int64{-1, testStreamPart + 1} {
+		t.Run("part and a byte "+strconv.FormatInt(size, 10), func(t *testing.T) {
+			fs, _, objects := newStreamPartFS(t, testStreamPart+1)
+			var stream io.ReadCloser
+			require.NoError(t, fs.Read(t.Context(), &IOVector{FilePath: strconv.Itoa(testStreamPart + 1), Policy: SkipAllCache,
+				Entries: []IOEntry{{Size: size, ReadCloserForRead: &stream}}}))
+			defer stream.Close()
+			got, err := io.ReadAll(stream)
+			require.NoError(t, err)
+			require.Equal(t, objects[testStreamPart+1], got)
+			r := stream.(*objectStream)
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			require.Equal(t, testStreamPart, cap(r.bufs[0]))
+			require.Equal(t, 1, cap(r.bufs[1]))
+		})
+	}
 	for _, size := range []int64{-1, 1 << 10} {
 		t.Run(strconv.FormatInt(size, 10), func(t *testing.T) {
 			fs, _, objects := newStreamPartFS(t, 1<<10)
@@ -6822,40 +6861,62 @@ func TestStreamBufferFitsSmallObject(t *testing.T) {
 	}
 }
 
-// A stream of bytes the read already holds, larger than a part, copies them only into
-// memory of the budget that fits; otherwise it reads its range in parts. Both give the
-// bytes and free every charge once closed.
+// A stream of bytes the read already holds copies them outside the budget when they are at
+// most the part buffers a stream of the server owns, two parts with a background share
+// and one without; a byte more is copied only into memory of the budget that fits,
+// otherwise its range is read in parts. All give the bytes and free every charge once
+// closed.
 func TestHeldBytesStreamBounded(t *testing.T) {
-	SetStreamPartSizeForTest(t, 4<<10)
-	for _, budget := range []int64{1, 64 << 20} {
-		t.Run(fmt.Sprintf("budget=%d", budget), func(t *testing.T) {
-			fs, _, data := newPrefetchRangeFS(t, 0, 64<<10)
-			fs.server.memoryLimit = budget
-			fs.server.raw = newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
-			var stream io.ReadCloser
-			var first [1]byte
-			vector := &IOVector{FilePath: "object", Policy: SkipAllCache, Entries: []IOEntry{
-				{Size: 1, Data: first[:]}, {Offset: 1, Size: 32 << 10, ReadCloserForRead: &stream}}}
-			defer vector.Release()
-			require.NoError(t, fs.Read(t.Context(), vector))
-			used := fs.server.memoryInUse()
-			charged := used[foregroundRequest] + used[backgroundRequest]
-			require.LessOrEqual(t, charged, budget)
-			held, isHeld := stream.(*streamReader)
-			if isHeld {
-				require.True(t, held.size <= streamPartSize || charged >= flightBufSize(held.size),
-					"a copy of %d bytes outside the budget", held.size)
+	const part = 4 << 10
+	SetStreamPartSizeForTest(t, part)
+	for _, share := range []bool{true, false} {
+		for _, budget := range []int64{1, 64 << 20} {
+			for _, over := range []int64{0, 1} {
+				t.Run(fmt.Sprintf("share=%v/budget=%d/over=%d", share, budget, over), func(t *testing.T) {
+					fs, _, data := newPrefetchRangeFS(t, 0, 64<<10)
+					if !share {
+						running, _ := fs.server.counts()
+						fs.server.mu.Lock()
+						fs.server.capacity, fs.server.backgroundMax = running[0]+running[1]+1, 0
+						fs.server.mu.Unlock()
+					}
+					limit := int64(fs.server.streamBufs()) * part
+					require.Equal(t, map[bool]int64{true: 2 * part, false: part}[share], limit)
+					size := limit + over
+					fs.server.memoryLimit = budget
+					fs.server.raw = newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
+					var stream io.ReadCloser
+					var first [1]byte
+					vector := &IOVector{FilePath: "object", Policy: SkipAllCache, Entries: []IOEntry{
+						{Size: 1, Data: first[:]}, {Offset: 1, Size: size, ReadCloserForRead: &stream}}}
+					defer vector.Release()
+					require.NoError(t, fs.Read(t.Context(), vector))
+					used := fs.server.memoryInUse()
+					charged := used[foregroundRequest] + used[backgroundRequest]
+					held, isHeld := stream.(*streamReader)
+					switch {
+					case over == 0:
+						require.True(t, isHeld, "bytes within the part buffers are not copied")
+						require.Zero(t, charged)
+					case budget == 1:
+						require.IsType(t, &objectStream{}, stream)
+						require.Zero(t, charged)
+					default:
+						require.True(t, isHeld)
+						require.Equal(t, flightBufSize(size), charged)
+					}
+					got, err := io.ReadAll(stream)
+					require.NoError(t, err)
+					require.Equal(t, data[1:1+size], got)
+					require.NoError(t, stream.Close())
+					require.Equal(t, [2]int64{}, fs.server.memoryInUse())
+					if isHeld {
+						require.Nil(t, held.at, "a closed stream keeps its copy")
+						require.Nil(t, held.release, "a closed stream keeps its copy")
+					}
+				})
 			}
-			got, err := io.ReadAll(stream)
-			require.NoError(t, err)
-			require.Equal(t, data[1:1+32<<10], got)
-			require.NoError(t, stream.Close())
-			require.Equal(t, [2]int64{}, fs.server.memoryInUse())
-			if isHeld {
-				require.Nil(t, held.at, "a closed stream keeps its copy")
-				require.Nil(t, held.release, "a closed stream keeps its copy")
-			}
-		})
+		}
 	}
 }
 
@@ -6992,10 +7053,10 @@ func (g *partGateStorage) opened() []partOpen {
 }
 
 // A caller that parses each part slower than the link delivers it never waits on a
-// request: the stream has a part in flight in each of its two buffers, frees a buffer
-// inside the Read that copies its last byte and requests the next part into it then, as
-// a background request never promoted because the caller never reaches it before it
-// ends. The memory budget, all taken, is not needed. Control: the first part, which the
+// request: the stream requests no part ahead before its caller reads, then has a part in
+// flight in each of its two buffers, frees a buffer inside the Read that copies its last
+// byte and requests the next part into it then, as a background request never promoted
+// because the caller never reaches it before it ends. The memory budget, all taken, is not needed. Control: the first part, which the
 // open waits for, is foreground.
 func TestStreamReadsAheadWhileCallerParses(t *testing.T) {
 	const part, parts = 4 << 10, 6
@@ -7015,13 +7076,13 @@ func TestStreamReadsAheadWhileCallerParses(t *testing.T) {
 	opensAt := func(start int64) bool {
 		return slices.ContainsFunc(g.opened(), func(o partOpen) bool { return o.start == start })
 	}
-	require.Eventually(t, func() bool { return opensAt(part) }, 5*time.Second, time.Millisecond,
-		"the stream requested no read ahead before its caller read")
+	require.Never(t, func() bool { return opensAt(part) }, 50*time.Millisecond, time.Millisecond,
+		"the stream read ahead before its caller read")
 	g.release(name, 0)
 	require.Eventually(t, func() bool { return g.ended(name, 0) }, 5*time.Second, time.Millisecond)
 	buf := make([]byte, part)
 	for k := int64(0); k < parts; k++ {
-		if k+1 < parts {
+		if k > 0 && k+1 < parts {
 			g.release(name, (k+1)*part)
 			require.Eventually(t, func() bool { return g.ended(name, (k+1)*part) }, 5*time.Second, time.Millisecond)
 		}
@@ -7029,8 +7090,12 @@ func TestStreamReadsAheadWhileCallerParses(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, objects[parts*part][k*part:(k+1)*part], buf)
 		if k+2 < parts {
-			require.Eventually(t, func() bool { return opensAt((k + 2) * part) }, 5*time.Second, time.Millisecond,
+			require.Eventually(t, func() bool { return opensAt((k+1)*part) && opensAt((k+2)*part) }, 5*time.Second, time.Millisecond,
 				"the Read that copied the last byte of part %d did not request part %d", k, k+2)
+		}
+		if k == 0 {
+			g.release(name, part)
+			require.Eventually(t, func() bool { return g.ended(name, part) }, 5*time.Second, time.Millisecond)
 		}
 	}
 	_, err := r.Read(buf)
@@ -7062,10 +7127,12 @@ func TestStreamReadAheadYieldsToNeededReads(t *testing.T) {
 		defer streams[i].Close()
 		g.release(name, 0)
 	}
-	half := make([]byte, part/2)
+	quarter := make([]byte, part/4)
 	for _, r := range streams {
-		_, err := io.ReadFull(r, half)
-		require.NoError(t, err)
+		for range 2 {
+			_, err := io.ReadFull(r, quarter)
+			require.NoError(t, err)
+		}
 	}
 	readAheads := func(opens []partOpen) int {
 		return len(slices.DeleteFunc(opens, func(o partOpen) bool { return o.start != part }))
