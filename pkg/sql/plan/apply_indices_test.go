@@ -1210,9 +1210,12 @@ func TestIndexHintOrderScopeFindsScanBelowJoin(t *testing.T) {
 	mock := NewMockOptimizer(true, newPlanTestProcess(t))
 	addIndexHintChoiceTableForTest(mock)
 
-	queryPlan, err := runOneStmt(mock, t, "select t1.a from index_hint_t t1 force index for order by(idx_a) join index_hint_t t2 on t1.id = t2.id order by t1.a")
+	queryPlan, err := runOneStmt(mock, t, "select t1.a from index_hint_t t1 force index for order by(idx_a) join index_hint_t t2 on t1.id = t2.id order by t1.a limit 3")
 	require.NoError(t, err)
-	require.Equal(t, "idx_a", findFirstIndexScanName(queryPlan))
+	index := findFirstIndexScanNode(queryPlan)
+	require.NotNil(t, index)
+	require.Equal(t, "idx_a", index.IndexScanInfo.IndexName)
+	require.Nil(t, index.IndexReaderParam, "qualifying join partners may occur beyond the first three index rows")
 }
 
 func TestIndexHintPrimaryOrderAndGroupScopes(t *testing.T) {
@@ -1540,7 +1543,7 @@ func TestHintedIndexAccessReturnsMetadataErrors(t *testing.T) {
 				ObjRef: &planpb.ObjectRef{ObjName: "t"}, BindingTags: []int32{tag},
 			}
 			idxColMap := make(map[[2]int32]*planpb.Expr)
-			_, _, _, err := builder.tryHintedIndexAccess(idxDef, scanNode, map[[2]int32]int{{tag, 1}: 1}, idxColMap)
+			_, _, err := builder.tryHintedIndexAccess(idxDef, scanNode, map[[2]int32]int{{tag, 1}: 1}, idxColMap)
 			require.Error(t, err)
 			require.Empty(t, builder.qry.Nodes)
 			require.Empty(t, idxColMap)
@@ -3162,7 +3165,7 @@ func TestForceIndexPrepassStopsAtQueryBlockBoundary(t *testing.T) {
 		OrderBy: []*planpb.OrderBySpec{{Expr: GetColExpr(typ, projectTag, 0)}},
 	}, outerCtx)
 
-	newID, err := builder.applyForceIndexHints(sortID, nil, map[[2]int32]int{}, map[[2]int32]*planpb.Expr{})
+	newID, err := builder.applyScanOrderingAndHints(sortID, map[[2]int32]int{}, map[[2]int32]*planpb.Expr{})
 	require.NoError(t, err)
 	require.Equal(t, sortID, newID)
 	require.Equal(t, aggID, builder.qry.Nodes[projectID].Children[0])

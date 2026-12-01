@@ -28,6 +28,40 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
+// Count incoming edges across live steps. A shared parent is visited once,
+// so its uniquely owned children stay distinguishable from shared inputs.
+func (builder *QueryBuilder) nodeUseCounts(roots []int32) map[int32]int {
+	uses := make(map[int32]int)
+	var count func(int32)
+	count = func(id int32) {
+		uses[id]++
+		if uses[id] == 1 {
+			for _, child := range builder.qry.Nodes[id].Children {
+				count(child)
+			}
+		}
+	}
+	for _, root := range roots {
+		count(root)
+	}
+	return uses
+}
+
+// Compute ownership once, only if a rewrite needs to change an input's demand.
+func (builder *QueryBuilder) singleConsumerCheck(rootID int32) func(int32) bool {
+	var uses map[int32]int
+	return func(id int32) bool {
+		if uses == nil {
+			roots := builder.qry.Steps
+			if len(roots) == 0 {
+				roots = []int32{rootID}
+			}
+			uses = builder.nodeUseCounts(roots)
+		}
+		return uses[id] == 1
+	}
+}
+
 func (builder *QueryBuilder) countColRefs(nodeID int32, colRefCnt map[[2]int32]int) {
 	node := builder.qry.Nodes[nodeID]
 
