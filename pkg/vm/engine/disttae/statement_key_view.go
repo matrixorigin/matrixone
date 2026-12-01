@@ -20,7 +20,6 @@ import (
 	"math"
 	"reflect"
 	"slices"
-	"strings"
 	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -31,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/hashtable"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -381,7 +381,7 @@ func (v *statementKeyView) captureWorkspace(ctx context.Context, reserve func(ui
 			for i, name := range t.attrs {
 				columns[i] = -1
 				for pos, attr := range e.bat.Attrs {
-					if strings.EqualFold(name, attr) {
+					if sqlcompat.EqualFold(name, attr) {
 						columns[i] = pos
 						break
 					}

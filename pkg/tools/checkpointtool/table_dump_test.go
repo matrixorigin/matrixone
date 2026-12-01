@@ -2106,6 +2106,30 @@ func TestRenderCreateTableDDLFromSchema_PrefersColumnsOverCreateSQL(t *testing.T
 	assert.NotContains(t, ddl, "`b`")
 }
 
+func TestRenderCreateTableDDLFromSchema_PreservesUnicode15KeyNames(t *testing.T) {
+	ddl := RenderCreateTableDDLFromSchema(&TableSchema{
+		TableName: "child",
+		Columns: []TableColumn{
+			{Name: "Ɤ", SQLType: "INT", Position: 1},
+			{Name: "ɤ", SQLType: "INT", Position: 2},
+		},
+		PrimaryKey: []string{"Ɤ"},
+		UniqueKeys: []TableUniqueKey{
+			{Name: "uq_Ɤ", Columns: []string{"Ɤ"}, Unique: true},
+			{Name: "uq_ɤ", Columns: []string{"ɤ"}, Unique: true},
+		},
+		ForeignKeys: []TableForeignKey{
+			{Name: "fk_Ɤ", Columns: []string{"Ɤ"}, ReferTable: "parent", ReferColumns: []string{"id"}},
+			{Name: "fk_ɤ", Columns: []string{"ɤ"}, ReferTable: "parent", ReferColumns: []string{"id"}},
+		},
+	})
+	assert.Contains(t, ddl, "PRIMARY KEY (`Ɤ`)")
+	assert.Contains(t, ddl, "UNIQUE KEY `uq_Ɤ`(`Ɤ`)")
+	assert.Contains(t, ddl, "UNIQUE KEY `uq_ɤ`(`ɤ`)")
+	assert.Contains(t, ddl, "CONSTRAINT `fk_Ɤ` FOREIGN KEY (`Ɤ`)")
+	assert.Contains(t, ddl, "CONSTRAINT `fk_ɤ` FOREIGN KEY (`ɤ`)")
+}
+
 func TestRenderCreateTableDDLFromSchema_DoesNotFallbackToCreateSQLWhenColumnTypesAreBinary(t *testing.T) {
 	ddl := RenderCreateTableDDLFromSchema(&TableSchema{
 		TableName: "t",

@@ -21,6 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/api"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/dml"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 )
 
 type DMLMatchedScanCollectorSpec struct {
@@ -168,12 +169,12 @@ func dmlBatchColumnIndexByName(bat *batch.Batch, name string, fallback int32) in
 	if bat == nil || len(bat.Attrs) != len(bat.Vecs) {
 		return fallback
 	}
-	name = strings.ToLower(strings.TrimSpace(name))
+	name = sqlcompat.ToLower(strings.TrimSpace(name))
 	if name == "" {
 		return fallback
 	}
 	for idx, attr := range bat.Attrs {
-		if strings.ToLower(strings.TrimSpace(attr)) == name {
+		if sqlcompat.ToLower(strings.TrimSpace(attr)) == name {
 			return int32(idx)
 		}
 	}

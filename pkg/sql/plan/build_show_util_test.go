@@ -701,6 +701,8 @@ func TestShowCreateMongoDBExternalTable(t *testing.T) {
 			Columns: []sqlmongodb.ColumnMapping{
 				{Name: "device_id", Path: "metadata.device_id", TypeID: int32(types.T_varchar), Conversion: sqlmongodb.ConversionStrict},
 				{Name: "measurement", Path: "reading.measurement", TypeID: int32(types.T_float64), Conversion: sqlmongodb.ConversionTryNull},
+				{Name: "Ɤ", Path: "reading.Upper", TypeID: int32(types.T_int32), Conversion: sqlmongodb.ConversionStrict},
+				{Name: "ɤ", Path: "reading.lower", TypeID: int32(types.T_int32), Conversion: sqlmongodb.ConversionStrict},
 			},
 		}),
 		Cols: []*plan.ColDef{
@@ -715,13 +717,28 @@ func TestShowCreateMongoDBExternalTable(t *testing.T) {
 				Typ:     plan.Type{Id: int32(types.T_float64)},
 				Default: &plan.Default{NullAbility: true},
 			},
+			{Name: "Ɤ", Typ: plan.Type{Id: int32(types.T_int32)}, Default: &plan.Default{NullAbility: true}},
+			{Name: "ɤ", Typ: plan.Type{Id: int32(types.T_int32)}, Default: &plan.Default{NullAbility: true}},
 		},
 	}
 
 	showSQL, stmt, err := ConstructCreateTableSQL(&mock.ctxt, tableDef, nil, false, nil)
 	require.NoError(t, err)
 	require.NotNil(t, stmt)
-	require.Equal(t, "CREATE EXTERNAL TABLE `events` (\n  `DeviceID` varchar(64) DEFAULT NULL MONGODB_PATH 'metadata.device_id' MONGODB_CONVERT 'strict',\n  `measurement` double DEFAULT NULL MONGODB_PATH 'reading.measurement' MONGODB_CONVERT 'try_null'\n) ENGINE = MONGODB WITH (\"connection\" = 'telemetry_source', \"database\" = 'telemetry', \"collection\" = 'measurements', \"schema_mode\" = 'explicit', \"conversion_mode\" = 'strict', \"max_parallelism\" = '1')", showSQL)
+	defer stmt.Free()
+	columns := stmt.(*tree.CreateTable).Defs
+	paths := make(map[string]string, len(columns))
+	for _, def := range columns {
+		column := def.(*tree.ColumnTableDef)
+		for _, attr := range column.Attributes {
+			if mapping, ok := attr.(*tree.AttributeMongoDBPath); ok {
+				paths[column.Name.ColName()] = mapping.Path
+			}
+		}
+	}
+	require.Equal(t, "reading.Upper", paths["Ɤ"])
+	require.Equal(t, "reading.lower", paths["ɤ"])
+	require.Equal(t, "CREATE EXTERNAL TABLE `events` (\n  `DeviceID` varchar(64) DEFAULT NULL MONGODB_PATH 'metadata.device_id' MONGODB_CONVERT 'strict',\n  `measurement` double DEFAULT NULL MONGODB_PATH 'reading.measurement' MONGODB_CONVERT 'try_null',\n  `Ɤ` int DEFAULT NULL MONGODB_PATH 'reading.Upper' MONGODB_CONVERT 'strict',\n  `ɤ` int DEFAULT NULL MONGODB_PATH 'reading.lower' MONGODB_CONVERT 'strict'\n) ENGINE = MONGODB WITH (\"connection\" = 'telemetry_source', \"database\" = 'telemetry', \"collection\" = 'measurements', \"schema_mode\" = 'explicit', \"conversion_mode\" = 'strict', \"max_parallelism\" = '1')", showSQL)
 	require.NotContains(t, strings.ToLower(showSQL), "credential")
 	require.NotContains(t, strings.ToLower(showSQL), "password")
 }

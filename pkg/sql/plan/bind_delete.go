@@ -17,10 +17,10 @@ package plan
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
@@ -325,13 +325,13 @@ func (builder *QueryBuilder) bindDelete(ctx CompilerContext, stmt *tree.Delete, 
 					builder.GetContext(), "DML RETURNING cannot locate old image column %s", col.Name,
 				)
 			}
-			colPos[strings.ToLower(col.Name)] = pos
+			colPos[sqlcompat.ToLower(col.Name)] = pos
 		}
 		lastNodeID = builder.materializeReturningSource(
 			bindCtx, lastNodeID, selectNodeTag, tableDef, dmlCtx.objRefs[0], tableDef.Name, alias, colPos,
 		)
 		if len(returningIrregularIndexes) > 0 {
-			pkPos, ok := colPos[strings.ToLower(tableDef.Pkey.PkeyColName)]
+			pkPos, ok := colPos[sqlcompat.ToLower(tableDef.Pkey.PkeyColName)]
 			if !ok {
 				return 0, moerr.NewInternalError(builder.GetContext(), "DML RETURNING cannot locate delete primary key image")
 			}

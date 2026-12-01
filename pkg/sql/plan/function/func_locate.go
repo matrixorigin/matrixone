@@ -15,11 +15,11 @@
 package function
 
 import (
-	"bytes"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/functionUtil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -39,7 +39,7 @@ func buildInLocate2Args(parameters []*vector.Vector, result vector.FunctionResul
 				return err
 			}
 		} else {
-			pos := Locate2Args(functionUtil.QuickBytesToStr(bytes.ToUpper(str)), functionUtil.QuickBytesToStr(bytes.ToUpper(substr)))
+			pos := Locate2Args(functionUtil.QuickBytesToStr(sqlcompat.ToUpperBytes(str)), functionUtil.QuickBytesToStr(sqlcompat.ToUpperBytes(substr)))
 			rs.AppendMustValue(pos)
 		}
 	}
@@ -63,7 +63,7 @@ func buildInLocate3Args(parameters []*vector.Vector, result vector.FunctionResul
 				return err
 			}
 		} else {
-			pos := Locate3Args(functionUtil.QuickBytesToStr(bytes.ToUpper(str)), functionUtil.QuickBytesToStr(bytes.ToUpper(substr)), position)
+			pos := Locate3Args(functionUtil.QuickBytesToStr(sqlcompat.ToUpperBytes(str)), functionUtil.QuickBytesToStr(sqlcompat.ToUpperBytes(substr)), position)
 			rs.AppendMustValue(pos)
 		}
 	}

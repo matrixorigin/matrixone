@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/iceberg/api"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/dml"
 	icebergwrite "github.com/matrixorigin/matrixone/pkg/iceberg/write"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 )
 
 type DMLDeleteActionStreamRequest struct {
@@ -603,7 +604,7 @@ func canonicalizeOverwritePartition(ctx context.Context, partition map[string]an
 	for _, field := range spec.Fields {
 		name := strings.TrimSpace(field.Name)
 		if name != "" {
-			allowed[strings.ToLower(name)] = name
+			allowed[sqlcompat.ToLower(name)] = name
 		}
 	}
 	if len(allowed) == 0 {
@@ -613,7 +614,7 @@ func canonicalizeOverwritePartition(ctx context.Context, partition map[string]an
 	}
 	canonical := make(map[string]any, len(partition))
 	for key := range partition {
-		normalized := strings.ToLower(strings.TrimSpace(key))
+		normalized := sqlcompat.ToLower(strings.TrimSpace(key))
 		canonicalKey, ok := allowed[normalized]
 		if !ok {
 			return nil, api.ToMOErr(ctx, api.NewError(api.ErrConfigInvalid, "Iceberg partition overwrite field is not present in the target partition spec", map[string]string{
@@ -650,9 +651,9 @@ func lookupDMLPartitionValue(partition map[string]any, key string) (any, bool) {
 	if ok {
 		return got, true
 	}
-	normalized := strings.ToLower(strings.TrimSpace(key))
+	normalized := sqlcompat.ToLower(strings.TrimSpace(key))
 	for candidate, value := range partition {
-		if strings.ToLower(strings.TrimSpace(candidate)) == normalized {
+		if sqlcompat.ToLower(strings.TrimSpace(candidate)) == normalized {
 			return value, true
 		}
 	}

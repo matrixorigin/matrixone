@@ -30,7 +30,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -40,6 +39,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat/unicode"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/tools/objecttool"
@@ -771,11 +772,11 @@ func primaryKeyColumns(cols []TableColumn, primaryKey []string) []TableColumn {
 	}
 	byName := make(map[string]TableColumn, len(cols))
 	for _, col := range cols {
-		byName[strings.ToLower(col.Name)] = col
+		byName[sqlcompat.ToLower(col.Name)] = col
 	}
 	primary := make([]TableColumn, 0, 1)
 	for i, name := range primaryKey {
-		col, ok := byName[strings.ToLower(name)]
+		col, ok := byName[sqlcompat.ToLower(name)]
 		if !ok {
 			col = TableColumn{Name: name, Position: i + 1}
 		}
@@ -816,7 +817,7 @@ func normalizedUniqueKeys(keys []TableUniqueKey) []TableUniqueKey {
 		if name == "" && !isFullTextKey(key) {
 			name = cols[0]
 		}
-		signature := strconv.FormatBool(key.Unique) + "\x00" + strings.ToLower(name) + "\x00" + strings.ToLower(strings.Join(cols, "\x00"))
+		signature := strconv.FormatBool(key.Unique) + "\x00" + sqlcompat.ToLower(name) + "\x00" + sqlcompat.ToLower(strings.Join(cols, "\x00"))
 		if _, ok := seen[signature]; ok {
 			continue
 		}
@@ -846,9 +847,9 @@ func normalizedForeignKeys(keys []TableForeignKey) []TableForeignKey {
 		if name == "" {
 			name = cols[0]
 		}
-		signature := strings.ToLower(name) + "\x00" + strings.ToLower(strings.Join(cols, "\x00")) + "\x00" +
-			strings.ToLower(key.ReferDatabase) + "\x00" + strings.ToLower(key.ReferTable) + "\x00" +
-			strings.ToLower(strings.Join(referCols, "\x00"))
+		signature := sqlcompat.ToLower(name) + "\x00" + sqlcompat.ToLower(strings.Join(cols, "\x00")) + "\x00" +
+			sqlcompat.ToLower(key.ReferDatabase) + "\x00" + sqlcompat.ToLower(key.ReferTable) + "\x00" +
+			sqlcompat.ToLower(strings.Join(referCols, "\x00"))
 		if _, ok := seen[signature]; ok {
 			continue
 		}
@@ -1758,7 +1759,7 @@ func (r *CheckpointReader) listDatabasesFromMoTables(
 	seen := make(map[string]struct{})
 	databases := make([]TableCatalogEntry, 0, len(tables))
 	for _, t := range tables {
-		key := fmt.Sprintf("%d\x00%d\x00%s", t.AccountID, t.DatabaseID, strings.ToLower(t.DatabaseName))
+		key := catalogDatabaseEntryKey(t)
 		if _, ok := seen[key]; ok {
 			continue
 		}
@@ -1896,7 +1897,7 @@ func mergeCatalogDatabaseEntries(base []TableCatalogEntry, extra []TableCatalogE
 }
 
 func catalogDatabaseEntryKey(entry TableCatalogEntry) string {
-	return fmt.Sprintf("%d\x00%d\x00%s", entry.AccountID, entry.DatabaseID, strings.ToLower(entry.DatabaseName))
+	return fmt.Sprintf("%d\x00%d\x00%s", entry.AccountID, entry.DatabaseID, sqlcompat.ToLower(entry.DatabaseName))
 }
 
 func (r *CheckpointReader) listCatalogTablesFromProjectedMoTables(
@@ -4472,7 +4473,7 @@ func buildCreateIndexStatementsFromMoIndexes(
 		}
 		name := dataRow[nameCol]
 		colName := dataRow[columnNameCol]
-		if name == "" || strings.EqualFold(name, "PRIMARY") || colName == "" || catalog.IsAlias(colName) {
+		if name == "" || sqlcompat.EqualFold(name, "PRIMARY") || colName == "" || catalog.IsAlias(colName) {
 			continue
 		}
 		info := byName[name]
@@ -5016,7 +5017,7 @@ func decodeUniqueKeysFromMoTablesConstraint(raw string) (keys []TableUniqueKey) 
 			continue
 		}
 		for _, index := range indexDef.Indexes {
-			if index == nil || strings.EqualFold(index.IndexName, "PRIMARY") {
+			if index == nil || sqlcompat.EqualFold(index.IndexName, "PRIMARY") {
 				continue
 			}
 			cols := make([]string, 0, len(index.Parts))
