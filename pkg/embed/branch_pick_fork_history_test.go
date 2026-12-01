@@ -381,3 +381,99 @@ func TestBoundedPickPagedForkImage(t *testing.T) {
 		require.Equal(t, total, updated)
 	})
 }
+
+func TestBoundedPickWithCommittedRootAndCopyColumns(t *testing.T) {
+	RunSingleCNBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db := recoverySQLClient(t, cn)
+		defer db.Close()
+		conn, err := db.Conn(t.Context())
+		require.NoError(t, err)
+		defer conn.Close()
+		run := func(sqls ...string) {
+			t.Helper()
+			for _, q := range sqls {
+				_, err := conn.ExecContext(t.Context(), q)
+				require.NoError(t, err, q)
+			}
+		}
+		run("create database pick_committed_root", "use pick_committed_root",
+			"create table root(k int primary key,v int)",
+			"insert into root values(1,10),(2,20),(3,30),(4,40)",
+			"begin",
+			"update root set v = v + 1",
+			"data branch create table src from root",
+			"data branch create table dst from root",
+			"commit",
+			"alter table src algorithm=copy, add column tag int default 7",
+			"alter table dst algorithm=copy, modify column v int first, add column tag int default 7",
+			"alter table dst alter column tag set default null",
+			"update dst set tag=null where k=4",
+			"create snapshot pick_committed_lo for account sys",
+			"update src set v=52 where k=2",
+			"delete from src where k in (3,4)",
+			"insert into src(k,v) values(5,80)",
+			"create snapshot pick_committed_hi for account sys")
+		check := func(want string) {
+			t.Helper()
+			var rows string
+			err := conn.QueryRowContext(t.Context(), "select group_concat(concat(k,':',v,':',coalesce(cast(tag as varchar),'NULL')) order by k) from dst").Scan(&rows)
+			require.NoError(t, err)
+			require.Equal(t, want, rows)
+		}
+		window := "data branch pick src into dst between snapshot pick_committed_lo and pick_committed_hi when conflict "
+		_, err = conn.ExecContext(t.Context(), window+"fail")
+		require.ErrorContains(t, err, "pk(4)")
+		check("1:11:7,2:21:7,3:31:7,4:41:NULL")
+		run(window + "skip")
+		check("1:11:7,2:52:7,4:41:NULL,5:80:7")
+		run("drop snapshot pick_committed_hi", "drop snapshot pick_committed_lo", "drop database pick_committed_root")
+	})
+}
+
+func TestBoundedPickWithEnumForkKeys(t *testing.T) {
+	RunSingleCNBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db := recoverySQLClient(t, cn)
+		defer db.Close()
+		conn, err := db.Conn(t.Context())
+		require.NoError(t, err)
+		defer conn.Close()
+		run := func(sqls ...string) {
+			t.Helper()
+			for _, q := range sqls {
+				_, err := conn.ExecContext(t.Context(), q)
+				require.NoError(t, err, q)
+			}
+		}
+		run("create database pick_enum_fork", "use pick_enum_fork",
+			"create table root(k enum('aa','bb','cc') primary key,v int)",
+			"insert into root values('aa',10)",
+			"begin",
+			"insert into root values('bb',20),('cc',30)",
+			"data branch create table src from root",
+			"data branch create table dst from root",
+			"delete from dst where k='bb'",
+			"commit",
+			"create snapshot pick_enum_lo for account sys",
+			"update src set v=52 where k='bb'",
+			"update src set v=63 where k='cc'",
+			"create snapshot pick_enum_hi for account sys")
+		check := func(want string) {
+			t.Helper()
+			var rows string
+			err := conn.QueryRowContext(t.Context(), "select group_concat(concat(k,':',v) order by k) from dst").Scan(&rows)
+			require.NoError(t, err)
+			require.Equal(t, want, rows)
+		}
+		window := "data branch pick src into dst between snapshot pick_enum_lo and pick_enum_hi when conflict "
+		_, err = conn.ExecContext(t.Context(), window+"fail")
+		require.ErrorContains(t, err, "conflict:")
+		check("aa:10,cc:30")
+		run(window + "skip")
+		check("aa:10,cc:63")
+		run("drop snapshot pick_enum_hi", "drop snapshot pick_enum_lo", "drop database pick_enum_fork")
+	})
+}
