@@ -25,9 +25,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
-	"go.uber.org/zap"
 )
 
 type ObjectStorageArguments struct {
@@ -199,24 +197,22 @@ func (o *ObjectStorageArguments) SetFromString(arguments []string) error {
 	return nil
 }
 
-// raiseRequestRoom raises a max-conns-per-host or a concurrency below minRequestRoom to
-// minRequestRoom, logging one warning that names the configured values.
-func (o *ObjectStorageArguments) raiseRequestRoom() {
-	conns, concurrency := o.MaxConnsPerHost, o.Concurrency
-	if conns > 0 && conns < minRequestRoom {
-		o.MaxConnsPerHost = minRequestRoom
+// checkRequestRoom returns an error when max-conns-per-host or concurrency is negative or
+// set below minRequestRoom.
+func (o *ObjectStorageArguments) checkRequestRoom() error {
+	if o.MaxConnsPerHost < 0 {
+		return moerr.NewInvalidInputNoCtxf("max-conns-per-host must not be negative, got %d", o.MaxConnsPerHost)
 	}
-	if concurrency > 0 && concurrency < minRequestRoom {
-		o.Concurrency = minRequestRoom
+	if o.Concurrency < 0 {
+		return moerr.NewInvalidInputNoCtxf("concurrency must not be negative, got %d", o.Concurrency)
 	}
-	if o.MaxConnsPerHost != conns || o.Concurrency != concurrency {
-		logutil.Warn("fileservice: object storage request room raised to its minimum",
-			zap.String("name", o.Name),
-			zap.Int("max-conns-per-host", conns),
-			zap.Int64("concurrency", concurrency),
-			zap.Int("room", minRequestRoom),
-		)
+	if o.MaxConnsPerHost > 0 && o.MaxConnsPerHost < minRequestRoom {
+		return moerr.NewInvalidInputNoCtxf("max-conns-per-host must be 0 (default) or at least %d, got %d", minRequestRoom, o.MaxConnsPerHost)
 	}
+	if o.Concurrency > 0 && o.Concurrency < minRequestRoom {
+		return moerr.NewInvalidInputNoCtxf("concurrency must be 0 (default) or at least %d, got %d", minRequestRoom, o.Concurrency)
+	}
+	return nil
 }
 
 var qcloudEndpointPattern = regexp.MustCompile(`cos\.([^.]+)\.myqcloud\.com`)
@@ -229,11 +225,8 @@ func (o *ObjectStorageArguments) validateWithRegionProbe(
 	probe func(context.Context, string) (string, error),
 ) error {
 
-	if o.MaxConnsPerHost < 0 {
-		return moerr.NewInvalidInputNoCtxf("max-conns-per-host must not be negative, got %d", o.MaxConnsPerHost)
-	}
-	if o.Concurrency < 0 {
-		return moerr.NewInvalidInputNoCtxf("concurrency must not be negative, got %d", o.Concurrency)
+	if err := o.checkRequestRoom(); err != nil {
+		return err
 	}
 
 	// validate endpoint

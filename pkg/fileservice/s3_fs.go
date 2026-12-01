@@ -111,7 +111,9 @@ func NewS3FS(
 ) (*S3FS, error) {
 
 	args.NoDefaultCredentials = args.NoDefaultCredentials || noDefaultCredential || args.callerCredentialsOnly
-	args.raiseRequestRoom()
+	if err := args.checkRequestRoom(); err != nil {
+		return nil, err
+	}
 	// The room of the server is the connections of its own pool to each host: the
 	// process's room split among the services of the process, at least minRequestRoom.
 	room := min(cmp.Or(args.MaxConnsPerHost, maxConnsPerHost), int(cmp.Or(args.Concurrency, 1024)))

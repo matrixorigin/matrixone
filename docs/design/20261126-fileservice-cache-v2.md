@@ -130,7 +130,7 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
 - **Room.** At most min(`max-conns-per-host`, `concurrency`) requests run at once; they
   default to 128 and 1024, so the room is 128 when neither is set. When one process runs
   several services (a launch with CN, TN and log services), the room is divided among
-  them. Never fewer than 64 (a smaller value is raised, with a warning); no upper bound.
+  them, never below 64. A setting below 64 is rejected; no upper bound.
   The pool holds as many connections per host as the room.
 - **One order for room.** Foreground before background, then larger share, sooner due
   time, arrival. Background holds at most half the room. A running request is never
@@ -256,8 +256,9 @@ So nothing waits in a cycle, whatever callers do.
   bandwidth × latency ÷ request size, which does not depend on the CPU count. The
   defaults stay as on main; the room is measured on TPC-H SF100 cold at 64, 128 and 256.
 - **The room is never below 64 (decision, 2026-12-01).** A `max-conns-per-host` or
-  `concurrency` below 64 is a misconfiguration; the server raises it to 64 with a warning
-  instead of running with it. Settings of 64 or more are ceilings, as on main.
+  `concurrency` set below 64 is a misconfiguration: the file service fails to start with
+  an invalid-input error naming the setting, rather than running with more or fewer
+  connections than configured. 0 means the default; 64 or more is a ceiling, as on main.
 - **Removals of one path are queued once.** A removal of a path already queued for the
   same reason (evict, reindex, repair, unload, delete) is not queued again; the newest
   request's work runs.

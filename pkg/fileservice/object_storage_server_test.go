@@ -1444,24 +1444,24 @@ func (probeParts) completeMultipart(context.Context, string, string, []multipart
 
 func (probeParts) abortMultipart(context.Context, string, string) error { return nil }
 
-// A max-conns-per-host or a concurrency below minRequestRoom is raised to it, and a
-// negative one is rejected. The server has room for the smaller of them, half of it for
-// background requests, and the fewest configured connections still cache whole objects.
-func TestRoomBelowMinimumIsRaised(t *testing.T) {
+// A max-conns-per-host or a concurrency that is negative or set below minRequestRoom is
+// rejected. The server has room for the smaller of them, half of it for background
+// requests, and the fewest configured connections still cache whole objects.
+func TestRoomBelowMinimumIsRejected(t *testing.T) {
 	noProbe := func(context.Context, string) (string, error) { return "", nil }
 	for _, v := range []int{-1, 0, 1, 2, minRequestRoom - 1, minRequestRoom, 256, 1024} {
 		for _, field := range []string{"max-conns-per-host", "concurrency"} {
 			args := ObjectStorageArguments{Endpoint: "disk", Bucket: t.TempDir()}
-			want := field
 			if field == "concurrency" {
 				args.Concurrency = int64(v)
-				want = fmt.Sprintf("concurrency must not be negative, got %d", v)
 			} else {
 				args.MaxConnsPerHost = v
 			}
 			err := args.validateWithRegionProbe(noProbe)
 			if v < 0 {
-				require.ErrorContains(t, err, want, "%s=%d", field, v)
+				require.ErrorContains(t, err, fmt.Sprintf("%s must not be negative, got %d", field, v), "%s=%d", field, v)
+			} else if v > 0 && v < minRequestRoom {
+				require.ErrorContains(t, err, fmt.Sprintf("%s must be 0 (default) or at least %d, got %d", field, minRequestRoom, v))
 			} else {
 				require.NoError(t, err, "%s=%d", field, v)
 			}
@@ -1472,13 +1472,11 @@ func TestRoomBelowMinimumIsRaised(t *testing.T) {
 		concurrency int64
 		room        int
 	}{
-		{1, 0, minRequestRoom},
-		{2, 0, minRequestRoom},
-		{minRequestRoom - 1, 0, minRequestRoom},
-		{0, 1, minRequestRoom},
-		{0, minRequestRoom - 1, minRequestRoom},
-		{3, 5, minRequestRoom},
-		{256, 7, minRequestRoom},
+		{1, 0, 0},
+		{minRequestRoom - 1, 0, 0},
+		{0, 1, 0},
+		{0, minRequestRoom - 1, 0},
+		{256, 7, 0},
 		{minRequestRoom, 0, minRequestRoom},
 		{0, 0, maxConnsPerHost},
 		{0, minRequestRoom, minRequestRoom},
@@ -1492,18 +1490,14 @@ func TestRoomBelowMinimumIsRaised(t *testing.T) {
 	} {
 		ctx := context.Background()
 		args := ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: t.TempDir(), MaxConnsPerHost: tc.conns, Concurrency: tc.concurrency}
-		raised := args
-		raised.raiseRequestRoom()
-		if tc.conns > 0 {
-			require.Equal(t, max(tc.conns, minRequestRoom), raised.MaxConnsPerHost, "conns %d", tc.conns)
-		}
-		if tc.concurrency > 0 {
-			require.Equal(t, max(tc.concurrency, minRequestRoom), raised.Concurrency, "concurrency %d", tc.concurrency)
-		}
 		fs, err := NewS3FS(ctx, args, CacheConfig{
 			DiskPath: ptrTo(t.TempDir()), DiskCapacity: ptrTo[toml.ByteSize](64 << 20),
 			MemoryCapacity: ptrTo[toml.ByteSize](0),
 		}, nil, false, false)
+		if tc.room == 0 {
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "conns %d concurrency %d: %v", tc.conns, tc.concurrency, err)
+			continue
+		}
 		require.NoError(t, err, "conns %d concurrency %d", tc.conns, tc.concurrency)
 		require.Equal(t, tc.room, fs.server.capacity, "conns %d concurrency %d", tc.conns, tc.concurrency)
 		require.Equal(t, tc.room/2, fs.server.backgroundMax, "conns %d concurrency %d", tc.conns, tc.concurrency)
