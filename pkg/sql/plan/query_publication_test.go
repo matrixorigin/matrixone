@@ -326,7 +326,7 @@ func TestQueryPublicationComparisonTimestampDomain(t *testing.T) {
 	text := GetColExpr(Type{Id: int32(types.T_varchar)}, 0, 2)
 	require.False(t, queryPublicationComparisonIsStable("=", []*Expr{ts, datetime}))
 	require.False(t, queryPublicationComparisonIsStable("between", []*Expr{ts, ts, text}))
-	require.True(t, queryPublicationComparisonIsStable("<=>", []*Expr{ts, &Expr{}}))
+	require.True(t, queryPublicationComparisonIsStable("<=>", []*Expr{ts, {}}))
 	require.True(t, queryPublicationComparisonIsStable(">=", []*Expr{ts, ts}))
 	list := &Expr{Expr: &planpb.Expr_List{List: &planpb.ExprList{List: []*Expr{ts, text}}}}
 	require.False(t, queryPublicationComparisonIsStable("not_in", []*Expr{ts, list}))
