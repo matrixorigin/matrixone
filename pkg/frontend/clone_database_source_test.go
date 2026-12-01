@@ -842,7 +842,7 @@ out_o = mo.quote(label) + "-ok"
 func TestRewriteCloneStarlarkProcedureBodiesUsesMoBinding(t *testing.T) {
 	const body = `def add_one(mo):
     return mo + 1
-out_o = add_one(4) + dict(mo=42)["mo"]
+out_o = add_one(4) + dict(mo=42)["mo"] + set
 `
 	rewritten, err := rewriteCloneStarlarkProcedureBody(context.Background(), body, "source_db", "target_db", 1)
 	require.NoError(t, err)

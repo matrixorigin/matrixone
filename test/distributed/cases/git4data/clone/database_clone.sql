@@ -39,10 +39,10 @@ $$
 values = {}
 for values[mo.sql("update db0.clone_probe set v = 'clone-for' where id = 1")[1]] in [1]: pass
 $$;
-create procedure db0.p_clone_probe_starlark_shadowed(out answer int) language 'starlark'
+create procedure db0.p_clone_probe_starlark_shadowed(in `set` int, out answer int) language 'starlark'
 $$
 def add_one(mo): return mo + 1
-out_answer = add_one(4) + dict(mo=42)["mo"]
+out_answer = add_one(4) + dict(mo=42)["mo"] + set
 $$;
 
 set sql_mode = 'PIPES_AS_CONCAT';
@@ -79,8 +79,8 @@ select @db0_clone_starlark;
 select count(*) as preserved_loop_comment from mo_catalog.mo_stored_procedure where db = 'db0_copy_0' and name = 'p_clone_probe_starlark' and body like '%# Starlark loop comment%';
 call db0_copy_0.p_clone_probe_starlark_lhs(@db0_clone_starlark_lhs);
 select @db0_clone_starlark_lhs;
-call db0_copy_0.p_clone_probe_starlark_shadowed(@shadowed_mo);
-select @shadowed_mo;
+call db0_copy_0.p_clone_probe_starlark_shadowed(7, @shadowed_names);
+select @shadowed_names;
 call db0.p_clone_probe_starlark_literal(@src_literal);
 select @src_literal;
 call db0_copy_0.p_clone_probe_starlark_literal(@clone_literal);

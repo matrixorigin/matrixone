@@ -22,7 +22,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"go.starlark.net/resolve"
-	"go.starlark.net/starlark"
 	"go.starlark.net/syntax"
 )
 
@@ -57,12 +56,10 @@ func rewriteCloneStarlarkProcedureBody(
 	if err != nil {
 		return "", moerr.NewInvalidInputf(ctx, "cannot parse cloned Starlark routine: %v", err)
 	}
-	// Resolve lexical bindings. Procedure arguments are injected at CALL time,
-	// so allow external names here. SQL procedure declarations reserve "mo"
-	// for the predeclared module.
-	if err := resolve.File(file, func(name string) bool {
-		return !starlark.Universe.Has(name)
-	}, starlark.Universe.Has); err != nil {
+	// CALL injects procedure arguments as predeclared names, including names
+	// that may shadow builtins. Only "mo" is relevant to this scan and is
+	// reserved by the SQL procedure declaration.
+	if err := resolve.File(file, func(string) bool { return true }, nil); err != nil {
 		return "", moerr.NewInvalidInputf(ctx, "cannot resolve cloned Starlark routine: %v", err)
 	}
 
