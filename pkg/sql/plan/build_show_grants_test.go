@@ -68,7 +68,7 @@ func Test_buildShowGrantsResolvesGrantedObjectScope(t *testing.T) {
 // for global/unresolvable scopes), canonical sqlquote quoting of the role
 // name in every interpolation context, and a deterministic output order.
 func Test_buildShowGrantsRoleSQLScopeContract(t *testing.T) {
-	sql := buildShowGrantsRoleSQL(7, "role'1")
+	sql := buildShowGrantsRoleSQL(7, "role'1", true)
 
 	require.Contains(t, sql,
 		"case p.obj_type when 'account' then '' else case")
@@ -85,12 +85,12 @@ func Test_buildShowGrantsRoleSQLScopeContract(t *testing.T) {
 			"((p.obj_type in ('table','view') and p.privilege_level in ('d.*','*')) or (p.obj_type = 'database' and p.privilege_level = 'd'))")
 	// Display literal, alias identifier and equality literal are all built
 	// by the canonical sqlquote helpers, never raw interpolation.
-	require.Contains(t, sql,
-		"end,   "+sqlquote.String(" `role'1`")+")")
-	require.Contains(t, sql,
-		"as "+sqlquote.Ident("Grants for role'1")+" from  mo_catalog.mo_role_privs as p ")
-	require.Contains(t, sql,
-		"where p.role_name = "+sqlquote.String("role'1")+" order by p.role_id, p.privilege_id, p.obj_type, p.obj_id, p.privilege_level;")
+	require.Contains(t, sql, sqlquote.String(" `role'1`")+" as grantee")
+	require.Contains(t, sql, "grant_text as "+sqlquote.Ident("Grants for role'1"))
+	require.Contains(t, sql, "where r.role_name = "+sqlquote.String("role'1"))
+	require.Contains(t, sql, "on pg.graph_id = a.graph_id")
+	require.Contains(t, sql, "d.dat_id = pg.database_id and d.account_id = 7")
+	require.Contains(t, sql, "order by role_id, graph_row, privilege_id, obj_type, obj_id, privilege_level, grant_text")
 }
 
 // Test_buildShowGrantsUserSQLScopeContract pins the SHOW GRANTS FOR user
@@ -99,33 +99,21 @@ func Test_buildShowGrantsRoleSQLScopeContract(t *testing.T) {
 // sqlquote-quoted literals (equality and display) and a sqlquote
 // identifier alias, and the output order stays deterministic.
 func Test_buildShowGrantsUserSQLScopeContract(t *testing.T) {
-	sql := buildShowGrantsUserSQL(9, "u'1", "local'host")
+	sql := buildShowGrantsUserSQL(9, "u'1", "local'host", true)
 
-	require.Contains(t, sql,
-		"as "+sqlquote.Ident("Grants for u'1@localhost")+" from mo_catalog.mo_user as u "+
-			"join mo_catalog.mo_user_grant as g on g.user_id = u.user_id "+
-			"join mo_catalog.mo_role_privs as p on p.role_id = g.role_id "+
-			"left join mo_catalog.mo_tables as rt on rt.account_id = 9 and rt.rel_logical_id = p.obj_id")
-	require.Contains(t, sql,
-		"left join mo_catalog.mo_database as dbt on dbt.account_id = 9 and dbt.dat_id = p.obj_id")
-	require.Contains(t, sql,
-		"case p.obj_type when 'account' then '' else case")
-	require.Contains(t, sql,
-		"end,   "+sqlquote.String(" `u'1`")+", '@', "+sqlquote.String("`local'host`")+")")
-	require.Contains(t, sql,
-		"where u.user_name = "+sqlquote.String("u'1")+
-			" and u.user_host = "+sqlquote.String("local'host")+" order by p.role_id, p.privilege_id, p.obj_type, p.obj_id, p.privilege_level;")
+	require.Contains(t, sql, "grant_text as "+sqlquote.Ident("Grants for u'1@localhost"))
+	require.Contains(t, sql, "join mo_catalog.mo_user_grant as g on g.user_id = u.user_id")
+	require.Contains(t, sql, "join mo_catalog.mo_role as r on r.role_id = g.role_id")
+	require.Contains(t, sql, "left join mo_catalog.mo_tables as rt on rt.account_id = 9")
+	require.Contains(t, sql, "left join mo_catalog.mo_database as dbt on dbt.account_id = 9")
+	require.Contains(t, sql, sqlquote.String(" `u'1`@`local'host`")+" as grantee")
+	require.Contains(t, sql, "where u.user_name = "+sqlquote.String("u'1")+" and u.user_host = "+sqlquote.String("local'host"))
 }
 
 func Test_buildShowGrantsCurrentUserSQLIdentityAndScope(t *testing.T) {
-	sql := buildShowGrantsCurrentUserSQL(9, 42, "u`1")
-	require.Contains(t, sql,
-		"as "+sqlquote.Ident("Grants for u`1@localhost")+" from mo_catalog.mo_user as u "+
-			"join mo_catalog.mo_user_grant as g on g.user_id = u.user_id "+
-			"join mo_catalog.mo_role_privs as p on p.role_id = g.role_id "+
-			"left join mo_catalog.mo_tables as rt on rt.account_id = 9 and rt.rel_logical_id = p.obj_id")
-	require.Contains(t, sql,
-		"where u.user_id = 42 order by p.role_id, p.privilege_id, p.obj_type, p.obj_id, p.privilege_level;")
+	sql := buildShowGrantsCurrentUserSQL(9, 42, "u`1", true)
+	require.Contains(t, sql, "grant_text as "+sqlquote.Ident("Grants for u`1@localhost"))
+	require.Contains(t, sql, "where u.user_id = 42")
 	require.Contains(t, sql, "u.user_name, '`@`', u.user_host")
 	require.NotContains(t, sql, "u.user_name =")
 }
@@ -142,7 +130,7 @@ func Test_buildShowGrantsRawShowArgumentsStillBuild(t *testing.T) {
 	require.NoError(t, err, "a backtick in the SHOW role argument must not break the rewrite")
 	require.NotNil(t, p.GetQuery())
 
-	stmts, err := parsers.ParseWithSQLMode(context.Background(), dialect.MYSQL, buildShowGrantsUserSQL(9, `u"1`, "h`o"), 0, "")
+	stmts, err := parsers.ParseWithSQLMode(context.Background(), dialect.MYSQL, buildShowGrantsUserSQL(9, `u"1`, "h`o", true), 0, "")
 	require.NoError(t, err, "quoted username/hostname arguments must not break the production parser")
 	require.Len(t, stmts, 1)
 }

@@ -52,7 +52,20 @@ var tenantUpgEntries = append([]versions.UpgradeEntry{
 	upgradeInformationSchemaMetadataVisibilityView("SCHEMATA", sysview.InformationSchemaSchemataDDL),
 	upgradeDatabaseDefaultsColumns(),
 	versions.InformationSchemaTablesUpgradeEntry(),
+	graphCatalogTable(catalog.MOPropertyGraphGrants, catalog.MoPropertyGraphGrantsDDL),
+	graphCatalogTable(catalog.MOPropertyGraphs, catalog.MoPropertyGraphsDDL),
+	graphCatalogTable(catalog.MOPropertyGraphDependencies, catalog.MoPropertyGraphDependenciesDDL),
+	versions.InformationSchemaViewUpgradeEntry("PG_PROPERTY_GRAPH_PRIVILEGES", sysview.InformationSchemaPGPropertyGraphPrivilegesDDL, defines.MORPCVersion41),
 }, routineUpgEntries...)
+
+func graphCatalogTable(name, ddl string) versions.UpgradeEntry {
+	return versions.UpgradeEntry{
+		Schema: catalog.MO_CATALOG, TableName: name, UpgType: versions.CREATE_NEW_TABLE, UpgSql: ddl,
+		CheckFunc: func(txn executor.TxnExecutor, accountID uint32) (bool, error) {
+			return versions.CheckTableDefinition(txn, accountID, catalog.MO_CATALOG, name)
+		},
+	}
+}
 
 func upgradeDatabaseDefaultsColumns() versions.UpgradeEntry {
 	entry := versions.InformationSchemaColumnsUpgradeEntry()

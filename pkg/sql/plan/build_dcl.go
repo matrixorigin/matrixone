@@ -698,7 +698,7 @@ func appendPrepareSchemas(schemas []*plan.ObjectRef, refs ...*plan.ObjectRef) []
 			sameSubscription := schema.SubscriptionName == ref.SubscriptionName
 			sameSnapshot := proto.Equal(schema.Snapshot, ref.Snapshot)
 			sameID := sameTenant && sameSubscription && sameSnapshot &&
-				schema.Obj != 0 && ref.Obj != 0 && schema.Db == ref.Db && schema.Obj == ref.Obj
+				schema.Obj != 0 && !IsPropertyGraphDependency(ref) && !IsPropertyGraphSourceDependency(ref) && schema.Db == ref.Db && schema.Obj == ref.Obj
 			sameName := sameTenant && sameSubscription && sameSnapshot &&
 				schema.Obj == ref.Obj &&
 				schema.SchemaName == ref.SchemaName && schema.ObjName == ref.ObjName

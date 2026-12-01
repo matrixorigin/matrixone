@@ -397,6 +397,7 @@ type updateTargetScope struct {
 }
 
 type QueryBuilder struct {
+	graphBudget       graphPlanBudget // shared by GRAPH_TABLE occurrences in this statement
 	dmlRewriteTargets map[*tree.TableName]*dmlTargetRewrite
 	dmlRewriteFilters map[int32]struct{}
 	// mixedDomainCoalesce is set when the statement binds a binary-typed

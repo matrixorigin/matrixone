@@ -822,7 +822,8 @@ func requiresPessimisticObjectLifecycleTxn(
 		// target protocol would also serialize unrelated DDL.  The admission
 		// check in TxnHandler.Create rejects an active non-pessimistic txn.
 		return !st.Temporary && ses != nil && ses.GetTxnHandler().InActiveTxn()
-	case *tree.TruncateTable, *tree.CreatePitr, *tree.DropPitr, *tree.AlterPitr,
+	case *tree.CreatePropertyGraph, *tree.DropPropertyGraph,
+		*tree.TruncateTable, *tree.CreatePitr, *tree.DropPitr, *tree.AlterPitr,
 		*tree.AlterDatabase, *tree.DropDatabase, *tree.DropView, *tree.DropSequence, *tree.AlterView,
 		*tree.AlterSequence, *tree.DataBranchDeleteTable, *tree.DataBranchDeleteDatabase,
 		*tree.DataBranchDiff, *tree.DataBranchMerge, *tree.DataBranchPick:

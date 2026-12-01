@@ -596,6 +596,7 @@ const (
 	objectTypeFunction
 	objectTypeAccount
 	objectTypeNone
+	objectTypePropertyGraph
 
 	objectIDAll = 0 // denotes all objects in the object type
 )
@@ -612,6 +613,8 @@ func (ot objectType) String() string {
 		return "function"
 	case objectTypeAccount:
 		return "account"
+	case objectTypePropertyGraph:
+		return "property graph"
 	case objectTypeNone:
 		return "none"
 	}
@@ -966,6 +969,10 @@ var (
 		catalog.MO_BRANCH_METADATA:    0,
 		catalog.MO_FEATURE_LIMIT:      0,
 		catalog.MO_FEATURE_REGISTRY:   0,
+
+		catalog.MOPropertyGraphs:            0,
+		catalog.MOPropertyGraphDependencies: 0,
+		catalog.MOPropertyGraphGrants:       0,
 	}
 	sysAccountTables = map[string]struct{}{
 		catalog.MOVersionTable:       {},
@@ -1029,6 +1036,10 @@ var (
 		icebergsql.TableMaintenanceJobs: 0,
 		mongodb.TableConnections:        0,
 		mongodb.TableMappings:           0,
+
+		catalog.MOPropertyGraphs:            0,
+		catalog.MOPropertyGraphDependencies: 0,
+		catalog.MOPropertyGraphGrants:       0,
 	}
 	createDbInformationSchemaSql = "create database information_schema;"
 	createAutoTableSql           = MoCatalogMoAutoIncrTableDDL
@@ -1059,6 +1070,9 @@ var (
 		MoCatalogMoViewDependenciesDDL,
 		MoCatalogMoViewRefreshDDL,
 		MoCatalogMoStoredProcedureDDL,
+		catalog.MoPropertyGraphsDDL,
+		catalog.MoPropertyGraphDependenciesDDL,
+		catalog.MoPropertyGraphGrantsDDL,
 		MoCatalogMoStagesDDL,
 		MoCatalogMoSessionsDDL,
 		MoCatalogMoConfigurationsDDL,
@@ -1106,6 +1120,9 @@ var (
 		`drop table if exists mo_catalog.mo_user_defined_function;`,
 		`drop table if exists mo_catalog.mo_function_revisions;`,
 		`drop table if exists mo_catalog.mo_stored_procedure;`,
+		`drop table if exists mo_catalog.mo_property_graph_grants;`,
+		`drop table if exists mo_catalog.mo_property_graph_dependencies;`,
+		`drop table if exists mo_catalog.mo_property_graphs;`,
 		`drop table if exists mo_catalog.mo_stages;`,
 		`drop view if exists mo_catalog.mo_sessions;`,
 		`drop view if exists mo_catalog.mo_configurations;`,
@@ -2322,6 +2339,7 @@ func getSqlForDeleteRole(roleId int64) []string {
 		fmt.Sprintf(deleteRoleFromMoUserGrantFormat, roleId),
 		fmt.Sprintf(deleteRoleFromMoRoleGrantFormat, roleId, roleId),
 		fmt.Sprintf(deleteRoleFromMoRolePrivsFormat, roleId),
+		fmt.Sprintf("delete from mo_catalog.mo_property_graph_grants where role_id = %d or grantor_role_id = %d;", roleId, roleId),
 	}
 }
 
@@ -2513,7 +2531,8 @@ const (
 )
 
 type privilege struct {
-	kind privilegeKind
+	hasGraphSelect bool // graph and base grants must be read at the authorization snapshot
+	kind           privilegeKind
 	// account: the privilege can be defined before constructing the plan.
 	// database: (do not need the database_id) the privilege can be defined before constructing the plan.
 	// table: need table id. the privilege can be defined after constructing the plan.
@@ -5508,6 +5527,10 @@ func doRevokePrivilege(ctx context.Context, ses FeSession, rp *tree.RevokePrivil
 		checkedPrivilegeTypes[i] = privType
 	}
 
+	if objType == objectTypePropertyGraph {
+		return updateGraphPrivileges(ctx, ses, bh, *rp.Level, verifiedRoles, false, false)
+	}
+
 	// step 2: decide the object type , the object id and the privilege_level
 	privLevel, objId, err := checkPrivilegeObjectTypeAndPrivilegeLevelWithLock(ctx, ses, bh, rp.ObjType, *rp.Level, true)
 	if err != nil {
@@ -5947,6 +5970,8 @@ func convertAstObjectTypeToObjectType(ctx context.Context, ot tree.ObjectType) (
 		objType = objectTypeTable
 	case tree.OBJECT_TYPE_VIEW:
 		objType = objectTypeView
+	case tree.OBJECT_TYPE_PROPERTY_GRAPH:
+		objType = objectTypePropertyGraph
 	case tree.OBJECT_TYPE_DATABASE:
 		objType = objectTypeDatabase
 	case tree.OBJECT_TYPE_ACCOUNT:
@@ -6167,6 +6192,12 @@ func checkPrivilegeObjectTypeAndPrivilegeLevelWithLock(
 
 // matchPrivilegeTypeWithObjectType matches the privilege type with the object type
 func matchPrivilegeTypeWithObjectType(ctx context.Context, privType PrivilegeType, objType objectType) error {
+	if objType == objectTypePropertyGraph {
+		if privType != PrivilegeTypeSelect {
+			return moerr.NewInvalidInput(ctx, "only SELECT can be granted on a property graph")
+		}
+		return nil
+	}
 	var err error
 	switch privType.Scope() {
 	case PrivilegeScopeSys, PrivilegeScopeAccount, PrivilegeScopeUser, PrivilegeScopeRole:
@@ -6295,6 +6326,10 @@ func doGrantPrivilege(ctx context.Context, ses FeSession, gp *tree.GrantPrivileg
 			return err
 		}
 		checkedPrivilegeTypes[i] = privType
+	}
+
+	if objType == objectTypePropertyGraph {
+		return updateGraphPrivileges(ctx, ses, bh, *gp.Level, verifiedRoles, true, gp.GrantOption)
 	}
 
 	// step 2: get obj_type, privilege_level
@@ -6941,6 +6976,10 @@ func determinePrivilegeSetOfStatement(stmt tree.Statement) *privilege {
 		typs = append(typs, PrivilegeTypeShowTables, PrivilegeTypeDatabaseAll, PrivilegeTypeDatabaseOwnership)
 		dbName, _, _, _ = showMetadataTarget(stmt)
 		canExecInRestricted = true
+	case *tree.ShowCreatePropertyGraph:
+		// The frontend checks the owner or graph SELECT against the row supplying the DDL.
+		objType = objectTypePropertyGraph
+		canExecInRestricted = true
 	case *tree.ShowCreateView, *tree.ShowCreateDatabase,
 		*tree.ShowCreatePublications:
 		objType = objectTypeDatabase
@@ -6965,6 +7004,17 @@ func determinePrivilegeSetOfStatement(stmt tree.Statement) *privilege {
 		if st.Name != nil {
 			dbName = string(st.Name.SchemaName)
 		}
+	case *tree.DropPropertyGraph:
+		objType = objectTypeNone
+		kind = privilegeKindSpecial
+		special = specialTagOwnerOfObject | specialTagAdmin
+		writeDatabaseAndTableDirectly = true
+		writeDatabaseTargets = append(writeDatabaseTargets, "")
+	case *tree.CreatePropertyGraph:
+		objType = objectTypeDatabase
+		typs = append(typs, PrivilegeTypeCreateObject, PrivilegeTypeDatabaseAll, PrivilegeTypeDatabaseOwnership)
+		writeDatabaseAndTableDirectly = true
+		writeDatabaseTargets = append(writeDatabaseTargets, "") // the current database
 	case *tree.CreateSequence:
 		objType = objectTypeDatabase
 		typs = append(typs, PrivilegeTypeDatabaseAll, PrivilegeTypeDatabaseOwnership)
@@ -7925,6 +7975,19 @@ func extractPrivilegeTipsAndInsertTarget(p *plan2.Plan) (privilegeTipsArray, *pl
 		return nil, nil, err
 	}
 	pts = append(pts, lockTips...)
+	for _, dep := range p.GetQuery().GetCatalogDependencies() {
+		var kind objectType
+		switch {
+		case plan2.IsPropertyGraphDependency(dep):
+			kind = objectTypePropertyGraph
+		case plan2.IsPropertyGraphSourceDependency(dep):
+			kind = objectTypeTable
+		default:
+			continue
+		}
+		pts = append(pts, privilegeTips{typ: PrivilegeTypeSelect, objType: kind,
+			databaseName: dep.SchemaName, tableName: dep.ObjName})
+	}
 	tips, err := appendLogicalViewPrivilegeTips(pts, p.GetQuery())
 	return tips, insertTarget, err
 }
@@ -8435,7 +8498,8 @@ func authenticateSelectLockReferences(ctx context.Context, ses *Session, q *plan
 func convertPrivilegeTipsToPrivilege(priv *privilege, arr privilegeTipsArray) {
 	// rewirte the privilege entries based on privilege tips
 	if priv.objectType() != objectTypeTable &&
-		priv.objectType() != objectTypeDatabase {
+		priv.objectType() != objectTypeDatabase &&
+		priv.objectType() != objectTypePropertyGraph {
 		return
 	}
 
@@ -8444,6 +8508,9 @@ func convertPrivilegeTipsToPrivilege(priv *privilege, arr privilegeTipsArray) {
 	// multi privileges take effect together
 	multiPrivs := make([]privilegeItem, 0, len(arr))
 	for _, tips := range arr {
+		if tips.objType == objectTypePropertyGraph {
+			priv.hasGraphSelect = true
+		}
 		multiPrivs = append(multiPrivs, privilegeItem{
 			privilegeTyp:          tips.typ,
 			objType:               tips.objType,
@@ -8714,7 +8781,7 @@ func newCompoundPrivilegeChecks(priv *privilege) map[*compoundEntry][]bool {
 		canCombine := true
 		for _, item := range entry.compound.items {
 			if item.privilegeTyp == PrivilegeTypeCanGrantRoleToOthersInCreateUser ||
-				(item.objType != objectTypeTable && item.objType != objectTypeView) {
+				(item.objType != objectTypeTable && item.objType != objectTypeView && item.objType != objectTypePropertyGraph) {
 				canCombine = false
 				break
 			}
@@ -8804,6 +8871,11 @@ func determineRoleSetHasPrivilegeSet(ctx context.Context, bh BackgroundExec, ses
 									return false, 0, err
 								}
 							}
+						}
+					} else if mi.objType == objectTypePropertyGraph {
+						yes, err = graphSelectForRole(ctx, bh, roleId, mi.tableName)
+						if err != nil {
+							return false, 0, err
 						}
 					} else {
 						tempEntry := privilegeEntriesMap[mi.privilegeTyp]
@@ -8963,6 +9035,8 @@ func determineUserHasPrivilegeSetWithSelectLockBatch(ctx context.Context, ses *S
 		return false, stats, err
 	}
 
+	// The relation privilege cache has no graph UUID or graph-grant version.
+	enableCache = enableCache && !priv.hasGraphSelect
 	tenant := ses.GetTenantInfo()
 	roleGrantNeedsCheck := activeRoleGrantNeedsCheck(tenant)
 	var roleGrantValid bool
@@ -9652,6 +9726,11 @@ func authenticateUserCanExecuteStatementWithObjectTypeAccountAndDatabase(ctx con
 	stats.Add(&delta)
 	if ok {
 		setDDLOwnerRoleFromPrivilege(ses, stmt, priv)
+		if st, isCreateGraph := stmt.(*tree.CreatePropertyGraph); isCreateGraph {
+			allowed, delta, err := determineUserHasPrivilegeSet(ctx, ses, graphCreateSourcePrivileges(ses.GetDatabaseName(), st))
+			stats.Add(&delta)
+			return allowed, stats, err
+		}
 	}
 
 	if st, isDropTable := stmt.(*tree.DropTable); isDropTable && len(st.Names) > 1 {
@@ -10627,6 +10706,9 @@ func getRoleSetThatPrivilegeGrantedToWGOScoped(
 	astObjType tree.ObjectType,
 	level tree.PrivilegeLevel,
 ) (*btree.Set[int64], error) {
+	if astObjType == tree.OBJECT_TYPE_PROPERTY_GRAPH {
+		return graphGrantOptionRoles(ctx, ses, bh, level)
+	}
 	scope := privType.Scope()
 	if scope == PrivilegeScopeDatabase && astObjType == tree.OBJECT_TYPE_DATABASE {
 		return getRoleSetThatDatabasePrivilegeGrantedToWGOScoped(ctx, ses, bh, privType, level)
@@ -11058,7 +11140,7 @@ func shouldExpandCurrentUserRolesForPrivilegeGrant(privType PrivilegeType, astOb
 	case PrivilegeScopeDatabase:
 		return astObjType == tree.OBJECT_TYPE_DATABASE
 	case PrivilegeScopeTable:
-		return astObjType == tree.OBJECT_TYPE_TABLE || astObjType == tree.OBJECT_TYPE_VIEW
+		return astObjType == tree.OBJECT_TYPE_TABLE || astObjType == tree.OBJECT_TYPE_VIEW || astObjType == tree.OBJECT_TYPE_PROPERTY_GRAPH
 	default:
 		return false
 	}
@@ -11309,9 +11391,17 @@ func authenticateUserCanExecuteStatementWithObjectTypeNone(ctx context.Context, 
 			return determineUserCanGrantPrivilegesToOthers(ctx, ses, g)
 		}
 
-		checkRevokePrivilege := func() (bool, error) {
-			// in the version 0.6, only the moAdmin and accountAdmin can revoke the privilege.
-			return tenant.IsAdminRole(), nil
+		checkRevokePrivilege := func(r *tree.RevokePrivilege) (bool, error) {
+			if tenant.IsAdminRole() {
+				return true, nil
+			}
+			if r.ObjType != tree.OBJECT_TYPE_PROPERTY_GRAPH {
+				return false, nil
+			}
+			// Graph REVOKE restricts the delete to this active grantor role.
+			valid, delta, err := validateActiveRoleGrantForAuthorization(ctx, ses)
+			stats.Add(&delta)
+			return valid, err
 		}
 
 		checkShowAccountsPrivilege := func() (bool, error) {
@@ -11343,6 +11433,12 @@ func authenticateUserCanExecuteStatementWithObjectTypeNone(ctx context.Context, 
 		}
 
 		switch gp := stmt.(type) {
+		case *tree.DropPropertyGraph:
+			// The DDL transaction checks ownership after it locks the target database.
+			if !verifyLightPrivilege(ses, "", priv.writeDatabaseAndTableDirectly, false, clusterTableNone) {
+				return false, stats, nil
+			}
+			return validateActiveRoleGrantForAuthorization(ctx, ses)
 		case *tree.Grant:
 			if gp.Typ == tree.GrantTypePrivilege {
 				yes, delta, err := checkGrantPrivilege(&gp.GrantPrivilege)
@@ -11356,7 +11452,7 @@ func authenticateUserCanExecuteStatementWithObjectTypeNone(ctx context.Context, 
 			}
 		case *tree.Revoke:
 			if gp.Typ == tree.RevokeTypePrivilege {
-				yes, err := checkRevokePrivilege()
+				yes, err := checkRevokePrivilege(&gp.RevokePrivilege)
 				return yes, stats, err
 			}
 		case *tree.GrantPrivilege:
@@ -11369,7 +11465,7 @@ func authenticateUserCanExecuteStatementWithObjectTypeNone(ctx context.Context, 
 				return yes, stats, nil
 			}
 		case *tree.RevokePrivilege:
-			yes, err := checkRevokePrivilege()
+			yes, err := checkRevokePrivilege(gp)
 			return yes, stats, err
 		case *tree.ShowAccounts:
 			yes, err := checkShowAccountsPrivilege()

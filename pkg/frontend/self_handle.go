@@ -17,8 +17,12 @@ package frontend
 import (
 	"context"
 
+	"github.com/matrixorigin/matrixone/pkg/defines"
+
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 )
@@ -398,6 +402,44 @@ func execInFrontend(ses *Session, execCtx *ExecCtx) (stats statistic.StatsArray,
 		if err = handleShowCcprSubscriptions(ses, execCtx, st); err != nil {
 			return
 		}
+	case *tree.CreatePropertyGraph:
+		lockProc := newCloneLockProcess(execCtx.reqCtx, ses, execCtx.proc.GetTxnOperator())
+		defer lockProc.Free()
+		if err := compile.LockPropertyGraphDDL(lockProc, ses.GetDatabaseName(), st); err != nil {
+			return stats, err
+		}
+		return stats, plan.CreateGraphInCatalog(ses.GetTxnCompileCtx(), ses.GetDatabaseName(), st, ses.GetTenantInfo().GetUserID())
+	case *tree.DropPropertyGraph:
+		lockProc := newCloneLockProcess(execCtx.reqCtx, ses, execCtx.proc.GetTxnOperator())
+		defer lockProc.Free()
+		if err := compile.LockPropertyGraphDDL(lockProc, ses.GetDatabaseName(), nil); err != nil {
+			return stats, err
+		}
+		return stats, plan.DropGraphFromCatalog(ses.GetTxnCompileCtx(), ses.GetDatabaseName(), st, func(ownerID uint32) bool {
+			return ses.skipGraphPrivilegeCheck() || ses.GetTenantInfo().ownsOrAdministersGraph(ownerID)
+		})
+	case *tree.ShowCreatePropertyGraph:
+		ddl, err := plan.ShowCreateGraph(ses.GetTxnCompileCtx(), ses.GetDatabaseName(), string(st.Name))
+		if err != nil {
+			return stats, err
+		}
+		allowed, stats, err := authenticateShowCreateGraph(execCtx.reqCtx, ses, ddl)
+		if err != nil {
+			return stats, err
+		}
+		if !allowed {
+			return stats, moerr.NewInternalError(execCtx.reqCtx, "do not have privilege to execute the statement")
+		}
+		mrs := ses.GetMysqlResultSet()
+		for _, name := range []string{"Property Graph", "Create Property Graph"} {
+			col := new(MysqlColumn)
+			col.SetName(name)
+			col.SetColumnType(defines.MYSQL_TYPE_VAR_STRING)
+			mrs.AddColumn(col)
+		}
+		mrs.AddRow([]interface{}{string(st.Name), ddl.SQL})
+		// Saved SHOW results do not carry the graph UUID needed to check a later reader.
+		return stats, nil
 	case *tree.CreateStage:
 		ses.EnterFPrint(FPCreateStage)
 		defer ses.ExitFPrint(FPCreateStage)

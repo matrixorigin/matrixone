@@ -1298,6 +1298,24 @@ var (
 		"`IS_GRANTABLE` varchar(3) NOT NULL DEFAULT ''" +
 		")"
 
+	// Graph grants are made by and to roles in MatrixOne. The enabled role
+	// closure covers both sides of the grant. PUBLIC grants are visible to all.
+	InformationSchemaPGPropertyGraphPrivilegesDDL = "CREATE VIEW information_schema.`PG_PROPERTY_GRAPH_PRIVILEGES` AS " +
+		"WITH enabled(role_id) AS (SELECT role_id FROM mo_current_roles() role_closure) " +
+		"SELECT grantor.role_name AS `GRANTOR`, " +
+		"CASE WHEN grantee.role_name = 'public' THEN 'PUBLIC' ELSE grantee.role_name END AS `GRANTEE`, " +
+		"CAST('def' AS varchar(512)) AS `PROPERTY_GRAPH_CATALOG`, db.datname AS `PROPERTY_GRAPH_SCHEMA`, " +
+		"CAST(pg.graph_name AS varchar(1024)) AS `PROPERTY_GRAPH_NAME`, " +
+		"CAST('SELECT' AS varchar(6)) AS `PRIVILEGE_TYPE`, " +
+		"CAST(CASE WHEN g.with_grant_option THEN 'YES' ELSE 'NO' END AS varchar(3)) AS `IS_GRANTABLE` " +
+		"FROM mo_catalog.mo_property_graph_grants g " +
+		"JOIN mo_catalog.mo_property_graphs pg ON pg.graph_id = g.graph_id " +
+		"JOIN mo_catalog.mo_database db ON db.dat_id = pg.database_id AND db.account_id = current_account_id() " +
+		"JOIN mo_catalog.mo_role grantor ON grantor.role_id = g.grantor_role_id " +
+		"JOIN mo_catalog.mo_role grantee ON grantee.role_id = g.role_id " +
+		"WHERE grantee.role_name = 'public' OR g.role_id IN (SELECT role_id FROM enabled) " +
+		"OR g.grantor_role_id IN (SELECT role_id FROM enabled)"
+
 	InformationSchemaTablePrivilegesDDL = "CREATE VIEW information_schema.`TABLE_PRIVILEGES` AS " +
 		informationSchemaMetadataVisibilityCTE() +
 		", __mo_can_inspect_all_table_grants AS (" +

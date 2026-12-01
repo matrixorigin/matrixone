@@ -65,6 +65,7 @@ var (
 		InformationSchemaKeywordsDDL,
 		InformationSchemaSchemaPrivilegesDDL,
 		InformationSchemaTablePrivilegesDDL,
+		InformationSchemaPGPropertyGraphPrivilegesDDL,
 		InformationSchemaColumnPrivilegesDDL,
 		InformationSchemaCollationsDDL,
 		InformationSchemaCollationsData,
