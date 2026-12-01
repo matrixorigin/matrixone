@@ -82,28 +82,3 @@ func TestSortedDList(t *testing.T) {
 	l.Insert(3)
 	checkDList(t, l, 3)
 }
-
-type slNode struct {
-	SSLLNode
-	id int
-}
-
-func TestSSLL(t *testing.T) {
-	head := NewSSLLNode()
-	ids := func() (ids []int) {
-		for n := head.GetNext(); n != nil; n = n.GetNext() {
-			ids = append(ids, n.(*slNode).id)
-		}
-		return
-	}
-	require.Nil(t, head.ReleaseNextNode())
-	one, two := &slNode{id: 1}, &slNode{id: 2}
-	head.Insert(one)
-	head.Insert(two)
-	one.Insert(&slNode{id: 3})
-	require.Equal(t, []int{2, 1, 3}, ids())
-	require.Equal(t, ISSLLNode(one), two.ReleaseNextNode())
-	require.Equal(t, []int{2, 3}, ids())
-	two.SetNext(nil)
-	require.Equal(t, []int{2}, ids())
-}

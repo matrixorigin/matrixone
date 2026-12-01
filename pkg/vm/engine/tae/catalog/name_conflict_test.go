@@ -158,7 +158,7 @@ func TestRenameUndoNodeIdentity(t *testing.T) {
 	removed, _ := list.deleteNode(1, old, nil)
 	require.Nil(t, removed)
 	require.Error(t, list.restoreNode(old))
-	require.Equal(t, newer, list.GetNext())
+	require.Equal(t, newer, list.nodes[0])
 	list.deleteNode(1, newer, nil)
 	require.NoError(t, list.restoreNode(old))
 	require.NoError(t, list.restoreNode(old), "repeated restore cannot duplicate identity")
