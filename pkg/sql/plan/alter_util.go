@@ -15,13 +15,13 @@
 package plan
 
 import (
-	"strings"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 )
 
 // FindColumn finds column in cols by name.
 func FindColumn(cols []*ColDef, name string) *ColDef {
 	for _, col := range cols {
-		if strings.EqualFold(col.Name, name) {
+		if sqlcompat.EqualFold(col.Name, name) {
 			return col
 		}
 	}

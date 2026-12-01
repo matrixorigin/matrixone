@@ -21,6 +21,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 )
 
 func dmlReplacementColumnIndexes(
@@ -35,7 +36,7 @@ func dmlReplacementColumnIndexes(
 	if len(bat.Attrs) == len(bat.Vecs) {
 		positions := make(map[string]int, len(bat.Attrs))
 		for idx, attr := range bat.Attrs {
-			key := strings.ToLower(strings.TrimSpace(attr))
+			key := sqlcompat.ToLower(strings.TrimSpace(attr))
 			if key == "" {
 				continue
 			}
@@ -46,7 +47,7 @@ func dmlReplacementColumnIndexes(
 		out := make([]int, len(attrs))
 		matched := true
 		for idx, attr := range attrs {
-			pos, ok := positions[strings.ToLower(strings.TrimSpace(attr))]
+			pos, ok := positions[sqlcompat.ToLower(strings.TrimSpace(attr))]
 			if !ok {
 				matched = false
 				break

@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
@@ -327,7 +328,7 @@ func (l *Lexer) alterAccountConfigPhraseAhead() bool {
 
 func (l *Lexer) GetDbOrTblName(origin string) string {
 	if l.lower == 1 {
-		return strings.ToLower(origin)
+		return sqlcompat.ToLower(origin)
 	}
 	return origin
 }

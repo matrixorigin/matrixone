@@ -46,6 +46,7 @@ import (
 
 	"github.com/RoaringBitmap/roaring/v2"
 	hll "github.com/axiomhq/hyperloglog"
+	flatev2 "github.com/klauspost/compress/flate"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/system"
@@ -55,6 +56,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/datalink"
 	"github.com/matrixorigin/matrixone/pkg/geo"
+	sqlflate "github.com/matrixorigin/matrixone/pkg/internal/sqlcompat/flate"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	lockpb "github.com/matrixorigin/matrixone/pkg/pb/lock"
@@ -6016,70 +6018,89 @@ func VecFromBase64[T types.ArrayElement](parameters []*vector.Vector, result vec
 	return nil
 }
 
-// Compress: COMPRESS(string) - Compresses a string using zlib compression
-// MySQL format: 4-byte length (little-endian) + compressed data
+type sqlDeflateWriter interface {
+	io.WriteCloser
+	Reset(io.Writer)
+}
+
+// Compress preserves the bytes produced by released 4.2 expressions.
 func Compress(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	source := vector.GenerateFunctionStrParameter(parameters[0])
-	rs := vector.MustFunctionResult[types.Varlena](result)
+	return compressVector(parameters, result, proc, length, selectList, math.MaxUint32, func(dst io.Writer) (sqlDeflateWriter, error) {
+		return sqlflate.NewWriter(dst, sqlflate.DefaultCompression)
+	})
+}
 
-	rowCount := uint64(length)
-	for i := uint64(0); i < rowCount; i++ {
-		if selectList != nil && selectList.Contains(i) {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
+// CompressV2 binds the pinned level-6 encoder directly, independently of the Go toolchain.
+func CompressV2(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	return compressVector(parameters, result, proc, length, selectList, types.MaxBlobLen, func(dst io.Writer) (sqlDeflateWriter, error) {
+		return flatev2.NewWriter(dst, 6)
+	})
+}
+
+func compressVector(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList, maxInput int64, newWriter func(io.Writer) (sqlDeflateWriter, error)) error {
+	var buf bytes.Buffer
+	var writer sqlDeflateWriter
+	return opUnaryBytesToBytesWithNullOnError(parameters, result, proc, length, func(data []byte) ([]byte, error) {
+		if int64(len(data)) > maxInput {
+			return nil, io.ErrShortBuffer
 		}
-
-		data, null := source.GetStrValue(i)
-		if null {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
+		buf.Reset()
+		var header [4]byte
+		binary.LittleEndian.PutUint32(header[:], uint32(len(data)))
+		buf.Write(header[:])
+		if writer == nil {
+			var err error
+			writer, err = newWriter(&buf)
+			if err != nil {
+				return nil, err
 			}
-			continue
+		} else {
+			writer.Reset(&buf)
 		}
+		if _, err := writer.Write(data); err != nil {
+			return nil, err
+		}
+		if err := writer.Close(); err != nil {
+			return nil, err
+		}
+		return buf.Bytes(), nil
+	}, selectList)
+}
 
-		// Compress using zlib (flate)
-		var buf bytes.Buffer
-		writer, err := flate.NewWriter(&buf, flate.DefaultCompression)
+// UncompressV2 reads a complete V1 or V2 stream into a binary SQL value.
+func UncompressV2(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	var src bytes.Reader
+	var dst bytes.Buffer
+	var reader io.ReadCloser
+	defer func() {
+		if reader != nil {
+			_ = reader.Close()
+		}
+	}()
+	return opUnaryBytesToBytesWithNullOnError(parameters, result, proc, length, func(data []byte) ([]byte, error) {
+		if len(data) < 5 {
+			return nil, io.ErrUnexpectedEOF
+		}
+		size := int64(binary.LittleEndian.Uint32(data))
+		if size > types.MaxBlobLen {
+			return nil, io.ErrShortBuffer
+		}
+		src.Reset(data[4:])
+		if reader == nil {
+			reader = flate.NewReader(&src)
+		} else if err := reader.(flate.Resetter).Reset(&src, nil); err != nil {
+			return nil, err
+		}
+		dst.Reset()
+		n, err := dst.ReadFrom(io.LimitReader(reader, size+1))
 		if err != nil {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
+			return nil, err
 		}
-
-		_, err = writer.Write(data)
-		if err != nil {
-			writer.Close()
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
+		if n != size || src.Len() != 0 {
+			return nil, io.ErrUnexpectedEOF
 		}
-
-		err = writer.Close()
-		if err != nil {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		compressed := buf.Bytes()
-
-		// MySQL format: 4-byte length (little-endian) + compressed data
-		originalLen := uint32(len(data))
-		result := make([]byte, 4+len(compressed))
-		binary.LittleEndian.PutUint32(result[0:4], originalLen)
-		copy(result[4:], compressed)
-
-		if err := rs.AppendBytes(result, false); err != nil {
-			return err
-		}
-	}
-
-	return nil
+		return dst.Bytes(), nil
+	}, selectList)
 }
 
 // Uncompress: UNCOMPRESS(string) - Uncompresses a string compressed by COMPRESS()

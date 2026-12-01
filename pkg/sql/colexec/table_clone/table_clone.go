@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -28,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/incrservice"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
@@ -500,7 +500,7 @@ func (tc *TableClone) updateDstAutoIncrColumns(
 	}
 
 	for key, rel := range tc.dstIdxRel {
-		state, ok := tc.Ctx.IndexAutoIncrStates[strings.ToLower(key)]
+		state, ok := tc.Ctx.IndexAutoIncrStates[sqlcompat.ToLower(key)]
 		if !ok {
 			continue
 		}
@@ -539,7 +539,7 @@ func updateRelationAutoIncrement(
 
 	if !separateUserColumns {
 		for _, col := range incrservice.GetAutoColumnFromDef(def) {
-			name := strings.ToLower(col.ColName)
+			name := sqlcompat.ToLower(col.ColName)
 			if err := setOffset(col, max(state.MaxValues[name], state.Offsets[name])); err != nil {
 				return err
 			}

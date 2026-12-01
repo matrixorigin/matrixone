@@ -28,6 +28,7 @@ import (
 
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/config"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/iscp"
 	"github.com/matrixorigin/matrixone/pkg/pb/task"
 
@@ -1594,7 +1595,7 @@ func (s *Scope) createTable(c *Compile, clone *table_clone.TableCloneCtx) error 
 		var colNameToId = make(map[string]uint64)
 		for _, def := range newTableDef {
 			if attr, ok := def.(*engine.AttributeDef); ok {
-				colNameToId[strings.ToLower(attr.Attr.Name)] = attr.Attr.ID
+				colNameToId[sqlcompat.ToLower(attr.Attr.Name)] = attr.Attr.ID
 			}
 		}
 		//old colId -> colName
@@ -1746,7 +1747,7 @@ func (s *Scope) createTable(c *Compile, clone *table_clone.TableCloneCtx) error 
 		var colNameToId = make(map[string]uint64)
 		for _, def := range newTableDef {
 			if attr, ok := def.(*engine.AttributeDef); ok {
-				colNameToId[strings.ToLower(attr.Attr.Name)] = attr.Attr.ID
+				colNameToId[sqlcompat.ToLower(attr.Attr.Name)] = attr.Attr.ID
 			}
 		}
 		//1.1 update the column id of the column names in this table.
@@ -6281,8 +6282,8 @@ func (c *Compile) checkPitrGranularity(
 
 	for _, pt := range pts.Pts {
 		// normalize names to lowercase to match stored mo_pitr values
-		dbNameLower := strings.ToLower(pt.Source.Database)
-		tblNameLower := strings.ToLower(pt.Source.Table)
+		dbNameLower := sqlcompat.ToLower(pt.Source.Database)
+		tblNameLower := sqlcompat.ToLower(pt.Source.Table)
 		isAccountPattern := pt.Source.Database == cdc.CDCPitrGranularity_All && pt.Source.Table == cdc.CDCPitrGranularity_All
 		// helper to run query and evaluate requirement
 		checkQuery := func(q string) (bool, error) {
@@ -6325,7 +6326,7 @@ func (c *Compile) checkPitrGranularity(
 		// allow a database-level PITR of the current database to satisfy the requirement.
 		if isAccountPattern {
 			if c.db != "" {
-				if ok, err := checkDBByName(strings.ToLower(c.db)); err != nil {
+				if ok, err := checkDBByName(sqlcompat.ToLower(c.db)); err != nil {
 					return err
 				} else if ok {
 					continue

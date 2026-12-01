@@ -4,6 +4,8 @@
 # - Binary is built inside container using local make build
 # - Much faster iteration cycle for development
 
+FROM golang:1.27.1-bookworm AS go-toolchain
+
 FROM matrixorigin/golang:1.26.4-ubuntu22.04-matrixone-native-1
 
 # Install build dependencies and runtime libraries
@@ -17,9 +19,12 @@ RUN apt-get update && apt-get install -y \
     libomp5 \
     && rm -rf /var/lib/apt/lists/*
 
+RUN rm -rf /usr/local/go
+COPY --from=go-toolchain /usr/local/go /usr/local/go
+
 # Set working directory
 WORKDIR /matrixone
-ENV GOWORK=off
+ENV GOWORK=off GOTOOLCHAIN=local
 
 # Pre-download dependencies (this layer is cached).
 # Copy only go.mod and go.sum first for better caching

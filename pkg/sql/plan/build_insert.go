@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	icebergapi "github.com/matrixorigin/matrixone/pkg/iceberg/api"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
@@ -218,7 +219,7 @@ func icebergStaticPartitionTuple(ctx context.Context, values tree.PartitionValue
 		if name == "" {
 			return nil, moerr.NewInvalidInput(ctx, "Iceberg INSERT OVERWRITE PARTITION requires a non-empty partition field name")
 		}
-		key := strings.ToLower(name)
+		key := sqlcompat.ToLower(name)
 		if _, found := partition[key]; found {
 			return nil, moerr.NewInvalidInputf(ctx, "duplicate Iceberg INSERT OVERWRITE PARTITION field: %s", name)
 		}
@@ -337,7 +338,7 @@ func getInsertColsFromStmt(ctx context.Context, stmt *tree.Insert, tableDef *Tab
 		}
 	} else {
 		for _, column := range stmt.Columns {
-			colName := strings.ToLower(string(column))
+			colName := sqlcompat.ToLower(string(column))
 			if _, ok := colToIdx[colName]; !ok {
 				return nil, moerr.NewBadFieldError(ctx, colName, tableDef.Name)
 			}

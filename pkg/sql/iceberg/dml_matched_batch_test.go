@@ -183,6 +183,11 @@ func TestDMLMatchedBatchColumnHelpersCoverTypesAndErrors(t *testing.T) {
 	if err != nil || indexes[0] != 1 || indexes[1] != 0 {
 		t.Fatalf("name-based replacement indexes failed indexes=%v err=%v", indexes, err)
 	}
+	named := &batch.Batch{Attrs: []string{"Ɤ", "ɤ"}, Vecs: bat.Vecs[:2]}
+	indexes, err = dmlReplacementColumnIndexes(ctx, named, []string{"ɤ", "Ɤ"}, nil)
+	if err != nil || len(indexes) != 2 || indexes[0] != 1 || indexes[1] != 0 {
+		t.Fatalf("distinct column names lost their positions: %v, %v", indexes, err)
+	}
 	fallbackBatch := batch.NewWithSize(2)
 	fallbackBatch.Vecs[0] = bat.Vecs[2]
 	fallbackBatch.Vecs[1] = bat.Vecs[0]

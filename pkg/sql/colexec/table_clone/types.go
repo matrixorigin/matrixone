@@ -16,11 +16,11 @@ package table_clone
 
 import (
 	"context"
-	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/incrservice"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -66,11 +66,11 @@ func (tc *TableCloneCtx) MainAutoIncrementState() AutoIncrementState {
 func (s AutoIncrementState) MainColumns(def *plan.TableDef, lowerBound uint64) []incrservice.AutoColumn {
 	columns := incrservice.GetUserAutoColumnFromDef(def)
 	for i := range columns {
-		name := strings.ToLower(columns[i].ColName)
+		name := sqlcompat.ToLower(columns[i].ColName)
 		columns[i].Offset = max(lowerBound, s.MaxValues[name], s.Offsets[name])
 	}
 	for _, col := range incrservice.GetInternalAutoColumnFromDef(def) {
-		if offset, ok := s.Offsets[strings.ToLower(col.ColName)]; ok {
+		if offset, ok := s.Offsets[sqlcompat.ToLower(col.ColName)]; ok {
 			col.Offset = offset
 			columns = append(columns, col)
 		}

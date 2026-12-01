@@ -24,6 +24,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -4761,6 +4762,44 @@ func TestUnhex(t *testing.T) {
 		s, info := fcTC.Run()
 		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
 	}
+}
+
+// Stored generated keys can depend on every bit of the V2 stream. A dependency
+// update needs an explicit review of its encoder, even if it still decompresses.
+func TestCompressV2EncoderVersion(t *testing.T) {
+	info, ok := debug.ReadBuildInfo()
+	require.True(t, ok)
+	for _, dep := range info.Deps {
+		if dep.Path == "github.com/klauspost/compress" {
+			require.Equal(t, "v1.18.7", dep.Version)
+			require.Nil(t, dep.Replace)
+			return
+		}
+	}
+	t.Fatal("could not identify the COMPRESS_V2 encoder")
+}
+
+func TestUncompressV2InvalidRows(t *testing.T) {
+	valid, err := hex.DecodeString("2800000072241200020000ffff")
+	require.NoError(t, err)
+	small := string(valid)
+	original := strings.Repeat("A", 40)
+	// Valid rows must still decode after an error or NULL in the same vector.
+	values := []string{
+		small, "", small[:len(small)-1], small + "x", "\x27" + small[1:],
+		"\x29" + small[1:], "\xff\xff\xff\xff" + small[4:], "", small,
+	}
+	blob := types.T_blob.ToType()
+	proc := testutil.NewProcess(t)
+	tc := NewFunctionTestCase(proc,
+		[]FunctionTestInput{NewFunctionTestInput(blob, values, []bool{false, true})},
+		NewFunctionTestResult(blob, false, []string{original, "", "", "", "", "", "", "", original},
+			[]bool{false, true, true, true, true, true, true, true, false}),
+		UncompressV2)
+	defer tc.parameters[0].Free(proc.Mp())
+	defer tc.result.Free()
+	ok, msg := tc.Run()
+	require.True(t, ok, msg)
 }
 
 // ToBase64

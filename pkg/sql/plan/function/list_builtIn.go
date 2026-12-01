@@ -76,6 +76,26 @@ func wkbConstructor(id int, fn executeLogicOfOverload) FuncNew {
 	}
 }
 
+// compressionBuiltin preserves the overload IDs used by stored COMPRESS expressions.
+func compressionBuiltin(id int, fn executeLogicOfOverload) FuncNew {
+	overloads := make([]overload, 0, 4)
+	for i, typ := range [...]types.T{types.T_varchar, types.T_char, types.T_text, types.T_blob} {
+		overloads = append(overloads, overload{
+			overloadId: i,
+			args:       []types.T{typ},
+			retType:    func([]types.Type) types.Type { return types.T_blob.ToType() },
+			newOp:      func() executeLogicOfOverload { return fn },
+		})
+	}
+	return FuncNew{
+		functionId: id,
+		class:      plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    fixedTypeMatch,
+		Overloads:  overloads,
+	}
+}
+
 var supportedStringBuiltIns = []FuncNew{
 	// function `ascii`
 	{
@@ -3377,56 +3397,9 @@ var supportedStringBuiltIns = []FuncNew{
 		},
 	},
 
-	// compress
-	{
-		functionId: COMPRESS,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_varchar},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_blob.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return Compress
-				},
-			},
-			{
-				overloadId: 1,
-				args:       []types.T{types.T_char},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_blob.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return Compress
-				},
-			},
-			{
-				overloadId: 2,
-				args:       []types.T{types.T_text},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_blob.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return Compress
-				},
-			},
-			{
-				overloadId: 3,
-				args:       []types.T{types.T_blob},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_blob.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return Compress
-				},
-			},
-		},
-	},
+	compressionBuiltin(COMPRESS, Compress),
+	compressionBuiltin(COMPRESS_V2, CompressV2),
+	compressionBuiltin(UNCOMPRESS_V2, UncompressV2),
 
 	// uncompress
 	{

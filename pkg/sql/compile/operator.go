@@ -35,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	icebergapi "github.com/matrixorigin/matrixone/pkg/iceberg/api"
 	"github.com/matrixorigin/matrixone/pkg/incrservice"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
@@ -2607,7 +2608,7 @@ func constructTableClone(
 				return nil, err
 			}
 			if len(state.Offsets) > 0 {
-				metaCopy.Ctx.IndexAutoIncrStates[strings.ToLower(table.stateKey)] = state
+				metaCopy.Ctx.IndexAutoIncrStates[sqlcompat.ToLower(table.stateKey)] = state
 			}
 		}
 	}
@@ -2701,7 +2702,7 @@ func mapCloneIndexAutoIncrementTables(
 		if tableDef == nil {
 			continue
 		}
-		dstTableByName[strings.ToLower(tableDef.Name)] = tableDef
+		dstTableByName[sqlcompat.ToLower(tableDef.Name)] = tableDef
 	}
 
 	result := make([]cloneIndexAutoIncrementTable, 0, len(srcDef.Indexes))
@@ -2713,7 +2714,7 @@ func mapCloneIndexAutoIncrementTables(
 		if dstIndex == nil {
 			continue
 		}
-		dstTableDef := dstTableByName[strings.ToLower(dstIndex.IndexTableName)]
+		dstTableDef := dstTableByName[sqlcompat.ToLower(dstIndex.IndexTableName)]
 		if dstTableDef == nil || len(incrservice.GetAutoColumnFromDef(dstTableDef)) == 0 {
 			continue
 		}
@@ -2730,7 +2731,7 @@ func cloneIndexTableKey(index *plan.IndexDef) string {
 	if index == nil {
 		return ""
 	}
-	return strings.ToLower(index.IndexName) + "\x00" + strings.ToLower(index.IndexAlgoTableType)
+	return sqlcompat.ToLower(index.IndexName) + "\x00" + strings.ToLower(index.IndexAlgoTableType)
 }
 
 func (c *Compile) readClonePartitionIndexAutoIncrementTables(
@@ -2743,7 +2744,7 @@ func (c *Compile) readClonePartitionIndexAutoIncrementTables(
 	}
 	destinationKeyBySource := make(map[string]string, len(mapped))
 	for _, table := range mapped {
-		destinationKeyBySource[strings.ToLower(table.sourceKey)] = table.stateKey
+		destinationKeyBySource[sqlcompat.ToLower(table.sourceKey)] = table.stateKey
 	}
 	hint := ""
 	if clonePlan.ScanSnapshot != nil && clonePlan.ScanSnapshot.TS != nil {
@@ -2778,7 +2779,7 @@ func (c *Compile) readClonePartitionIndexAutoIncrementTables(
 			tableNames := executor.GetStringRows(cols[3])
 			for i := 0; i < rows; i++ {
 				sourceKey := indexNames[i] + "." + tableTypes[i]
-				destinationKey, ok := destinationKeyBySource[strings.ToLower(sourceKey)]
+				destinationKey, ok := destinationKeyBySource[sqlcompat.ToLower(sourceKey)]
 				if !ok {
 					continue
 				}
@@ -2831,7 +2832,7 @@ func (c *Compile) readCloneIndexAutoIncrementState(
 			names := executor.GetStringRows(cols[0])
 			offsets := executor.GetFixedRows[uint64](cols[1])
 			for i := 0; i < rows; i++ {
-				key := strings.ToLower(names[i])
+				key := sqlcompat.ToLower(names[i])
 				sourceColNames[key] = names[i]
 				state.Offsets[key] = offsets[i]
 			}
@@ -2893,7 +2894,7 @@ func mapCloneAutoIncrColumns(src, dst *plan.TableDef, sameColumnIDSpace bool) ma
 	}
 	for _, col := range dst.Cols {
 		dstByID[col.ColId] = append(dstByID[col.ColId], col)
-		dstByName[strings.ToLower(col.Name)] = col
+		dstByName[sqlcompat.ToLower(col.Name)] = col
 	}
 
 	for idx, srcCol := range src.Cols {
@@ -2912,10 +2913,10 @@ func mapCloneAutoIncrColumns(src, dst *plan.TableDef, sameColumnIDSpace bool) ma
 		} else {
 			// Fresh CREATE plans use a different column-ID coordinate system,
 			// so the cloned name is the stable identity.
-			dstCol = dstByName[strings.ToLower(srcCol.Name)]
+			dstCol = dstByName[sqlcompat.ToLower(srcCol.Name)]
 		}
 		if dstCol != nil && dstCol.Typ.AutoIncr {
-			result[int32(idx)] = strings.ToLower(dstCol.Name)
+			result[int32(idx)] = sqlcompat.ToLower(dstCol.Name)
 		}
 	}
 	return result

@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -123,7 +124,7 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 			tmpScope, scopeOK := b.GetContext().Value(defines.VarScopeKey{}).(*[]map[string]interface{})
 			typeScopes, typeScopeOK := b.GetContext().Value(defines.VarScopeTypeKey{}).(*[]map[string]plan.Type)
 			if scopeOK && tmpScope != nil {
-				name := strings.ToLower(exprImpl.ColName())
+				name := sqlcompat.ToLower(exprImpl.ColName())
 				for i := len(*tmpScope) - 1; i >= 0; i-- {
 					curScope := (*tmpScope)[i]
 					if _, ok := curScope[name]; ok {
@@ -1370,7 +1371,7 @@ func numericScalarVisibleCtes(owner *tree.Select, inherited map[string]*tree.CTE
 		visible[name] = cte
 	}
 	for _, cte := range owner.With.CTEs {
-		visible[strings.ToLower(string(cte.Name.Alias))] = cte
+		visible[sqlcompat.ToLower(string(cte.Name.Alias))] = cte
 	}
 	return visible
 }
@@ -1406,10 +1407,10 @@ func (b *baseBinder) numericScalarSources(
 	sources := make([]numericScalarSource, len(infos))
 	ctes = numericScalarVisibleCtes(owner, ctes)
 	for i := range infos {
-		sources[i].alias = strings.ToLower(infos[i].alias)
-		sources[i].name = strings.ToLower(infos[i].sourceName)
+		sources[i].alias = sqlcompat.ToLower(infos[i].alias)
+		sources[i].name = sqlcompat.ToLower(infos[i].sourceName)
 		if infos[i].source == nil && infos[i].sourceSchema == "" {
-			if cte := ctes[strings.ToLower(infos[i].sourceName)]; cte != nil {
+			if cte := ctes[sqlcompat.ToLower(infos[i].sourceName)]; cte != nil {
 				infos[i].source, infos[i].aliasCols = numericScalarCteSource(cte, infos[i].aliasCols)
 			} else {
 				infos[i].source, infos[i].aliasCols = numericProjectionCteSource(
@@ -1434,7 +1435,7 @@ func (b *baseBinder) numericScalarSources(
 				continue
 			}
 			for _, col := range cols {
-				sources[i].cols = append(sources[i].cols, strings.ToLower(col.Name))
+				sources[i].cols = append(sources[i].cols, sqlcompat.ToLower(col.Name))
 				sources[i].types = append(sources[i].types, numericAstTypedOperand(col.Typ))
 			}
 			sources[i].known = true
@@ -1447,7 +1448,7 @@ func (b *baseBinder) numericScalarSources(
 			continue
 		}
 		for pos := range infos[i].aliasCols {
-			sources[i].cols[pos] = strings.ToLower(string(infos[i].aliasCols[pos]))
+			sources[i].cols[pos] = sqlcompat.ToLower(string(infos[i].aliasCols[pos]))
 		}
 	}
 	return sources, true
@@ -1511,9 +1512,9 @@ func (b *baseBinder) numericScalarStatementOutputs(
 			}
 			col := ""
 			if selectExpr.As != nil && !selectExpr.As.Empty() {
-				col = strings.ToLower(selectExpr.As.Origin())
+				col = sqlcompat.ToLower(selectExpr.As.Origin())
 			} else if name, ok := selectExpr.Expr.(*tree.UnresolvedName); ok {
-				col = strings.ToLower(name.ColName())
+				col = sqlcompat.ToLower(name.ColName())
 			}
 			scan, err := b.numericAstTypesInternal(
 				selectExpr.Expr,
@@ -1639,8 +1640,8 @@ func resolveNumericScalarColumn(
 	sources []numericScalarSource,
 	name *tree.UnresolvedName,
 ) (numericAstTypeScan, bool) {
-	column := strings.ToLower(name.ColName())
-	table := strings.ToLower(name.TblName())
+	column := sqlcompat.ToLower(name.ColName())
+	table := sqlcompat.ToLower(name.TblName())
 	found := false
 	var result numericAstTypeScan
 	for _, source := range sources {
