@@ -16,14 +16,15 @@ package catalog
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/util/stack"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 )
 
@@ -56,8 +57,8 @@ func (be *BaseEntryImpl[T]) String() string {
 	return be.StringLocked()
 }
 
-func (be *BaseEntryImpl[T]) PPStringLocked(level common.PPLevel, depth int, prefix string) string {
-	s := fmt.Sprintf("%s%s%s", common.RepeatStr("\t", depth), prefix, be.StringLocked())
+func (be *BaseEntryImpl[T]) PPStringLocked(level model.PPLevel, depth int, prefix string) string {
+	s := fmt.Sprintf("%s%s%s", strings.Repeat("\t", depth+1), prefix, be.StringLocked())
 	return s
 }
 

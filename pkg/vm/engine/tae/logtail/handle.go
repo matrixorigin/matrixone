@@ -73,6 +73,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/docker/go-units"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -80,8 +81,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"go.uber.org/zap"
@@ -115,7 +116,7 @@ func HandleSyncLogTailReq(
 				zap.Bool("can-retry", canRetry),
 				zap.Error(err),
 				zap.String("scanReport", operator.Report()),
-				zap.String("respSize", common.HumanReadableBytes(resp.ProtoSize())),
+				zap.String("respSize", units.BytesSize(float64(resp.ProtoSize()))),
 				zap.Int("entries", len(resp.Commands)),
 				zap.String("ckp", resp.CkpLocation),
 			)
@@ -214,8 +215,8 @@ func NewTableLogtailRespBuilder(ctx context.Context, ckp string, start, end type
 
 	b.dataInsBatches = make(map[uint32]*batch.BatchWithDeletes)
 	b.dataDelBatches = make(map[uint32]*batch.BatchWithDeletes)
-	b.dataMetaBatch = makeRespBatchFromSchema(ObjectInfoSchema, common.LogtailAllocator)
-	b.tombstoneMetaBatch = makeRespBatchFromSchema(ObjectInfoSchema, common.LogtailAllocator)
+	b.dataMetaBatch = makeRespBatchFromSchema(ObjectInfoSchema, engine.LogtailAllocator)
+	b.tombstoneMetaBatch = makeRespBatchFromSchema(ObjectInfoSchema, engine.LogtailAllocator)
 	return b
 }
 
@@ -277,7 +278,7 @@ func (b *TableLogtailRespBuilder) visitObjData(e *catalog.ObjectEntry) error {
 	} else {
 		destBatches = b.dataInsBatches
 	}
-	return tables.RangeScanInMemoryByObject(b.ctx, e, destBatches, b.start, b.end, common.LogtailAllocator)
+	return tables.RangeScanInMemoryByObject(b.ctx, e, destBatches, b.start, b.end, engine.LogtailAllocator)
 }
 
 func visitObject(batch *batch.BatchWithDeletes, entry *catalog.ObjectEntry, txnMVCCNode *txnbase.TxnMVCCNode, create bool, push bool, committs types.TS) error {

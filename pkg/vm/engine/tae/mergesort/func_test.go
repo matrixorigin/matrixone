@@ -22,7 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/mocks"
 	"github.com/stretchr/testify/require"
 )
@@ -50,7 +50,7 @@ func TestReshapeBatches(t *testing.T) {
 	for i := range fromLayout {
 		batches[i] = batch.NewBatchWithDeletes(0)
 		for j := 0; j < batchSize; j++ {
-			vec := vector.NewVec(types.T_int32.ToType(), common.DefaultAllocator)
+			vec := vector.NewVec(types.T_int32.ToType(), engine.DefaultAllocator)
 			for k := uint32(0); k < fromLayout[i]; k++ {
 				vec.MustAppendValue(int32(k), false)
 			}

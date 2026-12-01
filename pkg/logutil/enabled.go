@@ -12,27 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package common
+package logutil
 
-import (
-	"testing"
+import "go.uber.org/zap/zapcore"
 
-	"github.com/stretchr/testify/assert"
-)
-
-func TestRefs(t *testing.T) {
-	helper := RefHelper{
-		OnZeroCB: func() {
-
-		},
+// DoIfInfoEnabled calls fn if the info level is logged.
+func DoIfInfoEnabled(fn func()) {
+	if GetSkip1Logger().Core().Enabled(zapcore.InfoLevel) {
+		fn()
 	}
-	assert.Equal(t, helper.RefCount(), int64(0))
-	helper.Ref()
-	assert.Equal(t, helper.RefCount(), int64(1))
-	helper.Ref()
-	helper.Unref()
-	assert.Equal(t, helper.RefCount(), int64(1))
-	helper.Unref()
-	assert.Equal(t, helper.RefCount(), int64(0))
-	assert.Panics(t, helper.Unref)
+}
+
+// DoIfDebugEnabled calls fn if the debug level is logged.
+func DoIfDebugEnabled(fn func()) {
+	if GetSkip1Logger().Core().Enabled(zapcore.DebugLevel) {
+		fn()
+	}
 }

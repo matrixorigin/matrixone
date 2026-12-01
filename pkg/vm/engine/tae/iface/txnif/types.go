@@ -26,8 +26,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 )
 
 var (
@@ -123,7 +123,7 @@ type TxnChanger interface {
 }
 
 type TxnWriter interface {
-	LogTxnEntry(dbId, tableId uint64, entry TxnEntry, readedObject, readedTombstone []*common.ID) error
+	LogTxnEntry(dbId, tableId uint64, entry TxnEntry, readedObject, readedTombstone []*model.ID) error
 }
 
 type TxnAsyncer interface {
@@ -238,17 +238,17 @@ type TxnStore interface {
 	AddDataFiles(ctx context.Context, dbId, id uint64, stats *vector.Vector) error
 
 	RangeDelete(
-		id *common.ID, start, end uint32, pkVec *vector.Vector, dt handle.DeleteType,
+		id *model.ID, start, end uint32, pkVec *vector.Vector, dt handle.DeleteType,
 	) error
 	DeleteByPhyAddrKeys(
-		id *common.ID,
+		id *model.ID,
 		rowIDVec, pkVec *vector.Vector, dt handle.DeleteType,
 	) (err error)
-	AddPersistedTombstoneFile(id *common.ID, stats objectio.ObjectStats) (ok bool, err error)
+	AddPersistedTombstoneFile(id *model.ID, stats objectio.ObjectStats) (ok bool, err error)
 	GetByFilter(
 		ctx context.Context, dbId uint64, id uint64, filter *handle.Filter,
-	) (*common.ID, uint32, error)
-	GetValue(id *common.ID, row uint32, col uint16, skipCheckDelete bool) (any, bool, error)
+	) (*model.ID, uint32, error)
+	GetValue(id *model.ID, row uint32, col uint16, skipCheckDelete bool) (any, bool, error)
 
 	CreateRelation(dbId uint64, def any) (handle.Relation, error)
 	CreateRelationWithTableId(dbId uint64, tableId uint64, def any) (handle.Relation, error)
@@ -265,16 +265,16 @@ type TxnStore interface {
 	DropDatabaseByID(id uint64) (handle.Database, error)
 	DatabaseNames() []string
 
-	GetObject(id *common.ID, isTombstone bool) (handle.Object, error)
+	GetObject(id *model.ID, isTombstone bool) (handle.Object, error)
 	CreateObject(dbId, tid uint64, isTombstone bool) (handle.Object, error)
 	CreateObjectWithOpt(dbId, tid uint64, isTombstone bool, opt *objectio.CreateObjOpt) (handle.Object, error)
 	CreateNonAppendableObject(dbId, tid uint64, isTombstone bool, opt *objectio.CreateObjOpt) (handle.Object, error)
-	SoftDeleteObject(isTombstone bool, id *common.ID) error
-	SoftDeleteObjectByCN(isTombstone bool, id *common.ID) error
+	SoftDeleteObject(isTombstone bool, id *model.ID) error
+	SoftDeleteObjectByCN(isTombstone bool, id *model.ID) error
 
 	AddTxnEntry(TxnEntry)
 
-	LogTxnEntry(dbId, tableId uint64, entry TxnEntry, readedObject, readedTombstone []*common.ID) error
+	LogTxnEntry(dbId, tableId uint64, entry TxnEntry, readedObject, readedTombstone []*model.ID) error
 	DoneWaitEvent(cnt int)
 	AddWaitEvent(cnt int)
 
@@ -291,8 +291,8 @@ type TxnStore interface {
 		visitObject func(obj any),
 		visitAppend func(bat, schema any, isTombstone bool))
 	IsHeartbeat() bool
-	UpdateObjectStats(*common.ID, *objectio.ObjectStats, bool) error
-	FillInWorkspaceDeletes(id *common.ID, deletes **nulls.Nulls, deleteStartOffset uint64) error
+	UpdateObjectStats(*model.ID, *objectio.ObjectStats, bool) error
+	FillInWorkspaceDeletes(id *model.ID, deletes **nulls.Nulls, deleteStartOffset uint64) error
 
 	WaitWalAndTail(ctx context.Context) error
 	DoneEvent(typ int)

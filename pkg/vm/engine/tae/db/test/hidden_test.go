@@ -23,9 +23,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/assert"
 )
@@ -57,7 +58,7 @@ func TestHiddenWithPK1(t *testing.T) {
 		for it.Next() {
 			blk := it.GetObject()
 			var view *batch.BatchWithDeletes
-			err := blk.Scan(ctx, &view, 0, []int{schema.PhyAddrKey.Idx}, common.DefaultAllocator)
+			err := blk.Scan(ctx, &view, 0, []int{schema.PhyAddrKey.Idx}, engine.DefaultAllocator)
 			assert.NoError(t, err)
 			fp := blk.Fingerprint()
 			_ = vector.ForeachFixed(view.Vecs[0], nil, func(rid types.Rowid, _ bool, _ int) (err error) {
@@ -80,7 +81,7 @@ func TestHiddenWithPK1(t *testing.T) {
 	{
 		blk := testutil.GetOneObject(rel)
 		var view *batch.BatchWithDeletes
-		err := blk.Scan(ctx, &view, 0, []int{schema.GetColIdx(catalog.PhyAddrColumnName)}, common.DefaultAllocator)
+		err := blk.Scan(ctx, &view, 0, []int{schema.GetColIdx(catalog.PhyAddrColumnName)}, engine.DefaultAllocator)
 		assert.NoError(t, err)
 		defer view.Close()
 		offsets := make([]uint32, 0)
@@ -124,7 +125,7 @@ func TestHiddenWithPK1(t *testing.T) {
 			blk := it.GetObject()
 			for j := 0; j < blk.BlkCnt(); j++ {
 				var view *batch.BatchWithDeletes
-				err := blk.Scan(ctx, &view, uint16(j), []int{schema.GetColIdx(catalog.PhyAddrColumnName)}, common.DefaultAllocator)
+				err := blk.Scan(ctx, &view, uint16(j), []int{schema.GetColIdx(catalog.PhyAddrColumnName)}, engine.DefaultAllocator)
 				assert.NoError(t, err)
 				defer view.Close()
 				offsets := make([]uint32, 0)
@@ -168,7 +169,7 @@ func TestHiddenWithPK1(t *testing.T) {
 			objIdx++
 			for j := 0; j < blk.BlkCnt(); j++ {
 				var view *batch.BatchWithDeletes
-				err := blk.Scan(ctx, &view, uint16(j), []int{schema.GetColIdx(catalog.PhyAddrColumnName)}, common.DefaultAllocator)
+				err := blk.Scan(ctx, &view, uint16(j), []int{schema.GetColIdx(catalog.PhyAddrColumnName)}, engine.DefaultAllocator)
 				assert.NoError(t, err)
 				defer view.Close()
 				offsets := make([]uint32, 0)
@@ -199,7 +200,7 @@ func TestHiddenWithPK1(t *testing.T) {
 	}
 
 	assert.NoError(t, txn.Commit(context.Background()))
-	t.Log(tae.Catalog.SimplePPString(common.PPL1))
+	t.Log(tae.Catalog.SimplePPString(model.PPL1))
 }
 
 // Testing Steps
@@ -224,7 +225,7 @@ func TestHidden2(t *testing.T) {
 		var hidden *vector.Vector
 		for _, def := range schema.ColDefs {
 			var view *batch.BatchWithDeletes
-			err := blk.Scan(ctx, &view, 0, []int{def.Idx}, common.DefaultAllocator)
+			err := blk.Scan(ctx, &view, 0, []int{def.Idx}, engine.DefaultAllocator)
 			assert.NoError(t, err)
 			defer view.Close()
 			assert.Equal(t, bats[0].Length(), view.Length())
@@ -248,7 +249,7 @@ func TestHidden2(t *testing.T) {
 
 		for _, def := range schema.ColDefs {
 			var view *batch.BatchWithDeletes
-			err := blk.HybridScan(ctx, &view, 0, []int{def.Idx}, common.DefaultAllocator)
+			err := blk.HybridScan(ctx, &view, 0, []int{def.Idx}, engine.DefaultAllocator)
 			assert.NoError(t, err)
 			defer view.Close()
 			view.Compact()
@@ -264,7 +265,7 @@ func TestHidden2(t *testing.T) {
 		var hidden *vector.Vector
 		for _, def := range schema.ColDefs {
 			var view *batch.BatchWithDeletes
-			err := blk.Scan(ctx, &view, 0, []int{def.Idx}, common.DefaultAllocator)
+			err := blk.Scan(ctx, &view, 0, []int{def.Idx}, engine.DefaultAllocator)
 			assert.NoError(t, err)
 			defer view.Close()
 			assert.Equal(t, bats[0].Length()-1, view.Length())
@@ -304,7 +305,7 @@ func TestHidden2(t *testing.T) {
 	testutil.CompactBlocks(t, 0, tae, "db", schema, false)
 	testutil.MergeBlocks(t, 0, tae, "db", schema, false)
 
-	t.Log(tae.Catalog.SimplePPString(common.PPL1))
+	t.Log(tae.Catalog.SimplePPString(model.PPL1))
 
 	txn, rel = testutil.GetDefaultRelation(t, tae, schema.Name)
 	{
@@ -314,7 +315,7 @@ func TestHidden2(t *testing.T) {
 			blk := it.GetObject()
 			for j := 0; j < blk.BlkCnt(); j++ {
 				var hidden *batch.BatchWithDeletes
-				err := blk.HybridScan(ctx, &hidden, uint16(j), []int{schema.PhyAddrKey.Idx}, common.DefaultAllocator)
+				err := blk.HybridScan(ctx, &hidden, uint16(j), []int{schema.PhyAddrKey.Idx}, engine.DefaultAllocator)
 				assert.NoError(t, err)
 				defer hidden.Close()
 				hidden.Compact()
@@ -324,5 +325,5 @@ func TestHidden2(t *testing.T) {
 		assert.Equal(t, 26, rows)
 	}
 	assert.NoError(t, txn.Commit(context.Background()))
-	t.Log(tae.Catalog.SimplePPString(common.PPL1))
+	t.Log(tae.Catalog.SimplePPString(model.PPL1))
 }

@@ -38,7 +38,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"go.uber.org/zap"
 )
 
@@ -456,8 +455,8 @@ func batchTransferToTombstones(
 				zap.String("table-name", table.tableDef.Name),
 				zap.Uint64("table-id", table.tableId),
 				zap.Int("error-count", errCnt),
-				zap.String("expect-pks", common.MoVectorToString(errPKVec1, errPKVec1.Length())),
-				zap.String("actual-pks", common.MoVectorToString(errPKVec2, errPKVec2.Length())),
+				zap.String("expect-pks", vector.MoVectorToString(errPKVec1, errPKVec1.Length())),
+				zap.String("actual-pks", vector.MoVectorToString(errPKVec2, errPKVec2.Length())),
 			)
 			err = moerr.NewInternalErrorNoCtx("transfer rowids failed, pk mismatch")
 		}
@@ -619,8 +618,8 @@ func doTransferRowids(
 			zap.Error(err),
 			zap.String("table-name", table.tableDef.Name),
 			zap.Uint64("table-id", table.tableId),
-			zap.String("intents", common.MoVectorToString(transferIntents, 20)),
-			zap.String("actual", common.MoVectorToString(targetRowids, 20)),
+			zap.String("intents", vector.MoVectorToString(transferIntents, 20)),
+			zap.String("actual", vector.MoVectorToString(targetRowids, 20)),
 		)
 	}
 

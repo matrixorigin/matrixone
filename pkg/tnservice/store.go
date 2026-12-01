@@ -48,7 +48,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/address"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/util/status"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
 
 var (
@@ -270,7 +270,7 @@ func NewService(
 	opts = append(opts, WithConfigData(configKVMap))
 
 	// start common stuff
-	common.InitTAEMPool()
+	engine.InitTAEMPool()
 
 	// get metadata fs
 	metadataFS, err := fileservice.Get[fileservice.ReplaceableFileService](fileService, defines.LocalFileServiceName)

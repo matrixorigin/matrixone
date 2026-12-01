@@ -29,6 +29,18 @@ import (
 func makeStatementColumnDefData(
 	ctx context.Context, protocol MysqlRrWr, stmt tree.Statement, columns []*plan.ColDef, directIntegerLengths ...uint32,
 ) ([][]byte, error) {
+	if _, ok := stmt.(*tree.ShowCollation); ok {
+		wireColumns, err := showCollationWireMetadata(ctx)
+		if err != nil {
+			return nil, err
+		}
+		encoder := MysqlProtocolImpl{io: NewIOPackage(true)}
+		packets := make([][]byte, len(wireColumns))
+		for i, column := range wireColumns {
+			packets[i] = encoder.makeColumnDefinition41Payload(column.(*MysqlColumn), int(COM_STMT_PREPARE))
+		}
+		return packets, nil
+	}
 	if _, ok := stmt.(*tree.ShowColumns); !ok {
 		return protocol.MakeColumnDefData(ctx, columns, directIntegerLengths...)
 	}
@@ -87,6 +99,35 @@ func showColumnsWireMetadata(ctx context.Context, count int) ([]interface{}, err
 		col.SetFlag(field.flags)
 		col.SetCharset(uint16(Utf8mb4CollationID))
 		col.SetDecimal(0)
+		columns = append(columns, col)
+	}
+	return columns, nil
+}
+
+// showCollationWireMetadata owns the presentation of SHOW COLLATION on the
+// wire. doShowCollation hands these seven columns to its result set, and the
+// prepared-metadata path (initial SendPrepareResponse plus every prepared-
+// metadata rebuild) sends the same definitions, so COM_STMT_PREPARE advertises
+// the exact schema execution emits: same names, order, MySQL types, and the
+// zero charset/length defaults direct SHOW COLLATION has always sent.
+func showCollationWireMetadata(ctx context.Context) ([]interface{}, error) {
+	collationColumns := []struct {
+		name string
+		typ  defines.MysqlType
+	}{
+		{"Collation", defines.MYSQL_TYPE_VAR_STRING},
+		{"Charset", defines.MYSQL_TYPE_VAR_STRING},
+		{"Id", defines.MYSQL_TYPE_LONGLONG},
+		{"Default", defines.MYSQL_TYPE_VAR_STRING},
+		{"Compiled", defines.MYSQL_TYPE_VAR_STRING},
+		{"Sortlen", defines.MYSQL_TYPE_LONG},
+		{"Pad_attribute", defines.MYSQL_TYPE_VAR_STRING},
+	}
+	columns := make([]interface{}, 0, len(collationColumns))
+	for _, field := range collationColumns {
+		col := new(MysqlColumn)
+		col.SetName(field.name)
+		col.SetColumnType(field.typ)
 		columns = append(columns, col)
 	}
 	return columns, nil

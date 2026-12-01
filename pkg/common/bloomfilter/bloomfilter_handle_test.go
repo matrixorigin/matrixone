@@ -27,26 +27,26 @@ import (
 func TestBloomFilter_HandleAndRefCount(t *testing.T) {
 	bf := mustNewBF(New(1000, 0.0001, bitmapTestMP))
 	require.NotNil(t, bf.shared)
-	require.Equal(t, int32(1), bf.shared.refCount)
+	require.Equal(t, int32(1), bf.shared.refCount.Load())
 
 	// Test NewHandle
 	h1 := bf.NewHandle()
 	require.NotNil(t, h1)
 	require.Equal(t, bf.shared, h1.shared)
-	require.Equal(t, int32(2), bf.shared.refCount)
+	require.Equal(t, int32(2), bf.shared.refCount.Load())
 
 	h2 := h1.NewHandle()
 	require.NotNil(t, h2)
 	require.Equal(t, bf.shared, h2.shared)
-	require.Equal(t, int32(3), bf.shared.refCount)
+	require.Equal(t, int32(3), bf.shared.refCount.Load())
 
 	// Test Free
 	h2.Free()
-	require.Equal(t, int32(2), bf.shared.refCount)
+	require.Equal(t, int32(2), bf.shared.refCount.Load())
 	require.Nil(t, h2.shared) // h2 should be cleared
 
 	bf.Free()
-	require.Equal(t, int32(1), h1.shared.refCount)
+	require.Equal(t, int32(1), h1.shared.refCount.Load())
 	require.Nil(t, bf.shared)
 
 	h1.Free()
@@ -147,7 +147,7 @@ func TestBloomFilter_MarshalUnmarshalHandle(t *testing.T) {
 	require.NoError(t, err)
 	defer bf2.Free()
 
-	require.Equal(t, int32(1), bf2.shared.refCount)
+	require.Equal(t, int32(1), bf2.shared.refCount.Load())
 	require.True(t, bf2.TestRow(vec, 0))
 
 	bf.Free() // original is gone, bf2 should still work

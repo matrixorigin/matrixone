@@ -16,8 +16,8 @@ package tables
 
 import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/data"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 )
 
 type tableHandle struct {
@@ -39,7 +39,7 @@ func newHandle(table *dataTable, object *aobject, isTombstone bool) *tableHandle
 	return h
 }
 
-func (h *tableHandle) SetAppender(id *common.ID) (appender data.ObjectAppender) {
+func (h *tableHandle) SetAppender(id *model.ID) (appender data.ObjectAppender) {
 	tableMeta := h.table.meta
 	objMeta, _ := tableMeta.GetObjectByID(id.ObjectID(), h.isTombstone)
 	h.object = objMeta.GetObjectData().(*aobject)
