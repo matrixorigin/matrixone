@@ -117,6 +117,7 @@ func TestBoundedPickWithRestoredAndRebuiltTables(t *testing.T) {
 			dropRoot      bool
 			sameTxn       bool
 			cloneRestored bool
+			cloneFromSave bool
 			missingOrigin bool
 		}{
 			{name: "copy_target", catalog: true, rebuild: []string{
@@ -141,6 +142,8 @@ func TestBoundedPickWithRestoredAndRebuiltTables(t *testing.T) {
 			{name: "fork_of_independent_root", fork: true},
 			{name: "fork_and_root_in_same_transaction", fork: true, sameTxn: true, dropRoot: true},
 			{name: "fork_from_restored_source", fork: true, cloneRestored: true},
+			{name: "fork_from_dropped_restored_source", cloneFromSave: true,
+				beforeTarget: []string{"create snapshot saved_restored_root for account sys", "drop table src"}},
 			{name: "root_replaced_before_first_commit", fork: true, sameTxn: true, dropRoot: true, missingOrigin: true, rebuild: []string{
 				"alter table independent_root algorithm=copy, modify column v int",
 			}},
@@ -170,6 +173,7 @@ func TestBoundedPickWithRestoredAndRebuiltTables(t *testing.T) {
 						"drop snapshot if exists rebuild_hi",
 						"drop snapshot if exists rebuild_lo",
 						"drop snapshot if exists rebuild_catalog",
+						"drop snapshot if exists saved_restored_root",
 						"drop snapshot if exists rebuild_restore",
 						"drop database if exists pick_rebuild",
 					} {
@@ -208,8 +212,12 @@ func TestBoundedPickWithRestoredAndRebuiltTables(t *testing.T) {
 					run(tc.rebuild...)
 				}
 				source := "src"
-				if tc.cloneRestored {
+				switch {
+				case tc.cloneRestored:
 					run("data branch create table newer from src")
+					source = "newer"
+				case tc.cloneFromSave:
+					run("data branch create table newer from src{snapshot='saved_restored_root'}")
 					source = "newer"
 				}
 				run("create snapshot rebuild_lo for account sys", "update "+source+" set v=52 where k=2",

@@ -560,7 +560,7 @@ func independentPickEndpointCreatedAfterRestore(
 	key := packMoTablesCPKey(restored.owner.account, restored.rel.GetTableDef(restoredCtx).GetDbName(), restored.rel.GetTableName())
 	visible, _, err := readTableCatalogCommitTS(restoredCtx, ses, restoredID, snapshot, key)
 	if err != nil || visible.IsEmpty() || !visible.LT(&created) {
-		anchor, anchorOwner, _, err := pickRestoreLineageRoot(ctx, ses, bh, dag, restored, snapshot)
+		anchor, anchorOwner, anchorSnapshot, err := pickRestoreLineageRoot(ctx, ses, bh, dag, restored, snapshot)
 		if err != nil || anchor == nil {
 			return false
 		}
@@ -569,31 +569,36 @@ func independentPickEndpointCreatedAfterRestore(
 			return false
 		}
 
-		// The retained path starts in the restored lineage. Include its
-		// original logical ID because an unprotected COPY may have left no
-		// physical edge. A read at the earlier snapshot can then find the
-		// generation that existed before the independent root was created.
-		predecessors := slices.Clone(restored.path[:len(restored.path)-1])
-		if id := anchorDef.GetLogicalId(); id != 0 && id != restoredID && !slices.Contains(predecessors, id) {
-			predecessors = append(predecessors, id)
-		}
-		sysCtx := defines.AttachAccountId(ctx, catalog.System_Account)
-		before := created.Prev()
-		visible, _, err = readTableCatalogCommitTS(sysCtx, ses, restoredID, before, nil, predecessors...)
-		if err != nil || visible.IsEmpty() || !visible.LT(&created) {
-			logicalID := anchorDef.GetLogicalId()
-			if logicalID == 0 {
-				return false
+		// A retained fork snapshot can prove the restored root existed
+		// before the independent table, even if the root had already
+		// been dropped by the time the independent table was created.
+		if anchorSnapshot.IsEmpty() || !anchorSnapshot.LT(&created) {
+			// The retained path starts in the restored lineage. Include its
+			// original logical ID because an unprotected COPY may have left no
+			// physical edge. A read at the earlier snapshot can then find the
+			// generation that existed before the independent root was created.
+			predecessors := slices.Clone(restored.path[:len(restored.path)-1])
+			if id := anchorDef.GetLogicalId(); id != 0 && id != restoredID && !slices.Contains(predecessors, id) {
+				predecessors = append(predecessors, id)
 			}
-			// Successive unprotected rebuilds can omit an intermediate
-			// physical generation from the DAG. At this snapshot, its
-			// stable logical ID still identifies the restored root.
-			defer bh.ClearExecResultSet()
-			query := fmt.Sprintf("select 1 from mo_catalog.mo_tables {MO_TS = '%s'} "+
-				"where account_id = %d and rel_logical_id = %d limit 1", before.ToString(), anchorOwner.account, logicalID)
-			rows, err := historicalLineageQuery(sysCtx, bh, query)
-			if err != nil || !execResultArrayHasData(rows) {
-				return false
+			sysCtx := defines.AttachAccountId(ctx, catalog.System_Account)
+			before := created.Prev()
+			visible, _, err = readTableCatalogCommitTS(sysCtx, ses, restoredID, before, nil, predecessors...)
+			if err != nil || visible.IsEmpty() || !visible.LT(&created) {
+				logicalID := anchorDef.GetLogicalId()
+				if logicalID == 0 {
+					return false
+				}
+				// Successive unprotected rebuilds can omit an intermediate
+				// physical generation from the DAG. At this snapshot, its
+				// stable logical ID still identifies the restored root.
+				defer bh.ClearExecResultSet()
+				query := fmt.Sprintf("select 1 from mo_catalog.mo_tables {MO_TS = '%s'} "+
+					"where account_id = %d and rel_logical_id = %d limit 1", before.ToString(), anchorOwner.account, logicalID)
+				rows, err := historicalLineageQuery(sysCtx, bh, query)
+				if err != nil || !execResultArrayHasData(rows) {
+					return false
+				}
 			}
 		}
 	}
