@@ -1006,6 +1006,9 @@ func forceCastExpr2WithProcess(
 	if targetType.Typ.Id == 0 {
 		return expr, nil
 	}
+	if isEnumPlanType(&targetType.Typ) {
+		return funcCastForEnumType(ctx, expr, targetType.Typ)
+	}
 	var err error
 	var rewritten bool
 	expr, rewritten, err = rewriteMySQLSpecialTypeDisplayCast(ctx, expr, targetType.Typ)
@@ -1106,6 +1109,11 @@ func forceAssignmentCastExprWithProcess(
 	isIgnore bool,
 	proc *process.Process,
 ) (*Expr, error) {
+	// An ENUM ordinal only has meaning in its ordered member domain. A
+	// physical type equality check can skip the remap between two columns.
+	if isEnumPlanType(&targetType) {
+		return funcCastForEnumType(ctx, expr, targetType)
+	}
 	return forceCastExprWithName(ctx, expr, targetType, assignmentCastFunctionName(targetType, isIgnore, proc))
 }
 
@@ -1767,12 +1775,7 @@ func buildValueScan(
 					if err != nil {
 						return err
 					}
-					if isEnumPlanType(&col.Typ) {
-						defExpr, err = funcCastForEnumType(builder.GetContext(), defExpr, col.Typ)
-						if err != nil {
-							return err
-						}
-					} else if isSetPlanType(&col.Typ) {
+					if isSetPlanType(&col.Typ) {
 						defExpr, err = funcCastForSetType(builder.GetContext(), defExpr, col.Typ)
 						if err != nil {
 							return err

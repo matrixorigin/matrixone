@@ -249,6 +249,44 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		exec(t, "update update_dst set e='a' where id=2")
 		assert.Equal(t, want, read(t, "update_dst"))
 	})
+	t.Run("duplicate key assignments", func(t *testing.T) {
+		exec(t, "create table dup(id int primary key,e "+dst+" default 'a', incoming "+src+")")
+		exec(t, "insert into dup values(1,1,1),(2,2,2)")
+		exec(t, "insert into dup values(1,1,1) on duplicate key update e='A'")
+		require.Equal(t, []witness{{1, "A", "41", 2}, {2, "A", "41", 2}}, read(t, "dup"))
+
+		// A prepared RHS is text. VALUES(incoming) and an existing incoming
+		// column carry the opposite member order from the destination.
+		stmt, err := conn.PrepareContext(ctx, "insert into dup values(1,1,1) on duplicate key update e=?")
+		require.NoError(t, err)
+		defer stmt.Close()
+		_, err = stmt.ExecContext(ctx, "a")
+		require.NoError(t, err)
+		original := []witness{{1, "a", "61", 1}, {2, "A", "41", 2}}
+		require.Equal(t, original, read(t, "dup"))
+		exec(t, "insert into dup values(1,1,1),(2,2,2) on duplicate key update e=values(incoming)")
+		require.Equal(t, want, read(t, "dup"))
+		exec(t, "insert into dup values(1,1,2),(2,2,1) on duplicate key update incoming=values(incoming), e=incoming")
+		require.Equal(t, original, read(t, "dup"))
+
+		_, err = conn.ExecContext(ctx, "insert into dup values(3,1,1),(1,1,1) on duplicate key update e='missing'")
+		require.Error(t, err)
+		require.Equal(t, original, read(t, "dup"), "an invalid conflict update rolls back the full statement")
+		exec(t, "insert into dup values(2,1,1) on duplicate key update e=default")
+		require.Equal(t, []witness{{1, "a", "61", 1}, {2, "a", "61", 1}}, read(t, "dup"))
+	})
+	t.Run("error ordinal, empty label and null", func(t *testing.T) {
+		mk(t, "boundary_src", "enum('A','','2')"+opt)
+		exec(t, "create table boundary_dst(id int primary key,e enum('2','A','')"+opt+",index by_e(e))")
+		exec(t, "insert into boundary_src values(1,'A'),(2,''),(3,'2'),(4,null)")
+		exec(t, "insert ignore into boundary_src values(5,'missing')")
+		exec(t, "insert into boundary_dst select id,e from boundary_src")
+		require.Equal(t, []witness{{1, "A", "41", 2}, {2, "", "", 3}, {3, "2", "32", 1}, {5, "", "", 0}},
+			read(t, "boundary_dst where e is not null"))
+		var isNull bool
+		require.NoError(t, conn.QueryRowContext(ctx, "select e is null from boundary_dst where id=4").Scan(&isNull))
+		require.True(t, isNull)
+	})
 	t.Run("bulk csv", func(t *testing.T) {
 		mk(t, "bulk_dst", dst)
 		exec(t, "load data inline format='csv', data='1,A\n2,a\n' into table bulk_dst fields terminated by ','")

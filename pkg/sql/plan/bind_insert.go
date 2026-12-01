@@ -4023,12 +4023,7 @@ func (builder *QueryBuilder) buildValueScan(
 							return 0, err
 						}
 					}
-					if isEnumPlanType(&col.Typ) {
-						defExpr, err = funcCastForEnumType(builder.GetContext(), defExpr, col.Typ)
-						if err != nil {
-							return 0, err
-						}
-					} else if isSetPlanType(&col.Typ) {
+					if isSetPlanType(&col.Typ) {
 						defExpr, err = funcCastForSetType(builder.GetContext(), defExpr, col.Typ)
 						if err != nil {
 							return 0, err
