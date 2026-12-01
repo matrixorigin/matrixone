@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"maps"
+	"math"
 	"sync/atomic"
 	"time"
 
@@ -1269,6 +1270,10 @@ func createCompile(
 		deepcopy.Copy(ses.getCNLabels()).(map[string]string),
 		getStatementStartAt(execCtx.reqCtx),
 	)
+	if responder := ses.GetResponser(); responder != nil {
+		capability := responder.GetU32(CAPABILITY)
+		retCompile.SetClientFoundRows(capability != math.MaxUint32 && capability&CLIENT_FOUND_ROWS != 0)
+	}
 	retCompile.SetIsPrepare(isPrepare)
 	if schedulingSQL == "" {
 		schedulingSQL = originSQL

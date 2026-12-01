@@ -235,19 +235,6 @@ type container struct {
 	batches       []*batch.Batch
 	batchRowCount int64
 
-	exprExecs []colexec.ExpressionExecutor
-	foldExecs []colexec.ExpressionExecutor
-	unchanged colexec.ExpressionExecutor
-
-	joinBat1 *batch.Batch
-	cfs1     []func(*vector.Vector, *vector.Vector, int64, int) error
-
-	joinBat2 *batch.Batch
-	cfs2     []func(*vector.Vector, *vector.Vector, int64, int) error
-
-	staged  batch.Batch
-	foldKey *batch.Batch
-
 	evecs []evalVector
 	vecs  []*vector.Vector
 
@@ -306,10 +293,6 @@ type DedupJoin struct {
 	DelColIdx                 int32
 	DedupDeleteMarkerColIdx   int32
 	DedupDeleteKeepColIdxList []int32
-	UpdateColIdxList          []int32
-	UpdateColExprList         []*plan.Expr
-	GeneratedColCount         int32
-	OdkuFold                  *plan.OdkuFold
 
 	// OldColCapturePlaceholderIdxList / OldColCaptureProbeIdxList are parallel
 	// arrays. For each i, when probe hits a build bucket the probe-side column
@@ -377,11 +360,10 @@ func (dedupJoin *DedupJoin) ClearAllocationAccount(
 		return mpool.ErrAllocationAccountMismatch
 	}
 	if dedupJoin.ctr.mp != nil || dedupJoin.ctr.spillEngine != nil ||
-		len(dedupJoin.ctr.evecs) != 0 || len(dedupJoin.ctr.exprExecs) != 0 || len(dedupJoin.ctr.foldExecs) != 0 ||
+		len(dedupJoin.ctr.evecs) != 0 ||
 		dedupJoin.ctr.matched != nil || dedupJoin.ctr.captured != nil ||
 		len(dedupJoin.ctr.capturedVecs) != 0 || dedupJoin.ctr.rbat != nil ||
-		len(dedupJoin.ctr.buf) != 0 || len(dedupJoin.ctr.staged.Vecs) != 0 ||
-		dedupJoin.ctr.unchanged != nil || dedupJoin.ctr.foldKey != nil {
+		len(dedupJoin.ctr.buf) != 0 {
 		return mpool.ErrAllocationAccountInvariant
 	}
 	dedupJoin.allocationAccount = nil
@@ -460,8 +442,6 @@ func (dedupJoin *DedupJoin) Reset(proc *process.Process, pipelineFailed bool, er
 
 	ctr.cleanResultBatches(proc)
 	ctr.cleanBucketState(proc)
-	ctr.cleanBatch(proc)
-	ctr.cleanExprExecutor()
 	if ctr.spillEngine != nil {
 		ctr.spillEngine.Cleanup(proc)
 		ctr.spillEngine = nil
@@ -482,7 +462,6 @@ func (dedupJoin *DedupJoin) Free(proc *process.Process, pipelineFailed bool, err
 	ctr.cleanResultBatches(proc)
 	ctr.cleanBucketState(proc)
 	ctr.cleanBatch(proc)
-	ctr.cleanExprExecutor()
 	if ctr.spillEngine != nil {
 		ctr.spillEngine.Cleanup(proc)
 		ctr.spillEngine = nil
@@ -492,23 +471,6 @@ func (dedupJoin *DedupJoin) Free(proc *process.Process, pipelineFailed bool, err
 
 func (dedupJoin *DedupJoin) ExecProjection(proc *process.Process, input *batch.Batch) (*batch.Batch, error) {
 	return input, nil
-}
-
-func (ctr *container) cleanExprExecutor() {
-	for i := range ctr.exprExecs {
-		if ctr.exprExecs[i] != nil {
-			ctr.exprExecs[i].Free()
-		}
-	}
-	ctr.exprExecs = nil
-	if ctr.unchanged != nil {
-		ctr.unchanged.Free()
-		ctr.unchanged = nil
-	}
-	for _, exec := range ctr.foldExecs {
-		exec.Free()
-	}
-	ctr.foldExecs = nil
 }
 
 func (ctr *container) cleanBuf(proc *process.Process) {
@@ -546,19 +508,6 @@ func (ctr *container) cleanBatch(proc *process.Process) {
 	if ctr.rbat != nil {
 		ctr.rbat.Clean(proc.GetMPool())
 		ctr.rbat = nil
-	}
-	if ctr.joinBat1 != nil {
-		ctr.joinBat1.Clean(proc.GetMPool())
-		ctr.joinBat1 = nil
-	}
-	if ctr.joinBat2 != nil {
-		ctr.joinBat2.Clean(proc.GetMPool())
-		ctr.joinBat2 = nil
-	}
-	ctr.staged.Clean(proc.Mp())
-	if ctr.foldKey != nil {
-		ctr.foldKey.Clean(proc.Mp())
-		ctr.foldKey = nil
 	}
 }
 
