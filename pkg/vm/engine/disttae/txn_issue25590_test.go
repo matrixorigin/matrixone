@@ -1605,6 +1605,22 @@ func (fs *issue25590PostPersistFailFS) Write(
 	return nil
 }
 
+// holdDeletes parks every deletion until release. A completed compaction
+// submits its dirty originals' deletion to the engine GC pool, and the worker
+// retires their ledger members whenever it finishes: a test reads the ledger
+// as the pass left it only while that worker is held.
+func (fs *issue25590PostPersistFailFS) holdDeletes(t *testing.T) (release func()) {
+	t.Helper()
+	gate := make(chan struct{})
+	release = sync.OnceFunc(func() { close(gate) })
+	fs.mu.Lock()
+	require.Nil(t, fs.deleteGate)
+	fs.deleteGate, fs.allowDeletesBeforeGate = gate, 0
+	fs.mu.Unlock()
+	t.Cleanup(release)
+	return release
+}
+
 func (fs *issue25590PostPersistFailFS) Delete(ctx context.Context, paths ...string) error {
 	fs.mu.Lock()
 	gate := fs.deleteGate
@@ -6733,6 +6749,7 @@ func TestIssue25590TwoDirtyObjectCompactionIsAtomicAcrossReplacements(t *testing
 	// originals retire only now - and no duplicated live entry from the
 	// half-recorded earlier pass exists anywhere.
 	unpublishedPendingAdmissionLimit = knobSaved
+	releaseDeletes := failFS.holdDeletes(t)
 	txn.Lock()
 	err = txn.compactDeletionOnObjsLocked(ctx)
 	txn.Unlock()
@@ -6767,6 +6784,13 @@ func TestIssue25590TwoDirtyObjectCompactionIsAtomicAcrossReplacements(t *testing
 	require.Equal(t, int64(objCount+2), live,
 		"replacements' reservations converted into exactly one owned member per object")
 	require.Zero(t, inFlight)
+	// The pass's deletion of the originals it rewrote then retires exactly
+	// their members.
+	releaseDeletes()
+	require.Eventually(t, func() bool {
+		_, live, _ = ledger()
+		return live == int64(objCount)
+	}, 30*time.Second, time.Millisecond)
 	require.NoError(t, txn.checkWorkspaceAccountingLocked())
 }
 
@@ -7059,6 +7083,7 @@ func TestIssue25590RecordFailureAfterStagedReplacementRetracts(t *testing.T) {
 	// rewrites BOTH dirty objects exactly once.
 	stageDisarm()
 	unpublishedPendingAdmissionLimit = 500000
+	releaseDeletes := failFS.holdDeletes(t)
 	txn.Lock()
 	err = txn.compactDeletionOnObjsLocked(ctx)
 	txn.Unlock()
@@ -7085,6 +7110,13 @@ func TestIssue25590RecordFailureAfterStagedReplacementRetracts(t *testing.T) {
 	_, live, inFlight = ledger()
 	require.Equal(t, int64(totalObjs+2), live)
 	require.Zero(t, inFlight)
+	// The pass's deletion of the originals it rewrote then retires exactly
+	// their members.
+	releaseDeletes()
+	require.Eventually(t, func() bool {
+		_, live, _ = ledger()
+		return live == int64(totalObjs)
+	}, 30*time.Second, time.Millisecond)
 	require.Empty(t, txn.pendingObjectCleanup)
 	require.NoError(t, txn.checkWorkspaceAccountingLocked())
 }
