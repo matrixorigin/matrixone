@@ -1,7 +1,8 @@
-name: Verify published CS Coverage image from each remaining site
+name: Verify published CS Coverage image from each site
 on:
   push:
     branches: [codex/verify-cs-coverage-image-sites]
+    paths: [.github/workflows/verify-cs-coverage-image-sites.yaml]
 permissions:
   contents: read
 jobs:
@@ -10,12 +11,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        site: [mty, jed, ruh]
+        site: [mty, jed, ruh, mnl2]
     runs-on: ${{ format('cs-{0}-dind-2c8g', matrix.site) }}
     timeout-minutes: 12
     env:
       SITE: ${{ matrix.site }}
-      IMAGE: docker.io/matrixorigin/actions-runner@sha256:069a5239026156fe0e61c799b856080824600156c18ad3d78d63772c14131c12
+      BASE_IMAGE: docker.io/matrixorigin/actions-runner@sha256:069a5239026156fe0e61c799b856080824600156c18ad3d78d63772c14131c12
+      IMAGE: docker.io/matrixorigin/actions-runner@sha256:4f26a0ebf2da771936acf1e9ac2986287b11ca041003072c06a3e6e562f32ee2
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
@@ -24,17 +26,28 @@ jobs:
           persist-credentials: false
           sparse-checkout: scripts/coverage_cs_build_tools.sh
           sparse-checkout-cone-mode: false
-      - name: Pull the protected digest for Linux amd64
+      - name: Measure pull with the current image layers available
         env:
           ACTUAL_RUNNER: ${{ runner.name }}
         run: |
           set -euo pipefail
           [[ "$ACTUAL_RUNNER" == cs-"$SITE"-dind-2c8g-* ]]
-          printf 'Site %s runner %s\n' "$SITE" "$ACTUAL_RUNNER"
+          if docker image inspect "$IMAGE" > /dev/null 2>&1; then
+            echo "The candidate is already present in this Docker daemon."
+            exit 1
+          fi
+          baseline_present=no
+          if docker image inspect "$BASE_IMAGE" > /dev/null 2>&1; then
+            baseline_present=yes
+          fi
+          started=$SECONDS
+          docker pull --platform linux/amd64 "$BASE_IMAGE"
+          baseline_seconds=$((SECONDS - started))
           started=$SECONDS
           docker pull --platform linux/amd64 "$IMAGE"
-          echo "Verified digest. Docker pull took $((SECONDS - started)) seconds."
-      - name: Start the runner binary and compile as the runner user offline
+          printf 'coverage_image_pull site=%s baseline_present=%s baseline_s=%d update_s=%d\n' \
+            "$SITE" "$baseline_present" "$baseline_seconds" "$((SECONDS - started))"
+      - name: Verify runner, native compiler, Go and Python offline
         run: |
           set -euo pipefail
           docker run -i --rm --pull=never --network none --platform linux/amd64 \
@@ -47,6 +60,18 @@ jobs:
             grep -xE "[0-9]+\.[0-9]+\.[0-9]+" /tmp/arc-version
             bash -s | tee /tmp/preflight
             grep -Fxq "Build dependencies are already available." /tmp/preflight
-            cc -x c -o /tmp/ok - <<< "int main(void) { return 0; }"
-            /tmp/ok
+
+            go="$CS_COVERAGE_GO_CACHE/go1.26.4/bin/go"
+            test ! -w "${go%/bin/go}"
+            test "$(GOTOOLCHAIN=local "$go" env GOVERSION)" = go1.26.4
+
+            interpreters=("$CS_COVERAGE_PYTHON_CACHE"/Python/3.12.*/x64/bin/python3)
+            test "${#interpreters[@]}" -eq 1
+            test -f "${interpreters[0]%/bin/python3}.complete"
+            export LD_LIBRARY_PATH="${interpreters[0]%/bin/python3}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            dir=$(mktemp -d)
+            "${interpreters[0]}" -m venv "$dir"
+            wheels=("$CS_COVERAGE_PYTHON_CACHE"/python-udf-wheels/x86_64/cpython-312/*/*.whl)
+            "$dir/bin/python3" -m pip install --no-index "${wheels[@]}"
+            "$dir/bin/python3" -c "import pyarrow.flight, sys; assert sys.version_info[:2] == (3, 12)"
           ' < scripts/coverage_cs_build_tools.sh
