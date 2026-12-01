@@ -26,6 +26,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -34,15 +36,17 @@ import (
 )
 
 type rangeCacheStripe struct {
-	state atomic.Uint64
+	publish       sync.RWMutex // only the final range rename races retirement, not file.Sync
+	mayHaveRanges atomic.Bool
+	state         atomic.Uint64
 	// Process-local identity of decodes and in-flight reads. Unlike the
 	// disk epoch, it changes for each delete even when retirements overlap.
 	readEpoch atomic.Uint64
 }
 
 // A stripe generation keeps deletion state bounded without retaining one
-// permanent tombstone per object. A collision can make other ranges in the
-// same stripe cold; their files remain accounted by the normal disk-cache LRU.
+// permanent tombstone per object. It fences in-flight work, not the names
+// of published ranges: only the deleted object's directory is retired.
 type rangeCacheFence struct {
 	stripe    *rangeCacheStripe
 	epoch     uint64
@@ -67,8 +71,8 @@ func (f rangeCacheFence) current() bool {
 	return !f.active && f.stripe != nil && f.stripe.state.Load() == f.epoch<<1
 }
 
-// Disk entries share a persistent stripe generation, but the memory cache
-// invalidates exact paths. A read of a neighbor may still populate memory.
+// Published disk entries and memory entries are invalidated by exact path.
+// A delete on the same stripe does not invalidate a neighbor's cached bytes.
 func (d *DiskCache) readFence(path string) rangeCacheFence {
 	f := d.rangeFence(path)
 	if f.active {
@@ -113,6 +117,7 @@ func (d *DiskCache) loadRangeCacheState() error {
 		d.rangeStateStored.Store(true)
 		copy(d.rangeNamespace[:], data[len(rangeCacheStateMagic):rangeCacheStateHeaderBytes])
 		for i := range d.rangeStripes {
+			d.rangeStripes[i].mayHaveRanges.Store(true)
 			state := binary.LittleEndian.Uint64(data[rangeCacheStateHeaderBytes+i*8:])
 			if state&1 != 0 {
 				epoch := state >> 1
@@ -257,8 +262,8 @@ type rangeCacheDelete struct {
 }
 
 // beginRangeDelete fences cached ranges before backing deletion. It replaces
-// a previously persisted state file at most once per batch and never waits
-// for an in-flight range publisher.
+// a previously persisted state file at most once per batch, without waiting
+// for in-flight data copies, decodes or file syncs.
 func (d *DiskCache) beginRangeDelete(ctx context.Context, paths []string) (*rangeCacheDelete, error) {
 	canonical, err := canonicalFilePaths(paths)
 	if err != nil {
@@ -321,7 +326,11 @@ func (d *DiskCache) beginRangeDelete(ctx context.Context, paths []string) (*rang
 	// Until the first namespace is persisted, no earlier range can be
 	// reopened. An in-memory fence still invalidates in-flight publishers;
 	// a concurrent first fill snapshots these stripes under the same I/O gate.
-	if len(oldStates) > 0 && d.rangeStateStored.Load() {
+	if err := d.retireRangeDirs(ctx, canonical); err != nil {
+		retired.release(oldStates)
+		return nil, err
+	}
+	if d.rangeStateStored.Load() {
 		if err := d.writeRangeCacheState(true); err != nil {
 			retired.release(oldStates)
 			return nil, err
@@ -373,15 +382,87 @@ func (retired *rangeCacheDelete) release(rollback map[uint32]uint64) {
 }
 
 func (d *DiskCache) rangeDir(path string) string {
-	fence := d.rangeFence(path)
-	return d.rangeDirAtEpoch(path, fence.epoch)
-}
-
-func (d *DiskCache) rangeDirAtEpoch(path string, epoch uint64) string {
 	path = canonicalFilePath(path)
 	sum := sha256.Sum256([]byte(path))
 	namespace := hex.EncodeToString(d.rangeNamespace[:])
-	return filepath.Join(d.path, diskCacheShard(path), fmt.Sprintf("%s%s-%016x-%s", rangeDirPrefix, namespace, epoch, hex.EncodeToString(sum[:])))
+	return filepath.Join(d.path, diskCacheShard(path), rangeDirPrefix+namespace+"-obj-"+hex.EncodeToString(sum[:]))
+}
+
+// The stripe fences are already active. Drain renames that claimed before
+// retirement, detach just the selected object directories and make the
+// unlinks durable before allowing the backing delete. Even ENOENT needs a
+// shard barrier: an earlier eviction or failed delete need not have synced it.
+func (d *DiskCache) retireRangeDirs(ctx context.Context, paths []string) error {
+	shards := make(map[string]struct{})
+	for _, path := range paths {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		stripe := &d.rangeStripes[diskCacheShardNumber(path)]
+		if !stripe.mayHaveRanges.Load() {
+			continue
+		}
+		dir := d.rangeDir(path)
+		shard := filepath.Dir(dir)
+		shards[shard] = struct{}{}
+		stripe.publish.Lock()
+		d.directoryMu.Lock() // do not move a directory between MkdirAll and CreateTemp
+		trash, err := trashCacheDir(dir)
+		d.directoryMu.Unlock()
+		stripe.publish.Unlock()
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if err := d.forgetRetiredRanges(ctx, dir, trash); err != nil {
+			return err
+		}
+		if err := os.RemoveAll(trash); err != nil {
+			return err
+		}
+	}
+	if d.rangeStateStored.Load() {
+		for shard := range shards {
+			f, err := os.Open(shard)
+			if os.IsNotExist(err) {
+				continue // writeRangeCacheState syncs the cache root below
+			}
+			if err != nil {
+				return err
+			}
+			if err := errors.Join(f.Sync(), f.Close()); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (d *DiskCache) forgetRetiredRanges(ctx context.Context, dir, trash string) (err error) {
+	f, err := os.Open(trash)
+	if os.IsNotExist(err) { // the cache loader may already have removed an empty directory
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, f.Close()) }()
+	for {
+		names, err := f.Readdirnames(128)
+		for _, name := range names {
+			if strings.HasSuffix(name, cacheFileSuffix) {
+				d.cache.Delete(ctx, filepath.Join(dir, name))
+			}
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
 }
 
 func rangeFilePath(dir string, entry IOEntry) string {

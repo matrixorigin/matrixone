@@ -1560,12 +1560,12 @@ func TestDiskCachePublicationClaimWinsBeforeClose(t *testing.T) {
 			cache.async.ctx,
 			diskPath,
 			tempFile,
-			func() bool {
+			cachePublication{claim: func() bool {
 				claimed := cache.claimAsyncPublication()
 				close(claimReached)
 				<-releaseClaim
 				return claimed
-			},
+			}},
 		)
 		cleanupErr := errors.Join(cleanupTemp(), finishUpdate())
 		releaseReservation()

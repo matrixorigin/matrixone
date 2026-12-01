@@ -553,8 +553,8 @@ func (d *DiskCache) Read(
 		return opened, true, true
 	}
 
-	rangeFence := d.rangeFence(path.File)
-	rangeReadable := !rangeFence.active
+	rangeFence := d.readFence(path.File)
+	rangeReadable := !rangeFence.active || rangeFence.otherPath
 	var rangeDir string
 	fillEntry := func(entry *IOEntry) error {
 		LogEvent(ctx, str_disk_cache_fill_entry_begin)
@@ -573,12 +573,10 @@ func (d *DiskCache) Read(
 		var opened openedDiskCacheFile
 		var openedOK bool
 
-		// Range files from retired generations remain in the LRU but are never
-		// consulted by a read that starts in a newer generation.
 		var diskPath string
 		if rangeReadable {
 			if rangeDir == "" {
-				rangeDir = d.rangeDirAtEpoch(path.File, rangeFence.epoch)
+				rangeDir = d.rangeDir(path.File)
 			}
 			diskPath = rangeFilePath(rangeDir, *entry)
 			if f, newlyOpened, ok := openPath(diskPath); ok {
@@ -768,7 +766,7 @@ func (d *DiskCache) updateRanges(ctx context.Context, vector *IOVector, async bo
 			continue
 		}
 
-		diskPath := d.pathForIOEntryAtEpoch(path, entry, fence.epoch)
+		diskPath := d.pathForIOEntry(path, entry)
 		if async {
 			d.scheduleAsyncUpdate(vector.FilePath, diskPath, entry, onWritten, fence)
 			continue
@@ -820,15 +818,14 @@ func (d *DiskCache) writeEntry(
 		}
 	}
 	var stale bool
+	fence.stripe.mayHaveRanges.Store(true)
 	claim := func() bool {
-		// The generation is part of the path, so a writer racing deletion can
-		// only publish into the retired namespace.
 		stale = !fence.current()
 		return !stale && (claimPublication == nil || claimPublication())
 	}
 	written, writeErr := d.writeFileWithFinalizeMode(ctx, diskPath, func(context.Context) (io.ReadCloser, error) {
 		return io.NopCloser(bytes.NewReader(entry.Data)), nil
-	}, false, claim, notWholeFill)
+	}, false, cachePublication{claim: claim, stripe: fence.stripe}, notWholeFill)
 	if writeErr != nil {
 		d.removeEmptyDirectory(filepath.Dir(diskPath))
 	}
@@ -852,7 +849,7 @@ func (d *DiskCache) writeFile(
 	diskPath string,
 	openReader func(context.Context) (io.ReadCloser, error),
 ) (written bool, err error) {
-	return d.writeFileWithFinalizeMode(ctx, diskPath, openReader, false, nil, notWholeFill)
+	return d.writeFileWithFinalizeMode(ctx, diskPath, openReader, false, cachePublication{}, notWholeFill)
 }
 
 func (d *DiskCache) removeEmptyDirectory(path string) {
@@ -943,7 +940,7 @@ func (d *DiskCache) writeFileWithFinalizeMode(
 	diskPath string,
 	openReader func(context.Context) (io.ReadCloser, error),
 	asyncFinalize bool,
-	claimPublication func() bool,
+	publication cachePublication,
 	fill wholeFill,
 ) (written bool, err error) {
 	defer func() {
@@ -1071,18 +1068,38 @@ func (d *DiskCache) writeFileWithFinalizeMode(
 		return true, nil
 	}
 
-	if err = d.finalizeFile(ctx, diskPath, f, claimPublication); err != nil {
+	if err = d.finalizeFile(ctx, diskPath, f, publication); err != nil {
 		return false, err
 	}
 	fileOwned = false
 	return true, nil
 }
 
+type cachePublication struct {
+	claim  func() bool
+	stripe *rangeCacheStripe
+}
+
+func (p cachePublication) rename(ctx context.Context, src, dst string) error {
+	if p.stripe != nil {
+		p.stripe.publish.RLock()
+		defer p.stripe.publish.RUnlock()
+	}
+	if p.claim != nil {
+		if !p.claim() {
+			return context.Canceled
+		}
+	} else if err := ctx.Err(); err != nil {
+		return err
+	}
+	return os.Rename(src, dst)
+}
+
 func (d *DiskCache) finalizeFile(
 	ctx context.Context,
 	diskPath string,
 	f *os.File,
-	claimPublication func() bool,
+	publication cachePublication,
 ) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -1111,14 +1128,7 @@ func (d *DiskCache) finalizeFile(
 	if d.beforeFilePublication != nil {
 		d.beforeFilePublication()
 	}
-	if claimPublication != nil {
-		if !claimPublication() {
-			return context.Canceled
-		}
-	} else if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := os.Rename(tempPath, diskPath); err != nil {
+	if err := publication.rename(ctx, tempPath, diskPath); err != nil {
 		return err
 	}
 	logutil.Debug("disk cache file written",
@@ -1196,12 +1206,7 @@ func isDiskCacheShard(name string) bool {
 }
 
 func (d *DiskCache) pathForIOEntry(path string, entry IOEntry) string {
-	fence := d.rangeFence(path)
-	return d.pathForIOEntryAtEpoch(path, entry, fence.epoch)
-}
-
-func (d *DiskCache) pathForIOEntryAtEpoch(path string, entry IOEntry, epoch uint64) string {
-	return rangeFilePath(d.rangeDirAtEpoch(path, epoch), entry)
+	return rangeFilePath(d.rangeDir(path), entry)
 }
 
 // IsWholeObjectCached reports a hint from the local disk index without
@@ -1581,7 +1586,7 @@ func (d *DiskCache) fillFile(
 	}
 	diskPath := d.pathForFile(path.File)
 	d.wholeFills.Add(1)
-	written, writeErr := d.writeFileWithFinalizeMode(ctx, diskPath, openReader, asyncFinalize, nil, fill)
+	written, writeErr := d.writeFileWithFinalizeMode(ctx, diskPath, openReader, asyncFinalize, cachePublication{}, fill)
 	d.wholeFills.Add(-1)
 	if writeErr != nil {
 		return d.observeWriteResult(diskPath, writeErr)

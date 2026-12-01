@@ -2,10 +2,17 @@
 
 The local FileService disk cache is disposable. A binary that uses legacy
 range filenames cannot interpret invalidations recorded by a newer binary
-using generation-qualified filenames. The legacy files can still be present
+using object-specific range directories. The legacy files can still be present
 even when the newer binary correctly reports a miss or reads replacement data.
 This is a cache-format constraint, not a guarantee that the underlying database
 or catalog supports a downgrade.
+
+Within one cache, deleting an object retires its range directory before the
+backing delete. Published ranges of other objects remain readable, including
+objects in the same disk shard. An overlapping fill on that shard can skip
+cache publication; the underlying object is untouched. Once persistent range
+state exists, failure to durably retire it or the affected directories fails
+the delete before object storage is changed.
 
 **Before starting an older binary**, stop the service being replaced and
 configure a fresh, empty local `disk-path` for each affected FileService disk
@@ -13,7 +20,8 @@ cache. Verify the mount and resolved directory on every instance being rolled
 back, including when reattaching a persistent volume. Do not point the old
 binary back at its pre-upgrade cache or wait for eviction. Do not clear shared
 object storage, a TN data directory, checkpoints or WAL. Keep authoritative
-storage and backups intact.
+storage and backups intact. If you upgrade again, do not restore the cache
+directory set aside at rollback: it did not observe deletes by the old binary.
 
 ## Rollout check
 

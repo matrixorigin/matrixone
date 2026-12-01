@@ -109,8 +109,8 @@ func TestRangeDeleteAfterReopen(t *testing.T) {
 		require.NoError(t, err)
 		return c
 	}
-	const path = "nested/012-object"
-	const neighbor = path + "-sibling"
+	const path, neighbor = collisionObject, collisionNeighbor
+	require.Equal(t, diskCacheShardNumber(path), diskCacheShardNumber(neighbor))
 	const old = "old"
 	c := open()
 	fill := func(path, data string) {
@@ -140,14 +140,58 @@ func TestRangeDeleteAfterReopen(t *testing.T) {
 	legacy := filepath.Join(dir, diskCacheShard(path), "0-3"+path+cacheFileSuffix)
 	require.NoError(t, os.MkdirAll(filepath.Dir(legacy), 0755))
 	require.NoError(t, os.WriteFile(legacy, []byte(old), 0600))
-	require.NoError(t, c.DeletePaths(ctx, []string{"nested/./012-object"}))
+	// A neighbor must remain warm even while backing deletion is in flight.
+	deleting, err := c.beginRangeDelete(ctx, []string{path})
+	require.NoError(t, err)
+	check(neighbor, "sib")
+	check(path, "")
+	require.NoError(t, c.DeletePaths(ctx, []string{"data/./object-0100"}))
+	deleting.finish()
 	check(path, "")
 	check(neighbor, "sib")
 	c.Close(ctx)
 	c = open()
 	check(path, "")
+	check(neighbor, "sib")
 	fill(path, "new")
 	check(path, "new")
+	c.Close(ctx)
+	c = open()
+	check(path, "new")
+	check(neighbor, "sib")
+}
+
+func TestDisjointGCBatchesKeepLiveRanges(t *testing.T) {
+	ctx := t.Context()
+	c, err := NewDiskCache(ctx, t.TempDir(), fscache.ConstCapacity(128<<20), nil, false, nil, "")
+	require.NoError(t, err)
+	defer c.Close(ctx)
+	key := func(i int) string { return fmt.Sprintf("objects/%08d", i) }
+	const live = 256
+	for i := range live {
+		require.NoError(t, c.Update(ctx, &IOVector{FilePath: key(i), Entries: []IOEntry{
+			{Offset: 1, Size: 3, Data: []byte("234")},
+		}}, false))
+	}
+	checkWarm := func() {
+		t.Helper()
+		for i := range live {
+			v := IOVector{FilePath: key(i), Entries: []IOEntry{{Offset: 1, Size: 3}}}
+			require.NoError(t, c.Read(ctx, &v))
+			require.True(t, v.Entries[0].done, v.FilePath)
+			require.Equal(t, "234", string(v.Entries[0].Data))
+			v.Release()
+		}
+	}
+	checkWarm()
+	dead := make([]string, 1000)
+	for batch := range 4 {
+		for i := range dead {
+			dead[i] = key(live + batch*len(dead) + i)
+		}
+		require.NoError(t, c.DeletePaths(ctx, dead))
+		checkWarm() // No refills between GC batches.
+	}
 }
 
 func TestSmallDiskCacheDeleteIsColdAfterReopen(t *testing.T) {

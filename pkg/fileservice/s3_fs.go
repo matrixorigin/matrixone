@@ -850,7 +850,7 @@ func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
 			if err != nil || filled {
 				return err
 			}
-			if recheck && !s.diskCache.cache.Contains(s.diskCache.pathForIOEntryAtEpoch(path.File, *entry, rangeFence.epoch)) {
+			if recheck && !s.diskCache.cache.Contains(s.diskCache.pathForIOEntry(path.File, *entry)) {
 				return nil
 			}
 		}

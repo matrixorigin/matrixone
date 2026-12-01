@@ -292,7 +292,7 @@ func (d *DiskCache) readPendingSmallExtent(ctx context.Context, path string, ent
 	if !fence.current() {
 		return false, nil
 	}
-	diskPath := d.pathForIOEntryAtEpoch(path, *entry, fence.epoch)
+	diskPath := d.pathForIOEntry(path, *entry)
 	a := &d.async
 	a.mu.Lock()
 	var data []byte
@@ -414,7 +414,7 @@ func (d *DiskCache) runAsyncUpdates() {
 						d.async.ctx,
 						job.diskPath,
 						job.finalize.file,
-						d.claimAsyncPublication,
+						cachePublication{claim: d.claimAsyncPublication},
 					)
 					d.evictForDiskFull(d.async.ctx, job.finalize.err)
 				} else {
