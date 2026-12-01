@@ -1,6 +1,18 @@
 # FULLTEXT2 #28005 cache contract and test matrix
 
-## Current contract
+## Issue requirement and current implementation
+
+[#28005](https://github.com/matrixorigin/matrixone/issues/28005) requires CDC to
+persist tail frames while leaving warm cache entries resident and immutable
+until ordinary stale/TTL eviction. Warm searches must be able to finish without
+waiting for a CDC-triggered refresh. The
+[QA result](https://github.com/matrixorigin/matrixone/issues/28005#issuecomment-6598390813)
+records a failure against that requirement. A product decision is pending on
+whether to restore strict retention or adopt reader-safe idle refresh and
+update the issue's acceptance criteria. The decision must also account for
+the post-commit visibility requested in #30401.
+
+### Current implementation after #30606
 
 A reader uses an immutable FULLTEXT2 index generation. An ordinary, successful
 CDC flush that commits new tail segments may retire the current cache entry on
@@ -23,7 +35,19 @@ applies the change. Measure visibility from both the application commit and the
 subsequent tail commit. The single-CN #30401 checkpoint records visibility for
 that deployment.
 
-## Current acceptance matrix
+## Pending QA checks
+
+The CDC and visibility rows below characterize the current implementation.
+An observed CDC-triggered idle eviction still fails the strict-retention
+requirement. If strict retention is restored, compare busy and idle warm
+generation identities before and after a successful non-empty flush,
+including a successful retry. Verify durable tail and watermark advancement,
+continued warm reads without waiting for refresh, and the exact MATCH IDs
+after ordinary stale/TTL replacement at a read point that sees the tail
+commit. If idle refresh is adopted, use the current-implementation outcomes
+below after the revised acceptance criteria are recorded in #28005.
+
+### CDC and query visibility
 
 | Scenario | Existing evidence | Remaining deployment evidence |
 | --- | --- | --- |
@@ -33,17 +57,35 @@ that deployment.
 | Successful empty tail flush | Source inspection of `RunFulltext2` shows that a tail batch updates the watermark in the flush transaction and only a successful flush with segments attempts eviction. | Commit an empty tail batch whose upper bound exceeds the starting watermark. Assert that the persisted watermark reaches that upper bound, no new tail frames are committed, and the same warm generation stays resident through the flush. |
 | Failed tail flush and retry | Source inspection of `RunFulltext2` and `RunTxnWithSqlContext` shows that a failure in the transaction callback takes the rollback path and the consumer returns before eviction. | Inject a failure after staging tail writes and the watermark update, before commit, and confirm rollback. Assert that the persisted watermark, durable tail, and warm generation retain their pre-flush state. Retry the same non-empty batch successfully and assert the intended watermark, one committed set of tail changes, local idle eviction, and exact MATCH IDs after reload at a read point that sees the retry commit. |
 | Remote CN and routine replacement | FULLTEXT2 `IsStale` checks both the loaded base timestamp and tail generation. | Warm both CNs and identify the consumer CN. Record when the other CN first loads the new generation, and verify expiry or stale replacement and exact results there and through Proxy. |
-| MERGE, REBUILD, restart and cancellation | See the historical matrix below for component test references. | Record operation return, the first correct query on both CNs, recovery after CN and Proxy restart, and resource release after cancellation and load failure. |
+
+### Lifecycle and resource cleanup
+
+These checks apply under either CDC policy. Identify the exact mappings,
+file-cache holds, and operation-owned temporary files before the transition.
+At the relevant owner completion point, verify the retired mappings are
+gone, holds are released, and operation-owned temporary files are removed.
+A shared index-file cache entry may remain on disk under its own retention
+policy. Verify that a retired owner no longer pins it and that it can be
+reclaimed under that policy once the remaining owners release their holds.
+Use per-resource evidence such as Linux process maps, file paths and cache
+hold observations.
+
+| Scenario | Pending verification |
+| --- | --- |
+| Ordinary stale/TTL eviction | Observe retirement of the exact warm generation and cleanup after any in-flight readers finish. Confirm the replacement generation produces the expected MATCH IDs. |
+| MERGE and REBUILD | For each operation, check cleanup of operation-owned resources at completion and of old generations when they retire. Observe retirement on each CN under its own invalidation or replacement path, then check the first correct query on both CNs and through Proxy. |
+| Graceful shutdown and restart | Observe CN cache teardown and release of generation-owned resources during graceful shutdown. After CN and Proxy restart, check recovery and the first correct query on each route. |
+| Cancellation and partial load failure | Exercise a canceled waiter during load/replacement and a load canceled or failed after acquiring resources. Check bounded completion, release by the failed load owner, and the first correct query after retry. On Linux, run `TestFulltext2SearchLoadTailFailureReleasesOwnedMmap` and retain the before/after `/proc/self/maps` evidence for the acquired mapping. The component test uses a controlled tail error and a test index file. Deployment cleanup remains pending. |
 
 Record the immutable build, topology, reader and consumer placement,
-configuration, observed generation, and SQL results. The deployment checks
-above are pending for this contract.
+configuration, observed generations, SQL results, and resource evidence.
+The deployment checks above remain pending.
 
 ## Historical strict-retention tests
 
-The material below records the earlier contract and its original test
-environment. The earlier expected retention of an idle cache after a
-successful non-empty flush has been superseded by the current contract.
+The material below records earlier execution against strict retention in its
+original test environment. The issue's acceptance decision and current-build
+QA remain pending.
 
 ### Frozen inputs
 
