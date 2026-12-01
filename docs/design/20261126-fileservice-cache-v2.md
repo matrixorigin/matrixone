@@ -343,6 +343,13 @@ So nothing waits in a cycle, whatever callers do.
   covering file-backed fill, so its caller gets its parts as they are read.
 - **`ColumnPrefetch` implies `SkipFullFilePreloads`.** A read that prefetches only its
   columns never preloads the whole object.
+- **`IndexFileObject` never comes with `SkipAllCache` (decision, 2026-12-01).** The two
+  conflict: one reads an object through the index-file cache, the other reads no cache.
+  No caller combines them: `IndexFileObject` is set only by IVF-Flat entries reads, on top
+  of a planner policy (`ColumnPrefetch`, `SkipFullFilePreloads`, `NarrowRead`) and a query
+  context that never skips every cache; `SkipAllCache` is set only by reads of the
+  storage engine (merge, loaders) and ETL paths, which never mark index objects. A read
+  with both bits is outside the contract.
 - **A closed server still aborts multipart uploads.** A write whose part fails after
   close aborts its upload, so no upload is left open at the provider.
 - **A storage error of a joined fill fails the reads that joined it.** A read that joined
