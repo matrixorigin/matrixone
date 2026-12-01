@@ -13061,6 +13061,22 @@ var supportedOthersBuiltIns = []FuncNew{
 		},
 	},
 
+	{
+		functionId: IVF_EXACT_PK_IN,
+		class:      plan.Function_INTERNAL,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    checkIvfExactPKIn,
+		Overloads: []overload{
+			{
+				overloadId: 0,
+				retType: func([]types.Type) types.Type {
+					return types.T_bool.ToType()
+				},
+				newOpWithFree: newIvfExactPKIn,
+			},
+		},
+	},
+
 	// function `internal_char_length`
 	{
 		functionId: INTERNAL_CHAR_LENGTH,

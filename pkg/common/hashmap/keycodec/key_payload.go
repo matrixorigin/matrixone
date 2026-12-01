@@ -27,6 +27,14 @@ import (
 // KeyChunkRows is the maximum row count of one collected runtime-key vector.
 const KeyChunkRows = 8192
 
+// MembershipKeyChunkBytes bounds a membership frame before it is passed to
+// the internal SQL executor or a remote scan. Row count alone cannot bound
+// variable-width keys.
+const MembershipKeyChunkBytes = 16 << 20
+
+// SmallMembershipKeyRows is the crossover for a small exact predicate.
+const SmallMembershipKeyRows = 100
+
 // KeyPayload is immutable, complete runtime-filter key data. The first chunk
 // is inline so a small filter needs no chunk-directory allocation. Encodings
 // and the directory are transferred to the payload, not copied. The caller
