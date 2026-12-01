@@ -29,6 +29,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/iceberg/api"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/metadata"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 )
 
 type ParquetConcatRewriteDataFilesCompactor struct {
@@ -1078,10 +1079,10 @@ func rewriteDataFilesColumnIndexByName(file *parquet.File, names ...string) (int
 	}
 	wanted := make(map[string]struct{}, len(names))
 	for _, name := range names {
-		wanted[strings.ToLower(strings.TrimSpace(name))] = struct{}{}
+		wanted[sqlcompat.ToLower(strings.TrimSpace(name))] = struct{}{}
 	}
 	for _, col := range file.Root().Columns() {
-		if _, ok := wanted[strings.ToLower(strings.TrimSpace(col.Name()))]; ok {
+		if _, ok := wanted[sqlcompat.ToLower(strings.TrimSpace(col.Name()))]; ok {
 			return int(col.Index()), true
 		}
 	}

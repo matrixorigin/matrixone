@@ -16,9 +16,9 @@ package plan
 
 import (
 	"context"
-	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -49,7 +49,7 @@ func (b *ReplaceValueBinder) BindColRef(astExpr *tree.UnresolvedName, _ int32, _
 	if astExpr.NumParts > 1 {
 		return nil, moerr.NewInvalidInputf(b.GetContext(), "qualified column reference '%s' is not allowed in replace set value", tree.String(astExpr, dialect.MYSQL))
 	}
-	colName := strings.ToLower(astExpr.ColName())
+	colName := sqlcompat.ToLower(astExpr.ColName())
 	colIdx, ok := b.tableDef.Name2ColIndex[colName]
 	if !ok {
 		return nil, moerr.NewInvalidInputf(b.GetContext(), "column '%s' does not exist", astExpr.ColNameOrigin())

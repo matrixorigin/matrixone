@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	sqldatastream "github.com/matrixorigin/matrixone/pkg/sql/datastream"
@@ -118,7 +119,7 @@ func constructCreateTableSQLWithFormat(
 				return "", nil, err
 			}
 			for _, column := range mongoEnvelope.Columns {
-				mongoColumns[strings.ToLower(column.Name)] = column
+				mongoColumns[sqlcompat.ToLower(column.Name)] = column
 			}
 		}
 	}
@@ -193,7 +194,8 @@ func constructCreateTableSQLWithFormat(
 			}
 			typeStr = strings.ToLower(typeStr[:prefix]) + typeStr[prefix:]
 		} else {
-			typeStr = strings.ToLower(typeStr)
+			// The legacy DUMP fingerprint also lowercases SET member labels.
+			typeStr = sqlcompat.ToLower(typeStr)
 		}
 		fmt.Fprintf(buf, "  %s %s", sqlquote.Ident(colNameOrigin), typeStr)
 		if !legacySchemaHash {
@@ -263,7 +265,7 @@ func constructCreateTableSQLWithFormat(
 				buf.WriteString(formatDDLComment(col.Comment, noBackslashEscapes))
 			}
 		}
-		if mapping, ok := mongoColumns[strings.ToLower(col.Name)]; ok {
+		if mapping, ok := mongoColumns[sqlcompat.ToLower(col.Name)]; ok {
 			buf.WriteString(" MONGODB_PATH '")
 			buf.WriteString(formatStrInSingleQuotes(mapping.Path))
 			buf.WriteString("' MONGODB_CONVERT '")

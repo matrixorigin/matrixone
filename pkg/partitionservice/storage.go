@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -1000,7 +1001,7 @@ func parsePartitionCreate(ctx context.Context, def *plan.TableDef) (*tree.Create
 		if !ok {
 			continue
 		}
-		domain, ok := stmt.InheritedEnums[strings.ToLower(col.Name.ColName())]
+		domain, ok := stmt.InheritedEnums[sqlcompat.ToLower(col.Name.ColName())]
 		if !ok {
 			continue
 		}

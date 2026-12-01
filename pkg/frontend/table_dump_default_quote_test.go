@@ -70,3 +70,23 @@ func TestTableDumpEnumHashPreserves42(t *testing.T) {
 	legacySQL := "CREATE TABLE `__table_dump_target__` (\n  `e` enum('line\\nbreak','cr\\rend','nul\\0byte','literal\\t') DEFAULT NULL\n)"
 	require.Equal(t, fmt.Sprintf("%x", sha256.Sum256([]byte(legacySQL))), got)
 }
+
+func TestTableDumpSetHashPreserves42(t *testing.T) {
+	for _, tc := range []struct{ member, legacy string }{
+		{"Ɤ", "Ɤ"},
+		{"ɤ", "ɤ"},
+		{"ASCII", "ascii"},
+	} {
+		t.Run(tc.member, func(t *testing.T) {
+			def := &plan.TableDef{Name: "source", Cols: []*plan.ColDef{{
+				Name:    "s",
+				Typ:     plan.Type{Id: int32(types.T_uint64), Enumvalues: tc.member},
+				Default: &plan.Default{NullAbility: true},
+			}}}
+			got, err := tableSchemaHash(def)
+			require.NoError(t, err)
+			legacySQL := "CREATE TABLE `__table_dump_target__` (\n  `s` set('" + tc.legacy + "') DEFAULT NULL\n)"
+			require.Equal(t, fmt.Sprintf("%x", sha256.Sum256([]byte(legacySQL))), got)
+		})
+	}
+}

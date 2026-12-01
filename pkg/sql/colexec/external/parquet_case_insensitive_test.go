@@ -635,6 +635,33 @@ func TestParquetScan_CaseInsensitive(t *testing.T) {
 		require.Equal(t, int32(200), col1[0])
 	})
 
+	t.Run("distinct_under_unicode_15", func(t *testing.T) {
+		f := createParquetFileWithData(t, []string{"Ɤ", "ɤ"}, []int32{11, 99})
+		h := &ParquetHandler{file: f, batchCnt: 2}
+		columnType := plan.Type{Id: int32(types.T_int32)}
+		param := &ExternalParam{
+			ExParamConst: ExParamConst{
+				Ctx: t.Context(),
+				Attrs: []plan.ExternAttr{
+					{ColName: "ɤ", ColIndex: 0},
+					{ColName: "Ɤ", ColIndex: 1},
+				},
+				Cols: []*plan.ColDef{{Typ: columnType}, {Typ: columnType}},
+			},
+			ExParam: ExParam{Fileparam: &ExFileparam{FileCnt: 1, FileIndex: 1}},
+		}
+		require.NoError(t, h.prepare(param))
+
+		bat := batch.NewWithSize(2)
+		defer bat.Clean(proc.Mp())
+		bat.Vecs[0] = vector.NewVec(types.T_int32.ToType())
+		bat.Vecs[1] = vector.NewVec(types.T_int32.ToType())
+		require.NoError(t, h.getData(bat, param, proc))
+		require.Equal(t, 1, bat.RowCount())
+		require.Equal(t, []int32{99}, vector.MustFixedColWithTypeCheck[int32](bat.Vecs[0]))
+		require.Equal(t, []int32{11}, vector.MustFixedColWithTypeCheck[int32](bat.Vecs[1]))
+	})
+
 	t.Run("scan_with_mixed_case", func(t *testing.T) {
 		// Create parquet file with mixed case columns
 		f := createParquetFileWithData(t, []string{"FlightDate", "DepDelay"}, []int32{300, 400})

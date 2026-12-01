@@ -14,9 +14,7 @@
 
 package tree
 
-import (
-	"strings"
-)
+import "github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 
 type CStrParts [4]*CStr
 type CStr struct {
@@ -33,7 +31,7 @@ func NewCStr(str string, lower int64) *CStr {
 		cs.c = cs.o
 		return cs
 	}
-	cs.c = strings.ToLower(cs.o)
+	cs.c = sqlcompat.ToLower(cs.o)
 	return cs
 }
 

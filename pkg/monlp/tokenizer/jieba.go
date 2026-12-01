@@ -18,10 +18,10 @@ import (
 	"fmt"
 	"iter"
 	"os"
-	"strings"
 	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/yanyiwu/gojieba"
 )
 
@@ -142,7 +142,7 @@ func isAllBreaker(s string) bool {
 		return true
 	}
 	for _, r := range s {
-		if !isBreakerRune(r) {
+		if !IsNgramSeparator(r) {
 			return false
 		}
 	}
@@ -170,7 +170,7 @@ func (t *JiebaTokenizer) Tokenize(input []byte) iter.Seq2[Token, error] {
 
 		var tokenPos int32
 		emit := func(word string, bytePos int32) bool {
-			lowered := strings.ToLower(word)
+			lowered := sqlcompat.ToLower(word)
 			bs := truncateUTF8([]byte(lowered), MAX_TOKEN_SIZE)
 			var tk Token
 			tk.TokenBytes[0] = byte(len(bs))

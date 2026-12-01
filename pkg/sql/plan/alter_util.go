@@ -15,10 +15,9 @@
 package plan
 
 import (
-	"strings"
-
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 )
 
 // renameIndexColumnParts preserves implicit locators and updates prefix
@@ -29,7 +28,7 @@ func renameIndexColumnParts(table *TableDef, oldName, newName string) (bool, []*
 	for _, index := range table.Indexes {
 		explicit := false
 		for i, part := range index.Parts {
-			if !strings.EqualFold(catalog.ResolveAlias(part), oldName) {
+			if !sqlcompat.EqualFold(catalog.ResolveAlias(part), oldName) {
 				continue
 			}
 			if catalog.IsAlias(part) {
@@ -49,7 +48,7 @@ func renameIndexColumnParts(table *TableDef, oldName, newName string) (bool, []*
 		}
 		var prefixName string
 		for name := range prefixes {
-			if strings.EqualFold(name, oldName) {
+			if sqlcompat.EqualFold(name, oldName) {
 				if prefixName != "" {
 					return false, nil, moerr.NewInvalidInputNoCtxf("ambiguous index prefix metadata for column %q", oldName)
 				}
@@ -63,7 +62,7 @@ func renameIndexColumnParts(table *TableDef, oldName, newName string) (bool, []*
 			continue
 		}
 		for name := range prefixes {
-			if name != prefixName && strings.EqualFold(name, newName) {
+			if name != prefixName && sqlcompat.EqualFold(name, newName) {
 				return false, nil, moerr.NewInvalidInputNoCtxf("conflicting index prefix metadata for column %q", newName)
 			}
 		}
@@ -92,7 +91,7 @@ func renameIndexColumnParts(table *TableDef, oldName, newName string) (bool, []*
 // FindColumn finds column in cols by name.
 func FindColumn(cols []*ColDef, name string) *ColDef {
 	for _, col := range cols {
-		if strings.EqualFold(col.Name, name) {
+		if sqlcompat.EqualFold(col.Name, name) {
 			return col
 		}
 	}

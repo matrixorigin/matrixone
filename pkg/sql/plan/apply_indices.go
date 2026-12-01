@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -771,7 +772,7 @@ func (builder *QueryBuilder) pushRegularIndexBackfillTop(projNode *plan.Node, co
 	}
 	var def *plan.IndexDef
 	for _, candidate := range base.TableDef.Indexes {
-		if usableRegularHintIndex(candidate) && strings.EqualFold(candidate.IndexName, index.IndexScanInfo.IndexName) {
+		if usableRegularHintIndex(candidate) && sqlcompat.EqualFold(candidate.IndexName, index.IndexScanInfo.IndexName) {
 			def = candidate
 			break
 		}
@@ -2156,7 +2157,7 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexCandidates(nodeID
 	spatialIndexes = builder.filterIndexesByScanHints(node, spatialIndexes)
 	if candidates != nil {
 		indexes = slices.DeleteFunc(indexes, func(idx *plan.IndexDef) bool {
-			_, ok := candidates[strings.ToLower(idx.IndexName)]
+			_, ok := candidates[sqlcompat.ToLower(idx.IndexName)]
 			return !ok
 		})
 		spatialIndexes = nil
@@ -4221,7 +4222,7 @@ func (builder *QueryBuilder) applyForcedJoinFilterFallback(nodeID int32, node *p
 	}
 	candidates := make(map[string]struct{}, len(indexes))
 	for _, idxDef := range indexes {
-		candidates[strings.ToLower(idxDef.IndexName)] = struct{}{}
+		candidates[sqlcompat.ToLower(idxDef.IndexName)] = struct{}{}
 	}
 	access := builder.applyIndicesForFiltersRegularIndexCandidates(child.NodeId, child, colRefCnt, idxColMap, candidates, false)
 	return publish(access)
@@ -4298,7 +4299,7 @@ func (builder *QueryBuilder) applyForcedJoinAccess(accessID int32, colRefCnt map
 	}
 	if indexScan.IndexScanInfo.IsIndexScan {
 		for _, idxDef := range indexes {
-			if strings.EqualFold(indexScan.IndexScanInfo.IndexName, idxDef.IndexName) {
+			if sqlcompat.EqualFold(indexScan.IndexScanInfo.IndexName, idxDef.IndexName) {
 				return accessID, nil
 			}
 		}
@@ -4307,7 +4308,7 @@ func (builder *QueryBuilder) applyForcedJoinAccess(accessID int32, colRefCnt map
 		if accessID == scan.NodeId && len(scan.FilterList) > 0 && !builder.isScanProtected(scan.NodeId) && !builder.scanHasMatchedFullTextFilter(scan) {
 			candidates := make(map[string]struct{}, len(indexes))
 			for _, idxDef := range indexes {
-				candidates[strings.ToLower(idxDef.IndexName)] = struct{}{}
+				candidates[sqlcompat.ToLower(idxDef.IndexName)] = struct{}{}
 			}
 			filtered := builder.applyIndicesForFiltersRegularIndexCandidates(scan.NodeId, scan, colRefCnt, idxColMap, candidates, false)
 			if filtered != scan.NodeId {

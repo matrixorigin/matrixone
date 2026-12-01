@@ -17,13 +17,13 @@ package cuvs
 import (
 	"encoding/hex"
 	"fmt"
-	"strings"
 
 	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
@@ -38,7 +38,7 @@ func ReindexChangesStorageType(table *plan.TableDef, index *plan.IndexDef, oldQu
 	}
 	if len(index.Parts) == 1 {
 		for _, column := range table.Cols {
-			if strings.EqualFold(column.Name, index.Parts[0]) {
+			if sqlcompat.EqualFold(column.Name, index.Parts[0]) {
 				baseType := types.T(column.Typ.Id)
 				return metric.CuvsStorageQuantization(baseType, oldQuantization) !=
 					metric.CuvsStorageQuantization(baseType, newQuantization)

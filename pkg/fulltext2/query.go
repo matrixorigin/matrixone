@@ -17,12 +17,12 @@ package fulltext2
 import (
 	"strconv"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/fulltext"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/monlp/tokenizer"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
@@ -88,7 +88,7 @@ func normalizeParser(p string) string {
 // ngram-3 index) matches via a word* prefix rather than an empty exact-term lookup.
 func hasCJK(s string) bool {
 	for _, r := range s {
-		if r > 0x7FF && !unicode.IsPunct(r) && !unicode.IsSpace(r) {
+		if r > 0x7FF && !tokenizer.IsNgramSeparator(r) {
 			return true
 		}
 	}
@@ -446,17 +446,6 @@ func phraseSlots(pattern, parser string) ([]phraseSlot, error) {
 	return ngramPhraseSlots(pattern), nil
 }
 
-// isBreakerRune / isLatinRune mirror SimpleTokenizer's run classification (simple.go) so
-// the query decomposition segments runs exactly as the document tokenizer does.
-func isBreakerRune(r rune) bool {
-	if r < 128 {
-		return !((r >= '0' && r <= '9') || (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z'))
-	}
-	return unicode.IsPunct(r) || unicode.IsSpace(r)
-}
-
-func isLatinRune(r rune) bool { return r < 0x7FF }
-
 // ngramPhraseSlots decomposes an ngram-parser query into positional phrase slots that
 // match the SimpleTokenizer document index WITHOUT word* prefixes for CJK runs >= 3
 // chars. A CJK run is covered by EXACT full trigrams at char step ngramSize PLUS a final
@@ -482,22 +471,22 @@ func ngramPhraseSlots(pattern string) []phraseSlot {
 	var slots []phraseSlot
 	i := 0
 	for i < n {
-		if isBreakerRune(runes[i]) {
+		if tokenizer.IsNgramSeparator(runes[i]) {
 			i++
 			continue
 		}
-		if isLatinRune(runes[i]) {
+		if tokenizer.IsNgramLatin(runes[i]) {
 			j := i
-			for j < n && !isBreakerRune(runes[j]) && isLatinRune(runes[j]) {
+			for j < n && !tokenizer.IsNgramSeparator(runes[j]) && tokenizer.IsNgramLatin(runes[j]) {
 				j++
 			}
-			slots = append(slots, phraseSlot{term: strings.ToLower(string(runes[i:j])), off: bpos[i]})
+			slots = append(slots, phraseSlot{term: sqlcompat.ToLower(string(runes[i:j])), off: bpos[i]})
 			i = j
 			continue
 		}
 		// CJK run [i, j)
 		j := i
-		for j < n && !isBreakerRune(runes[j]) && !isLatinRune(runes[j]) {
+		for j < n && !tokenizer.IsNgramSeparator(runes[j]) && !tokenizer.IsNgramLatin(runes[j]) {
 			j++
 		}
 		if j-i < ngramSize {

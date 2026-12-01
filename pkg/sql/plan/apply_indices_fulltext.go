@@ -18,12 +18,12 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/fulltext2"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
@@ -916,7 +916,7 @@ func (builder *QueryBuilder) tryApplyCoveredFulltext2(nodeID int32, projNode, so
 	pkColName := scanNode.TableDef.Pkey.PkeyColName
 	var pkColPos int32 = -1
 	for i, c := range scanNode.TableDef.Cols {
-		if strings.EqualFold(c.Name, pkColName) {
+		if sqlcompat.EqualFold(c.Name, pkColName) {
 			pkColPos = int32(i)
 			break
 		}
@@ -959,32 +959,25 @@ func (builder *QueryBuilder) tryApplyCoveredFulltext2(nodeID int32, projNode, so
 		return false, nil // residual varchar/complex predicate stays on the base scan → not covered
 	}
 
-	// (d) coverage: every projected base-scan ColRef must be the pk or an include column
-	// (the MATCH funcs are replaced by score, so skip them). Build the include-name set.
-	incSet := make(map[string]int, len(incCols))
-	for j, n := range incCols {
-		incSet[strings.ToLower(n)] = j
+	// Resolve the index's include names at the catalog boundary. Check coverage
+	// and remap by scan position so display names cannot change the output slot.
+	outputByColumn := make(map[int32]int32, len(incCols)+1)
+	for j, name := range incCols {
+		pos, ok := scanNode.TableDef.Name2ColIndex[sqlcompat.ToLower(name)]
+		if !ok {
+			return false, nil
+		}
+		outputByColumn[pos] = int32(2 + j)
 	}
-	covered := true
+	outputByColumn[pkColPos] = 0
 	for i, expr := range projNode.ProjectList {
 		if isProjIndexPosition(projids, int32(i)) {
 			continue // this projection is the MATCH → becomes score, handled below
 		}
-		coveredBaseColRefs(expr, scanTag, func(colPos int32, name string) bool {
-			if colPos == pkColPos {
-				return true
-			}
-			cn := name
-			if cn == "" && colPos >= 0 && int(colPos) < len(scanNode.TableDef.Cols) {
-				cn = scanNode.TableDef.Cols[colPos].Name
-			}
-			if _, ok := incSet[strings.ToLower(cn)]; ok {
-				return true
-			}
-			covered = false
-			return false
-		})
-		if !covered {
+		if !visitFulltextBaseColRefs(expr, scanTag, func(col *plan.ColRef) bool {
+			_, ok := outputByColumn[col.ColPos]
+			return ok
+		}) {
 			return false, nil
 		}
 	}
@@ -1084,8 +1077,13 @@ func (builder *QueryBuilder) tryApplyCoveredFulltext2(nodeID int32, projNode, so
 			continue
 		}
 		projNode.ProjectList[i] = replaceScoreFnInExprBy(projNode.ProjectList[i], wrappedRewriter)
-		projNode.ProjectList[i] = remapCoveredBaseColRefs(projNode.ProjectList[i], scanTag, ftTag,
-			pkColPos, incSet, scanNode)
+		visitFulltextBaseColRefs(projNode.ProjectList[i], scanTag, func(col *plan.ColRef) bool {
+			if slot, ok := outputByColumn[col.ColPos]; ok {
+				col.RelPos = ftTag
+				col.ColPos = slot
+			}
+			return true
+		})
 	}
 
 	if err := builder.recordPreparedPluginDependencies(scanNode); err != nil {
@@ -1105,69 +1103,31 @@ func isProjIndexPosition(projids []int32, i int32) bool {
 	return false
 }
 
-// coveredBaseColRefs walks expr and invokes visit(colPos, name) for every base-scan ColRef
-// (RelPos == scanTag). visit returns false to stop the walk early (coverage failed).
-func coveredBaseColRefs(expr *plan.Expr, scanTag int32, visit func(colPos int32, name string) bool) bool {
+// visitFulltextBaseColRefs walks the references bound to the base scan.
+// The visitor may return false to stop at an uncovered column.
+func visitFulltextBaseColRefs(expr *plan.Expr, scanTag int32, visit func(*plan.ColRef) bool) bool {
 	if expr == nil {
 		return true
 	}
 	switch impl := expr.Expr.(type) {
 	case *plan.Expr_Col:
 		if impl.Col.RelPos == scanTag {
-			return visit(impl.Col.ColPos, impl.Col.Name)
+			return visit(impl.Col)
 		}
 	case *plan.Expr_F:
 		for _, arg := range impl.F.Args {
-			if !coveredBaseColRefs(arg, scanTag, visit) {
+			if !visitFulltextBaseColRefs(arg, scanTag, visit) {
 				return false
 			}
 		}
 	case *plan.Expr_List:
 		for _, sub := range impl.List.List {
-			if !coveredBaseColRefs(sub, scanTag, visit) {
+			if !visitFulltextBaseColRefs(sub, scanTag, visit) {
 				return false
 			}
 		}
 	}
 	return true
-}
-
-// remapCoveredBaseColRefs rewrites, in place, every base-scan ColRef (RelPos == scanTag) in
-// expr to the equivalent TVF output column: the pk -> TVF col 0, an include column -> TVF
-// col 2+j (j = its include index). All such ColRefs are guaranteed pk/include by the (d)
-// coverage guard, so no default branch is needed. Returns expr for convenience.
-func remapCoveredBaseColRefs(expr *plan.Expr, scanTag, ftTag, pkColPos int32,
-	incSet map[string]int, scanNode *plan.Node) *plan.Expr {
-	if expr == nil {
-		return nil
-	}
-	switch impl := expr.Expr.(type) {
-	case *plan.Expr_Col:
-		if impl.Col.RelPos == scanTag {
-			if impl.Col.ColPos == pkColPos {
-				impl.Col.RelPos = ftTag
-				impl.Col.ColPos = 0
-			} else {
-				name := impl.Col.Name
-				if name == "" && impl.Col.ColPos >= 0 && int(impl.Col.ColPos) < len(scanNode.TableDef.Cols) {
-					name = scanNode.TableDef.Cols[impl.Col.ColPos].Name
-				}
-				if j, ok := incSet[strings.ToLower(name)]; ok {
-					impl.Col.RelPos = ftTag
-					impl.Col.ColPos = int32(2 + j)
-				}
-			}
-		}
-	case *plan.Expr_F:
-		for _, arg := range impl.F.Args {
-			remapCoveredBaseColRefs(arg, scanTag, ftTag, pkColPos, incSet, scanNode)
-		}
-	case *plan.Expr_List:
-		for _, sub := range impl.List.List {
-			remapCoveredBaseColRefs(sub, scanTag, ftTag, pkColPos, incSet, scanNode)
-		}
-	}
-	return expr
 }
 
 func (builder *QueryBuilder) scanHasMatchedFullTextFilter(node *plan.Node) bool {
@@ -1269,7 +1229,15 @@ func (builder *QueryBuilder) equalsFullTextMatchFunc(fn1 *plan.Function, fn2 *pl
 
 	// check index parts
 	for i := 2; i < nargs1; i++ {
-		if !strings.EqualFold(fn1.Args[i].GetCol().GetName(), fn2.Args[i].GetCol().GetName()) {
+		left, right := fn1.Args[i].GetCol(), fn2.Args[i].GetCol()
+		if left == nil || right == nil || left.RelPos != right.RelPos {
+			return false
+		}
+		if left.ColPos >= 0 && right.ColPos >= 0 {
+			if left.ColPos != right.ColPos {
+				return false
+			}
+		} else if left.Name == "" || !sqlcompat.EqualFold(left.Name, right.Name) {
 			return false
 		}
 	}
@@ -1316,11 +1284,11 @@ func (builder *QueryBuilder) findMatchFullTextIndex(fn *plan.Function, scanNode 
 		}
 
 		colName := col.Name
-		if colName == "" {
-			if col.ColPos < 0 || int(col.ColPos) >= len(scanNode.TableDef.Cols) {
-				return nil
-			}
+		if col.ColPos >= 0 && int(col.ColPos) < len(scanNode.TableDef.Cols) {
 			colName = scanNode.TableDef.Cols[col.ColPos].Name
+		}
+		if colName == "" {
+			return nil
 		}
 		argColNames = append(argColNames, colName)
 	}
@@ -1348,7 +1316,7 @@ func (builder *QueryBuilder) findMatchFullTextIndex(fn *plan.Function, scanNode 
 		for _, p := range idx.Parts {
 			partName := catalog.ResolveAlias(p)
 			for _, colName := range argColNames {
-				if strings.EqualFold(partName, colName) || strings.EqualFold(p, colName) {
+				if sqlcompat.EqualFold(partName, colName) || sqlcompat.EqualFold(p, colName) {
 					// found
 					nfound++
 					break
