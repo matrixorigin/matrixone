@@ -348,6 +348,7 @@ call db_join_clone_dst.p_hex_heading();
 -- @metacmp(true)
 execute clone_hex_heading;
 deallocate prepare clone_hex_heading;
+select count(*) as preserved_hex_spelling from mo_catalog.mo_stored_procedure where db = 'db_join_clone_dst' and name = 'p_hex_heading' and locate(cast('BIT_COUNT(X''FF'')' as binary), cast(body as binary)) > 0;
 drop database db_join_clone_dst;
 drop database db_join_clone_src;
 

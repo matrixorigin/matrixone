@@ -471,6 +471,9 @@ execute clone_hex_heading;
 ➤ BIT_COUNT(0xFF)[-5,64,0]  𝄀
 8
 deallocate prepare clone_hex_heading;
+select count(*) as preserved_hex_spelling from mo_catalog.mo_stored_procedure where db = 'db_join_clone_dst' and name = 'p_hex_heading' and locate(cast('BIT_COUNT(X''FF'')' as binary), cast(body as binary)) > 0;
+preserved_hex_spelling
+1
 drop database db_join_clone_dst;
 drop database db_join_clone_src;
 
