@@ -1102,6 +1102,10 @@ func handleCloneTable(
 		}
 	}
 
+	if err = activateAccountCatalogIfNeeded(reqCtx, ses, toAccountId); err != nil {
+		return
+	}
+
 	ctx = cloneTargetContext(reqCtx, ses.GetTenantInfo().GetTenantID(), toAccountId)
 
 	var sql string
@@ -1421,6 +1425,10 @@ func handleCloneDatabaseWithSource(
 				err = restoreErr
 			}
 		}()
+	}
+
+	if err = activateAccountCatalogIfNeeded(reqCtx, ses, source.toAccountId); err != nil {
+		return
 	}
 
 	trace.Log(reqCtx, "clone phase", "create target database")
