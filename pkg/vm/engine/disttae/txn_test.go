@@ -1338,7 +1338,7 @@ func TestDumpInsertAppliesWorkspaceDeletes(t *testing.T) {
 			require.NoError(t, err)
 			var pkCount int
 			txn.Lock()
-			err = txn.dumpInsertBatchLocked(context.Background(), fs, 1, &pkCount)
+			err = txn.dumpInsertBatchLocked(context.Background(), fs, 1, &pkCount, false)
 			txn.Unlock()
 			require.NoError(t, err)
 			require.Equal(t, 4, pkCount)

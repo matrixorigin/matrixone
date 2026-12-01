@@ -648,7 +648,7 @@ func TestStatementKeyViewOwnsPriorWorkspaceUntilClose(t *testing.T) {
 				defer txn.Unlock()
 				require.NoError(t, txn.mergeTxnWorkspaceLocked(t.Context()))
 				var count int
-				require.NoError(t, txn.dumpInsertBatchLocked(t.Context(), fs, 0, &count))
+				require.NoError(t, txn.dumpInsertBatchLocked(t.Context(), fs, 0, &count, false))
 			}()
 			require.Equal(t, 3, raw.RowCount(), "merge/dump cannot rewrite captured RowIDs")
 			require.NoError(t, view.Validate(t.Context()))
