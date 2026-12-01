@@ -159,6 +159,7 @@ func newMinioFileService(
 	ctx context.Context, cfg Config, perfCounters []*perfcounter.CounterSet,
 ) (FileService, error) {
 	cfg.S3.Name = cfg.Name
+	noteConfiguredMaxConnsPerHost(cfg.S3.MaxConnsPerHost)
 	cfg.S3.IsMinio = true
 	fs, err := NewS3FS(
 		ctx,
@@ -179,6 +180,7 @@ func newS3FileService(
 ) (FileService, error) {
 
 	cfg.S3.Name = cfg.Name
+	noteConfiguredMaxConnsPerHost(cfg.S3.MaxConnsPerHost)
 	fs, err := NewS3FS(
 		ctx,
 		cfg.S3,

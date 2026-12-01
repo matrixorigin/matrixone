@@ -29,7 +29,9 @@ import (
 )
 
 type ObjectStorageArguments struct {
-	// Set only by the SQL acquisition owner, never parsed from provider options.
+	// Set only by the SQL acquisition owner, never parsed from provider options. It also
+	// makes max-conns-per-host and concurrency cap the requests of this file service, up
+	// to the configured max-conns-per-host.
 	callerCredentialsOnly bool
 	// transports collects the transports of the HTTP clients made with these arguments.
 	transports *httpTransports
@@ -197,14 +199,25 @@ func (o *ObjectStorageArguments) SetFromString(arguments []string) error {
 	return nil
 }
 
-// checkRequestRoom returns an error when max-conns-per-host or concurrency is negative or
-// set below minRequestRoom.
+// checkRequestRoom returns an error when max-conns-per-host or concurrency is negative,
+// set below minRequestRoom, or, for arguments supplied by SQL, above the configured
+// max-conns-per-host.
 func (o *ObjectStorageArguments) checkRequestRoom() error {
 	if o.MaxConnsPerHost < 0 {
 		return moerr.NewInvalidInputNoCtxf("max-conns-per-host must not be negative, got %d", o.MaxConnsPerHost)
 	}
 	if o.Concurrency < 0 {
 		return moerr.NewInvalidInputNoCtxf("concurrency must not be negative, got %d", o.Concurrency)
+	}
+	if o.callerCredentialsOnly {
+		limit := configuredMaxConnsPerHost()
+		if o.MaxConnsPerHost > limit {
+			return moerr.NewInvalidInputNoCtxf("max-conns-per-host must be at most the configured max-conns-per-host %d, got %d", limit, o.MaxConnsPerHost)
+		}
+		if o.Concurrency > int64(limit) {
+			return moerr.NewInvalidInputNoCtxf("concurrency must be at most the configured max-conns-per-host %d, got %d", limit, o.Concurrency)
+		}
+		return nil
 	}
 	if o.MaxConnsPerHost > 0 && o.MaxConnsPerHost < minRequestRoom {
 		return moerr.NewInvalidInputNoCtxf("max-conns-per-host must be 0 (default) or at least %d, got %d", minRequestRoom, o.MaxConnsPerHost)

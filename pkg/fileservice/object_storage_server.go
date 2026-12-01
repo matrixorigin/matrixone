@@ -15,6 +15,7 @@
 package fileservice
 
 import (
+	"cmp"
 	"container/heap"
 	"context"
 	"errors"
@@ -103,6 +104,28 @@ var errServerClosed = moerr.NewInternalErrorNoCtx("fileservice: object storage s
 
 // minRequestRoom is the least room of a server.
 const minRequestRoom = 64
+
+// configuredConns is the largest max-conns-per-host of the configured file services of
+// the process; 0 when none is configured.
+var configuredConns atomic.Int64
+
+// noteConfiguredMaxConnsPerHost records the max-conns-per-host of a configured file
+// service, maxConnsPerHost when it is 0.
+func noteConfiguredMaxConnsPerHost(conns int) {
+	n := int64(cmp.Or(conns, maxConnsPerHost))
+	for {
+		old := configuredConns.Load()
+		if old >= n || configuredConns.CompareAndSwap(old, n) {
+			return
+		}
+	}
+}
+
+// configuredMaxConnsPerHost returns the largest configured max-conns-per-host of the
+// process, maxConnsPerHost when no file service is configured.
+func configuredMaxConnsPerHost() int {
+	return int(cmp.Or(configuredConns.Load(), int64(maxConnsPerHost)))
+}
 
 // processServices is the number of services in the process that make file services.
 var processServices atomic.Int32
@@ -199,14 +222,14 @@ func (h *roomWaiters) Pop() any {
 }
 
 // newObjectStorageServer returns a server of raw with room for capacity requests, at
-// least minRequestRoom, half of it for background requests.
+// least 1, half of it and at least 1 for background requests.
 func newObjectStorageServer(raw ObjectStorage, capacity int) *objectStorageServer {
 	g := &objectStorageServer{raw: raw, closedCh: make(chan struct{})}
 	for op, name := range opNames {
 		g.ops[op] = metric.FSObjectStorageOperations.WithLabelValues("s3", name)
 	}
-	g.capacity = max(capacity, minRequestRoom)
-	g.backgroundMax = g.capacity / 2
+	g.capacity = max(capacity, 1)
+	g.backgroundMax = max(g.capacity/2, 1)
 	g.setName("")
 	return g
 }

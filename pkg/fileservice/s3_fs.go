@@ -114,10 +114,13 @@ func NewS3FS(
 	if err := args.checkRequestRoom(); err != nil {
 		return nil, err
 	}
-	// The room of the server is the connections of its own pool to each host: the
-	// process's room split among the services of the process, at least minRequestRoom.
+	// The room of the server is the connections of its own pool to each host: a cap set
+	// by SQL, or the process's room split among the services of the process, at least
+	// minRequestRoom.
 	room := min(cmp.Or(args.MaxConnsPerHost, maxConnsPerHost), int(cmp.Or(args.Concurrency, 1024)))
-	room = max(minRequestRoom, room/max(1, int(processServices.Load())))
+	if !args.callerCredentialsOnly || args.MaxConnsPerHost == 0 && args.Concurrency == 0 {
+		room = max(minRequestRoom, room/max(1, int(processServices.Load())))
+	}
 	if args.MaxConnsPerHost >= 0 && args.Concurrency >= 0 {
 		args.MaxConnsPerHost = room
 	}

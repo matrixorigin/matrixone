@@ -2264,3 +2264,41 @@ func TestRangeReadNotesObjectSize(t *testing.T) {
 	require.Equal(t, object[2:5], string(res.data))
 	require.Equal(t, int64(len(object)), size.size(), "disk object storage notes the file's size")
 }
+
+// A max-conns-per-host or concurrency supplied by SQL caps the requests of its own file
+// service, below minRequestRoom too, and is rejected above the configured
+// max-conns-per-host.
+func TestSQLRequestCap(t *testing.T) {
+	ctx := WithSQLFileAccess(context.Background(), "sys", "moadmin")
+	limit := configuredMaxConnsPerHost()
+	for _, tc := range []struct {
+		opts string
+		room int
+	}{
+		{"", max(minRequestRoom, maxConnsPerHost/max(1, int(processServices.Load())))},
+		{",concurrency=1", 1},
+		{",concurrency=8", 8},
+		{",max-conns-per-host=8,concurrency=16", 8},
+		{fmt.Sprintf(",max-conns-per-host=%d", limit), limit},
+		{fmt.Sprintf(",concurrency=%d", limit+1), 0},
+		{fmt.Sprintf(",max-conns-per-host=%d", limit+1), 0},
+	} {
+		dir := t.TempDir()
+		fs, readPath, err := GetForETL(ctx, nil, JoinPath("s3-opts,endpoint=disk,bucket="+dir+tc.opts, "object"))
+		if tc.room == 0 {
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%s: %v", tc.opts, err)
+			continue
+		}
+		require.NoError(t, err, tc.opts)
+		s3fs := fs.(*S3FS)
+		require.Equal(t, tc.room, s3fs.server.capacity, tc.opts)
+		require.Equal(t, max(tc.room/2, 1), s3fs.server.backgroundMax, tc.opts)
+		data := []byte("0123456789")
+		require.NoError(t, fs.Write(ctx, IOVector{FilePath: readPath, Entries: []IOEntry{{Size: int64(len(data)), Data: data}}}))
+		vec := IOVector{FilePath: readPath, Entries: []IOEntry{{Offset: 2, Size: 5}}}
+		require.NoError(t, fs.Read(ctx, &vec))
+		require.Equal(t, data[2:7], vec.Entries[0].Data, tc.opts)
+		vec.Release()
+		fs.Close(ctx)
+	}
+}

@@ -259,6 +259,9 @@ So nothing waits in a cycle, whatever callers do.
   `concurrency` set below 64 is a misconfiguration: the file service fails to start with
   an invalid-input error naming the setting, rather than running with more or fewer
   connections than configured. 0 means the default; 64 or more is a ceiling, as on main.
+  A `max-conns-per-host` or `concurrency` given in a SQL file path's options (`s3-opts`)
+  is not this limit: it caps the requests of that path's own file service, any value from
+  1 up to the configured `max-conns-per-host`, and a larger one is rejected.
 - **Removals of one path are queued once.** A removal of a path already queued for the
   same reason (evict, reindex, repair, unload, delete) is not queued again; the newest
   request's work runs.
