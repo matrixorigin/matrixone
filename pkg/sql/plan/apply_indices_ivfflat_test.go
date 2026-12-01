@@ -324,7 +324,8 @@ func TestPrepareIvfIndexContext_ResolveVariableError_IvfThreads(t *testing.T) {
 				{
 					Name: "vec_col",
 					Typ: plan.Type{
-						Id: int32(types.T_array_float32),
+						Id:          int32(types.T_array_float32),
+						NotNullable: true,
 					},
 				},
 				{
@@ -407,7 +408,8 @@ func TestPrepareIvfIndexContext_ResolveVariableError_ProbeLimit(t *testing.T) {
 				{
 					Name: "vec_col",
 					Typ: plan.Type{
-						Id: int32(types.T_array_float32),
+						Id:          int32(types.T_array_float32),
+						NotNullable: true,
 					},
 				},
 				{
@@ -490,7 +492,8 @@ func TestPrepareIvfIndexContext_ProbeLimitNotInt64(t *testing.T) {
 				{
 					Name: "vec_col",
 					Typ: plan.Type{
-						Id: int32(types.T_array_float32),
+						Id:          int32(types.T_array_float32),
+						NotNullable: true,
 					},
 				},
 				{
@@ -573,7 +576,8 @@ func TestPrepareIvfIndexContext_Success(t *testing.T) {
 				{
 					Name: "vec_col",
 					Typ: plan.Type{
-						Id: int32(types.T_array_float32),
+						Id:          int32(types.T_array_float32),
+						NotNullable: true,
 					},
 				},
 				{

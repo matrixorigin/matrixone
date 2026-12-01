@@ -202,6 +202,46 @@ func findIvfTableFunctionNode(builder *QueryBuilder, nodeID int32) *plan.Node {
 	return nil
 }
 
+func TestIvfOrdinarySortRequiresNullCoverage(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		notNull      bool
+		predicateCol int32
+		explicitRank bool
+		wantIVF      bool
+	}{
+		{name: "nullable", predicateCol: -1},
+		{name: "another column is not null", predicateCol: 4},
+		{name: "embedding is not null", predicateCol: 1, wantIVF: true},
+		{name: "not null schema", notNull: true, predicateCol: -1, wantIVF: true},
+		{name: "explicit rank", predicateCol: -1, explicitRank: true, wantIVF: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builder, _, scan, scanID, index := newIvfIncludeModeTestBuilder(t)
+			scan.TableDef.Cols[1].Typ.NotNullable = tc.notNull
+			if tc.predicateCol >= 0 {
+				scan.FilterList = []*plan.Expr{makeIvfIncludeModeIsNotNullFilter(scan, tc.predicateCol)}
+			}
+			vecCtx := newIvfIncludeModeVectorSortContext(scan, scanID, "pre", 0, 2)
+			if !tc.explicitRank {
+				vecCtx.rankOption = nil
+			}
+			pluginContext, pluginIndex := toPlanplugin(vecCtx, index)
+			applicable, err := builder.CanApplyIvfflat(pluginContext, pluginIndex)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantIVF, applicable)
+
+			_, err = builder.applyIndicesForSortUsingIvfflat(scanID, vecCtx, index, nil, nil)
+			require.NoError(t, err)
+			child := vecCtx.projNode.Children[0]
+			require.Equal(t, tc.wantIVF, findIvfTableFunctionNode(builder, child) != nil)
+			if !tc.wantIVF {
+				require.Equal(t, scanID, child)
+			}
+		})
+	}
+}
+
 func TestEnsureIvfIncludeSearchRoundLimitAtLeastK(t *testing.T) {
 	k := makePlan2Uint64ConstExprWithType(5)
 	require.Equal(t, uint64(5), ensureIvfIncludeSearchRoundLimitAtLeastK(0, k))

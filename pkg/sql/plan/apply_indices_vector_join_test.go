@@ -257,7 +257,8 @@ func newVectorJoinPlanCase(t *testing.T, opts vectorJoinPlanOptions) vectorJoinP
 
 	builder := NewQueryBuilder(plan.Query_SELECT, newVectorJoinMockCtx(), false, true)
 	ctx := NewBindContext(builder, nil)
-	mainTableDef := newVectorJoinTableDef(true, false)
+	// Keep the SEMI membership fixtures focused on a complete, non-NULL IVF domain.
+	mainTableDef := newVectorJoinTableDef(true, opts.joinType == plan.Node_SEMI)
 	if opts.joinType == plan.Node_SEMI {
 		for _, indexDef := range newVectorJoinIvfIndex().IndexDefs {
 			mainTableDef.Indexes = append(mainTableDef.Indexes, indexDef)

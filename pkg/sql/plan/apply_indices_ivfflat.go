@@ -1203,7 +1203,11 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 		return nil, nil
 	}
 	keyPart := idxDef.Parts[0]
-	partPos := vecCtx.scanNode.TableDef.Name2ColIndex[keyPart]
+	scanNode := vecCtx.scanNode
+	partPos, ok := scanNode.TableDef.Name2ColIndex[keyPart]
+	if !ok || partPos < 0 || int(partPos) >= len(scanNode.TableDef.Cols) || scanNode.TableDef.Cols[partPos] == nil {
+		return nil, nil
+	}
 	var vecLitArg *plan.Expr
 	var found bool
 	if vecCtx.vecArgExpr != nil {
@@ -1217,6 +1221,15 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 	}
 	if !found {
 		return nil, nil
+	}
+
+	partType := scanNode.TableDef.Cols[partPos].Typ
+	// IVF entries omit NULL embeddings, but ordinary SQL can rank them.
+	// Retain the relational plan unless the indexed scan proves they are absent.
+	if vecCtx.rankOption == nil && !partType.NotNullable {
+		if len(scanNode.BindingTags) != 1 || !filterListHasIsNotNullOnCol(scanNode.FilterList, scanNode.BindingTags[0], partPos) {
+			return nil, nil
+		}
 	}
 
 	nThread, err := builder.compCtx.ResolveVariable("ivf_threads_search", true, false)
@@ -1246,7 +1259,6 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 
 	pkPos := vecCtx.scanNode.TableDef.Name2ColIndex[vecCtx.scanNode.TableDef.Pkey.PkeyColName]
 	pkType := vecCtx.scanNode.TableDef.Cols[pkPos].Typ
-	partType := vecCtx.scanNode.TableDef.Cols[partPos].Typ
 
 	return &ivfIndexContext{
 		vecCtx:          vecCtx,
