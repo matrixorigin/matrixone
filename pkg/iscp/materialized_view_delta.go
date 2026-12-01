@@ -341,6 +341,7 @@ func materializedViewSourceColumnTypes(tableDef *planpb.TableDef, columns []stri
 		// and makes date_trunc grouping diverge from a scan of the source table.
 		// Values from genuinely lower-scale columns have already been rounded at
 		// source-table write time, so widening this transport type is lossless.
+		// typeswitch:partial DATE and YEAR have no fractional precision to widen.
 		switch typ.Oid {
 		case types.T_time, types.T_datetime, types.T_timestamp:
 			typ.Scale = 6
@@ -995,6 +996,7 @@ func materializedViewDeltaSourceCTE(
 }
 
 func materializedViewDeltaSQLType(typ *types.Type) string {
+	// typeswitch:partial DATE and YEAR need no scale suffix; DescString handles them.
 	switch typ.Oid {
 	case types.T_time, types.T_datetime, types.T_timestamp:
 		return fmt.Sprintf("%s(%d)", typ.Oid.String(), typ.Scale)

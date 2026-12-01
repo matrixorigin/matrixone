@@ -758,6 +758,7 @@ func materializedViewSumStateType(output Type, avg bool) Type {
 	if !avg {
 		return output
 	}
+	// typeswitch:partial AVG returns decimal64 inputs as decimal128; its result is never decimal64.
 	switch types.T(output.Id) {
 	case types.T_decimal128, types.T_decimal256:
 		precision := output.Width + 18 // SUM +22 versus AVG +4.
@@ -779,6 +780,7 @@ func materializedViewSumStateType(output Type, avg bool) Type {
 // AVG scale 38 may come from input scales 34 through 38. The visible type
 // cannot recover the SUM scale, so use complete refresh for this case.
 func materializedViewAvgSumScaleAmbiguous(output Type) bool {
+	// typeswitch:partial AVG returns decimal64 inputs as decimal128; only wider results can reach scale 38.
 	return (types.T(output.Id) == types.T_decimal128 || types.T(output.Id) == types.T_decimal256) && output.Scale == 38
 }
 
