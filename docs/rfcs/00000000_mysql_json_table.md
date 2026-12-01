@@ -88,26 +88,21 @@ serialized into `TableFunction.Param` as a versioned JSON object:
 {
   "version": 1,
   "root_path": "$[*]",
-  "columns": [...],
-  "apply_conditions": ["<base64 plan.Expr>"]
+  "columns": [...]
 }
 ```
 
 The payload is an execution detail and does not change `proto/plan.proto`,
 catalog metadata, persisted table definitions, or the shape of ordinary
 result vectors. A newer CN must reject an unknown payload version explicitly;
-an older CN must never interpret it as another table function. `apply_conditions`
-is optional and is present only for a correlated JSON_TABLE on the right side
-of APPLY. Each entry is the canonical protobuf serialization of a bound
-`plan.Expr`, encoded as standard base64 by the JSON serializer. `Node_APPLY.OnList`
-remains the logical source of truth. The planner binds and performs the final
-column-reference remap first, then serializes the remapped expressions; any
-later remap must re-encode the payload before dispatch. The remote CN decodes,
-validates, and installs the same conditions in its `pipeline.Apply` instance.
-Missing, malformed, or stale condition payloads are deterministic plan errors,
-never an instruction to execute the right side without `ON` filtering. This
-transport mirror uses the existing `TableFunction.Param` and remote execution
-handoff and does not add a catalog or protobuf migration.
+an older CN must never interpret it as another table function. For coordinator
+execution, the planner binds and remaps correlated LEFT JOIN predicates in
+`Node_APPLY.OnList`. The compiler passes those expressions directly to the
+local Apply operator. The version 1 table-function payload remains unchanged.
+
+Remote evaluation of these predicates is deferred until keyed-once warning
+transport is available. That stage needs a versioned remote representation of
+the remapped expressions and validation at the receiving CN.
 
 ### Path iteration
 
@@ -199,13 +194,13 @@ function scans so they are not evaluated once per left row.
 The Apply operator must treat a right batch that is completely removed by the
 `ON` predicate as “no match”; this is distinct from a function that produced a
 right row. This is required for `LEFT JOIN JSON_TABLE(...) ON predicate`.
-The condition is evaluated on every CN from the `apply_conditions` payload
-described above. A correlated LEFT join whose right rows all fail `ON` emits
-exactly one left row with the JSON_TABLE columns NULL-complemented; a correlated
-INNER/CROSS join emits no row. A multi-CN test must exercise a function that
-does produce right rows, make the predicate reject every one, and assert that
-the coordinator returns exactly one NULL-complemented row rather than the
-unfiltered right rows.
+The coordinator evaluates the condition even when the source scans are remote.
+A correlated LEFT join whose right rows all fail `ON` emits exactly one left row
+with the JSON_TABLE columns NULL-complemented. A correlated INNER/CROSS join
+emits no row in that case. Once APPLY can run remotely, a multi-CN SQL test must
+exercise a function that produces right rows on a remote CN, reject every row
+with the predicate, and assert exactly one NULL-complemented row at the
+coordinator.
 
 ### Diagnostics
 
@@ -340,11 +335,9 @@ a failed or cancelled statement; a new statement receives a new scope.
 
 ### Compatibility and rollout
 
-The feature introduces no catalog or protobuf migration. The base table-function
-payload stays at version 1. Correlated LEFT JOIN plans with APPLY predicates
-use payload version 2. A receiver that only implements version 1 rejects the
-new payload before evaluating it. A receiver that accepts version 2 validates
-the predicate expressions and their column references.
+The feature introduces no catalog or protobuf migration. The table-function
+payload stays at version 1. Correlated LEFT JOIN predicates are evaluated on the
+coordinator without a wire format change.
 
 Views persist the SQL inside `ViewData.Stmt` / `plan.ViewDef.View` and record
 protocol 135 in `required_protocol_version` when the definition uses JSON_TABLE.
@@ -421,8 +414,10 @@ The frozen MySQL 8.0.46 corpus covers:
 - prepared statements, including direct/prepare/execute reverse-clause
   warning timing, empty sources, and two reversed columns;
 - views across restart and old-version read/downgrade gates;
-- remote CN execution, remapped APPLY conditions, and LEFT APPLY where every
-  right row fails `ON`, yielding exactly one NULL-complemented row;
+- coordinator APPLY with remapped conditions and LEFT APPLY where every right
+  row fails `ON`, yielding exactly one NULL-complemented row;
+- remote APPLY and the same all-rejected case in multi-CN SQL once the
+  keyed-once warning transport enables remote JSON_TABLE execution;
 - `SHOW WARNINGS`, keyed-once warning merging across CNs/batches/retries,
   ordinary row-warning counts, bounded retention, cancellation, early LIMIT,
   and repeated reset/free. The diagnostic transport/counting contract has
@@ -456,9 +451,9 @@ the executable oracle, including unmatched nested paths with `DEFAULT`.
 ## Review disposition and unresolved questions
 
 The earlier review findings outside the Diagnostics section remain resolved:
-sibling fallback is defined by the whole parent row source; APPLY predicates
-have a versioned remote representation and post-remap encoding point;
-reverse-order syntax is fixed at code 1287 with parse/prepare timing and
+sibling fallback is defined by the whole parent row source; the coordinator
+evaluates the remapped APPLY predicates before deciding whether to emit a
+NULL-complemented row; reverse-order syntax is fixed at code 1287 with parse/prepare timing and
 occurrence counting; JSON_TABLE views have an explicit downgrade gate; and
 multi-match PATH conversion distinguishes the final JSON cell from the
 forbidden auxiliary match slice with a concrete size limit and allocation-

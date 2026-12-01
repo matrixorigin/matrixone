@@ -67,8 +67,7 @@ func jsonTablePrepare(proc *process.Process, tf *TableFunction) (tvfState, error
 	if err := json.Unmarshal(tf.Params, &spec); err != nil {
 		return nil, err
 	}
-	if (spec.Version != jsonvalue.TableSpecVersion && spec.Version != jsonvalue.TableSpecApplyVersion) ||
-		len(spec.Columns) == 0 || len(tf.Args) != 1 {
+	if spec.Version != 1 || len(spec.Columns) == 0 || len(tf.Args) != 1 {
 		return nil, moerr.NewInvalidInput(proc.Ctx, "invalid JSON_TABLE payload or version")
 	}
 	st := &jsonTableState{warned: make(map[int]bool)}

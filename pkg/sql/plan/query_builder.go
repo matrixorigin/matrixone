@@ -40,7 +40,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/foreignext"
 	sqliceberg "github.com/matrixorigin/matrixone/pkg/sql/iceberg"
 	"github.com/matrixorigin/matrixone/pkg/sql/internal/materialized"
-	"github.com/matrixorigin/matrixone/pkg/sql/jsonvalue"
 	sqlkafka "github.com/matrixorigin/matrixone/pkg/sql/kafka"
 	sqlmongodb "github.com/matrixorigin/matrixone/pkg/sql/mongodb"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
@@ -3813,28 +3812,6 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			})
 		}
 
-		if right.GetTableDef().GetTblFunc().GetName() == "json_table" && len(node.OnList) != 0 {
-			fn := right.TableDef.TblFunc
-			var spec jsonvalue.TableSpec
-			if err := json.Unmarshal(fn.Param, &spec); err != nil {
-				return nil, err
-			}
-			spec.Version = jsonvalue.TableSpecApplyVersion
-			spec.ApplyLeftWidth = len(childProjList)
-			spec.ApplyConditions = make([][]byte, len(node.OnList))
-			for i, condition := range node.OnList {
-				raw, err := condition.Marshal()
-				if err != nil {
-					return nil, err
-				}
-				spec.ApplyConditions[i] = raw
-			}
-			param, err := json.Marshal(spec)
-			if err != nil {
-				return nil, err
-			}
-			fn.Param = param
-		}
 		for idx, expr := range rightArgs {
 			increaseRefCnt(expr, -1, colRefCnt)
 			remapInfo.srcExprIdx = idx

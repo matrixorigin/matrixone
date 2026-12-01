@@ -19,6 +19,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_function"
@@ -49,6 +50,14 @@ type container struct {
 	preserveSourceBatch bool
 	sels                []int64
 	conditionExecutors  []colexec.ExpressionExecutor
+	conditionColumns    []conditionColumn
+	conditionLeft       *batch.Batch
+	conditionRowBound   bool
+}
+
+type conditionColumn struct {
+	pos int32
+	set func(*vector.Vector, *vector.Vector, int64, int) error
 }
 
 type Apply struct {
@@ -122,6 +131,7 @@ func (apply *Apply) Reset(proc *process.Process, pipelineFailed bool, err error)
 	ctr := &apply.ctr
 
 	ctr.inbat = nil
+	ctr.conditionRowBound = false
 	for _, exec := range ctr.conditionExecutors {
 		exec.ResetForNextQuery()
 	}
@@ -144,6 +154,11 @@ func (apply *Apply) Free(proc *process.Process, pipelineFailed bool, err error) 
 		exec.Free()
 	}
 	ctr.conditionExecutors = nil
+	ctr.conditionColumns = nil
+	if ctr.conditionLeft != nil {
+		ctr.conditionLeft.Clean(proc.Mp())
+		ctr.conditionLeft = nil
+	}
 
 	if apply.Source != nil {
 		apply.Source.Free(proc, pipelineFailed, err)

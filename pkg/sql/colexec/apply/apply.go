@@ -20,6 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -68,10 +69,28 @@ func (apply *Apply) Prepare(proc *process.Process) (err error) {
 		return moerr.NewInvalidState(proc.Ctx, "apply operator missing parameterized source")
 	}
 	if len(apply.Conditions) > 0 && len(apply.ctr.conditionExecutors) == 0 {
+		seen := make(map[int32]struct{})
+		var columns []conditionColumn
+		for _, condition := range apply.Conditions {
+			if err := plan.VisitExprTree(condition, func(expr *plan.Expr) error {
+				col := expr.GetCol()
+				if col == nil || col.RelPos != 0 {
+					return nil
+				}
+				if _, ok := seen[col.ColPos]; !ok {
+					seen[col.ColPos] = struct{}{}
+					columns = append(columns, conditionColumn{pos: col.ColPos})
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
 		apply.ctr.conditionExecutors, err = colexec.NewExpressionExecutorsFromPlanExpressions(proc, apply.Conditions)
 		if err != nil {
 			return err
 		}
+		apply.ctr.conditionColumns = columns
 	}
 
 	apply.ctr.preserveSourceBatch = false
@@ -164,6 +183,7 @@ func (ctr *container) probe(ap *Apply, proc *process.Process, result *vm.CallRes
 	var err error
 	for i := ctr.batIdx; i < count; i++ {
 		if ctr.tfFinish {
+			ctr.conditionRowBound = false
 			err = ap.Source.ApplyStart(i, proc, analyzer)
 			ctr.tfNull = true
 			if err != nil {
@@ -242,16 +262,16 @@ func (ctr *container) selectRows(right *batch.Batch, leftRow int, proc *process.
 		return ctr.sels[:rowCount], nil
 	}
 
-	// Broadcast the current left row as constant vectors. A large JSON source
-	// must not be physically copied once per expanded right row.
-	left, setters := colexec.NewJoinBatch(ctr.inbat, proc.Mp())
-	defer left.Clean(proc.Mp())
-	if err := colexec.SetJoinBatchValues(left, ctr.inbat, int64(leftRow), rowCount, setters); err != nil {
+	if err := ctr.bindConditionLeft(proc, leftRow, rowCount); err != nil {
 		return nil, err
 	}
-	selected := append([]int64(nil), ctr.sels[:rowCount]...)
+	selected := ctr.sels[:rowCount]
+	for i := range selected {
+		selected[i] = int64(i)
+	}
+	inputs := []*batch.Batch{ctr.conditionLeft, right}
 	for _, executor := range ctr.conditionExecutors {
-		vec, err := executor.Eval(proc, []*batch.Batch{left, right}, nil)
+		vec, err := executor.Eval(proc, inputs, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -273,4 +293,30 @@ func (ctr *container) selectRows(right *batch.Batch, leftRow int, proc *process.
 	}
 
 	return selected, nil
+}
+
+// bindConditionLeft keeps the compiled column positions, materializing only
+// referenced vectors. On later chunks of the same left row, only their logical
+// lengths change.
+func (ctr *container) bindConditionLeft(proc *process.Process, leftRow, rowCount int) error {
+	if ctr.conditionLeft == nil {
+		ctr.conditionLeft = batch.NewWithSize(ctr.inbat.VectorCount())
+		for i := range ctr.conditionColumns {
+			col := &ctr.conditionColumns[i]
+			typ := *ctr.inbat.Vecs[col.pos].GetType()
+			ctr.conditionLeft.Vecs[col.pos] = vector.NewConstNull(typ, 0, proc.Mp())
+			col.set = vector.GetConstSetFunction(typ, proc.Mp())
+		}
+	}
+	for _, col := range ctr.conditionColumns {
+		vec := ctr.conditionLeft.Vecs[col.pos]
+		if ctr.conditionRowBound {
+			vec.SetLength(rowCount)
+		} else if err := col.set(vec, ctr.inbat.Vecs[col.pos], int64(leftRow), rowCount); err != nil {
+			return err
+		}
+	}
+	ctr.conditionRowBound = true
+	ctr.conditionLeft.SetRowCount(rowCount)
+	return nil
 }

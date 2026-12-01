@@ -175,18 +175,16 @@ func TestJSONTableLeftJoinPredicateOnlyColumn(t *testing.T) {
 		}
 		var spec jsonvalue.TableSpec
 		require.NoError(t, json.Unmarshal(nodes[n.Children[1]].TableDef.TblFunc.Param, &spec))
-		require.Equal(t, len(nodes[n.Children[0]].ProjectList), spec.ApplyLeftWidth)
-		require.Len(t, spec.ApplyConditions, 1)
-		var predicate planpb.Expr
-		require.NoError(t, predicate.Unmarshal(spec.ApplyConditions[0]))
-		args := predicate.GetF().GetArgs()
+		require.Equal(t, jsonvalue.TableSpecVersion, spec.Version)
+		require.Len(t, n.OnList, 1)
+		args := n.OnList[0].GetF().GetArgs()
 		require.Len(t, args, 2)
 		for _, arg := range args {
 			ref := arg.GetCol()
 			require.NotNil(t, ref)
 			if ref.RelPos == 0 {
 				require.GreaterOrEqual(t, ref.ColPos, int32(0))
-				require.Less(t, int(ref.ColPos), spec.ApplyLeftWidth)
+				require.Less(t, int(ref.ColPos), len(nodes[n.Children[0]].ProjectList))
 				for _, out := range n.ProjectList {
 					if projected := out.GetCol(); projected != nil && projected.RelPos == ref.RelPos {
 						require.NotEqual(t, ref.ColPos, projected.ColPos)
