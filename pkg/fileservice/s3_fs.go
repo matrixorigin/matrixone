@@ -2435,7 +2435,7 @@ func (p *streamPart) openedBuf() []byte {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.own = getFlightBuf(n)
+	r.own = getStreamBuf(n)
 	p.buf = r.own
 	return p.buf
 }
@@ -2492,7 +2492,7 @@ func (s *S3FS) openStream(ctx context.Context, rr rangeRead) (*objectStream, err
 	defer func() { metric.FSReadDurationGetReader.Observe(time.Since(t0).Seconds()) }()
 	r := &objectStream{s: s, rr: rr, size: newObjectSizeNote(), next: rr.start, tracker: ReadWaitTrackerFromContext(ctx)}
 	if rr.end >= 0 {
-		r.own = getFlightBuf(min(streamPartSize, rr.end-rr.start))
+		r.own = getStreamBuf(min(streamPartSize, rr.end-rr.start))
 	}
 	r.ctx, r.cancel = context.WithCancel(withoutReadWaitTracking(ctx))
 	r.mu.Lock()
@@ -2763,7 +2763,7 @@ func (s *S3FS) streamOf(ctx context.Context, data []byte, open func() (io.ReadCl
 		}
 		release = func() { s.server.freeMemory(charge, c) }
 	}
-	buf := getFlightBuf(size)
+	buf := getStreamBuf(size)
 	copy(buf, data)
 	return heldStream(bytes.NewReader(buf), size, func() {
 		putFlightBuf(buf)
@@ -2823,6 +2823,7 @@ func (r *streamReader) Close() error {
 		r.closed = true
 		runtime.SetFinalizer(r, nil)
 		r.release()
+		r.at, r.release = nil, nil
 	}
 	return nil
 }
