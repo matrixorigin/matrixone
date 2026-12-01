@@ -1672,7 +1672,11 @@ func (d *DiskCache) wholeObjectCached(filePath string) bool {
 
 func (d *DiskCache) objectKey(filePath string) string {
 	filePath = pathpkg.Clean(filePath)
-	return filepath.Join(d.path, diskCacheShard(filePath), toOSPath(filePath)+cacheFileSuffix)
+	if d.path == "" {
+		return filepath.Join(diskCacheShard(filePath), toOSPath(filePath)+cacheFileSuffix)
+	}
+	const sep = string(filepath.Separator)
+	return filepath.Clean(d.path + sep + diskCacheShard(filePath) + sep + toOSPath(filePath) + cacheFileSuffix)
 }
 
 // parseRangeFile returns the object key, offset and size of the range file at diskPath
@@ -1831,20 +1835,50 @@ func (c *cachedRanges) covering(key string, offset, size int64) ([]cachedRange, 
 		return nil, false
 	}
 	var out []cachedRange
-	end := offset + size
-	for pos := offset; pos < end; {
-		n := s.startingBy(pos)
-		if n == 0 {
-			return nil, false
-		}
-		best := s.ranges[s.reach[n-1]]
-		if best.offset+best.size <= pos {
+	for pos, end := offset, offset+size; pos < end; {
+		best, ok := s.cover(pos)
+		if !ok {
 			return nil, false
 		}
 		out = append(out, best)
 		pos = best.offset + best.size
 	}
 	return out, true
+}
+
+// covers reports whether the cached ranges of the object with key hold size bytes at
+// offset.
+func (c *cachedRanges) covers(key string, offset, size int64) bool {
+	return c.snapshot(key).covers(offset, size)
+}
+
+// covers reports whether the ranges of s hold size bytes at offset.
+func (s *rangeSnapshot) covers(offset, size int64) bool {
+	if s == nil {
+		return false
+	}
+	for pos, end := offset, offset+size; pos < end; {
+		best, ok := s.cover(pos)
+		if !ok {
+			return false
+		}
+		pos = best.offset + best.size
+	}
+	return true
+}
+
+// cover returns the range that reaches furthest of those holding the byte at pos, or
+// false if none holds it.
+func (s *rangeSnapshot) cover(pos int64) (cachedRange, bool) {
+	n := s.startingBy(pos)
+	if n == 0 {
+		return cachedRange{}, false
+	}
+	best := s.ranges[s.reach[n-1]]
+	if best.offset+best.size <= pos {
+		return cachedRange{}, false
+	}
+	return best, true
 }
 
 // containing returns the smallest cached range of the object with key that contains
