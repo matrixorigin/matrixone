@@ -212,6 +212,17 @@ func TestMapCloneAutoIncrColumnsAcrossSchemaChanges(t *testing.T) {
 			want:        map[int32]string{1: "renamed_id", 2: "__mo_fake_pk_col"},
 		},
 		{
+			name: "ambiguous COPY identity does not fall back to a reused name",
+			src: &plan.TableDef{Cols: []*plan.ColDef{
+				{ColId: 10, Name: "a", Typ: autoType}, {ColId: 10, Name: "b"},
+				{ColId: 11, Name: "c", Typ: autoType},
+			}},
+			dst: &plan.TableDef{Cols: []*plan.ColDef{
+				{ColId: 12, Name: "a", Typ: autoType}, {ColId: 11, Name: "c", Typ: autoType}, {ColId: 11, Name: "d"},
+			}},
+			sameIDSpace: true, want: map[int32]string{},
+		},
+		{
 			name: "dropped source does not transfer allocator to reused name",
 			src: &plan.TableDef{Cols: []*plan.ColDef{
 				{ColId: 10, Name: "id", Typ: autoType},
