@@ -4712,7 +4712,7 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 		builder.countColRefs(rootID, colRefCnt)
 		builder.prepareSpecialIndexGuards(rootID)
 		idxColMap := make(map[[2]int32]*plan.Expr)
-		rootID, err = builder.applyForceIndexHints(rootID, nil, colRefCnt, idxColMap)
+		rootID, err = builder.applyScanOrderingAndHints(rootID, colRefCnt, idxColMap)
 		if err == nil {
 			builder.qry.Steps[i] = rootID
 			rootID, err = builder.applyIndices(rootID, colRefCnt, idxColMap)
