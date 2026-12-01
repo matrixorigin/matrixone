@@ -20,6 +20,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"math/rand"
 	"strings"
 	"testing"
 
@@ -434,4 +435,39 @@ func TestChunkedColumnRejectsInvalidPayloadAndEmptySource(t *testing.T) {
 	})
 	_, _, err = parseColumnChunkHeader(header, uint32(len(header)))
 	require.ErrorContains(t, err, "invalid chunked object column entry")
+}
+
+func TestChunkedColumnIncompressiblePayloadAndOversizedRow(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	source := vector.NewVec(types.T_blob.ToType())
+	defer source.Free(mp)
+	payload := make([]byte, 1<<20)
+	_, err := rand.New(rand.NewSource(17)).Read(payload)
+	require.NoError(t, err)
+	require.NoError(t, vector.AppendBytes(source, payload, false, mp))
+
+	encoded, chunked, err := encodeChunkedColumn(source)
+	require.NoError(t, err)
+	require.True(t, chunked)
+	_, metas, err := parseColumnChunkHeader(encoded, uint32(len(encoded)))
+	require.NoError(t, err)
+	require.Len(t, metas, 1)
+	require.Equal(t, uint8(compress.None), metas[0].algorithm,
+		"incompressible data must be stored without an LZ4 expansion")
+	data, err := decodeChunkedColumn(context.Background(), encoded, fileservice.DefaultCacheDataAllocator())
+	require.NoError(t, err)
+	decoded, err := DecodeCached(data)
+	require.NoError(t, err)
+	require.Equal(t, payload, decoded.(*vector.Vector).GetBytesAt(0))
+	decoded.(*vector.Vector).Free(mp)
+	data.Release()
+
+	big := vector.NewVec(types.T_blob.ToType())
+	defer big.Free(mp)
+	require.NoError(t, vector.AppendBytes(big, bytes.Repeat([]byte("x"), columnChunkTargetBytes+1), false, mp))
+	encoded, chunked, err = encodeChunkedColumn(big)
+	require.NoError(t, err)
+	require.False(t, chunked, "one row larger than a chunk must use the legacy column format")
+	require.Nil(t, encoded)
 }

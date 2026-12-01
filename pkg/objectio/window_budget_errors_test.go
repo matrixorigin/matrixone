@@ -16,6 +16,7 @@ package objectio
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"os"
 	"testing"
@@ -182,4 +183,44 @@ func TestBudgetedColumnWindowRejectsMixedPayloadTypesAndCostOverrun(t *testing.T
 	require.ErrorContains(t, addCachedColumnWindowCosts(data, 1, make([]uint64, 1)), "out of range")
 	data.Release()
 	require.Zero(t, mp.CurrNB())
+}
+
+func TestChunkedWindowPropagatesEachReadAndHeaderFailure(t *testing.T) {
+	ctx := context.Background()
+	fs, err := fileservice.NewMemoryFS(defines.SharedFileServiceName, fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	encoded := twoChunkTestColumn(t, types.T_int64.ToType())
+	require.NoError(t, fs.Write(ctx, fileservice.IOVector{
+		FilePath: "chunked-read-stages", Entries: []fileservice.IOEntry{{Data: encoded, Size: int64(len(encoded))}},
+	}))
+	ext := NewExtent(compress.Lz4Chunked, 0, uint32(len(encoded)), uint32(len(encoded)))
+	sentinel := errors.New("chunked column read failed")
+	for failAt := int32(1); failAt <= 4; failAt++ {
+		t.Run(string(rune('0'+failAt)), func(t *testing.T) {
+			failing := &countingColumnFS{FileService: fs, failAt: failAt, failErr: sentinel}
+			visits := 0
+			err := forEachBlockWindowPart(ctx, "chunked-read-stages", ext, 2, 0, 2, 1024,
+				fileservice.SkipAllCache, failing, nil, func(*blockWindowPart) (bool, error) {
+					visits++
+					return false, nil
+				})
+			require.ErrorIs(t, err, sentinel)
+			require.Equal(t, failAt, failing.reads.Load())
+			require.Equal(t, max(0, int(failAt)-3), visits,
+				"only fully decoded earlier chunks may reach the visitor")
+		})
+	}
+
+	bad := append([]byte(nil), encoded...)
+	binary.LittleEndian.PutUint32(bad[8:12], 3)
+	require.NoError(t, fs.Write(ctx, fileservice.IOVector{
+		FilePath: "chunked-bad-header", Entries: []fileservice.IOEntry{{Data: bad, Size: int64(len(bad))}},
+	}))
+	err = forEachBlockWindowPart(ctx, "chunked-bad-header", ext, 2, 0, 2, 1024,
+		fileservice.SkipAllCache, fs, nil, func(*blockWindowPart) (bool, error) {
+			t.Fatal("malformed metadata must not materialize a chunk")
+			return false, nil
+		})
+	require.ErrorContains(t, err, "row count mismatch")
 }
