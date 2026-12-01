@@ -53,6 +53,10 @@ func (fl *FreeList) Get(typs []types.Type, mp *mpool.MPool) *Batch {
 		fl.batches[n-1] = nil
 		fl.batches = fl.batches[:n-1]
 		fl.bytes -= bat.Allocated()
+		for i, vec := range bat.Vecs {
+			// the same type id, but maybe another width, scale or collation
+			vec.ResetWithNewType(&typs[i])
+		}
 		return bat
 	}
 	return NewWithTypes(typs, mp)
@@ -84,7 +88,8 @@ func (fl *FreeList) Close(mp *mpool.MPool) {
 	fl.bytes = 0
 }
 
-// reusable reports whether bat has columns of typs, all from mp.
+// reusable reports whether bat has columns of typs' type ids, all from mp. The
+// id fixes a value's layout, so a vector can take any type of its id.
 func reusable(bat *Batch, typs []types.Type, mp *mpool.MPool) bool {
 	if len(bat.Vecs) != len(typs) {
 		return false

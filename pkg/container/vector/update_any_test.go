@@ -164,7 +164,16 @@ func TestUpdateFixedAt(t *testing.T) {
 	require.True(t, vec.IsNull(0))
 	require.False(t, vec.IsNull(1))
 	require.Equal(t, int32(5), vec.GetValue(1))
-	require.Error(t, UpdateFixedAt(vec, 2, int32(5)))
+
+	// a row out of range, negative ones included, changes nothing
+	for _, row := range []int{-1, -2, 2, 100} {
+		require.Error(t, UpdateFixedAt(vec, row, int32(9)))
+		require.Error(t, UpdateAny(vec, row, int32(9), false, mp))
+		require.Error(t, UpdateAny(vec, row, nil, true, mp))
+	}
+	require.True(t, vec.IsNull(0))
+	require.False(t, vec.IsNull(1))
+	require.Equal(t, int32(5), vec.GetValue(1))
 }
 
 // TrySetNull reports that the null bitmap cannot grow, and leaves the row be.

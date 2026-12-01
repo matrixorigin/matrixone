@@ -63,6 +63,41 @@ func TestFreeList(t *testing.T) {
 	require.Zero(t, mp.CurrNB())
 }
 
+// A reused batch has the requested types, not those it was put back with.
+func TestFreeListReuseTakesRequestedTypes(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	old := []types.Type{
+		types.New(types.T_decimal64, 18, 2),
+		types.New(types.T_varchar, 10, 0),
+		types.New(types.T_int64, 0, 0),
+	}
+	want := []types.Type{
+		types.New(types.T_decimal64, 10, 4),
+		types.New(types.T_varchar, 255, 0),
+		types.New(types.T_int64, 0, 0),
+	}
+	require.NotEqual(t, old, want)
+	fl := NewFreeList()
+	bat := NewWithTypes(old, mp)
+	require.NoError(t, bat.PreExtend(mp, 100))
+	// a batch a caller handed over may hold a constant column
+	require.NoError(t, vector.SetConstFixed(bat.Vecs[2], int64(7), 3, mp))
+	bat.SetRowCount(3)
+	fl.Put(bat, mp)
+
+	got := fl.Get(want, mp)
+	require.Same(t, bat, got)
+	require.Equal(t, want, got.Types())
+	require.Zero(t, got.RowCount())
+	require.False(t, got.Vecs[2].IsConst())
+	require.NoError(t, vector.AppendFixed(got.Vecs[2], int64(1), false, mp))
+	require.NoError(t, vector.AppendFixed(got.Vecs[2], int64(2), false, mp))
+	require.Equal(t, int64(2), got.Vecs[2].GetValue(1))
+	got.Clean(mp)
+	require.Zero(t, mp.CurrNB())
+}
+
 func TestFreeListLimit(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)

@@ -786,10 +786,14 @@ func SetFixedAtNoTypeCheck[T types.FixedSizeT](v *Vector, idx int, t T) error {
 	return nil
 }
 
-// UpdateFixedAt sets row i of v to val and clears its NULL bit.
+// UpdateFixedAt sets row i of v to val and clears its NULL bit. It returns an
+// error for a const or read-only vector, or a row v does not have.
 func UpdateFixedAt[T types.FixedSizeT](v *Vector, i int, val T) error {
 	if v.IsConst() {
 		return moerr.NewInternalErrorNoCtx("update to const vector")
+	}
+	if i < 0 || i >= v.length {
+		return moerr.NewInternalErrorNoCtxf("update of row %d of %d", i, v.length)
 	}
 	if err := SetFixedAtNoTypeCheck(v, i, val); err != nil {
 		return err
