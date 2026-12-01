@@ -423,21 +423,25 @@ func checkRestoredPickHistory(ctx context.Context, ses *Session, bh BackgroundEx
 	reject := func() error {
 		return moerr.NewNotSupported(ctx, "DATA BRANCH PICK with FAIL or SKIP requires branch history unavailable after restore")
 	}
-	if (sourceFlags|targetFlags)&features.BranchHistoryLostOnRestore != 0 {
+	checkIndependentRoot := func() error {
 		source, target := tables.endpointIdentities(ctx, ses)
 		var independent bool
 		switch {
 		case targetFlags&features.BranchRestoreFlags == 0:
-			independent = independentPickEndpointCreatedAfterRestore(ctx, ses, dag, source, tables.tarRel, target, tables.baseRel, info.pathFromLCAToBase)
+			independent = independentPickEndpointCreatedAfterRestore(ctx, ses, bh, dag, source, tables.tarRel, target, tables.baseRel, info.pathFromLCAToBase, info.pathFromLCAToBaseTS)
 		case sourceFlags&features.BranchRestoreFlags == 0:
-			independent = independentPickEndpointCreatedAfterRestore(ctx, ses, dag, target, tables.baseRel, source, tables.tarRel, info.pathFromLCAToTar)
+			independent = independentPickEndpointCreatedAfterRestore(ctx, ses, bh, dag, target, tables.baseRel, source, tables.tarRel, info.pathFromLCAToTar, info.pathFromLCAToTarTS)
 		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if !independent {
-			return reject()
+		if independent {
+			return nil
 		}
+		return reject()
+	}
+	if (sourceFlags|targetFlags)&features.BranchHistoryLostOnRestore != 0 {
+		return checkIndependentRoot()
 	}
 
 	var parents []uint64
@@ -495,40 +499,51 @@ func checkRestoredPickHistory(ctx context.Context, ses *Session, bh BackgroundEx
 			_, ok := live[id]
 			return ok
 		}) {
-			return reject()
+			return checkIndependentRoot()
 		}
 	}
 	return nil
 }
 
-// The independent side must have a complete path of physical rebuilds from
-// its original table. Its original catalog row must postdate a committed row
-// of the restored table or one of its earlier physical generations.
+// The independent side must descend from a logical root created after the
+// restored table. A COPY or TRUNCATE can preserve the root's logical ID
+// without retaining a physical edge for the old generation.
 func independentPickEndpointCreatedAfterRestore(
 	ctx context.Context,
 	ses *Session,
+	bh BackgroundExec,
 	dag *databranchutils.DataBranchDAG,
 	restoredOwner branchIdentity,
 	restored engine.Relation,
 	independentOwner branchIdentity,
 	independent engine.Relation,
 	independentPath []uint64,
+	independentTS []types.TS,
 ) bool {
-	independentCtx := identityCtx(ctx, independentOwner)
-	originalID := independentPath[0]
-	if independent.GetTableDef(independentCtx).GetLogicalId() != originalID {
-		return false
-	}
-	for _, id := range independentPath[1:] {
-		if !dag.IsLineageOnly(id) {
-			return false
-		}
-	}
-
 	handler := ses.GetTxnHandler()
 	txn := handler.GetTxn()
 	snapshot := types.TimestampToTS(txn.SnapshotTS())
-	created, err := readOriginalTableCatalogCommitTS(independentCtx, ses, independentOwner, independent, originalID, snapshot)
+	root, rootOwner, rootSnapshot := independent, independentOwner, snapshot
+	for i := 1; i < len(independentPath); i++ {
+		if dag.IsLineageOnly(independentPath[i]) {
+			continue
+		}
+		// At the first logical fork, the parent belongs to the root
+		// lineage. Its catalog entry supplies the root's stable identity
+		// even when that parent was already rebuilt.
+		var err error
+		root, rootOwner, rootSnapshot, err = openPickForkRoot(ctx, ses, bh, independentPath[i-1], snapshot, independentTS[i])
+		if err != nil {
+			return false
+		}
+		break
+	}
+	rootCtx := identityCtx(ctx, rootOwner)
+	originalID := root.GetTableDef(rootCtx).GetLogicalId()
+	if originalID == 0 {
+		return false
+	}
+	created, err := readOriginalTableCatalogCommitTS(rootCtx, ses, rootOwner, root, originalID, rootSnapshot)
 	if err != nil || created.IsEmpty() {
 		return false
 	}
@@ -544,6 +559,12 @@ func independentPickEndpointCreatedAfterRestore(
 		generations := dag.RebuildChain(restoredID)
 		if len(generations) > 0 {
 			generations = generations[1:]
+		}
+		// Some physical rebuilds need no DAG edge. A restore creates a
+		// fresh logical ID, which later physical generations retain.
+		if logicalID := restored.GetTableDef(restoredCtx).GetLogicalId(); logicalID != 0 && logicalID != restoredID &&
+			!slices.Contains(generations, logicalID) {
+			generations = append(generations, logicalID)
 		}
 		visible, _, err = readTableCatalogCommitTS(restoredCtx, ses, restoredID, created.Prev(), nil, generations...)
 		if err != nil || visible.IsEmpty() || !visible.LT(&created) {
@@ -566,6 +587,38 @@ func independentPickEndpointCreatedAfterRestore(
 	key = packMoTablesCPKey(catalog.System_Account, catalog.MO_CATALOG, catalog.MO_BRANCH_METADATA)
 	catalogVisible, _, err := readTableCatalogCommitTS(sysCtx, ses, metadata.GetTableID(sysCtx), snapshot, key)
 	return err == nil && !catalogVisible.IsEmpty() && catalogVisible.LT(&created)
+}
+
+// openPickForkRoot resolves the root-side generation by physical ID. The
+// global catalog can identify the owner even for a fork through a publisher.
+func openPickForkRoot(
+	ctx context.Context, ses *Session, bh BackgroundExec, tableID uint64, snapshot, forkSnapshot types.TS,
+) (engine.Relation, branchIdentity, types.TS, error) {
+	sysCtx := defines.AttachAccountId(ctx, catalog.System_Account)
+	defer bh.ClearExecResultSet()
+	for _, at := range []types.TS{snapshot, forkSnapshot} {
+		if at.IsEmpty() {
+			continue
+		}
+		query := fmt.Sprintf("select account_id from mo_catalog.mo_tables {MO_TS = '%s'} where rel_id = %d", at.ToString(), tableID)
+		results, err := historicalLineageQuery(sysCtx, bh, query)
+		if err != nil {
+			return nil, branchIdentity{}, types.TS{}, err
+		}
+		for _, result := range results {
+			if result.GetRowCount() == 0 {
+				continue
+			}
+			account, err := result.GetUint64(sysCtx, 0, 0)
+			if err != nil {
+				return nil, branchIdentity{}, types.TS{}, err
+			}
+			owner := localOperandIdentity(ctx, uint32(account))
+			rel, _, err := reopenDataBranchNodeByID(ctx, ses, bh, []branchIdentity{owner}, tableID, at)
+			return rel, owner, at, err
+		}
+	}
+	return nil, branchIdentity{}, types.TS{}, moerr.NewInternalErrorNoCtxf("cannot find catalog owner for PICK root table %d", tableID)
 }
 
 // loadBranchDAGWithBH reads mo_branch_metadata under the sys account and

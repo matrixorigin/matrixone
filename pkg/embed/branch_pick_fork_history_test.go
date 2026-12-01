@@ -109,20 +109,31 @@ func TestBoundedPickWithRestoredAndRebuiltTables(t *testing.T) {
 		defer conn.Close()
 
 		for _, tc := range []struct {
-			name    string
-			rebuild []string
+			name     string
+			rebuild  []string
+			catalog  bool
+			fork     bool
+			dropRoot bool
 		}{
-			{"copy_target", []string{
+			{name: "copy_target", catalog: true, rebuild: []string{
 				"alter table dst_fail algorithm=copy, modify column v int",
 				"alter table dst_skip algorithm=copy, modify column v int",
 			}},
-			{"truncate_target", []string{"truncate table dst_fail", "truncate table dst_skip"}},
-			{"copy_source", []string{"alter table src algorithm=copy, modify column v int"}},
-			{"rebuild_both", []string{
+			{name: "truncate_target", catalog: true, rebuild: []string{"truncate table dst_fail", "truncate table dst_skip"}},
+			{name: "copy_source", catalog: true, rebuild: []string{"alter table src algorithm=copy, modify column v int"}},
+			{name: "rebuild_both", catalog: true, rebuild: []string{
 				"alter table src algorithm=copy, modify column v int",
 				"alter table parent algorithm=copy, modify column v int",
 				"alter table dst_fail algorithm=copy, modify column v int",
 				"truncate table dst_skip",
+			}},
+			{name: "copy_without_rebuild_edge", rebuild: []string{
+				"alter table dst_fail algorithm=copy, modify column v int",
+				"alter table dst_skip algorithm=copy, modify column v int",
+			}},
+			{name: "fork_of_independent_root", fork: true},
+			{name: "fork_of_rebuilt_and_dropped_root", fork: true, dropRoot: true, rebuild: []string{
+				"alter table independent_root algorithm=copy, modify column v int",
 			}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -157,10 +168,25 @@ func TestBoundedPickWithRestoredAndRebuiltTables(t *testing.T) {
 				run("create table parent(k int primary key, v int)", "insert into parent values(1,10),(2,20)",
 					"data branch create table src from parent", "delete from parent where k=2",
 					"create snapshot rebuild_restore for table pick_rebuild src",
-					"restore table pick_rebuild.src {snapshot=rebuild_restore}",
-					"create table dst_fail(k int primary key, v int)", "create table dst_skip(k int primary key, v int)",
-					"create snapshot rebuild_catalog for account sys")
-				run(tc.rebuild...)
+					"restore table pick_rebuild.src {snapshot=rebuild_restore}")
+				want := "2:52,3:80"
+				if tc.fork {
+					run("create table independent_root(k int primary key, v int)",
+						"insert into independent_root values(9,90)")
+					run(tc.rebuild...)
+					run("data branch create table dst_fail from independent_root",
+						"data branch create table dst_skip from independent_root")
+					if tc.dropRoot {
+						run("drop table independent_root")
+					}
+					want += ",9:90"
+				} else {
+					run("create table dst_fail(k int primary key, v int)", "create table dst_skip(k int primary key, v int)")
+					if tc.catalog {
+						run("create snapshot rebuild_catalog for account sys")
+					}
+					run(tc.rebuild...)
+				}
 				run("create snapshot rebuild_lo for account sys", "update src set v=52 where k=2",
 					"insert into src values(3,80)", "create snapshot rebuild_hi for account sys")
 
@@ -172,8 +198,8 @@ func TestBoundedPickWithRestoredAndRebuiltTables(t *testing.T) {
 				}
 				run("data branch pick src into dst_fail"+window+" when conflict fail",
 					"data branch pick src into dst_skip"+window+" when conflict skip")
-				checkRows("dst_fail", "2:52,3:80")
-				checkRows("dst_skip", "2:52,3:80")
+				checkRows("dst_fail", want)
+				checkRows("dst_skip", want)
 			})
 		}
 	})
