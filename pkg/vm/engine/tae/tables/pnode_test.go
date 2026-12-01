@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -434,6 +435,44 @@ func TestPersistedNodeReadsCNCreatedTombstone(t *testing.T) {
 		for row := range result.Length() {
 			require.Equal(t, createdAt, result.GetVectorByName(objectio.TombstoneAttr_CommitTs_Attr).Get(row))
 		}
+	})
+
+	t.Run("merge scan derives commit timestamps and releases the zero-copy lease", func(t *testing.T) {
+		reportsBeforeScan := missingCommitTSReports.Load()
+		var result *containers.Batch
+		scanCtx := fileservice.WithFileServicePolicy(WithScanNoCopy(ctx), fileservice.SkipAllCache)
+		err := entry.GetObjectData().Scan(
+			scanCtx,
+			&result,
+			nil,
+			table.GetLastestSchema(true),
+			0,
+			objectio.TombstoneColumns_TN_Created,
+			mp,
+		)
+		if result != nil {
+			defer result.Close()
+		}
+		require.NoError(t, err)
+		require.NotNil(t, result)
+		release := result.DataRelease
+		require.NotNil(t, release)
+		var releases int
+		result.DataRelease = func() {
+			releases++
+			release()
+		}
+		require.Equal(t, 2, result.Length())
+		commits := result.GetVectorByName(objectio.TombstoneAttr_CommitTs_Attr)
+		keys := result.GetVectorByName(objectio.TombstoneAttr_PK_Attr)
+		for row := range result.Length() {
+			require.Equal(t, createdAt, commits.Get(row))
+			require.Equal(t, int32(row+1), keys.Get(row))
+		}
+		result.Close()
+		require.Equal(t, 1, releases)
+		require.Nil(t, result.DataRelease)
+		require.Equal(t, reportsBeforeScan, missingCommitTSReports.Load(), "merge scan reported a missing commit timestamp")
 	})
 
 	t.Run("range collection uses object creation timestamp", func(t *testing.T) {
