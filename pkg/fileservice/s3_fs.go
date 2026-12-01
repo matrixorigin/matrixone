@@ -719,6 +719,16 @@ func (s *S3FS) write(ctx context.Context, vector IOVector) (bytesWritten int, er
 	return bytesWritten, nil
 }
 
+func (s *S3FS) preferMinimalReadOnMiss(ctx context.Context, v *IOVector) bool {
+	if s.memCache == nil || s.diskCache == nil || len(v.Entries) != 1 || v.Policy != 0 {
+		return false
+	}
+	e := &v.Entries[0]
+	return e.ToCacheData != nil && e.ReadCloserForRead == nil && e.WriterForRead == nil &&
+		e.Size > 0 && e.Size <= rangeReadSmall && e.Offset >= minExpensiveRangeReadSpan &&
+		e.Offset <= math.MaxInt64-e.Size && ctx.Value(smallExtentReadsKey{}) != nil
+}
+
 func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
 	if vector.Policy.Any(NarrowRead) && !vector.Policy.Any(SkipFullFilePreloads) &&
 		s.WholeObjectPreloadSkipped(vector.FilePath, GetPreloadGroup(ctx)) {
@@ -931,6 +941,11 @@ read_disk_cache:
 		}
 	}
 
+	// Keep all cache hits above. On an eligible locking miss, neither start
+	// nor join a whole-object fill. Do not enable raw range-cache writes.
+	if s.preferMinimalReadOnMiss(ctx, vector) {
+		forceMinimalRangeRead = true
+	}
 	if vector.downloadDeclined && !forcePerEntryRangeRead && !forceMinimalRangeRead {
 		if _, _, expensive := vector.expensiveMinimalRangeRead(); expensive {
 			forcePerEntryRangeRead = true

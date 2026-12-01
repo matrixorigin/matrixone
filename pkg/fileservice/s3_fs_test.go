@@ -1368,6 +1368,85 @@ func TestS3FSReadPolicyPreservesFullObjectDefault(t *testing.T) {
 	}
 }
 
+func TestS3FSColdLockReadEligibility(t *testing.T) {
+	fs := &S3FS{memCache: &MemCache{}, diskCache: &DiskCache{}}
+	ctx := WithSmallExtentReads(t.Context())
+	entry := IOEntry{Offset: minExpensiveRangeReadSpan, Size: rangeReadSmall, ToCacheData: CacheOriginalData}
+	check := func(e IOEntry, policy Policy) bool {
+		return fs.preferMinimalReadOnMiss(ctx, &IOVector{Entries: []IOEntry{e}, Policy: policy})
+	}
+	require.True(t, check(entry, 0))
+	require.False(t, check(entry, SkipDiskCacheWrites))
+	require.False(t, fs.preferMinimalReadOnMiss(ctx, &IOVector{Entries: []IOEntry{entry, entry}}))
+	for _, mutate := range []func(*IOEntry){
+		func(e *IOEntry) { e.Offset-- },
+		func(e *IOEntry) { e.Size++ },
+		func(e *IOEntry) { e.Size = -1 },
+		func(e *IOEntry) { e.ToCacheData = nil },
+		func(e *IOEntry) { e.WriterForRead = io.Discard },
+		func(e *IOEntry) { e.ReadCloserForRead = new(io.ReadCloser) },
+	} {
+		e := entry
+		mutate(&e)
+		require.False(t, check(e, 0), "%+v", e)
+	}
+}
+
+func TestS3FSColdLockReadDoesNotFillDisk(t *testing.T) {
+	ctx := t.Context()
+	lockRead := WithSmallExtentReads(ctx)
+	const key = "cold"
+	const off, size = minExpensiveRangeReadSpan + 17, int64(43229)
+	fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: t.TempDir()},
+		CacheConfig{MemoryCapacity: ptrTo[toml.ByteSize](1 << 20), DiskCapacity: ptrTo[toml.ByteSize](32 << 20),
+			DiskPath: ptrTo(t.TempDir())}, nil, false, false)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	fs.SetAsyncUpdate(false)
+	data := make([]byte, off+size+2)
+	for i := range data {
+		data[i] = byte(i % 251)
+	}
+	require.NoError(t, fs.Write(ctx, IOVector{FilePath: key, Policy: SkipAllCache,
+		Entries: []IOEntry{{Size: int64(len(data)), Data: data}}}))
+	rec := &readRangeRecordingObjectStorage{ObjectStorage: fs.storage}
+	fs.storage = rec
+	entry := IOEntry{Offset: off, Size: size, ToCacheData: CacheOriginalData}
+	read := func(ctx context.Context, offset int64) {
+		t.Helper()
+		v := IOVector{FilePath: key, Entries: []IOEntry{entry}}
+		v.Entries[0].Offset = offset
+		defer v.Release()
+		require.NoError(t, fs.Read(ctx, &v))
+		require.Equal(t, data[offset:offset+size], v.Entries[0].CachedData.Bytes())
+		require.Zero(t, v.Policy)
+	}
+
+	// Under memory pressure, a repeat miss may issue another GET, but it
+	// must not start a whole-file fill or leave a raw disk range behind.
+	func() {
+		held := fs.memCache.AllocateCacheData(ctx, 1<<20)
+		defer held.Release()
+		read(lockRead, off)
+		read(lockRead, off)
+	}()
+	r := objectStorageReadRange{key: key, min: ptrTo(off), max: ptrTo(off + size)}
+	require.Equal(t, []objectStorageReadRange{r, r}, rec.reads)
+	require.NoFileExists(t, fs.diskCache.pathForFile(key))
+	require.NoFileExists(t, fs.diskCache.pathForIOEntry(key, entry))
+
+	read(lockRead, off)
+	read(lockRead, off) // decoded memory hit
+	require.Equal(t, []objectStorageReadRange{r, r, r}, rec.reads)
+	read(ctx, off+1) // ordinary miss still fills the full file
+	require.Len(t, rec.reads, 4)
+	require.Equal(t, ptrTo(int64(0)), rec.reads[3].min)
+	require.Nil(t, rec.reads[3].max)
+	require.FileExists(t, fs.diskCache.pathForFile(key))
+	read(lockRead, off+2) // no decoded hit here: reuse the existing disk file
+	require.Len(t, rec.reads, 4)
+}
+
 func TestS3FSRangeReadSkipsFullObjectDiskCacheUpdate(t *testing.T) {
 	ctx := context.Background()
 	fs, err := NewS3FS(
