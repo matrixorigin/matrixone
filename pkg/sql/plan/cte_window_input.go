@@ -16,12 +16,14 @@ package plan
 
 import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
-// reusableWindowCTEInput leaves windows (including fallible or order-sensitive
-// expressions) per consumer and tries the existing bounded reuse admission on
-// their grouped input instead. It never certifies a window as total.
+// Reuse a complete grouped peer-ranking source only when widening its
+// evaluation domain cannot change values, errors, or warnings. Otherwise
+// leave the windows per consumer and try sharing only their grouped input.
 func (builder *QueryBuilder) reusableWindowCTEInput(
 	ref *CTERef, rootID int32,
 ) (*CTERef, int32, map[int32]bool, bool) {
@@ -92,6 +94,16 @@ func (builder *QueryBuilder) reusableWindowCTEInput(
 	// do not broaden totality/admission for unrelated whole CTE producers.
 	if !builder.foldWindowCTEInputPredicates(inputs[0], originalFilters) {
 		return nil, 0, nil, false
+	}
+	if builder.hasGroupedPeerRank(paths[0]) {
+		first := ref.occurrences[0]
+		proof := cteReuseProof{QueryBuilder: builder, rankWindows: true}
+		if proof.cteProducerEvaluationIsTotal(first.rootID, first.rootID, first.ctx, make(map[int32]bool)) {
+			if producer, drain, ok := proof.reusableCTEProducer(ref, rootID); ok {
+				admitted = true
+				return ref, producer, drain, true
+			}
+		}
 	}
 	for i, occurrence := range ref.occurrences {
 		agg := builder.qry.Nodes[inputs[i]]
@@ -213,4 +225,66 @@ func walkCTEWindowInputExpr(expr *planpb.Expr, visit func(*planpb.Expr)) {
 			}
 		}
 	})
+}
+
+func (builder *QueryBuilder) hasGroupedPeerRank(path []int32) bool {
+	for _, id := range path {
+		for _, expr := range builder.qry.Nodes[id].WinSpecList {
+			w := expr.GetW()
+			if w != nil && (w.Name == "rank" || w.Name == "dense_rank") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (builder cteReuseProof) groupedRankWindowIsTotal(
+	rootID int32, expr *planpb.Expr, w *planpb.WindowSpec, ctx *BindContext, visiting map[[2]int32]bool,
+) bool {
+	f := w.WindowFunc.GetF()
+	if f == nil || f.Func == nil || w.Frame == nil || w.Frame.Type != planpb.FrameClause_RANGE ||
+		w.Frame.Start == nil || w.Frame.End == nil || w.Frame.Start.Val != nil || w.Frame.End.Val != nil ||
+		w.Frame.Start.Type != planpb.FrameBound_PRECEDING || !w.Frame.Start.UnBounded {
+		return false
+	}
+	fid, _ := function.DecodeOverloadID(f.Func.Obj)
+	switch fid {
+	case function.RANK, function.DENSE_RANK:
+		if len(f.Args) != 0 || len(w.OrderBy) == 0 ||
+			w.Frame.End.Type != planpb.FrameBound_CURRENT_ROW || w.Frame.End.UnBounded {
+			return false
+		}
+	case function.AVG:
+		if len(f.Args) != 1 || f.Args[0] == nil || len(w.OrderBy) != 0 ||
+			w.Frame.End.Type != planpb.FrameBound_FOLLOWING || !w.Frame.End.UnBounded {
+			return false
+		}
+		// Decimal128 inputs above precision 28 use the Decimal256 AVG
+		// accumulator. At most 38 input digits plus 19 count digits
+		// and 4 extra scale digits fit; the output must retain the input range.
+		t := f.Args[0].Typ
+		if types.T(t.Id) != types.T_decimal128 || !validDecimalPlanType(t) || t.Width <= 28 || t.Width > 38 ||
+			(types.T(expr.Typ.Id) != types.T_decimal128 && types.T(expr.Typ.Id) != types.T_decimal256) ||
+			!validDecimalPlanType(expr.Typ) || expr.Typ.Width-expr.Typ.Scale < t.Width-t.Scale ||
+			expr.Typ.Scale < t.Scale || expr.Typ.Scale > t.Scale+4 ||
+			!builder.cteExprIsTotal(rootID, f.Args[0], ctx, visiting) {
+			return false
+		}
+	default:
+		return false
+	}
+	for _, k := range w.PartitionBy {
+		if k == nil || !comparisonEvaluationIsTotal(function.EQUAL, k.Typ, k.Typ) ||
+			!builder.cteExprIsTotal(rootID, k, ctx, visiting) {
+			return false
+		}
+	}
+	for _, o := range w.OrderBy {
+		if o == nil || o.Expr == nil || !comparisonEvaluationIsTotal(function.LESS_THAN, o.Expr.Typ, o.Expr.Typ) ||
+			!builder.cteExprIsTotal(rootID, o.Expr, ctx, visiting) {
+			return false
+		}
+	}
+	return true
 }
