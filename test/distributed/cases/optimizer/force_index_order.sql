@@ -318,6 +318,13 @@ where relname in (select index_table_name from mo_catalog.mo_indexes where name=
 -- @separator:table
 -- @regex("approx_count_distinct",true)
 analyze table bounded_top;
+
+-- One page spans both flushed index objects. The join can discard earlier keys.
+select id from bounded_top force index(ix_bounded) order by a,b,id limit 3 offset 1;
+select t.id from bounded_top t force index for order by(ix_bounded)
+join (select 9 as id union all select 12) j on t.id=j.id
+order by t.a,t.b,t.id limit 1;
+
 -- @separator:table
 -- @regex("Index Table Scan.*ix_bounded",true)
 -- @regex("Limit: 3(?![0-9])",true)

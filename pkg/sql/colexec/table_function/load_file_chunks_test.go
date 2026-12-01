@@ -15,18 +15,78 @@
 package table_function
 
 import (
+	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/datalink"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/stretchr/testify/require"
 )
+
+type blockedChunksService struct {
+	fileservice.ETLFileService
+	started, release, closed chan struct{}
+}
+
+func (*blockedChunksService) Name() string { return "shared" }
+func (s *blockedChunksService) Read(_ context.Context, vec *fileservice.IOVector) error {
+	*vec.Entries[0].ReadCloserForRead = &chunksReader{closed: s.closed}
+	close(s.started)
+	<-s.release
+	return nil
+}
+
+type chunksReader struct{ closed chan struct{} }
+
+func (*chunksReader) Read([]byte) (int, error) { return 0, io.EOF }
+func (r *chunksReader) Close() error           { close(r.closed); return nil }
+
+func TestLoadFileChunksReturnsOnBlockedRead(t *testing.T) {
+	service := &blockedChunksService{started: make(chan struct{}), release: make(chan struct{}), closed: make(chan struct{})}
+	t.Cleanup(func() {
+		select {
+		case <-service.release:
+		default:
+			close(service.release)
+		}
+	})
+	proc := testutil.NewProc(t)
+	proc.Base.FileService = service
+	proc.Base.SessionInfo.Account, proc.Base.SessionInfo.Role = "sys", "moadmin"
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	proc.Ctx = ctx
+	tf := &TableFunction{Attrs: []string{"chunk_id", "offset", "data"}, Rets: loadFileChunksTestCols()}
+	tf.ctr.retSchema = []types.Type{types.T_int64.ToType(), types.T_int64.ToType(), types.T_blob.ToType()}
+	st := &loadFileChunksState{batch: tf.createResultBatch(), dl: datalink.Datalink{MoPath: "shared:object", Size: -1}, endOffset: 1, chunkSize: 1, initialized: true}
+	defer st.free(tf, proc, false, nil)
+	result := make(chan error, 1)
+	go func() { _, err := st.call(tf, proc); result <- err }()
+	<-service.started
+	cancel()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("chunk read did not return on cancellation")
+	}
+	close(service.release)
+	select {
+	case <-service.closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("late chunk reader was not closed")
+	}
+}
 
 func TestLoadFileChunks(t *testing.T) {
 	dir := t.TempDir()

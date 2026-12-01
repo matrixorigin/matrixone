@@ -462,7 +462,7 @@ func (r *router) connect(
 	}
 	// Creates a server connection.
 	sc, err := newServerConnContext(
-		ctx, cn, t, r.rebalancer, r.connectTimeout, r.sessionAllocator,
+		ctx, cn, r.rebalancer, r.connectTimeout, r.sessionAllocator,
 	)
 	if err != nil {
 		// Connection failed, remove the placeholder that was added in selectOne.
@@ -480,7 +480,7 @@ func (r *router) connect(
 
 	// For test, ignore handshake phase.
 	if r.test {
-		r.rebalancer.connManager.connect(cn, t)
+		sc.register(r.rebalancer.connManager, t)
 		if accountHealth {
 			r.health.reportSuccess(cn.uuid, cn.addr)
 		}
@@ -500,13 +500,7 @@ func (r *router) connect(
 				WithLabelValues(result).
 				Observe(time.Since(start).Seconds())
 		}()
-		var resp *frontend.Packet
-		var err error
-		if contextual, ok := sc.(contextHandshakeHandler); ok {
-			resp, err = contextual.HandleHandshakeContext(ctx, handshakeResp, r.authTimeout)
-		} else {
-			resp, err = sc.HandleHandshake(handshakeResp, r.authTimeout)
-		}
+		resp, err := sc.HandleHandshakeContext(ctx, handshakeResp, r.authTimeout)
 		if err != nil {
 			result = "error"
 			if isTimeoutErr(err) {
@@ -526,11 +520,8 @@ func (r *router) connect(
 		}
 		return nil, nil, err
 	}
-	// After handshake with backend CN server, set the connID of serverConn.
-	cn.connID = sc.ConnID()
-
 	// After connect succeed, track the connection.
-	r.rebalancer.connManager.connect(cn, t)
+	sc.register(r.rebalancer.connManager, t)
 	if accountHealth {
 		// The Route-selected CN accepted a new session: close its breaker if
 		// it was open.

@@ -17,6 +17,7 @@ package function
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -72,6 +73,10 @@ func (op *opBuiltInJq) tryJq(params []*vector.Vector, result vector.FunctionResu
 func (op *opBuiltInJq) tryJqImpl(params []*vector.Vector, result vector.FunctionResultWrapper,
 	proc *process.Process, length int, selectList *FunctionSelectList,
 	isTry bool) error {
+	ctx := proc.Ctx
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	p1 := vector.GenerateFunctionStrParameter(params[0])
 	p2 := vector.GenerateFunctionStrParameter(params[1])
 	rs := vector.MustFunctionResult[types.Varlena](result)
@@ -92,10 +97,10 @@ func (op *opBuiltInJq) tryJqImpl(params []*vector.Vector, result vector.Function
 		} else {
 			code, err := op.getJqCode(string(v2))
 			if err == nil {
-				err = op.jqImpl(v1, code)
+				err = op.jqImpl(ctx, v1, code)
 			}
 			if err != nil {
-				if isTry {
+				if isTry && ctx.Err() == nil {
 					rs.AddNullRange(0, uint64(length))
 					return nil
 				} else {
@@ -121,10 +126,10 @@ func (op *opBuiltInJq) tryJqImpl(params []*vector.Vector, result vector.Function
 				} else {
 					code, err := op.getJqCode(string(v2))
 					if err == nil {
-						err = op.jqImpl(v1, code)
+						err = op.jqImpl(ctx, v1, code)
 					}
 					if err != nil {
-						if isTry {
+						if isTry && ctx.Err() == nil {
 							rs.AppendBytes(nil, true)
 						} else {
 							return err
@@ -146,7 +151,7 @@ func (op *opBuiltInJq) tryJqImpl(params []*vector.Vector, result vector.Function
 		}
 		code, err := op.getJqCode(string(v2))
 		if err != nil {
-			if isTry {
+			if isTry && ctx.Err() == nil {
 				rs.AddNullRange(0, uint64(length))
 				return nil
 			} else {
@@ -159,9 +164,9 @@ func (op *opBuiltInJq) tryJqImpl(params []*vector.Vector, result vector.Function
 			if null1 || selectList.Contains(i) {
 				rs.AppendBytes(nil, true)
 			} else {
-				err = op.jqImpl(v1, code)
+				err = op.jqImpl(ctx, v1, code)
 				if err != nil {
-					if isTry {
+					if isTry && ctx.Err() == nil {
 						rs.AppendBytes(nil, true)
 					} else {
 						return err
@@ -182,11 +187,11 @@ func (op *opBuiltInJq) tryJqImpl(params []*vector.Vector, result vector.Function
 			} else {
 				code, err := op.getJqCode(string(v2))
 				if err == nil {
-					err = op.jqImpl(v1, code)
+					err = op.jqImpl(ctx, v1, code)
 				}
 
 				if err != nil {
-					if isTry {
+					if isTry && ctx.Err() == nil {
 						rs.AppendBytes(nil, true)
 						// continue
 					} else {
@@ -204,7 +209,7 @@ func (op *opBuiltInJq) tryJqImpl(params []*vector.Vector, result vector.Function
 
 // run jq.  The result is stored in the encoder bytes().  If succeeded, caller
 // must call .done() to reset the encoder.
-func (op *opBuiltInJq) jqImpl(jsonStr []byte, code *gojq.Code) error {
+func (op *opBuiltInJq) jqImpl(ctx context.Context, jsonStr []byte, code *gojq.Code) error {
 	// first, turn jsonstr to any
 	var jv any
 	err := json.Unmarshal(jsonStr, &jv)
@@ -212,7 +217,7 @@ func (op *opBuiltInJq) jqImpl(jsonStr []byte, code *gojq.Code) error {
 		return err
 	}
 
-	iter := code.Run(jv)
+	iter := code.RunWithContext(ctx, jv)
 	for {
 		v, ok := iter.Next()
 		if !ok {

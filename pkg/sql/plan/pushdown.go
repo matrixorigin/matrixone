@@ -806,6 +806,10 @@ func (builder *QueryBuilder) pushdownVectorIndexTopToTableScan(nodeID int32) {
 	if scanNode.TableDef.TableType != catalog.SystemSI_IVFFLAT_TblType_Entries {
 		return
 	}
+	// The reader cannot enforce the entries query's exact membership residual.
+	if builder.compCtx.GetProcess().Ctx.Value(defines.IvfExactSearch{}) != nil {
+		return
+	}
 
 	scanNode.IndexReaderParam = &plan.IndexReaderParam{
 		OrderBy: []*plan.OrderBySpec{

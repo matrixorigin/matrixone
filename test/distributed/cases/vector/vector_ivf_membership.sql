@@ -1,9 +1,8 @@
 -- BVT: doc_id membership-filter pre-pushdown for the ivfflat index, across all
--- three filter structures that docfilter.Build selects based on the source
--- table's primary-key type:
---   section 1: integer PK, small/bounded ids        -> dense cbitmap
---   section 2: integer PK, wide id span (> 2^23)     -> compact CRoaring bitset
---   section 3: varchar (non-integer) PK              -> CBloomFilter (approx)
+-- integer and string primary keys with different value distributions:
+--   section 1: integer PK, small/bounded ids
+--   section 2: integer PK, wide id span
+--   section 3: varchar (non-integer) PK
 -- In "mode=pre" the relational predicate (category/score) builds the candidate
 -- PK filter that prunes the vector search. The filter is transparent to
 -- results, so each section verifies the same ranked output. lists=2 with
@@ -76,7 +75,7 @@ order by l2_distance(embedding, '[0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1]')
 limit 3 by rank with option 'mode=pre';
 
 -- ============================================================================
--- section 3: varchar PK -> CBloomFilter
+-- section 3: varchar PK
 -- ============================================================================
 create table ivf_bloom (
     id varchar(64) primary key,
@@ -165,6 +164,13 @@ select hex(c.id) as id_hex from ivf_semi_varchar_chunks c
 where c.document_id in (select f.document_id from ivf_semi_varchar_filters f)
   and l2_distance(c.embedding, '[0.0,0.0]') <= 10
 order by l2_distance(c.embedding, '[0.0,0.0]')
+limit 1 by rank with option 'mode=pre';
+
+-- The same 101 keys from a scalar predicate, not a membership subquery.
+-- The closer nonmember must not displace 'a' before LIMIT 1.
+select hex(id) as id_hex from ivf_semi_varchar_chunks
+where document_id = 'eligible'
+order by l2_distance(embedding, '[0.0,0.0]')
 limit 1 by rank with option 'mode=pre';
 
 -- Cross one collected-key chunk with the minimum non-empty tail. The globally

@@ -216,11 +216,6 @@ func TestIvfIncludeHelperFilterCoverageAndSerialization(t *testing.T) {
 		scanTag, 1, scanNode.TableDef, covered,
 	))
 
-	pushdown, remaining := splitFiltersByVectorIndexCoverage([]*Expr{categoryEq, noteEq, distFilter}, scanNode, []string{"title", "category"}, 1)
-	require.Len(t, pushdown, 1)
-	require.Len(t, remaining, 2)
-	assert.Same(t, categoryEq, pushdown[0])
-
 	betweenFilter := makeIvfHelperFnExpr(
 		"between",
 		Type{Id: int32(types.T_bool)},

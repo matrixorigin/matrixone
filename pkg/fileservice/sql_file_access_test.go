@@ -18,6 +18,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,6 +26,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -176,6 +178,7 @@ func TestSQLFileCredentialsDoNotDiscoverServerIdentity(t *testing.T) {
 func TestSQLFileS3UsesEnvironmentRegionWhenNotSpecified(t *testing.T) {
 	t.Setenv("AWS_REGION", "us-east-2")
 	t.Setenv("AWS_DEFAULT_REGION", "us-west-1")
+	t.Setenv("AWS_ENDPOINT_URL_S3", "https://server-endpoint.invalid")
 	t.Setenv("AWS_ACCESS_KEY_ID", "ambient-key")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "ambient-secret")
 	old := httpRoundTripper
@@ -184,6 +187,7 @@ func TestSQLFileS3UsesEnvironmentRegionWhenNotSpecified(t *testing.T) {
 	httpRoundTripper = sqlCredentialTransport(func(r *http.Request) (*http.Response, error) {
 		calls++
 		assert.Equal(t, http.MethodHead, r.Method)
+		assert.Equal(t, "owned-bucket-123456.s3.us-east-2.amazonaws.com", r.URL.Host)
 		authorization := r.Header.Get("Authorization")
 		assert.Contains(t, authorization, "Credential=caller-key/")
 		assert.Contains(t, authorization, "/us-east-2/s3/aws4_request")
@@ -197,13 +201,81 @@ func TestSQLFileS3UsesEnvironmentRegionWhenNotSpecified(t *testing.T) {
 	})
 
 	ctx := WithSQLFileAccess(t.Context(), "tenant", "public")
-	spec := "s3-opts,endpoint=https://owned.invalid,bucket=owned-bucket-123456,key=caller-key,secret=caller-secret:object"
+	spec := "s3-opts,bucket=owned-bucket-123456,key=caller-key,secret=caller-secret:object"
+	parsed, err := ParsePath(spec)
+	require.NoError(t, err)
+	mode, provider := SQLReadModeForPath(nil, spec, parsed, false, true)
+	require.Equal(t, SQLReadInline, mode)
+	require.Equal(t, "endpoint:s3.us-east-2.amazonaws.com", provider)
+	require.Zero(t, calls)
 	fs, path, err := GetForETL(ctx, nil, spec)
 	require.NoError(t, err)
 	defer fs.Close(ctx)
 	_, err = fs.StatFile(ctx, path)
 	require.NoError(t, err)
 	require.Equal(t, 1, calls)
+}
+
+func TestSQLDocumentConfiguredAWSProviderUsesClientEndpoint(t *testing.T) {
+	dir := t.TempDir()
+	profile := filepath.Join(dir, "config")
+	require.NoError(t, os.WriteFile(profile, []byte("[profile documents]\nregion = us-west-2\n"), 0600))
+	t.Setenv("AWS_CONFIG_FILE", profile)
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(dir, "credentials"))
+	t.Setenv("AWS_REGION", "")
+	t.Setenv("AWS_DEFAULT_REGION", "")
+	t.Setenv("AWS_ENDPOINT_URL", "")
+	t.Setenv("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "false")
+
+	for _, tc := range []struct {
+		name, region, override, explicit, fips, dualStack, host string
+		checkImplicit                                           bool
+	}{
+		{name: "profile region", host: "s3.us-west-2.amazonaws.com", checkImplicit: true},
+		{name: "regional partition", region: "cn-north-1", host: "s3.cn-north-1.amazonaws.com.cn", checkImplicit: true},
+		{name: "service override", override: "https://store.invalid:8443", host: "store.invalid:8443"},
+		{name: "explicit wins", override: "https://unused.invalid", explicit: "https://store.invalid:8443", host: "store.invalid:8443"},
+		{name: "FIPS and dual stack", region: "us-east-2", fips: "true", dualStack: "true", host: "s3-fips.dualstack.us-east-2.amazonaws.com"},
+		{name: "FIPS region alias", region: "fips-us-east-2", host: "s3-fips.us-east-2.amazonaws.com", checkImplicit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AWS_ENDPOINT_URL_S3", tc.override)
+			t.Setenv("AWS_USE_FIPS_ENDPOINT", tc.fips)
+			t.Setenv("AWS_USE_DUALSTACK_ENDPOINT", tc.dualStack)
+			fs, err := NewS3FS(t.Context(), ObjectStorageArguments{
+				Name: "documents", Endpoint: tc.explicit, Region: tc.region, SharedConfigProfile: "documents",
+				Bucket: "docs", KeyID: "test-key", KeySecret: "test-secret", NoBucketValidation: true,
+			}, DisabledCacheConfig, nil, true, true)
+			require.NoError(t, err)
+			t.Cleanup(func() { fs.Close(t.Context()) })
+
+			// Path style exposes the host the SDK resolves without the bucket prefix.
+			client := fs.rawStorage.(*AwsSDKv2).client
+			req, err := s3.NewPresignClient(client).PresignGetObject(t.Context(),
+				&s3.GetObjectInput{Bucket: aws.String("docs"), Key: aws.String("input.docx")}, func(opts *s3.PresignOptions) {
+					opts.ClientOptions = append(opts.ClientOptions, func(o *s3.Options) { o.UsePathStyle = true })
+				})
+			require.NoError(t, err)
+			u, err := url.Parse(req.URL)
+			require.NoError(t, err)
+			require.Equal(t, tc.host, u.Host)
+			mode, provider := SQLReadModeForPath(fs, "", Path{Service: "documents"}, false, true)
+			require.Equal(t, SQLReadInline, mode)
+			require.Equal(t, "endpoint:"+u.Host, provider)
+
+			dynamic := Path{Service: "s3-opts", ServiceArguments: []string{
+				"endpoint=https://" + u.Host, "region=us-east-2", "bucket=other",
+			}}
+			_, explicit := SQLReadModeForPath(nil, "", dynamic, false, true)
+			require.Equal(t, provider, explicit)
+			if tc.checkImplicit {
+				dynamic.ServiceArguments[0] = "endpoint="
+				dynamic.ServiceArguments[1] = "region=" + client.Options().Region
+				_, implicit := SQLReadModeForPath(nil, "", dynamic, false, true)
+				require.Equal(t, provider, implicit)
+			}
+		})
+	}
 }
 
 func TestExplicitAWSConfigRegionFallback(t *testing.T) {
