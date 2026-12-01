@@ -99,6 +99,34 @@ func (n *anode) PrepareAppend(data *batch.BatchWithDeletes, offset uint32) uint3
 	return uint32(data.Length()) - offset
 }
 
+func (n *anode) appendSourceSchema() *catalog.Schema {
+	if n.schema != nil {
+		return n.schema
+	}
+	return n.table.GetLocalSchema(n.isTombstone)
+}
+
+// bindAppendSchema gives the WAL payload the names visible at PrepareTS.
+// The vectors and reservations remain in the same physical sequence order.
+func (n *anode) bindAppendSchema(target *catalog.Schema) {
+	if n.schema != nil && target != nil && n.schema != target && sameAppendColumnLayout(n.schema, target) {
+		n.schema = target
+	}
+}
+
+func sameAppendColumnLayout(a, b *catalog.Schema) bool {
+	if !a.IsSameColumns(b) {
+		return false
+	}
+	for i, col := range a.ColDefs {
+		other := b.ColDefs[i]
+		if col.SeqNum != other.SeqNum || !col.Type.Eq(other.Type) {
+			return false
+		}
+	}
+	return true
+}
+
 // Append appends the rows of data from offset. Its columns are the first
 // columns of the schema, in order; the physical address is filled in here.
 func (n *anode) Append(data *batch.BatchWithDeletes, offset uint32) (an uint32, err error) {
