@@ -576,11 +576,14 @@ func (s *stateMachine) handleUpdateCommandsCmd(cmd []byte) sm.Result {
 				continue
 			}
 		}
-		// Stop/Kill fence an earlier Start as soon as they are admitted.
-		// Membership removals can become stale before delivery, so defer
-		// their fence until the heartbeat-time membership guard accepts them.
-		if isLogTerminalCommand(c) && !isLogMembershipRemoval(c) {
-			s.discardSupersededLogStarts(c)
+		// Stop and Kill fence earlier Starts at admission. A membership
+		// removal can still fail, so only its observed result retires a Start.
+		if isLogStopCommand(c) {
+			for uuid := range s.state.ScheduleCommands {
+				s.discardScheduleCommands(uuid, func(cmd pb.ScheduleCommand) bool {
+					return matchesLogStart(c.ConfigChange.Replica, cmd)
+				})
+			}
 		}
 		if c.Bootstrapping {
 			s.handleSetStateCmd(GetSetStateCmd(pb.HAKeeperBootstrapCommandsReceived))
@@ -639,13 +642,12 @@ func (s *stateMachine) handleUpdateCommandsCmd(cmd []byte) sm.Result {
 	return sm.Result{}
 }
 
-func isLogTerminalCommand(command pb.ScheduleCommand) bool {
+func isLogStopCommand(command pb.ScheduleCommand) bool {
 	if command.ServiceType != pb.LogService || command.ConfigChange == nil {
 		return false
 	}
 	switch command.ConfigChange.ChangeType {
-	case pb.RemoveReplica, pb.RemoveNonVotingReplica,
-		pb.StopReplica, pb.StopNonVotingReplica, pb.KillZombie:
+	case pb.StopReplica, pb.StopNonVotingReplica, pb.KillZombie:
 		return true
 	default:
 		return false
@@ -660,42 +662,47 @@ func isLogMembershipRemoval(command pb.ScheduleCommand) bool {
 		command.ConfigChange.ChangeType == pb.RemoveNonVotingReplica
 }
 
-func logTerminalSupersedesStart(command, pending pb.ScheduleCommand) bool {
-	if !isLogTerminalCommand(command) {
-		return false
-	}
-	change := command.ConfigChange
-	return pending.ServiceType == pb.LogService && pending.ConfigChange != nil &&
-		(pending.ConfigChange.ChangeType == pb.StartReplica ||
-			pending.ConfigChange.ChangeType == pb.StartNonVotingReplica) &&
-		pending.ConfigChange.Replica.ShardID == change.Replica.ShardID &&
-		pending.ConfigChange.Replica.UUID == change.Replica.UUID &&
-		(change.Replica.ReplicaID == 0 ||
-			pending.ConfigChange.Replica.ReplicaID == change.Replica.ReplicaID)
+func matchesLogStart(replica pb.Replica, pending pb.ScheduleCommand) bool {
+	change := pending.ConfigChange
+	return pending.ServiceType == pb.LogService && change != nil &&
+		(change.ChangeType == pb.StartReplica || change.ChangeType == pb.StartNonVotingReplica) &&
+		change.Replica.ShardID == replica.ShardID && change.Replica.UUID == replica.UUID &&
+		(replica.ReplicaID == 0 || change.Replica.ReplicaID == replica.ReplicaID)
 }
 
-func (s *stateMachine) discardSupersededLogStarts(command pb.ScheduleCommand) {
-	for uuid, batch := range s.state.ScheduleCommands {
-		kept := make([]pb.ScheduleCommand, 0, len(batch.Commands))
-		var ids []pb.ScheduleCommandID
-		if len(batch.CommandIDs) == len(batch.Commands) {
-			ids = make([]pb.ScheduleCommandID, 0, len(batch.CommandIDs))
+func (s *stateMachine) discardScheduleCommands(uuid string, drop func(pb.ScheduleCommand) bool) {
+	batch, exists := s.state.ScheduleCommands[uuid]
+	if !exists {
+		return
+	}
+	hasIDs := len(batch.CommandIDs) == len(batch.Commands)
+	var n int
+	for i, cmd := range batch.Commands {
+		if drop(cmd) {
+			continue
 		}
-		for i, pending := range batch.Commands {
-			if logTerminalSupersedesStart(command, pending) {
-				continue
+		if n != i {
+			batch.Commands[n] = cmd
+			if hasIDs {
+				batch.CommandIDs[n] = batch.CommandIDs[i]
 			}
-			kept = append(kept, pending)
-			if ids != nil {
-				ids = append(ids, batch.CommandIDs[i])
-			}
 		}
-		if len(kept) == 0 {
-			delete(s.state.ScheduleCommands, uuid)
-		} else if len(kept) != len(batch.Commands) {
-			batch.Commands, batch.CommandIDs = kept, ids
-			s.state.ScheduleCommands[uuid] = batch
-		}
+		n++
+	}
+	if n == len(batch.Commands) {
+		return
+	}
+	clear(batch.Commands[n:])
+	batch.Commands = batch.Commands[:n]
+	if hasIDs {
+		batch.CommandIDs = batch.CommandIDs[:n]
+	} else {
+		batch.CommandIDs = nil
+	}
+	if n == 0 {
+		delete(s.state.ScheduleCommands, uuid)
+	} else {
+		s.state.ScheduleCommands[uuid] = batch
 	}
 }
 
@@ -703,37 +710,17 @@ func (s *stateMachine) discardSupersededLogStarts(command pb.ScheduleCommand) {
 // be lost or the service can fail to apply it. Retire retained Starts only
 // after a newer reported shard membership excludes their replica identity.
 func (s *stateMachine) pruneObsoleteLogStarts(updatedShards map[uint64]struct{}) {
-	if len(updatedShards) == 0 ||
-		(!s.state.CommandDeliveryEnabled && !s.state.CommandDeliveryPreparing) {
+	if len(updatedShards) == 0 {
 		return
 	}
-	for uuid, batch := range s.state.ScheduleCommands {
-		kept := make([]pb.ScheduleCommand, 0, len(batch.Commands))
-		var ids []pb.ScheduleCommandID
-		if len(batch.CommandIDs) == len(batch.Commands) {
-			ids = make([]pb.ScheduleCommandID, 0, len(batch.CommandIDs))
-		}
-		for i, cmd := range batch.Commands {
-			if cmd.ConfigChange != nil {
-				if _, updated := updatedShards[cmd.ConfigChange.Replica.ShardID]; updated &&
-					s.ordinaryLogStartObsolete(cmd) {
-					continue
-				}
+	for uuid := range s.state.ScheduleCommands {
+		s.discardScheduleCommands(uuid, func(cmd pb.ScheduleCommand) bool {
+			if cmd.ConfigChange == nil {
+				return false
 			}
-			kept = append(kept, cmd)
-			if ids != nil {
-				ids = append(ids, batch.CommandIDs[i])
-			}
-		}
-		if len(kept) == len(batch.Commands) {
-			continue
-		}
-		if len(kept) == 0 {
-			delete(s.state.ScheduleCommands, uuid)
-		} else {
-			batch.Commands, batch.CommandIDs = kept, ids
-			s.state.ScheduleCommands[uuid] = batch
-		}
+			_, changed := updatedShards[cmd.ConfigChange.Replica.ShardID]
+			return changed && s.ordinaryLogStartObsolete(cmd)
+		})
 	}
 }
 
@@ -992,9 +979,8 @@ func (s *stateMachine) getCommandBatchFiltered(
 				}
 			}
 		}
-		// A removal can be rejected by the heartbeat-time membership guard
-		// after admission. Revoke a retained Start only for removals that
-		// passed delivery, including a Start in the same batch.
+		// Suppress a conflicting Start in this response only. Keep it
+		// pending until membership confirms the removal.
 		if len(deliveredRemovals) > 0 {
 			kept := deliver[:0]
 			var keptIDs []pb.ScheduleCommandID
@@ -1004,7 +990,7 @@ func (s *stateMachine) getCommandBatchFiltered(
 			for i, cmd := range deliver {
 				superseded := false
 				for _, terminal := range deliveredRemovals {
-					if logTerminalSupersedesStart(terminal, cmd) {
+					if matchesLogStart(terminal.ConfigChange.Replica, cmd) {
 						superseded = true
 						break
 					}
@@ -1412,15 +1398,19 @@ func (s *stateMachine) handleLogHeartbeat(cmd []byte, guarded bool) (result sm.R
 	admissionReady := s.state.ViewMetadataAdmissionLogReady[hb.UUID]
 	if guarded && hb.StoreIncarnation != "" && previous.StoreIncarnation != "" &&
 		hb.StoreIncarnation != previous.StoreIncarnation {
-		s.discardReplacedStoreBootstraps(hb.UUID)
+		s.discardScheduleCommands(hb.UUID, func(cmd pb.ScheduleCommand) bool {
+			return cmd.ServiceType == pb.LogService && cmd.BootstrapShard != nil
+		})
 	}
 	var updatedShards map[uint64]struct{}
-	for _, replica := range hb.Replicas {
-		if replica.Epoch > s.state.LogState.Shards[replica.ShardID].Epoch {
-			if updatedShards == nil {
-				updatedShards = make(map[uint64]struct{})
+	if len(s.state.ScheduleCommands) > 0 && (s.state.CommandDeliveryEnabled || s.state.CommandDeliveryPreparing) {
+		for _, replica := range hb.Replicas {
+			if replica.Epoch > s.state.LogState.Shards[replica.ShardID].Epoch {
+				if updatedShards == nil {
+					updatedShards = make(map[uint64]struct{})
+				}
+				updatedShards[replica.ShardID] = struct{}{}
 			}
-			updatedShards[replica.ShardID] = struct{}{}
 		}
 	}
 	s.state.LogState.Update(hb, s.state.Tick)

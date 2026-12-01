@@ -459,7 +459,7 @@ func TestObservedRemovalRetiresOnlyMatchingStart(t *testing.T) {
 			independent := pb.ScheduleCommand{UUID: "b", ServiceType: pb.LogService,
 				CreateTaskService: &pb.CreateTaskService{TaskDatabase: "independent"}}
 			unhappyQueue(t, s, start, independent)
-			original := s.state.ScheduleCommands["b"]
+			siblingID := s.state.ScheduleCommands["b"].CommandIDs[1]
 
 			// A surviving voter reports the committed configuration without b.
 			observed := pb.LogShardInfo{ShardID: 1, Epoch: 8,
@@ -469,7 +469,7 @@ func TestObservedRemovalRetiresOnlyMatchingStart(t *testing.T) {
 				CommandDeliverySupported: true}, false)
 			pending := s.state.ScheduleCommands["b"]
 			require.Equal(t, []pb.ScheduleCommand{independent}, pending.Commands)
-			require.Equal(t, original.CommandIDs[1:], pending.CommandIDs)
+			require.Equal(t, []pb.ScheduleCommandID{siblingID}, pending.CommandIDs)
 		})
 	}
 }
