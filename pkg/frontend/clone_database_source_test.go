@@ -1212,7 +1212,7 @@ func TestRewriteCloneStarlarkSQLPreservesStoredStringValues(t *testing.T) {
 				name:  "partition",
 				query: "insert overwrite analytics.gold_orders partition(`region-code` = " + literal + ") select v from source_db.t",
 				read: func(stmt tree.Statement) string {
-					return (*stmt.(*tree.Insert).PartitionValues)[0].Expr.(fmt.Stringer).String()
+					return stmt.(*tree.Insert).PartitionValues[0].Expr.(fmt.Stringer).String()
 				},
 			},
 			{
