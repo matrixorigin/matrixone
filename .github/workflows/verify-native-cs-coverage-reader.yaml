@@ -2,39 +2,56 @@ name: Verify native CS Coverage reader
 on:
   push:
     branches: [codex/verify-native-coverage-readers]
+    paths: [.github/workflows/verify-native-cs-coverage-reader.yaml]
 permissions:
   contents: read
 jobs:
   reader:
-    name: Native Coverage reader in ${{ matrix.site }}
-    strategy:
-      fail-fast: false
-      matrix:
-        site: [ruh]
-    runs-on: ${{ format('cs-{0}-node-cache-all', matrix.site) }}
+    name: Discover 4.2-dev packages on a fresh RUH Coverage runner
+    runs-on: cs-ruh-node-cache-all
     timeout-minutes: 5
+    env:
+      RELEASE_SOURCE: 167a1a91999f43146393995286b8237a0f6e0942
+      GENERATION: 316ea45e4962ec8ecdc157762985b4bb8e04a18c87cb4f2685a661bac50cada1
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
-          repository: matrixorigin/CI
-          ref: b1516cf9a12017cf5e763036dc42fdbca881d661
+          ref: ${{ env.RELEASE_SOURCE }}
           persist-credentials: false
-          sparse-checkout: scripts/coverage_cs_build_tools.sh
-          sparse-checkout-cone-mode: false
-      - name: Verify registered worker, build tools and cache mount
+      - name: Discover packages with the baked Go and local snapshot
         env:
           ACTUAL_RUNNER: ${{ runner.name }}
-          EXPECTED_SITE: ${{ matrix.site }}
         run: |
           set -euo pipefail
-          [[ $CS_CACHE_ENV == "$EXPECTED_SITE" && $CS_CACHE_NODE == "$CS_CACHE_EXPECTED_NODE" ]]
-          [[ $CS_CACHE_NODE =~ ^mo-standard-([0-2])$ ]]
-          [[ $ACTUAL_RUNNER == "cs-${EXPECTED_SITE}-nc-n${BASH_REMATCH[1]}-pr-v1-"* ]]
-          test "$(id -u)" = 1001
+          [[ "$CS_CACHE_ENV" == ruh && "$CS_CACHE_NODE" == "$CS_CACHE_EXPECTED_NODE" ]]
+          [[ "$CS_CACHE_NODE" =~ ^mo-standard-([0-2])$ ]]
+          [[ "$ACTUAL_RUNNER" == "cs-ruh-nc-n${BASH_REMATCH[1]}-pr-v1-"* ]]
+          [[ "$(git rev-parse HEAD)" == "$RELEASE_SOURCE" ]]
           awk '$5 == "/ci-cache" && $6 ~ /(^|,)ro(,|$)/ {found=1} END {exit !found}' /proc/self/mountinfo
-          for tool in gcc g++ make pkg-config cmake python3; do command -v "$tool"; done
-          bash scripts/coverage_cs_build_tools.sh | tee "$RUNNER_TEMP/build-tools.txt"
-          grep -Fxq 'Build dependencies are already available.' "$RUNNER_TEMP/build-tools.txt"
-          printf 'int main(void) { return 0; }\n' | cc -x c -o "$RUNNER_TEMP/test-reader" -
-          "$RUNNER_TEMP/test-reader"
-          printf 'Registered runner %s on %s in %s compiled and ran C using the preinstalled tools.\n' "$ACTUAL_RUNNER" "$CS_CACHE_NODE" "$CS_CACHE_ENV"
+
+          required=$(awk '$1 == "go" { print $2; exit }' go.mod)
+          [[ "$required" == 1.26.4 ]]
+          unset GOROOT
+          export GOTOOLCHAIN=local
+          baked_go="$CS_COVERAGE_GO_CACHE/go$required/bin/go"
+          [[ "$("$baked_go" env GOVERSION)" == "go$required" ]]
+
+          root=/ci-cache/go-module-proxy
+          [[ "$(jq -er .active "$root/active.json")" == "$GENERATION" ]]
+          lease="$root/$GENERATION/.readers.lock"
+          exec {proxy_fd}<"$lease"
+          flock -sn "$proxy_fd"
+          [[ "$lease" -ef "/dev/fd/$proxy_fd" ]]
+
+          scratch=$(mktemp -d "$RUNNER_TEMP/coverage-probe.XXXXXXXX")
+          trap 'rm -rf -- "$scratch"' EXIT
+          export GOMODCACHE="$scratch/gomodcache"
+          export GOPROXY="file://$root/$GENERATION"
+          export GONOPROXY=none
+
+          started=$SECONDS
+          timeout --kill-after=10s 180s "$baked_go" list -mod=readonly ./... > "$scratch/packages"
+          elapsed=$((SECONDS - started))
+          test -s "$scratch/packages"
+          printf 'coverage_release_probe site=%s node=%s source=%s go=%s generation=%s packages=%d discover_s=%d\n' \
+            "$CS_CACHE_ENV" "$CS_CACHE_NODE" "$RELEASE_SOURCE" "$required" "$GENERATION" "$(wc -l < "$scratch/packages")" "$elapsed"
