@@ -17,7 +17,6 @@ package dedupjoin
 import (
 	"bytes"
 	"context"
-	"errors"
 	"io"
 	"os"
 	"sync"
@@ -37,7 +36,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/spillutil"
-	sqlplan "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
@@ -49,6 +47,17 @@ const (
 	Rows          = 10     // default rows
 	BenchmarkRows = 100000 // default rows for benchmark
 )
+
+func TestDedupJoinRejectsUpdate(t *testing.T) {
+	proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
+	t.Cleanup(proc.Free)
+	arg := &DedupJoin{OnDuplicateAction: plan.Node_UPDATE}
+	err := arg.Prepare(proc)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported))
+	require.ErrorContains(t, err, "ODKU requires the ordered action operator")
+	require.Zero(t, proc.Mp().CurrNB())
+
+}
 
 // add unit tests for cases
 type joinTestCase struct {
@@ -110,129 +119,6 @@ func TestDedupFinalizeCleansConsumedBuffer(t *testing.T) {
 	arg.Free(proc, false, nil)
 	require.Equal(t, baseline, proc.Mp().CurrNB())
 	proc.Free()
-}
-
-type failingGeneratedUpdate struct {
-	colexec.ExpressionExecutor
-	err error
-}
-
-func (f failingGeneratedUpdate) Eval(*process.Process, []*batch.Batch, []bool) (*vector.Vector, error) {
-	return nil, f.err
-}
-
-func (failingGeneratedUpdate) Free() {}
-
-func TestDedupUpdateOwnsAssignmentsWhenGenerationFails(t *testing.T) {
-	proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
-	defer proc.Free()
-	baseline := proc.Mp().CurrNB()
-
-	registry, err := mpool.NewAllocationAccountRegistry(1, 1<<20)
-	require.NoError(t, err)
-	account, err := registry.Open(1 << 20)
-	require.NoError(t, err)
-	arg := &DedupJoin{UpdateColIdxList: []int32{0, 1}, GeneratedColCount: 1}
-	require.NoError(t, arg.SetAllocationAccount(account))
-	defer arg.Free(proc, true, nil)
-
-	src := batch.NewWithSize(2)
-	defer src.Clean(proc.Mp())
-	src.Vecs[0] = testutil.MakeInt32Vector([]int32{7, 11}, nil, proc.Mp())
-	src.Vecs[1] = testutil.MakeInt32Vector([]int32{14, 22}, nil, proc.Mp())
-	src.SetRowCount(2)
-	ctr := &arg.ctr
-	ctr.batches = []*batch.Batch{src}
-	ctr.joinBat1, ctr.cfs1 = colexec.NewJoinBatch(src, proc.Mp())
-	ctr.joinBat2, ctr.cfs2 = colexec.NewJoinBatch(src, proc.Mp())
-	require.NoError(t, colexec.SetJoinBatchValues(ctr.joinBat1, src, 0, 1, ctr.cfs1))
-	assignment, err := colexec.NewExpressionExecutor(proc, &plan.Expr{
-		Typ:  plan.Type{Id: int32(types.T_int32)},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1, ColPos: 0}},
-	})
-	require.NoError(t, err)
-	wantErr := errors.New("injected generated expression failure")
-	ctr.exprExecs = []colexec.ExpressionExecutor{assignment, failingGeneratedUpdate{err: wantErr}}
-
-	require.ErrorIs(t, arg.applyUpdate(proc, 1), wantErr)
-	require.NotSame(t, ctr.joinBat1.Vecs[0], ctr.joinBat2.Vecs[0])
-	require.Equal(t, int32(11), vector.GetFixedAtNoTypeCheck[int32](ctr.joinBat1.Vecs[0], 0))
-	require.Equal(t, int32(14), vector.GetFixedAtNoTypeCheck[int32](ctr.joinBat1.Vecs[1], 0))
-
-	arg.Reset(proc, true, wantErr)
-	require.NoError(t, arg.ClearAllocationAccount(account))
-	src.Clean(proc.Mp())
-	require.Equal(t, baseline, proc.Mp().CurrNB())
-}
-
-func TestDedupFoldChecksOnlyEffectiveRows(t *testing.T) {
-	proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
-	defer proc.Free()
-	baseline := proc.Mp().CurrNB()
-	typ := plan.Type{Id: int32(types.T_int32)}
-	x := sqlplan.GetColExpr(typ, 0, 0)
-	y := sqlplan.GetColExpr(typ, 0, 1)
-	unchanged, err := sqlplan.BindFuncExprImplByPlanExpr(proc.Ctx, "<=>", []*plan.Expr{
-		x, sqlplan.GetColExpr(typ, 1, 0),
-	})
-	require.NoError(t, err)
-	nonnegative, err := sqlplan.BindFuncExprImplByPlanExpr(proc.Ctx, ">=", []*plan.Expr{
-		y, sqlplan.MakePlan2Int64ConstExprWithType(0),
-	})
-	require.NoError(t, err)
-	check, err := sqlplan.BindFuncExprImplByPlanExpr(proc.Ctx, "_check_constraint_assert", []*plan.Expr{
-		nonnegative, {
-			Typ:  plan.Type{Id: int32(types.T_varchar), Width: 32},
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Sval{Sval: "y must be positive"}}},
-		},
-	})
-	require.NoError(t, err)
-
-	for _, tc := range []struct {
-		name      string
-		rows      []int32
-		fresh     bool
-		wantError bool
-	}{
-		{"fresh no-op restores implicit values", []int32{1}, true, false},
-		{"matched intermediate failure", []int32{2, 3}, false, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			arg := &DedupJoin{
-				UpdateColIdxList:  []int32{0, 1},
-				UpdateColExprList: []*plan.Expr{sqlplan.GetColExpr(typ, 1, 0), sqlplan.GetColExpr(typ, 1, 1)},
-				OdkuFold: &plan.OdkuFold{
-					CheckAssertions:     []*plan.Expr{check},
-					Unchanged:           unchanged,
-					ImplicitUpdateSlots: []int32{1},
-				},
-			}
-			account := installTestAllocation(t, arg)
-			arg.Conditions = [][]*plan.Expr{{x}}
-			require.NoError(t, arg.Prepare(proc))
-			src := batch.NewWithSize(2)
-			defer src.Clean(proc.Mp())
-			defer arg.Free(proc, false, nil)
-			src.Vecs[0] = testutil.MakeInt32Vector([]int32{1, 1, 2, 3}, nil, proc.Mp())
-			src.Vecs[1] = testutil.MakeInt32Vector([]int32{7, -1, -1, 4}, nil, proc.Mp())
-			src.SetRowCount(4)
-			ctr := &arg.ctr
-			ctr.batches = []*batch.Batch{src}
-			ctr.joinBat1, ctr.cfs1 = colexec.NewJoinBatch(src, proc.Mp())
-			ctr.joinBat2, ctr.cfs2 = colexec.NewJoinBatch(src, proc.Mp())
-			require.NoError(t, colexec.SetJoinBatchValues(ctr.joinBat1, src, 0, 1, ctr.cfs1))
-			err = arg.foldUpdates(proc, tc.rows, tc.fresh)
-			if tc.wantError {
-				require.True(t, moerr.IsMoErrCode(err, moerr.ErrConstraintViolation), "%v", err)
-			} else {
-				require.NoError(t, err)
-				require.Equal(t, int32(7), vector.GetFixedAtNoTypeCheck[int32](ctr.joinBat1.Vecs[1], 0))
-			}
-			arg.Reset(proc, tc.wantError, err)
-			require.NoError(t, arg.ClearAllocationAccount(account))
-		})
-	}
-	require.Equal(t, baseline, proc.Mp().CurrNB())
 }
 
 func writeDedupSpillBatch(t *testing.T, proc *process.Process, name string, value int32) *os.File {
@@ -466,22 +352,18 @@ func TestDedupPrepareFailureCanRetry(t *testing.T) {
 	valid := newExpr(0, typ)
 	invalid := &plan.Expr{Typ: plan.Type{Id: int32(types.T_int32)}}
 	arg := &DedupJoin{
-		Conditions:        [][]*plan.Expr{{valid}, {valid}},
-		UpdateColExprList: []*plan.Expr{valid, invalid},
+		Conditions: [][]*plan.Expr{{valid, invalid}, {valid}},
 	}
 	installTestAllocation(t, arg)
+	t.Cleanup(func() { arg.Free(proc, false, nil); proc.Free() })
 
 	require.Error(t, arg.Prepare(proc))
 	require.Nil(t, arg.ctr.vecs)
 	require.Nil(t, arg.ctr.evecs)
-	require.Nil(t, arg.ctr.exprExecs)
 
-	arg.UpdateColExprList[1] = valid
+	arg.Conditions[0][1] = valid
 	require.NoError(t, arg.Prepare(proc))
-	require.Len(t, arg.ctr.evecs, 1)
-	require.Len(t, arg.ctr.exprExecs, 2)
-	arg.Free(proc, false, nil)
-	proc.Free()
+	require.Len(t, arg.ctr.evecs, 2)
 }
 
 var (
