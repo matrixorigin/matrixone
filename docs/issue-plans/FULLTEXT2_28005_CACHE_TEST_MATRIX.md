@@ -4,35 +4,40 @@
 
 A reader uses an immutable FULLTEXT2 index generation. An ordinary, successful
 CDC flush that commits new tail segments may retire the current cache entry on
-the CN running the consumer when the entry is idle. A later search loads the new
-generation from durable index storage. An empty flush or a failed transaction
-does not trigger this eviction. A search already using the cached generation
-can finish on it, and ordinary CDC leaves named-snapshot entries alone.
+the CN running the consumer when the entry is idle. A cache miss reloads from
+durable index storage using the MATCH query's transaction read point. It can
+load the new tail only if that read point can see the tail transaction's commit.
+For example, a REPEATABLE READ transaction whose read point was established
+before the tail commit still loads the index state visible at that read point.
+An empty flush or a failed transaction does not trigger this eviction. A search
+already using the cached generation can finish on it, and ordinary CDC leaves
+named-snapshot entries alone.
 
-If the current entry is busy at commit, it can remain warm until a later
-successful non-empty flush finds it idle or normal cache maintenance retires
-it. A different querying CN does not receive this eviction. Its warm entry can
-converge through generation checks during cache maintenance or through normal
-replacement. A query immediately after the application commits an INSERT,
-UPDATE, or DELETE can still observe the previous indexed state while CDC
-applies the change. Measure visibility from both the application commit and
-the subsequent tail commit. The single-CN #30401 checkpoint is an observation
-for that deployment, without a latency guarantee across CNs.
+If the current entry is busy when CDC attempts eviction, it can remain warm
+until a later successful non-empty flush finds it idle or normal cache
+maintenance retires it. A different querying CN does not receive this eviction.
+Its warm entry can converge through generation checks during cache maintenance
+or through normal replacement. After the application commits an INSERT, UPDATE,
+or DELETE, a query can still observe the previous indexed state while CDC
+applies the change. Measure visibility from both the application commit and the
+subsequent tail commit. The single-CN #30401 checkpoint records visibility for
+that deployment.
 
 ## Current acceptance matrix
 
-| Scenario | Existing automated assertion | Remaining deployment evidence |
+| Scenario | Existing evidence | Remaining deployment evidence |
 | --- | --- | --- |
-| Non-empty commit and local idle entry | `TestRunFulltext2RefreshesIdleCacheAfterNonEmptyCDCFlush` drives the consumer, observes a warm read during the blocked commit, and checks retirement and replacement after commit. | On the consumer CN, identify the loaded generation before and after the tail commits. For INSERT, UPDATE, and DELETE, check exact matching IDs and disappearance of old matches. |
-| Busy reader and named snapshot | `TestEvictIdleCache` and `TestRemoveIdleEvictsIdleButKeepsBusyAndSnapshots` exercise cache eviction and reader ownership. | Hold a search on the warm generation across a real commit. Check the old search result, later local convergence, and the same historical result for a named snapshot. |
-| No-op and failed flush | The consumer reaches the eviction branch only after a successful transaction with non-empty segments. | Force an empty batch and a failed flush. Verify the generation and watermark, then retry a valid flush and check its terminal results. |
+| Non-empty commit and local idle entry | `TestRunFulltext2RefreshesIdleCacheAfterNonEmptyCDCFlush` drives one encoded INSERT through the consumer with a mocked SQL executor and transaction. It checks a warm read during the blocked commit, idle eviction after commit, and replacement with a test backend. | On the consumer CN, identify the loaded generation before and after the tail commits. With a read point that can see the tail commit, check exact matching IDs and disappearance of old matches for INSERT, UPDATE, and DELETE. |
+| Transaction visibility on cache reload | Source inspection of `reader.start` and `SqlProcess.txnForRun` shows ordinary MATCH index-load SQL uses the query transaction. | Establish a REPEATABLE READ read point before the tail commit. Confirm a cache miss after local eviction and assert the exact pre-commit matches. In an independent reload with a read point that sees the tail commit, assert the exact post-commit matches. |
+| Busy reader and named snapshot | `TestEvictIdleCache` checks idle eviction and missing-key behavior. `TestRemoveIdleEvictsIdleButKeepsBusyAndSnapshots` checks that busy and named-snapshot entries stay resident. | Hold a search on the warm generation across a real commit. Check the old search result, later local convergence, and the same historical result for a named snapshot. |
+| Successful empty tail flush | Source inspection of `RunFulltext2` shows that a tail batch updates the watermark in the flush transaction and only a successful flush with segments attempts eviction. | Commit an empty tail batch whose upper bound exceeds the starting watermark. Assert that the persisted watermark reaches that upper bound, no new tail frames are committed, and the same warm generation stays resident through the flush. |
+| Failed tail flush and retry | Source inspection of `RunFulltext2` and `RunTxnWithSqlContext` shows that a failure in the transaction callback takes the rollback path and the consumer returns before eviction. | Inject a failure after staging tail writes and the watermark update, before commit, and confirm rollback. Assert that the persisted watermark, durable tail, and warm generation retain their pre-flush state. Retry the same non-empty batch successfully and assert the intended watermark, one committed set of tail changes, local idle eviction, and exact MATCH IDs after reload at a read point that sees the retry commit. |
 | Remote CN and routine replacement | FULLTEXT2 `IsStale` checks both the loaded base timestamp and tail generation. | Warm both CNs and identify the consumer CN. Record when the other CN first loads the new generation, and verify expiry or stale replacement and exact results there and through Proxy. |
 | MERGE, REBUILD, restart and cancellation | See the historical matrix below for component test references. | Record operation return, the first correct query on both CNs, recovery after CN and Proxy restart, and resource release after cancellation and load failure. |
 
 Record the immutable build, topology, reader and consumer placement,
-configuration, observed generation, and SQL results. The assertions above
-identify existing coverage. They do not record new execution or deployment
-acceptance.
+configuration, observed generation, and SQL results. The deployment checks
+above are pending for this contract.
 
 ## Historical strict-retention tests
 
