@@ -3098,7 +3098,18 @@ func buildPlanWithPrepareMode(
 	// NOTE: The context used by buildPlan comes from the CompilerContext object
 	baseContext := ctx.GetContext()
 	planContext := baseContext
-	defer ctx.SetContext(baseContext)
+	defer func() {
+		current := ctx.GetContext()
+		if current == planContext {
+			ctx.SetContext(baseContext)
+			return
+		}
+		// Rewrites may select a system catalog for the execution that follows
+		// planning (SHOW PITR/publications). End only this planning counter;
+		// restoring the whole request would erase that catalog read scope.
+		previous, _ := baseContext.Value(perfcounter.BuildPlanMarkKey{}).(*perfcounter.CounterSet)
+		ctx.SetContext(perfcounter.AttachBuildPlanMarkKey(current, previous))
+	}()
 	stats := statistic.StatsInfoFromContext(planContext)
 	stats.PlanStart()
 
