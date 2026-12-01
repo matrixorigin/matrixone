@@ -1018,14 +1018,17 @@ func (hashBuild *HashBuild) handleRuntimeFilter(
 	}
 
 	if encoding == keycodec.ExactRuntimeFilterFloatZeroClosed {
-		if err := runtimefilter.CloseFloatSignedZero(
-			keyVec,
-			proc.Mp(),
-		); err != nil {
+		usable, err := runtimefilter.PrepareFloatJoinFilter(keyVec, proc.Mp())
+		if err != nil {
 			if hashBuild.fallbackOptionalRuntimeFilter(err, &runtimeFilter, spec, proc) {
 				return nil
 			}
 			return err
+		}
+		if !usable {
+			runtimeFilter.Typ = message.RuntimeFilter_PASS
+			hashBuild.sendRuntimeFilter(runtimeFilter, spec, proc)
+			return nil
 		}
 	}
 	rowCount := keyVec.Length()

@@ -354,12 +354,19 @@ func (ctr *container) handleRuntimeFilter(ap *IndexBuild, proc *process.Process)
 		return nil
 	}
 	if encoding == keycodec.ExactRuntimeFilterFloatZeroClosed {
-		if err := runtimefilter.CloseFloatSignedZero(vec, proc.Mp()); err != nil {
+		usable, err := runtimefilter.PrepareFloatJoinFilter(vec, proc.Mp())
+		if err != nil {
 			if ctr.fallbackRuntimeFilter(ap, proc, err) {
 				return nil
 			}
 			ctr.abandonRuntimeFilter(proc)
 			return err
+		}
+		if !usable {
+			// A finite zone map can exclude a block containing the matching
+			// NaN PK. Leave this optional pruning to the base scan's residual.
+			ctr.sendRuntimeFilterPass(ap.RuntimeFilterSpec, proc)
+			return nil
 		}
 	}
 	if vec.Length() > int(inFilterCardLimit) {
