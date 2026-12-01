@@ -270,7 +270,7 @@ func JSONSearch(
 				if !utf8.Valid(rawPath) {
 					return moerr.NewInvalidArg(proc.Ctx, "json_search", "invalid path expression")
 				}
-				path, parseErr := types.ParseStringToPath(string(rawPath))
+				path, parseErr := bytejson.ParseSearchPath(string(rawPath))
 				if parseErr != nil {
 					return parseErr
 				}

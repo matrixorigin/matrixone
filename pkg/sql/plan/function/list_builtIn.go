@@ -3112,9 +3112,11 @@ var supportedStringBuiltIns = []FuncNew{
 	// function `json_search`
 	{
 		functionId: JSON_SEARCH,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    jsonSearchCheckFn,
+		// The default escape can depend on the SQL mode at execution time.
+		runtimeOnly: true,
+		class:       plan.Function_STRICT,
+		layout:      STANDARD_FUNCTION,
+		checkFn:     jsonSearchCheckFn,
 		Overloads: []overload{
 			{
 				overloadId: 0,

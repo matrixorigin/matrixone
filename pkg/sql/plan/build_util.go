@@ -1103,6 +1103,20 @@ func persistedStoredDefaultExpr(col *tree.ColumnTableDef, columns []*ColDef) *pl
 	return nil
 }
 
+// Views store the defining SQL. Other persisted expression definitions
+// do not support JSON_SEARCH in the initial compatibility subset.
+func rejectJSONSearchInPersistedExpr(ctx context.Context, expr *plan.Expr) error {
+	return plan.VisitExprTree(expr, func(current *plan.Expr) error {
+		if ref := current.GetF().GetFunc(); ref != nil {
+			id, _ := function.DecodeOverloadID(ref.GetObj())
+			if id == function.JSON_SEARCH {
+				return moerr.NewNotSupported(ctx, "JSON_SEARCH is not supported in non-view persisted expressions")
+			}
+		}
+		return nil
+	})
+}
+
 // buildDefaultExprWithColumnsForceDomain is the single-chain binder behind
 // buildDefaultExprWithColumnsObserved. With signedDecimalLiteralDomain the
 // bare signed-decimal shape takes the numeric literal domain regardless of the
@@ -1220,7 +1234,7 @@ func buildDefaultExprWithColumnsForceDomain(
 	if err = RequirePersistedIPFunctionProtocolForAuthoring(bindCtx, proc, planExpr); err != nil {
 		return nil, err
 	}
-	if err = RejectJSONSearchInNonViewDefinition(bindCtx, planExpr); err != nil {
+	if err = rejectJSONSearchInPersistedExpr(bindCtx, planExpr); err != nil {
 		return nil, err
 	}
 	if exprHasLocalColumnRef(planExpr) {
@@ -1403,7 +1417,7 @@ func buildOnUpdate(bindCtx context.Context, col *tree.ColumnTableDef, typ plan.T
 	if err = RequirePersistedIPFunctionProtocolForAuthoring(bindCtx, proc, planExpr); err != nil {
 		return nil, err
 	}
-	if err = RejectJSONSearchInNonViewDefinition(bindCtx, planExpr); err != nil {
+	if err = rejectJSONSearchInPersistedExpr(bindCtx, planExpr); err != nil {
 		return nil, err
 	}
 
@@ -1557,7 +1571,7 @@ func buildGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ p
 	if err = RequirePersistedIPFunctionProtocolForAuthoring(bindCtx, proc, planExpr); err != nil {
 		return nil, err
 	}
-	if err = RejectJSONSearchInNonViewDefinition(bindCtx, planExpr); err != nil {
+	if err = rejectJSONSearchInPersistedExpr(bindCtx, planExpr); err != nil {
 		return nil, err
 	}
 

@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/common/util"
 )
@@ -142,10 +143,12 @@ func newPathGenerator(path string) *pathGenerator {
 }
 
 func (pg *pathGenerator) trimSpace() {
-	for ; pg.pos < len(pg.pathStr); pg.pos++ {
-		if !unicode.IsSpace(rune(pg.pathStr[pg.pos])) {
-			break
+	for pg.hasNext() {
+		r, size := utf8.DecodeRuneInString(pg.pathStr[pg.pos:])
+		if !unicode.IsSpace(r) {
+			return
 		}
+		pg.skip(size)
 	}
 }
 
@@ -315,7 +318,7 @@ func (pg *pathGenerator) generateIndex(legs []subPath) ([]subPath, bool) {
 	return legs, true
 }
 
-func (pg *pathGenerator) generateKey(legs []subPath) ([]subPath, bool) {
+func (pg *pathGenerator) generateKey(legs []subPath, strictIdentifiers bool) ([]subPath, bool) {
 	pg.next()
 	pg.trimSpace()
 	if !pg.hasNext() {
@@ -346,20 +349,22 @@ func (pg *pathGenerator) generateKey(legs []subPath) ([]subPath, bool) {
 			key = str
 			quoted = true
 		} else {
-			key, _ = pg.nextUtil(func(b byte) bool {
-				return !(unicode.IsSpace(rune(b)) || b == '.' || b == '[' || b == '*')
-			})
+			key = pg.pathStr[pg.pos:]
+			if end := strings.IndexFunc(key, func(r rune) bool {
+				return unicode.IsSpace(r) || r == '.' || r == '[' || r == '*'
+			}); end >= 0 {
+				key = key[:end]
+			}
+			pg.skip(len(key))
 		}
 		key = "\"" + key + "\""
-		if !json.Valid(util.UnsafeStringToBytes(key)) {
+		if !utf8.ValidString(key) || json.Unmarshal(util.UnsafeStringToBytes(key), &key) != nil {
 			return nil, false
 		}
-		key, err := strconv.Unquote(key)
-		if err != nil {
-			return nil, false
-		}
-		if !quoted && !isIdentifier(key) {
-			return nil, false
+		if !quoted {
+			if strictIdentifiers && !isSearchPathIdentifier(key) || !strictIdentifiers && !isIdentifier(key) {
+				return nil, false
+			}
 		}
 		legs = append(legs, subPath{
 			tp:  subPathKey,

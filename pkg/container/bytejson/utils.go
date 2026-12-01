@@ -120,7 +120,17 @@ func isIdentifier(s string) bool {
 	return true
 }
 
-func ParseJsonPath(path string) (p Path, err error) {
+func ParseJsonPath(path string) (Path, error) {
+	return parseJsonPath(path, false)
+}
+
+// ParseSearchPath parses an explicit JSON_SEARCH path. Unquoted member
+// names follow the same identifier rules as JSON_SEARCH result paths.
+func ParseSearchPath(path string) (Path, error) {
+	return parseJsonPath(path, true)
+}
+
+func parseJsonPath(path string, strictIdentifiers bool) (p Path, err error) {
 	pg := newPathGenerator(path)
 	pg.trimSpace()
 	if !pg.hasNext() || pg.next() != '$' {
@@ -132,7 +142,7 @@ func ParseJsonPath(path string) (p Path, err error) {
 	for pg.hasNext() {
 		switch pg.front() {
 		case '.':
-			subPaths, ok = pg.generateKey(subPaths)
+			subPaths, ok = pg.generateKey(subPaths, strictIdentifiers)
 		case '[':
 			subPaths, ok = pg.generateIndex(subPaths)
 		case '*':

@@ -2008,7 +2008,7 @@ func buildCTASDefaultFromOrigin(
 	if err = RequirePersistedIPFunctionProtocolForAuthoring(ctx.GetContext(), ctx.GetProcess(), defaultExpr); err != nil {
 		return nil, err
 	}
-	if err = RejectJSONSearchInNonViewDefinition(ctx.GetContext(), defaultExpr); err != nil {
+	if err = rejectJSONSearchInPersistedExpr(ctx.GetContext(), defaultExpr); err != nil {
 		return nil, err
 	}
 	if exprHasLocalColumnRef(defaultExpr) {
@@ -2055,7 +2055,7 @@ func finalizeCTASDefaults(ctx CompilerContext, cols []*ColDef) error {
 			if err := RequirePersistedIPFunctionProtocolForAuthoring(ctx.GetContext(), ctx.GetProcess(), col.Default.Expr); err != nil {
 				return err
 			}
-			if err := RejectJSONSearchInNonViewDefinition(ctx.GetContext(), col.Default.Expr); err != nil {
+			if err := rejectJSONSearchInPersistedExpr(ctx.GetContext(), col.Default.Expr); err != nil {
 				return err
 			}
 			if err := requireExpressionDefaultProtocol(ctx.GetProcess()); err != nil {
@@ -5099,7 +5099,7 @@ func appendCheckDef(
 	if err = RequirePersistedIPFunctionProtocolForAuthoring(ctx.GetContext(), ctx.GetProcess(), checkExpr); err != nil {
 		return err
 	}
-	if err = RejectJSONSearchInNonViewDefinition(ctx.GetContext(), checkExpr); err != nil {
+	if err = rejectJSONSearchInPersistedExpr(ctx.GetContext(), checkExpr); err != nil {
 		return err
 	}
 	if err = validateCheckExpr(ctx.GetContext(), tableDef, checkExpr, columnPos); err != nil {

@@ -17,6 +17,7 @@ package bytejson
 import (
 	"context"
 	"strconv"
+	"unicode"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 )
@@ -29,13 +30,13 @@ func NewRecursiveSearchPath() *Path {
 	return &Path{paths: []subPath{{tp: subPathDoubleStar}}}
 }
 
-// SearchStringPaths returns the complete locations of string values selected
-// by paths whose value satisfies match. Overlapping filters are deduplicated.
+// SearchStringPaths returns the complete locations of matching string values
+// in the subtrees selected by paths. Overlapping filters are deduplicated.
 // The callback receives a view into the source document which is valid only
 // during the call.
 //
-// A non-positive maxResults or maxBytes means that the corresponding traversal
-// bound is disabled. JSON_SEARCH callers should supply both limits.
+// A non-positive maxResults or maxBytes means that the corresponding result
+// limit is disabled. JSON_SEARCH callers should supply both limits.
 func (bj ByteJson) SearchStringPaths(
 	ctx context.Context,
 	paths []*Path,
@@ -50,27 +51,57 @@ func (bj ByteJson) SearchStringPaths(
 
 	result := make([]string, 0, min(len(paths), 8))
 	seen := make(map[string]struct{})
-	searchedSubtrees := make(map[string]struct{})
 	totalBytes := 0
+	location := append(make([]byte, 0, 64), '$')
 
-	var walk func(ByteJson, *Path, string) (bool, error)
-	walk = func(current ByteJson, filter *Path, location string) (bool, error) {
+	// Different placements of successive recursive legs can reach the same
+	// node with the same remaining filter. Explore that state once per path.
+	type recursiveState struct {
+		node *byte
+		leg  *subPath
+	}
+	var visited map[recursiveState]struct{}
+	var firstRecursive *subPath
+	var walk func(ByteJson, []subPath) (bool, error)
+	walkMember := func(child ByteJson, filter []subPath, key string) (bool, error) {
+		prefix := len(location)
+		location = append(location, '.')
+		if isSearchPathIdentifier(key) {
+			location = append(location, key...)
+		} else {
+			var err error
+			location, err = appendString(location, key)
+			if err != nil {
+				return false, err
+			}
+		}
+		done, err := walk(child, filter)
+		location = location[:prefix]
+		return done, err
+	}
+	walkIndex := func(parent ByteJson, filter []subPath, index int) (bool, error) {
+		prefix := len(location)
+		location = append(location, '[')
+		location = strconv.AppendInt(location, int64(index), 10)
+		location = append(location, ']')
+		done, err := walk(parent.GetArrayElem(index), filter)
+		location = location[:prefix]
+		return done, err
+	}
+	walk = func(current ByteJson, filter []subPath) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		if filter == nil {
-			return false, moerr.NewInvalidInputNoCtx("JSON search path is nil")
-		}
-		if filter.empty() {
+		if len(filter) == 0 {
 			if current.Type != TpCodeString {
+				return false, nil
+			}
+			if _, ok := seen[string(location)]; ok {
 				return false, nil
 			}
 			matched, err := match(current.GetString())
 			if err != nil || !matched {
 				return false, err
-			}
-			if _, ok := seen[location]; ok {
-				return false, nil
 			}
 			if maxResults > 0 && len(result) >= maxResults {
 				return false, moerr.NewInvalidInputNoCtx("JSON_SEARCH result exceeds the path-count limit")
@@ -78,40 +109,42 @@ func (bj ByteJson) SearchStringPaths(
 			if maxBytes > 0 && len(location) > maxBytes-totalBytes {
 				return false, moerr.NewInvalidInputNoCtx("JSON_SEARCH result exceeds the byte limit")
 			}
-			seen[location] = struct{}{}
-			result = append(result, location)
+			matchedPath := string(location)
+			seen[matchedPath] = struct{}{}
+			result = append(result, matchedPath)
 			totalBytes += len(location)
 			return stopAfterFirst, nil
 		}
 
-		sub, remaining := filter.step()
+		sub, remaining := &filter[0], filter[1:]
 		if sub.tp == subPathDoubleStar {
-			// A terminal recursive search visits the complete selected subtree.
-			// Overlapping filters can select it again; never rescan the same
-			// concrete subtree or let overlap multiply traversal cost.
-			if remaining.empty() {
-				if _, ok := searchedSubtrees[location]; ok {
+			if current.Type != TpCodeObject && current.Type != TpCodeArray && current.Type != TpCodeString {
+				return false, nil
+			}
+			if visited != nil && sub != firstRecursive {
+				// These payloads are distinct positions in a canonical ByteJSON
+				// document. Keys hold offsets by address without copying paths.
+				state := recursiveState{node: &current.Data[0], leg: sub}
+				if _, ok := visited[state]; ok {
 					return false, nil
 				}
-				searchedSubtrees[location] = struct{}{}
+				visited[state] = struct{}{}
 			}
-			done, err := walk(current, &remaining, location)
+			done, err := walk(current, remaining)
 			if err != nil || done {
 				return done, err
 			}
 			switch current.Type {
 			case TpCodeObject:
 				for i := 0; i < current.GetElemCnt(); i++ {
-					childLocation := appendSearchKey(location, string(current.getObjectKey(i)))
-					done, err = walk(current.GetObjectVal(i), filter, childLocation)
+					done, err = walkMember(current.GetObjectVal(i), filter, string(current.getObjectKey(i)))
 					if err != nil || done {
 						return done, err
 					}
 				}
 			case TpCodeArray:
 				for i := 0; i < current.GetElemCnt(); i++ {
-					childLocation := appendSearchIndex(location, i)
-					done, err = walk(current.GetArrayElem(i), filter, childLocation)
+					done, err = walkIndex(current, filter, i)
 					if err != nil || done {
 						return done, err
 					}
@@ -123,27 +156,14 @@ func (bj ByteJson) SearchStringPaths(
 		switch current.Type {
 		case TpCodeObject:
 			switch sub.tp {
-			case subPathIdx:
-				idx, _, _ := sub.idx.genIndex(1)
-				if idx == 0 {
-					return walk(current, &remaining, appendSearchIndex(location, idx))
-				}
-			case subPathRange:
-				if sub.iRange.matchesIndex(0, 1) {
-					return walk(current, &remaining, appendSearchIndex(location, 0))
-				}
 			case subPathKey:
 				child, exists := current.queryValByKeyExists([]byte(sub.key))
 				if exists {
-					return walk(child, &remaining, appendSearchKey(location, sub.key))
+					return walkMember(child, remaining, sub.key)
 				}
 			case subPathKeyWildcard:
 				for i := 0; i < current.GetElemCnt(); i++ {
-					done, err := walk(
-						current.GetObjectVal(i),
-						&remaining,
-						appendSearchKey(location, string(current.getObjectKey(i))),
-					)
+					done, err := walkMember(current.GetObjectVal(i), remaining, string(current.getObjectKey(i)))
 					if err != nil || done {
 						return done, err
 					}
@@ -160,14 +180,14 @@ func (bj ByteJson) SearchStringPaths(
 				}
 				if idx == subPathIdxALL {
 					for i := 0; i < count; i++ {
-						done, err := walk(current.GetArrayElem(i), &remaining, appendSearchIndex(location, i))
+						done, err := walkIndex(current, remaining, i)
 						if err != nil || done {
 							return done, err
 						}
 					}
 					return false, nil
 				}
-				return walk(current.GetArrayElem(idx), &remaining, appendSearchIndex(location, idx))
+				return walkIndex(current, remaining, idx)
 			case subPathRange:
 				if count == 0 {
 					return false, nil
@@ -177,22 +197,11 @@ func (bj ByteJson) SearchStringPaths(
 					return false, nil
 				}
 				for i := bounds[0]; i <= bounds[1]; i++ {
-					done, err := walk(current.GetArrayElem(i), &remaining, appendSearchIndex(location, i))
+					done, err := walkIndex(current, remaining, i)
 					if err != nil || done {
 						return done, err
 					}
 				}
-			}
-
-		default:
-			if sub.tp == subPathIdx {
-				idx, _, _ := sub.idx.genIndex(1)
-				if idx == 0 {
-					return walk(current, &remaining, appendSearchIndex(location, idx))
-				}
-			}
-			if sub.tp == subPathRange && sub.iRange.matchesIndex(0, 1) {
-				return walk(current, &remaining, appendSearchIndex(location, 0))
 			}
 		}
 		return false, nil
@@ -204,14 +213,24 @@ func (bj ByteJson) SearchStringPaths(
 		}
 		// A user path selects the root of a search, not just a string leaf.
 		// Extend a private copy so callers' parsed paths remain unchanged.
-		searchPath := path
-		if len(path.paths) == 0 || path.paths[len(path.paths)-1].tp != subPathDoubleStar {
-			steps := make([]subPath, len(path.paths)+1)
+		steps := path.paths
+		visited = nil
+		firstRecursive = nil
+		if len(steps) == 0 || steps[len(steps)-1].tp != subPathDoubleStar {
+			steps = make([]subPath, len(path.paths)+1)
 			copy(steps, path.paths)
 			steps[len(path.paths)] = subPath{tp: subPathDoubleStar}
-			searchPath = &Path{paths: steps}
+			if path.flag&pathFlagDoubleStar != 0 {
+				for i := range steps {
+					if steps[i].tp == subPathDoubleStar {
+						firstRecursive = &steps[i]
+						visited = make(map[recursiveState]struct{})
+						break
+					}
+				}
+			}
 		}
-		done, err := walk(bj, searchPath, "$")
+		done, err := walk(bj, steps)
 		if err != nil {
 			return nil, err
 		}
@@ -222,13 +241,16 @@ func (bj ByteJson) SearchStringPaths(
 	return result, nil
 }
 
-func appendSearchKey(location, key string) string {
-	if isIdentifier(key) {
-		return location + "." + key
+// JSON path names without quotes use ECMAScript identifier characters.
+func isSearchPathIdentifier(key string) bool {
+	for i, r := range key {
+		if r == '$' || r == '_' || unicode.IsLetter(r) || unicode.Is(unicode.Nl, r) {
+			continue
+		}
+		if i != 0 && (unicode.In(r, unicode.Mn, unicode.Mc, unicode.Nd, unicode.Pc) || r == '\u200c' || r == '\u200d') {
+			continue
+		}
+		return false
 	}
-	return location + "." + strconv.Quote(key)
-}
-
-func appendSearchIndex(location string, index int) string {
-	return location + "[" + strconv.Itoa(index) + "]"
+	return key != ""
 }

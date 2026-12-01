@@ -59,7 +59,36 @@ func (p *PartitionBinder) BindTimeWindowFunc(funcName string, astExpr *tree.Func
 	return nil, moerr.NewInvalidInputf(p.GetContext(), "cannot bind time window functions '%s'", funcName)
 }
 
+// Subpartition keys and partition keys without generated predicates still
+// appear in the stored CREATE TABLE text. Bind them before allowing that text
+// to reach the catalog.
+func (p *PartitionBinder) validateUnexpandedPartitionKey(ctx context.Context, part *tree.PartitionBy) error {
+	if part == nil {
+		return nil
+	}
+	var source tree.Expr
+	switch method := part.PType.(type) {
+	case *tree.HashType:
+		source = method.Expr
+	case *tree.RangeType:
+		source = method.Expr
+	case *tree.ListType:
+		source = method.Expr
+	}
+	if source == nil {
+		return nil
+	}
+	key, err := p.BindExpr(source, 0, false)
+	if err != nil {
+		return err
+	}
+	return rejectJSONSearchInPersistedExpr(ctx, key)
+}
+
 func (p *PartitionBinder) buildPartitionDefs(ctx context.Context, option *tree.PartitionOption) (*plan.Partition, error) {
+	if err := p.validateUnexpandedPartitionKey(ctx, option.SubPartBy); err != nil {
+		return nil, err
+	}
 	var defs []*plan.PartitionDef
 	switch method := option.PartBy.PType.(type) {
 	case *tree.HashType:
@@ -131,6 +160,16 @@ func (p *PartitionBinder) buildPartitionDefs(ctx context.Context, option *tree.P
 				return nil, err
 			}
 			defs[i] = &plan.PartitionDef{Def: expr}
+		}
+	}
+	if len(defs) == 0 {
+		if err := p.validateUnexpandedPartitionKey(ctx, option.PartBy); err != nil {
+			return nil, err
+		}
+	}
+	for _, def := range defs {
+		if err := rejectJSONSearchInPersistedExpr(ctx, def.Def); err != nil {
+			return nil, err
 		}
 	}
 	return &plan.Partition{PartitionDefs: defs}, nil
