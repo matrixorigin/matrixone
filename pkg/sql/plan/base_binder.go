@@ -3459,6 +3459,12 @@ func bindFuncExprAndConstFoldMode(ctx context.Context, proc *process.Process, na
 		return nil, err
 	}
 
+	// Source authorization consumes only bound object identities. Evaluating a
+	// stored expression here could perform work or side effects before admission.
+	if defines.IsAuthorizationViewBinding(ctx) {
+		return retExpr, nil
+	}
+
 	switch retExpr.GetF().GetFunc().GetObjName() {
 	case "nth_value":
 		if err := validateNthValueArgs(ctx, proc, retExpr.GetF().Args); err != nil {

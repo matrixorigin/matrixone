@@ -26,6 +26,14 @@ import (
 )
 
 func BenchmarkCloneDatabaseManyTables(b *testing.B) {
+	benchmarkCloneDatabaseManyTables(b, false)
+}
+
+func BenchmarkDataBranchCreateDatabaseManyTables(b *testing.B) {
+	benchmarkCloneDatabaseManyTables(b, true)
+}
+
+func benchmarkCloneDatabaseManyTables(b *testing.B, branch bool) {
 	RunBaseClusterTests(b, func(cluster Cluster) {
 		cn, err := cluster.GetCNService(0)
 		require.NoError(b, err)
@@ -50,6 +58,9 @@ func BenchmarkCloneDatabaseManyTables(b *testing.B) {
 			if storage == "empty" {
 				cardinalities = append(cardinalities, 500, 1000)
 			}
+			if storage == "unflushed" {
+				cardinalities = append(cardinalities, 1000)
+			}
 			for _, tables := range cardinalities {
 				b.Run(fmt.Sprintf("%s/tables=%d", storage, tables), func(b *testing.B) {
 					exec := func(statement string) {
@@ -58,6 +69,10 @@ func BenchmarkCloneDatabaseManyTables(b *testing.B) {
 					}
 					const source = "clone_benchmark_source"
 					const target = "clone_benchmark_target"
+					cloneSQL := "create database " + target + " clone " + source
+					if branch {
+						cloneSQL = "data branch create database " + target + " from " + source
+					}
 					exec("drop database if exists " + target)
 					exec("drop database if exists " + source)
 					exec("create database " + source)
@@ -83,14 +98,25 @@ func BenchmarkCloneDatabaseManyTables(b *testing.B) {
 						}
 					}
 					b.ResetTimer()
-					for range b.N {
-						_, err := cloneConn.ExecContext(ctx, "create database "+target+" clone "+source)
+					for iteration := range b.N {
+						started := time.Now()
+						_, err := cloneConn.ExecContext(ctx, cloneSQL)
+						elapsed := time.Since(started)
 						require.NoError(b, err)
 						b.StopTimer()
+						b.Logf("%s iteration=%d completed in %s", cloneSQL, iteration+1, elapsed)
 						var count int
 						err = conn.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_tables where reldatabase = '"+target+"'").Scan(&count)
 						require.NoError(b, err)
 						require.Equal(b, tables, count)
+						if storage == "unflushed" || storage == "flushed" {
+							for table := range tables {
+								var id, value int
+								err := conn.QueryRowContext(ctx, fmt.Sprintf("select id, v from %s.t%d", target, table)).Scan(&id, &value)
+								require.NoError(b, err)
+								require.Equal(b, [2]int{1, 10}, [2]int{id, value}, "table t%d", table)
+							}
+						}
 						exec("drop database " + target)
 						b.StartTimer()
 					}

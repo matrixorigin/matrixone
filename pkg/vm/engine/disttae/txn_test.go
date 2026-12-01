@@ -1279,7 +1279,7 @@ func TestIssue25589DumpInsertRestoresWorkspaceAccounting(t *testing.T) {
 	require.NoError(t, err)
 	var pkCount int
 	txn.Lock()
-	err = txn.dumpInsertBatchLocked(context.Background(), fs, 0, &pkCount)
+	err = txn.dumpInsertBatchLocked(context.Background(), fs, 0, &pkCount, false)
 	txn.Unlock()
 	require.NoError(t, err)
 	require.Equal(t, 3, pkCount)
@@ -1338,7 +1338,7 @@ func TestDumpInsertAppliesWorkspaceDeletes(t *testing.T) {
 			require.NoError(t, err)
 			var pkCount int
 			txn.Lock()
-			err = txn.dumpInsertBatchLocked(context.Background(), fs, 1, &pkCount)
+			err = txn.dumpInsertBatchLocked(context.Background(), fs, 1, &pkCount, false)
 			txn.Unlock()
 			require.NoError(t, err)
 			require.Equal(t, 4, pkCount)
@@ -1519,6 +1519,15 @@ func newTransactionWithActivePKTableForTest(
 		tableOps:    newTableOps(),
 		databaseOps: newDbOps(),
 	}
+	fs, err := colexec.GetSharedFSFromProc(proc)
+	require.NoError(t, err)
+	registry := colexec.NewLocalInsertObjectRegistry(t.Context(), fs, 500_000)
+	txn.engine.localInsertObjects = registry
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		require.NoError(t, registry.Close(ctx))
+	})
 	op := newTxnOperatorForTestWithWorkspace(t, txn)
 	txn.op = op
 
@@ -2535,7 +2544,7 @@ func TestIssue25557_LockedDumpInsertBatchReentrantGetTableDoesNotDeadlock(t *tes
 		defer txn.Unlock()
 		var pkCount int
 		errCh <- txn.dumpInsertBatchLocked(
-			context.Background(), fs, 0, &pkCount)
+			context.Background(), fs, 0, &pkCount, false)
 	}()
 
 	select {
