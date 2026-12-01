@@ -165,6 +165,7 @@ func (s *CNState) Update(hb CNStoreHeartbeat, tick uint64) {
 	storeInfo.ViewMetadataRevalidatedEpoch = hb.ViewMetadataRevalidatedEpoch
 	storeInfo.ViewMetadataIngressReady = hb.ViewMetadataIngressReady
 	storeInfo.PersistedExpressionProtocolVersion = hb.PersistedExpressionProtocolVersion
+	storeInfo.FullCatalogSubscription = hb.FullCatalogSubscription
 	storeInfo.CatalogMetadataCapabilities = hb.CatalogMetadataCapabilities
 	storeInfo.CatalogMetadataAck = hb.CatalogMetadataAck
 	s.Stores[hb.UUID] = storeInfo
