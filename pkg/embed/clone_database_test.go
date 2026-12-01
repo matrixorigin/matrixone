@@ -456,7 +456,7 @@ func TestCloneDatabaseForeignKeySourceInventory(t *testing.T) {
 			count(ctx, t, "select count(*) from mo_catalog.mo_database where datname='"+target+"'", 0)
 		})
 
-		t.Run("explicit transaction rolls back catalog inventory", func(t *testing.T) {
+		if !t.Run("explicit transaction rolls back catalog inventory", func(t *testing.T) {
 			ctx := newContext(t)
 			exec(ctx, t, "begin")
 			exec(ctx, t, "create database "+target+" clone "+source)
@@ -471,7 +471,10 @@ func TestCloneDatabaseForeignKeySourceInventory(t *testing.T) {
 			count(ctx, t, indexMetadata, 0)
 			count(ctx, t, "select count(*) from mo_catalog.mo_database where datname = '"+target+"'", 0)
 			count(ctx, t, "select count(*) from mo_catalog.mo_foreign_keys where db_name = '"+target+"'", 0)
-		})
+		}) {
+			// The enclosing cleanup rolls back before closing the shared connection.
+			return
+		}
 
 		t.Run("system catalog copies remain cloneable", func(t *testing.T) {
 			ctx := newContext(t)
