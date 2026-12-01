@@ -249,9 +249,6 @@ func inferViewColumns(
 	var preOptimizeViewRequiredProtocol int64
 	validate := func(query *Query) error {
 		for _, node := range query.Nodes {
-			if node != nil && node.NodeType == plan.Node_FUNCTION_SCAN && node.TableDef.GetTblFunc().GetName() == "json_table" {
-				preOptimizeViewRequiredProtocol = max(preOptimizeViewRequiredProtocol, defines.MORPCVersion135)
-			}
 			if node == nil || node.NodeType != plan.Node_TABLE_SCAN || node.TableDef == nil {
 				continue
 			}
@@ -547,27 +544,31 @@ func stableViewSQLWithExpandedStarsAndSelect(
 	case *tree.CreateView:
 		stableStmt := *viewStmt
 		stableStmt.AsSource = stableSelect
-		return formatStableViewSQL(&stableStmt), stableSelect, true
+		return formatStableViewSQL(&stableStmt, parserSQLMode), stableSelect, true
 	case *tree.AlterView:
 		stableStmt := &tree.CreateView{
 			Name:     viewStmt.Name,
 			ColNames: viewStmt.ColNames,
 			AsSource: stableSelect,
 		}
-		return formatStableViewSQL(stableStmt), stableSelect, true
+		return formatStableViewSQL(stableStmt, parserSQLMode), stableSelect, true
 	default:
 		return viewSql, nil, false
 	}
 }
 
-func formatStableViewSQL(stmt *tree.CreateView) string {
-	return tree.StringWithOpts(
-		stmt,
-		dialect.MYSQL,
+func formatStableViewSQL(stmt *tree.CreateView, parserSQLMode string) string {
+	opts := []tree.FmtCtxOption{
 		tree.WithQuoteIdentifier(),
 		tree.WithSingleQuoteString(),
 		tree.WithModeIndependentStringLiterals(),
-	)
+	}
+	// ViewData.Stmt is reparsed in the creation mode. JSON_TABLE paths and
+	// defaults require string tokens, so they cannot use mode-independent casts.
+	if mysql.HasSQLMode(parserSQLMode, "NO_BACKSLASH_ESCAPES") {
+		opts = append(opts, tree.WithNoBackslashEscape())
+	}
+	return tree.StringWithOpts(stmt, dialect.MYSQL, opts...)
 }
 
 func viewSelectHasStar(stmt *tree.Select) bool {

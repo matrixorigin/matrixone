@@ -94,9 +94,8 @@ serialized into `TableFunction.Param` as a versioned JSON object:
 
 The payload is an execution detail and does not change `proto/plan.proto`,
 catalog metadata, persisted table definitions, or the shape of ordinary
-result vectors. A newer CN must reject an unknown payload version explicitly;
-an older CN must never interpret it as another table function. For coordinator
-execution, the planner binds and remaps correlated LEFT JOIN predicates in
+result vectors. The decoder rejects unknown payload versions explicitly. For
+coordinator execution, the planner binds and remaps correlated LEFT JOIN predicates in
 `Node_APPLY.OnList`. The compiler passes those expressions directly to the
 local Apply operator. The version 1 table-function payload remains unchanged.
 
@@ -339,34 +338,16 @@ The feature introduces no catalog or protobuf migration. The table-function
 payload stays at version 1. Correlated LEFT JOIN predicates are evaluated on the
 coordinator without a wire format change.
 
-Views persist the SQL inside `ViewData.Stmt` / `plan.ViewDef.View` and record
-protocol 135 in `required_protocol_version` when the definition uses JSON_TABLE.
-Binding, definition regeneration and restore check that requirement before
-using the definition. Creating or altering such a view also requires the
-existing catalog admission fence. Automatic cluster-wide activation remains at
-134, so a protocol-134 CN on the same compatible storage and Raft format can
-serve ordinary views. That CN rejects a view whose definition requires 135.
+MatrixOne upgrades require a coordinated shutdown. JSON_TABLE views use
+the existing view catalog format. CREATE and ALTER preserve the parser SQL mode
+with the stored statement, including when the planner expands a projection
+star. Reads, definition regeneration and snapshot restore reparse the statement
+in that mode. JSON_TABLE path and default clauses require string tokens, so the
+formatter must escape them for the stored mode.
 
-Before rolling a deployment back to protocol 134, quiesce view DDL and
-enumerate the active views in **every** tenant. Run the following as an
-administrator of each tenant and substitute the tenant ID.
-
-```sql
-SELECT reldatabase, relname,
-       json_extract(viewdef, '$.required_protocol_version') AS required_protocol
-FROM mo_catalog.mo_tables
-WHERE relkind = 'v' AND account_id = <tenant_id>
-ORDER BY reldatabase, relname;
-```
-
-Block the downgrade if any definition requires a version above 134, any
-metadata is invalid, or any tenant could not be checked. An absent marker on a
-valid legacy definition is allowed. Replace or drop the incompatible views,
-then repeat the inventory while view DDL is still quiesced. A snapshot that
-contains such a view must be restored on a version that supports the view.
-This check only covers the JSON_TABLE definition contract. The target binary
-also needs compatible storage and Raft formats, including command types
-already persisted by LogService.
+For rollback to a release that predates JSON_TABLE, take a backup before the
+upgrade and restore it with the previous release. Views created with the new
+syntax and other changes made after that backup are outside the restored state.
 
 ## Drawbacks
 
@@ -413,7 +394,8 @@ The frozen MySQL 8.0.46 corpus covers:
 - independent and correlated INNER/CROSS/LEFT joins;
 - prepared statements, including direct/prepare/execute reverse-clause
   warning timing, empty sources, and two reversed columns;
-- views across restart and old-version read/downgrade gates;
+- same-version CREATE/ALTER VIEW, restart and snapshot restore with PATH and
+  DEFAULT literals under both backslash modes;
 - coordinator APPLY with remapped conditions and LEFT APPLY where every right
   row fails `ON`, yielding exactly one NULL-complemented row;
 - remote APPLY and the same all-rejected case in multi-CN SQL once the
@@ -453,8 +435,8 @@ the executable oracle, including unmatched nested paths with `DEFAULT`.
 The earlier review findings outside the Diagnostics section remain resolved:
 sibling fallback is defined by the whole parent row source; the coordinator
 evaluates the remapped APPLY predicates before deciding whether to emit a
-NULL-complemented row; reverse-order syntax is fixed at code 1287 with parse/prepare timing and
-occurrence counting; JSON_TABLE views have an explicit downgrade gate; and
+NULL-complemented row; reverse-order syntax is fixed at code 1287 with
+parse/prepare timing and occurrence counting; JSON_TABLE views retain their creation SQL mode; and
 multi-match PATH conversion distinguishes the final JSON cell from the
 forbidden auxiliary match slice with a concrete size limit and allocation-
 failure rule. This revision closes the remaining diagnostic information-loss

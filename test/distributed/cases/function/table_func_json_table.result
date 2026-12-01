@@ -212,6 +212,7 @@ select hex(jt.v) as encoded from json_table('{}', '$' columns(v varchar(20) path
 select jt.n from json_table(json_object('a\\b''c',7), '$."a\\\\b''c"' columns(n int path '$')) jt;
 ➤ n[4,32,0]  𝄀
 7
+create view jt_literal_view as select * from json_table(json_object('a\\b''c',json_object('a\\b''c',7)), '$."a\\\\b''c"' columns(n int path '$."a\\\\b''c"',v varchar(20) path '$.missing' default '"a\\\\b''c"' on empty)) jt;
 set sql_mode='NO_BACKSLASH_ESCAPES,ANSI_QUOTES';
 select hex(jt.v) as encoded from json_table('{}', '$' columns(v varchar(20) path '$.missing' default '"a\\b''c"' on empty)) jt;
 ➤ encoded[12,160,0]  𝄀
@@ -219,7 +220,14 @@ select hex(jt.v) as encoded from json_table('{}', '$' columns(v varchar(20) path
 select jt.n from json_table(json_object('a\b''c',7), '$."a\\b''c"' columns(n int path '$')) jt;
 ➤ n[4,32,0]  𝄀
 7
+select n,hex(v) as encoded from jt_literal_view;
+➤ n[4,32,0]  ¦  encoded[12,160,0]  𝄀
+7  ¦  615C622763
+alter view jt_literal_view as select * from json_table(json_object('a\b''c',json_object('a\b''c',8)), '$."a\\b''c"' columns(n int path '$."a\\b''c"',v varchar(20) path '$.missing' default '"a\\b''c"' on empty)) jt;
 set sql_mode='';
+select n,hex(v) as encoded from jt_literal_view;
+➤ n[4,32,0]  ¦  encoded[12,160,0]  𝄀
+8  ¦  615C622763
 create stage json_table_core_stage url='file://$resources/json_table/';
 select jt.n from json_table(cast('stage://json_table_core_stage/input.json' as datalink), '$[*]' columns(n int path '$')) jt order by jt.n;
 ➤ n[4,32,0]  𝄀

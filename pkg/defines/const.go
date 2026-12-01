@@ -170,11 +170,7 @@ const (
 	MORPCVersion132    int64 = 132 // decimal float rounding and strict textual float conversions
 	MORPCVersion133    int64 = 133 // typed JSON MIN/MAX aggregate comparison
 	MORPCVersion134    int64 = 134 // ordered ODKU result summary and captured session LAST_INSERT_ID baseline
-	MORPCVersion135    int64 = 135 // persisted JSON_TABLE view definitions
-	MORPCLatestVersion       = MORPCVersion135
-	// PersistedExpressionAutoFloor is the version activated cluster-wide.
-	// The JSON_TABLE view marker is checked when the definition is accessed.
-	PersistedExpressionAutoFloor = MORPCVersion134
+	MORPCLatestVersion       = MORPCVersion134
 )
 
 // DefaultLockWaitTimeoutSeconds is shared by the frontend default and by

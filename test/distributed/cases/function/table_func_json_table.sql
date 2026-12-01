@@ -106,10 +106,15 @@ show count(*) warnings;
 -- Correct string literal bytes under both modes, without CAST in PATH/DEFAULT.
 select hex(jt.v) as encoded from json_table('{}', '$' columns(v varchar(20) path '$.missing' default '"a\\\\b''c"' on empty)) jt;
 select jt.n from json_table(json_object('a\\b''c',7), '$."a\\\\b''c"' columns(n int path '$')) jt;
+-- Star expansion preserves string tokens under the view's own SQL mode.
+create view jt_literal_view as select * from json_table(json_object('a\\b''c',json_object('a\\b''c',7)), '$."a\\\\b''c"' columns(n int path '$."a\\\\b''c"',v varchar(20) path '$.missing' default '"a\\\\b''c"' on empty)) jt;
 set sql_mode='NO_BACKSLASH_ESCAPES,ANSI_QUOTES';
 select hex(jt.v) as encoded from json_table('{}', '$' columns(v varchar(20) path '$.missing' default '"a\\b''c"' on empty)) jt;
 select jt.n from json_table(json_object('a\b''c',7), '$."a\\b''c"' columns(n int path '$')) jt;
+select n,hex(v) as encoded from jt_literal_view;
+alter view jt_literal_view as select * from json_table(json_object('a\b''c',json_object('a\b''c',8)), '$."a\\b''c"' columns(n int path '$."a\\b''c"',v varchar(20) path '$.missing' default '"a\\b''c"' on empty)) jt;
 set sql_mode='';
+select n,hex(v) as encoded from jt_literal_view;
 -- Direct and correlated stage-DATALINK, plus reader failure and next-query health.
 create stage json_table_core_stage url='file://$resources/json_table/';
 select jt.n from json_table(cast('stage://json_table_core_stage/input.json' as datalink), '$[*]' columns(n int path '$')) jt order by jt.n;

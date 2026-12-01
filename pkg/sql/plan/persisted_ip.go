@@ -311,7 +311,7 @@ func RequirePersistedProtocolVersionForAuthoring(
 			floorValue, floorPresent := rt.GetGlobalVariables(moruntime.PersistedExpressionProtocolAuthoringFloor)
 			floor, floorValid := floorValue.(int64)
 			if protocolPresent && protocolValid && version >= requiredVersion &&
-				(!floorPresent || floorValid && floor >= persistedExpressionFloorForVersion(requiredVersion)) {
+				(!floorPresent || floorValid && floor >= requiredVersion) {
 				// Production CN initialization installs the floor key. Retain the
 				// missing-key fallback for standalone/unit-test runtimes.
 				return nil
@@ -368,16 +368,6 @@ func RequirePersistedProtocolVersionForService(
 		requiredVersion)
 }
 
-// persistedExpressionFloorForVersion keeps the JSON_TABLE view marker local
-// to the definition. The CN must support protocol 135, and the catalog
-// admission barrier must be fenced at 134.
-func persistedExpressionFloorForVersion(requiredVersion int64) int64 {
-	if requiredVersion == defines.MORPCVersion135 {
-		return defines.PersistedExpressionAutoFloor
-	}
-	return requiredVersion
-}
-
 // persistedProtocolRuntimeAllows keeps the fast DDL/metadata admission check
 // independent from row execution. A missing floor key is retained only for
 // standalone/unit-test runtimes created before the admission protocol.
@@ -392,5 +382,5 @@ func persistedProtocolRuntimeAllows(rt moruntime.Runtime, requiredVersion int64)
 		return true
 	}
 	floor, valid := floorValue.(int64)
-	return valid && floor >= persistedExpressionFloorForVersion(requiredVersion)
+	return valid && floor >= requiredVersion
 }

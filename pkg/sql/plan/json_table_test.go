@@ -19,6 +19,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/jsonvalue"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
 
@@ -149,6 +152,46 @@ func TestJSONTableLeftJoinOnTrue(t *testing.T) {
 		}
 	}
 	t.Fatal("missing OUTER APPLY")
+}
+
+func TestJSONTableViewStoredLiterals(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, escapedBackslash string
+	}{
+		{"default", "", `\\\\`},
+		{"no_backslash_escapes", "ANSI_QUOTES,NO_BACKSLASH_ESCAPES", `\\`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const rootPath = `$."a\\b'c"`
+			const defaultJSON = `"a\\b'c"`
+			authored := `create view v as select * from json_table('{}', '$."a` +
+				tc.escapedBackslash + `b''c"' columns(v varchar(20) path '$.missing' default '"a` +
+				tc.escapedBackslash + `b''c"' on empty)) jt`
+			ctx := &rootSQLCompilerContext{
+				MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+				rootSQL:             authored,
+			}
+			ctx.SetSqlModeOverride(tc.mode)
+			stmt, err := parsers.ParseOneWithSQLMode(t.Context(), dialect.MYSQL, authored, 1, tc.mode)
+			require.NoError(t, err)
+			defer stmt.Free()
+			built, err := BuildPlan(ctx, stmt, false, nil)
+			require.NoError(t, err)
+
+			persisted := built.GetDdl().GetCreateView().GetTableDef().GetViewSql().GetView()
+			parsed, err := parsePersistedViewDefinition(ctx, persisted)
+			require.NoError(t, err)
+			defer parsed.free()
+			require.Nil(t, parsed.data.RequiredProtocolVersion)
+			clause := parsed.selectStmt.Select.(*tree.SelectClause)
+			require.NotContains(t, tree.String(clause.Exprs[0].Expr, dialect.MYSQL), "*")
+			from := clause.From.Tables[0].(*tree.JoinTableExpr)
+			aliased := from.Left.(*tree.AliasedTableExpr)
+			spec := aliased.Expr.(*tree.TableFunction).JSONTable
+			require.Equal(t, rootPath, spec.Path)
+			require.Equal(t, defaultJSON, spec.Columns[0].OnEmpty.Default)
+		})
+	}
 }
 
 func TestJSONTableCoreFailClosed(t *testing.T) {
