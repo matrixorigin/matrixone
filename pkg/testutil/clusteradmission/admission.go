@@ -28,6 +28,7 @@ import (
 
 	"github.com/gofrs/flock"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 )
 
 const (
@@ -146,7 +147,7 @@ type Manager struct {
 	retryDelay time.Duration
 	lock       *flock.Flock
 	gate       *flock.Flock
-	references int
+	references refs.LockedCount
 }
 
 // NewManager creates an independent admission owner. Managers using the same
@@ -172,7 +173,7 @@ func (m *Manager) Acquire(ctx context.Context, mode Mode) (*Lease, error) {
 		if mode&AllowConcurrent == 0 {
 			return nil, moerr.NewInvalidStateNoCtx("another complete test cluster is already active in this process")
 		}
-		m.references++
+		m.references.Retain()
 		return &Lease{manager: m, requested: requested, acquired: time.Now()}, nil
 	}
 	if mode&AllowConcurrentProcesses != 0 {
@@ -278,7 +279,7 @@ func (m *Manager) release() error {
 		return moerr.NewInvalidStateNoCtxf("test cluster admission %s has no active lease", m.path)
 	}
 	if m.references > 1 {
-		m.references--
+		m.references.Release()
 		return nil
 	}
 	releaseErr := m.lock.Close()

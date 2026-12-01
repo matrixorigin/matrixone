@@ -22,8 +22,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"go.uber.org/zap"
 )
 
@@ -129,7 +129,7 @@ func (checker *warChecker) Insert(obj *catalog.ObjectEntry) {
 	checker.readSet[*obj.ID()] = obj
 }
 
-func (checker *warChecker) checkOne(id *common.ID, ts types.TS, inqueue bool) (err error) {
+func (checker *warChecker) checkOne(id *model.ID, ts types.TS, inqueue bool) (err error) {
 	// defer func() {
 	// 	logutil.Infof("checkOne blk=%s ts=%s err=%v", id.BlockString(), ts.ToString(), err)
 	// }()
@@ -159,7 +159,7 @@ func (checker *warChecker) checkAll(ts types.TS) (err error) {
 	return
 }
 
-func (checker *warChecker) Delete(id *common.ID) {
+func (checker *warChecker) Delete(id *model.ID) {
 	checker.conflictSet[*id.ObjectID()] = true
 	delete(checker.readSet, *id.ObjectID())
 }

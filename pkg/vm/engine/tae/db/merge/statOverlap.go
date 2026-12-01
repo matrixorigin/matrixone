@@ -23,8 +23,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/openacid/slimarray/polyfit"
 	"github.com/tidwall/btree"
 )
@@ -180,7 +180,7 @@ func MakePointEventsSortedMap(
 }
 
 func IsConstantObj(stats *objectio.ObjectStats) bool {
-	if stats.OriginSize() < common.DefaultMinOsizeQualifiedBytes {
+	if stats.OriginSize() < options.DefaultMinOsizeQualifiedBytes {
 		return false
 	}
 	return IsConstantZM(stats.SortKeyZoneMap())

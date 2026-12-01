@@ -23,10 +23,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/mergesort"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -126,7 +126,7 @@ func TestMergeReservationReachableBudgetProbe(t *testing.T) {
 	// OriginSize is a scalar in ObjectStats, not a payload allocation. With
 	// three 64MiB logical objects per task the estimate exceeds 500MiB,
 	// allowing the production handleMainLoop admission guard to pass first.
-	runMergeReservationAccountingProbe(t, 64*common.Const1MBytes, true)
+	runMergeReservationAccountingProbe(t, 64*mpool.MB, true)
 }
 
 func runMergeReservationAccountingProbe(t *testing.T, originSize uint32, checkGlobalGuard bool) {
@@ -177,10 +177,10 @@ func runMergeReservationAccountingProbe(t *testing.T, originSize uint32, checkGl
 					}
 					rc := &reservationProbeRSC{limit: budget}
 					if checkGlobalGuard {
-						require.GreaterOrEqual(t, rc.Available(), int64(500*common.Const1MBytes),
+						require.GreaterOrEqual(t, rc.Available(), int64(500*mpool.MB),
 							"initial budget must pass handleMainLoop's global admission guard")
 						if !tc.ample {
-							require.Less(t, budget-estimate, int64(500*common.Const1MBytes),
+							require.Less(t, budget-estimate, int64(500*mpool.MB),
 								"the budget falls below the global guard after the first grant inside this doSched")
 						}
 					}
@@ -280,7 +280,7 @@ func runMergeReservationAccountingProbe(t *testing.T, originSize uint32, checkGl
 func TestMergeReservationContinuesAfterDenial(t *testing.T) {
 	table := &reservationProbeTable{MergeTable: promotionTable(8902)}
 	for cluster := range 3 {
-		size := uint32(64 * common.Const1MBytes)
+		size := uint32(64 * mpool.MB)
 		if cluster == 2 {
 			size /= 4
 		}
@@ -352,7 +352,7 @@ func TestMergeReservationInlineCompletion(t *testing.T) {
 	for cluster := range 3 {
 		for range 3 {
 			lo := int32(cluster*100 + 1)
-			table.stats = append(table.stats, newTestObjectStats(t, lo, lo+1, 64*common.Const1MBytes, blockRows, 1, nil, 0))
+			table.stats = append(table.stats, newTestObjectStats(t, lo, lo+1, 64*mpool.MB, blockRows, 1, nil, 0))
 		}
 	}
 	size := int64(mergesort.EstimateMergeSizeWithBlockRows(IterStats(table.stats[:3]), table.GetBlockMaxRows()))

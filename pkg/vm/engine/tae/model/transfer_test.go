@@ -20,10 +20,10 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -31,10 +31,10 @@ import (
 func TestTransferPage(t *testing.T) {
 	ctx := context.Background()
 	sid := objectio.NewSegmentid()
-	src := common.ID{
+	src := ID{
 		BlockID: *objectio.NewBlockid(sid, 1, 0),
 	}
-	dest := common.ID{
+	dest := ID{
 		BlockID: *objectio.NewBlockid(sid, 2, 0),
 	}
 	createdObjs := []*objectio.ObjectId{objectio.NewObjectidWithSegmentIDAndNum(sid, 2)}
@@ -93,8 +93,8 @@ func TestTransferTable(t *testing.T) {
 	defer table.Close()
 	sid := objectio.NewSegmentid()
 
-	id1 := common.ID{BlockID: *objectio.NewBlockid(sid, 1, 0)}
-	id2 := common.ID{BlockID: *objectio.NewBlockid(sid, 2, 0)}
+	id1 := ID{BlockID: *objectio.NewBlockid(sid, 1, 0)}
+	id2 := ID{BlockID: *objectio.NewBlockid(sid, 2, 0)}
 	createdObjs := []*objectio.ObjectId{objectio.NewObjectidWithSegmentIDAndNum(sid, 2)}
 
 	now := time.Now()
@@ -141,8 +141,8 @@ func TestTransferTableRollbackRetryKeepsNewPage(t *testing.T) {
 	require.NoError(t, err)
 	defer tmpFS.Close(ctx)
 
-	id := common.ID{BlockID: *objectio.NewBlockid(objectio.NewSegmentid(), 1, 0)}
-	table := &HashPageTable{pages: make(map[common.ID]*common.PinnedItem[*TransferHashPage])}
+	id := ID{BlockID: *objectio.NewBlockid(objectio.NewSegmentid(), 1, 0)}
+	table := &HashPageTable{pages: make(map[ID]*refs.PinnedItem[*TransferHashPage])}
 	oldPage := NewTransferHashPage(&id, time.Now(), false, tmpFS, ttl, diskTTL, nil)
 	require.False(t, table.AddPage(oldPage))
 	require.True(t, table.DeletePage(&id))
@@ -166,8 +166,8 @@ func TestTransferTableCloseReleasesDeletedPage(t *testing.T) {
 	require.NoError(t, err)
 	defer tmpFS.Close(ctx)
 
-	id := common.ID{BlockID: *objectio.NewBlockid(objectio.NewSegmentid(), 1, 0)}
-	table := &HashPageTable{pages: make(map[common.ID]*common.PinnedItem[*TransferHashPage])}
+	id := ID{BlockID: *objectio.NewBlockid(objectio.NewSegmentid(), 1, 0)}
+	table := &HashPageTable{pages: make(map[ID]*refs.PinnedItem[*TransferHashPage])}
 	page := NewTransferHashPage(&id, time.Now(), false, tmpFS, ttl, diskTTL, nil)
 	require.False(t, table.AddPage(page))
 	require.True(t, table.DeletePage(&id))
@@ -175,10 +175,49 @@ func TestTransferTableCloseReleasesDeletedPage(t *testing.T) {
 	require.Zero(t, page.RefCount())
 }
 
+// The table's reference to an expired page is dropped once, whoever else gets at
+// the table between the two steps of RunTTL.
+func TestTransferTableTTLReleasesExpiredPageOnce(t *testing.T) {
+	ctx := context.Background()
+	tmpFS, err := fileservice.NewTmpFileService("tmp", t.TempDir(), fileservice.TmpFileGCInterval)
+	require.NoError(t, err)
+	defer tmpFS.Close(ctx)
+
+	for _, c := range []struct {
+		name    string
+		between func(*HashPageTable, *ID)
+	}{
+		{"none", func(*HashPageTable, *ID) {}},
+		{"delete", func(table *HashPageTable, id *ID) { table.DeletePage(id) }},
+		{"close", func(table *HashPageTable, _ *ID) { table.Close() }},
+		{"another TTL", func(table *HashPageTable, _ *ID) { table.RunTTL() }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			id := ID{BlockID: *objectio.NewBlockid(objectio.NewSegmentid(), 1, 0)}
+			table := &HashPageTable{pages: make(map[ID]*refs.PinnedItem[*TransferHashPage])}
+			expired := time.Now().Add(-2 * diskTTL)
+			page := NewTransferHashPage(&id, expired, false, tmpFS, ttl, diskTTL, nil)
+			require.False(t, table.AddPage(page))
+			pinned, err := table.Pin(id) // a transaction reads the page
+			require.NoError(t, err)
+
+			mem, disk := table.prepareTTL()
+			c.between(table, &id)
+			table.executeTTL(mem, disk)
+			table.RunTTL()
+			table.Close()
+			require.Zero(t, table.Len())
+			require.Equal(t, int64(1), page.RefCount(), "the transaction keeps its reference")
+			pinned.Close()
+			require.Zero(t, page.RefCount())
+		})
+	}
+}
+
 func TestTransferPageTrainDetachedOwnsCopy(t *testing.T) {
 	ctx := context.Background()
 	sid := objectio.NewSegmentid()
-	src := common.ID{
+	src := ID{
 		BlockID: *objectio.NewBlockid(sid, 1, 0),
 	}
 	createdObjs := []*objectio.ObjectId{objectio.NewObjectidWithSegmentIDAndNum(sid, 2)}

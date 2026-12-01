@@ -25,8 +25,8 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
 	iops "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks/ops/base"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
@@ -47,17 +47,17 @@ func (tSched *testScheduler) ScheduleTxnTask(ctx *tasks.Context, taskType tasks.
 	panic("implement me")
 }
 
-func (tSched *testScheduler) ScheduleMultiScopedTxnTask(ctx *tasks.Context, taskType tasks.TaskType, scopes []common.ID, factory tasks.TxnTaskFactory) (tasks.Task, error) {
+func (tSched *testScheduler) ScheduleMultiScopedTxnTask(ctx *tasks.Context, taskType tasks.TaskType, scopes []model.ID, factory tasks.TxnTaskFactory) (tasks.Task, error) {
 	//TODO implement me
 	panic("implement me")
 }
 
-func (tSched *testScheduler) ScheduleMultiScopedTxnTaskWithObserver(ctx *tasks.Context, taskType tasks.TaskType, scopes []common.ID, factory tasks.TxnTaskFactory, observers ...iops.Observer) (tasks.Task, error) {
+func (tSched *testScheduler) ScheduleMultiScopedTxnTaskWithObserver(ctx *tasks.Context, taskType tasks.TaskType, scopes []model.ID, factory tasks.TxnTaskFactory, observers ...iops.Observer) (tasks.Task, error) {
 	//TODO implement me
 	panic("implement me")
 }
 
-func (tSched *testScheduler) ScheduleMultiScopedFn(ctx *tasks.Context, taskType tasks.TaskType, scopes []common.ID, fn tasks.FuncT) (tasks.Task, error) {
+func (tSched *testScheduler) ScheduleMultiScopedFn(ctx *tasks.Context, taskType tasks.TaskType, scopes []model.ID, fn tasks.FuncT) (tasks.Task, error) {
 	//TODO implement me
 	panic("implement me")
 }
@@ -67,11 +67,11 @@ func (tSched *testScheduler) ScheduleFn(ctx *tasks.Context, taskType tasks.TaskT
 	panic("implement me")
 }
 
-func (tSched *testScheduler) ScheduleScopedFn(ctx *tasks.Context, taskType tasks.TaskType, scope *common.ID, fn func() error) (tasks.Task, error) {
+func (tSched *testScheduler) ScheduleScopedFn(ctx *tasks.Context, taskType tasks.TaskType, scope *model.ID, fn func() error) (tasks.Task, error) {
 	return nil, fn()
 }
 
-func (tSched *testScheduler) CheckAsyncScopes(scopes []common.ID) error {
+func (tSched *testScheduler) CheckAsyncScopes(scopes []model.ID) error {
 	//TODO implement me
 	panic("implement me")
 }

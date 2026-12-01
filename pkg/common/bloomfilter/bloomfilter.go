@@ -16,7 +16,6 @@ package bloomfilter
 
 import (
 	"bytes"
-	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -44,7 +43,7 @@ func (bf *BloomFilter) NewHandle() *BloomFilter {
 	if bf == nil || bf.shared == nil {
 		return nil
 	}
-	atomic.AddInt32(&bf.shared.refCount, 1)
+	bf.shared.refCount.Add(1)
 
 	seedCount := len(bf.shared.hashSeed)
 	newBF := &BloomFilter{
@@ -66,7 +65,7 @@ func (bf *BloomFilter) Free() {
 	if bf == nil || bf.shared == nil {
 		return
 	}
-	if atomic.AddInt32(&bf.shared.refCount, -1) == 0 {
+	if bf.shared.refCount.TryRelease() {
 		bf.Clean()
 	} else {
 		bf.shared = nil
@@ -256,8 +255,8 @@ func (bf *BloomFilter) Unmarshal(data []byte) error {
 	bf.Free()
 	bf.shared = &sharedData{
 		hashSeed: hashSeed,
-		refCount: 1,
 	}
+	bf.shared.refCount.Store(1)
 	bf.shared.bitmap.UnmarshalNoCopy(data[:bmLen])
 
 	bf.keys = make([][]byte, hashmap.UnitLimit)

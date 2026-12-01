@@ -27,11 +27,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
 	"github.com/panjf2000/ants/v2"
@@ -107,7 +108,7 @@ func TestReplayCatalog1(t *testing.T) {
 		assert.Nil(t, err)
 	}
 	wg.Wait()
-	logutil.Info(tae.Catalog.SimplePPString(common.PPL1))
+	logutil.Info(tae.Catalog.SimplePPString(model.PPL1))
 	t.Logf("GetPenddingLSNCnt: %d", tae.Runtime.Scheduler.GetPenddingLSNCnt())
 	t.Logf("GetCheckpointed: %d", tae.Runtime.Scheduler.GetCheckpointedLSN())
 	tae.Close()
@@ -183,7 +184,7 @@ func TestReplayCatalog2(t *testing.T) {
 	_, err = rel.CreateObject(false)
 	assert.Nil(t, err)
 	assert.Nil(t, txn.Commit(context.Background()))
-	t.Log(tae.Catalog.SimplePPString(common.PPL1))
+	t.Log(tae.Catalog.SimplePPString(model.PPL1))
 	ts := tae.TxnMgr.Now()
 	err = tae.BGCheckpointRunner.ForceICKP(ctx, &ts)
 	assert.NoError(t, err)
@@ -267,7 +268,7 @@ func TestReplayCatalog3(t *testing.T) {
 	assert.Nil(t, err)
 	assert.Nil(t, txn.Commit(context.Background()))
 
-	t.Log(tae.Catalog.SimplePPString(common.PPL1))
+	t.Log(tae.Catalog.SimplePPString(model.PPL1))
 	tae.Close()
 
 	tae2, err := db.Open(ctx, tae.Dir, nil)
@@ -305,13 +306,13 @@ func TestReplay1(t *testing.T) {
 	assert.Nil(t, txn.Commit(context.Background()))
 	logutil.Infof("%d,%d", txn.GetStartTS(), txn.GetCommitTS())
 
-	t.Log(tae.Catalog.SimplePPString(common.PPL1))
+	t.Log(tae.Catalog.SimplePPString(model.PPL1))
 	tae.Close()
 
 	tae2, err := db.Open(ctx, tae.Dir, nil)
 	assert.Nil(t, err)
 	c := tae2.Catalog
-	t.Log(c.SimplePPString(common.PPL1))
+	t.Log(c.SimplePPString(model.PPL1))
 
 	bat := testutils.MockSchemaBatch(schema, 10000)
 	defer bat.Close()
@@ -346,14 +347,14 @@ func TestReplay1(t *testing.T) {
 	assert.Nil(t, err)
 	assert.Nil(t, txn.Commit(context.Background()))
 
-	t.Log(c.SimplePPString(common.PPL1))
+	t.Log(c.SimplePPString(model.PPL1))
 	c.Close()
 	tae2.Close()
 
 	tae3, err := db.Open(ctx, tae.Dir, nil)
 	assert.Nil(t, err)
 	c3 := tae3.Catalog
-	t.Log(c3.SimplePPString(common.PPL1))
+	t.Log(c3.SimplePPString(model.PPL1))
 
 	txn, _ = tae3.StartTxn(nil)
 	e, err = txn.GetDatabase("db")
@@ -430,13 +431,13 @@ func TestReplay2(t *testing.T) {
 	assert.False(t, baseNode.IsEmpty())
 	assert.Nil(t, txn.Commit(context.Background()))
 
-	t.Log(tae.Catalog.SimplePPString(common.PPL1))
+	t.Log(tae.Catalog.SimplePPString(model.PPL1))
 	tae.Close()
 	//prevTs := tae.TxnMgr.TsAlloc.Get()
 
 	tae2, err := db.Open(ctx, tae.Dir, nil)
 	assert.Nil(t, err)
-	t.Log(tae2.Catalog.SimplePPString(common.PPL1))
+	t.Log(tae2.Catalog.SimplePPString(model.PPL1))
 
 	//currTs := tae2.TxnMgr.TsAlloc.Get()
 	//assert.True(t, currTs.GreaterEq(prevTs))
@@ -466,12 +467,12 @@ func TestReplay2(t *testing.T) {
 	assert.Nil(t, err)
 	assert.Nil(t, txn.Commit(context.Background()))
 
-	t.Log(tae2.Catalog.SimplePPString(common.PPL1))
+	t.Log(tae2.Catalog.SimplePPString(model.PPL1))
 	tae2.Close()
 
 	tae3, err := db.Open(ctx, tae.Dir, nil)
 	assert.Nil(t, err)
-	t.Log(tae3.Catalog.SimplePPString(common.PPL1))
+	t.Log(tae3.Catalog.SimplePPString(model.PPL1))
 
 	txn, rel = testutil.GetRelation(t, 0, tae3, "db", schema.Name)
 	_, err = rel.GetMeta().(*catalog.TableEntry).GetObjectByID(obj.GetID(), false)
@@ -719,7 +720,7 @@ func TestReplay4(t *testing.T) {
 	assert.NoError(t, err)
 	testutil.CheckAllColRowsByScan(t, rel, bat.Length(), false)
 	assert.NoError(t, txn.Commit(context.Background()))
-	t.Log(tae2.Catalog.SimplePPString(common.PPL1))
+	t.Log(tae2.Catalog.SimplePPString(model.PPL1))
 
 	tae2.Close()
 
@@ -816,7 +817,7 @@ func TestReplay5(t *testing.T) {
 	assert.NoError(t, err)
 	assert.NoError(t, entry.WaitDone())
 
-	t.Log(tae.Catalog.SimplePPString(common.PPL1))
+	t.Log(tae.Catalog.SimplePPString(model.PPL1))
 	testutil.PrintCheckpointStats(t, tae)
 	_ = tae.Close()
 	tae, err = db.Open(ctx, tae.Dir, nil)
@@ -856,7 +857,7 @@ func TestReplay5(t *testing.T) {
 	testutil.WaitAllCheckpointsFinished(t, tae)
 	testutil.PrintCheckpointStats(t, tae)
 	assert.Equal(t, tae.Wal.GetLSNWatermark(), tae.Wal.GetCheckpointed())
-	t.Log(tae.Catalog.SimplePPString(common.PPL1))
+	t.Log(tae.Catalog.SimplePPString(model.PPL1))
 }
 
 func TestReplay6(t *testing.T) {
@@ -986,7 +987,7 @@ func TestReplay8(t *testing.T) {
 	assert.NoError(t, txn.Commit(context.Background()))
 
 	txn, rel = tae.GetRelation()
-	window := bat.CloneWindow(2, 1, common.DefaultAllocator)
+	window := bat.CloneWindow(2, 1, engine.DefaultAllocator)
 	defer window.Close()
 	err = rel.Append(context.Background(), window)
 	assert.NoError(t, err)
