@@ -52,6 +52,12 @@ update generated_keys set s='ɤX' where id=2;
 select id,mapped from generated_keys where id=2;
 select s,p,s ilike p as matches from generated_keys cross join (select 'Ɤ%' as p union all select 'ɤ%' as p) as probes order by id,hex(p);
 
+-- JSON_QUOTE keeps the released write behavior for stored expressions.
+create table quote_rows (id int primary key, src varchar(20), j json generated always as (json_quote(src)) stored);
+insert into quote_rows (id,src) values (1,'😀'),(2,'Ɤ');
+insert into quote_rows (id,src) values (3,'𐗀');
+select id, json_unquote(j) as quoted from quote_rows order by id;
+
 set experimental_fulltext2_index=1;
 create table docs (id bigint primary key, body text, `Ɤ` int, `ɤ` int);
 insert into docs values (1,'needle prefixꟋsuffix',11,99),(2,'other prefixɤsuffix',12,100);

@@ -11,7 +11,8 @@ simple-fold equality have different equivalence classes. Keep the original
 spelling where it carries meaning, such as external field paths. The private
 regexp compiler and matcher use the same Unicode tables for classes and folds.
 Full-text indexing and querying share the tables for token boundaries and case
-conversion.
+conversion. SQL JSON_QUOTE also uses the release printability rules when
+quoting string literals.
 
 `generate.py` lists the upstream Go 1.26.4 sources and fixtures copied from the
 official toolchain. Run `python3 pkg/internal/sqlcompat/generate.py` to reproduce

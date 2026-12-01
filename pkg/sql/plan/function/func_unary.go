@@ -985,7 +985,7 @@ func Empty(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *pr
 
 func JsonQuote(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	single := func(str string) ([]byte, error) {
-		bj, err := types.ParseStringToByteJson(strconv.Quote(str))
+		bj, err := types.ParseStringToByteJson(sqlcompat.QuoteGoString(str))
 		if err != nil {
 			return nil, err
 		}

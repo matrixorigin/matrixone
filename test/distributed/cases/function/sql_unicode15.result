@@ -87,6 +87,14 @@ select s,p,s ilike p as matches from generated_keys cross join (select 'Ɤ%' as
 Ɤ  ¦  Ɤ%  ¦  1  𝄀
 ɤX  ¦  ɤ%  ¦  1  𝄀
 ɤX  ¦  Ɤ%  ¦  0
+create table quote_rows (id int primary key, src varchar(20), j json generated always as (json_quote(src)) stored);
+insert into quote_rows (id,src) values (1,'😀'),(2,'Ɤ');
+insert into quote_rows (id,src) values (3,'𐗀');
+invalid input: json text "\U000105c0"
+select id, json_unquote(j) as quoted from quote_rows order by id;
+➤ id[4,32,0]  ¦  quoted[12,-1,0]  𝄀
+1  ¦  😀  𝄀
+2  ¦  Ɤ
 set experimental_fulltext2_index=1;
 create table docs (id bigint primary key, body text, `Ɤ` int, `ɤ` int);
 insert into docs values (1,'needle prefixꟋsuffix',11,99),(2,'other prefixɤsuffix',12,100);
