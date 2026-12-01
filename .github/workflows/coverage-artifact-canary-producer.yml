@@ -1,0 +1,40 @@
+name: Coverage replay producer
+'on':
+  workflow_call:
+    inputs:
+      artifact:
+        type: string
+        required: true
+      profile:
+        type: string
+        required: true
+      generation:
+        type: string
+        required: true
+    outputs:
+      coverage_artifact_id:
+        value: ${{ jobs.profile.outputs.coverage_artifact_id }}
+permissions:
+  contents: read
+  actions: read
+jobs:
+  profile:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 3
+    outputs:
+      coverage_artifact_id: ${{ steps.upload.outputs['artifact-id'] }}
+    steps:
+    - name: Generate a profile fixture
+      env:
+        NAME: ${{ inputs.profile }}
+      run: echo "$GITHUB_RUN_ATTEMPT" > "$RUNNER_TEMP/$NAME"
+    - id: upload
+      name: Publish this producer attempt
+      uses: matrixorigin/CI/actions/upload-artifact-with-retry@37a6ff654e90e6d322551f771abc770135909132
+      with:
+        name: ${{ inputs.artifact }}-generation-${{ inputs.generation }}-attempt-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/${{ inputs.profile }}
+        retention-days: 1
+    - name: Deliberately fail Compose after upload on attempt one
+      if: ${{ inputs.artifact == 'bvt-coverage-compose' && github.run_attempt == 1 }}
+      run: exit 1

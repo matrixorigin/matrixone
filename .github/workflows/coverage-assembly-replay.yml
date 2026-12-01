@@ -1,33 +1,62 @@
-name: Coverage artifact retention replay
+name: Coverage failed-only retry replay (simulated failure on attempt 1)
 'on':
   push:
     branches:
     - codex/coverage-resilience-canary-20261201
+    paths:
+    - .github/workflows/coverage-assembly-replay.yml
+    - .github/workflows/coverage-artifact-canary-producer.yml
 permissions:
   contents: read
   actions: read
-  pull-requests: read
 jobs:
-  archives:
-    name: Replay ${{ matrix.branch }} with selected artifact IDs
+  preflight:
     runs-on: ubuntu-22.04
-    timeout-minutes: 8
+    timeout-minutes: 3
+    outputs:
+      generation: ${{ steps.identity.outputs.generation }}
     steps:
-    - name: Checkout trusted coverage helpers
-      uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
-      with:
-        repository: matrixorigin/CI
-        ref: 37a6ff654e90e6d322551f771abc770135909132
-        persist-credentials: false
-        fetch-depth: '1'
-        path: ./CI
-        sparse-checkout: scripts
+    - id: identity
+      run: echo "generation=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+  compose:
+    needs: preflight
+    uses: ./.github/workflows/coverage-artifact-canary-producer.yml
+    with:
+      artifact: bvt-coverage-compose
+      profile: bvt-compose.out
+      generation: ${{ needs.preflight.outputs.generation }}
+  pess:
+    needs: preflight
+    uses: ./.github/workflows/coverage-artifact-canary-producer.yml
+    with:
+      artifact: bvt-coverage-pessimistic
+      profile: bvt-pessimistic.out
+      generation: ${{ needs.preflight.outputs.generation }}
+  ut:
+    needs: preflight
+    uses: ./.github/workflows/coverage-artifact-canary-producer.yml
+    with:
+      artifact: ut-coverage
+      profile: ut-coverage.out
+      generation: ${{ needs.preflight.outputs.generation }}
+  collect:
+    needs:
+    - preflight
+    - compose
+    - pess
+    - ut
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 3
+    steps:
     - id: coverage_inputs
       name: Verify coverage prerequisites and artifact IDs
       env:
-        PREREQUISITES_READY: 'true'
-        COVERAGE_ARTIFACT_IDS: ${{ matrix.ids }}
-        UT_GROUP_RUNS: ${{ matrix.workers }}
+        PREREQUISITES_READY: ${{ needs.preflight.result == 'success' && needs.compose.result == 'success' && needs.pess.result == 'success' &&
+          needs.ut.result == 'success' }}
+        COVERAGE_ARTIFACT_IDS: ${{ format('["{0}","{1}","{2}"]', needs.compose.outputs.coverage_artifact_id, needs.pess.outputs.coverage_artifact_id,
+          needs.ut.outputs.coverage_artifact_id) }}
+        UT_GROUP_RUNS: ''
       run: "set -euo pipefail\nif [ \"${PREREQUISITES_READY}\" != 'true' ]; then\n  message='coverage merge blocked: a required producer did not\
         \ publish a complete coverage profile; no coverage verdict was calculated'\n  echo \"::error::${message}\"\n  {\n    echo '### Coverage\
         \ merge blocked'\n    echo ''\n    echo \"- ${message}.\"\n    echo '- Inspect the upstream producer summary and readable incident report\
@@ -37,232 +66,43 @@ jobs:
         \ and length == 3)\n  | if $native == \"\" then . else select(.[2] == \"\") | .[:2] end\n  | select((unique | length) == length and all(.[];\
         \ type == \"string\" and test(\"^[1-9][0-9]*$\")))\n  | join(\",\")\n  ' <<< \"$COVERAGE_ARTIFACT_IDS\"); then\n  echo '::error::Missing\
         \ or invalid coverage artifact IDs from the required producers'\n  exit 1\nfi\necho \"artifact_ids=$selected\" >> \"$GITHUB_OUTPUT\"\n"
+    - name: Checkout trusted coverage helpers
+      uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+      with:
+        repository: matrixorigin/CI
+        ref: 37a6ff654e90e6d322551f771abc770135909132
+        persist-credentials: false
+        fetch-depth: '1'
+        path: ./CI
+        sparse-checkout: scripts
     - name: Download test coverage artifacts
       uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
       with:
         artifact-ids: ${{ steps.coverage_inputs.outputs.artifact_ids }}
         merge-multiple: false
         path: ${{ runner.temp }}/coverage-artifacts
-        github-token: ${{ github.token }}
-        run-id: ${{ matrix.parent }}
-    - name: Verify selected native UT workers
-      id: ut_workers
-      env:
-        UT_GROUP_RUNS: ${{ matrix.workers }}
-        GENERATION: ${{ matrix.parent }}-1
-      run: "set -euo pipefail\n[[ \"$GENERATION\" =~ ^[0-9]+-[1-9][0-9]*$ ]] || { echo '::error::Missing Coverage generation'; exit 1; }\nverified=$(jq\
-        \ -ce '\n  select(type == \"array\" and length == 2 and .[0] != .[1]\n    and all(.[]; type == \"string\" and test(\"^[1-9][0-9]*$\")))\n\
-        \  ' <<< \"$UT_GROUP_RUNS\")\necho \"group0=$(jq -r '.[0]' <<< \"$verified\")\" >> \"$GITHUB_OUTPUT\"\necho \"group1=$(jq -r '.[1]' <<<\
-        \ \"$verified\")\" >> \"$GITHUB_OUTPUT\"\n"
-    - name: Download native UT group 0 evidence
-      uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
-      with:
-        github-token: ${{ github.token }}
-        run-id: ${{ steps.ut_workers.outputs.group0 }}
-        name: ut-coverage-skips-group-0-${{ steps.ut_workers.outputs.group0 }}-1
-        path: ${{ runner.temp }}/coverage-workers/groups/0
-    - name: Download native UT group 0 profile
-      uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
-      with:
-        github-token: ${{ github.token }}
-        run-id: ${{ steps.ut_workers.outputs.group0 }}
-        name: ut-coverage-group-0-generation-${{ steps.ut_workers.outputs.group0 }}-1
-        path: ${{ runner.temp }}/coverage-workers/profiles/0
-    - name: Download native UT group 1 evidence
-      uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
-      with:
-        github-token: ${{ github.token }}
-        run-id: ${{ steps.ut_workers.outputs.group1 }}
-        name: ut-coverage-skips-group-1-${{ steps.ut_workers.outputs.group1 }}-1
-        path: ${{ runner.temp }}/coverage-workers/groups/1
-    - name: Download native UT group 1 profile
-      uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
-      with:
-        github-token: ${{ github.token }}
-        run-id: ${{ steps.ut_workers.outputs.group1 }}
-        name: ut-coverage-group-1-generation-${{ steps.ut_workers.outputs.group1 }}-1
-        path: ${{ runner.temp }}/coverage-workers/profiles/1
-    - id: native_ut
-      name: Validate and merge both native UT groups
-      env:
-        EXPECTED_HEAD_SHA: ${{ matrix.head }}
-        GENERATION: ${{ matrix.parent }}-1
-      run: "set -euo pipefail\n# Use the same producer layout as a published UT artifact, within this job.\n# The artifact selector below then\
-        \ applies the same generation checks to UT and BVT.\ndirectory=\"$RUNNER_TEMP/coverage-artifacts/ut-coverage-generation-$GENERATION-attempt-$GITHUB_RUN_ATTEMPT\"\
-        \nmkdir -p \"$RUNNER_TEMP/coverage-artifacts\"\nmkdir \"$directory\"\npython3 \"$GITHUB_WORKSPACE/CI/scripts/coverage_two_groups_merge.py\"\
-        \ \\\n  \"$RUNNER_TEMP/coverage-workers\" \"$directory/ut-coverage.out\" \\\n  \"$RUNNER_TEMP/combined-skip-manifest.json\" --expected-sha\
-        \ \"$EXPECTED_HEAD_SHA\"\n"
     - name: Select latest coverage producer attempts
       env:
-        EXPECTED_BVT_GENERATION: ${{ matrix.parent }}-1
+        EXPECTED_BVT_GENERATION: ${{ needs.preflight.outputs.generation }}
       run: "set -euo pipefail\nfind \"${RUNNER_TEMP}/coverage-artifacts\" -type f -printf '%P %s bytes\\n' | sort \\\n  | tee \"${RUNNER_TEMP}/coverage-inputs.txt\"\
         \npython3 \"$GITHUB_WORKSPACE/CI/scripts/select_coverage_artifacts.py\" \\\n  --input \"${RUNNER_TEMP}/coverage-artifacts\" \\\n  --output\
         \ \"${RUNNER_TEMP}/coverage-selected\" \\\n  --expected-generation \"${EXPECTED_BVT_GENERATION}\" \\\n  --manifest \"${RUNNER_TEMP}/coverage-selected-artifacts.json\"\
         \n"
-    - name: Download previously published UT result for comparison
-      uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
-      with:
-        github-token: ${{ github.token }}
-        run-id: ${{ matrix.parent }}
-        name: ut-coverage-generation-${{ matrix.parent }}-1-attempt-1
-        path: ${{ runner.temp }}/original
-    - name: Verify real profiles
-      env:
-        GENERATION: ${{ matrix.parent }}-1
+    - name: Verify only Compose was published again
       run: 'set -euo pipefail
 
-        cmp "$RUNNER_TEMP/original/ut-coverage.out" "$RUNNER_TEMP/coverage-selected/ut-coverage.out"
+        test "$GITHUB_RUN_ATTEMPT" -eq 2
 
-        sha256sum "$RUNNER_TEMP/coverage-selected/ut-coverage.out"
+        test "$(cat "$RUNNER_TEMP/coverage-selected/bvt-compose.out")" -eq 2
 
-        jq -e ''(.producers | length) == 3'' "$RUNNER_TEMP/coverage-selected-artifacts.json"
+        test "$(cat "$RUNNER_TEMP/coverage-selected/bvt-pessimistic.out")" -eq 1
+
+        test "$(cat "$RUNNER_TEMP/coverage-selected/ut-coverage.out")" -eq 1
+
+        test "$(find "$RUNNER_TEMP/coverage-artifacts" -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 3
+
+        test ! -e "$RUNNER_TEMP/coverage-artifacts/bvt-coverage-compose-generation-$GITHUB_RUN_ID-1-attempt-1"
 
         cat "$RUNNER_TEMP/coverage-selected-artifacts.json"
 
         '
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-        - branch: main
-          parent: '46511049965'
-          workers: '["46511453336","46511468461"]'
-          head: 1e74629b0ebb81619dbb156dcd468db2d065465c
-          ids: '["15426606721","15427466159",""]'
-        - branch: 4.2-dev
-          parent: '46562913247'
-          workers: '["46563099702","46563050883"]'
-          head: 415e77f443bbfa3705f45a174c38b675cb2f7d5a
-          ids: '["15448338546","15449286999",""]'
-  rerun-edges:
-    name: Validate old, missing and diagnostic archives
-    runs-on: ubuntu-22.04
-    timeout-minutes: 8
-    steps:
-    - name: Checkout trusted coverage helpers
-      uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
-      with:
-        repository: matrixorigin/CI
-        ref: 37a6ff654e90e6d322551f771abc770135909132
-        persist-credentials: false
-        fetch-depth: '1'
-        path: ./CI
-        sparse-checkout: scripts
-    - name: Create small profiles with distinct attempts
-      run: "set -euo pipefail\nfor f in old new; do\n  mkdir -p \"$RUNNER_TEMP/$f\"\n  printf '%s\\n' \"$f\" > \"$RUNNER_TEMP/$f/bvt-compose.out\"\
-        \ndone\necho pess > \"$RUNNER_TEMP/bvt-pessimistic.out\"\necho ut > \"$RUNNER_TEMP/ut-coverage.out\"\n"
-    - id: old
-      name: Publish old
-      uses: matrixorigin/CI/actions/upload-artifact-with-retry@37a6ff654e90e6d322551f771abc770135909132
-      with:
-        name: bvt-coverage-compose-generation-123-1-attempt-1
-        path: ${{ runner.temp }}/old/bvt-compose.out
-        retention-days: 1
-    - id: compose
-      name: Publish compose
-      uses: matrixorigin/CI/actions/upload-artifact-with-retry@37a6ff654e90e6d322551f771abc770135909132
-      with:
-        name: bvt-coverage-compose-generation-123-1-attempt-2
-        path: ${{ runner.temp }}/new/bvt-compose.out
-        retention-days: 1
-    - id: pess
-      name: Publish pess
-      uses: matrixorigin/CI/actions/upload-artifact-with-retry@37a6ff654e90e6d322551f771abc770135909132
-      with:
-        name: bvt-coverage-pessimistic-generation-123-1-attempt-1
-        path: ${{ runner.temp }}/bvt-pessimistic.out
-        retention-days: 1
-    - id: ut
-      name: Publish ut
-      uses: matrixorigin/CI/actions/upload-artifact-with-retry@37a6ff654e90e6d322551f771abc770135909132
-      with:
-        name: ut-coverage-generation-123-1-attempt-1
-        path: ${{ runner.temp }}/ut-coverage.out
-        retention-days: 1
-    - id: coverage_inputs
-      name: Verify coverage prerequisites and artifact IDs
-      env:
-        PREREQUISITES_READY: 'true'
-        COVERAGE_ARTIFACT_IDS: '["${{ steps.compose.outputs[''artifact-id''] }}", "${{ steps.pess.outputs[''artifact-id''] }}", "${{ steps.ut.outputs[''artifact-id'']
-          }}"]'
-        UT_GROUP_RUNS: ''
-      run: "set -euo pipefail\nif [ \"${PREREQUISITES_READY}\" != 'true' ]; then\n  message='coverage merge blocked: a required producer did not\
-        \ publish a complete coverage profile; no coverage verdict was calculated'\n  echo \"::error::${message}\"\n  {\n    echo '### Coverage\
-        \ merge blocked'\n    echo ''\n    echo \"- ${message}.\"\n    echo '- Inspect the upstream producer summary and readable incident report\
-        \ for its terminal status, phase timing, progress heartbeat, and timeout reason; use the raw JSON artifact for detail.'\n  } >> \"$GITHUB_STEP_SUMMARY\"\
-        \n  exit 1\nfi\n# Older callers on the shared workflow still publish three profiles in this run.\nif [[ -z \"$COVERAGE_ARTIFACT_IDS\"\
-        \ && -z \"$UT_GROUP_RUNS\" ]]; then\n  exit 0\nfi\nif ! selected=$(jq -er --arg native \"$UT_GROUP_RUNS\" '\n  select(type == \"array\"\
-        \ and length == 3)\n  | if $native == \"\" then . else select(.[2] == \"\") | .[:2] end\n  | select((unique | length) == length and all(.[];\
-        \ type == \"string\" and test(\"^[1-9][0-9]*$\")))\n  | join(\",\")\n  ' <<< \"$COVERAGE_ARTIFACT_IDS\"); then\n  echo '::error::Missing\
-        \ or invalid coverage artifact IDs from the required producers'\n  exit 1\nfi\necho \"artifact_ids=$selected\" >> \"$GITHUB_OUTPUT\"\n"
-    - name: Download test coverage artifacts
-      uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
-      with:
-        artifact-ids: ${{ steps.coverage_inputs.outputs.artifact_ids }}
-        merge-multiple: false
-        path: ${{ runner.temp }}/coverage-artifacts
-    - name: Select latest coverage producer attempts
-      env:
-        EXPECTED_BVT_GENERATION: 123-1
-      run: "set -euo pipefail\nfind \"${RUNNER_TEMP}/coverage-artifacts\" -type f -printf '%P %s bytes\\n' | sort \\\n  | tee \"${RUNNER_TEMP}/coverage-inputs.txt\"\
-        \npython3 \"$GITHUB_WORKSPACE/CI/scripts/select_coverage_artifacts.py\" \\\n  --input \"${RUNNER_TEMP}/coverage-artifacts\" \\\n  --output\
-        \ \"${RUNNER_TEMP}/coverage-selected\" \\\n  --expected-generation \"${EXPECTED_BVT_GENERATION}\" \\\n  --manifest \"${RUNNER_TEMP}/coverage-selected-artifacts.json\"\
-        \n"
-    - name: Require only the producer-selected profiles
-      run: 'set -euo pipefail
-
-        test "$(find "$RUNNER_TEMP/coverage-artifacts" -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 3
-
-        test ! -e "$RUNNER_TEMP/coverage-artifacts/bvt-coverage-compose-generation-123-1-attempt-1"
-
-        test "$(cat "$RUNNER_TEMP/coverage-selected/bvt-compose.out")" = new
-
-        jq -e ''.producers["bvt-coverage-compose"].attempt == 2 and .producers["bvt-coverage-pessimistic"].attempt == 1'' "$RUNNER_TEMP/coverage-selected-artifacts.json"
-
-        '
-    - id: missing_inputs
-      name: Select an unavailable required ID
-      env:
-        PREREQUISITES_READY: 'true'
-        COVERAGE_ARTIFACT_IDS: '["1", "${{ steps.pess.outputs[''artifact-id''] }}", "${{ steps.ut.outputs[''artifact-id''] }}"]'
-        UT_GROUP_RUNS: ''
-      run: "set -euo pipefail\nif [ \"${PREREQUISITES_READY}\" != 'true' ]; then\n  message='coverage merge blocked: a required producer did not\
-        \ publish a complete coverage profile; no coverage verdict was calculated'\n  echo \"::error::${message}\"\n  {\n    echo '### Coverage\
-        \ merge blocked'\n    echo ''\n    echo \"- ${message}.\"\n    echo '- Inspect the upstream producer summary and readable incident report\
-        \ for its terminal status, phase timing, progress heartbeat, and timeout reason; use the raw JSON artifact for detail.'\n  } >> \"$GITHUB_STEP_SUMMARY\"\
-        \n  exit 1\nfi\n# Older callers on the shared workflow still publish three profiles in this run.\nif [[ -z \"$COVERAGE_ARTIFACT_IDS\"\
-        \ && -z \"$UT_GROUP_RUNS\" ]]; then\n  exit 0\nfi\nif ! selected=$(jq -er --arg native \"$UT_GROUP_RUNS\" '\n  select(type == \"array\"\
-        \ and length == 3)\n  | if $native == \"\" then . else select(.[2] == \"\") | .[:2] end\n  | select((unique | length) == length and all(.[];\
-        \ type == \"string\" and test(\"^[1-9][0-9]*$\")))\n  | join(\",\")\n  ' <<< \"$COVERAGE_ARTIFACT_IDS\"); then\n  echo '::error::Missing\
-        \ or invalid coverage artifact IDs from the required producers'\n  exit 1\nfi\necho \"artifact_ids=$selected\" >> \"$GITHUB_OUTPUT\"\n"
-    - name: Recoverable test for unavailable archive
-      uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
-      with:
-        artifact-ids: ${{ steps.missing_inputs.outputs.artifact_ids }}
-        merge-multiple: false
-        path: ${{ runner.temp }}/missing-artifacts
-      id: download_missing
-      continue-on-error: true
-    - name: Require missing artifacts to block selection
-      env:
-        DOWNLOAD: ${{ steps.download_missing.outcome }}
-      run: "set -euo pipefail\nif [ \"$DOWNLOAD\" = success ]; then\n  if python3 CI/scripts/select_coverage_artifacts.py --input \"$RUNNER_TEMP/missing-artifacts\"\
-        \ --output \"$RUNNER_TEMP/invalid\" --manifest \"$RUNNER_TEMP/invalid.json\" --expected-generation 123-1; then\n    echo \"::error::An\
-        \ old archive should never replace the selected missing archive\"\n    exit 1\n  fi\nelse\n  test \"$DOWNLOAD\" = failure\nfi\necho \"\
-        Missing selected archive blocks Coverage even with an older Compose archive present\"\n"
-    - name: Exercise failure of the optional diagnostic upload
-      if: ${{ !cancelled() }}
-      continue-on-error: true
-      timeout-minutes: 2
-      uses: actions/upload-artifact@v7
-      with:
-        name: ut-coverage-combined-skips-${{ github.run_id }}-${{ github.run_attempt }}
-        path: ${{ runner.temp }}/combined-skip-manifest.json
-        if-no-files-found: error
-        retention-days: 7
-      id: diagnostic
-    - name: Require the diagnostic upload to be optional
-      env:
-        OUTCOME: ${{ steps.diagnostic.outcome }}
-        CONCLUSION: ${{ steps.diagnostic.conclusion }}
-      run: test "$OUTCOME" = failure && test "$CONCLUSION" = success
