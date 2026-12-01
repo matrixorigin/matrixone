@@ -927,7 +927,7 @@ func rewriteCloneStoredProcedureBodies(
 				srcDBName,
 				dstDBName,
 				lowerCaseTableNames,
-				false,
+				cloneSQLProcedureBody,
 			)
 			if err != nil {
 				return nil, err
@@ -990,7 +990,7 @@ func rewriteCloneSQLFunctionBody(
 ) (string, error) {
 	sql, nullOnNonFinite := function.DecodeSQLUdfBody(body)
 	rewritten, err := plan2.RewriteSQLUdfBodyPreservingArguments(sql, sqlMode, dstDBName, func(protected string) (string, error) {
-		return rewriteCloneSQLRoutineBody(ctx, protected, sqlMode, srcDBName, dstDBName, lowerCaseTableNames, true)
+		return rewriteCloneSQLRoutineBody(ctx, protected, sqlMode, srcDBName, dstDBName, lowerCaseTableNames, cloneSQLFunctionBody)
 	})
 	if err != nil {
 		return "", err
@@ -1001,6 +1001,14 @@ func rewriteCloneSQLFunctionBody(
 	return rewritten, nil
 }
 
+type cloneSQLBodyKind uint8
+
+const (
+	cloneSQLProcedureBody cloneSQLBodyKind = iota
+	cloneSQLFunctionBody
+	cloneStarlarkSQLLiteral
+)
+
 func rewriteCloneSQLRoutineBody(
 	ctx context.Context,
 	body string,
@@ -1008,25 +1016,13 @@ func rewriteCloneSQLRoutineBody(
 	srcDBName string,
 	dstDBName string,
 	lowerCaseTableNames int64,
-	isFunction bool,
-) (string, error) {
-	return rewriteCloneSQLBody(ctx, body, sqlMode, srcDBName, dstDBName, lowerCaseTableNames, false)
-}
-
-func rewriteCloneSQLBody(
-	ctx context.Context,
-	body string,
-	sqlMode string,
-	srcDBName string,
-	dstDBName string,
-	lowerCaseTableNames int64,
-	starlarkSQL bool,
+	kind cloneSQLBodyKind,
 ) (string, error) {
 	if srcDBName == "" || srcDBName == dstDBName {
 		return body, nil
 	}
 
-	stmts, parseAsExpression, err := parseCloneRoutineBody(ctx, body, sqlMode, lowerCaseTableNames, isFunction)
+	stmts, parseAsExpression, err := parseCloneRoutineBody(ctx, body, sqlMode, lowerCaseTableNames, kind == cloneSQLFunctionBody)
 	if err != nil {
 		if parseAsExpression {
 			return body, nil
@@ -1034,6 +1030,7 @@ func rewriteCloneSQLBody(
 		return "", err
 	}
 	defer freeStatements(stmts)
+	starlarkSQL := kind == cloneStarlarkSQLLiteral
 	if starlarkSQL && len(stmts) != 1 {
 		return "", moerr.NewNotSupported(ctx, "mo.sql requires a single SQL statement")
 	}

@@ -16,7 +16,10 @@ insert into db0.clone_probe values (1, 'source-v1');
 create procedure db0.p_clone_probe_sql() 'begin select v as answer from db0.clone_probe where id = 1; end';
 create procedure db0.p_clone_probe_starlark(out answer varchar) language 'starlark'
 $$
-rows, err = mo.sql("select v from db0.clone_probe where id = 1")
+# The clone preserves comments and rewrites the SQL inside the loop.
+while True:
+    rows, err = mo.sql("select v from db0.clone_probe where id = 1")
+    break
 out_answer = "ERR" if err != None else rows[0][0]
 $$;
 create procedure db0.p_clone_probe_starlark_lhs(out answer varchar) language 'starlark'
@@ -30,11 +33,17 @@ $$
 values = {}
 for values[mo.sql("update db0.clone_probe set v = 'clone-for' where id = 1")[1]] in [1]: pass
 $$;
+create procedure db0.p_clone_probe_starlark_shadowed(out answer int) language 'starlark'
+$$
+def add_one(mo):
+    return mo + 1
+out_answer = add_one(4) + dict(mo=42)["mo"]
+$$;
 set sql_mode = 'PIPES_AS_CONCAT';
 create procedure db0.p_clone_probe_starlark_literal(out answer varchar) language 'starlark'
 $$
-rows, err = mo.sql("""select concat(v, ':"x"'), 1 || 0 from db0.clone_probe where id = 1""")
-out_answer = "ERR" if err != None else rows[0][0] + ":" + rows[0][1]
+rows, err = mo.sql("""select concat(v, ':"x"'), 1 || 0, cast(_binary X'3132' as unsigned) from db0.clone_probe where id = 1""")
+out_answer = "ERR" if err != None else rows[0][0] + ":" + rows[0][1] + ":" + str(rows[0][2])
 $$;
 set sql_mode = default;
 
@@ -65,6 +74,7 @@ p_clone_probe_starlark
 p_clone_probe_starlark_for
 p_clone_probe_starlark_lhs
 p_clone_probe_starlark_literal
+p_clone_probe_starlark_shadowed
 p_double
 p_labeled_loop
 p_labeled_repeat
@@ -96,14 +106,18 @@ call db0_copy_0.p_clone_probe_starlark_lhs(@db0_clone_starlark_lhs);
 select @db0_clone_starlark_lhs;
 @db0_clone_starlark_lhs
 clone-v2
+call db0_copy_0.p_clone_probe_starlark_shadowed(@shadowed_mo);
+select @shadowed_mo;
+@shadowed_mo
+47
 call db0.p_clone_probe_starlark_literal(@src_literal);
 select @src_literal;
 @src_literal
-source-v2:"x":true
+source-v2:"x":true:12
 call db0_copy_0.p_clone_probe_starlark_literal(@clone_literal);
 select @clone_literal;
 @clone_literal
-clone-v2:"x":true
+clone-v2:"x":true:12
 call db0_copy_0.p_clone_probe_starlark_for();
 select v from db0.clone_probe where id = 1;
 v

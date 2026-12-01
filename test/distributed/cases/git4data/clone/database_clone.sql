@@ -23,7 +23,10 @@ insert into db0.clone_probe values (1, 'source-v1');
 create procedure db0.p_clone_probe_sql() 'begin select v as answer from db0.clone_probe where id = 1; end';
 create procedure db0.p_clone_probe_starlark(out answer varchar) language 'starlark'
 $$
-rows, err = mo.sql("select v from db0.clone_probe where id = 1")
+# The clone preserves comments and rewrites the SQL inside the loop.
+while True:
+    rows, err = mo.sql("select v from db0.clone_probe where id = 1")
+    break
 out_answer = "ERR" if err != None else rows[0][0]
 $$;
 create procedure db0.p_clone_probe_starlark_lhs(out answer varchar) language 'starlark'
@@ -37,12 +40,18 @@ $$
 values = {}
 for values[mo.sql("update db0.clone_probe set v = 'clone-for' where id = 1")[1]] in [1]: pass
 $$;
+create procedure db0.p_clone_probe_starlark_shadowed(out answer int) language 'starlark'
+$$
+def add_one(mo):
+    return mo + 1
+out_answer = add_one(4) + dict(mo=42)["mo"]
+$$;
 
 set sql_mode = 'PIPES_AS_CONCAT';
 create procedure db0.p_clone_probe_starlark_literal(out answer varchar) language 'starlark'
 $$
-rows, err = mo.sql("""select concat(v, ':"x"'), 1 || 0 from db0.clone_probe where id = 1""")
-out_answer = "ERR" if err != None else rows[0][0] + ":" + rows[0][1]
+rows, err = mo.sql("""select concat(v, ':"x"'), 1 || 0, cast(_binary X'3132' as unsigned) from db0.clone_probe where id = 1""")
+out_answer = "ERR" if err != None else rows[0][0] + ":" + rows[0][1] + ":" + str(rows[0][2])
 $$;
 set sql_mode = default;
 
@@ -71,6 +80,8 @@ call db0_copy_0.p_clone_probe_starlark(@db0_clone_starlark);
 select @db0_clone_starlark;
 call db0_copy_0.p_clone_probe_starlark_lhs(@db0_clone_starlark_lhs);
 select @db0_clone_starlark_lhs;
+call db0_copy_0.p_clone_probe_starlark_shadowed(@shadowed_mo);
+select @shadowed_mo;
 call db0.p_clone_probe_starlark_literal(@src_literal);
 select @src_literal;
 call db0_copy_0.p_clone_probe_starlark_literal(@clone_literal);

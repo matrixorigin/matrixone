@@ -767,7 +767,7 @@ func TestRewriteCloneRoutineBodiesPreserveOpaqueLanguagesAndRejectInvalidSQL(t *
 	})
 
 	t.Run("identity mapping does not parse the body", func(t *testing.T) {
-		body, err := rewriteCloneSQLRoutineBody(ctx, "not valid SQL", "", "source_db", "source_db", 1, false)
+		body, err := rewriteCloneSQLRoutineBody(ctx, "not valid SQL", "", "source_db", "source_db", 1, cloneSQLProcedureBody)
 		require.NoError(t, err)
 		require.Equal(t, "not valid SQL", body)
 	})
@@ -778,6 +778,7 @@ func TestRewriteCloneStarlarkProcedureBodies(t *testing.T) {
 		name: "p_source_reference",
 		lang: "starlark",
 		body: `def run():
+    # Preserve this comment when rewriting the loop body.
     while True:
         rows, err = mo.sql("select v, 'source_db' as marker from source_db.clone_probe where id = 1")
         break
@@ -793,6 +794,7 @@ out_o = run()
 	)
 	require.NoError(t, err)
 	require.Len(t, rewritten, 1)
+	require.Contains(t, rewritten[0].body, "# Preserve this comment when rewriting the loop body.")
 	require.Contains(t, rewritten[0].body, "`target_db`.`clone_probe`")
 	require.Contains(t, rewritten[0].body, "'source_db'")
 	require.Contains(t, rewritten[0].body, "other_db.control_t")
@@ -800,6 +802,7 @@ out_o = run()
 
 	// A clone must not rewrite unrelated Starlark just to normalize formatting.
 	require.Equal(t, `def run():
+    # Preserve this comment when rewriting the loop body.
     while True:
         rows, err = mo.sql("select v, 'source_db' as marker from source_db.clone_probe where id = 1")
         break
@@ -834,6 +837,16 @@ out_o = mo.quote(label) + "-ok"
 	require.NoError(t, err)
 	require.Len(t, rewritten, 1)
 	require.Equal(t, body, rewritten[0].body)
+}
+
+func TestRewriteCloneStarlarkProcedureBodiesUsesMoBinding(t *testing.T) {
+	const body = `def add_one(mo):
+    return mo + 1
+out_o = add_one(4) + dict(mo=42)["mo"]
+`
+	rewritten, err := rewriteCloneStarlarkProcedureBody(context.Background(), body, "source_db", "target_db", 1)
+	require.NoError(t, err)
+	require.Equal(t, body, rewritten)
 }
 
 func TestRewriteCloneStarlarkProcedureBodiesCoversAssignmentTargets(t *testing.T) {
@@ -942,6 +955,11 @@ rows, err = run_sql("select 1")
 			want: "direct member call",
 		},
 		{
+			name: "module used as a keyword value",
+			body: `modules = dict(mo=mo)`,
+			want: "direct member call",
+		},
+		{
 			name: "extra argument",
 			body: `rows, err = mo.sql("select 1", "extra")
 `,
@@ -990,9 +1008,9 @@ rows, err = run_sql("select 1")
 }
 
 func TestRewriteCloneStarlarkSQLPreservesQuotedProcedureNames(t *testing.T) {
-	rewritten, err := rewriteCloneSQLBody(
+	rewritten, err := rewriteCloneSQLRoutineBody(
 		context.Background(), "call `source_db`.`order`()",
-		"", "source_db", "target_db", 1, true,
+		"", "source_db", "target_db", 1, cloneStarlarkSQLLiteral,
 	)
 	require.NoError(t, err)
 	require.Equal(t, "call `target_db`.`order`()", rewritten)
@@ -1000,8 +1018,8 @@ func TestRewriteCloneStarlarkSQLPreservesQuotedProcedureNames(t *testing.T) {
 
 func TestRewriteCloneStarlarkSQLAllowsValueTableFunctions(t *testing.T) {
 	const query = "select * from generate_series(1, 2) as values_only"
-	rewritten, err := rewriteCloneSQLBody(
-		context.Background(), query, "", "source_db", "target_db", 1, true,
+	rewritten, err := rewriteCloneSQLRoutineBody(
+		context.Background(), query, "", "source_db", "target_db", 1, cloneStarlarkSQLLiteral,
 	)
 	require.NoError(t, err)
 	require.Equal(t, query, rewritten)

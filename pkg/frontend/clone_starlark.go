@@ -21,6 +21,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"go.starlark.net/resolve"
+	"go.starlark.net/starlark"
 	"go.starlark.net/syntax"
 )
 
@@ -49,9 +51,19 @@ func rewriteCloneStarlarkProcedureBody(
 	if srcDBName == "" || srcDBName == dstDBName {
 		return body, nil
 	}
-	file, err := matrixoneStarlarkFileOptions.Parse("", body, syntax.RetainComments)
+	// Use source positions to preserve the original comments. RetainComments
+	// would run the parser's comment walker, which does not handle while loops.
+	file, err := matrixoneStarlarkFileOptions.Parse("", body, 0)
 	if err != nil {
 		return "", moerr.NewInvalidInputf(ctx, "cannot parse cloned Starlark routine: %v", err)
+	}
+	// Resolve lexical bindings. Procedure arguments are injected at CALL time,
+	// so allow external names here. SQL procedure declarations reserve "mo"
+	// for the predeclared module.
+	if err := resolve.File(file, func(name string) bool {
+		return !starlark.Universe.Has(name)
+	}, starlark.Universe.Has); err != nil {
+		return "", moerr.NewInvalidInputf(ctx, "cannot resolve cloned Starlark routine: %v", err)
 	}
 
 	rewriter := cloneStarlarkBodyRewriter{
@@ -151,16 +163,16 @@ func (r *cloneStarlarkBodyRewriter) walkExpr(expr syntax.Expr, parentCall *synta
 
 	switch expr := expr.(type) {
 	case *syntax.Ident:
-		if expr.Name == "mo" {
+		if isStarlarkMoModule(expr) {
 			return r.unsupportedMoSQL(expr, "module may only be accessed through a direct member call")
 		}
 		return nil
 	case *syntax.Literal:
 		return nil
 	case *syntax.ListExpr:
-		return r.walkExprs(expr.List, nil)
+		return r.walkExprs(expr.List)
 	case *syntax.TupleExpr:
-		return r.walkExprs(expr.List, nil)
+		return r.walkExprs(expr.List)
 	case *syntax.ParenExpr:
 		return r.walkExpr(expr.X, nil)
 	case *syntax.CondExpr:
@@ -213,7 +225,7 @@ func (r *cloneStarlarkBodyRewriter) walkExpr(expr syntax.Expr, parentCall *synta
 		}
 		return nil
 	case *syntax.DictExpr:
-		return r.walkExprs(expr.List, nil)
+		return r.walkExprs(expr.List)
 	case *syntax.UnaryExpr:
 		return r.walkExpr(expr.X, nil)
 	case *syntax.BinaryExpr:
@@ -222,7 +234,7 @@ func (r *cloneStarlarkBodyRewriter) walkExpr(expr syntax.Expr, parentCall *synta
 		}
 		return r.walkExpr(expr.Y, nil)
 	case *syntax.DotExpr:
-		if ident, ok := expr.X.(*syntax.Ident); ok && ident.Name == "mo" {
+		if isStarlarkMoModule(expr.X) {
 			return nil
 		}
 		return r.walkExpr(expr.X, nil)
@@ -236,7 +248,10 @@ func (r *cloneStarlarkBodyRewriter) walkExpr(expr syntax.Expr, parentCall *synta
 			return err
 		}
 		for _, arg := range expr.Args {
-			if err := r.walkExpr(arg, expr); err != nil {
+			if keyword, ok := arg.(*syntax.BinaryExpr); ok && keyword.Op == syntax.EQ {
+				arg = keyword.Y
+			}
+			if err := r.walkExpr(arg, nil); err != nil {
 				return err
 			}
 		}
@@ -270,9 +285,9 @@ func (r *cloneStarlarkBodyRewriter) walkParam(param syntax.Expr) error {
 	}
 }
 
-func (r *cloneStarlarkBodyRewriter) walkExprs(exprs []syntax.Expr, parentCall *syntax.CallExpr) error {
+func (r *cloneStarlarkBodyRewriter) walkExprs(exprs []syntax.Expr) error {
 	for _, expr := range exprs {
-		if err := r.walkExpr(expr, parentCall); err != nil {
+		if err := r.walkExpr(expr, nil); err != nil {
 			return err
 		}
 	}
@@ -301,14 +316,14 @@ func (r *cloneStarlarkBodyRewriter) rewriteMoSQLCall(call *syntax.CallExpr) erro
 	}
 	// mo.sql calls BackgroundExec.Exec, which parses with the default
 	// SQL mode and permits a single statement.
-	rewritten, err := rewriteCloneSQLBody(
+	rewritten, err := rewriteCloneSQLRoutineBody(
 		r.ctx,
 		query,
 		"",
 		r.srcDBName,
 		r.dstDBName,
 		r.lowerCaseTableNames,
-		true,
+		cloneStarlarkSQLLiteral,
 	)
 	if err != nil {
 		return moerr.NewNotSupportedf(
@@ -346,13 +361,18 @@ func (r *cloneStarlarkBodyRewriter) unsupportedMoSQL(node syntax.Node, detail st
 	)
 }
 
-func isStarlarkMoSQL(expr syntax.Expr) bool {
-	dot, ok := expr.(*syntax.DotExpr)
-	if !ok {
+func isStarlarkMoModule(expr syntax.Expr) bool {
+	ident, ok := expr.(*syntax.Ident)
+	if !ok || ident.Name != "mo" {
 		return false
 	}
-	module, ok := dot.X.(*syntax.Ident)
-	return ok && module.Name == "mo" && dot.Name.Name == "sql"
+	binding, ok := ident.Binding.(*resolve.Binding)
+	return ok && binding.Scope == resolve.Predeclared
+}
+
+func isStarlarkMoSQL(expr syntax.Expr) bool {
+	dot, ok := expr.(*syntax.DotExpr)
+	return ok && dot.Name.Name == "sql" && isStarlarkMoModule(dot.X)
 }
 
 func isStarlarkMoSQLCall(call *syntax.CallExpr) bool {
