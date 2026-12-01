@@ -21,6 +21,8 @@ import (
 	"encoding/xml"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path"
 	"runtime"
@@ -1389,6 +1391,52 @@ func TestS3FSColdLockReadEligibility(t *testing.T) {
 		e := entry
 		mutate(&e)
 		require.False(t, check(e, 0), "%+v", e)
+	}
+}
+
+func TestS3FSColdLockReadUnexpectedEOF(t *testing.T) {
+	const end = 10 << 20
+	const size = 16
+	for _, sdk := range []string{"aws", "minio"} {
+		t.Run(sdk, func(t *testing.T) {
+			ctx := WithSmallExtentReads(t.Context())
+			cancelCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch path.Base(r.URL.Path) {
+				case "missing":
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(w, awsS3ErrorXML("NoSuchKey", "missing object"))
+				case "cancel":
+					cancel()
+					<-r.Context().Done()
+				default:
+					assert.Contains(t, []string{"bytes=10485760-10485775", "bytes=10485767-10485782"}, r.Header.Get("Range"))
+					w.Header().Set("Content-Range", "bytes */10485760")
+					w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+					_, _ = io.WriteString(w, awsS3ErrorXML("InvalidRange", "outside object"))
+				}
+			}))
+			defer server.Close()
+			fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: server.URL, IsMinio: sdk == "minio",
+				Bucket: "bucket", Region: "us-east-1", KeyID: "id", KeySecret: "secret", NoBucketValidation: true},
+				CacheConfig{MemoryCapacity: ptrTo[toml.ByteSize](1 << 20), DiskCapacity: ptrTo[toml.ByteSize](1 << 20),
+					DiskPath: ptrTo(t.TempDir())}, nil, false, false)
+			require.NoError(t, err)
+			defer fs.Close(ctx)
+			read := func(ctx context.Context, key string, off int64) error {
+				v := IOVector{FilePath: key, Entries: []IOEntry{{Offset: off, Size: size, ToCacheData: CacheOriginalData}}}
+				defer v.Release()
+				return fs.Read(ctx, &v)
+			}
+			for _, off := range []int64{end, end + 7} {
+				err := read(ctx, "object", off)
+				assert.True(t, moerr.IsMoErrCode(err, moerr.ErrUnexpectedEOF), "offset %d: %v", off, err)
+			}
+			err = read(ctx, "missing", end)
+			assert.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%v", err)
+			require.ErrorIs(t, read(cancelCtx, "cancel", end), context.Canceled)
+		})
 	}
 }
 
