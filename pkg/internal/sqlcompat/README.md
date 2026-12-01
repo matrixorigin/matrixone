@@ -33,7 +33,8 @@ encoder. This fixes its output independently of the compiler release. A change
 to that dependency must preserve the V2 encoder for released expressions.
 
 `UNCOMPRESS_V2` reads either stream to completion and returns the original
-bytes as a BLOB. Its input length and output length must agree. The separate
+bytes as a BLOB. It accepts up to 64 MiB of decoded data (the SQL BLOB limit).
+It returns NULL for a bad stream, a mismatched length, or trailing bytes. The separate
 reader preserves the meaning of existing 4.2 expressions using `UNCOMPRESS`,
 which can return NULL for valid multi-block streams. Both V2 functions propagate
 SQL NULL. The writer is selected once by the SQL function registry. Each vector

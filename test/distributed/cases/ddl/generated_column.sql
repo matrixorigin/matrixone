@@ -391,9 +391,9 @@ create table t43_case_key (id int primary key, s varchar(8), k varchar(16) gener
 insert into t43_case_key (id, s, `Ɤ`, `ɤ`) values (1, 'ɤ', 17, 18);
 select count(*) as compatible_rows from t43_case_key where k = 'C9A4' and not (s ilike 'Ɤ') and not regexp_like(s, '^Ɤ$', 'i') and `Ɤ` = 17 and `ɤ` = 18;
 
-create table t43_compressed (id int primary key, s varchar(160), packed varbinary(200) generated always as (compress(s)) stored);
+create table t43_compressed (id int primary key, s varchar(160), packed varbinary(200) generated always as (compress(s)) stored, packed_v2 varbinary(200) generated always as (compress_v2(s)) stored);
 insert into t43_compressed (id, s) values (1, ''), (2, repeat('A', 40)), (3, null), (4, repeat('xy', 60)), (5, 'finish');
-select count(*) as matching_rows from t43_compressed where (uncompress(packed) <=> s) and (id <> 2 or hex(packed) = '2800000072241200020000FFFF');
+select count(*) as matching_rows from t43_compressed where (uncompress(packed) <=> s) and (uncompress_v2(packed) <=> s) and (uncompress_v2(packed_v2) <=> s) and (id <> 2 or (hex(packed) = '2800000072241200020000FFFF' and hex(packed_v2) = concat('28000000002800D7FF', repeat('41', 40), '0300')));
 
 -- ============================================================
 -- 45. Cleanup

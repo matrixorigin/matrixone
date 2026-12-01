@@ -819,14 +819,17 @@ const (
 	// Recover a canonical ordinal from an ENUM's displayed bytes.
 	ENUM_DISPLAY_TO_INDEX = 568
 
+	CHECK_ASYNC_DATALINK_SOURCE = 599
+
 	// FIRST_ROW is an internal aggregate used to select one complete match.
 	FIRST_ROW = 637
 
+	COMPRESS_V2   = 638
+	UNCOMPRESS_V2 = 639
+
 	// FUNCTION_END_NUMBER is not a function, just a flag to record the max number of function.
 	// TODO: every one should put the new function id in front of this one if you want to make a new function.
-	CHECK_ASYNC_DATALINK_SOURCE = 599
-
-	FUNCTION_END_NUMBER = 638
+	FUNCTION_END_NUMBER = 640
 )
 
 // functionIdRegister is what function we have registered already.
@@ -999,7 +1002,9 @@ var functionIdRegister = map[string]int32{
 	"aes_encrypt":                    AES_ENCRYPT,
 	"addtime":                        ADDTIME,
 	"compress":                       COMPRESS,
+	"compress_v2":                    COMPRESS_V2,
 	"uncompress":                     UNCOMPRESS,
+	"uncompress_v2":                  UNCOMPRESS_V2,
 	"uncompressed_length":            UNCOMPRESSED_LENGTH,
 	"random_bytes":                   RANDOM_BYTES,
 	"validate_password_strength":     VALIDATE_PASSWORD_STRENGTH,
