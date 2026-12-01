@@ -238,6 +238,7 @@ func TestPrepareIvfIndexContext_ArgsNotFound(t *testing.T) {
 	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true), false, true)
 
 	scanNode := &plan.Node{
+		BindingTags: []int32{0},
 		TableDef: &plan.TableDef{
 			Name: "test_table",
 			Name2ColIndex: map[string]int32{
@@ -248,7 +249,8 @@ func TestPrepareIvfIndexContext_ArgsNotFound(t *testing.T) {
 				{
 					Name: "vec_col",
 					Typ: plan.Type{
-						Id: int32(types.T_array_float32),
+						Id:          int32(types.T_array_float32),
+						NotNullable: true,
 					},
 				},
 				{
@@ -314,6 +316,7 @@ func TestPrepareIvfIndexContext_ResolveVariableError_IvfThreads(t *testing.T) {
 	builder := NewQueryBuilder(plan.Query_SELECT, mockCtx, false, true)
 
 	scanNode := &plan.Node{
+		BindingTags: []int32{0},
 		TableDef: &plan.TableDef{
 			Name: "test_table",
 			Name2ColIndex: map[string]int32{
@@ -398,6 +401,7 @@ func TestPrepareIvfIndexContext_ResolveVariableError_ProbeLimit(t *testing.T) {
 	builder := NewQueryBuilder(plan.Query_SELECT, mockCtx, false, true)
 
 	scanNode := &plan.Node{
+		BindingTags: []int32{0},
 		TableDef: &plan.TableDef{
 			Name: "test_table",
 			Name2ColIndex: map[string]int32{
@@ -482,6 +486,7 @@ func TestPrepareIvfIndexContext_ProbeLimitNotInt64(t *testing.T) {
 	builder := NewQueryBuilder(plan.Query_SELECT, mockCtx, false, true)
 
 	scanNode := &plan.Node{
+		BindingTags: []int32{0},
 		TableDef: &plan.TableDef{
 			Name: "test_table",
 			Name2ColIndex: map[string]int32{
@@ -566,6 +571,7 @@ func TestPrepareIvfIndexContext_Success(t *testing.T) {
 	builder := NewQueryBuilder(plan.Query_SELECT, mockCtx, false, true)
 
 	scanNode := &plan.Node{
+		BindingTags: []int32{0},
 		TableDef: &plan.TableDef{
 			Name: "test_table",
 			Name2ColIndex: map[string]int32{
@@ -729,6 +735,7 @@ func TestPrepareIvfIndexContext_AdaptiveNprobe(t *testing.T) {
 	builder := NewQueryBuilder(plan.Query_SELECT, mockCtx, false, true)
 
 	scanNode := &plan.Node{
+		BindingTags: []int32{0},
 		TableDef: &plan.TableDef{
 			Name: "test_table",
 			Name2ColIndex: map[string]int32{

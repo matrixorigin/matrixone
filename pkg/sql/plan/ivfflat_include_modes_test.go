@@ -242,6 +242,63 @@ func TestIvfOrdinarySortRequiresNullCoverage(t *testing.T) {
 	}
 }
 
+func TestIvfOrdinarySortBindsBothDistanceOperands(t *testing.T) {
+	nullProbe := &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}}}
+	param := &plan.Expr{Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 0}}}
+	variable := &plan.Expr{Expr: &plan.Expr_V{V: &plan.VarRef{Name: "needle"}}}
+	runtimeLiteral := &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{
+		Value: &plan.Literal_VecVal{VecVal: "[1,1,1]"},
+		Src:   variable,
+	}}}
+	for _, tc := range []struct {
+		name         string
+		probe        *plan.Expr
+		otherBinding bool
+		explicitRank bool
+		wantIVF      bool
+	}{
+		{name: "non-null literal", wantIVF: true},
+		{name: "typed NULL", probe: nullProbe},
+		{name: "unbound parameter", probe: param},
+		{name: "session variable", probe: variable},
+		{name: "runtime-sourced literal", probe: runtimeLiteral},
+		{name: "explicit nprobe with a parameter", probe: param, explicitRank: true, wantIVF: true},
+		{name: "same position on another input", otherBinding: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builder, _, scan, scanID, index := newIvfIncludeModeTestBuilder(t)
+			scan.TableDef.Cols[1].Typ.NotNullable = true
+			vc := newIvfIncludeModeVectorSortContext(scan, scanID, "", 0)
+			vc.rankOption = nil
+			if tc.explicitRank {
+				vc.rankOption = &plan.RankOption{Nprobe: 1}
+			}
+			args := vc.distFnExpr.Args
+			args[0].Typ = scan.TableDef.Cols[1].Typ
+			if tc.probe != nil {
+				args[1].Expr = DeepCopyExpr(tc.probe).Expr
+			}
+			if tc.otherBinding {
+				args[0].GetCol().RelPos = builder.genNewBindTag()
+			}
+			// Exercise the commuted form and detect type changes as well as swaps.
+			args[1].Typ.Width = 3
+			args[0], args[1] = args[1], args[0]
+			before := DeepCopyExprList(args)
+			pluginCtx, pluginIndex := toPlanplugin(vc, index)
+			applicable, err := builder.CanApplyIvfflat(pluginCtx, pluginIndex)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantIVF, applicable)
+			require.Equal(t, before, vc.distFnExpr.Args)
+
+			_, err = builder.applyIndicesForSortUsingIvfflat(scanID, vc, index, nil, nil)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantIVF, findIvfTableFunctionNode(builder, vc.projNode.Children[0]) != nil)
+			require.Equal(t, before, vc.distFnExpr.Args)
+		})
+	}
+}
+
 func TestEnsureIvfIncludeSearchRoundLimitAtLeastK(t *testing.T) {
 	k := makePlan2Uint64ConstExprWithType(5)
 	require.Equal(t, uint64(5), ensureIvfIncludeSearchRoundLimitAtLeastK(0, k))

@@ -1202,32 +1202,40 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 	if len(idxDef.Parts) == 0 {
 		return nil, nil
 	}
-	keyPart := idxDef.Parts[0]
 	scanNode := vecCtx.scanNode
-	partPos, ok := scanNode.TableDef.Name2ColIndex[keyPart]
+	if scanNode == nil || scanNode.TableDef == nil || len(scanNode.BindingTags) != 1 || len(vecCtx.distFnExpr.Args) != 2 {
+		return nil, nil
+	}
+	partPos, ok := scanNode.TableDef.Name2ColIndex[idxDef.Parts[0]]
 	if !ok || partPos < 0 || int(partPos) >= len(scanNode.TableDef.Cols) || scanNode.TableDef.Cols[partPos] == nil {
 		return nil, nil
 	}
-	var vecLitArg *plan.Expr
-	var found bool
-	if vecCtx.vecArgExpr != nil {
-		_, vecLitArg, found = builder.getArgsFromDistFnForJoin(
-			vecCtx.distFnExpr,
-			partPos,
-			vecCtx.scanNode.BindingTags[0],
-		)
-	} else {
-		_, vecLitArg, found = builder.getArgsFromDistFn(vecCtx.distFnExpr, partPos)
-	}
-	if !found {
+	scanTag := scanNode.BindingTags[0]
+	partType := scanNode.TableDef.Cols[partPos].Typ
+	ordinarySort := vecCtx.rankOption == nil
+	// IVF search omits NULL distances, but an ordinary SQL sort can rank them.
+	if ordinarySort && !partType.NotNullable && !filterListHasIsNotNullOnCol(scanNode.FilterList, scanTag, partPos) {
 		return nil, nil
 	}
 
-	partType := scanNode.TableDef.Cols[partPos].Typ
-	// IVF search omits NULL distances, but an ordinary SQL sort can rank them.
-	// Retain the relational plan unless the indexed scan proves they are absent.
-	if vecCtx.rankOption == nil && !partType.NotNullable {
-		if len(scanNode.BindingTags) != 1 || !filterListHasIsNotNullOnCol(scanNode.FilterList, scanNode.BindingTags[0], partPos) {
+	// Matching folds and retypes the probe. The relational expression is still
+	// needed if this index is declined, including during the applicability check.
+	distFn := &plan.Function{Func: vecCtx.distFnExpr.Func, Args: DeepCopyExprList(vecCtx.distFnExpr.Args)}
+	var keyArg, vecLitArg *plan.Expr
+	var found bool
+	if vecCtx.vecArgExpr != nil {
+		keyArg, vecLitArg, found = builder.getArgsFromDistFnForJoin(distFn, partPos, scanTag)
+	} else {
+		keyArg, vecLitArg, found = builder.getArgsFromDistFn(distFn, partPos)
+	}
+	if !found || !exprIsCol(keyArg, scanTag, partPos) {
+		return nil, nil
+	}
+	if ordinarySort && vecCtx.vecArgExpr == nil {
+		// A NULL probe gives every row a NULL SQL distance. Parameters and
+		// runtime-sourced literals can change between executions of a cached plan.
+		lit := vecLitArg.GetLit()
+		if lit == nil || lit.Isnull || lit.Src != nil {
 			return nil, nil
 		}
 	}
