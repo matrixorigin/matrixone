@@ -97,7 +97,12 @@ func TestForcedMultiCNDeleteAndInsertIgnore(t *testing.T) {
 		execSQLDB(t, ctx, db, "insert into forced_src values (31),(31),(31),(31)")
 		execSQLDB(t, ctx, db, "create table forced_dst (b bit(4))")
 		execSQLDB(t, ctx, db, "create table forced_top_src (id bigint, k bigint, payload varchar(64))")
-		execSQLDB(t, ctx, db, "insert into forced_top_src select result, 99999-result, repeat('x',64) from generate_series(0,99999) g")
+		// Keep four source blocks so the remote gather still has real input
+		// on both workers.
+		const topSourceRows = 32 * 1024
+		execSQLDB(t, ctx, db, fmt.Sprintf(
+			"insert into forced_top_src select result, %d-result, repeat('x',64) from generate_series(0,%d) g",
+			topSourceRows-1, topSourceRows-1))
 
 		// Force only the operations under test. Applying this process-wide test
 		// hook to fixture DDL would exercise an unrelated execution path and can
@@ -124,7 +129,7 @@ func TestForcedMultiCNDeleteAndInsertIgnore(t *testing.T) {
 				var payload string
 				require.NoError(t, rows.Scan(&id, &key, &payload))
 				require.Equal(t, int64(count), key)
-				require.Equal(t, int64(99999-count), id)
+				require.Equal(t, int64(topSourceRows-1-count), id)
 				require.Equal(t, strings.Repeat("x", 64), payload)
 				count++
 			}

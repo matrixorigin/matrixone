@@ -51,10 +51,13 @@ func TestLikePrefixIndex(t *testing.T) {
 		// case-insensitive collation keeps the folding LIKE predicate (issue
 		// #31175, covered by TestLikePrefixCaseInsensitiveKeepsFoldedPredicate).
 		exec("create table t(id int primary key, name varchar(40) collate utf8mb4_bin, payload varchar(80), key ix(name),key ix_multi(name,payload))")
-		for i, value := range []any{"abc", "abcd", "abc_def", "abc%def", "abd", "ab", "", "中文", "中文尾", "ab\x00c", nil, "\x7f", "\x7fa", "\x80", "\xc2\x80"} {
-			_, err := conn.ExecContext(ctx, "insert into t values(?,?,?)", i, value, "payload")
-			require.NoError(t, err)
+		names := []any{"abc", "abcd", "abc_def", "abc%def", "abd", "ab", "", "中文", "中文尾", "ab\x00c", nil, "\x7f", "\x7fa", "\x80", "\xc2\x80"}
+		args := make([]any, 0, 3*len(names))
+		for i, name := range names {
+			args = append(args, i, name, "payload")
 		}
+		_, err = conn.ExecContext(ctx, "insert into t values "+strings.Repeat("(?,?,?),", len(names)-1)+"(?,?,?)", args...)
+		require.NoError(t, err)
 		explain := func(query string) string {
 			t.Helper()
 			rows, err := conn.QueryContext(ctx, "explain "+query)

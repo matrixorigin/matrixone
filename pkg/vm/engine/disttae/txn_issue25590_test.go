@@ -3794,7 +3794,6 @@ func TestIssue25590DrainBudgetBoundsTheLadder(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { pool.Release() })
 
-	ctx := context.Background()
 	failFS := issue25590SwapProcSharedFS(t, txn)
 	txn.engine.fs = failFS
 	require.NoError(t, txn.engine.ResetGCWorkerPool(pool))
@@ -3807,33 +3806,37 @@ func TestIssue25590DrainBudgetBoundsTheLadder(t *testing.T) {
 
 	prodBudget := unpublishedPendingDrainBudget
 	issue25590WithCleanupKnob(t, &unpublishedPendingDrainBudget, 100*time.Millisecond)
-	// The stall resolves well after the budget already aborts the
-	// ladder's first attempt - a context-less drain would stay parked
-	// until then and collect the file, the budget owns the return.
+	// Keep the storage call blocked until the budget ends the actual drain.
+	// Waiting for its join handle proves that release cannot have ended it.
 	release := failFS.armDeleteBlock()
-	stall := time.AfterFunc(4*time.Second, release)
-	t.Cleanup(func() { stall.Stop(); release() })
+	waitForDrain := func(timeout time.Duration) bool {
+		pending := &txn.engine.unpublishedPending
+		pending.mu.Lock()
+		idle := pending.drainIdle
+		pending.mu.Unlock()
+		if idle == nil {
+			return true
+		}
+		select {
+		case <-idle:
+			return true
+		case <-time.After(timeout):
+			return false
+		}
+	}
+	t.Cleanup(func() {
+		release()
+		txn.engine.cancelUnpublishedPendingDrains()
+		if !waitForDrain(10 * time.Second) {
+			t.Error("cleanup drain did not stop before restoring the budget")
+		}
+	})
 	txn.engine.enqueueUnpublishedPending([]string{orphanPath})
-
-	// The ladder's first deletion parks on the stall, the budget aborts
-	// it, and no further round runs: one parked call, the file still on
-	// storage, the name still owned by the queue - and that state is
-	// stable well past the moment the stall resolves.
-	require.Eventually(t, func() bool {
-		txn.engine.unpublishedPending.mu.Lock()
-		defer txn.engine.unpublishedPending.mu.Unlock()
-		return len(txn.engine.unpublishedPending.names) == 1
-	}, 3*time.Second, 20*time.Millisecond,
-		"the queued name survives the budget-spent ladder")
-	require.Eventually(t, func() bool {
-		return failFS.blockedDeleteCalls() == 1
-	}, 3*time.Second, 10*time.Millisecond,
-		"the ladder's first deletion parks inside the stall before the budget aborts it")
-	require.Never(t, func() bool {
-		_, statErr := failFS.StatFile(ctx, orphanPath)
-		return failFS.blockedDeleteCalls() != 1 || moerr.IsMoErrCode(statErr, moerr.ErrFileNotFound)
-	}, 6*time.Second, 50*time.Millisecond,
-		"the budget-spent ladder must make exactly one parked attempt and never collect the stalled file")
+	require.True(t, waitForDrain(3*time.Second), "the budget must end the drain while deletion is blocked")
+	require.Equal(t, 1, failFS.blockedDeleteCalls())
+	require.Zero(t, failFS.deleteCallCount())
+	require.Equal(t, []string{orphanPath}, issue25590QueuedNames(txn.engine))
+	issue25590RequireKept(t, failFS.FileService, orphanPath, "the timed out deletion must leave the queued file on storage")
 
 	// The stall ends and the next drain - scheduled through a real
 	// enqueue - collects everything through the now-unblocked storage.
@@ -3846,21 +3849,10 @@ func TestIssue25590DrainBudgetBoundsTheLadder(t *testing.T) {
 	laterOrphan := unique + "-2001"
 	issue25590WriteRawFile(t, failFS.FileService, laterOrphan)
 	txn.engine.enqueueUnpublishedPending([]string{laterOrphan})
-	require.Eventually(t, func() bool {
-		_, errA := failFS.StatFile(ctx, orphanPath)
-		_, errB := failFS.StatFile(ctx, laterOrphan)
-		return moerr.IsMoErrCode(errA, moerr.ErrFileNotFound) &&
-			moerr.IsMoErrCode(errB, moerr.ErrFileNotFound)
-	}, 10*time.Second, 20*time.Millisecond,
-		"the drain after the stall collects both objects through one healthy deletion")
-	// The file system can observe both deletions a few microseconds before
-	// the helper's retire-filter empties the queue under the mutex: a
-	// successful drain must still be ABLE to reach the empty queue, never
-	// instantly BE there - so wait for the retirement, not a moment.
-	require.Eventually(t, func() bool {
-		return len(issue25590QueuedNames(txn.engine)) == 0
-	}, 5*time.Second, 5*time.Millisecond,
-		"a successful drain empties the queue")
+	require.True(t, waitForDrain(10*time.Second), "the recovery drain must finish")
+	issue25590RequireGone(t, failFS.FileService, orphanPath, "the orphan from the timed out drain")
+	issue25590RequireGone(t, failFS.FileService, laterOrphan, "the orphan from the new enqueue")
+	require.Empty(t, issue25590QueuedNames(txn.engine), "the recovered batch must retire both names")
 	require.Equal(t, 1, failFS.deleteCallCount(),
 		"exactly one deletion reached the storage - the recovered batch")
 	require.Equal(t, 2, failFS.blockedDeleteCalls(),
@@ -5588,6 +5580,7 @@ func TestIssue25590CloseWaitsForParkedOrphanHandoff(t *testing.T) {
 	// Park the terminal handoff exactly inside the round-15 window.
 	hookHit := make(chan struct{})
 	resumeHandoff := make(chan struct{})
+	resume := sync.OnceFunc(func() { close(resumeHandoff) })
 	orphanHandoffAfterClear = func() {
 		close(hookHit)
 		<-resumeHandoff
@@ -5607,9 +5600,37 @@ func TestIssue25590CloseWaitsForParkedOrphanHandoff(t *testing.T) {
 	require.Equal(t, int64(1), liveBefore,
 		"the failed publication's orphan is live-accounted before the transfer")
 
-	rollbackDone := make(chan error, 1)
-	go func() { rollbackDone <- txn.Rollback(ctx) }()
-	<-hookHit
+	wait := func(done <-chan struct{}, operation string) bool {
+		t.Helper()
+		select {
+		case <-done:
+			return true
+		case <-time.After(15 * time.Second):
+			t.Errorf("%s did not finish", operation)
+			return false
+		}
+	}
+	rollbackDone := make(chan struct{})
+	var rollbackErr error
+	go func() {
+		rollbackErr = txn.Rollback(ctx)
+		close(rollbackDone)
+	}()
+	var closeDone chan struct{}
+	defer func() {
+		resume()
+		wait(rollbackDone, "rollback cleanup")
+		if closeDone != nil {
+			wait(closeDone, "engine close cleanup")
+		}
+	}()
+	select {
+	case <-hookHit:
+	case <-rollbackDone:
+		t.Fatalf("rollback returned before parking the orphan transfer: %v", rollbackErr)
+	case <-time.After(5 * time.Second):
+		t.Fatal("rollback did not reach the orphan transfer")
+	}
 
 	// Mid-window: the names left the transaction's list and reached no
 	// owner. Round 16 makes the parked transfer HOLD the queue mutex
@@ -5637,25 +5658,31 @@ func TestIssue25590CloseWaitsForParkedOrphanHandoff(t *testing.T) {
 	// teardown - let alone run the pre-release drain join or observe an
 	// empty queue. The pool therefore stays unreleased, and Close
 	// un-returned, for as long as the transfer is parked mid-window.
-	closeReturned := make(chan error, 1)
-	go func() { closeReturned <- e.Close() }()
-	require.Never(t, pool.IsClosed, 2*time.Second, 5*time.Millisecond,
-		"Close cannot release its pool behind a parked mid-window transfer: it waits behind the window's queue mutex before its first queue-side step")
+	closeDone = make(chan struct{})
+	var closeErr error
+	go func() {
+		closeErr = e.Close()
+		close(closeDone)
+	}()
+	require.Eventually(t, e.dynamicCtx.closed.Load, 5*time.Second, 5*time.Millisecond,
+		"Close must start while the orphan transfer is parked")
 	select {
-	case closeErr := <-closeReturned:
-		t.Fatalf("round-15 finding 2: Close concluded while a transaction-owned orphan transfer was still parked mid-window: %v", closeErr)
+	case <-closeDone:
+		t.Fatalf("Close concluded while a transaction-owned orphan transfer was parked: %v", closeErr)
 	case <-time.After(2 * time.Second):
 	}
+	require.False(t, pool.IsClosed(), "Close cannot release the pool while the transfer holds the queue mutex")
 
 	// Resume the handoff INSIDE the shutdown budget: the enqueue makes
 	// the names visible, the scheduling on the closed engine refuses and
 	// leaves them queued, the registration drops, and Close's own final
 	// drain collects — the physical deletion happens before Close
 	// returns, on storage that was healthy the whole time.
-	close(resumeHandoff)
-	require.NoError(t, <-rollbackDone,
-		"the resumed rollback completed its handoff and returned")
-	closeErr := <-closeReturned
+	resume()
+	if !wait(rollbackDone, "resumed rollback") || !wait(closeDone, "engine close") {
+		return
+	}
+	require.NoError(t, rollbackErr, "the resumed rollback completed its handoff and returned")
 	require.NoError(t, closeErr,
 		"Close concluded only after the resumed orphan transfer was collected")
 	require.Empty(t, issue25590QueuedNames(e),
