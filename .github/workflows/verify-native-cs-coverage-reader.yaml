@@ -44,8 +44,12 @@ jobs:
           [[ "$lease" -ef "/dev/fd/$proxy_fd" ]]
 
           scratch=$(mktemp -d "$RUNNER_TEMP/coverage-probe.XXXXXXXX")
-          trap 'rm -rf -- "$scratch"' EXIT
           export GOMODCACHE="$scratch/gomodcache"
+          cleanup() {
+            "$baked_go" clean -modcache
+            rm -rf -- "$scratch"
+          }
+          trap cleanup EXIT
           export GOPROXY="file://$root/$GENERATION"
           export GONOPROXY=none
 
