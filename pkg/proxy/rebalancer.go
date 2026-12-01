@@ -145,11 +145,6 @@ func (r *rebalancer) run(ctx context.Context) {
 	}
 }
 
-// doRebalance do the real rebalance work by tenants.
-func (r *rebalancer) doRebalance() {
-	r.doRebalanceContext(context.Background())
-}
-
 func (r *rebalancer) doRebalanceContext(ctx context.Context) {
 	// Re-balance is disabled, nothing to do.
 	if r.disabled {
@@ -162,10 +157,6 @@ func (r *rebalancer) doRebalanceContext(ctx context.Context) {
 		}
 		r.rebalanceByHashContext(ctx, h)
 	}
-}
-
-func (r *rebalancer) rebalanceByHash(hash LabelHash) {
-	r.rebalanceByHashContext(context.Background(), hash)
 }
 
 func (r *rebalancer) rebalanceByHashContext(ctx context.Context, hash LabelHash) {
