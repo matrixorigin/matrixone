@@ -1377,23 +1377,38 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 		}
 	}
 
-	lastNodeID, selectNodeTag, selectNode, err = builder.appendUpdateForeignKeyChecks(
-		bindCtx,
-		dmlCtx,
-		lastNodeID,
-		selectNodeTag,
-		selectNode,
-		oldColName2Idx,
-		newColName2Idx,
-		targetRowNumberPos,
-		targetBranchActivePos,
-		physicalTargetActivePos,
-		deferRepeatedPhysicalTargetMerge,
-	)
-	if err != nil {
-		return 0, err
+	// IGNORE can discard a candidate at a primary or unique key check.
+	// Its old and new images must reach FK planning only after those checks.
+	fkAfterDedup := false
+	if stmt.Ignore && len(dmlCtx.tableDefs) == 1 && mayDependOnForeignKeys {
+		fkAfterDedup, err = IsForeignKeyChecksEnabled(builder.compCtx)
+		if err != nil {
+			return 0, err
+		}
+	}
+	appendForeignKeyChecks := func() error {
+		var checkErr error
+		lastNodeID, selectNodeTag, selectNode, checkErr = builder.appendUpdateForeignKeyChecks(
+			bindCtx,
+			dmlCtx,
+			lastNodeID,
+			selectNodeTag,
+			selectNode,
+			oldColName2Idx,
+			newColName2Idx,
+			targetRowNumberPos,
+			targetBranchActivePos,
+			physicalTargetActivePos,
+			deferRepeatedPhysicalTargetMerge,
+		)
+		return checkErr
 	}
 
+	if !fkAfterDedup {
+		if err := appendForeignKeyChecks(); err != nil {
+			return 0, err
+		}
+	}
 	if stmt.HasReturning() {
 		tableDef := dmlCtx.tableDefs[0]
 		alias := dmlCtx.aliases[0]
@@ -1482,6 +1497,13 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 			BindingTags: []int32{newProjTag},
 		}
 		lastNodeID = builder.appendNode(newProjNode, bindCtx)
+		var acceptingJoins []*plan.Node
+		appendDedupJoin := func(node *plan.Node) {
+			lastNodeID = builder.appendNode(node, bindCtx)
+			if fkAfterDedup {
+				acceptingJoins = append(acceptingJoins, node)
+			}
+		}
 
 		makeUpdateIndexPartExpr := func(colPos int32, partName string, prefixLengths map[string]int) (*plan.Expr, error) {
 			partName = catalog.ResolveAlias(partName)
@@ -1678,7 +1700,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 					},
 				}
 
-				lastNodeID = builder.appendNode(dedupJoinNode, bindCtx)
+				appendDedupJoin(dedupJoinNode)
 			}
 
 			idxScanNodes[i] = make([]*plan.Node, len(tableDef.Indexes))
@@ -1936,12 +1958,26 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 					},
 				}
 
-				lastNodeID = builder.appendNode(dedupJoinNode, bindCtx)
+				appendDedupJoin(dedupJoinNode)
 			}
 		}
 
 		selectNodeTag = newProjTag
 		selectNode = newProjNode
+		// Every DEDUP emits the same candidate columns as its right child.
+		// Build the projection after all composite key columns are attached.
+		for _, join := range acceptingJoins {
+			join.ProjectList = make([]*plan.Expr, len(newProjNode.ProjectList))
+			for i, expr := range newProjNode.ProjectList {
+				join.ProjectList[i] = GetColExpr(expr.Typ, newProjTag, int32(i))
+			}
+			selectNode = join
+		}
+	}
+	if fkAfterDedup {
+		if err := appendForeignKeyChecks(); err != nil {
+			return 0, err
+		}
 	}
 
 	if deferRepeatedPhysicalTargetMerge {
