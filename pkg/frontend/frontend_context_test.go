@@ -279,14 +279,17 @@ func TestBuildPlanWithStatsRestoresNestedPlanningScope(t *testing.T) {
 	ses := newTestSession(t, gomock.NewController(t))
 	defer ses.Close()
 	callerCounters := new(perfcounter.CounterSet)
-	original := perfcounter.AttachBuildPlanMarkKey(defines.AttachAccountId(t.Context(), 0), callerCounters)
+	original := perfcounter.AttachBuildPlanMarkKey(defines.AttachAccountId(t.Context(), 2), callerCounters)
 	compiler := ses.GetTxnCompileCtx()
 	compiler.SetExecCtx(&ExecCtx{reqCtx: original, ses: ses, proc: ses.proc})
 	for _, tc := range []struct {
-		name  string
-		cause error
-	}{{name: "success"}, {name: "nested failure", cause: fmt.Errorf("nested planning failed")}} {
+		name    string
+		cause   error
+		rewrite bool
+	}{{name: "success"}, {name: "nested failure", cause: fmt.Errorf("nested planning failed")},
+		{name: "catalog rewrite", rewrite: true}, {name: "failed catalog rewrite", rewrite: true, cause: fmt.Errorf("rewrite failed")}} {
 		t.Run(tc.name, func(t *testing.T) {
+			compiler.SetContext(original)
 			_, err := buildPlanWithStats(original, nil, compiler, func() (*plan.Plan, error) {
 				outerContext := compiler.GetContext()
 				outerCounters := outerContext.Value(perfcounter.BuildPlanMarkKey{}).(*perfcounter.CounterSet)
@@ -295,17 +298,33 @@ func TestBuildPlanWithStatsRestoresNestedPlanningScope(t *testing.T) {
 					nestedCounters := compiler.GetContext().Value(perfcounter.BuildPlanMarkKey{}).(*perfcounter.CounterSet)
 					require.NotSame(t, outerCounters, nestedCounters)
 					nestedCounters.FileService.S3.Get.Add(3)
+					if tc.rewrite {
+						compiler.SetContext(defines.AttachAccountId(compiler.GetContext(), 0))
+					}
 					return nil, tc.cause
 				})
 				require.ErrorIs(t, nestedErr, tc.cause)
-				require.Same(t, outerContext, compiler.GetContext())
+				if tc.rewrite {
+					account, accountErr := defines.GetAccountId(compiler.GetContext())
+					require.NoError(t, accountErr)
+					require.Equal(t, uint32(0), account)
+					require.Same(t, outerCounters, compiler.GetContext().Value(perfcounter.BuildPlanMarkKey{}))
+				} else {
+					require.Same(t, outerContext, compiler.GetContext())
+				}
 				compiler.GetContext().Value(perfcounter.BuildPlanMarkKey{}).(*perfcounter.CounterSet).FileService.S3.Head.Add(2)
 				require.Equal(t, int64(2), outerCounters.FileService.S3.Head.Load())
 				require.Zero(t, callerCounters.FileService.S3.Head.Load())
 				return nil, nestedErr
 			})
 			require.ErrorIs(t, err, tc.cause)
-			require.Same(t, original, compiler.GetContext())
+			if tc.rewrite {
+				account, accountErr := defines.GetAccountId(compiler.GetContext())
+				require.NoError(t, accountErr)
+				require.Equal(t, uint32(0), account)
+			} else {
+				require.Same(t, original, compiler.GetContext())
+			}
 			require.Same(t, callerCounters, compiler.GetContext().Value(perfcounter.BuildPlanMarkKey{}))
 		})
 	}
