@@ -222,14 +222,14 @@ func (h *roomWaiters) Pop() any {
 }
 
 // newObjectStorageServer returns a server of raw with room for capacity requests, at
-// least 1, half of it and at least 1 for background requests.
+// least 1, half of it, rounded down, for background requests.
 func newObjectStorageServer(raw ObjectStorage, capacity int) *objectStorageServer {
 	g := &objectStorageServer{raw: raw, closedCh: make(chan struct{})}
 	for op, name := range opNames {
 		g.ops[op] = metric.FSObjectStorageOperations.WithLabelValues("s3", name)
 	}
 	g.capacity = max(capacity, 1)
-	g.backgroundMax = max(g.capacity/2, 1)
+	g.backgroundMax = g.capacity / 2
 	g.setName("")
 	return g
 }

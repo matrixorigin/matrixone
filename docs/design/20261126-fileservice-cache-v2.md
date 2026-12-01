@@ -133,7 +133,8 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
   noted.
 - **Room.** At most min(`max-conns-per-host`, `concurrency`) requests run at once; they
   default to 128 and 1024, so the room is 128 when neither is set. The server itself has
-  no floor: its room is at least 1, half of it and at least 1 for background requests.
+  no floor: its room is at least 1, half of it, rounded down, for background requests;
+  with a room of 1 a background request runs only once promoted to foreground.
   The configured settings have a floor of 64: a setting below 64 is rejected, and when
   one process runs several services (a launch with CN, TN and log services), the room is
   divided among them, never below 64; no upper bound. The pool holds as many connections
@@ -302,8 +303,7 @@ So nothing waits in a cycle, whatever callers do.
   `max-conns-per-host` or `concurrency` given in a SQL file path's options (`s3-opts`)
   caps the requests of each file service made for that path, as on main, not of the
   whole query; any value from 1 up to the configured `max-conns-per-host` is the room of
-  that file service's server, and a larger one is rejected. Such a file service has no
-  cache, so it makes no background requests; a room of 1 serves only foreground ones.
+  that file service's server, and a larger one is rejected.
 - **Removals of one path are queued once.** A removal of a path already queued for the
   same reason (evict, reindex, repair, unload, delete) is not queued again; the newest
   request's work runs.

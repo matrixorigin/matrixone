@@ -2277,7 +2277,7 @@ func TestSQLRequestCap(t *testing.T) {
 		require.NoError(t, err, tc.opts)
 		s3fs := fs.(*S3FS)
 		require.Equal(t, tc.room, s3fs.server.capacity, tc.opts)
-		require.Equal(t, max(tc.room/2, 1), s3fs.server.backgroundMax, tc.opts)
+		require.Equal(t, tc.room/2, s3fs.server.backgroundMax, tc.opts)
 		data := []byte("0123456789")
 		require.NoError(t, fs.Write(ctx, IOVector{FilePath: readPath, Entries: []IOEntry{{Size: int64(len(data)), Data: data}}}))
 		vec := IOVector{FilePath: readPath, Entries: []IOEntry{{Offset: 2, Size: 5}}}
@@ -2286,4 +2286,28 @@ func TestSQLRequestCap(t *testing.T) {
 		vec.Release()
 		fs.Close(ctx)
 	}
+}
+
+// With a room of 1 a background request never takes the room: it waits while the room is
+// free, and runs once promoted to foreground.
+func TestServerRoomOfOneKeepsBackgroundOut(t *testing.T) {
+	g := newObjectStorageServer(nil, 1)
+	require.Zero(t, g.backgroundMax)
+	promote := make(chan struct{})
+	ctx := withPromotion(withBackgroundRequests(context.Background()), promote)
+	errCh := make(chan error, 1)
+	go func() { errCh <- waitRoom(g, ctx, backgroundRequest) }()
+	require.Eventually(t, waitingFor(g, backgroundRequest, 1), 5*time.Second, time.Millisecond)
+	release, ok := admitted(g, foregroundRequest)
+	require.True(t, ok)
+	release()
+	select {
+	case err := <-errCh:
+		t.Fatalf("a background request took the only room: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(promote)
+	require.NoError(t, <-errCh)
+	g.done(foregroundRequest)
+	require.Zero(t, heldRoom(g))
 }
