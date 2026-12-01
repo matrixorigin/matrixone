@@ -15,7 +15,7 @@
 package bytejson
 
 import (
-	"encoding/json"
+	"encoding/json/v2"
 	"math"
 	"strconv"
 	"strings"
@@ -358,7 +358,9 @@ func (pg *pathGenerator) generateKey(legs []subPath, strictIdentifiers bool) ([]
 			pg.skip(len(key))
 		}
 		key = "\"" + key + "\""
-		if !utf8.ValidString(key) || json.Unmarshal(util.UnsafeStringToBytes(key), &key) != nil {
+		// Strict JSON decoding rejects isolated UTF-16 surrogates.
+		// Substituting U+FFFD could select an unrelated object member.
+		if err := json.Unmarshal(util.UnsafeStringToBytes(key), &key); err != nil {
 			return nil, false
 		}
 		if !quoted {
