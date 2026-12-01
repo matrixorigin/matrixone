@@ -1827,12 +1827,15 @@ func (s *S3FS) readIndexObject(ctx context.Context, vector *IOVector) error {
 }
 
 // deleteIndexObjects makes the index-file cache's entries of the objects of filePaths
-// unreadable and has its publisher remove them without waiting for it.
-func (s *S3FS) deleteIndexObjects(filePaths []string) error {
+// unreadable and has its publisher remove them without waiting for it; it may wait for
+// room in the publisher's queue until ctx ends.
+func (s *S3FS) deleteIndexObjects(ctx context.Context, filePaths []string) error {
 	if !s.cachesIndexObjects() {
 		return nil
 	}
 	errs := make([]error, 0, len(filePaths))
+	diskPaths := make([]string, 0, len(filePaths))
+	removes := make([]func() error, 0, len(filePaths))
 	for _, filePath := range filePaths {
 		p, err := parseFilePathAtService(filePath, s.name)
 		if err != nil {
@@ -1844,7 +1847,11 @@ func (s *S3FS) deleteIndexObjects(filePaths []string) error {
 			errs = append(errs, err)
 			continue
 		}
-		s.indexFileCache.disk.pub.removeLater(diskPath, remove)
+		diskPaths = append(diskPaths, diskPath)
+		removes = append(removes, remove)
+	}
+	for i, diskPath := range diskPaths {
+		s.indexFileCache.disk.pub.removeLater(ctx, diskPath, removes[i])
 	}
 	return errors.Join(errs...)
 }

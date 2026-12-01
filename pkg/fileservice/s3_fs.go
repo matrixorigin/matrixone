@@ -2325,7 +2325,7 @@ func (s *S3FS) Delete(ctx context.Context, filePaths ...string) error {
 			}
 			return s.remoteCache.DeletePaths(ctx, filePaths)
 		}(),
-		s.deleteIndexObjects(filePaths),
+		s.deleteIndexObjects(ctx, filePaths),
 	)
 }
 

@@ -957,7 +957,7 @@ func TestReadsOfUnindexedFileQueueOneJob(t *testing.T) {
 			}
 			require.Equal(t, before, storage.reads.Load(), "the reads read the file")
 			d.pub.mu.Lock()
-			queued := len(d.pub.mu.queued)
+			queued := d.pub.mu.queued.Len()
 			d.pub.mu.Unlock()
 			require.Equal(t, 1, queued)
 			release()
@@ -1397,6 +1397,81 @@ func TestDeleteWithFullPublisherQueue(t *testing.T) {
 	require.NoError(t, <-written)
 	d.Flush(ctx)
 	require.Empty(t, d.ranges.of(d.objectKey("b")))
+}
+
+// A delete of more objects than the publisher queues removals for, while the publisher is
+// held, waits for room: the removals queued stay within the bound. Once the publisher is
+// released the delete returns; when its context ends or the cache closes first, it
+// returns then. Every removal runs: the object deleted last, whose publication is held
+// before the delete, ends with no range.
+func TestDeleteRemovalsAreBounded(t *testing.T) {
+	for _, c := range []string{"released", "canceled", "close"} {
+		t.Run(c, func(t *testing.T) {
+			fs, _, _ := newPrefetchRangeFS(t, 0, 64<<10)
+			d := fs.diskCache
+			<-d.load.done
+			// One worker, so the publication held holds the publisher.
+			d.pub.workers = 1
+			path := cacheRange(t, fs, 100, 10)
+			release := holdObject(t, fs, 20000, 10)
+			paths := make([]string, 0, publisherQueueSize+64)
+			for i := range cap(paths) - 1 {
+				paths = append(paths, fmt.Sprintf("x%d", i))
+			}
+			paths = append(paths, "object")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			deleted := make(chan error, 1)
+			go func() { deleted <- fs.Delete(ctx, paths...) }()
+			queued := func() int {
+				d.pub.mu.Lock()
+				defer d.pub.mu.Unlock()
+				return d.pub.mu.queued.Len()
+			}
+			require.Eventually(t, func() bool { return queued() >= publisherQueueSize },
+				diskCacheLifecycleTestTimeout, time.Millisecond)
+			select {
+			case <-deleted:
+				t.Fatalf("the delete queued %d removals", queued())
+			case <-time.After(50 * time.Millisecond):
+			}
+			require.LessOrEqual(t, queued(), publisherQueueSize)
+			returned := func() {
+				select {
+				case err := <-deleted:
+					require.NoError(t, err)
+				case <-time.After(diskCacheLifecycleTestTimeout):
+					t.Fatal("the delete waited")
+				}
+			}
+			switch c {
+			case "released":
+				release()
+				returned()
+				d.Flush(context.Background())
+				require.Zero(t, queued())
+			case "canceled":
+				cancel()
+				returned()
+				release()
+				d.Flush(context.Background())
+				require.Zero(t, queued())
+			case "close":
+				closed := make(chan struct{})
+				go func() {
+					defer close(closed)
+					fs.Close(context.Background())
+				}()
+				returned()
+				release()
+				<-closed
+			}
+			require.Eventually(t, func() bool {
+				_, err := os.Stat(path)
+				return os.IsNotExist(err) && len(d.ranges.of(d.objectKey("object"))) == 0
+			}, diskCacheLifecycleTestTimeout, time.Millisecond)
+		})
+	}
 }
 
 // A delete returns while the publisher holds a publication and its removals wait in the

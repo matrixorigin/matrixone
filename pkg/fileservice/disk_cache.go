@@ -1470,7 +1470,8 @@ func (d *DiskCache) fillFileTo(
 }
 
 // DeletePaths makes the entries of every path of paths unreadable at once and has the
-// publisher remove their files without waiting for it; see clearPath.
+// publisher remove their files without waiting for it; see clearPath. It may wait for
+// room in the publisher's queue until ctx ends; see removeLater.
 func (d *DiskCache) DeletePaths(
 	ctx context.Context,
 	paths []string,
@@ -1479,8 +1480,13 @@ func (d *DiskCache) DeletePaths(
 	if err != nil {
 		return err
 	}
-	for _, path := range canonical {
-		d.pub.removeLater(d.clearPath(path))
+	keys := make([]string, len(canonical))
+	removes := make([]func() error, len(canonical))
+	for i, path := range canonical {
+		keys[i], removes[i] = d.clearPath(path)
+	}
+	for i, key := range keys {
+		d.pub.removeLater(ctx, key, removes[i])
 	}
 	return nil
 }
