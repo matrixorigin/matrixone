@@ -439,30 +439,64 @@ func expressionCollationCandidates(args []*Expr, indexes []int) []expressionColl
 	return candidates
 }
 
+func normalizeJSONSearchCollation(ctx context.Context, args []*Expr) ([]*Expr, error) {
+	pattern, hasPatternCollation := collationForExpression(args[2])
+	patternType := makeTypeByPlan2Expr(args[2])
+	numericPattern := function.JSONSearchNumericStringArgument(patternType)
+	if !hasPatternCollation && !numericPattern {
+		// An untyped pattern must retain its domain for prepared rebinding.
+		return args, nil
+	}
+	if types.StaticStringDomain(patternType) == types.StringDomainBinary {
+		pattern.charset = uint32(types.CharsetBinary)
+	}
+	// The implicit LIKE compares a coercible utf8mb4_bin JSON leaf with
+	// the pattern and the optional constant escape.
+	leaf := expressionCollation{charset: uint32(types.CharsetUTF8MB4Bin), rank: 4}
+	candidates := []expressionCollation{leaf}
+	if hasPatternCollation && pattern.charset != uint32(types.CharsetLegacy) {
+		candidates = append(candidates, pattern)
+	}
+	if len(args) >= 4 {
+		if escape, ok := collationForExpression(args[3]); ok {
+			if types.StaticStringDomain(makeTypeByPlan2Expr(args[3])) == types.StringDomainBinary {
+				escape.charset = uint32(types.CharsetBinary)
+			}
+			if escape.charset != uint32(types.CharsetLegacy) {
+				candidates = append(candidates, escape)
+			}
+		}
+	}
+	selected, _, err := resolveExpressionCollation(ctx, "json_search", candidates)
+	if err != nil {
+		return nil, err
+	}
+	if selected.charset == pattern.charset ||
+		selected == leaf && pattern.charset == uint32(types.CharsetLegacy) {
+		return args, nil
+	}
+	target := args[2].Typ
+	if numericPattern {
+		target = types.T_varchar.ToType().PlanType()
+	}
+	selected.apply(&target)
+	if selected.charset == uint32(types.CharsetBinary) {
+		target.PadSpace = false
+	} else if types.T(target.Id) == types.T_binary || types.T(target.Id) == types.T_varbinary {
+		target.Id = int32(types.T_varchar)
+	}
+	term, err := appendCastBeforeExpr(ctx, args[2], target)
+	if err != nil {
+		return nil, err
+	}
+	args = append([]*Expr(nil), args...)
+	args[2] = term
+	return args, nil
+}
+
 func normalizeExpressionCollations(ctx context.Context, name string, args []*Expr) ([]*Expr, error) {
 	if strings.EqualFold(name, "json_search") && len(args) >= 3 {
-		pattern, ok := collationForExpression(args[2])
-		if !ok || pattern.charset != uint32(types.CharsetUTF8) && !types.IsUnicodeCollation(uint8(pattern.charset)) {
-			return args, nil
-		}
-		// JSON string leaves have a coercible utf8mb4_bin collation. A
-		// stronger pattern wins, but a coercible CI literal loses the tie.
-		leaf := expressionCollation{charset: uint32(types.CharsetUTF8MB4Bin), rank: 4}
-		selected, _, err := resolveExpressionCollation(ctx, name, []expressionCollation{leaf, pattern})
-		if err != nil {
-			return nil, err
-		}
-		if selected.charset == leaf.charset {
-			target := args[2].Typ
-			selected.apply(&target)
-			term, err := appendCastBeforeExpr(ctx, args[2], target)
-			if err != nil {
-				return nil, err
-			}
-			args = append([]*Expr(nil), args...)
-			args[2] = term
-		}
-		return args, nil
+		return normalizeJSONSearchCollation(ctx, args)
 	}
 	// Tuple IN resolves each position independently in handleTupleIn.
 	if (name == "in" || name == "not_in") && len(args) > 0 && args[0].GetList() != nil {
