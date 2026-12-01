@@ -29,6 +29,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -759,25 +760,65 @@ func TestMetricPublicationRetryPreservesSequence(t *testing.T) {
 			require.ErrorIs(t, err, context.Canceled)
 			<-publisher.slot
 
-			later := &metricFileWriter{ctx: ctx, fs: fs, path: "later.csv", publisher: publisher}
-			_, err = later.WriteString("later sample")
-			require.ErrorIs(t, err, errMetricTestWrite)
-			_, err = base.StatFile(ctx, later.path)
-			require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound))
-			require.EqualValues(t, 1, publisher.next)
+			handle := func(name string) error {
+				file := &metricFileWriter{ctx: ctx, fs: fs, path: name + ".csv", publisher: publisher}
+				csv := etl.NewCSVWriter(ctx, file)
+				require.NoError(t, csv.WriteStrings([]string{name + " sample"}))
+				_, err := table.NewRowRequest(csv, nil).Handle()
+				return err
+			}
 
-			_, err = later.WriteString("later sample")
-			require.NoError(t, err)
-			for seq, file := range []string{first.path, later.path} {
+			// The retry of the first batch fails again, but the second
+			// request can still publish its own batch before it is released.
+			require.NoError(t, handle("later"))
+			require.EqualValues(t, 2, publisher.next)
+			require.NoError(t, handle("last"))
+			for seq, file := range []string{first.path, "later.csv", "last.csv"} {
 				vec := fileservice.IOVector{FilePath: file, Entries: []fileservice.IOEntry{{Size: -1}}}
 				require.NoError(t, base.Read(ctx, &vec))
 				wire := vec.Entries[0].Data
 				require.Equal(t, uint64(seq+1), binary.BigEndian.Uint64(wire[16:24]))
-				require.Equal(t, strings.TrimSuffix(file, ".csv")+" sample", string(wire[24:]))
+				want := strings.TrimSuffix(file, ".csv") + " sample"
+				if seq != 0 {
+					want += "\n"
+				}
+				require.Equal(t, want, string(wire[24:]))
 				vec.Release()
 			}
 		})
 	}
+}
+
+func TestMetricPublicationRetryBufferFull(t *testing.T) {
+	ctx := t.Context()
+	base, err := fileservice.NewLocalETLFS("etl", t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { base.Close(context.Background()) })
+	fs := &metricWriteFailure{FileService: base, failures: 2 * maxMetricPendingFiles}
+	publisher := newMetricPublisher(false)
+	write := func(i int) error {
+		writer := &metricFileWriter{ctx: ctx, fs: fs, path: strconv.Itoa(i) + ".csv", publisher: publisher}
+		_, err := writer.WriteString("sample")
+		return err
+	}
+
+	for i := range maxMetricPendingFiles {
+		require.ErrorIs(t, write(i), errMetricTestWrite)
+	}
+	err = write(maxMetricPendingFiles)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidState), "%v", err)
+	require.EqualValues(t, maxMetricPendingFiles, publisher.next)
+	require.Len(t, publisher.pending, maxMetricPendingFiles)
+
+	// Recovery reuses the pending sequence and makes room for re-admission.
+	require.NoError(t, write(maxMetricPendingFiles))
+	require.EqualValues(t, maxMetricPendingFiles+1, publisher.next)
+	require.Len(t, publisher.pending, maxMetricPendingFiles-1)
+	for i := 0; i < maxMetricPendingFiles-1; i++ {
+		require.NoError(t, write(maxMetricPendingFiles+1+i))
+	}
+	require.Empty(t, publisher.pending)
+	require.Zero(t, publisher.pendingBytes)
 }
 
 func TestMetricLegacyApprovalReplaysInPlace(t *testing.T) {

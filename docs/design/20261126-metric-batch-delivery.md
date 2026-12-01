@@ -18,15 +18,17 @@ unpadded URL-safe Base64 characters. The 27-byte name avoids growing the
 object key and leaves room for the disk-cache suffix. Each new file starts
 with a 16-byte publisher UUID and an 8-byte big-endian sequence, followed
 by the original CSV. The producer assigns a positive sequence when it starts
-a file write, including in file-only mode. It keeps at most one failed
-publication per stream. The next file write retries that publication with
-the same key, header and payload before assigning another sequence. An
-existing object under the same key also acknowledges that publication.
-A write that cannot drain the pending batch reports failure without
-assigning a new sequence. Each writer factory uses a separate publisher
-identity per account and table. A restart uses a new publisher identity,
-so even a failed upload at shutdown cannot leave an interior gap in that
-publisher's delivered ranges.
+a file write, including in file-only mode. Each new file request retries
+one pending upload with its original key, header and payload. An existing
+object at the same key also acknowledges that upload. The request rotates
+failed retries and can publish its own batch while earlier
+uploads remain pending. The retry buffer holds up to 16 files and 4 MiB
+of payload per account and table, with an exception for one oversized
+batch. At capacity the publisher reports failure before allocating a
+sequence for the new batch. Each writer factory uses a separate publisher
+identity per account and table. A restart uses a new identity. Any missing
+uploads from the previous process can leave at most one gap per pending file
+in the previous publisher's delivered ranges.
 
 Both write paths insert the UUID into the primary key of
 system_metrics.metric_batch_receipt and load the rows in the same transaction.

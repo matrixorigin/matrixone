@@ -25,6 +25,7 @@ import (
 	"errors"
 	"io"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -50,13 +51,19 @@ var errMetricFileRetained = moerr.NewInvalidStateNoCtx("metric file retained for
 // sequence numbers, so acknowledged SQL writes leave no holes.
 const metricFileHeaderSize = len(uuid.Nil) + 8
 
+const (
+	maxMetricPendingFiles = 16
+	maxMetricPendingBytes = 4 << 20
+)
+
 type metricPublisher struct {
 	id     uuid.UUID
 	origin *etl.MetricOrigin
 
-	slot    chan struct{}
-	next    int64
-	pending metricPublication
+	slot         chan struct{}
+	next         int64
+	pending      []metricPublication
+	pendingBytes int
 }
 
 func newMetricPublisher(enableSQL bool) *metricPublisher {
@@ -68,8 +75,9 @@ func newMetricPublisher(enableSQL bool) *metricPublisher {
 }
 
 type metricPublication struct {
-	path    string
-	payload string
+	path     string
+	payload  string
+	sequence int64
 }
 
 type metricFileWriter struct {
@@ -88,25 +96,50 @@ func (w *metricFileWriter) WriteString(payload string) (int, error) {
 		return 0, w.ctx.Err()
 	}
 
-	// A failed PUT might still be visible, or might become visible later.
-	// Retry its exact key and bytes before advancing this stream. A restart
-	// starts a new stream, so any failed tail cannot split a delivered range.
-	if pending := publisher.pending; pending.path != "" {
-		err := w.publish(w.ctx, pending, publisher.next)
-		if err != nil && !moerr.IsMoErrCode(err, moerr.ErrFileAlreadyExists) {
-			return 0, err
+	// Retry one pending upload per request. Rotate failures so an object
+	// that repeatedly fails does not prevent retries of other objects.
+	retry := 0
+	for i, pending := range publisher.pending {
+		if pending.path == w.path {
+			retry = i
+			break
 		}
-		publisher.pending = metricPublication{}
+	}
+	if len(publisher.pending) > 0 {
+		pending := publisher.pending[retry]
+		err := w.publish(w.ctx, pending)
+		publisher.pending = slices.Delete(publisher.pending, retry, retry+1)
+		if err == nil || moerr.IsMoErrCode(err, moerr.ErrFileAlreadyExists) {
+			publisher.pendingBytes -= len(pending.payload)
+			err = nil
+		} else {
+			publisher.pending = append(publisher.pending, pending)
+		}
+		if pending.path == w.path {
+			if err != nil {
+				return 0, err
+			}
+			return len(payload), nil
+		}
 	}
 	if err := w.ctx.Err(); err != nil {
 		return 0, err
 	}
 
-	publication := metricPublication{path: w.path, payload: payload}
+	// Reserve retry capacity before allocating a sequence. An ambiguous
+	// upload must keep the original key, sequence and bytes. A lone large
+	// batch may use the retry buffer even if it exceeds the shared budget.
+	if len(publisher.pending) > 0 &&
+		(len(publisher.pending) >= maxMetricPendingFiles || len(payload) > maxMetricPendingBytes-publisher.pendingBytes) {
+		return 0, moerr.NewInvalidState(w.ctx, "metric upload retry buffer is full")
+	}
 	publisher.next++
-	if err := w.publish(w.ctx, publication, publisher.next); err != nil {
+	publication := metricPublication{path: w.path, payload: payload, sequence: publisher.next}
+	if err := w.publish(w.ctx, publication); err != nil {
 		// The caller releases its pooled buffer after FlushAndClose.
-		publisher.pending = metricPublication{path: w.path, payload: strings.Clone(payload)}
+		publication.payload = strings.Clone(payload)
+		publisher.pending = append(publisher.pending, publication)
+		publisher.pendingBytes += len(payload)
 		return 0, err
 	}
 	return len(payload), nil
@@ -115,17 +148,17 @@ func (w *metricFileWriter) WriteString(payload string) (int, error) {
 // Sequence zero with no CSV data is reserved for cleanup of acknowledged
 // SQL commits. It uses the same path the writer would use for fallback.
 func (w *metricFileWriter) publishConfirmation(ctx context.Context) error {
-	err := w.publish(ctx, metricPublication{path: w.path}, 0)
+	err := w.publish(ctx, metricPublication{path: w.path})
 	if moerr.IsMoErrCode(err, moerr.ErrFileAlreadyExists) {
 		return nil
 	}
 	return err
 }
 
-func (w *metricFileWriter) publish(ctx context.Context, publication metricPublication, sequence int64) error {
+func (w *metricFileWriter) publish(ctx context.Context, publication metricPublication) error {
 	var header [metricFileHeaderSize]byte
 	copy(header[:], w.publisher.id[:])
-	binary.BigEndian.PutUint64(header[len(w.publisher.id):], uint64(sequence))
+	binary.BigEndian.PutUint64(header[len(w.publisher.id):], uint64(publication.sequence))
 	entries := []fileservice.IOEntry{{Size: int64(metricFileHeaderSize), Data: header[:]}}
 	if publication.payload != "" {
 		entries = append(entries, fileservice.IOEntry{
