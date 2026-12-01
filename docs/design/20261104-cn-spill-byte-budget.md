@@ -42,9 +42,17 @@ The two options have distinct contracts:
 
 A panic after direct `WriteOwned` transfer can unwind before the caller receives the ownership result; the caller may still hold the batch while the sinker has returned it to a free list. This is an existing ownership limit, not a guarantee supplied by this design. Any change to that path must establish one effective owner and validate it. Separately, `SyncAndFillBlockInfoBat` takes results before metadata expansion succeeds, and a partial file write may fail before returning stats. This design does not claim transaction-level orphan cleanup beyond the known run-owned objects.
 
-After terminal cleanup fails, the CN records abandoned object names on its local metadata disk for retry. Only the private local markers authorize restart cleanup. Recovery requires the same CN identity and metadata disk.
+## Abandoned spill recovery in the hotfix
 
-The change introduces no new on-disk format, wire or catalog contract. Existing consumers must process the complete object-stats list. More objects and more partial final blocks can increase metadata, I/O and compression costs; mixed-version and rollback behavior continue to use existing object and transaction formats.
+The sinker tracks each uploaded object's stats until it returns the result to its caller. The caller passes those stats to the CN transaction workspace, which owns rollback cleanup after registration. An abandoned object can already exist in SHARED when the sinker fails before producing a result. The workspace has no object name to clean up in that case. Failures between result handoff and transaction registration are outside this recovery contract.
+
+If terminal deletion fails, the writer hands the abandoned names to its CN's cleanup worker. The worker records them as empty `0500` markers named by object key in a private `0700` directory on LOCAL, scoped to the CN identity. The directory name is outside the SQL file path syntax. The execute bit distinguishes markers from files produced by SQL exports. The worker validates the marker and removes it after an idempotent delete of its SHARED object succeeds. Replay reads this LOCAL directory.
+
+The CN limits new spill uploads at a cleanup backlog of 4,096 entries. The count includes private markers, keys held in memory after failed LOCAL writes, and handoffs in progress. A partial marker write can leave a key accounted for on both storage paths until reconciliation. Reaching the limit rejects new uploads while previously admitted spills keep their cleanup owner. The worker inventories existing markers on startup and refreshes the count after a complete replay pass. A concurrent handoff prevents a stale pass from replacing the count. An isolated delete failure retains its marker and leaves the remaining capacity available.
+
+A restart with the same CN identity and LOCAL disk resumes cleanup. A replacement with a fresh disk can leave abandoned objects in SHARED. This is an accepted limitation of this hotfix. A CN process can also exit before an active local SQL request finishes handing off its objects and the worker persists their markers.
+
+The LOCAL markers form the recovery metadata for this hotfix. Table objects, catalog entries and transaction messages continue to use their existing formats. Consumers must process the complete object-stats list. More objects and more partial final blocks can increase metadata, I/O and compression costs.
 
 ## Alternatives
 

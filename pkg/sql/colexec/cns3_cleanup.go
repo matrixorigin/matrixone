@@ -42,6 +42,7 @@ const (
 	spillCleanupDirPrefix = "#cn-spill-cleanup-"
 	spillCleanupInterval  = 10 * time.Second
 	spillCleanupPageSize  = 64
+	spillCleanupCapacity  = 4096
 	// An empty marker's execute bit distinguishes it from files created
 	// through SQL exports, including paths that reach the same directory.
 	spillMarkerMode = 0o500
@@ -50,27 +51,23 @@ const (
 type cnSpillCleanup struct {
 	shared fileservice.FileService
 	dir    string
+	limit  int64
 
 	mu         sync.Mutex
 	pending    []string
 	generation uint64
 	marking    int
-	blocked    atomic.Bool
+	backlog    atomic.Int64
 }
 
 // StartCNS3Cleanup retries abandoned spills using markers on the CN metadata
 // disk. The shared store is available to SQL exporters and cannot authorize
 // deletion of object files.
 func (srv *Server) StartCNS3Cleanup(st *stopper.Stopper, serviceID string, local, shared fileservice.FileService) error {
-	cleanup := &cnSpillCleanup{shared: shared}
+	cleanup := &cnSpillCleanup{shared: shared, limit: spillCleanupCapacity}
 	if local, ok := local.(interface{ RootPath() string }); ok {
 		cleanup.dir = filepath.Join(local.RootPath(), spillCleanupDirPrefix+url.PathEscape(serviceID))
-		// Reserve the private path before starting the SQL listeners.
-		if err := cleanup.makeLocalDir(); errors.Is(err, os.ErrExist) {
-			cleanup.blocked.Store(true)
-		} else if err != nil {
-			logutil.Warn("failed to reserve CN spill cleanup directory", zap.Error(err))
-		}
+		cleanup.restoreLocal()
 	}
 	if err := st.RunNamedTask("cn-spill-cleanup", cleanup.run); err != nil {
 		return err
@@ -79,8 +76,21 @@ func (srv *Server) StartCNS3Cleanup(st *stopper.Stopper, serviceID string, local
 	return nil
 }
 
-// WithCNS3SpillCleanup stops new uploads while abandoned spill objects await
-// deletion so the cleanup backlog cannot fill the CN metadata disk.
+func (c *cnSpillCleanup) restoreLocal() {
+	// Reserve the private path and inventory it before starting the SQL
+	// listeners. This does not wait for shared storage deletes.
+	if err := c.makeLocalDir(); errors.Is(err, os.ErrExist) {
+		count, complete := c.scanLocal(context.Background(), false)
+		if !complete {
+			count = c.limit
+		}
+		c.backlog.Store(count)
+	} else if err != nil {
+		logutil.Warn("failed to reserve CN spill cleanup directory", zap.Error(err))
+	}
+}
+
+// WithCNS3SpillCleanup limits new uploads when the CN's cleanup backlog fills.
 func WithCNS3SpillCleanup(serviceID string) ioutil.SinkerOption {
 	srv := GetServer(serviceID)
 	if srv == nil || srv.spillCleanup == nil {
@@ -90,8 +100,8 @@ func WithCNS3SpillCleanup(serviceID string) ioutil.SinkerOption {
 }
 
 func (c *cnSpillCleanup) checkSpill() error {
-	if c.blocked.Load() {
-		return moerr.NewInvalidStateNoCtx("CN spill cleanup is waiting for shared storage or local metadata")
+	if c.backlog.Load() >= c.limit {
+		return moerr.NewInvalidStateNoCtx("CN spill cleanup backlog is full")
 	}
 	return nil
 }
@@ -127,7 +137,7 @@ func (c *cnSpillCleanup) remember(fs fileservice.FileService, stats []objectio.O
 	c.mu.Lock()
 	c.generation++
 	c.marking++
-	c.blocked.Store(true)
+	c.backlog.Add(int64(len(names)))
 	c.mu.Unlock()
 	ctx, cancel := context.WithTimeoutCause(context.Background(), spillCleanupInterval, moerr.CauseCleanUpUselessFiles)
 	err := c.storeLocal(ctx, names)
@@ -281,45 +291,48 @@ func (c *cnSpillCleanup) replay(ctx context.Context) error {
 	generation, marking := c.generation, c.marking
 	c.mu.Unlock()
 	err := c.retryPending(ctx)
-	if c.sweepLocal(ctx) && marking == 0 {
+	retained, complete := c.scanLocal(ctx, true)
+	if complete && marking == 0 {
 		c.mu.Lock()
-		// A writer may have added a marker after the scan reached its slot.
-		if generation == c.generation && len(c.pending) == 0 {
-			c.blocked.Store(false)
+		// Do not replace the count if a handoff may have escaped the scan.
+		if generation == c.generation {
+			c.backlog.Store(retained + int64(len(c.pending)))
 		}
 		c.mu.Unlock()
 	}
 	return err
 }
 
-func (c *cnSpillCleanup) sweepLocal(ctx context.Context) bool {
+// scanLocal counts private markers that remain after the optional replay.
+// A partial inventory cannot replace the admission count.
+func (c *cnSpillCleanup) scanLocal(ctx context.Context, replay bool) (retained int64, complete bool) {
 	if ctx.Err() != nil {
-		return false
+		return 0, false
 	}
 	if c.dir == "" {
-		return true
+		return 0, true
 	}
 	root, err := c.openLocal()
 	if errors.Is(err, os.ErrNotExist) {
-		return true
+		return 0, true
 	}
 	if err != nil {
 		logutil.Warn("failed to open CN spill cleanup directory", zap.Error(err))
-		return false
+		return 0, false
 	}
 	defer root.Close()
 	dir, err := root.Open(".")
 	if err != nil {
 		logutil.Warn("failed to open CN spill cleanup directory", zap.Error(err))
-		return false
+		return 0, false
 	}
 	defer dir.Close()
-	drained := true
+	complete = true
 	for ctx.Err() == nil {
 		entries, err := dir.ReadDir(spillCleanupPageSize)
 		for _, entry := range entries {
 			if ctx.Err() != nil {
-				return false
+				return retained, false
 			}
 			name := entry.Name()
 			if !validSpillObjectName(name) {
@@ -327,10 +340,14 @@ func (c *cnSpillCleanup) sweepLocal(ctx context.Context) bool {
 			}
 			info, statErr := entry.Info()
 			if statErr != nil {
-				drained = drained && errors.Is(statErr, os.ErrNotExist)
+				complete = complete && errors.Is(statErr, os.ErrNotExist)
 				continue
 			}
 			if !isSpillMarker(info) {
+				continue
+			}
+			if !replay {
+				retained++
 				continue
 			}
 			deleteErr := c.deleteObject(ctx, name)
@@ -341,19 +358,19 @@ func (c *cnSpillCleanup) sweepLocal(ctx context.Context) bool {
 				}
 			}
 			if deleteErr != nil {
-				drained = false
+				retained++
 				logutil.Warn("CN spill marker retained for retry", zap.String("object", name), zap.Error(deleteErr))
 			}
 		}
 		if err != nil {
 			if !errors.Is(err, io.EOF) {
 				logutil.Warn("failed to list CN spill markers", zap.Error(err))
-				return false
+				return retained, false
 			}
-			return drained
+			return retained, complete
 		}
 	}
-	return false
+	return retained, false
 }
 
 func (c *cnSpillCleanup) deleteObject(ctx context.Context, name string) error {

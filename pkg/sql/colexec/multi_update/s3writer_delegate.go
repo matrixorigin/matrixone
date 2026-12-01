@@ -529,8 +529,8 @@ func (writer *s3WriterDelegate) sortAndSync(proc *process.Process, analyzer proc
 		if delBatches, err = writer.prepareDeleteBatches(proc, i, delSrcBats, true); err != nil {
 			return
 		}
-		if err = writer.sortAndSyncOneTable(
-			proc, updateCtx.TableDef, analyzer, i, true, delBatches, true,
+		if err = writer.sortAndSyncTombstones(
+			proc, updateCtx.TableDef, analyzer, i, delBatches,
 		); err != nil {
 			return
 		}
@@ -540,14 +540,12 @@ func (writer *s3WriterDelegate) sortAndSync(proc *process.Process, analyzer proc
 	return
 }
 
-func (writer *s3WriterDelegate) sortAndSyncOneTable(
+func (writer *s3WriterDelegate) sortAndSyncTombstones(
 	proc *process.Process,
 	tblDef *plan.TableDef,
 	analyzer process.Analyzer,
 	idx int,
-	isTombstone bool,
 	bats []*batch.Batch,
-	cleanBatchAfterUse bool,
 	opts ...ioutil.SinkerOption,
 ) (err error) {
 
@@ -556,12 +554,10 @@ func (writer *s3WriterDelegate) sortAndSyncOneTable(
 	}
 
 	defer func() {
-		if cleanBatchAfterUse {
-			for i, bat := range bats {
-				if bat != nil {
-					bat.Clean(proc.GetMPool())
-					bats[i] = nil
-				}
+		for i, bat := range bats {
+			if bat != nil {
+				bat.Clean(proc.GetMPool())
+				bats[i] = nil
 			}
 		}
 	}()
@@ -569,7 +565,6 @@ func (writer *s3WriterDelegate) sortAndSyncOneTable(
 	var (
 		fs           fileservice.FileService
 		blockInfoBat *batch.Batch
-		s3Writer     *colexec.CNS3Writer
 		rowCount     = 0
 	)
 
@@ -578,15 +573,12 @@ func (writer *s3WriterDelegate) sortAndSyncOneTable(
 	}
 
 	opts = append(opts, colexec.WithCNS3SpillCleanup(proc.GetService()))
-	if isTombstone {
-		pkCol := plan2.PkColByTableDef(tblDef)
-		s3Writer = colexec.NewCNS3TombstoneWriter(
-			proc.Mp(), fs, plan2.ExprType2Type(&pkCol.Typ), -1, opts...,
-		)
-	} else {
-		s3Writer = colexec.NewCNS3DataWriter(proc.Mp(), fs, tblDef, -1, false, opts...)
+	threshold := -1
+	if injected, _ := objectio.LogCNFlushSmallObjsInjected(tblDef.DbName, tblDef.Name); injected {
+		threshold = colexec.FaultInjectedS3Threshold
 	}
-
+	pkCol := plan2.PkColByTableDef(tblDef)
+	s3Writer := colexec.NewCNS3TombstoneWriter(proc.Mp(), fs, plan2.ExprType2Type(&pkCol.Typ), threshold, opts...)
 	defer s3Writer.Close()
 
 	counterSet := analyzer.GetOpCounterSet()
@@ -594,32 +586,20 @@ func (writer *s3WriterDelegate) sortAndSyncOneTable(
 
 	for i := range bats {
 		rowCount += bats[i].RowCount()
-		// When cleanBatchAfterUse is true, the batch is exclusively owned
-		// (cloned), so we can transfer it to the sinker without copying.
-		if cleanBatchAfterUse {
-			owned, writeErr := process.MeasureFilesystemWait(analyzer, func() (bool, error) {
-				return s3Writer.WriteOwned(writeCtx, bats[i])
-			})
-			if owned {
-				bats[i] = nil
-			}
-			if writeErr != nil {
-				err = writeErr
-				return
-			}
-			if !owned {
-				// WriteOwned already copied the batch on this path.
-				bats[i].Clean(proc.GetMPool())
-				bats[i] = nil
-			}
-			continue
+		owned, writeErr := process.MeasureFilesystemWait(analyzer, func() (bool, error) {
+			return s3Writer.WriteOwned(writeCtx, bats[i])
+		})
+		if owned {
+			bats[i] = nil
 		}
-		if err = process.MeasureFilesystemWaitErr(analyzer, func() error {
-			return s3Writer.Write(writeCtx, bats[i])
-		}); err != nil {
-			return
+		if writeErr != nil {
+			return writeErr
 		}
-		bats[i] = nil
+		if !owned {
+			// WriteOwned already copied the batch on this path.
+			bats[i].Clean(proc.GetMPool())
+			bats[i] = nil
+		}
 	}
 
 	if err = process.MeasureFilesystemWaitErr(analyzer, func() error {
@@ -633,11 +613,7 @@ func (writer *s3WriterDelegate) sortAndSyncOneTable(
 		return
 	}
 
-	if isTombstone {
-		return writer.fillDeleteBlockInfo(proc, idx, blockInfoBat, rowCount)
-	}
-
-	return writer.fillInsertBlockInfo(proc, idx, blockInfoBat, rowCount)
+	return writer.fillDeleteBlockInfo(proc, idx, blockInfoBat, rowCount)
 
 }
 

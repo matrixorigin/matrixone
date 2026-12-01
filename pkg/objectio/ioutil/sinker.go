@@ -812,11 +812,6 @@ func (sinker *Sinker) drainPipeline() error {
 }
 
 func (sinker *Sinker) trySpill(ctx context.Context) error {
-	if sinker.config.cleanupFailedRun && sinker.runSizeLimit() > 0 {
-		// Let cancellation stop the HDFS metadata lookup before a bounded
-		// upload begins. The pinned SDK still owns a write once it starts.
-		ctx = fileservice.WithHDFSOperationDeadline(ctx)
-	}
 	spillStart := time.Now()
 	defer func() {
 		atomic.AddInt64(&sinker.timing.spillCount, 1)

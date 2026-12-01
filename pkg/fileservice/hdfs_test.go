@@ -236,7 +236,29 @@ func TestHDFSDeleteRequiresAbsenceAfterSDKSuccess(t *testing.T) {
 	require.Empty(t, client.files)
 }
 
-func TestHDFSExistsCancelsInFlightNameNodeRPC(t *testing.T) {
+func TestHDFSCleanupDeadlineKeepsSharedClientForExists(t *testing.T) {
+	shared := &hdfsDeleteTestClient{files: map[string]bool{"/root/spill": true}}
+	var dials int
+	client := &HDFS{
+		rootPath: "/root",
+		client:   shared,
+		clientOptions: &hdfs.ClientOptions{
+			Addresses: []string{"namenode:8020"},
+			User:      "mo",
+			NamenodeDialFunc: func(context.Context, string, string) (net.Conn, error) {
+				dials++
+				return nil, errors.New("unexpected NameNode connection")
+			},
+		},
+	}
+	ctx := WithHDFSOperationDeadline(t.Context())
+	exists, err := client.Exists(ctx, "spill")
+	require.Equal(t, 0, dials)
+	require.NoError(t, err)
+	require.True(t, exists)
+}
+
+func TestHDFSDeleteCancelsInFlightNameNodeRPC(t *testing.T) {
 	clientConn, nameNode := net.Pipe()
 	t.Cleanup(func() { _ = clientConn.Close() })
 	t.Cleanup(func() { _ = nameNode.Close() })
@@ -274,17 +296,14 @@ func TestHDFSExistsCancelsInFlightNameNodeRPC(t *testing.T) {
 	ctx, cancel := context.WithCancel(WithHDFSOperationDeadline(t.Context()))
 	t.Cleanup(cancel)
 	result := make(chan error, 1)
-	go func() {
-		_, err := client.Exists(ctx, "spill")
-		result <- err
-	}()
+	go func() { result <- client.Delete(ctx, "spill") }()
 	select {
 	case err := <-requestRead:
 		require.NoError(t, err)
 	case err := <-result:
-		t.Fatalf("existence check failed before retrying the NameNode connection: %v", err)
+		t.Fatalf("delete failed before retrying the NameNode connection: %v", err)
 	case <-guard.Done():
-		t.Fatal("NameNode did not receive the existence check")
+		t.Fatal("NameNode did not receive the delete operation")
 	}
 	require.Equal(t, int32(2), dials.Load())
 	cancel()
@@ -292,6 +311,6 @@ func TestHDFSExistsCancelsInFlightNameNodeRPC(t *testing.T) {
 	case err := <-result:
 		require.ErrorIs(t, err, context.Canceled)
 	case <-guard.Done():
-		t.Fatal("existence check still waits for a NameNode response after cancellation")
+		t.Fatal("delete still waits for a NameNode response after cancellation")
 	}
 }

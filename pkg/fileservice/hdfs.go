@@ -139,8 +139,8 @@ var _ ObjectStorage = new(HDFS)
 
 type hdfsOperationDeadlineKey struct{}
 
-// WithHDFSOperationDeadline binds the NameNode RPCs for existence checks and
-// deletes to the caller's context.
+// WithHDFSOperationDeadline binds the NameNode RPCs for background deletes
+// and unpublished-object cleanup to the caller's context.
 func WithHDFSOperationDeadline(ctx context.Context) context.Context {
 	return context.WithValue(ctx, hdfsOperationDeadlineKey{}, true)
 }
@@ -285,19 +285,10 @@ func (h *HDFS) Exists(ctx context.Context, key string) (bool, error) {
 	perfcounter.Update(ctx, func(counter *perfcounter.CounterSet) {
 		counter.FileService.S3.Head.Add(1)
 	}, h.perfCounterSets...)
-	client, release, err := h.operationClient(ctx)
-	if err != nil {
-		return false, err
-	}
-	defer release()
-
-	_, err = DoWithRetryContext(ctx, "HDFS: stat", func() (os.FileInfo, error) {
-		return client.Stat(h.keyToPath(key))
+	_, err := DoWithRetryContext(ctx, "HDFS: stat", func() (os.FileInfo, error) {
+		return h.client.Stat(h.keyToPath(key))
 	}, maxRetryAttemps, IsRetryableError)
 	if err != nil {
-		if ctx.Err() != nil {
-			return false, ctx.Err()
-		}
 		if os.IsNotExist(err) {
 			return false, nil
 		}

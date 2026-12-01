@@ -59,82 +59,77 @@ func (b *ownershipTrackingBuffer) Close(mp *mpool.MPool) {
 	b.BatchFreeList.Close(mp)
 }
 
-func TestSortAndSyncDropsTransferredBatchOnWriteError(t *testing.T) {
-	ctx := context.Background()
+func TestSortAndSyncTombstoneWriteOwnedFailure(t *testing.T) {
+	ctx := t.Context()
 	enabledHere := fault.Enable()
 	t.Cleanup(func() {
-		_, _ = fault.RemoveFaultPoint(ctx, objectio.FJ_CNFlushSmallObjs)
+		_, _ = fault.RemoveFaultPoint(context.Background(), objectio.FJ_CNFlushSmallObjs)
 		if enabledHere {
 			fault.Disable()
 		}
 	})
 	require.NoError(t, fault.AddFaultPoint(ctx, objectio.FJ_CNFlushSmallObjs, ":::", "ECHO", 0, "ownership_db", false))
-	fs, err := fileservice.NewMemoryFS(defines.SharedFileServiceName, fileservice.DisabledCacheConfig, nil)
-	require.NoError(t, err)
-	t.Cleanup(func() { fs.Close(ctx) })
-	proc := testutil.NewProcess(t, testutil.WithFileService(&ownershipFailFS{fs}))
-	columnType := types.New(types.T_varchar, 256, 0)
-	input := batch.NewOffHeap([]string{"v"})
-	input.Vecs[0] = vector.NewOffHeapVecWithType(columnType)
-	// Descriptor plus payload is exactly the injected 512 KiB threshold, so
-	// WriteOwned transfers the full batch and its spill fails synchronously.
-	for range objectio.BlockMaxRows {
-		require.NoError(t, vector.AppendBytes(input.Vecs[0], []byte(strings.Repeat("x", 40)), false, proc.Mp()))
-	}
-	input.SetRowCount(int(objectio.BlockMaxRows))
-	bats := []*batch.Batch{input}
-	seenClose, retained := false, false
-	buf := &ownershipTrackingBuffer{BatchFreeList: containers.NewBatchFreeList(nil, nil, true)}
-	buf.onClose = func() { seenClose = true; retained = bats[0] != nil }
+	const pk = "pk"
+	pkType := types.T_varchar.ToType()
+	attrs, typs := objectio.GetTombstoneSchema(pkType, objectio.HiddenColumnSelection_None)
 	table := &planpb.TableDef{
 		DbName: "ownership_db", Name: "ownership_table",
-		Pkey: &planpb.PrimaryKeyDef{PkeyColName: "absent"},
-		Cols: []*planpb.ColDef{{Name: "v", Typ: planpb.Type{Id: int32(types.T_varchar), Width: 256}}},
+		Pkey:          &planpb.PrimaryKeyDef{PkeyColName: pk},
+		Name2ColIndex: map[string]int32{pk: 0},
+		Cols:          []*planpb.ColDef{{Name: pk, Typ: planpb.Type{Id: int32(types.T_varchar)}}},
 	}
-	writer := &s3WriterDelegate{}
-	err = writer.sortAndSyncOneTable(proc, table, process.NewTempAnalyzer(), 0, false, bats, true, ioutil.WithBuffer(buf, true))
-	require.ErrorContains(t, err, "injected object write failure")
-	require.True(t, seenClose, "the sinker must have closed after the failed write")
-	require.False(t, retained, "the caller must drop a batch as soon as the sinker takes ownership")
-}
+	const full = int(objectio.BlockMaxRows)
+	for _, tc := range []struct {
+		name  string
+		rows  int
+		owned bool
+	}{
+		{name: "transferred", rows: full, owned: true},
+		{name: "copied", rows: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, err := fileservice.NewMemoryFS(defines.SharedFileServiceName, fileservice.DisabledCacheConfig, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { fs.Close(context.Background()) })
+			proc := testutil.NewProcess(t, testutil.WithFileService(&ownershipFailFS{fs}))
 
-func TestSortAndSyncRetainsUntransferredBatchOnWriteError(t *testing.T) {
-	ctx := context.Background()
-	enabledHere := fault.Enable()
-	t.Cleanup(func() {
-		_, _ = fault.RemoveFaultPoint(ctx, objectio.FJ_CNFlushSmallObjs)
-		if enabledHere {
-			fault.Disable()
-		}
-	})
-	require.NoError(t, fault.AddFaultPoint(ctx, objectio.FJ_CNFlushSmallObjs, ":::", "ECHO", 0, "ownership_db", false))
-	fs, err := fileservice.NewMemoryFS(defines.SharedFileServiceName, fileservice.DisabledCacheConfig, nil)
-	require.NoError(t, err)
-	t.Cleanup(func() { fs.Close(ctx) })
-	proc := testutil.NewProcess(t, testutil.WithFileService(&ownershipFailFS{fs}))
-	input := batch.NewOffHeap([]string{"v"})
-	input.Vecs[0] = vector.NewOffHeapVecWithType(types.New(types.T_varchar, 256, 0))
-	// A partial block uses the copying path; its spill still reaches the
-	// injected write failure before the caller can release the input.
-	for range 4097 {
-		require.NoError(t, vector.AppendBytes(input.Vecs[0], []byte(strings.Repeat("x", 128)), false, proc.Mp()))
+			input := batch.NewWithSchema(true, attrs, typs)
+			bats := []*batch.Batch{input}
+			t.Cleanup(func() {
+				if bats[0] != nil {
+					bats[0].Clean(proc.Mp())
+				}
+			})
+			// A full batch lands exactly at the injected threshold so
+			// WriteOwned can transfer it. A one-row input takes the copy
+			// path and must still flush inside Write.
+			payloadSize := colexec.FaultInjectedS3Threshold
+			if tc.owned {
+				fixedSize := full * (typs[0].TypeSize() + pkType.TypeSize())
+				payloadSize = (payloadSize - fixedSize) / (full / 2)
+			}
+			payload := []byte(strings.Repeat("x", payloadSize))
+			for i := range tc.rows {
+				require.NoError(t, vector.AppendFixed(input.Vecs[0], types.RandomRowid(), false, proc.Mp()))
+				var value []byte
+				if !tc.owned || i < full/2 {
+					value = payload
+				}
+				require.NoError(t, vector.AppendBytes(input.Vecs[1], value, false, proc.Mp()))
+			}
+			input.SetRowCount(tc.rows)
+
+			seenClose, retained := false, false
+			buf := &ownershipTrackingBuffer{BatchFreeList: containers.NewBatchFreeList(nil, nil, true)}
+			buf.onClose = func() { seenClose = true; retained = bats[0] != nil }
+			writer := &s3WriterDelegate{}
+			err = writer.sortAndSyncTombstones(proc, table, process.NewTempAnalyzer(), 0, bats, ioutil.WithBuffer(buf, true))
+			require.ErrorContains(t, err, "injected object write failure")
+			require.True(t, seenClose, "the sinker closes after the failed write")
+			require.Equal(t, !tc.owned, retained, "the caller keeps only batches whose ownership was not transferred")
+			require.Nil(t, bats[0], "both owners release their batches")
+		})
 	}
-	input.SetRowCount(4097)
-	bats := []*batch.Batch{input}
-	seenClose, retained := false, false
-	buf := &ownershipTrackingBuffer{BatchFreeList: containers.NewBatchFreeList(nil, nil, true)}
-	buf.onClose = func() { seenClose = true; retained = bats[0] != nil }
-	table := &planpb.TableDef{
-		DbName: "ownership_db", Name: "ownership_table",
-		Pkey: &planpb.PrimaryKeyDef{PkeyColName: "absent"},
-		Cols: []*planpb.ColDef{{Name: "v", Typ: planpb.Type{Id: int32(types.T_varchar), Width: 256}}},
-	}
-	writer := &s3WriterDelegate{}
-	err = writer.sortAndSyncOneTable(proc, table, process.NewTempAnalyzer(), 0, false, bats, true, ioutil.WithBuffer(buf, true))
-	require.ErrorContains(t, err, "injected object write failure")
-	require.True(t, seenClose)
-	require.True(t, retained, "the caller retains a batch rejected before transfer")
-	require.Nil(t, bats[0], "the caller's deferred cleanup releases the batch")
 }
 
 type cleanupTestLockService struct {
