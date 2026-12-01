@@ -1217,6 +1217,9 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 	if ordinarySort && !partType.NotNullable && !filterListHasIsNotNullOnCol(scanNode.FilterList, scanTag, partPos) {
 		return nil, nil
 	}
+	if ordinarySort && vecCtx.vecArgExpr == nil && slices.ContainsFunc(vecCtx.distFnExpr.Args, vectorProbeHasRuntimeLiteral) {
+		return nil, nil
+	}
 
 	// Matching folds and retypes the probe. The relational expression is still
 	// needed if this index is declined, including during the applicability check.

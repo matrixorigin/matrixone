@@ -655,9 +655,21 @@ func TestBuildVectorSortContextThroughJoin_RejectsNullableProviderVector(t *test
 		joinType:       plan.Node_INNER,
 		providerSingle: true,
 	})
+	sort := tc.builder.qry.Nodes[tc.projNode.Children[0]]
+	probe := sort.OrderBy[0].Expr.GetF().Args[1]
+	probe.Typ.NotNullable = true
+	require.Nil(t, tc.builder.buildVectorSortContextThroughJoin(tc.projNode))
 
-	vecCtx := tc.builder.buildVectorSortContextThroughJoin(tc.projNode)
-	require.Nil(t, vecCtx)
+	// The same stale annotation on a passthrough projection is no stronger.
+	tag := tc.builder.genNewBindTag()
+	project := &plan.Node{NodeType: plan.Node_PROJECT, BindingTags: []int32{tag},
+		Children: []int32{tc.providerNodeID}, ProjectList: []*plan.Expr{probe}}
+	require.False(t, tc.builder.providerColIsNonNull(project, tag, 0))
+
+	provider := tc.builder.qry.Nodes[tc.providerNodeID]
+	provider.FilterList = append(provider.FilterList, newVectorJoinIsNotNullFilter(provider.BindingTags[0], 1))
+	require.True(t, tc.builder.providerColIsNonNull(project, tag, 0))
+	require.NotNil(t, tc.builder.buildVectorSortContextThroughJoin(tc.projNode))
 }
 
 func TestBuildVectorSortContextThroughJoin_RejectsLimitOnlyProvider(t *testing.T) {

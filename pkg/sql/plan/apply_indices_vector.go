@@ -15,6 +15,8 @@
 package plan
 
 import (
+	"slices"
+
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
@@ -497,14 +499,12 @@ func (builder *QueryBuilder) isNonNullVectorProviderArg(providerNode *plan.Node,
 	if vecArgExpr == nil {
 		return false
 	}
-	if vecArgExpr.Typ.NotNullable {
-		return true
+	if col := vecArgExpr.GetCol(); col != nil {
+		// Matching a vector index may retype an operand. Follow a column to
+		// the scan or predicate that establishes its actual nullability.
+		return builder.providerColIsNonNull(providerNode, col.RelPos, col.ColPos)
 	}
-	col := vecArgExpr.GetCol()
-	if col == nil {
-		return false
-	}
-	return builder.providerColIsNonNull(providerNode, col.RelPos, col.ColPos)
+	return vecArgExpr.Typ.NotNullable
 }
 
 func (builder *QueryBuilder) providerColIsNonNull(node *plan.Node, tag int32, colPos int32) bool {
@@ -519,34 +519,41 @@ func (builder *QueryBuilder) providerColIsNonNull(node *plan.Node, tag int32, co
 		if len(node.BindingTags) == 0 || node.BindingTags[0] != tag || node.TableDef == nil {
 			return false
 		}
-		return colPos >= 0 && int(colPos) < len(node.TableDef.Cols) && node.TableDef.Cols[colPos].Typ.NotNullable
+		return colPos >= 0 && int(colPos) < len(node.TableDef.Cols) &&
+			node.TableDef.Cols[colPos] != nil && node.TableDef.Cols[colPos].Typ.NotNullable
 	case plan.Node_PROJECT:
 		if len(node.BindingTags) > 0 && node.BindingTags[0] == tag {
 			if colPos < 0 || int(colPos) >= len(node.ProjectList) {
 				return false
 			}
 			projectExpr := node.ProjectList[colPos]
-			if projectExpr.Typ.NotNullable {
-				return true
-			}
-			if projectCol := projectExpr.GetCol(); projectCol != nil && len(node.Children) == 1 {
-				return builder.providerColIsNonNull(
-					builder.qry.Nodes[node.Children[0]],
-					projectCol.RelPos,
-					projectCol.ColPos,
+			if projectCol := projectExpr.GetCol(); projectCol != nil {
+				return len(node.Children) == 1 && builder.providerColIsNonNull(
+					builder.qry.Nodes[node.Children[0]], projectCol.RelPos, projectCol.ColPos,
 				)
 			}
-			return false
-		}
-	case plan.Node_SORT:
-		if filterListHasIsNotNullOnCol(node.FilterList, tag, colPos) {
-			return true
+			return projectExpr != nil && projectExpr.Typ.NotNullable
 		}
 	}
 	for _, childID := range node.Children {
 		if builder.providerColIsNonNull(builder.qry.Nodes[childID], tag, colPos) {
 			return true
 		}
+	}
+	return false
+}
+
+// ConstantFold can replace an enclosing cast or function with a fresh literal.
+// Check the original probe before folding can discard a child's runtime source.
+func vectorProbeHasRuntimeLiteral(expr *plan.Expr) bool {
+	if lit := expr.GetLit(); lit != nil {
+		return lit.Src != nil
+	}
+	if fn := expr.GetF(); fn != nil {
+		return slices.ContainsFunc(fn.Args, vectorProbeHasRuntimeLiteral)
+	}
+	if list := expr.GetList(); list != nil {
+		return slices.ContainsFunc(list.List, vectorProbeHasRuntimeLiteral)
 	}
 	return false
 }

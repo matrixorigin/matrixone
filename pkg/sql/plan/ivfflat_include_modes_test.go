@@ -250,6 +250,13 @@ func TestIvfOrdinarySortBindsBothDistanceOperands(t *testing.T) {
 		Value: &plan.Literal_VecVal{VecVal: "[1,1,1]"},
 		Src:   variable,
 	}}}
+	stableCast, err := makePlan2CastExpr(t.Context(), makePlan2StringConstExprWithType("[1,1,1]"),
+		plan.Type{Id: int32(types.T_array_float32), Width: 3})
+	require.NoError(t, err)
+	require.Len(t, stableCast.GetF().GetArgs(), 2)
+	require.NotNil(t, stableCast.GetF().Args[0].GetLit())
+	runtimeCast := DeepCopyExpr(stableCast)
+	runtimeCast.GetF().Args[0].GetLit().Src = variable
 	for _, tc := range []struct {
 		name         string
 		probe        *plan.Expr
@@ -262,6 +269,8 @@ func TestIvfOrdinarySortBindsBothDistanceOperands(t *testing.T) {
 		{name: "unbound parameter", probe: param},
 		{name: "session variable", probe: variable},
 		{name: "runtime-sourced literal", probe: runtimeLiteral},
+		{name: "cast of a stable literal", probe: stableCast, wantIVF: true},
+		{name: "cast of a runtime-sourced literal", probe: runtimeCast},
 		{name: "explicit nprobe with a parameter", probe: param, explicitRank: true, wantIVF: true},
 		{name: "same position on another input", otherBinding: true},
 	} {
