@@ -356,11 +356,11 @@ func (obj *aobject) OnReplayAppendPayload(bat *batch.BatchWithDeletes, attrs []s
 // columns, but their WAL carries the same bytes and physical vector layout.
 // Keep user-column collations and all other type metadata strict.
 func normalizeLegacyCatalogWALTypes(tableID uint64, bat *batch.BatchWithDeletes, schema *catalog.Schema) {
-	if !pkgcatalog.IsSystemTable(tableID) || len(schema.ColDefs) != len(bat.Vecs) {
+	if !pkgcatalog.IsSystemTable(tableID) {
 		return
 	}
 	for i, col := range schema.ColDefs {
-		if bat.Vecs[i] == nil {
+		if !hasColumn(bat, i) {
 			continue
 		}
 		expected := col.Type

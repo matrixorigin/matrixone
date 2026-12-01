@@ -18,6 +18,7 @@ import (
 	"context"
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
@@ -180,7 +181,7 @@ func (appender *objectAppender) ApplyAppendAt(
 	if writeSchema != nil {
 		source = writeSchema.(*catalog.Schema)
 	}
-	var key containers.Vector
+	var key *vector.Vector
 	if err = node.ApplyAppendAtLocked(bat, offset, source, func() error {
 		var pkIdx int
 		key, pkIdx = node.appendPrimaryKey(bat, source)
@@ -199,7 +200,7 @@ func (appender *objectAppender) ApplyAppendAt(
 	return nil
 }
 
-func (node *memoryNode) appendPrimaryKey(bat *batch.BatchWithDeletes, source *catalog.Schema) (containers.Vector, int) {
+func (node *memoryNode) appendPrimaryKey(bat *batch.BatchWithDeletes, source *catalog.Schema) (*vector.Vector, int) {
 	schema := node.writeSchema
 	if !schema.HasPK() || schema.IsSecondaryIndexTable() {
 		return nil, 0

@@ -434,6 +434,60 @@ func TestApplyAppendAtInRangeNullBitmapFailure(t *testing.T) {
 	require.Equal(t, []uint32{offset}, positions)
 }
 
+func TestReplayAppendAfterStringWidthIncrease(t *testing.T) {
+	for _, oid := range []types.T{types.T_varchar, types.T_char} {
+		t.Run(oid.String(), func(t *testing.T) {
+			for _, tc := range []struct {
+				name       string
+				width      int32
+				changeType func(*types.Type)
+				wantErr    bool
+			}{
+				{name: "released width", width: 8},
+				{name: "same width", width: 32},
+				{name: "narrowed schema", width: 64, wantErr: true},
+				{name: "different charset", width: 8, changeType: func(typ *types.Type) { typ.Charset++ }, wantErr: true},
+				{name: "different collation", width: 8, changeType: func(typ *types.Type) { typ.CollationVersion++ }, wantErr: true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					wideType := oid.ToType()
+					wideType.Width = 32
+					schema := catalog.NewEmptySchema("widened")
+					require.NoError(t, schema.AppendPKCol("id", types.T_int64.ToType(), 0))
+					require.NoError(t, schema.AppendCol("value", wideType))
+					require.NoError(t, schema.Finalize(false))
+
+					mp := mpool.MustNewZero()
+					defer mpool.DeleteMPool(mp)
+					walType := wideType
+					walType.Width = tc.width
+					if tc.changeType != nil {
+						tc.changeType(&walType)
+					}
+					wal := containers.BuildBatch([]types.Type{types.T_int64.ToType(), walType}, containers.Options{Allocator: mp})
+					defer wal.Close()
+					require.NoError(t, vector.AppendFixed(wal.Vecs[0], int64(1), false, mp))
+					require.NoError(t, vector.AppendBytes(wal.Vecs[1], []byte("released"), false, mp))
+					node := &memoryNode{writeSchema: schema, data: containers.BuildBatch(
+						schema.AllTypes(), containers.Options{Allocator: mp},
+					)}
+					defer node.data.Close()
+					err := node.ApplyAppendAtLocked(wal, 0, schema, nil)
+					if tc.wantErr {
+						require.ErrorContains(t, err, "invalid append vector")
+						require.Zero(t, node.data.Length())
+						return
+					}
+					require.NoError(t, err)
+					require.Equal(t, int64(1), node.data.Vecs[0].GetValue(0))
+					require.Equal(t, []byte("released"), node.data.Vecs[1].GetValue(0))
+					require.Equal(t, wideType, *node.data.Vecs[1].GetType())
+				})
+			}
+		})
+	}
+}
+
 func TestReplayAppendLegacyCatalogWALTextType(t *testing.T) {
 	schema := catalog.SystemDBSchema
 	name := pkgcatalog.SystemDBAttr_Name

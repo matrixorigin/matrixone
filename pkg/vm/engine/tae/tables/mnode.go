@@ -364,6 +364,17 @@ func (node *memoryNode) ApplyAppendLocked(
 	return
 }
 
+// The catalog can checkpoint a wider CHAR or VARCHAR before the TN stops
+// writing vectors with the old declared width. Widening leaves the stored
+// representation intact. Keep all other type checks, including collation.
+func appendTypeCompatible(stored, expected types.Type) bool {
+	if (expected.Oid == types.T_char || expected.Oid == types.T_varchar) &&
+		stored.Width > 0 && stored.Width < expected.Width {
+		stored.Width = expected.Width
+	}
+	return expected.Eq(stored)
+}
+
 // validateAppendLayout checks the entire source layout before modifying data or
 // the index. A subset of names cannot establish a WAL layout's high-water mark.
 func (node *memoryNode) validateAppendLayout(bat *batch.BatchWithDeletes, source *catalog.Schema) (*objectio.ColumnReadSpec, []*catalog.ColDef, error) {
@@ -386,12 +397,12 @@ func (node *memoryNode) validateAppendLayout(bat *batch.BatchWithDeletes, source
 		if vec.Length() != rows {
 			return nil, nil, moerr.NewInternalErrorNoCtxf("invalid append vector for column %q", col.Name)
 		}
-		if !col.Type.Eq(*vec.GetType()) {
+		if !appendTypeCompatible(*vec.GetType(), col.Type) {
 			return nil, nil, moerr.NewInternalErrorNoCtxf("invalid append vector for column %q: expected type %#v, got %#v", col.Name, col.Type, *vec.GetType())
 		}
 		if source != schema {
 			if dst, present := schema.SeqnumMap[col.SeqNum]; present {
-				if !schema.ColDefs[dst].Type.Eq(col.Type) {
+				if !appendTypeCompatible(col.Type, schema.ColDefs[dst].Type) {
 					return nil, nil, moerr.NewInternalErrorNoCtxf("append column %q changed type at sequence %d", col.Name, col.SeqNum)
 				}
 			} else if !col.PhyAddr && uint32(col.SeqNum) >= schema.Extra.NextColSeqnum {
@@ -650,7 +661,7 @@ func schemaOrder(bat *batch.BatchWithDeletes, attrs []string, schema *catalog.Sc
 	ordered.Vecs = make([]*vector.Vector, len(schema.ColDefs))
 	for i, attr := range attrs {
 		idx := schema.GetColIdx(attr)
-		if idx < 0 {
+		if idx < 0 || schema.ColDefs[idx].Name != attr {
 			return nil, moerr.NewInternalErrorNoCtxf("schema %s has no column %s", schema.Name, attr)
 		}
 		if ordered.Vecs[idx] != nil || bat.Vecs[i] == nil {
