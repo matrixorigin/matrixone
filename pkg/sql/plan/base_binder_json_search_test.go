@@ -22,6 +22,9 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 )
@@ -112,4 +115,30 @@ func TestBindJSONSearchEmptyEscapeHonorsSQLMode(t *testing.T) {
 	_, err = bindFuncExprAndConstFoldInternal(
 		proc.Ctx, proc, "json_search", nullEscape, true, false, nil)
 	require.NoError(t, err)
+}
+
+func TestBindJSONSearchConstantCaseEscape(t *testing.T) {
+	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	const sql = `SELECT JSON_SEARCH('["a_b"]', 'one', 'a!_b', CASE WHEN 1 = 1 THEN '!' ELSE JSON_UNQUOTE(JSON_EXTRACT('invalid JSON', '$.a')) END)`
+	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+
+	bound, err := BuildPlan(compiler, stmt, false, nil)
+	require.NoError(t, err)
+	require.NotNil(t, bound.GetQuery())
+}
+
+func TestBindJSONSearchEscapeDoesNotEvaluateForIndexMaintenance(t *testing.T) {
+	proc := newPlanTestProcess(t)
+	proc.GetSessionInfo().SqlMode = "NO_BACKSLASH_ESCAPES"
+	compiler := NewMockCompilerContext(false, proc)
+	const sql = `SELECT JSON_SEARCH('["a_b"]', 'one', 'a_b', CONCAT('', ''))`
+	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+
+	require.NoError(t, BindIndexMaintenanceView(compiler, stmt.(*tree.Select)))
+	_, err = BuildPlan(compiler, stmt, false, nil)
+	require.ErrorContains(t, err, "Incorrect arguments to json_search")
 }

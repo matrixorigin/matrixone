@@ -19,8 +19,6 @@ import (
 	"math"
 	"strconv"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/common/util"
 )
@@ -142,13 +140,13 @@ func newPathGenerator(path string) *pathGenerator {
 	}
 }
 
+func isJSONPathSpace(b byte) bool {
+	return b == ' ' || b >= '\t' && b <= '\r'
+}
+
 func (pg *pathGenerator) trimSpace() {
-	for pg.hasNext() {
-		r, size := utf8.DecodeRuneInString(pg.pathStr[pg.pos:])
-		if !unicode.IsSpace(r) {
-			return
-		}
-		pg.skip(size)
+	for pg.hasNext() && isJSONPathSpace(pg.front()) {
+		pg.next()
 	}
 }
 
@@ -335,27 +333,22 @@ func (pg *pathGenerator) generateKey(legs []subPath, strictIdentifiers bool) ([]
 		var key string
 		if pg.front() == '"' {
 			pg.next()
-			str, isEnd := pg.nextUtil(func(b byte) bool {
-				if b == '\\' {
+			start := pg.pos
+			for pg.hasNext() && pg.front() != '"' {
+				if pg.next() == '\\' && pg.hasNext() {
 					pg.next()
-					return true
 				}
-				return b != '"'
-			})
-			if isEnd {
+			}
+			if !pg.hasNext() {
 				return nil, false
 			}
+			key = pg.pathStr[start:pg.pos]
 			pg.next()
-			key = str
 			quoted = true
 		} else {
-			key = pg.pathStr[pg.pos:]
-			if end := strings.IndexFunc(key, func(r rune) bool {
-				return unicode.IsSpace(r) || r == '.' || r == '[' || r == '*'
-			}); end >= 0 {
-				key = key[:end]
-			}
-			pg.skip(len(key))
+			key, _ = pg.nextUtil(func(b byte) bool {
+				return !isJSONPathSpace(b) && b != '.' && b != '[' && b != '*'
+			})
 		}
 		key = "\"" + key + "\""
 		// Strict JSON decoding rejects isolated UTF-16 surrogates.
