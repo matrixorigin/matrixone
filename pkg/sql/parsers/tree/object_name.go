@@ -53,7 +53,7 @@ func (node *UnresolvedObjectName) Format(ctx *FmtCtx) {
 	prefix := ""
 	for i := node.NumParts - 1; i >= 0; i-- {
 		ctx.WriteString(prefix)
-		ctx.WriteString(node.Parts[i])
+		ctx.WriteIdentifier(Identifier(node.Parts[i]))
 		prefix = "."
 	}
 }

@@ -85,7 +85,7 @@ func (node *ShowCreateDatabase) Format(ctx *FmtCtx) {
 		ctx.WriteString(" if not exists")
 	}
 	ctx.WriteByte(' ')
-	ctx.WriteString(string(node.Name))
+	ctx.WriteIdentifier(Identifier(node.Name))
 	if node.AtTsExpr != nil {
 		ctx.WriteString(" ")
 		node.AtTsExpr.Format(ctx)
@@ -134,7 +134,7 @@ func (node *ShowColumns) Format(ctx *FmtCtx) {
 	}
 	if node.DBName != "" {
 		ctx.WriteString(" from ")
-		ctx.WriteString(node.DBName)
+		ctx.WriteIdentifier(Identifier(node.DBName))
 	}
 	if node.Like != nil {
 		ctx.WriteByte(' ')
@@ -252,7 +252,7 @@ func (node *ShowTarget) Format(ctx *FmtCtx) {
 	ctx.WriteString(node.Type.String())
 	if node.DbName != "" {
 		ctx.WriteString(" from ")
-		ctx.WriteString(node.DbName)
+		ctx.WriteIdentifier(Identifier(node.DbName))
 	}
 	if node.Like != nil {
 		ctx.WriteByte(' ')
@@ -277,7 +277,7 @@ func (node *ShowTableStatus) Format(ctx *FmtCtx) {
 	ctx.WriteString("show table status")
 	if node.DbName != "" {
 		ctx.WriteString(" from ")
-		ctx.WriteString(node.DbName)
+		ctx.WriteIdentifier(Identifier(node.DbName))
 	}
 	if node.Like != nil {
 		ctx.WriteByte(' ')
@@ -351,7 +351,7 @@ func (node *ShowSequences) Format(ctx *FmtCtx) {
 	ctx.WriteString("show sequences")
 	if node.DBName != "" {
 		ctx.WriteString(" from ")
-		ctx.WriteString(node.DBName)
+		ctx.WriteIdentifier(Identifier(node.DBName))
 	}
 	if node.Where != nil {
 		ctx.WriteByte(' ')
@@ -384,7 +384,7 @@ func (node *ShowTables) Format(ctx *FmtCtx) {
 	ctx.WriteString(" tables")
 	if node.DBName != "" {
 		ctx.WriteString(" from ")
-		ctx.WriteString(node.DBName)
+		ctx.WriteIdentifier(Identifier(node.DBName))
 	}
 	if node.Like != nil {
 		ctx.WriteByte(' ')
@@ -587,7 +587,7 @@ func (node *ShowIndex) Format(ctx *FmtCtx) {
 	}
 	if node.DbName != "" {
 		ctx.WriteString(" from ")
-		ctx.WriteString(node.DbName)
+		ctx.WriteIdentifier(Identifier(node.DbName))
 	}
 	if node.Where != nil {
 		ctx.WriteByte(' ')
@@ -722,7 +722,7 @@ func (node *ShowTableNumber) Format(ctx *FmtCtx) {
 	ctx.WriteString("show table_number")
 	if node.DbName != "" {
 		ctx.WriteString(" from ")
-		ctx.WriteString(node.DbName)
+		ctx.WriteIdentifier(Identifier(node.DbName))
 	}
 }
 func (node *ShowTableNumber) GetStatementType() string { return "Show Table Number" }
@@ -749,7 +749,7 @@ func (node *ShowColumnNumber) Format(ctx *FmtCtx) {
 	}
 	if node.DbName != "" {
 		ctx.WriteString(" from ")
-		ctx.WriteString(node.DbName)
+		ctx.WriteIdentifier(Identifier(node.DbName))
 	}
 }
 func (node *ShowColumnNumber) GetStatementType() string { return "Show Column Number" }
@@ -777,7 +777,7 @@ func (node *ShowTableValues) Format(ctx *FmtCtx) {
 	}
 	if node.DbName != "" {
 		ctx.WriteString(" from ")
-		ctx.WriteString(node.DbName)
+		ctx.WriteIdentifier(Identifier(node.DbName))
 	}
 }
 func (node *ShowTableValues) GetStatementType() string { return "Show Table Values" }
@@ -906,7 +906,7 @@ func (node *ShowTableSize) Format(ctx *FmtCtx) {
 	}
 	if node.DbName != "" {
 		ctx.WriteString(" from ")
-		ctx.WriteString(node.DbName)
+		ctx.WriteIdentifier(Identifier(node.DbName))
 	}
 }
 func (node *ShowTableSize) GetStatementType() string { return "Show Table Size" }

@@ -1071,6 +1071,40 @@ func TestRewriteCloneStarlarkSQLPreservesDescribeColumn(t *testing.T) {
 	require.Equal(t, "describe `target_db`.`probe` `other-col`", rewritten)
 }
 
+func TestRewriteCloneStarlarkSQLPreservesShowObjectNames(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		query     string
+		parts     int
+		tableName string
+		schema    string
+		fromDB    string
+	}{
+		{
+			query: "show columns from `sales.led``ger` from source_db",
+			parts: 1, tableName: "sales.led`ger", fromDB: "target.db",
+		},
+		{
+			query: "show columns from source_db.`sales.ledger`",
+			parts: 2, tableName: "sales.ledger", schema: "target.db",
+		},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			rewritten, err := rewriteCloneSQLRoutineBody(ctx, tc.query, "", "source_db", "target.db", 1, cloneStarlarkSQLLiteral)
+			require.NoError(t, err)
+			statements, err := parsers.Parse(ctx, dialect.MYSQL, rewritten, 1)
+			require.NoError(t, err)
+			defer freeStatements(statements)
+			require.Len(t, statements, 1)
+			columns := statements[0].(*tree.ShowColumns)
+			require.Equal(t, tc.parts, columns.Table.NumParts)
+			require.Equal(t, tc.tableName, columns.Table.GetTableName())
+			require.Equal(t, tc.schema, columns.Table.GetDBName())
+			require.Equal(t, tc.fromDB, columns.DBName)
+		})
+	}
+}
+
 func TestRewriteCloneStarlarkSQLPreservesOutfileOptions(t *testing.T) {
 	ctx := context.Background()
 	const query = `select id from source_db.probe into outfile 'target''file.csv' format 'csv' splitsize '2K' fields terminated by '||' enclosed by '' escaped by '!' lines starting by '>' terminated by '\r\n' header 'false' max_file_size 8 force_quote (id)`

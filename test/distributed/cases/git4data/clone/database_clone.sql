@@ -139,6 +139,8 @@ create table db_join_clone_src.t1(c int, b int);
 create table db_join_clone_src.t2(a int, b int);
 create table db_join_clone_src.t3(b int, c int);
 create table db_join_clone_src.replace_probe(id int primary key, v int default 7);
+create table db_join_clone_src.`sales.ledger` (original_column int);
+create table db_join_clone_src.ledger (other_column int);
 insert into db_join_clone_src.t1 values (3, 1);
 insert into db_join_clone_src.t2 values (2, 1);
 insert into db_join_clone_src.t3 values (1, 3);
@@ -177,6 +179,11 @@ create procedure db_join_clone_src.p_enum() language 'starlark'
 $$
 rows, err = mo.sql(r"create view db_join_clone_src.v_enum as select cast(1 as enum('north\\west','east')) as ev from db_join_clone_src.t1")
 $$;
+create procedure db_join_clone_src.p_show_columns(out answer varchar(128)) language 'starlark'
+$$
+rows, err = mo.sql("show columns from `sales.ledger` from db_join_clone_src")
+out_answer = rows[0][0] if err == None else err
+$$;
 create database db_join_clone_dst clone db_join_clone_src;
 call db_join_clone_src.p(@join_source);
 call db_join_clone_dst.p(@join_target);
@@ -207,6 +214,9 @@ call db_join_clone_dst.p_prepare();
 execute clone_assignment;
 select @clone_prepared_hit as clone_prepared;
 deallocate prepare clone_assignment;
+call db_join_clone_src.p_show_columns(@show_source);
+call db_join_clone_dst.p_show_columns(@show_target);
+select @show_source, @show_target;
 drop database db_join_clone_dst;
 drop database db_join_clone_src;
 
