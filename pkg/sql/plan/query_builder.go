@@ -4628,6 +4628,7 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 		}
 		rootID, _ = builder.fuseScalarAggregates(rootID)
 		builder.splitAvgAggregates(rootID)
+		rootID, _ = builder.fuseConditionalScalarCounts(rootID)
 		clear(colRefCnt)
 		builder.countColRefs(rootID, colRefCnt)
 		// Removing a proof-eliminated aggregate can expose a direct Project ->
