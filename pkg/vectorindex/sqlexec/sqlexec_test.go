@@ -146,6 +146,61 @@ func TestProcessBackedSQLPropagatesCNLabels(t *testing.T) {
 	require.Equal(t, "tp", capturing.txnLabels[0]["role"])
 }
 
+type exactSearchExecutor struct {
+	MockSQLExecutor
+	exec func(context.Context, executor.Options) (executor.Result, error)
+}
+
+func (e *exactSearchExecutor) Exec(ctx context.Context, _ string, opts executor.Options) (executor.Result, error) {
+	return e.exec(ctx, opts)
+}
+
+func TestIvfExactSearchUsesPipelineContextAndBinaryParams(t *testing.T) {
+	mp := mpool.MustNewZero()
+	proc := testutil.NewProcessWithMPool(t, "", mp)
+	defer proc.Free()
+	rt := moruntime.ServiceRuntime(proc.GetService())
+	previous, hadPrevious := rt.GetGlobalVariables(moruntime.InternalSQLExecutor)
+	top := context.WithValue(t.Context(), defines.TenantIDKey{}, uint32(7))
+	proc.ReplaceTopCtx(top)
+	proc.BuildPipelineContext(top)
+	defer proc.Cancel(nil)
+
+	sqlproc := NewSqlProcess(proc)
+	sqlproc.IvfMembershipFilter = []byte("old filter")
+	keys := []byte{0, 0x27, 0x5c, 0x80, 0xff}
+	called := false
+	exec := &exactSearchExecutor{exec: func(ctx context.Context, opts executor.Options) (executor.Result, error) {
+		called = true
+		require.Equal(t, true, ctx.Value(defines.IvfExactSearch{}))
+		require.Nil(t, ctx.Value(defines.IvfMembershipFilter{}))
+		require.True(t, opts.DisableIncrStatement())
+
+		params, err := opts.StatementOption().Params(mp)
+		require.NoError(t, err)
+		defer params.Free(mp)
+		require.Equal(t, 1, params.Length())
+		require.Equal(t, keys, params.GetBytesAt(0))
+
+		proc.Cancel(context.Canceled)
+		require.NoError(t, top.Err())
+		return executor.Result{}, ctx.Err()
+	}}
+	rt.SetGlobalVariables(moruntime.InternalSQLExecutor, exec)
+	t.Cleanup(func() {
+		if hadPrevious {
+			rt.SetGlobalVariables(moruntime.InternalSQLExecutor, previous)
+		} else {
+			rt.CompareAndDeleteGlobalVariables(moruntime.InternalSQLExecutor, exec)
+		}
+	})
+
+	_, err := RunIvfExactSearch(sqlproc, "select 1", keys)
+	require.True(t, called)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, []byte("old filter"), sqlproc.IvfMembershipFilter)
+}
+
 func TestFinishTxnWithCleanupContextUsesFreshContext(t *testing.T) {
 	bodyErr := context.Canceled
 	var rollbackTenant any

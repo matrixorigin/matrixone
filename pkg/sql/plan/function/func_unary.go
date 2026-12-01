@@ -6016,72 +6016,6 @@ func VecFromBase64[T types.ArrayElement](parameters []*vector.Vector, result vec
 	return nil
 }
 
-// Compress: COMPRESS(string) - Compresses a string using zlib compression
-// MySQL format: 4-byte length (little-endian) + compressed data
-func Compress(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	source := vector.GenerateFunctionStrParameter(parameters[0])
-	rs := vector.MustFunctionResult[types.Varlena](result)
-
-	rowCount := uint64(length)
-	for i := uint64(0); i < rowCount; i++ {
-		if selectList != nil && selectList.Contains(i) {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		data, null := source.GetStrValue(i)
-		if null {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		// Compress using zlib (flate)
-		var buf bytes.Buffer
-		writer, err := flate.NewWriter(&buf, flate.DefaultCompression)
-		if err != nil {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		_, err = writer.Write(data)
-		if err != nil {
-			writer.Close()
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		err = writer.Close()
-		if err != nil {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
-		compressed := buf.Bytes()
-
-		// MySQL format: 4-byte length (little-endian) + compressed data
-		originalLen := uint32(len(data))
-		result := make([]byte, 4+len(compressed))
-		binary.LittleEndian.PutUint32(result[0:4], originalLen)
-		copy(result[4:], compressed)
-
-		if err := rs.AppendBytes(result, false); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
 // Uncompress: UNCOMPRESS(string) - Uncompresses a string compressed by COMPRESS()
 // Reads 4-byte length, then decompresses the rest
 func Uncompress(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
@@ -9489,24 +9423,6 @@ func CheckAsyncDatalinkSource(ivecs []*vector.Vector, result vector.FunctionResu
 			}
 		}
 		if err := rs.Append(true, false); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// appendRepeatedBytesResultWithSelection keeps a constant file read singular
-// while preserving the output cardinality and selection mask.
-func appendRepeatedBytesResultWithSelection(rs *vector.FunctionResult[types.Varlena], value []byte, length int, selection *FunctionSelectList) error {
-	if selection.IgnoreAllRow() {
-		rs.SetNullResult(uint64(length))
-		return nil
-	}
-	if length == 0 {
-		return nil
-	}
-	for row := uint64(0); row < uint64(length); row++ {
-		if err := rs.AppendBytes(value, selection.Contains(row)); err != nil {
 			return err
 		}
 	}

@@ -14,7 +14,6 @@ package vector
 import (
 	"bytes"
 	"testing"
-	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -28,7 +27,7 @@ func sameAreaOwnership(before, after []byte) bool {
 	if cap(before) == 0 {
 		return true
 	}
-	return unsafe.SliceData(before) == unsafe.SliceData(after)
+	return &before[:1][0] == &after[:1][0]
 }
 
 // This is a contract test, not a test which expects the leak. Only the
@@ -105,8 +104,8 @@ func TestAreaGrowthAdmissionPreservesCleanup(t *testing.T) {
 				if !sameAreaOwnership(oldArea, dst.GetArea()) {
 					areaLost = true
 					t.Errorf("rejected growth discarded owned area: before=(nil=%t,len=%d,cap=%d,ptr=%p) after=(nil=%t,len=%d,cap=%d,ptr=%p)",
-						oldArea == nil, len(oldArea), cap(oldArea), unsafe.SliceData(oldArea),
-						dst.GetArea() == nil, len(dst.GetArea()), cap(dst.GetArea()), unsafe.SliceData(dst.GetArea()))
+						oldArea == nil, len(oldArea), cap(oldArea), oldArea,
+						dst.GetArea() == nil, len(dst.GetArea()), cap(dst.GetArea()), dst.GetArea())
 				}
 				if !bytes.Equal(oldBytes, dst.GetArea()) {
 					t.Errorf("rejected growth changed owned bytes: before=%d after=%d", len(oldArea), len(dst.GetArea()))

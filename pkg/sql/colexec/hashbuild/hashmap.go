@@ -87,6 +87,7 @@ type HashmapBuilder struct {
 	// must not be retried or re-spilled.
 	runtimeFilterCollectionFallback  bool
 	runtimeFilterKeysRequired        bool
+	membershipKeyChunks              bool
 	optionalRuntimeFilterMaxKeyBytes int
 	optionalRuntimeFilterMaxKeys     int
 	uniqueKeyRowsHint                int
@@ -290,6 +291,7 @@ func (hb *HashmapBuilder) Reset(proc *process.Process, hashTableHasNotSent bool)
 	hb.uniqueKeys.free(proc.Mp())
 	hb.uniqueKeySlots = nil
 	hb.runtimeFilterKeysRequired = false
+	hb.membershipKeyChunks = false
 	hb.optionalRuntimeFilterMaxKeyBytes = 0
 	hb.optionalRuntimeFilterMaxKeys = 0
 	hb.uniqueKeyRowsHint = 0
@@ -312,6 +314,7 @@ func (hb *HashmapBuilder) Free(proc *process.Process) {
 	hb.uniqueKeySlots = nil
 	hb.runtimeFilterCollectionFallback = false
 	hb.runtimeFilterKeysRequired = false
+	hb.membershipKeyChunks = false
 	hb.optionalRuntimeFilterMaxKeyBytes = 0
 	hb.optionalRuntimeFilterMaxKeys = 0
 	hb.uniqueKeyRowsHint = 0

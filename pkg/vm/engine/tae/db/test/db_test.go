@@ -1320,6 +1320,75 @@ func TestFlushTableErrorHandle(t *testing.T) {
 	}
 }
 
+type flushMergePanicKey struct{}
+
+const flushMergePanic = "injected merge write panic"
+
+type flushMergePanicFS struct {
+	fileservice.FileService
+	snapshotWrites atomic.Int32
+}
+
+func (fs *flushMergePanicFS) Write(ctx context.Context, vec fileservice.IOVector) error {
+	if ctx.Value(flushMergePanicKey{}) != nil {
+		panic(flushMergePanic)
+	}
+	fs.snapshotWrites.Add(1)
+	return fs.FileService.Write(ctx, vec)
+}
+
+func TestFlushTableTailRetiresQueuedSnapshotOnPanic(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.TestCheckpointTimeout)
+	defer cancel()
+	opts := config.WithLongScanAndCKPOpts(nil)
+	opts.SchedulerCfg = &options.SchedulerCfg{IOWorkers: 1, AsyncWorkers: 1}
+	tae := testutil.NewTestEngineWithDir(ctx, t.TempDir(), t, opts)
+	defer tae.Close()
+
+	schema := catalog.MockSchemaAll(2, 0)
+	bat := catalog.MockBatch(schema, 3)
+	defer bat.Close()
+	testutil.CreateRelationAndAppend(t, 0, tae.DB, testutil.DefaultTestDB, schema, bat, true)
+
+	txn, rel := testutil.GetDefaultRelation(t, tae.DB, schema.Name)
+	defer func() { assert.NoError(t, txn.Rollback(context.Background())) }()
+	metas := testutil.GetAllAppendableMetas(rel, false)
+	require.Len(t, metas, 1)
+
+	fs := &flushMergePanicFS{FileService: tae.Runtime.Fs}
+	rt := dbutils.NewRuntime(
+		dbutils.WithRuntimeObjectFS(fs),
+		dbutils.WithRuntimeSmallPool(tae.Runtime.VectorPool.Small),
+		dbutils.WithRuntimeTransientPool(tae.Runtime.VectorPool.Transient),
+		dbutils.WithRuntimeScheduler(tae.Runtime.Scheduler),
+		dbutils.WithRuntimeOptions(opts),
+	)
+	flush, err := jobs.NewFlushTableTailTask(tasks.WaitableCtx, txn, metas, nil, rt)
+	require.NoError(t, err)
+
+	// Hold the only I/O worker until the parent has unwound. A fence queued
+	// after the flush confirms the pending snapshot had a chance to execute.
+	unblock := make(chan struct{})
+	release := sync.OnceFunc(func() { close(unblock) })
+	defer release()
+	_, err = rt.Scheduler.ScheduleScopedFn(tasks.WaitableCtx, tasks.IOTask, nil, func() error {
+		<-unblock
+		return nil
+	})
+	require.NoError(t, err)
+
+	require.PanicsWithValue(t, flushMergePanic, func() {
+		_ = flush.Execute(context.WithValue(ctx, flushMergePanicKey{}, true))
+	})
+	fence, err := rt.Scheduler.ScheduleScopedFn(tasks.WaitableCtx, tasks.IOTask, nil, func() error {
+		return nil
+	})
+	require.NoError(t, err)
+	release()
+	require.NoError(t, fence.WaitDone(ctx))
+	require.Zero(t, fs.snapshotWrites.Load(), "a queued snapshot wrote after the parent panicked")
+}
+
 func TestFlushTableErrorHandle2(t *testing.T) {
 	ctx := context.WithValue(context.Background(), jobs.TestFlushBailoutPos2{}, "bail")
 

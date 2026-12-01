@@ -189,11 +189,6 @@ func TestIncludeSearchSQLUsesEntriesVectorType(t *testing.T) {
 			require.Contains(t, roundSQL, wantExpr)
 			require.NotContains(t, roundSQL, "vecf32_from_base64")
 
-			exactSQL, err := idx.buildExactSearchSQL(idxcfg, tblcfg, query, 7, "11,12", []string{"payload"}, "")
-			require.NoError(t, err)
-			require.Contains(t, exactSQL, wantExpr)
-			require.NotContains(t, exactSQL, "vecf32_from_base64")
-			require.Contains(t, exactSQL, "`__mo_index_pri_col` IN (11,12)")
 		})
 	}
 
@@ -210,8 +205,8 @@ func TestIncludeSearchSQLUsesEntriesVectorType(t *testing.T) {
 }
 
 func TestIncludeExactPkSearchAppliesQueryQuantizerAndRestoresDistance(t *testing.T) {
-	oldRunSQL := runSql
-	defer func() { runSql = oldRunSQL }()
+	oldRunSQL := runIvfExactSearch
+	defer func() { runIvfExactSearch = oldRunSQL }()
 
 	const (
 		mul = 10.0
@@ -222,7 +217,7 @@ func TestIncludeExactPkSearchAppliesQueryQuantizerAndRestoresDistance(t *testing
 
 	m := mpool.MustNewZero()
 	proc := testutil.NewProcessWithMPool(t, "", m)
-	runSql = func(sqlproc *sqlexec.SqlProcess, sql string) (executor.Result, error) {
+	runIvfExactSearch = func(sqlproc *sqlexec.SqlProcess, sql string, _ []byte) (executor.Result, error) {
 		capturedSQL = sql
 		bat := batch.NewWithSize(3)
 		bat.Vecs[0] = vector.NewVec(types.T_int64.ToType())
@@ -245,10 +240,10 @@ func TestIncludeExactPkSearchAppliesQueryQuantizerAndRestoresDistance(t *testing
 	}
 	idx := &IvfflatSearchIndex[float32]{Version: 7, QuantMul: mul, QuantAdd: add}
 	sqlproc := sqlexec.NewSqlProcess(proc)
-	sqlproc.ExactPkFilter = "42"
 	includeResult := &vectorindex.IvfIncludeResult{}
 	rt := vectorindex.RuntimeConfig{
 		Limit:                   3,
+		RuntimeFilterData:       integerSearchKeys(t, m, 42),
 		Probe:                   1,
 		OrigFuncName:            metric.DistFn_L2Distance,
 		RequestedIncludeColumns: []string{"payload"},
@@ -267,7 +262,7 @@ func TestIncludeExactPkSearchAppliesQueryQuantizerAndRestoresDistance(t *testing
 	wantPayload := types.ArrayToBase64(quantizer.ApplyInt8(query, mul, add))
 	require.Contains(t, capturedSQL, "vecint8_from_base64('"+wantPayload+"')")
 	require.NotContains(t, capturedSQL, "vecf32_from_base64")
-	require.Contains(t, capturedSQL, "`__mo_index_pri_col` IN (42)")
-	require.NotContains(t, capturedSQL, "ORDER BY vec_dist")
+	require.Contains(t, capturedSQL, "`__mo_index_pri_col`, ?)")
+	require.Contains(t, capturedSQL, "ORDER BY vec_dist LIMIT 3")
 	require.True(t, rt.SearchCursor.Exhausted)
 }
