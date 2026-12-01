@@ -1084,8 +1084,10 @@ func TestRewriteCloneStarlarkSQLPreservesOutfileOptions(t *testing.T) {
 	require.NoError(t, err)
 	defer freeStatements(statements)
 	require.Len(t, statements, 1)
-	expected := tree.SelectIntoExport(original[0].(*tree.Select).Select)
-	actual := tree.SelectIntoExport(statements[0].(*tree.Select).Select)
+	originalSelect := original[0].(*tree.Select)
+	rewrittenSelect := statements[0].(*tree.Select)
+	expected := tree.SelectIntoExportOr(originalSelect.Select, originalSelect.Ep)
+	actual := tree.SelectIntoExportOr(rewrittenSelect.Select, rewrittenSelect.Ep)
 	require.NotNil(t, expected)
 	require.Equal(t, expected, actual)
 }

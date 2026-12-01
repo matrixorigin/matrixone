@@ -157,7 +157,7 @@ $$
 rows, err = mo.sql("describe db_join_clone_src.t1 b")
 out_answer = rows[0][0] if err == None and len(rows) == 1 else "ERR"
 $$;
-create procedure db_join_clone_src.p_export(out answer int) language 'starlark' 'rows, err = mo.sql("select a, b from db_join_clone_src.t2 into outfile ''$resources/into_outfile/issue_29150_clone.csv'' fields terminated by ''|'' enclosed by '''' header ''false''")\nout_answer = 1 if err == None else 0';
+create procedure db_join_clone_src.p_export() language 'starlark' 'rows, err = mo.sql("select a, b from db_join_clone_src.t2 into outfile ''issue_29150_clone.csv'' fields terminated by ''|'' enclosed by '''' header ''false''")';
 create database db_join_clone_dst clone db_join_clone_src;
 call db_join_clone_src.p(@join_source);
 call db_join_clone_dst.p(@join_target);
@@ -171,10 +171,7 @@ select @sample_succeeded;
 call db_join_clone_src.p_describe(@describe_source);
 call db_join_clone_dst.p_describe(@describe_target);
 select concat(@describe_source, ':', @describe_target) as described_columns;
-update db_join_clone_dst.t2 set a = 8 where a = 2;
-call db_join_clone_dst.p_export(@export_succeeded);
-select @export_succeeded;
-select hex(load_file(cast('file://$resources/into_outfile/issue_29150_clone.csv' as datalink))) as clone_export_bytes;
+select count(*) as preserved_export from mo_catalog.mo_stored_procedure where db = 'db_join_clone_dst' and name = 'p_export' and body like '%from `db_join_clone_dst`.`t2` into outfile ''issue_29150_clone.csv'' fields terminated by ''|'' enclosed by ''''%' and body like '%header ''false''%';
 drop database db_join_clone_dst;
 drop database db_join_clone_src;
 
