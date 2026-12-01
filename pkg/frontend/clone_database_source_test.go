@@ -709,12 +709,12 @@ func TestRewriteCloneStoredProcedureBodiesRewritesExecutableWrappers(t *testing.
 		require.Contains(t, rewritten[0].body, "`target_db`.`"+table+"`")
 	}
 	for _, show := range []string{
-		"show table status from target_db",
-		"show sequences from target_db",
-		"show tables from target_db",
-		"show triggers from target_db",
-		"show create database target_db",
-		"show table_number from target_db",
+		"show table status from `target_db`",
+		"show sequences from `target_db`",
+		"show tables from `target_db`",
+		"show triggers from `target_db`",
+		"show create database `target_db`",
+		"show table_number from `target_db`",
 		"show databases",
 		"show variables",
 		"show status",
@@ -724,6 +724,7 @@ func TestRewriteCloneStoredProcedureBodiesRewritesExecutableWrappers(t *testing.
 	}
 	require.NotContains(t, rewritten[0].body, "source_db.")
 	require.NotContains(t, rewritten[0].body, "from source_db")
+	require.NotContains(t, rewritten[0].body, "from `source_db`")
 	require.NotContains(t, rewritten[0].body, "use source_db")
 }
 
@@ -1082,15 +1083,15 @@ func TestRewriteCloneStarlarkSQLPreservesShowObjectNames(t *testing.T) {
 	}{
 		{
 			query: "show columns from `sales.led``ger` from source_db",
-			parts: 1, tableName: "sales.led`ger", fromDB: "target.db",
+			parts: 1, tableName: "sales.led`ger", fromDB: "target_db",
 		},
 		{
 			query: "show columns from source_db.`sales.ledger`",
-			parts: 2, tableName: "sales.ledger", schema: "target.db",
+			parts: 2, tableName: "sales.ledger", schema: "target_db",
 		},
 	} {
 		t.Run(tc.query, func(t *testing.T) {
-			rewritten, err := rewriteCloneSQLRoutineBody(ctx, tc.query, "", "source_db", "target.db", 1, cloneStarlarkSQLLiteral)
+			rewritten, err := rewriteCloneSQLRoutineBody(ctx, tc.query, "", "source_db", "target_db", 1, cloneStarlarkSQLLiteral)
 			require.NoError(t, err)
 			statements, err := parsers.Parse(ctx, dialect.MYSQL, rewritten, 1)
 			require.NoError(t, err)
