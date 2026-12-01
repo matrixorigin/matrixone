@@ -619,9 +619,9 @@ func TestCorrelatedPaginationValidatesUnsafeBoundaries(t *testing.T) {
 		{
 			name: "unsupported partition type",
 			predicates: func() []*plan.Expr {
-				geometryType := plan.Type{Id: int32(types.T_geometry32)}
+				tupleType := plan.Type{Id: int32(types.T_tuple)}
 				return []*plan.Expr{equalityPredicate(
-					GetColExpr(geometryType, innerTag, 0), newCorr(geometryType, 1))}
+					GetColExpr(tupleType, innerTag, 0), newCorr(tupleType, 1))}
 			},
 			wantError: "correlated LIMIT partition key type",
 		},
@@ -885,7 +885,8 @@ func TestCorrelatedLimitUsesEveryEqualityKey(t *testing.T) {
 func TestCorrelatedPaginationPartitionTypeSupported(t *testing.T) {
 	require.True(t, correlatedPaginationPartitionTypeSupported(types.T_int32))
 	require.True(t, correlatedPaginationPartitionTypeSupported(types.T_varchar))
-	require.False(t, correlatedPaginationPartitionTypeSupported(types.T_geometry32))
+	require.True(t, correlatedPaginationPartitionTypeSupported(types.T_geometry32))
+	require.False(t, correlatedPaginationPartitionTypeSupported(types.T_tuple))
 	require.False(t, correlatedPaginationPartitionTypeSupported(types.T_any))
 }
 

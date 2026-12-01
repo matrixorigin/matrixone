@@ -179,7 +179,7 @@ func TestAccountedMergeOrderSpillRunBoundAndResources(t *testing.T) {
 	op := newAccountedMergeOrder()
 	state := installMergeOrderTestAllocation(t, op, proc, 64<<20)
 	require.NoError(t, op.Prepare(proc))
-	op.ctr.generateCompares(op.OrderBySpecs)
+	require.NoError(t, op.ctr.generateCompares(op.OrderBySpecs))
 	analyzer := process.NewAnalyzer(0, false, false, "accounted-mergeorder-runs")
 
 	for value := int8(40); value > 0; value-- {
@@ -506,7 +506,7 @@ func TestAccountedMergeOrderOptionalTailFallsBackToCommittedRun(t *testing.T) {
 	op := newAccountedMergeOrder()
 	require.NoError(t, op.SetAllocationAccount(account))
 	require.NoError(t, op.Prepare(proc))
-	op.ctr.generateCompares(op.OrderBySpecs)
+	require.NoError(t, op.ctr.generateCompares(op.OrderBySpecs))
 	op.ctr.spillAppendEnabled = true
 	op.ctr.spillAppendTarget = 1 << 20
 
