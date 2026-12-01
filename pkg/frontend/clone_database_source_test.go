@@ -1072,6 +1072,23 @@ func TestRewriteCloneStarlarkSQLPreservesRightJoinGrouping(t *testing.T) {
 	require.Contains(t, rewritten, "`target_db`.`t1` natural join (`target_db`.`t2` natural join `target_db`.`t3`)")
 }
 
+func TestRewriteCloneStarlarkSQLPreservesSamplePercent(t *testing.T) {
+	ctx := context.Background()
+	const query = "select sample(v, 0.04 percent) from source_db.probe"
+	rewritten, err := rewriteCloneSQLRoutineBody(ctx, query, "", "source_db", "target_db", 1, cloneStarlarkSQLLiteral)
+	require.NoError(t, err)
+	require.Contains(t, rewritten, "`target_db`.`probe`")
+	statements, err := parsers.ParseWithSQLMode(ctx, dialect.MYSQL, rewritten, 1, "")
+	require.NoError(t, err)
+	defer freeStatements(statements)
+	require.Len(t, statements, 1)
+	clause := statements[0].(*tree.Select).Select.(*tree.SelectClause)
+	sample := clause.Exprs[0].Expr.(*tree.SampleExpr)
+	rows, _, _, percent := sample.GetSampleDetail()
+	require.False(t, rows)
+	require.Equal(t, 0.04, percent)
+}
+
 func TestCloneStarlarkWalkerCoversLanguageForms(t *testing.T) {
 	const body = `load("module", "exported")
 

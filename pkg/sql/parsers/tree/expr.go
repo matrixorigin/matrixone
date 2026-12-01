@@ -2040,7 +2040,9 @@ func (s SampleExpr) Format(ctx *FmtCtx) {
 			ctx.WriteString(", 'row'")
 		}
 	} else {
-		ctx.WriteString(fmt.Sprintf("%.1f percent", s.k))
+		percent := strconv.FormatFloat(s.k, 'f', 2, 64)
+		ctx.WriteString(strings.TrimSuffix(percent, "0"))
+		ctx.WriteString(" percent")
 	}
 	ctx.WriteByte(')')
 }

@@ -134,6 +134,7 @@ create database db_join_clone_src;
 create table db_join_clone_src.t1(c int, b int);
 create table db_join_clone_src.t2(a int, b int);
 create table db_join_clone_src.t3(b int, c int);
+create table db_join_clone_src.replace_probe(id int primary key, v int default 7);
 insert into db_join_clone_src.t1 values (3, 1);
 insert into db_join_clone_src.t2 values (2, 1);
 insert into db_join_clone_src.t3 values (1, 3);
@@ -142,10 +143,25 @@ $$
 rows, err = mo.sql("select * from db_join_clone_src.t1 natural join (db_join_clone_src.t2 natural join db_join_clone_src.t3) order by c,b,a")
 out_answer = "ERR" if err != None else rows[0][0]
 $$;
+create procedure db_join_clone_src.p_replace() language 'starlark'
+$$
+rows, err = mo.sql("replace into db_join_clone_src.replace_probe set id = 1, v = v + 1")
+$$;
+create procedure db_join_clone_src.p_sample(out answer int) language 'starlark'
+$$
+rows, err = mo.sql("select sample(b, 0.04 percent) from db_join_clone_src.t3")
+out_answer = 1 if err == None else 0
+$$;
 create database db_join_clone_dst clone db_join_clone_src;
 call db_join_clone_src.p(@join_source);
 call db_join_clone_dst.p(@join_target);
 select concat(@join_source, ':', @join_target) as grouped_first_column;
+call db_join_clone_dst.p_replace();
+select concat(id, ':', v) as replaced_value from db_join_clone_dst.replace_probe;
+select count(*) as source_replace_rows from db_join_clone_src.replace_probe;
+select count(*) as preserved_sample_rate from mo_catalog.mo_stored_procedure where db = 'db_join_clone_dst' and name = 'p_sample' and body like '%0.04 percent%';
+call db_join_clone_dst.p_sample(@sample_succeeded);
+select @sample_succeeded;
 drop database db_join_clone_dst;
 drop database db_join_clone_src;
 

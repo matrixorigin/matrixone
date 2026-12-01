@@ -3427,10 +3427,10 @@ var (
 			output: "replace into pet values (Sunsweet05, Dsant05, otter, f, 30.11, 2), (Sunsweet06, Dsant06, otter, m, 30.11, 3)",
 		}, {
 			input:  "REPLACE INTO t1 SET f1 = -1.0e+30, f2 = 'exore', f3 = 123",
-			output: "replace into t1 (f1, f2, f3) values (-1.0e+30, exore, 123)",
+			output: "replace into t1 set f1 = -1.0e+30, f2 = exore, f3 = 123",
 		}, {
 			input:  "REPLACE INTO t1 SET f1 = -1;",
-			output: "replace into t1 (f1) values (-1)",
+			output: "replace into t1 set f1 = -1",
 		}, {
 			input:  "replace into t1 values (18446744073709551615), (0xFFFFFFFFFFFFFFFE), (18446744073709551613), (18446744073709551612)",
 			output: "replace into t1 values (18446744073709551615), (0xfffffffffffffffe), (18446744073709551613), (18446744073709551612)",
