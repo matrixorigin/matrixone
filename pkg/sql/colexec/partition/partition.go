@@ -17,7 +17,6 @@ package partition
 import (
 	"bytes"
 
-	"github.com/matrixorigin/matrixone/pkg/compare"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -90,8 +89,7 @@ func (partition *Partition) Prepare(proc *process.Process) (err error) {
 			return err
 		}
 	}
-	ctr.generateCompares(specs)
-	return nil
+	return ctr.generateCompares(specs)
 }
 
 // nonLiteralOrderSpecs keeps evaluator and comparator positions aligned.
@@ -200,28 +198,16 @@ func (ctr *container) evaluateOrderColumn(proc *process.Process, index int) erro
 	return nil
 }
 
-func (ctr *container) generateCompares(fs []*plan.OrderBySpec) {
-	var desc, nullsLast bool
-
-	ctr.compares = make([]compare.Compare, len(fs))
-	// The legacy comparison for floats (notably NaN), JSON and arrays does
-	// not provide the strict ordering needed by a heap. Keep their old path.
+func (ctr *container) generateCompares(fs []*plan.OrderBySpec) (err error) {
+	// JSON and array comparison is not a strict order for every value, which
+	// a heap needs. Keep them, and the other types hashing groups differently,
+	// on their old path.
 	ctr.useMergeHeap = true
-	for i := range ctr.compares {
-		desc = fs[i].Flag&plan2.OrderBySpec_DESC != 0
-		if fs[i].Flag&plan2.OrderBySpec_NULLS_FIRST != 0 {
-			nullsLast = false
-		} else if fs[i].Flag&plan2.OrderBySpec_NULLS_LAST != 0 {
-			nullsLast = true
-		} else {
-			nullsLast = desc
-		}
-
-		exprTyp := fs[i].Expr.Typ
-		typ := types.MustTypeFromPlan(exprTyp)
-		ctr.compares[i] = compare.New(typ, desc, nullsLast)
-		ctr.useMergeHeap = ctr.useMergeHeap && partitionhash.Compatible(typ.Oid)
+	for _, spec := range fs {
+		ctr.useMergeHeap = ctr.useMergeHeap && partitionhash.Compatible(types.T(spec.Expr.Typ.Id))
 	}
+	ctr.compares, err = colexec.NewSQLIdentityCompares(fs)
+	return err
 }
 
 func (ctr *container) pickAndSend(proc *process.Process, result *vm.CallResult) (sendOver bool, err error) {
@@ -293,14 +279,7 @@ func (ctr *container) pickAndSend(proc *process.Process, result *vm.CallResult) 
 // compareRunRows deliberately uses the same comparison as the legacy path.
 // The heap's stable run-ID tie breaker is separate from group equality.
 func (ctr *container) compareRunRows(left int, leftRow int64, right int, rightRow int64) int {
-	for k, cmp := range ctr.compares {
-		cmp.Set(0, ctr.orderCols[left][k])
-		cmp.Set(1, ctr.orderCols[right][k])
-		if result := cmp.Compare(0, 1, leftRow, rightRow); result != 0 {
-			return result
-		}
-	}
-	return 0
+	return ctr.compares.Compare(ctr.orderCols[left], leftRow, ctr.orderCols[right], rightRow)
 }
 
 func (ctr *container) lessRun(left, right int) bool {
@@ -356,15 +335,10 @@ func (ctr *container) sameGroupRun(run int, start int64) int {
 	if len(ctr.compares) == 0 {
 		return int(limit)
 	}
-	for k, cmp := range ctr.compares {
-		cmp.Set(0, ctr.orderCols[run][k])
-		cmp.Set(1, ctr.orderCols[run][k])
-	}
+	cols := ctr.orderCols[run]
 	for n := int64(1); n < limit; n++ {
-		for _, cmp := range ctr.compares {
-			if cmp.Compare(0, 1, start, start+n) != 0 {
-				return int(n)
-			}
+		if ctr.compares.Compare(cols, start, cols, start+n) != 0 {
+			return int(n)
 		}
 	}
 	return int(limit)
@@ -454,22 +428,11 @@ func (ctr *container) pickAndSendHeap(proc *process.Process, result *vm.CallResu
 func (ctr *container) pickFirstRow() (batIndex int) {
 	l := len(ctr.indexList)
 
-	i, j := 0, 1
-	for j < l {
-		for k := 0; k < len(ctr.compares); k++ {
-			ctr.compares[k].Set(0, ctr.orderCols[i][k])
-			ctr.compares[k].Set(1, ctr.orderCols[j][k])
-			result := ctr.compares[k].Compare(0, 1, ctr.indexList[i], ctr.indexList[j])
-			if result < 0 {
-				break
-			} else if result > 0 {
-				i = j
-				break
-			} else if k == len(ctr.compares)-1 {
-				break
-			}
+	i := 0
+	for j := 1; j < l; j++ {
+		if ctr.compareRunRows(i, ctr.indexList[i], j, ctr.indexList[j]) > 0 {
+			i = j
 		}
-		j++
 	}
 	return i
 }
@@ -482,16 +445,7 @@ func (ctr *container) pickSameRow(row int64, cols []*vector.Vector, first int) (
 	// A new group or removal restarts through pickFirstRow in pickAndSend.
 	j := first
 	for ; j < l; j++ {
-		hasSame = true
-		for k := 0; k < len(ctr.compares); k++ {
-			ctr.compares[k].Set(0, cols[k])
-			ctr.compares[k].Set(1, ctr.orderCols[j][k])
-			result := ctr.compares[k].Compare(0, 1, row, ctr.indexList[j])
-			if result != 0 {
-				hasSame = false
-				break
-			}
-		}
+		hasSame = ctr.compares.Compare(cols, row, ctr.orderCols[j], ctr.indexList[j]) == 0
 		if hasSame {
 			break
 		}
@@ -506,16 +460,7 @@ func (ctr *container) hasSameRow(row int64, cols []*vector.Vector, choice int) (
 		if j == choice {
 			continue
 		}
-		hasSame = true
-		for k := 0; k < len(ctr.compares); k++ {
-			ctr.compares[k].Set(0, cols[k])
-			ctr.compares[k].Set(1, ctr.orderCols[j][k])
-			result := ctr.compares[k].Compare(0, 1, row, ctr.indexList[j])
-			if result != 0 {
-				hasSame = false
-				break
-			}
-		}
+		hasSame = ctr.compares.Compare(cols, row, ctr.orderCols[j], ctr.indexList[j]) == 0
 		if hasSame {
 			break
 		}

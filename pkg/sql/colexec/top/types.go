@@ -20,7 +20,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
-	"github.com/matrixorigin/matrixone/pkg/compare"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -70,8 +69,9 @@ type container struct {
 	n          int // result vector number
 	state      vm.CtrState
 	sels       []int64
-	poses      []int32 // sorted list of attributes
-	cmps       []compare.Compare
+	poses      []int32            // the input column of each ORDER BY key
+	batPoses   []int32            // the column of bat of each ORDER BY key
+	cmps       vector.SQLCompares // the order of each ORDER BY key
 
 	limit         uint64
 	limitExecutor colexec.ExpressionExecutor
@@ -368,21 +368,6 @@ func (ctr *container) outputMP(proc *process.Process) (*mpool.MPool, error) {
 	return ctr.outputAllocation, nil
 }
 
-// copyCompareRow replaces dst row dstRow of cmp's retained vector with src
-// row srcRow, allocating any growth through mp.
-func copyCompareRow(
-	cmp compare.Compare,
-	src *vector.Vector,
-	srcRow, dstRow int64,
-	mp *mpool.MPool,
-	proc *process.Process,
-) error {
-	if !mp.IsView() {
-		return cmp.Copy(1, 0, srcRow, dstRow, proc)
-	}
-	return cmp.Vector().Copy(src, dstRow, srcRow, mp)
-}
-
 func (ctr *container) installRecoveryCapacity() error {
 	if ctr == nil || ctr.budget == nil || ctr.recoveryCapacity == nil ||
 		ctr.recoveryCapacityClass == mpool.AllocationCapacityClassDefault {
@@ -473,6 +458,7 @@ func (ctr *container) reset(proc *process.Process) {
 	ctr.n = 0
 	ctr.state = 0
 	ctr.poses = nil
+	ctr.batPoses = nil
 	ctr.cmps = nil
 	ctr.limit = 0
 	if ctr.limitExecutor != nil {
@@ -526,6 +512,7 @@ func (ctr *container) free(proc *process.Process) {
 	}
 	ctr.buildBat = nil
 	ctr.poses = nil
+	ctr.batPoses = nil
 	ctr.cmps = nil
 	ctr.budget = nil
 	_ = ctr.releaseRecoveryCapacity()
@@ -571,17 +558,32 @@ func (ctr *container) closeSpillFile() error {
 	return err
 }
 
-func (ctr *container) compare(vi, vj int, i, j int64) int {
-	if ctr.spilling {
-		for pos := range ctr.cmps {
-			if r := ctr.cmps[pos].Compare(vi, vj, i, j); r != 0 {
-				return r
-			}
+// compareRetained orders two retained rows by the ORDER BY keys.
+func (ctr *container) compareRetained(i, j int64) int {
+	for k, compare := range ctr.cmps {
+		vec := ctr.bat.Vecs[ctr.batPoses[k]]
+		if r := compare(vec, i, vec, j); r != 0 {
+			return r
 		}
-		return 0
 	}
-	for _, pos := range ctr.poses {
-		if r := ctr.cmps[pos].Compare(vi, vj, i, j); r != 0 {
+	return 0
+}
+
+// compareInput orders an input row against a retained one.
+func (ctr *container) compareInput(bat *batch.Batch, row, retained int64) int {
+	for k, compare := range ctr.cmps {
+		if r := compare(bat.Vecs[ctr.poses[k]], row, ctr.bat.Vecs[ctr.batPoses[k]], retained); r != 0 {
+			return r
+		}
+	}
+	return 0
+}
+
+// compareInputRows orders two input rows.
+func (ctr *container) compareInputRows(bat *batch.Batch, i, j int64) int {
+	for k, compare := range ctr.cmps {
+		vec := bat.Vecs[ctr.poses[k]]
+		if r := compare(vec, i, vec, j); r != 0 {
 			return r
 		}
 	}
@@ -593,7 +595,7 @@ func (ctr *container) Len() int {
 }
 
 func (ctr *container) Less(i, j int) bool {
-	return ctr.compare(0, 0, ctr.sels[i], ctr.sels[j]) > 0
+	return ctr.compareRetained(ctr.sels[i], ctr.sels[j]) > 0
 }
 
 func (ctr *container) Swap(i, j int) {

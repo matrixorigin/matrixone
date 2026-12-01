@@ -24,7 +24,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
-	"github.com/matrixorigin/matrixone/pkg/compare"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -45,8 +44,8 @@ type container struct {
 	n     int // result vector number
 	state vm.CtrState
 	sels  []int64
-	poses []int32           // sorted list of attributes
-	cmps  []compare.Compare // compare structure used to do sort work
+	poses []int32            // the batch column of each ORDER BY key
+	cmps  vector.SQLCompares // the order of each ORDER BY key
 
 	limit         uint64
 	limitExecutor colexec.ExpressionExecutor
@@ -262,21 +261,6 @@ func (ctr *container) retainedMP(proc *process.Process) (*mpool.MPool, error) {
 	return ctr.retainedAllocation, nil
 }
 
-// copyCompareRow replaces dst row dstRow of cmp's retained vector with src
-// row srcRow, allocating any growth through mp.
-func copyCompareRow(
-	cmp compare.Compare,
-	src *vector.Vector,
-	srcRow, dstRow int64,
-	mp *mpool.MPool,
-	proc *process.Process,
-) error {
-	if !mp.IsView() {
-		return cmp.Copy(1, 0, srcRow, dstRow, proc)
-	}
-	return cmp.Vector().Copy(src, dstRow, srcRow, mp)
-}
-
 func (ctr *container) clearAllocationAccount(account *mpool.AllocationAccount) error {
 	if ctr == nil || ctr.allocationAccount == nil {
 		return nil
@@ -463,9 +447,11 @@ func (ctr *container) free(proc *process.Process) {
 	colexec.FreeOperatorMPool(&ctr.bufMP)
 }
 
-func (ctr *container) compare(vi, vj int, i, j int64) int {
-	for _, pos := range ctr.poses {
-		if r := ctr.cmps[pos].Compare(vi, vj, i, j); r != 0 {
+// compareRows orders row i of a against row j of b by the ORDER BY keys.
+func (ctr *container) compareRows(a *batch.Batch, i int64, b *batch.Batch, j int64) int {
+	for k, compare := range ctr.cmps {
+		pos := ctr.poses[k]
+		if r := compare(a.Vecs[pos], i, b.Vecs[pos], j); r != 0 {
 			return r
 		}
 	}
@@ -477,7 +463,7 @@ func (ctr *container) Len() int {
 }
 
 func (ctr *container) Less(i, j int) bool {
-	return ctr.compare(0, 0, ctr.sels[i], ctr.sels[j]) > 0
+	return ctr.compareRows(ctr.bat, ctr.sels[i], ctr.bat, ctr.sels[j]) > 0
 }
 
 func (ctr *container) Swap(i, j int) {

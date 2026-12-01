@@ -17,11 +17,11 @@ package partition
 import (
 	"bytes"
 	"context"
+	"math"
 	"math/bits"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
-	"github.com/matrixorigin/matrixone/pkg/compare"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -113,22 +113,14 @@ func TestPartitionOutputHonorsCancellation(t *testing.T) {
 	require.Equal(t, int64(0), proc.Mp().CurrNB())
 }
 
-type partitionComparator = compare.Compare
-
-type countedPartitionCompare struct {
-	partitionComparator
-	calls       int
-	comparisons int
-}
-
-func (c *countedPartitionCompare) Set(i int, vec *vector.Vector) {
-	c.calls++
-	c.partitionComparator.Set(i, vec)
-}
-
-func (c *countedPartitionCompare) Compare(left, right int, leftRow, rightRow int64) int {
-	c.comparisons++
-	return c.partitionComparator.Compare(left, right, leftRow, rightRow)
+// countComparisons makes compares[0] count its calls.
+func countComparisons(compares vector.SQLCompares) *int {
+	count, compare := new(int), compares[0]
+	compares[0] = func(a *vector.Vector, i int64, b *vector.Vector, j int64) int {
+		*count++
+		return compare(a, i, b, j)
+	}
+	return count
 }
 
 func TestPartitionHeapMergeScalesWithRunCount(t *testing.T) {
@@ -153,8 +145,7 @@ func TestPartitionHeapMergeScalesWithRunCount(t *testing.T) {
 		require.NoError(t, arg.ctr.evaluateOrderColumn(proc, run))
 	}
 	arg.ctr.indexList = make([]int64, runs)
-	counter := &countedPartitionCompare{partitionComparator: arg.ctr.compares[0]}
-	arg.ctr.compares[0] = counter
+	comparisons := countComparisons(arg.ctr.compares)
 	for key := 0; key < runs*rowsPerRun; key++ {
 		result := vm.NewCallResult()
 		done, err := arg.ctr.pickAndSend(proc, &result)
@@ -164,7 +155,7 @@ func TestPartitionHeapMergeScalesWithRunCount(t *testing.T) {
 	}
 	// Count comparisons, not elapsed time: each singleton group needs at most
 	// two comparisons per heap level plus bounded initialization/boundary work.
-	require.Less(t, counter.comparisons, runs*rowsPerRun*(2*bits.Len(uint(runs))+4))
+	require.Less(t, *comparisons, runs*rowsPerRun*(2*bits.Len(uint(runs))+4))
 	require.Empty(t, arg.ctr.batchList)
 	require.Empty(t, arg.ctr.mergeHeap)
 }
@@ -240,10 +231,11 @@ func TestPartitionHeapMergeComparatorDomain(t *testing.T) {
 	}{
 		{types.T_int32, true},
 		{types.T_varchar, true},
-		{types.T_float64, false}, // NaN is not a strict legacy ordering.
+		{types.T_float64, false},
+		{types.T_json, false}, // not a strict ordering for every value
 	} {
 		ctr := container{}
-		ctr.generateCompares([]*plan.OrderBySpec{{Expr: newExpression(0, tc.typ)}})
+		require.NoError(t, ctr.generateCompares([]*plan.OrderBySpec{{Expr: newExpression(0, tc.typ)}}))
 		require.Equal(t, tc.enabled, ctr.useMergeHeap, tc.typ.String())
 	}
 }
@@ -325,8 +317,7 @@ func TestPartitionGroupSearchDoesNotRevisitEarlierHeads(t *testing.T) {
 		require.NoError(t, arg.ctr.evaluateOrderColumn(proc, i))
 	}
 	arg.ctr.indexList = make([]int64, len(arg.ctr.batchList))
-	counter := &countedPartitionCompare{partitionComparator: arg.ctr.compares[0]}
-	arg.ctr.compares[0] = counter
+	comparisons := countComparisons(arg.ctr.compares)
 	result := vm.NewCallResult()
 	done, err := arg.ctr.pickAndSend(proc, &result)
 	require.NoError(t, err)
@@ -335,7 +326,7 @@ func TestPartitionGroupSearchDoesNotRevisitEarlierHeads(t *testing.T) {
 		vector.MustFixedColWithTypeCheck[int64](result.Batch.Vecs[1]))
 	// Fixed initialization/final checks plus linear work within this group.
 	// Earlier heads remain 2 throughout: rechecking both for every 1 is waste.
-	require.LessOrEqual(t, counter.calls, 4*result.Batch.RowCount()+4*len(arg.ctr.batchList))
+	require.LessOrEqual(t, *comparisons, 2*result.Batch.RowCount()+2*len(arg.ctr.batchList))
 }
 
 func TestPartitionGroupSearchPreservesGroupsAndReset(t *testing.T) {
@@ -447,4 +438,41 @@ func resetChildren(arg *Partition, m *mpool.MPool) {
 	op := colexec.NewMockOperator().WithBatchs([]*batch.Batch{bat1, bat2, bat3})
 	arg.Children = nil
 	arg.AppendChild(op)
+}
+
+// NaNs are one group, and a NaN at the head of one run does not split the
+// group of a number that several runs hold.
+func TestPartitionMergeNaN(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	arg := &Partition{OrderBySpecs: []*plan.OrderBySpec{{Expr: newExpression(0, types.T_float64)}}}
+	t.Cleanup(func() {
+		arg.Free(proc, false, nil)
+		colexec.FreeMockChildren(arg)
+		proc.Free()
+		require.Zero(t, proc.Mp().CurrNB())
+	})
+	require.NoError(t, arg.Prepare(proc))
+	nan := math.NaN()
+	for i, keys := range [][]float64{{3, 5}, {nan, nan}, {5, 5, nan}} {
+		bat := batch.NewWithSize(1)
+		bat.Vecs[0] = vector.NewVec(types.T_float64.ToType(), proc.Mp())
+		require.NoError(t, vector.AppendFixedList(bat.Vecs[0], keys, nil, proc.Mp()))
+		bat.SetRowCount(len(keys))
+		arg.ctr.batchList = append(arg.ctr.batchList, bat)
+		require.NoError(t, arg.ctr.evaluateOrderColumn(proc, i))
+	}
+	arg.ctr.indexList = make([]int64, 3)
+	for i, want := range []struct {
+		key  float64
+		rows int
+	}{{3, 1}, {5, 3}, {nan, 3}} {
+		result := vm.NewCallResult()
+		done, err := arg.ctr.pickAndSend(proc, &result)
+		require.NoError(t, err)
+		require.Equal(t, i == 2, done)
+		require.Equal(t, want.rows, result.Batch.RowCount())
+		for _, key := range vector.MustFixedColWithTypeCheck[float64](result.Batch.Vecs[0]) {
+			require.True(t, key == want.key || math.IsNaN(key) && math.IsNaN(want.key))
+		}
+	}
 }

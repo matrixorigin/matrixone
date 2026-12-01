@@ -4862,11 +4862,8 @@ func TestUpdatePgStyleFromDedupFKTablePicksWholeSourceRow(t *testing.T) {
 	}
 }
 
-// TestUpdatePgStyleFromDedupPartitionsByRowIDNotGeometry32 guards the new
-// bindUpdate path against the GEOMETRY32 partition-key crash: T_geometry32 has
-// no comparator in pkg/compare, so a row_number window partitioned on a
-// GEOMETRY32 target column would build a nil comparator and crash at runtime.
-// The dedup key must be row_id, never the geometry column.
+// TestUpdatePgStyleFromDedupPartitionsByRowIDNotGeometry32 checks that
+// the dedup key of UPDATE ... FROM is row_id, never the geometry column.
 func TestUpdatePgStyleFromDedupPartitionsByRowIDNotGeometry32(t *testing.T) {
 	mock := NewMockOptimizer(true, newPlanTestProcess(t))
 	geoTyp := plan.Type{Id: int32(types.T_geometry32)}

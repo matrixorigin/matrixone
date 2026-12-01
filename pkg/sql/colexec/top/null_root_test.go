@@ -18,7 +18,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
-	"github.com/matrixorigin/matrixone/pkg/compare"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -60,16 +60,18 @@ func TestTopNullHeapRootNeverPublishes(t *testing.T) {
 			top := &Top{Fs: []*plan.OrderBySpec{{Expr: &plan.Expr{
 				Typ: plan.Type{Id: int32(typ.Oid)},
 			}}}}
+			bat := batch.NewWithSize(1)
+			bat.Vecs[0] = vec
 			top.ctr = container{
 				// getTopValue requires a full heap before it inspects the
 				// root, so the root slot below is the heap's best row.
 				limit:      1,
 				poses:      []int32{0},
 				sels:       []int64{0},
-				cmps:       []compare.Compare{compare.NewOrder(typ, false, true)},
+				batPoses:   []int32{0},
+				bat:        bat,
 				topValueZM: objectio.NewZM(typ.Oid, 0),
 			}
-			top.ctr.cmps[0].Set(0, vec)
 			require.True(t, vec.IsNull(0))
 			require.False(t, top.updateTopValueZM(), "NULL heap root must publish nothing")
 			require.False(t, top.ctr.topValueZM.IsInited(), "no bound may originate from a NULL root")

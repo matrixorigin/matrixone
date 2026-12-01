@@ -22,7 +22,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/common/system"
-	"github.com/matrixorigin/matrixone/pkg/compare"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -119,7 +118,7 @@ type container struct {
 
 	// expression executors for order columns.
 	executors []colexec.ExpressionExecutor
-	compares  []compare.Compare
+	compares  vector.SQLCompares
 
 	buf *batch.Batch
 	// bufMP is the pool buf was created with.

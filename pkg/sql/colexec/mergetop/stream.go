@@ -20,11 +20,8 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
-	"github.com/matrixorigin/matrixone/pkg/compare"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
-	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	plan2 "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -52,7 +49,7 @@ type streamContainer struct {
 	emitted       uint64
 	limitExecutor colexec.ExpressionExecutor
 	executors     []colexec.ExpressionExecutor
-	compares      []compare.Compare
+	compares      vector.SQLCompares
 	streams       []orderedStream
 	heap          streamHeap
 	output        *batch.Batch
@@ -139,18 +136,8 @@ func (mergeTop *MergeTop) prepareStream(proc *process.Process) (err error) {
 			}
 		}
 	}
-	ctr.compares = make([]compare.Compare, len(mergeTop.Fs))
-	for i, spec := range mergeTop.Fs {
-		desc := spec.Flag&plan2.OrderBySpec_DESC != 0
-		nullsLast := desc
-		if spec.Flag&plan2.OrderBySpec_NULLS_FIRST != 0 {
-			nullsLast = false
-		} else if spec.Flag&plan2.OrderBySpec_NULLS_LAST != 0 {
-			nullsLast = true
-		}
-		t := spec.Expr.Typ
-		typ := types.MustTypeFromPlan(t)
-		ctr.compares[i] = compare.NewOrder(typ, desc, nullsLast)
+	if ctr.compares, err = colexec.NewSQLCompares(mergeTop.Fs); err != nil {
+		return err
 	}
 
 	ctr.streams = make([]orderedStream, len(proc.Reg.MergeReceivers))
@@ -400,14 +387,7 @@ func (ctr *streamContainer) loadNextBatch(
 
 func (ctr *streamContainer) compareRows(left, right int) int {
 	l, r := &ctr.streams[left], &ctr.streams[right]
-	for i, cmp := range ctr.compares {
-		cmp.Set(0, l.orderCols[i])
-		cmp.Set(1, r.orderCols[i])
-		if result := cmp.Compare(0, 1, l.row, r.row); result != 0 {
-			return result
-		}
-	}
-	return 0
+	return ctr.compares.Compare(l.orderCols, l.row, r.orderCols, r.row)
 }
 
 func (ctr *streamContainer) freeOrderCols(proc *process.Process, stream *orderedStream) {

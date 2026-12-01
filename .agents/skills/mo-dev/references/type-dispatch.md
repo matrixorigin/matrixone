@@ -27,7 +27,8 @@ add it once in `types`/`vector`, with its case for every type.
 - `pkg/container/vector/type_ops.go`: the type-ops table. Each row gives the
   per-type functions for a vector: `GetAny`/`SetAny`, `RowKey` / `RowKeyView` /
   `RowKeyValue` (map keys), `ValueFromRaw` / `RawFromValue`, `ExportValue`
-  (values for CDC and index maintenance), `SetConstValue`. A new per-type
+  (values for CDC and index maintenance), `SetConstValue`, `NewSQLCompare` (SQL order
+  of two rows). A new per-type
   vector operation is a new column on this table, not a switch at the caller.
   `TestValueTextCoversTypeOps` checks every type id against them.
 - Design: `docs/design/20261126-type-vft.md`.

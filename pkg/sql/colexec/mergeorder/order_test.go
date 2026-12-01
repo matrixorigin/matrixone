@@ -28,7 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common"
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/compare"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 
@@ -261,6 +260,12 @@ func makeTestCases(t *testing.T) []orderTestCase {
 		newTestCase(t, []types.Type{types.T_int8.ToType(), types.T_int64.ToType()}, []*plan.OrderBySpec{{Expr: newExpression(0, types.T_int8), Flag: 2}}),
 		newTestCase(t, []types.Type{types.T_int8.ToType(), types.T_int64.ToType()}, []*plan.OrderBySpec{{Expr: newExpression(0, types.T_int8), Flag: 2}, {Expr: newExpression(1, types.T_int64), Flag: 0}}),
 	}
+}
+
+func int8Compares(t testing.TB) vector.SQLCompares {
+	compare, err := vector.NewSQLCompare(types.T_int8.ToType(), false, false)
+	require.NoError(t, err)
+	return vector.SQLCompares{compare}
 }
 
 func TestString(t *testing.T) {
@@ -672,7 +677,7 @@ func TestMergeRunsToSpillCancellationCheckpoints(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 			ctr := &container{
-				compares:        []compare.Compare{compare.New(types.T_int8.ToType(), false, false)},
+				compares:        int8Compares(t),
 				executors:       make([]colexec.ExpressionExecutor, 1),
 				spillColPos:     []int32{-1},
 				spillKeyIndexes: []int{0},
@@ -710,7 +715,7 @@ func TestMergeRunsToSpillStopsAtChunkBoundary(t *testing.T) {
 	require.NoError(t, err)
 	trackingFS := &trackingMutableFileService{MutableFileService: baseFS}
 	ctr := &container{
-		compares:        []compare.Compare{compare.New(types.T_int8.ToType(), false, false)},
+		compares:        int8Compares(t),
 		executors:       make([]colexec.ExpressionExecutor, 1),
 		spillColPos:     []int32{-1},
 		spillKeyIndexes: []int{0},
@@ -753,7 +758,7 @@ func TestMergeRunsToSpillStopsAtChunkBoundary(t *testing.T) {
 func TestOpenSpillReadersCancellationPreservesOwnership(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	ctr := &container{
-		compares:        []compare.Compare{compare.New(types.T_int8.ToType(), false, false)},
+		compares:        int8Compares(t),
 		executors:       make([]colexec.ExpressionExecutor, 1),
 		spillColPos:     []int32{-1},
 		spillKeyIndexes: []int{0},
@@ -809,7 +814,7 @@ func TestSpillReaderRolloverCancellationBoundaries(t *testing.T) {
 			64<<20,
 		)
 		ctr := &container{
-			compares:        []compare.Compare{compare.New(types.T_int8.ToType(), false, false)},
+			compares:        int8Compares(t),
 			executors:       make([]colexec.ExpressionExecutor, 1),
 			spillColPos:     []int32{-1},
 			spillKeyIndexes: []int{0},
@@ -924,7 +929,7 @@ func TestReduceSpillRunsCleansCompletedRuns(t *testing.T) {
 			require.NoError(t, err)
 			trackingFS := &trackingMutableFileService{MutableFileService: baseFS}
 			ctr := &container{
-				compares:        []compare.Compare{compare.New(types.T_int8.ToType(), false, false)},
+				compares:        int8Compares(t),
 				executors:       make([]colexec.ExpressionExecutor, 1),
 				spillColPos:     []int32{-1},
 				spillKeyIndexes: []int{0},
@@ -985,7 +990,7 @@ func TestReduceSpillRunsCleansCompletedRuns(t *testing.T) {
 func TestSendSpillResultHonorsCancellationBeforePublish(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	ctr := &container{
-		compares:        []compare.Compare{compare.New(types.T_int8.ToType(), false, false)},
+		compares:        int8Compares(t),
 		executors:       make([]colexec.ExpressionExecutor, 1),
 		spillColPos:     []int32{-1},
 		spillKeyIndexes: []int{0},
@@ -1043,7 +1048,7 @@ func TestSendSpillResultStopsAtChunkBoundary(t *testing.T) {
 	firstReader.refreshDrainProfile()
 	secondReader.refreshDrainProfile()
 	ctr := &container{
-		compares:     []compare.Compare{compare.New(types.T_int8.ToType(), false, false)},
+		compares:     int8Compares(t),
 		spillReaders: []*spillRunReader{firstReader, secondReader},
 	}
 	heap.Init(ctr)
@@ -1305,7 +1310,7 @@ func TestSpillAppendPolicy(t *testing.T) {
 func TestCanAppendToActiveRun(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	ctr := &container{
-		compares:  []compare.Compare{compare.New(types.T_int8.ToType(), false, false)},
+		compares:  int8Compares(t),
 		executors: make([]colexec.ExpressionExecutor, 1),
 	}
 	defer func() {
@@ -1394,7 +1399,7 @@ func TestComputeWinnerChunkDominant(t *testing.T) {
 	defer secondVec.Free(proc.Mp())
 
 	ctr := &container{
-		compares: []compare.Compare{compare.New(types.T_int8.ToType(), false, false)},
+		compares: int8Compares(t),
 	}
 	rootBatch := batch.NewWithSize(1)
 	rootBatch.Vecs[0] = rootVec
@@ -1420,7 +1425,7 @@ func TestComputeWinnerChunkBudgetLimited(t *testing.T) {
 	defer secondVec.Free(proc.Mp())
 
 	ctr := &container{
-		compares: []compare.Compare{compare.New(types.T_int8.ToType(), false, false)},
+		compares: int8Compares(t),
 	}
 	rootBatch := batch.NewWithSize(1)
 	rootBatch.Vecs[0] = rootVec
@@ -1446,7 +1451,7 @@ func TestComputeWinnerChunkFallbackToOne(t *testing.T) {
 	defer secondVec.Free(proc.Mp())
 
 	ctr := &container{
-		compares: []compare.Compare{compare.New(types.T_int8.ToType(), false, false)},
+		compares: int8Compares(t),
 	}
 	rootBatch := batch.NewWithSize(1)
 	rootBatch.Vecs[0] = rootVec
@@ -1521,7 +1526,7 @@ func TestComputeInMemoryWinnerChunkThreeRuns(t *testing.T) {
 	defer right.Clean(proc.Mp())
 
 	ctr := &container{
-		compares:  []compare.Compare{compare.New(types.T_int8.ToType(), false, false)},
+		compares:  int8Compares(t),
 		batchList: []*batch.Batch{left, mid, right},
 		orderCols: [][]*vector.Vector{{left.Vecs[0]}, {mid.Vecs[0]}, {right.Vecs[0]}},
 		indexList: []int64{0, 0, 0},
@@ -1546,7 +1551,7 @@ func TestComputeInMemoryWinnerChunkDominant(t *testing.T) {
 	defer right.Clean(proc.Mp())
 
 	ctr := &container{
-		compares:  []compare.Compare{compare.New(types.T_int8.ToType(), false, false)},
+		compares:  int8Compares(t),
 		batchList: []*batch.Batch{left, right},
 		orderCols: [][]*vector.Vector{{left.Vecs[0]}, {right.Vecs[0]}},
 		indexList: []int64{0, 0},
@@ -1572,7 +1577,7 @@ func TestComputeInMemoryWinnerChunkFallbackToOne(t *testing.T) {
 	defer right.Clean(proc.Mp())
 
 	ctr := &container{
-		compares:  []compare.Compare{compare.New(types.T_int8.ToType(), false, false)},
+		compares:  int8Compares(t),
 		batchList: []*batch.Batch{left, right},
 		orderCols: [][]*vector.Vector{{left.Vecs[0]}, {right.Vecs[0]}},
 		indexList: []int64{0, 0},
@@ -1601,7 +1606,7 @@ func TestInMemoryHeapAdvance(t *testing.T) {
 	defer right.Clean(proc.Mp())
 
 	ctr := &container{
-		compares:  []compare.Compare{compare.New(types.T_int8.ToType(), false, false)},
+		compares:  int8Compares(t),
 		batchList: []*batch.Batch{left, mid, right},
 		orderCols: [][]*vector.Vector{{left.Vecs[0]}, {mid.Vecs[0]}, {right.Vecs[0]}},
 		indexList: []int64{0, 0, 0},
@@ -1624,7 +1629,7 @@ func TestPickAndSendAfterFirstBatchReleased(t *testing.T) {
 		batchList:       []*batch.Batch{nil, remaining},
 		orderCols:       [][]*vector.Vector{nil, {remaining.Vecs[0]}},
 		indexList:       []int64{-1, 0},
-		compares:        []compare.Compare{compare.New(types.T_int8.ToType(), false, false)},
+		compares:        int8Compares(t),
 		buf:             output,
 		bufMP:           proc.Mp(),
 		inMemoryHeapPos: []int{-1, 0},
@@ -1674,7 +1679,7 @@ func TestSpillAppendPathAndSendResult(t *testing.T) {
 	}()
 
 	ctr := &container{
-		compares:           []compare.Compare{compare.New(types.T_int8.ToType(), false, false)},
+		compares:           int8Compares(t),
 		executors:          make([]colexec.ExpressionExecutor, 1),
 		spillColPos:        []int32{0},
 		spillAppendEnabled: true,
@@ -1725,7 +1730,7 @@ func TestMergeRunsToSpillWithStoredKeys(t *testing.T) {
 	}()
 
 	ctr := &container{
-		compares:        []compare.Compare{compare.New(types.T_int8.ToType(), false, false)},
+		compares:        int8Compares(t),
 		executors:       make([]colexec.ExpressionExecutor, 1),
 		spillColPos:     []int32{-1},
 		spillKeyIndexes: []int{0},
@@ -1822,7 +1827,7 @@ func TestFixSpillHeapAfterAdvanceTwoReaders(t *testing.T) {
 	leftReader := &spillRunReader{batch: left, orderCols: []*vector.Vector{left.Vecs[0]}}
 	rightReader := &spillRunReader{batch: right, orderCols: []*vector.Vector{right.Vecs[0]}}
 	ctr := &container{
-		compares:     []compare.Compare{compare.New(types.T_int8.ToType(), false, false)},
+		compares:     int8Compares(t),
 		spillReaders: []*spillRunReader{leftReader, rightReader},
 	}
 
