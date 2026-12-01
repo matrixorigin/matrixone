@@ -931,7 +931,8 @@ var predefinedFunids = map[int]int{
 	MO_IS_PHYSICAL_INDEX:     633,
 	MO_ASSERT_SNAPSHOT_AFTER: 636,
 	FK_IGNORE_CHECK:          637,
-	FUNCTION_END_NUMBER:      638,
+	MO_IVF_VECTOR_STORABLE:   638,
+	FUNCTION_END_NUMBER:      639,
 }
 
 func Test_funids(t *testing.T) {

@@ -7803,6 +7803,14 @@ var supportedArrayOperations = []FuncNew{
 		}, vecBlockBinaryOverloads(6, L1DistanceVecBlock)...),
 	},
 
+	{
+		functionId: MO_IVF_VECTOR_STORABLE,
+		class:      plan.Function_INTERNAL,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    fixedTypeMatch,
+		Overloads:  ivfVectorStorableOverloads(),
+	},
+
 	// function `l2_distance`
 	{
 		functionId: L2_DISTANCE,

@@ -42,6 +42,7 @@ type ivfIndexContext struct {
 	partType        plan.Type
 	pkPos           int32
 	pkType          plan.Type
+	quantization    string
 	lossyEntries    bool
 	nThread         int64
 	nProbe          int64
@@ -670,6 +671,7 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 		partType:        partType,
 		pkPos:           pkPos,
 		pkType:          pkType,
+		quantization:    quantization,
 		lossyEntries:    lossyEntries,
 		nThread:         nThread,
 		nProbe:          nProbe,
@@ -783,7 +785,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 				residual, _ = removeIvfCandidateImpliedNotNullFilter(residual, scanNode.BindingTags[0], ivfCtx.partPos)
 			}
 			if len(residual) > 0 {
-				return nodeID, nil
+				return builder.ivfExactFallback(nodeID, ivfCtx, asyncIndex, nil)
 			}
 		}
 		// An extracted comparison range already rejects NULL distances.
@@ -812,6 +814,9 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 			if ivfCtx.isAutoMode && prepared == nil {
 				builder.forceAdaptiveVectorRegion(vecCtx)
 			}
+			if badLimit > 0 && !ungatedProvider && vecCtx.vecArgExpr != nil {
+				return builder.ivfExactFallback(nodeID, ivfCtx, asyncIndex, nil)
+			}
 			return nodeID, nil
 		}
 	}
@@ -821,6 +826,9 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 		// eligibility. Keep the exact plan for shapes without that guarantee.
 		if ivfCtx.isAutoMode && prepared == nil {
 			builder.forceAdaptiveVectorRegion(vecCtx)
+		}
+		if vecCtx.hasMembership && runtimeQuery != nil {
+			return builder.ivfExactFallback(nodeID, ivfCtx, asyncIndex, runtimeQuery)
 		}
 		return nodeID, nil
 	}
@@ -1269,6 +1277,64 @@ func vectorRankMode(vecCtx *vectorSortContext) string {
 		return ""
 	}
 	return vecCtx.rankOption.Mode
+}
+
+const ivfGuardedExactFilter = "ivf_guarded_exact_filter"
+
+// A relational fallback must apply the business predicate before pagination.
+// For tolerant async IVF, rank only current vectors the index could store:
+// a bad row can overflow distance(), and yesterday's ignored PK can refer to
+// a perfectly valid vector after an UPDATE in the current transaction.
+func (builder *QueryBuilder) ivfExactFallback(nodeID int32, ivf *ivfIndexContext, async bool, query *plan.Expr) (int32, error) {
+	if !async || !ivf.preserveSQLNulls {
+		return nodeID, nil
+	}
+	budget, err := catalog.IndexParamMaxBadRecords(ivf.metaDef.IndexAlgoParams)
+	if err != nil || budget == 0 {
+		return nodeID, err
+	}
+	vc := ivf.vecCtx
+	join, childProj := builder.resolveJoinNodeForVectorSort(vc.sortNode)
+	if join == nil {
+		return nodeID, nil
+	}
+	ctx := builder.ctxByNode[nodeID]
+	root, minBound, maxBound, err := builder.attachIvfFallbackBounds(ctx, join.NodeId, vc.scanNode, ivf.metaDef, ivf.quantization)
+	if err != nil {
+		return nodeID, err
+	}
+	c := exprChain{ctx: builder.GetContext()}
+	vec := GetColExpr(ivf.partType, vc.scanNode.BindingTags[0], ivf.partPos)
+	// A stored NULL is an eligible SQL row with a NULL distance.
+	storable := c.bind("mo_ivf_vector_storable", vec, MakePlan2StringConstExprWithType(ivf.quantization), minBound, maxBound)
+	pred := c.bind("coalesce", storable, MakePlan2BoolConstExprWithType(true))
+	if query != nil {
+		// A bound NULL gives every qualifying row a NULL distance, including
+		// ignored rows. Scalar providers already have a separate NULL branch.
+		q := DeepCopyExpr(query)
+		q.Typ.NotNullable = false
+		pred = c.bind("or", c.bind("isnull", q), pred)
+	}
+	if c.err != nil {
+		return nodeID, c.err
+	}
+	filter := builder.appendNode(&plan.Node{
+		NodeType: plan.Node_FILTER, Children: []int32{root}, FilterList: []*plan.Expr{pred}, ExtraOptions: ivfGuardedExactFilter,
+	}, ctx)
+	builder.stabilizeExactVectorSort(vc)
+	newSort := DeepCopyNode(vc.sortNode)
+	if childProj != nil {
+		p := DeepCopyNode(childProj)
+		p.Children[0] = filter
+		filter = builder.appendNode(p, ctx)
+	}
+	newSort.Children[0] = filter
+	sortID := builder.appendNode(newSort, ctx)
+	if vc.projNode == nil {
+		return sortID, nil
+	}
+	vc.projNode.Children[0] = sortID
+	return nodeID, nil
 }
 
 func (builder *QueryBuilder) forceAdaptiveVectorRegion(vecCtx *vectorSortContext) {

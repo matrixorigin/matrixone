@@ -86,13 +86,13 @@ select `a.id` from dk order by l2_distance(v, '[3,3]') limit 2;
 ➤ a.id[4,32,0]  𝄀
 2  𝄀
 4
-create table c(a int, b varchar(10), v vecf64(2), primary key(a, b));
-insert into c values (1,'x','[1,2]'),(2,'y','[3,4]'),(3,'z','[1e300,1]'),(4,'w','[5,6]');
+create table c(a int, b varchar(10), visible int, v vecf64(2), primary key(a, b));
+insert into c values (1,'x',0,'[1,2]'),(2,'y',1,'[3,4]'),(3,'z',1,'[1e300,1]'),(4,'w',1,'[5,6]');
 create index ic using ivfflat on c(v) lists 1 op_type 'vector_l2_ops' quantization 'int8' max_bad_records 2 async;
 show index ignored from c;
 ➤ Key_name[12,65535,0]  ¦  Primary_key[-1,16383,0]  ¦  Error_code[4,32,0]  ¦  Reason[12,65535,0]  ¦  Ignored_at[93,19,0]  𝄀
 ic  ¦  X'3A150346017A00'  ¦  20348  ¦  vector element is out of the range the index stores  ¦  2026-11-05 19:56:02
-insert into c values (5,'v','[1e200,2]');
+insert into c values (5,'v',1,'[1e200,2]');
 delete from c where a = 3;
 show index ignored from c;
 ➤ Key_name[12,65535,0]  ¦  Primary_key[-1,16383,0]  ¦  Error_code[4,32,0]  ¦  Reason[12,65535,0]  ¦  Ignored_at[93,19,0]  𝄀
@@ -102,7 +102,7 @@ select a from c order by l2_distance(v, '[1,2]') limit 3;
 1  𝄀
 2  𝄀
 4
-prepare ignored_topk from select a from c order by l2_distance(v, cast(? as vecf64(2))) limit 4;
+prepare ignored_topk from select a from (select a,l2_distance(v,cast(? as vecf64(2))) as score from c order by score limit 4) ranked order by score,a;
 set @ignored_query = '[1,2]';
 execute ignored_topk using @ignored_query;
 ➤ a[4,32,0]  𝄀
@@ -123,9 +123,61 @@ execute ignored_topk using @ignored_query;
 2  𝄀
 1
 deallocate prepare ignored_topk;
+create table c_members(a int primary key, q vecf64(2));
+insert into c_members values (2,'[1,2]'),(4,null),(5,null);
+select a from c where visible=1 order by l2_distance(v,(select q from c_members where a=2)) limit 2;
+➤ a[4,32,0]  𝄀
+2  𝄀
+4
+select a from (select a from c where visible=1 order by l2_distance(v,(select q from c_members where a=4)) limit 3) ranked order by a;
+➤ a[4,32,0]  𝄀
+2  𝄀
+4  𝄀
+5
+prepare ignored_members from select a from (select a from c where a in (select a from c_members) order by l2_distance(v,cast(? as vecf64(2))) limit 3) ranked order by a;
+set @ignored_query = '[1,2]';
+execute ignored_members using @ignored_query;
+➤ a[4,32,0]  𝄀
+2  𝄀
+4
+set @ignored_query = null;
+execute ignored_members using @ignored_query;
+➤ a[4,32,0]  𝄀
+2  𝄀
+4  𝄀
+5
+set @ignored_query = '[5,6]';
+execute ignored_members using @ignored_query;
+➤ a[4,32,0]  𝄀
+2  𝄀
+4
+deallocate prepare ignored_members;
+create table c_ranked(path int, a int, primary key(path,a));
+prepare ignored_members_write from insert into c_ranked select 2,a from c where a in (select a from c_members) order by l2_distance(v,cast(? as vecf64(2))) limit 3;
+begin;
+insert into c_ranked select 1,a from c where visible=1 order by l2_distance(v,(select q from c_members where a=2)) limit 2;
+execute ignored_members_write using @ignored_query;
+commit;
+deallocate prepare ignored_members_write;
+select path,a from ivf_ignored.c_ranked order by path,a;
+➤ path[4,32,0]  ¦  a[4,32,0]  𝄀
+1  ¦  2  𝄀
+1  ¦  4  𝄀
+2  ¦  2  𝄀
+2  ¦  4
+begin;
+update c set v='[1,2.25]' where a=5 and b='v';
+show index ignored from c;
+➤ Key_name[12,65535,0]  ¦  Primary_key[-1,16383,0]  ¦  Error_code[4,32,0]  ¦  Reason[12,65535,0]  ¦  Ignored_at[93,19,0]  𝄀
+ic  ¦  X'3A150546017600'  ¦  20348  ¦  vector element is out of the range the index stores  ¦  2026-11-05 19:56:50
+select a from c where visible=1 order by l2_distance(v,(select q from c_members where a=2)) limit 2;
+➤ a[4,32,0]  𝄀
+5  𝄀
+2
+rollback;
 select a from c order by l2_distance(v, '[1,2]') limit 3 by rank with option 'mode=force';
 internal error: l2 distance: vector magnitude is too large, the result overflows the element domain
-insert into c values (6,'u','[1e250,2]'),(7,'s','[1e260,2]');
+insert into c values (6,'u',1,'[1e250,2]'),(7,'s',1,'[1e260,2]');
 show index status from c;
 ➤ Key_name[12,65535,0]  ¦  Table[12,65535,0]  ¦  State[12,7,0]  ¦  Error_message[12,184,0]  ¦  Ignored_rows[-5,64,0]  ¦  Max_bad_records[-5,64,0]  ¦  Synced_at[93,19,0]  𝄀
 ic  ¦  c  ¦  stopped  ¦  the index cannot store more than max_bad_records = 2 rows; row X'3A150646017500': vector element is out of the range the index stores: vector element 1e+250 cannot be stored as float32  ¦  1  ¦  2  ¦  2026-11-05 19:57:38

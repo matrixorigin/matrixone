@@ -27,12 +27,31 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestScalarVectorAssignmentLiteral(t *testing.T) {
+	sourceType := plan.Type{Id: int32(types.T_int64)}
+	target := plan.Type{Id: int32(types.T_int8)}
+	for _, tc := range []struct {
+		source *plan.Expr
+		safe   bool
+	}{
+		{MakePlan2Int64ConstExprWithType(1), true},
+		{MakePlan2Int64ConstExprWithType(128), false},
+		{GetColExpr(sourceType, 1, 0), false},
+		{&plan.Expr{Typ: sourceType, Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 0}}}, false},
+	} {
+		cast, err := makePlan2CastExprWithName(context.Background(), tc.source, target, "cast_assign")
+		require.NoError(t, err)
+		require.True(t, ContainsVolatileFunction(cast), "keep general replay rules unchanged")
+		require.Equal(t, tc.safe, scalarVectorSafeAssignmentLiteral(cast))
+	}
+}
+
 func scalarVectorPlanFixture(t *testing.T, sql string) *plan.Query {
 	t.Helper()
 	return scalarVectorPlanFixtureForIndex(t, sql, false)
 }
 
-func scalarVectorPlanFixtureForIndex(t *testing.T, sql string, hnsw bool) *plan.Query {
+func scalarVectorPlanFixtureForIndex(t *testing.T, sql string, hnsw bool, indexParams ...string) *plan.Query {
 	t.Helper()
 	ctx := newVectorJoinMockCtx(t)
 	table := newVectorJoinTableDef(false, false)
@@ -53,6 +72,9 @@ func scalarVectorPlanFixtureForIndex(t *testing.T, sql string, hnsw bool) *plan.
 		def.TableExist = true
 		if !hnsw {
 			def.IndexAlgoParams = `{"op_type":"vector_l2_ops","lists":"1"}`
+			if len(indexParams) > 0 {
+				def.IndexAlgoParams = indexParams[0]
+			}
 		}
 		table.Indexes = append(table.Indexes, def)
 		ctx.tables[def.IndexTableName] = &plan.TableDef{Name: def.IndexTableName, TblId: uint64(910 + len(table.Indexes))}

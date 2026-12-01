@@ -67,13 +67,13 @@ show index ignored from dk;
 select `a.id` from dk order by l2_distance(v, '[3,3]') limit 2;
 
 -- ---------------- I17: an asynchronous build and its sync record the rows -----
-create table c(a int, b varchar(10), v vecf64(2), primary key(a, b));
-insert into c values (1,'x','[1,2]'),(2,'y','[3,4]'),(3,'z','[1e300,1]'),(4,'w','[5,6]');
+create table c(a int, b varchar(10), visible int, v vecf64(2), primary key(a, b));
+insert into c values (1,'x',0,'[1,2]'),(2,'y',1,'[3,4]'),(3,'z',1,'[1e300,1]'),(4,'w',1,'[5,6]');
 create index ic using ivfflat on c(v) lists 1 op_type 'vector_l2_ops' quantization 'int8' max_bad_records 2 async;
 -- @ignore:4
 -- @wait_expect(2, 60)
 show index ignored from c;
-insert into c values (5,'v','[1e200,2]');
+insert into c values (5,'v',1,'[1e200,2]');
 delete from c where a = 3;
 -- @ignore:4
 -- @wait_expect(2, 60)
@@ -81,20 +81,56 @@ show index ignored from c;
 select a from c order by l2_distance(v, '[1,2]') limit 3;
 -- The same statement uses IVF for non-NULL bindings without scoring ignored
 -- vectors. A NULL binding makes all four base rows tie, including the ignored row.
-prepare ignored_topk from select a from c order by l2_distance(v, cast(? as vecf64(2))) limit 4;
+-- Order equal scores by key only after the Top-K, so finite scores retain distance order.
+prepare ignored_topk from select a from (select a,l2_distance(v,cast(? as vecf64(2))) as score from c order by score limit 4) ranked order by score,a;
 set @ignored_query = '[1,2]';
--- @sortkey:0
 execute ignored_topk using @ignored_query;
 set @ignored_query = null;
 execute ignored_topk using @ignored_query;
 set @ignored_query = '[5,6]';
--- @sortkey:0
 execute ignored_topk using @ignored_query;
 deallocate prepare ignored_topk;
+-- Qualify the uncovered predicate before Top-K. The closest indexed row is
+-- ineligible, and the eligible ignored vector must not be scored.
+create table c_members(a int primary key, q vecf64(2));
+insert into c_members values (2,'[1,2]'),(4,null),(5,null);
+select a from c where visible=1 order by l2_distance(v,(select q from c_members where a=2)) limit 2;
+-- A NULL search vector includes the ignored base row; its score is NULL too.
+select a from (select a from c where visible=1 order by l2_distance(v,(select q from c_members where a=4)) limit 3) ranked order by a;
+-- Reuse the same statement with a membership subquery and alternating binds.
+prepare ignored_members from select a from (select a from c where a in (select a from c_members) order by l2_distance(v,cast(? as vecf64(2))) limit 3) ranked order by a;
+set @ignored_query = '[1,2]';
+execute ignored_members using @ignored_query;
+set @ignored_query = null;
+execute ignored_members using @ignored_query;
+set @ignored_query = '[5,6]';
+execute ignored_members using @ignored_query;
+deallocate prepare ignored_members;
+
+create table c_ranked(path int, a int, primary key(path,a));
+prepare ignored_members_write from insert into c_ranked select 2,a from c where a in (select a from c_members) order by l2_distance(v,cast(? as vecf64(2))) limit 3;
+begin;
+insert into c_ranked select 1,a from c where visible=1 order by l2_distance(v,(select q from c_members where a=2)) limit 2;
+execute ignored_members_write using @ignored_query;
+commit;
+deallocate prepare ignored_members_write;
+-- @session:id=1{
+select path,a from ivf_ignored.c_ranked order by path,a;
+-- @session}
+
+-- The ignored record has not caught up to this transaction's repaired vector.
+-- Its current value must compete normally, and it is now the nearest eligible row.
+begin;
+update c set v='[1,2.25]' where a=5 and b='v';
+-- @ignore:4
+show index ignored from c;
+select a from c where visible=1 order by l2_distance(v,(select q from c_members where a=2)) limit 2;
+rollback;
+
 -- The overflow is still visible when exact ranking does evaluate that row.
 select a from c order by l2_distance(v, '[1,2]') limit 3 by rank with option 'mode=force';
 -- one row more than the limit stops the sync
-insert into c values (6,'u','[1e250,2]'),(7,'s','[1e260,2]');
+insert into c values (6,'u',1,'[1e250,2]'),(7,'s',1,'[1e260,2]');
 -- @ignore:6
 -- @wait_expect(2, 60)
 show index status from c;

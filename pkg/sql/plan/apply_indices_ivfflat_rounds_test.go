@@ -70,6 +70,41 @@ func TestIvfflatAsyncPreparedNotNullVector(t *testing.T) {
 	require.Nil(t, findReachableSemiJoin(q, union.Children[0]), "the NOT NULL schema already proves the branches are disjoint")
 }
 
+func TestIvfflatPreparedMembershipFallbackDomain(t *testing.T) {
+	const query = "select id from ivf_rounds where id in (select id from eligible) order by l2_distance(v,cast(? as vecf32(2))) limit 3"
+	for _, tc := range []struct {
+		name, params, rank string
+		guard              bool
+	}{
+		{"tolerant", `"async":"true","max_bad_records":"2",`, "", true},
+		{"strict", `"async":"true",`, "", false},
+		{"synchronous", "", "", false},
+		{"explicit force", `"async":"true","max_bad_records":"2",`, " by rank with option ''mode=force''", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := ivfRoundsPlanFixture(t, "prepare p from '"+query+tc.rank+"'", func(ctx *customMockCompilerContext, tbl *plan.TableDef) {
+				for _, index := range tbl.Indexes {
+					index.IndexAlgoParams = "{" + tc.params + `"op_type":"vector_l2_ops","lists":"4"}`
+				}
+				eligible := DeepCopyTableDef(tbl, true)
+				eligible.Name, eligible.TblId, eligible.Indexes = "eligible", 999, nil
+				ctx.tables[eligible.Name] = eligible
+				ctx.objects[eligible.Name] = &plan.ObjectRef{SchemaName: "tpch", ObjName: eligible.Name, Obj: 999}
+			})
+			var guardCount func(int32) int
+			guardCount = func(id int32) int {
+				n := q.Nodes[id]
+				count := countExprFunctionCalls(n.FilterList, "mo_ivf_vector_storable") + countExprFunctionCalls(n.OnList, "mo_ivf_vector_storable")
+				for _, child := range n.Children {
+					count += guardCount(child)
+				}
+				return count
+			}
+			require.Equal(t, tc.guard, guardCount(q.Steps[0]) > 0)
+		})
+	}
+}
+
 func TestIvfflatOrdinaryTopKPreservesNullableCandidates(t *testing.T) {
 	for _, tc := range []struct {
 		name, where, rank                                   string
