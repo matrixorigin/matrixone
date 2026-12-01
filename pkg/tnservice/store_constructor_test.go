@@ -67,6 +67,8 @@ func TestTNConstructorMetadataFailureRetiresOwners(t *testing.T) {
 		}
 	})
 	cfg := &Config{UUID: sid, DataDir: t.TempDir(), InStandalone: true}
+	cfg.ListenAddress = "unix://" + socketDir + "/txn.sock"
+	cfg.ServiceAddress = cfg.ListenAddress
 	cfg.LockService.ListenAddress = "unix://" + socketDir + "/lock.sock"
 	cfg.LockService.ServiceAddress = cfg.LockService.ListenAddress
 	owner, err := NewService(cfg, rt, metadataReadFailure{fs, sentinel}, func(value Service) { acquired = value.(*store) },
