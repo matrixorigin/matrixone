@@ -41,8 +41,8 @@ import (
 	ie "github.com/matrixorigin/matrixone/pkg/util/internalExecutor"
 	"github.com/matrixorigin/matrixone/pkg/util/metric/mometric"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/idxcron"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"go.uber.org/zap"
 )
 
@@ -366,7 +366,7 @@ func (s *service) registerExecutorsLocked() {
 			s._txnClient,
 			s.task.runner.Attach,
 			s.cfg.UUID,
-			common.ISCPAllocator,
+			engine.ISCPAllocator,
 			s.fileService,
 			iscp.ISCPExecutorOption{
 				SyncTaskInterval:            s.cfg.ISCP.SyncTaskInterval.Duration,
@@ -381,7 +381,7 @@ func (s *service) registerExecutorsLocked() {
 			s._txnClient,
 			s.task.runner.Attach,
 			s.cfg.UUID,
-			common.PublicationAllocator,
+			engine.PublicationAllocator,
 			nil,
 			s.pu, // pass ParameterUnit from service
 		),
@@ -391,7 +391,7 @@ func (s *service) registerExecutorsLocked() {
 			s.cfg.UUID,
 			s.storeEngine,
 			s._txnClient,
-			common.ISCPAllocator,
+			engine.ISCPAllocator,
 		),
 	)
 

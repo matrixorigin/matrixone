@@ -26,8 +26,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
+	"go.uber.org/zap"
 )
 
 // ConstructTombstoneWriter hiddenSelection: true for add hidden columns `commitTs` and `abort`
@@ -360,15 +360,15 @@ func (w *BlockWriter) Sync(ctx context.Context) ([]objectio.BlockObject, objecti
 	}
 	blocks, err := w.writer.WriteEnd(ctx)
 	if len(blocks) == 0 {
-		logutil.Debug("[WriteEnd]", common.OperationField(w.nameStr),
-			common.OperandField("[Size=0]"), common.OperandField(w.writer.GetSeqnums()))
+		logutil.Debug("[WriteEnd]", zap.String("operation", w.nameStr),
+			zap.Any("operand", "[Size=0]"), zap.Any("operand", w.writer.GetSeqnums()))
 		return blocks, objectio.Extent{}, err
 	}
 
 	logutil.Debug("[WriteEnd]",
-		common.OperationField(w.String(blocks)),
-		common.OperandField(w.writer.GetSeqnums()),
-		common.OperandField(w.writer.GetMaxSeqnum()))
+		zap.String("operation", w.String(blocks)),
+		zap.Any("operand", w.writer.GetSeqnums()),
+		zap.Any("operand", w.writer.GetMaxSeqnum()))
 	return blocks, blocks[0].BlockHeader().MetaLocation(), err
 }
 func (w *BlockWriter) Stats() objectio.ObjectStats {

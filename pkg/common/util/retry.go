@@ -12,16 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package common
+package util
 
 import (
 	"context"
 	"time"
 )
 
-type RetryOp = func() error
 type WaitOp = func() (ok bool, err error)
 
+// RetryWithInterval calls op at once and then every interval, until op reports
+// ok or ctx is done. It returns the error of the last op, or the cause of ctx.
 func RetryWithInterval(
 	ctx context.Context,
 	op WaitOp,

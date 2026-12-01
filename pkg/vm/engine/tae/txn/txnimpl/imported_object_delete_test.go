@@ -22,8 +22,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/stretchr/testify/require"
@@ -52,23 +52,23 @@ func TestDeleteRowsOfImportedWorkspaceObject(t *testing.T) {
 	require.NoError(t, objectio.SetObjectStatsBlkCnt(stats, 1))
 	table.dataTable.tableSpace.registerStats(*stats)
 	rowID := types.NewRowIDWithObjectIDBlkNumAndRowID(objectID, 0, 0)
-	rows := vector.NewVec(objectio.RowidType, common.WorkspaceAllocator)
-	defer rows.Free(common.WorkspaceAllocator)
-	require.NoError(t, vector.AppendFixed(rows, rowID, false, common.WorkspaceAllocator))
-	keys := vector.NewVec(types.T_int32.ToType(), common.WorkspaceAllocator)
-	defer keys.Free(common.WorkspaceAllocator)
-	require.NoError(t, vector.AppendFixed(keys, int32(7), false, common.WorkspaceAllocator))
+	rows := vector.NewVec(objectio.RowidType, engine.WorkspaceAllocator)
+	defer rows.Free(engine.WorkspaceAllocator)
+	require.NoError(t, vector.AppendFixed(rows, rowID, false, engine.WorkspaceAllocator))
+	keys := vector.NewVec(types.T_int32.ToType(), engine.WorkspaceAllocator)
+	defer keys.Free(engine.WorkspaceAllocator)
+	require.NoError(t, vector.AppendFixed(keys, int32(7), false, engine.WorkspaceAllocator))
 	require.NoError(t, relation.DeleteByPhyAddrKeys(rows, keys, handle.DT_Normal))
-	probe := vector.NewVec(objectio.RowidType, common.WorkspaceAllocator)
-	defer probe.Free(common.WorkspaceAllocator)
-	require.NoError(t, vector.AppendFixed(probe, rowID, false, common.WorkspaceAllocator))
+	probe := vector.NewVec(objectio.RowidType, engine.WorkspaceAllocator)
+	defer probe.Free(engine.WorkspaceAllocator)
+	require.NoError(t, vector.AppendFixed(probe, rowID, false, engine.WorkspaceAllocator))
 	require.NoError(t, table.contains(ctx, probe, nil))
 	require.True(t, probe.IsNull(0), "the pending-object delete participates in workspace visibility")
 
 	unknown := objectio.NewObjectid()
-	unknownRows := vector.NewVec(objectio.RowidType, common.WorkspaceAllocator)
-	defer unknownRows.Free(common.WorkspaceAllocator)
-	require.NoError(t, vector.AppendFixed(unknownRows, types.NewRowIDWithObjectIDBlkNumAndRowID(unknown, 0, 0), false, common.WorkspaceAllocator))
+	unknownRows := vector.NewVec(objectio.RowidType, engine.WorkspaceAllocator)
+	defer unknownRows.Free(engine.WorkspaceAllocator)
+	require.NoError(t, vector.AppendFixed(unknownRows, types.NewRowIDWithObjectIDBlkNumAndRowID(unknown, 0, 0), false, engine.WorkspaceAllocator))
 	err = relation.DeleteByPhyAddrKeys(unknownRows, keys, handle.DT_Normal)
 	require.True(t, moerr.IsMoErrCode(err, moerr.OkExpectedEOB), "unregistered objects must still be rejected: %v", err)
 }

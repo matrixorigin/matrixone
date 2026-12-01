@@ -1198,26 +1198,17 @@ func AlterCopyAffectedForeignKeyColumns(
 				"cannot resolve ALTER COPY target column %q for source column %q",
 				mappedCol.Name, originalCol.Name)
 		}
-		// A direct source column can itself be an FK endpoint. The generated
-		// dependency closure below is intentionally broader because it drives
-		// index invalidation; this map must use the narrower FK value-change
-		// predicate so safe widening and metadata-only edits remain legal.
-		if alterCopyForeignKeyColumnMayChangeValues(originalCol.Typ, copyCol.Typ) {
-			affected[originalCol.ColId] = originalCol.Name
-		}
+		keyValuesMayChange := alterCopyForeignKeyColumnMayChangeValues(originalCol.Typ, copyCol.Typ)
 		generatedDefinitionChanged := alterCopyGeneratedDefinitionMayChangeValues(
 			originalCol.GeneratedCol, copyCol.GeneratedCol,
 		)
-		if generatedDefinitionChanged {
-			// The modified generated column itself may be an FK endpoint, and
-			// its dependents may also be recomputed by the copy INSERT.
-			seeds[originalCol.Name] = struct{}{}
-			if (originalCol.GeneratedCol != nil && originalCol.GeneratedCol.IsStored) ||
-				(copyCol.GeneratedCol != nil && copyCol.GeneratedCol.IsStored) {
-				affected[originalCol.ColId] = originalCol.Name
-			}
+		if keyValuesMayChange || (generatedDefinitionChanged &&
+			(originalCol.GeneratedCol.GetIsStored() || copyCol.GeneratedCol.GetIsStored())) {
+			affected[originalCol.ColId] = originalCol.Name
 		}
-		if alterCopyColumnTypeMayChangeValues(originalCol.Typ, copyCol.Typ) {
+		// Capacity widening can preserve a direct key while changing the
+		// inferred type and result of a dependent generated expression.
+		if keyValuesMayChange || originalCol.Typ.Width != copyCol.Typ.Width || generatedDefinitionChanged {
 			seeds[originalCol.Name] = struct{}{}
 		}
 	}
@@ -1252,20 +1243,16 @@ func AlterCopyAffectedForeignKeyColumns(
 	return affected, nil
 }
 
-// alterCopyForeignKeyColumnMayChangeValues classifies a direct source
-// conversion for FK validation. It deliberately differs from the broader
-// generated-dependency predicate: a proven capacity widening does not change
-// an existing endpoint value and must not turn a historically legal ALTER into
-// a blanket rejection. Scale, collation/padding, enum metadata, and all
-// narrowing or cross-type conversions remain conservative. A positive source
-// width is required before a capacity widening can be proven; zero/negative
-// legacy widths are intentionally treated as unknown.
+// alterCopyForeignKeyColumnMayChangeValues tests whether COPY can change a key's
+// value or comparison semantics. DECIMAL signedness affects assignment, while
+// ZEROFILL on an already unsigned column changes only its display.
 func alterCopyForeignKeyColumnMayChangeValues(source, target Type) bool {
 	if source.Id != target.Id ||
 		source.Scale != target.Scale ||
 		source.Enumvalues != target.Enumvalues ||
 		source.Charset != target.Charset ||
-		source.PadSpace != target.PadSpace {
+		source.PadSpace != target.PadSpace ||
+		isAttributedDecimalPlanType(source) != isAttributedDecimalPlanType(target) {
 		return true
 	}
 	if source.Width == target.Width {
@@ -1306,15 +1293,6 @@ func alterCopyGeneratedDefinitionMayChangeValues(source, target *plan.GeneratedC
 	// unchanged, so fail closed and validate the live FK endpoints.
 	return source.OriginString == "" || target.OriginString == "" ||
 		source.OriginString != target.OriginString
-}
-
-func alterCopyColumnTypeMayChangeValues(source, target Type) bool {
-	return source.Id != target.Id ||
-		source.Width != target.Width ||
-		source.Scale != target.Scale ||
-		source.Enumvalues != target.Enumvalues ||
-		source.Charset != target.Charset ||
-		source.PadSpace != target.PadSpace
 }
 
 func appendAlterGeneratedDependents(

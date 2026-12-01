@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/api"
 )
@@ -32,7 +33,7 @@ type objectIORegistryEntry struct {
 	provider           ObjectIOProvider
 	scopeForLocation   ObjectScopeForLocation
 	expiresAt          time.Time
-	refCount           int
+	refCount           refs.LockedCount
 	deleteOnZeroRetain bool
 }
 
@@ -135,7 +136,7 @@ func RetainObjectIORef(ref string) bool {
 	if !ok {
 		return false
 	}
-	entry.refCount++
+	entry.refCount.Retain()
 	objectIORegistry.entries[ref] = entry
 	return true
 }
@@ -147,19 +148,10 @@ func ReleaseObjectIORef(ref string) {
 	}
 	objectIORegistry.Lock()
 	if entry, ok := objectIORegistry.entries[ref]; ok {
-		switch {
-		case entry.refCount > 1:
-			entry.refCount--
-			objectIORegistry.entries[ref] = entry
-		case entry.refCount == 1:
-			entry.refCount = 0
-			if entry.deleteOnZeroRetain {
-				delete(objectIORegistry.entries, ref)
-			} else {
-				objectIORegistry.entries[ref] = entry
-			}
-		default:
+		if entry.refCount == 0 || entry.refCount.Release() && entry.deleteOnZeroRetain {
 			delete(objectIORegistry.entries, ref)
+		} else {
+			objectIORegistry.entries[ref] = entry
 		}
 	}
 	objectIORegistry.Unlock()

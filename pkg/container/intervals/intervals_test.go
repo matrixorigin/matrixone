@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package common
+package intervals
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -51,8 +52,8 @@ func TestMerge1(t *testing.T) {
 			{Start: 8, End: 13},
 		},
 	}
-	assert.True(t, i1.Equal(res))
-	assert.True(t, i2.Equal(i2bk)) //i2 should remain the same
+	assert.Equal(t, res, i1)
+	assert.Equal(t, i2bk, i2) //i2 should remain the same
 }
 
 func TestMerge2(t *testing.T) {
@@ -84,8 +85,8 @@ func TestMerge2(t *testing.T) {
 			{Start: 8, End: 13},
 		},
 	}
-	assert.True(t, i1.Equal(res))
-	assert.True(t, i2.Equal(i2bk)) //i2 should remain the same
+	assert.Equal(t, res, i1)
+	assert.Equal(t, i2bk, i2) //i2 should remain the same
 }
 
 func TestMerge3(t *testing.T) {
@@ -112,8 +113,8 @@ func TestMerge3(t *testing.T) {
 			{Start: 8, End: 13},
 		},
 	}
-	assert.True(t, i1.Equal(res))
-	assert.True(t, i2.Equal(i2bk)) //i2 should remain the same
+	assert.Equal(t, res, i1)
+	assert.Equal(t, i2bk, i2) //i2 should remain the same
 }
 func TestContains1(t *testing.T) {
 	i1 := &ClosedIntervals{
@@ -131,7 +132,7 @@ func TestContains1(t *testing.T) {
 		Intervals: []*ClosedInterval{},
 	}
 	assert.True(t, i1.Contains(*i2))
-	assert.True(t, i2.Equal(i2bk)) //i2 should remain the same
+	assert.Equal(t, i2bk, i2) //i2 should remain the same
 }
 func TestContains2(t *testing.T) {
 	i1 := &ClosedIntervals{
@@ -155,7 +156,7 @@ func TestContains2(t *testing.T) {
 		},
 	}
 	assert.True(t, i1.Contains(*i2))
-	assert.True(t, i2.Equal(i2bk)) //i2 should remain the same
+	assert.Equal(t, i2bk, i2) //i2 should remain the same
 }
 func TestContains3(t *testing.T) {
 	i1 := &ClosedIntervals{
@@ -174,35 +175,27 @@ func TestContains3(t *testing.T) {
 		},
 	}
 	assert.False(t, i1.Contains(*i2))
-	assert.True(t, i2.Equal(i2bk)) //i2 should remain the same
+	assert.Equal(t, i2bk, i2) //i2 should remain the same
 }
 
-func TestNewBySlice(t *testing.T) {
-	i := NewClosedIntervalsBySlice([]uint64{})
-	t.Log(i)
-	assert.Equal(t, 0, len(i.Intervals))
-	i = NewClosedIntervalsBySlice([]uint64{1})
-	t.Log(i)
-	assert.Equal(t, 1, len(i.Intervals))
-	i = NewClosedIntervalsBySlice([]uint64{1, 2})
-	t.Log(i)
-	assert.Equal(t, 1, len(i.Intervals))
-	i = NewClosedIntervalsBySlice([]uint64{2, 1})
-	t.Log(i)
-	assert.Equal(t, 1, len(i.Intervals))
-	i = NewClosedIntervalsBySlice([]uint64{1, 2, 3})
-	t.Log(i)
-	assert.Equal(t, 1, len(i.Intervals))
-	i = NewClosedIntervalsBySlice([]uint64{1, 3, 2})
-	t.Log(i)
-	assert.Equal(t, 1, len(i.Intervals))
-	i = NewClosedIntervalsBySlice([]uint64{1, 3, 4})
-	t.Log(i)
-	assert.Equal(t, 2, len(i.Intervals))
-	i = NewClosedIntervalsBySlice([]uint64{1, 4, 3})
-	t.Log(i)
-	assert.Equal(t, 2, len(i.Intervals))
-	i = NewClosedIntervalsBySlice([]uint64{1, 4, 3, 3, 2, 5, 3, 4, 6, 10, 7, 4567, 654, 67, 78, 67, 68})
-	t.Log(i)
-	assert.Equal(t, 6, len(i.Intervals))
+func TestEncodeCloseInterval(t *testing.T) {
+	i := ClosedInterval{Start: 1, End: 2}
+	buf := EncodeCloseInterval(&i)
+	assert.Equal(t, CloseIntervalSize, int64(len(buf)))
+	var got ClosedInterval
+	copy(EncodeCloseInterval(&got), buf)
+	assert.Equal(t, i, got)
+
+	want := NewClosedIntervalsByInterval(&i)
+	want.TryMerge(NewClosedIntervalsByInt(7))
+	assert.Equal(t, uint64(7), want.GetMax())
+	var w bytes.Buffer
+	n, err := want.WriteTo(&w)
+	assert.NoError(t, err)
+	assert.Equal(t, int64(w.Len()), n)
+	res := NewClosedIntervals()
+	n2, err := res.ReadFrom(&w)
+	assert.NoError(t, err)
+	assert.Equal(t, n, n2)
+	assert.Equal(t, want, res)
 }

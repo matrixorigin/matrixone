@@ -20,8 +20,8 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/stretchr/testify/require"
@@ -47,7 +47,7 @@ func TestLowPrecisionFloatGetUpdateByFilter(t *testing.T) {
 	row := func(f float32) []any {
 		return []any{types.BF16FromFloat32(f), types.Float16FromFloat32(f), types.Float8FromFloat32(f), types.Float4FromFloat32(f)}
 	}
-	bat := batch.NewBatchWithDeletesTypes(typs, common.DefaultAllocator)
+	bat := batch.NewBatchWithDeletesTypes(typs, engine.DefaultAllocator)
 	defer bat.Close()
 	for id, f := range []float32{1.5, -2} {
 		bat.Vecs[0].MustAppendValue(int32(id+1), false)

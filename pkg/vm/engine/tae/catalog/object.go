@@ -17,16 +17,18 @@ package catalog
 import (
 	"bytes"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"time"
 
+	"github.com/docker/go-units"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/data"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 )
 
@@ -356,15 +358,15 @@ func (entry *ObjectEntry) ApplyRollback() error {
 	return nil
 }
 
-func (entry *ObjectEntry) StatsString(zonemapKind common.ZonemapPrintKind) string {
+func (entry *ObjectEntry) StatsString(zonemapKind ZonemapPrintKind) string {
 	zonemapStr := "nil"
 	if z := entry.SortKeyZoneMap(); z != nil {
 		switch zonemapKind {
-		case common.ZonemapPrintKindNormal:
+		case ZonemapPrintKindNormal:
 			zonemapStr = z.String()
-		case common.ZonemapPrintKindCompose:
+		case ZonemapPrintKindCompose:
 			zonemapStr = z.StringForCompose()
-		case common.ZonemapPrintKindHex:
+		case ZonemapPrintKindHex:
 			zonemapStr = z.StringForHex()
 		}
 	}
@@ -372,8 +374,8 @@ func (entry *ObjectEntry) StatsString(zonemapKind common.ZonemapPrintKind) strin
 		"loaded:%t, lv: %v, oSize:%s, cSzie:%s, rows:%d, zm: %s",
 		entry.GetLoaded(),
 		entry.GetLevel(),
-		common.HumanReadableBytes(int(entry.OriginSize())),
-		common.HumanReadableBytes(int(entry.Size())),
+		units.BytesSize(float64(entry.OriginSize())),
+		units.BytesSize(float64(entry.Size())),
 		entry.Rows(),
 		zonemapStr,
 	)
@@ -559,10 +561,10 @@ func (entry *ObjectEntry) MakeCommand(id uint32) (cmd txnif.TxnCmd, err error) {
 	return newObjectCmd(id, cmdType, entry), nil
 }
 
-func (entry *ObjectEntry) PPString(level common.PPLevel, depth int, prefix string) string {
+func (entry *ObjectEntry) PPString(level model.PPLevel, depth int, prefix string) string {
 	var w bytes.Buffer
-	_, _ = w.WriteString(fmt.Sprintf("%s%s%s", common.RepeatStr("\t", depth), prefix, entry.StringWithLevel(level)))
-	if level == common.PPL0 {
+	_, _ = w.WriteString(fmt.Sprintf("%s%s%s", strings.Repeat("\t", depth+1), prefix, entry.StringWithLevel(level)))
+	if level == model.PPL0 {
 		return w.String()
 	}
 	return w.String()
@@ -582,10 +584,10 @@ func (entry *ObjectEntry) Repr() string {
 }
 
 func (entry *ObjectEntry) String() string {
-	return entry.StringWithLevel(common.PPL1)
+	return entry.StringWithLevel(model.PPL1)
 }
 
-func (entry *ObjectEntry) StringWithLevel(level common.PPLevel) string {
+func (entry *ObjectEntry) StringWithLevel(level model.PPLevel) string {
 	nameStr := "DATA"
 	if entry.IsTombstone {
 		nameStr = "TOMBSTONE"
@@ -595,7 +597,7 @@ func (entry *ObjectEntry) StringWithLevel(level common.PPLevel) string {
 		nameStr, entry.ObjectState, entry.ObjectNode.SortHint,
 		entry.ObjectStats.String(), entry.EntryMVCCNode.String(),
 	)
-	if level <= common.PPL1 {
+	if level <= model.PPL1 {
 		return s
 	}
 	if !entry.DeleteNode.IsEmpty() {
@@ -645,8 +647,8 @@ func (entry *ObjectEntry) GetNonAppendableBlockCnt() int {
 	return entry.BlockCnt()
 }
 
-func (entry *ObjectEntry) AsCommonID() *common.ID {
-	id := &common.ID{
+func (entry *ObjectEntry) AsCommonID() *model.ID {
+	id := &model.ID{
 		DbID:    entry.GetTable().GetDB().ID,
 		TableID: entry.GetTable().ID,
 	}

@@ -22,7 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 )
 
 type FilterOp int16
@@ -62,7 +62,7 @@ type ObjectReader interface {
 	GetID() *types.Objectid
 	IsUncommitted() bool
 	IsAppendable() bool
-	Fingerprint() *common.ID
+	Fingerprint() *model.ID
 	// GetByFilter(filter Filter, offsetOnly bool) (map[uint64]*batch.Batch, error)
 	String() string
 	GetMeta() any
