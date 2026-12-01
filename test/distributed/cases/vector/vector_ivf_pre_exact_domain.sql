@@ -36,6 +36,12 @@ order by l2_distance(v,'[0,0]') limit 3 by rank with option 'mode=pre';
 select seq from tskeys where l2_distance(v,'[0,0]')>150 and seq>40
 order by l2_distance(v,'[0,0]') limit 3 by rank with option 'mode=pre';
 rollback;
+-- Fifty rows always qualify. Materialize the ranked page so the IVF plan runs.
+start transaction;
+insert into sink select seq from tskeys where seq > 150 or rand() < 0.5
+order by l2_distance(v,'[0,0]') limit 32 offset 7 by rank with option 'mode=pre';
+select count(*) as page_size from sink;
+rollback;
 -- Both extremes must survive the internal PK predicate. Check committed rows from a new session.
 create table fpkeys(id double primary key, seq int, v vecf32(2));
 insert into fpkeys select cast(concat(seq,'e-80') as double), seq, v from tskeys;
