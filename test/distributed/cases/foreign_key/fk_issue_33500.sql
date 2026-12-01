@@ -109,6 +109,15 @@ create table self_cycle (id int primary key, a int, b int, c int,
     foreign key (a) references root_keys(k) on delete set null,
     foreign key (b, c) references self_cycle(a, d) on update set null,
     foreign key (d) references self_cycle(b) on update cascade);
+insert into root_keys values (413), (414);
+delete from root_keys where k = 999;
+select row_count() as deleted_roots;
+delete from root_keys where k = 413;
+select row_count() as deleted_roots;
+insert into self_cycle values (5, 414, null, null, null);
+delete from root_keys where k = 414;
+select a from self_cycle where id = 5;
+delete from self_cycle where id = 5;
 insert into root_keys values (410), (411), (412);
 insert into self_cycle values (0, null, 500, null, null);
 insert into self_cycle values (1, 410, null, null, 500);
@@ -119,4 +128,7 @@ delete from root_keys where k = 410;
 select k from root_keys where k = 410;
 select * from self_cycle order by id;
 
+-- The terminal row is explicitly deleted, so the surviving prefix can complete.
+delete p, c from root_keys p join self_cycle c on c.id = 4 where p.k = 410;
+select * from self_cycle order by id;
 drop database fk_issue_33500;

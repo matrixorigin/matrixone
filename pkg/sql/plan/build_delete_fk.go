@@ -199,11 +199,6 @@ func (actions *deleteForeignKeyActions) expandSetNull(
 				return err
 			}
 			if _, becomesNull := changed[fk.ForeignCols[i]]; becomesNull || fk.OnUpdate == plan.ForeignKeyDef_SET_NULL {
-				// A composite CASCADE can revisit an edge through a different
-				// key part. Reject repeated edge/column pairs before writing.
-				if _, active := path[deleteSetNullActionColumn{key, id}]; active {
-					return moerr.NewUnsupportedDML(builder.GetContext(), "cyclic parent foreign key action graph")
-				}
 				columns = append(columns, id)
 			}
 		}
@@ -217,6 +212,17 @@ func (actions *deleteForeignKeyActions) expandSetNull(
 			NodeType: plan.Node_JOIN, JoinType: plan.Node_SEMI, Children: []int32{scan, parent},
 			OnList: predicates, ProjectList: getProjectionByLastNode(builder, scan),
 		}, bindCtx)
+		// A composite cascade can revisit an edge through a different column.
+		// Stop expansion on a repeated assignment, but only reject rows that reach it.
+		if slices.ContainsFunc(columns, func(id uint64) bool {
+			_, repeated := path[deleteSetNullActionColumn{key, id}]
+			return repeated
+		}) {
+			if err := actions.checkCycleRows(builder, bindCtx, child, node); err != nil {
+				return err
+			}
+			continue
+		}
 		for _, column := range columns {
 			path[deleteSetNullActionColumn{key, column}] = struct{}{}
 		}
@@ -229,6 +235,33 @@ func (actions *deleteForeignKeyActions) expandSetNull(
 		}
 	}
 	actions.addMatch(ref, table, match)
+	return nil
+}
+
+func (actions *deleteForeignKeyActions) checkCycleRows(builder *QueryBuilder, bindCtx *BindContext, table *TableDef, node int32) error {
+	rowIDPos := getRowIdPos(table)
+	if rowIDPos < 0 {
+		return moerr.NewInternalErrorf(builder.GetContext(), "FK SET NULL target %s has no row id", table.Name)
+	}
+	node, err := actions.excludeDeletedRows(builder, bindCtx, node, table.TblId, rowIDPos, true)
+	if err != nil {
+		return err
+	}
+	rowID := GetColExpr(table.Cols[rowIDPos].Typ, 0, int32(rowIDPos))
+	empty, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isempty", []*Expr{rowID})
+	if err != nil {
+		return err
+	}
+	check, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "assert", []*Expr{
+		empty, makePlan2StringConstExprWithType("cyclic parent foreign key action graph"),
+		makePlan2StringConstExprWithType("unsupported_dml"),
+	})
+	if err != nil {
+		return err
+	}
+	builder.appendStep(builder.appendNode(&plan.Node{
+		NodeType: plan.Node_PROJECT, Children: []int32{node}, ProjectList: []*Expr{check},
+	}, bindCtx))
 	return nil
 }
 
