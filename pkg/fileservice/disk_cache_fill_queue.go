@@ -208,9 +208,7 @@ func (d *DiskCache) addFills(req ObjectPrefetch, have bool, src objectSource) {
 		return
 	}
 	if have {
-		if len(req.Ranges) == 0 {
-			d.countCachedWhole()
-		}
+		d.countCached()
 		return
 	}
 	key := fillKey{diskPath: d.objectKey(req.FilePath), index: req.indexObject}
@@ -270,9 +268,8 @@ func (d *DiskCache) addFills(req ObjectPrefetch, have bool, src objectSource) {
 	}
 }
 
-// countCachedWhole counts a prefetch of a whole object found cached and starts the
-// waiting fills that can start.
-func (d *DiskCache) countCachedWhole() {
+// countCached counts a prefetch found cached and starts the waiting fills that can start.
+func (d *DiskCache) countCached() {
 	f := &d.prefetchObjects
 	f.mu.Lock()
 	defer f.mu.Unlock()

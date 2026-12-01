@@ -122,9 +122,7 @@ func NewS3FS(
 	if !args.callerCredentialsOnly || args.MaxConnsPerHost == 0 && args.Concurrency == 0 {
 		room = max(minRequestRoom, room/max(1, int(processServices.Load())))
 	}
-	if args.MaxConnsPerHost >= 0 && args.Concurrency >= 0 {
-		args.MaxConnsPerHost = room
-	}
+	args.MaxConnsPerHost = room
 
 	fs := &S3FS{
 		name:            args.Name,

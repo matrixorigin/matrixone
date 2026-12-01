@@ -38,7 +38,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
+	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -2465,5 +2467,23 @@ func BenchmarkPrefetchObjectCached(b *testing.B) {
 				_ = fs.PrefetchObject(ctx, req)
 			}
 		})
+	}
+}
+
+// A prefetch found cached is counted, of the whole object and of ranges alike.
+func TestPrefetchObjectCountsCached(t *testing.T) {
+	for _, whole := range []bool{false, true} {
+		fs, _, data := newPrefetchRangeFS(t, 0, 300<<10)
+		ctx := context.Background()
+		req := ObjectPrefetch{FilePath: "object", Size: int64(len(data)), Scan: &PrefetchScan{}}
+		if !whole {
+			req.Ranges = columnRanges(20, 12<<10, 4<<10)
+		}
+		require.NoError(t, fs.PrefetchObject(ctx, req))
+		waitPrefetcherIdle(t, fs)
+		require.True(t, fs.haveObject(req))
+		before := testutil.ToFloat64(metric.FSPrefetchCachedCounter)
+		require.NoError(t, fs.PrefetchObject(ctx, req))
+		require.Equal(t, before+1, testutil.ToFloat64(metric.FSPrefetchCachedCounter), "whole %v", whole)
 	}
 }

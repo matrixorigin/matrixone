@@ -262,6 +262,6 @@ func setBackupConnectionPool(args *ObjectStorageArguments) {
 		// the cluster source file service. A streaming copy retains its source
 		// response while opening the destination request; sharing a saturated
 		// per-host pool would make those two operations wait on each other.
-		args.MaxConnsPerHost = maxConnsPerHost
+		args.MaxConnsPerHost = configuredMaxConnsPerHost()
 	}
 }
