@@ -56,12 +56,12 @@ func ivfRoundsPlanFixture(t *testing.T, sql string, configure ...func(*customMoc
 
 func TestIvfflatOrdinaryTopKPreservesNullableCandidates(t *testing.T) {
 	for _, tc := range []struct {
-		name, where, rank                           string
-		pre, nullable, nullBranch, useIndex, covers bool
+		name, where, rank                                   string
+		pre, domain, nullable, nullBranch, useIndex, covers bool
 	}{
 		{name: "covering", nullable: true, nullBranch: true, useIndex: true, covers: true},
-		{name: "residual", where: "where category=1", nullable: true, nullBranch: true, useIndex: true},
-		{name: "session prefilter", where: "where category=1", pre: true, nullable: true, nullBranch: true, useIndex: true},
+		{name: "residual", where: "where category=1", domain: true, nullable: true, nullBranch: true, useIndex: true},
+		{name: "session prefilter", where: "where category=1", pre: true, domain: true, nullable: true, nullBranch: true, useIndex: true},
 		{name: "NULL excluded by predicate", where: "where v is not null", nullable: true, useIndex: true},
 		{name: "NULL excluded by comparison", where: "where l2_distance(v,'[0,0]')<5", nullable: true, useIndex: true},
 		{name: "NULL excluded by schema", useIndex: true, covers: true},
@@ -111,7 +111,7 @@ func TestIvfflatOrdinaryTopKPreservesNullableCandidates(t *testing.T) {
 			require.Len(t, union.Children, 2)
 			require.Nil(t, union.Offset)
 			require.NotNil(t, findNodeUnder(query, union.Children[0], plan.Node_INDEX_SEARCH_SCAN))
-			require.Equal(t, tc.pre, findReachableSemiJoin(query, union.Children[0]) != nil)
+			require.Equal(t, tc.domain, findReachableSemiJoin(query, union.Children[0]) != nil)
 			nullScan := findNodeUnder(query, union.Children[1], plan.Node_TABLE_SCAN)
 			require.NotNil(t, nullScan)
 			require.Equal(t, uint64(3), nullScan.Limit.GetLit().GetU64Val())

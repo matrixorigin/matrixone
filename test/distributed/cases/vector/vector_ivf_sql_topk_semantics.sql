@@ -36,6 +36,23 @@ commit;
 
 -- #33587: non-NULL vectors isolate floating primary-key identity from #33586.
 -- The two stored zero encodings have distinct business payloads and distances.
+-- Default SQL must qualify the full business domain before limiting it.
+insert into docs select result,0,'[0.25,0]' from generate_series(5,28) g;
+create table filtered_page(id bigint);
+insert into filtered_page select id from docs where visible=1 order by l2_distance(v,'[0,0]') limit 4;
+create table bound_page(id bigint, score double);
+prepare save_bound from insert into bound_page select id,l2_distance(v,cast(? as vecf32(2))) d from docs where id<=3 order by d limit 4;
+set @q='[0,0]';
+execute save_bound using @q;
+set @q=null;
+execute save_bound using @q;
+set @q='[0,0]';
+execute save_bound using @q;
+deallocate prepare save_bound;
+-- @session:id=1{
+select id from ivf_sql_topk_semantics.filtered_page order by id;
+select id, count(*) as n, count(score) as scored from ivf_sql_topk_semantics.bound_page group by id order by id;
+-- @session}
 set session enable_vector_prefilter_by_default = 1;
 select id from docs where visible=1 order by l2_distance(v,'[0,0]') limit 2;
 
