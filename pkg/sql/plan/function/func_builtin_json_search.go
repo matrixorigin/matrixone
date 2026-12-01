@@ -15,14 +15,15 @@
 package function
 
 import (
+	"bytes"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -31,14 +32,71 @@ const (
 	jsonSearchMaxResultBytes = types.MaxBlobLen
 )
 
-func jsonSearchTypeSupported(typ types.Type, document bool) bool {
+func jsonSearchTypeSupported(typ types.Type, argument int) bool {
 	if typ.Oid == types.T_any {
 		return true
 	}
-	if document && typ.Oid == types.T_json {
+	if typ.Oid == types.T_json && argument <= 2 {
+		return true
+	}
+	if (argument == 1 || argument == 2 || argument >= 4) && JSONSearchScalarStringArgument(typ) {
 		return true
 	}
 	return typ.Oid.IsMySQLString()
+}
+
+// JSONSearchNumericStringArgument reports the numeric and Boolean escape inputs.
+func JSONSearchNumericStringArgument(typ types.Type) bool {
+	return typ.Oid == types.T_bool || typ.IsNumeric() && typ.Oid != types.T_bit
+}
+
+// JSONSearchScalarStringArgument reports non-JSON scalars accepted as modes, patterns or paths.
+func JSONSearchScalarStringArgument(typ types.Type) bool {
+	switch typ.Oid {
+	case types.T_date, types.T_time, types.T_datetime, types.T_timestamp, types.T_year:
+		return true
+	default:
+		return JSONSearchNumericStringArgument(typ)
+	}
+}
+
+func jsonSearchCastText(input *vector.Vector, proc *process.Process, length int) (vector.FunctionResultWrapper, error) {
+	termType := types.T_varchar.ToType()
+	cast := NewCast
+	if input.GetType().Oid == types.T_json {
+		termType = types.T_text.ToType()
+		cast = NewExplicitCast
+	}
+	target := vector.NewVec(termType, proc.Mp())
+	defer target.Free(proc.Mp())
+	converted := vector.NewFunctionResultWrapper(termType, proc.Mp())
+	if err := converted.PreExtendAndReset(length); err != nil {
+		converted.Free()
+		return nil, err
+	}
+	if err := cast([]*vector.Vector{input, target}, converted, proc, length); err != nil {
+		converted.Free()
+		return nil, err
+	}
+	return converted, nil
+}
+
+func jsonSearchScalarTextAt(input *vector.Vector, row int, proc *process.Process) (string, bool, error) {
+	// Only cast the row that reached this argument. Earlier NULLs can skip it.
+	window, err := input.WindowByLogicalRows(row, row+1)
+	if err != nil {
+		return "", false, err
+	}
+	converted, err := jsonSearchCastText(window, proc, 1)
+	if err != nil {
+		return "", false, err
+	}
+	defer converted.Free()
+	value := converted.GetResultVector()
+	if value.IsNull(0) {
+		return "", true, nil
+	}
+	return string(value.GetBytesAt(0)), false, nil
 }
 
 func jsonSearchCheckFn(_ []overload, inputs []types.Type) checkResult {
@@ -49,7 +107,7 @@ func jsonSearchCheckFn(_ []overload, inputs []types.Type) checkResult {
 	castTypes := make([]types.Type, 0, len(inputs))
 	needCast := false
 	for i, input := range inputs {
-		if !jsonSearchTypeSupported(input, i == 0) {
+		if !jsonSearchTypeSupported(input, i) {
 			return newCheckResultWithFailure(failedFunctionParametersWrong)
 		}
 		if input.Oid == types.T_any {
@@ -64,35 +122,22 @@ func jsonSearchCheckFn(_ []overload, inputs []types.Type) checkResult {
 	return newCheckResultWithSuccess(0)
 }
 
-func jsonSearchCheckPreparedInputs(
+func jsonSearchCheckPreparedInputTypes(
 	inputs []*vector.Vector,
-	result vector.FunctionResultWrapper,
 	proc *process.Process,
 	length int,
-	selectList *FunctionSelectList,
 ) error {
 	for argument, input := range inputs {
-		if input == nil || selectList != nil && selectList.IgnoreAllRow() {
-			continue
-		}
-		invalidType := !jsonSearchTypeSupported(*input.GetType(), argument == 0)
-		binaryInput := isBinaryStringVector(input, result.ArgumentIsBin(argument))
-		if !invalidType && !binaryInput {
+		if input == nil || jsonSearchTypeSupported(*input.GetType(), argument) {
 			continue
 		}
 		for row := 0; row < length; row++ {
-			if selectList != nil && selectList.Contains(uint64(row)) {
-				continue
-			}
 			physicalRow := row
 			if input.IsConst() {
 				physicalRow = 0
 			}
 			if input.IsNull(uint64(physicalRow)) {
 				continue
-			}
-			if binaryInput {
-				return moerr.NewInvalidJSONCharset(proc.Ctx, "binary")
 			}
 			return moerr.NewInvalidArg(proc.Ctx, "json_search argument", argument+1)
 		}
@@ -104,7 +149,11 @@ func jsonSearchParseDocument(
 	proc *process.Process,
 	input *vector.Vector,
 	raw []byte,
+	isBinary bool,
 ) (bytejson.ByteJson, error) {
+	if isBinary {
+		return bytejson.Null, moerr.NewInvalidJSONCharset(proc.Ctx, "binary")
+	}
 	if input.GetType().Oid == types.T_json {
 		document := types.DecodeJson(raw)
 		if !bytejson.IsValidByteJson(document) {
@@ -125,39 +174,85 @@ func jsonSearchParseDocument(
 	return document, nil
 }
 
+// ValidateJSONSearchDocuments checks the active rows before evaluating a
+// computed mode.
+func ValidateJSONSearchDocuments(proc *process.Process, input *vector.Vector, isBin bool, length int, selected *bitmap.Bitmap) error {
+	if !jsonSearchTypeSupported(*input.GetType(), 0) {
+		return moerr.NewInvalidArg(proc.Ctx, "json_search argument", 1)
+	}
+	values := vector.GenerateFunctionStrParameter(input)
+	isBinary := isBinaryStringVector(input, isBin)
+	if input.IsConst() && length > 0 {
+		raw, null := values.GetStrValue(0)
+		if null {
+			return nil
+		}
+		_, err := jsonSearchParseDocument(proc, input, raw, isBinary)
+		return err
+	}
+	for row := 0; row < length; row++ {
+		if selected != nil && !selected.Contains(uint64(row)) {
+			continue
+		}
+		if raw, null := values.GetStrValue(uint64(row)); !null {
+			if _, err := jsonSearchParseDocument(proc, input, raw, isBinary); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// ValidJSONSearchEscape checks the length in the escape's string domain.
+func ValidJSONSearchEscape(value []byte, binary bool) bool {
+	if binary {
+		return len(value) <= 1
+	}
+	return utf8.Valid(value) && utf8.RuneCount(value) <= 1
+}
+
 func jsonSearchEscape(
 	parameters []*vector.Vector,
+	binary bool,
 	proc *process.Process,
-) (rune, bool, error) {
+	length int,
+) ([]byte, error) {
 	if len(parameters) < 4 {
 		if likeNoBackslashEscapes(proc) {
-			return 0, false, nil
+			return nil, nil
 		}
-		return DefaultEscapeChar, true, nil
+		return []byte{DefaultEscapeChar}, nil
 	}
 
 	input := parameters[3]
+	null := input.IsNull(0)
+	var value []byte
+	if !null {
+		value = input.GetBytesAt(0)
+	}
+	// Binding proves the expression is row-independent. A constant that must
+	// report diagnostics can still arrive as a flat vector after execution.
 	if !input.IsConst() {
-		return 0, false, moerr.NewWrongArguments(proc.Ctx, "json_search")
+		for row := 1; row < length; row++ {
+			rowNull := input.IsNull(uint64(row))
+			if rowNull != null || !rowNull && !bytes.Equal(value, input.GetBytesAt(row)) {
+				return nil, moerr.NewWrongArguments(proc.Ctx, "json_search")
+			}
+		}
 	}
-	if input.IsConstNull() {
-		return DefaultEscapeChar, true, nil
-	}
-	value, null := vector.GenerateFunctionStrParameter(input).GetStrValue(0)
 	if null {
-		return DefaultEscapeChar, true, nil
+		return []byte{DefaultEscapeChar}, nil
 	}
-	if !utf8.Valid(value) || utf8.RuneCount(value) > 1 {
-		return 0, false, moerr.NewWrongArguments(proc.Ctx, "json_search")
+	if !ValidJSONSearchEscape(value, binary) {
+		return nil, moerr.NewWrongArguments(proc.Ctx, "json_search")
 	}
 	if len(value) == 0 {
 		if likeNoBackslashEscapes(proc) {
-			return 0, false, moerr.NewWrongArguments(proc.Ctx, "json_search")
+			return nil, moerr.NewWrongArguments(proc.Ctx, "json_search")
 		}
-		return 0, false, nil
+		return nil, nil
 	}
-	escape, _ := utf8.DecodeRune(value)
-	return escape, true, nil
+	return value, nil
 }
 
 func JSONSearch(
@@ -165,55 +260,69 @@ func JSONSearch(
 	result vector.FunctionResultWrapper,
 	proc *process.Process,
 	length int,
-	selectList *FunctionSelectList,
 ) error {
-	// Planner metadata inference can evaluate constants before Compile sees
-	// their expression tree. Apply the local floor on that path as well.
-	if jsonSessionProtocolVersion(proc) < defines.MORPCVersion135 {
-		return moerr.NewNotSupported(proc.Ctx, "JSON_SEARCH requires MORPC protocol version 135")
-	}
 	if len(parameters) < 3 {
 		return moerr.NewWrongArguments(proc.Ctx, "json_search")
 	}
-	if err := jsonSearchCheckPreparedInputs(parameters, result, proc, length, selectList); err != nil {
+	if length == 0 {
+		return nil
+	}
+	if err := jsonSearchCheckPreparedInputTypes(parameters, proc, length); err != nil {
 		return err
 	}
 
 	documentWrapper := vector.GenerateFunctionStrParameter(parameters[0])
-	modeWrapper := vector.GenerateFunctionStrParameter(parameters[1])
-	termWrapper := vector.GenerateFunctionStrParameter(parameters[2])
+	modeInput := parameters[1]
+	var modeWrapper vector.FunctionParameterWrapper[types.Varlena]
+	if modeInput.GetType().Oid != types.T_json && !JSONSearchScalarStringArgument(*modeInput.GetType()) {
+		modeWrapper = vector.GenerateFunctionStrParameter(modeInput)
+	}
+	termInput := parameters[2]
+	binaryPattern := isBinaryStringVector(termInput, result.ArgumentIsBin(2))
+	fold := likeFoldModeFor(termInput.GetType().Charset)
+	if termInput.GetType().Oid == types.T_json || JSONSearchScalarStringArgument(*termInput.GetType()) {
+		converted, err := jsonSearchCastText(termInput, proc, length)
+		if err != nil {
+			return err
+		}
+		defer converted.Free()
+		termInput = converted.GetResultVector()
+		fold = likeFoldNone
+	}
+	termWrapper := vector.GenerateFunctionStrParameter(termInput)
 	pathStart := 3
 	if len(parameters) >= 4 {
 		pathStart = 4
 	}
 	pathWrappers := make([]vector.FunctionParameterWrapper[types.Varlena], len(parameters)-pathStart)
+	binaryPaths := make([]bool, len(pathWrappers))
 	for i := range pathWrappers {
-		pathWrappers[i] = vector.GenerateFunctionStrParameter(parameters[i+pathStart])
+		argument := i + pathStart
+		if JSONSearchScalarStringArgument(*parameters[argument].GetType()) {
+			continue
+		}
+		pathWrappers[i] = vector.GenerateFunctionStrParameter(parameters[argument])
+		binaryPaths[i] = isBinaryStringVector(parameters[argument], result.ArgumentIsBin(argument))
 	}
+	binaryDocument := isBinaryStringVector(parameters[0], result.ArgumentIsBin(0))
 	rs := vector.MustFunctionResult[types.Varlena](result)
 	regexpSet := newOpBuiltInRegexp().regMap
 
-	if selectList != nil && selectList.IgnoreAllRow() {
-		for row := 0; row < length; row++ {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
-	escape, escapeEnabled, err := jsonSearchEscape(parameters, proc)
+	escapeBytes, err := jsonSearchEscape(parameters, binaryPattern, proc, length)
 	if err != nil {
 		return err
 	}
+	escapeEnabled := len(escapeBytes) != 0
+	var escape rune
+	if escapeEnabled && !binaryPattern {
+		escape, _ = utf8.DecodeRune(escapeBytes)
+	}
+	compiledBinary := compiledByteLikePattern{mp: proc.Mp(), ctx: proc.Ctx}
+	if binaryPattern {
+		defer compiledBinary.free()
+	}
+	binaryPatternReady := false
 	for row := 0; row < length; row++ {
-		if functionRowSkipped(selectList, uint64(row)) {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
 		rawDocument, documentNull := documentWrapper.GetStrValue(uint64(row))
 		if documentNull {
 			if err := rs.AppendBytes(nil, true); err != nil {
@@ -221,22 +330,31 @@ func JSONSearch(
 			}
 			continue
 		}
-		document, err := jsonSearchParseDocument(proc, parameters[0], rawDocument)
+		document, err := jsonSearchParseDocument(proc, parameters[0], rawDocument, binaryDocument)
 		if err != nil {
 			return err
 		}
 
-		rawMode, modeNull := modeWrapper.GetStrValue(uint64(row))
+		var modeText string
+		var modeNull bool
+		if modeWrapper == nil {
+			modeText, modeNull, err = jsonSearchScalarTextAt(modeInput, row, proc)
+			if err != nil {
+				return err
+			}
+		} else {
+			rawMode, null := modeWrapper.GetStrValue(uint64(row))
+			modeText, modeNull = string(rawMode), null
+		}
 		if modeNull {
 			if err := rs.AppendBytes(nil, true); err != nil {
 				return err
 			}
 			continue
 		}
-		if !utf8.Valid(rawMode) {
+		if !utf8.ValidString(modeText) {
 			return moerr.NewInvalidArg(proc.Ctx, "json_search", "one_or_all must be one or all")
 		}
-		modeText := string(rawMode)
 		var one bool
 		switch {
 		case strings.EqualFold(modeText, "one"):
@@ -246,26 +364,34 @@ func JSONSearch(
 			return moerr.NewWrongArguments(proc.Ctx, "json_search")
 		}
 
-		term, termNull := termWrapper.GetStrValue(uint64(row))
-		if termNull {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-		if !utf8.Valid(term) {
-			return moerr.NewInvalidArg(proc.Ctx, "json_search", "invalid search string")
-		}
-
 		paths := make([]*bytejson.Path, 0, max(1, len(pathWrappers)))
 		if len(pathWrappers) == 0 {
 			paths = append(paths, bytejson.NewRecursiveSearchPath())
 		} else {
-			for _, wrapper := range pathWrappers {
+			for i, wrapper := range pathWrappers {
+				if wrapper == nil {
+					text, pathNull, err := jsonSearchScalarTextAt(parameters[pathStart+i], row, proc)
+					if err != nil {
+						return err
+					}
+					if pathNull {
+						paths = nil
+						break
+					}
+					path, err := bytejson.ParseSearchPath(text)
+					if err != nil {
+						return err
+					}
+					paths = append(paths, &path)
+					continue
+				}
 				rawPath, pathNull := wrapper.GetStrValue(uint64(row))
 				if pathNull {
 					paths = nil
 					break
+				}
+				if binaryPaths[i] {
+					return moerr.NewInvalidJSONCharset(proc.Ctx, "binary")
 				}
 				if !utf8.Valid(rawPath) {
 					return moerr.NewInvalidArg(proc.Ctx, "json_search", "invalid path expression")
@@ -284,19 +410,48 @@ func JSONSearch(
 			}
 		}
 
-		pattern, err := regexpSet.prepareLikeRegexp(term, escape, escapeEnabled, likeFoldNone)
-		if err != nil {
-			return err
+		term, termNull := termWrapper.GetStrValue(uint64(row))
+		if termNull {
+			if err := rs.AppendBytes(nil, true); err != nil {
+				return err
+			}
+			continue
 		}
-		if pattern == nil {
-			return moerr.NewInvalidArg(proc.Ctx, "json_search", "invalid search pattern")
+		if !binaryPattern && !utf8.Valid(term) {
+			return moerr.NewInvalidArg(proc.Ctx, "json_search", "invalid search string")
+		}
+
+		var match func([]byte) (bool, error)
+		switch {
+		case binaryPattern:
+			if !termInput.IsConst() || !binaryPatternReady {
+				if err := compiledBinary.reset(term, escapeBytes, escapeEnabled); err != nil {
+					return err
+				}
+				binaryPatternReady = true
+			}
+			match = compiledBinary.match
+		case fold == likeFoldUnicodeCI:
+			matchText := unicodeLikeMatchFn(proc.Ctx, true, escape, escapeEnabled)
+			match = func(value []byte) (bool, error) {
+				return matchText(value, term)
+			}
+		default:
+			pattern, err := regexpSet.prepareLikeRegexp(term, escape, escapeEnabled, fold)
+			if err != nil {
+				return err
+			}
+			if pattern == nil {
+				return moerr.NewInvalidArg(proc.Ctx, "json_search", "invalid search pattern")
+			}
+			match = func(value []byte) (bool, error) {
+				return pattern.Match(likeFoldValue(fold, value)), nil
+			}
 		}
 		locations, err := document.SearchStringPaths(
 			proc.Ctx,
 			paths,
-			func(value []byte) (bool, error) {
-				return pattern.Match(value), nil
-			},
+			match,
 			one,
 			jsonSearchMaxResultPaths,
 			jsonSearchMaxResultBytes,

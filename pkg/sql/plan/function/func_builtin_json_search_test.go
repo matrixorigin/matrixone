@@ -190,6 +190,40 @@ func TestJSONSearchCaseNullAndLikeEscapes(t *testing.T) {
 	require.True(t, vec.IsNull(0))
 }
 
+func TestJSONSearchFlatEscapeVectorMustBeUniform(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	for _, tc := range []struct {
+		name   string
+		escape []string
+		fail   bool
+	}{
+		{name: "uniform", escape: []string{"!", "!"}},
+		{name: "varying", escape: []string{"!", "?"}, fail: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			text := types.T_varchar.ToType()
+			fc := NewFunctionTestCase(proc,
+				[]FunctionTestInput{
+					NewFunctionTestInput(text, []string{`["a_b"]`, `["a_b"]`}, nil),
+					NewFunctionTestConstInput(text, []string{"one"}, nil),
+					NewFunctionTestConstInput(text, []string{"a!_b"}, nil),
+					NewFunctionTestInput(text, tc.escape, nil),
+				}, NewFunctionTestResult(types.T_json.ToType(), tc.fail, nil, nil), JSONSearch)
+			defer fc.Free()
+			require.NoError(t, fc.result.PreExtendAndReset(2))
+			err := fc.fn(fc.parameters, fc.result, proc, 2)
+			if tc.fail {
+				require.ErrorContains(t, err, "Incorrect arguments to json_search")
+				return
+			}
+			require.NoError(t, err)
+			for row := range 2 {
+				require.Equal(t, `"$[0]"`, jsonVectorRowString(t, fc.result.GetResultVector(), uint64(row)))
+			}
+		})
+	}
+}
+
 func TestJSONSearchDocumentAndPathOrdering(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	for _, tt := range []struct {
