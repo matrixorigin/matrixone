@@ -1864,7 +1864,7 @@ func TestMergeOrderResetAndOpType(t *testing.T) {
 	arg.Free(proc, false, nil)
 }
 
-func TestMergeOrderTakesOrderOutputWithoutCopying(t *testing.T) {
+func TestMergeOrderAccountsForRetainedOrderOutput(t *testing.T) {
 	proc := testutil.NewProcessWithMPool(t, "", mpool.MustNewZero())
 	specs := []*plan.OrderBySpec{{Expr: newExpression(0, types.T_int8)}}
 	input := colexec.NewMockOperator().WithBatchs([]*batch.Batch{
@@ -1886,7 +1886,7 @@ func TestMergeOrderTakesOrderOutputWithoutCopying(t *testing.T) {
 	result, err := vm.Exec(arg, proc)
 	require.NoError(t, err)
 	require.NotNil(t, result.Batch)
-	require.Zero(t, arg.OpAnalyzer.GetOpStats().MemorySize, "merge retains the owned sorted run")
+	require.Equal(t, int64(result.Batch.Size()), arg.OpAnalyzer.GetOpStats().MemorySize, "report the retained sorted run once")
 	sorted.Reset(proc, false, nil)
 	require.Equal(t, []int8{1, 2, 3}, vector.MustFixedColWithTypeCheck[int8](result.Batch.Vecs[0]))
 	arg.Reset(proc, false, nil)

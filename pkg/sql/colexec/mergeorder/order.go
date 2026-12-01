@@ -594,11 +594,13 @@ func (mergeOrder *MergeOrder) Call(proc *process.Process) (vm.CallResult, error)
 				if err != nil {
 					return vm.CancelResult, err
 				}
-				analyzer.Alloc(int64(bat.Size()))
 			}
+			// Report retained run memory whether this operator copied or took it.
+			retainedBytes := int64(bat.Size())
+			analyzer.Alloc(retainedBytes)
 			ctr.batchList = append(ctr.batchList, bat)
 			ctr.orderCols = append(ctr.orderCols, nil)
-			ctr.spillMemUsage += int64(bat.Size())
+			ctr.spillMemUsage += retainedBytes
 			if ctr.shouldSpill(0) {
 				if err = ctr.spillCachedRuns(proc, analyzer); err != nil {
 					return vm.CancelResult, err
