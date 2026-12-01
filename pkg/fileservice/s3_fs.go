@@ -2397,32 +2397,36 @@ func (s *S3FS) Cost() *CostAttr {
 }
 
 // streamPartSize is the most bytes one request of a stream reads.
-var streamPartSize int64 = 8 << 20
+var streamPartSize int64 = 4 << 20
 
-// streamPart is a part of a stream: the bytes one request reads into the buffer of its
-// stream, or into a buffer charged to the memory of the server when charge is set.
+// streamBufs is the most part buffers a stream owns.
+const streamBufs = 2
+
+// streamPart is a part of a stream: the bytes one request reads into a buffer of its
+// stream.
 type streamPart struct {
 	// opened is closed once the request is open or ends.
 	opened     chan struct{}
 	openedOnce sync.Once
 	// done is closed once the request ends.
 	done chan struct{}
-	buf  []byte
-	// own is set when buf is the buffer of the stream.
-	own    bool
-	charge int64
-	class  requestClass
+	// promoted, when set, is closed once the caller waits for the part.
+	promoted    chan struct{}
+	promoteOnce sync.Once
+	buf         []byte
+	// slot is the index of the buffer of its stream that buf is.
+	slot int
 	// last is set when the stream ends with this part.
 	last bool
 	err  error
-	// sized, when set, is the stream whose buffer the part takes once its request is
-	// open, of at most size bytes.
+	// sized, when set, is the stream whose buffer slot the part takes once its request
+	// is open, of at most size bytes.
 	sized *objectStream
 	size  int64
 }
 
 // openedBuf returns the buffer of p once its request is open: when p.sized is set, the
-// buffer of that stream, taken of at most p.size bytes and at most the rest of the
+// buffer slot of that stream, taken of at most p.size bytes and at most the rest of the
 // object as its size is known then; otherwise nil.
 func (p *streamPart) openedBuf() []byte {
 	r := p.sized
@@ -2435,8 +2439,8 @@ func (p *streamPart) openedBuf() []byte {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.own = getStreamBuf(n)
-	p.buf = r.own
+	r.bufs[p.slot] = getStreamBuf(n)
+	p.buf = r.bufs[p.slot]
 	return p.buf
 }
 
@@ -2444,21 +2448,30 @@ func (p *streamPart) markOpened() {
 	p.openedOnce.Do(func() { close(p.opened) })
 }
 
-// freeCharged gives back the buffer of p when it is charged to the memory of g.
-func (p *streamPart) freeCharged(g *objectStorageServer) {
-	if p.charge > 0 {
-		putFlightBuf(p.buf)
-		g.freeMemory(p.charge, p.class)
-		p.buf, p.charge = nil, 0
+// promote makes the request of p foreground when it is a background one.
+func (p *streamPart) promote() {
+	if p.promoted != nil {
+		p.promoteOnce.Do(func() { close(p.promoted) })
+	}
+}
+
+// ended reports whether the request of p ended.
+func (p *streamPart) ended() bool {
+	select {
+	case <-p.done:
+		return true
+	default:
+		return false
 	}
 }
 
 // objectStream reads the bytes [start, end) of an object, to its end when end is
 // negative, as parts of at most streamPartSize bytes. Each part is one request into a
-// buffer, which ends before the part is read. It owns one part buffer, outside the memory
-// of the server, until it closes, and holds at most two parts: the one read and the next,
-// requested once half of the one read is read into a buffer charged to the memory of the
-// server, only when that fits then.
+// buffer of the stream, which ends before the part is read. It owns two part buffers,
+// one on a server with no background share, outside the memory of the server, until it
+// closes, and has a part requested into each buffer no part is read from. A part the
+// caller waits for is a foreground request; a part requested before is a background one
+// until the caller waits for it.
 type objectStream struct {
 	s      *S3FS
 	ctx    context.Context
@@ -2467,19 +2480,22 @@ type objectStream struct {
 	size   *objectSizeNote
 	// tracker records the time its reads wait for parts.
 	tracker *ReadWaitTracker
+	// nbufs is the number of part buffers of the stream.
+	nbufs int
 
 	mu sync.Mutex
-	// own is the part buffer of the stream, nil until known or read into; ownUsed is set
-	// while a part holds it.
-	own     []byte
-	ownUsed bool
+	// bufs are the part buffers of the stream, nil until known or read into; used is set
+	// while a part holds one.
+	bufs [streamBufs][]byte
+	used [streamBufs]bool
 	// identity, once set, is the version of the object every part after the first reads.
 	identity *ObjectIdentity
 	// next is the start of the next part to request.
-	next     int64
-	cur      *streamPart
+	next int64
+	// parts are the parts requested and not freed, in order; pos is where the first is
+	// read.
+	parts    []*streamPart
 	pos      int
-	ahead    *streamPart
 	closed   bool
 	closeErr error
 }
@@ -2490,29 +2506,37 @@ type objectStream struct {
 func (s *S3FS) openStream(ctx context.Context, rr rangeRead) (*objectStream, error) {
 	t0 := time.Now()
 	defer func() { metric.FSReadDurationGetReader.Observe(time.Since(t0).Seconds()) }()
-	r := &objectStream{s: s, rr: rr, size: newObjectSizeNote(), next: rr.start, tracker: ReadWaitTrackerFromContext(ctx)}
-	if rr.end >= 0 {
-		r.own = getStreamBuf(min(streamPartSize, rr.end-rr.start))
-	}
+	r := &objectStream{s: s, rr: rr, size: newObjectSizeNote(), next: rr.start,
+		tracker: ReadWaitTrackerFromContext(ctx), nbufs: s.server.streamBufs()}
 	r.ctx, r.cancel = context.WithCancel(withoutReadWaitTracking(ctx))
 	r.mu.Lock()
-	p := r.startLocked()
+	p := r.startLocked(true)
 	r.mu.Unlock()
 	if p != nil {
 		start := r.tracker.Start()
 		<-p.opened
 		r.tracker.Stop(start)
-		select {
-		case <-p.done:
-			if p.err != nil {
-				_ = r.Close()
-				return nil, p.err
-			}
-		default:
+		if p.ended() && p.err != nil {
+			_ = r.Close()
+			return nil, p.err
 		}
+		r.mu.Lock()
+		r.fillLocked()
+		r.mu.Unlock()
 	}
 	runtime.SetFinalizer(r, func(r *objectStream) { _ = r.Close() })
 	return r, nil
+}
+
+// streamBufs returns the number of part buffers of a stream of g: one when g has no
+// background share, else streamBufs.
+func (g *objectStorageServer) streamBufs() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.backgroundMax == 0 {
+		return 1
+	}
+	return streamBufs
 }
 
 // end returns where the stream ends: its end, the size of the object once known when
@@ -2525,46 +2549,60 @@ func (r *objectStream) end() int64 {
 	return end
 }
 
-// startLocked requests the part after the last one requested as r.ahead, into the
-// buffer of r when no part holds it, else into a buffer charged to the memory of the
-// server when it fits now, and returns it; nil when the stream has no more parts or the
-// charged buffer does not fit now.
-func (r *objectStream) startLocked() *streamPart {
-	if r.ahead != nil {
-		return r.ahead
+// fillLocked requests a part into each free buffer of r as a read ahead.
+func (r *objectStream) fillLocked() {
+	for r.startLocked(false) != nil {
 	}
-	if r.cur != nil && (r.cur.last || r.cur.err != nil) {
+}
+
+// startLocked requests the part after the last one requested into a free buffer of r,
+// as a foreground request when needed, else as a background one until the caller waits
+// for it, and returns it; nil when r is closed, has no free buffer or no more parts.
+func (r *objectStream) startLocked(needed bool) *streamPart {
+	if r.closed {
 		return nil
 	}
-	partSize := streamPartSize
-	if r.own != nil {
-		partSize = int64(len(r.own))
+	slot := -1
+	for i := range r.nbufs {
+		if !r.used[i] {
+			slot = i
+			break
+		}
 	}
-	start, stop := r.next, r.next+partSize
+	if slot < 0 {
+		return nil
+	}
+	if n := len(r.parts); n > 0 {
+		if tail := r.parts[n-1]; tail.ended() && (tail.last || tail.err != nil) {
+			return nil
+		}
+	}
+	start, stop := r.next, r.next+streamPartSize
 	if stop < start {
 		stop = math.MaxInt64
 	}
-	if end := r.end(); end >= 0 {
+	end := r.end()
+	if end >= 0 {
 		if start >= end {
 			return nil
 		}
 		stop = min(stop, end)
 	}
 	g := r.s.server
-	p := &streamPart{opened: make(chan struct{}), done: make(chan struct{}), class: requestClassOf(r.ctx)}
-	if !r.ownUsed {
-		r.ownUsed, p.own = true, true
-		if r.own != nil {
-			p.buf = r.own[:stop-start]
-		} else {
-			p.sized, p.size = r, stop-start
-		}
+	p := &streamPart{opened: make(chan struct{}), done: make(chan struct{}), slot: slot}
+	r.used[slot] = true
+	if r.bufs[slot] == nil && end >= 0 {
+		r.bufs[slot] = getStreamBuf(min(streamPartSize, end-r.rr.start))
+	}
+	if r.bufs[slot] != nil {
+		p.buf = r.bufs[slot][:stop-start]
 	} else {
-		charge := flightBufSize(stop - start)
-		if !g.takeMemory(charge, p.class) {
-			return nil
-		}
-		p.buf, p.charge = getFlightBuf(stop-start), charge
+		p.sized, p.size = r, stop-start
+	}
+	ctx := r.ctx
+	if !needed && requestClassOf(ctx) == foregroundRequest {
+		p.promoted = make(chan struct{})
+		ctx = withPromotion(ctx, p.promoted)
 	}
 	first := start == r.rr.start
 	if !first && r.identity == nil && r.rr.identity == nil {
@@ -2574,7 +2612,8 @@ func (r *objectStream) startLocked() *streamPart {
 			}
 		}
 	}
-	r.next, r.ahead = stop, p
+	r.next = stop
+	r.parts = append(r.parts, p)
 	go func() {
 		defer p.markOpened()
 		defer close(p.done)
@@ -2587,7 +2626,7 @@ func (r *objectStream) startLocked() *streamPart {
 		} else if r.identity != nil {
 			rr.identity = r.identity
 		}
-		res, err := g.Do(r.ctx, rr)
+		res, err := g.Do(ctx, rr)
 		var closeErr *bodyCloseError
 		if errors.As(err, &closeErr) {
 			r.mu.Lock()
@@ -2601,7 +2640,6 @@ func (r *objectStream) startLocked() *streamPart {
 			res.n, err = 0, nil
 		}
 		if err != nil {
-			p.freeCharged(g)
 			p.err = err
 			return
 		}
@@ -2611,13 +2649,14 @@ func (r *objectStream) startLocked() *streamPart {
 	return p
 }
 
-// releaseLocked gives back the buffer of p, a part of r whose request ended.
-func (r *objectStream) releaseLocked(p *streamPart) {
-	if p.own {
-		r.ownUsed = false
-	}
-	p.freeCharged(r.s.server)
+// freeFirstLocked frees the buffer of the first part of r, whose request ended.
+func (r *objectStream) freeFirstLocked() {
+	p := r.parts[0]
+	r.used[p.slot] = false
 	p.buf = nil
+	r.parts[0] = nil
+	r.parts = r.parts[1:]
+	r.pos = 0
 }
 
 // partPastEnd reports whether err answers a part of a stream as starting at or past the
@@ -2631,7 +2670,9 @@ func partPastEnd(err error) bool {
 }
 
 // chunk copies the next bytes of r into dst, or, with dst nil, returns at most max of
-// them, valid until the next call of chunk or Close; it waits for their part.
+// them, valid until the next call of chunk or Close; it waits for their part. A copy of
+// the last bytes of a part that is not the last frees its buffer and requests the next
+// part into it.
 func (r *objectStream) chunk(dst []byte, max int) ([]byte, int, error) {
 	for {
 		r.mu.Lock()
@@ -2639,45 +2680,51 @@ func (r *objectStream) chunk(dst []byte, max int) ([]byte, int, error) {
 			r.mu.Unlock()
 			return nil, 0, os.ErrClosed
 		}
-		if cur := r.cur; cur != nil {
-			if cur.err != nil {
-				r.mu.Unlock()
-				return nil, 0, cur.err
-			}
-			if r.pos < len(cur.buf) {
-				var b []byte
-				n := min(max, len(cur.buf)-r.pos)
-				if dst != nil {
-					n = copy(dst, cur.buf[r.pos:])
-				} else {
-					b = cur.buf[r.pos : r.pos+n]
-				}
-				r.pos += n
-				if r.pos >= len(cur.buf)/2 {
-					r.startLocked()
-				}
-				r.mu.Unlock()
-				return b, n, nil
-			}
-			if cur.last {
-				r.mu.Unlock()
-				return nil, 0, io.EOF
-			}
-			r.releaseLocked(cur)
-			r.cur = nil
+		var p *streamPart
+		if len(r.parts) > 0 {
+			p = r.parts[0]
+		} else {
+			p = r.startLocked(true)
+			r.fillLocked()
 		}
-		p := r.startLocked()
-		r.mu.Unlock()
 		if p == nil {
+			r.mu.Unlock()
 			return nil, 0, io.EOF
 		}
-		start := r.tracker.Start()
-		<-p.done
-		r.tracker.Stop(start)
-		r.mu.Lock()
-		if !r.closed {
-			r.cur, r.ahead, r.pos = p, nil, 0
+		if !p.ended() {
+			p.promote()
+			r.mu.Unlock()
+			start := r.tracker.Start()
+			<-p.done
+			r.tracker.Stop(start)
+			continue
 		}
+		if p.err != nil {
+			r.mu.Unlock()
+			return nil, 0, p.err
+		}
+		if r.pos < len(p.buf) {
+			var b []byte
+			n := min(max, len(p.buf)-r.pos)
+			if dst != nil {
+				n = copy(dst, p.buf[r.pos:])
+			} else {
+				b = p.buf[r.pos : r.pos+n]
+			}
+			r.pos += n
+			if dst != nil && r.pos == len(p.buf) && !p.last {
+				r.freeFirstLocked()
+				r.fillLocked()
+			}
+			r.mu.Unlock()
+			return b, n, nil
+		}
+		if p.last {
+			r.mu.Unlock()
+			return nil, 0, io.EOF
+		}
+		r.freeFirstLocked()
+		r.fillLocked()
 		r.mu.Unlock()
 	}
 }
@@ -2698,7 +2745,7 @@ func (r *objectStream) writeTo(ctx context.Context, w io.Writer, want int64) (n 
 	for {
 		data, _, err := r.chunk(nil, math.MaxInt)
 		r.mu.Lock()
-		last := r.cur != nil && r.cur.last
+		last := err == nil && len(r.parts) > 0 && r.parts[0].last
 		r.mu.Unlock()
 		if want > 0 && last && n+int64(len(data)) < want {
 			return n, nil, nil
@@ -2719,9 +2766,9 @@ func (r *objectStream) writeTo(ctx context.Context, w io.Writer, want int64) (n 
 	}
 }
 
-// Close stops the part requested, waits for its request to end, frees every part and
-// the buffer of r, and returns the error closing the body of a request that read its
-// bytes.
+// Close stops the parts requested, waits for their requests to end, frees every part
+// and the buffers of r, and returns the error closing the body of a request that read
+// its bytes.
 func (r *objectStream) Close() error {
 	r.mu.Lock()
 	if r.closed {
@@ -2729,23 +2776,24 @@ func (r *objectStream) Close() error {
 		return r.closeErr
 	}
 	r.closed = true
-	cur, ahead := r.cur, r.ahead
-	r.cur, r.ahead = nil, nil
+	parts := r.parts
+	r.parts = nil
 	r.mu.Unlock()
 	runtime.SetFinalizer(r, nil)
 	r.cancel()
-	if ahead != nil {
-		<-ahead.done
+	for _, p := range parts {
+		<-p.done
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, p := range []*streamPart{ahead, cur} {
-		if p != nil {
-			r.releaseLocked(p)
-		}
+	for _, p := range parts {
+		r.used[p.slot] = false
+		p.buf = nil
 	}
-	putFlightBuf(r.own)
-	r.own = nil
+	for i := range r.bufs {
+		putFlightBuf(r.bufs[i])
+		r.bufs[i] = nil
+	}
 	return r.closeErr
 }
 

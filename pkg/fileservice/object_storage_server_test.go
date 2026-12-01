@@ -2147,21 +2147,26 @@ func TestPromotedRequestTakesNextRoom(t *testing.T) {
 	}
 }
 
-// A stream's read-ahead takes memory only when it fits: the memory of the server never
-// passes its budget while a stream reads, and every charge is freed once it closes.
+// A stream never charges the memory of the server: none is in use while it reads, also
+// with a budget of one buffer, it holds at most two parts, and every part is freed once
+// it closes.
 func TestStreamMemoryAdmissionDoesNotOverflow(t *testing.T) {
 	SetStreamPartSizeForTest(t, 4<<10)
-	fs, _, objects := newStreamPartFS(t, 64<<10)
-	budget := flightBufSize(4 << 10)
-	fs.server.memoryLimit = budget
+	fs, p, objects := newStreamPartFS(t, 64<<10)
+	g := &partGateStorage{ObjectStorage: p, free: true}
+	fs.server.raw = g
+	fs.server.memoryLimit = flightBufSize(4 << 10)
 	r := openStream(t, context.Background(), fs, strconv.Itoa(64<<10), 0, -1)
+	s := r.(*objectStream)
 	var got []byte
 	b := make([]byte, 1000)
 	for {
 		n, err := r.Read(b)
 		got = append(got, b[:n]...)
-		used := fs.server.memoryInUse()
-		require.LessOrEqual(t, used[foregroundRequest]+used[backgroundRequest], budget)
+		require.Equal(t, [2]int64{}, fs.server.memoryInUse())
+		s.mu.Lock()
+		require.LessOrEqual(t, len(s.parts), 2)
+		s.mu.Unlock()
 		if err == io.EOF {
 			break
 		}
@@ -2170,6 +2175,9 @@ func TestStreamMemoryAdmissionDoesNotOverflow(t *testing.T) {
 	require.Equal(t, objects[64<<10], got)
 	require.NoError(t, r.Close())
 	require.Equal(t, [2]int64{}, fs.server.memoryInUse())
+	g.mu.Lock()
+	require.LessOrEqual(t, g.most, 2)
+	g.mu.Unlock()
 }
 
 // A ranged read notes the size of the object its response tells: from Content-Range for
