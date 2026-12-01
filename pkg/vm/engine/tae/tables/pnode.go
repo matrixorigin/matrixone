@@ -271,6 +271,117 @@ func (node *persistedNode) Scan(
 	return
 }
 
+// ScanDataInRange is the pnode counterpart of memoryNode.getDataWindowOnWriteSchema
+// for appendable data and tombstone objects flushed after the requested
+// logtail range [start, end]. Both inserts and deletes must survive the flush.
+//
+// This is used by the lazy-catalog-tail path: when visitObjMeta decides to emit
+// an aobj whose DeleteNode is out of the request range but whose CreateNode is
+// visible, the caller needs per-row inserts for that aobj. For mnode we read
+// from the in-memory node.data + appendMVCC; after TryUpgrade the mnode is gone
+// and the data only lives on disk, so we must fetch it from the persisted block.
+func (node *persistedNode) ScanDataInRange(
+	ctx context.Context,
+	batches map[uint32]*batch.BatchWithDeletes,
+	start, end types.TS,
+	mp *mpool.MPool,
+) (err error) {
+	meta := node.object.meta.Load()
+	if !meta.IsAppendable() {
+		return nil
+	}
+	createAt := meta.GetCreatedAt()
+	deleteAt := meta.GetDeleteAt()
+	if createAt.GT(&end) {
+		return nil
+	}
+	if !deleteAt.IsEmpty() && deleteAt.LT(&start) {
+		return nil
+	}
+
+	readSchema := meta.GetTable().GetLastestSchema(meta.IsTombstone)
+	colIdxes := make([]int, 0, len(readSchema.ColDefs))
+	for i := range readSchema.ColDefs {
+		colIdxes = append(colIdxes, i)
+	}
+
+	id := meta.AsCommonID()
+	id.SetBlockOffset(0)
+	location, err := node.object.buildMetalocation(0)
+	if err != nil {
+		return err
+	}
+	if location.IsEmpty() {
+		return nil
+	}
+
+	vecs, _, _, err := LoadPersistedColumnData(
+		ctx, readSchema, node.object.rt, id, colIdxes, location, mp, nil, true,
+	)
+	if err != nil {
+		return err
+	}
+	// needCopy transfers the column vectors to src. On every unsuccessful
+	// exit it also owns any selection bitmap and MVCC vectors attached below.
+	src := batch.NewBatchWithDeletes(len(vecs) + 2)
+	src.Vecs = append(src.Vecs, vecs...)
+	defer func() {
+		if src != nil {
+			src.Close()
+		}
+	}()
+	commitTSVec, abortVec, err := node.object.loadPersistedMVCC(ctx, 0)
+	if err != nil || commitTSVec == nil {
+		return err
+	}
+	src.AddVector(commitTSVec)
+	defer vector.ReleaseVector(abortVec)
+	var aborts []bool
+	if !abortVec.IsConstNull() {
+		aborts = vector.MustFixedColWithTypeCheck[bool](abortVec)
+	}
+	commitTSs := vector.MustFixedColWithTypeCheck[types.TS](commitTSVec)
+	selected := 0
+	for i, ts := range commitTSs {
+		if ts.GE(&start) && ts.LE(&end) && (aborts == nil || !aborts[i]) {
+			selected++
+			continue
+		}
+		if src.Deletes == nil {
+			src.Deletes, err = nulls.NewWithSize(len(commitTSs), mp)
+			if err != nil {
+				return err
+			}
+		}
+		src.Deletes.Add(uint64(i))
+	}
+	if selected == 0 {
+		return nil
+	}
+	src.Compact()
+
+	// Match the in-memory writer's layout, including a previously chosen
+	// layout when the abort-column rollout changes within a range scan.
+	dest := batches[readSchema.Version]
+	withAbort := node.object.rt.PersistedAObjectAbortSupported()
+	if dest != nil {
+		withAbort = len(dest.Vecs) == len(src.Vecs)+1
+	}
+	if withAbort {
+		typ := types.T_bool.ToType()
+		flags := node.object.rt.VectorPool.Transient.GetVector(&typ)
+		src.AddVector(flags)
+		if err = vector.AppendMultiFixed(flags, false, false, selected, flags.MPool()); err != nil {
+			return err
+		}
+	}
+	if dest != nil {
+		return dest.Append(src)
+	}
+	batches[readSchema.Version], src = src, nil
+	return nil
+}
+
 func (node *persistedNode) CollectObjectTombstoneInRange(
 	ctx context.Context,
 	start, end types.TS,
