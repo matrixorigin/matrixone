@@ -189,6 +189,11 @@ func (node *TypeOption) Format(ctx *FmtCtx) {
 func formatAny(minus bool, num any, ctx *FmtCtx) {
 	switch num := num.(type) {
 	case uint64:
+		// The magnitude of MinInt64 is unsigned in the parser. Preserve
+		// its separate sign when writing SQL for execution.
+		if ctx.preserveExecutableSyntax && minus {
+			ctx.WriteByte('-')
+		}
 		ctx.WriteString(fmt.Sprintf("%v ", num))
 	case int64:
 		var v int64

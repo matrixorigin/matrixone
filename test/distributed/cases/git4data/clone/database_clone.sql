@@ -228,6 +228,10 @@ hex_count, err1 = mo.sql("select count(*) from db_join_clone_src.empty_literal_p
 bit_count, err2 = mo.sql("select count(*) from db_join_clone_src.empty_literal_probe where v = B''")
 out_answer = hex_count[0][0] + ":" + bit_count[0][0] if err1 == None and err2 == None else str(err1) + ":" + str(err2)
 $$;
+create procedure db_join_clone_src.p_sequence_boundary() language 'starlark'
+$$
+rows, err = mo.sql("create sequence db_join_clone_src.boundary_seq as bigint minvalue -9223372036854775808 maxvalue 9223372036854775807 start with -9223372036854775808")
+$$;
 create database db_join_clone_dst clone db_join_clone_src;
 call db_join_clone_src.p(@join_source);
 call db_join_clone_dst.p(@join_target);
@@ -284,6 +288,13 @@ select @encoded_source, @encoded_target;
 call db_join_clone_src.p_empty_literals(@empty_source);
 call db_join_clone_dst.p_empty_literals(@empty_target);
 select @empty_source, @empty_target;
+call db_join_clone_src.p_sequence_boundary();
+call db_join_clone_dst.p_sequence_boundary();
+use db_join_clone_src;
+select nextval('boundary_seq') as source_sequence_start;
+use db_join_clone_dst;
+select nextval('boundary_seq') as clone_sequence_start;
+use db0_copy_0;
 drop database db_join_clone_dst;
 drop database db_join_clone_src;
 
