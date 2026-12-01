@@ -8604,6 +8604,9 @@ func (c *Compile) compileMergeGroup(
 		}
 		c.anal.isFirst = false
 
+		if final := c.tryPartitionFinalDistinct(node, ns[node.Children[0]], ss); final != nil {
+			return []*Scope{final}
+		}
 		ss = c.mergeShuffleScopesIfNeeded(ss, false)
 		rs := c.newMergeScope(ss)
 
