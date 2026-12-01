@@ -976,6 +976,11 @@ rows, err = run_sql("select 1")
 			want: "cannot be safely remapped",
 		},
 		{
+			name: "CTAS explicit definitions are not preserved by formatting",
+			body: `rows, err = mo.sql("create table source_db.copy (extra int default 7, id int primary key) as select id from source_db.probe")`,
+			want: "cannot be safely remapped",
+		},
+		{
 			name: "table function with opaque relation arguments",
 			body: `rows, err = mo.sql("select * from metadata_scan('fixture.probe', '*')")`,
 			want: "cannot be safely remapped",
@@ -1036,6 +1041,13 @@ func TestRewriteCloneStarlarkSQLPreservesJSONTableColumnSyntax(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, rewritten, "`target_db`.`probe`")
 	require.Contains(t, rewritten, "columns(`item-id` int path '$' null on error null on empty)")
+}
+
+func TestRewriteCloneStarlarkSQLPreservesRightJoinGrouping(t *testing.T) {
+	const query = "select * from source_db.t1 natural join (source_db.t2 natural join source_db.t3)"
+	rewritten, err := rewriteCloneSQLRoutineBody(context.Background(), query, "", "source_db", "target_db", 1, cloneStarlarkSQLLiteral)
+	require.NoError(t, err)
+	require.Contains(t, rewritten, "`target_db`.`t1` natural join (`target_db`.`t2` natural join `target_db`.`t3`)")
 }
 
 func TestCloneStarlarkWalkerCoversLanguageForms(t *testing.T) {

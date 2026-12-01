@@ -41,7 +41,7 @@ for values[mo.sql("update db0.clone_probe set v = 'clone-for' where id = 1")[1]]
 $$;
 create procedure db0.p_clone_probe_starlark_json(out answer varchar) language 'starlark'
 $$
-rows, err = mo.sql("select jt.`item-id` from db0.clone_probe t, json_table(json_array(t.v), '$[*]' columns (`item-id` varchar(32) path '$')) jt where t.id = 1")
+rows, err = mo.sql("select jt.`item-id` from db0.clone_probe t, json_table(json_array(t.v), '\x24[*]' columns (`item-id` varchar(32) path '\x24')) jt where t.id = 1")
 out_answer = "ERR" if err != None else rows[0][0]
 $$;
 create procedure db0.p_clone_probe_starlark_shadowed(in `set` int, out answer int) language 'starlark'
@@ -129,6 +129,26 @@ call db_alter_clone_copy.p_quoted_call();
 select count(*) as quoted_call_rows from db_alter_clone_copy.child;
 drop database db_alter_clone_copy;
 
+-- Preserve the right-hand NATURAL JOIN group and the SELECT * column order.
+create database db_join_clone_src;
+create table db_join_clone_src.t1(c int, b int);
+create table db_join_clone_src.t2(a int, b int);
+create table db_join_clone_src.t3(b int, c int);
+insert into db_join_clone_src.t1 values (3, 1);
+insert into db_join_clone_src.t2 values (2, 1);
+insert into db_join_clone_src.t3 values (1, 3);
+create procedure db_join_clone_src.p(out answer varchar) language 'starlark'
+$$
+rows, err = mo.sql("select * from db_join_clone_src.t1 natural join (db_join_clone_src.t2 natural join db_join_clone_src.t3) order by c,b,a")
+out_answer = "ERR" if err != None else rows[0][0]
+$$;
+create database db_join_clone_dst clone db_join_clone_src;
+call db_join_clone_src.p(@join_source);
+call db_join_clone_dst.p(@join_target);
+select concat(@join_source, ':', @join_target) as grouped_first_column;
+drop database db_join_clone_dst;
+drop database db_join_clone_src;
+
 -- Rejected SQL must roll back the cloned database and all copied metadata.
 create database db_clone_unaudited;
 create table db_clone_unaudited.probe(id int);
@@ -151,6 +171,13 @@ drop procedure db_clone_unaudited.p;
 create procedure db_clone_unaudited.p() language 'starlark'
 $$
 rows, err = mo.sql("load data inline format='csv', data='7' into table db_clone_unaudited.probe fields terminated by ','")
+$$;
+create database db_clone_unaudited_copy clone db_clone_unaudited;
+select count(*) as target_databases from mo_catalog.mo_database where datname = 'db_clone_unaudited_copy';
+drop procedure db_clone_unaudited.p;
+create procedure db_clone_unaudited.p() language 'starlark'
+$$
+rows, err = mo.sql("create table db_clone_unaudited.made (extra int default 7, id int primary key) as select id from db_clone_unaudited.probe")
 $$;
 create database db_clone_unaudited_copy clone db_clone_unaudited;
 select count(*) as target_databases from mo_catalog.mo_database where datname = 'db_clone_unaudited_copy';

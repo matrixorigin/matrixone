@@ -495,6 +495,11 @@ func remapDbInStmt(stmt tree.Statement, remap remapDbContext) bool {
 	// too, as are TRUNCATE TABLE and RENAME TABLE. Database-level statements that
 	// are not structurally remapped remain unsupported in cloned SQL routines.
 	case *tree.CreateTable:
+		// CREATE TABLE AS SELECT formatting omits explicit column definitions.
+		if remap.starlarkSQL && s.IsAsSelect && len(s.Defs) != 0 {
+			remap.markUnsupported()
+			return false
+		}
 		remapTableName(&s.Table, remap)
 		remapTableName(&s.LikeTableName, remap)
 		if !remapDbInTableDefs(s.Defs, remap) {

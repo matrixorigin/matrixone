@@ -1693,7 +1693,15 @@ func (node *JoinTableExpr) Format(ctx *FmtCtx) {
 	}
 	if node.Right != nil {
 		ctx.WriteByte(' ')
-		node.Right.Format(ctx)
+		if join, nested := node.Right.(*JoinTableExpr); nested {
+			// The parser can omit the explicit parentheses in the AST and
+			// represent them by nesting the right operand. Keep that grouping.
+			ctx.WriteByte('(')
+			join.Format(ctx)
+			ctx.WriteByte(')')
+		} else {
+			node.Right.Format(ctx)
+		}
 	}
 	if node.Cond != nil {
 		ctx.WriteByte(' ')
