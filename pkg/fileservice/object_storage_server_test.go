@@ -42,6 +42,7 @@ import (
 	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -2288,26 +2289,25 @@ func TestSQLRequestCap(t *testing.T) {
 	}
 }
 
-// With a room of 1 a background request never takes the room: it waits while the room is
-// free, and runs once promoted to foreground.
-func TestServerRoomOfOneKeepsBackgroundOut(t *testing.T) {
+// With a room of 1 there is no background share: a background request runs as a
+// foreground one, in the foreground order, and never waits for a promotion.
+func TestServerRoomOfOneRunsBackgroundAsForeground(t *testing.T) {
 	g := newObjectStorageServer(nil, 1)
 	require.Zero(t, g.backgroundMax)
-	promote := make(chan struct{})
-	ctx := withPromotion(withBackgroundRequests(context.Background()), promote)
-	errCh := make(chan error, 1)
-	go func() { errCh <- waitRoom(g, ctx, backgroundRequest) }()
-	require.Eventually(t, waitingFor(g, backgroundRequest, 1), 5*time.Second, time.Millisecond)
 	release, ok := admitted(g, foregroundRequest)
 	require.True(t, ok)
+	got := make(chan requestClass, 1)
+	go func() {
+		c, err := g.wait(withBackgroundRequests(context.Background()), backgroundRequest)
+		assert.NoError(t, err)
+		got <- c
+	}()
+	require.Eventually(t, waitingFor(g, foregroundRequest, 1), 5*time.Second, time.Millisecond)
 	release()
-	select {
-	case err := <-errCh:
-		t.Fatalf("a background request took the only room: %v", err)
-	case <-time.After(50 * time.Millisecond):
-	}
-	close(promote)
-	require.NoError(t, <-errCh)
-	g.done(foregroundRequest)
+	c := <-got
+	require.Equal(t, foregroundRequest, c)
+	g.done(c)
 	require.Zero(t, heldRoom(g))
+	require.True(t, g.takeFill(0))
+	g.endFill()
 }

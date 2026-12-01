@@ -249,10 +249,14 @@ func (g *objectStorageServer) canRunLocked(c requestClass) bool {
 
 // wait waits for room for a request of class c, in the order of ctx, until ctx ends or g
 // closes, and returns the class of the room granted. A background request whose
-// promotion of ctx closes waits as a foreground one from then.
+// promotion of ctx closes waits as a foreground one from then; on a server with no
+// background share it is a foreground one.
 func (g *objectStorageServer) wait(ctx context.Context, c requestClass) (requestClass, error) {
 	if err := ctx.Err(); err != nil {
 		return c, err
+	}
+	if g.backgroundMax == 0 {
+		c = foregroundRequest
 	}
 	var promoted <-chan struct{}
 	if c == backgroundRequest {
@@ -383,15 +387,15 @@ func (g *objectStorageServer) grantLocked() {
 	}
 }
 
-// takeFill counts a background fill when fewer than max run, or fewer than backgroundMax
-// when max is 0, and reports whether it did.
-func (g *objectStorageServer) takeFill(max int) bool {
+// takeFill counts a background fill when fewer than limit run, or fewer than
+// backgroundMax, at least 1, when limit is 0, and reports whether it did.
+func (g *objectStorageServer) takeFill(limit int) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if max <= 0 {
-		max = g.backgroundMax
+	if limit <= 0 {
+		limit = max(g.backgroundMax, 1)
 	}
-	if g.fills >= max {
+	if g.fills >= limit {
 		return false
 	}
 	g.fills++

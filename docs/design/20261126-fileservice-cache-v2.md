@@ -134,7 +134,8 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
 - **Room.** At most min(`max-conns-per-host`, `concurrency`) requests run at once; they
   default to 128 and 1024, so the room is 128 when neither is set. The server itself has
   no floor: its room is at least 1, half of it, rounded down, for background requests;
-  with a room of 1 a background request runs only once promoted to foreground.
+  with a room of 1 there is no background share, and a background request runs as a
+  foreground one.
   The configured settings have a floor of 64: a setting below 64 is rejected, and when
   one process runs several services (a launch with CN, TN and log services), the room is
   divided among them, never below 64; no upper bound. The pool holds as many connections
