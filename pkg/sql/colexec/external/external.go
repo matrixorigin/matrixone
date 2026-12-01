@@ -2135,23 +2135,18 @@ func (param *ExternalParam) initEnumMembers() error {
 	return nil
 }
 
-// Textual labels take precedence over numeric fallback, including numeric-looking
-// declared labels. Domain parsing belongs to the scan; this helper never frames.
 func parseExternalEnum(members types.EnumMembers, value string, identity uint32) (types.Enum, error) {
-	ordinal, err := members.ParseCollatedName(value, identity)
-	if err != nil {
-		return 0, err
+	if identity != types.EnumCollationLegacy {
+		return members.ParseCollated(value, identity)
 	}
-	if ordinal != 0 {
+	// Released CSV imports try decimal ordinals first and accept zero for
+	// the error member. A declared label still takes precedence.
+	if ordinal, _ := members.ParseName(value); ordinal != 0 {
 		return ordinal, nil
 	}
-	input := value
-	if identity != types.EnumCollationLegacy {
-		input = strings.TrimRight(input, " ")
-	}
-	number, err := strconv.ParseUint(input, 10, 16)
+	number, err := strconv.ParseUint(value, 10, 16)
 	if errors.Is(err, strconv.ErrSyntax) {
-		number, err = strconv.ParseUint(input, 0, 16)
+		number, err = strconv.ParseUint(value, 0, 16)
 	}
 	if err != nil {
 		return 0, moerr.NewInvalidInputNoCtxf("invalid ENUM input %q", value)

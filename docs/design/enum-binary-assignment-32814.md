@@ -18,9 +18,14 @@ the source labels and the target lookup. A missing target label follows the
 statement's strict or IGNORE mode. An out-of-range source ordinal is a read
 error in either mode.
 
-Scalar and vector writes share member matching, trailing-space handling and
-numeric fallback. A constant vector domain is decoded and validated once per
-batch. Small batches compare general_ci weights directly. Larger batches index
+Explicitly collated ENUMs use the same text assignment for INSERT and CSV
+imports. A declared label takes precedence. If lookup misses, the assignment
+parser trims trailing ASCII spaces and reads the ordinal with base autodetection.
+For example, `'010 '` selects ordinal 8 unless `'010'` is a member. An
+unmatched zero or out-of-domain ordinal fails strict assignment. Legacy CSV
+imports keep their decimal-first fallback and accept zero as the error member.
+A constant vector domain is decoded and validated once per batch.
+Small batches compare general_ci weights directly. Larger batches index
 the same weights, preserving the first matching member in declaration order.
 
 Use one assignment identity at the existing owners: the native ENUM charset

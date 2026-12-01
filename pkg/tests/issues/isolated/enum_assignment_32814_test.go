@@ -291,6 +291,18 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		mk(t, "bulk_dst", dst)
 		exec(t, "load data inline format='csv', data='1,A\n2,a\n' into table bulk_dst fields terminated by ','")
 		assert.Equal(t, want, read(t, "bulk_dst"))
+
+		mk(t, "bulk_numeric", "enum('0x2','b','c','d','e','f','g','h','i','j')"+opt)
+		numeric := []witness{{1, "h", "68", 8}, {2, "0x2", "307832", 1}}
+		exec(t, "insert into bulk_numeric values(1,'010 '),(2,'0x2 ')")
+		require.Equal(t, numeric, read(t, "bulk_numeric"))
+		exec(t, "truncate table bulk_numeric")
+		exec(t, "load data inline format='csv', data='1,010 \n2,0x2 \n' into table bulk_numeric fields terminated by ','")
+		require.Equal(t, numeric, read(t, "bulk_numeric"))
+
+		_, err := conn.ExecContext(ctx, "load data inline format='csv', data='3,10\n4,08 \n' into table bulk_numeric fields terminated by ','")
+		require.Error(t, err)
+		require.Equal(t, numeric, read(t, "bulk_numeric"), "an invalid ordinal rolls back the whole load")
 	})
 	t.Run("comma and empty member", func(t *testing.T) {
 		mk(t, "seed_delimited", "enum('A','a','','comma,value')"+opt)

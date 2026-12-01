@@ -103,15 +103,6 @@ func (elems EnumMembers) ParseCollated(name string, id uint32) (Enum, error) {
 	return lookup.Parse(name)
 }
 
-// ParseCollatedName matches labels only. Bulk input owns its numeric fallback.
-func (elems EnumMembers) ParseCollatedName(name string, id uint32) (Enum, error) {
-	lookup, err := NewEnumLookup(elems, id, false)
-	if err != nil {
-		return 0, err
-	}
-	return lookup.lookupName(name, lookup.trimInput(name)), nil
-}
-
 // EnumLookup resolves values in one immutable ordered domain. Short batches
 // scan labels directly. A caller reusing the domain can precompute its keys.
 type EnumLookup struct {
