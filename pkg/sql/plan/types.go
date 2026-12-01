@@ -397,6 +397,7 @@ type updateTargetScope struct {
 }
 
 type QueryBuilder struct {
+	queryPublication  *queryPublicationBinding
 	dmlRewriteTargets map[*tree.TableName]*dmlTargetRewrite
 	dmlRewriteFilters map[int32]struct{}
 	// mixedDomainCoalesce is set when the statement binds a binary-typed

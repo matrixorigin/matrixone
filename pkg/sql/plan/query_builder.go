@@ -3578,6 +3578,14 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			newProjList = append(newProjList, expr)
 		}
 
+		if output := node.QueryPublicationOutput; output != nil {
+			names := make([]string, len(neededProj))
+			for i, position := range neededProj {
+				names[i] = output.ColumnNames[position]
+			}
+			output.ColumnNames = names
+		}
+
 		node.ProjectList = newProjList
 
 	case plan.Node_DISTINCT:
@@ -4490,7 +4498,7 @@ func (builder *QueryBuilder) removeUnnecessaryProjections(nodeID int32) int32 {
 		node.Children[i] = builder.removeUnnecessaryProjections(childID)
 	}
 
-	if node.NodeType != plan.Node_PROJECT || node.ValuesWarningRow() != 0 {
+	if node.NodeType != plan.Node_PROJECT || node.ValuesWarningRow() != 0 || node.QueryPublicationOutput != nil {
 		return nodeID
 	}
 	if _, groupingSetExpand := DecodeGroupingSetExpandOption(node.ExtraOptions); groupingSetExpand {
@@ -9817,6 +9825,9 @@ func (builder *QueryBuilder) rewriteSqlAutoIsNull(
 	boundFilters []*plan.Expr,
 	fromNodeID int32,
 ) (rewritten []*plan.Expr, matchedSqlAutoIsNull bool, err error) {
+	if builder.queryPublication != nil {
+		return boundFilters, false, nil
+	}
 	// Parentheses are surface syntax: MySQL resolves
 	// `WHERE (auto_increment_column IS NULL)` to the very same expression and
 	// rewrites it, so the shape gate unwraps them before matching.
@@ -13907,6 +13918,13 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		schema := string(tbl.SchemaName)
 		table := string(tbl.ObjectName)
 		originTableName := table
+		if builder.queryPublication != nil {
+			if schema == "" {
+				schema = ctx.defaultDatabase
+			}
+			nodeID, err = builder.bindQueryPublicationSource(ctx, schema, table)
+			return nodeID, schema, err
+		}
 		if isPlaceholderTableName(schema, table) { //special table name
 			//special dual cases.
 			//CORNER CASE 1:
@@ -14117,8 +14135,14 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			sqlDatabase = catalogDatabase
 		}
 
-		// Preserve the existing probe; full resolution below owns error handling.
-		_, _ = builder.compCtx.GetSubscriptionMeta(catalogDatabase, snapshot)
+		sub, subErr := builder.compCtx.GetSubscriptionMeta(catalogDatabase, snapshot)
+		if subErr == nil && sub != nil && sub.QueryDefinition != "" {
+			if tree.NewCStr(sub.Name, ctx.lower).Compare() != tree.NewCStr(table, ctx.lower).Compare() {
+				return 0, "", moerr.NewNoSuchTable(builder.GetContext(), catalogDatabase, table)
+			}
+			nodeID, err = builder.bindQueryPublication(sub, ctx, snapshot, table)
+			return nodeID, catalogDatabase, err
+		}
 
 		// SHOW sources retain their exact AST-bound authorization route.
 		parent := showIndexGeneratedSource(builder.GetContext(), tbl)
@@ -15923,6 +15947,10 @@ func (builder *QueryBuilder) collectLockTargets(nodeID int32, callerCtx *BindCon
 	nodeCtx := builder.ctxByNode[nodeID]
 	if callerCtx != nil && !callerCtx.bindingCte() && nodeCtx != nil && nodeCtx.bindingCte() {
 		return targets, nil
+	}
+
+	if node.QueryPublicationRef != 0 || node.QueryPublicationOutput != nil {
+		return nil, moerr.NewNotSupported(builder.GetContext(), "locking reads of a query publication")
 	}
 
 	if node.NodeType == plan.Node_JOIN {

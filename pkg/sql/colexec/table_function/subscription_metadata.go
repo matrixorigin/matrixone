@@ -17,11 +17,13 @@ package table_function
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
@@ -30,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/subscriptionmetadata"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
@@ -71,6 +74,10 @@ type subscriptionCandidate struct {
 	sourceDatabase    string
 	tableList         string
 	accountList       string
+	publicationName   string
+	queryDefinition   string
+	query             *pubsub.QueryPublicationDefinition
+	scopeKind         uint8
 }
 
 type subscriptionMetadataState struct {
@@ -232,7 +239,7 @@ func (s *subscriptionMetadataState) start(
 	errCh := s.errCh
 	done := s.streamDone
 	config := s.config
-	go runSubscriptionMetadataProducer(ctx, sqlContext, subscriberID, config, streamCh, errCh, done)
+	go runSubscriptionMetadataProducer(ctx, sqlContext, subscriberID, config, streamCh, errCh, done, proc.Mp())
 
 	if err := s.fillBatch(proc); err != nil {
 		s.stopStreaming()
@@ -471,6 +478,7 @@ func runSubscriptionMetadataProducer(
 	streamCh chan executor.Result,
 	errCh chan error,
 	done chan struct{},
+	mp *mpool.MPool,
 ) {
 	defer close(done)
 	defer close(streamCh)
@@ -496,7 +504,7 @@ func runSubscriptionMetadataProducer(
 	err = value.(executor.SQLExecutor).ExecTxn(ctx, func(auth executor.TxnExecutor) error {
 		authority := *sqlContext
 		authority.TxnOperator = auth.Txn()
-		return scanSubscriptionMetadata(ctx, &authority, sqlContext, subscriberID, config, streamCh)
+		return scanSubscriptionMetadata(ctx, &authority, sqlContext, subscriberID, config, streamCh, mp)
 	}, opts)
 	if err != nil {
 		publishSubscriptionMetadataError(ctx, errCh, err)
@@ -509,6 +517,7 @@ func scanSubscriptionMetadata(
 	subscriberID uint32,
 	config *subscriptionMetadataConfig,
 	streamCh chan executor.Result,
+	mp *mpool.MPool,
 ) error {
 	var lastDatabaseID uint64
 	for {
@@ -545,7 +554,16 @@ func scanSubscriptionMetadata(
 			if !subscriptionCandidateAuthorized(candidate) {
 				continue
 			}
-			if err := streamSubscriptionCandidate(ctx, data, candidate, config, streamCh); err != nil {
+			if candidate.query != nil {
+				match, matchErr := queryPublicationMetadataMatchesData(data, candidate)
+				if matchErr != nil {
+					return matchErr
+				}
+				if !match {
+					continue
+				}
+			}
+			if err := streamSubscriptionCandidate(ctx, data, candidate, config, streamCh, mp); err != nil {
 				return err
 			}
 		}
@@ -618,12 +636,19 @@ func buildAuthorizedSubscriptionQuery(subscriberID uint32, aliases []subscriptio
 	}
 	return fmt.Sprintf("SELECT d.dat_id, d.datname, d.owner, subscriber.account_name, "+
 		"CAST(p.account_id AS INT UNSIGNED), publisher.account_name, p.database_name, p.table_list, p.account_list, "+
-		"CAST(CASE WHEN p.database_id = 0 THEN p.account_id ELSE source.account_id END AS INT UNSIGNED) "+
+		"CAST(CASE WHEN p.database_id = 0 THEN p.account_id ELSE source.account_id END AS INT UNSIGNED), "+
+		"p.scope_kind, p.query_definition, p.pub_name, p.all_table "+
 		"FROM (%s) d JOIN mo_catalog.mo_account publisher ON publisher.account_name = d.pub_account_name "+
 		"JOIN mo_catalog.mo_pubs p ON p.account_id = publisher.account_id AND p.pub_name = d.pub_name "+
 		"JOIN mo_catalog.mo_account subscriber ON subscriber.account_id = %d "+
 		"LEFT JOIN mo_catalog.mo_database source ON source.dat_id = p.database_id AND source.datname = p.database_name "+
-		"WHERE publisher.status <> %s AND (p.database_id = 0 OR source.dat_id IS NOT NULL) ORDER BY d.dat_id", strings.Join(rows, " UNION ALL "), subscriberID, sqlquote.String("suspend"))
+		"WHERE publisher.status <> %s AND (p.database_id = 0 OR source.dat_id IS NOT NULL) "+
+		"AND (p.scope_kind <> 1 OR (source.account_id = p.account_id AND EXISTS (SELECT 1 "+
+		"FROM mo_catalog.mo_database live JOIN mo_catalog.mo_subs sub "+
+		"ON sub.sub_account_id = live.account_id AND sub.sub_name = live.datname "+
+		"WHERE live.account_id = subscriber.account_id AND live.dat_id = d.dat_id AND live.datname = d.datname "+
+		"AND sub.pub_account_name = publisher.account_name AND sub.pub_name = p.pub_name AND sub.status = 0))) "+
+		"ORDER BY d.dat_id", strings.Join(rows, " UNION ALL "), subscriberID, sqlquote.String("suspend"))
 }
 
 func decodeSubscriptionCandidates(
@@ -648,7 +673,7 @@ func decodeSubscriptionCandidates(
 			}
 			lastDatabaseID = databaseID
 			rowCount++
-			candidates = append(candidates, subscriptionCandidate{
+			candidate := subscriptionCandidate{
 				localDatabaseID:   databaseID,
 				localDatabaseName: strings.Clone(source.Vecs[1].GetStringAt(row)),
 				localOwner:        vector.GetFixedAtWithTypeCheck[uint32](source.Vecs[2], row),
@@ -659,7 +684,32 @@ func decodeSubscriptionCandidates(
 				sourceDatabase:    strings.Clone(source.Vecs[6].GetStringAt(row)),
 				tableList:         strings.Clone(source.Vecs[7].GetStringAt(row)),
 				accountList:       strings.Clone(source.Vecs[8].GetStringAt(row)),
-			})
+			}
+			if len(source.Vecs) == 14 {
+				candidate.scopeKind = vector.GetFixedAtWithTypeCheck[uint8](source.Vecs[10], row)
+				candidate.publicationName = strings.Clone(source.Vecs[12].GetStringAt(row))
+				switch candidate.scopeKind {
+				case pubsub.PublicationScopeTables:
+					if !source.Vecs[11].IsNull(uint64(row)) {
+						continue
+					}
+				case pubsub.PublicationScopeQuery:
+					if source.Vecs[11].IsNull(uint64(row)) || source.Vecs[13].IsNull(uint64(row)) || candidate.tableList != "" ||
+						vector.GetFixedAtWithTypeCheck[bool](source.Vecs[13], row) {
+						continue
+					}
+					raw := source.Vecs[11].GetStringAt(row)
+					def, err := pubsub.DecodeQueryPublication(raw)
+					if err != nil {
+						continue
+					}
+					candidate.queryDefinition = strings.Clone(raw)
+					candidate.query = def
+				default:
+					continue
+				}
+			}
+			candidates = append(candidates, candidate)
 		}
 	}
 	return candidates, rowCount, lastDatabaseID, nil
@@ -678,10 +728,13 @@ func validateSubscriptionCandidateBatch(source *batch.Batch) error {
 		types.T_text,
 		types.T_uint32,
 	}
-	return validateSubscriptionMetadataBatch(source, expected)
+	if len(source.Vecs) != len(expected) {
+		expected = append(expected, types.T_uint8, types.T_text, types.T_varchar, types.T_bool)
+	}
+	return validateSubscriptionMetadataBatch(source, expected, 11, 13)
 }
 
-func validateSubscriptionMetadataBatch(source *batch.Batch, expected []types.T) error {
+func validateSubscriptionMetadataBatch(source *batch.Batch, expected []types.T, nullableColumns ...int) error {
 	if len(source.Vecs) != len(expected) {
 		return moerr.NewInternalErrorNoCtxf(
 			"subscription candidate query returned %d columns, expected %d", len(source.Vecs), len(expected))
@@ -694,6 +747,9 @@ func validateSubscriptionMetadataBatch(source *batch.Batch, expected []types.T) 
 		if source.Vecs[i].Length() < source.RowCount() {
 			return moerr.NewInternalErrorNoCtxf(
 				"subscription candidate query returned too few values at column %d", i)
+		}
+		if slices.Contains(nullableColumns, i) {
+			continue
 		}
 		for row := 0; row < source.RowCount(); row++ {
 			if source.Vecs[i].IsNull(uint64(row)) {
@@ -736,7 +792,14 @@ func streamSubscriptionCandidate(
 	candidate subscriptionCandidate,
 	config *subscriptionMetadataConfig,
 	streamCh chan executor.Result,
+	mp *mpool.MPool,
 ) error {
+	if candidate.query != nil {
+		return streamQueryPublicationMetadata(ctx, candidate, config, streamCh, mp)
+	}
+	if candidate.tableList == "" {
+		return nil
+	}
 	return forEachPublicationTableChunk(candidate, func(tableNames []string) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -869,4 +932,100 @@ func publishSubscriptionMetadataError(ctx context.Context, errCh chan<- error, e
 	case errCh <- err:
 	default:
 	}
+}
+
+func queryPublicationMetadataMatchesData(data *sqlexec.SqlContext, c subscriptionCandidate) (bool, error) {
+	sql := fmt.Sprintf("SELECT p.* FROM mo_catalog.mo_pubs p WHERE p.account_id = %d AND p.pub_name = %s",
+		c.publisherID, sqlquote.String(c.publicationName))
+	result, err := subscriptionMetadataRunSQL(sqlexec.NewSqlProcessWithContext(data).
+		WithExecutionIdentity(catalog.System_Account, catalog.MO_CATALOG), sql)
+	if err != nil {
+		result.Close()
+		return false, err
+	}
+	defer result.Close()
+	for _, b := range result.Batches {
+		// scope_kind and query_definition are the two appended catalog fields.
+		if b == nil || b.RowCount() == 0 || len(b.Vecs) < 15 {
+			continue
+		}
+		return b.Vecs[13].GetType().Oid == types.T_uint8 &&
+			vector.GetFixedAtWithTypeCheck[uint8](b.Vecs[13], 0) == pubsub.PublicationScopeQuery &&
+			b.Vecs[14].GetType().Oid == types.T_text && !b.Vecs[14].IsNull(0) &&
+			b.Vecs[14].GetStringAt(0) == c.queryDefinition, nil
+	}
+	return false, nil
+}
+
+// The producer owns each batch until it sends the result. The existing stream
+// reader and cancellation drain own every batch after a successful send.
+func streamQueryPublicationMetadata(ctx context.Context, c subscriptionCandidate, config *subscriptionMetadataConfig, out chan executor.Result, mp *mpool.MPool) error {
+	publish := func(from, to int, row func(int) ([]any, error)) error {
+		b := batch.NewWithTypes(config.columnTypes, mp)
+		sent := false
+		defer func() {
+			if !sent {
+				b.Clean(mp)
+			}
+		}()
+		for i := from; i < to; i++ {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			values, err := row(i)
+			if err != nil {
+				return err
+			}
+			for j, value := range values {
+				if err := vector.AppendAny(b.Vecs[j], value, value == nil, mp); err != nil {
+					return err
+				}
+			}
+		}
+		b.SetRowCount(to - from)
+		result := executor.NewResult(mp)
+		result.Batches = []*batch.Batch{b}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case out <- result:
+			sent = true
+			return nil
+		}
+	}
+	db, table := []byte(c.localDatabaseName), []byte(c.publicationName)
+	kind := []byte("q")
+	empty := []byte{}
+	if config == &subscriptionTablesConfig {
+		return publish(0, 1, func(_ int) ([]any, error) {
+			return []any{c.subscriberID, nil, table, db, c.localDatabaseID, kind,
+				empty, nil, int8(0), empty, nil, nil, c.localOwner, nil}, nil
+		})
+	}
+	for start := 0; start < len(c.query.Columns); start += subscriptionTableFilterSize {
+		end := min(start+subscriptionTableFilterSize, len(c.query.Columns))
+		if err := publish(start, end, func(i int) ([]any, error) {
+			col := c.query.Columns[i]
+			metadataType := col.MetadataType()
+			typ := plan2.MakeTypeByPlan2Type(metadataType)
+			typeBytes, err := types.Encode(&typ)
+			if err != nil {
+				return nil, err
+			}
+			var notNull, unsigned int8
+			if metadataType.NotNullable {
+				notNull = 1
+			}
+			if col.DeclaredType == nil && (typ.IsUInt() || metadataType.NumericAttributes != 0) {
+				unsigned = 1
+			}
+			return []any{c.subscriberID, c.localDatabaseID, db, nil, table, []byte(col.Name),
+				typeBytes, int32(i + 1), notNull, nil, empty, int8(0), empty, int8(0),
+				[]byte(metadataType.Enumvalues), int8(0), nil, nil, nil, kind, empty, int8(0),
+				nil, nil, c.localOwner, unsigned}, nil
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }

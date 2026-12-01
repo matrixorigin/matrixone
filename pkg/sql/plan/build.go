@@ -655,6 +655,9 @@ func buildExplainPlan(ctx CompilerContext, stmt tree.Statement, isPrepareStmt bo
 	if query == nil {
 		return nil, moerr.NewNotSupported(ctx.GetContext(), "the sql query plan does not support explain.")
 	}
+	if len(query.GetQueryPublicationReferences()) != 0 {
+		return nil, moerr.NewNotSupported(ctx.GetContext(), "EXPLAIN for a query publication")
+	}
 	if err := CheckDMLRewriteExplain(ctx.GetContext(), query); err != nil {
 		return nil, err
 	}
@@ -1097,6 +1100,11 @@ func GetResultColumnsFromPlan(p *Plan) []*ColDef {
 				}
 			}
 			if source != nil {
+				if source.queryPublication {
+					columns[idx].TblName = source.tableName
+					columns[idx].DbName = source.dbName
+					columns[idx].Typ.AutoIncr = false
+				}
 				if columns[idx].TblName == "" {
 					columns[idx].TblName = source.tableName
 				}
@@ -1160,14 +1168,15 @@ func GetResultColumnsFromPlan(p *Plan) []*ColDef {
 }
 
 type resultColumnSource struct {
-	dbName       string
-	tableName    string
-	columnName   string
-	primary      bool
-	unique       bool
-	notNull      bool
-	autoIncr     bool
-	nullExtended bool
+	dbName           string
+	tableName        string
+	columnName       string
+	primary          bool
+	unique           bool
+	notNull          bool
+	autoIncr         bool
+	nullExtended     bool
+	queryPublication bool
 }
 
 // findResultColumnSource follows a result projection through transparent plan
@@ -1199,6 +1208,15 @@ func findResultColumnSourceAtNode(
 	visited[nodeID] = true
 	node := query.Nodes[nodeID]
 	if node == nil {
+		return nil
+	}
+
+	if output := node.GetQueryPublicationOutput(); output != nil {
+		return resultColumnSourceFromQueryPublication(query, node, output, ref, preferLocal)
+	}
+	if node.GetQueryPublicationRef() != 0 {
+		// Even a plan path that cannot identify a public projection slot must
+		// not pass through to the publisher's physical key or relation fields.
 		return nil
 	}
 
@@ -1289,6 +1307,33 @@ func findResultColumnSourceAtNode(
 		found = candidate
 	}
 	return found
+}
+
+func resultColumnSourceFromQueryPublication(
+	query *plan.Query, node *plan.Node, output *plan.QueryPublicationOutput, ref *plan.ColRef, preferLocal bool,
+) *resultColumnSource {
+	n := output.Reference
+	if n == 0 || uint64(n) > uint64(len(query.QueryPublicationReferences)) ||
+		len(output.ColumnNames) != len(node.ProjectList) {
+		return nil
+	}
+	source := query.QueryPublicationReferences[n-1]
+	if source == nil {
+		return nil
+	}
+	expr := resultColumnProjectionAtNode(node, ref, preferLocal)
+	position := slices.Index(node.ProjectList, expr)
+	if position < 0 && ref.GetRelPos() == 0 && ref.ColPos >= 0 && int(ref.ColPos) < len(node.ProjectList) {
+		position = int(ref.ColPos)
+		expr = node.ProjectList[position]
+	}
+	if position < 0 || expr == nil {
+		return nil
+	}
+	return &resultColumnSource{
+		dbName: source.SubscriptionName, tableName: source.PublicationName,
+		columnName: output.ColumnNames[position], notNull: expr.Typ.NotNullable, queryPublication: true,
+	}
 }
 
 func findResultColumnSourceAtJoin(

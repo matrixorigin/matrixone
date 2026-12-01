@@ -358,6 +358,13 @@ func DeepCopyRankOption(opt *plan.RankOption) *plan.RankOption {
 	}
 }
 
+func deepCopyQueryPublicationOutput(output *plan.QueryPublicationOutput) *plan.QueryPublicationOutput {
+	if output == nil {
+		return nil
+	}
+	return &plan.QueryPublicationOutput{Reference: output.Reference, ColumnNames: slices.Clone(output.ColumnNames)}
+}
+
 func DeepCopyNode(node *plan.Node) *plan.Node {
 	newNode := &Node{
 		NodeType:          node.NodeType,
@@ -430,6 +437,8 @@ func DeepCopyNode(node *plan.Node) *plan.Node {
 		RollupFilter:               node.RollupFilter,
 		RecursiveUnionDistinct:     node.RecursiveUnionDistinct,
 		FilterIsBarrier:            node.FilterIsBarrier,
+		QueryPublicationRef:        node.QueryPublicationRef,
+		QueryPublicationOutput:     deepCopyQueryPublicationOutput(node.QueryPublicationOutput),
 		PartitionByCount:           node.PartitionByCount,
 		PartitionAlgorithm:         node.PartitionAlgorithm,
 		DedupInputKeysUnique:       node.DedupInputKeysUnique,
@@ -932,28 +941,29 @@ func DeepCopyQuery(qry *plan.Query) *plan.Query {
 		domains[i] = copy
 	}
 	newQry := &plan.Query{
-		LocalRuntimeFilterDomains: domains,
-		IntegerPrecision:          cloneIntegerPrecisionGraph(qry.IntegerPrecision),
-		ExecutionDependentAccess:  qry.ExecutionDependentAccess,
-		HasTableRewrite:           qry.HasTableRewrite,
-		StmtType:                  qry.StmtType,
-		Steps:                     slices.Clone(qry.Steps),
-		Nodes:                     make([]*plan.Node, len(qry.Nodes)),
-		Params:                    DeepCopyExprList(qry.Params),
-		Headings:                  slices.Clone(qry.Headings),
-		LoadTag:                   qry.LoadTag,
-		LoadWriteS3:               qry.LoadWriteS3,
-		BackgroundQueries:         backgroundQueries,
-		MaxDop:                    qry.MaxDop,
-		HasForeignKeyAction:       qry.HasForeignKeyAction,
-		HasReturning:              qry.HasReturning,
-		ReturningStep:             qry.ReturningStep,
-		ApplySqlSelectLimit:       qry.ApplySqlSelectLimit,
-		DetectSqls:                slices.Clone(qry.DetectSqls),
-		CatalogDependencies:       make([]*plan.ObjectRef, len(qry.CatalogDependencies)),
-		ViewMetadataDependsOnUdf:  qry.ViewMetadataDependsOnUdf,
-		Correlation:               DeepCopyCorrelation(qry.Correlation),
-		RoutineDependencies:       make([]*plan.RoutinePlanDependency, len(qry.RoutineDependencies)),
+		LocalRuntimeFilterDomains:   domains,
+		IntegerPrecision:            cloneIntegerPrecisionGraph(qry.IntegerPrecision),
+		ExecutionDependentAccess:    qry.ExecutionDependentAccess,
+		HasTableRewrite:             qry.HasTableRewrite,
+		HasQueryPublicationMetadata: qry.HasQueryPublicationMetadata,
+		StmtType:                    qry.StmtType,
+		Steps:                       slices.Clone(qry.Steps),
+		Nodes:                       make([]*plan.Node, len(qry.Nodes)),
+		Params:                      DeepCopyExprList(qry.Params),
+		Headings:                    slices.Clone(qry.Headings),
+		LoadTag:                     qry.LoadTag,
+		LoadWriteS3:                 qry.LoadWriteS3,
+		BackgroundQueries:           backgroundQueries,
+		MaxDop:                      qry.MaxDop,
+		HasForeignKeyAction:         qry.HasForeignKeyAction,
+		HasReturning:                qry.HasReturning,
+		ReturningStep:               qry.ReturningStep,
+		ApplySqlSelectLimit:         qry.ApplySqlSelectLimit,
+		DetectSqls:                  slices.Clone(qry.DetectSqls),
+		CatalogDependencies:         make([]*plan.ObjectRef, len(qry.CatalogDependencies)),
+		ViewMetadataDependsOnUdf:    qry.ViewMetadataDependsOnUdf,
+		Correlation:                 DeepCopyCorrelation(qry.Correlation),
+		RoutineDependencies:         make([]*plan.RoutinePlanDependency, len(qry.RoutineDependencies)),
 	}
 	if qry.EnumSetResultTypes != nil {
 		newQry.EnumSetResultTypes = make([]plan.Type, len(qry.EnumSetResultTypes))
@@ -976,6 +986,14 @@ func DeepCopyQuery(qry *plan.Query) *plan.Query {
 					ObjectRef:      DeepCopyObjectRef(reference.ObjectRef),
 					ViewPath:       DeepCopyViewPath(reference.ViewPath),
 				}
+			}
+		}
+	}
+	if qry.QueryPublicationReferences != nil {
+		newQry.QueryPublicationReferences = make([]*plan.QueryPublicationReference, len(qry.QueryPublicationReferences))
+		for i, ref := range qry.QueryPublicationReferences {
+			if ref != nil {
+				newQry.QueryPublicationReferences[i] = proto.Clone(ref).(*plan.QueryPublicationReference)
 			}
 		}
 	}

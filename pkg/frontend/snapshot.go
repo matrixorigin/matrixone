@@ -914,6 +914,7 @@ func shouldInvalidateTimestampSnapshotBindings(
 }
 
 func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnapShot) (stats statistic.StatsArray, err error) {
+	ctx = trackQueryPublicationRestore(ctx)
 	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{forcePessimisticRC: true})
 	bh.SetRestore(true)
 	defer func() {
@@ -976,6 +977,16 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 	restoreAccount, toAccountId, err = getFromAccountIdAndToAccountId(ctx, ses, bh, stmt, *snapshot)
 	if err != nil {
 		return stats, err
+	}
+
+	if stmt.Level == tree.RESTORELEVELCLUSTER || stmt.Level == tree.RESTORELEVELDATABASE && restoreAccount == toAccountId {
+		var owner *uint32
+		if stmt.Level != tree.RESTORELEVELCLUSTER {
+			owner = &restoreAccount
+		}
+		if err = loadQueryPublicationRestoreDependencies(ctx, bh, snapshot.ts, owner, dbName); err != nil {
+			return stats, err
+		}
 	}
 	if stmt.Level == tree.RESTORELEVELACCOUNT {
 		if err = invalidateAccountViewMetadata(ctx, ses, bh, toAccountId); err != nil {
@@ -2323,7 +2334,11 @@ func recreateTable(
 		}
 		getLogger(sid).Debug(fmt.Sprintf("[%s] insert select table: %v, cost: %v", snapshotName, tblInfo.tblName, time.Since(beginTime)))
 	}
-	return ensureRestoredIcebergAllocator(ctx, bh, tblInfo)
+	if err := ensureRestoredIcebergAllocator(ctx, bh, tblInfo); err != nil {
+		return err
+	}
+	recordQueryPublicationRestoreTable(ctx, bh, curAccountId, toAccountId, tblInfo)
+	return nil
 }
 
 func needSkipDb(dbName string) bool {
@@ -4355,6 +4370,12 @@ func restorePubsWithSnapshotName(
 ) (err error) {
 	getLogger(sid).Debug(fmt.Sprintf("[%s] start to restorePub, restore timestamp %d", snapshotName, restoreTs))
 
+	if back, ok := bh.(*backExec); ok && back.backSes.GetTxnHandler().GetTxn() == nil {
+		if err = bh.Exec(ctx, "begin;"); err != nil {
+			return err
+		}
+	}
+
 	var pubInfos []*pubsub.PubInfo
 	if pubInfos, err = getAllPubInfosBySnapshotName(ctx, bh, snapshotName, restoreTs); err != nil {
 		return
@@ -4677,6 +4698,10 @@ func checkSnapshotPublicationCoverage(
 		"select account_name, database_name, database_id, table_list, account_list from mo_catalog.mo_pubs where account_id = %d and pub_name = '%s'",
 		publisherID, strings.ReplaceAll(publicationName, "'", "''"),
 	)
+	if scope, definition := publicationCatalogColumns(ctx, bh, 0); scope != "" {
+		sql = strings.Replace(sql, "table_list, account_list", "table_list, account_list, "+scope+", "+definition, 1)
+	}
+
 	bh.ClearExecResultSet()
 	if err := bh.Exec(systemCtx, sql); err != nil {
 		return err
@@ -4689,6 +4714,14 @@ func checkSnapshotPublicationCoverage(
 		return moerr.NewInternalError(ctx, "snapshot publication is missing or ambiguous")
 	}
 	row := results[0]
+	if row.GetColumnCount() >= 7 {
+		scope, scopeErr := row.GetUint64(systemCtx, 0, 5)
+		empty, defErr := row.ColumnIsNull(systemCtx, 0, 6)
+		if scopeErr != nil || defErr != nil || scope != pubsub.PublicationScopeTables || !empty {
+			return moerr.NewNotSupported(ctx, "physical coverage of a query publication")
+		}
+	}
+
 	account, err := row.GetString(systemCtx, 0, 0)
 	if err != nil {
 		return err

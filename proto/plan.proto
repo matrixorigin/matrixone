@@ -217,6 +217,23 @@ message SubscriptionMeta {
   string account_name = 4; // pubAccountName
   string sub_name = 5; // subName(subscription side db name)
   string tables = 6; // pubTables (separated by ',')
+  // Empty for physical table publications.
+  string query_definition = 7;
+  uint64 query_database_id = 8;
+}
+
+message QueryPublicationReference {
+  string subscription_name = 1;
+  uint64 subscription_id = 2;
+  uint32 publisher_id = 3;
+  string publication_name = 4;
+  string definition_id = 5;
+  repeated ViewStep view_path = 6;
+}
+
+message QueryPublicationOutput {
+  uint32 reference = 1;
+  repeated string column_names = 2;
 }
 
 message IndexScanInfo {
@@ -1404,6 +1421,12 @@ message Node {
 
   // TABLE_SCAN only: the scan reads a small share of each object it touches.
   bool narrow_scan = 97;
+
+  // One-based index into Query.query_publication_references.
+  uint32 query_publication_ref = 98;
+
+  // PROJECT only: logical result metadata, aligned with its active projection.
+  QueryPublicationOutput query_publication_output = 99;
 }
 
 message SnapshotExtraInfo {
@@ -1954,6 +1977,12 @@ message Query {
   // A table rewrite participated in binding this query. Carry this through
   // plan reuse so DML EXPLAIN can protect the bound policy and row image.
   bool has_table_rewrite = 26;
+
+  // Logical reads survive elimination of their executable scans.
+  repeated QueryPublicationReference query_publication_references = 27;
+
+  // SHOW materializes the current query publication metadata during binding.
+  bool has_query_publication_metadata = 28;
 }
 
 message TransationControl {

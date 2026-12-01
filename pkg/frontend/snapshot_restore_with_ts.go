@@ -676,7 +676,11 @@ func recreateTableFromTS(
 		return
 	}
 	getLogger(sid).Info(fmt.Sprintf("[%d:%d] insert select table: %v, cost: %v", restoreAccount, snapshotTs, tblInfo.tblName, time.Since(beginTime)))
-	return ensureRestoredIcebergAllocator(ctx, bh, tblInfo)
+	if err := ensureRestoredIcebergAllocator(ctx, bh, tblInfo); err != nil {
+		return err
+	}
+	recordQueryPublicationRestoreTable(ctx, bh, restoreAccount, toAccountId, tblInfo)
+	return nil
 }
 
 func restoreSystemDatabaseFromTS(

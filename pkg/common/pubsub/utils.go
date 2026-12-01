@@ -27,6 +27,9 @@ import (
 )
 
 func InSubMetaTables(m *plan.SubscriptionMeta, tableName string) bool {
+	if m.QueryDefinition != "" {
+		return false
+	}
 	if m.Tables == TableAll {
 		return true
 	}

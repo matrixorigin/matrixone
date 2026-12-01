@@ -16,6 +16,7 @@ package table_function
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
@@ -293,7 +294,7 @@ func TestSubscriptionMetadataAuthorizationFailureTerminatesProducer(t *testing.T
 	stream := make(chan executor.Result, 1)
 	errors := make(chan error, 1)
 	done := make(chan struct{})
-	runSubscriptionMetadataProducer(ctx, sqlexec.NewSqlContext(ctx, "", nil, 7, nil), 7, &subscriptionColumnsConfig, stream, errors, done)
+	runSubscriptionMetadataProducer(ctx, sqlexec.NewSqlContext(ctx, "", nil, 7, nil), 7, &subscriptionColumnsConfig, stream, errors, done, nil)
 	<-done
 	_, open := <-stream
 	require.False(t, open, "failed admission cannot expose historical success")
@@ -356,7 +357,7 @@ func TestSubscriptionMetadataCancelWaitsForAuthorizationTransaction(t *testing.T
 			t.Error("producer cleanup did not terminate")
 		}
 	})
-	go runSubscriptionMetadataProducer(dataCtx, sqlexec.NewSqlContext(dataCtx, proc.GetService(), nil, 7, nil), 7, &subscriptionColumnsConfig, state.streamCh, state.errCh, state.streamDone)
+	go runSubscriptionMetadataProducer(dataCtx, sqlexec.NewSqlContext(dataCtx, proc.GetService(), nil, 7, nil), 7, &subscriptionColumnsConfig, state.streamCh, state.errCh, state.streamDone, proc.Mp())
 	select {
 	case <-queryEntered:
 	case <-ctx.Done():
@@ -756,7 +757,7 @@ func TestSubscriptionMetadataProducerPaginatesAndUsesPhysicalSourceIdentity(t *t
 	go func() {
 		defer close(done)
 		defer close(streamCh)
-		errCh <- scanSubscriptionMetadata(ctx, authority, data, 7, &subscriptionTablesConfig, streamCh)
+		errCh <- scanSubscriptionMetadata(ctx, authority, data, 7, &subscriptionTablesConfig, streamCh, nil)
 	}()
 	for result := range streamCh {
 		result.Close()
@@ -913,4 +914,126 @@ func TestSubscriptionMetadataStopStreamingCancelsAndDrains(t *testing.T) {
 	state.stopStreaming()
 	require.False(t, state.streaming)
 	require.Zero(t, internalMP.CurrNB(), "cancel cleanup must close queued and producer-owned results")
+}
+
+func TestQueryPublicationMetadataCatalogReadErrorReleasesResult(t *testing.T) {
+	mp := mpool.MustNewZero()
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
+	injected := fmt.Errorf("injected query publication catalog read error")
+	originalRunSQL := subscriptionMetadataRunSQL
+	t.Cleanup(func() { subscriptionMetadataRunSQL = originalRunSQL })
+	subscriptionMetadataRunSQL = func(*sqlexec.SqlProcess, string) (executor.Result, error) {
+		result := makeSubscriptionAliasResult(t, mp, 1, 1)
+		require.Positive(t, mp.CurrNB(), "the failed executor call must leave a result to release")
+		return result, injected
+	}
+
+	match, err := queryPublicationMetadataMatchesData(
+		sqlexec.NewSqlContext(t.Context(), "", nil, 9, nil),
+		subscriptionCandidate{publisherID: 1, publicationName: "exported"},
+	)
+	require.ErrorIs(t, err, injected)
+	require.False(t, match)
+	require.Zero(t, mp.CurrNB())
+}
+
+func TestQueryPublicationMetadataBatches(t *testing.T) {
+	mp := mpool.MustNewZero()
+	c := subscriptionCandidate{
+		subscriberID: 9, localDatabaseID: 10, localDatabaseName: "sub", localOwner: 11,
+		publicationName: "exported",
+		query: &pubsub.QueryPublicationDefinition{Columns: []pubsub.QueryPublicationColumn{
+			{Name: "a", Type: planpb.Type{Id: int32(types.T_int32), NotNullable: true}},
+			{Name: "B", Type: planpb.Type{Id: int32(types.T_varchar), Width: 25}},
+		}},
+	}
+	for _, config := range []*subscriptionMetadataConfig{&subscriptionTablesConfig, &subscriptionColumnsConfig} {
+		out := make(chan executor.Result, 1)
+		require.NoError(t, streamQueryPublicationMetadata(context.Background(), c, config, out, mp))
+		result := <-out
+		func() {
+			defer result.Close()
+			require.Len(t, result.Batches, 1)
+			b := result.Batches[0]
+			require.NoError(t, validateSubscriptionSourceBatch(config, b))
+			if config == &subscriptionTablesConfig {
+				require.Equal(t, 1, b.RowCount())
+				require.True(t, b.Vecs[1].IsNull(0))
+				require.Equal(t, "q", b.Vecs[5].GetStringAt(0))
+				require.True(t, b.Vecs[13].IsNull(0))
+			} else {
+				require.Equal(t, 2, b.RowCount())
+				require.Equal(t, "B", b.Vecs[5].GetStringAt(1))
+				require.Equal(t, int32(2), vector.GetFixedAtWithTypeCheck[int32](b.Vecs[7], 1))
+				require.Equal(t, int8(0), vector.GetFixedAtWithTypeCheck[int8](b.Vecs[8], 1))
+				require.Equal(t, int8(1), vector.GetFixedAtWithTypeCheck[int8](b.Vecs[8], 0))
+			}
+		}()
+		require.Zero(t, mp.CurrNB())
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		require.ErrorIs(t, streamQueryPublicationMetadata(ctx, c, config, out, mp), context.Canceled)
+		require.Empty(t, out)
+		require.Zero(t, mp.CurrNB())
+	}
+}
+
+func TestQueryPublicationCandidateScopeAdmission(t *testing.T) {
+	mp := mpool.MustNewZero()
+	definition, err := json.Marshal(pubsub.QueryPublicationDefinition{
+		Version: pubsub.QueryPublicationVersion, ID: "a678a3c6-ae3a-4830-8841-c1fa95c33dc1", SQL: "select id from t",
+		Sources: []pubsub.QueryPublicationSource{{Name: "t", LogicalID: 2}},
+		Columns: []pubsub.QueryPublicationColumn{{Name: "id"}},
+	})
+	require.NoError(t, err)
+	result := executor.NewResult(mp)
+	defer func() {
+		result.Close()
+		require.Zero(t, mp.CurrNB())
+	}()
+	expected := []types.Type{
+		types.T_uint64.ToType(), types.T_varchar.ToType(), types.T_uint32.ToType(), types.T_varchar.ToType(),
+		types.T_uint32.ToType(), types.T_varchar.ToType(), types.T_varchar.ToType(), types.T_text.ToType(),
+		types.T_text.ToType(), types.T_uint32.ToType(), types.T_uint8.ToType(), types.T_text.ToType(),
+		types.T_varchar.ToType(), types.T_bool.ToType(),
+	}
+	b := batch.NewWithTypes(expected, mp)
+	result.Batches = []*batch.Batch{b}
+	cases := []struct {
+		scope      uint8
+		definition []byte
+		tables     string
+		all        any
+	}{
+		{0, nil, "*", true},
+		{1, definition, "", false},
+		{1, definition, "*", true},
+		{1, nil, "", false},
+		{1, definition, "", nil},
+		{0, definition, "*", true},
+		{9, nil, "*", true},
+	}
+	for i, tc := range cases {
+		var raw any
+		if tc.definition != nil {
+			raw = tc.definition
+		}
+		values := []any{uint64(i + 1), []byte("sub"), uint32(2), []byte("subscriber"), uint32(1),
+			[]byte("publisher"), []byte("db"), []byte(tc.tables), []byte("*"), uint32(1),
+			tc.scope, raw, []byte("publication"), tc.all}
+		for j, value := range values {
+			require.NoError(t, vector.AppendAny(b.Vecs[j], value, value == nil, mp))
+		}
+	}
+	b.SetRowCount(len(cases))
+	candidates, consumed, frontier, err := decodeSubscriptionCandidates(result, 0)
+	require.NoError(t, err)
+	require.Equal(t, len(cases), consumed)
+	require.Equal(t, uint64(len(cases)), frontier)
+	require.Len(t, candidates, 2)
+	require.Nil(t, candidates[0].query)
+	require.Equal(t, "*", candidates[0].tableList)
+	require.NotNil(t, candidates[1].query)
+	require.Equal(t, "id", candidates[1].query.Columns[0].Name)
 }

@@ -29,22 +29,38 @@ import (
 // BOOLEAN stays tinyint), and the physical type name, the wire OID, the SHOW
 // CREATE/dump renderers and every frozen historical template stay untouched.
 func TestInformationSchemaColumnsPhysicalBoolColumnTypeIsTinyIntOne(t *testing.T) {
-	const boolLatch = "case when upper(mo_show_visible_bin(mc.atttyp,2)) = 'BOOL' then 'tinyint(1)' else " +
-		"(case when length(mc.attr_enum) > 0 then mo_show_visible_bin_enum(mc.atttyp, mc.attr_enum) " +
-		"else mo_show_visible_bin(mc.atttyp,3) end) end"
-	// Every current branch carries exactly one latch arm.
-	require.Equal(t, 4, strings.Count(InformationSchemaColumnsDDL, boolLatch))
-	// The three non-local branches keep the arm directly as COLUMN_TYPE.
-	require.Equal(t, 3, strings.Count(InformationSchemaColumnsDDL, boolLatch+" as COLUMN_TYPE,"))
-	// The local mo_columns branch keeps its VARCHAR(65535) header cast and
-	// the attributed-DECIMAL suffix: the latch only rewrites the shared inner
-	// projection inside the concatenation.
+	const (
+		boolArm        = "case when upper(mo_show_visible_bin(mc.atttyp,2)) = 'BOOL' then 'tinyint(1)' else "
+		labelPredicate = "length(mc.attr_enum) > 0"
+		labelOrType    = " then mo_show_visible_bin_enum(mc.atttyp, mc.attr_enum) else mo_show_visible_bin(mc.atttyp,3) end) end"
+		boolColumnType = boolArm + "(case when " + labelPredicate + labelOrType
+	)
+	require.Equal(t, 4, strings.Count(InformationSchemaColumnsDDL, boolArm))
+	require.Equal(t, 3, strings.Count(InformationSchemaColumnsDDL, boolColumnType))
+	// The two derived-view branches use the physical label test directly.
+	require.Equal(t, 2, strings.Count(InformationSchemaColumnsDDL, boolColumnType+" as COLUMN_TYPE,"))
+	// The direct subscription branch handles both physical and QUERY rows. Its
+	// BOOL arm precedes the QUERY-only empty ENUM label handling.
+	subscriptionBranches := 0
+	for _, branch := range strings.Split(InformationSchemaColumnsDDL, " UNION ALL ") {
+		if strings.Contains(branch, "from mo_subscription_columns() mc ") {
+			subscriptionBranches++
+			require.Contains(t, branch, boolArm+"(case when "+queryPublicationLabelPredicate+labelOrType+" as COLUMN_TYPE,")
+		}
+	}
+	require.Equal(t, 1, subscriptionBranches)
+	// The local catalog branch keeps the attributed-DECIMAL suffix and the
+	// VARCHAR(65535) header cast around the BOOL and ENUM rendering.
 	require.Contains(t, InformationSchemaColumnsDDL,
-		"cast(concat(case when upper(mo_show_visible_bin(mc.atttyp,2)) = 'BOOL' then 'tinyint(1)' else "+
-			"(case when length(mc.attr_enum) > 0 then mo_show_visible_bin_enum(mc.atttyp, mc.attr_enum) else mo_show_visible_bin(mc.atttyp,3) end) end, "+
+		"cast(concat("+boolColumnType+", "+
 			"case when upper(mo_show_visible_bin(mc.atttyp,2)) like 'DECIMAL%' then "+
 			"case mc.att_is_unsigned when 3 then ' unsigned zerofill' when 1 then ' unsigned' else '' end "+
 			"else '' end) as varchar(65535)) as COLUMN_TYPE,")
+	// The final pre-QUERY definition already had BOOL rendering in all four
+	// branches, with the original label condition in each.
+	require.Equal(t, 4, strings.Count(InformationSchemaColumnsPreQueryPublicationDDL, boolColumnType))
+	require.Equal(t, 3, strings.Count(InformationSchemaColumnsPreQueryPublicationDDL, boolColumnType+" as COLUMN_TYPE,"))
+	require.NotContains(t, InformationSchemaColumnsPreQueryPublicationDDL, queryPublicationLabelPredicate)
 	// DATA_TYPE keeps its historical arm in all four branches: mode-2 BOOL
 	// renders 'TINYINT'; MySQL parity stops at COLUMN_TYPE.
 	require.Equal(t, 4, strings.Count(InformationSchemaColumnsDDL,
