@@ -12913,19 +12913,20 @@ func qualifyGroupingSetHiddenOrderExpr(
 	return orderCtx.qualifyColumnNames(qualified, AliasAfterColumn)
 }
 
-// legalUTF8GeneratedHeading enforces the wire contract for GENERATED select
-// headings only: a driver-facing column name must be legal UTF-8. The source
-// text of an unaliased expression can carry raw literal bytes (e.g. a _binary
-// literal), so the derived name gets invalid sequences replaced. Aliases and
-// catalog names are appended by other sites and are intentionally untouched.
 // SelectOutputColumnName returns the derived-table binding name for one
 // select expression. Star expansion requires the source schema.
 func SelectOutputColumnName(expr tree.SelectExpr) string {
+	return strings.ToLower(SelectOutputColumnHeading(expr))
+}
+
+// SelectOutputColumnHeading returns the original heading of one projection
+// before the binder folds its name for lookup in a derived table.
+func SelectOutputColumnHeading(expr tree.SelectExpr) string {
 	if expr.As != nil && !expr.As.Empty() {
-		return strings.ToLower(expr.As.Origin())
+		return expr.As.Origin()
 	}
 	heading, _ := implicitSelectHeading(expr.Expr)
-	return strings.ToLower(heading)
+	return heading
 }
 
 func implicitSelectHeading(expr tree.Expr) (string, headingProvenance) {
@@ -12943,6 +12944,10 @@ func implicitSelectHeading(expr tree.Expr) (string, headingProvenance) {
 	}
 }
 
+// legalUTF8GeneratedHeading enforces the wire contract for generated select
+// headings. Unaliased expressions can carry raw literal bytes, so replace
+// invalid UTF-8 in their names. Aliases and catalog names are appended by
+// other sites and are intentionally untouched.
 func legalUTF8GeneratedHeading(s string) string {
 	if utf8.ValidString(s) {
 		return s

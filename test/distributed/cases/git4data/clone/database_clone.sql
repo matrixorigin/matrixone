@@ -184,6 +184,11 @@ $$
 rows, err = mo.sql("show columns from `sales.ledger` from db_join_clone_src")
 out_answer = rows[0][0] if err == None else err
 $$;
+create procedure db_join_clone_src.p_derived_heading(out answer varchar(128)) language 'starlark'
+$$
+rows, err = mo.sql("select q.`max(db_join_clone_src.t1.c)` from (select max(db_join_clone_src.t1.c) from db_join_clone_src.t1) q")
+out_answer = rows[0][0] if err == None else err
+$$;
 create database db_join_clone_dst clone db_join_clone_src;
 call db_join_clone_src.p(@join_source);
 call db_join_clone_dst.p(@join_target);
@@ -217,6 +222,9 @@ deallocate prepare clone_assignment;
 call db_join_clone_src.p_show_columns(@show_source);
 call db_join_clone_dst.p_show_columns(@show_target);
 select @show_source, @show_target;
+call db_join_clone_src.p_derived_heading(@derived_source);
+call db_join_clone_dst.p_derived_heading(@derived_target);
+select @derived_source, @derived_target;
 drop database db_join_clone_dst;
 drop database db_join_clone_src;
 

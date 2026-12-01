@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 )
 
 type remapDbContext struct {
@@ -762,8 +763,8 @@ func remapDbInSelectStatement(s tree.SelectStatement, remap remapDbContext) {
 		if c.From != nil {
 			remapDbInTableExprs(c.From.Tables, remap)
 		}
-		for _, se := range c.Exprs {
-			remapDbInExpr(se.Expr, remap)
+		for i := range c.Exprs {
+			remapDbInSelectProjection(&c.Exprs[i], remap)
 		}
 		remapDbInWhere(c.Where, remap)
 		remapDbInWhere(c.Having, remap)
@@ -792,6 +793,26 @@ func remapDbInSelectStatement(s tree.SelectStatement, remap remapDbContext) {
 	case nil:
 	default:
 		remap.markUnsupported()
+	}
+}
+
+func remapDbInSelectProjection(expr *tree.SelectExpr, remap remapDbContext) {
+	if remap.starlark == nil || (expr.As != nil && !expr.As.Empty()) {
+		remapDbInExpr(expr.Expr, remap)
+		return
+	}
+	switch expr.Expr.(type) {
+	case *tree.UnresolvedName, tree.UnqualifiedStar, *tree.SampleExpr:
+		// These use the bound column names or expand to more than one column.
+		remapDbInExpr(expr.Expr, remap)
+	default:
+		heading := plan.SelectOutputColumnHeading(*expr)
+		remapDbInExpr(expr.Expr, remap)
+		if heading != "" && heading != plan.SelectOutputColumnHeading(*expr) {
+			// An outer query can refer to the old implicit heading, including
+			// the source qualifier inside an expression such as MAX(db.t.v).
+			expr.As = tree.NewCStr(heading, remap.lowerCaseTableNames)
+		}
 	}
 }
 
