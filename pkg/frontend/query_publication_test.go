@@ -18,10 +18,13 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
+	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/lockservice"
 
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -504,4 +507,249 @@ func TestQueryPublicationAuthorizationMatchesDataAndCurrentCatalog(t *testing.T)
 			}
 		})
 	}
+}
+
+type queryPublicationAccountLockTestExec struct {
+	*queryPublicationMetadataTestExec
+	affectedRows int64
+	service      string
+}
+
+func (e *queryPublicationAccountLockTestExec) Service() string { return e.service }
+
+func (e *queryPublicationAccountLockTestExec) GetLastAffectedRows() int64 { return e.affectedRows }
+func (e *queryPublicationAccountLockTestExec) SetLastAffectedRows(rows int64) {
+	e.affectedRows = rows
+}
+
+func TestQueryPublicationLocksPublisherInAccountOrder(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), 4)
+	for _, publisher := range []uint32{2, 4} {
+		other := int32(6) - int32(publisher)
+		backend := &queryPublicationAccountLockTestExec{queryPublicationMetadataTestExec: &queryPublicationMetadataTestExec{t: t}}
+		backend.read = func(ctx context.Context, sql string) (ExecResult, error) {
+			account, err := defines.GetAccountId(ctx)
+			require.NoError(t, err)
+			require.Equal(t, uint32(0), account)
+			require.True(t, defines.ExactCatalogRows(ctx))
+			if strings.HasPrefix(sql, "update ") {
+				backend.SetLastAffectedRows(1)
+				return &MysqlResultSet{}, nil
+			}
+			return &MysqlResultSet{Columns: make([]Column, 1), Data: [][]any{{other}}}, nil
+		}
+		backend.init()
+		require.NoError(t, lockPublicationAccounts(ctx, backend, map[int32]*pubsub.AccountInfo{other: {Id: other}}, false, &publisher))
+		shared := fmt.Sprintf("select account_id from mo_catalog.mo_account where account_id in (%d) for share", other)
+		exclusive := pubsub.QueryPublicationPublisherLockSQL(publisher)
+		if publisher == 2 {
+			require.Equal(t, []string{exclusive, shared}, backend.executedSQLs)
+		} else {
+			require.Equal(t, []string{shared, exclusive}, backend.executedSQLs)
+		}
+	}
+}
+
+func TestQueryPublicationRestoreLocksTargetBeforeCatalogChanges(t *testing.T) {
+	ctx := trackQueryPublicationRestore(defines.AttachAccountId(t.Context(), catalog.System_Account))
+	state := queryPublicationRestoreState(ctx)
+	state.publications = []*pubsub.PubInfo{
+		{PubAccountId: 1, SubAccountsStr: "lower,higher"},
+	}
+	backend := &queryPublicationAccountLockTestExec{queryPublicationMetadataTestExec: &queryPublicationMetadataTestExec{t: t}}
+	backend.init()
+	backend.read = func(ctx context.Context, sql string) (ExecResult, error) {
+		account, err := defines.GetAccountId(ctx)
+		require.NoError(t, err)
+		require.Equal(t, uint32(catalog.System_Account), account)
+		if sql == getAccountIdNamesSql {
+			return newMrsForGetAllAccounts([][]any{
+				{int64(7), "higher", "open", uint64(1), nil},
+				{int64(2), "lower", "open", uint64(1), nil},
+				{int64(4), "target", "open", uint64(1), nil},
+			}), nil
+		}
+		require.True(t, defines.ExactCatalogRows(ctx))
+		backend.SetLastAffectedRows(1)
+		return &MysqlResultSet{Columns: make([]Column, 1), Data: [][]any{{int64(1)}}}, nil
+	}
+	restoring, err := lockQueryPublicationRestoreTarget(ctx, backend, 4)
+	require.NoError(t, err)
+	require.Equal(t, []string{
+		getAccountIdNamesSql,
+		"select account_id from mo_catalog.mo_account where account_id in (2) for share",
+		pubsub.QueryPublicationPublisherLockSQL(4),
+		"select account_id from mo_catalog.mo_account where account_id in (7) for share",
+	}, backend.executedSQLs)
+	require.True(t, defines.QueryPublicationPublisherLocked(defines.AttachAccountId(restoring, 4), 4))
+	require.False(t, defines.QueryPublicationPublisherLocked(restoring, 1))
+	require.False(t, defines.QueryPublicationPublisherLocked(restoring, 2))
+	require.False(t, defines.QueryPublicationPublisherLocked(ctx, 4))
+	again, err := lockQueryPublicationRestoreTarget(restoring, backend, 4)
+	require.NoError(t, err)
+	require.Equal(t, restoring, again)
+	require.Len(t, backend.executedSQLs, 4)
+}
+
+func TestQueryPublicationClusterRestoreLocksExistingTargetsInIDOrder(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), catalog.System_Account)
+	for _, failAt := range []uint32{0, 3} {
+		backend := &queryPublicationAccountLockTestExec{queryPublicationMetadataTestExec: &queryPublicationMetadataTestExec{t: t}}
+		backend.init()
+		backend.read = func(ctx context.Context, sql string) (ExecResult, error) {
+			require.True(t, defines.ExactCatalogRows(ctx))
+			backend.SetLastAffectedRows(1)
+			if sql == pubsub.QueryPublicationPublisherLockSQL(failAt) && failAt != 0 {
+				backend.SetLastAffectedRows(0)
+			}
+			return &MysqlResultSet{}, nil
+		}
+		restoring, err := lockQueryPublicationClusterRestore(ctx, backend, []accountRecord{
+			{accountId: 9}, {accountId: 0}, {accountId: 3},
+		}, nil, nil)
+		want := []string{pubsub.QueryPublicationPublisherLockSQL(0), pubsub.QueryPublicationPublisherLockSQL(3)}
+		if failAt == 0 {
+			require.NoError(t, err)
+			want = append(want, pubsub.QueryPublicationPublisherLockSQL(9))
+			for _, id := range []uint32{0, 3, 9} {
+				require.True(t, defines.QueryPublicationPublisherLocked(restoring, id))
+			}
+		} else {
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry))
+			require.False(t, defines.QueryPublicationPublisherLocked(restoring, 0))
+		}
+		require.Equal(t, want, backend.executedSQLs)
+	}
+}
+
+type queryPublicationLockBudget struct{ lockservice.LockService }
+
+func (queryPublicationLockBudget) GetConfig() lockservice.Config {
+	return lockservice.Config{MaxLockRowCount: 1}
+}
+
+func TestQueryPublicationAccountAllUsesExactLockChunks(t *testing.T) {
+	service := t.Name()
+	InitServerLevelVars(service)
+	setPu(service, &config.ParameterUnit{LockService: queryPublicationLockBudget{}})
+	t.Cleanup(func() { serverVarsMap.Delete(service) })
+	share := func(ids string) string {
+		return "select account_id from mo_catalog.mo_account where account_id in (" + ids + ") for share"
+	}
+	ctx := defines.AttachAccountId(t.Context(), catalog.System_Account)
+	sys, other := uint32(0), uint32(4)
+	for _, tc := range []struct {
+		name      string
+		publisher *uint32
+		expected  []string
+	}{
+		{"sys", &sys, []string{pubsub.QueryPublicationPublisherLockSQL(0), share("2"), share("6"), share("8")}},
+		{"ordinary", &other, []string{share("2"), pubsub.QueryPublicationPublisherLockSQL(4), share("6"), share("8")}},
+		{"physical", nil, []string{share("2,6,8")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := &queryPublicationAccountLockTestExec{queryPublicationMetadataTestExec: &queryPublicationMetadataTestExec{t: t}, service: service}
+			backend.init()
+			backend.read = func(ctx context.Context, sql string) (ExecResult, error) {
+				require.Equal(t, tc.publisher != nil, defines.ExactCatalogRows(ctx))
+				if strings.HasPrefix(sql, "update ") {
+					backend.SetLastAffectedRows(1)
+					return &MysqlResultSet{}, nil
+				}
+				rows := make([][]any, strings.Count(sql, ",")+1)
+				return &MysqlResultSet{Columns: make([]Column, 1), Data: rows}, nil
+			}
+			recipients := map[int32]*pubsub.AccountInfo{8: {Id: 8}, 2: {Id: 2}, 6: {Id: 6}}
+			require.NoError(t, lockPublicationAccounts(ctx, backend, recipients, true, tc.publisher))
+			require.Equal(t, tc.expected, backend.executedSQLs)
+		})
+	}
+}
+
+func TestQueryPublicationClusterRestoreLocksOnlyChangedNamesBeforeIDs(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), catalog.System_Account)
+	backend := &queryPublicationAccountLockTestExec{queryPublicationMetadataTestExec: &queryPublicationMetadataTestExec{t: t}}
+	backend.init()
+	recreated := accountRecord{accountName: "middle", accountId: 1}
+	dropped := []accountRecord{{accountName: "zebra", accountId: 7}, {accountName: "alpha", accountId: 9}}
+	current := append([]accountRecord{{accountName: "untouched_name", accountId: 4}}, dropped...)
+	check, err := getSqlForCheckTenant(ctx, recreated.accountName)
+	require.NoError(t, err)
+	names := []string{
+		fmt.Sprintf(lockMoAccountNameFormat, "alpha"),
+		fmt.Sprintf(lockMoAccountNameFormat, "middle"),
+		fmt.Sprintf(lockMoAccountNameFormat, "zebra"),
+		check,
+	}
+	for _, alreadyExists := range []bool{false, true} {
+		backend.executedSQLs = nil
+		backend.read = func(ctx context.Context, sql string) (ExecResult, error) {
+			account, err := defines.GetAccountId(ctx)
+			require.NoError(t, err)
+			require.Equal(t, uint32(catalog.System_Account), account)
+			if strings.HasPrefix(sql, "update ") {
+				backend.SetLastAffectedRows(1)
+			}
+			result := &MysqlResultSet{}
+			if sql == check && alreadyExists {
+				result.Data = [][]any{{}}
+			}
+			return result, nil
+		}
+		restoring, err := lockQueryPublicationClusterRestore(ctx, backend, current, dropped, []accountRecord{recreated})
+		if alreadyExists {
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry))
+			require.False(t, defines.QueryPublicationPublisherLocked(restoring, 4))
+			require.Equal(t, names, backend.executedSQLs)
+		} else {
+			require.NoError(t, err)
+			require.True(t, defines.QueryPublicationPublisherLocked(restoring, 4))
+			require.Equal(t, append(names,
+				pubsub.QueryPublicationPublisherLockSQL(4),
+				pubsub.QueryPublicationPublisherLockSQL(7),
+				pubsub.QueryPublicationPublisherLockSQL(9)), backend.executedSQLs)
+		}
+	}
+}
+
+func TestPITRRestoreReservesPhysicalPublicationRecipients(t *testing.T) {
+	ctx := trackQueryPublicationRestore(defines.AttachAccountId(t.Context(), 4))
+	const ts int64 = 1234
+	target := uint32(4)
+	historical := getAllPubInfoSql + " {MO_TS = 1234} where true and account_id = 4 and database_name = 'publishdb'"
+	backend := &queryPublicationAccountLockTestExec{queryPublicationMetadataTestExec: &queryPublicationMetadataTestExec{t: t}}
+	backend.init()
+	backend.read = func(ctx context.Context, sql string) (ExecResult, error) {
+		switch sql {
+		case historical:
+			return &MysqlResultSet{Columns: make([]Column, 12), Data: [][]any{
+				{int64(4), "owner", "export", "publishdb", uint64(11), "*", "lower", "2026-12-01", nil, uint64(1), uint64(2), "saved"},
+			}}, nil
+		case getAccountIdNamesSql:
+			return newMrsForGetAllAccounts([][]any{
+				{int64(2), "lower", "open", uint64(1), nil},
+				{int64(4), "owner", "open", uint64(1), nil},
+			}), nil
+		case "select account_id from mo_catalog.mo_account where account_id in (2) for share":
+			require.True(t, defines.ExactCatalogRows(ctx))
+			return &MysqlResultSet{Data: [][]any{{int64(2)}}}, nil
+		default:
+			require.Equal(t, pubsub.QueryPublicationPublisherLockSQL(4), sql)
+			backend.SetLastAffectedRows(1)
+			return &MysqlResultSet{}, nil
+		}
+	}
+	require.NoError(t, loadPublicationRestoreDependencies(ctx, backend, ts, &target, "publishdb", true))
+	state := queryPublicationRestoreState(ctx)
+	require.Len(t, state.physicalPITR["publishdb"], 1)
+	require.Equal(t, "export", state.physicalPITR["publishdb"][0].PubName)
+	require.Empty(t, state.needed)
+	restoring, err := lockQueryPublicationRestoreTarget(ctx, backend, target)
+	require.NoError(t, err)
+	require.NoError(t, replayScopedQueryPublications(restoring, backend, target))
+	require.Equal(t, []string{
+		historical, getAccountIdNamesSql,
+		"select account_id from mo_catalog.mo_account where account_id in (2) for share",
+		pubsub.QueryPublicationPublisherLockSQL(4),
+	}, backend.executedSQLs)
 }

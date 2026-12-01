@@ -71,9 +71,6 @@ const (
 	restoreTableDataByTsFmt = "create table %s clone %s {MO_TS = %d }"
 	//restoreTableDataByTsFmt = "insert into %s SELECT * FROM %s {MO_TS = %d }"
 
-	restoreTableDataByNameFmt = "create table %s clone %s {SNAPSHOT = %s}"
-	//restoreTableDataByNameFmt = "insert into %s SELECT * FROM %s {SNAPSHOT = %s}"
-
 	getPastAccountsFmt = "select account_id, account_name, admin_name, comments from mo_catalog.mo_account {MO_TS = %d } ORDER BY account_id ASC;"
 
 	getCurrentExistsAccountsFmt = "select account_id, account_name from mo_catalog.mo_account;"
@@ -146,12 +143,6 @@ var (
 func restoreTableDataByTsSQL(dbName, tableName string, snapshotTS int64) string {
 	qualifiedName := qualifiedTableName(dbName, tableName)
 	return fmt.Sprintf(restoreTableDataByTsFmt, qualifiedName, qualifiedName, snapshotTS)
-}
-
-func restoreTableDataByNameSQL(dbName, tableName, snapshotName string) string {
-	qualifiedName := qualifiedTableName(dbName, tableName)
-	return fmt.Sprintf(restoreTableDataByNameFmt,
-		qualifiedName, qualifiedName, escapeSQLString(snapshotName))
 }
 
 func showCreateTableSQL(dbName, tableName string) string {
@@ -696,7 +687,7 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		if stmt.Level != tree.RESTORELEVELCLUSTER {
 			owner = &restoreAccount
 		}
-		if err = loadQueryPublicationRestoreDependencies(ctx, bh, snapshot.ts, owner, dbName); err != nil {
+		if err = loadPublicationRestoreDependencies(ctx, bh, snapshot.ts, owner, dbName, false); err != nil {
 			return stats, err
 		}
 	}
@@ -722,6 +713,12 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		}
 		markMongoDBAccountForRetirement(&retiredMongoDBAccountIDs, toAccountId)
 		return
+	}
+
+	if stmt.Level == tree.RESTORELEVELDATABASE || stmt.Level == tree.RESTORELEVELACCOUNT {
+		if ctx, err = lockQueryPublicationRestoreTarget(ctx, bh, toAccountId); err != nil {
+			return stats, err
+		}
 	}
 
 	ownershipCtx, err := prepareRestoreOwnership(ctx, bh, snapshot.ts, restoreAccount, toAccountId, dbName, tblName)
@@ -1713,7 +1710,10 @@ func recreateTable(
 		}
 		getLogger(sid).Debug(fmt.Sprintf("[%s] insert select table: %v, cost: %v", snapshotName, tblInfo.tblName, time.Since(beginTime)))
 	} else {
-		insertIntoSql := restoreTableDataByNameSQL(tblInfo.dbName, tblInfo.tblName, snapshotName)
+		// The restore already authorized the snapshot and resolved its source
+		// tenant. Looking up its name again in a recreated tenant would consult
+		// that tenant's unrelated snapshot catalog.
+		insertIntoSql := restoreTableDataByTsSQL(tblInfo.dbName, tblInfo.tblName, snapshotTs)
 		beginTime := time.Now()
 		getLogger(sid).Debug(fmt.Sprintf("[%s] start to insert select table: %v, insert sql: %s", snapshotName, tblInfo.tblName, insertIntoSql))
 		if err = bh.ExecRestore(ctx, insertIntoSql, restoreAccount, toAccountId); err != nil {
@@ -2754,6 +2754,11 @@ func restoreToCluster(ctx context.Context,
 		}
 	}
 
+	// Hold every existing target before any account or database is modified.
+	if ctx, err = lockQueryPublicationClusterRestore(ctx, bh, currentExistsAccount, toDropAccount, dropedAccounts); err != nil {
+		return err
+	}
+
 	// drop account
 	for _, account := range toDropAccount {
 		getLogger(ses.GetService()).Debug(fmt.Sprintf("[%s] start to drop account: %v, account id: %d", snapshotName, account.accountName, account.accountId))
@@ -2899,7 +2904,7 @@ func restoreToAccountUsingCluster(
 
 	if destAccount == "" || destAccount == srcAccount {
 		historicalAccount := uint32(ar.accountId)
-		if err = loadQueryPublicationRestoreDependencies(ctx, bh, snapshotTs, &historicalAccount, ""); err != nil {
+		if err = loadPublicationRestoreDependencies(ctx, bh, snapshotTs, &historicalAccount, "", false); err != nil {
 			return err
 		}
 	}
@@ -2946,7 +2951,7 @@ func createDroppedAccount(ctx context.Context, ses *Session, bh BackgroundExec, 
 	defer func() {
 		bh.SetRestore(true)
 	}()
-	err = InitGeneralTenant(ctx, bh, ses, stmt)
+	err = initGeneralTenant(ctx, bh, ses, stmt, true)
 	if err != nil {
 		return
 	}
@@ -3007,6 +3012,11 @@ func restoreAccountUsingClusterSnapshotToNew(ctx context.Context,
 
 	getLogger(ses.GetService()).Debug(fmt.Sprintf("[%s] start to restore dropped account: %v, account id: %d to new account id: %d, restore timestamp: %d", snapshotName, account.accountName, account.accountId, toAccountId, snapshotTs))
 	fromAccount := account.accountId
+	if isNeedToCleanToDatabase && !isRestoreCluster {
+		if ctx, err = lockQueryPublicationRestoreTarget(ctx, bh, uint32(toAccountId)); err != nil {
+			return err
+		}
+	}
 	ownershipCtx, err := prepareRestoreOwnership(ctx, bh, snapshotTs, uint32(fromAccount), uint32(toAccountId), "", "")
 	if err != nil {
 		return err
@@ -3343,12 +3353,6 @@ func restorePubsWithSnapshotName(
 	restoreTs int64,
 ) (err error) {
 	getLogger(sid).Debug(fmt.Sprintf("[%s] start to restorePub, restore timestamp %d", snapshotName, restoreTs))
-
-	if back, ok := bh.(*backExec); ok && back.backSes.GetTxnHandler().GetTxn() == nil {
-		if err = bh.Exec(ctx, "begin;"); err != nil {
-			return err
-		}
-	}
 
 	var pubInfos []*pubsub.PubInfo
 	if pubInfos, err = getAllPubInfosBySnapshotName(ctx, bh, snapshotName, restoreTs); err != nil {

@@ -26,6 +26,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -1041,7 +1042,7 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 
 			if fromAccount == accountName {
 				source := uint32(accountRecord.accountId)
-				if rtnErr = loadQueryPublicationRestoreDependencies(ctx, bh, ts, &source, ""); rtnErr != nil {
+				if rtnErr = loadPublicationRestoreDependencies(ctx, bh, ts, &source, "", false); rtnErr != nil {
 					return rtnErr
 				}
 			}
@@ -1099,7 +1100,7 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		if restoreLevel != tree.RESTORELEVELCLUSTER {
 			owner = &tenantInfo.TenantID
 		}
-		if err = loadQueryPublicationRestoreDependencies(ctx, bh, ts, owner, dbName); err != nil {
+		if err = loadPublicationRestoreDependencies(ctx, bh, ts, owner, dbName, restoreLevel != tree.RESTORELEVELCLUSTER); err != nil {
 			return stats, err
 		}
 	}
@@ -1113,6 +1114,12 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 	}
 	if err = preflightRestorePitrEntry(ctx, ses.GetService(), bh, pitrName, ts, restoreLevel, dbName, tenantInfo.TenantID); err != nil {
 		return stats, err
+	}
+
+	if restoreLevel == tree.RESTORELEVELDATABASE || restoreLevel == tree.RESTORELEVELACCOUNT {
+		if ctx, err = lockQueryPublicationRestoreTarget(ctx, bh, tenantInfo.TenantID); err != nil {
+			return stats, err
+		}
 	}
 
 	var partialPrivileges *partialRestorePrivileges
@@ -2459,25 +2466,29 @@ func createPubByPitr(
 	dbName string,
 	toAccountId uint32,
 	ts int64) (err error) {
-	// read pub info from mo_pubs
-	sql, err := historicalPublicationProjection(ctx, bh, getPubInfoWithPitr(ts, toAccountId, dbName), ts)
-	if err != nil {
-		return err
-	}
-	getLogger(sid).Info(fmt.Sprintf("[%s] create pub: get pub info sql: %s", pitrName, sql))
+	var pubInfos []*pubsub.PubInfo
+	if state := queryPublicationRestoreState(ctx); state != nil && state.physicalPITR != nil {
+		pubInfos = state.physicalPITR[dbName]
+	} else {
+		// Standalone callers have no restore state or preloaded grants.
+		sql, err := historicalPublicationProjection(ctx, bh, getPubInfoWithPitr(ts, toAccountId, dbName), ts)
+		if err != nil {
+			return err
+		}
+		getLogger(sid).Info(fmt.Sprintf("[%s] create pub: get pub info sql: %s", pitrName, sql))
 
-	bh.ClearExecResultSet()
-	if err = bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account), sql); err != nil {
-		return
-	}
-
-	erArray, err := getResultSet(ctx, bh)
-	if err != nil {
-		return
-	}
-	pubInfos, err := extractPubInfosFromExecResult(ctx, erArray)
-	if err != nil {
-		return err
+		bh.ClearExecResultSet()
+		if err := bh.Exec(defines.AttachAccountId(ctx, catalog.System_Account), sql); err != nil {
+			return err
+		}
+		erArray, err := getResultSet(ctx, bh)
+		if err != nil {
+			return err
+		}
+		pubInfos, err = extractPubInfosFromExecResult(ctx, erArray)
+		if err != nil {
+			return err
+		}
 	}
 
 	for _, pub := range pubInfos {

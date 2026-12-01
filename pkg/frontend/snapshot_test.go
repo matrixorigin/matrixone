@@ -648,10 +648,9 @@ func restoreTestExecutedSQLContains(bh *backgroundExecTest, needle string) bool 
 
 func TestRestoreSQLQuotesEmbeddedBackticks(t *testing.T) {
 	const (
-		dbName       = "db`name"
-		tableName    = "table`name"
-		viewName     = "view`name"
-		snapshotName = "snapshot'name"
+		dbName    = "db`name"
+		tableName = "table`name"
+		viewName  = "view`name"
 	)
 	qualifiedName := "`db``name`.`table``name`"
 
@@ -664,9 +663,6 @@ func TestRestoreSQLQuotesEmbeddedBackticks(t *testing.T) {
 	require.Equal(t,
 		"create table "+qualifiedName+" clone "+qualifiedName+" {MO_TS = 123 }",
 		restoreTableDataByTsSQL(dbName, tableName, 123))
-	require.Equal(t,
-		"create table "+qualifiedName+" clone "+qualifiedName+" {SNAPSHOT = 'snapshot\\'name'}",
-		restoreTableDataByNameSQL(dbName, tableName, snapshotName))
 }
 
 func Test_fkTablesTopoSortWithTS(t *testing.T) {
@@ -2098,6 +2094,7 @@ type queryPublicationSnapshotExecutor struct {
 	*backgroundExecTest
 	t              *testing.T
 	source, target uint32
+	restoreCalls   int
 }
 
 func (b *queryPublicationSnapshotExecutor) Exec(ctx context.Context, sql string) error {
@@ -2112,6 +2109,9 @@ func (b *queryPublicationSnapshotExecutor) ExecRestore(ctx context.Context, sql 
 	b.t.Helper()
 	require.Equal(b.t, b.source, source)
 	require.Equal(b.t, b.target, target)
+	require.Contains(b.t, sql, "{MO_TS = 42 }")
+	require.NotContains(b.t, sql, "SNAPSHOT")
+	b.restoreCalls++
 	return b.backgroundExecTest.ExecRestore(ctx, sql, source, target)
 }
 
@@ -2121,14 +2121,15 @@ func TestQueryPublicationSnapshotRestoreUsesHistoricalSource(t *testing.T) {
 	for _, target := range []uint32{17, 29} {
 		background := &backgroundExecTest{}
 		background.init()
-		bh := &queryPublicationSnapshotExecutor{background, t, 17, target}
+		bh := &queryPublicationSnapshotExecutor{backgroundExecTest: background, t: t, source: 17, target: target}
 		accountTables := map[string]*tableInfo{"app.parent": tbl}
 		err := restoreTablesWithFk(ctx, "", bh, "sp", []string{"app.parent"}, accountTables, 17, target, 42)
 		require.NoError(t, err)
-		expected := restoreTableDataByTsSQL("app", "parent", 42)
-		if target != 17 {
-			expected = restoreTableDataByNameSQL("app", "parent", "sp")
+		require.True(t, restoreTestExecutedSQLContains(background, restoreTableDataByTsSQL("app", "parent", 42)))
+		if target == 17 {
+			require.Zero(t, bh.restoreCalls)
+		} else {
+			require.Equal(t, 1, bh.restoreCalls)
 		}
-		require.True(t, restoreTestExecutedSQLContains(background, expected))
 	}
 }

@@ -27,3 +27,17 @@ func WithExactCatalogRows(ctx context.Context) context.Context {
 func ExactCatalogRows(ctx context.Context) bool {
 	return ctx != nil && ctx.Value(exactCatalogRowsKey{}) == true
 }
+
+type queryPublicationPublisherLocksKey struct{}
+
+// WithQueryPublicationPublisherLocks records the publisher rows already written
+// by a restore transaction. Nested database DDL must reuse these writes.
+func WithQueryPublicationPublisherLocks(ctx context.Context, accounts map[uint32]struct{}) context.Context {
+	return context.WithValue(ctx, queryPublicationPublisherLocksKey{}, accounts)
+}
+
+func QueryPublicationPublisherLocked(ctx context.Context, account uint32) bool {
+	accounts, _ := ctx.Value(queryPublicationPublisherLocksKey{}).(map[uint32]struct{})
+	_, held := accounts[account]
+	return held
+}

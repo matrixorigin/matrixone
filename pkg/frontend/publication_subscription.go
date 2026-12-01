@@ -301,7 +301,12 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 	}
 
 	pubName := string(cp.Name)
-	if err = lockPublicationTargetAccounts(ctx, bh, subAccounts, cp.AccountsSet.All); err != nil {
+	var queryPublisher *uint32
+	if cp.Query != nil && replay == nil {
+		queryPublisher = &accountId
+	}
+	lockAllRecipients := cp.AccountsSet.All && queryPublicationRestoreState(ctx) == nil
+	if err = lockPublicationAccounts(ctx, bh, subAccounts, lockAllRecipients, queryPublisher); err != nil {
 		return err
 	}
 	if cp.Query != nil && cp.IfNotExists {
@@ -2498,7 +2503,14 @@ func insertMoSubs(ctx context.Context, bh BackgroundExec, subInfo *pubsub.SubInf
 // Keep the resolved subscriber IDs alive through catalog fanout. A name can be
 // dropped and recreated between target selection and the mo_subs insert.
 func lockPublicationTargetAccounts(ctx context.Context, bh BackgroundExec, targets map[int32]*pubsub.AccountInfo, all bool) error {
-	if len(targets) == 0 {
+	return lockPublicationAccounts(ctx, bh, targets, all, nil)
+}
+
+// Query registration inserts its publisher write into the same account-ID
+// ordering as subscriber shared locks. Reciprocal publications must not each
+// take a shared lock before trying to acquire the other's publisher row.
+func lockPublicationAccounts(ctx context.Context, bh BackgroundExec, targets map[int32]*pubsub.AccountInfo, all bool, publisher *uint32) error {
+	if len(targets) == 0 && publisher == nil {
 		return nil
 	}
 	ids := make([]int32, 0, len(targets))
@@ -2508,33 +2520,49 @@ func lockPublicationTargetAccounts(ctx context.Context, bh BackgroundExec, targe
 	slices.Sort(ids)
 	ctx = defines.AttachAccountId(ctx, catalog.System_Account)
 	batchSize := len(ids)
-	// For named recipients the locking read must stay on the specified keys.
-	// Size each IN list to fit one lock request and hold all chunks until commit.
-	if !all {
+	// Named recipients and QUERY grants must stay on the specified keys.
+	// A range upgrade for QUERY could conflict with its own publisher write.
+	if !all || publisher != nil {
 		ctx = defines.WithExactCatalogRows(ctx)
 		if pu := getPuIfPresent(bh.Service()); pu != nil && pu.LockService != nil {
 			batchSize = int(pu.LockService.GetConfig().MaxLockRowCount)
 		}
 	}
-	for chunk := range slices.Chunk(ids, batchSize) {
-		bh.ClearExecResultSet()
-		sql := "select account_id from mo_catalog.mo_account where account_id in (" + pubsub.JoinAccountIds(chunk) + ") for share"
-		if err := bh.Exec(ctx, sql); err != nil {
-			return err
+	lockTargets := func(ids []int32) error {
+		if len(ids) == 0 {
+			return nil
 		}
-		rs, err := getResultSet(ctx, bh)
-		if err != nil {
-			return err
+		for chunk := range slices.Chunk(ids, batchSize) {
+			bh.ClearExecResultSet()
+			sql := "select account_id from mo_catalog.mo_account where account_id in (" + pubsub.JoinAccountIds(chunk) + ") for share"
+			if err := bh.Exec(ctx, sql); err != nil {
+				return err
+			}
+			rs, err := getResultSet(ctx, bh)
+			if err != nil {
+				return err
+			}
+			var n uint64
+			for _, r := range rs {
+				n += r.GetRowCount()
+			}
+			if n != uint64(len(chunk)) {
+				return moerr.NewTxnNeedRetry(ctx)
+			}
 		}
-		var n uint64
-		for _, r := range rs {
-			n += r.GetRowCount()
-		}
-		if n != uint64(len(chunk)) {
-			return moerr.NewTxnNeedRetry(ctx)
-		}
+		return nil
 	}
-	return nil
+	if publisher == nil {
+		return lockTargets(ids)
+	}
+	split, _ := slices.BinarySearch(ids, int32(*publisher))
+	if err := lockTargets(ids[:split]); err != nil {
+		return err
+	}
+	if err := lockQueryPublicationPublisher(ctx, bh, *publisher); err != nil {
+		return err
+	}
+	return lockTargets(ids[split:])
 }
 
 func batchInsertMoSubs(

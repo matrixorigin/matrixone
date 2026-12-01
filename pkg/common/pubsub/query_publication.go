@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"strings"
 
@@ -36,6 +37,14 @@ const (
 	// Bound allocation and parser work on a definition loaded from the catalog.
 	MaxQueryPublicationDefinitionBytes = 64 << 10
 )
+
+// QueryPublicationPublisherLockSQL writes the publisher's existing account
+// row. A point lock serializes pessimistic transactions. The update also
+// supplies a write conflict under optimistic isolation, even before the
+// publisher has any publication rows. No account metadata value changes.
+func QueryPublicationPublisherLockSQL(account uint32) string {
+	return fmt.Sprintf("update mo_catalog.mo_account set comments=comments where account_id=%d", account)
+}
 
 type QueryPublicationColumn struct {
 	Name     string

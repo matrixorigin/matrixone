@@ -172,15 +172,14 @@ func (s *Scope) DropDatabase(c *Compile) error {
 		}
 	}
 
-	if err = lockMoDatabase(c, dbName, lock.LockMode_Exclusive); err != nil {
-		return err
-	}
-
 	protectQueryPublication := sourceDatabaseID != 0 && !slices.Contains(sysDatabases, dbName)
 	if protectQueryPublication {
-		if err = c.lockDataBranchLineageOwnerPublication(); err != nil {
+		if err = c.lockQueryPublicationPublisher(accountId); err != nil {
 			return err
 		}
+	}
+	if err = lockMoDatabase(c, dbName, lock.LockMode_Exclusive); err != nil {
+		return err
 	}
 
 	// Refresh after acquiring the database lock and publication barrier.
@@ -637,6 +636,14 @@ func (s *Scope) AlterTableInplace(c *Compile) error {
 	}
 	//added fk in this alter table statement
 	newAddedFkNames := make(map[string]bool)
+
+	protectQueryPublication := changesQueryPublicationSourceIdentity(qry.Actions) &&
+		queryPublicationDependencySource(dbName, tblName, qry.TableDef)
+	if protectQueryPublication {
+		if err := c.lockQueryPublicationSource(); err != nil {
+			return err
+		}
+	}
 
 	if c.proc.GetTxnOperator().Txn().IsPessimistic() {
 		var retryErr error
@@ -1297,8 +1304,10 @@ func (s *Scope) AlterTableInplace(c *Compile) error {
 	}
 	if hasDefReplace || renamed {
 		oldDefinition := rel.GetTableDef(c.proc.Ctx)
-		if err := c.prepareQueryPublicationDependencyUpdate(dbName, tblName, oldDefinition); err != nil {
-			return err
+		if protectQueryPublication {
+			if err := c.refreshQueryPublicationDependencySnapshot(); err != nil {
+				return err
+			}
 		}
 		if err := c.updateQueryPublicationDependencies(dbName, tblName, oldDefinition, qry.GetCopyTableDef(), nil, renamed); err != nil {
 			return err
@@ -3478,6 +3487,13 @@ func (s *Scope) TruncateTable(c *Compile) error {
 		return nil
 	}
 
+	protectQueryPublication := queryPublicationDependencySource(db, table, rel.GetTableDef(c.proc.Ctx))
+	if protectQueryPublication {
+		if err := c.lockQueryPublicationPublisher(accountID); err != nil {
+			return err
+		}
+	}
+
 	if c.proc.GetTxnOperator().Txn().IsPessimistic() {
 		if err := lockMoDatabase(c, db, lock.LockMode_Shared); err != nil {
 			return err
@@ -3507,8 +3523,10 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	// delete from tables => truncate, need keep increment value
 	// Get logicalId from tableDef and pass it when creating the new table
 	tableDef := rel.GetTableDef(c.proc.Ctx)
-	if err := c.prepareQueryPublicationDependencyUpdate(db, table, tableDef); err != nil {
-		return err
+	if protectQueryPublication {
+		if err := c.refreshQueryPublicationDependencySnapshot(); err != nil {
+			return err
+		}
 	}
 	oldLogicalId := tableDef.GetLogicalId()
 	dropOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().WithIgnoreCheckExperimental()

@@ -40,21 +40,52 @@ func queryPublicationDependencySource(database, name string, old *plan.TableDef)
 		!slices.Contains(sysDatabases, database)
 }
 
-// Source DDL and registration write the same stable row in their owning
-// transactions. COPY already acquires it as part of lineage maintenance.
-func (c *Compile) prepareQueryPublicationDependencyUpdate(database, name string, old *plan.TableDef) error {
-	if !queryPublicationDependencySource(database, name, old) {
+func (c *Compile) lockQueryPublicationPublisher(account uint32) error {
+	ctx := c.proc.Ctx
+	if defines.QueryPublicationPublisherLocked(ctx, account) {
 		return nil
 	}
-	if err := c.lockDataBranchLineageOwnerPublication(); err != nil {
+	c.proc.Ctx = defines.WithExactCatalogRows(ctx)
+	defer func() { c.proc.Ctx = ctx }()
+	result, err := c.runSqlWithResultAndOptions(pubsub.QueryPublicationPublisherLockSQL(account),
+		int32(catalog.System_Account), executor.StatementOption{}.WithDisableLog())
+	if err != nil {
 		return err
 	}
+	defer result.Close()
+	if result.AffectedRows != 1 {
+		return moerr.NewTxnNeedRetry(ctx)
+	}
+	return nil
+}
+
+// Source DDL locks the publisher first, as DROP ACCOUNT already locks this
+// row before entering its database and relation DDL.
+func (c *Compile) lockQueryPublicationSource() error {
+	account, err := defines.GetAccountId(c.proc.Ctx)
+	if err != nil {
+		return err
+	}
+	return c.lockQueryPublicationPublisher(account)
+}
+
+func (c *Compile) refreshQueryPublicationDependencySnapshot() error {
 	txn := c.proc.GetTxnOperator().Txn()
 	if shouldAdvanceAlterDataBranchLineageSnapshot(txn.IsPessimistic(), txn.IsRCIsolation()) {
 		_, err := c.advanceAlterDataBranchLineageSnapshot()
 		return err
 	}
 	return nil
+}
+
+func changesQueryPublicationSourceIdentity(actions []*plan.AlterTable_Action) bool {
+	for _, action := range actions {
+		switch action.GetAction().(type) {
+		case *plan.AlterTable_Action_AlterName, *plan.AlterTable_Action_AlterRenameColumn, *plan.AlterTable_Action_AlterReplaceDef:
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Compile) updateQueryPublicationDependencies(database, name string, old, replacement *plan.TableDef, mapping map[uint64]*plan.ColDef, renamed bool) error {

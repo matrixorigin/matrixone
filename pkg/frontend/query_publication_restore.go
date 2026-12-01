@@ -14,6 +14,7 @@ package frontend
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -84,6 +85,7 @@ type queryPublicationRestore struct {
 	needed       map[queryPublicationRestoreSource]struct{}
 	recreated    map[queryPublicationRestoreTarget]uint64
 	publications []*pubsub.PubInfo
+	physicalPITR map[string][]*pubsub.PubInfo
 	ts           int64
 }
 
@@ -98,29 +100,121 @@ func queryPublicationRestoreState(ctx context.Context) *queryPublicationRestore 
 	return state
 }
 
-// Only publications eligible for this restore request influence identity
-// capture. A catalog without QUERY has no additional per-table work.
-func loadQueryPublicationRestoreDependencies(
-	ctx context.Context, bh BackgroundExec, ts int64, sourceAccount *uint32, dbName string,
+// A single-account restore can replay QUERY grants after taking its publisher
+// row. Reserve the historical recipients first or after the publisher in the
+// same account-ID order as CREATE PUBLICATION.
+func lockQueryPublicationRestoreTarget(ctx context.Context, bh BackgroundExec, target uint32) (context.Context, error) {
+	if defines.QueryPublicationPublisherLocked(ctx, target) {
+		return ctx, nil
+	}
+	var subscribers map[int32]*pubsub.AccountInfo
+	if state := queryPublicationRestoreState(ctx); state != nil && len(state.publications) != 0 {
+		accountIDs, names, err := getAccounts(ctx, bh, false)
+		if err != nil {
+			return ctx, err
+		}
+		subscribers = make(map[int32]*pubsub.AccountInfo)
+		for _, pub := range state.publications {
+			if strings.EqualFold(pub.SubAccountsStr, pubsub.AccountAll) {
+				subscribers = accountIDs
+				break
+			}
+			for _, name := range pub.GetSubAccountNames() {
+				if account := names[name]; account != nil {
+					subscribers[account.Id] = account
+				}
+			}
+		}
+		delete(subscribers, int32(target))
+	}
+	if err := lockPublicationAccounts(ctx, bh, subscribers, false, &target); err != nil {
+		return ctx, err
+	}
+	return defines.WithQueryPublicationPublisherLocks(ctx, map[uint32]struct{}{target: {}}), nil
+}
+
+// Lock every existing account that cluster restore will drop or overwrite.
+// Newly restored accounts have no externally visible row until this commits.
+func lockQueryPublicationClusterRestore(ctx context.Context, bh BackgroundExec, accounts, dropping, recreating []accountRecord) (context.Context, error) {
+	system := defines.AttachAccountId(ctx, catalog.System_Account)
+	// CREATE, DROP and ALTER ACCOUNT acquire the name lock before touching
+	// mo_account. Reserve only the names whose lifecycle this restore changes.
+	names := make([]string, 0, len(dropping)+len(recreating))
+	for _, account := range dropping {
+		names = append(names, account.accountName)
+	}
+	for _, account := range recreating {
+		names = append(names, account.accountName)
+	}
+	slices.Sort(names)
+	for _, name := range slices.Compact(names) {
+		sql, err := getSqlForLockMoAccountNameFormat(system, name)
+		if err != nil {
+			return ctx, err
+		}
+		bh.ClearExecResultSet()
+		if err := bh.Exec(system, sql); err != nil {
+			return ctx, err
+		}
+	}
+	for _, account := range recreating {
+		exists, err := checkTenantExistsOrNot(system, bh, account.accountName)
+		if err != nil {
+			return ctx, err
+		}
+		if exists {
+			return ctx, moerr.NewTxnNeedRetry(ctx)
+		}
+	}
+
+	ids := make([]uint32, 0, len(accounts))
+	for _, account := range accounts {
+		ids = append(ids, uint32(account.accountId))
+	}
+	slices.Sort(ids)
+	held := make(map[uint32]struct{}, len(ids))
+	for _, id := range ids {
+		if err := lockQueryPublicationPublisher(ctx, bh, id); err != nil {
+			return ctx, err
+		}
+		held[id] = struct{}{}
+	}
+	return defines.WithQueryPublicationPublisherLocks(ctx, held), nil
+}
+
+// Capture the publications eligible to replay, and prove table identities only
+// for QUERY. In-place PITR also replays database-scoped physical grants.
+func loadPublicationRestoreDependencies(
+	ctx context.Context, bh BackgroundExec, ts int64, sourceAccount *uint32, dbName string, replayPhysical bool,
 ) error {
 	state := queryPublicationRestoreState(ctx)
 	state.ts = ts
-	scope, definition := publicationCatalogColumns(ctx, bh, ts)
-	if scope == "" && definition == "" {
-		return nil
+	sql := getAllPubInfoSql + fmt.Sprintf(" {MO_TS = %d} where true", ts)
+	if replayPhysical {
+		state.physicalPITR = make(map[string][]*pubsub.PubInfo)
+	} else {
+		scope, definition := publicationCatalogColumns(ctx, bh, ts)
+		if scope == "" && definition == "" {
+			return nil
+		}
+		if scope != "scope_kind" || definition != "query_definition" {
+			return moerr.NewInvalidInput(ctx, "historical query publication catalog is incomplete")
+		}
+		sql += " and (scope_kind != 0 or query_definition is not null)"
 	}
-	if scope != "scope_kind" || definition != "query_definition" {
-		return moerr.NewInvalidInput(ctx, "historical query publication catalog is incomplete")
-	}
-	sql := getAllPubInfoSql + fmt.Sprintf(" {MO_TS = %d} where (scope_kind != 0 or query_definition is not null)", ts)
 	if sourceAccount != nil {
 		sql += fmt.Sprintf(" and account_id = %d", *sourceAccount)
 	}
 	if dbName != "" {
 		sql += " and database_name = " + sqlquote.String(dbName)
+	} else if replayPhysical {
+		sql += " and database_name != " + sqlquote.String(pubsub.TableAll)
 	}
 	sys := defines.AttachAccountId(ctx, catalog.System_Account)
-	projected := publicationCatalogProjection(ctx, bh, sql, ts)
+	projected, err := historicalPublicationProjection(ctx, bh, sql, ts)
+	if err != nil {
+		return err
+	}
 	bh.ClearExecResultSet()
 	if err := bh.Exec(sys, projected); err != nil {
 		return err
@@ -133,11 +227,19 @@ func loadQueryPublicationRestoreDependencies(
 	if err != nil {
 		return err
 	}
-	state.publications = publications
+	state.publications = publications[:0]
 	for _, pub := range publications {
 		if pub.InvalidScope {
 			return moerr.NewInvalidInputf(ctx, "cannot restore publication %s with invalid scope", pub.PubName)
 		}
+		if !pub.IsQuery() {
+			if replayPhysical && !needSkipDb(pub.DbName) {
+				state.publications = append(state.publications, pub)
+				state.physicalPITR[pub.DbName] = append(state.physicalPITR[pub.DbName], pub)
+			}
+			continue
+		}
+		state.publications = append(state.publications, pub)
 		definition, err := pubsub.DecodeQueryPublication(pub.QueryDefinition)
 		if err != nil {
 			return err
@@ -158,6 +260,9 @@ func replayScopedQueryPublications(ctx context.Context, bh BackgroundExec, targe
 		return nil
 	}
 	for _, pub := range state.publications {
+		if !pub.IsQuery() {
+			continue
+		}
 		targetCtx := defines.AttachAccount(ctx, target, pub.Creator, pub.Owner)
 		if err := replayQueryPublication(targetCtx, bh, pub, state.ts); err != nil {
 			return err

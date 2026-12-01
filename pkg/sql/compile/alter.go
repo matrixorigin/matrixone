@@ -1180,6 +1180,12 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 	lineageCloneTS := int64(0)
 	lineageTxnOp := c.proc.GetTxnOperator()
 
+	if queryPublicationDependencySource(dbName, tblName, qry.TableDef) {
+		if err = c.lockQueryPublicationPublisher(accountId); err != nil {
+			return err
+		}
+	}
+
 	if lineageTxnOp.Txn().IsPessimistic() {
 		var retryErr error
 		// 0. lock origin database metadata in catalog
@@ -1249,19 +1255,16 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 			return retryErr
 		}
 	}
-	// The stable row exists before any owner or query publication. Creation
-	// crosses the same write barrier before reading source metadata and keeps
-	// the write until registration commits. Pessimistic transactions wait; an
-	// optimistic write-write loser retries the whole statement.
+	// Snapshot and PITR owners use the existing lineage barrier. Query
+	// publication registration uses only the publisher's catalog row.
 	if err = c.lockDataBranchLineageOwnerPublication(); err != nil {
 		return err
 	}
 	if shouldAdvanceAlterDataBranchLineageSnapshot(
 		lineageTxnOp.Txn().IsPessimistic(), lineageTxnOp.Txn().IsRCIsolation(),
 	) {
-		// Under RC, refresh after acquiring both the source metadata locks
-		// and the publication barrier. A publication or lineage owner that
-		// committed before either acquisition is visible to both probes.
+		// Refresh after the source locks and both applicable write barriers
+		// so the lineage and publication probes can see prior registrations.
 		if lineageCloneTS, err = c.advanceAlterDataBranchLineageSnapshot(); err != nil {
 			return err
 		}

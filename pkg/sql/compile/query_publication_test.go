@@ -15,15 +15,19 @@
 package compile
 
 import (
+	"context"
 	"errors"
 	"testing"
 
 	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	executor_test "github.com/matrixorigin/matrixone/pkg/util/executor/test"
 	"github.com/stretchr/testify/require"
 )
 
@@ -81,7 +85,7 @@ func TestQueryPublicationDependencyUpdateSkipsSystemUpgradeTables(t *testing.T) 
 			// No process or catalog exists. A lookup here would require the
 			// new columns before these historical upgrades install them.
 			var c Compile
-			require.NoError(t, c.prepareQueryPublicationDependencyUpdate(table.db, table.name, def))
+			require.False(t, queryPublicationDependencySource(table.db, table.name, def))
 			require.NoError(t, c.updateQueryPublicationDependencies(table.db, table.name, def, nil, nil, true))
 		})
 	}
@@ -107,4 +111,60 @@ func TestDropDatabaseChecksCurrentQueryPublicationIdentity(t *testing.T) {
 		backend.errs[probe] = failure
 		require.ErrorIs(t, c.checkQueryPublicationBeforeDropDatabase(4, 18, "source"), failure)
 	})
+}
+
+func TestQueryPublicationDDLPublisherLockUsesOneExactRow(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	backend := executor_test.NewMockSQLExecutor(ctrl)
+	c := newAlterCopyPrecheckCompile(t, ctrl, backend)
+	original := c.proc.Ctx
+	for _, tc := range []struct {
+		account uint32
+		query   string
+		rows    uint64
+	}{
+		{30, "update mo_catalog.mo_account set comments=comments where account_id=30", 1},
+		{31, "update mo_catalog.mo_account set comments=comments where account_id=31", 1},
+		{32, "update mo_catalog.mo_account set comments=comments where account_id=32", 0},
+	} {
+		backend.EXPECT().Exec(gomock.Any(), tc.query, gomock.Any()).
+			DoAndReturn(func(ctx context.Context, _ string, options executor.Options) (executor.Result, error) {
+				require.True(t, defines.ExactCatalogRows(ctx))
+				require.Equal(t, uint32(catalog.System_Account), options.AccountID())
+				require.Equal(t, c.proc.GetTxnOperator(), options.Txn())
+				return executor.Result{AffectedRows: tc.rows}, nil
+			})
+		err := c.lockQueryPublicationPublisher(tc.account)
+		if tc.rows == 0 {
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry))
+		} else {
+			require.NoError(t, err)
+		}
+		require.Equal(t, original, c.proc.Ctx)
+	}
+}
+
+func TestQueryPublicationRestoreDDLReusesPublisherWrite(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	backend := executor_test.NewMockSQLExecutor(ctrl)
+	c := newAlterCopyPrecheckCompile(t, ctrl, backend)
+	c.proc.Ctx = defines.WithQueryPublicationPublisherLocks(c.proc.Ctx, map[uint32]struct{}{10: {}})
+	require.NoError(t, c.lockQueryPublicationPublisher(10))
+	query := pubsub.QueryPublicationPublisherLockSQL(11)
+	backend.EXPECT().Exec(gomock.Any(), query, gomock.Any()).Return(executor.Result{AffectedRows: 1}, nil)
+	require.NoError(t, c.lockQueryPublicationPublisher(11))
+}
+
+func TestQueryPublicationInplaceIdentityIgnoresEmptyActions(t *testing.T) {
+	empty := []*plan.AlterTable_Action{nil, {}}
+	require.False(t, changesQueryPublicationSourceIdentity(empty))
+	require.False(t, changesQueryPublicationSourceIdentity(append(empty,
+		&plan.AlterTable_Action{Action: &plan.AlterTable_Action_AlterComment{AlterComment: &plan.AlterTableComment{}}})))
+	for _, identityChange := range []*plan.AlterTable_Action{
+		{Action: &plan.AlterTable_Action_AlterReplaceDef{AlterReplaceDef: &plan.AlterReplaceDef{}}},
+		{Action: &plan.AlterTable_Action_AlterRenameColumn{AlterRenameColumn: &plan.AlterRenameColumn{}}},
+		{Action: &plan.AlterTable_Action_AlterName{AlterName: &plan.AlterTableName{}}},
+	} {
+		require.True(t, changesQueryPublicationSourceIdentity(append(empty, identityChange)))
+	}
 }

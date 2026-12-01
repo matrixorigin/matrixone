@@ -10447,7 +10447,11 @@ type createAccount struct {
 }
 
 // InitGeneralTenant initializes the application level tenant
-func InitGeneralTenant(ctx context.Context, bh BackgroundExec, ses *Session, ca *createAccount) (err error) {
+func InitGeneralTenant(ctx context.Context, bh BackgroundExec, ses *Session, ca *createAccount) error {
+	return initGeneralTenant(ctx, bh, ses, ca, false)
+}
+
+func initGeneralTenant(ctx context.Context, bh BackgroundExec, ses *Session, ca *createAccount, recreating bool) (err error) {
 	var exists bool
 	var newTenant *TenantInfo
 	var newTenantCtx context.Context
@@ -10495,12 +10499,14 @@ func InitGeneralTenant(ctx context.Context, bh BackgroundExec, ses *Session, ca 
 	defer mpool.DeleteMPool(mp)
 
 	createNewAccount := func() (rtnErr error) {
-		rtnErr = bh.Exec(ctx, "begin;")
-		defer func() {
-			rtnErr = finishTxn(ctx, bh, rtnErr)
-		}()
-		if rtnErr != nil {
-			return rtnErr
+		if !recreating {
+			rtnErr = bh.Exec(ctx, "begin;")
+			defer func() {
+				rtnErr = finishTxn(ctx, bh, rtnErr)
+			}()
+			if rtnErr != nil {
+				return rtnErr
+			}
 		}
 
 		// step 0: lock account name first
@@ -10529,15 +10535,24 @@ func InitGeneralTenant(ctx context.Context, bh BackgroundExec, ses *Session, ca 
 		}
 
 		if exists {
-			if !ca.IfNotExists { // do nothing
+			if recreating {
+				// Restore selected this name as missing. The account found
+				// after serializing on it belongs to a different transaction.
+				return moerr.NewTxnNeedRetry(ctx)
+			}
+			if !ca.IfNotExists {
 				return moerr.NewInternalErrorf(ctx, "the tenant %s exists", ca.Name)
 			}
-			return rtnErr
-		} else {
-			newTenant, newTenantCtx, rtnErr = createTablesInMoCatalogOfGeneralTenant(ctx, bh, finalVersion, ca)
-			if rtnErr != nil {
-				return rtnErr
+			return nil
+		}
+		newTenant, newTenantCtx, rtnErr = createTablesInMoCatalogOfGeneralTenant(ctx, bh, finalVersion, ca)
+		if rtnErr != nil {
+			// An optimistic restore may discover the concurrent name
+			// insertion only when checking the unique key.
+			if recreating && moerr.IsMoErrCode(rtnErr, moerr.ErrDuplicateEntry) {
+				return moerr.NewTxnNeedRetry(ctx)
 			}
+			return rtnErr
 		}
 
 		v2.Step1DurationHistogram.Observe(time.Since(start1).Seconds())

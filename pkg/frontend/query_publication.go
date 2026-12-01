@@ -296,23 +296,34 @@ func samePublicationForAlter(a, b *pubsub.PubInfo) bool {
 		a.SubAccountsStr == b.SubAccountsStr && a.Comment == b.Comment
 }
 
+func lockQueryPublicationPublisher(ctx context.Context, bh BackgroundExec, account uint32) error {
+	rows, ok := bh.(interface{ GetLastAffectedRows() int64 })
+	if !ok {
+		return moerr.NewInternalError(ctx, "query publication requires a SQL transaction")
+	}
+	system := defines.WithExactCatalogRows(defines.AttachAccountId(ctx, catalog.System_Account))
+	bh.ClearExecResultSet()
+	if err := bh.Exec(system, pubsub.QueryPublicationPublisherLockSQL(account)); err != nil {
+		return err
+	}
+	if rows.GetLastAffectedRows() != 1 {
+		return moerr.NewTxnNeedRetry(ctx)
+	}
+	return nil
+}
+
 func bindNewQueryPublication(ctx context.Context, bh BackgroundExec, stmt *tree.CreatePublication, account uint32, database uint64, replay *pubsub.QueryPublicationDefinition) ([]byte, error) {
 	back, ok := bh.(*backExec)
 	if !ok {
 		return nil, moerr.NewInternalError(ctx, "query publication requires a SQL transaction")
 	}
 	name := string(stmt.Database)
-	// A stable catalog write serializes registration with source DDL even
-	// when the database has no publication rows and DDL is optimistic.
+	// New registration already holds the publisher write barrier. Read the
+	// source at a snapshot taken after acquiring it.
 	txn := back.GetTxnOperator()
-	if replay == nil {
-		if err := lockDataBranchLineageOwnerPublication(ctx, bh); err != nil {
+	if replay == nil && txn.Txn().IsPessimistic() && txn.Txn().IsRCIsolation() {
+		if _, err := databranchutils.AdvanceLineageSnapshot(ctx, txn); err != nil {
 			return nil, err
-		}
-		if txn.Txn().IsPessimistic() && txn.Txn().IsRCIsolation() {
-			if _, err := databranchutils.AdvanceLineageSnapshot(ctx, txn); err != nil {
-				return nil, err
-			}
 		}
 	}
 
