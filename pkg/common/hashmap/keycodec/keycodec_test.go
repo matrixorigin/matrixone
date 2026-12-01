@@ -37,6 +37,11 @@ func TestFloat32CodecContract(t *testing.T) {
 	negativeZero := float32(math.Copysign(0, -1))
 	require.Equal(t, uint32(0), unscaled.CanonicalBits(negativeZero))
 	require.Equal(t, scaled.CanonicalBits(float32(0)), scaled.CanonicalBits(negativeZero))
+
+	// A stored signaling NaN and its quiet twin can be distinct primary keys.
+	for _, bits := range []uint32{0x7f800001, 0x7fc00001, 0xff800001, 0xffc00001} {
+		require.Equal(t, bits, scaled.CanonicalBits(math.Float32frombits(bits)))
+	}
 }
 
 func TestSupportsExactRawRuntimeFilter(t *testing.T) {

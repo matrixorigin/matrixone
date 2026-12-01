@@ -61,6 +61,18 @@ commit;
 -- @session:id=1{
 select seq from ivf_pre_keys.sink order by seq;
 -- @session}
+-- Replay typed keys rather than FLOAT literals: constant conversion would quiet the signaling NaN.
+create table float_src(raw varbinary(5), seq int, v vecf32(2));
+insert into float_src values (x'20ff800001',-1,'[0,0]'),(x'20ffc00001',1,'[3,0]'),(x'20bf800000',2,'[1,0]');
+create table scaled_keys(id float(12,4) primary key, seq int, v vecf32(2));
+insert into scaled_keys select serial_extract(cast(raw as varchar(5)),0 as float(12,4)),seq,v from float_src;
+select seq,hex(serial(id)) as stored_key from scaled_keys order by seq;
+create index vs using ivfflat on scaled_keys(v) lists=1 op_type 'vector_l2_ops';
+create table scaled_result(seq int, distance int);
+insert into scaled_result select seq,l2_distance(v,'[0,0]') from scaled_keys where seq>=1 order by l2_distance(v,'[0,0]') limit 1;
+-- @session:id=1{
+select seq,distance from ivf_pre_keys.scaled_result;
+-- @session}
 -- More than one key chunk. The closest keys are excluded and row 8290 has no distance.
 create table bkeys(id varbinary(16) primary key, seq int, tag varchar(8), v vecf32(2));
 insert into bkeys
