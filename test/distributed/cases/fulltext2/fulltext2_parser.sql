@@ -105,7 +105,7 @@ insert into pnull_json values
  (3,NULL,NULL),
  (4,'{"k":"leftjson"}','{"k":"rightjson"}');
 create fulltext2 index ft_json on pnull_json(left_doc, right_doc) with parser json;
-select id from pnull_json where json_extract_string(right_doc,'$.k') = 'rightjson' order by id;
-select id from pnull_json where json_extract_string(left_doc,'$.k') = 'leftjson' order by id;
+select id from pnull_json where match(left_doc, right_doc) against('rightjson' in boolean mode) order by id;
+select id from pnull_json where match(left_doc, right_doc) against('leftjson' in boolean mode) order by id;
 
 drop database fulltext2_parser;

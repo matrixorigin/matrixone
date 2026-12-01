@@ -135,17 +135,17 @@ insert into docs_null values
 (4,'lefttoken','righttoken','pending');
 create fulltext2 index ft_null on docs_null(left_doc, right_doc) include (status);
 select id, status from docs_null where match(left_doc, right_doc) against('righttoken') order by id;
-➤ id[-5,64,0]  ¦  status[12,20,0]  𝄀
+➤ id[-5,64,0]  ¦  status[12,-1,0]  𝄀
 1  ¦  active  𝄀
 4  ¦  pending
 select id, status from docs_null where match(left_doc, right_doc) against('lefttoken') and status is null order by id;
-➤ id[-5,64,0]  ¦  status[12,20,0]  𝄀
+➤ id[-5,64,0]  ¦  status[12,-1,0]  𝄀
 2  ¦  null
 select id, status from docs_null where match(left_doc, right_doc) against('righttoken') and status = 'active' order by id;
-➤ id[-5,64,0]  ¦  status[12,20,0]  𝄀
+➤ id[-5,64,0]  ¦  status[12,-1,0]  𝄀
 1  ¦  active
 select id, status from docs_null where match(left_doc, right_doc) against('righttoken') and status is not null order by id;
-➤ id[-5,64,0]  ¦  status[12,20,0]  𝄀
+➤ id[-5,64,0]  ¦  status[12,-1,0]  𝄀
 1  ¦  active  𝄀
 4  ¦  pending
 drop table docs_null;
