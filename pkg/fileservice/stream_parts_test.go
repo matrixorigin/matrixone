@@ -129,6 +129,40 @@ func TestStreamReadsBoundedParts(t *testing.T) {
 		require.Equal(t, [2]int64{}, fs.server.memoryInUse())
 		require.Zero(t, heldRoom(fs.server))
 	})
+	t.Run("reads without memory when the budget is taken", func(t *testing.T) {
+		fs, _, objects := newStreamPartFS(t, 3*testStreamPart+7)
+		fs.server.memoryLimit = 64 << 20
+		budget := fs.server.memoryBudget()
+		require.True(t, fs.server.takeMemory(budget, foregroundRequest))
+		defer fs.server.freeMemory(budget, foregroundRequest)
+		for _, size := range []int64{-1, 3*testStreamPart + 7} {
+			type result struct {
+				r   io.ReadCloser
+				got []byte
+				err error
+			}
+			done := make(chan result, 1)
+			go func() {
+				var res result
+				vec := &IOVector{FilePath: strconv.Itoa(3*testStreamPart + 7), Policy: SkipAllCache,
+					Entries: []IOEntry{{Size: size, ReadCloserForRead: &res.r}}}
+				if res.err = fs.Read(ctx, vec); res.err == nil {
+					res.got, res.err = io.ReadAll(res.r)
+				}
+				done <- res
+			}()
+			var res result
+			select {
+			case res = <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("a stream blocked on memory the budget does not have")
+			}
+			require.NoError(t, res.err)
+			require.Equal(t, objects[3*testStreamPart+7], res.got)
+			require.Equal(t, [2]int64{budget, 0}, fs.server.memoryInUse(), "a stream reads ahead only within the budget")
+			require.NoError(t, res.r.Close())
+		}
+	})
 	sizes := []int{0, 1, testStreamPart - 1, testStreamPart, testStreamPart + 1, 3*testStreamPart + 7}
 	for _, mode := range []string{"sized", "no size", "unwritable cache"} {
 		t.Run(mode, func(t *testing.T) {

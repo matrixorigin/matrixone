@@ -144,18 +144,16 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
 
 - One budget per server: `object-storage-memory`; by default 5% of available memory,
   re-measured about every second, or 256 MiB when it cannot be measured.
-- **Only a stream's part waits for memory.** Every other take is "fits now, otherwise a
-  file": foreground up to the whole budget, background up to half. A stream's part takes
-  its buffer once it fits, or, when it is larger than the budget, once no memory is taken
-  (decision, 2026-12-01).
+- **Nobody waits for memory.** Every take is "fits now, otherwise a file" (or, for a
+  stream's read-ahead, otherwise none): foreground up to the whole budget, background up
+  to half.
 - Memory stays charged to the class it was taken in until it is freed. Promotion changes
   the order of requests, not the charge of memory already taken.
 
 | Memory | When it does not fit now |
 |---|---|
 | A fill's buffer | the fill is file-backed |
-| A stream's part (`ReadCloserForRead`, `WriterForRead`) | waits until it fits; a part read ahead is not requested |
-| A stream of bytes a read holds in memory | waits until it fits |
+| A stream's part read ahead (`ReadCloserForRead`, `WriterForRead`) | the part is not read ahead |
 | A write part read from the caller's reader | the part is read into a temporary file |
 | A write of bytes in memory (`IOEntry.Data`) | takes no memory: sent without a copy |
 
@@ -168,20 +166,23 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
 | supplies a write (`ReaderForWrite`) | each part is read from the caller first, then one request writes it |
 | handles listed entries (`List`) | one request per page; entries go to the caller between pages |
 
-- A stream holds its own backing until it closes: parts or a buffer of the server's
-  memory, or a section of a cache or fill file it holds open. A stream of a cache hit
-  reads the cache file; an open stream keeps its bytes after the file is evicted or
-  deleted.
+- A stream holds its own backing until it closes: its part buffer and a part read ahead,
+  a copy of bytes its read held in memory, or a section of a cache or fill file it holds
+  open. A stream of a cache hit reads the cache file; an open stream keeps its bytes after
+  the file is evicted or deleted.
 - **A stream of object storage reads in parts** (decision, 2026-12-01). A stream that
   reads object storage, not a cache hit or a joined fill, reads its range as parts of at
-  most 8 MiB, each one ranged request admitted on its own. It holds at most two parts:
-  the one its caller reads and the next, requested once the caller has read half of the
-  one before and only when its memory fits then. When the first part's memory fits as
-  the read opens the stream, the read requests it and returns once that request is open,
-  with its error when it ended before; otherwise the stream's first read requests it,
-  and that read returns its error. Closing a stream stops its part in flight and frees its
-  parts. A range of unknown length ends with a part shorter than asked, at the object
-  size the first response tells, or with a part answered as past the object's end.
+  most 8 MiB, each one ranged request admitted on its own. A stream owns one part
+  buffer, outside the server's memory budget, for as long as it is open; a part read
+  ahead is charged to the budget and taken only when it fits. It holds at most two
+  parts: the one its caller reads and the next, read ahead once the caller has read half
+  of the one before; without a part read ahead, the next part is read into its own
+  buffer once the caller has read the one before. The read that opens a stream requests
+  its first part and returns once that request is open, with its error when it ended
+  before. Closing a stream stops its part in flight and frees its parts. A range of
+  unknown length ends with a part shorter than asked, at the object size the first
+  response tells, or with a part answered as past the object's end. A stream of bytes its
+  read already holds in memory owns a copy of them, outside the budget.
 - A read owns the stream slots of its entries. It empties them when it starts; a stream a
   slot held before is neither closed nor kept. A read that fails closes the streams it
   opened and leaves their slots empty. Each read is a new request with its own entries.
@@ -231,11 +232,9 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
 - A request waiting for room holds nothing but, on a retry, its own buffer.
 - A read waits only for a fill or the server; neither waits for a read or caller code.
 - A submitter waiting for the publisher holds nothing the publisher needs.
-- Only a stream's part waits for memory, holding nothing: the part its stream read
-  before is freed first. No server calls another.
+- Nothing waits for memory. No server calls another.
 
-So nothing waits in a cycle, except through caller code that holds streams unread (see
-"Decisions and known limits").
+So nothing waits in a cycle, whatever callers do.
 
 ## Alternatives
 
@@ -310,10 +309,6 @@ So nothing waits in a cycle, except through caller code that holds streams unrea
   the disk cache is enabled; with it disabled they are read from the file service.
 - **A read that skips disk-cache writes and does not fit in memory makes no fill.** It
   reads object storage itself; overlapping reads of that kind do not share a download.
-- **Unread streams hold memory.** An open stream holds the part its caller has not
-  read. A stream whose part does not fit waits for memory others free; when the memory
-  is held by streams its own caller keeps open unread, it waits until the caller reads
-  or closes them.
 - **A stream gets its bytes a part at a time.** Its caller reads no byte of a part
   before the part's request ends; a writer of `WriterForRead` gets the parts before a
   later part fails, as on main.

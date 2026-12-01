@@ -131,8 +131,8 @@ var memoryAvailable = system.MemoryAvailableIncludingCache
 // at once, and holds the memory budget of the file service. Waiting requests are
 // admitted foreground first, then background, each by a larger share, a sooner due time,
 // then arrival; background requests run at most backgroundMax at once, as do background
-// fills. A running request is never stopped. Memory is taken when it fits: a foreground take within
-// the budget, a background one also within half of it; only waitMemory waits for it.
+// fills. A running request is never stopped. Memory is taken only when it fits at once: a foreground take within
+// the budget, a background one also within half of it.
 type objectStorageServer struct {
 	raw    ObjectStorage
 	ops    [opCount]prometheus.Gauge
@@ -151,10 +151,8 @@ type objectStorageServer struct {
 	waiting       [2]roomWaiters
 	seq           uint64
 	memoryUsed    [2]int64
-	// memoryFreed, when set, is closed once memory is freed.
-	memoryFreed chan struct{}
-	closed      bool
-	closedCh    chan struct{}
+	closed        bool
+	closedCh      chan struct{}
 }
 
 type roomWaiter struct {
@@ -462,43 +460,6 @@ func (g *objectStorageServer) takeMemory(n int64, c requestClass) bool {
 	return true
 }
 
-// waitMemory takes n bytes of the memory budget for class c once they fit as takeMemory
-// takes them, or, for n that never fits, once no memory is taken; it waits until then,
-// until ctx ends or until g closes.
-func (g *objectStorageServer) waitMemory(ctx context.Context, n int64, c requestClass) error {
-	for {
-		budget := g.memoryBudget()
-		g.mu.Lock()
-		if g.closed {
-			g.mu.Unlock()
-			return errServerClosed
-		}
-		if g.memoryFitsLocked(n, c, budget) || g.memoryUsed[foregroundRequest]+g.memoryUsed[backgroundRequest] == 0 {
-			g.memoryUsed[c] += n
-			g.memory[c].Add(float64(n))
-			g.mu.Unlock()
-			return nil
-		}
-		if g.memoryFreed == nil {
-			g.memoryFreed = make(chan struct{})
-		}
-		freed := g.memoryFreed
-		g.mu.Unlock()
-		timer := time.NewTimer(serverMemoryRefresh)
-		select {
-		case <-freed:
-		case <-timer.C:
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-g.closedCh:
-			timer.Stop()
-			return errServerClosed
-		}
-		timer.Stop()
-	}
-}
-
 // memoryFits reports whether n bytes of memory for class c fit now, as takeMemory takes
 // them.
 func (g *objectStorageServer) memoryFits(n int64, c requestClass) bool {
@@ -525,10 +486,6 @@ func (g *objectStorageServer) freeMemory(n int64, c requestClass) {
 	defer g.mu.Unlock()
 	g.memoryUsed[c] -= n
 	g.memory[c].Sub(float64(n))
-	if g.memoryFreed != nil {
-		close(g.memoryFreed)
-		g.memoryFreed = nil
-	}
 }
 
 // memoryInUse returns the memory taken of each class.

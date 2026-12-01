@@ -3798,42 +3798,6 @@ func openProbeStreams(t *testing.T, fs *S3FS, n int, size int64) []io.ReadCloser
 	return streams
 }
 
-func probeStreamBytes(fs *S3FS) int64 { return heldMemory(fs.diskCache) }
-
-// Streams read their first part when they open only while it fits the memory budget; the
-// others read it at their first read, once it fits, and every stream reads its bytes.
-// Control: once they are closed, a stream reads its first part when it opens again.
-func TestStreamProbeStreamBytesWithinBound(t *testing.T) {
-	fs, _, data := newPrefetchRangeFS(t, 0, 300<<10)
-	const size = 1 << 10
-	buf := flightBufSize(size)
-	bound := 2 * buf
-	fs.server.memoryLimit = bound
-
-	streams := openProbeStreams(t, fs, 6, size)
-	require.Equal(t, bound, probeStreamBytes(fs), "the streams that fit take buffers")
-	memory := 0
-	for _, s := range streams {
-		if s.(*objectStream).ahead != nil {
-			memory++
-		}
-	}
-	require.Equal(t, 2, memory)
-	for i, s := range streams {
-		b, err := io.ReadAll(s)
-		require.NoError(t, err)
-		require.Equal(t, data[i*size:(i+1)*size], b)
-		require.LessOrEqual(t, probeStreamBytes(fs), bound)
-		require.NoError(t, s.Close())
-	}
-	require.Zero(t, probeStreamBytes(fs))
-
-	again := openProbeStreams(t, fs, 1, size)
-	require.Equal(t, buf, probeStreamBytes(fs))
-	require.NoError(t, again[0].Close())
-	require.Zero(t, probeStreamBytes(fs))
-}
-
 func TestExactReadSkipsGapBeforeTail(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -6319,7 +6283,7 @@ func TestWriterStreamReleasesBackingBeforeNextEntry(t *testing.T) {
 			assert.Equal(t, data[:size], first.Bytes())
 			assert.Equal(t, data[size:], second.Bytes())
 			require.Equal(t, [2]int64{}, fs.server.memoryInUse())
-			assert.Equal(t, [2]int64{charge, 0}, beforeSecond, "only the second entry should own a stream buffer")
+			assert.Equal(t, [2]int64{}, beforeSecond, "a stream's own buffer is not charged and the first entry's read-ahead is freed")
 		})
 	}
 }
