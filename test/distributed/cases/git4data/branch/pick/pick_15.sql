@@ -1758,6 +1758,8 @@ data branch create table old_dst from src;
 delete from old_dst where k=2;
 create snapshot pick_restore_state for table pick_window src;
 restore table pick_window.src {snapshot=pick_restore_state};
+drop snapshot pick_restore_state;
+alter table src algorithm=copy, modify column v int;
 create table dst_fail(k int primary key,v int);
 begin;
 create table independent_root(k int primary key,v int);
@@ -1765,6 +1767,7 @@ data branch create table dst_skip from independent_root;
 commit;
 drop table independent_root;
 alter table dst_fail algorithm=copy, modify column v int;
+alter table src algorithm=copy, modify column v int;
 create snapshot pick_original_catalog for account sys;
 alter table dst_fail algorithm=inplace, rename column v to w;
 alter table dst_fail algorithm=inplace, rename column w to v;
@@ -1788,7 +1791,6 @@ select k,v from dst_skip order by k;
 drop snapshot pick_window_hi;
 drop snapshot pick_window_lo;
 drop snapshot pick_original_catalog;
-drop snapshot pick_restore_state;
 drop database pick_window;
 
 -- @testcase: Restoring sys preserves bounded PICK conflict history for other tenants

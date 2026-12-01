@@ -578,9 +578,23 @@ func independentPickEndpointCreatedAfterRestore(
 			predecessors = append(predecessors, id)
 		}
 		sysCtx := defines.AttachAccountId(ctx, catalog.System_Account)
-		visible, _, err = readTableCatalogCommitTS(sysCtx, ses, restoredID, created.Prev(), nil, predecessors...)
+		before := created.Prev()
+		visible, _, err = readTableCatalogCommitTS(sysCtx, ses, restoredID, before, nil, predecessors...)
 		if err != nil || visible.IsEmpty() || !visible.LT(&created) {
-			return false
+			logicalID := anchorDef.GetLogicalId()
+			if logicalID == 0 {
+				return false
+			}
+			// Successive unprotected rebuilds can omit an intermediate
+			// physical generation from the DAG. At this snapshot, its
+			// stable logical ID still identifies the restored root.
+			defer bh.ClearExecResultSet()
+			query := fmt.Sprintf("select 1 from mo_catalog.mo_tables {MO_TS = '%s'} "+
+				"where account_id = %d and rel_logical_id = %d limit 1", before.ToString(), anchorOwner.account, logicalID)
+			rows, err := historicalLineageQuery(sysCtx, bh, query)
+			if err != nil || !execResultArrayHasData(rows) {
+				return false
+			}
 		}
 	}
 

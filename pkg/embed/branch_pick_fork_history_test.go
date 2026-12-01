@@ -110,6 +110,7 @@ func TestBoundedPickWithRestoredAndRebuiltTables(t *testing.T) {
 
 		for _, tc := range []struct {
 			name          string
+			beforeTarget  []string
 			rebuild       []string
 			catalog       bool
 			fork          bool
@@ -124,6 +125,9 @@ func TestBoundedPickWithRestoredAndRebuiltTables(t *testing.T) {
 			}},
 			{name: "truncate_target", catalog: true, rebuild: []string{"truncate table dst_fail", "truncate table dst_skip"}},
 			{name: "copy_source", catalog: true, rebuild: []string{"alter table src algorithm=copy, modify column v int"}},
+			{name: "independent_targets_between_source_copies",
+				beforeTarget: []string{"drop snapshot rebuild_restore", "alter table src algorithm=copy, modify column v int"},
+				rebuild:      []string{"alter table src algorithm=copy, modify column v int"}},
 			{name: "rebuild_both", catalog: true, rebuild: []string{
 				"alter table src algorithm=copy, modify column v int",
 				"alter table parent algorithm=copy, modify column v int",
@@ -177,6 +181,7 @@ func TestBoundedPickWithRestoredAndRebuiltTables(t *testing.T) {
 					"data branch create table src from parent", "delete from parent where k=2",
 					"create snapshot rebuild_restore for table pick_rebuild src",
 					"restore table pick_rebuild.src {snapshot=rebuild_restore}")
+				run(tc.beforeTarget...)
 				want := "2:52,3:80"
 				if tc.fork {
 					if tc.sameTxn {
