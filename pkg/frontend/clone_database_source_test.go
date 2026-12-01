@@ -1302,6 +1302,7 @@ func TestRewriteCloneStarlarkSQLPreservesCastTypes(t *testing.T) {
 	for _, target := range []string{
 		"signed int", "unsigned integer", "int", "integer unsigned", "bigint unsigned",
 		"float(25, 0)", "float(25)", "double(25, 0)", "real(25, 0)",
+		"geometry", "geometry32", "point32", "geometrycollection32", "geography", "geography32",
 	} {
 		t.Run(target, func(t *testing.T) {
 			query := "select cast(v as " + target + ") from source_db.probe"
@@ -1321,6 +1322,7 @@ func TestRewriteCloneStarlarkSQLPreservesCastTypes(t *testing.T) {
 			require.Equal(t, original.Unsigned, actual.Unsigned)
 			require.Equal(t, original.DisplayWith, actual.DisplayWith)
 			require.Equal(t, original.Scale, actual.Scale)
+			require.Equal(t, original.GeoMetadata, actual.GeoMetadata)
 		})
 	}
 }

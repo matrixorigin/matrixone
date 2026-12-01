@@ -62,6 +62,8 @@ type GeoMetadata struct {
 	Float32 bool
 }
 
+const defaultGeographySRID uint32 = 4326
+
 // NewSpatialType builds a geometry column type from a DDL spatial type keyword,
 // resolving the aliased forms:
 //
@@ -80,7 +82,7 @@ func NewSpatialType(keyword string) *T {
 	sridDefined := false
 	if name == "GEOGRAPHY" {
 		name = "GEOMETRY"
-		srid = 4326
+		srid = defaultGeographySRID
 		sridDefined = true
 	}
 	locale := ""
@@ -183,7 +185,18 @@ type InternalType struct {
 
 func (node *InternalType) Format(ctx *FmtCtx) {
 	fs := strings.ToLower(node.FamilyString)
+	geo := node.GeoMetadata
+	// GEOGRAPHY[32] carries the default SRID in syntax, including in CAST
+	// targets where an appended SRID clause would be invalid.
+	geography := ctx.preserveExecutableSyntax && fs == "geometry" &&
+		geo != nil && geo.SRIDDefined && geo.SRID == defaultGeographySRID
+	if geography {
+		fs = "geography"
+	}
 	ctx.WriteString(fs)
+	if ctx.preserveExecutableSyntax && geo != nil && geo.Float32 {
+		ctx.WriteString("32")
+	}
 
 	switch fs {
 	case "set", "enum":
@@ -282,9 +295,9 @@ func (node *InternalType) Format(ctx *FmtCtx) {
 	if node.Zerofill {
 		ctx.WriteString(" zerofill")
 	}
-	if node.GeoMetadata != nil && node.GeoMetadata.SRIDDefined {
+	if geo != nil && geo.SRIDDefined && !geography {
 		ctx.WriteString(" srid ")
-		ctx.WriteString(strconv.FormatUint(uint64(node.GeoMetadata.SRID), 10))
+		ctx.WriteString(strconv.FormatUint(uint64(geo.SRID), 10))
 	}
 }
 

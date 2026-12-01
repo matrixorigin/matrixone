@@ -294,6 +294,11 @@ create procedure db_join_clone_src.p_sequence_boundary() language 'starlark'
 $$
 rows, err = mo.sql("create sequence db_join_clone_src.boundary_seq as bigint minvalue -9223372036854775808 maxvalue 9223372036854775807 start with -9223372036854775808")
 $$;
+create procedure db_join_clone_src.p_geo_width(out answer varchar(128)) language 'starlark'
+$$
+rows, err = mo.sql("select length(cast(cast(st_geomfromtext('POINT(1 2)') as geometry32) as varbinary)), length(cast(cast(st_geomfromtext('POINT(1 2)') as point32) as varbinary)) from db_join_clone_src.literal_probe")
+out_answer = ":".join(rows[0]) if err == None else err
+$$;
 create database db_join_clone_dst clone db_join_clone_src;
 call db_join_clone_src.p(@join_source);
 call db_join_clone_dst.p(@join_target);
@@ -400,6 +405,11 @@ select nextval('boundary_seq') as clone_sequence_start;
 clone_sequence_start
 -9223372036854775808
 use db0_copy_0;
+call db_join_clone_src.p_geo_width(@geo_source);
+call db_join_clone_dst.p_geo_width(@geo_target);
+select @geo_source, @geo_target;
+@geo_source    @geo_target
+13:13    13:13
 drop database db_join_clone_dst;
 drop database db_join_clone_src;
 
