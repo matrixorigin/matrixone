@@ -17,10 +17,16 @@ New files use `@<uuid>.csv`, with the full 16-byte UUID encoded as 22
 unpadded URL-safe Base64 characters. The 27-byte name avoids growing the
 object key and leaves room for the disk-cache suffix. Each new file starts
 with a 16-byte publisher UUID and an 8-byte big-endian sequence, followed
-by the original CSV. The producer assigns a sequence when it starts a
-file write, including in file-only mode. Retries of a file write reuse the
-same key, header and payload. Each writer factory uses a separate publisher
-identity per account and table. A restart uses a new publisher identity.
+by the original CSV. The producer assigns a positive sequence when it starts
+a file write, including in file-only mode. It keeps at most one failed
+publication per stream. The next file write retries that publication with
+the same key, header and payload before assigning another sequence. An
+existing object under the same key also acknowledges that publication.
+A write that cannot drain the pending batch reports failure without
+assigning a new sequence. Each writer factory uses a separate publisher
+identity per account and table. A restart uses a new publisher identity,
+so even a failed upload at shutdown cannot leave an interior gap in that
+publisher's delivered ranges.
 
 Both write paths insert the UUID into the primary key of
 system_metrics.metric_batch_receipt and load the rows in the same transaction.
@@ -58,10 +64,17 @@ bounded LOADs can share one receipt and commit after a clean end of file.
 
 A successful first-write acknowledgment means the sole producer of that
 batch will never publish its fallback file. The producer can delete the
-receipt at that point. A failed receipt delete leaves the receipt in place
-and still counts as a successful delivery. The normal SQL path adds a
-transaction, a receipt insert and delete, and a write to the origin
-fence per batch.
+receipt at that point. On a failed or uncertain deletion, it publishes a
+24-byte confirmation object under the batch key, with sequence zero and
+no CSV data. The importer retries the UUID deletion from this object
+without inserting metrics or advancing progress. Repeated removal attempts
+are safe even if the original deletion committed. If both deletion and
+confirmation publication fail, the publisher retries that one deletion
+before starting another first-write transaction. New batches use the file
+path while the retry is blocked. A crash in the window before a cleanup
+object is durable may leave one confirmed receipt for that publisher.
+The normal SQL path adds a transaction, a receipt insert and delete, and
+a write to the origin fence per batch.
 
 The replay transaction records a delivered sequence in
 `system_metrics.metric_file_progress` along with the LOAD and UUID receipt.
@@ -101,39 +114,41 @@ SQL writer has only ever used CSV for fallback.
 
 A legacy CSV filename is the same whether the producer wrote directly to
 files or fell back after a SQL error. Even a file-only batch may already
-have been imported by the old ETL job if file deletion failed. The new
-importer leaves unversioned CSV in place and reports the path for
-reconciliation. A new batch UUID cannot establish the outcome of an old
-transaction.
+have been imported by the old ETL job if file deletion failed. A new
+batch UUID cannot establish the outcome of an old transaction.
 
-Keep the old importer stopped once the legacy backlog is inventoried. Stop
-all old producers and take the final inventory before starting the upgraded
-cluster. Leave the files untouched during the transition. A drain by the old
-importer could commit and then lose its response or fail to delete the file,
-leaving a subsequent old ETL run free to insert the same batch again.
+Stop the old importer before the final inventory, stop the old producers,
+and record the object keys and digests of the remaining legacy CSVs.
+For each file with evidence of non-delivery, publish a replay approval in
+its existing table directory. A file-only deployment whose old importer
+never ran can approve its entire inventoried backlog. For mixed backlogs,
+record approval only after the operator establishes non-delivery for the
+individual file. Keep ambiguous objects and their evidence for
+reconciliation, and archive already delivered files outside the scanned
+directory once their disposition is known.
 
-After upgrade, operators can recover a verified undelivered batch using
-the new importer. Record the original object key, target key and a fresh
-UUID once. Publish the unchanged CSV in the same table directory. Compute
-the compact basename from the recorded UUID:
+A replay approval is a sibling named `!<hash>.ok`. The name uses the first
+16 bytes of SHA-256 of the original basename, encoded with unpadded
+URL-safe Base64. Its contents are the hex SHA-256 of the original CSV
+bytes, optionally ending with a newline. To prepare one upload locally for
+an approved object, pass the original basename and the path to a copy of
+the original bytes:
 
 ```sh
-python3 -c 'import base64, sys, uuid; print("!" + base64.urlsafe_b64encode(uuid.UUID(sys.argv[1]).bytes).decode().rstrip("=") + ".csv")' "$batch_uuid"
+marker=$(python3 -c 'import base64, hashlib, sys; print("!" + base64.urlsafe_b64encode(hashlib.sha256(sys.argv[1].encode()).digest()[:16]).decode().rstrip("=") + ".ok")' "$source_basename")
+shasum -a 256 "$source_copy" | awk '{print $1}' > "$marker"
 ```
 
-Record the full target key before publishing. In a local fileservice, set
-`source` and `target` to the recorded paths and run `mv -n -- "$source" "$target"`.
-The importer also accepts filenames ending in `-batch-<uuid>.csv`.
-
-On object storage, copy to the recorded key and keep the source until the
-receipt is visible. Use the same target key and UUID if the copy result
-is uncertain. A receipt can be checked with
-`SELECT batch_id FROM system_metrics.metric_batch_receipt WHERE batch_id = '<uuid>'`.
-Once the receipt is visible, archive any remaining legacy source outside
-the scanned directory. If the batch was already delivered, archive it
-without publishing a versioned file. Leave unresolved files in place.
-Only CSV that matches the current table schema can use this procedure.
-
+Upload the approval beside the source in the ETL filesystem. Use the
+original CSV key and bytes for retries. The upgraded importer reads the
+original filename in place and preserves it if approval is missing or
+the digest differs. The receipt derives from the relative object key
+and digest, so retrying the same approved object keeps one identity.
+The importer deletes the original only after confirming delivery.
+Keep approvals with the upgrade inventory until reconciliation closes.
+Existing manually versioned `!<uuid>.csv` and `-batch-<uuid>.csv` objects
+remain supported. Use one method per object so retries keep the
+same identity.
 A batch can still be lost if its producer crashes before publishing a
 fallback for a failed write. Persisting the payload before the initial SQL
 attempt would add file I/O to every delivery and is outside this change.

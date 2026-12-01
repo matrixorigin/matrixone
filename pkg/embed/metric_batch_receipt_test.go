@@ -17,8 +17,11 @@ package embed
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"os"
@@ -186,6 +189,10 @@ func TestMetricBatchReceiptSQL(t *testing.T) {
 				count(4)
 			})
 		}
+
+		t.Run("legacy_and_confirmation", func(t *testing.T) {
+			testMetricLegacyAndConfirmation(t, ctx, pool)
+		})
 
 		t.Run("file_only_progress", func(t *testing.T) {
 			testMetricFileOnlyProgress(t, ctx, pool)
@@ -477,6 +484,86 @@ func (fs *pausedMetricFileRead) Read(ctx context.Context, vector *fileservice.IO
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+}
+
+func testMetricLegacyAndConfirmation(t *testing.T, ctx context.Context, pool *sql.DB) {
+	for _, fixture := range []struct {
+		tbl *table.Table
+		csv string
+	}{
+		{mometric.SingleMetricTable, "test_metric_legacy,2026-11-25 09:36:01.123456,1,%s,CN,sys,0,select\n"},
+		{mometric.SqlStatementCUTable, "sys,2026-11-25 09:36:01.123456,1,%s,CN,internal_sql\n"},
+	} {
+		t.Run(fixture.tbl.GetName(), func(t *testing.T) {
+			fs, err := fileservice.NewLocalETLFS("etl", t.TempDir())
+			require.NoError(t, err)
+			defer fs.Close(ctx)
+			now := time.Now()
+			dir := fixture.tbl.PathBuilder.Build("sys", table.MergeLogTypeLogs, now, fixture.tbl.Database, fixture.tbl.Table)
+			ls := "1795599361_cn_CN_123456789.csv"
+			legacy := path.Join(dir, ls)
+			ambiguous := path.Join(dir, "1795599361_cn_CN_123456790.csv")
+			node := uuid.NewString()
+			payload := []byte(fmt.Sprintf(fixture.csv, node))
+			digest := sha256.Sum256(payload)
+			nameHash := sha256.Sum256([]byte(ls))
+			approval := path.Join(dir, "!"+base64.RawURLEncoding.EncodeToString(nameHash[:16])+".ok")
+			legacyID := uuid.NewSHA1(uuid.NameSpaceOID, append([]byte("matrixone/legacy-metrics/"+legacy+"\x00"), digest[:]...))
+			confirmedID := uuid.New()
+			defer func() {
+				require.NoError(t, dbholder.DeleteMetricBatchReceipt(ctx, pool, legacyID))
+				require.NoError(t, dbholder.DeleteMetricBatchReceipt(ctx, pool, confirmedID))
+				_, err := pool.ExecContext(ctx, "delete from "+fixture.tbl.GetIdentify()+" where node = ?", node)
+				require.NoError(t, err)
+			}()
+			load := func(conn *sql.Conn) error {
+				query := fmt.Sprintf("LOAD DATA INLINE FORMAT='csv', DATA='%s' INTO TABLE %s FIELDS TERMINATED BY ','", payload, fixture.tbl.GetIdentify())
+				_, err := conn.ExecContext(ctx, query)
+				return err
+			}
+			require.NoError(t, dbholder.CommitMetricBatch(ctx, pool, confirmedID, load))
+			put := func(file string, data []byte) {
+				t.Helper()
+				require.NoError(t, fs.Write(ctx, fileservice.IOVector{
+					FilePath: file, Entries: []fileservice.IOEntry{{Size: int64(len(data)), Data: data}},
+				}))
+			}
+			put(legacy, payload)
+			put(ambiguous, payload)
+			put(approval, []byte(hex.EncodeToString(digest[:])))
+			// The SQL writer publishes this header only after observing COMMIT.
+			confirmation := table.SequencedMetricBatchLogPath("sys", fixture.tbl, now, confirmedID)
+			header := make([]byte, 24)
+			publisher := uuid.New()
+			copy(header, publisher[:])
+			put(confirmation, header)
+
+			dbholder.SetDBConn(pool)
+			defer dbholder.SetDBConn(nil)
+			for attempt := range 2 {
+				if attempt > 0 {
+					put(legacy, payload)
+					put(confirmation, header)
+				}
+				merge, err := export.NewMerge(ctx, "", export.WithFileService(fs), export.WithTable(fixture.tbl))
+				require.NoError(t, err)
+				err = merge.Main(ctx)
+				merge.Stop()
+				require.NoError(t, err)
+				var rows, receipts int
+				require.NoError(t, pool.QueryRowContext(ctx, "select count(*) from "+fixture.tbl.GetIdentify()+" where node = ?", node).Scan(&rows))
+				require.Equal(t, 2, rows, "one SQL batch and one approved legacy file")
+				require.NoError(t, pool.QueryRowContext(ctx, "select count(*) from system_metrics.metric_batch_receipt where batch_id = ?", confirmedID.String()).Scan(&receipts))
+				require.Zero(t, receipts)
+				for _, file := range []string{legacy, confirmation} {
+					_, err := fs.StatFile(ctx, file)
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound))
+				}
+				_, err = fs.StatFile(ctx, ambiguous)
+				require.NoError(t, err)
+			}
+		})
 	}
 }
 

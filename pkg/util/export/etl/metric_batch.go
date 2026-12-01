@@ -45,6 +45,18 @@ const metricReplaySQLTarget = 4 * mpool.MB
 
 var metricReplaySlot = make(chan struct{}, 1)
 
+// MetricOrigin owns acknowledged receipts for one publisher. An original
+// write must drain the previous acknowledgement before it can claim another.
+type MetricOrigin struct {
+	publisher uuid.UUID
+	slot      chan struct{}
+	confirmed uuid.UUID
+}
+
+func NewMetricOrigin(publisher uuid.UUID) *MetricOrigin {
+	return &MetricOrigin{publisher: publisher, slot: make(chan struct{}, 1)}
+}
+
 func ReplayMetricBatch(ctx context.Context, tbl *table.Table, data []byte, id uuid.UUID) error {
 	return ReplayMetricFile(ctx, tbl, data, id, dbholder.MetricFilePublication{})
 }
@@ -68,6 +80,18 @@ func (f *SQLFlusher) flushMetricBatch(parent context.Context, data []byte, id uu
 		ctx, cancel = context.WithTimeout(parent, dbholder.MetricBatchTimeout)
 		defer cancel()
 	}
+	origin := f.metricOrigin
+	var publisher uuid.UUID
+	if firstWrite && origin != nil {
+		select {
+		case origin.slot <- struct{}{}:
+			defer func() { <-origin.slot }()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		publisher = origin.publisher
+	}
+
 	var db *sql.DB
 	err := dbholder.WithMetricBatchTimeout(ctx, func(opCtx context.Context) error {
 		var err error
@@ -76,6 +100,17 @@ func (f *SQLFlusher) flushMetricBatch(parent context.Context, data []byte, id uu
 	})
 	if err != nil {
 		return err
+	}
+	if firstWrite && origin != nil && origin.confirmed != uuid.Nil {
+		if err := dbholder.DeleteMetricBatchReceipt(ctx, db, origin.confirmed); err != nil {
+			if parent.Err() == nil && shouldReselectMetricCN(err) {
+				dbholder.MarkMetricDBConnFailed(db)
+			}
+			// This new batch can go directly to the file path. Do not
+			// create another SQL receipt while cleanup is still blocked.
+			return err
+		}
+		origin.confirmed = uuid.Nil
 	}
 	load := func(conn *sql.Conn) error {
 		if firstWrite {
@@ -93,10 +128,13 @@ func (f *SQLFlusher) flushMetricBatch(parent context.Context, data []byte, id uu
 		}
 		return f.replayMetricLoads(ctx, conn, data)
 	}
-	if publication.Sequence == 0 {
-		err = dbholder.CommitMetricOrigin(ctx, db, id, f.metricPublisher, load)
-	} else {
+	switch {
+	case publication.Sequence > 0:
 		err = dbholder.CommitMetricFile(ctx, db, id, publication, load)
+	case publication.Publisher != uuid.Nil:
+		err = dbholder.DeleteMetricBatchReceipt(ctx, db, id)
+	default:
+		err = dbholder.CommitMetricOrigin(ctx, db, id, publisher, load)
 	}
 	if err != nil {
 		if parent.Err() == nil && shouldReselectMetricCN(err) {
@@ -108,6 +146,18 @@ func (f *SQLFlusher) flushMetricBatch(parent context.Context, data []byte, id uu
 		// Only this writer can publish the CSV. A confirmed first write
 		// never publishes one, so no importer can need this receipt.
 		if err := dbholder.DeleteMetricBatchReceipt(ctx, db, id); err != nil {
+			if f.publishConfirmation != nil {
+				// Use a new deadline after COMMIT. This file records only
+				// the acknowledged result, even if the DELETE did commit.
+				if publishErr := dbholder.WithMetricBatchTimeout(parent, f.publishConfirmation); publishErr == nil {
+					return nil
+				} else {
+					err = errors.Join(err, publishErr)
+				}
+			}
+			if origin != nil {
+				origin.confirmed = id
+			}
 			logutil.Warn("retain confirmed metric batch receipt", zap.String("batch_id", id.String()), zap.Error(err))
 		}
 	}
