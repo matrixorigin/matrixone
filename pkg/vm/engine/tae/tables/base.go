@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
@@ -33,7 +34,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/data"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
@@ -184,7 +184,7 @@ func (obj *baseObject) CheckFlushTaskRetry(startts types.TS) bool {
 func (obj *baseObject) WaitAppendCommittingBefore(
 	ts types.TS,
 	reader txnif.TxnReader,
-	keys containers.Vector,
+	keys *vector.Vector,
 	keysZM index.ZM,
 ) bool {
 	// Pin the memory node before touching append MVCC. Once the object is
@@ -243,23 +243,23 @@ func (obj *baseObject) buildMetalocation(bid uint16) (objectio.Location, error) 
 	return obj.meta.Load().BlockLocation(bid, blkMaxRows), nil
 }
 
-func (obj *baseObject) LoadPersistedCommitTS(bid uint16) (vec containers.Vector, err error) {
+func (obj *baseObject) LoadPersistedCommitTS(bid uint16) (vec *vector.Vector, err error) {
 	return obj.loadPersistedCommitTS(context.Background(), bid)
 }
 
 func (obj *baseObject) LoadPersistedMVCC(
 	bid uint16,
-) (commitTS, abort containers.Vector, err error) {
+) (commitTS, abort *vector.Vector, err error) {
 	return obj.loadPersistedMVCC(context.Background(), bid)
 }
 
 func (obj *baseObject) loadPersistedCommitTS(
 	ctx context.Context,
 	bid uint16,
-) (vec containers.Vector, err error) {
+) (vec *vector.Vector, err error) {
 	vec, abort, err := obj.loadPersistedMVCC(ctx, bid)
 	if abort != nil {
-		containers.ReleaseVector(abort)
+		vector.ReleaseVector(abort)
 	}
 	return vec, err
 }
@@ -267,7 +267,7 @@ func (obj *baseObject) loadPersistedCommitTS(
 func (obj *baseObject) loadPersistedMVCC(
 	ctx context.Context,
 	bid uint16,
-) (commitTS, abort containers.Vector, err error) {
+) (commitTS, abort *vector.Vector, err error) {
 	location, err := obj.buildMetalocation(bid)
 	if err != nil {
 		return
@@ -298,7 +298,7 @@ func (obj *baseObject) loadPersistedMVCC(
 		vectors[0].Length() != vectors[1].Length() {
 		for _, vec := range vectors {
 			if vec != nil {
-				containers.ReleaseVector(vec)
+				vector.ReleaseVector(vec)
 			}
 		}
 		err = moerr.NewInternalErrorNoCtxf(
@@ -312,16 +312,16 @@ func (obj *baseObject) loadPersistedMVCC(
 
 func validatePersistedCommitTSVectors(
 	objectID string,
-	vectors []containers.Vector,
-) (containers.Vector, error) {
+	vectors []*vector.Vector,
+) (*vector.Vector, error) {
 	if len(vectors) == 1 &&
 		vectors[0] != nil &&
 		vectors[0].GetType().Oid == types.T_TS {
 		return vectors[0], nil
 	}
-	for _, vector := range vectors {
-		if vector != nil {
-			containers.ReleaseVector(vector)
+	for _, vec := range vectors {
+		if vec != nil {
+			vector.ReleaseVector(vec)
 		}
 	}
 	return nil, moerr.NewInternalErrorNoCtxf(
@@ -362,9 +362,9 @@ func (obj *baseObject) ResolvePersistedColumnData(
 func (obj *baseObject) getDuplicateRowsWithLoad(
 	ctx context.Context,
 	txn txnif.TxnReader,
-	keys containers.Vector,
+	keys *vector.Vector,
 	sels *nulls.Nulls,
-	rowIDs containers.Vector,
+	rowIDs *vector.Vector,
 	blkOffset uint16,
 	filterByCommitTS bool,
 	from, to types.TS,
@@ -385,15 +385,15 @@ func (obj *baseObject) getDuplicateRowsWithLoad(
 	}
 	defer data.Close()
 	blkID := objectio.NewBlockidWithObjectID(obj.meta.Load().ID(), blkOffset)
-	var dedupFn any
+	var dedupFn dedupOp
 	if filterByCommitTS {
 		loader := &commitTSLoader{
-			load: func() (containers.Vector, containers.Vector, error) {
+			load: func() (*vector.Vector, *vector.Vector, error) {
 				return obj.loadPersistedMVCC(ctx, blkOffset)
 			},
 		}
 		defer loader.close()
-		dedupFn = containers.MakeForeachVectorOp(
+		dedupFn, err = makeDedupOp(
 			keys.GetType().Oid,
 			getRowIDAlkFunctions,
 			data.Vecs[0], //
@@ -404,7 +404,7 @@ func (obj *baseObject) getDuplicateRowsWithLoad(
 			from, to,
 		)
 	} else {
-		dedupFn = containers.MakeForeachVectorOp(
+		dedupFn, err = makeDedupOp(
 			keys.GetType().Oid,
 			getDuplicatedRowIDNABlkFunctions,
 			data.Vecs[0],
@@ -412,7 +412,9 @@ func (obj *baseObject) getDuplicateRowsWithLoad(
 			blkID,
 		)
 	}
-	err = containers.ForeachVector(keys, dedupFn, sels)
+	if err == nil {
+		err = dedupFn(keys, sels)
+	}
 	if err != nil {
 		logutil.Info("Dedup-Err",
 			zap.Any("err", err),
@@ -426,7 +428,7 @@ func (obj *baseObject) getDuplicateRowsWithLoad(
 func (obj *baseObject) containsWithLoad(
 	ctx context.Context,
 	txn txnif.TxnReader,
-	keys containers.Vector,
+	keys *vector.Vector,
 	sels *nulls.Nulls,
 	blkOffset uint16,
 	isAblk bool,
@@ -446,9 +448,9 @@ func (obj *baseObject) containsWithLoad(
 		return
 	}
 	defer data.Close()
-	var dedupFn any
+	var dedupFn dedupOp
 	if isAblk {
-		dedupFn = containers.MakeForeachVectorOp(
+		dedupFn, err = makeDedupOp(
 			keys.GetType().Oid, containsAlkFunctions, data.Vecs[0], keys, obj.LoadPersistedMVCC, txn,
 			func(vrowID any, commitTS types.TS) (types.TS, error) {
 				rowID := vrowID.(types.Rowid)
@@ -481,14 +483,16 @@ func (obj *baseObject) containsWithLoad(
 			},
 		)
 	} else {
-		dedupFn = containers.MakeForeachVectorOp(
+		dedupFn, err = makeDedupOp(
 			keys.GetType().Oid,
 			containsNABlkFunctions,
 			data.Vecs[0],
 			keys,
 		)
 	}
-	err = containers.ForeachVector(keys, dedupFn, sels)
+	if err == nil {
+		err = dedupFn(keys, sels)
+	}
 	if err != nil {
 		logutil.Info("Dedup-Err",
 			zap.Any("err", err),
@@ -503,9 +507,9 @@ func (obj *baseObject) persistedGetDuplicatedRows(
 	ctx context.Context,
 	txn txnif.TxnReader,
 	from, to types.TS,
-	keys containers.Vector,
+	keys *vector.Vector,
 	keysZM index.ZM,
-	rowIDs containers.Vector,
+	rowIDs *vector.Vector,
 	filterByCommitTS bool,
 	mp *mpool.MPool,
 ) (err error) {
@@ -551,7 +555,7 @@ func (obj *baseObject) persistedGetDuplicatedRows(
 func (obj *baseObject) persistedContains(
 	ctx context.Context,
 	txn txnif.TxnReader,
-	keys containers.Vector,
+	keys *vector.Vector,
 	keysZM index.ZM,
 	isAblk bool,
 	mp *mpool.MPool,
@@ -687,7 +691,7 @@ func (obj *baseObject) CollectObjectTombstoneInRange(
 	objID *types.Objectid,
 	bat **batch.BatchWithDeletes,
 	mp *mpool.MPool,
-	vpool *containers.VectorPool,
+	vpool *vector.VectorPool,
 ) (err error) {
 	if !obj.meta.Load().IsTombstone {
 		panic("logic err")

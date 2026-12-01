@@ -256,7 +256,6 @@ func newCNS3DataWriter(
 
 	sinkerOpts = append(sinkerOpts, ioutil.WithMemorySizeThreshold(memoryThreshold))
 	sinkerOpts = append(sinkerOpts, ioutil.WithTailSizeCap(0))
-	sinkerOpts = append(sinkerOpts, ioutil.WithOffHeap())
 	if !flushOnSync {
 		sinkerOpts = append(sinkerOpts, ioutil.WithBoundedRuns())
 	}

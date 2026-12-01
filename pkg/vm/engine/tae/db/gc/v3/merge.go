@@ -31,7 +31,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 )
@@ -183,7 +182,7 @@ func MergeCheckpoint(
 	if err != nil {
 		return
 	}
-	if _, err = writer.Write(containers.ToCNBatch(bat)); err != nil {
+	if _, err = writer.Write(bat.AsBatch()); err != nil {
 		return
 	}
 

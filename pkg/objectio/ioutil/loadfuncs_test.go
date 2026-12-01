@@ -33,7 +33,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/stretchr/testify/require"
 )
 
@@ -829,10 +828,10 @@ func TestLoadColumns2NeedCopyReleasesSourceCachedData(t *testing.T) {
 	require.NoError(t, err)
 
 	trackingFS := &releaseTrackingFS{FileService: fs}
-	pool := containers.NewVectorPool(
+	pool := vector.NewVectorPool(
 		t.Name(),
 		1,
-		containers.WithMPool(mp),
+		vector.WithMPool(mp),
 	)
 	defer pool.Destory()
 	stats := writer.GetObjectStats()
@@ -853,7 +852,7 @@ func TestLoadColumns2NeedCopyReleasesSourceCachedData(t *testing.T) {
 	require.Zero(t, trackingFS.outstanding.Load())
 	require.Len(t, vectors, 1)
 	require.Equal(t, types.BuildTS(42, 0), vectors[0].GetValue(0))
-	containers.ReleaseVector(vectors[0])
+	vector.ReleaseVector(vectors[0])
 }
 
 func TestObjectReadersRejectEmptyLocation(t *testing.T) {

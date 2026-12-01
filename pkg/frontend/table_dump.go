@@ -1833,6 +1833,274 @@ func tableDumpMainRelationHasHash(manifest *tableDumpManifest, hash string) bool
 	return false
 }
 
+// tableDumpReleasedV1Fingerprint deterministically reproduces the released v1
+// fingerprint emission from a recovered binding. The exact format was
+// measured byte-for-byte from the supported release binary's own DUMP
+// fingerprint path and proven against a released artifact's manifest hash.
+// The renderer is restricted to the shape family it can prove — ordinary
+// user tables whose salient identity is fully emitted (column order, names,
+// types, ENUM/SET members, nullability, generated expression text, and the
+// primary key). Any field outside the proven family — default or on-update
+// expressions, column comments, auto-increment, table comments or extra
+// table properties, secondary indexes, checks, foreign keys, partitions,
+// views, table functions, cluster or external tables, unprovable column
+// types, or composite keys — refuses with an empty fingerprint, so the
+// strict 20301 schema gate keeps applying unchanged and no two distinct
+// target schemas can emit the same text.
+func tableDumpReleasedV1Fingerprint(recovered *plan.TableDef) (string, error) {
+	if recovered == nil {
+		return "", nil
+	}
+	emission, ok := tableDumpReleasedV1Emission(recovered)
+	if !ok {
+		return "", nil
+	}
+	sum := sha256.Sum256([]byte(emission))
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// tableDumpReleasedV1Emission renders the proven portion of the released v1
+// canonical CREATE TABLE emission. ok is false whenever any field of the
+// definition is outside the proven family.
+func tableDumpReleasedV1Emission(def *plan.TableDef) (string, bool) {
+	if def == nil || def.TableType == catalog.SystemClusterRel ||
+		def.TableType == catalog.SystemExternalRel || def.Partition != nil ||
+		len(def.Fkeys) != 0 || def.ViewSql != nil || def.TblFunc != nil ||
+		len(def.Indexes) != 0 || len(def.Checks) != 0 {
+		return "", false
+	}
+	// Table-level collation fencing: freshly created implicit-family tables
+	// carry the zero (legacy) CollationVersion, while ALTER TABLE ... DEFAULT
+	// COLLATE routes set a fenced revision (V1 for unicode defaults) while the
+	// per-column Charset bytes stay equal — the release fingerprint never
+	// recorded that revision, and a live mismatch proved reachable through
+	// that route, so a fenced table refuses rather than conflating equal
+	// identity with a differing effective revision.
+	if def.CollationVersion != 0 {
+		return "", false
+	}
+	for _, meta := range def.Defs {
+		if meta == nil {
+			continue
+		}
+		properties, ok := meta.Def.(*plan.TableDef_DefType_Properties)
+		if !ok {
+			// Def entries the released emission renders outside the column
+			// and primary-key blocks are already refused above; anything
+			// else is unproven here.
+			return "", false
+		}
+		for _, kv := range properties.Properties.Properties {
+			if kv.Key == catalog.SystemRelAttr_Comment && kv.Value != "" {
+				// The released fingerprint includes the table comment.
+				return "", false
+			}
+			if kv.Key != catalog.SystemRelAttr_Comment &&
+				kv.Key != catalog.SystemRelAttr_Kind &&
+				kv.Key != catalog.SystemRelAttr_CreateSQL &&
+				kv.Key != catalog.PropSchemaExtra {
+				// The released emission would render this table property; this
+				// renderer cannot transcribe it, so refuse.
+				return "", false
+			}
+		}
+	}
+	var out strings.Builder
+	out.WriteString("CREATE TABLE `__table_dump_target__` (")
+	rendered := 0
+	pkName := ""
+	pkCount := 0
+	for _, col := range def.Cols {
+		if col == nil || col.Hidden || col.Name == catalog.Row_ID {
+			continue
+		}
+		if col.Default == nil ||
+			(col.OnUpdate != nil && col.OnUpdate.Expr != nil) ||
+			col.Comment != "" || col.Typ.AutoIncr {
+			return "", false
+		}
+		typeText, ok := tableDumpReleasedV1TypeText(&col.Typ)
+		if !ok {
+			return "", false
+		}
+		line := &strings.Builder{}
+		fmt.Fprintf(line, "  %s ", sqlquote.Ident(col.GetOriginCaseName()))
+		line.WriteString(typeText)
+		if col.GeneratedCol != nil && col.GeneratedCol.Expr != nil {
+			if !col.Default.NullAbility {
+				line.WriteString(" NOT NULL")
+			}
+			fmt.Fprintf(line, " GENERATED ALWAYS AS (%s)", col.GeneratedCol.OriginString)
+			if col.GeneratedCol.IsStored {
+				line.WriteString(" STORED")
+			} else {
+				line.WriteString(" VIRTUAL")
+			}
+		} else {
+			explicitDefault := len(col.Default.OriginString) > 0 &&
+				!strings.EqualFold(col.Default.OriginString, "null")
+			if explicitDefault {
+				return "", false
+			}
+			if !col.Default.NullAbility {
+				line.WriteString(" NOT NULL")
+			} else {
+				line.WriteString(" DEFAULT NULL")
+			}
+		}
+		if rendered == 0 {
+			out.WriteString("\n")
+		} else {
+			out.WriteString(",\n")
+		}
+		out.WriteString(line.String())
+		rendered++
+		if col.Primary {
+			pkCount++
+			pkName = col.Name
+		}
+	}
+	if rendered == 0 || pkCount != 1 || (def.Pkey != nil && len(def.Pkey.Names) > 1) {
+		return "", false
+	}
+	fmt.Fprintf(&out, ",\n  PRIMARY KEY (%s)", sqlquote.Ident(pkName))
+	out.WriteString("\n)")
+	return out.String(), true
+}
+
+// tableDumpReleasedV1TypeText renders the proven column type strings of the
+// released v1 emission: int32 integers, sized varchar members, ENUM
+// declarations carrying their member lists, and SET declarations (stored as
+// unsigned-64 bitmap containers with the full member list). Types outside
+// the proven family refuse rather than guessing the released transcription.
+func tableDumpReleasedV1TypeText(typ *plan.Type) (string, bool) {
+	switch types.T(typ.Id) {
+	case types.T_int32:
+		// The released emission renders int32 columns as plain `int`; Scale is
+		// not emission-salient for the type (live definitions carry the unset
+		// marker -1), so it is neither rendered nor a refusal reason. Member
+		// lists on an integer column stay refused.
+		if typ.Enumvalues != "" {
+			return "", false
+		}
+		return "int", true
+	case types.T_varchar:
+		if typ.Scale != 0 || typ.Enumvalues != "" || typ.Width < 0 ||
+			typ.CollationVersion != 0 {
+			return "", false
+		}
+		// The released emission rendered its own text columns clause-less:
+		// the release catalog tracked no per-column collation (SHOW FULL
+		// COLUMNS reported Collation NULL), its effective comparisons were
+		// bytewise, and its server default registered utf8mb4_bin — while a
+		// historical explicit utf8mb4_bin declaration carried a distinct
+		// scale marker (UTF8MB4BinColumnScale) that made the release emit
+		// " CHARACTER SET utf8mb4 COLLATE utf8mb4_bin". That marker no
+		// longer exists in current identity bytes: current columns carry
+		// only the collation identity, and this system's own replay owner
+		// maps the bytewise legacy text that the release emitted clause-less
+		// to the utf8mb4_bin identity. Only the proven clause-less
+		// era-default family may reproduce the released fingerprint, so the
+		// utf8mb4_bin identity renders clause-less and every other
+		// effective identity — including the general_ci label that would
+		// change the table's comparison regime — is unproven and refuses.
+		// The CollationVersion stays pinned to the proven state because the
+		// planner compares type identity as the (Charset, CollationVersion)
+		// pair: equal Charset bytes under a fenced revision are a differing
+		// effective revision and refuse.
+		if typ.Charset != uint32(types.CharsetUTF8MB4Bin) {
+			return "", false
+		}
+		return fmt.Sprintf("varchar(%d)", typ.Width), true
+	case types.T_enum:
+		return tableDumpReleasedV1MemberListType("enum", typ)
+	case types.T_uint64:
+		return tableDumpReleasedV1MemberListType("set", typ)
+	default:
+		return "", false
+	}
+}
+
+func tableDumpReleasedV1MemberListType(keyword string, typ *plan.Type) (string, bool) {
+	if typ.Scale != 0 || typ.Enumvalues == "" {
+		return "", false
+	}
+	members := strings.Split(typ.Enumvalues, ",")
+	for _, member := range members {
+		if len(member) == 0 || strings.ContainsAny(member, "'`,\\") {
+			return "", false
+		}
+	}
+	return fmt.Sprintf("%s('%s')", keyword, strings.Join(members, "','")), true
+}
+
+// tableDumpRecoveredBindingMainHash proves that the recovered pre-label legacy
+// binding reproduces the released v1 manifest's schema fingerprint, with the
+// source's table-default identity authenticated before acceptance. A v1
+// writer stored the manifest hash over exactly the binding recovered by
+// RecoverTableDumpV1Bindings, so the load is accepted only when the recovered
+// binding hashes to the manifest's schema hash — under the current fingerprint
+// contract or the released v1 emission — and the manifest's main relation
+// carries that same fingerprint, and the target's effective table default is
+// identity-equal to the source's. Any other target schema never reproduces a
+// foreign manifest fingerprint and keeps the strict 20301 rejection; nothing
+// is waived globally.
+func tableDumpRecoveredBindingMainHash(
+	ctx context.Context,
+	recovered *plan.TableDef,
+	manifest *tableDumpManifest,
+) (string, error) {
+	if recovered == nil {
+		return "", nil
+	}
+	hash, err := tableSchemaHash(recovered)
+	if err != nil {
+		return "", err
+	}
+	currentMatched := hash == manifest.SchemaHash
+	if !currentMatched {
+		released, releaseErr := tableDumpReleasedV1Fingerprint(recovered)
+		if releaseErr != nil {
+			return "", releaseErr
+		}
+		hash = released
+	}
+	if hash == "" || hash != manifest.SchemaHash {
+		return "", nil
+	}
+	if !tableDumpMainRelationHasHash(manifest, hash) {
+		return "", nil
+	}
+	if !currentMatched && !tableDumpReleasedV1DefaultMatches(recovered) {
+		return "", nil
+	}
+	return hash, nil
+}
+
+// tableDumpReleasedV1DefaultMatches proves the target's effective table
+// default is the measured release-family default, and only for the lossy
+// released fingerprint. The release-era writer persisted no table-default
+// identity of its own — its DDL build assigned no DefaultCharset and
+// discarded charset/collate table options entirely (an option-declaring
+// source dumps the identical released fingerprint), its catalog reported
+// every per-column Collation as NULL, and its effective text comparisons
+// were bytewise with the server default utf8mb4_bin. On this system the
+// era's bytewise default text replays as the utf8mb4_bin identity (the
+// same mapping the SHOW CREATE replay owner documents for bytewise legacy
+// text), so a lossy released archive may restore only into a target whose
+// table default and text columns are that measured family; a general_ci
+// default would impose a different, unauthorized comparison regime, a
+// bin-default target with explicitly general_ci columns mixes identities,
+// and both keep the strict 20301 rejection before any write. A previously
+// accepted restore into a general_ci-default target does not authorize
+// the regime change: the archival numeric results (ordinals, bitmaps,
+// generated values) were never collation evidence. The canonical current
+// fingerprint never reaches this check: it already authenticates
+// DefaultCharset bit-exactly.
+func tableDumpReleasedV1DefaultMatches(recovered *plan.TableDef) bool {
+	return recovered != nil && recovered.DefaultCharset == uint32(types.CharsetUTF8MB4Bin)
+}
+
 // Released regular packed indexes stored the same serialized tuples under
 // a legacy VARCHAR collation tag. Prove the ordinary numeric/native key
 // layout before reconstructing the old presentation and hashing everything.
@@ -2368,6 +2636,18 @@ func handleLoadTable(ctx context.Context, ses *Session, stmt *tree.LoadTable) (e
 			if err != nil {
 				return err
 			}
+		}
+		// The recovered binding is the exact pre-label legacy binding the v1
+		// writer stored; when the live target's fingerprint mismatched, accept
+		// the load only if that legacy binding reproduces the released v1
+		// manifest's main-relation fingerprint. A wrong-schema target still
+		// rejects with the strict 20301.
+		if releasedHash == "" && restoreExpressions && targetRefs[0].SchemaHash != manifest.SchemaHash {
+			recoveredHash, recoveredErr := tableDumpRecoveredBindingMainHash(ctx, restoredDef, manifest)
+			if recoveredErr != nil {
+				return recoveredErr
+			}
+			releasedHash = recoveredHash
 		}
 	}
 	if manifest.Version == tableDumpBoundFormatVersion && targetRefs[0].SchemaHash != manifest.SchemaHash {

@@ -111,7 +111,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/compute"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/panjf2000/ants/v2"
@@ -10539,7 +10538,7 @@ func mergeZoneMapPartial(isMin bool, zm objectio.ZoneMap, rows, nullCnt uint32, 
 	if isMin {
 		want = -1
 	}
-	if compute.CompareGeneric(bound, *partial, t) == want {
+	if types.CompareValue(bound, *partial) == want {
 		*partial = bound
 	}
 	return nil

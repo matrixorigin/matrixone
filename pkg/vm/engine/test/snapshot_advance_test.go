@@ -42,7 +42,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 	catalog2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	testutil2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/test/testutil"
@@ -114,7 +113,7 @@ func newSnapshotAdvanceHarness(t *testing.T, mode snapshotAdvanceTombstoneMode, 
 	h.trackTxn(insertTxn)
 	// Copy the mock batch into pack.Mp, the pool the test grows and frees with.
 	mockBat := testutils.MockSchemaBatch(h.schema, rowCount)
-	insertBat, err := containers.ToCNBatch(mockBat).Dup(pack.Mp)
+	insertBat, err := mockBat.AsBatch().Dup(pack.Mp)
 	require.NoError(t, err)
 	insertAttrs := h.schema.Attrs()
 	mockBat.Close()

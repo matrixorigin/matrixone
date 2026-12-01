@@ -21,9 +21,9 @@ import (
 	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/tidwall/btree"
 )
 
@@ -298,8 +298,8 @@ type BatchBlock struct {
 	ID uint64
 }
 
-func NewBatchBlock(id uint64, colTypes []types.Type, opts containers.Options) *BatchBlock {
-	bat := containers.BuildBatch(colTypes, opts)
+func NewBatchBlock(id uint64, colTypes []types.Type, mp *mpool.MPool) *BatchBlock {
+	bat := batch.NewBatchWithDeletesTypes(colTypes, mp)
 	block := &BatchBlock{
 		BatchWithDeletes: bat,
 		ID:               id,

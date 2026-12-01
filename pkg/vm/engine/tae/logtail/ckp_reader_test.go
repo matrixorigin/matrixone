@@ -36,7 +36,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/stretchr/testify/require"
 )
 
@@ -835,18 +834,15 @@ func TestCompatibilityForV12PropagatesAppendError(t *testing.T) {
 	sourceMP := mpool.MustNewZero()
 	defer mpool.DeleteMPool(sourceMP)
 
-	source := containers.BuildBatch(
-		[]types.Type{
-			types.T_int8.ToType(),
-			types.T_int8.ToType(),
-			types.T_char.ToType(),
-			types.T_uint64.ToType(),
-			types.T_uint64.ToType(),
-			types.T_TS.ToType(),
-			types.T_TS.ToType(),
-		},
-		containers.Options{Allocator: sourceMP},
-	)
+	source := batch.NewBatchWithDeletesTypes([]types.Type{
+		types.T_int8.ToType(),
+		types.T_int8.ToType(),
+		types.T_char.ToType(),
+		types.T_uint64.ToType(),
+		types.T_uint64.ToType(),
+		types.T_TS.ToType(),
+		types.T_TS.ToType(),
+	}, sourceMP)
 	defer source.Close()
 
 	stats := objectio.NewObjectStats()
@@ -934,12 +930,10 @@ func TestCompatibilityForV12PropagatesEveryAppendError(t *testing.T) {
 	sourceMP := mpool.MustNewZero()
 	defer mpool.DeleteMPool(sourceMP)
 
-	source := containers.BuildBatch(
-		[]types.Type{
-			types.T_int8.ToType(), types.T_int8.ToType(), types.T_char.ToType(),
-			types.T_uint64.ToType(), types.T_uint64.ToType(), types.T_TS.ToType(), types.T_TS.ToType(),
-		}, containers.Options{Allocator: sourceMP},
-	)
+	source := batch.NewBatchWithDeletesTypes([]types.Type{
+		types.T_int8.ToType(), types.T_int8.ToType(), types.T_char.ToType(),
+		types.T_uint64.ToType(), types.T_uint64.ToType(), types.T_TS.ToType(), types.T_TS.ToType(),
+	}, sourceMP)
 	defer source.Close()
 
 	stats := objectio.NewObjectStats()
@@ -1051,7 +1045,7 @@ func makeV12DataObjectWithTwoBlocks(t *testing.T, fs fileservice.FileService, to
 			dataType = TombstoneObjectInfoIDX
 		}
 		_, _, err = writer.WriteSubBatch(
-			containers.ToCNBatch(bat),
+			bat.AsBatch(),
 			objectio.ConvertToSchemaType(uint16(dataType)),
 		)
 		require.NoError(t, err)

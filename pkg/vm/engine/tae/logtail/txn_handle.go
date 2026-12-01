@@ -30,7 +30,6 @@ import (
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 )
@@ -146,7 +145,7 @@ func (b *TxnLogtailRespBuilder) visitAppend(ibat, ischema any, isTombstone bool)
 
 // cloneSmall copies the first n rows of vec into a vector of the small pool.
 // The visitors have no error result, so a failed allocation panics.
-func (b *TxnLogtailRespBuilder) cloneSmall(vec containers.Vector, n int) containers.Vector {
+func (b *TxnLogtailRespBuilder) cloneSmall(vec *vector.Vector, n int) *vector.Vector {
 	cloned, err := b.rt.VectorPool.Small.CloneWindow(vec, 0, n)
 	if err != nil {
 		panic(err)

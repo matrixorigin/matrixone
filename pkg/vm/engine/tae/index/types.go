@@ -23,7 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 var (
@@ -139,7 +138,7 @@ type StaticFilter interface {
 	MayContainsKey(key []byte) (bool, error)
 	// MayContainsAnyKeys returns the rows of keys that may be present, as a
 	// bitmap allocated from mp that the caller frees.
-	MayContainsAnyKeys(keys containers.Vector, mp *mpool.MPool) (bool, *nulls.Nulls, error)
+	MayContainsAnyKeys(keys *vector.Vector, mp *mpool.MPool) (bool, *nulls.Nulls, error)
 	MayContainsAny(keys *vector.Vector, lowerBound int, upperBound int) bool
 
 	PrefixMayContainsKey(key []byte, prefixFnId uint8, level uint8) (bool, error)

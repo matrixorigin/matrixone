@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 
@@ -27,7 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
@@ -316,8 +316,8 @@ func (e *TestEngine) TryDeleteByDeltaloc(vals []any) (ok bool, err error) {
 func (e *TestEngine) TryDeleteByDeltalocWithTxn(vals []any, txn txnif.AsyncTxn) (ok bool, err error) {
 	rel := e.GetRelationWithTxn(txn)
 
-	rowIDs := containers.MakeVector(types.T_Rowid.ToType(), common.DebugAllocator)
-	pks := containers.MakeVector(e.schema.GetPrimaryKey().Type, common.DebugAllocator)
+	rowIDs := vector.NewVec(types.T_Rowid.ToType(), common.DebugAllocator)
+	pks := vector.NewVec(e.schema.GetPrimaryKey().Type, common.DebugAllocator)
 	var firstID *common.ID // TODO use table.AsCommonID
 	for i, val := range vals {
 		filter := handle.NewEQFilter(val)
@@ -336,8 +336,8 @@ func (e *TestEngine) TryDeleteByDeltalocWithTxn(vals []any, txn txnif.AsyncTxn) 
 	s3stats, err := MockCNDeleteInS3(e.Runtime.Fs, rowIDs, pks, e.schema, txn)
 	stats := objectio.NewObjectStatsWithObjectID(s3stats.ObjectName().ObjectId(), false, true, true)
 	objectio.SetObjectStats(stats, &s3stats)
-	containers.ReleaseVector(pks)
-	containers.ReleaseVector(rowIDs)
+	vector.ReleaseVector(pks)
+	vector.ReleaseVector(rowIDs)
 	assert.NoError(e.T, err)
 	require.False(e.T, stats.IsZero())
 	ok, err = rel.AddPersistedTombstoneFile(firstID, *stats)
