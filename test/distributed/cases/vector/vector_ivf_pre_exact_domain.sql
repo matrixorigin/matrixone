@@ -61,6 +61,21 @@ commit;
 -- @session:id=1{
 select seq from ivf_pre_keys.sink order by seq;
 -- @session}
+-- A non-covering secondary index supplies a second PK filter. Retain the matching
+-- NaN row without admitting the other NaN or finite rows from the same block.
+create table backfill_keys(id double primary key, seq int, v vecf32(2), note varchar(24), unique index sq(seq));
+insert into backfill_keys select id,seq,v,concat('doc:',seq) from fpkeys;
+create index vbf using ivfflat on backfill_keys(v) lists=1 op_type 'vector_l2_ops';
+select mo_ctl('dn','flush','ivf_pre_keys.backfill_keys') like '%"OK"%' as flushed;
+create table backfill_sink(seq int,note varchar(24));
+start transaction;
+insert into backfill_sink select seq,note from backfill_keys where seq=-202 order by l2_distance(v,'[0,0]') limit 1;
+commit;
+-- @session:id=1{
+select seq,note from ivf_pre_keys.backfill_sink order by seq;
+-- @session}
+select seq,note from backfill_keys where seq in (-202,1) order by seq;
+select count(*) as absent_rows from backfill_keys where seq=-999;
 -- Replay typed keys rather than FLOAT literals: constant conversion would quiet the signaling NaN.
 create table float_src(raw varbinary(5), seq int, v vecf32(2));
 insert into float_src values (x'20ff800001',-1,'[0,0]'),(x'20ffc00001',1,'[3,0]'),(x'20bf800000',2,'[1,0]');

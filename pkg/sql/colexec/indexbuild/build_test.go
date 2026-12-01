@@ -265,7 +265,7 @@ func TestIndexBuildExactRuntimeFilterContract(t *testing.T) {
 	})
 }
 
-func TestIndexBuildFloatRuntimeFilterClosesConstSignedZero(t *testing.T) {
+func TestIndexBuildFloatRuntimeFilter(t *testing.T) {
 	service := ""
 	rt := moruntime.ServiceRuntime(service)
 	original, hadOriginal := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
@@ -281,6 +281,7 @@ func TestIndexBuildFloatRuntimeFilterClosesConstSignedZero(t *testing.T) {
 
 	for _, test := range []struct {
 		name       string
+		key        float64
 		upperLimit int32
 		wantType   int32
 	}{
@@ -292,6 +293,12 @@ func TestIndexBuildFloatRuntimeFilterClosesConstSignedZero(t *testing.T) {
 		{
 			name:       "closure respects upper limit",
 			upperLimit: 1,
+			wantType:   message.RuntimeFilter_PASS,
+		},
+		{
+			name:       "NaN cannot prune a persisted float PK",
+			key:        math.NaN(),
+			upperLimit: 2,
 			wantType:   message.RuntimeFilter_PASS,
 		},
 	} {
@@ -307,7 +314,7 @@ func TestIndexBuildFloatRuntimeFilterClosesConstSignedZero(t *testing.T) {
 			proc := indexBuildTestProcess(t)
 			const logicalRows = 1000
 			vec, err := vector.NewConstFixed(
-				typ, float64(0), logicalRows, proc.Mp())
+				typ, test.key, logicalRows, proc.Mp())
 			require.NoError(t, err)
 			child := colexec.NewMockOperator().WithBatchs(
 				[]*batch.Batch{indexBuildBatch(vec, logicalRows), nil})
