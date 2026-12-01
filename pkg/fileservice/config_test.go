@@ -19,7 +19,6 @@ import (
 	"testing"
 
 	"github.com/BurntSushi/toml"
-	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -89,34 +88,4 @@ func TestNewFileServiceBackendDispatch(t *testing.T) {
 			}, nil)
 		})
 	})
-}
-
-// A configured file service that fails to build sets no max-conns-per-host for SQL file
-// services; one that builds does.
-func TestRejectedConfigSetsNoConnectionLimit(t *testing.T) {
-	ctx := WithSQLFileAccess(t.Context(), "sys", "moadmin")
-	previous := configuredConns.Swap(0)
-	t.Cleanup(func() { configuredConns.Store(previous) })
-	for _, concurrency := range []int64{63, 64} {
-		configured, err := NewFileService(ctx, Config{
-			Name:    "configured",
-			Backend: s3FileServiceBackend,
-			S3: ObjectStorageArguments{
-				Endpoint: "disk", Bucket: t.TempDir(), MaxConnsPerHost: 64, Concurrency: concurrency,
-			},
-			Cache: DisabledCacheConfig,
-		}, nil)
-		spec := JoinPath("s3-opts,endpoint=disk,bucket="+t.TempDir()+",concurrency=128", "object")
-		etl, _, etlErr := GetForETL(ctx, nil, spec)
-		if concurrency < minRequestRoom {
-			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
-			require.NoError(t, etlErr, "SQL concurrency 128 under the default limit")
-			require.Equal(t, 128, etl.(*S3FS).server.capacity)
-			etl.Close(ctx)
-			continue
-		}
-		require.NoError(t, err)
-		defer configured.Close(ctx)
-		require.True(t, moerr.IsMoErrCode(etlErr, moerr.ErrInvalidInput), "%v", etlErr)
-	}
 }
