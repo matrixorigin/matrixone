@@ -6597,6 +6597,7 @@ func rollbackWholeTxnOnPreExecutionError(ses FeSession, execCtx *ExecCtx, retErr
 	if txnHandler == nil || !txnHandler.InMultiStmtTransactionMode() || !txnHandler.InActiveTxn() {
 		return
 	}
+	ses.cleanCache()
 	// The failed request may have no statement boundary of its own. A
 	// statement rollback here can rewind the preceding successful statement.
 	execCtx.txnOpt.byRollback = true
@@ -7741,6 +7742,14 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 		resp, err = executeStmtFetch(execCtx.reqCtx, ses, req.GetData().([]byte))
 		if err != nil || resp != nil && resp.category == ErrorResponse {
 			markRowCountFailed(ses, ses.GetProc())
+			if resp != nil && resp.category == ErrorResponse {
+				if respErr, ok := resp.GetData().(error); ok {
+					return preExecutionError(respErr), nil
+				}
+			}
+			if err != nil {
+				rollbackWholeTxnOnPreExecutionError(ses, execCtx, err)
+			}
 		}
 		return resp, err
 
@@ -7799,7 +7808,7 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 			// A malformed (too short) packet is a failed statement: reset
 			// ROW_COUNT() to -1 and return an error instead of panicking on the slice.
 			markRowCountFailed(ses, ses.GetProc())
-			return NewGeneralErrorResponse(COM_STMT_RESET, ses.GetTxnHandler().GetServerStatus(),
+			return preExecutionError(
 				moerr.NewInternalError(execCtx.reqCtx, "invalid COM_STMT_RESET packet")), nil
 		}
 		stmtID := binary.LittleEndian.Uint32(data[0:4])
@@ -7810,7 +7819,7 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 			// MySQL semantics: a failed statement makes the next ROW_COUNT() return -1.
 			// This early return never reaches doComQuery, so set the state here.
 			markRowCountFailed(ses, ses.GetProc())
-			return NewGeneralErrorResponse(COM_STMT_RESET, ses.GetTxnHandler().GetServerStatus(), err), nil
+			return preExecutionError(err), nil
 		}
 		preStmt.closeCursor()
 		preStmt.resetBinaryParamState()
