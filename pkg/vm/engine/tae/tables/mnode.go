@@ -357,17 +357,6 @@ func (node *memoryNode) ApplyAppendLocked(
 	return
 }
 
-// AppendTypeCompatible accepts narrower CHAR or VARCHAR vectors written
-// before the TN observes the new width. Widening leaves the stored
-// representation intact. Keep all other type checks, including collation.
-func AppendTypeCompatible(stored, expected types.Type) bool {
-	if (expected.Oid == types.T_char || expected.Oid == types.T_varchar) &&
-		stored.Width > 0 && stored.Width < expected.Width {
-		stored.Width = expected.Width
-	}
-	return expected.Eq(stored)
-}
-
 // validateAppendLayout checks the entire source layout before modifying data or
 // the index. A subset of names cannot establish a WAL layout's high-water mark.
 func (node *memoryNode) validateAppendLayout(bat *batch.BatchWithDeletes, source *catalog.Schema) (*objectio.ColumnReadSpec, []*catalog.ColDef, error) {
@@ -390,12 +379,12 @@ func (node *memoryNode) validateAppendLayout(bat *batch.BatchWithDeletes, source
 		if vec.Length() != rows {
 			return nil, nil, moerr.NewInternalErrorNoCtxf("invalid append vector for column %q", col.Name)
 		}
-		if !AppendTypeCompatible(*vec.GetType(), col.Type) {
+		if !objectio.HistoricalColumnTypeCompatible(*vec.GetType(), col.Type) {
 			return nil, nil, moerr.NewInternalErrorNoCtxf("invalid append vector for column %q: expected type %#v, got %#v", col.Name, col.Type, *vec.GetType())
 		}
 		if source != schema {
 			if dst, present := schema.SeqnumMap[col.SeqNum]; present {
-				if !AppendTypeCompatible(col.Type, schema.ColDefs[dst].Type) {
+				if !objectio.HistoricalColumnTypeCompatible(col.Type, schema.ColDefs[dst].Type) {
 					return nil, nil, moerr.NewInternalErrorNoCtxf("append column %q changed type at sequence %d", col.Name, col.SeqNum)
 				}
 			} else if !col.PhyAddr && uint32(col.SeqNum) >= schema.Extra.NextColSeqnum {

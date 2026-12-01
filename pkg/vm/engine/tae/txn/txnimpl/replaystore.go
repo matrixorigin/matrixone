@@ -28,7 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/wal"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables/updates"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 )
@@ -290,7 +289,7 @@ func recoverCheckpointAppendNames(bat *batch.BatchWithDeletes, attrs []string, s
 	seen := make(map[string]struct{}, n)
 	for i, col := range schema.ColDefs {
 		if _, duplicate := seen[attrs[i]]; duplicate || attrs[i] == "" || bat.Vecs[i] == nil ||
-			!tables.AppendTypeCompatible(*bat.Vecs[i].GetType(), col.Type) || (!col.PhyAddr && int(col.SeqNum) != i) {
+			!objectio.HistoricalColumnTypeCompatible(*bat.Vecs[i].GetType(), col.Type) || (!col.PhyAddr && int(col.SeqNum) != i) {
 			return nil, moerr.NewInternalErrorNoCtxf("invalid WAL column layout at position %d", i)
 		}
 		seen[attrs[i]] = struct{}{}

@@ -4490,7 +4490,7 @@ func (p *ChangeHandler) appendProjectedInsert(bat **batch.Batch, entry *RowEntry
 		dst := (*bat).Vecs[offset+i]
 		if src == nil {
 			err = p.readSpec.AppendMissingRows(seq, dst, 1, mp)
-		} else if !dst.GetType().Eq(*src.GetType()) {
+		} else if !objectio.HistoricalColumnTypeCompatible(*src.GetType(), *dst.GetType()) {
 			return moerr.NewInternalErrorNoCtxf("column sequence %d has a different type in the logtail batch", seq)
 		} else {
 			err = dst.UnionOne(src, entry.Offset, mp)
@@ -4825,7 +4825,7 @@ func (p *ChangeHandler) readProjectedChangeBlock(
 		return nil, err
 	}
 	for i, pos := range positions {
-		if pos >= 0 && !typesByColumn[i].Eq(*loaded.Vecs[pos].GetType()) {
+		if pos >= 0 && !objectio.HistoricalColumnTypeCompatible(*loaded.Vecs[pos].GetType(), typesByColumn[i]) {
 			loaded.Clean(mp)
 			return nil, moerr.NewInternalErrorNoCtxf("column sequence %d has a different type in the persisted block", p.logicalSeqnums[i])
 		}

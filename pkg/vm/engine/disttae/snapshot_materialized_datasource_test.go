@@ -413,12 +413,19 @@ func TestMaterializedSnapshotDataSourceAccessors_WithRemote(t *testing.T) {
 
 func TestSnapshotStateChangeRangeProjectsEvolvedColumns(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		persisted  bool
-		appendable bool
-		hole       bool
+		name         string
+		persisted    bool
+		appendable   bool
+		hole         bool
+		logtailWidth int32
+		objectWidth  int32
 	}{
 		{name: "historical logtail"},
+		{name: "narrower historical logtail", logtailWidth: 8},
+		{name: "narrower CN object", persisted: true, objectWidth: 8},
+		{name: "narrower appendable object", persisted: true, appendable: true, objectWidth: 8},
+		{name: "wider historical logtail", logtailWidth: 64},
+		{name: "wider persisted object", persisted: true, objectWidth: 64},
 		{name: "logtail interior hole", hole: true},
 		{name: "mixed logtail and CN object", persisted: true},
 		{name: "mixed logtail and appendable object", persisted: true, appendable: true},
@@ -433,11 +440,19 @@ func TestSnapshotStateChangeRangeProjectsEvolvedColumns(t *testing.T) {
 			defer fs.Close(ctx)
 
 			intType, boolType := types.T_int64.ToType(), types.T_bool.ToType()
+			payloadType := types.New(types.T_varchar, 32, 0)
+			logtailType, objectType := payloadType, payloadType
+			if tc.logtailWidth != 0 {
+				logtailType.Width = tc.logtailWidth
+			}
+			if tc.objectWidth != 0 {
+				objectType.Width = tc.objectWidth
+			}
 			tbl := &txnTable{tableDef: &plan.TableDef{
 				FeatureFlag: features.SchemaEvolved,
 				Cols: []*plan.ColDef{
 					{Name: "id", Typ: intType.PlanType()},
-					{Name: "payload", Seqnum: 1, Typ: intType.PlanType()},
+					{Name: "payload", Seqnum: 1, Typ: payloadType.PlanType()},
 					{Name: "extra", Seqnum: 2, Typ: boolType.PlanType()},
 					{Name: objectio.PhysicalAddr_Attr, Seqnum: objectio.SEQNUM_ROWID, Typ: objectio.RowidType.PlanType()},
 				},
@@ -446,15 +461,28 @@ func TestSnapshotStateChangeRangeProjectsEvolvedColumns(t *testing.T) {
 			start, end := types.BuildTS(1, 0), types.BuildTS(20, 0)
 			memTS, objectTS := types.BuildTS(10, 0), types.BuildTS(12, 0)
 			memRow := buildTestMaterializedSnapshotRowID(t, 1)
-			state := newTestMaterializedSnapshotPartitionState(t, mp, []testMaterializedSnapshotRow{
-				{rowID: memRow, ts: memTS, id: 7, payload: 70},
-			})
+			state := logtailreplay.NewPartitionState("", false, 42, false)
+			rowIDs := vector.NewVec(objectio.RowidType, mp)
+			times := vector.NewVec(objectio.TSType, mp)
+			ids := vector.NewVec(intType, mp)
+			values := vector.NewVec(logtailType, mp)
+			defer rowIDs.Free(mp)
+			defer times.Free(mp)
+			defer ids.Free(mp)
+			defer values.Free(mp)
+			require.NoError(t, vector.AppendFixed(rowIDs, memRow, false, mp))
+			require.NoError(t, vector.AppendFixed(times, memTS, false, mp))
+			require.NoError(t, vector.AppendFixed(ids, int64(7), false, mp))
+			require.NoError(t, vector.AppendBytes(values, []byte("logtail"), false, mp))
+			packer := types.NewPacker()
+			defer packer.Close()
+			state.HandleRowsInsert(ctx, mustMarshalVectors(rowIDs, times, ids, values), []string{"rowid", "time", "id", "payload"}, 0, packer, mp)
 			type result struct {
 				rowID   types.Rowid
 				ts      types.TS
-				payload int64
+				payload string
 			}
-			want := map[int64]result{7: {memRow, memTS, 70}}
+			want := map[int64]result{7: {memRow, memTS, "logtail"}}
 			if tc.persisted {
 				seqs := []uint16{0, 1}
 				if tc.hole {
@@ -471,8 +499,8 @@ func TestSnapshotStateChangeRangeProjectsEvolvedColumns(t *testing.T) {
 					input.Vecs[1] = vector.NewVec(boolType, mp)
 					require.NoError(t, vector.AppendFixed(input.Vecs[1], true, false, mp))
 				} else {
-					input.Vecs[1] = vector.NewVec(intType, mp)
-					require.NoError(t, vector.AppendFixed(input.Vecs[1], int64(80), false, mp))
+					input.Vecs[1] = vector.NewVec(objectType, mp)
+					require.NoError(t, vector.AppendBytes(input.Vecs[1], []byte("object"), false, mp))
 				}
 				if tc.appendable {
 					input.Vecs[2] = vector.NewVec(objectio.TSType, mp)
@@ -497,7 +525,7 @@ func TestSnapshotStateChangeRangeProjectsEvolvedColumns(t *testing.T) {
 				}
 				require.NoError(t, state.HandleObjectEntry(ctx, fs, objectio.ObjectEntry{ObjectStats: stats, CreateTime: objectTS}, false))
 				blockID := objectio.NewBlockidWithObjectID(stats.ObjectName().ObjectId(), 0)
-				want[8] = result{types.NewRowid(&blockID, 0), objectTS, 80}
+				want[8] = result{types.NewRowid(&blockID, 0), objectTS, "object"}
 			} else if tc.hole {
 				iter := state.NewRowsIter(end, nil, false)
 				require.True(t, iter.Next())
@@ -514,6 +542,12 @@ func TestSnapshotStateChangeRangeProjectsEvolvedColumns(t *testing.T) {
 				require.ErrorContains(t, err, "column sequence 1 is missing within")
 				return
 			}
+			if tc.logtailWidth > payloadType.Width || tc.objectWidth > payloadType.Width {
+				data, _, _, err := h.currentChangeHandle.Next(ctx, mp)
+				require.Nil(t, data)
+				require.ErrorContains(t, err, "column sequence 1 has a different type")
+				return
+			}
 			got := make(map[int64]result)
 			for {
 				data, tombstone, _, err := h.currentChangeHandle.Next(ctx, mp)
@@ -523,6 +557,7 @@ func TestSnapshotStateChangeRangeProjectsEvolvedColumns(t *testing.T) {
 					break
 				}
 				require.Len(t, data.Vecs, 5)
+				require.Equal(t, payloadType, *data.Vecs[2].GetType())
 				require.Equal(t, boolType, *data.Vecs[3].GetType())
 				for i := range data.RowCount() {
 					require.True(t, data.Vecs[3].IsNull(uint64(i)))
@@ -531,7 +566,7 @@ func TestSnapshotStateChangeRangeProjectsEvolvedColumns(t *testing.T) {
 					got[id] = result{
 						vector.GetFixedAtWithTypeCheck[types.Rowid](data.Vecs[0], i),
 						vector.GetFixedAtWithTypeCheck[types.TS](data.Vecs[4], i),
-						vector.GetFixedAtWithTypeCheck[int64](data.Vecs[2], i),
+						data.Vecs[2].GetStringAt(i),
 					}
 				}
 				data.Clean(mp)

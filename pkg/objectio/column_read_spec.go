@@ -101,6 +101,17 @@ func (s *ColumnReadSpec) missingEntry(seqnum uint16) (columnReadEntry, error) {
 	return entry, entry.err
 }
 
+// HistoricalColumnTypeCompatible accepts stored CHAR and VARCHAR columns
+// written before a width increase. Widening preserves the representation.
+// All other comparisons follow Type.Eq, including charset and collation.
+func HistoricalColumnTypeCompatible(stored, expected types.Type) bool {
+	if (expected.Oid == types.T_char || expected.Oid == types.T_varchar) &&
+		stored.Width > 0 && stored.Width < expected.Width {
+		stored.Width = expected.Width
+	}
+	return expected.Eq(stored)
+}
+
 // ColumnType returns the read schema's type for a projected sequence.
 func (s *ColumnReadSpec) ColumnType(seqnum uint16) (types.Type, error) {
 	entry, err := s.missingEntry(seqnum)
