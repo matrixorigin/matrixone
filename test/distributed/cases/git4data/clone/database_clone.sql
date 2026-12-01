@@ -53,8 +53,8 @@ $$;
 set sql_mode = 'PIPES_AS_CONCAT';
 create procedure db0.p_clone_probe_starlark_literal(out answer varchar) language 'starlark'
 $$
-rows, err = mo.sql("""select concat(v, ':"x"'), 1 || 0, cast(_binary X'3132' as unsigned) from db0.clone_probe where id = 1""")
-out_answer = "ERR" if err != None else rows[0][0] + ":" + rows[0][1] + ":" + str(rows[0][2])
+rows, err = mo.sql("""select concat(v, ':"x"'), 1 || 0, cast(_binary X'3132' as unsigned), cast(4294967296 as unsigned integer), cast(-4294967296 as signed int) from db0.clone_probe where id = 1""")
+out_answer = "ERR" if err != None else ":".join(rows[0])
 $$;
 set sql_mode = default;
 

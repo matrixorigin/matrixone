@@ -1439,7 +1439,7 @@ func (node *SerialExtractExpr) Format(ctx *FmtCtx) {
 	ctx.WriteString(", ")
 	node.IndexExpr.Format(ctx)
 	ctx.WriteString(" as ")
-	node.ResultType.(*T).InternalType.Format(ctx)
+	node.ResultType.(*T).InternalType.formatCastTarget(ctx)
 	ctx.WriteByte(')')
 }
 
@@ -1489,7 +1489,7 @@ func (node *CastExpr) Format(ctx *FmtCtx) {
 	ctx.WriteString(" as ")
 	typ := node.Type.(*T).InternalType
 	if !typ.CastCharsetSpecified {
-		typ.Format(ctx)
+		typ.formatCastTarget(ctx)
 	} else {
 		// CHAR without a length is represented internally as VARCHAR for cast
 		// width semantics. Keep the original CHAR target in formatted SQL so the
@@ -1542,7 +1542,7 @@ func (node *BitCastExpr) Format(ctx *FmtCtx) {
 	ctx.WriteString("bit_cast(")
 	node.Expr.Format(ctx)
 	ctx.WriteString(" as ")
-	node.Type.(*T).InternalType.Format(ctx)
+	node.Type.(*T).InternalType.formatCastTarget(ctx)
 	ctx.WriteByte(')')
 }
 

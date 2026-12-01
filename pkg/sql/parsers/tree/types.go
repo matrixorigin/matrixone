@@ -280,6 +280,22 @@ func (node *InternalType) Format(ctx *FmtCtx) {
 	}
 }
 
+func (node *InternalType) formatCastTarget(ctx *FmtCtx) {
+	name := strings.ToLower(node.FamilyString)
+	if node.Oid == uint32(defines.MYSQL_TYPE_LONGLONG) && (name == "int" || name == "integer") {
+		// The SIGNED/UNSIGNED prefix selects a 64-bit cast. An INT or
+		// INTEGER followed by UNSIGNED is a 32-bit column type.
+		if node.Unsigned {
+			ctx.WriteString("unsigned ")
+		} else {
+			ctx.WriteString("signed ")
+		}
+		ctx.WriteString(name)
+		return
+	}
+	node.Format(ctx)
+}
+
 // sql type
 type T struct {
 	InternalType InternalType

@@ -3023,7 +3023,7 @@ var (
 			output: "select cast(10  as unsigned)",
 		}, {
 			input:  "select CAST('10 ' as unsigned integer);",
-			output: "select cast(10  as integer unsigned)",
+			output: "select cast(10  as unsigned integer)",
 		}, {
 			// issue #25131: `cast(<col> as unsigned)` must render a stable
 			// target type. A preceding column reference must not leak into the

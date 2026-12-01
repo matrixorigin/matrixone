@@ -1124,6 +1124,29 @@ func TestRewriteCloneStarlarkSQLPreservesSamplePercent(t *testing.T) {
 	require.Equal(t, 0.04, percent)
 }
 
+func TestRewriteCloneStarlarkSQLPreservesCastTypes(t *testing.T) {
+	ctx := context.Background()
+	for _, target := range []string{"signed int", "unsigned integer", "int", "integer unsigned", "bigint unsigned"} {
+		t.Run(target, func(t *testing.T) {
+			query := "select cast(v as " + target + ") from source_db.probe"
+			rewritten, err := rewriteCloneSQLRoutineBody(ctx, query, "", "source_db", "target_db", 1, cloneStarlarkSQLLiteral)
+			require.NoError(t, err)
+			require.Contains(t, rewritten, "`target_db`.`probe`")
+			castType := func(sql string) tree.InternalType {
+				statements, err := parsers.Parse(ctx, dialect.MYSQL, sql, 1)
+				require.NoError(t, err)
+				defer freeStatements(statements)
+				clause := statements[0].(*tree.Select).Select.(*tree.SelectClause)
+				return clause.Exprs[0].Expr.(*tree.CastExpr).Type.(*tree.T).InternalType
+			}
+			original, actual := castType(query), castType(rewritten)
+			require.Equal(t, original.Oid, actual.Oid)
+			require.Equal(t, original.Width, actual.Width)
+			require.Equal(t, original.Unsigned, actual.Unsigned)
+		})
+	}
+}
+
 func TestCloneStarlarkWalkerCoversLanguageForms(t *testing.T) {
 	const body = `load("module", "exported")
 
