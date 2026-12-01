@@ -35,7 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/wal"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
@@ -281,7 +281,7 @@ func NewCheckpointCleaner(
 	}
 	cleaner.deleter = NewDeleter(fs)
 	cleaner.options.gcEnabled.Store(true)
-	cleaner.mp = common.CheckpointAllocator
+	cleaner.mp = engine.CheckpointAllocator
 	cleaner.checker.extras = make(map[string]func(item any) bool)
 	cleaner.mutation.metaFiles = make(map[string]ioutil.TSRangeFile)
 	cleaner.mutation.snapshotMeta = logtail.NewSnapshotMeta()
@@ -584,7 +584,7 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 			)
 			return
 		}
-		defer ckpBatch.Clean(common.CheckpointAllocator)
+		defer ckpBatch.Clean(engine.CheckpointAllocator)
 		logtail.FillUsageBatOfCompacted(
 			ctx,
 			c.checkpointCli.GetCatalog().GetUsageMemo().(*logtail.TNUsageMemo),
@@ -957,7 +957,7 @@ func (c *checkpointCleaner) mergeCheckpointFilesLocked(
 
 	defer func() {
 		if newCkpData != nil {
-			newCkpData.Clean(common.CheckpointAllocator)
+			newCkpData.Clean(engine.CheckpointAllocator)
 		}
 		logger := logutil.Info
 		if err != nil {

@@ -22,7 +22,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
 
 // A NaN in the block, or as the key, equals no number.
@@ -39,13 +39,13 @@ func TestPersistedDedupNaN(t *testing.T) {
 		{[]float64{1, 2, 3}, 2, 1},
 	} {
 		typ := types.T_float64.ToType()
-		block := vector.NewVec(typ, common.DefaultAllocator)
+		block := vector.NewVec(typ, engine.DefaultAllocator)
 		defer vector.ReleaseVector(block)
 		require.NoError(t, vector.AppendFixedList(block, c.block, nil, block.MPool()))
-		keys := vector.NewVec(typ, common.DefaultAllocator)
+		keys := vector.NewVec(typ, engine.DefaultAllocator)
 		defer vector.ReleaseVector(keys)
 		keys.MustAppendValue(c.key, false)
-		rowIDs := vector.NewVec(types.T_Rowid.ToType(), common.DefaultAllocator)
+		rowIDs := vector.NewVec(types.T_Rowid.ToType(), engine.DefaultAllocator)
 		defer vector.ReleaseVector(rowIDs)
 		rowIDs.MustAppendValue(nil, true)
 

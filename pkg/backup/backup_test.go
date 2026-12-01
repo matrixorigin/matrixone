@@ -41,14 +41,15 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/udf"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
 	"github.com/stretchr/testify/assert"
@@ -372,7 +373,7 @@ func TestBackupData(t *testing.T) {
 
 		assert.NoError(t, txn.Commit(context.Background()))
 	}
-	t.Log(db.Catalog.SimplePPString(common.PPL1))
+	t.Log(db.Catalog.SimplePPString(model.PPL1))
 
 	dir := path.Join(db.Dir, "/local")
 	c := fileservice.Config{
@@ -518,7 +519,7 @@ func TestBackupData2(t *testing.T) {
 	db.Restart(ctx, opts)
 	t.Logf("Append %d rows takes: %s", totalRows, time.Since(start))
 	deletedRows := 0
-	t.Log(db.Catalog.SimplePPString(common.PPL1))
+	t.Log(db.Catalog.SimplePPString(model.PPL1))
 
 	dir := path.Join(db.Dir, "/local")
 	c := fileservice.Config{
@@ -601,7 +602,7 @@ func TestBackupData3(t *testing.T) {
 	bat := testutils.MockSchemaBatch(schema, int(totalRows))
 	defer bat.Close()
 	db.CreateRelAndAppend2(bat, true)
-	t.Log(db.Catalog.SimplePPString(common.PPL1))
+	t.Log(db.Catalog.SimplePPString(model.PPL1))
 
 	dir := path.Join(db.Dir, "/local")
 	c := fileservice.Config{
@@ -744,7 +745,7 @@ func TestBackupRestoreGlobalCheckpointWithFreshWAL(t *testing.T) {
 				} else {
 					rel = source.GetRelationWithTxn(txn)
 				}
-				rows := data.CloneWindow(offset, 5, common.DefaultAllocator)
+				rows := data.CloneWindow(offset, 5, engine.DefaultAllocator)
 				defer rows.Close()
 				require.NoError(t, rel.Append(ctx, rows))
 				require.NoError(t, txn.Commit(ctx))
@@ -783,7 +784,7 @@ func TestBackupRestoreGlobalCheckpointWithFreshWAL(t *testing.T) {
 		metadataFiles, err := fileservice.SortedList(dstFs.List(ctx, ioutil.GetCheckpointDir()))
 		require.NoError(t, err)
 		for _, file := range metadataFiles {
-			entries, err := checkpoint.ReadEntriesFromMeta(ctx, "", ioutil.GetCheckpointDir(), file.Name, 0, nil, common.CheckpointAllocator, dstFs)
+			entries, err := checkpoint.ReadEntriesFromMeta(ctx, "", ioutil.GetCheckpointDir(), file.Name, 0, nil, engine.CheckpointAllocator, dstFs)
 			require.NoError(t, err)
 			for _, entry := range entries {
 				if entry.IsBackup() {
@@ -844,7 +845,7 @@ func TestBackupRestoreGlobalCheckpointWithFreshWAL(t *testing.T) {
 	// commits; an in-memory location or a successful scan is not this oracle.
 	var durableGlobal *checkpoint.CheckpointEntry
 	for name := range restored.BGCheckpointRunner.GetCheckpointMetaFiles() {
-		entries, err := checkpoint.ReadEntriesFromMeta(ctx, "", ioutil.GetCheckpointDir(), name, 0, nil, common.CheckpointAllocator, dstFs)
+		entries, err := checkpoint.ReadEntriesFromMeta(ctx, "", ioutil.GetCheckpointDir(), name, 0, nil, engine.CheckpointAllocator, dstFs)
 		require.NoError(t, err)
 		for _, entry := range entries {
 			if entry.IsGlobal() && entry.GetEnd() == globalEnd {
@@ -856,7 +857,7 @@ func TestBackupRestoreGlobalCheckpointWithFreshWAL(t *testing.T) {
 	require.Equal(t, globalLSN, durableGlobal.LSN())
 	require.NotEmpty(t, durableGlobal.GetTableIDLocation())
 	historyStart, historyEnd, known, err := logtail.ReadTableIDHistoryRange(
-		ctx, durableGlobal.GetTableIDLocation(), common.CheckpointAllocator, dstFs,
+		ctx, durableGlobal.GetTableIDLocation(), engine.CheckpointAllocator, dstFs,
 	)
 	require.NoError(t, err)
 	require.True(t, known)
@@ -873,7 +874,7 @@ func TestBackupRestoreGlobalCheckpointWithFreshWAL(t *testing.T) {
 			}
 		}()
 		require.NoError(t, rel.DeleteByFilter(ctx, handle.NewEQFilter(data.Vecs[0].GetValue(0))))
-		row := data.CloneWindow(sourceRows, 1, common.DefaultAllocator)
+		row := data.CloneWindow(sourceRows, 1, engine.DefaultAllocator)
 		defer row.Close()
 		require.NoError(t, rel.Append(ctx, row))
 		require.NoError(t, txn.Commit(ctx))
@@ -941,7 +942,7 @@ func TestBackupData4(t *testing.T) {
 	bat := testutils.MockSchemaBatch(schema, int(totalRows))
 	defer bat.Close()
 	db.CreateRelAndAppend2(bat, true)
-	t.Log(db.Catalog.SimplePPString(common.PPL1))
+	t.Log(db.Catalog.SimplePPString(model.PPL1))
 
 	dir := path.Join(db.Dir, "/local")
 	c := fileservice.Config{
@@ -1045,7 +1046,7 @@ func TestBackupData5(t *testing.T) {
 
 		assert.NoError(t, txn.Commit(context.Background()))
 	}
-	t.Log(db.Catalog.SimplePPString(common.PPL1))
+	t.Log(db.Catalog.SimplePPString(model.PPL1))
 
 	dir := path.Join(db.Dir, "/local")
 	c := fileservice.Config{

@@ -24,18 +24,20 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/wal"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables/updates"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
+	"go.uber.org/zap"
 )
 
 var ErrDebugReplay = moerr.NewInternalErrorNoCtx("debug")
 
 type replayAObjectCreateObserver interface {
-	RecordReplayAObjectCreate(id *common.ID, isTombstone bool, ts types.TS)
+	RecordReplayAObjectCreate(id *model.ID, isTombstone bool, ts types.TS)
 }
 
 type replayTxnStore struct {
@@ -153,11 +155,11 @@ func (store *replayTxnStore) prepareRollback(txn txnif.AsyncTxn) (err error) {
 
 func (store *replayTxnStore) prepareCmd(txncmd txnif.TxnCmd, txn txnif.TxnReader) {
 	if txncmd.GetType() != txnbase.IOET_WALTxnEntry {
-		common.DoIfDebugEnabled(func() {
+		logutil.DoIfDebugEnabled(func() {
 			logutil.Debug(
 				"",
-				common.OperationField("replay-cmd"),
-				common.OperandField(txncmd.Desc()),
+				zap.String("operation", "replay-cmd"),
+				zap.Any("operand", txncmd.Desc()),
 			)
 		})
 	}
@@ -250,7 +252,7 @@ func (store *replayTxnStore) replayAppendData(cmd *AppendCmd, txn txnif.TxnReade
 			fromCheckpoint = false
 		}
 		start := info.GetSrcOff()
-		bat := data.CloneWindow(int(start), int(info.GetSrcLen()), common.DefaultAllocator)
+		bat := data.CloneWindow(int(start), int(info.GetSrcLen()), engine.DefaultAllocator)
 		bat.Compact()
 		defer bat.Close()
 		attrs := cmd.Attrs
@@ -363,7 +365,7 @@ func replayAppendNodeCreateTS(node *updates.AppendNode) types.TS {
 }
 
 func (store *replayTxnStore) ensureReplayAObject(
-	id *common.ID,
+	id *model.ID,
 	isTombstone bool,
 	createHint types.TS,
 	observer wal.ReplayObserver,

@@ -26,14 +26,14 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 )
 
 type ObjectAppender interface {
-	GetID() *common.ID
+	GetID() *model.ID
 	GetMeta() any
 	// see more notes in flushtabletail.go
 	LockFreeze()
@@ -67,7 +67,7 @@ type Object interface {
 	ObjectReplayer
 
 	GetRowsOnReplay() uint64
-	GetID() *common.ID
+	GetID() *model.ID
 	IsAppendable() bool
 	PrepareCompact() bool
 	PrepareCompactInfo() (bool, string)
@@ -113,7 +113,7 @@ type Object interface {
 		mp *mpool.MPool,
 	) (err error)
 	GetValue(ctx context.Context, txn txnif.AsyncTxn, readSchema any, blkID uint16, row, col int, skipCheckDelete bool, mp *mpool.MPool) (any, bool, error)
-	PPString(level common.PPLevel, depth int, prefix string, blkid int) string
+	PPString(level model.PPLevel, depth int, prefix string, blkid int) string
 	EstimateMemSize() int
 	GetRuntime() *dbutils.Runtime
 

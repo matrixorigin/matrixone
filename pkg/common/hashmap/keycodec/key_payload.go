@@ -17,9 +17,9 @@ package keycodec
 import (
 	"context"
 	"math"
-	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
@@ -42,28 +42,12 @@ type KeyPayload struct {
 // payloadRefs is the payload's shared reference count: a payload is handed to
 // several consumers, and the last Release runs the creator's cleanup once.
 type payloadRefs struct {
-	count   atomic.Int64
+	count   refs.Count
 	release func()
 }
 
-func (r *payloadRefs) retain() bool {
-	for {
-		count := r.count.Load()
-		if count <= 0 {
-			return false
-		}
-		if r.count.CompareAndSwap(count, count+1) {
-			return true
-		}
-	}
-}
-
 func (r *payloadRefs) drop() {
-	count := r.count.Add(-1)
-	if count < 0 {
-		panic("runtime key payload release underflow")
-	}
-	if count == 0 && r.release != nil {
+	if r.count.Release() && r.release != nil {
 		release := r.release
 		r.release = nil
 		release()
@@ -174,7 +158,7 @@ func (p *KeyPayload) Type() types.Type {
 }
 
 func (p *KeyPayload) Retain() bool {
-	return p != nil && p.refs != nil && p.refs.retain()
+	return p != nil && p.refs != nil && p.refs.count.TryRetain()
 }
 
 func (p *KeyPayload) Release() {

@@ -18,11 +18,18 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 )
+
+// NewTxnID returns the id of a new txn. The txn keeps the bytes.
+func NewTxnID() []byte {
+	id := uuid.Must(uuid.NewV7())
+	return id[:]
+}
 
 func IDToIDCtx(id uint64) []byte {
 	ctx := make([]byte, 8)

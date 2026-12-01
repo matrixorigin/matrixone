@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package common
+package linkedlist
 
 import (
 	"sync"
@@ -37,14 +37,12 @@ dlist := NewGenericSortedDList[*Row](compare)
 n1 := dlist.Insert(&Row{id: 10}) // [10]
 n2 := dlist.Insert(&Row{id: 5})  // [10]<->[5]
 n3 := dlist.Insert(&Row{id: 13}) // [13]<->[10]<->[5]
-n3.id = 8
-dlist.Update(n3)                 // [10]<->[8]<->[5]
-dlist.Delete(n1)                 // [8]<->[5]
+dlist.Delete(n1)                 // [13]<->[5]
 
-it := NewGenericSortedDListIt(nil, dlist,true)
+it := NewGenericSortedDListIt(nil, dlist, true)
 for it.Valid() {
-	n := it.GetPayload()
-	// n.xxx
+	row := it.Get().GetPayload()
+	// row.xxx
 	it.Next()
 }
 */
@@ -68,32 +66,6 @@ func (l *GenericSortedDList[T]) GetHead() *GenericDLNode[T] {
 	return l.head
 }
 
-// Get the tail node
-func (l *GenericSortedDList[T]) GetTail() *GenericDLNode[T] {
-	return l.tail
-}
-
-// Update the node to keep the list be sorted
-//
-// [List] [1,x1] <-> [3,x3] <-> [10,x10] <-> [20,x20]
-//
-//	|
-//
-// [Node]                       [10,x10]
-//
-// --------- UPDATE [10,x10] TO [2, x10]--------------
-//
-// [List] [1,x1] <-> [2,x10] <-> [3,x3] <-> [20,x20]
-func (l *GenericSortedDList[T]) Update(n *GenericDLNode[T]) {
-	nhead, ntail := n.KeepSorted(l.compare)
-	if nhead != nil {
-		l.head = nhead
-	}
-	if ntail != nil {
-		l.tail = ntail
-	}
-}
-
 // Get the length of the list
 func (l *GenericSortedDList[T]) Depth() int {
 	return l.depth
@@ -109,7 +81,7 @@ func (l *GenericSortedDList[T]) Insert(payload T) *GenericDLNode[T] {
 		n    *GenericDLNode[T]
 		tail *GenericDLNode[T]
 	)
-	n, l.head, tail = InsertGenericDLNode(payload, l.head, l.compare)
+	n, l.head, tail = insertGenericDLNode(payload, l.head, l.compare)
 	if tail != nil {
 		l.tail = tail
 	}
@@ -144,9 +116,9 @@ func (l *GenericSortedDList[T]) Delete(n *GenericDLNode[T]) {
 // Loop the list and apply fn on each node
 func (l *GenericSortedDList[T]) Loop(fn func(n *GenericDLNode[T]) bool, reverse bool) {
 	if reverse {
-		LoopGenericSortedDList(l.tail, fn, reverse)
+		loopGenericSortedDList(l.tail, fn, reverse)
 	} else {
-		LoopGenericSortedDList(l.head, fn, reverse)
+		loopGenericSortedDList(l.head, fn, reverse)
 	}
 }
 
@@ -156,12 +128,10 @@ type GenericDLNode[T any] struct {
 	payload    T
 }
 
-func (l *GenericDLNode[T]) GetPayload() T              { return l.payload }
-func (l *GenericDLNode[T]) GetPrev() *GenericDLNode[T] { return l.prev }
-func (l *GenericDLNode[T]) GetNext() *GenericDLNode[T] { return l.next }
+func (l *GenericDLNode[T]) GetPayload() T { return l.payload }
 
 // Keep node be sorted in the list
-func (l *GenericDLNode[T]) KeepSorted(compare func(T, T) int) (head, tail *GenericDLNode[T]) {
+func (l *GenericDLNode[T]) keepSorted(compare func(T, T) int) (head, tail *GenericDLNode[T]) {
 	curr := l
 	head = curr
 	prev := l.prev
@@ -200,7 +170,7 @@ func (l *GenericDLNode[T]) KeepSorted(compare func(T, T) int) (head, tail *Gener
 // nhead is the new head node
 // ntail is the new tail node.
 // If ntail is not nil, tail is updated. Else tail is not updated
-func InsertGenericDLNode[T any](payload T,
+func insertGenericDLNode[T any](payload T,
 	head *GenericDLNode[T],
 	compare func(T, T) int) (node, nhead, ntail *GenericDLNode[T]) {
 	node = &GenericDLNode[T]{
@@ -214,7 +184,7 @@ func InsertGenericDLNode[T any](payload T,
 
 	node.next = head
 	head.prev = node
-	nhead, ntail = node.KeepSorted(compare)
+	nhead, ntail = node.keepSorted(compare)
 	return
 }
 
@@ -223,7 +193,7 @@ func InsertGenericDLNode[T any](payload T,
 // fn is operation applied to each node during iterating.
 // if fn(node) returns false, stop iterating.
 // reverse is true to loop in reversed way.
-func LoopGenericSortedDList[T any](head *GenericDLNode[T],
+func loopGenericSortedDList[T any](head *GenericDLNode[T],
 	fn func(node *GenericDLNode[T]) bool,
 	reverse bool) {
 	curr := head

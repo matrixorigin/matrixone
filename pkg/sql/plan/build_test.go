@@ -453,6 +453,94 @@ func TestPreparePublicationRejectsUnsupportedPattern(t *testing.T) {
 	}
 }
 
+func TestPrepareShowVariablesWhereParameter(t *testing.T) {
+	for _, binaryPrepare := range []bool{false, true} {
+		for _, tc := range []struct {
+			sql        string
+			ddlType    plan.DataDefinition_DdlType
+			paramTypes []int32
+		}{
+			{
+				"show variables where Variable_name = ?",
+				plan.DataDefinition_SHOW_VARIABLES,
+				[]int32{int32(types.T_varchar)},
+			},
+			{
+				"show variables where Variable_name = ? or Value = ?",
+				plan.DataDefinition_SHOW_VARIABLES,
+				[]int32{int32(types.T_varchar), int32(types.T_varchar)},
+			},
+			{
+				"show variables where Variable_name = 'autocommit'",
+				plan.DataDefinition_SHOW_VARIABLES,
+				nil,
+			},
+			{
+				"show variables like 'autocommit'",
+				plan.DataDefinition_SHOW_VARIABLES,
+				nil,
+			},
+			{
+				"show collation like 'utf8mb4_general_ci'",
+				plan.DataDefinition_SHOW_COLLATION,
+				nil,
+			},
+		} {
+			t.Run(fmt.Sprintf("binary=%t/%s", binaryPrepare, tc.sql), func(t *testing.T) {
+				ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+				var stmt tree.Prepare
+				if binaryPrepare {
+					parsed, err := mysql.Parse(ctx.GetContext(), tc.sql, 1)
+					require.NoError(t, err)
+					stmt = tree.NewPrepareStmt("stmt", parsed[0])
+				} else {
+					stmt = tree.NewPrepareString("stmt", tc.sql)
+				}
+				defer stmt.Free()
+				p, err := buildPrepare(stmt, ctx, nil)
+				require.NoError(t, err)
+				prepared := p.GetDcl().GetPrepare()
+				require.True(t, prepared.Plan.IsPrepare)
+				require.Equal(t, tc.ddlType, prepared.Plan.GetDdl().GetDdlType())
+				require.Nil(t, prepared.Plan.GetDdl().Query)
+				if tc.paramTypes == nil {
+					require.Empty(t, prepared.ParamTypes)
+				} else {
+					require.Equal(t, tc.paramTypes, prepared.ParamTypes)
+				}
+			})
+		}
+	}
+}
+
+func TestPrepareShowVariablesRejectsLikeMarker(t *testing.T) {
+	for _, sql := range []string{
+		"show variables like ?",
+		"show variables like concat('auto', ?)",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			stmt := tree.NewPrepareString("stmt", sql)
+			defer stmt.Free()
+			_, err := buildPrepare(stmt, NewMockCompilerContext(true, newPlanTestProcess(t)), nil)
+			require.ErrorContains(t, err, "SHOW VARIABLES parameter markers are supported only in the WHERE clause")
+		})
+	}
+}
+
+func TestPrepareShowCollationRejectsMarkers(t *testing.T) {
+	for _, sql := range []string{
+		"show collation like ?",
+		"show collation where Id = ?",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			stmt := tree.NewPrepareString("stmt", sql)
+			defer stmt.Free()
+			_, err := buildPrepare(stmt, NewMockCompilerContext(true, newPlanTestProcess(t)), nil)
+			require.ErrorContains(t, err, "SHOW COLLATION filters do not support parameter markers")
+		})
+	}
+}
+
 func TestPrepareDataBranchUsesFrontendExecutionPlan(t *testing.T) {
 	tests := []struct {
 		name       string

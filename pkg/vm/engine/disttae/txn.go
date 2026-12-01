@@ -50,7 +50,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/panjf2000/ants/v2"
 	"go.uber.org/zap"
@@ -526,7 +525,7 @@ func (txn *Transaction) assertWorkspaceAccountingLocked() {
 		}
 		return
 	}
-	common.DoIfDebugEnabled(func() {
+	logutil.DoIfDebugEnabled(func() {
 		if err := txn.checkWorkspaceAccountingLocked(); err != nil {
 			panic(err)
 		}
@@ -705,7 +704,7 @@ func (txn *Transaction) writeBatchWithAutoIncrEpochKnown(
 			}
 			var dataStr string
 			if bat != nil {
-				dataStr = common.MoBatchToString(bat, maxCnt)
+				dataStr = batch.MoBatchToString(bat, maxCnt)
 			}
 			logutil.Info(
 				"INJECT-LOG-WORKSPACE",
@@ -775,7 +774,7 @@ func checkPKDup(
 		}
 		key := vector.RowKey(pk, i)
 		if _, ok := mp[key]; ok {
-			return true, common.TypeStringValue(*colType, vector.GetAny(pk, i, false), false)
+			return true, types.TypeStringValue(*colType, vector.GetAny(pk, i, false), false)
 		}
 		mp[key] = true
 	}
@@ -5613,7 +5612,7 @@ func (txn *Transaction) getCachedTableByKey(
 }
 
 func (txn *Transaction) Commit(ctx context.Context) (reqs []txn.TxnRequest, err error) {
-	common.DoIfDebugEnabled(func() {
+	logutil.DoIfDebugEnabled(func() {
 		logutil.Debug(
 			"Transaction.Commit",
 			zap.String("txn", txn.op.Txn().DebugString()),

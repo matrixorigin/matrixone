@@ -20,9 +20,9 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 )
 
@@ -31,7 +31,7 @@ type AppendNode struct {
 	startRow    uint32
 	maxRow      uint32
 	mvcc        *AppendMVCCHandle
-	id          *common.ID
+	id          *model.ID
 	NodeType    handle.DeleteType
 	isTombstone bool
 }
@@ -76,7 +76,7 @@ func NewAppendNode(
 func NewEmptyAppendNode() *AppendNode {
 	return &AppendNode{
 		TxnMVCCNode: &txnbase.TxnMVCCNode{},
-		id:          &common.ID{},
+		id:          &model.ID{},
 	}
 }
 func (node *AppendNode) IsTombstone() bool {
@@ -105,7 +105,7 @@ func (node *AppendNode) GeneralVerboseString() string {
 	return node.GeneralDesc()
 }
 
-func (node *AppendNode) GetID() *common.ID {
+func (node *AppendNode) GetID() *model.ID {
 	return node.id
 }
 func (node *AppendNode) GetCommitTS() types.TS {
@@ -164,7 +164,7 @@ func (node *AppendNode) WriteTo(w io.Writer) (n int64, err error) {
 func (node *AppendNode) WriteToVersion(
 	w io.Writer, version uint16,
 ) (n int64, err error) {
-	cn, err := w.Write(common.EncodeID(node.mvcc.GetID()))
+	cn, err := w.Write(model.EncodeID(node.mvcc.GetID()))
 	if err != nil {
 		return
 	}
@@ -206,12 +206,12 @@ func (node *AppendNode) ReadFromVersion(
 ) (n int64, err error) {
 	var sn int
 	if node.id == nil {
-		node.id = &common.ID{}
+		node.id = &model.ID{}
 	}
-	if _, err = r.Read(common.EncodeID(node.id)); err != nil {
+	if _, err = r.Read(model.EncodeID(node.id)); err != nil {
 		return
 	}
-	n += common.IDSize
+	n += model.IDSize
 	if sn, err = r.Read(types.EncodeUint32(&node.startRow)); err != nil {
 		return
 	}

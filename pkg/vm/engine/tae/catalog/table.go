@@ -21,28 +21,33 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/docker/go-units"
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/linkedlist"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	apipb "github.com/matrixorigin/matrixone/pkg/pb/api"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/data"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"github.com/tidwall/btree"
+	"go.uber.org/zap"
 )
 
 type TableDataFactory = func(meta *TableEntry) data.Table
 
-func tableVisibilityFn[T *TableEntry](n *common.GenericDLNode[*TableEntry], txn txnif.TxnReader) (visible, dropped bool, name string) {
+func tableVisibilityFn[T *TableEntry](n *linkedlist.GenericDLNode[*TableEntry], txn txnif.TxnReader) (visible, dropped bool, name string) {
 	table := n.GetPayload()
 	visible, dropped, name = table.GetVisibilityAndName(txn)
 	return
@@ -51,7 +56,7 @@ func tableVisibilityFn[T *TableEntry](n *common.GenericDLNode[*TableEntry], txn 
 type TableEntry struct {
 	*BaseEntryImpl[*TableMVCCNode]
 	*TableNode
-	Stats     common.TableCompactStat
+	Stats     TableCompactStat
 	ID        uint64
 	db        *DBEntry
 	tableData data.Table
@@ -181,7 +186,7 @@ func NewReplayTableEntry() *TableEntry {
 		dataObjects:      NewObjectList(false),
 		tombstoneObjects: NewObjectList(true),
 		TableNode:        &TableNode{},
-		Stats:            common.NewTableCompactStatWithRandomMergeTime(),
+		Stats:            NewTableCompactStatWithRandomMergeTime(),
 	}
 	return e
 }
@@ -577,10 +582,10 @@ func (entry *TableEntry) GetDB() *DBEntry {
 	return entry.db
 }
 
-func (entry *TableEntry) PPString(level common.PPLevel, depth int, prefix string) string {
+func (entry *TableEntry) PPString(level model.PPLevel, depth int, prefix string) string {
 	var w bytes.Buffer
-	_, _ = w.WriteString(fmt.Sprintf("%s%s%s", common.RepeatStr("\t", depth), prefix, entry.StringWithLevel(level)))
-	if level == common.PPL0 {
+	_, _ = w.WriteString(fmt.Sprintf("%s%s%s", strings.Repeat("\t", depth+1), prefix, entry.StringWithLevel(level)))
+	if level == model.PPL0 {
 		return w.String()
 	}
 	it := entry.MakeDataObjectIt()
@@ -590,7 +595,7 @@ func (entry *TableEntry) PPString(level common.PPLevel, depth int, prefix string
 		_ = w.WriteByte('\n')
 		_, _ = w.WriteString(objectEntry.PPString(level, depth+1, prefix))
 	}
-	if level > common.PPL2 {
+	if level > model.PPL2 {
 		it := entry.MakeTombstoneObjectIt()
 		defer it.Release()
 		for it.Next() {
@@ -624,7 +629,7 @@ func (entry *TableEntry) ObjectCnt(isTombstone bool) int {
 	return entry.dataObjects.loadTree().Len()
 }
 
-func (entry *TableEntry) ObjectStats(level common.PPLevel, start, end int, isTombstone bool) (stat TableStat, w bytes.Buffer) {
+func (entry *TableEntry) ObjectStats(level model.PPLevel, start, end int, isTombstone bool) (stat TableStat, w bytes.Buffer) {
 	var it *VisibleCommittedObjectIt
 	readTxn := txnbase.MockTxnReaderWithNow()
 	if isTombstone {
@@ -636,13 +641,13 @@ func (entry *TableEntry) ObjectStats(level common.PPLevel, start, end int, isTom
 	}
 
 	defer it.Release()
-	zonemapKind := common.ZonemapPrintKindNormal
+	zonemapKind := ZonemapPrintKindNormal
 	if schema := entry.GetLastestSchemaLocked(isTombstone); schema.HasSortKey() && schema.GetSingleSortKey().Name == "__mo_cpkey_col" {
-		zonemapKind = common.ZonemapPrintKindCompose
+		zonemapKind = ZonemapPrintKindCompose
 	}
 
-	if level == common.PPL3 { // some magic, do not ask why
-		zonemapKind = common.ZonemapPrintKindHex
+	if level == model.PPL3 { // some magic, do not ask why
+		zonemapKind = ZonemapPrintKindHex
 	}
 
 	scanCount := 0
@@ -689,14 +694,14 @@ func (entry *TableEntry) ObjectStats(level common.PPLevel, start, end int, isTom
 		return zmA.CompareMax(zmB)
 	})
 
-	if level > common.PPL0 && level < common.PPL4 {
+	if level > model.PPL0 && level < model.PPL4 {
 		for _, objEntry := range objEntries {
 			_ = w.WriteByte('\n')
 			_, _ = w.WriteString(objEntry.ID().String())
 			_, _ = w.WriteString("\n    ")
 			_, _ = w.WriteString(objEntry.StatsString(zonemapKind))
 
-			if w.Len() > 8*common.Const1MBytes {
+			if w.Len() > 8*mpool.MB {
 				w.WriteString("\n...(truncated for too long, more than 8 MB)")
 				break
 			}
@@ -706,11 +711,11 @@ func (entry *TableEntry) ObjectStats(level common.PPLevel, start, end int, isTom
 		}
 	}
 
-	if level == common.PPL4 {
+	if level == model.PPL4 {
 		for _, objEntry := range objEntries {
 			_ = w.WriteByte('\n')
 			_, _ = w.WriteString(objEntry.ID().ShortStringEx() + " " + base64.StdEncoding.EncodeToString(objEntry.ObjectStats[:]))
-			if w.Len() > 64*common.Const1MBytes {
+			if w.Len() > 64*mpool.MB {
 				w.WriteString("\n...(truncated for too long, more than 64 MB)")
 				break
 			}
@@ -723,7 +728,7 @@ func (entry *TableEntry) ObjectStats(level common.PPLevel, start, end int, isTom
 	return
 }
 
-func (entry *TableEntry) ObjectStatsString(level common.PPLevel, start, end int, isTombstone bool) string {
+func (entry *TableEntry) ObjectStatsString(level model.PPLevel, start, end int, isTombstone bool) string {
 	stat, detail := entry.ObjectStats(level, start, end, isTombstone)
 
 	var avgCsize, avgRow, avgOsize int
@@ -736,8 +741,8 @@ func (entry *TableEntry) ObjectStatsString(level common.PPLevel, start, end int,
 	summary := fmt.Sprintf(
 		"summary: %d objs, %d unloaded, total orignal size:%s, average orignal size:%s, average rows:%d, average compressed size:%s",
 		stat.ObjectCnt, stat.ObjectCnt-stat.Loaded,
-		common.HumanReadableBytes(stat.OSize), common.HumanReadableBytes(avgOsize),
-		avgRow, common.HumanReadableBytes(avgCsize),
+		units.BytesSize(float64(stat.OSize)), units.BytesSize(float64(avgOsize)),
+		avgRow, units.BytesSize(float64(avgCsize)),
 	)
 	detail.WriteString(summary)
 	return detail.String()
@@ -749,14 +754,14 @@ func (entry *TableEntry) String() string {
 	return entry.StringLocked()
 }
 
-func (entry *TableEntry) StringWithLevel(level common.PPLevel) string {
+func (entry *TableEntry) StringWithLevel(level model.PPLevel) string {
 	entry.RLock()
 	defer entry.RUnlock()
 	return entry.StringLockedWithLevel(level)
 }
-func (entry *TableEntry) StringLockedWithLevel(level common.PPLevel) string {
+func (entry *TableEntry) StringLockedWithLevel(level model.PPLevel) string {
 	name := entry.GetLastestSchemaLocked(false).Name
-	if level <= common.PPL1 {
+	if level <= model.PPL1 {
 		return fmt.Sprintf("TBL[%d][name=%s][C@%s,D@%s]",
 			entry.ID, name, entry.GetCreatedAtLocked().ToString(), entry.GetDeleteAtLocked().ToString())
 	}
@@ -764,7 +769,7 @@ func (entry *TableEntry) StringLockedWithLevel(level common.PPLevel) string {
 }
 
 func (entry *TableEntry) StringLocked() string {
-	return entry.StringLockedWithLevel(common.PPL1)
+	return entry.StringLockedWithLevel(model.PPL1)
 }
 
 func (entry *TableEntry) GetCatalog() *Catalog { return entry.db.catalog }
@@ -796,8 +801,8 @@ func (entry *TableEntry) TryFindLastAppendableObject(isTombstone bool) (obj *Obj
 	return obj
 }
 
-func (entry *TableEntry) AsCommonID() *common.ID {
-	return &common.ID{
+func (entry *TableEntry) AsCommonID() *model.ID {
+	return &model.ID{
 		DbID:    entry.GetDB().ID,
 		TableID: entry.ID,
 	}
@@ -895,8 +900,8 @@ func (entry *TableEntry) getObjectList(isTombstone bool) *ObjectList {
 	return entry.dataObjects
 }
 func (entry *TableEntry) RemoveEntry(objectEntry *ObjectEntry) (err error) {
-	logutil.Debug("[Catalog]", common.OperationField("remove"),
-		common.OperandField(objectEntry.String()))
+	logutil.Debug("[Catalog]", zap.String("operation", "remove"),
+		zap.Any("operand", objectEntry.String()))
 	// objectEntry.Close()
 	entry.Lock()
 	defer entry.Unlock()
