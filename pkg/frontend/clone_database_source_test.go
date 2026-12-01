@@ -978,7 +978,22 @@ rows, err = run_sql("select 1")
 		{
 			name: "CTAS explicit definitions are not preserved by formatting",
 			body: `rows, err = mo.sql("create table source_db.copy (extra int default 7, id int primary key) as select id from source_db.probe")`,
-			want: "cannot be safely remapped",
+			want: "cannot safely remap table definitions",
+		},
+		{
+			name: "create table cluster key is omitted by formatting",
+			body: `rows, err = mo.sql("create table source_db.clustered (a int, b int) cluster by(a, b)")`,
+			want: "cannot safely remap table definitions",
+		},
+		{
+			name: "create table comment bytes change when reformatted",
+			body: `rows, err = mo.sql(r"create table source_db.commented (a int) comment 'left\\nright'")`,
+			want: "cannot safely remap table definitions",
+		},
+		{
+			name: "alter table definition is not reformatted",
+			body: `rows, err = mo.sql("alter table source_db.probe add column extra int default 7")`,
+			want: "cannot safely remap table definitions",
 		},
 		{
 			name: "table function with opaque relation arguments",
@@ -1031,6 +1046,13 @@ func TestRewriteCloneStarlarkSQLAllowsValueTableFunctions(t *testing.T) {
 	rewritten, err := rewriteCloneSQLRoutineBody(
 		context.Background(), query, "", "source_db", "target_db", 1, cloneStarlarkSQLLiteral,
 	)
+	require.NoError(t, err)
+	require.Equal(t, query, rewritten)
+}
+
+func TestRewriteCloneStarlarkSQLKeepsUnqualifiedTableDefinition(t *testing.T) {
+	const query = `create table commented (a int) comment 'left\\nright'`
+	rewritten, err := rewriteCloneSQLRoutineBody(context.Background(), query, "", "source_db", "target_db", 1, cloneStarlarkSQLLiteral)
 	require.NoError(t, err)
 	require.Equal(t, query, rewritten)
 }

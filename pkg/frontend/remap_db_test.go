@@ -690,9 +690,10 @@ func TestRemapCloneRoutineStatementsClosesNestedDatabaseReferences(t *testing.T)
 		stmts, err := parsers.Parse(context.Background(), dialect.MYSQL, sql, 1)
 		require.NoError(t, err)
 		defer freeStatements(stmts)
-		require.NoError(t, remapCloneRoutineStatements(
+		_, err = remapCloneRoutineStatements(
 			context.Background(), stmts, map[string]string{"source_db": "target_db"}, 1, false,
-		))
+		)
+		require.NoError(t, err)
 		return tree.StringWithOpts(stmts[0], dialect.MYSQL, tree.WithSingleQuoteString())
 	}
 
@@ -742,7 +743,7 @@ func TestRemapCloneRoutineStatementsClosesNestedDatabaseReferences(t *testing.T)
 			`alter table source_db.child drop column parent_id`, 1)
 		require.NoError(t, err)
 		defer freeStatements(stmts)
-		err = remapCloneRoutineStatements(
+		_, err = remapCloneRoutineStatements(
 			context.Background(), stmts, map[string]string{"source_db": "target_db"}, 1, false,
 		)
 		require.Error(t, err)

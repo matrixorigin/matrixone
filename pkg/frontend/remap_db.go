@@ -30,6 +30,7 @@ type remapDbContext struct {
 	lowerCaseTableNames int64
 	remapUseDatabase    bool
 	unsupported         *bool
+	remapped            *bool
 	// rejectUseStateChanges makes dependency collection fail closed for routine
 	// bodies that execute USE. The default database is then path-dependent for
 	// control-flow branches, and assigning one database to every unqualified
@@ -72,7 +73,11 @@ func lookupRemappedDatabase(databases map[string]string, database string, lowerC
 }
 
 func (remap remapDbContext) lookup(database string) (string, bool) {
-	return lookupRemappedDatabase(remap.databases, database, remap.lowerCaseTableNames)
+	target, ok := lookupRemappedDatabase(remap.databases, database, remap.lowerCaseTableNames)
+	if remap.remapped != nil && ok {
+		*remap.remapped = true
+	}
+	return target, ok
 }
 
 func (remap remapDbContext) fail(err error) {
@@ -156,28 +161,33 @@ func applyRemapDbByStatement(
 // persistence rule for a cloned SQL routine: every executable statement must
 // be structurally audited. Leaving an unhandled statement unchanged is safe
 // for a one-shot query remap, but not for a procedure body that will execute
-// after the source database may have been dropped.
+// after the source database may have been dropped. For Starlark literals it
+// also reports whether the walk found a database reference to remap.
 func remapCloneRoutineStatements(
 	ctx context.Context,
 	stmts []tree.Statement,
 	remap map[string]string,
 	lowerCaseTableNames int64,
 	starlarkSQL bool,
-) error {
+) (remapped bool, err error) {
 	normalized, err := parsers.NormalizeAndValidateRemapDb(ctx, remap, lowerCaseTableNames)
 	if err != nil {
-		return err
+		return false, err
 	}
 	unsupported := false
+	var remappedFlag *bool
+	if starlarkSQL {
+		remappedFlag = &remapped
+	}
 	if !remapDbInStatements(stmts, remapDbContext{
 		ctx: ctx, databases: normalized, lowerCaseTableNames: lowerCaseTableNames,
-		remapUseDatabase: true, starlarkSQL: starlarkSQL, unsupported: &unsupported,
+		remapUseDatabase: true, starlarkSQL: starlarkSQL, unsupported: &unsupported, remapped: remappedFlag,
 	}) || unsupported {
-		return moerr.NewNotSupported(ctx,
+		return false, moerr.NewNotSupported(ctx,
 			"cloned SQL routine contains a statement whose database references cannot be safely remapped",
 		)
 	}
-	return nil
+	return remapped, nil
 }
 
 func (remap remapDbContext) markUnsupported() {
@@ -359,6 +369,7 @@ func remapDbInStmt(stmt tree.Statement, remap remapDbContext) bool {
 		// the statement is persisted and reparsed, so do not install it in
 		// a cloned Starlark routine.
 		if remap.starlarkSQL {
+			remap.markUnsupported()
 			return false
 		}
 		remapTableName(s.Table, remap)
@@ -495,11 +506,6 @@ func remapDbInStmt(stmt tree.Statement, remap remapDbContext) bool {
 	// too, as are TRUNCATE TABLE and RENAME TABLE. Database-level statements that
 	// are not structurally remapped remain unsupported in cloned SQL routines.
 	case *tree.CreateTable:
-		// CREATE TABLE AS SELECT formatting omits explicit column definitions.
-		if remap.starlarkSQL && s.IsAsSelect && len(s.Defs) != 0 {
-			remap.markUnsupported()
-			return false
-		}
 		remapTableName(&s.Table, remap)
 		remapTableName(&s.LikeTableName, remap)
 		if !remapDbInTableDefs(s.Defs, remap) {

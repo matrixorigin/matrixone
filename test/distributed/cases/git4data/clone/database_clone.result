@@ -253,7 +253,37 @@ $$
 rows, err = mo.sql("create table db_clone_unaudited.made (extra int default 7, id int primary key) as select id from db_clone_unaudited.probe")
 $$;
 create database db_clone_unaudited_copy clone db_clone_unaudited;
-not supported: cannot safely rewrite SQL passed to mo.sql in cloned Starlark routine at line 2: not supported: cloned SQL routine contains a statement whose database references cannot be safely remapped
+not supported: cannot safely rewrite SQL passed to mo.sql in cloned Starlark routine at line 2: not supported: cannot safely remap table definitions in a cloned Starlark routine
+select count(*) as target_databases from mo_catalog.mo_database where datname = 'db_clone_unaudited_copy';
+target_databases
+0
+drop procedure db_clone_unaudited.p;
+create procedure db_clone_unaudited.p() language 'starlark'
+$$
+rows, err = mo.sql("create table db_clone_unaudited.clustered (a int, b int) cluster by(a, b)")
+$$;
+create database db_clone_unaudited_copy clone db_clone_unaudited;
+not supported: cannot safely rewrite SQL passed to mo.sql in cloned Starlark routine at line 2: not supported: cannot safely remap table definitions in a cloned Starlark routine
+select count(*) as target_databases from mo_catalog.mo_database where datname = 'db_clone_unaudited_copy';
+target_databases
+0
+drop procedure db_clone_unaudited.p;
+create procedure db_clone_unaudited.p() language 'starlark'
+$$
+rows, err = mo.sql(r"create table db_clone_unaudited.commented (a int) comment 'left\\nright'")
+$$;
+create database db_clone_unaudited_copy clone db_clone_unaudited;
+not supported: cannot safely rewrite SQL passed to mo.sql in cloned Starlark routine at line 2: not supported: cannot safely remap table definitions in a cloned Starlark routine
+select count(*) as target_databases from mo_catalog.mo_database where datname = 'db_clone_unaudited_copy';
+target_databases
+0
+drop procedure db_clone_unaudited.p;
+create procedure db_clone_unaudited.p() language 'starlark'
+$$
+rows, err = mo.sql("alter table db_clone_unaudited.probe add column extra int default 7")
+$$;
+create database db_clone_unaudited_copy clone db_clone_unaudited;
+not supported: cannot safely rewrite SQL passed to mo.sql in cloned Starlark routine at line 2: not supported: cannot safely remap table definitions in a cloned Starlark routine
 select count(*) as target_databases from mo_catalog.mo_database where datname = 'db_clone_unaudited_copy';
 target_databases
 0

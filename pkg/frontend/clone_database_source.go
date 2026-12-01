@@ -1044,13 +1044,28 @@ func rewriteCloneSQLRoutineBody(
 		options = append(options, tree.WithNoBackslashEscape())
 	}
 	original := formatCloneRoutineStatements(stmts, options...)
-	if err := remapCloneRoutineStatements(
+	remapped, err := remapCloneRoutineStatements(
 		ctx, stmts, map[string]string{srcDBName: dstDBName}, lowerCaseTableNames, starlarkSQL,
-	); err != nil {
+	)
+	if err != nil {
 		return "", err
+	}
+	if starlarkSQL {
+		if !remapped {
+			return body, nil
+		}
+		switch stmts[0].(type) {
+		case *tree.CreateTable, *tree.AlterTable:
+			// Table definition formatting can drop clauses or change literal
+			// values. Preserve the original SQL when no remap was needed.
+			return "", moerr.NewNotSupported(ctx, "cannot safely remap table definitions in a cloned Starlark routine")
+		}
 	}
 	rewritten := formatCloneRoutineStatements(stmts, options...)
 	if rewritten == original {
+		if starlarkSQL {
+			return "", moerr.NewNotSupported(ctx, "Starlark SQL formatting discarded a database remap")
+		}
 		return body, nil
 	}
 	if starlarkSQL {
