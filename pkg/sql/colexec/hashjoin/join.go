@@ -571,7 +571,7 @@ func (hashJoin *HashJoin) build(analyzer process.Analyzer, proc *process.Process
 				NeedsProbeForEmptyBuild: needsProbeForEmptyBuild,
 				NeedsBuildForEmptyProbe: needsBuildForEmptyProbe,
 				HashOnPK:                hashJoin.HashOnPK,
-				NeedAllocateSels:        !hashJoin.HashOnPK,
+				NeedAllocateSels:        !hashJoin.HashOnPK && !hashJoin.ProbesBuildKeyOnly(),
 				NeedBatches:             hashJoin.NeedBuildBatches(),
 				Budget:                  budget,
 			}, hashJoin.allocationAccount, mpool.AllocationOwnerHashBuild)
@@ -741,19 +741,6 @@ func (hashJoin *HashJoin) getSpilledInputBatch(proc *process.Process, analyzer p
 	}
 }
 
-func (hashJoin *HashJoin) usesMembershipProjection() bool {
-	ctr := &hashJoin.ctr
-	if (!ctr.probeLeftSemi && !ctr.probeLeftAnti) || ctr.probeTrackBuildMatches || hashJoin.NonEqCond != nil {
-		return false
-	}
-	for _, column := range hashJoin.ResultCols {
-		if column.Rel != 0 {
-			return false
-		}
-	}
-	return true
-}
-
 func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *vm.CallResult) error {
 	resMP, err := hashJoin.resultMP(proc)
 	if err != nil {
@@ -805,7 +792,7 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 	}
 	batchUnique := ctr.probeHashOnPK && hashJoin.NonEqCond == nil &&
 		((hashJoin.IsInner() && !ctr.probeTrackBuildMatches) || hashJoin.JoinType == plan.Node_RIGHT)
-	batchMembership := hashJoin.usesMembershipProjection()
+	batchMembership := hashJoin.ProbesBuildKeyOnly()
 	var probeCopy vector.UnionMultiFunc = (*vector.Vector).UnionMulti
 	if hashJoin.NonEqCond == nil && !ctr.probeHashOnPK && !batchMembership && ctr.probeRightSemiAnti {
 		// This invocation retains one probe input through every continuation.

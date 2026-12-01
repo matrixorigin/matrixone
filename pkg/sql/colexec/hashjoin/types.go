@@ -370,6 +370,20 @@ func (hashJoin *HashJoin) GetOperatorBase() *vm.OperatorBase {
 	return &hashJoin.OperatorBase
 }
 
+// ProbesBuildKeyOnly reports whether a hash hit alone decides a probe row's
+// output. Duplicate build rows do not need to carry row selections in this case.
+func (hashJoin *HashJoin) ProbesBuildKeyOnly() bool {
+	if (!hashJoin.IsLeftSemi() && !hashJoin.IsLeftAnti()) || hashJoin.NonEqCond != nil {
+		return false
+	}
+	for _, col := range hashJoin.ResultCols {
+		if col.Rel != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func (hashJoin *HashJoin) NeedBuildBatches() bool {
 	if hashJoin.IsAsof() {
 		return true
