@@ -1011,13 +1011,21 @@ type enumDomainParameter struct {
 }
 
 func (p *enumDomainParameter) init(ivecs []*vector.Vector, length int) error {
-	*p = enumDomainParameter{
-		payload:  vector.GenerateFunctionStrParameter(ivecs[0]),
-		constant: ivecs[0].IsConst(),
-	}
+	var encoding *vector.Vector
 	if len(ivecs) >= 3 {
-		p.encoding = vector.GenerateFunctionFixedTypeParameter[int64](ivecs[2])
-		p.constant = p.constant && ivecs[2].IsConst()
+		encoding = ivecs[2]
+	}
+	return p.initVectors(ivecs[0], encoding, length)
+}
+
+func (p *enumDomainParameter) initVectors(payload, encoding *vector.Vector, length int) error {
+	*p = enumDomainParameter{
+		payload:  vector.GenerateFunctionStrParameter(payload),
+		constant: payload.IsConst(),
+	}
+	if encoding != nil {
+		p.encoding = vector.GenerateFunctionFixedTypeParameter[int64](encoding)
+		p.constant = p.constant && encoding.IsConst()
 	}
 	if p.constant && length > 0 {
 		var err error
@@ -1094,51 +1102,133 @@ func CastIndexToValue(ivecs []*vector.Vector, result vector.FunctionResultWrappe
 	return nil
 }
 
-func CastValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	rs := vector.MustFunctionResult[types.Enum](result)
-	var domain enumDomainParameter
-	if err := domain.init(ivecs, length); err != nil {
+// enumAssignmentTarget owns the target lookup for the batch. Old expression
+// shapes omit collation and continue to use legacy member matching.
+type enumAssignmentTarget struct {
+	domain     enumDomainParameter
+	identities vector.FunctionParameterWrapper[int64]
+	constant   bool
+	lookup     types.EnumLookup
+	null       bool
+}
+
+func (t *enumAssignmentTarget) init(args []*vector.Vector, rows int) error {
+	if err := t.domain.init(args, rows); err != nil {
 		return err
 	}
-	values := vector.GenerateFunctionStrParameter(ivecs[1])
-	var identities vector.FunctionParameterWrapper[int64]
-	if len(ivecs) == 4 {
-		identities = vector.GenerateFunctionFixedTypeParameter[int64](ivecs[3])
+	t.constant = t.domain.constant
+	if len(args) >= 4 {
+		t.identities = vector.GenerateFunctionFixedTypeParameter[int64](args[3])
+		t.constant = t.constant && args[3].IsConst()
 	}
-	// Planner-generated payload, codec and collation arguments are constant.
-	// Decode and validate them once, even when the batch is too short to index.
-	fixed := domain.constant && (identities == nil || ivecs[3].IsConst())
-	var lookup types.EnumLookup
-	var domainNull bool
-	var err error
-	if fixed && length > 0 {
-		lookup, domainNull, err = enumLookupAt(&domain, identities, 0, length)
-		if err != nil {
-			return err
+	if t.constant && rows > 0 {
+		return t.decode(0, rows)
+	}
+	return nil
+}
+
+func (t *enumAssignmentTarget) decode(row uint64, rows int) error {
+	members, null, err := t.domain.get(row)
+	if err != nil {
+		return err
+	}
+	t.null = null
+	var id int64
+	if t.identities != nil {
+		id, null = t.identities.GetValue(row)
+		if null {
+			t.null = true
+			return nil
+		}
+		if id < 0 || id > int64(^uint32(0)) {
+			return moerr.NewInvalidInputNoCtxf("unsupported ENUM collation %d", id)
 		}
 	}
+	t.lookup, err = types.NewEnumLookup(members, uint32(id), shouldIndexEnumDomain(members, rows))
+	return err
+}
+
+func (t *enumAssignmentTarget) at(row uint64) error {
+	if !t.constant {
+		return t.decode(row, 1)
+	}
+	return nil
+}
+
+func (t *enumAssignmentTarget) parse(label string, ignore bool) (types.Enum, error) {
+	ordinal, err := t.lookup.Parse(label)
+	if err != nil && ignore {
+		return 0, nil
+	}
+	return ordinal, err
+}
+
+func CastValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	var target enumAssignmentTarget
+	if err := target.init(ivecs, length); err != nil {
+		return err
+	}
+	rs := vector.MustFunctionResult[types.Enum](result)
+	values := vector.GenerateFunctionStrParameter(ivecs[1])
+	ignore := statementIgnore(proc)
 	for i := uint64(0); i < uint64(length); i++ {
-		if !fixed {
-			lookup, domainNull, err = enumLookupAt(&domain, identities, i, 1)
+		if err := target.at(i); err != nil {
+			return err
+		}
+		value, null := values.GetStrValue(i)
+		null = null || target.null || selectList.Contains(i)
+		var ordinal types.Enum
+		if !null {
+			var err error
+			ordinal, err = target.parse(functionUtil.QuickBytesToStr(value), ignore)
 			if err != nil {
 				return err
 			}
 		}
-		value, valueNull := values.GetStrValue(i)
-		if domainNull || valueNull {
-			if err := rs.Append(0, true); err != nil {
-				return err
-			}
-			continue
+		if err := rs.Append(ordinal, null); err != nil {
+			return err
 		}
-		index, err := lookup.Parse(functionUtil.QuickBytesToStr(value))
+	}
+	return nil
+}
+
+// The typed overload takes target members, the source ordinal, target codec
+// and collation, then source members and codec. Only nonzero ordinals have a
+// source label. A corrupt source ordinal is a read error, even under IGNORE.
+func castEnumToEnum(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	var target enumAssignmentTarget
+	if err := target.init(ivecs, length); err != nil {
+		return err
+	}
+	var source enumDomainParameter
+	if err := source.initVectors(ivecs[4], ivecs[5], length); err != nil {
+		return err
+	}
+	values := vector.GenerateFunctionFixedTypeParameter[types.Enum](ivecs[1])
+	rs := vector.MustFunctionResult[types.Enum](result)
+	ignore := statementIgnore(proc)
+	for i := uint64(0); i < uint64(length); i++ {
+		if err := target.at(i); err != nil {
+			return err
+		}
+		members, sourceNull, err := source.get(i)
 		if err != nil {
-			if !statementIgnore(proc) {
+			return err
+		}
+		value, null := values.GetValue(i)
+		null = null || sourceNull || target.null || selectList.Contains(i)
+		var ordinal types.Enum
+		if !null && value != 0 {
+			label, err := members.Value(value)
+			if err != nil {
 				return err
 			}
-			index = 0
+			ordinal, err = target.parse(label, ignore)
+			if err != nil {
+				return err
+			}
 		}
-		if err := rs.Append(index, false); err != nil {
+		if err := rs.Append(ordinal, null); err != nil {
 			return err
 		}
 	}
@@ -1208,26 +1298,6 @@ const (
 // Count actual decoded labels; commas inside a label are not members.
 func shouldIndexEnumDomain(members types.EnumMembers, rows int) bool {
 	return rows >= enumValueIndexMinRows && len(members) >= enumValueIndexMinLabels
-}
-
-func enumLookupAt(domain *enumDomainParameter, identities vector.FunctionParameterWrapper[int64], row uint64, rows int) (types.EnumLookup, bool, error) {
-	members, domainNull, err := domain.get(row)
-	if err != nil {
-		return types.EnumLookup{}, false, err
-	}
-	var id int64
-	if identities != nil {
-		var null bool
-		id, null = identities.GetValue(row)
-		if null {
-			return types.EnumLookup{}, true, nil
-		}
-		if id < 0 || id > int64(^uint32(0)) {
-			return types.EnumLookup{}, false, moerr.NewInvalidInputNoCtxf("unsupported ENUM collation %d", id)
-		}
-	}
-	lookup, err := types.NewEnumLookup(members, uint32(id), shouldIndexEnumDomain(members, rows))
-	return lookup, domainNull, err
 }
 
 // CastIndexValueToIndex checks a numeric input against the actual member count.

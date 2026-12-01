@@ -3553,26 +3553,11 @@ func (builder *QueryBuilder) initInsertReplaceStmtWithCTEReuse(bindCtx *BindCont
 				}
 				projExpr = raw
 			}
-			projExpr, err = funcCastForEnumType(builder.GetContext(), projExpr, tableDef.Cols[colIdx].Typ)
-			if err != nil {
-				return 0, nil, nil, err
-			}
-		} else if isSetPlanType(&tableDef.Cols[colIdx].Typ) {
-			projExpr, err = funcCastForSetType(builder.GetContext(), projExpr, tableDef.Cols[colIdx].Typ)
-			if err != nil {
-				return 0, nil, nil, err
-			}
-		} else if isGeometryPlanType(&tableDef.Cols[colIdx].Typ) {
-			projExpr, err = funcCastForGeometryType(builder.GetContext(), projExpr, tableDef.Cols[colIdx].Typ)
-			if err != nil {
-				return 0, nil, nil, err
-			}
-		} else {
-			projExpr, err = builder.forceProjectedAssignmentCastExpr(
-				projExpr, lastNode.ProjectList[i], tableDef.Cols[colIdx].Typ, builder.isInsertIgnore)
-			if err != nil {
-				return 0, nil, nil, err
-			}
+		}
+		projExpr, err = builder.forceProjectedAssignmentCastExpr(
+			projExpr, lastNode.ProjectList[i], tableDef.Cols[colIdx].Typ, builder.isInsertIgnore)
+		if err != nil {
+			return 0, nil, nil, err
 		}
 		insertColToExpr[column] = projExpr
 	}
@@ -3901,19 +3886,13 @@ func (builder *QueryBuilder) buildValueScan(
 	for i, colName := range colNames {
 		col := tableDef.Cols[tableDef.Name2ColIndex[colName]]
 		colTyp := makeTypeByPlan2Type(col.Typ)
-		targetTyp := &plan.Expr{
-			Typ: col.Typ,
-			Expr: &plan.Expr_T{
-				T: &plan.TargetType{},
-			},
-		}
 		var defExpr *plan.Expr
 		if isAllDefault {
 			defExpr, err := getDefaultExpr(builder.GetContext(), col)
 			if err != nil {
 				return 0, err
 			}
-			defExpr, err = builder.forceCastExpr2(defExpr, colTyp, targetTyp, builder.isInsertIgnore)
+			defExpr, err = builder.forceAssignmentCastExpr(defExpr, col.Typ, builder.isInsertIgnore)
 			if err != nil {
 				return 0, err
 			}
@@ -4035,7 +4014,7 @@ func (builder *QueryBuilder) buildValueScan(
 						}
 					}
 				}
-				defExpr, err = builder.forceCastExpr2(defExpr, colTyp, targetTyp, builder.isInsertIgnore)
+				defExpr, err = builder.forceAssignmentCastExpr(defExpr, col.Typ, builder.isInsertIgnore)
 				if err != nil {
 					return 0, err
 				}

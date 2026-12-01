@@ -780,25 +780,30 @@ func funcCastForEnumType(ctx context.Context, expr *Expr, targetType Type) (*Exp
 	if raw, ok := storedMySQLSpecialTypeExpr(expr); ok && isEnumPlanType(&raw.Typ) {
 		expr = raw
 	}
-	var sourceEnum *Expr
-	if isEnumPlanType(&expr.Typ) {
+	funcName := moEnumCastValueToIndexFun
+	var args []*Expr
+	switch {
+	case isEnumPlanType(&expr.Typ):
+		if err := types.ValidateEnumCollation(expr.Typ.EnumCollation); err != nil {
+			return nil, err
+		}
 		if sameTypeMemberDomain(&expr.Typ, &targetType) {
 			expr.Typ = targetType
 			return expr, nil
 		}
-		sourceEnum = DeepCopyExpr(expr)
-		var err error
-		expr, err = makeEnumOrSetDisplayValue(ctx, expr)
-		if err != nil {
-			return nil, err
+		// A stored ordinal identifies its label in the source domain. Pass
+		// the source once so NULL and the error ordinal survive the remap.
+		args = []*Expr{
+			makePlan2StringConstExprWithType(targetType.Enumvalues), expr,
+			makePlan2Int64ConstExprWithType(int64(targetType.EnumEncoding)),
+			makePlan2Int64ConstExprWithType(int64(targetType.EnumCollation)),
+			makePlan2StringConstExprWithType(expr.Typ.Enumvalues),
+			makePlan2Int64ConstExprWithType(int64(expr.Typ.EnumEncoding)),
 		}
-	}
-	funcName := moEnumCastValueToIndexFun
-	if types.T(expr.Typ.Id).IsInteger() {
+	case types.T(expr.Typ.Id).IsInteger():
 		funcName = moEnumCastIndexValueToIndexFun
-	}
-	args := mysqlSpecialTypeArgs(&targetType, expr)
-	if funcName == moEnumCastValueToIndexFun {
+		args = mysqlSpecialTypeArgs(&targetType, expr)
+	default:
 		args = enumValueToIndexArgs(&targetType, expr)
 	}
 	converted, err := BindFuncExprImplByPlanExpr(ctx, funcName, args)
@@ -806,24 +811,6 @@ func funcCastForEnumType(ctx context.Context, expr *Expr, targetType Type) (*Exp
 		return nil, err
 	}
 	converted.Typ = targetType
-	if sourceEnum != nil {
-		// A display string cannot distinguish the error member from a declared
-		// empty label. Preserve ordinal zero before remapping valid labels.
-		zero := &plan.Expr{Typ: sourceEnum.Typ, Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-			Value: &plan.Literal_EnumVal{EnumVal: 0},
-		}}}
-		isErrorMember, err := BindFuncExprImplByPlanExpr(ctx, "=", []*Expr{sourceEnum, zero})
-		if err != nil {
-			return nil, err
-		}
-		targetZero := *zero
-		targetZero.Typ = targetType
-		converted, err = BindFuncExprImplByPlanExpr(ctx, "case", []*Expr{isErrorMember, &targetZero, converted})
-		if err != nil {
-			return nil, err
-		}
-		converted.Typ = targetType
-	}
 	return converted, nil
 }
 

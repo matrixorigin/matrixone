@@ -299,6 +299,28 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		exec(t, "insert into dst_delimited select id,e from seed_delimited")
 		assert.Equal(t, []witness{{1, "A", "41", 4}, {2, "a", "61", 3}, {3, "", "", 1}, {4, "comma,value", "636F6D6D612C76616C7565", 2}}, read(t, "dst_delimited"))
 	})
+	t.Run("partial target domain", func(t *testing.T) {
+		mk(t, "partial_src", "enum('A','unused')"+opt)
+		mk(t, "partial_dst", "enum('a','A')"+opt)
+		exec(t, "insert into partial_src values(1,'A'),(2,'unused')")
+		exec(t, "insert ignore into partial_src values(3,'invalid')")
+		exec(t, "insert into partial_dst select id,e from partial_src where id<>2")
+		kept := []witness{{1, "A", "41", 2}, {3, "", "", 0}}
+		require.Equal(t, kept, read(t, "partial_dst"))
+
+		_, err := conn.ExecContext(ctx, "insert into partial_dst select id+10,e from partial_src")
+		require.ErrorContains(t, err, "unused")
+		require.Equal(t, kept, read(t, "partial_dst"))
+		exec(t, "insert ignore into partial_dst select id,e from partial_src where id=2")
+		require.Equal(t, []witness{{1, "A", "41", 2}, {2, "", "", 0}, {3, "", "", 0}}, read(t, "partial_dst"))
+	})
+	t.Run("previous assignment overloads", func(t *testing.T) {
+		var legacy, framed, binary int
+		err := conn.QueryRowContext(ctx, "select cast_value_to_index('A,a','a')+0, "+
+			"cast_value_to_index('2#1:A1:a','a',1)+0, cast_value_to_index('A,a','a',0,2)+0").Scan(&legacy, &framed, &binary)
+		require.NoError(t, err)
+		require.Equal(t, []int{1, 1, 2}, []int{legacy, framed, binary})
+	})
 	t.Run("case insensitive lookup unchanged", func(t *testing.T) {
 		mk(t, "ci_dst", "enum('a','Other') character set utf8mb4 collate utf8mb4_general_ci")
 		exec(t, "insert into ci_dst values(1,'A'),(2,'oThEr')")

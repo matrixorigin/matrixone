@@ -536,6 +536,61 @@ func TestEnumChangingDomains(t *testing.T) {
 	}
 }
 
+func TestEnumToEnumAssignment(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	proc.SetStmtProfile(&process.StmtProfile{})
+	text, integer, enum := types.T_varchar.ToType(), types.T_int64.ToType(), types.T_enum.ToType()
+	// Vary both domain codecs and target collation in the same vector.
+	inputs := []FunctionTestInput{
+		NewFunctionTestInput(text, []string{"a,A", "3#0:1:A1:2", "a,A", "a,A", "a,A", "3#0:1:A1:2"}, nil),
+		NewFunctionTestInput(enum, []types.Enum{1, 2, 0, 1, 3, 3}, []bool{false, false, false, true, false, false}),
+		NewFunctionTestInput(integer, []int64{0, 1, 0, 0, 0, 1}, nil),
+		NewFunctionTestInput(integer, []int64{2, 2, 2, 2, 3, 2}, nil),
+		NewFunctionTestInput(text, []string{"A,a,unused", "3#1:A0:1:2", "A,a", "A,a", "x,y,Á", "3#1:A0:1:2"}, nil),
+		NewFunctionTestInput(integer, []int64{0, 1, 0, 0, 0, 1}, nil),
+	}
+	result := NewFunctionTestResult(enum, false, []types.Enum{2, 1, 0, 0, 1, 3}, []bool{false, false, false, true, false, false})
+	check := NewFunctionTestCase(proc, inputs, result, castEnumToEnum)
+	ok, info := check.Run()
+	require.True(t, ok, info)
+
+	// A CASE branch can exclude a row whose stored ordinal would fail to decode.
+	inputs[1] = NewFunctionTestInput(enum, []types.Enum{1, 2, 0, 1, 3, 99}, []bool{false, false, false, true, false, false})
+	result = NewFunctionTestResult(enum, false, []types.Enum{2, 1, 0, 0, 1, 0}, []bool{false, false, false, true, false, true})
+	check = NewFunctionTestCase(proc, inputs, result, func(args []*vector.Vector, out vector.FunctionResultWrapper, p *process.Process, n int, _ *FunctionSelectList) error {
+		mask := &FunctionSelectList{AnyNull: true, SelectList: []bool{true, true, true, true, true, false}}
+		return castEnumToEnum(args, out, p, n, mask)
+	})
+	ok, info = check.Run()
+	require.True(t, ok, info)
+
+	for _, tc := range []struct {
+		name         string
+		value        types.Enum
+		ignore, fail bool
+	}{
+		{"missing target label in strict mode", 2, false, true},
+		{"missing target label under IGNORE", 2, true, false},
+		{"invalid source ordinal under IGNORE", 3, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", tc.ignore)
+			args := []FunctionTestInput{
+				NewFunctionTestConstInput(text, []string{"a"}, nil),
+				NewFunctionTestInput(enum, []types.Enum{tc.value}, nil),
+				NewFunctionTestConstInput(integer, []int64{0}, nil),
+				NewFunctionTestConstInput(integer, []int64{2}, nil),
+				NewFunctionTestConstInput(text, []string{"a,missing"}, nil),
+				NewFunctionTestConstInput(integer, []int64{0}, nil),
+			}
+			want := NewFunctionTestResult(enum, tc.fail, []types.Enum{0}, nil)
+			check := NewFunctionTestCase(proc, args, want, castEnumToEnum)
+			ok, info := check.Run()
+			require.True(t, ok, info)
+		})
+	}
+}
+
 func TestEnumCollationPerRow(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	proc.SetStmtProfile(&process.StmtProfile{})

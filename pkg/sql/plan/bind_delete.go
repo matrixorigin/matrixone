@@ -97,7 +97,7 @@ func normalizeDeleteOldValueExpr(ctx context.Context, expr *plan.Expr, targetTyp
 		expr = raw
 	}
 	if isEnumPlanType(&targetType) {
-		return funcCastForEnumType(ctx, expr, targetType)
+		return forceAssignmentCastExpr(ctx, expr, targetType)
 	}
 	return funcCastForSetType(ctx, expr, targetType)
 }

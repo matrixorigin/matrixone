@@ -131,20 +131,12 @@ func bindRepeatedAssignment(
 		}
 	}
 	sourceValue := DeepCopyExpr(value)
-	switch {
-	case isEnumPlanType(&col.Typ):
-		value, err = funcCastForEnumType(builder.GetContext(), value, col.Typ)
-	case isSetPlanType(&col.Typ):
-		if fn := value.GetF(); isSetDisplayValueExpr(value) && validMySQLSpecialDisplayCall(fn) && sameTypeMemberDomain(&fn.Args[1].Typ, &col.Typ) {
-			value, _ = storedSetBitmapExpr(value)
-			value.Typ = col.Typ
-			value.Typ.NotNullable = sourceValue.Typ.NotNullable
-		} else {
-			value, err = funcCastForSetType(builder.GetContext(), value, col.Typ)
-		}
-	case isGeometryPlanType(&col.Typ):
-		value, err = funcCastForGeometryType(builder.GetContext(), value, col.Typ)
-	default:
+	if fn := value.GetF(); isSetPlanType(&col.Typ) && isSetDisplayValueExpr(value) &&
+		validMySQLSpecialDisplayCall(fn) && sameTypeMemberDomain(&fn.Args[1].Typ, &col.Typ) {
+		value, _ = storedSetBitmapExpr(value)
+		value.Typ = col.Typ
+		value.Typ.NotNullable = sourceValue.Typ.NotNullable
+	} else {
 		value, err = builder.forceProjectedAssignmentCastExpr(value, sourceValue, col.Typ, isIgnore)
 	}
 	if err != nil {

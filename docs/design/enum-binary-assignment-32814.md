@@ -11,8 +11,12 @@ members and assignment identity can transfer raw ordinals. DISTINCT still
 recovers visible bytes exactly in the source domain before assigning to the
 destination. Duplicate-key updates use this same conversion for literals,
 prepared parameters, incoming VALUES columns and references to earlier
-assignments in the update list. Physical type equality alone cannot establish
-that two ordinals mean the same thing.
+assignments in the update list. The binder emits one typed conversion when
+the domains differ. It evaluates the source once. The evaluator copies NULL
+and ordinal zero directly and resolves each observed nonzero ordinal through
+the source labels and the target lookup. A missing target label follows the
+statement's strict or IGNORE mode. An out-of-range source ordinal is a read
+error in either mode.
 
 Scalar and vector writes share member matching, trailing-space handling and
 numeric fallback. A constant vector domain is decoded and validated once per
@@ -26,8 +30,10 @@ member encoding and assignment identity remain distinct. The legacy and framed
 member codecs, native 16-byte type, serialized 20-byte type, and stored
 `uint16` ordinal layout remain unchanged. Unsupported authoring and malformed
 wire identities reject rather than aliasing to 0. Existing two- and
-three-argument expression overloads retain their meanings; new text
-assignments use an explicit four-argument overload. Exact supported names are
+three-argument expression overloads retain their meanings. Explicit text
+assignments use the four-argument overload. Typed cross-domain assignments
+append the source members and codec to those arguments and supply the raw
+ENUM ordinal in the value slot. Exact supported names are
 `utf8mb4_bin` and `utf8mb4_general_ci`.
 
 ## DDL provenance

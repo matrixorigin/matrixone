@@ -747,27 +747,10 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 				},
 			},
 		}
-		if isEnumPlanType(&tableDef.Cols[colIdx].Typ) {
-			projExpr, err = funcCastForEnumType(builder.GetContext(), projExpr, tableDef.Cols[colIdx].Typ)
-			if err != nil {
-				return false, nil, nil, err
-			}
-		} else if isSetPlanType(&tableDef.Cols[colIdx].Typ) {
-			projExpr, err = funcCastForSetType(builder.GetContext(), projExpr, tableDef.Cols[colIdx].Typ)
-			if err != nil {
-				return false, nil, nil, err
-			}
-		} else if isGeometryPlanType(&tableDef.Cols[colIdx].Typ) {
-			projExpr, err = funcCastForGeometryType(builder.GetContext(), projExpr, tableDef.Cols[colIdx].Typ)
-			if err != nil {
-				return false, nil, nil, err
-			}
-		} else {
-			projExpr, err = builder.forceProjectedAssignmentCastExpr(
-				projExpr, oldProject[i], tableDef.Cols[colIdx].Typ, builder.isInsertIgnore)
-			if err != nil {
-				return false, nil, nil, err
-			}
+		projExpr, err = builder.forceProjectedAssignmentCastExpr(
+			projExpr, oldProject[i], tableDef.Cols[colIdx].Typ, builder.isInsertIgnore)
+		if err != nil {
+			return false, nil, nil, err
 		}
 		insertColToExpr[column] = projExpr
 		if ifInsertFromUniqueColMap != nil {
@@ -983,85 +966,6 @@ func useAssignmentStrictCast(targetType Type) bool {
 	}
 }
 
-func forceCastExpr2(ctx context.Context, expr *Expr, t2 types.Type, targetType *plan.Expr) (*Expr, error) {
-	return forceCastExpr2WithIgnore(ctx, expr, t2, targetType, false)
-}
-
-// forceCastExpr2WithIgnore builds the assignment cast for a DML write when the
-// target plan.Expr is already known. For CHAR/VARCHAR targets it normally uses
-// cast_assign, which honors sql_mode at runtime (strict rejects over-length,
-// non-strict truncates). INSERT IGNORE and generic casts stay lenient.
-func forceCastExpr2WithIgnore(ctx context.Context, expr *Expr, t2 types.Type, targetType *plan.Expr, isIgnore bool) (*Expr, error) {
-	return forceCastExpr2WithProcess(ctx, expr, t2, targetType, isIgnore, nil)
-}
-
-func forceCastExpr2WithProcess(
-	ctx context.Context,
-	expr *Expr,
-	t2 types.Type,
-	targetType *plan.Expr,
-	isIgnore bool,
-	proc *process.Process,
-) (*Expr, error) {
-	if targetType.Typ.Id == 0 {
-		return expr, nil
-	}
-	if isEnumPlanType(&targetType.Typ) {
-		return funcCastForEnumType(ctx, expr, targetType.Typ)
-	}
-	var err error
-	var rewritten bool
-	expr, rewritten, err = rewriteMySQLSpecialTypeDisplayCast(ctx, expr, targetType.Typ)
-	if err != nil {
-		return nil, err
-	}
-	if rewritten {
-		return expr, nil
-	}
-	if isTypedArrayPlanType(&targetType.Typ) {
-		return funcCastForTypedArrayType(ctx, expr, targetType.Typ)
-	}
-	t1 := makeTypeByPlan2Expr(expr)
-	if t1.Eq(t2) {
-		return expr, nil
-	}
-
-	targetType.Typ.NotNullable = expr.Typ.NotNullable
-	// CHAR/VARCHAR assignments use the protocol-gated runtime assignment cast.
-	// Temporal assignments retain main's cast_strict behavior, while other
-	// conversions continue to use the generic cast.
-	funcName := assignmentCastFunctionName(targetType.Typ, isIgnore, proc)
-	fGet, err := function.GetFunctionByName(ctx, funcName, []types.Type{t1, t2})
-	if err != nil {
-		return nil, err
-	}
-	return &plan.Expr{
-		Expr: &plan.Expr_F{
-			F: &plan.Function{
-				Func: &ObjectRef{Obj: fGet.GetEncodedOverloadID(), ObjName: funcName},
-				Args: []*Expr{expr, targetType},
-			},
-		},
-		Typ: targetType.Typ,
-	}, nil
-}
-
-func (builder *QueryBuilder) forceCastExpr2(
-	expr *Expr,
-	t2 types.Type,
-	targetType *plan.Expr,
-	isIgnore bool,
-) (*Expr, error) {
-	return forceCastExpr2WithProcess(
-		builder.GetContext(),
-		expr,
-		t2,
-		targetType,
-		isIgnore,
-		builder.compCtx.GetProcess(),
-	)
-}
-
 func forceCastExpr(ctx context.Context, expr *Expr, targetType Type) (*Expr, error) {
 	return forceCastExprWithName(ctx, expr, targetType, "cast")
 }
@@ -1132,6 +1036,12 @@ func (builder *QueryBuilder) forceProjectedAssignmentCastExpr(
 	targetType Type,
 	isIgnore bool,
 ) (*Expr, error) {
+	if isSetPlanType(&targetType) {
+		return funcCastForSetType(builder.GetContext(), expr, targetType)
+	}
+	if isGeometryPlanType(&targetType) {
+		return funcCastForGeometryType(builder.GetContext(), expr, targetType)
+	}
 	var err error
 	var rewritten bool
 	expr, rewritten, err = builder.rewriteProjectedMySQLSpecialTypeDisplayCast(expr, sourceExpr, targetType)
@@ -1716,19 +1626,13 @@ func buildValueScan(
 	for i, colName := range updateColumns {
 		col := tableDef.Cols[colToIdx[colName]]
 		colTyp := makeTypeByPlan2Type(col.Typ)
-		targetTyp := &plan.Expr{
-			Typ: col.Typ,
-			Expr: &plan.Expr_T{
-				T: &plan.TargetType{},
-			},
-		}
 		var defExpr *Expr
 		if isAllDefault {
 			defExpr, err := getDefaultExpr(builder.GetContext(), col)
 			if err != nil {
 				return err
 			}
-			defExpr, err = builder.forceCastExpr2(defExpr, colTyp, targetTyp, builder.isInsertIgnore)
+			defExpr, err = builder.forceAssignmentCastExpr(defExpr, col.Typ, builder.isInsertIgnore)
 			if err != nil {
 				return err
 			}
@@ -1787,7 +1691,7 @@ func buildValueScan(
 						}
 					}
 				}
-				defExpr, err = builder.forceCastExpr2(defExpr, colTyp, targetTyp, builder.isInsertIgnore)
+				defExpr, err = builder.forceAssignmentCastExpr(defExpr, col.Typ, builder.isInsertIgnore)
 				if err != nil {
 					return err
 				}

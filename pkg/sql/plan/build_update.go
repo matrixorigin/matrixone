@@ -245,27 +245,10 @@ func rewriteUpdateQueryLastNode(builder *QueryBuilder, planCtxs []*dmlPlanCtx, l
 				if err != nil {
 					return err
 				}
-				if col != nil && isEnumPlanType(&col.Typ) {
-					lastNode.ProjectList[pos], err = funcCastForEnumType(builder.GetContext(), posExpr, col.Typ)
-					if err != nil {
-						return err
-					}
-				} else if col != nil && isSetPlanType(&col.Typ) {
-					lastNode.ProjectList[pos], err = funcCastForSetType(builder.GetContext(), posExpr, col.Typ)
-					if err != nil {
-						return err
-					}
-				} else if col != nil && isGeometryPlanType(&col.Typ) {
-					lastNode.ProjectList[pos], err = funcCastForGeometryType(builder.GetContext(), posExpr, col.Typ)
-					if err != nil {
-						return err
-					}
-				} else {
-					lastNode.ProjectList[pos], err = builder.forceProjectedAssignmentCastExpr(
-						posExpr, posExpr, col.Typ, isIgnore)
-					if err != nil {
-						return err
-					}
+				lastNode.ProjectList[pos], err = builder.forceProjectedAssignmentCastExpr(
+					posExpr, posExpr, col.Typ, isIgnore)
+				if err != nil {
+					return err
 				}
 
 			} else {
@@ -279,27 +262,10 @@ func rewriteUpdateQueryLastNode(builder *QueryBuilder, planCtxs []*dmlPlanCtx, l
 					lastNode.ProjectList[pos] = newDefExpr
 				}
 
-				if col != nil && isEnumPlanType(&col.Typ) {
-					lastNode.ProjectList[pos], err = funcCastForEnumType(builder.GetContext(), lastNode.ProjectList[pos], col.Typ)
-					if err != nil {
-						return err
-					}
-				} else if col != nil && isSetPlanType(&col.Typ) {
-					lastNode.ProjectList[pos], err = funcCastForSetType(builder.GetContext(), lastNode.ProjectList[pos], col.Typ)
-					if err != nil {
-						return err
-					}
-				} else if col != nil && isGeometryPlanType(&col.Typ) {
-					lastNode.ProjectList[pos], err = funcCastForGeometryType(builder.GetContext(), lastNode.ProjectList[pos], col.Typ)
-					if err != nil {
-						return err
-					}
-				} else {
-					lastNode.ProjectList[pos], err = builder.forceProjectedAssignmentCastExpr(
-						lastNode.ProjectList[pos], lastNode.ProjectList[pos], col.Typ, isIgnore)
-					if err != nil {
-						return err
-					}
+				lastNode.ProjectList[pos], err = builder.forceProjectedAssignmentCastExpr(
+					lastNode.ProjectList[pos], lastNode.ProjectList[pos], col.Typ, isIgnore)
+				if err != nil {
+					return err
 				}
 			}
 		}
