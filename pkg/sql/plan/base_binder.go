@@ -543,6 +543,14 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 	}
 
 	if colPos != NotFound {
+		if b.builder != nil && b.builder.queryPublication != nil {
+			if err = b.builder.queryPublication.recordColumn(relPos, colPos, b.builder.compCtx); err != nil {
+				return nil, err
+			}
+			if typ != nil && b.builder.queryPublication.nullExtended[relPos] {
+				typ.NotNullable = false
+			}
+		}
 		rawSpecial := b.bindRawMySQLSpecialType
 		if binding := b.ctx.bindingByTag[relPos]; binding != nil && binding.indexBackfillRaw {
 			rawSpecial = true
@@ -2596,6 +2604,16 @@ func (b *baseBinder) bindPreparedNumericAggregateFuncExpr(
 }
 
 func (b *baseBinder) bindFunction(name string, args []*plan.Expr) (*plan.Expr, error) {
+	if b.builder.queryPublication != nil {
+		if !queryPublicationComparisonIsStable(name, args) {
+			return nil, moerr.NewNotSupported(b.GetContext(), "session-dependent timestamp comparison in a query publication")
+		}
+		expression, err := b.bindQueryPublicationArithmetic(name, args)
+		if expression != nil || err != nil {
+			return expression, err
+		}
+	}
+
 	return bindFuncExprAndConstFoldMode(b.GetContext(), b.builder.compCtx.GetProcess(), name, args, b.builder.odkuValidationParams != nil)
 }
 
@@ -2837,6 +2855,17 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 			}
 		}
 	}
+	if b.builder != nil && b.builder.queryPublication != nil {
+		switch name {
+		case "and", "or", "xor", "not", "unary_mark":
+			for _, arg := range args {
+				if err := b.validateQueryPublicationTruthOperand(b.GetContext(), arg); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+
 	requiredZeroScalarRoots = zeroScalarSubqueryRoots(b.builder, args)
 	var err error
 	args, err = b.useStoredNoFromSpecialScalarArgs(name, astArgs, args)
@@ -2898,7 +2927,7 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 			builtinResult = true
 			return e, nil
 		}
-		if !strings.Contains(err.Error(), "not supported") {
+		if b.builder.queryPublication != nil || !strings.Contains(err.Error(), "not supported") {
 			return nil, err
 		}
 	} else {

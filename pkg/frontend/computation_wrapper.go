@@ -967,7 +967,7 @@ func initExecuteStmtParamWithResolverInSession(
 	cwft.hasPreparedSchedulingSQLMode = true
 	cwft.preparedSchedulingSQL = originSQL
 	retComp := prepareStmt.compile
-	if executionSes.IsBackgroundSession() {
+	if executionSes.IsBackgroundSession() || queryPublicationPlanIsDynamic(preparePlan.Plan) {
 		// A cached compile owns pipelines tied to the client process used at
 		// PREPARE time. A procedure executes with a distinct background process.
 		retComp = nil
@@ -1172,6 +1172,9 @@ func buildExecuteUserParams(
 }
 
 func shouldCachePrepareCompile(p *plan.Plan) bool {
+	if queryPublicationPlanIsDynamic(p) {
+		return false
+	}
 	if p == nil {
 		return true
 	}
@@ -1194,6 +1197,9 @@ func shouldCachePrepareCompile(p *plan.Plan) bool {
 }
 
 func shouldRebuildPreparePlan(schemaChanged bool, p *plan.Plan) bool {
+	if queryPublicationPlanIsDynamic(p) {
+		return true
+	}
 	if schemaChanged || p == nil {
 		return schemaChanged
 	}

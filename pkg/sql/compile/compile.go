@@ -4081,7 +4081,14 @@ func (c *Compile) compileTableScanDataSource(s *Scope) error {
 		if err != nil {
 			panic(err)
 		}
-		rel, err = db.Relation(ctx, node.TableDef.Name, c.proc)
+		if node.QueryPublicationRef != 0 {
+			rel, err = db.Relation(ctx, node.TableDef.Name, nil)
+			if err != nil || rel == nil || rel.GetTableID(ctx) != uint64(node.ObjRef.Obj) {
+				return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+			}
+		} else {
+			rel, err = db.Relation(ctx, node.TableDef.Name, c.proc)
+		}
 		if err != nil {
 			return err
 		}

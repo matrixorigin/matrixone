@@ -2449,6 +2449,7 @@ type privilegeItem struct {
 	tableName             string
 	isClusterTable        bool
 	clusterTableOperation clusterTableOperationType
+	queryPublication      bool
 }
 
 // compoundEntry is the entry has multi privilege items
@@ -7022,6 +7023,7 @@ type privilegeTips struct {
 	tableName             string
 	isClusterTable        bool
 	clusterTableOperation clusterTableOperationType
+	queryPublication      bool
 }
 
 type privilegeTipsArray []privilegeTips
@@ -7123,7 +7125,20 @@ func extractPrivilegeTipsAndInsertTarget(p *plan2.Plan) (privilegeTipsArray, *pl
 			}
 		}
 
+		for _, ref := range q.GetQueryPublicationReferences() {
+			if ref == nil {
+				continue
+			}
+			appendPt(privilegeTips{
+				typ: PrivilegeTypeSelect, objType: objectTypeTable, databaseName: ref.SubscriptionName,
+				tableName: ref.PublicationName, originViews: ref.OriginViews, queryPublication: true,
+				clusterTableOperation: clusterTableSelect,
+			})
+		}
 		for _, node := range q.Nodes {
+			if node == nil || node.QueryPublicationRef != 0 {
+				continue
+			}
 			if node.NodeType == plan.Node_TABLE_SCAN ||
 				(node.NodeType == plan.Node_EXTERNAL_SCAN &&
 					node.GetTableDef().GetTableType() == catalog.SystemExternalRel &&
@@ -7688,6 +7703,7 @@ func convertPrivilegeTipsToPrivilege(priv *privilege, arr privilegeTipsArray) {
 			privilegeTyp:          tips.typ,
 			objType:               tips.objType,
 			viewOnly:              tips.viewOnly,
+			queryPublication:      tips.queryPublication,
 			originViews:           tips.originViews,
 			directView:            tips.directView,
 			scanSnapshot:          tips.scanSnapshot,
@@ -8029,6 +8045,9 @@ func determineRoleSetHasPrivilegeSet(ctx context.Context, bh BackgroundExec, ses
 						if err != nil {
 							return false, 0, err
 						}
+						if mi.queryPublication {
+							pls = []privilegeLevelType{privilegeLevelStarStar, privilegeLevelDatabaseStar, privilegeLevelStar}
+						}
 
 						yes = false
 						writeDirectly := priv.writeDatabaseAndTableDirectly
@@ -8092,10 +8111,10 @@ func determineRoleSetHasPrivilegeSet(ctx context.Context, bh BackgroundExec, ses
 									int64(tenant.GetDefaultRoleID()) == moAdminRoleID && checkRoleId == roleId
 							}
 							if viewAllowed {
-								if skipBaseCheck || mi.viewOnly {
+								if (skipBaseCheck && !mi.queryPublication) || mi.viewOnly {
 									yes = true
 								} else {
-									useCache := usePrivilegeCache && cache != nil && checkRoleId == roleId &&
+									useCache := !mi.queryPublication && usePrivilegeCache && cache != nil && checkRoleId == roleId &&
 										(mi.scanSnapshot == nil || mi.scanSnapshot.Tenant == nil ||
 											mi.scanSnapshot.Tenant.TenantID == ses.GetTenantInfo().GetTenantID())
 									cacheToUse := cache
@@ -9304,6 +9323,9 @@ func authenticateCreateTableAsSelectSourcePrivilege(
 	// instead of manually parsing AST table references.
 	sourcePlan, err := buildPlan(ctx, ses, ses.GetTxnCompileCtx(), st.AsSource)
 	if err != nil {
+		return false, stats, err
+	}
+	if err := validateQueryPublicationPlan(sourcePlan); err != nil {
 		return false, stats, err
 	}
 	arr := extractPrivilegeTipsFromPlan(sourcePlan)

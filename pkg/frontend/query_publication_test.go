@@ -1,0 +1,507 @@
+// Copyright 2026 Matrix Origin
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+// http://www.apache.org/licenses/LICENSE-2.0
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package frontend
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/btree"
+)
+
+func TestQueryPublicationAuthorizationRetainsLogicalRead(t *testing.T) {
+	refs := []*plan.QueryPublicationReference{{
+		SubscriptionName: "local_sub", SubscriptionId: 101, PublicationName: "public_result",
+		PublisherId: 42, DefinitionId: "exact-authoring-identity",
+		OriginViews: []string{"4.local.consumer"},
+	}}
+	source := &plan.Node{NodeType: plan.Node_TABLE_SCAN, QueryPublicationRef: 1, ObjRef: &plan.ObjectRef{
+		SchemaName: "private", ObjName: "source", PubInfo: &plan.PubInfo{TenantId: 42},
+	}}
+	outer := &plan.Node{NodeType: plan.Node_TABLE_SCAN, ObjRef: &plan.ObjectRef{SchemaName: "local", ObjName: "another"}}
+	for _, nodes := range [][]*plan.Node{{source, outer}, {outer}, nil} {
+		query := &plan.Query{QueryPublicationReferences: refs, Nodes: nodes}
+		p := &plan.Plan{Plan: &plan.Plan_Query{Query: plan2.DeepCopyQuery(query)}}
+		require.NoError(t, validateQueryPublicationPlan(p))
+		tips := extractPrivilegeTipsFromPlan(p)
+		require.True(t, tips[0].queryPublication)
+		require.Equal(t, "local_sub", tips[0].databaseName)
+		require.Equal(t, "public_result", tips[0].tableName)
+		require.Equal(t, refs[0].OriginViews, tips[0].originViews)
+		if len(nodes) != 0 {
+			require.Len(t, tips, 2)
+			require.Equal(t, "another", tips[1].tableName)
+		} else {
+			require.Len(t, tips, 1)
+		}
+		require.True(t, queryPublicationPlanIsDynamic(p))
+		require.True(t, shouldRebuildPreparePlan(false, p))
+		require.False(t, shouldCachePrepareCompile(p))
+	}
+
+	bad := plan2.DeepCopyNode(source)
+	bad.ObjRef.PubInfo.TenantId = 99
+	p := &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{QueryPublicationReferences: refs, Nodes: []*plan.Node{bad}}}}
+	err := validateQueryPublicationPlan(p)
+	require.ErrorContains(t, err, "invalid query publication scan")
+}
+
+func TestQueryPublicationCatalogScopeDecoding(t *testing.T) {
+	ctx := context.Background()
+	encoded, err := json.Marshal(pubsub.QueryPublicationDefinition{
+		Version: pubsub.QueryPublicationVersion, ID: "fddc9123-3f05-4c09-a397-39dfa4413731", SQL: "select a from t",
+		Sources: []pubsub.QueryPublicationSource{{Name: "t", LogicalID: 1}},
+		Columns: []pubsub.QueryPublicationColumn{{Name: "a"}},
+	})
+	require.NoError(t, err)
+	cases := []struct {
+		name            string
+		scope           uint8
+		all, definition any
+		tables          string
+		invalid, query  bool
+	}{
+		{name: "legacy all", tables: "*", all: true},
+		{name: "legacy empty", all: false},
+		{name: "query", scope: 1, all: false, definition: string(encoded), query: true},
+		{name: "query missing", scope: 1, all: false, invalid: true, query: true},
+		{name: "query malformed", scope: 1, all: false, definition: "{", invalid: true, query: true},
+		{name: "query all conflict", scope: 1, all: true, definition: string(encoded), invalid: true, query: true},
+		{name: "query table conflict", scope: 1, tables: "same_name", all: false, definition: string(encoded), invalid: true, query: true},
+		{name: "legacy definition conflict", tables: "*", all: true, definition: string(encoded), invalid: true},
+		{name: "unknown", scope: 42, tables: "*", all: true, invalid: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			row := []any{int32(3), "publisher", "publication", "sales", uint64(5), tc.tables, "subscriber", "now",
+				nil, uint32(0), uint32(1), "", tc.all, tc.scope, tc.definition}
+			result := &MysqlResultSet{Columns: make([]Column, len(row)), Data: [][]any{row}}
+			rows, err := extractPubInfosFromExecResult(ctx, []ExecResult{result})
+			require.NoError(t, err)
+			require.Len(t, rows, 1)
+			got := rows[0]
+			require.Equal(t, tc.invalid, got.InvalidScope)
+			require.Equal(t, tc.query, got.IsQuery())
+			if tc.invalid || tc.query {
+				require.Empty(t, got.TablesStr)
+			} else {
+				require.Equal(t, tc.tables, got.TablesStr)
+			}
+		})
+	}
+}
+
+func TestQueryPublicationMetadataPlanNeverReused(t *testing.T) {
+	for _, metadata := range []*plan.Plan{
+		{Plan: &plan.Plan_Query{Query: &plan.Query{HasQueryPublicationMetadata: true}}},
+		{Plan: &plan.Plan_Ddl{Ddl: &plan.DataDefinition{Query: &plan.Query{HasQueryPublicationMetadata: true}}}},
+	} {
+		copied := plan2.DeepCopyPlan(metadata)
+		require.True(t, queryPublicationPlanIsDynamic(copied))
+		require.True(t, shouldRebuildPreparePlan(false, copied))
+		require.False(t, shouldCachePrepareCompile(copied))
+	}
+}
+
+func TestQueryPublicationAccountAlterRequiresUnchangedCatalogInput(t *testing.T) {
+	original := pubsub.PubInfo{
+		PubAccountId: 4, PubName: "export", DbId: 7, DbName: "db", ScopeKind: pubsub.PublicationScopeQuery,
+		QueryDefinition: "initial-definition", SubAccountsStr: "a,b", Comment: "c",
+	}
+	unchanged := original
+	require.True(t, samePublicationForAlter(&original, &unchanged))
+	for _, update := range []func(*pubsub.PubInfo){
+		func(p *pubsub.PubInfo) { p.SubAccountsStr = "b" },
+		func(p *pubsub.PubInfo) { p.QueryDefinition = "replacement" },
+		func(p *pubsub.PubInfo) { p.ScopeKind = pubsub.PublicationScopeTables },
+		func(p *pubsub.PubInfo) { p.Comment = "changed" },
+	} {
+		current := original
+		update(&current)
+		require.False(t, samePublicationForAlter(&original, &current))
+	}
+}
+
+func TestQueryPublicationAlterLocksAndDetectsCommittedRevocation(t *testing.T) {
+	ctx := defines.AttachAccountId(context.Background(), 4)
+	encoded, err := json.Marshal(pubsub.QueryPublicationDefinition{
+		Version: pubsub.QueryPublicationVersion, ID: "0cb30205-6369-40e9-a847-45ac784c0d5b", SQL: "select a from t",
+		Sources: []pubsub.QueryPublicationSource{{Name: "t", LogicalID: 1}},
+		Columns: []pubsub.QueryPublicationColumn{{Name: "a"}},
+	})
+	require.NoError(t, err)
+	definition := string(encoded)
+	observed := &pubsub.PubInfo{
+		PubAccountId: 4, PubName: "export", DbName: "sales", DbId: 10, ScopeKind: pubsub.PublicationScopeQuery,
+		QueryDefinition: definition, SubAccountsStr: "a,b", ScopePersisted: true, CreateTime: "now", Creator: 1,
+	}
+	scenarios := []struct {
+		name, accounts string
+		retry, found   bool
+		oldMode        bool
+	}{
+		{name: "unchanged", accounts: "a,b", found: true},
+		{name: "revoked a", accounts: "b", retry: true, found: true},
+		{name: "dropped", retry: true},
+		{name: "ordinary replaced with query", accounts: "a,b", retry: true, found: true, oldMode: true},
+	}
+	for _, tc := range scenarios {
+		t.Run(tc.name, func(t *testing.T) {
+			row := []any{int32(4), "publisher", "export", "sales", uint64(10), "", tc.accounts, "now",
+				nil, uint32(0), uint32(1), "", false, uint8(1), definition}
+			rs := &MysqlResultSet{Columns: make([]Column, len(row))}
+			if tc.found {
+				rs.Data = [][]any{row}
+			}
+			sql := fmt.Sprintf(getPubInfoSql, 4) + " and pub_name = 'export' for update"
+			bh := &backgroundExecTest{sql2result: map[string]ExecResult{sql: rs}}
+
+			from := *observed
+			if tc.oldMode {
+				from.QueryDefinition, from.TablesStr, from.ScopeKind = "", "private_table", pubsub.PublicationScopeTables
+			}
+			err := lockPublicationForAlter(ctx, bh, &from)
+			if tc.retry {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry))
+			} else {
+				require.NoError(t, err)
+			}
+			require.Len(t, bh.executedSQLs, 1)
+			require.Contains(t, bh.executedSQLs[0], "account_id = 4")
+			require.Contains(t, bh.executedSQLs[0], "'export' for update")
+		})
+	}
+}
+
+func TestQueryPublicationUsesAuthorSessionSettings(t *testing.T) {
+	owner := newValidateSession(t)
+	owner.sesSysVars = &SystemVariables{mp: map[string]interface{}{
+		"lower_case_table_names": int64(0), "sql_mode": "NO_UNSIGNED_SUBTRACTION", "div_precision_increment": int64(8),
+	}}
+	back := &backSession{}
+	back.upstream = owner
+	backgroundLower, err := back.GetSessionSysVar("lower_case_table_names")
+	require.NoError(t, err)
+	require.Equal(t, int64(1), backgroundLower)
+
+	lower, mode, precision := queryPublicationAuthorSettings(back)
+	require.Equal(t, int64(0), lower)
+	require.Equal(t, "NO_UNSIGNED_SUBTRACTION", mode)
+	require.Equal(t, int32(8), precision)
+
+	lower, mode, precision = queryPublicationAuthorSettings(nil)
+	require.Equal(t, int64(1), lower)
+	require.Empty(t, mode)
+	require.Equal(t, int32(4), precision)
+}
+
+func TestQueryPublicationSubscriberBroadSelectScope(t *testing.T) {
+	ses := newValidateSession(t)
+	ses.SetTenantInfo(&TenantInfo{Tenant: "reader", User: "analyst", TenantID: 3, UserID: 4, DefaultRoleID: 5})
+	roles := &btree.Set[int64]{}
+	roles.Insert(5)
+	shared := privilegeTips{typ: PrivilegeTypeSelect, objType: objectTypeTable, databaseName: "sub", tableName: "export", queryPublication: true}
+	local := privilegeTips{typ: PrivilegeTypeSelect, objType: objectTypeTable, databaseName: "local", tableName: "source"}
+	for _, test := range []struct {
+		name  string
+		tips  privilegeTipsArray
+		level privilegeLevelType
+		want  bool
+	}{
+		{"database grant covers export", privilegeTipsArray{shared}, privilegeLevelDatabaseStar, true},
+		{"table grant cannot name the export", privilegeTipsArray{shared}, privilegeLevelDatabaseTable, false},
+		{"database grant leaves local source independent", privilegeTipsArray{shared, local}, privilegeLevelDatabaseStar, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			bh := &backgroundExecTest{}
+			bh.init()
+			for _, tip := range test.tips {
+				for _, kind := range []PrivilegeType{PrivilegeTypeSelect, PrivilegeTypeTableAll, PrivilegeTypeTableOwnership} {
+					entry := privilegeEntriesMap[kind]
+					entry.databaseName, entry.tableName = tip.databaseName, tip.tableName
+					levels, err := getPrivilegeLevelsOfObjectType(t.Context(), objectTypeTable)
+					require.NoError(t, err)
+					for _, level := range levels {
+						sql, err := getSqlForPrivilege2(t.Context(), ses, 5, entry, level)
+						require.NoError(t, err)
+						bh.sql2result[sql] = newMrsForRestoreStringRows([]string{"privilege"}, nil)
+					}
+				}
+			}
+			entry := privilegeEntriesMap[PrivilegeTypeSelect]
+			entry.databaseName, entry.tableName = shared.databaseName, shared.tableName
+			sql, err := getSqlForPrivilege2(t.Context(), ses, 5, entry, test.level)
+			require.NoError(t, err)
+			bh.sql2result[sql] = newMrsForRestoreStringRows([]string{"privilege"}, [][]interface{}{{int64(PrivilegeTypeSelect)}})
+			priv := &privilege{objType: objectTypeTable}
+			convertPrivilegeTipsToPrivilege(priv, test.tips)
+			allowed, _, err := determineRoleSetHasPrivilegeSet(t.Context(), bh, ses, roles, priv, false, newCompoundPrivilegeChecks(priv))
+			require.NoError(t, err)
+			require.Equal(t, test.want, allowed)
+		})
+	}
+}
+
+func TestQueryPublicationResultWireMetadata(t *testing.T) {
+	members, encoding, err := types.EncodeEnumMembers([]string{"ready", "paused", "孤,帆"})
+	require.NoError(t, err)
+	enum := &plan.Type{Id: int32(types.T_enum), Enumvalues: members, EnumEncoding: encoding}
+	set := &plan.Type{Id: int32(types.T_uint64), Enumvalues: "yes,no"}
+	for _, tc := range []struct {
+		name     string
+		typ      plan.Type
+		meta     *plan.QueryPublicationColumnMetadata
+		wireType defines.MysqlType
+		flags    uint32
+		size     uint32
+	}{
+		{"enum", plan.Type{Id: int32(types.T_varchar), NotNullable: true}, &plan.QueryPublicationColumnMetadata{DeclaredType: enum, Charset: 3}, defines.MYSQL_TYPE_STRING, defines.ENUM_FLAG | defines.NOT_NULL_FLAG, 24},
+		{"set", plan.Type{Id: int32(types.T_varchar)}, &plan.QueryPublicationColumnMetadata{DeclaredType: set, Charset: 3}, defines.MYSQL_TYPE_STRING, defines.SET_FLAG, 24},
+		{"varchar", plan.Type{Id: int32(types.T_varchar), Width: 12}, &plan.QueryPublicationColumnMetadata{Width: 12}, defines.MYSQL_TYPE_VAR_STRING, 0, 36},
+		{"year", plan.Type{Id: int32(types.T_year), NotNullable: true}, &plan.QueryPublicationColumnMetadata{}, defines.MYSQL_TYPE_YEAR, defines.NOT_NULL_FLAG, uint32(types.MaxVarcharLen)},
+		{"ordinary", plan.Type{Id: int32(types.T_varchar), Width: 12, NotNullable: true}, nil, defines.MYSQL_TYPE_VAR_STRING, 0, ^uint32(0)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := colDef2MysqlColumn(t.Context(), &plan.ColDef{
+				Name: "alias", OriginName: "exported", DbName: "subscription", TblName: "publication",
+				Typ: tc.typ, QueryPublicationMetadata: tc.meta,
+			})
+			require.NoError(t, err)
+			require.Equal(t, tc.wireType, c.ColumnType())
+			require.Equal(t, tc.size, c.Length())
+			require.Equal(t, uint16(tc.flags), c.Flag())
+			require.Equal(t, "exported", c.OrgName())
+			require.Equal(t, "publication", c.OrgTable())
+			require.Equal(t, "subscription", c.Schema())
+		})
+	}
+}
+
+type queryPublicationMetadataTestExec struct {
+	backgroundExecTest
+	t      *testing.T
+	read   func(context.Context, string) (ExecResult, error)
+	closes int
+}
+
+func (e *queryPublicationMetadataTestExec) Exec(ctx context.Context, sql string) error {
+	e.t.Helper()
+	result, err := e.read(ctx, sql)
+	if err != nil {
+		return err
+	}
+	e.sql2result[sql] = result
+	return e.backgroundExecTest.Exec(ctx, sql)
+}
+
+func (e *queryPublicationMetadataTestExec) Close() { e.closes++ }
+
+func TestQueryPublicationMetadataCursorSkipsInvisibleAndInvalidRows(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), 4)
+	definition, err := json.Marshal(pubsub.QueryPublicationDefinition{
+		Version: pubsub.QueryPublicationVersion, ID: "0cb30205-6369-40e9-a847-45ac784c0d5b", SQL: "select a as exported from t",
+		Sources: []pubsub.QueryPublicationSource{{Name: "t", LogicalID: 1}},
+		Columns: []pubsub.QueryPublicationColumn{{Name: "exported"}},
+	})
+	require.NoError(t, err)
+	hidden := []any{"hidden", "private", string(definition), uint64(2), uint64(8), uint64(11)}
+	bad := []any{"bad", "result", "invalid JSON", uint64(3), uint64(8), uint64(11)}
+	different := []any{"stale", "result", string(definition), uint64(4), uint64(8), uint64(11)}
+	allowed := []any{"shared", "result", string(definition), uint64(5), uint64(8), uint64(11)}
+
+	auth := &queryPublicationMetadataTestExec{t: t, read: func(ctx context.Context, query string) (ExecResult, error) {
+		account, err := defines.GetAccountId(ctx)
+		require.NoError(t, err)
+		switch {
+		case strings.Contains(query, "d.dat_id>0"):
+			require.Equal(t, uint32(0), account)
+			return &MysqlResultSet{Columns: make([]Column, 6), Data: [][]any{hidden}}, nil
+		case strings.Contains(query, "d.dat_id>2"):
+			require.Equal(t, uint32(0), account)
+			return &MysqlResultSet{Columns: make([]Column, 6), Data: [][]any{bad, different, allowed}}, nil
+		case strings.Contains(query, "d.dat_id>5"):
+			return &MysqlResultSet{}, nil
+		case strings.Contains(query, "'hidden'"):
+			require.Equal(t, uint32(4), account)
+			return &MysqlResultSet{}, nil
+		case strings.Contains(query, "'bad','stale','shared'"):
+			require.Equal(t, uint32(4), account)
+			return &MysqlResultSet{Columns: make([]Column, 1), Data: [][]any{{"bad"}, {"stale"}, {"shared"}}}, nil
+		default:
+			t.Fatalf("unexpected authorization query %s", query)
+			return nil, nil
+		}
+	}}
+	data := &queryPublicationMetadataTestExec{t: t, read: func(_ context.Context, query string) (ExecResult, error) {
+		require.Contains(t, query, "d.dat_id in (3,4,5)")
+		changed := append([]any(nil), different...)
+		changed[4] = uint64(9)
+		return &MysqlResultSet{Columns: make([]Column, 6), Data: [][]any{bad, changed, allowed}}, nil
+	}}
+	auth.init()
+	data.init()
+	c := &queryPublicationMetadataCursor{authority: auth, data: data, account: 4}
+	page, err := c.Next(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []pubsub.QueryPublicationMetadata{{
+		Database: "shared", Name: "result", Columns: []pubsub.QueryPublicationColumn{{Name: "exported"}},
+	}}, page)
+	page, err = c.Next(ctx)
+	require.NoError(t, err)
+	require.Empty(t, page)
+	require.Len(t, data.executedSQLs, 1)
+	require.Len(t, auth.executedSQLs, 5)
+	c.Close()
+	c.Close()
+	require.Equal(t, 1, auth.closes)
+	require.Equal(t, 1, data.closes)
+}
+
+func TestQueryPublicationMetadataCursorRejectsMalformedColumns(t *testing.T) {
+	for i := range 6 {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			auth := &queryPublicationMetadataTestExec{t: t, read: func(_ context.Context, query string) (ExecResult, error) {
+				require.Contains(t, query, "d.dat_id>0")
+				columns := []any{"sub", "export", "definition", uint64(2), uint64(5), uint64(11)}
+				columns[i] = struct{}{}
+				return &MysqlResultSet{Columns: make([]Column, 6), Data: [][]any{columns}}, nil
+			}}
+			auth.init()
+			c := &queryPublicationMetadataCursor{authority: auth, account: 4}
+			defer c.Close()
+			page, err := c.Next(t.Context())
+			require.Error(t, err)
+			require.Empty(t, page)
+		})
+	}
+}
+
+func TestPhysicalQueryPublicationScopesFailClosed(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		line []any
+		code uint16
+	}{
+		{"historical layout", []any{"existing tables"}, 0},
+		{"table list", []any{"existing tables", uint8(0), nil}, 0},
+		{"query result", []any{"", uint8(1), "definition"}, moerr.ErrNotSupported},
+		{"unknown future scope", []any{"", uint8(99), nil}, moerr.ErrNotSupported},
+		{"table scope with a definition", []any{"", uint8(0), "definition"}, moerr.ErrNotSupported},
+		{"non-numeric scope", []any{"", "unreadable", nil}, moerr.ErrNotSupported},
+		{"partial catalog projection", []any{"", uint8(0)}, moerr.ErrInvalidInput},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := &MysqlResultSet{Columns: make([]Column, len(tc.line)), Data: [][]any{tc.line}}
+			err := rejectPhysicalQueryPublication(t.Context(), result, 1)
+			if tc.code == 0 {
+				require.NoError(t, err)
+			} else {
+				require.True(t, moerr.IsMoErrCode(err, tc.code), "%v", err)
+			}
+		})
+	}
+}
+
+func TestQueryPublicationAuthorizationMatchesDataAndCurrentCatalog(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), 4)
+	ses := newValidateSession(t)
+	ses.SetTenantInfo(&TenantInfo{Tenant: "reader", User: "analyst", TenantID: 4, UserID: 8, DefaultRoleID: 5})
+	encode := func(id string) string {
+		t.Helper()
+		result, err := json.Marshal(pubsub.QueryPublicationDefinition{
+			Version: pubsub.QueryPublicationVersion, ID: id, SQL: "select a as exported from t",
+			Sources: []pubsub.QueryPublicationSource{{Name: "t", LogicalID: 1}},
+			Columns: []pubsub.QueryPublicationColumn{{Name: "exported"}},
+		})
+		require.NoError(t, err)
+		return string(result)
+	}
+	expected := encode("0cb30205-6369-40e9-a847-45ac784c0d5b")
+	replacement := encode("0cb30205-6369-40e9-a847-45ac784c0d5c")
+	sub := pubsub.SubInfo{
+		SubName: "local", PubAccountId: 5, PubAccountName: "publisher", PubName: "published",
+		Status: pubsub.SubStatusNormal,
+	}
+	accountSQL, err := getSqlForAccountIdAndStatus(ctx, sub.PubAccountName, true)
+	require.NoError(t, err)
+	dbSQL, err := getSqlForGetDbIdAndType(ctx, sub.SubName, true, 4)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name           string
+		dataDefinition string
+		dataID         uint64
+		status         pubsub.SubStatus
+		wantErr        bool
+	}{
+		{"matched authorization and data", expected, 12, pubsub.SubStatusNormal, false},
+		{"replaced publication", replacement, 12, pubsub.SubStatusNormal, true},
+		{"recreated local subscription", expected, 11, pubsub.SubStatusNormal, true},
+		{"revoked local subscription", expected, 12, pubsub.SubStatusNotAuthorized, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := func(isAuthority bool) *queryPublicationMetadataTestExec {
+				result := &queryPublicationMetadataTestExec{t: t, read: func(_ context.Context, query string) (ExecResult, error) {
+					switch {
+					case strings.Contains(query, "where account_id = 0 and att_database"):
+						return &MysqlResultSet{Columns: make([]Column, 1), Data: [][]any{{1}}}, nil
+					case query == accountSQL:
+						return &MysqlResultSet{Columns: make([]Column, 2), Data: [][]any{{int64(5), "open"}}}, nil
+					case strings.Contains(query, "from mo_catalog.mo_pubs"):
+						require.Contains(t, query, "pub_name = 'published'")
+						raw := expected
+						if !isAuthority {
+							raw = tc.dataDefinition
+						}
+						row := []any{int32(5), "publisher", "published", "source", uint64(20), "", "reader", "now",
+							nil, uint32(0), uint32(1), "", false, uint8(1), raw}
+						return &MysqlResultSet{Columns: make([]Column, len(row)), Data: [][]any{row}}, nil
+					case strings.Contains(query, "from mo_catalog.mo_subs"):
+						require.True(t, isAuthority)
+						row := []any{int32(4), "reader", "local", "then", int32(5), "publisher", "published", "source", "", "then", "", int64(tc.status)}
+						return &MysqlResultSet{Columns: make([]Column, len(row)), Data: [][]any{row}}, nil
+					case query == dbSQL:
+						id := uint64(12)
+						if !isAuthority {
+							id = tc.dataID
+						}
+						return &MysqlResultSet{Columns: make([]Column, 2), Data: [][]any{{id, "subscription"}}}, nil
+					default:
+						t.Fatalf("unexpected catalog query %s", query)
+						return nil, nil
+					}
+				}}
+				result.init()
+				return result
+			}
+			got, err := queryPublicationSubscriptionAtStatement(ctx, ses, &sub, fake(false), fake(true))
+			if tc.wantErr {
+				require.ErrorContains(t, err, "query publication result published is unavailable")
+				require.Nil(t, got)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, expected, got.GetQueryDefinition())
+				require.Equal(t, uint64(20), got.GetQueryDatabaseId())
+			}
+		})
+	}
+}

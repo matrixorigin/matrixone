@@ -2292,6 +2292,11 @@ func colDef2MysqlColumn(ctx context.Context, col *plan.ColDef) (*MysqlColumn, er
 	if err = setMysqlColumnTypeInfo(ctx, typ, c); err != nil {
 		return nil, err
 	}
+	if col.QueryPublicationMetadata != nil {
+		if err := setQueryPublicationResultMetadata(ctx, col, c); err != nil {
+			return nil, err
+		}
+	}
 	setColFlag(c)
 
 	// For TIMESTAMPADD function compatibility with MySQL:

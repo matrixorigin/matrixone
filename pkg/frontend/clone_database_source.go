@@ -113,6 +113,9 @@ func collectCloneDatabaseSource(
 		return source, err
 	}
 	if subMeta != nil {
+		if subMeta.QueryDefinition != "" {
+			return source, moerr.NewNotSupported(ctx, "cloning a query publication database")
+		}
 		srcDBName = subMeta.DbName
 		if snapshot != nil {
 			snapshot.Tenant = &plan.SnapshotTenant{TenantID: uint32(subMeta.AccountId)}

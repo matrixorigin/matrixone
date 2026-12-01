@@ -1114,25 +1114,24 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 		if retryErr != nil {
 			return retryErr
 		}
-		if shouldAdvanceAlterDataBranchLineageSnapshot(
-			lineageTxnOp.Txn().IsPessimistic(), lineageTxnOp.Txn().IsRCIsolation(),
-		) {
-			// The source metadata lock excludes new current-source branch clones.
-			// Under RC, advance the statement snapshot while holding it so a branch
-			// that committed just before lock acquisition is visible to the lineage
-			// probe below, even when lock acquisition itself did not wait.
-			if lineageCloneTS, err = c.advanceAlterDataBranchLineageSnapshot(); err != nil {
-				return err
-			}
-			lineageSnapshotAdvanced = true
-		}
 	}
-	// The stable row exists even when no owner does. Snapshot and PITR creation
-	// cross the same write barrier before choosing their timestamp and retain
-	// the write through owner publication. Pessimistic transactions wait; an
+	// The stable row exists before any owner or query publication. Creation
+	// crosses the same write barrier before reading source metadata and keeps
+	// the write until registration commits. Pessimistic transactions wait; an
 	// optimistic write-write loser retries the whole statement.
 	if err = c.lockDataBranchLineageOwnerPublication(); err != nil {
 		return err
+	}
+	if shouldAdvanceAlterDataBranchLineageSnapshot(
+		lineageTxnOp.Txn().IsPessimistic(), lineageTxnOp.Txn().IsRCIsolation(),
+	) {
+		// Under RC, refresh after acquiring both the source metadata locks
+		// and the publication barrier. A publication or lineage owner that
+		// committed before either acquisition is visible to both probes.
+		if lineageCloneTS, err = c.advanceAlterDataBranchLineageSnapshot(); err != nil {
+			return err
+		}
+		lineageSnapshotAdvanced = true
 	}
 	lineagePlan, err = c.prepareAlterDataBranchLineage(oldId, dbName, tblName)
 	if err != nil {
@@ -1324,6 +1323,19 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 		}
 	}
 
+	// get and update the change mapping information of table colIds
+	if err = updateNewTableColId(c, newRel, qry.ChangeTblColIdMap); err != nil {
+		c.proc.Error(c.proc.Ctx, "get and update the change mapping information of table colIds for alter table",
+			zap.String("origin tableName", qry.GetTableDef().Name),
+			zap.String("copy table name", qry.CopyTableDef.Name),
+			zap.Error(err))
+		return err
+	}
+
+	if err := c.updateQueryPublicationDependencies(dbName, tblName, originRel.GetTableDef(c.proc.Ctx), newRel.GetTableDef(c.proc.Ctx), qry.ChangeTblColIdMap, false); err != nil {
+		return err
+	}
+
 	// 7. drop original table.
 	// ISCP: That will also drop ISCP related jobs and pitr of the original table.
 	dropSql := fmt.Sprintf("drop table `%s`.`%s`", dbName, tblName)
@@ -1503,15 +1515,6 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 				return err
 			}
 		}
-	}
-
-	// get and update the change mapping information of table colIds
-	if err = updateNewTableColId(c, newRel, qry.ChangeTblColIdMap); err != nil {
-		c.proc.Error(c.proc.Ctx, "get and update the change mapping information of table colIds for alter table",
-			zap.String("origin tableName", qry.GetTableDef().Name),
-			zap.String("copy table name", qry.CopyTableDef.Name),
-			zap.Error(err))
-		return err
 	}
 
 	if len(qry.CopyTableDef.RefChildTbls) > 0 {

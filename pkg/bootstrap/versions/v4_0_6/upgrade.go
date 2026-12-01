@@ -66,7 +66,7 @@ func (v *versionHandle) HandleClusterUpgrade(_ context.Context, txn executor.Txn
 			return err
 		}
 	}
-	return nil
+	return EnsureQueryPublicationCatalog(txn)
 }
 
 func (v *versionHandle) HandleCreateFrameworkDeps(executor.TxnExecutor) error {

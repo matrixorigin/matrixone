@@ -1,0 +1,467 @@
+// Copyright 2021 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package frontend
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+)
+
+func publicationCatalogProjection(ctx context.Context, bh BackgroundExec, sql string, restoreTS int64) string {
+	if !strings.Contains(sql, "comment from mo_catalog.mo_pubs") {
+		return sql
+	}
+	scope, definition := publicationCatalogColumns(ctx, bh, restoreTS)
+	if scope == "" {
+		return sql
+	}
+	return strings.Replace(sql, "comment from mo_catalog.mo_pubs",
+		"comment, all_table, "+scope+", "+definition+" from mo_catalog.mo_pubs", 1)
+}
+
+func publicationCatalogColumns(ctx context.Context, bh BackgroundExec, restoreTS int64) (scope, definition string) {
+	back, ok := bh.(*backExec)
+	if !ok {
+		return "", ""
+	}
+	handler := back.backSes.GetTxnHandler()
+	txn := handler.GetTxn()
+	if txn == nil {
+		if restoreTS != 0 {
+			return "255", "null"
+		}
+		defer bh.ClearExecResultSet()
+		scopeExists, scopeErr := checkColExists(ctx, bh, catalog.MO_CATALOG, catalog.MO_PUBS, "scope_kind")
+		definitionExists, definitionErr := checkColExists(ctx, bh, catalog.MO_CATALOG, catalog.MO_PUBS, "query_definition")
+		switch {
+		case scopeErr != nil || definitionErr != nil || !scopeExists && definitionExists:
+			return "255", "null"
+		case !scopeExists:
+			return "", ""
+		case !definitionExists:
+			return "scope_kind", "null"
+		default:
+			return "scope_kind", "query_definition"
+		}
+	}
+	def, err := publicationCatalogTableDef(ctx, bh, restoreTS)
+	if err != nil {
+		return "255", "null"
+	}
+
+	if plan2.FindColumn(def.Cols, "scope_kind") == nil {
+		if plan2.FindColumn(def.Cols, "query_definition") != nil {
+			return "255", "null"
+		}
+		return "", ""
+	}
+	if plan2.FindColumn(def.Cols, "query_definition") == nil {
+		return "scope_kind", "null"
+	}
+	return "scope_kind", "query_definition"
+}
+
+func publicationCatalogTableDef(ctx context.Context, bh BackgroundExec, restoreTS int64) (*plan.TableDef, error) {
+	back, ok := bh.(*backExec)
+	if !ok {
+		return nil, moerr.NewInternalError(ctx, "publication catalog requires a SQL transaction")
+	}
+	handler := back.backSes.GetTxnHandler()
+	txn := handler.GetTxn()
+	if txn == nil {
+		return nil, moerr.NewInternalError(ctx, "publication catalog transaction unavailable")
+	}
+	if restoreTS != 0 {
+		ts := timestamp.Timestamp{PhysicalTime: restoreTS}
+		if ts.Less(txn.SnapshotTS()) {
+			txn = txn.CloneSnapshotOp(ts)
+		}
+	}
+	ctx = defines.AttachAccountId(ctx, catalog.System_Account)
+	db, err := handler.GetStorage().Database(ctx, catalog.MO_CATALOG, txn)
+	if err != nil {
+		return nil, err
+	}
+	table, err := db.Relation(ctx, catalog.MO_PUBS, nil)
+	if err != nil {
+		return nil, err
+	}
+	def := table.GetTableDef(ctx)
+	if def == nil {
+		return nil, moerr.NewInternalError(ctx, "publication catalog definition unavailable")
+	}
+	return def, nil
+}
+
+func historicalPublicationProjection(ctx context.Context, bh BackgroundExec, sql string, ts int64) (string, error) {
+	if _, ok := bh.(*backExec); !ok {
+		return sql, nil
+	}
+	catalogDef, err := publicationCatalogTableDef(ctx, bh, ts)
+	if err != nil {
+		return "", err
+	}
+	if plan2.FindColumn(catalogDef.Cols, "account_name") == nil {
+		if plan2.FindColumn(catalogDef.Cols, "scope_kind") != nil || plan2.FindColumn(catalogDef.Cols, "query_definition") != nil {
+			return "", moerr.NewInvalidInput(ctx, "historical publication catalog is inconsistent")
+		}
+		name := fmt.Sprintf("(select a.account_name from mo_catalog.mo_account {MO_TS = %d} a where a.account_id = mo_pubs.account_id) as account_name", ts)
+		return strings.Replace(sql, "select account_id, account_name,", "select account_id, "+name+",", 1), nil
+	}
+	if scope, definition := publicationCatalogColumns(ctx, bh, ts); scope == "255" || scope != "" && definition != "query_definition" {
+		return "", moerr.NewInvalidInput(ctx, "historical query publication catalog is incomplete")
+	}
+	return publicationCatalogProjection(ctx, bh, sql, ts), nil
+}
+
+// ResolveQueryPublicationSource opens an admitted publisher database directly in
+// the statement's data transaction. Its caller owns the restricted name scope
+// and verifies the resulting logical table and column identities.
+func (tcc *TxnCompilerContext) ResolveQueryPublicationSource(
+	meta *plan2.SubscriptionMeta, name string, snapshot *plan2.Snapshot,
+) (*plan2.ObjectRef, *plan2.TableDef, error) {
+	if meta.DbName == "" || meta.QueryDatabaseId == 0 || defines.IsTempTableName(name) {
+		return nil, nil, moerr.NewInvalidInput(tcc.GetContext(), "invalid query publication source")
+	}
+	ctx := defines.AttachAccountId(tcc.GetContext(), uint32(meta.AccountId))
+	txn := tcc.GetTxnHandler().GetTxn()
+	if txn == nil {
+		return nil, nil, moerr.NewInternalError(ctx, "query publication requires a data transaction")
+	}
+	if plan2.IsSnapshotValid(snapshot) && snapshot.TS.Less(txn.Txn().SnapshotTS) {
+		txn = txn.CloneSnapshotOp(*snapshot.TS)
+	}
+	db, err := tcc.GetTxnHandler().GetStorage().Database(ctx, meta.DbName, txn)
+	if err != nil {
+		return nil, nil, err
+	}
+	if db.IsSubscription(ctx) || db.GetDatabaseId(ctx) != strconv.FormatUint(meta.QueryDatabaseId, 10) {
+		return nil, nil, moerr.NewInvalidInput(ctx, "query publication database identity changed")
+	}
+	table, err := db.Relation(ctx, name, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	def := table.GetTableDef(ctx)
+	if def == nil {
+		return nil, nil, moerr.NewInvalidInput(ctx, "query publication source definition is unavailable")
+	}
+	return &plan2.ObjectRef{
+		SchemaName: meta.DbName, ObjName: name, Obj: int64(table.GetTableID(ctx)),
+		PubInfo: &plan.PubInfo{TenantId: meta.AccountId},
+	}, def, nil
+}
+
+func queryPublicationSubscriptionAtStatement(
+	ctx context.Context, ses FeSession, sub *pubsub.SubInfo, data, authority BackgroundExec,
+) (*plan2.SubscriptionMeta, error) {
+	meta, err := checkSubscriptionValidCommon(ctx, ses, sub.SubName, sub.PubAccountName, sub.PubName, authority)
+	if err != nil || meta == nil {
+		return meta, err
+	}
+
+	if meta.QueryDefinition == "" && (data == authority || sub.PubTables != "") {
+		return meta, nil
+	}
+	unavailable := func() error {
+		return moerr.NewInvalidInputf(ctx, "query publication result %s is unavailable", sub.PubName)
+	}
+	if meta.QueryDefinition != "" && (sub.Status != pubsub.SubStatusNormal || sub.PubTables != "" || sub.PubAccountId != meta.AccountId) {
+		return nil, unavailable()
+	}
+	if data != authority {
+		// The publication row in D must describe the same admitted definition
+		// as A. A reused name cannot redirect an old D alias.
+		publisherID := uint32(sub.PubAccountId)
+		if meta.QueryDefinition != "" {
+			publisherID = uint32(meta.AccountId)
+		}
+		historical, lookupErr := getPubInfo(defines.AttachAccountId(ctx, publisherID), data, sub.PubName)
+		if lookupErr != nil {
+			return nil, lookupErr
+		}
+		if meta.QueryDefinition == "" && (historical == nil || !historical.IsQuery() && !historical.InvalidScope) {
+			return meta, nil
+		}
+		if meta.QueryDefinition == "" || historical == nil || historical.InvalidScope ||
+			historical.QueryDefinition != meta.QueryDefinition || historical.DbId != meta.QueryDatabaseId {
+			return nil, unavailable()
+		}
+		current, lookupErr := getSubInfosFromSub(ctx, authority, sub.SubName)
+		if lookupErr != nil {
+			return nil, lookupErr
+		}
+		if len(current) != 1 || current[0].Status != pubsub.SubStatusNormal ||
+			current[0].PubName != sub.PubName || current[0].PubAccountName != sub.PubAccountName ||
+			current[0].PubAccountId != meta.AccountId || current[0].PubTables != "" {
+			return nil, unavailable()
+		}
+		subscriber, lookupErr := defines.GetAccountId(ctx)
+		if lookupErr != nil {
+			return nil, lookupErr
+		}
+		dataID, _, dataErr := getDbIdAndTypeForAccount(ctx, data, sub.SubName, subscriber)
+		authorityID, authorityType, authorityErr := getDbIdAndTypeForAccount(ctx, authority, sub.SubName, subscriber)
+		if dataErr != nil || authorityErr != nil || dataID == 0 || dataID != authorityID || authorityType != catalog.SystemDBTypeSubscription {
+			return nil, unavailable()
+		}
+	}
+	return meta, nil
+}
+
+func (tcc *TxnCompilerContext) QueryPublicationCreateSQL(name string) (string, error) {
+	ctx := tcc.GetContext()
+	pub, err := getPubInfo(ctx, tcc.getOrCreateBackExec(ctx), name)
+	if err != nil || pub == nil {
+		return "", err
+	}
+	if pub.InvalidScope {
+		return "", moerr.NewInvalidInputf(ctx, "publication %s is unavailable", name)
+	}
+	if !pub.IsQuery() {
+		return "", nil
+	}
+	d, err := pubsub.DecodeQueryPublication(pub.QueryDefinition)
+	if err != nil {
+		return "", moerr.NewInvalidInputf(ctx, "publication %s is unavailable", name)
+	}
+	stmt, err := plan2.ParseQueryPublicationSelect(ctx, d)
+	if err != nil {
+		return "", moerr.NewInvalidInputf(ctx, "publication %s is unavailable", name)
+	}
+	stmt.Free()
+	return pub.GetCreateSql(), nil
+}
+
+// Recheck the input to an ACCOUNT delta after locking the row. RC gives each
+// internal SQL statement a fresh snapshot, so the UPDATE's write lock alone
+// cannot detect that the delta was calculated before another ALTER committed.
+func lockPublicationForAlter(ctx context.Context, bh BackgroundExec, observed *pubsub.PubInfo) error {
+	sql := fmt.Sprintf(getPubInfoSql, observed.PubAccountId) + " and pub_name = " +
+		sqlquote.String(observed.PubName) + " for update"
+	systemCtx := defines.AttachAccountId(ctx, catalog.System_Account)
+	bh.ClearExecResultSet()
+	if err := bh.Exec(systemCtx, publicationCatalogProjection(ctx, bh, sql, 0)); err != nil {
+		return err
+	}
+	results, err := getResultSet(ctx, bh)
+	if err != nil {
+		return err
+	}
+	rows, err := extractPubInfosFromExecResult(ctx, results)
+	if err != nil {
+		return err
+	}
+	if len(rows) != 1 || !samePublicationForAlter(observed, rows[0]) {
+		return moerr.NewTxnNeedRetry(ctx)
+	}
+	return nil
+}
+
+func samePublicationForAlter(a, b *pubsub.PubInfo) bool {
+	return a.PubAccountId == b.PubAccountId && a.PubName == b.PubName &&
+		a.DbName == b.DbName && a.DbId == b.DbId && a.ScopeKind == b.ScopeKind &&
+		a.ScopePersisted == b.ScopePersisted && a.TablesStr == b.TablesStr &&
+		a.CreateTime == b.CreateTime && a.Owner == b.Owner && a.Creator == b.Creator &&
+		a.QueryDefinition == b.QueryDefinition && a.InvalidScope == b.InvalidScope &&
+		a.SubAccountsStr == b.SubAccountsStr && a.Comment == b.Comment
+}
+
+func bindNewQueryPublication(ctx context.Context, bh BackgroundExec, stmt *tree.CreatePublication, account uint32, database uint64, replay *pubsub.QueryPublicationDefinition) ([]byte, error) {
+	back, ok := bh.(*backExec)
+	if !ok {
+		return nil, moerr.NewInternalError(ctx, "query publication requires a SQL transaction")
+	}
+	name := string(stmt.Database)
+	// A stable catalog write serializes registration with source DDL even
+	// when the database has no publication rows and DDL is optimistic.
+	txn := back.GetTxnOperator()
+	if replay == nil {
+		if err := lockDataBranchLineageOwnerPublication(ctx, bh); err != nil {
+			return nil, err
+		}
+		if txn.Txn().IsPessimistic() && txn.Txn().IsRCIsolation() {
+			if _, err := databranchutils.AdvanceLineageSnapshot(ctx, txn); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	binding := InitTxnCompilerContext(name)
+	binding.SetExecCtx(&ExecCtx{reqCtx: ctx, ses: back.backSes})
+	meta := &plan.SubscriptionMeta{Name: string(stmt.Name), DbName: name, AccountId: int32(account), QueryDatabaseId: database}
+	definition := replay
+	if definition == nil {
+		lower, mode, precision := queryPublicationAuthorSettings(back.backSes)
+		current, err := plan2.BuildQueryPublicationDefinition(binding, stmt.Query, meta, lower, mode, precision)
+		if err != nil {
+			return nil, err
+		}
+		definition = current
+	}
+	encoded, err := json.Marshal(definition)
+	if err != nil {
+		return nil, err
+	}
+	if len(encoded) > pubsub.MaxQueryPublicationDefinitionBytes {
+		return nil, moerr.NewInvalidInput(ctx, "query publication definition is too large")
+	}
+	return encoded, nil
+}
+
+func queryPublicationAuthorSettings(ses FeSession) (lower int64, mode string, precision int32) {
+	lower, precision = 1, 4
+	if owner := upstreamUserSession(ses); owner != nil {
+		rawLower, _ := owner.GetSessionSysVar("lower_case_table_names")
+		if value, ok := rawLower.(int64); ok {
+			lower = value
+		}
+		rawMode, _ := owner.GetSessionSysVar("sql_mode")
+		mode, _ = rawMode.(string)
+		rawPrecision, _ := owner.GetSessionSysVar("div_precision_increment")
+		if value, ok := rawPrecision.(int64); ok {
+			precision = int32(value)
+		}
+	}
+	return
+}
+
+// The SQL executor rebinds a CTAS source inside the frontend statement's
+// transaction. Its session is explicitly attached by the CTAS owner.
+func (ses *feSessionImpl) QueryPublicationCompilerContext() plan2.CompilerContext {
+	return ses.GetTxnCompileCtx()
+}
+
+func queryPublicationPlanIsDynamic(p *plan.Plan) bool {
+	if p == nil {
+		return false
+	}
+	for _, q := range []*plan.Query{p.GetQuery(), p.GetDdl().GetQuery()} {
+		if q.GetHasQueryPublicationMetadata() || len(q.GetQueryPublicationReferences()) > 0 {
+			return true
+		}
+	}
+	if wrapped := p.GetDcl().GetPrepare(); wrapped != nil {
+		return queryPublicationPlanIsDynamic(wrapped.Plan)
+	}
+	return false
+}
+
+func validateQueryPublicationPlan(p *plan.Plan) error {
+	for _, q := range []*plan.Query{p.GetQuery(), p.GetDdl().GetQuery()} {
+		for _, ref := range q.GetQueryPublicationReferences() {
+			if ref == nil || ref.SubscriptionId == 0 || ref.SubscriptionName == "" || ref.PublicationName == "" || ref.DefinitionId == "" {
+				return moerr.NewInternalErrorNoCtx("invalid query publication authorization reference")
+			}
+		}
+		for _, node := range q.GetNodes() {
+			if index := node.GetQueryPublicationRef(); index != 0 &&
+				(node.GetNodeType() != plan.Node_TABLE_SCAN || uint64(index) > uint64(len(q.QueryPublicationReferences)) ||
+					node.GetObjRef().GetPubInfo() == nil || uint32(node.GetObjRef().GetPubInfo().GetTenantId()) != q.QueryPublicationReferences[index-1].PublisherId) {
+				return moerr.NewInternalErrorNoCtx("invalid query publication scan authorization reference")
+			}
+		}
+	}
+	return nil
+}
+
+func rejectPhysicalQueryPublication(ctx context.Context, result ExecResult, scopeIndex uint64) error {
+	if uint64(result.GetColumnCount()) == scopeIndex {
+		return nil
+	}
+	if uint64(result.GetColumnCount()) != scopeIndex+2 || result.GetRowCount() != 1 {
+		return moerr.NewInvalidInput(ctx, "physical publication scope unavailable")
+	}
+	scope, err := result.GetUint64(ctx, 0, scopeIndex)
+	missing, defErr := result.ColumnIsNull(ctx, 0, scopeIndex+1)
+	if err != nil || defErr != nil || scope != pubsub.PublicationScopeTables || !missing {
+		return moerr.NewNotSupported(ctx, "physical access to a query publication")
+	}
+	return nil
+}
+
+func setQueryPublicationResultMetadata(ctx context.Context, col *plan.ColDef, wire *MysqlColumn) error {
+	metadata := col.QueryPublicationMetadata
+	if col.Typ.NotNullable {
+		wire.SetFlag(wire.Flag() | uint16(defines.NOT_NULL_FLAG))
+	}
+	oid := types.T(col.Typ.Id)
+	if metadata.Charset == 1 {
+		wire.SetCharset(charsetBinary)
+	}
+	if oid == types.T_binary || oid == types.T_varbinary {
+		wire.SetFlag(wire.Flag() | uint16(defines.BINARY_FLAG))
+	}
+	if oid != types.T_char && oid != types.T_varchar && oid != types.T_binary && oid != types.T_varbinary {
+		return nil
+	}
+
+	width := int64(metadata.Width)
+	if declared := metadata.DeclaredType; declared != nil {
+		var flag uint32
+		if declared.Id == int32(types.T_enum) {
+			members, err := types.DecodeEnumMembers(declared.Enumvalues, declared.EnumEncoding)
+			if err != nil {
+				return err
+			}
+			width = 0
+			for _, label := range members {
+				width = max(width, int64(utf8.RuneCountInString(label)))
+			}
+			flag = defines.ENUM_FLAG
+		} else if declared.Id == int32(types.T_uint64) && declared.Enumvalues != "" {
+			members := strings.Split(declared.Enumvalues, ",")
+			width = int64(len(members) - 1)
+			for _, label := range members {
+				width += int64(utf8.RuneCountInString(label))
+			}
+			flag = defines.SET_FLAG
+		} else {
+			return moerr.NewInternalError(ctx, "invalid query publication result declaration")
+		}
+		wire.SetColumnType(defines.MYSQL_TYPE_STRING)
+		wire.SetFlag(wire.Flag() | uint16(flag))
+	}
+	charSize := int64(3)
+	switch metadata.Charset {
+	case 1:
+		charSize = 1
+	case 2, 3:
+		charSize = 4
+	}
+	if width < 0 {
+		wire.SetLength(math.MaxUint32)
+	} else {
+		wire.SetLength(uint32(min(width*charSize, int64(math.MaxUint32))))
+	}
+	return nil
+}

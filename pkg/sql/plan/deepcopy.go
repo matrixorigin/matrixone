@@ -242,31 +242,45 @@ func DeepCopyRankOption(opt *plan.RankOption) *plan.RankOption {
 }
 
 func DeepCopyNode(node *plan.Node) *plan.Node {
+	var output *plan.QueryPublicationOutput
+	if node.QueryPublicationOutput != nil {
+		output = &plan.QueryPublicationOutput{
+			Reference: node.QueryPublicationOutput.Reference, ColumnNames: slices.Clone(node.QueryPublicationOutput.ColumnNames),
+			ColumnMetadata: make([]*plan.QueryPublicationColumnMetadata, len(node.QueryPublicationOutput.ColumnMetadata)),
+		}
+		for i, metadata := range node.QueryPublicationOutput.ColumnMetadata {
+			output.ColumnMetadata[i] = deepCopyQueryPublicationColumnMetadata(metadata)
+		}
+	}
+
 	newNode := &Node{
-		NodeType:        node.NodeType,
-		NodeId:          node.NodeId,
-		ExtraOptions:    node.ExtraOptions,
-		Children:        slices.Clone(node.Children),
-		JoinType:        node.JoinType,
-		IsRightJoin:     node.IsRightJoin,
-		BindingTags:     slices.Clone(node.BindingTags),
-		Limit:           DeepCopyExpr(node.Limit),
-		Offset:          DeepCopyExpr(node.Offset),
-		ProjectList:     DeepCopyExprList(node.ProjectList),
-		OnList:          DeepCopyExprList(node.OnList),
-		FilterList:      DeepCopyExprList(node.FilterList),
-		BlockFilterList: DeepCopyExprList(node.BlockFilterList),
-		GroupBy:         DeepCopyExprList(node.GroupBy),
-		GroupingFlag:    slices.Clone(node.GroupingFlag),
-		AggList:         DeepCopyExprList(node.AggList),
-		OrderBy:         DeepCopyOrderBySpecList(node.OrderBy),
-		Interval:        DeepCopyExpr(node.Interval),
-		Sliding:         DeepCopyExpr(node.Sliding),
-		Timestamp:       DeepCopyExpr(node.Timestamp),
-		WEnd:            DeepCopyExpr(node.WEnd),
-		FillType:        node.FillType,
-		FillVal:         DeepCopyExprList(node.FillVal),
-		GapFillMode:     node.GapFillMode,
+		QueryPublicationRef:     node.QueryPublicationRef,
+		QueryPublicationBarrier: node.QueryPublicationBarrier,
+		QueryPublicationOutput:  output,
+		NodeType:                node.NodeType,
+		NodeId:                  node.NodeId,
+		ExtraOptions:            node.ExtraOptions,
+		Children:                slices.Clone(node.Children),
+		JoinType:                node.JoinType,
+		IsRightJoin:             node.IsRightJoin,
+		BindingTags:             slices.Clone(node.BindingTags),
+		Limit:                   DeepCopyExpr(node.Limit),
+		Offset:                  DeepCopyExpr(node.Offset),
+		ProjectList:             DeepCopyExprList(node.ProjectList),
+		OnList:                  DeepCopyExprList(node.OnList),
+		FilterList:              DeepCopyExprList(node.FilterList),
+		BlockFilterList:         DeepCopyExprList(node.BlockFilterList),
+		GroupBy:                 DeepCopyExprList(node.GroupBy),
+		GroupingFlag:            slices.Clone(node.GroupingFlag),
+		AggList:                 DeepCopyExprList(node.AggList),
+		OrderBy:                 DeepCopyOrderBySpecList(node.OrderBy),
+		Interval:                DeepCopyExpr(node.Interval),
+		Sliding:                 DeepCopyExpr(node.Sliding),
+		Timestamp:               DeepCopyExpr(node.Timestamp),
+		WEnd:                    DeepCopyExpr(node.WEnd),
+		FillType:                node.FillType,
+		FillVal:                 DeepCopyExprList(node.FillVal),
+		GapFillMode:             node.GapFillMode,
 
 		TimeWindowPartitionBy:     DeepCopyExprList(node.TimeWindowPartitionBy),
 		TimeWindowPartitionColPos: slices.Clone(node.TimeWindowPartitionColPos),
@@ -415,27 +429,37 @@ func DeepCopyType(typ *plan.Type) *plan.Type {
 	}
 }
 
+func deepCopyQueryPublicationColumnMetadata(metadata *plan.QueryPublicationColumnMetadata) *plan.QueryPublicationColumnMetadata {
+	if metadata == nil {
+		return nil
+	}
+	return &plan.QueryPublicationColumnMetadata{
+		DeclaredType: DeepCopyType(metadata.DeclaredType), Charset: metadata.Charset, Width: metadata.Width,
+	}
+}
+
 func DeepCopyColDef(col *plan.ColDef) *plan.ColDef {
 	if col == nil {
 		return nil
 	}
 	return &plan.ColDef{
-		ColId:        col.ColId,
-		Name:         col.Name,
-		OriginName:   col.OriginName,
-		Alg:          col.Alg,
-		Typ:          col.Typ,
-		Default:      DeepCopyDefault(col.Default),
-		Primary:      col.Primary,
-		Pkidx:        col.Pkidx,
-		Comment:      col.Comment,
-		OnUpdate:     DeepCopyOnUpdate(col.OnUpdate),
-		GeneratedCol: DeepCopyGeneratedCol(col.GeneratedCol),
-		ClusterBy:    col.ClusterBy,
-		Hidden:       col.Hidden,
-		Seqnum:       col.Seqnum,
-		TblName:      col.TblName,
-		DbName:       col.DbName,
+		ColId:                    col.ColId,
+		Name:                     col.Name,
+		OriginName:               col.OriginName,
+		Alg:                      col.Alg,
+		Typ:                      col.Typ,
+		Default:                  DeepCopyDefault(col.Default),
+		Primary:                  col.Primary,
+		Pkidx:                    col.Pkidx,
+		Comment:                  col.Comment,
+		OnUpdate:                 DeepCopyOnUpdate(col.OnUpdate),
+		GeneratedCol:             DeepCopyGeneratedCol(col.GeneratedCol),
+		ClusterBy:                col.ClusterBy,
+		Hidden:                   col.Hidden,
+		Seqnum:                   col.Seqnum,
+		TblName:                  col.TblName,
+		DbName:                   col.DbName,
+		QueryPublicationMetadata: deepCopyQueryPublicationColumnMetadata(col.QueryPublicationMetadata),
 	}
 }
 
@@ -689,7 +713,21 @@ func DeepCopyColData(col *plan.ColData) *plan.ColData {
 }
 
 func DeepCopyQuery(qry *plan.Query) *plan.Query {
+	var refs []*plan.QueryPublicationReference
+	if qry.QueryPublicationReferences != nil {
+		refs = make([]*plan.QueryPublicationReference, len(qry.QueryPublicationReferences))
+		for i, ref := range qry.QueryPublicationReferences {
+			if ref != nil {
+				copy := *ref
+				copy.OriginViews = slices.Clone(ref.OriginViews)
+				refs[i] = &copy
+			}
+		}
+	}
 	newQry := &plan.Query{
+		QueryPublicationReferences:  refs,
+		HasQueryPublicationMetadata: qry.HasQueryPublicationMetadata,
+
 		StmtType:            qry.StmtType,
 		Steps:               qry.Steps,
 		Nodes:               make([]*plan.Node, len(qry.Nodes)),

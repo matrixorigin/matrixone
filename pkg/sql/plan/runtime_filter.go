@@ -550,6 +550,9 @@ func (builder *QueryBuilder) indexOwnerProbeKeySlot(node, scan *plan.Node) (int,
 }
 
 func (builder *QueryBuilder) generateRuntimeFilters(nodeID int32) {
+	if builder.qry.Nodes[nodeID].QueryPublicationBarrier {
+		return
+	}
 	node := builder.qry.Nodes[nodeID]
 	sid := builder.compCtx.GetProcess().GetService()
 

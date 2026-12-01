@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -155,12 +156,12 @@ func (s *Scope) DropDatabase(c *Compile) error {
 		return moerr.NewErrDropNonExistsDB(c.proc.Ctx, dbName)
 	}
 
-	// Check if the database is a CCPR shared database
+	var sourceDatabaseID uint64
+	// Check if the database is a CCPR shared database.
 	if !db.IsSubscription(c.proc.Ctx) {
-		dbIDStr := db.GetDatabaseId(c.proc.Ctx)
-		dbID, err := strconv.ParseUint(dbIDStr, 10, 64)
-		if err == nil {
-			canDrop, err := checkCCPRDbBeforeDrop(c, dbID)
+		if id, parseErr := strconv.ParseUint(db.GetDatabaseId(c.proc.Ctx), 10, 64); parseErr == nil {
+			sourceDatabaseID = id
+			canDrop, err := checkCCPRDbBeforeDrop(c, id)
 			if err != nil {
 				return err
 			}
@@ -174,10 +175,16 @@ func (s *Scope) DropDatabase(c *Compile) error {
 		return err
 	}
 
-	// After acquiring the exclusive lock on mo_database, advance
-	// the transaction's snapshot so that Relations() can see all tables
-	// committed by other CNs (e.g. concurrent CLONE) before the lock was
-	// granted.
+	protectQueryPublication := sourceDatabaseID != 0 && !slices.Contains(sysDatabases, dbName)
+	if protectQueryPublication {
+		if err = c.lockDataBranchLineageOwnerPublication(); err != nil {
+			return err
+		}
+	}
+
+	// Refresh after acquiring the database lock and publication barrier.
+	// See newly registered publications and tables committed by other CNs
+	// (e.g. concurrent CLONE) before locking completed.
 	//
 	// AdvanceSnapshot also transfers workspace tombstones to objects visible at
 	// the new snapshot. SnapshotTS must remain advanced afterwards because
@@ -186,6 +193,19 @@ func (s *Scope) DropDatabase(c *Compile) error {
 	if txnOp.Txn().IsPessimistic() && txnOp.Txn().IsRCIsolation() {
 		now, _ := moruntime.ServiceRuntime(c.proc.GetService()).Clock().Now()
 		if err = txnOp.GetWorkspace().AdvanceSnapshot(c.proc.Ctx, now); err != nil {
+			return err
+		}
+	}
+
+	if protectQueryPublication {
+		current, err := c.e.Database(c.proc.Ctx, dbName, txnOp)
+		if err != nil {
+			return err
+		}
+		if current.GetDatabaseId(c.proc.Ctx) != strconv.FormatUint(sourceDatabaseID, 10) {
+			return moerr.NewTxnNeedRetryWithDefChanged(c.proc.Ctx)
+		}
+		if err = c.checkQueryPublicationBeforeDropDatabase(accountId, sourceDatabaseID, dbName); err != nil {
 			return err
 		}
 	}
@@ -1269,6 +1289,23 @@ func (s *Scope) AlterTableInplace(c *Compile) error {
 			return err
 		}
 		reqs = append(reqs, api.NewUpdateConstraintReq(did, tid, string(ct)))
+	}
+
+	renamed := false
+	for _, req := range reqs {
+		if req.Kind == api.AlterKind_RenameTable {
+			renamed = true
+			break
+		}
+	}
+	if hasDefReplace || renamed {
+		oldDefinition := rel.GetTableDef(c.proc.Ctx)
+		if err := c.prepareQueryPublicationDependencyUpdate(dbName, tblName, oldDefinition); err != nil {
+			return err
+		}
+		if err := c.updateQueryPublicationDependencies(dbName, tblName, oldDefinition, qry.GetCopyTableDef(), nil, renamed); err != nil {
+			return err
+		}
 	}
 
 	err = rel.AlterTable(c.proc.Ctx, newCt, reqs)
@@ -3436,6 +3473,10 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	}
 
 	if c.proc.GetTxnOperator().Txn().IsPessimistic() {
+		if err := lockMoDatabase(c, db, lock.LockMode_Shared); err != nil {
+			return err
+		}
+
 		var err error
 		if e := lockMoTable(c, db, table, lock.LockMode_Exclusive); e != nil {
 			if !moerr.IsMoErrCode(e, moerr.ErrTxnNeedRetry) &&
@@ -3460,6 +3501,9 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	// delete from tables => truncate, need keep increment value
 	// Get logicalId from tableDef and pass it when creating the new table
 	tableDef := rel.GetTableDef(c.proc.Ctx)
+	if err := c.prepareQueryPublicationDependencyUpdate(db, table, tableDef); err != nil {
+		return err
+	}
 	oldLogicalId := tableDef.GetLogicalId()
 	dropOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().WithIgnoreCheckExperimental()
 	createOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().WithIgnoreCheckExperimental().
@@ -3518,6 +3562,20 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	if err != nil {
 		return err
 	}
+	replacement := rel.GetTableDef(c.proc.Ctx)
+	mapping := make(map[uint64]*plan.ColDef)
+	for _, old := range tableDef.Cols {
+		if old.Hidden {
+			continue
+		}
+		if newCol := plan2.FindColumn(replacement.Cols, old.Name); newCol != nil {
+			mapping[old.ColId] = newCol
+		}
+	}
+	if err := c.updateQueryPublicationDependencies(db, table, tableDef, replacement, mapping, false); err != nil {
+		return err
+	}
+
 	newID := rel.GetTableID(c.proc.Ctx)
 
 	for _, ftblId := range truncate.ForeignTbl {

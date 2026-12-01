@@ -32,6 +32,9 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 	builder.optimizationHistory = append(builder.optimizationHistory,
 		fmt.Sprintf("pushdownFilters:before (nodeID: %d, nodeType: %s, filters: %d)", nodeID, builder.qry.Nodes[nodeID].NodeType, len(filters)))
 	node := builder.qry.Nodes[nodeID]
+	if node.QueryPublicationBarrier || node.QueryPublicationOutput != nil {
+		return nodeID, filters
+	}
 
 	var canPushdown, cantPushdown []*plan.Expr
 

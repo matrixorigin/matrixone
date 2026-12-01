@@ -2703,6 +2703,21 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 			newProjList = append(newProjList, expr)
 		}
 
+		if output := node.QueryPublicationOutput; output != nil {
+			names := make([]string, len(neededProj))
+			var metadata []*plan.QueryPublicationColumnMetadata
+			if len(output.ColumnMetadata) == len(output.ColumnNames) {
+				metadata = make([]*plan.QueryPublicationColumnMetadata, len(neededProj))
+			}
+			for i, position := range neededProj {
+				names[i] = output.ColumnNames[position]
+				if metadata != nil {
+					metadata[i] = output.ColumnMetadata[position]
+				}
+			}
+			output.ColumnNames, output.ColumnMetadata = names, metadata
+		}
+
 		node.ProjectList = newProjList
 
 	case plan.Node_DISTINCT:
@@ -3263,7 +3278,7 @@ func (builder *QueryBuilder) removeUnnecessaryProjections(nodeID int32) int32 {
 		node.Children[i] = builder.removeUnnecessaryProjections(childID)
 	}
 
-	if node.NodeType != plan.Node_PROJECT {
+	if node.NodeType != plan.Node_PROJECT || node.QueryPublicationOutput != nil {
 		return nodeID
 	}
 	childNodeID := node.Children[0]
@@ -6741,10 +6756,16 @@ func (builder *QueryBuilder) bindSelectClause(
 		ctx.bindings[0].indexBackfillRaw = true
 	}
 
+	if builder.queryPublication != nil {
+		builder.queryPublication.markNullableScans(builder.qry, nodeID, false)
+	}
 	ctx.binder = NewWhereBinder(builder, ctx)
 	// unfold stars and generate headings
 	if selectList, err = appendSelectList(builder, ctx, selectList, clause.Exprs...); err != nil {
 		return
+	}
+	if builder.queryPublication != nil {
+		builder.queryPublication.selectList = slices.Clone(selectList)
 	}
 	if len(selectList) == 0 {
 		err = moerr.NewParseError(builder.GetContext(), "No tables used")
@@ -6767,6 +6788,10 @@ func (builder *QueryBuilder) bindSelectClause(
 	// tree) restrict the row set the lock observes -- otherwise rows that the
 	// final result set filters out would still get locked.
 	if builder.isForUpdate {
+		if queryPublicationBelow(builder.qry, nodeID) {
+			err = moerr.NewNotSupported(builder.GetContext(), "locking reads of a query publication")
+			return
+		}
 		lockTargets := builder.collectLockTargets(nodeID, ctx)
 		for _, target := range lockTargets {
 			target.Mode = selectLockMode
@@ -9077,9 +9102,22 @@ func (builder *QueryBuilder) bindView(
 		builder.isForUpdate = savedIsForUpdate
 	}()
 
-	nodeID, err = builder.bindSelect(viewStmt.AsSource, viewCtx, false)
+	source, cleanup, err := builder.appendQueryPublicationMetadata(viewStmt.AsSource, tableDef, obj, snapshot)
+	if err != nil {
+		return 0, err
+	}
+	defer cleanup()
+	nodeID, err = builder.bindSelect(source, viewCtx, false)
 	if err != nil {
 		return
+	}
+	if source != viewStmt.AsSource {
+		// The stored view and the QUERY metadata source have independent
+		// bindings. Keep consumer filters on the unified row projection.
+		nodeID = builder.appendNode(&Node{
+			NodeType: plan.Node_FILTER, Children: []int32{nodeID}, QueryPublicationBarrier: true,
+			FilterList: []*Expr{MakePlan2BoolConstExprWithType(true)},
+		}, viewCtx)
 	}
 	if len(viewStmt.ColNames) > 0 {
 		if len(viewStmt.ColNames) != len(viewCtx.headings) {
@@ -9299,6 +9337,12 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		schema := string(tbl.SchemaName)
 		table := string(tbl.ObjectName)
 		originTableName := table
+		if builder.queryPublication != nil {
+			if schema == "" {
+				schema = ctx.defaultDatabase
+			}
+			return builder.bindQueryPublicationSource(ctx, schema, table)
+		}
 		if len(table) == 0 || len(schema) == 0 && table == "dual" { //special table name
 			//special dual cases.
 			//CORNER CASE 1:
@@ -9474,6 +9518,12 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 
 		var subMeta *SubscriptionMeta
 		subMeta, err = builder.compCtx.GetSubscriptionMeta(schema, snapshot)
+		if err == nil && subMeta != nil && subMeta.QueryDefinition != "" {
+			if tree.NewCStr(subMeta.Name, ctx.lower).Compare() != tree.NewCStr(table, ctx.lower).Compare() {
+				return 0, moerr.NewNoSuchTable(builder.GetContext(), schema, table)
+			}
+			return builder.bindQueryPublication(subMeta, ctx, snapshot, table)
+		}
 		if err == nil && builder.isSkipResolveTableDef && snapshot == nil && subMeta == nil {
 			var tableDef *TableDef
 			tableDef, err = builder.compCtx.BuildTableDefByMoColumns(schema, table)
@@ -9991,7 +10041,7 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 		plan.Node_SINK_SCAN,
 		plan.Node_RECURSIVE_SCAN,
 	}
-	lower := builder.compCtx.GetLowerCaseTableNames()
+	lower := ctx.lower
 	if node.NodeType == plan.Node_SINK_SCAN && alias.Alias != "" && len(node.BindingTags) > 0 && len(ctx.bindings) == 1 {
 		candidate := ctx.bindingByTag[node.BindingTags[0]]
 		if ctx.bindings[0] == candidate {
@@ -10377,6 +10427,9 @@ func (builder *QueryBuilder) buildTableFunction(tbl *tree.TableFunction, ctx *Bi
 		nodeId, err = b(builder, tbl, ctx, exprs, nil)
 	} else {
 		switch id {
+		case QueryPublicationTablesFunction, QueryPublicationColumnsFunction:
+			nodeId, err = builder.buildQueryPublicationMetadataFunction(id, ctx, exprs)
+
 		case "mo_current_roles":
 			nodeId, err = builder.buildCurrentRoles(tbl, ctx, exprs, nil)
 		case "unnest":

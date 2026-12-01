@@ -429,7 +429,7 @@ func TestRestoreExternalTableDefensiveCloneGuards(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
-		err := recreateTable(ctx, "", bh, "sp_ext", tblInfo, uint32(sysAccountID), 100)
+		err := recreateTable(ctx, "", bh, "sp_ext", tblInfo, uint32(sysAccountID), uint32(sysAccountID), 100)
 		convey.So(err, convey.ShouldNotBeNil)
 		convey.So(err.Error(), convey.ShouldContainSubstring, "external table db1.hive_ext cannot be restored from snapshot")
 		convey.So(len(bh.executedSQLs), convey.ShouldEqual, 0)
@@ -2091,5 +2091,44 @@ func TestDataBranchAuditFkDepsEscapesQuotedNames(t *testing.T) {
 			require.Equal(t, wantOrder, got)
 			require.Equal(t, []string{tc.sql}, bh.executedSQLs)
 		})
+	}
+}
+
+type queryPublicationSnapshotExecutor struct {
+	*backgroundExecTest
+	t              *testing.T
+	source, target uint32
+}
+
+func (b *queryPublicationSnapshotExecutor) Exec(ctx context.Context, sql string) error {
+	b.t.Helper()
+	account, err := defines.GetAccountId(ctx)
+	require.NoError(b.t, err)
+	require.Equal(b.t, b.target, account)
+	return b.backgroundExecTest.Exec(ctx, sql)
+}
+
+func (b *queryPublicationSnapshotExecutor) ExecRestore(ctx context.Context, sql string, source, target uint32) error {
+	b.t.Helper()
+	require.Equal(b.t, b.source, source)
+	require.Equal(b.t, b.target, target)
+	return b.backgroundExecTest.ExecRestore(ctx, sql, source, target)
+}
+
+func TestQueryPublicationSnapshotRestoreUsesHistoricalSource(t *testing.T) {
+	ctx := trackQueryPublicationRestore(defines.AttachAccountId(t.Context(), sysAccountID))
+	tbl := &tableInfo{dbName: "app", tblName: "parent", relKind: catalog.SystemOrdinaryRel}
+	for _, target := range []uint32{17, 29} {
+		background := &backgroundExecTest{}
+		background.init()
+		bh := &queryPublicationSnapshotExecutor{background, t, 17, target}
+		accountTables := map[string]*tableInfo{"app.parent": tbl}
+		err := restoreTablesWithFk(ctx, "", bh, "sp", []string{"app.parent"}, accountTables, 17, target, 42)
+		require.NoError(t, err)
+		expected := restoreTableDataByTsSQL("app", "parent", 42)
+		if target != 17 {
+			expected = restoreTableDataByNameSQL("app", "parent", "sp")
+		}
+		require.True(t, restoreTestExecutedSQLContains(background, expected))
 	}
 }

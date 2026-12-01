@@ -513,6 +513,9 @@ func (tcc *TxnCompilerContext) ResolveById(tableId uint64, snapshot *plan2.Snaps
 }
 
 func (tcc *TxnCompilerContext) ResolveSubscriptionTableById(tableId uint64, subMeta *plan.SubscriptionMeta) (*plan2.ObjectRef, *plan2.TableDef, error) {
+	if subMeta != nil && subMeta.QueryDefinition != "" {
+		return nil, nil, moerr.NewNotSupported(tcc.GetContext(), "physical table access for a query publication")
+	}
 	txn := tcc.GetTxnHandler().GetTxn()
 
 	pubContext := tcc.execCtx.reqCtx

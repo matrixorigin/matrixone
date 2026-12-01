@@ -1,0 +1,187 @@
+// Copyright 2021 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package pubsub
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"math"
+	"strings"
+
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+)
+
+const (
+	PublicationScopeTables = iota
+	PublicationScopeQuery
+	QueryPublicationVersion = 1
+	// InvalidQueryPublicationColumn is outside the uint16 storage identity space.
+	InvalidQueryPublicationColumn uint32 = math.MaxUint32
+	// InvalidQueryPublicationTable covers FROM sources with no referenced columns.
+	InvalidQueryPublicationTable uint64 = math.MaxUint64
+	// Bound allocation and parser work on a definition loaded from the catalog.
+	MaxQueryPublicationDefinitionBytes = 64 << 10
+)
+
+type QueryPublicationColumn struct {
+	Name     string
+	Sequence uint32
+	Type     plan.Type
+	// Charset uses the catalog v1/main values, independent of protobuf tags.
+	Charset uint32 `json:"-"`
+	// ENUM/SET results are evaluated as labels and described by their declaration.
+	DeclaredType *plan.Type `json:",omitempty"`
+}
+
+func (c QueryPublicationColumn) MetadataType() plan.Type {
+	if c.DeclaredType != nil {
+		return *c.DeclaredType
+	}
+	return c.Type
+}
+
+type QueryPublicationSource struct {
+	Name       string
+	LogicalID  uint64
+	PhysicalID uint64
+	Columns    []QueryPublicationColumn
+}
+
+type QueryPublicationDefinition struct {
+	Version               int
+	ID                    string
+	SQL                   string
+	SQLMode               string
+	DivPrecisionIncrement int32
+	LowerCaseTableNames   int64
+	Sources               []QueryPublicationSource
+	Columns               []QueryPublicationColumn
+}
+
+func DecodeQueryPublication(raw string) (*QueryPublicationDefinition, error) {
+	if len(raw) == 0 || len(raw) > MaxQueryPublicationDefinitionBytes {
+		return nil, errors.New("invalid query publication definition size")
+	}
+	d := new(QueryPublicationDefinition)
+	if err := json.Unmarshal([]byte(raw), d); err != nil {
+		return nil, err
+	}
+	if d.Version != QueryPublicationVersion || len(d.ID) != 36 || d.SQL == "" ||
+		d.DivPrecisionIncrement < 0 || d.DivPrecisionIncrement > 30 ||
+		d.LowerCaseTableNames < 0 || d.LowerCaseTableNames > 2 || len(d.Sources) == 0 || len(d.Columns) == 0 {
+		return nil, errors.New("invalid query publication definition")
+	}
+	seen := make(map[string]struct{}, len(d.Columns))
+	for _, col := range d.Columns {
+		name := strings.ToLower(col.Name)
+		if _, duplicate := seen[name]; duplicate || name == "" || !col.validOutputType() {
+			return nil, errors.New("invalid query publication output")
+		}
+		seen[name] = struct{}{}
+	}
+	clear(seen)
+	for _, source := range d.Sources {
+		if _, duplicate := seen[source.Name]; duplicate || source.Name == "" || source.LogicalID == 0 {
+			return nil, errors.New("invalid query publication source")
+		}
+		seen[source.Name] = struct{}{}
+		seenColumns := make(map[string]struct{}, len(source.Columns))
+		for _, col := range source.Columns {
+			if _, duplicate := seenColumns[col.Name]; duplicate || col.Name == "" || !col.validOutputType() {
+				return nil, errors.New("invalid query publication source column")
+			}
+			seenColumns[col.Name] = struct{}{}
+		}
+
+	}
+	return d, nil
+}
+
+func (c QueryPublicationColumn) validOutputType() bool {
+	if !validQueryPublicationColumnType(c.Type) || c.Charset > 3 {
+		return false
+	}
+	if c.DeclaredType == nil {
+		return true
+	}
+	declared := *c.DeclaredType
+	return validQueryPublicationColumnType(declared) && types.T(c.Type.Id).IsMySQLString() &&
+		(declared.Id == int32(types.T_enum) || (declared.Id == int32(types.T_uint64) && declared.Enumvalues != "")) &&
+		declared.NotNullable == c.Type.NotNullable && declared.Table == "" && !declared.AutoIncr
+}
+
+func validQueryPublicationColumnType(t plan.Type) bool {
+	if t.Id < 0 || t.Id > math.MaxUint8 {
+		return false
+	}
+	oid := types.T(t.Id)
+	return (oid == types.T_any || oid.OidString() != "unknown_type") &&
+		types.ValidateEnumEncoding(t.EnumEncoding) == nil
+}
+
+type queryPublicationWireType struct {
+	plan.Type
+	Charset uint32 `json:"charset,omitempty"`
+}
+
+type queryPublicationWireColumn struct {
+	Name         string
+	Sequence     uint32
+	Type         queryPublicationWireType
+	DeclaredType *plan.Type `json:",omitempty"`
+}
+
+func (c QueryPublicationColumn) MarshalJSON() ([]byte, error) {
+	return json.Marshal(queryPublicationWireColumn{
+		Name: c.Name, Sequence: c.Sequence, Type: queryPublicationWireType{Type: c.Type, Charset: c.Charset}, DeclaredType: c.DeclaredType,
+	})
+}
+
+func (c *QueryPublicationColumn) UnmarshalJSON(data []byte) error {
+	var wire queryPublicationWireColumn
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	*c = QueryPublicationColumn{Name: wire.Name, Sequence: wire.Sequence, Type: wire.Type.Type, Charset: wire.Type.Charset, DeclaredType: wire.DeclaredType}
+	return nil
+}
+
+// QueryPublicationCharset converts the stored 4.2 type to the matching main
+// v1 type. A legacy text column retains charset 0 on upgrade. Binding a new
+// display string (such as the ENUM adapter) uses the main default charset 3.
+func QueryPublicationCharset(t plan.Type, derived bool) uint32 {
+	oid := types.T(t.Id)
+	if types.CharsetType(oid) == 1 {
+		return 1
+	}
+	if derived && oid.IsMySQLString() {
+		return 3
+	}
+	return 0
+}
+
+// QueryPublicationMetadata is the logical schema a subscription may discover.
+// It carries no publisher relation identities or SQL.
+type QueryPublicationMetadata struct {
+	Database, Name string
+	Columns        []QueryPublicationColumn
+}
+
+type QueryPublicationMetadataCursor interface {
+	Next(context.Context) ([]QueryPublicationMetadata, error)
+	Close()
+}

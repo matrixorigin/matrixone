@@ -145,6 +145,9 @@ func (tableFunction *TableFunction) Prepare(proc *process.Process) error {
 	switch tblArg.FuncName {
 	case plan2.UpdateRolesTableFunction:
 		tblArg.ctr.state, err = updateRolesPrepare(proc, tblArg)
+	case plan2.QueryPublicationTablesFunction, plan2.QueryPublicationColumnsFunction:
+		tblArg.ctr.state = &queryPublicationMetadataState{}
+
 	case "mo_current_roles":
 		tblArg.ctr.state, err = currentRolesPrepare(proc, tblArg)
 	case "unnest":
