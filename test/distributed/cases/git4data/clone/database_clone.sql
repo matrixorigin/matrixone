@@ -23,11 +23,10 @@ insert into db0.clone_probe values (1, 'source-v1');
 create procedure db0.p_clone_probe_sql() 'begin select v as answer from db0.clone_probe where id = 1; end';
 create procedure db0.p_clone_probe_starlark(out answer varchar) language 'starlark'
 $$
-# The clone preserves comments and rewrites the SQL inside the loop.
-while True:
-    rows, err = mo.sql("select v from db0.clone_probe where id = 1")
-    break
-out_answer = "ERR" if err != None else rows[0][0]
+attempt = 0
+while attempt < 1: attempt += 1 # Starlark loop comment
+rows, err = mo.sql("select v from db0.clone_probe where id = 1")
+out_answer = "ERR" if err != None or attempt != 1 else rows[0][0]
 $$;
 create procedure db0.p_clone_probe_starlark_lhs(out answer varchar) language 'starlark'
 $$
@@ -42,8 +41,7 @@ for values[mo.sql("update db0.clone_probe set v = 'clone-for' where id = 1")[1]]
 $$;
 create procedure db0.p_clone_probe_starlark_shadowed(out answer int) language 'starlark'
 $$
-def add_one(mo):
-    return mo + 1
+def add_one(mo): return mo + 1
 out_answer = add_one(4) + dict(mo=42)["mo"]
 $$;
 
@@ -78,6 +76,7 @@ call db0_copy_0.p_sql_mode();
 call db0_copy_0.p_clone_probe_sql();
 call db0_copy_0.p_clone_probe_starlark(@db0_clone_starlark);
 select @db0_clone_starlark;
+select count(*) as preserved_loop_comment from mo_catalog.mo_stored_procedure where db = 'db0_copy_0' and name = 'p_clone_probe_starlark' and body like '%# Starlark loop comment%';
 call db0_copy_0.p_clone_probe_starlark_lhs(@db0_clone_starlark_lhs);
 select @db0_clone_starlark_lhs;
 call db0_copy_0.p_clone_probe_starlark_shadowed(@shadowed_mo);
