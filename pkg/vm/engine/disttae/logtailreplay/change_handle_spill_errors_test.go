@@ -23,10 +23,12 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
@@ -190,4 +192,124 @@ func TestRangeNetEffectSelectionAcrossDeleteAndInsert(t *testing.T) {
 			require.Equal(t, tc.wantLast, keepLast)
 		})
 	}
+}
+
+type scriptedSpillSource struct {
+	batch *batch.Batch
+	err   error
+}
+
+func (*scriptedSpillSource) init(bool, *mpool.MPool) error { return nil }
+func (*scriptedSpillSource) IsEmpty() bool                 { return false }
+func (*scriptedSpillSource) Rows() int                     { return 1 }
+func (*scriptedSpillSource) NextTS() types.TS              { return types.TS{} }
+func (*scriptedSpillSource) Close()                        {}
+func (s *scriptedSpillSource) Next(dst **batch.Batch, mp *mpool.MPool) error {
+	return s.QuickNext(dst, mp)
+}
+func (s *scriptedSpillSource) QuickNext(dst **batch.Batch, _ *mpool.MPool) error {
+	if s.batch == nil {
+		return moerr.GetOkExpectedEOF()
+	}
+	*dst = s.batch
+	s.batch = nil
+	return s.err
+}
+
+func newScriptedSpillSource(t *testing.T, mp *mpool.MPool, nextErr error) *baseHandle {
+	t.Helper()
+	bat := batch.NewWithSize(2)
+	bat.Vecs[0] = vector.NewVec(types.T_int64.ToType())
+	bat.Vecs[1] = vector.NewVec(types.T_TS.ToType())
+	require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(7), false, mp))
+	require.NoError(t, vector.AppendFixed(bat.Vecs[1], types.BuildTS(10, 0), false, mp))
+	bat.SetRowCount(1)
+	return &baseHandle{
+		inMemoryHandle: &scriptedSpillSource{batch: bat, err: nextErr},
+		changesHandle:  &ChangeHandler{coarseMaxRow: 10},
+	}
+}
+
+func TestChangeRangeSpillSourceErrorAndCancellationReleaseFiles(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	sentinel := errors.New("source read failed after producing a batch")
+	for _, stage := range []string{"data", "tombstone", "cancel"} {
+		t.Run(stage, func(t *testing.T) {
+			config, tracker := newTestChangeRangeSpillConfig(t)
+			ctx := context.Background()
+			data := &baseHandle{changesHandle: &ChangeHandler{coarseMaxRow: 10}}
+			tombstone := &baseHandle{changesHandle: &ChangeHandler{coarseMaxRow: 10}}
+			switch stage {
+			case "data":
+				data = newScriptedSpillSource(t, mp, sentinel)
+			case "tombstone":
+				tombstone = newScriptedSpillSource(t, mp, sentinel)
+			case "cancel":
+				data = newScriptedSpillSource(t, mp, moerr.GetOkExpectedEOF())
+				var stop context.CancelFunc
+				ctx, stop = context.WithCancel(ctx)
+				stop()
+			}
+			gotData, gotTombstone, err := prepareRangeNetEffectSpill(
+				ctx, data, tombstone, 0, false, false, config, mp, 1, 0,
+			)
+			require.Nil(t, gotData)
+			require.Nil(t, gotTombstone)
+			if stage == "cancel" {
+				require.ErrorIs(t, err, context.Canceled)
+			} else {
+				require.ErrorIs(t, err, sentinel)
+			}
+			require.NotEmpty(t, tracker.diskReservations)
+			for _, reservation := range tracker.diskReservations {
+				require.True(t, reservation.released)
+			}
+			for _, reservation := range tracker.fileReservations {
+				require.True(t, reservation.released)
+			}
+			require.Zero(t, mp.CurrNB())
+		})
+	}
+}
+
+func TestChangeRangeSpillGuardsAndDefaultReaderLimit(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	_, err := newLegacyColumnSpill(context.Background(), engine.ChangeRangeSpillConfig{})
+	require.ErrorContains(t, err, "spill is unavailable")
+	first, last := selectRangeNetEffectRows(nil, &rangeNetEffectRow{}, false, false)
+	require.False(t, first)
+	require.False(t, last)
+	require.NoError(t, (&rangeNetEffectOutput{}).append(
+		context.Background(), nil, engine.ChangeRangeSpillConfig{}, mp, 1, 0))
+
+	withRowID := batch.NewWithSize(2)
+	withRowID.Vecs[0] = vector.NewVec(types.T_Rowid.ToType())
+	withRowID.Vecs[1] = vector.NewVec(types.T_int64.ToType())
+	require.Equal(t, 1, batchPrimaryKeyIndex(withRowID, 0, false))
+	withRowID.Clean(mp)
+
+	config, tracker := newTestChangeRangeSpillConfig(t)
+	file, err := newRangeSpillFile(context.Background(), config)
+	require.NoError(t, err)
+	bat := batch.NewWithSize(1)
+	bat.Vecs[0] = vector.NewVec(types.T_int64.ToType())
+	require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(7), false, mp))
+	bat.SetRowCount(1)
+	defer bat.Clean(mp)
+	disk := file.disk
+	file.disk = nil
+	require.ErrorContains(t, file.Append(bat), "disk reservation is missing")
+	file.disk = disk
+	require.NoError(t, file.Append(bat))
+	reader, err := newSpilledBatchHandle(file, 1, 0, 0, mp)
+	require.NoError(t, err)
+	require.Equal(t, int(objectio.BlockMaxRows), reader.maxRows)
+	require.NoError(t, reader.reader.next())
+	require.True(t, reader.reader.exhausted)
+	require.NoError(t, reader.reader.next(), "advancing an exhausted spill is idempotent")
+	reader.Close()
+	require.True(t, tracker.diskReservations[0].released)
+	require.True(t, tracker.fileReservations[0].released)
 }

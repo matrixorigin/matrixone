@@ -351,10 +351,11 @@ set @legacy_wide_payload = concat(@legacy_wide_payload, @legacy_wide_payload, @l
 set @legacy_wide_payload = concat(@legacy_wide_payload, @legacy_wide_payload, @legacy_wide_payload, @legacy_wide_payload);
 set @legacy_wide_payload = concat(@legacy_wide_payload, @legacy_wide_payload, @legacy_wide_payload, @legacy_wide_payload);
 set @legacy_wide_payload = concat(@legacy_wide_payload, @legacy_wide_payload);
-insert into legacy_wide_row values (1, @legacy_wide_payload);
+insert into legacy_wide_row values (1, @legacy_wide_payload), (2, 'tiny'), (3, 'tiny');
 select mo_ctl('dn', 'flush', 'table_changes_db.legacy_wide_row');
 set @legacy_wide_until = (select watermark from change_watermark() w);
-select count(*) as row_count, min(id) as first_id, max(length(payload)) as payload_bytes
+select count(*) as row_count, min(id) as first_id,
+       max(length(payload)) as largest_payload, sum(length(payload)) as total_bytes
 from table_changes(
     'table_changes_db', 'legacy_wide_row', @legacy_wide_after, @legacy_wide_until
 ) c;

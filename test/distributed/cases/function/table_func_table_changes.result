@@ -400,7 +400,7 @@ set @legacy_wide_payload = concat(@legacy_wide_payload, @legacy_wide_payload, @l
 set @legacy_wide_payload = concat(@legacy_wide_payload, @legacy_wide_payload, @legacy_wide_payload, @legacy_wide_payload);
 set @legacy_wide_payload = concat(@legacy_wide_payload, @legacy_wide_payload, @legacy_wide_payload, @legacy_wide_payload);
 set @legacy_wide_payload = concat(@legacy_wide_payload, @legacy_wide_payload);
-insert into legacy_wide_row values (1, @legacy_wide_payload);
+insert into legacy_wide_row values (1, @legacy_wide_payload), (2, 'tiny'), (3, 'tiny');
 select mo_ctl('dn', 'flush', 'table_changes_db.legacy_wide_row');
 ➤ mo_ctl(dn, flush, table_changes_db.legacy_wide_row)[12,65535,0]  𝄀
 {
@@ -412,12 +412,13 @@ select mo_ctl('dn', 'flush', 'table_changes_db.legacy_wide_row');
   ]
 }
 set @legacy_wide_until = (select watermark from change_watermark() w);
-select count(*) as row_count, min(id) as first_id, max(length(payload)) as payload_bytes
+select count(*) as row_count, min(id) as first_id,
+max(length(payload)) as largest_payload, sum(length(payload)) as total_bytes
 from table_changes(
 'table_changes_db', 'legacy_wide_row', @legacy_wide_after, @legacy_wide_until
 ) c;
-row_count    first_id    payload_bytes
-1    1    16777216
+row_count    first_id    largest_payload    total_bytes
+3    1    16777216    16777224
 drop table legacy_wide_row;
 set @legacy_wide_payload = null;
 drop database table_changes_catalog_marker;
