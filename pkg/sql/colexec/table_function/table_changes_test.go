@@ -458,10 +458,10 @@ func TestTableChangesAppendInsertAndDeleteRows(t *testing.T) {
 
 func TestTableChangesDeleteKeyNamesAreCaseInsensitive(t *testing.T) {
 	proc := testutil.NewProc(t)
-	attrs := []string{"MixedCasePK"}
+	attrs := []string{"MixedCasePKꟋ"}
 	state := &tableChangesState{
 		tableDef: &plan.TableDef{
-			Name2ColIndex: map[string]int32{"mixedcasepk": 0},
+			Name2ColIndex: map[string]int32{"mixedcasepkꟋ": 0},
 			Pkey:          &plan.PrimaryKeyDef{Names: attrs, PkeyColName: attrs[0]},
 		},
 		batch: batch.NewWithSize(1),
@@ -482,8 +482,9 @@ func TestTableChangesDeleteKeyNamesAreCaseInsensitive(t *testing.T) {
 }
 
 func TestTableChangesDeleteKeyValuesCompositeAndMalformed(t *testing.T) {
+	// These are distinct SQL column names under the 4.2 release's Unicode 15 rules.
 	state := &tableChangesState{tableDef: &plan.TableDef{
-		Pkey: &plan.PrimaryKeyDef{Names: []string{"PartA", "PartB"}},
+		Pkey: &plan.PrimaryKeyDef{Names: []string{"PartꟋ", "Partɤ"}},
 	}}
 	packer := types.NewPacker()
 	packer.EncodeInt64(11)
@@ -495,8 +496,8 @@ func TestTableChangesDeleteKeyValuesCompositeAndMalformed(t *testing.T) {
 	require.NoError(t, vector.AppendBytes(keyVec, packer.GetBuf(), false, proc.Mp()))
 	values, err := state.deleteKeyValues(keyVec, 0)
 	require.NoError(t, err)
-	require.Equal(t, int64(11), values["parta"])
-	require.Equal(t, "value", string(values["partb"].([]byte)))
+	require.Equal(t, int64(11), values["partꟋ"])
+	require.Equal(t, []byte("value"), values["partɤ"])
 
 	bad := vector.NewVec(types.T_varbinary.ToType())
 	defer bad.Free(proc.Mp())

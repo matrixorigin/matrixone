@@ -20,6 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
@@ -125,9 +126,9 @@ func (builder *QueryBuilder) buildTableChanges(
 	// boundary.
 	node.ObjRef = objectRef
 	if sourceDef.TableType == catalog.SystemClusterRel ||
-		(strings.EqualFold(databaseName, catalog.MO_CATALOG) &&
-			(strings.EqualFold(tableName, catalog.MO_DATABASE) ||
-				strings.EqualFold(tableName, catalog.MO_TABLES))) {
+		(sqlcompat.EqualFold(databaseName, catalog.MO_CATALOG) &&
+			(sqlcompat.EqualFold(tableName, catalog.MO_DATABASE) ||
+				sqlcompat.EqualFold(tableName, catalog.MO_TABLES))) {
 		// Shared physical tables must be opened under the system account before
 		// the transaction relation cache is populated. The executor still
 		// filters every returned row to the SQL caller's account.
@@ -194,7 +195,7 @@ func validateTableChangesColumnNames(tableDef *plan.TableDef) error {
 
 func containsChangeKey(names []string, target string) bool {
 	for _, name := range names {
-		if strings.EqualFold(name, target) {
+		if sqlcompat.EqualFold(name, target) {
 			return true
 		}
 	}

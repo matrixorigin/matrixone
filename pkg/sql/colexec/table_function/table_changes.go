@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
@@ -453,7 +454,7 @@ func validateRuntimeTableChangesColumnNames(tableDef *plan.TableDef) error {
 
 func containsTableChangesKey(names []string, target string) bool {
 	for _, name := range names {
-		if strings.EqualFold(name, target) {
+		if sqlcompat.EqualFold(name, target) {
 			return true
 		}
 	}
@@ -553,7 +554,7 @@ func (s *tableChangesState) appendDeleteRows(
 func (s *tableChangesState) deleteKeyValues(keyVec *vector.Vector, row int) (map[string]any, error) {
 	values := make(map[string]any, len(s.tableDef.Pkey.Names))
 	if len(s.tableDef.Pkey.Names) == 1 {
-		values[strings.ToLower(s.tableDef.Pkey.Names[0])] = vector.GetAny(keyVec, row, false)
+		values[sqlcompat.ToLower(s.tableDef.Pkey.Names[0])] = vector.GetAny(keyVec, row, false)
 		return values, nil
 	}
 	tuple, err := types.Unpack(keyVec.GetBytesAt(row))
@@ -568,7 +569,7 @@ func (s *tableChangesState) deleteKeyValues(keyVec *vector.Vector, row int) (map
 		)
 	}
 	for i, name := range s.tableDef.Pkey.Names {
-		values[strings.ToLower(name)] = tuple[i]
+		values[sqlcompat.ToLower(name)] = tuple[i]
 	}
 	return values, nil
 }
@@ -594,7 +595,8 @@ func (s *tableChangesState) appendChangeRow(
 		case catalog.TableChangesAttrSchemaVersion:
 			err = vector.AppendFixed(s.batch.Vecs[outputCol], s.tableDef.Version, false, proc.Mp())
 		default:
-			sourceIdx, ok := s.tableDef.Name2ColIndex[strings.ToLower(attr)]
+			name := sqlcompat.ToLower(attr)
+			sourceIdx, ok := s.tableDef.Name2ColIndex[name]
 			if !ok {
 				return moerr.NewInternalErrorNoCtxf("table_changes source column %q not found", attr)
 			}
@@ -602,7 +604,7 @@ func (s *tableChangesState) appendChangeRow(
 				isNull := src.Vecs[sourceIdx].IsNull(uint64(srcRow))
 				value := vector.GetAny(src.Vecs[sourceIdx], srcRow, false)
 				err = vector.AppendAny(s.batch.Vecs[outputCol], value, isNull, proc.Mp())
-			} else if value, ok := deleteKeys[strings.ToLower(attr)]; ok {
+			} else if value, ok := deleteKeys[name]; ok {
 				err = vector.AppendAny(s.batch.Vecs[outputCol], value, false, proc.Mp())
 			} else {
 				err = vector.AppendAny(s.batch.Vecs[outputCol], nil, true, proc.Mp())
