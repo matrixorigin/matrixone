@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
 	"github.com/stretchr/testify/require"
 )
@@ -40,7 +41,7 @@ func TestPartialFlushBusyTombstoneKeepsDeleteAcrossRestart(t *testing.T) {
 	schema := catalog.MockSchema(2, 0)
 	schema.Extra.BlockMaxRows = 2
 	engine.BindSchema(schema)
-	rows := catalog.MockBatch(schema, 3)
+	rows := testutils.MockSchemaBatch(schema, 3)
 	t.Cleanup(rows.Close)
 
 	setupTxn, finishSetup := flushProgressTxn(t, ctx, engine)
@@ -55,7 +56,7 @@ func TestPartialFlushBusyTombstoneKeepsDeleteAcrossRestart(t *testing.T) {
 
 	deleteTxn, finishDelete := flushProgressTxn(t, ctx, engine)
 	deleteRel := flushProgressRelation(t, deleteTxn, schema.Name)
-	require.NoError(t, deleteRel.DeleteByFilter(ctx, handle.NewEQFilter(rows.Vecs[0].Get(0))))
+	require.NoError(t, deleteRel.DeleteByFilter(ctx, handle.NewEQFilter(rows.Vecs[0].GetValue(0))))
 	require.NoError(t, deleteTxn.Commit(ctx))
 	finishDelete()
 
@@ -102,7 +103,7 @@ func TestPartialFlushBusyTombstoneKeepsDeleteAcrossRestart(t *testing.T) {
 		readRel := flushProgressRelation(t, txn, schema.Name)
 		testutil.CheckAllColRowsByScan(t, readRel, 2, true)
 		for i := 0; i < 3; i++ {
-			_, _, lookupErr := readRel.GetByFilter(ctx, handle.NewEQFilter(rows.Vecs[0].Get(i)))
+			_, _, lookupErr := readRel.GetByFilter(ctx, handle.NewEQFilter(rows.Vecs[0].GetValue(i)))
 			if i == 0 {
 				require.True(t, moerr.IsMoErrCode(lookupErr, moerr.ErrNotFound), "deleted key: %v", lookupErr)
 			} else {

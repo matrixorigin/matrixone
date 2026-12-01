@@ -245,18 +245,8 @@ func bindAndOptimizeInsertQuery(ctx CompilerContext, stmt *tree.Insert, isPrepar
 				return nil, returningNotSupported(builder, feature)
 			}
 		}
-		// ON DUPLICATE KEY UPDATE is fully handled by the modern path; it must
-		// never fall back to the legacy ODKU operator. Three cases still fall
-		// back: ordinary plain INSERT (e.g. inserting into a system index table);
-		// the degenerate ODKU on a table with no primary/unique key (no dedup key to
-		// represent the upsert; legacy treats it as a plain INSERT and preserves
-		// the prepared-statement parameters); and INSERT IGNORE into a writable
-		// non-Iceberg external table (issue #32512). resolveSingleTable raises
-		// the external-table sentinel only for writable non-Iceberg targets
-		// (read-only targets fail with InvalidInput, Iceberg mappings with their
-		// own sentinel), and an ODKU list keeps external INSERT IGNORE on the
-		// modern rejection, so keying the sentinel admits exactly this one
-		// legacy-supported shape.
+		// Strict keyless ODKU and ordinary internal inserts retain their legacy
+		// write path. Keyless IGNORE applies row constraints on the modern path.
 		if !stmt.HasReturning() && moerr.IsMoErrCode(err, moerr.ErrUnsupportedDML) &&
 			((len(stmt.GetOnDuplicateUpdate()) == 0 && !stmt.IsIgnore()) ||
 				err.Error() == noPkOnDupUpdateMsg ||
@@ -644,7 +634,6 @@ func buildExplainPlan(ctx CompilerContext, stmt tree.Statement, isPrepareStmt bo
 		v2.TxnStatementBuildExplainHistogram.Observe(time.Since(start).Seconds())
 	}()
 
-	//get query optimizer and execute Optimize
 	plan, err := BuildPlan(ctx, stmt, isPrepareStmt, planningInput)
 	if err != nil {
 		return nil, err
@@ -662,8 +651,12 @@ func buildExplainPlan(ctx CompilerContext, stmt tree.Statement, isPrepareStmt bo
 	}
 
 	// Ensure that the plan includes a query section
-	if plan.GetQuery() == nil {
+	query := plan.GetQuery()
+	if query == nil {
 		return nil, moerr.NewNotSupported(ctx.GetContext(), "the sql query plan does not support explain.")
+	}
+	if err := CheckDMLRewriteExplain(ctx.GetContext(), query); err != nil {
+		return nil, err
 	}
 
 	return plan, nil

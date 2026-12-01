@@ -1,0 +1,54 @@
+name: SIMD kernels
+
+# make build compiles with GOEXPERIMENT=simd (and GOAMD64=v3 on amd64), but the
+# unit-test suite does not, so it runs only the scalar code. These packages need
+# no cgo, so both builds of them are tested on both architectures here.
+on:
+  pull_request:
+    paths:
+      - "pkg/common/minmax/**"
+      - "go.mod"
+      - ".github/workflows/simd-kernels.yml"
+  push:
+    branches: [main]
+    paths:
+      - "pkg/common/minmax/**"
+      - "go.mod"
+      - ".github/workflows/simd-kernels.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.arch }} ${{ matrix.experiment || 'scalar' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04, experiment: simd, goamd64: v3 }
+          - { arch: amd64, runner: ubuntu-24.04, experiment: "", goamd64: v1 }
+          - { arch: arm64, runner: ubuntu-24.04-arm, experiment: simd, goamd64: "" }
+          - { arch: arm64, runner: ubuntu-24.04-arm, experiment: "", goamd64: "" }
+    env:
+      GOEXPERIMENT: ${{ matrix.experiment }}
+      GOAMD64: ${{ matrix.goamd64 }}
+      SIMD_PACKAGES: ./pkg/common/minmax/...
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Generated kernels are current
+        run: |
+          go generate ${SIMD_PACKAGES}
+          git diff --exit-code
+      - run: go vet ${SIMD_PACKAGES}
+      - run: go test -count=1 ${SIMD_PACKAGES}
+      - run: go test -race -count=1 ${SIMD_PACKAGES}

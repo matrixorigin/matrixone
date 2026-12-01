@@ -49,6 +49,22 @@ func WithWait(wait func(context.Context) error) Option {
 	}
 }
 
+// A catalog name ledger can hold the built-in schema even with small user
+// budgets. 1024 key references occupy 24 KiB on 64-bit systems.
+const minCatalogNameKeys = 1024
+
+// WithCatalogNameTables reserves bounded ledger capacity for the database and
+// relation names shared by catalog DDL, metadata readers and startup.
+func WithCatalogNameTables(databases, relations uint64) Option {
+	return func(s *service) {
+		if len(s.fsp.slices) > sizeClass(minCatalogNameKeys) {
+			return
+		}
+		pool := newFixedSlicePool(minCatalogNameKeys)
+		s.fsp.tablePools = map[uint64]*fixedSlicePool{databases: pool, relations: pool}
+	}
+}
+
 type service struct {
 	cfg                   Config
 	serviceID             string
@@ -2735,7 +2751,6 @@ func (s *service) createLockTableByBind(bind pb.LockTable) lockTable {
 	if bind.ServiceID == s.serviceID {
 		return newLocalLockTable(
 			bind,
-			s.fsp,
 			s.events,
 			s.clock,
 			s.activeTxnHolder,
@@ -3460,9 +3475,8 @@ func (m *lockTableHolders) set(group uint32, id uint64, new lockTable) lockTable
 	if result.changed {
 		m.version.Add(1)
 	}
-	// Closing can synchronously publish into the bounded waiter-event queue.
-	// The holder mutation and version publication must therefore complete
-	// before lifecycle callbacks run and potentially re-enter table lookup.
+	// Publish the holder update before closing the old table. Its
+	// notifications can resume callbacks that look up the current binding.
 	if result.toClose != nil {
 		result.toClose.close(closeReasonBindChanged)
 	}
@@ -3558,9 +3572,8 @@ func (m *lockTableHolders) detachWithFilter(
 }
 
 func closeLockTables(removed []lockTable, reason closeReason) {
-	// No holder lock is retained across table.close. An event consumer may
-	// need the same holder to finish the callback that frees event-queue
-	// capacity.
+	// Close outside the holder lock so waiter callbacks can look up the
+	// current table.
 	for _, table := range removed {
 		table.close(reason)
 	}

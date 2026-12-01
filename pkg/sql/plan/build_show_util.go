@@ -60,11 +60,46 @@ func ConstructCreateTableSQL(
 		sqlMode = *parserSQLModeFromContext(ctx)
 		sourceSubscription = ctx.GetQueryingSubscription()
 	}
-	return constructCreateTableSQL(
+	displaySQL, stmt, err := constructCreateTableSQL(
 		ctx, tableDef, snapshot, useDbName, cloneStmt, true,
 		sourceSubscription,
-		false, sqlMode,
+		false, sqlMode, nil, nil, nil,
 	)
+	return displaySQL, stmt, err
+}
+
+// ConstructCreateTableSQLWithDependencies renders the SHOW CREATE TABLE form
+// (no clone scope, no database qualification) and additionally reports the
+// foreign-key parent identities the rendered REFERENCES clauses resolved. The
+// dependencies come from the same successful catalog lookups that supplied
+// the clause, so the capture can never diverge from what was rendered
+// (review 6098082745): the render loop's per-name deduplication and its
+// lookup, error and early-return rules apply to the capture identically.
+// A self-reference contributes no extra identity (the SHOW target itself is
+// captured); repeated parents are deduplicated where the captured refs reach
+// the plan's dependency list.
+func ConstructCreateTableSQLWithDependencies(
+	ctx CompilerContext,
+	tableDef *plan.TableDef,
+	snapshot *Snapshot,
+) (string, tree.Statement, []*ObjectRef, *ObjectRef, error) {
+	var sourceSubscription *SubscriptionMeta
+	sqlMode := ""
+	if ctx != nil {
+		sqlMode = *parserSQLModeFromContext(ctx)
+		sourceSubscription = ctx.GetQueryingSubscription()
+	}
+	var fkParents []*ObjectRef
+	var dbDefaultRef *ObjectRef
+	displaySQL, stmt, err := constructCreateTableSQL(
+		ctx, tableDef, snapshot, false, nil, true,
+		sourceSubscription,
+		false, sqlMode, nil, &fkParents, &dbDefaultRef,
+	)
+	if err != nil {
+		return "", nil, nil, nil, err
+	}
+	return displaySQL, stmt, fkParents, dbDefaultRef, nil
 }
 
 func createTableIndexVisible(indexDef *plan.IndexDef) bool {
@@ -86,10 +121,13 @@ func constructCreateTableSQL(
 	sourceSubscription *SubscriptionMeta,
 	legacyDumpDefaults bool,
 	sqlMode string,
+	replayOut *string,
+	fkParents *[]*ObjectRef,
+	dbDefaultRef **ObjectRef,
 ) (string, tree.Statement, error) {
 	return constructCreateTableSQLWithCommentFormat(
 		ctx, tableDef, snapshot, useDbName, cloneStmt, includeChecks,
-		sourceSubscription, legacyDumpDefaults, false, sqlMode,
+		sourceSubscription, legacyDumpDefaults, false, sqlMode, replayOut, fkParents, dbDefaultRef,
 	)
 }
 
@@ -99,7 +137,7 @@ func constructCreateTableSQL(
 // consumers must use ConstructCreateTableSQL, which renders both for replay.
 func ConstructCreateTableSQLForSchemaHash(tableDef *plan.TableDef) (string, error) {
 	sql, _, err := constructCreateTableSQLWithCommentFormat(
-		nil, tableDef, nil, false, nil, true, nil, true, true, "",
+		nil, tableDef, nil, false, nil, true, nil, true, true, "", nil, nil, nil,
 	)
 	return sql, err
 }
@@ -115,6 +153,9 @@ func constructCreateTableSQLWithCommentFormat(
 	legacyDumpDefaults bool,
 	legacyStoredComments bool,
 	sqlMode string,
+	replayOut *string,
+	fkParents *[]*ObjectRef,
+	dbDefaultRef **ObjectRef,
 ) (string, tree.Statement, error) {
 	// Replaying native metadata through a legacy SQL alias would change its
 	// semantics. Until activation, reject rather than emit a lossy dump.
@@ -125,12 +166,13 @@ func constructCreateTableSQLWithCommentFormat(
 	var createStr string
 	noBackslashEscapes := mysql.ParseSQLModeFlags(sqlMode).Has(mysql.SQLModeNoBackslashEscapes)
 	rewritePairs := make([]struct {
-		display string
+		start   int
+		length  int
 		rewrite string
 	}, 0)
 	var checkDefs []string
 	if includeChecks {
-		checkDefs = constructCheckDefs(tableDef)
+		checkDefs = constructCheckDefs(tableDef, legacyStoredComments)
 	}
 	var mongoEnvelope sqlmongodb.CreateSQLEnvelope
 	mongoColumns := make(map[string]sqlmongodb.ColumnMapping)
@@ -373,7 +415,7 @@ func constructCreateTableSQLWithCommentFormat(
 				if incErr != nil {
 					return "", nil, incErr
 				}
-				indexStr += indexIncludeColumnsToString(includedColumns, colNameToOriginName)
+				indexStr += indexIncludeColumnsToString(includedColumns, colNameToOriginName, legacyStoredComments)
 
 				if indexdef.IndexAlgoParams != "" {
 					val, err := sonic.Get([]byte(indexdef.IndexAlgoParams), "parser")
@@ -492,7 +534,7 @@ func constructCreateTableSQLWithCommentFormat(
 				if err != nil {
 					return "", nil, err
 				}
-				includeList := indexIncludeColumnsToString(includedColumns, colNameToOriginName)
+				includeList := indexIncludeColumnsToString(includedColumns, colNameToOriginName, legacyStoredComments)
 				indexStr += includeList
 				rewriteIndexStr += includeList
 				if !indexVisible {
@@ -501,27 +543,26 @@ func constructCreateTableSQLWithCommentFormat(
 				}
 				if indexStr != rewriteIndexStr {
 					rewritePairs = append(rewritePairs, struct {
-						display string
+						start   int
+						length  int
 						rewrite string
-					}{display: indexStr, rewrite: rewriteIndexStr})
+					}{start: -1, length: len(indexStr), rewrite: rewriteIndexStr})
 				}
 			}
 			if indexdef.Comment != "" {
 				formattedComment := formatStrInSingleQuotesForSQLMode(indexdef.Comment, sqlMode)
 				indexStr += fmt.Sprintf(" COMMENT '%s'", formattedComment)
-				if len(rewritePairs) > 0 && rewritePairs[len(rewritePairs)-1].display != rewritePairs[len(rewritePairs)-1].rewrite &&
-					strings.HasPrefix(indexStr, rewritePairs[len(rewritePairs)-1].display) {
-					rewritePairs[len(rewritePairs)-1] = struct {
-						display string
-						rewrite string
-					}{
-						display: indexStr,
-						rewrite: rewritePairs[len(rewritePairs)-1].rewrite + fmt.Sprintf(" COMMENT '%s'", formattedComment),
-					}
+				if len(rewritePairs) > 0 && rewritePairs[len(rewritePairs)-1].start < 0 &&
+					rewritePairs[len(rewritePairs)-1].length < len(indexStr) {
+					rewritePairs[len(rewritePairs)-1].length = len(indexStr)
+					rewritePairs[len(rewritePairs)-1].rewrite = rewritePairs[len(rewritePairs)-1].rewrite + fmt.Sprintf(" COMMENT '%s'", formattedComment)
 				}
 			}
 			if rowCount != 0 {
 				createStr += ",\n"
+			}
+			if len(rewritePairs) > 0 && rewritePairs[len(rewritePairs)-1].start < 0 {
+				rewritePairs[len(rewritePairs)-1].start = len(createStr)
 			}
 			createStr += indexStr
 		}
@@ -615,20 +656,23 @@ func constructCreateTableSQLWithCommentFormat(
 			colOriginNames[i] = colIdToOriginName[colId]
 		}
 
-		var fkTableDef *TableDef
+		var (
+			fkTableDef  *TableDef
+			fkParentRef *ObjectRef
+		)
 		//fk self reference
 		if fk.ForeignTbl == 0 {
 			fkTableDef = tableDef
 		} else {
 			if sourceSubscription != nil {
-				if _, fkTableDef, err = ctx.ResolveSubscriptionTableById(fk.ForeignTbl, sourceSubscription); err != nil {
+				if fkParentRef, fkTableDef, err = ctx.ResolveSubscriptionTableById(fk.ForeignTbl, sourceSubscription); err != nil {
 					return "", nil, err
 				}
 				if fkTableDef, err = updateFKTableDef(fkTableDef); err != nil {
 					return "", nil, err
 				}
 			} else {
-				if _, fkTableDef, err = ctx.ResolveById(fk.ForeignTbl, snapshot); err != nil {
+				if fkParentRef, fkTableDef, err = ctx.ResolveById(fk.ForeignTbl, snapshot); err != nil {
 					return "", nil, err
 				}
 				if fkTableDef, err = updateFKTableDef(fkTableDef); err != nil {
@@ -645,6 +689,22 @@ func constructCreateTableSQLWithCommentFormat(
 				strings.Join(colOriginNames, ","),
 				snapshot.String(),
 			)
+		}
+
+		// Record the parent identity from the same successful lookup that
+		// supplied this REFERENCES clause, never a second catalog observation
+		// (review 6098082745). Capturing here keeps this loop's per-name
+		// deduplication and its lookup, error and early-return rules
+		// authoritative for the captured dependency set. A self-reference
+		// contributes no extra identity: the SHOW target itself is captured.
+		if fkParents != nil && fk.ForeignTbl != 0 && fkParentRef != nil {
+			if ref := prepareSchemaRefWithSnapshot(fkParentRef, fkTableDef, snapshot); ref != nil {
+				if sourceSubscription != nil {
+					ref.SubscriptionName = sourceSubscription.SubName
+					ref.PubInfo = &plan.PubInfo{TenantId: int32(sourceSubscription.AccountId)}
+				}
+				*fkParents = append(*fkParents, ref)
+			}
 		}
 
 		fkColIdToOriginName := make(map[uint64]string)
@@ -709,8 +769,29 @@ func constructCreateTableSQLWithCommentFormat(
 			if err != nil {
 				return "", nil, err
 			}
-			if defaults != nil && defaults.Version != 0 && defaults.Collation != "utf8mb4_general_ci" {
+			if !DatabaseDefaultOmitSafeCollation(defaults) {
 				charsetContext = nil
+			}
+			if dbDefaultRef != nil && defaults != nil {
+				// The table-level charset spelling above depends on whether
+				// this database's default still supplies utf8mb4_general_ci.
+				// Capture the exact catalog input the renderer read (review
+				// 6099442104) so prepared reuse revalidates it: the class
+				// marker records which emission this render chose, and a flip
+				// in either direction must rebuild the plan. The nil gate
+				// (system database or disabled service) reads no row and so
+				// captures nothing.
+				class := int64(2)
+				if DatabaseDefaultOmitSafeCollation(defaults) {
+					class = 1
+				}
+				*dbDefaultRef = &ObjectRef{
+					Db:         int64(defaults.DatabaseId),
+					Obj:        DatabaseDefaultDependencyObjID,
+					SchemaName: database,
+					ObjName:    catalog.MODatabaseDefaults,
+					Server:     class,
+				}
 			}
 		}
 		createStr += tableCharsetForShowCreate(charsetContext, displayTableCharset)
@@ -940,12 +1021,38 @@ func constructCreateTableSQLWithCommentFormat(
 		}
 	}
 	var stmt tree.Statement
-	if ctx != nil {
-		rewriteStr := createStr
+	// replayStr is the executable shape of the same statement: the display
+	// string with the recorded index fragments rewritten at their recorded
+	// construction offsets (for example the SHOW CREATE display
+	// "SPATIAL KEY" becomes the parseable "KEY ... USING RTREE"). Splicing by
+	// construction offsets cannot collide with identical text quoted
+	// elsewhere in the statement (for example inside a column COMMENT), and
+	// no text is searched or replaced inside arbitrary quoted input.
+	// Internal replay owners must consume this spelling; SHOW CREATE and
+	// persisted DUMP schema fingerprints keep the display string.
+	replayStr := createStr
+	if len(rewritePairs) > 0 {
+		var replayBuf strings.Builder
+		replayBuf.Grow(len(createStr))
+		prev := 0
 		for _, pair := range rewritePairs {
-			rewriteStr = strings.Replace(rewriteStr, pair.display, pair.rewrite, 1)
+			if pair.start < prev || pair.start+pair.length > len(createStr) {
+				continue
+			}
+			replayBuf.WriteString(createStr[prev:pair.start])
+			replayBuf.WriteString(pair.rewrite)
+			prev = pair.start + pair.length
 		}
-		stmt, err = getRewriteSQLStmtWithSQLMode(ctx, rewriteStr, sqlMode)
+		replayBuf.WriteString(createStr[prev:])
+		replayStr = replayBuf.String()
+	}
+	// replayOut, when non-nil, receives the replay form so this builder's
+	// long-standing error exits stay unchanged.
+	if replayOut != nil {
+		*replayOut = replayStr
+	}
+	if ctx != nil {
+		stmt, err = getRewriteSQLStmtWithSQLMode(ctx, replayStr, sqlMode)
 	}
 	return createStr, stmt, err
 }
@@ -1041,7 +1148,19 @@ func tableCharsetForShowCreate(ctx CompilerContext, charset uint32) string {
 	}
 }
 
-func indexIncludeColumnsToString(includedColumns []string, colNameToOriginName map[string]string) string {
+// dumpHashIdent renders a persisted-schema-hash identifier. Historical archive
+// fingerprints froze the apostrophe-doubled formatStr spelling of CHECK and
+// INCLUDE identifiers into the SHA-256 input that DUMP manifests store and LOAD
+// compares exactly, so that path must keep those bytes. SHOW CREATE and
+// executable replay quote identifiers verbatim so authored names round-trip.
+func dumpHashIdent(name string, historicalDumpIdent bool) string {
+	if historicalDumpIdent {
+		return fmt.Sprintf("`%s`", formatStr(name))
+	}
+	return sqlquote.Ident(name)
+}
+
+func indexIncludeColumnsToString(includedColumns []string, colNameToOriginName map[string]string, historicalDumpIdent bool) string {
 	if len(includedColumns) == 0 {
 		return ""
 	}
@@ -1052,7 +1171,11 @@ func indexIncludeColumnsToString(includedColumns []string, colNameToOriginName m
 		if originName := colNameToOriginName[resolvedName]; originName != "" {
 			resolvedName = originName
 		}
-		names = append(names, fmt.Sprintf("`%s`", formatStr(resolvedName)))
+		// INCLUDE columns are identifiers. Backtick quoting must not also
+		// apply string-literal apostrophe doubling, or replay would decode
+		// `pay'load` as a different column name; only the persisted DUMP
+		// schema-hash input keeps the historical doubled spelling.
+		names = append(names, dumpHashIdent(resolvedName, historicalDumpIdent))
 	}
 	return fmt.Sprintf(" INCLUDE (%s)", strings.Join(names, ", "))
 }
@@ -1081,7 +1204,7 @@ func extractTopLevelCheckDefs(tableDef *plan.TableDef) []string {
 	return checks
 }
 
-func constructCheckDefs(tableDef *plan.TableDef) []string {
+func constructCheckDefs(tableDef *plan.TableDef, historicalDumpIdent bool) []string {
 	if tableDef == nil || tableDef.TableType == catalog.SystemExternalRel {
 		return nil
 	}
@@ -1094,11 +1217,16 @@ func constructCheckDefs(tableDef *plan.TableDef) []string {
 		if check == nil || check.OriginSql == "" {
 			continue
 		}
+		// CHECK names are identifiers. Backtick quoting must not also apply
+		// string-literal apostrophe doubling, or COPY replay would persist the
+		// constraint under a doubled name and the authored name would stop
+		// matching DROP CONSTRAINT; only the persisted DUMP schema-hash input
+		// keeps the historical doubled spelling.
 		checks = append(
 			checks,
 			fmt.Sprintf(
-				"CONSTRAINT `%s` CHECK (%s)",
-				formatStr(check.Name),
+				"CONSTRAINT %s CHECK (%s)",
+				dumpHashIdent(check.Name, historicalDumpIdent),
 				check.OriginSql,
 			),
 		)

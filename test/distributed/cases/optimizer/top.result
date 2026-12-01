@@ -17,7 +17,7 @@ add_fault_point(fj/cn/flush_small_objs, :::, echo, 40, d1.t2)
 insert into t1 select *,*,* from generate_series(100000) g;
 insert into t2 select *,*,* from generate_series(90000) g;
 explain select * from t1 order by c1 limit 100 offset 200;
-QUERY PLAN
+TP QUERY PLAN
 Project
   ->  Sort
         Sort Key: t1.c1 INTERNAL
@@ -25,6 +25,7 @@ Project
         Send Message: [tag 1 , type MsgTopValue]
         ->  Table Scan on d1.t1
               Sort Key: t1.c1 INTERNAL
+              Index Reader Param:  Sort Key: t1.c1 INTERNAL  Limit: 300
               Recv Message: [tag 1 , type MsgTopValue]
 select * from t1 order by c1 limit 10 ;
 c1    c2    c3

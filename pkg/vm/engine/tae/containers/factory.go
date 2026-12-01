@@ -16,49 +16,45 @@ package containers
 
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 )
 
 func MakeVector(typ types.Type, mp *mpool.MPool) (vec Vector) {
-	return NewVector(typ, Options{Allocator: mp})
+	if mp == nil {
+		mp = common.DefaultAllocator
+	}
+	return vector.NewVec(typ, mp)
 }
 
 func BuildBatchWithPool(
-	attrs []string, colTypes []types.Type, capacity int, pool *VectorPool,
-) *Batch {
-	bat := &Batch{
-		Attrs:   make([]string, 0, len(attrs)),
-		Nameidx: make(map[string]int, len(attrs)),
-		Vecs:    make([]Vector, 0, len(attrs)),
-		Pool:    pool,
-	}
-	for i, attr := range attrs {
+	colTypes []types.Type, capacity int, pool *VectorPool,
+) *batch.BatchWithDeletes {
+	bat := batch.NewBatchWithDeletes(len(colTypes))
+	for i := range colTypes {
 		vec := pool.GetVector(&colTypes[i])
 		if capacity > 0 {
-			vec.PreExtend(capacity)
+			if err := vec.PreExtend(capacity, vec.MPool()); err != nil {
+				panic(err)
+			}
 		}
-		bat.AddVector(attr, vec)
+		bat.AddVector(vec)
 	}
 	return bat
 }
 
-func BuildBatch(attrs []string, colTypes []types.Type, opts Options) *Batch {
-	bat := &Batch{
-		Attrs:   make([]string, 0, len(attrs)),
-		Nameidx: make(map[string]int, len(attrs)),
-		Vecs:    make([]Vector, 0, len(attrs)),
-	}
-	for i, attr := range attrs {
-		vec := NewVector(colTypes[i], opts)
-		bat.AddVector(attr, vec)
+func BuildBatch(colTypes []types.Type, opts Options) *batch.BatchWithDeletes {
+	bat := batch.NewBatchWithDeletes(len(colTypes))
+	for i := range colTypes {
+		vec := MakeVector(colTypes[i], opts.Allocator)
+		if opts.Capacity > 0 {
+			if err := vec.PreExtend(opts.Capacity, vec.MPool()); err != nil {
+				panic(err)
+			}
+		}
+		bat.AddVector(vec)
 	}
 	return bat
-}
-
-func NewEmptyBatch() *Batch {
-	return &Batch{
-		Attrs:   make([]string, 0),
-		Vecs:    make([]Vector, 0),
-		Nameidx: make(map[string]int),
-	}
 }

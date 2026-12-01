@@ -547,7 +547,7 @@ type BaseProcess struct {
 	prepareParamsStringSource       types.StringSource
 	QueryClient                     qclient.QueryClient
 	Hakeeper                        logservice.CNHAKeeperClient
-	UdfService                      udf.Service
+	UdfService                      udf.Runtime
 	WaitPolicy                      lock.WaitPolicy
 	messageBoard                    *message.MessageBoard
 	executionResourceBudgetBorrowed bool
@@ -559,7 +559,6 @@ type BaseProcess struct {
 	cteMemoryBudget                 *CTEMemoryBudget
 	logger                          *log.MOLogger
 	TxnOperator                     client.TxnOperator
-	CloneTxnOperator                client.TxnOperator
 	// userLevelLockIdentity is session-scoped rather than statement-scoped.
 	// SessionInfo is rebuilt before every statement, so keeping this identity
 	// there would lose the synthetic transaction owner while locks are held.
@@ -1251,21 +1250,6 @@ func (proc *Process) SetCacheForAutoCol(name string) {
 	aicm.Mu.Lock()
 	defer aicm.Mu.Unlock()
 	aicm.AutoIncrCaches[name] = defines.AutoIncrCache{CurNum: 0, MaxNum: aicm.MaxSize, Step: 1}
-}
-
-func (proc *Process) SetCloneTxnOperator(op client.TxnOperator) {
-	if proc.dependent != nil {
-		proc.dependent.cloneTxn = op
-		return
-	}
-	proc.Base.CloneTxnOperator = op
-}
-
-func (proc *Process) GetCloneTxnOperator() client.TxnOperator {
-	if proc.dependent != nil {
-		return proc.dependent.cloneTxn
-	}
-	return proc.Base.CloneTxnOperator
 }
 
 func (proc *Process) GetTxnOperator() client.TxnOperator {

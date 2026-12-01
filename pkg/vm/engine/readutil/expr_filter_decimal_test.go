@@ -31,7 +31,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/stretchr/testify/require"
 )
@@ -785,7 +784,7 @@ func TestFoldedFalseCandidateDoesNotForceEmptyPKFilter(t *testing.T) {
 		require.True(t, block.Valid)
 		pk := vector.NewVec(types.T_int64.ToType(), proc.Mp())
 		require.NoError(t, vector.AppendFixedList(pk, []int64{1, 2, 3}, nil, proc.Mp()))
-		require.Equal(t, []int64{1}, block.SortedSearchFunc(containers.Vectors{*pk}))
+		require.Equal(t, []int64{1}, readSearchRows(block.SortedSearchFunc, []*vector.Vector{pk}))
 		pk.Free(proc.Mp())
 		if block.Cleanup != nil {
 			block.Cleanup()

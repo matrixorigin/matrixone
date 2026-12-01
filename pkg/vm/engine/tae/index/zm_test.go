@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/compute"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -840,11 +841,11 @@ func testDecimal64Sum(t *testing.T) {
 }
 
 func BenchmarkZM(b *testing.B) {
-	vec := containers.MockVector(types.T_char.ToType(), 10000, true, nil)
-	defer vec.Close()
+	vec := testutils.MockVector(types.T_char.ToType(), 10000, true, nil)
+	defer containers.ReleaseVector(vec)
 	var bs [][]byte
 	for i := 0; i < vec.Length(); i++ {
-		bs = append(bs, vec.Get(i).([]byte))
+		bs = append(bs, vec.GetValue(i).([]byte))
 	}
 
 	zm := NewZM(vec.GetType().Oid, 0)
@@ -861,11 +862,11 @@ func BenchmarkZM(b *testing.B) {
 		}
 	})
 
-	vec = containers.MockVector(types.T_float64.ToType(), 10000, true, nil)
-	defer vec.Close()
+	vec = testutils.MockVector(types.T_float64.ToType(), 10000, true, nil)
+	defer containers.ReleaseVector(vec)
 	var vs []float64
 	for i := 0; i < vec.Length(); i++ {
-		vs = append(vs, vec.Get(i).(float64))
+		vs = append(vs, vec.GetValue(i).(float64))
 	}
 
 	zm = NewZM(vec.GetType().Oid, 0)
@@ -886,9 +887,9 @@ func BenchmarkZM(b *testing.B) {
 
 func BenchmarkUpdateZMVector(b *testing.B) {
 	zm := NewZM(types.T_int64, 0)
-	tnVec := containers.MockVector(types.T_int64.ToType(), 10000, false, nil)
-	defer tnVec.Close()
-	vec := tnVec.GetDownstreamVector()
+	tnVec := testutils.MockVector(types.T_int64.ToType(), 10000, false, nil)
+	defer containers.ReleaseVector(tnVec)
+	vec := tnVec
 
 	b.Run("update-vector", func(b *testing.B) {
 		b.ResetTimer()
@@ -1095,4 +1096,28 @@ func TestZMFloatArithmeticBounds(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestZMJsonBoundIsRawPrefix builds the zone map of a JSON document longer
+// than a bound holds: the bounds are 30-byte prefixes, not documents, so
+// reading or printing them must not decode them as JSON.
+func TestZMJsonBoundIsRawPrefix(t *testing.T) {
+	mp := mpool.MustNewZero()
+	doc, err := types.ParseStringToByteJson(`{"name":"a fairly long json document","tags":["x","y","z"],"n":12345}`)
+	require.NoError(t, err)
+	raw, err := types.EncodeJson(doc)
+	require.NoError(t, err)
+	require.Greater(t, len(raw), 30)
+
+	vec := vector.NewVec(types.T_json.ToType(), mp)
+	defer vec.Free(mp)
+	require.NoError(t, vector.AppendBytes(vec, raw, false, mp))
+	zm := NewZM(types.T_json, 0)
+	require.NoError(t, BatchUpdateZM(zm, vec))
+
+	require.NotPanics(t, func() {
+		require.Equal(t, raw[:30], zm.GetMin())
+		require.Len(t, zm.GetMax(), 30)
+		_ = zm.String()
+	})
 }

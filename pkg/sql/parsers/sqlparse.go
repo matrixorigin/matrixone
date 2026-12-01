@@ -856,12 +856,31 @@ func AddRewriteHintsWithSQLModeAndLowerCaseTableNames(
 		if prepare, ok := stmt.(*tree.PrepareStmt); ok && prepare.Stmt != nil {
 			attachStmt = prepare.Stmt
 		}
+		// EXPLAIN uses the enclosed statement's target and read-source policies.
+		switch explain := attachStmt.(type) {
+		case *tree.ExplainStmt:
+			attachStmt = explain.Statement
+		case *tree.ExplainAnalyze:
+			attachStmt = explain.Statement
+		case *tree.ExplainPhyPlan:
+			attachStmt = explain.Statement
+		}
 		switch s := attachStmt.(type) {
+		case *tree.Update:
+			s.RewriteOption = rewriteOption
+		case *tree.Delete:
+			s.RewriteOption = rewriteOption
 		case *tree.Select:
 			s.RewriteOption = rewriteOption
 		case *tree.ShowColumns:
 			s.RewriteOption = rewriteOption
 		case *tree.ShowCreateTable:
+			s.RewriteOption = rewriteOption
+		case *tree.ShowIndex:
+			s.RewriteOption = rewriteOption
+		case *tree.ShowIndexIgnored:
+			s.RewriteOption = rewriteOption
+		case *tree.ShowIndexStatus:
 			s.RewriteOption = rewriteOption
 		case *tree.ParenSelect:
 			if s.Select != nil {

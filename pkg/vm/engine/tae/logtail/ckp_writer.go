@@ -357,19 +357,20 @@ func MockCheckpointV12(
 	dataBatch := makeRespBatchFromSchema(ObjectInfoSchema, mp)
 	tombstoneBatch := makeRespBatchFromSchema(ObjectInfoSchema, mp)
 
-	visitObjFn := func(objectEntry *catalog.ObjectEntry, dstBatch *containers.Batch, metaIdx int) {
-		dataStart := dstBatch.GetVectorByName(catalog.ObjectAttr_ObjectStats).Length()
-		objectEntry.ForeachMVCCNodeInRange(start, end, func(node *txnbase.TxnMVCCNode) error {
+	visitObjFn := func(objectEntry *catalog.ObjectEntry, dstBatch *batch.BatchWithDeletes, metaIdx int) error {
+		dataStart := dstBatch.Vecs[respColumns+ObjectInfo_ObjectStats_Idx].Length()
+		if err := objectEntry.ForeachMVCCNodeInRange(start, end, func(node *txnbase.TxnMVCCNode) error {
 			if node.IsAborted() {
 				return nil
 			}
 			create := node.End.Equal(&objectEntry.CreatedAt)
-			visitObject(dstBatch, objectEntry, node, create, false, types.TS{})
-			return nil
-		})
-		dataEnd := dstBatch.GetVectorByName(catalog.ObjectAttr_ObjectStats).Length()
+			return visitObject(dstBatch, objectEntry, node, create, false, types.TS{})
+		}); err != nil {
+			return err
+		}
+		dataEnd := dstBatch.Vecs[respColumns+ObjectInfo_ObjectStats_Idx].Length()
 		if dataEnd <= dataStart {
-			return
+			return nil
 		}
 		tid := objectEntry.GetTable().ID
 		tableMeta, ok := meta[tid]
@@ -389,16 +390,15 @@ func MockCheckpointV12(
 				}
 			}
 		}
+		return nil
 	}
 
 	p := &catalog.LoopProcessor{}
 	p.ObjectFn = func(oe *catalog.ObjectEntry) error {
-		visitObjFn(oe, dataBatch, DataObject)
-		return nil
+		return visitObjFn(oe, dataBatch, DataObject)
 	}
 	p.TombstoneFn = func(oe *catalog.ObjectEntry) error {
-		visitObjFn(oe, tombstoneBatch, TombstoneObject)
-		return nil
+		return visitObjFn(oe, tombstoneBatch, TombstoneObject)
 	}
 
 	if err = c.RecurLoop(p); err != nil {
@@ -423,7 +423,7 @@ func MockCheckpointV12(
 
 func mockCheckpointV12_writeTo(
 	ctx context.Context,
-	dataBatch, tombstoneBatch *containers.Batch,
+	dataBatch, tombstoneBatch *batch.BatchWithDeletes,
 	meta map[uint64]*CheckpointMeta,
 	checkpointSize int,
 	blockRows int,
@@ -446,14 +446,14 @@ func mockCheckpointV12_writeTo(
 	tombstoneIndexes := make([]blockIndexes, 0)
 	var objectSize int
 	batFn := func(
-		srcBatch *containers.Batch,
+		srcBatch *batch.BatchWithDeletes,
 		dataType uint16, //5 for data, 7 for tombstone
 		indexes *[]blockIndexes,
 	) {
 		offset := 0
 		formatBatch(srcBatch)
 		var block objectio.BlockObject
-		var bat *containers.Batch
+		var bat *batch.BatchWithDeletes
 		var size int
 		var blks []objectio.BlockObject
 		if objectSize > checkpointSize {
@@ -488,12 +488,8 @@ func mockCheckpointV12_writeTo(
 			schemaTypes = append(schemaTypes, uint16(dataType-2))
 			objectSize += size
 		} else {
-			split := containers.NewBatchSplitter(srcBatch, blockRows)
-			for {
-				bat, err = split.Next()
-				if err != nil {
-					break
-				}
+			for offset < srcBatch.Length() {
+				bat = srcBatch.CloneWindow(offset, min(blockRows, srcBatch.Length()-offset), mp)
 				defer bat.Close()
 				if block, size, err = writer.WriteSubBatch(containers.ToCNBatch(bat), objectio.DataMetaType(dataType)); err != nil {
 					return
@@ -519,7 +515,10 @@ func mockCheckpointV12_writeTo(
 	schemas = append(schemas, schemaTypes)
 	objectBlocks = append(objectBlocks, blks)
 
-	tnMetaBatch := prepareTNMeta(checkpointNames, objectBlocks, schemas, mp)
+	tnMetaBatch, err := prepareTNMeta(checkpointNames, objectBlocks, schemas, mp)
+	if err != nil {
+		return
+	}
 
 	for _, tableMeta := range meta {
 		for i, table := range tableMeta.tables {
@@ -615,16 +614,16 @@ func mockCheckpointV12_writeTo(
 	return
 }
 
-func prepareCNMeta(meta map[uint64]*CheckpointMeta, mp *mpool.MPool) (bat *containers.Batch) {
+func prepareCNMeta(meta map[uint64]*CheckpointMeta, mp *mpool.MPool) (bat *batch.BatchWithDeletes) {
 
 	bat = makeRespBatchFromSchema(MetaSchema, mp)
-	blkInsLoc := bat.GetVectorByName(SnapshotMetaAttr_BlockInsertBatchLocation).GetDownstreamVector()
-	blkDelLoc := bat.GetVectorByName(SnapshotMetaAttr_BlockDeleteBatchLocation).GetDownstreamVector()
-	dataObjectLoc := bat.GetVectorByName(SnapshotMetaAttr_DataObjectBatchLocation).GetDownstreamVector()
-	tombstoneObjectLoc := bat.GetVectorByName(SnapshotMetaAttr_TombstoneObjectBatchLocation).GetDownstreamVector()
-	tidVec := bat.GetVectorByName(SnapshotAttr_TID).GetDownstreamVector()
-	usageInsLoc := bat.GetVectorByName(CheckpointMetaAttr_StorageUsageInsLocation).GetDownstreamVector()
-	usageDelLoc := bat.GetVectorByName(CheckpointMetaAttr_StorageUsageDelLocation).GetDownstreamVector()
+	blkInsLoc := respVector(bat, MetaSchema, SnapshotMetaAttr_BlockInsertBatchLocation)
+	blkDelLoc := respVector(bat, MetaSchema, SnapshotMetaAttr_BlockDeleteBatchLocation)
+	dataObjectLoc := respVector(bat, MetaSchema, SnapshotMetaAttr_DataObjectBatchLocation)
+	tombstoneObjectLoc := respVector(bat, MetaSchema, SnapshotMetaAttr_TombstoneObjectBatchLocation)
+	tidVec := respVector(bat, MetaSchema, SnapshotAttr_TID)
+	usageInsLoc := respVector(bat, MetaSchema, CheckpointMetaAttr_StorageUsageInsLocation)
+	usageDelLoc := respVector(bat, MetaSchema, CheckpointMetaAttr_StorageUsageDelLocation)
 
 	sortMeta := make([]int, 0, len(meta))
 	for tid := range meta {
@@ -675,13 +674,20 @@ func prepareTNMeta(
 	objectBlocks [][]objectio.BlockObject,
 	schemaTypes [][]uint16,
 	mp *mpool.MPool,
-) (dstBatch *containers.Batch) {
+) (dstBatch *batch.BatchWithDeletes, err error) {
 	dstBatch = makeRespBatchFromSchema(TNMetaSchema, mp)
+	locations := respVector(dstBatch, TNMetaSchema, CheckpointMetaAttr_BlockLocation)
+	schemas := respVector(dstBatch, TNMetaSchema, CheckpointMetaAttr_SchemaType)
 	for i, blks := range objectBlocks {
 		for y, blk := range blks {
 			location := objectio.BuildLocation(checkpointNames[i], blk.GetExtent(), 0, blk.GetID())
-			dstBatch.GetVectorByName(CheckpointMetaAttr_BlockLocation).Append([]byte(location), false)
-			dstBatch.GetVectorByName(CheckpointMetaAttr_SchemaType).Append(schemaTypes[i][y], false)
+			if err = vector.AppendBytes(locations, []byte(location), false, locations.MPool()); err == nil {
+				err = vector.AppendFixed(schemas, schemaTypes[i][y], false, schemas.MPool())
+			}
+			if err != nil {
+				dstBatch.Close()
+				return nil, err
+			}
 		}
 	}
 	return

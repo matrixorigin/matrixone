@@ -16,11 +16,10 @@ package tables
 
 import (
 	"context"
-	"slices"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 )
 
@@ -131,10 +130,14 @@ func (appender *objectAppender) ReserveAppend(offset, rows uint32) {
 	defer n.Unref()
 	appender.obj.appendMVCC.LockForAppend()
 	defer appender.obj.appendMVCC.UnlockForAppend()
-	n.MustMNode().ReserveRowsLocked(offset + rows)
+	// The rows are already allocated to this append: a reservation that
+	// cannot be materialized leaves the node inconsistent.
+	if err := n.MustMNode().ReserveRowsLocked(offset + rows); err != nil {
+		panic(err)
+	}
 }
 func (appender *objectAppender) ReplayAppend(
-	bat *containers.Batch,
+	bat *batch.BatchWithDeletes,
 	txn txnif.AsyncTxn) (from int, err error) {
 	if from, err = appender.ApplyAppend(bat, txn); err != nil {
 		return
@@ -144,7 +147,7 @@ func (appender *objectAppender) ReplayAppend(
 	return
 }
 func (appender *objectAppender) ApplyAppend(
-	bat *containers.Batch,
+	bat *batch.BatchWithDeletes,
 	txn txnif.AsyncTxn) (from int, err error) {
 	n := appender.obj.PinNode()
 	defer n.Unref()
@@ -160,7 +163,7 @@ func (appender *objectAppender) ApplyAppend(
 		}
 		if colDef.IsRealPrimary() && !schema.IsSecondaryIndexTable() {
 			if err = node.pkIndex.BatchUpsert(
-				bat.Vecs[colDef.Idx].GetDownstreamVector(), from); err != nil {
+				bat.Vecs[colDef.Idx], from); err != nil {
 				panic(err)
 			}
 		}
@@ -169,7 +172,7 @@ func (appender *objectAppender) ApplyAppend(
 }
 
 func (appender *objectAppender) ApplyAppendAt(
-	bat *containers.Batch,
+	bat *batch.BatchWithDeletes,
 	offset uint32,
 	txn txnif.AsyncTxn,
 ) (err error) {
@@ -184,8 +187,7 @@ func (appender *objectAppender) ApplyAppendAt(
 		if !colDef.IsRealPrimary() || schema.IsSecondaryIndexTable() {
 			continue
 		}
-		srcPos := slices.Index(bat.Attrs, colDef.Name)
-		if srcPos < 0 {
+		if !hasColumn(bat, colDef.Idx) {
 			continue
 		}
 		// A replayed append may be the first payload for an object.  In that
@@ -198,10 +200,10 @@ func (appender *objectAppender) ApplyAppendAt(
 		oldVec := node.data.Vecs[colDef.Idx]
 		for row := 0; row < bat.Length() && int(offset)+row < int(oldRows); row++ {
 			physicalRow := int(offset) + row
-			if oldVec.IsNull(physicalRow) {
+			if oldVec.IsNull(uint64(physicalRow)) {
 				continue
 			}
-			if err = node.pkIndex.DeleteAt(oldVec.Get(physicalRow), uint32(physicalRow)); err != nil {
+			if err = node.pkIndex.DeleteAt(oldVec.GetValue(physicalRow), uint32(physicalRow)); err != nil {
 				return err
 			}
 		}
@@ -214,12 +216,11 @@ func (appender *objectAppender) ApplyAppendAt(
 			continue
 		}
 		if colDef.IsRealPrimary() && !schema.IsSecondaryIndexTable() {
-			srcPos := slices.Index(bat.Attrs, colDef.Name)
-			if srcPos < 0 {
+			if !hasColumn(bat, colDef.Idx) {
 				continue
 			}
 			if err = node.pkIndex.BatchUpsert(
-				bat.Vecs[srcPos].GetDownstreamVector(), int(offset)); err != nil {
+				bat.Vecs[colDef.Idx], int(offset)); err != nil {
 				panic(err)
 			}
 		}

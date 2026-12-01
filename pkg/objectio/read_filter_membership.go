@@ -15,13 +15,14 @@
 package objectio
 
 import (
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
 
 // ReadFilterMembership combines the existing PK search with an exact integer
 // membership filter. It borrows the reader's filter; it neither retains nor
-// frees it. Cached vectors stay inside ObjectIO and only owned offsets escape.
+// frees it. Cached vectors stay inside ObjectIO and only the row bitmap escapes.
 type ReadFilterMembership struct {
 	pk     *ReadFilterSearch
 	member docfilter.MembershipFilter
@@ -43,58 +44,46 @@ func NewReadFilterMembership(pk *ReadFilterSearch, member docfilter.MembershipFi
 	return &ReadFilterMembership{pk: pk, member: member}
 }
 
-func (s *ReadFilterMembership) search(vectors []vector.Vector, sorted bool) []int64 {
+// search sets in out, which covers the block's rows, the rows that pass the
+// PK search (when there is one) and the membership filter.
+func (s *ReadFilterMembership) search(vectors []*vector.Vector, sorted bool, out *bitmap.Bitmap) {
 	rowCount := vectors[0].Length()
-	var selected []int64
 	if s.pk != nil {
-		selected = s.pk.search(&vectors[0], sorted)
-		if len(selected) == 0 {
-			return selected
+		s.pk.search(vectors[0], sorted, out)
+		if out.IsEmpty() {
+			return
 		}
 	}
-	memberVector := &vectors[0]
+	memberVector := vectors[0]
 	if len(vectors) > 1 && vectors[1].Length() != 0 {
 		if vectors[1].Length() != rowCount {
+			// Fail open: keep the PK search's rows, or every row without one.
 			if s.pk == nil {
-				return allReadFilterRows(rowCount, false)
+				out.AddRange(0, uint64(rowCount))
 			}
-			return selected // same fail-open contract as the owned-vector path
+			return
 		}
-		memberVector = &vectors[1]
+		memberVector = vectors[1]
 	}
 	hits := s.member.TestVector(memberVector, nil)
 	if len(hits) != rowCount {
 		if s.pk == nil {
-			return allReadFilterRows(rowCount, false)
+			out.AddRange(0, uint64(rowCount))
 		}
-		return selected
+		return
 	}
 	if s.pk == nil {
-		// Allocate only actual matches, not an entire block of offsets even
-		// when membership has no hits. Count first to avoid repeated growth
-		// for dense hits; the descriptor owns no reusable mutable buffer.
-		count := 0
-		for _, hit := range hits {
-			if hit != 0 {
-				count++
-			}
-		}
-		if count == 0 {
-			return nil
-		}
-		matched := make([]int64, 0, count)
 		for row, hit := range hits {
 			if hit != 0 {
-				matched = append(matched, int64(row))
+				out.Add(uint64(row))
 			}
 		}
-		return matched
+		return
 	}
-	matched := selected[:0]
-	for _, row := range selected {
-		if row >= 0 && row < int64(rowCount) && hits[row] != 0 {
-			matched = append(matched, row)
+	itr := out.IteratorValue()
+	for itr.HasNext() {
+		if row := itr.Next(); hits[row] == 0 {
+			out.Remove(row)
 		}
 	}
-	return matched
 }

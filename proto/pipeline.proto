@@ -376,6 +376,7 @@ message DedupJoin {
   // One-based auxiliary-row ID column for repeated-target IGNORE arbitration.
   // NULL identifies reservation/release evidence; zero disables this contract.
   int32 auxiliary_row_id_col_idx = 36;
+  repeated plan.Expr update_row_checks = 37;
 }
 
 message RightDedupJoin {

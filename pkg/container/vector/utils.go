@@ -18,6 +18,8 @@ import (
 	"bytes"
 	"math"
 
+	"github.com/matrixorigin/matrixone/pkg/common/minmax"
+	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 )
 
@@ -153,71 +155,69 @@ func Decimal64GetSum(vec *Vector) (sum types.Decimal64) {
 	return
 }
 
-// OrderedGetMinAndMax returns the min and max value of a vector of ordered type
-// If the vector has null, the null value will be ignored
-func OrderedGetMinAndMax[T types.OrderedT](vec *Vector) (minv, maxv T) {
+// IntegerGetMinAndMax returns the min and max of an integer-backed vector
+// that has at least one non-NULL row.
+func IntegerGetMinAndMax[T minmax.IntegerT](vec *Vector) (minv, maxv T) {
 	col := MustFixedColNoTypeCheck[T](vec)
-	if vec.HasNull() {
-		first := true
-		for i, j := 0, vec.Length(); i < j; i++ {
-			if vec.IsNull(uint64(i)) {
-				continue
-			}
-			if first {
-				minv, maxv = col[i], col[i]
-				first = false
-			} else {
-				if minv > col[i] {
-					minv = col[i]
-				}
-				if maxv < col[i] {
-					maxv = col[i]
-				}
-			}
+	if vec.IsConst() || !vec.HasNull() {
+		return minmax.Integer(col)
+	}
+
+	var buf validWords
+	found := false
+	for start := 0; start < len(col); start += 64 * len(buf) {
+		rows := col[start:min(start+64*len(buf), len(col))]
+		lo, hi, ok := minmax.IntegerValid(rows, buf.load(&vec.nsp, start, len(rows)))
+		if !ok {
+			continue
 		}
-	} else {
-		minv, maxv = col[0], col[0]
-		for i, j := 1, vec.Length(); i < j; i++ {
-			if minv > col[i] {
-				minv = col[i]
-			}
-			if maxv < col[i] {
-				maxv = col[i]
-			}
+		if !found {
+			minv, maxv, found = lo, hi, true
+		} else {
+			minv, maxv = min(minv, lo), max(maxv, hi)
 		}
 	}
 	return
 }
 
-// FloatGetMinAndMax computes the comparable floating-point bounds of vec.
-// NaN is not equal to any SQL value, including itself, so it cannot widen a
-// useful min/max summary. Returning ok=false for an all-NULL/all-NaN vector
-// keeps the zonemap uninitialized instead of publishing poisoned NaN bounds.
-func FloatGetMinAndMax[T ~float32 | ~float64](vec *Vector) (
-	minv, maxv T,
-	ok bool,
-) {
+// FloatGetMinAndMax returns the min and max of a float vector, ignoring NULL
+// and NaN. NaN is not equal to any SQL value, including itself, so it cannot
+// widen a useful min/max summary. ok is false for an all-NULL/all-NaN vector,
+// which keeps the zonemap uninitialized instead of publishing NaN bounds. When
+// +0 and -0 tie for a bound either may be returned; they are equal as values.
+func FloatGetMinAndMax[T minmax.FloatT](vec *Vector) (minv, maxv T, ok bool) {
 	col := MustFixedColNoTypeCheck[T](vec)
-	if vec.class == FLAT && len(col) >= minMaxUnrollRows && !vec.HasNull() {
-		return floatMinMaxNoNull(col)
+	// The bounds of no values: minv > maxv until a value is seen.
+	minv, maxv = T(math.Inf(1)), T(math.Inf(-1))
+	if vec.IsConst() || !vec.HasNull() {
+		minv, maxv = minmax.Float(col, minv, maxv)
+		return minv, maxv, minv <= maxv
 	}
-	nulls := vec.GetNulls()
-	for i, value := range col {
-		if nulls.Contains(uint64(i)) || math.IsNaN(float64(value)) {
-			continue
-		}
-		if !ok {
-			minv, maxv, ok = value, value, true
-			continue
-		}
-		if minv > value {
-			minv = value
-		}
-		if maxv < value {
-			maxv = value
-		}
+
+	var buf validWords
+	for start := 0; start < len(col); start += 64 * len(buf) {
+		rows := col[start:min(start+64*len(buf), len(col))]
+		minv, maxv = minmax.FloatValid(rows, buf.load(&vec.nsp, start, len(rows)), minv, maxv)
 	}
-	return
+	return minv, maxv, minv <= maxv
+}
+
+// validWords holds the valid rows of a block: bit r%64 of word r/64 is set
+// when row r is not NULL.
+type validWords [128]uint64
+
+// load returns the words of the n rows, at least one, that begin at row start,
+// a multiple of 64. Bits at or beyond n are clear.
+func (b *validWords) load(nsp *nulls.Nulls, start, n int) []uint64 {
+	np := nsp.GetBitmap()
+	words := b[:(n+63)/64]
+	for i := range words {
+		words[i] = ^np.Word(start/64 + i)
+	}
+	if tail := n % 64; tail != 0 {
+		words[len(words)-1] &= 1<<tail - 1
+	}
+	return words
 }
 
 // LowPrecFloatGetSum sums a low-precision float vector (bf16/float16/float8/float4)

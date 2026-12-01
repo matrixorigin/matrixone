@@ -359,9 +359,10 @@ type PrepareStmt struct {
 	rewritePolicyInvalidated atomic.Bool
 	// rewritePolicyGeneration identifies the session policy snapshot used to
 	// build this handle. It is checked while the handle is published.
-	rewritePolicyGeneration uint64
-	rewritePolicyCaptured   bool
-	rewritePolicyEnabled    bool
+	rewritePolicyGeneration   uint64
+	rewritePolicyCaptured     bool
+	rewritePolicyEnabled      bool
+	rewritePolicyHasRoleRules bool
 	// compileNeedsRebuild remembers that this statement had an eligible cached
 	// topology before it was invalidated, even after that topology is released.
 	compileNeedsRebuild bool
@@ -1271,6 +1272,9 @@ type ExecCtx struct {
 	returning         *returningState
 	selectInto        *selectIntoUserVariables
 	isIssue3482       bool
+
+	// Captured after the successful EXPLAIN execution and consumed by its response.
+	explainResultRowsLine string
 	// remapDb is the effective database remap (role/session/inline merged) for
 	// this statement. It is applied at the AST level to qualified references by
 	// applyRemapDb, and to the current database (for unqualified references) by
@@ -1286,6 +1290,7 @@ type ExecCtx struct {
 
 func (execCtx *ExecCtx) beginStatementGeneration(input *UserInput) {
 	execCtx.resultMetadata = nil
+	execCtx.explainResultRowsLine = ""
 	execCtx.effectiveTxnDefaultDatabase = ""
 	execCtx.effectiveTxnStatement = nil
 	execCtx.implicitCommitBefore = false
@@ -1374,6 +1379,7 @@ func (execCtx *ExecCtx) Close() {
 	execCtx.prepareColDef = nil
 	execCtx.resultMetadata = nil
 	execCtx.selectInto = nil
+	execCtx.explainResultRowsLine = ""
 	execCtx.rewriteEnabled = false
 }
 
@@ -2004,8 +2010,9 @@ func (ses *Session) setSessionSysVar(ctx context.Context, name string, val inter
 	planDependencyVariable := name == "sql_mode" || name == "optimizer_hints" || name == "lc_time_names" || name == "time_zone" || name == "explicit_defaults_for_timestamp" || name == "mo_pk_check_by_cn" ||
 		name == "fulltext2_search_df_cutoff" || name == "fulltext2_threads_search" || name == "fulltext_bloom_filter_pushdown" ||
 		name == "join_spill_mem" || name == "agg_spill_mem" || name == "sort_spill_mem"
+	foreignKeyChecks := name == "foreign_key_checks"
 	var oldPlanDependency interface{}
-	if planDependencyVariable {
+	if planDependencyVariable || foreignKeyChecks {
 		oldValue, getErr := ses.GetSessionSysVar(name)
 		if getErr != nil {
 			return getErr
@@ -2076,7 +2083,7 @@ func (ses *Session) setSessionSysVar(ctx context.Context, name string, val inter
 	if err == nil && name == "sql_mode" {
 		ses.updateSqlModeNoAutoValueOnZero(val)
 	}
-	if err == nil && planDependencyVariable {
+	if err == nil && (planDependencyVariable || foreignKeyChecks) {
 		newValue, getErr := ses.GetSessionSysVar(name)
 		if getErr != nil {
 			return getErr
@@ -2086,7 +2093,11 @@ func (ses *Session) setSessionSysVar(ctx context.Context, name string, val inter
 			return getErr
 		}
 		if oldPlanDependency != newValue {
-			ses.invalidateCachedPlans(true)
+			if foreignKeyChecks {
+				ses.invalidateForeignKeyDeletePlans()
+			} else {
+				ses.invalidateCachedPlans(true)
+			}
 		}
 	}
 	if err == nil && name == "div_precision_increment" {

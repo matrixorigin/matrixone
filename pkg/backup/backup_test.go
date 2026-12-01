@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
@@ -37,17 +38,18 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/udf"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -59,7 +61,7 @@ const (
 
 func appendBatchesConcurrently(
 	t *testing.T,
-	batches []*containers.Batch,
+	batches []*batch.BatchWithDeletes,
 	relation string,
 	engine *db.DB,
 ) {
@@ -346,7 +348,7 @@ func TestBackupData(t *testing.T) {
 	}
 
 	totalRows := uint64(schema.Extra.BlockMaxRows * 30)
-	bat := catalog.MockBatch(schema, int(totalRows))
+	bat := testutils.MockSchemaBatch(schema, int(totalRows))
 	defer bat.Close()
 	// Eight competing appends keep all 300 typed rows, multiple blocks,
 	// and full/partial block boundaries in this backup/restore fixture.
@@ -458,7 +460,7 @@ func TestBackupCheckpointBeforeFirstAppend(t *testing.T) {
 	require.NoError(t, txn.Commit(ctx))
 	_, err = engine.ForceCheckpointForBackup(ctx, engine.TxnMgr.Now())
 	require.NoError(t, err)
-	data := catalog.MockBatch(schema, 1)
+	data := testutils.MockSchemaBatch(schema, 1)
 	defer data.Close()
 	txn, rel = engine.GetRelation()
 	require.NoError(t, rel.Append(ctx, data))
@@ -498,7 +500,7 @@ func TestBackupData2(t *testing.T) {
 	}
 
 	totalRows := uint64(schema.Extra.BlockMaxRows * 30)
-	bat := catalog.MockBatch(schema, int(totalRows))
+	bat := testutils.MockSchemaBatch(schema, int(totalRows))
 	defer bat.Close()
 	// Eight competing appends keep all 300 typed rows, multiple blocks,
 	// and full/partial block boundaries in this backup/restore fixture.
@@ -596,7 +598,7 @@ func TestBackupData3(t *testing.T) {
 	db.BindSchema(schema)
 
 	totalRows := 20
-	bat := catalog.MockBatch(schema, int(totalRows))
+	bat := testutils.MockSchemaBatch(schema, int(totalRows))
 	defer bat.Close()
 	db.CreateRelAndAppend2(bat, true)
 	t.Log(db.Catalog.SimplePPString(common.PPL1))
@@ -656,6 +658,32 @@ func TestBackupData3(t *testing.T) {
 
 }
 
+func TestCopyPythonArtifactFilesReusesOnlyIdenticalObjects(t *testing.T) {
+	ctx := t.Context()
+	src := newBackupMemoryFS(t, "source")
+	dst := newBackupMemoryFS(t, "destination")
+	slot := path.Join(udf.PythonArtifactAdmissionDirectory, "0001")
+	require.NoError(t, writeFile(ctx, src, slot, []byte("reservation")))
+	require.NoError(t, writeFile(ctx, src, udf.PythonArtifactDirectory+"-other/7/digest", []byte("unrelated")))
+	// A neighboring namespace and an unknown admission version are outside v1.
+	require.NoError(t, writeFile(ctx, src, "udf-artifact-admission/v10/0001", []byte("another version")))
+	copier := backupFileCopier{}
+	first, err := copier.copyPythonArtifactFiles(ctx, src, dst, types.TS{})
+	require.NoError(t, err)
+	require.Equal(t, []string{slot}, taeFilePaths(first))
+	second, err := copier.copyPythonArtifactFiles(ctx, src, dst, types.TS{})
+	require.NoError(t, err)
+	require.Equal(t, first, second)
+
+	require.NoError(t, dst.Delete(ctx, slot))
+	require.NoError(t, writeFile(ctx, dst, slot, []byte("different reservation")))
+	_, err = copier.copyPythonArtifactFiles(ctx, src, dst, types.TS{})
+	require.ErrorContains(t, err, "admission checksum mismatch")
+	value, err := readFile(ctx, dst, slot)
+	require.NoError(t, err)
+	require.Equal(t, "different reservation", string(value))
+}
+
 func TestBackupRestoreGlobalCheckpointWithFreshWAL(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
@@ -667,7 +695,7 @@ func TestBackupRestoreGlobalCheckpointWithFreshWAL(t *testing.T) {
 		sourceRows    = 20
 		historyWindow = 24 * time.Hour
 	)
-	data := catalog.MockBatch(schema, sourceRows+1)
+	data := testutils.MockSchemaBatch(schema, sourceRows+1)
 	defer data.Close()
 	dstFs, err := fileservice.NewFileService(ctx, fileservice.Config{
 		Name: defines.LocalFileServiceName, Backend: "DISK", DataDir: t.TempDir(),
@@ -677,12 +705,25 @@ func TestBackupRestoreGlobalCheckpointWithFreshWAL(t *testing.T) {
 
 	var sourceGlobalLSN uint64
 	var sourceGlobalEnd types.TS
+	const udfSource = "def f(ctx): return 1"
+	digest := udf.PythonInlineArtifactDigest("f", udfSource)
+	artifact := path.Join(udf.PythonArtifactDirectory, "7", digest)
+	quota := path.Join(udf.PythonArtifactAdmissionDirectory, "0000")
+	abandoned := path.Join(udf.PythonArtifactAdmissionDirectory, "0001")
+	pythonObjects := map[string]string{
+		artifact:  udfSource,
+		quota:     "7/" + digest,
+		abandoned: "7/" + udf.PythonInlineArtifactDigest("f", "def f(ctx): return 2"),
+	}
 	func() {
 		opts := config.WithLongScanAndCKPOpts(nil)
 		source := testutil.NewTestEngine(ctx, ModuleName, t, opts)
 		defer opts.Fs.Close(context.Background())
 		defer func() { require.NoError(t, source.Close()) }()
 		source.BindSchema(schema)
+		for name, value := range pythonObjects {
+			require.NoError(t, writeFile(ctx, opts.Fs, name, []byte(value)))
+		}
 		// Four small commits make the source WAL generation observably newer
 		// than the single post-restore append/delete transaction below.
 		for offset := 0; offset < sourceRows; offset += 5 {
@@ -703,7 +744,7 @@ func TestBackupRestoreGlobalCheckpointWithFreshWAL(t *testing.T) {
 				} else {
 					rel = source.GetRelationWithTxn(txn)
 				}
-				rows := data.CloneWindow(offset, 5)
+				rows := data.CloneWindow(offset, 5, common.DefaultAllocator)
 				defer rows.Close()
 				require.NoError(t, rel.Append(ctx, rows))
 				require.NoError(t, txn.Commit(ctx))
@@ -757,6 +798,13 @@ func TestBackupRestoreGlobalCheckpointWithFreshWAL(t *testing.T) {
 		require.NoError(t, err)
 		manifestRows, err := fromCsvBytes(manifest)
 		require.NoError(t, err)
+		for name, value := range pythonObjects {
+			checksum, err := checksumFile(ctx, opts.Fs, name)
+			require.NoError(t, err)
+			require.Equal(t, strconv.Itoa(len(value)), csvFieldForPath(t, manifestRows, name, 1))
+			require.Equal(t, fmt.Sprintf("%x", checksum), csvFieldForPath(t, manifestRows, name, 2))
+			require.Equal(t, "true", csvFieldForPath(t, manifestRows, name, 3))
+		}
 		for index := 0; index < indexLocations.Len(); index++ {
 			name := indexLocations.Get(index).Name().String()
 			stat, err := dstFs.StatFile(ctx, name)
@@ -775,6 +823,11 @@ func TestBackupRestoreGlobalCheckpointWithFreshWAL(t *testing.T) {
 	opts.Fs = dstFs
 	restored := testutil.NewTestEngineWithDir(ctx, t.TempDir(), t, opts)
 	defer func() { require.NoError(t, restored.Close()) }()
+	for name, value := range pythonObjects {
+		got, err := readFile(ctx, dstFs, name)
+		require.NoError(t, err)
+		require.Equal(t, value, string(got))
+	}
 	restored.BindSchema(schema)
 	require.NoError(t, restored.ForceGlobalCheckpoint(ctx, restored.TxnMgr.Now(), time.Second))
 	global := restored.BGCheckpointRunner.MaxGlobalCheckpoint()
@@ -819,8 +872,8 @@ func TestBackupRestoreGlobalCheckpointWithFreshWAL(t *testing.T) {
 				require.NoError(t, txn.Rollback(context.Background()))
 			}
 		}()
-		require.NoError(t, rel.DeleteByFilter(ctx, handle.NewEQFilter(data.Vecs[0].Get(0))))
-		row := data.CloneWindow(sourceRows, 1)
+		require.NoError(t, rel.DeleteByFilter(ctx, handle.NewEQFilter(data.Vecs[0].GetValue(0))))
+		row := data.CloneWindow(sourceRows, 1, common.DefaultAllocator)
 		defer row.Close()
 		require.NoError(t, rel.Append(ctx, row))
 		require.NoError(t, txn.Commit(ctx))
@@ -854,13 +907,13 @@ func TestBackupRestoreGlobalCheckpointWithFreshWAL(t *testing.T) {
 		}
 	}()
 	testutil.CheckAllColRowsByScan(t, rel, sourceRows, true)
-	_, _, err = rel.GetByFilter(ctx, handle.NewEQFilter(data.Vecs[0].Get(0)))
+	_, _, err = rel.GetByFilter(ctx, handle.NewEQFilter(data.Vecs[0].GetValue(0)))
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotFound))
 	for row := 1; row <= sourceRows; row++ {
-		value, isNull, err := rel.GetValueByFilter(ctx, handle.NewEQFilter(data.Vecs[0].Get(row)), 1)
+		value, isNull, err := rel.GetValueByFilter(ctx, handle.NewEQFilter(data.Vecs[0].GetValue(row)), 1)
 		require.NoError(t, err)
 		require.False(t, isNull)
-		require.Equal(t, data.Vecs[1].Get(row), value)
+		require.Equal(t, data.Vecs[1].GetValue(row), value)
 	}
 	require.NoError(t, txn.Commit(ctx))
 	readComplete = true
@@ -885,7 +938,7 @@ func TestBackupData4(t *testing.T) {
 	db.BindSchema(schema)
 
 	totalRows := 20
-	bat := catalog.MockBatch(schema, int(totalRows))
+	bat := testutils.MockSchemaBatch(schema, int(totalRows))
 	defer bat.Close()
 	db.CreateRelAndAppend2(bat, true)
 	t.Log(db.Catalog.SimplePPString(common.PPL1))
@@ -968,7 +1021,7 @@ func TestBackupData5(t *testing.T) {
 	}
 
 	totalRows := uint64(schema.Extra.BlockMaxRows * 30)
-	bat := catalog.MockBatch(schema, int(totalRows))
+	bat := testutils.MockSchemaBatch(schema, int(totalRows))
 	defer bat.Close()
 	// Eight competing appends keep all 300 typed rows, multiple blocks,
 	// and full/partial block boundaries in this backup/restore fixture.

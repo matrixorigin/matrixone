@@ -154,7 +154,7 @@ func TestCheckpointCatalog2(t *testing.T) {
 	assert.Nil(t, err)
 	schema.Extra.BlockMaxRows = 10
 	batchCnt := 10
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows)*batchCnt)
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows)*batchCnt)
 	bats := bat.Split(batchCnt)
 
 	pool, _ := ants.NewPool(20)

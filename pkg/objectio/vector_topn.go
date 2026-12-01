@@ -21,6 +21,7 @@ import (
 	"math"
 	"slices"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -151,10 +152,12 @@ func newVectorTopAccumulator(ctx context.Context, order *IndexReaderTopOp, candi
 	return a, nil
 }
 
-// consume borrows one vector. Non-nil selections contain block-global rows;
-// ordinalBase is their starting position in the original selection. A nil
-// selection visits all local rows without allocating an all-row index slice.
-func (a *vectorTopAccumulator) consume(ctx context.Context, vec *vector.Vector, rowBase int64, selected []int64, ordinalBase int) error {
+// consume borrows one vector holding block rows [rowBase, rowBase+vec.Length()).
+// A non-nil selected is a bitmap over block rows; only its rows in that window
+// are scored, and ordinalBase is the number of selected rows before rowBase,
+// so a winner's ordinal is its rank in the whole selection. A nil selection
+// visits all local rows.
+func (a *vectorTopAccumulator) consume(ctx context.Context, vec *vector.Vector, rowBase int64, selected *bitmap.Bitmap, ordinalBase int) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -163,17 +166,29 @@ func (a *vectorTopAccumulator) consume(ctx context.Context, vec *vector.Vector, 
 	}
 	order := a.order
 	count := vec.Length()
+	// window holds the selected rows of this vector, re-based to its first row.
+	var window bitmap.Bitmap
+	var itr bitmap.BitmapIterator
 	if selected != nil {
-		count = len(selected)
+		end := min(rowBase+int64(count), selected.Len())
+		if rowBase >= end {
+			return nil
+		}
+		window.InitView(selected, rowBase, end)
+		itr = window.IteratorValue()
 	}
 	nulls := vec.GetNulls()
-	for i := 0; i < count; i++ {
+	for i := 0; ; i++ {
 		localRow := int64(i)
-		row := rowBase + localRow
 		if selected != nil {
-			row = selected[i]
-			localRow = row - rowBase
+			if !itr.HasNext() {
+				break
+			}
+			localRow = int64(itr.Next())
+		} else if i >= count {
+			break
 		}
+		row := rowBase + localRow
 		if localRow < 0 || localRow >= int64(vec.Length()) || nulls.Contains(uint64(localRow)) {
 			continue
 		}
@@ -249,13 +264,13 @@ func (a *vectorTopAccumulator) finish() ([]int64, []float64, error) {
 
 // TopNVector computes the vector-index TopN result without taking ownership of
 // vecCol. Callers must keep vecCol's backing storage alive for this call.
-func TopNVector(ctx context.Context, selectRows []int64, vecCol *vector.Vector, orderByLimit *IndexReaderTopOp) ([]int64, []float64, error) {
+func TopNVector(ctx context.Context, selectRows *bitmap.Bitmap, vecCol *vector.Vector, orderByLimit *IndexReaderTopOp) ([]int64, []float64, error) {
 	if vecCol == nil || orderByLimit == nil {
 		return nil, nil, moerr.NewInvalidInputNoCtx("nil vector topn input")
 	}
 	count := vecCol.Length()
 	if selectRows != nil {
-		count = len(selectRows)
+		count = selectRows.Count()
 	}
 	acc, err := newVectorTopAccumulator(ctx, orderByLimit, count)
 	if err != nil {
@@ -276,7 +291,7 @@ func TopNVector(ctx context.Context, selectRows []int64, vecCol *vector.Vector, 
 func SearchCachedVectorTopN(
 	ctx context.Context,
 	entry fileservice.IOEntry,
-	selectRows []int64,
+	selectRows *bitmap.Bitmap,
 	orderByLimit *IndexReaderTopOp,
 ) ([]int64, []float64, error) {
 	var source vector.Vector

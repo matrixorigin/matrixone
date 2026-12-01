@@ -324,19 +324,19 @@ func (entry *mergeObjectsEntry) transferObjectDeletes(
 	inst = time.Now()
 	defer func() { transfer = time.Since(inst) }()
 
-	rowid := vector.MustFixedColWithTypeCheck[types.Rowid](bat.GetVectorByName(objectio.TombstoneAttr_Rowid_Attr).GetDownstreamVector())
-	ts := vector.MustFixedColWithTypeCheck[types.TS](bat.GetVectorByName(objectio.TombstoneAttr_CommitTs_Attr).GetDownstreamVector())
-	deletesPK := bat.GetVectorByName(objectio.TombstoneAttr_PK_Attr)
+	rowid := vector.MustFixedColWithTypeCheck[types.Rowid](bat.Vecs[objectio.TombstoneAttr_Rowid_Idx])
+	ts := vector.MustFixedColWithTypeCheck[types.TS](bat.Vecs[objectio.TombstoneAttr_NA_CommitTs_Idx])
+	deletesPK := bat.Vecs[objectio.TombstoneAttr_PK_Idx]
 
 	count := len(rowid)
 	pendingDels := make(transferredDeleteSet)
 	var rowIDVec, pkVec containers.Vector
 	defer func() {
 		if rowIDVec != nil {
-			rowIDVec.Close()
+			containers.ReleaseVector(rowIDVec)
 		}
 		if pkVec != nil {
-			pkVec.Close()
+			containers.ReleaseVector(pkVec)
 		}
 	}()
 	for i := 0; i < count; i++ {
@@ -378,8 +378,14 @@ func (entry *mergeObjectsEntry) transferObjectDeletes(
 			rowIDVec = containers.MakeVector(types.T_Rowid.ToType(), entry.rt.VectorPool.Small.GetMPool())
 		}
 		rowID := types.NewRowIDWithObjectIDBlkNumAndRowID(*targetObj.GetID(), destpos.BlkIdx, destpos.RowIdx)
-		rowIDVec.Append(rowID, false)
-		pkVec.Append(deletesPK.Get(i), false)
+		if err = vector.AppendFixed(rowIDVec, rowID, false, rowIDVec.MPool()); err == nil {
+			err = pkVec.UnionOne(deletesPK, int64(i), pkVec.MPool())
+		}
+		if err != nil {
+			containers.ReleaseVector(rowIDVec)
+			containers.ReleaseVector(pkVec)
+			return
+		}
 		pendingDels.add(rowid[i])
 		transCnt++
 	}

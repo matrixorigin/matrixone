@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -87,7 +88,7 @@ func TestBackupProtectionCheckpointProtection(t *testing.T) {
 
 	// Insert some data and create checkpoints
 	totalRows := uint64(schema.Extra.BlockMaxRows * 10)
-	bat := catalog.MockBatch(schema, int(totalRows))
+	bat := testutils.MockSchemaBatch(schema, int(totalRows))
 	defer bat.Close()
 
 	txn, rel := testutil.GetDefaultRelation(t, db.DB, schema.Name)
@@ -165,7 +166,7 @@ func TestBackupProtectionMetadataFileFiltering(t *testing.T) {
 
 	// Insert data and create checkpoints
 	totalRows := uint64(schema.Extra.BlockMaxRows * 10)
-	bat := catalog.MockBatch(schema, int(totalRows))
+	bat := testutils.MockSchemaBatch(schema, int(totalRows))
 	defer bat.Close()
 	bats := bat.Split(2)
 
@@ -381,7 +382,7 @@ func TestBackupProtectionCheckpointFiltering(t *testing.T) {
 
 	// Insert data and create multiple checkpoints
 	totalRows := uint64(schema.Extra.BlockMaxRows * 10)
-	bat := catalog.MockBatch(schema, int(totalRows))
+	bat := testutils.MockSchemaBatch(schema, int(totalRows))
 	defer bat.Close()
 	bats := bat.Split(3)
 	for i := 0; i < 3; i++ {

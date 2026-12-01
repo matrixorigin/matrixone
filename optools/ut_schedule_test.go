@@ -127,6 +127,27 @@ func scheduleHarnessWithMockTimeout(t *testing.T, timeout time.Duration, script,
 	if err := os.WriteFile(filepath.Join(dir, "go"), []byte(mock), 0755); err != nil {
 		t.Fatal(err)
 	}
+	// The scheduler fixture has no repository package tree, so it cannot run
+	// the real dependency bootstrap. Simulate only the already-prepared
+	// pyarrow probe and pass every other Python invocation to the host
+	// interpreter so the existing report/heartbeat helpers keep their coverage.
+	python3, err := exec.LookPath("python3")
+	if err != nil {
+		python3 = ""
+	}
+	pythonStub := `#!/bin/bash
+if [[ "$#" == 2 && "$1" == -c && "$2" == "import pyarrow" ]]; then
+  exit 0
+fi
+if [[ -n "${MATRIXONE_TEST_REAL_PYTHON3:-}" ]]; then
+  exec "${MATRIXONE_TEST_REAL_PYTHON3}" "$@"
+fi
+echo "python3 is unavailable in the scheduler harness" >&2
+exit 127
+`
+	if err := os.WriteFile(filepath.Join(dir, "python3"), []byte(pythonStub), 0755); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bash, "-c", script)
@@ -144,6 +165,9 @@ func scheduleHarnessWithMockTimeout(t *testing.T, timeout time.Duration, script,
 		cmd.Env = append(cmd.Env, value)
 	}
 	cmd.Env = append(cmd.Env, "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "UT_WORKDIR="+root, "CASE_DIR="+root, "UT_LINK_PARALLEL=0", "GOFLAGS=")
+	if python3 != "" {
+		cmd.Env = append(cmd.Env, "MATRIXONE_TEST_REAL_PYTHON3="+python3)
+	}
 	cmd.Env = append(cmd.Env, variables...)
 	out, err, diagnostic := runScheduleHarnessCommand(ctx, cmd, root)
 	if diagnostic != "" {
@@ -153,6 +177,61 @@ func scheduleHarnessWithMockTimeout(t *testing.T, timeout time.Duration, script,
 		t.Fatalf("runner harness timed out: %v\n%s\n%s", err, out, diagnostic)
 	}
 	return out, err
+}
+
+func TestRunUTPreservesInheritedLibraryPath(t *testing.T) {
+	for _, inherited := range []string{"", "/toolcache/python/lib"} {
+		name := "empty"
+		if inherited != "" {
+			name = "prepared-python"
+		}
+		t.Run(name, func(t *testing.T) {
+			script := `inherited="$LD_LIBRARY_PATH"
+source ./run_ut.sh UT
+expected="$BUILD_WKSP/thirdparties/install/lib:$BUILD_WKSP/cgo${inherited:+:$inherited}"
+actual=$(bash -c 'printf "%s" "$LD_LIBRARY_PATH"')
+if [[ "$actual" != "$expected" ]]; then
+    printf 'child library path: got %s, want %s\n' "$actual" "$expected"
+    exit 1
+fi
+`
+			if out, err := scheduleHarnessWithMock(t, script, "", "LD_LIBRARY_PATH="+inherited); err != nil {
+				t.Fatalf("inherited library path: %v\n%s", err, out)
+			}
+		})
+	}
+}
+
+func TestRunUTPreparesPythonDependenciesForWorkerShards(t *testing.T) {
+	for _, tc := range []struct {
+		shard string
+		want  string
+	}{
+		{"all", "1"}, {"light", "1"}, {"embedded", "1"}, {"issues", "0"}, {"heavy-plan", "0"},
+	} {
+		t.Run(tc.shard, func(t *testing.T) {
+			script := `source ./run_ut.sh UT
+UT_SHARD="$SHARD"
+prepared=0
+function logger() { :; }
+function prepare_python_udf_dependencies() { (( prepared += 1 )); return 0; }
+function go() {
+ if [[ "$*" == "clean -testcache" ]]; then
+  [[ "$prepared" == "$WANT_PREPARE" ]] || exit 90
+  printf 'python preparation checked\n'
+  exit 0
+ fi
+ exit 91
+}
+run_tests
+exit 92`
+			out, err := scheduleHarnessWithMock(t, script, "#!/bin/bash\nexit 93\n",
+				"SHARD="+tc.shard, "WANT_PREPARE="+tc.want)
+			if err != nil || !strings.Contains(string(out), "python preparation checked") {
+				t.Fatalf("shard %s did not reach the cache boundary with expected Python setup: %v\n%s", tc.shard, err, out)
+			}
+		})
+	}
 }
 
 func TestMakeUTProcessPoolConfiguration(t *testing.T) {
@@ -503,6 +582,7 @@ UT_SHARD=heavy-plan
 function list_embedded_cluster_test_packages() { echo example/embed; }
 function go() {
  if [[ "$1" == clean ]]; then return 0; fi
+ if [[ "$*" == "env GOFLAGS" ]]; then return 0; fi
  shift 2
  if [[ "$1" == ./... ]]; then
   printf '%s\n' example/embed github.com/matrixorigin/matrixone/pkg/{sql/plan,vm/engine/test,vectorindex/hnsw,tests/issues,backup,fileservice,sql/plan/function,vm/engine/tae/db/test}
@@ -874,17 +954,19 @@ func TestRaceBinaryBuildPolicyAndFailure(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			script := `source ./run_ut.sh UT
+configure_race_test_flags || exit $?
 ENGINE_RACE_REPORT="$CASE_DIR/engine-report"
 ENGINE_RACE_TEST_BINARY="$CASE_DIR/engine.test"
 ` + tc.command
 			mock := `#!/bin/bash
 if [[ "$1" == version ]]; then exit 0; fi
+if [[ "$*" == "env GOFLAGS" ]]; then exit 0; fi
 if [[ "$1" == list ]]; then
     printf '%s\t%s\n' "$CASE_DIR" example/package
     exit 0
 fi
 if [[ "$1" == test ]]; then
-    for flag in -ldflags=-w -race -short -c -mod=readonly -vet=off; do
+    for flag in -ldflags=-w -gcflags=all=-dwarf=false -race -short -c -mod=readonly -vet=off; do
         [[ " $* " == *" $flag "* ]] || exit 98
     done
     [[ " $* " == *' -tags matrixone_test '* && " $* " == *' -p 1 '* ]] || exit 99
@@ -897,6 +979,51 @@ exit 97
 			exit, ok := err.(*exec.ExitError)
 			if !ok || exit.ExitCode() != 42 || !strings.Contains(string(out), "COMPILE_POLICY_VERIFIED") {
 				t.Fatalf("compile policy/failure propagation: %v\n%s", err, out)
+			}
+		})
+	}
+}
+
+func TestRaceCompilerFlagOverrides(t *testing.T) {
+	t.Parallel()
+	const script = `source ./run_ut.sh UT
+configure_race_test_flags || exit $?
+printf 'selected %s\n' "${GO_RACE_TEST_FLAGS[@]}"
+`
+	const mock = `#!/bin/bash
+case "$*" in
+    version) exit 0 ;;
+    'env GOFLAGS') printf '%s\n' "$EFFECTIVE_GOFLAGS"; exit "$GO_ENV_STATUS" ;;
+    *) exit 97 ;;
+esac
+`
+	for _, tc := range []struct {
+		name, compileDwarf, goFlags, goEnvStatus string
+		wantCompact, wantError                   bool
+	}{
+		{name: "default", compileDwarf: "0", goEnvStatus: "0", wantCompact: true},
+		{name: "classic", compileDwarf: "1", goEnvStatus: "97"},
+		{name: "caller-compiler-flags", compileDwarf: "0", goFlags: "-gcflags=all=-N", goEnvStatus: "0"},
+		{name: "unrelated-flags", compileDwarf: "0", goFlags: "-modcacherw -p=4", goEnvStatus: "0", wantCompact: true},
+		{name: "quoted-unrelated-flags", compileDwarf: "0", goFlags: `'-ldflags=-X "main.value= -gcflags=all=-N"'`, goEnvStatus: "0", wantCompact: true},
+		{name: "quoted-package-override", compileDwarf: "0", goFlags: "-modcacherw\t\"--gcflags=example/pkg=-N -l\"", goEnvStatus: "0"},
+		{name: "empty-compiler-override", compileDwarf: "0", goFlags: "-modcacherw --gcflags=", goEnvStatus: "0"},
+		{name: "override-after-non-utf8-flag", compileDwarf: "0", goFlags: "-ldflags=-X=main.value=\xff -gcflags=-N", goEnvStatus: "0"},
+		{name: "invalid-profile", compileDwarf: "unexpected", goEnvStatus: "0", wantError: true},
+		{name: "go-env-failure", compileDwarf: "0", goEnvStatus: "97", wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := scheduleHarnessWithMock(t, script, mock, "UT_RACE_COMPILE_DWARF="+tc.compileDwarf,
+				"EFFECTIVE_GOFLAGS="+tc.goFlags, "GO_ENV_STATUS="+tc.goEnvStatus)
+			if (err != nil) != tc.wantError {
+				t.Fatalf("compiler flag selection: %v\n%s", err, out)
+			}
+			if tc.wantError {
+				return
+			}
+			if !strings.Contains(string(out), "selected -race\n") ||
+				(strings.Contains(string(out), "selected -gcflags=all=-dwarf=false\n") != tc.wantCompact) {
+				t.Fatalf("unexpected compiler flags:\n%s", out)
 			}
 		})
 	}

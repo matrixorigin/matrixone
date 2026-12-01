@@ -438,10 +438,7 @@ func (hb *HashmapBuilder) hasNonReflexiveFloatKey() bool {
 		if expr == nil {
 			continue
 		}
-		oid := types.T(expr.Typ.Id)
-		if oid == types.T_float32 || oid == types.T_float64 ||
-			oid == types.T_array_float32 || oid == types.T_array_float64 ||
-			oid == types.T_array_bf16 || oid == types.T_array_float16 {
+		if hashmap.KeyNeedsNaNCheck(types.T(expr.Typ.Id)) {
 			return true
 		}
 	}

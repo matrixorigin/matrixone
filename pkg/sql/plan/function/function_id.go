@@ -975,9 +975,10 @@ const (
 	TEMPORAL_TIMESTAMP_BOUND = 635
 
 	MO_ASSERT_SNAPSHOT_AFTER = 636
+	FK_IGNORE_CHECK          = 637
 
 	// Keep FUNCTION_END_NUMBER one past the highest allocated function id.
-	FUNCTION_END_NUMBER = 637
+	FUNCTION_END_NUMBER = 638
 )
 
 // functionIdRegister is what function we have registered already.
@@ -1195,6 +1196,7 @@ var functionIdRegister = map[string]int32{
 	"assert":                         ASSERT,
 	"_check_constraint_assert":       CHECK_CONSTRAINT_ASSERT,
 	"_load_fk_ignore_check":          LOAD_FK_IGNORE_CHECK,
+	"_fk_ignore_check":               FK_IGNORE_CHECK,
 	"bit_length":                     BIT_LENGTH,
 	"date":                           DATE,
 	"time":                           TIME,

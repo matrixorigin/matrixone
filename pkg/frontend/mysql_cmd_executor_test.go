@@ -4480,6 +4480,32 @@ func TestGetComputationWrapperUsesRequestRewriteSnapshot(t *testing.T) {
 	require.NotContains(t, selectStmt.RewriteOption.Rewrites, "src.t")
 }
 
+func TestComStmtPrepareRejectsFlushPrivileges(t *testing.T) {
+	stubEmptyRewriteRuleCache(t)
+	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
+	ctrl := gomock.NewController(t)
+	ses := newTestSession(t, ctrl)
+	defer ses.Close()
+	ses.txnHandler = &TxnHandler{}
+
+	execCtx := newTestExecCtx(ctx, ctrl)
+	execCtx.ses = ses
+	resp, err := ExecRequest(ses, execCtx, &Request{
+		cmd:  COM_STMT_PREPARE,
+		data: []byte("flush privileges"),
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.Equal(t, ErrorResponse, resp.category)
+	require.Equal(t, int(COM_STMT_PREPARE), resp.cmd)
+	require.True(t, moerr.IsMoErrCode(resp.GetData().(error), moerr.ErrParseError),
+		"the COM_STMT_PREPARE rejection must come from the prepareable-statement parser: %v", resp.GetData())
+
+	prepared, err := ses.GetPrepareStmt(ctx, getPrepareStmtName(ses.GetLastStmtId()))
+	require.Error(t, err)
+	require.Nil(t, prepared)
+}
+
 func TestExecRequestStmtPreparePreservesMandatoryRewritePolicy(t *testing.T) {
 	const inlineSQL = `/*+ {"rewrites":{"db.t":"select * from db.t where inline_visible = 1"}} */ ` +
 		"select * from db.t"
@@ -13388,4 +13414,44 @@ func TestTemporalCacheCancelledAfterDependencyCheckKeepsGeneration(t *testing.T)
 	require.True(t, ses.isCached(input.getHash()), "stale rebuilding starts by removing this entry, before parsing")
 	require.Same(t, cached, cw.Plan())
 	require.Same(t, originalAST, cw.GetAst())
+}
+
+// The WHERE condition of SHOW VARIABLES and SHOW COLLATION is a SQL
+// predicate: an untyped NULL or a false number selects no rows, a true
+// number selects every row, as in a query's WHERE.
+func TestShowWhereConditionIsPredicate(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
+	ses := newSes(nil, ctrl)
+	ec := newTestExecCtx(ctx, ctrl)
+	ec.proc = ses.proc
+
+	rows := func(sql string) uint64 {
+		stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 1)
+		require.NoError(t, err, sql)
+		ses.SetMysqlResultSet(&MysqlResultSet{})
+		switch st := stmt.(type) {
+		case *tree.ShowVariables:
+			require.NoError(t, doShowVariables(ses, ec, st), sql)
+		case *tree.ShowCollation:
+			require.NoError(t, handleShowCollation(ses, ec, st), sql)
+		default:
+			t.Fatalf("%s: unexpected statement %T", sql, stmt)
+		}
+		return ses.GetMysqlResultSet().GetRowCount()
+	}
+	for _, show := range []string{"show variables", "show collation"} {
+		all := rows(show)
+		require.Positive(t, all, show)
+		for _, cond := range []string{"null", "0", "0.0", "null and 1"} {
+			require.Zero(t, rows(show+" where "+cond), "%s where %s", show, cond)
+		}
+		for _, cond := range []string{"1", "2.5", "true", "null or 1"} {
+			require.Equal(t, all, rows(show+" where "+cond), "%s where %s", show, cond)
+		}
+	}
+	require.Equal(t, uint64(1), rows("show variables where variable_name = 'interactive_timeout'"))
+	require.Equal(t, uint64(1), rows("show collation where collation = 'utf8mb4_bin'"))
 }

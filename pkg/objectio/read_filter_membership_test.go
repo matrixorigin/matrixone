@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -189,14 +190,14 @@ func TestReadBlockByMembershipAndTopN(t *testing.T) {
 								ctx, []uint16{0, 1}, []types.Type{types.T_varchar.ToType(), types.T_int64.ToType()},
 								[]uint16{0}, []types.Type{types.T_varchar.ToType()}, []*vector.Vector{out},
 								2, types.T_array_float32.ToType(), NewReadFilterMembership(tc.pk, member), sorted,
-								func(rows []int64, input int) ([]int64, error) {
-									require.Equal(t, 4, input)
-									require.Equal(t, tc.input, rows)
+								func(rows *bitmap.Bitmap) error {
+									require.Equal(t, int64(4), rows.Len())
+									require.Equal(t, tc.input, bitmap.AppendRows[int64](rows, []int64{}))
 									if tc.cancel {
 										cancel()
-										return nil, ctx.Err()
+										return ctx.Err()
 									}
-									return rows, tc.err
+									return tc.err
 								}, newTopNTestOp(2), fs, location, mp, fileservice.SkipFullFilePreloads,
 							)
 							if tc.err != nil || tc.cancel {
@@ -239,12 +240,13 @@ func TestReadBlockBySearchAndTopNCallbackCannotMutateCache(t *testing.T) {
 				t.Context(), []uint16{0}, []types.Type{types.T_varchar.ToType()},
 				[]uint16{0}, []types.Type{types.T_varchar.ToType()}, []*vector.Vector{out},
 				2, types.T_array_float32.ToType(),
-				func(vectors []vector.Vector) ([]int64, error) {
+				func(vectors []*vector.Vector, out *bitmap.Bitmap) error {
 					require.Equal(t, "a0", vectors[0].GetStringAt(0))
 					if attempt == 0 {
 						vectors[0].GetBytesAt(0)[0] = 'X'
 					}
-					return []int64{0}, nil
+					out.Add(0)
+					return nil
 				}, newTopNTestOp(1), fs, location, mp, fileservice.SkipFullFilePreloads,
 			)
 			require.NoError(t, err)
@@ -270,7 +272,7 @@ func TestReadFilterMembershipConcurrent(t *testing.T) {
 				t.Context(), []uint16{0, 1}, []types.Type{types.T_varchar.ToType(), types.T_int64.ToType()},
 				[]uint16{0}, []types.Type{types.T_varchar.ToType()}, []*vector.Vector{out},
 				2, types.T_array_float32.ToType(), search, false,
-				func(rows []int64, _ int) ([]int64, error) { return rows, nil },
+				func(*bitmap.Bitmap) error { return nil },
 				newTopNTestOp(2), fs, location, mp, fileservice.SkipFullFilePreloads,
 			)
 			if err != nil || out.Length() != 1 || out.GetStringAt(0) != "a1" || len(rows) != 1 || rows[0] != 1 || len(distances) != 1 || distances[0] != 1 {
@@ -290,7 +292,7 @@ func TestReadFilterMembershipRejectsForeignImplementation(t *testing.T) {
 	require.Nil(t, NewReadFilterMembership(nil, (*docfilter.CbitmapFilter)(nil)))
 	_, _, _, err := ReadBlockByMembershipAndTopN(t.Context(), nil, nil, nil, nil, nil,
 		0, types.Type{}, &ReadFilterMembership{}, false,
-		func(rows []int64, _ int) ([]int64, error) { return rows, nil }, nil, nil, nil, mp, 0)
+		func(*bitmap.Bitmap) error { return nil }, nil, nil, nil, mp, 0)
 	require.ErrorContains(t, err, "nil exact membership")
 }
 
@@ -317,7 +319,7 @@ func TestReadFilterMembershipSecondaryLengthMismatch(t *testing.T) {
 			search := NewReadFilterMembership(tc.pk, member)
 			// A mismatched secondary column must not be probed as though it
 			// described the PK rows, nor silently turn a fail-open into no hits.
-			require.Equal(t, tc.rows, search.search([]vector.Vector{*pk, *ids}, false))
+			require.Equal(t, tc.rows, membershipSearchRows(search, []*vector.Vector{pk, ids}, false))
 		})
 	}
 }
@@ -353,9 +355,13 @@ func BenchmarkReadFilterMembershipBinding(b *testing.B) {
 			name = "scoped"
 		}
 		b.Run(name, func(b *testing.B) {
+			var out bitmap.Bitmap
+			defer out.Free()
+			require.NoError(b, out.InitWithSize(rowCount, mp))
 			b.ReportAllocs()
 			for b.Loop() {
 				var vectors [2]vector.Vector
+				columns := [2]*vector.Vector{&vectors[0], &vectors[1]}
 				for i := range vectors {
 					var err error
 					if scoped {
@@ -367,9 +373,10 @@ func BenchmarkReadFilterMembershipBinding(b *testing.B) {
 						b.Fatal(err)
 					}
 				}
-				rows := search.search(vectors[:], true)
-				if len(rows) != 100 || rows[0] != 0 || rows[99] != 99 {
-					b.Fatalf("unexpected membership rows: %v", rows)
+				out.Clear()
+				search.search(columns[:], true, &out)
+				if first, ok := out.First(); out.Count() != 100 || !ok || first != 0 || !out.Contains(99) {
+					b.Fatalf("unexpected membership rows: %v", bitmapRows(&out))
 				}
 				for i := range vectors {
 					vectors[i].Free(nil)

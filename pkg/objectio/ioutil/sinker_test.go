@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -94,7 +95,7 @@ func TestNewSinker(t *testing.T) {
 		WithBuffer(buffer, false),
 	)
 
-	bat := containers.MockBatch(typs, 1000, 2, nil)
+	bat := testutils.MockBatch(typs, 1000, 2, nil)
 	err = sinker.Write(context.Background(), containers.ToCNBatch(bat))
 	assert.Nil(t, err)
 
@@ -155,7 +156,7 @@ func TestNewSinker2(t *testing.T) {
 	_, typs, _, sinker := makeTestSinker(proc.Mp(), fs)
 
 	for i := 0; i < 5; i++ {
-		bat := containers.MockBatch(typs, 8192*2, 2, nil)
+		bat := testutils.MockBatch(typs, 8192*2, 2, nil)
 		err = sinker.Write(context.Background(), containers.ToCNBatch(bat))
 		assert.Nil(t, err)
 
@@ -221,7 +222,7 @@ func TestSinkerDeletePersistedAfterAmbiguousSyncFailure(t *testing.T) {
 
 	_, typs, _, sinker := makeTestSinker(proc.Mp(), fs)
 	t.Cleanup(func() { require.NoError(t, sinker.Close()) })
-	bat := containers.MockBatch(typs, 1000, 2, nil)
+	bat := testutils.MockBatch(typs, 1000, 2, nil)
 	require.NoError(t, sinker.Write(ctx, containers.ToCNBatch(bat)))
 	require.ErrorContains(t, sinker.Sync(ctx), "injected post-persist sync failure")
 	require.NotEmpty(t, fs.persisted)
@@ -244,7 +245,7 @@ func TestSinkerResetDiscardsTransferredFailureNames(t *testing.T) {
 	fs := &persistThenErrorFS{FileService: baseFS}
 	_, typs, _, sinker := makeTestSinker(proc.Mp(), fs)
 	t.Cleanup(func() { require.NoError(t, sinker.Close()) })
-	bat := containers.MockBatch(typs, 2, 2, nil)
+	bat := testutils.MockBatch(typs, 2, 2, nil)
 	t.Cleanup(bat.Close)
 	require.NoError(t, sinker.Write(ctx, containers.ToCNBatch(bat)))
 	require.ErrorContains(t, sinker.Sync(ctx), "injected post-persist sync failure")

@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -88,17 +89,17 @@ func TestCopyBackupTableIDHistory(t *testing.T) {
 			// index interpretation. Real history ranges are covered by the restore
 			// regression; only the durable metadata format is needed here.
 			func() {
-				meta := containers.NewBatch()
+				meta := batch.NewBatchWithDeletes(0)
 				defer meta.Close()
 				values := []any{
 					types.TS{}, predecessorEnd, []byte(nil), tc.entryType != checkpoint.ET_Global,
 					uint32(logtail.CheckpointCurrentVersion), []byte(nil), uint64(8), uint64(8),
 					int8(tc.entryType), []byte(locations),
 				}
-				for col, attr := range checkpoint.CheckpointSchema.Attrs() {
+				for col := range checkpoint.CheckpointSchema.Attrs() {
 					vec := containers.MakeVector(checkpoint.CheckpointSchema.Types()[col], common.CheckpointAllocator)
-					meta.AddVector(attr, vec)
-					vec.Append(values[col], false)
+					meta.AddVector(vec)
+					vec.MustAppendValue(values[col], false)
 				}
 				metaName := path.Clean(ioutil.EncodeCKPMetadataFullName(types.TS{}, predecessorEnd))
 				writer, err := objectio.NewObjectWriterSpecial(objectio.WriterCheckpoint, metaName, dst)
