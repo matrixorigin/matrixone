@@ -314,8 +314,8 @@ func (zm ZM) Update(v any) (err error) {
 }
 
 // FastContainsAny reports whether a key may be in the zone map; a NULL may
-// always be. A zone map holds no value of another type, and its bounds cannot
-// be read as one.
+// always be. The bounds cannot be read as another type's, so they rule out no
+// key of one.
 func (zm ZM) FastContainsAny(keys *vector.Vector) bool {
 	if !zm.IsInited() || keys.Length() == 0 {
 		return false
@@ -324,7 +324,7 @@ func (zm ZM) FastContainsAny(keys *vector.Vector) bool {
 		return true
 	}
 	if typ := keys.GetType(); typ.Oid != zm.GetType() && !(typ.IsVarlen() && zm.IsString()) {
-		return false
+		return true
 	}
 	return vector.AnyInRange(keys, zm.GetMinBuf(), zm.GetMaxBuf())
 }

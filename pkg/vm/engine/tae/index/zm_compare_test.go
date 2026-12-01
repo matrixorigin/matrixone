@@ -62,10 +62,10 @@ func TestZMFastContainsAny(t *testing.T) {
 	require.True(t, contains(zm, int64s(9, 10, 21)))
 	require.True(t, contains(zm, int64s(21, 20)))
 
-	// keys of another type, whose values are wider than the bounds
+	// the bounds rule out no key of another type; this one is also wider
 	rowIDs := vector.NewVec(types.T_Rowid.ToType(), mp)
 	require.NoError(t, vector.AppendFixed(rowIDs, types.Rowid{}, false, mp))
-	require.False(t, contains(zm, rowIDs))
+	require.True(t, contains(zm, rowIDs))
 
 	// a NULL key may be anywhere
 	v := int64s(9)
