@@ -24,6 +24,7 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -110,15 +111,6 @@ func benchmarkIVFNullableOrder(b *testing.B, size int) {
 	require.NoError(b, reader.QueryRowContext(ctx, "select @@session.probe_limit").Scan(&probes))
 	require.Equal(b, 4, probes)
 	b.Logf("rows=%d k=%d lists=4 probe_limit=%d prepared_arg=%s", size, limit, probes, probe)
-	openQuery := func(q string, prepared bool) func() (*sql.Rows, error) {
-		if !prepared {
-			return func() (*sql.Rows, error) { return reader.QueryContext(ctx, q) }
-		}
-		stmt, err := reader.PrepareContext(ctx, q)
-		require.NoError(b, err, q)
-		b.Cleanup(func() { require.NoError(b, stmt.Close()) })
-		return func() (*sql.Rows, error) { return stmt.QueryContext(ctx, probe) }
-	}
 
 	cases := []struct {
 		name     string
@@ -136,7 +128,14 @@ func benchmarkIVFNullableOrder(b *testing.B, size int) {
 	first := make([]int64, len(cases))
 	samples := make([][]int64, len(cases))
 	for i, c := range cases {
-		run[i] = openQuery(c.query, c.prepared)
+		if c.prepared {
+			stmt, err := reader.PrepareContext(ctx, c.query)
+			require.NoError(b, err, c.query)
+			b.Cleanup(func() { require.NoError(b, stmt.Close()) })
+			run[i] = func() (*sql.Rows, error) { return stmt.QueryContext(ctx, probe) }
+		} else {
+			run[i] = func() (*sql.Rows, error) { return reader.QueryContext(ctx, c.query) }
+		}
 		samples[i] = make([]int64, 0, b.N)
 	}
 
@@ -172,22 +171,18 @@ func benchmarkIVFNullableOrder(b *testing.B, size int) {
 		slices.Sort(values)
 		b.ReportMetric(float64(values[(50*len(values)-1)/100])/1e3, c.name+"-p50-us")
 		b.ReportMetric(float64(values[(95*len(values)-1)/100])/1e3, c.name+"-p95-us")
+	}
 
-		// Explain the same protocol and parameter as the timed query. Per-node
-		// inputRows, inputBlocks, ReadSize (total/S3/disk) and MemorySize are
-		// left in the plan, preserving their scope for index-internal reads.
-		rows, err := openQuery("explain analyze "+c.query, c.prepared)()
-		require.NoError(b, err)
-		var lines []string
-		for rows.Next() {
-			var line string
-			require.NoError(b, rows.Scan(&line))
-			lines = append(lines, line)
+	for _, c := range cases {
+		// The 4.2 binary protocol rejects COM_STMT_PREPARE for EXPLAIN ANALYZE.
+		// The prepared SELECT results and latencies were recorded above.
+		if c.prepared {
+			b.Logf("%s binary prepared plan and per-node counters unavailable", c.name)
+			continue
 		}
-		require.NoError(b, rows.Err())
-		require.NoError(b, rows.Close())
-		require.NotEmpty(b, lines)
-		plan := strings.Join(lines, "\n")
+		plan, err := testutils.QueryText(ctx, reader, "explain analyze "+c.query)
+		require.NoError(b, err, c.name)
+		require.NotEmpty(b, plan, c.name)
 		b.Logf("%s EXPLAIN ANALYZE\n%s", c.name, plan)
 		if c.name == "required" {
 			require.Contains(b, strings.ToLower(plan), "table function on ivf_search", "NOT NULL / literal positive control")
