@@ -1172,14 +1172,19 @@ func TestCTEReuseGroupedWindowInput(t *testing.T) {
 	from c a join c b on a.l_suppkey = b.l_suppkey and a.rn = b.rn + 1
 	order by a.total limit 10`
 	for _, test := range []struct {
-		name      string
-		sum       string
-		predicate string
-		bound     string
-		disabled  bool
-		wantScan  int
+		name          string
+		sum           string
+		predicate     string
+		bound         string
+		disabled      bool
+		wantScan      int
+		window        string
+		mean          string
+		sharedWindows int
 	}{
-		{name: "share only grouped input", sum: "sum(l_extendedprice)", wantScan: 2},
+		{name: "share peer rank and wide decimal mean", sum: "sum(l_extendedprice)", wantScan: 2, sharedWindows: 2},
+		{name: "ties may reorder row numbers", sum: "sum(l_extendedprice)", window: "row_number()", wantScan: 2},
+		{name: "narrow decimal mean can overflow", sum: "sum(l_extendedprice)", mean: "avg(cast(SUM_EXPR as decimal(28,2)))", wantScan: 2},
 		{name: "fallible producer", sum: "sum(cast(l_comment as decimal(10,2)))"},
 		{name: "fallible predicate", sum: "sum(l_extendedprice)", predicate: "cast(l_comment as bigint) > 1"},
 		{name: "bound before consumer", sum: "sum(l_extendedprice)", bound: "limit 1"},
@@ -1194,8 +1199,15 @@ func TestCTEReuseGroupedWindowInput(t *testing.T) {
 			if predicate == "" {
 				predicate = "l_suppkey > 1"
 			}
+			base := sql
+			if test.window != "" {
+				base = strings.Replace(base, "rank()", test.window, 1)
+			}
+			if test.mean != "" {
+				base = strings.Replace(base, "avg(SUM_EXPR)", test.mean, 1)
+			}
 			statement := strings.NewReplacer("SUM_EXPR", test.sum, "CTE_BOUND", test.bound,
-				"INPUT_PREDICATE", predicate).Replace(sql)
+				"INPUT_PREDICATE", predicate).Replace(base)
 			logicPlan, err := runOneStmt(mock, t, statement)
 			require.NoError(t, err)
 			query := logicPlan.GetQuery()
@@ -1204,11 +1216,13 @@ func TestCTEReuseGroupedWindowInput(t *testing.T) {
 				return
 			}
 			require.Positive(t, countReachableNodeType(query, planpb.Node_WINDOW))
+			sharedWindows := 0
 			var checkProducer func(int32)
 			checkProducer = func(id int32) {
 				node := query.Nodes[id]
-				require.NotEqual(t, planpb.Node_WINDOW, node.NodeType,
-					"window evaluation must stay per consumer")
+				if node.NodeType == planpb.Node_WINDOW {
+					sharedWindows++
+				}
 				for _, child := range node.Children {
 					checkProducer(child)
 				}
@@ -1218,6 +1232,7 @@ func TestCTEReuseGroupedWindowInput(t *testing.T) {
 					checkProducer(id)
 				}
 			}
+			require.Equal(t, test.sharedWindows, sharedWindows)
 		})
 	}
 }
