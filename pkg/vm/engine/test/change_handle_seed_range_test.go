@@ -30,6 +30,7 @@ import (
 	catalog2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	testutil2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/test/testutil"
 )
 
@@ -75,7 +76,7 @@ func TestCollectChangesSeedRangeDeliversInheritedDelete(t *testing.T) {
 
 	schema := catalog2.MockSchemaAll(3, 0)
 	schema.Name = tableName
-	bat := catalog2.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 	defer bat.Close()
 
 	_, _, err := disttaeEngine.CreateDatabaseAndTable(ctx, databaseName, tableName, schema)
@@ -92,7 +93,7 @@ func TestCollectChangesSeedRangeDeliversInheritedDelete(t *testing.T) {
 	}
 	deleteFn := func() {
 		txn, rel := testutil2.GetRelation(t, accountId, taeHandler.GetDB(), databaseName, tableName)
-		require.NoError(t, rel.DeleteByFilter(ctx, handle.NewEQFilter(bat.Vecs[0].Get(0))))
+		require.NoError(t, rel.DeleteByFilter(ctx, handle.NewEQFilter(bat.Vecs[0].GetValue(0))))
 		require.NoError(t, txn.Commit(ctx))
 	}
 	now := func() types.TS { return taeHandler.GetDB().TxnMgr.Now() }

@@ -22,6 +22,8 @@ import (
 	"time"
 
 	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 )
 
 // objectDownload is a whole-object file being written to the disk cache. Readers of the
@@ -37,7 +39,7 @@ type objectDownload struct {
 	complete    bool // every byte of the object was written
 	changed     chan struct{}
 	file        *os.File // closed once the download is retired and no reader holds it
-	readers     int
+	readers     refs.LockedCount
 	onReadsDone []func() // eviction accounting deferred until active readers finish
 	retired     bool
 	served      int64         // bytes readers took from the download before credited
@@ -87,15 +89,14 @@ func (o *objectDownload) acquire() (*os.File, bool) {
 	if o.file == nil || o.retired {
 		return nil, false
 	}
-	o.readers++
+	o.readers.Retain()
 	return o.file, true
 }
 
 func (o *objectDownload) release() {
 	var onReadsDone []func()
 	o.mu.Lock()
-	o.readers--
-	if o.readers == 0 {
+	if o.readers.TryRelease() {
 		onReadsDone = o.onReadsDone
 		o.onReadsDone = nil
 	}
@@ -186,6 +187,7 @@ func (o *objectDownload) estimate(end int64) (int64, time.Duration) {
 // waitFor waits until the bytes before end are written, or until the whole object is when
 // end is negative. It returns the bytes written, and false when they will never cover end.
 func (o *objectDownload) waitFor(ctx context.Context, end int64, timeout time.Duration) (int64, bool) {
+	wait := ReadWaitTrackerFromContext(ctx)
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	for {
@@ -198,11 +200,15 @@ func (o *objectDownload) waitFor(ctx context.Context, end int64, timeout time.Du
 		if ended {
 			return written, false
 		}
+		start := wait.Start()
 		select {
 		case <-changed:
+			wait.Stop(start)
 		case <-ctx.Done():
+			wait.Stop(start)
 			return written, false
 		case <-timer.C:
+			wait.Stop(start)
 			return written, false
 		}
 	}

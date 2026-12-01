@@ -26,7 +26,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
-	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/stretchr/testify/require"
@@ -36,11 +35,7 @@ import (
 // The DROP must finish even if the assigned ISCP executor has not published its
 // runtime yet; the CN fence protects any executor published later.
 func TestIssue29699DropImmediatelyAfterAsyncIndexCreate(t *testing.T) {
-	cluster, err := embed.StartTestCluster(embed.WithCNCount(2))
-	if cluster != nil {
-		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
-	}
-	require.NoError(t, err)
+	cluster := startPrivateMultiCNCluster(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
 	defer cancel()
 	conns := make([]*sql.Conn, 2)
@@ -123,11 +118,7 @@ func (e *observedInternalExecutor) Exec(ctx context.Context, statement string, o
 // Release it only when the competing account-drop transaction rolls back, so
 // the test exercises admission contention without fabricating a SQL error.
 func TestDropAccountDuringAsyncIndexInit(t *testing.T) {
-	cluster, err := embed.StartTestCluster(embed.WithCNCount(2))
-	if cluster != nil {
-		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
-	}
-	require.NoError(t, err)
+	cluster := startPrivateMultiCNCluster(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	open := func(cn int, user string) *sql.DB {
@@ -140,7 +131,7 @@ func TestDropAccountDuringAsyncIndexInit(t *testing.T) {
 		return db
 	}
 	admins := []*sql.DB{open(0, "dump"), open(1, "dump")}
-	_, err = admins[0].ExecContext(ctx, "create account async_drop admin_name='admin' identified by '111'")
+	_, err := admins[0].ExecContext(ctx, "create account async_drop admin_name='admin' identified by '111'")
 	require.NoError(t, err)
 	var accountID uint32
 	require.NoError(t, admins[0].QueryRowContext(ctx, "select account_id from mo_catalog.mo_account where account_name='async_drop'").Scan(&accountID))

@@ -381,6 +381,8 @@ type ViewData struct {
 	SecurityType        string           `json:"security_type,omitempty"`
 	LowerCaseTableNames *int64           `json:"lower_case_table_names,omitempty"`
 	Dependencies        []ViewDependency `json:"dependencies,omitempty"`
+	// Views without this marker retain the released POW error behavior.
+	PowerNullOnNonFinite bool `json:"power_null_on_non_finite,omitempty"`
 	// RequiredProtocolVersion records the minimum protocol needed to bind the
 	// persisted view expression on a local CN. It is a defense-in-depth marker;
 	// cluster admission remains the authoritative old-CN re-entry fence.
@@ -395,6 +397,8 @@ type updateTargetScope struct {
 }
 
 type QueryBuilder struct {
+	dmlRewriteTargets map[*tree.TableName]*dmlTargetRewrite
+	dmlRewriteFilters map[int32]struct{}
 	// mixedDomainCoalesce is set when the statement binds a binary-typed
 	// COALESCE that can return a text value; see coalesce_text_domain.go.
 	mixedDomainCoalesce bool
@@ -404,6 +408,7 @@ type QueryBuilder struct {
 	// DELETE owns these generated scan identities. Optimizer consumers must
 	// revalidate the binding and table after join rewrites.
 	deleteIndexScanTables    map[int32]deleteIndexScan
+	equalityRowBounds        map[*plan.Expr]float64
 	planningInput            *PlanningInput
 	scanBorrows              []scanBorrow
 	borrowResolutionDisabled bool
@@ -552,6 +557,11 @@ type QueryBuilder struct {
 	// Negative AuxIds identify memoized expression sources across every bind
 	// context that can contribute expressions to this query.
 	nextVolatileExprMemoID int32
+	// nextRoutineCallID gives every typed routine expression a plan-local
+	// callsite identity. It is deliberately separate from the SQL body
+	// substitution counter: lowering must not make a callsite depend on the
+	// number of generated parameter markers.
+	nextRoutineCallID uint64
 
 	isPrepareStatement     bool
 	mysqlCompatible        bool
@@ -575,9 +585,10 @@ type QueryBuilder struct {
 	isRestore             bool
 	isRestoreByTs         bool
 	skipStats             bool
-	isInsertIgnore        bool             // INSERT IGNORE: over-length CHAR/VARCHAR writes are truncated instead of rejected
-	isODKU                bool             // INSERT ... ON DUPLICATE KEY UPDATE: retain action provenance
-	deleteNode            map[uint64]int32 //delete node in this query. key is tableId, value is the nodeId of sinkScan node in the delete plan
+	isInsertIgnore        bool // INSERT IGNORE: over-length CHAR/VARCHAR writes are truncated instead of rejected
+	isODKU                bool // INSERT ... ON DUPLICATE KEY UPDATE: retain action provenance
+	deleteSteps           map[deleteSourceKey]int32
+	deleteFKActions       *deleteForeignKeyActions
 
 	// Ordinary LOAD validates real primary keys while retaining the bulk-write plan.
 	checkLoadPrimaryKey bool
@@ -676,6 +687,9 @@ type QueryBuilder struct {
 	irregularMaintObjRef                  *plan.ObjectRef
 	irregularMaintSkipInsert              bool
 	irregularUpdateMaints                 []irregularUpdateMaintenance
+	// These exact filters are attached before late DML shuffle/placement passes.
+	// Finalize their delivery after those passes have made the physical decision.
+	irregularDeleteRuntimeFilters []irregularDeleteRuntimeFilter
 	// queryCreated is set once createQuery has run. Irregular-index
 	// maintenance planned before it is queued for finishIrregularIndexMaintenance.
 	queryCreated bool
@@ -687,12 +701,13 @@ type QueryBuilder struct {
 	// returningFilterPos identifies an optional semantic eligibility selector in
 	// the materialized row image. It filters only the RETURNING reader; mutation
 	// readers continue to consume implicit FK action rows.
-	returningFilterPos int32
-	returningRequested bool
-	returningTableDef  *plan.TableDef
-	returningTableName string
-	returningAlias     string
-	returningColPos    map[string]int32
+	returningFilterPos         int32
+	returningRequested         bool
+	bindingReturningProjection bool
+	returningTableDef          *plan.TableDef
+	returningTableName         string
+	returningAlias             string
+	returningColPos            map[string]int32
 	// updateParentActionStack bounds recursive ON UPDATE actions by the active
 	// physical-table path. Acyclic multi-layer cascades recurse normally; a
 	// cycle is rejected before any mutation step is appended.
@@ -785,14 +800,17 @@ type OptimizerHints struct {
 }
 
 type CTERef struct {
-	isRecursive    bool
-	ast            *tree.CTE
-	maskedCTEs     map[string]bool
-	snapshot       *Snapshot
-	declarationCtx *BindContext
-	occurrences    []cteOccurrence
-	hasNestedRef   bool
-	hasNestedUse   bool
+	// The declaration flag survives classification of a nonrecursive member.
+	declaredRecursive bool
+	isRecursive       bool
+	ast               *tree.CTE
+	blockByName       map[string]*CTERef
+	position          int
+	snapshot          *Snapshot
+	declarationCtx    *BindContext
+	occurrences       []cteOccurrence
+	hasNestedRef      bool
+	hasNestedUse      bool
 }
 
 type cteOccurrence struct {
@@ -813,12 +831,13 @@ type CteBindState struct {
 }
 
 func (state CteBindState) masked(name string) bool {
-	if state.cte == nil {
-		return false
-	} else {
-		_, ok := state.cte.maskedCTEs[name]
-		return ok
+	if ref := state.cte; ref != nil {
+		// Only later declarations from the active member's own WITH block
+		// mask this name, even while binding a nested block.
+		peer := ref.blockByName[name]
+		return peer != nil && peer.position > ref.position
 	}
+	return false
 }
 
 const (
@@ -938,6 +957,8 @@ type BindContext struct {
 	// observes the session's virtual-column value.
 	physicalGeneratedRefs    map[*tree.UnresolvedName]struct{}
 	physicalMySQLSpecialRefs map[*tree.UnresolvedName]struct{}
+	// Only the generated write projection can address policy-pruned columns.
+	dmlPhysicalRefs map[*tree.UnresolvedName]struct{}
 	// Tags whose rows can be NULL-extended by a join in this query block.
 	nullExtendedTags map[int32]bool
 	// The grouping/window rewrite owns this exact generated source. Neither
@@ -1441,10 +1462,13 @@ type Binding struct {
 	db                     string
 	table                  string
 	tableID                uint64
+	caseInsensitiveTable   bool // unaliased relation in a case-insensitive system schema
 	// lower case: used for binding/lookup
 	cols []string
 	// original case: only for SELECT * display, must be same length as cols (or empty)
 	originCols []string
+	// Optional logical order of star expansion over the binding's physical columns.
+	starColumnOrder []int32
 	// headingProvenance carries expression-heading syntax through a derived
 	// table/CTE so SELECT * can retain the original literal spelling. It is
 	// sparse and keyed by column ordinal.
@@ -1465,6 +1489,8 @@ type Binding struct {
 	colIdByName    map[string]int32
 	isClusterTable bool
 	defaults       []string
+
+	dmlStorageColumns map[string]int32
 }
 
 const (

@@ -30,16 +30,17 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	taelogtail "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
 	"github.com/stretchr/testify/require"
 )
@@ -96,7 +97,7 @@ func persistScopedHistoryIndex(
 	sinker := ioutil.NewSinker(-1, taelogtail.TableIDAttrs, taelogtail.TableIDTypes, factory, h.m, h.db.Runtime.Fs,
 		ioutil.WithMemorySizeThreshold(4*1024*1024))
 	defer sinker.Close()
-	bat := batch.NewWithSchema(taelogtail.TableIDAttrs, taelogtail.TableIDTypes, h.m)
+	bat := batch.NewWithTypes(taelogtail.TableIDTypes, h.m)
 	defer bat.Clean(h.m)
 
 	accounts := make([]uint32, 0, objectio.BlockMaxRows)
@@ -167,7 +168,7 @@ func TestScopedChangedTablesRetriesRetiredCheckpointIndex(t *testing.T) {
 	schema := catalog.MockSchema(2, 0)
 	relation, err := testutil.CreateRelation2(ctx, write, database, schema)
 	require.NoError(t, err)
-	rows := catalog.MockBatch(schema, 1)
+	rows := testutils.MockSchemaBatch(schema, 1)
 	defer rows.Close()
 	require.NoError(t, relation.Append(ctx, rows))
 	require.NoError(t, write.Commit(ctx))
@@ -245,7 +246,7 @@ func TestScopedChangedTablesBatchesCheckpointReads(t *testing.T) {
 	name := objectio.BuildObjectName(objectio.NewSegmentid(), 0)
 	writer, err := ioutil.NewBlockWriterNew(fs, name, 0, taelogtail.TableIDSeqnums, false)
 	require.NoError(t, err)
-	bat := batch.NewWithSchema(taelogtail.TableIDAttrs, taelogtail.TableIDTypes, mp)
+	bat := batch.NewWithTypes(taelogtail.TableIDTypes, mp)
 	defer bat.Clean(mp)
 	for i := range objectBlocks {
 		identity := cmd_util.ScopedChangedTable{AccountID: 3, DatabaseID: 4000, TableID: uint64(1000 + i)}
@@ -418,7 +419,7 @@ func TestScopedChangedTablesReadsIncrementalAppendableHistory(t *testing.T) {
 	insertSchema.Name = "append_target"
 	deleteSchema := catalog.MockSchema(2, 0)
 	deleteSchema.Name = "delete_target"
-	rows := catalog.MockBatch(deleteSchema, 1)
+	rows := testutils.MockSchemaBatch(deleteSchema, 1)
 	defer rows.Close()
 
 	create := startScopedChangedTablesTxn(t, h.Handle)
@@ -450,7 +451,7 @@ func TestScopedChangedTablesReadsIncrementalAppendableHistory(t *testing.T) {
 	require.NoError(t, err)
 	deleteRelation, err = database.GetRelationByName(deleteSchema.Name)
 	require.NoError(t, err)
-	filter := handle.NewEQFilter(rows.Vecs[deleteSchema.GetPrimaryKey().Idx].Get(0))
+	filter := handle.NewEQFilter(rows.Vecs[deleteSchema.GetPrimaryKey().Idx].GetValue(0))
 	require.NoError(t, deleteRelation.DeleteByFilter(ctx, filter))
 	require.NoError(t, remove.Commit(ctx))
 	require.True(t, remove.GetMemo().HasTableDataChanges(deleteScope.TableID))
@@ -465,7 +466,7 @@ func TestScopedChangedTablesReadsIncrementalAppendableHistory(t *testing.T) {
 	require.True(t, insertTS.LT(&deleteTS))
 	require.True(t, deleteTS.LE(&coveredTo))
 	require.NotEmpty(t, entry.GetTableIDLocation())
-	ckpReader := taelogtail.NewCKPReader(entry.GetVersion(), entry.GetLocation(), common.CheckpointAllocator, h.db.Runtime.Fs)
+	ckpReader := taelogtail.NewCKPReader(entry.GetVersion(), entry.GetLocation(), engine.CheckpointAllocator, h.db.Runtime.Fs)
 	require.NoError(t, ckpReader.ReadMeta(ctx))
 	var appendableData, appendableTombstone bool
 	require.NoError(t, ckpReader.ForEachRow(ctx, func(

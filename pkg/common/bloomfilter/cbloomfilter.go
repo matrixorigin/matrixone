@@ -24,11 +24,11 @@ import (
 	"fmt"
 	"math"
 	"runtime"
-	"sync/atomic"
 	"unsafe"
 
 	_ "github.com/matrixorigin/matrixone/cgo"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
@@ -36,7 +36,7 @@ import (
 // CBloomFilter is a wrapper around the C implementation of a bloom filter.
 type CBloomFilter struct {
 	ptr    *C.bloomfilter_t
-	refcnt int32
+	refcnt refs.Count
 }
 
 // MAX_K_SEED is the maximum number of hash functions allowed by the C implementation.
@@ -134,6 +134,12 @@ func NewCBloomFilterWithProbability(rowcnt int64, probability float64) *CBloomFi
 	return NewCBloomFilter(uint64(nbit), uint32(k))
 }
 
+func newCBloomFilter(ptr *C.bloomfilter_t) *CBloomFilter {
+	bf := &CBloomFilter{ptr: ptr}
+	bf.refcnt.Store(1)
+	return bf
+}
+
 // NewCBloomFilter creates a new CBloomFilter with a specific number of bits (nbits)
 // and number of hash functions (k).
 func NewCBloomFilter(nbits uint64, k uint32) *CBloomFilter {
@@ -141,7 +147,7 @@ func NewCBloomFilter(nbits uint64, k uint32) *CBloomFilter {
 	if ptr == nil {
 		panic("C.bloomfilter_init: Failed to allocate C.bloomfilter_t")
 	}
-	return &CBloomFilter{ptr: ptr, refcnt: 1}
+	return newCBloomFilter(ptr)
 }
 
 // NewCBloomFilterWithSeed creates a new CBloomFilter with a specific number of bits (nbits),
@@ -151,7 +157,7 @@ func NewCBloomFilterWithSeed(nbits uint64, k uint32, seed uint64) *CBloomFilter 
 	if ptr == nil {
 		panic("C.bloomfilter_init_with_seed: Failed to allocate C.bloomfilter_t")
 	}
-	return &CBloomFilter{ptr: ptr, refcnt: 1}
+	return newCBloomFilter(ptr)
 }
 
 // TryNewCBloomFilterWithSeed is the admitted, optional-allocation variant.
@@ -164,7 +170,7 @@ func TryNewCBloomFilterWithSeed(nbits uint64, k uint32, seed uint64) (*CBloomFil
 	if ptr == nil {
 		return nil, false
 	}
-	return &CBloomFilter{ptr: ptr, refcnt: 1}, true
+	return newCBloomFilter(ptr), true
 }
 
 // TestFixedVectorInto avoids allocating a result per probe batch. The caller
@@ -184,7 +190,7 @@ func (bf *CBloomFilter) Ptr() *C.bloomfilter_t {
 // Free releases the C memory allocated for the bloom filter.
 func (bf *CBloomFilter) Free() {
 	if bf != nil && bf.ptr != nil {
-		if atomic.AddInt32(&bf.refcnt, -1) == 0 {
+		if bf.refcnt.TryRelease() {
 			C.bloomfilter_free(bf.ptr)
 			bf.ptr = nil
 		}
@@ -193,7 +199,7 @@ func (bf *CBloomFilter) Free() {
 
 // Share the CBloomfilter and increment the reference counter
 func (bf *CBloomFilter) SharePointer() *CBloomFilter {
-	atomic.AddInt32(&bf.refcnt, 1)
+	bf.refcnt.Add(1)
 	return bf
 }
 
@@ -296,7 +302,7 @@ func (bf *CBloomFilter) Unmarshal(data []byte) error {
 		return moerr.NewInternalErrorNoCtx("Failed to unmarshal bloomfilter")
 	}
 	bf.ptr = ptr
-	atomic.StoreInt32(&bf.refcnt, 1)
+	bf.refcnt.Store(1)
 	return nil
 }
 

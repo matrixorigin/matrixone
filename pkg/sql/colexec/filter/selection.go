@@ -23,17 +23,18 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
-// selectionState is the filter's selected-batch machinery. A selected output
-// borrows the input's vectors and the filter-owned bitmap; both stay valid
+// selectionState is the filter's selected-batch machinery. A selected output,
+// view, borrows the input's vectors and owns its selection; both stay valid
 // until the next Call.
 type selectionState struct {
 	// output is set by the parent's preparation (vm.SelectionProducer).
-	output   bool
-	rows     bitmap.Bitmap
-	mask     []bool
+	output bool
+	// pred is filter-owned scratch: one predicate's TRUE rows, which the
+	// compacting path gathers by and the selected path ANDs into view's
+	// selection.
+	pred     bitmap.Bitmap
 	physical batch.Batch
 	view     batch.Batch
-	sels     []int64
 }
 
 // AcceptsSelection: the filter evaluates its predicates on a selected input's
@@ -56,10 +57,22 @@ func (filter *Filter) selectionCall(proc *process.Process, input *batch.Batch) (
 	physical := &s.physical
 	physicalRows := physical.RowCount()
 
+	// view's selection and pred are allocated from the filter's pool and
+	// freed in Free.
+	pred := filter.ctr.predBitmap(proc)
+	mp := filter.ctr.mp(proc)
 	// selected == false means every physical row is selected.
+	// rows is view's own selection: a copy of the input's selection, narrowed
+	// below, or built from the first predicate that drops a row.
 	selected := input.HasSelection()
+	rows, err := s.view.OwnSelection(mp, 0)
+	if err != nil {
+		return nil, err
+	}
 	if selected {
-		s.rows.InitWith(input.Selection())
+		if err = rows.InitWith(input.Selection(), mp); err != nil {
+			return nil, err
+		}
 	}
 
 	firstInvocation := !filter.ctr.subjectReuseAdmissionDone
@@ -71,10 +84,11 @@ func (filter *Filter) selectionCall(proc *process.Process, input *batch.Batch) (
 			filter.ctr.executors[staticIndex] = executor
 			filter.ctr.allExecutors[i] = executor
 		}
-		var mask []bool
+		// The executors read the selection through the bitmap; rows outside
+		// it are not evaluated.
+		var mask *bitmap.Bitmap
 		if selected {
-			s.mask = batch.SelectionMaskOf(&s.rows, physicalRows, s.mask)
-			mask = s.mask
+			mask = rows
 		}
 		vec, err := filter.ctr.allExecutors[i].Eval(proc, []*batch.Batch{physical}, mask)
 		if err != nil {
@@ -90,38 +104,40 @@ func (filter *Filter) selectionCall(proc *process.Process, input *batch.Batch) (
 		if filter.IsAssert && i >= len(filter.ctr.runtimeExecutors) {
 			continue
 		}
-		if filter.ctr.bs == nil || !vector.ReuseFunctionFixedTypeParameter[bool](vec, filter.ctr.bs) {
-			filter.ctr.bs = vector.GenerateFunctionFixedTypeParameter[bool](vec)
-		}
-		bs := filter.ctr.bs
-		keep := func(row uint64) bool {
-			if vec.IsConst() {
-				row = 0
+		if vec.IsConst() {
+			// One value for every row: all of them survive or none does.
+			if vec.IsConstNull() || !vector.GetFixedAtNoTypeCheck[bool](vec, 0) {
+				return batch.EmptyBatch, nil
 			}
-			v, null := bs.GetValue(row)
-			return !null && v
+			continue
+		}
+		if vec.Length() < physicalRows {
+			return nil, moerr.NewInternalErrorf(proc.Ctx,
+				"filter condition has %d rows for %d physical rows", vec.Length(), physicalRows)
+		}
+		// The TRUE, non-NULL rows, built a word at a time.
+		values := vector.MustFixedColNoTypeCheck[bool](vec)[:physicalRows]
+		var nulls *bitmap.Bitmap
+		if nsp := vec.GetNulls(); !nsp.IsEmpty() {
+			nulls = nsp.GetBitmap()
 		}
 		if !selected {
-			s.rows.InitWithSize(int64(physicalRows))
-			for row := 0; row < physicalRows; row++ {
-				if keep(uint64(row)) {
-					s.rows.Add(uint64(row))
-				}
+			if err := rows.InitWithBools(values, nulls, mp); err != nil {
+				return nil, err
 			}
-			if s.rows.Count() == physicalRows {
+			if rows.Count() == physicalRows {
 				continue // every row survives; stay unselected
 			}
 			selected = true
 		} else {
-			itr := s.rows.IteratorValue()
-			for itr.HasNext() {
-				row := itr.Next()
-				if !keep(row) {
-					s.rows.Remove(row)
-				}
+			// Rows outside the selection were masked and not evaluated;
+			// the AND drops them whatever their value.
+			if err := pred.InitWithBools(values, nulls, mp); err != nil {
+				return nil, err
 			}
+			rows.And(pred)
 		}
-		if s.rows.IsEmpty() {
+		if rows.IsEmpty() {
 			return batch.EmptyBatch, nil
 		}
 	}
@@ -129,12 +145,12 @@ func (filter *Filter) selectionCall(proc *process.Process, input *batch.Batch) (
 	if !selected {
 		return input, nil
 	}
-	s.view = batch.Batch{}
+	// PhysicalView resets every field a view uses and keeps view's own
+	// selection storage, which rows points into.
 	input.PhysicalView(&s.view)
-	s.view.SetSelection(physicalRows, &s.rows)
+	s.view.SetSelection(rows)
 	if s.output {
 		return &s.view, nil
 	}
-	s.sels = s.view.SelectionRows(s.sels)
-	return filter.ctr.shrinkWithSels(proc, physical, s.sels)
+	return filter.ctr.compactByMask(proc, physical, rows)
 }

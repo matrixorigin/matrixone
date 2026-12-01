@@ -25,7 +25,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 func MakeLoadFunc(
@@ -54,7 +53,7 @@ func MakeLoadFunc(
 		}
 	}
 	return func(
-		ctx context.Context, _ []string, _ *plan.Expr, mp *mpool.MPool, bat *batch.Batch,
+		ctx context.Context, attrs []string, _ *plan.Expr, mp *mpool.MPool, bat *batch.Batch,
 	) (bool, error) {
 		if cursor < len(tail) {
 			if _, err := bat.AppendWithCopy(ctx, mp, tail[cursor]); err != nil {
@@ -64,16 +63,15 @@ func MakeLoadFunc(
 			return false, nil
 		}
 		if reader != nil {
-			return reader.Read(ctx, bat.Attrs, nil, mp, bat)
+			return reader.Read(ctx, attrs, nil, mp, bat)
 		}
 		return true, nil
 	}, releaseFn
 }
 
-func MakeGCWindowBuffer(size int) *containers.OneSchemaBatchBuffer {
-	return containers.NewOneSchemaBatchBuffer(
-		size, ObjectTableAttrs, ObjectTableTypes, false,
-	)
+// MakeGCWindowBuffer returns a buffer of batches of ObjectTableTypes.
+func MakeGCWindowBuffer(size int) *batch.FreeList {
+	return batch.NewFreeListWithLimit(size)
 }
 
 func DeleteObjects(

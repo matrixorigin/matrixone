@@ -26,7 +26,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 )
 
 func newAttributeDef(name string, typ types.Type, isPrimary, isHidden bool) engine.TableDef {
@@ -57,19 +56,19 @@ func ParseEntryList(es []*api.Entry) (any, []*api.Entry, error) {
 			return nil, nil, err
 		}
 		if e.EntryType == api.Entry_Insert {
-			return &CreateDatabaseReq{Bat: bat, Cmds: genCreateDatabases(GenRows(bat))}, es[1:], nil
+			return &CreateDatabaseReq{Bat: bat, Attrs: e.Attrs, Cmds: genCreateDatabases(GenRows(bat))}, es[1:], nil
 		}
-		return &DropDatabaseReq{Bat: bat, Cmds: genDropDatabases(GenRows(bat))}, es[1:], nil
+		return &DropDatabaseReq{Bat: bat, Attrs: e.Attrs, Cmds: genDropDatabases(GenRows(bat))}, es[1:], nil
 	}
 
 	if e.DatabaseId == MO_CATALOG_ID && e.TableId == MO_TABLES_ID {
 		if e.TableName == "alter" {
-			bat, err := batch.ProtoBatchToBatch(e.Bat, nil)
+			bat, err := batch.ViewBinary(e.Bat.Bytes())
 			if err != nil {
 				return nil, nil, err
 			}
 			if bat.RowCount() != 1 {
-				return nil, nil, moerr.NewInternalErrorNoCtxf("bad alter table batch size %s", common.MoBatchToString(bat, 10))
+				return nil, nil, moerr.NewInternalErrorNoCtxf("bad alter table batch size %s", batch.MoBatchToString(bat, 10))
 			}
 			colBat, err := getColumnBatch(es[1])
 
@@ -78,13 +77,17 @@ func ParseEntryList(es []*api.Entry) (any, []*api.Entry, error) {
 			}
 			if e.EntryType == api.Entry_Insert {
 				return &CreateTableReq{
-					TableBat:  bat,
-					ColumnBat: []*batch.Batch{colBat},
+					TableBat:    bat,
+					ColumnBat:   []*batch.Batch{colBat},
+					TableAttrs:  e.Attrs,
+					ColumnAttrs: [][]string{es[1].Attrs},
 				}, es[2:], nil
 			} else {
 				return &DropTableReq{
-					TableBat:  bat,
-					ColumnBat: []*batch.Batch{colBat},
+					TableBat:    bat,
+					ColumnBat:   []*batch.Batch{colBat},
+					TableAttrs:  e.Attrs,
+					ColumnAttrs: [][]string{es[1].Attrs},
 				}, es[2:], nil
 			}
 		}
@@ -101,15 +104,15 @@ func ParseEntryList(es []*api.Entry) (any, []*api.Entry, error) {
 		if e.TableName == MO_COLUMNS_UPDATE {
 			return e, es[1:], nil
 		}
-		bat, _ := batch.ProtoBatchToBatch(e.Bat, nil)
+		bat, _ := batch.ViewBinary(e.Bat.Bytes())
 		batstr := ""
 		if bat != nil {
-			batstr = common.MoBatchToString(bat, 5)
+			batstr = batch.MoBatchToString(bat, 5)
 		}
 		return nil, nil, moerr.NewInternalErrorNoCtxf("bad write format %q, %v, batch %s", e.EntryType, len(es), batstr)
 	}
 	if e.EntryType == api.Entry_Alter {
-		bat, err := batch.ProtoBatchToBatch(e.Bat, nil)
+		bat, err := batch.ViewBinary(e.Bat.Bytes())
 		if err != nil {
 			return nil, nil, err
 		}
@@ -137,106 +140,94 @@ func parseDatabaseEntryBatch(e *api.Entry) (*batch.Batch, error) {
 	default:
 		return nil, moerr.NewInvalidInputNoCtxf("invalid mo_database entry type %d", e.EntryType)
 	}
-	if e.Bat == nil || len(e.Bat.Vecs) != len(attrs) || len(e.Bat.Attrs) != len(attrs) {
+	if len(e.Attrs) != len(attrs) {
 		return nil, moerr.NewInvalidInputNoCtxf("invalid mo_database entry width: expected %d columns", len(attrs))
 	}
 	for i, attr := range attrs {
-		if e.Bat.Attrs[i] != attr {
+		if e.Attrs[i] != attr {
 			return nil, moerr.NewInvalidInputNoCtxf("invalid mo_database entry column %d", i)
 		}
-		// ProtoBatchToBatch decodes types and null bitmaps with unchecked
-		// indexing. Reject malformed DDL vectors before that conversion.
-		vec := &e.Bat.Vecs[i]
-		if types.T(vec.Type.Id) != oids[i] || len(vec.Nsp) != 0 {
-			return nil, moerr.NewInvalidInputNoCtxf("invalid mo_database entry vector %d", i)
-		}
 	}
-	bat, err := batch.ProtoBatchToBatch(e.Bat, nil)
+	// ViewBinary checks the encoding itself: data sizes, varlen offsets and
+	// that every vector holds the row count.
+	bat, err := batch.ViewBinary(e.Bat.Bytes())
 	if err != nil {
 		return nil, err
 	}
-	rows := bat.RowCount()
+	if len(bat.Vecs) != len(attrs) {
+		return nil, moerr.NewInvalidInputNoCtxf("invalid mo_database entry width: expected %d columns", len(attrs))
+	}
 	for i, oid := range oids {
 		vec := bat.Vecs[i]
-		if vec == nil || vec.GetType().Oid != oid || vec.IsConst() || vec.Length() != rows || vec.GetNulls().Any() {
+		if vec.GetType().Oid != oid || vec.IsConst() || vec.GetNulls().Any() {
 			return nil, moerr.NewInvalidInputNoCtxf("invalid mo_database entry vector %d", i)
-		}
-		size := vec.GetType().TypeSize()
-		data := vec.GetData()
-		if size <= 0 || rows > len(data)/size {
-			return nil, moerr.NewInvalidInputNoCtxf("short mo_database entry vector %d", i)
-		}
-		if oid == types.T_varchar {
-			area := vec.GetArea()
-			for row := 0; row < rows; row++ {
-				var value types.Varlena
-				copy(value[:], data[row*size:(row+1)*size])
-				if !value.IsSmall() {
-					offset, length := value.OffsetLen()
-					if uint64(offset)+uint64(length) > uint64(len(area)) {
-						return nil, moerr.NewInvalidInputNoCtxf("invalid mo_database entry value in column %d", i)
-					}
-				}
-			}
 		}
 	}
 	return bat, nil
 }
 
 func parseDeleteTable(es []*api.Entry) (any, []*api.Entry, error) {
-	bat, err := batch.ProtoBatchToBatch(es[0].Bat, nil)
+	bat, err := batch.ViewBinary(es[0].Bat.Bytes())
 	if err != nil {
 		return nil, nil, err
 	}
 	cmds := genDropTables(GenRows(bat))
 	colBatch := make([]*batch.Batch, 0, len(cmds))
+	colAttrs := make([][]string, 0, len(cmds))
 	for i := 0; i < len(cmds); i++ {
 		cbat, err := getColumnBatch(es[i+1])
 		if err != nil {
 			return nil, nil, err
 		}
 		colBatch = append(colBatch, cbat)
+		colAttrs = append(colAttrs, es[i+1].Attrs)
 	}
 	req := &DropTableReq{
-		Cmds:      cmds,
-		TableBat:  bat,
-		ColumnBat: colBatch,
+		Cmds:        cmds,
+		TableBat:    bat,
+		ColumnBat:   colBatch,
+		TableAttrs:  es[0].Attrs,
+		ColumnAttrs: colAttrs,
 	}
 
 	return req, es[len(cmds)+1:], nil
 }
 
 func parseCreateTable(es []*api.Entry) (any, []*api.Entry, error) {
-	bat, err := batch.ProtoBatchToBatch(es[0].Bat, nil)
+	bat, err := batch.ViewBinary(es[0].Bat.Bytes())
 	if err != nil {
 		return nil, nil, err
 	}
 	cmds := genCreateTables(GenRows(bat))
 
 	colBatch := make([]*batch.Batch, 0, len(cmds))
+	colAttrs := make([][]string, 0, len(cmds))
 	for i := 0; i < len(cmds); i++ {
 		cbat, err := collectInsertColBatch(es[i+1], &cmds[i])
 		if err != nil {
 			return nil, nil, err
 		}
 		colBatch = append(colBatch, cbat)
+		colAttrs = append(colAttrs, es[i+1].Attrs)
 	}
 	req := &CreateTableReq{
-		Cmds:      cmds,
-		TableBat:  bat,
-		ColumnBat: colBatch,
+		Cmds:        cmds,
+		TableBat:    bat,
+		ColumnBat:   colBatch,
+		TableAttrs:  es[0].Attrs,
+		ColumnAttrs: colAttrs,
 	}
 
 	return req, es[len(cmds)+1:], nil
 }
 
 func getColumnBatch(e *api.Entry) (*batch.Batch, error) {
-	bat, err := batch.ProtoBatchToBatch(e.Bat, nil)
+	bat, err := batch.ViewBinary(e.Bat.Bytes())
 	if err != nil {
 		return nil, err
 	}
 	if e.DatabaseId != MO_CATALOG_ID || e.TableId != MO_COLUMNS_ID {
-		return nil, moerr.NewInternalErrorNoCtxf("mismatched column batch %v,%v, %s", e.DatabaseId, e.TableId, common.MoBatchToString(bat, 10))
+		return nil, moerr.NewInternalErrorNoCtxf("mismatched column batch %v,%v, %s", e.DatabaseId, e.TableId, batch.MoBatchToString(bat, 10))
 	}
 	return bat, nil
 }
@@ -423,136 +414,11 @@ func GenRows(bat *batch.Batch) [][]any {
 	}
 	for i := 0; i < bat.VectorCount(); i++ {
 		vec := bat.GetVector(int32(i))
-		switch vec.GetType().Oid {
-		case types.T_bool:
-			col := vector.MustFixedColNoTypeCheck[bool](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_bit:
-			col := vector.MustFixedColNoTypeCheck[uint64](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_int8:
-			col := vector.MustFixedColNoTypeCheck[int8](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_int16:
-			col := vector.MustFixedColNoTypeCheck[int16](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_int32:
-			col := vector.MustFixedColNoTypeCheck[int32](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_int64:
-			col := vector.MustFixedColNoTypeCheck[int64](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_uint8:
-			col := vector.MustFixedColNoTypeCheck[uint8](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_uint16:
-			col := vector.MustFixedColNoTypeCheck[uint16](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_uint32:
-			col := vector.MustFixedColNoTypeCheck[uint32](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_uint64:
-			col := vector.MustFixedColNoTypeCheck[uint64](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_float32:
-			col := vector.MustFixedColNoTypeCheck[float32](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_float64:
-			col := vector.MustFixedColNoTypeCheck[float64](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_date:
-			col := vector.MustFixedColNoTypeCheck[types.Date](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_time:
-			col := vector.MustFixedColNoTypeCheck[types.Time](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_datetime:
-			col := vector.MustFixedColNoTypeCheck[types.Datetime](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_timestamp:
-			col := vector.MustFixedColNoTypeCheck[types.Timestamp](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_enum:
-			col := vector.MustFixedColNoTypeCheck[types.Enum](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_decimal64:
-			col := vector.MustFixedColNoTypeCheck[types.Decimal64](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_decimal128:
-			col := vector.MustFixedColNoTypeCheck[types.Decimal128](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_uuid:
-			col := vector.MustFixedColNoTypeCheck[types.Uuid](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_TS:
-			col := vector.MustFixedColNoTypeCheck[types.TS](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_Rowid:
-			col := vector.MustFixedColNoTypeCheck[types.Rowid](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_Blockid:
-			col := vector.MustFixedColNoTypeCheck[types.Blockid](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary, types.T_blob, types.T_json, types.T_text, types.T_datalink, types.T_geometry:
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = vec.GetBytesAt(j)
-			}
-		case types.T_array_float32:
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = vector.GetArrayAt[float32](vec, j)
-			}
-		case types.T_array_float64:
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = vector.GetArrayAt[float64](vec, j)
-			}
-		default:
+		if !vector.SupportsAny(vec.GetType().Oid) {
 			panic(fmt.Sprintf("unspported type: %v", vec.GetType()))
+		}
+		for j := 0; j < vec.Length(); j++ {
+			rows[j][i] = vector.GetAny(vec, j, false)
 		}
 	}
 	return rows

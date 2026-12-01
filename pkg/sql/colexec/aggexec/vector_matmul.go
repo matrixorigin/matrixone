@@ -34,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -341,7 +342,7 @@ type vectorMatmulConfigEntry struct {
 	once sync.Once
 	cfg  *vectorMatmulConfig
 	err  error
-	refs int
+	refs refs.LockedCount
 }
 
 // acquireVectorMatmulConfig returns the parsed configuration of raw for vecType, parsing it
@@ -355,11 +356,11 @@ func acquireVectorMatmulConfig(raw []byte, vecType types.Type) (cfg *vectorMatmu
 		e = &vectorMatmulConfigEntry{}
 		c.m[key] = e
 	}
-	e.refs++
+	e.refs.Retain()
 	c.Unlock()
 	release = func() {
 		c.Lock()
-		if e.refs--; e.refs == 0 && c.m[key] == e {
+		if e.refs.TryRelease() && c.m[key] == e {
 			delete(c.m, key)
 		}
 		c.Unlock()
@@ -436,8 +437,20 @@ func vectorMatmulParseBound(raw []byte, vecType types.Type) (uint64, error) {
 	opSize := uint64(reflect.TypeFor[metric.VecBlockOperand]().Size())
 	bound += uint64(nq) * (64 + 4*uint64(cellSize) + 8*uint64(dim) + opSize + 8)
 	// a margin for the decoder's own allocation; the commit returns what is not retained
-	return 2 * bound, nil
+	bound *= 2
+	if !binaryQueries {
+		// vecblock JSON queries decode through a sonic parser that the first decode after a
+		// garbage collection allocates anew; the format is only known after admission
+		bound += vectorMatmulJSONDecoderScratch
+	}
+	return bound, nil
 }
+
+// vectorMatmulJSONDecoderScratch is one sonic optdec parser: a 1 MiB padded input buffer
+// and a 1 MiB node buffer, with headroom for its small buffers. A parse decodes its JSON
+// texts one at a time, so at most one parser is live, though a garbage collection empties
+// sonic's pool and the next decode allocates a new one (about 2.1 MB measured).
+const vectorMatmulJSONDecoderScratch = 2<<20 + 64<<10
 
 // vectorMatmulJSONRows scans text as a JSON array of arrays without decoding it: it returns
 // the number of rows and calls row, when not nil, with each row's element count, the index
@@ -2174,7 +2187,7 @@ func (exec *vectorMatmulExec) SaveIntermediateResultOfChunk(chunk int, writer io
 	return exec.aggExec.SaveIntermediateResultOfChunk(chunk, writer)
 }
 
-func (exec *vectorMatmulExec) SaveSpillIntermediateRows(chunk int, rows []int32, writer io.Writer) error {
+func (exec *vectorMatmulExec) SaveSpillIntermediateRows(chunk int, rows []int64, writer io.Writer) error {
 	if err := exec.drain(); err != nil {
 		return err
 	}

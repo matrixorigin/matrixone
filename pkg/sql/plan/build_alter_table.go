@@ -33,6 +33,7 @@ import (
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
@@ -121,6 +122,22 @@ func alterCopyKeyPartsValueUnchanged(
 	return true
 }
 
+func alterCopyPartitionKeyValuesUnchanged(old, new *TableDef, sourceColumns map[string]selectExpr) bool {
+	keys := make(map[string]struct{})
+	for _, def := range old.GetPartition().GetPartitionDefs() {
+		collectPartitionExprColumnNames(def.GetDef(), old, keys)
+	}
+	if len(keys) == 0 {
+		return false
+	}
+	for key := range keys {
+		if !alterCopyKeyPartsValueUnchanged(old, new, []string{key}, sourceColumns) {
+			return false
+		}
+	}
+	return true
+}
+
 func alterCopyKeyColumnValueUnchanged(oldCol, newCol *ColDef) bool {
 	if oldCol == nil || newCol == nil {
 		return false
@@ -140,7 +157,8 @@ func alterCopyKeyColumnValueUnchanged(oldCol, newCol *ColDef) bool {
 		oldTyp.Width == newTyp.Width &&
 		oldTyp.Scale == newTyp.Scale &&
 		oldTyp.Table == newTyp.Table &&
-		oldTyp.Enumvalues == newTyp.Enumvalues
+		oldTyp.Enumvalues == newTyp.Enumvalues &&
+		oldTyp.NumericAttributes == newTyp.NumericAttributes
 }
 
 func tableHasAutoIncrementColumn(tableDef *TableDef) bool {
@@ -530,16 +548,30 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, bindings a
 	// schema clauses. Validate them only against the final source-to-target
 	// replay, never against a reordered intermediate column slice. The same
 	// replay will preserve their bound identity in the internal CREATE.
-	var checkReplay *persistedDDLReplay
+	var replay *persistedDDLReplay
 	for _, check := range copyTableDef.Checks {
-		if !containsLegacyCRC32(check.GetCheck()) {
+		replayErr := retainedCheckReplayError(ctx, check)
+		if replayErr == nil {
 			continue
 		}
-		if checkReplay == nil {
-			checkReplay = ddlReplayForTable(WithPersistedDDLReplay(ctx, tableDef, copyTableDef), copyTableDef.Name)
+		if replay == nil {
+			replay = ddlReplayForTable(WithPersistedDDLReplay(ctx, tableDef, copyTableDef), copyTableDef.Name)
 		}
-		if checkReplay == nil || checkReplay.checks[strings.ToLower(check.Name)] == nil {
-			return nil, moerr.NewNotSupported(ctx, "changing a legacy CRC32 JSON check constraint requires an explicit table rebuild")
+		if replay == nil || replay.checks[strings.ToLower(check.Name)] == nil {
+			return nil, replayErr
+		}
+	}
+
+	for _, col := range copyTableDef.Cols {
+		if !retainedGeneratedPower(col) {
+			continue
+		}
+		if replay == nil {
+			replay = ddlReplayForTable(WithPersistedDDLReplay(ctx, tableDef, copyTableDef), copyTableDef.Name)
+		}
+		if replay == nil || replay.columns[strings.ToLower(col.Name)] == nil ||
+			replay.columns[strings.ToLower(col.Name)].generated == nil {
+			return nil, retainedGeneratedPowerReplayError(ctx, col.Name)
 		}
 	}
 
@@ -631,14 +663,25 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, bindings a
 		return nil, err
 	}
 
-	createTmpDdl, _, err := constructCreateTableSQL(
+	var createTmpDdl string
+	createDisplaySql, _, err := constructCreateTableSQL(
 		cctx, copyTableDef, snapshot, true, nil, true, nil,
 		false, "", // Internal SQL is parsed in ordinary mode.
+		&createTmpDdl, nil, nil,
 	)
 	if err != nil {
 		return nil, err
 	}
 
+	// createTmpDdl is the executable replay spelling: the SHOW CREATE display
+	// string can carry index spellings the parser cannot replay (SPATIAL KEY),
+	// so the internal temporary CREATE must take the replay form instead.
+	// Envelope-backed external tables render a valid CREATE on the formatter's
+	// early success return without a separate replay spelling; retain that
+	// returned DDL there so the copy never consumes an empty CREATE.
+	if createTmpDdl == "" {
+		createTmpDdl = createDisplaySql
+	}
 	alterTablePlan.CreateTmpTableSql = createTmpDdl
 	alterTablePlan.AffectedCols = affectedCols
 
@@ -650,28 +693,24 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, bindings a
 	}
 
 	opt.SkipIndexesCopy = make(map[string]bool)
-	for _, idxCol := range tableDef.Indexes {
-		if len(affectedIndexes) > 0 {
-			// the only way to has non-empty affectedIndexes is by calling affectedAllIdxCols()
-			// AffectedCols has all Columns and AffectedIndexes has all indexes
-			if slices.Index(affectedIndexes, idxCol.IndexName) == -1 {
-				opt.SkipIndexesCopy[idxCol.IndexName] = true
-			}
-		} else {
-			// affectedIndexes is empty
-			if slices.Index(affectedCols, idxCol.IndexName) == -1 {
-				opt.SkipIndexesCopy[idxCol.IndexName] = true
-			}
-		}
+	partitionKeysUnchanged := !features.IsPartitioned(tableDef.FeatureFlag) ||
+		!slices.ContainsFunc(tableDef.Indexes, func(index *IndexDef) bool {
+			return catalog.IsMasterIndexAlgo(index.IndexAlgo)
+		}) ||
+		alterCopyPartitionKeyValuesUnchanged(tableDef, copyTableDef, alterTableCtx.alterColMap)
+	affected := affectedCols
+	if len(affectedIndexes) > 0 {
+		affected = affectedIndexes
 	}
-	// DROP INDEX followed by ADD INDEX in the same COPY ALTER creates a new
-	// logical index even when the catalog name is reused. Override the normal
-	// affected-column calculation for those identities so both copy-side
-	// maintenance and cloneUnaffectedIndexes rebuild them instead of reusing
-	// the old hidden index table.
-	for _, idxCol := range tableDef.Indexes {
-		if _, ok := rebuildIndexNames[indexNameKey(idxCol.IndexName)]; ok {
-			opt.SkipIndexesCopy[idxCol.IndexName] = false
+	for _, index := range tableDef.Indexes {
+		// DROP INDEX followed by ADD INDEX creates a new logical index
+		// even when the name is reused.
+		_, recreated := rebuildIndexNames[indexNameKey(index.IndexName)]
+		if recreated || !partitionKeysUnchanged && catalog.IsMasterIndexAlgo(index.IndexAlgo) {
+			continue
+		}
+		if !slices.Contains(affected, index.IndexName) {
+			opt.SkipIndexesCopy[index.IndexName] = true
 		}
 	}
 
@@ -1182,26 +1221,17 @@ func AlterCopyAffectedForeignKeyColumns(
 				"cannot resolve ALTER COPY target column %q for source column %q",
 				mappedCol.Name, originalCol.Name)
 		}
-		// A direct source column can itself be an FK endpoint. The generated
-		// dependency closure below is intentionally broader because it drives
-		// index invalidation; this map must use the narrower FK value-change
-		// predicate so safe widening and metadata-only edits remain legal.
-		if alterCopyForeignKeyColumnMayChangeValues(originalCol.Typ, copyCol.Typ) {
-			affected[originalCol.ColId] = originalCol.Name
-		}
+		keyValuesMayChange := alterCopyForeignKeyColumnMayChangeValues(originalCol.Typ, copyCol.Typ)
 		generatedDefinitionChanged := alterCopyGeneratedDefinitionMayChangeValues(
 			originalCol.GeneratedCol, copyCol.GeneratedCol,
 		)
-		if generatedDefinitionChanged {
-			// The modified generated column itself may be an FK endpoint, and
-			// its dependents may also be recomputed by the copy INSERT.
-			seeds[originalCol.Name] = struct{}{}
-			if (originalCol.GeneratedCol != nil && originalCol.GeneratedCol.IsStored) ||
-				(copyCol.GeneratedCol != nil && copyCol.GeneratedCol.IsStored) {
-				affected[originalCol.ColId] = originalCol.Name
-			}
+		if keyValuesMayChange || (generatedDefinitionChanged &&
+			(originalCol.GeneratedCol.GetIsStored() || copyCol.GeneratedCol.GetIsStored())) {
+			affected[originalCol.ColId] = originalCol.Name
 		}
-		if alterCopyColumnTypeMayChangeValues(originalCol.Typ, copyCol.Typ) {
+		// Capacity widening can preserve a direct key while changing the
+		// inferred type and result of a dependent generated expression.
+		if keyValuesMayChange || originalCol.Typ.Width != copyCol.Typ.Width || generatedDefinitionChanged {
 			seeds[originalCol.Name] = struct{}{}
 		}
 	}
@@ -1236,20 +1266,16 @@ func AlterCopyAffectedForeignKeyColumns(
 	return affected, nil
 }
 
-// alterCopyForeignKeyColumnMayChangeValues classifies a direct source
-// conversion for FK validation. It deliberately differs from the broader
-// generated-dependency predicate: a proven capacity widening does not change
-// an existing endpoint value and must not turn a historically legal ALTER into
-// a blanket rejection. Scale, collation/padding, enum metadata, and all
-// narrowing or cross-type conversions remain conservative. A positive source
-// width is required before a capacity widening can be proven; zero/negative
-// legacy widths are intentionally treated as unknown.
+// alterCopyForeignKeyColumnMayChangeValues tests whether COPY can change a key's
+// value or comparison semantics. DECIMAL signedness affects assignment, while
+// ZEROFILL on an already unsigned column changes only its display.
 func alterCopyForeignKeyColumnMayChangeValues(source, target Type) bool {
 	if source.Id != target.Id ||
 		source.Scale != target.Scale ||
 		source.Enumvalues != target.Enumvalues ||
 		source.Charset != target.Charset ||
-		source.PadSpace != target.PadSpace {
+		source.PadSpace != target.PadSpace ||
+		isAttributedDecimalPlanType(source) != isAttributedDecimalPlanType(target) {
 		return true
 	}
 	if source.Width == target.Width {
@@ -1290,15 +1316,6 @@ func alterCopyGeneratedDefinitionMayChangeValues(source, target *plan.GeneratedC
 	// unchanged, so fail closed and validate the live FK endpoints.
 	return source.OriginString == "" || target.OriginString == "" ||
 		source.OriginString != target.OriginString
-}
-
-func alterCopyColumnTypeMayChangeValues(source, target Type) bool {
-	return source.Id != target.Id ||
-		source.Width != target.Width ||
-		source.Scale != target.Scale ||
-		source.Enumvalues != target.Enumvalues ||
-		source.Charset != target.Charset ||
-		source.PadSpace != target.PadSpace
 }
 
 func appendAlterGeneratedDependents(
@@ -1433,6 +1450,7 @@ func droppedFkNames(specs []tree.AlterTableOption) map[string]bool {
 
 func buildCopyTableDef(ctx context.Context, tableDef *TableDef) (*TableDef, error) {
 	replicaTableDef := DeepCopyTableDef(tableDef, true)
+	replicaTableDef.FeatureFlag &^= features.SchemaEvolved
 
 	id, err := uuid.NewV7()
 	if err != nil {

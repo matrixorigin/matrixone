@@ -18,9 +18,9 @@ import (
 	"bytes"
 	"unsafe"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -186,11 +186,11 @@ func (ctr *container) cacheBatch(
 	src *batch.Batch,
 ) (*batch.Batch, error) {
 	if ctr.i == len(ctr.freeBats) {
-		if err := ctr.admitCachedBatch(proc, len(src.Vecs), len(src.Attrs)); err != nil {
+		if err := ctr.admitCachedBatch(proc, len(src.Vecs)); err != nil {
 			return nil, err
 		}
 	}
-	var insertedRows []int64
+	var insertedRows *bitmap.Bitmap
 	if ctr.hashTable != nil && !src.Last() && !src.IsEmpty() {
 		var err error
 		insertedRows, err = ctr.filterInsertedRows(proc, src, analyzer)
@@ -211,13 +211,11 @@ func (ctr *container) filterInsertedRows(
 	proc *process.Process,
 	src *batch.Batch,
 	analyzer process.Analyzer,
-) ([]int64, error) {
+) (*bitmap.Bitmap, error) {
 	count := src.RowCount()
-	rows, err := colexec.GrowSetOperationSlice(ctr.insertedRows, count, proc.Mp(), &ctr.allocation)
-	if err != nil {
+	if err := ctr.insertedRows.InitWithSize(int64(count), proc.Mp()); err != nil {
 		return nil, err
 	}
-	ctr.insertedRows = rows[:0]
 	itr := ctr.iterator
 	oldSize := ctr.hashTable.Size()
 	for i := 0; i < count; i += hashmap.UnitLimit {
@@ -234,19 +232,19 @@ func (ctr *container) filterInsertedRows(
 		for j, value := range values {
 			if value > nextGroup {
 				nextGroup++
-				ctr.insertedRows = append(ctr.insertedRows, int64(i+j))
+				ctr.insertedRows.Add(uint64(i + j))
 			}
 		}
 	}
 	if allocated := ctr.hashTable.Size() - oldSize; allocated > 0 {
 		analyzer.Alloc(allocated)
 	}
-	return ctr.insertedRows, nil
+	return &ctr.insertedRows, nil
 }
 
 func (ctr *container) cacheRecursiveBatch(proc *process.Process) (*batch.Batch, error) {
 	if ctr.i == len(ctr.freeBats) {
-		if err := ctr.admitCachedBatch(proc, 1, 1); err != nil {
+		if err := ctr.admitCachedBatch(proc, 1); err != nil {
 			return nil, err
 		}
 	}
@@ -283,8 +281,8 @@ func (ctr *container) cacheRecursiveBatch(proc *process.Process) (*batch.Batch, 
 // freeBats retains every cached batch until Reset. Charge its headers plus
 // the two pointer directories at the same lifetime, including append growth
 // and the fixed recursive marker payload.
-func (ctr *container) admitCachedBatch(proc *process.Process, vectors, attrs int) error {
-	size := uint64(unsafe.Sizeof(batch.Batch{})) + uint64(vectors)*uint64(unsafe.Sizeof(vector.Vector{})+unsafe.Sizeof((*vector.Vector)(nil))) + uint64(attrs)*16 + 128
+func (ctr *container) admitCachedBatch(proc *process.Process, vectors int) error {
+	size := uint64(unsafe.Sizeof(batch.Batch{})) + uint64(vectors)*uint64(unsafe.Sizeof(vector.Vector{})+unsafe.Sizeof((*vector.Vector)(nil))) + 128
 	return ctr.directories.ReserveMetadata(proc, size)
 }
 
@@ -308,9 +306,6 @@ func (ctr *container) bindMemory(proc *process.Process) error {
 
 func makeRecursiveBatch(proc *process.Process) (*batch.Batch, error) {
 	b := batch.NewWithSize(1)
-	b.Attrs = []string{
-		"recursive_col",
-	}
 	b.SetVector(0, vector.NewVec(types.T_varchar.ToType(), proc.Mp()))
 	if err := fillRecursiveBatch(proc, b); err != nil {
 		b.Clean(proc.Mp())
@@ -323,7 +318,6 @@ func fillRecursiveBatch(proc *process.Process, b *batch.Batch) error {
 	if err := vector.AppendBytes(b.GetVector(0), []byte("check recursive status"), false, proc.GetMPool()); err != nil {
 		return err
 	}
-	b.Attrs = append(b.Attrs[:0], "recursive_col")
 	b.ShuffleIDX = 0
 	batch.SetLength(b, 1)
 	b.SetLast()

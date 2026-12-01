@@ -722,7 +722,7 @@ func TestHasNewVersionInRange(t *testing.T) {
 		nil,
 	)
 	analyzer := process.NewTempAnalyzer()
-	bat := batch.New(nil)
+	bat := batch.NewWithSize(0)
 
 	changed, err := hasNewVersionInRange(proc, rel, analyzer, 1, eng, nil, 0, -1, timestamp.Timestamp{}, timestamp.Timestamp{}, nil)
 	require.NoError(t, err)
@@ -765,10 +765,6 @@ func TestLockWithRetryReturnsBackendErrorWhenDeadlineExceededStopsBoundedRetry(t
 		[]byte("txn1"),
 		lock.LockOptions{},
 		txnOp,
-		nil,
-		nil,
-		LockOptions{},
-		types.Type{},
 	)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrBackendCannotConnect))
 	require.Less(t, time.Since(start), 200*time.Millisecond)
@@ -799,10 +795,6 @@ func TestLockWithRetryReturnsBackendErrorWhenCanceledContextStopsBoundedRetry(t 
 		[]byte("txn1"),
 		lock.LockOptions{},
 		txnOp,
-		nil,
-		nil,
-		LockOptions{},
-		types.Type{},
 	)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrBackendCannotConnect))
 	require.Less(t, time.Since(start), 200*time.Millisecond)
@@ -837,10 +829,6 @@ func TestLockWithRetryReturnsBackendErrorWhenContextCanceledDuringRetryWait(t *t
 		[]byte("txn1"),
 		lock.LockOptions{},
 		txnOp,
-		nil,
-		nil,
-		LockOptions{},
-		types.Type{},
 	)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrBackendCannotConnect))
 	require.Less(t, time.Since(start), defaultWaitTimeOnRetryLock)
@@ -889,10 +877,6 @@ func TestLockWithRetryStopsWhenBackendRetryBudgetExceeded(t *testing.T) {
 		[]byte("txn1"),
 		lock.LockOptions{},
 		txnOp,
-		nil,
-		nil,
-		LockOptions{},
-		types.Type{},
 	)
 	elapsed := time.Since(start)
 	require.ErrorIs(t, err, expectedErr)
@@ -940,10 +924,6 @@ func TestLockWithRetryDoesNotResetBackendRetryBudgetAfterBindChange(t *testing.T
 		[]byte("txn1"),
 		lock.LockOptions{},
 		txnOp,
-		nil,
-		nil,
-		LockOptions{},
-		types.Type{},
 	)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockTableBindChanged))
 	require.Less(t, time.Since(start), oldWait)
@@ -989,10 +969,6 @@ func TestLockWithRetryStopsWhenRollingRestartRetryBudgetExceeded(t *testing.T) {
 		[]byte("txn1"),
 		lock.LockOptions{},
 		txnOp,
-		nil,
-		nil,
-		LockOptions{},
-		types.Type{},
 	)
 	require.ErrorIs(t, err, expectedErr)
 	require.Less(t, time.Since(start), oldWait)
@@ -1033,10 +1009,6 @@ func TestLockWithRetryDoesNotRetryBackendErrorWhenLockTableAlreadyHeld(t *testin
 		[]byte("txn1"),
 		lock.LockOptions{},
 		txnOp,
-		nil,
-		nil,
-		LockOptions{},
-		types.Type{},
 	)
 	require.ErrorIs(t, err, expectedErr)
 	require.Less(t, time.Since(start), defaultWaitTimeOnRetryLock)
@@ -1060,7 +1032,7 @@ func TestLockWithRetryStopsAfterBindChangedThenDrainRejection(t *testing.T) {
 			Return(lock.Result{}, expected),
 	)
 	_, err := lockWithRetry(ctx, lockSvc, 1, nil, []byte("txn1"), lock.LockOptions{},
-		txnOp, nil, nil, LockOptions{}, types.Type{})
+		txnOp)
 	require.ErrorIs(t, err, expected)
 }
 
@@ -1077,7 +1049,7 @@ func TestLockWithRetryBindChangeHonorsCancellation(t *testing.T) {
 			return lock.Result{}, expected
 		}).Times(1)
 	_, err := lockWithRetry(ctx, lockSvc, 1, nil, []byte("txn1"), lock.LockOptions{},
-		txnOp, nil, nil, LockOptions{}, types.Type{})
+		txnOp)
 	// Bounded retry preserves the bind failure for the existing txn rollback path.
 	require.ErrorIs(t, err, expected)
 }
@@ -1118,10 +1090,6 @@ func TestLockWithRetryRetriesBindChangedInExplicitUserTxnBeforeLockHeld(t *testi
 		[]byte("txn1"),
 		lock.LockOptions{},
 		txnOp,
-		nil,
-		nil,
-		LockOptions{},
-		types.Type{},
 	)
 	require.NoError(t, err)
 	require.Equal(t, expected, result)
@@ -1163,10 +1131,6 @@ func TestLockWithRetryRetriesBindChangedInBeginTxnBeforeLockHeld(t *testing.T) {
 		[]byte("txn1"),
 		lock.LockOptions{},
 		txnOp,
-		nil,
-		nil,
-		LockOptions{},
-		types.Type{},
 	)
 	require.NoError(t, err)
 	require.Equal(t, expected, result)
@@ -1208,10 +1172,6 @@ func TestLockWithRetryRetriesBindChangedInAutocommitTxn(t *testing.T) {
 		[]byte("txn1"),
 		lock.LockOptions{},
 		txnOp,
-		nil,
-		nil,
-		LockOptions{},
-		types.Type{},
 	)
 	require.NoError(t, err)
 	require.Equal(t, expected, result)
@@ -1249,10 +1209,6 @@ func TestLockWithRetryDoesNotRetryBindChangedWhenLockTableAlreadyHeld(t *testing
 		[]byte("txn1"),
 		lock.LockOptions{},
 		txnOp,
-		nil,
-		nil,
-		LockOptions{},
-		types.Type{},
 	)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockTableBindChanged))
 	require.Less(t, time.Since(start), defaultWaitTimeOnRetryLock)
@@ -1301,10 +1257,6 @@ func TestLockWithRetryStopsWhenBindChangedRetryBudgetExceeded(t *testing.T) {
 		[]byte("txn1"),
 		lock.LockOptions{},
 		txnOp,
-		nil,
-		nil,
-		LockOptions{},
-		types.Type{},
 	)
 	elapsed := time.Since(start)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockTableBindChanged))
@@ -1430,10 +1382,6 @@ func TestLockWithRetryFailsFastWhenBackendRetryBudgetDisabled(t *testing.T) {
 		[]byte("txn1"),
 		lock.LockOptions{},
 		txnOp,
-		nil,
-		nil,
-		LockOptions{},
-		types.Type{},
 	)
 	require.ErrorIs(t, err, expectedErr)
 	require.Less(t, time.Since(start), defaultWaitTimeOnRetryLock)
@@ -1470,82 +1418,23 @@ func TestLockWithRetryRetriesInsideLoopAndReturnsSecondResult(t *testing.T) {
 		[]byte("txn1"),
 		lock.LockOptions{},
 		txnOp,
-		nil,
-		nil,
-		LockOptions{},
-		types.Type{},
 	)
 	require.NoError(t, err)
 	require.Equal(t, expected, result)
 	require.GreaterOrEqual(t, time.Since(start), defaultWaitTimeOnRetryLock)
 }
 
-func TestLockWithRetryPreservesUpgradeAcrossBindRetry(t *testing.T) {
-	forceLockRetryMemoryPressure(t, lockRetryMemoryPressureNormal)
-	oldWait := defaultWaitTimeOnRetryLock
-	defaultWaitTimeOnRetryLock = 0
-	t.Cleanup(func() { defaultWaitTimeOnRetryLock = oldWait })
+func TestLockWithRetryReturnsCapacityError(t *testing.T) {
+	lockSvc := mock_lock.NewMockLockService(gomock.NewController(t))
+	ctx := t.Context()
+	txnID := []byte("txn")
+	rows := [][]byte{{3}}
+	options := lock.LockOptions{Mode: lock.LockMode_Shared}
+	capacityErr := moerr.NewLockCapacityExceededNoCtx()
+	lockSvc.EXPECT().Lock(ctx, uint64(1), rows, txnID, options).Return(lock.Result{}, capacityErr)
 
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	lockSvc := mock_lock.NewMockLockService(ctrl)
-	txnOp := mock_frontend.NewMockTxnOperator(ctrl)
-	txnOp.EXPECT().Txn().Return(txnpb.TxnMeta{ID: []byte("txn1")}).AnyTimes()
-
-	ctx := context.Background()
-	rows := [][]byte{{1}, {2}}
-	tableRows := [][]byte{{0}, {255}}
-	rowOptions := lock.LockOptions{Mode: lock.LockMode_Shared}
-	tableOptions := rowOptions
-	tableOptions.Granularity = lock.Granularity_Range
-	needUpgrade := moerr.NewLockNeedUpgradeNoCtx()
-	bindChanged := moerr.NewLockTableBindChangedNoCtx()
-	expected := lock.Result{NewLockAdd: true}
-
-	gomock.InOrder(
-		lockSvc.EXPECT().
-			Lock(ctx, uint64(1), rows, []byte("txn1"), rowOptions).
-			Return(lock.Result{}, needUpgrade),
-		lockSvc.EXPECT().
-			Lock(ctx, uint64(1), tableRows, []byte("txn1"), tableOptions).
-			Return(lock.Result{}, bindChanged),
-		txnOp.EXPECT().HasLockTable(uint64(1)).Return(false),
-		lockSvc.EXPECT().
-			Lock(ctx, uint64(1), rows, []byte("txn1"), rowOptions).
-			Return(lock.Result{}, needUpgrade),
-		lockSvc.EXPECT().
-			Lock(ctx, uint64(1), tableRows, []byte("txn1"), tableOptions).
-			Return(expected, nil),
-	)
-
-	fetch := func(
-		_ *vector.Vector,
-		_ *types.Packer,
-		_ types.Type,
-		_ int,
-		lockTable bool,
-		_ RowsFilter,
-		_ []int32,
-	) (bool, [][]byte, lock.Granularity) {
-		require.True(t, lockTable)
-		return true, tableRows, lock.Granularity_Range
-	}
-
-	result, err := lockWithRetry(
-		ctx,
-		lockSvc,
-		1,
-		rows,
-		[]byte("txn1"),
-		rowOptions,
-		txnOp,
-		fetch,
-		nil,
-		LockOptions{},
-		types.Type{},
-	)
-	require.NoError(t, err)
-	require.Equal(t, expected, result)
+	_, err := lockWithRetry(ctx, lockSvc, 1, rows, txnID, options, nil)
+	require.ErrorIs(t, err, capacityErr)
 }
 
 func TestLockWithRetryKeepsSuccessfulResultAfterContextCanceled(t *testing.T) {
@@ -1574,10 +1463,6 @@ func TestLockWithRetryKeepsSuccessfulResultAfterContextCanceled(t *testing.T) {
 		[]byte("txn1"),
 		lock.LockOptions{},
 		txnOp,
-		nil,
-		nil,
-		LockOptions{},
-		types.Type{},
 	)
 	require.NoError(t, err)
 }
@@ -1609,10 +1494,6 @@ func TestLockWithRetryKeepsNonRetryableErrorAfterContextCanceled(t *testing.T) {
 		[]byte("txn1"),
 		lock.LockOptions{},
 		txnOp,
-		nil,
-		nil,
-		LockOptions{},
-		types.Type{},
 	)
 	require.ErrorIs(t, err, expectedErr)
 }

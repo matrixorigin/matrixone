@@ -38,7 +38,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -251,7 +250,7 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 			"FIND_TABLE deleteTableError",
 			zap.String("bat", stringifySlice(res.Batches, func(a any) string {
 				bat := a.(*batch.Batch)
-				return common.MoBatchToString(bat, 10)
+				return batch.MoBatchToString(bat, 10)
 			})),
 			zap.String("sql", sql),
 			zap.String("txn", db.op.Txn().DebugString()),
@@ -309,7 +308,7 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 			}
 			if _, err := txn.WriteBatch(
 				DELETE, note, catalog.System_Account, catalog.MO_CATALOG_ID, catalog.MO_TABLES_ID,
-				catalog.MO_CATALOG, catalog.MO_TABLES, bat, txn.tnStores[0]); err != nil {
+				catalog.MO_CATALOG, catalog.MO_TABLES, bat, catalog.DropTableTupleAttrs, txn.tnStores[0]); err != nil {
 				return err
 			}
 		}
@@ -343,7 +342,7 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 			}
 			if _, err = txn.WriteBatch(
 				DELETE, note, catalog.System_Account, catalog.MO_CATALOG_ID, catalog.MO_COLUMNS_ID,
-				catalog.MO_CATALOG, catalog.MO_COLUMNS, bat, txn.tnStores[0]); err != nil {
+				catalog.MO_CATALOG, catalog.MO_COLUMNS, bat, catalog.DropColumnTuplesAttrs, txn.tnStores[0]); err != nil {
 				return err
 			}
 		}
@@ -496,7 +495,7 @@ func (db *txnDatabase) createWithID(
 				tbl.version = defVal.Version
 			}
 		}
-		tbl.extraInfo.NextColSeqnum = uint32(len(cols) - 1 /*rowid doesn't occupy seqnum*/)
+		tbl.extraInfo.NextColSeqnum = max(tbl.extraInfo.NextColSeqnum, uint32(len(cols)-1))
 		if tbl.extraInfo.BlockMaxRows == 0 {
 			tbl.extraInfo.BlockMaxRows = options.DefaultBlockMaxRows
 		}
@@ -507,9 +506,12 @@ func (db *txnDatabase) createWithID(
 		tbl.primaryIdx = -1
 		tbl.primarySeqnum = -1
 		for i, col := range cols {
+			if col.Name != catalog.Row_ID {
+				tbl.extraInfo.NextColSeqnum = max(tbl.extraInfo.NextColSeqnum, uint32(col.Seqnum)+1)
+			}
 			if col.ConstraintType == catalog.SystemColPKConstraint {
 				tbl.primaryIdx = i
-				tbl.primarySeqnum = i
+				tbl.primarySeqnum = int(col.Seqnum)
 			}
 		}
 
@@ -567,7 +569,7 @@ func (db *txnDatabase) createWithID(
 			note = noteForAlterIns(tbl.tableId, tbl.tableName)
 		}
 		_, err = txn.WriteBatch(INSERT, note, catalog.System_Account, catalog.MO_CATALOG_ID, catalog.MO_TABLES_ID,
-			catalog.MO_CATALOG, catalog.MO_TABLES, bat, txn.tnStores[0])
+			catalog.MO_CATALOG, catalog.MO_TABLES, bat, catalog.MoTablesSchema, txn.tnStores[0])
 		if err != nil {
 			return err
 		}
@@ -587,7 +589,7 @@ func (db *txnDatabase) createWithID(
 		}
 		_, err = txn.WriteBatch(
 			INSERT, note, catalog.System_Account, catalog.MO_CATALOG_ID, catalog.MO_COLUMNS_ID,
-			catalog.MO_CATALOG, catalog.MO_COLUMNS, bat, txn.tnStores[0])
+			catalog.MO_CATALOG, catalog.MO_COLUMNS, bat, catalog.MoColumnsSchema, txn.tnStores[0])
 		if err != nil {
 			return err
 		}
@@ -760,7 +762,7 @@ func (db *txnDatabase) syncLogicalIdIndexInsert(
 	note := fmt.Sprintf("sync logical_id index insert %d", logicalId)
 	_, err = txn.WriteBatch(
 		INSERT, note, catalog.System_Account, catalog.MO_CATALOG_ID, catalog.MO_TABLES_LOGICAL_ID_INDEX_ID,
-		catalog.MO_CATALOG, catalog.MO_TABLES_LOGICAL_ID_INDEX_TABLE_NAME, bat, txn.tnStores[0])
+		catalog.MO_CATALOG, catalog.MO_TABLES_LOGICAL_ID_INDEX_TABLE_NAME, bat, catalog.LogicalIdIndexInsertAttrs, txn.tnStores[0])
 	return err
 }
 
@@ -807,7 +809,7 @@ func (db *txnDatabase) syncLogicalIdIndexDelete(
 		note := fmt.Sprintf("sync logical_id index delete %d", logicalId)
 		if _, err = txn.WriteBatch(
 			DELETE, note, catalog.System_Account, catalog.MO_CATALOG_ID, catalog.MO_TABLES_LOGICAL_ID_INDEX_ID,
-			catalog.MO_CATALOG, catalog.MO_TABLES_LOGICAL_ID_INDEX_TABLE_NAME, bat, txn.tnStores[0]); err != nil {
+			catalog.MO_CATALOG, catalog.MO_TABLES_LOGICAL_ID_INDEX_TABLE_NAME, bat, catalog.LogicalIdIndexDeleteAttrs, txn.tnStores[0]); err != nil {
 			return err
 		}
 	}

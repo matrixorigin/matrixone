@@ -887,7 +887,8 @@ func (mp *MysqlProtocolImpl) SendPrepareResponse(ctx context.Context, stmt *Prep
 	columns := getPreparedResultColumns(stmt, sessionTxnHaveDDL(mp.GetSession()))
 	directIntegerLengths := directIntegerResultLengths(stmt.PrepareStmt, columns)
 	numColumns := len(columns)
-	if _, showColumns := stmt.PrepareStmt.(*tree.ShowColumns); showColumns {
+	switch stmt.PrepareStmt.(type) {
+	case *tree.ShowColumns, *tree.ShowCollation:
 		stmt.ColDefData, err = makeStatementColumnDefData(ctx, mp, stmt.PrepareStmt, columns)
 		if err != nil {
 			return err
@@ -1086,6 +1087,9 @@ func (mp *MysqlProtocolImpl) ParseExecuteData(ctx context.Context, proc *process
 		// need more room than any earlier one, and is otherwise reused.
 		stmt.params.CleanOnlyData()
 		stmt.params.SetLength(numParams)
+		// A NULL only sets its bit: clear every row so none keeps an earlier
+		// execution's value, which may point past the emptied area.
+		clear(vector.MustFixedColNoTypeCheck[types.Varlena](stmt.params))
 
 		// get paramters and set value to session variables
 		for i := 0; i < numParams; i++ {

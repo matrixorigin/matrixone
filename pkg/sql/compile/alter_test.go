@@ -329,17 +329,39 @@ func TestRoleRuleRenameAdmissionProtocol(t *testing.T) {
 	})
 }
 
-func TestAlterCopySQLAtLineageSnapshot(t *testing.T) {
+func TestAlterCopySourceRead(t *testing.T) {
 	const sql = "insert into copy select * from source"
-	require.Equal(t, sql, alterCopySQLAtLineageSnapshot(sql, alterDataBranchLineagePlan{}))
-	require.Equal(t, sql, alterCopySQLAtLineageSnapshot(sql, alterDataBranchLineagePlan{
-		enabled: true,
-		cloneTS: 123,
+	snapshot := timestamp.Timestamp{PhysicalTime: 124, LogicalTime: 1}
+	for _, tc := range []struct {
+		name string
+		plan alterDataBranchLineagePlan
+		sql  string
+		ts   types.TS
+	}{
+		{name: "ordinary source", sql: sql, ts: types.BuildTS(124, 1)},
+		{name: "lineage with workspace history", plan: alterDataBranchLineagePlan{
+			enabled: true, cloneTS: 123,
+		}, sql: sql, ts: types.BuildTS(124, 1)},
+		{name: "fixed historical source", plan: alterDataBranchLineagePlan{
+			enabled: true, fixedCopyTS: true, cloneTS: 123,
+		}, sql: sql + " {MO_TS = 123}", ts: types.BuildTS(123, 0)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			readSQL, readTS := alterCopySourceRead(sql, tc.plan, snapshot)
+			require.Equal(t, tc.sql, readSQL)
+			require.Equal(t, tc.ts, readTS)
+		})
+	}
+}
+
+func TestAlterCopyValidationTS(t *testing.T) {
+	readTS := types.BuildTS(124, 1)
+	require.Equal(t, readTS, alterCopyValidationTS(readTS, alterDataBranchLineagePlan{cloneTS: 123}))
+	require.Equal(t, types.BuildTS(123, 0), alterCopyValidationTS(readTS, alterDataBranchLineagePlan{
+		enabled: true, cloneTS: 123,
 	}))
-	require.Equal(t, sql+" {MO_TS = 123}", alterCopySQLAtLineageSnapshot(sql, alterDataBranchLineagePlan{
-		enabled:     true,
-		fixedCopyTS: true,
-		cloneTS:     123,
+	require.Equal(t, readTS, alterCopyValidationTS(readTS, alterDataBranchLineagePlan{
+		enabled: true, cloneTS: 125,
 	}))
 }
 
@@ -477,18 +499,42 @@ func TestAlterTableHasLatestHistoricalBranchSourceUsesFreshUnlockedProbe(t *test
 	require.Equal(t, []string{snapshotSQL}, spyExec.executedSQLs)
 }
 
-func TestAlterDataBranchLineageMetadata(t *testing.T) {
+func TestAlterAndTruncateDataBranchLineageMetadata(t *testing.T) {
 	dag := databranchutils.NewBranchReclaimDag([]databranchutils.DataBranchMetadata{
-		{TableID: 2, PTableID: 1, Creator: 9, Level: "table", TableDeleted: false},
+		{TableID: 2, PTableID: 1, Creator: 9, Level: "table"},
+		{TableID: 3, PTableID: 2, Creator: 9, Level: "alter:table"},
+		{TableID: 4, PTableID: 3, Creator: 9, Level: "truncate:table"},
+		{TableID: 5, PTableID: 1, Creator: 0, Level: "truncate"},
 	})
+	for _, tc := range []struct {
+		oldID   uint64
+		clear   bool
+		creator uint32
+		level   string
+	}{
+		{1, false, catalog.System_Account, "alter"},
+		{1, true, catalog.System_Account, "truncate"},
+		{2, false, 9, "alter:table"},
+		{2, true, 9, "truncate:table"},
+		{3, true, 9, "truncate:table"},
+		{4, false, 9, "alter:table"},
+		{4, true, 9, "truncate:table"},
+		{5, false, catalog.System_Account, "alter"},
+		{5, true, catalog.System_Account, "truncate"},
+	} {
+		t.Run(fmt.Sprintf("id=%d/clear=%t", tc.oldID, tc.clear), func(t *testing.T) {
+			creator, level := alterDataBranchLineageMetadata(dag, tc.oldID, tc.clear)
+			require.Equal(t, tc.creator, creator)
+			require.Equal(t, tc.level, level)
+		})
+	}
 
-	creator, level := alterDataBranchLineageMetadata(dag, 2)
-	require.Equal(t, uint32(9), creator)
-	require.Equal(t, "alter:table", level)
-
-	creator, level = alterDataBranchLineageMetadata(dag, 1)
-	require.Equal(t, uint32(catalog.System_Account), creator)
-	require.Equal(t, "alter", level)
+	require.NoError(t, validateActiveBranchDeleteRows(t.Context(), &databranchutils.BranchDeleteTarget{
+		TableIDs: []uint64{4}, Database: "db", Table: "branch",
+	}, dag))
+	require.ErrorContains(t, validateActiveBranchDeleteRows(t.Context(), &databranchutils.BranchDeleteTarget{
+		TableIDs: []uint64{5}, Database: "db", Table: "root",
+	}, dag), "not an active branch table")
 }
 
 func TestValidateAlterDataBranchLineageTxn(t *testing.T) {
@@ -3975,8 +4021,11 @@ func TestLockAlterCopySourceRetryContracts(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		optimistic    bool
+		rc            bool
+		temporary     bool
 		tableErr      error
 		relationErr   error
+		wantRetry     bool
 		wantLockCalls []string
 	}{
 		{
@@ -3986,11 +4035,33 @@ func TestLockAlterCopySourceRetryContracts(t *testing.T) {
 		{
 			name:          "catalog table retry is reported as definition change",
 			tableErr:      moerr.NewTxnNeedRetryNoCtx(),
+			wantRetry:     true,
 			wantLockCalls: []string{"database", "table", "relation"},
 		},
 		{
 			name:          "physical table retry is reported as definition change",
 			relationErr:   moerr.NewTxnNeedRetryNoCtx(),
+			wantRetry:     true,
+			wantLockCalls: []string{"database", "table", "relation"},
+		},
+		{
+			name:          "persistent RC source opts into refresh",
+			rc:            true,
+			wantLockCalls: []string{"database", "table", "refresh relation"},
+		},
+		{
+			name:          "persistent RC definition retry stays terminal",
+			rc:            true,
+			relationErr:   moerr.NewTxnNeedRetryWithDefChangedNoCtx(),
+			wantRetry:     true,
+			wantLockCalls: []string{"database", "table", "refresh relation"},
+		},
+		{
+			name:          "temporary RC source keeps pre-copy retry",
+			rc:            true,
+			temporary:     true,
+			relationErr:   moerr.NewTxnNeedRetryNoCtx(),
+			wantRetry:     true,
 			wantLockCalls: []string{"database", "table", "relation"},
 		},
 	} {
@@ -4002,9 +4073,13 @@ func TestLockAlterCopySourceRetryContracts(t *testing.T) {
 			if tc.optimistic {
 				txnMode = txn.TxnMode_Optimistic
 			}
+			isolation := txn.TxnIsolation_SI
+			if tc.rc {
+				isolation = txn.TxnIsolation_RC
+			}
 			txnOperator.EXPECT().Txn().Return(txn.TxnMeta{
 				Mode:      txnMode,
-				Isolation: txn.TxnIsolation_SI,
+				Isolation: isolation,
 			}).AnyTimes()
 			c.proc.Base.TxnOperator = txnOperator
 
@@ -4024,18 +4099,24 @@ func TestLockAlterCopySourceRetryContracts(t *testing.T) {
 					return tc.relationErr
 				},
 			)
+			stubs.Stub(&lockTableForSnapshotRefresh,
+				func(context.Context, engine.Engine, *process.Process, engine.Relation, string, bool) error {
+					lockCalls = append(lockCalls, "refresh relation")
+					return tc.relationErr
+				},
+			)
 			t.Cleanup(stubs.Reset)
 
-			qry := &plan2.AlterTable{TableDef: &plan.TableDef{Name: "dept"}}
+			qry := &plan2.AlterTable{TableDef: &plan.TableDef{Name: "dept", IsTemporary: tc.temporary}}
 			err := c.lockAlterCopySource(
 				mock_frontend.NewMockDatabase(ctrl), "test", "dept",
 				mock_frontend.NewMockRelation(ctrl), qry,
 			)
 
-			if tc.optimistic {
-				require.NoError(t, err)
+			if tc.wantRetry {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
 			} else {
-				require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged))
+				require.NoError(t, err)
 			}
 			require.Equal(t, tc.wantLockCalls, lockCalls)
 		})
@@ -4237,9 +4318,6 @@ func TestCloneUnaffectedIndexesRetriesWhenSourceIndexDisappears(t *testing.T) {
 	}
 	sourceDef := &plan.TableDef{Name: "dept", Indexes: []*plan.IndexDef{indexDef}}
 	copyDef := &plan.TableDef{Name: "dept_copy", Indexes: []*plan.IndexDef{indexDef}}
-	copyRel := mock_frontend.NewMockRelation(ctrl)
-	copyRel.EXPECT().GetTableDef(gomock.Any()).Return(copyDef)
-
 	db := mock_frontend.NewMockDatabase(ctrl)
 	db.EXPECT().Relation(gomock.Any(), indexDef.IndexTableName, nil).
 		Return(nil, moerr.NewNoSuchTable(c.proc.Ctx, "test", indexDef.IndexTableName))
@@ -4247,7 +4325,7 @@ func TestCloneUnaffectedIndexesRetriesWhenSourceIndexDisappears(t *testing.T) {
 	eng.EXPECT().Database(gomock.Any(), "test", gomock.Any()).Return(db, nil)
 
 	err := cloneUnaffectedIndexes(
-		c, "test", map[string]bool{"ix": true}, nil, copyRel, sourceDef, nil,
+		c, "test", map[string]bool{"ix": true}, nil, sourceDef, copyDef, nil,
 	)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged))
 }
@@ -4257,7 +4335,7 @@ func TestAlterCopySkipsSourceChangesForRelationCreatedInCurrentTxn(t *testing.T)
 	compile := &Compile{proc: proc}
 	rel := &alterCopyCreatedInCurrentTxnRelation{}
 
-	changed, err := compile.alterCopySourceChangedSinceCopy(rel, 123456789)
+	changed, err := compile.alterCopySourceChangedSinceCopy(rel, types.BuildTS(123456789, 0))
 	require.NoError(t, err)
 	require.False(t, changed)
 	require.False(t, rel.sourceCommitTSCalled)
@@ -4268,7 +4346,7 @@ func TestAlterCopyChecksCommittedChangesDespiteTransactionLocalWrites(t *testing
 	compile := &Compile{proc: proc}
 	rel := &alterCopyTransactionLocalWritesRelation{}
 
-	changed, err := compile.alterCopySourceChangedSinceCopy(rel, 123456789)
+	changed, err := compile.alterCopySourceChangedSinceCopy(rel, types.BuildTS(123456789, 0))
 	require.NoError(t, err)
 	require.True(t, changed)
 	require.True(t, rel.sourceCommitTSCalled)
@@ -4290,6 +4368,65 @@ func TestAlterCopyCreateOptionsDisablesNestedCreateLock(t *testing.T) {
 func TestAlterCopyStatementOptionsDisableNestedStatementLock(t *testing.T) {
 	require.True(t, alterCopyStatementOption(nil).DisableLock())
 	require.True(t, alterCopyStatementOption(&plan2.AlterCopyOpt{}).DisableLock())
+
+	cloneOnly := &plan2.AlterCopyOpt{SkipIndexesCopy: map[string]bool{"idx": true}}
+	require.Same(t, cloneOnly, alterCopyStatementOption(cloneOnly).AlterCopyDedupOpt())
+}
+
+func TestAlterCopyIndexOptionsUseMaterializedMasterKeyEncoding(t *testing.T) {
+	source := &plan2.TableDef{
+		TblId:         10,
+		Version:       3,
+		Cols:          []*plan2.ColDef{{Name: "a", Seqnum: 4}, {Name: "b", Seqnum: 6}},
+		Name2ColIndex: map[string]int32{"a": 0, "b": 1},
+		Indexes: []*plan2.IndexDef{
+			{IndexName: "stable", IndexAlgo: catalog.MOIndexMasterAlgo.ToString(), Parts: []string{"a"}},
+			{IndexName: "shifted", IndexAlgo: catalog.MOIndexMasterAlgo.ToString(), Parts: []string{"a", "b"}},
+			{IndexName: "ordinary", IndexAlgo: catalog.MoIndexDefaultAlgo.ToString(), Parts: []string{"b"}},
+		},
+	}
+	replica := &plan2.TableDef{
+		Cols:          []*plan2.ColDef{{Name: "a", Seqnum: 4}, {Name: "b", Seqnum: 1}},
+		Name2ColIndex: source.Name2ColIndex,
+	}
+	opt := &plan2.AlterCopyOpt{
+		SkipIndexesCopy: map[string]bool{"stable": true, "shifted": true, "ordinary": true},
+	}
+	reads := 0
+	getSourceDef := func(context.Context) *plan2.TableDef {
+		reads++
+		return source
+	}
+	ordinary := &plan2.AlterCopyOpt{SkipIndexesCopy: map[string]bool{"ordinary": true}}
+	unchanged, err := alterCopyIndexOptions(t.Context(), ordinary, source, source, getSourceDef, nil, true)
+	require.NoError(t, err)
+	require.Same(t, ordinary, unchanged)
+	require.Zero(t, reads)
+
+	unchanged, err = alterCopyIndexOptions(t.Context(), opt, source, source, getSourceDef, nil, true)
+	require.NoError(t, err)
+	require.Same(t, opt, unchanged)
+	require.Equal(t, 1, reads)
+
+	effective, err := alterCopyIndexOptions(t.Context(), opt, source, replica, getSourceDef, nil, true)
+	require.NoError(t, err)
+	require.Equal(t, map[string]bool{"stable": true, "ordinary": true}, effective.SkipIndexesCopy)
+	require.True(t, opt.SkipIndexesCopy["shifted"], "the next replica attempt must start with the original options")
+
+	// A matching parent does not certify the encoded keys in a physical child.
+	parts := []alterCopyPartition{{source: replica, replica: source}}
+	effective, err = alterCopyIndexOptions(t.Context(), opt, source, source, getSourceDef, parts, true)
+	require.NoError(t, err)
+	require.Equal(t, map[string]bool{"stable": true, "ordinary": true}, effective.SkipIndexesCopy)
+
+	parts[0].replica = replica
+	_, err = alterCopyIndexOptions(t.Context(), opt, source, source, getSourceDef, parts, true)
+	require.ErrorContains(t, err, "different column sequence numbers in partition")
+
+	stale := *source
+	stale.Version--
+	_, err = alterCopyIndexOptions(t.Context(), opt, &stale, replica, getSourceDef, nil, true)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
 }
 
 func TestCompileInternalStatementOptionInheritsDisableLock(t *testing.T) {
@@ -4302,33 +4439,35 @@ func TestCompileInternalStatementOptionInheritsDisableLock(t *testing.T) {
 
 func TestAlterCopySourceChangedSinceCopyUsesSourceCommitTS(t *testing.T) {
 	compile := &Compile{proc: testutil.NewProcess(t)}
-	cases := []struct {
+	copyTS := types.BuildTS(123456789, 1)
+	for _, tc := range []struct {
 		name      string
-		sourceTS  func(types.TS) types.TS
+		sourceTS  types.TS
 		want      bool
 		wantError bool
 	}{
-		{name: "unchanged", sourceTS: func(ts types.TS) types.TS { return ts }},
-		{name: "changed", sourceTS: func(ts types.TS) types.TS { return ts.Next() }, want: true},
+		{name: "same physical time already copied", sourceTS: types.BuildTS(123456789, 0)},
+		{name: "inclusive read boundary", sourceTS: copyTS},
+		{name: "later logical commit", sourceTS: copyTS.Next(), want: true},
 		{name: "provider failure", wantError: true},
-	}
-	for _, testCase := range cases {
-		t.Run(testCase.name, func(t *testing.T) {
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			rel := &alterCopySourceCommitTSRelation{
 				sourceCommitTS: func(_ context.Context, mustExceed types.TS) (types.TS, error) {
-					if testCase.sourceTS == nil {
+					require.Equal(t, copyTS, mustExceed)
+					if tc.wantError {
 						return types.TS{}, errors.New("source timestamp unavailable")
 					}
-					return testCase.sourceTS(mustExceed), nil
+					return tc.sourceTS, nil
 				},
 			}
-			changed, err := compile.alterCopySourceChangedSinceCopy(rel, 123456789)
-			if testCase.wantError {
+			changed, err := compile.alterCopySourceChangedSinceCopy(rel, copyTS)
+			if tc.wantError {
 				require.Error(t, err)
 				return
 			}
 			require.NoError(t, err)
-			require.Equal(t, testCase.want, changed)
+			require.Equal(t, tc.want, changed)
 		})
 	}
 }
@@ -4339,7 +4478,7 @@ func TestAlterCopySourceChangedSinceCopyFailsClosedWithoutProvider(t *testing.T)
 	compile := &Compile{proc: testutil.NewProcess(t)}
 
 	_, err := compile.alterCopySourceChangedSinceCopy(
-		mock_frontend.NewMockRelation(ctrl), 123456789,
+		mock_frontend.NewMockRelation(ctrl), types.BuildTS(123456789, 0),
 	)
 	require.ErrorContains(t, err, "does not support source commit timestamp validation")
 }
@@ -4558,6 +4697,9 @@ func TestScopeAlterTableCopyInsertTmpDataPipelineFlush(t *testing.T) {
 			originRel.EXPECT().CopyTableDef(gomock.Any()).Return(liveTableDef).Times(1)
 
 			copyRel := mock_frontend.NewMockRelation(ctrl)
+			if !tc.stale && tc.createErr == nil {
+				copyRel.EXPECT().GetTableDef(gomock.Any()).Return(copyTableDef)
+			}
 
 			mockDb := mock_frontend.NewMockDatabase(ctrl)
 			mockDb.EXPECT().Relation(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
@@ -4645,11 +4787,7 @@ func TestScopeAlterTableCopyInsertTmpDataPipelineFlush(t *testing.T) {
 			}
 			assert.NotEqual(t, true, proc.Ctx.Value(ioutil.PipelineFlushKey))
 
-			if tc.skipPkDedup {
-				require.Same(t, alterTable.Options, spyExec.insertOption.AlterCopyDedupOpt())
-			} else {
-				require.Nil(t, spyExec.insertOption.AlterCopyDedupOpt())
-			}
+			require.Same(t, alterTable.Options, spyExec.insertOption.AlterCopyDedupOpt())
 		})
 	}
 }
@@ -4876,7 +5014,7 @@ func TestScopeAlterTableCopyPrecheckPrimaryKeyThenSkipDedup(t *testing.T) {
 		Return(plan.DeepCopyTableDef(tableDef, true)).Times(1)
 
 	copyRel := mock_frontend.NewMockRelation(ctrl)
-	copyRel.EXPECT().CopyTableDef(gomock.Any()).Return(copyTableDef).AnyTimes()
+	copyRel.EXPECT().GetTableDef(gomock.Any()).Return(copyTableDef)
 
 	mockDb := mock_frontend.NewMockDatabase(ctrl)
 	mockDb.EXPECT().Relation(gomock.Any(), "dept", gomock.Any()).Return(originRel, nil).AnyTimes()
@@ -5163,7 +5301,7 @@ func TestCompactExpiredAlterDataBranchLineage(t *testing.T) {
 			wantDeletes: true,
 			wantSQLSuffix: []string{
 				"delete from mo_catalog.mo_snapshots where kind = 'branch' and sname in ('__mo_branch_2')",
-				"delete from mo_catalog.mo_branch_metadata where table_id in (2) and (level = 'alter' or level like 'alter:%')",
+				"delete from mo_catalog.mo_branch_metadata where table_id in (2) and (level = 'alter' or level like 'alter:%' or level = 'truncate' or level like 'truncate:%')",
 			},
 		},
 		{
@@ -5510,9 +5648,9 @@ func TestDataBranchLineageGCExecutorMakesDurableProgressAcrossRuns(t *testing.T)
 		metadataDeletes = append(metadataDeletes, sqls[13])
 	}
 	require.Equal(t, []string{
-		"delete from mo_catalog.mo_branch_metadata where table_id in (1,2) and (level = 'alter' or level like 'alter:%')",
-		"delete from mo_catalog.mo_branch_metadata where table_id in (3,4) and (level = 'alter' or level like 'alter:%')",
-		"delete from mo_catalog.mo_branch_metadata where table_id in (5) and (level = 'alter' or level like 'alter:%')",
+		"delete from mo_catalog.mo_branch_metadata where table_id in (1,2) and (level = 'alter' or level like 'alter:%' or level = 'truncate' or level like 'truncate:%')",
+		"delete from mo_catalog.mo_branch_metadata where table_id in (3,4) and (level = 'alter' or level like 'alter:%' or level = 'truncate' or level like 'truncate:%')",
+		"delete from mo_catalog.mo_branch_metadata where table_id in (5) and (level = 'alter' or level like 'alter:%' or level = 'truncate' or level like 'truncate:%')",
 	}, metadataDeletes)
 }
 

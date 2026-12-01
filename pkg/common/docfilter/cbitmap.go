@@ -22,11 +22,11 @@ import "C"
 
 import (
 	"runtime"
-	"sync/atomic"
 	"unsafe"
 
 	_ "github.com/matrixorigin/matrixone/cgo"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
 
@@ -97,8 +97,14 @@ func buildTaggedIntegerFilter(v *vector.Vector) ([]byte, error) {
 // the fastest exact filter for dense, bounded integer doc_ids.
 type CbitmapFilter struct {
 	ptr           unsafe.Pointer
-	refcnt        int32
+	refcnt        refs.Count
 	memoryRelease func()
+}
+
+func newCbitmapFilter(ptr unsafe.Pointer, release func()) *CbitmapFilter {
+	f := &CbitmapFilter{ptr: ptr, memoryRelease: release}
+	f.refcnt.Store(1)
+	return f
 }
 
 func cbitmapSerializeMode(f unsafe.Pointer, tagged bool) ([]byte, error) {
@@ -268,7 +274,7 @@ func NewCbitmapFilter(data []byte) (*CbitmapFilter, error) {
 	if ptr == nil {
 		return nil, moerr.NewInternalErrorNoCtx("cbitmap: deserialize failed")
 	}
-	return &CbitmapFilter{ptr: ptr, refcnt: 1}, nil
+	return newCbitmapFilter(ptr, nil), nil
 }
 
 // Test reports whether the raw fixed bytes of a single doc_id are present.
@@ -305,7 +311,7 @@ func (f *CbitmapFilter) Valid() bool {
 // SharePointer increments the refcount and returns the same filter, so each
 // parallel reader holds a share and the C bitset is freed exactly once.
 func (f *CbitmapFilter) SharePointer() *CbitmapFilter {
-	atomic.AddInt32(&f.refcnt, 1)
+	f.refcnt.Add(1)
 	return f
 }
 
@@ -317,7 +323,7 @@ func (f *CbitmapFilter) Share() MembershipFilter {
 // Free drops one reference; the C bitset is released when the last is freed.
 func (f *CbitmapFilter) Free() {
 	if f != nil && f.ptr != nil {
-		if atomic.AddInt32(&f.refcnt, -1) == 0 {
+		if f.refcnt.TryRelease() {
 			C.mo_cbitmap_free(f.ptr)
 			f.ptr = nil
 			if f.memoryRelease != nil {

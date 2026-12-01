@@ -23,16 +23,16 @@ import (
 	"slices"
 	"time"
 
+	"github.com/docker/go-units"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/compute"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 )
 
 var (
 	DefaultLayerZeroOpts = &LayerZeroOpts{
 		LowerSelectSize: 0,
-		UpperSelectSize: common.DefaultMinOsizeQualifiedBytes,
+		UpperSelectSize: options.DefaultMinOsizeQualifiedBytes,
 		LowerSelectRows: 0,
 		UpperSelectRows: math.MaxUint32,
 		// time:	1	2	3	4	5	6	7	8	9	10	11	12	13	14	15	16	17	18	19	20
@@ -191,7 +191,7 @@ func (s *LayerZeroStats) String() string {
 	return fmt.Sprintf(
 		"Count: %d, AvgSize: %v, AvgRows: %d, OSizeDist: %v, Tolerance: %d",
 		s.Count,
-		common.HumanReadableBytes(s.AvgSize),
+		units.BytesSize(float64(s.AvgSize)),
 		s.AvgRows,
 		s.HistoSize,
 		s.Tolerance,
@@ -271,25 +271,25 @@ func GatherLayerZeroMergeTasks(ctx context.Context,
 	}
 
 	if stats.Tolerance < stats.Count ||
-		stats.AvgSize*stats.Count > common.DefaultMaxOsizeObjBytes {
+		stats.AvgSize*stats.Count > options.DefaultMaxOsizeObjBytes {
 		var note string
 		if stats.Tolerance < stats.Count {
 			note = fmt.Sprintf(NoteByTolerance, stats.Tolerance)
 		} else {
 			note = fmt.Sprintf(
 				NoteBySize,
-				common.HumanReadableBytes(stats.AvgSize*stats.Count),
+				units.BytesSize(float64(stats.AvgSize*stats.Count)),
 			)
 		}
 		objs := make([]*objectio.ObjectStats, 0, stats.Count)
 		typ := objList[0].SortKeyZoneMap().GetType()
 		scale := objList[0].SortKeyZoneMap().GetScale()
 		if typ != types.T_any {
+			compare := types.RawComparator(typ)
 			slices.SortFunc(objList, func(a, b *objectio.ObjectStats) int {
-				return compute.Compare(
+				return compare(
 					a.SortKeyZoneMap().GetMinBuf(),
 					b.SortKeyZoneMap().GetMinBuf(),
-					typ,
 					scale,
 					scale,
 				)

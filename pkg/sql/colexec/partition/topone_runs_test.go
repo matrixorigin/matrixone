@@ -22,7 +22,6 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
-	"github.com/matrixorigin/matrixone/pkg/compare"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -454,30 +453,25 @@ func TestPartitionTopOneRunsFloatAndConstantPeers(t *testing.T) {
 	}
 }
 
-// Embed an alias so the delegated interface does not collide with Compare.
-type topOneOrderCompare = compare.Compare
-
-type topOneWorkCompare struct {
-	topOneOrderCompare
-	vectors                    [2]*vector.Vector
+// topOneWork counts the comparisons of a one-key Top-N against the retained
+// winner and between input rows.
+type topOneWork struct {
 	retained, input, longPairs int
 }
 
-func (c *topOneWorkCompare) Set(i int, vec *vector.Vector) {
-	c.vectors[i] = vec
-	c.topOneOrderCompare.Set(i, vec)
-}
-
-func (c *topOneWorkCompare) Compare(i, j int, left, right int64) int {
-	if j == 0 {
-		c.retained++
-	} else {
-		c.input++
+func (w *topOneWork) observe(ctr *topNContainer) {
+	compare := ctr.compares[0]
+	ctr.compares[0] = func(a vector.SQLColumn, i int64, b vector.SQLColumn, j int64) int {
+		if b.Vector() == ctr.retainedKeys.Vecs[0] {
+			w.retained++
+		} else {
+			w.input++
+		}
+		if len(a.Vector().GetBytesAt(int(i))) > 4096 && len(b.Vector().GetBytesAt(int(j))) > 4096 {
+			w.longPairs++
+		}
+		return compare(a, i, b, j)
 	}
-	if len(c.vectors[i].GetBytesAt(int(left))) > 4096 && len(c.vectors[j].GetBytesAt(int(right))) > 4096 {
-		c.longPairs++
-	}
-	return c.topOneOrderCompare.Compare(i, j, left, right)
 }
 
 func TestPartitionTopOneRunsRetainedBaseline(t *testing.T) {
@@ -508,16 +502,16 @@ func TestPartitionTopOneRunsRetainedBaseline(t *testing.T) {
 			child.WithBatchs([]*batch.Batch{topOneStringRunBatch(t, proc, []string{tc.retained}, 0)})
 			child.WithBatchs([]*batch.Batch{topOneStringRunBatch(t, proc, tc.incoming, 1)})
 			require.NoError(t, arg.Prepare(proc))
-			cmp := &topOneWorkCompare{topOneOrderCompare: arg.top.compares[0]}
-			arg.top.compares[0] = cmp
+			var work topOneWork
+			work.observe(arg.top)
 			result, err := arg.Call(proc)
 			require.NoError(t, err)
 			require.NotNil(t, result.Batch)
 			require.Equal(t, 1, result.Batch.RowCount())
 			require.Equal(t, tc.winner, vector.GetFixedAtWithTypeCheck[int64](result.Batch.Vecs[2], 0))
-			require.Zero(t, cmp.longPairs, "losers must use the retained winner as their baseline")
-			require.Equal(t, tc.retainedComparisons, cmp.retained)
-			require.Equal(t, tc.inputComparisons, cmp.input)
+			require.Zero(t, work.longPairs, "losers must use the retained winner as their baseline")
+			require.Equal(t, tc.retainedComparisons, work.retained)
+			require.Equal(t, tc.inputComparisons, work.input)
 			result, err = arg.Call(proc)
 			require.NoError(t, err)
 			require.True(t, result.Batch == nil || result.Status == vm.ExecStop)
@@ -543,4 +537,32 @@ func topOneStringRunBatch(t testing.TB, proc *process.Process, keys []string, fi
 	}
 	bat.SetRowCount(len(keys))
 	return bat
+}
+
+// Compacting a retained key column replaces its vector; later comparisons must
+// read the new one.
+func TestPartitionTopNComparesCompactedKeys(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	defer func() { require.Zero(t, proc.Mp().CurrNB()) }()
+	defer proc.Free()
+	child := colexec.NewMockOperator()
+	defer child.Free(proc, false, nil)
+	arg := newTopNArgument(3)
+	defer arg.Free(proc, false, nil)
+	arg.OrderBySpecs = arg.OrderBySpecs[:2]
+	arg.OrderBySpecs[1].Expr = topNCol(1, types.T_varchar)
+	arg.OrderBySpecs[1].Flag = 0
+	arg.AppendChild(child)
+	const rows = 200
+	keys := make([]string, rows)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("%04d", rows-i) + strings.Repeat("z", 4096)
+	}
+	child.WithBatchs([]*batch.Batch{topOneStringRunBatch(t, proc, keys, 0)})
+	require.NoError(t, arg.Prepare(proc))
+	result, err := arg.Call(proc)
+	require.NoError(t, err)
+	require.Equal(t, []int64{rows - 1, rows - 2, rows - 3},
+		vector.MustFixedColWithTypeCheck[int64](result.Batch.Vecs[2]))
+	require.Less(t, len(arg.top.retainedKeys.Vecs[0].GetArea()), rows*4096, "keys were compacted")
 }

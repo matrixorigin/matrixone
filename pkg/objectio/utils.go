@@ -21,6 +21,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/util"
@@ -180,6 +181,30 @@ func ConstructRowidColumnTo(
 	return
 }
 
+// ConstructRowidColumnToWithMask appends the rowids of the rows set in mask,
+// in row order.
+func ConstructRowidColumnToWithMask(
+	vec *vector.Vector,
+	id *Blockid,
+	mask *bitmap.Bitmap,
+	mp *mpool.MPool,
+) (err error) {
+	if err = vec.PreExtend(mask.Count(), mp); err != nil {
+		return
+	}
+	itr := mask.IteratorValue()
+	for itr.HasNext() {
+		rid := NewRowid(id, uint32(itr.Next()))
+		if err = vector.AppendFixed(vec, rid, false, mp); err != nil {
+			break
+		}
+	}
+	if err != nil {
+		vec.Free(mp)
+	}
+	return
+}
+
 func ConstructRowidColumnToWithSels(
 	vec *vector.Vector,
 	id *Blockid,
@@ -227,7 +252,9 @@ func NewBatch(ts []types.Type, random bool, n int, m *mpool.MPool) *batch.Batch 
 	for i := range bat.Vecs {
 		bat.Vecs[i] = NewVector(n, ts[i], m, random, nil)
 		// XXX do we need to init nulls here?   can we be lazy?
-		bat.Vecs[i].GetNulls().InitWithSize(n)
+		if err := bat.Vecs[i].GetNulls().InitWithSize(n, m); err != nil {
+			panic(err)
+		}
 	}
 	return bat
 }
@@ -366,8 +393,29 @@ func NewVector(n int, typ types.Type, m *mpool.MPool, random bool, Values interf
 		}
 		return NewEnumVector(n, typ, m, random, nil)
 	default:
-		panic(moerr.NewInternalErrorNoCtxf("unsupport vector's type '%v", typ))
+		if typ.IsVarlen() || !vector.SupportsAny(typ.Oid) {
+			panic(moerr.NewInternalErrorNoCtxf("unsupport vector's type '%v", typ))
+		}
+		return newFixedValueVector(n, typ, m, random)
 	}
+}
+
+// newFixedValueVector returns n values of a fixed-size type without its own
+// generator above, made from 0..n-1 (or random numbers) by
+// vector.FixedValueOfInt.
+func newFixedValueVector(n int, typ types.Type, m *mpool.MPool, random bool) *vector.Vector {
+	vec := vector.NewVec(typ, m)
+	for i := 0; i < n; i++ {
+		v := int64(i)
+		if random {
+			v = rand.Int63()
+		}
+		if err := vector.AppendAny(vec, vector.FixedValueOfInt(typ.Oid, v), false, m); err != nil {
+			vec.Free(m)
+			return nil
+		}
+	}
+	return vec
 }
 
 func NewTsVector(n int, typ types.Type, m *mpool.MPool, _ bool, vs []types.TS) *vector.Vector {

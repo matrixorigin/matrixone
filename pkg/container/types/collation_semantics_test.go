@@ -32,7 +32,7 @@ func TestUnicodeCollationComparisonKeys(t *testing.T) {
 	require.Less(t, CompareStringValues(mb4, []byte("a"), []byte("b")), 0)
 	legacyChar := NewWithCharset(T_char, 4, 0, CharsetUTF8MB4Bin)
 	require.Equal(t, 0, CompareStringValues(legacyChar, []byte("a "), []byte("a")))
-	require.NotEqual(t, 0, CompareStringOrderValues(legacyChar, []byte("a "), []byte("a")))
+	require.NotEqual(t, 0, StringOrderCompare(legacyChar)([]byte("a "), []byte("a")))
 
 	key, err := CollationKey(CharsetUTF8MB3UnicodeCI, nil, []byte("😀"))
 	require.ErrorIs(t, err, collation.ErrRepertoire)
@@ -76,16 +76,16 @@ func TestUnicodeCollationComparisonKeys(t *testing.T) {
 	require.NotEqual(t, 0, CompareStringValues(unicode, []byte("A"), rawKey))
 }
 
-func TestCompareStringOrderValuesGeneralCI(t *testing.T) {
+func TestStringOrderCompareGeneralCI(t *testing.T) {
 	general := NewWithCharset(T_varchar, 64, 0, CharsetUTF8)
 
 	// Issue #31174: utf8mb4_general_ci ORDER BY folds case per character, so
 	// 'b' sorts before 'C' and case variants tie.
-	require.Less(t, CompareStringOrderValues(general, []byte("b"), []byte("C")), 0)
-	require.Less(t, CompareStringOrderValues(general, []byte("a"), []byte("Z")), 0)
-	require.Less(t, CompareStringOrderValues(general, []byte("aaa"), []byte("BBB")), 0)
-	require.Zero(t, CompareStringOrderValues(general, []byte("ABC"), []byte("abc")))
-	require.Zero(t, CompareStringOrderValues(general, []byte("a "), []byte("a")))
+	require.Less(t, StringOrderCompare(general)([]byte("b"), []byte("C")), 0)
+	require.Less(t, StringOrderCompare(general)([]byte("a"), []byte("Z")), 0)
+	require.Less(t, StringOrderCompare(general)([]byte("aaa"), []byte("BBB")), 0)
+	require.Zero(t, StringOrderCompare(general)([]byte("ABC"), []byte("abc")))
+	require.Zero(t, StringOrderCompare(general)([]byte("a "), []byte("a")))
 
 	// Scalar equality keeps the historical byte domain; the case-insensitive
 	// equality defect is tracked separately from #31174.
@@ -95,7 +95,7 @@ func TestCompareStringOrderValuesGeneralCI(t *testing.T) {
 	// Binary and legacy identities keep raw byte order under ORDER BY.
 	for _, charset := range []uint8{CharsetLegacy, CharsetBinary, CharsetUTF8MB4Bin} {
 		typ := NewWithCharset(T_varchar, 64, 0, charset)
-		require.Positive(t, CompareStringOrderValues(typ, []byte("b"), []byte("C")))
+		require.Positive(t, StringOrderCompare(typ)([]byte("b"), []byte("C")))
 	}
 }
 
@@ -106,4 +106,46 @@ func TestMergeStringCharsetKeepsSupplementaryRepertoire(t *testing.T) {
 		MergeStringCharset([]Type{mb4, mb3}, CharsetUTF8))
 	require.Equal(t, CharsetUTF8MB4UnicodeCI,
 		MergeStringCharset([]Type{mb3, mb4}, CharsetUTF8))
+}
+
+// Typed native Unicode strings must be valid UTF-8 within their charset's
+// repertoire; legacy text and binary types are unrestricted. The UCA weight
+// bytes for U+FFFF are not valid UTF-8 and must not be admitted, where they
+// could alias the real U+FFFF in a later hash or sort.
+func TestValidateCollationValue(t *testing.T) {
+	legacy := T_varchar.ToType()
+	mb3 := NewWithCharset(T_varchar, 64, 0, CharsetUTF8MB3UnicodeCI)
+	mb4 := NewWithCharset(T_varchar, 64, 0, CharsetUTF8MB4UnicodeCI)
+	mb4Text := NewWithCharset(T_text, 0, 0, CharsetUTF8MB4UnicodeCI)
+	binary := NewWithCharset(T_varbinary, 64, 0, CharsetUTF8MB4UnicodeCI)
+	for _, tc := range []struct {
+		name  string
+		typ   Type
+		value []byte
+		bad   bool
+	}{
+		{"legacy_empty", legacy, nil, false},
+		{"legacy_invalid_utf8", legacy, []byte{0xff, 0x00, 0x80}, false},
+		{"mb4_empty", mb4, nil, false},
+		{"mb4_non_bmp", mb4, []byte("😀"), false},
+		{"mb4_long", mb4, bytes.Repeat([]byte("😀"), 8), false},
+		{"mb4_text_non_bmp", mb4Text, []byte("😀"), false},
+		{"mb3_bmp", mb3, []byte("中文"), false},
+		{"mb3_reject_non_bmp", mb3, []byte("😀"), true},
+		{"mb3_reject_non_bmp_long", mb3, bytes.Repeat([]byte("😀"), 8), true},
+		{"mb4_reject_invalid", mb4, []byte{0xff}, true},
+		{"mb4_reject_invalid_long", mb4, bytes.Repeat([]byte{0xff}, 49), true},
+		{"mb4_reject_uca_weight_bytes", mb4, []byte{0x30, 0xfb, 0xc1, 0x30, 0xff, 0xff, 0x20}, true},
+		{"mb4_text_reject_invalid", mb4Text, []byte{0xff}, true},
+		{"binary_with_unicode_metadata", binary, []byte{0xff}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateCollationValue(tc.typ, tc.value)
+			if tc.bad {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }

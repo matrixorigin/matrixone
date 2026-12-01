@@ -24,16 +24,19 @@ import (
 
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"github.com/panjf2000/ants/v2"
 	"github.com/stretchr/testify/assert"
@@ -195,7 +198,7 @@ func (c *APP1Client) CheckBound() {
 }
 
 // TODO: rewrite
-func (c *APP1Client) GetGoodRepetory(goodId uint64) (id *common.ID, offset uint32, count uint64, err error) {
+func (c *APP1Client) GetGoodRepetory(goodId uint64) (id *model.ID, offset uint32, count uint64, err error) {
 	rel, _ := c.DB.GetRelationByName(repertory.Name)
 	blockIt := rel.MakeObjectIt(false)
 	defer blockIt.Close()
@@ -203,14 +206,13 @@ func (c *APP1Client) GetGoodRepetory(goodId uint64) (id *common.ID, offset uint3
 	for blockIt.Next() {
 		blk := blockIt.GetObject()
 		for j := 0; j < blk.BlkCnt(); j++ {
-			var view *containers.Batch
-			err = blk.HybridScan(context.Background(), &view, uint16(j), []int{repertory.ColDefs[1].Idx}, common.DefaultAllocator)
+			var view *batch.BatchWithDeletes
+			err = blk.HybridScan(context.Background(), &view, uint16(j), []int{repertory.ColDefs[1].Idx}, engine.DefaultAllocator)
 			if err != nil {
 				return
 			}
 			defer view.Close()
-			_ = view.Vecs[0].Foreach(func(v any, _ bool, row int) (err error) {
-				pk := v.(uint64)
+			_ = vector.ForeachFixed(view.Vecs[0], nil, func(pk uint64, _ bool, row int) (err error) {
 				if pk != goodId {
 					return
 				}
@@ -227,7 +229,8 @@ func (c *APP1Client) GetGoodRepetory(goodId uint64) (id *common.ID, offset uint3
 				offset = uint32(row)
 				count = cntv.(uint64)
 				return moerr.NewInternalErrorNoCtx("stop iteration")
-			}, nil)
+			})
+
 			if found {
 				return
 			}
@@ -238,7 +241,7 @@ func (c *APP1Client) GetGoodRepetory(goodId uint64) (id *common.ID, offset uint3
 }
 
 // TODO: rewrite
-func (c *APP1Client) GetGoodEntry(goodId uint64) (id *common.ID, offset uint32, entry *APP1Goods, err error) {
+func (c *APP1Client) GetGoodEntry(goodId uint64) (id *model.ID, offset uint32, entry *APP1Goods, err error) {
 	filter := handle.NewEQFilter(goodId)
 	goodRel, _ := c.DB.GetRelationByName(goods.Name)
 	id, offset, err = goodRel.GetByFilter(context.Background(), filter)
@@ -292,7 +295,7 @@ func MockWarehouses(dbName string, num uint8, txn txnif.AsyncTxn) (err error) {
 			return
 		}
 	}
-	bat := catalog.MockBatch(wareHouse, int(num))
+	bat := testutils.MockSchemaBatch(wareHouse, int(num))
 	defer bat.Close()
 	err = rel.Append(context.Background(), bat)
 	return
@@ -363,7 +366,7 @@ func (app1 *APP1) Init(factor int) {
 	if err != nil {
 		panic(err)
 	}
-	balanceData := catalog.MockBatch(balance, int(conf.Users))
+	balanceData := testutils.MockSchemaBatch(balance, int(conf.Users))
 	defer balanceData.Close()
 	if err = balanceRel.Append(context.Background(), balanceData); err != nil {
 		panic(err)
@@ -373,14 +376,14 @@ func (app1 *APP1) Init(factor int) {
 	if err != nil {
 		panic(err)
 	}
-	provider := containers.NewMockDataProvider()
+	provider := testutils.NewMockDataProvider()
 	provider.AddColumnProvider(4, balanceData.Vecs[0])
-	userData := containers.MockBatchWithAttrs(user.Types(), user.Attrs(), conf.Users, user.GetSingleSortKeyIdx(), provider)
+	userData := testutils.MockBatch(user.Types(), conf.Users, user.GetSingleSortKeyIdx(), provider)
 	defer userData.Close()
 
 	for i := 0; i < conf.Users; i++ {
-		uid := userData.Vecs[0].Get(i)
-		uname := userData.Vecs[1].Get(i)
+		uid := userData.Vecs[0].GetValue(i)
+		uname := userData.Vecs[1].GetValue(i)
 		client := NewAPP1UserClient(uid.(uint64), string(uname.([]byte)))
 		app1.Clients = append(app1.Clients, client)
 		// logutil.Info(client.String())
@@ -389,11 +392,11 @@ func (app1 *APP1) Init(factor int) {
 	if err = userRel.Append(context.Background(), userData); err != nil {
 		panic(err)
 	}
-	price := containers.MakeVector(goods.ColDefs[2].Type, common.DefaultAllocator)
-	defer price.Close()
+	price := vector.NewVec(goods.ColDefs[2].Type, engine.DefaultAllocator)
+	defer vector.ReleaseVector(price)
 	for i := 0; i < conf.GoodKinds; i++ {
 		goodPrice := float64(rand.Intn(1000)+20) / float64(rand.Intn(10)+1) / float64(20)
-		price.Append(goodPrice, false)
+		price.MustAppendValue(goodPrice, false)
 	}
 	goodsRel, err := db.GetRelationByName(goods.Name)
 	if err != nil {
@@ -401,20 +404,20 @@ func (app1 *APP1) Init(factor int) {
 	}
 	provider.Reset()
 	provider.AddColumnProvider(2, price)
-	goodsData := containers.MockBatchWithAttrs(goods.Types(), goods.Attrs(), conf.GoodKinds, goods.GetSingleSortKeyIdx(), provider)
+	goodsData := testutils.MockBatch(goods.Types(), conf.GoodKinds, goods.GetSingleSortKeyIdx(), provider)
 	defer goodsData.Close()
 	if err = goodsRel.Append(context.Background(), goodsData); err != nil {
 		panic(err)
 	}
 
 	goodIds := goodsData.Vecs[0]
-	count := containers.MakeVector(repertory.ColDefs[2].Type, common.DefaultAllocator)
-	defer count.Close()
+	count := vector.NewVec(repertory.ColDefs[2].Type, engine.DefaultAllocator)
+	defer vector.ReleaseVector(count)
 	for i := 0; i < conf.GoodKinds; i++ {
 		goodCount := rand.Intn(1000) + 100
-		count.Append(uint64(goodCount), false)
-		goodsId := goodsData.Vecs[0].Get(i)
-		goodsName := goodsData.Vecs[1].Get(i)
+		count.MustAppendValue(uint64(goodCount), false)
+		goodsId := goodsData.Vecs[0].GetValue(i)
+		goodsName := goodsData.Vecs[1].GetValue(i)
 		goods := new(APP1Goods)
 		goods.ID = goodsId.(uint64)
 		goods.Name = string(goodsName.([]byte))
@@ -423,7 +426,7 @@ func (app1 *APP1) Init(factor int) {
 	provider.Reset()
 	provider.AddColumnProvider(1, goodIds)
 	provider.AddColumnProvider(2, count)
-	repertoryData := containers.MockBatchWithAttrs(repertory.Types(), repertory.Attrs(), int(conf.GoodKinds), repertory.GetSingleSortKeyIdx(), provider)
+	repertoryData := testutils.MockBatch(repertory.Types(), int(conf.GoodKinds), repertory.GetSingleSortKeyIdx(), provider)
 	defer repertoryData.Close()
 	repertoryRel, err := db.GetRelationByName(repertory.Name)
 	if err != nil {
@@ -475,7 +478,7 @@ func TestApp1(t *testing.T) {
 		assert.Nil(t, err)
 	}
 	wg.Wait()
-	t.Log(c.SimplePPString(common.PPL1))
+	t.Log(c.SimplePPString(model.PPL1))
 }
 
 func TestWarehouse(t *testing.T) {
@@ -488,15 +491,15 @@ func TestWarehouse(t *testing.T) {
 	err := MockWarehouses("test", 20, txn)
 	assert.Nil(t, err)
 	assert.Nil(t, txn.Commit(context.Background()))
-	t.Log(db.Catalog.SimplePPString(common.PPL1))
+	t.Log(db.Catalog.SimplePPString(model.PPL1))
 
 	{
 		txn, _ = db.StartTxn(nil)
 		rel, err := GetWarehouseRelation("test", txn)
 		assert.Nil(t, err)
 		blk := testutil.GetOneObject(rel)
-		var view *containers.Batch
-		blk.Scan(ctx, &view, 0, []int{1}, common.DefaultAllocator)
+		var view *batch.BatchWithDeletes
+		blk.Scan(ctx, &view, 0, []int{1}, engine.DefaultAllocator)
 		t.Log(view.Vecs[0].String())
 		defer view.Close()
 		testutil.CheckAllColRowsByScan(t, rel, 20, false)
@@ -513,7 +516,7 @@ func TestTxn7(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
 
-	bat := catalog.MockBatch(schema, 20)
+	bat := testutils.MockSchemaBatch(schema, 20)
 	defer bat.Close()
 
 	txn, _ := tae.StartTxn(nil)
@@ -550,7 +553,7 @@ func TestTxn8(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
 
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows*10))
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows*10))
 	defer bat.Close()
 	bats := bat.Split(2)
 
@@ -566,12 +569,12 @@ func TestTxn8(t *testing.T) {
 	rel, _ = db.GetRelationByName(schema.Name)
 	err = rel.Append(context.Background(), bats[1])
 	assert.NoError(t, err)
-	pkv := bats[0].Vecs[schema.GetSingleSortKeyIdx()].Get(2)
+	pkv := bats[0].Vecs[schema.GetSingleSortKeyIdx()].GetValue(2)
 	filter := handle.NewEQFilter(pkv)
 	err = rel.UpdateByFilter(context.Background(), filter, 3, int64(9999), false)
 	assert.NoError(t, err)
 
-	pkv = bats[0].Vecs[schema.GetSingleSortKeyIdx()].Get(3)
+	pkv = bats[0].Vecs[schema.GetSingleSortKeyIdx()].GetValue(3)
 	filter = handle.NewEQFilter(pkv)
 	id, row, err := rel.GetByFilter(context.Background(), filter)
 	assert.NoError(t, err)
@@ -598,7 +601,7 @@ func TestTxn9(t *testing.T) {
 	schema.Extra.BlockMaxRows = 20
 	schema.Extra.ObjectMaxBlocks = 4
 	expectRows := schema.Extra.BlockMaxRows * 5 / 2
-	bat := catalog.MockBatch(schema, int(expectRows))
+	bat := testutils.MockSchemaBatch(schema, int(expectRows))
 	defer bat.Close()
 	bats := bat.Split(5)
 
@@ -688,7 +691,7 @@ func TestTxn9(t *testing.T) {
 	db, _ = txn.GetDatabase("db")
 	txn.SetApplyCommitFn(apply(int(expectRows/5*2)-1, int(expectRows/5)*2, txn))
 	rel, _ = db.GetRelationByName(schema.Name)
-	v := bats[0].Vecs[schema.GetSingleSortKeyIdx()].Get(2)
+	v := bats[0].Vecs[schema.GetSingleSortKeyIdx()].GetValue(2)
 	filter := handle.NewEQFilter(v)
 	id, row, err := rel.GetByFilter(context.Background(), filter)
 	assert.NoError(t, err)
@@ -701,7 +704,7 @@ func TestTxn9(t *testing.T) {
 	db, _ = txn.GetDatabase("db")
 	txn.SetApplyCommitFn(apply(0, int(expectRows/5*2)-1, nil))
 	rel, _ = db.GetRelationByName(schema.Name)
-	v = bats[0].Vecs[schema.GetSingleSortKeyIdx()].Get(3)
+	v = bats[0].Vecs[schema.GetSingleSortKeyIdx()].GetValue(3)
 	filter = handle.NewEQFilter(v)
 	err = rel.UpdateByFilter(context.Background(), filter, 2, int32(9999), false)
 	assert.NoError(t, err)

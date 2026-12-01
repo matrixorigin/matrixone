@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -2823,4 +2824,32 @@ func TestAlterBinaryConversionUsesFinalCombinedSchema(t *testing.T) {
 			require.Equal(t, before, after)
 		})
 	}
+}
+
+func TestAlterCopyPartitionKeyValuesUseBoundDottedIdentifier(t *testing.T) {
+	source := &TableDef{
+		Cols:          []*ColDef{{Name: "a.b"}, {Name: "b"}},
+		Name2ColIndex: map[string]int32{"a.b": 0, "b": 1},
+		Partition: &plan.Partition{PartitionDefs: []*plan.PartitionDef{{
+			Def: &Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{Name: "records.a.b", ColPos: 0}}},
+		}}},
+	}
+	copied := map[string]selectExpr{
+		"a.b": {sexprType: exprColumnName, sexprStr: "a.b"},
+		"b":   {sexprType: exprColumnName, sexprStr: "b"},
+	}
+	require.True(t, alterCopyPartitionKeyValuesUnchanged(source, source, copied))
+	copied["a.b"] = selectExpr{sexprType: exprConstValue, sexprStr: "1"}
+	require.False(t, alterCopyPartitionKeyValuesUnchanged(source, source, copied))
+}
+
+func TestSchemaEvolutionCopyClearsFeature(t *testing.T) {
+	table := &plan.TableDef{
+		Name: "t1", FeatureFlag: features.SchemaEvolved, Pkey: &plan.PrimaryKeyDef{},
+		Cols: []*plan.ColDef{{Name: "flag", OriginName: "flag", Typ: types.T_bool.ToType().PlanType(), Seqnum: 7}},
+	}
+	copied, err := buildCopyTableDef(t.Context(), table)
+	require.NoError(t, err)
+	require.False(t, features.IsSchemaEvolved(copied.FeatureFlag))
+	require.True(t, features.IsSchemaEvolved(table.FeatureFlag))
 }

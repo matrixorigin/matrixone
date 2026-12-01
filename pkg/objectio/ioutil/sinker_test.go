@@ -20,8 +20,6 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/matrixorigin/matrixone/pkg/container/bufferlease"
-
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -30,7 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -50,13 +48,9 @@ func mockSchema(colCnt int, pkIdx int) ([]string, []types.Type, []uint16) {
 
 func TestSinkerWriteOwnedRejectsBorrowedBackingBeforeStaging(t *testing.T) {
 	data := types.EncodeSlice([]int64{7})
-	lease, err := bufferlease.NewRefCounted(data, int64(cap(data)), nil)
-	require.NoError(t, err)
 	vec, err := vector.NewVecWithData(types.T_int64.ToType(), 1, data, nil, nil), error(nil)
 	require.NoError(t, err)
-	bat := batch.New([]string{"v"})
-	require.NoError(t, bat.HoldLease(lease))
-	lease.Release()
+	bat := batch.NewWithSize(1)
 	bat.Vecs[0] = vec
 	bat.SetRowCount(1)
 
@@ -65,7 +59,7 @@ func TestSinkerWriteOwnedRejectsBorrowedBackingBeforeStaging(t *testing.T) {
 	require.ErrorContains(t, err, "unique-owned vector backing")
 	require.True(t, vec.IsReadOnly())
 	bat.Clean(nil)
-	require.Nil(t, lease.Bytes())
+	require.Equal(t, []int64{7}, types.DecodeSlice[int64](data), "the lender's backing is untouched")
 }
 
 func TestNewSinker(t *testing.T) {
@@ -76,7 +70,7 @@ func TestNewSinker(t *testing.T) {
 
 	attrs, typs, seqnums := mockSchema(3, 2)
 
-	buffer := containers.NewOneSchemaBatchBuffer(mpool.GB, attrs, typs, false)
+	buffer := batch.NewFreeListWithLimit(mpool.GB)
 
 	factory := NewFSinkerImplFactory(
 		seqnums,
@@ -100,8 +94,8 @@ func TestNewSinker(t *testing.T) {
 		WithBuffer(buffer, false),
 	)
 
-	bat := containers.MockBatch(typs, 1000, 2, nil)
-	err = sinker.Write(context.Background(), containers.ToCNBatch(bat))
+	bat := testutils.MockBatch(typs, 1000, 2, nil)
+	err = sinker.Write(context.Background(), bat.AsBatch())
 	assert.Nil(t, err)
 
 	err = sinker.Sync(context.Background())
@@ -161,8 +155,8 @@ func TestNewSinker2(t *testing.T) {
 	_, typs, _, sinker := makeTestSinker(proc.Mp(), fs)
 
 	for i := 0; i < 5; i++ {
-		bat := containers.MockBatch(typs, 8192*2, 2, nil)
-		err = sinker.Write(context.Background(), containers.ToCNBatch(bat))
+		bat := testutils.MockBatch(typs, 8192*2, 2, nil)
+		err = sinker.Write(context.Background(), bat.AsBatch())
 		assert.Nil(t, err)
 
 		for j := range sinker.staged.inMemory {
@@ -190,7 +184,6 @@ func TestNewSinker2(t *testing.T) {
 	require.NoError(t, sinker.Close())
 
 	fmt.Println(sinker.staged.inMemStats.String())
-	fmt.Println(sinker.buf.bufStats.String())
 
 	require.Equal(t, 0, int(proc.Mp().CurrNB()))
 }
@@ -227,8 +220,8 @@ func TestSinkerDeletePersistedAfterAmbiguousSyncFailure(t *testing.T) {
 
 	_, typs, _, sinker := makeTestSinker(proc.Mp(), fs)
 	t.Cleanup(func() { require.NoError(t, sinker.Close()) })
-	bat := containers.MockBatch(typs, 1000, 2, nil)
-	require.NoError(t, sinker.Write(ctx, containers.ToCNBatch(bat)))
+	bat := testutils.MockBatch(typs, 1000, 2, nil)
+	require.NoError(t, sinker.Write(ctx, bat.AsBatch()))
 	require.ErrorContains(t, sinker.Sync(ctx), "injected post-persist sync failure")
 	require.NotEmpty(t, fs.persisted)
 	_, err = baseFS.StatFile(ctx, fs.persisted)
@@ -250,9 +243,9 @@ func TestSinkerResetDiscardsTransferredFailureNames(t *testing.T) {
 	fs := &persistThenErrorFS{FileService: baseFS}
 	_, typs, _, sinker := makeTestSinker(proc.Mp(), fs)
 	t.Cleanup(func() { require.NoError(t, sinker.Close()) })
-	bat := containers.MockBatch(typs, 2, 2, nil)
+	bat := testutils.MockBatch(typs, 2, 2, nil)
 	t.Cleanup(bat.Close)
-	require.NoError(t, sinker.Write(ctx, containers.ToCNBatch(bat)))
+	require.NoError(t, sinker.Write(ctx, bat.AsBatch()))
 	require.ErrorContains(t, sinker.Sync(ctx), "injected post-persist sync failure")
 	owned := sinker.PersistedNames()
 	require.Equal(t, []string{fs.persisted}, owned)

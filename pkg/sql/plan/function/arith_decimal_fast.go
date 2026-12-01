@@ -1265,7 +1265,9 @@ func decimal128IntDivLegacyDecimalOverflow(x, y types.Decimal128, scale1, scale2
 	scaleAdj := scale - scale1 + scale2
 
 	var divResult types.Decimal128
-	err := d128DivOne(x, y, &divResult, scaleAdj, nulls.NewWithSize(1), 0, true, scale1, scale2)
+	// With shouldError, d128DivOne reports division by zero as an error and
+	// never touches the null bitmap.
+	err := d128DivOne(x, y, &divResult, scaleAdj, nil, 0, true, scale1, scale2)
 	return err != nil
 }
 
@@ -1754,8 +1756,8 @@ func d128ModDiffScaleYPow10(x, y types.Decimal128, pow10a uint64, twoStep bool, 
 // ---- Decimal128 integer division ----
 
 // d128IntDivKernel returns a closure for Decimal128 → int64 integer division.
-func d128IntDivKernel(proc *process.Process, selectList *FunctionSelectList) func(v1, v2 []types.Decimal128, rs []int64, scale1, scale2 int32, rsnull *nulls.Nulls) error {
-	shouldError := checkDivisionByZeroBehavior(proc, selectList)
+func d128IntDivKernel(proc *process.Process) func(v1, v2 []types.Decimal128, rs []int64, scale1, scale2 int32, rsnull *nulls.Nulls) error {
+	shouldError := checkDivisionByZeroBehavior(proc)
 	return func(v1, v2 []types.Decimal128, rs []int64, scale1, scale2 int32, rsnull *nulls.Nulls) error {
 		return d128IntDiv(v1, v2, rs, scale1, scale2, rsnull, shouldError)
 	}
@@ -3928,8 +3930,8 @@ func d256ModViaD128(v1, v2, rs []types.Decimal256, scale1, scale2 int32,
 // ---- Decimal256 integer division ----
 
 // d256IntDivKernel returns a closure for Decimal256 → int64 integer division.
-func d256IntDivKernel(proc *process.Process, selectList *FunctionSelectList) func(v1, v2 []types.Decimal256, rs []int64, scale1, scale2 int32, rsnull *nulls.Nulls) error {
-	shouldError := checkDivisionByZeroBehavior(proc, selectList)
+func d256IntDivKernel(proc *process.Process) func(v1, v2 []types.Decimal256, rs []int64, scale1, scale2 int32, rsnull *nulls.Nulls) error {
+	shouldError := checkDivisionByZeroBehavior(proc)
 	return func(v1, v2 []types.Decimal256, rs []int64, scale1, scale2 int32, rsnull *nulls.Nulls) error {
 		return d256IntDiv(v1, v2, rs, scale1, scale2, rsnull, shouldError)
 	}
@@ -5209,8 +5211,8 @@ func d64Mod(v1, v2, rs []types.Decimal64, scale1, scale2 int32, rsnull *nulls.Nu
 // ---- Decimal64 integer division ----
 
 // d64IntDivKernel returns a closure for Decimal64 to int64 integer division.
-func d64IntDivKernel(proc *process.Process, selectList *FunctionSelectList) func(v1, v2 []types.Decimal64, rs []int64, scale1, scale2 int32, rsnull *nulls.Nulls) error {
-	shouldError := checkDivisionByZeroBehavior(proc, selectList)
+func d64IntDivKernel(proc *process.Process) func(v1, v2 []types.Decimal64, rs []int64, scale1, scale2 int32, rsnull *nulls.Nulls) error {
+	shouldError := checkDivisionByZeroBehavior(proc)
 	return func(v1, v2 []types.Decimal64, rs []int64, scale1, scale2 int32, rsnull *nulls.Nulls) error {
 		return d64IntDiv(v1, v2, rs, scale1, scale2, rsnull, shouldError)
 	}

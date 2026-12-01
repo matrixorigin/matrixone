@@ -18,10 +18,11 @@ import (
 	"context"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 var ErrPendingCheckpoint = moerr.NewPrevCheckpointNotFinished()
@@ -181,16 +182,16 @@ func init() {
 	}
 }
 
-func makeRespBatchFromSchema(schema *catalog.Schema) *containers.Batch {
-	bat := containers.NewBatch()
-	// Types() is not used, then empty schema can also be handled here
-	typs := schema.AllTypes()
-	attrs := schema.AllNames()
-	for i, attr := range attrs {
-		if attr == catalog.PhyAddrColumnName {
-			continue
-		}
-		bat.AddVector(attr, containers.MakeVector(typs[i], common.CheckpointAllocator))
+// NewMetadataBatch returns an empty batch of CheckpointSchema.
+func NewMetadataBatch() *batch.BatchWithDeletes {
+	bat := batch.NewBatchWithDeletes(len(CheckpointSchema.ColDefs))
+	for _, def := range CheckpointSchema.ColDefs {
+		bat.AddVector(vector.NewVec(def.Type, engine.CheckpointAllocator))
 	}
 	return bat
+}
+
+// MetadataVector returns column attr of bat, a batch of CheckpointSchema.
+func MetadataVector(bat *batch.BatchWithDeletes, attr string) *vector.Vector {
+	return bat.Vecs[CheckpointSchema.GetColIdx(attr)]
 }

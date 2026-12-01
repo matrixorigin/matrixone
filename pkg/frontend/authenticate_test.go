@@ -62,6 +62,7 @@ import (
 	mysqlparser "github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/stage"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/sysview"
@@ -698,7 +699,7 @@ func Test_initFunction(t *testing.T) {
 					FamilyString: "INT",
 					Width:        24,
 					Locale:       &locale,
-					Oid:          uint32(defines.MYSQL_TYPE_INT24),
+					Oid:          uint32(defines.MYSQL_TYPE_LONG),
 				},
 			}),
 			Body:     "",
@@ -727,6 +728,99 @@ func Test_initFunction(t *testing.T) {
 			"select dat_id from mo_catalog.mo_database where datname = 'db' and account_id = 0 for update;")
 		convey.So(executed, convey.ShouldContain, "rollback;")
 	})
+}
+
+func TestSQLUdfCatalogPowerBody(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ses := newSes(nil, ctrl)
+	t.Cleanup(ses.Close)
+	bh := &backgroundExecTest{}
+	bh.init()
+	stub := gostub.StubFunc(&NewBackgroundExec, bh)
+	defer stub.Reset()
+
+	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+	const db = "testdb"
+	const name = "tested"
+	const modified = "2026-11-26 12:00:00"
+	compiler := &TxnCompilerContext{dbName: db, execCtx: &ExecCtx{ses: ses, reqCtx: ctx}}
+	_, lookup := udfCatalogLookup(ctx, nil, name, db)
+	bh.sql2result["select active_revision, namespace_version, security_type from mo_catalog.mo_user_defined_function where function_id = 42;"] = resolveUdfCatalogResult(
+		[]string{"active_revision", "namespace_version", "security_type"}, []interface{}{int64(0), int64(0), "DEFINER"},
+	)
+	for _, tc := range []struct {
+		name, body, sqlMode string
+		power               bool
+	}{
+		{"addab", "$1 + $2", "", false},
+		{"nested function", "other_fn($1)", "", false},
+		{"nested function receives POW", "other_fn(pow($1,0.5))", "", true},
+		{"scalar", "pow($1,0.5)", "", true},
+		{"query with uppercase call", "SELECT POWER($1,0.5)", "", true},
+		{"query contains power in subquery", "select (select PoW($1,0.5))", "", true},
+		{"first query owns call", "select PoW($1,0.5); select 0", "", true},
+		{"trailing statement is unused", "select $1; select PoW($1,0.5)", "", false},
+		{"first nonempty query owns call", "; /* comment */ ; select PoW($1,0.5); select 0", "", true},
+		{"first nonempty set query owns call", "; (select 1 where 1=0) union all select PoW($1,0.5);", "", true},
+		{"trailing query after first nonempty query is unused", "; select $1; select PoW($1,0.5)", "", false},
+		{"CAST and CASE", "cast(case when $2 then power($1,0.5) else 0 end as double)", "", true},
+		{"CTE name with parenthesized columns", "with power(x) as (select $1) select x from power", "", false},
+		{"ordinary comment", "/* POWER($1,0.5) */ $1", "", false},
+		{"executable comment", "/*! POWER($1,0.5) */", "", true},
+		{"string literal", "'escaped ''POWER($1,0.5)'''", "", false},
+		{"identifier named POW", "select `POW` from t", "", false},
+		{"ANSI quoted table and real call", `SELECT POWER($1,0.5) FROM "app"."table"`, "ANSI_QUOTES", true},
+		{"ANSI qualified column", `SELECT "a"."POWER" FROM "app"."table" AS "a"`, "ANSI_QUOTES", false},
+		{"double quoted string", `SELECT "POWER($1,0.5)"`, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := encodeSQLUdfDefinitionBody(tc.body, tc.sqlMode)
+			if tc.power {
+				require.Equal(t, function.EncodeSQLUdfBody(tc.body), raw)
+			} else {
+				require.Equal(t, tc.body, raw, "unrelated SQL body must be unchanged in the catalog")
+			}
+			for _, record := range []struct {
+				raw    string
+				legacy bool
+			}{
+				{tc.body, true}, // Unmarked catalog records include the released writer.
+				{raw, !tc.power},
+			} {
+				bh.sql2result[lookup] = resolveUdfCatalogResult(
+					[]string{"function_id", "args", "body", "language", "rettype", "db", "modified_time", "sql_mode"},
+					[]interface{}{int64(42), "[]", record.raw, "sql", "double", db, modified, tc.sqlMode},
+				)
+				udf, err := compiler.ResolveUdf(name, nil)
+				require.NoError(t, err)
+				require.NotNil(t, udf)
+				require.Equal(t, tc.body, udf.Body)
+				require.Equal(t, record.legacy, udf.LegacyPower)
+			}
+		})
+	}
+}
+
+func TestSQLUdfPowerMarkerMatchesANSIParser(t *testing.T) {
+	const mode = "ANSI_QUOTES"
+	for _, sql := range []string{
+		`SELECT "POWER"($1,0.5)`,
+		`SELECT "app"."POWER"($1,0.5)`,
+		`SELECT app.POWER($1,0.5)`,
+	} {
+		stmt, err := mysqlparser.ParseOneWithSQLMode(t.Context(), sql, 1, mode)
+		if stmt != nil {
+			stmt.Free()
+		}
+		require.Error(t, err, "%s", sql)
+		require.Equal(t, sql, encodeSQLUdfDefinitionBody(sql, mode))
+	}
+
+	const sql = `SELECT POWER($1,0.5) FROM "app"."table"`
+	stmt, err := mysqlparser.ParseOneWithSQLMode(t.Context(), sql, 1, mode)
+	require.NoError(t, err)
+	defer stmt.Free()
+	require.Equal(t, function.EncodeSQLUdfBody(sql), encodeSQLUdfDefinitionBody(sql, mode))
 }
 
 func TestHandleGrantPrivilegeForcesPessimisticRC(t *testing.T) {
@@ -843,7 +937,12 @@ func Test_initRole(t *testing.T) {
 		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 		rs := mock_frontend.NewMockExecResult(ctrl)
 		rs.EXPECT().GetRowCount().Return(uint64(0)).AnyTimes()
-		bh.EXPECT().GetExecResultSet().Return([]interface{}{rs}).AnyTimes()
+		account := mock_frontend.NewMockExecResult(ctrl)
+		account.EXPECT().GetRowCount().Return(uint64(1))
+		gomock.InOrder(
+			bh.EXPECT().GetExecResultSet().Return([]interface{}{account}),
+			bh.EXPECT().GetExecResultSet().Return([]interface{}{rs}).AnyTimes(),
+		)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -864,7 +963,8 @@ func Test_initRole(t *testing.T) {
 				{UserName: "r2"},
 			},
 		}
-		ses := &Session{}
+		ses := newSes(nil, ctrl)
+		defer ses.Close()
 
 		err := InitRole(ctx, ses, tenant, cr)
 		convey.So(err, convey.ShouldBeNil)
@@ -7690,6 +7790,7 @@ func Test_doGrantRole(t *testing.T) {
 			}
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
 		err := doGrantRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeNil)
 	})
@@ -7770,6 +7871,7 @@ func Test_doGrantRole(t *testing.T) {
 			}
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
 		err := doGrantRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeNil)
 	})
@@ -7876,6 +7978,7 @@ func Test_doGrantRole(t *testing.T) {
 			}
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
 		err := doGrantRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeNil)
 	})
@@ -7985,6 +8088,7 @@ func Test_doGrantRole(t *testing.T) {
 			}
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
 		err := doGrantRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeNil)
 	})
@@ -8100,6 +8204,7 @@ func Test_doGrantRole(t *testing.T) {
 			}
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
 		err := doGrantRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeNil)
 	})
@@ -8165,6 +8270,7 @@ func Test_doGrantRole(t *testing.T) {
 			}
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
 		err := doGrantRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeError)
 	})
@@ -8281,6 +8387,7 @@ func Test_doGrantRole(t *testing.T) {
 			}
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
 		err := doGrantRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeError)
 	})
@@ -8348,6 +8455,7 @@ func Test_doGrantRole(t *testing.T) {
 			}
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
 		err := doGrantRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeError)
 	})
@@ -8423,6 +8531,7 @@ func Test_doGrantRole(t *testing.T) {
 			}
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
 		err := doGrantRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeError)
 	})
@@ -8495,6 +8604,7 @@ func Test_doRevokeRole(t *testing.T) {
 			}
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
 		err := doRevokeRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeNil)
 		convey.So(forcedPessimisticRC, convey.ShouldBeTrue)
@@ -8560,6 +8670,7 @@ func Test_doRevokeRole(t *testing.T) {
 			}
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
 		err := doRevokeRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeNil)
 	})
@@ -8628,6 +8739,7 @@ func Test_doRevokeRole(t *testing.T) {
 			}
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
 		err := doRevokeRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeError)
 	})
@@ -8700,6 +8812,7 @@ func Test_doRevokeRole(t *testing.T) {
 			}
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
 		err := doRevokeRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeError)
 	})
@@ -8767,6 +8880,7 @@ func Test_doRevokeRole(t *testing.T) {
 			}
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
 		err := doRevokeRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeNil)
 	})
@@ -10421,6 +10535,30 @@ func Test_doDropFunctionIfExistsWithDifferentOverload(t *testing.T) {
 	}
 }
 
+func TestDeleteUserDefinedFunctionRevisionsIfPresent(t *testing.T) {
+	ctx := context.Background()
+	functionID := int64(91)
+	deleteSQL := fmt.Sprintf(deleteUserDefinedFunctionRevisionsFormat, functionID)
+
+	t.Run("missing revision table is compatible with legacy SQL UDF drop", func(t *testing.T) {
+		bh := &backgroundExecTest{}
+		bh.init()
+		bh.sql2err[deleteSQL] = moerr.NewNoSuchTableNoCtx("mo_catalog", "mo_function_revisions")
+
+		require.NoError(t, deleteUserDefinedFunctionRevisionsIfPresent(ctx, bh, functionID))
+		require.Equal(t, []string{deleteSQL}, bh.executedSQLs)
+	})
+
+	t.Run("unexpected cleanup failure is not hidden", func(t *testing.T) {
+		bh := &backgroundExecTest{}
+		bh.init()
+		wantErr := errors.New("revision cleanup failed")
+		bh.sql2err[deleteSQL] = wantErr
+
+		require.ErrorIs(t, deleteUserDefinedFunctionRevisionsIfPresent(ctx, bh, functionID), wantErr)
+	})
+}
+
 func Test_doDropRole(t *testing.T) {
 	convey.Convey("drop role succ", t, func() {
 		ctrl := gomock.NewController(t)
@@ -10670,6 +10808,7 @@ func Test_doDropUser(t *testing.T) {
 			}
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
 		err := doDropUser(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeNil)
 	})
@@ -10725,6 +10864,7 @@ func Test_doDropUser(t *testing.T) {
 			}
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
 		err := doDropUser(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeNil)
 	})
@@ -10781,6 +10921,7 @@ func Test_doDropUser(t *testing.T) {
 			}
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
 		err := doDropUser(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeError)
 	})
@@ -11026,6 +11167,7 @@ func TestInitProcedurePersistsCreationSQLMode(t *testing.T) {
 
 	bh := &backgroundExecTest{}
 	bh.init()
+	seedAccountUser(bh, 0, "root")
 	bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 	defer bhStub.Reset()
 
@@ -11059,6 +11201,7 @@ func TestInitProcedurePersistsDefaultBoolSumAvgSQLMode(t *testing.T) {
 
 	bh := &backgroundExecTest{}
 	bh.init()
+	seedAccountUser(bh, 0, "root")
 	bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 	defer bhStub.Reset()
 
@@ -11091,6 +11234,7 @@ func TestInitProcedurePersistsDeclaredArgumentType(t *testing.T) {
 
 	bh := &backgroundExecTest{}
 	bh.init()
+	seedAccountUser(bh, 0, "root")
 	bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 	defer bhStub.Reset()
 
@@ -11142,18 +11286,20 @@ func TestUpsertStoredProcedureReplaceAndDuplicateHandling(t *testing.T) {
 	t.Run("replace updates the existing catalog row", func(t *testing.T) {
 		bh := &backgroundExecTest{}
 		bh.init()
+		seedAccountUser(bh, 0, "root")
 		bh.sql2result[checkSQL] = newMrsForPasswordOfUser([][]interface{}{{int64(99)}})
 
 		require.NoError(t, upsertStoredProcedure(ctx, bh, tenant, definition, true))
-		require.Len(t, bh.executedSQLs, 2)
+		require.Len(t, bh.executedSQLs, 3)
 		require.Equal(t, checkSQL, bh.executedSQLs[0])
-		require.Contains(t, bh.executedSQLs[1], "update mo_catalog.mo_stored_procedure")
-		require.Contains(t, bh.executedSQLs[1], "where proc_id = 99")
+		require.Contains(t, bh.executedSQLs[2], "update mo_catalog.mo_stored_procedure")
+		require.Contains(t, bh.executedSQLs[2], "where proc_id = 99")
 	})
 
 	t.Run("non replace rejects an existing catalog row before persistence", func(t *testing.T) {
 		bh := &backgroundExecTest{}
 		bh.init()
+		seedAccountUser(bh, 0, "root")
 		bh.sql2result[checkSQL] = newMrsForPasswordOfUser([][]interface{}{{int64(99)}})
 
 		require.ErrorContains(t, upsertStoredProcedure(ctx, bh, tenant, definition, false), "procedure p_replace already exists")
@@ -11163,10 +11309,11 @@ func TestUpsertStoredProcedureReplaceAndDuplicateHandling(t *testing.T) {
 	t.Run("replace rejects an invalid existing catalog id", func(t *testing.T) {
 		bh := &backgroundExecTest{}
 		bh.init()
+		seedAccountUser(bh, 0, "root")
 		bh.sql2result[checkSQL] = newMrsForPasswordOfUser([][]interface{}{{"not-an-id"}})
 
 		require.Error(t, upsertStoredProcedure(ctx, bh, tenant, definition, true))
-		require.Equal(t, []string{checkSQL}, bh.executedSQLs)
+		require.Equal(t, []string{checkSQL, "select user_id, user_name, user_host from mo_catalog.mo_user where user_id = 0 order by user_id for update;"}, bh.executedSQLs)
 	})
 }
 
@@ -11177,6 +11324,7 @@ func Test_initProcedure(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		seedAccountUser(bh, 0, "root")
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -11204,6 +11352,7 @@ func Test_initProcedure(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		seedAccountUser(bh, 0, "root")
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -11268,6 +11417,7 @@ func TestDoSwitchRolePrimaryRoleInvalidatesRuleCache(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		seedAccountUser(bh, 0, "root")
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -11338,6 +11488,7 @@ func TestGetSessionSysVar(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		seedAccountUser(bh, 0, "root")
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -11375,6 +11526,7 @@ func TestGetSessionSysVar_MapMissFallsBackToDefault(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		seedAccountUser(bh, 0, "root")
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
 		bh.sql2result["begin;"] = nil
@@ -11405,6 +11557,7 @@ func TestSetSessionSysVar(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		seedAccountUser(bh, 0, "root")
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -11457,6 +11610,7 @@ func TestGetGlobalSysVar(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		seedAccountUser(bh, 0, "root")
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -11486,6 +11640,7 @@ func TestSetGlobalSysVar(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		seedAccountUser(bh, 0, "root")
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -11676,7 +11831,7 @@ func Test_doAlterUser(t *testing.T) {
 		for i, user := range stmt.Users {
 			sql, _ := getSqlForPasswordOfUser(context.TODO(), user.Username)
 			mrs := newMrsForPasswordOfUser([][]interface{}{
-				{i, "111", 0},
+				{i + 10, "111", 0},
 			})
 			bh.sql2result[sql] = mrs
 
@@ -11696,6 +11851,10 @@ func Test_doAlterUser(t *testing.T) {
 			bh.sql2result[sql] = &MysqlResultSet{}
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
+		seedAccountUser(bh, 0, "root")
+		adminSQL, _ := getSqlForCheckUserHasRole(context.Background(), "root", moAdminRoleID)
+		bh.sql2result[fmt.Sprintf("select role_id from mo_catalog.mo_user_grant where user_id = %d and role_id = %d;", 0, moAdminRoleID)] = bh.sql2result[adminSQL]
 		err := doAlterUser(ctx, ses, alterUserFrom(stmt))
 		convey.So(err, convey.ShouldBeNil)
 	})
@@ -11734,7 +11893,7 @@ func Test_doAlterUser(t *testing.T) {
 		for i, user := range stmt.Users {
 			sql, _ := getSqlForPasswordOfUser(context.TODO(), user.Username)
 			mrs := newMrsForPasswordOfUser([][]interface{}{
-				{i, "111", 0},
+				{i + 10, "111", 0},
 			})
 			bh.sql2result[sql] = mrs
 
@@ -11756,6 +11915,10 @@ func Test_doAlterUser(t *testing.T) {
 			bh.sql2result[sql] = nil
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
+		seedAccountUser(bh, 0, "root")
+		adminSQL, _ := getSqlForCheckUserHasRole(context.Background(), "root", moAdminRoleID)
+		bh.sql2result[fmt.Sprintf("select role_id from mo_catalog.mo_user_grant where user_id = %d and role_id = %d;", 0, moAdminRoleID)] = bh.sql2result[adminSQL]
 		err := doAlterUser(ctx, ses, alterUserFrom(stmt))
 		convey.So(err, convey.ShouldBeNil)
 	})
@@ -11796,7 +11959,7 @@ func Test_doAlterUser(t *testing.T) {
 		for i, user := range stmt.Users {
 			sql, _ := getSqlForPasswordOfUser(context.TODO(), user.Username)
 			mrs := newMrsForPasswordOfUser([][]interface{}{
-				{i, "111", "public"},
+				{i + 10, "111", "public"},
 			})
 			bh.sql2result[sql] = mrs
 
@@ -11810,6 +11973,10 @@ func Test_doAlterUser(t *testing.T) {
 			bh.sql2result[sql] = nil
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
+		seedAccountUser(bh, 0, "root")
+		adminSQL, _ := getSqlForCheckUserHasRole(context.Background(), "root", moAdminRoleID)
+		bh.sql2result[fmt.Sprintf("select role_id from mo_catalog.mo_user_grant where user_id = %d and role_id = %d;", 0, moAdminRoleID)] = bh.sql2result[adminSQL]
 		err := doAlterUser(ctx, ses, alterUserFrom(stmt))
 		convey.So(err, convey.ShouldBeError)
 	})
@@ -11847,7 +12014,7 @@ func Test_doAlterUser(t *testing.T) {
 		for i, user := range stmt.Users {
 			sql, _ := getSqlForPasswordOfUser(context.TODO(), user.Username)
 			mrs := newMrsForPasswordOfUser([][]interface{}{
-				{i, "111", "public"},
+				{i + 10, "111", "public"},
 			})
 			bh.sql2result[sql] = mrs
 
@@ -11861,6 +12028,10 @@ func Test_doAlterUser(t *testing.T) {
 			bh.sql2result[sql] = nil
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
+		seedAccountUser(bh, 0, "root")
+		adminSQL, _ := getSqlForCheckUserHasRole(context.Background(), "root", moAdminRoleID)
+		bh.sql2result[fmt.Sprintf("select role_id from mo_catalog.mo_user_grant where user_id = %d and role_id = %d;", 0, moAdminRoleID)] = bh.sql2result[adminSQL]
 		err := doAlterUser(ctx, ses, alterUserFrom(stmt))
 		convey.So(err, convey.ShouldBeError)
 	})
@@ -19704,6 +19875,40 @@ func TestExtensionPrivilegeClassification(t *testing.T) {
 			require.False(t, priv.canExecInPasswordExpired)
 		})
 	}
+}
+
+func TestFlushPrivilegesAuthorization(t *testing.T) {
+	stmt := &tree.FlushPrivileges{}
+	priv := determinePrivilegeSetOfStatement(stmt)
+	require.Equal(t, objectTypeNone, priv.objectType())
+	require.Equal(t, privilegeKindSpecial, priv.privilegeKind())
+	for _, tc := range []struct {
+		tenant, role string
+		allowed      bool
+	}{
+		{"sys", "moadmin", true}, {"tenant_a", "accountadmin", true},
+		{"sys", "accountadmin", false}, {"tenant_a", "moadmin", false},
+		{"tenant_a", "public", false}, {"sys", "public", false},
+	} {
+		t.Run(tc.tenant+"/"+tc.role, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			ses := newSes(priv, ctrl)
+			ses.SetTenantInfo(&TenantInfo{Tenant: tc.tenant, DefaultRole: tc.role})
+			ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeNone(context.Background(), ses, stmt)
+			require.NoError(t, err)
+			require.Equal(t, tc.allowed, ok)
+		})
+	}
+}
+
+func TestFlushPrivilegesTransactionAndPrepare(t *testing.T) {
+	stmt := &tree.FlushPrivileges{}
+	ok, err := statementCanBeExecutedInUncommittedTransaction(context.Background(), nil, stmt)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.False(t, NeedToBeCommittedInActiveTransaction(stmt))
+	_, err = createPrepareStmtInSession(&ExecCtx{reqCtx: context.Background()}, nil, nil, "flush privileges", nil, stmt)
+	require.Error(t, err)
 }
 
 func TestUnusedTableChangesWindowDiagnosticsAndCatalogValidation(t *testing.T) {

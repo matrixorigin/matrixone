@@ -18,20 +18,23 @@ import (
 	"context"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	cnvector "github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 )
 
 // anode corresponds to an appendable standalone-uncommitted block
 // which belongs to txn's workspace and can be appended data into.
 type anode struct {
 	*baseNode
-	data        *containers.Batch
+	data *batch.BatchWithDeletes
+	// schema is the one data was built with: its columns in order.
+	schema      *catalog.Schema
 	rows        uint32
 	appends     []*appendInfo
 	isTombstone bool
@@ -59,7 +62,7 @@ func (n *anode) Rows() uint32 {
 func (n *anode) GetAppends() []*appendInfo {
 	return n.appends
 }
-func (n *anode) AddApplyInfo(srcOff, srcLen, destOff, destLen uint32, dest *common.ID) *appendInfo {
+func (n *anode) AddApplyInfo(srcOff, srcLen, destOff, destLen uint32, dest *model.ID) *appendInfo {
 	seq := len(n.appends)
 	info := &appendInfo{
 		dest:    *dest,
@@ -93,56 +96,76 @@ func (n *anode) Close() (err error) {
 	return
 }
 
-func (n *anode) PrepareAppend(data *containers.Batch, offset uint32) uint32 {
+func (n *anode) PrepareAppend(data *batch.BatchWithDeletes, offset uint32) uint32 {
 	return uint32(data.Length()) - offset
 }
 
-func (n *anode) Append(data *containers.Batch, offset uint32) (an uint32, err error) {
+func (n *anode) appendSourceSchema() *catalog.Schema {
+	if n.schema != nil {
+		return n.schema
+	}
+	return n.table.GetLocalSchema(n.isTombstone)
+}
+
+// bindAppendSchema gives the WAL payload the names visible at PrepareTS.
+// The vectors and reservations remain in the same physical sequence order.
+func (n *anode) bindAppendSchema(target *catalog.Schema) {
+	if n.schema != nil && target != nil && n.schema != target && sameAppendColumnLayout(n.schema, target) {
+		n.schema = target
+	}
+}
+
+func sameAppendColumnLayout(a, b *catalog.Schema) bool {
+	if !a.IsSameColumns(b) {
+		return false
+	}
+	for i, col := range a.ColDefs {
+		other := b.ColDefs[i]
+		if col.SeqNum != other.SeqNum || !col.Type.Eq(other.Type) {
+			return false
+		}
+	}
+	return true
+}
+
+// Append appends the rows of data from offset. Its columns are the first
+// columns of the schema, in order; the physical address is filled in here.
+func (n *anode) Append(data *batch.BatchWithDeletes, offset uint32) (an uint32, err error) {
 	schema := n.table.GetLocalSchema(n.isTombstone)
 	if n.data == nil {
+		n.schema = schema
 		capacity := data.Length() - int(offset)
-		n.data = containers.BuildBatchWithPool(
-			schema.AllNames(),
-			schema.AllTypes(),
-			capacity,
-			n.table.store.rt.VectorPool.Small,
-		)
-
-		// n.data = containers.BuildBatch(
-		// 	schema.AllNames(),
-		// 	schema.AllTypes(),
-		// 	containers.Options{
-		// 		Capacity: capacity,
-		// 	},
-		// )
+		if n.data, err = batch.NewBatchWithDeletesFromPool(
+			schema.AllTypes(), capacity, n.table.store.rt.VectorPool.Small,
+		); err != nil {
+			return
+		}
 	}
 
 	from := uint32(n.data.Length())
 	an = n.PrepareAppend(data, offset)
 	fakePKProvided := false
-	for _, attr := range data.Attrs {
-		if attr == catalog.PhyAddrColumnName {
+	for i, src := range data.Vecs {
+		def := schema.ColDefs[i]
+		if def.IsPhyAddr() {
 			continue
 		}
-		// if n.isTombstone {
-		// 	if attr == objectio.TombstoneAttr_CommitTs_Attr || attr == catalog.AttrAborted {
-		// 		continue
-		// 	}
-		// }
-		def := schema.ColDefs[schema.GetColIdx(attr)]
 		fakePKProvided = fakePKProvided || def.FakePK
-		destVec := n.data.Vecs[def.Idx]
-		// logutil.Infof("destVec: %s, %d, %d", destVec.String(), cnt, data.Length())
-		destVec.ExtendWithOffset(data.Vecs[def.Idx], int(offset), int(an))
+		destVec := n.data.Vecs[i]
+		if an > 0 {
+			if err = destVec.UnionBatch(src, int64(offset), int(an), nil, destVec.MPool()); err != nil {
+				return
+			}
+		}
 	}
 	if schema.HasFakePK() && !fakePKProvided {
 		fakePK := n.data.Vecs[schema.GetPrimaryKey().Idx]
 		if err = cnvector.AppendMultiFixed(
-			fakePK.GetDownstreamVector(),
+			fakePK,
 			uint64(0),
 			false,
 			int(an),
-			fakePK.GetAllocator(),
+			fakePK.MPool(),
 		); err != nil {
 			return
 		}
@@ -161,26 +184,18 @@ func (n *anode) FillPhyAddrColumn(startRow, length uint32) (err error) {
 	col := n.table.store.rt.VectorPool.Small.GetVector(&objectio.RowidType)
 	blkID := objectio.NewBlockidWithObjectID(n.meta.ID(), 0)
 	if err = objectio.ConstructRowidColumnTo(
-		col.GetDownstreamVector(),
+		col,
 		&blkID, startRow, length,
-		col.GetAllocator(),
+		col.MPool(),
 	); err != nil {
-		col.Close()
+		cnvector.ReleaseVector(col)
 		return
 	}
-	err = n.data.Vecs[n.table.GetLocalSchema(n.isTombstone).PhyAddrKey.Idx].ExtendVec(col.GetDownstreamVector())
-	col.Close()
-	return
-}
-
-func (n *anode) FillBlockView(
-	view *containers.Batch, colIdxes []int, mp *mpool.MPool,
-) (err error) {
-	for _, colIdx := range colIdxes {
-		orig := n.data.Vecs[colIdx]
-		view.AddVector(n.data.Attrs[colIdx], orig.CloneWindow(0, orig.Length(), mp))
+	dst := n.data.Vecs[n.table.GetLocalSchema(n.isTombstone).PhyAddrKey.Idx]
+	if col.Length() > 0 {
+		err = dst.UnionBatch(col, 0, col.Length(), nil, dst.MPool())
 	}
-	view.Deletes = n.data.Deletes
+	cnvector.ReleaseVector(col)
 	return
 }
 
@@ -194,11 +209,11 @@ func (n *anode) Compact() {
 
 func (n *anode) GetValue(col int, row uint32) (any, bool, error) {
 	vec := n.data.Vecs[col]
-	return vec.Get(int(row)), vec.IsNull(int(row)), nil
+	return vec.GetValue(int(row)), vec.IsNull(uint64(int(row))), nil
 }
 
 func (n *anode) RangeDelete(start, end uint32) error {
-	n.data.RangeDelete(int(start), int(end+1))
+	n.data.RangeDelete(int(start), int(end+1), engine.DefaultAllocator)
 	return nil
 }
 
@@ -213,22 +228,28 @@ func (n *anode) PrintDeletes() string {
 	return nulls.String(n.data.Deletes)
 }
 
-func (n *anode) WindowColumn(start, end uint32, pos int) (vec containers.Vector, err error) {
+func (n *anode) WindowColumn(start, end uint32, pos int) (vec *cnvector.Vector, err error) {
 	data := n.data
-	deletes := data.WindowDeletes(int(start), int(end-start), false)
+	deletes := data.WindowDeletes(int(start), int(end-start))
 	if deletes != nil {
-		vec = data.Vecs[pos].CloneWindow(int(start), int(end-start))
-		vec.CompactByBitmap(deletes)
-	} else {
-		vec = data.Vecs[pos].Window(int(start), int(end-start))
+		defer deletes.Free()
+		src := data.Vecs[pos]
+		if vec, err = src.CloneWindow(int(start), int(end), src.MPool()); err != nil {
+			return
+		}
+		if err = vec.ShrinkByMask(deletes.GetBitmap(), true, 0, vec.MPool()); err != nil {
+			vec.Free(vec.MPool())
+			vec = nil
+		}
+		return
 	}
-	return
+	return data.Vecs[pos].Window(int(start), int(end))
 }
 
-func (n *anode) Window(start, end uint32) (bat *containers.Batch, err error) {
+func (n *anode) Window(start, end uint32) (bat *batch.BatchWithDeletes, err error) {
 	data := n.data
 	if data.HasDelete() {
-		bat = data.CloneWindow(int(start), int(end-start))
+		bat = data.CloneWindow(int(start), int(end-start), engine.DefaultAllocator)
 		bat.Compact()
 	} else {
 		bat = data.Window(int(start), int(end-start))
@@ -236,21 +257,32 @@ func (n *anode) Window(start, end uint32) (bat *containers.Batch, err error) {
 	return
 }
 
-func (n *anode) Scan(ctx context.Context, bat **containers.Batch, colIdxes []int, mp *mpool.MPool) {
+func (n *anode) Scan(ctx context.Context, bat **batch.BatchWithDeletes, colIdxes []int, mp *mpool.MPool) error {
 	if *bat == nil {
-		*bat = containers.NewBatch()
+		newBat := batch.NewBatchWithDeletes(0)
 		for _, colIdx := range colIdxes {
 			orig := n.data.Vecs[colIdx]
-			attr := n.data.Attrs[colIdx]
-			(*bat).AddVector(attr, orig.CloneWindow(0, orig.Length(), mp))
+			vec, err := orig.CloneWindow(0, orig.Length(), mp)
+			if err != nil {
+				newBat.Close()
+				return err
+			}
+			newBat.AddVector(vec)
 		}
-		return
+		*bat = newBat
+		return nil
 	}
-	for _, colIdx := range colIdxes {
+	for pos, colIdx := range colIdxes {
 		orig := n.data.Vecs[colIdx]
-		attr := n.data.Attrs[colIdx]
-		(*bat).GetVectorByName(attr).Extend(orig)
+		if orig.Length() == 0 {
+			continue
+		}
+		dst := (*bat).Vecs[pos]
+		if err := dst.UnionBatch(orig, 0, orig.Length(), nil, dst.MPool()); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 func (n *anode) Prefetch() error {

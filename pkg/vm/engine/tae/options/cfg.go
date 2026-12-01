@@ -88,10 +88,6 @@ type LogtailCfg struct {
 	PageSize int32 `toml:"page-size"`
 }
 
-type MergeConfig struct {
-	DisableZMBasedMerge bool
-}
-
 type LogtailServerCfg struct {
 	RpcMaxMessageSize      int64
 	RpcEnableChecksum      bool

@@ -32,7 +32,6 @@ import (
 func TestAlterTableDropPartition(t *testing.T) {
 	runPartitionTableCreateAndDeleteTestsWithAware(
 		t,
-		func(c embed.Cluster) int32 { return 0 },
 		"create table %s (c int comment 'abc', b int) partition by list (c) (partition p0 values in (1, 2), partition p1 values in (3, 4), partition p2 values in (5, 6))",
 		partition.PartitionMethod_List,
 		func(idx int, p partition.Partition) {
@@ -104,7 +103,6 @@ func TestAlterTableDropPartition(t *testing.T) {
 func TestAlterTableTruncatePartition(t *testing.T) {
 	runPartitionTableCreateAndDeleteTestsWithAware(
 		t,
-		func(c embed.Cluster) int32 { return 0 },
 		"create table %s (c int comment 'abc', b int) partition by list (c) (partition p0 values in (1, 2), partition p1 values in (3, 4), partition p2 values in (5, 6))",
 		partition.PartitionMethod_List,
 		func(idx int, p partition.Partition) {
@@ -190,7 +188,6 @@ func TestAlterTableTruncatePartition(t *testing.T) {
 func TestAlterTableAddPartition(t *testing.T) {
 	runPartitionTableCreateAndDeleteTestsWithAware(
 		t,
-		func(c embed.Cluster) int32 { return 0 },
 		"create table %s (c int comment 'abc', b int) partition by list (c) (partition p0 values in (1, 2), partition p1 values in (3, 4))",
 		partition.PartitionMethod_List,
 		func(idx int, p partition.Partition) {
@@ -263,7 +260,6 @@ func TestAlterTableAddPartition(t *testing.T) {
 func TestAlterTableAddPartition_List_OverlapShouldFail(t *testing.T) {
 	runPartitionTableCreateAndDeleteTestsWithAware(
 		t,
-		func(c embed.Cluster) int32 { return 0 },
 		"create table %s (c int comment 'abc', b int) partition by list (c) (partition p0 values in (1, 2), partition p1 values in (3))",
 		partition.PartitionMethod_List,
 		func(idx int, p partition.Partition) {},
@@ -294,7 +290,6 @@ func TestAlterTableAddPartition_List_OverlapShouldFail(t *testing.T) {
 func TestAlterTableAddPartition_List_DuplicateWithinNewPartitionShouldFail(t *testing.T) {
 	runPartitionTableCreateAndDeleteTestsWithAware(
 		t,
-		func(c embed.Cluster) int32 { return 0 },
 		"create table %s (c int comment 'abc', b int) partition by list (c) (partition p0 values in (1))",
 		partition.PartitionMethod_List,
 		func(idx int, p partition.Partition) {},
@@ -324,7 +319,6 @@ func TestAlterTableAddPartition_List_DuplicateWithinNewPartitionShouldFail(t *te
 func TestAlterTableAddPartition_Range_Success(t *testing.T) {
 	runPartitionTableCreateAndDeleteTestsWithAware(
 		t,
-		func(c embed.Cluster) int32 { return 0 },
 		"create table %s (c int comment 'abc', b int) partition by range columns(c) (partition p0 values less than (10), partition p1 values less than (20))",
 		partition.PartitionMethod_Range,
 		func(idx int, p partition.Partition) {},
@@ -348,7 +342,6 @@ func TestAlterTableAddPartition_Range_Success(t *testing.T) {
 func TestAlterTableAddPartition_Range_InvalidOrderShouldFail(t *testing.T) {
 	runPartitionTableCreateAndDeleteTestsWithAware(
 		t,
-		func(c embed.Cluster) int32 { return 0 },
 		"create table %s (c int comment 'abc', b int) partition by range columns(c) (partition p0 values less than (10), partition p1 values less than (20))",
 		partition.PartitionMethod_Range,
 		func(idx int, p partition.Partition) {},
@@ -378,7 +371,6 @@ func TestAlterTableAddPartition_Range_InvalidOrderShouldFail(t *testing.T) {
 func TestAlterTableAddPartition_Hash_ShouldFail(t *testing.T) {
 	runPartitionTableCreateAndDeleteTestsWithAware(
 		t,
-		func(c embed.Cluster) int32 { return 0 },
 		"create table %s (c int comment 'abc', b int) partition by hash(c) partitions 2",
 		partition.PartitionMethod_Hash,
 		func(idx int, p partition.Partition) {},
@@ -408,7 +400,6 @@ func TestAlterTableAddPartition_Hash_ShouldFail(t *testing.T) {
 func TestAlterTablePartitionBy(t *testing.T) {
 	runPartitionTableCreateAndDeleteTestsWithAware(
 		t,
-		func(c embed.Cluster) int32 { return 0 },
 		"create table %s (c int comment 'abc', b int) partition by hash(c) partitions 2",
 		partition.PartitionMethod_Hash,
 		func(idx int, p partition.Partition) {

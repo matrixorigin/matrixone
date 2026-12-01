@@ -54,6 +54,26 @@ type runSQLCoordinatorWithSQL interface {
 	CancelAndWaitRunningSQLWithSQL(ctx context.Context, keepToken uint64, currentSQL string) error
 }
 
+var errPythonRoutineInRetryPlan = moerr.NewInternalErrorNoCtx("retry plan contains a Python routine")
+
+// A worker can have run on another CN even when this coordinator only saw a
+// transaction conflict. Inspect the failed attempt's bound expressions,
+// including a DDL's source query, before allowing a new execution generation.
+func planMayReplayPython(p *plan.Plan) bool {
+	query := p.GetQuery()
+	if query == nil {
+		query = p.GetDdl().GetQuery()
+	}
+	return plan.VisitExpressionsInOwner(query, func(root *plan.Expr) error {
+		return plan.VisitExprTree(root, func(expr *plan.Expr) error {
+			if expr.GetF().GetRoutineCall().GetPython() != nil {
+				return errPythonRoutineInRetryPlan
+			}
+			return nil
+		})
+	}) != nil
+}
+
 func statementHasSQLCalcFoundRows(stmt tree.Statement) bool {
 	selectStmt, ok := stmt.(*tree.Select)
 	if !ok || selectStmt == nil {
@@ -178,7 +198,7 @@ func (c *Compile) Compile(
 	// rolling back the caller's workspace statement. This also covers
 	// frontend background execution and reused Compile instances.
 	if c.proc != nil && c.proc.IncrStatementDisabled() {
-		if err = validateTemporalResultProtocol(c.proc, queryPlan); err != nil {
+		if err = validateTemporalResultContracts(queryPlan); err != nil {
 			return err
 		}
 		queryPlan, err = c.prepareCreateNamePlan(queryPlan)
@@ -186,22 +206,10 @@ func (c *Compile) Compile(
 			return err
 		}
 	}
-	if err = validateJSONStringConsumerProtocol(c.proc, queryPlan); err != nil {
-		return err
-	}
 	if err = plan.RequireLegacyCollations(queryPlan); err != nil {
 		return err
 	}
-	if err = validateTemporalResultProtocol(c.proc, queryPlan); err != nil {
-		return err
-	}
-	if err = validateOctStringProtocol(c.proc, queryPlan); err != nil {
-		return err
-	}
-	if err = validateHexMySQLNumericProtocol(c.proc, queryPlan); err != nil {
-		return err
-	}
-	if err = validateIncompleteTemporalStringProtocol(c.proc, queryPlan); err != nil {
+	if err = validateTemporalResultContracts(queryPlan); err != nil {
 		return err
 	}
 	if c.indexMaintenanceSpec != nil {
@@ -216,9 +224,6 @@ func (c *Compile) Compile(
 
 	// clear the last query context to avoid process reuse.
 	c.proc.ResetQueryContext()
-
-	// clear the clone txn operator to avoid reuse.
-	c.proc.ResetCloneTxnOperator()
 
 	// Bind a new plan to the transaction snapshot before any pipeline or
 	// pre-pipeline lock can advance an RC transaction's mutable snapshot. A
@@ -457,7 +462,7 @@ func expressionsContainUnresolvedFullText(expressions []*plan.Expr) bool {
 // Run executes the pipeline and returns the result.
 func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 	defer func() { err = process.UnwrapPipelineFailure(err) }()
-	if err = validateTemporalResultProtocol(c.proc, c.pn); err != nil {
+	if err = validateTemporalResultContracts(c.pn); err != nil {
 		return nil, err
 	}
 	if c.pn.GetDdl().GetDropTable() != nil {
@@ -477,19 +482,6 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 	warningsSucceeded := false
 	defer func() { warnings.finish(warningsSucceeded, warningDestination) }()
 
-	// Cached plans can outlive the negotiated cluster capability.
-	if err = validateJSONStringConsumerProtocol(c.proc, c.pn); err != nil {
-		return nil, err
-	}
-	if err = validateOctStringProtocol(c.proc, c.pn); err != nil {
-		return nil, err
-	}
-	if err = validateHexMySQLNumericProtocol(c.proc, c.pn); err != nil {
-		return nil, err
-	}
-	if err = validateIncompleteTemporalStringProtocol(c.proc, c.pn); err != nil {
-		return nil, err
-	}
 	var txnOperator = c.proc.GetTxnOperator()
 
 	// init context for pipeline.
@@ -696,7 +688,8 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 		if err == nil {
 			allocationAttempt, err = runC.beginAllocationAccountAttempt()
 		}
-		if err == nil {
+		executionMayHaveStarted := err == nil
+		if executionMayHaveStarted {
 			err = runC.runPipelineAttempt(func() error {
 				preRunWall = carriedPreRunWall + time.Since(preRunOnceStart)
 				attemptPreRunWall = preRunWall
@@ -742,7 +735,7 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 		// Seal before cancellation: a late terminal RPC must not leak diagnostics.
 		warnings.discard()
 		c.fatalLog(retryTimes, err)
-		if !c.canRetry(err) {
+		if !c.canRetry(err) || (executionMayHaveStarted && planMayReplayPython(runC.pn)) {
 			// runOnce may return after a local or coordinator branch fails while a
 			// remote branch is still unwinding. Quiesce every producer before the
 			// attempt-owned sink releases its file and reservations; a generation

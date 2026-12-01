@@ -110,7 +110,9 @@ func sortBatch(
 		}
 	}
 	ctr.initSpillKeyMetadata(fs)
-	ctr.generateCompares(fs)
+	if err = ctr.generateCompares(fs); err != nil {
+		return nil, err
+	}
 
 	desc, nullsLast := orderFlags(fs)
 	chunkRows := sortChunkRows(input)
@@ -262,12 +264,9 @@ func sortBatchWithColumns(
 	combined.Vecs = append(combined.Vecs[:0], input.Vecs...)
 	combined.Vecs = append(combined.Vecs, orderCols...)
 	combined.Vecs = append(combined.Vecs, extra...)
-	combined.Attrs = make([]string, len(combined.Vecs))
-	copy(combined.Attrs, input.Attrs)
 	combined.Recursive = input.Recursive
 	combined.SetRowCount(input.RowCount())
 	dataCols := len(input.Vecs)
-	inputAttrs := append([]string(nil), input.Attrs...)
 
 	sorted, err := sortBatch(proc, combined, fs, threshold, analyzer, inputConsumed, mp)
 	if err != nil {
@@ -284,7 +283,6 @@ func sortBatchWithColumns(
 	sortedOrder := append([]*vector.Vector(nil), sorted.Vecs[dataCols:dataCols+orderCount]...)
 	sortedExtra := append([]*vector.Vector(nil), sorted.Vecs[dataCols+orderCount:]...)
 	sorted.Vecs = sorted.Vecs[:dataCols]
-	sorted.Attrs = inputAttrs
 	return sorted, sortedOrder, sortedExtra, nil
 }
 
@@ -292,15 +290,7 @@ func orderFlags(fs []*plan.OrderBySpec) (desc, nullsLast []bool) {
 	desc = make([]bool, len(fs))
 	nullsLast = make([]bool, len(fs))
 	for i, f := range fs {
-		desc[i] = f.Flag&plan2.OrderBySpec_DESC != 0
-		switch {
-		case f.Flag&plan2.OrderBySpec_NULLS_FIRST != 0:
-			nullsLast[i] = false
-		case f.Flag&plan2.OrderBySpec_NULLS_LAST != 0:
-			nullsLast[i] = true
-		default:
-			nullsLast[i] = desc[i]
-		}
+		desc[i], nullsLast[i] = colexec.OrderFlags(f.Flag)
 	}
 	return desc, nullsLast
 }
@@ -354,14 +344,14 @@ func (ctr *container) appendSortedChunk(
 		sels[i] = int64(i)
 	}
 	mosort.SortByVectorsWithTypes(sels, orderCols, desc, nullsLast, ctr.orderTypes)
-	if err = chunk.Shuffle(sels, ctr.sortAllocator(proc)); err != nil {
+	if err = chunk.Permute(sels, ctr.sortAllocator(proc)); err != nil {
 		freeOrderColumns(proc.Mp(), chunk, orderCols)
 		chunk.Clean(ctr.sortAllocator(proc))
 		return err
 	}
 	for _, vec := range orderCols {
 		if vec != nil && !batchContainsVector(chunk, vec) {
-			if err = vec.Shuffle(sels, vec.MPool()); err != nil {
+			if err = vec.Permute(sels, vec.MPool()); err != nil {
 				freeOrderColumns(proc.Mp(), chunk, orderCols)
 				chunk.Clean(ctr.sortAllocator(proc))
 				return err

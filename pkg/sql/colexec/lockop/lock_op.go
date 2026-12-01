@@ -223,7 +223,10 @@ func callSkipLocked(
 			continue
 		}
 
-		accepted := make([]int64, 0, input.RowCount())
+		accepted := &lockOp.ctr.accepted
+		if err := accepted.InitWithSize(int64(input.RowCount()), proc.Mp()); err != nil {
+			return result, err
+		}
 		for rowIdx := 0; rowIdx < input.RowCount(); rowIdx++ {
 			if err := proc.Ctx.Err(); err != nil {
 				return result, err
@@ -259,19 +262,19 @@ func callSkipLocked(
 				result.Batch = nil
 				return result, lockOp.ctr.retryError
 			}
-			accepted = append(accepted, int64(rowIdx))
+			accepted.Add(uint64(rowIdx))
 		}
 
 		output, err := input.Dup(proc.Mp())
 		if err != nil {
 			return result, err
 		}
-		if err := output.Shrink(accepted, false, proc.Mp()); err != nil {
+		if err := output.ShrinkByMask(accepted, false, 0, proc.Mp()); err != nil {
 			output.Clean(proc.Mp())
 			return result, err
 		}
 		result.Batch = output
-		if len(accepted) == 0 && !input.Last() && result.Status != vm.ExecStop {
+		if accepted.IsEmpty() && !input.Last() && result.Status != vm.ExecStop {
 			output.Clean(proc.Mp())
 			// An all-skipped batch must not look like EOF to LIMIT or any other
 			// downstream operator. Pull another candidate batch instead.
@@ -926,7 +929,7 @@ func doLock(
 	}
 	exactMutation := exactMutationRows(ctx)
 	if exactMutation && opts.lockTable {
-		return false, false, timestamp.Timestamp{}, moerr.NewLockNeedUpgradeNoCtx()
+		return false, false, timestamp.Timestamp{}, moerr.NewInvalidStateNoCtx("exact row mutation cannot acquire a table lock")
 	}
 	fetchFunc := opts.fetchFunc
 	if fetchFunc == nil {
@@ -1062,10 +1065,6 @@ func doLock(
 		txn.ID,
 		options,
 		txnOp,
-		fetchFunc,
-		vec,
-		opts,
-		pkType,
 	)
 	opts.lockRead.Finish(lockCtx, resource.LockReadAcquisition, acquisitionStart, err)
 	opts.lockRead.ObserveAcquisitionConflict(result.HasConflict, err)
@@ -1447,103 +1446,25 @@ func lockWithRetry(
 	txnID []byte,
 	options lock.LockOptions,
 	txnOp client.TxnOperator,
-	fetchFunc FetchLockRowsFunc,
-	vec *vector.Vector,
-	opts LockOptions,
-	pkType types.Type,
 ) (lock.Result, error) {
-	if opts.noWait || opts.skipLocked {
-		return LockWithMayUpgrade(
-			ctx,
-			lockService,
-			tableID,
-			rows,
-			txnID,
-			options,
-			fetchFunc,
-			vec,
-			opts,
-			pkType,
-		)
-	}
 	var result lock.Result
 	var err error
-	retryState := lockRetryState{}
-
+	var retryState lockRetryState
 	for {
 		options, err = refreshLockWaitOptions(options)
 		if err != nil {
 			return result, err
 		}
-		// A retryable bind/backend error can be returned by the table-level attempt
-		// after the row-level request already reported NeedUpgrade. Keep every
-		// attempt in one upgrade-aware state machine so retries cannot drift back to
-		// raw row locking and surface NeedUpgrade to the caller.
-		result, err = LockWithMayUpgrade(
-			ctx,
-			lockService,
-			tableID,
-			rows,
-			txnID,
-			options,
-			fetchFunc,
-			vec,
-			opts,
-			pkType,
-		)
+		// The lock owner decides how to represent these keys. Retrying a
+		// routing failure must preserve the request's scope.
+		result, err = lockService.Lock(ctx, tableID, rows, txnID, options)
+		if options.NoWait {
+			return result, err
+		}
 		if !canRetryLock(ctx, tableID, txnOp, err, &retryState) {
 			return result, getLockRetryExitError(ctx, err)
 		}
 	}
-}
-
-func LockWithMayUpgrade(
-	ctx context.Context,
-	lockService lockservice.LockService,
-	tableID uint64,
-	rows [][]byte,
-	txnID []byte,
-	options lock.LockOptions,
-	fetchFunc FetchLockRowsFunc,
-	vec *vector.Vector,
-	opts LockOptions,
-	pkType types.Type,
-) (lock.Result, error) {
-	var err error
-	options, err = refreshLockWaitOptions(options)
-	if err != nil {
-		return lock.Result{}, err
-	}
-	result, err := lockService.Lock(ctx, tableID, rows, txnID, options)
-	if !moerr.IsMoErrCode(err, moerr.ErrLockNeedUpgrade) {
-		return result, err
-	}
-	if opts.noWait || opts.skipLocked || options.NoWait {
-		return result, err
-	}
-	if options.KeepRows && !opts.lockTable {
-		// Catalog name admission must not widen to unrelated catalog rows.
-		return result, err
-	}
-
-	// if return ErrLockNeedUpgrade, manually upgrade the lock and retry
-	logutil.Infof("Trying to upgrade lock level due to too many row level locks for txn %s", txnID)
-	opts = opts.WithLockTable(true, false)
-	_, nrows, ng := fetchFunc(
-		vec,
-		opts.parker,
-		pkType,
-		opts.maxCountPerLock,
-		opts.lockTable,
-		opts.filter,
-		opts.filterCols,
-	)
-	options.Granularity = ng
-	options, err = refreshLockWaitOptions(options)
-	if err != nil {
-		return lock.Result{}, err
-	}
-	return lockService.Lock(ctx, tableID, nrows, txnID, options)
 }
 
 func canRetryLock(
@@ -2118,6 +2039,8 @@ func (lockOp *LockOp) AddLockTargetWithPartitionAndMode(
 
 func (lockOp *LockOp) Reset(proc *process.Process, pipelineFailed bool, err error) {
 	lockOp.cleanSkipLockedOutput(proc)
+	// The next run may use another process pool.
+	lockOp.ctr.accepted.Free()
 	clear(lockOp.ctr.refresh.replaced)
 	lockOp.resetParker()
 	lockOp.ctr.retryError = nil
@@ -2128,6 +2051,7 @@ func (lockOp *LockOp) Reset(proc *process.Process, pipelineFailed bool, err erro
 // Free free mem
 func (lockOp *LockOp) Free(proc *process.Process, pipelineFailed bool, err error) {
 	lockOp.cleanSkipLockedOutput(proc)
+	lockOp.ctr.accepted.Free()
 	lockOp.ctr.refresh.free()
 	lockOp.cleanParker()
 	lockOp.ctr.relations = nil

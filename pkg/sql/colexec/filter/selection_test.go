@@ -18,8 +18,11 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -82,6 +85,10 @@ func TestFilterSelectionOutputMatchesCompactedOutput(t *testing.T) {
 		got, sawSelection := runFilter(t, tc.arg, tc.proc, true)
 		require.Equal(t, want, got, "case %d", i)
 		require.True(t, sawSelection, "case %d keeps a strict subset of rows", i)
+		require.True(t, tc.arg.ctr.selection.view.HoldsSelectionMemory(), "case %d", i)
+		tc.arg.Reset(tc.proc, false, nil)
+		// Reset returns the view's selection words to the pool.
+		require.False(t, tc.arg.ctr.selection.view.HoldsSelectionMemory(), "case %d", i)
 
 		for _, child := range tc.arg.Children {
 			child.Reset(tc.proc, false, nil)
@@ -103,7 +110,8 @@ func TestFilterSelectedInput(t *testing.T) {
 		source := MakeFilterMockBatchs(proc.Mp())
 		physicalRows := source.RowCount()
 		var selection bitmap.Bitmap
-		selection.InitWithSize(int64(physicalRows))
+		selection.Init(bitmapTestMP)
+		mustBitmapOK(selection.InitWithSize(int64(physicalRows), bitmapTestMP))
 		var selectedRows []int
 		for row := 0; row < physicalRows; row += 3 {
 			selection.Add(uint64(row))
@@ -117,7 +125,7 @@ func TestFilterSelectedInput(t *testing.T) {
 				wantRows = append(wantRows, flat[row])
 			}
 		}
-		source.SetSelection(physicalRows, &selection)
+		source.SetSelection(&selection)
 		tc.arg.Children = nil
 		tc.arg.AppendChild(colexec.NewMockOperator().WithBatchs([]*batch.Batch{source}))
 		require.NoError(t, tc.arg.Prepare(proc))
@@ -174,4 +182,84 @@ func TestFilterSelectionEdgeConfiguration(t *testing.T) {
 	parent.Free(proc, false, nil)
 	proc.Free()
 	require.Zero(t, proc.Mp().CurrNB())
+}
+
+// The view's selection is memory charged to the filter's account: the
+// account cannot be set or cleared while the view still holds its words.
+func TestFilterAccountGuardsSelectionMemory(t *testing.T) {
+	mp := mpool.MustNewZero()
+	registry, err := mpool.NewAllocationAccountRegistry(1, 128)
+	require.NoError(t, err)
+	account, err := registry.Open(1 << 20)
+	require.NoError(t, err)
+
+	arg := &Filter{}
+	_, err = arg.ctr.selection.view.OwnSelection(mp, 64)
+	require.NoError(t, err)
+	if arg.ActivatesAllocationAccountLifecycle() {
+		require.ErrorIs(t, arg.SetAllocationAccount(account), mpool.ErrAllocationAccountInvariant)
+	}
+	arg.ctr.account = account
+	require.ErrorIs(t, arg.ClearAllocationAccount(account), mpool.ErrAllocationAccountLive)
+
+	arg.ctr.selection.view.FreeSelection()
+	require.NoError(t, arg.ClearAllocationAccount(account))
+	require.Zero(t, mp.CurrNB())
+	_, _, err = registry.CompleteTerminal(account)
+	require.NoError(t, err)
+}
+
+// boolLit is a constant BOOL filter condition; null makes it NULL.
+func boolLit(v, null bool) *plan.Expr {
+	return &plan.Expr{
+		Typ:  plan.Type{Id: int32(types.T_bool)},
+		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: null, Value: &plan.Literal_Bval{Bval: v}}},
+	}
+}
+
+// A constant condition keeps every row or none, on the compacting path, the
+// selection path, and after a partial predicate.
+func TestFilterConstantConditions(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		konst *plan.Expr
+		keep  bool
+	}{{"true", boolLit(true, false), true}, {"false", boolLit(false, false), false}, {"null", boolLit(false, true), false}} {
+		for _, output := range []bool{false, true} {
+			for _, afterPartial := range []bool{false, true} {
+				base := makeTestCases(t)[0] // a > 10
+				arg, proc := base.arg, base.proc
+				exprs := []*plan.Expr{tc.konst}
+				if afterPartial {
+					exprs = []*plan.Expr{arg.FilterExprs[0], tc.konst}
+				}
+				arg.FilterExprs = exprs
+				resetChildren(arg, proc)
+				require.NoError(t, arg.Prepare(proc))
+				arg.SetSelectionOutput(output)
+				got, _ := runFilter(t, arg, proc, output)
+				rows := 0
+				for _, b := range got {
+					rows += len(b)
+				}
+				switch {
+				case !tc.keep:
+					require.Zero(t, rows, "%s output=%v after=%v", tc.name, output, afterPartial)
+				case afterPartial:
+					require.Positive(t, rows)
+				default:
+					mock := MakeFilterMockBatchs(proc.Mp())
+					require.Equal(t, 2*mock.RowCount(), rows) // two input batches
+					mock.Clean(proc.Mp())
+				}
+				for _, child := range arg.Children {
+					child.Reset(proc, false, nil)
+					child.Free(proc, false, nil)
+				}
+				arg.Reset(proc, false, nil)
+				arg.Free(proc, false, nil)
+				proc.Free()
+			}
+		}
+	}
 }

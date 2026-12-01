@@ -20,6 +20,7 @@ package function
 import "C"
 import (
 	"fmt"
+	"runtime"
 	"unsafe"
 
 	_ "github.com/matrixorigin/matrixone/cgo"
@@ -69,10 +70,13 @@ func c_xcall(f *XCallFunction, mp *mpool.MPool, length int, result *vector.Vecto
 		f.args = make([]xcallArgs, len(argvecs)+1)
 	}
 
-	result.FillRawPtrLen(f.args[0].ptrLens[0:6])
+	// Copies of read-only null bitmaps, which C reads through raw pointers.
+	keepAlive := make([][]uint64, 0, len(argvecs)+1)
+	keepAlive = append(keepAlive, result.FillRawPtrLen(f.args[0].ptrLens[0:6]))
 	for i, argvec := range argvecs {
-		argvec.FillRawPtrLen(f.args[i+1].ptrLens[0:6])
+		keepAlive = append(keepAlive, argvec.FillRawPtrLen(f.args[i+1].ptrLens[0:6]))
 	}
+	defer runtime.KeepAlive(keepAlive)
 
 	if f.clHost == "CGO" {
 		f.ErrStr[0] = 0
@@ -100,7 +104,7 @@ func newXCallFunction(xfId int64) *XCallFunction {
 }
 
 // So far XCall only support strict, not generating null, and fixed length result.
-func (xcall *XCallFunction) XCall(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func (xcall *XCallFunction) XCall(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	if xcall.clHost == "" {
 		// initilize runtime info
 		val, err := proc.GetResolveVariableFunc()("cl_host", true, false)
@@ -137,21 +141,6 @@ func (xcall *XCallFunction) XCall(ivecs []*vector.Vector, result vector.Function
 	rsNull := resultVec.GetNulls()
 
 	nullsInited := false
-	if selectList != nil {
-		if selectList.IgnoreAllRow() {
-			rsNull.AddRange(0, uint64(length))
-			return nil
-		}
-		if !selectList.ShouldEvalAllRow() {
-			rsNull.InitWithSize(length)
-			nullsInited = true
-			for i := 0; i < length; i++ {
-				if selectList.Contains(uint64(i)) {
-					rsNull.Add(uint64(i))
-				}
-			}
-		}
-	}
 
 	for _, v := range ivecs {
 		if v.IsConst() {
@@ -162,7 +151,9 @@ func (xcall *XCallFunction) XCall(ivecs []*vector.Vector, result vector.Function
 		} else {
 			if v.HasNull() {
 				if !nullsInited {
-					rsNull.InitWithSize(length)
+					if err := rsNull.InitWithSize(length, resultVec.MPool()); err != nil {
+						return err
+					}
 					nullsInited = true
 				}
 				nulls.Or(rsNull, v.GetNulls(), rsNull)
@@ -183,7 +174,7 @@ func (xcall *XCallFunction) XCall(ivecs []*vector.Vector, result vector.Function
 // holds to.
 //
 // That domain is not the same for all four overloads. l2_distance is a float32-domain value for
-// every base type, including vecf64, so moarray.L2Distance rounds through float32 before checking:
+// every base type, including vecf64, so arrayL2Distance rounds through float32 before checking:
 // a float64 1e40 is finite but float32(1e40) is +Inf, and the scalar errors on it. The same is true
 // of l2_distance_sq on a float32 base, whose square is accumulated in float32. l2_distance_sq on
 // vecf64 is the one exception -- it returns the raw float64 square by design, as IVF's squared

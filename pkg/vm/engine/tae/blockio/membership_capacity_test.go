@@ -32,7 +32,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/stretchr/testify/require"
 )
 
@@ -100,8 +99,8 @@ func TestMembershipMetadataRefusalRunsBorrowedPredicate(t *testing.T) {
 		t.Fatal("borrowed selection must not use the mutating Apply callback")
 		return engine.ReaderFilterResult{}, nil
 	}
-	cache := containers.NewVectors(4)
-	t.Cleanup(func() { request.FreeMembership(mp); output.Clean(mp); cache.Free(mp) })
+	cache := batch.NewWithVectors(4)
+	t.Cleanup(func() { request.FreeMembership(mp); output.Clean(mp); cache.FreeColumns(mp) })
 	memberCalls, predicateCalls := 0, 0
 	request.Membership.Select = func(bat *batch.Batch, _ []int) (engine.ReaderFilterResult, error) {
 		memberCalls++
@@ -140,7 +139,7 @@ func TestMembershipScratchDoesNotStarveOutput(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
 	t.Cleanup(proc.Free)
 	typs := []types.Type{types.T_int32.ToType(), types.T_int32.ToType()}
-	input := batch.NewWithSchema(nil, typs, mp)
+	input := batch.NewWithTypes(typs, mp)
 	t.Cleanup(func() { input.Clean(mp) })
 	for row := range 8 {
 		for col, v := range input.Vecs {
@@ -198,7 +197,7 @@ func TestMembershipScratchDoesNotStarveOutput(t *testing.T) {
 				})
 				allocation, err := mp.WithAccount(account, mpool.AllocationOwnerSelection, 1, mpool.AllocationCapacityClassDefault)
 				require.NoError(t, err)
-				output := batch.NewWithSchema(nil, typs, allocation)
+				output := batch.NewWithTypes(typs, allocation)
 				t.Cleanup(func() { freeTestBatchWithOwnPools(output) })
 				original := append([]*vector.Vector(nil), output.Vecs...)
 				request := &engine.ReaderFilterRequest{
@@ -213,8 +212,8 @@ func TestMembershipScratchDoesNotStarveOutput(t *testing.T) {
 					t.Fatal("scoped reads must use the borrowed Select route")
 					return engine.ReaderFilterResult{}, nil
 				}
-				cache := containers.NewVectors(4)
-				t.Cleanup(func() { request.FreeMembership(mp); cache.Free(mp) })
+				cache := batch.NewWithVectors(4)
+				t.Cleanup(func() { request.FreeMembership(mp); cache.FreeColumns(mp) })
 				memberCalls, predicateCalls := 0, 0
 				var memberUsed uint64
 				var evaluate func(*batch.Batch, []int) (engine.ReaderFilterResult, error)

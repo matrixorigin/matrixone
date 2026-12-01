@@ -766,11 +766,8 @@ func TestViewDescriptionSubscription(t *testing.T) {
 			}, executor.Options{}.WithDatabase(catalog.MO_CATALOG).
 				WithAccountID(tenantID).WithWaitCommittedLogApplied())
 		}
-		defer func() {
-			restoreCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			require.NoError(t, replaceColumns(restoreCtx, sysview.InformationSchemaColumnsDDL))
-		}()
+		// This test owns the subscriber. Dropping the account also removes its
+		// COLUMNS view on failure, while the fixture quarantines failed scenarios.
 		require.NoError(t, replaceColumns(ctx, sysview.InformationSchemaColumnsV58DDL()))
 		var legacyColumn string
 		require.NoError(t, subscriber.QueryRowContext(ctx,
@@ -1172,6 +1169,12 @@ func TestViewDescriptionSubscription(t *testing.T) {
 			}) {
 				return
 			}
+			// Authorization and source remapping own separate execution budgets.
+			// Keep the prepared statement and connection across the phase boundary.
+			cancel()
+			sourceCtx, sourceCancel := context.WithTimeout(t.Context(), 90*time.Second)
+			defer sourceCancel()
+			ctx = sourceCtx
 			defer func() {
 				cleanup(t, sys, "drop publication view_description_publication")
 				cleanup(t, sys, "create publication view_description_publication database view_description_pub account view_description_sub")

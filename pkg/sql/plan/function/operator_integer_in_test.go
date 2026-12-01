@@ -65,7 +65,7 @@ func checkIntegerMembership[T constraints.Integer](t *testing.T, typ types.T, me
 					// The same closure processes multiple batches and vector shapes.
 					for _, rows := range []int{len(probes), 0, len(probes)} {
 						require.NoError(t, out.PreExtendAndReset(rows))
-						require.NoError(t, fn([]*vector.Vector{input, list}, out, proc, rows, nil))
+						require.NoError(t, fn([]*vector.Vector{input, list}, out, proc, rows))
 						result := out.GetResultVector()
 						for i := 0; i < rows; i++ {
 							physical := i
@@ -161,7 +161,7 @@ func TestIntegerMembershipBitmapAdmission(t *testing.T) {
 			require.NoError(t, vector.AppendFixed(list, tc.last, false, proc.Mp()))
 			list.SetSorted(true)
 			op := newOpOperatorIntegerIn[int64]()
-			require.Equal(t, tc.want, op.initBitmap(list))
+			require.Equal(t, tc.want, op.initBitmap(list, proc.Mp()))
 			if tc.want {
 				require.True(t, op.bits.Contains(uint64(tc.last)-op.lower))
 				require.False(t, op.bits.Contains(uint64(tc.last+1)-op.lower))

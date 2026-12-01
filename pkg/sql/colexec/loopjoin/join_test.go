@@ -22,6 +22,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -66,7 +67,7 @@ type countingLoopJoinExpression struct {
 func (e *countingLoopJoinExpression) Eval(
 	proc *process.Process,
 	batches []*batch.Batch,
-	selectList []bool,
+	selectList *bitmap.Bitmap,
 ) (*vector.Vector, error) {
 	e.evals++
 	return e.delegate.Eval(proc, batches, selectList)
@@ -75,7 +76,7 @@ func (e *countingLoopJoinExpression) Eval(
 func (e *countingLoopJoinExpression) EvalWithoutResultReusing(
 	proc *process.Process,
 	batches []*batch.Batch,
-	selectList []bool,
+	selectList *bitmap.Bitmap,
 ) (*vector.Vector, error) {
 	e.evals++
 	return e.delegate.EvalWithoutResultReusing(proc, batches, selectList)
@@ -98,7 +99,7 @@ type failingLoopJoinExpression struct {
 func (e *failingLoopJoinExpression) Eval(
 	proc *process.Process,
 	batches []*batch.Batch,
-	selectList []bool,
+	selectList *bitmap.Bitmap,
 ) (*vector.Vector, error) {
 	e.evals++
 	if e.evals == e.failAt {
@@ -110,7 +111,7 @@ func (e *failingLoopJoinExpression) Eval(
 func (e *failingLoopJoinExpression) EvalWithoutResultReusing(
 	proc *process.Process,
 	batches []*batch.Batch,
-	selectList []bool,
+	selectList *bitmap.Bitmap,
 ) (*vector.Vector, error) {
 	return e.delegate.EvalWithoutResultReusing(proc, batches, selectList)
 }
@@ -984,7 +985,7 @@ func TestLoopJoinNonEqCondSplitsLargeBuildBatch(t *testing.T) {
 func TestLoopJoinConditionEvaluationWindowsOnlyOversizedBuildBatches(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	buildValues := make([]int32, loopJoinConditionMaxWindowRows+1)
-	buildBat := batch.New([]string{"id"})
+	buildBat := batch.NewWithSize(1)
 	buildBat.Vecs[0] = testutil.MakeInt32Vector(
 		buildValues, []uint64{0, loopJoinConditionMaxWindowRows}, proc.Mp())
 	buildBat.SetRowCount(len(buildValues))
@@ -1532,14 +1533,14 @@ func TestLoopJoinResultBatchAdmissionMatrix(t *testing.T) {
 }
 
 func makeInt32LoopJoinBatch(mp *mpool.MPool, vals []int32) *batch.Batch {
-	bat := batch.New([]string{"id"})
+	bat := batch.NewWithSize(1)
 	bat.Vecs[0] = testutil.MakeInt32Vector(vals, nil, mp)
 	bat.SetRowCount(len(vals))
 	return bat
 }
 
 func makeVarcharLoopJoinBatch(mp *mpool.MPool, vals []string) *batch.Batch {
-	bat := batch.New([]string{"value"})
+	bat := batch.NewWithSize(1)
 	bat.Vecs[0] = testutil.MakeVarcharVector(vals, nil, mp)
 	bat.SetRowCount(len(vals))
 	return bat

@@ -17,6 +17,7 @@ package blockio
 import (
 	"context"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -28,7 +29,7 @@ import (
 )
 
 func blockDataReadExactFilter(ctx context.Context, info *objectio.BlockInfo, ds engine.DataSource,
-	columns []uint16, typs []types.Type, storageRows []int64, policy fileservice.Policy,
+	columns []uint16, typs []types.Type, storageRows *bitmap.Bitmap, policy fileservice.Policy,
 	output *batch.Batch, mp *mpool.MPool, fs fileservice.FileService,
 	filter *engine.ReaderFilterRequest, preFilterRows *int) error {
 	if ds == nil {
@@ -38,6 +39,8 @@ func blockDataReadExactFilter(ctx context.Context, info *objectio.BlockInfo, ds 
 		return err
 	}
 	rows := storageRows
+	var liveRows bitmap.Bitmap
+	defer liveRows.Free()
 	if rows == nil {
 		tombstones, err := ds.GetTombstones(ctx, &info.BlockID)
 		if err != nil {
@@ -45,14 +48,10 @@ func blockDataReadExactFilter(ctx context.Context, info *objectio.BlockInfo, ds 
 			return err
 		}
 		defer tombstones.Release()
-		if !tombstones.IsEmpty() {
-			var visible []int64
-			for row := 0; row < int(info.MetaLocation().Rows()); row++ {
-				if !tombstones.Contains(uint64(row)) {
-					visible = append(visible, int64(row))
-				}
-			}
-			rows = visible
+		// nil means that no storage selection was supplied to exact
+		// materialization; every row tombstoned is an empty selection.
+		if rows, err = buildTopInputRows(int(info.MetaLocation().Rows()), tombstones, &liveRows, mp); err != nil {
+			return err
 		}
 	}
 	stats, err := ioutil.LoadColumnsDataByExactFilter(ctx, columns, typs, fs, info.MetaLocation(), output.Vecs[:len(columns)], rows, filter.Exact, mp, policy)

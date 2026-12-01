@@ -18,6 +18,7 @@ import (
 	"context"
 	"sync"
 
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
@@ -137,7 +138,7 @@ type UuidProcMap struct {
 
 type remoteReceiverWaitState struct {
 	changed chan struct{}
-	refs    int
+	refs    refs.LockedCount
 	ownerCh process.RemotePipelineInformationChannel
 }
 

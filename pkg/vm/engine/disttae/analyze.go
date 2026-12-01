@@ -727,17 +727,19 @@ func (tbl *txnTable) scanAnalyzeColumnGroup(
 	builds *sync.Mutex,
 ) (retainedRows, readBytes uint64, err error) {
 	hasDistribution := false
+	updateZM := make([]func([]byte), len(states))
 	attrs := make([]string, 0, len(states)+1)
 	attrTypes := make([]types.Type, 0, len(states)+1)
 	for i := range states {
 		hasDistribution = hasDistribution || states[i].distribution != nil
+		updateZM[i] = index.ZMUpdater(states[i].zoneMap)
 		attrs = append(attrs, states[i].name)
 		attrTypes = append(attrTypes, states[i].typ)
 	}
 	attrs = append(attrs, catalog.Row_ID)
 	attrTypes = append(attrTypes, objectio.RowidType)
 
-	data := batch.NewWithSchema(attrs, attrTypes, proc.Mp())
+	data := batch.NewWithTypes(attrTypes, proc.Mp())
 	defer data.Clean(proc.Mp())
 	for rangeIndex := range selected {
 		descriptor := &selected[rangeIndex]
@@ -875,7 +877,7 @@ func (tbl *txnTable) scanAnalyzeColumnGroup(
 						}
 					}
 					if retainRow || (descriptor.block.IsMemBlk() && states[columnIndex].typ.Oid.IsInteger()) {
-						index.UpdateZM(states[columnIndex].zoneMap, raw)
+						updateZM[columnIndex](raw)
 					}
 					if retainRow {
 						if observeErr := states[columnIndex].ndv.ObserveSampleValue(valueHash); observeErr != nil &&

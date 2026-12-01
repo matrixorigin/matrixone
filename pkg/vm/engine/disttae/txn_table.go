@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"github.com/matrixorigin/matrixone/pkg/util/resource"
 	"math"
 	"slices"
 	"strings"
@@ -26,8 +25,11 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/util/resource"
+
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -55,8 +57,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/blockio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"go.uber.org/zap"
@@ -392,7 +392,7 @@ func (tbl *txnTable) workspaceInsertRowEstimate() float64 {
 			rows += float64(entry.bat.RowCount())
 			continue
 		}
-		idx := slices.Index(entry.bat.Attrs, catalog.ObjectMeta_ObjectStats)
+		idx := slices.Index(entry.attrs, catalog.ObjectMeta_ObjectStats)
 		if idx < 0 || idx >= len(entry.bat.Vecs) || entry.bat.Vecs[idx] == nil || entry.bat.Vecs[idx].GetType().Oid != types.T_varchar {
 			return float64(^uint64(0))
 		}
@@ -502,7 +502,7 @@ func (tbl *txnTable) Size(ctx context.Context, columnName string) (uint64, error
 		tbl.getTxn().GetSnapshotWriteOffset(),
 		func(entry Entry) {
 			if entry.typ == INSERT {
-				for i, s := range entry.bat.Attrs {
+				for i, s := range entry.attrs {
 					if _, ok := neededCols[s]; ok {
 						szInPart += uint64(entry.bat.Vecs[i].Size())
 					}
@@ -661,6 +661,25 @@ func ForeachVisibleObjects(
 	return context.Cause(ctx)
 }
 
+func (tbl *txnTable) VisibleObjectCount(ctx context.Context) (int, error) {
+	state, err := tbl.getPartitionState(ctx)
+	if err != nil {
+		return 0, err
+	}
+	snapshot := types.TimestampToTS(tbl.db.op.SnapshotTS())
+	n := 0
+	count := func(context.Context, objectio.ObjectEntry) error {
+		n++
+		return nil
+	}
+	for _, tombstone := range []bool{false, true} {
+		if err := ForeachVisibleObjects(ctx, state, snapshot, count, nil, tombstone); err != nil {
+			return 0, err
+		}
+	}
+	return n, nil
+}
+
 // not accurate!  only used by stats
 func (tbl *txnTable) ApproxObjectsNum(ctx context.Context) int {
 	part, err := tbl.getPartitionState(ctx)
@@ -677,55 +696,48 @@ func (tbl *txnTable) MaxAndMinValuesUsePlannerColumns() bool {
 }
 
 func (tbl *txnTable) MaxAndMinValues(ctx context.Context) ([][2]any, []uint8, error) {
-	var (
-		err  error
-		part *logtailreplay.PartitionState
-	)
-	if part, err = tbl.getPartitionState(ctx); err != nil {
+	part, err := tbl.getPartitionState(ctx)
+	if err != nil {
 		return nil, nil, err
 	}
 
 	var inited bool
-	cols := tbl.GetTableDef(ctx).GetCols()
+	tableDef := tbl.GetTableDef(ctx)
+	readSpec := objectio.NewColumnReadSpecFromTableDef(tableDef)
+	cols := tableDef.GetCols()
 	dataLength := len(cols) - 1
 
 	tableVal := make([][2]any, dataLength)
 	tableTypes := make([]uint8, dataLength)
 	zms := make([]objectio.ZoneMap, dataLength)
 
-	var meta objectio.ObjectDataMeta
-	var objMeta objectio.ObjectMeta
 	fs, err := fileservice.Get[fileservice.FileService](
 		tbl.getTxn().proc.Base.FileService,
 		defines.SharedFileServiceName)
 	if err != nil {
 		return nil, nil, err
 	}
-	var updateMu sync.Mutex
 	onObjFn := func(objCtx context.Context, obj objectio.ObjectEntry) error {
-		var err error
 		location := obj.Location()
-		if objMeta, err = objectio.FastLoadObjectMeta(objCtx, &location, false, fs); err != nil {
+		objMeta, err := objectio.FastLoadObjectMeta(objCtx, &location, false, fs)
+		if err != nil {
 			return err
 		}
-		updateMu.Lock()
-		defer updateMu.Unlock()
-		meta = objMeta.MustDataMeta()
-		if inited {
-			for idx := range zms {
-				zm := meta.MustGetColumn(uint16(cols[idx].Seqnum)).ZoneMap()
-				if !zm.IsInited() {
-					continue
-				}
+		meta := objMeta.MustDataMeta()
+		for idx := range zms {
+			col, err := objectio.ResolveColumnMeta(readSpec, meta, uint16(cols[idx].Seqnum))
+			if err != nil {
+				return err
+			}
+			zm := col.ZoneMap()
+			if !inited || (zm.IsInited() && !zms[idx].IsInited()) {
+				zms[idx] = zm.Clone()
+				tableTypes[idx] = uint8(cols[idx].Typ.Id)
+			} else {
 				index.MergeZM(zms[idx], zm)
 			}
-		} else {
-			for idx := range zms {
-				zms[idx] = meta.MustGetColumn(uint16(cols[idx].Seqnum)).ZoneMap().Clone()
-				tableTypes[idx] = uint8(cols[idx].Typ.Id)
-			}
-			inited = true
 		}
+		inited = true
 
 		return nil
 	}
@@ -758,7 +770,12 @@ func (tbl *txnTable) GetColumMetadataScanInfo(ctx context.Context, name string, 
 		return nil, err
 	}
 
-	cols := tbl.GetTableDef(ctx).GetCols()
+	tableDef := tbl.GetTableDef(ctx)
+	cols := tableDef.GetCols()
+	var readSpec *objectio.ColumnReadSpec
+	if !visitTombstone {
+		readSpec = objectio.NewColumnReadSpecFromTableDef(tableDef)
+	}
 	found := false
 	n := 0
 	for _, c := range cols {
@@ -787,7 +804,6 @@ func (tbl *txnTable) GetColumMetadataScanInfo(ctx context.Context, name string, 
 		return nil, err
 	}
 	infoList := make([]*plan.MetadataScanInfo, 0, state.ApproxDataObjectsNum())
-	var updateMu sync.Mutex
 	onObjFn := func(objCtx context.Context, obj objectio.ObjectEntry) error {
 		createTs, err := obj.CreateTime.Marshal()
 		if err != nil {
@@ -800,7 +816,7 @@ func (tbl *txnTable) GetColumMetadataScanInfo(ctx context.Context, name string, 
 
 		location := obj.Location()
 		objName := location.Name().String()
-		if name == AllColumns && obj.StatsValid() {
+		if name == AllColumns && readSpec == nil && obj.StatsValid() {
 			// no need to load object meta
 			for _, col := range needCols {
 				infoList = append(infoList, &plan.MetadataScanInfo{
@@ -824,13 +840,14 @@ func (tbl *txnTable) GetColumMetadataScanInfo(ctx context.Context, name string, 
 		if err != nil {
 			return err
 		}
-		updateMu.Lock()
-		defer updateMu.Unlock()
 		meta := objMeta.MustDataMeta()
 		rowCnt := int64(meta.BlockHeader().Rows())
 
 		for _, col := range needCols {
-			colMeta := meta.MustGetColumn(uint16(col.Seqnum))
+			colMeta, err := objectio.ResolveColumnMeta(readSpec, meta, uint16(col.Seqnum))
+			if err != nil {
+				return err
+			}
 			infoList = append(infoList, &plan.MetadataScanInfo{
 				ColName:      col.Name,
 				IsHidden:     col.Hidden,
@@ -858,14 +875,6 @@ func (tbl *txnTable) GetColumMetadataScanInfo(ctx context.Context, name string, 
 		visitTombstone,
 	); err != nil {
 		return nil, err
-	}
-
-	var logStr string
-	for i, col := range needCols {
-		if i > 0 {
-			logStr += ", "
-		}
-		logStr += col.GetName()
 	}
 
 	return infoList, nil
@@ -1080,7 +1089,7 @@ func (tbl *txnTable) StarCount(ctx context.Context) (uint64, error) {
 
 			// Persisted inserts have ObjectStats in column 1 (one row per object; batch may have multiple objects).
 			// In-memory inserts have raw data rows.
-			if len(entry.bat.Attrs) >= 2 && entry.bat.Attrs[1] == catalog.ObjectMeta_ObjectStats {
+			if len(entry.attrs) >= 2 && entry.attrs[1] == catalog.ObjectMeta_ObjectStats {
 				vec := entry.bat.Vecs[1]
 				for i := 0; i < vec.Length(); i++ {
 					var stats objectio.ObjectStats
@@ -1210,7 +1219,8 @@ func (tbl *txnTable) countSingleTombstoneObject(
 
 	// Read only rowid column, no need for commit timestamp
 	attrs := objectio.GetTombstoneAttrs(objectio.HiddenColumnSelection_None)
-	persistedDeletes := containers.NewVectors(len(attrs))
+	var persistedDeletes batch.Batch
+	persistedDeletes.InitVectors(len(attrs))
 
 	var readErr error
 
@@ -1219,13 +1229,13 @@ func (tbl *txnTable) countSingleTombstoneObject(
 			var release func()
 			// cnCreated=true because uncommitted tombstones are always CN-created
 			if _, release, readErr = ioutil.ReadDeletes(
-				ctx, blk.MetaLoc[:], fs, true, persistedDeletes, nil,
+				ctx, blk.MetaLoc[:], fs, true, &persistedDeletes, nil,
 			); readErr != nil {
 				return false
 			}
 			defer release()
 
-			rowIds := vector.MustFixedColNoTypeCheck[types.Rowid](&persistedDeletes[0])
+			rowIds := vector.MustFixedColNoTypeCheck[types.Rowid](persistedDeletes.Vecs[0])
 
 			// Cache visibility check result for consecutive rowids from same object
 			var lastObjId types.Objectid
@@ -1452,7 +1462,7 @@ func (tbl *txnTable) rangesOnePart(
 	if done, err = readutil.TryFastFilterBlocksWithZone(
 		ctx,
 		tbl.db.op.SnapshotTS(),
-		tbl.tableDef,
+		tableDef,
 		rangesParam,
 		state,
 		nil,
@@ -1526,6 +1536,25 @@ func (tbl *txnTable) rangesOnePart(
 	}
 
 	errCtx := errutil.ContextWithNoReport(ctx, true)
+	readSpec := objectio.NewColumnReadSpecFromTableDef(tableDef)
+	matches := func(meta objectio.BlockHeaderMeta) (bool, error) {
+		var source objectio.ColumnMetaFetcher = meta
+		var fetcher *objectio.EvolvedColumnMetaFetcher
+		if readSpec != nil {
+			fetcher = readSpec.WrapColumnMetaFetcher(meta)
+			source = fetcher
+		}
+		for _, expr := range rangesParam.BlockFilters {
+			ok := colexec.EvaluateFilterByZoneMap(errCtx, proc, expr, source, columnMap, zms, vecs)
+			if fetcher != nil && fetcher.Err() != nil {
+				return false, fetcher.Err()
+			}
+			if !ok {
+				return false, nil
+			}
+		}
+		return true, nil
+	}
 
 	if err = ForeachSnapshotObjects(
 		tbl.db.op.SnapshotTS(),
@@ -1551,14 +1580,9 @@ func (tbl *txnTable) rangesOnePart(
 
 				// here we only eval expr on the object meta if it has more than one blocks
 				if meta.BlockCount() > 2 {
-					for _, expr := range rangesParam.BlockFilters {
-						if !colexec.EvaluateFilterByZoneMap(
-							errCtx, proc, expr, meta, columnMap, zms, vecs,
-						) {
-							skipObj = true
-							break
-						}
-					}
+					var ok bool
+					ok, err2 = matches(meta)
+					skipObj = !ok
 				}
 			}
 			if skipObj {
@@ -1580,13 +1604,11 @@ func (tbl *txnTable) rangesOnePart(
 				skipBlk := false
 
 				if auxIdCnt > 0 {
-					// eval filter expr on the block
-					for _, expr := range rangesParam.BlockFilters {
-						if !colexec.EvaluateFilterByZoneMap(errCtx, proc, expr, blkMeta, columnMap, zms, vecs) {
-							skipBlk = true
-							break
-						}
+					var ok bool
+					if ok, err2 = matches(blkMeta); err2 != nil {
+						return false
 					}
+					skipBlk = !ok
 
 					// if the block is not needed, skip it
 					if skipBlk {
@@ -1648,7 +1670,7 @@ func (tbl *txnTable) collectUnCommittedObjStats(
 
 			// Data and tombstone write batches do not have to place object stats
 			// at the same column offset.
-			statsIdx := slices.Index(entry.bat.Attrs, catalog.ObjectMeta_ObjectStats)
+			statsIdx := slices.Index(entry.attrs, catalog.ObjectMeta_ObjectStats)
 			if statsIdx == -1 {
 				return
 			}
@@ -2229,7 +2251,7 @@ func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, re
 		}
 		// WriteBatch copies the rows into the workspace; the batch stays ours.
 		_, err = txn.WriteBatch(ALTER, "", tbl.accountId, tbl.db.databaseId, tbl.tableId,
-			tbl.db.databaseName, tbl.tableName, bat, txn.tnStores[0])
+			tbl.db.databaseName, tbl.tableName, bat, catalog.TableAlterTupleAttrs, txn.tnStores[0])
 		bat.Clean(txn.proc.Mp())
 		if err != nil {
 			return err
@@ -2316,7 +2338,7 @@ func (tbl *txnTable) GetPrimaryKeys(ctx context.Context) ([]*engine.Attribute, e
 	return attrs, nil
 }
 
-func (tbl *txnTable) Write(ctx context.Context, bat *batch.Batch) error {
+func (tbl *txnTable) Write(ctx context.Context, bat *batch.Batch, attrs []string) error {
 	if tbl.db.op.IsSnapOp() {
 		return moerr.NewInternalErrorNoCtx("write operation is not allowed in snapshot transaction")
 	}
@@ -2324,7 +2346,7 @@ func (tbl *txnTable) Write(ctx context.Context, bat *batch.Batch) error {
 		return nil
 	}
 	// for writing S3 Block
-	if bat.Attrs[0] == catalog.BlockMeta_BlockInfo {
+	if attrs[0] == catalog.BlockMeta_BlockInfo {
 		tbl.getTxn().hasS3Op.Store(true)
 		//bocks maybe come from different S3 object, here we just need to make sure fileName is not Nil.
 		fileName := objectio.DecodeBlockInfo(bat.Vecs[0].GetBytesAt(0)).MetaLocation().Name().String()
@@ -2337,6 +2359,7 @@ func (tbl *txnTable) Write(ctx context.Context, bat *batch.Batch) error {
 			tbl.writeTableName(ctx),
 			fileName,
 			bat,
+			attrs,
 			tbl.getTxn().tnStores[0], tbl.extraInfo.AutoIncrEpoch)
 	}
 	ibat, err := tbl.getTxn().copyWorkspaceBatchForTable(bat, tbl.db.databaseName)
@@ -2354,6 +2377,7 @@ func (tbl *txnTable) Write(ctx context.Context, bat *batch.Batch) error {
 		tbl.db.databaseName,
 		tableName,
 		ibat,
+		attrs,
 		tbl.getTxn().tnStores[0],
 		tbl.extraInfo.AutoIncrEpoch,
 	); err != nil {
@@ -2380,8 +2404,60 @@ func (tbl *txnTable) ensureSeqnumsAndTypesExpectRowid() {
 	tbl.typs = typs
 }
 
-// rewriteObjectByDeletion rewrites obj's surviving rows — every block
-// minus its pending deleted offsets — into a fresh storage object and
+// objectTombstones snapshots the logical table's files that may delete rows of
+// this object. The workspace index lock is released before reading any files.
+func (t *workspaceFlushedTombstones) objectTombstones(tableID uint64, objectID *objectio.ObjectId) []objectio.ObjectStats {
+	var tombstones []objectio.ObjectStats
+	t.forEach(tableID, func(stats objectio.ObjectStats) {
+		if stats.SortKeyZoneMap().RowidPrefixEq(objectID[:]) {
+			tombstones = append(tombstones, stats)
+		}
+	})
+	return tombstones
+}
+
+// mergeTombstoneOffsets applies persisted visibility to the old block ID before
+// its surviving rows receive new RowIDs. It leaves the input offsets untouched.
+func mergeTombstoneOffsets(
+	ctx context.Context,
+	fs fileservice.FileService,
+	snapshot *types.TS,
+	blockID *objectio.Blockid,
+	tombstones []objectio.ObjectStats,
+	deletes []int64,
+	scratch *[]int64,
+) ([]int64, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	mask := objectio.GetReusableBitmap()
+	defer mask.Release()
+
+	next := func() (*objectio.ObjectStats, error) {
+		if len(tombstones) == 0 {
+			return nil, nil
+		}
+		stats := &tombstones[0]
+		tombstones = tombstones[1:]
+		return stats, nil
+	}
+	if err := ioutil.GetTombstonesByBlockId(ctx, snapshot, blockID, next, &mask, fs); err != nil {
+		return nil, err
+	}
+	if mask.IsEmpty() {
+		return deletes, nil
+	}
+	for _, offset := range deletes {
+		mask.Add(uint64(offset))
+	}
+	offsets := mask.ToI64Array(scratch)
+	if scratch != nil {
+		*scratch = offsets
+	}
+	return offsets, nil
+}
+
+// rewriteObjectByDeletion rewrites obj's surviving rows into a fresh object and
 // returns the replacement's metadata batch, its file name, the names of
 // the objects the rewrite persisted (or may have persisted through a
 // commit-ambiguous Sync error; the snapshot is taken BEFORE the writer's
@@ -2407,6 +2483,17 @@ func (tbl *txnTable) rewriteObjectByDeletion(
 		return nil, "", nil, err
 	}
 
+	txn := tbl.getTxn()
+	var tombstones []objectio.ObjectStats
+	var snapshot types.TS
+	var offsetsScratch []int64
+	if txn.isCloneTxn {
+		tombstones = txn.flushedTombstones.objectTombstones(tbl.tableId, obj.ObjectName().ObjectId())
+		if len(tombstones) != 0 {
+			snapshot = types.TimestampToTS(txn.op.SnapshotTS())
+		}
+	}
+
 	s3Writer := colexec.NewCNS3DataWriterForService(
 		proc.GetService(), proc.Mp(), fs, tbl.tableDef, -1, false,
 		tbl.getTxn().SinkerCapacityOption(),
@@ -2429,6 +2516,12 @@ func (tbl *txnTable) rewriteObjectByDeletion(
 	var stats []objectio.ObjectStats
 	var infoBat *batch.Batch
 	var rowsBat *batch.Batch
+	// One delete mask for every block of the object, reinitialized per block.
+	var deleteMask bitmap.Bitmap
+	deleteMask.Init(tbl.getTxn().proc.GetMPool())
+	defer deleteMask.Free()
+	readSpec := objectio.NewColumnReadSpecFromTableDef(tbl.GetTableDef(ctx))
+	readCtx := objectio.WithColumnReadSpec(tbl.getTxn().proc.Ctx, readSpec)
 
 	defer func() {
 		// The rows batch is the rewrite's scratch — its surviving rows
@@ -2448,17 +2541,31 @@ func (tbl *txnTable) rewriteObjectByDeletion(
 		true,
 		nil,
 		func(blk objectio.BlockInfo, blkMeta objectio.BlockObject) bool {
+			// The mask only needs to reach the last deleted row: rows past
+			// it are kept. (blkMeta is not loaded here.)
 			deletes := blockDeletes[blk.BlockID]
-			slices.Sort(deletes)
+			if len(tombstones) != 0 {
+				deletes, err = mergeTombstoneOffsets(ctx, fs, &snapshot, &blk.BlockID, tombstones, deletes, &offsetsScratch)
+				if err != nil {
+					return false
+				}
+			}
+			var maskLen int64
+			for _, row := range deletes {
+				maskLen = max(maskLen, row+1)
+			}
+			if err = deleteMask.InitWithRows(maskLen, deletes, tbl.getTxn().proc.GetMPool()); err != nil {
+				return false
+			}
 			if rowsBat == nil {
 				rowsBat = batch.NewWithSize(len(tbl.seqnums))
 			}
 			rowsBat.CleanOnlyData()
 
 			if err = blockio.CopyBlockData(
-				tbl.getTxn().proc.Ctx,
+				readCtx,
 				blk.MetaLoc[:],
-				deletes,
+				&deleteMask,
 				tbl.seqnums,
 				tbl.typs,
 				rowsBat,
@@ -2517,7 +2624,7 @@ func (tbl *txnTable) rewriteObjectByDeletion(
 }
 
 func (tbl *txnTable) Delete(
-	ctx context.Context, bat *batch.Batch, name string,
+	ctx context.Context, bat *batch.Batch, attrs []string, name string,
 ) error {
 	if tbl.db.op.IsSnapOp() {
 		return moerr.NewInternalErrorNoCtx("delete operation is not allowed in snapshot transaction")
@@ -2530,7 +2637,7 @@ func (tbl *txnTable) Delete(
 	}
 
 	var (
-		deletionTyp = bat.Attrs[0]
+		deletionTyp = attrs[0]
 	)
 
 	switch deletionTyp {
@@ -2548,7 +2655,7 @@ func (tbl *txnTable) Delete(
 			ibat.Clean(txn.workspaceMP())
 			return err
 		}
-		return tbl.writeTnPartitionCopy(ctx, ibat)
+		return tbl.writeTnPartitionCopy(ctx, ibat, attrs)
 
 	case catalog.ObjectMeta_ObjectStats:
 		tbl.getTxn().hasS3Op.Store(true)
@@ -2560,13 +2667,13 @@ func (tbl *txnTable) Delete(
 		if skipTransfer {
 			tbl.getTxn().Lock()
 			err := tbl.getTxn().writeFileLockedSkipTransferWithAutoIncrEpoch(DELETE, tbl.accountId, tbl.db.databaseId, tbl.tableId,
-				tbl.db.databaseName, tbl.writeTableName(ctx), fileName, bat, tbl.getTxn().tnStores[0], tbl.extraInfo.AutoIncrEpoch)
+				tbl.db.databaseName, tbl.writeTableName(ctx), fileName, bat, attrs, tbl.getTxn().tnStores[0], tbl.extraInfo.AutoIncrEpoch)
 			tbl.getTxn().Unlock()
 			return err
 		}
 
 		if err := tbl.getTxn().writeFileWithAutoIncrEpoch(DELETE, tbl.accountId, tbl.db.databaseId, tbl.tableId,
-			tbl.db.databaseName, tbl.writeTableName(ctx), fileName, bat, tbl.getTxn().tnStores[0], tbl.extraInfo.AutoIncrEpoch); err != nil {
+			tbl.db.databaseName, tbl.writeTableName(ctx), fileName, bat, attrs, tbl.getTxn().tnStores[0], tbl.extraInfo.AutoIncrEpoch); err != nil {
 			return err
 		}
 
@@ -2574,7 +2681,7 @@ func (tbl *txnTable) Delete(
 
 	default:
 		panic(moerr.NewInternalErrorNoCtxf(
-			"Unsupport type for table delete %s", common.MoBatchToString(bat, 100)))
+			"Unsupport type for table delete %s", batch.MoBatchToString(bat, 100)))
 	}
 }
 
@@ -2588,7 +2695,6 @@ func (tbl *txnTable) SoftDeleteObject(ctx context.Context, objID *objectio.Objec
 	// Create a batch containing ObjectID for soft delete object
 	// Batch structure: one column with ObjectID bytes (18 bytes as binary)
 	bat := batch.NewWithSize(1)
-	bat.SetAttributes([]string{"object_id"})
 
 	// The entry enters the workspace directly, so it is built in its pool.
 	objIDVec, wmp, err := tbl.getTxn().newWorkspaceVector(types.T_binary.ToType())
@@ -2607,6 +2713,7 @@ func (tbl *txnTable) SoftDeleteObject(ctx context.Context, objID *objectio.Objec
 	entry := Entry{
 		typ:                SOFT_DELETE_OBJECT,
 		bat:                bat,
+		attrs:              []string{"object_id"},
 		tnStore:            tbl.getTxn().tnStores[0],
 		tableId:            tbl.tableId,
 		databaseId:         tbl.db.databaseId,
@@ -2625,19 +2732,19 @@ func (tbl *txnTable) SoftDeleteObject(ctx context.Context, objID *objectio.Objec
 	return nil
 }
 
-func (tbl *txnTable) writeTnPartition(ctx context.Context, bat *batch.Batch) error {
+func (tbl *txnTable) writeTnPartition(ctx context.Context, bat *batch.Batch, attrs []string) error {
 	ibat, err := tbl.getTxn().copyWorkspaceBatchForTable(bat, tbl.db.databaseName)
 	if err != nil {
 		return err
 	}
-	return tbl.writeTnPartitionCopy(ctx, ibat)
+	return tbl.writeTnPartitionCopy(ctx, ibat, attrs)
 }
 
 // writeTnPartitionCopy writes ibat, a workspace copy, as a delete entry.
-func (tbl *txnTable) writeTnPartitionCopy(ctx context.Context, ibat *batch.Batch) error {
+func (tbl *txnTable) writeTnPartitionCopy(ctx context.Context, ibat *batch.Batch, attrs []string) error {
 	txn := tbl.getTxn()
 	if _, err := txn.writeBatchWithAutoIncrEpoch(ctx, DELETE, "", tbl.accountId, tbl.db.databaseId, tbl.tableId,
-		tbl.db.databaseName, tbl.writeTableName(ctx), ibat, txn.tnStores[0], tbl.extraInfo.AutoIncrEpoch); err != nil {
+		tbl.db.databaseName, tbl.writeTableName(ctx), ibat, attrs, txn.tnStores[0], tbl.extraInfo.AutoIncrEpoch); err != nil {
 		txn.takeWorkspaceCopy(ibat)
 		ibat.Clean(txn.workspaceMP())
 		return err
@@ -3043,10 +3150,33 @@ func (tbl *txnTable) getPartitionState(ctx context.Context) (ps *logtailreplay.P
 // pkCommitTSMatchedInRange narrows PK hits with row-level commit-ts. The second
 // return value is false when the commit-ts vector is unavailable or unusable;
 // callers should keep the original conservative behavior in that case.
+// searchAndCheckCommitTS runs search over the PK column cacheVectors[0] and
+// reports whether a matching row's commit timestamp (cacheVectors[1], aborts
+// in cacheVectors[2]) lies in (from, to]. usable is false when the commit
+// timestamps cannot answer.
+func searchAndCheckCommitTS(
+	cacheVectors []*vector.Vector,
+	search objectio.ReadFilterSearchFuncType,
+	from, to types.TS,
+	mp *mpool.MPool,
+) (matched, usable bool, err error) {
+	var sels bitmap.Bitmap
+	defer sels.Free()
+	if err = sels.InitWithSize(int64(cacheVectors[0].Length()), mp.Base()); err != nil {
+		return
+	}
+	search(cacheVectors, &sels)
+	if sels.IsEmpty() {
+		return false, true, nil
+	}
+	matched, usable = pkCommitTSMatchedInRange(cacheVectors[1], cacheVectors[2], &sels, from, to)
+	return
+}
+
 func pkCommitTSMatchedInRange(
 	commitTSVec *vector.Vector,
 	abortVec *vector.Vector,
-	sels []int64,
+	sels *bitmap.Bitmap,
 	from, to types.TS,
 ) (bool, bool) {
 	if commitTSVec == nil {
@@ -3061,16 +3191,18 @@ func pkCommitTSMatchedInRange(
 	if err != nil {
 		return false, false
 	}
-	for _, sel := range sels {
-		if sel < 0 || int(sel) >= rowCount {
-			return false, false
-		}
+	if last := sels.Len(); last > int64(rowCount) && sels.CountRange(uint64(rowCount), uint64(last)) > 0 {
+		return false, false
+	}
+	itr := sels.IteratorValue()
+	for itr.HasNext() {
+		sel := int(itr.Next())
 		if abortColumn.IsPresent() {
-			if abortColumn.IsAborted(int(sel)) {
+			if abortColumn.IsAborted(sel) {
 				continue
 			}
 		}
-		ts := timestamps.At(int(sel))
+		ts := timestamps.At(sel)
 		if ts.GT(&from) && ts.LE(&to) {
 			return true, true
 		}
@@ -3144,6 +3276,13 @@ func (tbl *txnTable) PKPersistedBetween(
 	keys *vector.Vector,
 	checkTombstone bool,
 ) (changed bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if tbl.primarySeqnum < 0 {
+		// Without the physical key column, metadata cannot prove absence.
+		return true, nil
+	}
 	// A generated component of a composite primary key is not the stored
 	// primary-key vector. Keep the existing conservative policy until that
 	// caller can identify the component across the sharding boundary.
@@ -3204,7 +3343,7 @@ func (tbl *txnTable) PKPersistedBetween(
 		return false, err
 	}
 	fs := tbl.getTxn().engine.fs
-	primaryIdx := tbl.primaryIdx
+	primarySeqnum := uint16(tbl.primarySeqnum)
 	// AnyIn/SubVecIn binary-search NULL-free vectors. Establish ordering
 	// before even the snapshot-only pruning, not just before row filtering.
 	if err := keys.InplaceSort(tbl.proc.Load().GetMPool()); err != nil {
@@ -3250,7 +3389,7 @@ func (tbl *txnTable) PKPersistedBetween(
 		// reset bloom filter to nil for each object
 		meta = objMeta.MustDataMeta()
 
-		zm := meta.MustGetColumn(uint16(primaryIdx)).ZoneMap()
+		zm := meta.MustGetColumn(primarySeqnum).ZoneMap()
 		if pkCheckZoneMapUsable(zm, keys.GetType()) && !zm.AnyIn(keys) {
 			return
 		}
@@ -3269,7 +3408,7 @@ func (tbl *txnTable) PKPersistedBetween(
 			func(blk objectio.BlockInfo, blkMeta objectio.BlockObject) bool {
 				var blockZM objectio.ZoneMap
 				if !blkMeta.IsEmpty() {
-					blockZM = blkMeta.MustGetColumn(uint16(primaryIdx)).ZoneMap()
+					blockZM = blkMeta.MustGetColumn(primarySeqnum).ZoneMap()
 				}
 				usableZM := pkCheckZoneMapUsable(blockZM, keys.GetType())
 				if usableZM && !blockZM.AnyIn(keys) {
@@ -3363,15 +3502,16 @@ func (tbl *txnTable) PKPersistedBetween(
 
 	buildUnsortedFilter := func() objectio.ReadFilterSearchFuncType {
 		inner := LinearSearchOffsetByValFactory(keys)
-		return func(cacheVectors containers.Vectors) []int64 {
+		return func(cacheVectors []*vector.Vector, out *bitmap.Bitmap) {
 			if len(cacheVectors) == 0 || cacheVectors[0].Length() == 0 {
-				return nil
+				return
 			}
-			return inner(&cacheVectors[0])
+			inner(cacheVectors[0], out)
 		}
 	}
 
-	cacheVectors := containers.NewVectors(3)
+	var cacheBat batch.Batch
+	cacheBat.InitVectors(3)
 	pkDef := tbl.tableDef.Cols[tbl.primaryIdx]
 	pkSeq := pkDef.Seqnum
 	pkType := plan2.ExprType2Type(&pkDef.Typ)
@@ -3419,17 +3559,14 @@ func (tbl *txnTable) PKPersistedBetween(
 				[]types.Type{pkType, objectio.TSType, types.T_bool.ToType()},
 				fs,
 				blk.MetaLocation(),
-				cacheVectors,
+				&cacheBat,
 				tbl.proc.Load().GetMPool(),
 				fileservice.Policy(0),
 			)
 			if err == nil {
-				sels := searchFunc(cacheVectors)
-				if len(sels) == 0 {
-					matched, usable = false, true
-				} else {
-					matched, usable = pkCommitTSMatchedInRange(&cacheVectors[1], &cacheVectors[2], sels, from, to)
-				}
+				matched, usable, err = searchAndCheckCommitTS(
+					cacheBat.Vecs, searchFunc, from, to, tbl.proc.Load().GetMPool(),
+				)
 				release()
 			}
 		}
@@ -3531,7 +3668,8 @@ func tombstonePKExistsInRange(
 				// column. Always use the unsorted-source search even when object
 				// metadata carries a sorted flag.
 				if isCNCreated {
-					hits, _, err := ioutil.LoadColumnDataBySearch(
+					var hits bitmap.Bitmap
+					_, err := ioutil.LoadColumnDataBySearch(
 						ctx,
 						objectio.TombstoneAttr_PK_SeqNum,
 						pkType,
@@ -3540,13 +3678,16 @@ func tombstonePKExistsInRange(
 						cachedSearch,
 						false,
 						nil,
+						&hits,
 						mp,
 						fileservice.Policy(0),
 					)
+					hit := err == nil && !hits.IsEmpty()
+					hits.Free()
 					if err != nil {
 						return readFailure()
 					}
-					if len(hits) > 0 {
+					if hit {
 						return true, "tombstone_cn_hit", nil
 					}
 					continue
@@ -3582,19 +3723,27 @@ func tombstonePKExistsInRange(
 			if isCNCreated {
 				vecCount = 2
 			}
-			tombVectors := containers.NewVectors(vecCount)
-			_, release, err := ioutil.ReadDeletes(ctx, loc, fs, isCNCreated, tombVectors, &pkType)
+			var tombBat batch.Batch
+			tombBat.InitVectors(vecCount)
+			_, release, err := ioutil.ReadDeletes(ctx, loc, fs, isCNCreated, &tombBat, &pkType)
 			if err != nil {
 				return readFailure()
 			}
-			pkVec := tombVectors[1]
-			hits := searchKeys(&pkVec)
-			if len(hits) > 0 {
+			pkVec := tombBat.Vecs[1]
+			var hits bitmap.Bitmap
+			if err = hits.InitWithSize(int64(pkVec.Length()), mp.Base()); err != nil {
+				release()
+				return false, "", err
+			}
+			searchKeys(pkVec, &hits)
+			if !hits.IsEmpty() {
 				if isCNCreated {
+					hits.Free()
 					release()
 					return true, "tombstone_cn_hit", nil
 				}
-				changed, ok := pkCommitTSMatchedInRange(&tombVectors[2], &tombVectors[3], hits, from, to)
+				changed, ok := pkCommitTSMatchedInRange(tombBat.Vecs[2], tombBat.Vecs[3], &hits, from, to)
+				hits.Free()
 				release()
 				if !ok || changed {
 					if ok {
@@ -3604,6 +3753,7 @@ func tombstonePKExistsInRange(
 				}
 				continue
 			}
+			hits.Free()
 			release()
 		}
 	}

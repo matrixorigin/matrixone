@@ -27,7 +27,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/stretchr/testify/require"
 )
 
@@ -84,10 +83,7 @@ func Test_Reader1(t *testing.T) {
 	require.Equal(t, 5, len(files))
 	require.Equal(t, allRows, totalRows)
 
-	tableidScanBat := batch.NewWithSchema(
-		DataScan_TableIDAtrrs,
-		DataScan_TableIDTypes, mp,
-	)
+	tableidScanBat := batch.NewWithTypes(DataScan_TableIDTypes, mp)
 	defer tableidScanBat.Clean(mp)
 
 	for _, file := range files {
@@ -104,7 +100,7 @@ func Test_Reader1(t *testing.T) {
 		for {
 			tableidScanBat.CleanOnlyData()
 			isEnd, err := reader.Read(
-				ctx, tableidScanBat.Attrs, nil, mp, tableidScanBat,
+				ctx, DataScan_TableIDAtrrs, nil, mp, tableidScanBat,
 			)
 			require.NoError(t, err)
 			if isEnd {
@@ -119,7 +115,7 @@ func Test_Reader1(t *testing.T) {
 	defer ranges.Clean(mp)
 	err = CollectTableRanges(ctx, files, ranges, mp, fs)
 	require.NoError(t, err)
-	t.Log(common.MoBatchToString(ranges, 100))
+	t.Log(batch.MoBatchToString(ranges, 100))
 	require.Equal(t, 11, ranges.RowCount())
 	tableIds := vector.MustFixedColNoTypeCheck[uint64](ranges.Vecs[0])
 	require.Equal(t, []uint64{1, 1, 2, 2, 2, 3, 3, 4, 5, 5, 5}, tableIds)

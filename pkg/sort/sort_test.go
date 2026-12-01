@@ -729,3 +729,36 @@ func TestSortLowPrecFloat(t *testing.T) {
 		require.NoError(t, vector.AppendFixedList(v, []types.Float4{types.Float4FromFloat32(1.5), types.Float4FromFloat32(-2.0), types.Float4FromFloat32(0)}, nil, mp))
 	})
 }
+
+// Types without a case of their own are sorted by their SQL order.
+func TestSortGeometry(t *testing.T) {
+	mp := mpool.MustNewZero()
+	for _, oid := range []types.T{types.T_geometry, types.T_geometry32} {
+		v := vector.NewVec(oid.ToType(), mp)
+		var asc []int64
+		for i := range 100 {
+			require.NoError(t, vector.AppendBytes(v, []byte{byte(i * 37 % 100)}, i == 7, mp))
+		}
+		for k := range 100 {
+			if row := int64(k * 73 % 100); row != 7 { // 37*73 = 1 mod 100
+				asc = append(asc, row)
+			}
+		}
+		desc := slices.Clone(asc)
+		slices.Reverse(desc)
+		for _, sort := range []func(desc, nullsLast, hasNull bool, os []int64, vec *vector.Vector){Sort, SortForSQLOrder} {
+			rows := func(desc, nullsLast bool) []int64 {
+				os := make([]int64, 100)
+				for i := range os {
+					os[i] = int64(i)
+				}
+				sort(desc, nullsLast, true, os, v)
+				return os
+			}
+			require.Equal(t, append([]int64{7}, asc...), rows(false, false))
+			require.Equal(t, append(slices.Clone(desc), 7), rows(true, true))
+		}
+		v.Free(mp)
+	}
+	require.Zero(t, mp.CurrNB())
+}

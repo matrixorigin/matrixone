@@ -16,6 +16,7 @@ package disttae
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/fagongzi/goetty/v2/buf"
@@ -28,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/partitionservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/shard"
@@ -165,6 +167,13 @@ func (tbl *txnTableDelegate) CreatedInCurrentTxn(ctx context.Context) (bool, err
 		return tbl.combined.tbl.CreatedInCurrentTxn(ctx)
 	}
 	return tbl.origin.CreatedInCurrentTxn(ctx)
+}
+
+func (tbl *txnTableDelegate) VisibleObjectCount(ctx context.Context) (int, error) {
+	if tbl.combined.is {
+		return tbl.combined.tbl.VisibleObjectCount(ctx)
+	}
+	return tbl.origin.VisibleObjectCount(ctx)
 }
 
 func (tbl *txnTableDelegate) CollectObjectList(ctx context.Context, from, to types.TS, bat *batch.Batch, mp *mpool.MPool) error {
@@ -953,22 +962,24 @@ func (tbl *txnTableDelegate) GetPrimaryKeys(
 func (tbl *txnTableDelegate) Write(
 	ctx context.Context,
 	bat *batch.Batch,
+	attrs []string,
 ) error {
 	if tbl.combined.is {
-		return tbl.combined.tbl.Write(ctx, bat)
+		return tbl.combined.tbl.Write(ctx, bat, attrs)
 	}
-	return tbl.origin.Write(ctx, bat)
+	return tbl.origin.Write(ctx, bat, attrs)
 }
 
 func (tbl *txnTableDelegate) Delete(
 	ctx context.Context,
 	bat *batch.Batch,
+	attrs []string,
 	name string,
 ) error {
 	if tbl.combined.is {
-		return tbl.combined.tbl.Delete(ctx, bat, name)
+		return tbl.combined.tbl.Delete(ctx, bat, attrs, name)
 	}
-	return tbl.origin.Delete(ctx, bat, name)
+	return tbl.origin.Delete(ctx, bat, attrs, name)
 }
 
 func (tbl *txnTableDelegate) SoftDeleteObject(ctx context.Context, objID *objectio.ObjectId, isTombstone bool) error {
@@ -1293,16 +1304,11 @@ func (tbl *txnTableDelegate) getPartitionIndexesTables(
 	}
 
 	e := tbl.origin.db.getEng()
-	idx := -1
-	for i, indexID := range tbl.parent.GetExtraInfo().IndexTables {
-		if indexID == tbl.origin.tableId {
-			idx = i
-			break
-		}
+	idx := slices.Index(tbl.parent.GetExtraInfo().GetIndexTables(), tbl.origin.tableId)
+	if idx < 0 {
+		return nil, moerr.NewInternalErrorf(proc.Ctx, "index relation %d is missing from parent %q", tbl.origin.tableId, tbl.parent.GetTableName())
 	}
-	if idx == -1 {
-		panic("BUG: index table not found in main table")
-	}
+	parent := tbl.parent.GetTableDef(proc.Ctx)
 
 	relations := make([]engine.Relation, 0, len(metadata.Partitions))
 	for _, p := range metadata.Partitions {
@@ -1315,11 +1321,11 @@ func (tbl *txnTableDelegate) getPartitionIndexesTables(
 			return nil, err
 		}
 
-		_, _, r, err = e.GetRelationById(
-			proc.Ctx,
-			proc.GetTxnOperator(),
-			r.GetExtraInfo().IndexTables[idx],
-		)
+		id, err := partitionservice.IndexTableID(proc.Ctx, parent, r.GetTableDef(proc.Ctx), r.GetExtraInfo().GetIndexTables(), idx)
+		if err != nil {
+			return nil, err
+		}
+		_, _, r, err = e.GetRelationById(proc.Ctx, proc.GetTxnOperator(), id)
 		if err != nil {
 			return nil, err
 		}

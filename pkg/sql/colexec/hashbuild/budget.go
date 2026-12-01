@@ -113,7 +113,7 @@ func (hb *HashmapBuilder) SetBudget(
 // allocation generation. The map and its string-key iterator scratch carry
 // the same immutable provenance as producer-built maps.
 func NewAccountedEmptyJoinMap(
-	keyWidth int,
+	keyWidth int, rejectNaN bool,
 	account *mpool.AllocationAccount,
 	mp *mpool.MPool,
 ) (*message.JoinMap, error) {
@@ -157,6 +157,22 @@ func NewAccountedEmptyJoinMap(
 	}
 	if err != nil {
 		return nil, err
+	}
+
+	if rejectNaN {
+		if intHashMap != nil {
+			err = intHashMap.SetRejectNaN()
+		} else {
+			err = strHashMap.SetRejectNaN()
+		}
+		if err != nil {
+			if intHashMap != nil {
+				intHashMap.Free()
+			} else {
+				strHashMap.Free()
+			}
+			return nil, err
+		}
 	}
 
 	jm := message.NewJoinMap(

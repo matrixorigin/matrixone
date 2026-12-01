@@ -118,13 +118,36 @@ func appendCheckConstraintPlanWithColLookupAndEligibility(
 	ignoreMode bool,
 	targetEligible *plan.Expr,
 ) (int32, error) {
-	if len(tableDef.Checks) == 0 {
-		return lastNodeID, nil
-	}
-	if err := requireCheckConstraintProtocol(builder.GetContext(), builder.compCtx.GetProcess()); err != nil {
+	filterList, err := bindRowCheckPredicates(builder, tableDef, inputTag, lookupColPos, targetEligible)
+	if err != nil {
 		return 0, err
 	}
 
+	if len(filterList) == 0 {
+		return lastNodeID, nil
+	}
+	nodeType := plan.Node_ASSERT
+	if ignoreMode {
+		nodeType = plan.Node_FILTER
+	}
+	return builder.appendNode(&plan.Node{
+		NodeType:        nodeType,
+		Children:        []int32{lastNodeID},
+		FilterList:      filterList,
+		ProjectList:     getProjectionByLastNodeIfAvailable(builder, lastNodeID),
+		FilterIsBarrier: ignoreMode,
+	}, bindCtx), nil
+}
+
+func bindRowCheckPredicates(builder *QueryBuilder, tableDef *TableDef, inputTag int32,
+	lookupColPos func(string) (int32, bool), targetEligible *plan.Expr,
+) ([]*plan.Expr, error) {
+	if len(tableDef.Checks) == 0 {
+		return nil, nil
+	}
+	if err := requireCheckConstraintProtocol(builder.GetContext(), builder.compCtx.GetProcess()); err != nil {
+		return nil, err
+	}
 	tableColProjList := make([]*plan.Expr, len(tableDef.Cols))
 	for i, col := range tableDef.Cols {
 		if col.Name == catalog.Row_ID {
@@ -132,7 +155,7 @@ func appendCheckConstraintPlanWithColLookupAndEligibility(
 		}
 		colPos, ok := lookupColPos(col.Name)
 		if !ok {
-			return 0, moerr.NewInternalErrorf(
+			return nil, moerr.NewInternalErrorf(
 				builder.GetContext(),
 				"cannot find column %s.%s for check constraint",
 				tableDef.Name,
@@ -160,12 +183,12 @@ func appendCheckConstraintPlanWithColLookupAndEligibility(
 			[]*plan.Expr{checkExpr, makePlan2BoolConstExprWithType(true)},
 		)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
 		passExpr, err = guardConstraintByEligibility(
 			builder.GetContext(), passExpr, targetEligible)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
 		errMsg := makePlan2StringConstExprWithType(
 			fmt.Sprintf("Check constraint '%s' is violated", check.Name),
@@ -176,22 +199,12 @@ func appendCheckConstraintPlanWithColLookupAndEligibility(
 			[]*plan.Expr{passExpr, errMsg},
 		)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
 		filterList = append(filterList, assertExpr)
 	}
 
-	nodeType := plan.Node_ASSERT
-	if ignoreMode {
-		nodeType = plan.Node_FILTER
-	}
-	return builder.appendNode(&plan.Node{
-		NodeType:        nodeType,
-		Children:        []int32{lastNodeID},
-		FilterList:      filterList,
-		ProjectList:     getProjectionByLastNodeIfAvailable(builder, lastNodeID),
-		FilterIsBarrier: ignoreMode,
-	}, bindCtx), nil
+	return filterList, nil
 }
 
 // guardConstraintByEligibility makes a row outside a constraint's mutation
@@ -975,6 +988,13 @@ func deleteToSelect(builder *QueryBuilder, bindCtx *BindContext, node *tree.Dele
 		for _, col := range tblInfo.tableDefs[defIdx].Cols {
 			colName2Idx[defIdx][col.Name] = int32(len(selectList))
 			ret = tree.NewUnresolvedName(tree.NewCStr(alias, bindCtx.lower), tree.NewCStr(col.Name, 1))
+			bindCtx.markDMLPhysicalRef(ret)
+			if bindCtx.dmlPhysicalRefs != nil && col.GeneratedCol != nil {
+				if bindCtx.physicalGeneratedRefs == nil {
+					bindCtx.physicalGeneratedRefs = make(map[*tree.UnresolvedName]struct{})
+				}
+				bindCtx.physicalGeneratedRefs[ret] = struct{}{}
+			}
 			selectList = append(selectList, tree.SelectExpr{Expr: ret})
 		}
 	}
@@ -1006,9 +1026,10 @@ func deleteToSelect(builder *QueryBuilder, bindCtx *BindContext, node *tree.Dele
 			From:     fromTables,
 			Where:    node.Where,
 		},
-		OrderBy: node.OrderBy,
-		Limit:   node.Limit,
-		With:    node.With,
+		OrderBy:       node.OrderBy,
+		Limit:         node.Limit,
+		With:          node.With,
+		RewriteOption: node.RewriteOption,
 	}
 	// ftCtx := tree.NewFmtCtx(dialectType)
 	// astSelect.Format(ftCtx)
@@ -2256,11 +2277,17 @@ func bindIntegerAssignmentLiteral(
 }
 
 func MakeInsertValueConstExpr(proc *process.Process, numVal *tree.NumVal, colType *types.Type, isIgnore bool) (*plan.Expr, error) {
+	return makeInsertValueConstExprWithMode(proc, numVal, colType, isIgnore, function.StrictSqlModeForAssignment(proc))
+}
+
+// All literal cells in one VALUES plan use the same SQL mode. The caller
+// resolves it once so a large VALUES list does not repeatedly query the session.
+func makeInsertValueConstExprWithMode(proc *process.Process, numVal *tree.NumVal, colType *types.Type, isIgnore, strictMode bool) (*plan.Expr, error) {
 	if numVal.ValType == tree.P_null || numVal.ValType == tree.P_nulltext {
 		return makePlan2NullConstExprWithType(), nil
 	}
 	decimalTarget := colType.Oid.IsDecimal()
-	lenient := decimalTarget && (isIgnore || !function.StrictSqlModeForAssignment(proc))
+	lenient := decimalTarget && (isIgnore || !strictMode)
 	scaleLoss := decimalTarget && !lenient && function.DecimalAssignmentLosesScale(numVal.String(), colType.Scale)
 	if decimalTarget {
 		if source := decimalRadixAssignmentSource(numVal); source != nil {
@@ -2282,10 +2309,10 @@ func MakeInsertValueConstExpr(proc *process.Process, numVal *tree.NumVal, colTyp
 	// building the plan. The runtime assignment cast owns the adjustment and
 	// warning so INSERT ... VALUES, INSERT ... SELECT, UPDATE, and prepared
 	// executions share one contract and diagnostics are emitted per logical row.
-	if (isIgnore || colType.Oid == types.T_date || scaleLoss ||
-		(!function.StrictSqlModeForAssignment(proc) && useSqlModeAssignmentCast(makePlan2Type(colType)))) &&
-		numVal.ValType == tree.P_char &&
-		useIgnoreConversionAssignmentCast(makePlan2Type(colType)) {
+	if numVal.ValType == tree.P_char &&
+		useIgnoreConversionAssignmentCast(makePlan2Type(colType)) &&
+		(isIgnore || colType.Oid == types.T_date || scaleLoss ||
+			(useSqlModeAssignmentCast(makePlan2Type(colType)) && !strictMode)) {
 		expr := MakePlan2StringConstExprWithType(numVal.String())
 		return forceAssignmentCastExprWithProcess(proc.Ctx, expr, makePlan2Type(colType), isIgnore, proc)
 	}
@@ -2295,6 +2322,8 @@ func MakeInsertValueConstExpr(proc *process.Process, numVal *tree.NumVal, colTyp
 		numVal.ValType == tree.P_decimal || numVal.ValType == tree.P_float64) {
 		return bindIntegerAssignmentLiteral(proc, numVal, colType, isIgnore)
 	}
+	// typeswitch:partial only float32/64 and vecf32/vecf64 have this literal
+	// fast path; low-precision floats and other vectors use generic binding.
 	switch colType.Oid {
 	case types.T_bool:
 		canInsert, num, err := util.SetInsertValueBool(proc, numVal)
@@ -2472,6 +2501,7 @@ func buildValueScan(
 	effectiveColumns := append([]string(nil), updateColumns...)
 
 	proc := builder.compCtx.GetProcess()
+	strictMode := function.StrictSqlModeForAssignment(proc)
 	lastTag := builder.genNewBindTag()
 	colCount := len(updateColumns)
 	rowsetData := &plan.RowsetData{
@@ -2571,7 +2601,7 @@ func buildValueScan(
 					literal = unwrapParenExpr(literal)
 				}
 				if nv, ok := literal.(*tree.NumVal); ok && !isEnumOrSetPlanType(&col.Typ) && !isTypedArrayPlanType(&col.Typ) && !isAttributedDecimalPlanType(col.Typ) {
-					expr, err := MakeInsertValueConstExpr(proc, nv, &colTyp, builder.isInsertIgnore)
+					expr, err := makeInsertValueConstExprWithMode(proc, nv, &colTyp, builder.isInsertIgnore, strictMode)
 					if err != nil {
 						return nil, err
 					}

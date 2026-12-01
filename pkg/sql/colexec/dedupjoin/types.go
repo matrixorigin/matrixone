@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/fklookup"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/spillutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
@@ -68,12 +69,13 @@ const (
 // populates captured and capturedVecs.
 //
 // Ownership: once a non-merger successfully publishes this message to the
-// mailbox, it must relinquish captured / capturedVecs. The merger then becomes
-// the sole owner and is responsible for Free'ing capturedVecs.
+// mailbox, it must relinquish captured / capturedVecs / capturedMP. The merger
+// then becomes the sole owner and frees capturedVecs with capturedMP.
 type WorkerJoinMsg struct {
 	matched      *bitmap.Bitmap
 	captured     *bitmap.Bitmap
 	capturedVecs []*vector.Vector
+	capturedMP   *mpool.MPool // exact pool used to create capturedVecs
 	aborted      bool
 	err          error
 }
@@ -149,7 +151,7 @@ func (m *WorkerJoinMailbox) completeRound() {
 	m.roundDone = make(chan struct{})
 }
 
-func (m *WorkerJoinMailbox) stopAndDrain(proc *process.Process) {
+func (m *WorkerJoinMailbox) stopAndDrain() {
 	if m == nil {
 		return
 	}
@@ -160,26 +162,26 @@ func (m *WorkerJoinMailbox) stopAndDrain(proc *process.Process) {
 		close(m.roundDone)
 		m.roundDone = nil
 	}
-	m.drainLocked(proc)
+	m.drainLocked()
 }
 
-func (m *WorkerJoinMailbox) drain(proc *process.Process) {
+func (m *WorkerJoinMailbox) drain() {
 	if m == nil {
 		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.drainLocked(proc)
+	m.drainLocked()
 }
 
-func (m *WorkerJoinMailbox) drainLocked(proc *process.Process) {
+func (m *WorkerJoinMailbox) drainLocked() {
 	for {
 		select {
 		case msg, ok := <-m.ch:
 			if !ok {
 				return
 			}
-			freeWorkerJoinMsg(msg, proc)
+			freeWorkerJoinMsg(msg)
 		default:
 			return
 		}
@@ -189,7 +191,7 @@ func (m *WorkerJoinMailbox) drainLocked(proc *process.Process) {
 // resetParticipant closes one participant's use of the current generation.
 // The last Reset drains any residual status and reopens a clean mailbox for a
 // prepared pipeline's next execution.
-func (m *WorkerJoinMailbox) resetParticipant(proc *process.Process) {
+func (m *WorkerJoinMailbox) resetParticipant() {
 	if m == nil {
 		return
 	}
@@ -199,26 +201,36 @@ func (m *WorkerJoinMailbox) resetParticipant(proc *process.Process) {
 	if m.resetCount < m.participants {
 		return
 	}
-	m.drainLocked(proc)
+	m.drainLocked()
 	m.resetCount = 0
 	m.stopped = false
 	m.roundDone = make(chan struct{})
 }
 
-// freeCapturedVecs releases vectors owned by a WorkerJoinMsg. Intended to be
-// called by the merger after it has finished merging captures out of the
-// message (ownership was transferred from the sender).
-func freeCapturedVecs(vecs []*vector.Vector, proc *process.Process) {
-	for _, v := range vecs {
+// freeCapturedVecs releases vectors owned by a WorkerJoinMsg using the pool
+// transferred with them. It clears each released slot so cleanup can safely
+// resume if a later vector violates the pool invariant.
+func freeCapturedVecs(vecs []*vector.Vector, mp *mpool.MPool) {
+	for i, v := range vecs {
 		if v != nil {
-			v.Free(proc.GetMPool())
+			if mp == nil {
+				panic(moerr.NewInternalErrorNoCtx("dedup join captured vectors have no owning memory pool"))
+			}
+			v.Free(mp)
+			vecs[i] = nil
 		}
 	}
 }
 
-func freeWorkerJoinMsg(msg *WorkerJoinMsg, proc *process.Process) {
+func freeWorkerJoinMsg(msg *WorkerJoinMsg) {
 	if msg != nil {
-		freeCapturedVecs(msg.capturedVecs, proc)
+		freeCapturedVecs(msg.capturedVecs, msg.capturedMP)
+		msg.capturedVecs = nil
+		msg.capturedMP = nil
+		msg.matched.Free()
+		msg.captured.Free()
+		msg.matched = nil
+		msg.captured = nil
 	}
 }
 
@@ -256,6 +268,8 @@ type container struct {
 	batchRowCount int64
 
 	exprExecs         []colexec.ExpressionExecutor
+	rowChecks         []colexec.ExpressionExecutor
+	parentChecks      []fklookup.Membership
 	updateExpressions func(*process.Process, *batch.Batch, *batch.Batch) ([]*vector.Vector, error)
 	updateSuspended   bool
 
@@ -345,6 +359,9 @@ type DedupJoin struct {
 	DedupDeleteKeepColIdxList []int32
 	UpdateColIdxList          []int32
 	UpdateColExprList         []*plan.Expr
+	UpdateRowChecks           []*plan.Expr
+	Parents                   []fklookup.Constraint
+	CheckInsertFK             bool
 	// UpdateExpressions evaluates one ordered action against its current row
 	// image. A nil result requests ExecYield without publishing that action.
 	// Results remain borrowed until the next invocation or operator cleanup.
@@ -428,7 +445,7 @@ func (dedupJoin *DedupJoin) ClearAllocationAccount(
 		return mpool.ErrAllocationAccountMismatch
 	}
 	if dedupJoin.ctr.mp != nil || dedupJoin.ctr.spillEngine != nil ||
-		len(dedupJoin.ctr.evecs) != 0 || len(dedupJoin.ctr.exprExecs) != 0 ||
+		len(dedupJoin.ctr.evecs) != 0 || len(dedupJoin.ctr.exprExecs) != 0 || len(dedupJoin.ctr.rowChecks) != 0 || len(dedupJoin.ctr.parentChecks) != 0 ||
 		dedupJoin.ctr.matched != nil || dedupJoin.ctr.captured != nil ||
 		len(dedupJoin.ctr.capturedVecs) != 0 || dedupJoin.ctr.rbat != nil ||
 		len(dedupJoin.ctr.buf) != 0 {
@@ -486,7 +503,7 @@ func (dedupJoin *DedupJoin) Reset(proc *process.Process, pipelineFailed bool, er
 			// Reset follows process cancellation. Stop before cleaning merger
 			// state so no late worker can transfer capture ownership to an
 			// execution that no longer has a consumer.
-			dedupJoin.Mailbox.stopAndDrain(proc)
+			dedupJoin.Mailbox.stopAndDrain()
 		} else if !ctr.roundStatusPublished {
 			if pipelineFailed && err == nil {
 				err = context.Cause(proc.Ctx)
@@ -501,7 +518,7 @@ func (dedupJoin *DedupJoin) Reset(proc *process.Process, pipelineFailed bool, er
 				err:     err,
 			})
 		}
-		dedupJoin.Mailbox.resetParticipant(proc)
+		dedupJoin.Mailbox.resetParticipant()
 	}
 	if dedupJoin.OpAnalyzer != nil {
 		dedupJoin.OpAnalyzer.Alloc(ctr.maxAllocSize)
@@ -530,7 +547,7 @@ func (dedupJoin *DedupJoin) Free(proc *process.Process, pipelineFailed bool, err
 	if dedupJoin.IsMerger && dedupJoin.needsFinalizeMerge() {
 		// Pipeline cleanup always calls Reset first. Do not leave a newly
 		// reopened prepared-pipeline generation stopped from Free.
-		dedupJoin.Mailbox.drain(proc)
+		dedupJoin.Mailbox.drain()
 	}
 	ctr.cleanResultBatches(proc)
 	ctr.cleanBucketState(proc)
@@ -552,6 +569,14 @@ func (ctr *container) cleanExprExecutor() {
 		}
 	}
 	ctr.exprExecs = nil
+	for _, check := range ctr.rowChecks {
+		check.Free()
+	}
+	ctr.rowChecks = nil
+	for i := range ctr.parentChecks {
+		ctr.parentChecks[i].Free()
+	}
+	ctr.parentChecks = nil
 }
 
 func (ctr *container) cleanStableUpdateVecs(proc *process.Process) {
@@ -611,6 +636,7 @@ func (ctr *container) cleanCaptured(proc *process.Process) {
 	}
 	ctr.capturedMP = nil
 	ctr.capturedVecs = nil
+	ctr.captured.Free()
 	ctr.captured = nil
 	ctr.captureResultIdx = nil
 }
@@ -644,6 +670,7 @@ func (ctr *container) cleanBucketState(proc *process.Process) {
 	ctr.cleanHashMap()
 	ctr.batches = nil
 	ctr.batchRowCount = 0
+	ctr.matched.Free()
 	ctr.matched = nil
 	ctr.resetActionReplayCursors()
 }

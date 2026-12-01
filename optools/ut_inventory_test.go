@@ -93,26 +93,41 @@ for ((i=0;i<${#shard_patterns[@]};i++)); do printf '%s\t%s\n' "${shard_patterns[
 func TestRaceInventoryCostLayoutScope(t *testing.T) {
 	t.Parallel()
 	const sqlPackage = "github.com/matrixorigin/matrixone/pkg/tests/sqlintegration"
+	const embedPackage = "github.com/matrixorigin/matrixone/pkg/embed"
 	for _, tc := range []struct {
-		name, pkg, batches, parallel, want string
+		name, pkg, batches, parallel, layout, order string
 	}{
-		{"sql-four", sqlPackage, "4", "4", "cost-roundrobin"},
-		{"sql-two-workers", sqlPackage, "4", "2", "roundrobin"},
-		{"sql-serial", sqlPackage, "4", "1", "contiguous"},
-		{"sql-eight-batches", sqlPackage, "8", "4", "roundrobin"},
-		{"other-package", "example/other", "4", "4", "roundrobin"},
+		{"sql-four", sqlPackage, "4", "4", "cost-roundrobin", "0 1 2 3"},
+		{"sql-two-workers", sqlPackage, "4", "2", "roundrobin", "0 1 2 3"},
+		{"sql-serial", sqlPackage, "4", "1", "contiguous", "0 1 2 3"},
+		{"sql-eight-batches", sqlPackage, "8", "4", "roundrobin", "0 1 2 3 4 5 6 7"},
+		{"other-package", "example/other", "4", "4", "roundrobin", "0 1 2 3"},
+		{"embed-eight-batches", embedPackage, "8", "4", "roundrobin", "5 7 0 1 2 3 4 6"},
+		{"embed-two-workers", embedPackage, "4", "2", "roundrobin", "0 1 2 3"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			script := `source ./run_ut.sh UT
 function logger() { :; }
 function batched_race_cancel_requested() { return 1; }
-function run_race_inventory_with_deadline() { printf 'TestOne\n' > "$3"; }
-function partition_race_test_inventory() { printf '%s\n' "$3" > "$CASE_DIR/layout"; return 125; }
+function run_race_inventory_with_deadline() {
+ printf '%s\n' TestPublicationAccountLockScopesSuffix Test{A..D} TestDataBranchDiffAcrossCheckpointGCAndRestart \
+    TestE TestPublicationAccountLockScopes Test{F..L} TestDropAccountConcurrentPublicationGrant > "$3"
+}
+function run_prebuilt_race_commands() {
+ local pattern i
+ printf '%s\n' "$partition_layout"
+ for pattern in "${race_patterns[@]}"; do
+   for ((i=0; i<batches; i++)); do
+     if [[ "$pattern" == "${shard_patterns[i]}" ]]; then printf '%s\n' "$i"; continue 2; fi
+   done
+   return 99
+ done
+ return 125
+}
 PREBUILT_RACE_REPORT="$CASE_DIR/report"
 status=0
 run_race_test_batches_impl "$PACKAGE" "$CASE_DIR/binary" "$BATCHES" "$PARALLEL" 2 cleanup-only || status=$?
 [[ "$status" == 125 ]] || exit 90
-cat "$CASE_DIR/layout"
 `
 			mock := `#!/bin/bash
 case "$1" in
@@ -126,8 +141,8 @@ esac
 			if err != nil {
 				t.Fatalf("layout selection failed: %v\n%s", err, out)
 			}
-			if got := strings.TrimSpace(string(out)); got != tc.want {
-				t.Fatalf("layout = %q, want %q", got, tc.want)
+			if got, want := strings.Join(strings.Fields(string(out)), " "), tc.layout+" "+tc.order; got != want {
+				t.Fatalf("layout and dispatch order = %q, want %q", got, want)
 			}
 		})
 	}

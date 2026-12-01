@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -37,8 +38,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"go.uber.org/zap"
 )
@@ -79,6 +78,11 @@ func NewLocalDataSource(
 	}
 
 	source.table = table
+	tableDef := table.GetTableDef(ctx)
+	source.readSpec = objectio.NewColumnReadSpecFromTableDef(tableDef)
+	if !skipReadMem && txnOffset > 0 && category != engine.ShardingRemoteDataSource {
+		source.workspaceCols = workspaceColumnPositions(tableDef)
+	}
 	source.txnOffset = txnOffset
 	source.snapshotTS = types.TimestampToTS(table.db.op.SnapshotTS())
 
@@ -105,11 +109,15 @@ type LocalDisttaeDataSource struct {
 		insIter logtailreplay.RowsIter
 	}
 
-	table *txnTable
+	table    *txnTable
+	readSpec *objectio.ColumnReadSpec
 
-	wsCursor  int
-	cachedBat *batch.Batch
-	sels      []int64
+	workspaceCols map[uint16]int // nil for dense sequence numbers
+	wsCursor      int
+	cachedBat     *batch.Batch
+	// cachedSels holds the rows of cachedBat, an entry that filled the
+	// last output batch, still to be read. It uses mp and is freed in Close.
+	cachedSels bitmap.Bitmap
 
 	txnOffset int
 
@@ -379,14 +387,18 @@ func (ls *LocalDisttaeDataSource) getBlockZMs(ctx context.Context) ([]index.ZM, 
 			objDataMeta = objMeta.MustDataMeta()
 		}
 		blkMeta := objDataMeta.GetBlockMeta(uint32(location.ID()))
-		if orderByColIDX <= int(blkMeta.GetMaxSeqnum()) {
-			colMeta := blkMeta.ColumnMeta(uint16(orderByColIDX))
-			zm := colMeta.ZoneMap()
-			if readutil.UsableOrderZoneMap(zm, ls.OrderBy[0].Expr.Typ, ls.desc) {
-				blockZMS[i] = zm
-				blockNulls[i] = colMeta.NullCnt()
-			}
+		if ls.readSpec == nil && orderByColIDX > int(blkMeta.GetMaxSeqnum()) {
+			continue
 		}
+		colMeta, err := objectio.ResolveColumnMeta(ls.readSpec, blkMeta, uint16(orderByColIDX))
+		if err != nil {
+			return nil, nil, err
+		}
+		zm := colMeta.ZoneMap()
+		if readutil.UsableOrderZoneMap(zm, ls.OrderBy[0].Expr.Typ, ls.desc) {
+			blockZMS[i] = zm
+		}
+		blockNulls[i] = colMeta.NullCnt()
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
@@ -451,6 +463,8 @@ func (ls *LocalDisttaeDataSource) sortBlockList() {
 }
 
 func (ls *LocalDisttaeDataSource) Close() {
+	ls.cachedBat = nil
+	ls.cachedSels.Free()
 	if ls.pStateRows.insIter != nil {
 		ls.pStateRows.insIter.Close()
 		ls.pStateRows.insIter = nil
@@ -516,7 +530,7 @@ func (ls *LocalDisttaeDataSource) Next(
 					"LOGREADER-INJECTED-2",
 					zap.String("table", ls.table.tableName),
 					zap.String("txn", ls.table.db.op.Txn().DebugString()),
-					zap.String("data", common.MoBatchToString(outBatch, maxLogCnt)),
+					zap.String("data", batch.MoBatchToString(outBatch, maxLogCnt)),
 					zap.String("ps", fmt.Sprintf("%p", ls.pState)),
 				)
 			}
@@ -640,6 +654,48 @@ func (ls *LocalDisttaeDataSource) iterateInMemData(
 	return nil
 }
 
+// unionWorkspaceRows appends to outBatch the first (at most) limit rows set
+// in rows of a workspace batch bat, and removes them from rows. It returns
+// the number of rows appended.
+func (ls *LocalDisttaeDataSource) unionWorkspaceRows(
+	outBatch *batch.Batch,
+	bat *batch.Batch,
+	seqNums []uint16,
+	rows *bitmap.Bitmap,
+	limit int,
+	mp *mpool.MPool,
+) (int, error) {
+	if rows.IsEmpty() {
+		return 0, nil
+	}
+	head := rows
+	var headBuf bitmap.Bitmap
+	defer headBuf.Free()
+	if rows.Count() > limit {
+		if err := headBuf.InitWith(rows, ls.mp.Base()); err != nil {
+			return 0, err
+		}
+		headBuf.KeepFirstN(limit)
+		head = &headBuf
+	}
+	for i, destVec := range outBatch.Vecs {
+		src, err := workspaceColumn(bat, ls.workspaceColumnPosition(seqNums[i]))
+		if err != nil {
+			return 0, err
+		}
+		if err := destVec.UnionByMask(src, head, mp); err != nil {
+			return 0, err
+		}
+	}
+	n := head.Count()
+	if head == rows {
+		rows.Clear()
+	} else {
+		rows.AndNot(head)
+	}
+	return n, nil
+}
+
 func checkWorkspaceEntryType(
 	tbl *txnTable,
 	entry Entry,
@@ -662,7 +718,7 @@ func checkWorkspaceEntryType(
 		if entry.typ != INSERT ||
 			entry.bat == nil ||
 			entry.bat.IsEmpty() ||
-			entry.bat.Attrs[0] == catalog.BlockMeta_BlockInfo {
+			entry.attrs[0] == catalog.BlockMeta_BlockInfo {
 			return false
 		}
 		if deleted, exist := tbl.getTxn().batchSelectList[entry.bat]; exist &&
@@ -677,10 +733,55 @@ func checkWorkspaceEntryType(
 	return (entry.typ == DELETE) && (entry.fileName == "")
 }
 
+// Workspace INSERTs store logical columns after the generated rowid.
+// The table definition can synthesize that rowid with a zero sequence number.
+func workspaceColumnPositions(def *plan.TableDef) map[uint16]int {
+	logical := 0
+	for _, col := range def.GetCols() {
+		if objectio.IsPhysicalAddr(col.Name) {
+			continue
+		}
+		if col.Seqnum != uint32(logical) {
+			positions := make(map[uint16]int, len(def.Cols))
+			pos := 1
+			for _, col := range def.Cols {
+				if !objectio.IsPhysicalAddr(col.Name) {
+					positions[uint16(col.Seqnum)] = pos
+					pos++
+				}
+			}
+			return positions
+		}
+		logical++
+	}
+	return nil
+}
+
+func (ls *LocalDisttaeDataSource) workspaceColumnPosition(seq uint16) int {
+	if seq == objectio.SEQNUM_ROWID {
+		return 0
+	}
+	if ls.workspaceCols != nil {
+		// Position 0 is rowid. A missing sequence must never resolve to it.
+		if pos, ok := ls.workspaceCols[seq]; ok {
+			return pos
+		}
+		return -1
+	}
+	return int(seq) + 1
+}
+
+func workspaceColumn(bat *batch.Batch, position int) (*vector.Vector, error) {
+	if position < 0 || position >= len(bat.Vecs) || bat.Vecs[position] == nil {
+		return nil, moerr.NewInternalErrorNoCtxf("invalid workspace INSERT column position %d (batch has %d vectors)", position, len(bat.Vecs))
+	}
+	return bat.Vecs[position], nil
+}
+
 func (ls *LocalDisttaeDataSource) filterInMemUnCommittedInserts(
 	_ context.Context,
 	seqNums []uint16,
-	pkSeqNums int32,
+	pkSeqNum int32,
 	mp *mpool.MPool,
 	outBatch *batch.Batch,
 ) error {
@@ -704,15 +805,20 @@ func (ls *LocalDisttaeDataSource) filterInMemUnCommittedInserts(
 	var (
 		skipMask       objectio.Bitmap
 		packer         *types.Packer
-		enableFilter   bool
-		offsets        []int64
+		hasOffsets     bool // the entry's rows are already set in entryRows
+		entryRows      bitmap.Bitmap
 		retainedRowIds []objectio.Rowid
 	)
+	defer entryRows.Free()
 
-	if ls.memPKFilter.Valid() && ls.wsCursor < ls.txnOffset {
-		enableFilter = true
-		// __mo_rowid is the first
-		pkSeqNums++
+	enableFilter := ls.memPKFilter.Valid()
+	pkPos, bfPos := -1, -1
+	if enableFilter && pkSeqNum >= 0 && pkSeqNum < objectio.SEQNUM_UPPER {
+		pkPos = ls.workspaceColumnPosition(uint16(pkSeqNum))
+	}
+	enableBF := ls.memPKFilter.HasMemberFilter()
+	if enableBF {
+		bfPos = ls.workspaceColumnPosition(uint16(ls.memPKFilter.BFSeqNum))
 	}
 
 	for {
@@ -722,33 +828,17 @@ func (ls *LocalDisttaeDataSource) filterInMemUnCommittedInserts(
 				break
 			}
 
-			var sels []int64
-			if len(ls.sels) >= objectio.BlockMaxRows {
-				sels = ls.sels[:objectio.BlockMaxRows]
-				ls.sels = ls.sels[objectio.BlockMaxRows:]
-			} else {
-				sels = ls.sels
+			n, err := ls.unionWorkspaceRows(outBatch, ls.cachedBat, seqNums, &ls.cachedSels, objectio.BlockMaxRows, mp)
+			if err != nil {
+				return err
 			}
-
-			for i, destVec := range outBatch.Vecs {
-				colIdx := int(seqNums[i])
-				if colIdx != objectio.SEQNUM_ROWID {
-					colIdx++
-				} else {
-					colIdx = 0
-				}
-				if err := destVec.Union(ls.cachedBat.Vecs[colIdx], sels, mp); err != nil {
-					return err
-				}
-			}
-
-			if len(sels) == objectio.BlockMaxRows {
+			if n == objectio.BlockMaxRows {
 				outBatch.SetRowCount(outBatch.Vecs[0].Length())
 				return nil
 			}
 
 			ls.cachedBat = nil
-			rows += len(sels)
+			rows += n
 			ls.wsCursor++
 
 		}
@@ -764,7 +854,22 @@ func (ls *LocalDisttaeDataSource) filterInMemUnCommittedInserts(
 			continue
 		}
 
-		retainedRowIds = vector.MustFixedColWithTypeCheck[objectio.Rowid](entry.bat.Vecs[0])
+		rowIDs, err := workspaceColumn(entry.bat, 0)
+		if err != nil {
+			return err
+		}
+		retainedRowIds = vector.MustFixedColWithTypeCheck[objectio.Rowid](rowIDs)
+		var pkVec, bfVec *vector.Vector
+		if enableFilter {
+			if pkVec, err = workspaceColumn(entry.bat, pkPos); err != nil {
+				return err
+			}
+		}
+		if enableBF {
+			if bfVec, err = workspaceColumn(entry.bat, bfPos); err != nil {
+				return err
+			}
+		}
 		// Note: this implementation depends on that the offsets from rowids is a 0-based consecutive seq.
 		// Refer to genBlock and genRowid method.
 
@@ -773,7 +878,7 @@ func (ls *LocalDisttaeDataSource) filterInMemUnCommittedInserts(
 		// point read re-encoded every workspace batch's primary keys, so
 		// single-row UPDATE statements slowed down linearly with the number
 		// of rows already modified by the transaction (issue 26796).
-		if enableFilter && entry.pkRange.inited &&
+		if enableFilter && entry.pkRange.inited && entry.pkCheckPos == pkPos &&
 			!ls.memPKFilter.MayMatchKeyRange(entry.pkRange.min, entry.pkRange.max) {
 			ls.wsCursor++
 			continue
@@ -795,8 +900,8 @@ func (ls *LocalDisttaeDataSource) filterInMemUnCommittedInserts(
 		// Both fail closed to the FilterVector plus membership path below.
 		if exactKey, isExact := ls.memPKFilter.ExactPointKey(); isExact &&
 			entry.pkRange.inited &&
-			!ls.memPKFilter.HasMemberFilter() &&
-			entry.pkCheckPos == int(pkSeqNums) {
+			!enableBF &&
+			entry.pkCheckPos == pkPos {
 			index, built := ls.table.getTxn().ensureInsertKeyOffsetsLocked(&writes[ls.wsCursor])
 			if built {
 				readutil.RecordIndexProbeForTest()
@@ -805,19 +910,25 @@ func (ls *LocalDisttaeDataSource) filterInMemUnCommittedInserts(
 					ls.wsCursor++
 					continue
 				}
-				offsets = make([]int64, 0, len(rowOffs))
-				for _, off := range rowOffs {
-					offsets = append(offsets, int64(off))
+				if err := entryRows.InitWithSize(int64(entry.bat.RowCount()), ls.mp.Base()); err != nil {
+					return err
 				}
-				// shared tail below consumes offsets and applies tombstones
+				for _, off := range rowOffs {
+					entryRows.Add(uint64(off))
+				}
+				hasOffsets = true
+				// shared tail below consumes entryRows and applies tombstones
 			} else {
-				offsets = nil
+				hasOffsets = false
 			}
 		} else {
-			offsets = nil
+			hasOffsets = false
 		}
 
-		if offsets == nil {
+		if !hasOffsets {
+			if err := entryRows.InitWithSize(int64(entry.bat.RowCount()), ls.mp.Base()); err != nil {
+				return err
+			}
 			func() {
 				defer func() { skipMask.Release() }()
 				// apply pk filter on workspace entries
@@ -826,67 +937,63 @@ func (ls *LocalDisttaeDataSource) filterInMemUnCommittedInserts(
 					func() {
 						put := ls.table.db.getEng().packerPool.Get(&packer)
 						defer put.Put()
-						ls.memPKFilter.FilterVector(entry.bat.Vecs[pkSeqNums], packer, &skipMask)
+						ls.memPKFilter.FilterVector(pkVec, packer, &skipMask)
 					}()
 				}
 
 				// apply bf filter on workspace entries
-				if ls.memPKFilter.HasBF && ls.memPKFilter.BFSeqNum != -1 {
+				if enableBF {
 					if !skipMask.IsValid() {
 						skipMask = objectio.GetReusableBitmap()
 					}
-					bfColVec := entry.bat.Vecs[ls.memPKFilter.BFSeqNum+1] // +1 for rowid
-					ls.memPKFilter.FilterHint.BF.TestVector(bfColVec, func(exist bool, isnull bool, row int) {
+					ls.memPKFilter.FilterHint.BF.TestVector(bfVec, func(exist bool, isnull bool, row int) {
 						if !exist {
 							skipMask.Add(uint64(row))
 						}
 					})
 				}
 
-				offsets = readutil.RowIdsToOffset(retainedRowIds, skipMask)
+				readutil.RowIdsToRows(retainedRowIds, skipMask, &entryRows)
 			}()
 		}
 
-		if len(offsets) == 0 {
+		if entryRows.IsEmpty() {
 			ls.wsCursor++
 			continue
 		}
 		//row ids in retainedRowIds come from the same block, pls ref to writeBatch().
 		b := retainedRowIds[0].BorrowBlockID()
-		sels, err := ls.ApplyTombstones(
-			ls.ctx, b, offsets, engine.Policy_CheckUnCommittedOnly)
-		if err != nil {
+		if err := ls.ApplyTombstones(
+			ls.ctx, b, &entryRows, engine.Policy_CheckUnCommittedOnly); err != nil {
 			return err
 		}
 
-		if len(sels) == 0 {
+		count := entryRows.Count()
+		if count == 0 {
 			ls.wsCursor++
 			continue
 		}
 
-		if rows+len(sels) >= objectio.BlockMaxRows {
+		take := count
+		if rows+count >= objectio.BlockMaxRows {
+			// The entry fills the batch; the rest of its rows wait in
+			// cachedSels for the next call.
 			ls.cachedBat = entry.bat
-			ls.sels = sels[objectio.BlockMaxRows-rows:]
-			sels = sels[:objectio.BlockMaxRows-rows]
+			take = objectio.BlockMaxRows - rows
+		}
+		n, err := ls.unionWorkspaceRows(outBatch, entry.bat, seqNums, &entryRows, take, mp)
+		if err != nil {
+			return err
+		}
+		if ls.cachedBat == entry.bat {
+			ls.cachedSels.Swap(&entryRows)
 		}
 
-		for i, destVec := range outBatch.Vecs {
-			colIdx := int(seqNums[i])
-			if colIdx != objectio.SEQNUM_ROWID {
-				colIdx++
-			} else {
-				colIdx = 0
-			}
-			if err = destVec.Union(entry.bat.Vecs[colIdx], sels, mp); err != nil {
-				return err
-			}
-		}
-
-		if rows+len(sels) == objectio.BlockMaxRows {
+		if rows+n == objectio.BlockMaxRows {
 			break
 		}
 
-		rows += len(sels)
+		rows += n
 		ls.wsCursor++
 
 	}
@@ -907,9 +1014,10 @@ func (ls *LocalDisttaeDataSource) filterInMemCommittedInserts(
 	}
 
 	var (
-		err  error
-		sels []int64
+		err error
+		row bitmap.Bitmap // a one-row selection for the tombstone check
 	)
+	defer row.Free()
 
 	var summaryBuf *bytes.Buffer
 	if v := ctx.Value(defines.ReaderSummaryKey{}); v != nil {
@@ -942,9 +1050,10 @@ func (ls *LocalDisttaeDataSource) filterInMemCommittedInserts(
 		// not output, so it is never charged to an accounted view of mp.
 		physicalMP = mp
 	)
+	// The reader maps the physical address column to SEQNUM_ROWID.
 	if physicalColumnPos = slices.Index(
-		outBatch.Attrs,
-		objectio.PhysicalAddr_Attr,
+		seqNums,
+		objectio.SEQNUM_ROWID,
 	); physicalColumnPos == -1 {
 		physicalMP = mp.Base()
 		physicalColumn.InitVec(objectio.RowidType, physicalMP)
@@ -988,24 +1097,31 @@ func (ls *LocalDisttaeDataSource) filterInMemCommittedInserts(
 			b, o := entry.RowID.Decode()
 			scan++
 
-			if sels, err = ls.ApplyTombstones(
-				ls.ctx, b, []int64{int64(o)}, applyPolicy,
-			); err != nil {
+			// The one-row selection reuses row's words across entries.
+			if row.Len() <= int64(o) {
+				if err = row.InitWithSize(max(int64(o)+1, int64(objectio.BlockMaxRows)), ls.mp.Base()); err != nil {
+					return err
+				}
+			}
+			row.Add(uint64(o))
+			if err = ls.ApplyTombstones(ls.ctx, b, &row, applyPolicy); err != nil {
 				return err
 			}
-
-			if len(sels) == 0 {
+			visible := row.Contains(uint64(o))
+			row.Remove(uint64(o))
+			if !visible {
 				continue
 			}
 
 			// apply bf filter on committed entries
 			if ls.memPKFilter.HasBF && ls.memPKFilter.BFSeqNum != -1 {
-				bfColVec := entry.Batch.Vecs[2+ls.memPKFilter.BFSeqNum] // 2 for rowid and commits
-				if bfColVec.IsNull(uint64(entry.Offset)) {
-					bfSkipped++
-					continue
+				bfSeq := uint16(ls.memPKFilter.BFSeqNum)
+				bfColVec, err := entry.Batch.DataColumn(bfSeq, ls.readSpec)
+				if err != nil {
+					return err
 				}
-				if !ls.memPKFilter.FilterHint.BF.Test(bfColVec.GetRawBytesAt(int(entry.Offset))) {
+				if bfColVec == nil || bfColVec.IsNull(uint64(entry.Offset)) ||
+					!ls.memPKFilter.FilterHint.BF.Test(bfColVec.GetRawBytesAt(int(entry.Offset))) {
 					bfSkipped++
 					continue
 				}
@@ -1023,7 +1139,7 @@ func (ls *LocalDisttaeDataSource) filterInMemCommittedInserts(
 			); err != nil {
 				return err
 			}
-			for i := range outBatch.Attrs {
+			for i := range outBatch.Vecs {
 				if i == physicalColumnPos {
 					continue
 				}
@@ -1036,21 +1152,14 @@ func (ls *LocalDisttaeDataSource) filterInMemCommittedInserts(
 					continue
 				}
 
-				idx := 2 /*rowid and commits*/ + seqNums[i]
-
-				if int(idx) >= len(entry.Batch.Vecs) /*add column*/ ||
-					entry.Batch.Attrs[idx] == "" /*drop column*/ {
-					err = vector.AppendAny(
-						outBatch.Vecs[i],
-						nil,
-						true,
-						mp)
+				src, err := entry.Batch.DataColumn(seqNums[i], ls.readSpec)
+				if err != nil {
+					return err
+				}
+				if src == nil {
+					err = ls.readSpec.AppendMissingRows(seqNums[i], outBatch.Vecs[i], 1, mp)
 				} else {
-					err = outBatch.Vecs[i].UnionOne(
-						entry.Batch.Vecs[int(idx)],
-						entry.Offset,
-						mp,
-					)
+					err = outBatch.Vecs[i].UnionOne(src, entry.Offset, mp)
 				}
 				if err != nil {
 					return err
@@ -1129,74 +1238,62 @@ func (ls *LocalDisttaeDataSource) filterInMemCommittedInserts(
 func (ls *LocalDisttaeDataSource) ApplyTombstones(
 	ctx context.Context,
 	bid *objectio.Blockid,
-	rowsOffset []int64,
+	rows *bitmap.Bitmap,
 	dynamicPolicy engine.TombstoneApplyPolicy,
-) ([]int64, error) {
+) error {
 
-	if len(rowsOffset) == 0 {
-		return nil, nil
+	if rows == nil || rows.IsEmpty() {
+		return nil
 	}
-
-	slices.SortFunc(rowsOffset, func(a, b int64) int {
-		return int(a - b)
-	})
-
-	var err error
 
 	if ls.category == engine.ShardingRemoteDataSource {
 		if ls.extraTombstones != nil {
-			rowsOffset = ls.extraTombstones.ApplyInMemTombstones(bid, rowsOffset, nil)
-			rowsOffset, err = ls.extraTombstones.ApplyPersistedTombstones(ctx, ls.fs, &ls.snapshotTS, bid, rowsOffset, nil)
-			if err != nil {
-				return nil, err
+			ls.extraTombstones.ApplyInMemTombstones(bid, rows, nil)
+			if err := ls.extraTombstones.ApplyPersistedTombstones(ctx, ls.fs, &ls.snapshotTS, bid, rows, nil); err != nil {
+				return err
 			}
 		}
-		if len(rowsOffset) == 0 {
-			return nil, nil
+		if rows.IsEmpty() {
+			return nil
 		}
 	}
 
 	if ls.tombstonePolicy&engine.Policy_SkipUncommitedInMemory == 0 &&
 		dynamicPolicy&engine.Policy_SkipUncommitedInMemory == 0 {
-		rowsOffset = ls.applyWorkspaceEntryDeletes(bid, rowsOffset, nil)
+		ls.applyWorkspaceEntryDeletes(bid, rows, nil)
 	}
-	if len(rowsOffset) == 0 {
-		return nil, nil
+	if rows.IsEmpty() {
+		return nil
 	}
 	if ls.tombstonePolicy&engine.Policy_SkipUncommitedS3 == 0 &&
 		dynamicPolicy&engine.Policy_SkipUncommitedS3 == 0 {
-		rowsOffset, err = ls.applyWorkspaceFlushedS3Deletes(bid, rowsOffset, nil)
-		if err != nil {
-			return nil, err
+		if err := ls.applyWorkspaceFlushedS3Deletes(bid, rows, nil); err != nil {
+			return err
 		}
 	}
-	if len(rowsOffset) == 0 {
-		return nil, nil
+	if rows.IsEmpty() {
+		return nil
 	}
 
 	if ls.tombstonePolicy&engine.Policy_SkipUncommitedInMemory == 0 &&
 		dynamicPolicy&engine.Policy_SkipUncommitedInMemory == 0 {
-		rowsOffset = ls.applyWorkspaceRawRowIdDeletes(bid, rowsOffset, nil)
+		ls.applyWorkspaceRawRowIdDeletes(bid, rows, nil)
 	}
-	if len(rowsOffset) == 0 {
-		return nil, nil
+	if rows.IsEmpty() {
+		return nil
 	}
 	if ls.tombstonePolicy&engine.Policy_SkipCommittedInMemory == 0 &&
 		dynamicPolicy&engine.Policy_SkipCommittedInMemory == 0 {
-		rowsOffset = ls.applyPStateInMemDeletes(bid, rowsOffset, nil)
+		ls.applyPStateInMemDeletes(bid, rows, nil)
 	}
-	if len(rowsOffset) == 0 {
-		return nil, nil
+	if rows.IsEmpty() {
+		return nil
 	}
 	if ls.tombstonePolicy&engine.Policy_SkipCommittedS3 == 0 &&
 		dynamicPolicy&engine.Policy_SkipCommittedS3 == 0 {
-		rowsOffset, err = ls.applyPStateTombstoneObjects(bid, rowsOffset, nil)
-		if err != nil {
-			return nil, err
-		}
+		return ls.applyPStateTombstoneObjects(bid, rows, nil)
 	}
-
-	return rowsOffset, nil
+	return nil
 }
 
 func (ls *LocalDisttaeDataSource) GetTombstones(
@@ -1208,7 +1305,7 @@ func (ls *LocalDisttaeDataSource) GetTombstones(
 	if ls.category == engine.ShardingRemoteDataSource {
 		if ls.extraTombstones != nil {
 			ls.extraTombstones.ApplyInMemTombstones(bid, nil, &deletedRows)
-			if _, err = ls.extraTombstones.ApplyPersistedTombstones(
+			if err = ls.extraTombstones.ApplyPersistedTombstones(
 				ctx, ls.fs, &ls.snapshotTS, bid, nil, &deletedRows,
 			); err != nil {
 				deletedRows.Release()
@@ -1221,7 +1318,7 @@ func (ls *LocalDisttaeDataSource) GetTombstones(
 		ls.applyWorkspaceEntryDeletes(bid, nil, &deletedRows)
 	}
 	if ls.tombstonePolicy&engine.Policy_SkipUncommitedS3 == 0 {
-		if _, err = ls.applyWorkspaceFlushedS3Deletes(
+		if err = ls.applyWorkspaceFlushedS3Deletes(
 			bid, nil, &deletedRows,
 		); err != nil {
 			deletedRows.Release()
@@ -1237,7 +1334,7 @@ func (ls *LocalDisttaeDataSource) GetTombstones(
 		ls.applyPStateInMemDeletes(bid, nil, &deletedRows)
 	}
 
-	if _, err = ls.applyPStateTombstoneObjects(bid, nil, &deletedRows); err != nil {
+	if err = ls.applyPStateTombstoneObjects(bid, nil, &deletedRows); err != nil {
 		deletedRows.Release()
 		return
 	}
@@ -1245,13 +1342,15 @@ func (ls *LocalDisttaeDataSource) GetTombstones(
 	return
 }
 
+// The apply functions below take a selection rows of the block's rows and
+// remove the deleted ones from it in place, or, with a nil rows, add the
+// block's deleted rows to deletedRows.
+
 func (ls *LocalDisttaeDataSource) applyWorkspaceEntryDeletes(
 	bid *objectio.Blockid,
-	offsets []int64,
+	rows *bitmap.Bitmap,
 	deletedRows *objectio.Bitmap,
-) (leftRows []int64) {
-
-	leftRows = offsets
+) {
 
 	// may have locked in `filterInMemUnCommittedInserts`
 	if !ls.rc.WorkspaceLocked {
@@ -1260,19 +1359,19 @@ func (ls *LocalDisttaeDataSource) applyWorkspaceEntryDeletes(
 	}
 
 	// A bitmap or a multi-row scan can consume the existing batches directly.
-	pointRead := deletedRows == nil && len(leftRows) == 1
+	pointRead := deletedRows == nil && rows != nil && rows.Count() == 1
 	blockEntries := ls.workspaceDeleteEntriesForBlockLocked(bid)
 	if pointRead {
-		offset64 := uint64(leftRows[0])
+		offset64, _ := rows.First()
 		if offset64 >= 1<<32 {
-			return leftRows
+			return
 		}
 		offset := uint32(offset64)
-		if rows := ls.workspaceDeletes.pointRows[*bid]; rows != nil {
-			if offset64 < objectio.BlockMaxRows && rows[offset/64]&(uint64(1)<<(offset%64)) != 0 {
-				return leftRows[:0]
+		if deleted := ls.workspaceDeletes.pointRows[*bid]; deleted != nil {
+			if offset64 < objectio.BlockMaxRows && deleted[offset/64]&(uint64(1)<<(offset%64)) != 0 {
+				rows.Remove(offset64)
 			}
-			return leftRows
+			return
 		}
 		// Every block entry contains only Rowids for bid. Compare offsets
 		// directly instead of rebuilding and comparing a full Rowid per batch.
@@ -1282,29 +1381,30 @@ func (ls *LocalDisttaeDataSource) applyWorkspaceEntryDeletes(
 					return cmp.Compare(rowID.GetRowOffset(), target)
 				})
 				if found {
-					return leftRows[:0]
+					rows.Remove(offset64)
+					return
 				}
 				continue
 			}
 			for _, rowID := range entry.rowIds {
 				if rowID.GetRowOffset() == offset {
-					return leftRows[:0]
+					rows.Remove(offset64)
+					return
 				}
 			}
 		}
 		if offset64 < objectio.BlockMaxRows {
 			ls.indexWorkspaceDeleteBlockAfterPointMissLocked(bid, blockEntries)
 		}
-		return leftRows
+		return
 	}
 	for _, entry := range blockEntries {
-		readutil.FastApplyDeletesByRowIds(bid, &leftRows, deletedRows, entry.rowIds, entry.sorted)
+		readutil.FastApplyDeletesByRowIds(bid, rows, deletedRows, entry.rowIds, entry.sorted)
 
-		if leftRows != nil && len(leftRows) == 0 {
+		if rows != nil && rows.IsEmpty() {
 			break
 		}
 	}
-	return leftRows
 }
 
 func (ls *LocalDisttaeDataSource) workspaceDeleteEntriesForBlockLocked(
@@ -1445,11 +1545,9 @@ func (ls *LocalDisttaeDataSource) workspaceDeleteEntriesLocked() []workspaceDele
 
 func (ls *LocalDisttaeDataSource) applyWorkspaceFlushedS3Deletes(
 	bid *objectio.Blockid,
-	offsets []int64,
+	rows *bitmap.Bitmap,
 	deletedRows *objectio.Bitmap,
-) (leftRows []int64, err error) {
-
-	leftRows = offsets
+) error {
 
 	var tombstones []objectio.ObjectStats
 	ls.table.getTxn().flushedTombstones.forEach(ls.table.tableId, func(stats objectio.ObjectStats) {
@@ -1457,16 +1555,14 @@ func (ls *LocalDisttaeDataSource) applyWorkspaceFlushedS3Deletes(
 	})
 
 	if len(tombstones) == 0 {
-		return
+		return nil
 	}
 
-	release := func() {}
-	if deletedRows == nil {
+	if rows != nil || deletedRows == nil {
 		bm := objectio.GetReusableBitmap()
+		defer bm.Release()
 		deletedRows = &bm
-		release = bm.Release
 	}
-	defer release()
 
 	curr := 0
 	getTombstone := func() (*objectio.ObjectStats, error) {
@@ -1479,7 +1575,7 @@ func (ls *LocalDisttaeDataSource) applyWorkspaceFlushedS3Deletes(
 		return &tombstones[i], nil
 	}
 
-	if err = ioutil.GetTombstonesByBlockId(
+	if err := ioutil.GetTombstonesByBlockId(
 		ls.ctx,
 		&ls.snapshotTS,
 		bid,
@@ -1487,32 +1583,25 @@ func (ls *LocalDisttaeDataSource) applyWorkspaceFlushedS3Deletes(
 		deletedRows,
 		ls.fs,
 	); err != nil {
-		return nil, err
+		return err
 	}
-
-	offsets = slices.DeleteFunc(offsets, func(t int64) bool {
-		return deletedRows.Contains(uint64(t))
-	})
-
-	return offsets, nil
+	if rows != nil {
+		rows.AndNot(deletedRows.Bitmap())
+	}
+	return nil
 }
 
 func (ls *LocalDisttaeDataSource) applyWorkspaceRawRowIdDeletes(
 	bid *objectio.Blockid,
-	offsets []int64,
+	rows *bitmap.Bitmap,
 	deletedRows *objectio.Bitmap,
-) (leftRows []int64) {
-
-	leftRows = offsets
-
+) {
 	rawRowIdDeletes := ls.table.getTxn().deletedBlocks
 	rawRowIdDeletes.RWMutex.RLock()
 	defer rawRowIdDeletes.RWMutex.RUnlock()
 
 	deleted := rawRowIdDeletes.offsets[ls.table.tableId]
-	readutil.FastApplyDeletesByRowOffsets(&leftRows, deletedRows, deleted[*bid])
-
-	return leftRows
+	readutil.FastApplyDeletesByRowOffsets(rows, deletedRows, deleted[*bid])
 }
 
 func (ls *LocalDisttaeDataSource) getInMemDelIter(
@@ -1566,69 +1655,47 @@ func (ls *LocalDisttaeDataSource) getInMemDelIter(
 
 func (ls *LocalDisttaeDataSource) applyPStateInMemDeletes(
 	bid *objectio.Blockid,
-	offsets []int64,
+	rows *bitmap.Bitmap,
 	deletedRows *objectio.Bitmap,
-) (leftRows []int64) {
-
-	leftRows = offsets
-
-	if len(leftRows) == logtailreplay.IndexScaleOne {
-		if ls.pState.CheckRowIdDeletedInMem(ls.snapshotTS, types.NewRowid(bid, uint32(offsets[0]))) {
-			return nil
+) {
+	selected := 0
+	if rows != nil {
+		selected = rows.Count()
+	}
+	if selected == logtailreplay.IndexScaleOne {
+		row, _ := rows.First()
+		if ls.pState.CheckRowIdDeletedInMem(ls.snapshotTS, types.NewRowid(bid, uint32(row))) {
+			rows.Remove(row)
 		}
-
-		return leftRows
+		return
 	}
 
-	delIter, fastReturn := ls.getInMemDelIter(bid, len(offsets))
+	delIter, fastReturn := ls.getInMemDelIter(bid, selected)
 	if fastReturn {
-		return leftRows
+		return
 	}
-
-	defer func() {
-		delIter.Close()
-	}()
-
-	var (
-		deletedOffsets []int64
-	)
-
-	const stepCnt = 100
-
-	if len(leftRows) <= stepCnt {
-		// stack allocation
-		deletedOffsets = make([]int64, 0, stepCnt)
-	}
+	defer delIter.Close()
 
 	for delIter.Next() {
-		rowid := delIter.Entry().RowID
-		o := rowid.GetRowOffset()
-
-		deletedOffsets = append(deletedOffsets, int64(o))
-		if len(deletedOffsets) >= stepCnt {
-			readutil.FastApplyDeletesByRowOffsets(&leftRows, deletedRows, deletedOffsets)
-			deletedOffsets = deletedOffsets[:0]
-		}
-
-		if leftRows != nil && len(leftRows) == 0 {
-			break
+		o := uint64(delIter.Entry().RowID.GetRowOffset())
+		if rows != nil {
+			rows.Remove(o)
+			if rows.IsEmpty() {
+				break
+			}
+		} else if deletedRows != nil {
+			deletedRows.Add(o)
 		}
 	}
-
-	if len(deletedOffsets) > 0 {
-		readutil.FastApplyDeletesByRowOffsets(&leftRows, deletedRows, deletedOffsets)
-	}
-
-	return leftRows
 }
 
 func (ls *LocalDisttaeDataSource) applyPStateTombstoneObjects(
 	bid *objectio.Blockid,
-	offsets []int64,
+	rows *bitmap.Bitmap,
 	deletedRows *objectio.Bitmap,
-) ([]int64, error) {
+) error {
 	if ls.pState.ApproxTombstoneObjectsNum() == 0 {
-		return offsets, nil
+		return nil
 	}
 
 	var (
@@ -1637,7 +1704,7 @@ func (ls *LocalDisttaeDataSource) applyPStateTombstoneObjects(
 	)
 	if ls.rangeSlice.Len() >= tombstoneRangeIndexMinBlocks {
 		if err := ls.initPStateTombstoneObjectIndex(); err != nil {
-			return nil, err
+			return err
 		}
 		candidates := ls.pStateTombstoneObjects.index.selectCandidates(
 			bid, ls.pStateTombstoneObjects.candidates,
@@ -1653,7 +1720,7 @@ func (ls *LocalDisttaeDataSource) applyPStateTombstoneObjects(
 			ls.snapshotTS, true, true,
 		)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		closeIter = func() {
 			_ = iter.Close()
@@ -1663,9 +1730,10 @@ func (ls *LocalDisttaeDataSource) applyPStateTombstoneObjects(
 	}
 	defer closeIter()
 
-	// PXU TODO: handle len(offsets) < 10 or 20, 30?
-	if len(offsets) == 1 {
-		rowid := objectio.NewRowid(bid, uint32(offsets[0]))
+	// PXU TODO: handle a selection of < 10 or 20, 30 rows?
+	if rows != nil && rows.Count() == 1 {
+		row, _ := rows.First()
+		rowid := objectio.NewRowid(bid, uint32(row))
 		deleted, err := ioutil.IsRowDeleted(
 			ls.ctx,
 			&ls.snapshotTS,
@@ -1674,21 +1742,19 @@ func (ls *LocalDisttaeDataSource) applyPStateTombstoneObjects(
 			ls.fs,
 		)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if deleted {
-			return nil, nil
+			rows.Remove(row)
 		}
-		return offsets, nil
+		return nil
 	}
 
-	release := func() {}
-	if deletedRows == nil {
+	if rows != nil || deletedRows == nil {
 		bm := objectio.GetReusableBitmap()
+		defer bm.Release()
 		deletedRows = &bm
-		release = bm.Release
 	}
-	defer release()
 
 	if err := ioutil.GetTombstonesByBlockId(
 		ls.ctx,
@@ -1698,14 +1764,12 @@ func (ls *LocalDisttaeDataSource) applyPStateTombstoneObjects(
 		deletedRows,
 		ls.fs,
 	); err != nil {
-		return nil, err
+		return err
 	}
-
-	offsets = slices.DeleteFunc(offsets, func(t int64) bool {
-		return deletedRows.Contains(uint64(t))
-	})
-
-	return offsets, nil
+	if rows != nil {
+		rows.AndNot(deletedRows.Bitmap())
+	}
+	return nil
 }
 
 func (ls *LocalDisttaeDataSource) initPStateTombstoneObjectIndex() error {
@@ -1825,7 +1889,8 @@ func (ls *LocalDisttaeDataSource) batchApplyTombstoneObjects(
 	}
 
 	attrs := objectio.GetTombstoneAttrs(objectio.HiddenColumnSelection_CommitTS)
-	cacheVectors := containers.NewVectors(len(attrs))
+	var cacheBat batch.Batch
+	cacheBat.InitVectors(len(attrs))
 
 	for iter.Next() && deletedMask.Count() < len(rowIds) {
 		obj := iter.Entry()
@@ -1850,7 +1915,7 @@ func (ls *LocalDisttaeDataSource) batchApplyTombstoneObjects(
 			location = obj.ObjectStats.BlockLocation(uint16(idx), objectio.BlockMaxRows)
 
 			if _, release, err = ioutil.ReadDeletes(
-				ls.ctx, location, ls.fs, obj.GetCNCreated(), cacheVectors, nil,
+				ls.ctx, location, ls.fs, obj.GetCNCreated(), &cacheBat, nil,
 			); err != nil {
 				return err
 			}
@@ -1859,15 +1924,15 @@ func (ls *LocalDisttaeDataSource) batchApplyTombstoneObjects(
 			var commit ioutil.TombstoneCommitTSColumn
 			var abortColumn ioutil.TombstoneAbortColumn
 
-			deletedRowIds = vector.MustFixedColWithTypeCheck[objectio.Rowid](&cacheVectors[0])
+			deletedRowIds = vector.MustFixedColWithTypeCheck[objectio.Rowid](cacheBat.Vecs[0])
 			if !obj.GetCNCreated() {
 				var commitErr, abortErr error
-				commit, commitErr = ioutil.ValidateTombstoneCommitTSColumn(len(deletedRowIds), &cacheVectors[1])
+				commit, commitErr = ioutil.ValidateTombstoneCommitTSColumn(len(deletedRowIds), cacheBat.Vecs[1])
 				if commitErr != nil {
 					release()
 					return commitErr
 				}
-				abortColumn, abortErr = ioutil.ValidateTombstoneAbortColumn(len(deletedRowIds), &cacheVectors[2])
+				abortColumn, abortErr = ioutil.ValidateTombstoneAbortColumn(len(deletedRowIds), cacheBat.Vecs[2])
 				if abortErr != nil {
 					release()
 					return abortErr

@@ -28,15 +28,16 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/txn/clock"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	taelogtail "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
 	"github.com/stretchr/testify/require"
 )
@@ -71,7 +72,7 @@ func TestScopedChangedTablesReadDirtyAndReplay(t *testing.T) {
 
 	schema := catalog.MockSchema(2, 0)
 	schema.Name = "scoped"
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 	defer bat.Close()
 	create := startScopedChangedTablesTxn(t, h.Handle)
 	database, err := testutil.CreateDatabase2(ctx, create, "watch")
@@ -98,7 +99,7 @@ func TestScopedChangedTablesReadDirtyAndReplay(t *testing.T) {
 	require.NoError(t, err)
 	unscoped, err = database.GetRelationByName(other.Name)
 	require.NoError(t, err)
-	filter := handle.NewEQFilter(bat.Vecs[schema.GetPrimaryKey().Idx].Get(0))
+	filter := handle.NewEQFilter(bat.Vecs[schema.GetPrimaryKey().Idx].GetValue(0))
 	require.NoError(t, relation.DeleteByFilter(ctx, filter))
 	require.NoError(t, unscoped.DeleteByFilter(ctx, filter))
 	require.NoError(t, del.Commit(ctx))
@@ -348,7 +349,7 @@ func TestScopedChangedTablesIncludesWALAtGlobalCheckpointEnd(t *testing.T) {
 	require.NoError(t, err)
 	relation, err = database.GetRelationByName(schema.Name)
 	require.NoError(t, err)
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 	defer bat.Close()
 	require.NoError(t, relation.Append(ctx, bat))
 	require.NoError(t, write.Commit(ctx))
@@ -360,7 +361,7 @@ func TestScopedChangedTablesIncludesWALAtGlobalCheckpointEnd(t *testing.T) {
 	latest := h.db.BGCheckpointRunner.MaxCheckpoint()
 	require.True(t, latest.IsGlobal())
 	require.Equal(t, commit, latest.GetEnd())
-	_, markedEnd, have, err := taelogtail.ReadTableIDHistoryRange(ctx, latest.GetTableIDLocation(), common.CheckpointAllocator, h.db.Runtime.Fs)
+	_, markedEnd, have, err := taelogtail.ReadTableIDHistoryRange(ctx, latest.GetTableIDLocation(), engine.CheckpointAllocator, h.db.Runtime.Fs)
 	require.NoError(t, err)
 	require.True(t, have)
 	require.Equal(t, predecessorEnd, markedEnd)
@@ -428,7 +429,7 @@ func TestScopedChangedTablesExcludesStandaloneFlushAndKeepsDML(t *testing.T) {
 
 	schema := catalog.MockSchema(2, 0)
 	schema.Name = "watch_maintenance"
-	data := catalog.MockBatch(schema, 2)
+	data := testutils.MockSchemaBatch(schema, 2)
 	defer data.Close()
 	create := startScopedChangedTablesTxn(t, h.Handle)
 	database, err := testutil.CreateDatabase2(ctx, create, "watch_maintenance")
@@ -459,13 +460,13 @@ func TestScopedChangedTablesExcludesStandaloneFlushAndKeepsDML(t *testing.T) {
 	}
 	check(before, afterFlush, nil)
 
-	filter := handle.NewEQFilter(data.Vecs[schema.GetPrimaryKey().Idx].Get(0))
+	filter := handle.NewEQFilter(data.Vecs[schema.GetPrimaryKey().Idx].GetValue(0))
 	update := startScopedChangedTablesTxn(t, h.Handle)
 	database, err = update.GetDatabase("watch_maintenance")
 	require.NoError(t, err)
 	relation, err = database.GetRelationByName(schema.Name)
 	require.NoError(t, err)
-	require.NoError(t, relation.UpdateByFilter(ctx, filter, 1, data.Vecs[1].Get(1), false))
+	require.NoError(t, relation.UpdateByFilter(ctx, filter, 1, data.Vecs[1].GetValue(1), false))
 	require.NoError(t, update.Commit(ctx))
 	check(afterFlush, update.GetCommitTS(), []cmd_util.ScopedChangedTable{scope})
 

@@ -20,13 +20,14 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"go.uber.org/zap"
 )
@@ -45,13 +46,19 @@ func preservePhysicalRows(ctx context.Context) bool {
 	return preserve
 }
 
-func compactInvisibleAppendRows(bat *containers.Batch, invisibleRows *nulls.Nulls) {
+// compactInvisibleAppendRows takes ownership of invisibleRows.
+func compactInvisibleAppendRows(bat *batch.BatchWithDeletes, invisibleRows *nulls.Nulls, mp *mpool.MPool) error {
 	if bat == nil || invisibleRows.IsEmpty() {
-		return
+		invisibleRows.Free()
+		return nil
 	}
 
 	invisible := invisibleRows.ToArray()
-	remainingDeletes := nulls.NewWithSize(bat.Length() - len(invisible))
+	remainingDeletes, err := nulls.NewWithSize(bat.Length()-len(invisible), mp)
+	if err != nil {
+		invisibleRows.Free()
+		return err
+	}
 	invisibleIdx := 0
 	for _, row := range bat.Deletes.ToArray() {
 		for invisibleIdx < len(invisible) && invisible[invisibleIdx] < row {
@@ -66,10 +73,23 @@ func compactInvisibleAppendRows(bat *containers.Batch, invisibleRows *nulls.Null
 	// Compact rows hidden by append MVCC (rollback holes and commits newer than
 	// the reader snapshot). Tombstone and workspace deletes remain represented
 	// in the returned batch, with offsets shifted over the removed rows.
-	bat.Deletes = invisibleRows
+	bat.SetDeletes(invisibleRows)
 	bat.Compact()
-	if !remainingDeletes.IsEmpty() {
-		bat.Deletes = remainingDeletes
+	if remainingDeletes.IsEmpty() {
+		remainingDeletes.Free()
+		return nil
+	}
+	bat.SetDeletes(remainingDeletes)
+	return nil
+}
+
+// closeBatchOnError closes *bat and sets it to nil when err is set and the
+// caller is responsible for the batch (own), so a partly built batch is
+// neither leaked nor handed back closed.
+func closeBatchOnError(err error, own bool, bat **batch.BatchWithDeletes) {
+	if err != nil && own && *bat != nil {
+		(*bat).Close()
+		*bat = nil
 	}
 }
 
@@ -77,12 +97,17 @@ func HybridScanByBlock(
 	ctx context.Context,
 	tableEntry *catalog.TableEntry,
 	txn txnif.TxnReader,
-	bat **containers.Batch,
+	bat **batch.BatchWithDeletes,
 	readSchema *catalog.Schema,
 	colIdxs []int,
 	blkID *objectio.Blockid,
 	mp *mpool.MPool,
-) error {
+) (err error) {
+	// Once Scan has run, an error leaves *bat closed and nil, also when the
+	// caller passed one in: it may hold part of this block. Errors before
+	// that leave the caller's batch alone.
+	scanned := false
+	defer func() { closeBatchOnError(err, scanned, bat) }()
 	dataObject, err := tableEntry.GetObjectByID(blkID.Object(), false)
 	if err != nil {
 		return err
@@ -94,9 +119,13 @@ func HybridScanByBlock(
 	if *bat != nil {
 		deleteStartOffset = (*bat).Length()
 		if filterInvisibleAppendRows {
-			deletesBeforeScan = (*bat).Deletes.Clone()
+			if deletesBeforeScan, err = (*bat).Deletes.Clone(mp); err != nil {
+				return err
+			}
+			defer deletesBeforeScan.Free()
 		}
 	}
+	scanned = true
 	err = dataObject.GetObjectData().Scan(
 		ctx, bat, txn, readSchema, offset, colIdxs, mp)
 	if err != nil {
@@ -106,8 +135,12 @@ func HybridScanByBlock(
 		return nil
 	}
 	var invisibleAppendRows *nulls.Nulls
+	// Freed on error; compactInvisibleAppendRows takes it on success.
+	defer func() { invisibleAppendRows.Free() }()
 	if filterInvisibleAppendRows {
-		invisibleAppendRows = (*bat).Deletes.Clone()
+		if invisibleAppendRows, err = (*bat).Deletes.Clone(mp); err != nil {
+			return err
+		}
 		if deletesBeforeScan != nil {
 			deletesBeforeScan.Foreach(func(row uint64) bool {
 				invisibleAppendRows.Del(row)
@@ -119,9 +152,8 @@ func HybridScanByBlock(
 	defer it.Release()
 	for it.Next() {
 		tombstone := it.Item()
-		err := tombstone.GetObjectData().FillBlockTombstones(ctx, txn, blkID, &(*bat).Deletes, uint64(deleteStartOffset), mp)
+		err = tombstone.GetObjectData().FillBlockTombstones(ctx, txn, blkID, &(*bat).Deletes, uint64(deleteStartOffset), mp)
 		if err != nil {
-			(*bat).Close()
 			return err
 		}
 	}
@@ -129,11 +161,11 @@ func HybridScanByBlock(
 	id.BlockID = *blkID
 	err = txn.GetStore().FillInWorkspaceDeletes(id, &(*bat).Deletes, uint64(deleteStartOffset))
 	if err != nil {
-		(*bat).Close()
 		return err
 	}
-	compactInvisibleAppendRows(*bat, invisibleAppendRows)
-	return nil
+	rows := invisibleAppendRows
+	invisibleAppendRows = nil
+	return compactInvisibleAppendRows(*bat, rows, mp)
 }
 
 /*
@@ -155,8 +187,8 @@ func TombstoneRangeScanByObject(
 	objectID objectio.ObjectId,
 	start, end types.TS,
 	mp *mpool.MPool,
-	vpool *containers.VectorPool,
-) (bat *containers.Batch, err error) {
+	vpool *vector.VectorPool,
+) (bat *batch.BatchWithDeletes, err error) {
 	tableEntry.WaitTombstoneObjectCommitted(end)
 	snapshot := tableEntry.MakeTombstoneObjectSnapshot()
 	// CreatedAt orders catalog publication, not the commit timestamps of rows
@@ -248,7 +280,7 @@ func TombstoneRangeScanByObject(
 func RangeScanInMemoryByObject(
 	ctx context.Context,
 	objEntry *catalog.ObjectEntry,
-	batches map[uint32]*containers.BatchWithVersion,
+	batches map[uint32]*batch.BatchWithDeletes,
 	start, end types.TS,
 	mp *mpool.MPool,
 ) (err error) {
@@ -258,7 +290,7 @@ func RangeScanInMemoryByObject(
 
 // ScanSysTable visits snapshot-visible rows one block at a time. The callback
 // must copy anything it retains; the batch is released before the next block.
-func ScanSysTable(ctx context.Context, entry *catalog.TableEntry, readTxn txnif.AsyncTxn, visit func(*containers.Batch, int) error) error {
+func ScanSysTable(ctx context.Context, entry *catalog.TableEntry, readTxn txnif.AsyncTxn, visit func(*batch.BatchWithDeletes, int) error) error {
 	if entry.ID > 3 {
 		panic(fmt.Sprintf("unsupported sys table id %v", entry))
 	}
@@ -279,8 +311,8 @@ func ScanSysTable(ctx context.Context, entry *catalog.TableEntry, readTxn txnif.
 				return context.Cause(ctx)
 			}
 			blkid := objectio.NewBlockidWithObjectID(obj.ID(), uint16(blkOffset))
-			var bat *containers.Batch
-			err := HybridScanByBlock(ctx, entry, readTxn, &bat, schema, colIdxes, &blkid, common.CheckpointAllocator)
+			var bat *batch.BatchWithDeletes
+			err := HybridScanByBlock(ctx, entry, readTxn, &bat, schema, colIdxes, &blkid, engine.CheckpointAllocator)
 			if err != nil {
 				if bat != nil {
 					bat.Close()
@@ -315,7 +347,7 @@ func ScanSysTable(ctx context.Context, entry *catalog.TableEntry, readTxn txnif.
 	return context.Cause(ctx)
 }
 
-func ReadMergeSettingsBatch(ctx context.Context, entry *catalog.TableEntry, readTxn txnif.AsyncTxn) *containers.Batch {
+func ReadMergeSettingsBatch(ctx context.Context, entry *catalog.TableEntry, readTxn txnif.AsyncTxn) *batch.BatchWithDeletes {
 	schema := entry.GetLastestSchema(false)
 	it := entry.MakeDataVisibleObjectIt(readTxn)
 	defer it.Release()
@@ -326,13 +358,13 @@ func ReadMergeSettingsBatch(ctx context.Context, entry *catalog.TableEntry, read
 		}
 		colIdxes = append(colIdxes, col.Idx)
 	}
-	var bat *containers.Batch
+	var bat *batch.BatchWithDeletes
 	prevLen := 0
 	for it.Next() {
 		obj := it.Item()
 		for blkOffset := range obj.BlockCnt() {
 			blkid := objectio.NewBlockidWithObjectID(obj.ID(), uint16(blkOffset))
-			err := HybridScanByBlock(ctx, entry, readTxn, &bat, schema, colIdxes, &blkid, common.MergeAllocator)
+			err := HybridScanByBlock(ctx, entry, readTxn, &bat, schema, colIdxes, &blkid, engine.MergeAllocator)
 			if err != nil || bat == nil || bat.Length() == prevLen {
 				logutil.Error("ReadMergeSettingsBatch",
 					zap.String("event", "read settings empty"),

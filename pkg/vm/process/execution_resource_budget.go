@@ -2021,7 +2021,13 @@ type ExecutionMemoryCeiling struct {
 }
 
 func executionMemoryHeadroomSafety(ceiling ExecutionMemoryCeiling) uint64 {
-	safety := ceiling.EffectiveCN / 20
+	effective := ceiling.EffectiveCN
+	// A private limit stands in for a smaller container: the margin is sized
+	// from what this process may use, not from the whole host.
+	if limit := executionPrivateMemoryLimit.Load(); limit > 0 && limit < effective {
+		effective = limit
+	}
+	safety := effective / 20
 	if safety < executionResourceMinimumRuntimeHeadroom {
 		safety = executionResourceMinimumRuntimeHeadroom
 	}
@@ -2160,7 +2166,7 @@ func (proc *Process) getExecutionResourceBudget(withSpill bool) (*ExecutionResou
 			if createErr != nil {
 				return nil
 			}
-			b.memoryHeadroomProvider = system.MemoryAvailableIncludingCache
+			b.memoryHeadroomProvider = executionPhysicalMemoryHeadroom
 			b.memoryHeadroomTTL = executionResourceBudgetCapRefreshTTL
 			b.memoryHeadroomNow = time.Now
 			b.memoryHeadroomSafety = executionMemoryHeadroomSafety(ceiling)
@@ -2299,6 +2305,27 @@ func (proc *Process) automaticSpillDiskAvailable() uint64 {
 		return 0
 	}
 	return available
+}
+
+// OpenIndependentMemoryGeneration opens an independently closed memory-only owner
+// on this process's CN ledger. It never samples the spill filesystem, so it also
+// works for a process whose file service has no LOCAL backend. The returned
+// generation has no spill capacity: every spill reservation against it is
+// refused.
+func (proc *Process) OpenIndependentMemoryGeneration() (*ExecutionResourceGeneration, error) {
+	parent, err := proc.getExecutionResourceBudget(false)
+	if err != nil {
+		return nil, err
+	}
+	generation, err := parent.OpenIndependentGeneration()
+	if err != nil {
+		return nil, err
+	}
+	// Not published yet, so the caps need no ledger lock.
+	generation.spillDiskCap = 0
+	generation.spillFDConfiguredCap = 0
+	generation.spillFDCap = 0
+	return generation, nil
 }
 
 // OpenIndependentGeneration opens an independently closed owner on the same CN ledger.

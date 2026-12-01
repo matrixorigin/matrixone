@@ -29,12 +29,14 @@ import (
 )
 
 // publishReaderSelection compacts the selected rows of each read column in
-// place. Columns the caller marked unused are cleared instead.
-func publishReaderSelection(output *batch.Batch, positions []int, rows []int64, request *engine.ReaderFilterRequest, mp *mpool.MPool) error {
+// place. Columns the caller marked unused are cleared instead. A mask result
+// is applied by the bitmap itself.
+func publishReaderSelection(output *batch.Batch, positions []int, res engine.ReaderFilterResult, request *engine.ReaderFilterRequest, mp *mpool.MPool) error {
 	width := len(output.Vecs)
+	count := res.Count(output.RowCount())
 	for _, pos := range positions {
 		vec := output.Vecs[pos]
-		if len(rows) == 0 || request.ColumnUse(pos, width) == engine.ReaderColumnUnused {
+		if count == 0 || request.ColumnUse(pos, width) == engine.ReaderColumnUnused {
 			vec.CleanOnlyData()
 			continue
 		}
@@ -46,7 +48,13 @@ func publishReaderSelection(output *batch.Batch, positions []int, rows []int64, 
 				owner = request.OutputAllocation
 			}
 			owned := vector.NewVec(*vec.GetType(), owner)
-			if err := owned.Union(vec, rows, owner); err != nil {
+			var err error
+			if res.Mask != nil {
+				err = owned.UnionByMask(vec, res.Mask, owner)
+			} else {
+				err = owned.Union(vec, res.Sels, owner)
+			}
+			if err != nil {
 				owned.Free(owner)
 				return err
 			}
@@ -55,27 +63,51 @@ func publishReaderSelection(output *batch.Batch, positions []int, rows []int64, 
 			output.Vecs[pos] = owned
 			continue
 		}
-		if err := vec.Shrink(rows, false, vec.MPool()); err != nil {
+		var err error
+		if res.Mask != nil {
+			err = vec.ShrinkByMask(res.Mask, false, 0, vec.MPool())
+		} else {
+			err = vec.ShrinkByRows(res.Sels, vec.MPool())
+		}
+		if err != nil {
 			return err
 		}
 	}
-	output.SetRowCount(len(rows))
+	output.SetRowCount(count)
 	return nil
 }
 
 // publishBatchSelection keeps the read columns' physical rows and publishes
-// rows as output's selection, in the caller-owned request.PublishSelection.
-// Columns the caller marked unused are cleared.
-func publishBatchSelection(output *batch.Batch, positions []int, rows []int64, physicalRows int, request *engine.ReaderFilterRequest) {
+// the kept rows, a mask or a list, as output's own selection. Columns the
+// caller marked unused are cleared.
+func publishBatchSelection(output *batch.Batch, positions []int, res engine.ReaderFilterResult, physicalRows int, request *engine.ReaderFilterRequest, mp *mpool.MPool) error {
 	width := len(output.Vecs)
 	for _, pos := range positions {
 		if request.ColumnUse(pos, width) == engine.ReaderColumnUnused {
 			output.Vecs[pos].CleanOnlyData()
 		}
 	}
-	sel := request.PublishSelection
-	sel.InitWithRows(int64(physicalRows), rows)
-	output.SetSelection(physicalRows, sel)
+	// The selection is output's own storage, allocated from the same pool
+	// as an owned copy of a column would be; Clean releases it.
+	owner := mp
+	if request.OutputAllocation != nil {
+		owner = request.OutputAllocation
+	}
+	sel, err := output.OwnSelection(owner, physicalRows)
+	if err != nil {
+		return err
+	}
+	if res.Mask != nil {
+		// A mask is copied a word at a time; no row list is built.
+		err = sel.InitWith(res.Mask, owner)
+	} else {
+		err = sel.InitWithRows(int64(physicalRows), res.Sels, owner)
+	}
+	if err != nil {
+		return err
+	}
+	output.SetSelection(sel)
+	return nil
 }
 
 // loadBorrowedLateColumns loads every column not read for the filter in
@@ -104,7 +136,7 @@ func loadBorrowedLateColumns(
 		seqnums[i], typs[i], dest[i] = columns[pos], colTypes[pos], output.Vecs[pos]
 	}
 	if _, err := ioutil.LoadColumnsDataIntoBorrowed(ctx, seqnums, typs, fs, info.MetaLocation(), dest, mp, policy,
-		request.BorrowColumns(late, len(output.Vecs)), output); err != nil {
+		request.BorrowColumns(late, len(output.Vecs)), request.Pins()); err != nil {
 		return err
 	}
 	physical := output.PhysicalRowCount()

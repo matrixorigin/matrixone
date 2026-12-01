@@ -28,6 +28,40 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
+// Count incoming edges across live steps. A shared parent is visited once,
+// so its uniquely owned children stay distinguishable from shared inputs.
+func (builder *QueryBuilder) nodeUseCounts(roots []int32) map[int32]int {
+	uses := make(map[int32]int)
+	var count func(int32)
+	count = func(id int32) {
+		uses[id]++
+		if uses[id] == 1 {
+			for _, child := range builder.qry.Nodes[id].Children {
+				count(child)
+			}
+		}
+	}
+	for _, root := range roots {
+		count(root)
+	}
+	return uses
+}
+
+// Compute ownership once, only if a rewrite needs to change an input's demand.
+func (builder *QueryBuilder) singleConsumerCheck(rootID int32) func(int32) bool {
+	var uses map[int32]int
+	return func(id int32) bool {
+		if uses == nil {
+			roots := builder.qry.Steps
+			if len(roots) == 0 {
+				roots = []int32{rootID}
+			}
+			uses = builder.nodeUseCounts(roots)
+		}
+		return uses[id] == 1
+	}
+}
+
 func (builder *QueryBuilder) countColRefs(nodeID int32, colRefCnt map[[2]int32]int) {
 	node := builder.qry.Nodes[nodeID]
 
@@ -892,6 +926,9 @@ func dedupJoinMetadataCols(ctx *plan.DedupJoinCtx) []*plan.ColRef {
 	cols = append(cols, ctx.AuxiliaryRowIdCol)
 	for i := range ctx.ForeignKeyChecks {
 		cols = append(cols, ctx.ForeignKeyChecks[i].EligibilityCol)
+		for j := range ctx.ForeignKeyChecks[i].OfferedCols {
+			cols = append(cols, &ctx.ForeignKeyChecks[i].OfferedCols[j])
+		}
 	}
 	return cols
 }
@@ -1884,7 +1921,7 @@ func comparisonEvaluationIsTotal(functionID int32, left, right plan.Type) bool {
 	}
 
 	switch leftID {
-	case types.T_bool,
+	case types.T_bool, types.T_bit,
 		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
 		types.T_int8, types.T_int16, types.T_int32, types.T_int64,
 		types.T_float32, types.T_float64,
@@ -1898,11 +1935,6 @@ func comparisonEvaluationIsTotal(functionID int32, left, right plan.Type) bool {
 		types.T_array_int8, types.T_array_uint8,
 		types.T_year:
 		return true
-	case types.T_bit:
-		// notEqualFn currently routes BIT through the varlena executor even
-		// though BIT is fixed-width.  Keep that resolved overload behind the
-		// blocking Aggregate; equality and ordering use fixed-width executors.
-		return functionID != function.NOT_EQUAL
 	case types.T_geometry, types.T_geometry32:
 		return isTruncationSafeEquality(functionID)
 	case types.T_enum:

@@ -24,15 +24,17 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/rscthrottler"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/stretchr/testify/require"
 )
 
@@ -134,28 +136,28 @@ func (c *dummyCatalogSource) InitSource() iter.Seq[catalog.MergeTable] {
 func (c *dummyCatalogSource) SetMergeNotifier(catalog.MergeNotifierOnCatalog) {}
 
 var oneGoodOneBad = func() (*batch.Batch, func()) {
-	bat := batch.New([]string{"account_id", "tid", "version", "settings"})
+	bat := batch.NewWithSize(4)
 	// first row with bad settings leading to parse error
-	bat.Vecs[0] = vector.NewVec(types.T_uint32.ToType(), common.MergeAllocator)
-	vector.AppendFixed[uint32](bat.Vecs[0], 0, false, common.MergeAllocator)
-	bat.Vecs[1] = vector.NewVec(types.T_uint64.ToType(), common.MergeAllocator)
-	vector.AppendFixed[uint64](bat.Vecs[1], 1000, false, common.MergeAllocator)
-	bat.Vecs[2] = vector.NewVec(types.T_uint32.ToType(), common.MergeAllocator)
-	vector.AppendFixed[uint32](bat.Vecs[2], 0, false, common.MergeAllocator)
-	bat.Vecs[3] = vector.NewVec(types.T_json.ToType(), common.MergeAllocator)
+	bat.Vecs[0] = vector.NewVec(types.T_uint32.ToType(), engine.MergeAllocator)
+	vector.AppendFixed[uint32](bat.Vecs[0], 0, false, engine.MergeAllocator)
+	bat.Vecs[1] = vector.NewVec(types.T_uint64.ToType(), engine.MergeAllocator)
+	vector.AppendFixed[uint64](bat.Vecs[1], 1000, false, engine.MergeAllocator)
+	bat.Vecs[2] = vector.NewVec(types.T_uint32.ToType(), engine.MergeAllocator)
+	vector.AppendFixed[uint32](bat.Vecs[2], 0, false, engine.MergeAllocator)
+	bat.Vecs[3] = vector.NewVec(types.T_json.ToType(), engine.MergeAllocator)
 	json, _ := types.ParseStringToByteJson(`{"bad_settings": 100}`)
-	vector.AppendByteJson(bat.Vecs[3], json, false, common.MergeAllocator)
+	vector.AppendByteJson(bat.Vecs[3], json, false, engine.MergeAllocator)
 
 	// second row with good default settings
-	vector.AppendFixed[uint32](bat.Vecs[0], 0, false, common.MergeAllocator)
-	vector.AppendFixed[uint64](bat.Vecs[1], 1001, false, common.MergeAllocator)
-	vector.AppendFixed[uint32](bat.Vecs[2], 0, false, common.MergeAllocator)
+	vector.AppendFixed[uint32](bat.Vecs[0], 0, false, engine.MergeAllocator)
+	vector.AppendFixed[uint64](bat.Vecs[1], 1001, false, engine.MergeAllocator)
+	vector.AppendFixed[uint32](bat.Vecs[2], 0, false, engine.MergeAllocator)
 	json, _ = types.ParseStringToByteJson(DefaultMergeSettings.String())
-	vector.AppendByteJson(bat.Vecs[3], json, false, common.MergeAllocator)
+	vector.AppendByteJson(bat.Vecs[3], json, false, engine.MergeAllocator)
 
 	bat.SetRowCount(2)
 
-	return bat, func() { bat.Clean(common.MergeAllocator) }
+	return bat, func() { bat.Clean(engine.MergeAllocator) }
 }
 
 func (c *dummyCatalogSource) GetMergeSettingsBatchFn() func() (*batch.Batch, func()) {
@@ -289,7 +291,7 @@ func TestScheduler(t *testing.T) {
 	// Admission is part of scheduler behavior, but host memory pressure is not
 	// an input to this unit test. A deterministic controller keeps the test from
 	// silently changing meaning with the CI runner's cgroup state.
-	sched.PatchTestRscController(newTestRscController(16 * common.Const1GBytes))
+	sched.PatchTestRscController(newTestRscController(16 * mpool.GB))
 
 	sched.Start()
 	defer sched.Stop()
@@ -334,7 +336,7 @@ func TestScheduler(t *testing.T) {
 		trigger.WithAssignedTasks([]mergeTask{
 			{
 				objs: []*objectio.ObjectStats{
-					newTestObjectStats(t, 1, 2, 300*common.Const1MBytes, 1000, 1, nil, 0),
+					newTestObjectStats(t, 1, 2, 300*mpool.MB, 1000, 1, nil, 0),
 				},
 				note:  "assgined task 1",
 				level: 1,
@@ -354,7 +356,7 @@ func TestScheduler(t *testing.T) {
 		for i := 0; i < t1002TaskCnt; i++ {
 			assigns = append(assigns, mergeTask{
 				objs: []*objectio.ObjectStats{
-					newTestObjectStats(t, 1, 2, 300*common.Const1MBytes, 1000, 1, nil, 0),
+					newTestObjectStats(t, 1, 2, 300*mpool.MB, 1000, 1, nil, 0),
 				},
 				note:  "assgined task 1",
 				level: 1,
@@ -388,7 +390,7 @@ func TestScheduler(t *testing.T) {
 			compactTask: []mergeTask{
 				{
 					objs: []*objectio.ObjectStats{
-						newTestObjectStats(t, 1, 2, 30*common.Const1MBytes, 1000, 1, nil, 0),
+						newTestObjectStats(t, 1, 2, 30*mpool.MB, 1000, 1, nil, 0),
 					},
 					note:  "test",
 					level: 1,
@@ -515,7 +517,7 @@ func TestVacuumRecheckArmsOnFullHollowTopKUsingInjectedClock(t *testing.T) {
 		opts.testInject = &vacuumTestInject{
 			compactTask: []mergeTask{{
 				objs: []*objectio.ObjectStats{
-					newTestObjectStats(t, 1, 2, 30*common.Const1MBytes, 1000, 1, nil, 0),
+					newTestObjectStats(t, 1, 2, 30*mpool.MB, 1000, 1, nil, 0),
 				},
 				note:  "test",
 				level: 1,
@@ -563,7 +565,7 @@ func TestSchedulerPolicyPatchExpirationUsesInjectedClock(t *testing.T) {
 		&dummyExecutor{},
 		clock,
 	)
-	sched.PatchTestRscController(newTestRscController(16 * common.Const1GBytes))
+	sched.PatchTestRscController(newTestRscController(16 * mpool.GB))
 
 	expiresAt := clock.Now().Add(time.Minute)
 	sched.handleTaskTrigger(nil, NewMMsgTaskTrigger(table).
@@ -640,7 +642,7 @@ func TestQueryAndStopBoundedWhenIOQueueFull(t *testing.T) {
 			t,
 			1,
 			2,
-			2*common.DefaultMaxOsizeObjBytes,
+			2*options.DefaultMaxOsizeObjBytes,
 			1,
 			0,
 			nil,
@@ -861,7 +863,7 @@ func TestMergeCompletionAccountingSurvivesRestart(t *testing.T) {
 	table := catalog.ToMergeTable(catalog.MockTableEntryWithDB(db, 1001))
 	source := &dummyCatalogSource{initTables: []catalog.MergeTable{table}}
 	executor := &delayedCompletionExecutor{tasks: make(chan mergeTask, 1)}
-	rc := newTestRscController(common.Const1GBytes)
+	rc := newTestRscController(mpool.GB)
 	sched := NewMergeScheduler(time.Hour, source, executor, NewStdClock())
 	sched.PatchTestRscController(rc)
 	sched.Start()
@@ -875,7 +877,7 @@ func TestMergeCompletionAccountingSurvivesRestart(t *testing.T) {
 					t,
 					1,
 					2,
-					8*common.Const1MBytes,
+					8*mpool.MB,
 					1000,
 					1,
 					nil,
@@ -992,10 +994,10 @@ func TestLaunchPad(t *testing.T) {
 		trigger.assigns = []mergeTask{
 			{
 				objs: []*objectio.ObjectStats{
-					newTestObjectStats(t, 1, 2, 40*common.Const1MBytes, 1000, 1, nil, 0),
-					newTestObjectStats(t, 1, 2, 40*common.Const1MBytes, 1000, 1, nil, 0),
-					newTestObjectStats(t, 1, 2, 40*common.Const1MBytes, 1000, 1, nil, 0),
-					newTestObjectStats(t, 1, 2, 40*common.Const1MBytes, 1000, 1, nil, 0),
+					newTestObjectStats(t, 1, 2, 40*mpool.MB, 1000, 1, nil, 0),
+					newTestObjectStats(t, 1, 2, 40*mpool.MB, 1000, 1, nil, 0),
+					newTestObjectStats(t, 1, 2, 40*mpool.MB, 1000, 1, nil, 0),
+					newTestObjectStats(t, 1, 2, 40*mpool.MB, 1000, 1, nil, 0),
 				},
 				note: "test1",
 			},
@@ -1019,7 +1021,7 @@ func TestLaunchPad(t *testing.T) {
 
 	rc := rscthrottler.NewMemThrottler("TestLaunchPad", 1,
 		rscthrottler.WithAllowOutOfLimitAcquire(),
-		rscthrottler.WithConstLimit(100*common.Const1MBytes),
+		rscthrottler.WithConstLimit(100*mpool.MB),
 	)
 
 	tasks := pad.gatherByTrigger(context.Background(), trigger, time.Now(), rc)

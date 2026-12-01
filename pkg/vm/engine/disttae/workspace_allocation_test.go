@@ -16,17 +16,23 @@ package disttae
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/util/errutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
@@ -56,6 +62,42 @@ func TestWorkspaceAllocationIndependentClose(t *testing.T) {
 	w.Free(wmp)
 	clone.closeWorkspaceAllocation()
 	require.Zero(t, budget.AggregateUsed())
+}
+
+// Engine.New gives every transaction a process with only the SHARED file
+// service. Opening the workspace account there must not look up LOCAL: the
+// failed lookup is reported as an error for every writing transaction.
+func TestWorkspaceAllocationSharedOnlyFileService(t *testing.T) {
+	shared, err := fileservice.NewMemoryFS(defines.SharedFileServiceName, fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	proc := testutil.NewProcess(t, testutil.WithFileService(shared))
+
+	var lookups atomic.Int32
+	reporter := errutil.GetReportErrorFunc()
+	defer errutil.SetErrorReporter(reporter)
+	errutil.SetErrorReporter(func(ctx context.Context, err error, depth int) {
+		// The reported error is wrapped with its context.
+		var moErr *moerr.Error
+		if errors.As(err, &moErr) && moErr.ErrorCode() == moerr.ErrNoService {
+			lookups.Add(1)
+		}
+		reporter(ctx, err, depth)
+	})
+
+	// Prove the reporter observes the failure this test guards against.
+	_, err = fileservice.Get[fileservice.FileService](proc.GetFileService(), defines.LocalFileServiceName)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNoService))
+	require.Equal(t, int32(1), lookups.Swap(0))
+
+	txn := &Transaction{proc: proc}
+	defer txn.closeWorkspaceAllocation()
+	v, vmp, err := txn.newWorkspaceVector(types.T_int64.ToType())
+	require.NoError(t, err)
+	require.NoError(t, vector.AppendFixed(v, int64(42), false, vmp))
+	require.Positive(t, txn.workspaceAccount.Snapshot().Used)
+	v.Free(vmp)
+	require.Zero(t, txn.workspaceAccount.Snapshot().Used)
+	require.Zero(t, lookups.Load())
 }
 
 func TestWorkspaceAllocationConcurrentInitialization(t *testing.T) {
@@ -118,7 +160,6 @@ func TestWorkspaceAllocationStatementRollbackRetainsEarlierWrites(t *testing.T) 
 			}
 			makeInput := func(rows int, wide bool, value int8) *batch.Batch {
 				b := batch.NewWithSize(1)
-				b.Attrs = []string{"v"}
 				b.Vecs[0] = vector.NewVec(types.T_int8.ToType(), txn.proc.Mp())
 				t.Cleanup(func() { b.Clean(txn.proc.Mp()) })
 				for range rows {
@@ -127,7 +168,6 @@ func TestWorkspaceAllocationStatementRollbackRetainsEarlierWrites(t *testing.T) 
 				if wide {
 					v := vector.NewVec(types.T_varchar.ToType(), txn.proc.Mp())
 					b.Vecs = append(b.Vecs, v)
-					b.Attrs = append(b.Attrs, "payload")
 					for range rows {
 						require.NoError(t, vector.AppendBytes(v, []byte(strings.Repeat("x", 128)), false, txn.proc.Mp()))
 					}
@@ -143,7 +183,7 @@ func TestWorkspaceAllocationStatementRollbackRetainsEarlierWrites(t *testing.T) 
 					return err
 				}
 				copied = true
-				_, err = txn.WriteBatch(INSERT, "", 1, 7, 42, "db", "tbl", b, DNStore{})
+				_, err = txn.WriteBatch(INSERT, "", 1, 7, 42, "db", "tbl", b, []string{"v", "payload"}[:len(b.Vecs)], DNStore{})
 				if err != nil {
 					b.Clean(txn.workspaceMP())
 				}
@@ -204,7 +244,6 @@ func TestWorkspaceInsertAdoptsRowidsWithinCapacity(t *testing.T) {
 			defer txn.delTransaction()
 			txn.currentRowId.SetSegment(colexec.TxnWorkspaceSegment)
 			src := batch.NewWithSize(1)
-			src.Attrs = []string{"v"}
 			src.Vecs[0] = vector.NewVec(types.T_int8.ToType(), txn.proc.Mp())
 			defer src.Clean(txn.proc.Mp())
 			for range 64 {
@@ -215,7 +254,7 @@ func TestWorkspaceInsertAdoptsRowidsWithinCapacity(t *testing.T) {
 			require.NoError(t, err)
 			defer b.Clean(txn.workspaceMP())
 			before := txn.workspaceAccount.Snapshot().Used
-			rowids, err := txn.WriteBatch(INSERT, "", 1, 7, 42, "db", "tbl", b, DNStore{})
+			rowids, err := txn.WriteBatch(INSERT, "", 1, 7, 42, "db", "tbl", b, []string{"v", "payload"}[:len(b.Vecs)], DNStore{})
 			if limit == 1500 {
 				require.ErrorIs(t, err, mpool.ErrAllocationAccountCapacity)
 				require.Nil(t, rowids)
@@ -270,10 +309,10 @@ func TestWorkspaceInsertPreservesRawBatchProvenance(t *testing.T) {
 			} else {
 				b.SetVector(0, vector.NewVec(types.T_int8.ToType(), appendMP))
 			}
-			b.Attrs = []string{"v"}
+			bAttrs := []string{"v"}
 			require.NoError(t, vector.AppendFixed(b.Vecs[0], int8(1), false, appendMP))
 			b.SetRowCount(1)
-			rowids, err := txn.WriteBatch(INSERT, "", 1, 7, 42, "db", "tbl", b, DNStore{})
+			rowids, err := txn.WriteBatch(INSERT, "", 1, 7, 42, "db", "tbl", b, bAttrs, DNStore{})
 			require.NoError(t, err)
 			// The workspace copies a raw caller batch into its own pool and
 			// never holds the caller's batch: the caller still owns and frees it.
@@ -309,7 +348,6 @@ func TestWorkspaceMergeAdoptsRegeneratedRowids(t *testing.T) {
 		require.NoError(t, txn.proc.SetExecutionResourceBudgetForTesting(parent))
 		src := batch.NewWithSize(1)
 		t.Cleanup(func() { src.Clean(txn.proc.Mp()) })
-		src.Attrs = []string{"v"}
 		src.Vecs[0] = vector.NewVec(types.T_int64.ToType(), txn.proc.Mp())
 		for range 64 {
 			require.NoError(t, vector.AppendFixed(src.Vecs[0], int64(1), false, txn.proc.Mp()))
@@ -321,7 +359,7 @@ func TestWorkspaceMergeAdoptsRegeneratedRowids(t *testing.T) {
 			}
 			b, e := txn.copyWorkspaceBatch(src)
 			require.NoError(t, e)
-			_, e = txn.WriteBatch(INSERT, "", 1, 7, 42, "db", "tbl", b, DNStore{})
+			_, e = txn.WriteBatch(INSERT, "", 1, 7, 42, "db", "tbl", b, []string{"v", "payload"}[:len(b.Vecs)], DNStore{})
 			if e != nil {
 				b.Clean(txn.workspaceMP())
 			}

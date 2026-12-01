@@ -30,7 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	testutil3 "github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -52,7 +52,7 @@ func Test_Sinker(t *testing.T) {
 
 	blkCnt := 5
 	blkRows := 8192
-	pkVec := containers.MockVector2(
+	pkVec := testutils.MockVector2(
 		pkType,
 		blkCnt*blkRows,
 		0,
@@ -64,9 +64,9 @@ func Test_Sinker(t *testing.T) {
 	bat1 := readutil.NewCNTombstoneBatch(&pkType, objectio.HiddenColumnSelection_None, mp)
 	bat1.SetVector(0, rowIDVec)
 	// Copy the mock pk column into mp, the pool the test sorts bat1 with.
-	pkCopy, err := pkVec.GetDownstreamVector().Dup(mp)
+	pkCopy, err := pkVec.Dup(mp)
 	require.NoError(t, err)
-	pkVec.Close()
+	vector.ReleaseVector(pkVec)
 	bat1.SetVector(1, pkCopy)
 	bat1.SetRowCount(rowIDVec.Length())
 
@@ -114,7 +114,7 @@ func Test_Sinker(t *testing.T) {
 	bat2 := readutil.NewCNTombstoneBatch(&pkType, hiddenSels, mp)
 	buffer := readutil.NewCNTombstoneBatch(&pkType, hiddenSels, mp)
 	for {
-		done, err := r.Read(ctx, buffer.Attrs, nil, mp, buffer)
+		done, err := r.Read(ctx, objectio.GetTombstoneAttrs(hiddenSels), nil, mp, buffer)
 		require.NoError(t, err)
 		if done {
 			break

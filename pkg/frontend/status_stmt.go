@@ -243,7 +243,7 @@ func executeStatusStmt(ses *Session, execCtx *ExecCtx) (err error) {
 			}
 
 		case *tree.DropIndex, *tree.DropView, *tree.DropSequence,
-			*tree.CreateUser, *tree.DropUser, *tree.AlterUser,
+			*tree.CreateUser, *tree.DropUser, *tree.AlterUser, *tree.RenameUser,
 			*tree.CreateRole, *tree.DropRole,
 			*tree.Revoke, *tree.Grant,
 			*tree.SetDefaultRole, *tree.SetRole:
@@ -410,14 +410,11 @@ func (resper *MysqlResp) respStatus(ses *Session,
 		}
 
 	case *tree.Deallocate:
-		//we will not send response in COM_STMT_CLOSE command
-		if ses.GetCmd() != COM_STMT_CLOSE {
-			res := setResponse(ses, execCtx.isLastStmt, rspLen)
-			if err2 := resper.mysqlRrWr.WriteResponse(execCtx.reqCtx, res); err2 != nil {
-				err = moerr.NewInternalErrorf(execCtx.reqCtx, "routine send response failed. error:%v ", err2)
-				logStatementStatus(execCtx.reqCtx, ses, execCtx.stmt, fail, err)
-				return err
-			}
+		res := setResponse(ses, execCtx.isLastStmt, rspLen)
+		if err2 := resper.mysqlRrWr.WriteResponse(execCtx.reqCtx, res); err2 != nil {
+			err = moerr.NewInternalErrorf(execCtx.reqCtx, "routine send response failed. error:%v ", err2)
+			logStatementStatus(execCtx.reqCtx, ses, execCtx.stmt, fail, err)
+			return err
 		}
 	case *tree.CreateTable:
 		res := setResponse(ses, execCtx.isLastStmt, rspLen)

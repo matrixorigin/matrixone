@@ -19,9 +19,9 @@ import (
 	"io"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 )
 
@@ -407,28 +407,16 @@ func (un *TxnMVCCNode) PrepareCommit() (ts types.TS, err error) {
 
 // In push model, logtail is prepared before committing txn,
 // un.End is txnif.Uncommit
-func (un *TxnMVCCNode) AppendTupleWithCommitTS(bat *containers.Batch, commitTS types.TS) {
-	startTSVec := bat.GetVectorByName(SnapshotAttr_StartTS)
-	vector.AppendFixed(
-		startTSVec.GetDownstreamVector(),
-		un.Start,
-		false,
-		startTSVec.GetAllocator(),
-	)
-	vector.AppendFixed(
-		bat.GetVectorByName(SnapshotAttr_PrepareTS).GetDownstreamVector(),
-		un.Prepare,
-		false,
-		startTSVec.GetAllocator(),
-	)
-	vector.AppendFixed(
-		bat.GetVectorByName(SnapshotAttr_CommitTS).GetDownstreamVector(),
-		commitTS,
-		false,
-		startTSVec.GetAllocator(),
-	)
+func (un *TxnMVCCNode) AppendTupleWithCommitTS(starts, prepares, commits *vector.Vector, commitTS types.TS) error {
+	if err := vector.AppendFixed(starts, un.Start, false, starts.MPool()); err != nil {
+		return err
+	}
+	if err := vector.AppendFixed(prepares, un.Prepare, false, prepares.MPool()); err != nil {
+		return err
+	}
+	return vector.AppendFixed(commits, commitTS, false, commits.MPool())
 }
 
-func (un *TxnMVCCNode) ReadTuple(bat *containers.Batch, offset int) {
+func (un *TxnMVCCNode) ReadTuple(bat *batch.BatchWithDeletes, offset int) {
 	// TODO
 }
