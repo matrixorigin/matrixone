@@ -24,7 +24,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/geo"
-	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -486,20 +485,14 @@ func mysqlSpecialOrderTypeReversible(typ *plan.Type) bool {
 		}
 		seen := make(map[string]struct{}, len(values))
 		for _, value := range values {
-			if value == "" {
+			// Ordinal zero also displays as an empty string. Explicitly padded
+			// members can be selected differently by padded and unpadded input.
+			if value == "" || (typ.EnumCollation != types.EnumCollationLegacy && strings.HasSuffix(value, " ")) {
 				return false
-			} // Ordinal zero has the same display.
-			var key string
-			if typ.EnumCollation != 0 {
-				if strings.HasSuffix(value, " ") {
-					return false
-				}
-				key, err = types.EnumMemberKey(typ.EnumCollation, value)
-				if err != nil {
-					return false
-				}
-			} else {
-				key = sqlcompat.FoldKey(value)
+			}
+			key, err := types.EnumMemberKey(typ.EnumCollation, value)
+			if err != nil {
+				return false
 			}
 			if _, exists := seen[key]; exists {
 				return false

@@ -19,74 +19,41 @@
 package collation
 
 import (
-	"bytes"
+	"encoding/binary"
 	"unicode/utf8"
 )
 
-// generalCISpaceWeight is the utf8mb4_general_ci weight of U+0020. PAD SPACE
-// collations compare an exhausted key against virtual spaces, so this is the
-// weight every remaining character is measured against once the other key is
-// exhausted.
-const generalCISpaceWeight = 0x20
-
-// CompareGeneralCI compares two utf8mb4_general_ci values: PAD SPACE with one
-// case-folded weight per character and no multi-character expansions. Invalid
-// UTF-8 bytes keep the synthetic weights from NextGeneralCIWeight so malformed
-// and valid input stay in one transitive lexicographic domain.
-func CompareGeneralCI(a, b []byte) int {
-	// utf8mb4_general_ci is a PAD SPACE collation: trailing spaces carry no
-	// weight at all.
-	a = bytes.TrimRight(a, " ")
-	b = bytes.TrimRight(b, " ")
-
-	ai, bi := 0, 0
-	for ai < len(a) && bi < len(b) {
-		wa, sizeA := NextGeneralCIWeight(a[ai:])
-		wb, sizeB := NextGeneralCIWeight(b[bi:])
-		if wa < wb {
-			return -1
+// EqualGeneralCI compares the non-padding weights used to match ENUM labels.
+// The assignment caller handles trailing ASCII spaces before comparing.
+func EqualGeneralCI(a, b string) bool {
+	for len(a) > 0 && len(b) > 0 {
+		wa, na := nextGeneralCIWeight(a)
+		wb, nb := nextGeneralCIWeight(b)
+		if wa != wb {
+			return false
 		}
-		if wa > wb {
-			return 1
-		}
-		ai += sizeA
-		bi += sizeB
+		a, b = a[na:], b[nb:]
 	}
-	// One key is exhausted. PAD SPACE keeps comparing its missing characters
-	// against the space weight (my_strnncollsp_utf8mb4) instead of letting the
-	// shorter value lose outright: characters lighter than space (TAB, NUL)
-	// sort the longer value first, characters heavier than space (letters)
-	// sort it last.
-	for ai < len(a) {
-		wa, sizeA := NextGeneralCIWeight(a[ai:])
-		if wa < generalCISpaceWeight {
-			return -1
-		}
-		if wa > generalCISpaceWeight {
-			return 1
-		}
-		ai += sizeA
-	}
-	for bi < len(b) {
-		wb, sizeB := NextGeneralCIWeight(b[bi:])
-		if wb < generalCISpaceWeight {
-			return 1
-		}
-		if wb > generalCISpaceWeight {
-			return -1
-		}
-		bi += sizeB
-	}
-	return 0
+	return len(a) == 0 && len(b) == 0
 }
 
-func NextGeneralCIWeight(value []byte) (uint32, int) {
-	r, size := utf8.DecodeRune(value)
+// AppendGeneralCIKey uses the same weights for indexed lookup and DDL duplicate checks.
+func AppendGeneralCIKey(dst []byte, value string) []byte {
+	for len(value) > 0 {
+		weight, size := nextGeneralCIWeight(value)
+		dst = binary.BigEndian.AppendUint32(dst, weight)
+		value = value[size:]
+	}
+	return dst
+}
+
+func nextGeneralCIWeight(value string) (uint32, int) {
+	if value[0] < utf8.RuneSelf {
+		return uint32(plane00[value[0]]), 1
+	}
+	r, size := utf8.DecodeRuneInString(value)
 	if r == utf8.RuneError && size == 1 {
-		// Invalid leading bytes live above the complete valid-rune weight range.
-		// Giving each byte a synthetic weight keeps malformed and valid input in
-		// one lexicographic domain; falling back to bytes.Compare for only some
-		// pairs would make the comparator non-transitive.
+		// Distinguish malformed bytes from each other and from valid runes.
 		return 0x10000 + uint32(value[0]), 1
 	}
 	return utf8mb4GeneralCIWeight(r), size

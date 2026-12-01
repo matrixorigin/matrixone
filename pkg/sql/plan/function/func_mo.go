@@ -1105,58 +1105,33 @@ func CastValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWrappe
 	if len(ivecs) == 4 {
 		identities = vector.GenerateFunctionFixedTypeParameter[int64](ivecs[3])
 	}
-	var valueIndex *enumValueIndex
-	if domain.constant && !domain.null && identities == nil {
-		valueIndex = buildEnumValueIndexForBatch(domain.members, length)
-	}
-	var collatedIndex *types.EnumCollatedIndex
-	var indexedIdentity uint32
-	for i := uint64(0); i < uint64(length); i++ {
-		members, domainNull, err := domain.get(i)
+	// Planner-generated payload, codec and collation arguments are constant.
+	// Decode and validate them once, even when the batch is too short to index.
+	fixed := domain.constant && (identities == nil || ivecs[3].IsConst())
+	var lookup types.EnumLookup
+	var domainNull bool
+	var err error
+	if fixed && length > 0 {
+		lookup, domainNull, err = enumLookupAt(&domain, identities, 0, length)
 		if err != nil {
 			return err
-		} // A malformed definition is never IGNORE-coercible.
-		value, valueNull := values.GetStrValue(i)
-		identity := uint32(0)
-		identityNull := false
-		if identities != nil {
-			raw, null := identities.GetValue(i)
-			identityNull = null
-			if !null {
-				if raw < 0 || raw > int64(^uint32(0)) {
-					return moerr.NewInvalidInputNoCtxf("unsupported ENUM collation %d", raw)
-				}
-				identity = uint32(raw)
-				if err := types.ValidateEnumCollation(identity); err != nil {
-					return err
-				}
+		}
+	}
+	for i := uint64(0); i < uint64(length); i++ {
+		if !fixed {
+			lookup, domainNull, err = enumLookupAt(&domain, identities, i, 1)
+			if err != nil {
+				return err
 			}
 		}
-		if domainNull || valueNull || identityNull {
+		value, valueNull := values.GetStrValue(i)
+		if domainNull || valueNull {
 			if err := rs.Append(0, true); err != nil {
 				return err
 			}
 			continue
 		}
-		var index types.Enum
-		if identities != nil && identity != types.EnumCollationLegacy {
-			if collatedIndex == nil && domain.constant && ivecs[3].IsConst() && length >= enumValueIndexMinRows && len(members) >= enumValueIndexMinLabels {
-				collatedIndex, err = types.NewEnumCollatedIndex(members, identity)
-				if err != nil {
-					return err
-				}
-				indexedIdentity = identity
-			}
-			if collatedIndex != nil && indexedIdentity == identity {
-				index, err = collatedIndex.Parse(functionUtil.QuickBytesToStr(value))
-			} else {
-				index, err = members.ParseCollated(functionUtil.QuickBytesToStr(value), identity)
-			}
-		} else if valueIndex != nil {
-			index, err = valueIndex.parse(functionUtil.QuickBytesToStr(value))
-		} else {
-			index, err = members.Parse(functionUtil.QuickBytesToStr(value))
-		}
+		index, err := lookup.Parse(functionUtil.QuickBytesToStr(value))
 		if err != nil {
 			if !statementIgnore(proc) {
 				return err
@@ -1182,7 +1157,7 @@ func EnumDisplayToIndex(ivecs []*vector.Vector, result vector.FunctionResultWrap
 	}
 	values := vector.GenerateFunctionStrParameter(ivecs[1])
 	var exact map[string]types.Enum
-	if domain.constant && !domain.null && length >= enumValueIndexMinRows && len(domain.members) >= enumValueIndexMinLabels {
+	if domain.constant && !domain.null && shouldIndexEnumDomain(domain.members, length) {
 		exact = make(map[string]types.Enum, len(domain.members))
 		for i, member := range domain.members {
 			if _, exists := exact[member]; !exists {
@@ -1231,61 +1206,28 @@ const (
 
 // Hash/fold setup does not amortize for short domains or small batches.
 // Count actual decoded labels; commas inside a label are not members.
-func buildEnumValueIndexForBatch(values types.EnumMembers, length int) *enumValueIndex {
-	if length < enumValueIndexMinRows || len(values) < enumValueIndexMinLabels {
-		return nil
-	}
-	return buildEnumMemberIndex(values)
+func shouldIndexEnumDomain(members types.EnumMembers, rows int) bool {
+	return rows >= enumValueIndexMinRows && len(members) >= enumValueIndexMinLabels
 }
 
-// enumValueIndex makes every label lookup O(1) after Unicode case folding. The
-// exact map keeps the planner-generated display-to-index path allocation-free
-// per row, while foldedIndexes preserves ParseEnum's case-insensitive behavior.
-type enumValueIndex struct {
-	values        []string
-	exactIndexes  map[string]types.Enum
-	foldedIndexes map[string]types.Enum
-}
-
-func buildEnumMemberIndex(values types.EnumMembers) *enumValueIndex {
-	index := &enumValueIndex{
-		values:        values,
-		exactIndexes:  make(map[string]types.Enum, len(values)),
-		foldedIndexes: make(map[string]types.Enum, len(values)),
+func enumLookupAt(domain *enumDomainParameter, identities vector.FunctionParameterWrapper[int64], row uint64, rows int) (types.EnumLookup, bool, error) {
+	members, domainNull, err := domain.get(row)
+	if err != nil {
+		return types.EnumLookup{}, false, err
 	}
-	for i, value := range values {
-		foldKey := sqlcompat.FoldKey(value)
-		firstIndex, ok := index.foldedIndexes[foldKey]
-		if !ok {
-			firstIndex = types.Enum(i + 1)
-			index.foldedIndexes[foldKey] = firstIndex
+	var id int64
+	if identities != nil {
+		var null bool
+		id, null = identities.GetValue(row)
+		if null {
+			return types.EnumLookup{}, true, nil
 		}
-		index.exactIndexes[value] = firstIndex
-	}
-	return index
-}
-
-func (index *enumValueIndex) parse(value string) (types.Enum, error) {
-	if enumIndex := index.exactIndexes[value]; enumIndex != 0 {
-		return enumIndex, nil
-	}
-	if enumIndex := index.foldedIndexes[sqlcompat.FoldKey(value)]; enumIndex != 0 {
-		return enumIndex, nil
-	}
-
-	num, err := strconv.ParseUint(value, 0, 64)
-	if err == nil {
-		number := uint16(num)
-		if number == 0 || int(number) > len(index.values) {
-			return 0, moerr.NewInternalErrorNoCtxf(
-				"convert to MySQL enum failed: number %d overflow enum boundary [1, %d]",
-				number, len(index.values))
+		if id < 0 || id > int64(^uint32(0)) {
+			return types.EnumLookup{}, false, moerr.NewInvalidInputNoCtxf("unsupported ENUM collation %d", id)
 		}
-		return types.Enum(number), nil
 	}
-
-	return 0, moerr.NewInternalErrorNoCtxf(
-		"convert to MySQL enum failed: item %s is not in enum %v", value, index.values)
+	lookup, err := types.NewEnumLookup(members, uint32(id), shouldIndexEnumDomain(members, rows))
+	return lookup, domainNull, err
 }
 
 // CastIndexValueToIndex checks a numeric input against the actual member count.

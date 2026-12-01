@@ -16,6 +16,7 @@ package types
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -32,6 +33,11 @@ func TestEnumCollationMemberLookup(t *testing.T) {
 	}{
 		{"binary upper", EnumMembers{"a", "A"}, "A", EnumCollationUTF8Bin, 2, false},
 		{"binary unmatched", EnumMembers{"a", "b"}, "A", EnumCollationUTF8Bin, 0, true},
+		{"invalid UTF-8", EnumMembers{"\xff", "�", "\xfe"}, "\xfe", EnumCollationGeneralCI, 3, false},
+		{"supplementary weight", EnumMembers{"a", "😀"}, "😃", EnumCollationGeneralCI, 2, false},
+		{"long weight key", EnumMembers{strings.Repeat("á", 80)}, strings.Repeat("A", 80), EnumCollationGeneralCI, 1, false},
+		{"noncanonical padded", EnumMembers{"a", "Á "}, "a ", EnumCollationGeneralCI, 2, false},
+		{"combining mark", EnumMembers{"é"}, "e\u0301", EnumCollationGeneralCI, 0, true},
 		{"binary pad", EnumMembers{"a", "b"}, "a ", EnumCollationUTF8Bin, 1, false},
 		{"case and accent", EnumMembers{"a", "b"}, "Á", EnumCollationGeneralCI, 1, false},
 		{"first equal", EnumMembers{"a", "A"}, "A", EnumCollationGeneralCI, 1, false},
@@ -41,12 +47,14 @@ func TestEnumCollationMemberLookup(t *testing.T) {
 		{"trimmed input", EnumMembers{"a ", "a"}, "a  ", EnumCollationUTF8Bin, 2, false},
 		{"numeric", EnumMembers{"a", "b"}, "2", EnumCollationUTF8Bin, 2, false},
 		{"legacy folded", EnumMembers{"a", "A"}, "A", EnumCollationLegacy, 1, false},
+		{"legacy Unicode 15 exact", EnumMembers{"xɤ", "xꟋ"}, "xꟋ", EnumCollationLegacy, 2, false},
+		{"legacy Unicode 15 folded", EnumMembers{"xɤ", "xꟋ"}, "XꟋ", EnumCollationLegacy, 2, false},
 		{"unknown collation", EnumMembers{"a"}, "a", 257, 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := tc.members.ParseCollated(tc.input, tc.collation)
-			if tc.collation == EnumCollationUTF8Bin || tc.collation == EnumCollationGeneralCI {
-				indexed, buildErr := NewEnumCollatedIndex(tc.members, tc.collation)
+			if ValidateEnumCollation(tc.collation) == nil {
+				indexed, buildErr := NewEnumLookup(tc.members, tc.collation, true)
 				require.NoError(t, buildErr)
 				indexedGot, indexedErr := indexed.Parse(tc.input)
 				require.Equal(t, err == nil, indexedErr == nil)
@@ -65,7 +73,7 @@ func TestEnumCollationMemberLookup(t *testing.T) {
 func TestCollatedEnumNumericOverflowBeforeNarrowing(t *testing.T) {
 	for _, identity := range []uint32{EnumCollationUTF8Bin, EnumCollationGeneralCI} {
 		members := EnumMembers{"a", "b"}
-		index, err := NewEnumCollatedIndex(members, identity)
+		index, err := NewEnumLookup(members, identity, true)
 		require.NoError(t, err)
 		for _, input := range []string{"65535", "65535 ", "65536", "65536 ", "65537", "65537 ", "18446744073709551615", "18446744073709551616 "} {
 			_, err := members.ParseCollated(input, identity)
@@ -81,7 +89,7 @@ func TestCollatedEnumNumericOverflowBeforeNarrowing(t *testing.T) {
 			require.Equal(t, linear, indexed)
 		}
 		labelMembers := EnumMembers{"65537", "a"}
-		labelIndex, err := NewEnumCollatedIndex(labelMembers, identity)
+		labelIndex, err := NewEnumLookup(labelMembers, identity, true)
 		require.NoError(t, err)
 		linear, err := labelMembers.ParseCollated("65537 ", identity)
 		require.NoError(t, err)
@@ -96,7 +104,7 @@ func TestCollatedEnumNumericOverflowBeforeNarrowing(t *testing.T) {
 	for i := range members {
 		members[i] = fmt.Sprintf("item_%d", i)
 	}
-	index, err := NewEnumCollatedIndex(members, EnumCollationUTF8Bin)
+	index, err := NewEnumLookup(members, EnumCollationUTF8Bin, true)
 	require.NoError(t, err)
 	for _, input := range []string{"65535", "65535 "} {
 		linear, err := members.ParseCollated(input, EnumCollationUTF8Bin)
@@ -118,4 +126,34 @@ func TestCollatedEnumNumericOverflowBeforeNarrowing(t *testing.T) {
 	require.Equal(t, Enum(1), value)
 	_, err = legacy.ParseCollated("65537 ", EnumCollationLegacy)
 	require.Error(t, err)
+}
+
+// Include index construction in every batch, as the expression evaluator does.
+func BenchmarkEnumCollatedAssignment(b *testing.B) {
+	for _, tc := range []struct {
+		rows, labels int
+	}{{1, 8}, {16, 8}, {1024, 64}} {
+		members := make(EnumMembers, tc.labels)
+		inputs := make([]string, tc.labels)
+		for i := range members {
+			members[i] = fmt.Sprintf("café_%d", i)
+			inputs[i] = fmt.Sprintf("CAFE_%d", i)
+		}
+		b.Run(fmt.Sprintf("rows%d/labels%d", tc.rows, tc.labels), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				lookup, err := NewEnumLookup(members, EnumCollationGeneralCI, tc.rows >= 64)
+				if err != nil {
+					b.Fatal(err)
+				}
+				for row := range tc.rows {
+					i := (tc.labels - 1) - row%tc.labels
+					ordinal, err := lookup.Parse(inputs[i])
+					if err != nil || int(ordinal) != i+1 {
+						b.Fatalf("input %q returned %d, %v", inputs[i], ordinal, err)
+					}
+				}
+			}
+		})
+	}
 }

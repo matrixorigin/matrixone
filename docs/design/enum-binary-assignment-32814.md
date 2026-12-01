@@ -9,7 +9,15 @@ A binary `ENUM('A','a')` inserted into binary `ENUM('a','A')` must store
 distinct from valid labels, including a declared empty label. Same ordered
 members and assignment identity can transfer raw ordinals. DISTINCT still
 recovers visible bytes exactly in the source domain before assigning to the
-destination.
+destination. Duplicate-key updates use this same conversion for literals,
+prepared parameters, incoming VALUES columns and references to earlier
+assignments in the update list. Physical type equality alone cannot establish
+that two ordinals mean the same thing.
+
+Scalar and vector writes share member matching, trailing-space handling and
+numeric fallback. A constant vector domain is decoded and validated once per
+batch. Small batches compare general_ci weights directly. Larger batches index
+the same weights, preserving the first matching member in declaration order.
 
 Use one assignment identity at the existing owners: the native ENUM charset
 byte for persisted column types and a separate plan/vector type field for
@@ -61,8 +69,11 @@ preserves the effective collation, and `--no-load` can produce DDL alone.
 A restore script with LOAD DATA rejects typed ENUM columns because the CSV
 represents ordinals as text, which can also match numeric labels.
 
-CDC compatibility, database/table default persistence, support for restoring
-typed ENUM data, and the 4.2-to-main upgrade bridge are separate work.
+MatrixOne and MySQL CDC sinks reject explicitly collated ENUM at source-table
+admission. Their current serializer quotes an ordinal, which can select a
+different numeric-looking label on the target. Supporting that transfer,
+persisting database/table defaults, restoring typed ENUM data, and the
+4.2-to-main upgrade bridge are separate work.
 Do not release a build that authors this metadata before validating the
 stopped upgrade bridge and recovery paths. This PR does not support mixed
 old/new binaries or metadata downgrade.
