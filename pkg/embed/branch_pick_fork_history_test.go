@@ -59,6 +59,12 @@ func TestBoundedPickWithRestoredForkAndIndependentTable(t *testing.T) {
 			"create table pick_restore.dst_fail(k int primary key, v int)",
 			"create table pick_restore.dst_skip(k int primary key, v int)",
 			"create table pick_restore.src_new(k int primary key, v int)",
+			"create table pick_restore.dst_fail_after_src_rename(k int primary key, v int)",
+			"create table pick_restore.dst_skip_after_src_rename(k int primary key, v int)",
+			"create snapshot pick_restore_catalog for account sys",
+			"alter table pick_restore.dst_fail algorithm=inplace, rename column v to w",
+			"alter table pick_restore.dst_fail algorithm=inplace, rename column w to v",
+			"rename table pick_restore.dst_skip to pick_restore.dst_renamed",
 			"create snapshot pick_restore_lo for account sys",
 			"update pick_restore.src set v=52 where k=2",
 			"insert into pick_restore.src values(3,80)",
@@ -73,15 +79,22 @@ func TestBoundedPickWithRestoredForkAndIndependentTable(t *testing.T) {
 		}
 
 		run("data branch pick pick_restore.src into pick_restore.dst_fail"+window,
-			"data branch pick pick_restore.src into pick_restore.dst_skip"+window+" when conflict skip")
+			"data branch pick pick_restore.src into pick_restore.dst_renamed"+window+" when conflict skip")
 		checkRows("pick_restore.dst_fail", "2:52,3:80")
-		checkRows("pick_restore.dst_skip", "2:52,3:80")
+		checkRows("pick_restore.dst_renamed", "2:52,3:80")
+
+		run("alter table pick_restore.src algorithm=inplace, rename column v to w",
+			"alter table pick_restore.src algorithm=inplace, rename column w to v",
+			"data branch pick pick_restore.src into pick_restore.dst_fail_after_src_rename"+window+" when conflict fail",
+			"data branch pick pick_restore.src into pick_restore.dst_skip_after_src_rename"+window+" when conflict skip")
+		checkRows("pick_restore.dst_fail_after_src_rename", "2:52,3:80")
+		checkRows("pick_restore.dst_skip_after_src_rename", "2:52,3:80")
 
 		run("data branch pick pick_restore.src_new into pick_restore.src" + window + " when conflict fail")
 		checkRows("pick_restore.src", "1:10,2:52,3:80,4:90")
 
 		run("drop snapshot pick_restore_hi", "drop snapshot pick_restore_lo",
-			"drop snapshot fork_restore", "drop database pick_restore")
+			"drop snapshot pick_restore_catalog", "drop snapshot fork_restore", "drop database pick_restore")
 	})
 }
 

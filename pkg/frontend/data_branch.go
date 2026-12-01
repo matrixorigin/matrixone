@@ -4197,7 +4197,7 @@ func getTablesCreationCommitTS(
 
 		collectStart := time.Now()
 		replayed, collectErr := getTableCreationCommitTSByCollectChanges(
-			rctx, ses, ident.account, targetRel, tableID, snap, lowerBound, history != nil,
+			rctx, ses, ident.account, targetRel, tableID, snap, lowerBound, history != nil, false,
 		)
 		collectCost = time.Since(collectStart)
 		if collectErr == nil {
@@ -4486,6 +4486,30 @@ func readTableCatalogCommitTS(
 	)
 }
 
+// readOriginalTableCatalogCommitTS proves the creation of a physical table.
+func readOriginalTableCatalogCommitTS(
+	ctx context.Context, ses *Session, ident branchIdentity, rel engine.Relation, snapshot types.TS,
+) (types.TS, error) {
+	tableID := rel.GetTableID(ctx)
+	key := packMoTablesCPKey(ident.account, rel.GetTableDef(ctx).GetDbName(), rel.GetTableName())
+	created, original, err := readTableCatalogCommitTS(ctx, ses, tableID, snapshot, key)
+	if err == nil && original && !created.IsEmpty() {
+		return created, nil
+	}
+
+	lower, err := getDatabaseCreatedTimeLowerBound(ctx, ses, ident, rel, snapshot, nil)
+	if err != nil {
+		return types.TS{}, err
+	}
+	created, err = getTableCreationCommitTSByCollectChanges(ctx, ses, ident.account, rel, tableID, snapshot, lower, false, true)
+	if err == nil || ctx.Err() != nil {
+		return created, err
+	}
+	// A table rename changes the compound catalog key. If the original row
+	// did not match the current name, look for it by physical ID alone.
+	return getTableCreationCommitTSByCollectChanges(ctx, ses, ident.account, nil, tableID, snapshot, lower, false, true)
+}
+
 // getTableCreationCommitTSByCollectChanges uses CollectChanges on mo_tables
 // to find the creation commit_ts.  The caller supplies a lower bound derived
 // from the owning database's created_time to avoid scanning the whole catalog
@@ -4499,6 +4523,7 @@ func getTableCreationCommitTSByCollectChanges(
 	snapshotTS types.TS,
 	lowerBound types.TS,
 	prefetchObjectMeta bool,
+	requireOriginal bool,
 ) (types.TS, error) {
 	storage := ses.GetTxnHandler().GetStorage()
 	txnOp := ses.GetTxnHandler().GetTxn()
@@ -4586,10 +4611,22 @@ func getTableCreationCommitTSByCollectChanges(
 			continue
 		}
 
+		var versionVec *vector.Vector
+		if requireOriginal {
+			if catalog.MO_TABLES_VERSION_IDX >= commitTSIdx {
+				data.Clean(mp)
+				continue
+			}
+			versionVec = data.Vecs[catalog.MO_TABLES_VERSION_IDX]
+		}
 		ids := vector.MustFixedColWithTypeCheck[uint64](data.Vecs[relIDIdx])
 		cts := vector.MustFixedColWithTypeCheck[types.TS](data.Vecs[commitTSIdx])
 		for i, id := range ids {
 			if id != tableID || data.Vecs[commitTSIdx].IsNull(uint64(i)) {
+				continue
+			}
+			if requireOriginal &&
+				(versionVec == nil || versionVec.IsNull(uint64(i)) || vector.GetFixedAtWithTypeCheck[uint32](versionVec, i) != 0 || cts[i].IsEmpty()) {
 				continue
 			}
 			if !found || cts[i].LT(&result) {

@@ -523,17 +523,23 @@ func independentPickEndpointCreatedAfterRestore(
 		// A rebuild can create a new physical table for an older identity.
 		return false
 	}
-	key := packMoTablesCPKey(independentOwner.account, def.GetDbName(), independent.GetTableName())
-	created, original, err := readTableCatalogCommitTS(independentCtx, ses, independentID, snapshot, key)
-	if err != nil || !original || created.IsEmpty() {
+	created, err := readOriginalTableCatalogCommitTS(independentCtx, ses, independentOwner, independent, snapshot)
+	if err != nil || created.IsEmpty() {
 		return false
 	}
 
 	restoredCtx := identityCtx(ctx, restoredOwner)
-	key = packMoTablesCPKey(restoredOwner.account, restored.GetTableDef(restoredCtx).GetDbName(), restored.GetTableName())
-	visible, _, err := readTableCatalogCommitTS(restoredCtx, ses, restored.GetTableID(restoredCtx), snapshot, key)
+	restoredID := restored.GetTableID(restoredCtx)
+	key := packMoTablesCPKey(restoredOwner.account, restored.GetTableDef(restoredCtx).GetDbName(), restored.GetTableName())
+	visible, _, err := readTableCatalogCommitTS(restoredCtx, ses, restoredID, snapshot, key)
 	if err != nil || visible.IsEmpty() || !visible.LT(&created) {
-		return false
+		// A later in-place ALTER can replace the visible row while keeping
+		// the physical ID. The same table must already be visible before
+		// the independent table's creation commit.
+		visible, _, err = readTableCatalogCommitTS(restoredCtx, ses, restoredID, created.Prev(), nil)
+		if err != nil || visible.IsEmpty() || !visible.LT(&created) {
+			return false
+		}
 	}
 
 	// A system-account restore can replace the global branch catalog without

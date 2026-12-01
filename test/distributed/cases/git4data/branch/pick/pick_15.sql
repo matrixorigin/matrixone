@@ -1760,6 +1760,9 @@ create snapshot pick_restore_state for table pick_window src;
 restore table pick_window.src {snapshot=pick_restore_state};
 create table dst_fail(k int primary key,v int);
 create table dst_skip(k int primary key,v int);
+create snapshot pick_original_catalog for account sys;
+alter table dst_fail algorithm=inplace, rename column v to w;
+alter table dst_fail algorithm=inplace, rename column w to v;
 create snapshot pick_window_lo for account sys;
 insert into src values(3,80);
 create snapshot pick_window_hi for account sys;
@@ -1768,10 +1771,13 @@ data branch pick src into old_dst between snapshot pick_window_lo and pick_windo
 select k,v from old_dst order by k;
 data branch pick src into dst_fail between snapshot pick_window_lo and pick_window_hi;
 select k,v from dst_fail order by k;
+alter table src algorithm=inplace, rename column v to w;
+alter table src algorithm=inplace, rename column w to v;
 data branch pick src into dst_skip between snapshot pick_window_lo and pick_window_hi when conflict skip;
 select k,v from dst_skip order by k;
 drop snapshot pick_window_hi;
 drop snapshot pick_window_lo;
+drop snapshot pick_original_catalog;
 drop snapshot pick_restore_state;
 drop database pick_window;
 
