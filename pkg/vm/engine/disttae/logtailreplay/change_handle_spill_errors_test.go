@@ -171,23 +171,23 @@ func TestPersistedReplayExactPrimaryKeyFilter(t *testing.T) {
 
 func TestRangeNetEffectSelectionAcrossDeleteAndInsert(t *testing.T) {
 	for _, tc := range []struct {
-		name                  string
-		firstDelete           bool
-		lastDelete            bool
-		skipDeletes, recovery bool
-		wantFirst, wantLast   bool
+		name                 string
+		firstDelete          bool
+		lastDelete           bool
+		skipDeletes, initial bool
+		wantFirst, wantLast  bool
 	}{
 		{"delete then delete", true, true, false, false, false, true},
 		{"delete then insert", true, false, false, false, true, true},
 		{"skip old delete", true, false, true, false, false, true},
 		{"insert then delete", false, true, false, false, false, false},
-		{"recovery retains delete", false, true, false, true, false, true},
+		{"bootstrap omits deleted key", false, true, false, true, false, false},
 		{"insert then insert", false, false, false, false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			first := &rangeNetEffectRow{isDelete: tc.firstDelete}
 			last := &rangeNetEffectRow{isDelete: tc.lastDelete}
-			keepFirst, keepLast := selectRangeNetEffectRows(first, last, tc.skipDeletes, tc.recovery)
+			keepFirst, keepLast := selectRangeNetEffectRows(first, last, tc.skipDeletes, tc.initial)
 			require.Equal(t, tc.wantFirst, keepFirst)
 			require.Equal(t, tc.wantLast, keepLast)
 		})
@@ -230,7 +230,7 @@ func newScriptedSpillSource(t *testing.T, mp *mpool.MPool, nextErr error) *baseH
 	}
 }
 
-func TestChangeRangeSpillSourceErrorAndCancellationReleaseFiles(t *testing.T) {
+func TestSmallChangeRangePropagatesSourceErrorAndCancellation(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
 	sentinel := errors.New("source read failed after producing a batch")
@@ -251,7 +251,7 @@ func TestChangeRangeSpillSourceErrorAndCancellationReleaseFiles(t *testing.T) {
 				ctx, stop = context.WithCancel(ctx)
 				stop()
 			}
-			gotData, gotTombstone, err := prepareRangeNetEffectSpill(
+			gotData, gotTombstone, err := prepareRangeNetEffect(
 				ctx, data, tombstone, 0, false, false, config, mp, 1, 0,
 			)
 			require.Nil(t, gotData)
@@ -261,13 +261,8 @@ func TestChangeRangeSpillSourceErrorAndCancellationReleaseFiles(t *testing.T) {
 			} else {
 				require.ErrorIs(t, err, sentinel)
 			}
-			require.NotEmpty(t, tracker.diskReservations)
-			for _, reservation := range tracker.diskReservations {
-				require.True(t, reservation.released)
-			}
-			for _, reservation := range tracker.fileReservations {
-				require.True(t, reservation.released)
-			}
+			require.Empty(t, tracker.diskReservations, "a failed one-row read needs no spill")
+			require.Empty(t, tracker.fileReservations)
 			require.Zero(t, mp.CurrNB())
 		})
 	}

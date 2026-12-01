@@ -491,6 +491,15 @@ func (r *rangeSpillRunReader) close() {
 	}
 }
 
+// Merge cursors borrow a shared file. A top-level sorted input owns its file.
+func (r *rangeSpillRunReader) closeOwnedRun() {
+	if r != nil {
+		r.close()
+		_ = r.file.Close()
+		r.file = nil
+	}
+}
+
 func appendRangeSpillRow(dst **batch.Batch, src *batch.Batch, row int, mp *mpool.MPool) error {
 	if *dst == nil {
 		*dst = batch.NewWithSize(len(src.Vecs))
@@ -810,90 +819,103 @@ func mergeRangeSpillRunsByPrimaryKey(
 	return input, runs, nil
 }
 
-func spillBaseHandleByPrimaryKey(
-	ctx context.Context,
-	source *baseHandle,
-	primarySeqnum int,
-	tombstone bool,
-	config engine.ChangeRangeSpillConfig,
-	mp *mpool.MPool,
-	chunkRows, chunkBytes int,
-) (file *rangeSpillFile, run *rangeSpillRun, rows int, err error) {
+// readRangeByPrimaryKey keeps a small sorted range in memory. Larger ranges use
+// the same key ordering, with one reserved file for the runs being merged.
+func readRangeByPrimaryKey(
+	ctx context.Context, source *baseHandle, primaryIdx int, tombstone bool,
+	config engine.ChangeRangeSpillConfig, mp *mpool.MPool, chunkRows, chunkBytes int,
+) (reader *rangeSpillRunReader, err error) {
+	var pending *batch.Batch
+	var file *rangeSpillFile
 	var runs []rangeSpillRun
 	defer func() {
+		if pending != nil {
+			pending.Clean(mp)
+		}
 		if err != nil && file != nil {
 			_ = file.Close()
-			file = nil
 		}
 	}()
-	for {
-		var bat *batch.Batch
-		nextErr := source.QuickNext(ctx, &bat, mp)
-		if bat != nil && bat.RowCount() > 0 {
-			pkIdx := batchPrimaryKeyIndex(bat, primarySeqnum, tombstone)
-			if err = sortBatchByPrimaryKeyAndTS(bat, pkIdx, mp); err != nil {
-				bat.Clean(mp)
-				return
+	pkIdx := -1
+	flush := func() error {
+		if err := sortBatchByPrimaryKeyAndTS(pending, pkIdx, mp); err != nil {
+			return err
+		}
+		if file == nil {
+			var err error
+			if file, err = newRangeSpillFile(ctx, config); err != nil {
+				return err
 			}
-			if file == nil {
-				if file, err = newRangeSpillFile(ctx, config); err != nil {
-					bat.Clean(mp)
-					return
+		}
+		first := len(file.records)
+		if err := file.Append(pending); err != nil {
+			return err
+		}
+		runs = append(runs, rangeSpillRun{firstRecord: first, endRecord: len(file.records)})
+		pending.Clean(mp)
+		pending = nil
+		return nil
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		var part *batch.Batch
+		nextErr := source.QuickNext(ctx, &part, mp)
+		eof := moerr.IsMoErrCode(nextErr, moerr.OkExpectedEOF)
+		if nextErr != nil && !eof && !moerr.IsMoErrCode(nextErr, moerr.OkExpectedEOB) {
+			if part != nil {
+				part.Clean(mp)
+			}
+			return nil, nextErr
+		}
+		if part != nil && part.RowCount() > 0 {
+			if pending != nil && (!batchesShareAppendSchema(pending, part) ||
+				(chunkRows > 0 && pending.RowCount()+part.RowCount() > chunkRows) ||
+				(chunkBytes > 0 && pending.Allocated()+part.Allocated() > chunkBytes)) {
+				if err := flush(); err != nil {
+					part.Clean(mp)
+					return nil, err
 				}
 			}
-			first := len(file.records)
-			rows += bat.RowCount()
-			if err = file.Append(bat); err != nil {
-				bat.Clean(mp)
-				return
+			if pending == nil {
+				pending, part = part, nil
+				idx := batchPrimaryKeyIndex(pending, primaryIdx, tombstone)
+				if idx < 0 || idx >= len(pending.Vecs)-1 || pending.Vecs[idx] == nil || (pkIdx >= 0 && pkIdx != idx) {
+					return nil, moerr.NewInvalidInputNoCtx("inconsistent primary key in change range")
+				}
+				pkIdx = idx
+			} else if _, err := pending.Append(ctx, mp, part); err != nil {
+				part.Clean(mp)
+				return nil, err
 			}
-			runs = append(runs, rangeSpillRun{firstRecord: first, endRecord: len(file.records)})
 		}
-		if bat != nil {
-			bat.Clean(mp)
+		if part != nil {
+			part.Clean(mp)
 		}
-		if moerr.IsMoErrCode(nextErr, moerr.OkExpectedEOF) {
+		if eof {
 			break
-		}
-		if nextErr != nil && !moerr.IsMoErrCode(nextErr, moerr.OkExpectedEOB) {
-			err = nextErr
-			return
 		}
 	}
 	if file == nil {
-		return nil, nil, 0, nil
+		if pending == nil {
+			return nil, nil
+		}
+		if err := sortBatchByPrimaryKeyAndTS(pending, pkIdx, mp); err != nil {
+			return nil, err
+		}
+		reader = &rangeSpillRunReader{bat: pending, mp: mp}
+		pending = nil
+		return reader, nil
 	}
-	pkIdx := batchPrimaryKeyIndexFromSpill(file, primarySeqnum, tombstone, mp)
-	if pkIdx < 0 {
-		err = moerr.NewInternalErrorNoCtx("cannot resolve change range spill primary key")
-		return
+	if err := flush(); err != nil {
+		return nil, err
 	}
-	file, _, err = mergeRangeSpillRunsByPrimaryKey(
-		ctx, file, runs, config, pkIdx, mp, chunkRows, chunkBytes,
-	)
+	file, runs, err = mergeRangeSpillRunsByPrimaryKey(ctx, file, runs, config, pkIdx, mp, chunkRows, chunkBytes)
 	if err != nil {
-		return
+		return nil, err
 	}
-	r := rangeSpillRun{endRecord: len(file.records)}
-	run = &r
-	return
-}
-
-func batchPrimaryKeyIndexFromSpill(
-	file *rangeSpillFile,
-	primarySeqnum int,
-	tombstone bool,
-	mp *mpool.MPool,
-) int {
-	if file == nil || len(file.records) == 0 {
-		return -1
-	}
-	bat, err := file.Read(0, mp)
-	if err != nil {
-		return -1
-	}
-	defer bat.Clean(mp)
-	return batchPrimaryKeyIndex(bat, primarySeqnum, tombstone)
+	return newRangeSpillRunReader(file, runs[0], mp)
 }
 
 type rangeNetEffectRow struct {
@@ -927,16 +949,15 @@ func copyRangeNetEffectRow(
 	return row, nil
 }
 
-func sameRangeNetEffectKey(left, right []byte) bool {
-	return bytes.Equal(left, right)
-}
-
 func selectRangeNetEffectRows(
 	first, last *rangeNetEffectRow,
-	skipDeletes, recovery bool,
+	skipDeletes, initial bool,
 ) (keepFirst, keepLast bool) {
 	if first == nil || last == nil {
 		return false, false
+	}
+	if initial {
+		return false, !last.isDelete
 	}
 	if first == last {
 		return true, false
@@ -948,9 +969,14 @@ func selectRangeNetEffectRows(
 		return !skipDeletes, true
 	}
 	if last.isDelete {
-		return false, recovery
+		return false, false
 	}
 	return false, true
+}
+
+func rangeChunkFull(bat *batch.Batch, rows, bytes int) bool {
+	return bat != nil && ((rows > 0 && bat.RowCount() >= rows) ||
+		(bytes > 0 && bat.Allocated() >= bytes))
 }
 
 type rangeNetEffectOutput struct {
@@ -970,14 +996,16 @@ func (o *rangeNetEffectOutput) append(
 	if row == nil || row.bat == nil {
 		return nil
 	}
+	if rangeChunkFull(o.batch, chunkRows, chunkBytes) ||
+		(o.batch != nil && chunkBytes > 0 && o.batch.Size()+row.bat.Size() > chunkBytes) {
+		if err := o.flush(ctx, config, mp); err != nil {
+			return err
+		}
+	}
 	if err := appendRangeSpillRow(&o.batch, row.bat, 0, mp); err != nil {
 		return err
 	}
 	o.rows++
-	if (chunkRows > 0 && o.batch.RowCount() >= chunkRows) ||
-		(chunkBytes > 0 && o.batch.Allocated() >= chunkBytes) {
-		return o.flush(ctx, config, mp)
-	}
 	return nil
 }
 
@@ -1020,56 +1048,25 @@ func (o *rangeNetEffectOutput) close(mp *mpool.MPool) {
 	}
 }
 
-func prepareRangeNetEffectSpill(
+func prepareRangeNetEffect(
 	ctx context.Context,
 	dataSource, tombstoneSource *baseHandle,
 	primaryIdx int,
-	skipDeletes, recovery bool,
+	skipDeletes, initial bool,
 	config engine.ChangeRangeSpillConfig,
 	mp *mpool.MPool,
 	chunkRows, chunkBytes int,
 ) (dataHandle, tombstoneHandle replayRowHandle, err error) {
-	dataFile, dataRun, _, err := spillBaseHandleByPrimaryKey(
-		ctx, dataSource, primaryIdx, false, config, mp, chunkRows, chunkBytes,
-	)
+	dataReader, err := readRangeByPrimaryKey(ctx, dataSource, primaryIdx, false, config, mp, chunkRows, chunkBytes)
 	if err != nil {
 		return nil, nil, err
 	}
-	if dataFile != nil {
-		defer func() {
-			if dataFile != nil {
-				_ = dataFile.Close()
-			}
-		}()
-	}
-	tombstoneFile, tombstoneRun, _, err := spillBaseHandleByPrimaryKey(
-		ctx, tombstoneSource, primaryIdx, true, config, mp, chunkRows, chunkBytes,
-	)
+	defer dataReader.closeOwnedRun()
+	tombstoneReader, err := readRangeByPrimaryKey(ctx, tombstoneSource, primaryIdx, true, config, mp, chunkRows, chunkBytes)
 	if err != nil {
 		return nil, nil, err
 	}
-	if tombstoneFile != nil {
-		defer func() {
-			if tombstoneFile != nil {
-				_ = tombstoneFile.Close()
-			}
-		}()
-	}
-	var dataReader, tombstoneReader *rangeSpillRunReader
-	if dataFile != nil {
-		dataReader, err = newRangeSpillRunReader(dataFile, *dataRun, mp)
-		if err != nil {
-			return nil, nil, err
-		}
-		defer dataReader.close()
-	}
-	if tombstoneFile != nil {
-		tombstoneReader, err = newRangeSpillRunReader(tombstoneFile, *tombstoneRun, mp)
-		if err != nil {
-			return nil, nil, err
-		}
-		defer tombstoneReader.close()
-	}
+	defer tombstoneReader.closeOwnedRun()
 	dataPKIdx, tombstonePKIdx := -1, -1
 	if dataReader != nil && !dataReader.exhausted {
 		dataPKIdx = batchPrimaryKeyIndex(dataReader.bat, primaryIdx, false)
@@ -1103,7 +1100,7 @@ func prepareRangeNetEffectSpill(
 		}
 	}()
 	emitGroup := func() error {
-		keepFirst, keepLast := selectRangeNetEffectRows(first, last, skipDeletes, recovery)
+		keepFirst, keepLast := selectRangeNetEffectRows(first, last, skipDeletes, initial)
 		appendSelected := func(row *rangeNetEffectRow) error {
 			if row == nil {
 				return nil
@@ -1153,7 +1150,7 @@ func prepareRangeNetEffectSpill(
 		if copyErr != nil {
 			return nil, nil, copyErr
 		}
-		if first != nil && !sameRangeNetEffectKey(first.primaryKey, row.primaryKey) {
+		if first != nil && !bytes.Equal(first.primaryKey, row.primaryKey) {
 			if err = emitGroup(); err != nil {
 				row.clean(mp)
 				return nil, nil, err
@@ -1176,15 +1173,23 @@ func prepareRangeNetEffectSpill(
 			return nil, nil, err
 		}
 	}
-	if err = dataOutput.flush(ctx, config, mp); err != nil {
-		return nil, nil, err
-	}
-	if err = tombstoneOutput.flush(ctx, config, mp); err != nil {
-		return nil, nil, err
-	}
-	makeHandle := func(output *rangeNetEffectOutput) (replayRowHandle, error) {
+	// Release input reservations before the output merge requests scratch space.
+	dataReader.closeOwnedRun()
+	tombstoneReader.closeOwnedRun()
+	makeHandle := func(output *rangeNetEffectOutput, source *baseHandle, tombstone bool) (replayRowHandle, error) {
 		if output.file == nil {
-			return (*BatchHandle)(nil), nil
+			if output.batch == nil {
+				return (*BatchHandle)(nil), nil
+			}
+			if err := sortBatch(output.batch, len(output.batch.Vecs)-1, mp); err != nil {
+				return nil, err
+			}
+			handle := NewRowHandle(output.batch, mp, source, ctx, tombstone)
+			output.batch = nil
+			return handle, nil
+		}
+		if err := output.flush(ctx, config, mp); err != nil {
+			return nil, err
 		}
 		merged, _, mergeErr := mergeRangeSpillRuns(
 			ctx, output.file, output.runs, config, mp, chunkRows, chunkBytes,
@@ -1195,10 +1200,10 @@ func prepareRangeNetEffectSpill(
 		}
 		return newSpilledBatchHandle(merged, output.rows, chunkRows, chunkBytes, mp)
 	}
-	if dataHandle, err = makeHandle(dataOutput); err != nil {
+	if dataHandle, err = makeHandle(dataOutput, dataSource, false); err != nil {
 		return
 	}
-	if tombstoneHandle, err = makeHandle(tombstoneOutput); err != nil {
+	if tombstoneHandle, err = makeHandle(tombstoneOutput, tombstoneSource, true); err != nil {
 		return
 	}
 	return dataHandle, tombstoneHandle, nil
@@ -1302,11 +1307,7 @@ func (h *spilledBatchHandle) QuickNext(dst **batch.Batch, mp *mpool.MPool) error
 }
 
 func (h *spilledBatchHandle) outputLimitReached(bat *batch.Batch) bool {
-	if h == nil || bat == nil {
-		return false
-	}
-	return (h.maxRows > 0 && bat.RowCount() >= h.maxRows) ||
-		(h.maxBytes > 0 && bat.Allocated() >= h.maxBytes)
+	return h != nil && rangeChunkFull(bat, h.maxRows, h.maxBytes)
 }
 
 type CNObjectHandle struct {
@@ -2707,31 +2708,28 @@ func (p *baseHandle) newBatchHandleWithRowIterator(
 		}
 		scanned++
 		entry := iter.Entry()
-		if checkTS(start, end, entry.Time) {
-			tsMatched++
-			if !entry.Deleted && !tombstone {
-				fillInInsertBatch(&bat, entry, p.changesHandle.retainRowID, p.changesHandle.logicalSeqnums, mp)
-				bat.SetRowCount(bat.Vecs[0].Length())
-				emitted++
-			}
-			if entry.Deleted && tombstone {
-				if p.skipTS != nil {
-					_, ok := p.skipTS[entry.Time]
-					if ok {
-						continue
-					}
-				}
-				fillInDeleteBatch(&bat, entry, p.changesHandle.retainRowID, mp)
-				bat.SetRowCount(bat.Vecs[0].Length())
-				emitted++
-			}
-			if bat != nil && ((chunkRows > 0 && bat.RowCount() >= chunkRows) ||
-				(chunkBytes > 0 && bat.Allocated() >= chunkBytes)) {
-				if err = flush(); err != nil {
-					return nil, err
-				}
+		if !checkTS(start, end, entry.Time) {
+			continue
+		}
+		tsMatched++
+		if entry.Deleted != tombstone {
+			continue
+		}
+		if _, skip := p.skipTS[entry.Time]; tombstone && skip {
+			continue
+		}
+		if rangeChunkFull(bat, chunkRows, chunkBytes) {
+			if err = flush(); err != nil {
+				return nil, err
 			}
 		}
+		if tombstone {
+			fillInDeleteBatch(&bat, entry, p.changesHandle.retainRowID, mp)
+		} else {
+			fillInInsertBatch(&bat, entry, p.changesHandle.retainRowID, p.changesHandle.logicalSeqnums, mp)
+		}
+		bat.SetRowCount(bat.Vecs[0].Length())
+		emitted++
 	}
 	if p.changesHandle.debugLabel != "" {
 		logutil.Info(
@@ -2782,7 +2780,6 @@ func (p *baseHandle) getObjectEntries(
 	aobj = make([]*objectio.ObjectEntry, 0)
 	cnObj = make([]*objectio.ObjectEntry, 0)
 	tnByCreateTS = make(map[types.TS][]*objectio.ObjectEntry)
-	tnKeySet := make(map[types.TS]struct{})
 	var pkf *engine.PKFilter
 	debugLabel := ""
 	if p.changesHandle != nil {
@@ -2794,9 +2791,22 @@ func (p *baseHandle) getObjectEntries(
 		totalCNCreated, prunedCNCreated   int
 		totalTNStatic                     int
 	)
+	bounded := p.changesHandle != nil && p.changesHandle.maxInMemoryBytes > 0
 	for objIter.Next() {
 		entry := objIter.Item()
 		entryCopy := entry
+		if bounded && start.IsEmpty() {
+			// Bootstrap consumes the visible snapshot, including compacted objects.
+			// Rows still in memory come from the same partition state.
+			if entry.Visible(end) && objectMayMatchPK(entry, pkf, tombstone) {
+				if entry.GetCNCreated() {
+					cnObj = append(cnObj, &entryCopy)
+				} else {
+					aobj = append(aobj, &entryCopy)
+				}
+			}
+			continue
+		}
 		if entry.GetAppendable() {
 			totalAppendable++
 			if entry.CreateTime.GT(&end) {
@@ -2826,7 +2836,8 @@ func (p *baseHandle) getObjectEntries(
 				continue
 			}
 			totalTNStatic++
-			if entry.CreateTime.GT(&end) {
+			if bounded || entry.CreateTime.GT(&end) {
+				// Compacted objects describe surviving rows, not original change events.
 				continue
 			}
 			// Keep every TN-produced non-appendable object in the create-time index so
@@ -2835,13 +2846,12 @@ func (p *baseHandle) getObjectEntries(
 			// A disjoint replacement still proves that the chain is complete; its
 			// payload can be pruned only after resolving terminal objects.
 			tnByCreateTS[entry.CreateTime] = append(tnByCreateTS[entry.CreateTime], &entryCopy)
-			tnKeySet[entry.CreateTime] = struct{}{}
 			// After checkpoint + GC + restart, older appendable predecessors may be gone;
 			// resolveVisibleObjectsByDeleteChain sweeps for orphaned live TN objects.
 		}
 	}
-	tnCreateTSKeys = make([]types.TS, 0, len(tnKeySet))
-	for ts := range tnKeySet {
+	tnCreateTSKeys = make([]types.TS, 0, len(tnByCreateTS))
+	for ts := range tnByCreateTS {
 		tnCreateTSKeys = append(tnCreateTSKeys, ts)
 	}
 	goSort.Slice(aobj, func(i, j int) bool {
@@ -3166,11 +3176,11 @@ type ChangeHandler struct {
 	// and row level.  Only DATA BRANCH PICK sets this; other callers leave it nil.
 	pkFilter *engine.PKFilter
 
-	maxInMemoryRows         int
-	maxInMemoryBytes        int
-	spillConfig             engine.ChangeRangeSpillConfig
-	spillNetEffectData      replayRowHandle
-	spillNetEffectTombstone replayRowHandle
+	maxInMemoryRows    int
+	maxInMemoryBytes   int
+	spillConfig        engine.ChangeRangeSpillConfig
+	netEffectData      replayRowHandle
+	netEffectTombstone replayRowHandle
 	// debugLabel scopes temporary diagnostics to a single CollectChanges call chain.
 	debugLabel string
 
@@ -3360,7 +3370,17 @@ func NewChangesHandlerWithPartitionStateRangeAndPrimaryIdx(
 	}
 	stateStart := state.GetStart()
 	spillConfig := engine.ChangeRangeSpillFromContext(ctx)
-	if stateStart.GT(&start) {
+	if rangeLimit.Enabled() {
+		// Bootstrap needs the snapshot at end. Incremental consumers need
+		// every original event since start, including retired tombstones.
+		oldestNeeded := start
+		if start.IsEmpty() {
+			oldestNeeded = end
+		}
+		if stateStart.GT(&oldestNeeded) {
+			return nil, moerr.NewErrStaleReadNoCtx(stateStart.ToString(), oldestNeeded.ToString())
+		}
+	} else if stateStart.GT(&start) {
 		logutil.Info("ChangesHandlerWithPartitionStateRange: stateStart > start, proceeding with range-aware scan",
 			zap.String("stateStart", stateStart.ToString()),
 			zap.String("start", start.ToString()),
@@ -3383,7 +3403,7 @@ func NewChangesHandlerWithPartitionStateRangeAndPrimaryIdx(
 		pkFilter:                 engine.PKFilterFromContext(ctx),
 		enableCommitTSBlockPrune: true,
 		strictCommitTSBlockPrune: true,
-		enableDeleteChainResolve: true,
+		enableDeleteChainResolve: !rangeLimit.Enabled(),
 		maxInMemoryRows:          rangeLimit.MaxInMemoryRows,
 		maxInMemoryBytes:         rangeLimit.MaxInMemoryBytes,
 		spillConfig:              spillConfig,
@@ -3431,14 +3451,14 @@ func NewChangesHandlerWithPartitionStateRangeAndPrimaryIdx(
 	)
 	if rangeLimit.Enabled() {
 		chunkRows, chunkBytes := changeHandle.rangeSpillChunkLimits()
-		changeHandle.spillNetEffectData, changeHandle.spillNetEffectTombstone, err =
-			prepareRangeNetEffectSpill(
+		changeHandle.netEffectData, changeHandle.netEffectTombstone, err =
+			prepareRangeNetEffect(
 				ctx,
 				changeHandle.dataHandle,
 				changeHandle.tombstoneHandle,
 				primaryIdx,
 				skipDeletes,
-				false,
+				start.IsEmpty(),
 				spillConfig,
 				mp,
 				chunkRows,
@@ -3869,13 +3889,13 @@ func (p *ChangeHandler) Close() error {
 	if p.tombstoneHandle != nil {
 		p.tombstoneHandle.Close()
 	}
-	if p.spillNetEffectData != nil {
-		p.spillNetEffectData.Close()
-		p.spillNetEffectData = nil
+	if p.netEffectData != nil {
+		p.netEffectData.Close()
+		p.netEffectData = nil
 	}
-	if p.spillNetEffectTombstone != nil {
-		p.spillNetEffectTombstone.Close()
-		p.spillNetEffectTombstone = nil
+	if p.netEffectTombstone != nil {
+		p.netEffectTombstone.Close()
+		p.netEffectTombstone = nil
 	}
 	if p.scheduler != nil {
 		p.scheduler.Stop()
@@ -3908,7 +3928,7 @@ func (p *ChangeHandler) decideNextHandle() int {
 	return NextChangeHandle_Data
 }
 func (p *ChangeHandler) quickNext(ctx context.Context, mp *mpool.MPool) (data, tombstone *batch.Batch, err error) {
-	if p.spillNetEffectData != nil || p.spillNetEffectTombstone != nil {
+	if p.netEffectData != nil || p.netEffectTombstone != nil {
 		read := func(handle replayRowHandle, dst **batch.Batch) error {
 			if handle == nil || handle.IsEmpty() {
 				return nil
@@ -3920,10 +3940,10 @@ func (p *ChangeHandler) quickNext(ctx context.Context, mp *mpool.MPool) (data, t
 			}
 			return nextErr
 		}
-		if err = read(p.spillNetEffectData, &data); err != nil {
+		if err = read(p.netEffectData, &data); err != nil {
 			return
 		}
-		if err = read(p.spillNetEffectTombstone, &tombstone); err != nil {
+		if err = read(p.netEffectTombstone, &tombstone); err != nil {
 			return
 		}
 		return

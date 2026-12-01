@@ -439,60 +439,6 @@ func TestPartitionStateRangeRejectsRowOnlyLimitBeforeReadingLegacyWideObject(t *
 	require.Equal(t, baseline, mp.CurrNB())
 }
 
-func TestPersistedWideObjectWindowsBoundAAndCNOutput(t *testing.T) {
-	mp := mpool.MustNewZero()
-	defer mpool.DeleteMPool(mp)
-	const (
-		rows         = 144
-		payloadBytes = 65535
-		maxBytes     = 8 << 20
-	)
-	obj, rawFS := writeTestWideObjectWithCommitTS(t, mp, rows, payloadBytes)
-	fs := newPeakTrackingFileService(rawFS)
-	metaLoc := obj.ObjectLocation()
-	meta, err := objectio.FastLoadObjectMeta(context.Background(), &metaLoc, false, fs)
-	require.NoError(t, err)
-	require.Equal(t, uint8(compress.Lz4Chunked),
-		meta.MustGetMeta(objectio.SchemaData).GetBlockMeta(0).ColumnMeta(0).Location().Alg())
-	require.Greater(t,
-		meta.MustGetMeta(objectio.SchemaData).GetBlockMeta(0).ColumnMeta(0).Location().OriginSize(),
-		uint32(maxBytes),
-	)
-	baseline := mp.CurrNB()
-	scheduler := tasks.NewParallelJobScheduler(2)
-	defer scheduler.Stop()
-	changes := &ChangeHandler{scheduler: scheduler, maxInMemoryBytes: maxBytes}
-	base := &baseHandle{changesHandle: changes}
-
-	drain := func(prefetch func(context.Context) error, isEnd func() bool, cache *[]*batch.Batch) {
-		readRows, peak := 0, 0
-		for !isEnd() {
-			require.NoError(t, prefetch(context.Background()))
-			for _, bat := range *cache {
-				readRows += bat.RowCount()
-				peak = max(peak, bat.Allocated())
-				bat.Clean(mp)
-			}
-			*cache = nil
-		}
-		require.Equal(t, rows, readRows)
-		require.LessOrEqual(t, peak, maxBytes/2,
-			"one persisted window must leave budget for merge/output copies")
-		require.Equal(t, baseline, mp.CurrNB())
-	}
-
-	cn := NewCNObjectHandle(false, []*objectio.ObjectEntry{obj}, fs, base, mp)
-	drain(cn.prefetch, cn.isEnd, &cn.cache)
-	cn.blks, cn.TSs = nil, nil
-	aobj := NewAObjectHandle(context.Background(), base, false,
-		types.BuildTS(1, 0), types.BuildTS(200, 0), []*objectio.ObjectEntry{obj}, fs, mp)
-	drain(aobj.prefetch, aobj.isEnd, &aobj.cache)
-	aobj.blks = nil
-	require.Less(t, fs.peak.Load(), int64(24<<20),
-		"file-service compressed/decompressed allocations must stay chunk-bounded")
-	require.Zero(t, fs.current.Load())
-}
-
 func TestPersistedLegacyWideObjectWindowsBoundAAndCNOutput(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
@@ -584,6 +530,7 @@ func TestEmptyStartPersistedLegacyWideRangeStaysBounded(t *testing.T) {
 	require.Greater(t, payloadExtent.OriginSize(), uint32(maxBytes))
 
 	state := NewPartitionState("", true, 42, false)
+	state.UpdateDuration(types.TS{}, types.MaxTs())
 	state.dataObjectsNameIndex.Set(*obj)
 	spillConfig, spillTracker := newTestChangeRangeSpillConfig(t)
 	ctx := engine.WithChangeRangeLimit(context.Background(), engine.ChangeRangeLimit{
@@ -650,6 +597,133 @@ func TestCNObjectHandleCleansSourceAfterCopy(t *testing.T) {
 	require.Zero(t, outputMP.CurrNB())
 }
 
+func TestBoundedRangeSmallPollNeedsNoSpill(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	state, src, start, end := newPartitionStateRangeRows(t, mp, 1, true)
+	defer src.Clean(mp)
+	for _, maxRows := range []int{0, 1} {
+		t.Run(fmt.Sprintf("row-limit-%d", maxRows), func(t *testing.T) {
+			// No spill service is configured, including for a row exactly at the limit.
+			ctx := engine.WithChangeRangeLimit(context.Background(), engine.ChangeRangeLimit{
+				MaxInMemoryRows: maxRows, MaxInMemoryBytes: 64 << 20,
+			})
+			h, err := NewChangesHandlerWithPartitionStateRange(ctx, state, start, end, false, 1, 0, mp, nil)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, h.Close()) }()
+			data, tombstone, _, err := h.Next(ctx, mp)
+			require.NoError(t, err)
+			require.Nil(t, tombstone)
+			require.Equal(t, []int64{0}, vector.MustFixedColWithTypeCheck[int64](data.Vecs[0]))
+			data.Clean(mp)
+			data, tombstone, _, err = h.Next(ctx, mp)
+			require.NoError(t, err)
+			require.Nil(t, data)
+			require.Nil(t, tombstone)
+		})
+	}
+
+}
+
+func TestBoundedRangeUsesOriginalChangesUntilHistoryExpires(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	ts := func(n int64) types.TS { return types.BuildTS(n, 0) }
+	ctx := engine.WithChangeRangeLimit(context.Background(), engine.ChangeRangeLimit{MaxInMemoryBytes: 64 << 20})
+	spill, _ := newTestChangeRangeSpillConfig(t)
+	ctx = engine.WithChangeRangeSpill(ctx, spill)
+	// This later compaction output belongs to another object. Its surviving
+	// row (key 0) was committed before the incremental window.
+	unrelated, fs := writeTestObjectWithCommitTS(t, mp, []types.TS{ts(30)})
+	defer fs.Close(ctx)
+	unrelated.CreateTime = ts(160)
+	state := NewPartitionState("", false, 42, false)
+	state.UpdateDuration(types.TS{}, types.MaxTs())
+	write := func(w *ioutil.BlockWriter, bat *batch.Batch, create int64) objectio.ObjectEntry {
+		defer bat.Clean(mp)
+		_, err := w.WriteBatch(bat)
+		require.NoError(t, err)
+		blocks, _, err := w.Sync(ctx)
+		require.NoError(t, err)
+		stats := w.GetObjectStats(objectio.WithCNCreated())
+		require.NoError(t, objectio.SetObjectStatsBlkCnt(&stats, uint32(len(blocks))))
+		return objectio.ObjectEntry{ObjectStats: stats, CreateTime: ts(create)}
+	}
+	data := batch.NewWithSize(1)
+	data.Vecs[0] = vector.NewVec(types.T_int32.ToType())
+	require.NoError(t, vector.AppendFixed(data.Vecs[0], int32(7), false, mp))
+	data.SetRowCount(1)
+	insert := write(ioutil.ConstructWriter(0, []uint16{0}, -1, false, false, fs), data, 100)
+	tomb := batch.NewWithSize(2)
+	tomb.Vecs[0] = vector.NewVec(types.T_Rowid.ToType())
+	tomb.Vecs[1] = vector.NewVec(types.T_int32.ToType())
+	row := types.NewRowIDWithObjectIDBlkNumAndRowID(*insert.ObjectName().ObjectId(), 0, 0)
+	require.NoError(t, vector.AppendFixed(tomb.Vecs[0], row, false, mp))
+	require.NoError(t, vector.AppendFixed(tomb.Vecs[1], int32(7), false, mp))
+	tomb.SetRowCount(1)
+	del := write(ioutil.ConstructTombstoneWriter(objectio.HiddenColumnSelection_None, fs), tomb, 120)
+	require.NoError(t, state.handleDataObjectEntry(ctx, fs, insert))
+	require.NoError(t, state.handleTombstoneObjectEntry(ctx, fs, del))
+	check := func(t *testing.T, from, to int64, wantInserts, wantDeletes []int32) {
+		t.Helper()
+		h, err := NewChangesHandlerWithPartitionStateRange(ctx, state, ts(from), ts(to), false, 10, 0, mp, fs)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, h.Close()) }()
+		var inserted, deleted []int32
+		for {
+			data, tomb, _, err := h.Next(ctx, mp)
+			require.NoError(t, err)
+			if data == nil && tomb == nil {
+				break
+			}
+			if data != nil {
+				inserted = append(inserted, vector.MustFixedColWithTypeCheck[int32](data.Vecs[0])...)
+				data.Clean(mp)
+			}
+			if tomb != nil {
+				deleted = append(deleted, vector.MustFixedColWithTypeCheck[int32](tomb.Vecs[0])...)
+				tomb.Clean(mp)
+			}
+		}
+		require.Equal(t, wantInserts, inserted)
+		require.Equal(t, wantDeletes, deleted)
+	}
+	check(t, 50, 110, []int32{7}, nil)
+	check(t, 110, 125, nil, []int32{7})
+	insert.DeleteTime = ts(150)
+	require.NoError(t, state.handleDataObjectEntry(ctx, fs, insert))
+	require.NoError(t, state.handleDataObjectEntry(ctx, fs, *unrelated))
+	t.Run("retired source still contains the original changes", func(t *testing.T) {
+		check(t, 50, 200, nil, nil)
+		check(t, 110, 200, nil, []int32{7})
+	})
+	t.Run("missing original has no inferred successor", func(t *testing.T) {
+		require.NoError(t, fs.Delete(ctx, insert.ObjectName().String()))
+		h, err := NewChangesHandlerWithPartitionStateRange(ctx, state, ts(50), ts(200), false, 10, 0, mp, fs)
+		if h != nil {
+			defer h.Close()
+		}
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "%v", err)
+		require.Nil(t, h)
+	})
+	del.DeleteTime = ts(150)
+	require.NoError(t, state.handleTombstoneObjectEntry(ctx, fs, del))
+	state.truncate([2]uint64{1, 42}, ts(170))
+	require.Equal(t, 0, state.tombstoneObjectsNameIndex.Len())
+	t.Run("expired history cannot advance the watermark", func(t *testing.T) {
+		for _, window := range [][2]int64{{110, 200}, {0, 140}} {
+			h, err := NewChangesHandlerWithPartitionStateRange(ctx, state, ts(window[0]), ts(window[1]), false, 10, 0, mp, fs)
+			if h != nil {
+				defer h.Close()
+			}
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrStaleRead), "%v", err)
+			require.Nil(t, h)
+		}
+	})
+	check(t, 0, 200, []int32{0}, nil)
+	require.Zero(t, mp.CurrNB())
+}
+
 func TestPartitionStateRangeSpillsSingleCommitLargerThanMemoryLimit(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
@@ -668,8 +742,8 @@ func TestPartitionStateRangeSpillsSingleCommitLargerThanMemoryLimit(t *testing.T
 	require.NoError(t, err)
 	require.Equal(t, 8, handle.maxInMemoryRows)
 	require.True(t, handle.spillConfig.Enabled())
-	require.Equal(t, rows, handle.spillNetEffectData.Rows())
-	require.IsType(t, &spilledBatchHandle{}, handle.spillNetEffectData)
+	require.Equal(t, rows, handle.netEffectData.Rows())
+	require.IsType(t, &spilledBatchHandle{}, handle.netEffectData)
 
 	readRows := 0
 	for {
@@ -758,7 +832,7 @@ func TestPartitionStateRangeReleasesEarlierSpillOnLaterReservationError(t *testi
 	// completed spill before the data base handle hits the injected failure.
 	var tombstoneBlock types.Blockid
 	tombstoneBlock[0] = 1
-	for row := 0; row < 2; row++ {
+	for row := 0; row < 3; row++ {
 		offset := uint32(row)
 		rowID := types.NewRowid(&tombstoneBlock, offset)
 		require.NoError(t, vector.AppendFixed(src.Vecs[0], rowID, false, mp))
@@ -769,11 +843,12 @@ func TestPartitionStateRangeReleasesEarlierSpillOnLaterReservationError(t *testi
 			Time: start, ID: int64(20 + row), Batch: src, Deleted: true,
 		})
 	}
-	src.SetRowCount(22)
+	src.SetRowCount(23)
 	baseline := mp.CurrNB()
 	reserveErr := moerr.NewInternalErrorNoCtx("later change range spill reservation failed")
-	for failAt := 2; failAt <= 20; failAt++ {
-		completed := false
+	// Measure this input's reservations and fail each allocation in turn.
+	total := 0
+	for failAt := 0; failAt <= total; failAt++ {
 		t.Run(fmt.Sprintf("reservation-%d", failAt), func(t *testing.T) {
 			config, tracker := newTestChangeRangeSpillConfig(t)
 			reserveFiles := config.ReserveFiles
@@ -801,8 +876,10 @@ func TestPartitionStateRangeReleasesEarlierSpillOnLaterReservationError(t *testi
 			handle, err := NewChangesHandlerWithPartitionStateRange(
 				ctx, state, start, end, false, objectio.BlockMaxRows, 0, mp, nil,
 			)
-			if err == nil {
-				completed = true
+			if failAt == 0 {
+				require.NoError(t, err)
+				total = reservations
+				require.Greater(t, total, 2)
 				require.NotNil(t, handle)
 				require.NoError(t, handle.Close())
 			} else {
@@ -810,7 +887,7 @@ func TestPartitionStateRangeReleasesEarlierSpillOnLaterReservationError(t *testi
 				require.ErrorIs(t, err, reserveErr)
 				require.Equal(t, failAt, reservations)
 			}
-			require.NotEmpty(t, files)
+			require.Len(t, files, len(tracker.fileReservations))
 			for _, file := range files {
 				_, err := file.Stat()
 				require.ErrorIs(t, err, os.ErrClosed)
@@ -823,12 +900,7 @@ func TestPartitionStateRangeReleasesEarlierSpillOnLaterReservationError(t *testi
 			}
 			require.Equal(t, baseline, mp.CurrNB())
 		})
-		if completed {
-			require.Greater(t, failAt, 3)
-			return
-		}
 	}
-	t.Fatal("bounded replay never completed after all reservation failure points")
 }
 
 func TestPartitionStateRangeReleasesSpillOnCancellation(t *testing.T) {
@@ -895,7 +967,7 @@ func TestPartitionStateRangeSpillReadHonorsByteLimit(t *testing.T) {
 		ctx, state, start, end, false, objectio.BlockMaxRows, 0, mp, nil,
 	)
 	require.NoError(t, err)
-	require.IsType(t, &spilledBatchHandle{}, handle.spillNetEffectData)
+	require.IsType(t, &spilledBatchHandle{}, handle.netEffectData)
 
 	readRows, peakOutputBytes, peakExtraMPool := 0, 0, mp.CurrNB()-baseline
 	for {
@@ -924,7 +996,7 @@ func TestPartitionStateRangeSpillReadHonorsByteLimit(t *testing.T) {
 func TestPartitionStateRangeSpillPreservesCrossChunkNetEffect(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
-	const rows = int(objectio.BlockMaxRows)
+	const rows = int(objectio.BlockMaxRows) + 1
 	state, src, start, _ := newPartitionStateRangeRows(t, mp, rows, true)
 	end := types.BuildTS(2, 2)
 	rowID := vector.GetFixedAtNoTypeCheck[types.Rowid](src.Vecs[0], 1)
@@ -1021,7 +1093,7 @@ func TestSpilledBatchHandleNextHonorsOutputLimit(t *testing.T) {
 		ctx, state, start, end, false, objectio.BlockMaxRows, 0, mp, nil,
 	)
 	require.NoError(t, err)
-	spilled := handle.spillNetEffectData.(*spilledBatchHandle)
+	spilled := handle.netEffectData.(*spilledBatchHandle)
 	require.False(t, spilled.IsEmpty())
 	require.Equal(t, 12, spilled.Rows())
 	require.Equal(t, end, spilled.NextTS())
@@ -1345,6 +1417,7 @@ func newPartitionStateRangeRows(
 ) (*PartitionState, *batch.Batch, types.TS, types.TS) {
 	t.Helper()
 	state := NewPartitionState("", true, 42, false)
+	state.UpdateDuration(types.TS{}, types.MaxTs())
 	src := batch.NewWithSize(3)
 	src.SetAttributes([]string{catalog.Row_ID, objectio.DefaultCommitTS_Attr, "pk"})
 	src.Vecs[0] = vector.NewVec(types.T_Rowid.ToType())
@@ -1384,6 +1457,7 @@ func newPartitionStateRangeWideRows(
 ) (*PartitionState, *batch.Batch, types.TS, types.TS) {
 	t.Helper()
 	state := NewPartitionState("", true, 42, false)
+	state.UpdateDuration(types.TS{}, types.MaxTs())
 	src := batch.NewWithSize(4)
 	src.SetAttributes([]string{catalog.Row_ID, objectio.DefaultCommitTS_Attr, "pk", "payload"})
 	src.Vecs[0] = vector.NewVec(types.T_Rowid.ToType())
@@ -3919,7 +3993,6 @@ func writeTestVaryingWidthObjectWithCommitTS(
 	)
 	// This helper covers both chunked and legacy reader windows. Production
 	// direct writers are fail-closed; tests that need the new format opt in.
-	writer.SetChunkedColumnPolicy(func() bool { return true })
 	bat := batch.NewWithSize(3)
 	bat.Vecs[0] = vector.NewVec(types.T_varchar.ToType())
 	bat.Vecs[1] = vector.NewVec(types.T_Rowid.ToType())

@@ -135,11 +135,6 @@ func constructorFactory(size int64, algo uint8) CacheConstructor {
 				return
 			}
 		}
-		if algo == compress.Lz4Chunked {
-			return decodeChunkedColumn(ctx, data, allocator)
-		}
-
-		// no compress
 		if algo == compress.None {
 			cacheData = allocator.CopyToCacheData(ctx, data)
 			return cacheData, nil
@@ -158,14 +153,16 @@ func constructorFactory(size int64, algo uint8) CacheConstructor {
 }
 
 // DecompressColumnExtent materializes one serialized object column from its
-// physical extent encoding. Raw object consumers must use this entry point so
-// Lz4Chunked columns are not mistaken for legacy single-frame LZ4 data.
+// physical extent encoding, validating the size and compression algorithm.
 func DecompressColumnExtent(
 	ctx context.Context,
 	data []byte,
 	ext Extent,
 	allocator fileservice.CacheDataAllocator,
 ) (fscache.Data, error) {
+	if len(data) == 0 {
+		return nil, moerr.NewInvalidInputNoCtx("empty object column extent")
+	}
 	if uint64(len(data)) != uint64(ext.Length()) {
 		return nil, moerr.NewInvalidInputNoCtxf(
 			"object column extent length %d does not match data length %d",
@@ -173,7 +170,7 @@ func DecompressColumnExtent(
 		)
 	}
 	switch ext.Alg() {
-	case compress.None, compress.Lz4, compress.Lz4Chunked:
+	case compress.None, compress.Lz4:
 	default:
 		return nil, moerr.NewInvalidInputNoCtxf(
 			"unsupported object column compression algorithm %d", ext.Alg(),

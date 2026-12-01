@@ -2056,9 +2056,8 @@ func (tbl *txnTable) rewriteObjectByDeletion(
 		}
 	}
 
-	writer := colexec.NewCNS3DataWriterForService(
-		proc.GetService(), proc.Mp(), fs, tbl.tableDef, -1, false,
-		ioutil.WithObjectReservation(owner.Reserve),
+	writer := colexec.NewCNS3DataWriter(
+		proc.Mp(), fs, tbl.tableDef, -1, false, ioutil.WithObjectReservation(owner.Reserve),
 	)
 	handedOff := false
 	defer func() {

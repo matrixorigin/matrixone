@@ -645,6 +645,12 @@ func TestTableChangesCleansBatchesReturnedWithError(t *testing.T) {
 	require.Contains(t, err.Error(), "retry with the same watermarks")
 	require.Equal(t, "reading block 3", missing.Detail())
 	require.Zero(t, proc.Mp().CurrNB())
+
+	handle.err = moerr.NewErrStaleReadNoCtx("160-0", "50-0")
+	_, err = state.call(&TableFunction{}, proc)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrStaleRead))
+	require.Contains(t, err.Error(), "rebuild from a fresh snapshot")
+	require.Zero(t, proc.Mp().CurrNB())
 }
 
 type errorWithBatchChangesHandle struct{ err error }

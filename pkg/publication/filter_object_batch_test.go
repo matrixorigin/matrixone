@@ -34,7 +34,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestConvertObjectToBatchSupportsChunkedColumnExtents(t *testing.T) {
+func TestConvertObjectToBatchReadsCommitTSBeforeAbort(t *testing.T) {
 	ctx := context.Background()
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
@@ -48,14 +48,13 @@ func TestConvertObjectToBatchSupportsChunkedColumnExtents(t *testing.T) {
 		[]uint16{0, objectio.SEQNUM_ROWID, objectio.SEQNUM_COMMITTS, objectio.SEQNUM_ABORT},
 		-1, false, false, fs,
 	)
-	writer.SetChunkedColumnPolicy(func() bool { return true })
 	writer.SetAppendable()
 	source := batch.NewWithSize(4)
 	source.Vecs[0] = vector.NewVec(types.T_varchar.ToType())
 	source.Vecs[1] = vector.NewVec(types.T_Rowid.ToType())
 	source.Vecs[2] = vector.NewVec(types.T_TS.ToType())
 	source.Vecs[3] = vector.NewVec(types.T_bool.ToType())
-	payload := []byte(strings.Repeat("p", 3<<20))
+	payload := []byte(strings.Repeat("p", 128))
 	var blk types.Blockid
 	for row := 0; row < 3; row++ {
 		require.NoError(t, vector.AppendBytes(source.Vecs[0], payload, false, mp))
@@ -79,7 +78,7 @@ func TestConvertObjectToBatchSupportsChunkedColumnExtents(t *testing.T) {
 	metaLoc := stats.ObjectLocation()
 	meta, err := objectio.FastLoadObjectMeta(ctx, &metaLoc, false, fs)
 	require.NoError(t, err)
-	require.Equal(t, uint8(compress.Lz4Chunked), meta.MustGetMeta(objectio.SchemaData).
+	require.Equal(t, uint8(compress.Lz4), meta.MustGetMeta(objectio.SchemaData).
 		GetBlockMeta(0).ColumnMeta(0).Location().Alg())
 
 	var reader io.ReadCloser

@@ -320,6 +320,17 @@ set @ddl_drop_until = (select watermark from change_watermark() w);
 select change_type, id, tail
 from table_changes('table_changes_db', 'ddl_order_drop', @ddl_drop_after, @ddl_drop_until) c;
 
+-- Both writes have flushed. Only the narrower window should report a delete.
+delete from ddl_order_first where id = 1;
+select json_extract(mo_ctl('dn', 'flush', 'table_changes_db.ddl_order_first'), '$.result[*].returnStr') as flush_status;
+set @ddl_first_deleted = (select watermark from change_watermark() w);
+select count(*) as net_changes
+from table_changes('table_changes_db', 'ddl_order_first', @ddl_first_after, @ddl_first_deleted) c;
+select change_type, id
+from table_changes('table_changes_db', 'ddl_order_first', @ddl_first_until, @ddl_first_deleted) c;
+select count(*) as visible_rows
+from table_changes('table_changes_db', 'ddl_order_first', '', @ddl_first_deleted) c;
+
 drop table ddl_order_first;
 drop table ddl_order_after;
 drop table ddl_order_drop;

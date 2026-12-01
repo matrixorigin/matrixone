@@ -181,8 +181,10 @@ func TestMaterializeCachedAliasedWindowPreservesNullSmallSharedAndGrouping(t *te
 func TestDecompressColumnExtentRejectsCorruptEncoding(t *testing.T) {
 	ctx := context.Background()
 	allocator := fileservice.DefaultCacheDataAllocator()
+	_, err := DecompressColumnExtent(ctx, nil, NewExtent(compress.Lz4, 0, 0, 0), allocator)
+	require.ErrorContains(t, err, "empty object column extent")
 	data := []byte("truncated")
-	_, err := DecompressColumnExtent(ctx, data,
+	_, err = DecompressColumnExtent(ctx, data,
 		NewExtent(compress.None, 0, uint32(len(data)+1), uint32(len(data)+1)), allocator)
 	require.ErrorContains(t, err, "does not match")
 	_, err = DecompressColumnExtent(ctx, data,

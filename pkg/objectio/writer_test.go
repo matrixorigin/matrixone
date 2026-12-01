@@ -295,18 +295,6 @@ func TestNewObjectWriter(t *testing.T) {
 	assert.Equal(t, uint8(0xa), buf[63])
 }
 
-func TestChunkedColumnRolloutPolicyIsPerWriterAndLive(t *testing.T) {
-	first := &objectWriterV1{}
-	second := &objectWriterV1{}
-	enabled := false
-	first.SetChunkedColumnPolicy(func() bool { return enabled })
-
-	require.False(t, first.chunkedColumnPolicy())
-	require.Nil(t, second.chunkedColumnPolicy)
-	enabled = true
-	require.True(t, first.chunkedColumnPolicy())
-}
-
 func TestObjectWriterPropagatesMarshalError(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)

@@ -240,12 +240,20 @@ func (s *tableChangesState) call(tf *TableFunction, proc *process.Process) (vm.C
 
 func tableChangesReadError(err error) error {
 	source, ok := err.(*moerr.Error)
-	if !ok || source.ErrorCode() != moerr.ErrFileNotFound {
+	if !ok {
+		return err
+	}
+	var hint string
+	switch source.ErrorCode() {
+	case moerr.ErrFileNotFound:
+		hint = "discard any partial table_changes result and retry with the same watermarks"
+	case moerr.ErrStaleRead:
+		hint = "requested change history is unavailable; rebuild from a fresh snapshot before advancing the watermark"
+	default:
 		return err
 	}
 	// A shared storage error can reach several readers. Attach the hint to this query only.
 	report := *source
-	const hint = "discard any partial table_changes result and retry with the same watermarks"
 	report.SetDetail(strings.TrimSpace(source.Detail() + " " + hint))
 	return &report
 }

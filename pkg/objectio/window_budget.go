@@ -19,7 +19,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
-	"github.com/matrixorigin/matrixone/pkg/compress"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
@@ -27,10 +26,9 @@ import (
 )
 
 type blockWindowPart struct {
-	firstRow, rows int
-	originSize     int64
-	data           fscache.Data
-	spill          ColumnWindowSpill
+	originSize int64
+	data       fscache.Data
+	spill      ColumnWindowSpill
 }
 
 func (p *blockWindowPart) close() {
@@ -58,22 +56,10 @@ func (p *blockWindowPart) materialize(offset, length int, mp *mpool.MPool) (*vec
 	return MaterializeCachedVectorWindow(p.data, offset, length, mp)
 }
 
-func appendBlockWindowVector(dst **vector.Vector, part *vector.Vector, mp *mpool.MPool) error {
-	if *dst == nil {
-		*dst = part
-		return nil
-	}
-	defer part.Free(mp)
-	if *part.GetType() != *(*dst).GetType() {
-		return moerr.NewInvalidInputNoCtx("chunked object column payload type mismatch")
-	}
-	return (*dst).UnionBatch(part, 0, part.Length(), nil, mp)
-}
-
 // ReadOneBlockAllColumnsBudgetedWindow sizes and materializes one extent at a
 // time. The admitted prefix only shrinks as columns are added;
 // previous output vectors are compacted if a later column narrows it. This
-// keeps at most one decoded chunk source and one spill file live at a time. One
+// keeps at most one decoded column or spill file live at a time. One
 // oversized row is admitted to make progress.
 func ReadOneBlockAllColumnsBudgetedWindow(
 	ctx context.Context, meta *ObjectDataMeta, name string, id uint32,
@@ -100,62 +86,21 @@ func ReadOneBlockAllColumnsBudgetedWindow(
 			return nil, 0, err
 		}
 		ext := block.ColumnMeta(seqnum).Location()
-		var vec *vector.Vector
-		newRows := rows
-		err := forEachBlockWindowPart(
-			ctx, name, ext, int(block.GetRows()), offset, rows,
-			uint64(maxBytes), policy, fs, spillFactory,
-			func(part *blockWindowPart) (bool, error) {
-				start := max(offset, part.firstRow)
-				end := min(offset+newRows, part.firstRow+part.rows)
-				if start >= end {
-					return true, nil
-				}
-				if err := part.addCosts(start-part.firstRow, costs[start-offset:end-offset]); err != nil {
-					return false, err
-				}
-				used := uint64(0)
-				for row, cost := range costs[:newRows] {
-					if row > 0 && (used >= uint64(maxBytes) || cost > uint64(maxBytes)-used) {
-						newRows = row
-						break
-					}
-					used += cost
-				}
-				if err := ctx.Err(); err != nil {
-					return false, err
-				}
-				if materializeEnd := min(end, offset+newRows); start < materializeEnd {
-					partVec, err := part.materialize(start-part.firstRow, materializeEnd-start, mp)
-					if err != nil {
-						return false, err
-					}
-					if err = appendBlockWindowVector(&vec, partVec, mp); err != nil {
-						return false, err
-					}
-				}
-				return newRows < rows, nil
-			},
-		)
-		if err == nil && (vec == nil || vec.Length() != newRows) {
-			err = moerr.NewInvalidInputNoCtx("object column window row count mismatch")
-		}
+		vec, newRows, err := readBudgetedColumnWindow(ctx, name, ext, offset,
+			costs[:rows], uint64(maxBytes), policy, fs, mp, spillFactory)
 		if err != nil {
-			if vec != nil {
-				vec.Free(mp)
-			}
 			bat.Clean(mp)
 			return nil, 0, err
 		}
-		for j := 0; j < i; j++ {
-			if bat.Vecs[j].Length() > newRows {
-				compact, cloneErr := bat.Vecs[j].CloneWindow(0, newRows, mp)
+		if newRows < rows {
+			for j, previous := range bat.Vecs[:i] {
+				compact, cloneErr := previous.CloneWindow(0, newRows, mp)
 				if cloneErr != nil {
 					vec.Free(mp)
 					bat.Clean(mp)
 					return nil, 0, cloneErr
 				}
-				bat.Vecs[j].Free(mp)
+				previous.Free(mp)
 				bat.Vecs[j] = compact
 			}
 		}
@@ -166,99 +111,53 @@ func ReadOneBlockAllColumnsBudgetedWindow(
 	return bat, rows, nil
 }
 
-// Each part is released before the next chunk is loaded. Chunk metadata caps
-// each decoded source at columnChunkTargetBytes, so chunked columns need no
-// spill even when several chunks overlap the requested window.
-func forEachBlockWindowPart(
-	ctx context.Context, name string, ext Extent, totalRows, offset, candidateRows int,
-	maxSourceBytes uint64, policy fileservice.Policy, fs fileservice.FileService,
+// Size and copy a column while its decoded extent is owned by this call.
+func readBudgetedColumnWindow(
+	ctx context.Context, name string, ext Extent, offset int, costs []uint64,
+	budget uint64, policy fileservice.Policy, fs fileservice.FileService, mp *mpool.MPool,
 	spillFactory ColumnWindowSpillFactory,
-	visit func(*blockWindowPart) (bool, error),
-) error {
-	loadAndVisit := func(ext Extent, firstRow, rows int, chunked bool) (bool, error) {
-		part, err := loadBlockWindowPart(ctx, name, ext, firstRow, rows,
-			maxSourceBytes, policy, fs, spillFactory, chunked)
-		if err != nil {
-			part.close()
-			return false, err
-		}
-		defer part.close()
-		return visit(&part)
-	}
-	if ext.Alg() != compress.Lz4Chunked {
-		_, err := loadAndVisit(ext, 0, totalRows, false)
-		return err
-	}
-	prefixExtent := NewExtent(compress.None, ext.Offset(), columnChunkHeaderSize, columnChunkHeaderSize)
-	prefix, err := readCachedColumnRange(ctx, name, prefixExtent, policy, fs)
-	if err != nil {
-		return err
-	}
-	headerSize, err := chunkedColumnHeaderReadSize(prefix.Bytes(), ext.Length())
-	prefix.Release()
-	if err != nil {
-		return err
-	}
-	headerExtent := NewExtent(compress.None, ext.Offset(), uint32(headerSize), uint32(headerSize))
-	header, err := readCachedColumnRange(ctx, name, headerExtent, policy, fs)
-	if err != nil {
-		return err
-	}
-	rows, metas, err := parseColumnChunkHeader(header.Bytes(), ext.Length())
-	header.Release()
-	if err != nil {
-		return err
-	}
-	if int(rows) != totalRows {
-		return moerr.NewInvalidInputNoCtx("chunked object column row count mismatch")
-	}
-	for _, meta := range metas {
-		first, last := int(meta.rowStart), int(meta.rowStart+meta.rowCount)
-		if last <= offset || first >= offset+candidateRows {
-			continue
-		}
-		chunkExtent := NewExtent(meta.algorithm, ext.Offset()+meta.offset,
-			meta.length, meta.originSize)
-		stop, err := loadAndVisit(chunkExtent, first, int(meta.rowCount), true)
-		if err != nil {
-			return err
-		}
-		if stop {
-			break
-		}
-	}
-	return nil
-}
-
-func loadBlockWindowPart(
-	ctx context.Context, name string, ext Extent, firstRow, rows int,
-	maxSourceBytes uint64, policy fileservice.Policy,
-	fs fileservice.FileService, spillFactory ColumnWindowSpillFactory, chunked bool,
-) (blockWindowPart, error) {
-	part := blockWindowPart{firstRow: firstRow, rows: rows, originSize: int64(ext.OriginSize())}
-	if !chunked && uint64(ext.OriginSize()) > maxSourceBytes {
+) (*vector.Vector, int, error) {
+	column := blockWindowPart{originSize: int64(ext.OriginSize())}
+	defer column.close()
+	if uint64(ext.OriginSize()) > budget {
 		if spillFactory == nil {
-			return part, moerr.NewInternalErrorNoCtx("legacy object column spill is unavailable")
+			return nil, 0, moerr.NewInternalErrorNoCtx("legacy object column spill is unavailable")
 		}
 		file, err := spillFactory(ctx)
 		if err != nil {
-			return part, err
+			return nil, 0, err
 		}
 		if file == nil {
-			return part, moerr.NewInternalErrorNoCtx("legacy object column spill is nil")
+			return nil, 0, moerr.NewInternalErrorNoCtx("legacy object column spill is nil")
 		}
-		part.spill = file
+		column.spill = file
 		if err := streamLegacyColumnToSpill(ctx, name, ext, fs, file); err != nil {
-			return part, err
+			return nil, 0, err
 		}
-		return part, nil
+	} else {
+		data, err := readCachedColumnRange(ctx, name, ext, policy, fs)
+		if err != nil {
+			return nil, 0, err
+		}
+		column.data = data
 	}
-	data, err := readCachedColumnRange(ctx, name, ext, policy, fs)
-	if err != nil {
-		return part, err
+	if err := column.addCosts(offset, costs); err != nil {
+		return nil, 0, err
 	}
-	part.data = data
-	return part, nil
+	rows := len(costs)
+	var used uint64
+	for i, cost := range costs {
+		if i > 0 && (used >= budget || cost > budget-used) {
+			rows = i
+			break
+		}
+		used += cost
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	vec, err := column.materialize(offset, rows, mp)
+	return vec, rows, err
 }
 
 func readCachedColumnRange(
@@ -283,7 +182,8 @@ func readCachedColumnRange(
 		ioVec.Release()
 		return nil, moerr.NewInternalErrorNoCtx("object column cache data is unavailable")
 	}
-	data.Retain()
+	// Transfer the cache reference to the materializer and release the I/O lease.
+	ioVec.Entries[0].CachedData = nil
 	ioVec.Release()
 	return data, nil
 }

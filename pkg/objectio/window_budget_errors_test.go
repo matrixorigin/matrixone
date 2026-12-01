@@ -16,7 +16,6 @@ package objectio
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"os"
 	"testing"
@@ -108,15 +107,15 @@ func TestBudgetedColumnWindowSpillFailureAndMissingCacheData(t *testing.T) {
 	require.NoError(t, err)
 	defer fs.Close(ctx)
 	ext := writeLegacyTestExtent(t, fs, "spill-source", []byte("bad column"), compress.None)
-	_, err = loadBlockWindowPart(ctx, "spill-source", ext, 0, 1, 1,
-		fileservice.SkipAllCache, fs, nil, false)
+	_, _, err = readBudgetedColumnWindow(ctx, "spill-source", ext, 0, []uint64{0}, 1,
+		fileservice.SkipAllCache, fs, nil, nil)
 	require.ErrorContains(t, err, "spill is unavailable")
 	sentinel := errors.New("temporary file unavailable")
-	_, err = loadBlockWindowPart(ctx, "spill-source", ext, 0, 1, 1,
-		fileservice.SkipAllCache, fs, func(context.Context) (ColumnWindowSpill, error) { return nil, sentinel }, false)
+	_, _, err = readBudgetedColumnWindow(ctx, "spill-source", ext, 0, []uint64{0}, 1,
+		fileservice.SkipAllCache, fs, nil, func(context.Context) (ColumnWindowSpill, error) { return nil, sentinel })
 	require.ErrorIs(t, err, sentinel)
-	_, err = loadBlockWindowPart(ctx, "spill-source", ext, 0, 1, 1,
-		fileservice.SkipAllCache, fs, func(context.Context) (ColumnWindowSpill, error) { return nil, nil }, false)
+	_, _, err = readBudgetedColumnWindow(ctx, "spill-source", ext, 0, []uint64{0}, 1,
+		fileservice.SkipAllCache, fs, nil, func(context.Context) (ColumnWindowSpill, error) { return nil, nil })
 	require.ErrorContains(t, err, "spill is nil")
 
 	missing := &partialReadErrorFS{}
@@ -124,23 +123,11 @@ func TestBudgetedColumnWindowSpillFailureAndMissingCacheData(t *testing.T) {
 	require.ErrorContains(t, err, "cache data is unavailable")
 }
 
-func TestBudgetedColumnWindowRejectsMismatchedChunkRowsAndReleasesFailedSpill(t *testing.T) {
+func TestBudgetedColumnWindowReleasesFailedSpill(t *testing.T) {
 	ctx := context.Background()
 	fs, err := fileservice.NewMemoryFS(defines.SharedFileServiceName, fileservice.DisabledCacheConfig, nil)
 	require.NoError(t, err)
 	defer fs.Close(ctx)
-	chunked := twoChunkTestColumn(t, types.T_int64.ToType())
-	require.NoError(t, fs.Write(ctx, fileservice.IOVector{
-		FilePath: "wrong-rows", Entries: []fileservice.IOEntry{{Data: chunked, Size: int64(len(chunked))}},
-	}))
-	ext := NewExtent(compress.Lz4Chunked, 0, uint32(len(chunked)), uint32(len(chunked)))
-	err = forEachBlockWindowPart(ctx, "wrong-rows", ext, 3, 0, 2, 1024,
-		fileservice.SkipAllCache, fs, nil, func(*blockWindowPart) (bool, error) {
-			t.Fatal("a mismatched chunk must not reach the visitor")
-			return false, nil
-		})
-	require.ErrorContains(t, err, "row count mismatch")
-
 	legacy := []byte("legacy")
 	require.NoError(t, fs.Write(ctx, fileservice.IOVector{
 		FilePath: "short-legacy", Entries: []fileservice.IOEntry{{Data: legacy, Size: int64(len(legacy))}},
@@ -154,27 +141,17 @@ func TestBudgetedColumnWindowRejectsMismatchedChunkRowsAndReleasesFailedSpill(t 
 		spill = &testColumnWindowSpill{File: file}
 		return spill, nil
 	}
-	ext = NewExtent(compress.None, 0, uint32(len(legacy)), uint32(len(legacy)+1))
-	err = forEachBlockWindowPart(ctx, "short-legacy", ext, 1, 0, 1, 1,
-		fileservice.SkipAllCache, fs, factory, func(*blockWindowPart) (bool, error) {
-			t.Fatal("a short stream must not reach the visitor")
-			return false, nil
-		})
+	ext := NewExtent(compress.None, 0, uint32(len(legacy)), uint32(len(legacy)+1))
+	_, _, err = readBudgetedColumnWindow(ctx, "short-legacy", ext, 0, []uint64{0}, 1,
+		fileservice.SkipAllCache, fs, nil, factory)
 	require.ErrorContains(t, err, "decoded size mismatch")
 	require.NotNil(t, spill)
 	require.True(t, spill.closed)
 }
 
-func TestBudgetedColumnWindowRejectsMixedPayloadTypesAndCostOverrun(t *testing.T) {
+func TestCachedColumnCostRangeRejectsOverrun(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
-	dst := vector.NewVec(types.T_int64.ToType())
-	require.NoError(t, vector.AppendFixed(dst, int64(7), false, mp))
-	part := vector.NewVec(types.T_int32.ToType())
-	require.NoError(t, vector.AppendFixed(part, int32(8), false, mp))
-	require.ErrorContains(t, appendBlockWindowVector(&dst, part, mp), "type mismatch")
-	dst.Free(mp)
-
 	source := vector.NewVec(types.T_int64.ToType())
 	require.NoError(t, vector.AppendFixed(source, int64(1), false, mp))
 	encoded := marshalLegacyTestColumn(t, source)
@@ -183,44 +160,4 @@ func TestBudgetedColumnWindowRejectsMixedPayloadTypesAndCostOverrun(t *testing.T
 	require.ErrorContains(t, addCachedColumnWindowCosts(data, 1, make([]uint64, 1)), "out of range")
 	data.Release()
 	require.Zero(t, mp.CurrNB())
-}
-
-func TestChunkedWindowPropagatesEachReadAndHeaderFailure(t *testing.T) {
-	ctx := context.Background()
-	fs, err := fileservice.NewMemoryFS(defines.SharedFileServiceName, fileservice.DisabledCacheConfig, nil)
-	require.NoError(t, err)
-	defer fs.Close(ctx)
-	encoded := twoChunkTestColumn(t, types.T_int64.ToType())
-	require.NoError(t, fs.Write(ctx, fileservice.IOVector{
-		FilePath: "chunked-read-stages", Entries: []fileservice.IOEntry{{Data: encoded, Size: int64(len(encoded))}},
-	}))
-	ext := NewExtent(compress.Lz4Chunked, 0, uint32(len(encoded)), uint32(len(encoded)))
-	sentinel := errors.New("chunked column read failed")
-	for failAt := int32(1); failAt <= 4; failAt++ {
-		t.Run(string(rune('0'+failAt)), func(t *testing.T) {
-			failing := &countingColumnFS{FileService: fs, failAt: failAt, failErr: sentinel}
-			visits := 0
-			err := forEachBlockWindowPart(ctx, "chunked-read-stages", ext, 2, 0, 2, 1024,
-				fileservice.SkipAllCache, failing, nil, func(*blockWindowPart) (bool, error) {
-					visits++
-					return false, nil
-				})
-			require.ErrorIs(t, err, sentinel)
-			require.Equal(t, failAt, failing.reads.Load())
-			require.Equal(t, max(0, int(failAt)-3), visits,
-				"only fully decoded earlier chunks may reach the visitor")
-		})
-	}
-
-	bad := append([]byte(nil), encoded...)
-	binary.LittleEndian.PutUint32(bad[8:12], 3)
-	require.NoError(t, fs.Write(ctx, fileservice.IOVector{
-		FilePath: "chunked-bad-header", Entries: []fileservice.IOEntry{{Data: bad, Size: int64(len(bad))}},
-	}))
-	err = forEachBlockWindowPart(ctx, "chunked-bad-header", ext, 2, 0, 2, 1024,
-		fileservice.SkipAllCache, fs, nil, func(*blockWindowPart) (bool, error) {
-			t.Fatal("malformed metadata must not materialize a chunk")
-			return false, nil
-		})
-	require.ErrorContains(t, err, "row count mismatch")
 }
