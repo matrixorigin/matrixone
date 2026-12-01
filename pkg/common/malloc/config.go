@@ -47,8 +47,9 @@ type Config struct {
 	MpoolProfiling *bool `toml:"mpool-profiling"`
 
 	// MpoolFullStackFraction captures a full stack for roughly 1/N ordinary
-	// profiled MPool allocations. Unattributed allocations still count in
-	// "| stack omitted |". Unset, 0 and 1 select full attribution.
+	// profiled MPool allocations. An omitted service setting uses the default
+	// fraction of 10; set it to 1 for full stack attribution. Allocations without
+	// a captured stack still count in "| stack omitted |".
 	MpoolFullStackFraction *uint32 `toml:"mpool-full-stack-fraction"`
 }
 
