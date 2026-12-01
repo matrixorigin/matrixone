@@ -194,7 +194,8 @@ func constructCreateTableSQLWithFormat(
 			}
 			typeStr = strings.ToLower(typeStr[:prefix]) + typeStr[prefix:]
 		} else {
-			typeStr = strings.ToLower(typeStr)
+			// The legacy DUMP fingerprint also lowercases SET member labels.
+			typeStr = sqlcompat.ToLower(typeStr)
 		}
 		fmt.Fprintf(buf, "  %s %s", sqlquote.Ident(colNameOrigin), typeStr)
 		if !legacySchemaHash {
