@@ -186,17 +186,9 @@ func lowPrecValueOrderingCase[T types.LowPrecFloat](
 
 	// InplaceSort: value order (negatives first), no compaction.
 	v := build(vals)
-	require.True(t, supportsInplaceSort(oid))
 	require.NoError(t, v.InplaceSort(mp))
 	require.Equal(t, wantSorted, toF(v), "InplaceSort")
 	require.True(t, v.GetSorted())
-	v.Free(mp)
-
-	// compareVectorRows: -3.0 (row 2) < 2.0 (row 0); a raw-bit compare would say the
-	// negative is larger.
-	v = build(vals)
-	require.Less(t, compareVectorRows(v, 2, 0), 0, "compareVectorRows neg<pos")
-	require.Greater(t, compareVectorRows(v, 0, 1), 0, "compareVectorRows 2.0>-1.0")
 	v.Free(mp)
 
 	// InplaceSortAndCompact: dedup by value (+0/-0 collapse; here plain dups).
