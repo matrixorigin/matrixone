@@ -236,6 +236,41 @@ func TestOpaqueValueSizeAppendBuildConsistency(t *testing.T) {
 	require.ErrorContains(t, err, "cannot cast BIT(65) to json")
 }
 
+func TestOpaqueValueEncoderConstantAndNullableRows(t *testing.T) {
+	mp := mpool.MustNewZero()
+	bitType := types.New(types.T_bit, 9, 0)
+	constBit, err := vector.NewConstFixed(bitType, ^uint64(0), 4, mp)
+	require.NoError(t, err)
+	defer constBit.Free(mp)
+	bitEncoder, ok := NewOpaqueValueEncoder(nil, constBit)
+	require.True(t, ok)
+	encoded, err := bitEncoder.Append(nil, 0)
+	require.NoError(t, err)
+	require.Equal(t, `"base64:type16:Af8="`, types.DecodeJson(encoded).String())
+	size, err := bitEncoder.Size(0)
+	require.NoError(t, err)
+	require.Len(t, encoded, size)
+
+	invalid := vector.NewVec(types.New(types.T_bit, 65, 0), mp)
+	defer invalid.Free(mp)
+	require.NoError(t, vector.AppendFixed(invalid, uint64(0), true, mp))
+	require.NoError(t, vector.AppendFixed(invalid, uint64(1), false, mp))
+	encoder, ok := NewOpaqueValueEncoder(nil, invalid)
+	require.True(t, ok)
+	size, err = encoder.Size(0)
+	require.NoError(t, err)
+	require.Equal(t, 2, size)
+	encoded, err = encoder.Append(nil, 0)
+	require.NoError(t, err)
+	require.True(t, types.DecodeJson(encoded).IsNull())
+	_, err = encoder.Size(1)
+	require.ErrorContains(t, err, "cannot cast BIT(65) to json")
+	prefix := []byte("prefix")
+	encoded, err = encoder.Append(prefix, 1)
+	require.ErrorContains(t, err, "cannot cast BIT(65) to json")
+	require.Equal(t, prefix, encoded)
+}
+
 func TestFromVectorGeometryAndNull(t *testing.T) {
 	mp := mpool.MustNewZero()
 	geometry := vector.NewVec(types.T_geometry.ToType(), mp)

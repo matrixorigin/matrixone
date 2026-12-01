@@ -105,14 +105,16 @@ func (exec *jsonArrayAggExec) BatchFill(offset int, groups []uint64, vectors []*
 	if exec.allocation != nil {
 		return exec.batchFillAccounted(offset, groups, vectors)
 	}
+	if len(groups) == 0 {
+		return nil
+	}
+	buildValue := jsonAggregateValueBuilder(vectors[0], exec.timeZone)
+	stride := jsonAggregateRowStride(vectors[0])
 	for i, grp := range groups {
 		if grp == GroupNotMatched {
 			continue
 		}
-		row := offset + i
-		if vectors[0].IsConst() {
-			row = 0
-		}
+		row := (offset + i) * stride
 		var (
 			val bytejson.ByteJson
 			err error
@@ -129,7 +131,7 @@ func (exec *jsonArrayAggExec) BatchFill(offset int, groups []uint64, vectors []*
 					continue
 				}
 			}
-			val, err = buildJSONArrayValueByteJson(vectors[0], uint64(row), exec.timeZone)
+			val, err = buildValue(uint64(row))
 			if err != nil {
 				return err
 			}
@@ -311,19 +313,18 @@ func (exec *jsonObjectAggExec) BatchFill(offset int, groups []uint64, vectors []
 	if exec.allocation != nil {
 		return exec.batchFillAccounted(offset, groups, vectors)
 	}
+	if len(groups) == 0 {
+		return nil
+	}
+	buildValue := jsonAggregateValueBuilder(vectors[1], exec.timeZone)
+	keyStride := jsonAggregateRowStride(vectors[0])
+	valueStride := jsonAggregateRowStride(vectors[1])
 	for i, grp := range groups {
 		if grp == GroupNotMatched {
 			continue
 		}
 		row := offset + i
-		keyRow := row
-		valRow := row
-		if vectors[0].IsConst() {
-			keyRow = 0
-		}
-		if vectors[1].IsConst() {
-			valRow = 0
-		}
+		keyRow, valRow := row*keyStride, row*valueStride
 		if vectors[0].IsNull(uint64(keyRow)) {
 			return moerr.NewInvalidInputNoCtx("json_objectagg key cannot be NULL")
 		}
@@ -342,7 +343,7 @@ func (exec *jsonObjectAggExec) BatchFill(offset int, groups []uint64, vectors []
 		}
 		val := bytejson.Null
 		if !vectors[1].IsNull(uint64(valRow)) {
-			val, err = buildValueByteJsonWithLocation(vectors[1], uint64(valRow), exec.timeZone)
+			val, err = buildValue(uint64(valRow))
 			if err != nil {
 				return err
 			}
@@ -756,6 +757,53 @@ func appendJSONArray[T types.ArrayElement](
 	return dst, nil
 }
 
+func jsonAggregateValueEncoder(vec *vector.Vector, loc *time.Location, array bool) jsonvalue.OpaqueValueEncoder {
+	if encoder, ok := jsonvalue.NewOpaqueValueEncoder(context.Background(), vec); ok {
+		return encoder
+	}
+	if array {
+		return jsonvalue.OpaqueValueEncoder{
+			Size: func(row int) (int, error) {
+				return jsonArrayAggregateValueSize(vec, uint64(row), loc)
+			},
+			Append: func(dst []byte, row int) ([]byte, error) {
+				return appendJSONArrayAggregateValue(dst, vec, uint64(row), loc)
+			},
+		}
+	}
+	return jsonvalue.OpaqueValueEncoder{
+		Size: func(row int) (int, error) {
+			return jsonAggregateValueSize(vec, uint64(row), loc)
+		},
+		Append: func(dst []byte, row int) ([]byte, error) {
+			return appendJSONAggregateValue(dst, vec, uint64(row), loc)
+		},
+	}
+}
+
+func jsonAggregateValueBuilder(vec *vector.Vector, loc *time.Location) func(uint64) (bytejson.ByteJson, error) {
+	if encoder, ok := jsonvalue.NewOpaqueValueEncoder(context.Background(), vec); ok {
+		return func(row uint64) (bytejson.ByteJson, error) {
+			data, err := encoder.Append(nil, int(row))
+			if err != nil {
+				return bytejson.ByteJson{}, err
+			}
+			return types.DecodeJson(data), nil
+		}
+	}
+	return func(row uint64) (bytejson.ByteJson, error) {
+		return buildValueByteJsonWithLocation(vec, row, loc)
+	}
+}
+
+// jsonAggregateRowStride maps a constant vector's logical rows to row zero.
+func jsonAggregateRowStride(vec *vector.Vector) int {
+	if vec.IsConst() {
+		return 0
+	}
+	return 1
+}
+
 func (exec *jsonArrayAggExec) batchFillAccounted(
 	offset int,
 	groups []uint64,
@@ -764,15 +812,14 @@ func (exec *jsonArrayAggExec) batchFillAccounted(
 	if len(vectors) != 1 {
 		return mpool.ErrAllocationAccountInvalid
 	}
+	encoder := jsonAggregateValueEncoder(vectors[0], exec.timeZone, true)
+	stride := jsonAggregateRowStride(vectors[0])
 	for i, group := range groups {
 		if group == GroupNotMatched {
 			continue
 		}
-		row := offset + i
-		if vectors[0].IsConst() {
-			row = 0
-		}
-		valueSize, err := jsonArrayAggregateValueSize(vectors[0], uint64(row), exec.timeZone)
+		row := (offset + i) * stride
+		valueSize, err := encoder.Size(row)
 		if err != nil {
 			return err
 		}
@@ -788,7 +835,7 @@ func (exec *jsonArrayAggExec) batchFillAccounted(
 		payload := key[header : header+5]
 		payload[0] = 1
 		binary.NativeEndian.PutUint32(payload[1:], uint32(valueSize))
-		payload, err = appendJSONArrayAggregateValue(payload, vectors[0], uint64(row), exec.timeZone)
+		payload, err = encoder.Append(payload, row)
 		if err != nil {
 			return err
 		}
@@ -807,18 +854,15 @@ func (exec *jsonObjectAggExec) batchFillAccounted(
 	if len(vectors) != 2 {
 		return mpool.ErrAllocationAccountInvalid
 	}
+	encoder := jsonAggregateValueEncoder(vectors[1], exec.timeZone, false)
+	keyStride := jsonAggregateRowStride(vectors[0])
+	valueStride := jsonAggregateRowStride(vectors[1])
 	for i, group := range groups {
 		if group == GroupNotMatched {
 			continue
 		}
 		logicalRow := offset + i
-		keyRow, valueRow := logicalRow, logicalRow
-		if vectors[0].IsConst() {
-			keyRow = 0
-		}
-		if vectors[1].IsConst() {
-			valueRow = 0
-		}
+		keyRow, valueRow := logicalRow*keyStride, logicalRow*valueStride
 		if vectors[0].IsNull(uint64(keyRow)) {
 			return moerr.NewInvalidInputNoCtx("json_objectagg key cannot be NULL")
 		}
@@ -826,7 +870,7 @@ func (exec *jsonObjectAggExec) batchFillAccounted(
 		if err != nil {
 			return err
 		}
-		valueSize, err := jsonAggregateValueSize(vectors[1], uint64(valueRow), exec.timeZone)
+		valueSize, err := encoder.Size(valueRow)
 		if err != nil {
 			return err
 		}
@@ -845,7 +889,7 @@ func (exec *jsonObjectAggExec) batchFillAccounted(
 		payload = payload[:valueHeader+5]
 		payload[valueHeader] = 1
 		binary.NativeEndian.PutUint32(payload[valueHeader+1:], uint32(valueSize))
-		payload, err = appendJSONAggregateValue(payload, vectors[1], uint64(valueRow), exec.timeZone)
+		payload, err = encoder.Append(payload, valueRow)
 		if err != nil {
 			return err
 		}
