@@ -27,7 +27,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/compute"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/require"
@@ -47,7 +46,7 @@ func zonemapLowPrecCase[T types.LowPrecFloat](t *testing.T, oid types.T, from fu
 	require.InDelta(t, float32(-3.0), zm.GetMin().(T).ToFloat32(), 1e-6)
 	require.InDelta(t, float32(2.0), zm.GetMax().(T).ToFloat32(), 1e-6)
 
-	// Contains (via compute.Compare) is value-aware: -1.0 is inside [-3,2], the bounds
+	// Contains (via types.CompareRaw) is value-aware: -1.0 is inside [-3,2], the bounds
 	// are inclusive, and 6.0 is outside.
 	require.True(t, zm.Contains(from(-1.0)))
 	require.True(t, zm.Contains(from(-3.0)))
@@ -138,7 +137,7 @@ func TestTruncatedOverlap(t *testing.T) {
 	}
 
 	// Overlapped!
-	require.Positive(t, compute.CompareGeneric(zm1.GetMax(), zm2.GetMin(), types.T_varchar))
+	require.Positive(t, types.CompareValue(zm1.GetMax(), zm2.GetMin()))
 	require.True(t, zm1.FastIntersect(zm2))
 
 	// Not overlapped!

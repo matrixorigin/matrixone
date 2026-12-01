@@ -15,19 +15,22 @@
 package tables
 
 import (
+	"bytes"
+	"cmp"
+	"slices"
+
 	"github.com/cespare/xxhash/v2"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/compute"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"go.uber.org/zap"
 )
 
 var getDuplicatedRowIDNABlkFunctions = map[types.T]any{
-	types.T_bool:       getDuplicateRowIDNABlkFuncFactory(compute.CompareBool),
+	types.T_bool:       getDuplicateRowIDNABlkFuncFactory(types.BoolAscCompare),
 	types.T_bit:        getDuplicatedRowIDNABlkOrderedFunc[uint64],
 	types.T_int8:       getDuplicatedRowIDNABlkOrderedFunc[int8],
 	types.T_int16:      getDuplicatedRowIDNABlkOrderedFunc[int16],
@@ -67,24 +70,24 @@ var getDuplicatedRowIDNABlkFunctions = map[types.T]any{
 }
 
 var getRowIDAlkFunctions = map[types.T]any{
-	types.T_bool:       getDuplicatedRowIDABlkFuncFactory(compute.CompareBool),
-	types.T_bit:        getDuplicatedRowIDABlkFuncFactory(compute.CompareOrdered[uint64]),
-	types.T_int8:       getDuplicatedRowIDABlkFuncFactory(compute.CompareOrdered[int8]),
-	types.T_int16:      getDuplicatedRowIDABlkFuncFactory(compute.CompareOrdered[int16]),
-	types.T_int32:      getDuplicatedRowIDABlkFuncFactory(compute.CompareOrdered[int32]),
-	types.T_int64:      getDuplicatedRowIDABlkFuncFactory(compute.CompareOrdered[int64]),
-	types.T_uint8:      getDuplicatedRowIDABlkFuncFactory(compute.CompareOrdered[uint8]),
-	types.T_uint16:     getDuplicatedRowIDABlkFuncFactory(compute.CompareOrdered[uint16]),
-	types.T_uint32:     getDuplicatedRowIDABlkFuncFactory(compute.CompareOrdered[uint32]),
-	types.T_uint64:     getDuplicatedRowIDABlkFuncFactory(compute.CompareOrdered[uint64]),
-	types.T_float32:    getDuplicatedRowIDABlkFuncFactory(compute.CompareOrdered[float32]),
-	types.T_float64:    getDuplicatedRowIDABlkFuncFactory(compute.CompareOrdered[float64]),
-	types.T_timestamp:  getDuplicatedRowIDABlkFuncFactory(compute.CompareOrdered[types.Timestamp]),
-	types.T_date:       getDuplicatedRowIDABlkFuncFactory(compute.CompareOrdered[types.Date]),
-	types.T_time:       getDuplicatedRowIDABlkFuncFactory(compute.CompareOrdered[types.Time]),
-	types.T_datetime:   getDuplicatedRowIDABlkFuncFactory(compute.CompareOrdered[types.Datetime]),
-	types.T_enum:       getDuplicatedRowIDABlkFuncFactory(compute.CompareOrdered[types.Enum]),
-	types.T_year:       getDuplicatedRowIDABlkFuncFactory(compute.CompareOrdered[types.MoYear]),
+	types.T_bool:       getDuplicatedRowIDABlkFuncFactory(types.BoolAscCompare),
+	types.T_bit:        getDuplicatedRowIDABlkFuncFactory(cmp.Compare[uint64]),
+	types.T_int8:       getDuplicatedRowIDABlkFuncFactory(cmp.Compare[int8]),
+	types.T_int16:      getDuplicatedRowIDABlkFuncFactory(cmp.Compare[int16]),
+	types.T_int32:      getDuplicatedRowIDABlkFuncFactory(cmp.Compare[int32]),
+	types.T_int64:      getDuplicatedRowIDABlkFuncFactory(cmp.Compare[int64]),
+	types.T_uint8:      getDuplicatedRowIDABlkFuncFactory(cmp.Compare[uint8]),
+	types.T_uint16:     getDuplicatedRowIDABlkFuncFactory(cmp.Compare[uint16]),
+	types.T_uint32:     getDuplicatedRowIDABlkFuncFactory(cmp.Compare[uint32]),
+	types.T_uint64:     getDuplicatedRowIDABlkFuncFactory(cmp.Compare[uint64]),
+	types.T_float32:    getDuplicatedRowIDABlkFuncFactory(cmp.Compare[float32]),
+	types.T_float64:    getDuplicatedRowIDABlkFuncFactory(cmp.Compare[float64]),
+	types.T_timestamp:  getDuplicatedRowIDABlkFuncFactory(cmp.Compare[types.Timestamp]),
+	types.T_date:       getDuplicatedRowIDABlkFuncFactory(cmp.Compare[types.Date]),
+	types.T_time:       getDuplicatedRowIDABlkFuncFactory(cmp.Compare[types.Time]),
+	types.T_datetime:   getDuplicatedRowIDABlkFuncFactory(cmp.Compare[types.Datetime]),
+	types.T_enum:       getDuplicatedRowIDABlkFuncFactory(cmp.Compare[types.Enum]),
+	types.T_year:       getDuplicatedRowIDABlkFuncFactory(cmp.Compare[types.MoYear]),
 	types.T_decimal64:  getDuplicatedRowIDABlkFuncFactory(types.CompareDecimal64),
 	types.T_decimal128: getDuplicatedRowIDABlkFuncFactory(types.CompareDecimal128),
 	types.T_decimal256: getDuplicatedRowIDABlkFuncFactory(types.CompareDecimal256),
@@ -230,12 +233,7 @@ func getDuplicateRowIDNABlkFuncFactory[T any](comp func(T, T) int) func(args ...
 			if !rowIDs.IsNull(uint64(row)) {
 				return
 			}
-			if offset, existed := compute.GetOffsetWithFunc(
-				vs,
-				v,
-				comp,
-				nil,
-			); existed {
+			if offset, existed := vector.SearchSortedFunc(vs, v, comp); existed {
 				rowID := objectio.NewRowid(&blkID, uint32(offset))
 				containers.UpdateValue(rowIDs, uint32(row), rowID, false, rowIDs.MPool())
 			}
@@ -253,12 +251,7 @@ func containsNABlkFuncFactory[T any](comp func(T, T) int) func(args ...any) func
 			if rowIDs.IsNull(uint64(row)) {
 				return
 			}
-			if _, existed := compute.GetOffsetWithFunc(
-				vs,
-				v,
-				comp,
-				nil,
-			); existed {
+			if _, existed := vector.SearchSortedFunc(vs, v, comp); existed {
 				return containers.MarkNull(rowIDs, uint32(row))
 			}
 			return
@@ -268,16 +261,16 @@ func containsNABlkFuncFactory[T any](comp func(T, T) int) func(args ...any) func
 
 func getDuplicatedRowIDsNABlkBytesFunc(args ...any) func([]byte, bool, int) error {
 	vec, rowIDs, blkID := parseNAGetDuplicatedArgs(args...)
+	col, area := vector.MustVarlenaRawData(vec)
+	compare := func(val types.Varlena, key []byte) int {
+		return bytes.Compare(val.GetByteSlice(area), key)
+	}
 	return func(v []byte, _ bool, row int) (err error) {
 		// logutil.Infof("row=%d,v=%v", row, v)
 		if !rowIDs.IsNull(uint64(row)) {
 			return
 		}
-		if offset, existed := compute.GetOffsetOfBytes(
-			vec,
-			v,
-			nil,
-		); existed {
+		if offset, existed := vector.SearchSortedFunc(col, v, compare); existed {
 			rowID := objectio.NewRowid(&blkID, uint32(offset))
 			containers.UpdateValue(rowIDs, uint32(row), rowID, false, rowIDs.MPool())
 		}
@@ -293,11 +286,7 @@ func getDuplicatedRowIDNABlkOrderedFunc[T types.OrderedT](args ...any) func(T, b
 		if !rowIDs.IsNull(uint64(row)) {
 			return
 		}
-		if offset, existed := compute.GetOffsetOfOrdered(
-			vs,
-			v,
-			nil,
-		); existed {
+		if offset, existed := slices.BinarySearch(vs, v); existed {
 			rowID := objectio.NewRowid(&blkID, uint32(offset))
 			containers.UpdateValue(rowIDs, uint32(row), rowID, false, rowIDs.MPool())
 		}
@@ -396,7 +385,7 @@ func getDuplicatedRowIDABlkBytesFunc(args ...any) func([]byte, bool, int) error 
 				if !vec.IsNull(uint64(pos - 1)) {
 					value = data.GetBytesAt(pos - 1)
 				}
-				if compute.CompareBytes(v1, value) != 0 {
+				if !bytes.Equal(v1, value) {
 					continue
 				}
 				if err := visitMatch(pos - 1); err != nil {
@@ -413,7 +402,7 @@ func getDuplicatedRowIDABlkBytesFunc(args ...any) func([]byte, bool, int) error 
 			if !vec.IsNull(uint64(row)) {
 				value = data.GetBytesAt(row)
 			}
-			if compute.CompareBytes(v1, value) != 0 {
+			if !bytes.Equal(v1, value) {
 				continue
 			}
 			if err := visitMatch(row); err != nil {
@@ -510,12 +499,7 @@ func containsABlkFuncFactory[T types.FixedSizeT](comp func(T, T) int) func(args 
 					abortVec = nil
 				}
 			}()
-			if row, existed := compute.GetOffsetWithFunc(
-				vs,
-				v1,
-				comp,
-				nil,
-			); existed {
+			if row, existed := vector.SearchSortedFunc(vs, v1, comp); existed {
 				if tsVec == nil {
 					var err error
 					tsVec, abortVec, err = scanFn(0)

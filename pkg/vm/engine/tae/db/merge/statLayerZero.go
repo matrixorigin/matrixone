@@ -26,7 +26,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/compute"
 )
 
 var (
@@ -285,11 +284,11 @@ func GatherLayerZeroMergeTasks(ctx context.Context,
 		typ := objList[0].SortKeyZoneMap().GetType()
 		scale := objList[0].SortKeyZoneMap().GetScale()
 		if typ != types.T_any {
+			compare := types.RawComparator(typ)
 			slices.SortFunc(objList, func(a, b *objectio.ObjectStats) int {
-				return compute.Compare(
+				return compare(
 					a.SortKeyZoneMap().GetMinBuf(),
 					b.SortKeyZoneMap().GetMinBuf(),
-					typ,
 					scale,
 					scale,
 				)
