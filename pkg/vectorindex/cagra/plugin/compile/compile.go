@@ -12,37 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package compile implements the CAGRA plugin's compile-layer (DDL) hooks.
-// See pkg/vectorindex/ivfpq/plugin/compile for the canonical template.
-//
-// Lifted from:
-//   - pkg/sql/compile/ddl_index_algo.go:732 (handleVectorCagraIndex)
-//   - pkg/sql/compile/util.go:666,688      (gen{Delete,Build}CagraIndex)
+// Package compile implements the CAGRA index's DDL hooks.
 package compile
 
 import (
-	"encoding/json"
-	"fmt"
-	"strings"
-
-	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	compileplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/compile"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/cache"
 	cagraruntime "github.com/matrixorigin/matrixone/pkg/vectorindex/cagra/plugin/runtime"
+	cuvscdc "github.com/matrixorigin/matrixone/pkg/vectorindex/cuvs"
+	cuvscompile "github.com/matrixorigin/matrixone/pkg/vectorindex/cuvs/compile"
 )
-
-// insertIntoCagraIndexTableFormat is the SQL template used to populate the
-// CAGRA index storage table. Lifted from pkg/sql/compile/util.go:122.
-// The %s placeholders are pre-quoted/escaped via pkg/common/sqlquote: the
-// source table and alias are quoted identifiers, params + config are escaped
-// string literals, and the pk / part are quoted column references.
-const insertIntoCagraIndexTableFormat = "SELECT f.* from %s AS %s CROSS APPLY cagra_create(%s, %s, %s, %s) AS f;"
 
 // actionCagraReindex mirrors idxcron.Action_*. Inlined to avoid an
 // import cycle through pkg/vectorindex/idxcron. Stays in lock-step with
@@ -55,53 +38,36 @@ var _ compileplugin.Hooks = Hooks{}
 // Hooks implements plugin/compile.Hooks for CAGRA.
 type Hooks struct{}
 
-// HandleCreateIndex is lifted from Scope.handleVectorCagraIndex
-// (pkg/sql/compile/ddl_index_algo.go:732).
-//
-// The sync-vs-async branch is driven by the index's `async`
-// IndexAlgoParam (catalog.IndexParamAsync). Default (key missing or
-// "false"): forceSync=true — cagra_create runs inline in the user's
-// CREATE INDEX txn before the CDC task is registered. Explicit
-// async="true": forceSync=false — the build SQL is stashed as
-// ConsumerInfo.InitSQL and runs at the first CDC iteration.
+const threadsBuildVar = "cagra_threads_build"
+
+// HandleCreateIndex builds inline by default. ASYNC defers the initial build
+// to the CDC job's source snapshot.
 func (h Hooks) HandleCreateIndex(ctx compileplugin.CompileContext, indexDefs map[string]*plan.IndexDef) error {
-	metaDef, ok := indexDefs[catalog.Cagra_TblType_Metadata]
-	if !ok || metaDef == nil {
-		return h.handleCreate(ctx, indexDefs, true)
-	}
-	async, err := catalog.IndexParamAsync(metaDef.IndexAlgoParams)
+	async, err := catalog.IndexParamAsync(indexDefs[catalog.Cagra_TblType_Metadata].GetIndexAlgoParams())
 	if err != nil {
 		return err
 	}
-	return h.handleCreate(ctx, indexDefs, !async)
+	return h.handleCreate(ctx, indexDefs, !async, false)
 }
 
-// HandleReindex runs the same code path as create, but honors
-// forceSync. The idxcron background reindex executor passes
-// forceSync=true so the build happens synchronously inside the txn
-// before the CDC task picks up forward changes. Mirrors IVF-FLAT.
+// HandleReindex uses the shared build path. An inline rebuild publishes the
+// replacement model before handing off forward changes to CDC.
 func (h Hooks) HandleReindex(ctx compileplugin.CompileContext, indexDefs map[string]*plan.IndexDef, forceSync bool, _ bool) error {
-	return h.handleCreate(ctx, indexDefs, forceSync)
+	return h.handleCreate(ctx, indexDefs, forceSync, true)
 }
 
-// RestoreInitSQL returns the CDC InitSQL that rebuilds the CAGRA index from the
-// cloned rows during restore — run post-commit by the CDC's first iteration
-// (ProcessInitSQL), so it sees the committed clone and re-arms the CDC at the
-// post-clone watermark. See Scope.RestoreTable.
-func (Hooks) RestoreInitSQL(ctx compileplugin.CompileContext, indexDefs map[string]*plan.IndexDef) (bool, string, error) {
-	metaDef, ok := indexDefs[catalog.Cagra_TblType_Metadata]
-	if !ok {
-		return false, "", moerr.NewInternalErrorNoCtx("cagra_meta index definition not found")
-	}
-	return true, fmt.Sprintf("ALTER TABLE `%s`.`%s` ALTER REINDEX `%s` cagra FORCE_SYNC",
-		ctx.QryDatabase(), ctx.OriginalTableDef().Name, metaDef.IndexName), nil
+func (Hooks) RequiresSyncReindex(table *plan.TableDef, index *plan.IndexDef, oldParams, newParams map[string]string) bool {
+	return cuvscdc.ReindexChangesStorageType(table, index, oldParams[catalog.Quantization], newParams[catalog.Quantization])
 }
 
-// handleCreate is the shared body for HandleCreateIndex and
-// HandleReindex. forceSync controls whether cagra_create runs inside
-// the current txn (true — background reindex) or is deferred to the
-// CDC pipeline via InitSQL (false — the always-async default path).
-func (Hooks) handleCreate(ctx compileplugin.CompileContext, indexDefs map[string]*plan.IndexDef, forceSync bool) error {
+// RestoreInitSQL is bypassed for full-source initializers.
+func (Hooks) RestoreInitSQL(compileplugin.CompileContext, map[string]*plan.IndexDef) (bool, string, error) {
+	return false, "", nil
+}
+
+// handleCreate runs the build in the current transaction if forceSync is set.
+// Otherwise ISCP builds it from a committed snapshot.
+func (h Hooks) handleCreate(ctx compileplugin.CompileContext, indexDefs map[string]*plan.IndexDef, forceSync, reindex bool) error {
 	logutil.Infof("[plugin] cagra handleCreate: isFrontend=%v forceSync=%v defs=%d", ctx.IsFrontend(), forceSync, len(indexDefs))
 	// Gate the experimental flag check on frontend context only. The
 	// flag was enforced at the original CREATE INDEX time; re-entry
@@ -120,12 +86,12 @@ func (Hooks) handleCreate(ctx compileplugin.CompileContext, indexDefs map[string
 	if len(indexDefs) != 2 {
 		return moerr.NewInternalErrorNoCtx("invalid cagra index table definition")
 	}
-	metaDef, ok := indexDefs[catalog.Cagra_TblType_Metadata]
-	if !ok {
+	metaDef := indexDefs[catalog.Cagra_TblType_Metadata]
+	if metaDef == nil {
 		return moerr.NewInternalErrorNoCtx("cagra_meta index definition not found")
 	}
-	storageDef, ok := indexDefs[catalog.Cagra_TblType_Storage]
-	if !ok {
+	storageDef := indexDefs[catalog.Cagra_TblType_Storage]
+	if storageDef == nil {
 		return moerr.NewInternalErrorNoCtx("cagra_index index definition not found")
 	}
 	if len(metaDef.Parts) != 1 {
@@ -148,62 +114,49 @@ func (Hooks) handleCreate(ctx compileplugin.CompileContext, indexDefs map[string
 		return nil
 	}
 
-	cache.Cache.Remove(storageDef.IndexTableName)
-
-	sqls, err := genDeleteSQL(indexDefs, ctx.QryDatabase())
-	if err != nil {
-		return err
-	}
-	for _, sql := range sqls {
-		if err = ctx.RunSql(sql); err != nil {
+	if forceSync {
+		statements, err := h.SourceSnapshotInitSQL(ctx, indexDefs)
+		if err != nil {
 			return err
 		}
+		cache.Cache.RemoveCuvs(storageDef.IndexTableName)
+		if reindex {
+			if err := cuvscdc.ReplaceSnapshot(ctx.QryDatabase(), originalTableDef, storageDef, statements, ctx.RunSqlWithResult); err != nil {
+				return err
+			}
+		} else {
+			for _, sql := range statements {
+				if err := ctx.RunSql(sql); err != nil {
+					return err
+				}
+			}
+		}
 	}
-
-	buildSqls, err := genBuildSQL(ctx, indexDefs)
-	if err != nil {
+	db := ctx.QryDatabase()
+	if err := ctx.DropIndexCdcTask(originalTableDef, db, originalTableDef.Name, metaDef.IndexName); err != nil {
 		return err
 	}
 	sinkerType := ctx.SinkerTypeFromAlgo(catalog.MoIndexCagraAlgo.ToString())
-	indexName := metaDef.IndexName
-
-	if forceSync {
-		// Background reindex: build cagra_create synchronously inside
-		// the current txn so the new tag=0 model lands before
-		// subsequent steps observe the index. Then re-register the
-		// CDC task with startFromNow=true (CDC catches only forward
-		// changes; the build we just ran already produced tag=0).
-		for _, sql := range buildSqls {
-			if err = ctx.RunSql(sql); err != nil {
-				return err
-			}
-		}
-		if err = ctx.DropIndexCdcTask(originalTableDef, ctx.QryDatabase(),
-			originalTableDef.Name, indexName); err != nil {
-			return err
-		}
-		if err = ctx.CreateIndexCdcTask(ctx.QryDatabase(), originalTableDef.Name, originalTableDef.TblId,
-			indexName, sinkerType, true, "", originalTableDef); err != nil {
-			return err
-		}
-		return registerIdxcronUpdate(ctx, metaDef, ctx.QryDatabase(), originalTableDef)
-	}
-
-	// Always-async path (CREATE INDEX, foreground reindex): defer the
-	// cagra_create build to the CDC pipeline's ProcessInitSQL step.
-	// cuvs storage needs both tag=0 (model blob) and tag=1 (CDC
-	// events); CagraSync only writes tag=1, so we stash the build SQL
-	// as InitSQL — unlike HNSW which passes "" because HnswSync
-	// derives both layers from the event stream alone.
-	if err = ctx.DropIndexCdcTask(originalTableDef, ctx.QryDatabase(),
-		originalTableDef.Name, indexName); err != nil {
+	if err := ctx.CreateIndexSnapshotCdcTask(metaDef.IndexName, sinkerType, forceSync, h.SourceSnapshotBuildVars()); err != nil {
 		return err
 	}
-	if err = ctx.CreateIndexCdcTask(ctx.QryDatabase(), originalTableDef.Name, originalTableDef.TblId,
-		indexName, sinkerType, false, strings.Join(buildSqls, ";"), originalTableDef); err != nil {
+	if err := registerIdxcronUpdate(ctx, metaDef, db, originalTableDef); err != nil {
 		return err
 	}
-	return registerIdxcronUpdate(ctx, metaDef, ctx.QryDatabase(), originalTableDef)
+	if forceSync && reindex {
+		cache.Cache.RemoveCuvsOnCommit(ctx.TxnOperator(), storageDef.IndexTableName)
+	}
+	return nil
+}
+
+func (Hooks) SourceSnapshotBuildVars() []string {
+	return []string{threadsBuildVar, cuvscompile.GPUMultiSimulationVar}
+}
+
+// SourceSnapshotInitSQL replaces the complete model from a single source snapshot.
+func (Hooks) SourceSnapshotInitSQL(ctx compileplugin.SourceSnapshotContext, defs map[string]*plan.IndexDef) ([]string, error) {
+	return cuvscompile.SourceSnapshotSQL(ctx, catalog.MoIndexCagraAlgo, threadsBuildVar,
+		defs[catalog.Cagra_TblType_Metadata], defs[catalog.Cagra_TblType_Storage])
 }
 
 // registerIdxcronUpdate writes the cron task's frozen-metadata row into
@@ -263,9 +216,8 @@ func (Hooks) HandleDropIndex(_ compileplugin.CompileContext, defs map[string]*pl
 	logutil.Infof("[plugin] cagra HandleDropIndex: defs=%d", len(defs))
 	// Evict the cached search index so its GPU resources are freed NOW, rather
 	// than lingering until the 5-min VectorIndexCacheTTL housekeeping reaps it.
-	// Mirrors the create-side cache.Cache.Remove(storageDef.IndexTableName).
-	if storageDef, ok := defs[catalog.Cagra_TblType_Storage]; ok {
-		cache.Cache.Remove(storageDef.IndexTableName)
+	if storageDef := defs[catalog.Cagra_TblType_Storage]; storageDef != nil {
+		cache.Cache.RemoveCuvs(storageDef.IndexTableName)
 	}
 	return nil
 }
@@ -291,111 +243,8 @@ func (Hooks) IdxcronMetadata(ctx compileplugin.CompileContext) ([]byte, error) {
 		// reindex. The experimental flag is NOT captured either: the background
 		// reindex (IsFrontend=false) skips the experimental gate.
 		Capture: []string{
-			"cagra_threads_build",
+			threadsBuildVar,
 			"lower_case_table_names",
 		},
 	})
-}
-
-// genDeleteSQL is lifted from pkg/sql/compile/util.go:666.
-func genDeleteSQL(indexDefs map[string]*plan.IndexDef, qryDatabase string) ([]string, error) {
-	meta, ok := indexDefs[catalog.Cagra_TblType_Metadata]
-	if !ok {
-		return nil, moerr.NewInternalErrorNoCtx("cagra_meta index definition not found")
-	}
-	idx, ok := indexDefs[catalog.Cagra_TblType_Storage]
-	if !ok {
-		return nil, moerr.NewInternalErrorNoCtx("cagra_index index definition not found")
-	}
-	return []string{
-		fmt.Sprintf("DELETE FROM %s", sqlquote.QualifiedIdent(qryDatabase, meta.IndexTableName)),
-		fmt.Sprintf("DELETE FROM %s", sqlquote.QualifiedIdent(qryDatabase, idx.IndexTableName)),
-	}, nil
-}
-
-// genBuildSQL is lifted from pkg/sql/compile/util.go:688.
-func genBuildSQL(ctx compileplugin.CompileContext, indexDefs map[string]*plan.IndexDef) ([]string, error) {
-	originalTableDef := ctx.OriginalTableDef()
-	qryDatabase := ctx.QryDatabase()
-	const srcAlias = "src"
-	pkCol := originalTableDef.Pkey.PkeyColName
-
-	meta, ok := indexDefs[catalog.Cagra_TblType_Metadata]
-	if !ok {
-		return nil, moerr.NewInternalErrorNoCtx("cagra_meta index definition not found")
-	}
-	idx, ok := indexDefs[catalog.Cagra_TblType_Storage]
-	if !ok {
-		return nil, moerr.NewInternalErrorNoCtx("cagra_index index definition not found")
-	}
-
-	cfg := vectorindex.IndexTableConfig{
-		MetadataTable: meta.IndexTableName,
-		IndexTable:    idx.IndexTableName,
-		DbName:        qryDatabase,
-		SrcTable:      originalTableDef.Name,
-		PKey:          srcAlias + "." + pkCol,
-		KeyPart:       idx.Parts[0],
-	}
-
-	threads, err := ctx.ResolveVariable("cagra_threads_build", true, false)
-	if err != nil {
-		return nil, err
-	}
-	cfg.ThreadsBuild = threads.(int64)
-
-	// max_index_capacity now rides algo_params as a flat key (written at
-	// CREATE INDEX); cagra_create reads it from there.
-	gpusim, err := ctx.ResolveVariable("gpu_multi_simulation", true, false)
-	if err != nil {
-		return nil, err
-	}
-	cfg.GpuMultiSimulation = gpusim.(int64)
-
-	cfgbytes, err := json.Marshal(cfg)
-	if err != nil {
-		return nil, err
-	}
-
-	params := idx.IndexAlgoParams
-
-	// Quoted column references for the cagra_create CROSS APPLY args: `src`.`pk`
-	// and `src`.`vec`[, `src`.`inc`...]. Quoting via sqlquote keeps identifiers
-	// containing backticks or reserved words valid.
-	pkColExpr := sqlquote.QualifiedIdent(srcAlias, pkCol)
-	part := sqlquote.QualifiedIdent(srcAlias, idx.Parts[0]) + filterColumnsFromParams(params, srcAlias)
-
-	sql := fmt.Sprintf(insertIntoCagraIndexTableFormat,
-		sqlquote.QualifiedIdent(qryDatabase, originalTableDef.Name),
-		sqlquote.Ident(srcAlias),
-		sqlquote.String(params),
-		sqlquote.String(string(cfgbytes)),
-		pkColExpr,
-		part)
-	return []string{sql}, nil
-}
-
-// filterColumnsFromParams is lifted from pkg/sql/compile/util.go:640.
-func filterColumnsFromParams(indexAlgoParams, srcAlias string) string {
-	if len(indexAlgoParams) == 0 {
-		return ""
-	}
-	val, err := sonic.Get([]byte(indexAlgoParams), catalog.IncludedColumns)
-	if err != nil {
-		return ""
-	}
-	joined, err := val.StrictString()
-	if err != nil || len(joined) == 0 {
-		return ""
-	}
-	var sb strings.Builder
-	for _, name := range strings.Split(joined, ",") {
-		name = strings.TrimSpace(name)
-		if name == "" {
-			continue
-		}
-		sb.WriteString(", ")
-		sb.WriteString(sqlquote.QualifiedIdent(srcAlias, name))
-	}
-	return sb.String()
 }
