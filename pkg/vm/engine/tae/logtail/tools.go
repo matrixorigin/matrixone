@@ -28,11 +28,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 )
 
-func ToStringTemplate(vec containers.Vector, printN int, opts ...common.TypePrintOpt) string {
+func ToStringTemplate(vec *vector.Vector, printN int, opts ...common.TypePrintOpt) string {
 	var w bytes.Buffer
 	_, _ = w.WriteString(fmt.Sprintf("[%d]: ", vec.Length()))
 	if printN < 0 || printN > vec.Length() {
@@ -57,13 +56,13 @@ func ToStringTemplate(vec containers.Vector, printN int, opts ...common.TypePrin
 func makeRespBatchFromSchema(schema *catalog.Schema, mp *mpool.MPool) *batch.BatchWithDeletes {
 	bat := batch.NewBatchWithDeletes(0)
 
-	bat.AddVector(containers.MakeVector(types.T_Rowid.ToType(), mp))
-	bat.AddVector(containers.MakeVector(types.T_TS.ToType(), mp))
+	bat.AddVector(vector.NewVec(types.T_Rowid.ToType(), mp))
+	bat.AddVector(vector.NewVec(types.T_TS.ToType(), mp))
 	for _, def := range schema.ColDefs {
 		if def.Name == catalog.PhyAddrColumnName {
 			continue
 		}
-		bat.AddVector(containers.MakeVector(def.Type, mp))
+		bat.AddVector(vector.NewVec(def.Type, mp))
 	}
 	return bat
 }
@@ -81,7 +80,7 @@ func respAttrs(schema *catalog.Schema) []string {
 }
 
 // respVector returns column attr of bat, made by makeRespBatchFromSchema(schema).
-func respVector(bat *batch.BatchWithDeletes, schema *catalog.Schema, attr string) containers.Vector {
+func respVector(bat *batch.BatchWithDeletes, schema *catalog.Schema, attr string) *vector.Vector {
 	idx := schema.GetColIdx(attr)
 	if idx < 0 {
 		panic(fmt.Sprintf("schema %s has no column %s", schema.Name, attr))
@@ -122,7 +121,7 @@ func DataChangeToLogtailBatch(
 	attrs = append(attrs, schema.ColDefs[rowIDPos].Name, objectio.TombstoneAttr_CommitTs_Attr)
 
 	// converted holds the flat copies made here, released on failure.
-	var converted []containers.Vector
+	var converted []*vector.Vector
 	for _, i := range columnsBySeqnum(seqnums) {
 		seqnum := seqnums[i]
 		if seqnum >= objectio.SEQNUM_UPPER {
@@ -144,7 +143,7 @@ func DataChangeToLogtailBatch(
 			if err := flat.UnionBatch(vec, 0, vec.Length(), nil, mp); err != nil {
 				flat.Free(mp)
 				for _, v := range converted {
-					containers.ReleaseVector(v)
+					vector.ReleaseVector(v)
 				}
 				return nil, nil, err
 			}
@@ -234,7 +233,7 @@ func filterAbortedLogtailRows(src *batch.BatchWithDeletes, seqnums []uint16) {
 // is encoded as a constant null of the batch's length, so every vector of
 // the entry holds its row count and the column keeps its seqnum position.
 func marshalContainersBatch(bat *batch.BatchWithDeletes) (api.EncodedBatch, error) {
-	cnBat := containers.ToCNBatch(bat)
+	cnBat := bat.AsBatch()
 	for i, vec := range bat.Vecs {
 		if batch.IsPlaceholder(vec) {
 			cnBat.Vecs[i] = vector.NewConstNull(*vec.GetType(), bat.Length(), nil)

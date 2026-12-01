@@ -24,8 +24,8 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/stretchr/testify/require"
 )
 
@@ -68,8 +68,8 @@ func BenchmarkCollectAppendWindow(b *testing.B) {
 						require.NoError(b, err)
 						h.RUnlock()
 						if coldCommits != nil {
-							containers.ReleaseVector(coldCommits)
-							containers.ReleaseVector(coldAborts)
+							vector.ReleaseVector(coldCommits)
+							vector.ReleaseVector(coldAborts)
 						}
 					}
 					b.ReportAllocs()
@@ -79,8 +79,8 @@ func BenchmarkCollectAppendWindow(b *testing.B) {
 						require.NoError(b, err)
 						h.RUnlock()
 						if commits != nil {
-							containers.ReleaseVector(commits)
-							containers.ReleaseVector(aborts)
+							vector.ReleaseVector(commits)
+							vector.ReleaseVector(aborts)
 						}
 					}
 				})
@@ -138,8 +138,8 @@ func BenchmarkAppendRangeWriteAndCollect(b *testing.B) {
 						require.NoError(b, err)
 						h.RUnlock()
 						if commits != nil {
-							containers.ReleaseVector(commits)
-							containers.ReleaseVector(aborts)
+							vector.ReleaseVector(commits)
+							vector.ReleaseVector(aborts)
 						}
 					}
 				}
@@ -168,8 +168,8 @@ func BenchmarkAppendRangeStorage(b *testing.B) {
 						require.NoError(b, err)
 						handles[i].RUnlock()
 						if commits != nil {
-							containers.ReleaseVector(commits)
-							containers.ReleaseVector(aborts)
+							vector.ReleaseVector(commits)
+							vector.ReleaseVector(aborts)
 						}
 					}
 				}
@@ -231,8 +231,8 @@ func benchmarkConcurrentAppendUnit(b *testing.B, mp *mpool.MPool, writes, reads 
 		require.NoError(b, err)
 		h.RUnlock()
 		if commits != nil {
-			containers.ReleaseVector(commits)
-			containers.ReleaseVector(aborts)
+			vector.ReleaseVector(commits)
+			vector.ReleaseVector(aborts)
 		}
 	}
 	var cutoff atomic.Int64
@@ -252,8 +252,8 @@ func benchmarkConcurrentAppendUnit(b *testing.B, mp *mpool.MPool, writes, reads 
 				require.NoError(b, err)
 				h.RUnlock()
 				if commits != nil {
-					containers.ReleaseVector(commits)
-					containers.ReleaseVector(aborts)
+					vector.ReleaseVector(commits)
+					vector.ReleaseVector(aborts)
 				}
 				reads.record(time.Since(started))
 				from = to + 1

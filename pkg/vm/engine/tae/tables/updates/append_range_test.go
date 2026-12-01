@@ -22,8 +22,8 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -48,8 +48,8 @@ func warmAppendRangeHistory(t *testing.T, h *AppendMVCCHandle) {
 		require.NoError(t, err)
 		h.RUnlock()
 		if commits != nil {
-			defer containers.ReleaseVector(commits)
-			defer containers.ReleaseVector(aborts)
+			defer vector.ReleaseVector(commits)
+			defer vector.ReleaseVector(aborts)
 		}
 		require.True(t, selection.IsEmpty())
 		require.Nil(t, commits)
@@ -81,8 +81,8 @@ func TestCollectAppendRangePhysicalOrder(t *testing.T) {
 			require.NoError(t, err)
 			h.RUnlock()
 			require.NotNil(t, commits)
-			t.Cleanup(func() { containers.ReleaseVector(commits) })
-			t.Cleanup(func() { containers.ReleaseVector(aborts) })
+			t.Cleanup(func() { vector.ReleaseVector(commits) })
+			t.Cleanup(func() { vector.ReleaseVector(aborts) })
 			require.Equal(t, 2*count, commits.Length())
 			require.Equal(t, commits.Length(), aborts.Length())
 			for i := range count {
@@ -125,8 +125,8 @@ func TestCollectAppendRangeBoundariesAndDeletion(t *testing.T) {
 				require.Nil(t, aborts)
 				return
 			}
-			t.Cleanup(func() { containers.ReleaseVector(commits) })
-			t.Cleanup(func() { containers.ReleaseVector(aborts) })
+			t.Cleanup(func() { vector.ReleaseVector(commits) })
+			t.Cleanup(func() { vector.ReleaseVector(aborts) })
 			require.Equal(t, c.rows, commits.Length())
 			require.Equal(t, c.rows, aborts.Length())
 		})
@@ -176,8 +176,8 @@ func TestCollectAppendRangeLifecycle(t *testing.T) {
 	selection, commits, aborts, err := h.CollectAppendLocked(types.BuildTS(2, 0), types.BuildTS(5, 0), mp)
 	require.NoError(t, err)
 	h.RUnlock()
-	t.Cleanup(func() { containers.ReleaseVector(commits) })
-	t.Cleanup(func() { containers.ReleaseVector(aborts) })
+	t.Cleanup(func() { vector.ReleaseVector(commits) })
+	t.Cleanup(func() { vector.ReleaseVector(aborts) })
 	require.Equal(t, uint32(2005), selection.MaxRow)
 	require.Equal(t, 5, commits.Length())
 	require.Equal(t, true, aborts.GetValue(1))
@@ -263,8 +263,8 @@ func TestCollectAppendRangeConcurrentReaders(t *testing.T) {
 					if !assert.NotNil(t, commits) {
 						return
 					}
-					defer containers.ReleaseVector(commits)
-					defer containers.ReleaseVector(aborts)
+					defer vector.ReleaseVector(commits)
+					defer vector.ReleaseVector(aborts)
 					assert.Equal(t, int(last-1), commits.Length())
 					assert.Zero(t, selection.MinRow)
 					assert.Equal(t, int(selection.MaxRow), commits.Length())

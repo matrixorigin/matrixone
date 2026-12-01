@@ -27,7 +27,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 // LoadColumnsData reads columns into the vectors of cacheBat, in order, and
@@ -684,8 +683,8 @@ func LoadColumnsData2(
 	location objectio.Location,
 	policy fileservice.Policy,
 	needCopy bool,
-	vPool *containers.VectorPool,
-) (vectors []containers.Vector, release func(), err error) {
+	vPool *vector.VectorPool,
+) (vectors []*vector.Vector, release func(), err error) {
 	var meta objectio.ObjectMeta
 	var ioVectors fileservice.IOVector
 	if meta, err = objectio.FastLoadObjectMeta(ctx, &location, false, fs); err != nil {
@@ -696,7 +695,7 @@ func LoadColumnsData2(
 	if ioVectors, err = objectio.ReadOneBlock(ctx, &dataMeta, name.UnsafeString(), location.ID(), cols, typs, nil, fs, policy); err != nil {
 		return
 	}
-	vectors = make([]containers.Vector, len(cols))
+	vectors = make([]*vector.Vector, len(cols))
 	defer func() {
 		if needCopy || err != nil {
 			// needCopy: caller owns copied vectors; IOVector can be freed now.
@@ -717,23 +716,19 @@ func LoadColumnsData2(
 		if err != nil {
 			for _, col := range vectors {
 				if col != nil {
-					containers.ReleaseVector(col)
+					vector.ReleaseVector(col)
 				}
 			}
 			vectors = nil
 			return
 		}
 
-		var vec containers.Vector
+		var vec *vector.Vector
 		if needCopy {
-			if vec, err = containers.CloneVector(
-				obj.(*vector.Vector),
-				vPool.GetMPool(),
-				vPool,
-			); err != nil {
+			if vec, err = vPool.Clone(obj.(*vector.Vector)); err != nil {
 				for _, col := range vectors {
 					if col != nil {
-						containers.ReleaseVector(col)
+						vector.ReleaseVector(col)
 					}
 				}
 				vectors = nil
@@ -789,8 +784,8 @@ func LoadColumns2(
 	location objectio.Location,
 	policy fileservice.Policy,
 	needCopy bool,
-	vPool *containers.VectorPool,
-) (vectors []containers.Vector, release func(), err error) {
+	vPool *vector.VectorPool,
+) (vectors []*vector.Vector, release func(), err error) {
 	return LoadColumnsData2(ctx, cols, typs, fs, location, policy, needCopy, vPool)
 }
 

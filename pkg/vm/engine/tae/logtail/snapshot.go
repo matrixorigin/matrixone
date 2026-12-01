@@ -39,8 +39,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/blockio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/compute"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 const (
@@ -314,6 +312,12 @@ func (p *SnapshotInfo) MinTS() (ts types.TS) {
 		}
 	}
 	return
+}
+
+// sortAndDedupTS sorts tss and drops repeated timestamps, in place.
+func sortAndDedupTS(tss []types.TS) []types.TS {
+	slices.SortFunc(tss, types.TxntsAscCompare)
+	return slices.Compact(tss)
 }
 
 func (p *SnapshotInfo) ToTsList() []types.TS {
@@ -1548,8 +1552,8 @@ func (sm *SnapshotMeta) SaveMeta(name string, fs fileservice.FileService) (uint3
 	bat := batch.NewBatchWithDeletes(0)
 	deltaBat := batch.NewBatchWithDeletes(0)
 	for i := range objectInfoSchemaAttr {
-		bat.AddVector(containers.MakeVector(objectInfoSchemaTypes[i], common.DebugAllocator))
-		deltaBat.AddVector(containers.MakeVector(objectInfoSchemaTypes[i], common.DebugAllocator))
+		bat.AddVector(vector.NewVec(objectInfoSchemaTypes[i], common.DebugAllocator))
+		deltaBat.AddVector(vector.NewVec(objectInfoSchemaTypes[i], common.DebugAllocator))
 	}
 	appendBatForMap := func(
 		bat *batch.BatchWithDeletes,
@@ -1594,11 +1598,11 @@ func (sm *SnapshotMeta) SaveMeta(name string, fs fileservice.FileService) (uint3
 	if err != nil {
 		return 0, err
 	}
-	if _, err = writer.WriteWithoutSeqnum(containers.ToCNBatch(bat)); err != nil {
+	if _, err = writer.WriteWithoutSeqnum(bat.AsBatch()); err != nil {
 		return 0, err
 	}
 	if deltaBat.Length() > 0 {
-		if _, err = writer.WriteWithoutSeqnum(containers.ToCNBatch(deltaBat)); err != nil {
+		if _, err = writer.WriteWithoutSeqnum(deltaBat.AsBatch()); err != nil {
 			return 0, err
 		}
 	}
@@ -1621,10 +1625,10 @@ func (sm *SnapshotMeta) SaveTableInfo(name string, fs fileservice.FileService) (
 	pitrTableBat := batch.NewBatchWithDeletes(0)
 	iscpTableBat := batch.NewBatchWithDeletes(0)
 	for i := range tableInfoSchemaAttr {
-		bat.AddVector(containers.MakeVector(tableInfoSchemaTypes[i], common.DebugAllocator))
-		snapTableBat.AddVector(containers.MakeVector(tableInfoSchemaTypes[i], common.DebugAllocator))
-		pitrTableBat.AddVector(containers.MakeVector(tableInfoSchemaTypes[i], common.DebugAllocator))
-		iscpTableBat.AddVector(containers.MakeVector(tableInfoSchemaTypes[i], common.DebugAllocator))
+		bat.AddVector(vector.NewVec(tableInfoSchemaTypes[i], common.DebugAllocator))
+		snapTableBat.AddVector(vector.NewVec(tableInfoSchemaTypes[i], common.DebugAllocator))
+		pitrTableBat.AddVector(vector.NewVec(tableInfoSchemaTypes[i], common.DebugAllocator))
+		iscpTableBat.AddVector(vector.NewVec(tableInfoSchemaTypes[i], common.DebugAllocator))
 	}
 	appendBat := func(bat *batch.BatchWithDeletes, table *tableInfo) {
 		vector.AppendFixed[uint32](
@@ -1670,7 +1674,7 @@ func (sm *SnapshotMeta) SaveTableInfo(name string, fs fileservice.FileService) (
 
 	aObjDelTsBat := batch.NewBatchWithDeletes(0)
 	for i := range aObjectDelSchemaAttr {
-		aObjDelTsBat.AddVector(containers.MakeVector(aObjectDelSchemaTypes[i], common.DebugAllocator))
+		aObjDelTsBat.AddVector(vector.NewVec(aObjectDelSchemaTypes[i], common.DebugAllocator))
 	}
 
 	for ts := range sm.aobjDelTsMap {
@@ -1684,22 +1688,22 @@ func (sm *SnapshotMeta) SaveTableInfo(name string, fs fileservice.FileService) (
 	if err != nil {
 		return 0, err
 	}
-	if _, err = writer.WriteWithoutSeqnum(containers.ToCNBatch(bat)); err != nil {
+	if _, err = writer.WriteWithoutSeqnum(bat.AsBatch()); err != nil {
 		return 0, err
 	}
-	if _, err = writer.WriteWithoutSeqnum(containers.ToCNBatch(snapTableBat)); err != nil {
-		return 0, err
-	}
-
-	if _, err = writer.WriteWithoutSeqnum(containers.ToCNBatch(aObjDelTsBat)); err != nil {
+	if _, err = writer.WriteWithoutSeqnum(snapTableBat.AsBatch()); err != nil {
 		return 0, err
 	}
 
-	if _, err = writer.WriteWithoutSeqnum(containers.ToCNBatch(pitrTableBat)); err != nil {
+	if _, err = writer.WriteWithoutSeqnum(aObjDelTsBat.AsBatch()); err != nil {
 		return 0, err
 	}
 
-	if _, err = writer.WriteWithoutSeqnum(containers.ToCNBatch(iscpTableBat)); err != nil {
+	if _, err = writer.WriteWithoutSeqnum(pitrTableBat.AsBatch()); err != nil {
+		return 0, err
+	}
+
+	if _, err = writer.WriteWithoutSeqnum(iscpTableBat.AsBatch()); err != nil {
 		return 0, err
 	}
 
@@ -1923,9 +1927,9 @@ func (sm *SnapshotMeta) ReadMeta(ctx context.Context, name string, fs fileservic
 	defer bat.Close()
 	for i := range objectInfoSchemaAttr {
 		pkgVec := mobat.Vecs[i]
-		var vec containers.Vector
+		var vec *vector.Vector
 		if pkgVec.Length() == 0 {
-			vec = containers.MakeVector(objectInfoSchemaTypes[i], common.DebugAllocator)
+			vec = vector.NewVec(objectInfoSchemaTypes[i], common.DebugAllocator)
 		} else {
 			vec = pkgVec
 		}
@@ -1950,9 +1954,9 @@ func (sm *SnapshotMeta) ReadMeta(ctx context.Context, name string, fs fileservic
 	defer deltaBat.Close()
 	for i := range objectInfoSchemaAttr {
 		pkgVec := moDeltaBat.Vecs[i]
-		var vec containers.Vector
+		var vec *vector.Vector
 		if pkgVec.Length() == 0 {
-			vec = containers.MakeVector(objectInfoSchemaTypes[i], common.DebugAllocator)
+			vec = vector.NewVec(objectInfoSchemaTypes[i], common.DebugAllocator)
 		} else {
 			vec = pkgVec
 		}
@@ -1992,9 +1996,9 @@ func (sm *SnapshotMeta) ReadTableInfo(ctx context.Context, name string, fs files
 		if id == int(AObjectDelIdx) {
 			for i := range aObjectDelSchemaAttr {
 				pkgVec := mobat.Vecs[i]
-				var vec containers.Vector
+				var vec *vector.Vector
 				if pkgVec.Length() == 0 {
-					vec = containers.MakeVector(aObjectDelSchemaTypes[i], common.DebugAllocator)
+					vec = vector.NewVec(aObjectDelSchemaTypes[i], common.DebugAllocator)
 				} else {
 					vec = pkgVec
 				}
@@ -2005,9 +2009,9 @@ func (sm *SnapshotMeta) ReadTableInfo(ctx context.Context, name string, fs files
 		}
 		for i := range tableInfoSchemaAttr {
 			pkgVec := mobat.Vecs[i]
-			var vec containers.Vector
+			var vec *vector.Vector
 			if pkgVec.Length() == 0 {
-				vec = containers.MakeVector(tableInfoSchemaTypes[i], common.DebugAllocator)
+				vec = vector.NewVec(tableInfoSchemaTypes[i], common.DebugAllocator)
 			} else {
 				vec = pkgVec
 			}
@@ -2079,15 +2083,7 @@ func (sm *SnapshotMeta) AccountToTableSnapshots(
 	var flattenSnapshots []types.TS
 	{
 		allSnapshots := snapshots.ToTsList()
-		flattenSnapshots = compute.SortAndDedup(
-			allSnapshots,
-			func(a, b *types.TS) bool {
-				return a.LT(b)
-			},
-			func(a, b *types.TS) bool {
-				return a.EQ(b)
-			},
-		)
+		flattenSnapshots = sortAndDedupTS(allSnapshots)
 	}
 
 	// 2. get the pitr.MinTS as the pitr for system tables
@@ -2116,15 +2112,7 @@ func (sm *SnapshotMeta) AccountToTableSnapshots(
 
 	// Sort and deduplicate database-level table snapshots
 	for dbID, tsList := range dbTableSnapshots {
-		dbTableSnapshots[dbID] = compute.SortAndDedup(
-			tsList,
-			func(a, b *types.TS) bool {
-				return a.LT(b)
-			},
-			func(a, b *types.TS) bool {
-				return a.EQ(b)
-			},
-		)
+		dbTableSnapshots[dbID] = sortAndDedupTS(tsList)
 	}
 
 	for tid, info := range sm.tableIDIndex {
@@ -2168,15 +2156,7 @@ func (sm *SnapshotMeta) AccountToTableSnapshots(
 
 		// Sort and deduplicate the combined snapshots
 		if len(allApplicableSnapshots) > 0 {
-			tableSnapshots[tid] = compute.SortAndDedup(
-				allApplicableSnapshots,
-				func(a, b *types.TS) bool {
-					return a.LT(b)
-				},
-				func(a, b *types.TS) bool {
-					return a.EQ(b)
-				},
-			)
+			tableSnapshots[tid] = sortAndDedupTS(allApplicableSnapshots)
 		}
 
 		// Every active PITR can require historical mo_catalog metadata during
@@ -2231,15 +2211,7 @@ func (sm *SnapshotMeta) MergeTableInfo(
 
 	// Sort and deduplicate database-level table snapshots
 	for dbID, tsList := range dbTableSnapshots {
-		dbTableSnapshots[dbID] = compute.SortAndDedup(
-			tsList,
-			func(a, b *types.TS) bool {
-				return a.LT(b)
-			},
-			func(a, b *types.TS) bool {
-				return a.EQ(b)
-			},
-		)
+		dbTableSnapshots[dbID] = sortAndDedupTS(tsList)
 	}
 
 	for accID, tables := range sm.tables {
@@ -2274,15 +2246,7 @@ func (sm *SnapshotMeta) MergeTableInfo(
 			}
 			// Sort and deduplicate the combined snapshots
 			if len(applicableSnapshots) > 0 {
-				applicableSnapshots = compute.SortAndDedup(
-					applicableSnapshots,
-					func(a, b *types.TS) bool {
-						return a.LT(b)
-					},
-					func(a, b *types.TS) bool {
-						return a.EQ(b)
-					},
-				)
+				applicableSnapshots = sortAndDedupTS(applicableSnapshots)
 			}
 
 			// If there is no snapshot and PITR is empty, delete the deleted table

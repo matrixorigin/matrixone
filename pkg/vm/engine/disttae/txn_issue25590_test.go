@@ -1495,6 +1495,11 @@ type issue25590PostPersistFailFS struct {
 	// review). One-shot, so the recovery retry runs cleanly.
 	failAfterDeletesArmed bool
 	failAfterDeletes      int
+	// afterDelete parks a successful deletion call before it returns: the
+	// files are gone and the caller does not know yet. deletedParked counts
+	// the parked calls.
+	afterDelete   chan struct{}
+	deletedParked int
 }
 
 // armPostPersistFailure installs the post-persist write failure trigger.
@@ -1680,7 +1685,19 @@ func (fs *issue25590PostPersistFailFS) Delete(ctx context.Context, paths ...stri
 		return moerr.NewInternalErrorNoCtx(
 			"issue25590 injected fs delete failure")
 	}
-	return fs.FileService.Delete(ctx, paths...)
+	if err := fs.FileService.Delete(ctx, paths...); err != nil {
+		return err
+	}
+	fs.mu.Lock()
+	after := fs.afterDelete
+	if after != nil {
+		fs.deletedParked++
+	}
+	fs.mu.Unlock()
+	if after != nil {
+		<-after
+	}
+	return nil
 }
 
 // armDeleteFailureFor makes every deletion call that contains path fail
@@ -6402,6 +6419,167 @@ func TestIssue25590DirectWritesReserveAndRetainOnUnwind(t *testing.T) {
 		"the RECORDED object's file - its deletion is owned by its record's lifecycle, never by an unwind")
 }
 
+// issue25590GCOrder is where the engine GC worker, which a completed compaction
+// hands its rewritten originals to, is while the test checks the completed
+// pass. The worker deletes the files, ends their ledger ownership, then drops
+// the transaction's recorded copy, all without the transaction lock.
+type issue25590GCOrder string
+
+const (
+	issue25590GCDeleting issue25590GCOrder = "worker about to delete"
+	issue25590GCDeleted  issue25590GCOrder = "worker deleted, not settled"
+	issue25590GCSettled  issue25590GCOrder = "worker finished"
+	issue25590GCRacing   issue25590GCOrder = "worker racing"
+)
+
+func issue25590ForEachGCOrder(t *testing.T, test func(t *testing.T, order issue25590GCOrder)) {
+	for _, order := range []issue25590GCOrder{
+		issue25590GCDeleting, issue25590GCDeleted, issue25590GCSettled, issue25590GCRacing,
+	} {
+		t.Run(string(order), func(t *testing.T) { test(t, order) })
+	}
+}
+
+// issue25590ArmGCOrder, called before the pass, makes the worker stop where
+// order says. reach, called after the pass, returns once it is there; objects
+// is how many the pass records. release lets it go on.
+func issue25590ArmGCOrder(
+	t *testing.T, txn *Transaction, fs *issue25590PostPersistFailFS,
+	order issue25590GCOrder, objects int,
+) (reach, release func()) {
+	t.Helper()
+	reach, release = func() {}, func() {}
+	parked := func(count *int) func() {
+		return func() {
+			require.Eventually(t, func() bool {
+				fs.mu.Lock()
+				defer fs.mu.Unlock()
+				return *count == 1
+			}, 30*time.Second, time.Millisecond)
+		}
+	}
+	switch order {
+	case issue25590GCDeleting:
+		release = fs.armDeleteIgnoreCtxBlock()
+		reach = parked(&fs.ignoredDeletes)
+	case issue25590GCDeleted:
+		gate := make(chan struct{})
+		release = sync.OnceFunc(func() { close(gate) })
+		fs.mu.Lock()
+		fs.afterDelete = gate
+		fs.mu.Unlock()
+		reach = parked(&fs.deletedParked)
+	case issue25590GCSettled:
+		reach = func() {
+			require.Eventually(t, func() bool {
+				return issue25590GCIsSettled(txn, objects)
+			}, 30*time.Second, time.Millisecond)
+		}
+	}
+	t.Cleanup(release)
+	return reach, release
+}
+
+// issue25590GCIsSettled reports whether the GC worker is done with every
+// object but the n recorded ones.
+func issue25590GCIsSettled(txn *Transaction, n int) bool {
+	q := &txn.engine.unpublishedPending
+	q.mu.Lock()
+	accepted := len(q.gcAccepted)
+	q.mu.Unlock()
+	return accepted == 0 && len(issue25590RecordedSnapshot(txn)) == n
+}
+
+// issue25590AssertCompactedOwnership checks who owns each object of a
+// completed compaction: kept are the objects its records name, dirty the
+// originals it rewrote. Most of it holds wherever the worker is; the rest is
+// what order fixes.
+func issue25590AssertCompactedOwnership(
+	t *testing.T, txn *Transaction, fs fileservice.FileService,
+	kept, dirty []string, order issue25590GCOrder,
+) {
+	t.Helper()
+	// Against the worker's order, so that what is gone here is gone below.
+	recorded := issue25590RecordedSnapshot(txn)
+	q := &txn.engine.unpublishedPending
+	q.mu.Lock()
+	owned := make(map[string]int, len(q.ownedNames)) // to its accepted GC jobs
+	for name := range q.ownedNames {
+		owned[name] = q.gcAccepted[name]
+	}
+	live, inFlight, accepted, queued := q.live, q.inFlight, len(q.gcAccepted), slices.Clone(q.names)
+	q.mu.Unlock()
+
+	require.Equal(t, int64(len(owned)), live)
+	require.Zero(t, inFlight)
+	for _, name := range slices.Concat(kept, dirty) {
+		require.NotContains(t, queued, name, "no deletion failed, so none is queued for retry")
+	}
+	for _, name := range kept {
+		require.Contains(t, owned, name, "a live object keeps its owner")
+		require.Zero(t, owned[name], "no GC job may hold a live object")
+		require.Contains(t, recorded, name)
+		issue25590RequireKept(t, fs, name, "a live object")
+	}
+	ownedDirty := 0
+	for _, name := range dirty {
+		jobs, isOwned := owned[name]
+		_, isRecorded := recorded[name]
+		if isOwned {
+			ownedDirty++
+			require.Equal(t, 1, jobs, "an owned original is owed to one GC job")
+			require.True(t, isRecorded, "the recorded copy goes after the ownership")
+		} else {
+			issue25590RequireGone(t, fs, name, "an original loses its owner only once deleted")
+		}
+		switch order {
+		case issue25590GCDeleting:
+			require.True(t, isOwned)
+			issue25590RequireKept(t, fs, name, "the worker has not deleted it")
+		case issue25590GCDeleted:
+			require.True(t, isOwned, "the worker has not settled it")
+			issue25590RequireGone(t, fs, name, "the worker has deleted it")
+		case issue25590GCSettled:
+			require.False(t, isOwned)
+			require.False(t, isRecorded)
+		}
+	}
+	require.Equal(t, len(kept)+ownedDirty, len(owned), "one member per object, and no other")
+	require.Equal(t, ownedDirty, accepted)
+	require.NoError(t, txn.checkWorkspaceAccountingLocked())
+}
+
+// issue25590AssertGCOrder checks the completed pass, whose metadata entries
+// are idxes, at order. It then lets the worker finish, checking at every step
+// it can observe, and where it ends.
+func issue25590AssertGCOrder(
+	t *testing.T, txn *Transaction, fs fileservice.FileService,
+	idxes []int, originals map[string]bool, order issue25590GCOrder, release func(),
+) {
+	t.Helper()
+	// The records name the replacements and the clean originals; the other
+	// originals are the ones rewritten.
+	kept := make([]string, 0, len(idxes))
+	for _, idx := range idxes {
+		kept = append(kept, issue25590StatsNamesOfMeta(t, txn, idx)...)
+	}
+	dirty := make([]string, 0, 2)
+	for name := range originals {
+		if !slices.Contains(kept, name) {
+			dirty = append(dirty, name)
+		}
+	}
+	require.Len(t, kept, len(originals))
+	require.Len(t, dirty, 2)
+	issue25590AssertCompactedOwnership(t, txn, fs, kept, dirty, order)
+	release()
+	for start := time.Now(); !issue25590GCIsSettled(txn, len(kept)); {
+		issue25590AssertCompactedOwnership(t, txn, fs, kept, dirty, issue25590GCRacing)
+		require.Less(t, time.Since(start), 30*time.Second, "the worker did not settle")
+	}
+	issue25590AssertCompactedOwnership(t, txn, fs, kept, dirty, issue25590GCSettled)
+}
+
 func issue25590AssertLiveMapSize(t *testing.T, txn *Transaction, want int, msgAndArgs ...interface{}) {
 	t.Helper()
 	require.Len(t, issue25590RecordedSnapshot(txn), want, msgAndArgs...)
@@ -6459,6 +6637,10 @@ func issue25590RecordedLen(txn *Transaction) int {
 // persisted-but-unrecorded replacement to the cleanup ownership so the
 // queue drains the orphaned file while every original stays kept.
 func TestIssue25590TwoDirtyObjectCompactionIsAtomicAcrossReplacements(t *testing.T) {
+	issue25590ForEachGCOrder(t, issue25590TwoDirtyObjectCompactionIsAtomicAcrossReplacements)
+}
+
+func issue25590TwoDirtyObjectCompactionIsAtomicAcrossReplacements(t *testing.T, order issue25590GCOrder) {
 	colexec.NewServer("")
 	txn := newTransactionWithActivePKTableForTest(t, "pk")
 	issue25590InitDumpableFixture(t, txn)
@@ -6733,10 +6915,12 @@ func TestIssue25590TwoDirtyObjectCompactionIsAtomicAcrossReplacements(t *testing
 	// originals retire only now - and no duplicated live entry from the
 	// half-recorded earlier pass exists anywhere.
 	unpublishedPendingAdmissionLimit = knobSaved
+	reach, release := issue25590ArmGCOrder(t, txn, failFS, order, objCount)
 	txn.Lock()
 	err = txn.compactDeletionOnObjsLocked(ctx)
 	txn.Unlock()
 	require.NoError(t, err, "the retried pass under the restored bound completes")
+	reach()
 
 	require.Zero(t, txn.deletedBlocks.size(),
 		"the completed compaction embodies the deletions and clears their marks")
@@ -6763,11 +6947,8 @@ func TestIssue25590TwoDirtyObjectCompactionIsAtomicAcrossReplacements(t *testing
 		issue25590RequireKept(t, failFS.FileService, name,
 			"the completed pass's replacement object")
 	}
-	_, live, inFlight = ledger()
-	require.Equal(t, int64(objCount+2), live,
-		"replacements' reservations converted into exactly one owned member per object")
-	require.Zero(t, inFlight)
-	require.NoError(t, txn.checkWorkspaceAccountingLocked())
+	require.Empty(t, txn.pendingObjectCleanup)
+	issue25590AssertGCOrder(t, txn, failFS.FileService, idxes, originalNames, order, release)
 }
 
 // TestIssue25590RecordFailureAfterStagedReplacementRetracts is the
@@ -6782,6 +6963,10 @@ func TestIssue25590TwoDirtyObjectCompactionIsAtomicAcrossReplacements(t *testing
 // the cleanup ownership, and the retried pass - with the refusal disarmed -
 // rewrites both objects without duplicating any surviving row.
 func TestIssue25590RecordFailureAfterStagedReplacementRetracts(t *testing.T) {
+	issue25590ForEachGCOrder(t, issue25590RecordFailureAfterStagedReplacementRetracts)
+}
+
+func issue25590RecordFailureAfterStagedReplacementRetracts(t *testing.T, order issue25590GCOrder) {
 	colexec.NewServer("")
 	txn := newTransactionWithActivePKTableForTest(t, "pk")
 	issue25590InitDumpableFixture(t, txn)
@@ -7059,10 +7244,12 @@ func TestIssue25590RecordFailureAfterStagedReplacementRetracts(t *testing.T) {
 	// rewrites BOTH dirty objects exactly once.
 	stageDisarm()
 	unpublishedPendingAdmissionLimit = 500000
+	reach, release := issue25590ArmGCOrder(t, txn, failFS, order, totalObjs)
 	txn.Lock()
 	err = txn.compactDeletionOnObjsLocked(ctx)
 	txn.Unlock()
 	require.NoError(t, err, "the retried pass completes with the refusal disarmed")
+	reach()
 
 	require.Zero(t, txn.deletedBlocks.size())
 	for i := range metas {
@@ -7082,11 +7269,8 @@ func TestIssue25590RecordFailureAfterStagedReplacementRetracts(t *testing.T) {
 	}
 	require.Equal(t, 2, freshReplacements,
 		"exactly two fresh replacement names - one re-rewrite per dirty object")
-	_, live, inFlight = ledger()
-	require.Equal(t, int64(totalObjs+2), live)
-	require.Zero(t, inFlight)
 	require.Empty(t, txn.pendingObjectCleanup)
-	require.NoError(t, txn.checkWorkspaceAccountingLocked())
+	issue25590AssertGCOrder(t, txn, failFS.FileService, idxes, allOriginalNames, order, release)
 }
 
 // TestIssue25590FailedRecordCopyKeepsObjectRetrievable pins the

@@ -765,7 +765,7 @@ func TestBoundedRunReleasesOversizedBuffers(t *testing.T) {
 	file := &countFileSinker{}
 	sink := NewSinker(-1, []string{"id", "value"}, []types.Type{types.T_int32.ToType(), types.T_text.ToType()},
 		func(*mpool.MPool, fileservice.FileService) FileSinker { return file }, mp, nil,
-		WithMemorySizeThreshold(256), WithTailSizeCap(0), WithOffHeap(), WithBoundedRuns())
+		WithMemorySizeThreshold(256), WithTailSizeCap(0), WithBoundedRuns())
 	defer sink.Close()
 	require.NoError(t, sink.Write(context.Background(), input))
 	require.Equal(t, 1, file.objects)
@@ -858,7 +858,7 @@ func TestBoundedRunSortFailureReleasesAndResets(t *testing.T) {
 	input.SetRowCount(rows)
 	file := &countFileSinker{}
 	sink := NewSinker(0, attrs, typs, func(*mpool.MPool, fileservice.FileService) FileSinker { return file }, mp, nil,
-		WithMemorySizeThreshold(capacity), WithTailSizeCap(0), WithOffHeap(), WithBoundedRuns())
+		WithMemorySizeThreshold(capacity), WithTailSizeCap(0), WithBoundedRuns())
 	t.Cleanup(func() { require.NoError(t, sink.Close()) })
 	require.NoError(t, sink.Write(context.Background(), input))
 	require.Len(t, sink.GetInMemoryData(), 1)

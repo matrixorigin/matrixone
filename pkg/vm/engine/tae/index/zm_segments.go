@@ -17,7 +17,7 @@ package index
 import (
 	"sort"
 
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/compute"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 )
 
 // AnySegmentOverlaps reports whether any segment in the sorted,
@@ -64,13 +64,14 @@ func AnySegmentOverlaps(objZM ZM, segments [][]byte) bool {
 	scale := objZM.GetScale()
 	objMin := objZM.GetMinBuf()
 	objMax := objZM.GetMaxBuf()
+	compare := types.RawComparator(t)
 
 	// Binary search: find the first segment whose max ≥ objMin.
 	// Since max values are monotonically increasing (invariant 2),
 	// this is a standard lower-bound search.
 	i := sort.Search(len(segments), func(i int) bool {
 		seg := ZM(segments[i])
-		return compute.Compare(seg.GetMaxBuf(), objMin, t, scale, scale) >= 0
+		return compare(seg.GetMaxBuf(), objMin, scale, scale) >= 0
 	})
 
 	if i >= len(segments) {
@@ -80,5 +81,5 @@ func AnySegmentOverlaps(objZM ZM, segments [][]byte) bool {
 	// The candidate segment's max ≥ objMin (guaranteed by the search).
 	// Overlap exists iff its min ≤ objMax.
 	seg := ZM(segments[i])
-	return compute.Compare(seg.GetMinBuf(), objMax, t, scale, scale) <= 0
+	return compare(seg.GetMinBuf(), objMax, scale, scale) <= 0
 }
