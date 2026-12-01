@@ -1,6 +1,16 @@
 // Copyright 2026 Matrix Origin
+//
 // Licensed under the Apache License, Version 2.0 (the "License");
-// you may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 package disttae
 
@@ -8,9 +18,9 @@ import (
 	"cmp"
 	"context"
 	"encoding/hex"
+	"runtime"
 	gotrace "runtime/trace"
 	"slices"
-	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -21,6 +31,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"go.uber.org/zap"
+	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 )
 
 // Keep small tables inline while respecting both original commit budgets.
@@ -172,6 +184,8 @@ func (txn *Transaction) spillWorkspaceBatchesLocked(
 		table    *txnTable
 		batch    *batch.Batch
 		location string
+		files    []string
+		size     uint64
 		err      error
 	}
 
@@ -230,19 +244,38 @@ func (txn *Transaction) spillWorkspaceBatchesLocked(
 			return
 		}
 		candidate.location = stats[0].ObjectLocation().String()
-		candidate.batch, candidate.err = candidate.writer.FillBlockInfoBat(txn.proc.Mp())
+		metadata, err := candidate.writer.FillBlockInfoBat(txn.proc.Mp())
+		if err != nil {
+			candidate.err = err
+			return
+		}
+		candidate.batch, candidate.err = metadata.Dup(txn.proc.Mp())
+		if candidate.err != nil {
+			return
+		}
+		// Sync joined every upload. Keep the publication metadata and the
+		// existing per-object reservations, but release the writer's buffers
+		// before the next independent table acquires its input-byte budget.
+		candidate.files = candidate.writer.PersistedNames()
+		candidate.err = candidate.writer.Close()
+		candidate.writer = nil
 	}
 
 	abandon := func(candidate *spill) {
-		if candidate.writer == nil {
-			return
+		if candidate.batch != nil {
+			candidate.batch.Clean(txn.proc.Mp())
+			candidate.batch = nil
 		}
 		// A writer whose file entry never landed remains the only owner of
 		// its files. Move the names and their reservations into the same
 		// deferred cleanup used at the statement boundary (issue #25590).
-		files := candidate.writer.AbandonAndRetainableNames()
-		candidate.writer.Close()
-		candidate.writer = nil
+		files := candidate.files
+		candidate.files = nil
+		if candidate.writer != nil {
+			files = append(files, candidate.writer.AbandonAndRetainableNames()...)
+			candidate.writer.Close()
+			candidate.writer = nil
+		}
 		if len(files) == 0 {
 			return
 		}
@@ -259,115 +292,102 @@ func (txn *Transaction) spillWorkspaceBatchesLocked(
 		)
 	}
 
-	published := make(map[int]bool)
-	var publishErr error
-	writeGroup := func(group []spill) {
-		prepareRegion := gotrace.StartRegion(ctx, "txn spill prepare files")
-		var prepareErr error
-		if len(group) == 1 {
-			prepare(ctx, &group[0])
-			prepareErr = group[0].err
-		} else {
-			prepareCtx, cancel := context.WithCancel(ctx)
-			defer cancel()
-			var firstFailure sync.Once
-			var workers sync.WaitGroup
-			for i := range group {
-				workers.Go(func() {
-					prepare(prepareCtx, &group[i])
-					if err := group[i].err; err != nil {
-						firstFailure.Do(func() {
-							// Record before cancellation can wake an earlier peer.
-							prepareErr = err
-							cancel()
-						})
-					}
-				})
-			}
-			workers.Wait()
-			// Successful writers retain a live context through publication;
-			// failed writers have all joined before their resources are reclaimed.
-		}
-		prepareRegion.End()
-		defer gotrace.StartRegion(ctx, "txn spill record files").End()
-
-		// A panic during recording must still release the writers for
-		// every file that did not reach the workspace.
-		defer func() {
-			for i := range group {
-				abandon(&group[i])
-			}
-		}()
-		if prepareErr != nil {
-			publishErr = prepareErr
-			return
-		}
-		for i := range group {
-			candidate := &group[i]
-			table, key := candidate.table, candidate.key
-			attrs := catalog.ObjectInsertAttrs
-			if typ == DELETE {
-				attrs = catalog.ObjectDeleteAttrs
-			}
-			publishErr = txn.writeFileLockedWithAutoIncrEpochKnown(
-				typ, table.accountId, table.db.databaseId, table.tableId,
-				table.db.databaseName, table.tableName, candidate.location,
-				candidate.batch, attrs, table.getTxn().tnStores[0],
-				key.autoIncrEpoch, key.autoIncrEpochKnown,
-			)
-			if publishErr != nil {
-				return
-			}
-			for _, idx := range mpIdxs[key] {
-				published[idx] = true
-			}
-			if typ == INSERT {
-				*pkCount += mpRows[key]
-			}
-			publishErr = candidate.writer.CloseWithCleanup(ctx, nil)
-			candidate.writer = nil
-			if typ == DELETE && objectio.CNDumpDeleteCloseFailedInjected() {
-				publishErr = moerr.NewInternalErrorNoCtx("fault injection: delete dump close failed")
-			}
-			if publishErr != nil {
-				return
-			}
-		}
-	}
-
-	const spillWriters = 16
-	group := make([]spill, 0, spillWriters)
-	var groupBytes uint64
+	jobs := make([]spill, 0, len(mp))
 	for key := range mp {
-		// Keep large table spills serial. Across small tables, bound the
-		// input bytes simultaneously handed to writers by the existing
-		// write workspace threshold.
-		var tableBytes uint64
-		if parallel {
-			for _, idx := range mpIdxs[key] {
-				tableBytes += txn.writes[idx].accountedSize
-			}
+		var size uint64
+		for _, idx := range mpIdxs[key] {
+			size += txn.writes[idx].accountedSize
 		}
-		if len(group) != 0 && (len(group) == spillWriters || groupBytes+tableBytes > txn.engine.config.writeWorkspaceThreshold) {
-			writeGroup(group)
-			if publishErr != nil {
-				break
-			}
-			group = group[:0]
-			groupBytes = 0
-		}
-		group = append(group, spill{key: key})
-		groupBytes += tableBytes
-		if !parallel {
-			writeGroup(group)
-			if publishErr != nil {
-				break
-			}
-			group = group[:0]
-		}
+		jobs = append(jobs, spill{key: key, size: size})
 	}
-	if publishErr == nil && len(group) != 0 {
-		writeGroup(group)
+	defer func() {
+		for i := range jobs {
+			abandon(&jobs[i])
+		}
+	}()
+
+	published := make(map[int]bool)
+	publish := func(candidate *spill) error {
+		defer gotrace.StartRegion(ctx, "txn spill record files").End()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		table, key := candidate.table, candidate.key
+		attrs := catalog.ObjectInsertAttrs
+		if typ == DELETE {
+			attrs = catalog.ObjectDeleteAttrs
+		}
+		if err := txn.writeFileLockedWithAutoIncrEpochKnown(
+			typ, table.accountId, table.db.databaseId, table.tableId,
+			table.db.databaseName, table.tableName, candidate.location,
+			candidate.batch, attrs, table.getTxn().tnStores[0],
+			key.autoIncrEpoch, key.autoIncrEpochKnown,
+		); err != nil {
+			return err
+		}
+		// The workspace record now owns these files and their reservations.
+		candidate.files = nil
+		candidate.batch.Clean(txn.proc.Mp())
+		candidate.batch = nil
+		for _, idx := range mpIdxs[key] {
+			published[idx] = true
+		}
+		if typ == INSERT {
+			*pkCount += mpRows[key]
+		}
+		if typ == DELETE && objectio.CNDumpDeleteCloseFailedInjected() {
+			return moerr.NewInternalErrorNoCtx("fault injection: delete dump close failed")
+		}
+		return nil
+	}
+
+	prepareJobs := func() error {
+		defer gotrace.StartRegion(ctx, "txn spill prepare files").End()
+		group, workCtx := errgroup.WithContext(ctx)
+		group.SetLimit(min(16, 2*runtime.GOMAXPROCS(0)))
+		budget := txn.engine.config.writeWorkspaceThreshold
+		bytes := semaphore.NewWeighted(int64(budget))
+		var admissionErr error
+		for i := range jobs {
+			candidate := &jobs[i]
+			// An oversized table consumes the whole budget and runs alone.
+			weight := int64(min(candidate.size, budget))
+			if admissionErr = bytes.Acquire(workCtx, weight); admissionErr != nil {
+				break
+			}
+			group.Go(func() error {
+				defer bytes.Release(weight)
+				prepare(workCtx, candidate)
+				return candidate.err
+			})
+		}
+		if err := group.Wait(); err != nil {
+			return err
+		}
+		return admissionErr
+	}
+	var publishErr error
+	if parallel && txn.engine.config.writeWorkspaceThreshold != 0 {
+		publishErr = prepareJobs()
+		if publishErr == nil {
+			for i := range jobs {
+				if publishErr = publish(&jobs[i]); publishErr != nil {
+					break
+				}
+			}
+		}
+	} else {
+		// Statement admission keeps its sequential publication boundaries.
+		for i := range jobs {
+			prepare(ctx, &jobs[i])
+			publishErr = jobs[i].err
+			if publishErr == nil {
+				publishErr = publish(&jobs[i])
+			}
+			if publishErr != nil {
+				break
+			}
+		}
 	}
 
 	// Retire exactly the published sources, compacting in place: every
