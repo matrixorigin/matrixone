@@ -24,7 +24,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/mocks"
 	"github.com/stretchr/testify/require"
 )
@@ -37,10 +36,10 @@ func mergeInput(sizes []int, key func(id int) int64, deleted func(id int) bool) 
 	id := 0
 	for b, n := range sizes {
 		bat := batch.NewBatchWithDeletes(0)
-		keys := containers.MakeVector(types.T_int64.ToType(), common.DefaultAllocator)
-		ids := containers.MakeVector(types.T_int64.ToType(), common.DefaultAllocator)
-		strs := containers.MakeVector(types.T_varchar.ToType(), common.DefaultAllocator)
-		opt := containers.MakeVector(types.T_int32.ToType(), common.DefaultAllocator)
+		keys := vector.NewVec(types.T_int64.ToType(), common.DefaultAllocator)
+		ids := vector.NewVec(types.T_int64.ToType(), common.DefaultAllocator)
+		strs := vector.NewVec(types.T_varchar.ToType(), common.DefaultAllocator)
+		opt := vector.NewVec(types.T_int32.ToType(), common.DefaultAllocator)
 		for r := 0; r < n; r++ {
 			keys.MustAppendValue(key(id), false)
 			ids.MustAppendValue(int64(id), false)

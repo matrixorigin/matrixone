@@ -31,7 +31,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/assert"
@@ -62,9 +61,9 @@ func TestWriter_WriteBlockAndZoneMap(t *testing.T) {
 			schema := catalog.MockSchemaAll(13, 2)
 			bats := testutils.MockSchemaBatch(schema, 40000*2).Split(2)
 
-			_, err = writer.WriteBatch(containers.ToCNBatch(bats[0]))
+			_, err = writer.WriteBatch(bats[0].AsBatch())
 			assert.Nil(t, err)
-			_, err = writer.WriteBatch(containers.ToCNBatch(bats[1]))
+			_, err = writer.WriteBatch(bats[1].AsBatch())
 			assert.Nil(t, err)
 			blocks, _, err := writer.Sync(context.Background())
 			assert.Nil(t, err)
@@ -165,9 +164,9 @@ func TestWriter_WriteBlockAfterAlter(t *testing.T) {
 				schema.GetSingleSortKey().Idx, nil).Split(2)
 
 			writer, _ := ioutil.NewBlockWriterNew(service, name, 1, seqnums, false)
-			_, err = writer.WriteBatch(containers.ToCNBatch(bats[0]))
+			_, err = writer.WriteBatch(bats[0].AsBatch())
 			assert.Nil(t, err)
-			_, err = writer.WriteBatch(containers.ToCNBatch(bats[1]))
+			_, err = writer.WriteBatch(bats[1].AsBatch())
 			assert.Nil(t, err)
 			blocks, _, err := writer.Sync(context.Background())
 			assert.Nil(t, err)
@@ -240,7 +239,7 @@ func TestWriter_WriteBlockAndBF(t *testing.T) {
 			schema := catalog.MockSchemaAll(4, 2)
 			bat := testutils.MockSchemaBatch(schema, 100)
 			writer.SetPrimaryKey(2)
-			_, err = writer.WriteBatch(containers.ToCNBatch(bat))
+			_, err = writer.WriteBatch(bat.AsBatch())
 			assert.Nil(t, err)
 			blocks, _, err := writer.Sync(context.Background())
 			assert.Nil(t, err)
@@ -272,7 +271,7 @@ func TestWriter_WriteBlockAndBF(t *testing.T) {
 					return in
 				},
 			})
-			_, err = writer2.WriteBatch(containers.ToCNBatch(bat))
+			_, err = writer2.WriteBatch(bat.AsBatch())
 			assert.Nil(t, err)
 			blocks, _, err = writer2.Sync(context.Background())
 			assert.Nil(t, err)
@@ -295,7 +294,7 @@ func TestWriter_WriteBlockAndBF(t *testing.T) {
 					return in
 				},
 			})
-			_, err = writer2.WriteBatch(containers.ToCNBatch(bat))
+			_, err = writer2.WriteBatch(bat.AsBatch())
 			assert.Equal(t, index.ErrPrefix, err)
 			writer2, _ = ioutil.NewBlockWriterNew(service, name, 0, nil, false)
 			writer2.SetPrimaryKeyWithType(2, 2, index.PrefixFn{
@@ -309,7 +308,7 @@ func TestWriter_WriteBlockAndBF(t *testing.T) {
 					return in
 				},
 			})
-			_, err = writer2.WriteBatch(containers.ToCNBatch(bat))
+			_, err = writer2.WriteBatch(bat.AsBatch())
 			assert.Nil(t, err)
 			blocks, _, err = writer2.Sync(context.Background())
 			assert.Nil(t, err)

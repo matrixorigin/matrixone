@@ -23,12 +23,13 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
@@ -65,7 +66,7 @@ func TestMergeCommand(t *testing.T) {
 	schema.Name = "test1"
 	table, err := testutil.CreateRelation2(ctx, asyncTxn, database, schema)
 	require.NoError(t, err)
-	vector := containers.MakeVector(types.T_varchar.ToType(), nil)
+	vector := vector.NewVec(types.T_varchar.ToType(), common.DefaultAllocator)
 	{
 		id := objectio.NewObjectid()
 		stats := objectio.NewObjectStatsWithObjectID(&id, false, true, false)

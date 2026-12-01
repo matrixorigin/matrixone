@@ -39,7 +39,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	testutil2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
@@ -214,7 +213,7 @@ func Test_Bug_CheckpointInsertObjectOverwrittenMergeDeletedObject(t *testing.T) 
 			{
 				dbBatch := testutils.MockSchemaBatch(schema, rowsCnt)
 				defer dbBatch.Close()
-				bat := containers.ToCNBatch(dbBatch)
+				bat := dbBatch.AsBatch()
 				batAttrs := schema.Attrs()
 				txnOp := p.StartCNTxn()
 				_, handles := p.CreateDBAndTables(txnOp, databaseName, schema)
@@ -327,7 +326,7 @@ func Test_Bug_MissCleanDirtyBlockFlag(t *testing.T) {
 	{
 		dbBatch := testutils.MockSchemaBatch(schema, rowsCnt)
 		defer dbBatch.Close()
-		bat := containers.ToCNBatch(dbBatch)
+		bat := dbBatch.AsBatch()
 		batAttrs := schema.Attrs()
 		txnOp := p.StartCNTxn()
 		_, handles := p.CreateDBAndTables(txnOp, databaseName, schema)
@@ -448,7 +447,7 @@ func Test_EmptyObjectStats(t *testing.T) {
 	{
 		dbBatch := testutils.MockSchemaBatch(schema, rowsCnt)
 		defer dbBatch.Close()
-		bat := containers.ToCNBatch(dbBatch)
+		bat := dbBatch.AsBatch()
 		batAttrs := schema.Attrs()
 		txnOp := p.StartCNTxn()
 		_, handles := p.CreateDBAndTables(txnOp, databaseName, schema)
@@ -534,7 +533,7 @@ func Test_SubscribeUnsubscribeConsistency(t *testing.T) {
 		txnOp := p.StartCNTxn()
 		_, handles := p.CreateDBAndTables(txnOp, databaseName, schema)
 		tH := handles[0]
-		require.Nil(t, tH.Write(p.Ctx, containers.ToCNBatch(bats[0]), schema.Attrs()))
+		require.Nil(t, tH.Write(p.Ctx, bats[0].AsBatch(), schema.Attrs()))
 		require.Nil(t, txnOp.Commit(p.Ctx))
 		testutil2.CompactBlocks(t, accountId, taeEngine.GetDB(), databaseName, schema, false)
 	}

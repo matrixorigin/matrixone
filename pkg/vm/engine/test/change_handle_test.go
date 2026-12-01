@@ -51,7 +51,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 	catalog2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	testutil2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
@@ -632,7 +631,7 @@ func TestChangesHandleForCNWrite(t *testing.T) {
 		require.NoError(t, err)
 
 		for idx := 0; idx < blockCnt; idx++ {
-			require.NoError(t, relation.Write(ctx, containers.ToCNBatch(bats[idx]), schema.Attrs()))
+			require.NoError(t, relation.Write(ctx, bats[idx].AsBatch(), schema.Attrs()))
 		}
 
 		require.NoError(t, txn.Commit(ctx))
@@ -747,7 +746,7 @@ func TestChangesHandle4(t *testing.T) {
 		require.NoError(t, err)
 
 		for idx := 3; idx < batchCount; idx++ {
-			require.NoError(t, relation.Write(ctx, containers.ToCNBatch(bats[idx]), schema.Attrs()))
+			require.NoError(t, relation.Write(ctx, bats[idx].AsBatch(), schema.Attrs()))
 		}
 
 		require.NoError(t, txn.Commit(ctx))
@@ -1078,7 +1077,7 @@ func TestChangesHandleStaleFiles1(t *testing.T) {
 	)
 	writer, err := objectio.NewObjectWriterSpecial(objectio.WriterCheckpoint, gcTSFileName, fs)
 	assert.NoError(t, err)
-	_, err = writer.Write(containers.ToCNBatch(bat))
+	_, err = writer.Write(bat.AsBatch())
 	assert.NoError(t, err)
 	_, err = writer.WriteEnd(ctx)
 	assert.NoError(t, err)
@@ -1160,7 +1159,7 @@ func TestChangesHandleStaleFiles2(t *testing.T) {
 		require.NoError(t, err)
 
 		for idx := 0; idx < blockCnt; idx++ {
-			require.NoError(t, relation.Write(ctx, containers.ToCNBatch(bats[idx]), schema.Attrs()))
+			require.NoError(t, relation.Write(ctx, bats[idx].AsBatch(), schema.Attrs()))
 		}
 
 		require.NoError(t, txn.Commit(ctx))
@@ -1202,7 +1201,7 @@ func TestChangesHandleStaleFiles2(t *testing.T) {
 			)
 			writer, err := objectio.NewObjectWriterSpecial(objectio.WriterCheckpoint, gcTSFileName, fs)
 			assert.NoError(t, err)
-			_, err = writer.Write(containers.ToCNBatch(bat))
+			_, err = writer.Write(bat.AsBatch())
 			assert.NoError(t, err)
 			_, err = writer.WriteEnd(ctx)
 			assert.NoError(t, err)
@@ -1995,7 +1994,7 @@ func TestISCPExecutor1(t *testing.T) {
 
 	tableID := rel.GetTableID(ctxWithTimeout)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]), cnConsumerAttrs)
+	err = rel.Write(ctxWithTimeout, bats[0].AsBatch(), cnConsumerAttrs)
 	require.NoError(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -2072,7 +2071,7 @@ func TestISCPExecutor1(t *testing.T) {
 	_, rel, txn, err = disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
 	require.Nil(t, err)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[1]), cnConsumerAttrs)
+	err = rel.Write(ctxWithTimeout, bats[1].AsBatch(), cnConsumerAttrs)
 	require.NoError(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -2464,7 +2463,7 @@ func TestISCPExecutor3(t *testing.T) {
 		_, rel, txn, err := disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
 		require.Nil(t, err)
 
-		err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[idx]), cnConsumerAttrs)
+		err = rel.Write(ctxWithTimeout, bats[idx].AsBatch(), cnConsumerAttrs)
 		require.NoError(t, err)
 
 		require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -2687,7 +2686,7 @@ func TestISCPExecutor4(t *testing.T) {
 		_, rel, txn, err := disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
 		require.NoError(t, err)
 
-		err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[idx]), cnConsumerAttrs)
+		err = rel.Write(ctxWithTimeout, bats[idx].AsBatch(), cnConsumerAttrs)
 		require.NoError(t, err)
 
 		require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -3122,7 +3121,7 @@ func TestISCPExecutor7(t *testing.T) {
 
 	tableID := rel.GetTableID(ctxWithTimeout)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]), cnConsumerAttrs)
+	err = rel.Write(ctxWithTimeout, bats[0].AsBatch(), cnConsumerAttrs)
 	require.NoError(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -3524,7 +3523,7 @@ func TestISCPExecutor8(t *testing.T) {
 
 	tableID := rel.GetTableID(ctxWithTimeout)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]), cnConsumerAttrs)
+	err = rel.Write(ctxWithTimeout, bats[0].AsBatch(), cnConsumerAttrs)
 	require.NoError(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -3711,7 +3710,7 @@ func TestUpdateJobSpec(t *testing.T) {
 		_, rel, txn, err := disttaeEngine.GetTable(ctxWithTimeout, dbName, tableName)
 		require.NoError(t, err)
 
-		err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[idx]), cnConsumerAttrs)
+		err = rel.Write(ctxWithTimeout, bats[idx].AsBatch(), cnConsumerAttrs)
 		require.NoError(t, err)
 
 		require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -3960,7 +3959,7 @@ func TestGCInMemoryJob(t *testing.T) {
 
 	tableID := rel.GetTableID(ctxWithTimeout)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]), cnConsumerAttrs)
+	err = rel.Write(ctxWithTimeout, bats[0].AsBatch(), cnConsumerAttrs)
 	require.NoError(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -4174,7 +4173,7 @@ func TestIteration(t *testing.T) {
 	_, rel, txn, err := disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table1")
 	require.Nil(t, err)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bat1), cnConsumerAttrs)
+	err = rel.Write(ctxWithTimeout, bat1.AsBatch(), cnConsumerAttrs)
 	require.NoError(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -4182,7 +4181,7 @@ func TestIteration(t *testing.T) {
 	_, rel, txn, err = disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table2")
 	require.Nil(t, err)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bat2), cnConsumerAttrs)
+	err = rel.Write(ctxWithTimeout, bat2.AsBatch(), cnConsumerAttrs)
 	require.NoError(t, err)
 
 	tableID2 := rel.GetTableID(ctxWithTimeout)
@@ -4448,7 +4447,7 @@ func TestInvalidTimestamp(t *testing.T) {
 
 	tableID := rel.GetTableID(ctxWithTimeout)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]), cnConsumerAttrs)
+	err = rel.Write(ctxWithTimeout, bats[0].AsBatch(), cnConsumerAttrs)
 	require.Nil(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -4777,7 +4776,7 @@ func TestStartFromNow(t *testing.T) {
 
 	tableID := rel.GetTableID(ctxWithTimeout)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]), cnConsumerAttrs)
+	err = rel.Write(ctxWithTimeout, bats[0].AsBatch(), cnConsumerAttrs)
 	require.Nil(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -4890,7 +4889,7 @@ func TestApplyISCPLog(t *testing.T) {
 
 	tableID := rel.GetTableID(ctxWithTimeout)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]), cnConsumerAttrs)
+	err = rel.Write(ctxWithTimeout, bats[0].AsBatch(), cnConsumerAttrs)
 	require.Nil(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -5016,7 +5015,7 @@ func TestISCPResumeRecoversAcceptedIteration(t *testing.T) {
 	_, rel, txn, err := disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
 	require.NoError(t, err)
 	tableID := rel.GetTableID(ctxWithTimeout)
-	require.NoError(t, rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]), cnConsumerAttrs))
+	require.NoError(t, rel.Write(ctxWithTimeout, bats[0].AsBatch(), cnConsumerAttrs))
 	require.NoError(t, txn.Commit(ctxWithTimeout))
 	minimumRecoveredWatermark := taeHandler.GetDB().TxnMgr.Now()
 
@@ -5455,7 +5454,7 @@ func TestStaleRead(t *testing.T) {
 
 	tableID := rel.GetTableID(ctxWithTimeout)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]), cnConsumerAttrs)
+	err = rel.Write(ctxWithTimeout, bats[0].AsBatch(), cnConsumerAttrs)
 	require.NoError(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -5764,7 +5763,7 @@ func TestCheckLeaseFailed(t *testing.T) {
 
 	tableID := rel.GetTableID(ctxWithTimeout)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]), cnConsumerAttrs)
+	err = rel.Write(ctxWithTimeout, bats[0].AsBatch(), cnConsumerAttrs)
 	require.Nil(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -5821,7 +5820,7 @@ func TestCheckLeaseFailed(t *testing.T) {
 	_, rel, txn, err = disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
 	require.Nil(t, err)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[1]), cnConsumerAttrs)
+	err = rel.Write(ctxWithTimeout, bats[1].AsBatch(), cnConsumerAttrs)
 	require.Nil(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -6180,7 +6179,7 @@ func TestISCPTableIDChange(t *testing.T) {
 
 	tableID := rel.GetTableID(ctxWithTimeout)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]), cnConsumerAttrs)
+	err = rel.Write(ctxWithTimeout, bats[0].AsBatch(), cnConsumerAttrs)
 	require.NoError(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -6267,7 +6266,7 @@ func TestISCPTableIDChange(t *testing.T) {
 	_, rel, txn, err = disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
 	require.NoError(t, err)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[1]), cnConsumerAttrs)
+	err = rel.Write(ctxWithTimeout, bats[1].AsBatch(), cnConsumerAttrs)
 	require.NoError(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))

@@ -25,28 +25,27 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 type MockDataProvider struct {
-	providers map[int]containers.Vector
+	providers map[int]*vector.Vector
 }
 
 func NewMockDataProvider() *MockDataProvider {
 	return &MockDataProvider{
-		providers: make(map[int]containers.Vector),
+		providers: make(map[int]*vector.Vector),
 	}
 }
 
 func (p *MockDataProvider) Reset() {
-	p.providers = make(map[int]containers.Vector)
+	p.providers = make(map[int]*vector.Vector)
 }
 
-func (p *MockDataProvider) AddColumnProvider(colIdx int, provider containers.Vector) {
+func (p *MockDataProvider) AddColumnProvider(colIdx int, provider *vector.Vector) {
 	p.providers[colIdx] = provider
 }
 
-func (p *MockDataProvider) GetColumnProvider(colIdx int) containers.Vector {
+func (p *MockDataProvider) GetColumnProvider(colIdx int) *vector.Vector {
 	if p == nil {
 		return nil
 	}
@@ -54,7 +53,7 @@ func (p *MockDataProvider) GetColumnProvider(colIdx int) containers.Vector {
 }
 
 func appendMockFloats[T ~float32 | ~float64](
-	vec containers.Vector,
+	vec *vector.Vector,
 	rows int,
 	unique bool,
 	next func() T,
@@ -84,8 +83,8 @@ func appendMockFloats[T ~float32 | ~float64](
 	}
 }
 
-func MockVector(t types.Type, rows int, unique bool, provider containers.Vector) (vec containers.Vector) {
-	vec = containers.MakeVector(t, common.DefaultAllocator)
+func MockVector(t types.Type, rows int, unique bool, provider *vector.Vector) (vec *vector.Vector) {
+	vec = vector.NewVec(t, common.DefaultAllocator)
 	if provider != nil {
 		if n := provider.Length(); n > 0 {
 			if err := vec.UnionBatch(provider, 0, n, nil, vec.MPool()); err != nil {
@@ -307,8 +306,8 @@ func MockVector(t types.Type, rows int, unique bool, provider containers.Vector)
 	return
 }
 
-func MockVector2(typ types.Type, rows int, offset int) containers.Vector {
-	vec := containers.MakeVector(typ, common.DefaultAllocator)
+func MockVector2(typ types.Type, rows int, offset int) *vector.Vector {
+	vec := vector.NewVec(typ, common.DefaultAllocator)
 	// typeswitch:partial default mocks the other fixed-size types and panics on varlen types
 	switch typ.Oid {
 	case types.T_bool:
