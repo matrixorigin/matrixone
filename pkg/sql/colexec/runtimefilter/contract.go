@@ -363,11 +363,23 @@ func CloseFloatSignedZero(
 	vec *vector.Vector,
 	mp *mpool.MPool,
 ) error {
+	_, err := prepareFloatKeys(vec, mp, false)
+	return err
+}
+
+// PrepareFloatJoinFilter closes signed zero for an optional scan IN filter.
+// If any key is NaN, IN/block pruning is not a superset of the hash join:
+// the caller must publish PASS for the entire filter, not just omit that key.
+func PrepareFloatJoinFilter(vec *vector.Vector, mp *mpool.MPool) (usable bool, err error) {
+	return prepareFloatKeys(vec, mp, true)
+}
+
+func prepareFloatKeys(vec *vector.Vector, mp *mpool.MPool, rejectNaN bool) (bool, error) {
 	if vec == nil || mp == nil {
-		return moerr.NewInternalErrorNoCtx("invalid float runtime-filter vector")
+		return false, moerr.NewInternalErrorNoCtx("invalid float runtime-filter vector")
 	}
 	if vec.IsConst() {
-		return moerr.NewInternalErrorNoCtx(
+		return false, moerr.NewInternalErrorNoCtx(
 			"float runtime-filter signed-zero closure requires a flat vector")
 	}
 
@@ -380,6 +392,9 @@ func CloseFloatSignedZero(
 				continue
 			}
 			bits := math.Float32bits(value)
+			if rejectNaN && math.IsNaN(float64(value)) {
+				return false, nil
+			}
 			if bits<<1 != 0 {
 				continue
 			}
@@ -395,6 +410,9 @@ func CloseFloatSignedZero(
 				continue
 			}
 			bits := math.Float64bits(value)
+			if rejectNaN && math.IsNaN(value) {
+				return false, nil
+			}
 			if bits<<1 != 0 {
 				continue
 			}
@@ -405,10 +423,10 @@ func CloseFloatSignedZero(
 			}
 		}
 	default:
-		return moerr.NewInternalErrorNoCtx("non-float runtime filter requested signed-zero closure")
+		return false, moerr.NewInternalErrorNoCtx("non-float runtime filter requested signed-zero closure")
 	}
 	if hasPositiveZero == hasNegativeZero {
-		return nil
+		return true, nil
 	}
 
 	if vec.GetType().Oid == types.T_float32 {
@@ -416,14 +434,14 @@ func CloseFloatSignedZero(
 		if hasPositiveZero {
 			value = math.Float32frombits(uint32(1) << 31)
 		}
-		return MarkOptionalAllocationError(
+		return true, MarkOptionalAllocationError(
 			vector.AppendFixed(vec, value, false, mp))
 	}
 	value := float64(0)
 	if hasPositiveZero {
 		value = math.Float64frombits(uint64(1) << 63)
 	}
-	return MarkOptionalAllocationError(
+	return true, MarkOptionalAllocationError(
 		vector.AppendFixed(vec, value, false, mp))
 }
 

@@ -90,12 +90,16 @@ func ivfKeyMatcher(encoded []byte, probeType types.Type) (func(*vector.Vector, i
 
 	switch keyType.Oid {
 	case types.T_float32:
-		normalizer := types.NewFloat32ScaleNormalizer(keyType.Scale)
-		return newIVFKeySet(&keys, func(v *vector.Vector, row int) float32 {
-			return normalizer.Normalize(vector.GetFixedAtNoTypeCheck[float32](v, row))
+		// These are identities of already-qualified rows, not a SQL "="
+		// predicate. Floating map keys cannot find even the same NaN again.
+		codec := keycodec.NewFloat32Codec(keyType.Scale)
+		return newIVFKeySet(&keys, func(v *vector.Vector, row int) uint32 {
+			return codec.CanonicalBits(vector.GetFixedAtNoTypeCheck[float32](v, row))
 		}), nil
 	case types.T_float64:
-		return newIVFKeySet(&keys, vector.GetFixedAtNoTypeCheck[float64]), nil
+		return newIVFKeySet(&keys, func(v *vector.Vector, row int) uint64 {
+			return keycodec.CanonicalFloat64Bits(vector.GetFixedAtNoTypeCheck[float64](v, row))
+		}), nil
 	}
 
 	set := make(map[string]struct{}, keys.Length())

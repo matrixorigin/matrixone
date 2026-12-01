@@ -213,6 +213,7 @@ func (hashBuild *HashBuild) handleDirectRuntimeFilterRuns(proc *process.Process,
 	runs := make([]*vector.Vector, 0, count)
 	rows := 0
 	sortInEncoding := runtimefilter.ExactFilterDataSorter(*hb.uniqueKeys.first.vecs[slot].GetType()) != nil
+	usable := true
 	err = hb.uniqueKeys.visit(func(vecs []*vector.Vector) error {
 		if err := checkHashBuildCanceled(proc); err != nil {
 			return err
@@ -222,8 +223,16 @@ func (hashBuild *HashBuild) handleDirectRuntimeFilterRuns(proc *process.Process,
 		}
 		v := vecs[slot]
 		if encoding == keycodec.ExactRuntimeFilterFloatZeroClosed {
-			if err := runtimefilter.CloseFloatSignedZero(v, proc.Mp()); err != nil {
+			if !usable {
+				return nil
+			}
+			ok, err := runtimefilter.PrepareFloatJoinFilter(v, proc.Mp())
+			if err != nil {
 				return err
+			}
+			if !ok {
+				usable = false
+				return nil
 			}
 		}
 		v.GetNulls().Reset()
@@ -240,7 +249,7 @@ func (hashBuild *HashBuild) handleDirectRuntimeFilterRuns(proc *process.Process,
 		}
 		return err
 	}
-	if rows > int(spec.UpperLimit) {
+	if !usable || rows > int(spec.UpperLimit) {
 		return pass()
 	}
 	data, release, err := runtimefilter.MarshalExactFilterRuns(proc.Ctx, runs, proc.Mp(), hb.mapAllocationAccount, HashBuildAllocationOwner, HashBuildAllocationSiteRuntimeFilterPayload)

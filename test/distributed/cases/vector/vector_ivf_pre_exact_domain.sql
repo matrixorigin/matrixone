@@ -46,13 +46,47 @@ rollback;
 create table fpkeys(id double primary key, seq int, v vecf32(2));
 insert into fpkeys select cast(concat(seq,'e-80') as double), seq, v from tskeys;
 insert into fpkeys select cast(concat('-',seq,'e90') as double), -seq, v from tskeys;
+-- Both PKs below display as NaN. Only the second is eligible for the later insert-select.
+insert into fpkeys values (serial_extract(x'21fff8000000000001',0 as double),-201,'[0,0]'),
+(serial_extract(x'21fff8000000000002',0 as double),-202,'[0.5,0]');
 create index vf using ivfflat on fpkeys(v) lists=1 op_type 'vector_l2_ops';
+-- Persist the base table: a page made entirely of NaN keys must survive join-back pruning.
+select mo_ctl('dn','flush','ivf_pre_keys.fpkeys') like '%"OK"%' as flushed;
+select seq from fpkeys where seq < -200 order by l2_distance(v,'[0,0]') limit 2;
 select seq from fpkeys where seq between -171 and -1 order by l2_distance(v,'[0,0]') limit 3;
 start transaction;
 insert into sink select seq from fpkeys where seq between 1 and 171 order by l2_distance(v,'[0,0]') limit 10;
+insert into sink select seq from fpkeys where seq=-202 or seq=1 order by l2_distance(v,'[0,0]') limit 1;
 commit;
 -- @session:id=1{
 select seq from ivf_pre_keys.sink order by seq;
+-- @session}
+-- A non-covering secondary index supplies a second PK filter. Retain the matching
+-- NaN row without admitting the other NaN or finite rows from the same block.
+create table backfill_keys(id double primary key, seq int, v vecf32(2), note varchar(24), unique index sq(seq));
+insert into backfill_keys select id,seq,v,concat('doc:',seq) from fpkeys;
+create index vbf using ivfflat on backfill_keys(v) lists=1 op_type 'vector_l2_ops';
+select mo_ctl('dn','flush','ivf_pre_keys.backfill_keys') like '%"OK"%' as flushed;
+create table backfill_sink(seq int,note varchar(24));
+start transaction;
+insert into backfill_sink select seq,note from backfill_keys where seq=-202 order by l2_distance(v,'[0,0]') limit 1;
+commit;
+-- @session:id=1{
+select seq,note from ivf_pre_keys.backfill_sink order by seq;
+-- @session}
+select seq,note from backfill_keys where seq in (-202,1) order by seq;
+select count(*) as absent_rows from backfill_keys where seq=-999;
+-- Replay typed keys rather than FLOAT literals: constant conversion would quiet the signaling NaN.
+create table float_src(raw varbinary(5), seq int, v vecf32(2));
+insert into float_src values (x'20ff800001',-1,'[0,0]'),(x'20ffc00001',1,'[3,0]'),(x'20bf800000',2,'[1,0]');
+create table scaled_keys(id float(12,4) primary key, seq int, v vecf32(2));
+insert into scaled_keys select serial_extract(cast(raw as varchar(5)),0 as float(12,4)),seq,v from float_src;
+select seq,hex(serial(id)) as stored_key from scaled_keys order by seq;
+create index vs using ivfflat on scaled_keys(v) lists=1 op_type 'vector_l2_ops';
+create table scaled_result(seq int, distance int);
+insert into scaled_result select seq,l2_distance(v,'[0,0]') from scaled_keys where seq>=1 order by l2_distance(v,'[0,0]') limit 1;
+-- @session:id=1{
+select seq,distance from ivf_pre_keys.scaled_result;
 -- @session}
 -- More than one key chunk. The closest keys are excluded and row 8290 has no distance.
 create table bkeys(id varbinary(16) primary key, seq int, tag varchar(8), v vecf32(2));
