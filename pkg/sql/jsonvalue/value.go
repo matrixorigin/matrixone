@@ -95,11 +95,12 @@ func NewOpaqueValueEncoder(ctx context.Context, v *vector.Vector) (OpaqueValueEn
 	var encoder OpaqueValueEncoder
 	if binaryType {
 		values, area := vector.MustVarlenaRawData(v)
+		codec := bytejson.NewMySQLOpaqueEncoder(fieldType)
 		encoder.Size = func(row int) (int, error) {
-			return bytejson.MySQLOpaqueValueSize(fieldType, len(values[row].GetByteSlice(area)))
+			return codec.Size(len(values[row].GetByteSlice(area)))
 		}
 		encoder.Append = func(dst []byte, row int) ([]byte, error) {
-			return bytejson.AppendMySQLOpaque(dst, fieldType, values[row].GetByteSlice(area))
+			return codec.Append(dst, values[row].GetByteSlice(area))
 		}
 	} else {
 		byteLen, err := bitPayloadLen(typ.Width, ctx)
@@ -109,12 +110,13 @@ func NewOpaqueValueEncoder(ctx context.Context, v *vector.Vector) (OpaqueValueEn
 			width := max(typ.Width, 1)
 			mask := ^uint64(0) >> uint(64-width)
 			values := vector.MustFixedColNoTypeCheck[uint64](v)
-			size, err := bytejson.MySQLOpaqueValueSize(mysqlTypeBit, byteLen)
+			codec := bytejson.NewMySQLOpaqueEncoder(mysqlTypeBit)
+			size, err := codec.Size(byteLen)
 			encoder.Size = func(int) (int, error) { return size, err }
 			encoder.Append = func(dst []byte, row int) ([]byte, error) {
 				var raw [8]byte
 				binary.BigEndian.PutUint64(raw[:], values[row]&mask)
-				return bytejson.AppendMySQLOpaque(dst, mysqlTypeBit, raw[8-byteLen:])
+				return codec.Append(dst, raw[8-byteLen:])
 			}
 		}
 	}

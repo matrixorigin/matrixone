@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"strconv"
@@ -151,12 +152,14 @@ func TestMySQLOpaqueSizeAppendMatchesBuild(t *testing.T) {
 		{name: "blob-tail", fieldType: 252, payload: []byte{0x00, 0x80}, want: "base64:type252:AIA="},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			size, err := MySQLOpaqueValueSize(tc.fieldType, len(tc.payload))
+			encoder := NewMySQLOpaqueEncoder(tc.fieldType)
+			size, err := encoder.Size(len(tc.payload))
 			require.NoError(t, err)
-			appended, err := AppendMySQLOpaque(append([]byte(nil), sentinel...),
-				tc.fieldType, tc.payload)
+			dst := append(make([]byte, 0, len(sentinel)+size), sentinel...)
+			appended, err := encoder.Append(dst, tc.payload)
 			require.NoError(t, err)
 			require.Len(t, appended, len(sentinel)+size)
+			require.Same(t, &dst[0], &appended[0])
 			require.Equal(t, sentinel, appended[:len(sentinel)])
 
 			built, err := NewMySQLOpaque(MySQLOpaqueProtocolVersion, tc.fieldType, tc.payload)
@@ -170,8 +173,26 @@ func TestMySQLOpaqueSizeAppendMatchesBuild(t *testing.T) {
 		})
 	}
 
+	// These payloads cross two uvarint length boundaries for tags of
+	// different widths.
+	for _, fieldType := range []uint8{9, 15, 100, 255} {
+		encoder := NewMySQLOpaqueEncoder(fieldType)
+		for _, payloadLen := range []int{84, 85, 86, 12276, 12277, 12280} {
+			payload := bytes.Repeat([]byte{0xff}, payloadLen)
+			want := fmt.Sprintf("base64:type%d:%s", fieldType, base64.StdEncoding.EncodeToString(payload))
+			size, err := encoder.Size(payloadLen)
+			require.NoError(t, err)
+			appended, err := encoder.Append(nil, payload)
+			require.NoError(t, err)
+			require.Len(t, appended, size)
+			var restored ByteJson
+			require.NoError(t, restored.Unmarshal(appended))
+			require.Equal(t, want, string(restored.GetString()))
+		}
+	}
+
 	for _, payloadLen := range []int{-1, math.MaxInt} {
-		_, err := MySQLOpaqueValueSize(252, payloadLen)
+		_, err := NewMySQLOpaqueEncoder(252).Size(payloadLen)
 		require.Error(t, err)
 	}
 }
