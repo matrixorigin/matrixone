@@ -251,6 +251,11 @@ $$
 rows, err = mo.sql("select q.`max(db_join_clone_src.t1.c)` from (select max(db_join_clone_src.t1.c) from db_join_clone_src.t1) q")
 out_answer = rows[0][0] if err == None else err
 $$;
+create procedure db_join_clone_src.p_single_sample_heading(out answer varchar(128)) language 'starlark'
+$$
+rows, err = mo.sql("select q.`db_join_clone_src.t1.c + 1` from (select sample(db_join_clone_src.t1.c + 1, 100 percent) from db_join_clone_src.t1) q")
+out_answer = rows[0][0] if err == None else err
+$$;
 create database db_join_clone_dst clone db_join_clone_src;
 call db_join_clone_src.p(@join_source);
 call db_join_clone_dst.p(@join_target);
@@ -314,6 +319,11 @@ call db_join_clone_dst.p_derived_heading(@derived_target);
 select @derived_source, @derived_target;
 @derived_source    @derived_target
 3    9
+call db_join_clone_src.p_single_sample_heading(@sample_source);
+call db_join_clone_dst.p_single_sample_heading(@sample_target);
+select @sample_source, @sample_target;
+@sample_source    @sample_target
+4    10
 drop database db_join_clone_dst;
 drop database db_join_clone_src;
 
@@ -418,6 +428,29 @@ select @original_sort_result;
 2
 create database db_clone_unaudited_copy clone db_clone_unaudited;
 not supported: cannot safely rewrite SQL passed to mo.sql in cloned Starlark routine at line 2: not supported: cannot safely preserve a cloned Starlark SQL column name used by an unqualified clause reference
+select count(*) as target_databases from mo_catalog.mo_database where datname = 'db_clone_unaudited_copy';
+target_databases
+0
+select count(*) as target_tables from mo_catalog.mo_tables where reldatabase = 'db_clone_unaudited_copy';
+target_tables
+0
+select count(*) as target_procedures from mo_catalog.mo_stored_procedure where db = 'db_clone_unaudited_copy';
+target_procedures
+0
+drop procedure db_clone_unaudited.p;
+create table db_clone_unaudited.sample_probe(id int, v int);
+insert into db_clone_unaudited.sample_probe values (3, 15);
+create procedure db_clone_unaudited.p(out answer varchar(128)) language 'starlark'
+$$
+rows, err = mo.sql("select q.`db_clone_unaudited.sample_probe.id + 1`, q.`db_clone_unaudited.sample_probe.v + 2` from (select sample(db_clone_unaudited.sample_probe.id + 1, db_clone_unaudited.sample_probe.v + 2, 100 percent) from db_clone_unaudited.sample_probe) q")
+out_answer = ":".join(rows[0]) if err == None else err
+$$;
+call db_clone_unaudited.p(@original_sample_result);
+select @original_sample_result;
+@original_sample_result
+4:17
+create database db_clone_unaudited_copy clone db_clone_unaudited;
+not supported: cannot safely rewrite SQL passed to mo.sql in cloned Starlark routine at line 2: not supported: cannot safely preserve cloned Starlark SQL SAMPLE column names
 select count(*) as target_databases from mo_catalog.mo_database where datname = 'db_clone_unaudited_copy';
 target_databases
 0

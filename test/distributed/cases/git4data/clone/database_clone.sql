@@ -189,6 +189,11 @@ $$
 rows, err = mo.sql("select q.`max(db_join_clone_src.t1.c)` from (select max(db_join_clone_src.t1.c) from db_join_clone_src.t1) q")
 out_answer = rows[0][0] if err == None else err
 $$;
+create procedure db_join_clone_src.p_single_sample_heading(out answer varchar(128)) language 'starlark'
+$$
+rows, err = mo.sql("select q.`db_join_clone_src.t1.c + 1` from (select sample(db_join_clone_src.t1.c + 1, 100 percent) from db_join_clone_src.t1) q")
+out_answer = rows[0][0] if err == None else err
+$$;
 create database db_join_clone_dst clone db_join_clone_src;
 call db_join_clone_src.p(@join_source);
 call db_join_clone_dst.p(@join_target);
@@ -225,6 +230,9 @@ select @show_source, @show_target;
 call db_join_clone_src.p_derived_heading(@derived_source);
 call db_join_clone_dst.p_derived_heading(@derived_target);
 select @derived_source, @derived_target;
+call db_join_clone_src.p_single_sample_heading(@sample_source);
+call db_join_clone_dst.p_single_sample_heading(@sample_target);
+select @sample_source, @sample_target;
 drop database db_join_clone_dst;
 drop database db_join_clone_src;
 
@@ -298,6 +306,20 @@ out_answer = rows[0][0] if err == None else err
 $$;
 call db_clone_unaudited.p(@original_sort_result);
 select @original_sort_result;
+create database db_clone_unaudited_copy clone db_clone_unaudited;
+select count(*) as target_databases from mo_catalog.mo_database where datname = 'db_clone_unaudited_copy';
+select count(*) as target_tables from mo_catalog.mo_tables where reldatabase = 'db_clone_unaudited_copy';
+select count(*) as target_procedures from mo_catalog.mo_stored_procedure where db = 'db_clone_unaudited_copy';
+drop procedure db_clone_unaudited.p;
+create table db_clone_unaudited.sample_probe(id int, v int);
+insert into db_clone_unaudited.sample_probe values (3, 15);
+create procedure db_clone_unaudited.p(out answer varchar(128)) language 'starlark'
+$$
+rows, err = mo.sql("select q.`db_clone_unaudited.sample_probe.id + 1`, q.`db_clone_unaudited.sample_probe.v + 2` from (select sample(db_clone_unaudited.sample_probe.id + 1, db_clone_unaudited.sample_probe.v + 2, 100 percent) from db_clone_unaudited.sample_probe) q")
+out_answer = ":".join(rows[0]) if err == None else err
+$$;
+call db_clone_unaudited.p(@original_sample_result);
+select @original_sample_result;
 create database db_clone_unaudited_copy clone db_clone_unaudited;
 select count(*) as target_databases from mo_catalog.mo_database where datname = 'db_clone_unaudited_copy';
 select count(*) as target_tables from mo_catalog.mo_tables where reldatabase = 'db_clone_unaudited_copy';

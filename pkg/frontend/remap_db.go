@@ -840,10 +840,12 @@ func remapDbInSelectProjection(expr *tree.SelectExpr, remap remapDbContext) stri
 		remapDbInExpr(expr.Expr, remap)
 		return ""
 	}
-	switch expr.Expr.(type) {
-	case *tree.UnresolvedName, tree.UnqualifiedStar, *tree.SampleExpr:
-		// These use the bound column names or expand to more than one column.
+	switch projection := expr.Expr.(type) {
+	case *tree.UnresolvedName, tree.UnqualifiedStar:
+		// Direct column references and stars retain their bound names.
 		remapDbInExpr(expr.Expr, remap)
+	case *tree.SampleExpr:
+		return remapDbInSampleProjection(expr, projection, remap)
 	default:
 		heading := plan.SelectOutputColumnHeading(*expr)
 		remapDbInExpr(expr.Expr, remap)
@@ -853,6 +855,32 @@ func remapDbInSelectProjection(expr *tree.SelectExpr, remap remapDbContext) stri
 			expr.As = tree.NewCStr(heading, remap.lowerCaseTableNames)
 			return heading
 		}
+	}
+	return ""
+}
+
+func remapDbInSampleProjection(expr *tree.SelectExpr, sample *tree.SampleExpr, remap remapDbContext) string {
+	columns, star := sample.GetColumns()
+	if star {
+		return ""
+	}
+	headings := make([]string, len(columns))
+	for i, column := range columns {
+		headings[i] = plan.SelectOutputColumnHeading(tree.SelectExpr{Expr: column})
+	}
+	remapDbInExpr(sample, remap)
+	for i, column := range columns {
+		if headings[i] == plan.SelectOutputColumnHeading(tree.SelectExpr{Expr: column}) {
+			continue
+		}
+		// The binder expands SAMPLE's expressions into separate columns,
+		// but SQL only permits an alias when there is one output column.
+		if len(columns) != 1 || headings[i] == "" {
+			remap.fail(moerr.NewNotSupported(remap.ctx, "cannot safely preserve cloned Starlark SQL SAMPLE column names"))
+			return ""
+		}
+		expr.As = tree.NewCStr(headings[i], remap.lowerCaseTableNames)
+		return headings[i]
 	}
 	return ""
 }
