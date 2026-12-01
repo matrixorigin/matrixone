@@ -313,9 +313,14 @@ func (ctx *FmtCtx) WriteValue(t P_TYPE, v string) (int, error) {
 func (ctx *FmtCtx) WriteStringQuote(v string) (int, error) {
 	if ctx.quoteString {
 		return ctx.WriteString(fmt.Sprintf("%q", v))
-	} else {
-		return ctx.WriteString(v)
 	}
+	if ctx.singleQuoteString {
+		if !ctx.NoBackslashEscape() {
+			v = FormatString(v)
+		}
+		return ctx.WriteValue(P_char, v)
+	}
+	return ctx.WriteString(v)
 }
 
 // needParens says if we need a parenthesis

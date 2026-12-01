@@ -489,7 +489,6 @@ type Fields struct {
 
 func (node *Fields) Format(ctx *FmtCtx) {
 	ctx.WriteString("fields")
-	prefix := ""
 	if node.Terminated != nil {
 		ctx.WriteString(" terminated by ")
 		if node.Terminated.Value == "" {
@@ -497,24 +496,20 @@ func (node *Fields) Format(ctx *FmtCtx) {
 		} else {
 			ctx.WriteStringQuote(node.Terminated.Value)
 		}
-		prefix = " "
 	}
-	if node.Optionally {
-		ctx.WriteString(prefix)
-		ctx.WriteString("optionally enclosed by ")
+	if node.EnclosedBy != nil && (node.Optionally || node.EnclosedBy.Value != 0 || ctx.singleQuoteString) {
+		if node.Optionally {
+			ctx.WriteString(" optionally")
+		}
+		ctx.WriteString(" enclosed by ")
 		if node.EnclosedBy.Value == 0 {
 			ctx.WriteString("''")
 		} else {
 			ctx.WriteStringQuote(string(node.EnclosedBy.Value))
 		}
-	} else if node.EnclosedBy != nil && node.EnclosedBy.Value != 0 {
-		ctx.WriteString(prefix)
-		ctx.WriteString("enclosed by ")
-		ctx.WriteStringQuote(string(node.EnclosedBy.Value))
 	}
 	if node.EscapedBy != nil {
-		ctx.WriteString(prefix)
-		ctx.WriteString("escaped by ")
+		ctx.WriteString(" escaped by ")
 		if node.EscapedBy.Value == 0 {
 			ctx.WriteString("''")
 		} else {
@@ -666,55 +661,65 @@ func escapeExportParamLiteral(val string) string {
 }
 
 func (ep *ExportParam) Format(ctx *FmtCtx) {
-	if ep.FilePath == "" {
+	if ep.FilePath == "" && !(ctx.singleQuoteString && ep.Outfile) {
 		return
 	}
 	ep.format(ctx, true)
 }
 
 func (ep *ExportParam) format(ctx *FmtCtx, withOutfile bool) {
+	writeOperand := ctx.WriteString
+	if ctx.singleQuoteString {
+		writeOperand = ctx.WriteStringQuote
+	}
 	ctx.WriteString("into")
 	if withOutfile {
 		ctx.WriteString(" outfile")
 	}
 	ctx.WriteByte(' ')
-	ctx.WriteString(ep.FilePath)
+	writeOperand(ep.FilePath)
 	// Format option (csv, jsonline, parquet)
 	if ep.ExportFormat != "" {
 		ctx.WriteString(" format ")
-		ctx.WriteString(ep.ExportFormat)
+		writeOperand(ep.ExportFormat)
 	}
 	// SplitSize option
 	if ep.SplitSize != 0 {
 		ctx.WriteString(" splitsize ")
-		ctx.WriteString(strconv.FormatUint(ep.SplitSize, 10))
+		writeOperand(strconv.FormatUint(ep.SplitSize, 10))
 	}
 	// Fields option (only for csv format or when format is not specified)
-	if ep.Fields != nil && (ep.ExportFormat == "" || ep.ExportFormat == "csv") {
+	if ep.Fields != nil && (ctx.singleQuoteString || ep.ExportFormat == "" || ep.ExportFormat == "csv") {
 		ctx.WriteByte(' ')
 		ep.Fields.Format(ctx)
 	}
-	if ep.Lines != nil && (ep.ExportFormat == "" || ep.ExportFormat == "csv") {
+	if ep.Lines != nil && (ctx.singleQuoteString || ep.ExportFormat == "" || ep.ExportFormat == "csv") {
 		ctx.WriteByte(' ')
 		ep.Lines.Format(ctx)
 	}
 	ctx.WriteString(" header ")
-	if ep.Header {
-		ctx.WriteString("true")
-	} else {
-		ctx.WriteString("false")
-	}
+	writeOperand(strconv.FormatBool(ep.Header))
 	if ep.MaxFileSize != 0 {
 		ctx.WriteString(" max_file_size ")
-		ctx.WriteString(strconv.FormatUint(ep.MaxFileSize, 10))
+		size := ep.MaxFileSize
+		if ctx.singleQuoteString {
+			size /= 1024 // SQL input is in KiB, while the AST stores bytes.
+		}
+		ctx.WriteString(strconv.FormatUint(size, 10))
 	}
 	if len(ep.ForceQuote) > 0 {
 		ctx.WriteString(" force_quote")
 		prefix := " "
-		for i := 0; i < len(ep.ForceQuote); i++ {
+		if ctx.singleQuoteString {
+			prefix = " ("
+		}
+		for _, name := range ep.ForceQuote {
 			ctx.WriteString(prefix)
-			ctx.WriteString(ep.ForceQuote[i])
+			ctx.WriteIdentifier(Identifier(name))
 			prefix = ", "
+		}
+		if ctx.singleQuoteString {
+			ctx.WriteByte(')')
 		}
 	}
 }

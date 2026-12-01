@@ -25,7 +25,7 @@ create procedure db0.p_clone_probe_starlark(out answer varchar) language 'starla
 $$
 attempt = 0
 while attempt < 1: attempt += 1 # Starlark loop comment
-rows, err = mo.sql("select v from db0.clone_probe where id = 1")
+rows, err = mo.sql("select v from db0.clone_probe where id = 1 and v regexp '[a-z]+-v[0-9]+' and v not regexp '^missing'")
 out_answer = "ERR" if err != None or attempt != 1 else rows[0][0]
 $$;
 create procedure db0.p_clone_probe_starlark_lhs(out answer varchar) language 'starlark'
@@ -157,6 +157,7 @@ $$
 rows, err = mo.sql("describe db_join_clone_src.t1 b")
 out_answer = rows[0][0] if err == None and len(rows) == 1 else "ERR"
 $$;
+create procedure db_join_clone_src.p_export(out answer int) language 'starlark' 'rows, err = mo.sql("select a, b from db_join_clone_src.t2 into outfile ''$resources/into_outfile/issue_29150_clone.csv'' fields terminated by ''|'' enclosed by '''' header ''false''")\nout_answer = 1 if err == None else 0';
 create database db_join_clone_dst clone db_join_clone_src;
 call db_join_clone_src.p(@join_source);
 call db_join_clone_dst.p(@join_target);
@@ -170,6 +171,10 @@ select @sample_succeeded;
 call db_join_clone_src.p_describe(@describe_source);
 call db_join_clone_dst.p_describe(@describe_target);
 select concat(@describe_source, ':', @describe_target) as described_columns;
+update db_join_clone_dst.t2 set a = 8 where a = 2;
+call db_join_clone_dst.p_export(@export_succeeded);
+select @export_succeeded;
+select hex(load_file(cast('file://$resources/into_outfile/issue_29150_clone.csv' as datalink))) as clone_export_bytes;
 drop database db_join_clone_dst;
 drop database db_join_clone_src;
 

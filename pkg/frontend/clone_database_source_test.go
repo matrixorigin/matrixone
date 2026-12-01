@@ -1071,6 +1071,25 @@ func TestRewriteCloneStarlarkSQLPreservesDescribeColumn(t *testing.T) {
 	require.Equal(t, "describe `target_db`.`probe` `other-col`", rewritten)
 }
 
+func TestRewriteCloneStarlarkSQLPreservesOutfileOptions(t *testing.T) {
+	ctx := context.Background()
+	const query = `select id from source_db.probe into outfile 'target''file.csv' format 'csv' splitsize '2K' fields terminated by '||' enclosed by '' escaped by '!' lines starting by '>' terminated by '\r\n' header 'false' max_file_size 8 force_quote (id)`
+	rewritten, err := rewriteCloneSQLRoutineBody(ctx, query, "", "source_db", "target_db", 1, cloneStarlarkSQLLiteral)
+	require.NoError(t, err)
+	require.Contains(t, rewritten, "`target_db`.`probe`")
+	original, err := parsers.Parse(ctx, dialect.MYSQL, query, 1)
+	require.NoError(t, err)
+	defer freeStatements(original)
+	statements, err := parsers.Parse(ctx, dialect.MYSQL, rewritten, 1)
+	require.NoError(t, err)
+	defer freeStatements(statements)
+	require.Len(t, statements, 1)
+	expected := tree.SelectIntoExport(original[0].(*tree.Select).Select)
+	actual := tree.SelectIntoExport(statements[0].(*tree.Select).Select)
+	require.NotNil(t, expected)
+	require.Equal(t, expected, actual)
+}
+
 func TestRewriteCloneStarlarkSQLPreservesJSONTableColumnSyntax(t *testing.T) {
 	const query = "select jt.`item-id` from source_db.probe t, json_table(t.doc, '$[*]' columns (`item-id` int path '$' null on error null on empty)) jt"
 	rewritten, err := rewriteCloneSQLRoutineBody(context.Background(), query, "", "source_db", "target_db", 1, cloneStarlarkSQLLiteral)
