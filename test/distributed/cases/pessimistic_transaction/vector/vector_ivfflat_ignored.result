@@ -102,6 +102,29 @@ select a from c order by l2_distance(v, '[1,2]') limit 3;
 1  𝄀
 2  𝄀
 4
+prepare ignored_topk from select a from c order by l2_distance(v, cast(? as vecf64(2))) limit 4;
+set @ignored_query = '[1,2]';
+execute ignored_topk using @ignored_query;
+➤ a[4,32,0]  𝄀
+1  𝄀
+2  𝄀
+4
+set @ignored_query = null;
+execute ignored_topk using @ignored_query;
+➤ a[4,32,0]  𝄀
+1  𝄀
+2  𝄀
+4  𝄀
+5
+set @ignored_query = '[5,6]';
+execute ignored_topk using @ignored_query;
+➤ a[4,32,0]  𝄀
+4  𝄀
+2  𝄀
+1
+deallocate prepare ignored_topk;
+select a from c order by l2_distance(v, '[1,2]') limit 3 by rank with option 'mode=force';
+internal error: l2 distance: vector magnitude is too large, the result overflows the element domain
 insert into c values (6,'u','[1e250,2]'),(7,'s','[1e260,2]');
 show index status from c;
 ➤ Key_name[12,65535,0]  ¦  Table[12,65535,0]  ¦  State[12,7,0]  ¦  Error_message[12,184,0]  ¦  Ignored_rows[-5,64,0]  ¦  Max_bad_records[-5,64,0]  ¦  Synced_at[93,19,0]  𝄀

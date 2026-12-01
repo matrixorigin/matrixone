@@ -81,7 +81,7 @@ func NewExactKeys(ctx context.Context, keys *keycodec.KeyPayload, typ types.Type
 // signed zero and NaN payloads. IVF uses it to filter stored row identities.
 func NewExactSerialFloatKeys(ctx context.Context, keys *keycodec.KeyPayload, probeType types.T, admission MemoryAdmission) (MembershipFilter, error) {
 	if keys == nil || keys.Type().Oid != types.T_varchar || keys.Type().Charset != types.CharsetBinary ||
-		(probeType != types.T_float32 && probeType != types.T_float64) {
+		(probeType != types.T_float32 && probeType != types.T_float64) { // typeswitch:partial the raw-bit codec below only decodes FLOAT and DOUBLE keys.
 		return nil, moerr.NewInvalidInputNoCtx("docfilter: invalid serialized float key domain")
 	}
 	return newExactKeys(ctx, keys, keys.Type(), probeType, admission)
@@ -242,6 +242,7 @@ func (f *exactKeys) Test(value []byte) bool {
 	}
 	if f.serialFloatProbe != 0 {
 		var bits uint64
+		// typeswitch:partial NewExactSerialFloatKeys admits only 4-byte FLOAT and 8-byte DOUBLE keys.
 		switch f.serialFloatProbe {
 		case types.T_float32:
 			if len(value) != 4 {

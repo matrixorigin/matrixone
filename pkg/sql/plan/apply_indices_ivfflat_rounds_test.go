@@ -51,13 +51,30 @@ func ivfRoundsPlanFixture(t *testing.T, sql string, configure ...func(*customMoc
 	defer statements[0].Free()
 	p, err := BuildPlan(ctx, statements[0], false, nil)
 	require.NoError(t, err)
+	if prepared := p.GetDcl().GetPrepare(); prepared != nil {
+		return prepared.Plan.GetQuery()
+	}
 	return p.GetQuery()
+}
+
+func TestIvfflatAsyncPreparedNotNullVector(t *testing.T) {
+	q := ivfRoundsPlanFixture(t, `prepare p from 'select id from ivf_rounds
+		order by l2_distance(v,cast(? as vecf32(2))) limit 3'`, func(_ *customMockCompilerContext, table *plan.TableDef) {
+		for _, index := range table.Indexes {
+			index.IndexAlgoParams = `{"async":"true","max_bad_records":"2","op_type":"vector_l2_ops","lists":"4"}`
+		}
+	})
+	union := findNodeUnder(q, q.Steps[0], plan.Node_UNION_ALL)
+	require.NotNil(t, union, "a NULL binding must still admit eligible base rows")
+	require.NotNil(t, findNodeUnder(q, union.Children[0], plan.Node_INDEX_SEARCH_SCAN), "valid bindings retain IVF")
+	require.Nil(t, findReachableSemiJoin(q, union.Children[0]), "the NOT NULL schema already proves the branches are disjoint")
 }
 
 func TestIvfflatOrdinaryTopKPreservesNullableCandidates(t *testing.T) {
 	for _, tc := range []struct {
 		name, where, rank                                   string
 		pre, domain, nullable, nullBranch, useIndex, covers bool
+		asyncParams                                         string
 	}{
 		{name: "covering", nullable: true, nullBranch: true, useIndex: true, covers: true},
 		{name: "residual", where: "where category=1", domain: true, nullable: true, nullBranch: true, useIndex: true},
@@ -67,6 +84,8 @@ func TestIvfflatOrdinaryTopKPreservesNullableCandidates(t *testing.T) {
 		{name: "NULL excluded by schema", useIndex: true, covers: true},
 		{name: "explicit rank", nullable: true, rank: "by rank with option 'mode=post'", useIndex: true},
 		{name: "volatile filter", where: "where rand()<0.5", nullable: true},
+		{name: "async nullable exact sort", nullable: true, asyncParams: `{"async":"true","op_type":"vector_l2_ops","lists":"4"}`},
+		{name: "async ignored records", nullable: true, nullBranch: true, domain: true, useIndex: true, asyncParams: `{"async":"true","max_bad_records":"2","op_type":"vector_l2_ops","lists":"4"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			outputs := "id"
@@ -76,6 +95,11 @@ func TestIvfflatOrdinaryTopKPreservesNullableCandidates(t *testing.T) {
 			query := ivfRoundsPlanFixture(t, `select `+outputs+`, l2_distance(v,'[0,0]') as d from ivf_rounds `+tc.where+
 				` order by d limit 2 offset 1 `+tc.rank, func(ctx *customMockCompilerContext, table *plan.TableDef) {
 				table.Cols[1].Typ.NotNullable = !tc.nullable
+				if tc.asyncParams != "" {
+					for _, index := range table.Indexes {
+						index.IndexAlgoParams = tc.asyncParams
+					}
+				}
 				if tc.covers {
 					for _, index := range table.Indexes {
 						index.IncludedColumns = []string{"category"}
@@ -112,6 +136,14 @@ func TestIvfflatOrdinaryTopKPreservesNullableCandidates(t *testing.T) {
 			require.Nil(t, union.Offset)
 			require.NotNil(t, findNodeUnder(query, union.Children[0], plan.Node_INDEX_SEARCH_SCAN))
 			require.Equal(t, tc.domain, findReachableSemiJoin(query, union.Children[0]) != nil)
+			if tc.asyncParams != "" {
+				require.Len(t, search.RuntimeFilterProbeList, 1)
+				require.True(t, search.RuntimeFilterProbeList[0].MustApply)
+				semi := findReachableSemiJoin(query, union.Children[0])
+				keys := findNodeUnder(query, semi.Children[1], plan.Node_TABLE_SCAN)
+				require.NotNil(t, keys)
+				require.Equal(t, 1, countExprFunctionCalls(keys.FilterList, "isnotnull"))
+			}
 			nullScan := findNodeUnder(query, union.Children[1], plan.Node_TABLE_SCAN)
 			require.NotNil(t, nullScan)
 			require.Equal(t, uint64(3), nullScan.Limit.GetLit().GetU64Val())

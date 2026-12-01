@@ -179,6 +179,7 @@ func newPlanMembership(proc *process.Process, keys *keycodec.KeyPayload, pkType 
 	admission := docfilter.AdmissionForService(proc.GetService())
 	// The planner sends SERIAL(pk) for IVF's bitwise float row identity;
 	// entry vectors still expose raw keys for projection and storage filtering.
+	// typeswitch:partial NewExactSerialFloatKeys only accepts raw FLOAT and DOUBLE probes.
 	if (pkType.Oid == types.T_float32 || pkType.Oid == types.T_float64) && keys.Type().Oid == types.T_varchar {
 		return docfilter.NewExactSerialFloatKeys(proc.Ctx, keys, pkType.Oid, admission)
 	}

@@ -79,6 +79,20 @@ delete from c where a = 3;
 -- @wait_expect(2, 60)
 show index ignored from c;
 select a from c order by l2_distance(v, '[1,2]') limit 3;
+-- The same statement uses IVF for non-NULL bindings without scoring ignored
+-- vectors. A NULL binding makes all four base rows tie, including the ignored row.
+prepare ignored_topk from select a from c order by l2_distance(v, cast(? as vecf64(2))) limit 4;
+set @ignored_query = '[1,2]';
+-- @sortkey:0
+execute ignored_topk using @ignored_query;
+set @ignored_query = null;
+execute ignored_topk using @ignored_query;
+set @ignored_query = '[5,6]';
+-- @sortkey:0
+execute ignored_topk using @ignored_query;
+deallocate prepare ignored_topk;
+-- The overflow is still visible when exact ranking does evaluate that row.
+select a from c order by l2_distance(v, '[1,2]') limit 3 by rank with option 'mode=force';
 -- one row more than the limit stops the sync
 insert into c values (6,'u','[1e250,2]'),(7,'s','[1e260,2]');
 -- @ignore:6
