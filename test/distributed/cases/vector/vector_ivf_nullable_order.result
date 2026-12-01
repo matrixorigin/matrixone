@@ -23,7 +23,11 @@ select id from documents where category = 7 and embedding is not null order by l
 id
 1
 3
-select id, category from (select id, category, case when id = 3 then cast(null as vecf32(2)) else embedding end as v from documents where category = 7 and embedding is not null limit 2) as projected order by l2_distance(v, '[1,0]') limit 1;
+select id, cast(l2_distance(v, '[1,0]') as signed) as dist from (select id, category, embedding * nullif(id, 3) as v from documents where category = 7 and embedding is not null limit 2) as projected order by id;
+id	dist
+1	0
+3	null
+select id, category from (select id, category, embedding * nullif(id, 3) as v from documents where category = 7 and embedding is not null limit 2) as projected order by l2_distance(v, '[1,0]') limit 1;
 id	category
 3	7
 prepare ivf_nullable_page from 'select id, cast(d as signed) as dist from (select id, l2_distance(embedding, cast(? as vecf32(2))) as d from documents where category = 7 and embedding is not null order by d limit 2) as page order by id';

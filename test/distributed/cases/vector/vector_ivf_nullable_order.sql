@@ -13,7 +13,8 @@ select id from documents where category = 7 order by l2_distance(embedding, '[0,
 select id from documents where category = 7 order by l2_distance(embedding, '[0,0]') limit 1 offset 1;
 select id from documents where category = 7 and embedding is not null order by l2_distance(embedding, '[0,0]') limit 2;
 -- The projected vector can be NULL even when its source column was filtered.
-select id, category from (select id, category, case when id = 3 then cast(null as vecf32(2)) else embedding end as v from documents where category = 7 and embedding is not null limit 2) as projected order by l2_distance(v, '[1,0]') limit 1;
+select id, cast(l2_distance(v, '[1,0]') as signed) as dist from (select id, category, embedding * nullif(id, 3) as v from documents where category = 7 and embedding is not null limit 2) as projected order by id;
+select id, category from (select id, category, embedding * nullif(id, 3) as v from documents where category = 7 and embedding is not null limit 2) as projected order by l2_distance(v, '[1,0]') limit 1;
 -- A cached statement must preserve rows when its query vector is NULL.
 prepare ivf_nullable_page from 'select id, cast(d as signed) as dist from (select id, l2_distance(embedding, cast(? as vecf32(2))) as d from documents where category = 7 and embedding is not null order by d limit 2) as page order by id';
 set @ivf_nullable_probe = null;
