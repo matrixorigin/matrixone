@@ -35,6 +35,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
@@ -166,7 +167,7 @@ type indexFileCacheSettings struct {
 type sharedIndexFileCache struct {
 	cache    *IndexFileCache
 	settings indexFileCacheSettings
-	refs     int
+	refs     refs.LockedCount
 	// closed is non-nil while the last release closes the cache, and is closed when it
 	// has.
 	closed chan struct{}
@@ -221,7 +222,7 @@ func acquireIndexFileCache(
 				zap.Int64("ignored-capacity", settings.capacity),
 			)
 		}
-		e.refs++
+		e.refs.Retain()
 		return e.cache, nil
 	}
 	c, err := newIndexFileCache(ctx, settings.path, fscache.ConstCapacity(settings.capacity),
@@ -261,7 +262,7 @@ func releaseIndexFileCache(ctx context.Context, c *IndexFileCache) {
 		p.mu.Unlock()
 		return
 	}
-	if e.refs--; e.refs > 0 {
+	if !e.refs.TryRelease() {
 		p.mu.Unlock()
 		return
 	}
@@ -763,7 +764,7 @@ func (c *IndexFileCache) dropUnopened(ctx context.Context, name string, missing 
 
 type dirHolds struct {
 	mu sync.Mutex
-	m  map[string]int
+	m  refs.KeyedCount[string]
 	// stuck holds the entry directories an eviction could not remove: eviction skips them
 	// until the collector's next tick.
 	stuck map[string]struct{}
@@ -814,24 +815,22 @@ func (d *DiskCache) holdDir(path string) {
 	d.held.mu.Lock()
 	defer d.held.mu.Unlock()
 	if d.held.m == nil {
-		d.held.m = make(map[string]int)
+		d.held.m = make(refs.KeyedCount[string])
 	}
-	d.held.m[path]++
+	d.held.m.Retain(path)
 }
 
 // releaseDir drops a hold. With every set, the release of the last one is the entry's
 // last use, marked at most once per every.
 func (d *DiskCache) releaseDir(path string, every time.Duration) {
 	d.held.mu.Lock()
-	d.held.m[path]--
-	if d.held.m[path] > 0 {
+	if !d.held.m.Release(path) {
 		d.held.mu.Unlock()
 		return
 	}
 	if every > 0 {
 		d.touchDirLocked(path, every)
 	}
-	delete(d.held.m, path)
 	d.held.mu.Unlock()
 	if every > 0 {
 		_, _ = d.cache.Get(context.Background(), path)

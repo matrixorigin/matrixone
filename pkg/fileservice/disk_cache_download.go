@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 )
 
@@ -52,7 +53,7 @@ type objectDownload struct {
 	g           *objectStorageServer
 	charge      int64
 	class       requestClass
-	readers     int
+	readers     refs.LockedCount
 	onReadsDone []func() // eviction accounting deferred until active readers finish
 	retired     bool
 	finished    bool          // finishDownload ended it
@@ -155,7 +156,7 @@ func (o *objectDownload) acquire() (io.ReaderAt, bool) {
 	if o.retired || o.file == nil && o.buf == nil {
 		return nil, false
 	}
-	o.readers++
+	o.readers.Retain()
 	if o.buf != nil {
 		return bytes.NewReader(o.buf), true
 	}
@@ -182,8 +183,7 @@ func (o *objectDownload) hold() bool {
 func (o *objectDownload) release() {
 	var onReadsDone []func()
 	o.mu.Lock()
-	o.readers--
-	if o.readers == 0 {
+	if o.readers.TryRelease() {
 		onReadsDone = o.onReadsDone
 		o.onReadsDone = nil
 	}
