@@ -114,17 +114,18 @@ func GetWriterFactory(fs fileservice.FileService, nodeUUID, nodeType string, ena
 			key := [2]string{account, tbl.Table}
 			published, ok := metricPublishers.Load(key)
 			if !ok {
-				published, _ = metricPublishers.LoadOrStore(key, &metricPublisher{id: uuid.New()})
+				published, _ = metricPublishers.LoadOrStore(key, newMetricPublisher(enableSqlWriter))
 			}
 			publisher := published.(*metricPublisher)
 			batchID := uuid.New()
 			filePath := table.SequencedMetricBatchLogPath(account, tbl, ts, batchID)
-			cw := etl.NewCSVWriter(ctx, &metricFileWriter{
+			file := &metricFileWriter{
 				ctx: ctx, fs: fs, path: filePath,
 				publisher: publisher,
-			})
+			}
+			cw := etl.NewCSVWriter(ctx, file)
 			if enableSqlWriter {
-				return newWriter(ctx, etl.NewMetricContentWriter(ctx, tbl, cw, batchID, publisher.id))
+				return newWriter(ctx, etl.NewMetricContentWriter(ctx, tbl, cw, batchID, publisher.origin, file.publishConfirmation))
 			}
 			return newWriter(ctx, cw)
 		}

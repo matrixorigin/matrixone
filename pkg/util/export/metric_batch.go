@@ -17,12 +17,16 @@ package export
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/csv"
+	"encoding/hex"
 	"errors"
 	"io"
+	"path"
 	"strconv"
-	"sync/atomic"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -47,8 +51,25 @@ var errMetricFileRetained = moerr.NewInvalidStateNoCtx("metric file retained for
 const metricFileHeaderSize = len(uuid.Nil) + 8
 
 type metricPublisher struct {
-	id   uuid.UUID
-	next atomic.Int64
+	id     uuid.UUID
+	origin *etl.MetricOrigin
+
+	slot    chan struct{}
+	next    int64
+	pending metricPublication
+}
+
+func newMetricPublisher(enableSQL bool) *metricPublisher {
+	publisher := &metricPublisher{id: uuid.New(), slot: make(chan struct{}, 1)}
+	if enableSQL {
+		publisher.origin = etl.NewMetricOrigin(publisher.id)
+	}
+	return publisher
+}
+
+type metricPublication struct {
+	path    string
+	payload string
 }
 
 type metricFileWriter struct {
@@ -56,24 +77,62 @@ type metricFileWriter struct {
 	fs        fileservice.FileService
 	path      string
 	publisher *metricPublisher
-	sequence  int64
 }
 
 func (w *metricFileWriter) WriteString(payload string) (int, error) {
-	if w.sequence == 0 {
-		w.sequence = w.publisher.next.Add(1)
+	publisher := w.publisher
+	select {
+	case publisher.slot <- struct{}{}:
+		defer func() { <-publisher.slot }()
+	case <-w.ctx.Done():
+		return 0, w.ctx.Err()
 	}
+
+	// A failed PUT might still be visible, or might become visible later.
+	// Retry its exact key and bytes before advancing this stream. A restart
+	// starts a new stream, so any failed tail cannot split a delivered range.
+	if pending := publisher.pending; pending.path != "" {
+		err := w.publish(w.ctx, pending, publisher.next)
+		if err != nil && !moerr.IsMoErrCode(err, moerr.ErrFileAlreadyExists) {
+			return 0, err
+		}
+		publisher.pending = metricPublication{}
+	}
+	if err := w.ctx.Err(); err != nil {
+		return 0, err
+	}
+
+	publication := metricPublication{path: w.path, payload: payload}
+	publisher.next++
+	if err := w.publish(w.ctx, publication, publisher.next); err != nil {
+		// The caller releases its pooled buffer after FlushAndClose.
+		publisher.pending = metricPublication{path: w.path, payload: strings.Clone(payload)}
+		return 0, err
+	}
+	return len(payload), nil
+}
+
+// Sequence zero with no CSV data is reserved for cleanup of acknowledged
+// SQL commits. It uses the same path the writer would use for fallback.
+func (w *metricFileWriter) publishConfirmation(ctx context.Context) error {
+	err := w.publish(ctx, metricPublication{path: w.path}, 0)
+	if moerr.IsMoErrCode(err, moerr.ErrFileAlreadyExists) {
+		return nil
+	}
+	return err
+}
+
+func (w *metricFileWriter) publish(ctx context.Context, publication metricPublication, sequence int64) error {
 	var header [metricFileHeaderSize]byte
 	copy(header[:], w.publisher.id[:])
-	binary.BigEndian.PutUint64(header[len(w.publisher.id):], uint64(w.sequence))
-	err := w.fs.Write(w.ctx, fileservice.IOVector{
-		FilePath: w.path,
-		Entries: []fileservice.IOEntry{
-			{Size: int64(metricFileHeaderSize), Data: header[:]},
-			{Offset: int64(metricFileHeaderSize), Size: int64(len(payload)), Data: util.UnsafeStringToBytes(payload)},
-		},
-	})
-	return len(payload), err
+	binary.BigEndian.PutUint64(header[len(w.publisher.id):], uint64(sequence))
+	entries := []fileservice.IOEntry{{Size: int64(metricFileHeaderSize), Data: header[:]}}
+	if publication.payload != "" {
+		entries = append(entries, fileservice.IOEntry{
+			Offset: int64(metricFileHeaderSize), Size: int64(len(publication.payload)), Data: util.UnsafeStringToBytes(publication.payload),
+		})
+	}
+	return w.fs.Write(ctx, fileservice.IOVector{FilePath: publication.path, Entries: entries})
 }
 
 func metricFilePublication(payload []byte) (dbholder.MetricFilePublication, bool) {
@@ -83,15 +142,19 @@ func metricFilePublication(payload []byte) (dbholder.MetricFilePublication, bool
 	}
 	copy(publication.Publisher[:], payload[:len(publication.Publisher)])
 	publication.Sequence = int64(binary.BigEndian.Uint64(payload[len(publication.Publisher):metricFileHeaderSize]))
-	return publication, publication.Publisher != uuid.Nil && publication.Sequence > 0
+	return publication, publication.Publisher != uuid.Nil &&
+		(publication.Sequence > 0 || (publication.Sequence == 0 && len(payload) == metricFileHeaderSize))
 }
 
 func (m *Merge) mergeMetricFile(ctx context.Context, filePath string) error {
 	id, ok := table.MetricBatchID(filePath)
+	var approval []byte
 	if !ok {
-		// The old format carries no evidence about the first write.
-		m.logger.Warn("retain metric file without batch identity", logutil.PathField(filePath))
-		return errMetricFileRetained
+		var err error
+		approval, err = m.readLegacyMetricApproval(ctx, filePath)
+		if err != nil {
+			return err
+		}
 	}
 	vec := fileservice.IOVector{
 		FilePath: filePath,
@@ -107,6 +170,18 @@ func (m *Merge) mergeMetricFile(ctx context.Context, filePath string) error {
 	}
 
 	payload := vec.Entries[0].Data
+	if !ok {
+		digest := sha256.Sum256(payload)
+		if !bytes.Equal(approval, digest[:]) {
+			m.logger.Warn("retain legacy metric file with changed content", logutil.PathField(filePath))
+			return errMetricFileRetained
+		}
+		key, err := fileservice.ParsePath(filePath)
+		if err != nil {
+			return err
+		}
+		id = uuid.NewSHA1(uuid.NameSpaceOID, append([]byte("matrixone/legacy-metrics/"+path.Clean(key.File)+"\x00"), digest[:]...))
+	}
 	var publication dbholder.MetricFilePublication
 	if table.IsSequencedMetricBatch(filePath) {
 		var valid bool
@@ -118,13 +193,19 @@ func (m *Merge) mergeMetricFile(ctx context.Context, filePath string) error {
 		}
 		payload = payload[metricFileHeaderSize:]
 	}
-	if err := validateMetricCSV(ctx, payload, m.table); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
+	confirmation := publication.Publisher != uuid.Nil && publication.Sequence == 0
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !confirmation {
+		if err := validateMetricCSV(ctx, payload, m.table); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			v2.TraceETLMergeParseFailedCounter.Inc()
+			m.logger.Warn("retain incompatible metric file", logutil.PathField(filePath), zap.Error(err))
+			return errMetricFileRetained
 		}
-		v2.TraceETLMergeParseFailedCounter.Inc()
-		m.logger.Warn("retain incompatible metric file", logutil.PathField(filePath), zap.Error(err))
-		return errMetricFileRetained
 	}
 	if err := etl.ReplayMetricFile(ctx, m.table, payload, id, publication); err != nil {
 		v2.TraceETLMergeWriteFailedCounter.Inc()
@@ -136,6 +217,38 @@ func (m *Merge) mergeMetricFile(ctx context.Context, filePath string) error {
 	}
 	v2.TraceETLMergeSuccessCounter.Inc()
 	return nil
+}
+
+// A stopped-upgrade inventory can authorize an existing legacy object in
+// place. The authorization binds the exact relative key and payload digest.
+func legacyMetricApprovalPath(filePath string) string {
+	key := sha256.Sum256([]byte(path.Base(filePath)))
+	return path.Join(path.Dir(filePath), "!"+base64.RawURLEncoding.EncodeToString(key[:16])+".ok")
+}
+
+func (m *Merge) readLegacyMetricApproval(ctx context.Context, filePath string) ([]byte, error) {
+	approvalPath := legacyMetricApprovalPath(filePath)
+	var body io.ReadCloser
+	vec := fileservice.IOVector{FilePath: approvalPath, Entries: []fileservice.IOEntry{{Size: -1, ReadCloserForRead: &body}}}
+	defer vec.Release()
+	if err := m.fs.Read(ctx, &vec); err != nil {
+		if moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
+			m.logger.Warn("retain legacy metric file without replay approval", logutil.PathField(filePath))
+			return nil, errMetricFileRetained
+		}
+		return nil, err
+	}
+	defer body.Close()
+	encoded, err := io.ReadAll(io.LimitReader(body, 2*sha256.Size+2))
+	if err != nil {
+		return nil, err
+	}
+	digest, err := hex.DecodeString(strings.TrimSuffix(string(encoded), "\n"))
+	if err != nil || len(digest) != sha256.Size {
+		m.logger.Warn("retain legacy metric file with invalid replay approval", logutil.PathField(filePath))
+		return nil, errMetricFileRetained
+	}
+	return digest, nil
 }
 
 func validateMetricCSV(ctx context.Context, payload []byte, tbl *table.Table) error {

@@ -17,8 +17,11 @@ package export
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"io"
 	"net/http"
@@ -39,6 +42,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/export/etl"
@@ -137,7 +141,7 @@ func TestMetricFallbackDelivery(t *testing.T) {
 				id := uuid.New()
 				file := table.MetricBatchPath("etl:sys/logs/metric-delivery.csv", id)
 				tbl := fixture.tbl
-				writer := etl.NewMetricContentWriter(ctx, tbl, etl.NewCSVWriter(ctx, etl.NewFSWriter(ctx, fs, etl.WithFilePath(file))), id, uuid.Nil)
+				writer := etl.NewMetricContentWriter(ctx, tbl, etl.NewCSVWriter(ctx, etl.NewFSWriter(ctx, fs, etl.WithFilePath(file))), id, nil, nil)
 				writer.SetBuffer(bytes.NewBufferString(fixture.csv), nil)
 
 				expectMetricLoad(mock, tbl, id, fixture.csv, false)
@@ -382,7 +386,7 @@ func TestMetricMergeRecoversCommitAndDeleteFailures(t *testing.T) {
 	id := uuid.New()
 	file := "etl:" + table.SequencedMetricBatchLogPath("sys", tbl, time.Now(), id)
 	payload := "m," + sampleTime + ",1,cn-1,CN,sys,0,\n"
-	fileWriter := &metricFileWriter{ctx: ctx, fs: fs, path: file, publisher: &metricPublisher{id: uuid.New()}}
+	fileWriter := &metricFileWriter{ctx: ctx, fs: fs, path: file, publisher: newMetricPublisher(false)}
 	_, err := fileWriter.WriteString(payload)
 	require.NoError(t, err)
 	wrapped := &failMetricFileDelete{FileService: fs}
@@ -696,4 +700,211 @@ func TestMetricMergePreservesIncompatibleFiles(t *testing.T) {
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound))
 	_, err = fs.StatFile(ctx, group[0].FilePath)
 	require.NoError(t, err)
+}
+
+type metricWriteFailure struct {
+	fileservice.FileService
+	failures    int
+	commitFirst bool
+}
+
+var errMetricTestWrite = errors.New("injected metric upload error")
+
+func (fs *metricWriteFailure) Write(ctx context.Context, vector fileservice.IOVector) error {
+	if fs.failures == 0 {
+		return fs.FileService.Write(ctx, vector)
+	}
+	if fs.commitFirst {
+		if err := fs.FileService.Write(ctx, vector); err != nil {
+			return err
+		}
+		fs.commitFirst = false
+	}
+	fs.failures--
+	return errMetricTestWrite
+}
+
+func TestMetricPublicationRetryPreservesSequence(t *testing.T) {
+	for _, committed := range []bool{false, true} {
+		name := "missing"
+		if committed {
+			name = "unknown_put_committed"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			base, err := fileservice.NewLocalETLFS("etl", t.TempDir())
+			require.NoError(t, err)
+			t.Cleanup(func() { base.Close(context.Background()) })
+			fs := &metricWriteFailure{FileService: base, failures: 2, commitFirst: committed}
+			publisher := newMetricPublisher(false)
+			first := &metricFileWriter{ctx: ctx, fs: fs, path: "first.csv", publisher: publisher}
+			payload := []byte("first sample")
+			_, err = first.WriteString(util.UnsafeBytesToString(payload))
+			require.ErrorIs(t, err, errMetricTestWrite)
+			clear(payload)
+			_, err = base.StatFile(ctx, first.path)
+			if committed {
+				require.NoError(t, err)
+			} else {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound))
+			}
+
+			// Cancellation releases a writer waiting for its stream without
+			// consuming a sequence number or taking ownership of the pending file.
+			publisher.slot <- struct{}{}
+			canceled, cancel := context.WithCancel(ctx)
+			cancel()
+			waiting := &metricFileWriter{ctx: canceled, fs: fs, path: "canceled.csv", publisher: publisher}
+			_, err = waiting.WriteString("canceled")
+			require.ErrorIs(t, err, context.Canceled)
+			<-publisher.slot
+
+			later := &metricFileWriter{ctx: ctx, fs: fs, path: "later.csv", publisher: publisher}
+			_, err = later.WriteString("later sample")
+			require.ErrorIs(t, err, errMetricTestWrite)
+			_, err = base.StatFile(ctx, later.path)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound))
+			require.EqualValues(t, 1, publisher.next)
+
+			_, err = later.WriteString("later sample")
+			require.NoError(t, err)
+			for seq, file := range []string{first.path, later.path} {
+				vec := fileservice.IOVector{FilePath: file, Entries: []fileservice.IOEntry{{Size: -1}}}
+				require.NoError(t, base.Read(ctx, &vec))
+				wire := vec.Entries[0].Data
+				require.Equal(t, uint64(seq+1), binary.BigEndian.Uint64(wire[16:24]))
+				require.Equal(t, strings.TrimSuffix(file, ".csv")+" sample", string(wire[24:]))
+				vec.Release()
+			}
+		})
+	}
+}
+
+func TestMetricLegacyApprovalReplaysInPlace(t *testing.T) {
+	for _, fixture := range []struct {
+		tbl     *table.Table
+		payload string
+	}{
+		{mometric.SingleMetricTable, "m," + sampleTime + ",1,cn,CN,sys,0,select\n"},
+		{mometric.SqlStatementCUTable, "sys," + sampleTime + ",1,cn,CN,internal_sql\n"},
+	} {
+		t.Run(fixture.tbl.GetName(), func(t *testing.T) {
+			ctx := t.Context()
+			fs, err := fileservice.NewLocalETLFS("etl", t.TempDir())
+			require.NoError(t, err)
+			t.Cleanup(func() { fs.Close(context.Background()) })
+			mock := metricDeliveryDB(t)
+			now := time.Date(2026, 11, 25, 8, 9, 10, 0, time.UTC)
+			dir := fixture.tbl.PathBuilder.Build("sys", table.MergeLogTypeLogs, now, fixture.tbl.Database, fixture.tbl.Table)
+			approved := path.Join(dir, "1795599361_cn_CN_111111111.csv")
+			ambiguous := path.Join(dir, "1795599361_cn_CN_111111112.csv")
+			changed := path.Join(dir, "1795599361_cn_CN_111111113.csv")
+			put := func(file, payload string) {
+				t.Helper()
+				require.NoError(t, fs.Write(ctx, fileservice.IOVector{
+					FilePath: file, Entries: []fileservice.IOEntry{{Size: int64(len(payload)), Data: []byte(payload)}},
+				}))
+			}
+			for _, file := range []string{approved, ambiguous, changed} {
+				put(file, fixture.payload)
+			}
+			digest := sha256.Sum256([]byte(fixture.payload))
+			put(legacyMetricApprovalPath(approved), hex.EncodeToString(digest[:])+"\n")
+			other := sha256.Sum256([]byte("older object"))
+			put(legacyMetricApprovalPath(changed), hex.EncodeToString(other[:]))
+
+			id := uuid.NewSHA1(uuid.NameSpaceOID, append([]byte("matrixone/legacy-metrics/"+approved+"\x00"), digest[:]...))
+			expectMetricLoad(mock, fixture.tbl, id, fixture.payload, true)
+			expectMetricCommit(mock)
+			merge, err := NewMerge(ctx, "", WithFileService(fs), WithTable(fixture.tbl))
+			require.NoError(t, err)
+			t.Cleanup(merge.Stop)
+			require.NoError(t, merge.Main(ctx))
+			_, err = fs.StatFile(ctx, approved)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound))
+			for _, protected := range []string{ambiguous, changed} {
+				_, err = fs.StatFile(ctx, protected)
+				require.NoError(t, err)
+			}
+			// Restore the same object. Its replay identity does not change.
+			put(approved, fixture.payload)
+			expectCommittedReceipt(mock, id)
+			require.NoError(t, merge.Main(ctx))
+			_, err = fs.StatFile(ctx, approved)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound))
+		})
+	}
+}
+
+func TestMetricConfirmedCleanupRecovers(t *testing.T) {
+	for _, markerStored := range []bool{true, false} {
+		name := "marker"
+		if !markerStored {
+			name = "unavailable_storage"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			base, err := fileservice.NewLocalETLFS("etl", t.TempDir())
+			require.NoError(t, err)
+			t.Cleanup(func() { base.Close(context.Background()) })
+			fs := &metricWriteFailure{FileService: base}
+			if !markerStored {
+				fs.failures = 1
+			}
+			mock := metricDeliveryDB(t)
+			tbl := mometric.SingleMetricTable
+			payload := "m," + sampleTime + ",1,cn,CN,sys,0,select\n"
+			now := time.Now()
+			factory := GetWriterFactory(fs, "cn", "CN", true)
+			flush := func() {
+				t.Helper()
+				writer := factory.GetRowWriter(ctx, "sys", tbl, now)
+				writer.(table.BufferSettable).SetBuffer(bytes.NewBufferString(payload), nil)
+				_, err := writer.FlushAndClose()
+				require.NoError(t, err)
+			}
+			deleteReceipt := "delete from system_metrics.metric_batch_receipt where batch_id = ?"
+			expectOrigin := func(id *metricReceiptArgument) {
+				mock.ExpectExec("^START TRANSACTION$").WillReturnResult(sqlmock.NewResult(0, 0))
+				mock.ExpectExec(regexp.QuoteMeta(insertReceipt)).WithArgs(id, id).WillReturnResult(sqlmock.NewResult(0, 1))
+				expectMetricLoadSQL(mock, tbl, payload)
+				mock.ExpectExec(regexp.QuoteMeta(metricFileFenceSQL)).WithArgs(sqlmock.AnyArg(), -1).WillReturnResult(sqlmock.NewResult(0, 1))
+				expectMetricCommit(mock)
+			}
+			first := &metricReceiptArgument{}
+			expectOrigin(first)
+			mock.ExpectExec(regexp.QuoteMeta(deleteReceipt)).WithArgs(first).
+				WillReturnError(commitUnknown)
+			flush()
+			marker := table.SequencedMetricBatchLogPath("sys", tbl, now, first.id)
+			if markerStored {
+				// A separate merger can retry the cleanup without loading rows.
+				info, err := base.StatFile(ctx, marker)
+				require.NoError(t, err)
+				require.EqualValues(t, metricFileHeaderSize, info.Size)
+				merge, err := NewMerge(ctx, "", WithTable(tbl), WithFileService(base))
+				require.NoError(t, err)
+				t.Cleanup(merge.Stop)
+				mock.ExpectExec(regexp.QuoteMeta(deleteReceipt)).WithArgs(first.id.String()).WillReturnError(commitUnknown)
+				require.ErrorIs(t, merge.mergeMetricFile(ctx, marker), commitUnknown)
+				_, err = base.StatFile(ctx, marker)
+				require.NoError(t, err)
+				mock.ExpectExec(regexp.QuoteMeta(deleteReceipt)).WithArgs(first.id.String()).WillReturnResult(sqlmock.NewResult(0, 0))
+				require.NoError(t, merge.Main(ctx))
+				_, err = base.StatFile(ctx, marker)
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound))
+				return
+			}
+			// If the cleanup marker cannot be published, another failed
+			// cleanup sends a new batch directly to the file path.
+			mock.ExpectExec(regexp.QuoteMeta(deleteReceipt)).WithArgs(first.id.String()).WillReturnError(commitUnknown)
+			flush()
+			mock.ExpectExec(regexp.QuoteMeta(deleteReceipt)).WithArgs(first.id.String()).WillReturnResult(sqlmock.NewResult(0, 1))
+			second := &metricReceiptArgument{}
+			expectOrigin(second)
+			mock.ExpectExec(regexp.QuoteMeta(deleteReceipt)).WithArgs(second).WillReturnResult(sqlmock.NewResult(0, 1))
+			flush()
+			require.NotEqual(t, first.id, second.id)
+		})
+	}
 }

@@ -58,17 +58,18 @@ type ContentWriter struct {
 }
 
 func NewContentWriter(ctx context.Context, tbl *table.Table, fileFlusher table.Flusher) *ContentWriter {
-	return newContentWriter(ctx, tbl, fileFlusher, uuid.Nil, uuid.Nil)
+	return newContentWriter(ctx, tbl, fileFlusher, uuid.Nil, nil, nil)
 }
 
-func NewMetricContentWriter(ctx context.Context, tbl *table.Table, fileFlusher table.Flusher, id, publisher uuid.UUID) *ContentWriter {
-	return newContentWriter(ctx, tbl, fileFlusher, id, publisher)
+func NewMetricContentWriter(ctx context.Context, tbl *table.Table, fileFlusher table.Flusher, id uuid.UUID, origin *MetricOrigin, publishConfirmation func(context.Context) error) *ContentWriter {
+	return newContentWriter(ctx, tbl, fileFlusher, id, origin, publishConfirmation)
 }
 
-func newContentWriter(ctx context.Context, tbl *table.Table, fileFlusher table.Flusher, id, publisher uuid.UUID) *ContentWriter {
+func newContentWriter(ctx context.Context, tbl *table.Table, fileFlusher table.Flusher, id uuid.UUID, origin *MetricOrigin, publishConfirmation func(context.Context) error) *ContentWriter {
 	sqlFlusher := NewSQLFlusher(tbl)
 	sqlFlusher.metricBatchID = id
-	sqlFlusher.metricPublisher = publisher
+	sqlFlusher.metricOrigin = origin
+	sqlFlusher.publishConfirmation = publishConfirmation
 	sqlFlusher.ctx = ctx
 	return &ContentWriter{
 		ctx: ctx,
@@ -182,12 +183,13 @@ func (c *ContentWriter) FlushAndClose() (n int, err error) {
 var _ table.Flusher = (*SQLFlusher)(nil)
 
 type SQLFlusher struct {
-	ctx             context.Context
-	database        string
-	table           string
-	columns         []table.Column
-	metricBatchID   uuid.UUID
-	metricPublisher uuid.UUID
+	ctx                 context.Context
+	database            string
+	table               string
+	columns             []table.Column
+	metricBatchID       uuid.UUID
+	metricOrigin        *MetricOrigin
+	publishConfirmation func(context.Context) error
 }
 
 func NewSQLFlusher(tbl *table.Table) *SQLFlusher {
