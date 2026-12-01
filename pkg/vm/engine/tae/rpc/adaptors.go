@@ -18,12 +18,12 @@ import (
 	"context"
 	"regexp"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
@@ -52,9 +52,20 @@ func CreateRelation(
 	return err
 }
 
-// AppendDataToTable appends bat, whose columns attrs names, to rel.
+// AppendDataToTable appends bat, whose columns attrs names, to rel. They must
+// be the first columns of the table, in order.
 func AppendDataToTable(ctx context.Context, rel handle.Relation, bat *batch.Batch, attrs []string) (err error) {
-	tnBat := containers.ToTNBatch(bat, attrs, common.WorkspaceAllocator)
+	schema := rel.Schema(false).(*catalog.Schema)
+	if len(attrs) != len(bat.Vecs) {
+		return moerr.NewInternalErrorf(ctx, "append to table %s: %d column names for %d columns", schema.Name, len(attrs), len(bat.Vecs))
+	}
+	for i, attr := range attrs {
+		if schema.GetColIdx(attr) != i {
+			return moerr.NewInternalErrorf(ctx, "append to table %s: column %d is %s, which the schema has at %d",
+				schema.Name, i, attr, schema.GetColIdx(attr))
+		}
+	}
+	tnBat := containers.ToTNBatch(bat)
 	defer tnBat.Close()
 	err = rel.Append(ctx, tnBat)
 	return

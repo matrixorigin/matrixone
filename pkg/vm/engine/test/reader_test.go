@@ -49,6 +49,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	testutil2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/test/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -103,7 +104,7 @@ func Test_ReaderCanReadRangesBlocksWithoutDeletes(t *testing.T) {
 
 	blockCnt := 10
 	rowsCount := int(objectio.BlockMaxRows) * blockCnt
-	bats := catalog2.MockBatch(schema, rowsCount).Split(blockCnt)
+	bats := testutils.MockSchemaBatch(schema, rowsCount).Split(blockCnt)
 
 	// write table
 	{
@@ -111,7 +112,7 @@ func Test_ReaderCanReadRangesBlocksWithoutDeletes(t *testing.T) {
 		require.NoError(t, err)
 
 		for idx := 0; idx < blockCnt; idx++ {
-			require.NoError(t, relation.Write(ctx, containers.ToCNBatch(bats[idx]), bats[idx].Attrs))
+			require.NoError(t, relation.Write(ctx, containers.ToCNBatch(bats[idx]), schema.Attrs()))
 		}
 
 		require.NoError(t, txn.Commit(ctx))
@@ -133,7 +134,7 @@ func Test_ReaderCanReadRangesBlocksWithoutDeletes(t *testing.T) {
 	expr := []*plan.Expr{
 		readutil.MakeFunctionExprForTest("=", []*plan.Expr{
 			readutil.MakeColExprForTest(int32(primaryKeyIdx), schema.ColDefs[primaryKeyIdx].Type.Oid, schema.ColDefs[primaryKeyIdx].Name),
-			plan2.MakePlan2Int64ConstExprWithType(bats[0].Vecs[primaryKeyIdx].Get(0).(int64)),
+			plan2.MakePlan2Int64ConstExprWithType(bats[0].Vecs[primaryKeyIdx].GetValue(0).(int64)),
 		}),
 	}
 	for _, e := range expr {
@@ -234,7 +235,7 @@ func Test_ReaderCanReadCommittedInMemInsertAndDeletes(t *testing.T) {
 		rel, _ := database.GetRelationByName(schema.Name)
 
 		rowsCnt := 10
-		bat := catalog2.MockBatch(schema, rowsCnt)
+		bat := testutils.MockSchemaBatch(schema, rowsCnt)
 		err = rel.Append(ctx, bat)
 		require.Nil(t, err)
 
@@ -292,8 +293,8 @@ func Test_ReaderCanReadCommittedInMemInsertAndDeletes(t *testing.T) {
 		require.NoError(t, err)
 
 		rowsCnt := 4000
-		bat := catalog2.MockBatch(schema, rowsCnt)
-		pkVec := bat.Vecs[primaryKeyIdx].GetDownstreamVector()
+		bat := testutils.MockSchemaBatch(schema, rowsCnt)
+		pkVec := bat.Vecs[primaryKeyIdx]
 		pkVec.CleanOnlyData()
 		for i := 0; i < rowsCnt; i++ {
 			buf := fmt.Sprintf("%s:%d", strings.Repeat("a", 200), i)
@@ -302,7 +303,7 @@ func Test_ReaderCanReadCommittedInMemInsertAndDeletes(t *testing.T) {
 		defer bat.Close()
 		require.NoError(
 			t,
-			testutil.WriteToRelation(ctx, txn, relation, containers.ToCNBatch(bat), bat.Attrs, false, true),
+			testutil.WriteToRelation(ctx, txn, relation, containers.ToCNBatch(bat), schema.Attrs(), false, true),
 		)
 
 		reader, err := testutil.GetRelationReader(
@@ -389,7 +390,7 @@ func Test_ShardingHandler(t *testing.T) {
 		rel, _ := database.GetRelationByName(schema.Name)
 
 		rowsCnt := 10
-		bat := catalog2.MockBatch(schema, rowsCnt)
+		bat := testutils.MockSchemaBatch(schema, rowsCnt)
 		err = rel.Append(ctx, bat)
 		require.Nil(t, err)
 
@@ -440,7 +441,7 @@ func Test_ShardingHandler(t *testing.T) {
 		rel, _ := database.GetRelationByName(schema.Name)
 
 		rowsCnt := 10
-		bat := catalog2.MockBatch(schema, rowsCnt)
+		bat := testutils.MockSchemaBatch(schema, rowsCnt)
 		err = rel.Append(ctx, bat)
 		require.Nil(t, err)
 
@@ -586,7 +587,7 @@ func Test_ShardingRemoteReader(t *testing.T) {
 		rel, _ := database.GetRelationByName(schema.Name)
 
 		rowsCnt := 10
-		bat := catalog2.MockBatch(schema, rowsCnt)
+		bat := testutils.MockSchemaBatch(schema, rowsCnt)
 		err = rel.Append(ctx, bat)
 		require.Nil(t, err)
 
@@ -637,7 +638,7 @@ func Test_ShardingRemoteReader(t *testing.T) {
 		rel, _ := database.GetRelationByName(schema.Name)
 
 		rowsCnt := 10
-		bat := catalog2.MockBatch(schema, rowsCnt)
+		bat := testutils.MockSchemaBatch(schema, rowsCnt)
 		err = rel.Append(ctx, bat)
 		require.Nil(t, err)
 
@@ -886,7 +887,7 @@ func Test_ShardingTableDelegate(t *testing.T) {
 		rel, _ := database.GetRelationByName(schema.Name)
 
 		rowsCnt := 10
-		bat := catalog2.MockBatch(schema, rowsCnt)
+		bat := testutils.MockSchemaBatch(schema, rowsCnt)
 		err = rel.Append(ctx, bat)
 		require.Nil(t, err)
 
@@ -937,7 +938,7 @@ func Test_ShardingTableDelegate(t *testing.T) {
 		rel, _ := database.GetRelationByName(schema.Name)
 
 		rowsCnt := 10
-		bat := catalog2.MockBatch(schema, rowsCnt)
+		bat := testutils.MockSchemaBatch(schema, rowsCnt)
 		err = rel.Append(ctx, bat)
 		require.Nil(t, err)
 
@@ -1070,7 +1071,7 @@ func Test_ShardingLocalReader(t *testing.T) {
 		rel, _ := database.GetRelationByName(schema.Name)
 
 		rowsCnt := 10
-		bat := catalog2.MockBatch(schema, rowsCnt)
+		bat := testutils.MockSchemaBatch(schema, rowsCnt)
 		err = rel.Append(ctx, bat)
 		require.Nil(t, err)
 
@@ -1121,7 +1122,7 @@ func Test_ShardingLocalReader(t *testing.T) {
 		rel, _ := database.GetRelationByName(schema.Name)
 
 		rowsCnt := 10
-		bat := catalog2.MockBatch(schema, rowsCnt)
+		bat := testutils.MockSchemaBatch(schema, rowsCnt)
 		err = rel.Append(ctx, bat)
 		require.Nil(t, err)
 
@@ -1433,7 +1434,7 @@ func TestGetStats(t *testing.T) {
 		rel, _ := database.GetRelationByName(schema.Name)
 
 		rowsCnt := 8192 * 2
-		bat := catalog2.MockBatch(schema, rowsCnt)
+		bat := testutils.MockSchemaBatch(schema, rowsCnt)
 		err = rel.Append(ctx, bat)
 		require.Nil(t, err)
 

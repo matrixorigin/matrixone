@@ -118,7 +118,6 @@ func (catalog *Catalog) InitSource() iter.Seq[MergeTable] {
 
 func (t TNTombstoneItem) MakeBufferBatch() (any, func()) {
 	bat := containers.BuildBatchWithPool(
-		[]string{objectio.TombstoneAttr_Rowid_Attr},
 		[]types.Type{types.T_Rowid.ToType()},
 		8192,
 		t.GetObjectData().GetRuntime().VectorPool.Transient,
@@ -131,7 +130,7 @@ func (t TNTombstoneItem) ForeachRowid(
 	reuseBatch any,
 	each func(rowid types.Rowid, isNull bool, rowIdx int) error,
 ) error {
-	bufferBatch := reuseBatch.(*containers.Batch)
+	bufferBatch := reuseBatch.(*batch.BatchWithDeletes)
 
 	obj := t.GetObjectData()
 	for blk := range t.BlockCnt() {
@@ -378,7 +377,7 @@ func LogInputTombstoneObjectAsync(
 			if err != nil {
 				continue
 			}
-			cnVec := vectors[0].GetDownstreamVector()
+			cnVec := vectors[0]
 			rids := vector.MustFixedColNoTypeCheck[types.Rowid](cnVec)
 			for j := range len(rids) {
 				rowids[*rids[j].BorrowObjectID()]++

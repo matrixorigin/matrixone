@@ -80,6 +80,45 @@ func TestByteZoneMapScalarAmbiguousMax(t *testing.T) {
 	require.False(t, ordinary.ContainsKey([]byte("z")))
 }
 
+func TestVarbinaryScalarRangeUsesCompleteBound(t *testing.T) {
+	typ := types.T_varbinary.ToType()
+	prefix := bytes.Repeat([]byte{'a'}, 30)
+	long := append(bytes.Clone(prefix), 1)
+	next := append(bytes.Clone(prefix[:29]), 'b')
+	ff := bytes.Repeat([]byte{0xff}, 30)
+	belowFF := append(bytes.Clone(ff[:29]), 0xfe, 1)
+	aboveFF := append(bytes.Clone(ff), 1)
+	for _, tc := range []struct {
+		name  string
+		zm    ZM
+		bound []byte
+		op    types.ComparisonOp
+		match bool
+	}{
+		{"lt below saturated minimum", BuildZM(typ.Oid, ff), belowFF, types.ComparisonLess, false},
+		{"le below next prefix", BuildZM(typ.Oid, next), long, types.ComparisonLessEqual, false},
+		{"ge beyond exact prefix", BuildZM(typ.Oid, prefix), long, types.ComparisonGreaterEqual, false},
+		{"lt qualifying saturated row", BuildZM(typ.Oid, append(bytes.Clone(ff), 0)), aboveFF, types.ComparisonLess, true},
+		{"gt qualifying saturated row", BuildZM(typ.Oid, append(bytes.Clone(ff), 2)), aboveFF, types.ComparisonGreater, true},
+		{"ge legacy saturated summary", legacyObjectSummaryForTest(aboveFF), aboveFF, types.ComparisonGreaterEqual, true},
+		{"lt equal minimum", BuildZM(typ.Oid, prefix[:29]), prefix[:29], types.ComparisonLess, false},
+		{"le equal minimum", BuildZM(typ.Oid, prefix[:29]), prefix[:29], types.ComparisonLessEqual, true},
+		{"gt equal maximum", BuildZM(typ.Oid, prefix), prefix, types.ComparisonGreater, false},
+		{"ge equal maximum", BuildZM(typ.Oid, prefix), prefix, types.ComparisonGreaterEqual, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			match, _, ok := MakeScalarZoneMapMatcher(typ, tc.bound, typ, 0, nil, tc.op)
+			require.True(t, ok)
+			require.Equal(t, ZoneMapMatch{Match: tc.match, Known: true}, match(tc.zm))
+			require.False(t, match(nil).Known)
+			require.False(t, match(BuildZM(types.T_varchar, prefix)).Known)
+		})
+	}
+	mixed, _, ok := MakeScalarZoneMapMatcher(typ, long, types.T_varchar.ToType(), 0, nil, types.ComparisonGreaterEqual)
+	require.True(t, ok)
+	require.True(t, mixed(BuildZM(typ.Oid, prefix)).MayMatch(), "a mixed string comparison keeps its conservative bound")
+}
+
 func TestByteZoneMapPrefixAndMembershipAmbiguousMax(t *testing.T) {
 	prefix := bytes.Repeat([]byte{0xff}, 30)
 	lower, actual, upper := append(bytes.Clone(prefix), 1), append(bytes.Clone(prefix), 2), append(bytes.Clone(prefix), 3)

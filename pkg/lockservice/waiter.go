@@ -314,10 +314,8 @@ func (w *waiter) notify(
 	return w.notifyWithEvent(value, logger, true)
 }
 
-// notifyWithoutEvent is used by waiterEvents.check, which already runs on the
-// event-consumer goroutine. Sending back into its own bounded eventC can
-// self-deadlock when the channel is full; the checker instead resumes the lock
-// context directly after releasing waiterEvents.mu.
+// notifyWithoutEvent transfers the timeout result to the waiter.
+// The checker resumes the lock context directly after releasing waiterEvents.mu.
 func (w *waiter) notifyWithoutEvent(
 	value notifyValue,
 	logger *log.MOLogger,

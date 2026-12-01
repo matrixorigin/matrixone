@@ -30,7 +30,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	mysqlparser "github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -109,10 +108,20 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 			// NOT evaluates its operand with MySQL numeric truth, so the
 			// stored ENUM ordinal or SET bitmap must survive both the display
 			// wrapper and the display-typed reference a GROUP BY flattening
-			// leaves behind. Unrelated operands pass through unchanged.
+			// leaves behind. Unrelated operands pass through unchanged. The
+			// provenance recovery needs the BindContext machinery; the
+			// structural fallback belongs only to binders that synthesize
+			// their own display wrappers (opted-in CHECK and generated-column
+			// binding), so every other BindContext-free caller keeps the
+			// default bind path exactly as it was.
 			expr, err = b.mysqlSpecialBooleanTruthyOperand(b.GetContext(), expr)
 			if err != nil {
 				return
+			}
+			if b.generatedColBinderDisplayOptIn() {
+				if raw, injected := binderInjectedMySQLSpecialTypeDisplayRef(expr); injected {
+					expr = raw
+				}
 			}
 			// NOT binds through the expression-plan entry, whose checker only
 			// consults the general implicit-cast table - base keeps no
@@ -864,6 +873,13 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 		if binding != nil {
 			resolvedBinding = binding
 			colPos = binding.FindColumn(col)
+			if binding.dmlStorageColumns != nil {
+				if _, physical := b.ctx.dmlPhysicalRefs[astExpr]; physical {
+					if pos, ok := binding.dmlStorageColumns[col]; ok {
+						colPos = pos
+					}
+				}
+			}
 			if colPos == AmbiguousName {
 				return nil, moerr.NewInvalidInputf(b.GetContext(), "ambiguous column reference '%v'", name)
 			}
@@ -2778,7 +2794,7 @@ func mysqlNumericPrefixFunctionArg(name string, idx, argCount int, source, targe
 
 func (b *baseBinder) numericColumnType(astExpr *tree.UnresolvedName) (Type, bool) {
 	if b.ctx == nil {
-		return Type{}, false
+		return b.numericColumnTypeForPersistedExpressionBinder(astExpr)
 	}
 	ctx := b.ctx
 	for ctx != nil {
@@ -2788,6 +2804,34 @@ func (b *baseBinder) numericColumnType(astExpr *tree.UnresolvedName) (Type, bool
 		ctx = ctx.parent
 		for ctx != nil && ctx.binder == nil {
 			ctx = ctx.parent
+		}
+	}
+	return Type{}, false
+}
+
+// numericColumnTypeForPersistedExpressionBinder resolves a column's declared
+// type for the display-opt-in persisted-expression binder (CHECK constraints
+// and generated columns), which binds without a BindContext but carries the
+// table's own column types. The resolution is ENUM/SET-aware only so
+// unrelated numeric expressions keep their historical generic discovery, and
+// no-opt-in persisted binders (functional indices, raw-era rebind) resolve
+// nothing at all — their bindings stay byte-identical to the pre-change
+// behavior.
+func (b *baseBinder) numericColumnTypeForPersistedExpressionBinder(astExpr *tree.UnresolvedName) (Type, bool) {
+	if astExpr.NumParts > 1 {
+		return Type{}, false
+	}
+	persisted, ok := b.impl.(interface {
+		persistedExpressionColumnTypes() ([]string, []plan.Type)
+	})
+	if !ok {
+		return Type{}, false
+	}
+	names, types := persisted.persistedExpressionColumnTypes()
+	col := astExpr.ColName()
+	for i, c := range names {
+		if i < len(types) && c == col && isEnumOrSetPlanType(&types[i]) {
+			return types[i], true
 		}
 	}
 	return Type{}, false
@@ -6123,13 +6167,14 @@ func bindFuncExprImplUdf(
 		// regardless of its arguments or any planner rewrite they trigger.
 		return nil, &UdfDisallowedInPublicationViewBinding{Name: name}
 	}
+	language := strings.ToLower(udf.Language)
 	requiresUDFSourceValidation := b.builder != nil &&
 		(b.builder.zeroScalarRewriteGeneration != zeroScalarArgs.rewriteGeneration ||
 			len(b.builder.zeroScalarArgumentWrappers) != zeroScalarArgs.argumentWrappers ||
 			udfArgsContainCorrelatedRootZero(b.builder, boundArgs))
 	var requiredSources map[int32]struct{}
 	if requiresUDFSourceValidation {
-		if udf.Language != string(tree.SQL) {
+		if language != string(tree.SQL) {
 			return nil, moerr.NewNYI(b.GetContext(), "non-SQL UDF with a correlated scalar LIMIT 0 argument")
 		}
 		// Capture the original authorization dependencies before binding the
@@ -6159,8 +6204,24 @@ func bindFuncExprImplUdf(
 		b.builder.udfExpansionDepth++
 		defer func() { b.builder.udfExpansionDepth-- }()
 	}
-	switch udf.Language {
+	switch language {
 	case string(tree.SQL):
+		// A current SQL revision enters the common dependency envelope before
+		// its compatibility lowering expands the body. Legacy rows have no
+		// revision and retain the old path until an explicit replacement
+		// publishes a current shared revision.
+		if b.builder != nil && udf.Revision != 0 {
+			routineCall, err := udf.GetRoutineCall()
+			if err != nil {
+				return nil, moerr.NewInvalidInputf(b.GetContext(), "SQL routine is not executable: %v", err)
+			}
+			if err := b.builder.assignRoutineCallsite(routineCall); err != nil {
+				return nil, moerr.NewInvalidInputf(b.GetContext(), "%v", err)
+			}
+			if err := b.builder.recordRoutinePlanDependency(routineCall); err != nil {
+				return nil, moerr.NewInvalidInputf(b.GetContext(), "%v", err)
+			}
+		}
 		parserSQLMode := "PIPES_AS_CONCAT"
 		if udf.SQLMode != nil {
 			parserSQLMode = *udf.SQLMode
@@ -6172,15 +6233,20 @@ func bindFuncExprImplUdf(
 		}
 		restoreUdfArgs := b.pushSQLUdfArguments(udfArgs)
 		defer restoreUdfArgs()
-		// if does not contain SELECT, an expression. In order to pass the parser,
-		// make it start with a 'SELECT'.
-
-		expressionBody := !strings.Contains(sql, "select")
+		substmts, bodyExpr, queryBody, err := function.ParseSQLUdfBody(b.GetContext(), sql, 1, parserSQLMode)
+		if err != nil {
+			return nil, err
+		}
+		defer func() {
+			for _, stmt := range substmts {
+				stmt.Free()
+			}
+		}()
 		if requiresUDFSourceValidation {
 			used := make(map[*plan.Expr]struct{}, len(udfArgs))
 			for _, arg := range udfArgs {
 				used[arg] = struct{}{}
-				if expressionBody {
+				if !queryBody {
 					continue
 				}
 				needsRemap, err := udfArgumentNeedsZeroScalarRemap(b.builder, arg)
@@ -6213,34 +6279,29 @@ func bindFuncExprImplUdf(
 				}
 			}
 		}
-		if expressionBody {
-			sql = "select " + sql
-		}
-		substmts, err := parsers.ParseWithSQLMode(b.GetContext(), dialect.MYSQL, sql, 1, parserSQLMode)
-		if err != nil {
-			return nil, err
-		}
-		defer func() {
-			for _, stmt := range substmts {
-				stmt.Free()
-			}
-		}()
-		var bodyExpr tree.Expr
-		if expressionBody {
-			bodyExpr = substmts[0].(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
-		}
 		if valueBinder, ok := b.impl.(*DefaultBinder); ok && valueBinder.allowSubquery &&
 			b.builder != nil && b.builder.valuesSubqueryBinding.rows != nil {
 			// The caller's VALUES AST does not contain subqueries introduced by
 			// a SQL UDF. Inspect the parsed expression as well as query bodies,
 			// before either binder can create a relational branch. SQL spelling
 			// and wrappers must not bypass the statement's admission boundary.
-			if !expressionBody || valueExprContainsSubquery(bodyExpr) {
+			if queryBody || valueExprContainsSubquery(bodyExpr) {
 				return nil, moerr.NewNotSupported(b.GetContext(),
 					"SQL UDF subqueries in INSERT VALUES are not supported; use an explicit scalar subquery")
 			}
 		}
-		if expressionBody {
+		// The call arguments already belong to the caller. Only the SQL body
+		// receives the UDF's persisted policy, including its child query binder.
+		caller := b.sysCtx
+		b.sysCtx = function.WithPersistedPowerBinding(caller, udf.LegacyPower)
+		defer func() { b.sysCtx = caller }()
+		if b.builder != nil && b.builder.compCtx != nil {
+			cc := b.builder.compCtx
+			previous := cc.GetContext()
+			cc.SetContext(function.WithPersistedPowerBinding(previous, udf.LegacyPower))
+			defer cc.SetContext(previous)
+		}
+		if !queryBody {
 			expr, err := b.impl.BindExpr(bodyExpr, depth, false)
 			if err != nil {
 				return nil, err
@@ -6347,6 +6408,93 @@ func replaceSQLUdfArgMarkers(sql string, argCount int, sqlMode string, markerFor
 
 	result.WriteString(sql[written:])
 	return result.String()
+}
+
+// RewriteSQLUdfBodyPreservingArguments keeps bare positional parameters
+// distinct from SQL identifiers while a caller parses and formats the body.
+func RewriteSQLUdfBodyPreservingArguments(body, sqlMode, targetDatabase string, rewrite func(string) (string, error)) (string, error) {
+	if !strings.Contains(body, "$") {
+		return rewrite(body)
+	}
+	prefix := "__mo_clone_udf_arg_"
+	lowerBody := strings.ToLower(body)
+	lowerDatabase := strings.ToLower(targetDatabase)
+	for i := 0; strings.Contains(lowerBody, prefix) || strings.Contains(lowerDatabase, prefix); i++ {
+		prefix = fmt.Sprintf("__mo_clone_udf_arg_%d_", i)
+	}
+	markers := make(map[string]string)
+	protected := replaceSQLUdfArgMarkers(body, math.MaxInt, sqlMode, func(ordinal int) string {
+		digits := strconv.Itoa(ordinal)
+		name := prefix + digits
+		markers[name] = "$" + digits
+		return "`" + name + "`"
+	})
+	rewritten, err := rewrite(protected)
+	if err != nil || len(markers) == 0 {
+		return rewritten, err
+	}
+	if rewritten == protected {
+		return body, nil
+	}
+	scanner := mysqlparser.NewScannerWithSQLMode(dialect.MYSQL, rewritten, mysqlparser.ParseSQLModeFlags(sqlMode))
+	defer mysqlparser.PutScanner(scanner)
+	var result strings.Builder
+	result.Grow(len(rewritten))
+	written, previousToken := 0, 0
+	for {
+		token, name := scanSQLToken(scanner, &previousToken)
+		if token == 0 || token == mysqlparser.LEX_ERROR {
+			break
+		}
+		if original, ok := markers[name]; token == mysqlparser.QUOTE_ID && ok {
+			// Generated names contain no escapes and the formatter quotes
+			// each one with a single backtick on either side.
+			start := scanner.Pos - len(name) - 2
+			result.WriteString(rewritten[written:start])
+			result.WriteString(original)
+			written = scanner.Pos
+		}
+	}
+	result.WriteString(rewritten[written:])
+	return result.String(), nil
+}
+
+// SQLUdfBodyReferencesPower finds a possible POW call in the executable SQL.
+// The invocation scanner distinguishes quoted identifiers, literal strings,
+// and executable comments. Ambiguous identifier-plus-parenthesis syntax can
+// retain a marker; failing to mark a real call would change its semantics.
+func SQLUdfBodyReferencesPower(body, sqlMode string) bool {
+	if !strings.Contains(strings.ToLower(body), "pow") {
+		return false
+	}
+	scanner := mysqlparser.NewScannerWithSQLMode(dialect.MYSQL, body, mysqlparser.ParseSQLModeFlags(sqlMode))
+	defer mysqlparser.PutScanner(scanner)
+	previousToken := 0
+	powerName := false
+	started := false
+	for {
+		lastToken := previousToken
+		token, name := scanSQLToken(scanner, &previousToken)
+		switch token {
+		case 0, mysqlparser.LEX_ERROR:
+			return false
+		case ';':
+			// The binder consumes only the first nonempty statement.
+			if !started {
+				continue
+			}
+			return false
+		case '(':
+			if powerName {
+				return true
+			}
+		}
+		started = true
+		// WITH [RECURSIVE] introduces a CTE declaration, whose leading
+		// identifier can be followed by a parenthesized column list.
+		powerName = token == mysqlparser.ID && lastToken != '.' && lastToken != mysqlparser.WITH && lastToken != mysqlparser.RECURSIVE &&
+			(strings.EqualFold(name, "pow") || strings.EqualFold(name, "power"))
+	}
 }
 
 // scanSQLToken keeps secondary SQL scans consistent with qualified identifiers.
@@ -6457,31 +6605,60 @@ func correlateSQLUdfArgument(arg *plan.Expr, depth int32) (*plan.Expr, bool) {
 }
 
 func (b *baseBinder) bindPythonUdf(udf *function.Udf, astArgs []tree.Expr, depth int32) (*plan.Expr, error) {
-	args := make([]*Expr, 2*len(astArgs)+2)
-
-	// python udf self info and query context
-	args[0] = udf.GetPlanExpr()
-
-	// bind ast function's args
+	if len(astArgs) != len(udf.GetArgsType()) {
+		return nil, moerr.NewInvalidInputf(b.GetContext(), "Python routine %s expects %d arguments, got %d", udf.Db, len(udf.GetArgsType()), len(astArgs))
+	}
+	args := make([]*Expr, len(astArgs))
 	for idx, arg := range astArgs {
 		expr, err := b.impl.BindExpr(arg, depth, false)
 		if err != nil {
 			return nil, err
 		}
-		args[idx+1] = expr
+		required := udf.GetArgsType()[idx]
+		actual := makeTypeByPlan2Expr(expr)
+		if !actual.Eq(required) {
+			canCast, _ := function.PythonUdfArgTypeMatch([]types.Type{actual}, []types.Type{required})
+			if !canCast {
+				return nil, moerr.NewInvalidInputf(b.GetContext(), "Python routine argument %d has type %s, expected %s", idx+1, actual.String(), required.String())
+			}
+			expr, err = appendCastBeforeExpr(b.GetContext(), expr, makePlan2Type(&required))
+			if err != nil {
+				return nil, err
+			}
+		}
+		args[idx] = expr
 	}
-
-	// function args
-	fArgTypes := udf.GetArgsPlanType()
-	for i, t := range fArgTypes {
-		args[len(astArgs)+i+1] = &Expr{Typ: *t}
+	// Execution identity is intentionally absent from the persisted plan. A
+	// prepared plan can be executed many times; the physical evaluator creates
+	// a fresh statement fence from the current process/query identity.
+	routineCall, err := udf.GetRoutineCall()
+	if err != nil {
+		// RETURNING has its own semantic prohibition for external routines.
+		// Preserve that deterministic SQL diagnostic even when a test or a
+		// partially upgraded catalog supplies a Python descriptor without the
+		// executable identity that the normal path requires.
+		if b.builder != nil && b.builder.bindingReturningProjection &&
+			strings.Contains(err.Error(), "stable catalog identity") {
+			return nil, returningNotSupported(b.builder, "external UDF in RETURNING expression")
+		}
+		return nil, moerr.NewInvalidInputf(b.GetContext(), "Python routine is not executable: %v", err)
 	}
-
-	// function ret
-	fRetType := udf.GetRetPlanType()
-	args[2*len(astArgs)+1] = &Expr{Typ: *fRetType}
-
-	return BindFuncExprImplByPlanExpr(b.GetContext(), "python_user_defined_function", args)
+	if b.builder != nil {
+		if err := b.builder.assignRoutineCallsite(routineCall); err != nil {
+			return nil, moerr.NewInvalidInputf(b.GetContext(), "%v", err)
+		}
+		if err := b.builder.recordRoutinePlanDependency(routineCall); err != nil {
+			return nil, moerr.NewInvalidInputf(b.GetContext(), "%v", err)
+		}
+	}
+	return &plan.Expr{
+		Typ: *udf.GetRetPlanType(),
+		Expr: &plan.Expr_F{F: &plan.Function{
+			Func:        &plan.ObjectRef{Obj: function.EncodeOverloadID(function.PYTHON_UDF, 0), ObjName: "python_user_defined_function"},
+			Args:        args,
+			RoutineCall: routineCall,
+		}},
+	}, nil
 }
 
 func isFindInSetName(name string) bool {
@@ -8149,6 +8326,7 @@ func (c *stringDomainWitnessCollector) collectResult(expr *Expr, visited map[*Ex
 		c.addStaticDomain(expr, possibleStringDomainsForType(makeTypeByPlan2Expr(expr)), declaration)
 		return
 	}
+
 	name := strings.ToLower(fn.Func.GetObjName())
 	if name == "cast" {
 		// COLLATE uses CAST0, but its explicit rank is still a declaration.
@@ -8476,8 +8654,22 @@ func bindPreparedFuncExprImplByPlanExpr(
 		// again and preserves direct-marker/domainless provenance separately.
 		stringDomainModes = make([]function.StringDomainCheckMode, len(args))
 	}
+	return rebindFuncExprImplByPlanExpr(
+		ctx, originalBoundExpr.GetF(), name, args, stringDomainModes, originalBoundExpr, true)
+}
+
+func rebindFuncExprImplByPlanExpr(
+	ctx context.Context,
+	original *plan.Function,
+	name string,
+	args []*Expr,
+	stringDomainModes []function.StringDomainCheckMode,
+	originalBoundExpr *Expr,
+	allowInternalFunctionArgs bool,
+) (*Expr, error) {
+	ctx = function.WithBoundPowerBinding(ctx, original.GetFunc().GetObj())
 	return bindFuncExprImplByPlanExpr(
-		ctx, nil, name, args, true, stringDomainModes, originalBoundExpr, true)
+		ctx, nil, name, args, true, stringDomainModes, originalBoundExpr, allowInternalFunctionArgs)
 }
 
 func bindFuncExprImplByPlanExpr(
@@ -10841,6 +11033,12 @@ func possibleStringDomainsForExpr(expr *plan.Expr) uint8 {
 	if fn == nil || fn.Func == nil {
 		return staticDomains
 	}
+	// Frozen routine calls contain only user arguments. Their exact result
+	// type owns the representation; builtin overload checkers expect another
+	// argument layout and must not reinterpret this call.
+	if call := fn.GetRoutineCall(); call != nil {
+		return possibleStringDomainsForType(makeTypeByPlan2Type(call.ReturnType))
+	}
 	name := strings.ToLower(fn.Func.GetObjName())
 	if name == "cast" {
 		// A numeric (or other non-string) result cannot carry a string-domain
@@ -12926,23 +13124,27 @@ func (b *baseBinder) bindNumVal(astExpr *tree.NumVal, typ Type) (*Expr, error) {
 	// for float64, if the number is over 1<<53-1,it will lost, so if typ is float64,
 	// don't cast 0xXXXX as float64, use the uint64
 	returnDecimalExpr := func(val string) (*Expr, error) {
+		ctx := b.GetContext()
+		if typ.IsEmpty() {
+			return makePlan2DecimalExprWithType(ctx, val)
+		}
+		if function.LegacyPowerForTableDump(ctx) {
+			return appendCastBeforeExpr(ctx, makePlan2ReleasedDecimalSourceExpr(val), typ)
+		}
 		canonical := val
 		var normalizedWidth int32
 		if normalized, width, _, ok := normalizePlainDecimalLiteral(val); ok {
 			canonical = normalized
 			normalizedWidth = width
 		}
-		if !typ.IsEmpty() {
-			source := canonical
-			isDecimalTarget := types.T(typ.Id).IsDecimal()
-			if !isDecimalTarget {
-				source = val
-			}
-			return appendCastBeforeExpr(b.GetContext(),
-				makePlan2DecimalSourceExpr(source,
-					isDecimalTarget && decimalLiteralRequiresV82(val, canonical, normalizedWidth)), typ)
+		source := canonical
+		isDecimalTarget := types.T(typ.Id).IsDecimal()
+		if !isDecimalTarget {
+			source = val
 		}
-		return makePlan2DecimalExprWithType(b.GetContext(), val)
+		return appendCastBeforeExpr(ctx,
+			makePlan2DecimalSourceExpr(source,
+				isDecimalTarget && decimalLiteralRequiresV82(val, canonical, normalizedWidth)), typ)
 	}
 
 	returnRawLiteralExpr := func(val string, form plan.StringLiteralForm) (*Expr, error) {

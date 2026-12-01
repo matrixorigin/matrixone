@@ -454,10 +454,10 @@ func TestMaterializedViewDeltaSourceCTEValidation(t *testing.T) {
 	require.ErrorContains(t, err, "missing column")
 
 	for _, typ := range []*types.Type{
-		ptrType(types.T_time.ToTypeWithScale(3)),
-		ptrType(types.T_datetime.ToTypeWithScale(4)),
-		ptrType(types.T_timestamp.ToTypeWithScale(5)),
-		ptrType(types.T_decimal64.ToType()),
+		mvTypePtr(types.T_time.ToTypeWithScale(3)),
+		mvTypePtr(types.T_datetime.ToTypeWithScale(4)),
+		mvTypePtr(types.T_timestamp.ToTypeWithScale(5)),
+		mvTypePtr(types.T_decimal64.ToType()),
 	} {
 		require.NotEmpty(t, materializedViewDeltaSQLType(typ))
 	}
@@ -475,11 +475,9 @@ func TestMaterializedViewDeltaSourceCTEHistoricalTime(t *testing.T) {
 	require.Contains(t, cte, "'12:34:56.123456'")
 	_, err = parsers.ParseOne(t.Context(), dialect.MYSQL, "WITH "+cte+" SELECT * FROM src", 1)
 	require.NoError(t, err)
-	_, err = convertColIntoSql(t.Context(), int64(1), &typ, nil)
-	require.ErrorContains(t, err, "unexpected time value type")
 }
 
-func ptrType(typ types.Type) *types.Type { return &typ }
+func mvTypePtr(typ types.Type) *types.Type { return &typ }
 
 func TestMaterializedViewDeltaJoinUsesEqualityForNonNullableGroups(t *testing.T) {
 	desc := &incrementalDescription{Groups: []incrementalGroup{

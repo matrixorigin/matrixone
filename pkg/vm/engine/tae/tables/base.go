@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
@@ -198,7 +199,7 @@ func (obj *baseObject) WaitAppendCommittingBefore(
 	var txns map[string]txnif.TxnReader
 	obj.RLock()
 	err := node.MustMNode().pkIndex.ForeachRowsByKeys(
-		keys.GetDownstreamVector(), keysZM,
+		keys, keysZM,
 		func(row uint32) {
 			appendNode := obj.appendMVCC.GetAppendNodeByRowLocked(row)
 			if appendNode == nil || appendNode.IsAborted() {
@@ -258,7 +259,7 @@ func (obj *baseObject) loadPersistedCommitTS(
 ) (vec containers.Vector, err error) {
 	vec, abort, err := obj.loadPersistedMVCC(ctx, bid)
 	if abort != nil {
-		abort.Close()
+		containers.ReleaseVector(abort)
 	}
 	return vec, err
 }
@@ -297,7 +298,7 @@ func (obj *baseObject) loadPersistedMVCC(
 		vectors[0].Length() != vectors[1].Length() {
 		for _, vec := range vectors {
 			if vec != nil {
-				vec.Close()
+				containers.ReleaseVector(vec)
 			}
 		}
 		err = moerr.NewInternalErrorNoCtxf(
@@ -320,7 +321,7 @@ func validatePersistedCommitTSVectors(
 	}
 	for _, vector := range vectors {
 		if vector != nil {
-			vector.Close()
+			containers.ReleaseVector(vector)
 		}
 	}
 	return nil, moerr.NewInternalErrorNoCtxf(
@@ -350,7 +351,7 @@ func (obj *baseObject) ResolvePersistedColumnData(
 	blkOffset uint16,
 	col int,
 	mp *mpool.MPool,
-) (bat *containers.Batch, err error) {
+) (bat *batch.BatchWithDeletes, err error) {
 	err = obj.Scan(
 		ctx, &bat, txn, readSchema, blkOffset, []int{col}, mp)
 	return
@@ -596,7 +597,7 @@ func (obj *baseObject) OnReplayAppend(_ txnif.AppendNode) (err error) {
 	panic("not supported")
 }
 
-func (obj *baseObject) OnReplayAppendPayload(_ *containers.Batch, _ uint32) (err error) {
+func (obj *baseObject) OnReplayAppendPayload(_ *batch.BatchWithDeletes, _ []string, _ uint32) (err error) {
 	panic("not supported")
 }
 
@@ -630,7 +631,7 @@ func (obj *baseObject) PPString(level common.PPLevel, depth int, prefix string, 
 }
 func (obj *baseObject) Scan(
 	ctx context.Context,
-	bat **containers.Batch,
+	bat **batch.BatchWithDeletes,
 	txn txnif.TxnReader,
 	readSchema any,
 	blkID uint16,
@@ -665,7 +666,7 @@ func (obj *baseObject) FillBlockTombstones(
 
 func (obj *baseObject) ScanInMemory(
 	ctx context.Context,
-	batches map[uint32]*containers.BatchWithVersion,
+	batches map[uint32]*batch.BatchWithDeletes,
 	start, end types.TS,
 	mp *mpool.MPool,
 ) (err error) {
@@ -682,7 +683,7 @@ func (obj *baseObject) CollectObjectTombstoneInRange(
 	ctx context.Context,
 	start, end types.TS,
 	objID *types.Objectid,
-	bat **containers.Batch,
+	bat **batch.BatchWithDeletes,
 	mp *mpool.MPool,
 	vpool *containers.VectorPool,
 ) (err error) {
@@ -705,7 +706,7 @@ func (obj *baseObject) GetValue(
 	mp *mpool.MPool,
 ) (v any, isNull bool, err error) {
 	if !obj.meta.Load().IsTombstone && !skipCheckDelete {
-		var bat *containers.Batch
+		var bat *batch.BatchWithDeletes
 		// Row is a physical RowID offset. HybridScanByBlock may compact
 		// aborted rows for ordinary scans, but doing that here would shift the
 		// vector and make the physical offset invalid.
@@ -730,13 +731,13 @@ func (obj *baseObject) GetValue(
 			err = moerr.NewNotFoundNoCtx()
 			return
 		}
-		isNull = bat.Vecs[0].IsNull(row)
+		isNull = bat.Vecs[0].IsNull(uint64(row))
 		if !isNull {
-			v = bat.Vecs[0].Get(row)
+			v = bat.Vecs[0].GetValue(row)
 		}
 		return
 	}
-	var bat *containers.Batch
+	var bat *batch.BatchWithDeletes
 	err = obj.Scan(
 		ctx, &bat, txn, readSchema, blkOffset, []int{col}, mp)
 	if err != nil {
@@ -746,9 +747,9 @@ func (obj *baseObject) GetValue(
 		err = moerr.NewNotFoundNoCtx()
 		return
 	}
-	isNull = bat.Vecs[0].IsNull(row)
+	isNull = bat.Vecs[0].IsNull(uint64(row))
 	if !isNull {
-		v = bat.Vecs[0].Get(row)
+		v = bat.Vecs[0].GetValue(row)
 	}
 	bat.Close()
 	return

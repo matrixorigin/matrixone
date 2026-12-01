@@ -17,6 +17,7 @@ package ioutil
 import (
 	"context"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -29,7 +30,7 @@ import (
 // the same IOVector/lease owner as ordinary column materialization.
 func LoadColumnsDataByExactFilter(ctx context.Context, columns []uint16, typs []types.Type,
 	fs fileservice.FileService, location objectio.Location, destinations []*vector.Vector,
-	inputRows []int64, state *objectio.ExactScanState, mp *mpool.MPool, policy fileservice.Policy) (objectio.ExactScanStats, error) {
+	inputRows *bitmap.Bitmap, state *objectio.ExactScanState, mp *mpool.MPool, policy fileservice.Policy) (objectio.ExactScanStats, error) {
 	if len(columns) == 0 || len(columns) != len(typs) || len(columns) != len(destinations) || fs == nil || state == nil || mp == nil {
 		return objectio.ExactScanStats{}, moerr.NewInvalidInputNoCtx("invalid exact column read request")
 	}

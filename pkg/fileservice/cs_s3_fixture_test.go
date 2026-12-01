@@ -16,6 +16,7 @@ package fileservice
 
 import (
 	"context"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"net/http"
@@ -98,11 +99,37 @@ func cleanupCITestPrefix(ctx context.Context, client *minio.Client, bucket, pref
 	if err != nil {
 		return err
 	}
-	for _, key := range keys {
-		if err := client.RemoveObject(ctx, bucket, key, minio.RemoveObjectOptions{}); err != nil {
+	if len(keys) == 1 {
+		if err := client.RemoveObject(ctx, bucket, keys[0], minio.RemoveObjectOptions{}); err != nil {
 			return ciTestS3Error("remove fixture object", err)
 		}
+	} else if len(keys) > 1 {
+		// One request per key can consume the entire cleanup budget on a
+		// remote runner. The SDK sends bounded batches of the validated keys.
+		start := time.Now()
+		results, err := client.RemoveObjectsWithIter(ctx, bucket, func(yield func(minio.ObjectInfo) bool) {
+			for _, key := range keys {
+				if ctx.Err() != nil || !yield(minio.ObjectInfo{Key: key}) {
+					return
+				}
+			}
+		}, minio.RemoveObjectsOptions{})
+		if err != nil {
+			return ciTestS3Error("prepare fixture bulk deletion", err)
+		}
+		confirmed := 0
+		for result := range results {
+			if result.Err != nil {
+				return fmt.Errorf("fixture cleanup received %d/%d confirmations in %s: %w",
+					confirmed, len(keys), time.Since(start).Round(time.Millisecond), ciTestS3Error("remove fixture objects", result.Err))
+			}
+			confirmed++
+		}
+		if err := ctx.Err(); err != nil {
+			return ciTestS3Error("remove fixture objects", err)
+		}
 	}
+	// A successful batch response alone does not establish that the prefix is empty.
 	return checkEmptyCITestPrefix(ctx, client, bucket, prefix)
 }
 
@@ -256,6 +283,93 @@ func TestCITestS3FixtureSafety(t *testing.T) {
 	}
 }
 
+func TestCITestS3FixtureBatchCleanup(t *testing.T) {
+	const prefix = "ci-ut/run-123/fixture/"
+	const objectCount = 32
+	key := func(i int) string { return fmt.Sprintf("%sitem-%02d", prefix, i) }
+	for _, tc := range []struct {
+		name string
+		want string
+	}{
+		{"clears the prefix", ""},
+		{"per-object denial", "AccessDenied"},
+		{"objects remain after delete", "prefix is not empty"},
+		{"canceled batch", "Canceled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			var lists, deletes atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/xml")
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/ci-test/" && r.URL.Query().Get("prefix") == prefix:
+					list := lists.Add(1)
+					fmt.Fprint(w, `<ListBucketResult><IsTruncated>false</IsTruncated>`)
+					if list == 1 || tc.name == "objects remain after delete" {
+						for i := 0; i < objectCount; i++ {
+							fmt.Fprintf(w, `<Contents><Key>%s</Key><Size>1</Size></Contents>`, key(i))
+						}
+					}
+					fmt.Fprint(w, `</ListBucketResult>`)
+				case r.Method == http.MethodPost && r.URL.Path == "/ci-test/" && r.URL.Query().Has("delete"):
+					deletes.Add(1)
+					var body struct {
+						Keys []string `xml:"Object>Key"`
+					}
+					if err := xml.NewDecoder(r.Body).Decode(&body); err != nil || len(body.Keys) != objectCount {
+						t.Error("bulk delete must contain every listed fixture object")
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					for i, got := range body.Keys {
+						if got != key(i) {
+							t.Error("unexpected key in fixture delete request")
+							w.WriteHeader(http.StatusBadRequest)
+							return
+						}
+					}
+					switch tc.name {
+					case "per-object denial":
+						fmt.Fprintf(w, `<DeleteResult><Error><Key>%s</Key><Code>AccessDenied</Code><Message>private-key</Message></Error></DeleteResult>`, key(0))
+					case "canceled batch":
+						cancel()
+						<-r.Context().Done()
+					default:
+						fmt.Fprint(w, `<DeleteResult>`)
+						for i := 0; i < objectCount; i++ {
+							fmt.Fprintf(w, `<Deleted><Key>%s</Key></Deleted>`, key(i))
+						}
+						fmt.Fprint(w, `</DeleteResult>`)
+					}
+				default:
+					t.Errorf("unexpected fixture request method: %s", r.Method)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer server.Close()
+			client, err := minio.New(strings.TrimPrefix(server.URL, "http://"), &minio.Options{Region: "us-east-1", BucketLookup: minio.BucketLookupPath})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = cleanupCITestPrefix(ctx, client, "ci-test", prefix)
+			if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+				t.Fatalf("cleanup = %v, want %q", err, tc.want)
+			}
+			if err != nil && strings.Contains(err.Error(), "private-key") {
+				t.Fatal("cleanup leaked per-object response details")
+			}
+			wantLists := int32(2)
+			if tc.name == "per-object denial" || tc.name == "canceled batch" {
+				wantLists = 1
+			}
+			if lists.Load() != wantLists || deletes.Load() != 1 {
+				t.Fatalf("cleanup made %d list and %d bulk delete calls, want %d and 1", lists.Load(), deletes.Load(), wantLists)
+			}
+		})
+	}
+}
+
 func TestCITestS3FixtureEarlyRejectionReleasesListingWorker(t *testing.T) {
 	const prefix = "ci-ut/run-123/fixture/"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -303,7 +417,7 @@ func TestCITestS3FixtureLimitRejectsBeforeCleanup(t *testing.T) {
 	const prefix = "ci-ut/run-123/fixture/"
 	var deleted atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodDelete {
+		if r.Method == http.MethodDelete || r.Method == http.MethodPost {
 			deleted.Store(true)
 			w.WriteHeader(http.StatusNoContent)
 			return

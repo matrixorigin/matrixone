@@ -46,12 +46,12 @@ func TestLowPrecisionFloatGetUpdateByFilter(t *testing.T) {
 	row := func(f float32) []any {
 		return []any{types.BF16FromFloat32(f), types.Float16FromFloat32(f), types.Float8FromFloat32(f), types.Float4FromFloat32(f)}
 	}
-	bat := containers.BuildBatch(attrs, typs, containers.Options{})
+	bat := containers.BuildBatch(typs, containers.Options{})
 	defer bat.Close()
 	for id, f := range []float32{1.5, -2} {
-		bat.Vecs[0].Append(int32(id+1), false)
+		bat.Vecs[0].MustAppendValue(int32(id+1), false)
 		for i, v := range row(f) {
-			bat.Vecs[i+1].Append(v, false)
+			bat.Vecs[i+1].MustAppendValue(v, false)
 		}
 	}
 	read := func(rel handle.Relation, id int32, want []any) {

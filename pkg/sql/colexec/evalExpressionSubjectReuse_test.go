@@ -154,9 +154,9 @@ func TestORLikeSubjectReuseInvocation(t *testing.T) {
 			canonical := root.states[0].executor.(*FunctionExpressionExecutor)
 			eval := canonical.evalFn
 			calls := 0
-			canonical.evalFn = func(parameters []*vector.Vector, result vector.FunctionResultWrapper, p *process.Process, length int, selection *function.FunctionSelectList) error {
+			canonical.evalFn = func(parameters []*vector.Vector, result vector.FunctionResultWrapper, p *process.Process, length int) error {
 				calls++
-				return eval(parameters, result, p, length, selection)
+				return eval(parameters, result, p, length)
 			}
 			_, err = DebugShowExecutor(executor)
 			require.NoError(t, err)
@@ -174,18 +174,18 @@ func TestORLikeSubjectReuseInvocation(t *testing.T) {
 			}
 			second := orLikeTestBatch(t, proc, []string{"ordinary", "RETRY"}, nil)
 			mask := []bool{true, false}
-			result, err = executor.Eval(proc, []*batch.Batch{second}, mask)
+			result, err = executor.Eval(proc, []*batch.Batch{second}, boolSelection(mask))
 			require.NoError(t, err)
 			require.Equal(t, 2, calls)
 			require.False(t, vector.GetFixedAtNoTypeCheck[bool](result, 0))
 			require.True(t, result.IsNull(1))
 			mask[0], mask[1] = false, true
-			result, err = executor.Eval(proc, []*batch.Batch{second}, mask)
+			result, err = executor.Eval(proc, []*batch.Batch{second}, boolSelection(mask))
 			require.NoError(t, err)
 			require.Equal(t, 3, calls)
 			require.True(t, result.IsNull(0))
 			require.True(t, vector.GetFixedAtNoTypeCheck[bool](result, 1))
-			_, err = executor.Eval(proc, []*batch.Batch{second}, []bool{false, false})
+			_, err = executor.Eval(proc, []*batch.Batch{second}, boolSelection([]bool{false, false}))
 			require.NoError(t, err)
 			require.Equal(t, 3, calls, "inactive invocation must not demand the subject")
 			_, err = DebugShowExecutor(executor)
@@ -451,9 +451,9 @@ func TestORLikeSubjectReuseCoalesceStringDomains(t *testing.T) {
 			for _, leaf := range raw.(*FunctionExpressionExecutor).parameterExecutor {
 				lower := leaf.(*FunctionExpressionExecutor).parameterExecutor[0].(*FunctionExpressionExecutor)
 				eval := lower.evalFn
-				lower.evalFn = func(parameters []*vector.Vector, result vector.FunctionResultWrapper, p *process.Process, length int, selection *function.FunctionSelectList) error {
+				lower.evalFn = func(parameters []*vector.Vector, result vector.FunctionResultWrapper, p *process.Process, length int) error {
 					calls++
-					return eval(parameters, result, p, length, selection)
+					return eval(parameters, result, p, length)
 				}
 			}
 			executor = ReuseFilterExpressionExecutor(expression, raw, orLikeMinFirstBatchRows)
@@ -683,7 +683,7 @@ func TestORLikeSubjectReuseAccountFailureAndBuildRollback(t *testing.T) {
 	canonical := root.states[0].executor.(*FunctionExpressionExecutor)
 	small := orLikeTestBatch(t, proc, []string{"ERROR", "ordinary"}, nil)
 	large := orLikeTestBatch(t, proc, []string{strings.Repeat("A", 2048), strings.Repeat("A", 2048), strings.Repeat("A", 2048), strings.Repeat("A", 2048)}, nil)
-	_, err = executor.Eval(proc, []*batch.Batch{large}, []bool{true, false, true, false})
+	_, err = executor.Eval(proc, []*batch.Batch{large}, boolSelection([]bool{true, false, true, false}))
 	require.ErrorIs(t, err, mpool.ErrAllocationAccountCapacity)
 	require.Nil(t, root.states[0].cached)
 	result, err := executor.Eval(proc, []*batch.Batch{small}, nil)
@@ -740,7 +740,7 @@ func TestORLikeSubjectReuseErrorRecoveryAndTransfer(t *testing.T) {
 	subject := root.states[0].executor.(*FunctionExpressionExecutor)
 	realEval := subject.evalFn
 	failure := moerr.NewInvalidInputNoCtx("injected subject failure")
-	subject.evalFn = func([]*vector.Vector, vector.FunctionResultWrapper, *process.Process, int, *function.FunctionSelectList) error {
+	subject.evalFn = func([]*vector.Vector, vector.FunctionResultWrapper, *process.Process, int) error {
 		return failure
 	}
 	input := orLikeTestBatch(t, proc, []string{"error", "ordinary"}, nil)
@@ -753,7 +753,7 @@ func TestORLikeSubjectReuseErrorRecoveryAndTransfer(t *testing.T) {
 	require.Equal(t, []bool{true, false}, vector.MustFixedColNoTypeCheck[bool](result))
 	late := root.executor.(*FunctionExpressionExecutor).parameterExecutor[1].(*FunctionExpressionExecutor)
 	lateEval := late.evalFn
-	late.evalFn = func([]*vector.Vector, vector.FunctionResultWrapper, *process.Process, int, *function.FunctionSelectList) error {
+	late.evalFn = func([]*vector.Vector, vector.FunctionResultWrapper, *process.Process, int) error {
 		return failure
 	}
 	_, err = executor.Eval(proc, []*batch.Batch{input}, nil)
@@ -878,13 +878,15 @@ func BenchmarkORLikeSubjectReuseBatch(b *testing.B) {
 							mask[i] = i%2 == 0
 						}
 					}
-					_, err = executor.Eval(proc, batches, mask)
+					sel := boolSelection(mask)
+					b.Cleanup(sel.Free)
+					_, err = executor.Eval(proc, batches, sel)
 					require.NoError(b, err)
 					b.ReportAllocs()
 					b.SetBytes(int64(len(values[0]) * rows))
 					b.ResetTimer()
 					for range b.N {
-						if _, err := executor.Eval(proc, batches, mask); err != nil {
+						if _, err := executor.Eval(proc, batches, sel); err != nil {
 							b.Fatal(err)
 						}
 					}

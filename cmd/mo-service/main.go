@@ -36,7 +36,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
 	"github.com/matrixorigin/matrixone/pkg/common/system"
@@ -53,7 +52,7 @@ import (
 	qclient "github.com/matrixorigin/matrixone/pkg/queryservice/client"
 	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/tnservice"
-	"github.com/matrixorigin/matrixone/pkg/udf/pythonservice"
+	"github.com/matrixorigin/matrixone/pkg/udf/python"
 	"github.com/matrixorigin/matrixone/pkg/util/debug/goroutine"
 	"github.com/matrixorigin/matrixone/pkg/util/export"
 	"github.com/matrixorigin/matrixone/pkg/util/export/table"
@@ -147,6 +146,7 @@ func main() {
 	if *launchFile != "" {
 		startErr = startCluster(ctx, stopper, shutdownC)
 	} else if *configFile != "" {
+		serviceLifecycle.pythonWorkerRequired = true
 		cfg := NewConfig()
 		if err := parseConfigFromFile(*configFile, cfg); err != nil {
 			startErr = fmt.Errorf("failed to parse config from %s, error: %w", *configFile, err)
@@ -264,13 +264,18 @@ func startService(
 	if err != nil {
 		return err
 	}
+	if st == metadata.ServiceType_PYTHON_UDF && cfg.legacyPythonUdfServer {
+		const migration = "retired [python-udf-server] role; use [python-udf-worker] and explicitly enable the CN Python UDF client to use Arrow Flight"
+		if serviceLifecycle != nil && serviceLifecycle.pythonWorkerRequired {
+			return errors.New(migration)
+		}
+		logutil.GetGlobalLogger().Warn("skipping " + migration)
+		return nil
+	}
 
 	setupServiceRuntime(cfg, stopper)
 
 	malloc.SetDefaultConfig(cfg.Malloc)
-	if cfg.Malloc.MpoolProfiling != nil && *cfg.Malloc.MpoolProfiling {
-		mpool.EnableProfiling()
-	}
 
 	setupStatusServer(runtime.ServiceRuntime(cfg.mustGetServiceUUID()))
 
@@ -312,11 +317,11 @@ func startService(
 	case metadata.ServiceType_CN:
 		return startCNService(cfg, stopper, fs, gossipNode)
 	case metadata.ServiceType_TN:
-		return startTNService(cfg, stopper, fs, shutdownC)
+		return startTNService(cfg, stopper, fs)
 	case metadata.ServiceType_LOG:
 		return startLogService(cfg, stopper, fs, shutdownC)
 	case metadata.ServiceType_PYTHON_UDF:
-		return startPythonUdfService(cfg, stopper)
+		return startPythonUdfWorker(cfg, stopper)
 	default:
 		panic("unknown service type")
 	}
@@ -457,7 +462,6 @@ func startTNService(
 	cfg *Config,
 	stopper *stopper.Stopper,
 	fileService fileservice.FileService,
-	shutdownC chan struct{},
 ) error {
 	if err := waitClusterCondition(cfg.mustGetServiceUUID(), cfg.HAKeeperClient, waitHAKeeperRunning); err != nil {
 		return err
@@ -497,7 +501,6 @@ func startTNService(
 			&c,
 			mustGetRuntime(cfg),
 			fileService,
-			shutdownC,
 			func(value tnservice.Service) {
 				owner = value
 			},
@@ -775,12 +778,16 @@ func waitProxyFileServiceRetry(ctx context.Context, delay time.Duration) error {
 	}
 }
 
-// startPythonUdfService starts the python udf service.
-func startPythonUdfService(cfg *Config, stopper *stopper.Stopper) error {
+// startPythonUdfWorker starts the Python UDF worker.
+func startPythonUdfWorker(cfg *Config, stopper *stopper.Stopper) error {
 	if err := waitClusterCondition(cfg.mustGetServiceUUID(), cfg.HAKeeperClient, waitHAKeeperRunning); err != nil {
 		return err
 	}
-	finish := serviceLifecycle.registerTask(serviceRolePython)
+	return startManagedPythonWorker(cfg.PythonUdfWorkerConfig, stopper, serviceLifecycle)
+}
+
+func startManagedPythonWorker(cfg python.Config, stopper *stopper.Stopper, lifecycle *serviceSupervisor) error {
+	finish := lifecycle.registerTask(serviceRolePython)
 	serviceWG.Add(1)
 	var taskDone sync.Once
 	finishTask := func(err error) {
@@ -789,22 +796,43 @@ func startPythonUdfService(cfg *Config, stopper *stopper.Stopper) error {
 			finish(err)
 		})
 	}
-	err := stopper.RunNamedTask("python-udf-service", func(ctx context.Context) {
+	err := stopper.RunNamedTask("python-udf-worker", func(ctx context.Context) {
 		var closeErr error
 		defer func() { finishTask(closeErr) }()
-		roleCtx, cancelRole := serviceLifecycle.roleContext(ctx, serviceRolePython)
+		roleCtx, cancelRole := lifecycle.roleContext(ctx, serviceRolePython)
 		defer cancelRole()
-		s, err := pythonservice.NewService(cfg.PythonUdfServerConfig)
+		reportFailure := func(message string, err error) {
+			logutil.GetGlobalLogger().Error(message, zap.Error(err))
+			if lifecycle != nil && lifecycle.pythonWorkerRequired && roleCtx.Err() == nil {
+				lifecycle.notifyFatal(fmt.Errorf("%s: %w", message, err))
+			}
+		}
+		s, err := python.NewSupervisor(cfg)
 		if err != nil {
-			panic(err)
+			reportFailure("invalid Python UDF worker configuration", err)
+			return
 		}
 		if err := s.Start(); err != nil {
-			panic(err)
+			reportFailure("failed to start Python UDF worker", err)
+			return
 		}
-		<-roleCtx.Done()
-		if err := s.Close(); err != nil {
-			closeErr = err
-			logutil.GetGlobalLogger().Error("failed to close python udf service", zap.Error(err))
+		workerDone := s.Done()
+		select {
+		case <-roleCtx.Done():
+			if err := s.Close(); err != nil {
+				closeErr = err
+				logutil.GetGlobalLogger().Error("failed to close Python UDF worker", zap.Error(err))
+			}
+		case <-workerDone:
+			// The supervisor has reaped the worker. A shutdown-driven exit
+			// is already handled by the role's lifecycle.
+			if roleCtx.Err() == nil {
+				workerErr := s.Err()
+				if workerErr == nil {
+					workerErr = errors.New("process exited without an error")
+				}
+				reportFailure("Python UDF worker exited unexpectedly", workerErr)
+			}
 		}
 	})
 	if err != nil {

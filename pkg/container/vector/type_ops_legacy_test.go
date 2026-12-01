@@ -180,7 +180,7 @@ func legacyAppendAny(vec *Vector, val any, isNull bool, mp *mpool.MPool) error {
 	return nil
 }
 
-func legacyShrink(v *Vector, sels []int64, negate bool, mp *mpool.MPool) error {
+func legacyShrink(v *Vector, sels []int64, mp *mpool.MPool) error {
 
 	if v.IsConst() {
 		if v.typ.Oid == types.T_any {
@@ -188,11 +188,7 @@ func legacyShrink(v *Vector, sels []int64, negate bool, mp *mpool.MPool) error {
 				return err
 			}
 		}
-		if negate {
-			v.length -= len(sels)
-		} else {
-			v.length = len(sels)
-		}
+		v.length = len(sels)
 		return nil
 	}
 	if err := v.checkMP(mp); err != nil {
@@ -200,12 +196,7 @@ func legacyShrink(v *Vector, sels []int64, negate bool, mp *mpool.MPool) error {
 	}
 	if v.typ.Oid == types.T_any && (v.length == 0 || v.AllNull()) {
 		newLength := len(sels)
-		if negate {
-			newLength = v.length - len(sels)
-		}
-		if !negate || len(sels) > 0 {
-			nulls.FilterInPlaceOrdered(&v.nsp, sels, negate)
-		}
+		nulls.FilterInPlaceOrdered(&v.nsp, sels)
 		v.length = newLength
 		trimVectorBitmap(&v.nsp, newLength)
 		return nil
@@ -215,71 +206,71 @@ func legacyShrink(v *Vector, sels []int64, negate bool, mp *mpool.MPool) error {
 	}
 	switch v.typ.Oid {
 	case types.T_bool:
-		shrinkFixed[bool](v, sels, negate)
+		shrinkFixed[bool](v, sels)
 	case types.T_bit:
-		shrinkFixed[uint64](v, sels, negate)
+		shrinkFixed[uint64](v, sels)
 	case types.T_int8:
-		shrinkFixed[int8](v, sels, negate)
+		shrinkFixed[int8](v, sels)
 	case types.T_int16:
-		shrinkFixed[int16](v, sels, negate)
+		shrinkFixed[int16](v, sels)
 	case types.T_int32:
-		shrinkFixed[int32](v, sels, negate)
+		shrinkFixed[int32](v, sels)
 	case types.T_int64:
-		shrinkFixed[int64](v, sels, negate)
+		shrinkFixed[int64](v, sels)
 	case types.T_uint8:
-		shrinkFixed[uint8](v, sels, negate)
+		shrinkFixed[uint8](v, sels)
 	case types.T_uint16:
-		shrinkFixed[uint16](v, sels, negate)
+		shrinkFixed[uint16](v, sels)
 	case types.T_uint32:
-		shrinkFixed[uint32](v, sels, negate)
+		shrinkFixed[uint32](v, sels)
 	case types.T_uint64:
-		shrinkFixed[uint64](v, sels, negate)
+		shrinkFixed[uint64](v, sels)
 	case types.T_float32:
-		shrinkFixed[float32](v, sels, negate)
+		shrinkFixed[float32](v, sels)
 	case types.T_float64:
-		shrinkFixed[float64](v, sels, negate)
+		shrinkFixed[float64](v, sels)
 	case types.T_bf16:
-		shrinkFixed[types.BF16](v, sels, negate)
+		shrinkFixed[types.BF16](v, sels)
 	case types.T_float16:
-		shrinkFixed[types.Float16](v, sels, negate)
+		shrinkFixed[types.Float16](v, sels)
 	case types.T_float8:
-		shrinkFixed[types.Float8](v, sels, negate)
+		shrinkFixed[types.Float8](v, sels)
 	case types.T_float4:
-		shrinkFixed[types.Float4](v, sels, negate)
+		shrinkFixed[types.Float4](v, sels)
 	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary, types.T_json, types.T_blob, types.T_text,
 		types.T_array_float32, types.T_array_float64, types.T_array_bf16, types.T_array_float16, types.T_array_int8, types.T_array_uint8, types.T_array_float8, types.T_array_float4, types.T_datalink, types.T_geometry, types.T_geometry32:
 		// XXX shrink varlena, but did not shrink area.  For our vector, this
 		// may well be the right thing.  If want to shrink area as well, we
 		// have to copy each varlena value and swizzle pointer.
-		shrinkFixed[types.Varlena](v, sels, negate)
+		shrinkFixed[types.Varlena](v, sels)
 	case types.T_date:
-		shrinkFixed[types.Date](v, sels, negate)
+		shrinkFixed[types.Date](v, sels)
 	case types.T_datetime:
-		shrinkFixed[types.Datetime](v, sels, negate)
+		shrinkFixed[types.Datetime](v, sels)
 	case types.T_time:
-		shrinkFixed[types.Time](v, sels, negate)
+		shrinkFixed[types.Time](v, sels)
 	case types.T_timestamp:
-		shrinkFixed[types.Timestamp](v, sels, negate)
+		shrinkFixed[types.Timestamp](v, sels)
 	case types.T_year:
-		shrinkFixed[types.MoYear](v, sels, negate)
+		shrinkFixed[types.MoYear](v, sels)
 	case types.T_enum:
-		shrinkFixed[types.Enum](v, sels, negate)
+		shrinkFixed[types.Enum](v, sels)
 	case types.T_decimal64:
-		shrinkFixed[types.Decimal64](v, sels, negate)
+		shrinkFixed[types.Decimal64](v, sels)
 	case types.T_decimal128:
-		shrinkFixed[types.Decimal128](v, sels, negate)
+		shrinkFixed[types.Decimal128](v, sels)
 	case types.T_decimal256:
-		shrinkFixed[types.Decimal256](v, sels, negate)
+		shrinkFixed[types.Decimal256](v, sels)
 	case types.T_uuid:
-		shrinkFixed[types.Uuid](v, sels, negate)
+		shrinkFixed[types.Uuid](v, sels)
 	case types.T_TS:
-		shrinkFixed[types.TS](v, sels, negate)
+		shrinkFixed[types.TS](v, sels)
 	case types.T_Rowid:
-		shrinkFixed[types.Rowid](v, sels, negate)
+		shrinkFixed[types.Rowid](v, sels)
 	case types.T_Blockid:
-		shrinkFixed[types.Blockid](v, sels, negate)
+		shrinkFixed[types.Blockid](v, sels)
 	default:
-		panic(fmt.Sprintf("unexpect type %s for function vector.Shrink", v.typ))
+		panic(fmt.Sprintf("unexpect type %s for function vector.ShrinkByRows", v.typ))
 	}
 
 	return nil
@@ -387,172 +378,6 @@ func legacyShrinkByMask(v *Vector, sels *bitmap.Bitmap, negate bool, offset uint
 		panic(fmt.Sprintf("unexpect type %s for function vector.Shrink", v.typ))
 	}
 	return nil
-}
-
-func legacyShuffle(v *Vector, sels []int64, mp *mpool.MPool) (err error) {
-	if v.IsConst() {
-		if v.typ.Oid == types.T_any {
-			if err := v.checkMP(mp); err != nil {
-				return err
-			}
-			v.length = len(sels)
-		}
-		return nil
-	}
-	// ANY has no value payload; its row metadata still follows the selection.
-	if v.typ.Oid == types.T_any && (v.length == 0 || v.AllNull()) {
-		if err := v.checkMP(mp); err != nil {
-			return err
-		}
-		if err := v.remapShuffleBitmaps(sels, mp); err != nil {
-			return err
-		}
-		v.length = len(sels)
-		return nil
-	}
-	if v.typ.Oid == types.T_any {
-		return moerr.NewNotSupportedNoCtx("non-NULL ANY selection")
-	}
-	switch v.typ.Oid {
-	case types.T_bool:
-		err = shuffleFixedNoTypeCheck[bool](v, sels, mp)
-	case types.T_bit:
-		err = shuffleFixedNoTypeCheck[uint64](v, sels, mp)
-	case types.T_int8:
-		err = shuffleFixedNoTypeCheck[int8](v, sels, mp)
-	case types.T_int16:
-		err = shuffleFixedNoTypeCheck[int16](v, sels, mp)
-	case types.T_int32:
-		err = shuffleFixedNoTypeCheck[int32](v, sels, mp)
-	case types.T_int64:
-		err = shuffleFixedNoTypeCheck[int64](v, sels, mp)
-	case types.T_uint8:
-		err = shuffleFixedNoTypeCheck[uint8](v, sels, mp)
-	case types.T_uint16:
-		err = shuffleFixedNoTypeCheck[uint16](v, sels, mp)
-	case types.T_uint32:
-		err = shuffleFixedNoTypeCheck[uint32](v, sels, mp)
-	case types.T_uint64:
-		err = shuffleFixedNoTypeCheck[uint64](v, sels, mp)
-	case types.T_float32:
-		err = shuffleFixedNoTypeCheck[float32](v, sels, mp)
-	case types.T_float64:
-		err = shuffleFixedNoTypeCheck[float64](v, sels, mp)
-	case types.T_bf16:
-		err = shuffleFixedNoTypeCheck[types.BF16](v, sels, mp)
-	case types.T_float16:
-		err = shuffleFixedNoTypeCheck[types.Float16](v, sels, mp)
-	case types.T_float8:
-		err = shuffleFixedNoTypeCheck[types.Float8](v, sels, mp)
-	case types.T_float4:
-		err = shuffleFixedNoTypeCheck[types.Float4](v, sels, mp)
-	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary, types.T_json, types.T_blob, types.T_text,
-		types.T_array_float32, types.T_array_float64, types.T_array_bf16, types.T_array_float16, types.T_array_int8, types.T_array_uint8, types.T_array_float8, types.T_array_float4, types.T_datalink, types.T_geometry, types.T_geometry32:
-		err = shuffleFixedNoTypeCheck[types.Varlena](v, sels, mp)
-	case types.T_date:
-		err = shuffleFixedNoTypeCheck[types.Date](v, sels, mp)
-	case types.T_datetime:
-		err = shuffleFixedNoTypeCheck[types.Datetime](v, sels, mp)
-	case types.T_time:
-		err = shuffleFixedNoTypeCheck[types.Time](v, sels, mp)
-	case types.T_timestamp:
-		err = shuffleFixedNoTypeCheck[types.Timestamp](v, sels, mp)
-	case types.T_year:
-		err = shuffleFixedNoTypeCheck[types.MoYear](v, sels, mp)
-	case types.T_enum:
-		err = shuffleFixedNoTypeCheck[types.Enum](v, sels, mp)
-	case types.T_decimal64:
-		err = shuffleFixedNoTypeCheck[types.Decimal64](v, sels, mp)
-	case types.T_decimal128:
-		err = shuffleFixedNoTypeCheck[types.Decimal128](v, sels, mp)
-	case types.T_decimal256:
-		err = shuffleFixedNoTypeCheck[types.Decimal256](v, sels, mp)
-	case types.T_uuid:
-		err = shuffleFixedNoTypeCheck[types.Uuid](v, sels, mp)
-	case types.T_TS:
-		err = shuffleFixedNoTypeCheck[types.TS](v, sels, mp)
-	case types.T_Rowid:
-		err = shuffleFixedNoTypeCheck[types.Rowid](v, sels, mp)
-	case types.T_Blockid:
-		err = shuffleFixedNoTypeCheck[types.Blockid](v, sels, mp)
-	default:
-		panic(fmt.Sprintf("unexpect type %s for function vector.Shuffle", v.typ))
-	}
-
-	if err != nil {
-		return err
-	}
-	return err
-}
-
-func legacyShuffleWithBufData(v *Vector, sels []int64, buf *[]byte) (err error) {
-	switch v.typ.Oid {
-	case types.T_bool:
-		err = shuffleFixedNoTypeCheckWithBuf[bool](v, sels, buf)
-	case types.T_bit:
-		err = shuffleFixedNoTypeCheckWithBuf[uint64](v, sels, buf)
-	case types.T_int8:
-		err = shuffleFixedNoTypeCheckWithBuf[int8](v, sels, buf)
-	case types.T_int16:
-		err = shuffleFixedNoTypeCheckWithBuf[int16](v, sels, buf)
-	case types.T_int32:
-		err = shuffleFixedNoTypeCheckWithBuf[int32](v, sels, buf)
-	case types.T_int64:
-		err = shuffleFixedNoTypeCheckWithBuf[int64](v, sels, buf)
-	case types.T_uint8:
-		err = shuffleFixedNoTypeCheckWithBuf[uint8](v, sels, buf)
-	case types.T_uint16:
-		err = shuffleFixedNoTypeCheckWithBuf[uint16](v, sels, buf)
-	case types.T_uint32:
-		err = shuffleFixedNoTypeCheckWithBuf[uint32](v, sels, buf)
-	case types.T_uint64:
-		err = shuffleFixedNoTypeCheckWithBuf[uint64](v, sels, buf)
-	case types.T_float32:
-		err = shuffleFixedNoTypeCheckWithBuf[float32](v, sels, buf)
-	case types.T_float64:
-		err = shuffleFixedNoTypeCheckWithBuf[float64](v, sels, buf)
-	case types.T_bf16:
-		err = shuffleFixedNoTypeCheckWithBuf[types.BF16](v, sels, buf)
-	case types.T_float16:
-		err = shuffleFixedNoTypeCheckWithBuf[types.Float16](v, sels, buf)
-	case types.T_float8:
-		err = shuffleFixedNoTypeCheckWithBuf[types.Float8](v, sels, buf)
-	case types.T_float4:
-		err = shuffleFixedNoTypeCheckWithBuf[types.Float4](v, sels, buf)
-	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary, types.T_json, types.T_blob, types.T_text,
-		types.T_array_float32, types.T_array_float64, types.T_array_bf16, types.T_array_float16, types.T_array_int8, types.T_array_uint8, types.T_array_float8, types.T_array_float4, types.T_datalink, types.T_geometry, types.T_geometry32:
-		err = shuffleFixedNoTypeCheckWithBuf[types.Varlena](v, sels, buf)
-	case types.T_date:
-		err = shuffleFixedNoTypeCheckWithBuf[types.Date](v, sels, buf)
-	case types.T_datetime:
-		err = shuffleFixedNoTypeCheckWithBuf[types.Datetime](v, sels, buf)
-	case types.T_time:
-		err = shuffleFixedNoTypeCheckWithBuf[types.Time](v, sels, buf)
-	case types.T_timestamp:
-		err = shuffleFixedNoTypeCheckWithBuf[types.Timestamp](v, sels, buf)
-	case types.T_year:
-		err = shuffleFixedNoTypeCheckWithBuf[types.MoYear](v, sels, buf)
-	case types.T_enum:
-		err = shuffleFixedNoTypeCheckWithBuf[types.Enum](v, sels, buf)
-	case types.T_decimal64:
-		err = shuffleFixedNoTypeCheckWithBuf[types.Decimal64](v, sels, buf)
-	case types.T_decimal128:
-		err = shuffleFixedNoTypeCheckWithBuf[types.Decimal128](v, sels, buf)
-	case types.T_decimal256:
-		err = shuffleFixedNoTypeCheckWithBuf[types.Decimal256](v, sels, buf)
-	case types.T_uuid:
-		err = shuffleFixedNoTypeCheckWithBuf[types.Uuid](v, sels, buf)
-	case types.T_TS:
-		err = shuffleFixedNoTypeCheckWithBuf[types.TS](v, sels, buf)
-	case types.T_Rowid:
-		err = shuffleFixedNoTypeCheckWithBuf[types.Rowid](v, sels, buf)
-	case types.T_Blockid:
-		err = shuffleFixedNoTypeCheckWithBuf[types.Blockid](v, sels, buf)
-	default:
-		panic(fmt.Sprintf("unexpect type %s for function vector.ShuffleWithBuf", v.typ))
-	}
-
-	return err
 }
 
 func legacyGetUnionAllFunction(typ types.Type, mp *mpool.MPool) func(v, w *Vector) error {

@@ -340,7 +340,7 @@ func visitMaterializedViewRows(ctx context.Context, bat *AtomicBatch, insert boo
 		}
 		var value [1]any
 		for _, i := range included {
-			if err := extractRowFromVector(ctx, item.Src.Vecs[i], 0, value[:], item.Offset, ReprSQLString); err != nil {
+			if err := extractRowFromVector(ctx, item.Src.Vecs[i], 0, value[:], item.Offset); err != nil {
 				return err
 			}
 			name := strings.ToLower(bat.Attrs[i])

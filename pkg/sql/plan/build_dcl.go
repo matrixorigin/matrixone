@@ -677,6 +677,7 @@ func appendPrepareSchemas(schemas []*plan.ObjectRef, refs ...*plan.ObjectRef) []
 			sameID := sameTenant && sameSubscription && sameSnapshot &&
 				schema.Obj != 0 && ref.Obj != 0 && schema.Db == ref.Db && schema.Obj == ref.Obj
 			sameName := sameTenant && sameSubscription && sameSnapshot &&
+				schema.Obj == ref.Obj &&
 				schema.SchemaName == ref.SchemaName && schema.ObjName == ref.ObjName
 			if sameID || sameName {
 				duplicate = true
