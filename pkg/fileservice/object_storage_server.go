@@ -131,8 +131,8 @@ var memoryAvailable = system.MemoryAvailableIncludingCache
 // at once, and holds the memory budget of the file service. Waiting requests are
 // admitted foreground first, then background, each by a larger share, a sooner due time,
 // then arrival; background requests run at most backgroundMax at once, as do background
-// fills. A running request is never stopped. Memory is taken only when it fits at once: a foreground take within
-// the budget, a background one also within half of it.
+// fills. A running request is never stopped. Memory is taken when it fits: a foreground take within
+// the budget, a background one also within half of it; only waitMemory waits for it.
 type objectStorageServer struct {
 	raw    ObjectStorage
 	ops    [opCount]prometheus.Gauge
@@ -151,8 +151,10 @@ type objectStorageServer struct {
 	waiting       [2]roomWaiters
 	seq           uint64
 	memoryUsed    [2]int64
-	closed        bool
-	closedCh      chan struct{}
+	// memoryFreed, when set, is closed once memory is freed.
+	memoryFreed chan struct{}
+	closed      bool
+	closedCh    chan struct{}
 }
 
 type roomWaiter struct {
@@ -460,6 +462,43 @@ func (g *objectStorageServer) takeMemory(n int64, c requestClass) bool {
 	return true
 }
 
+// waitMemory takes n bytes of the memory budget for class c once they fit as takeMemory
+// takes them, or, for n that never fits, once no memory is taken; it waits until then,
+// until ctx ends or until g closes.
+func (g *objectStorageServer) waitMemory(ctx context.Context, n int64, c requestClass) error {
+	for {
+		budget := g.memoryBudget()
+		g.mu.Lock()
+		if g.closed {
+			g.mu.Unlock()
+			return errServerClosed
+		}
+		if g.memoryFitsLocked(n, c, budget) || g.memoryUsed[foregroundRequest]+g.memoryUsed[backgroundRequest] == 0 {
+			g.memoryUsed[c] += n
+			g.memory[c].Add(float64(n))
+			g.mu.Unlock()
+			return nil
+		}
+		if g.memoryFreed == nil {
+			g.memoryFreed = make(chan struct{})
+		}
+		freed := g.memoryFreed
+		g.mu.Unlock()
+		timer := time.NewTimer(serverMemoryRefresh)
+		select {
+		case <-freed:
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-g.closedCh:
+			timer.Stop()
+			return errServerClosed
+		}
+		timer.Stop()
+	}
+}
+
 // memoryFits reports whether n bytes of memory for class c fit now, as takeMemory takes
 // them.
 func (g *objectStorageServer) memoryFits(n int64, c requestClass) bool {
@@ -486,6 +525,10 @@ func (g *objectStorageServer) freeMemory(n int64, c requestClass) {
 	defer g.mu.Unlock()
 	g.memoryUsed[c] -= n
 	g.memory[c].Sub(float64(n))
+	if g.memoryFreed != nil {
+		close(g.memoryFreed)
+		g.memoryFreed = nil
+	}
 }
 
 // memoryInUse returns the memory taken of each class.
@@ -797,12 +840,15 @@ type rangeRead struct {
 	firstPart bool
 	// rest marks the read to the end of a whole object of unknown size after a first part
 	// that read all its bytes.
-	rest     bool
-	buf      []byte
-	file     *os.File
-	offset   int64
-	progress fillProgress
-	idle     *idleReader
+	rest bool
+	// reportClose makes an error closing the body after its bytes are read the error of
+	// the read, as a bodyCloseError.
+	reportClose bool
+	buf         []byte
+	file        *os.File
+	offset      int64
+	progress    fillProgress
+	idle        *idleReader
 }
 
 // readRangeBody makes rr and returns the bytes it read into neither buf nor file, and how
@@ -839,7 +885,7 @@ func readRangeBody(ctx context.Context, raw ObjectStorage, rr rangeRead) ([]byte
 		noteObjectSize(withObjectSize(ctx, rr.objectSize), 0)
 		data, err = nil, nil
 	}
-	if closeErr := body.Close(); err == nil && closeErr != nil && rr.progress.stream != nil {
+	if closeErr := body.Close(); err == nil && closeErr != nil && rr.reportClose {
 		err = &bodyCloseError{err: closeErr}
 	}
 	metric.S3ReadIOBytesHistogram.Observe(float64(n))
@@ -941,18 +987,19 @@ func readIntoFile(body io.Reader, rr rangeRead) (int64, error) {
 // activeReads counts the reads whose body is open.
 var activeReads = metric.FSObjectStorageOperations.WithLabelValues("s3", "active-read")
 
-// bodyCloseError is the error closing the body of a stream's read that read its bytes.
+// bodyCloseError is the error closing the body of a read that read its bytes.
 type bodyCloseError struct{ err error }
 
 func (e *bodyCloseError) Error() string { return e.err.Error() }
 func (e *bodyCloseError) Unwrap() error { return e.err }
 
-// fillProgress is where a read records the bytes it writes into a fill: a part of a
-// download or a stream. Recording takes only the fill's own short lock and never waits.
+// fillProgress is where a read records the bytes it writes into a part of a download,
+// or that the request of a stream's part is open. Recording takes only the download's own
+// short lock and never waits.
 type fillProgress struct {
 	download *objectDownload
 	part     int
-	stream   *streamDownload
+	stream   *streamPart
 }
 
 // began records that the read holds room.
@@ -965,16 +1012,13 @@ func (p fillProgress) began() {
 // opened records that the read's request is open.
 func (p fillProgress) opened() {
 	if p.stream != nil {
-		p.stream.opened()
+		p.stream.markOpened()
 	}
 }
 
 func (p fillProgress) wrote(n int64) {
-	switch {
-	case p.download != nil:
+	if p.download != nil {
 		p.download.advance(p.part, n)
-	case p.stream != nil:
-		p.stream.wrote(n)
 	}
 }
 

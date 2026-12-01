@@ -2157,8 +2157,8 @@ func TestStreamMemoryAdmissionDoesNotOverflow(t *testing.T) {
 		name       string
 		holdBuffer bool
 	}{
-		{name: "empty_budget_spills"},
-		{name: "occupied_budget_spills", holdBuffer: true},
+		{name: "empty_budget_reads"},
+		{name: "occupied_budget_waits", holdBuffer: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -2172,22 +2172,39 @@ func TestStreamMemoryAdmissionDoesNotOverflow(t *testing.T) {
 					Entries: []IOEntry{{Offset: offset, Size: size, ReadCloserForRead: stream}}}
 				return fs.Read(ctx, vector)
 			}
+			var held io.ReadCloser
 			if tc.holdBuffer {
-				var held io.ReadCloser
 				require.NoError(t, open(1, 1, &held))
 				defer held.Close()
 				require.Equal(t, [2]int64{flightBufSize(1), 0}, fs.server.memoryInUse())
 			}
 			var stream io.ReadCloser
 			var err error
-			require.NotPanics(t, func() { err = open(0, math.MaxInt64, &stream) },
-				"a range larger than the memory budget must use a temporary file even when another stream holds memory")
+			require.NotPanics(t, func() { err = open(0, math.MaxInt64, &stream) })
 			require.NoError(t, err)
 			defer stream.Close()
-			require.NotNil(t, stream.(*streamReader).f.file)
-			got, err := io.ReadAll(stream)
+			var got []byte
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				got, err = io.ReadAll(stream)
+			}()
+			if tc.holdBuffer {
+				require.Never(t, func() bool {
+					select {
+					case <-done:
+						return true
+					default:
+						return false
+					}
+				}, 100*time.Millisecond, time.Millisecond, "a part past the budget waits until no memory is taken")
+				require.NoError(t, held.Close())
+			}
+			<-done
 			require.NoError(t, err)
 			require.Equal(t, data, got)
+			require.NoError(t, stream.Close())
+			require.Equal(t, [2]int64{}, fs.server.memoryInUse())
 		})
 	}
 }

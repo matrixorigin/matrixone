@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -35,67 +36,64 @@ type cosProbeTransport func(*http.Request) (*http.Response, error)
 
 func (f cosProbeTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
-// cosProbeBody sends limit bytes, then waits for its request to end, as a body on a slow
-// network does; stalled is closed then.
+// cosProbeBody is the body of one ranged COS response; it counts the bytes it sends.
 type cosProbeBody struct {
 	io.Reader
-	ctx          context.Context
-	limit        int
-	stalled      chan struct{}
-	reads, bytes atomic.Int64
-	size         int
-	closed       atomic.Bool // S3FS also retains a finalizer as a cleanup fallback.
+	sent   *atomic.Int64
+	closed atomic.Bool
 }
 
 func (b *cosProbeBody) Read(p []byte) (int, error) {
-	b.reads.Add(1)
-	left := b.limit - int(b.bytes.Load())
-	if left <= 0 {
-		close(b.stalled)
-		<-b.ctx.Done()
-		return 0, b.ctx.Err()
-	}
-	n, err := b.Reader.Read(p[:min(len(p), left)])
-	b.bytes.Add(int64(n))
+	n, err := b.Reader.Read(p)
+	b.sent.Add(int64(n))
 	return n, err
 }
 
 func (b *cosProbeBody) Close() error { b.closed.Store(true); return nil }
 
+// cosProbeFS checks that every stream of a probe closes its responses and reads none of
+// the object's tail past what its caller read and the parts read ahead.
 type cosProbeFS struct {
 	*fileservice.S3FS
-	t      *testing.T
-	bodies *[]*cosProbeBody
+	t       *testing.T
+	size    int64
+	streams int
+	sent    *atomic.Int64
+	mu      *sync.Mutex
+	bodies  *[]*cosProbeBody
 }
 
 func (fs *cosProbeFS) Read(ctx context.Context, vec *fileservice.IOVector) error {
+	fs.mu.Lock()
 	for _, body := range *fs.bodies {
 		require.True(fs.t, body.closed.Load(), "previous probe must close before the next opens")
 	}
+	fs.mu.Unlock()
+	sent := fs.sent.Load()
 	if err := fs.S3FS.Read(ctx, vec); err != nil {
 		return err
 	}
 	require.Len(fs.t, vec.Entries, 1)
+	fs.streams++
 	ptr := vec.Entries[0].ReadCloserForRead
-	*ptr = &cosProbeCloser{ReadCloser: *ptr, body: (*fs.bodies)[len(*fs.bodies)-1], t: fs.t}
+	*ptr = &cosProbeCloser{ReadCloser: *ptr, fs: fs, sent: sent, tail: fs.size - vec.Entries[0].Offset}
 	return nil
 }
 
 type cosProbeCloser struct {
 	io.ReadCloser
-	body *cosProbeBody
-	t    *testing.T
+	fs         *cosProbeFS
+	sent, tail int64
 }
 
 func (r *cosProbeCloser) Close() error {
-	<-r.body.stalled
-	reads, consumed := r.body.reads.Load(), r.body.bytes.Load()
-	// The fixture must actually leave a tail; otherwise a draining Close passes.
-	require.Less(r.t, consumed, int64(r.body.size))
 	err := r.ReadCloser.Close()
-	require.Equal(r.t, reads, r.body.reads.Load(), "probe Close must not read the COS response")
-	require.Equal(r.t, consumed, r.body.bytes.Load(), "probe Close must not download the tail")
-	require.True(r.t, r.body.closed.Load())
+	r.fs.mu.Lock()
+	defer r.fs.mu.Unlock()
+	for _, body := range *r.fs.bodies {
+		require.True(r.fs.t, body.closed.Load(), "a closed probe leaves no response open")
+	}
+	require.Less(r.fs.t, r.fs.sent.Load()-r.sent, r.tail, "a probe must not download the tail")
 	return err
 }
 
@@ -112,28 +110,35 @@ func TestReadFileOffsetCOSCloseDoesNotReadTail(t *testing.T) {
 					fmt.Fprintf(&content, "%06d,%s%s", i, payload, term)
 				}
 				data := content.String()
+				fileservice.SetStreamPartSizeForTest(t, 16<<10)
 				var bodies []*cosProbeBody
+				var mu sync.Mutex
+				var sent atomic.Int64
 				fs := fileservice.NewQCloudFileServiceWithTransportForTest(cosProbeTransport(func(req *http.Request) (*http.Response, error) {
 					rang := strings.TrimPrefix(req.Header.Get("Range"), "bytes=")
-					start, end, ok := strings.Cut(rang, "-")
+					start, last, ok := strings.Cut(rang, "-")
 					require.True(t, ok)
-					require.Empty(t, end, "probe retains its unbounded range semantics")
 					offset, err := strconv.Atoi(start)
 					require.NoError(t, err)
-					body := &cosProbeBody{Reader: strings.NewReader(data[offset:]), size: len(data) - offset,
-						ctx: req.Context(), limit: len(data) - offset - 1, stalled: make(chan struct{})}
+					end, err := strconv.Atoi(last)
+					require.NoError(t, err, "a probe reads bounded parts")
+					end = min(end+1, len(data))
+					body := &cosProbeBody{Reader: strings.NewReader(data[offset:end]), sent: &sent}
+					mu.Lock()
 					bodies = append(bodies, body)
-					t.Cleanup(func() { _ = body.Close() })
+					mu.Unlock()
 					return &http.Response{StatusCode: http.StatusPartialContent,
-						Header:        http.Header{"Content-Length": {strconv.Itoa(body.size)}},
-						ContentLength: int64(body.size), Body: body, Request: req}, nil
+						Header: http.Header{"Content-Length": {strconv.Itoa(end - offset)},
+							"Content-Range": {fmt.Sprintf("bytes %d-%d/%d", offset, end-1, len(data))}},
+						ContentLength: int64(end - offset), Body: body, Request: req}, nil
 				}))
 				ctx := fileservice.WithSQLFileAccess(t.Context(), "sys", "moadmin")
 				t.Cleanup(func() { fs.Close(ctx) })
+				probe := &cosProbeFS{S3FS: fs, t: t, size: int64(len(data)), sent: &sent, mu: &mu, bodies: &bodies}
 				param := &tree.ExternParam{
 					ExParamConst: tree.ExParamConst{Filepath: "etl:/probe.csv", Format: tree.CSV, ScanType: tree.INFILE,
 						CompressType: tree.NOCOMPRESS, Tail: &tree.TailParameter{Lines: tree.NewLines("", term)}},
-					ExParam: tree.ExParam{Ctx: ctx, FileService: &cosProbeFS{S3FS: fs, t: t, bodies: &bodies}, Strict: strict},
+					ExParam: tree.ExParam{Ctx: ctx, FileService: probe, Strict: strict},
 				}
 				offsets, err := external.ReadFileOffset(param, 4, int64(len(data)), nil)
 				require.NoError(t, err)
@@ -150,7 +155,7 @@ func TestReadFileOffsetCOSCloseDoesNotReadTail(t *testing.T) {
 				}
 				want = append(want, start, -1)
 				require.Equal(t, want, offsets)
-				require.Len(t, bodies, 3)
+				require.Equal(t, 3, probe.streams)
 				id := 0
 				for i := 0; i < len(offsets); i += 2 {
 					end := offsets[i+1]
