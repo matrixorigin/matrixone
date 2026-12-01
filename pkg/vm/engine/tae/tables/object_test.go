@@ -36,7 +36,6 @@ import (
 	api "github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
@@ -63,39 +62,39 @@ func (txn *waitCountingTxn) GetTxnState(wait bool) txnif.TxnState {
 func TestValidatePersistedCommitTSVectors(t *testing.T) {
 	mp := mpool.MustNewZero()
 
-	valid := containers.MakeVector(types.T_TS.ToType(), mp)
+	valid := vector.NewVec(types.T_TS.ToType(), mp)
 	valid.MustAppendValue(types.BuildTS(1, 0), false)
 	got, err := validatePersistedCommitTSVectors(
 		"valid",
-		[]containers.Vector{valid},
+		[]*vector.Vector{valid},
 	)
 	require.NoError(t, err)
 	require.Same(t, valid, got)
-	containers.ReleaseVector(got)
+	vector.ReleaseVector(got)
 	require.Zero(t, mp.CurrNB())
 
 	for _, test := range []struct {
 		name    string
-		vectors func() []containers.Vector
+		vectors func() []*vector.Vector
 	}{
 		{
 			name: "empty",
-			vectors: func() []containers.Vector {
+			vectors: func() []*vector.Vector {
 				return nil
 			},
 		},
 		{
 			name: "nil vector",
-			vectors: func() []containers.Vector {
-				return []containers.Vector{nil}
+			vectors: func() []*vector.Vector {
+				return []*vector.Vector{nil}
 			},
 		},
 		{
 			name: "wrong type is released",
-			vectors: func() []containers.Vector {
-				vec := containers.MakeVector(types.T_int64.ToType(), mp)
+			vectors: func() []*vector.Vector {
+				vec := vector.NewVec(types.T_int64.ToType(), mp)
 				vec.MustAppendValue(int64(1), false)
-				return []containers.Vector{vec}
+				return []*vector.Vector{vec}
 			},
 		},
 	} {
@@ -243,7 +242,7 @@ func TestGetActiveRow(t *testing.T) {
 	an2.End = ts1
 
 	// index uint8(1)-0,1
-	vec := containers.MakeVector(types.T_int8.ToType(), common.DefaultAllocator)
+	vec := vector.NewVec(types.T_int8.ToType(), common.DefaultAllocator)
 	vec.MustAppendValue(int8(1), false)
 	vec.MustAppendValue(int8(1), false)
 	idx := indexwrapper.NewMutIndex(types.T_int8.ToType())
@@ -335,8 +334,8 @@ func TestWaitAppendCommittingBeforeSkipsSameTxn(t *testing.T) {
 	txn.Unlock()
 	appendNode, _ := mvcc.AddAppendNodeLocked(txn, 0, 1)
 	require.NoError(t, appendNode.PrepareCommit())
-	keys := containers.MakeVector(types.T_int32.ToType(), common.DefaultAllocator)
-	defer containers.ReleaseVector(keys)
+	keys := vector.NewVec(types.T_int32.ToType(), common.DefaultAllocator)
+	defer vector.ReleaseVector(keys)
 	keys.MustAppendValue(int32(7), false)
 	require.NoError(t, mnode.pkIndex.BatchUpsert(keys, 0))
 	keysZM := index.NewZM(types.T_int32, 0)
@@ -387,14 +386,14 @@ func TestWaitAppendCommittingBeforeOnlyWaitsSelectedKeys(t *testing.T) {
 	require.NoError(t, an1.PrepareCommit())
 	require.NoError(t, an2.PrepareCommit())
 
-	indexed := containers.MakeVector(types.T_int32.ToType(), common.DefaultAllocator)
-	defer containers.ReleaseVector(indexed)
+	indexed := vector.NewVec(types.T_int32.ToType(), common.DefaultAllocator)
+	defer vector.ReleaseVector(indexed)
 	indexed.MustAppendValue(int32(10), false)
 	indexed.MustAppendValue(int32(20), false)
 	require.NoError(t, mnode.pkIndex.BatchUpsert(indexed, 0))
 
-	selected := containers.MakeVector(types.T_int32.ToType(), common.DefaultAllocator)
-	defer containers.ReleaseVector(selected)
+	selected := vector.NewVec(types.T_int32.ToType(), common.DefaultAllocator)
+	defer vector.ReleaseVector(selected)
 	selected.MustAppendValue(int32(10), false)
 	selected.MustAppendValue(nil, true)
 	selectedZM := index.NewZM(types.T_int32, 0)
@@ -439,10 +438,7 @@ func TestApplyAppendLockedPadsMissingColumnsForUpgradedSchema(t *testing.T) {
 		writeSchema: newSchema,
 	}
 
-	bat := containers.BuildBatch(
-		oldSchema.AllTypes(),
-		containers.Options{Allocator: common.DefaultAllocator},
-	)
+	bat := batch.NewBatchWithDeletesTypes(oldSchema.AllTypes(), common.DefaultAllocator)
 	defer bat.Close()
 	for row := range 129 {
 		for col, vec := range bat.Vecs {
@@ -454,7 +450,7 @@ func TestApplyAppendLockedPadsMissingColumnsForUpgradedSchema(t *testing.T) {
 		}
 	}
 
-	from, err := mnode.ApplyAppendLocked(bat)
+	from, err := mnode.ApplyAppendLocked(bat, oldSchema)
 	require.NoError(t, err)
 	require.Equal(t, 0, from)
 
@@ -468,7 +464,7 @@ func TestApplyAppendLockedPadsMissingColumnsForUpgradedSchema(t *testing.T) {
 		require.Equal(t, int32(row), mnode.data.Vecs[0].GetValue(row))
 	}
 
-	pool := containers.NewVectorPool("upgrade-compat", 4, containers.WithMPool(common.DefaultAllocator))
+	pool := vector.NewVectorPool("upgrade-compat", 4, vector.WithMPool(common.DefaultAllocator))
 	require.NotPanics(t, func() {
 		win := mnode.data.CloneWindowWithPool(0, bat.Length(), pool)
 		win.Close()
@@ -502,10 +498,7 @@ func TestMemoryNodeRollbackHoleVisibilityAndWriteLayout(t *testing.T) {
 	base.meta.Store(obj)
 	mnode := &memoryNode{object: base, writeSchema: schema}
 
-	input := containers.BuildBatch(
-		schema.AllTypes(),
-		containers.Options{Allocator: common.DefaultAllocator},
-	)
+	input := batch.NewBatchWithDeletesTypes(schema.AllTypes(), common.DefaultAllocator)
 	defer input.Close()
 	for row := range 4 {
 		for col, vec := range input.Vecs {
@@ -516,7 +509,7 @@ func TestMemoryNodeRollbackHoleVisibilityAndWriteLayout(t *testing.T) {
 			}
 		}
 	}
-	_, err := mnode.ApplyAppendLocked(input)
+	_, err := mnode.ApplyAppendLocked(input, nil)
 	require.NoError(t, err)
 	defer mnode.data.Close()
 
@@ -641,8 +634,8 @@ func TestAppendableDuplicatedRowsTimestampWindow(t *testing.T) {
 				require.NoError(t, an.PrepareCommit())
 				require.NoError(t, an.ApplyCommit(txn.ID))
 			}
-			keys := containers.MakeVector(types.T_int8.ToType(), common.DefaultAllocator)
-			defer containers.ReleaseVector(keys)
+			keys := vector.NewVec(types.T_int8.ToType(), common.DefaultAllocator)
+			defer vector.ReleaseVector(keys)
 			for i := int8(0); i < 4; i++ {
 				keys.MustAppendValue(i, false)
 			}
@@ -660,8 +653,8 @@ func TestAppendableDuplicatedRowsTimestampWindow(t *testing.T) {
 				{"all appends", types.TS{}, types.MaxTs(), []bool{true, true, true, true}},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					rows := containers.MakeVector(types.T_Rowid.ToType(), common.DefaultAllocator)
-					defer containers.ReleaseVector(rows)
+					rows := vector.NewVec(types.T_Rowid.ToType(), common.DefaultAllocator)
+					defer vector.ReleaseVector(rows)
 					for i := 0; i < 4; i++ {
 						rows.MustAppendValue(nil, true)
 					}
@@ -710,14 +703,14 @@ func TestAppendableDuplicatedRowsChecksMatchingRows(t *testing.T) {
 			an.Aborted = true
 		}
 	}
-	indexed := containers.MakeVector(types.T_int8.ToType(), common.DefaultAllocator)
-	defer containers.ReleaseVector(indexed)
+	indexed := vector.NewVec(types.T_int8.ToType(), common.DefaultAllocator)
+	defer vector.ReleaseVector(indexed)
 	for range 5 {
 		indexed.MustAppendValue(int8(7), false)
 	}
 	require.NoError(t, node.pkIndex.BatchUpsert(indexed, 0))
-	query := containers.MakeVector(types.T_int8.ToType(), common.DefaultAllocator)
-	defer containers.ReleaseVector(query)
+	query := vector.NewVec(types.T_int8.ToType(), common.DefaultAllocator)
+	defer vector.ReleaseVector(query)
 	query.MustAppendValue(int8(7), false)
 	reader := txnbase.MockTxnReaderWithStartTS(types.BuildTS(100, 0))
 
@@ -732,8 +725,8 @@ func TestAppendableDuplicatedRowsChecksMatchingRows(t *testing.T) {
 		{"empty window", types.BuildTS(11, 0), types.BuildTS(19, 0), -1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			rows := containers.MakeVector(types.T_Rowid.ToType(), common.DefaultAllocator)
-			defer containers.ReleaseVector(rows)
+			rows := vector.NewVec(types.T_Rowid.ToType(), common.DefaultAllocator)
+			defer vector.ReleaseVector(rows)
 			rows.MustAppendValue(nil, true)
 			require.NoError(t, obj.GetDuplicatedRows(context.Background(), reader, query, nil, tc.from, tc.to, rows, common.DefaultAllocator))
 			require.Equal(t, tc.wantRow < 0, rows.IsNull(0))
@@ -759,7 +752,7 @@ func TestApplyAppendAtLockedOutOfOrder(t *testing.T) {
 			schema.ColDefs[0].Type = tc.typ
 			mnode := &memoryNode{writeSchema: schema}
 			makeBatch := func(value any) *batch.BatchWithDeletes {
-				bat := containers.BuildBatch(schema.AllTypes(), containers.Options{Allocator: common.DefaultAllocator})
+				bat := batch.NewBatchWithDeletesTypes(schema.AllTypes(), common.DefaultAllocator)
 				t.Cleanup(bat.Close)
 				for i, vec := range bat.Vecs {
 					if i == 0 {
@@ -771,7 +764,7 @@ func TestApplyAppendAtLockedOutOfOrder(t *testing.T) {
 				return bat
 			}
 			// A replay may install payload before a reservation materializes.
-			require.NoError(t, mnode.ApplyAppendAtLocked(makeBatch(tc.values[2]), 2))
+			require.NoError(t, mnode.ApplyAppendAtLocked(makeBatch(tc.values[2]), 2, nil, nil))
 			defer mnode.data.Close()
 			// A delayed earlier owner must not shrink or clear the later payload.
 			require.NoError(t, mnode.ReserveRowsLocked(1))
@@ -786,7 +779,7 @@ func TestApplyAppendAtLockedOutOfOrder(t *testing.T) {
 				}
 			}
 			for row := 0; row < 2; row++ {
-				require.NoError(t, mnode.ApplyAppendAtLocked(makeBatch(tc.values[row]), uint32(row)))
+				require.NoError(t, mnode.ApplyAppendAtLocked(makeBatch(tc.values[row]), uint32(row), nil, nil))
 			}
 			vec := mnode.data.Vecs[0]
 			for row, value := range tc.values {
@@ -800,7 +793,7 @@ func TestApplyAppendAtLockedOutOfOrder(t *testing.T) {
 			// Transfer reapply replaces the same destination without moving rows.
 			replacement := makeBatch(tc.values[2])
 			for range 2 {
-				require.NoError(t, mnode.ApplyAppendAtLocked(replacement, 0))
+				require.NoError(t, mnode.ApplyAppendAtLocked(replacement, 0, nil, nil))
 				require.Equal(t, tc.values[2], vec.GetValue(0))
 				require.Equal(t, tc.values[2], vec.GetValue(2))
 				require.Equal(t, 129, vec.Length())
@@ -953,17 +946,24 @@ func TestReplayAppendPayloadPreservesLegacyLogicalID(t *testing.T) {
 			t.Cleanup(func() { obj.node.Load().Unref() })
 			schema := table.GetLastestSchema(false)
 			makeWAL := func(id uint64, logical any, includeLogical bool) (*batch.BatchWithDeletes, []string) {
-				attrs := []string{pkgcatalog.SystemRelAttr_ID}
-				bat := batch.NewBatchWithDeletes(0)
+				var attrs []string
+				bat := batch.NewBatchWithDeletes(len(schema.ColDefs))
 				t.Cleanup(bat.Close)
-				ids := containers.MakeVector(types.T_uint64.ToType(), common.DefaultAllocator)
-				ids.MustAppendValue(id, false)
-				bat.AddVector(ids)
-				if includeLogical {
-					logicalIDs := containers.MakeVector(types.T_uint64.ToType(), common.DefaultAllocator)
-					logicalIDs.MustAppendValue(logical, logical == nil)
-					bat.AddVector(logicalIDs)
-					attrs = append(attrs, pkgcatalog.SystemRelAttr_LogicalID)
+				for _, col := range schema.ColDefs {
+					if col.Name == pkgcatalog.SystemRelAttr_LogicalID && !includeLogical && tableID == pkgcatalog.MO_TABLES_ID {
+						continue
+					}
+					var value any
+					switch col.Name {
+					case pkgcatalog.SystemRelAttr_ID:
+						value = id
+					case pkgcatalog.SystemRelAttr_LogicalID:
+						value = logical
+					}
+					vec := vector.NewVec(col.Type, common.DefaultAllocator)
+					require.NoError(t, vector.AppendAny(vec, value, value == nil, vec.MPool()))
+					bat.AddVector(vec)
+					attrs = append(attrs, col.Name)
 				}
 				return bat, attrs
 			}
@@ -975,12 +975,12 @@ func TestReplayAppendPayloadPreservesLegacyLogicalID(t *testing.T) {
 			}
 			replay := func(offset uint32, id uint64, logical any, includeLogical bool) error {
 				bat, attrs := makeWAL(id, logical, includeLogical)
-				return obj.OnReplayAppendPayload(bat, attrs, offset)
+				return obj.OnReplayAppendPayload(bat, attrs, offset, schema)
 			}
 			n := obj.PinNode()
 			defer n.Unref()
 			// The existing append path is the compatibility control.
-			_, err := n.MustMNode().ApplyAppendLocked(makeBatch(11, nil, false))
+			_, err := n.MustMNode().ApplyAppendLocked(makeBatch(11, nil, false), nil)
 			require.NoError(t, err)
 			logical := n.MustMNode().data.Vecs[schema.GetColIdx(pkgcatalog.SystemRelAttr_LogicalID)]
 			if tableID == pkgcatalog.MO_TABLES_ID {
@@ -1022,7 +1022,7 @@ func TestSchemaOrder(t *testing.T) {
 	bat := batch.NewBatchWithDeletes(2)
 	defer bat.Close()
 	for i := range 2 {
-		vec := containers.MakeVector(types.T_int32.ToType(), mp)
+		vec := vector.NewVec(types.T_int32.ToType(), mp)
 		vec.MustAppendValue(int32(i), false)
 		bat.AddVector(vec)
 	}

@@ -1,4 +1,4 @@
-// Copyright 2021 - 2024 Matrix Origin
+// Copyright 2026 Matrix Origin
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -12,24 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package compute
+package logtail
 
 import (
 	"testing"
 
-	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/stretchr/testify/require"
+
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 )
 
-func TestCompareVecBlock(t *testing.T) {
-	for _, oid := range []types.T{types.T_array_float8, types.T_array_float4} {
-		f, _ := oid.BlockScaledFormat()
-		a, err := types.AppendBlockScaled(nil, f, []float32{-1, 5, 5})
-		require.NoError(t, err)
-		b, err := types.AppendBlockScaled(nil, f, []float32{3, 0, 0})
-		require.NoError(t, err)
-		require.Equal(t, -1, Compare(a, b, oid, 0, 0))
-		require.Equal(t, 1, CompareGeneric(b, a, oid))
-		require.Equal(t, 0, CompareGeneric(a, a, oid))
-	}
+func TestSortAndDedupTS(t *testing.T) {
+	ts := func(p int64) types.TS { return types.BuildTS(p, 0) }
+	require.Equal(t, []types.TS{ts(1), ts(2), ts(3)},
+		sortAndDedupTS([]types.TS{ts(3), ts(1), ts(2), ts(3), ts(1)}))
+	require.Empty(t, sortAndDedupTS(nil))
 }

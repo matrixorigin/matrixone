@@ -19,8 +19,8 @@ import (
 
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 func bool2i8(v bool) int8 {
@@ -36,7 +36,7 @@ func bool2i8(v bool) int8 {
 // compared to actual data. For example, rel_logical_id is inaccurate as it is directly
 // populated with rel_id. Users should be aware of these limitations.
 
-func FillColumnRow(table *catalog.TableEntry, schema *catalog.Schema, attr string, colData containers.Vector) {
+func FillColumnRow(table *catalog.TableEntry, schema *catalog.Schema, attr string, colData *vector.Vector) {
 	tableID := table.GetID()
 	for i, colDef := range schema.ColDefs {
 		switch attr {
@@ -113,7 +113,7 @@ func FillColumnRow(table *catalog.TableEntry, schema *catalog.Schema, attr strin
 	}
 }
 
-func FillTableRow(table *catalog.TableEntry, schema *catalog.Schema, attr string, colData containers.Vector) {
+func FillTableRow(table *catalog.TableEntry, schema *catalog.Schema, attr string, colData *vector.Vector) {
 	switch attr {
 	case pkgcatalog.SystemRelAttr_ID:
 		colData.MustAppendValue(table.GetID(), false)
@@ -169,7 +169,7 @@ func FillTableRow(table *catalog.TableEntry, schema *catalog.Schema, attr string
 	}
 }
 
-func FillDBRow(db *catalog.DBEntry, attr string, colData containers.Vector) {
+func FillDBRow(db *catalog.DBEntry, attr string, colData *vector.Vector) {
 	switch attr {
 	case pkgcatalog.SystemDBAttr_ID:
 		colData.MustAppendValue(db.GetID(), false)

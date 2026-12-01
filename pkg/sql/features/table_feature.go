@@ -22,6 +22,7 @@ const (
 	DataStreamExternal = 1 << iota
 	ForeignExternal    = 1 << iota
 	KafkaExternal      = 1 << iota
+	SchemaEvolved      = 1 << iota
 	// BranchHistoryLostOnRestore marks a restored table whose old physical
 	// lineage and fork evidence were not reattached.
 	BranchHistoryLostOnRestore = 1 << iota
@@ -58,4 +59,8 @@ func IsForeignExternal(f uint64) bool {
 
 func IsKafkaExternal(f uint64) bool {
 	return f&KafkaExternal != 0
+}
+
+func IsSchemaEvolved(f uint64) bool {
+	return f&SchemaEvolved != 0
 }

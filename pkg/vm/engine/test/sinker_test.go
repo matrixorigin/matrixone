@@ -30,7 +30,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	testutil3 "github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/require"
 )
@@ -67,7 +66,7 @@ func Test_Sinker(t *testing.T) {
 	// Copy the mock pk column into mp, the pool the test sorts bat1 with.
 	pkCopy, err := pkVec.Dup(mp)
 	require.NoError(t, err)
-	containers.ReleaseVector(pkVec)
+	vector.ReleaseVector(pkVec)
 	bat1.SetVector(1, pkCopy)
 	bat1.SetRowCount(rowIDVec.Length())
 

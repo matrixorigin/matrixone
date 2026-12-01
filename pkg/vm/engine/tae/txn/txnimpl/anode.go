@@ -24,7 +24,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 )
 
@@ -100,6 +99,34 @@ func (n *anode) PrepareAppend(data *batch.BatchWithDeletes, offset uint32) uint3
 	return uint32(data.Length()) - offset
 }
 
+func (n *anode) appendSourceSchema() *catalog.Schema {
+	if n.schema != nil {
+		return n.schema
+	}
+	return n.table.GetLocalSchema(n.isTombstone)
+}
+
+// bindAppendSchema gives the WAL payload the names visible at PrepareTS.
+// The vectors and reservations remain in the same physical sequence order.
+func (n *anode) bindAppendSchema(target *catalog.Schema) {
+	if n.schema != nil && target != nil && n.schema != target && sameAppendColumnLayout(n.schema, target) {
+		n.schema = target
+	}
+}
+
+func sameAppendColumnLayout(a, b *catalog.Schema) bool {
+	if !a.IsSameColumns(b) {
+		return false
+	}
+	for i, col := range a.ColDefs {
+		other := b.ColDefs[i]
+		if col.SeqNum != other.SeqNum || !col.Type.Eq(other.Type) {
+			return false
+		}
+	}
+	return true
+}
+
 // Append appends the rows of data from offset. Its columns are the first
 // columns of the schema, in order; the physical address is filled in here.
 func (n *anode) Append(data *batch.BatchWithDeletes, offset uint32) (an uint32, err error) {
@@ -107,12 +134,11 @@ func (n *anode) Append(data *batch.BatchWithDeletes, offset uint32) (an uint32, 
 	if n.data == nil {
 		n.schema = schema
 		capacity := data.Length() - int(offset)
-		n.data = containers.BuildBatchWithPool(
-			schema.AllTypes(),
-			capacity,
-			n.table.store.rt.VectorPool.Small,
-		)
-
+		if n.data, err = batch.NewBatchWithDeletesFromPool(
+			schema.AllTypes(), capacity, n.table.store.rt.VectorPool.Small,
+		); err != nil {
+			return
+		}
 	}
 
 	from := uint32(n.data.Length())
@@ -161,14 +187,14 @@ func (n *anode) FillPhyAddrColumn(startRow, length uint32) (err error) {
 		&blkID, startRow, length,
 		col.MPool(),
 	); err != nil {
-		containers.ReleaseVector(col)
+		cnvector.ReleaseVector(col)
 		return
 	}
 	dst := n.data.Vecs[n.table.GetLocalSchema(n.isTombstone).PhyAddrKey.Idx]
 	if col.Length() > 0 {
 		err = dst.UnionBatch(col, 0, col.Length(), nil, dst.MPool())
 	}
-	containers.ReleaseVector(col)
+	cnvector.ReleaseVector(col)
 	return
 }
 
@@ -201,7 +227,7 @@ func (n *anode) PrintDeletes() string {
 	return nulls.String(n.data.Deletes)
 }
 
-func (n *anode) WindowColumn(start, end uint32, pos int) (vec containers.Vector, err error) {
+func (n *anode) WindowColumn(start, end uint32, pos int) (vec *cnvector.Vector, err error) {
 	data := n.data
 	deletes := data.WindowDeletes(int(start), int(end-start))
 	if deletes != nil {

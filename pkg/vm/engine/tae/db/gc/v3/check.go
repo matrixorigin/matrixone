@@ -68,8 +68,8 @@ func (c *gcChecker) Verify(ctx context.Context, mp *mpool.MPool) (returnStr stri
 	}
 	buffer := MakeGCWindowBuffer(32 * mpool.MB)
 	defer buffer.Close(mp)
-	bat := buffer.Fetch(mp)
-	defer buffer.Putback(bat, mp)
+	bat := buffer.Get(ObjectTableTypes, mp)
+	defer buffer.Put(bat, mp)
 	objects := make(map[string]*ObjectEntry)
 
 	buildObjects := func(table *GCWindow,

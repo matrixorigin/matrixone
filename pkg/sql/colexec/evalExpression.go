@@ -34,7 +34,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/compute"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -2917,8 +2916,14 @@ func GetExprZoneMap(
 			case function.ISNOTNULL:
 				switch exprImpl := args[0].Expr.(type) {
 				case *plan.Expr_Col:
-					zm := meta.MustGetColumn(uint16(columnMap[int(exprImpl.Col.ColPos)])).ZoneMap()
-					zms[expr.AuxId] = index.SetBool(zms[expr.AuxId], zm.IsInited())
+					col := meta.MustGetColumn(uint16(columnMap[int(exprImpl.Col.ColPos)]))
+					var hasValue bool
+					if block, ok := meta.(objectio.BlockHeaderMeta); ok {
+						hasValue = col.NullCnt() < block.BlockHeader().Rows()
+					} else {
+						hasValue = col.ZoneMap().IsInited()
+					}
+					zms[expr.AuxId] = index.SetBool(zms[expr.AuxId], hasValue)
 					return zms[expr.AuxId]
 				default:
 					zms[expr.AuxId].Reset()
@@ -3796,7 +3801,7 @@ func isSingleValueZoneMap(zm objectio.ZoneMap) bool {
 	if !zm.IsInited() {
 		return false
 	}
-	return compute.Compare(zm.GetMinBuf(), zm.GetMaxBuf(), zm.GetType(), zm.GetScale(), zm.GetScale()) == 0 && !zm.MayHaveUnboundedByteMax()
+	return types.CompareRaw(zm.GetMinBuf(), zm.GetMaxBuf(), zm.GetType(), zm.GetScale(), zm.GetScale()) == 0 && !zm.MayHaveUnboundedByteMax()
 }
 
 func foldAndZoneMap(

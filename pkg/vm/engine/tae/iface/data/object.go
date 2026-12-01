@@ -19,6 +19,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 
@@ -26,7 +27,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
@@ -48,7 +48,7 @@ type ObjectAppender interface {
 		txn txnif.AsyncTxn,
 	) (int, error)
 	ApplyAppendAt(bat *batch.BatchWithDeletes, offset uint32,
-		txn txnif.AsyncTxn,
+		writeSchema any, /* *catalog.Schema */
 	) error
 	IsAppendable() bool
 	ReplayAppend(bat *batch.BatchWithDeletes,
@@ -60,7 +60,7 @@ type ObjectAppender interface {
 type ObjectReplayer interface {
 	OnReplayAppend(node txnif.AppendNode) (err error)
 	// OnReplayAppendPayload installs bat, whose columns attrs names.
-	OnReplayAppendPayload(bat *batch.BatchWithDeletes, attrs []string, offset uint32) (err error)
+	OnReplayAppendPayload(bat *batch.BatchWithDeletes, attrs []string, offset uint32, writeSchema any /* *catalog.Schema */) (err error)
 }
 
 type Object interface {
@@ -100,16 +100,16 @@ type Object interface {
 	WaitAppendCommittingBefore(
 		ts types.TS,
 		reader txnif.TxnReader,
-		keys containers.Vector,
+		keys *vector.Vector,
 		keysZM index.ZM,
 	) bool
 	GetDuplicatedRows(
 		ctx context.Context,
 		txn txnif.TxnReader,
-		keys containers.Vector,
+		keys *vector.Vector,
 		keysZM index.ZM,
 		from, to types.TS,
-		rowIDs containers.Vector,
+		rowIDs *vector.Vector,
 		mp *mpool.MPool,
 	) (err error)
 	GetValue(ctx context.Context, txn txnif.AsyncTxn, readSchema any, blkID uint16, row, col int, skipCheckDelete bool, mp *mpool.MPool) (any, bool, error)
@@ -124,7 +124,7 @@ type Object interface {
 	Contains(
 		ctx context.Context,
 		txn txnif.TxnReader,
-		keys containers.Vector,
+		keys *vector.Vector,
 		keysZM index.ZM,
 		mp *mpool.MPool) (err error)
 	Close()
@@ -150,7 +150,7 @@ type Object interface {
 		objID *types.Objectid,
 		bat **batch.BatchWithDeletes,
 		mp *mpool.MPool,
-		vpool *containers.VectorPool,
+		vpool *vector.VectorPool,
 	) (err error)
 	ScanInMemory(
 		ctx context.Context,

@@ -21,7 +21,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/remaplist"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 // mergeGatherChunk bounds the per-call scratch of the column gathers.
@@ -76,7 +75,7 @@ func (o *mergeOrder) gather(
 	scratch := min(total, mergeGatherChunk)
 	rows := make([]int64, scratch)
 	srcs := make([]*vector.Vector, scratch)
-	cnBat := containers.ToCNBatch(bats[0])
+	cnBat := bats[0].AsBatch()
 	mp := vpool.GetMPool()
 	start := 0
 	for b, size := range toLayout {

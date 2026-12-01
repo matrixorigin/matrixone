@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 
@@ -29,7 +30,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 )
 
@@ -98,7 +98,7 @@ func (space *tableSpace) ReapplyFrozen() (err error) {
 		// the allocator's handle point back to an older object.
 		patchHandle := tableData.GetHandle(space.isTombstone)
 		driver := patchHandle.SetAppender(&info.dest)
-		err = driver.ApplyAppendAt(bat, info.destOff, space.table.store.txn)
+		err = driver.ApplyAppendAt(bat, info.destOff, space.node.appendSourceSchema())
 		driver.Close()
 		bat.Close()
 		if err != nil {
@@ -167,7 +167,7 @@ func (space *tableSpace) ApplyAppend() (err error) {
 		ctx := space.appends[space.applied]
 		bat, _ := ctx.node.Window(ctx.start, ctx.start+ctx.count)
 		if err = ctx.driver.ApplyAppendAt(
-			bat, ctx.dest, space.table.store.txn); err != nil {
+			bat, ctx.dest, ctx.node.appendSourceSchema()); err != nil {
 			bat.Close()
 			return
 		}
@@ -213,12 +213,12 @@ func (space *tableSpace) prepareApplyANode(ctx context.Context, node *anode, sta
 	}
 	tableData := space.table.entry.GetTableData()
 	appended := startOffset
-	var vec containers.Vector
+	var vec *vector.Vector
 	if startOffset == 0 {
 		vec = space.table.store.rt.VectorPool.Small.GetVector(&objectio.RowidType)
 		defer func() {
 			if err != nil {
-				containers.ReleaseVector(vec)
+				vector.ReleaseVector(vec)
 			}
 		}()
 	} else {
@@ -318,14 +318,14 @@ func (space *tableSpace) prepareApplyANode(ctx context.Context, node *anode, sta
 			toAppend,
 			col.MPool(),
 		); err != nil {
-			containers.ReleaseVector(col)
+			vector.ReleaseVector(col)
 			return err
 		}
 		if err = vec.UnionBatch(col, 0, col.Length(), nil, vec.MPool()); err != nil {
-			containers.ReleaseVector(col)
+			vector.ReleaseVector(col)
 			return err
 		}
-		containers.ReleaseVector(col)
+		vector.ReleaseVector(col)
 		id := appender.GetID()
 		space.table.store.warChecker.Insert(appender.GetMeta().(*catalog.ObjectEntry))
 		space.table.store.txn.GetMemo().AddObject(space.table.entry.GetDB().ID,
@@ -336,7 +336,7 @@ func (space *tableSpace) prepareApplyANode(ctx context.Context, node *anode, sta
 		}
 	}
 	if startOffset == 0 {
-		containers.ReleaseVector(node.data.Vecs[space.table.GetLocalSchema(space.isTombstone).PhyAddrKey.Idx])
+		vector.ReleaseVector(node.data.Vecs[space.table.GetLocalSchema(space.isTombstone).PhyAddrKey.Idx])
 		node.data.Vecs[space.table.GetLocalSchema(space.isTombstone).PhyAddrKey.Idx] = vec
 	}
 	return nil
@@ -438,7 +438,7 @@ func (space *tableSpace) Append(data *batch.BatchWithDeletes) (dur float64, err 
 
 // AddDataFiles transfers blocks with meta location into non-appendable nodes
 func (space *tableSpace) AddDataFiles(
-	pkVecs []containers.Vector,
+	pkVecs []*vector.Vector,
 	stats objectio.ObjectStats,
 ) (err error) {
 	for i := range pkVecs {
@@ -540,7 +540,7 @@ func (space *tableSpace) GetByFilter(filter *handle.Filter) (id *common.ID, offs
 	return
 }
 
-func (space *tableSpace) BatchDedup(key containers.Vector) error {
+func (space *tableSpace) BatchDedup(key *vector.Vector) error {
 	return space.index.BatchDedup(space.table.GetLocalSchema(space.isTombstone).GetSingleSortKey().Name, key)
 }
 
