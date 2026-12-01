@@ -275,14 +275,14 @@ func (pg *pathGenerator) generateIndex(legs []subPath) ([]subPath, bool) {
 	}
 	pg.trimSpace()
 	if pg.tryNext(toKeyLen) == toKey {
-		if !unicode.IsSpace(rune(pg.pathStr[pg.pos-1])) {
+		if !isJSONPathSpace(pg.pathStr[pg.pos-1]) {
 			return nil, false
 		}
 		pg.skip(toKeyLen)
 		if !pg.hasNext() {
 			return nil, false
 		}
-		if !unicode.IsSpace(rune(pg.front())) {
+		if !isJSONPathSpace(pg.front()) {
 			return nil, false
 		}
 		pg.trimSpace()
