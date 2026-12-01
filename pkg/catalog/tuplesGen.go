@@ -495,7 +495,7 @@ func GenCreateTableTuple(tbl Table, m *mpool.MPool, packer *types.Packer) (*batc
 		}
 		idx = MO_TABLES_VIEWDEF_IDX
 		bat.Vecs[idx] = vector.NewVec(MoTablesTypes[idx], m) // viewdef
-		if err := vector.AppendBytes(bat.Vecs[idx], []byte(tbl.Viewdef), false, m); err != nil {
+		if err = vector.AppendBytes(bat.Vecs[idx], []byte(tbl.Viewdef), false, m); err != nil {
 			return nil, err
 		}
 		idx = MO_TABLES_CONSTRAINT_IDX
