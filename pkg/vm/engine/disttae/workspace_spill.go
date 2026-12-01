@@ -16,11 +16,13 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 )
 
 // Keep small tables inline while respecting both original commit budgets.
@@ -88,6 +90,7 @@ func (txn *Transaction) spillWorkspaceBatchesLocked(
 		writer     *colexec.CNS3Writer
 		metadata   *batch.Batch
 		fileName   string
+		files      []string
 		published  bool
 	}
 	jobs := make([]dumpJob, 0, len(mp))
@@ -107,16 +110,22 @@ func (txn *Transaction) spillWorkspaceBatchesLocked(
 		cleanup, cancel := context.WithTimeoutCause(context.WithoutCancel(ctx), time.Minute,
 			moerr.NewInternalErrorNoCtx("discarding unpublished workspace spill outputs"))
 		defer cancel()
+		var files []string
 		for i := range jobs {
 			job := &jobs[i]
-			if job.writer == nil {
-				continue
-			}
-			if job.published {
-				err = errors.Join(err, job.writer.Close())
-			} else {
+			if job.writer != nil {
 				err = errors.Join(err, job.writer.Discard(cleanup))
 			}
+			if !job.published {
+				files = append(files, job.files...)
+			}
+			if job.metadata != nil {
+				job.metadata.Clean(txn.proc.GetMPool())
+			}
+		}
+		if len(files) != 0 {
+			_, cleanupErr := ioutil.DeleteUnpublishedObjects(cleanup, fs, files...)
+			err = errors.Join(err, cleanupErr)
 		}
 	}()
 	materialize := func(runCtx context.Context, job *dumpJob) (err error) {
@@ -125,6 +134,9 @@ func (txn *Transaction) spillWorkspaceBatchesLocked(
 				err = moerr.ConvertPanicError(runCtx, failure)
 			}
 		}()
+		if err := runCtx.Err(); err != nil {
+			return err
+		}
 		if typ == INSERT {
 			job.writer = colexec.NewCNS3DataWriter(txn.proc.GetMPool(), fs, job.definition, -1, false)
 		} else {
@@ -141,8 +153,34 @@ func (txn *Transaction) spillWorkspaceBatchesLocked(
 			return err
 		}
 		job.fileName = stats[0].ObjectLocation().String()
-		job.metadata, err = job.writer.FillBlockInfoBat()
-		return err
+		metadata, err := job.writer.FillBlockInfoBat()
+		if err != nil {
+			return err
+		}
+		owned, err := metadata.Dup(txn.proc.GetMPool())
+		if err != nil {
+			return err
+		}
+		transferred := false
+		defer func() {
+			if !transferred {
+				owned.Clean(txn.proc.GetMPool())
+			}
+		}()
+		files := make([]string, 0, len(stats))
+		for _, stat := range stats {
+			files = append(files, stat.ObjectName().String())
+		}
+		// Sync has completed every upload. Drop the writer's buffers before
+		// releasing its byte reservation; this call then owns only small
+		// output metadata and the files until publication or discard.
+		if err := job.writer.Close(); err != nil {
+			return err
+		}
+		job.writer = nil
+		job.metadata, job.files = owned, files
+		transferred = true
+		return nil
 	}
 	publish := func(job *dumpJob) error {
 		if err := ctx.Err(); err != nil {
@@ -155,43 +193,53 @@ func (txn *Transaction) spillWorkspaceBatchesLocked(
 			return err
 		}
 		job.published = true
-		if err := job.writer.Close(); err != nil {
-			return err
-		}
-		job.writer, job.metadata = nil, nil
+		job.metadata.Clean(txn.proc.GetMPool())
+		job.metadata, job.files = nil, nil
 		return nil
 	}
-	limit := min(16, 2*runtime.GOMAXPROCS(0))
-	for start := 0; start < len(jobs); {
-		end := start + 1
-		if parallel && jobs[start].size < txn.writeWorkspaceThreshold {
-			bytes := jobs[start].size
-			for end < len(jobs) && end-start < limit && bytes+jobs[end].size <= txn.writeWorkspaceThreshold {
-				bytes += jobs[end].size
-				end++
-			}
-		}
-		if end-start == 1 {
-			if err := materialize(ctx, &jobs[start]); err != nil {
+	if !parallel || txn.writeWorkspaceThreshold == 0 {
+		for i := range jobs {
+			if err := materialize(ctx, &jobs[i]); err != nil {
 				return err
 			}
-		} else {
-			group, workCtx := errgroup.WithContext(ctx)
-			for i := start; i < end; i++ {
-				job := &jobs[i]
-				group.Go(func() error { return materialize(workCtx, job) })
-			}
-			if err := group.Wait(); err != nil {
-				return err
-			}
-		}
-		for i := start; i < end; i++ {
 			if err := publish(&jobs[i]); err != nil {
 				return err
 			}
 		}
-		start = end
+		return nil
 	}
-
+	limit := min(16, 2*runtime.GOMAXPROCS(0))
+	group, workCtx := errgroup.WithContext(ctx)
+	group.SetLimit(limit)
+	budget := int64(txn.writeWorkspaceThreshold)
+	bytes := semaphore.NewWeighted(budget)
+	var admissionErr error
+	for i := range jobs {
+		job := &jobs[i]
+		// An indivisible table larger than the budget still runs alone,
+		// exactly as before. Finished jobs hold no writer buffers and may
+		// immediately admit another table without waiting for slow peers.
+		weight := int64(min(job.size, txn.writeWorkspaceThreshold))
+		if admissionErr = bytes.Acquire(workCtx, weight); admissionErr != nil {
+			break
+		}
+		group.Go(func() error {
+			defer bytes.Release(weight)
+			return materialize(workCtx, job)
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return err
+	}
+	if admissionErr != nil {
+		return admissionErr
+	}
+	// A failed materialization publishes none of this spill's outputs.
+	// Only the owner mutates the transaction, after every producer joined.
+	for i := range jobs {
+		if err := publish(&jobs[i]); err != nil {
+			return err
+		}
+	}
 	return nil
 }
