@@ -30,7 +30,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 )
@@ -57,14 +56,14 @@ type baseTable struct {
 // caller fall back to the live replacement row instead of treating the key as
 // absent.
 type duplicatedRowIDs struct {
-	appendable         containers.Vector
-	nonAppendable      containers.Vector
+	appendable         *vector.Vector
+	nonAppendable      *vector.Vector
 	appendableByKey    [][]int
 	nonAppendableByKey [][]int
 }
 
 func newDuplicatedRowIDs(
-	pool *containers.VectorPool,
+	pool *vector.VectorPool,
 	length int,
 ) (*duplicatedRowIDs, error) {
 	rowIDs := &duplicatedRowIDs{
@@ -81,18 +80,18 @@ func (r *duplicatedRowIDs) Close() {
 		return
 	}
 	if r.appendable != nil {
-		containers.ReleaseVector(r.appendable)
+		vector.ReleaseVector(r.appendable)
 		r.appendable = nil
 	}
 	if r.nonAppendable != nil {
-		containers.ReleaseVector(r.nonAppendable)
+		vector.ReleaseVector(r.nonAppendable)
 		r.nonAppendable = nil
 	}
 }
 
 func (r *duplicatedRowIDs) add(appendable bool, key int, rowID types.Rowid) error {
 	var (
-		rows containers.Vector
+		rows *vector.Vector
 		keys *[][]int
 	)
 	if appendable {
@@ -127,7 +126,7 @@ func (r *duplicatedRowIDs) HasCandidate() bool {
 }
 
 func (r *duplicatedRowIDs) firstLive(
-	rows containers.Vector,
+	rows *vector.Vector,
 	indexes []int,
 ) (types.Rowid, bool) {
 	for _, idx := range indexes {
@@ -144,7 +143,7 @@ func (r *duplicatedRowIDs) firstLive(
 // candidates from the same object class are retained until that filtering is
 // complete; the first surviving candidate preserves the existing object-list
 // traversal order.
-func (r *duplicatedRowIDs) Merge(pool *containers.VectorPool) (containers.Vector, error) {
+func (r *duplicatedRowIDs) Merge(pool *vector.VectorPool) (*vector.Vector, error) {
 	rowIDs := pool.GetVector(&objectio.RowidType)
 	for i := range r.appendableByKey {
 		rowID, ok := r.firstLive(r.appendable, r.appendableByKey[i])
@@ -152,7 +151,7 @@ func (r *duplicatedRowIDs) Merge(pool *containers.VectorPool) (containers.Vector
 			rowID, ok = r.firstLive(r.nonAppendable, r.nonAppendableByKey[i])
 		}
 		if err := vector.AppendFixed(rowIDs, rowID, !ok, rowIDs.MPool()); err != nil {
-			containers.ReleaseVector(rowIDs)
+			vector.ReleaseVector(rowIDs)
 			return nil, err
 		}
 	}
@@ -182,7 +181,7 @@ func (tbl *baseTable) Close() error {
 	}
 	return nil
 }
-func (tbl *baseTable) DedupWorkSpace(key containers.Vector) (err error) {
+func (tbl *baseTable) DedupWorkSpace(key *vector.Vector) (err error) {
 	if tbl.tableSpace != nil {
 		if err = tbl.tableSpace.BatchDedup(key); err != nil {
 			return
@@ -204,11 +203,11 @@ func (tbl *baseTable) BatchDedupLocal(bat *batch.BatchWithDeletes) error {
 }
 
 func (tbl *baseTable) addObjsWithMetaLoc(ctx context.Context, stats objectio.ObjectStats) (err error) {
-	var pkVecs []containers.Vector
+	var pkVecs []*vector.Vector
 	var closeFuncs []func()
 	defer func() {
 		for _, v := range pkVecs {
-			containers.ReleaseVector(v)
+			vector.ReleaseVector(v)
 		}
 		for _, f := range closeFuncs {
 			f()
@@ -238,7 +237,7 @@ func (tbl *baseTable) addObjsWithMetaLoc(ctx context.Context, stats objectio.Obj
 		dedupType := tbl.txnTable.store.txn.GetDedupType()
 		if !dedupType.SkipSourcePersisted() {
 			for _, loc := range metaLocs {
-				var vectors []containers.Vector
+				var vectors []*vector.Vector
 				var closeFunc func()
 				vectors, closeFunc, err = ioutil.LoadColumns2(
 					ctx,
@@ -267,7 +266,7 @@ func (tbl *baseTable) addObjsWithMetaLoc(ctx context.Context, stats objectio.Obj
 	}
 	return tbl.tableSpace.AddDataFiles(pkVecs, stats)
 }
-func (tbl *baseTable) getRowsByPK(ctx context.Context, pks containers.Vector) (rowIDs *duplicatedRowIDs, err error) {
+func (tbl *baseTable) getRowsByPK(ctx context.Context, pks *vector.Vector) (rowIDs *duplicatedRowIDs, err error) {
 	var it *catalog.VisibleCommittedObjectIt
 	if tbl.isTombstone {
 		it = tbl.txnTable.entry.MakeTombstoneVisibleObjectIt(tbl.txnTable.store.txn)
@@ -339,14 +338,14 @@ func (tbl *baseTable) getRowsByPK(ctx context.Context, pks containers.Vector) (r
 						i,
 						vector.GetFixedAtNoTypeCheck[types.Rowid](objectRowIDs, i),
 					); addErr != nil {
-						containers.ReleaseVector(objectRowIDs)
+						vector.ReleaseVector(objectRowIDs)
 						err = addErr
 						return
 					}
 				}
 			}
 		}
-		containers.ReleaseVector(objectRowIDs)
+		vector.ReleaseVector(objectRowIDs)
 		if err != nil {
 			logutil.Infof("getRowsByPK failed GetDuplicate: %v, obj %v", err, obj.ID().String())
 			return
@@ -606,7 +605,7 @@ func foreachIncrementalObjectInPhase(
 
 // incrementalGetRowsByPK checks the inclusive logical interval [from, to].
 // Callers that hold an exclusive dedup watermark must pass watermark.Next().
-func (tbl *baseTable) incrementalGetRowsByPK(ctx context.Context, pks containers.Vector, from, to types.TS, metricPhase string) (rowIDs containers.Vector, err error) {
+func (tbl *baseTable) incrementalGetRowsByPK(ctx context.Context, pks *vector.Vector, from, to types.TS, metricPhase string) (rowIDs *vector.Vector, err error) {
 	var snapshot catalog.ObjectListSnapshot
 	if tbl.isTombstone {
 		tbl.txnTable.entry.WaitTombstoneObjectCommitted(to)
@@ -620,7 +619,7 @@ func (tbl *baseTable) incrementalGetRowsByPK(ctx context.Context, pks containers
 		// Ownership transfers to the caller only on success. In particular,
 		// lazy commit-TS reads add cancellable I/O errors after allocation.
 		if err != nil {
-			containers.ReleaseVector(rowIDs)
+			vector.ReleaseVector(rowIDs)
 			rowIDs = nil
 		}
 	}()

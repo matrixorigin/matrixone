@@ -20,7 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -32,8 +32,8 @@ import (
 func TestGetOffsetByValNarrowArray(t *testing.T) {
 	mp := mpool.MustNewZero()
 	typ := types.New(types.T_array_int8, 2, 0)
-	vec := containers.MakeVector(typ, mp)
-	defer containers.ReleaseVector(vec)
+	vec := vector.NewVec(typ, mp)
+	defer vector.ReleaseVector(vec)
 	// byte-sorted rows so binary search is well-defined
 	vec.MustAppendValue(types.ArrayToBytes([]int8{1, 1}), false)
 	vec.MustAppendValue(types.ArrayToBytes([]int8{2, 2}), false)
@@ -86,7 +86,7 @@ func TestAppendNull(t *testing.T) {
 	colTypes := types.MockColTypes()
 	check := func(typ types.Type) {
 		vec := testutils.MockVector2(typ, 10, 0)
-		defer containers.ReleaseVector(vec)
+		defer vector.ReleaseVector(vec)
 		vec.MustAppendValue(nil, true)
 		assert.Equal(t, 11, vec.Length())
 		assert.True(t, vec.IsNull(10))

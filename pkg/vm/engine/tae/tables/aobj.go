@@ -29,7 +29,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/data"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
@@ -199,10 +198,10 @@ func (obj *aobject) CoarseCheckAllRowsCommittedBefore(ts types.TS) bool {
 func (obj *aobject) GetDuplicatedRows(
 	ctx context.Context,
 	txn txnif.TxnReader,
-	keys containers.Vector,
+	keys *vector.Vector,
 	keysZM index.ZM,
 	from, to types.TS,
-	rowIDs containers.Vector,
+	rowIDs *vector.Vector,
 	mp *mpool.MPool,
 ) (err error) {
 	defer func() {
@@ -281,7 +280,7 @@ func (obj *aobject) ApplyDebugBatch(bat *batch.BatchWithDeletes, txn txnif.Async
 func (obj *aobject) Contains(
 	ctx context.Context,
 	txn txnif.TxnReader,
-	keys containers.Vector,
+	keys *vector.Vector,
 	keysZM index.ZM,
 	mp *mpool.MPool,
 ) (err error) {
