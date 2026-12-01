@@ -20,6 +20,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/stretchr/testify/require"
@@ -320,9 +321,9 @@ func TestAttachProcByUuidOrWaitPreservesTerminalOwner(t *testing.T) {
 		waiter1.Close()
 		waiter1.Close()
 		srv.uuidCsChanMap.Lock()
-		refs := srv.uuidCsChanMap.waiters[uid].refs
+		count := srv.uuidCsChanMap.waiters[uid].refs
 		srv.uuidCsChanMap.Unlock()
-		require.Equal(t, 1, refs)
+		require.Equal(t, refs.LockedCount(1), count)
 
 		require.NoError(t, srv.PutProcIntoUuidMapWithTerminal(uid, &process.Process{}, ownerCh, NewRemoteReceiverTerminal(nil)))
 		t.Cleanup(func() {

@@ -27,7 +27,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -450,7 +449,7 @@ func TestCollectAppendWaitsForTxnPrepareTS(t *testing.T) {
 	require.Equal(t, txnif.UncommitTS, node.Prepare)
 
 	type collectResult struct {
-		selection index.RowSelection
+		selection RowSelection
 		commits   *vector.Vector
 		aborts    *vector.Vector
 	}

@@ -12,50 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package common
+package catalog
 
 import (
 	"math/rand"
 	"sync"
-	"sync/atomic"
 	"time"
-
-	"github.com/docker/go-units"
 )
 
-const (
-	DefaultMinOsizeQualifiedMB    = 90 // MB
-	DefaultMinOsizeQualifiedBytes = DefaultMinOsizeQualifiedMB * Const1MBytes
-	DefaultMaxOsizeObjMB          = 128 // MB
-	DefaultMaxOsizeObjBytes       = DefaultMaxOsizeObjMB * Const1MBytes
-	DefaultMaxMergeObjN           = 16
-
-	Const1GBytes = 1 << 30
-	Const1MBytes = 1 << 20
-)
-
-var (
-	RuntimeMaxMergeObjN        atomic.Int32
-	RuntimeOsizeRowsQualified  atomic.Uint32
-	RuntimeMaxObjOsize         atomic.Uint32
-	RuntimeDisableZMBasedMerge atomic.Bool
-
-	RuntimeOverallFlushMemCap atomic.Uint64
-
-	FlushMemCapacity atomic.Int32
-)
-
-func init() {
-	RuntimeMaxMergeObjN.Store(DefaultMaxMergeObjN)
-	RuntimeOsizeRowsQualified.Store(DefaultMinOsizeQualifiedBytes)
-	RuntimeMaxObjOsize.Store(DefaultMaxOsizeObjBytes)
-	FlushMemCapacity.Store(20 * Const1MBytes)
-}
-
-///
-/// Table statistics
-///
-
+// TableCompactStat holds the flush deadline and the last merge time of a table.
 type TableCompactStat struct {
 	sync.RWMutex
 
@@ -110,12 +75,4 @@ func (s *TableCompactStat) GetLastMergeTime() time.Time {
 	s.RLock()
 	defer s.RUnlock()
 	return s.lastMergeTime
-}
-
-////
-// Other utils
-////
-
-func HumanReadableBytes(bytes int) string {
-	return units.BytesSize(float64(bytes))
 }

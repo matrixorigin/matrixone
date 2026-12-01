@@ -30,7 +30,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables/updates"
 	"github.com/stretchr/testify/require"
@@ -153,7 +152,7 @@ func TestSchemaEvolutionWALRename(t *testing.T) {
 				bat := batch.NewBatchWithDeletes(len(values))
 				t.Cleanup(bat.Close)
 				for _, value := range values {
-					vec := vector.NewVec(typ, common.DefaultAllocator)
+					vec := vector.NewVec(typ, engine.DefaultAllocator)
 					require.NoError(t, vector.AppendAny(vec, value, false, vec.MPool()))
 					bat.AddVector(vec)
 				}
@@ -176,7 +175,7 @@ func TestSchemaEvolutionWALRename(t *testing.T) {
 			missingCurrent := makeBatch(newValues[:len(newValues)-1]...)
 			wrongType := makeBatch(oldValues...)
 			vector.ReleaseVector(wrongType.Vecs[0])
-			wrongType.Vecs[0] = vector.NewVec(types.T_int32.ToType(), common.DefaultAllocator)
+			wrongType.Vecs[0] = vector.NewVec(types.T_int32.ToType(), engine.DefaultAllocator)
 			require.NoError(t, vector.AppendAny(wrongType.Vecs[0], int32(1), false, wrongType.Vecs[0].MPool()))
 			wrongLength := makeBatch(oldValues...)
 			require.NoError(t, vector.AppendAny(wrongLength.Vecs[1], int64(456), false, wrongLength.Vecs[1].MPool()))

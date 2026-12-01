@@ -12,33 +12,32 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package common
+package batch
 
 import (
-	"sync"
-	"testing"
+	"bytes"
+	"fmt"
 
-	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/stretchr/testify/assert"
 )
 
-func TestList(t *testing.T) {
-	n0 := NewSLLNode(nil)
-	var mu sync.RWMutex
-	n1 := NewSLLNode(&mu)
-	n0.SetNextNode(n1)
-	n1.SetNextNode(nil)
-	assert.Equal(t, n1, n0.GetNextNode())
-	n2 := NewSLLNode(nil)
-	n2.SetNextNode(nil)
-	n0.SetNextNode(n2)
-	assert.Equal(t, n2, n0.GetNextNode())
-	n0.ReleaseNextNode()
-	assert.Equal(t, nil, n0.GetNextNode())
-}
-
-func TestMoBatchToStringError(t *testing.T) {
-	t.Log(MoBatchToString(nil, 10))
-	t.Log(MoBatchToString(&batch.Batch{Vecs: []*vector.Vector{nil}}, 10))
+// MoBatchToString returns the first printN rows of each column of moBat as
+// text.
+func MoBatchToString(moBat *Batch, printN int) string {
+	if moBat == nil {
+		return "empty batch"
+	}
+	n := 0
+	buf := new(bytes.Buffer)
+	for i, vec := range moBat.Vecs {
+		if vec == nil {
+			fmt.Fprintf(buf, "[col%v] = nil\n", i)
+			continue
+		}
+		if n = vec.Length(); n < printN {
+			printN = n
+		}
+		fmt.Fprintf(buf, "[col%v] = %v\n", i, vector.MoVectorToString(vec, printN))
+	}
+	return buf.String()
 }

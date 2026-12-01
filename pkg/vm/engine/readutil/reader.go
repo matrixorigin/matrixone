@@ -42,7 +42,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/blockio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"go.uber.org/zap"
 )
 
@@ -947,7 +946,7 @@ func (r *reader) read(
 					zap.String("ts", r.ts.DebugString()),
 					zap.Duration("duration", time.Since(start)),
 					zap.Error(err),
-					zap.String("data", common.MoBatchToString(outBatch, maxLogCnt)),
+					zap.String("data", batch.MoBatchToString(outBatch, maxLogCnt)),
 					zap.String("blk", blkStr),
 				)
 			}
@@ -959,13 +958,13 @@ func (r *reader) read(
 			case engine.InMem:
 				buf.WriteString(fmt.Sprintf("[InMem] Source %v || Data %v",
 					r.source.String(),
-					common.MoBatchToString(outBatch, 5),
+					batch.MoBatchToString(outBatch, 5),
 				),
 				)
 			case engine.Persisted:
 				if outBatch.RowCount() > 0 {
 					buf.WriteString(fmt.Sprintf("[Blk] Info %v || Data %v",
-						blkInfo.String(), common.MoBatchToString(outBatch, 5)),
+						blkInfo.String(), batch.MoBatchToString(outBatch, 5)),
 					)
 				}
 			}

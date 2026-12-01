@@ -26,8 +26,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"go.uber.org/zap"
 )
@@ -312,7 +312,7 @@ func ScanSysTable(ctx context.Context, entry *catalog.TableEntry, readTxn txnif.
 			}
 			blkid := objectio.NewBlockidWithObjectID(obj.ID(), uint16(blkOffset))
 			var bat *batch.BatchWithDeletes
-			err := HybridScanByBlock(ctx, entry, readTxn, &bat, schema, colIdxes, &blkid, common.CheckpointAllocator)
+			err := HybridScanByBlock(ctx, entry, readTxn, &bat, schema, colIdxes, &blkid, engine.CheckpointAllocator)
 			if err != nil {
 				if bat != nil {
 					bat.Close()
@@ -364,7 +364,7 @@ func ReadMergeSettingsBatch(ctx context.Context, entry *catalog.TableEntry, read
 		obj := it.Item()
 		for blkOffset := range obj.BlockCnt() {
 			blkid := objectio.NewBlockidWithObjectID(obj.ID(), uint16(blkOffset))
-			err := HybridScanByBlock(ctx, entry, readTxn, &bat, schema, colIdxes, &blkid, common.MergeAllocator)
+			err := HybridScanByBlock(ctx, entry, readTxn, &bat, schema, colIdxes, &blkid, engine.MergeAllocator)
 			if err != nil || bat == nil || bat.Length() == prevLen {
 				logutil.Error("ReadMergeSettingsBatch",
 					zap.String("event", "read settings empty"),

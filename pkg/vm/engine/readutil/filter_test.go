@@ -44,7 +44,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -2003,7 +2002,7 @@ func TestConstructBlockPKFilter(t *testing.T) {
 
 					describe := func() string {
 						return fmt.Sprintf("lb: %v, ub: %v\nbaseFilter: %v\ninputVec: %v",
-							lb, ub, basePKFilter.String(), common.MoVectorToString(inputVec, 100))
+							lb, ub, basePKFilter.String(), vector.MoVectorToString(inputVec, 100))
 					}
 					defer func() {
 						if r := recover(); r != nil {

@@ -21,8 +21,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/stretchr/testify/require"
 )
 
@@ -33,7 +33,7 @@ func TestBackupCheckpointIncrementalCopyDecision(t *testing.T) {
 	fs, err := fileservice.NewMemoryFS("shared", fileservice.DisabledCacheConfig, nil)
 	require.NoError(t, err)
 	defer fs.Close(ctx)
-	data := NewCheckpointData_V2(common.CheckpointAllocator, DefaultCheckpointSize, fs)
+	data := NewCheckpointData_V2(engine.CheckpointAllocator, DefaultCheckpointSize, fs)
 	defer data.Close()
 	packer := types.NewPacker()
 	defer packer.Close()
@@ -76,7 +76,7 @@ func TestBackupCheckpointIncrementalCopyDecision(t *testing.T) {
 					objectType = ckputil.ObjectType_Tombstone
 				}
 				require.NoError(t, appendValToBatch(0, 1, 1001, objectType,
-					*stats, tc.create, tc.drop, packer, data.batch, common.CheckpointAllocator))
+					*stats, tc.create, tc.drop, packer, data.batch, engine.CheckpointAllocator))
 				expected[stats.ObjectName().String()] = expectedObject{
 					name:   fmt.Sprintf("tombstone=%t/appendable=%t/%s", tombstone, appendable, tc.name),
 					create: tc.create, drop: tc.drop, incrementalCopy: tc.copy,

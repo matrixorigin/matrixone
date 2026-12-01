@@ -17,13 +17,15 @@ package compile
 import (
 	"context"
 	"sync"
+
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 )
 
 const ViewMetadataEpochFenceRuntimeKey = "view-metadata-epoch-fence"
 
 type viewMetadataEpochGeneration struct {
 	epoch    uint64
-	leases   uint64
+	leases   refs.LockedCount
 	draining bool
 	drained  chan struct{}
 }
@@ -69,7 +71,7 @@ func (f *ViewMetadataEpochFence) Acquire(ctx context.Context) (*ViewMetadataEpoc
 		}
 		if !f.advancing {
 			generation := f.current
-			generation.leases++
+			generation.leases.Retain()
 			f.mu.Unlock()
 			return &ViewMetadataEpochLease{
 				fence:      f,
@@ -103,11 +105,7 @@ func (l *ViewMetadataEpochLease) Release() {
 	l.once.Do(func() {
 		l.fence.mu.Lock()
 		defer l.fence.mu.Unlock()
-		if l.generation.leases == 0 {
-			return
-		}
-		l.generation.leases--
-		if l.generation.draining && l.generation.leases == 0 {
+		if l.generation.leases.TryRelease() && l.generation.draining {
 			close(l.generation.drained)
 		}
 	})
