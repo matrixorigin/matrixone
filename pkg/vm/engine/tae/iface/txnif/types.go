@@ -24,9 +24,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 )
 
@@ -232,17 +232,17 @@ type TxnStore interface {
 	GetContext() context.Context
 	SetContext(context.Context)
 
-	BatchDedup(dbId, id uint64, pk containers.Vector) error
+	BatchDedup(dbId, id uint64, pk *vector.Vector) error
 
 	Append(ctx context.Context, dbId, id uint64, data *batch.BatchWithDeletes) error
-	AddDataFiles(ctx context.Context, dbId, id uint64, stats containers.Vector) error
+	AddDataFiles(ctx context.Context, dbId, id uint64, stats *vector.Vector) error
 
 	RangeDelete(
-		id *common.ID, start, end uint32, pkVec containers.Vector, dt handle.DeleteType,
+		id *common.ID, start, end uint32, pkVec *vector.Vector, dt handle.DeleteType,
 	) error
 	DeleteByPhyAddrKeys(
 		id *common.ID,
-		rowIDVec, pkVec containers.Vector, dt handle.DeleteType,
+		rowIDVec, pkVec *vector.Vector, dt handle.DeleteType,
 	) (err error)
 	AddPersistedTombstoneFile(id *common.ID, stats objectio.ObjectStats) (ok bool, err error)
 	GetByFilter(

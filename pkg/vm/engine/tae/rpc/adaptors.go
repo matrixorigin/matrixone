@@ -24,7 +24,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 )
@@ -65,7 +64,7 @@ func AppendDataToTable(ctx context.Context, rel handle.Relation, bat *batch.Batc
 				schema.Name, i, attr, schema.GetColIdx(attr))
 		}
 	}
-	tnBat := containers.ToTNBatch(bat)
+	tnBat := batch.NewBatchWithDeletesOf(bat)
 	defer tnBat.Close()
 	err = rel.Append(ctx, tnBat)
 	return

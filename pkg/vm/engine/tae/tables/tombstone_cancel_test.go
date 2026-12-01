@@ -31,7 +31,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
@@ -80,8 +79,8 @@ func TestPersistedTombstoneCommitTSReadCancellation(t *testing.T) {
 	}
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
-	smallPool := containers.NewVectorPool("cancel-small", 4, containers.WithMPool(mp))
-	transientPool := containers.NewVectorPool("cancel-transient", 4, containers.WithMPool(mp))
+	smallPool := vector.NewVectorPool("cancel-small", 4, vector.WithMPool(mp))
+	transientPool := vector.NewVectorPool("cancel-transient", 4, vector.WithMPool(mp))
 	defer smallPool.Close()
 	defer transientPool.Close()
 	rt := dbutils.NewRuntime(

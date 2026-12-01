@@ -36,7 +36,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"go.uber.org/zap"
 
 	"github.com/google/uuid"
@@ -181,7 +180,7 @@ func (w *GCWindow) ExecuteGlobalCheckpointBasedGC(
 	iscpTables map[uint64]types.TS,
 	checkpointCli checkpoint.Runner,
 	syncProtection *SyncProtectionManager,
-	buffer *containers.OneSchemaBatchBuffer,
+	buffer *batch.FreeList,
 	cacheSize int,
 	estimateRows int,
 	probility float64,
@@ -242,6 +241,8 @@ func (w *GCWindow) ExecuteGlobalCheckpointBasedGC(
 		probility,
 		0,
 		sourcer.Read,
+		ObjectTableAttrs,
+		ObjectTableTypes,
 		buffer,
 		w.mp,
 		dataProcess,
@@ -279,7 +280,7 @@ func (w *GCWindow) ScanCheckpoints(
 	getCkpReader func(context.Context, *checkpoint.CheckpointEntry) (*logtail.CKPReader, error),
 	processCkpData func(*checkpoint.CheckpointEntry, *logtail.CKPReader) error,
 	onScanDone func() error,
-	buffer *containers.OneSchemaBatchBuffer,
+	buffer *batch.FreeList,
 ) (metaFile string, err error) {
 	if len(checkpointEntries) == 0 {
 		return
@@ -366,6 +367,7 @@ func (w *GCWindow) ScanCheckpoints(
 		getOneBatch,
 		w.sortOneBatch,
 		sinker.Write,
+		ObjectTableTypes,
 		buffer,
 		w.mp,
 	); err != nil {
@@ -461,7 +463,7 @@ func (w *GCWindow) Publish(ctx context.Context) error {
 
 func (w *GCWindow) getSinker(
 	tailSize int,
-	buffer *containers.OneSchemaBatchBuffer,
+	buffer *batch.FreeList,
 ) *ioutil.Sinker {
 	return ioutil.NewSinker(
 		ObjectTablePrimaryKeyIdx,
@@ -748,7 +750,7 @@ func (w *GCWindow) ReadTable(ctx context.Context, name string, fs fileservice.Fi
 
 func (w *GCWindow) Compare(
 	table *GCWindow,
-	buffer *containers.OneSchemaBatchBuffer,
+	buffer *batch.FreeList,
 ) (
 	map[string]*ObjectEntry,
 	map[string]*ObjectEntry,
@@ -758,8 +760,8 @@ func (w *GCWindow) Compare(
 		buffer = MakeGCWindowBuffer(mpool.MB)
 		defer buffer.Close(w.mp)
 	}
-	bat := buffer.Fetch(table.mp)
-	defer buffer.Putback(bat, w.mp)
+	bat := buffer.Get(ObjectTableTypes, table.mp)
+	defer buffer.Put(bat, w.mp)
 
 	objects := make(map[string]*ObjectEntry)
 	objects2 := make(map[string]*ObjectEntry)
@@ -854,8 +856,8 @@ type TableStats struct {
 func (w *GCWindow) Details(ctx context.Context, snapshotMeta *logtail.SnapshotMeta, mp *mpool.MPool) (map[uint32]*TableStats, error) {
 	buffer := MakeGCWindowBuffer(16 * mpool.MB)
 	defer buffer.Close(mp)
-	bat := buffer.Fetch(mp)
-	defer buffer.Putback(bat, mp)
+	bat := buffer.Get(ObjectTableTypes, mp)
+	defer buffer.Put(bat, mp)
 	sourcer := w.MakeFilesReader(ctx, w.fs)
 
 	details := make(map[uint32]*TableStats)
@@ -867,7 +869,7 @@ func (w *GCWindow) Details(ctx context.Context, snapshotMeta *logtail.SnapshotMe
 			return nil, context.Cause(ctx)
 		default:
 		}
-		done, err := sourcer.Read(ctx, buffer.Attrs(), nil, mp, bat)
+		done, err := sourcer.Read(ctx, ObjectTableAttrs, nil, mp, bat)
 		if err != nil {
 			return nil, err
 		}

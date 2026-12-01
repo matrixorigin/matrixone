@@ -28,7 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index/indexwrapper"
@@ -53,9 +52,6 @@ func newMemoryNode(object *baseObject, isTombstone bool) *memoryNode {
 	// Get the lastest schema, it will not be modified, so just keep the pointer
 	schema := object.meta.Load().GetTable().GetLastestSchemaLocked(isTombstone)
 	impl.writeSchema = schema
-	// impl.data = containers.BuildBatchWithPool(
-	// 	schema.AllNames(), schema.AllTypes(), 0, object.rt.VectorPool.Memtable,
-	// )
 	impl.initPKIndex(schema)
 	impl.OnZeroCB = impl.close
 	return impl
@@ -66,10 +62,7 @@ func (node *memoryNode) mustData() *batch.BatchWithDeletes {
 		return node.data
 	}
 	schema := node.writeSchema
-	opts := containers.Options{
-		Allocator: common.MutMemAllocator,
-	}
-	node.data = containers.BuildBatch(schema.AllTypes(), opts)
+	node.data = batch.NewBatchWithDeletesTypes(schema.AllTypes(), common.MutMemAllocator)
 	return node.data
 }
 
@@ -100,7 +93,7 @@ func (node *memoryNode) IsPersisted() bool { return false }
 
 func (node *memoryNode) Contains(
 	ctx context.Context,
-	keys containers.Vector,
+	keys *vector.Vector,
 	keysZM index.ZM,
 	txn txnif.TxnReader,
 	mp *mpool.MPool,
@@ -112,9 +105,9 @@ func (node *memoryNode) Contains(
 }
 func (node *memoryNode) getDuplicatedRowsLocked(
 	ctx context.Context,
-	keys containers.Vector,
+	keys *vector.Vector,
 	keysZM index.ZM,
-	rowIDs containers.Vector,
+	rowIDs *vector.Vector,
 	lower, to types.TS,
 	skipFn func(uint32) error,
 	mp *mpool.MPool,
@@ -165,7 +158,7 @@ func (node *memoryNode) getDataWindowOnWriteSchema(
 		return nil
 	}
 	var selection index.RowSelection
-	var commitTSVec, abort containers.Vector
+	var commitTSVec, abort *vector.Vector
 	preserveOffsets := preservePhysicalRows(ctx)
 	if preserveOffsets {
 		selection, commitTSVec, abort, err = node.object.appendMVCC.CollectAppendSnapshotLocked(end, mp)
@@ -195,8 +188,8 @@ func (node *memoryNode) getDataWindowOnWriteSchema(
 		})
 	}
 	if inner == nil {
-		containers.ReleaseVector(commitTSVec)
-		containers.ReleaseVector(abort)
+		vector.ReleaseVector(commitTSVec)
+		vector.ReleaseVector(abort)
 		return nil
 	}
 	dest, ok := batches[node.writeSchema.Version]
@@ -220,7 +213,7 @@ func (node *memoryNode) getDataWindowOnWriteSchema(
 				continue
 			}
 			if err = vector.SetFixedAtNoTypeCheck(commitTSVec, row, txnif.UncommitTS); err != nil {
-				containers.ReleaseVector(abort)
+				vector.ReleaseVector(abort)
 				inner.Close()
 				return
 			}
@@ -230,7 +223,7 @@ func (node *memoryNode) getDataWindowOnWriteSchema(
 				}
 			}
 		}
-		containers.ReleaseVector(abort)
+		vector.ReleaseVector(abort)
 	}
 	if inner.Length() == 0 {
 		inner.Close()
@@ -277,12 +270,12 @@ func (node *memoryNode) getDataWindowLocked(
 			}
 			colDef := readSchema.ColDefs[colIdx]
 			idx, ok := node.writeSchema.SeqnumMap[colDef.SeqNum]
-			var vec containers.Vector
+			var vec *vector.Vector
 			if !ok {
 				vec = node.object.rt.VectorPool.Transient.GetVector(&colDef.Type) // TODO
 				for i := from; i < to; i++ {
 					if err = vector.AppendAny(vec, nil, true, vec.MPool()); err != nil {
-						containers.ReleaseVector(vec)
+						vector.ReleaseVector(vec)
 						return
 					}
 				}
@@ -300,7 +293,7 @@ func (node *memoryNode) getDataWindowLocked(
 			}
 			colDef := readSchema.ColDefs[colIdx]
 			idx, ok := node.writeSchema.SeqnumMap[colDef.SeqNum]
-			var vec containers.Vector
+			var vec *vector.Vector
 			if !ok {
 				vec = vector.NewConstNull(colDef.Type, int(to-from), mp)
 				dst := (*bat).Vecs[pos]
@@ -376,7 +369,7 @@ func (node *memoryNode) ApplyAppendAtLocked(bat *batch.BatchWithDeletes, offset 
 // legacyLogicalID preserves the pre-logical-ID mo_tables WAL contract for
 // both sequential and positional installation. An explicit column, even NULL,
 // is authoritative; only an absent legacy column is derived from rel_id.
-func (node *memoryNode) legacyLogicalID(bat *batch.BatchWithDeletes) containers.Vector {
+func (node *memoryNode) legacyLogicalID(bat *batch.BatchWithDeletes) *vector.Vector {
 	idx := node.writeSchema.GetColIdx(pkgcatalog.SystemRelAttr_LogicalID)
 	if idx < 0 || node.object.meta.Load().GetTable().ID != pkgcatalog.MO_TABLES_ID {
 		return nil
@@ -435,9 +428,9 @@ func (node *memoryNode) GetDuplicatedRows(
 	ctx context.Context,
 	txn txnif.TxnReader,
 	lower, to types.TS,
-	keys containers.Vector,
+	keys *vector.Vector,
 	keysZM index.ZM,
-	rowIDs containers.Vector,
+	rowIDs *vector.Vector,
 	mp *mpool.MPool,
 ) (err error) {
 	node.object.RLock()
@@ -546,7 +539,7 @@ func (node *memoryNode) CollectObjectTombstoneInRange(
 	objID *types.Objectid,
 	bat **batch.BatchWithDeletes,
 	mp *mpool.MPool,
-	vpool *containers.VectorPool,
+	vpool *vector.VectorPool,
 ) (err error) {
 	node.object.RLock()
 	defer node.object.RUnlock()
@@ -559,8 +552,8 @@ func (node *memoryNode) CollectObjectTombstoneInRange(
 	if commitTSVec == nil {
 		return nil
 	}
-	defer containers.ReleaseVector(commitTSVec)
-	defer containers.ReleaseVector(abort)
+	defer vector.ReleaseVector(commitTSVec)
+	defer vector.ReleaseVector(abort)
 	rowIDs := vector.MustFixedColWithTypeCheck[types.Rowid](
 		node.data.Vecs[objectio.TombstoneAttr_Rowid_Idx])
 	commitTSs := vector.MustFixedColWithTypeCheck[types.TS](commitTSVec)

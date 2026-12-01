@@ -27,7 +27,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 )
@@ -69,7 +68,7 @@ func (node *persistedNode) Rows() (uint32, error) {
 
 func (node *persistedNode) Contains(
 	ctx context.Context,
-	keys containers.Vector,
+	keys *vector.Vector,
 	keysZM index.ZM,
 	txn txnif.TxnReader,
 	mp *mpool.MPool,
@@ -80,9 +79,9 @@ func (node *persistedNode) GetDuplicatedRows(
 	ctx context.Context,
 	txn txnif.TxnReader,
 	lower, to types.TS,
-	keys containers.Vector,
+	keys *vector.Vector,
 	keysZM index.ZM,
-	rowIDs containers.Vector,
+	rowIDs *vector.Vector,
 	mp *mpool.MPool,
 ) (err error) {
 	panic("should not be balled")
@@ -120,10 +119,10 @@ func (node *persistedNode) Scan(
 		ctx, readSchema, node.object.rt, id, colIdxes, location, mp, tsForAppendable,
 		!isScanNoCopy(ctx),
 	)
-	replaceCommitts := func(vecs []containers.Vector, i int) {
+	replaceCommitts := func(vecs []*vector.Vector, i int) {
 		createTS := node.object.meta.Load().GetCreatedAt()
 		length := vecs[0].Length()
-		containers.ReleaseVector(vecs[i])
+		vector.ReleaseVector(vecs[i])
 		vecs[i] = node.object.rt.VectorPool.Transient.GetVector(&objectio.TSType)
 		vector.AppendMultiFixed(vecs[i], createTS, false, length, vecs[i].MPool())
 	}
@@ -154,11 +153,11 @@ func (node *persistedNode) Scan(
 				if err != nil {
 					// vecs[:i] are in *bat, which the caller closes.
 					for _, v := range vecs[i:] {
-						containers.ReleaseVector(v)
+						vector.ReleaseVector(v)
 					}
 					return err
 				}
-				containers.ReleaseVector(vecs[i])
+				vector.ReleaseVector(vecs[i])
 				vecs[i] = dup
 			}
 			(*bat).AddVector(vecs[i])
@@ -177,7 +176,7 @@ func (node *persistedNode) Scan(
 			if err != nil {
 				deletes.Free()
 				for _, v := range vecs {
-					containers.ReleaseVector(v)
+					vector.ReleaseVector(v)
 				}
 				if release != nil {
 					release()
@@ -193,7 +192,7 @@ func (node *persistedNode) Scan(
 		deletes.Free()
 
 		// RelLogicalID COMPAT
-		var tidvec containers.Vector
+		var tidvec *vector.Vector
 		for i, idx := range colIdxes {
 			var attr string
 			if idx == objectio.SEQNUM_COMMITTS {
@@ -205,7 +204,7 @@ func (node *persistedNode) Scan(
 			}
 			// RelLogicalID COMPAT
 			if attr == pkgcatalog.SystemRelAttr_LogicalID && vecs[i].IsConstNull() {
-				containers.ReleaseVector(vecs[i])
+				vector.ReleaseVector(vecs[i])
 				vecs[i] = tidvec
 			}
 
@@ -222,27 +221,27 @@ func (node *persistedNode) Scan(
 					// Close is idempotent, so closing every input vector
 					// (tidvec included) is safe whatever was closed already.
 					for _, v := range vecs {
-						containers.ReleaseVector(v)
+						vector.ReleaseVector(v)
 					}
 					if tidvec != nil {
-						containers.ReleaseVector(tidvec)
+						vector.ReleaseVector(tidvec)
 					}
 					if release != nil {
 						release()
 					}
 					return
 				}
-				containers.ReleaseVector(destVec)
+				vector.ReleaseVector(destVec)
 				(*bat).Vecs[i] = newInner
 			}
 			if destVec := (*bat).Vecs[i]; vecs[i].Length() > 0 {
 				if err = destVec.UnionBatch(vecs[i], 0, vecs[i].Length(), nil, destVec.MPool()); err != nil {
 					// Same cleanup as above: release every input vector.
 					for _, v := range vecs {
-						containers.ReleaseVector(v)
+						vector.ReleaseVector(v)
 					}
 					if tidvec != nil {
-						containers.ReleaseVector(tidvec)
+						vector.ReleaseVector(tidvec)
 					}
 					if release != nil {
 						release()
@@ -256,11 +255,11 @@ func (node *persistedNode) Scan(
 				tidvec = vecs[i]
 				continue
 			}
-			containers.ReleaseVector(vecs[i])
+			vector.ReleaseVector(vecs[i])
 		}
 		// RelLogicalID COMPAT
 		if tidvec != nil {
-			containers.ReleaseVector(tidvec)
+			vector.ReleaseVector(tidvec)
 		}
 		// In zero-copy mode (needCopy=false), release frees the IOVector backing.
 		// Data has been Extend()ed (copied) into the existing batch, so the
@@ -278,7 +277,7 @@ func (node *persistedNode) CollectObjectTombstoneInRange(
 	objID *types.Objectid,
 	bat **batch.BatchWithDeletes,
 	mp *mpool.MPool,
-	vpool *containers.VectorPool,
+	vpool *vector.VectorPool,
 ) (err error) {
 	if !node.object.meta.Load().IsTombstone {
 		panic("not support")
@@ -393,9 +392,9 @@ func (node *persistedNode) CollectObjectTombstoneInRange(
 	return
 }
 
-func releaseVectors(vecs []containers.Vector) {
+func releaseVectors(vecs []*vector.Vector) {
 	for _, vec := range vecs {
-		containers.ReleaseVector(vec)
+		vector.ReleaseVector(vec)
 	}
 }
 
@@ -475,7 +474,7 @@ func (node *persistedNode) FillBlockTombstones(
 		}
 		visibilityDeletes.Free()
 		for i := range vecs {
-			containers.ReleaseVector(vecs[i])
+			vector.ReleaseVector(vecs[i])
 		}
 	}
 	return nil

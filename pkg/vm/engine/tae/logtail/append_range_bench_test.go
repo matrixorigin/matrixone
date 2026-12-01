@@ -23,9 +23,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/data"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables/updates"
 )
@@ -46,8 +46,8 @@ func (d *rangeBenchmarkObject) ScanInMemory(_ context.Context, _ map[uint32]*bat
 		return err
 	}
 	if commits != nil {
-		containers.ReleaseVector(commits)
-		containers.ReleaseVector(aborts)
+		vector.ReleaseVector(commits)
+		vector.ReleaseVector(aborts)
 	}
 	return nil
 }
