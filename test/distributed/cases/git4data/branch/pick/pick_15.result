@@ -2071,8 +2071,10 @@ alter table dst_fail algorithm=inplace, rename column v to w;
 alter table dst_fail algorithm=inplace, rename column w to v;
 alter table dst_fail algorithm=copy, modify column v int;
 truncate table dst_skip;
+data branch create table newer from src;
 create snapshot pick_window_lo for account sys;
 insert into src values(3,80);
+insert into newer values(3,80);
 create snapshot pick_window_hi for account sys;
 data branch pick src into old_dst between snapshot pick_window_lo and pick_window_hi when conflict skip;
 -- @regex("branch history unavailable after restore", true)
@@ -2084,10 +2086,10 @@ data branch pick src into dst_fail between snapshot pick_window_lo and pick_wind
 select k,v from dst_fail order by k;
 ➤ k[4,32,0]  ¦  v[4,32,0]  𝄀
 3  ¦  80
-alter table src algorithm=inplace, rename column v to w;
-alter table src algorithm=inplace, rename column w to v;
-alter table src algorithm=copy, modify column v int;
-data branch pick src into dst_skip between snapshot pick_window_lo and pick_window_hi when conflict skip;
+alter table newer algorithm=inplace, rename column v to w;
+alter table newer algorithm=inplace, rename column w to v;
+alter table newer algorithm=copy, modify column v int;
+data branch pick newer into dst_skip between snapshot pick_window_lo and pick_window_hi when conflict skip;
 select k,v from dst_skip order by k;
 ➤ k[4,32,0]  ¦  v[4,32,0]  𝄀
 3  ¦  80

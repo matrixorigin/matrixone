@@ -425,12 +425,14 @@ func checkRestoredPickHistory(ctx context.Context, ses *Session, bh BackgroundEx
 	}
 	checkIndependentRoot := func() error {
 		source, target := tables.endpointIdentities(ctx, ses)
+		src := pickRestoreSide{source, tables.tarRel, info.pathFromLCAToTar, info.pathFromLCAToTarTS}
+		dst := pickRestoreSide{target, tables.baseRel, info.pathFromLCAToBase, info.pathFromLCAToBaseTS}
 		var independent bool
 		switch {
 		case targetFlags&features.BranchRestoreFlags == 0:
-			independent = independentPickEndpointCreatedAfterRestore(ctx, ses, bh, dag, source, tables.tarRel, target, tables.baseRel, info.pathFromLCAToBase, info.pathFromLCAToBaseTS)
+			independent = independentPickEndpointCreatedAfterRestore(ctx, ses, bh, dag, src, dst)
 		case sourceFlags&features.BranchRestoreFlags == 0:
-			independent = independentPickEndpointCreatedAfterRestore(ctx, ses, bh, dag, target, tables.baseRel, source, tables.tarRel, info.pathFromLCAToTar, info.pathFromLCAToTarTS)
+			independent = independentPickEndpointCreatedAfterRestore(ctx, ses, bh, dag, dst, src)
 		}
 		if err := ctx.Err(); err != nil {
 			return err
@@ -505,70 +507,78 @@ func checkRestoredPickHistory(ctx context.Context, ses *Session, bh BackgroundEx
 	return nil
 }
 
-// The independent side must descend from a logical root created after the
-// restored table. A COPY or TRUNCATE can preserve the root's logical ID
-// without retaining a physical edge for the old generation.
+type pickRestoreSide struct {
+	owner branchIdentity
+	rel   engine.Relation
+	path  []uint64
+	times []types.TS
+}
+
+func pickRestoreLineageRoot(
+	ctx context.Context, ses *Session, bh BackgroundExec, dag *databranchutils.DataBranchDAG,
+	side pickRestoreSide, snapshot types.TS,
+) (engine.Relation, branchIdentity, types.TS, error) {
+	for i := 1; i < len(side.path); i++ {
+		if dag.IsLineageOnly(side.path[i]) {
+			continue
+		}
+		// At the first logical fork, the parent belongs to the root
+		// lineage, even if it had already been physically rebuilt.
+		return openPickForkRoot(ctx, ses, bh, side.path[i-1], side.path[i], snapshot, side.times[i])
+	}
+	return side.rel, side.owner, snapshot, nil
+}
+
+// Prove that the independent logical root was created after the restored
+// lineage. A fork inherits restore flags and can be newer than either root.
 func independentPickEndpointCreatedAfterRestore(
-	ctx context.Context,
-	ses *Session,
-	bh BackgroundExec,
-	dag *databranchutils.DataBranchDAG,
-	restoredOwner branchIdentity,
-	restored engine.Relation,
-	independentOwner branchIdentity,
-	independent engine.Relation,
-	independentPath []uint64,
-	independentTS []types.TS,
+	ctx context.Context, ses *Session, bh BackgroundExec, dag *databranchutils.DataBranchDAG,
+	restored, independent pickRestoreSide,
 ) bool {
 	handler := ses.GetTxnHandler()
 	txn := handler.GetTxn()
 	snapshot := types.TimestampToTS(txn.SnapshotTS())
-	root, rootOwner, rootSnapshot := independent, independentOwner, snapshot
-	for i := 1; i < len(independentPath); i++ {
-		if dag.IsLineageOnly(independentPath[i]) {
-			continue
-		}
-		// At the first logical fork, the parent belongs to the root
-		// lineage. Its catalog entry supplies the root's stable identity
-		// even when that parent was already rebuilt.
-		var err error
-		root, rootOwner, rootSnapshot, err = openPickForkRoot(
-			ctx, ses, bh, independentPath[i-1], independentPath[i], snapshot, independentTS[i],
-		)
-		if err != nil {
-			return false
-		}
-		break
+	root, rootOwner, rootSnapshot, err := pickRestoreLineageRoot(ctx, ses, bh, dag, independent, snapshot)
+	if err != nil || root == nil {
+		return false
 	}
 	rootCtx := identityCtx(ctx, rootOwner)
 	originalID := root.GetTableDef(rootCtx).GetLogicalId()
 	if originalID == 0 {
 		return false
 	}
+	// The latest physical generation's creation time is not the logical
+	// root's creation time. In particular, a root created and rebuilt in
+	// one transaction might have no committed original catalog row.
 	created, err := readOriginalTableCatalogCommitTS(rootCtx, ses, rootOwner, root, originalID, rootSnapshot)
 	if err != nil || created.IsEmpty() {
 		return false
 	}
 
-	restoredCtx := identityCtx(ctx, restoredOwner)
-	restoredID := restored.GetTableID(restoredCtx)
-	key := packMoTablesCPKey(restoredOwner.account, restored.GetTableDef(restoredCtx).GetDbName(), restored.GetTableName())
+	restoredCtx := identityCtx(ctx, restored.owner)
+	restoredID := restored.rel.GetTableID(restoredCtx)
+	key := packMoTablesCPKey(restored.owner.account, restored.rel.GetTableDef(restoredCtx).GetDbName(), restored.rel.GetTableName())
 	visible, _, err := readTableCatalogCommitTS(restoredCtx, ses, restoredID, snapshot, key)
 	if err != nil || visible.IsEmpty() || !visible.LT(&created) {
-		// An ALTER can replace the catalog row or the physical table. A
-		// generation on the same rebuild chain must predate the independent
-		// table. Never use an ancestor reached through a logical fork.
-		generations := dag.RebuildChain(restoredID)
-		if len(generations) > 0 {
-			generations = generations[1:]
+		anchor, anchorOwner, _, err := pickRestoreLineageRoot(ctx, ses, bh, dag, restored, snapshot)
+		if err != nil || anchor == nil {
+			return false
 		}
-		// Some physical rebuilds need no DAG edge. A restore creates a
-		// fresh logical ID, which later physical generations retain.
-		if logicalID := restored.GetTableDef(restoredCtx).GetLogicalId(); logicalID != 0 && logicalID != restoredID &&
-			!slices.Contains(generations, logicalID) {
-			generations = append(generations, logicalID)
+		anchorDef := anchor.GetTableDef(identityCtx(ctx, anchorOwner))
+		if anchorDef.GetFeatureFlag()&features.RestoredTable == 0 {
+			return false
 		}
-		visible, _, err = readTableCatalogCommitTS(restoredCtx, ses, restoredID, created.Prev(), nil, generations...)
+
+		// The retained path starts in the restored lineage. Include its
+		// original logical ID because an unprotected COPY may have left no
+		// physical edge. A read at the earlier snapshot can then find the
+		// generation that existed before the independent root was created.
+		predecessors := slices.Clone(restored.path[:len(restored.path)-1])
+		if id := anchorDef.GetLogicalId(); id != 0 && id != restoredID && !slices.Contains(predecessors, id) {
+			predecessors = append(predecessors, id)
+		}
+		sysCtx := defines.AttachAccountId(ctx, catalog.System_Account)
+		visible, _, err = readTableCatalogCommitTS(sysCtx, ses, restoredID, created.Prev(), nil, predecessors...)
 		if err != nil || visible.IsEmpty() || !visible.LT(&created) {
 			return false
 		}

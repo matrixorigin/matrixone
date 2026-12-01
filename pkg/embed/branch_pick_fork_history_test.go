@@ -109,12 +109,14 @@ func TestBoundedPickWithRestoredAndRebuiltTables(t *testing.T) {
 		defer conn.Close()
 
 		for _, tc := range []struct {
-			name     string
-			rebuild  []string
-			catalog  bool
-			fork     bool
-			dropRoot bool
-			sameTxn  bool
+			name          string
+			rebuild       []string
+			catalog       bool
+			fork          bool
+			dropRoot      bool
+			sameTxn       bool
+			cloneRestored bool
+			missingOrigin bool
 		}{
 			{name: "copy_target", catalog: true, rebuild: []string{
 				"alter table dst_fail algorithm=copy, modify column v int",
@@ -134,6 +136,10 @@ func TestBoundedPickWithRestoredAndRebuiltTables(t *testing.T) {
 			}},
 			{name: "fork_of_independent_root", fork: true},
 			{name: "fork_and_root_in_same_transaction", fork: true, sameTxn: true, dropRoot: true},
+			{name: "fork_from_restored_source", fork: true, cloneRestored: true},
+			{name: "root_replaced_before_first_commit", fork: true, sameTxn: true, dropRoot: true, missingOrigin: true, rebuild: []string{
+				"alter table independent_root algorithm=copy, modify column v int",
+			}},
 			{name: "fork_of_rebuilt_and_dropped_root", fork: true, dropRoot: true, rebuild: []string{
 				"alter table independent_root algorithm=copy, modify column v int",
 			}},
@@ -196,19 +202,32 @@ func TestBoundedPickWithRestoredAndRebuiltTables(t *testing.T) {
 					}
 					run(tc.rebuild...)
 				}
-				run("create snapshot rebuild_lo for account sys", "update src set v=52 where k=2",
-					"insert into src values(3,80)", "create snapshot rebuild_hi for account sys")
+				source := "src"
+				if tc.cloneRestored {
+					run("data branch create table newer from src")
+					source = "newer"
+				}
+				run("create snapshot rebuild_lo for account sys", "update "+source+" set v=52 where k=2",
+					"insert into "+source+" values(3,80)", "create snapshot rebuild_hi for account sys")
 
 				const window = " between snapshot rebuild_lo and rebuild_hi"
-				for _, policy := range []string{" when conflict fail", " when conflict skip"} {
-					_, err := conn.ExecContext(ctx, "data branch pick src into parent"+window+policy)
+				pick := "data branch pick " + source + " into "
+				for _, policy := range []string{"fail", "skip"} {
+					conflict := " when conflict " + policy
+					_, err := conn.ExecContext(ctx, pick+"parent"+window+conflict)
 					require.ErrorContains(t, err, "branch history unavailable after restore")
 					checkRows("parent", "1:10")
+
+					dst := "dst_" + policy
+					_, err = conn.ExecContext(ctx, pick+dst+window+conflict)
+					if tc.missingOrigin {
+						require.ErrorContains(t, err, "branch history unavailable after restore")
+						checkRows(dst, "9:90")
+					} else {
+						require.NoError(t, err)
+						checkRows(dst, want)
+					}
 				}
-				run("data branch pick src into dst_fail"+window+" when conflict fail",
-					"data branch pick src into dst_skip"+window+" when conflict skip")
-				checkRows("dst_fail", want)
-				checkRows("dst_skip", want)
 			})
 		}
 	})
