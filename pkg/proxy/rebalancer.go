@@ -165,10 +165,6 @@ func (r *rebalancer) doRebalanceContext(ctx context.Context) {
 	}
 }
 
-func (r *rebalancer) rebalanceByHash(hash LabelHash) {
-	r.rebalanceByHashContext(context.Background(), hash)
-}
-
 func (r *rebalancer) rebalanceByHashContext(ctx context.Context, hash LabelHash) {
 	// Collect the tunnels that need to migrate.
 	tuns := r.collectTunnelsContext(ctx, hash)
