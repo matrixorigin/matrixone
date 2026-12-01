@@ -830,7 +830,11 @@ const (
 
 	IVF_EXACT_PK_IN = 638
 
-	FUNCTION_END_NUMBER = 639
+	// Persisted SQL identities shared by 4.2-dev and main (#33558).
+	COMPRESS_V2   = 639
+	UNCOMPRESS_V2 = 640
+
+	FUNCTION_END_NUMBER = 641
 )
 
 // functionIdRegister is what function we have registered already.
@@ -1005,6 +1009,8 @@ var functionIdRegister = map[string]int32{
 	"addtime":                        ADDTIME,
 	"compress":                       COMPRESS,
 	"uncompress":                     UNCOMPRESS,
+	"compress_v2":                    COMPRESS_V2,
+	"uncompress_v2":                  UNCOMPRESS_V2,
 	"uncompressed_length":            UNCOMPRESSED_LENGTH,
 	"random_bytes":                   RANDOM_BYTES,
 	"validate_password_strength":     VALIDATE_PASSWORD_STRENGTH,

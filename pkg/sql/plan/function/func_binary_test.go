@@ -5419,6 +5419,18 @@ func TestSqrtArray(t *testing.T) {
 		s, info := fcTC.Run()
 		require.True(t, s, fmt.Sprintf("case is '%s', err info is '%s'", tc.info, info))
 	}
+
+	t.Run("constant NULL", func(t *testing.T) {
+		const rows = 2
+		input := vector.NewConstNull(types.T_array_float32.ToType(), rows, proc.Mp())
+		t.Cleanup(func() { input.Free(proc.Mp()) })
+		result := vector.NewFunctionResultWrapper(types.T_array_float64.ToType(), proc.Mp())
+		t.Cleanup(result.Free)
+		require.NoError(t, result.PreExtendAndReset(rows))
+		require.NoError(t, builtInSqrtArray[float32]([]*vector.Vector{input}, result, proc, rows, nil))
+		require.Equal(t, rows, result.GetResultVector().Length())
+		require.True(t, result.GetResultVector().AllNull())
+	})
 }
 
 // Inner Product
