@@ -175,6 +175,45 @@ func TestTransferTableCloseReleasesDeletedPage(t *testing.T) {
 	require.Zero(t, page.RefCount())
 }
 
+// The table's reference to an expired page is dropped once, whoever else gets at
+// the table between the two steps of RunTTL.
+func TestTransferTableTTLReleasesExpiredPageOnce(t *testing.T) {
+	ctx := context.Background()
+	tmpFS, err := fileservice.NewTmpFileService("tmp", t.TempDir(), fileservice.TmpFileGCInterval)
+	require.NoError(t, err)
+	defer tmpFS.Close(ctx)
+
+	for _, c := range []struct {
+		name    string
+		between func(*HashPageTable, *ID)
+	}{
+		{"none", func(*HashPageTable, *ID) {}},
+		{"delete", func(table *HashPageTable, id *ID) { table.DeletePage(id) }},
+		{"close", func(table *HashPageTable, _ *ID) { table.Close() }},
+		{"another TTL", func(table *HashPageTable, _ *ID) { table.RunTTL() }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			id := ID{BlockID: *objectio.NewBlockid(objectio.NewSegmentid(), 1, 0)}
+			table := &HashPageTable{pages: make(map[ID]*refs.PinnedItem[*TransferHashPage])}
+			expired := time.Now().Add(-2 * diskTTL)
+			page := NewTransferHashPage(&id, expired, false, tmpFS, ttl, diskTTL, nil)
+			require.False(t, table.AddPage(page))
+			pinned, err := table.Pin(id) // a transaction reads the page
+			require.NoError(t, err)
+
+			mem, disk := table.prepareTTL()
+			c.between(table, &id)
+			table.executeTTL(mem, disk)
+			table.RunTTL()
+			table.Close()
+			require.Zero(t, table.Len())
+			require.Equal(t, int64(1), page.RefCount(), "the transaction keeps its reference")
+			pinned.Close()
+			require.Zero(t, page.RefCount())
+		})
+	}
+}
+
 func TestTransferPageTrainDetachedOwnsCopy(t *testing.T) {
 	ctx := context.Background()
 	sid := objectio.NewSegmentid()

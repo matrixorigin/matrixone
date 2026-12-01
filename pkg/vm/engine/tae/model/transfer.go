@@ -78,15 +78,19 @@ func (table *TransferTable[T]) Len() int {
 	return len(table.pages)
 }
 
+// prepareTTL returns the pages to clear from memory and the ones to close. The
+// latter leave the table here, so that only the caller drops the table's
+// reference: DeletePage and Close cannot find them any more.
 func (table *TransferTable[T]) prepareTTL() (mem, disk []*refs.PinnedItem[T]) {
 	table.Lock()
 	defer table.Unlock()
-	for _, page := range table.pages {
+	for id, page := range table.pages {
 		opt := page.Item().TTL()
 		if opt == clearMemory {
 			mem = append(mem, page)
 		} else if opt == clearDisk {
 			disk = append(disk, page)
+			delete(table.pages, id)
 		}
 	}
 	disk = append(disk, table.deletedPages...)
@@ -98,15 +102,6 @@ func (table *TransferTable[T]) executeTTL(mem, disk []*refs.PinnedItem[T]) {
 	for _, page := range mem {
 		page.Val.Clear()
 	}
-
-	table.Lock()
-	for _, pinned := range disk {
-		id := *pinned.Item().ID()
-		if table.pages[id] == pinned {
-			delete(table.pages, id)
-		}
-	}
-	table.Unlock()
 	for _, pinned := range disk {
 		pinned.Close()
 	}
