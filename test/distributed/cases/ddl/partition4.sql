@@ -85,3 +85,34 @@ insert into insert_ignore_06 (product_id, sale_amount, sale_date) VALUES
 (1, 2000.00, '1991-07-01');
 select * from insert_ignore_06 order by sale_id;
 drop table insert_ignore_06;
+
+-- New partitions inherit the current index layout, including indexes added in ALTER order.
+drop database if exists part_index_33393;
+create database part_index_33393;
+use part_index_33393;
+create table partition_indexes(id int primary key, code varchar(20), n int, key obsolete(code)) partition by range columns(id)(partition p0 values less than(10));
+insert into partition_indexes values(1,'shared',101);
+alter table partition_indexes drop index obsolete;
+alter table partition_indexes add index by_code(code);
+alter table partition_indexes add unique index uq_n(n);
+alter table partition_indexes add partition(partition p1 values less than(20), partition p2 values less than(30));
+insert into partition_indexes values(11,'shared',111),(21,'shared',121);
+select id from partition_indexes force index(by_code) where code='shared' order by id;
+select id from partition_indexes force index(uq_n) where n=111;
+insert into partition_indexes values(12,'duplicate',111);
+select count(*) from partition_indexes;
+update partition_indexes set code='changed',n=211 where id=11;
+select id from partition_indexes force index(by_code) where code='changed';
+select id from partition_indexes force index(uq_n) where n=211;
+-- An index DDL waiting for ADD PARTITION must include the newly committed partition.
+begin;
+alter table partition_indexes add partition(partition p3 values less than(40));
+-- @session:id=1{
+use part_index_33393;
+-- @wait:0:commit
+alter table partition_indexes add index by_n_code(n,code);
+-- @session}
+commit;
+insert into partition_indexes values(31,'changed',131);
+select id from partition_indexes force index(by_n_code) where n=131 and code='changed';
+drop database part_index_33393;

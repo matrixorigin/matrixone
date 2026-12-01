@@ -19,9 +19,9 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/logutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks/ops"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks/ops/base"
+	"go.uber.org/zap"
 )
 
 var WaitableCtx = &Context{Waitable: true}
@@ -74,9 +74,9 @@ func NewBaseTask(impl Task, taskType TaskType, ctx *Context) *BaseTask {
 }
 
 func (task *BaseTask) onDone(_ base.IOp) {
-	logutil.Debug("[Done]", common.OperationField(task.impl.Name()),
-		common.DurationField(time.Duration(task.GetExecutTime())),
-		common.ErrorField(task.Err))
+	logutil.Debug("[Done]", zap.String("operation", task.impl.Name()),
+		zap.Duration("duration", time.Duration(task.GetExecutTime())),
+		zap.Error(task.Err))
 }
 func (task *BaseTask) Type() TaskType      { return task.taskType }
 func (task *BaseTask) Cancel() (err error) { return nil }

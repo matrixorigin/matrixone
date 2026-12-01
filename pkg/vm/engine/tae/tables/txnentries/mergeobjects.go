@@ -33,8 +33,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
@@ -55,7 +55,7 @@ type mergeObjectsEntry struct {
 	skipTransfer  bool
 
 	rt                   *dbutils.Runtime
-	pageIds              []*common.ID
+	pageIds              []*model.ID
 	isTombstone          bool
 	delTbls              map[objectio.ObjectId]map[uint16]struct{}
 	transferredDels      transferredDeleteSet
@@ -276,12 +276,12 @@ func (entry *mergeObjectsEntry) ApplyCommit(_ string) (err error) {
 }
 
 func (entry *mergeObjectsEntry) MakeCommand(csn uint32) (cmd txnif.TxnCmd, err error) {
-	droppedObjs := make([]*common.ID, 0, len(entry.droppedObjs))
+	droppedObjs := make([]*model.ID, 0, len(entry.droppedObjs))
 	for _, blk := range entry.droppedObjs {
 		id := blk.AsCommonID()
 		droppedObjs = append(droppedObjs, id)
 	}
-	createdObjs := make([]*common.ID, 0, len(entry.createdObjs))
+	createdObjs := make([]*model.ID, 0, len(entry.createdObjs))
 	for _, blk := range entry.createdObjs {
 		id := blk.AsCommonID()
 		createdObjs = append(createdObjs, id)
@@ -309,7 +309,7 @@ func (entry *mergeObjectsEntry) transferObjectDeletes(
 		*dropped.ID(),
 		from.Next(),
 		to,
-		common.MergeAllocator,
+		engine.MergeAllocator,
 		entry.rt.VectorPool.Small,
 	)
 	if err != nil {

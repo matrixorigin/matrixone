@@ -29,7 +29,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -221,7 +220,7 @@ func TestSinkPool_SubmitSuccess(t *testing.T) {
 	defer pool.Close()
 
 	// The mock batches allocate from the default pool.
-	mp, err := common.DefaultAllocator, error(nil)
+	mp, err := testutils.MockPool, error(nil)
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -250,7 +249,7 @@ func TestSinkPool_SubmitMultipleJobs(t *testing.T) {
 	defer pool.Close()
 
 	// The mock batches allocate from the default pool.
-	mp, err := common.DefaultAllocator, error(nil)
+	mp, err := testutils.MockPool, error(nil)
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -283,7 +282,7 @@ func TestSinkPool_SubmitSinkError(t *testing.T) {
 	defer pool.Close()
 
 	// The mock batches allocate from the default pool.
-	mp, err := common.DefaultAllocator, error(nil)
+	mp, err := testutils.MockPool, error(nil)
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -312,7 +311,7 @@ func TestSinkPool_SubmitSyncError(t *testing.T) {
 	defer pool.Close()
 
 	// The mock batches allocate from the default pool.
-	mp, err := common.DefaultAllocator, error(nil)
+	mp, err := testutils.MockPool, error(nil)
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -347,7 +346,7 @@ func TestSinkPool_SubmitAfterError(t *testing.T) {
 	defer pool.Close()
 
 	// The mock batches allocate from the default pool.
-	mp, err := common.DefaultAllocator, error(nil)
+	mp, err := testutils.MockPool, error(nil)
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -376,7 +375,7 @@ func TestSinkPool_SubmitContextCancelled(t *testing.T) {
 	defer pool.Close()
 
 	// The mock batches allocate from the default pool.
-	mp, err := common.DefaultAllocator, error(nil)
+	mp, err := testutils.MockPool, error(nil)
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -409,7 +408,7 @@ func TestSinkPool_WorkerSkipsOnError(t *testing.T) {
 			pool := NewSinkPool(1, 1)
 			defer pool.Close()
 			// The mock batches allocate from the default pool.
-			mp, err := common.DefaultAllocator, error(nil)
+			mp, err := testutils.MockPool, error(nil)
 			require.NoError(t, err)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -469,7 +468,7 @@ func TestSinkPool_SyncWorkerSkipsOnError(t *testing.T) {
 	defer pool.Close()
 
 	// The mock batches allocate from the default pool.
-	mp, err := common.DefaultAllocator, error(nil)
+	mp, err := testutils.MockPool, error(nil)
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -545,7 +544,7 @@ func TestSinkPool_ConcurrentSubmit(t *testing.T) {
 	defer pool.Close()
 
 	// The mock batches allocate from the default pool.
-	mp, err := common.DefaultAllocator, error(nil)
+	mp, err := testutils.MockPool, error(nil)
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -797,7 +796,7 @@ func TestSinker_WithPipelineFlush_Reset(t *testing.T) {
 
 func TestSinkPool_SubmitCloseRace(t *testing.T) {
 	// The mock batches allocate from the default pool.
-	mp, err := common.DefaultAllocator, error(nil)
+	mp, err := testutils.MockPool, error(nil)
 	require.NoError(t, err)
 
 	typs := []types.Type{types.T_int32.ToType()}

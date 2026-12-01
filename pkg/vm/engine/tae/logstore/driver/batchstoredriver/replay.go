@@ -18,7 +18,7 @@ import (
 	"math"
 	"time"
 
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	"github.com/matrixorigin/matrixone/pkg/container/intervals"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/driver"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/driver/entry"
 )
@@ -32,7 +32,7 @@ type replayer struct {
 	applyEntry driver.ApplyHandle
 
 	//syncbase
-	addrs  map[int]*common.ClosedIntervals
+	addrs  map[int]*intervals.ClosedIntervals
 	maxlsn uint64
 	minlsn uint64
 
@@ -42,7 +42,7 @@ type replayer struct {
 
 func newReplayer(h driver.ApplyHandle) *replayer {
 	return &replayer{
-		addrs:      make(map[int]*common.ClosedIntervals),
+		addrs:      make(map[int]*intervals.ClosedIntervals),
 		applyEntry: h,
 		minlsn:     math.MaxUint64,
 	}
@@ -51,10 +51,10 @@ func newReplayer(h driver.ApplyHandle) *replayer {
 func (r *replayer) updateaddrs(version int, lsn uint64) {
 	interval, ok := r.addrs[version]
 	if !ok {
-		interval = common.NewClosedIntervals()
+		interval = intervals.NewClosedIntervals()
 		r.addrs[version] = interval
 	}
-	interval.TryMerge(common.NewClosedIntervalsByInt(lsn))
+	interval.TryMerge(intervals.NewClosedIntervalsByInt(lsn))
 }
 
 func (r *replayer) updateGroupLSN(lsn uint64) {

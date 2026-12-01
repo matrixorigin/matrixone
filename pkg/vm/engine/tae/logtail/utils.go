@@ -21,13 +21,14 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/intervals"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 )
 
 const DefaultCheckpointBlockRows = 10000
@@ -265,7 +266,7 @@ func (l BlockLocation) SetStartOffset(start uint64) {
 func (l BlockLocation) SetEndOffset(end uint64) {
 	copy(l[EndOffsetOffset:EndOffsetOffset+EndOffsetLength], types.EncodeUint64(&end))
 }
-func (l BlockLocation) Contains(i common.ClosedInterval) bool {
+func (l BlockLocation) Contains(i intervals.ClosedInterval) bool {
 	return l.GetStartOffset() <= i.Start && l.GetEndOffset() >= i.End
 }
 
@@ -280,7 +281,7 @@ func (l BlockLocation) String() string {
 }
 
 type TableMeta struct {
-	common.ClosedInterval
+	intervals.ClosedInterval
 	locations BlockLocations
 }
 
@@ -432,7 +433,7 @@ func formatBatch(bat *batch.BatchWithDeletes) {
 	}
 	for i := range bat.Vecs {
 		if bat.Vecs[i].Length() == 0 {
-			bat.Vecs[i] = vector.NewConstNull(*bat.Vecs[i].GetType(), length, common.DefaultAllocator)
+			bat.Vecs[i] = vector.NewConstNull(*bat.Vecs[i].GetType(), length, engine.DefaultAllocator)
 		}
 	}
 }

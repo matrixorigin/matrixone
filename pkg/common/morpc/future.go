@@ -19,6 +19,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 )
 
 func newFuture(releaseFunc func(f *Future)) *Future {
@@ -67,7 +69,7 @@ type Future struct {
 		notified bool
 		closed   bool
 		released bool
-		ref      int
+		ref      refs.LockedCount
 		cb       func()
 	}
 }
@@ -313,22 +315,22 @@ func (f *Future) tryRef() bool {
 	if f.mu.released {
 		return false
 	}
-	f.mu.ref++
+	f.mu.ref.Retain()
 	return true
 }
 
 func (f *Future) unRef() {
-	f.mu.Lock()
-	f.mu.ref--
-	if f.mu.ref < 0 {
-		f.mu.Unlock()
-		panic("BUG")
-	}
-	release := f.takeReleaseLocked()
-	f.mu.Unlock()
-	if release != nil {
+	if release := f.dropRef(); release != nil {
 		release(f)
 	}
+}
+
+func (f *Future) dropRef() func(*Future) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.mu.ref.Release()
+	return f.takeReleaseLocked()
 }
 
 func (f *Future) reset() {

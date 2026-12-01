@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package common
+package intervals
 
 import (
 	"cmp"
@@ -20,7 +20,6 @@ import (
 	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/logutil"
 )
 
 // "errors"
@@ -37,12 +36,7 @@ func (intervals *ClosedIntervals) GetMax() uint64 {
 	}
 	return intervals.Intervals[len(intervals.Intervals)-1].End
 }
-func (intervals *ClosedIntervals) GetMin() uint64 {
-	if intervals == nil || len(intervals.Intervals) == 0 {
-		return 0
-	}
-	return intervals.Intervals[0].Start
-}
+
 func (intervals *ClosedIntervals) TryMerge(o *ClosedIntervals) {
 	intervals.Intervals = append(intervals.Intervals, o.Intervals...)
 	slices.SortFunc(intervals.Intervals, func(a, b *ClosedInterval) int {
@@ -100,51 +94,7 @@ func (intervals *ClosedIntervals) Contains(o ClosedIntervals) bool {
 	}
 	return true
 }
-func (intervals *ClosedIntervals) ContainsInt(n uint64) bool {
-	for _, interval := range intervals.Intervals {
-		if interval.Start > interval.End {
-			return false
-		}
-		if interval.End >= n {
-			return true
-		}
-	}
-	return false
-}
-func (intervals *ClosedIntervals) ContainsInterval(oIntervals ClosedInterval) bool {
-	ilen := len(intervals.Intervals)
-	i := 0
-	contains := false
-	for _, iIntervals := range intervals.Intervals[i:] {
-		if iIntervals.Start > oIntervals.End {
-			return false
-		}
-		if iIntervals.Contains(oIntervals) {
-			contains = true
-			break
-		}
-		i++
-		if i == ilen {
-			return false
-		}
-	}
-	return contains
-}
 
-func (intervals *ClosedIntervals) IsCoveredByInt(i uint64) bool {
-	if len(intervals.Intervals) == 0 {
-		return true
-	}
-	return i >= intervals.Intervals[len(intervals.Intervals)-1].End
-}
-
-func (intervals *ClosedIntervals) GetCardinality() int {
-	cardinality := 0
-	for _, interval := range intervals.Intervals {
-		cardinality += (int(interval.End) - int(interval.Start) + 1)
-	}
-	return cardinality
-}
 func (intervals *ClosedIntervals) WriteTo(w io.Writer) (n int64, err error) {
 	if intervals == nil {
 		length := uint64(0)
@@ -184,52 +134,12 @@ func (intervals *ClosedIntervals) ReadFrom(r io.Reader) (n int64, err error) {
 	return
 }
 
-// Equal is for test
-func (intervals *ClosedIntervals) Equal(o *ClosedIntervals) bool {
-	if len(intervals.Intervals) != len(o.Intervals) {
-		logutil.Debugf("%v\n%v", intervals.Intervals, o.Intervals)
-		return false
-	}
-	for i, interval := range intervals.Intervals {
-		if interval.Start != o.Intervals[i].Start || interval.End != o.Intervals[i].End {
-			logutil.Debugf("%v\n%v", intervals.Intervals, o.Intervals)
-			return false
-		}
-	}
-	return true
-}
-
 func NewClosedIntervals() *ClosedIntervals {
 	return &ClosedIntervals{
 		Intervals: make([]*ClosedInterval, 0),
 	}
 }
-func NewClosedIntervalsBySlice(array []uint64) *ClosedIntervals {
-	ranges := &ClosedIntervals{
-		Intervals: make([]*ClosedInterval, 0),
-	}
-	if len(array) == 0 {
-		return ranges
-	}
-	slices.Sort(array)
-	interval := &ClosedInterval{Start: array[0]}
-	pre := array[0]
-	array = array[1:]
-	for _, idx := range array {
-		if idx <= pre+1 {
-			pre = idx
-			continue
-		} else {
-			interval.End = pre
-			ranges.Intervals = append(ranges.Intervals, interval)
-			interval = &ClosedInterval{Start: idx}
-			pre = idx
-		}
-	}
-	interval.End = pre
-	ranges.Intervals = append(ranges.Intervals, interval)
-	return ranges
-}
+
 func NewClosedIntervalsByInt(i uint64) *ClosedIntervals {
 	return &ClosedIntervals{
 		Intervals: []*ClosedInterval{{

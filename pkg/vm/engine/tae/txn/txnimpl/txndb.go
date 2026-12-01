@@ -27,9 +27,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"go.uber.org/zap"
 )
 
@@ -76,7 +76,7 @@ func (db *txnDB) SetDropEntry(e txnif.TxnEntry) (err error) {
 	return nil
 }
 
-func (db *txnDB) LogTxnEntry(tableId uint64, entry txnif.TxnEntry, readedObjects, readedTombstone []*common.ID) (err error) {
+func (db *txnDB) LogTxnEntry(tableId uint64, entry txnif.TxnEntry, readedObjects, readedTombstone []*model.ID) (err error) {
 	table, err := db.getOrSetTable(tableId)
 	if err != nil {
 		return
@@ -140,7 +140,7 @@ func (db *txnDB) AddDataFiles(
 }
 
 func (db *txnDB) RangeDelete(
-	id *common.ID, start, end uint32,
+	id *model.ID, start, end uint32,
 	pkVec *vector.Vector, dt handle.DeleteType,
 ) (err error) {
 	table, err := db.getOrSetTable(id.TableID)
@@ -154,7 +154,7 @@ func (db *txnDB) RangeDelete(
 }
 
 func (db *txnDB) DeleteByPhyAddrKeys(
-	id *common.ID, rowIDVec *vector.Vector,
+	id *model.ID, rowIDVec *vector.Vector,
 	pkVec *vector.Vector, dt handle.DeleteType,
 ) (err error) {
 	table, err := db.getOrSetTable(id.TableID)
@@ -168,7 +168,7 @@ func (db *txnDB) DeleteByPhyAddrKeys(
 }
 
 func (db *txnDB) AddPersistedTombstoneFile(
-	id *common.ID,
+	id *model.ID,
 	stats objectio.ObjectStats,
 ) (ok bool, err error) {
 	table, err := db.getOrSetTable(id.TableID)
@@ -181,7 +181,7 @@ func (db *txnDB) AddPersistedTombstoneFile(
 	return table.AddPersistedTombstoneFile(id, stats)
 }
 
-func (db *txnDB) GetByFilter(ctx context.Context, tid uint64, filter *handle.Filter) (id *common.ID, offset uint32, err error) {
+func (db *txnDB) GetByFilter(ctx context.Context, tid uint64, filter *handle.Filter) (id *model.ID, offset uint32, err error) {
 	table, err := db.getOrSetTable(tid)
 	if err != nil {
 		return
@@ -193,7 +193,7 @@ func (db *txnDB) GetByFilter(ctx context.Context, tid uint64, filter *handle.Fil
 	return table.GetByFilter(ctx, filter)
 }
 
-func (db *txnDB) GetValue(id *common.ID, row uint32, colIdx uint16, skipCheckDelete bool) (v any, isNull bool, err error) {
+func (db *txnDB) GetValue(id *model.ID, row uint32, colIdx uint16, skipCheckDelete bool) (v any, isNull bool, err error) {
 	table, err := db.getOrSetTable(id.TableID)
 	if err != nil {
 		return
@@ -320,7 +320,7 @@ func (db *txnDB) GetRelationByID(id uint64) (relation handle.Relation, err error
 	return
 }
 
-func (db *txnDB) GetObject(id *common.ID, isTombstone bool) (obj handle.Object, err error) {
+func (db *txnDB) GetObject(id *model.ID, isTombstone bool) (obj handle.Object, err error) {
 	var table *txnTable
 	if table, err = db.getOrSetTable(id.TableID); err != nil {
 		return
@@ -376,7 +376,7 @@ func (db *txnDB) CreateNonAppendableObject(tid uint64, opt *objectio.CreateObjOp
 	return table.CreateNonAppendableObject(opt)
 }
 
-func (db *txnDB) UpdateObjectStats(id *common.ID, stats *objectio.ObjectStats, isTombstone bool) error {
+func (db *txnDB) UpdateObjectStats(id *model.ID, stats *objectio.ObjectStats, isTombstone bool) error {
 	table, err := db.getOrSetTable(id.TableID)
 	if err != nil {
 		return err
@@ -413,7 +413,7 @@ func (db *txnDB) getOrSetTable(id uint64) (table *txnTable, err error) {
 	return
 }
 
-func (db *txnDB) SoftDeleteObject(id *common.ID, isTombstone bool) (err error) {
+func (db *txnDB) SoftDeleteObject(id *model.ID, isTombstone bool) (err error) {
 	var table *txnTable
 	if table, err = db.getOrSetTable(id.TableID); err != nil {
 		return
@@ -421,7 +421,7 @@ func (db *txnDB) SoftDeleteObject(id *common.ID, isTombstone bool) (err error) {
 	return table.SoftDeleteObject(id.ObjectID(), isTombstone)
 }
 
-func (db *txnDB) SoftDeleteObjectByCN(id *common.ID, isTombstone bool) (err error) {
+func (db *txnDB) SoftDeleteObjectByCN(id *model.ID, isTombstone bool) (err error) {
 	var table *txnTable
 	if table, err = db.getOrSetTable(id.TableID); err != nil {
 		return
@@ -471,7 +471,7 @@ func (db *txnDB) ApplyCommit() (err error) {
 			return
 		}
 	}
-	common.DoIfDebugEnabled(func() {
+	logutil.DoIfDebugEnabled(func() {
 		logutil.Debugf("Txn-%X ApplyCommit Takes %s", db.store.txn.GetID(), time.Since(now))
 	})
 	return
@@ -589,7 +589,7 @@ func (db *txnDB) PrepareCommit() (err error) {
 		}
 	}
 
-	common.DoIfDebugEnabled(func() {
+	logutil.DoIfDebugEnabled(func() {
 		logutil.Debugf("Txn-%X PrepareCommit Takes %s", db.store.txn.GetID(), time.Since(now))
 	})
 
@@ -661,7 +661,7 @@ func (db *txnDB) CleanUp() {
 	}
 }
 
-func (db *txnDB) FillInWorkspaceDeletes(id *common.ID, deletes **nulls.Nulls, deleteStartOffset uint64) error {
+func (db *txnDB) FillInWorkspaceDeletes(id *model.ID, deletes **nulls.Nulls, deleteStartOffset uint64) error {
 	table, err := db.getOrSetTable(id.TableID)
 	if err != nil {
 		return err

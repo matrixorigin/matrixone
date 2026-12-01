@@ -322,6 +322,9 @@ func (cwft *TxnComputationWrapper) getColumnsWithResultColumns(ctx context.Conte
 
 func (cwft *TxnComputationWrapper) GetColumns(ctx context.Context) ([]interface{}, error) {
 	cols := plan2.GetResultColumnsFromPlan(cwft.plan)
+	if _, ok := cwft.GetAst().(*tree.ShowCollation); ok {
+		return showCollationWireMetadata(ctx)
+	}
 	if _, ok := cwft.GetAst().(*tree.ShowColumns); ok {
 		return showColumnsWireMetadata(ctx, len(cols))
 	}
@@ -568,7 +571,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 		case *tree.ShowTableStatus:
 			cwft.ses.SetShowStmtType(ShowTableStatus)
 			cwft.ses.SetData(nil)
-		case *tree.SetVar, *tree.ShowVariables, *tree.ShowErrors, *tree.ShowWarnings,
+		case *tree.SetVar, *tree.ShowVariables, *tree.ShowCollation, *tree.ShowErrors, *tree.ShowWarnings,
 			*tree.CreateAccount, *tree.AlterAccount, *tree.DropAccount, *tree.AnalyzeStmt,
 			*tree.CreatePublication, *tree.AlterPublication, *tree.DropPublication,
 			*tree.ShowPublications, *tree.ShowPublicationCoverage,

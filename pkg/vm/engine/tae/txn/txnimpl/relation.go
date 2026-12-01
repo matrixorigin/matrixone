@@ -21,6 +21,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/linkedlist"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	apipb "github.com/matrixorigin/matrixone/pkg/pb/api"
 
@@ -29,9 +30,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 )
 
@@ -40,7 +41,7 @@ var _ handle.RelationIt = (*txnRelationIt)(nil)
 type txnRelationIt struct {
 	*sync.RWMutex
 	txnDB  *txnDB
-	linkIt *common.GenericSortedDListIt[*catalog.TableEntry]
+	linkIt *linkedlist.GenericSortedDListIt[*catalog.TableEntry]
 	itered bool // linkIt has no dummy head, use this to avoid duplicate filter logic for the very first entry
 	curr   *catalog.TableEntry
 	err    error
@@ -133,9 +134,9 @@ func newRelation(table *txnTable) *txnRelation {
 
 func (h *txnRelation) ID() uint64     { return h.table.entry.GetID() }
 func (h *txnRelation) String() string { return h.table.entry.String() }
-func (h *txnRelation) SimplePPString(level common.PPLevel) string {
+func (h *txnRelation) SimplePPString(level model.PPLevel) string {
 	s := h.table.entry.String()
-	if level < common.PPL1 {
+	if level < model.PPL1 {
 		return s
 	}
 	it := h.MakeObjectIt(false)
@@ -229,7 +230,7 @@ func (h *txnRelation) MakeObjectIt(isTombstone bool) handle.ObjectIt {
 
 func (h *txnRelation) GetByFilter(
 	ctx context.Context, filter *handle.Filter,
-) (*common.ID, uint32, error) {
+) (*model.ID, uint32, error) {
 	return h.Txn.GetStore().GetByFilter(ctx, h.table.entry.GetDB().ID, h.table.entry.GetID(), filter)
 }
 
@@ -341,7 +342,7 @@ func (h *txnRelation) DeleteByPhyAddrKey(key any) error {
 	return h.Txn.GetStore().RangeDelete(id, row, row, pkVec, handle.DT_Normal)
 }
 
-func (h *txnRelation) RangeDelete(id *common.ID, start, end uint32, dt handle.DeleteType) error {
+func (h *txnRelation) RangeDelete(id *model.ID, start, end uint32, dt handle.DeleteType) error {
 	if err := h.Txn.GetStore().WantWrite("RangeDelete"); err != nil {
 		return err
 	}
@@ -365,7 +366,7 @@ func (h *txnRelation) RangeDelete(id *common.ID, start, end uint32, dt handle.De
 //	return h.Txn.GetStore().TryDeleteByDeltaloc(id, deltaloc)
 //}
 
-func (h *txnRelation) AddPersistedTombstoneFile(id *common.ID, stats objectio.ObjectStats) (ok bool, err error) {
+func (h *txnRelation) AddPersistedTombstoneFile(id *model.ID, stats objectio.ObjectStats) (ok bool, err error) {
 	return h.Txn.GetStore().AddPersistedTombstoneFile(id, stats)
 }
 
@@ -378,11 +379,11 @@ func (h *txnRelation) GetValueByPhyAddrKey(key any, col int) (any, bool, error) 
 	return h.Txn.GetStore().GetValue(id, row, uint16(col), false)
 }
 
-func (h *txnRelation) GetValue(id *common.ID, row uint32, col uint16, skipCheckDelete bool) (any, bool, error) {
+func (h *txnRelation) GetValue(id *model.ID, row uint32, col uint16, skipCheckDelete bool) (any, bool, error) {
 	return h.Txn.GetStore().GetValue(id, row, col, skipCheckDelete)
 }
 
-func (h *txnRelation) LogTxnEntry(entry txnif.TxnEntry, readedObject, readedTombstone []*common.ID) (err error) {
+func (h *txnRelation) LogTxnEntry(entry txnif.TxnEntry, readedObject, readedTombstone []*model.ID) (err error) {
 	return h.Txn.GetStore().LogTxnEntry(h.table.entry.GetDB().ID, h.table.entry.GetID(), entry, readedObject, readedTombstone)
 }
 

@@ -45,7 +45,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 	catalog2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	testutil2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
@@ -184,13 +183,13 @@ func TestSystemDB1(t *testing.T) {
 		blk := it.GetObject()
 		var view *batch.BatchWithDeletes
 		err := blk.Scan(p.Ctx, &view, 0, []int{
-			tableSchema.GetColIdx(catalog.SystemDBAttr_Name)}, common.DefaultAllocator)
+			tableSchema.GetColIdx(catalog.SystemDBAttr_Name)}, engine.DefaultAllocator)
 		require.Equal(t, 2, view.Length())
 		require.Nil(t, err)
 		view.Close()
 		view = nil
 		err = blk.Scan(p.Ctx, &view, 0, []int{
-			tableSchema.GetColIdx(catalog.SystemDBAttr_Name)}, common.DefaultAllocator)
+			tableSchema.GetColIdx(catalog.SystemDBAttr_Name)}, engine.DefaultAllocator)
 		require.Nil(t, err)
 		require.Equal(t, 2, view.Length())
 		view.Close()
@@ -203,13 +202,13 @@ func TestSystemDB1(t *testing.T) {
 		blk := it.GetObject()
 		var view *batch.BatchWithDeletes
 		err := blk.Scan(p.Ctx, &view, 0, []int{
-			tableSchema.GetColIdx(catalog.SystemDBAttr_Name)}, common.DefaultAllocator)
+			tableSchema.GetColIdx(catalog.SystemDBAttr_Name)}, engine.DefaultAllocator)
 		require.Nil(t, err)
 		require.Equal(t, 1, view.Length())
 		view.Close()
 		view = nil
 		err = blk.Scan(p.Ctx, &view, 0, []int{
-			tableSchema.GetColIdx(catalog.SystemDBAttr_Name)}, common.DefaultAllocator)
+			tableSchema.GetColIdx(catalog.SystemDBAttr_Name)}, engine.DefaultAllocator)
 		require.NoError(t, err)
 		defer view.Close()
 		require.Equal(t, 1, view.Length())
@@ -225,7 +224,7 @@ func TestSystemDB1(t *testing.T) {
 		err := blk.Scan(p.Ctx, &bat, 0, []int{
 			tableSchema.GetColIdx(catalog.SystemColAttr_DBName),
 			tableSchema.GetColIdx(catalog.SystemColAttr_RelName),
-			tableSchema.GetColIdx(catalog.SystemColAttr_Name)}, common.DefaultAllocator)
+			tableSchema.GetColIdx(catalog.SystemColAttr_Name)}, engine.DefaultAllocator)
 		require.NoError(t, err)
 	}
 	require.Equal(t, 3, bat.Length())

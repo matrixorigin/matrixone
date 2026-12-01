@@ -38,7 +38,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/stretchr/testify/require"
 )
@@ -2010,14 +2009,14 @@ func TestBlockDataReadBackupCombinesAbortAndTombstoneMasks(t *testing.T) {
 						idxes,
 						cutoff,
 						fs,
-						common.DebugAllocator,
+						engine.DebugAllocator,
 					)
 					require.NoError(t, err)
 					if len(idxes) > 0 {
 						require.Len(t, loaded.Vecs, len(idxes))
 					}
 					require.Equal(t, []int32{0, 3}, vector.MustFixedColWithTypeCheck[int32](loaded.Vecs[0]))
-					loaded.Clean(common.DebugAllocator)
+					loaded.Clean(engine.DebugAllocator)
 				}
 			}
 		})
@@ -2822,7 +2821,7 @@ func TestBlockDataReadBackupNoCommitTSAppliesTombstones(t *testing.T) {
 
 	loaded, _, err := BlockDataReadBackup(
 		ctx, &info, &blockReadTestDataSource{deleted: []uint64{1, 4}},
-		nil, types.TS{}, fs, common.DebugAllocator,
+		nil, types.TS{}, fs, engine.DebugAllocator,
 	)
 	require.NoError(t, err)
 	require.Equal(t, 4, loaded.RowCount())
@@ -2835,7 +2834,7 @@ func TestBlockDataReadBackupNoCommitTSAppliesTombstones(t *testing.T) {
 	for i, row := range []int{0, 2, 3, 5} {
 		require.Equal(t, fmt.Sprintf("value-longer-than-inline-%d", row), loaded.Vecs[1].GetStringAt(i))
 	}
-	loaded.Clean(common.DebugAllocator)
+	loaded.Clean(engine.DebugAllocator)
 }
 
 // An ordered limit on an unsorted block falls back to the full read, which

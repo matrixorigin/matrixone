@@ -32,13 +32,14 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 
 	pkgCatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	testutil2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
@@ -150,7 +151,7 @@ func Test_Append(t *testing.T) {
 		assert.Equal(t, expectBlkCnt+1, blkCnt)
 	}
 
-	t.Log(taeEngine.GetDB().Catalog.SimplePPString(common.PPL1))
+	t.Log(taeEngine.GetDB().Catalog.SimplePPString(model.PPL1))
 
 	err = disttaeEngine.SubscribeTable(ctx, database.GetID(), rel.ID(), databaseName, schema.Name, false)
 	require.Nil(t, err)
@@ -691,7 +692,7 @@ func Test_Bug_DupEntryWhenGCInMemTombstones(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, txnop.Commit(ctx))
 
-		fmt.Println(common.MoBatchToString(res.Batches[0], 1000))
+		fmt.Println(batch.MoBatchToString(res.Batches[0], 1000))
 		require.Equal(t, res.Batches[0].RowCount(), 3)
 		require.Equal(t, 0,
 			slices.Compare(
@@ -726,7 +727,7 @@ func Test_Bug_DupEntryWhenGCInMemTombstones(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, txnop.Commit(ctx))
 
-		fmt.Println(common.MoBatchToString(res.Batches[0], 1000))
+		fmt.Println(batch.MoBatchToString(res.Batches[0], 1000))
 		require.Equal(t, res.Batches[0].RowCount(), 4)
 		require.Equal(t, 0,
 			slices.Compare(
@@ -777,7 +778,7 @@ func TestConsumeCheckpointEntry(t *testing.T) {
 	err = disttaeEngine.SubscribeTable(ctx, id.DbID, id.TableID, databaseName, tableName, false)
 	require.Nil(t, err)
 	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
-	mp := common.DebugAllocator
+	mp := engine.DebugAllocator
 	partitionState := disttaeEngine.Engine.GetOrCreateLatestPart(nil, 0, id.DbID, id.TableID).Snapshot().Copy()
 
 	taeHandler.GetDB().ForceCheckpoint(ctx, taeHandler.GetDB().TxnMgr.Now())

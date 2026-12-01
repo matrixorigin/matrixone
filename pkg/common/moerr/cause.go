@@ -252,7 +252,7 @@ var (
 	CauseShardingLocalReader           = NewInternalError(context.Background(), "ShardingLocalReader Close")
 	CauseHakeeperIDGeneratorNew        = NewInternalError(context.Background(), "HakeeperIDGenerator New")
 	CauseHakeeperIDGeneratorNewIDByKey = NewInternalError(context.Background(), "HakeeperIDGenerator NewIDByKey")
-	//pkg/vm/engine/tae/common
+	//pkg/common/util
 	CauseRetryWithIntervalAndTimeout = NewInternalError(context.Background(), "RetryWithIntervalAndTimeout")
 	//pkg/vm/engine/tae/db/merge
 	CauseCleanUpUselessFiles = NewInternalError(context.Background(), "CleanUpUselessFiles")
