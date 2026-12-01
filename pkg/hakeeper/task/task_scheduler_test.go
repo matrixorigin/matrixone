@@ -253,6 +253,32 @@ func TestScheduleCreatedTasksBalancesBatchAcrossCNs(t *testing.T) {
 	assert.Equal(t, 2, counts["b"])
 }
 
+func TestScheduleGlobalTableStatsRequiresFullCatalog(t *testing.T) {
+	ctx := t.Context()
+	service := newTestTaskService(t)
+	s := NewScheduler("", func() taskservice.TaskService { return service }, hakeeper.Config{})
+	state := pb.CNState{Stores: make(map[string]pb.CNStoreInfo)}
+	state.Update(pb.CNStoreHeartbeat{UUID: "lazy"}, 1)
+	require.NoError(t, service.CreateBatch(ctx, []task.TaskMetadata{
+		{ID: "stats", Executor: task.TaskCode_MOTableStats}, {ID: "ordinary"},
+	}))
+	s.Schedule(state, 1)
+	pending, err := service.QueryAsyncTask(ctx, taskservice.WithTaskStatusCond(task.TaskStatus_Created))
+	require.NoError(t, err)
+	require.Len(t, pending, 1)
+	require.Equal(t, "stats", pending[0].Metadata.ID)
+
+	state.Update(pb.CNStoreHeartbeat{UUID: "full", FullCatalogSubscription: true}, 2)
+	s.Schedule(state, 2)
+	running, err := service.QueryAsyncTask(ctx, taskservice.WithTaskStatusCond(task.TaskStatus_Running))
+	require.NoError(t, err)
+	owners := make(map[string]string)
+	for _, job := range running {
+		owners[job.Metadata.ID] = job.TaskRunner
+	}
+	require.Equal(t, map[string]string{"stats": "full", "ordinary": "lazy"}, owners)
+}
+
 func TestScheduleCreatedTasksBalancesFilteredBatch(t *testing.T) {
 	service := newTestTaskService(t)
 	scheduler := NewScheduler("", func() taskservice.TaskService { return service }, hakeeper.Config{})
