@@ -21,7 +21,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 func SortAndDedup[T any](
@@ -128,7 +127,7 @@ func GetOffsetOfOrdered[T types.OrderedT](column []T, val T, skipmask *nulls.Nul
 
 // GetOffsetByVal binary-searches data, sorted ascending, for v (a value as
 // vector.GetAny returns it). A match that skipmask contains is not found.
-func GetOffsetByVal(data containers.Vector, v any, skipmask *nulls.Nulls) (offset int, exist bool) {
+func GetOffsetByVal(data *vector.Vector, v any, skipmask *nulls.Nulls) (offset int, exist bool) {
 	t := data.GetType()
 	if !vector.SupportsAny(t.Oid) {
 		panic("unsupported type")

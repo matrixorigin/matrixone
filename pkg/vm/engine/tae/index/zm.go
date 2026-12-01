@@ -32,7 +32,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/compute"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 const (
@@ -319,7 +318,7 @@ func (zm ZM) FastContainsAny(keys *vector.Vector) (ok bool) {
 	if !zm.IsInited() {
 		return false
 	}
-	var op containers.ItOpT[[]byte]
+	var op func(v []byte, isNull bool, row int) error
 	if zm.IsString() {
 		op = func(key []byte, isNull bool, _ int) (err error) {
 			if isNull || zm.containsString(key, false) {
@@ -328,7 +327,7 @@ func (zm ZM) FastContainsAny(keys *vector.Vector) (ok bool) {
 			}
 			return
 		}
-		containers.ForeachWindowBytes(keys, 0, keys.Length(), op, nil)
+		vector.ForeachRaw(keys, 0, keys.Length(), op)
 	} else {
 		op = func(key []byte, isNull bool, _ int) (err error) {
 			if isNull || zm.containsBytes(key) {
@@ -337,7 +336,7 @@ func (zm ZM) FastContainsAny(keys *vector.Vector) (ok bool) {
 			}
 			return
 		}
-		containers.ForeachWindowBytes(keys, 0, keys.Length(), op, nil)
+		vector.ForeachRaw(keys, 0, keys.Length(), op)
 	}
 	return
 }

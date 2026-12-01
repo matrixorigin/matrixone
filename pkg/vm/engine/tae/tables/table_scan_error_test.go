@@ -23,9 +23,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/data"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
@@ -94,7 +94,7 @@ func addHybridScanObject(
 
 func partialScanBatch(mp *mpool.MPool) *batch.BatchWithDeletes {
 	bat := batch.NewBatchWithDeletes(0)
-	values := containers.MakeVector(types.T_int64.ToType(), mp)
+	values := vector.NewVec(types.T_int64.ToType(), mp)
 	values.MustAppendValue(int64(1), false)
 	bat.AddVector(values)
 	return bat

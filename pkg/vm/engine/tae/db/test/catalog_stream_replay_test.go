@@ -30,7 +30,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
@@ -262,13 +261,13 @@ func TestCatalogReplayReadFailureReleasesPools(t *testing.T) {
 	// Closing the DB must not invalidate a vector still owned by a caller.
 	typ := types.T_int64.ToType()
 	held := reopened.Runtime.VectorPool.Small.GetVector(&typ)
-	defer containers.ReleaseVector(held)
+	defer vector.ReleaseVector(held)
 	held.MustAppendValue(int64(42), false)
 	err = reopened.Close()
 	reopenedClosed = true
 	require.NoError(t, err)
 	require.Equal(t, int64(42), held.GetValue(0))
-	containers.ReleaseVector(held)
+	vector.ReleaseVector(held)
 	require.Zero(t, reopened.Runtime.VectorPool.Small.Allocated())
 	require.Zero(t, reopened.Runtime.VectorPool.Transient.Allocated())
 }

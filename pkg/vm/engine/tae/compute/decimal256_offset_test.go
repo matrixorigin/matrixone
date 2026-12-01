@@ -18,7 +18,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/require"
 )
@@ -27,7 +27,7 @@ import (
 // decimal256 (DECIMAL(p > 38)) key.
 func TestGetOffsetByValDecimal256(t *testing.T) {
 	keys := testutils.MockVector2(types.New(types.T_decimal256, 50, 0), 100, 0)
-	defer containers.ReleaseVector(keys)
+	defer vector.ReleaseVector(keys)
 
 	offset, exist := GetOffsetByVal(keys, types.Decimal256{B0_63: 42}, nil)
 	require.True(t, exist)
