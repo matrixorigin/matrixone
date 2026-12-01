@@ -1106,7 +1106,10 @@ func (d *DiskCache) publishDir(ctx context.Context, diskPath, tmp string, files 
 	if err := syncDir(tmp); err != nil {
 		return false, err
 	}
-	d.cache.Evict(ctx, nil, size)
+	// An entry larger than the cache evicts nothing: the cache evicts it before any other.
+	if size <= d.cache.Capacity() {
+		d.cache.Evict(ctx, nil, size)
+	}
 
 	runHook(d.hooks.beforeFilePublication)
 	if !d.pub.claim() {

@@ -382,6 +382,11 @@ So nothing waits in a cycle, whatever callers do.
   tell whether `n` is the object's size, and sizes are not persisted. The restore runs at
   startup, when no size is known yet, so in practice it restores from main's whole-object
   files only; ranges count only for sizes learned in the running process.
+- **An object name that does not fit in a range file's name is not cached.** The range
+  file name adds the range's offset and size to the last component of the object's name,
+  so a component close to the file system's 255-byte limit leaves its reads and
+  prefetches uncached; the read itself works, from object storage. MatrixOne names its
+  objects far below this.
 - **Kept files of main are not charged to the disk cache.** A file of main whose object
   the restore could not write stays on disk, outside the capacity, until a delete of its
   object or a later startup: with fix-missing the restore retries it, without it the file

@@ -3192,3 +3192,48 @@ func (c closeWaitContext) Done() <-chan struct{} {
 	c.called()
 	return c.Context.Done()
 }
+
+// An index object larger than the index-file cache is not kept and evicts no other entry.
+func TestOversizedIndexObjectEvictsNoOtherEntry(t *testing.T) {
+	const capacity = 256 << 10
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{name: "both_fit", size: 128 << 10},
+		{name: "exceeds_capacity", size: 320 << 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			fs, err := NewS3FS(ctx, ObjectStorageArguments{
+				Name: "shared", Endpoint: "disk", Bucket: t.TempDir(),
+			}, indexCacheConfig(t, 64<<20, capacity), nil, false, false)
+			require.NoError(t, err)
+			t.Cleanup(func() { fs.Close(context.Background()) })
+			<-fs.diskCache.load.done
+			<-fs.indexFileCache.disk.load.done
+
+			resident := bytes.Repeat([]byte("a"), 64<<10)
+			require.NoError(t, writeUncached(ctx, fs, "resident", resident))
+			require.NoError(t, writeUncached(ctx, fs, "incoming", bytes.Repeat([]byte("b"), tc.size)))
+			backend := newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
+			fs.server.raw = backend
+			indexCtx := WithFileServicePolicy(ctx, IndexFileObject)
+			require.NoError(t, fs.PrefetchFile(indexCtx, "resident"))
+			flushPublishers(fs)
+			require.NoError(t, fs.PrefetchFile(indexCtx, "incoming"))
+			flushPublishers(fs)
+			_, cached := fs.indexObjectCached("incoming")
+			require.Equal(t, tc.size <= capacity, cached)
+
+			_, _, before := backend.counts(fs.pathToKey("resident"))
+			vec := &IOVector{FilePath: "resident", Policy: IndexFileObject | SkipMemoryCache,
+				Entries: []IOEntry{{Size: int64(len(resident))}}}
+			defer vec.Release()
+			require.NoError(t, fs.Read(ctx, vec))
+			require.Equal(t, resident, vec.Entries[0].Data)
+			_, _, after := backend.counts(fs.pathToKey("resident"))
+			require.Equal(t, before, after, "the resident entry was evicted")
+		})
+	}
+}

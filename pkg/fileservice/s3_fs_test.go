@@ -6780,21 +6780,25 @@ func TestStreamPartsReadOneVersion(t *testing.T) {
 	}
 }
 
-// A stream of unknown size owns a part buffer of about its object's size once the first
-// response tells it.
+// A stream owns a part buffer no larger than its range, or than its object once the first
+// response tells its size.
 func TestStreamBufferFitsSmallObject(t *testing.T) {
-	fs, _, objects := newStreamPartFS(t, 1<<10)
-	var stream io.ReadCloser
-	require.NoError(t, fs.Read(t.Context(), &IOVector{FilePath: strconv.Itoa(1 << 10), Policy: SkipAllCache,
-		Entries: []IOEntry{{Size: -1, ReadCloserForRead: &stream}}}))
-	defer stream.Close()
-	got, err := io.ReadAll(stream)
-	require.NoError(t, err)
-	require.Equal(t, objects[1<<10], got)
-	r := stream.(*objectStream)
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	require.Equal(t, flightBufSize(1<<10), int64(cap(r.own)))
+	for _, size := range []int64{-1, 1 << 10} {
+		t.Run(strconv.FormatInt(size, 10), func(t *testing.T) {
+			fs, _, objects := newStreamPartFS(t, 1<<10)
+			var stream io.ReadCloser
+			require.NoError(t, fs.Read(t.Context(), &IOVector{FilePath: strconv.Itoa(1 << 10), Policy: SkipAllCache,
+				Entries: []IOEntry{{Size: size, ReadCloserForRead: &stream}}}))
+			defer stream.Close()
+			got, err := io.ReadAll(stream)
+			require.NoError(t, err)
+			require.Equal(t, objects[1<<10], got)
+			r := stream.(*objectStream)
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			require.Equal(t, 1<<10, cap(r.own))
+		})
+	}
 }
 
 // A stream of bytes the read already holds, larger than a part, copies them only into
@@ -6816,7 +6820,8 @@ func TestHeldBytesStreamBounded(t *testing.T) {
 			used := fs.server.memoryInUse()
 			charged := used[foregroundRequest] + used[backgroundRequest]
 			require.LessOrEqual(t, charged, budget)
-			if held, ok := stream.(*streamReader); ok {
+			held, isHeld := stream.(*streamReader)
+			if isHeld {
 				require.True(t, held.size <= streamPartSize || charged >= flightBufSize(held.size),
 					"a copy of %d bytes outside the budget", held.size)
 			}
@@ -6825,6 +6830,10 @@ func TestHeldBytesStreamBounded(t *testing.T) {
 			require.Equal(t, data[1:1+32<<10], got)
 			require.NoError(t, stream.Close())
 			require.Equal(t, [2]int64{}, fs.server.memoryInUse())
+			if isHeld {
+				require.Nil(t, held.at, "a closed stream keeps its copy")
+				require.Nil(t, held.release, "a closed stream keeps its copy")
+			}
 		})
 	}
 }

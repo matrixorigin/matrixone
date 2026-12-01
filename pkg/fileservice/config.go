@@ -154,7 +154,6 @@ func newMinioFileService(
 	ctx context.Context, cfg Config, perfCounters []*perfcounter.CounterSet,
 ) (FileService, error) {
 	cfg.S3.Name = cfg.Name
-	noteConfiguredMaxConnsPerHost(cfg.S3.MaxConnsPerHost)
 	cfg.S3.IsMinio = true
 	fs, err := NewS3FS(
 		ctx,
@@ -167,6 +166,7 @@ func newMinioFileService(
 	if err != nil {
 		return nil, err
 	}
+	noteConfiguredMaxConnsPerHost(cfg.S3.MaxConnsPerHost)
 	return fs, nil
 }
 
@@ -175,7 +175,6 @@ func newS3FileService(
 ) (FileService, error) {
 
 	cfg.S3.Name = cfg.Name
-	noteConfiguredMaxConnsPerHost(cfg.S3.MaxConnsPerHost)
 	fixMissing := cfg.FixMissing || *fixMissingFlag || fixMissingFromEnv
 	cfg.Cache.fixMissing = fixMissing
 	fs, err := NewS3FS(
@@ -189,6 +188,7 @@ func newS3FileService(
 	if err != nil {
 		return nil, err
 	}
+	noteConfiguredMaxConnsPerHost(cfg.S3.MaxConnsPerHost)
 
 	if fixMissing {
 		fs.startRestore()

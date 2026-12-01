@@ -720,6 +720,15 @@ func getFlightBuf(n int64) []byte {
 	return make([]byte, n, 1<<shift)
 }
 
+// getStreamBuf returns a buffer of n bytes: of capacity n when n is below the smallest
+// flight buffer, which putFlightBuf then does not keep; otherwise from getFlightBuf.
+func getStreamBuf(n int64) []byte {
+	if n < 1<<flightBufMinShift {
+		return make([]byte, n)
+	}
+	return getFlightBuf(n)
+}
+
 // putFlightBuf keeps b, from getFlightBuf, for reuse.
 func putFlightBuf(b []byte) {
 	c := int64(cap(b))
