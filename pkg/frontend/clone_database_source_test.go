@@ -1124,6 +1124,56 @@ func TestRewriteCloneStarlarkSQLPreservesSamplePercent(t *testing.T) {
 	require.Equal(t, 0.04, percent)
 }
 
+func TestRewriteCloneStarlarkSQLPreservesUpdateTableSyntax(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name       string
+		tables     string
+		formatted  string
+		multiTable bool
+	}{
+		{
+			name:       "comma-separated targets after explicit join",
+			tables:     "source_db.t1 cross join source_db.t2, source_db.t3",
+			formatted:  "`target_db`.`t1` cross join `target_db`.`t2`, `target_db`.`t3`",
+			multiTable: true,
+		},
+		{
+			name:      "explicit join",
+			tables:    "source_db.t1 cross join source_db.t2",
+			formatted: "`target_db`.`t1` cross join `target_db`.`t2`",
+		},
+		{
+			name:      "parenthesized left join operand",
+			tables:    "(source_db.t1, source_db.t2) cross join source_db.t3",
+			formatted: "(`target_db`.`t1`, `target_db`.`t2`) cross join `target_db`.`t3`",
+		},
+		{
+			name:      "parenthesized single target expression",
+			tables:    "(source_db.t1, source_db.t2)",
+			formatted: "(`target_db`.`t1`, `target_db`.`t2`)",
+		},
+		{
+			name:       "parenthesized right comma operand",
+			tables:     "source_db.t1, (source_db.t2, source_db.t3)",
+			formatted:  "`target_db`.`t1`, (`target_db`.`t2`, `target_db`.`t3`)",
+			multiTable: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			query := "update " + tc.tables + " set t1.v = 1 returning t1.v"
+			rewritten, err := rewriteCloneSQLRoutineBody(ctx, query, "", "source_db", "target_db", 1, cloneStarlarkSQLLiteral)
+			require.NoError(t, err)
+			require.Contains(t, rewritten, "update "+tc.formatted+" set ")
+			statements, err := parsers.Parse(ctx, dialect.MYSQL, rewritten, 1)
+			require.NoError(t, err)
+			defer freeStatements(statements)
+			require.Len(t, statements, 1)
+			require.Equal(t, tc.multiTable, statements[0].(*tree.Update).MultiTable)
+		})
+	}
+}
+
 func TestRewriteCloneStarlarkSQLPreservesCastTypes(t *testing.T) {
 	ctx := context.Background()
 	for _, target := range []string{"signed int", "unsigned integer", "int", "integer unsigned", "bigint unsigned"} {

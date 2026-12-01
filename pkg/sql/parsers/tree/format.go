@@ -40,6 +40,7 @@ type FmtCtx struct {
 	// NO_BACKSLASH_ESCAPES.
 	modeIndependentStringLiterals bool
 	preserveBinaryHexLiterals     bool
+	preserveExecutableSyntax      bool
 	viewDefinition                bool
 	paramExprOffset               bool
 	detectDateTimeFormat          bool
@@ -149,6 +150,15 @@ func (ctx *FmtCtx) NoBackslashEscape() bool { return ctx.noBackslashEscape }
 func WithPreserveBinaryHexLiterals() FmtCtxOption {
 	return FmtCtxOption(func(ctx *FmtCtx) {
 		ctx.preserveBinaryHexLiterals = true
+	})
+}
+
+// WithPreserveExecutableSyntax retains SQL spellings that affect reparsing.
+// Display formatting also supplies implicit result column names and keeps its
+// existing spellings.
+func WithPreserveExecutableSyntax() FmtCtxOption {
+	return FmtCtxOption(func(ctx *FmtCtx) {
+		ctx.preserveExecutableSyntax = true
 	})
 }
 

@@ -2,6 +2,10 @@ drop database if exists db0;
 create database db0;
 use db0;
 
+-- @metacmp(true)
+select 'abc' regexp 'ABC', 'abc' not regexp 'ABC';
+-- @metacmp(true)
+select cast('10 ' as unsigned integer), cast('-10 ' as signed integer);
 create table s1(a int);
 insert into s1 select * from generate_series(1,5)g;
 
@@ -158,6 +162,11 @@ rows, err = mo.sql("describe db_join_clone_src.t1 b")
 out_answer = rows[0][0] if err == None and len(rows) == 1 else "ERR"
 $$;
 create procedure db_join_clone_src.p_export() language 'starlark' 'rows, err = mo.sql("select a, b from db_join_clone_src.t2 into outfile ''issue_29150_clone.csv'' fields terminated by ''|'' enclosed by '''' header ''false''")';
+create procedure db_join_clone_src.p_multi_update(out answer varchar(128)) language 'starlark'
+$$
+rows, err = mo.sql("update db_join_clone_src.t1, db_join_clone_src.t2 set t1.b = 7 returning t1.b")
+out_answer = "unexpected success" if err == None else err
+$$;
 create database db_join_clone_dst clone db_join_clone_src;
 call db_join_clone_src.p(@join_source);
 call db_join_clone_dst.p(@join_target);
@@ -171,6 +180,9 @@ select @sample_succeeded;
 call db_join_clone_src.p_describe(@describe_source);
 call db_join_clone_dst.p_describe(@describe_target);
 select concat(@describe_source, ':', @describe_target) as described_columns;
+call db_join_clone_src.p_multi_update(@update_source);
+call db_join_clone_dst.p_multi_update(@update_target);
+select @update_source, @update_target;
 select count(*) as preserved_export from mo_catalog.mo_stored_procedure where db = 'db_join_clone_dst' and name = 'p_export' and body like '%from `db_join_clone_dst`.`t2` into outfile ''issue_29150_clone.csv'' fields terminated by ''|'' enclosed by ''''%' and body like '%header ''false''%';
 drop database db_join_clone_dst;
 drop database db_join_clone_src;

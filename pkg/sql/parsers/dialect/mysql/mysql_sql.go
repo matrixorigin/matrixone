@@ -26078,7 +26078,7 @@ yydefault:
 		var yyLOCAL tree.TableExpr
 //line mysql_sql.y:8291
 		{
-			yyLOCAL = &tree.JoinTableExpr{Left: yyDollar[1].tableExprUnion(), Right: yyDollar[3].tableExprUnion(), JoinType: tree.JOIN_TYPE_CROSS}
+			yyLOCAL = &tree.JoinTableExpr{Left: yyDollar[1].tableExprUnion(), Right: yyDollar[3].tableExprUnion(), JoinType: tree.JOIN_TYPE_CROSS, Comma: true}
 		}
 		yyVAL.union = yyLOCAL
 	case 1173:

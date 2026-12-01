@@ -281,6 +281,10 @@ func (node *InternalType) Format(ctx *FmtCtx) {
 }
 
 func (node *InternalType) formatCastTarget(ctx *FmtCtx) {
+	if !ctx.preserveExecutableSyntax {
+		node.Format(ctx)
+		return
+	}
 	name := strings.ToLower(node.FamilyString)
 	if node.Oid == uint32(defines.MYSQL_TYPE_LONGLONG) && (name == "int" || name == "integer") {
 		// The SIGNED/UNSIGNED prefix selects a 64-bit cast. An INT or

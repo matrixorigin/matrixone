@@ -8289,7 +8289,7 @@ table_references:
     }
 |   table_references ',' escaped_table_reference
     {
-        $$ = &tree.JoinTableExpr{Left: $1, Right: $3, JoinType: tree.JOIN_TYPE_CROSS}
+        $$ = &tree.JoinTableExpr{Left: $1, Right: $3, JoinType: tree.JOIN_TYPE_CROSS, Comma: true}
     }
 
 escaped_table_reference:

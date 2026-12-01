@@ -272,9 +272,9 @@ func (op ComparisonOp) ToString() string {
 	case NOT_LIKE:
 		return "not like"
 	case REG_MATCH:
-		return "regexp"
+		return "reg_match"
 	case NOT_REG_MATCH:
-		return "not regexp"
+		return "not reg_match"
 	case IS_DISTINCT_FROM:
 		return "is distinct from"
 	case IS_NOT_DISTINCT_FROM:
@@ -314,7 +314,16 @@ func (node *ComparisonExpr) Format(ctx *FmtCtx) {
 		ctx.PrintExpr(node, node.Left, true)
 		ctx.WriteByte(' ')
 	}
-	ctx.WriteString(node.Op.ToString())
+	op := node.Op.ToString()
+	if ctx.preserveExecutableSyntax {
+		switch node.Op {
+		case REG_MATCH:
+			op = "regexp"
+		case NOT_REG_MATCH:
+			op = "not regexp"
+		}
+	}
+	ctx.WriteString(op)
 	if node.Op == MEMBER_OF {
 		ctx.WriteString(" (")
 		ctx.PrintExpr(node, node.Right, false)
@@ -2039,10 +2048,12 @@ func (s SampleExpr) Format(ctx *FmtCtx) {
 		if s.level == SampleUsingRow {
 			ctx.WriteString(", 'row'")
 		}
-	} else {
+	} else if ctx.preserveExecutableSyntax {
 		percent := strconv.FormatFloat(s.k, 'f', 2, 64)
 		ctx.WriteString(strings.TrimSuffix(percent, "0"))
 		ctx.WriteString(" percent")
+	} else {
+		ctx.WriteString(fmt.Sprintf("%.1f percent", s.k))
 	}
 	ctx.WriteByte(')')
 }

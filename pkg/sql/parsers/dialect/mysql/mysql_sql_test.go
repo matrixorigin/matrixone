@@ -3022,8 +3022,11 @@ var (
 			input:  "select CAST('10 ' as unsigned);",
 			output: "select cast(10  as unsigned)",
 		}, {
+			input:  "select 'abc' regexp 'ABC', 'abc' not regexp 'ABC';",
+			output: "select abc reg_match ABC, abc not reg_match ABC",
+		}, {
 			input:  "select CAST('10 ' as unsigned integer);",
-			output: "select cast(10  as unsigned integer)",
+			output: "select cast(10  as integer unsigned)",
 		}, {
 			// issue #25131: `cast(<col> as unsigned)` must render a stable
 			// target type. A preceding column reference must not leak into the

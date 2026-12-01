@@ -61,7 +61,11 @@ func (node *Update) Format(ctx *FmtCtx) {
 	}
 	if node.Tables != nil {
 		ctx.WriteByte(' ')
-		node.Tables.Format(ctx)
+		if ctx.preserveExecutableSyntax && !node.MultiTable && len(node.Tables) == 1 {
+			formatJoinOperand(ctx, node.Tables[0], false)
+		} else {
+			node.Tables.Format(ctx)
+		}
 	}
 	ctx.WriteString(" set")
 	if node.Exprs != nil {

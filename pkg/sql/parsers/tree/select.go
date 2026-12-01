@@ -1663,6 +1663,7 @@ var _ TableExpr = &Subquery{}
 type JoinTableExpr struct {
 	TableExpr
 	JoinType  string
+	Comma     bool // Parsed from a comma-separated table list.
 	Left      TableExpr
 	Right     TableExpr
 	Cond      JoinCond
@@ -1671,8 +1672,14 @@ type JoinTableExpr struct {
 }
 
 func (node *JoinTableExpr) Format(ctx *FmtCtx) {
-	if node.Left != nil {
+	if ctx.preserveExecutableSyntax && node.Comma {
 		node.Left.Format(ctx)
+		ctx.WriteString(", ")
+		formatJoinOperand(ctx, node.Right, false)
+		return
+	}
+	if node.Left != nil {
+		formatJoinOperand(ctx, node.Left, false)
 	}
 	if node.JoinType != "" && node.Right != nil {
 		ctx.WriteByte(' ')
@@ -1693,15 +1700,7 @@ func (node *JoinTableExpr) Format(ctx *FmtCtx) {
 	}
 	if node.Right != nil {
 		ctx.WriteByte(' ')
-		if join, nested := node.Right.(*JoinTableExpr); nested {
-			// The parser can omit the explicit parentheses in the AST and
-			// represent them by nesting the right operand. Keep that grouping.
-			ctx.WriteByte('(')
-			join.Format(ctx)
-			ctx.WriteByte(')')
-		} else {
-			node.Right.Format(ctx)
-		}
+		formatJoinOperand(ctx, node.Right, true)
 	}
 	if node.Cond != nil {
 		ctx.WriteByte(' ')
@@ -1711,6 +1710,19 @@ func (node *JoinTableExpr) Format(ctx *FmtCtx) {
 		ctx.WriteString(" tolerance ")
 		node.Tolerance.Format(ctx)
 	}
+}
+
+func formatJoinOperand(ctx *FmtCtx, operand TableExpr, right bool) {
+	// The parser can represent parentheses by nesting the operand. A comma
+	// list also needs grouping on the left of an explicit JOIN or APPLY.
+	join, nested := operand.(*JoinTableExpr)
+	if nested && (right || ctx.preserveExecutableSyntax && join.Comma) {
+		ctx.WriteByte('(')
+		join.Format(ctx)
+		ctx.WriteByte(')')
+		return
+	}
+	operand.Format(ctx)
 }
 
 func NewJoinTableExpr(jt string, l, r TableExpr, jc JoinCond) *JoinTableExpr {
@@ -1788,11 +1800,11 @@ type ApplyCond interface {
 }
 
 func (node *ApplyTableExpr) Format(ctx *FmtCtx) {
-	node.Left.Format(ctx)
+	formatJoinOperand(ctx, node.Left, false)
 	ctx.WriteByte(' ')
 	ctx.WriteString(strings.ToLower(node.ApplyType))
 	ctx.WriteByte(' ')
-	node.Right.Format(ctx)
+	formatJoinOperand(ctx, node.Right, false)
 }
 
 // the parenthesized TableExpr.
