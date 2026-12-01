@@ -1354,6 +1354,60 @@ func tableDumpFoldedStringSimilarity(want, candidate *planpb.Expr) int {
 	return tableDumpStringSimilarity(want, candidate, true)
 }
 
+func tableDumpLiteralDateMinutes(expr *planpb.Expr) []int64 {
+	if expr == nil || expr.GetLit() == nil {
+		return nil
+	}
+	literal, ok := expr.GetLit().Value.(*planpb.Literal_Sval)
+	if !ok {
+		return nil
+	}
+	value := literal.Sval
+	var minutes []int64
+	attempts := 0
+	for i := 0; i+16 <= len(value) && len(minutes) < 8 && attempts < 32; i++ {
+		if value[i+4] != '-' || value[i+7] != '-' ||
+			(value[i+10] != ' ' && value[i+10] != 'T') || value[i+13] != ':' {
+			continue
+		}
+		if i > 0 && value[i-1] >= '0' && value[i-1] <= '9' {
+			continue
+		}
+		layout := "2006-01-02 15:04"
+		if value[i+10] == 'T' {
+			layout = "2006-01-02T15:04"
+		}
+		attempts++
+		parsed, err := time.Parse(layout, value[i:i+16])
+		if err == nil {
+			minutes = append(minutes, parsed.Unix()/60)
+			i += 15
+		}
+	}
+	return minutes
+}
+
+// Numeric date/time text can suggest a fixed-offset witness even when other
+// parts of the folded result hide the creation locale at the sample zones.
+// Hints only change search order; the complete rebound expression must match.
+func tableDumpLiteralMinuteOffsets(wantMinutes []int64, candidate *planpb.Expr) []int {
+	candidateMinutes := tableDumpLiteralDateMinutes(candidate)
+	var offsets []int
+	seen := make(map[int]struct{})
+	for i := range min(len(wantMinutes), len(candidateMinutes)) {
+		delta := wantMinutes[i] - candidateMinutes[i]
+		if delta < tableDumpMinTimeZoneMinute || delta > tableDumpMaxTimeZoneMinute {
+			continue
+		}
+		offset := int(delta)
+		if _, found := seen[offset]; !found {
+			seen[offset] = struct{}{}
+			offsets = append(offsets, offset)
+		}
+	}
+	return offsets
+}
+
 // Try all cheap locale witnesses before any exhaustive timezone search. The bind
 // callback owns cancellation/budget checks and returns only fatal proof errors.
 func matchTableDumpSessions(want *planpb.Expr, zone *time.Location, locale string,
@@ -1488,6 +1542,41 @@ func matchTableDumpSessions(want *planpb.Expr, zone *time.Location, locale strin
 			if match(search, rebound) {
 				return true, nil
 			}
+		}
+	}
+	// Before exhausting one locale's full timezone inventory, try offsets
+	// implied by numeric date/time text in the complete folded result. A
+	// conditional locale expression can tie at every cheap sample zone while
+	// still exposing its creation offset in another formatted value.
+	if wantMinutes := tableDumpLiteralDateMinutes(want); len(wantMinutes) != 0 {
+		for _, sample := range sessions {
+			if !sample.dependency.timeZone || !sample.dependency.locale ||
+				sample.mode&tableDumpBindingLegacyJapaneseMonthAbbrev != 0 {
+				continue
+			}
+			utc, err := bind(sample, time.UTC, locale)
+			if err != nil {
+				return false, err
+			}
+			offsets := tableDumpLiteralMinuteOffsets(wantMinutes, utc)
+			for _, search := range sessions {
+				if !search.dependency.timeZone {
+					continue
+				}
+				for _, lc := range localesFor(search) {
+					for _, offset := range offsets {
+						tz := time.FixedZone("table dump literal witness", offset*60)
+						rebound, err := bind(search, tz, lc)
+						if err != nil {
+							return false, err
+						}
+						if match(search, rebound) {
+							return true, nil
+						}
+					}
+				}
+			}
+			break
 		}
 	}
 	for _, search := range sessions {
