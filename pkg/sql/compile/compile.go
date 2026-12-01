@@ -4218,47 +4218,125 @@ func (c *Compile) userLevelLockSideEffectsRunOnCoordinator(ss []*Scope) bool {
 }
 
 func nodeHasUserLevelLockFunction(node *plan.Node) bool {
-	if node == nil {
+	return nodeHasFunction(node, function.IsUserLevelLockFunctionID)
+}
+
+func hasUserLevelLockFunction(exprs []*plan.Expr) bool {
+	return exprsHaveFunction(exprs, function.IsUserLevelLockFunctionID)
+}
+
+func runtimeFilterSpecsHaveUserLevelLockFunction(specs []*plan.RuntimeFilterSpec) bool {
+	return runtimeFilterSpecsHaveFunction(specs, function.IsUserLevelLockFunctionID)
+}
+
+// IsReadOnlySelectPlan classifies the reachable, already bound statement,
+// including table/view expansion, without modifying plan cache entries.
+func IsReadOnlySelectPlan(p *plan.Plan) bool {
+	query := p.GetQuery()
+	if query == nil || query.StmtType != plan.Query_SELECT {
 		return false
 	}
-	if hasUserLevelLockFunction(node.ProjectList) ||
-		hasUserLevelLockFunction(node.OnList) ||
-		hasUserLevelLockFunction(node.FilterList) ||
-		hasUserLevelLockFunction(node.GroupBy) ||
-		hasUserLevelLockFunction(node.AggList) ||
-		hasUserLevelLockFunction(node.WinSpecList) ||
-		orderBySpecsHaveUserLevelLockFunction(node.OrderBy) ||
-		exprHasUserLevelLockFunction(node.Limit) ||
-		exprHasUserLevelLockFunction(node.Offset) ||
-		hasUserLevelLockFunction(node.TblFuncExprList) ||
-		hasUserLevelLockFunction(node.BlockFilterList) ||
-		runtimeFilterSpecsHaveUserLevelLockFunction(node.RuntimeFilterProbeList) ||
-		runtimeFilterSpecsHaveUserLevelLockFunction(node.RuntimeFilterBuildList) ||
-		exprHasUserLevelLockFunction(node.Interval) ||
-		exprHasUserLevelLockFunction(node.Sliding) ||
-		exprHasUserLevelLockFunction(node.Timestamp) ||
-		exprHasUserLevelLockFunction(node.WEnd) ||
-		hasUserLevelLockFunction(node.FillVal) ||
-		hasUserLevelLockFunction(node.OnUpdateExprs) {
+	var local [64]bool
+	seen := local[:]
+	if len(query.Nodes) > len(seen) {
+		seen = make([]bool, len(query.Nodes))
+	}
+	for _, root := range query.Steps {
+		if !isReadOnlySelectNode(query, root, seen) {
+			return false
+		}
+	}
+	return true
+}
+
+func isReadOnlySelectNode(query *plan.Query, nodeID int32, seen []bool) bool {
+	if seen[nodeID] {
 		return true
 	}
-	if node.IndexReaderParam != nil {
-		return orderBySpecsHaveUserLevelLockFunction(node.IndexReaderParam.OrderBy) ||
-			exprHasUserLevelLockFunction(node.IndexReaderParam.Limit)
+	seen[nodeID] = true
+	node := query.Nodes[nodeID]
+	switch node.NodeType {
+	case plan.Node_LOCK_OP, plan.Node_EXTERNAL_FUNCTION, plan.Node_INSERT, plan.Node_DELETE, plan.Node_MULTI_UPDATE:
+		return false
+	}
+	// A foreign SQL program or plugin can return rows after an external write.
+	if tree.HasKnownTableExecutionEffect(node.GetTableDef().GetTblFunc().GetName()) ||
+		node.GetExternScan().GetForeignScan().GetKind() == plan2.ForeignTVFKindSQL {
+		return false
+	}
+	if selectNodeHasEffects(node) {
+		return false
+	}
+	for _, child := range node.Children {
+		if !isReadOnlySelectNode(query, child, seen) {
+			return false
+		}
+	}
+	return true
+}
+
+func selectNodeHasEffects(node *plan.Node) bool {
+	matches := function.HasExecutionSideEffects
+	if nodeHasFunction(node, matches) || exprsHaveFunction(node.TimeWindowPartitionBy, matches) {
+		return true
+	}
+	if param := node.IndexReaderParam; param != nil {
+		if distance := param.DistRange; distance != nil &&
+			(exprHasFunction(distance.LowerBound, matches) || exprHasFunction(distance.UpperBound, matches)) {
+			return true
+		}
+	}
+	for _, col := range node.GetRowsetData().GetCols() {
+		for _, row := range col.GetData() {
+			if exprHasFunction(row.GetExpr(), matches) {
+				return true
+			}
+		}
 	}
 	return false
 }
 
-func hasUserLevelLockFunction(exprs []*plan.Expr) bool {
+func nodeHasFunction(node *plan.Node, matches func(int32) bool) bool {
+	if node == nil {
+		return false
+	}
+	if exprsHaveFunction(node.ProjectList, matches) ||
+		exprsHaveFunction(node.OnList, matches) ||
+		exprsHaveFunction(node.FilterList, matches) ||
+		exprsHaveFunction(node.GroupBy, matches) ||
+		exprsHaveFunction(node.AggList, matches) ||
+		exprsHaveFunction(node.WinSpecList, matches) ||
+		orderBySpecsHaveFunction(node.OrderBy, matches) ||
+		exprHasFunction(node.Limit, matches) ||
+		exprHasFunction(node.Offset, matches) ||
+		exprsHaveFunction(node.TblFuncExprList, matches) ||
+		exprsHaveFunction(node.BlockFilterList, matches) ||
+		runtimeFilterSpecsHaveFunction(node.RuntimeFilterProbeList, matches) ||
+		runtimeFilterSpecsHaveFunction(node.RuntimeFilterBuildList, matches) ||
+		exprHasFunction(node.Interval, matches) ||
+		exprHasFunction(node.Sliding, matches) ||
+		exprHasFunction(node.Timestamp, matches) ||
+		exprHasFunction(node.WEnd, matches) ||
+		exprsHaveFunction(node.FillVal, matches) ||
+		exprsHaveFunction(node.OnUpdateExprs, matches) {
+		return true
+	}
+	if param := node.IndexReaderParam; param != nil {
+		return orderBySpecsHaveFunction(param.OrderBy, matches) || exprHasFunction(param.Limit, matches)
+	}
+	return false
+}
+
+func exprsHaveFunction(exprs []*plan.Expr, matches func(int32) bool) bool {
 	for _, expr := range exprs {
-		if exprHasUserLevelLockFunction(expr) {
+		if exprHasFunction(expr, matches) {
 			return true
 		}
 	}
 	return false
 }
 
-func exprHasUserLevelLockFunction(expr *plan.Expr) bool {
+func exprHasFunction(expr *plan.Expr, matches func(int32) bool) bool {
 	if expr == nil {
 		return false
 	}
@@ -4269,55 +4347,57 @@ func exprHasUserLevelLockFunction(expr *plan.Expr) bool {
 		}
 		if e.F.Func != nil {
 			fid, _ := function.DecodeOverloadID(e.F.Func.Obj)
-			if function.IsUserLevelLockFunctionID(fid) {
+			if matches(fid) {
 				return true
 			}
 		}
-		return hasUserLevelLockFunction(e.F.Args)
+		return exprsHaveFunction(e.F.Args, matches)
 	case *plan.Expr_List:
 		if e.List == nil {
 			return false
 		}
-		return hasUserLevelLockFunction(e.List.List)
+		return exprsHaveFunction(e.List.List, matches)
 	case *plan.Expr_W:
-		return windowSpecHasUserLevelLockFunction(e.W)
+		return windowSpecHasFunction(e.W, matches)
+	case *plan.Expr_Sub:
+		return e.Sub != nil && exprHasFunction(e.Sub.Child, matches)
 	}
 	return false
 }
 
-func windowSpecHasUserLevelLockFunction(spec *plan.WindowSpec) bool {
+func windowSpecHasFunction(spec *plan.WindowSpec, matches func(int32) bool) bool {
 	if spec == nil {
 		return false
 	}
-	if exprHasUserLevelLockFunction(spec.WindowFunc) ||
-		hasUserLevelLockFunction(spec.PartitionBy) ||
-		orderBySpecsHaveUserLevelLockFunction(spec.OrderBy) {
+	if exprHasFunction(spec.WindowFunc, matches) ||
+		exprsHaveFunction(spec.PartitionBy, matches) ||
+		orderBySpecsHaveFunction(spec.OrderBy, matches) {
 		return true
 	}
 	frame := spec.Frame
 	return frame != nil &&
-		(frameBoundHasUserLevelLockFunction(frame.Start) ||
-			frameBoundHasUserLevelLockFunction(frame.End))
+		(frameBoundHasFunction(frame.Start, matches) ||
+			frameBoundHasFunction(frame.End, matches))
 }
 
-func frameBoundHasUserLevelLockFunction(bound *plan.FrameBound) bool {
-	return bound != nil && exprHasUserLevelLockFunction(bound.Val)
+func frameBoundHasFunction(bound *plan.FrameBound, matches func(int32) bool) bool {
+	return bound != nil && exprHasFunction(bound.Val, matches)
 }
 
-func orderBySpecsHaveUserLevelLockFunction(specs []*plan.OrderBySpec) bool {
+func orderBySpecsHaveFunction(specs []*plan.OrderBySpec, matches func(int32) bool) bool {
 	for _, spec := range specs {
-		if spec != nil && exprHasUserLevelLockFunction(spec.Expr) {
+		if spec != nil && exprHasFunction(spec.Expr, matches) {
 			return true
 		}
 	}
 	return false
 }
 
-func runtimeFilterSpecsHaveUserLevelLockFunction(specs []*plan.RuntimeFilterSpec) bool {
+func runtimeFilterSpecsHaveFunction(specs []*plan.RuntimeFilterSpec, matches func(int32) bool) bool {
 	for _, spec := range specs {
 		if spec != nil &&
-			(exprHasUserLevelLockFunction(spec.Expr) ||
-				exprHasUserLevelLockFunction(spec.BuildExpr)) {
+			(exprHasFunction(spec.Expr, matches) ||
+				exprHasFunction(spec.BuildExpr, matches)) {
 			return true
 		}
 	}

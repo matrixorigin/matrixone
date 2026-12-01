@@ -1899,7 +1899,7 @@ var supportedStringBuiltIns = []FuncNew{
 					return types.T_varchar.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInWasm().wasm
+					return wasm
 				},
 			},
 		},
@@ -1919,7 +1919,7 @@ var supportedStringBuiltIns = []FuncNew{
 					return types.T_varchar.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return newOpBuiltInWasm().tryWasm
+					return tryWasm
 				},
 			},
 		},
@@ -13057,6 +13057,22 @@ var supportedOthersBuiltIns = []FuncNew{
 				newOp: func() executeLogicOfOverload {
 					return builtInIsLegacyTemporaryTable
 				},
+			},
+		},
+	},
+
+	{
+		functionId: IVF_EXACT_PK_IN,
+		class:      plan.Function_INTERNAL,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    checkIvfExactPKIn,
+		Overloads: []overload{
+			{
+				overloadId: 0,
+				retType: func([]types.Type) types.Type {
+					return types.T_bool.ToType()
+				},
+				newOpWithFree: newIvfExactPKIn,
 			},
 		},
 	},

@@ -96,6 +96,40 @@ the existing SQL executor. Tenant CDC resolves source Datalinks with source
 authority. Asynchronous indexed Datalinks follow the remote-only source contract
 below; background work never reconstructs a foreground administrator grant.
 
+### Reads with a statement deadline
+
+Context-aware object streams and metadata requests use the statement context
+directly. A finite stream can use an available local worker for its disk-cache
+lookup. These lookups share one admission key. A miss releases the slot before
+the remote request. If cache admission is full, the stream goes straight to
+the origin through the normal read path.
+
+Local and blocking remote I/O each have a process limit of twice the initial
+GOMAXPROCS. One admission key can occupy at most half its pool. Local reads
+use the lexical file path, including the service root and object prefix where
+applicable. Relative and absolute spellings, symlinks, hard links, and mount
+aliases can yield distinct keys. Two stalled keys can fill a pool. Configured
+and dynamic remote stores share limits by endpoint authority. Other borrowed
+services use their registered name. Active reads retain admission through
+cleanup, even after their caller returns. Configured services remain owned by
+their registry. The caller records the worker's observed I/O statistics before
+returning.
+
+Document conversion and WASM compilation have their own worker capacity.
+Timed document reads reserve input capacity from fetch through conversion.
+For an initial GOMAXPROCS of P, there are P−1 shared input slots and two
+reservations in each of the local, blocking remote, and cooperative remote
+classes. A source can use one reservation in its class. AWS reads use the SDK's S3
+service authority resolved from the endpoint or region without the bucket
+prefix. After the read and close succeed, the request can take one of P
+converter slots. A canceled request
+releases its input when the worker that still owns it finishes.
+WASM fetches an image before taking a compiler slot, so a stalled fetch
+cannot occupy compiler capacity.
+The usual result limits apply with or without `max_execution_time`.
+The coordinator carries the statement-timeout scope alongside the remote
+pipeline's RPC deadline.
+
 ### Asynchronous Datalink source lifecycle
 
 An asynchronous consumer receives committed row values and source-tenant catalog

@@ -492,7 +492,7 @@ func TestHintedIndexAccessReturnsMetadataErrors(t *testing.T) {
 				ObjRef: &planpb.ObjectRef{ObjName: "t"}, BindingTags: []int32{tag},
 			}
 			idxColMap := make(map[[2]int32]*planpb.Expr)
-			_, _, _, err := builder.tryHintedIndexAccess(idxDef, scanNode, map[[2]int32]int{{tag, 1}: 1}, idxColMap)
+			_, _, err := builder.tryHintedIndexAccess(idxDef, scanNode, map[[2]int32]int{{tag, 1}: 1}, idxColMap)
 			require.Error(t, err)
 			require.Empty(t, builder.qry.Nodes)
 			require.Empty(t, idxColMap)
@@ -1602,7 +1602,7 @@ func TestForceIndexPrepassStopsAtQueryBlockBoundary(t *testing.T) {
 		OrderBy: []*planpb.OrderBySpec{{Expr: GetColExpr(typ, projectTag, 0)}},
 	}, outerCtx)
 
-	newID, err := builder.applyForceIndexHints(sortID, nil, map[[2]int32]int{}, map[[2]int32]*planpb.Expr{})
+	newID, err := builder.applyScanOrderingAndHints(sortID, map[[2]int32]int{}, map[[2]int32]*planpb.Expr{})
 	require.NoError(t, err)
 	require.Equal(t, sortID, newID)
 	require.Equal(t, aggID, builder.qry.Nodes[projectID].Children[0])
@@ -1823,15 +1823,7 @@ func planHasIndexJoin(p *Plan) bool {
 }
 
 func planHasSort(p *Plan) bool {
-	if p == nil || p.GetQuery() == nil {
-		return false
-	}
-	for _, node := range p.GetQuery().Nodes {
-		if node.NodeType == planpb.Node_SORT {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(reachableIndexOrderNodes(p), func(n *planpb.Node) bool { return n.NodeType == planpb.Node_SORT })
 }
 
 func TestTryIndexOnlyScan_RandomRangesNotRejected(t *testing.T) {

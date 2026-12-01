@@ -16,6 +16,7 @@ package plan
 
 import (
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -23,7 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestSplitFiltersByVectorIndexCoverageBooleanTreesAndDistance(t *testing.T) {
+func TestIvfFilterSerializationBooleanTreesAndDistance(t *testing.T) {
 	_, _, scanNode, _, _ := newIvfIncludeModeTestBuilder(t)
 	scanTag := scanNode.BindingTags[0]
 
@@ -95,7 +96,8 @@ func TestSplitFiltersByVectorIndexCoverageBooleanTreesAndDistance(t *testing.T) 
 		orPartial,
 		notPartial,
 	}
-	pushdown, remaining := splitFiltersByVectorIndexCoverage(filters, scanNode, []string{"title", "category"}, 1)
+	_, pushdown, remaining, err := serializeFiltersToSQL(filters, scanNode, []string{"title", "category"}, 1, time.UTC)
+	require.NoError(t, err)
 
 	require.Equal(t, []*Expr{idEq, titleEq, categoryEq, andCovered, orCovered, notCovered}, pushdown)
 	require.Equal(t, []*Expr{noteEq, crossRelTitleEq, distanceFilter, andPartial, orPartial, notPartial}, remaining)
@@ -134,7 +136,8 @@ func TestVectorIndexCoverageDoesNotTreatCompositePkHiddenColumnAsCovered(t *test
 		MakePlan2Int32ConstExprWithType(20),
 	)
 
-	pushdown, remaining := splitFiltersByVectorIndexCoverage([]*Expr{cpkeyEq, categoryEq}, compositeScan, []string{"title", "category"}, 1)
+	_, pushdown, remaining, err := serializeFiltersToSQL([]*Expr{cpkeyEq, categoryEq}, compositeScan, []string{"title", "category"}, 1, time.UTC)
+	require.NoError(t, err)
 	require.Equal(t, []*Expr{categoryEq}, pushdown)
 	require.Equal(t, []*Expr{cpkeyEq}, remaining)
 	require.False(t, canDoIndexOnlyScan(map[string]struct{}{catalog.CPrimaryKeyColName: {}}, tableDef, []string{"title", "category"}))

@@ -14,6 +14,8 @@
 
 package function
 
+import "github.com/matrixorigin/matrixone/pkg/defines"
+
 const (
 	Distinct     = 0x8000000000000000
 	DistinctMask = 0x7FFFFFFFFFFFFFFF
@@ -826,7 +828,9 @@ const (
 	// TODO: every one should put the new function id in front of this one if you want to make a new function.
 	CHECK_ASYNC_DATALINK_SOURCE = 599
 
-	FUNCTION_END_NUMBER = 638
+	IVF_EXACT_PK_IN = 638
+
+	FUNCTION_END_NUMBER = 639
 )
 
 // functionIdRegister is what function we have registered already.
@@ -834,6 +838,7 @@ var functionIdRegister = map[string]int32{
 	"_check_async_datalink_source": CHECK_ASYNC_DATALINK_SOURCE,
 	"_enum_display_to_index":       ENUM_DISPLAY_TO_INDEX,
 	"_first_row":                   FIRST_ROW,
+	defines.IvfExactPkInName:       IVF_EXACT_PK_IN,
 	// operators
 	"=":            EQUAL,
 	"<=>":          NULL_SAFE_EQUAL,

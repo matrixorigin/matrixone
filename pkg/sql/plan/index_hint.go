@@ -229,23 +229,9 @@ func filterIndexesByHintScope(indexes []*plan.IndexDef, scope indexHintScopeSet)
 	}
 	filtered := make([]*plan.IndexDef, 0, len(indexes))
 	for _, idx := range indexes {
-		if idx == nil {
-			continue
+		if idx != nil && indexAllowedByHintScope(idx.IndexName, scope) {
+			filtered = append(filtered, idx)
 		}
-		name := strings.ToLower(idx.IndexName)
-		if _, ignored := scope.ignore[name]; ignored {
-			continue
-		}
-		if scope.forceSpecified {
-			if _, ok := scope.force[name]; !ok {
-				continue
-			}
-		} else if scope.useSpecified {
-			if _, ok := scope.use[name]; !ok {
-				continue
-			}
-		}
-		filtered = append(filtered, idx)
 	}
 	return filtered
 }
@@ -258,16 +244,20 @@ func (builder *QueryBuilder) regularIndexScanAllowedByOrderHints(node *plan.Node
 	if hintSet == nil || hintSet.order.empty() {
 		return true
 	}
-	name := strings.ToLower(node.IndexScanInfo.IndexName)
-	if _, ignored := hintSet.order.ignore[name]; ignored {
+	return indexAllowedByHintScope(node.IndexScanInfo.IndexName, hintSet.order)
+}
+
+func indexAllowedByHintScope(indexName string, scope indexHintScopeSet) bool {
+	name := strings.ToLower(indexName)
+	if _, ignored := scope.ignore[name]; ignored {
 		return false
 	}
-	if hintSet.order.forceSpecified {
-		_, ok := hintSet.order.force[name]
+	if scope.forceSpecified {
+		_, ok := scope.force[name]
 		return ok
 	}
-	if hintSet.order.useSpecified {
-		_, ok := hintSet.order.use[name]
+	if scope.useSpecified {
+		_, ok := scope.use[name]
 		return ok
 	}
 	return true
