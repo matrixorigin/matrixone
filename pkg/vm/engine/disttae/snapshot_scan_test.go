@@ -494,15 +494,8 @@ func TestScanSnapshotWithCurrentRangesUsesRangePartitionState(t *testing.T) {
 
 	packer := types.NewPacker()
 	defer packer.Close()
-	pState.HandleRowsDelete(context.Background(), &api.Batch{
-		Attrs: []string{"rowid", "time"},
-		Vecs: []api.Vector{
-			mustVectorToProtoForMaterializedSnapshotTest(t, rowIDVec),
-			mustVectorToProtoForMaterializedSnapshotTest(t, tsVec),
-			mustVectorToProtoForMaterializedSnapshotTest(t, pkVec),
-			mustVectorToProtoForMaterializedSnapshotTest(t, tombstoneRowIDVec),
-		},
-	}, packer, mp)
+	pState.HandleRowsDelete(context.Background(),
+		mustMarshalVectors(rowIDVec, tsVec, pkVec, tombstoneRowIDVec), packer, mp)
 	relData := readutil.NewBlockListRelationData(
 		0,
 		readutil.WithPartitionState(pState),
