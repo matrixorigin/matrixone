@@ -48,6 +48,18 @@ commit;
 -- @session:id=1{
 select seq from ivf_pre_keys.sink order by seq;
 -- @session}
+-- More than one key chunk. The closest keys are excluded and row 8290 has no distance.
+create table bkeys(id varbinary(16) primary key, seq int, tag varchar(8), v vecf32(2));
+insert into bkeys
+select concat(unhex('00275C80FF'),cast(result as char)), result, if(result%2=0,null,'odd'),
+if(result=8290,null,cast(concat('[',result,',0]') as vecf32(2))) from generate_series(1,8300) g;
+create index vx using ivfflat on bkeys(v) lists=4 op_type 'vector_l2_ops' include(tag);
+select concat(seq,':',left(hex(id),10),':',coalesce(tag,'-')) as page_row
+from bkeys where seq between 100 and 8292
+order by l2_distance(v,'[8400,0]') limit 4 offset 7 by rank with option 'mode=pre';
+select count(*) as rows_found from (
+select seq from bkeys where seq<0 order by l2_distance(v,'[8400,0]') limit 4 by rank with option 'mode=pre'
+) as p;
 set time_zone = @old_zone;
 set enable_vector_prefilter_by_default = @old_pre;
 set probe_limit = @old_probe;
