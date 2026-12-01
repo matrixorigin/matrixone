@@ -30,6 +30,7 @@ import (
 	catalog2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	testutil2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/test/testutil"
 )
 
@@ -75,7 +76,7 @@ func TestCollectChangesSeedRangeDeliversInheritedDelete(t *testing.T) {
 
 	schema := catalog2.MockSchemaAll(3, 0)
 	schema.Name = tableName
-	bat := catalog2.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 	defer bat.Close()
 
 	_, _, err := disttaeEngine.CreateDatabaseAndTable(ctx, databaseName, tableName, schema)

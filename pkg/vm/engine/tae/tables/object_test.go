@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -41,6 +42,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index/indexwrapper"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables/updates"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -186,7 +188,7 @@ func TestAppendableUpgradeAfterSnapshotPublication(t *testing.T) {
 }
 
 func TestCompactAbortRowsRemapsDeletes(t *testing.T) {
-	bat := containers.MockBatch([]types.Type{types.T_int32.ToType()}, 6, -1, nil)
+	bat := testutils.MockBatch([]types.Type{types.T_int32.ToType()}, 6, -1, nil)
 	defer bat.Close()
 	// Rows 0, 1, 3, and 4 are aborted append holes. Row 2 is a committed row
 	// deleted by a tombstone; row 5 remains visible.
@@ -438,7 +440,6 @@ func TestApplyAppendLockedPadsMissingColumnsForUpgradedSchema(t *testing.T) {
 	}
 
 	bat := containers.BuildBatch(
-		oldSchema.AllNames(),
 		oldSchema.AllTypes(),
 		containers.Options{Allocator: common.DefaultAllocator},
 	)
@@ -460,7 +461,7 @@ func TestApplyAppendLockedPadsMissingColumnsForUpgradedSchema(t *testing.T) {
 	for _, vec := range mnode.data.Vecs {
 		require.Equal(t, bat.Length(), vec.Length())
 	}
-	addedVec := mnode.data.GetVectorByName("added_flag")
+	addedVec := mnode.data.Vecs[newSchema.GetColIdx("added_flag")]
 	require.Equal(t, bat.Length(), addedVec.Length())
 	for row := range bat.Length() {
 		require.True(t, addedVec.IsNull(uint64(row)))
@@ -502,7 +503,6 @@ func TestMemoryNodeRollbackHoleVisibilityAndWriteLayout(t *testing.T) {
 	mnode := &memoryNode{object: base, writeSchema: schema}
 
 	input := containers.BuildBatch(
-		schema.AllNames(),
 		schema.AllTypes(),
 		containers.Options{Allocator: common.DefaultAllocator},
 	)
@@ -535,7 +535,7 @@ func TestMemoryNodeRollbackHoleVisibilityAndWriteLayout(t *testing.T) {
 
 	ctx := context.Background()
 	end := types.BuildTS(4, 0)
-	denseBatches := make(map[uint32]*containers.BatchWithVersion)
+	denseBatches := make(map[uint32]*batch.BatchWithDeletes)
 	require.NoError(t, mnode.getDataWindowOnWriteSchema(ctx, denseBatches, types.TS{}, end, common.DefaultAllocator))
 	dense := denseBatches[schema.Version]
 	require.NotNil(t, dense)
@@ -543,7 +543,7 @@ func TestMemoryNodeRollbackHoleVisibilityAndWriteLayout(t *testing.T) {
 	require.Equal(t, 3, dense.Length(), "range readers only receive records with an append node")
 	require.Equal(t, int32(13), dense.Vecs[0].GetValue(2))
 
-	flushBatches := make(map[uint32]*containers.BatchWithVersion)
+	flushBatches := make(map[uint32]*batch.BatchWithDeletes)
 	err = mnode.getDataWindowOnWriteSchema(
 		WithPreservePhysicalRows(ctx),
 		flushBatches,
@@ -555,9 +555,9 @@ func TestMemoryNodeRollbackHoleVisibilityAndWriteLayout(t *testing.T) {
 	flushBatch := flushBatches[schema.Version]
 	require.NotNil(t, flushBatch)
 	defer flushBatch.Close()
-	require.Contains(t, flushBatch.Seqnums, uint16(objectio.SEQNUM_ABORT))
+	require.Len(t, flushBatch.Vecs, len(schema.ColDefs)+2, "the columns, commit timestamps and abort flags")
 	aborts := vector.MustFixedColWithTypeCheck[bool](
-		flushBatch.GetVectorByName(objectio.TombstoneAttr_Abort_Attr),
+		flushBatch.Vecs[len(schema.ColDefs)+1],
 	)
 	require.Equal(t, []bool{false, true, true, false}, aborts)
 	require.Equal(t, int32(13), flushBatch.Vecs[0].GetValue(3), "snapshot offsets must match the original object")
@@ -565,7 +565,7 @@ func TestMemoryNodeRollbackHoleVisibilityAndWriteLayout(t *testing.T) {
 	// During a rolling upgrade, the TN keeps the legacy layout and marks abort
 	// holes uncommitted so old readers hide them without shifting RowID offsets.
 	rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion10)
-	legacyBatches := make(map[uint32]*containers.BatchWithVersion)
+	legacyBatches := make(map[uint32]*batch.BatchWithDeletes)
 	err = mnode.getDataWindowOnWriteSchema(
 		WithPreservePhysicalRows(ctx),
 		legacyBatches,
@@ -577,12 +577,10 @@ func TestMemoryNodeRollbackHoleVisibilityAndWriteLayout(t *testing.T) {
 	legacyBatch := legacyBatches[schema.Version]
 	require.NotNil(t, legacyBatch)
 	defer legacyBatch.Close()
-	require.NotContains(t, legacyBatch.Seqnums, uint16(objectio.SEQNUM_ABORT))
-	require.NotContains(t, legacyBatch.Nameidx, objectio.TombstoneAttr_Abort_Attr)
-	require.Contains(t, legacyBatch.Seqnums, uint16(objectio.SEQNUM_COMMITTS))
+	require.Len(t, legacyBatch.Vecs, len(schema.ColDefs)+1, "no abort flags")
 	require.Equal(t, 4, legacyBatch.Length())
 	legacyCommitTS := vector.MustFixedColWithTypeCheck[types.TS](
-		legacyBatch.GetVectorByName(objectio.TombstoneAttr_CommitTs_Attr),
+		legacyBatch.Vecs[len(schema.ColDefs)],
 	)
 	require.Equal(t, types.BuildTS(1, 0), legacyCommitTS[0])
 	require.Equal(t, txnif.UncommitTS, legacyCommitTS[1])
@@ -591,7 +589,7 @@ func TestMemoryNodeRollbackHoleVisibilityAndWriteLayout(t *testing.T) {
 	require.Equal(t, types.BuildTS(4, 0), legacyCommitTS[3])
 	require.Equal(t, int32(13), legacyBatch.Vecs[0].GetValue(3))
 
-	var output *containers.Batch
+	var output *batch.BatchWithDeletes
 	err = mnode.Scan(
 		context.Background(),
 		&output,
@@ -760,8 +758,8 @@ func TestApplyAppendAtLockedOutOfOrder(t *testing.T) {
 			schema := catalog.MockSchema(2, 0)
 			schema.ColDefs[0].Type = tc.typ
 			mnode := &memoryNode{writeSchema: schema}
-			makeBatch := func(value any) *containers.Batch {
-				bat := containers.BuildBatch(schema.AllNames(), schema.AllTypes(), containers.Options{Allocator: common.DefaultAllocator})
+			makeBatch := func(value any) *batch.BatchWithDeletes {
+				bat := containers.BuildBatch(schema.AllTypes(), containers.Options{Allocator: common.DefaultAllocator})
 				t.Cleanup(bat.Close)
 				for i, vec := range bat.Vecs {
 					if i == 0 {
@@ -953,33 +951,46 @@ func TestReplayAppendPayloadPreservesLegacyLogicalID(t *testing.T) {
 			meta := catalog.MockObjectEntry(table, stats, false, nil, types.BuildTS(1, 0))
 			obj := newAObject(meta, nil, false)
 			t.Cleanup(func() { obj.node.Load().Unref() })
-			makeBatch := func(id uint64, logical any, includeLogical bool) *containers.Batch {
-				bat := containers.NewBatch()
+			schema := table.GetLastestSchema(false)
+			makeWAL := func(id uint64, logical any, includeLogical bool) (*batch.BatchWithDeletes, []string) {
+				attrs := []string{pkgcatalog.SystemRelAttr_ID}
+				bat := batch.NewBatchWithDeletes(0)
 				t.Cleanup(bat.Close)
 				ids := containers.MakeVector(types.T_uint64.ToType(), common.DefaultAllocator)
 				ids.MustAppendValue(id, false)
-				bat.AddVector(pkgcatalog.SystemRelAttr_ID, ids)
+				bat.AddVector(ids)
 				if includeLogical {
 					logicalIDs := containers.MakeVector(types.T_uint64.ToType(), common.DefaultAllocator)
 					logicalIDs.MustAppendValue(logical, logical == nil)
-					bat.AddVector(pkgcatalog.SystemRelAttr_LogicalID, logicalIDs)
+					bat.AddVector(logicalIDs)
+					attrs = append(attrs, pkgcatalog.SystemRelAttr_LogicalID)
 				}
-				return bat
+				return bat, attrs
+			}
+			makeBatch := func(id uint64, logical any, includeLogical bool) *batch.BatchWithDeletes {
+				bat, attrs := makeWAL(id, logical, includeLogical)
+				ordered, err := schemaOrder(bat, attrs, schema)
+				require.NoError(t, err)
+				return ordered
+			}
+			replay := func(offset uint32, id uint64, logical any, includeLogical bool) error {
+				bat, attrs := makeWAL(id, logical, includeLogical)
+				return obj.OnReplayAppendPayload(bat, attrs, offset)
 			}
 			n := obj.PinNode()
 			defer n.Unref()
 			// The existing append path is the compatibility control.
 			_, err := n.MustMNode().ApplyAppendLocked(makeBatch(11, nil, false))
 			require.NoError(t, err)
-			logical := n.MustMNode().data.GetVectorByName(pkgcatalog.SystemRelAttr_LogicalID)
+			logical := n.MustMNode().data.Vecs[schema.GetColIdx(pkgcatalog.SystemRelAttr_LogicalID)]
 			if tableID == pkgcatalog.MO_TABLES_ID {
 				require.Equal(t, uint64(11), logical.GetValue(0))
 			} else {
 				require.True(t, logical.IsNull(0))
 			}
 			// A later modern payload must survive an earlier legacy replay.
-			require.NoError(t, obj.OnReplayAppendPayload(makeBatch(9, uint64(90), true), 4))
-			require.NoError(t, obj.OnReplayAppendPayload(makeBatch(7, nil, false), 2))
+			require.NoError(t, replay(4, 9, uint64(90), true))
+			require.NoError(t, replay(2, 7, nil, false))
 			require.Equal(t, uint64(90), logical.GetValue(4))
 			if tableID == pkgcatalog.MO_TABLES_ID {
 				require.False(t, logical.IsNull(2), "legacy system-table replay must derive logical ID from rel_id")
@@ -1002,4 +1013,33 @@ func TestReplayAppendPayloadPreservesLegacyLogicalID(t *testing.T) {
 			require.Equal(t, 5, logical.Length())
 		})
 	}
+}
+
+func TestSchemaOrder(t *testing.T) {
+	schema := catalog.MockSchema(3, 0)
+	names := schema.Attrs()
+	mp := common.DefaultAllocator
+	bat := batch.NewBatchWithDeletes(2)
+	defer bat.Close()
+	for i := range 2 {
+		vec := containers.MakeVector(types.T_int32.ToType(), mp)
+		vec.MustAppendValue(int32(i), false)
+		bat.AddVector(vec)
+	}
+
+	// the columns of a WAL record in another order, one of them missing
+	ordered, err := schemaOrder(bat, []string{names[2], names[1]}, schema)
+	require.NoError(t, err)
+	require.Len(t, ordered.Vecs, len(schema.ColDefs))
+	require.Same(t, bat.Vecs[0], ordered.Vecs[2])
+	require.Same(t, bat.Vecs[1], ordered.Vecs[1])
+	require.False(t, hasColumn(ordered, 0))
+	require.True(t, hasColumn(ordered, 1))
+	require.False(t, hasColumn(ordered, 100))
+	require.Equal(t, 1, ordered.Length())
+
+	_, err = schemaOrder(bat, []string{names[0], "gone"}, schema)
+	require.ErrorContains(t, err, "gone")
+	_, err = schemaOrder(bat, names[:1], schema)
+	require.Error(t, err)
 }

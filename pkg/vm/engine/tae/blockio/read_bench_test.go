@@ -34,7 +34,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 const (
@@ -169,8 +168,8 @@ func (f *lateMaterializationBenchmarkFixture) read(late, all bool) (int, error) 
 		output.Vecs[i] = vector.NewVec(typ, mp)
 	}
 	defer output.Clean(mp)
-	cacheVectors := containers.NewVectors(len(f.columns) + 2)
-	defer cacheVectors.Free(mp)
+	var cacheBat batch.Batch
+	defer cacheBat.FreeColumns(mp)
 
 	filter := func(bat *batch.Batch, loaded []int) (engine.ReaderFilterResult, error) {
 		if all {
@@ -196,7 +195,7 @@ func (f *lateMaterializationBenchmarkFixture) read(late, all bool) (int, error) 
 		_, err := BlockDataReadWithFilter(
 			f.ctx, &f.info, f.ds, f.columns, f.colTypes, -1, timestamp.Timestamp{},
 			nil, nil, objectio.BlockReadFilter{}, nil, fileservice.Policy(0),
-			"ivfflat-include-benchmark", output, cacheVectors, mp, f.fs,
+			"ivfflat-include-benchmark", output, &cacheBat, mp, f.fs,
 			[]int{0}, &engine.ReaderFilterRequest{Apply: filter},
 		)
 		return output.RowCount(), err
@@ -204,7 +203,7 @@ func (f *lateMaterializationBenchmarkFixture) read(late, all bool) (int, error) 
 	err := BlockDataRead(
 		f.ctx, &f.info, f.ds, f.columns, f.colTypes, -1, timestamp.Timestamp{},
 		nil, nil, objectio.BlockReadFilter{}, nil, fileservice.Policy(0),
-		"ivfflat-include-benchmark", output, cacheVectors, mp, f.fs,
+		"ivfflat-include-benchmark", output, &cacheBat, mp, f.fs,
 	)
 	if err != nil {
 		return 0, err
@@ -461,8 +460,8 @@ func (f *vectorRangeTopNBenchmarkFixture) readFiltered(
 		output.Vecs[pos] = vector.NewVec(typ, mp)
 	}
 	defer output.Clean(mp)
-	cacheVectors := containers.NewVectors(len(f.columns) + 1)
-	defer cacheVectors.Free(mp)
+	var cacheBat batch.Batch
+	defer cacheBat.FreeColumns(mp)
 
 	filter := func(bat *batch.Batch, loaded []int) (engine.ReaderFilterResult, error) {
 		if selectEvery == 0 {
@@ -491,7 +490,7 @@ func (f *vectorRangeTopNBenchmarkFixture) readFiltered(
 	if storageSelection {
 		if err := blockDataReadWithFilter(
 			f.ctx, &f.info, nil, f.columns, f.columnTypes, 1, types.TS{},
-			f.storageRows, fileservice.Policy(0), output, cacheVectors, mp, f.fs,
+			f.storageRows, fileservice.Policy(0), output, &cacheBat, mp, f.fs,
 			[]int{0}, &engine.ReaderFilterRequest{Apply: filter}, pushedTop, nil,
 		); err != nil {
 			return err
@@ -500,7 +499,7 @@ func (f *vectorRangeTopNBenchmarkFixture) readFiltered(
 		if _, err := BlockDataReadWithFilter(
 			f.ctx, &f.info, f.ds, f.columns, f.columnTypes, 1, timestamp.Timestamp{},
 			nil, nil, objectio.BlockReadFilter{}, pushedTop, fileservice.Policy(0),
-			"ivfflat-filtered-topk-benchmark", output, cacheVectors, mp, f.fs,
+			"ivfflat-filtered-topk-benchmark", output, &cacheBat, mp, f.fs,
 			[]int{0}, &engine.ReaderFilterRequest{Apply: filter},
 		); err != nil {
 			return err
@@ -543,14 +542,14 @@ func (f *vectorRangeTopNBenchmarkFixture) read(storageTopK bool) (retErr error) 
 		output.Vecs[i] = vector.NewVec(typ, mp)
 	}
 	defer output.Clean(mp)
-	cacheVectors := containers.NewVectors(len(f.columns) + 1)
-	defer cacheVectors.Free(mp)
+	var cacheBat batch.Batch
+	defer cacheBat.FreeColumns(mp)
 
 	top := f.newTop()
 	if storageTopK {
 		if err := BlockDataReadInner(
 			f.ctx, &f.info, f.ds, f.columns, f.columnTypes, 1, types.TS{}, nil,
-			top, fileservice.Policy(0), output, cacheVectors, mp, f.fs,
+			top, fileservice.Policy(0), output, &cacheBat, mp, f.fs,
 		); err != nil {
 			return err
 		}
@@ -568,7 +567,7 @@ func (f *vectorRangeTopNBenchmarkFixture) read(storageTopK bool) (retErr error) 
 
 	if err := BlockDataReadInner(
 		f.ctx, &f.info, f.ds, f.columns, f.columnTypes, 1, types.TS{}, nil,
-		nil, fileservice.Policy(0), output, cacheVectors, mp, f.fs,
+		nil, fileservice.Policy(0), output, &cacheBat, mp, f.fs,
 	); err != nil {
 		return err
 	}

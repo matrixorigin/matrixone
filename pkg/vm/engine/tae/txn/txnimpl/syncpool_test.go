@@ -17,8 +17,8 @@ package txnimpl
 import (
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -27,7 +27,7 @@ import (
 // TestAppendCmd_MarshalBinary_WithSyncPool tests AppendCmd.MarshalBinary uses sync.Pool
 func TestAppendCmd_MarshalBinary_WithSyncPool(t *testing.T) {
 	// Create a simple batch
-	bat := containers.NewBatch()
+	bat := batch.NewBatchWithDeletes(0)
 	defer bat.Close()
 
 	// Create AppendCmd
@@ -48,7 +48,7 @@ func TestAppendCmd_MarshalBinary_WithSyncPool(t *testing.T) {
 // TestAppendCmd_MarshalBinaryWithBuffer tests AppendCmd.MarshalBinaryWithBuffer
 func TestAppendCmd_MarshalBinaryWithBuffer(t *testing.T) {
 	// Create a simple batch
-	bat := containers.NewBatch()
+	bat := batch.NewBatchWithDeletes(0)
 	defer bat.Close()
 
 	// Create AppendCmd

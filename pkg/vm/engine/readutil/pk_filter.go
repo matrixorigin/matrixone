@@ -29,7 +29,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"go.uber.org/zap"
 )
 
@@ -137,11 +136,11 @@ func ConstructBlockPKFilter(
 		if inner == nil {
 			return nil
 		}
-		return func(cacheVectors containers.Vectors, out *bitmap.Bitmap) {
+		return func(cacheVectors []*vector.Vector, out *bitmap.Bitmap) {
 			if len(cacheVectors) == 0 || cacheVectors[0].Length() == 0 {
 				return
 			}
-			inner(&cacheVectors[0], out)
+			inner(cacheVectors[0], out)
 		}
 	}
 
@@ -162,14 +161,14 @@ func ConstructBlockPKFilter(
 
 	// Case with a membership filter: wrap existing search func.
 
-	bfVec := func(cacheVectors containers.Vectors) (*vector.Vector, bool) {
+	bfVec := func(cacheVectors []*vector.Vector) (*vector.Vector, bool) {
 		if len(cacheVectors) == 0 || cacheVectors[0].Length() == 0 {
 			return nil, false
 		}
 		// Prefer optimized BF column when provided.
 		if len(cacheVectors) >= 2 {
 			if cacheVectors[1].Length() == 0 {
-				return &cacheVectors[0], true
+				return cacheVectors[0], true
 			}
 			if cacheVectors[1].Length() != cacheVectors[0].Length() {
 				// The secondary vector can be a different key domain (for example,
@@ -177,15 +176,15 @@ func ConstructBlockPKFilter(
 				// compound PK when that explicitly supplied vector is malformed.
 				return nil, false
 			}
-			return &cacheVectors[1], true
+			return cacheVectors[1], true
 		}
 		// Fallback to primary key column.
-		return &cacheVectors[0], true
+		return cacheVectors[0], true
 	}
 
 	// Pure BloomFilter searchFunc: directly filter entire column with BloomFilter.
 	// Uses cacheVectors[1] when available (optimization), otherwise falls back to cacheVectors[0].
-	bfOnlySearch := func(cacheVectors containers.Vectors, out *bitmap.Bitmap) {
+	bfOnlySearch := func(cacheVectors []*vector.Vector, out *bitmap.Bitmap) {
 		if len(cacheVectors) == 0 || cacheVectors[0].Length() == 0 {
 			return
 		}
@@ -213,12 +212,12 @@ func ConstructBlockPKFilter(
 		if inner == nil {
 			return bfOnlySearch
 		}
-		return func(cacheVectors containers.Vectors, out *bitmap.Bitmap) {
+		return func(cacheVectors []*vector.Vector, out *bitmap.Bitmap) {
 			if len(cacheVectors) == 0 || cacheVectors[0].Length() == 0 {
 				return
 			}
 
-			pkVec := &cacheVectors[0]
+			pkVec := cacheVectors[0]
 			rowCount := pkVec.Length()
 			inner(pkVec, out)
 			if out.IsEmpty() {

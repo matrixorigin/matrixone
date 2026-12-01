@@ -47,7 +47,7 @@ func TestOversizeWALAfterApplyAppendRollsBack(t *testing.T) {
 	tableEntry := rel.GetMeta().(*catalog.TableEntry)
 	require.NoError(t, setup.Commit(ctx))
 
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 	t.Cleanup(bat.Close)
 	appendRow := func(limit int) error {
 		txn, err := mgr.StartTxn(nil)

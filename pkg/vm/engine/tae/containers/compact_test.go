@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/stretchr/testify/require"
 )
@@ -29,11 +30,11 @@ func TestBatchCompactByDeletes(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		vec.MustAppendValue(int32(i), i == 4 || i == 5)
 	}
-	bat := NewBatch()
-	bat.AddVector("a", vec)
-	bat.Delete(1)
-	bat.Delete(5)
-	bat.Delete(9)
+	bat := batch.NewBatchWithDeletes(0)
+	bat.AddVector(vec)
+	bat.Delete(1, mp)
+	bat.Delete(5, mp)
+	bat.Delete(9, mp)
 
 	bat.Compact()
 	require.False(t, bat.HasDelete())

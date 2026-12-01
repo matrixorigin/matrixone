@@ -335,7 +335,7 @@ func (m *CheckpointMeta) String() string {
 }
 
 type CheckpointData struct {
-	bats [MaxIDX]*containers.Batch
+	bats [MaxIDX]*batch.BatchWithDeletes
 }
 
 func LoadBlkColumnsByMeta(
@@ -346,7 +346,7 @@ func LoadBlkColumnsByMeta(
 	id uint16,
 	reader *ioutil.BlockReader,
 	mp *mpool.MPool,
-) ([]*containers.Batch, error) {
+) ([]*batch.BatchWithDeletes, error) {
 	idxs := make([]uint16, len(colNames))
 	for i := range colNames {
 		idxs[i] = uint16(i)
@@ -363,10 +363,10 @@ func LoadBlkColumnsByMeta(
 	if err != nil {
 		return nil, err
 	}
-	bats := make([]*containers.Batch, 0)
+	bats := make([]*batch.BatchWithDeletes, 0)
 	for _, ioResult := range ioResults {
-		bat := containers.NewBatch()
-		for i, idx := range idxs {
+		bat := batch.NewBatchWithDeletes(0)
+		for i := range idxs {
 			pkgVec := ioResult.Vecs[i]
 			var vec containers.Vector
 			if pkgVec.Length() == 0 {
@@ -382,9 +382,7 @@ func LoadBlkColumnsByMeta(
 					return nil, err
 				}
 			}
-			bat.AddVector(colNames[idx], vec)
-			bat.Vecs[i] = vec
-
+			bat.AddVector(vec)
 		}
 		bats = append(bats, bat)
 	}
@@ -420,7 +418,7 @@ type ObjectInfoJson struct {
 	Tables []TableInfoJson `json:"tables,omitempty"`
 }
 
-func formatBatch(bat *containers.Batch) {
+func formatBatch(bat *batch.BatchWithDeletes) {
 	length := bat.Length()
 	if length == 0 {
 		for _, vec := range bat.Vecs {

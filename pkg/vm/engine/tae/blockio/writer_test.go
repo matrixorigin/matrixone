@@ -60,7 +60,7 @@ func TestWriter_WriteBlockAndZoneMap(t *testing.T) {
 			writer, _ := ioutil.NewBlockWriterNew(service, name, 0, nil, false)
 
 			schema := catalog.MockSchemaAll(13, 2)
-			bats := catalog.MockBatch(schema, 40000*2).Split(2)
+			bats := testutils.MockSchemaBatch(schema, 40000*2).Split(2)
 
 			_, err = writer.WriteBatch(containers.ToCNBatch(bats[0]))
 			assert.Nil(t, err)
@@ -159,9 +159,8 @@ func TestWriter_WriteBlockAfterAlter(t *testing.T) {
 				seqnums = append(seqnums, col.SeqNum)
 			}
 			t.Log(seqnums)
-			bats := containers.MockBatchWithAttrs(
+			bats := testutils.MockBatch(
 				schema.AllTypes(),
-				schema.AllNames(),
 				40000*2,
 				schema.GetSingleSortKey().Idx, nil).Split(2)
 
@@ -239,7 +238,7 @@ func TestWriter_WriteBlockAndBF(t *testing.T) {
 			writer, _ := ioutil.NewBlockWriterNew(service, name, 0, nil, false)
 
 			schema := catalog.MockSchemaAll(4, 2)
-			bat := catalog.MockBatch(schema, 100)
+			bat := testutils.MockSchemaBatch(schema, 100)
 			writer.SetPrimaryKey(2)
 			_, err = writer.WriteBatch(containers.ToCNBatch(bat))
 			assert.Nil(t, err)
