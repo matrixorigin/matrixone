@@ -373,6 +373,44 @@ func TestIrregularDeleteRuntimeFilterFinalizesAfterShufflePlacement(t *testing.T
 	})
 }
 
+func TestIrregularDeleteRuntimeFilterDropsLocalConsumerForDistributedIVF(t *testing.T) {
+	query := requiredIVFPlacementPlan()
+	// Put the exact filter on an INDEX-local scan. That scan may be scheduled
+	// locally while the surrounding scalar PRE still requires multiple CNs.
+	const tag int32 = 42
+	localScan := &planpb.Node{
+		NodeId: 5, NodeType: planpb.Node_TABLE_SCAN,
+		ObjRef: query.Nodes[0].ObjRef, TableDef: query.Nodes[0].TableDef,
+		ProjectList: query.Nodes[0].ProjectList, Stats: &planpb.Stats{},
+		RuntimeFilterProbeList: []*planpb.RuntimeFilterSpec{{Tag: tag}},
+	}
+	indexJoin := &planpb.Node{
+		NodeId: 6, NodeType: planpb.Node_JOIN, JoinType: planpb.Node_INDEX,
+		Children: []int32{0, 5}, OnList: query.Nodes[4].OnList,
+		ProjectList: query.Nodes[4].ProjectList, Stats: &planpb.Stats{},
+		RuntimeFilterBuildList: []*planpb.RuntimeFilterSpec{{Tag: tag}},
+	}
+	query.Nodes = append(query.Nodes, localScan, indexJoin)
+	query.Nodes[4].Children[0] = 6
+	localScan.Stats.ForceOneCN = true
+	_, _, localScans, eligible := RequiredIVFPlacement(query)
+	require.True(t, eligible)
+	require.Contains(t, localScans, int32(5))
+	require.Equal(t, ExecTypeAP_MULTICN, GetExecType(query, false, false))
+	localScan.Stats.ForceOneCN = false
+
+	builder := &QueryBuilder{qry: query, irregularDeleteRuntimeFilters: []irregularDeleteRuntimeFilter{
+		{scanID: 5, joinID: 6, tag: tag},
+	}}
+	builder.finalizeIrregularDeleteRuntimeFilters()
+
+	require.Empty(t, localScan.RuntimeFilterProbeList)
+	require.Len(t, indexJoin.RuntimeFilterBuildList, 1)
+	require.Equal(t, tag, indexJoin.RuntimeFilterBuildList[0].Tag)
+	require.Nil(t, indexJoin.RuntimeFilterBuildList[0].Expr)
+	require.False(t, localScan.Stats.ForceOneCN)
+}
+
 func TestScalarPredicateRuntimeFilterPreservesSinglePosition(t *testing.T) {
 	logicPlan, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, `
 		select n.n_name
