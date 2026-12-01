@@ -14280,6 +14280,12 @@ func (r replayCatalogSchemaOverride) Schema(tombstone bool) any {
 }
 
 func TestReplayAppendAfterCheckpointStringWidening(t *testing.T) {
+	t.Run("widen only", func(t *testing.T) { testReplayAppendAfterCheckpointStringWidening(t, false) })
+	t.Run("rename and widen", func(t *testing.T) { testReplayAppendAfterCheckpointStringWidening(t, true) })
+}
+
+func testReplayAppendAfterCheckpointStringWidening(t *testing.T, rename bool) {
+	t.Helper()
 	ctx := t.Context()
 	tae := testutil.NewTestEngine(ctx, ModuleName, t, config.WithLongScanAndCKPOpts(nil))
 	defer tae.Close()
@@ -14302,7 +14308,13 @@ func TestReplayAppendAfterCheckpointStringWidening(t *testing.T) {
 
 	// Like the CN's metadata-only ALTER, update the catalog while the
 	// running TN continues to build its append payload with the old width.
+	writer, oldRel := tae.GetRelation()
 	wide := schema.Clone()
+	name := "value"
+	if rename {
+		name = "renamed"
+		require.NoError(t, wide.ApplyAlterTable(api.NewRenameColumnReq(database.GetID(), oldRel.ID(), "value", name, 1)))
+	}
 	wide.ColDefs[1].Type.Width = 32
 	wide.Version++
 	ddl, rel := tae.GetRelation()
@@ -14319,9 +14331,8 @@ func TestReplayAppendAfterCheckpointStringWidening(t *testing.T) {
 	checkpointEnd, ddlCommit := checkpoint.GetEnd(), ddl.GetCommitTS()
 	require.True(t, checkpointEnd.GE(&ddlCommit), "the checkpoint must include the wider catalog schema")
 
-	insert := func(key int64, value string, expectedWidth int32) types.TS {
+	insert := func(txn txnif.AsyncTxn, rel handle.Relation, key int64, value string, expectedWidth int32) {
 		t.Helper()
-		txn, rel := tae.GetRelation()
 		typ := rel.Schema(false).(*catalog.Schema).ColDefs[1].Type
 		require.Equal(t, expectedWidth, typ.Width)
 		bat := containers.BuildBatch([]types.Type{keyType, typ}, containers.Options{Allocator: common.DefaultAllocator})
@@ -14330,16 +14341,21 @@ func TestReplayAppendAfterCheckpointStringWidening(t *testing.T) {
 		require.NoError(t, vector.AppendBytes(bat.Vecs[1], []byte(value), false, bat.Vecs[1].MPool()))
 		require.NoError(t, rel.Append(ctx, bat))
 		require.NoError(t, txn.Commit(ctx))
-		return txn.GetPrepareTS()
 	}
-	prepared := insert(1, "old", 8)
+	insert(writer, oldRel, 1, "old", 8)
+	started, prepared := writer.GetStartTS(), writer.GetPrepareTS()
+	require.True(t, started.LT(&checkpointEnd), "the checkpoint must supersede the writer schema")
 	require.True(t, prepared.GT(&checkpointEnd), "the append must follow the checkpoint")
 
 	tae.Restart(ctx)
 	read, recovered := tae.GetRelation()
 	require.False(t, testutil.GetOneBlockMeta(recovered).ObjectPersisted(), "the row must come from WAL replay")
 	require.NoError(t, read.Commit(ctx))
-	insert(2, "wider than eight", 32)
+	newWriter, newRel := tae.GetRelation()
+	current := newRel.Schema(false).(*catalog.Schema)
+	require.Equal(t, name, current.ColDefs[1].Name)
+	require.Nil(t, testutil.GetOneBlockMeta(newRel).GetTable().GetVersionSchema(schema.Version))
+	insert(newWriter, newRel, 2, "wider than eight", 32)
 	read, recovered = tae.GetRelation()
 	for i, expected := range []string{"old", "wider than eight"} {
 		id, row, err := recovered.GetByFilter(ctx, handle.NewEQFilter(int64(i+1)))
