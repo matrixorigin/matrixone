@@ -141,7 +141,7 @@ jobs:
       contents: read
       actions: write
     # Updating this pin on main rolls out Coverage to eligible main and 4.2-dev PRs together.
-    uses: matrixorigin/CI/.github/workflows/coverage-ut.yaml@698aa00ac8c76383579a9d3bc8c25e476bfb6628
+    uses: matrixorigin/CI/.github/workflows/coverage-ut.yaml@a9febfa99e97f82b25c67064f379ebb1769df134
     with:
       bvt_generation: ${{ needs.preflight.outputs.generation }}
       enable_4_2_dev: ${{ github.base_ref == '4.2-dev' }}
@@ -208,7 +208,7 @@ jobs:
       contents: read
       pull-requests: read
       actions: read
-    uses: matrixorigin/CI/.github/workflows/coverage-merge.yaml@698aa00ac8c76383579a9d3bc8c25e476bfb6628
+    uses: matrixorigin/CI/.github/workflows/coverage-merge.yaml@a9febfa99e97f82b25c67064f379ebb1769df134
     with:
       prerequisites_ready: ${{ needs.preflight.result == 'success' && needs.matrixone-ut-coverage.result == 'success' && needs.matrixone-ut-coverage.outputs.coverage_ready == 'true' && needs.matrixone-compose-ci.result == 'success' && needs.matrixone-standalone-ci.result == 'success' }}
       expected_bvt_generation: ${{ needs.preflight.outputs.generation }}
