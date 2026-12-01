@@ -21,6 +21,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -140,12 +141,12 @@ func TestCombinedTxnTable_CollectChanges(t *testing.T) {
 		types.TS{},
 		types.TS{},
 		false,
-		&mpool.MPool{},
+		mpool.MustNewZero(),
 	)
 	assert.NoError(t, err)
 	assert.NotNil(t, handle)
 
-	data, tombstone, hint, err := handle.Next(context.Background(), &mpool.MPool{})
+	data, tombstone, hint, err := handle.Next(context.Background(), mpool.MustNewZero())
 	assert.NoError(t, err)
 	assert.Nil(t, data)
 	assert.Nil(t, tombstone)
@@ -355,7 +356,7 @@ func TestCombinedChangesHandle_NextCloseErrorClosesRemainingHandles(t *testing.T
 	second := &mockChangesHandle{}
 	handle := &combinedChangesHandle{handles: []engine.ChangesHandle{first, second}}
 
-	data, tombstone, _, err := handle.Next(context.Background(), &mpool.MPool{})
+	data, tombstone, _, err := handle.Next(context.Background(), mpool.MustNewZero())
 	assert.ErrorIs(t, err, errFirst)
 	assert.Nil(t, data)
 	assert.Nil(t, tombstone)
@@ -858,7 +859,7 @@ func TestCombinedTxnTable_Write(t *testing.T) {
 	table := newMockCombinedTxnTable()
 
 	assert.PanicsWithValue(t, "BUG: cannot write data to partition primary table", func() {
-		table.Write(context.Background(), &batch.Batch{})
+		table.Write(context.Background(), &batch.Batch{}, nil)
 	})
 }
 
@@ -866,7 +867,7 @@ func TestCombinedTxnTable_Delete(t *testing.T) {
 	table := newMockCombinedTxnTable()
 
 	assert.PanicsWithValue(t, "BUG: cannot delete data to partition primary table", func() {
-		table.Delete(context.Background(), &batch.Batch{}, "")
+		table.Delete(context.Background(), &batch.Batch{}, nil, "")
 	})
 }
 
@@ -1799,7 +1800,8 @@ func (c *relationStatsContext) StatsWithTableDef(*plan.ObjectRef, *plan.TableDef
 	return c.observed, nil
 }
 
-func (c *relationStatsContext) Resolve(string, string, *plan.Snapshot) (*plan.ObjectRef, *plan.TableDef, error) {
+func (c *relationStatsContext) Resolve(_ string, _ string, _ *plan.Snapshot, borrowOutput *splan.TableResolution) (*plan.ObjectRef, *plan.TableDef, error) {
+	borrowOutput.Reset()
 	return &plan.ObjectRef{Obj: 42, ObjName: "t"}, &plan.TableDef{TblId: 42, Name: "t", Cols: []*plan.ColDef{{Name: "v", Typ: plan.Type{Id: int32(types.T_int64)}}}, Name2ColIndex: map[string]int32{"v": 0}}, nil
 }
 
@@ -1810,7 +1812,7 @@ func assertRelationScanWidth(t *testing.T, observed *statsinfo.StatsInfo, want f
 	stmt, err := mysql.ParseOne(t.Context(), "select v from t where v > 0", 1)
 	require.NoError(t, err)
 	defer stmt.Free()
-	built, err := splan.BuildPlan(ctx, stmt, false)
+	built, err := splan.BuildPlan(ctx, stmt, false, nil)
 	require.NoError(t, err)
 	for _, node := range built.GetQuery().Nodes {
 		if node.NodeType == plan.Node_TABLE_SCAN {
@@ -2085,9 +2087,8 @@ func newChangesTestBatch(t testing.TB, mp *mpool.MPool, values []int64, timestam
 	t.Helper()
 	require.Len(t, values, len(timestamps))
 	bat := batch.NewWithSize(2)
-	bat.Attrs = []string{"value", "commit_ts"}
-	bat.Vecs[0] = vector.NewVec(types.T_int64.ToType())
-	bat.Vecs[1] = vector.NewVec(types.T_TS.ToType())
+	bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
+	bat.Vecs[1] = vector.NewVec(types.T_TS.ToType(), mp)
 	for i, value := range values {
 		require.NoError(t, vector.AppendFixed(bat.Vecs[0], value, false, mp))
 		require.NoError(t, vector.AppendFixed(bat.Vecs[1], timestamps[i], false, mp))
@@ -2143,12 +2144,11 @@ func (m *mockTombstoner) UnmarshalBinary(buf []byte) error {
 func (m *mockTombstoner) PrefetchTombstones(ctx context.Context, srvId string, fs fileservice.FileService, bid []objectio.Blockid) {
 }
 
-func (m *mockTombstoner) ApplyInMemTombstones(bid *types.Blockid, rowsOffset []int64, deleted *objectio.Bitmap) (left []int64) {
-	return rowsOffset
+func (m *mockTombstoner) ApplyInMemTombstones(bid *types.Blockid, rows *bitmap.Bitmap, deleted *objectio.Bitmap) {
 }
 
-func (m *mockTombstoner) ApplyPersistedTombstones(ctx context.Context, fs fileservice.FileService, snapshot *types.TS, bid *types.Blockid, rowsOffset []int64, deletedMask *objectio.Bitmap) (left []int64, err error) {
-	return rowsOffset, nil
+func (m *mockTombstoner) ApplyPersistedTombstones(ctx context.Context, fs fileservice.FileService, snapshot *types.TS, bid *types.Blockid, rows *bitmap.Bitmap, deletedMask *objectio.Bitmap) error {
+	return nil
 }
 
 func (m *mockTombstoner) Merge(other engine.Tombstoner) error {
@@ -2270,6 +2270,10 @@ func (m *mockRelation) CollectObjectList(ctx context.Context, from, to types.TS,
 	return nil
 }
 
+func (m *mockRelation) VisibleObjectCount(ctx context.Context) (int, error) {
+	return 0, nil
+}
+
 func (m *mockRelation) ApproxObjectsNum(ctx context.Context) int {
 	if m.approxObjectsNumFunc != nil {
 		return m.approxObjectsNumFunc(ctx)
@@ -2352,11 +2356,11 @@ func (m *mockRelation) PrimaryKeysMayBeModified(ctx context.Context, from types.
 	return false, nil
 }
 
-func (m *mockRelation) Write(ctx context.Context, bat *batch.Batch) error {
+func (m *mockRelation) Write(ctx context.Context, bat *batch.Batch, attrs []string) error {
 	return nil
 }
 
-func (m *mockRelation) Delete(ctx context.Context, bat *batch.Batch, s string) error {
+func (m *mockRelation) Delete(ctx context.Context, bat *batch.Batch, attrs []string, s string) error {
 	return nil
 }
 

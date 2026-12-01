@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/remaplist"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
@@ -64,9 +65,6 @@ func (ctr *container) dropSpillScratchBuffers() {
 	}
 	ctr.spillHashValues = nil
 	ctr.spillBucketRowIds = nil
-	for i := range ctr.spillBucketCounts {
-		ctr.spillBucketCounts[i] = 0
-	}
 	for i := range ctr.spillBucketOffsets {
 		ctr.spillBucketOffsets[i] = 0
 	}
@@ -127,7 +125,7 @@ func marshalSpillRecordAccounted(
 	}
 	cnt := int64(bat.RowCount())
 	buf.Reset()
-	batchSize, err := bat.MarshalBinaryWithGroupingSize()
+	batchSize, err := bat.MarshalFramedSize()
 	if err != nil || batchSize > math.MaxInt-24 {
 		if err != nil {
 			return 0, err
@@ -145,7 +143,7 @@ func marshalSpillRecordAccounted(
 		return 0, err
 	}
 	batchStart := buf.Len()
-	if err := bat.MarshalBinaryWithGroupingTo(buf); err != nil {
+	if err := bat.MarshalFramedTo(buf); err != nil {
 		return 0, err
 	}
 	serializedSize := int64(buf.Len() - batchStart)
@@ -319,6 +317,10 @@ func (ctr *container) spillBatchBounded(proc *process.Process, bat *batch.Batch,
 		return mpool.ErrAllocationAccountInvalid
 	}
 	ctr.spillAllocationMP = proc.Mp()
+	selectedMP, err := ctr.spillBatchAllocation.MP(proc.Mp())
+	if err != nil {
+		return err
+	}
 	if !sourceAlreadyCharged {
 		externalBytes := bat.Allocated()
 		if size := bat.Size(); size > externalBytes {
@@ -334,7 +336,6 @@ func (ctr *container) spillBatchBounded(proc *process.Process, bat *batch.Batch,
 	if !keycodec.ValidVectors(bat.Vecs, rows) {
 		return process.ErrExecutionResourceInvalid
 	}
-	var err error
 
 	if cap(ctr.spillKeyVecs) < len(executors) {
 		ctr.spillKeyVecs = make([]*vector.Vector, len(executors))
@@ -365,7 +366,7 @@ func (ctr *container) spillBatchBounded(proc *process.Process, bat *batch.Batch,
 	var selected *batch.Batch
 	defer func() {
 		if selected != nil {
-			selected.Clean(proc.Mp())
+			selected.Clean(selectedMP)
 		}
 		for i := range ctr.spillKeyVecs {
 			ctr.spillKeyVecs[i] = nil
@@ -403,27 +404,15 @@ func (ctr *container) spillBatchBounded(proc *process.Process, bat *batch.Batch,
 	if err := checkHashBuildCanceled(proc); err != nil {
 		return err
 	}
-	counts := ctr.spillBucketCounts[:]
-	for i := range counts {
-		counts[i] = 0
-	}
-	for _, hash := range hashes {
-		counts[int(hash&(spillNumBuckets-1))]++
+	// Replace each hash with its bucket (the low bits) and split the rows with
+	// the shared counting sort. The offsets stay stable while each bucket is
+	// materialized.
+	for i, hash := range hashes {
+		hashes[i] = hash & (spillNumBuckets - 1)
 	}
 	offsets := ctr.spillBucketOffsets[:]
-	offsets[0] = 0
-	for bucket := 0; bucket < spillNumBuckets; bucket++ {
-		offsets[bucket+1] = offsets[bucket] + counts[bucket]
-	}
-	// Reuse counts as write cursors only through a stack-local copy. The
-	// original prefix offsets remain stable while each bucket is materialized.
-	var writePos [spillNumBuckets]int32
-	copy(writePos[:], offsets[:spillNumBuckets])
-	for row, hash := range hashes {
-		bucket := int(hash & (spillNumBuckets - 1))
-		pos := writePos[bucket]
-		ctr.spillBucketRowIds[pos] = int32(row)
-		writePos[bucket] = pos + 1
+	if err := remaplist.SplitBuckets(hashes, ctr.spillBucketRowIds, offsets); err != nil {
+		return err
 	}
 
 	for bucket := 0; bucket < spillNumBuckets; bucket++ {
@@ -435,24 +424,12 @@ func (ctr *container) spillBatchBounded(proc *process.Process, bat *batch.Batch,
 			continue
 		}
 		if selected == nil {
-			selected = batch.NewOffHeapWithSize(len(bat.Vecs))
-			if err := selected.SetAllocationAccount(
-				ctr.spillBatchAllocation,
-			); err != nil {
-				return err
-			}
+			selected = batch.NewWithSize(len(bat.Vecs))
 			for i, vec := range bat.Vecs {
 				if vec == nil {
 					return process.ErrExecutionResourceInvalid
 				}
-				selected.Vecs[i], err =
-					vector.NewOffHeapVecWithTypeAndAllocation(
-						*vec.GetType(),
-						ctr.spillBatchAllocation,
-					)
-				if err != nil {
-					return err
-				}
+				selected.Vecs[i] = vector.NewVec(*vec.GetType(), selectedMP)
 			}
 		}
 		cursor := start
@@ -469,10 +446,10 @@ func (ctr *container) spillBatchBounded(proc *process.Process, bat *batch.Batch,
 						spillErr = process.ErrExecutionResourceInvalid
 						break
 					}
-					if spillErr = selected.Vecs[i].PreExtend(n, proc.Mp()); spillErr != nil {
+					if spillErr = selected.Vecs[i].PreExtend(n, selectedMP); spillErr != nil {
 						break
 					}
-					if spillErr = selected.Vecs[i].UnionInt32(vec, sels, proc.Mp()); spillErr != nil {
+					if spillErr = selected.Vecs[i].Union(vec, sels, selectedMP); spillErr != nil {
 						break
 					}
 				}
@@ -498,7 +475,7 @@ func (ctr *container) spillBatchBounded(proc *process.Process, bat *batch.Batch,
 					return err
 				}
 				if n > 1 {
-					attemptEnd = cursor + int32((n+1)/2)
+					attemptEnd = cursor + int64((n+1)/2)
 					analyzer.GetOpStats().AddExtraStat(
 						"HashBuildSpillBatchReductions",
 						1,
@@ -656,9 +633,7 @@ func (ctr *container) spillBatchWithPressure(
 		current := bat
 		if start != 0 || end != rows {
 			var err error
-			current, err = bat.WindowWithAllocation(
-				start, end, proc.Mp(), ctr.spillBatchAllocation,
-			)
+			current, err = bat.Window(start, end)
 			if err != nil {
 				return err
 			}
@@ -672,7 +647,7 @@ func (ctr *container) spillBatchWithPressure(
 			sourceAlreadyCharged,
 		)
 		if current != bat {
-			current.Clean(proc.Mp())
+			current.FreeWindow()
 		}
 		if err == nil {
 			start = end
@@ -999,15 +974,9 @@ func (hashBuild *HashBuild) shouldSpillBeforeRetain(
 		} else {
 			predicted += uint64(inputBatchSize)
 		}
-		// Each retained batch passed through this ingress once. Inspect only the
-		// new input, including the threshold-crossing batch, instead of rescanning
-		// the entire growing build relation on every admission decision.
-		if ctr.hashmapBuilder.keyWidth <= 8 && !ctr.autoSpillHasGrouping {
-			ctr.autoSpillHasGrouping = ctr.hashmapBuilder.hasGroupingKeyInBatches([]*batch.Batch{input})
-		}
 		mapBytes, err := estimatedHashMapBytes(
 			int64(ctr.hashmapBuilder.InputBatchRowCount),
-			ctr.hashmapBuilder.keyWidth <= 8 && !ctr.autoSpillHasGrouping,
+			ctr.hashmapBuilder.keyWidth <= 8,
 		)
 		if err != nil {
 			return false, err

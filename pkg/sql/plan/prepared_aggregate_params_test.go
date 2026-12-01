@@ -881,14 +881,12 @@ func TestPreparedNtileParameter(t *testing.T) {
 			t.Cleanup(stmt.Free)
 			mock := NewMockOptimizer(false, newPlanTestProcess(t))
 			proc := mock.ctxt.GetProcess()
-			params := vector.NewVec(types.T_text.ToType())
+			params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 			t.Cleanup(func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) })
 			require.NoError(t, vector.AppendBytes(params, []byte("2"), false, proc.Mp()))
 			proc.SetPrepareParams(params)
 			sourceType := source.ToType()
-			bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt,
-				[]PreparedSourceBinding{{Position: 0, Type: sourceType}},
-				[]any{ParamValue{Value: "2", SourceType: sourceType, HasSourceType: true, IsBinaryProtocol: true}})
+			bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt, []PreparedSourceBinding{{Position: 0, Type: sourceType}}, []any{ParamValue{Value: "2", SourceType: sourceType, HasSourceType: true, IsBinaryProtocol: true}})
 			require.NoError(t, err)
 			var argument *planpb.Expr
 			require.NoError(t, planpb.VisitExpressionsInOwner(bound.Plan, func(root *planpb.Expr) error {
@@ -935,9 +933,9 @@ func TestPreparedLagLeadOffsetParameter(t *testing.T) {
 				int64(1),
 				false,
 				true,
-				ParamValue{Value: "0", PrepareParamKind: vector.PrepareParamBoolean},
-				ParamValue{Value: "1", PrepareParamKind: vector.PrepareParamBoolean},
-				ParamValue{Value: "9223372036854775807", PrepareParamKind: vector.PrepareParamInteger},
+				sqlBoolParam(false),
+				sqlBoolParam(true),
+				sqlIntParam(9223372036854775807),
 			} {
 				filled, err := FillValuesOfParamsInPlan(context.Background(), prepare.Plan, []any{valid})
 				require.NoError(t, err)
@@ -949,10 +947,10 @@ func TestPreparedLagLeadOffsetParameter(t *testing.T) {
 				int64(-1),
 				nil,
 				float64(-1.5),
-				ParamValue{Value: "-1", PrepareParamKind: vector.PrepareParamInteger},
-				ParamValue{Value: "-1.5", PrepareParamKind: vector.PrepareParamFloat},
-				ParamValue{Value: "-1.5", PrepareParamKind: vector.PrepareParamDecimal},
-				ParamValue{Value: "2", PrepareParamKind: vector.PrepareParamBoolean},
+				sqlIntParam(-1),
+				sqlFloatParam(-1.5),
+				ParamValue{Value: "-1.5", SourceType: decimalParamType("-1.5"), HasSourceType: true},
+				ParamValue{Value: "2", SourceType: types.T_bool.ToType(), HasSourceType: true},
 			} {
 				_, err := FillValuesOfParamsInPlan(context.Background(), prepare.Plan, []any{invalid})
 				require.Error(t, err)
@@ -1112,4 +1110,44 @@ func TestWindowExpressionKeysRetainParameterOffsets(t *testing.T) {
 	second := testWindowFuncExpr("min", tree.FUNC_TYPE_DEFAULT, windowSpec(), testScalarFuncExpr("abs", tree.NewParamExpr(1)))
 
 	require.NotEqual(t, windowExprAstKey(first), windowExprAstKey(second))
+}
+
+// TestPreparedQuantileExactWeightedParameters covers the flat three-argument
+// weighted percentile through the plan binder: the prepared level forces the
+// per-EXECUTE physical aggregate rebuild exactly as the ordered-set
+// percentiles do, a literal level does not, and the binder enforces the
+// level-must-be-configuration and three-argument contracts.
+func TestPreparedQuantileExactWeightedParameters(t *testing.T) {
+	t.Run("prepared level forces a fresh physical aggregate", func(t *testing.T) {
+		prepare := buildPreparedAggregatePlan(t,
+			"select quantileExactWeighted(n_nationkey, n_regionkey, ?) from nation")
+		require.Equal(t, []int32{0}, preparedParamPositions(prepare))
+		require.True(t, PreparedPlanHasPercentileParams(prepare.Plan))
+		fn := findAggregateByName(prepare.Plan.GetQuery(), NameQuantileExactWeighted)
+		require.NotNil(t, fn)
+		require.Len(t, fn.Args, 3)
+	})
+
+	t.Run("literal level keeps the plan cacheable", func(t *testing.T) {
+		prepare := buildPreparedAggregatePlan(t,
+			"select quantileExactWeighted(n_nationkey, n_regionkey, 0.25) from nation")
+		require.False(t, PreparedPlanHasPercentileParams(prepare.Plan))
+		fn := findAggregateByName(prepare.Plan.GetQuery(), NameQuantileExactWeighted)
+		require.NotNil(t, fn)
+		require.Len(t, fn.Args, 3)
+	})
+
+	t.Run("the level argument must be configuration", func(t *testing.T) {
+		_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+			"select quantileExactWeighted(n_nationkey, n_regionkey, n_regionkey) from nation")
+		require.ErrorContains(t, err,
+			"level argument of quantileexactweighted must be a non-null constant or parameter")
+	})
+
+	t.Run("three arguments are required", func(t *testing.T) {
+		_, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+			"select quantileExactWeighted(n_nationkey, n_regionkey) from nation")
+		require.ErrorContains(t, err,
+			"quantileexactweighted requires a value, a weight, and a level argument")
+	})
 }

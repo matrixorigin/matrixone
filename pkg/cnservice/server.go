@@ -69,7 +69,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/txn/clock"
 	"github.com/matrixorigin/matrixone/pkg/txn/rpc"
 	"github.com/matrixorigin/matrixone/pkg/udf"
-	"github.com/matrixorigin/matrixone/pkg/udf/pythonservice"
 	"github.com/matrixorigin/matrixone/pkg/util/address"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
@@ -79,37 +78,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
-
-const (
-	rssCacheFamilyEvictTimeout   = 10 * time.Second
-	rssCacheAdmissionPressureTTL = 2 * time.Minute
-	rssCachePressureTargetOwner  = "cn-rss"
-	bootstrapRetryInterval       = 100 * time.Millisecond
-)
-
-var (
-	evictMemoryCachesToCapacityPercent = fileservice.EvictMemoryCachesToCapacityPercent
-)
-
-func makeRSSCacheEvictor(timeout time.Duration) func(context.Context, int64) {
-	return func(ctx context.Context, targetPercent int64) {
-		memoryCtx, cancel := context.WithTimeoutCause(ctx, timeout, moerr.CauseRSSCacheEvict)
-		defer cancel()
-		evictMemoryCachesToCapacityPercent(memoryCtx, targetPercent)
-	}
-}
-
-func setRSSCachePressureTarget(targetPercent int64) {
-	fileservice.SetMemoryCachePressureTargetPercentByOwner(
-		rssCachePressureTargetOwner,
-		targetPercent,
-		time.Now().Add(rssCacheAdmissionPressureTTL),
-	)
-}
-
-func clearRSSCachePressureTarget() {
-	fileservice.ClearMemoryCachePressureTargetByOwner(rssCachePressureTargetOwner)
-}
 
 func NewService(
 	cfg *Config,
@@ -138,6 +106,7 @@ func NewService(
 
 	options = append(options, WithBootstrapOptions(
 		bootstrap.WithUpgradeTenantBatch(cfg.UpgradeTenantBatchSize),
+		bootstrap.WithUpgradeCatalogObjectLimit(cfg.UpgradeCatalogObjectLimit),
 		bootstrap.WithKek(cfg.Frontend.KeyEncryptionKey),
 	))
 
@@ -167,7 +136,7 @@ func NewService(
 		addressMgr:  address.NewAddressManager(cfg.ServiceHost, cfg.PortBase),
 		gossipNode:  gossipNode,
 	}
-	srv.colexecServer = colexec.NewServer(cfg.UUID)
+	colexec.NewServer(cfg.UUID)
 	constructed := false
 	defer func() {
 		if constructed {
@@ -192,7 +161,7 @@ func NewService(
 		lockService lockservice.LockService,
 		queryClient qclient.QueryClient,
 		hakeeper logservice.CNHAKeeperClient,
-		udfService udf.Service,
+		udfService udf.Runtime,
 		cli client.TxnClient,
 		aicm *defines.AutoIncrCacheManager,
 		messageAcquirer func() morpc.Message) error {
@@ -251,32 +220,22 @@ func NewService(
 		MaxSize:        pu.SV.AutoIncrCacheSize,
 	}
 
-	// init UdfService
-	var udfServices []udf.Service
-	// add python client to handle python udf
-	if srv.cfg.PythonUdfClient.ServerAddress != "" {
-		var pc *pythonservice.Client
-		pc, err = pythonservice.NewClient(srv.cfg.PythonUdfClient)
-		if err != nil {
-			return nil, err
-		}
-		udfServices = append(udfServices, pc)
-	}
-	srv.udfService, err = udf.NewService(udfServices...)
+	// init UdfService. Python is an opt-in feature and its transport or
+	// artifact dependencies must not turn an otherwise usable CN into a
+	// process-wide crash loop. buildCNRuntime keeps the language gate visible
+	// to CREATE/EXECUTE while ordinary SQL continues with the runtime in an
+	// explicit UNAVAILABLE state.
+	srv.udfService, err = buildCNRuntime(srv.cfg.PythonUdfClient, srv.fileService, srv.logger)
 	if err != nil {
 		return nil, err
 	}
 
+	srv.rssPressure = rscthrottler.NewRSSPressureSource()
 	srv.CNMemoryThrottler = rscthrottler.NewMemThrottler(
 		"CNFlushS3",
 		90.0/100.0,
 		rscthrottler.WithAcquirePolicy(rscthrottler.AcquirePolicyForCNFlushS3),
-		rscthrottler.WithRSSScavenging(),
-		rscthrottler.WithRSSCachePressureTarget(
-			setRSSCachePressureTarget,
-			clearRSSCachePressureTarget,
-		),
-		rscthrottler.WithRSSCacheEvictor(makeRSSCacheEvictor(rssCacheFamilyEvictTimeout)),
+		rscthrottler.WithRSSPressureSource(srv.rssPressure),
 	)
 
 	srv.pu.LockService = srv.lockService
@@ -430,10 +389,16 @@ func (s *service) checkViewMetadataGenerationRevoked() error {
 }
 
 func (s *service) startUnlessViewMetadataGenerationRevoked(start func() error) error {
+	if err := s.startContext().Err(); err != nil {
+		return err
+	}
 	if err := s.checkViewMetadataGenerationRevoked(); err != nil {
 		return err
 	}
 	if err := start(); err != nil {
+		return err
+	}
+	if err := s.startContext().Err(); err != nil {
 		return err
 	}
 	return s.checkViewMetadataGenerationRevoked()
@@ -445,14 +410,38 @@ func (s *service) startFrontendUnlessViewMetadataGenerationRevoked() error {
 	return s.startUnlessViewMetadataGenerationRevoked(s.runMoServer)
 }
 
-func (s *service) Start() (err error) {
+func (s *service) Start() error {
+	return s.StartContext(context.Background())
+}
+
+// StartContext lets the lifecycle owner cancel startup before waiting for it.
+func (s *service) StartContext(parent context.Context) (err error) {
+	s.startMu.Lock()
+	if s.startClosing || s.startCancel != nil {
+		s.startMu.Unlock()
+		return moerr.NewInvalidStateNoCtx("CN service already started or closed")
+	}
+	s.startCtx, s.startCancel = context.WithCancelCause(parent)
+	s.startInProgress = true
+	s.startMu.Unlock()
+
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
 	if s.lifecycle != serviceInitialized {
+		s.startMu.Lock()
+		s.startInProgress = false
+		s.startCancel(nil)
+		s.startMu.Unlock()
 		return moerr.NewInvalidStateNoCtx("CN service already started or closed")
 	}
 	s.lifecycle = serviceStarting
 	defer func() {
+		s.startMu.Lock()
+		s.startInProgress = false
+		if cause := context.Cause(s.startCtx); cause != nil {
+			err = errors.Join(err, cause)
+		}
+		s.startMu.Unlock()
 		if err != nil {
 			s.lifecycle = serviceClosing
 			err = errors.Join(err, s.closeService())
@@ -479,8 +468,11 @@ func (s *service) Start() (err error) {
 	if err = s.waitForViewMetadataAdmission(); err != nil {
 		return err
 	}
+	if err = s.waitForBootstrapUpgrade(); err != nil {
+		return err
+	}
 	if err = s.startUnlessViewMetadataGenerationRevoked(func() error {
-		ctx, cancel := context.WithTimeoutCause(context.Background(), 5*time.Minute, moerr.CauseBootstrap)
+		ctx, cancel := context.WithTimeoutCause(s.startContext(), 5*time.Minute, moerr.CauseBootstrap)
 		defer cancel()
 		if s.pu != nil {
 			ctx = context.WithValue(ctx, config.ParameterUnitKey, s.pu)
@@ -489,9 +481,9 @@ func (s *service) Start() (err error) {
 		if err != nil || complete {
 			return err
 		}
-		// Fresh derived schema also publishes the C03 TABLES function. Existing
-		// complete clusters keep the skip path above during a rolling upgrade.
-		if err = s.waitForViewMetadataAdmissionHandoff(false, uint64(defines.MORPCVersion118)); err != nil {
+		// Fresh derived schema publishes TABLES and VIEWS only after their
+		// persisted-expression authoring requirements are admitted.
+		if err = s.waitForViewMetadataAdmissionHandoff(false, uint64(defines.MORPCVersion126)); err != nil {
 			return err
 		}
 		return bootstrap.InitSystemViews(ctx, s.sqlExecutor)
@@ -499,7 +491,7 @@ func (s *service) Start() (err error) {
 		return err
 	}
 	if err = s.startUnlessViewMetadataGenerationRevoked(func() error {
-		return s.startSiriusRuntime(context.Background())
+		return s.startSiriusRuntime(s.startContext())
 	}); err != nil {
 		return err
 	}
@@ -544,6 +536,14 @@ func (s *service) Start() (err error) {
 }
 
 func (s *service) Close() error {
+	// Startup holds lifecycleMu while waiting on catalog and admission. Cancel
+	// it before acquiring that lock so shutdown can join the startup owner.
+	s.startMu.Lock()
+	s.startClosing = true
+	if s.startCancel != nil {
+		s.startCancel(nil)
+	}
+	s.startMu.Unlock()
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
 	if s.lifecycle != serviceClosed {
@@ -554,9 +554,20 @@ func (s *service) Close() error {
 	return err
 }
 
+func (s *service) startContext() context.Context {
+	s.startMu.Lock()
+	ctx := s.startCtx
+	s.startMu.Unlock()
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
 func (s *service) closeService() error {
 	s.closeOnce.Do(func() {
 		defer logutil.LogClose(s.logger, "cnservice")()
+		s.rssPressure.Close()
 
 		s.closeViewMetadataAdmission()
 		// Stop waits for any in-flight periodic heartbeat before teardown. Keep
@@ -846,6 +857,9 @@ func (s *service) stopRPCs() error {
 	}
 	if s.queryClient != nil {
 		err = errors.Join(err, s.queryClient.Close())
+	}
+	if closer, ok := s.udfService.(udf.RuntimeCloser); ok {
+		err = errors.Join(err, closer.Close())
 	}
 	if s.timestampWaiter != nil {
 		s.timestampWaiter.Close()
@@ -1163,6 +1177,7 @@ func (s *service) initLockService() {
 	cfg := s.getLockServiceConfig()
 	s.lockService = lockservice.NewLockService(
 		cfg,
+		lockservice.WithCatalogNameTables(catalog.MO_DATABASE_ID, catalog.MO_TABLES_ID),
 		lockservice.WithWait(func(ctx context.Context) error {
 			select {
 			case <-s.hakeeperConnected:
@@ -1429,17 +1444,18 @@ func (s *service) bootstrap() error {
 	s.bootstrapMu.Lock()
 	defer s.bootstrapMu.Unlock()
 	if s.bootstrapService == nil {
+		bootstrapOptions := append([]bootstrap.Option{bootstrap.WithUpgradeDecisionFileService(s.fileService)}, s.options.bootstrapOptions...)
 		s.bootstrapService = bootstrap.NewService(
 			s.cfg.UUID,
 			&locker{hakeeperClient: s._hakeeperClient, requestID: s.cfg.UUID},
 			rt.Clock(),
 			s._txnClient,
 			s.sqlExecutor,
-			s.options.bootstrapOptions...,
+			bootstrapOptions...,
 		)
 	}
 
-	ctx, cancel := context.WithTimeoutCause(context.Background(), time.Minute*5, moerr.CauseBootstrap)
+	ctx, cancel := context.WithTimeoutCause(s.startContext(), time.Minute*5, moerr.CauseBootstrap)
 	ctx = context.WithValue(ctx, config.ParameterUnitKey, s.pu)
 	defer cancel()
 
@@ -1449,16 +1465,26 @@ func (s *service) bootstrap() error {
 	if err := s.bootstrapService.Bootstrap(ctx); err != nil {
 		return handleBootstrapErr(ctx, err)
 	}
+	if !s.cfg.AutomaticUpgrade {
+		if err := s.bootstrapService.CheckManualUpgradeReadiness(ctx); err != nil {
+			return handleBootstrapErr(ctx, err)
+		}
+	}
 
 	if s.cfg.AutomaticUpgrade {
+		s.startMu.Lock()
+		s.startUpgradeActive = true
+		s.startMu.Unlock()
 		s.bootstrapUpgradeResult = make(chan error, 1)
 		s.bootstrapUpgradeStartupReady = make(chan struct{})
 		started := make(chan struct{})
 		if err := s.stopper.RunTask(func(taskCtx context.Context) {
-			ctx, cancel := context.WithTimeoutCause(taskCtx, time.Minute*120, moerr.CauseBootstrap2)
+			ctx, cancel := context.WithCancel(s.startContext())
+			stopTaskCancel := context.AfterFunc(taskCtx, cancel)
 			s.bootstrapUpgradeContext = ctx
 			close(started)
 			defer cancel()
+			defer stopTaskCancel()
 
 			s.bootstrapMu.RLock()
 			defer s.bootstrapMu.RUnlock()

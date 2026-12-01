@@ -114,6 +114,9 @@ type tunnel struct {
 	respC chan []byte
 	// closeOnce controls the close function to close tunnel only once.
 	closeOnce sync.Once
+	// workers owns pipe generations and any running asynchronous transfer.
+	// Add is serialized with closing under mu; the handler waits after Close.
+	workers sync.WaitGroup
 	// cacheReuseReady is closed by the owning handler after all work from this
 	// tunnel generation has stopped. A cached backend must not execute commands
 	// for its next client before this barrier, or stale pipes can access the
@@ -956,21 +959,37 @@ func (t *tunnel) setError(err error) {
 
 // kickoff starts up the tunnel
 func (t *tunnel) kickoff() error {
-	csp, scp := t.getPipes()
+	t.mu.Lock()
+	if t.mu.closed {
+		t.mu.Unlock()
+		return errPipeClosed
+	}
+	csp, scp := t.mu.csp, t.mu.scp
+	t.workers.Add(2)
+	t.mu.Unlock()
+	// Neither direction may process traffic until both are running. In
+	// particular, an immediate QUIT must not cache the backend before s2c can
+	// be paused. The gate exists only while this generation starts.
+	ready := make(chan struct{})
+	defer close(ready)
 	go func() {
-		if err := csp.kickoff(t.ctx, scp); err != nil {
+		defer t.workers.Done()
+		if err := csp.kickoff(t.ctx, scp, ready); err != nil {
 			t.reportPipeError(err, codeClientDisconnect)
 		}
 	}()
 	go func() {
-		if err := scp.kickoff(t.ctx, csp); err != nil {
+		defer t.workers.Done()
+		if err := scp.kickoff(t.ctx, csp, ready); err != nil {
 			t.reportPipeError(err, codeServerDisconnect)
 		}
 	}()
 	if err := csp.waitReady(t.ctx); err != nil {
+		_ = t.Close()
 		return err
 	}
 	if err := scp.waitReady(t.ctx); err != nil {
+		_ = t.Close()
 		return err
 	}
 	return nil
@@ -1063,7 +1082,7 @@ func (t *tunnel) admitTransferWithGate(sync bool, prearmed *pipe) (*pipe, bool) 
 	if prearmed != nil && !gateOwned {
 		return nil, false
 	}
-	if csp.mu.paused || scp.mu.paused {
+	if csp.mu.closed || scp.mu.closed || csp.mu.paused || scp.mu.paused {
 		return nil, false
 	}
 	if csp.clientMessageActive.Load() ||
@@ -1175,6 +1194,16 @@ func (t *tunnel) doReplaceConnection(ctx context.Context, sync bool) error {
 
 // transfer transfers the serverConn of tunnel to a new one.
 func (t *tunnel) transfer(ctx context.Context) error {
+	t.mu.Lock()
+	if t.mu.closed {
+		t.mu.Unlock()
+		t.finishTransferAttempt()
+		return errPipeClosed
+	}
+	t.workers.Add(1)
+	t.mu.Unlock()
+	defer t.workers.Done()
+
 	t.counterSet.connMigrationRequested.Add(1)
 	// Must check if it is safe to start the transfer.
 	if _, ok := t.admitTransfer(false); !ok {
@@ -1192,6 +1221,8 @@ func (t *tunnel) transfer(ctx context.Context) error {
 
 	ctx, cancel := context.WithTimeoutCause(ctx, defaultTransferTimeout, moerr.CauseTransfer)
 	defer cancel()
+	stopCancel := context.AfterFunc(t.ctx, cancel)
+	defer stopCancel()
 
 	csp, scp := t.getPipes()
 	// Pause pipes before the transfer.
@@ -1230,6 +1261,14 @@ func (t *tunnel) transferSyncWithGate(ctx context.Context, gate *pipe) error {
 		t.logger.Info("tunnel is already in transfer, skip sync transfer")
 		return nil
 	}
+	ctx, cancel := context.WithTimeoutCause(ctx, defaultTransferTimeout, moerr.CauseTransferSync)
+	defer cancel()
+	if gate != nil {
+		if err := gate.waitClientMessageClaim(ctx); err != nil {
+			t.finishTransferAttempt()
+			return moerr.AttachCause(ctx, err)
+		}
+	}
 	// Must check if it is safe to start the transfer.
 	csp, ok := t.admitTransferWithGate(true, gate)
 	if !ok {
@@ -1242,8 +1281,6 @@ func (t *tunnel) transferSyncWithGate(ctx context.Context, gate *pipe) error {
 	start := time.Now()
 	defer t.finishTransfer(start)
 	t.logger.Info("transfer begin")
-	ctx, cancel := context.WithTimeoutCause(ctx, defaultTransferTimeout, moerr.CauseTransferSync)
-	defer cancel()
 	if err := t.doReplaceConnection(ctx, true); err != nil {
 		v2.ProxyTransferFailCounter.Inc()
 		return moerr.AttachCause(ctx, err)
@@ -1301,10 +1338,6 @@ func (t *tunnel) Close() error {
 		if t.ctxCancel != nil {
 			t.ctxCancel()
 		}
-		// Close the event channels.
-		close(t.reqC)
-		// close(t.respC)
-
 		// cc.Close() just only close the raw net connection, and it
 		// is closed in goetty module, so do NOT need to close it here:
 		// cc, sc := t.getConns()
@@ -1393,7 +1426,7 @@ func (t *tunnel) newPipe(name string, src, dst *MySQLConn) *pipe {
 }
 
 // kickoff starts up the pipe and the data would flow in it.
-func (p *pipe) kickoff(ctx context.Context, peer *pipe) (e error) {
+func (p *pipe) kickoff(ctx context.Context, peer *pipe, ready <-chan struct{}) (e error) {
 	start := func() (bool, error) {
 		p.mu.Lock()
 		defer p.mu.Unlock()
@@ -1424,6 +1457,7 @@ func (p *pipe) kickoff(ctx context.Context, peer *pipe) (e error) {
 		if e != nil {
 			p.mu.closed = true
 		}
+		p.clientMessageActive.Store(false)
 		p.mu.started = false
 		p.mu.cond.Broadcast()
 	}
@@ -1563,6 +1597,13 @@ func (p *pipe) kickoff(ctx context.Context, peer *pipe) (e error) {
 		return err
 	}
 	defer finish()
+	if ready != nil {
+		select {
+		case <-ready:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 
 	for ctx.Err() == nil {
 		if p.name == pipeServerToClient && p.syncTransferArmed {
@@ -1574,7 +1615,7 @@ func (p *pipe) kickoff(ctx context.Context, peer *pipe) (e error) {
 			return err
 		}
 		if p.name == pipeServerToClient && armSyncTransfer {
-			p.syncTransferArmed = peer.tryArmSyncTransfer()
+			p.syncTransferArmed = peer.tryArmSyncTransfer(false)
 		}
 		if p.testHelper.beforeSend != nil {
 			p.testHelper.beforeSend()
@@ -1594,12 +1635,20 @@ func (p *pipe) kickoff(ctx context.Context, peer *pipe) (e error) {
 			}
 		}
 
-		handled, err := p.src.sendTo(p.dst)
+		handled, err := p.src.sendTo(ctx, p.dst)
 		if err != nil {
-			if p.name == pipeClientToServer {
-				p.finishClientMessageClaim()
-			}
+			// finish publishes the terminal pipe state before waking a waiter.
+			// A failed write must not look like a successfully drained claim.
 			return wrapPipeSendError(p.name, err)
+		}
+		if p.name == pipeServerToClient && armSyncTransfer && !p.syncTransferArmed {
+			// A response can finish before the request's Write returns. Flush
+			// the response before reserving the publication gate and waiting;
+			// otherwise the client and request writer could wait on each other.
+			if err := p.src.flushBufDst(); err != nil {
+				return wrapPipeSendError(p.name, err)
+			}
+			p.syncTransferArmed = peer.tryArmSyncTransfer(true)
 		}
 		if p.name == pipeClientToServer {
 			if handled {
@@ -1668,7 +1717,43 @@ func (p *pipe) claimClientMessage(
 }
 
 func (p *pipe) finishClientMessageClaim() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.clientMessageActive.Store(false)
+	p.mu.cond.Broadcast()
+}
+
+// The existing gate prevents a following request from publishing while the
+// preceding request drains. Cancellation and pipe termination both wake cond.
+func (p *pipe) waitClientMessageClaim(ctx context.Context) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	if p.clientMessageActive.Load() {
+		stop := context.AfterFunc(ctx, func() {
+			p.mu.Lock()
+			p.mu.cond.Broadcast()
+			p.mu.Unlock()
+		})
+		defer stop()
+		if onWait := p.testHelper.onSyncTransferWait; onWait != nil {
+			p.mu.Unlock()
+			onWait()
+			p.mu.Lock()
+		}
+		for p.clientMessageActive.Load() && !p.mu.closed && !p.mu.paused && ctx.Err() == nil {
+			p.mu.cond.Wait()
+		}
+	}
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	if p.mu.closed {
+		return errPipeClosed
+	}
+	return nil
 }
 
 func (p *pipe) finishSyncTransfer() {
@@ -1680,11 +1765,16 @@ func (p *pipe) finishSyncTransfer() {
 	p.mu.Unlock()
 }
 
-func (p *pipe) tryArmSyncTransfer() bool {
+// Only the post-forwarding boundary may reserve the gate while an earlier
+// request still owns publication. The transfer owner then joins that claim.
+func (p *pipe) tryArmSyncTransfer(afterResponse bool) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.mu.closed || p.mu.paused || p.mu.syncTransferDone != nil ||
-		p.clientMessageActive.Load() {
+		(!afterResponse && p.clientMessageActive.Load()) {
+		return false
+	}
+	if afterResponse && p.tun.hasUntransferableClientState() {
 		return false
 	}
 	p.mu.syncTransferDone = make(chan struct{})
@@ -1737,43 +1827,6 @@ func (p *pipe) seal() error {
 	}
 	if p.mu.cond != nil {
 		p.mu.cond.Broadcast()
-	}
-	return nil
-}
-
-// waitStopped joins a pipe after seal. Unlike pause, a closed pipe is a valid
-// terminal state here and can never be restarted by a later generation.
-func (p *pipe) waitStopped(ctx context.Context) error {
-	if p == nil {
-		return nil
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if !p.mu.started {
-		return nil
-	}
-	if p.mu.cond == nil {
-		return errPipeClosed
-	}
-	stopCtxWatcher := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			p.mu.Lock()
-			p.mu.cond.Broadcast()
-			p.mu.Unlock()
-		case <-stopCtxWatcher:
-		}
-	}()
-	defer close(stopCtxWatcher)
-	for p.mu.started {
-		if ctx.Err() != nil {
-			return context.Cause(ctx)
-		}
-		p.mu.cond.Wait()
 	}
 	return nil
 }

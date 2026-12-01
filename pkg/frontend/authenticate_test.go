@@ -39,7 +39,6 @@ import (
 	"github.com/tidwall/btree"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
-	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/config"
@@ -50,9 +49,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	querypb "github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/queryservice"
@@ -63,6 +62,7 @@ import (
 	mysqlparser "github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/stage"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/sysview"
@@ -157,6 +157,9 @@ func TestGetTenantInfo(t *testing.T) {
 			{"tenant1#    #r1", "{account tenant1#    #r1 -- 0#0#0}", false},
 			{"     # #r1", "{account      # #r1 -- 0#0#0}", false},
 			{"   tenant1   #   u1   #   r1    ", "{account    tenant1   #   u1   #   r1     -- 0#0#0}", false},
+			{"sys:internal:moadmin", "{account sys:internal:moadmin -- 0:0:0}", false},
+			// a ?k:v connection-attribute suffix is stripped from the user string
+			{"sys:internal:moadmin?k:v", "{account sys:internal:moadmin -- 0:0:0}", false},
 		}
 
 		for _, arg := range args {
@@ -523,7 +526,7 @@ func Test_createTablesInMoCatalogOfGeneralTenant(t *testing.T) {
 		_, _, err := createTablesInMoCatalogOfGeneralTenant(ctx, bh, finalVersion, ca)
 		convey.So(err, convey.ShouldBeNil)
 
-		err = createTablesInInformationSchemaOfGeneralTenant(ctx, bh, "", nil)
+		err = createTablesInInformationSchemaOfGeneralTenant(ctx, bh)
 		convey.So(err, convey.ShouldBeNil)
 	})
 }
@@ -533,703 +536,114 @@ func TestMoRoleGrantHasGranteeLookupIndex(t *testing.T) {
 		"key idx_mo_role_grant_grantee_id(grantee_id)")
 }
 
-func Test_createTablesInInformationSchemaOfGeneralTenant_UsesProtocolAwareViews(t *testing.T) {
-	tests := []struct {
-		name                   string
-		protocol               int64
-		wantCheckFunction      bool
-		wantCurrentRoles       bool
-		wantCompatibilityRoles bool
-		wantCanonicalViews     bool
-	}{
-		{
-			name:                   "pre check-constraint protocol uses compatibility roles",
-			protocol:               defines.MORPCVersion15,
-			wantCompatibilityRoles: true,
-		},
-		{
-			name:                   "protocol 16 uses check constraints and compatibility roles",
-			protocol:               defines.MORPCVersion16,
-			wantCheckFunction:      true,
-			wantCompatibilityRoles: true,
-		},
-		{
-			name:                   "protocol 32 does not install current-role table function views",
-			protocol:               defines.MORPCVersion32,
-			wantCheckFunction:      true,
-			wantCompatibilityRoles: true,
-		},
-		{
-			name:                   "protocol 34 does not alias the current-role capability",
-			protocol:               defines.MORPCVersion34,
-			wantCheckFunction:      true,
-			wantCompatibilityRoles: true,
-		},
-		{
-			name:                   "protocol 35 does not alias the current-role capability",
-			protocol:               defines.MORPCVersion35,
-			wantCheckFunction:      true,
-			wantCompatibilityRoles: true,
-		},
-		{
-			name:               "protocol 41 installs canonical full role closure views",
-			protocol:           defines.MORPCVersion41,
-			wantCheckFunction:  true,
-			wantCurrentRoles:   true,
-			wantCanonicalViews: true,
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			moruntime.RunTest("", func(rt moruntime.Runtime) {
-				oldProtocol, oldProtocolExists := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-				defer func() {
-					if oldProtocolExists {
-						rt.SetGlobalVariables(moruntime.MOProtocolVersion, oldProtocol)
-					} else {
-						rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCLatestVersion)
-					}
-				}()
-				rt.SetGlobalVariables(moruntime.MOProtocolVersion, test.protocol)
-
-				ctrl := gomock.NewController(t)
-				defer ctrl.Finish()
-
-				var executed []string
-				bh := mock_frontend.NewMockBackgroundExec(ctrl)
-				bh.EXPECT().ClearExecResultSet().AnyTimes()
-				bh.EXPECT().Exec(gomock.Any(), gomock.Any()).DoAndReturn(
-					func(_ context.Context, sql string) error {
-						executed = append(executed, sql)
-						return nil
-					}).AnyTimes()
-
-				require.NoError(t, createTablesInInformationSchemaOfGeneralTenant(context.Background(), bh, "", nil))
-
-				require.Equal(t, test.wantCheckFunction, containsSQLFragment(executed, "mo_check_constraints()"))
-				require.Equal(t, test.wantCurrentRoles, containsSQLFragment(executed, "mo_current_roles()"))
-				require.Equal(t, test.wantCompatibilityRoles,
-					containsSQLFragment(executed, "FROM mo_catalog.mo_role_grant rg"))
-				require.Equal(t, test.wantCanonicalViews,
-					containsSQL(executed, sysview.InformationSchemaTableConstraintsDDL))
-			})
-		})
-	}
-}
-
-func TestCreateTenantInformationSchemaWaitsForAllProtocol100Peers(t *testing.T) {
-	moruntime.RunTest("", func(rt moruntime.Runtime) {
-		previous, exists := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-		rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion100)
-		defer func() {
-			if exists {
-				rt.SetGlobalVariables(moruntime.MOProtocolVersion, previous)
-			} else {
-				rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCLatestVersion)
-			}
-		}()
-		for _, tc := range []struct {
-			name, response string
-			wantError      bool
-		}{
-			{name: "mixed", response: `{"result":"cn-a:96,cn-b:95"}`, wantError: true},
-			{name: "missing response", wantError: true},
-			{name: "all ready", response: `{"result":"cn-a:100,cn-b:100"}`},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				ctrl := gomock.NewController(t)
-				bh := mock_frontend.NewMockBackgroundExec(ctrl)
-				var executed []string
-				tenantCtx := defines.AttachAccount(t.Context(), 42, 1, 2)
-				bh.EXPECT().ClearExecResultSet().AnyTimes()
-				bh.EXPECT().Exec(gomock.Any(), gomock.Any()).DoAndReturn(func(execCtx context.Context, sql string) error {
-					account, err := defines.GetAccountId(execCtx)
-					require.NoError(t, err)
-					if sql == "SELECT mo_ctl('cn', 'GetProtocolVersion', '')" {
-						require.Equal(t, uint32(catalog.System_Account), account)
-						require.Equal(t, uint32(catalog.System_User), defines.GetUserId(execCtx))
-						require.Equal(t, uint32(catalog.System_Role), defines.GetRoleId(execCtx))
-					} else {
-						require.Equal(t, uint32(42), account)
-						require.Equal(t, uint32(1), defines.GetUserId(execCtx))
-						require.Equal(t, uint32(2), defines.GetRoleId(execCtx))
-					}
-					require.Equal(t, tenantCtx.Done(), execCtx.Done())
-					executed = append(executed, sql)
-					return nil
-				}).AnyTimes()
-				var rows [][]interface{}
-				if tc.response != "" {
-					rows = [][]interface{}{{tc.response}}
-				}
-				bh.EXPECT().GetExecResultSet().Return([]interface{}{newMrsForCheckTenant(rows)}).AnyTimes()
-				err := createTablesInInformationSchemaOfGeneralTenant(tenantCtx, bh, "", nil)
-				if tc.wantError {
-					require.ErrorContains(t, err, "protocol version 100")
-					require.Equal(t, []string{"SELECT mo_ctl('cn', 'GetProtocolVersion', '')"}, executed)
-				} else {
-					require.NoError(t, err)
-					require.Contains(t, executed, sysview.InformationSchemaColumnsV100DDL())
-					require.NotContains(t, executed, sysview.InformationSchemaColumnsDDL)
-				}
-			})
-		}
-		for _, protocol := range []int64{defines.MORPCVersion94, defines.MORPCVersion95, defines.MORPCVersion96, defines.MORPCVersion97, defines.MORPCVersion98, defines.MORPCVersion99} {
-			t.Run(fmt.Sprintf("CN%d uses legacy definition", protocol), func(t *testing.T) {
-				rt.SetGlobalVariables(moruntime.MOProtocolVersion, protocol)
-				ctrl := gomock.NewController(t)
-				bh := mock_frontend.NewMockBackgroundExec(ctrl)
-				var executed []string
-				bh.EXPECT().ClearExecResultSet().AnyTimes()
-				bh.EXPECT().Exec(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, sql string) error {
-					executed = append(executed, sql)
-					return nil
-				}).AnyTimes()
-				require.NoError(t, createTablesInInformationSchemaOfGeneralTenant(t.Context(), bh, "", nil))
-				require.Contains(t, executed, sysview.InformationSchemaColumnsV58DDL())
-				require.NotContains(t, executed, sysview.InformationSchemaColumnsDDL)
-				require.NotContains(t, executed, "SELECT mo_ctl('cn', 'GetProtocolVersion', '')")
-			})
-		}
-	})
-}
-
-func TestInitInformationSchemaSysTablesForProtocol_UsesProtocolAwareViews(t *testing.T) {
-	tests := []struct {
-		name                   string
-		protocol               int64
-		wantCheckFunction      bool
-		wantCurrentRoles       bool
-		wantCompatibilityRoles bool
-		wantCanonicalViews     bool
-	}{
-		{
-			name:                   "pre check-constraint protocol uses compatibility roles",
-			protocol:               defines.MORPCVersion15,
-			wantCompatibilityRoles: true,
-		},
-		{
-			name:                   "protocol 16 uses check constraints and compatibility roles",
-			protocol:               defines.MORPCVersion16,
-			wantCheckFunction:      true,
-			wantCompatibilityRoles: true,
-		},
-		{
-			name:                   "protocol 32 does not install current-role table function views",
-			protocol:               defines.MORPCVersion32,
-			wantCheckFunction:      true,
-			wantCompatibilityRoles: true,
-		},
-		{
-			name:                   "protocol 34 does not alias the current-role capability",
-			protocol:               defines.MORPCVersion34,
-			wantCheckFunction:      true,
-			wantCompatibilityRoles: true,
-		},
-		{
-			name:                   "protocol 35 does not alias the current-role capability",
-			protocol:               defines.MORPCVersion35,
-			wantCheckFunction:      true,
-			wantCompatibilityRoles: true,
-		},
-		{
-			name:               "protocol 41 installs canonical full role closure views",
-			protocol:           defines.MORPCVersion41,
-			wantCheckFunction:  true,
-			wantCurrentRoles:   true,
-			wantCanonicalViews: true,
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			executed := sysview.InitInformationSchemaSysTablesForProtocol(test.protocol)
-
-			require.Equal(t, test.wantCheckFunction, containsSQLFragment(executed, "mo_check_constraints()"))
-			require.Equal(t, test.wantCurrentRoles, containsSQLFragment(executed, "mo_current_roles()"))
-			require.Equal(t, test.wantCompatibilityRoles,
-				containsSQLFragment(executed, "FROM mo_catalog.mo_role_grant rg"))
-			require.Equal(t, test.wantCanonicalViews,
-				containsSQL(executed, sysview.InformationSchemaTableConstraintsDDL))
-		})
-	}
-
-	for _, protocol := range []int64{defines.MORPCVersion104, defines.MORPCVersion105, defines.MORPCVersion106, defines.MORPCVersion124, defines.MORPCVersion123} {
-		catalog := sysview.InitInformationSchemaSysTablesForProtocol(protocol)
-		joined := strings.Join(catalog, "\n")
-		require.Contains(t, catalog, sysview.InformationSchemaViewsLegacyDDL)
-		require.NotContains(t, joined, "mo_view_definition(")
-	}
-	current := sysview.InitInformationSchemaSysTablesForProtocol(defines.MORPCVersion126)
-	require.Contains(t, current, sysview.InformationSchemaViewsDDL)
-	require.NotContains(t, current, sysview.InformationSchemaViewsLegacyDDL)
-}
-
-type tenantInitializationProtocolCluster struct {
-	clusterservice.MOCluster
-	cns []metadata.CNService
-}
-
-func TestCreateTablesInformationSchemaPreservesKnownProtocolFallback(t *testing.T) {
-	rt := moruntime.ServiceRuntime("")
-	oldProtocol, hadProtocol := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	t.Cleanup(func() {
-		if hadProtocol {
-			rt.SetGlobalVariables(moruntime.MOProtocolVersion, oldProtocol)
-		} else if current, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion); ok {
-			rt.CompareAndDeleteGlobalVariables(moruntime.MOProtocolVersion, current)
-		}
-	})
-	for _, test := range []struct {
-		name                   string
-		service                string
-		protocol               int64
-		wantTablesV41          bool
-		wantColumnsV41         bool
-		wantColumnsV46         bool
-		wantCurrentColumns     bool
-		wantCurrentRoles       bool
-		wantCompatibilityRoles bool
-	}{
-		{name: "protocol 15", protocol: defines.MORPCVersion15, wantTablesV41: true, wantColumnsV41: true, wantCompatibilityRoles: true},
-		{name: "protocol 41", protocol: defines.MORPCVersion41, wantTablesV41: true, wantColumnsV41: true, wantCurrentRoles: true},
-		{name: "protocol 46", protocol: defines.MORPCVersion46, wantColumnsV46: true, wantCurrentRoles: true},
-		{name: "protocol 57", protocol: defines.MORPCVersion57, wantColumnsV46: true, wantCurrentRoles: true},
-		{name: "protocol 58", protocol: defines.MORPCVersion58, wantCurrentColumns: true, wantCurrentRoles: true},
-		{name: "protocol 72", protocol: defines.MORPCVersion72, wantCurrentColumns: true, wantCurrentRoles: true},
-		// Without a process there is no all-CN proof, so even a v106 local
-		// runtime must use the safe predecessor VIEWS definition.
-		{name: "protocol 104 without process", protocol: defines.MORPCVersion104, wantCurrentColumns: true, wantCurrentRoles: true},
-		{name: "protocol 105 without process", protocol: defines.MORPCVersion105, wantCurrentColumns: true, wantCurrentRoles: true},
-		{name: "protocol 106 without process", protocol: defines.MORPCVersion106, wantCurrentColumns: true, wantCurrentRoles: true},
-		{name: "unknown runtime", service: "missing-pr27716-runtime", protocol: defines.MORPCVersion72, wantTablesV41: true, wantColumnsV41: true, wantCompatibilityRoles: true},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			if test.service == "" {
-				rt.SetGlobalVariables(moruntime.MOProtocolVersion, test.protocol)
-			}
-
-			ctrl := gomock.NewController(t)
-			defer ctrl.Finish()
-			var executed []string
-			bh := mock_frontend.NewMockBackgroundExec(ctrl)
-			bh.EXPECT().GetExecResultSet().Return([]interface{}{newMrsForCheckTenant([][]interface{}{{`{"result":"cn-a:107,cn-b:107"}`}})}).AnyTimes()
-			bh.EXPECT().ClearExecResultSet().AnyTimes()
-			bh.EXPECT().Exec(gomock.Any(), gomock.Any()).DoAndReturn(
-				func(_ context.Context, sql string) error {
-					executed = append(executed, sql)
-					return nil
-				}).AnyTimes()
-
-			err := createTablesInInformationSchemaOfGeneralTenant(
-				context.Background(), bh, test.service, nil)
-			require.NoError(t, err)
-			// Protocols below v126 also use the predecessor VIEWS definition; the
-			// historical role-visibility
-			// wrapper, so compare the VIEWS-specific contract rather than the
-			// whole SQL string.
-			require.True(t, containsSQLFragment(executed, "tbl.rel_createsql AS `VIEW_DEFINITION`"))
-			require.False(t, containsSQLFragment(executed, "mo_view_definition("))
-			tablesDDL := informationSchemaDDL(executed, "TABLES")
-			columnsDDL := informationSchemaDDL(executed, "COLUMNS")
-			require.NotEmpty(t, tablesDDL)
-			require.NotEmpty(t, columnsDDL)
-			if test.wantTablesV41 {
-				require.NotContains(t, tablesDDL, "UNION ALL")
-			} else {
-				require.Contains(t, tablesDDL, "UNION ALL")
-			}
-			if test.wantColumnsV41 {
-				require.NotContains(t, columnsDDL, "UNION ALL")
-			} else {
-				require.Contains(t, columnsDDL, "UNION ALL")
-			}
-			if test.wantColumnsV46 {
-				require.Contains(t, columnsDDL, "WHEN 3 then 'utf8' else NULL")
-				require.NotContains(t, columnsDDL, "WHEN 3 then 'utf8mb4' else NULL")
-			}
-			if test.wantCurrentColumns {
-				require.Contains(t, columnsDDL, "WHEN 3 then 'utf8mb4' else NULL")
-			}
-			if !test.wantColumnsV46 && !test.wantCurrentColumns {
-				require.Contains(t, columnsDDL, "WHEN 3 then 'utf8' else NULL")
-			}
-			require.Equal(t, test.wantCurrentRoles,
-				containsSQLFragment(executed, "mo_current_roles()"))
-			require.Equal(t, test.wantCompatibilityRoles,
-				containsSQLFragment(executed, "FROM mo_catalog.mo_role_grant rg"))
-		})
-	}
-}
-
-func TestProtocolVersionForTenantInitializationUsesLegacyForUnknownRuntime(t *testing.T) {
-	version, err := protocolVersionForTenantInitialization("missing-pr27716-runtime", nil)
-	require.NoError(t, err)
-	require.Equal(t, defines.MORPCMinVersion, version)
-
-	rt := moruntime.ServiceRuntime("")
-	oldProtocol, hadProtocol := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	t.Cleanup(func() {
-		if hadProtocol {
-			rt.SetGlobalVariables(moruntime.MOProtocolVersion, oldProtocol)
-		} else if current, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion); ok {
-			rt.CompareAndDeleteGlobalVariables(moruntime.MOProtocolVersion, current)
-		}
-	})
-	rt.SetGlobalVariables(moruntime.MOProtocolVersion, "invalid")
-	version, err = protocolVersionForTenantInitialization("", nil)
-	require.NoError(t, err)
-	require.Equal(t, defines.MORPCMinVersion, version)
-
-	rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion41)
-	version, err = protocolVersionForTenantInitialization("", nil)
-	require.NoError(t, err)
-	require.Equal(t, defines.MORPCVersion41, version)
-}
-
-func (c *tenantInitializationProtocolCluster) GetCNServiceWithoutWorkingState(
-	_ clusterservice.Selector,
-	apply func(metadata.CNService) bool,
-) {
-	for _, cn := range c.cns {
-		if !apply(cn) {
-			return
-		}
-	}
-}
-
-func TestCreateTablesInformationSchemaUsesCommonProtocolGate(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	service := proc.GetService()
-	rt := moruntime.ServiceRuntime(service)
-	oldProtocol, hadProtocol := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	oldCluster, hadCluster := rt.GetGlobalVariables(moruntime.ClusterService)
-	oldAuthoringFloor, hadAuthoringFloor := rt.GetGlobalVariables(
-		moruntime.PersistedExpressionProtocolAuthoringFloor)
-	cluster := &tenantInitializationProtocolCluster{cns: []metadata.CNService{
-		{ServiceID: "cn-v126", QueryAddress: "cn-v126-query", PipelineServiceAddress: "cn-v126-pipeline"},
-		{ServiceID: "cn-v109", QueryAddress: "cn-v109-query", PipelineServiceAddress: "cn-v109-pipeline"},
-	}}
-	t.Cleanup(func() {
-		if hadProtocol {
-			rt.SetGlobalVariables(moruntime.MOProtocolVersion, oldProtocol)
-		} else {
-			rt.CompareAndDeleteGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion126)
-		}
-		if hadAuthoringFloor {
-			rt.SetGlobalVariables(moruntime.PersistedExpressionProtocolAuthoringFloor, oldAuthoringFloor)
-		} else if current, ok := rt.GetGlobalVariables(moruntime.PersistedExpressionProtocolAuthoringFloor); ok {
-			rt.CompareAndDeleteGlobalVariables(moruntime.PersistedExpressionProtocolAuthoringFloor, current)
-		}
-		if hadCluster {
-			rt.SetGlobalVariables(moruntime.ClusterService, oldCluster)
-		} else {
-			rt.CompareAndDeleteGlobalVariables(moruntime.ClusterService, cluster)
-		}
-	})
-
-	queryClient := newMockQueryClient()
-	proc.Base.QueryClient = queryClient
-	rt.SetGlobalVariables(moruntime.ClusterService, cluster)
-	rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion126)
-
-	setProtocolResponse := func(address string, version int64) {
-		queryClient.cnResponses[address] = &querypb.Response{
-			GetProtocolVersion: &querypb.GetProtocolVersionResponse{Version: version},
-		}
-	}
-
-	for _, test := range []struct {
-		name               string
-		responses          map[string]int64
-		sendErrors         map[string]error
-		authoringFloor     int64
-		wantTableCollation bool
-		wantLatest         bool
-		wantLegacy         bool
-	}{
-		{
-			name: "mixed versions use legacy VIEWS",
-			responses: map[string]int64{
-				"cn-v126-query": defines.MORPCVersion126,
-				"cn-v109-query": defines.MORPCVersion109,
-			},
-			authoringFloor: defines.MORPCVersion109,
-			wantLegacy:     true,
-		},
-		{
-			name: "all CNs at v126 use current DDL",
-			responses: map[string]int64{
-				"cn-v126-query": defines.MORPCVersion126,
-				"cn-v109-query": defines.MORPCVersion126,
-			},
-			authoringFloor:     defines.MORPCVersion126,
-			wantLatest:         true,
-			wantTableCollation: true,
-		},
-		{
-			name: "v118 admission retains TABLES while VIEWS waits",
-			responses: map[string]int64{
-				"cn-v126-query": defines.MORPCVersion118,
-				"cn-v109-query": defines.MORPCVersion118,
-			},
-			authoringFloor:     defines.MORPCVersion118,
-			wantLegacy:         true,
-			wantTableCollation: true,
-		},
-		{
-			name: "v118 peer rollback retains TABLES after v126 admission",
-			responses: map[string]int64{
-				"cn-v126-query": defines.MORPCVersion126,
-				"cn-v109-query": defines.MORPCVersion118,
-			},
-			authoringFloor:     defines.MORPCVersion126,
-			wantLegacy:         true,
-			wantTableCollation: true,
-		},
-		{
-			name: "unknown CN capability uses legacy VIEWS",
-			responses: map[string]int64{
-				"cn-v126-query": defines.MORPCVersion126,
-			},
-			authoringFloor: defines.MORPCVersion126,
-			wantLegacy:     true,
-		},
-		{
-			name: "RPC failure uses legacy VIEWS",
-			responses: map[string]int64{
-				"cn-v126-query": defines.MORPCVersion126,
-			},
-			sendErrors: map[string]error{
-				"cn-v126-query": context.Canceled,
-			},
-			authoringFloor: defines.MORPCVersion126,
-			wantLegacy:     true,
-		},
-		{
-			name: "local authoring admission pending uses legacy VIEWS",
-			responses: map[string]int64{
-				"cn-v126-query": defines.MORPCVersion126,
-				"cn-v109-query": defines.MORPCVersion126,
-			},
-			authoringFloor: defines.MORPCVersion106,
-			wantLegacy:     true,
-		},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			queryClient.cnResponses = make(map[string]*querypb.Response)
-			queryClient.sendError = make(map[string]error)
-			for address, version := range test.responses {
-				setProtocolResponse(address, version)
-			}
-			for address, err := range test.sendErrors {
-				queryClient.sendError[address] = err
-			}
-
-			ctrl := gomock.NewController(t)
-			defer ctrl.Finish()
-			var executed []string
-			bh := mock_frontend.NewMockBackgroundExec(ctrl)
-			bh.EXPECT().GetExecResultSet().Return([]interface{}{newMrsForCheckTenant([][]interface{}{{`{"result":"cn-a:126,cn-b:126"}`}})}).AnyTimes()
-			bh.EXPECT().ClearExecResultSet().AnyTimes()
-			bh.EXPECT().Exec(gomock.Any(), gomock.Any()).DoAndReturn(
-				func(_ context.Context, sql string) error {
-					executed = append(executed, sql)
-					return nil
-				}).AnyTimes()
-
-			rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion126)
-			rt.SetGlobalVariables(
-				moruntime.PersistedExpressionProtocolAuthoringFloor,
-				int64(test.authoringFloor))
-			err := createTablesInInformationSchemaOfGeneralTenant(
-				context.Background(), bh, service, proc)
-			require.NoError(t, err)
-			require.Contains(t, executed, sysview.InformationSchemaColumnsDDL)
-			require.NotContains(t, executed, sysview.InformationSchemaColumnsV100DDL())
-			require.Equal(t, test.wantTableCollation, containsSQL(executed, sysview.InformationSchemaTablesV118DDL))
-			require.Equal(t, test.wantTableCollation, containsSQL(executed, sysview.InformationSchemaSchemataDDL))
-			if test.wantLatest {
-				require.Contains(t, executed, sysview.InformationSchemaViewsDDL)
-				require.NotContains(t, executed, sysview.InformationSchemaViewsLegacyDDL)
-			}
-			if test.wantLegacy {
-				require.Contains(t, executed, sysview.InformationSchemaViewsLegacyDDL)
-				require.NotContains(t, executed, sysview.InformationSchemaViewsDDL)
-			}
-		})
-	}
-}
-
-func TestCreateTenantInformationSchemaWaitsForAllProtocol126Peers(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	service := proc.GetService()
-	rt := moruntime.ServiceRuntime(service)
-	oldProtocol, hadProtocol := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	oldCluster, hadCluster := rt.GetGlobalVariables(moruntime.ClusterService)
-	cluster := &tenantInitializationProtocolCluster{cns: []metadata.CNService{
-		{ServiceID: "cn-v126-a", QueryAddress: "cn-v126-a-query", PipelineServiceAddress: "cn-v126-a-pipeline"},
-		{ServiceID: "cn-v126-b", QueryAddress: "cn-v126-b-query", PipelineServiceAddress: "cn-v126-b-pipeline"},
-	}}
-	t.Cleanup(func() {
-		if hadProtocol {
-			rt.SetGlobalVariables(moruntime.MOProtocolVersion, oldProtocol)
-		} else {
-			rt.CompareAndDeleteGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion126)
-		}
-		if hadCluster {
-			rt.SetGlobalVariables(moruntime.ClusterService, oldCluster)
-		} else {
-			rt.CompareAndDeleteGlobalVariables(moruntime.ClusterService, cluster)
-		}
-	})
-	queryClient := newMockQueryClient()
-	proc.Base.QueryClient = queryClient
-	queryClient.cnResponses["cn-v126-a-query"] = &querypb.Response{
-		GetProtocolVersion: &querypb.GetProtocolVersionResponse{Version: defines.MORPCVersion73},
-	}
-	queryClient.cnResponses["cn-v126-b-query"] = &querypb.Response{
-		GetProtocolVersion: &querypb.GetProtocolVersionResponse{Version: defines.MORPCVersion73},
-	}
-	rt.SetGlobalVariables(moruntime.ClusterService, cluster)
-	rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion126)
-
+func TestCreateTenantInformationSchemaRequiresCurrentProtocol(t *testing.T) {
+	probeErr := errors.New("capability RPC unavailable")
 	for _, tc := range []struct {
 		name, response string
-		peerVersion    int64
+		execErr        error
+		cancel         bool
 		wantError      bool
-		wantLegacy     bool
 	}{
-		{name: "one peer cannot decode native COLUMNS", response: `{"result":"cn-a:126,cn-b:108"}`, peerVersion: defines.MORPCVersion108, wantError: true},
-		{name: "v109 peer preserves COLUMNS and legacy VIEWS", response: `{"result":"cn-a:126,cn-b:109"}`, peerVersion: defines.MORPCVersion109, wantLegacy: true},
-		{name: "v110 peer preserves COLUMNS and legacy VIEWS", response: `{"result":"cn-a:126,cn-b:110"}`, peerVersion: defines.MORPCVersion110, wantLegacy: true},
-		{name: "v112 peer preserves COLUMNS and legacy VIEWS", response: `{"result":"cn-a:126,cn-b:112"}`, peerVersion: defines.MORPCVersion112, wantLegacy: true},
-		{name: "v113 peer preserves COLUMNS and legacy VIEWS", response: `{"result":"cn-a:126,cn-b:113"}`, peerVersion: defines.MORPCVersion113, wantLegacy: true},
-		{name: "v114 peer preserves COLUMNS and legacy VIEWS", response: `{"result":"cn-a:126,cn-b:114"}`, peerVersion: defines.MORPCVersion114, wantLegacy: true},
-		{name: "v115 peer preserves COLUMNS and legacy VIEWS", response: `{"result":"cn-a:126,cn-b:115"}`, peerVersion: defines.MORPCVersion115, wantLegacy: true},
-		{name: "v116 peer preserves COLUMNS and legacy VIEWS", response: `{"result":"cn-a:126,cn-b:116"}`, peerVersion: defines.MORPCVersion116, wantLegacy: true},
-		{name: "v117 peer preserves COLUMNS and legacy VIEWS", response: `{"result":"cn-a:126,cn-b:117"}`, peerVersion: defines.MORPCVersion117, wantLegacy: true},
-		{name: "v118 peer preserves TABLES and legacy VIEWS", response: `{"result":"cn-a:126,cn-b:118"}`, peerVersion: defines.MORPCVersion118, wantLegacy: true},
-		{name: "v119 peer retains TABLES and legacy VIEWS", response: `{"result":"cn-a:126,cn-b:119"}`, peerVersion: defines.MORPCVersion119, wantLegacy: true},
-		{name: "v120 peer retains TABLES and legacy VIEWS", response: `{"result":"cn-a:126,cn-b:120"}`, peerVersion: defines.MORPCVersion120, wantLegacy: true},
-		{name: "v121 peer retains TABLES and legacy VIEWS", response: `{"result":"cn-a:126,cn-b:121"}`, peerVersion: defines.MORPCVersion121, wantLegacy: true},
-		{name: "v122 peer retains TABLES and legacy VIEWS", response: `{"result":"cn-a:126,cn-b:122"}`, peerVersion: defines.MORPCVersion122, wantLegacy: true},
-		{name: "v123 peer retains TABLES and legacy VIEWS", response: `{"result":"cn-a:126,cn-b:123"}`, peerVersion: defines.MORPCVersion123, wantLegacy: true},
-		{name: "v124 peer retains TABLES and legacy VIEWS", response: `{"result":"cn-a:126,cn-b:124"}`, peerVersion: defines.MORPCVersion124, wantLegacy: true},
-		{name: "v125 peer retains TABLES and legacy VIEWS", response: `{"result":"cn-a:126,cn-b:125"}`, peerVersion: defines.MORPCVersion125, wantLegacy: true},
-		{name: "all peers support native view", response: `{"result":"cn-a:126,cn-b:126"}`, peerVersion: defines.MORPCVersion126},
+		{name: "all ready", response: `{"result":"cn-a:126,cn-b:126"}`},
+		{name: "old COLUMNS peer", response: `{"result":"cn-a:126,cn-b:108"}`, wantError: true},
+		{name: "old TABLES peer", response: `{"result":"cn-a:126,cn-b:109"}`, wantError: true},
+		{name: "old VIEWS peer", response: `{"result":"cn-a:126,cn-b:125"}`, wantError: true},
+		{name: "missing response", wantError: true},
+		{name: "invalid response", response: "not JSON", wantError: true},
+		{name: "RPC failure", execErr: probeErr, wantError: true},
+		{name: "caller cancellation", cancel: true, wantError: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			queryClient.cnResponses["cn-v126-a-query"].GetProtocolVersion.Version = defines.MORPCVersion126
-			queryClient.cnResponses["cn-v126-b-query"].GetProtocolVersion.Version = tc.peerVersion
-			ctrl := gomock.NewController(t)
-			bh := mock_frontend.NewMockBackgroundExec(ctrl)
-			var executed []string
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ctx = defines.AttachAccount(ctx, 42, 1, 2)
+			if tc.cancel {
+				cancel()
+			}
+			bh := mock_frontend.NewMockBackgroundExec(gomock.NewController(t))
 			bh.EXPECT().ClearExecResultSet().AnyTimes()
-			bh.EXPECT().Exec(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, sql string) error {
+			var rows [][]interface{}
+			if tc.response != "" {
+				rows = [][]interface{}{{tc.response}}
+			}
+			bh.EXPECT().GetExecResultSet().Return([]interface{}{newMrsForCheckTenant(rows)}).AnyTimes()
+			var executed []string
+			bh.EXPECT().Exec(gomock.Any(), gomock.Any()).DoAndReturn(func(execCtx context.Context, sql string) error {
 				executed = append(executed, sql)
+				require.Equal(t, ctx.Done(), execCtx.Done())
+				accountID, err := defines.GetAccountId(execCtx)
+				require.NoError(t, err)
+				if sql == "SELECT mo_ctl('cn', 'GetProtocolVersion', '')" {
+					require.Equal(t, uint32(catalog.System_Account), accountID)
+					require.Equal(t, uint32(catalog.System_User), defines.GetUserId(execCtx))
+					require.Equal(t, uint32(catalog.System_Role), defines.GetRoleId(execCtx))
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					return tc.execErr
+				}
+				require.Equal(t, uint32(42), accountID)
+				require.Equal(t, uint32(1), defines.GetUserId(execCtx))
+				require.Equal(t, uint32(2), defines.GetRoleId(execCtx))
 				return nil
 			}).AnyTimes()
-			bh.EXPECT().GetExecResultSet().Return([]interface{}{newMrsForCheckTenant([][]interface{}{{tc.response}})}).AnyTimes()
-
-			err := createTablesInInformationSchemaOfGeneralTenant(t.Context(), bh, service, proc)
+			err := createTablesInInformationSchemaOfGeneralTenant(ctx, bh)
 			if tc.wantError {
-				require.ErrorContains(t, err, "protocol version 109")
-				require.Equal(t, []string{"SELECT mo_ctl('cn', 'GetProtocolVersion', '')"}, executed)
-			} else {
-				require.NoError(t, err)
-				require.Contains(t, executed, sysview.InformationSchemaColumnsDDL)
-				if tc.wantLegacy {
-					require.Contains(t, executed, sysview.InformationSchemaViewsLegacyDDL)
-					require.NotContains(t, executed, sysview.InformationSchemaViewsDDL)
-				} else {
-					require.Contains(t, executed, sysview.InformationSchemaViewsDDL)
-					require.NotContains(t, executed, sysview.InformationSchemaViewsLegacyDDL)
+				require.Error(t, err)
+				require.Equal(t, []string{"SELECT mo_ctl('cn', 'GetProtocolVersion', '')"}, executed,
+					"failed capability discovery must not install predecessor views")
+				if tc.execErr != nil {
+					require.ErrorIs(t, err, tc.execErr)
 				}
+				if tc.cancel {
+					require.ErrorIs(t, err, context.Canceled)
+				}
+				return
 			}
+			require.NoError(t, err)
+			for _, ddl := range []string{sysview.InformationSchemaColumnsDDL, sysview.InformationSchemaTablesCurrentDDL,
+				sysview.InformationSchemaSchemataDDL, sysview.InformationSchemaViewsDDL} {
+				require.Contains(t, executed, ddl)
+			}
+			require.NotContains(t, executed, sysview.InformationSchemaViewsLegacyDDL)
 		})
 	}
 }
 
-func TestCreateTablesInformationSchemaUsesCallerContext(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	procCtx, cancel := context.WithCancel(proc.Ctx)
-	proc.Ctx = procCtx
-	cancel()
-	service := proc.GetService()
-	rt := moruntime.ServiceRuntime(service)
-	oldProtocol, hadProtocol := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	oldCluster, hadCluster := rt.GetGlobalVariables(moruntime.ClusterService)
-	cluster := &tenantInitializationProtocolCluster{cns: []metadata.CNService{
-		{ServiceID: "cn-v126", QueryAddress: "cn-v126-query", PipelineServiceAddress: "cn-v126-pipeline"},
-	}}
-	t.Cleanup(func() {
-		if hadProtocol {
-			rt.SetGlobalVariables(moruntime.MOProtocolVersion, oldProtocol)
-		} else {
-			rt.CompareAndDeleteGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion126)
-		}
-		if hadCluster {
-			rt.SetGlobalVariables(moruntime.ClusterService, oldCluster)
-		} else {
-			rt.CompareAndDeleteGlobalVariables(moruntime.ClusterService, cluster)
-		}
-	})
-
-	queryClient := newMockQueryClient()
-	queryClient.cnResponses["cn-v126-query"] = &querypb.Response{
-		GetProtocolVersion: &querypb.GetProtocolVersionResponse{Version: defines.MORPCVersion126},
-	}
-	proc.Base.QueryClient = queryClient
-	rt.SetGlobalVariables(moruntime.ClusterService, cluster)
-	rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion126)
-
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-	var executed []string
-	bh := mock_frontend.NewMockBackgroundExec(ctrl)
-	bh.EXPECT().GetExecResultSet().Return([]interface{}{newMrsForCheckTenant([][]interface{}{{`{"result":"cn-a:109,cn-b:109"}`}})}).AnyTimes()
+// TestCreateTablesInformationSchemaPublishesDeclaredMetadataUnconditionally
+// pins the account-creation publication contract of the declared catalog
+// metadata: the corrected COLUMNS identity (declared ENUM/SET label
+// character metadata with SQL NULL numeric classification and the unbounded
+// generated expression) and the prefix-aware STATISTICS identity publish
+// whenever account creation succeeds. Account creation installs the complete
+// current definition set or aborts, so no peer answer or deferral can leave a
+// fresh account with pre-correction metadata, and a predecessor identity is
+// never authored.
+func TestCreateTablesInformationSchemaPublishesDeclaredMetadataUnconditionally(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ctx = defines.AttachAccount(ctx, 42, 1, 2)
+	bh := mock_frontend.NewMockBackgroundExec(gomock.NewController(t))
 	bh.EXPECT().ClearExecResultSet().AnyTimes()
+	bh.EXPECT().GetExecResultSet().Return([]interface{}{
+		newMrsForCheckTenant([][]interface{}{{`{"result":"cn-a:126,cn-b:126"}`}}),
+	}).AnyTimes()
+	var executed []string
 	bh.EXPECT().Exec(gomock.Any(), gomock.Any()).DoAndReturn(
 		func(_ context.Context, sql string) error {
 			executed = append(executed, sql)
 			return nil
 		}).AnyTimes()
 
-	err := createTablesInInformationSchemaOfGeneralTenant(
-		context.Background(), bh, service, proc)
-	require.NoError(t, err)
-	require.Contains(t, executed, sysview.InformationSchemaViewsDDL)
-	require.NotContains(t, executed, sysview.InformationSchemaViewsLegacyDDL)
-}
-
-func containsSQL(sqls []string, expected string) bool {
-	for _, sql := range sqls {
-		if sql == expected {
-			return true
-		}
-	}
-	return false
-}
-
-func informationSchemaDDL(sqls []string, view string) string {
-	prefix := "CREATE VIEW information_schema." + view + " AS"
-	for _, sql := range sqls {
-		if strings.HasPrefix(sql, prefix) {
-			return sql
-		}
-	}
-	return ""
-}
-
-func containsSQLFragment(sqls []string, fragment string) bool {
-	for _, sql := range sqls {
-		if strings.Contains(sql, fragment) {
-			return true
-		}
-	}
-	return false
+	require.NoError(t, createTablesInInformationSchemaOfGeneralTenant(ctx, bh))
+	require.Contains(t, executed, sysview.InformationSchemaColumnsDDL)
+	require.Contains(t, executed, sysview.InformationSchemaStatisticsPrefixSubPartDDL)
+	// A fresh publication never installs the predecessor templates; they are
+	// recognized only for reading state older binaries persisted (historical
+	// snapshots), never authored here.
+	require.NotContains(t, executed, sysview.InformationSchemaColumnsV100DDL())
+	require.NotContains(t, executed, sysview.InformationSchemaColumnsV110DDL())
+	require.NotContains(t, executed, sysview.InformationSchemaStatisticsDDL)
 }
 
 func Test_initFunction(t *testing.T) {
@@ -1285,7 +699,7 @@ func Test_initFunction(t *testing.T) {
 					FamilyString: "INT",
 					Width:        24,
 					Locale:       &locale,
-					Oid:          uint32(defines.MYSQL_TYPE_INT24),
+					Oid:          uint32(defines.MYSQL_TYPE_LONG),
 				},
 			}),
 			Body:     "",
@@ -1314,6 +728,99 @@ func Test_initFunction(t *testing.T) {
 			"select dat_id from mo_catalog.mo_database where datname = 'db' and account_id = 0 for update;")
 		convey.So(executed, convey.ShouldContain, "rollback;")
 	})
+}
+
+func TestSQLUdfCatalogPowerBody(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ses := newSes(nil, ctrl)
+	t.Cleanup(ses.Close)
+	bh := &backgroundExecTest{}
+	bh.init()
+	stub := gostub.StubFunc(&NewBackgroundExec, bh)
+	defer stub.Reset()
+
+	ctx := defines.AttachAccountId(t.Context(), sysAccountID)
+	const db = "testdb"
+	const name = "tested"
+	const modified = "2026-11-26 12:00:00"
+	compiler := &TxnCompilerContext{dbName: db, execCtx: &ExecCtx{ses: ses, reqCtx: ctx}}
+	_, lookup := udfCatalogLookup(ctx, nil, name, db)
+	bh.sql2result["select active_revision, namespace_version, security_type from mo_catalog.mo_user_defined_function where function_id = 42;"] = resolveUdfCatalogResult(
+		[]string{"active_revision", "namespace_version", "security_type"}, []interface{}{int64(0), int64(0), "DEFINER"},
+	)
+	for _, tc := range []struct {
+		name, body, sqlMode string
+		power               bool
+	}{
+		{"addab", "$1 + $2", "", false},
+		{"nested function", "other_fn($1)", "", false},
+		{"nested function receives POW", "other_fn(pow($1,0.5))", "", true},
+		{"scalar", "pow($1,0.5)", "", true},
+		{"query with uppercase call", "SELECT POWER($1,0.5)", "", true},
+		{"query contains power in subquery", "select (select PoW($1,0.5))", "", true},
+		{"first query owns call", "select PoW($1,0.5); select 0", "", true},
+		{"trailing statement is unused", "select $1; select PoW($1,0.5)", "", false},
+		{"first nonempty query owns call", "; /* comment */ ; select PoW($1,0.5); select 0", "", true},
+		{"first nonempty set query owns call", "; (select 1 where 1=0) union all select PoW($1,0.5);", "", true},
+		{"trailing query after first nonempty query is unused", "; select $1; select PoW($1,0.5)", "", false},
+		{"CAST and CASE", "cast(case when $2 then power($1,0.5) else 0 end as double)", "", true},
+		{"CTE name with parenthesized columns", "with power(x) as (select $1) select x from power", "", false},
+		{"ordinary comment", "/* POWER($1,0.5) */ $1", "", false},
+		{"executable comment", "/*! POWER($1,0.5) */", "", true},
+		{"string literal", "'escaped ''POWER($1,0.5)'''", "", false},
+		{"identifier named POW", "select `POW` from t", "", false},
+		{"ANSI quoted table and real call", `SELECT POWER($1,0.5) FROM "app"."table"`, "ANSI_QUOTES", true},
+		{"ANSI qualified column", `SELECT "a"."POWER" FROM "app"."table" AS "a"`, "ANSI_QUOTES", false},
+		{"double quoted string", `SELECT "POWER($1,0.5)"`, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := encodeSQLUdfDefinitionBody(tc.body, tc.sqlMode)
+			if tc.power {
+				require.Equal(t, function.EncodeSQLUdfBody(tc.body), raw)
+			} else {
+				require.Equal(t, tc.body, raw, "unrelated SQL body must be unchanged in the catalog")
+			}
+			for _, record := range []struct {
+				raw    string
+				legacy bool
+			}{
+				{tc.body, true}, // Unmarked catalog records include the released writer.
+				{raw, !tc.power},
+			} {
+				bh.sql2result[lookup] = resolveUdfCatalogResult(
+					[]string{"function_id", "args", "body", "language", "rettype", "db", "modified_time", "sql_mode"},
+					[]interface{}{int64(42), "[]", record.raw, "sql", "double", db, modified, tc.sqlMode},
+				)
+				udf, err := compiler.ResolveUdf(name, nil)
+				require.NoError(t, err)
+				require.NotNil(t, udf)
+				require.Equal(t, tc.body, udf.Body)
+				require.Equal(t, record.legacy, udf.LegacyPower)
+			}
+		})
+	}
+}
+
+func TestSQLUdfPowerMarkerMatchesANSIParser(t *testing.T) {
+	const mode = "ANSI_QUOTES"
+	for _, sql := range []string{
+		`SELECT "POWER"($1,0.5)`,
+		`SELECT "app"."POWER"($1,0.5)`,
+		`SELECT app.POWER($1,0.5)`,
+	} {
+		stmt, err := mysqlparser.ParseOneWithSQLMode(t.Context(), sql, 1, mode)
+		if stmt != nil {
+			stmt.Free()
+		}
+		require.Error(t, err, "%s", sql)
+		require.Equal(t, sql, encodeSQLUdfDefinitionBody(sql, mode))
+	}
+
+	const sql = `SELECT POWER($1,0.5) FROM "app"."table"`
+	stmt, err := mysqlparser.ParseOneWithSQLMode(t.Context(), sql, 1, mode)
+	require.NoError(t, err)
+	defer stmt.Free()
+	require.Equal(t, function.EncodeSQLUdfBody(sql), encodeSQLUdfDefinitionBody(sql, mode))
 }
 
 func TestHandleGrantPrivilegeForcesPessimisticRC(t *testing.T) {
@@ -1430,7 +937,12 @@ func Test_initRole(t *testing.T) {
 		bh.EXPECT().Exec(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 		rs := mock_frontend.NewMockExecResult(ctrl)
 		rs.EXPECT().GetRowCount().Return(uint64(0)).AnyTimes()
-		bh.EXPECT().GetExecResultSet().Return([]interface{}{rs}).AnyTimes()
+		account := mock_frontend.NewMockExecResult(ctrl)
+		account.EXPECT().GetRowCount().Return(uint64(1))
+		gomock.InOrder(
+			bh.EXPECT().GetExecResultSet().Return([]interface{}{account}),
+			bh.EXPECT().GetExecResultSet().Return([]interface{}{rs}).AnyTimes(),
+		)
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -1451,7 +963,8 @@ func Test_initRole(t *testing.T) {
 				{UserName: "r2"},
 			},
 		}
-		ses := &Session{}
+		ses := newSes(nil, ctrl)
+		defer ses.Close()
 
 		err := InitRole(ctx, ses, tenant, cr)
 		convey.So(err, convey.ShouldBeNil)
@@ -6912,16 +6425,22 @@ func TestExtractPrivilegeTipsFromPlanIncludesMongoDBExternalScan(t *testing.T) {
 	)
 
 	for _, tc := range []struct {
-		name     string
-		viewPath []*plan.ViewStep
+		name           string
+		viewPath       []*plan.ViewStep
+		reservedPrefix bool
 	}{
 		{name: "direct table"},
+		{name: "reserved prefix direct table", reservedPrefix: true},
 		{
 			name:     "view",
 			viewPath: []*plan.ViewStep{{DatabaseName: dbName, ViewName: viewName, Snapshot: &plan.Snapshot{Tenant: &plan.SnapshotTenant{}}}},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			objectName := tableName
+			if tc.reservedPrefix {
+				objectName = catalog.IndexTableNamePrefix + objectName
+			}
 			p := &plan2.Plan{
 				Plan: &plan2.Plan_Query{
 					Query: &plan2.Query{
@@ -6931,7 +6450,7 @@ func TestExtractPrivilegeTipsFromPlanIncludesMongoDBExternalScan(t *testing.T) {
 								NodeType: plan.Node_EXTERNAL_SCAN,
 								ObjRef: &plan2.ObjectRef{
 									SchemaName: dbName,
-									ObjName:    tableName,
+									ObjName:    objectName,
 								},
 								ExternScan: &plan.ExternScan{
 									Type: int32(plan.ExternType_MONGODB_TB),
@@ -6954,28 +6473,10 @@ func TestExtractPrivilegeTipsFromPlanIncludesMongoDBExternalScan(t *testing.T) {
 			require.Equal(t, PrivilegeTypeSelect, arr[0].typ)
 			require.Equal(t, objectTypeTable, arr[0].objType)
 			require.Equal(t, dbName, arr[0].databaseName)
-			require.Equal(t, tableName, arr[0].tableName)
+			require.Equal(t, objectName, arr[0].tableName)
 			require.Equal(t, tc.viewPath, arr[0].viewPath)
 		})
 	}
-}
-
-func TestMongoDBExternalTableScanDetectionExcludesOtherExternalScans(t *testing.T) {
-	for _, externType := range []plan.ExternType{
-		plan.ExternType_LOAD,
-		plan.ExternType_EXTERNAL_TB,
-		plan.ExternType_ICEBERG_TB,
-		plan.ExternType_RESULT_SCAN,
-	} {
-		node := &plan.Node{
-			NodeType:   plan.Node_EXTERNAL_SCAN,
-			ExternScan: &plan.ExternScan{Type: int32(externType)},
-		}
-		require.False(t, isMongoDBExternalTableScan(node), externType.String())
-	}
-	require.False(t, isMongoDBExternalTableScan(nil))
-	require.False(t, isMongoDBExternalTableScan(&plan.Node{NodeType: plan.Node_EXTERNAL_SCAN}))
-	require.False(t, isMongoDBExternalTableScan(&plan.Node{NodeType: plan.Node_TABLE_SCAN}))
 }
 
 func TestAuthenticateMongoDBExternalScanSelectPrivilege(t *testing.T) {
@@ -6992,10 +6493,13 @@ func TestAuthenticateMongoDBExternalScanSelectPrivilege(t *testing.T) {
 		viewPath       []*plan.ViewStep
 		tableSelect    bool
 		addRevokedView bool
+		reservedPrefix bool
 		want           bool
 	}{
 		{name: "table select revoked"},
 		{name: "table select granted", tableSelect: true, want: true},
+		{name: "reserved prefix table select revoked", reservedPrefix: true},
+		{name: "reserved prefix table select granted", reservedPrefix: true, tableSelect: true, want: true},
 		{
 			name:           "view select revoked",
 			viewPath:       []*plan.ViewStep{{DatabaseName: dbName, ViewName: viewName, Snapshot: &plan.Snapshot{Tenant: &plan.SnapshotTenant{}}}},
@@ -7004,6 +6508,10 @@ func TestAuthenticateMongoDBExternalScanSelectPrivilege(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			objectName := tableName
+			if tc.reservedPrefix {
+				objectName = catalog.IndexTableNamePrefix + objectName
+			}
 			ctrl := gomock.NewController(t)
 			defer ctrl.Finish()
 
@@ -7021,7 +6529,7 @@ func TestAuthenticateMongoDBExternalScanSelectPrivilege(t *testing.T) {
 			sql2result := makeSql2ExecResult2(userID, [][]interface{}{
 				{roleID, false},
 			}, nil, nil, nil, nil, nil, nil, nil)
-			addTablePrivilegeResultsForRole(t, sql2result, roleID, dbName, tableName, map[PrivilegeType]bool{
+			addTablePrivilegeResultsForRole(t, sql2result, roleID, dbName, objectName, map[PrivilegeType]bool{
 				PrivilegeTypeSelect: tc.tableSelect,
 			})
 			if tc.addRevokedView {
@@ -7040,7 +6548,7 @@ func TestAuthenticateMongoDBExternalScanSelectPrivilege(t *testing.T) {
 						NodeType: plan.Node_EXTERNAL_SCAN,
 						ObjRef: &plan.ObjectRef{
 							SchemaName: dbName,
-							ObjName:    tableName,
+							ObjName:    objectName,
 						},
 						ExternScan: &plan.ExternScan{
 							Type:        int32(plan.ExternType_MONGODB_TB),
@@ -7630,7 +7138,7 @@ func TestNamedWindowValidationDependencyRequiresSelectPrivilege(t *testing.T) {
 	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
 		"select 1 from nation window unused_w as (order by (select r_name from region limit 1))", 1)
 	require.NoError(t, err)
-	queryPlan, err := plan2.BuildPlan(plan2.NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false)
+	queryPlan, err := plan2.BuildPlan(plan2.NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
 	require.NoError(t, err)
 	dependencies := queryPlan.GetQuery().GetCatalogDependencies()
 	require.Len(t, dependencies, 2)
@@ -7675,17 +7183,25 @@ type namedWindowAuthorizationCompilerContext struct {
 	*plan2.MockCompilerContext
 	mongoObject *plan.ObjectRef
 	mongoTable  *plan.TableDef
+	csvObject   *plan.ObjectRef
+	csvTable    *plan.TableDef
 }
 
 func (c *namedWindowAuthorizationCompilerContext) DatabaseExists(name string, snapshot *plan2.Snapshot) bool {
-	return name == "mongo_window_auth" || c.MockCompilerContext.DatabaseExists(name, snapshot)
+	return name == "mongo_window_auth" || name == "csv_window_auth" || c.MockCompilerContext.DatabaseExists(name, snapshot)
 }
 
-func (c *namedWindowAuthorizationCompilerContext) Resolve(dbName, tableName string, snapshot *plan2.Snapshot) (*plan.ObjectRef, *plan.TableDef, error) {
-	if dbName == "mongo_window_auth" && tableName == "events" {
-		return plan2.DeepCopyObjectRef(c.mongoObject), plan2.DeepCopyTableDef(c.mongoTable, true), nil
+func (c *namedWindowAuthorizationCompilerContext) Resolve(dbName, tableName string, snapshot *plan2.Snapshot, borrowOutput *plan2.TableResolution) (*plan.ObjectRef, *plan.TableDef, error) {
+	borrowOutput.Reset()
+	if tableName == "events" {
+		switch dbName {
+		case "mongo_window_auth":
+			return plan2.DeepCopyObjectRef(c.mongoObject), plan2.DeepCopyTableDef(c.mongoTable, true), nil
+		case "csv_window_auth":
+			return plan2.DeepCopyObjectRef(c.csvObject), plan2.DeepCopyTableDef(c.csvTable, true), nil
+		}
 	}
-	return c.MockCompilerContext.Resolve(dbName, tableName, snapshot)
+	return c.MockCompilerContext.Resolve(dbName, tableName, snapshot, nil)
 }
 
 func TestNamedWindowValidationSpecialScansRequireSelectPrivilege(t *testing.T) {
@@ -7719,15 +7235,24 @@ func TestNamedWindowValidationSpecialScansRequireSelectPrivilege(t *testing.T) {
 				Createsql: sqlmongodb.BuildCreateSQLEnvelope(mongoMapping),
 				Cols:      []*plan.ColDef{{Name: "event_id", Typ: plan.Type{Id: int32(types.T_int64)}}},
 			},
+			csvObject: &plan.ObjectRef{
+				Db: 3, Obj: 4, SchemaName: "csv_window_auth", ObjName: "events",
+			},
+			csvTable: &plan.TableDef{
+				Name: "events", DbName: "csv_window_auth", DbId: 3, TblId: 4,
+				TableType: catalog.SystemExternalRel,
+				Cols:      []*plan.ColDef{{Name: "event_id", Typ: plan.Type{Id: int32(types.T_int64)}}},
+			},
 		}
 	}
 
 	tests := []struct {
-		name      string
-		sql       string
-		database  string
-		table     string
-		grantScan bool
+		name         string
+		sql          string
+		database     string
+		table        string
+		grantScan    bool
+		resultTables string
 	}{
 		{
 			name:     "unused MongoDB definition is rejected without select",
@@ -7741,8 +7266,23 @@ func TestNamedWindowValidationSpecialScansRequireSelectPrivilege(t *testing.T) {
 		},
 		{
 			name:     "used MongoDB window control succeeds with select",
-			database: "mongo_window_auth", table: "events", grantScan: true,
+			database: "mongo_window_auth", table: "events", grantScan: true, resultTables: "nation, events",
 			sql: "select sum(n_nationkey) over w from nation window w as (order by (select event_id from mongo_window_auth.events limit 1))",
+		},
+		{
+			name:     "unused CSV definition is rejected without select",
+			database: "csv_window_auth", table: "events",
+			sql: "select 1 from nation window w as (order by (select event_id from csv_window_auth.events limit 1))",
+		},
+		{
+			name:     "unused CSV definition succeeds with select",
+			database: "csv_window_auth", table: "events", grantScan: true,
+			sql: "select 1 from nation window w as (order by (select event_id from csv_window_auth.events limit 1))",
+		},
+		{
+			name:     "used CSV window control succeeds with select",
+			database: "csv_window_auth", table: "events", grantScan: true, resultTables: "nation, events",
+			sql: "select sum(n_nationkey) over w from nation window w as (order by (select event_id from csv_window_auth.events limit 1))",
 		},
 		{
 			name:     "unused table_changes definition is rejected without select",
@@ -7765,8 +7305,13 @@ func TestNamedWindowValidationSpecialScansRequireSelectPrivilege(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, tc.sql, 1)
 			require.NoError(t, err)
-			queryPlan, err := plan2.BuildPlan(newCompilerContext(), stmt, false)
+			queryPlan, err := plan2.BuildPlan(newCompilerContext(), stmt, false, nil)
 			require.NoError(t, err)
+			expectedResultTables := tc.resultTables
+			if expectedResultTables == "" {
+				expectedResultTables = "nation"
+			}
+			require.Equal(t, expectedResultTables, getTablesFromPlan(queryPlan), "validation-only carriers must not add result-table names")
 
 			ctrl := gomock.NewController(t)
 			defer ctrl.Finish()
@@ -8110,6 +7655,7 @@ func addTablePrivilegeResultsForRole(
 	privTypes := []PrivilegeType{
 		PrivilegeTypeSelect,
 		PrivilegeTypeInsert,
+		PrivilegeTypeUpdate,
 		PrivilegeTypeDelete,
 		PrivilegeTypeTableAll,
 		PrivilegeTypeTableOwnership,
@@ -8155,6 +7701,18 @@ func addViewPrivilegeResultsForRole(
 		levels, err := getPrivilegeLevelsOfObjectType(context.TODO(), entry.objType)
 		require.NoError(t, err)
 		for _, level := range levels {
+			sql, err := getSqlForPrivilege(context.TODO(), roleID, entry, level)
+			require.NoError(t, err)
+			rows := [][]interface{}{}
+			if allowed[privType] {
+				rows = [][]interface{}{{entry.privilegeId, true}}
+			}
+			sql2result[sql] = newMrsForWithGrantOptionPrivilege(rows)
+		}
+		// View enforcement also probes the exact-relation table-class grants
+		// written with the table spelling, so key that space too.
+		entry.objType = objectTypeTable
+		for _, level := range exactRelationPrivilegeLevels {
 			sql, err := getSqlForPrivilege(context.TODO(), roleID, entry, level)
 			require.NoError(t, err)
 			rows := [][]interface{}{}
@@ -8232,6 +7790,7 @@ func Test_doGrantRole(t *testing.T) {
 			}
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
 		err := doGrantRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeNil)
 	})
@@ -8312,6 +7871,7 @@ func Test_doGrantRole(t *testing.T) {
 			}
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
 		err := doGrantRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeNil)
 	})
@@ -8418,6 +7978,7 @@ func Test_doGrantRole(t *testing.T) {
 			}
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
 		err := doGrantRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeNil)
 	})
@@ -8527,6 +8088,7 @@ func Test_doGrantRole(t *testing.T) {
 			}
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
 		err := doGrantRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeNil)
 	})
@@ -8642,6 +8204,7 @@ func Test_doGrantRole(t *testing.T) {
 			}
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
 		err := doGrantRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeNil)
 	})
@@ -8707,6 +8270,7 @@ func Test_doGrantRole(t *testing.T) {
 			}
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
 		err := doGrantRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeError)
 	})
@@ -8823,6 +8387,7 @@ func Test_doGrantRole(t *testing.T) {
 			}
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
 		err := doGrantRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeError)
 	})
@@ -8890,6 +8455,7 @@ func Test_doGrantRole(t *testing.T) {
 			}
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
 		err := doGrantRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeError)
 	})
@@ -8965,6 +8531,7 @@ func Test_doGrantRole(t *testing.T) {
 			}
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
 		err := doGrantRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeError)
 	})
@@ -9037,6 +8604,7 @@ func Test_doRevokeRole(t *testing.T) {
 			}
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
 		err := doRevokeRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeNil)
 		convey.So(forcedPessimisticRC, convey.ShouldBeTrue)
@@ -9102,6 +8670,7 @@ func Test_doRevokeRole(t *testing.T) {
 			}
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
 		err := doRevokeRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeNil)
 	})
@@ -9170,6 +8739,7 @@ func Test_doRevokeRole(t *testing.T) {
 			}
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
 		err := doRevokeRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeError)
 	})
@@ -9242,6 +8812,7 @@ func Test_doRevokeRole(t *testing.T) {
 			}
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
 		err := doRevokeRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeError)
 	})
@@ -9309,6 +8880,7 @@ func Test_doRevokeRole(t *testing.T) {
 			}
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
 		err := doRevokeRole(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeNil)
 	})
@@ -9620,6 +9192,9 @@ func Test_doGrantPrivilege(t *testing.T) {
 					})
 					bh.sql2result[sql] = mrs
 					registerLockedSQL(bh, sql, mrs)
+					grantSQL, err := lockedGrantRelationSQL(ses.GetTxnHandler().GetTxnCtx(), dbName, tableName, 0)
+					require.NoError(t, err)
+					bh.sql2result[grantSQL] = newMrsForLockedGrantRelation(0, catalog.SystemOrdinaryRel, "")
 				}
 			}
 
@@ -9791,6 +9366,17 @@ func Test_doGrantPrivilege(t *testing.T) {
 	})
 }
 
+func newMrsForLockedGrantRelation(id int64, kind, extra string) *MysqlResultSet {
+	mrs := &MysqlResultSet{}
+	for _, name := range []string{"rel_logical_id", "relkind", "extra_info"} {
+		col := &MysqlColumn{}
+		col.SetName(name)
+		mrs.AddColumn(col)
+	}
+	mrs.AddRow([]interface{}{id, kind, extra})
+	return mrs
+}
+
 func TestGrantPrivilegeLocksObjectLifecycle(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	ses := newSes(nil, ctrl)
@@ -9807,6 +9393,8 @@ func TestGrantPrivilegeLocksObjectLifecycle(t *testing.T) {
 		require.NoError(t, err)
 		return strings.TrimSuffix(sql, ";") + " for share;"
 	}
+	grantRelationSQL, err := lockedGrantRelationSQL(ctx, "d", "t", 42)
+	require.NoError(t, err)
 	lockedViewSQL := func(viewName string) string {
 		sql, err := getSqlForCheckDatabaseView(ctx, "d", viewName)
 		require.NoError(t, err)
@@ -9847,7 +9435,7 @@ func TestGrantPrivilegeLocksObjectLifecycle(t *testing.T) {
 				Level: tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE, DbName: "d", TabName: "t",
 			},
 			objectID:     42,
-			expectedSQLs: []string{lockedDatabaseSQL("d"), lockedTableSQL("t")},
+			expectedSQLs: []string{lockedDatabaseSQL("d"), lockedTableSQL("t"), grantRelationSQL},
 		},
 		{
 			name:       "exact view locks database before relation",
@@ -9865,6 +9453,10 @@ func TestGrantPrivilegeLocksObjectLifecycle(t *testing.T) {
 			bh := &backgroundExecTest{}
 			bh.init()
 			for _, sql := range testCase.expectedSQLs {
+				if sql == grantRelationSQL {
+					bh.sql2result[sql] = newMrsForLockedGrantRelation(testCase.objectID, catalog.SystemOrdinaryRel, "")
+					continue
+				}
 				objectID := testCase.objectID
 				if sql == lockedDatabaseSQL("d") && len(testCase.expectedSQLs) > 1 {
 					objectID = 11
@@ -9880,9 +9472,93 @@ func TestGrantPrivilegeLocksObjectLifecycle(t *testing.T) {
 		})
 	}
 
+	t.Run("index prefixed external table uses locked catalog metadata", func(t *testing.T) {
+		const tableName = "__mo_index_events"
+		grantSQL, err := lockedGrantRelationSQL(ctx, "d", tableName, 42)
+		require.NoError(t, err)
+		for _, tc := range []struct {
+			name, kind, extra string
+			wantErr           bool
+		}{
+			{name: "external table", kind: catalog.SystemExternalRel},
+			{name: "physical index", kind: catalog.SystemOrdinaryRel, wantErr: true},
+			{name: "external relation with physical index marker", kind: catalog.SystemExternalRel,
+				extra: string(api.MustMarshalTblExtra(&api.SchemaExtra{FeatureFlag: features.IndexTable})), wantErr: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				bh := &backgroundExecTest{}
+				bh.init()
+				bh.sql2result[lockedDatabaseSQL("d")] = newMrsForCheckDatabase([][]interface{}{{int64(11)}})
+				bh.sql2result[lockedTableSQL(tableName)] = newMrsForCheckDatabaseTable([][]interface{}{{int64(42)}})
+				bh.sql2result[grantSQL] = newMrsForLockedGrantRelation(42, tc.kind, tc.extra)
+
+				_, objectID, err := checkPrivilegeObjectTypeAndPrivilegeLevelForGrant(
+					ctx, ses, bh, tree.OBJECT_TYPE_TABLE,
+					tree.PrivilegeLevel{Level: tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE, DbName: "d", TabName: tableName})
+				if tc.wantErr {
+					require.ErrorContains(t, err, "internal relation")
+				} else {
+					require.NoError(t, err)
+					require.Equal(t, int64(42), objectID)
+				}
+				require.Equal(t, []string{lockedDatabaseSQL("d"), lockedTableSQL(tableName), grantSQL}, bh.executedSQLs)
+			})
+		}
+	})
+
+	t.Run("renamed physical relation cannot receive an exact grant", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, kind string
+			extra      string
+		}{
+			{"feature bit", catalog.SystemOrdinaryRel, string(api.MustMarshalTblExtra(&api.SchemaExtra{FeatureFlag: features.IndexTable}))},
+			{"legacy plugin kind", "unregistered_plugin_index", ""},
+			{"invalid metadata", catalog.SystemOrdinaryRel, "\xff"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				bh := &backgroundExecTest{}
+				bh.init()
+				bh.sql2result[lockedDatabaseSQL("d")] = newMrsForCheckDatabase([][]interface{}{{int64(11)}})
+				bh.sql2result[lockedTableSQL("t")] = newMrsForCheckDatabaseTable([][]interface{}{{int64(42)}})
+				bh.sql2result[grantRelationSQL] = newMrsForLockedGrantRelation(42, tc.kind, tc.extra)
+				roleSQL, roleErr := getSqlForRoleIdOfRole(ctx, "r1")
+				require.NoError(t, roleErr)
+				bh.sql2result[roleSQL] = newMrsForRoleIdOfRole([][]interface{}{{int64(7)}})
+				stmt := &tree.GrantPrivilege{
+					Privileges: []*tree.Privilege{{Type: tree.PRIVILEGE_TYPE_STATIC_SELECT}},
+					ObjType:    tree.OBJECT_TYPE_TABLE,
+					Level:      &tree.PrivilegeLevel{Level: tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE, DbName: "d", TabName: "t"},
+					Roles:      []*tree.Role{{UserName: "r1"}},
+				}
+				require.Error(t, doGrantPrivilege(ctx, ses, stmt, bh))
+				for _, sql := range bh.executedSQLs {
+					require.NotContains(t, strings.ToLower(sql), "insert into mo_catalog.mo_role_privs")
+					require.NotContains(t, strings.ToLower(sql), "update mo_catalog.mo_role_privs")
+				}
+			})
+		}
+	})
+
+	t.Run("locked grant relation preserves catalog decoding errors", func(t *testing.T) {
+		bh := &backgroundExecTest{}
+		bh.init()
+		result := mock_frontend.NewMockExecResult(ctrl)
+		result.EXPECT().GetRowCount().Return(uint64(1)).AnyTimes()
+		decodeErr := errors.New("catalog logical ID decode failed")
+		result.EXPECT().GetInt64(ctx, uint64(0), uint64(0)).Return(int64(0), decodeErr)
+		bh.sql2result[grantRelationSQL] = result
+		require.ErrorIs(t, checkLockedGrantRelation(ctx, bh, "d", "t", 42), decodeErr)
+	})
+
 	t.Run("hidden index relation cannot become an authorization object", func(t *testing.T) {
 		bh := &backgroundExecTest{}
 		bh.init()
+		tableName := catalog.IndexTableNamePrefix + "legacy"
+		grantSQL, grantErr := lockedGrantRelationSQL(ctx, "d", tableName, 42)
+		require.NoError(t, grantErr)
+		bh.sql2result[lockedDatabaseSQL("d")] = newMrsForCheckDatabase([][]interface{}{{int64(11)}})
+		bh.sql2result[lockedTableSQL(tableName)] = newMrsForCheckDatabaseTable([][]interface{}{{int64(42)}})
+		bh.sql2result[grantSQL] = newMrsForLockedGrantRelation(42, catalog.SystemIndexRel, "")
 		_, _, err := checkPrivilegeObjectTypeAndPrivilegeLevelForGrant(
 			ctx,
 			ses,
@@ -9891,11 +9567,11 @@ func TestGrantPrivilegeLocksObjectLifecycle(t *testing.T) {
 			tree.PrivilegeLevel{
 				Level:   tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE,
 				DbName:  "d",
-				TabName: catalog.IndexTableNamePrefix + "legacy",
+				TabName: tableName,
 			},
 		)
 		require.ErrorContains(t, err, "cannot grant privileges on internal relation")
-		require.Empty(t, bh.executedSQLs)
+		require.Equal(t, []string{lockedDatabaseSQL("d"), lockedTableSQL(tableName), grantSQL}, bh.executedSQLs)
 	})
 
 	for _, testCase := range []struct {
@@ -10476,6 +10152,220 @@ func Test_doRevokePrivilege(t *testing.T) {
 			convey.So(err, convey.ShouldBeNil)
 		}
 	})
+	convey.Convey("revoke on relation deletes both spellings and ALL clears every privilege row (issue #32444 challenge)", t, func() {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		bh := &backgroundExecTest{}
+		bh.init()
+
+		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
+		defer bhStub.Reset()
+
+		dbName := "d"
+		tableName := "t"
+		ctx := context.WithValue(context.TODO(), defines.TenantIDKey{}, uint32(sysAccountID))
+
+		cases := []struct {
+			name    string
+			objTyp  tree.ObjectType
+			priv    tree.PrivilegeType
+			level   *tree.PrivilegeLevel
+			isView  bool
+			legacy  bool
+			wantAll bool
+		}{
+			{
+				name:   "all on table clears every relation privilege row",
+				objTyp: tree.OBJECT_TYPE_TABLE,
+				priv:   tree.PRIVILEGE_TYPE_STATIC_ALL,
+				level: &tree.PrivilegeLevel{
+					Level:   tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE,
+					DbName:  dbName,
+					TabName: tableName,
+				},
+				isView:  false,
+				wantAll: true,
+			},
+			{
+				name:   "all on view clears every relation privilege row",
+				objTyp: tree.OBJECT_TYPE_VIEW,
+				priv:   tree.PRIVILEGE_TYPE_STATIC_ALL,
+				level: &tree.PrivilegeLevel{
+					Level:   tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE,
+					DbName:  dbName,
+					TabName: tableName,
+				},
+				isView:  true,
+				wantAll: true,
+			},
+			{
+				name:   "select on table deletes both stored spellings",
+				objTyp: tree.OBJECT_TYPE_TABLE,
+				priv:   tree.PRIVILEGE_TYPE_STATIC_SELECT,
+				level: &tree.PrivilegeLevel{
+					Level:   tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE,
+					DbName:  dbName,
+					TabName: tableName,
+				},
+				isView: false,
+			},
+			{
+				name:   "select on view deletes both stored spellings",
+				objTyp: tree.OBJECT_TYPE_VIEW,
+				priv:   tree.PRIVILEGE_TYPE_STATIC_SELECT,
+				level: &tree.PrivilegeLevel{
+					Level:   tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE,
+					DbName:  dbName,
+					TabName: tableName,
+				},
+				isView: true,
+			},
+			{
+				name:   "unqualified select on table uses the relation delete too",
+				objTyp: tree.OBJECT_TYPE_TABLE,
+				priv:   tree.PRIVILEGE_TYPE_STATIC_SELECT,
+				level: &tree.PrivilegeLevel{
+					Level:   tree.PRIVILEGE_LEVEL_TYPE_TABLE,
+					TabName: tableName,
+				},
+				isView: false,
+			},
+			{
+				name:   "table wildcard all keeps the class-specific legacy delete",
+				objTyp: tree.OBJECT_TYPE_TABLE,
+				priv:   tree.PRIVILEGE_TYPE_STATIC_ALL,
+				level: &tree.PrivilegeLevel{
+					Level:  tree.PRIVILEGE_LEVEL_TYPE_DATABASE_STAR,
+					DbName: dbName,
+				},
+				legacy: true,
+			},
+			{
+				name:   "view wildcard select keeps the class-specific legacy delete",
+				objTyp: tree.OBJECT_TYPE_VIEW,
+				priv:   tree.PRIVILEGE_TYPE_STATIC_SELECT,
+				level: &tree.PrivilegeLevel{
+					Level:  tree.PRIVILEGE_LEVEL_TYPE_DATABASE_STAR,
+					DbName: dbName,
+				},
+				legacy: true,
+			},
+			{
+				name:   "star star all keeps the class-specific legacy delete",
+				objTyp: tree.OBJECT_TYPE_TABLE,
+				priv:   tree.PRIVILEGE_TYPE_STATIC_ALL,
+				level: &tree.PrivilegeLevel{
+					Level: tree.PRIVILEGE_LEVEL_TYPE_STAR_STAR,
+				},
+				legacy: true,
+			},
+			{
+				name:   "all on account keeps the legacy exact-row delete",
+				objTyp: tree.OBJECT_TYPE_ACCOUNT,
+				priv:   tree.PRIVILEGE_TYPE_STATIC_ALL,
+				level: &tree.PrivilegeLevel{
+					Level: tree.PRIVILEGE_LEVEL_TYPE_STAR,
+				},
+				legacy: true,
+			},
+		}
+
+		for _, c := range cases {
+			stmt := &tree.RevokePrivilege{
+				Privileges: []*tree.Privilege{
+					{Type: c.priv},
+				},
+				ObjType: c.objTyp,
+				Level:   c.level,
+				Roles: []*tree.Role{
+					{UserName: "r1"},
+				},
+			}
+			priv := determinePrivilegeSetOfStatement(stmt)
+			ses := newSes(priv, ctrl)
+			ses.SetDatabaseName("d")
+
+			bh.sql2result["begin;"] = nil
+			bh.sql2result["commit;"] = nil
+			bh.sql2result["rollback;"] = nil
+
+			for i, role := range stmt.Roles {
+				sql, _ := getSqlForRoleIdOfRole(context.TODO(), role.UserName)
+				mrs := newMrsForRoleIdOfRole([][]interface{}{
+					{i},
+				})
+				bh.sql2result[sql] = mrs
+			}
+
+			switch c.level.Level {
+			case tree.PRIVILEGE_LEVEL_TYPE_TABLE, tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE:
+				var sql string
+				if c.isView {
+					sql, _ = getSqlForCheckDatabaseView(ctx, dbName, tableName)
+				} else {
+					sql, _ = getSqlForCheckDatabaseTable(ctx, dbName, tableName)
+				}
+				mrs := newMrsForCheckDatabaseTable([][]interface{}{
+					{0},
+				})
+				bh.sql2result[sql] = mrs
+			case tree.PRIVILEGE_LEVEL_TYPE_DATABASE_STAR:
+				// the wildcard resolve executes the unlocked database id lookup
+				dbSQL, lookErr := getSqlForCheckDatabase(ctx, c.level.DbName)
+				convey.So(lookErr, convey.ShouldBeNil)
+				bh.sql2result[dbSQL] = newMrsForCheckDatabase([][]interface{}{
+					{0},
+				})
+			case tree.PRIVILEGE_LEVEL_TYPE_STAR_STAR:
+			}
+
+			objType, err := convertAstObjectTypeToObjectType(ctx, stmt.ObjType)
+			convey.So(err, convey.ShouldBeNil)
+
+			privLevel, objId, err := checkPrivilegeObjectTypeAndPrivilegeLevel(ctx, ses, bh, stmt.ObjType, *stmt.Level)
+			convey.So(err, convey.ShouldBeNil)
+
+			privType, err := convertAstPrivilegeTypeToPrivilegeType(ctx, stmt.Privileges[0].Type, stmt.ObjType)
+			convey.So(err, convey.ShouldBeNil)
+			sql := getSqlForCheckRoleHasPrivilege(0, objType, objId, int64(privType))
+			bh.sql2result[sql] = newMrsForCheckRoleHasPrivilege([][]interface{}{})
+
+			switch c.level.Level {
+			case tree.PRIVILEGE_LEVEL_TYPE_TABLE, tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE:
+				registerLockedObjects(ctx, bh, dbName, tableName, c.isView)
+			case tree.PRIVILEGE_LEVEL_TYPE_DATABASE_STAR:
+				// only the database row lock runs for a wildcard revoke
+				registerLockedObjects(ctx, bh, dbName, "", false)
+			}
+
+			before := len(bh.executedSQLs)
+			err = doRevokePrivilege(ses.GetTxnHandler().GetTxnCtx(), ses, stmt, bh)
+			convey.So(err, convey.ShouldBeNil)
+
+			convey.So(len(bh.executedSQLs), convey.ShouldBeGreaterThan, before)
+			deleteSQL := bh.executedSQLs[len(bh.executedSQLs)-1]
+			switch {
+			case c.legacy:
+				expected := getSqlForDeleteRolePrivs(0, objType.String(), objId, int64(privType), privLevel.String())
+				convey.So(deleteSQL, convey.ShouldEqual, expected)
+				convey.So(strings.Contains(deleteSQL, `obj_type in ("table","view")`), convey.ShouldBeFalse)
+				convey.So(strings.Contains(deleteSQL, `privilege_level in ("d.t","t")`), convey.ShouldBeFalse)
+			case c.wantAll:
+				expected := getSqlForDeleteRelationAllRolePrivs(0, objId)
+				convey.So(deleteSQL, convey.ShouldEqual, expected)
+				convey.So(strings.Contains(deleteSQL, `obj_type in ("table","view")`), convey.ShouldBeTrue)
+				convey.So(strings.Contains(deleteSQL, `privilege_level in ("d.t","t")`), convey.ShouldBeTrue)
+				convey.So(strings.Contains(deleteSQL, "privilege_id"), convey.ShouldBeFalse)
+			default:
+				expected := getSqlForDeleteRelationRolePrivs(0, objId, int64(privType))
+				convey.So(deleteSQL, convey.ShouldEqual, expected)
+				convey.So(strings.Contains(deleteSQL, `obj_type in ("table","view")`), convey.ShouldBeTrue)
+				convey.So(strings.Contains(deleteSQL, `privilege_level in ("d.t","t")`), convey.ShouldBeTrue)
+				convey.So(strings.Contains(deleteSQL, fmt.Sprintf("privilege_id = %d", int64(privType))), convey.ShouldBeTrue)
+			}
+		}
+	})
 }
 
 func Test_doDropFunctionWithDB(t *testing.T) {
@@ -10645,6 +10535,30 @@ func Test_doDropFunctionIfExistsWithDifferentOverload(t *testing.T) {
 	}
 }
 
+func TestDeleteUserDefinedFunctionRevisionsIfPresent(t *testing.T) {
+	ctx := context.Background()
+	functionID := int64(91)
+	deleteSQL := fmt.Sprintf(deleteUserDefinedFunctionRevisionsFormat, functionID)
+
+	t.Run("missing revision table is compatible with legacy SQL UDF drop", func(t *testing.T) {
+		bh := &backgroundExecTest{}
+		bh.init()
+		bh.sql2err[deleteSQL] = moerr.NewNoSuchTableNoCtx("mo_catalog", "mo_function_revisions")
+
+		require.NoError(t, deleteUserDefinedFunctionRevisionsIfPresent(ctx, bh, functionID))
+		require.Equal(t, []string{deleteSQL}, bh.executedSQLs)
+	})
+
+	t.Run("unexpected cleanup failure is not hidden", func(t *testing.T) {
+		bh := &backgroundExecTest{}
+		bh.init()
+		wantErr := errors.New("revision cleanup failed")
+		bh.sql2err[deleteSQL] = wantErr
+
+		require.ErrorIs(t, deleteUserDefinedFunctionRevisionsIfPresent(ctx, bh, functionID), wantErr)
+	})
+}
+
 func Test_doDropRole(t *testing.T) {
 	convey.Convey("drop role succ", t, func() {
 		ctrl := gomock.NewController(t)
@@ -10692,8 +10606,8 @@ func Test_doDropRole(t *testing.T) {
 		convey.So(err, convey.ShouldBeNil)
 		roleLookup, lookupErr := getSqlForRoleIdOfRole(context.TODO(), stmt.Roles[0].UserName)
 		require.NoError(t, lookupErr)
-		require.Equal(t, []string{"begin;", "select 1", roleLookup}, bh.executedSQLs[:3])
-		require.Equal(t, fmt.Sprintf(deleteRoleFromMoRoleRuleFormat, int64(0)), bh.executedSQLs[3])
+		require.Equal(t, []string{"begin;", "select 1", "select 1", roleLookup}, bh.executedSQLs[:4])
+		require.Equal(t, fmt.Sprintf(deleteRoleFromMoRoleRuleFormat, int64(0)), bh.executedSQLs[4])
 		require.Nil(t, ses.ruleCache)
 	})
 	convey.Convey("drop role succ (if exists)", t, func() {
@@ -10894,6 +10808,7 @@ func Test_doDropUser(t *testing.T) {
 			}
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
 		err := doDropUser(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeNil)
 	})
@@ -10949,6 +10864,7 @@ func Test_doDropUser(t *testing.T) {
 			}
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
 		err := doDropUser(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeNil)
 	})
@@ -11005,6 +10921,7 @@ func Test_doDropUser(t *testing.T) {
 			}
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
 		err := doDropUser(ses.GetTxnHandler().GetTxnCtx(), ses, stmt)
 		convey.So(err, convey.ShouldBeError)
 	})
@@ -11250,6 +11167,7 @@ func TestInitProcedurePersistsCreationSQLMode(t *testing.T) {
 
 	bh := &backgroundExecTest{}
 	bh.init()
+	seedAccountUser(bh, 0, "root")
 	bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 	defer bhStub.Reset()
 
@@ -11283,6 +11201,7 @@ func TestInitProcedurePersistsDefaultBoolSumAvgSQLMode(t *testing.T) {
 
 	bh := &backgroundExecTest{}
 	bh.init()
+	seedAccountUser(bh, 0, "root")
 	bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 	defer bhStub.Reset()
 
@@ -11315,6 +11234,7 @@ func TestInitProcedurePersistsDeclaredArgumentType(t *testing.T) {
 
 	bh := &backgroundExecTest{}
 	bh.init()
+	seedAccountUser(bh, 0, "root")
 	bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 	defer bhStub.Reset()
 
@@ -11366,18 +11286,20 @@ func TestUpsertStoredProcedureReplaceAndDuplicateHandling(t *testing.T) {
 	t.Run("replace updates the existing catalog row", func(t *testing.T) {
 		bh := &backgroundExecTest{}
 		bh.init()
+		seedAccountUser(bh, 0, "root")
 		bh.sql2result[checkSQL] = newMrsForPasswordOfUser([][]interface{}{{int64(99)}})
 
 		require.NoError(t, upsertStoredProcedure(ctx, bh, tenant, definition, true))
-		require.Len(t, bh.executedSQLs, 2)
+		require.Len(t, bh.executedSQLs, 3)
 		require.Equal(t, checkSQL, bh.executedSQLs[0])
-		require.Contains(t, bh.executedSQLs[1], "update mo_catalog.mo_stored_procedure")
-		require.Contains(t, bh.executedSQLs[1], "where proc_id = 99")
+		require.Contains(t, bh.executedSQLs[2], "update mo_catalog.mo_stored_procedure")
+		require.Contains(t, bh.executedSQLs[2], "where proc_id = 99")
 	})
 
 	t.Run("non replace rejects an existing catalog row before persistence", func(t *testing.T) {
 		bh := &backgroundExecTest{}
 		bh.init()
+		seedAccountUser(bh, 0, "root")
 		bh.sql2result[checkSQL] = newMrsForPasswordOfUser([][]interface{}{{int64(99)}})
 
 		require.ErrorContains(t, upsertStoredProcedure(ctx, bh, tenant, definition, false), "procedure p_replace already exists")
@@ -11387,10 +11309,11 @@ func TestUpsertStoredProcedureReplaceAndDuplicateHandling(t *testing.T) {
 	t.Run("replace rejects an invalid existing catalog id", func(t *testing.T) {
 		bh := &backgroundExecTest{}
 		bh.init()
+		seedAccountUser(bh, 0, "root")
 		bh.sql2result[checkSQL] = newMrsForPasswordOfUser([][]interface{}{{"not-an-id"}})
 
 		require.Error(t, upsertStoredProcedure(ctx, bh, tenant, definition, true))
-		require.Equal(t, []string{checkSQL}, bh.executedSQLs)
+		require.Equal(t, []string{checkSQL, "select user_id, user_name, user_host from mo_catalog.mo_user where user_id = 0 order by user_id for update;"}, bh.executedSQLs)
 	})
 }
 
@@ -11401,6 +11324,7 @@ func Test_initProcedure(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		seedAccountUser(bh, 0, "root")
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -11428,6 +11352,7 @@ func Test_initProcedure(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		seedAccountUser(bh, 0, "root")
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -11492,6 +11417,7 @@ func TestDoSwitchRolePrimaryRoleInvalidatesRuleCache(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		seedAccountUser(bh, 0, "root")
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -11562,6 +11488,7 @@ func TestGetSessionSysVar(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		seedAccountUser(bh, 0, "root")
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -11599,6 +11526,7 @@ func TestGetSessionSysVar_MapMissFallsBackToDefault(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		seedAccountUser(bh, 0, "root")
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
 		bh.sql2result["begin;"] = nil
@@ -11629,6 +11557,7 @@ func TestSetSessionSysVar(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		seedAccountUser(bh, 0, "root")
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -11681,6 +11610,7 @@ func TestGetGlobalSysVar(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		seedAccountUser(bh, 0, "root")
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -11710,6 +11640,7 @@ func TestSetGlobalSysVar(t *testing.T) {
 
 		bh := &backgroundExecTest{}
 		bh.init()
+		seedAccountUser(bh, 0, "root")
 
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		defer bhStub.Reset()
@@ -11900,7 +11831,7 @@ func Test_doAlterUser(t *testing.T) {
 		for i, user := range stmt.Users {
 			sql, _ := getSqlForPasswordOfUser(context.TODO(), user.Username)
 			mrs := newMrsForPasswordOfUser([][]interface{}{
-				{i, "111", 0},
+				{i + 10, "111", 0},
 			})
 			bh.sql2result[sql] = mrs
 
@@ -11920,6 +11851,10 @@ func Test_doAlterUser(t *testing.T) {
 			bh.sql2result[sql] = &MysqlResultSet{}
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
+		seedAccountUser(bh, 0, "root")
+		adminSQL, _ := getSqlForCheckUserHasRole(context.Background(), "root", moAdminRoleID)
+		bh.sql2result[fmt.Sprintf("select role_id from mo_catalog.mo_user_grant where user_id = %d and role_id = %d;", 0, moAdminRoleID)] = bh.sql2result[adminSQL]
 		err := doAlterUser(ctx, ses, alterUserFrom(stmt))
 		convey.So(err, convey.ShouldBeNil)
 	})
@@ -11958,7 +11893,7 @@ func Test_doAlterUser(t *testing.T) {
 		for i, user := range stmt.Users {
 			sql, _ := getSqlForPasswordOfUser(context.TODO(), user.Username)
 			mrs := newMrsForPasswordOfUser([][]interface{}{
-				{i, "111", 0},
+				{i + 10, "111", 0},
 			})
 			bh.sql2result[sql] = mrs
 
@@ -11980,6 +11915,10 @@ func Test_doAlterUser(t *testing.T) {
 			bh.sql2result[sql] = nil
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
+		seedAccountUser(bh, 0, "root")
+		adminSQL, _ := getSqlForCheckUserHasRole(context.Background(), "root", moAdminRoleID)
+		bh.sql2result[fmt.Sprintf("select role_id from mo_catalog.mo_user_grant where user_id = %d and role_id = %d;", 0, moAdminRoleID)] = bh.sql2result[adminSQL]
 		err := doAlterUser(ctx, ses, alterUserFrom(stmt))
 		convey.So(err, convey.ShouldBeNil)
 	})
@@ -12020,7 +11959,7 @@ func Test_doAlterUser(t *testing.T) {
 		for i, user := range stmt.Users {
 			sql, _ := getSqlForPasswordOfUser(context.TODO(), user.Username)
 			mrs := newMrsForPasswordOfUser([][]interface{}{
-				{i, "111", "public"},
+				{i + 10, "111", "public"},
 			})
 			bh.sql2result[sql] = mrs
 
@@ -12034,6 +11973,10 @@ func Test_doAlterUser(t *testing.T) {
 			bh.sql2result[sql] = nil
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
+		seedAccountUser(bh, 0, "root")
+		adminSQL, _ := getSqlForCheckUserHasRole(context.Background(), "root", moAdminRoleID)
+		bh.sql2result[fmt.Sprintf("select role_id from mo_catalog.mo_user_grant where user_id = %d and role_id = %d;", 0, moAdminRoleID)] = bh.sql2result[adminSQL]
 		err := doAlterUser(ctx, ses, alterUserFrom(stmt))
 		convey.So(err, convey.ShouldBeError)
 	})
@@ -12071,7 +12014,7 @@ func Test_doAlterUser(t *testing.T) {
 		for i, user := range stmt.Users {
 			sql, _ := getSqlForPasswordOfUser(context.TODO(), user.Username)
 			mrs := newMrsForPasswordOfUser([][]interface{}{
-				{i, "111", "public"},
+				{i + 10, "111", "public"},
 			})
 			bh.sql2result[sql] = mrs
 
@@ -12085,6 +12028,10 @@ func Test_doAlterUser(t *testing.T) {
 			bh.sql2result[sql] = nil
 		}
 
+		seedLegacyUserBindingFixtures(t, bh)
+		seedAccountUser(bh, 0, "root")
+		adminSQL, _ := getSqlForCheckUserHasRole(context.Background(), "root", moAdminRoleID)
+		bh.sql2result[fmt.Sprintf("select role_id from mo_catalog.mo_user_grant where user_id = %d and role_id = %d;", 0, moAdminRoleID)] = bh.sql2result[adminSQL]
 		err := doAlterUser(ctx, ses, alterUserFrom(stmt))
 		convey.So(err, convey.ShouldBeError)
 	})
@@ -13503,6 +13450,7 @@ type backgroundExecTest struct {
 	sql2result                     map[string]ExecResult
 	resultSets                     []interface{}
 	sql2err                        map[string]error
+	sqlPrefixErr                   map[string]error
 	executedSQLs                   []string
 	beforeExec                     func(string)
 	dropDatabaseIgnoresForeignKeys bool
@@ -13626,6 +13574,7 @@ func (bt *backgroundExecTest) ClearExecResultBatches() {
 func (bt *backgroundExecTest) init() {
 	bt.sql2result = make(map[string]ExecResult)
 	bt.sql2err = make(map[string]error)
+	bt.sqlPrefixErr = make(map[string]error)
 }
 
 func (bt *backgroundExecTest) Close() {
@@ -13658,6 +13607,13 @@ func (bt *backgroundExecTest) Exec(ctx context.Context, s string) error {
 	}
 	if err, ok := bt.sql2err[s]; ok {
 		return err
+	}
+	// Prefix errors are checked after the exact key so nondeterministic SQL
+	// (an embedded runtime uuid, e.g. mo_snapshots inserts) can be faulted.
+	for prefix, err := range bt.sqlPrefixErr {
+		if strings.HasPrefix(s, prefix) {
+			return err
+		}
 	}
 	return nil
 }
@@ -13814,24 +13770,7 @@ func newMrsForRoleIdOfUserId(rows [][]interface{}) *MysqlResultSet {
 }
 
 func newMrsForCheckRoleHasPrivilege(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col1 := &MysqlColumn{}
-	col1.SetName("role_id")
-	col1.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-
-	col2 := &MysqlColumn{}
-	col2.SetName("with_grant_option")
-	col2.SetColumnType(defines.MYSQL_TYPE_BOOL)
-
-	mrs.AddColumn(col1)
-	mrs.AddColumn(col2)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return newMrsForRoleIdOfUserId(rows)
 }
 
 func newMrsForInheritedRoleIdOfRoleId(rows [][]interface{}) *MysqlResultSet {
@@ -13882,29 +13821,7 @@ func newMrsForGetAllStuffRoleGrant(rows [][]interface{}) *MysqlResultSet {
 }
 
 func newMrsForCheckRoleGrant(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col1 := &MysqlColumn{}
-	col1.SetName("granted_id")
-	col1.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-
-	col2 := &MysqlColumn{}
-	col2.SetName("grantee_id")
-	col2.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-
-	col3 := &MysqlColumn{}
-	col3.SetName("with_grant_option")
-	col3.SetColumnType(defines.MYSQL_TYPE_BOOL)
-
-	mrs.AddColumn(col1)
-	mrs.AddColumn(col2)
-	mrs.AddColumn(col3)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return newMrsForGetAllStuffRoleGrant(rows)
 }
 
 func newMrsForPasswordOfUser(rows [][]interface{}) *MysqlResultSet {
@@ -14160,19 +14077,7 @@ func newMrsForCheckUserGrant(rows [][]interface{}) *MysqlResultSet {
 }
 
 func newMrsForRoleOfUser(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col1 := &MysqlColumn{}
-	col1.SetName("role_id")
-	col1.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-
-	mrs.AddColumn(col1)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return newMrsForRoleIdOfRole(rows)
 }
 
 func newMrsForCheckDatabase(rows [][]interface{}) *MysqlResultSet {
@@ -14458,19 +14363,7 @@ func newMrsForRoleWGO(rows [][]interface{}) *MysqlResultSet {
 }
 
 func newMrsForPrivilegeWGO(rows [][]interface{}) *MysqlResultSet {
-	mrs := &MysqlResultSet{}
-
-	col1 := &MysqlColumn{}
-	col1.SetName("role_id")
-	col1.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-
-	mrs.AddColumn(col1)
-
-	for _, row := range rows {
-		mrs.AddRow(row)
-	}
-
-	return mrs
+	return newMrsForRoleIdOfRole(rows)
 }
 
 func newMrsForSystemVariableNameOfAccount(rows [][]interface{}) *MysqlResultSet {
@@ -14942,9 +14835,12 @@ func TestDetermineUserHasPrivilegeSetPublishesRoleGrantOnlyAfterCommit(t *testin
 			defer backgroundExecStub.Reset()
 
 			priv := determinePrivilegeSetOfStatement(&tree.ShowDatabases{})
-			_, _, err := determineUserHasPrivilegeSet(context.Background(), ses, priv)
+			valid, _, err := determineUserHasPrivilegeSet(context.Background(), ses, priv)
 			require.ErrorIs(t, err, commitErr)
-			require.Contains(t, bh.executedSQLs, "rollback;")
+			require.Equal(t, []string{"begin;", roleGrantSQL, "commit;", "rollback;"}, bh.executedSQLs)
+			if tc.rows == nil {
+				require.False(t, valid)
+			}
 			_, cached := cache.getActiveRoleGrant(2, 3)
 			require.False(t, cached)
 		})
@@ -14962,13 +14858,16 @@ func TestDetermineUserHasPrivilegeSetPublishesRoleGrantAfterSuccessfulCommit(t *
 	defer cacheHitStub.Reset()
 
 	for _, tc := range []struct {
-		name      string
-		rows      [][]interface{}
-		wantValid bool
-		wantError bool
+		name       string
+		rows       [][]interface{}
+		wantValid  bool
+		wantError  bool
+		invalidate bool
 	}{
 		{name: "granted", rows: [][]interface{}{{int64(3), int64(2), false}}, wantValid: true},
 		{name: "revoked", wantError: true},
+		{name: "granted invalidated during commit", rows: [][]interface{}{{int64(3), int64(2), false}}, wantValid: true, invalidate: true},
+		{name: "revoked invalidated during commit", wantError: true, invalidate: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cache := &privilegeCache{}
@@ -14989,6 +14888,9 @@ func TestDetermineUserHasPrivilegeSetPublishesRoleGrantAfterSuccessfulCommit(t *
 				if sql == "commit;" {
 					_, cached := cache.getActiveRoleGrant(2, 3)
 					require.False(t, cached)
+					if tc.invalidate {
+						cache.invalidate()
+					}
 				}
 			}
 			backgroundExecStub := gostub.StubFunc(&NewBackgroundExec, bh)
@@ -14997,14 +14899,18 @@ func TestDetermineUserHasPrivilegeSetPublishesRoleGrantAfterSuccessfulCommit(t *
 			priv := determinePrivilegeSetOfStatement(&tree.ShowDatabases{})
 			valid, _, err := determineUserHasPrivilegeSet(context.Background(), ses, priv)
 			if tc.wantError {
-				require.Error(t, err)
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInternal))
+				require.EqualError(t, err, "internal error: do not have privilege to execute the statement")
 			} else {
 				require.NoError(t, err)
 			}
 			require.Equal(t, tc.wantValid, valid)
 			cachedValid, cached := cache.getActiveRoleGrant(2, 3)
-			require.True(t, cached)
-			require.Equal(t, tc.wantValid, cachedValid)
+			require.Equal(t, []string{"begin;", roleGrantSQL, "commit;"}, bh.executedSQLs)
+			require.Equal(t, !tc.invalidate, cached)
+			if cached {
+				require.Equal(t, tc.wantValid, cachedValid)
+			}
 		})
 	}
 }
@@ -15676,6 +15582,138 @@ func TestGetSqlForScopedGrantOptionHelpers(t *testing.T) {
 		`select distinct role_id from mo_catalog.mo_role_privs where ((with_grant_option = true and (privilege_id = 30 or privilege_id = 37)) or privilege_id = 38) and obj_type = "view" and obj_id = 10002 and privilege_level in ("d.*","*");`,
 		getSqlForCheckRoleHasPrivilegeWGOOrWithOwnershipWithObjAndLevel(int64(PrivilegeTypeSelect), int64(PrivilegeTypeTableAll), int64(PrivilegeTypeTableOwnership), objectTypeView, 10002, privilegeLevelDatabaseStar),
 	)
+}
+
+// TestVerifyViewPrivilegeForRoleHonorsTableSpellingGrant pins the enforcement
+// of a SELECT grant stored on a view through the table spelling ("grant ...
+// on table v" and the bare "grant ... on v"): the row is honored at the exact
+// relation identity only, while table-class wildcard scopes stay distinct
+// from view access.
+func TestVerifyViewPrivilegeForRoleHonorsTableSpellingGrant(t *testing.T) {
+	ctx := defines.AttachAccountId(context.Background(), 10001)
+	const (
+		roleID   = int64(77)
+		dbName   = "db32444"
+		viewName = "vw_legacy"
+	)
+
+	viewSweepSQL := func(p PrivilegeType) (string, string, string) {
+		starStar := getSqlForCheckRoleHasTableLevelForStarStarWithObjType(objectTypeView, roleID, p)
+		dbStar, err := getSqlForCheckRoleHasTableLevelForDatabaseStarWithObjType(ctx, objectTypeView, roleID, p, dbName)
+		require.NoError(t, err)
+		viewExact, err := getSqlForCheckRoleHasTableLevelPrivilegeWithObjType(ctx, objectTypeView, roleID, p, dbName, viewName)
+		require.NoError(t, err)
+		return starStar, dbStar, viewExact
+	}
+	tableExactSQL := func(p PrivilegeType) string {
+		sql, err := getSqlForCheckRoleHasTableLevelPrivilegeWithObjType(ctx, objectTypeTable, roleID, p, dbName, viewName)
+		require.NoError(t, err)
+		return sql
+	}
+	keyMiss := func(bh *backgroundExecTest, sql string) {
+		bh.sql2result[sql] = newMrsForRoleIdOfRole([][]interface{}{})
+	}
+
+	t.Run("table spelling grant on a view is enforced at the exact relation", func(t *testing.T) {
+		bh := &backgroundExecTest{}
+		bh.init()
+		starStar, dbStar, viewExact := viewSweepSQL(PrivilegeTypeSelect)
+		tableExact := tableExactSQL(PrivilegeTypeSelect)
+		for _, sql := range []string{starStar, dbStar, viewExact} {
+			keyMiss(bh, sql)
+		}
+		bh.sql2result[tableExact] = newMrsForRoleIdOfRole([][]interface{}{{roleID}})
+
+		yes, err := verifyViewPrivilegeForRole(ctx, bh, nil, nil, roleID, PrivilegeTypeSelect, dbName, viewName, false, false)
+		require.NoError(t, err)
+		require.True(t, yes)
+		require.Equal(t, []string{starStar, dbStar, viewExact, tableExact}, bh.executedSQLs)
+	})
+
+	t.Run("view spelling grant keeps its own sweep", func(t *testing.T) {
+		bh := &backgroundExecTest{}
+		bh.init()
+		starStar, dbStar, viewExact := viewSweepSQL(PrivilegeTypeSelect)
+		tableExact := tableExactSQL(PrivilegeTypeSelect)
+		for _, sql := range []string{starStar, dbStar} {
+			keyMiss(bh, sql)
+		}
+		bh.sql2result[viewExact] = newMrsForRoleIdOfRole([][]interface{}{{roleID}})
+		keyMiss(bh, tableExact)
+
+		yes, err := verifyViewPrivilegeForRole(ctx, bh, nil, nil, roleID, PrivilegeTypeSelect, dbName, viewName, false, false)
+		require.NoError(t, err)
+		require.True(t, yes)
+		require.Equal(t, []string{starStar, dbStar, viewExact}, bh.executedSQLs)
+	})
+
+	t.Run("denial sweeps alternatives without table-class wildcard scopes", func(t *testing.T) {
+		bh := &backgroundExecTest{}
+		bh.init()
+		tableExactSQLs := make(map[string]struct{})
+		for _, p := range privilegeAlternatives(PrivilegeTypeSelect, false) {
+			starStar, dbStar, viewExact := viewSweepSQL(p)
+			tableExact := tableExactSQL(p)
+			for _, sql := range []string{starStar, dbStar, viewExact, tableExact} {
+				keyMiss(bh, sql)
+			}
+			tableExactSQLs[tableExact] = struct{}{}
+		}
+
+		yes, err := verifyViewPrivilegeForRole(ctx, bh, nil, nil, roleID, PrivilegeTypeSelect, dbName, viewName, false, false)
+		require.NoError(t, err)
+		require.False(t, yes)
+		require.Equal(t, 4*len(privilegeAlternatives(PrivilegeTypeSelect, false)), len(bh.executedSQLs))
+		for _, sql := range bh.executedSQLs {
+			if strings.Contains(sql, `obj_type = "table"`) {
+				require.Contains(t, tableExactSQLs, sql)
+			}
+		}
+	})
+}
+
+// TestVerifyViewPrivilegeForRoleTableSpellingGrantCachePromotion checks that a
+// legacy table-class grant is cached under the view class, so repeated checks
+// take the same cache path as a view-class grant.
+func TestVerifyViewPrivilegeForRoleTableSpellingGrantCachePromotion(t *testing.T) {
+	ctx := defines.AttachAccountId(context.Background(), 10001)
+	const (
+		roleID   = int64(77)
+		dbName   = "db32444"
+		viewName = "vw_legacy"
+	)
+	starStar := getSqlForCheckRoleHasTableLevelForStarStarWithObjType(objectTypeView, roleID, PrivilegeTypeSelect)
+	dbStar, err := getSqlForCheckRoleHasTableLevelForDatabaseStarWithObjType(ctx, objectTypeView, roleID, PrivilegeTypeSelect, dbName)
+	require.NoError(t, err)
+	viewExact, err := getSqlForCheckRoleHasTableLevelPrivilegeWithObjType(ctx, objectTypeView, roleID, PrivilegeTypeSelect, dbName, viewName)
+	require.NoError(t, err)
+	tableExact, err := getSqlForCheckRoleHasTableLevelPrivilegeWithObjType(ctx, objectTypeTable, roleID, PrivilegeTypeSelect, dbName, viewName)
+	require.NoError(t, err)
+
+	cache := &privilegeCache{}
+	bh := &backgroundExecTest{}
+	bh.init()
+	for _, sql := range []string{starStar, dbStar, viewExact} {
+		bh.sql2result[sql] = newMrsForRoleIdOfRole([][]interface{}{})
+	}
+	bh.sql2result[tableExact] = newMrsForRoleIdOfRole([][]interface{}{{roleID}})
+
+	yes, err := verifyViewPrivilegeForRole(ctx, bh, nil, cache, roleID, PrivilegeTypeSelect, dbName, viewName, true, false)
+	require.NoError(t, err)
+	require.True(t, yes)
+	require.True(t, cache.has(objectTypeView, privilegeLevelDatabaseTable, dbName, viewName, PrivilegeTypeSelect))
+
+	// The promoted entry answers the next check inside the view-class sweep;
+	// the exact-relation catalog lookup does not run again.
+	bh2 := &backgroundExecTest{}
+	bh2.init()
+	for _, sql := range []string{starStar, dbStar} {
+		bh2.sql2result[sql] = newMrsForRoleIdOfRole([][]interface{}{})
+	}
+	yes2, err := verifyViewPrivilegeForRole(ctx, bh2, nil, cache, roleID, PrivilegeTypeSelect, dbName, viewName, true, false)
+	require.NoError(t, err)
+	require.True(t, yes2)
+	require.Equal(t, []string{starStar, dbStar}, bh2.executedSQLs)
 }
 
 func TestGetRoleSetThatPrivilegeGrantedToWGOScopedCoverageEdges(t *testing.T) {
@@ -17453,7 +17491,7 @@ func TestDoCreateStage(t *testing.T) {
 }
 
 func TestDoAlterStage(t *testing.T) {
-	convey.Convey("doAlterStage success", t, func() {
+	convey.Convey("doAlterStage combined options success", t, func() {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
@@ -17492,13 +17530,16 @@ func TestDoAlterStage(t *testing.T) {
 				Url:   "s3://load/files/",
 			},
 			CredentialsOption: tree.StageCredentials{
-				Exist: false,
+				Exist:       true,
+				Credentials: []string{"AWS_SECRET_KEY", "quoted'value"},
 			},
 			StatusOption: tree.StageStatus{
-				Exist: false,
+				Exist:  true,
+				Option: tree.StageStatusEnabled,
 			},
 			Comment: tree.StageComment{
-				Exist: false,
+				Exist:   true,
+				Comment: "quoted'comment",
 			},
 		}
 
@@ -17705,7 +17746,7 @@ func TestDoAlterStage(t *testing.T) {
 		convey.So(err, convey.ShouldNotBeNil)
 	})
 
-	convey.Convey("doAlterStage fail", t, func() {
+	convey.Convey("doAlterStage IF EXISTS missing combined options is a no-op", t, func() {
 		ctrl := gomock.NewController(t)
 		defer ctrl.Finish()
 
@@ -17765,7 +17806,7 @@ func TestDoAlterStage(t *testing.T) {
 		bh.sql2result[sql] = mrs
 
 		err := doAlterStage(ctx, ses, as)
-		convey.So(err, convey.ShouldNotBeNil)
+		convey.So(err, convey.ShouldBeNil)
 	})
 
 	convey.Convey("doAlterStage fail", t, func() {
@@ -19821,4 +19862,86 @@ func TestIsSysOnlyCatalogRelationSQL(t *testing.T) {
 	// form of the index-update statement matches
 	require.False(t, isSysOnlyCatalogRelationSQL("create table mo_catalog.mo_index_update (x int)"),
 		"the lowercase spelling is not the statement upstream skips tenants for")
+}
+
+func TestExtensionPrivilegeClassification(t *testing.T) {
+	for _, stmt := range []tree.Statement{&tree.CreateExtension{}, &tree.LoadExtension{}} {
+		t.Run(stmt.GetStatementType(), func(t *testing.T) {
+			priv := determinePrivilegeSetOfStatement(stmt)
+			require.Equal(t, objectTypeNone, priv.objectType())
+			require.Equal(t, privilegeKindNone, priv.kind)
+			require.Empty(t, priv.entries)
+			require.True(t, priv.canExecInRestricted)
+			require.False(t, priv.canExecInPasswordExpired)
+		})
+	}
+}
+
+func TestFlushPrivilegesAuthorization(t *testing.T) {
+	stmt := &tree.FlushPrivileges{}
+	priv := determinePrivilegeSetOfStatement(stmt)
+	require.Equal(t, objectTypeNone, priv.objectType())
+	require.Equal(t, privilegeKindSpecial, priv.privilegeKind())
+	for _, tc := range []struct {
+		tenant, role string
+		allowed      bool
+	}{
+		{"sys", "moadmin", true}, {"tenant_a", "accountadmin", true},
+		{"sys", "accountadmin", false}, {"tenant_a", "moadmin", false},
+		{"tenant_a", "public", false}, {"sys", "public", false},
+	} {
+		t.Run(tc.tenant+"/"+tc.role, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			ses := newSes(priv, ctrl)
+			ses.SetTenantInfo(&TenantInfo{Tenant: tc.tenant, DefaultRole: tc.role})
+			ok, _, err := authenticateUserCanExecuteStatementWithObjectTypeNone(context.Background(), ses, stmt)
+			require.NoError(t, err)
+			require.Equal(t, tc.allowed, ok)
+		})
+	}
+}
+
+func TestFlushPrivilegesTransactionAndPrepare(t *testing.T) {
+	stmt := &tree.FlushPrivileges{}
+	ok, err := statementCanBeExecutedInUncommittedTransaction(context.Background(), nil, stmt)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.False(t, NeedToBeCommittedInActiveTransaction(stmt))
+	_, err = createPrepareStmtInSession(&ExecCtx{reqCtx: context.Background()}, nil, nil, "flush privileges", nil, stmt)
+	require.Error(t, err)
+}
+
+func TestUnusedTableChangesWindowDiagnosticsAndCatalogValidation(t *testing.T) {
+	ctx := t.Context()
+	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL,
+		"select 1 from nation window w as (order by (select count(*) from table_changes('tpch', 'region', '', '1-0')))", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+
+	for _, prepare := range []bool{false, true} {
+		compiler := plan2.NewMockCompilerContext(true, newPlanTestProcess(t))
+		query, err := plan2.NewBaseOptimizer(compiler).Optimize(stmt, prepare, nil)
+		require.NoError(t, err)
+		handler := &marshalPlanHandler{query: query}
+		_, stats := handler.Stats(ctx, nil)
+		require.Zero(t, stats.RowsRead)
+		require.Zero(t, stats.BytesScan)
+
+		built := &plan.Plan{Plan: &plan.Plan_Query{Query: query}}
+		for _, bump := range []uint32{0, 1} {
+			validatedSource := false
+			changed, err := checkModify(built, func(db, name string, snapshot *plan.Snapshot, _ *plan2.TableResolution) (*plan.ObjectRef, *plan.TableDef, error) {
+				require.NotEmpty(t, name)
+				ref, def, err := compiler.Resolve(db, name, snapshot, nil)
+				if name == "region" {
+					validatedSource = true
+					def.Version += bump
+				}
+				return ref, def, err
+			})
+			require.NoError(t, err)
+			require.True(t, validatedSource)
+			require.Equal(t, bump != 0, changed)
+		}
+	}
 }

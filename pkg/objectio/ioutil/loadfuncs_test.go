@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -92,10 +93,10 @@ func TestLoadColumnsDataIntoAndTopNRejectsInvalidContract(t *testing.T) {
 	ctx := context.Background()
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
-	destination := vector.NewVec(types.T_int64.ToType())
+	destination := vector.NewVec(types.T_int64.ToType(), mp)
 	defer destination.Free(mp)
 	top := &objectio.IndexReaderTopOp{}
-	selector := func() ([]int64, error) { return []int64{}, nil }
+	selector := func(*bitmap.Bitmap) error { return nil }
 
 	call := func(
 		columns []uint16,
@@ -105,7 +106,7 @@ func TestLoadColumnsDataIntoAndTopNRejectsInvalidContract(t *testing.T) {
 		deferredColumns []uint16,
 		deferredTypes []types.Type,
 		deferredDestinations []*vector.Vector,
-		selectTopRows func() ([]int64, error),
+		selectTopRows func(*bitmap.Bitmap) error,
 		orderByLimit *objectio.IndexReaderTopOp,
 		pool *mpool.MPool,
 	) error {
@@ -160,9 +161,9 @@ func TestAppendableVisibilityFiltersAbortFromMaterializeAndSearch(t *testing.T) 
 	defer mpool.DeleteMPool(mp)
 
 	input := batch.NewWithSize(3)
-	input.Vecs[0] = vector.NewVec(types.T_varchar.ToType())
-	input.Vecs[1] = vector.NewVec(types.T_TS.ToType())
-	input.Vecs[2] = vector.NewVec(types.T_bool.ToType())
+	input.Vecs[0] = vector.NewVec(types.T_varchar.ToType(), mp)
+	input.Vecs[1] = vector.NewVec(types.T_TS.ToType(), mp)
+	input.Vecs[2] = vector.NewVec(types.T_bool.ToType(), mp)
 	defer input.Clean(mp)
 	for _, row := range []struct {
 		key     string
@@ -196,7 +197,7 @@ func TestAppendableVisibilityFiltersAbortFromMaterializeAndSearch(t *testing.T) 
 	location := stats.ObjectLocation()
 	snapshot := types.BuildTS(10, 0)
 
-	destination := vector.NewVec(types.T_varchar.ToType())
+	destination := vector.NewVec(types.T_varchar.ToType(), mp)
 	defer destination.Free(mp)
 	deleteMask, _, err := LoadColumnsDataInto(
 		ctx,
@@ -220,7 +221,9 @@ func TestAppendableVisibilityFiltersAbortFromMaterializeAndSearch(t *testing.T) 
 		types.T_varchar,
 		[][]byte{[]byte("live"), []byte("aborted"), []byte("future")},
 	)
-	sels, _, err := LoadColumnDataBySearch(
+	var found bitmap.Bitmap
+	defer found.Free()
+	_, err = LoadColumnDataBySearch(
 		ctx,
 		0,
 		types.T_varchar.ToType(),
@@ -229,11 +232,12 @@ func TestAppendableVisibilityFiltersAbortFromMaterializeAndSearch(t *testing.T) 
 		search,
 		false,
 		&snapshot,
+		&found,
 		mp,
 		fileservice.Policy(0),
 	)
 	require.NoError(t, err)
-	require.Equal(t, []int64{0}, sels, "cached search must return only live visible rows")
+	require.Equal(t, []int64{0}, bitmapRows(&found), "cached search must return only live visible rows")
 }
 
 func TestReadDeletesSupportsLegacyTombstoneWithoutAbortColumn(t *testing.T) {
@@ -243,9 +247,9 @@ func TestReadDeletesSupportsLegacyTombstoneWithoutAbortColumn(t *testing.T) {
 	defer mpool.DeleteMPool(mp)
 
 	input := batch.NewWithSize(3)
-	input.Vecs[0] = vector.NewVec(types.T_Rowid.ToType())
-	input.Vecs[1] = vector.NewVec(types.T_int32.ToType())
-	input.Vecs[2] = vector.NewVec(types.T_TS.ToType())
+	input.Vecs[0] = vector.NewVec(types.T_Rowid.ToType(), mp)
+	input.Vecs[1] = vector.NewVec(types.T_int32.ToType(), mp)
+	input.Vecs[2] = vector.NewVec(types.T_TS.ToType(), mp)
 	defer input.Clean(mp)
 	blockID := types.Blockid{}
 	for offset := uint32(1); offset <= 2; offset++ {
@@ -268,15 +272,16 @@ func TestReadDeletesSupportsLegacyTombstoneWithoutAbortColumn(t *testing.T) {
 		uint32(input.RowCount()),
 		blocks[0].GetID(),
 	)
-	cacheVectors := containers.NewVectors(3)
-	_, release, err := ReadDeletes(ctx, location, fs, false, cacheVectors, nil)
+	cacheBat := batch.NewWithVectors(3)
+	_, release, err := ReadDeletes(ctx, location, fs, false, cacheBat, nil)
 	require.NoError(t, err)
 	defer release()
-	require.Equal(t, 2, cacheVectors[0].Length())
-	require.Equal(t, 2, cacheVectors[1].Length())
-	require.Equal(t, 2, cacheVectors[2].Length())
-	require.True(t, cacheVectors[2].IsConstNull())
-	abortColumn, err := ValidateTombstoneAbortColumn(2, &cacheVectors[2])
+	require.Equal(t, 2, cacheBat.RowCount())
+	require.Equal(t, 2, cacheBat.Vecs[0].Length())
+	require.Equal(t, 2, cacheBat.Vecs[1].Length())
+	require.Equal(t, 2, cacheBat.Vecs[2].Length())
+	require.True(t, cacheBat.Vecs[2].IsConstNull())
+	abortColumn, err := ValidateTombstoneAbortColumn(2, cacheBat.Vecs[2])
 	require.NoError(t, err)
 	require.False(t, abortColumn.IsPresent())
 }
@@ -289,9 +294,9 @@ func TestLegacyBackupTombstoneUsesTrailingCommitTS(t *testing.T) {
 
 	blockID := *objectio.NewBlockid(objectio.NewSegmentid(), 1, 0)
 	input := batch.NewWithSize(3)
-	input.Vecs[0] = vector.NewVec(types.T_Rowid.ToType())
-	input.Vecs[1] = vector.NewVec(types.T_TS.ToType())
-	input.Vecs[2] = vector.NewVec(types.T_TS.ToType())
+	input.Vecs[0] = vector.NewVec(types.T_Rowid.ToType(), mp)
+	input.Vecs[1] = vector.NewVec(types.T_TS.ToType(), mp)
+	input.Vecs[2] = vector.NewVec(types.T_TS.ToType(), mp)
 	defer input.Clean(mp)
 
 	for _, row := range []struct {
@@ -335,12 +340,12 @@ func TestLegacyBackupTombstoneUsesTrailingCommitTS(t *testing.T) {
 	trackingFS := &releaseTrackingFS{FileService: fs}
 
 	t.Run("timestamp primary key remains distinct", func(t *testing.T) {
-		cacheVectors := containers.NewVectors(4)
+		cacheBat := batch.NewWithVectors(4)
 		pkType := types.T_TS.ToType()
-		_, release, err := ReadDeletes(ctx, location, trackingFS, false, cacheVectors, &pkType)
+		_, release, err := ReadDeletes(ctx, location, trackingFS, false, cacheBat, &pkType)
 		require.NoError(t, err)
-		primaryKeys := vector.MustFixedColWithTypeCheck[types.TS](&cacheVectors[1])
-		commitTSs := vector.MustFixedColWithTypeCheck[types.TS](&cacheVectors[2])
+		primaryKeys := vector.MustFixedColWithTypeCheck[types.TS](cacheBat.Vecs[1])
+		commitTSs := vector.MustFixedColWithTypeCheck[types.TS](cacheBat.Vecs[2])
 		require.Equal(t, []types.TS{types.BuildTS(100, 0), types.BuildTS(100, 0)}, primaryKeys)
 		require.Equal(t, []types.TS{types.BuildTS(5, 0), types.BuildTS(20, 0)}, commitTSs)
 		release()
@@ -368,8 +373,8 @@ func TestLegacyBackupTombstoneUsesTrailingCommitTS(t *testing.T) {
 		failingFS := &failLegacyReloadFS{
 			releaseTrackingFS: &releaseTrackingFS{FileService: fs},
 		}
-		cacheVectors := containers.NewVectors(3)
-		_, release, err := ReadDeletes(ctx, location, failingFS, false, cacheVectors, nil)
+		cacheBat := batch.NewWithVectors(3)
+		_, release, err := ReadDeletes(ctx, location, failingFS, false, cacheBat, nil)
 		require.ErrorContains(t, err, "injected legacy commit-ts reload failure")
 		require.Nil(t, release)
 		require.True(t, failingFS.failed.Load())
@@ -387,8 +392,8 @@ func TestReadDeletesBroadcastsPersistedConstantCommitTS(t *testing.T) {
 
 	blockID := *objectio.NewBlockid(objectio.NewSegmentid(), 1, 0)
 	input := batch.NewWithSize(3)
-	input.Vecs[0] = vector.NewVec(types.T_Rowid.ToType())
-	input.Vecs[1] = vector.NewVec(types.T_int32.ToType())
+	input.Vecs[0] = vector.NewVec(types.T_Rowid.ToType(), mp)
+	input.Vecs[1] = vector.NewVec(types.T_int32.ToType(), mp)
 	for offset := uint32(1); offset <= 2; offset++ {
 		require.NoError(t, vector.AppendFixed(
 			input.Vecs[0], types.NewRowid(&blockID, offset), false, mp,
@@ -416,11 +421,11 @@ func TestReadDeletesBroadcastsPersistedConstantCommitTS(t *testing.T) {
 	location := objectio.BuildLocation(
 		name, blocks[0].GetExtent(), uint32(input.RowCount()), blocks[0].GetID(),
 	)
-	cacheVectors := containers.NewVectors(3)
-	_, release, err := ReadDeletes(ctx, location, fs, false, cacheVectors, nil)
+	cacheBat := batch.NewWithVectors(3)
+	_, release, err := ReadDeletes(ctx, location, fs, false, cacheBat, nil)
 	require.NoError(t, err)
-	require.True(t, cacheVectors[1].IsConst())
-	validated, err := ValidateTombstoneCommitTSColumn(2, &cacheVectors[1])
+	require.True(t, cacheBat.Vecs[1].IsConst())
+	validated, err := ValidateTombstoneCommitTSColumn(2, cacheBat.Vecs[1])
 	require.NoError(t, err)
 	require.Equal(t, commitTS, validated.At(0))
 	require.Equal(t, commitTS, validated.At(1))
@@ -445,8 +450,8 @@ func TestTimestampPrimaryKeyWithoutCommitTSIsRejected(t *testing.T) {
 
 	blockID := *objectio.NewBlockid(objectio.NewSegmentid(), 1, 0)
 	input := batch.NewWithSize(2)
-	input.Vecs[0] = vector.NewVec(types.T_Rowid.ToType())
-	input.Vecs[1] = vector.NewVec(types.T_TS.ToType())
+	input.Vecs[0] = vector.NewVec(types.T_Rowid.ToType(), mp)
+	input.Vecs[1] = vector.NewVec(types.T_TS.ToType(), mp)
 	defer input.Clean(mp)
 	require.NoError(t, vector.AppendFixed(
 		input.Vecs[0], types.NewRowid(&blockID, 1), false, mp,
@@ -498,9 +503,9 @@ func TestReadDeletesRejectsMalformedAbortColumn(t *testing.T) {
 	defer mpool.DeleteMPool(mp)
 
 	input := batch.NewWithSize(3)
-	input.Vecs[0] = vector.NewVec(types.T_Rowid.ToType())
-	input.Vecs[1] = vector.NewVec(types.T_TS.ToType())
-	input.Vecs[2] = vector.NewVec(types.T_bool.ToType())
+	input.Vecs[0] = vector.NewVec(types.T_Rowid.ToType(), mp)
+	input.Vecs[1] = vector.NewVec(types.T_TS.ToType(), mp)
+	input.Vecs[2] = vector.NewVec(types.T_bool.ToType(), mp)
 	defer input.Clean(mp)
 	blockID := types.Blockid{}
 	for offset := uint32(1); offset <= 3; offset++ {
@@ -530,8 +535,8 @@ func TestReadDeletesRejectsMalformedAbortColumn(t *testing.T) {
 		uint32(input.RowCount()),
 		blocks[0].GetID(),
 	)
-	cacheVectors := containers.NewVectors(3)
-	_, release, err := ReadDeletes(ctx, location, fs, false, cacheVectors, nil)
+	cacheBat := batch.NewWithVectors(3)
+	_, release, err := ReadDeletes(ctx, location, fs, false, cacheBat, nil)
 	require.Error(t, err)
 	require.Nil(t, release)
 }
@@ -577,7 +582,7 @@ func TestLoadColumnsDataIntoSelectedRowsUsesHotSealedCache(t *testing.T) {
 	writeMP := mpool.MustNewZero()
 	input := batch.NewWithSize(len(typs))
 	for i := range typs {
-		input.Vecs[i] = vector.NewVec(typs[i])
+		input.Vecs[i] = vector.NewVec(typs[i], writeMP)
 	}
 	for i := 0; i < rowCount; i++ {
 		require.NoError(t, vector.AppendFixed(input.Vecs[0], int32(i+1), false, writeMP))
@@ -608,10 +613,10 @@ func TestLoadColumnsDataIntoSelectedRowsUsesHotSealedCache(t *testing.T) {
 	require.Zero(t, writeMP.CurrNB())
 	mpool.DeleteMPool(writeMP)
 
-	newDestinations := func() []*vector.Vector {
+	newDestinations := func(mp *mpool.MPool) []*vector.Vector {
 		ret := make([]*vector.Vector, len(typs))
 		for i := range typs {
-			ret[i] = vector.NewOffHeapVecWithType(typs[i])
+			ret[i] = vector.NewVec(typs[i], mp)
 		}
 		return ret
 	}
@@ -624,7 +629,7 @@ func TestLoadColumnsDataIntoSelectedRowsUsesHotSealedCache(t *testing.T) {
 	// Populate the memory cache deterministically before measuring the bounded
 	// selected-row materialization path.
 	warmMP := mpool.MustNewZero()
-	warm := newDestinations()
+	warm := newDestinations(warmMP)
 	deleteMask, _, err := LoadColumnsDataInto(
 		ctx,
 		[]uint16{0, 1, 2, 3},
@@ -632,7 +637,7 @@ func TestLoadColumnsDataIntoSelectedRowsUsesHotSealedCache(t *testing.T) {
 		fs,
 		location,
 		warm,
-		[]int64{0},
+		rowsMask(t, []int64{0}),
 		nil,
 		warmMP,
 		fileservice.Policy(0),
@@ -647,7 +652,7 @@ func TestLoadColumnsDataIntoSelectedRowsUsesHotSealedCache(t *testing.T) {
 	require.NoError(t, err)
 	defer mpool.DeleteMPool(queryMP)
 	sels := []int64{0, 7, 511, 1024, 2047, 4096, 6143, 7001, 8000, 8191}
-	selected := newDestinations()
+	selected := newDestinations(queryMP)
 	deleteMask, fromCache, err := LoadColumnsDataInto(
 		ctx,
 		[]uint16{0, 1, 2, 3},
@@ -655,7 +660,7 @@ func TestLoadColumnsDataIntoSelectedRowsUsesHotSealedCache(t *testing.T) {
 		fs,
 		location,
 		selected,
-		sels,
+		rowsMask(t, sels),
 		nil,
 		queryMP,
 		fileservice.Policy(0),
@@ -676,7 +681,12 @@ func TestLoadColumnsDataIntoSelectedRowsUsesHotSealedCache(t *testing.T) {
 	target := []byte(fmt.Sprintf("%08d", rowCount-1) + strings.Repeat("c", 111))
 	search := objectio.NewReadFilterSearch(typs[2].Oid, [][]byte{target})
 	beforeSearch := queryMP.CurrNB()
-	found, fromCache, err := LoadColumnDataBySearch(
+	// The result bitmap lives in its own pool so queryMP still measures only
+	// what the search itself allocates.
+	var found bitmap.Bitmap
+	defer found.Free()
+	require.NoError(t, found.InitWithSize(rowCount, testRowsMP))
+	fromCache, err = LoadColumnDataBySearch(
 		ctx,
 		2,
 		typs[2],
@@ -685,16 +695,17 @@ func TestLoadColumnsDataIntoSelectedRowsUsesHotSealedCache(t *testing.T) {
 		search,
 		false,
 		nil,
+		&found,
 		queryMP,
 		fileservice.Policy(0),
 	)
 	require.NoError(t, err)
 	require.True(t, fromCache)
-	require.Equal(t, []int64{rowCount - 1}, found)
+	require.Equal(t, []int64{rowCount - 1}, bitmapRows(&found))
 	require.Equal(t, beforeSearch, queryMP.CurrNB(), "scoped search must not duplicate the full varchar column")
 
 	selected[2].GetBytesAt(0)[0] = 'X'
-	again := newDestinations()
+	again := newDestinations(queryMP)
 	deleteMask, fromCache, err = LoadColumnsDataInto(
 		ctx,
 		[]uint16{0, 1, 2, 3},
@@ -702,7 +713,7 @@ func TestLoadColumnsDataIntoSelectedRowsUsesHotSealedCache(t *testing.T) {
 		fs,
 		location,
 		again,
-		sels[:1],
+		rowsMask(t, sels[:1]),
 		nil,
 		queryMP,
 		fileservice.Policy(0),
@@ -712,10 +723,66 @@ func TestLoadColumnsDataIntoSelectedRowsUsesHotSealedCache(t *testing.T) {
 	require.True(t, fromCache)
 	require.Equal(t, fmt.Sprintf("%08d", sels[0])+strings.Repeat("c", 111), again[2].GetStringAt(0))
 
+	// Complete materialization has its own private area. Reusing the producing
+	// Vector and COW in an independent view must not affect a later cache read.
+	fullMP := mpool.MustNewZero()
+	full := vector.NewVec(typs[3], fullMP)
+	readonlyCopies := make([]*vector.Vector, 0, 4)
+	readonlyCopies = append(readonlyCopies, full)
+	defer func() {
+		freeDestinations(readonlyCopies, fullMP)
+		require.Zero(t, fullMP.CurrNB())
+		mpool.DeleteMPool(fullMP)
+	}()
+	fromCache, err = LoadColumnsDataIntoReadonly(
+		ctx, []uint16{3}, typs[3:], fs, location, []*vector.Vector{full}, fullMP, 0,
+	)
+	require.NoError(t, err)
+	require.True(t, fromCache)
+	require.False(t, full.IsReadOnly(), "complete materialization is owned")
+	require.Equal(t, rowCount, full.Length())
+	retained, err := full.Dup(fullMP)
+	require.NoError(t, err)
+	readonlyCopies = append(readonlyCopies, retained)
+	full.CleanOnlyData()
+	_, err = LoadColumnsDataIntoReadonly(
+		ctx, []uint16{3}, typs[3:], fs, location, []*vector.Vector{full}, fullMP, 0,
+	)
+	require.NoError(t, err)
+	require.Equal(t, fmt.Sprintf("%08d", rowCount-1)+strings.Repeat("p", 51), retained.GetStringAt(rowCount-1))
+	if retained.IsReadOnly() {
+		owned, dupErr := retained.Dup(fullMP)
+		require.NoError(t, dupErr)
+		retained = owned
+	}
+	retained.GetBytesAt(0)[0] = 'X'
+	require.Equal(t, "00000000"+strings.Repeat("p", 51), full.GetStringAt(0))
+	_, err = LoadColumnsDataIntoReadonly(
+		ctx, []uint16{3}, typs[3:], fs, location, []*vector.Vector{full}, fullMP, 0,
+	)
+	require.Error(t, err, "a published destination cannot be appended through the readonly API")
+	require.Equal(t, rowCount, full.Length())
+	retained.Free(fullMP)
+	full.Free(fullMP)
+
+	readonlyPrefix := []*vector.Vector{
+		vector.NewVec(typs[3], fullMP),
+		vector.NewVec(types.T_int64.ToType(), fullMP),
+	}
+	readonlyCopies = append(readonlyCopies, readonlyPrefix...)
+	_, err = LoadColumnsDataIntoReadonly(
+		ctx, []uint16{3, 1}, []types.Type{typs[3], typs[1]}, fs, location, readonlyPrefix, fullMP, 0,
+	)
+	require.Error(t, err, "a later column's materialization error leaves an owned prefix")
+	require.False(t, readonlyPrefix[0].IsReadOnly())
+	require.Equal(t, "00000000"+strings.Repeat("p", 51), readonlyPrefix[0].GetStringAt(0))
+	freeDestinations(readonlyPrefix, fullMP)
+	require.Zero(t, fullMP.CurrNB())
+
 	trackingFS := &releaseTrackingFS{FileService: fs}
 	partial := []*vector.Vector{
-		vector.NewOffHeapVecWithType(typs[2]),
-		vector.NewOffHeapVecWithType(types.T_int64.ToType()),
+		vector.NewVec(typs[2], queryMP),
+		vector.NewVec(types.T_int64.ToType(), queryMP),
 	}
 	_, _, err = LoadColumnsDataInto(
 		ctx,
@@ -724,7 +791,7 @@ func TestLoadColumnsDataIntoSelectedRowsUsesHotSealedCache(t *testing.T) {
 		trackingFS,
 		location,
 		partial,
-		sels[:1],
+		rowsMask(t, sels[:1]),
 		nil,
 		queryMP,
 		fileservice.Policy(0),
@@ -746,7 +813,7 @@ func TestLoadColumns2NeedCopyReleasesSourceCachedData(t *testing.T) {
 	mp := mpool.MustNewZero()
 
 	bat := batch.NewWithSize(1)
-	bat.Vecs[0] = vector.NewVec(types.T_TS.ToType())
+	bat.Vecs[0] = vector.NewVec(types.T_TS.ToType(), mp)
 	require.NoError(t, vector.AppendFixed(
 		bat.Vecs[0],
 		types.BuildTS(42, 0),
@@ -786,14 +853,14 @@ func TestLoadColumns2NeedCopyReleasesSourceCachedData(t *testing.T) {
 	require.Positive(t, trackingFS.tracked.Load())
 	require.Zero(t, trackingFS.outstanding.Load())
 	require.Len(t, vectors, 1)
-	require.Equal(t, types.BuildTS(42, 0), vectors[0].Get(0))
-	vectors[0].Close()
+	require.Equal(t, types.BuildTS(42, 0), vectors[0].GetValue(0))
+	containers.ReleaseVector(vectors[0])
 }
 
 func TestObjectReadersRejectEmptyLocation(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
-	destination := vector.NewVec(types.T_int64.ToType())
+	destination := vector.NewVec(types.T_int64.ToType(), mp)
 	defer destination.Free(mp)
 
 	readers := []struct {

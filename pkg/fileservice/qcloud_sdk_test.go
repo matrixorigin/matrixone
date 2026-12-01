@@ -191,6 +191,8 @@ func TestQCloudSDKConditionalObjectIdentityReads(t *testing.T) {
 	defer server.Close()
 
 	sdk := newTestCOSClient(t, server)
+	testOrdinaryObjectReadRanges(t, sdk)
+
 	identity, err := sdk.StatObjectIdentity(context.Background(), "object")
 	require.NoError(t, err)
 	wantLastModified, err := time.Parse(http.TimeFormat, lastModRaw)
@@ -689,6 +691,13 @@ func TestQCloudSDKReadOnlyOperationsPreserveInFlightCancellation(t *testing.T) {
 			},
 		},
 		{
+			name: "exists",
+			run: func(ctx context.Context, sdk *QCloudSDK) error {
+				_, err := sdk.Exists(ctx, "object")
+				return err
+			},
+		},
+		{
 			name: "read",
 			run: func(ctx context.Context, sdk *QCloudSDK) error {
 				reader, err := sdk.Read(ctx, "object", nil, nil)
@@ -758,6 +767,14 @@ func TestNormalizeQCloudContextErrorIsConservative(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		retryErr := &cos.RetryError{Errs: []error{context.Canceled, errors.New("read failed")}}
+		require.Same(t, retryErr, normalizeQCloudContextError(ctx, retryErr))
+	})
+
+	t.Run("joined storage failure", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		joined := errors.Join(context.Canceled, errors.New("read failed"))
+		retryErr := &cos.RetryError{Errs: []error{fmt.Errorf("request failed: %w", joined)}}
 		require.Same(t, retryErr, normalizeQCloudContextError(ctx, retryErr))
 	})
 

@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -48,21 +49,18 @@ func mockSchema(colCnt int, pkIdx int) ([]string, []types.Type, []uint16) {
 
 func TestSinkerWriteOwnedRejectsBorrowedBackingBeforeStaging(t *testing.T) {
 	data := types.EncodeSlice([]int64{7})
-	lease, err := vector.NewRefCountedBufferLease(data, int64(cap(data)), nil)
+	vec, err := vector.NewVecWithData(types.T_int64.ToType(), 1, data, nil, nil), error(nil)
 	require.NoError(t, err)
-	vec, err := vector.NewBorrowedFixedVector(types.T_int64.ToType(), 1, data, lease)
-	require.NoError(t, err)
-	lease.Release()
-	bat := batch.NewOffHeap([]string{"v"})
+	bat := batch.NewWithSize(1)
 	bat.Vecs[0] = vec
 	bat.SetRowCount(1)
 
 	owned, err := new(Sinker).WriteOwned(context.Background(), bat)
 	require.False(t, owned)
 	require.ErrorContains(t, err, "unique-owned vector backing")
-	require.True(t, vec.HasBorrowedBacking())
+	require.True(t, vec.IsReadOnly())
 	bat.Clean(nil)
-	require.Nil(t, lease.Bytes())
+	require.Equal(t, []int64{7}, types.DecodeSlice[int64](data), "the lender's backing is untouched")
 }
 
 func TestNewSinker(t *testing.T) {
@@ -97,7 +95,7 @@ func TestNewSinker(t *testing.T) {
 		WithBuffer(buffer, false),
 	)
 
-	bat := containers.MockBatch(typs, 1000, 2, nil)
+	bat := testutils.MockBatch(typs, 1000, 2, nil)
 	err = sinker.Write(context.Background(), containers.ToCNBatch(bat))
 	assert.Nil(t, err)
 
@@ -158,7 +156,7 @@ func TestNewSinker2(t *testing.T) {
 	_, typs, _, sinker := makeTestSinker(proc.Mp(), fs)
 
 	for i := 0; i < 5; i++ {
-		bat := containers.MockBatch(typs, 8192*2, 2, nil)
+		bat := testutils.MockBatch(typs, 8192*2, 2, nil)
 		err = sinker.Write(context.Background(), containers.ToCNBatch(bat))
 		assert.Nil(t, err)
 
@@ -224,7 +222,7 @@ func TestSinkerDeletePersistedAfterAmbiguousSyncFailure(t *testing.T) {
 
 	_, typs, _, sinker := makeTestSinker(proc.Mp(), fs)
 	t.Cleanup(func() { require.NoError(t, sinker.Close()) })
-	bat := containers.MockBatch(typs, 1000, 2, nil)
+	bat := testutils.MockBatch(typs, 1000, 2, nil)
 	require.NoError(t, sinker.Write(ctx, containers.ToCNBatch(bat)))
 	require.ErrorContains(t, sinker.Sync(ctx), "injected post-persist sync failure")
 	require.NotEmpty(t, fs.persisted)
@@ -236,4 +234,31 @@ func TestSinkerDeletePersistedAfterAmbiguousSyncFailure(t *testing.T) {
 	require.Equal(t, []string{fs.persisted}, files)
 	_, err = baseFS.StatFile(ctx, fs.persisted)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound))
+}
+
+func TestSinkerResetDiscardsTransferredFailureNames(t *testing.T) {
+	ctx := context.Background()
+	proc := testutil.NewProc(t)
+	baseFS, err := fileservice.NewMemoryFS("shared", fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { baseFS.Close(ctx) })
+	fs := &persistThenErrorFS{FileService: baseFS}
+	_, typs, _, sinker := makeTestSinker(proc.Mp(), fs)
+	t.Cleanup(func() { require.NoError(t, sinker.Close()) })
+	bat := testutils.MockBatch(typs, 2, 2, nil)
+	t.Cleanup(bat.Close)
+	require.NoError(t, sinker.Write(ctx, containers.ToCNBatch(bat)))
+	require.ErrorContains(t, sinker.Sync(ctx), "injected post-persist sync failure")
+	owned := sinker.PersistedNames()
+	require.Equal(t, []string{fs.persisted}, owned)
+	require.Equal(t, owned, sinker.GetUnpublishedFiles())
+
+	sinker.Reset()
+	require.Empty(t, sinker.PersistedNames())
+	require.Empty(t, sinker.GetUnpublishedFiles())
+	require.Equal(t, []string{fs.persisted}, owned, "the transferred snapshot is independent")
+	_, err = baseFS.StatFile(ctx, fs.persisted)
+	require.NoError(t, err, "Reset must leave physical cleanup to the owner")
+	sinker.Reset()
+	require.Empty(t, sinker.PersistedNames())
 }

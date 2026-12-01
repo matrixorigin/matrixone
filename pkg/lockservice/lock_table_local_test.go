@@ -67,14 +67,11 @@ func TestCloseLocalLockTableNotifiesOutsideTableMutex(t *testing.T) {
 			reuse.RunReuseTests(func() {
 				logger := getLogger("")
 				events := newWaiterEvents(1, nil, nil, time.Hour, nil, logger)
-				// A one-element queue makes the old close -> eventC -> worker ->
-				// table mutex cycle deterministic with only three waiters.
 				events.eventC = make(chan *lockContext, 1)
 				events.start()
 
 				lt := newLocalLockTable(
 					pb.LockTable{Table: 1, ServiceID: "test"},
-					nil,
 					events,
 					rt.Clock(),
 					nil,
@@ -89,6 +86,7 @@ func TestCloseLocalLockTableNotifiesOutsideTableMutex(t *testing.T) {
 				})
 				handled := make(chan struct{}, 3)
 				waiters := make([]*waiter, 0, 3)
+				var tableUnlocked bool
 				for i := 0; i < 3; i++ {
 					w := acquireWaiter(
 						pb.WaitTxn{TxnID: []byte(fmt.Sprintf("waiter-%d", i))},
@@ -96,6 +94,14 @@ func TestCloseLocalLockTableNotifiesOutsideTableMutex(t *testing.T) {
 						logger,
 					)
 					w.setStatus(blocking)
+					if i == 0 {
+						w.beforeSwapStatusAdjustFunc = func() {
+							tableUnlocked = lt.mu.TryRLock()
+							if tableUnlocked {
+								lt.mu.RUnlock()
+							}
+						}
+					}
 					w.event = event{
 						c: &lockContext{
 							txn: &activeTxn{RWMutex: &sync.RWMutex{}},
@@ -107,7 +113,7 @@ func TestCloseLocalLockTableNotifiesOutsideTableMutex(t *testing.T) {
 								handled <- struct{}{}
 							},
 						},
-						eventC: events.eventC,
+						queue: events,
 					}
 					lock.addWaiter(logger, w)
 					waiters = append(waiters, w)
@@ -122,8 +128,9 @@ func TestCloseLocalLockTableNotifiesOutsideTableMutex(t *testing.T) {
 				select {
 				case <-closed:
 				case <-time.After(5 * time.Second):
-					t.Fatal("local lock table close deadlocked with a full waiter event queue")
+					t.Fatal("local lock table close did not finish")
 				}
+				require.True(t, tableUnlocked, "table mutex held during notification")
 				for _, w := range waiters {
 					require.ErrorIs(t, w.mustRecvNotification(logger).err, ErrLockTableNotFound)
 					w.close("test", logger)
@@ -152,7 +159,6 @@ func TestRemoveLocalLockTableClosesOutsideHolderMutex(t *testing.T) {
 
 				lt := newLocalLockTable(
 					pb.LockTable{Table: 1, ServiceID: "test"},
-					nil,
 					events,
 					rt.Clock(),
 					nil,
@@ -173,6 +179,7 @@ func TestRemoveLocalLockTableClosesOutsideHolderMutex(t *testing.T) {
 				})
 				handled := make(chan struct{}, 3)
 				waiters := make([]*waiter, 0, 3)
+				var holderUnlocked bool
 				for i := 0; i < 3; i++ {
 					w := acquireWaiter(
 						pb.WaitTxn{TxnID: []byte(fmt.Sprintf("waiter-%d", i))},
@@ -180,6 +187,14 @@ func TestRemoveLocalLockTableClosesOutsideHolderMutex(t *testing.T) {
 						logger,
 					)
 					w.setStatus(blocking)
+					if i == 0 {
+						w.beforeSwapStatusAdjustFunc = func() {
+							holderUnlocked = holder.TryRLock()
+							if holderUnlocked {
+								holder.RUnlock()
+							}
+						}
+					}
 					w.event = event{
 						c: &lockContext{
 							txn: &activeTxn{RWMutex: &sync.RWMutex{}},
@@ -190,7 +205,7 @@ func TestRemoveLocalLockTableClosesOutsideHolderMutex(t *testing.T) {
 								handled <- struct{}{}
 							},
 						},
-						eventC: events.eventC,
+						queue: events,
 					}
 					lock.addWaiter(logger, w)
 					waiters = append(waiters, w)
@@ -208,8 +223,9 @@ func TestRemoveLocalLockTableClosesOutsideHolderMutex(t *testing.T) {
 				case count := <-removed:
 					require.Equal(t, 1, count)
 				case <-time.After(5 * time.Second):
-					t.Fatal("table close retained the holder mutex while the waiter queue was full")
+					t.Fatal("table removal did not finish")
 				}
+				require.True(t, holderUnlocked, "holder mutex held during notification")
 				for _, w := range waiters {
 					require.ErrorIs(t, w.mustRecvNotification(logger).err, ErrLockTableNotFound)
 					w.close("test", logger)
@@ -2002,40 +2018,78 @@ func TestRangeMergePreservesModeAndFailureAtomicity(t *testing.T) {
 				const table = uint64(26645)
 				txnA := []byte("ordinary-cancel-a")
 				txnB := []byte("ordinary-cancel-b")
-				sharedRows := newTestRowSharedOptions()
-				_, err := s.Lock(ctx, table, newTestRows(1, 2), txnA, sharedRows)
-				require.NoError(t, err)
-				_, err = s.Lock(ctx, table, newTestRows(1), txnB, sharedRows)
-				require.NoError(t, err)
-
-				waitCtx, waitCancel := context.WithTimeout(ctx, time.Millisecond*50)
+				caseCtx, cancelCase := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancelCase()
+				waitCtx, waitCancel := context.WithCancel(context.Background())
 				defer waitCancel()
-				done := make(chan error, 1)
+				var acquiredA, acquiredB bool
+				var done chan struct{}
+				t.Cleanup(func() {
+					waitCancel()
+					cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cancel()
+					if done != nil {
+						select {
+						case <-done:
+						case <-cleanupCtx.Done():
+							t.Errorf("lock waiter did not exit during cleanup: %v", cleanupCtx.Err())
+							return
+						}
+					}
+					if acquiredB {
+						if err := s.Unlock(cleanupCtx, txnB, timestamp.Timestamp{}); err != nil {
+							t.Errorf("unlock txnB: %v", err)
+						}
+					}
+					if acquiredA {
+						if err := s.Unlock(cleanupCtx, txnA, timestamp.Timestamp{}); err != nil {
+							t.Errorf("unlock txnA: %v", err)
+						}
+					}
+				})
+				sharedRows := newTestRowSharedOptions()
+				_, err := s.Lock(caseCtx, table, newTestRows(1, 2), txnA, sharedRows)
+				require.NoError(t, err)
+				acquiredA = true
+				_, err = s.Lock(caseCtx, table, newTestRows(1), txnB, sharedRows)
+				require.NoError(t, err)
+				acquiredB = true
+
+				done = make(chan struct{})
+				var lockErr error
 				go func() {
-					_, lockErr := s.Lock(
+					defer close(done)
+					_, lockErr = s.Lock(
 						waitCtx,
 						table,
 						newTestRows(1, 4),
 						txnA,
 						newTestRangeSharedOptions(),
 					)
-					done <- lockErr
 				}()
 				waitWaiters(t, s, table, newTestRows(1)[0], 1)
-				require.ErrorIs(t, <-done, context.DeadlineExceeded)
+				waitCancel()
+				timer := time.NewTimer(10 * time.Second)
+				defer timer.Stop()
+				select {
+				case <-done:
+					require.ErrorIs(t, lockErr, context.Canceled)
+				case <-timer.C:
+					t.Fatal("cancelled lock waiter did not exit")
+				}
+				waitWaiters(t, s, table, newTestRows(1)[0], 0)
 
 				lt := s.tableGroups.get(0, table).(*localLockTable)
 				checkLock(t, lt, newTestRows(1)[0], [][]byte{txnA, txnB}, nil, nil)
 				checkLock(t, lt, newTestRows(2)[0], [][]byte{txnA}, nil, nil)
 				active := s.activeTxnHolder.getActiveTxn(txnA, false, "")
 				require.NotNil(t, active)
-				active.RLock()
-				require.Equal(t, 2,
-					active.lockHolders[0].tableKeys[table].mustGet().len())
-				active.RUnlock()
-
-				require.NoError(t, s.Unlock(ctx, txnB, timestamp.Timestamp{}))
-				require.NoError(t, s.Unlock(ctx, txnA, timestamp.Timestamp{}))
+				keys := func() int {
+					active.RLock()
+					defer active.RUnlock()
+					return active.lockHolders[0].tableKeys[table].mustGet().len()
+				}()
+				require.Equal(t, 2, keys)
 			})
 		},
 	)
@@ -2650,7 +2704,7 @@ func TestUnlockLockNotHeldByCurrentTxn(t *testing.T) {
 				pb.Granularity_Row)
 
 			// Create a cowSlice for the unlock call
-			ls, err := newCowSlice(lt.fsp, rows)
+			ls, err := newCowSlice(s.fsp, rows)
 			require.NoError(t, err)
 			defer ls.close()
 
@@ -3234,7 +3288,6 @@ func TestHandleLockConflictLockedLogOnMissingRangeKey(t *testing.T) {
 
 				lt := newLocalLockTable(
 					pb.LockTable{Table: 1, ServiceID: "test"},
-					nil,
 					events,
 					rt.Clock(),
 					nil,

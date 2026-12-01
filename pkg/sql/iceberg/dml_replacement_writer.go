@@ -30,6 +30,7 @@ import (
 )
 
 type DMLReplacementDataFilesRequest struct {
+	ParquetOptions      icebergwrite.ParquetOptions
 	TableLocation       string
 	Operation           dml.Operation
 	Base                dml.CommitBase
@@ -62,7 +63,7 @@ func WriteDMLReplacementDataFiles(ctx context.Context, req DMLReplacementDataFil
 	if err != nil {
 		return nil, err
 	}
-	statementKey := firstNonEmpty(req.Base.StatementID, req.Base.IdempotencyKey)
+	statementKey := api.FirstNonBlankPreserveWhitespace(req.Base.StatementID, req.Base.IdempotencyKey)
 	if statementKey == "" {
 		return nil, api.ToMOErr(ctx, api.NewError(api.ErrConfigInvalid, "Iceberg DML replacement writer requires statement id or idempotency key", map[string]string{
 			"table": req.Base.Table,
@@ -86,6 +87,7 @@ func WriteDMLReplacementDataFiles(ctx context.Context, req DMLReplacementDataFil
 		writerID += "-" + strconv.Itoa(req.FileSequence)
 	}
 	writer, err := icebergwrite.NewFanoutParquetDataWriter(ctx, icebergwrite.FanoutWriterConfig{
+		ParquetOptions:      req.ParquetOptions,
 		Schema:              req.Schema,
 		PartitionSpec:       req.PartitionSpec,
 		TableLocation:       tableLocation,
@@ -108,13 +110,17 @@ func WriteDMLReplacementDataFiles(ctx context.Context, req DMLReplacementDataFil
 }
 
 func dmlReplacementDataDir(operation, statementKey string, snapshotID int64) string {
-	return joinDMLObjectPath("data", "mo-dml", operation, "stmt-"+api.PathHash(statementKey), "replacement", "snap-"+strconv.FormatInt(snapshotID, 10))
+	return api.JoinObjectPath("data", "mo-dml", operation, "stmt-"+api.PathHash(statementKey), "replacement", "snap-"+strconv.FormatInt(snapshotID, 10))
 }
 
 type bufferedDataFileOutputFactory struct {
 	Writer                dml.DeleteObjectWriter
 	MemoryBudget          *dmlMemoryBudget
 	RetainedMetadataBytes int64
+}
+
+func (f bufferedDataFileOutputFactory) AvailableMemory() (int64, bool) {
+	return f.MemoryBudget.availableMemory()
 }
 
 const retainedDMLDataFileMetadataBytes int64 = 2048
@@ -130,7 +136,7 @@ func (f bufferedDataFileOutputFactory) CreateDataFile(ctx context.Context, locat
 	if metadataBytes <= 0 {
 		metadataBytes = retainedDMLDataFileMetadataBytes
 	}
-	if err := f.MemoryBudget.reserve(ctx, metadataBytes); err != nil {
+	if err := f.MemoryBudget.reserveRaw(metadataBytes); err != nil {
 		return nil, err
 	}
 	return &bufferedDataFileObject{
@@ -152,7 +158,7 @@ func retainedDMLDataFileMetadataBytesForSchema(schema api.Schema, spec api.Parti
 	columns := int64(len(schema.Fields))
 	partitions := int64(len(spec.Fields))
 	return saturatingDMLAdd(retainedDMLDataFileMetadataBytes,
-		saturatingDMLAdd(saturatingDMLMul(columns, perColumn), saturatingDMLMul(partitions, 1024)))
+		saturatingDMLAdd(api.SaturatingMemoryMul(columns, perColumn), api.SaturatingMemoryMul(partitions, 1024)))
 }
 
 type bufferedDataFileObject struct {
@@ -192,7 +198,7 @@ func (o *bufferedDataFileObject) Write(p []byte) (int, error) {
 		// Reserve the full new capacity first, then release the old capacity;
 		// accounting only the delta would understate the real growth peak by
 		// almost 2x for a geometrically growing buffer.
-		if err := o.budget.reserve(o.ctx, int64(nextCapacity)); err != nil {
+		if err := o.budget.reserveRaw(int64(nextCapacity)); err != nil {
 			return 0, err
 		}
 		next := make([]byte, len(o.data), nextCapacity)
@@ -221,7 +227,7 @@ func (o *bufferedDataFileObject) Close() error {
 	// the payload before returning. Reserve that second live copy explicitly;
 	// streaming ObjectWriter support can remove this conservative allowance.
 	copyBytes := int64(len(o.data))
-	if err := o.budget.reserve(o.ctx, copyBytes); err != nil {
+	if err := o.budget.reserveRaw(copyBytes); err != nil {
 		o.releaseBuffer()
 		return err
 	}

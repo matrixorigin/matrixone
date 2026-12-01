@@ -110,6 +110,32 @@ func TestBindTemporalMetadataForTimestampArithmetic(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int32(types.T_datetime), convertTz.Typ.Id)
 	require.Equal(t, int32(6), convertTz.Typ.Scale)
+	require.Equal(t, int32(6), convertTz.Typ.Width)
+}
+
+func TestBindConvertTZLiteralFractionalPrecision(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		fsp   int32
+	}{
+		{"2024-02-29 23:59:59", 0},
+		{"2024-02-29 23:59:59.123", 3},
+		{"2024-02-29 23:59:59.123456", 6},
+		{"2024.01.15", 0},
+		{"2024.01.15 12:34:56", 0},
+		{"2024.01.15 12:34:56.123", 3},
+		{"20240115123456.123456", 6},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			expr, err := BindFuncExprImplByPlanExpr(t.Context(), "convert_tz", []*plan.Expr{
+				makeStringConst(tc.value), makeStringConst("+00:00"), makeStringConst("+05:30"),
+			})
+			require.NoError(t, err)
+			require.Equal(t, int32(types.T_datetime), expr.Typ.Id)
+			require.Equal(t, tc.fsp, expr.Typ.Scale)
+			require.Equal(t, tc.fsp, expr.Typ.Width)
+		})
+	}
 }
 
 func TestBindTimestampAddFractionalSecond(t *testing.T) {
@@ -316,7 +342,7 @@ func TestTimestampAddSecondStoredSelection(t *testing.T) {
 				input := batch.NewWithSize(1)
 				defer input.Clean(proc.Mp())
 				typ := types.T(storage.Id).ToType()
-				input.Vecs[0] = vector.NewVec(typ)
+				input.Vecs[0] = vector.NewVec(typ, proc.Mp())
 				if typ.Oid == types.T_enum {
 					require.NoError(t, vector.AppendFixed(input.Vecs[0], types.Enum(1), false, proc.Mp()))
 				} else {
@@ -350,9 +376,9 @@ func TestTimestampAddSecondStoredIntegerDomains(t *testing.T) {
 			require.NoError(t, err)
 			input := batch.NewWithSize(2)
 			defer input.Clean(proc.Mp())
-			input.Vecs[0] = vector.NewVec(types.T_bool.ToType())
+			input.Vecs[0] = vector.NewVec(types.T_bool.ToType(), proc.Mp())
 			require.NoError(t, vector.AppendFixedList(input.Vecs[0], []bool{true, false, true}, nil, proc.Mp()))
-			input.Vecs[1] = vector.NewVec(typ)
+			input.Vecs[1] = vector.NewVec(typ, proc.Mp())
 			if oid == types.T_bool {
 				require.NoError(t, vector.AppendFixedList(input.Vecs[1], []bool{true, false, false}, []bool{false, false, true}, proc.Mp()))
 			} else {

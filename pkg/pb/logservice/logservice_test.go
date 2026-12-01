@@ -432,7 +432,7 @@ func TestLogString(t *testing.T) {
 			expected: "L/Remove storeA storeB:1:4:1",
 		},
 		{
-			desc: "remove log replica",
+			desc: "start log replica",
 			command: ScheduleCommand{
 				UUID:          "storeA",
 				Bootstrapping: false,
@@ -453,7 +453,7 @@ func TestLogString(t *testing.T) {
 			expected: "L/Start storeA storeA:1:4:1",
 		},
 		{
-			desc: "remove log replica",
+			desc: "start TN replica",
 			command: ScheduleCommand{
 				UUID:          "storeA",
 				Bootstrapping: false,
@@ -474,7 +474,7 @@ func TestLogString(t *testing.T) {
 			expected: "D/Start storeA storeA:1:4:1",
 		},
 		{
-			desc: "remove log replica",
+			desc: "shutdown log store",
 			command: ScheduleCommand{
 				UUID:          "storeA",
 				Bootstrapping: false,
@@ -522,8 +522,9 @@ func TestLogString(t *testing.T) {
 	}
 
 	for _, c := range cases {
-		output := c.command.LogString()
-		assert.Equal(t, c.expected, output)
+		t.Run(c.desc, func(t *testing.T) {
+			assert.Equal(t, c.expected, c.command.LogString())
+		})
 	}
 }
 
@@ -821,4 +822,17 @@ func TestLocalityFormat(t *testing.T) {
 		"k2": "v2",
 	}}
 	assert.Equal(t, "k1:v1;k2:v2", l1.Format())
+}
+
+func TestParseLocality(t *testing.T) {
+	cases := map[string]map[string]string{
+		"":            nil,
+		"k1:v1":       {"k1": "v1"},
+		"k1:v1;k2:v2": {"k2": "v2", "k1": "v1"},
+		"k1:v1;k2":    {"k2": "", "k1": "v1"},
+		"k1:v1;k2:":   {"k2": "", "k1": "v1"},
+	}
+	for k, v := range cases {
+		assert.Equal(t, v, ParseLocality(k))
+	}
 }

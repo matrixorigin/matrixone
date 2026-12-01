@@ -139,12 +139,11 @@ func TestJsonStorageSize(t *testing.T) {
 		require.True(t, succeed, info)
 	})
 
-	t.Run("select list skips malformed row", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
+	t.Run("NULL row skips malformed value", func(t *testing.T) {
+		vec := runJsonFunctionForTest(t, proc,
 			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"not-json", `"x"`}, nil),
-			}, types.T_int64.ToType(), JsonStorageSize,
-			&FunctionSelectList{AnyNull: true, SelectList: []bool{false, true}})
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{"not-json", `"x"`}, []bool{true, false}),
+			}, types.T_int64.ToType(), JsonStorageSize)
 		require.True(t, vec.IsNull(0))
 		value, isNull := vector.GenerateFunctionFixedTypeParameter[int64](vec).GetValue(1)
 		require.False(t, isNull)
@@ -181,12 +180,11 @@ func TestJsonStorageFree(t *testing.T) {
 		require.True(t, succeed, info)
 	})
 
-	t.Run("select list skips malformed row", func(t *testing.T) {
-		vec := runJsonFunctionWithSelectList(t, proc,
+	t.Run("NULL row skips malformed value", func(t *testing.T) {
+		vec := runJsonFunctionForTest(t, proc,
 			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"not-json", `"x"`}, nil),
-			}, types.T_int64.ToType(), JsonStorageFree,
-			&FunctionSelectList{AnyNull: true, SelectList: []bool{false, true}})
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{"not-json", `"x"`}, []bool{true, false}),
+			}, types.T_int64.ToType(), JsonStorageFree)
 		require.True(t, vec.IsNull(0))
 		value, isNull := vector.GenerateFunctionFixedTypeParameter[int64](vec).GetValue(1)
 		require.False(t, isNull)
@@ -257,7 +255,7 @@ func TestJsonStorageSizeUsesPersistedSpecialByteJson(t *testing.T) {
 	nested, err := bytejson.CreateByteJSON([]any{opaque, bit})
 	require.NoError(t, err)
 
-	input := vector.NewVec(types.T_json.ToType())
+	input := vector.NewVec(types.T_json.ToType(), proc.Mp())
 	defer input.Free(proc.Mp())
 	values := []bytejson.ByteJson{opaque, bit, nested}
 	want := make([]int64, len(values))
@@ -272,7 +270,7 @@ func TestJsonStorageSizeUsesPersistedSpecialByteJson(t *testing.T) {
 	result := vector.NewFunctionResultWrapper(types.T_int64.ToType(), proc.Mp())
 	defer result.Free()
 	require.NoError(t, result.PreExtendAndReset(len(values)))
-	require.NoError(t, JsonStorageSize([]*vector.Vector{input}, result, proc, len(values), nil))
+	require.NoError(t, JsonStorageSize([]*vector.Vector{input}, result, proc, len(values)))
 	got := vector.GenerateFunctionFixedTypeParameter[int64](result.GetResultVector())
 	for i, expected := range want {
 		value, isNull := got.GetValue(uint64(i))
@@ -291,43 +289,11 @@ func TestJsonStorageRejectsPreparedNonStringDomains(t *testing.T) {
 		succeed, info := fc.RunAndFree()
 		require.True(t, succeed, info)
 	}
-	for _, fn := range []executeLogicOfOverload{JsonStorageSize, JsonStorageFree} {
-		for _, tc := range []struct {
-			name string
-			typ  types.T
-			kind vector.PrepareParamKind
-		}{
-			{name: "integer", typ: types.T_int64, kind: vector.PrepareParamInteger},
-			{name: "unsigned", typ: types.T_uint64, kind: vector.PrepareParamInteger},
-			{name: "float", typ: types.T_float64, kind: vector.PrepareParamFloat},
-			{name: "decimal", typ: types.T_decimal128, kind: vector.PrepareParamDecimal},
-			{name: "boolean", typ: types.T_bool, kind: vector.PrepareParamBoolean},
-			{name: "enum", typ: types.T_enum, kind: vector.PrepareParamNone},
-			{name: "date", typ: types.T_date, kind: vector.PrepareParamNone},
-			{name: "uuid", typ: types.T_uuid, kind: vector.PrepareParamNone},
-			{name: "geometry", typ: types.T_geometry, kind: vector.PrepareParamNone},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				input := vector.NewVec(types.T_varchar.ToType())
-				defer input.Free(proc.Mp())
-				require.NoError(t, vector.AppendBytes(input, []byte("1"), false, proc.Mp()))
-				input.SetPrepareParamKind(tc.kind)
-				input.SetPrepareParamType(tc.typ)
-				result := vector.NewFunctionResultWrapper(types.T_int64.ToType(), proc.Mp())
-				defer result.Free()
-				require.NoError(t, result.PreExtendAndReset(1))
-				require.Error(t, fn([]*vector.Vector{input}, result, proc, 1, nil), tc.name)
-			})
-		}
-	}
-
 	fc := NewFunctionTestCase(proc,
 		[]FunctionTestInput{NewFunctionTestInput(types.T_varchar.ToType(), []string{"1"}, nil)},
 		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{9}, nil),
 		JsonStorageSize)
 	defer fc.Free()
-	fc.parameters[0].SetPrepareParamKind(vector.PrepareParamNone)
-	fc.parameters[0].SetPrepareParamType(types.T_varchar)
 	succeed, info := fc.Run()
 	require.True(t, succeed, info)
 }
@@ -344,7 +310,7 @@ func TestJsonStorageErrorRecoveryAfterInvalidText(t *testing.T) {
 		{name: "free", fn: JsonStorageFree, want: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			input := vector.NewVec(types.T_varchar.ToType())
+			input := vector.NewVec(types.T_varchar.ToType(), proc.Mp())
 			defer input.Free(proc.Mp())
 			result := vector.NewFunctionResultWrapper(types.T_int64.ToType(), proc.Mp())
 			defer result.Free()
@@ -352,7 +318,7 @@ func TestJsonStorageErrorRecoveryAfterInvalidText(t *testing.T) {
 				input.ResetWithSameType()
 				require.NoError(t, vector.AppendBytes(input, []byte(text), false, proc.Mp()))
 				require.NoError(t, result.PreExtendAndReset(1))
-				return tc.fn([]*vector.Vector{input}, result, proc, 1, nil)
+				return tc.fn([]*vector.Vector{input}, result, proc, 1)
 			}
 
 			require.NoError(t, run(`{"a":1}`))

@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	catalogplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/catalog"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/quantizer"
 )
@@ -38,28 +39,47 @@ import (
 // whose tests import the IVF-FLAT idxcron hook directly.
 const actionIvfflatReindex = "ivfflat_reindex"
 
+// TrainingSampleLimit is the SQL LIMIT used to train IVF-FLAT centroids.
+func TrainingSampleLimit(rows int64, lists uint, percent float64) uint {
+	limit := lists * 50
+	if rows > 0 {
+		limit = min(limit, uint((percent/100)*float64(rows)))
+	}
+	return max(10000, limit)
+}
+
 // Compile-time interface check.
 var _ catalogplugin.Hooks = CatalogHooks{}
 
 // CatalogHooks implements plugin/catalog.Hooks for IVF-FLAT.
 type CatalogHooks struct{}
 
+// MaintenanceOperands projects config fields onto the relations IVF consumes.
+func MaintenanceOperands(cfg vectorindex.IndexTableConfig) []vectorindex.MaintenanceOperand {
+	return []vectorindex.MaintenanceOperand{
+		{Role: catalog.SystemSI_IVFFLAT_TblType_Metadata, Name: cfg.MetadataTable},
+		{Role: catalog.SystemSI_IVFFLAT_TblType_Centroids, Name: cfg.IndexTable},
+	}
+}
+
 // HiddenTableTypes — IVF-FLAT uses three hidden tables (metadata,
-// centroids, entries) vs two for HNSW/CAGRA/IVF-PQ. Order is irrelevant;
-// downstream code keys into the map by name.
+// centroids, entries), and an ignored table for an index created with one.
+// Order is irrelevant; downstream code keys into the map by name.
 func (CatalogHooks) HiddenTableTypes() []string {
 	return []string{
 		catalog.SystemSI_IVFFLAT_TblType_Metadata,
 		catalog.SystemSI_IVFFLAT_TblType_Centroids,
 		catalog.SystemSI_IVFFLAT_TblType_Entries,
+		catalog.IndexIgnored_TblType,
 	}
 }
 
-// ShouldTruncateHiddenTable — only entries are reset; metadata and
-// centroids preserve the k-means model across TRUNCATE so a subsequent
-// ALTER REINDEX is cheap.
+// ShouldTruncateHiddenTable — only entries and ignored rows are reset;
+// metadata and centroids preserve the k-means model across TRUNCATE so a
+// subsequent ALTER REINDEX is cheap.
 func (CatalogHooks) ShouldTruncateHiddenTable(algoTableType string) bool {
-	return algoTableType == catalog.SystemSI_IVFFLAT_TblType_Entries
+	return algoTableType == catalog.SystemSI_IVFFLAT_TblType_Entries ||
+		algoTableType == catalog.IndexIgnored_TblType
 }
 
 // AlterTableCloneBehavior — IVF-FLAT seeds all three hidden tables
@@ -81,9 +101,11 @@ func (CatalogHooks) AlterTableCloneBehavior() catalogplugin.AlterTableCloneBehav
 			catalog.SystemSI_IVFFLAT_TblType_Metadata,
 			catalog.SystemSI_IVFFLAT_TblType_Centroids,
 			catalog.SystemSI_IVFFLAT_TblType_Entries,
+			catalog.IndexIgnored_TblType,
 		},
 		SkipWhenAsync: []string{
 			catalog.SystemSI_IVFFLAT_TblType_Entries,
+			catalog.IndexIgnored_TblType,
 		},
 	}
 }
@@ -308,6 +330,10 @@ func (CatalogHooks) ParamsFromTree(idx *tree.Index) (map[string]string, error) {
 			return nil, err
 		}
 		res[catalog.IncludedColumns] = encoded
+	}
+
+	if idx.IndexOption.MaxBadRecordsSet {
+		res[catalog.IndexAlgoParamMaxBadRecords] = strconv.FormatInt(idx.IndexOption.MaxBadRecords, 10)
 	}
 	return res, nil
 }

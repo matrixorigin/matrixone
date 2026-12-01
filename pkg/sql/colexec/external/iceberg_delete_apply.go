@@ -27,14 +27,15 @@ import (
 
 	"github.com/parquet-go/parquet-go"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
-	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	icebergapi "github.com/matrixorigin/matrixone/pkg/iceberg/api"
 	icebergio "github.com/matrixorigin/matrixone/pkg/iceberg/io"
+	icebergmetadata "github.com/matrixorigin/matrixone/pkg/iceberg/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/icebergdelete"
@@ -176,19 +177,23 @@ func (external *External) applyIcebergDeletes(ctx context.Context, bat *batch.Ba
 			}
 		}
 	}
-	sels := keepMaskSelections(keep)
+	var sels bitmap.Bitmap
+	if err := sels.InitWithBools(keep, nil, param.outputPool(proc)); err != nil {
+		return err
+	}
+	defer sels.Free()
+	kept := sels.Count()
 	for _, state := range states {
 		param.addIcebergDeleteProfile(state, profileBefore[state], 0)
 	}
-	rowsFiltered := int64(rowsBefore - len(sels))
+	rowsFiltered := int64(rowsBefore - kept)
 	if rowsFiltered > 0 {
 		param.addParquetProfile(process.ParquetProfileStats{IcebergDeleteRowsFiltered: rowsFiltered})
 	}
-	if len(sels) == bat.RowCount() {
+	if kept == bat.RowCount() {
 		return nil
 	}
-	bat.Shrink(sels, false)
-	return nil
+	return bat.ShrinkByMask(&sels, false, 0, param.outputPool(proc))
 }
 
 func icebergDeleteTaskDataFile(task *pipeline.IcebergDeleteFileTask) string {
@@ -218,13 +223,13 @@ func loadIcebergPositionDeleteFile(ctx context.Context, param *ExternalParam, st
 	if err != nil {
 		return err
 	}
-	filePathCol, ok := parquetColumnIndexByName(file, "file_path", "file")
+	filePathCol, ok := icebergmetadata.ParquetColumnIndexByName(file, "file_path", "file")
 	if !ok {
 		return icebergapi.ToMOErr(ctx, icebergapi.NewError(icebergapi.ErrMetadataInvalid, "Iceberg position delete file is missing file_path column", map[string]string{
 			"delete_file": icebergapi.RedactPath(task.DeleteFilePath),
 		}))
 	}
-	posCol, ok := parquetColumnIndexByName(file, "pos", "position", "row_position")
+	posCol, ok := icebergmetadata.ParquetColumnIndexByName(file, "pos", "position", "row_position")
 	if !ok {
 		return icebergapi.ToMOErr(ctx, icebergapi.NewError(icebergapi.ErrMetadataInvalid, "Iceberg position delete file is missing pos column", map[string]string{
 			"delete_file": icebergapi.RedactPath(task.DeleteFilePath),
@@ -387,22 +392,6 @@ func readParquetRows(ctx context.Context, file *parquet.File, visit func(parquet
 	}
 }
 
-func parquetColumnIndexByName(file *parquet.File, names ...string) (int, bool) {
-	if file == nil || file.Root() == nil {
-		return 0, false
-	}
-	wanted := make(map[string]struct{}, len(names))
-	for _, name := range names {
-		wanted[strings.ToLower(strings.TrimSpace(name))] = struct{}{}
-	}
-	for _, col := range file.Root().Columns() {
-		if _, ok := wanted[strings.ToLower(strings.TrimSpace(col.Name()))]; ok {
-			return int(col.Index()), true
-		}
-	}
-	return 0, false
-}
-
 type equalityDeleteColumn struct {
 	index       int
 	mapping     *pipeline.IcebergColumnMapping
@@ -488,7 +477,7 @@ func parquetColumnIndexByFieldName(file *parquet.File, fieldID int32, mappings [
 		if mapping == nil || mapping.IcebergFieldId != fieldID {
 			continue
 		}
-		if idx, ok := parquetColumnIndexByName(file, mapping.SnapshotFieldName, mapping.CurrentFieldName); ok {
+		if idx, ok := icebergmetadata.ParquetColumnIndexByName(file, mapping.SnapshotFieldName, mapping.CurrentFieldName); ok {
 			return idx, true
 		}
 	}
@@ -794,16 +783,6 @@ func vectorEqualityValue(ctx context.Context, vec *vector.Vector, row int) (any,
 	}
 }
 
-func keepMaskSelections(keep []bool) []int64 {
-	sels := make([]int64, 0, len(keep))
-	for idx, ok := range keep {
-		if ok {
-			sels = append(sels, int64(idx))
-		}
-	}
-	return sels
-}
-
 func (param *ExternalParam) addIcebergDeleteProfile(state *icebergdelete.ApplyState, before icebergdelete.Profile, rowsFiltered int64) {
 	if param == nil || state == nil {
 		return
@@ -858,7 +837,7 @@ func maskIcebergHiddenReadColumns(param *ExternalParam, bat *batch.Batch) {
 		if idx < 0 || idx >= len(bat.Vecs) || bat.Vecs[idx] == nil {
 			continue
 		}
-		nulls.AddRange(bat.Vecs[idx].GetNulls(), 0, uint64(rowCount))
+		bat.Vecs[idx].GetNulls().AddRange(0, uint64(rowCount))
 	}
 }
 

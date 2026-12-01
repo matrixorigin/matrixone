@@ -33,8 +33,7 @@ import (
 // terms need no special handling, and prefix iteration works on whole-token
 // (character-boundary) prefixes.
 type termDict struct {
-	fst  *vellum.FST
-	data []byte // backing bytes; vellum.Load references (does not copy) this
+	fst *vellum.FST
 }
 
 // buildTermDictFST encodes ascending (term → value) pairs into vellum FST bytes.
@@ -65,7 +64,7 @@ func loadTermDict(data []byte) (*termDict, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &termDict{fst: fst, data: data}, nil
+	return &termDict{fst: fst}, nil
 }
 
 // get returns the value (posting-offset) for an exact term, or ok=false if the
@@ -185,14 +184,18 @@ func (d *termDict) forEachTermInRange(lo, hi string, fn func(term string) (bool,
 // vocabulary as a []string — so a large high-cardinality
 // index's MERGE reconstruction (forEachPosting) doesn't spike O(vocabulary) of strings.
 func (d *termDict) forEachTerm(fn func(term string) error) error {
+	return d.forEachEntry(func(term string, _ uint64) error { return fn(term) })
+}
+
+func (d *termDict) forEachEntry(fn func(term string, offset uint64) error) error {
 	it, ok, err := d.prefixIter("")
 	if err != nil || !ok {
 		return err
 	}
 	defer func() { _ = it.Close() }()
 	for {
-		term, _ := it.Current()
-		if err := fn(string(term)); err != nil {
+		term, offset := it.Current()
+		if err := fn(string(term), offset); err != nil {
 			return err
 		}
 		if err := it.Next(); err == vellum.ErrIteratorDone {

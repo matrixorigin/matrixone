@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
@@ -38,6 +39,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables/updates"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
 )
 
 type BlockT[T common.IRef] interface {
@@ -70,6 +72,20 @@ func newBaseObject(
 	obj.meta.Store(meta)
 	obj.appendMVCC.SetAppendListener(
 		obj.OnApplyAppend)
+	obj.appendMVCC.SetAppendMaxListener(func(max types.TS) {
+		meta.UpdateAppendMaxCommit(max)
+	})
+	obj.appendMVCC.SetAppendMaxStateListener(func(finalized bool) {
+		if !finalized {
+			meta.MarkAppendMaxSealedWaiting()
+		}
+	})
+	if rt != nil && rt.Scheduler != nil {
+		meta.SetAppendMaxBookmarkScheduler(func(fn func() error) error {
+			_, err := rt.Scheduler.ScheduleScopedFn(nil, tasks.IOTask, meta.AsCommonID(), fn)
+			return err
+		})
+	}
 	obj.RWMutex = obj.appendMVCC.RWMutex
 	return obj
 }
@@ -164,6 +180,58 @@ func (obj *baseObject) CheckFlushTaskRetry(startts types.TS) bool {
 	x := obj.appendMVCC.GetLatestAppendPrepareTSLocked()
 	return x.GT(&startts)
 }
+
+func (obj *baseObject) WaitAppendCommittingBefore(
+	ts types.TS,
+	reader txnif.TxnReader,
+	keys containers.Vector,
+	keysZM index.ZM,
+) bool {
+	// Pin the memory node before touching append MVCC. Once the object is
+	// upgraded, the persisted node owns visibility and closing the old memory
+	// node releases all in-memory AppendNodes.
+	node := obj.PinNode()
+	defer node.Unref()
+	if node.IsPersisted() {
+		return false
+	}
+
+	var txns map[string]txnif.TxnReader
+	obj.RLock()
+	err := node.MustMNode().pkIndex.ForeachRowsByKeys(
+		keys, keysZM,
+		func(row uint32) {
+			appendNode := obj.appendMVCC.GetAppendNodeByRowLocked(row)
+			if appendNode == nil || appendNode.IsAborted() {
+				return
+			}
+			needWait, txn := appendNode.NeedWaitCommitting(ts)
+			if !needWait || txn == nil {
+				return
+			}
+			// A transaction must never wait for an AppendNode it created itself.
+			if reader != nil && txn.GetID() == reader.GetID() {
+				return
+			}
+			if txns == nil {
+				txns = make(map[string]txnif.TxnReader)
+			}
+			txns[txn.GetID()] = txn
+		},
+	)
+	obj.RUnlock()
+	if err != nil {
+		panic(err)
+	}
+
+	// Applying commit or rollback needs the object lock. Never wait while
+	// holding it, otherwise this reader can block the transaction it waits for.
+	for _, txn := range txns {
+		txn.GetTxnState(true)
+	}
+	return len(txns) != 0
+}
+
 func (obj *baseObject) GetFs() fileservice.FileService { return obj.rt.Fs }
 func (obj *baseObject) GetID() *common.ID              { return obj.meta.Load().AsCommonID() }
 
@@ -191,7 +259,7 @@ func (obj *baseObject) loadPersistedCommitTS(
 ) (vec containers.Vector, err error) {
 	vec, abort, err := obj.loadPersistedMVCC(ctx, bid)
 	if abort != nil {
-		abort.Close()
+		containers.ReleaseVector(abort)
 	}
 	return vec, err
 }
@@ -230,7 +298,7 @@ func (obj *baseObject) loadPersistedMVCC(
 		vectors[0].Length() != vectors[1].Length() {
 		for _, vec := range vectors {
 			if vec != nil {
-				vec.Close()
+				containers.ReleaseVector(vec)
 			}
 		}
 		err = moerr.NewInternalErrorNoCtxf(
@@ -253,7 +321,7 @@ func validatePersistedCommitTSVectors(
 	}
 	for _, vector := range vectors {
 		if vector != nil {
-			vector.Close()
+			containers.ReleaseVector(vector)
 		}
 	}
 	return nil, moerr.NewInternalErrorNoCtxf(
@@ -261,26 +329,6 @@ func validatePersistedCommitTSVectors(
 		objectID,
 	)
 }
-
-// func (obj *baseObject) LoadPersistedColumnData(
-// 	ctx context.Context, schema *catalog.Schema, colIdx int, mp *mpool.MPool, blkID uint16,
-// ) (vec containers.Vector, err error) {
-// 	def := schema.ColDefs[colIdx]
-// 	location, err := obj.buildMetalocation(blkID)
-// 	if err != nil {
-// 		return nil, err
-// 	}
-// 	id := obj.meta.Load().AsCommonID()
-// 	id.SetBlockOffset(blkID)
-// 	return LoadPersistedColumnData(
-// 		ctx,
-// 		obj.rt,
-// 		id,
-// 		def,
-// 		location,
-// 		mp,
-// 	)
-// }
 
 func (obj *baseObject) Prefetch(blkID uint16) error {
 	node := obj.PinNode()
@@ -303,7 +351,7 @@ func (obj *baseObject) ResolvePersistedColumnData(
 	blkOffset uint16,
 	col int,
 	mp *mpool.MPool,
-) (bat *containers.Batch, err error) {
+) (bat *batch.BatchWithDeletes, err error) {
 	err = obj.Scan(
 		ctx, &bat, txn, readSchema, blkOffset, []int{col}, mp)
 	return
@@ -313,7 +361,7 @@ func (obj *baseObject) getDuplicateRowsWithLoad(
 	ctx context.Context,
 	txn txnif.TxnReader,
 	keys containers.Vector,
-	sels *nulls.Bitmap,
+	sels *nulls.Nulls,
 	rowIDs containers.Vector,
 	blkOffset uint16,
 	filterByCommitTS bool,
@@ -377,7 +425,7 @@ func (obj *baseObject) containsWithLoad(
 	ctx context.Context,
 	txn txnif.TxnReader,
 	keys containers.Vector,
-	sels *nulls.Bitmap,
+	sels *nulls.Nulls,
 	blkOffset uint16,
 	isAblk bool,
 	mp *mpool.MPool,
@@ -476,12 +524,21 @@ func (obj *baseObject) persistedGetDuplicatedRows(
 			obj.rt,
 			obj.meta.Load().IsTombstone,
 			uint32(i),
+			mp,
 		)
-		if err == nil || !moerr.IsMoErrCode(err, moerr.OkExpectedPossibleDup) {
+		if err == nil {
+			sels.Free()
 			continue
+		}
+		if !moerr.IsMoErrCode(err, moerr.OkExpectedPossibleDup) {
+			// A failed probe (bloom filter load, candidate bitmap
+			// allocation) proves nothing about the block's keys.
+			sels.Free()
+			return err
 		}
 		err = obj.getDuplicateRowsWithLoad(
 			ctx, txn, keys, sels, rowIDs, uint16(i), filterByCommitTS, from, to, mp)
+		sels.Free()
 		if err != nil {
 			return err
 		}
@@ -514,12 +571,21 @@ func (obj *baseObject) persistedContains(
 			obj.rt,
 			true,
 			uint32(i),
+			mp,
 		)
-		if err == nil || !moerr.IsMoErrCode(err, moerr.OkExpectedPossibleDup) {
+		if err == nil {
+			sels.Free()
 			continue
+		}
+		if !moerr.IsMoErrCode(err, moerr.OkExpectedPossibleDup) {
+			// A failed probe (bloom filter load, candidate bitmap
+			// allocation) proves nothing about the block's keys.
+			sels.Free()
+			return err
 		}
 		err = obj.containsWithLoad(
 			ctx, txn, keys, sels, uint16(i), isAblk, mp)
+		sels.Free()
 		if err != nil {
 			return err
 		}
@@ -531,7 +597,7 @@ func (obj *baseObject) OnReplayAppend(_ txnif.AppendNode) (err error) {
 	panic("not supported")
 }
 
-func (obj *baseObject) OnReplayAppendPayload(_ *containers.Batch) (err error) {
+func (obj *baseObject) OnReplayAppendPayload(_ *batch.BatchWithDeletes, _ []string, _ uint32) (err error) {
 	panic("not supported")
 }
 
@@ -565,7 +631,7 @@ func (obj *baseObject) PPString(level common.PPLevel, depth int, prefix string, 
 }
 func (obj *baseObject) Scan(
 	ctx context.Context,
-	bat **containers.Batch,
+	bat **batch.BatchWithDeletes,
 	txn txnif.TxnReader,
 	readSchema any,
 	blkID uint16,
@@ -574,6 +640,11 @@ func (obj *baseObject) Scan(
 ) (err error) {
 	node := obj.PinNode()
 	defer node.Unref()
+	// A batch this call creates is closed on error, so a partly built one
+	// (vectors, Deletes) does not leak. A batch the caller passed in stays
+	// the caller's to close.
+	created := *bat == nil
+	defer func() { closeBatchOnError(err, created, bat) }()
 	return node.Scan(
 		ctx, bat, txn, readSchema.(*catalog.Schema), blkID, colIdxes, mp)
 }
@@ -595,7 +666,7 @@ func (obj *baseObject) FillBlockTombstones(
 
 func (obj *baseObject) ScanInMemory(
 	ctx context.Context,
-	batches map[uint32]*containers.BatchWithVersion,
+	batches map[uint32]*batch.BatchWithDeletes,
 	start, end types.TS,
 	mp *mpool.MPool,
 ) (err error) {
@@ -612,7 +683,7 @@ func (obj *baseObject) CollectObjectTombstoneInRange(
 	ctx context.Context,
 	start, end types.TS,
 	objID *types.Objectid,
-	bat **containers.Batch,
+	bat **batch.BatchWithDeletes,
 	mp *mpool.MPool,
 	vpool *containers.VectorPool,
 ) (err error) {
@@ -635,11 +706,19 @@ func (obj *baseObject) GetValue(
 	mp *mpool.MPool,
 ) (v any, isNull bool, err error) {
 	if !obj.meta.Load().IsTombstone && !skipCheckDelete {
-		var bat *containers.Batch
+		var bat *batch.BatchWithDeletes
+		// Row is a physical RowID offset. HybridScanByBlock may compact
+		// aborted rows for ordinary scans, but doing that here would shift the
+		// vector and make the physical offset invalid.
+		ctx = WithPreservePhysicalRows(ctx)
 		blkID := objectio.NewBlockidWithObjectID(obj.meta.Load().ID(), blkOffset)
 		err = HybridScanByBlock(
 			ctx, obj.meta.Load().GetTable(), txn, &bat, readSchema.(*catalog.Schema), []int{col}, &blkID, mp)
 		if err != nil {
+			return
+		}
+		if bat == nil {
+			err = moerr.NewNotFoundNoCtx()
 			return
 		}
 		defer bat.Close()
@@ -652,21 +731,25 @@ func (obj *baseObject) GetValue(
 			err = moerr.NewNotFoundNoCtx()
 			return
 		}
-		isNull = bat.Vecs[0].IsNull(row)
+		isNull = bat.Vecs[0].IsNull(uint64(row))
 		if !isNull {
-			v = bat.Vecs[0].Get(row)
+			v = bat.Vecs[0].GetValue(row)
 		}
 		return
 	}
-	var bat *containers.Batch
+	var bat *batch.BatchWithDeletes
 	err = obj.Scan(
 		ctx, &bat, txn, readSchema, blkOffset, []int{col}, mp)
 	if err != nil {
 		return
 	}
-	isNull = bat.Vecs[0].IsNull(row)
+	if bat == nil {
+		err = moerr.NewNotFoundNoCtx()
+		return
+	}
+	isNull = bat.Vecs[0].IsNull(uint64(row))
 	if !isNull {
-		v = bat.Vecs[0].Get(row)
+		v = bat.Vecs[0].GetValue(row)
 	}
 	bat.Close()
 	return

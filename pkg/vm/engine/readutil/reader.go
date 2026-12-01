@@ -43,7 +43,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/blockio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"go.uber.org/zap"
 )
 
@@ -294,8 +293,10 @@ type reader struct {
 	readBlockCnt uint64 // count of blocks this reader has read
 	threshHold   uint64 //if read block cnt > threshold, will skip memcache write for reader
 
-	// cacheVectors is used for vector reuse
-	cacheVectors containers.Vectors
+	// cacheVecs are the vectors of the scratch batch block reads load columns
+	// into, kept for reuse; nil until a read loads one. They hold no memory
+	// between reads.
+	cacheVecs []*vector.Vector
 
 	explainVectorTopStats *objectio.IndexReaderTopStats
 }
@@ -305,6 +306,14 @@ type mergeReader struct {
 }
 
 type EmptyReader struct {
+}
+
+// SupportsScanCutoff admits a single ordered reader. A merge reader reports
+// the order of any one child and therefore cannot prove all its children have
+// the ordered-scan contract needed to apply a shared cutoff.
+func SupportsScanCutoff(r engine.Reader) bool {
+	single, ok := r.(*reader)
+	return ok && single != nil && len(single.GetOrderBy()) == 1
 }
 
 func NewMergeReader(readers []engine.Reader) *mergeReader {
@@ -392,7 +401,7 @@ func (r *mergeReader) ReadWithFilter(
 	ctx context.Context,
 	cols []string,
 	earlyColumns []int,
-	filter engine.ReaderFilter,
+	filter *engine.ReaderFilterRequest,
 	mp *mpool.MPool,
 	outBatch *batch.Batch,
 ) (bool, error) {
@@ -400,7 +409,7 @@ func (r *mergeReader) ReadWithFilter(
 	defer func() {
 		v2.TxnMergeReaderDurationHistogram.Observe(time.Since(start).Seconds())
 	}()
-	if filter == nil {
+	if filter == nil || filter.Apply == nil {
 		return false, moerr.NewInvalidInputNoCtx("nil reader filter")
 	}
 
@@ -419,7 +428,7 @@ func (r *mergeReader) ReadWithFilter(
 		} else {
 			isEnd, err = r.rds[0].Read(ctx, cols, nil, mp, outBatch)
 			if err == nil && !isEnd && !outBatch.IsEmpty() {
-				_, err = filter(outBatch, nil)
+				_, err = filter.Apply(outBatch, nil)
 			}
 		}
 		if err != nil {
@@ -445,7 +454,7 @@ func (r *mergeReader) ReadWithFilterAndTopK(
 	ctx context.Context,
 	cols []string,
 	earlyColumns []int,
-	filter engine.ReaderFilter,
+	filter *engine.ReaderFilterRequest,
 	indexParam *plan.IndexReaderParam,
 	mp *mpool.MPool,
 	outBatch *batch.Batch,
@@ -454,7 +463,7 @@ func (r *mergeReader) ReadWithFilterAndTopK(
 	defer func() {
 		v2.TxnMergeReaderDurationHistogram.Observe(time.Since(start).Seconds())
 	}()
-	if filter == nil {
+	if filter == nil || filter.Apply == nil {
 		return false, false, moerr.NewInvalidInputNoCtx("nil reader filter")
 	}
 
@@ -473,7 +482,7 @@ func (r *mergeReader) ReadWithFilterAndTopK(
 		} else {
 			isEnd, err = r.rds[0].Read(ctx, cols, nil, mp, outBatch)
 			if err == nil && !isEnd && !outBatch.IsEmpty() {
-				_, err = filter(outBatch, nil)
+				_, err = filter.Apply(outBatch, nil)
 			}
 		}
 		if err != nil {
@@ -540,6 +549,24 @@ func NewReader(
 		return nil, err
 	}
 
+	// Composite cluster-by tables keep their sort key in a hidden serialized
+	// column instead of the primary key, so the same expression can also prune
+	// the committed replay iteration through a nonunique cluster iterator.
+	clusterFilter, err := NewMemClusterKeyFilter(
+		tableDef,
+		expr,
+		ts,
+		mp,
+		packerPool,
+	)
+	if err != nil {
+		baseFilter.Cleanup()
+		return nil, err
+	}
+	if clusterFilter.Valid() {
+		memFilter.SetClusterKeyFilter(&clusterFilter)
+	}
+
 	blockFilter, err := ConstructBlockPKFilter(
 		catalog.IsFakePkName(tableDef.Pkey.PkeyColName),
 		baseFilter,
@@ -572,10 +599,10 @@ func (r *reader) Close() error {
 	r.source.Close()
 	r.withFilterMixin.reset()
 	r.explainVectorTopStats = nil
-	if r.cacheVectors.Allocated() > 0 {
+	if cacheBat := (batch.Batch{Vecs: r.cacheVecs}); cacheBat.Allocated() > 0 {
 		logutil.Fatal("cache vector is not empty")
 	}
-	r.cacheVectors = nil
+	r.cacheVecs = nil
 	return nil
 }
 
@@ -599,6 +626,11 @@ func (r *reader) SetIndexParam(param *plan.IndexReaderParam) {
 	}
 
 	if col := param.OrderBy[0].Expr.GetCol(); col != nil {
+		// Optional PK pushdown may decline the expression. Only truncate
+		// qualifying positions; an upper-layer residual must see the full block.
+		if r.filterState.hasBF || r.filterState.expr != nil && r.filterState.filter.DecideSearchFunc(true) == nil {
+			return
+		}
 		r.orderByLimit = &objectio.IndexReaderTopOp{
 			Typ:          types.T(param.OrderBy[0].Expr.Typ.Id),
 			ColPos:       col.ColPos,
@@ -781,11 +813,11 @@ func (r *reader) ReadWithFilter(
 	ctx context.Context,
 	cols []string,
 	earlyColumns []int,
-	filter engine.ReaderFilter,
+	filter *engine.ReaderFilterRequest,
 	mp *mpool.MPool,
 	outBatch *batch.Batch,
 ) (isEnd bool, err error) {
-	if filter == nil {
+	if filter == nil || filter.Apply == nil {
 		return false, moerr.NewInvalidInputNoCtx("nil reader filter")
 	}
 	isEnd, _, err = r.read(ctx, cols, nil, mp, outBatch, earlyColumns, filter, false)
@@ -796,12 +828,12 @@ func (r *reader) ReadWithFilterAndTopK(
 	ctx context.Context,
 	cols []string,
 	earlyColumns []int,
-	filter engine.ReaderFilter,
+	filter *engine.ReaderFilterRequest,
 	indexParam *plan.IndexReaderParam,
 	mp *mpool.MPool,
 	outBatch *batch.Batch,
 ) (isEnd bool, topKApplied bool, err error) {
-	if filter == nil {
+	if filter == nil || filter.Apply == nil {
 		return false, false, moerr.NewInvalidInputNoCtx("nil reader filter")
 	}
 	// Keep the distance heap across blocks read by this reader. Re-parsing the
@@ -825,6 +857,17 @@ func (r *reader) ReadWithFilterAndTopK(
 	return isEnd, true, err
 }
 
+var (
+	readerFailure = logutil.Event{
+		Name:    "storage.reader.failure",
+		Message: "LOGREADER-ERROR",
+	}
+	readerCancellation = logutil.Event{
+		Name:    "storage.reader.cancellation",
+		Message: "LOGREADER-CANCELED",
+	}
+)
+
 func (r *reader) read(
 	ctx context.Context,
 	cols []string,
@@ -832,10 +875,13 @@ func (r *reader) read(
 	mp *mpool.MPool,
 	outBatch *batch.Batch,
 	earlyColumns []int,
-	readerFilter engine.ReaderFilter,
+	readerFilter *engine.ReaderFilterRequest,
 	filterBeforeTopK bool,
 ) (isEnd bool, lateMaterialized bool, err error) {
+	// Reusing the output batch for the next block drops the cache pins its
+	// borrowed columns aliased.
 	outBatch.CleanOnlyData()
+	readerFilter.ReleasePins()
 
 	var dataState engine.DataState
 	var blkInfo *objectio.BlockInfo
@@ -843,16 +889,29 @@ func (r *reader) read(
 	start := time.Now()
 	defer func() {
 		v2.TxnBlockReaderDurationHistogram.Observe(time.Since(start).Seconds())
+		var readerContextErr error
+		if err != nil {
+			readerContextErr = ctx.Err()
+		}
 		if err != nil || dataState == engine.End {
 			r.Close()
 		}
 		if injected, logLevel := objectio.LogReaderInjected("", r.name); injected || err != nil {
 			if err != nil {
-				logutil.Error(
-					"LOGREADER-ERROR",
-					zap.String("name", r.name),
-					zap.Error(err),
-				)
+				fields := func() []zap.Field {
+					return []zap.Field{
+						zap.String("name", r.name),
+						zap.Error(err),
+						zap.String("error_type", fmt.Sprintf("%T", err)),
+						zap.NamedError("reader_context_error", readerContextErr),
+					}
+				}
+				if (err == context.Canceled || err == context.DeadlineExceeded) && err == readerContextErr {
+					// The scope decides whether a stopped reader failed the query.
+					readerCancellation.DebugLazy(fields)
+				} else {
+					readerFailure.ErrorLazy(fields)
+				}
 				return
 			}
 			if isEnd {
@@ -960,7 +1019,7 @@ func (r *reader) read(
 	}
 	if state == engine.InMem {
 		if readerFilter != nil && filterBeforeTopK && !outBatch.IsEmpty() {
-			if _, err = readerFilter(outBatch, nil); err != nil {
+			if _, err = readerFilter.Apply(outBatch, nil); err != nil {
 				return false, false, err
 			}
 		}
@@ -975,14 +1034,14 @@ func (r *reader) read(
 			// explicitly; otherwise rowCount can stay > 0 while distVec is empty.
 			if len(sels) == 0 {
 				outBatch.CleanOnlyData()
-			} else if err := outBatch.Shuffle(sels, mp); err != nil {
+			} else if err := outBatch.Permute(sels, mp); err != nil {
 				return false, false, err
 			}
 
 			// Reuse the detached distVec when possible to avoid per-batch allocation.
 			distVec := detachedDistVec
 			if distVec == nil {
-				distVec = vector.NewVec(types.T_float64.ToType())
+				distVec = vector.NewVec(types.T_float64.ToType(), mp)
 			}
 			detachedDistVec = nil
 			if err := vector.AppendFixedList(distVec, dists, nil, mp); err != nil {
@@ -992,7 +1051,7 @@ func (r *reader) read(
 		}
 
 		if readerFilter != nil && !filterBeforeTopK && !outBatch.IsEmpty() {
-			if _, err = readerFilter(outBatch, nil); err != nil {
+			if _, err = readerFilter.Apply(outBatch, nil); err != nil {
 				return false, false, err
 			}
 		}
@@ -1014,13 +1073,11 @@ func (r *reader) read(
 	policy := fileservice.GetFileServicePolicy(ctx)
 
 	if r.readBlockCnt > r.threshHold {
-		policy |= fileservice.SkipMemoryCacheWrites
+		policy |= fileservice.MemoryCacheNoEvict
 	}
 	r.readBlockCnt++
 
-	if len(r.cacheVectors) == 0 {
-		r.cacheVectors = containers.NewVectors(len(r.columns.seqnums) + 2)
-	}
+	cacheBat := batch.Batch{Vecs: r.cacheVecs}
 	if r.orderByLimit != nil && !r.orderByLimit.OrderedLimit && detachedDistVec != nil {
 		// Re-attach the detached distVec so BlockDataRead can take its fast reuse branch.
 		outBatch.Vecs = append(outBatch.Vecs, detachedDistVec)
@@ -1049,7 +1106,7 @@ func (r *reader) read(
 			policy,
 			r.name,
 			outBatch,
-			r.cacheVectors,
+			&cacheBat,
 			mp,
 			r.fs,
 			earlyColumns,
@@ -1076,11 +1133,12 @@ func (r *reader) read(
 			policy,
 			r.name,
 			outBatch,
-			r.cacheVectors,
+			&cacheBat,
 			mp,
 			r.fs,
 		)
 	}
+	r.cacheVecs = cacheBat.Vecs
 	if err != nil {
 		return false, lateMaterialized, err
 	}
@@ -1095,14 +1153,12 @@ func (r *reader) read(
 		gatherStats(numRead, numHit)
 	}
 
-	outBatch.SetAttributes(cols)
-
 	if blkInfo.IsSorted() && r.columns.indexOfFirstSortedColumn != -1 {
 		outBatch.GetVector(int32(r.columns.indexOfFirstSortedColumn)).SetSorted(true)
 	}
 
 	if readerFilter != nil && !lateMaterialized && !outBatch.IsEmpty() {
-		if _, err = readerFilter(outBatch, nil); err != nil {
+		if _, err = readerFilter.Apply(outBatch, nil); err != nil {
 			return false, false, err
 		}
 	}

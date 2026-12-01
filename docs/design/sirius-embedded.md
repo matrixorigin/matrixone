@@ -10,6 +10,8 @@ The numeric work in #28968 is complete; #28966 remains open through E acceptance
 merge and verified release availability. The abandoned sidecar repository is
 outside this delivery.
 
+Execution supports native Linux amd64 or arm64.
+
 ## Data and service flow
 
 CN validates configuration, opens the native engine, and publishes it only
@@ -153,7 +155,7 @@ an accepted consequence of embedding and must be visible in readiness/health.
 
 ## Packaging, validation and rollout
 
-See the [development guide](../guides/sirius-embedded.md) and
+See the [development guide](../../Sirius.md#configure-and-query) and
 [bridge build contract](../../pkg/sql/compile/siriusbridge/README.md) for the
 CPU, Sirius and combined cuVS build modes and guarded native provenance.
 The native pin remains unchanged by E.

@@ -30,12 +30,12 @@ func TestUnicodeCollationShuffleConsumerRelease(t *testing.T) {
 			func() {
 				mp := mpool.MustNewZero()
 				defer mpool.DeleteMPool(mp)
-				vec := vector.NewVec(types.NewWithCharset(types.T_varchar, 64, 0, charset))
+				vec := vector.NewVec(types.NewWithCharset(types.T_varchar, 64, 0, charset), mp)
 				require.NoError(t, vector.AppendBytesList(vec, makeShuffleConsumerValues(64, 64), nil, mp))
 				col, area := vector.MustVarlenaRawData(vec)
 				arg := &Shuffle{}
 				arg.ctr.stableStringHash = true
-				sels := make([][]int32, 16)
+				sels := make([][]int64, 16)
 				appendStringHashSels(arg, sels, vec, col, area, uint64(len(sels)), false)
 				vec.Free(mp)
 				require.Zero(t, mp.CurrNB(), "shuffle consumer retained bytes for charset %d", charset)
@@ -64,14 +64,14 @@ func BenchmarkUnicodeCollationShuffleConsumers(b *testing.B) {
 		} {
 			b.Run(fmt.Sprintf("%s/%dB/%drows", tc.name, size, rows), func(b *testing.B) {
 				mp := mpool.MustNewZero()
-				vec := vector.NewVec(types.NewWithCharset(types.T_varchar, int32(size), 0, tc.charset))
+				vec := vector.NewVec(types.NewWithCharset(types.T_varchar, int32(size), 0, tc.charset), mp)
 				if err := vector.AppendBytesList(vec, makeShuffleConsumerValues(size, rows), nil, mp); err != nil {
 					b.Fatal(err)
 				}
 				col, area := vector.MustVarlenaRawData(vec)
 				arg := &Shuffle{}
 				arg.ctr.stableStringHash = true
-				sels := make([][]int32, 16)
+				sels := make([][]int64, 16)
 				b.ReportAllocs()
 				b.SetBytes(int64(size * rows))
 				b.ResetTimer()

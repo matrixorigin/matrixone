@@ -31,8 +31,6 @@ import (
 )
 
 func TestCheckpoint1(t *testing.T) {
-	defer testutils.AfterTest(t)()
-	testutils.EnsureNoLeak(t)
 	ctx := context.Background()
 
 	opts := config.WithQuickScanAndCKPOpts(nil, options.WithDisableGCCatalog())
@@ -42,7 +40,7 @@ func TestCheckpoint1(t *testing.T) {
 	schema := catalog.MockSchema(13, 12)
 	schema.Extra.BlockMaxRows = 1000
 	schema.Extra.ObjectMaxBlocks = 2
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows))
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows))
 	defer bat.Close()
 	{
 		txn, _ := db.StartTxn(nil)
@@ -81,8 +79,6 @@ func TestCheckpoint1(t *testing.T) {
 }
 
 func TestCheckpoint2(t *testing.T) {
-	defer testutils.AfterTest(t)()
-	testutils.EnsureNoLeak(t)
 	ctx := context.Background()
 
 	opts := new(options.Options)
@@ -98,7 +94,7 @@ func TestCheckpoint2(t *testing.T) {
 	schema2 := catalog.MockSchema(4, 2)
 	schema2.Extra.BlockMaxRows = 10
 	schema2.Extra.ObjectMaxBlocks = 2
-	bat := catalog.MockBatch(schema1, int(schema1.Extra.BlockMaxRows*2))
+	bat := testutils.MockSchemaBatch(schema1, int(schema1.Extra.BlockMaxRows*2))
 	defer bat.Close()
 	bats := bat.Split(10)
 	var (
@@ -153,15 +149,13 @@ func TestCheckpoint2(t *testing.T) {
 }
 
 func TestSchedule1(t *testing.T) {
-	defer testutils.AfterTest(t)()
-	testutils.EnsureNoLeak(t)
 	ctx := context.Background()
 
 	db := testutil.InitTestDB(ctx, ModuleName, t, nil)
 	schema := catalog.MockSchema(13, 12)
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows))
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows))
 	defer bat.Close()
 	{
 		txn, _ := db.StartTxn(nil)

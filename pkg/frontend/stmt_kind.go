@@ -27,7 +27,7 @@ import (
 func IsAdministrativeStatement(stmt tree.Statement) bool {
 	switch st := stmt.(type) {
 	case *tree.CreateAccount, *tree.DropAccount, *tree.AlterAccount,
-		*tree.CreateUser, *tree.DropUser, *tree.AlterUser,
+		*tree.CreateUser, *tree.DropUser, *tree.AlterUser, *tree.RenameUser,
 		*tree.CreateRole, *tree.DropRole,
 		*tree.Revoke, *tree.Grant,
 		*tree.SetDefaultRole, *tree.SetRole, *tree.SetPassword:
@@ -260,6 +260,8 @@ func statementCanBeExecutedInUncommittedTransaction(
 		*tree.ShowVariables,
 		*tree.ShowStatus,
 		*tree.ShowIndex,
+		*tree.ShowIndexIgnored,
+		*tree.ShowIndexStatus,
 		*tree.ShowFunctionOrProcedureStatus,
 		*tree.ShowNodeList,
 		*tree.ShowLocks,
@@ -283,7 +285,7 @@ func statementCanBeExecutedInUncommittedTransaction(
 		*tree.SetLogserviceSettings:
 		return true, nil
 		//others
-	case *tree.ExplainStmt, *tree.ExplainAnalyze, *tree.ExplainFor, *tree.ExplainPhyPlan, *InternalCmdFieldList, *InternalCmdGetSnapshotTs, *InternalCmdGetDatabases, *InternalCmdGetMoIndexes, *InternalCmdGetDdl, *InternalCmdGetObject, *InternalCmdObjectList, *InternalCmdCheckSnapshotFlushed:
+	case *tree.FlushPrivileges, *tree.ExplainStmt, *tree.ExplainAnalyze, *tree.ExplainFor, *tree.ExplainPhyPlan, *InternalCmdFieldList, *InternalCmdGetSnapshotTs, *InternalCmdGetDatabases, *InternalCmdGetMoIndexes, *InternalCmdGetDdl, *InternalCmdGetObject, *InternalCmdObjectList, *InternalCmdCheckSnapshotFlushed:
 		return true, nil
 	case *tree.PrepareStmt:
 		if isDataBranchStatement(st.Stmt) {
@@ -351,7 +353,7 @@ func statementCanBeExecutedInUncommittedTransaction(
 		// ANALYZE TABLE rewrites to a derived SELECT, so it follows the same
 		// transaction policy as SELECT.
 		return true, nil
-	case *tree.CheckTableStmt, *tree.ShowProfileStmt:
+	case *tree.CheckTableStmt, *tree.ShowProfileStmt, *tree.CreateExtension, *tree.LoadExtension:
 		// These are not supported, but we let them reach the NotSupported handler
 		// instead of the generic unclassified-transaction error.
 		return true, nil

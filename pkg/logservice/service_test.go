@@ -377,28 +377,16 @@ func TestServiceHandleLogHeartbeat(t *testing.T) {
 			},
 		}
 		sc1 := pb.ScheduleCommand{
-			UUID: "uuid1",
-			ConfigChange: &pb.ConfigChange{
-				Replica: pb.Replica{
-					ShardID: 1,
-				},
-			},
+			UUID: "uuid1", ServiceType: pb.LogService,
+			CreateTaskService: &pb.CreateTaskService{TaskDatabase: "one"},
 		}
 		sc2 := pb.ScheduleCommand{
-			UUID: "uuid2",
-			ConfigChange: &pb.ConfigChange{
-				Replica: pb.Replica{
-					ShardID: 2,
-				},
-			},
+			UUID: "uuid2", ServiceType: pb.LogService,
+			CreateTaskService: &pb.CreateTaskService{TaskDatabase: "two"},
 		}
 		sc3 := pb.ScheduleCommand{
-			UUID: "uuid1",
-			ConfigChange: &pb.ConfigChange{
-				Replica: pb.Replica{
-					ShardID: 3,
-				},
-			},
+			UUID: "uuid1", ServiceType: pb.LogService,
+			CreateTaskService: &pb.CreateTaskService{TaskDatabase: "three"},
 		}
 		require.NoError(t,
 			s.store.addScheduleCommands(ctx, 1, []pb.ScheduleCommand{sc1, sc2, sc3}))
@@ -690,8 +678,14 @@ func TestServiceCommandDeliveryActivationWaitsForServiceCapabilities(t *testing.
 
 func TestServiceCommandDeliveryActivationWaitsForPendingHAKeeperAdmission(t *testing.T) {
 	fn := func(t *testing.T, s *Service) {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testIOTimeout)
 		defer cancel()
+		require.NoError(t, s.store.setInitialClusterInfo(1, 1, 1, hapkg.K8SIDRangeEnd+10, nil, nil))
+		require.NoError(t, s.store.updateNonVotingReplicaNum(ctx, 1))
+		s.store.hakeeperTick()
+		state, err := s.store.getCheckerStateWithContext(ctx)
+		require.NoError(t, err)
+		require.NotZero(t, state.LogStoreTimeoutPolicyTerm)
 
 		heartbeat := func(uuid string, supported bool) pb.Response {
 			message := pb.LogStoreHeartbeat{
@@ -709,18 +703,24 @@ func TestServiceCommandDeliveryActivationWaitsForPendingHAKeeperAdmission(t *tes
 
 		require.Equal(t, uint32(moerr.Ok), heartbeat(s.store.id(), true).ErrorCode)
 		require.Equal(t, uint32(moerr.Ok), heartbeat("legacy", false).ErrorCode)
+		state, err = s.store.getCheckerStateWithContext(ctx)
+		require.NoError(t, err)
+		epoch := state.LogState.Shards[hapkg.DefaultHAKeeperShardID].Epoch
+		require.NotZero(t, epoch)
 		command := pb.ScheduleCommand{
 			UUID:        s.store.id(),
 			ServiceType: pb.LogService,
 			ConfigChange: &pb.ConfigChange{
-				ChangeType: pb.AddReplica,
+				ChangeType: pb.AddNonVotingReplica,
 				Replica: pb.Replica{
-					UUID:    "legacy",
-					ShardID: hapkg.DefaultHAKeeperShardID,
+					UUID:      "legacy",
+					ShardID:   hapkg.DefaultHAKeeperShardID,
+					ReplicaID: 2,
+					Epoch:     epoch,
 				},
 			},
 		}
-		require.NoError(t, s.store.addScheduleCommands(ctx, 1, []pb.ScheduleCommand{command}))
+		require.NoError(t, s.store.addScheduleCommands(ctx, state.LogStoreTimeoutPolicyTerm, []pb.ScheduleCommand{command}))
 
 		// The leader-side read prevents even proposing an update tag that the
 		// pending legacy member could later replay.
@@ -856,6 +856,7 @@ func TestServiceViewMetadataAdmissionReconcilesPendingBeforeProtocolRaise(t *tes
 			})
 			require.Equal(t, uint32(moerr.Ok), response.ErrorCode)
 		}
+		ingressReady := true
 		cnHeartbeat := func(generation, observed, fenced uint64) pb.Response {
 			response := s.handleCNHeartbeat(ctx, pb.Request{
 				Method: pb.CN_HEARTBEAT,
@@ -866,7 +867,7 @@ func TestServiceViewMetadataAdmissionReconcilesPendingBeforeProtocolRaise(t *tes
 					ViewMetadataAdmissionGeneration:    generation,
 					ViewMetadataObservedEpoch:          observed,
 					ViewMetadataCatalogFencedEpoch:     fenced,
-					ViewMetadataIngressReady:           true,
+					ViewMetadataIngressReady:           ingressReady,
 					ViewMetadataRefreshSupported:       false,
 					CommandDeliveryAckSupported:        true,
 				},
@@ -912,6 +913,7 @@ func TestServiceViewMetadataAdmissionReconcilesPendingBeforeProtocolRaise(t *tes
 		state, err := s.store.getCheckerStateWithContext(ctx)
 		require.NoError(t, err)
 		oldTargetTick := state.Tick
+		ingressReady = false
 		restartResponse := cnHeartbeat(11, 2, 2)
 		require.NotNil(t, restartResponse.CommandBatch)
 		require.NotNil(t, restartResponse.CommandBatch.ViewMetadataAdmission)
@@ -930,6 +932,8 @@ func TestServiceViewMetadataAdmissionReconcilesPendingBeforeProtocolRaise(t *tes
 			}
 			propose(hapkg.GetTickCmd())
 		}
+		// Keep the replacement live while the old generation's target expires.
+		cnHeartbeat(11, restartEpoch, restartEpoch)
 		// The first checker pass after expiry must use legacy reconciliation.
 		// It clears the old-generation target while the durable floor remains 0.
 		state, err = s.store.getCheckerStateWithContext(ctx)
@@ -955,8 +959,10 @@ func TestServiceViewMetadataAdmissionReconcilesPendingBeforeProtocolRaise(t *tes
 		state, err = s.store.getCheckerStateWithContext(ctx)
 		require.NoError(t, err)
 		newEpoch := restartEpoch + 1
-		cnHeartbeat(11, newEpoch, newEpoch)
 		proxyHeartbeat(20, newEpoch)
+		fenced := cnHeartbeat(11, newEpoch, newEpoch)
+		require.True(t, fenced.CommandBatch.ViewMetadataAdmission.Admitted)
+		require.False(t, fenced.CommandBatch.ViewMetadataAdmission.Ready)
 		state, err = s.store.getCheckerStateWithContext(ctx)
 		require.NoError(t, err)
 		enabled, err := s.store.tryEnableViewMetadataAdmission(ctx, state)
@@ -966,6 +972,9 @@ func TestServiceViewMetadataAdmissionReconcilesPendingBeforeProtocolRaise(t *tes
 		require.NoError(t, err)
 		require.False(t, admission.Pending)
 		require.Equal(t, uint64(defines.MORPCLatestVersion), admission.RequiredProtocolVersion)
+		ingressReady = true
+		routable := cnHeartbeat(11, newEpoch, newEpoch)
+		require.True(t, routable.CommandBatch.ViewMetadataAdmission.Ready)
 	}
 	runServiceTest(t, true, true, fn)
 }
@@ -1123,6 +1132,7 @@ func TestServiceTruncate(t *testing.T) {
 			Method: pb.TRUNCATE,
 			LogRequest: pb.LogRequest{
 				ShardID: 1,
+				TNID:    100,
 				Lsn:     4,
 			},
 		}
@@ -1144,6 +1154,7 @@ func TestServiceTruncate(t *testing.T) {
 			Method: pb.TRUNCATE,
 			LogRequest: pb.LogRequest{
 				ShardID: 1,
+				TNID:    100,
 				Lsn:     3,
 			},
 		}

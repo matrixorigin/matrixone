@@ -18,7 +18,9 @@ import (
 	"bytes"
 	stdcmp "cmp"
 	"math"
+	"sync"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -27,31 +29,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"go.uber.org/zap"
 )
-
-/* Don't remove me. will be used lated
-func DirectConstructBlockPKFilter(
-	isFakePK bool,
-	val []byte,
-	inVec *vector.Vector,
-	oid types.T,
-) (f objectio.BlockReadFilter, err error) {
-	var base BasePKFilter
-	if inVec != nil {
-		base.Op = function.IN
-		base.Vec = inVec
-		base.Oid = oid
-	} else {
-		base.Op = function.EQUAL
-		base.LB = val
-		base.Oid = oid
-	}
-	base.Valid = true
-	return ConstructBlockPKFilter(isFakePK, base)
-}
-*/
 
 func ConstructBlockPKFilter(
 	isFakePK bool,
@@ -117,8 +96,8 @@ func ConstructBlockPKFilter(
 	var (
 		sortedMissing = !basePKFilter.Valid
 		unsMissing    = !basePKFilter.Valid
-		sortedFuncs   []func(*vector.Vector) []int64
-		unsFuncs      []func(*vector.Vector) []int64
+		sortedFuncs   []vector.SearchFunc
+		unsFuncs      []vector.SearchFunc
 	)
 
 	if basePKFilter.Valid {
@@ -141,8 +120,8 @@ func ConstructBlockPKFilter(
 	}
 
 	var (
-		sortedSearchFunc   func(*vector.Vector) []int64
-		unSortedSearchFunc func(*vector.Vector) []int64
+		sortedSearchFunc   vector.SearchFunc
+		unSortedSearchFunc vector.SearchFunc
 	)
 	if !sortedMissing && len(sortedFuncs) > 0 {
 		sortedSearchFunc = combineOffsetFuncs(sortedFuncs)
@@ -153,15 +132,15 @@ func ConstructBlockPKFilter(
 
 	// If no BloomFilter, keep original behavior: only use BasePKFilter's search functions.
 	// Wrap the inner functions to match the new signature
-	wrapInner := func(inner func(*vector.Vector) []int64) func(containers.Vectors) []int64 {
+	wrapInner := func(inner vector.SearchFunc) objectio.ReadFilterSearchFuncType {
 		if inner == nil {
 			return nil
 		}
-		return func(cacheVectors containers.Vectors) []int64 {
+		return func(cacheVectors []*vector.Vector, out *bitmap.Bitmap) {
 			if len(cacheVectors) == 0 || cacheVectors[0].Length() == 0 {
-				return nil
+				return
 			}
-			return inner(&cacheVectors[0])
+			inner(cacheVectors[0], out)
 		}
 	}
 
@@ -182,19 +161,14 @@ func ConstructBlockPKFilter(
 
 	// Case with a membership filter: wrap existing search func.
 
-	// Reusable temporary variables (defined outside closure to avoid allocation on each call)
-	var (
-		reusableSels []int64
-	)
-
-	bfVec := func(cacheVectors containers.Vectors) (*vector.Vector, bool) {
+	bfVec := func(cacheVectors []*vector.Vector) (*vector.Vector, bool) {
 		if len(cacheVectors) == 0 || cacheVectors[0].Length() == 0 {
 			return nil, false
 		}
 		// Prefer optimized BF column when provided.
 		if len(cacheVectors) >= 2 {
 			if cacheVectors[1].Length() == 0 {
-				return &cacheVectors[0], true
+				return cacheVectors[0], true
 			}
 			if cacheVectors[1].Length() != cacheVectors[0].Length() {
 				// The secondary vector can be a different key domain (for example,
@@ -202,100 +176,77 @@ func ConstructBlockPKFilter(
 				// compound PK when that explicitly supplied vector is malformed.
 				return nil, false
 			}
-			return &cacheVectors[1], true
+			return cacheVectors[1], true
 		}
 		// Fallback to primary key column.
-		return &cacheVectors[0], true
+		return cacheVectors[0], true
 	}
 
 	// Pure BloomFilter searchFunc: directly filter entire column with BloomFilter.
 	// Uses cacheVectors[1] when available (optimization), otherwise falls back to cacheVectors[0].
-	bfOnlySearch := func(cacheVectors containers.Vectors) []int64 {
+	bfOnlySearch := func(cacheVectors []*vector.Vector, out *bitmap.Bitmap) {
 		if len(cacheVectors) == 0 || cacheVectors[0].Length() == 0 {
-			return nil
+			return
 		}
 		rowCount := cacheVectors[0].Length()
-		sels := reusableSels[:0]
-		if cap(sels) < rowCount {
-			sels = make([]int64, 0, rowCount)
-		}
 		vec, usable := bfVec(cacheVectors)
 		if !usable {
-			for row := 0; row < rowCount; row++ {
-				sels = append(sels, int64(row))
-			}
+			out.AddRange(0, uint64(rowCount))
 		} else if hits := bf.TestVector(vec, nil); len(hits) != rowCount {
 			// A malformed/unsupported membership filter must fail open.  The
 			// residual SQL filter still guarantees correctness.
-			for row := 0; row < rowCount; row++ {
-				sels = append(sels, int64(row))
-			}
+			out.AddRange(0, uint64(rowCount))
 		} else {
 			for row, hit := range hits {
 				if hit != 0 {
-					sels = append(sels, int64(row))
+					out.Add(uint64(row))
 				}
 			}
 		}
-		reusableSels = sels
-		return sels
 	}
 
 	// Wrap: if inner is nil, degenerate to pure BF; otherwise run inner first, then intersect with BF results.
 	// The inner function receives *vector.Vector (PK column) for PK filtering.
 	// BF filtering uses cacheVectors[1] when available (optimization), otherwise cacheVectors[0].
-	wrap := func(inner func(*vector.Vector) []int64) func(containers.Vectors) []int64 {
+	wrap := func(inner vector.SearchFunc) objectio.ReadFilterSearchFuncType {
 		if inner == nil {
 			return bfOnlySearch
 		}
-		return func(cacheVectors containers.Vectors) []int64 {
+		return func(cacheVectors []*vector.Vector, out *bitmap.Bitmap) {
 			if len(cacheVectors) == 0 || cacheVectors[0].Length() == 0 {
-				return nil
+				return
 			}
 
-			pkVec := &cacheVectors[0]
+			pkVec := cacheVectors[0]
 			rowCount := pkVec.Length()
-			offsets := inner(pkVec)
-			innerCount := len(offsets)
-
-			if innerCount == 0 {
-				return offsets
+			inner(pkVec, out)
+			if out.IsEmpty() {
+				return
 			}
 
 			// Test BloomFilter on rows filtered by inner function.
 			vec, usable := bfVec(cacheVectors)
 			if !usable {
-				// No optimization: skip BF filtering, return all offsets that passed inner filter.
-				return offsets
+				// No optimization: skip BF filtering, keep the rows that passed inner filter.
+				return
 			}
 
 			hits := bf.TestVector(vec, nil)
 			if len(hits) != rowCount {
-				return offsets
+				return
 			}
 
-			out := offsets[:0]
-			for _, off := range offsets {
-				if off >= 0 && off < int64(rowCount) && hits[off] != 0 {
-					out = append(out, off)
+			itr := out.IteratorValue()
+			for itr.HasNext() {
+				if row := itr.Next(); row >= uint64(rowCount) || hits[row] == 0 {
+					out.Remove(row)
 				}
 			}
-			return out
 		}
 	}
 
 	readFilter.SortedSearchFunc = wrap(sortedSearchFunc)
 	readFilter.UnSortedSearchFunc = wrap(unSortedSearchFunc)
-	readFilter.Valid = true
-	// Set cleanup function
-	baseCleanup := readFilter.Cleanup
-	readFilter.Cleanup = func() {
-		reusableSels = nil
-		if baseCleanup != nil {
-			baseCleanup()
-		}
-	}
-
 	readFilter.Valid = true
 	return readFilter, nil
 }
@@ -394,45 +345,172 @@ func blockPKRangeHint(op int) uint8 {
 	}
 }
 
-func linearBoolSearchOffsetByValFactory(values []bool) func(*vector.Vector) []int64 {
-	return func(vec *vector.Vector) []int64 {
-		rows := vector.MustFixedColNoTypeCheck[bool](vec)
-		result := make([]int64, 0, len(rows))
+// Bound the additional Go heap per search closure. Small lists retain binary
+// search; larger lists fall back to it when building a set would be too costly.
+const (
+	minUnsortedINHashKeys = 64
+	maxUnsortedINHashKeys = 16 * 1024
+)
+
+// Integer-backed types have a total order, unlike floating-point NaNs.
+type orderedIntegerBacked interface {
+	~int8 | ~int16 | ~int32 | ~int64 | ~uint8 | ~uint16 | ~uint32 | ~uint64
+}
+
+// orderedInSearchFuncs builds both searches from the same immutable values.
+// Unnormalized candidates retain exact linear search; eligible larger lists
+// use either ordered rows or a lazily built hash set.
+func orderedInSearchFuncs[T orderedIntegerBacked](values []T, sorted bool) (vector.SearchFunc, vector.SearchFunc) {
+	sortedSearch := vector.OrderedBinarySearchOffsetByValFactory(values)
+	if sorted && len(values) >= minUnsortedINHashKeys && len(values) <= maxUnsortedINHashKeys {
+		return sortedSearch, hashInUnsortedSearch(values, sortedSearch)
+	}
+	return sortedSearch, orderedInUnsortedBinarySearch(values, sorted)
+}
+
+func orderedInUnsortedBinarySearch[T types.OrderedT](values []T, sorted bool) vector.SearchFunc {
+	if !sorted || len(values) <= 4 {
+		return vector.OrderedLinearSearchOffsetByValFactory(values, nil)
+	}
+	return func(vec *vector.Vector, out *bitmap.Bitmap) {
+		orderedInUnsortedBinaryRows(values, vector.MustFixedColNoTypeCheck[T](vec), out)
+	}
+}
+
+func orderedInUnsortedBinaryRows[T types.OrderedT](values, rows []T, out *bitmap.Bitmap) {
+	for row, value := range rows {
+		lo, hi := 0, len(values)
+		for lo < hi {
+			mid := lo + (hi-lo)/2
+			if values[mid] < value {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo < len(values) && values[lo] == value {
+			out.Add(uint64(row))
+		}
+	}
+}
+
+// Keep hash construction separate so the short-list search does not retain
+// initialization state. orderedSearch must capture the same immutable values
+// for the lifetime of the returned function.
+func hashInUnsortedSearch[T orderedIntegerBacked](values []T, orderedSearch vector.SearchFunc) vector.SearchFunc {
+	// Charge map construction against this vector alone. The key count is capped
+	// by the caller, so the rounded-up division cannot overflow.
+	minRows := max(objectio.BlockMaxRows/2, (len(values)+1)/2)
+	lookup := sync.OnceValue(func() map[T]struct{} {
+		set := make(map[T]struct{}, len(values))
+		for _, value := range values {
+			set[value] = struct{}{}
+		}
+		return set
+	})
+	return func(vec *vector.Vector, out *bitmap.Bitmap) {
+		rows := vector.MustFixedColNoTypeCheck[T](vec)
+		if len(rows) < minRows {
+			orderedInUnsortedBinaryRows(values, rows, out)
+			return
+		}
+		// A block marked unsorted can still have ordered physical rows. Prove
+		// the order for this vector before using the sorted-block search.
+		ordered := true
+		for i := 1; i < len(rows); i++ {
+			if rows[i] < rows[i-1] {
+				ordered = false
+				break
+			}
+		}
+		if ordered {
+			orderedSearch(vec, out)
+			return
+		}
+		set := lookup()
 		for row, value := range rows {
+			if _, ok := set[value]; ok {
+				out.Add(uint64(row))
+			}
+		}
+	}
+}
+
+// fixedInUnsortedSearch uses the same comparator as the sorted-block path.
+// The candidate values must already be sorted under that comparator.
+func fixedInUnsortedSearch[T any](values []T, compare func(T, T) int) vector.SearchFunc {
+	return func(vec *vector.Vector, out *bitmap.Bitmap) {
+		for row, value := range vector.MustFixedColNoTypeCheck[T](vec) {
+			lo, hi := 0, len(values)
+			for lo < hi {
+				mid := lo + (hi-lo)/2
+				if compare(values[mid], value) < 0 {
+					lo = mid + 1
+				} else {
+					hi = mid
+				}
+			}
+			if lo < len(values) && compare(values[lo], value) == 0 {
+				out.Add(uint64(row))
+			}
+		}
+	}
+}
+
+// varlenInUnsortedSearch only retains the immutable candidate vector. Bytes
+// obtained from the block vector are used within the callback and never kept.
+func varlenInUnsortedSearch(values *vector.Vector) vector.SearchFunc {
+	if !values.GetSorted() || values.Length() <= 4 {
+		return vector.VarlenLinearSearchOffsetByValFactory(vector.InefficientMustBytesCol(values))
+	}
+	return func(vec *vector.Vector, out *bitmap.Bitmap) {
+		for row := 0; row < vec.Length(); row++ {
+			value := vec.GetBytesAt(row)
+			lo, hi := 0, values.Length()
+			for lo < hi {
+				mid := lo + (hi-lo)/2
+				if bytes.Compare(values.GetBytesAt(mid), value) < 0 {
+					lo = mid + 1
+				} else {
+					hi = mid
+				}
+			}
+			if lo < values.Length() && bytes.Equal(values.GetBytesAt(lo), value) {
+				out.Add(uint64(row))
+			}
+		}
+	}
+}
+
+func linearBoolSearchOffsetByValFactory(values []bool) vector.SearchFunc {
+	return func(vec *vector.Vector, out *bitmap.Bitmap) {
+		for row, value := range vector.MustFixedColNoTypeCheck[bool](vec) {
 			for _, candidate := range values {
 				if value == candidate {
-					result = append(result, int64(row))
+					out.Add(uint64(row))
 					break
 				}
 			}
 		}
-		return result
 	}
-}
-
-func allBlockRowOffsets(vec *vector.Vector) []int64 {
-	if vec == nil || vec.Length() == 0 {
-		return nil
-	}
-	offsets := make([]int64, vec.Length())
-	for row := range offsets {
-		offsets[row] = int64(row)
-	}
-	return offsets
 }
 
 func guardBlockPKSearchInput(
-	search func(*vector.Vector) []int64,
+	search vector.SearchFunc,
 	accept func(*types.Type) bool,
-) func(*vector.Vector) []int64 {
+) vector.SearchFunc {
 	if search == nil {
 		return nil
 	}
-	return func(vec *vector.Vector) []int64 {
+	return func(vec *vector.Vector, out *bitmap.Bitmap) {
 		if vec == nil || !accept(vec.GetType()) {
-			return allBlockRowOffsets(vec)
+			// Fail open: every row of the block.
+			if vec != nil {
+				out.AddRange(0, uint64(vec.Length()))
+			}
+			return
 		}
-		return search(vec)
+		search(vec, out)
 	}
 }
 
@@ -446,46 +524,29 @@ func compareBool(left, right bool) int {
 	return 1
 }
 
-func combineOffsetFuncs(funcs []func(*vector.Vector) []int64) func(*vector.Vector) []int64 {
+func combineOffsetFuncs(funcs []vector.SearchFunc) vector.SearchFunc {
 	if len(funcs) == 1 {
 		return funcs[0]
 	}
 
-	return func(vec *vector.Vector) []int64 {
+	// The disjuncts are OR-ed: each sets its rows in the same bitmap.
+	return func(vec *vector.Vector, out *bitmap.Bitmap) {
 		if vec == nil || vec.Length() == 0 {
-			return nil
+			return
 		}
-		// One dense allocation serves as both the seen bitmap and the returned
-		// offsets.  Rewriting marks into the prefix is safe because the output
-		// cursor never advances beyond the row currently being inspected.
-		marks := make([]int64, vec.Length())
 		for _, fn := range funcs {
-			if fn == nil {
-				continue
-			}
-			offsets := fn(vec)
-			for _, off := range offsets {
-				if off < 0 || off >= int64(len(marks)) {
-					continue
-				}
-				marks[off] = 1
+			if fn != nil {
+				fn(vec, out)
 			}
 		}
-		out := marks[:0]
-		for row, hit := range marks {
-			if hit != 0 {
-				out = append(out, int64(row))
-			}
-		}
-		return out
 	}
 }
 
 func buildBlockPKSearchFuncs(
 	basePKFilter BasePKFilter,
 ) (
-	sortedSearchFunc func(*vector.Vector) []int64,
-	unSortedSearchFunc func(*vector.Vector) []int64,
+	sortedSearchFunc vector.SearchFunc,
+	unSortedSearchFunc vector.SearchFunc,
 	err error,
 ) {
 	if !validBlockPKSearchFilter(basePKFilter) {
@@ -614,74 +675,90 @@ func buildBlockPKSearchFuncs(
 			}
 			values := vector.MustFixedColNoTypeCheck[bool](vec)
 			sortedSearchFunc = vector.FixedSizedBinarySearchOffsetByValFactory(values, compare)
-			unSortedSearchFunc = linearBoolSearchOffsetByValFactory(values)
+			if vec.GetSorted() && len(values) > 4 {
+				unSortedSearchFunc = fixedInUnsortedSearch(values, compare)
+			} else {
+				unSortedSearchFunc = linearBoolSearchOffsetByValFactory(values)
+			}
 		case types.T_bit:
-			sortedSearchFunc = vector.OrderedBinarySearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[uint64](vec))
-			unSortedSearchFunc = vector.OrderedLinearSearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[uint64](vec), nil)
+			sortedSearchFunc, unSortedSearchFunc = orderedInSearchFuncs(vector.MustFixedColNoTypeCheck[uint64](vec), vec.GetSorted())
 		case types.T_int8:
-			sortedSearchFunc = vector.OrderedBinarySearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[int8](vec))
-			unSortedSearchFunc = vector.OrderedLinearSearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[int8](vec), nil)
+			sortedSearchFunc, unSortedSearchFunc = orderedInSearchFuncs(vector.MustFixedColNoTypeCheck[int8](vec), vec.GetSorted())
 		case types.T_int16:
-			sortedSearchFunc = vector.OrderedBinarySearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[int16](vec))
-			unSortedSearchFunc = vector.OrderedLinearSearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[int16](vec), nil)
+			sortedSearchFunc, unSortedSearchFunc = orderedInSearchFuncs(vector.MustFixedColNoTypeCheck[int16](vec), vec.GetSorted())
 		case types.T_int32:
-			sortedSearchFunc = vector.OrderedBinarySearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[int32](vec))
-			unSortedSearchFunc = vector.OrderedLinearSearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[int32](vec), nil)
+			sortedSearchFunc, unSortedSearchFunc = orderedInSearchFuncs(vector.MustFixedColNoTypeCheck[int32](vec), vec.GetSorted())
 		case types.T_int64:
-			sortedSearchFunc = vector.OrderedBinarySearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[int64](vec))
-			unSortedSearchFunc = vector.OrderedLinearSearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[int64](vec), nil)
+			sortedSearchFunc, unSortedSearchFunc = orderedInSearchFuncs(vector.MustFixedColNoTypeCheck[int64](vec), vec.GetSorted())
 		case types.T_uint8:
-			sortedSearchFunc = vector.OrderedBinarySearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[uint8](vec))
-			unSortedSearchFunc = vector.OrderedLinearSearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[uint8](vec), nil)
+			sortedSearchFunc, unSortedSearchFunc = orderedInSearchFuncs(vector.MustFixedColNoTypeCheck[uint8](vec), vec.GetSorted())
 		case types.T_uint16:
-			sortedSearchFunc = vector.OrderedBinarySearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[uint16](vec))
-			unSortedSearchFunc = vector.OrderedLinearSearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[uint16](vec), nil)
+			sortedSearchFunc, unSortedSearchFunc = orderedInSearchFuncs(vector.MustFixedColNoTypeCheck[uint16](vec), vec.GetSorted())
 		case types.T_uint32:
-			sortedSearchFunc = vector.OrderedBinarySearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[uint32](vec))
-			unSortedSearchFunc = vector.OrderedLinearSearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[uint32](vec), nil)
+			sortedSearchFunc, unSortedSearchFunc = orderedInSearchFuncs(vector.MustFixedColNoTypeCheck[uint32](vec), vec.GetSorted())
 		case types.T_uint64:
-			sortedSearchFunc = vector.OrderedBinarySearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[uint64](vec))
-			unSortedSearchFunc = vector.OrderedLinearSearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[uint64](vec), nil)
+			sortedSearchFunc, unSortedSearchFunc = orderedInSearchFuncs(vector.MustFixedColNoTypeCheck[uint64](vec), vec.GetSorted())
 		case types.T_float32:
 			sortedSearchFunc = vector.OrderedBinarySearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[float32](vec))
-			unSortedSearchFunc = vector.OrderedLinearSearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[float32](vec), nil)
+			// Floating-point map probes cost more than binary search on this path.
+			unSortedSearchFunc = orderedInUnsortedBinarySearch(vector.MustFixedColNoTypeCheck[float32](vec), vec.GetSorted())
 		case types.T_float64:
 			sortedSearchFunc = vector.OrderedBinarySearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[float64](vec))
-			unSortedSearchFunc = vector.OrderedLinearSearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[float64](vec), nil)
+			unSortedSearchFunc = orderedInUnsortedBinarySearch(vector.MustFixedColNoTypeCheck[float64](vec), vec.GetSorted())
 		case types.T_date:
-			sortedSearchFunc = vector.OrderedBinarySearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[types.Date](vec))
-			unSortedSearchFunc = vector.OrderedLinearSearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[types.Date](vec), nil)
+			sortedSearchFunc, unSortedSearchFunc = orderedInSearchFuncs(vector.MustFixedColNoTypeCheck[types.Date](vec), vec.GetSorted())
 		case types.T_time:
-			sortedSearchFunc = vector.OrderedBinarySearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[types.Time](vec))
-			unSortedSearchFunc = vector.OrderedLinearSearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[types.Time](vec), nil)
+			sortedSearchFunc, unSortedSearchFunc = orderedInSearchFuncs(vector.MustFixedColNoTypeCheck[types.Time](vec), vec.GetSorted())
 		case types.T_datetime:
-			sortedSearchFunc = vector.OrderedBinarySearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[types.Datetime](vec))
-			unSortedSearchFunc = vector.OrderedLinearSearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[types.Datetime](vec), nil)
+			sortedSearchFunc, unSortedSearchFunc = orderedInSearchFuncs(vector.MustFixedColNoTypeCheck[types.Datetime](vec), vec.GetSorted())
 		case types.T_timestamp:
-			sortedSearchFunc = vector.OrderedBinarySearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[types.Timestamp](vec))
-			unSortedSearchFunc = vector.OrderedLinearSearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[types.Timestamp](vec), nil)
+			sortedSearchFunc, unSortedSearchFunc = orderedInSearchFuncs(vector.MustFixedColNoTypeCheck[types.Timestamp](vec), vec.GetSorted())
 		case types.T_year:
-			sortedSearchFunc = vector.OrderedBinarySearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[types.MoYear](vec))
-			unSortedSearchFunc = vector.OrderedLinearSearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[types.MoYear](vec), nil)
+			sortedSearchFunc, unSortedSearchFunc = orderedInSearchFuncs(vector.MustFixedColNoTypeCheck[types.MoYear](vec), vec.GetSorted())
 		case types.T_decimal64:
 			sortedSearchFunc = vector.FixedSizedBinarySearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[types.Decimal64](vec), types.CompareDecimal64)
-			unSortedSearchFunc = vector.FixedSizeLinearSearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[types.Decimal64](vec), types.CompareDecimal64)
+			values := vector.MustFixedColNoTypeCheck[types.Decimal64](vec)
+			if vec.GetSorted() && len(values) > 4 {
+				unSortedSearchFunc = fixedInUnsortedSearch(values, types.CompareDecimal64)
+			} else {
+				unSortedSearchFunc = vector.FixedSizeLinearSearchOffsetByValFactory(values, types.CompareDecimal64)
+			}
 		case types.T_decimal128:
 			sortedSearchFunc = vector.FixedSizedBinarySearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[types.Decimal128](vec), types.CompareDecimal128)
-			unSortedSearchFunc = vector.FixedSizeLinearSearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[types.Decimal128](vec), types.CompareDecimal128)
+			values := vector.MustFixedColNoTypeCheck[types.Decimal128](vec)
+			if vec.GetSorted() && len(values) > 4 {
+				unSortedSearchFunc = fixedInUnsortedSearch(values, types.CompareDecimal128)
+			} else {
+				unSortedSearchFunc = vector.FixedSizeLinearSearchOffsetByValFactory(values, types.CompareDecimal128)
+			}
 		case types.T_decimal256:
 			sortedSearchFunc = vector.FixedSizedBinarySearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[types.Decimal256](vec), types.CompareDecimal256)
-			unSortedSearchFunc = vector.FixedSizeLinearSearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[types.Decimal256](vec), types.CompareDecimal256)
-		case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary, types.T_json, types.T_blob, types.T_text,
-			types.T_array_float32, types.T_array_float64, types.T_datalink:
+			values := vector.MustFixedColNoTypeCheck[types.Decimal256](vec)
+			if vec.GetSorted() && len(values) > 4 {
+				unSortedSearchFunc = fixedInUnsortedSearch(values, types.CompareDecimal256)
+			} else {
+				unSortedSearchFunc = vector.FixedSizeLinearSearchOffsetByValFactory(values, types.CompareDecimal256)
+			}
+		case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary, types.T_json, types.T_blob, types.T_text, types.T_datalink:
 			sortedSearchFunc = vector.VarlenBinarySearchOffsetByValFactory(vector.InefficientMustBytesCol(vec))
-			unSortedSearchFunc = vector.VarlenLinearSearchOffsetByValFactory(vector.InefficientMustBytesCol(vec))
+			unSortedSearchFunc = varlenInUnsortedSearch(vec)
+		case types.T_array_float32, types.T_array_float64:
+			// Array vectors are normalized in numeric element order, not byte
+			// order. The legacy exact predicate compares bytes, so binary byte
+			// search would miss values even when the needle vector is sorted.
+			values := vector.InefficientMustBytesCol(vec)
+			sortedSearchFunc = vector.VarlenBinarySearchOffsetByValFactory(values)
+			unSortedSearchFunc = vector.VarlenLinearSearchOffsetByValFactory(values)
 		case types.T_enum:
-			sortedSearchFunc = vector.OrderedBinarySearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[types.Enum](vec))
-			unSortedSearchFunc = vector.OrderedLinearSearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[types.Enum](vec), nil)
+			sortedSearchFunc, unSortedSearchFunc = orderedInSearchFuncs(vector.MustFixedColNoTypeCheck[types.Enum](vec), vec.GetSorted())
 		case types.T_uuid:
 			sortedSearchFunc = vector.FixedSizedBinarySearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[types.Uuid](vec), types.CompareUuid)
-			unSortedSearchFunc = vector.FixedSizeLinearSearchOffsetByValFactory(vector.MustFixedColNoTypeCheck[types.Uuid](vec), types.CompareUuid)
+			values := vector.MustFixedColNoTypeCheck[types.Uuid](vec)
+			if vec.GetSorted() && len(values) > 4 {
+				unSortedSearchFunc = fixedInUnsortedSearch(values, types.CompareUuid)
+			} else {
+				unSortedSearchFunc = vector.FixedSizeLinearSearchOffsetByValFactory(values, types.CompareUuid)
+			}
 		default:
 		}
 
@@ -1018,7 +1095,7 @@ func mergeBaseFilterInKind(
 		va.GetNulls().Any() || vb.GetNulls().Any() {
 		return BasePKFilter{}, nil
 	}
-	ret.Vec = vector.NewVec(left.Oid.ToType())
+	ret.Vec = vector.NewVec(left.Oid.ToType(), mp)
 	allocated = ret.Vec
 
 	switch va.GetType().Oid {
@@ -1520,6 +1597,17 @@ func mergeFilters(
 	if len(left.Disjuncts) > 0 || len(right.Disjuncts) > 0 {
 		return BasePKFilter{}, nil
 	}
+	if connector == function.AND {
+		// Either conjunct is a safe early filter because the complete SQL
+		// expression remains a residual. When every point is in the prefix,
+		// the point set is at least as selective regardless of filter order.
+		if left.Op == function.IN && right.Op == function.PREFIX_EQ && exactPointsWithinPrefix(left, right) {
+			return *left, nil
+		}
+		if right.Op == function.IN && left.Op == function.PREFIX_EQ && exactPointsWithinPrefix(right, left) {
+			return *right, nil
+		}
+	}
 
 	switch connector {
 	case function.AND:
@@ -1862,6 +1950,23 @@ func mergeFilters(
 		}
 	}
 	return
+}
+
+// Called only after both operands have passed the merge validation above.
+func exactPointsWithinPrefix(points, prefix *BasePKFilter) bool {
+	if points.Vec == nil || !supportedPKPrefixType(points.Oid) {
+		return false
+	}
+	length := points.Vec.Length()
+	if points.Vec.IsConst() && length > 1 {
+		length = 1
+	}
+	for i := 0; i < length; i++ {
+		if !bytes.HasPrefix(points.Vec.GetBytesAt(i), prefix.LB) {
+			return false
+		}
+	}
+	return true
 }
 
 func validBasePKMergeOperand(filter BasePKFilter) bool {

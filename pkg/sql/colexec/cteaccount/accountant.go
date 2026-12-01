@@ -21,6 +21,7 @@ import (
 	"context"
 	"math"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -184,4 +185,107 @@ func checkedAdd(left, right uint64) (uint64, bool) {
 		return 0, false
 	}
 	return left + right, true
+}
+
+// CacheBatch replaces a retained CTE cache slot while preserving memory accounting.
+// A nil selectedRows disables filtering; an empty bitmap retains no rows.
+func (a *Accountant) CacheBatch(proc *process.Process, analyzer process.Analyzer, freeBats *[]*batch.Batch, index int, src *batch.Batch, selectedRows *bitmap.Bitmap) (*batch.Batch, error) {
+	var cached *batch.Batch
+	if index < len(*freeBats) {
+		cached = (*freeBats)[index]
+	}
+	replacement, err := a.BeginReplacement(proc.Ctx, cached, src)
+	if err != nil {
+		return nil, err
+	}
+
+	if index == len(*freeBats) {
+		appBat, err := src.Dup(proc.Mp())
+		if err != nil {
+			replacement.Rollback()
+			return nil, err
+		}
+		if selectedRows != nil {
+			if err := appBat.ShrinkByMask(selectedRows, false, 0, proc.Mp()); err != nil {
+				appBat.Clean(proc.Mp())
+				replacement.Rollback()
+				return nil, err
+			}
+		}
+		if err = replacement.Commit(appBat); err != nil {
+			appBat.Clean(proc.Mp())
+			replacement.Discard()
+			return nil, err
+		}
+		analyzer.Alloc(int64(appBat.Size()))
+		*freeBats = append(*freeBats, appBat)
+		return appBat, nil
+	}
+
+	if !src.Last() && sameBatchSchema(cached, src) {
+		cached.CleanOnlyData()
+		appBat, err := cached.AppendWithCopy(proc.Ctx, proc.Mp(), src)
+		if err != nil {
+			cached.Clean(proc.Mp())
+			(*freeBats)[index] = nil
+			replacement.Discard()
+			return nil, err
+		}
+		appBat.Recursive = src.Recursive
+		appBat.ShuffleIDX = src.ShuffleIDX
+		appBat.SetRowCount(src.RowCount())
+		if selectedRows != nil {
+			if err := appBat.ShrinkByMask(selectedRows, false, 0, proc.Mp()); err != nil {
+				appBat.Clean(proc.Mp())
+				(*freeBats)[index] = nil
+				replacement.Discard()
+				return nil, err
+			}
+		}
+		if err = replacement.Commit(appBat); err != nil {
+			appBat.Clean(proc.Mp())
+			(*freeBats)[index] = nil
+			replacement.Discard()
+			return nil, err
+		}
+		return appBat, nil
+	}
+
+	// A reused slot may have a different schema after Reset.
+	appBat, err := src.Dup(proc.Mp())
+	if err != nil {
+		replacement.Rollback()
+		return nil, err
+	}
+	if selectedRows != nil {
+		if err := appBat.ShrinkByMask(selectedRows, false, 0, proc.Mp()); err != nil {
+			appBat.Clean(proc.Mp())
+			replacement.Rollback()
+			return nil, err
+		}
+	}
+	if err = replacement.Commit(appBat); err != nil {
+		appBat.Clean(proc.Mp())
+		replacement.Rollback()
+		return nil, err
+	}
+	analyzer.Alloc(int64(appBat.Size()))
+	if cached != nil {
+		cached.Clean(proc.Mp())
+	}
+	(*freeBats)[index] = appBat
+	return appBat, nil
+}
+
+func sameBatchSchema(left, right *batch.Batch) bool {
+	if left == nil || right == nil || len(left.Vecs) != len(right.Vecs) {
+		return false
+	}
+	for i := range left.Vecs {
+		if left.Vecs[i] == nil || right.Vecs[i] == nil ||
+			!left.Vecs[i].GetType().Eq(*right.Vecs[i].GetType()) {
+			return false
+		}
+	}
+	return true
 }

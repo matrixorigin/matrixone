@@ -19,6 +19,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -58,6 +59,7 @@ var ExecWithResult = func(
 	sql string,
 	cnUUID string,
 	txn client.TxnOperator,
+	statementOptions ...executor.StatementOption,
 ) (executor.Result, error) {
 	v, ok := moruntime.ServiceRuntime(cnUUID).GetGlobalVariables(moruntime.InternalSQLExecutor)
 	if !ok {
@@ -70,6 +72,9 @@ var ExecWithResult = func(
 		// All these sub-sql's need to be rolled back and retried en masse when they conflict in pessimistic mode
 		WithDisableIncrStatement().
 		WithTxn(txn)
+	if len(statementOptions) > 0 {
+		opts = opts.WithStatementOption(statementOptions[0])
+	}
 
 	return exec.Exec(ctx, sql, opts)
 }
@@ -242,11 +247,17 @@ func registerJob(
 	if tenantId, err = defines.GetAccountId(ctx); err != nil {
 		return
 	}
+	if err = jobSpec.validateRowBudget(); err != nil {
+		return
+	}
 	if jobSpec.TriggerSpec.JobType == 0 {
 		jobSpec.TriggerSpec.JobType = TriggerType_Default
 	}
 	emptyJobStatus := JobStatus{}
 	if jobSpec.ConsumerInfo.InitSQL != "" {
+		// Publish the lifecycle policy with registration so first-start recovery
+		// can distinguish this generation from legacy split-transaction InitSQL.
+		emptyJobStatus.LifecycleVersion = atomicInitLifecycleVersion
 		encoded := base64.StdEncoding.EncodeToString([]byte(jobSpec.ConsumerInfo.InitSQL))
 		jobSpec.ConsumerInfo.InitSQL = encoded
 	} else {
@@ -500,6 +511,9 @@ func updateJobSpec(
 	if tenantId, err = defines.GetAccountId(ctx); err != nil {
 		return
 	}
+	if err = jobSpec.validateRowBudget(); err != nil {
+		return
+	}
 	if jobSpec.TriggerSpec.JobType == 0 {
 		jobSpec.TriggerSpec.JobType = TriggerType_Default
 	}
@@ -551,6 +565,18 @@ func updateJobSpec(
 	result.Close()
 	return
 }
+
+type initSQLRetirementKey struct{}
+
+// An index initialization may retire its own job generation and register its
+// successor. Only that transaction's successful retirement can relax the
+// active-row predicate on its completion CAS.
+type initSQLRetirement struct {
+	job     JobRuntimeKey
+	txn     client.TxnOperator
+	retired atomic.Bool
+}
+
 func unregisterJob(
 	ctx context.Context,
 	cnUUID string,
@@ -617,11 +643,23 @@ func unregisterJob(
 		jobID.JobName,
 		internalJobID,
 	)
+	retirement, _ := ctx.Value(initSQLRetirementKey{}).(*initSQLRetirement)
+	ownInit := retirement != nil && retirement.txn == txn &&
+		retirement.job == NewJobRuntimeKey(tenantId, tableID, jobID.JobName, internalJobID)
+	if ownInit {
+		sql += " AND drop_at IS NULL"
+	}
 	result, err := ExecWithResult(ctxWithSysAccount, sql, cnUUID, txn)
 	if err != nil {
 		return
 	}
-	result.Close()
+	defer result.Close()
+	if ownInit {
+		if result.AffectedRows != 1 {
+			return false, newISCPStatusCASLostError("iscp init sql retire job", jobID.JobName, internalJobID, result.AffectedRows)
+		}
+		retirement.retired.Store(true)
+	}
 	return
 }
 

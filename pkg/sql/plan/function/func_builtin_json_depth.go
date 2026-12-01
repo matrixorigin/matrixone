@@ -65,19 +65,15 @@ func jsonDepthCheckFn(_ []overload, inputs []types.Type) checkResult {
 // accepted and is handled by the ordinary strict-function NULL path.
 func jsonDepthCheckPreparedInput(
 	input *vector.Vector,
+	inputIsBin bool,
 	proc *process.Process,
 	length int,
-	selectList *FunctionSelectList,
 ) error {
-	if input == nil || selectList != nil && selectList.IgnoreAllRow() {
+	if input == nil {
 		return nil
 	}
 
-	preparedType := input.GetPrepareParamType()
 	for row := 0; row < length; row++ {
-		if selectList != nil && selectList.Contains(uint64(row)) {
-			continue
-		}
 		physicalRow := row
 		if input.IsConst() {
 			physicalRow = 0
@@ -86,19 +82,10 @@ func jsonDepthCheckPreparedInput(
 			continue
 		}
 
-		if input.GetIsBinaryStringAt(physicalRow) {
+		if isBinaryStringVector(input, inputIsBin) {
 			return jsonDepthInvalidBinary(proc)
 		}
 		if !jsonDepthTypeSupported(*input.GetType()) {
-			return jsonDepthInvalidType(proc)
-		}
-		if preparedType != types.T_any {
-			if !jsonDepthTypeSupported(preparedType.ToType()) {
-				return jsonDepthInvalidType(proc)
-			}
-			continue
-		}
-		if input.GetPrepareParamKindAt(physicalRow) != vector.PrepareParamNone {
 			return jsonDepthInvalidType(proc)
 		}
 	}
@@ -110,9 +97,8 @@ func JsonDepth(
 	result vector.FunctionResultWrapper,
 	proc *process.Process,
 	length int,
-	selectList *FunctionSelectList,
 ) error {
-	if err := jsonDepthCheckPreparedInput(ivecs[0], proc, length, selectList); err != nil {
+	if err := jsonDepthCheckPreparedInput(ivecs[0], result.ArgumentIsBin(0), proc, length); err != nil {
 		return err
 	}
 	checkCancelled := func() error {
@@ -167,6 +153,5 @@ func JsonDepth(
 		proc,
 		length,
 		depth,
-		selectList,
 	)
 }

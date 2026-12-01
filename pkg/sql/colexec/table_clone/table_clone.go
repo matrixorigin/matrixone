@@ -30,11 +30,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/incrservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
-	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
@@ -130,6 +130,7 @@ func initRelAndReader(
 	idxRelMap map[string]engine.Relation,
 	idxReaderMap map[string]engine.Reader,
 	metadata partition.PartitionMetadata,
+	sinkerOption ioutil.SinkerOption,
 ) (err error) {
 
 	var (
@@ -148,7 +149,7 @@ func initRelAndReader(
 			relMap[p.Name] = tmpRel
 
 			if readerMap != nil {
-				if tmpReader, err = disttae.NewTableMetaReader(ctx, tmpRel); err != nil {
+				if tmpReader, err = disttae.NewTableMetaReader(ctx, tmpRel, sinkerOption); err != nil {
 					return err
 				}
 				readerMap[p.Name] = tmpReader
@@ -162,7 +163,7 @@ func initRelAndReader(
 					return err
 				}
 
-				if tmpReader, err = disttae.NewTableMetaReader(ctx, tmpRel); err != nil {
+				if tmpReader, err = disttae.NewTableMetaReader(ctx, tmpRel, sinkerOption); err != nil {
 					return err
 				}
 
@@ -190,7 +191,7 @@ func initRelAndReader(
 		relMap["p0"] = tmpRel
 
 		if readerMap != nil {
-			if tmpReader, err = disttae.NewTableMetaReader(ctx, tmpRel); err != nil {
+			if tmpReader, err = disttae.NewTableMetaReader(ctx, tmpRel, sinkerOption); err != nil {
 				return err
 			}
 			readerMap["p0"] = tmpReader
@@ -208,7 +209,7 @@ func initRelAndReader(
 			key := idx.IndexName + "." + idx.IndexAlgoTableType
 
 			if idxReaderMap != nil {
-				if idxReaderMap[key], err = disttae.NewTableMetaReader(ctx, tmpRel); err != nil {
+				if idxReaderMap[key], err = disttae.NewTableMetaReader(ctx, tmpRel, sinkerOption); err != nil {
 					return err
 				}
 			}
@@ -236,8 +237,8 @@ func (tc *TableClone) Prepare(proc *process.Process) error {
 	txnMeta := proc.GetTxnOperator().Txn()
 	proc.GetTxnOperator().GetWorkspace().SetCloneTxn(txnMeta.SnapshotTS.PhysicalTime)
 
-	tc.dataObjBat = colexec.AllocCNS3ResultBat(false)
-	tc.tombstoneObjBat = colexec.AllocCNS3ResultBat(true)
+	tc.dataObjBat = colexec.AllocCNS3ResultBat(false, proc.Mp())
+	tc.tombstoneObjBat = colexec.AllocCNS3ResultBat(true, proc.Mp())
 
 	tc.srcRel = make(map[string]engine.Relation)
 	tc.srcReader = make(map[string]engine.Reader)
@@ -248,12 +249,13 @@ func (tc *TableClone) Prepare(proc *process.Process) error {
 
 	var (
 		err   error
-		txnOp client.TxnOperator
-
 		srcDB engine.Database
 		dstDB engine.Database
 	)
 
+	// A historical source belongs to this clone, even when a later
+	// preparation in the same statement uses the current transaction.
+	txnOp := proc.GetTxnOperator()
 	tc.Ctx.SrcCtx = proc.Ctx
 	if tc.Ctx.SrcObjDef.PubInfo != nil {
 		// the src table is a publication
@@ -267,14 +269,8 @@ func (tc *TableClone) Prepare(proc *process.Process) error {
 
 		// without setting this scan ts, we could read the newly created table !!!
 		if tc.Ctx.ScanSnapshot.TS != nil {
-			txnOp = proc.GetTxnOperator().CloneSnapshotOp(*tc.Ctx.ScanSnapshot.TS)
-			proc.SetCloneTxnOperator(txnOp)
+			txnOp = txnOp.CloneSnapshotOp(*tc.Ctx.ScanSnapshot.TS)
 		}
-	}
-
-	txnOp = proc.GetCloneTxnOperator()
-	if txnOp == nil {
-		txnOp = proc.GetTxnOperator()
 	}
 
 	if srcDB, err = tc.Ctx.Eng.Database(
@@ -296,6 +292,22 @@ func (tc *TableClone) Prepare(proc *process.Process) error {
 		metadata    partition.PartitionMetadata
 	)
 
+	// Round-32 review, finding 2 (issue #25590 invariant I4): the clone
+	// materializes the source's rows and tombstones into brand-new
+	// objects whose metadata the DESTINATION relations record into THIS
+	// transaction (proc's txn - the recording transaction), so both
+	// materializing writer families join the same per-object admission
+	// the other producers reserve under: one in-flight unit before an
+	// object goes durable, converted by the record choke that admits the
+	// destination's metadata batch. The option resolves through the
+	// RECORDING transaction's workspace - never through the source
+	// relation's workspace, which for a snapshot clone belongs to a
+	// snapshot operator that never records this metadata: reservations
+	// parked there would be unconvertible. An unbound workspace (no
+	// transaction operator, or a workspace without the SinkerOwner
+	// surface) keeps an unhooked writer, exactly the pre-fix behavior.
+	recSinkerOption := colexec.WorkspaceSinkerCapacityOption(proc)
+
 	partitioned =
 		pSrv.Enabled() &&
 			features.IsPartitioned(tc.Ctx.SrcTblDef.FeatureFlag)
@@ -313,6 +325,7 @@ func (tc *TableClone) Prepare(proc *process.Process) error {
 		if err = initRelAndReader(
 			tc.Ctx.SrcCtx, srcDB, tc.Ctx.SrcTblDef.Name, tc.srcRel,
 			tc.srcReader, nil, tc.srcIdxReader, metadata,
+			recSinkerOption,
 		); err != nil {
 			return err
 		}
@@ -335,6 +348,7 @@ func (tc *TableClone) Prepare(proc *process.Process) error {
 		if err = initRelAndReader(
 			proc.Ctx, dstDB, tc.dstMasterRel.GetTableName(),
 			tc.dstRel, nil, tc.dstIdxRel, nil, metadata,
+			recSinkerOption,
 		); err != nil {
 			return err
 		}
@@ -408,7 +422,7 @@ func clone(
 		}
 
 		if dataObjBat.RowCount() != 0 {
-			if err = dstRel.Write(dstCtx, dataObjBat); err != nil {
+			if err = dstRel.Write(dstCtx, dataObjBat, colexec.CNS3ResultAttrs); err != nil {
 				return err
 			}
 		}
@@ -425,7 +439,7 @@ func clone(
 		}
 
 		if tombstoneObjBat.RowCount() != 0 {
-			if err = dstRel.Delete(dstCtx, tombstoneObjBat, ""); err != nil {
+			if err = dstRel.Delete(dstCtx, tombstoneObjBat, colexec.CNS3TombstoneResultAttrs, ""); err != nil {
 				return err
 			}
 		}

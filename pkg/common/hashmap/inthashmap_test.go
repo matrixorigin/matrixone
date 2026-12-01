@@ -46,7 +46,7 @@ func TestIntHashMapRejectsJoinNaN(t *testing.T) {
 		require.Zero(t, mp.CurrNB())
 	}()
 
-	keys := vector.NewVec(types.T_float64.ToType())
+	keys := vector.NewVec(types.T_float64.ToType(), mp)
 	defer keys.Free(mp)
 	require.NoError(t, vector.AppendFixed(keys, math.NaN(), false, mp))
 	require.NoError(t, vector.AppendFixed(keys, float64(7), false, mp))
@@ -88,7 +88,7 @@ func TestIntHashMapCharUsesPadSpaceEquality(t *testing.T) {
 		require.Zero(t, mp.CurrNB())
 	}()
 
-	values := vector.NewVec(types.New(types.T_char, 4, 0))
+	values := vector.NewVec(types.New(types.T_char, 4, 0), mp)
 	defer values.Free(mp)
 	for _, value := range []string{"a", "a ", "a  ", "b"} {
 		require.NoError(t, vector.AppendBytes(values, []byte(value), false, mp))
@@ -110,26 +110,6 @@ func TestIntHashMapCharUsesPadSpaceEquality(t *testing.T) {
 	require.Equal(t, []uint64{1, 1, 1}, groups)
 }
 
-func TestIntHashMapProbeGroupingDoesNotMatchRawKey(t *testing.T) {
-	mp := mpool.MustNewZero()
-	hashMap, err := NewIntHashMap(false, mp)
-	require.NoError(t, err)
-	defer hashMap.Free()
-	raw := vector.NewVec(types.T_uint8.ToType())
-	require.NoError(t, vector.AppendFixed(raw, uint8(0), false, mp))
-	grouping := vector.NewRollupConst(types.T_uint8.ToType(), 1, mp)
-	defer raw.Free(mp)
-	defer grouping.Free(mp)
-
-	iterator := hashMap.NewIterator()
-	_, _, err = iterator.Insert(0, 1, []*vector.Vector{raw})
-	require.NoError(t, err)
-	values, zValues, err := iterator.Find(0, 1, []*vector.Vector{grouping})
-	require.NoError(t, err)
-	require.Equal(t, []uint64{0}, values)
-	require.Equal(t, []int64{0}, zValues)
-}
-
 func TestIntHashMapPreviewInsertMatchesPublication(t *testing.T) {
 	mp := mpool.MustNewZero()
 	hashMap, err := NewIntHashMap(false, mp)
@@ -139,8 +119,8 @@ func TestIntHashMapPreviewInsertMatchesPublication(t *testing.T) {
 		require.Zero(t, mp.CurrNB())
 	}()
 
-	existing := vector.NewVec(types.T_int32.ToType())
-	input := vector.NewVec(types.T_int32.ToType())
+	existing := vector.NewVec(types.T_int32.ToType(), mp)
+	input := vector.NewVec(types.T_int32.ToType(), mp)
 	defer existing.Free(mp)
 	defer input.Free(mp)
 	require.NoError(t, vector.AppendFixed(existing, int32(7), false, mp))
@@ -185,6 +165,82 @@ func TestIntHashMapPreviewInsertMatchesPublication(t *testing.T) {
 	require.Equal(t, uint64(3), hashMap.GroupCount())
 }
 
+func TestIntHashMapFlatAndConstKeysShareIdentity(t *testing.T) {
+	t.Run("bit", func(t *testing.T) { testFlatAndConstHashKeys[uint64](t, types.T_bit) })
+	t.Run("int64", func(t *testing.T) { testFlatAndConstHashKeys[int64](t, types.T_int64) })
+	t.Run("uint64", func(t *testing.T) { testFlatAndConstHashKeys[uint64](t, types.T_uint64) })
+	t.Run("datetime", func(t *testing.T) { testFlatAndConstHashKeys[types.Datetime](t, types.T_datetime) })
+	t.Run("decimal64", func(t *testing.T) { testFlatAndConstHashKeys[types.Decimal64](t, types.T_decimal64) })
+	t.Run("time", func(t *testing.T) { testFlatAndConstHashKeys[types.Time](t, types.T_time) })
+	t.Run("timestamp", func(t *testing.T) { testFlatAndConstHashKeys[types.Timestamp](t, types.T_timestamp) })
+}
+
+func testFlatAndConstHashKeys[T interface{ ~int64 | ~uint64 }](t *testing.T, oid types.T) {
+	t.Helper()
+	mp := mpool.MustNewZero()
+	owner, err := NewIntHashMap(false, mp)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		owner.Free()
+		require.Zero(t, mp.CurrNB())
+	})
+	itr := owner.NewTransactionalIterator()
+	for _, value := range []uint64{0, 1} {
+		constant, err := vector.NewConstFixed(oid.ToType(), T(value), 1, mp)
+		require.NoError(t, err)
+		t.Cleanup(func() { constant.Free(mp) })
+		_, _, err = itr.Insert(0, 1, []*vector.Vector{constant})
+		require.NoError(t, err)
+	}
+	flat := vector.NewVec(oid.ToType(), mp)
+	t.Cleanup(func() { flat.Free(mp) })
+	raw := []uint64{99, 0, math.MaxUint64, math.MaxUint64, 1 << 63, math.MaxInt64, 1, 88}
+	input := make([]T, len(raw))
+	for i, value := range raw {
+		input[i] = T(value)
+	}
+	require.NoError(t, vector.AppendFixedList(flat, input, nil, mp))
+	vecs := []*vector.Vector{flat}
+	var plan InsertPlan
+	require.NoError(t, itr.PreviewInsert(1, 6, vecs, owner.GroupCount(), &plan))
+	want := []uint64{1, 3, 3, 4, 5, 2}
+	require.Equal(t, want, plan.Values())
+	require.Equal(t, []uint8{0, 1, 0, 1, 1, 0}, plan.Inserted())
+	require.Equal(t, uint64(2), owner.GroupCount())
+
+	// Commit may resize and replan. It must use its own encoded hashes,
+	// even if the caller changes the input vector after preview.
+	data := vector.MustFixedColNoTypeCheck[T](flat)
+	data[2] = 123
+	before := owner.Size()
+	require.NoError(t, owner.PreAlloc(1024))
+	require.Greater(t, owner.Size(), before, "exercise replanning after table growth")
+	values, _, err := itr.CommitPreview(&plan)
+	require.NoError(t, err)
+	require.Equal(t, want, values)
+	data[2] = input[2]
+	values, _, err = itr.Find(1, 6, vecs)
+	require.NoError(t, err)
+	require.Equal(t, want, values)
+
+	// A borrowed window exposes the same logical keys from a shifted backing
+	// slice; the fast path must use its local row coordinates.
+	window, err := flat.WindowByLogicalRows(1, 7)
+	require.NoError(t, err)
+	t.Cleanup(func() { window.Free(mp) })
+	values, _, err = itr.Find(0, 6, []*vector.Vector{window})
+	require.NoError(t, err)
+	require.Equal(t, want, values)
+
+	// A NULL outside the selected range forces the generic codec while
+	// preserving the logical keys, including both signed extrema.
+	flat.GetNulls().Add(0)
+	values, zValues, err := itr.Find(1, 6, vecs)
+	require.NoError(t, err)
+	require.Equal(t, want, values)
+	require.Equal(t, []int64{1, 1, 1, 1, 1, 1}, zValues)
+}
+
 func TestIntHashMapPreviewInsertGrowsBeforePublication(t *testing.T) {
 	mp := mpool.MustNewZero()
 	hashMap, err := NewIntHashMap(false, mp)
@@ -194,7 +250,7 @@ func TestIntHashMapPreviewInsertGrowsBeforePublication(t *testing.T) {
 		require.Zero(t, mp.CurrNB())
 	}()
 
-	input := vector.NewVec(types.T_int32.ToType())
+	input := vector.NewVec(types.T_int32.ToType(), mp)
 	defer input.Free(mp)
 	values := make([]int32, UnitLimit)
 	for i := range values {
@@ -230,7 +286,7 @@ func TestIntHashMapPreviewInsertRejectNaN(t *testing.T) {
 		hashMap.Free()
 		require.Zero(t, mp.CurrNB())
 	}()
-	input := vector.NewVec(types.T_float64.ToType())
+	input := vector.NewVec(types.T_float64.ToType(), mp)
 	defer input.Free(mp)
 	require.NoError(t, vector.AppendFixedList(input,
 		[]float64{math.NaN(), 1, math.NaN()}, nil, mp))
@@ -263,7 +319,7 @@ func TestIntHashMapInsertPlanRejectsWrongOrInvalidatedIterator(t *testing.T) {
 		require.Zero(t, mp.CurrNB())
 	}()
 
-	input := vector.NewVec(types.T_int64.ToType())
+	input := vector.NewVec(types.T_int64.ToType(), mp)
 	defer input.Free(mp)
 	require.NoError(t, vector.AppendFixedList(input, []int64{7, 8}, nil, mp))
 	vecs := []*vector.Vector{input}
@@ -286,28 +342,6 @@ func TestIntHashMapInsertPlanRejectsWrongOrInvalidatedIterator(t *testing.T) {
 	_, _, err = firstIterator.CommitPreview(&plan)
 	require.NoError(t, err)
 	require.Equal(t, uint64(2), first.GroupCount())
-}
-
-func TestIntHashMapPartialGroupingRowsDoNotMatchRawKeys(t *testing.T) {
-	mp := mpool.MustNewZero()
-	hashMap, err := NewIntHashMap(false, mp)
-	require.NoError(t, err)
-	defer hashMap.Free()
-	build := vector.NewVec(types.T_int32.ToType())
-	probe := vector.NewVec(types.T_int32.ToType())
-	require.NoError(t, vector.AppendFixedList(build, []int32{7, 8}, nil, mp))
-	require.NoError(t, vector.AppendFixedList(probe, []int32{7, 8}, nil, mp))
-	probe.GetGrouping().Add(0)
-	defer build.Free(mp)
-	defer probe.Free(mp)
-
-	iterator := hashMap.NewIterator()
-	_, _, err = iterator.Insert(0, 2, []*vector.Vector{build})
-	require.NoError(t, err)
-	values, zValues, err := iterator.Find(0, 2, []*vector.Vector{probe})
-	require.NoError(t, err)
-	require.Equal(t, []uint64{0, 2}, values)
-	require.Equal(t, []int64{0, 1}, zValues)
 }
 
 func TestIntHashMap_Iterator(t *testing.T) {

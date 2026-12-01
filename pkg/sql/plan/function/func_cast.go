@@ -32,7 +32,9 @@ import (
 	"unicode/utf8"
 	"unsafe"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
@@ -40,13 +42,14 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/datalink"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/sql/jsonvalue"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"golang.org/x/exp/constraints"
 )
 
 func signedToUint64Explicit[T constraints.Signed](
 	from vector.FunctionParameterWrapper[T], result vector.FunctionResultWrapper,
-	length int, _ *FunctionSelectList,
+	length int,
 ) error {
 	to := vector.MustFunctionResult[uint64](result)
 	for i := uint64(0); i < uint64(length); i++ {
@@ -60,7 +63,7 @@ func signedToUint64Explicit[T constraints.Signed](
 
 func unsignedToInt64Explicit[T constraints.Unsigned](
 	from vector.FunctionParameterWrapper[T], result vector.FunctionResultWrapper,
-	length int, _ *FunctionSelectList,
+	length int,
 ) error {
 	to := vector.MustFunctionResult[int64](result)
 	for i := uint64(0); i < uint64(length); i++ {
@@ -150,18 +153,12 @@ func decimal256RoundedIntegerString(value types.Decimal256, scale int32) string 
 }
 
 func numericToDecimalExplicit[S, D types.FixedSizeTExceptStrType](
-	from vector.FunctionParameterWrapper[S], to *vector.FunctionResult[D], length int, proc *process.Process, selectList *FunctionSelectList,
+	from vector.FunctionParameterWrapper[S], to *vector.FunctionResult[D], length int, proc *process.Process,
 	convert func(S) (D, error), negative func(S) bool, clampable func(S) bool,
-	clamp func(bool) (D, error),
+	clamp func(bool) (D, error), strict bool, scaleLoss ...func(S) bool,
 ) error {
 	var zero D
 	for i := uint64(0); i < uint64(length); i++ {
-		if functionRowSkipped(selectList, i) {
-			if err := to.Append(zero, true); err != nil {
-				return err
-			}
-			continue
-		}
 		value, null := from.GetValue(i)
 		if null {
 			if err := to.Append(zero, true); err != nil {
@@ -170,7 +167,11 @@ func numericToDecimalExplicit[S, D types.FixedSizeTExceptStrType](
 			continue
 		}
 		converted, err := convert(value)
+		adjusted := err != nil
 		if err != nil {
+			if strict {
+				return err
+			}
 			if clampable != nil && !clampable(value) {
 				return err
 			}
@@ -180,6 +181,9 @@ func numericToDecimalExplicit[S, D types.FixedSizeTExceptStrType](
 			}
 			appendDecimalCastRangeWarning(proc, i)
 		}
+		if !adjusted && len(scaleLoss) != 0 && scaleLoss[0](value) {
+			appendDecimalAssignmentScaleWarning(proc, i)
+		}
 		if err = to.Append(converted, false); err != nil {
 			return err
 		}
@@ -188,92 +192,144 @@ func numericToDecimalExplicit[S, D types.FixedSizeTExceptStrType](
 }
 
 func explicitNumericToDecimalTarget[D types.FixedSizeTExceptStrType](
-	from *vector.Vector, to *vector.FunctionResult[D], length int, proc *process.Process, selectList *FunctionSelectList,
+	from *vector.Vector, to *vector.FunctionResult[D], length int, proc *process.Process,
 	parseString func(string) (D, error), fromFloat func(float64) (D, error),
-	clamp func(bool) (D, error),
+	fromDatetime func(types.Datetime) (D, error), clamp func(bool) (D, error), strict, assignment bool,
 ) (bool, error) {
+	// Temporal DECIMAL256 casts are not part of the supported cast overloads.
+	if fromDatetime == nil {
+		switch from.GetType().Oid {
+		case types.T_date, types.T_datetime, types.T_timestamp, types.T_time:
+			return false, nil
+		}
+	}
 	finite := func(value float64) bool { return !math.IsNaN(value) && !math.IsInf(value, 0) }
+	warnScaleLoss := func(value string) bool {
+		return assignment && DecimalAssignmentLosesScale(value, to.GetType().Scale)
+	}
 	switch from.GetType().Oid {
+	case types.T_date:
+		return true, numericToDecimalExplicit(
+			vector.GenerateFunctionFixedTypeParameter[types.Date](from), to, length, proc,
+			func(value types.Date) (D, error) { return parseString(strconv.FormatInt(packedDateInt64(value), 10)) },
+			func(types.Date) bool { return false }, nil, clamp, strict)
+	case types.T_datetime:
+		return true, numericToDecimalExplicit(
+			vector.GenerateFunctionFixedTypeParameter[types.Datetime](from), to, length, proc,
+			fromDatetime, func(types.Datetime) bool { return false }, nil, clamp, strict)
+	case types.T_timestamp:
+		zone := time.Local
+		if proc != nil && proc.GetSessionInfo().TimeZone != nil {
+			zone = proc.GetSessionInfo().TimeZone
+		}
+		return true, numericToDecimalExplicit(
+			vector.GenerateFunctionFixedTypeParameter[types.Timestamp](from), to, length, proc,
+			func(value types.Timestamp) (D, error) { return fromDatetime(value.ToDatetime(zone)) },
+			func(types.Timestamp) bool { return false }, nil, clamp, strict)
+	case types.T_time:
+		return true, numericToDecimalExplicit(
+			vector.GenerateFunctionFixedTypeParameter[types.Time](from), to, length, proc,
+			// Quantize once at the final scale, before checking the target width.
+			func(value types.Time) (D, error) { return parseString(value.NumericString(6)) },
+			func(value types.Time) bool { return value < 0 }, nil, clamp, strict)
+	case types.T_bool:
+		// TRUE is exactly 1 and FALSE exactly 0, so the explicit cast reuses
+		// the integer parse path, including the out-of-range clamp that
+		// CAST(1 AS DECIMAL(1,1)) already has.
+		return true, numericToDecimalExplicit(
+			vector.GenerateFunctionFixedTypeParameter[bool](from), to, length, proc,
+			func(value bool) (D, error) {
+				if value {
+					return parseString("1")
+				}
+				return parseString("0")
+			},
+			func(bool) bool { return false }, nil, clamp, strict)
 	case types.T_bit, types.T_uint64:
 		return true, numericToDecimalExplicit(
-			vector.GenerateFunctionFixedTypeParameter[uint64](from), to, length, proc, selectList,
+			vector.GenerateFunctionFixedTypeParameter[uint64](from), to, length, proc,
 			func(value uint64) (D, error) { return parseString(strconv.FormatUint(value, 10)) },
-			func(uint64) bool { return false }, nil, clamp)
+			func(uint64) bool { return false }, nil, clamp, strict)
 	case types.T_uint8:
 		return true, numericToDecimalExplicit(
-			vector.GenerateFunctionFixedTypeParameter[uint8](from), to, length, proc, selectList,
+			vector.GenerateFunctionFixedTypeParameter[uint8](from), to, length, proc,
 			func(value uint8) (D, error) { return parseString(strconv.FormatUint(uint64(value), 10)) },
-			func(uint8) bool { return false }, nil, clamp)
+			func(uint8) bool { return false }, nil, clamp, strict)
 	case types.T_uint16:
 		return true, numericToDecimalExplicit(
-			vector.GenerateFunctionFixedTypeParameter[uint16](from), to, length, proc, selectList,
+			vector.GenerateFunctionFixedTypeParameter[uint16](from), to, length, proc,
 			func(value uint16) (D, error) { return parseString(strconv.FormatUint(uint64(value), 10)) },
-			func(uint16) bool { return false }, nil, clamp)
+			func(uint16) bool { return false }, nil, clamp, strict)
 	case types.T_uint32:
 		return true, numericToDecimalExplicit(
-			vector.GenerateFunctionFixedTypeParameter[uint32](from), to, length, proc, selectList,
+			vector.GenerateFunctionFixedTypeParameter[uint32](from), to, length, proc,
 			func(value uint32) (D, error) { return parseString(strconv.FormatUint(uint64(value), 10)) },
-			func(uint32) bool { return false }, nil, clamp)
+			func(uint32) bool { return false }, nil, clamp, strict)
 	case types.T_int8:
 		return true, numericToDecimalExplicit(
-			vector.GenerateFunctionFixedTypeParameter[int8](from), to, length, proc, selectList,
+			vector.GenerateFunctionFixedTypeParameter[int8](from), to, length, proc,
 			func(value int8) (D, error) { return parseString(strconv.FormatInt(int64(value), 10)) },
-			func(value int8) bool { return value < 0 }, nil, clamp)
+			func(value int8) bool { return value < 0 }, nil, clamp, strict)
 	case types.T_int16:
 		return true, numericToDecimalExplicit(
-			vector.GenerateFunctionFixedTypeParameter[int16](from), to, length, proc, selectList,
+			vector.GenerateFunctionFixedTypeParameter[int16](from), to, length, proc,
 			func(value int16) (D, error) { return parseString(strconv.FormatInt(int64(value), 10)) },
-			func(value int16) bool { return value < 0 }, nil, clamp)
+			func(value int16) bool { return value < 0 }, nil, clamp, strict)
 	case types.T_int32:
 		return true, numericToDecimalExplicit(
-			vector.GenerateFunctionFixedTypeParameter[int32](from), to, length, proc, selectList,
+			vector.GenerateFunctionFixedTypeParameter[int32](from), to, length, proc,
 			func(value int32) (D, error) { return parseString(strconv.FormatInt(int64(value), 10)) },
-			func(value int32) bool { return value < 0 }, nil, clamp)
+			func(value int32) bool { return value < 0 }, nil, clamp, strict)
 	case types.T_int64:
 		return true, numericToDecimalExplicit(
-			vector.GenerateFunctionFixedTypeParameter[int64](from), to, length, proc, selectList,
+			vector.GenerateFunctionFixedTypeParameter[int64](from), to, length, proc,
 			func(value int64) (D, error) { return parseString(strconv.FormatInt(value, 10)) },
-			func(value int64) bool { return value < 0 }, nil, clamp)
+			func(value int64) bool { return value < 0 }, nil, clamp, strict)
 	case types.T_float32:
 		return true, numericToDecimalExplicit(
-			vector.GenerateFunctionFixedTypeParameter[float32](from), to, length, proc, selectList,
+			vector.GenerateFunctionFixedTypeParameter[float32](from), to, length, proc,
 			func(value float32) (D, error) { return fromFloat(float64(value)) },
 			func(value float32) bool { return value < 0 },
-			func(value float32) bool { return finite(float64(value)) }, clamp)
+			func(value float32) bool { return finite(float64(value)) }, clamp, strict,
+			func(value float32) bool { return warnScaleLoss(strconv.FormatFloat(float64(value), 'g', -1, 32)) })
 	case types.T_float64:
 		return true, numericToDecimalExplicit(
-			vector.GenerateFunctionFixedTypeParameter[float64](from), to, length, proc, selectList,
-			fromFloat, func(value float64) bool { return value < 0 }, finite, clamp)
+			vector.GenerateFunctionFixedTypeParameter[float64](from), to, length, proc,
+			fromFloat, func(value float64) bool { return value < 0 }, finite, clamp, strict,
+			func(value float64) bool { return warnScaleLoss(strconv.FormatFloat(value, 'g', -1, 64)) })
 	case types.T_decimal64:
 		scale := from.GetType().Scale
 		return true, numericToDecimalExplicit(
-			vector.GenerateFunctionFixedTypeParameter[types.Decimal64](from), to, length, proc, selectList,
+			vector.GenerateFunctionFixedTypeParameter[types.Decimal64](from), to, length, proc,
 			func(value types.Decimal64) (D, error) { return parseString(value.Format(scale)) },
-			func(value types.Decimal64) bool { return value.Sign() }, nil, clamp)
+			func(value types.Decimal64) bool { return value.Sign() }, nil, clamp, strict,
+			func(value types.Decimal64) bool { return warnScaleLoss(value.Format(scale)) })
 	case types.T_decimal128:
 		scale := from.GetType().Scale
 		return true, numericToDecimalExplicit(
-			vector.GenerateFunctionFixedTypeParameter[types.Decimal128](from), to, length, proc, selectList,
+			vector.GenerateFunctionFixedTypeParameter[types.Decimal128](from), to, length, proc,
 			func(value types.Decimal128) (D, error) { return parseString(value.Format(scale)) },
-			func(value types.Decimal128) bool { return value.Sign() }, nil, clamp)
+			func(value types.Decimal128) bool { return value.Sign() }, nil, clamp, strict,
+			func(value types.Decimal128) bool { return warnScaleLoss(value.Format(scale)) })
 	case types.T_decimal256:
 		scale := from.GetType().Scale
 		return true, numericToDecimalExplicit(
-			vector.GenerateFunctionFixedTypeParameter[types.Decimal256](from), to, length, proc, selectList,
+			vector.GenerateFunctionFixedTypeParameter[types.Decimal256](from), to, length, proc,
 			func(value types.Decimal256) (D, error) { return parseString(value.Format(scale)) },
-			func(value types.Decimal256) bool { return value.Sign() }, nil, clamp)
+			func(value types.Decimal256) bool { return value.Sign() }, nil, clamp, strict,
+			func(value types.Decimal256) bool { return warnScaleLoss(value.Format(scale)) })
 	default:
 		return false, nil
 	}
 }
 
 func explicitNumericToDecimal(
-	from *vector.Vector, toType types.Type, result vector.FunctionResultWrapper, length int, proc *process.Process, selectList *FunctionSelectList,
+	from *vector.Vector, toType types.Type, result vector.FunctionResultWrapper, length int, proc *process.Process, strict, assignment bool,
 ) (bool, error) {
 	switch toType.Oid {
 	case types.T_decimal64:
 		return explicitNumericToDecimalTarget(
-			from, vector.MustFunctionResult[types.Decimal64](result), length, proc, selectList,
+			from, vector.MustFunctionResult[types.Decimal64](result), length, proc,
 			func(value string) (types.Decimal64, error) {
 				return parseDecimal64CastString(value, toType.Width, toType.Scale)
 			},
@@ -285,12 +341,13 @@ func explicitNumericToDecimal(
 				}
 				return result, err
 			},
+			func(value types.Datetime) (types.Decimal64, error) { return packedDatetimeDecimal64(value, toType) },
 			func(negative bool) (types.Decimal64, error) {
 				return clampDecimal64Value(negative, toType.Width, toType.Scale)
-			})
+			}, strict, assignment)
 	case types.T_decimal128:
 		return explicitNumericToDecimalTarget(
-			from, vector.MustFunctionResult[types.Decimal128](result), length, proc, selectList,
+			from, vector.MustFunctionResult[types.Decimal128](result), length, proc,
 			func(value string) (types.Decimal128, error) {
 				return parseDecimal128CastString(value, toType.Width, toType.Scale)
 			},
@@ -302,12 +359,13 @@ func explicitNumericToDecimal(
 				}
 				return result, err
 			},
+			func(value types.Datetime) (types.Decimal128, error) { return packedDatetimeDecimal128(value, toType) },
 			func(negative bool) (types.Decimal128, error) {
 				return clampDecimal128Value(negative, toType.Width, toType.Scale)
-			})
+			}, strict, assignment)
 	case types.T_decimal256:
 		return explicitNumericToDecimalTarget(
-			from, vector.MustFunctionResult[types.Decimal256](result), length, proc, selectList,
+			from, vector.MustFunctionResult[types.Decimal256](result), length, proc,
 			func(value string) (types.Decimal256, error) {
 				return parseDecimal256CastString(value, toType.Width, toType.Scale)
 			},
@@ -319,9 +377,10 @@ func explicitNumericToDecimal(
 				}
 				return result, err
 			},
+			nil,
 			func(negative bool) (types.Decimal256, error) {
 				return clampDecimal256Value(negative, toType.Width, toType.Scale)
-			})
+			}, strict, assignment)
 	default:
 		return false, nil
 	}
@@ -329,7 +388,7 @@ func explicitNumericToDecimal(
 
 func floatToUint64Explicit[T constraints.Float](
 	from vector.FunctionParameterWrapper[T], result vector.FunctionResultWrapper,
-	length int, _ *FunctionSelectList,
+	length int,
 ) error {
 	to := vector.MustFunctionResult[uint64](result)
 	for i := uint64(0); i < uint64(length); i++ {
@@ -354,7 +413,7 @@ func floatToUint64Explicit[T constraints.Float](
 
 func floatToInt64Explicit[T constraints.Float](
 	from vector.FunctionParameterWrapper[T], result vector.FunctionResultWrapper,
-	length int, _ *FunctionSelectList,
+	length int,
 ) error {
 	to := vector.MustFunctionResult[int64](result)
 	for i := uint64(0); i < uint64(length); i++ {
@@ -398,45 +457,9 @@ func explicitFloatToInt64(value float64) (int64, error) {
 	return int64(rounded), nil
 }
 
-func preparedFloatToUint64(input string) (uint64, error) {
-	value, err := strconv.ParseFloat(input, 64)
-	if err != nil {
-		return 0, err
-	}
-	return explicitFloatToUint64(value)
-}
-
-func preparedFloatToInt64(input string) (int64, error) {
-	value, err := strconv.ParseFloat(input, 64)
-	if err != nil {
-		return 0, err
-	}
-	return explicitFloatToInt64(value)
-}
-
-func isPreparedNumericCastOutOfRange(err error) bool {
-	return moerr.IsMoErrCode(err, moerr.ErrOutOfRange) || errors.Is(err, strconv.ErrRange)
-}
-
-func preparedDecimalToUint64(input string) (uint64, error) {
-	rounded, err := roundPreparedDecimalIntegerString(input)
-	if err != nil {
-		return 0, err
-	}
-	return explicitUint64FromIntegerString(rounded)
-}
-
-func preparedDecimalToInt64(input string) (int64, error) {
-	rounded, err := roundPreparedDecimalIntegerString(input)
-	if err != nil {
-		return 0, err
-	}
-	return decimalInt64Explicit(rounded)
-}
-
 func decimalToUint64Explicit[T types.FixedSizeTExceptStrType](
 	from vector.FunctionParameterWrapper[T], result vector.FunctionResultWrapper,
-	length int, _ *FunctionSelectList, roundToIntegerString func(T) string,
+	length int, roundToIntegerString func(T) string,
 ) error {
 	to := vector.MustFunctionResult[uint64](result)
 	for i := uint64(0); i < uint64(length); i++ {
@@ -461,7 +484,7 @@ func decimalToUint64Explicit[T types.FixedSizeTExceptStrType](
 
 func decimalToInt64Explicit[T types.FixedSizeTExceptStrType](
 	from vector.FunctionParameterWrapper[T], result vector.FunctionResultWrapper,
-	length int, _ *FunctionSelectList, roundToIntegerString func(T) string,
+	length int, roundToIntegerString func(T) string,
 ) error {
 	to := vector.MustFunctionResult[int64](result)
 	for i := uint64(0); i < uint64(length); i++ {
@@ -509,6 +532,7 @@ var supportedTypeCast = map[types.T][]types.T{
 		types.T_int8, types.T_int16, types.T_int32, types.T_int64,
 		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
 		types.T_float32, types.T_float64,
+		types.T_decimal64, types.T_decimal128, types.T_decimal256,
 		types.T_year,
 		types.T_char, types.T_varchar, types.T_blob, types.T_text,
 		types.T_binary, types.T_varbinary,
@@ -646,7 +670,8 @@ var supportedTypeCast = map[types.T][]types.T{
 	},
 
 	types.T_date: {
-		types.T_int32, types.T_int64,
+		types.T_bool, types.T_float64,
+		types.T_int32, types.T_int64, types.T_uint64,
 		types.T_decimal64, types.T_decimal128,
 		types.T_date, types.T_datetime,
 		types.T_time, types.T_timestamp, types.T_year,
@@ -655,7 +680,8 @@ var supportedTypeCast = map[types.T][]types.T{
 	},
 
 	types.T_datetime: {
-		types.T_int32, types.T_int64,
+		types.T_bool, types.T_float64,
+		types.T_int32, types.T_int64, types.T_uint64,
 		types.T_date, types.T_datetime,
 		types.T_time, types.T_timestamp, types.T_year,
 		types.T_decimal64, types.T_decimal128, types.T_decimal256,
@@ -664,7 +690,8 @@ var supportedTypeCast = map[types.T][]types.T{
 	},
 
 	types.T_timestamp: {
-		types.T_int32, types.T_int64,
+		types.T_bool, types.T_float64,
+		types.T_int32, types.T_int64, types.T_uint64,
 		types.T_date, types.T_datetime, types.T_time,
 		types.T_timestamp, types.T_year,
 		types.T_decimal64, types.T_decimal128, types.T_decimal256,
@@ -673,6 +700,7 @@ var supportedTypeCast = map[types.T][]types.T{
 	},
 
 	types.T_time: {
+		types.T_bool, types.T_float64,
 		types.T_date, types.T_datetime,
 		types.T_time,
 		types.T_int8, types.T_int16, types.T_int32, types.T_int64,
@@ -684,6 +712,7 @@ var supportedTypeCast = map[types.T][]types.T{
 	},
 
 	types.T_decimal64: {
+		types.T_bool,
 		types.T_bit,
 		types.T_float32, types.T_float64,
 		types.T_int8, types.T_int16, types.T_int32, types.T_int64,
@@ -696,6 +725,7 @@ var supportedTypeCast = map[types.T][]types.T{
 	},
 
 	types.T_decimal128: {
+		types.T_bool,
 		types.T_bit,
 		types.T_float32, types.T_float64,
 		types.T_int8, types.T_int16, types.T_int32, types.T_int64,
@@ -708,6 +738,7 @@ var supportedTypeCast = map[types.T][]types.T{
 	},
 
 	types.T_decimal256: {
+		types.T_bool,
 		types.T_bit,
 		types.T_int8, types.T_int16, types.T_int32, types.T_int64,
 		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
@@ -864,6 +895,7 @@ var supportedTypeCast = map[types.T][]types.T{
 
 	types.T_enum: {
 		types.T_enum,
+		types.T_bool,
 		types.T_int8, types.T_int16, types.T_int32, types.T_int64,
 		types.T_uint16, types.T_uint8, types.T_uint32, types.T_uint64, types.T_uint128,
 		types.T_float32, types.T_float64,
@@ -976,8 +1008,8 @@ func (m castMode) reportsStringTruncationWarning() bool {
 	return m == castModeAssignment || m == castModeAssignmentIgnore
 }
 
-func NewCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return newCast(parameters, result, proc, length, selectList, castModeNormal, false)
+func NewCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	return newCast(parameters, result, proc, length, castModeNormal, false)
 }
 
 // NewComparisonCast canonicalizes representation-only CHAR padding for direct
@@ -985,36 +1017,36 @@ func NewCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 // and explicit casts: PAD_CHAR_TO_FULL_LENGTH makes that padding observable to
 // SQL expressions, including CAST(CHAR AS VARCHAR), while comparisons still use
 // PAD SPACE semantics.
-func NewComparisonCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return newCast(parameters, result, proc, length, selectList, castModeComparison, false)
+func NewComparisonCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	return newCast(parameters, result, proc, length, castModeComparison, false)
 }
 
 // NewSetOperationCast canonicalizes physical equality keys without changing the
 // projected row. CHAR targets keep the common set-operation width; promoted
 // VARCHAR/TEXT keys discard representation-only trailing padding.
-func NewSetOperationCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return newCast(parameters, result, proc, length, selectList, castModeSetOperation, false)
+func NewSetOperationCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	return newCast(parameters, result, proc, length, castModeSetOperation, false)
 }
 
-func NewStrictCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return newCast(parameters, result, proc, length, selectList, castModeStrictStringWidth, false)
+func NewStrictCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	return newCast(parameters, result, proc, length, castModeStrictStringWidth, false)
 }
 
 // NewAssignCast is used by DML assignment paths (INSERT/UPDATE projection) for
 // SQL-mode-sensitive targets. It applies strict/non-strict behavior at runtime
 // for width-constrained strings, YEAR values, and TIME column boundaries. For
 // CHAR/VARCHAR only, excess trailing spaces are accepted in strict mode too;
-// TEXT/BLOB family limits count every assigned byte, including spaces.
-func NewAssignCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+// BINARY/VARBINARY and TEXT/BLOB limits count every assigned byte, including spaces.
+func NewAssignCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	mode := castModeAssignment
 	if isStrictSqlMode(proc) {
 		mode = castModeStrictStringWidth
 	}
-	return newCast(parameters, result, proc, length, selectList, mode, true)
+	return newCast(parameters, result, proc, length, mode, true)
 }
 
-func NewAssignIgnoreCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return newCast(parameters, result, proc, length, selectList, castModeAssignmentIgnore, true)
+func NewAssignIgnoreCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	return newCast(parameters, result, proc, length, castModeAssignmentIgnore, true)
 }
 
 // isStrictSqlMode reports whether the session sql_mode contains a strict flag
@@ -1054,6 +1086,13 @@ func isStrictSqlMode(proc *process.Process) bool {
 	return true
 }
 
+// StrictSqlModeForAssignment lets the planner defer only adjustment-eligible
+// literal writes to the runtime assignment cast, which owns SQL mode and row
+// warning diagnostics.
+func StrictSqlModeForAssignment(proc *process.Process) bool {
+	return isStrictSqlMode(proc)
+}
+
 func sqlModeIsStrict(mode string) bool {
 	for token := range strings.SplitSeq(mode, ",") {
 		switch strings.ToUpper(strings.TrimSpace(token)) {
@@ -1064,17 +1103,8 @@ func sqlModeIsStrict(mode string) bool {
 	return false
 }
 
-func NewExplicitCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return newCast(parameters, result, proc, length, selectList, castModeExplicit, false)
-}
-
-func newCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList, mode castMode, allowTrailingSpaceTrim bool) error {
-	err := newCastWithoutMediumIntBounds(parameters, result, proc, length, selectList, mode, allowTrailingSpaceTrim)
-	if err != nil || !mode.isAssignment() || len(parameters) < 2 || !parameters[1].GetType().IsMediumInt() {
-		return err
-	}
-	return enforceMediumIntAssignmentBounds(
-		proc, *parameters[1].GetType(), result.GetResultVector(), length, selectList, mode)
+func NewExplicitCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	return newCast(parameters, result, proc, length, castModeExplicit, false)
 }
 
 func enforceMediumIntAssignmentBounds(
@@ -1082,7 +1112,6 @@ func enforceMediumIntAssignmentBounds(
 	targetType types.Type,
 	result *vector.Vector,
 	length int,
-	selectList *FunctionSelectList,
 	mode castMode,
 ) error {
 	min, max, ok := targetType.MediumIntBounds()
@@ -1099,8 +1128,7 @@ func enforceMediumIntAssignmentBounds(
 	if targetType.Oid == types.T_int32 {
 		values := vector.MustFixedColWithTypeCheck[int32](result)
 		for row := 0; row < length; row++ {
-			if result.IsNull(uint64(row)) ||
-				(selectList != nil && !selectList.ShouldEvalAllRow() && selectList.Contains(uint64(row))) {
+			if result.IsNull(uint64(row)) {
 				continue
 			}
 			value := int64(values[row])
@@ -1108,22 +1136,21 @@ func enforceMediumIntAssignmentBounds(
 				continue
 			}
 			if strict {
-				return moerr.NewOutOfRangef(ctx, "mediumint", "value '%d'", value)
+				return moerr.NewOutOfRangef(ctx, mediumIntAssignmentTypeName(targetType), "value '%d'", value)
 			}
 			if value < min {
 				values[row] = int32(min)
 			} else {
 				values[row] = int32(max)
 			}
-			appendMediumIntRangeWarning(proc, row)
+			appendIntegerAssignmentRangeWarning(proc, targetType, uint64(row))
 		}
 		return nil
 	}
 
 	values := vector.MustFixedColWithTypeCheck[uint32](result)
 	for row := 0; row < length; row++ {
-		if result.IsNull(uint64(row)) ||
-			(selectList != nil && !selectList.ShouldEvalAllRow() && selectList.Contains(uint64(row))) {
+		if result.IsNull(uint64(row)) {
 			continue
 		}
 		value := uint64(values[row])
@@ -1131,25 +1158,15 @@ func enforceMediumIntAssignmentBounds(
 			continue
 		}
 		if strict {
-			return moerr.NewOutOfRangef(ctx, "mediumint unsigned", "value '%d'", value)
+			return moerr.NewOutOfRangef(ctx, mediumIntAssignmentTypeName(targetType), "value '%d'", value)
 		}
 		values[row] = uint32(max)
-		appendMediumIntRangeWarning(proc, row)
+		appendIntegerAssignmentRangeWarning(proc, targetType, uint64(row))
 	}
 	return nil
 }
 
-func appendMediumIntRangeWarning(proc *process.Process, row int) {
-	if proc == nil {
-		return
-	}
-	if appender, ok := proc.GetWarningSink().(warningDiagnosticAppender); ok {
-		appender.AppendWarningDiagnostic(moerr.ER_WARN_DATA_OUT_OF_RANGE,
-			fmt.Sprintf("Out of range value for column 'mediumint' at row %d", row+1))
-	}
-}
-
-func newCastWithoutMediumIntBounds(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList, mode castMode, allowTrailingSpaceTrim bool) error {
+func newCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, mode castMode, allowTrailingSpaceTrim bool) error {
 	var err error
 	execProc := proc
 	// Cast Parameter1 as Type Parameter2
@@ -1158,241 +1175,405 @@ func newCastWithoutMediumIntBounds(parameters []*vector.Vector, result vector.Fu
 	if mode == castModeExplicit && toType.Oid == types.T_date {
 		switch fromType.Oid {
 		case types.T_date:
-			return DateToDate(parameters, result, proc, length, selectList)
+			return DateToDate(parameters, result, proc, length)
 		case types.T_datetime:
-			return DatetimeToDate(parameters, result, proc, length, selectList)
+			return DatetimeToDate(parameters, result, proc, length)
 		}
 	}
 	from := parameters[0]
+	if mode == castModeExplicit && toType.IsDecimal() &&
+		proc != nil && proc.IsDMLStatement() && IsBinaryCharacterType(*fromType) {
+		// A radix CAST in a write must check its own precision before a
+		// projection can erase the bytes and expose a wrapped coefficient.
+		mode = castModeAssignment
+		if explicitCastMustErrorOnStrictDML(proc) {
+			mode = castModeStrictStringWidth
+		}
+	}
+	// Low-precision float types (bf16/float16/float8/float4) bridge through float32.
+	// Route them ahead of the integer/decimal fast-paths below so a low-precision
+	// source or target is never misdispatched into a specialization that lacks it.
+	if isLowPrecFloat(toType.Oid) {
+		if fromType.Oid == types.T_any {
+			return scalarNullToOthers(proc.Ctx, *toType, result, length)
+		}
+		// typeswitch:partial only the sources that convert to a number through DOUBLE
+		switch fromType.Oid {
+		case types.T_json, types.T_year, types.T_enum:
+			// converted as they are to DOUBLE, then rounded to the type
+			f64 := types.T_float64.ToType()
+			tmp := vector.NewFunctionResultWrapper(f64, proc.Mp())
+			defer tmp.Free()
+			if err := tmp.PreExtendAndReset(length); err != nil {
+				return err
+			}
+			target := vector.NewConstNull(f64, length, proc.Mp())
+			defer target.Free(proc.Mp())
+			if err := newCast([]*vector.Vector{from, target}, tmp, proc, length, mode, allowTrailingSpaceTrim); err != nil {
+				return err
+			}
+			return castToLowPrecFloat([]*vector.Vector{tmp.GetResultVector(), parameters[1]}, *toType, result, proc, length, mode)
+		}
+		return castToLowPrecFloat(parameters, *toType, result, proc, length, mode)
+	}
+	if isLowPrecFloat(fromType.Oid) {
+		// widen to float32 and cast it as a float32 value, so every float32 rule of this
+		// cast mode (explicit, assignment, decimal) applies
+		tmp := vector.NewVec(types.T_float32.ToType(), proc.Mp())
+		defer tmp.Free(proc.Mp())
+		if err := materializeLowPrecAsFloat32(proc.Ctx, from, tmp, length, proc.Mp()); err != nil {
+			return err
+		}
+		return newCast([]*vector.Vector{tmp, parameters[1]}, result, proc, length, mode, allowTrailingSpaceTrim)
+	}
+	// vecf8/vecf4 cells are block-scaled, not typed element arrays; route them before
+	// the generic array paths, which decode fixed-size elements. A NULL literal (T_any)
+	// still reaches scalarNullToOthers below.
+	if toType.Oid.IsBlockScaledArray() && fromType.Oid != types.T_any {
+		return castToBlockScaled(proc, from, *toType, result, length)
+	}
+	if fromType.Oid.IsBlockScaledArray() {
+		return blockScaledToOthers(proc, from, *toType, result, length)
+	}
+	if mode == castModeExplicit && (toType.Oid == types.T_int64 || toType.Oid == types.T_uint64) {
+		switch fromType.Oid {
+		case types.T_date, types.T_datetime, types.T_timestamp, types.T_time:
+			if toType.Oid == types.T_uint64 {
+				return explicitTemporalIntegerCast[uint64](parameters, result, proc, length, false)
+			}
+			return explicitTemporalIntegerCast[int64](parameters, result, proc, length, false)
+		}
+	}
+	if mode.isAssignment() && fromType.Oid == types.T_datetime && toType.Oid == types.T_date {
+		return datetimeToDateAssignment(proc, vector.GenerateFunctionFixedTypeParameter[types.Datetime](from),
+			vector.MustFunctionResult[types.Date](result), length, mode)
+	}
+	if (mode == castModeAssignment || mode == castModeAssignmentIgnore) &&
+		(isStorageIntegerOid(fromType.Oid) || fromType.Oid == types.T_bit) && isStorageIntegerOid(toType.Oid) {
+		return clampIntegerAssignmentSource(proc, from, toType.Oid, result, length)
+	}
 	if mode.isAssignment() && toType.Oid.IsInteger() {
+		// typeswitch:partial low-precision and vecf8/vecf4 sources return above
 		switch fromType.Oid {
 		case types.T_float32:
-			return floatToIntegerAssignment(proc.Ctx, vector.GenerateFunctionFixedTypeParameter[float32](from), toType.Oid, result, length, selectList)
+			return floatToIntegerAssignment(proc, vector.GenerateFunctionFixedTypeParameter[float32](from), toType.Oid, result, length, mode)
 		case types.T_float64:
-			return floatToIntegerAssignment(proc.Ctx, vector.GenerateFunctionFixedTypeParameter[float64](from), toType.Oid, result, length, selectList)
-		}
-	}
-	if mode.isAssignment() && toType.Oid.IsUnsignedInt() {
-		switch fromType.Oid {
+			return floatToIntegerAssignment(proc, vector.GenerateFunctionFixedTypeParameter[float64](from), toType.Oid, result, length, mode)
 		case types.T_decimal64:
-			return decimalToUnsignedAssignment(proc.Ctx, vector.GenerateFunctionFixedTypeParameter[types.Decimal64](from), toType.Oid, result, length, selectList, decimal64RoundedIntegerString)
+			return decimalToIntegerAssignment(proc, vector.GenerateFunctionFixedTypeParameter[types.Decimal64](from), toType.Oid, result, length, mode, decimal64RoundedIntegerString)
 		case types.T_decimal128:
-			return decimalToUnsignedAssignment(proc.Ctx, vector.GenerateFunctionFixedTypeParameter[types.Decimal128](from), toType.Oid, result, length, selectList, decimal128RoundedIntegerString)
+			return decimalToIntegerAssignment(proc, vector.GenerateFunctionFixedTypeParameter[types.Decimal128](from), toType.Oid, result, length, mode, decimal128RoundedIntegerString)
 		case types.T_decimal256:
-			return decimalToUnsignedAssignment(proc.Ctx, vector.GenerateFunctionFixedTypeParameter[types.Decimal256](from), toType.Oid, result, length, selectList, decimal256RoundedIntegerString)
+			return decimalToIntegerAssignment(proc, vector.GenerateFunctionFixedTypeParameter[types.Decimal256](from), toType.Oid, result, length, mode, decimal256RoundedIntegerString)
 		}
 	}
-	if mode == castModeExplicit && toType.IsDecimal() && fromType.IsNumeric() {
-		if handled, err := explicitNumericToDecimal(from, *toType, result, length, proc, selectList); handled {
+	if mode.isAssignment() && canWidenDecimalDomain(*fromType, *toType) && decimalBatchFitsDeclaredPrecision(from, length) {
+		mode = castModeNormal
+	}
+	if toType.IsDecimal() &&
+		(mode == castModeExplicit ||
+			(mode.isAssignment() && (fromType.IsNumeric() || fromType.Oid == types.T_bool))) {
+		if handled, err := explicitNumericToDecimal(from, *toType, result, length, proc, mode == castModeStrictStringWidth, mode.isAssignment()); handled {
 			return err
 		}
 	}
 	if mode == castModeExplicit && toType.Oid == types.T_uint64 {
+		// typeswitch:partial low-precision and vecf8/vecf4 sources return above
 		switch fromType.Oid {
 		case types.T_int8:
-			return signedToUint64Explicit(vector.GenerateFunctionFixedTypeParameter[int8](from), result, length, selectList)
+			return signedToUint64Explicit(vector.GenerateFunctionFixedTypeParameter[int8](from), result, length)
 		case types.T_int16:
-			return signedToUint64Explicit(vector.GenerateFunctionFixedTypeParameter[int16](from), result, length, selectList)
+			return signedToUint64Explicit(vector.GenerateFunctionFixedTypeParameter[int16](from), result, length)
 		case types.T_int32:
-			return signedToUint64Explicit(vector.GenerateFunctionFixedTypeParameter[int32](from), result, length, selectList)
+			return signedToUint64Explicit(vector.GenerateFunctionFixedTypeParameter[int32](from), result, length)
 		case types.T_int64:
-			return signedToUint64Explicit(vector.GenerateFunctionFixedTypeParameter[int64](from), result, length, selectList)
+			return signedToUint64Explicit(vector.GenerateFunctionFixedTypeParameter[int64](from), result, length)
 		case types.T_float32:
-			return floatToUint64Explicit(vector.GenerateFunctionFixedTypeParameter[float32](from), result, length, selectList)
+			return floatToUint64Explicit(vector.GenerateFunctionFixedTypeParameter[float32](from), result, length)
 		case types.T_float64:
-			return floatToUint64Explicit(vector.GenerateFunctionFixedTypeParameter[float64](from), result, length, selectList)
+			return floatToUint64Explicit(vector.GenerateFunctionFixedTypeParameter[float64](from), result, length)
 		case types.T_decimal64:
-			return decimalToUint64Explicit(vector.GenerateFunctionFixedTypeParameter[types.Decimal64](from), result, length, selectList,
+			return decimalToUint64Explicit(vector.GenerateFunctionFixedTypeParameter[types.Decimal64](from), result, length,
 				func(v types.Decimal64) string { return decimal64RoundedIntegerString(v, fromType.Scale) })
 		case types.T_decimal128:
-			return decimalToUint64Explicit(vector.GenerateFunctionFixedTypeParameter[types.Decimal128](from), result, length, selectList,
+			return decimalToUint64Explicit(vector.GenerateFunctionFixedTypeParameter[types.Decimal128](from), result, length,
 				func(v types.Decimal128) string { return decimal128RoundedIntegerString(v, fromType.Scale) })
 		case types.T_decimal256:
-			return decimalToUint64Explicit(vector.GenerateFunctionFixedTypeParameter[types.Decimal256](from), result, length, selectList,
+			return decimalToUint64Explicit(vector.GenerateFunctionFixedTypeParameter[types.Decimal256](from), result, length,
 				func(v types.Decimal256) string { return decimal256RoundedIntegerString(v, fromType.Scale) })
 		}
 	}
 	if mode == castModeExplicit && toType.Oid == types.T_int64 {
+		// typeswitch:partial low-precision and vecf8/vecf4 sources return above
 		switch fromType.Oid {
 		case types.T_uint8:
-			return unsignedToInt64Explicit(vector.GenerateFunctionFixedTypeParameter[uint8](from), result, length, selectList)
+			return unsignedToInt64Explicit(vector.GenerateFunctionFixedTypeParameter[uint8](from), result, length)
 		case types.T_uint16:
-			return unsignedToInt64Explicit(vector.GenerateFunctionFixedTypeParameter[uint16](from), result, length, selectList)
+			return unsignedToInt64Explicit(vector.GenerateFunctionFixedTypeParameter[uint16](from), result, length)
 		case types.T_uint32:
-			return unsignedToInt64Explicit(vector.GenerateFunctionFixedTypeParameter[uint32](from), result, length, selectList)
+			return unsignedToInt64Explicit(vector.GenerateFunctionFixedTypeParameter[uint32](from), result, length)
 		case types.T_uint64:
-			return unsignedToInt64Explicit(vector.GenerateFunctionFixedTypeParameter[uint64](from), result, length, selectList)
+			return unsignedToInt64Explicit(vector.GenerateFunctionFixedTypeParameter[uint64](from), result, length)
 		case types.T_float32:
-			return floatToInt64Explicit(vector.GenerateFunctionFixedTypeParameter[float32](from), result, length, selectList)
+			return floatToInt64Explicit(vector.GenerateFunctionFixedTypeParameter[float32](from), result, length)
 		case types.T_float64:
-			return floatToInt64Explicit(vector.GenerateFunctionFixedTypeParameter[float64](from), result, length, selectList)
+			return floatToInt64Explicit(vector.GenerateFunctionFixedTypeParameter[float64](from), result, length)
 		case types.T_decimal64:
-			return decimalToInt64Explicit(vector.GenerateFunctionFixedTypeParameter[types.Decimal64](from), result, length, selectList,
+			return decimalToInt64Explicit(vector.GenerateFunctionFixedTypeParameter[types.Decimal64](from), result, length,
 				func(v types.Decimal64) string { return decimal64RoundedIntegerString(v, fromType.Scale) })
 		case types.T_decimal128:
-			return decimalToInt64Explicit(vector.GenerateFunctionFixedTypeParameter[types.Decimal128](from), result, length, selectList,
+			return decimalToInt64Explicit(vector.GenerateFunctionFixedTypeParameter[types.Decimal128](from), result, length,
 				func(v types.Decimal128) string { return decimal128RoundedIntegerString(v, fromType.Scale) })
 		case types.T_decimal256:
-			return decimalToInt64Explicit(vector.GenerateFunctionFixedTypeParameter[types.Decimal256](from), result, length, selectList,
+			return decimalToInt64Explicit(vector.GenerateFunctionFixedTypeParameter[types.Decimal256](from), result, length,
 				func(v types.Decimal256) string { return decimal256RoundedIntegerString(v, fromType.Scale) })
 		}
 	}
 	strictStringWidth := mode.strictStringWidth()
 	if toType.Oid == types.T_json {
-		return castToJSON(from, result, proc, length, selectList)
+		return castToJSON(from, result, proc, length)
 	}
 	reportDataTooLong := allowTrailingSpaceTrim &&
 		(proc == nil || proc.Ctx == nil || proc.Ctx.Value(defines.AlterCopyOpt{}) == nil)
 	if toType.Oid == types.T_decimal256 {
-		return castToDecimal256(proc, from, *toType, result, length, selectList, mode)
+		return castToDecimal256(proc, from, *toType, result, length, mode)
 	}
+	if isTemporalContextSource(fromType.Oid) && (toType.Oid == types.T_bool || toType.Oid == types.T_float64) {
+		return castTemporalContext(parameters, result, proc, length)
+	}
+	// typeswitch:partial low-precision and vecf8/vecf4 sources return above
 	switch fromType.Oid {
 	case types.T_any: // scalar null
-		err = scalarNullToOthers(proc.Ctx, *toType, result, length, selectList)
+		err = scalarNullToOthers(proc.Ctx, *toType, result, length)
 	case types.T_bool:
 		s := vector.GenerateFunctionFixedTypeParameter[bool](from)
-		err = boolToOthers(execProc.Ctx, s, *toType, result, length, selectList, strictStringWidth, reportDataTooLong)
+		err = boolToOthers(execProc.Ctx, s, *toType, result, length, strictStringWidth, reportDataTooLong)
 	case types.T_bit:
 		s := vector.GenerateFunctionFixedTypeParameter[uint64](from)
-		err = bitToOthers(execProc, s, *toType, result, length, selectList, mode, strictStringWidth, reportDataTooLong)
+		err = bitToOthers(execProc, s, *toType, result, length, mode, strictStringWidth, reportDataTooLong)
 	case types.T_int8:
 		s := vector.GenerateFunctionFixedTypeParameter[int8](from)
-		err = int8ToOthers(execProc, s, *toType, result, length, selectList, mode, strictStringWidth, reportDataTooLong)
+		err = int8ToOthers(execProc, s, *toType, result, length, mode, strictStringWidth, reportDataTooLong)
 	case types.T_int16:
 		s := vector.GenerateFunctionFixedTypeParameter[int16](from)
-		err = int16ToOthers(execProc, s, *toType, result, length, selectList, mode, strictStringWidth, reportDataTooLong)
+		err = int16ToOthers(execProc, s, *toType, result, length, mode, strictStringWidth, reportDataTooLong)
 	case types.T_int32:
 		s := vector.GenerateFunctionFixedTypeParameter[int32](from)
-		err = int32ToOthers(execProc, s, *toType, result, length, selectList, mode, strictStringWidth, reportDataTooLong)
+		err = int32ToOthers(execProc, s, *toType, result, length, mode, strictStringWidth, reportDataTooLong)
 	case types.T_int64:
 		s := vector.GenerateFunctionFixedTypeParameter[int64](from)
-		err = int64ToOthers(execProc, s, *toType, result, length, selectList, mode, strictStringWidth, reportDataTooLong)
+		err = int64ToOthers(execProc, s, *toType, result, length, mode, strictStringWidth, reportDataTooLong)
 	case types.T_uint8:
 		s := vector.GenerateFunctionFixedTypeParameter[uint8](from)
-		err = uint8ToOthers(execProc, s, *toType, result, length, selectList, mode, strictStringWidth, reportDataTooLong)
+		err = uint8ToOthers(execProc, s, *toType, result, length, mode, strictStringWidth, reportDataTooLong)
 	case types.T_uint16:
 		s := vector.GenerateFunctionFixedTypeParameter[uint16](from)
-		err = uint16ToOthers(execProc, s, *toType, result, length, selectList, mode, strictStringWidth, reportDataTooLong)
+		err = uint16ToOthers(execProc, s, *toType, result, length, mode, strictStringWidth, reportDataTooLong)
 	case types.T_uint32:
 		s := vector.GenerateFunctionFixedTypeParameter[uint32](from)
-		err = uint32ToOthers(execProc, s, *toType, result, length, selectList, mode, strictStringWidth, reportDataTooLong)
+		err = uint32ToOthers(execProc, s, *toType, result, length, mode, strictStringWidth, reportDataTooLong)
 	case types.T_uint64:
 		s := vector.GenerateFunctionFixedTypeParameter[uint64](from)
-		err = uint64ToOthers(execProc, s, *toType, result, length, selectList, mode, strictStringWidth, reportDataTooLong)
+		err = uint64ToOthers(execProc, s, *toType, result, length, mode, strictStringWidth, reportDataTooLong)
 	case types.T_float32:
 		s := vector.GenerateFunctionFixedTypeParameter[float32](from)
-		err = float32ToOthers(execProc, s, *toType, result, length, selectList, strictStringWidth, reportDataTooLong)
+		err = float32ToOthers(execProc, s, *toType, result, length, strictStringWidth, reportDataTooLong)
 	case types.T_float64:
 		s := vector.GenerateFunctionFixedTypeParameter[float64](from)
-		err = float64ToOthers(execProc, s, *toType, result, length, selectList, strictStringWidth, reportDataTooLong)
+		err = float64ToOthers(execProc, s, *toType, result, length, strictStringWidth, reportDataTooLong)
 	case types.T_decimal64:
-		s := vector.GenerateFunctionFixedTypeParameter[types.Decimal64](from)
-		err = decimal64ToOthers(execProc, s, *toType, result, length, selectList, mode, strictStringWidth, reportDataTooLong)
+		var s vector.FunctionParameterWrapper[types.Decimal64]
+		if toType.Oid == types.T_decimal64 || toType.Oid == types.T_decimal128 {
+			result.UseOptFunctionParamFrame(1)
+			s = vector.OptGetParamFromWrapper[types.Decimal64](result, 0, from)
+		} else {
+			s = vector.GenerateFunctionFixedTypeParameter[types.Decimal64](from)
+		}
+		err = decimal64ToOthers(execProc, s, *toType, result, length, mode, strictStringWidth, reportDataTooLong)
 	case types.T_decimal128:
-		s := vector.GenerateFunctionFixedTypeParameter[types.Decimal128](from)
-		err = decimal128ToOthers(execProc, s, *toType, result, length, selectList, mode, strictStringWidth, reportDataTooLong)
+		if toType.Oid == types.T_decimal64 {
+			s := vector.GenerateFunctionFixedTypeParameter[types.Decimal128](from)
+			rs := vector.MustFunctionResult[types.Decimal64](result)
+			if length > 1 && from.IsConst() {
+				return decimal128ConstToDecimal64(execProc.Ctx, s, rs, length)
+			}
+			return decimal128ToDecimal64(execProc.Ctx, s, rs, length)
+		}
+		var s vector.FunctionParameterWrapper[types.Decimal128]
+		if toType.Oid == types.T_decimal128 {
+			result.UseOptFunctionParamFrame(1)
+			s = vector.OptGetParamFromWrapper[types.Decimal128](result, 0, from)
+		} else {
+			s = vector.GenerateFunctionFixedTypeParameter[types.Decimal128](from)
+		}
+		err = decimal128ToOthers(execProc, s, *toType, result, length, mode, strictStringWidth, reportDataTooLong)
 	case types.T_decimal256:
 		s := vector.GenerateFunctionFixedTypeParameter[types.Decimal256](from)
-		err = decimal256ToOthersWithProc(execProc, s, *toType, result, length, selectList, mode, strictStringWidth, reportDataTooLong)
+		err = decimal256ToOthersWithProc(execProc, s, *toType, result, length, mode, strictStringWidth, reportDataTooLong)
 	case types.T_date:
 		s := vector.GenerateFunctionFixedTypeParameter[types.Date](from)
-		err = dateToOthers(execProc, s, *toType, result, length, selectList, strictStringWidth, reportDataTooLong)
+		err = dateToOthers(execProc, s, *toType, result, length, strictStringWidth, reportDataTooLong)
 	case types.T_datetime:
 		s := vector.GenerateFunctionFixedTypeParameter[types.Datetime](from)
-		err = datetimeToOthers(execProc, s, *toType, result, length, selectList, strictStringWidth, reportDataTooLong)
+		err = datetimeToOthers(execProc, s, *toType, result, length, strictStringWidth, reportDataTooLong)
 	case types.T_time:
 		s := vector.GenerateFunctionFixedTypeParameter[types.Time](from)
-		err = timeToOthers(execProc, s, *toType, result, length, selectList, mode, strictStringWidth, reportDataTooLong)
+		err = timeToOthers(execProc, s, *toType, result, length, mode, strictStringWidth, reportDataTooLong)
 	case types.T_timestamp:
 		s := vector.GenerateFunctionFixedTypeParameter[types.Timestamp](from)
-		err = timestampToOthers(execProc, s, *toType, result, length, selectList, strictStringWidth, reportDataTooLong)
+		err = timestampToOthers(execProc, s, *toType, result, length, strictStringWidth, reportDataTooLong)
 	case types.T_year:
 		s := vector.GenerateFunctionFixedTypeParameter[types.MoYear](from)
-		err = yearToOthers(execProc, s, *toType, result, length, selectList, strictStringWidth, reportDataTooLong)
+		err = yearToOthers(execProc, s, *toType, result, length, strictStringWidth, reportDataTooLong)
 	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary, types.T_blob, types.T_text, types.T_datalink, types.T_geometry, types.T_geometry32:
 		s := vector.GenerateFunctionStrParameter(from)
-		err = strTypeToOthers(execProc, s, *toType, result, length, selectList, mode, allowTrailingSpaceTrim, reportDataTooLong)
+		err = strTypeToOthers(execProc, s, *toType, result, length, mode, allowTrailingSpaceTrim, reportDataTooLong)
+		if !result.ArgumentIsBin(0) || IsBinaryCharacterType(*fromType) {
+			return err
+		}
 	case types.T_array_float32, types.T_array_float64, types.T_array_bf16, types.T_array_float16, types.T_array_int8, types.T_array_uint8:
 		//NOTE: Don't mix T_array and T_varchar.
 		// T_varchar will have "[1,2,3]" string
 		// T_array will have "@@@#@!#@!@#!" binary.
 		s := vector.GenerateFunctionStrParameter(from)
-		err = arrayTypeToOthers(proc, s, *toType, result, length, selectList)
+		err = arrayTypeToOthers(proc, s, *toType, result, length)
 	case types.T_uuid:
 		s := vector.GenerateFunctionFixedTypeParameter[types.Uuid](from)
-		err = uuidToOthers(execProc.Ctx, s, *toType, result, length, selectList, strictStringWidth, reportDataTooLong)
+		err = uuidToOthers(execProc.Ctx, s, *toType, result, length, strictStringWidth, reportDataTooLong)
 	case types.T_TS:
 		s := vector.GenerateFunctionFixedTypeParameter[types.TS](from)
-		err = tsToOthers(execProc, s, *toType, result, length, selectList, strictStringWidth, reportDataTooLong)
+		err = tsToOthers(execProc, s, *toType, result, length, strictStringWidth, reportDataTooLong)
 	case types.T_Rowid:
 		s := vector.GenerateFunctionFixedTypeParameter[types.Rowid](from)
-		err = rowidToOthers(proc.Ctx, s, *toType, result, length, selectList)
+		err = rowidToOthers(proc.Ctx, s, *toType, result, length)
 	case types.T_Blockid:
 		s := vector.GenerateFunctionFixedTypeParameter[types.Blockid](from)
-		err = blockidToOthers(proc.Ctx, s, *toType, result, length, selectList)
+		err = blockidToOthers(proc.Ctx, s, *toType, result, length)
 	case types.T_json:
 		s := vector.GenerateFunctionStrParameter(from)
-		err = jsonToOthers(execProc, execProc.Ctx, s, *toType, result, length, selectList,
+		err = jsonToOthers(execProc, execProc.Ctx, s, *toType, result, length,
 			strictStringWidth, allowTrailingSpaceTrim, mode.isAssignment(), mode == castModeExplicit, reportDataTooLong)
 	case types.T_enum:
 		s := vector.GenerateFunctionFixedTypeParameter[types.Enum](from)
-		err = enumToOthers(execProc.Ctx, s, *toType, result, length, selectList, strictStringWidth, reportDataTooLong)
+		if toType.Oid == types.T_bool && !MySQLConditionalBooleanContractsFromProcess(proc) {
+			// D11 execution boundary: base had no ENUM -> BOOL cast at all, so
+			// a native-mode session can never legitimately resolve this pair
+			// (the bind gate rejects it). Fail closed with the typed error if a
+			// cross-mode persisted expression reaches execution anyway, instead
+			// of applying the MySQL storage-truth ordinal kernel on a
+			// native-mode statement.
+			err = moerr.NewNotSupported(execProc.Ctx,
+				"cast ENUM to BOOL requires the MySQL conditional boolean contracts session mode")
+		} else {
+			err = enumToOthers(execProc.Ctx, s, *toType, result, length, strictStringWidth, reportDataTooLong)
+		}
 	default:
 		// XXX we set the function here to adapt to the BVT cases.
 		err = formatCastError(proc.Ctx, from, *toType, "")
 	}
+	// Legacy source converters may still produce a physical int32 value
+	// before checking MEDIUMINT. Sources handled above already checked it.
+	if err == nil && mode.isAssignment() && toType.IsMediumInt() {
+		return enforceMediumIntAssignmentBounds(proc, *toType, result.GetResultVector(), length, mode)
+	}
 	return err
 }
 
-func castToDecimal256(proc *process.Process, from *vector.Vector, toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList, mode castMode) error {
+// widenDecimal256Batch writes a same-scale, non-NULL batch directly. Physical
+// widening preserves every coefficient bit, and an equal or wider declared
+// precision needs no per-row validation. Other shapes use the checked path.
+func widenDecimal256Batch(from *vector.Vector, to *vector.FunctionResult[types.Decimal256], target types.Type, length int) bool {
+	source := from.GetType()
+	if length == 0 || source.Scale != target.Scale || source.Width > target.Width || from.IsConst() || !from.GetNulls().IsEmpty() {
+		return false
+	}
+	dst := vector.MustFixedColNoTypeCheck[types.Decimal256](to.GetResultVector())
+	_ = dst[length-1]
+	switch source.Oid {
+	case types.T_decimal64:
+		values := vector.MustFixedColNoTypeCheck[types.Decimal64](from)
+		_ = values[length-1]
+		for i := 0; i < length; i++ {
+			sign := uint64(int64(values[i]) >> 63)
+			dst[i] = types.Decimal256{B0_63: uint64(values[i]), B64_127: sign, B128_191: sign, B192_255: sign}
+		}
+	case types.T_decimal128:
+		values := vector.MustFixedColNoTypeCheck[types.Decimal128](from)
+		_ = values[length-1]
+		for i := 0; i < length; i++ {
+			sign := uint64(int64(values[i].B64_127) >> 63)
+			dst[i] = types.Decimal256{B0_63: values[i].B0_63, B64_127: values[i].B64_127, B128_191: sign, B192_255: sign}
+		}
+	default:
+		return false
+	}
+	return true
+}
+
+func castToDecimal256(proc *process.Process, from *vector.Vector, toType types.Type, result vector.FunctionResultWrapper, length int, mode castMode) error {
 	rs := vector.MustFunctionResult[types.Decimal256](result)
 	switch from.GetType().Oid {
 	case types.T_any:
-		return appendNulls[types.Decimal256](result, length, selectList)
+		return appendNulls[types.Decimal256](result, length)
+	case types.T_bool:
+		one, err := types.Decimal256FromDecimal128(types.Decimal128{B0_63: 1}).Scale(toType.Scale)
+		if err != nil {
+			return err
+		}
+		return boolToDecimal(vector.GenerateFunctionFixedTypeParameter[bool](from), rs, length, one)
 	case types.T_bit:
 		s := vector.GenerateFunctionFixedTypeParameter[uint64](from)
-		return unsignedToDecimal256(s, rs, length, selectList)
+		return unsignedToDecimal256(s, rs, length)
 	case types.T_int8:
 		s := vector.GenerateFunctionFixedTypeParameter[int8](from)
-		return signedToDecimal256(s, rs, length, selectList)
+		return signedToDecimal256(s, rs, length)
 	case types.T_int16:
 		s := vector.GenerateFunctionFixedTypeParameter[int16](from)
-		return signedToDecimal256(s, rs, length, selectList)
+		return signedToDecimal256(s, rs, length)
 	case types.T_int32:
 		s := vector.GenerateFunctionFixedTypeParameter[int32](from)
-		return signedToDecimal256(s, rs, length, selectList)
+		return signedToDecimal256(s, rs, length)
 	case types.T_int64:
 		s := vector.GenerateFunctionFixedTypeParameter[int64](from)
-		return signedToDecimal256(s, rs, length, selectList)
+		return signedToDecimal256(s, rs, length)
 	case types.T_uint8:
 		s := vector.GenerateFunctionFixedTypeParameter[uint8](from)
-		return unsignedToDecimal256(s, rs, length, selectList)
+		return unsignedToDecimal256(s, rs, length)
 	case types.T_uint16:
 		s := vector.GenerateFunctionFixedTypeParameter[uint16](from)
-		return unsignedToDecimal256(s, rs, length, selectList)
+		return unsignedToDecimal256(s, rs, length)
 	case types.T_uint32:
 		s := vector.GenerateFunctionFixedTypeParameter[uint32](from)
-		return unsignedToDecimal256(s, rs, length, selectList)
+		return unsignedToDecimal256(s, rs, length)
 	case types.T_uint64:
 		s := vector.GenerateFunctionFixedTypeParameter[uint64](from)
-		return unsignedToDecimal256(s, rs, length, selectList)
+		return unsignedToDecimal256(s, rs, length)
 	case types.T_enum:
 		s := vector.GenerateFunctionFixedTypeParameter[types.Enum](from)
-		return enumToOthers(proc.Ctx, s, toType, result, length, selectList)
+		return enumToOthers(proc.Ctx, s, toType, result, length)
 	case types.T_float32:
 		s := vector.GenerateFunctionFixedTypeParameter[float32](from)
-		return floatToDecimal256(s, rs, length, selectList)
+		return floatToDecimal256(s, rs, length)
 	case types.T_float64:
 		s := vector.GenerateFunctionFixedTypeParameter[float64](from)
-		return floatToDecimal256(s, rs, length, selectList)
+		return floatToDecimal256(s, rs, length)
 	case types.T_decimal64:
-		s := vector.GenerateFunctionFixedTypeParameter[types.Decimal64](from)
-		return decimal64ToDecimal256Array(s, rs, length, selectList)
+		if widenDecimal256Batch(from, rs, toType, length) {
+			return nil
+		}
+		rs.UseOptFunctionParamFrame(1)
+		s := vector.OptGetParamFromWrapper[types.Decimal64](rs, 0, from)
+		return decimal64ToDecimal256Array(s, rs, length)
 	case types.T_decimal128:
-		s := vector.GenerateFunctionFixedTypeParameter[types.Decimal128](from)
-		return decimal128ToDecimal256(s, rs, length, selectList)
+		if widenDecimal256Batch(from, rs, toType, length) {
+			return nil
+		}
+		rs.UseOptFunctionParamFrame(1)
+		s := vector.OptGetParamFromWrapper[types.Decimal128](rs, 0, from)
+		return decimal128ToDecimal256(s, rs, length)
 	case types.T_decimal256:
-		s := vector.GenerateFunctionFixedTypeParameter[types.Decimal256](from)
+		rs.UseOptFunctionParamFrame(1)
+		s := vector.OptGetParamFromWrapper[types.Decimal256](rs, 0, from)
 		if s.GetType().Scale == toType.Scale && s.GetType().Width <= toType.Width {
 			if err := rs.DupFromParameter(s, length); err != nil {
 				return err
@@ -1400,76 +1581,86 @@ func castToDecimal256(proc *process.Process, from *vector.Vector, toType types.T
 			rs.GetResultVector().SetType(toType)
 			return nil
 		}
-		return decimal256ToDecimal256(s, rs, length, selectList)
+		return decimal256ToDecimal256(s, rs, length)
 	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary, types.T_blob, types.T_text, types.T_datalink:
 		s := vector.GenerateFunctionStrParameter(from)
-		return strToDecimal256(proc, s, rs, length, selectList, mode)
+		return strToDecimal(proc, s, rs, length, mode,
+			parseDecimal256CastStringWithOverflow, parseMySQLDecimal256Prefix, types.ParseDecimal256FromByte)
 	default:
 		return moerr.NewInternalError(proc.Ctx, fmt.Sprintf("unsupported cast from %s to %s", from.GetType(), toType))
 	}
 }
 
 func scalarNullToOthers(ctx context.Context,
-	totype types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList) error {
+	totype types.Type, result vector.FunctionResultWrapper, length int) error {
 	switch totype.Oid {
 	case types.T_bool:
-		return appendNulls[bool](result, length, selectList)
+		return appendNulls[bool](result, length)
 	case types.T_bit:
-		return appendNulls[uint64](result, length, selectList)
+		return appendNulls[uint64](result, length)
 	case types.T_int8:
-		return appendNulls[int8](result, length, selectList)
+		return appendNulls[int8](result, length)
 	case types.T_int16:
-		return appendNulls[int16](result, length, selectList)
+		return appendNulls[int16](result, length)
 	case types.T_int32:
-		return appendNulls[int32](result, length, selectList)
+		return appendNulls[int32](result, length)
 	case types.T_int64:
-		return appendNulls[int64](result, length, selectList)
+		return appendNulls[int64](result, length)
 	case types.T_uint8:
-		return appendNulls[uint8](result, length, selectList)
+		return appendNulls[uint8](result, length)
 	case types.T_uint16:
-		return appendNulls[uint16](result, length, selectList)
+		return appendNulls[uint16](result, length)
 	case types.T_uint32:
-		return appendNulls[uint32](result, length, selectList)
+		return appendNulls[uint32](result, length)
 	case types.T_uint64:
-		return appendNulls[uint64](result, length, selectList)
+		return appendNulls[uint64](result, length)
 	case types.T_char, types.T_varchar, types.T_blob,
 		types.T_binary, types.T_varbinary, types.T_text, types.T_json,
-		types.T_array_float32, types.T_array_float64, types.T_array_bf16, types.T_array_float16, types.T_array_int8, types.T_array_uint8, types.T_datalink, types.T_geometry:
-		return appendNulls[types.Varlena](result, length, selectList)
+		types.T_array_float32, types.T_array_float64, types.T_array_bf16, types.T_array_float16, types.T_array_int8, types.T_array_uint8,
+		types.T_array_float8, types.T_array_float4, types.T_datalink, types.T_geometry:
+		return appendNulls[types.Varlena](result, length)
+	case types.T_bf16:
+		return appendNulls[types.BF16](result, length)
+	case types.T_float16:
+		return appendNulls[types.Float16](result, length)
+	case types.T_float8:
+		return appendNulls[types.Float8](result, length)
+	case types.T_float4:
+		return appendNulls[types.Float4](result, length)
 	case types.T_float32:
-		return appendNulls[float32](result, length, selectList)
+		return appendNulls[float32](result, length)
 	case types.T_float64:
-		return appendNulls[float64](result, length, selectList)
+		return appendNulls[float64](result, length)
 	case types.T_decimal64:
-		return appendNulls[types.Decimal64](result, length, selectList)
+		return appendNulls[types.Decimal64](result, length)
 	case types.T_decimal128:
-		return appendNulls[types.Decimal128](result, length, selectList)
+		return appendNulls[types.Decimal128](result, length)
 	case types.T_date:
-		return appendNulls[types.Date](result, length, selectList)
+		return appendNulls[types.Date](result, length)
 	case types.T_datetime:
-		return appendNulls[types.Datetime](result, length, selectList)
+		return appendNulls[types.Datetime](result, length)
 	case types.T_time:
-		return appendNulls[types.Time](result, length, selectList)
+		return appendNulls[types.Time](result, length)
 	case types.T_timestamp:
-		return appendNulls[types.Timestamp](result, length, selectList)
+		return appendNulls[types.Timestamp](result, length)
 	case types.T_year:
-		return appendNulls[types.MoYear](result, length, selectList)
+		return appendNulls[types.MoYear](result, length)
 	case types.T_uuid:
-		return appendNulls[types.Uuid](result, length, selectList)
+		return appendNulls[types.Uuid](result, length)
 	}
 	return moerr.NewInternalError(ctx, fmt.Sprintf("unsupported cast from NULL to %s", totype))
 }
 
 func boolToOthers(ctx context.Context,
 	source vector.FunctionParameterWrapper[bool],
-	toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList, strictStringWidth ...bool) error {
+	toType types.Type, result vector.FunctionResultWrapper, length int, strictStringWidth ...bool) error {
 	switch toType.Oid {
 	case types.T_bool:
 		rs := vector.MustFunctionResult[bool](result)
 		return rs.DupFromParameter(source, length)
 	case types.T_bit:
 		rs := vector.MustFunctionResult[uint64](result)
-		return boolToInteger(source, rs, length, selectList)
+		return boolToInteger(source, rs, length)
 	case types.T_char, types.T_varchar, types.T_binary,
 		types.T_varbinary, types.T_blob, types.T_text, types.T_datalink:
 		// string type.
@@ -1477,105 +1668,119 @@ func boolToOthers(ctx context.Context,
 		return boolToStr(ctx, source, rs, length, toType, strictStringWidth...)
 	case types.T_int8:
 		rs := vector.MustFunctionResult[int8](result)
-		return boolToInteger(source, rs, length, selectList)
+		return boolToInteger(source, rs, length)
 	case types.T_int16:
 		rs := vector.MustFunctionResult[int16](result)
-		return boolToInteger(source, rs, length, selectList)
+		return boolToInteger(source, rs, length)
 	case types.T_int32:
 		rs := vector.MustFunctionResult[int32](result)
-		return boolToInteger(source, rs, length, selectList)
+		return boolToInteger(source, rs, length)
 	case types.T_int64:
 		rs := vector.MustFunctionResult[int64](result)
-		return boolToInteger(source, rs, length, selectList)
+		return boolToInteger(source, rs, length)
 	case types.T_uint8:
 		rs := vector.MustFunctionResult[uint8](result)
-		return boolToInteger(source, rs, length, selectList)
+		return boolToInteger(source, rs, length)
 	case types.T_uint16:
 		rs := vector.MustFunctionResult[uint16](result)
-		return boolToInteger(source, rs, length, selectList)
+		return boolToInteger(source, rs, length)
 	case types.T_uint32:
 		rs := vector.MustFunctionResult[uint32](result)
-		return boolToInteger(source, rs, length, selectList)
+		return boolToInteger(source, rs, length)
 	case types.T_uint64:
 		rs := vector.MustFunctionResult[uint64](result)
-		return boolToInteger(source, rs, length, selectList)
+		return boolToInteger(source, rs, length)
 	case types.T_float32:
 		rs := vector.MustFunctionResult[float32](result)
-		return boolToFloat(source, rs, length, selectList)
+		return boolToFloat(source, rs, length)
 	case types.T_float64:
 		rs := vector.MustFunctionResult[float64](result)
-		return boolToFloat(source, rs, length, selectList)
+		return boolToFloat(source, rs, length)
+	case types.T_decimal64:
+		rs := vector.MustFunctionResult[types.Decimal64](result)
+		one, err := types.Decimal64(1).Scale(toType.Scale)
+		if err != nil {
+			return err
+		}
+		return boolToDecimal(source, rs, length, one)
+	case types.T_decimal128:
+		rs := vector.MustFunctionResult[types.Decimal128](result)
+		one, err := types.Decimal128{B0_63: 1}.Scale(toType.Scale)
+		if err != nil {
+			return err
+		}
+		return boolToDecimal(source, rs, length, one)
 	case types.T_year:
 		rs := vector.MustFunctionResult[types.MoYear](result)
-		return boolToYear(source, rs, length, selectList)
+		return boolToYear(source, rs, length)
 	}
 	return moerr.NewInternalError(ctx, fmt.Sprintf("unsupported cast from bool to %s", toType))
 }
 
 func bitToOthers(proc *process.Process,
 	source vector.FunctionParameterWrapper[uint64],
-	toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList,
+	toType types.Type, result vector.FunctionResultWrapper, length int,
 	mode castMode, strictStringWidth ...bool) error {
 	ctx := proc.Ctx
 	switch toType.Oid {
 	case types.T_bool:
 		rs := vector.MustFunctionResult[bool](result)
-		return numericToBool(source, rs, length, selectList)
+		return numericToBool(source, rs, length)
 	case types.T_bit:
 		rs := vector.MustFunctionResult[uint64](result)
-		return numericToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length, selectList)
+		return numericToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length)
 	case types.T_int8:
 		rs := vector.MustFunctionResult[int8](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_int16:
 		rs := vector.MustFunctionResult[int16](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_int32:
 		rs := vector.MustFunctionResult[int32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_int64:
 		rs := vector.MustFunctionResult[int64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_uint8:
 		rs := vector.MustFunctionResult[uint8](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_uint16:
 		rs := vector.MustFunctionResult[uint16](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_uint32:
 		rs := vector.MustFunctionResult[uint32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_uint64:
 		rs := vector.MustFunctionResult[uint64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_float32:
 		rs := vector.MustFunctionResult[float32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_float64:
 		rs := vector.MustFunctionResult[float64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_decimal64:
 		rs := vector.MustFunctionResult[types.Decimal64](result)
-		return unsignedToDecimal64(source, rs, length, selectList)
+		return unsignedToDecimal64(source, rs, length)
 	case types.T_decimal128:
 		rs := vector.MustFunctionResult[types.Decimal128](result)
-		return unsignedToDecimal128(source, rs, length, selectList)
+		return unsignedToDecimal128(source, rs, length)
 	case types.T_decimal256:
 		rs := vector.MustFunctionResult[types.Decimal256](result)
-		return unsignedToDecimal256(source, rs, length, selectList)
+		return unsignedToDecimal256(source, rs, length)
 	case types.T_char, types.T_varchar, types.T_text,
 		types.T_binary, types.T_varbinary, types.T_blob, types.T_datalink:
 		rs := vector.MustFunctionResult[types.Varlena](result)
 		return bitToStr(ctx, source, rs, length, toType, strictStringWidth...)
 	case types.T_time:
 		rs := vector.MustFunctionResult[types.Time](result)
-		return integerToTime(proc, source, rs, length, selectList, mode)
+		return integerToTime(proc, source, rs, length, mode)
 	case types.T_timestamp:
 		rs := vector.MustFunctionResult[types.Timestamp](result)
-		return integerToTimestamp(source, rs, length, selectList)
+		return integerToTimestamp(source, rs, length)
 	case types.T_enum:
 		rs := vector.MustFunctionResult[types.Enum](result)
-		return integerToEnum(ctx, source, rs, length, selectList)
+		return integerToEnum(ctx, source, rs, length)
 	}
 	return moerr.NewInternalError(ctx, fmt.Sprintf("unsupported cast from %s to %s", source.GetType(), toType))
 }
@@ -1585,606 +1790,606 @@ func bitToOthers(proc *process.Process,
 // uint and float are the same.
 func int8ToOthers(proc *process.Process,
 	source vector.FunctionParameterWrapper[int8],
-	toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList,
+	toType types.Type, result vector.FunctionResultWrapper, length int,
 	mode castMode, strictStringWidth ...bool) error {
 	ctx := proc.Ctx
 	switch toType.Oid {
 	case types.T_bool:
 		rs := vector.MustFunctionResult[bool](result)
-		return numericToBool(source, rs, length, selectList)
+		return numericToBool(source, rs, length)
 	case types.T_bit:
 		rs := vector.MustFunctionResult[uint64](result)
-		return numericToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length, selectList)
+		return numericToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length)
 	case types.T_int8:
 		rs := vector.MustFunctionResult[int8](result)
 		return rs.DupFromParameter(source, length)
 	case types.T_int16:
 		rs := vector.MustFunctionResult[int16](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_int32:
 		rs := vector.MustFunctionResult[int32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_int64:
 		rs := vector.MustFunctionResult[int64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_uint8:
 		rs := vector.MustFunctionResult[uint8](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_uint16:
 		rs := vector.MustFunctionResult[uint16](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_uint32:
 		rs := vector.MustFunctionResult[uint32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_uint64:
 		rs := vector.MustFunctionResult[uint64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_float32:
 		rs := vector.MustFunctionResult[float32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_float64:
 		rs := vector.MustFunctionResult[float64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_decimal64:
 		rs := vector.MustFunctionResult[types.Decimal64](result)
-		return signedToDecimal64(source, rs, length, selectList)
+		return signedToDecimal64(source, rs, length)
 	case types.T_decimal128:
 		rs := vector.MustFunctionResult[types.Decimal128](result)
-		return signedToDecimal128(source, rs, length, selectList)
+		return signedToDecimal128(source, rs, length)
 	case types.T_decimal256:
 		rs := vector.MustFunctionResult[types.Decimal256](result)
-		return signedToDecimal256(source, rs, length, selectList)
+		return signedToDecimal256(source, rs, length)
 	case types.T_char, types.T_varchar, types.T_blob,
 		types.T_binary, types.T_text, types.T_varbinary, types.T_datalink:
 		// string type.
 		rs := vector.MustFunctionResult[types.Varlena](result)
-		return signedToStr(ctx, source, rs, length, toType, strictStringWidth...)
+		return signedToStr(ctx, proc, source, rs, length, toType, strictStringWidth...)
 	case types.T_time:
 		rs := vector.MustFunctionResult[types.Time](result)
-		return integerToTime(proc, source, rs, length, selectList, mode)
+		return integerToTime(proc, source, rs, length, mode)
 	case types.T_timestamp:
 		rs := vector.MustFunctionResult[types.Timestamp](result)
-		return integerToTimestamp(source, rs, length, selectList)
+		return integerToTimestamp(source, rs, length)
 	case types.T_year:
 		rs := vector.MustFunctionResult[types.MoYear](result)
-		return integerToYear(ctx, proc, source, rs, length, selectList, mode)
+		return integerToYear(ctx, proc, source, rs, length, mode)
 	}
 	return moerr.NewInternalError(ctx, fmt.Sprintf("unsupported cast from int8 to %s", toType))
 }
 
 func int16ToOthers(proc *process.Process,
 	source vector.FunctionParameterWrapper[int16],
-	toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList,
+	toType types.Type, result vector.FunctionResultWrapper, length int,
 	mode castMode, strictStringWidth ...bool) error {
 	ctx := proc.Ctx
 	switch toType.Oid {
 	case types.T_bool:
 		rs := vector.MustFunctionResult[bool](result)
-		return numericToBool(source, rs, length, selectList)
+		return numericToBool(source, rs, length)
 	case types.T_bit:
 		rs := vector.MustFunctionResult[uint64](result)
-		return numericToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length, selectList)
+		return numericToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length)
 	case types.T_int8:
 		rs := vector.MustFunctionResult[int8](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_int16:
 		rs := vector.MustFunctionResult[int16](result)
 		return rs.DupFromParameter(source, length)
 	case types.T_int32:
 		rs := vector.MustFunctionResult[int32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_int64:
 		rs := vector.MustFunctionResult[int64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_uint8:
 		rs := vector.MustFunctionResult[uint8](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_uint16:
 		rs := vector.MustFunctionResult[uint16](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_uint32:
 		rs := vector.MustFunctionResult[uint32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_uint64:
 		rs := vector.MustFunctionResult[uint64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_float32:
 		rs := vector.MustFunctionResult[float32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_float64:
 		rs := vector.MustFunctionResult[float64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_decimal64:
 		rs := vector.MustFunctionResult[types.Decimal64](result)
-		return signedToDecimal64(source, rs, length, selectList)
+		return signedToDecimal64(source, rs, length)
 	case types.T_decimal128:
 		rs := vector.MustFunctionResult[types.Decimal128](result)
-		return signedToDecimal128(source, rs, length, selectList)
+		return signedToDecimal128(source, rs, length)
 	case types.T_decimal256:
 		rs := vector.MustFunctionResult[types.Decimal256](result)
-		return signedToDecimal256(source, rs, length, selectList)
+		return signedToDecimal256(source, rs, length)
 	case types.T_char, types.T_varchar, types.T_blob,
 		types.T_binary, types.T_text, types.T_varbinary, types.T_datalink:
 		// string type.
 		rs := vector.MustFunctionResult[types.Varlena](result)
-		return signedToStr(ctx, source, rs, length, toType, strictStringWidth...)
+		return signedToStr(ctx, proc, source, rs, length, toType, strictStringWidth...)
 	case types.T_time:
 		rs := vector.MustFunctionResult[types.Time](result)
-		return integerToTime(proc, source, rs, length, selectList, mode)
+		return integerToTime(proc, source, rs, length, mode)
 	case types.T_timestamp:
 		rs := vector.MustFunctionResult[types.Timestamp](result)
-		return integerToTimestamp(source, rs, length, selectList)
+		return integerToTimestamp(source, rs, length)
 	case types.T_year:
 		rs := vector.MustFunctionResult[types.MoYear](result)
-		return integerToYear(ctx, proc, source, rs, length, selectList, mode)
+		return integerToYear(ctx, proc, source, rs, length, mode)
 	}
 	return moerr.NewInternalError(ctx, fmt.Sprintf("unsupported cast from int16 to %s", toType))
 }
 
 func int32ToOthers(proc *process.Process,
 	source vector.FunctionParameterWrapper[int32],
-	toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList,
+	toType types.Type, result vector.FunctionResultWrapper, length int,
 	mode castMode, strictStringWidth ...bool) error {
 	ctx := proc.Ctx
 	switch toType.Oid {
 	case types.T_bool:
 		rs := vector.MustFunctionResult[bool](result)
-		return numericToBool(source, rs, length, selectList)
+		return numericToBool(source, rs, length)
 	case types.T_bit:
 		rs := vector.MustFunctionResult[uint64](result)
-		return numericToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length, selectList)
+		return numericToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length)
 	case types.T_int8:
 		rs := vector.MustFunctionResult[int8](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_int16:
 		rs := vector.MustFunctionResult[int16](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_int32:
 		rs := vector.MustFunctionResult[int32](result)
 		return rs.DupFromParameter(source, length)
 	case types.T_int64:
 		rs := vector.MustFunctionResult[int64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_uint8:
 		rs := vector.MustFunctionResult[uint8](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_uint16:
 		rs := vector.MustFunctionResult[uint16](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_uint32:
 		rs := vector.MustFunctionResult[uint32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_uint64:
 		rs := vector.MustFunctionResult[uint64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_float32:
 		rs := vector.MustFunctionResult[float32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_float64:
 		rs := vector.MustFunctionResult[float64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_decimal64:
 		rs := vector.MustFunctionResult[types.Decimal64](result)
-		return signedToDecimal64(source, rs, length, selectList)
+		return signedToDecimal64(source, rs, length)
 	case types.T_decimal128:
 		rs := vector.MustFunctionResult[types.Decimal128](result)
-		return signedToDecimal128(source, rs, length, selectList)
+		return signedToDecimal128(source, rs, length)
 	case types.T_decimal256:
 		rs := vector.MustFunctionResult[types.Decimal256](result)
-		return signedToDecimal256(source, rs, length, selectList)
+		return signedToDecimal256(source, rs, length)
 	case types.T_char, types.T_varchar, types.T_blob,
 		types.T_binary, types.T_text, types.T_varbinary, types.T_datalink:
 		// string type.
 		rs := vector.MustFunctionResult[types.Varlena](result)
-		return signedToStr(ctx, source, rs, length, toType, strictStringWidth...)
+		return signedToStr(ctx, proc, source, rs, length, toType, strictStringWidth...)
 	case types.T_time:
 		rs := vector.MustFunctionResult[types.Time](result)
-		return integerToTime(proc, source, rs, length, selectList, mode)
+		return integerToTime(proc, source, rs, length, mode)
 	case types.T_timestamp:
 		rs := vector.MustFunctionResult[types.Timestamp](result)
-		return integerToTimestamp(source, rs, length, selectList)
+		return integerToTimestamp(source, rs, length)
 	case types.T_year:
 		rs := vector.MustFunctionResult[types.MoYear](result)
-		return integerToYear(ctx, proc, source, rs, length, selectList, mode)
+		return integerToYear(ctx, proc, source, rs, length, mode)
 	}
 	return moerr.NewInternalError(ctx, fmt.Sprintf("unsupported cast from int32 to %s", toType))
 }
 
 func int64ToOthers(proc *process.Process,
 	source vector.FunctionParameterWrapper[int64],
-	toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList,
+	toType types.Type, result vector.FunctionResultWrapper, length int,
 	mode castMode, strictStringWidth ...bool) error {
 	ctx := proc.Ctx
 	switch toType.Oid {
 	case types.T_bool:
 		rs := vector.MustFunctionResult[bool](result)
-		return numericToBool(source, rs, length, selectList)
+		return numericToBool(source, rs, length)
 	case types.T_bit:
 		rs := vector.MustFunctionResult[uint64](result)
-		return numericToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length, selectList)
+		return numericToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length)
 	case types.T_int8:
 		rs := vector.MustFunctionResult[int8](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_int16:
 		rs := vector.MustFunctionResult[int16](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_int32:
 		rs := vector.MustFunctionResult[int32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_int64:
 		rs := vector.MustFunctionResult[int64](result)
 		return rs.DupFromParameter(source, length)
 	case types.T_uint8:
 		rs := vector.MustFunctionResult[uint8](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_uint16:
 		rs := vector.MustFunctionResult[uint16](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_uint32:
 		rs := vector.MustFunctionResult[uint32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_uint64:
 		rs := vector.MustFunctionResult[uint64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_float32:
 		rs := vector.MustFunctionResult[float32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_float64:
 		rs := vector.MustFunctionResult[float64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_decimal64:
 		rs := vector.MustFunctionResult[types.Decimal64](result)
-		return signedToDecimal64(source, rs, length, selectList)
+		return signedToDecimal64(source, rs, length)
 	case types.T_decimal128:
 		rs := vector.MustFunctionResult[types.Decimal128](result)
-		return signedToDecimal128(source, rs, length, selectList)
+		return signedToDecimal128(source, rs, length)
 	case types.T_decimal256:
 		rs := vector.MustFunctionResult[types.Decimal256](result)
-		return signedToDecimal256(source, rs, length, selectList)
+		return signedToDecimal256(source, rs, length)
 	case types.T_char, types.T_varchar, types.T_blob,
 		types.T_binary, types.T_varbinary, types.T_text, types.T_datalink:
 		// string type.
 		rs := vector.MustFunctionResult[types.Varlena](result)
-		return signedToStr(ctx, source, rs, length, toType, strictStringWidth...)
+		return signedToStr(ctx, proc, source, rs, length, toType, strictStringWidth...)
 	case types.T_time:
 		rs := vector.MustFunctionResult[types.Time](result)
-		return integerToTime(proc, source, rs, length, selectList, mode)
+		return integerToTime(proc, source, rs, length, mode)
 	case types.T_timestamp:
 		rs := vector.MustFunctionResult[types.Timestamp](result)
-		return integerToTimestamp(source, rs, length, selectList)
+		return integerToTimestamp(source, rs, length)
 	case types.T_enum:
 		rs := vector.MustFunctionResult[types.Enum](result)
-		return integerToEnum(ctx, source, rs, length, selectList)
+		return integerToEnum(ctx, source, rs, length)
 	case types.T_year:
 		rs := vector.MustFunctionResult[types.MoYear](result)
-		return integerToYear(ctx, proc, source, rs, length, selectList, mode)
+		return integerToYear(ctx, proc, source, rs, length, mode)
 	}
 	return moerr.NewInternalError(ctx, fmt.Sprintf("unsupported cast from int64 to %s", toType))
 }
 
 func uint8ToOthers(proc *process.Process,
 	source vector.FunctionParameterWrapper[uint8],
-	toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList,
+	toType types.Type, result vector.FunctionResultWrapper, length int,
 	mode castMode, strictStringWidth ...bool) error {
 	ctx := proc.Ctx
 	switch toType.Oid {
 	case types.T_bool:
 		rs := vector.MustFunctionResult[bool](result)
-		return numericToBool(source, rs, length, selectList)
+		return numericToBool(source, rs, length)
 	case types.T_bit:
 		rs := vector.MustFunctionResult[uint64](result)
-		return numericToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length, selectList)
+		return numericToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length)
 	case types.T_int8:
 		rs := vector.MustFunctionResult[int8](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_int16:
 		rs := vector.MustFunctionResult[int16](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_int32:
 		rs := vector.MustFunctionResult[int32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_int64:
 		rs := vector.MustFunctionResult[int64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_uint8:
 		rs := vector.MustFunctionResult[uint8](result)
 		return rs.DupFromParameter(source, length)
 	case types.T_uint16:
 		rs := vector.MustFunctionResult[uint16](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_uint32:
 		rs := vector.MustFunctionResult[uint32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_uint64:
 		rs := vector.MustFunctionResult[uint64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_float32:
 		rs := vector.MustFunctionResult[float32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_float64:
 		rs := vector.MustFunctionResult[float64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_decimal64:
 		rs := vector.MustFunctionResult[types.Decimal64](result)
-		return unsignedToDecimal64(source, rs, length, selectList)
+		return unsignedToDecimal64(source, rs, length)
 	case types.T_decimal128:
 		rs := vector.MustFunctionResult[types.Decimal128](result)
-		return unsignedToDecimal128(source, rs, length, selectList)
+		return unsignedToDecimal128(source, rs, length)
 	case types.T_decimal256:
 		rs := vector.MustFunctionResult[types.Decimal256](result)
-		return unsignedToDecimal256(source, rs, length, selectList)
+		return unsignedToDecimal256(source, rs, length)
 	case types.T_char, types.T_varchar, types.T_blob,
 		types.T_binary, types.T_text, types.T_varbinary, types.T_datalink:
 		rs := vector.MustFunctionResult[types.Varlena](result)
-		return unsignedToStr(ctx, source, rs, length, toType, strictStringWidth...)
+		return unsignedToStr(ctx, proc, source, rs, length, toType, strictStringWidth...)
 	case types.T_time:
 		rs := vector.MustFunctionResult[types.Time](result)
-		return integerToTime(proc, source, rs, length, selectList, mode)
+		return integerToTime(proc, source, rs, length, mode)
 	case types.T_timestamp:
 		rs := vector.MustFunctionResult[types.Timestamp](result)
-		return integerToTimestamp(source, rs, length, selectList)
+		return integerToTimestamp(source, rs, length)
 	case types.T_enum:
 		rs := vector.MustFunctionResult[types.Enum](result)
-		return integerToEnum(ctx, source, rs, length, selectList)
+		return integerToEnum(ctx, source, rs, length)
 	case types.T_year:
 		rs := vector.MustFunctionResult[types.MoYear](result)
-		return integerToYear(ctx, proc, source, rs, length, selectList, mode)
+		return integerToYear(ctx, proc, source, rs, length, mode)
 	}
 	return moerr.NewInternalError(ctx, fmt.Sprintf("unsupported cast from uint8 to %s", toType))
 }
 
 func uint16ToOthers(proc *process.Process,
 	source vector.FunctionParameterWrapper[uint16],
-	toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList,
+	toType types.Type, result vector.FunctionResultWrapper, length int,
 	mode castMode, strictStringWidth ...bool) error {
 	ctx := proc.Ctx
 	switch toType.Oid {
 	case types.T_bool:
 		rs := vector.MustFunctionResult[bool](result)
-		return numericToBool(source, rs, length, selectList)
+		return numericToBool(source, rs, length)
 	case types.T_bit:
 		rs := vector.MustFunctionResult[uint64](result)
-		return numericToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length, selectList)
+		return numericToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length)
 	case types.T_int8:
 		rs := vector.MustFunctionResult[int8](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_int16:
 		rs := vector.MustFunctionResult[int16](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_int32:
 		rs := vector.MustFunctionResult[int32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_int64:
 		rs := vector.MustFunctionResult[int64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_uint8:
 		rs := vector.MustFunctionResult[uint8](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_uint16:
 		rs := vector.MustFunctionResult[uint16](result)
 		return rs.DupFromParameter(source, length)
 	case types.T_uint32:
 		rs := vector.MustFunctionResult[uint32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_uint64:
 		rs := vector.MustFunctionResult[uint64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_float32:
 		rs := vector.MustFunctionResult[float32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_float64:
 		rs := vector.MustFunctionResult[float64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_decimal64:
 		rs := vector.MustFunctionResult[types.Decimal64](result)
-		return unsignedToDecimal64(source, rs, length, selectList)
+		return unsignedToDecimal64(source, rs, length)
 	case types.T_decimal128:
 		rs := vector.MustFunctionResult[types.Decimal128](result)
-		return unsignedToDecimal128(source, rs, length, selectList)
+		return unsignedToDecimal128(source, rs, length)
 	case types.T_decimal256:
 		rs := vector.MustFunctionResult[types.Decimal256](result)
-		return unsignedToDecimal256(source, rs, length, selectList)
+		return unsignedToDecimal256(source, rs, length)
 	case types.T_char, types.T_varchar, types.T_blob,
 		types.T_binary, types.T_text, types.T_varbinary, types.T_datalink:
 		rs := vector.MustFunctionResult[types.Varlena](result)
-		return unsignedToStr(ctx, source, rs, length, toType, strictStringWidth...)
+		return unsignedToStr(ctx, proc, source, rs, length, toType, strictStringWidth...)
 	case types.T_time:
 		rs := vector.MustFunctionResult[types.Time](result)
-		return integerToTime(proc, source, rs, length, selectList, mode)
+		return integerToTime(proc, source, rs, length, mode)
 	case types.T_timestamp:
 		rs := vector.MustFunctionResult[types.Timestamp](result)
-		return integerToTimestamp(source, rs, length, selectList)
+		return integerToTimestamp(source, rs, length)
 	case types.T_enum:
 		rs := vector.MustFunctionResult[types.Enum](result)
-		return integerToEnum(ctx, source, rs, length, selectList)
+		return integerToEnum(ctx, source, rs, length)
 	case types.T_year:
 		rs := vector.MustFunctionResult[types.MoYear](result)
-		return integerToYear(ctx, proc, source, rs, length, selectList, mode)
+		return integerToYear(ctx, proc, source, rs, length, mode)
 	}
 	return moerr.NewInternalError(ctx, fmt.Sprintf("unsupported cast from uint16 to %s", toType))
 }
 
 func uint32ToOthers(proc *process.Process,
 	source vector.FunctionParameterWrapper[uint32],
-	toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList,
+	toType types.Type, result vector.FunctionResultWrapper, length int,
 	mode castMode, strictStringWidth ...bool) error {
 	ctx := proc.Ctx
 	switch toType.Oid {
 	case types.T_bool:
 		rs := vector.MustFunctionResult[bool](result)
-		return numericToBool(source, rs, length, selectList)
+		return numericToBool(source, rs, length)
 	case types.T_bit:
 		rs := vector.MustFunctionResult[uint64](result)
-		return numericToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length, selectList)
+		return numericToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length)
 	case types.T_int8:
 		rs := vector.MustFunctionResult[int8](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_int16:
 		rs := vector.MustFunctionResult[int16](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_int32:
 		rs := vector.MustFunctionResult[int32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_int64:
 		rs := vector.MustFunctionResult[int64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_uint8:
 		rs := vector.MustFunctionResult[uint8](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_uint16:
 		rs := vector.MustFunctionResult[uint16](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_uint32:
 		rs := vector.MustFunctionResult[uint32](result)
 		return rs.DupFromParameter(source, length)
 	case types.T_uint64:
 		rs := vector.MustFunctionResult[uint64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_float32:
 		rs := vector.MustFunctionResult[float32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_float64:
 		rs := vector.MustFunctionResult[float64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_decimal64:
 		rs := vector.MustFunctionResult[types.Decimal64](result)
-		return unsignedToDecimal64(source, rs, length, selectList)
+		return unsignedToDecimal64(source, rs, length)
 	case types.T_decimal128:
 		rs := vector.MustFunctionResult[types.Decimal128](result)
-		return unsignedToDecimal128(source, rs, length, selectList)
+		return unsignedToDecimal128(source, rs, length)
 	case types.T_decimal256:
 		rs := vector.MustFunctionResult[types.Decimal256](result)
-		return unsignedToDecimal256(source, rs, length, selectList)
+		return unsignedToDecimal256(source, rs, length)
 	case types.T_char, types.T_varchar, types.T_blob,
 		types.T_binary, types.T_text, types.T_varbinary, types.T_datalink:
 		rs := vector.MustFunctionResult[types.Varlena](result)
-		return unsignedToStr(ctx, source, rs, length, toType, strictStringWidth...)
+		return unsignedToStr(ctx, proc, source, rs, length, toType, strictStringWidth...)
 	case types.T_time:
 		rs := vector.MustFunctionResult[types.Time](result)
-		return integerToTime(proc, source, rs, length, selectList, mode)
+		return integerToTime(proc, source, rs, length, mode)
 	case types.T_timestamp:
 		rs := vector.MustFunctionResult[types.Timestamp](result)
-		return integerToTimestamp(source, rs, length, selectList)
+		return integerToTimestamp(source, rs, length)
 	case types.T_enum:
 		rs := vector.MustFunctionResult[types.Enum](result)
-		return integerToEnum(ctx, source, rs, length, selectList)
+		return integerToEnum(ctx, source, rs, length)
 	case types.T_year:
 		rs := vector.MustFunctionResult[types.MoYear](result)
-		return integerToYear(ctx, proc, source, rs, length, selectList, mode)
+		return integerToYear(ctx, proc, source, rs, length, mode)
 	}
 	return moerr.NewInternalError(ctx, fmt.Sprintf("unsupported cast from uint32 to %s", toType))
 }
 
 func uint64ToOthers(proc *process.Process,
 	source vector.FunctionParameterWrapper[uint64],
-	toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList,
+	toType types.Type, result vector.FunctionResultWrapper, length int,
 	mode castMode, strictStringWidth ...bool) error {
 	ctx := proc.Ctx
 	switch toType.Oid {
 	case types.T_bool:
 		rs := vector.MustFunctionResult[bool](result)
-		return numericToBool(source, rs, length, selectList)
+		return numericToBool(source, rs, length)
 	case types.T_bit:
 		rs := vector.MustFunctionResult[uint64](result)
-		return numericToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length, selectList)
+		return numericToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length)
 	case types.T_int8:
 		rs := vector.MustFunctionResult[int8](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_int16:
 		rs := vector.MustFunctionResult[int16](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_int32:
 		rs := vector.MustFunctionResult[int32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_int64:
 		rs := vector.MustFunctionResult[int64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_uint8:
 		rs := vector.MustFunctionResult[uint8](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_uint16:
 		rs := vector.MustFunctionResult[uint16](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_uint32:
 		rs := vector.MustFunctionResult[uint32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_uint64:
 		rs := vector.MustFunctionResult[uint64](result)
 		return rs.DupFromParameter(source, length)
 	case types.T_float32:
 		rs := vector.MustFunctionResult[float32](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_float64:
 		rs := vector.MustFunctionResult[float64](result)
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_decimal64:
 		rs := vector.MustFunctionResult[types.Decimal64](result)
-		return unsignedToDecimal64(source, rs, length, selectList)
+		return unsignedToDecimal64(source, rs, length)
 	case types.T_decimal128:
 		rs := vector.MustFunctionResult[types.Decimal128](result)
-		return unsignedToDecimal128(source, rs, length, selectList)
+		return unsignedToDecimal128(source, rs, length)
 	case types.T_decimal256:
 		rs := vector.MustFunctionResult[types.Decimal256](result)
-		return unsignedToDecimal256(source, rs, length, selectList)
+		return unsignedToDecimal256(source, rs, length)
 	case types.T_char, types.T_varchar, types.T_blob,
 		types.T_binary, types.T_text, types.T_varbinary, types.T_datalink:
 		rs := vector.MustFunctionResult[types.Varlena](result)
-		return unsignedToStr(ctx, source, rs, length, toType, strictStringWidth...)
+		return unsignedToStr(ctx, proc, source, rs, length, toType, strictStringWidth...)
 	case types.T_time:
 		rs := vector.MustFunctionResult[types.Time](result)
-		return integerToTime(proc, source, rs, length, selectList, mode)
+		return integerToTime(proc, source, rs, length, mode)
 	case types.T_timestamp:
 		rs := vector.MustFunctionResult[types.Timestamp](result)
-		return integerToTimestamp(source, rs, length, selectList)
+		return integerToTimestamp(source, rs, length)
 	case types.T_enum:
 		rs := vector.MustFunctionResult[types.Enum](result)
-		return integerToEnum(ctx, source, rs, length, selectList)
+		return integerToEnum(ctx, source, rs, length)
 	case types.T_year:
 		rs := vector.MustFunctionResult[types.MoYear](result)
-		return integerToYear(ctx, proc, source, rs, length, selectList, mode)
+		return integerToYear(ctx, proc, source, rs, length, mode)
 	}
 	return moerr.NewInternalError(ctx, fmt.Sprintf("unsupported cast from uint64 to %s", toType))
 }
 
 func float32ToOthers(proc *process.Process,
 	source vector.FunctionParameterWrapper[float32],
-	toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList, strictStringWidth ...bool) error {
+	toType types.Type, result vector.FunctionResultWrapper, length int, strictStringWidth ...bool) error {
 	ctx := proc.Ctx
 	switch toType.Oid {
 	case types.T_bool:
 		rs := vector.MustFunctionResult[bool](result)
-		return numericToBool(source, rs, length, selectList)
+		return numericToBool(source, rs, length)
 	case types.T_bit:
 		rs := vector.MustFunctionResult[uint64](result)
-		return numericToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length, selectList)
+		return numericToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length)
 	case types.T_int8:
 		rs := vector.MustFunctionResult[int8](result)
-		return floatToInteger(ctx, source, rs, length, selectList)
+		return floatToInteger(ctx, source, rs, length)
 	case types.T_int16:
 		rs := vector.MustFunctionResult[int16](result)
-		return floatToInteger(ctx, source, rs, length, selectList)
+		return floatToInteger(ctx, source, rs, length)
 	case types.T_int32:
 		rs := vector.MustFunctionResult[int32](result)
-		return floatToInteger(ctx, source, rs, length, selectList)
+		return floatToInteger(ctx, source, rs, length)
 	case types.T_int64:
 		rs := vector.MustFunctionResult[int64](result)
-		return floatToInteger(ctx, source, rs, length, selectList)
+		return floatToInteger(ctx, source, rs, length)
 	case types.T_uint8:
 		rs := vector.MustFunctionResult[uint8](result)
-		return floatToInteger(ctx, source, rs, length, selectList)
+		return floatToInteger(ctx, source, rs, length)
 	case types.T_uint16:
 		rs := vector.MustFunctionResult[uint16](result)
-		return floatToInteger(ctx, source, rs, length, selectList)
+		return floatToInteger(ctx, source, rs, length)
 	case types.T_uint32:
 		rs := vector.MustFunctionResult[uint32](result)
-		return floatToInteger(ctx, source, rs, length, selectList)
+		return floatToInteger(ctx, source, rs, length)
 	case types.T_uint64:
 		rs := vector.MustFunctionResult[uint64](result)
-		return floatToInteger(ctx, source, rs, length, selectList)
+		return floatToInteger(ctx, source, rs, length)
 	case types.T_float32:
 		rs := vector.MustFunctionResult[float32](result)
 		if rs.GetType().Scale >= 0 && rs.GetType().Width > 0 {
-			return floatToFixFloat(ctx, source, rs, length, selectList)
+			return floatToFixFloat(ctx, source, rs, length)
 		}
 		return rs.DupFromParameter(source, length)
 	case types.T_float64:
@@ -2197,109 +2402,112 @@ func float32ToOthers(proc *process.Process,
 			resultType.Scale = sourceScale
 			resultType.Width = source.GetType().Width
 			rs.GetResultVector().SetType(resultType)
-			return floatToFixFloat(ctx, source, rs, length, selectList)
+			return floatToFixFloat(ctx, source, rs, length)
 		}
 		if rs.GetType().Scale >= 0 && rs.GetType().Width > 0 {
-			return floatToFixFloat(ctx, source, rs, length, selectList)
+			return floatToFixFloat(ctx, source, rs, length)
 		}
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_decimal64:
 		rs := vector.MustFunctionResult[types.Decimal64](result)
-		return floatToDecimal64(source, rs, length, selectList)
+		return floatToDecimal64(source, rs, length)
 	case types.T_decimal128:
 		rs := vector.MustFunctionResult[types.Decimal128](result)
-		return floatToDecimal128(source, rs, length, selectList)
+		return floatToDecimal128(source, rs, length)
 	case types.T_char, types.T_varchar, types.T_blob,
 		types.T_binary, types.T_text, types.T_varbinary, types.T_datalink:
 		rs := vector.MustFunctionResult[types.Varlena](result)
-		return floatToStr(ctx, source, rs, length, toType, strictStringWidth...)
+		return floatToStr(ctx, proc, source, rs, length, toType, strictStringWidth...)
 	}
 	return moerr.NewInternalError(ctx, fmt.Sprintf("unsupported cast from float32 to %s", toType))
 }
 
 func float64ToOthers(proc *process.Process,
 	source vector.FunctionParameterWrapper[float64],
-	toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList, strictStringWidth ...bool) error {
+	toType types.Type, result vector.FunctionResultWrapper, length int, strictStringWidth ...bool) error {
 	ctx := proc.Ctx
 	switch toType.Oid {
 	case types.T_bool:
 		rs := vector.MustFunctionResult[bool](result)
-		return numericToBool(source, rs, length, selectList)
+		return numericToBool(source, rs, length)
 	case types.T_bit:
 		rs := vector.MustFunctionResult[uint64](result)
-		return numericToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length, selectList)
+		return numericToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length)
 	case types.T_int8:
 		rs := vector.MustFunctionResult[int8](result)
-		return floatToInteger(ctx, source, rs, length, selectList)
+		return floatToInteger(ctx, source, rs, length)
 	case types.T_int16:
 		rs := vector.MustFunctionResult[int16](result)
-		return floatToInteger(ctx, source, rs, length, selectList)
+		return floatToInteger(ctx, source, rs, length)
 	case types.T_int32:
 		rs := vector.MustFunctionResult[int32](result)
-		return floatToInteger(ctx, source, rs, length, selectList)
+		return floatToInteger(ctx, source, rs, length)
 	case types.T_int64:
 		rs := vector.MustFunctionResult[int64](result)
-		return floatToInteger(ctx, source, rs, length, selectList)
+		return floatToInteger(ctx, source, rs, length)
 	case types.T_uint8:
 		rs := vector.MustFunctionResult[uint8](result)
-		return floatToInteger(ctx, source, rs, length, selectList)
+		return floatToInteger(ctx, source, rs, length)
 	case types.T_uint16:
 		rs := vector.MustFunctionResult[uint16](result)
-		return floatToInteger(ctx, source, rs, length, selectList)
+		return floatToInteger(ctx, source, rs, length)
 	case types.T_uint32:
 		rs := vector.MustFunctionResult[uint32](result)
-		return floatToInteger(ctx, source, rs, length, selectList)
+		return floatToInteger(ctx, source, rs, length)
 	case types.T_uint64:
 		rs := vector.MustFunctionResult[uint64](result)
-		return floatToInteger(ctx, source, rs, length, selectList)
+		return floatToInteger(ctx, source, rs, length)
 	case types.T_float32:
 		rs := vector.MustFunctionResult[float32](result)
 		if rs.GetType().Scale >= 0 && rs.GetType().Width > 0 {
-			return floatToFixFloat(ctx, source, rs, length, selectList)
+			return floatToFixFloat(ctx, source, rs, length)
 		}
-		return numericToNumeric(ctx, source, rs, length, selectList)
+		return numericToNumeric(ctx, source, rs, length)
 	case types.T_float64:
 		rs := vector.MustFunctionResult[float64](result)
 		if rs.GetType().Scale >= 0 && rs.GetType().Width > 0 {
-			return floatToFixFloat(ctx, source, rs, length, selectList)
+			return floatToFixFloat(ctx, source, rs, length)
 		}
 		return rs.DupFromParameter(source, length)
 	case types.T_decimal64:
 		rs := vector.MustFunctionResult[types.Decimal64](result)
-		return floatToDecimal64(source, rs, length, selectList)
+		return floatToDecimal64(source, rs, length)
 	case types.T_decimal128:
 		rs := vector.MustFunctionResult[types.Decimal128](result)
-		return floatToDecimal128(source, rs, length, selectList)
+		return floatToDecimal128(source, rs, length)
 	case types.T_char, types.T_varchar, types.T_blob,
 		types.T_binary, types.T_text, types.T_varbinary, types.T_datalink:
 		rs := vector.MustFunctionResult[types.Varlena](result)
-		return floatToStr(ctx, source, rs, length, toType, strictStringWidth...)
+		return floatToStr(ctx, proc, source, rs, length, toType, strictStringWidth...)
 	}
 	return moerr.NewInternalError(ctx, fmt.Sprintf("unsupported cast from float64 to %s", toType))
 }
 
 func dateToOthers(proc *process.Process,
 	source vector.FunctionParameterWrapper[types.Date],
-	toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList, strictStringWidth ...bool) error {
+	toType types.Type, result vector.FunctionResultWrapper, length int, strictStringWidth ...bool) error {
 	switch toType.Oid {
 	case types.T_int32:
 		rs := vector.MustFunctionResult[int32](result)
-		return dateToSigned(source, rs, length, selectList)
+		return dateToSigned(source, rs, length)
 	case types.T_int64:
 		rs := vector.MustFunctionResult[int64](result)
-		return dateToSigned(source, rs, length, selectList)
+		return dateToSigned(source, rs, length)
+	case types.T_uint64:
+		rs := vector.MustFunctionResult[uint64](result)
+		return dateToSigned(source, rs, length)
 	case types.T_decimal64:
 		rs := vector.MustFunctionResult[types.Decimal64](result)
-		return dateToDecimal64(source, rs, length, selectList)
+		return dateToDecimal64(source, rs, length)
 	case types.T_decimal128:
 		rs := vector.MustFunctionResult[types.Decimal128](result)
-		return dateToDecimal128(source, rs, length, selectList)
+		return dateToDecimal128(source, rs, length)
 	case types.T_date:
 		rs := vector.MustFunctionResult[types.Date](result)
 		return rs.DupFromParameter(source, length)
 	case types.T_time:
 		rs := vector.MustFunctionResult[types.Time](result)
-		return dateToTime(source, rs, length, selectList)
+		return dateToTime(source, rs, length)
 	case types.T_timestamp:
 		zone := time.Local
 		if proc != nil {
@@ -2309,10 +2517,10 @@ func dateToOthers(proc *process.Process,
 		return dateToTimestamp(source, rs, length, zone)
 	case types.T_datetime:
 		rs := vector.MustFunctionResult[types.Datetime](result)
-		return dateToDatetime(source, rs, length, selectList)
+		return dateToDatetime(source, rs, length)
 	case types.T_year:
 		rs := vector.MustFunctionResult[types.MoYear](result)
-		return dateToYear(source, rs, length, selectList)
+		return dateToYear(source, rs, length)
 	case types.T_char, types.T_varchar, types.T_blob,
 		types.T_binary, types.T_varbinary, types.T_text, types.T_datalink:
 		rs := vector.MustFunctionResult[types.Varlena](result)
@@ -2323,14 +2531,17 @@ func dateToOthers(proc *process.Process,
 
 func datetimeToOthers(proc *process.Process,
 	source vector.FunctionParameterWrapper[types.Datetime],
-	toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList, strictStringWidth ...bool) error {
+	toType types.Type, result vector.FunctionResultWrapper, length int, strictStringWidth ...bool) error {
 	switch toType.Oid {
 	case types.T_int32:
 		rs := vector.MustFunctionResult[int32](result)
-		return datetimeToInt32(proc.Ctx, source, rs, length, selectList)
+		return datetimeToInt32(proc.Ctx, source, rs, length)
 	case types.T_int64:
 		rs := vector.MustFunctionResult[int64](result)
-		return datetimeToInt64(source, rs, length, selectList)
+		return datetimeToInt64(source, rs, length)
+	case types.T_uint64:
+		rs := vector.MustFunctionResult[uint64](result)
+		return datetimeToInt64(source, rs, length)
 	case types.T_timestamp:
 		zone := time.Local
 		if proc != nil {
@@ -2340,33 +2551,33 @@ func datetimeToOthers(proc *process.Process,
 		return datetimeToTimestamp(proc, source, rs, length, zone, toType.Scale)
 	case types.T_date:
 		rs := vector.MustFunctionResult[types.Date](result)
-		return datetimeToDate(source, rs, length, selectList)
+		return datetimeToDate(source, rs, length)
 	case types.T_datetime:
 		rs := vector.MustFunctionResult[types.Datetime](result)
 		return datetimeToDatetime(proc, source, rs, length, toType.Scale)
 	case types.T_time:
 		rs := vector.MustFunctionResult[types.Time](result)
-		return datetimeToTime(proc, source, rs, length, selectList)
+		return datetimeToTime(proc, source, rs, length)
 	case types.T_year:
 		rs := vector.MustFunctionResult[types.MoYear](result)
-		return datetimeToYear(source, rs, length, selectList)
+		return datetimeToYear(source, rs, length)
 	case types.T_char, types.T_varchar, types.T_blob,
 		types.T_binary, types.T_varbinary, types.T_text, types.T_datalink:
 		rs := vector.MustFunctionResult[types.Varlena](result)
 		return datetimeToStr(proc.Ctx, source, rs, length, toType, strictStringWidth...)
 	case types.T_decimal64:
 		rs := vector.MustFunctionResult[types.Decimal64](result)
-		return datetimeToDecimal64(proc.Ctx, source, rs, length, selectList)
+		return datetimeToDecimal64(proc.Ctx, source, rs, length)
 	case types.T_decimal128:
 		rs := vector.MustFunctionResult[types.Decimal128](result)
-		return datetimeToDecimal128(proc.Ctx, source, rs, length, selectList)
+		return datetimeToDecimal128(proc.Ctx, source, rs, length)
 	}
 	return moerr.NewInternalError(proc.Ctx, fmt.Sprintf("unsupported cast from datetime to %s", toType))
 }
 
 func timestampToOthers(proc *process.Process,
 	source vector.FunctionParameterWrapper[types.Timestamp],
-	toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList, strictStringWidth ...bool) error {
+	toType types.Type, result vector.FunctionResultWrapper, length int, strictStringWidth ...bool) error {
 	zone := time.Local
 	if proc != nil {
 		zone = proc.GetSessionInfo().TimeZone
@@ -2375,10 +2586,13 @@ func timestampToOthers(proc *process.Process,
 	switch toType.Oid {
 	case types.T_int32:
 		rs := vector.MustFunctionResult[int32](result)
-		return timestampToInt32(proc.Ctx, source, rs, length, zone, selectList)
+		return timestampToInt32(proc.Ctx, source, rs, length, zone)
 	case types.T_int64:
 		rs := vector.MustFunctionResult[int64](result)
-		return timestampToInt64(source, rs, length, zone, selectList)
+		return timestampToInt64(source, rs, length, zone)
+	case types.T_uint64:
+		rs := vector.MustFunctionResult[uint64](result)
+		return timestampToInt64(source, rs, length, zone)
 	case types.T_date:
 		rs := vector.MustFunctionResult[types.Date](result)
 		return timestampToDate(proc.Ctx, source, rs, length, zone)
@@ -2393,60 +2607,60 @@ func timestampToOthers(proc *process.Process,
 		return timestampToTimestamp(proc, source, rs, length, toType.Scale)
 	case types.T_year:
 		rs := vector.MustFunctionResult[types.MoYear](result)
-		return timestampToYear(source, rs, length, zone, selectList)
+		return timestampToYear(source, rs, length, zone)
 	case types.T_char, types.T_varchar, types.T_blob,
 		types.T_binary, types.T_varbinary, types.T_text, types.T_datalink:
 		rs := vector.MustFunctionResult[types.Varlena](result)
 		return timestampToStr(proc.Ctx, source, rs, length, zone, toType, strictStringWidth...)
 	case types.T_decimal64:
 		rs := vector.MustFunctionResult[types.Decimal64](result)
-		return timestampToDecimal64(source, rs, length, zone, selectList)
+		return timestampToDecimal64(source, rs, length, zone)
 	case types.T_decimal128:
 		rs := vector.MustFunctionResult[types.Decimal128](result)
-		return timestampToDecimal128(source, rs, length, zone, selectList)
+		return timestampToDecimal128(source, rs, length, zone)
 	}
 	return moerr.NewInternalError(proc.Ctx, fmt.Sprintf("unsupported cast from timestamp to %s", toType))
 }
 
 func timeToOthers(proc *process.Process,
 	source vector.FunctionParameterWrapper[types.Time],
-	toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList,
+	toType types.Type, result vector.FunctionResultWrapper, length int,
 	mode castMode, strictStringWidth ...bool) error {
 	ctx := proc.Ctx
 	switch toType.Oid {
 	case types.T_bit:
 		rs := vector.MustFunctionResult[uint64](result)
-		return timeToInteger(ctx, source, rs, length, selectList)
+		return timeToInteger(ctx, source, rs, length)
 	case types.T_int8:
 		rs := vector.MustFunctionResult[int8](result)
-		return timeToInteger(ctx, source, rs, length, selectList)
+		return timeToInteger(ctx, source, rs, length)
 	case types.T_int16:
 		rs := vector.MustFunctionResult[int16](result)
-		return timeToInteger(ctx, source, rs, length, selectList)
+		return timeToInteger(ctx, source, rs, length)
 	case types.T_int32:
 		rs := vector.MustFunctionResult[int32](result)
-		return timeToInteger(ctx, source, rs, length, selectList)
+		return timeToInteger(ctx, source, rs, length)
 	case types.T_int64:
 		rs := vector.MustFunctionResult[int64](result)
-		return timeToInteger(ctx, source, rs, length, selectList)
+		return timeToInteger(ctx, source, rs, length)
 	case types.T_uint8:
 		rs := vector.MustFunctionResult[uint8](result)
-		return timeToInteger(ctx, source, rs, length, selectList)
+		return timeToInteger(ctx, source, rs, length)
 	case types.T_uint16:
 		rs := vector.MustFunctionResult[uint16](result)
-		return timeToInteger(ctx, source, rs, length, selectList)
+		return timeToInteger(ctx, source, rs, length)
 	case types.T_uint32:
 		rs := vector.MustFunctionResult[uint32](result)
-		return timeToInteger(ctx, source, rs, length, selectList)
+		return timeToInteger(ctx, source, rs, length)
 	case types.T_uint64:
 		rs := vector.MustFunctionResult[uint64](result)
-		return timeToInteger(ctx, source, rs, length, selectList)
+		return timeToInteger(ctx, source, rs, length)
 	case types.T_date:
 		rs := vector.MustFunctionResult[types.Date](result)
-		return timeToDate(source, rs, length, selectList)
+		return timeToDate(source, rs, length)
 	case types.T_datetime:
 		rs := vector.MustFunctionResult[types.Datetime](result)
-		return timeToDatetime(source, rs, length, selectList)
+		return timeToDatetime(source, rs, length)
 	case types.T_time:
 		rs := vector.MustFunctionResult[types.Time](result)
 		return timeToTime(proc, source, rs, length, toType.Scale, mode)
@@ -2456,69 +2670,83 @@ func timeToOthers(proc *process.Process,
 		return timeToStr(ctx, source, rs, length, toType, strictStringWidth...)
 	case types.T_decimal64:
 		rs := vector.MustFunctionResult[types.Decimal64](result)
-		return timeToDecimal64(ctx, source, rs, length, selectList)
+		return timeToDecimal64(ctx, source, rs, length)
 	case types.T_decimal128:
 		rs := vector.MustFunctionResult[types.Decimal128](result)
-		return timeToDecimal128(ctx, source, rs, length, selectList)
+		return timeToDecimal128(ctx, source, rs, length)
 	}
 	return moerr.NewInternalError(ctx, fmt.Sprintf("unsupported cast from time to %s", toType))
 }
 
 func decimal64ToOthers(proc *process.Process,
 	source vector.FunctionParameterWrapper[types.Decimal64],
-	toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList,
+	toType types.Type, result vector.FunctionResultWrapper, length int,
 	mode castMode, strictStringWidth ...bool) error {
 	ctx := proc.Ctx
 	switch toType.Oid {
+	case types.T_bool:
+		rs := vector.MustFunctionResult[bool](result)
+		return decimalToBool(source, rs, length)
 	case types.T_bit:
 		rs := vector.MustFunctionResult[uint64](result)
-		return decimal64ToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length, selectList)
+		return decimalToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length)
 	case types.T_float32:
 		rs := vector.MustFunctionResult[float32](result)
-		return decimal64ToFloat(ctx, source, rs, length, 32)
+		return decimalToFloat(ctx, source, rs, length, 32)
 	case types.T_float64:
 		rs := vector.MustFunctionResult[float64](result)
-		return decimal64ToFloat(ctx, source, rs, length, 64)
+		return decimalToFloat(ctx, source, rs, length, 64)
 	case types.T_int8:
 		rs := vector.MustFunctionResult[int8](result)
-		return decimal64ToSigned(ctx, source, rs, 8, length, selectList)
+		return decimalToSigned(ctx, source, rs, 8, length)
 	case types.T_int16:
 		rs := vector.MustFunctionResult[int16](result)
-		return decimal64ToSigned(ctx, source, rs, 16, length, selectList)
+		return decimalToSigned(ctx, source, rs, 16, length)
 	case types.T_int32:
 		rs := vector.MustFunctionResult[int32](result)
-		return decimal64ToSigned(ctx, source, rs, 32, length, selectList)
+		return decimalToSigned(ctx, source, rs, 32, length)
 	case types.T_int64:
 		rs := vector.MustFunctionResult[int64](result)
-		return decimal64ToSigned(ctx, source, rs, 64, length, selectList)
+		return decimalToSigned(ctx, source, rs, 64, length)
 	case types.T_uint8:
 		rs := vector.MustFunctionResult[uint8](result)
-		return decimal64ToUnsigned(ctx, source, rs, 8, length, selectList)
+		return decimalToUnsigned(ctx, source, rs, 8, length)
 	case types.T_uint16:
 		rs := vector.MustFunctionResult[uint16](result)
-		return decimal64ToUnsigned(ctx, source, rs, 16, length, selectList)
+		return decimalToUnsigned(ctx, source, rs, 16, length)
 	case types.T_uint32:
 		rs := vector.MustFunctionResult[uint32](result)
-		return decimal64ToUnsigned(ctx, source, rs, 32, length, selectList)
+		return decimalToUnsigned(ctx, source, rs, 32, length)
 	case types.T_uint64:
 		rs := vector.MustFunctionResult[uint64](result)
-		return decimal64ToUnsigned(ctx, source, rs, 64, length, selectList)
+		return decimalToUnsigned(ctx, source, rs, 64, length)
 	case types.T_decimal64:
 		rs := vector.MustFunctionResult[types.Decimal64](result)
 		// Reusing the physical values is safe only when the target preserves
 		// the source domain. A narrower precision must validate every value;
 		// merely relabeling it can manufacture an out-of-range DECIMAL.
-		if source.GetType().Scale == toType.Scale && source.GetType().Width <= toType.Width {
+		if !mode.isAssignment() && source.GetType().Scale == toType.Scale && source.GetType().Width <= toType.Width {
 			if err := rs.DupFromParameter(source, length); err != nil {
 				return err
 			}
 			rs.GetResultVector().SetType(toType)
 			return nil
 		}
-		return decimal64ToDecimal64(source, rs, length, selectList)
+		return decimal64ToDecimal64(source, rs, length)
 	case types.T_decimal128:
 		rs := vector.MustFunctionResult[types.Decimal128](result)
-		return decimal64ToDecimal128Array(source, rs, length, selectList)
+		if length == 0 {
+			return nil
+		}
+		if length == 1 {
+			if _, isNull := source.GetValue(0); isNull {
+				return rs.Append(types.Decimal128{}, true)
+			}
+		} else if decimalCastAllNull(source.GetSourceVector(), uint64(length)) {
+			rs.SetNullResult(uint64(length))
+			return nil
+		}
+		return decimal64ToDecimal128Array(source, rs, length)
 	case types.T_decimal256:
 		rs := vector.MustFunctionResult[types.Decimal256](result)
 		return decimal64ToDecimal256(source, rs, length)
@@ -2528,99 +2756,102 @@ func decimal64ToOthers(proc *process.Process,
 			zone = proc.GetSessionInfo().TimeZone
 		}
 		rs := vector.MustFunctionResult[types.Timestamp](result)
-		return decimalToTimestamp(proc, source, rs, length, zone, selectList)
+		return decimalToTimestamp(proc, source, rs, length, zone)
 	case types.T_datetime:
 		rs := vector.MustFunctionResult[types.Datetime](result)
-		return decimalToDatetime(proc, source, rs, length, selectList)
+		return decimalToDatetime(proc, source, rs, length)
 	case types.T_time:
 		rs := vector.MustFunctionResult[types.Time](result)
-		return decimal64ToTime(proc, source, rs, length, selectList, mode)
+		return decimal64ToTime(proc, source, rs, length, mode)
 	case types.T_char, types.T_varchar, types.T_blob,
 		types.T_binary, types.T_varbinary, types.T_text, types.T_datalink:
 		rs := vector.MustFunctionResult[types.Varlena](result)
-		return decimal64ToStr(ctx, source, rs, length, toType, strictStringWidth...)
+		return decimal64ToStr(ctx, proc, source, rs, length, toType, strictStringWidth...)
 	case types.T_year:
 		rs := vector.MustFunctionResult[types.MoYear](result)
-		return decimal64ToYear(ctx, proc, source, rs, length, selectList, mode)
+		return decimalToYear(ctx, proc, source, rs, length, mode)
 	}
 	return moerr.NewInternalError(ctx, fmt.Sprintf("unsupported cast from decimal64 to %s", toType))
 }
 
 func decimal128ToOthers(proc *process.Process,
 	source vector.FunctionParameterWrapper[types.Decimal128],
-	toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList,
+	toType types.Type, result vector.FunctionResultWrapper, length int,
 	mode castMode, strictStringWidth ...bool) error {
 	ctx := proc.Ctx
 	switch toType.Oid {
+	case types.T_bool:
+		rs := vector.MustFunctionResult[bool](result)
+		return decimalToBool(source, rs, length)
 	case types.T_bit:
 		rs := vector.MustFunctionResult[uint64](result)
-		return decimal128ToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length, selectList)
+		return decimalToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length)
 	case types.T_int8:
 		rs := vector.MustFunctionResult[int8](result)
-		return decimal128ToSigned(ctx, source, rs, 8, length, selectList)
+		return decimalToSigned(ctx, source, rs, 8, length)
 	case types.T_int16:
 		rs := vector.MustFunctionResult[int16](result)
-		return decimal128ToSigned(ctx, source, rs, 16, length, selectList)
+		return decimalToSigned(ctx, source, rs, 16, length)
 	case types.T_int32:
 		rs := vector.MustFunctionResult[int32](result)
-		return decimal128ToSigned(ctx, source, rs, 32, length, selectList)
+		return decimalToSigned(ctx, source, rs, 32, length)
 	case types.T_int64:
 		rs := vector.MustFunctionResult[int64](result)
-		return decimal128ToSigned(ctx, source, rs, 64, length, selectList)
+		return decimalToSigned(ctx, source, rs, 64, length)
 	case types.T_uint8:
 		rs := vector.MustFunctionResult[uint8](result)
-		return decimal128ToUnsigned(ctx, source, rs, 8, length, selectList)
+		return decimalToUnsigned(ctx, source, rs, 8, length)
 	case types.T_uint16:
 		rs := vector.MustFunctionResult[uint16](result)
-		return decimal128ToUnsigned(ctx, source, rs, 16, length, selectList)
+		return decimalToUnsigned(ctx, source, rs, 16, length)
 	case types.T_uint32:
 		rs := vector.MustFunctionResult[uint32](result)
-		return decimal128ToUnsigned(ctx, source, rs, 32, length, selectList)
+		return decimalToUnsigned(ctx, source, rs, 32, length)
 	case types.T_uint64:
 		rs := vector.MustFunctionResult[uint64](result)
-		return decimal128ToUnsigned(ctx, source, rs, 64, length, selectList)
+		return decimalToUnsigned(ctx, source, rs, 64, length)
 	case types.T_decimal64:
 		rs := vector.MustFunctionResult[types.Decimal64](result)
-		return decimal128ToDecimal64(ctx, source, rs, length, selectList)
+		return decimal128ToDecimal64(ctx, source, rs, length)
 	case types.T_decimal128:
 		rs := vector.MustFunctionResult[types.Decimal128](result)
 		// Widening precision with an unchanged scale preserves the value
 		// domain. Narrowing must use the checked conversion below. Keep the
 		// source vector metadata immutable because it may have other consumers.
-		if source.GetType().Scale == toType.Scale && source.GetType().Width <= toType.Width {
+		if !mode.isAssignment() && source.GetType().Scale == toType.Scale && source.GetType().Width <= toType.Width {
 			if err := rs.DupFromParameter(source, length); err != nil {
 				return err
 			}
 			rs.GetResultVector().SetType(toType)
 			return nil
 		}
-		return decimal128ToDecimal128(source, rs, length, selectList)
+		return decimal128ToDecimal128(source, rs, length)
 	case types.T_float32:
 		rs := vector.MustFunctionResult[float32](result)
-		return decimal128ToFloat(ctx, source, rs, length, 32)
+		return decimalToFloat(ctx, source, rs, length, 32)
 	case types.T_float64:
 		rs := vector.MustFunctionResult[float64](result)
-		return decimal128ToFloat(ctx, source, rs, length, 64)
+		return decimalToFloat(ctx, source, rs, length, 64)
 	case types.T_time:
 		rs := vector.MustFunctionResult[types.Time](result)
-		return decimal128ToTime(proc, source, rs, length, selectList, mode)
+		return decimal128ToTime(proc, source, rs, length, mode)
 	case types.T_datetime:
 		rs := vector.MustFunctionResult[types.Datetime](result)
-		return decimalToDatetime(proc, source, rs, length, selectList)
+		return decimalToDatetime(proc, source, rs, length)
 	case types.T_timestamp:
 		zone := time.Local
 		if proc != nil {
 			zone = proc.GetSessionInfo().TimeZone
 		}
 		rs := vector.MustFunctionResult[types.Timestamp](result)
-		return decimalToTimestamp(proc, source, rs, length, zone, selectList)
+		return decimalToTimestamp(proc, source, rs, length, zone)
 	case types.T_char, types.T_varchar, types.T_blob,
 		types.T_binary, types.T_varbinary, types.T_text, types.T_datalink:
 		rs := vector.MustFunctionResult[types.Varlena](result)
-		return decimal128ToStr(ctx, source, rs, length, toType, strictStringWidth...)
+		return decimal128ToStr(ctx, proc, source, rs, length, toType, strictStringWidth...)
 	case types.T_year:
 		rs := vector.MustFunctionResult[types.MoYear](result)
-		return decimal128ToYear(ctx, proc, source, rs, length, selectList, mode)
+		return decimalToYear(ctx, proc, source, rs, length, mode)
 	}
 	return moerr.NewInternalError(ctx, fmt.Sprintf("unsupported cast from decimal128 to %s", toType))
 }
@@ -2628,70 +2859,73 @@ func decimal128ToOthers(proc *process.Process,
 func decimal256ToOthers(
 	ctx context.Context,
 	source vector.FunctionParameterWrapper[types.Decimal256],
-	toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList, strictStringWidth ...bool) error {
-	return decimal256ToOthersWithContext(ctx, nil, source, toType, result, length, selectList, castModeNormal, strictStringWidth...)
+	toType types.Type, result vector.FunctionResultWrapper, length int, strictStringWidth ...bool) error {
+	return decimal256ToOthersWithContext(ctx, nil, source, toType, result, length, castModeNormal, strictStringWidth...)
 }
 
 func decimal256ToOthersWithProc(
 	proc *process.Process,
 	source vector.FunctionParameterWrapper[types.Decimal256],
-	toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList,
+	toType types.Type, result vector.FunctionResultWrapper, length int,
 	mode castMode, strictStringWidth ...bool) error {
-	return decimal256ToOthersWithContext(proc.Ctx, proc, source, toType, result, length, selectList, mode, strictStringWidth...)
+	return decimal256ToOthersWithContext(proc.Ctx, proc, source, toType, result, length, mode, strictStringWidth...)
 }
 
 func decimal256ToOthersWithContext(
 	ctx context.Context, proc *process.Process,
 	source vector.FunctionParameterWrapper[types.Decimal256],
-	toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList,
+	toType types.Type, result vector.FunctionResultWrapper, length int,
 	mode castMode, strictStringWidth ...bool) error {
 	switch toType.Oid {
+	case types.T_bool:
+		rs := vector.MustFunctionResult[bool](result)
+		return decimalToBool(source, rs, length)
 	case types.T_bit:
 		rs := vector.MustFunctionResult[uint64](result)
-		return decimal256ToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length, selectList)
+		return decimal256ToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length)
 	case types.T_int8:
 		rs := vector.MustFunctionResult[int8](result)
-		return decimal256ToSigned(ctx, source, rs, 8, length, selectList)
+		return decimal256ToSigned(ctx, source, rs, 8, length)
 	case types.T_int16:
 		rs := vector.MustFunctionResult[int16](result)
-		return decimal256ToSigned(ctx, source, rs, 16, length, selectList)
+		return decimal256ToSigned(ctx, source, rs, 16, length)
 	case types.T_int32:
 		rs := vector.MustFunctionResult[int32](result)
-		return decimal256ToSigned(ctx, source, rs, 32, length, selectList)
+		return decimal256ToSigned(ctx, source, rs, 32, length)
 	case types.T_int64:
 		rs := vector.MustFunctionResult[int64](result)
-		return decimal256ToSigned(ctx, source, rs, 64, length, selectList)
+		return decimal256ToSigned(ctx, source, rs, 64, length)
 	case types.T_uint8:
 		rs := vector.MustFunctionResult[uint8](result)
-		return decimal256ToUnsigned(ctx, source, rs, 8, length, selectList)
+		return decimal256ToUnsigned(ctx, source, rs, 8, length)
 	case types.T_uint16:
 		rs := vector.MustFunctionResult[uint16](result)
-		return decimal256ToUnsigned(ctx, source, rs, 16, length, selectList)
+		return decimal256ToUnsigned(ctx, source, rs, 16, length)
 	case types.T_uint32:
 		rs := vector.MustFunctionResult[uint32](result)
-		return decimal256ToUnsigned(ctx, source, rs, 32, length, selectList)
+		return decimal256ToUnsigned(ctx, source, rs, 32, length)
 	case types.T_uint64:
 		rs := vector.MustFunctionResult[uint64](result)
-		return decimal256ToUnsigned(ctx, source, rs, 64, length, selectList)
+		return decimal256ToUnsigned(ctx, source, rs, 64, length)
 	case types.T_decimal64:
 		rs := vector.MustFunctionResult[types.Decimal64](result)
-		return decimal256ToDecimal64(source, rs, length, selectList)
+		return decimal256ToDecimal64(source, rs, length)
 	case types.T_decimal128:
 		rs := vector.MustFunctionResult[types.Decimal128](result)
-		return decimal256ToDecimal128(source, rs, length, selectList)
+		return decimal256ToDecimal128(source, rs, length)
 	case types.T_decimal256:
 		rs := vector.MustFunctionResult[types.Decimal256](result)
-		if source.GetType().Scale == toType.Scale && source.GetType().Width <= toType.Width {
+		if !mode.isAssignment() && source.GetType().Scale == toType.Scale && source.GetType().Width <= toType.Width {
 			if err := rs.DupFromParameter(source, length); err != nil {
 				return err
 			}
 			rs.GetResultVector().SetType(toType)
 			return nil
 		}
-		return decimal256ToDecimal256(source, rs, length, selectList)
+		return decimal256ToDecimal256(source, rs, length)
 	case types.T_year:
 		rs := vector.MustFunctionResult[types.MoYear](result)
-		return decimal256ToYear(ctx, proc, source, rs, length, selectList, mode)
+		return decimal256ToYear(ctx, proc, source, rs, length, mode)
 	case types.T_float32:
 		rs := vector.MustFunctionResult[float32](result)
 		return decimal256ToFloat(source, rs, length)
@@ -2701,7 +2935,7 @@ func decimal256ToOthersWithContext(
 	case types.T_char, types.T_varchar, types.T_blob,
 		types.T_binary, types.T_varbinary, types.T_text, types.T_datalink:
 		rs := vector.MustFunctionResult[types.Varlena](result)
-		return decimal256ToStr(ctx, source, rs, length, toType, strictStringWidth...)
+		return decimal256ToStr(ctx, proc, source, rs, length, toType, strictStringWidth...)
 	}
 	return moerr.NewInternalError(ctx, fmt.Sprintf("unsupported cast from decimal256 to %s", toType))
 }
@@ -2816,7 +3050,7 @@ func geometryToTextCast(
 
 func strTypeToOthers(proc *process.Process,
 	source vector.FunctionParameterWrapper[types.Varlena],
-	toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList,
+	toType types.Type, result vector.FunctionResultWrapper, length int,
 	mode castMode, allowTrailingSpaceTrim bool, reportDataTooLong bool) error {
 	ctx := proc.Ctx
 	fromType := source.GetType()
@@ -2852,8 +3086,8 @@ func strTypeToOthers(proc *process.Process,
 	}
 	if fromType.Oid == types.T_blob {
 		// For handling BLOB to ARRAY implicit casting.
-		// This is used for VECTOR FAST/BINARY IO.
-		// SQL: insert into t2 values(2, decode("7e98b23e9e10383b2f41133f", "hex"));
+		// This is used for VECTOR FAST/BINARY IO: the BLOB holds little-endian elements.
+		// SQL: insert into t2 values(2, cast(unhex("7e98b23e9e10383b2f41133f") as blob));
 		switch toType.Oid {
 		case types.T_array_float32:
 			rs := vector.MustFunctionResult[types.Varlena](result)
@@ -2883,76 +3117,78 @@ func strTypeToOthers(proc *process.Process,
 	switch toType.Oid {
 	case types.T_bit:
 		rs := vector.MustFunctionResult[uint64](result)
-		return strToBit(ctx, proc, source, rs, int(toType.Width), length, selectList)
+		return strToBit(ctx, proc, source, rs, int(toType.Width), length)
 	case types.T_int8:
 		rs := vector.MustFunctionResult[int8](result)
-		return strToSignedWithProc(ctx, proc, source, rs, 8, length, selectList, mode, explicit, numericPrefix)
+		return strToSignedWithProc(ctx, proc, source, rs, 8, length, mode, explicit, numericPrefix)
 	case types.T_int16:
 		rs := vector.MustFunctionResult[int16](result)
-		return strToSignedWithProc(ctx, proc, source, rs, 16, length, selectList, mode, explicit, numericPrefix)
+		return strToSignedWithProc(ctx, proc, source, rs, 16, length, mode, explicit, numericPrefix)
 	case types.T_int32:
 		rs := vector.MustFunctionResult[int32](result)
-		return strToSignedWithProc(ctx, proc, source, rs, 32, length, selectList, mode, explicit, numericPrefix)
+		return strToSignedWithProc(ctx, proc, source, rs, 32, length, mode, explicit, numericPrefix)
 	case types.T_int64:
 		rs := vector.MustFunctionResult[int64](result)
-		return strToSignedWithProc(ctx, proc, source, rs, 64, length, selectList, mode, explicit, numericPrefix)
+		return strToSignedWithProc(ctx, proc, source, rs, 64, length, mode, explicit, numericPrefix)
 	case types.T_uint8:
 		rs := vector.MustFunctionResult[uint8](result)
-		return strToUnsignedWithProc(ctx, proc, source, rs, 8, length, selectList, mode, explicit, numericPrefix)
+		return strToUnsignedWithProc(ctx, proc, source, rs, 8, length, mode, explicit, numericPrefix)
 	case types.T_uint16:
 		rs := vector.MustFunctionResult[uint16](result)
-		return strToUnsignedWithProc(ctx, proc, source, rs, 16, length, selectList, mode, explicit, numericPrefix)
+		return strToUnsignedWithProc(ctx, proc, source, rs, 16, length, mode, explicit, numericPrefix)
 	case types.T_uint32:
 		rs := vector.MustFunctionResult[uint32](result)
-		return strToUnsignedWithProc(ctx, proc, source, rs, 32, length, selectList, mode, explicit, numericPrefix)
+		return strToUnsignedWithProc(ctx, proc, source, rs, 32, length, mode, explicit, numericPrefix)
 	case types.T_uint64:
 		rs := vector.MustFunctionResult[uint64](result)
-		return strToUnsignedWithProc(ctx, proc, source, rs, 64, length, selectList, mode, explicit, numericPrefix)
+		return strToUnsignedWithProc(ctx, proc, source, rs, 64, length, mode, explicit, numericPrefix)
 	case types.T_float32:
 		rs := vector.MustFunctionResult[float32](result)
-		return strToFloatWithProc(ctx, proc, CompatibilityModeFromProcess(proc), source, rs, 32, length, selectList)
+		return strToFloatWithProc(ctx, proc, CompatibilityModeFromProcess(proc), source, rs, 32, length, mode)
 	case types.T_float64:
 		rs := vector.MustFunctionResult[float64](result)
-		return strToFloatWithProc(ctx, proc, CompatibilityModeFromProcess(proc), source, rs, 64, length, selectList)
+		return strToFloatWithProc(ctx, proc, CompatibilityModeFromProcess(proc), source, rs, 64, length, mode)
 	case types.T_decimal64:
 		rs := vector.MustFunctionResult[types.Decimal64](result)
-		return strToDecimal64(proc, source, rs, length, selectList, mode)
+		return strToDecimal(proc, source, rs, length, mode,
+			parseDecimal64CastStringWithOverflow, parseMySQLDecimal64Prefix, types.ParseDecimal64FromByte)
 	case types.T_decimal128:
 		rs := vector.MustFunctionResult[types.Decimal128](result)
-		return strToDecimal128(proc, source, rs, length, selectList, mode)
+		return strToDecimal(proc, source, rs, length, mode,
+			parseDecimal128CastStringWithOverflow, parseMySQLDecimal128Prefix, types.ParseDecimal128FromByte)
 	case types.T_bool:
 		rs := vector.MustFunctionResult[bool](result)
-		return strToBool(source, rs, length, selectList)
+		return strToBool(source, rs, length)
 	case types.T_json:
 		rs := vector.MustFunctionResult[types.Varlena](result)
-		return strToJson(source, rs, length, selectList)
+		return strToJson(source, rs, length)
 	case types.T_uuid:
 		rs := vector.MustFunctionResult[types.Uuid](result)
-		return strToUuid(source, rs, length, selectList)
+		return strToUuid(source, rs, length)
 	case types.T_date:
 		rs := vector.MustFunctionResult[types.Date](result)
-		return strToDate(proc, source, rs, length, selectList, mode)
+		return strToDate(proc, source, rs, length, mode)
 	case types.T_datetime:
 		rs := vector.MustFunctionResult[types.Datetime](result)
-		return strToDatetime(proc, source, rs, length, selectList, mode)
+		return strToDatetime(proc, source, rs, length, mode)
 	case types.T_time:
 		rs := vector.MustFunctionResult[types.Time](result)
-		return strToTime(proc, source, rs, length, selectList, mode)
+		return strToTime(proc, source, rs, length, mode)
 	case types.T_timestamp:
 		rs := vector.MustFunctionResult[types.Timestamp](result)
 		zone := time.Local
 		if proc != nil {
 			zone = proc.GetSessionInfo().TimeZone
 		}
-		return strToTimestamp(proc, source, rs, zone, length, selectList, mode)
+		return strToTimestamp(proc, source, rs, zone, length, mode)
 	case types.T_char, types.T_varchar, types.T_text,
 		types.T_binary, types.T_varbinary, types.T_blob, types.T_geometry, types.T_geometry32:
 		rs := vector.MustFunctionResult[types.Varlena](result)
 		return strToStr(ctx, proc, source, rs, length, toType,
-			strictStringWidth, allowTrailingSpaceTrim, reportDataTooLong, mode, selectList)
+			strictStringWidth, allowTrailingSpaceTrim, reportDataTooLong, mode)
 	case types.T_datalink:
 		rs := vector.MustFunctionResult[types.Varlena](result)
-		return strToDatalink(proc, source, rs, length, selectList)
+		return strToDatalink(proc, source, rs, length)
 	case types.T_array_float32:
 		rs := vector.MustFunctionResult[types.Varlena](result)
 		return strToArray[float32](ctx, source, rs, length, toType)
@@ -2973,14 +3209,14 @@ func strTypeToOthers(proc *process.Process,
 		return strToArray[uint8](ctx, source, rs, length, toType)
 	case types.T_year:
 		rs := vector.MustFunctionResult[types.MoYear](result)
-		return strToYear(ctx, proc, source, rs, length, selectList, mode)
+		return strToYear(ctx, proc, source, rs, length, mode)
 	}
 	return moerr.NewInternalError(ctx, fmt.Sprintf("unsupported cast from %s to %s", source.GetType(), toType))
 }
 
 func arrayTypeToOthers(proc *process.Process,
 	source vector.FunctionParameterWrapper[types.Varlena],
-	toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList) error {
+	toType types.Type, result vector.FunctionResultWrapper, length int) error {
 	ctx := proc.Ctx
 	rs := vector.MustFunctionResult[types.Varlena](result)
 	fromType := source.GetType()
@@ -3028,7 +3264,7 @@ func arrayToArrayDispatch[I types.ArrayElement](proc *process.Process,
 
 func uuidToOthers(ctx context.Context,
 	source vector.FunctionParameterWrapper[types.Uuid],
-	toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList, strictStringWidth ...bool) error {
+	toType types.Type, result vector.FunctionResultWrapper, length int, strictStringWidth ...bool) error {
 	switch toType.Oid {
 	case types.T_char, types.T_varchar, types.T_blob,
 		types.T_binary, types.T_varbinary, types.T_text, types.T_datalink:
@@ -3040,7 +3276,7 @@ func uuidToOthers(ctx context.Context,
 
 func tsToOthers(proc *process.Process,
 	source vector.FunctionParameterWrapper[types.TS],
-	toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList, strictStringWidth ...bool) error {
+	toType types.Type, result vector.FunctionResultWrapper, length int, strictStringWidth ...bool) error {
 	switch toType.Oid {
 	case types.T_TS:
 		rs := vector.MustFunctionResult[types.TS](result)
@@ -3060,7 +3296,7 @@ func tsToOthers(proc *process.Process,
 
 func rowidToOthers(ctx context.Context,
 	source vector.FunctionParameterWrapper[types.Rowid],
-	toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList) error {
+	toType types.Type, result vector.FunctionResultWrapper, length int) error {
 	if toType.Oid == types.T_Rowid {
 		rs := vector.MustFunctionResult[types.Rowid](result)
 		return rs.DupFromParameter(source, length)
@@ -3070,7 +3306,7 @@ func rowidToOthers(ctx context.Context,
 
 func blockidToOthers(ctx context.Context,
 	source vector.FunctionParameterWrapper[types.Blockid],
-	toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList) error {
+	toType types.Type, result vector.FunctionResultWrapper, length int) error {
 	if toType.Oid == types.T_Blockid {
 		rs := vector.MustFunctionResult[types.Blockid](result)
 		return rs.DupFromParameter(source, length)
@@ -3080,7 +3316,7 @@ func blockidToOthers(ctx context.Context,
 
 func jsonToOthers(proc *process.Process, ctx context.Context,
 	source vector.FunctionParameterWrapper[types.Varlena],
-	toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList,
+	toType types.Type, result vector.FunctionResultWrapper, length int,
 	strictStringWidth bool, allowTrailingSpaceTrim bool, assignment bool, explicitCast bool, reportDataTooLong bool) error {
 	switch toType.Oid {
 	case types.T_json:
@@ -3094,7 +3330,7 @@ func jsonToOthers(proc *process.Process, ctx context.Context,
 		return nil
 	case types.T_char, types.T_varchar, types.T_blob, types.T_text, types.T_datalink:
 		rs := vector.MustFunctionResult[types.Varlena](result)
-		return jsonToStr(proc, ctx, source, rs, length, selectList,
+		return jsonToStr(proc, ctx, source, rs, length,
 			strictStringWidth, allowTrailingSpaceTrim, assignment, explicitCast, reportDataTooLong)
 	case types.T_bool:
 		return jsonToBool(ctx, source, result, length)
@@ -3237,24 +3473,17 @@ func jsonAggToFloat64(bj bytejson.ByteJson, proc *process.Process) (float64, boo
 // JsonAggToDouble is the numeric-aggregate JSON conversion boundary.
 func JsonAggToDouble(
 	ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process,
-	length int, selectList *FunctionSelectList,
+	length int,
 ) error {
 	if len(ivecs) != 1 {
 		return moerr.NewInternalError(proc.Ctx, "json_agg_to_double expects one argument")
 	}
-	if selectList != nil && selectList.IgnoreAllRow() {
-		for i := 0; i < length; i++ {
-			if err := vector.MustFunctionResult[float64](result).Append(0, true); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
+
 	source := vector.GenerateFunctionStrParameter(ivecs[0])
 	rs := vector.MustFunctionResult[float64](result)
-	evalAll := selectList == nil || selectList.ShouldEvalAllRow()
+	evalAll := true
 	for i := uint64(0); i < uint64(length); i++ {
-		if !evalAll && !selectList.Contains(i) {
+		if !evalAll {
 			if err := rs.Append(0, true); err != nil {
 				return err
 			}
@@ -3281,7 +3510,7 @@ func jsonToNumeric(ctx context.Context, source vector.FunctionParameterWrapper[t
 	for i := uint64(0); i < uint64(length); i++ {
 		v, null := source.GetStrValue(i)
 		if null {
-			if err := jsonAppendNull(result, toType); err != nil {
+			if err := jsonAppendNull(result); err != nil {
 				return err
 			}
 			continue
@@ -3294,7 +3523,7 @@ func jsonToNumeric(ctx context.Context, source vector.FunctionParameterWrapper[t
 				return jsonCastErr(ctx, toType.Oid)
 			}
 			if isNull {
-				if err := jsonAppendNull(result, toType); err != nil {
+				if err := jsonAppendNull(result); err != nil {
 					return err
 				}
 				continue
@@ -3308,12 +3537,36 @@ func jsonToNumeric(ctx context.Context, source vector.FunctionParameterWrapper[t
 				return jsonCastErr(ctx, toType.Oid)
 			}
 			if isNull {
-				if err := jsonAppendNull(result, toType); err != nil {
+				if err := jsonAppendNull(result); err != nil {
 					return err
 				}
 				continue
 			}
 			if err := jsonAppendUint64(ctx, result, toType.Oid, value); err != nil {
+				return err
+			}
+		case types.T_decimal64, types.T_decimal128:
+			if text, exact := jsonIntegerText(bj); exact {
+				// An exact JSON integer converts through its digits, not a
+				// float64, so values above 2^53 keep every digit. Values the
+				// target cannot hold keep the float path's error below.
+				if appended, err := jsonAppendDecimalText(result, toType, text); err != nil {
+					return err
+				} else if appended {
+					continue
+				}
+			}
+			f, isNull, ok := jsonToScalar(bj)
+			if !ok {
+				return jsonCastErr(ctx, toType.Oid)
+			}
+			if isNull {
+				if err := jsonAppendNull(result); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := jsonAppendValue(ctx, result, toType, f); err != nil {
 				return err
 			}
 		default:
@@ -3322,7 +3575,7 @@ func jsonToNumeric(ctx context.Context, source vector.FunctionParameterWrapper[t
 				return jsonCastErr(ctx, toType.Oid)
 			}
 			if isNull {
-				if err := jsonAppendNull(result, toType); err != nil {
+				if err := jsonAppendNull(result); err != nil {
 					return err
 				}
 				continue
@@ -3333,6 +3586,37 @@ func jsonToNumeric(ctx context.Context, source vector.FunctionParameterWrapper[t
 		}
 	}
 	return nil
+}
+
+// jsonIntegerText returns the decimal digits of an INT64/UINT64 JSON scalar.
+func jsonIntegerText(bj bytejson.ByteJson) (string, bool) {
+	switch bj.Type {
+	case bytejson.TpCodeInt64:
+		return strconv.FormatInt(bj.GetInt64(), 10), true
+	case bytejson.TpCodeUint64:
+		return strconv.FormatUint(bj.GetUint64(), 10), true
+	default:
+		return "", false
+	}
+}
+
+func jsonAppendDecimalText(result vector.FunctionResultWrapper, toType types.Type, text string) (bool, error) {
+	switch toType.Oid {
+	case types.T_decimal64:
+		d, err := types.ParseDecimal64(text, toType.Width, toType.Scale)
+		if err != nil {
+			return false, nil
+		}
+		return true, vector.MustFunctionResult[types.Decimal64](result).Append(d, false)
+	case types.T_decimal128:
+		d, err := types.ParseDecimal128(text, toType.Width, toType.Scale)
+		if err != nil {
+			return false, nil
+		}
+		return true, vector.MustFunctionResult[types.Decimal128](result).Append(d, false)
+	default:
+		return false, nil
+	}
 }
 
 func jsonAppendInt64(ctx context.Context, result vector.FunctionResultWrapper, oid types.T, value int64) error {
@@ -3465,35 +3749,68 @@ func jsonDecimalToBool(text []byte) (value bool, valid bool) {
 	return false, true
 }
 
-func jsonAppendNull(result vector.FunctionResultWrapper, toType types.Type) error {
-	switch toType.Oid {
-	case types.T_int8:
-		return vector.MustFunctionResult[int8](result).Append(0, true)
-	case types.T_int16:
-		return vector.MustFunctionResult[int16](result).Append(0, true)
-	case types.T_int32:
-		return vector.MustFunctionResult[int32](result).Append(0, true)
-	case types.T_int64:
-		return vector.MustFunctionResult[int64](result).Append(0, true)
-	case types.T_uint8:
-		return vector.MustFunctionResult[uint8](result).Append(0, true)
-	case types.T_uint16:
-		return vector.MustFunctionResult[uint16](result).Append(0, true)
-	case types.T_uint32:
-		return vector.MustFunctionResult[uint32](result).Append(0, true)
-	case types.T_uint64:
-		return vector.MustFunctionResult[uint64](result).Append(0, true)
-	case types.T_float32:
-		return vector.MustFunctionResult[float32](result).Append(0, true)
-	case types.T_float64:
-		return vector.MustFunctionResult[float64](result).Append(0, true)
-	case types.T_decimal64:
-		return vector.MustFunctionResult[types.Decimal64](result).Append(0, true)
-	case types.T_decimal128:
-		return vector.MustFunctionResult[types.Decimal128](result).Append(types.Decimal128{}, true)
+// jsonScalarConditionalTruthy evaluates a JSON scalar the way MySQL's
+// conditional contexts (IF and searched CASE WHEN) coerce it: a string
+// converts through its leading numeric prefix, so "2tail" is true like 2 while
+// "abc" and the string "true" are false like 0; numbers compare against zero;
+// true/false keep their literal values; JSON null reports NULL exactly like a
+// SQL NULL condition. Composite values coerce to zero (false) instead of the
+// strict CAST's error. Explicit CAST ... AS BOOL keeps the strict ParseBool
+// kernel above; only conditional admission evaluates through this one.
+func jsonScalarConditionalTruthy(bj bytejson.ByteJson) (value bool, isNull bool, err error) {
+	switch bj.Type {
+	case bytejson.TpCodeLiteral:
+		if len(bj.Data) == 0 {
+			return false, false, nil
+		}
+		switch bj.Data[0] {
+		case bytejson.LiteralTrue:
+			return true, false, nil
+		case bytejson.LiteralNull:
+			return false, true, nil
+		case bytejson.LiteralFalse:
+			return false, false, nil
+		default:
+			return false, false, nil
+		}
+	case bytejson.TpCodeInt64:
+		return bj.GetInt64() != 0, false, nil
+	case bytejson.TpCodeUint64:
+		return bj.GetUint64() != 0, false, nil
+	case bytejson.TpCodeFloat64:
+		return bj.GetFloat64() != 0, false, nil
+	case bytejson.TpCodeDecimal:
+		// A decimal scalar compares its exact stored value against zero; the
+		// textual decimal compare never rounds through a float.
+		value, valid := jsonDecimalToBool(bj.GetString())
+		if !valid {
+			return false, false, nil
+		}
+		return value, false, nil
+	case bytejson.TpCodeString:
+		prefix, negative, ok := scanDecimalFloatPrefix(string(bj.GetString()))
+		if !ok {
+			return false, false, nil
+		}
+		value, valid := parseSaturatedDecimalFloatPrefix(prefix, negative, 64)
+		if !valid {
+			return false, false, nil
+		}
+		return value != 0, false, nil
 	default:
+		// Objects and arrays coerce to zero in a numeric context the same way
+		// their text has no numeric prefix.
+		return false, false, nil
+	}
+}
+
+func jsonAppendNull(result vector.FunctionResultWrapper) error {
+	r, ok := result.(interface{ AppendMustNull() })
+	if !ok {
 		panic("jsonAppendNull: unsupported type")
 	}
+	r.AppendMustNull()
+	return nil
 }
 
 func jsonAppendValue(ctx context.Context, result vector.FunctionResultWrapper, toType types.Type, f float64) error {
@@ -3531,38 +3848,43 @@ func jsonAppendValue(ctx context.Context, result vector.FunctionResultWrapper, t
 
 func enumToOthers(ctx context.Context,
 	source vector.FunctionParameterWrapper[types.Enum],
-	toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList, strictStringWidth ...bool) error {
+	toType types.Type, result vector.FunctionResultWrapper, length int, strictStringWidth ...bool) error {
 	switch toType.Oid {
+	case types.T_bool:
+		// A boolean context (WHERE, AND/OR/NOT, CASE WHEN, IS TRUE/FALSE)
+		// evaluates the stored ordinal numerically; MySQL keeps NULL as NULL.
+		rs := vector.MustFunctionResult[bool](result)
+		return numericToBool(source, rs, length)
 	case types.T_int8:
-		return numericToNumeric(ctx, source, vector.MustFunctionResult[int8](result), length, selectList)
+		return numericToNumeric(ctx, source, vector.MustFunctionResult[int8](result), length)
 	case types.T_int16:
-		return numericToNumeric(ctx, source, vector.MustFunctionResult[int16](result), length, selectList)
+		return numericToNumeric(ctx, source, vector.MustFunctionResult[int16](result), length)
 	case types.T_int32:
-		return numericToNumeric(ctx, source, vector.MustFunctionResult[int32](result), length, selectList)
+		return numericToNumeric(ctx, source, vector.MustFunctionResult[int32](result), length)
 	case types.T_int64:
-		return numericToNumeric(ctx, source, vector.MustFunctionResult[int64](result), length, selectList)
+		return numericToNumeric(ctx, source, vector.MustFunctionResult[int64](result), length)
 	case types.T_uint8:
-		return numericToNumeric(ctx, source, vector.MustFunctionResult[uint8](result), length, selectList)
+		return numericToNumeric(ctx, source, vector.MustFunctionResult[uint8](result), length)
 	case types.T_uint16, types.T_uint128:
 		rs := vector.MustFunctionResult[uint16](result)
-		return enumToUint16(source, rs, length, selectList)
+		return enumToUint16(source, rs, length)
 	case types.T_uint32:
-		return numericToNumeric(ctx, source, vector.MustFunctionResult[uint32](result), length, selectList)
+		return numericToNumeric(ctx, source, vector.MustFunctionResult[uint32](result), length)
 	case types.T_uint64:
-		return numericToNumeric(ctx, source, vector.MustFunctionResult[uint64](result), length, selectList)
+		return numericToNumeric(ctx, source, vector.MustFunctionResult[uint64](result), length)
 	case types.T_float32:
-		return numericToNumeric(ctx, source, vector.MustFunctionResult[float32](result), length, selectList)
+		return numericToNumeric(ctx, source, vector.MustFunctionResult[float32](result), length)
 	case types.T_float64:
-		return numericToNumeric(ctx, source, vector.MustFunctionResult[float64](result), length, selectList)
+		return numericToNumeric(ctx, source, vector.MustFunctionResult[float64](result), length)
 	case types.T_decimal64:
-		return unsignedToDecimal64(source, vector.MustFunctionResult[types.Decimal64](result), length, selectList)
+		return unsignedToDecimal64(source, vector.MustFunctionResult[types.Decimal64](result), length)
 	case types.T_decimal128:
-		return unsignedToDecimal128(source, vector.MustFunctionResult[types.Decimal128](result), length, selectList)
+		return unsignedToDecimal128(source, vector.MustFunctionResult[types.Decimal128](result), length)
 	case types.T_decimal256:
-		return unsignedToDecimal256(source, vector.MustFunctionResult[types.Decimal256](result), length, selectList)
+		return unsignedToDecimal256(source, vector.MustFunctionResult[types.Decimal256](result), length)
 	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary, types.T_blob, types.T_text, types.T_datalink:
 		rs := vector.MustFunctionResult[types.Varlena](result)
-		return enumToStr(ctx, source, rs, length, selectList, strictStringWidth...)
+		return enumToStr(ctx, source, rs, length, strictStringWidth...)
 	case types.T_enum:
 		rs := vector.MustFunctionResult[types.Enum](result)
 		return rs.DupFromParameter(source, length)
@@ -3606,8 +3928,7 @@ func ConvertToFixedFloat(value, factor, maxValue float64) (rounded float64, outO
 
 func floatToFixFloat[T1, T2 constraints.Float](
 	ctx context.Context,
-	from vector.FunctionParameterWrapper[T1], to *vector.FunctionResult[T2], length int, selectList *FunctionSelectList) error {
-
+	from vector.FunctionParameterWrapper[T1], to *vector.FunctionResult[T2], length int) error {
 	pow := math.Pow10(int(to.GetType().Scale))
 	max_value := math.Pow10(int(to.GetType().Width - to.GetType().Scale))
 	max_value -= 1.0 / pow
@@ -3650,16 +3971,44 @@ func floatNumToFixFloat[T1 constraints.Float](
 	return T1(v), nil
 }
 
+// widenIntegerBatch borrows a flat, non-NULL input and writes the result
+// prepared by PreExtendAndReset. Only these same-sign conversions preserve the
+// entire source domain. A handled result must return without further Append.
+func widenIntegerBatch[T1, T2 constraints.Integer | constraints.Float](
+	from vector.FunctionParameterWrapper[T1], to *vector.FunctionResult[T2], length int) bool {
+	source := from.GetSourceVector()
+	if length <= 0 || source.IsConst() || !source.GetNulls().IsEmpty() {
+		return false
+	}
+	sourceOID, targetOID := source.GetType().Oid, to.GetType().Oid
+	if !((targetOID == types.T_int64 && (sourceOID == types.T_int8 || sourceOID == types.T_int16 || sourceOID == types.T_int32)) ||
+		(targetOID == types.T_uint64 && (sourceOID == types.T_uint8 || sourceOID == types.T_uint16 || sourceOID == types.T_uint32))) {
+		return false
+	}
+	values := vector.MustFixedColWithTypeCheck[T1](source)
+	dst := vector.MustFixedColWithTypeCheck[T2](to.GetResultVector())
+	_ = values[length-1]
+	_ = dst[length-1]
+	for i := 0; i < length; i++ {
+		dst[i] = T2(values[i])
+	}
+	return true
+}
+
 // XXX do not use it to cast float to integer, please use floatToInteger
 func numericToNumeric[T1, T2 constraints.Integer | constraints.Float](
 	ctx context.Context,
-	from vector.FunctionParameterWrapper[T1], to *vector.FunctionResult[T2], length int, selectList *FunctionSelectList) error {
+	from vector.FunctionParameterWrapper[T1], to *vector.FunctionResult[T2], length int) error {
 	var i uint64
 	var dftValue T2
 	times := uint64(length)
 
 	if to.GetType().Scale >= 0 && to.GetType().Width > 0 {
 		return integerToFixFloat(ctx, from, to, times)
+	}
+
+	if widenIntegerBatch(from, to, length) {
+		return nil
 	}
 
 	if err := overflowForNumericToNumeric[T1, T2](ctx, from.UnSafeGetAllValue(),
@@ -3686,7 +4035,7 @@ func numericToBitWithIgnore[T constraints.Integer | constraints.Float](
 	ctx context.Context, proc *process.Process,
 	from vector.FunctionParameterWrapper[T],
 	to *vector.FunctionResult[uint64], bitSize int,
-	length int, selectList *FunctionSelectList) error {
+	length int) error {
 	max := maxBitValue(bitSize)
 	for i := 0; i < length; i++ {
 		v, null := from.GetValue(uint64(i))
@@ -3778,7 +4127,7 @@ func floatExceedsBitRange(value float64, bitSize int) bool {
 func floatToInteger[T1 constraints.Float, T2 constraints.Integer](
 	ctx context.Context,
 	from vector.FunctionParameterWrapper[T1], to *vector.FunctionResult[T2],
-	length int, selectList *FunctionSelectList) error {
+	length int) error {
 	var i uint64
 	var dftValue T2
 	times := uint64(length)
@@ -3800,9 +4149,25 @@ func floatToInteger[T1 constraints.Float, T2 constraints.Integer](
 	return nil
 }
 
+// decimalToBool follows MySQL: any non-zero DECIMAL is TRUE, NULL stays NULL.
+// Every DECIMAL width stores zero as all-zero bits, so comparing with the zero
+// value of the type is exact for negative and fractional values alike.
+func decimalToBool[T types.Decimal64 | types.Decimal128 | types.Decimal256](
+	from vector.FunctionParameterWrapper[T],
+	to *vector.FunctionResult[bool], length int) error {
+	var zero T
+	for i := uint64(0); i < uint64(length); i++ {
+		v, null := from.GetValue(i)
+		if err := to.Append(!null && v != zero, null); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func numericToBool[T constraints.Integer | constraints.Float](
 	from vector.FunctionParameterWrapper[T],
-	to *vector.FunctionResult[bool], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[bool], length int) error {
 	var i uint64
 	l := uint64(length)
 	for i = 0; i < l; i++ {
@@ -3873,15 +4238,9 @@ func boolToStr(
 
 func boolToInteger[T constraints.Integer](
 	from vector.FunctionParameterWrapper[bool],
-	to *vector.FunctionResult[T], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[T], length int) error {
 	var dft T
 	for i := uint64(0); i < uint64(length); i++ {
-		if functionRowSkipped(selectList, i) {
-			if err := to.Append(dft, true); err != nil {
-				return err
-			}
-			continue
-		}
 		v, null := from.GetValue(i)
 		if null {
 			if err := to.Append(dft, true); err != nil {
@@ -3902,17 +4261,48 @@ func boolToInteger[T constraints.Integer](
 	return nil
 }
 
+// boolToDecimal follows MySQL: TRUE is 1 and FALSE is 0 in a DECIMAL
+// context. one carries the value 1 already scaled to the target type, so the
+// loop only copies it and never loses the target scale. An assignment target
+// carries the declared column width, so TRUE has to fit exactly like the
+// integer 1 (#30639); a synthesized expression cast reports a zero width and
+// skips the bound, matching the integer conversion rules.
+func boolToDecimal[T types.Decimal64 | types.Decimal128 | types.Decimal256](
+	from vector.FunctionParameterWrapper[bool],
+	to *vector.FunctionResult[T], length int, one T) error {
+	var zero T
+	toType := to.GetType()
+	// The check is constant per vector: every TRUE row carries the same one.
+	var oneErr error
+	switch v := any(one).(type) {
+	case types.Decimal64:
+		oneErr = checkIntDecimal64Width(int64(1), v, toType.Width, toType.Scale)
+	case types.Decimal128:
+		oneErr = checkIntDecimal128Width(int64(1), v, intDecimal128WidthLimit(toType.Width), toType.Width, toType.Scale)
+	case types.Decimal256:
+		oneErr = checkIntDecimal256Width(int64(1), v, intDecimal256WidthLimit(toType.Width), toType.Width, toType.Scale)
+	}
+	for i := uint64(0); i < uint64(length); i++ {
+		v, null := from.GetValue(i)
+		r := zero
+		if v && !null {
+			if oneErr != nil {
+				return oneErr
+			}
+			r = one
+		}
+		if err := to.Append(r, null); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func boolToFloat[T constraints.Float](
 	from vector.FunctionParameterWrapper[bool],
-	to *vector.FunctionResult[T], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[T], length int) error {
 	var dft T
 	for i := uint64(0); i < uint64(length); i++ {
-		if functionRowSkipped(selectList, i) {
-			if err := to.Append(dft, true); err != nil {
-				return err
-			}
-			continue
-		}
 		v, null := from.GetValue(i)
 		if null {
 			if err := to.Append(dft, true); err != nil {
@@ -3935,7 +4325,7 @@ func boolToFloat[T constraints.Float](
 // MySQL behavior: true -> 2001, false -> 0
 func boolToYear(
 	from vector.FunctionParameterWrapper[bool],
-	to *vector.FunctionResult[types.MoYear], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.MoYear], length int) error {
 	var i uint64
 	l := uint64(length)
 	for i = 0; i < l; i++ {
@@ -3982,10 +4372,22 @@ func bitToStr(
 	}
 
 	if toType.Oid == types.T_binary && toType.Scale == -1 {
+		// Explicit CAST(BIT AS BINARY)/(BINARY(n)) must carry the source's
+		// declared width as ceil(width/8) big-endian bytes (issue #32122:
+		// BIT(64) 258 is 0000000000000102, not the little-endian minimal
+		// 0201) before the BINARY(n) truncation/right-padding rules.
+		byteWidth := int(from.GetType().Width+7) / 8
+		if byteWidth < 1 {
+			byteWidth = 1
+		}
+		if byteWidth > 8 {
+			byteWidth = 8
+		}
+		var buf [8]byte
 		for i := 0; i < length; i++ {
 			v, null := from.GetValue(uint64(i))
-			b := uint64ToBytes(v)
-			if err := explicitCastToBinary(toType, b, null, to); err != nil {
+			binary.BigEndian.PutUint64(buf[:], v)
+			if err := explicitCastToBinary(toType, buf[8-byteWidth:], null, to); err != nil {
 				return err
 			}
 		}
@@ -4026,9 +4428,106 @@ func bitToStr(
 	return nil
 }
 
+// DECIMAL(p,s) is bounded by -10^width < value < 10^width, the same rule
+// ParseDecimal64/128/256 apply to string sources. Integer sources used to
+// skip this check, so an out-of-range integer was scaled into the target
+// and persisted (issue #30367). The source value is included in the error
+// text, matching the string-source diagnostic.
+func checkIntDecimal64Width[T constraints.Integer](v T, scaled types.Decimal64, width, scale int32) error {
+	// A zero width marks a synthesized cast without a declared DECIMAL
+	// precision (e.g. binder-internal uint64 -> decimal128 promotion); only
+	// declared column widths (always >= 1) enforce the assignment bound.
+	if width <= 0 {
+		return nil
+	}
+	if width > 18 {
+		width = 18
+	}
+	z := types.Decimal64(types.Pow10[width])
+	if scaled.Sign() {
+		if z.Minus().Less(scaled) {
+			return nil
+		}
+	} else if scaled.Less(z) {
+		return nil
+	}
+	return moerr.NewInvalidInputNoCtxf("%v beyond the range, can't be converted to Decimal64(%d,%d).", v, width, scale)
+}
+
+// Compute wide precision bounds once per vector, rather than rebuilding the
+// same power of ten with wide multiplications for every non-NULL row.
+func intDecimal128WidthLimit(width int32) types.Decimal128 {
+	if width <= 0 {
+		return types.Decimal128{}
+	}
+	if width > 38 {
+		width = 38
+	}
+	var z types.Decimal128
+	if width <= 19 {
+		z = types.Decimal128{B0_63: types.Pow10[width]}
+	} else {
+		z, _ = types.Decimal128{B0_63: types.Pow10[19]}.Mul128(types.Decimal128{B0_63: types.Pow10[width-19]})
+	}
+	return z
+}
+
+func checkIntDecimal128Width[T constraints.Integer](v T, scaled, z types.Decimal128, width, scale int32) error {
+	// See checkIntDecimal64Width: synthesized zero-width casts carry no
+	// declared precision to enforce.
+	if width <= 0 {
+		return nil
+	}
+	if scaled.Sign() {
+		if z.Minus().Less(scaled) {
+			return nil
+		}
+	} else if scaled.Less(z) {
+		return nil
+	}
+	return moerr.NewInvalidInputNoCtxf("%v beyond the range, can't be converted to Decimal128(%d,%d).", v, min(width, 38), scale)
+}
+
+func intDecimal256WidthLimit(width int32) types.Decimal256 {
+	if width <= 0 {
+		return types.Decimal256{}
+	}
+	if width > 76 {
+		width = 76
+	}
+	z := types.Decimal256{B0_63: 1}
+	left := width
+	// 10^76 fits into 256 bits, so these multiplications cannot overflow for
+	// width values the DECIMAL type admits.
+	for left > 19 {
+		z, _ = z.Mul256(types.Decimal256{B0_63: types.Pow10[19]})
+		left -= 19
+	}
+	if left > 0 {
+		z, _ = z.Mul256(types.Decimal256{B0_63: types.Pow10[left]})
+	}
+	return z
+}
+
+func checkIntDecimal256Width[T constraints.Integer](v T, scaled, z types.Decimal256, width, scale int32) error {
+	// See checkIntDecimal64Width: synthesized zero-width casts carry no
+	// declared precision to enforce.
+	if width <= 0 {
+		return nil
+	}
+	if scaled.Sign() {
+		if z.Minus().Less(scaled) {
+			return nil
+		}
+	} else if scaled.Less(z) {
+		return nil
+	}
+	return moerr.NewInvalidInputNoCtxf("%v beyond the range, can't be converted to Decimal256(%d,%d).", v, min(width, 76), scale)
+}
+
 func signedToDecimal64[T1 constraints.Signed](
 	from vector.FunctionParameterWrapper[T1],
-	to *vector.FunctionResult[types.Decimal64], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.Decimal64], length int) error {
 	var i uint64
 	l := uint64(length)
 	var dft types.Decimal64
@@ -4040,7 +4539,13 @@ func signedToDecimal64[T1 constraints.Signed](
 				return err
 			}
 		} else {
-			result, _ := types.Decimal64(uint64(v)).Scale(totype.Scale)
+			result, err := types.Decimal64(uint64(v)).Scale(totype.Scale)
+			if err != nil {
+				return err
+			}
+			if err := checkIntDecimal64Width(v, result, totype.Width, totype.Scale); err != nil {
+				return err
+			}
 			if err := to.Append(result, false); err != nil {
 				return err
 			}
@@ -4051,11 +4556,12 @@ func signedToDecimal64[T1 constraints.Signed](
 
 func signedToDecimal128[T1 constraints.Signed](
 	from vector.FunctionParameterWrapper[T1],
-	to *vector.FunctionResult[types.Decimal128], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.Decimal128], length int) error {
 	var i uint64
 	l := uint64(length)
 	var dft types.Decimal128
 	totype := to.GetType()
+	limit := intDecimal128WidthLimit(totype.Width)
 	for i = 0; i < l; i++ {
 		v, null := from.GetValue(i)
 		if null {
@@ -4067,7 +4573,13 @@ func signedToDecimal128[T1 constraints.Signed](
 			if v < 0 {
 				result.B64_127 = ^result.B64_127
 			}
-			result, _ = result.Scale(totype.Scale)
+			result, err := result.Scale(totype.Scale)
+			if err != nil {
+				return err
+			}
+			if err := checkIntDecimal128Width(v, result, limit, totype.Width, totype.Scale); err != nil {
+				return err
+			}
 			if err := to.Append(result, false); err != nil {
 				return err
 			}
@@ -4078,7 +4590,7 @@ func signedToDecimal128[T1 constraints.Signed](
 
 func unsignedToDecimal64[T1 constraints.Unsigned](
 	from vector.FunctionParameterWrapper[T1],
-	to *vector.FunctionResult[types.Decimal64], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.Decimal64], length int) error {
 	var i uint64
 	l := uint64(length)
 	var dft types.Decimal64
@@ -4090,8 +4602,19 @@ func unsignedToDecimal64[T1 constraints.Unsigned](
 				return err
 			}
 		} else {
+			// A uint64 magnitude beyond math.MaxInt64 wraps negative inside
+			// Decimal64; treat it as out of range instead (#30367).
+			if uint64(v) > uint64(math.MaxInt64) {
+				return moerr.NewInvalidInputNoCtxf("%v beyond the range, can't be converted to Decimal64(%d,%d).", v, totype.Width, totype.Scale)
+			}
 			result := types.Decimal64(uint64(v))
-			result, _ = result.Scale(totype.Scale)
+			result, err := result.Scale(totype.Scale)
+			if err != nil {
+				return err
+			}
+			if err := checkIntDecimal64Width(v, result, totype.Width, totype.Scale); err != nil {
+				return err
+			}
 			if err := to.Append(result, false); err != nil {
 				return err
 			}
@@ -4102,11 +4625,12 @@ func unsignedToDecimal64[T1 constraints.Unsigned](
 
 func unsignedToDecimal128[T1 constraints.Unsigned](
 	from vector.FunctionParameterWrapper[T1],
-	to *vector.FunctionResult[types.Decimal128], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.Decimal128], length int) error {
 	var i uint64
 	l := uint64(length)
 	var dft types.Decimal128
 	totype := to.GetType()
+	limit := intDecimal128WidthLimit(totype.Width)
 	for i = 0; i < l; i++ {
 		v, null := from.GetValue(i)
 		if null {
@@ -4115,7 +4639,13 @@ func unsignedToDecimal128[T1 constraints.Unsigned](
 			}
 		} else {
 			result := types.Decimal128{B0_63: uint64(v), B64_127: 0}
-			result, _ = result.Scale(totype.Scale)
+			result, err := result.Scale(totype.Scale)
+			if err != nil {
+				return err
+			}
+			if err := checkIntDecimal128Width(v, result, limit, totype.Width, totype.Scale); err != nil {
+				return err
+			}
 			if err := to.Append(result, false); err != nil {
 				return err
 			}
@@ -4126,11 +4656,12 @@ func unsignedToDecimal128[T1 constraints.Unsigned](
 
 func signedToDecimal256[T1 constraints.Signed](
 	from vector.FunctionParameterWrapper[T1],
-	to *vector.FunctionResult[types.Decimal256], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.Decimal256], length int) error {
 	var i uint64
 	l := uint64(length)
 	var dft types.Decimal256
 	totype := to.GetType()
+	limit := intDecimal256WidthLimit(totype.Width)
 	for i = 0; i < l; i++ {
 		v, null := from.GetValue(i)
 		if null {
@@ -4146,6 +4677,9 @@ func signedToDecimal256[T1 constraints.Signed](
 			if err != nil {
 				return err
 			}
+			if err := checkIntDecimal256Width(v, result, limit, totype.Width, totype.Scale); err != nil {
+				return err
+			}
 			if err := to.Append(result, false); err != nil {
 				return err
 			}
@@ -4156,11 +4690,12 @@ func signedToDecimal256[T1 constraints.Signed](
 
 func unsignedToDecimal256[T1 constraints.Unsigned](
 	from vector.FunctionParameterWrapper[T1],
-	to *vector.FunctionResult[types.Decimal256], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.Decimal256], length int) error {
 	var i uint64
 	l := uint64(length)
 	var dft types.Decimal256
 	totype := to.GetType()
+	limit := intDecimal256WidthLimit(totype.Width)
 	for i = 0; i < l; i++ {
 		v, null := from.GetValue(i)
 		if null {
@@ -4170,6 +4705,9 @@ func unsignedToDecimal256[T1 constraints.Unsigned](
 		} else {
 			result, err := types.Decimal256{B0_63: uint64(v)}.Scale(totype.Scale)
 			if err != nil {
+				return err
+			}
+			if err := checkIntDecimal256Width(v, result, limit, totype.Width, totype.Scale); err != nil {
 				return err
 			}
 			if err := to.Append(result, false); err != nil {
@@ -4210,7 +4748,7 @@ func decimal64ToDecimal256(
 }
 func floatToDecimal64[T constraints.Float](
 	from vector.FunctionParameterWrapper[T],
-	to *vector.FunctionResult[types.Decimal64], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.Decimal64], length int) error {
 	var i uint64
 	l := uint64(length)
 	var dft types.Decimal64
@@ -4237,7 +4775,7 @@ func floatToDecimal64[T constraints.Float](
 
 func floatToDecimal128[T constraints.Float](
 	from vector.FunctionParameterWrapper[T],
-	to *vector.FunctionResult[types.Decimal128], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.Decimal128], length int) error {
 	var i uint64
 	l := uint64(length)
 	var dft types.Decimal128
@@ -4264,7 +4802,7 @@ func floatToDecimal128[T constraints.Float](
 
 func floatToDecimal256[T constraints.Float](
 	from vector.FunctionParameterWrapper[T],
-	to *vector.FunctionResult[types.Decimal256], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.Decimal256], length int) error {
 	var i uint64
 	l := uint64(length)
 	var dft types.Decimal256
@@ -4290,7 +4828,7 @@ func floatToDecimal256[T constraints.Float](
 }
 
 func signedToStr[T constraints.Integer](
-	ctx context.Context,
+	ctx context.Context, proc *process.Process,
 	from vector.FunctionParameterWrapper[T],
 	to *vector.FunctionResult[types.Varlena], length int, toType types.Type, strictStringWidth ...bool) error {
 	var i uint64
@@ -4315,6 +4853,7 @@ func signedToStr[T constraints.Integer](
 			}
 		} else {
 			result := []byte(strconv.FormatInt(int64(v), 10))
+			result = truncateNumericBinaryAssignment(proc, result, toType, i, strictStringWidth)
 			if toType.Oid == types.T_binary || toType.Oid == types.T_varbinary {
 				if int32(len(result)) > toType.Width {
 					return moerr.NewDataTruncatedNoCtx("Signed", " truncated for binary/varbinary")
@@ -4340,7 +4879,7 @@ func signedToStr[T constraints.Integer](
 }
 
 func unsignedToStr[T constraints.Unsigned](
-	ctx context.Context,
+	ctx context.Context, proc *process.Process,
 	from vector.FunctionParameterWrapper[T],
 	to *vector.FunctionResult[types.Varlena], length int, toType types.Type, strictStringWidth ...bool) error {
 	var i uint64
@@ -4364,6 +4903,7 @@ func unsignedToStr[T constraints.Unsigned](
 			}
 		} else {
 			result := []byte(strconv.FormatUint(uint64(v), 10))
+			result = truncateNumericBinaryAssignment(proc, result, toType, i, strictStringWidth)
 			if toType.Oid == types.T_binary || toType.Oid == types.T_varbinary {
 				if int32(len(result)) > toType.Width {
 					return moerr.NewDataTruncatedNoCtx("Unsigned", "truncated for binary/varbinary")
@@ -4389,9 +4929,13 @@ func unsignedToStr[T constraints.Unsigned](
 }
 
 func floatToStr[T constraints.Float](
-	ctx context.Context,
+	ctx context.Context, proc *process.Process,
 	from vector.FunctionParameterWrapper[T],
 	to *vector.FunctionResult[types.Varlena], length int, toType types.Type, strictStringWidth ...bool) error {
+	formatFloat := floatToBytes
+	if LegacyFloatStringFormatting(ctx) {
+		formatFloat = legacyFloatToBytes
+	}
 	var i uint64
 	l := uint64(length)
 	bitSize := int(unsafe.Sizeof(T(0)) * 8)
@@ -4399,7 +4943,7 @@ func floatToStr[T constraints.Float](
 	if toType.Oid == types.T_binary && toType.Scale == -1 {
 		for i = 0; i < l; i++ {
 			v, null := from.GetValue(i)
-			v1 := floatToBytes(float64(v), bitSize)
+			v1 := formatFloat(float64(v), bitSize)
 			if err := explicitCastToBinary(toType, v1, null, to); err != nil {
 				return err
 			}
@@ -4414,7 +4958,8 @@ func floatToStr[T constraints.Float](
 			}
 		} else {
 			// float to string, [-14,15] convert to exponent.
-			result := floatToBytes(float64(v), bitSize)
+			result := formatFloat(float64(v), bitSize)
+			result = truncateNumericBinaryAssignment(proc, result, toType, i, strictStringWidth)
 			if toType.Oid == types.T_binary || toType.Oid == types.T_varbinary {
 				if int32(len(result)) > toType.Width {
 					return moerr.NewDataTruncatedNoCtx("Float", "truncated for binary/varbinary")
@@ -4441,7 +4986,7 @@ func floatToStr[T constraints.Float](
 
 func integerToTimestamp[T constraints.Integer](
 	from vector.FunctionParameterWrapper[T],
-	to *vector.FunctionResult[types.Timestamp], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.Timestamp], length int) error {
 	var i uint64
 	l := uint64(length)
 	var dft types.Timestamp
@@ -4465,7 +5010,7 @@ func integerToTimestamp[T constraints.Integer](
 func integerToTime[T constraints.Integer](
 	proc *process.Process,
 	from vector.FunctionParameterWrapper[T],
-	to *vector.FunctionResult[types.Time], length int, selectList *FunctionSelectList, mode castMode) error {
+	to *vector.FunctionResult[types.Time], length int, mode castMode) error {
 	ctx := proc.Ctx
 	truncate, err := process.ResolveTimeTruncateFractional(proc)
 	if err != nil {
@@ -4543,7 +5088,7 @@ func integerTimeInput[T constraints.Integer](value T) (int64, bool) {
 func integerToEnum[T constraints.Integer](
 	ctx context.Context,
 	from vector.FunctionParameterWrapper[T],
-	to *vector.FunctionResult[types.Enum], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.Enum], length int) error {
 	var i uint64
 	l := uint64(length)
 	var dft types.Enum
@@ -4570,9 +5115,9 @@ func integerToEnum[T constraints.Integer](
 	return nil
 }
 
-func dateToSigned[T int32 | int64](
+func dateToSigned[T int32 | int64 | uint64](
 	from vector.FunctionParameterWrapper[types.Date],
-	to *vector.FunctionResult[T], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[T], length int) error {
 	var i uint64
 	for i = 0; i < uint64(length); i++ {
 		v, null := from.GetValue(i)
@@ -4592,7 +5137,7 @@ func dateToSigned[T int32 | int64](
 
 func dateToDecimal64(
 	from vector.FunctionParameterWrapper[types.Date],
-	to *vector.FunctionResult[types.Decimal64], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.Decimal64], length int) error {
 	var i uint64
 	l := uint64(length)
 	var dft types.Decimal64
@@ -4618,7 +5163,7 @@ func dateToDecimal64(
 
 func dateToDecimal128(
 	from vector.FunctionParameterWrapper[types.Date],
-	to *vector.FunctionResult[types.Decimal128], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.Decimal128], length int) error {
 	var i uint64
 	l := uint64(length)
 	var dft types.Decimal128
@@ -4691,7 +5236,7 @@ func packedDatetimeDecimal128(v types.Datetime, toType types.Type) (types.Decima
 
 func dateToTime(
 	from vector.FunctionParameterWrapper[types.Date],
-	to *vector.FunctionResult[types.Time], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.Time], length int) error {
 	var i uint64
 	l := uint64(length)
 	for i = 0; i < l; i++ {
@@ -4712,7 +5257,7 @@ func dateToTime(
 func datetimeToTime(
 	proc *process.Process,
 	from vector.FunctionParameterWrapper[types.Datetime],
-	to *vector.FunctionResult[types.Time], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.Time], length int) error {
 	var i uint64
 	l := uint64(length)
 	totype := to.GetType()
@@ -4802,7 +5347,7 @@ func dateToTimestamp(
 func datetimeToInt32(
 	ctx context.Context,
 	from vector.FunctionParameterWrapper[types.Datetime],
-	to *vector.FunctionResult[int32], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[int32], length int) error {
 	var i uint64
 	l := uint64(length)
 	for i = 0; i < l; i++ {
@@ -4824,9 +5369,9 @@ func datetimeToInt32(
 	return nil
 }
 
-func datetimeToInt64(
+func datetimeToInt64[T int64 | uint64](
 	from vector.FunctionParameterWrapper[types.Datetime],
-	to *vector.FunctionResult[int64], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[T], length int) error {
 	var i uint64
 	l := uint64(length)
 	for i = 0; i < l; i++ {
@@ -4837,7 +5382,7 @@ func datetimeToInt64(
 			}
 		} else {
 			val := packedDatetimeInt64(v)
-			if err := to.Append(val, false); err != nil {
+			if err := to.Append(T(val), false); err != nil {
 				return err
 			}
 		}
@@ -4848,7 +5393,7 @@ func datetimeToInt64(
 func datetimeToDecimal64(
 	ctx context.Context,
 	from vector.FunctionParameterWrapper[types.Datetime],
-	to *vector.FunctionResult[types.Decimal64], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.Decimal64], length int) error {
 	var i uint64
 	l := uint64(length)
 	var dft types.Decimal64
@@ -4874,7 +5419,7 @@ func datetimeToDecimal64(
 func datetimeToDecimal128(
 	ctx context.Context,
 	from vector.FunctionParameterWrapper[types.Datetime],
-	to *vector.FunctionResult[types.Decimal128], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.Decimal128], length int) error {
 	var i uint64
 	l := uint64(length)
 	var dft types.Decimal128
@@ -4941,7 +5486,7 @@ func datetimeToTimestamp(
 
 func dateToDatetime(
 	from vector.FunctionParameterWrapper[types.Date],
-	to *vector.FunctionResult[types.Datetime], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.Datetime], length int) error {
 	var i uint64
 	l := uint64(length)
 	for i = 0; i < l; i++ {
@@ -5183,7 +5728,7 @@ func timestampToDatetime(
 
 func timeToDatetime(
 	from vector.FunctionParameterWrapper[types.Time],
-	to *vector.FunctionResult[types.Datetime], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.Datetime], length int) error {
 	var i uint64
 	l := uint64(length)
 	totype := to.GetType()
@@ -5204,7 +5749,7 @@ func timeToDatetime(
 
 func datetimeToDate(
 	from vector.FunctionParameterWrapper[types.Datetime],
-	to *vector.FunctionResult[types.Date], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.Date], length int) error {
 	var i uint64
 	l := uint64(length)
 	for i = 0; i < l; i++ {
@@ -5222,10 +5767,35 @@ func datetimeToDate(
 	return nil
 }
 
+func datetimeToDateAssignment(proc *process.Process,
+	from vector.FunctionParameterWrapper[types.Datetime], to *vector.FunctionResult[types.Date],
+	length int, mode castMode) error {
+	for row := 0; row < length; row++ {
+		value, isNull := from.GetValue(uint64(row))
+		if isNull {
+			if err := to.Append(0, true); err != nil {
+				return err
+			}
+			continue
+		}
+		if value.Hour() != 0 || value.Minute() != 0 || value.Sec() != 0 || value.MicroSec() != 0 {
+			if mode == castModeStrictStringWidth && !statementIgnore(proc) &&
+				(proc == nil || proc.Ctx == nil || proc.Ctx.Value(defines.AlterCopyOpt{}) == nil) {
+				return moerr.NewTruncatedWrongValue(proc.Ctx, "date", value.String())
+			}
+			appendStrToDateWarning(proc, moerr.ER_TRUNCATED_WRONG_VALUE, "Incorrect date value", "", []byte(value.String()))
+		}
+		if err := to.Append(value.ToDate(), false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func timestampToInt32(
 	ctx context.Context,
 	from vector.FunctionParameterWrapper[types.Timestamp],
-	to *vector.FunctionResult[int32], length int, zone *time.Location, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[int32], length int, zone *time.Location) error {
 	var i uint64
 	for i = 0; i < uint64(length); i++ {
 		v, null := from.GetValue(i)
@@ -5246,9 +5816,9 @@ func timestampToInt32(
 	return nil
 }
 
-func timestampToInt64(
+func timestampToInt64[T int64 | uint64](
 	from vector.FunctionParameterWrapper[types.Timestamp],
-	to *vector.FunctionResult[int64], length int, zone *time.Location, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[T], length int, zone *time.Location) error {
 	var i uint64
 	for i = 0; i < uint64(length); i++ {
 		v, null := from.GetValue(i)
@@ -5258,7 +5828,7 @@ func timestampToInt64(
 			}
 		} else {
 			val := packedDatetimeInt64(v.ToDatetime(zone))
-			if err := to.Append(val, false); err != nil {
+			if err := to.Append(T(val), false); err != nil {
 				return err
 			}
 		}
@@ -5293,7 +5863,7 @@ func timestampToDate(
 
 func timestampToDecimal64(
 	from vector.FunctionParameterWrapper[types.Timestamp],
-	to *vector.FunctionResult[types.Decimal64], length int, zone *time.Location, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.Decimal64], length int, zone *time.Location) error {
 	var i uint64
 	l := uint64(length)
 	var dft types.Decimal64
@@ -5318,7 +5888,7 @@ func timestampToDecimal64(
 
 func timestampToDecimal128(
 	from vector.FunctionParameterWrapper[types.Timestamp],
-	to *vector.FunctionResult[types.Decimal128], length int, zone *time.Location, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.Decimal128], length int, zone *time.Location) error {
 	var i uint64
 	l := uint64(length)
 	var dft types.Decimal128
@@ -5344,7 +5914,7 @@ func timestampToDecimal128(
 func timeToInteger[T constraints.Integer](
 	ctx context.Context,
 	from vector.FunctionParameterWrapper[types.Time],
-	to *vector.FunctionResult[T], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[T], length int) error {
 	var i uint64
 	l := uint64(length)
 	var dft T
@@ -5370,7 +5940,7 @@ func timeToInteger[T constraints.Integer](
 
 func timeToDate(
 	from vector.FunctionParameterWrapper[types.Time],
-	to *vector.FunctionResult[types.Date], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.Date], length int) error {
 	var i uint64
 	l := uint64(length)
 	for i = 0; i < l; i++ {
@@ -5591,7 +6161,7 @@ func timeToStr(
 func timeToDecimal64(
 	ctx context.Context,
 	from vector.FunctionParameterWrapper[types.Time],
-	to *vector.FunctionResult[types.Decimal64], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.Decimal64], length int) error {
 	var i uint64
 	l := uint64(length)
 	var dft types.Decimal64
@@ -5623,7 +6193,7 @@ func timeToDecimal64(
 func timeToDecimal128(
 	ctx context.Context,
 	from vector.FunctionParameterWrapper[types.Time],
-	to *vector.FunctionResult[types.Decimal128], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.Decimal128], length int) error {
 	var i uint64
 	l := uint64(length)
 	var dft types.Decimal128
@@ -5652,10 +6222,17 @@ func timeToDecimal128(
 	return nil
 }
 
-func decimal64ToSigned[T constraints.Signed](
+// decimalIntegerSource preserves each physical decimal type's scaling and formatting.
+type decimalIntegerSource[D any] interface {
+	types.Decimal64 | types.Decimal128
+	Scale(int32) (D, error)
+	Format(int32) string
+}
+
+func decimalToSigned[D decimalIntegerSource[D], T constraints.Signed](
 	ctx context.Context,
-	from vector.FunctionParameterWrapper[types.Decimal64],
-	to *vector.FunctionResult[T], bitSize int, length int, selectList *FunctionSelectList) error {
+	from vector.FunctionParameterWrapper[D],
+	to *vector.FunctionResult[T], bitSize int, length int) error {
 	var i uint64
 	l := uint64(length)
 	fromTyp := from.GetType()
@@ -5686,93 +6263,11 @@ func decimal64ToSigned[T constraints.Signed](
 	return nil
 }
 
-func decimal128ToSigned[T constraints.Signed](
-	ctx context.Context,
-	from vector.FunctionParameterWrapper[types.Decimal128],
-	to *vector.FunctionResult[T], bitSize int, length int, selectList *FunctionSelectList) error {
-	var i uint64
-	l := uint64(length)
-	fromTyp := from.GetType()
-	for i = 0; i < l; i++ {
-		v, null := from.GetValue(i)
-		if null {
-			if err := to.Append(0, true); err != nil {
-				return err
-			}
-		} else {
-			x, err := v.Scale(-fromTyp.Scale)
-			if err != nil {
-				return err
-			}
-			xStr := x.Format(0)
-			result, err := strconv.ParseInt(xStr, 10, bitSize)
-			if err != nil {
-				return moerr.NewOutOfRangef(ctx,
-					fmt.Sprintf("int%d", bitSize),
-					"value '%v'", xStr)
-			}
-			err = to.Append(T(result), false)
-			if err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// decimal64ToYear converts decimal64 to YEAR type
-func decimal64ToYear(
+// decimalToYear converts a decimal value to YEAR.
+func decimalToYear[D decimalIntegerSource[D]](
 	ctx context.Context, proc *process.Process,
-	from vector.FunctionParameterWrapper[types.Decimal64],
-	to *vector.FunctionResult[types.MoYear], length int, selectList *FunctionSelectList,
-	mode castMode) error {
-	var i uint64
-	l := uint64(length)
-	fromTyp := from.GetType()
-	for i = 0; i < l; i++ {
-		v, null := from.GetValue(i)
-		if null {
-			if err := to.Append(0, true); err != nil {
-				return err
-			}
-		} else {
-			x, err := v.Scale(-fromTyp.Scale)
-			if err != nil {
-				return err
-			}
-			xStr := x.Format(0)
-			result, err := strconv.ParseInt(xStr, 10, 16)
-			if err != nil {
-				err = handleInvalidYearCast(
-					proc, mode, to,
-					moerr.NewOutOfRangef(ctx, "year", "value '%v'", xStr),
-					false,
-				)
-				if err != nil {
-					return err
-				}
-				continue
-			}
-			year, err := types.ParseMoYearFromInt(result)
-			if err != nil {
-				if err = handleInvalidYearCast(proc, mode, to, err, false); err != nil {
-					return err
-				}
-				continue
-			}
-			if err = to.Append(year, false); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// decimal128ToYear converts decimal128 to YEAR type
-func decimal128ToYear(
-	ctx context.Context, proc *process.Process,
-	from vector.FunctionParameterWrapper[types.Decimal128],
-	to *vector.FunctionResult[types.MoYear], length int, selectList *FunctionSelectList,
+	from vector.FunctionParameterWrapper[D],
+	to *vector.FunctionResult[types.MoYear], length int,
 	mode castMode) error {
 	var i uint64
 	l := uint64(length)
@@ -5820,7 +6315,7 @@ func decimal128ToYear(
 func decimal256ToYear(
 	ctx context.Context, proc *process.Process,
 	from vector.FunctionParameterWrapper[types.Decimal256],
-	to *vector.FunctionResult[types.MoYear], length int, selectList *FunctionSelectList,
+	to *vector.FunctionResult[types.MoYear], length int,
 	mode castMode) error {
 	fromTyp := from.GetType()
 	for i := uint64(0); i < uint64(length); i++ {
@@ -5859,11 +6354,11 @@ func decimal256ToYear(
 	return nil
 }
 
-func decimal64ToUnsigned[T constraints.Unsigned](
+func decimalToUnsigned[D decimalIntegerSource[D], T constraints.Unsigned](
 	ctx context.Context,
-	from vector.FunctionParameterWrapper[types.Decimal64],
+	from vector.FunctionParameterWrapper[D],
 	to *vector.FunctionResult[T], bitSize int,
-	length int, selectList *FunctionSelectList) error {
+	length int) error {
 	var i uint64
 	l := uint64(length)
 	fromType := from.GetType()
@@ -5875,39 +6370,7 @@ func decimal64ToUnsigned[T constraints.Unsigned](
 			}
 		} else {
 			xStr := v.Format(fromType.Scale)
-			xStr = strings.Split(xStr, ".")[0]
-			result, err := strconv.ParseUint(xStr, 10, bitSize)
-			if err != nil {
-				return moerr.NewOutOfRangef(ctx,
-					fmt.Sprintf("uint%d", bitSize),
-					"value '%v'", xStr)
-			}
-			err = to.Append(T(result), false)
-			if err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func decimal128ToUnsigned[T constraints.Unsigned](
-	ctx context.Context,
-	from vector.FunctionParameterWrapper[types.Decimal128],
-	to *vector.FunctionResult[T], bitSize int,
-	length int, selectList *FunctionSelectList) error {
-	var i uint64
-	l := uint64(length)
-	fromType := from.GetType()
-	for i = 0; i < l; i++ {
-		v, null := from.GetValue(i)
-		if null {
-			if err := to.Append(0, true); err != nil {
-				return err
-			}
-		} else {
-			xStr := v.Format(fromType.Scale)
-			xStr = strings.Split(xStr, ".")[0]
+			xStr, _, _ = strings.Cut(xStr, ".")
 			result, err := strconv.ParseUint(xStr, 10, bitSize)
 			if err != nil {
 				return moerr.NewOutOfRangef(ctx,
@@ -5926,7 +6389,7 @@ func decimal128ToUnsigned[T constraints.Unsigned](
 func decimal256ToSigned[T constraints.Signed](
 	ctx context.Context,
 	from vector.FunctionParameterWrapper[types.Decimal256],
-	to *vector.FunctionResult[T], bitSize int, length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[T], bitSize int, length int) error {
 	var i uint64
 	l := uint64(length)
 	fromTyp := from.GetType()
@@ -5960,7 +6423,7 @@ func decimal256ToUnsigned[T constraints.Unsigned](
 	ctx context.Context,
 	from vector.FunctionParameterWrapper[types.Decimal256],
 	to *vector.FunctionResult[T], bitSize int,
-	length int, selectList *FunctionSelectList) error {
+	length int) error {
 	var i uint64
 	l := uint64(length)
 	fromType := from.GetType()
@@ -5972,7 +6435,7 @@ func decimal256ToUnsigned[T constraints.Unsigned](
 			}
 		} else {
 			xStr := v.Format(fromType.Scale)
-			xStr = strings.Split(xStr, ".")[0]
+			xStr, _, _ = strings.Cut(xStr, ".")
 			result, err := strconv.ParseUint(xStr, 10, bitSize)
 			if err != nil {
 				return moerr.NewOutOfRangef(ctx,
@@ -5988,13 +6451,13 @@ func decimal256ToUnsigned[T constraints.Unsigned](
 }
 
 func decimal64ToTime(proc *process.Process, from vector.FunctionParameterWrapper[types.Decimal64],
-	to *vector.FunctionResult[types.Time], length int, selectList *FunctionSelectList, mode castMode) error {
-	return decimalToTime(proc, from, to, length, selectList, mode, types.ParseDecimal64ToTime)
+	to *vector.FunctionResult[types.Time], length int, mode castMode) error {
+	return decimalToTime(proc, from, to, length, mode, types.ParseDecimal64ToTime)
 }
 
 func decimal128ToTime(proc *process.Process, from vector.FunctionParameterWrapper[types.Decimal128],
-	to *vector.FunctionResult[types.Time], length int, selectList *FunctionSelectList, mode castMode) error {
-	return decimalToTime(proc, from, to, length, selectList, mode, types.ParseDecimal128ToTime)
+	to *vector.FunctionResult[types.Time], length int, mode castMode) error {
+	return decimalToTime(proc, from, to, length, mode, types.ParseDecimal128ToTime)
 }
 
 // Keep numeric parsing/diagnostic ownership while sharing exact pre-rounding
@@ -6004,7 +6467,7 @@ func decimalToTime[T interface {
 	Format(int32) string
 }](proc *process.Process,
 	from vector.FunctionParameterWrapper[T], to *vector.FunctionResult[types.Time],
-	length int, selectList *FunctionSelectList, mode castMode,
+	length int, mode castMode,
 	parseRounded func(T, int32, int32) (types.Time, error)) error {
 	truncate, err := process.ResolveTimeTruncateFractional(proc)
 	if err != nil {
@@ -6013,7 +6476,7 @@ func decimalToTime[T interface {
 	fromType, toType := from.GetType(), to.GetType()
 	for i := uint64(0); i < uint64(length); i++ {
 		v, null := from.GetValue(i)
-		if functionRowSkipped(selectList, i) || null {
+		if null {
 			if err := to.Append(0, true); err != nil {
 				return err
 			}
@@ -6044,7 +6507,7 @@ func decimalToDatetime[T interface {
 	Format(int32) string
 }](proc *process.Process,
 	from vector.FunctionParameterWrapper[T], to *vector.FunctionResult[types.Datetime],
-	length int, selectList *FunctionSelectList) error {
+	length int) error {
 	truncate, err := process.ResolveTimeTruncateFractional(proc)
 	if err != nil {
 		return err
@@ -6052,7 +6515,7 @@ func decimalToDatetime[T interface {
 	fromType, toType := from.GetType(), to.GetType()
 	for i := uint64(0); i < uint64(length); i++ {
 		v, null := from.GetValue(i)
-		if functionRowSkipped(selectList, i) || null {
+		if null {
 			if err := to.Append(0, true); err != nil {
 				return err
 			}
@@ -6078,7 +6541,7 @@ func decimalToTimestamp[T interface {
 	Format(int32) string
 }](proc *process.Process,
 	from vector.FunctionParameterWrapper[T], to *vector.FunctionResult[types.Timestamp],
-	length int, zone *time.Location, selectList *FunctionSelectList) error {
+	length int, zone *time.Location) error {
 	truncate, err := process.ResolveTimeTruncateFractional(proc)
 	if err != nil {
 		return err
@@ -6086,7 +6549,7 @@ func decimalToTimestamp[T interface {
 	fromType, toType := from.GetType(), to.GetType()
 	for i := uint64(0); i < uint64(length); i++ {
 		v, null := from.GetValue(i)
-		if functionRowSkipped(selectList, i) || null {
+		if null {
 			if err := to.Append(0, true); err != nil {
 				return err
 			}
@@ -6107,50 +6570,9 @@ func decimalToTimestamp[T interface {
 	return nil
 }
 
-func decimal64ToFloat[T constraints.Float](
+func decimalToFloat[D decimalIntegerSource[D], T constraints.Float](
 	ctx context.Context,
-	from vector.FunctionParameterWrapper[types.Decimal64],
-	to *vector.FunctionResult[T], length int, bitSize int) error {
-	// IF float32, then bitSize should be 32. IF float64, then 64
-	var i uint64
-	l := uint64(length)
-	fromType := from.GetType()
-	for i = 0; i < l; i++ {
-		v, null := from.GetValue(i)
-		if null {
-			if err := to.Append(0, true); err != nil {
-				return err
-			}
-		} else {
-			xStr := v.Format(fromType.Scale)
-			result, err := strconv.ParseFloat(xStr, bitSize)
-			if err != nil {
-				return moerr.NewOutOfRangef(ctx, "float32", "value '%v'", xStr)
-			}
-			if bitSize == 32 {
-				result, _ = strconv.ParseFloat(xStr, 64)
-			}
-			if to.GetType().Scale < 0 || to.GetType().Width == 0 {
-				if err = to.Append(T(result), false); err != nil {
-					return err
-				}
-			} else {
-				v2, err := floatNumToFixFloat(ctx, result, to, xStr)
-				if err != nil {
-					return err
-				}
-				if err = to.Append(T(v2), false); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	return nil
-}
-
-func decimal128ToFloat[T constraints.Float](
-	ctx context.Context,
-	from vector.FunctionParameterWrapper[types.Decimal128],
+	from vector.FunctionParameterWrapper[D],
 	to *vector.FunctionResult[T], length int, bitSize int) error {
 	// IF float32, then bitSize should be 32. IF float64, then 64
 	var i uint64
@@ -6192,24 +6614,104 @@ func decimal128ToFloat[T constraints.Float](
 // canWidenDecimalScale proves that increasing the coefficient's scale cannot
 // exceed either the declared precision or the physical DECIMAL representation.
 // Scale reduction can carry into the integer part, so it stays on the checked path.
+// Source and result types are fixed for a batch; evaluate this before the row loop.
 func canWidenDecimalScale(from, to types.Type) bool {
-	return from.Oid.IsDecimal() && to.Oid.IsDecimal() && from.Oid.TypeLen() <= to.Oid.TypeLen() &&
-		from.Width > 0 && from.Width <= from.Oid.ToType().Width &&
-		from.Scale >= 0 && from.Scale <= from.Width && to.Scale > from.Scale &&
-		to.Width > 0 && to.Width <= to.Oid.ToType().Width && to.Scale <= to.Width &&
+	return to.Scale > from.Scale && canWidenDecimalDomain(from, to)
+}
+
+func canWidenDecimalDomain(from, to types.Type) bool {
+	sourceLimit, targetLimit := types.DecimalMaxPrecision(from.Oid), types.DecimalMaxPrecision(to.Oid)
+	return sourceLimit > 0 && targetLimit >= sourceLimit &&
+		from.Width > 0 && from.Width <= sourceLimit &&
+		from.Scale >= 0 && from.Scale <= from.Width && to.Scale >= from.Scale &&
+		to.Width > 0 && to.Width <= targetLimit && to.Scale <= to.Width &&
 		to.Width-to.Scale >= from.Width-from.Scale
+}
+
+// A computed value can exceed its declared width. Verify it before using the
+// native widening path, which assumes the input fits its declared precision.
+func decimalBatchFitsDeclaredPrecision(from *vector.Vector, length int) bool {
+	if length == 0 || from.IsConstNull() {
+		return true
+	}
+	if from.IsConst() {
+		length = 1
+	}
+	typ := from.GetType()
+	switch typ.Oid {
+	case types.T_decimal64:
+		limit := types.Decimal64(types.Pow10[typ.Width])
+		return decimalCoefficientsFit(from, length, limit, limit.Minus())
+	case types.T_decimal128:
+		limit := intDecimal128WidthLimit(typ.Width)
+		return decimalCoefficientsFit(from, length, limit, limit.Minus())
+	case types.T_decimal256:
+		limit := intDecimal256WidthLimit(typ.Width)
+		return decimalCoefficientsFit(from, length, limit, limit.Minus())
+	}
+	return false
+}
+
+func decimalCoefficientsFit[T interface {
+	types.Decimal64 | types.Decimal128 | types.Decimal256
+	Less(T) bool
+}](from *vector.Vector, length int, upper, lower T) bool {
+	ns := from.GetNulls()
+	for i, value := range vector.MustFixedColNoTypeCheck[T](from)[:length] {
+		if (!lower.Less(value) || !value.Less(upper)) && !ns.Contains(uint64(i)) {
+			return false
+		}
+	}
+	return true
+}
+
+// decimalCastAllNull checks only the requested row domain. Endpoint checks
+// avoid counting a bitmap when an ordinary or mixed batch has a visible value.
+func decimalCastAllNull(source *vector.Vector, length uint64) bool {
+	if source.IsConstNull() {
+		return true
+	}
+	ns := source.GetNulls()
+	return !ns.IsEmpty() && ns.Contains(0) &&
+		(length == 1 || (ns.Contains(length-1) && ns.CountRange(0, length) == int(length)))
 }
 
 func decimal64ToDecimal64(
 	from vector.FunctionParameterWrapper[types.Decimal64],
-	to *vector.FunctionResult[types.Decimal64], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.Decimal64], length int) error {
 	var i uint64
 	l := uint64(length)
 	var dft types.Decimal64
-	fromtype := from.GetType()
+	if length == 0 {
+		return nil
+	}
+	if length == 1 {
+		if _, isNull := from.GetValue(0); isNull {
+			return to.Append(dft, true)
+		}
+	}
+	source := from.GetSourceVector()
+	if length > 1 && decimalCastAllNull(source, l) {
+		to.SetNullResult(l)
+		return nil
+	}
+	fromtype := *source.GetType()
 	totype := to.GetType()
+	safeGrowth := canWidenDecimalScale(fromtype, totype)
+	scaleDelta := totype.Scale - fromtype.Scale
+	values := vector.MustFixedColNoTypeCheck[types.Decimal64](source)
+	constant := source.IsConst()
+	var sourceNulls *bitmap.Bitmap
+	if !constant && !source.GetNulls().IsEmpty() {
+		sourceNulls = source.GetNulls().GetBitmap()
+	}
 	for i = 0; i < l; i++ {
-		v, null := from.GetValue(i)
+		row := i
+		if constant {
+			row = 0
+		}
+		v := values[row]
+		null := sourceNulls != nil && sourceNulls.Contains(i)
 		if null {
 			if err := to.Append(dft, true); err != nil {
 				return err
@@ -6217,8 +6719,8 @@ func decimal64ToDecimal64(
 		} else {
 			var result types.Decimal64
 			var err error
-			if canWidenDecimalScale(fromtype, totype) {
-				result, err = v.Scale(totype.Scale - fromtype.Scale)
+			if safeGrowth {
+				result, err = v.Scale(scaleDelta)
 			} else {
 				result, err = types.ParseDecimal64(v.Format(fromtype.Scale), totype.Width, totype.Scale)
 			}
@@ -6235,7 +6737,7 @@ func decimal64ToDecimal64(
 
 func decimal64ToDecimal128Array(
 	from vector.FunctionParameterWrapper[types.Decimal64],
-	to *vector.FunctionResult[types.Decimal128], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.Decimal128], length int) error {
 	if length == 0 {
 		return nil
 	}
@@ -6344,9 +6846,17 @@ func decimal64ToDecimal128Array(
 				}
 			}
 		} else {
+			source := from.GetSourceVector()
+			if source.IsConstNull() {
+				to.SetNullResult(uint64(length))
+				return nil
+			}
+			values := vector.MustFixedColNoTypeCheck[types.Decimal64](source)
+			sourceNulls := source.GetNulls().GetBitmap()
 			var dft types.Decimal128
 			for i := 0; i < length; i++ {
-				v, null := from.GetValue(uint64(i))
+				v := values[i]
+				null := sourceNulls.Contains(uint64(i))
 				if null {
 					if err := to.Append(dft, true); err != nil {
 						return err
@@ -6385,14 +6895,43 @@ func decimal64ToDecimal128Array(
 
 func decimal64ToDecimal256Array(
 	from vector.FunctionParameterWrapper[types.Decimal64],
-	to *vector.FunctionResult[types.Decimal256], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.Decimal256], length int) error {
 	var i uint64
 	l := uint64(length)
-	fromtype := from.GetType()
-	totype := to.GetType()
 	var dft types.Decimal256
+	if length == 0 {
+		return nil
+	}
+	if length == 1 {
+		if _, isNull := from.GetValue(0); isNull {
+			return to.Append(dft, true)
+		}
+	}
+	source := from.GetSourceVector()
+	if length > 1 && decimalCastAllNull(source, l) {
+		to.SetNullResult(l)
+		return nil
+	}
+	fromtype := *source.GetType()
+	totype := to.GetType()
+	safeGrowth := canWidenDecimalScale(fromtype, totype)
+	scaleDelta := totype.Scale - fromtype.Scale
+	scaleIn64 := safeGrowth && fromtype.Width+scaleDelta <= types.T_decimal64.ToType().Width
+	scaleIn128 := safeGrowth && !scaleIn64 && fromtype.Width+scaleDelta <= types.T_decimal128.ToType().Width
+	needsCheck := totype.Width < fromtype.Width || totype.Scale != fromtype.Scale
+	values := vector.MustFixedColNoTypeCheck[types.Decimal64](source)
+	constant := source.IsConst()
+	var sourceNulls *bitmap.Bitmap
+	if !constant && !source.GetNulls().IsEmpty() {
+		sourceNulls = source.GetNulls().GetBitmap()
+	}
 	for i = 0; i < l; i++ {
-		v, null := from.GetValue(i)
+		row := i
+		if constant {
+			row = 0
+		}
+		v := values[row]
+		null := sourceNulls != nil && sourceNulls.Contains(i)
 		if null {
 			if err := to.Append(dft, true); err != nil {
 				return err
@@ -6404,21 +6943,20 @@ func decimal64ToDecimal256Array(
 			fromdec.B64_127 = ^fromdec.B64_127
 		}
 		result := types.Decimal256FromDecimal128(fromdec)
-		if canWidenDecimalScale(fromtype, totype) {
+		if safeGrowth {
 			var scaled types.Decimal256
 			var err error
-			growth := totype.Scale - fromtype.Scale
-			if fromtype.Width+growth <= types.T_decimal64.ToType().Width {
+			if scaleIn64 {
 				var narrow types.Decimal64
-				narrow, err = v.Scale(growth)
+				narrow, err = v.Scale(scaleDelta)
 				wide := types.Decimal128{B0_63: uint64(narrow), B64_127: uint64(int64(narrow) >> 63)}
 				scaled = types.Decimal256FromDecimal128(wide)
-			} else if fromtype.Width+growth <= types.T_decimal128.ToType().Width {
+			} else if scaleIn128 {
 				var narrow types.Decimal128
-				narrow, err = fromdec.Scale(growth)
+				narrow, err = fromdec.Scale(scaleDelta)
 				scaled = types.Decimal256FromDecimal128(narrow)
 			} else {
-				scaled, err = result.Scale(growth)
+				scaled, err = result.Scale(scaleDelta)
 			}
 			if err != nil {
 				return err
@@ -6426,7 +6964,7 @@ func decimal64ToDecimal256Array(
 			if err = to.Append(scaled, false); err != nil {
 				return err
 			}
-		} else if totype.Width < fromtype.Width || totype.Scale != fromtype.Scale {
+		} else if needsCheck {
 			dec := result.Format(fromtype.Scale)
 			parsed, err := types.ParseDecimal256(dec, totype.Width, totype.Scale)
 			if err != nil {
@@ -6442,15 +6980,56 @@ func decimal64ToDecimal256Array(
 	return nil
 }
 
+// decimal128ConstToDecimal64 evaluates the checked conversion once, then
+// materializes the checked result across the requested rows.
+func decimal128ConstToDecimal64(ctx context.Context, from vector.FunctionParameterWrapper[types.Decimal128], to *vector.FunctionResult[types.Decimal64], length int) error {
+	if err := decimal128ToDecimal64(ctx, from, to, 1); err != nil {
+		return err
+	}
+	if from.GetSourceVector().IsConstNull() {
+		to.SetNullResult(uint64(length))
+		return nil
+	}
+	dst := vector.MustFixedColNoTypeCheck[types.Decimal64](to.GetResultVector())
+	value := dst[0]
+	for i := 1; i < length; i++ {
+		dst[i] = value
+	}
+	return nil
+}
+
 func decimal128ToDecimal64(
 	ctx context.Context,
 	from vector.FunctionParameterWrapper[types.Decimal128],
-	to *vector.FunctionResult[types.Decimal64], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.Decimal64], length int) error {
+	if length == 0 {
+		return nil
+	}
+	if length == 1 {
+		if _, isNull := from.GetValue(0); isNull {
+			return to.Append(0, true)
+		}
+	} else if decimalCastAllNull(from.GetSourceVector(), uint64(length)) {
+		to.SetNullResult(uint64(length))
+		return nil
+	}
 	var i uint64
 	l := uint64(length)
 	var dft types.Decimal64
 	fromtype := from.GetType()
 	totype := to.GetType()
+	// For valid Decimal64 metadata, prove the scaled signed coefficient fits
+	// before multiplying. Scale reduction uses the same rounding as the legacy
+	// conversion; rejected values retain its exact error conversion below.
+	numeric := totype.Width > 0 && totype.Width <= 18 && totype.Scale >= 0 && totype.Scale <= totype.Width && fromtype.Scale >= 0 && fromtype.Scale <= 38
+	delta := totype.Scale - fromtype.Scale
+	factor, bound := uint64(1), uint64(0)
+	if numeric {
+		if delta > 0 {
+			factor = types.Pow10[delta]
+		}
+		bound = (types.Pow10[totype.Width] - 1) / factor
+	}
 	for i = 0; i < l; i++ {
 		v, null := from.GetValue(i)
 		if null {
@@ -6458,6 +7037,27 @@ func decimal128ToDecimal64(
 				return err
 			}
 		} else {
+			if numeric {
+				scaled := v
+				if delta < 0 {
+					var err error
+					scaled, err = v.Scale(delta)
+					if err != nil {
+						return err
+					}
+				}
+				coefficient := int64(scaled.B0_63)
+				magnitude := uint64(coefficient)
+				if coefficient < 0 {
+					magnitude = 0 - magnitude
+				}
+				if scaled.B64_127 == uint64(coefficient>>63) && magnitude <= bound {
+					if err := to.Append(types.Decimal64(coefficient*int64(factor)), false); err != nil {
+						return err
+					}
+					continue
+				}
+			}
 			var dec string
 			scale := totype.Scale
 			if totype.Scale < fromtype.Scale {
@@ -6483,14 +7083,41 @@ func decimal128ToDecimal64(
 
 func decimal128ToDecimal128(
 	from vector.FunctionParameterWrapper[types.Decimal128],
-	to *vector.FunctionResult[types.Decimal128], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.Decimal128], length int) error {
 	var i uint64
 	l := uint64(length)
 	var dft types.Decimal128
-	fromtype := from.GetType()
+	if length == 0 {
+		return nil
+	}
+	if length == 1 {
+		if _, isNull := from.GetValue(0); isNull {
+			return to.Append(dft, true)
+		}
+	}
+	source := from.GetSourceVector()
+	if length > 1 && decimalCastAllNull(source, l) {
+		to.SetNullResult(l)
+		return nil
+	}
+	fromtype := *source.GetType()
 	totype := to.GetType()
+	safeGrowth := canWidenDecimalScale(fromtype, totype)
+	scaleDelta := totype.Scale - fromtype.Scale
+	scaleDown := totype.Scale < fromtype.Scale
+	values := vector.MustFixedColNoTypeCheck[types.Decimal128](source)
+	constant := source.IsConst()
+	var sourceNulls *bitmap.Bitmap
+	if !constant && !source.GetNulls().IsEmpty() {
+		sourceNulls = source.GetNulls().GetBitmap()
+	}
 	for i = 0; i < l; i++ {
-		v, null := from.GetValue(i)
+		row := i
+		if constant {
+			row = 0
+		}
+		v := values[row]
+		null := sourceNulls != nil && sourceNulls.Contains(i)
 		if null {
 			if err := to.Append(dft, true); err != nil {
 				return err
@@ -6498,11 +7125,11 @@ func decimal128ToDecimal128(
 		} else {
 			var result types.Decimal128
 			var err error
-			if canWidenDecimalScale(fromtype, totype) {
-				result, err = v.Scale(totype.Scale - fromtype.Scale)
-			} else if totype.Scale < fromtype.Scale {
+			if safeGrowth {
+				result, err = v.Scale(scaleDelta)
+			} else if scaleDown {
 				var scaled types.Decimal128
-				scaled, err = v.Scale(totype.Scale - fromtype.Scale)
+				scaled, err = v.Scale(scaleDelta)
 				if err == nil {
 					result, err = types.ParseDecimal128(scaled.Format(0), totype.Width, 0)
 				}
@@ -6522,14 +7149,43 @@ func decimal128ToDecimal128(
 
 func decimal128ToDecimal256(
 	from vector.FunctionParameterWrapper[types.Decimal128],
-	to *vector.FunctionResult[types.Decimal256], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.Decimal256], length int) error {
 	var i uint64
 	l := uint64(length)
 	var dft types.Decimal256
-	fromtype := from.GetType()
+	if length == 0 {
+		return nil
+	}
+	if length == 1 {
+		if _, isNull := from.GetValue(0); isNull {
+			return to.Append(dft, true)
+		}
+	}
+	source := from.GetSourceVector()
+	if length > 1 && decimalCastAllNull(source, l) {
+		to.SetNullResult(l)
+		return nil
+	}
+	fromtype := *source.GetType()
 	totype := to.GetType()
+	safeGrowth := canWidenDecimalScale(fromtype, totype)
+	scaleDelta := totype.Scale - fromtype.Scale
+	scaleIn128 := safeGrowth && fromtype.Width+scaleDelta <= types.T_decimal128.ToType().Width
+	scaleDown := totype.Scale < fromtype.Scale
+	needsCheck := totype.Width < fromtype.Width || totype.Scale != fromtype.Scale
+	values := vector.MustFixedColNoTypeCheck[types.Decimal128](source)
+	constant := source.IsConst()
+	var sourceNulls *bitmap.Bitmap
+	if !constant && !source.GetNulls().IsEmpty() {
+		sourceNulls = source.GetNulls().GetBitmap()
+	}
 	for i = 0; i < l; i++ {
-		v, null := from.GetValue(i)
+		row := i
+		if constant {
+			row = 0
+		}
+		v := values[row]
+		null := sourceNulls != nil && sourceNulls.Contains(i)
 		if null {
 			if err := to.Append(dft, true); err != nil {
 				return err
@@ -6537,15 +7193,15 @@ func decimal128ToDecimal256(
 			continue
 		}
 		result := types.Decimal256FromDecimal128(v)
-		if canWidenDecimalScale(fromtype, totype) {
+		if safeGrowth {
 			var scaled types.Decimal256
 			var err error
-			if fromtype.Width+totype.Scale-fromtype.Scale <= types.T_decimal128.ToType().Width {
+			if scaleIn128 {
 				var narrow types.Decimal128
-				narrow, err = v.Scale(totype.Scale - fromtype.Scale)
+				narrow, err = v.Scale(scaleDelta)
 				scaled = types.Decimal256FromDecimal128(narrow)
 			} else {
-				scaled, err = result.Scale(totype.Scale - fromtype.Scale)
+				scaled, err = result.Scale(scaleDelta)
 			}
 			if err != nil {
 				return err
@@ -6553,11 +7209,11 @@ func decimal128ToDecimal256(
 			if err = to.Append(scaled, false); err != nil {
 				return err
 			}
-		} else if totype.Width < fromtype.Width || totype.Scale != fromtype.Scale {
+		} else if needsCheck {
 			var dec string
 			scale := totype.Scale
-			if totype.Scale < fromtype.Scale {
-				scaled, err := v.Scale(totype.Scale - fromtype.Scale)
+			if scaleDown {
+				scaled, err := v.Scale(scaleDelta)
 				if err != nil {
 					return err
 				}
@@ -6581,7 +7237,7 @@ func decimal128ToDecimal256(
 
 func decimal256ToDecimal64(
 	from vector.FunctionParameterWrapper[types.Decimal256],
-	to *vector.FunctionResult[types.Decimal64], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.Decimal64], length int) error {
 	var i uint64
 	l := uint64(length)
 	var dft types.Decimal64
@@ -6619,7 +7275,7 @@ func decimal256ToDecimal64(
 
 func decimal256ToDecimal128(
 	from vector.FunctionParameterWrapper[types.Decimal256],
-	to *vector.FunctionResult[types.Decimal128], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.Decimal128], length int) error {
 	var i uint64
 	l := uint64(length)
 	var dft types.Decimal128
@@ -6657,14 +7313,41 @@ func decimal256ToDecimal128(
 
 func decimal256ToDecimal256(
 	from vector.FunctionParameterWrapper[types.Decimal256],
-	to *vector.FunctionResult[types.Decimal256], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.Decimal256], length int) error {
 	var i uint64
 	l := uint64(length)
 	var dft types.Decimal256
-	fromtype := from.GetType()
+	if length == 0 {
+		return nil
+	}
+	if length == 1 {
+		if _, isNull := from.GetValue(0); isNull {
+			return to.Append(dft, true)
+		}
+	}
+	source := from.GetSourceVector()
+	if length > 1 && decimalCastAllNull(source, l) {
+		to.SetNullResult(l)
+		return nil
+	}
+	fromtype := *source.GetType()
 	totype := to.GetType()
+	safeGrowth := canWidenDecimalScale(fromtype, totype)
+	scaleDelta := totype.Scale - fromtype.Scale
+	scaleDown := totype.Scale < fromtype.Scale
+	values := vector.MustFixedColNoTypeCheck[types.Decimal256](source)
+	constant := source.IsConst()
+	var sourceNulls *bitmap.Bitmap
+	if !constant && !source.GetNulls().IsEmpty() {
+		sourceNulls = source.GetNulls().GetBitmap()
+	}
 	for i = 0; i < l; i++ {
-		v, null := from.GetValue(i)
+		row := i
+		if constant {
+			row = 0
+		}
+		v := values[row]
+		null := sourceNulls != nil && sourceNulls.Contains(i)
 		if null {
 			if err := to.Append(dft, true); err != nil {
 				return err
@@ -6673,11 +7356,11 @@ func decimal256ToDecimal256(
 		}
 		var result types.Decimal256
 		var err error
-		if canWidenDecimalScale(fromtype, totype) {
-			result, err = v.Scale(totype.Scale - fromtype.Scale)
-		} else if totype.Scale < fromtype.Scale {
+		if safeGrowth {
+			result, err = v.Scale(scaleDelta)
+		} else if scaleDown {
 			var scaled types.Decimal256
-			scaled, err = v.Scale(totype.Scale - fromtype.Scale)
+			scaled, err = v.Scale(scaleDelta)
 			if err == nil {
 				result, err = types.ParseDecimal256(scaled.Format(0), totype.Width, 0)
 			}
@@ -6695,7 +7378,7 @@ func decimal256ToDecimal256(
 }
 
 func decimal64ToStr(
-	ctx context.Context,
+	ctx context.Context, proc *process.Process,
 	from vector.FunctionParameterWrapper[types.Decimal64],
 	to *vector.FunctionResult[types.Varlena], length int, toType types.Type, strictStringWidth ...bool) error {
 	var i uint64
@@ -6720,6 +7403,7 @@ func decimal64ToStr(
 			}
 		} else {
 			result := []byte(v.Format(fromType.Scale))
+			result = truncateNumericBinaryAssignment(proc, result, toType, i, strictStringWidth)
 			if toType.Oid == types.T_binary || toType.Oid == types.T_varbinary {
 				if int32(len(result)) > toType.Width {
 					return moerr.NewDataTruncatedNoCtx("Decimal64", "truncated for binary/varbinary")
@@ -6746,7 +7430,7 @@ func decimal64ToStr(
 }
 
 func decimal128ToStr(
-	ctx context.Context,
+	ctx context.Context, proc *process.Process,
 	from vector.FunctionParameterWrapper[types.Decimal128],
 	to *vector.FunctionResult[types.Varlena], length int, toType types.Type, strictStringWidth ...bool) error {
 	var i uint64
@@ -6771,6 +7455,7 @@ func decimal128ToStr(
 			}
 		} else {
 			result := []byte(v.Format(fromType.Scale))
+			result = truncateNumericBinaryAssignment(proc, result, toType, i, strictStringWidth)
 			if toType.Oid == types.T_binary || toType.Oid == types.T_varbinary {
 				if int32(len(result)) > toType.Width {
 					return moerr.NewDataTruncatedNoCtx("Decimal128", "truncated for binary/varbinary")
@@ -6817,7 +7502,7 @@ func decimal256ToFloat[T constraints.Float](
 }
 
 func decimal256ToStr(
-	ctx context.Context,
+	ctx context.Context, proc *process.Process,
 	from vector.FunctionParameterWrapper[types.Decimal256],
 	to *vector.FunctionResult[types.Varlena], length int, toType types.Type, strictStringWidth ...bool) error {
 	var i uint64
@@ -6841,6 +7526,7 @@ func decimal256ToStr(
 			}
 		} else {
 			result := []byte(v.Format(fromType.Scale))
+			result = truncateNumericBinaryAssignment(proc, result, toType, i, strictStringWidth)
 			if toType.Oid == types.T_binary || toType.Oid == types.T_varbinary {
 				if int32(len(result)) > toType.Width {
 					return moerr.NewDataTruncatedNoCtx("Decimal256", "truncated for binary/varbinary")
@@ -6866,10 +7552,10 @@ func decimal256ToStr(
 	return nil
 }
 
-func decimal64ToBitWithIgnore(
+func decimalToBitWithIgnore[D decimalIntegerSource[D]](
 	ctx context.Context, proc *process.Process,
-	from vector.FunctionParameterWrapper[types.Decimal64],
-	to *vector.FunctionResult[uint64], bitSize int, length int, selectList *FunctionSelectList) error {
+	from vector.FunctionParameterWrapper[D],
+	to *vector.FunctionResult[uint64], bitSize int, length int) error {
 	for i := 0; i < length; i++ {
 		v, null := from.GetValue(uint64(i))
 		if null {
@@ -6878,32 +7564,7 @@ func decimal64ToBitWithIgnore(
 			}
 		} else {
 			xStr := v.Format(from.GetType().Scale)
-			xStr = strings.Split(xStr, ".")[0]
-			result, err := decimalStringToBit(ctx, proc, xStr, bitSize)
-			if err != nil {
-				return err
-			}
-			if err = to.Append(result, false); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func decimal128ToBitWithIgnore(
-	ctx context.Context, proc *process.Process,
-	from vector.FunctionParameterWrapper[types.Decimal128],
-	to *vector.FunctionResult[uint64], bitSize int, length int, selectList *FunctionSelectList) error {
-	for i := 0; i < length; i++ {
-		v, null := from.GetValue(uint64(i))
-		if null {
-			if err := to.Append(uint64(0), true); err != nil {
-				return err
-			}
-		} else {
-			xStr := v.Format(from.GetType().Scale)
-			xStr = strings.Split(xStr, ".")[0]
+			xStr, _, _ = strings.Cut(xStr, ".")
 			result, err := decimalStringToBit(ctx, proc, xStr, bitSize)
 			if err != nil {
 				return err
@@ -6919,7 +7580,7 @@ func decimal128ToBitWithIgnore(
 func decimal256ToBitWithIgnore(
 	ctx context.Context, proc *process.Process,
 	from vector.FunctionParameterWrapper[types.Decimal256],
-	to *vector.FunctionResult[uint64], bitSize int, length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[uint64], bitSize int, length int) error {
 	for i := 0; i < length; i++ {
 		v, null := from.GetValue(uint64(i))
 		if null {
@@ -6928,7 +7589,7 @@ func decimal256ToBitWithIgnore(
 			}
 		} else {
 			xStr := v.Format(from.GetType().Scale)
-			xStr = strings.Split(xStr, ".")[0]
+			xStr, _, _ = strings.Cut(xStr, ".")
 			result, err := decimalStringToBit(ctx, proc, xStr, bitSize)
 			if err != nil {
 				return err
@@ -6955,32 +7616,24 @@ func decimalStringToBit(ctx context.Context, proc *process.Process, value string
 	return 0, moerr.NewOutOfRangef(ctx, fmt.Sprintf("bit(%d)", bitSize), "value '%v'", value)
 }
 
-func strToSigned[T constraints.Signed](
-	ctx context.Context,
-	from vector.FunctionParameterWrapper[types.Varlena],
-	to *vector.FunctionResult[T], bitSize int,
-	length int, selectList *FunctionSelectList, explicit ...bool) error {
-	return strToSignedWithProc(ctx, nil, from, to, bitSize, length, selectList, castModeNormal, explicit...)
-}
-
 func strToSignedWithProc[T constraints.Signed](
 	ctx context.Context,
 	proc *process.Process,
 	from vector.FunctionParameterWrapper[types.Varlena],
 	to *vector.FunctionResult[T], bitSize int,
-	length int, selectList *FunctionSelectList, mode castMode, explicit ...bool) error {
+	length int, mode castMode, explicit ...bool) error {
 	var i uint64
 	var l = uint64(length)
-	isBinary := from.GetSourceVector().GetIsBin()
+	isBinary := to.ArgumentIsBin(0)
+	if mode.isAssignment() {
+		bitSize = integerAssignmentBitSize(to.GetType(), bitSize)
+		if isBinary && IsBinaryCharacterType(from.GetType()) {
+			return binaryToIntegerAssignment(ctx, proc, from, to, bitSize, length, mode)
+		}
+	}
 
 	var result T
 	for i = 0; i < l; i++ {
-		if functionRowSkipped(selectList, i) {
-			if err := to.Append(0, true); err != nil {
-				return err
-			}
-			continue
-		}
 		v, null := from.GetStrValue(i)
 		if null {
 			if err := to.Append(0, true); err != nil {
@@ -7005,30 +7658,10 @@ func strToSignedWithProc[T constraints.Signed](
 				result = T(r)
 			} else {
 				s := strings.TrimSpace(convertByteSliceToString(v))
-				kind := from.GetSourceVector().GetPrepareParamKindAt(int(i))
-				if len(explicit) > 0 && explicit[0] && bitSize == 64 &&
-					(kind == vector.PrepareParamFloat || kind == vector.PrepareParamDecimal) {
-					var r int64
-					var err error
-					if kind == vector.PrepareParamFloat {
-						r, err = preparedFloatToInt64(s)
-					} else {
-						r, err = preparedDecimalToInt64(s)
-					}
-					if err != nil {
-						if isPreparedNumericCastOutOfRange(err) {
-							return moerr.NewOutOfRangef(ctx, "int64", "value '%s'", s)
-						}
-						return moerr.NewInvalidArg(ctx, "cast to int", s)
-					}
-					if err = to.Append(T(r), false); err != nil {
-						return err
-					}
-					continue
-				}
 				var r int64
 				var err error
 				var rangeWarning explicitIntegerCastWarning
+				var assignmentAdjusted bool
 				var integerPrefix string
 				var integerHasPrefix, integerOutOfRange bool
 				if len(explicit) > 1 && explicit[1] {
@@ -7038,9 +7671,16 @@ func strToSignedWithProc[T constraints.Signed](
 					r, rangeWarning, err = parseSignedExplicitCastStringWithWarning(s, bitSize)
 				} else {
 					r, err = parseSignedCastString(s, bitSize)
+					if err != nil && mode.isAssignment() && to.GetType().IsMediumInt() {
+						r, assignmentAdjusted, err = retryMediumIntRadixText(ctx, proc, to.GetType(), s, err, mode, i, parseSignedCastString)
+					}
 				}
 				if err != nil {
-					if mode == castModeAssignmentIgnore && !isBinary && !isAssignmentSpecialNumericSyntax(s) {
+					if moerr.IsMoErrCode(err, moerr.ErrOutOfRange) {
+						return err
+					}
+					if (mode == castModeAssignmentIgnore || (mode == castModeAssignment && !isStrictSqlMode(proc))) &&
+						!isBinary && !isAssignmentSpecialNumericSyntax(s) {
 						if prefix, hasPrefix, truncated, prefixErr := assignmentIntegerPrefix(s); hasPrefix {
 							if prefixErr == nil {
 								var prefixed int64
@@ -7056,6 +7696,17 @@ func strToSignedWithProc[T constraints.Signed](
 									continue
 								}
 							}
+							if errors.Is(prefixErr, strconv.ErrRange) {
+								clipped := int64(maxBitValue(bitSize - 1))
+								if strings.HasPrefix(prefix, "-") {
+									clipped = -int64(uint64(1) << (bitSize - 1))
+								}
+								appendIntegerAssignmentRangeWarning(proc, to.GetType(), i)
+								if err = to.Append(T(clipped), false); err != nil {
+									return err
+								}
+								continue
+							}
 							err = prefixErr
 						} else if isIntegerLexicalConversionError(err) {
 							appendInvalidAssignmentConversionWarning(proc, "INTEGER", s)
@@ -7066,17 +7717,32 @@ func strToSignedWithProc[T constraints.Signed](
 							continue
 						}
 					}
+					if mode == castModeExplicit && !isBinary && isIntegerLexicalConversionError(err) {
+						// MySQL returns 0 with a truncated-value warning when a
+						// string cannot start a numeric conversion; mirror that
+						// for explicit CAST while keeping strict paths strict
+						// (issue #30417).
+						appendExplicitIntegerCastWarning(proc, s, explicitIntegerCastTruncated)
+						result = T(0)
+						if err = to.Append(result, false); err != nil {
+							return err
+						}
+						continue
+					}
 					// XXX I'm not sure if we should return the int8 / int16 / int64 info. or
 					// just return the int. the old code just return the int. too much bvt result needs to update.
 					if strings.Contains(err.Error(), "value out of range") {
+						if mode.isAssignment() && to.GetType().IsMediumInt() {
+							return moerr.NewOutOfRangef(ctx, mediumIntAssignmentTypeName(to.GetType()), "value '%s'", s)
+						}
 						return moerr.NewOutOfRangef(ctx, fmt.Sprintf("int%d", bitSize), "value '%s'", s)
 					}
 					return moerr.NewInvalidArg(ctx, "cast to int", s)
 				}
 				if len(explicit) > 1 && explicit[1] {
 					appendIntegerNumericCoercionWarning(proc, s, integerPrefix, integerHasPrefix, integerOutOfRange)
-				} else if rangeWarning != explicitIntegerCastTruncated {
-					appendNumericCoercionWarning(proc, s)
+				} else if !assignmentAdjusted && rangeWarning != explicitIntegerCastTruncated {
+					appendNumericCoercionWarningAs(proc, s, integerCastWarningType(explicit))
 				}
 				appendExplicitIntegerCastWarning(proc, s, rangeWarning)
 				result = T(r)
@@ -7136,28 +7802,28 @@ func parseCastNumericToken(s string) (castNumericToken, error) {
 		return castNumericToken{}, moerr.NewInvalidInputNoCtxf("%q is invalid numeric string", trimmed)
 	}
 
-	token := castNumericToken{
-		digits:   body,
-		base:     10,
-		negative: negative,
-	}
-	if len(body) >= 2 && body[0] == '0' {
-		switch body[1] {
-		case 'b', 'B':
-			token.base = 2
-			token.digits = body[2:]
-		case 'o', 'O':
-			token.base = 8
-			token.digits = body[2:]
-		case 'x', 'X':
-			token.base = 16
-			token.digits = body[2:]
-		}
-		if token.digits == "" {
+	base := castNumericRadix(body)
+	if base != 10 {
+		body = body[2:]
+		if body == "" {
 			return castNumericToken{}, moerr.NewInvalidInputNoCtxf("%q is invalid numeric string", trimmed)
 		}
 	}
-	return token, nil
+	return castNumericToken{digits: body, base: base, negative: negative}, nil
+}
+
+func castNumericRadix(body string) int {
+	if len(body) >= 2 && body[0] == '0' {
+		switch body[1] {
+		case 'b', 'B':
+			return 2
+		case 'o', 'O':
+			return 8
+		case 'x', 'X':
+			return 16
+		}
+	}
+	return 10
 }
 
 func prefixedDigitsToDecimalString(digits string, base int) (string, error) {
@@ -7195,7 +7861,7 @@ func ParsePreparedStringToFloat64(s string, matrixOneNative bool) (float64, erro
 }
 
 func parseStringToFloatWithBitSize(s string, bitSize int, mode SQLCompatibilityMode) (float64, error) {
-	if isExtensionFloatCandidate(s) || mode == SQLCompatibilityMatrixOne {
+	if isRadixFloatCandidate(s) || mode == SQLCompatibilityMatrixOne {
 		return parseStrictFloatStringWithBitSize(s, bitSize)
 	}
 
@@ -7203,24 +7869,38 @@ func parseStringToFloatWithBitSize(s string, bitSize int, mode SQLCompatibilityM
 	if !ok {
 		return 0, nil
 	}
+	value, valid := parseSaturatedDecimalFloatPrefix(prefix, negative, bitSize)
+	if !valid {
+		return 0, moerr.NewInvalidInputNoCtxf("%q is invalid numeric string", s)
+	}
+	return value, nil
+}
 
+// parseSaturatedDecimalFloatPrefix converts the decimal-float prefix that
+// scanDecimalFloatPrefix scanned, with the below-extension-dispatch semantics
+// both callers need: an overflow saturates to the nearest finite bound
+// (+-MaxFloat64/MaxFloat32) instead of erroring, and an exact zero parses as
+// 0. The conditional JSON boolean kernel shares THIS conversion only; it
+// never takes the hex/binary/octal or NaN/Inf extension dispatch, so extension
+// text such as '0x10' flattens to its plain leading digits (0) rather than 16.
+func parseSaturatedDecimalFloatPrefix(prefix string, negative bool, bitSize int) (float64, bool) {
 	value, err := strconv.ParseFloat(prefix, bitSize)
 	if err == nil {
-		return value, nil
+		return value, true
 	}
 	if !errors.Is(err, strconv.ErrRange) {
-		return 0, moerr.NewInvalidInputNoCtxf("%q is invalid numeric string", s)
+		return 0, false
 	}
 	if math.IsInf(value, 0) {
 		if bitSize == 32 {
-			return math.Copysign(float64(math.MaxFloat32), value), nil
+			return math.Copysign(float64(math.MaxFloat32), value), true
 		}
-		return math.Copysign(math.MaxFloat64, value), nil
+		return math.Copysign(math.MaxFloat64, value), true
 	}
 	if negative {
-		return math.Copysign(0, -1), nil
+		return math.Copysign(0, -1), true
 	}
-	return 0, nil
+	return 0, true
 }
 
 func parseBytesToFloat(value []byte, isBinary bool, bitSize int, mode SQLCompatibilityMode) (float64, error) {
@@ -7263,9 +7943,10 @@ func appendInvalidAssignmentConversionWarning(proc *process.Process, targetType,
 	if !ok {
 		return
 	}
+	// The bounded sample can contain malformed UTF-8 from a byte string.
 	appender.AppendWarningDiagnostic(
 		moerr.ER_TRUNCATED_WRONG_VALUE_FOR_FIELD,
-		fmt.Sprintf("Incorrect %s value: '%-.128s'", targetType, value),
+		util.Abbreviate(fmt.Sprintf("Incorrect %s value: '%-.128s'", targetType, value), -1),
 	)
 }
 
@@ -7279,7 +7960,7 @@ func appendTruncatedAssignmentConversionWarning(proc *process.Process, targetTyp
 	}
 	appender.AppendWarningDiagnostic(
 		moerr.WARN_DATA_TRUNCATED,
-		fmt.Sprintf("Data truncated for %s value: '%-.128s'", targetType, value),
+		util.Abbreviate(fmt.Sprintf("Data truncated for %s value: '%-.128s'", targetType, value), -1),
 	)
 }
 
@@ -7324,7 +8005,12 @@ func assignmentIntegerPrefix(s string) (integer string, hasPrefix, truncated boo
 	truncated = skipASCIISpace(s, prefixEnd) < len(s)
 	value, overflow := roundedDecimalPrefixMagnitude(prefix)
 	if overflow {
-		return "", true, truncated, strconv.ErrRange
+		// The magnitude is unrepresentable, but assignment still needs the
+		// scanned sign to choose the nearest destination bound.
+		if negative {
+			return "-", true, truncated, strconv.ErrRange
+		}
+		return "+", true, truncated, strconv.ErrRange
 	}
 	integer = strconv.FormatUint(value, 10)
 	if negative {
@@ -7515,7 +8201,17 @@ func appendDecimalCastRangeWarning(proc *process.Process, row uint64) {
 	}
 	if appender, ok := proc.GetWarningSink().(warningDiagnosticAppender); ok {
 		appender.AppendWarningDiagnostic(moerr.ER_WARN_DATA_OUT_OF_RANGE,
-			fmt.Sprintf("Out of range value for column 'decimal' at row %d", row+1))
+			fmt.Sprintf("Out of range value for column 'decimal' at row %d", proc.WarningRowOffset+row+1))
+	}
+}
+
+func appendDecimalAssignmentScaleWarning(proc *process.Process, row uint64) {
+	if proc == nil {
+		return
+	}
+	if appender, ok := proc.GetWarningSink().(warningDiagnosticAppender); ok {
+		appender.AppendWarningDiagnostic(moerr.WARN_DATA_TRUNCATED,
+			fmt.Sprintf("Data truncated for DECIMAL value at row %d", proc.WarningRowOffset+row+1))
 	}
 }
 
@@ -7547,20 +8243,85 @@ func appendExplicitIntegerCastWarning(proc *process.Process, value string, warni
 	}
 }
 
+// appendExplicitDecimalCastWarning mirrors MySQL: an explicit CAST of lexically
+// invalid (or truncated) text to DECIMAL reports a truncated-value warning
+// instead of erroring (issue #30417). The full original value is the fact.
+func appendExplicitDecimalCastWarning(proc *process.Process, value string) {
+	if proc == nil {
+		return
+	}
+	if appender, ok := proc.GetWarningSink().(warningDiagnosticAppender); ok {
+		appender.AppendWarningDiagnostic(moerr.ER_TRUNCATED_WRONG_VALUE,
+			fmt.Sprintf("Truncated incorrect DECIMAL value: '%-.128s'", value))
+	}
+}
+
+// explicitCastMustErrorOnStrictDML reports whether an explicit CAST lexical
+// conversion failure must stay a hard error: while executing a data-modifying
+// statement under strict sql_mode, MySQL escalates the conversion warning to
+// an error unless the statement carries IGNORE (sql-mode docs / bug 78127).
+// Mirrors the diagnoseFloatText gate; SELECT leniency and IGNORE/loose
+// sessions are unaffected (issue #30417).
+func explicitCastMustErrorOnStrictDML(proc *process.Process) bool {
+	return proc != nil && proc.IsDMLStatement() && isStrictSqlMode(proc) && !statementIgnore(proc)
+}
+
+// FloatTextTruncated reports MySQL's nonempty textual float truncation fact.
+// Keep ASCII whitespace and radix recognition identical to the value parser.
+// Empty strings retain their existing zero-without-warning policy.
+func FloatTextTruncated(value string) bool {
+	trimmed := trimASCIISpace(value)
+	if trimmed == "" || isRadixFloatCandidate(trimmed) {
+		return false
+	}
+	prefix, _, ok := scanDecimalFloatPrefix(trimmed)
+	return !ok || prefix != trimmed
+}
+
+func diagnoseFloatText(proc *process.Process, ctx context.Context, mode castMode, value string) error {
+	if !FloatTextTruncated(value) {
+		return nil
+	}
+	if mode.isAssignment() {
+		message := fmt.Sprintf("Data truncated for DOUBLE value: '%-.128s'", trimASCIISpace(value))
+		if mode != castModeAssignmentIgnore && !statementIgnore(proc) &&
+			(mode == castModeStrictStringWidth || isStrictSqlMode(proc)) {
+			return moerr.NewAssignmentValueTruncated(ctx, message)
+		}
+		if proc != nil {
+			if sink, ok := proc.GetWarningSink().(warningDiagnosticAppender); ok {
+				sink.AppendWarningDiagnostic(moerr.WARN_DATA_TRUNCATED, message)
+			}
+		}
+		return nil
+	}
+	if proc != nil && proc.IsDMLStatement() && isStrictSqlMode(proc) && !statementIgnore(proc) {
+		return moerr.NewTruncatedWrongValue(ctx, "DOUBLE", trimASCIISpace(value))
+	}
+	appendNumericCoercionWarning(proc, value)
+	return nil
+}
+
 // appendNumericCoercionWarning mirrors MySQL's warning for a non-empty string
 // whose numeric prefix was consumed and whose remaining text was discarded.
 // Empty strings intentionally coerce to zero without a warning.
 func appendNumericCoercionWarning(proc *process.Process, value string) {
-	// Numeric prefix scanning follows MySQL's ASCII whitespace rules. Using
-	// strings.TrimSpace here would disagree with the conversion itself for
-	// inputs such as a leading non-breaking space: the value converts to zero,
-	// but the warning check would reinterpret it as a complete number.
-	trimmed := trimASCIISpace(value)
-	if trimmed == "" || isExtensionFloatCandidate(trimmed) {
-		return
+	appendNumericCoercionWarningAs(proc, value, "DOUBLE")
+}
+
+// integerCastWarningType names the conversion in a string-to-integer
+// truncation warning. MySQL reports an explicit CAST(... AS SIGNED/UNSIGNED)
+// as an INTEGER conversion; implicit numeric coercion stays DOUBLE.
+func integerCastWarningType(explicit []bool) string {
+	if len(explicit) > 0 && explicit[0] {
+		return "INTEGER"
 	}
-	prefix, _, ok := scanDecimalFloatPrefix(trimmed)
-	if ok && prefix == trimmed {
+	return "DOUBLE"
+}
+
+func appendNumericCoercionWarningAs(proc *process.Process, value, typeName string) {
+	trimmed := trimASCIISpace(value)
+	if !FloatTextTruncated(trimmed) {
 		return
 	}
 	if proc == nil {
@@ -7573,7 +8334,7 @@ func appendNumericCoercionWarning(proc *process.Process, value string) {
 	}
 	appender.AppendWarningDiagnostic(
 		moerr.ER_TRUNCATED_WRONG_VALUE,
-		fmt.Sprintf("Truncated incorrect DOUBLE value: '%-.128s'", trimmed),
+		fmt.Sprintf("Truncated incorrect %s value: '%-.128s'", typeName, trimmed),
 	)
 }
 
@@ -7629,7 +8390,7 @@ func parseStrictFloatStringWithBitSize(s string, bitSize int) (float64, error) {
 	return value, nil
 }
 
-func isExtensionFloatCandidate(s string) bool {
+func isRadixFloatCandidate(s string) bool {
 	_, body, _, _ := splitCastNumericSign(s)
 	if body == "" {
 		return false
@@ -7640,21 +8401,13 @@ func isExtensionFloatCandidate(s string) bool {
 			return true
 		}
 	}
-	if len(body) >= 3 && strings.EqualFold(body[:3], "nan") {
-		return true
-	}
-	if len(body) >= 3 && strings.EqualFold(body[:3], "inf") {
-		return true
-	}
 	return false
 }
 
 // isAssignmentSpecialNumericSyntax excludes only the extension forms that
 // have an established non-decimal interpretation in the cast parser. Do not
-// reuse isExtensionFloatCandidate here: its prefix-oriented float behavior
-// intentionally recognizes words such as "information" as candidates, while
-// IGNORE integer/decimal assignment must treat those words as ordinary invalid
-// text and adjust them to zero with a warning.
+// reuse the float radix predicate here: integer/decimal IGNORE assignment
+// retains its separate special-token contract.
 func isAssignmentSpecialNumericSyntax(s string) bool {
 	_, body, _, _ := splitCastNumericSign(s)
 	if body == "" {
@@ -7676,6 +8429,31 @@ func isAssignmentSpecialNumericSyntax(s string) bool {
 
 func scanDecimalFloatPrefix(s string) (prefix string, negative bool, ok bool) {
 	return scanDecimalPrefix(s, nil)
+}
+
+// DecimalAssignmentLosesScale reports whether quantizing a valid decimal
+// token to scale discards a nonzero digit. Trailing zeros are exact, including
+// when an exponent moves the decimal point.
+func DecimalAssignmentLosesScale(s string, scale int32) bool {
+	var facts decimalPrefixFacts
+	prefix, _, ok := scanDecimalPrefix(s, &facts)
+	if !ok || prefix != trimASCIISpace(s) {
+		return false
+	}
+	limit := int64(len(s)) + 152
+	cut := saturatingDecimalPosition(facts.integral, facts.exponent, limit)
+	cut = saturatingDecimalPosition(cut, int64(scale), limit)
+	digit := int64(0)
+	for i := 0; i < len(facts.mantissa); i++ {
+		if facts.mantissa[i] == '.' {
+			continue
+		}
+		if digit >= cut && facts.mantissa[i] != '0' {
+			return true
+		}
+		digit++
+	}
+	return false
 }
 
 // decimalPrefixFacts are borrowed lexical facts, not a second numeric parser.
@@ -8026,33 +8804,25 @@ func ParsePreparedStringToUint64(s string) (uint64, error) {
 	return parseUnsignedExplicitCastString(s, 64)
 }
 
-func strToUnsigned[T constraints.Unsigned](
-	ctx context.Context,
-	from vector.FunctionParameterWrapper[types.Varlena],
-	to *vector.FunctionResult[T], bitSize int,
-	length int, selectList *FunctionSelectList, explicit ...bool) error {
-	return strToUnsignedWithProc(ctx, nil, from, to, bitSize, length, selectList, castModeNormal, explicit...)
-}
-
 func strToUnsignedWithProc[T constraints.Unsigned](
 	ctx context.Context,
 	proc *process.Process,
 	from vector.FunctionParameterWrapper[types.Varlena],
 	to *vector.FunctionResult[T], bitSize int,
-	length int, selectList *FunctionSelectList, mode castMode, explicit ...bool) error {
+	length int, mode castMode, explicit ...bool) error {
 	var i uint64
 	var l = uint64(length)
-	isBinary := from.GetSourceVector().GetIsBin()
+	isBinary := to.ArgumentIsBin(0)
+	if mode.isAssignment() {
+		bitSize = integerAssignmentBitSize(to.GetType(), bitSize)
+		if isBinary && IsBinaryCharacterType(from.GetType()) {
+			return binaryToIntegerAssignment(ctx, proc, from, to, bitSize, length, mode)
+		}
+	}
 
 	var val uint64
 	var tErr error
 	for i = 0; i < l; i++ {
-		if functionRowSkipped(selectList, i) {
-			if err := to.Append(0, true); err != nil {
-				return err
-			}
-			continue
-		}
 		v, null := from.GetStrValue(i)
 		if null {
 			if err := to.Append(0, true); err != nil {
@@ -8061,6 +8831,7 @@ func strToUnsignedWithProc[T constraints.Unsigned](
 		} else {
 			var res *string
 			var rangeWarning explicitIntegerCastWarning
+			var assignmentAdjusted bool
 			var integerPrefix string
 			var integerHasPrefix, integerOutOfRange bool
 			if isBinary {
@@ -8073,26 +8844,6 @@ func strToUnsignedWithProc[T constraints.Unsigned](
 				}
 			} else {
 				s := strings.TrimSpace(convertByteSliceToString(v))
-				kind := from.GetSourceVector().GetPrepareParamKindAt(int(i))
-				if len(explicit) > 0 && explicit[0] && bitSize == 64 &&
-					(kind == vector.PrepareParamFloat || kind == vector.PrepareParamDecimal) {
-					var value uint64
-					if kind == vector.PrepareParamFloat {
-						value, tErr = preparedFloatToUint64(s)
-					} else {
-						value, tErr = preparedDecimalToUint64(s)
-					}
-					if tErr != nil {
-						if isPreparedNumericCastOutOfRange(tErr) {
-							return moerr.NewOutOfRangef(ctx, "uint64", "value '%s'", s)
-						}
-						return moerr.NewInvalidArg(ctx, "cast to uint64", s)
-					}
-					if tErr = to.Append(T(value), false); tErr != nil {
-						return tErr
-					}
-					continue
-				}
 				res = &s
 				if len(explicit) > 1 && explicit[1] {
 					val, integerPrefix, integerHasPrefix, integerOutOfRange, tErr =
@@ -8101,10 +8852,17 @@ func strToUnsignedWithProc[T constraints.Unsigned](
 					val, rangeWarning, tErr = parseUnsignedExplicitCastStringWithWarning(s, bitSize)
 				} else {
 					val, tErr = parseUnsignedCastString(s, bitSize)
+					if tErr != nil && mode.isAssignment() && to.GetType().IsMediumInt() {
+						val, assignmentAdjusted, tErr = retryMediumIntRadixText(ctx, proc, to.GetType(), s, tErr, mode, i, parseUnsignedCastString)
+					}
 				}
 			}
 			if tErr != nil {
-				if mode == castModeAssignmentIgnore && !isBinary && !isAssignmentSpecialNumericSyntax(*res) {
+				if moerr.IsMoErrCode(tErr, moerr.ErrOutOfRange) {
+					return tErr
+				}
+				if (mode == castModeAssignmentIgnore || (mode == castModeAssignment && !isStrictSqlMode(proc))) &&
+					!isBinary && !isAssignmentSpecialNumericSyntax(*res) {
 					if prefix, hasPrefix, truncated, prefixErr := assignmentIntegerPrefix(*res); hasPrefix {
 						if prefixErr == nil {
 							var prefixed uint64
@@ -8119,6 +8877,20 @@ func strToUnsignedWithProc[T constraints.Unsigned](
 								continue
 							}
 						}
+						// The unsigned parser reports a negative nonzero integer as
+						// syntax, but an assignment must clip that numeric value to 0.
+						if errors.Is(prefixErr, strconv.ErrRange) ||
+							(strings.HasPrefix(prefix, "-") && errors.Is(prefixErr, strconv.ErrSyntax)) {
+							clipped := maxBitValue(bitSize)
+							if strings.HasPrefix(prefix, "-") {
+								clipped = 0
+							}
+							appendIntegerAssignmentRangeWarning(proc, to.GetType(), i)
+							if err := to.Append(T(clipped), false); err != nil {
+								return err
+							}
+							continue
+						}
 						tErr = prefixErr
 					} else if isIntegerLexicalConversionError(tErr) {
 						appendInvalidAssignmentConversionWarning(proc, "INTEGER", *res)
@@ -8128,7 +8900,20 @@ func strToUnsignedWithProc[T constraints.Unsigned](
 						continue
 					}
 				}
+				if mode == castModeExplicit && !isBinary && isIntegerLexicalConversionError(tErr) {
+					// Mirror MySQL: explicit CAST of a lexically invalid string
+					// returns 0 with a truncated-value warning instead of an
+					// error (issue #30417). Binary-originated text stays strict.
+					appendExplicitIntegerCastWarning(proc, *res, explicitIntegerCastTruncated)
+					if err := to.Append(T(0), false); err != nil {
+						return err
+					}
+					continue
+				}
 				if strings.Contains(tErr.Error(), "value out of range") {
+					if mode.isAssignment() && to.GetType().IsMediumInt() {
+						return moerr.NewOutOfRangef(ctx, mediumIntAssignmentTypeName(to.GetType()), "value '%s'", *res)
+					}
 					return moerr.NewOutOfRangef(ctx, fmt.Sprintf("uint%d", bitSize), "value '%s'", *res)
 				}
 				return moerr.NewInvalidArg(ctx, fmt.Sprintf("cast to uint%d", bitSize), *res)
@@ -8136,8 +8921,8 @@ func strToUnsignedWithProc[T constraints.Unsigned](
 			if !isBinary {
 				if len(explicit) > 1 && explicit[1] {
 					appendIntegerNumericCoercionWarning(proc, *res, integerPrefix, integerHasPrefix, integerOutOfRange)
-				} else if rangeWarning != explicitIntegerCastTruncated {
-					appendNumericCoercionWarning(proc, *res)
+				} else if !assignmentAdjusted && rangeWarning != explicitIntegerCastTruncated {
+					appendNumericCoercionWarningAs(proc, *res, integerCastWarningType(explicit))
 				}
 				appendExplicitIntegerCastWarning(proc, *res, rangeWarning)
 			}
@@ -8149,40 +8934,26 @@ func strToUnsignedWithProc[T constraints.Unsigned](
 	return nil
 }
 
-func strToFloat[T constraints.Float](
-	ctx context.Context,
-	mode SQLCompatibilityMode,
-	from vector.FunctionParameterWrapper[types.Varlena],
-	to *vector.FunctionResult[T], bitSize int,
-	length int, selectList *FunctionSelectList) error {
-	return strToFloatWithProc(ctx, nil, mode, from, to, bitSize, length, selectList)
-}
-
 func strToFloatWithProc[T constraints.Float](
 	ctx context.Context,
 	proc *process.Process,
 	mode SQLCompatibilityMode,
 	from vector.FunctionParameterWrapper[types.Varlena],
 	to *vector.FunctionResult[T], bitSize int,
-	length int, selectList *FunctionSelectList) error {
+	length int, modes ...castMode) error {
+	cast := castModeNormal
+	if len(modes) > 0 {
+		cast = modes[0]
+	}
+
 	var i uint64
 	var l = uint64(length)
-	isBinary := from.GetSourceVector().GetIsBin()
-	if selectList != nil && selectList.IgnoreAllRow() {
-		to.SetNullResult(l)
-		return nil
-	}
+	isBinary := to.ArgumentIsBin(0)
 
 	var result T
 	var tErr error
 	var r2 float64
 	for i = 0; i < l; i++ {
-		if selectList != nil && !selectList.ShouldEvalAllRow() && selectList.Contains(i) {
-			if err := to.Append(0, true); err != nil {
-				return err
-			}
-			continue
-		}
 		v, null := from.GetStrValue(i)
 		if null {
 			if err := to.Append(0, true); err != nil {
@@ -8193,24 +8964,13 @@ func strToFloatWithProc[T constraints.Float](
 			if !isBinary && bitSize == 32 && to.GetType().Width > 0 && to.GetType().Scale >= 0 {
 				parseBitSize = 64
 			}
-			if from.GetSourceVector().GetPrepareParamKindAt(int(i)) == vector.PrepareParamBoolean {
-				// Prepared Boolean values travel as canonical text. Restore their
-				// numeric category without changing ordinary SQL string coercion.
-				b, err := strconv.ParseBool(convertByteSliceToString(v))
-				if err != nil {
-					return moerr.NewInvalidArg(ctx, "prepared Boolean", convertByteSliceToString(v))
-				}
-				r2 = 0
-				if b {
-					r2 = 1
-				}
-			} else {
-				r2, tErr = parseBytesToFloat(v, isBinary, parseBitSize, mode)
-				if tErr != nil {
-					return tErr
-				}
-				if !isBinary && mode == SQLCompatibilityMySQL {
-					appendNumericCoercionWarning(proc, convertByteSliceToString(v))
+			r2, tErr = parseBytesToFloat(v, isBinary, parseBitSize, mode)
+			if tErr != nil {
+				return tErr
+			}
+			if !isBinary && mode == SQLCompatibilityMySQL {
+				if err := diagnoseFloatText(proc, ctx, cast, convertByteSliceToString(v)); err != nil {
+					return err
 				}
 			}
 			if to.GetType().Scale < 0 || to.GetType().Width == 0 {
@@ -8230,85 +8990,130 @@ func strToFloatWithProc[T constraints.Float](
 	return nil
 }
 
-func strToDecimal64(
+// strToDecimal owns text and byte conversion policy for every DECIMAL width.
+func strToDecimal[D types.FixedSizeTExceptStrType](
 	proc *process.Process,
 	from vector.FunctionParameterWrapper[types.Varlena],
-	to *vector.FunctionResult[types.Decimal64], length int, selectList *FunctionSelectList,
+	to *vector.FunctionResult[D], length int,
 	mode castMode,
+	parse func(string, int32, int32, bool) (D, bool, error),
+	parsePrefix func(string, int32, int32) (D, error),
+	parseBytes func(string, int32, int32) (D, error),
 ) error {
-	var i uint64
-	var l = uint64(length)
-	var dft types.Decimal64
-	totype := to.GetType()
-	isb := from.GetSourceVector().GetIsBin()
-	if totype.Charset == 255 && (!isb || from.GetSourceVector().IsConst()) {
-		return opUnaryStrToFixedWithErrorCheck([]*vector.Vector{from.GetSourceVector()}, to, proc, length,
-			func(s string) (types.Decimal64, error) {
-				return parseMySQLDecimal64Prefix(s, totype.Width, totype.Scale)
-			}, selectList)
+	var zero D
+	target := to.GetType()
+	source := from.GetSourceVector()
+	assignment := mode.isAssignment()
+	radixCoefficient := assignment && IsBinaryCharacterType(*source.GetType())
+	binary := to.ArgumentIsBin(0) || radixCoefficient
+	if !(binary && assignment) && target.Charset == 255 && (!binary || source.IsConst()) {
+		return opUnaryStrToFixedWithErrorCheck([]*vector.Vector{source}, to, proc, length,
+			func(s string) (D, error) { return parsePrefix(s, target.Width, target.Scale) })
 	}
-	for i = 0; i < l; i++ {
-		if functionRowSkipped(selectList, i) {
-			if err := to.Append(dft, true); err != nil {
+
+	explicit := mode == castModeExplicit
+	adjustAssignment := mode == castModeAssignment || mode == castModeAssignmentIgnore
+	byteStringAssignment := proc != nil && assignment && !binary && types.StaticStringDomain(*source.GetType()) == types.StringDomainBinary &&
+		CompatibilityModeFromProcess(proc) == SQLCompatibilityMySQL
+	for row := uint64(0); row < uint64(length); row++ {
+		raw, null := from.GetStrValue(row)
+		if null {
+			if err := to.Append(zero, true); err != nil {
 				return err
 			}
 			continue
 		}
-		v, null := from.GetStrValue(i)
-		if null {
-			if err := to.Append(dft, true); err != nil {
+
+		text := convertByteSliceToString(raw)
+		if binary {
+			if !assignment {
+				value, err := parseBytes(text, target.Width, target.Scale)
+				if err != nil {
+					return err
+				}
+				if err := to.Append(value, false); err != nil {
+					return err
+				}
+				continue
+			}
+			decoded, err := renderDecimalBinarySource(raw, target, radixCoefficient)
+			if err != nil {
 				return err
 			}
+			text = decoded.text
+		}
+
+		var value D
+		var overflow bool
+		var err error
+		if byteStringAssignment && decimalByteStringHasRadixPrefix(text) {
+			// A byte string that spells "0x..." has a decimal prefix,
+			// but it did not originate as SQL radix syntax.
+			err = moerr.NewInvalidInputNoCtx("radix prefix in a decimal byte string")
 		} else {
-			s := convertByteSliceToString(v)
-			if !isb {
-				isExplicit := mode == castModeExplicit
-				var result types.Decimal64
-				var err error
-				if isExplicit {
-					var overflow bool
-					result, overflow, err = parseDecimal64CastStringWithOverflow(s, totype.Width, totype.Scale, true)
-					if err == nil && overflow {
-						appendDecimalCastRangeWarning(proc, i)
-					}
-				} else {
-					result, err = parseDecimal64CastString(s, totype.Width, totype.Scale)
+			value, overflow, err = parse(text, target.Width, target.Scale, explicit || adjustAssignment || byteStringAssignment)
+		}
+		if err == nil {
+			if overflow {
+				if byteStringAssignment && !adjustAssignment {
+					return moerr.NewOutOfRangeValueForColumn(proc.Ctx, "DECIMAL", proc.WarningRowOffset+row+1)
 				}
-				if err != nil {
-					if mode == castModeAssignmentIgnore && !isAssignmentSpecialNumericSyntax(s) {
-						if prefix, ok := assignmentDecimalPrefix(s); ok {
-							if prefixed, prefixErr := parseDecimal64CastString(prefix, totype.Width, totype.Scale); prefixErr == nil {
-								appendTruncatedAssignmentConversionWarning(proc, "DECIMAL", s)
-								if err = to.Append(prefixed, false); err != nil {
-									return err
-								}
-								continue
-							}
-						} else if isDecimalLexicalConversionError(err) {
-							appendInvalidAssignmentConversionWarning(proc, "DECIMAL", s)
-							if err = to.Append(dft, false); err != nil {
-								return err
-							}
-							continue
+				appendDecimalCastRangeWarning(proc, row)
+			} else if assignment && !binary && DecimalAssignmentLosesScale(text, target.Scale) {
+				appendDecimalAssignmentScaleWarning(proc, row)
+			}
+		} else if byteStringAssignment || !isAssignmentSpecialNumericSyntax(text) {
+			if explicit && isDecimalLexicalConversionError(err) && !explicitCastMustErrorOnStrictDML(proc) {
+				// MySQL explicit CAST retains a numeric prefix, or zero when
+				// none is usable, and reports the original invalid text.
+				value = zero
+				appendExplicitDecimalCastWarning(proc, text)
+				if prefix, ok := assignmentDecimalPrefix(text); ok {
+					if prefixed, clipped, prefixErr := parse(prefix, target.Width, target.Scale, true); prefixErr == nil {
+						value = prefixed
+						if clipped {
+							appendDecimalCastRangeWarning(proc, row)
 						}
 					}
-					return err
 				}
-				if err = to.Append(result, false); err != nil {
-					return err
-				}
-			} else {
-				result, err := types.ParseDecimal64FromByte(s, totype.Width, totype.Scale)
-				if err != nil {
-					return err
-				}
-				if err = to.Append(result, false); err != nil {
-					return err
+				err = nil
+			} else if adjustAssignment {
+				if prefix, ok := assignmentDecimalPrefix(text); ok {
+					if prefixed, clipped, prefixErr := parse(prefix, target.Width, target.Scale, true); prefixErr == nil {
+						value, err = prefixed, nil
+						if clipped {
+							appendDecimalCastRangeWarning(proc, row)
+						} else {
+							appendTruncatedAssignmentConversionWarning(proc, "DECIMAL", text)
+						}
+					}
+				} else if isDecimalLexicalConversionError(err) {
+					value, err = zero, nil
+					appendInvalidAssignmentConversionWarning(proc, "DECIMAL", text)
 				}
 			}
 		}
+		if err != nil {
+			if byteStringAssignment && !adjustAssignment && isDecimalLexicalConversionError(err) {
+				prefix, ok := assignmentDecimalPrefix(text)
+				if !ok || prefix != trimASCIISpace(text) {
+					sample := strconv.Quote(text[:min(len(text), 128)])
+					return moerr.NewTruncatedValueForField(proc.Ctx, "decimal", sample, "DECIMAL",
+						int(proc.WarningRowOffset+row+1))
+				}
+			}
+			return err
+		}
+		if err := to.Append(value, false); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+func decimalByteStringHasRadixPrefix(text string) bool {
+	_, body, _, _ := splitCastNumericSign(text)
+	return castNumericRadix(body) != 10
 }
 
 func clampDecimal64Value(negative bool, width, scale int32) (types.Decimal64, error) {
@@ -8571,87 +9376,6 @@ func parseDecimal256CastStringWithOverflow(s string, width, scale int32, explici
 	return result, false, err
 }
 
-func strToDecimal128(
-	proc *process.Process,
-	from vector.FunctionParameterWrapper[types.Varlena],
-	to *vector.FunctionResult[types.Decimal128], length int, selectList *FunctionSelectList,
-	mode castMode,
-) error {
-	var i uint64
-	var l = uint64(length)
-	var dft types.Decimal128
-	totype := to.GetType()
-	isb := from.GetSourceVector().GetIsBin()
-	if totype.Charset == 255 && (!isb || from.GetSourceVector().IsConst()) {
-		return opUnaryStrToFixedWithErrorCheck([]*vector.Vector{from.GetSourceVector()}, to, proc, length,
-			func(s string) (types.Decimal128, error) {
-				return parseMySQLDecimal128Prefix(s, totype.Width, totype.Scale)
-			}, selectList)
-	}
-	for i = 0; i < l; i++ {
-		if functionRowSkipped(selectList, i) {
-			if err := to.Append(dft, true); err != nil {
-				return err
-			}
-			continue
-		}
-		v, null := from.GetStrValue(i)
-		if null {
-			if err := to.Append(dft, true); err != nil {
-				return err
-			}
-		} else {
-			s := convertByteSliceToString(v)
-			if !isb {
-				isExplicit := mode == castModeExplicit
-				var result types.Decimal128
-				var err error
-				if isExplicit {
-					var overflow bool
-					result, overflow, err = parseDecimal128CastStringWithOverflow(s, totype.Width, totype.Scale, true)
-					if err == nil && overflow {
-						appendDecimalCastRangeWarning(proc, i)
-					}
-				} else {
-					result, err = parseDecimal128CastString(s, totype.Width, totype.Scale)
-				}
-				if err != nil {
-					if mode == castModeAssignmentIgnore && !isAssignmentSpecialNumericSyntax(s) {
-						if prefix, ok := assignmentDecimalPrefix(s); ok {
-							if prefixed, prefixErr := parseDecimal128CastString(prefix, totype.Width, totype.Scale); prefixErr == nil {
-								appendTruncatedAssignmentConversionWarning(proc, "DECIMAL", s)
-								if err = to.Append(prefixed, false); err != nil {
-									return err
-								}
-								continue
-							}
-						} else if isDecimalLexicalConversionError(err) {
-							appendInvalidAssignmentConversionWarning(proc, "DECIMAL", s)
-							if err = to.Append(dft, false); err != nil {
-								return err
-							}
-							continue
-						}
-					}
-					return err
-				}
-				if err = to.Append(result, false); err != nil {
-					return err
-				}
-			} else {
-				result, err := types.ParseDecimal128FromByte(s, totype.Width, totype.Scale)
-				if err != nil {
-					return err
-				}
-				if err = to.Append(result, false); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	return nil
-}
-
 func clampDecimal128Value(negative bool, width, scale int32) (types.Decimal128, error) {
 	if width <= 0 || width > 38 || scale < 0 || scale > width {
 		return types.Decimal128{}, moerr.NewInvalidInputNoCtxf("invalid Decimal128(%d,%d)", width, scale)
@@ -8665,87 +9389,6 @@ func clampDecimal128Value(negative bool, width, scale int32) (types.Decimal128, 
 		result = result.Minus()
 	}
 	return result, nil
-}
-
-func strToDecimal256(
-	proc *process.Process,
-	from vector.FunctionParameterWrapper[types.Varlena],
-	to *vector.FunctionResult[types.Decimal256], length int, selectList *FunctionSelectList,
-	mode castMode,
-) error {
-	var i uint64
-	var l = uint64(length)
-	var dft types.Decimal256
-	totype := to.GetType()
-	isb := from.GetSourceVector().GetIsBin()
-	if totype.Charset == 255 && (!isb || from.GetSourceVector().IsConst()) {
-		return opUnaryStrToFixedWithErrorCheck([]*vector.Vector{from.GetSourceVector()}, to, proc, length,
-			func(s string) (types.Decimal256, error) {
-				return parseMySQLDecimal256Prefix(s, totype.Width, totype.Scale)
-			}, selectList)
-	}
-	for i = 0; i < l; i++ {
-		if functionRowSkipped(selectList, i) {
-			if err := to.Append(dft, true); err != nil {
-				return err
-			}
-			continue
-		}
-		v, null := from.GetStrValue(i)
-		if null {
-			if err := to.Append(dft, true); err != nil {
-				return err
-			}
-		} else {
-			s := convertByteSliceToString(v)
-			if !isb {
-				isExplicit := mode == castModeExplicit
-				var result types.Decimal256
-				var err error
-				if isExplicit {
-					var overflow bool
-					result, overflow, err = parseDecimal256CastStringWithOverflow(s, totype.Width, totype.Scale, true)
-					if err == nil && overflow {
-						appendDecimalCastRangeWarning(proc, i)
-					}
-				} else {
-					result, err = parseDecimal256CastString(s, totype.Width, totype.Scale)
-				}
-				if err != nil {
-					if mode == castModeAssignmentIgnore && !isAssignmentSpecialNumericSyntax(s) {
-						if prefix, ok := assignmentDecimalPrefix(s); ok {
-							if prefixed, prefixErr := parseDecimal256CastString(prefix, totype.Width, totype.Scale); prefixErr == nil {
-								appendTruncatedAssignmentConversionWarning(proc, "DECIMAL", s)
-								if err = to.Append(prefixed, false); err != nil {
-									return err
-								}
-								continue
-							}
-						} else if isDecimalLexicalConversionError(err) {
-							appendInvalidAssignmentConversionWarning(proc, "DECIMAL", s)
-							if err = to.Append(dft, false); err != nil {
-								return err
-							}
-							continue
-						}
-					}
-					return err
-				}
-				if err = to.Append(result, false); err != nil {
-					return err
-				}
-			} else {
-				result, err := types.ParseDecimal256FromByte(s, totype.Width, totype.Scale)
-				if err != nil {
-					return err
-				}
-				if err = to.Append(result, false); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	return nil
 }
 
 func clampDecimal256Value(negative bool, width, scale int32) (types.Decimal256, error) {
@@ -8765,7 +9408,7 @@ func clampDecimal256Value(negative bool, width, scale int32) (types.Decimal256, 
 
 func strToBool(
 	from vector.FunctionParameterWrapper[types.Varlena],
-	to *vector.FunctionResult[bool], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[bool], length int) error {
 	var i uint64
 	var l = uint64(length)
 	for i = 0; i < l; i++ {
@@ -8790,7 +9433,7 @@ func strToBool(
 
 func strToUuid(
 	from vector.FunctionParameterWrapper[types.Varlena],
-	to *vector.FunctionResult[types.Uuid], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.Uuid], length int) error {
 	var i uint64
 	var l = uint64(length)
 	var dft types.Uuid
@@ -8826,12 +9469,9 @@ func ConvertJsonBytes(inBytes []byte) ([]byte, error) {
 // castToJSON preserves the source type while producing MatrixOne's encoded
 // ByteJson representation. In particular, text is a JSON document, while the
 // binary family is an opaque JSON BLOB.
-func castToJSON(from *vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func castToJSON(from *vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	rs := vector.MustFunctionResult[types.Varlena](result)
-	if selectList != nil && selectList.IgnoreAllRow() {
-		rs.SetNullResult(uint64(length))
-		return nil
-	}
+
 	if from.GetType().Oid == types.T_any || from.IsConstNull() {
 		rs.SetNullResult(uint64(length))
 		return nil
@@ -8847,12 +9487,6 @@ func castToJSON(from *vector.Vector, result vector.FunctionResultWrapper, proc *
 	}
 
 	for row := 0; row < length; row++ {
-		if selectList != nil && !selectList.ShouldEvalAllRow() && selectList.Contains(uint64(row)) {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
 		if from.IsNull(uint64(row)) {
 			if err := rs.AppendBytes(nil, true); err != nil {
 				return err
@@ -8873,7 +9507,7 @@ func castToJSON(from *vector.Vector, result vector.FunctionResultWrapper, proc *
 		case types.T_char, types.T_varchar, types.T_text:
 			value, err = types.ParseSliceToByteJson(from.GetBytesAt(row))
 		case types.T_binary, types.T_varbinary, types.T_blob:
-			value = newTypedByteJson(bytejson.TpCodeOpaque, string(from.GetBytesAt(row)))
+			value, err = jsonvalue.FromBinary(ctx, jsonSessionProtocolVersion(proc), from.GetType().Oid, from.GetBytesAt(row))
 		case types.T_bool:
 			value, err = bytejson.CreateByteJSON(vector.GetFixedAtNoTypeCheck[bool](from, row))
 		case types.T_bit:
@@ -8959,7 +9593,7 @@ func bitToJSON(value uint64, width int32, ctx context.Context) (bytejson.ByteJso
 
 func strToJson(
 	from vector.FunctionParameterWrapper[types.Varlena],
-	to *vector.FunctionResult[types.Varlena], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.Varlena], length int) error {
 	var i uint64
 	var l = uint64(length)
 	for i = 0; i < l; i++ {
@@ -8983,21 +9617,15 @@ func strToJson(
 
 func strToDate(proc *process.Process,
 	from vector.FunctionParameterWrapper[types.Varlena],
-	to *vector.FunctionResult[types.Date], length int, selectList *FunctionSelectList, mode castMode) error {
+	to *vector.FunctionResult[types.Date], length int, mode castMode) error {
 	var i uint64
 	var l = uint64(length)
 	var dft types.Date
-	isBinary := from.GetSourceVector().GetIsBin()
-	assignmentCast := mode == castModeStrictStringWidth || mode == castModeAssignmentIgnore
+	isBinary := to.ArgumentIsBin(0)
+	assignmentCast := mode.isAssignment()
 	modeChecked := false
 	nullifyZero := false
 	for i = 0; i < l; i++ {
-		if functionRowSkipped(selectList, i) {
-			if err := to.Append(dft, true); err != nil {
-				return err
-			}
-			continue
-		}
 		v, null := from.GetStrValue(i)
 		if null {
 			if err := to.Append(dft, true); err != nil {
@@ -9009,12 +9637,24 @@ func strToDate(proc *process.Process,
 				if err := to.Append(types.ZeroDate, false); err != nil {
 					return err
 				}
-			} else if err := to.Append(dft, true); err != nil {
-				return err
+			} else {
+				if !isBinary && isTemporalTextSource(from.GetType().Oid) && (mode == castModeNormal || mode == castModeExplicit) {
+					appendStrToDateWarning(proc, moerr.ER_TRUNCATED_WRONG_VALUE, "Incorrect datetime value", "", v)
+				}
+				if err := to.Append(dft, true); err != nil {
+					return err
+				}
 			}
 		} else {
 			s := convertByteSliceToString(v)
-			val, err := types.ParseDateCast(s)
+			var val types.Date
+			var discardedClock bool
+			var err error
+			if mode.isAssignment() {
+				val, discardedClock, err = types.ParseDateCastForAssignment(s)
+			} else {
+				val, err = types.ParseDateCast(s)
+			}
 			if err != nil {
 				if mode == castModeAssignmentIgnore && !isBinary && isTemporalLexicalConversionError(err) {
 					appendTemporalAssignmentConversionWarning(proc, "date", s)
@@ -9026,11 +9666,25 @@ func strToDate(proc *process.Process,
 				if assignmentCast {
 					return err
 				}
+				if (mode == castModeNormal || mode == castModeExplicit) && !isTemporalLexicalConversionError(err) {
+					return err
+				}
 				// Invalid date strings in expression casts return SQL NULL.
+				if !isBinary && isTemporalTextSource(from.GetType().Oid) && (mode == castModeNormal || mode == castModeExplicit) && isTemporalLexicalConversionError(err) {
+					appendStrToDateWarning(proc, moerr.ER_TRUNCATED_WRONG_VALUE, "Incorrect datetime value", "", v)
+				}
 				if err := to.Append(dft, true); err != nil {
 					return err
 				}
 			} else {
+				if mode.isAssignment() {
+					if discardedClock {
+						if mode.strictStringWidth() && !statementIgnore(proc) {
+							return moerr.NewTruncatedWrongValue(proc.Ctx, "date", s)
+						}
+						appendStrToDateWarning(proc, moerr.ER_TRUNCATED_WRONG_VALUE, "Incorrect date value", "", v)
+					}
+				}
 				if val == types.ZeroDate && !assignmentCast {
 					if !modeChecked {
 						nullifyZero, err = explicitZeroTemporalCastReturnsNull(proc)
@@ -9066,9 +9720,9 @@ func truncateTemporalFractionForParse(s string, scale int32) string {
 
 func strToTime(
 	proc *process.Process, from vector.FunctionParameterWrapper[types.Varlena],
-	to *vector.FunctionResult[types.Time], length int, selectList *FunctionSelectList, mode castMode) error {
+	to *vector.FunctionResult[types.Time], length int, mode castMode) error {
 	ctx := proc.Ctx
-	isBinary := from.GetSourceVector().GetIsBin()
+	isBinary := to.ArgumentIsBin(0)
 	var i uint64
 	var l = uint64(length)
 	var dft types.Time
@@ -9078,12 +9732,6 @@ func strToTime(
 		return err
 	}
 	for i = 0; i < l; i++ {
-		if functionRowSkipped(selectList, i) {
-			if err := to.Append(dft, true); err != nil {
-				return err
-			}
-			continue
-		}
 		v, null := from.GetStrValue(i)
 		if null {
 			if err := to.Append(dft, true); err != nil {
@@ -9096,12 +9744,17 @@ func strToTime(
 			// both strict and non-strict sessions. IGNORE explicitly adjusts
 			// invalid text to the target's zero value with a warning.
 			if mode == castModeAssignmentIgnore && !isBinary {
-				appendTimeConversionWarning(proc, "", mode, false)
+				appendTimeConversionWarning(proc, nil, mode, false)
 				if err := to.Append(dft, false); err != nil {
 					return err
 				}
-			} else if err := to.Append(dft, true); err != nil {
-				return err
+			} else {
+				if !isBinary && isTemporalTextSource(from.GetType().Oid) && (mode == castModeNormal || mode == castModeExplicit) {
+					appendTimeConversionWarning(proc, nil, mode, false)
+				}
+				if err := to.Append(dft, true); err != nil {
+					return err
+				}
 			}
 		} else {
 			s := convertByteSliceToString(v)
@@ -9136,15 +9789,18 @@ func strToTime(
 						continue
 					}
 				}
-				// In non-strict mode MySQL consumes a valid TIME prefix and
-				// converts the remainder to a warning.  A completely malformed
+				if (mode == castModeNormal || mode == castModeExplicit) && !isTemporalLexicalConversionError(err) {
+					return err
+				}
+				// Expression casts consume a valid TIME prefix and convert the
+				// remainder to a warning, including in strict SQL mode.  A completely malformed
 				// expression becomes NULL; an assignment stores zero TIME.
-				if (mode == castModeAssignmentIgnore || !isStrictSqlMode(proc)) && !isBinary {
+				if ((mode == castModeNormal || mode == castModeExplicit) && isTemporalTextSource(from.GetType().Oid) || mode == castModeAssignmentIgnore || !isStrictSqlMode(proc)) && !isBinary {
 					if prefix, ok := parseTimePrefix(s, parseScale, truncateFractional); ok {
 						if truncateFractional {
 							prefix = prefix.TruncateToScaleWithoutRounding(totype.Scale)
 						}
-						appendTimeConversionWarning(proc, s, mode, true)
+						appendTimeConversionWarning(proc, v, mode, true)
 						prefix, err = mysqlTimeForCast(ctx, proc, prefix, mode, totype.Scale, i)
 						if err != nil {
 							return err
@@ -9154,7 +9810,7 @@ func strToTime(
 						}
 						continue
 					}
-					appendTimeConversionWarning(proc, s, mode, false)
+					appendTimeConversionWarning(proc, v, mode, false)
 					// Expression casts publish SQL NULL; non-strict and IGNORE
 					// assignments publish the target's zero value instead.
 					nullResult := !mode.isAssignment() || mode == castModeStrictStringWidth
@@ -9204,32 +9860,31 @@ func parseTimePrefix(value string, scale int32, truncateFractional bool) (types.
 	return 0, false
 }
 
-func appendTimeConversionWarning(proc *process.Process, value string, mode castMode, prefix bool) {
+func appendTimeConversionWarning(proc *process.Process, value []byte, mode castMode, prefix bool) {
 	if proc == nil {
 		return
 	}
-	appender, ok := proc.GetWarningSink().(warningDiagnosticAppender)
-	if !ok {
-		return
-	}
 	if mode.isAssignment() {
+		appender, ok := proc.GetWarningSink().(warningDiagnosticAppender)
+		if !ok {
+			return
+		}
 		appender.AppendWarningDiagnostic(moerr.WARN_DATA_TRUNCATED,
 			fmt.Sprintf("Data truncated for TIME value: '%-.128s'", value))
 		return
 	}
 	// Keep the same 1292 diagnostic used by MySQL for expression casts.
 	_ = prefix
-	appender.AppendWarningDiagnostic(moerr.ER_TRUNCATED_WRONG_VALUE,
-		fmt.Sprintf("Truncated incorrect TIME value: '%-.128s'", value))
+	appendStrToDateWarning(proc, moerr.ER_TRUNCATED_WRONG_VALUE, "Truncated incorrect time value", "", value)
 }
 
 func strToDatetime(proc *process.Process,
 	from vector.FunctionParameterWrapper[types.Varlena],
-	to *vector.FunctionResult[types.Datetime], length int, selectList *FunctionSelectList, mode castMode) error {
+	to *vector.FunctionResult[types.Datetime], length int, mode castMode) error {
 	var i uint64
 	var l = uint64(length)
 	var dft types.Datetime
-	isBinary := from.GetSourceVector().GetIsBin()
+	isBinary := to.ArgumentIsBin(0)
 	assignmentCast := mode == castModeStrictStringWidth || mode == castModeAssignmentIgnore
 	totype := to.GetType()
 	truncateFractional, err := process.ResolveTimeTruncateFractional(proc)
@@ -9239,12 +9894,6 @@ func strToDatetime(proc *process.Process,
 	modeChecked := false
 	nullifyZero := false
 	for i = 0; i < l; i++ {
-		if functionRowSkipped(selectList, i) {
-			if err := to.Append(dft, true); err != nil {
-				return err
-			}
-			continue
-		}
 		v, null := from.GetStrValue(i)
 		if null {
 			if err := to.Append(dft, true); err != nil {
@@ -9256,8 +9905,13 @@ func strToDatetime(proc *process.Process,
 				if err := to.Append(types.ZeroDatetime, false); err != nil {
 					return err
 				}
-			} else if err := to.Append(dft, true); err != nil {
-				return err
+			} else {
+				if !isBinary && isTemporalTextSource(from.GetType().Oid) && (mode == castModeNormal || mode == castModeExplicit) {
+					appendStrToDateWarning(proc, moerr.ER_TRUNCATED_WRONG_VALUE, "Incorrect datetime value", "", v)
+				}
+				if err := to.Append(dft, true); err != nil {
+					return err
+				}
 			}
 		} else {
 			s := convertByteSliceToString(v)
@@ -9281,6 +9935,9 @@ func strToDatetime(proc *process.Process,
 				// and dedicated comparison/set-operation modes retain their errors.
 				if (mode == castModeNormal || mode == castModeExplicit) &&
 					from.GetType().Oid.IsMySQLString() && isTemporalLexicalConversionError(err) {
+					if !isBinary && isTemporalTextSource(from.GetType().Oid) {
+						appendStrToDateWarning(proc, moerr.ER_TRUNCATED_WRONG_VALUE, "Incorrect datetime value", "", v)
+					}
 					if err = to.Append(dft, true); err != nil {
 						return err
 					}
@@ -9317,11 +9974,11 @@ func strToDatetime(proc *process.Process,
 func strToTimestamp(proc *process.Process,
 	from vector.FunctionParameterWrapper[types.Varlena],
 	to *vector.FunctionResult[types.Timestamp],
-	zone *time.Location, length int, selectList *FunctionSelectList, mode castMode) error {
+	zone *time.Location, length int, mode castMode) error {
 	var i uint64
 	var l = uint64(length)
 	var dft types.Timestamp
-	isBinary := from.GetSourceVector().GetIsBin()
+	isBinary := to.ArgumentIsBin(0)
 	assignmentCast := mode == castModeStrictStringWidth || mode == castModeAssignmentIgnore
 	totype := to.GetType()
 	truncateFractional, err := process.ResolveTimeTruncateFractional(proc)
@@ -9331,12 +9988,6 @@ func strToTimestamp(proc *process.Process,
 	modeChecked := false
 	nullifyZero := false
 	for i = 0; i < l; i++ {
-		if functionRowSkipped(selectList, i) {
-			if err := to.Append(dft, true); err != nil {
-				return err
-			}
-			continue
-		}
 		v, null := from.GetStrValue(i)
 		if null {
 			if err := to.Append(dft, true); err != nil {
@@ -9404,11 +10055,6 @@ func strToTimestamp(proc *process.Process,
 	return nil
 }
 
-func functionRowSkipped(selectList *FunctionSelectList, i uint64) bool {
-	return selectList != nil && (selectList.IgnoreAllRow() ||
-		(!selectList.ShouldEvalAllRow() && selectList.Contains(i)))
-}
-
 func explicitZeroTemporalCastReturnsNull(proc *process.Process) (bool, error) {
 	return process.ResolveExplicitZeroTemporalCastReturnsNull(proc)
 }
@@ -9418,15 +10064,8 @@ func strToDatalink(
 	from vector.FunctionParameterWrapper[types.Varlena],
 	to *vector.FunctionResult[types.Varlena],
 	length int,
-	selectList *FunctionSelectList,
 ) error {
 	for i := uint64(0); i < uint64(length); i++ {
-		if functionRowSkipped(selectList, i) {
-			if err := to.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
 		value, null := from.GetStrValue(i)
 		if null {
 			if err := to.AppendBytes(nil, true); err != nil {
@@ -9444,13 +10083,126 @@ func strToDatalink(
 	return nil
 }
 
+// appendBinaryToTextUtf8Warning reports Warning 1300 (ER_INVALID_CHARACTER_STRING)
+// for an explicit binary->text cast whose payload is not legal UTF-8. The
+// offending prefix is hex-encoded and bounded (32 bytes -> 64 hex chars,
+// matching the %.64s template bound).
+func appendBinaryToTextUtf8Warning(proc *process.Process, v []byte) {
+	if proc == nil {
+		return
+	}
+	if appender, ok := proc.GetWarningSink().(warningDiagnosticAppender); ok {
+		n := len(v)
+		if n > 32 {
+			n = 32
+		}
+		appender.AppendWarningDiagnostic(moerr.ER_INVALID_CHARACTER_STRING,
+			fmt.Sprintf("Invalid utf8mb4 character string: '%s'", hex.EncodeToString(v[:n])))
+	}
+}
+
+// castBackingOverlaps reports overlap including spare capacity. Pre-growing a
+// result must not release storage still read through a source window.
+func castBackingOverlaps(left, right []byte) bool {
+	if cap(left) == 0 || cap(right) == 0 {
+		return false
+	}
+	l := uintptr(unsafe.Pointer(unsafe.SliceData(left[:cap(left)])))
+	r := uintptr(unsafe.Pointer(unsafe.SliceData(right[:cap(right)])))
+	if l <= r {
+		return r-l < uintptr(cap(left))
+	}
+	return l-r < uintptr(cap(right))
+}
+
+func castVectorsOverlap(source, result *vector.Vector) bool {
+	sourceData, sourceArea := source.GetData(), source.GetArea()
+	resultData, resultArea := result.GetData(), result.GetArea()
+	return castBackingOverlaps(sourceData, resultData) ||
+		castBackingOverlaps(sourceData, resultArea) ||
+		castBackingOverlaps(sourceArea, resultData) ||
+		castBackingOverlaps(sourceArea, resultArea)
+}
+
+// tryReserveAssignedText avoids repeated area growth for a new TEXT/BLOB
+// assignment result. Values requiring diagnostics or conversion fall back to
+// the ordinary row path. The result remains independently owned.
+func tryReserveAssignedText(
+	proc *process.Process,
+	from vector.FunctionParameterWrapper[types.Varlena],
+	to *vector.FunctionResult[types.Varlena],
+	length int,
+	toType types.Type,
+) (bool, error) {
+	source, result := from.GetSourceVector(), to.GetResultVector()
+	if proc == nil || source == nil || result == nil || length < 2 ||
+		(toType.Oid != types.T_text && toType.Oid != types.T_blob) ||
+		*result.GetType() != toType || source.GetType().Oid != toType.Oid ||
+		source == result || source.IsConst() ||
+		source.Length() != length || result.IsConst() ||
+		result.Length() != 0 || result.IsReadOnly() ||
+		cap(result.GetArea()) != 0 || len(source.GetArea()) == 0 {
+		return false, nil
+	}
+	if castVectorsOverlap(source, result) {
+		return false, nil
+	}
+	total, externalValues := 0, 0
+	for row := 0; row < length; row++ {
+		value, null := from.GetStrValue(uint64(row))
+		if null || len(value) <= types.VarlenaInlineSize {
+			continue
+		}
+		if len(value) > math.MaxInt-total {
+			return false, nil
+		}
+		total += len(value)
+		externalValues++
+	}
+	// One external value already needs only one area allocation. Avoid an
+	// extra validation pass and preserve the existing single-value path.
+	if externalValues < 2 || uint64(total) > math.MaxUint32 ||
+		int64(total) > mpool.MaxAllocationSize() {
+		return false, nil
+	}
+	byteWidth, hasByteWidth := stringFamilyByteWidth(toType)
+	for row := 0; row < length; row++ {
+		value, null := from.GetStrValue(uint64(row))
+		if null {
+			continue
+		}
+		// Leave diagnostics and their row order to the ordinary path.
+		if hasByteWidth && len(value) > byteWidth {
+			return false, nil
+		}
+		if err := types.ValidateCollationValue(toType, value); err != nil {
+			return false, nil
+		}
+	}
+	if err := result.PreExtendWithArea(0, total, resultMPool(to, proc)); err != nil {
+		return true, err
+	}
+	for row := 0; row < length; row++ {
+		value, null := from.GetStrValue(uint64(row))
+		if err := to.AppendBytes(value, null); err != nil {
+			return true, err
+		}
+	}
+	return true, nil
+}
+
 func strToStr(
 	ctx context.Context,
 	proc *process.Process,
 	from vector.FunctionParameterWrapper[types.Varlena],
 	to *vector.FunctionResult[types.Varlena], length int, toType types.Type,
 	strictStringWidth bool, allowTrailingSpaceTrim bool, reportDataTooLong bool,
-	mode castMode, selectList *FunctionSelectList) error {
+	mode castMode) error {
+	if mode.isAssignment() {
+		if done, err := tryReserveAssignedText(proc, from, to, length, toType); done {
+			return err
+		}
+	}
 	totype := to.GetType()
 	destLen := int(totype.Width)
 	trimComparisonKey := mode == castModeComparison &&
@@ -9470,7 +10222,7 @@ func strToStr(
 	if toType.Oid == types.T_binary && toType.Scale == -1 {
 		for i = 0; i < l; i++ {
 			v, null := from.GetStrValue(i)
-			if err := explicitCastToBinary(toType, v, null || functionRowSkipped(selectList, i), to); err != nil {
+			if err := explicitCastToBinary(toType, v, null, to); err != nil {
 				return err
 			}
 		}
@@ -9483,7 +10235,7 @@ func strToStr(
 		fromGeom := srcOid == types.T_geometry || srcOid == types.T_geometry32
 		for i = 0; i < l; i++ {
 			v, null := from.GetStrValue(i)
-			if null || functionRowSkipped(selectList, i) {
+			if null {
 				if err := to.AppendBytes(nil, true); err != nil {
 					return err
 				}
@@ -9520,13 +10272,39 @@ func strToStr(
 		return nil
 	}
 
+	// Typed storage replay carries physical bytes, including short LOAD DATA
+	// BINARY values. Validate capacity below without normalizing an unchanged
+	// type; source conversions and narrowing still perform normal padding.
+	preservePhysicalBinary := toType.Oid == types.T_binary &&
+		from.GetSourceVector().GetType().Eq(toType)
 	byteWidth, hasByteWidth := stringFamilyByteWidth(toType)
 	enforceByteWidth := mode.isAssignment() && hasByteWidth
+	// An explicit binary-source CAST into UTF8-family text must not smuggle
+	// invalid UTF-8 onto the wire: the row becomes NULL with Warning 1300.
+	// Scope is strictly castModeExplicit: comparison and set-operation keys,
+	// normal and assignment modes, binary-charset text targets, and
+	// binary/geometry targets all keep their existing contracts.
+	// The effective binary source domain is authoritative
+	// (binary_string_semantics.go): static CharsetBinary type, runtime uniform
+	// marker, the binary-literal argument flag, or a per-row sidecar. Function results
+	// such as UNHEX carry a static binary-domain varbinary type that the legacy
+	// literal flag alone misses.
+	srcUniformBinary := isBinaryStringVector(from.GetSourceVector(), to.ArgumentIsBin(0))
+	binarySourceToText := mode == castModeExplicit && srcUniformBinary &&
+		toType.Charset != types.CharsetBinary &&
+		(toType.Oid == types.T_char || toType.Oid == types.T_varchar || toType.Oid == types.T_text)
 	if (totype.Oid != types.T_text || isTinyTextType(totype) || enforceByteWidth) &&
 		(destLen != 0 || totype.Oid == types.T_char || totype.Oid == types.T_varchar || enforceByteWidth) {
 		for i = 0; i < l; i++ {
 			v, null := from.GetStrValue(i)
-			if null || functionRowSkipped(selectList, i) {
+			if null {
+				if err := to.AppendBytes(nil, true); err != nil {
+					return err
+				}
+				continue
+			}
+			if binarySourceToText && srcUniformBinary && !utf8.Valid(v) {
+				appendBinaryToTextUtf8Warning(proc, v)
 				if err := to.AppendBytes(nil, true); err != nil {
 					return err
 				}
@@ -9537,7 +10315,9 @@ func strToStr(
 				v = bytes.TrimRight(v, " ")
 			}
 			s := convertByteSliceToString(v)
-			if (toType.Oid == types.T_char || toType.Oid == types.T_varchar) && utf8.RuneCountInString(s) > destLen {
+			// A negative width follows the T_binary width:-1 convention and
+			// means no length limit; it must never truncate or reject.
+			if (toType.Oid == types.T_char || toType.Oid == types.T_varchar) && destLen >= 0 && utf8.RuneCountInString(s) > destLen {
 				// CHAR/VARCHAR over-length handling:
 				//   - trailing-space exemption: when the excess runes are all
 				//     trailing spaces, accept by truncating even in strict mode
@@ -9588,11 +10368,11 @@ func strToStr(
 					return formatDataTruncationError(ctx, from.GetSourceVector(), totype, fmt.Sprintf(
 						"Src length %v is larger than Dest length %v", len(v), destLen), reportDataTooLong)
 				}
-			} else if toType.Oid != types.T_text && toType.Oid != types.T_blob && utf8.RuneCountInString(s) > destLen {
+			} else if toType.Oid != types.T_text && toType.Oid != types.T_blob && destLen >= 0 && utf8.RuneCountInString(s) > destLen {
 				return formatDataTruncationError(ctx, from.GetSourceVector(), totype, fmt.Sprintf(
 					"Src length %v is larger than Dest length %v", len(s), destLen))
 			}
-			if toType.Oid == types.T_binary && len(v) < int(toType.Width) {
+			if toType.Oid == types.T_binary && !preservePhysicalBinary && len(v) < int(toType.Width) {
 				add0 := int(toType.Width) - len(v)
 				for ; add0 != 0; add0-- {
 					v = append(v, 0)
@@ -9613,7 +10393,7 @@ func strToStr(
 	} else {
 		for i = 0; i < l; i++ {
 			v, null := from.GetStrValue(i)
-			if null || functionRowSkipped(selectList, i) {
+			if null {
 				if err := to.AppendBytes(nil, true); err != nil {
 					return err
 				}
@@ -9621,6 +10401,13 @@ func strToStr(
 			}
 			if trimComparisonKey || trimSetOperationKey {
 				v = bytes.TrimRight(v, " ")
+			}
+			if binarySourceToText && srcUniformBinary && !utf8.Valid(v) {
+				appendBinaryToTextUtf8Warning(proc, v)
+				if err := to.AppendBytes(nil, true); err != nil {
+					return err
+				}
+				continue
 			}
 			if mode.isAssignment() {
 				if err := types.ValidateCollationValue(toType, v); err != nil {
@@ -9651,7 +10438,7 @@ func padVarlenaToRuneWidth(value []byte, width int) []byte {
 func strToBit(
 	ctx context.Context, proc *process.Process,
 	from vector.FunctionParameterWrapper[types.Varlena],
-	to *vector.FunctionResult[uint64], bitSize int, length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[uint64], bitSize int, length int) error {
 	for i := 0; i < length; i++ {
 		v, null := from.GetStrValue(uint64(i))
 		if null {
@@ -9659,35 +10446,6 @@ func strToBit(
 				return err
 			}
 		} else {
-			// Prepared parameters are transported internally in canonical text.
-			// Provenance restores their source conversion category;
-			// SQL strings containing the same characters retain byte-string semantics.
-			kind := from.GetSourceVector().GetPrepareParamKindAt(i)
-			if kind != vector.PrepareParamNone {
-				input := string(v)
-				var value uint64
-				var inRange bool
-				var err error
-				switch kind {
-				case vector.PrepareParamInteger:
-					value, inRange, err = preparedIntegerToBit(input, bitSize)
-				case vector.PrepareParamFloat:
-					value, inRange, err = preparedFloatToBit(input, bitSize)
-				case vector.PrepareParamDecimal:
-					value, inRange, err = preparedDecimalToBit(input, bitSize)
-				case vector.PrepareParamBoolean:
-					value, inRange, err = preparedBooleanToBit(input)
-				default:
-					return moerr.NewInternalErrorf(ctx, "unsupported prepared parameter kind %d", kind)
-				}
-				if err != nil || (!inRange && !statementIgnore(proc)) {
-					return moerr.NewOutOfRangef(ctx, fmt.Sprintf("bit(%d)", bitSize), "value %s", input)
-				}
-				if err = to.Append(value, false); err != nil {
-					return err
-				}
-				continue
-			}
 			if len(v) > 8 {
 				return moerr.NewOutOfRangef(ctx, fmt.Sprintf("bit(%d)", bitSize), "value %s", string(v))
 			}
@@ -9708,100 +10466,6 @@ func strToBit(
 	return nil
 }
 
-// preparedIntegerToBit converts the canonical decimal representation emitted
-// by COM_STMT_EXECUTE. Negative values can only originate from signed protocol
-// integers; non-negative signed and unsigned values share the same BIT range.
-func preparedIntegerToBit(input string, bitSize int) (value uint64, inRange bool, err error) {
-	if strings.HasPrefix(input, "-") {
-		signed, parseErr := strconv.ParseInt(input, 10, 64)
-		if parseErr != nil {
-			return 0, false, parseErr
-		}
-		if signed < 0 && bitSize != 64 {
-			return 0, false, nil
-		}
-		return uint64(signed), true, nil
-	}
-
-	unsigned, parseErr := strconv.ParseUint(input, 10, 64)
-	if parseErr != nil {
-		return 0, false, parseErr
-	}
-	maxValue := maxBitValue(bitSize)
-	if unsigned > maxValue {
-		return maxValue, false, nil
-	}
-	return unsigned, true, nil
-}
-
-func preparedFloatToBit(input string, bitSize int) (value uint64, inRange bool, err error) {
-	floating, parseErr := strconv.ParseFloat(input, 64)
-	if parseErr != nil {
-		return 0, false, parseErr
-	}
-	if floating < 0 {
-		return 0, false, nil
-	}
-	rounded := math.Round(floating)
-	if math.IsNaN(rounded) || floatExceedsBitRange(rounded, bitSize) {
-		return maxBitValue(bitSize), false, nil
-	}
-	return uint64(rounded), true, nil
-}
-
-func preparedDecimalToBit(input string, bitSize int) (value uint64, inRange bool, err error) {
-	if input == "" {
-		return 0, false, &strconv.NumError{Func: "preparedDecimalToBit", Num: input, Err: strconv.ErrSyntax}
-	}
-	negative := input[0] == '-'
-	digits := input
-	if input[0] == '-' || input[0] == '+' {
-		digits = input[1:]
-	}
-	integerPart, fractionPart, foundDot := strings.Cut(digits, ".")
-	if integerPart == "" || (foundDot && fractionPart == "") || strings.Contains(fractionPart, ".") {
-		return 0, false, &strconv.NumError{Func: "preparedDecimalToBit", Num: input, Err: strconv.ErrSyntax}
-	}
-	nonZero := false
-	for _, part := range []string{integerPart, fractionPart} {
-		for i := 0; i < len(part); i++ {
-			if part[i] < '0' || part[i] > '9' {
-				return 0, false, &strconv.NumError{Func: "preparedDecimalToBit", Num: input, Err: strconv.ErrSyntax}
-			}
-			nonZero = nonZero || part[i] != '0'
-		}
-	}
-	// Decimal values are normalized before the direct typed cast, so a signed
-	// zero is zero while every other negative decimal remains out of range.
-	if negative && nonZero {
-		return 0, false, nil
-	}
-
-	unsigned, parseErr := strconv.ParseUint(integerPart, 10, 64)
-	if parseErr != nil {
-		if numErr, ok := parseErr.(*strconv.NumError); ok && numErr.Err == strconv.ErrRange {
-			return maxBitValue(bitSize), false, nil
-		}
-		return 0, false, parseErr
-	}
-	maxValue := maxBitValue(bitSize)
-	if unsigned > maxValue {
-		return maxValue, false, nil
-	}
-	return unsigned, true, nil
-}
-
-func preparedBooleanToBit(input string) (value uint64, inRange bool, err error) {
-	boolean, parseErr := strconv.ParseBool(input)
-	if parseErr != nil {
-		return 0, false, parseErr
-	}
-	if boolean {
-		return 1, true, nil
-	}
-	return 0, true, nil
-}
-
 func strToArray[T types.ArrayElement](
 	_ context.Context,
 	from vector.FunctionParameterWrapper[types.Varlena],
@@ -9813,11 +10477,12 @@ func strToArray[T types.ArrayElement](
 	var l = uint64(length)
 	for i = 0; i < l; i++ {
 		v, null := from.GetStrValue(i)
-		if null || len(v) == 0 {
+		if null {
 			if err := to.AppendBytes(nil, true); err != nil {
 				return err
 			}
 		} else {
+			// an empty string is not a vector: it fails to parse, as the literal does
 			arr, err := types.StringToArray[T](convertByteSliceToString(v))
 			if err != nil {
 				return err
@@ -9850,12 +10515,15 @@ func blobToArray[T types.ArrayElement](
 	for i = 0; i < l; i++ {
 
 		v, null := from.GetStrValue(i)
-		if null || len(v) == 0 {
+		if null {
 			if err := to.AppendBytes(nil, true); err != nil {
 				return err
 			}
 		} else {
 			size := toType.GetArrayElementSize()
+			if len(v) == 0 {
+				return moerr.NewInvalidInputNoCtx("vector payload is empty")
+			}
 			if len(v)%size != 0 {
 				return moerr.NewInvalidInputNoCtx("vector payload is not aligned to its element size")
 			}
@@ -9886,7 +10554,7 @@ func rejectNonFiniteVectorElems[T types.ArrayElement](out []T) error {
 	// VECF64) into a false +Inf. float16/bf16 have no native arithmetic, so they widen to float32
 	// (exact, preserving finiteness). Integer targets clamp and can never be non-finite -- skipped.
 	fail := func(d float64) error {
-		return moerr.NewInternalErrorNoCtxf("vector element cannot be NaN or Inf: %v", d)
+		return moerr.NewInvalidInputNoCtxf("vector element cannot be NaN or Inf: %v", d)
 	}
 	switch v := any(out).(type) {
 	case []float32:
@@ -9919,6 +10587,18 @@ func rejectNonFiniteVectorElems[T types.ArrayElement](out []T) error {
 		}
 	}
 	return nil
+}
+
+// narrowVectorElemMax returns the largest finite element of a vecbf16 or vecf16 type, or 0.
+func narrowVectorElemMax(oid types.T) float32 {
+	// typeswitch:partial only vecbf16 and vecf16 round elements back to their maximum
+	switch oid {
+	case types.T_array_bf16:
+		return types.BF16MaxFinite
+	case types.T_array_float16:
+		return types.Float16MaxFinite
+	}
+	return 0
 }
 
 func arrayToArray[I types.ArrayElement, O types.ArrayElement](
@@ -9971,6 +10651,22 @@ func arrayToArray[I types.ArrayElement, O types.ArrayElement](
 			// This replaces moarray.Cast[I,O], which only handled float pairs.
 			_v := types.BytesToArray[I](v)
 			f32 := types.ToFloat32Array[I](_v)
+			if f64, ok := any(_v).([]float64); ok && to.GetType().Oid != types.T_array_float32 {
+				// a narrower target rounds once from the float64 value
+				f32 = make([]float32, len(f64))
+				for k, x := range f64 {
+					f32[k] = types.Float32RoundToOdd(x)
+				}
+			}
+			// a finite element above the largest finite bf16/float16 value is out of range,
+			// also when it rounds back to that value
+			if lim := narrowVectorElemMax(to.GetType().Oid); lim > 0 {
+				for _, x := range f32 {
+					if (x > lim || x < -lim) && !math.IsInf(float64(x), 0) {
+						return moerr.NewOutOfRangeNoCtxf(to.GetType().Oid.String(), "element %v", x)
+					}
+				}
+			}
 			out := types.FromFloat32Array[O](f32)
 			// A finite source can narrow to +/-Inf (e.g. VECF64 1e300 -> VECF32, or a VECF32 that
 			// overflows VECF16/VECBF16). Reject it here so the narrowing CAST enforces the same
@@ -10115,7 +10811,7 @@ func jsonToStr(
 	proc *process.Process,
 	ctx context.Context,
 	from vector.FunctionParameterWrapper[types.Varlena],
-	to *vector.FunctionResult[types.Varlena], length int, selectList *FunctionSelectList,
+	to *vector.FunctionResult[types.Varlena], length int,
 	strictStringWidth bool, allowTrailingSpaceTrim bool, assignment bool, explicitCast bool, reportDataTooLong bool) error {
 	var i uint64
 	toType := to.GetType()
@@ -10137,7 +10833,7 @@ func jsonToStr(
 				}
 				str = s
 			} else {
-				bs, err := bj.MarshalJSON()
+				bs, err := marshalJSONForFloatStringProof(ctx, bj)
 				if err != nil {
 					return err
 				}
@@ -10202,7 +10898,7 @@ func jsonToStr(
 
 func enumToUint16(
 	from vector.FunctionParameterWrapper[types.Enum],
-	to *vector.FunctionResult[uint16], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[uint16], length int) error {
 	var i uint64
 	for i = 0; i < uint64(length); i++ {
 		v, null := from.GetValue(i)
@@ -10222,7 +10918,7 @@ func enumToUint16(
 func enumToStr(
 	ctx context.Context,
 	from vector.FunctionParameterWrapper[types.Enum],
-	to *vector.FunctionResult[types.Varlena], length int, selectList *FunctionSelectList, strictStringWidth ...bool) error {
+	to *vector.FunctionResult[types.Varlena], length int, strictStringWidth ...bool) error {
 	var i uint64
 	toType := to.GetType()
 	for i = 0; i < uint64(length); i++ {
@@ -10601,7 +11297,7 @@ func overflowForNumericToNumeric[T1, T2 constraints.Integer | constraints.Float]
 	return nil
 }
 
-func appendNulls[T types.FixedSizeT](result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList) error {
+func appendNulls[T types.FixedSizeT](result vector.FunctionResultWrapper, length int) error {
 	if r, ok := result.(*vector.FunctionResult[types.Varlena]); ok {
 		var i uint64
 		for i = 0; i < uint64(length); i++ {
@@ -10668,7 +11364,7 @@ func isTinyTextType(typ types.Type) bool {
 	return typ.Oid == types.T_text && typ.Width == types.MaxTinyTextLen
 }
 
-// stringFamilyByteWidth returns the declared byte capacity for a TEXT/BLOB
+// stringFamilyByteWidth returns the declared byte capacity for a binary or TEXT/BLOB
 // assignment target. Width zero is the legacy representation of ordinary TEXT
 // columns, so it keeps the ordinary TEXT limit. A width-zero BLOB is
 // intentionally left unbounded: old catalogs persisted TINYBLOB/BLOB/
@@ -10728,6 +11424,19 @@ func truncateTextByBytes(value []byte, maxBytes int) []byte {
 		truncated = truncated[:len(truncated)-1]
 	}
 	return truncated
+}
+
+// truncateNumericBinaryAssignment applies the DML byte-width policy after a
+// numeric value has been formatted. Explicit casts and internal conversions keep
+// their existing paths; strict assignments retain the converter's overflow error.
+func truncateNumericBinaryAssignment(proc *process.Process, value []byte, target types.Type, row uint64, castFlags []bool) []byte {
+	if !assignmentCast(castFlags) || castFlags[0] ||
+		(target.Oid != types.T_binary && target.Oid != types.T_varbinary) ||
+		target.Width < 0 || len(value) <= int(target.Width) {
+		return value
+	}
+	appendStringAssignmentTruncationWarning(proc, target, row, false)
+	return value[:target.Width]
 }
 
 func assignmentCast(castFlags []bool) bool {
@@ -10792,6 +11501,7 @@ func formatDataTruncationError(
 ) error {
 	if len(assignment) == 0 || !assignment[0] ||
 		(typ.Oid != types.T_char && typ.Oid != types.T_varchar &&
+			typ.Oid != types.T_binary && typ.Oid != types.T_varbinary &&
 			typ.Oid != types.T_blob && typ.Oid != types.T_text) {
 		return formatCastError(ctx, vec, typ, extraInfo)
 	}
@@ -10867,61 +11577,57 @@ func explicitCastToBinary(toType types.Type, v []byte, null bool, to *vector.Fun
 }
 
 func floatToBytes(v float64, bitSize int) []byte {
-	if v >= float64(1e15) || (v < float64(1e-13) && v > 0) || (v < 0 && v > -1e-13) || v <= -1e15 {
-		return []byte(strconv.FormatFloat(float64(v), 'E', -1, bitSize))
-	} else {
-		return []byte(strconv.FormatFloat(float64(v), 'f', -1, bitSize))
-	}
+	return util.AppendMySQLFloat(nil, v, bitSize)
 }
 
 // yearToOthers converts YEAR type to other types
 func yearToOthers(proc *process.Process,
 	source vector.FunctionParameterWrapper[types.MoYear],
-	toType types.Type, result vector.FunctionResultWrapper, length int, selectList *FunctionSelectList, strictStringWidth ...bool) error {
+	toType types.Type, result vector.FunctionResultWrapper, length int, strictStringWidth ...bool) error {
 	ctx := proc.Ctx
 	switch toType.Oid {
 	case types.T_year:
 		rs := vector.MustFunctionResult[types.MoYear](result)
-		return yearToYear(ctx, source, rs, length, selectList)
+		return yearToNumeric(ctx, source, rs, length)
 	case types.T_bit:
 		rs := vector.MustFunctionResult[uint64](result)
-		return numericToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length, selectList)
+		return numericToBitWithIgnore(ctx, proc, source, rs, int(toType.Width), length)
 	case types.T_int8:
 		rs := vector.MustFunctionResult[int8](result)
-		return yearToInteger(ctx, source, rs, length, selectList)
+		return yearToNumeric(ctx, source, rs, length)
 	case types.T_int16:
 		rs := vector.MustFunctionResult[int16](result)
-		return yearToInteger(ctx, source, rs, length, selectList)
+		return yearToNumeric(ctx, source, rs, length)
 	case types.T_int32:
 		rs := vector.MustFunctionResult[int32](result)
-		return yearToInteger(ctx, source, rs, length, selectList)
+		return yearToNumeric(ctx, source, rs, length)
 	case types.T_int64:
 		rs := vector.MustFunctionResult[int64](result)
-		return yearToInteger(ctx, source, rs, length, selectList)
+		return yearToNumeric(ctx, source, rs, length)
 	case types.T_uint8:
 		rs := vector.MustFunctionResult[uint8](result)
-		return yearToInteger(ctx, source, rs, length, selectList)
+		return yearToNumeric(ctx, source, rs, length)
 	case types.T_uint16:
 		rs := vector.MustFunctionResult[uint16](result)
-		return yearToInteger(ctx, source, rs, length, selectList)
+		return yearToNumeric(ctx, source, rs, length)
 	case types.T_uint32:
 		rs := vector.MustFunctionResult[uint32](result)
-		return yearToInteger(ctx, source, rs, length, selectList)
+		return yearToNumeric(ctx, source, rs, length)
 	case types.T_uint64:
 		rs := vector.MustFunctionResult[uint64](result)
-		return yearToInteger(ctx, source, rs, length, selectList)
+		return yearToNumeric(ctx, source, rs, length)
 	case types.T_float32:
 		rs := vector.MustFunctionResult[float32](result)
-		return yearToFloat(ctx, source, rs, length, selectList)
+		return yearToNumeric(ctx, source, rs, length)
 	case types.T_float64:
 		rs := vector.MustFunctionResult[float64](result)
-		return yearToFloat(ctx, source, rs, length, selectList)
+		return yearToNumeric(ctx, source, rs, length)
 	case types.T_decimal64:
 		rs := vector.MustFunctionResult[types.Decimal64](result)
-		return yearToDecimal64(source, rs, length, selectList)
+		return yearToDecimal64(source, rs, length)
 	case types.T_decimal128:
 		rs := vector.MustFunctionResult[types.Decimal128](result)
-		return yearToDecimal128(source, rs, length, selectList)
+		return yearToDecimal128(source, rs, length)
 	case types.T_char, types.T_varchar, types.T_blob, types.T_text, types.T_binary, types.T_varbinary:
 		rs := vector.MustFunctionResult[types.Varlena](result)
 		return yearToStr(ctx, source, rs, length, toType, strictStringWidth...)
@@ -10945,48 +11651,10 @@ func yearToOthers(proc *process.Process,
 	return moerr.NewInternalError(ctx, fmt.Sprintf("unsupported cast from year to %s", toType))
 }
 
-// yearToYear copies YEAR value as-is
-func yearToYear(ctx context.Context,
+// yearToNumeric converts YEAR to integer, float, or YEAR values.
+func yearToNumeric[T constraints.Integer | constraints.Float](ctx context.Context,
 	source vector.FunctionParameterWrapper[types.MoYear],
-	rs *vector.FunctionResult[types.MoYear], length int, selectList *FunctionSelectList) error {
-	for i := 0; i < length; i++ {
-		v, isnull := source.GetValue(uint64(i))
-		if isnull {
-			if err := rs.Append(0, true); err != nil {
-				return err
-			}
-		} else {
-			if err := rs.Append(v, false); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// yearToInteger converts YEAR to integer types
-func yearToInteger[T constraints.Integer](ctx context.Context,
-	source vector.FunctionParameterWrapper[types.MoYear],
-	rs *vector.FunctionResult[T], length int, selectList *FunctionSelectList) error {
-	for i := 0; i < length; i++ {
-		v, isnull := source.GetValue(uint64(i))
-		if isnull {
-			if err := rs.Append(0, true); err != nil {
-				return err
-			}
-		} else {
-			if err := rs.Append(T(v), false); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// yearToFloat converts YEAR to float types
-func yearToFloat[T constraints.Float](ctx context.Context,
-	source vector.FunctionParameterWrapper[types.MoYear],
-	rs *vector.FunctionResult[T], length int, selectList *FunctionSelectList) error {
+	rs *vector.FunctionResult[T], length int) error {
 	for i := 0; i < length; i++ {
 		v, isnull := source.GetValue(uint64(i))
 		if isnull {
@@ -11004,7 +11672,7 @@ func yearToFloat[T constraints.Float](ctx context.Context,
 
 func yearToDecimal64(
 	source vector.FunctionParameterWrapper[types.MoYear],
-	rs *vector.FunctionResult[types.Decimal64], length int, selectList *FunctionSelectList) error {
+	rs *vector.FunctionResult[types.Decimal64], length int) error {
 	toType := rs.GetType()
 	var dft types.Decimal64
 	for i := 0; i < length; i++ {
@@ -11028,7 +11696,7 @@ func yearToDecimal64(
 
 func yearToDecimal128(
 	source vector.FunctionParameterWrapper[types.MoYear],
-	rs *vector.FunctionResult[types.Decimal128], length int, selectList *FunctionSelectList) error {
+	rs *vector.FunctionResult[types.Decimal128], length int) error {
 	toType := rs.GetType()
 	var dft types.Decimal128
 	for i := 0; i < length; i++ {
@@ -11120,7 +11788,7 @@ func handleInvalidYearCast(
 // integerToYear converts integer types to YEAR.
 func integerToYear[T constraints.Integer](ctx context.Context, proc *process.Process,
 	source vector.FunctionParameterWrapper[T],
-	rs *vector.FunctionResult[types.MoYear], length int, selectList *FunctionSelectList,
+	rs *vector.FunctionResult[types.MoYear], length int,
 	mode castMode) error {
 	for i := 0; i < length; i++ {
 		v, isnull := source.GetValue(uint64(i))
@@ -11147,7 +11815,7 @@ func integerToYear[T constraints.Integer](ctx context.Context, proc *process.Pro
 // strToYear converts string to YEAR type
 func strToYear(ctx context.Context, proc *process.Process,
 	source vector.FunctionParameterWrapper[types.Varlena],
-	rs *vector.FunctionResult[types.MoYear], length int, selectList *FunctionSelectList,
+	rs *vector.FunctionResult[types.MoYear], length int,
 	mode castMode) error {
 	for i := 0; i < length; i++ {
 		v, isnull := source.GetStrValue(uint64(i))
@@ -11184,7 +11852,7 @@ func strToYear(ctx context.Context, proc *process.Process,
 // dateToYear converts Date to Year by extracting the year component
 func dateToYear(
 	from vector.FunctionParameterWrapper[types.Date],
-	to *vector.FunctionResult[types.MoYear], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.MoYear], length int) error {
 	var i uint64
 	l := uint64(length)
 	for i = 0; i < l; i++ {
@@ -11206,7 +11874,7 @@ func dateToYear(
 // datetimeToYear converts Datetime to Year by extracting the year component
 func datetimeToYear(
 	from vector.FunctionParameterWrapper[types.Datetime],
-	to *vector.FunctionResult[types.MoYear], length int, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.MoYear], length int) error {
 	var i uint64
 	l := uint64(length)
 	for i = 0; i < l; i++ {
@@ -11228,7 +11896,7 @@ func datetimeToYear(
 // timestampToYear converts Timestamp to Year by extracting the year component
 func timestampToYear(
 	from vector.FunctionParameterWrapper[types.Timestamp],
-	to *vector.FunctionResult[types.MoYear], length int, zone *time.Location, selectList *FunctionSelectList) error {
+	to *vector.FunctionResult[types.MoYear], length int, zone *time.Location) error {
 	var i uint64
 	l := uint64(length)
 	for i = 0; i < l; i++ {

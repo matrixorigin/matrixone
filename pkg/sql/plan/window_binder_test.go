@@ -19,7 +19,9 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -30,7 +32,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
@@ -57,7 +61,17 @@ func (b *stubWindowBinder) bindPreparedWindowFrameBound(expr tree.Expr, typ *pla
 	return b.bindPreparedWindowFrameBoundFunc(expr, typ)
 }
 
+// The stub never binds a YEAR numeric RANGE frame, so the integer-distance
+// specializations delegate to the same generic stub hooks.
+func (b *stubWindowBinder) bindYearPreparedWindowFrameBound(expr tree.Expr, typ *planpb.Type, roundsUp bool) (*planpb.Expr, error) {
+	return b.bindPreparedWindowFrameBoundFunc(expr, typ)
+}
+
 func (b *stubWindowBinder) makeFrameConstValue(expr tree.Expr, typ *planpb.Type) (*planpb.Expr, error) {
+	return b.makeFrameValueFunc(expr, typ)
+}
+
+func (b *stubWindowBinder) makeYearFrameConstValue(expr tree.Expr, typ *planpb.Type, roundsUp bool) (*planpb.Expr, error) {
 	return b.makeFrameValueFunc(expr, typ)
 }
 
@@ -67,6 +81,12 @@ func (b *stubWindowBinder) mysqlSpecialOrderKey(expr *planpb.Expr, typ *planpb.T
 
 func (b *stubWindowBinder) GetContext() context.Context {
 	return context.Background()
+}
+
+// GetProcess reports no process: the stub contexts used by these unit tests
+// carry the literal-only fallback of the indicator period validation.
+func (b *stubWindowBinder) GetProcess() *process.Process {
+	return nil
 }
 
 func testNumVal(v int64) tree.Expr {
@@ -179,7 +199,7 @@ func TestPreparedWindowFrameMarkers(t *testing.T) {
 	stmts, err := parsers.Parse(optimizer.CurrentContext().GetContext(), dialect.MYSQL, preparedWindowFrameSQL, 1)
 	require.NoError(t, err)
 
-	queryPlan, err := BuildPlan(optimizer.CurrentContext(), stmts[0], true)
+	queryPlan, err := BuildPlan(optimizer.CurrentContext(), stmts[0], true, nil)
 	require.NoError(t, err)
 	window := firstWindowSpec(t, queryPlan)
 	requirePreparedRowsFrameParam(t, window.Frame.Start.Val, 1)
@@ -194,7 +214,7 @@ func TestBuildPlanRejectsNegativeTemporalWindowBounds(t *testing.T) {
 			sql := "select sum(a) over (order by cast('2024-01-01' as timestamp) range between interval -1 " + unit + " preceding and current row) from select_test.bind_select"
 			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
 			require.NoError(t, err)
-			_, err = BuildPlan(ctx, stmt, false)
+			_, err = BuildPlan(ctx, stmt, false, nil)
 			require.ErrorContains(t, err, "frame start or end is negative")
 		})
 	}
@@ -233,7 +253,7 @@ func TestWindowFrameOrderingDiagnostics(t *testing.T) {
 			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			_, err = BuildPlan(ctx, stmt, false)
+			_, err = BuildPlan(ctx, stmt, false, nil)
 			if tc.wantErr == "" {
 				require.NoError(t, err)
 				return
@@ -243,6 +263,53 @@ func TestWindowFrameOrderingDiagnostics(t *testing.T) {
 			require.ErrorAs(t, err, &moErr)
 			require.Equal(t, moerr.ER_PARSE_ERROR, moErr.MySQLCode())
 			require.Equal(t, "42000", moErr.SqlState())
+		})
+	}
+}
+
+func TestWindowJSONConstantFoldUsesRequestContext(t *testing.T) {
+	proc := newPlanTestProcess(t)
+	previous, cancelPrevious := context.WithCancel(t.Context())
+	cancelPrevious()
+	proc.Ctx = previous
+	compiler := NewMockCompilerContext(true, proc)
+
+	const sizeExpr = `json_length(json_extract('{"n":[1]}', '$.n'))`
+	for _, tc := range []struct {
+		name, sql string
+	}{
+		{"nth_value", "select nth_value(v, " + sizeExpr + ") over (order by v) from (select 7 as v) as input"},
+		{"ema", "select ema(v, " + sizeExpr + ") over (order by v) from (select 7 as v) as input"},
+		{"range frame", "select count(*) over (order by d range between interval " + sizeExpr +
+			" day preceding and current row) from (select cast('2024-01-01' as date) as d) as input"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			current, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			compiler.SetContext(current)
+			build := func() (*Plan, error) {
+				t.Helper()
+				stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
+				require.NoError(t, err)
+				defer stmt.Free()
+				return BuildPlan(compiler, stmt, false, nil)
+			}
+			bound, err := build()
+			require.NoError(t, err)
+			require.NotNil(t, bound.GetQuery())
+			require.Same(t, previous, proc.Ctx)
+
+			cancel()
+			_, err = build()
+			require.ErrorIs(t, err, context.Canceled)
+			require.Same(t, previous, proc.Ctx)
+
+			expired, cancelExpired := context.WithDeadline(t.Context(), time.Time{})
+			defer cancelExpired()
+			compiler.SetContext(expired)
+			_, err = build()
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.Same(t, previous, proc.Ctx)
 		})
 	}
 }
@@ -257,6 +324,19 @@ func TestNthValueRequiresConstantPositiveOffset(t *testing.T) {
 		{
 			name: "constant positive expression",
 			sql:  "select nth_value(a, 1 + 1) over (order by a) from select_test.bind_select",
+		},
+		{
+			name: "warning-free speculative constant",
+			sql:  "select nth_value(a, bit_count('3 ')) over (order by a) from select_test.bind_select",
+		},
+		{
+			name: "warning-free scalar constant",
+			sql:  "select nth_value(1, bit_count('3 ')) over (order by 1)",
+		},
+		{
+			name:    "warningful constant stays executable",
+			sql:     "select nth_value(a, bit_count('3x')) over (order by a) from select_test.bind_select",
+			wantErr: true,
 		},
 		{
 			name:    "zero offset",
@@ -275,7 +355,7 @@ func TestNthValueRequiresConstantPositiveOffset(t *testing.T) {
 			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, tc.sql, 1)
 			require.NoError(t, err)
 
-			_, err = BuildPlan(ctx, stmt, false)
+			_, err = BuildPlan(ctx, stmt, false, nil)
 			if !tc.wantErr {
 				require.NoError(t, err)
 				return
@@ -307,7 +387,7 @@ func TestLagLeadRejectInvalidConstantOffset(t *testing.T) {
 				stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
 				require.NoError(t, err)
 
-				_, err = BuildPlan(ctx, stmt, false)
+				_, err = BuildPlan(ctx, stmt, false, nil)
 				require.EqualError(t, err, "Incorrect arguments to "+name)
 				moErr, ok := err.(*moerr.Error)
 				require.True(t, ok)
@@ -321,7 +401,7 @@ func TestLagLeadRejectInvalidConstantOffset(t *testing.T) {
 				stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
 				require.NoError(t, err)
 
-				_, err = BuildPlan(ctx, stmt, false)
+				_, err = BuildPlan(ctx, stmt, false, nil)
 				require.NoError(t, err)
 			})
 		}
@@ -338,7 +418,7 @@ func TestPreparedNthValueAcceptsPositionalOffset(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	queryPlan, err := BuildPlan(ctx, stmt, true)
+	queryPlan, err := BuildPlan(ctx, stmt, true, nil)
 	require.NoError(t, err)
 
 	offset := firstWindowSpec(t, queryPlan).WindowFunc.GetF().Args[1]
@@ -369,14 +449,12 @@ func TestPreparedNthValueAcceptsPositionalOffset(t *testing.T) {
 		})
 	}
 
-	binaryFilled, err := FillValuesOfParamsInPlan(context.Background(), queryPlan, []any{
-		ParamValue{
-			Value:            "2",
-			PrepareParamKind: vector.PrepareParamInteger,
-		},
-	})
+	binaryFilled, err := FillValuesOfParamsInPlan(context.Background(), queryPlan, []any{comStmtIntParam(2)})
 	require.NoError(t, err)
-	require.Equal(t, "2", firstWindowSpec(t, binaryFilled).WindowFunc.GetF().Args[1].GetLit().GetSval())
+	// A COM_STMT integer offset is a native integer, materialized as an integer literal.
+	offsetLit := firstWindowSpec(t, binaryFilled).WindowFunc.GetF().Args[1].GetLit()
+	require.NotNil(t, offsetLit)
+	require.Equal(t, int64(2), offsetLit.GetI64Val(), offsetLit.String())
 
 	logicPlan, err := runOneStmt(
 		NewMockOptimizer(false, newPlanTestProcess(t)),
@@ -402,10 +480,10 @@ func TestPreparedWindowRangeFrameMarkers(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	queryPlan, err := BuildPlan(optimizer.CurrentContext(), stmts[0], true)
+	queryPlan, err := BuildPlan(optimizer.CurrentContext(), stmts[0], true, nil)
 	require.NoError(t, err)
 	window := firstWindowSpec(t, queryPlan)
-	requirePreparedWindowFrameParam(t, window.Frame.Start.Val, types.T_int32, 1)
+	requirePreparedWindowFrameParam(t, window.Frame.Start.Val, types.T_int64, 1)
 	require.Equal(t, planpb.FrameBound_CURRENT_ROW, window.Frame.End.Type)
 	require.Nil(t, window.Frame.End.Val)
 }
@@ -420,11 +498,11 @@ func TestPreparedWindowRangeFrameMarkersInBothBounds(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	queryPlan, err := BuildPlan(optimizer.CurrentContext(), stmts[0], true)
+	queryPlan, err := BuildPlan(optimizer.CurrentContext(), stmts[0], true, nil)
 	require.NoError(t, err)
 	window := firstWindowSpec(t, queryPlan)
-	requirePreparedWindowFrameParam(t, window.Frame.Start.Val, types.T_int32, 1)
-	requirePreparedWindowFrameParam(t, window.Frame.End.Val, types.T_int32, 2)
+	requirePreparedWindowFrameParam(t, window.Frame.Start.Val, types.T_int64, 1)
+	requirePreparedWindowFrameParam(t, window.Frame.End.Val, types.T_int64, 2)
 }
 
 func TestPreparedWindowRangeFrameMarkerRequiresNumericOrder(t *testing.T) {
@@ -437,7 +515,7 @@ func TestPreparedWindowRangeFrameMarkerRequiresNumericOrder(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	_, err = BuildPlan(optimizer.CurrentContext(), stmts[0], true)
+	_, err = BuildPlan(optimizer.CurrentContext(), stmts[0], true, nil)
 	require.ErrorContains(t, err, "parameterized RANGE frame requires a numeric ORDER BY expression")
 }
 
@@ -486,9 +564,96 @@ func TestWindowIntervalFrameRequiresTemporalRange(t *testing.T) {
 			stmts, err := parsers.Parse(optimizer.CurrentContext().GetContext(), dialect.MYSQL,
 				"select sum(n_nationkey) over (order by "+tc.order+" "+tc.frame+" interval "+value+" day preceding) from nation", 1)
 			require.NoError(t, err)
-			_, err = BuildPlan(optimizer.CurrentContext(), stmts[0], true)
+			_, err = BuildPlan(optimizer.CurrentContext(), stmts[0], true, nil)
 			require.ErrorContains(t, err, tc.errorText)
 		}
+	}
+}
+
+// A Year order key with a numeric RANGE offset must bind in one exact domain
+// shared by the key and the offset (#33171): rule.GetConstantValue has no
+// T_year literal, so folding the offset in the YEAR domain drops it and the
+// executor reports a missing window frame bound parameter. DECIMAL(38,10)
+// keeps integer YEAR values and fractional offsets uncoerced: the signed
+// domain rounded 0.75 PRECEDING up to 1 (PR 33446 review 6102317432).
+func TestYearKeyNumericRangeFrameBindsIntegerDistance(t *testing.T) {
+	for _, tc := range []struct {
+		frame    string
+		desc     bool
+		expected int64
+	}{
+		{"range between 1 preceding and current row", false, 1},
+		{"range between 0.75 preceding and current row", false, 0},
+		{"range between 0.999999999999 preceding and current row", false, 0},
+		{"range between 0.99999999999999999999 preceding and current row", false, 0},
+		{"range between unbounded preceding and 1.00000000000000000001 preceding", false, 2},
+		{"range between current row and 1 following", false, 1},
+		{"range between current row and 0.75 following", false, 0},
+		{"range between unbounded preceding and 1.000000000001 preceding", false, 2},
+		{"range between 0.999999999999 following and unbounded following", false, 1},
+		{"range between 0.75 preceding and current row", true, 0},
+		{"range between unbounded preceding and 0.75 preceding", true, 1},
+	} {
+		name := tc.frame
+		if tc.desc {
+			name += " desc"
+		}
+		t.Run(name, func(t *testing.T) {
+			orderBy := "cast(2020 as year)"
+			if tc.desc {
+				orderBy += " desc"
+			}
+			sql := "select sum(x) over (order by " + orderBy + " " + tc.frame + ") from (select 1 x) t"
+			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			stmts, err := parsers.Parse(optimizer.CurrentContext().GetContext(), dialect.MYSQL, sql, 1)
+			require.NoError(t, err)
+			queryPlan, err := BuildPlan(optimizer.CurrentContext(), stmts[0], true, nil)
+			require.NoError(t, err)
+			window := firstWindowSpec(t, queryPlan)
+			require.Equal(t, int32(types.T_int64), window.OrderBy[0].Expr.Typ.Id,
+				"YEAR numeric RANGE must install the signed effective order key")
+			bound := window.Frame.Start
+			if bound == nil || bound.Val == nil {
+				bound = window.Frame.End
+			}
+			require.NotNil(t, bound)
+			require.NotNil(t, bound.Val)
+			require.Equal(t, int32(types.T_int64), bound.Val.Typ.Id)
+			lit := bound.Val.GetLit()
+			require.NotNil(t, lit, "numeric offset must fold to a literal")
+			i64, ok := lit.Value.(*planpb.Literal_I64Val)
+			require.True(t, ok, "numeric offset must fold in the signed domain")
+			require.Equal(t, tc.expected, i64.I64Val,
+				"the offset must reduce to the integral distance of its frame membership")
+		})
+	}
+}
+
+// MySQL 8 rejects an INTERVAL bound on a Year order key during semantic
+// checking, for EXPLAIN and SELECT alike, with ER 3589 (#33396). Either
+// bounded side with an INTERVAL shape must be rejected at binding time --
+// including a mixed numeric/interval frame -- instead of passing planning and
+// failing in the executor with an internal unsupported-type error.
+func TestYearKeyIntervalRangeFrameRejectedAtBinding(t *testing.T) {
+	const rejection = "SQL parser error: Window '<unnamed window>' with RANGE frame has ORDER BY expression of numeric type, INTERVAL bound value not allowed"
+	for _, frame := range []string{
+		"range between interval 1 year preceding and current row",
+		"range between current row and interval 1 year following",
+		"range between interval 1 year preceding and interval 2 year following",
+		"range between 1 preceding and interval 1 year following",
+	} {
+		t.Run(frame, func(t *testing.T) {
+			sql := "select sum(x) over (order by cast(2020 as year) " + frame + ") from (select 1 x) t"
+			optimizer := NewMockOptimizer(false, newPlanTestProcess(t))
+			stmts, err := parsers.Parse(optimizer.CurrentContext().GetContext(), dialect.MYSQL, sql, 1)
+			require.NoError(t, err)
+			_, err = BuildPlan(optimizer.CurrentContext(), stmts[0], true, nil)
+			require.EqualError(t, err, rejection)
+			var moErr *moerr.Error
+			require.ErrorAs(t, err, &moErr)
+			require.Equal(t, moerr.ER_PARSE_ERROR, moErr.MySQLCode())
+			require.Equal(t, "42000", moErr.SqlState())
+		})
 	}
 }
 
@@ -504,7 +669,7 @@ func TestPreparedWindowNestedIntervalFrameMarkersAreUnsupported(t *testing.T) {
 			)
 			require.NoError(t, err)
 
-			_, err = BuildPlan(optimizer.CurrentContext(), stmts[0], true)
+			_, err = BuildPlan(optimizer.CurrentContext(), stmts[0], true, nil)
 			require.ErrorContains(t, err, "prepared parameter markers in interval window frames")
 		})
 	}
@@ -634,7 +799,7 @@ func buildNamedWindowPlan(t *testing.T, sql string) (*planpb.Plan, error) {
 	if err != nil {
 		return nil, err
 	}
-	return BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false)
+	return BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
 }
 
 func TestNamedWindowSpecHelpers(t *testing.T) {
@@ -966,6 +1131,24 @@ func TestNamedWindowValidationRetainsDependencies(t *testing.T) {
 		require.ElementsMatch(t, []string{"nation", "region"}, []string{dependencies[0].ObjName, dependencies[1].ObjName})
 	})
 
+	t.Run("folded correlated scalar", func(t *testing.T) {
+		queryPlan, err := buildNamedWindowPlan(t,
+			"select n.n_nationkey from nation n window unused_w as (order by null + (select n.n_nationkey from region r where r.r_regionkey > n.n_nationkey limit 0))")
+		require.NoError(t, err)
+		query := queryPlan.GetQuery()
+		require.False(t, queryHasReachableTable(query, "region"))
+		var retained bool
+		for _, node := range query.Nodes {
+			retained = retained || IsValidationPrivilegeCarrier(node) && node.GetObjRef().GetObjName() == "region"
+		}
+		require.True(t, retained, "the folded window source must still be authorized")
+		var dependency bool
+		for _, ref := range query.CatalogDependencies {
+			dependency = dependency || ref.ObjName == "region"
+		}
+		require.True(t, dependency, "the source must remain a catalog dependency")
+	})
+
 	t.Run("prepare schema invalidation", func(t *testing.T) {
 		logicPlan, err := runOneStmt(
 			NewMockOptimizer(false, newPlanTestProcess(t)), t,
@@ -982,12 +1165,79 @@ func TestNamedWindowValidationRetainsDependencies(t *testing.T) {
 	})
 }
 
+func TestDependentPlanRetainsNamedWindowValidationPrivilegeCarriers(t *testing.T) {
+	queryPlan, err := buildNamedWindowPlan(t, `
+		SELECT n.n_nationkey,
+		       (SELECT n.n_regionkey FROM region r
+		         WHERE r.r_regionkey > n.n_regionkey LIMIT 0)
+		  FROM nation n
+		 WINDOW unused_w AS (ORDER BY (SELECT c.c_custkey FROM customer c LIMIT 1))`)
+	require.NoError(t, err)
+	query := queryPlan.GetQuery()
+	require.NotNil(t, query.GetCorrelation(), "the correlated LIMIT 0 query uses the dependent-plan path")
+	require.False(t, queryHasReachableTable(query, "customer"), "the unused window source must remain non-executable")
+	var retained bool
+	for _, node := range query.GetNodes() {
+		if node.GetNodeType() == planpb.Node_TABLE_SCAN && node.GetObjRef().GetObjName() == "customer" {
+			retained = true
+			break
+		}
+	}
+	require.True(t, retained, "authorization must see the validation-only source carrier")
+}
+
+func TestOptimizerRetainsNamedWindowValidationPrivilegeCarriers(t *testing.T) {
+	tests := []struct {
+		name      string
+		sql       string
+		dependent bool
+	}{
+		{
+			name: "ordinary plan",
+			sql:  "SELECT n.n_nationkey FROM nation n WINDOW unused_w AS (ORDER BY (SELECT c.c_custkey FROM customer c LIMIT 1))",
+		},
+		{
+			name: "dependent plan",
+			sql: `SELECT n.n_nationkey,
+			       (SELECT n.n_regionkey FROM region r
+			         WHERE r.r_regionkey > n.n_regionkey LIMIT 0)
+			  FROM nation n
+			 WINDOW unused_w AS (ORDER BY (SELECT c.c_custkey FROM customer c LIMIT 1))`,
+			dependent: true,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, test.sql, 1)
+			require.NoError(t, err)
+			ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+			query, err := NewBaseOptimizer(ctx).Optimize(stmt, false, nil)
+			require.NoError(t, err)
+			if test.dependent {
+				require.NotNil(t, query.GetCorrelation())
+			} else {
+				require.Nil(t, query.GetCorrelation())
+			}
+			require.False(t, queryHasReachableTable(query, "customer"), "validation-only source must not execute")
+			var carrier *planpb.Node
+			for _, node := range query.GetNodes() {
+				if node.GetNodeType() == planpb.Node_TABLE_SCAN && node.GetObjRef().GetObjName() == "customer" {
+					carrier = node
+					break
+				}
+			}
+			require.NotNil(t, carrier, "optimizer must retain the authorization carrier")
+			require.Equal(t, validationPrivilegeCarrierExtraOptions, carrier.GetExtraOptions())
+		})
+	}
+}
+
 func TestWindowValidationPrivilegeCarriersAreCompactAndDeduplicated(t *testing.T) {
 	owner := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
 	validation := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
 	wideTable := &planpb.TableDef{
-		TableType: "ordinary",
-		Cols:      make([]*planpb.ColDef, 1024),
+		TableType: "ordinary", Name: "region", TblId: 42, Version: 7, DbName: "tpch", DbId: 3,
+		Cols: make([]*planpb.ColDef, 1024),
 	}
 	ordinary := &planpb.Node{
 		NodeType: planpb.Node_TABLE_SCAN,
@@ -1021,17 +1271,19 @@ func TestWindowValidationPrivilegeCarriersAreCompactAndDeduplicated(t *testing.T
 		},
 	)
 
-	appendWindowValidationPrivilegeScans(owner, validation)
-	require.Len(t, owner.windowValidationScans, 3)
+	mergeValidationPrivilegeCarriers(owner, validation)
+	require.Len(t, owner.validationPrivilegeCarriers, 3)
 
-	carriers := make(map[planpb.Node_NodeType]*planpb.Node)
-	for _, carrier := range owner.windowValidationScans {
-		carriers[carrier.NodeType] = carrier
+	carriers := make(map[string]*planpb.Node)
+	for _, carrier := range owner.validationPrivilegeCarriers {
+		carriers[carrier.GetObjRef().GetObjName()] = carrier
 		require.Empty(t, carrier.GetTableDef().GetCols())
 	}
-	require.Equal(t, "region", carriers[planpb.Node_TABLE_SCAN].GetObjRef().GetObjName())
-	require.Equal(t, int32(planpb.ExternType_MONGODB_TB), carriers[planpb.Node_EXTERNAL_SCAN].GetExternScan().GetType())
-	require.Equal(t, "table_changes", carriers[planpb.Node_FUNCTION_SCAN].GetTableDef().GetTblFunc().GetName())
+	require.Equal(t, planpb.Node_TABLE_SCAN, carriers["region"].GetNodeType())
+	require.Equal(t, uint32(7), carriers["region"].GetTableDef().GetVersion())
+	require.Equal(t, int32(planpb.ExternType_MONGODB_TB), carriers["events"].GetExternScan().GetType())
+	require.Equal(t, planpb.Node_FUNCTION_SCAN, carriers["nation"].GetNodeType())
+	require.Equal(t, "table_changes", carriers["nation"].GetTableDef().GetTblFunc().GetName())
 
 	// A different view path is a distinct authorization context, even for the
 	// same relation and snapshot.
@@ -1041,15 +1293,57 @@ func TestWindowValidationPrivilegeCarriersAreCompactAndDeduplicated(t *testing.T
 		TableDef: wideTable,
 		ViewPath: []*planpb.ViewStep{{DatabaseName: "tpch", ViewName: "region_view", Snapshot: &planpb.Snapshot{Tenant: &planpb.SnapshotTenant{}}}},
 	}}
-	appendWindowValidationPrivilegeScans(owner, validation)
-	require.Len(t, owner.windowValidationScans, 4)
+	mergeValidationPrivilegeCarriers(owner, validation)
+	require.Len(t, owner.validationPrivilegeCarriers, 4)
 	// An inner snapshot difference cannot disappear when compacting carriers.
 	validation.qry.Nodes[0].ViewPath[0].Snapshot.TS = &timestamp.Timestamp{PhysicalTime: 42, LogicalTime: 7}
-	appendWindowValidationPrivilegeScans(owner, validation)
-	require.Len(t, owner.windowValidationScans, 5)
+	mergeValidationPrivilegeCarriers(owner, validation)
+	require.Len(t, owner.validationPrivilegeCarriers, 5)
 	validation.qry.Nodes[0].ViewPath[0].Snapshot.TS.LogicalTime = 8
-	require.Equal(t, uint32(7), owner.windowValidationScans[4].ViewPath[0].Snapshot.TS.LogicalTime)
+	require.Equal(t, uint32(7), owner.validationPrivilegeCarriers[4].ViewPath[0].Snapshot.TS.LogicalTime)
 
+}
+
+func TestWindowValidationPrivilegeCarrierExternalSelectScans(t *testing.T) {
+	for _, externType := range []planpb.ExternType{
+		planpb.ExternType_EXTERNAL_TB,
+		planpb.ExternType_MONGODB_TB,
+		planpb.ExternType_DATASTREAM_TB,
+		planpb.ExternType_FOREIGN_TB,
+		planpb.ExternType_ICEBERG_TB,
+		planpb.ExternType_KAFKA_TB,
+	} {
+		t.Run(externType.String(), func(t *testing.T) {
+			carrier := validationPrivilegeCarrier(&planpb.Node{
+				NodeType: planpb.Node_EXTERNAL_SCAN,
+				ObjRef:   &planpb.ObjectRef{SchemaName: "external_db", ObjName: "events"},
+				TableDef: &planpb.TableDef{
+					TableType: catalog.SystemExternalRel,
+					Cols:      make([]*planpb.ColDef, 4),
+				},
+				ExternScan: &planpb.ExternScan{Type: int32(externType)},
+			})
+			require.NotNil(t, carrier)
+			require.Equal(t, int32(externType), carrier.GetExternScan().GetType())
+			require.Equal(t, catalog.SystemExternalRel, carrier.GetTableDef().GetTableType())
+			require.Empty(t, carrier.GetTableDef().GetCols())
+		})
+	}
+
+	for _, externType := range []planpb.ExternType{
+		planpb.ExternType_LOAD,
+		planpb.ExternType_RESULT_SCAN,
+	} {
+		t.Run("exclude "+externType.String(), func(t *testing.T) {
+			carrier := validationPrivilegeCarrier(&planpb.Node{
+				NodeType:   planpb.Node_EXTERNAL_SCAN,
+				ObjRef:     &planpb.ObjectRef{SchemaName: "external_db", ObjName: "events"},
+				TableDef:   &planpb.TableDef{TableType: catalog.SystemExternalRel},
+				ExternScan: &planpb.ExternScan{Type: int32(externType)},
+			})
+			require.Nil(t, carrier)
+		})
+	}
 }
 
 func namedWindowsSQL(prefix string, count int) string {
@@ -1379,7 +1673,7 @@ func TestBuildPlanWindowDependencyValidation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			stmts, err := parsers.Parse(context.TODO(), dialect.MYSQL, tc.sql, 1)
 			require.NoError(t, err)
-			_, err = BuildPlan(ctx, stmts[0], false)
+			_, err = BuildPlan(ctx, stmts[0], false, nil)
 			require.ErrorContains(t, err, tc.wantErr)
 		})
 	}
@@ -1392,7 +1686,7 @@ func TestBuildPlanWindowDependencyValidation(t *testing.T) {
 	for _, sql := range positiveSQL {
 		stmts, err := parsers.Parse(context.TODO(), dialect.MYSQL, sql, 1)
 		require.NoError(t, err)
-		_, err = BuildPlan(ctx, stmts[0], false)
+		_, err = BuildPlan(ctx, stmts[0], false, nil)
 		require.NoError(t, err, sql)
 	}
 }
@@ -1910,15 +2204,15 @@ func TestResetWindowIntervalExprRejectsNegativeValues(t *testing.T) {
 		value *planpb.Expr
 		unit  string
 	}{
-		{name: "integer", value: makeInt64ConstForProjection(-1), unit: "DAY"},
-		{name: "string", value: makeVarcharConstForProjection("-1"), unit: "MONTH"},
-		{name: "float rounds to zero", value: makeFloat64ConstForProjection(-0.0000001), unit: "SECOND"},
-		{name: "decimal", value: makeDecimal64ConstForProjection(-0.5, 1), unit: "HOUR"},
+		{name: "integer", value: makeInt64Const(-1), unit: "DAY"},
+		{name: "string", value: makeVarcharConst("-1"), unit: "MONTH"},
+		{name: "float rounds to zero", value: makeFloat64Const(-0.0000001), unit: "SECOND"},
+		{name: "decimal", value: makeDecimal64Const(-0.5, 1), unit: "HOUR"},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			expr := makeIntervalExprForProjection(tc.value, tc.unit)
+			expr := makeIntervalExpr(tc.value, tc.unit)
 			got, err := resetWindowIntervalExpr(context.Background(), proc, expr)
 			require.Nil(t, got)
 			require.ErrorContains(t, err, "frame start or end is negative")
@@ -2016,7 +2310,7 @@ func TestWindowScalarInputsAreLowered(t *testing.T) {
 			opt := NewMockOptimizer(false, newPlanTestProcess(t))
 			stmts, err := parsers.Parse(opt.CurrentContext().GetContext(), dialect.MYSQL, tc.sql, 1)
 			require.NoError(t, err)
-			p, err := BuildPlan(opt.CurrentContext(), stmts[0], false)
+			p, err := BuildPlan(opt.CurrentContext(), stmts[0], false, nil)
 			require.NoError(t, err)
 			windows := allWindowSpecs(p)
 			require.NotEmpty(t, windows)
@@ -2050,7 +2344,7 @@ func TestScalarInputsRejectMultipleColumns(t *testing.T) {
 		ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
 		stmts, err := parsers.Parse(ctx.GetContext(), dialect.MYSQL, sql, 1)
 		require.NoError(t, err)
-		_, err = BuildPlan(ctx, stmts[0], false)
+		_, err = BuildPlan(ctx, stmts[0], false, nil)
 		require.ErrorContains(t, err, "subquery should return 1 column")
 	}
 	// Multi-column row comparisons and EXISTS do not consume a scalar value.
@@ -2062,7 +2356,7 @@ func TestScalarInputsRejectMultipleColumns(t *testing.T) {
 		ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
 		stmts, err := parsers.Parse(ctx.GetContext(), dialect.MYSQL, sql, 1)
 		require.NoError(t, err)
-		_, err = BuildPlan(ctx, stmts[0], false)
+		_, err = BuildPlan(ctx, stmts[0], false, nil)
 		require.NoError(t, err, sql)
 	}
 }
@@ -2091,6 +2385,95 @@ func TestNtileRequiresRowIndependentBuckets(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
+		})
+	}
+}
+
+// TestQuantileExactWeightedDistinctWindowBinding proves the one DISTINCT
+// window aggregate: quantileExactWeighted windows bind successfully and
+// record the DISTINCT modifier in the bound plan function's obj bits (the
+// same encoding constructWindow reads), while every other DISTINCT window
+// aggregate (here sum, covered also by the validation subtests above)
+// stays NYI.
+func TestQuantileExactWeightedDistinctWindowBinding(t *testing.T) {
+	const quantileObj = int64(1234)
+	quantileWindowFunc := func() *planpb.Expr {
+		return &planpb.Expr{
+			Typ: planpb.Type{Id: int32(types.T_float64)},
+			Expr: &planpb.Expr_F{F: &planpb.Function{
+				Func: &planpb.ObjectRef{Obj: quantileObj},
+			}},
+		}
+	}
+	binder := &stubWindowBinder{
+		bindExprFunc: func(tree.Expr, int32, bool) (*planpb.Expr, error) {
+			return makePlan2Int64ConstExprWithType(1), nil
+		},
+		bindFuncExprFunc: func(string, []tree.Expr, int32) (*planpb.Expr, error) {
+			return quantileWindowFunc(), nil
+		},
+		makeFrameValueFunc: func(tree.Expr, *planpb.Type) (*planpb.Expr, error) {
+			return makePlan2Int64ConstExprWithType(1), nil
+		},
+	}
+	bindQuantileWindow := func(funcType tree.FuncType) (*BindContext, *planpb.Expr, error) {
+		ctx := &BindContext{windowTag: 9, windowByAst: make(map[string]int32)}
+		_, err := bindWindowFuncExpr(
+			binder, ctx, "quantileExactWeighted",
+			testWindowFuncExpr(
+				"quantileExactWeighted",
+				funcType,
+				&tree.WindowSpec{
+					OrderBy:  tree.OrderBy{tree.NewOrder(testNumVal(1), tree.Ascending, tree.DefaultNullsPosition, false)},
+					HasFrame: true,
+					Frame: &tree.FrameClause{
+						Type:  tree.Rows,
+						Start: &tree.FrameBound{Type: tree.Preceding},
+						End:   &tree.FrameBound{Type: tree.CurrentRow},
+					},
+				},
+				testNumVal(1), testNumVal(2), testNumVal(3),
+			),
+			0,
+			true,
+		)
+		return ctx, nil, err
+	}
+
+	ctx, _, err := bindQuantileWindow(tree.FUNC_TYPE_DISTINCT)
+	require.NoError(t, err)
+	require.Len(t, ctx.windows, 1)
+	windowFunc := ctx.windows[0].Expr.(*planpb.Expr_W).W.WindowFunc.Expr.(*planpb.Expr_F)
+	require.EqualValues(t, uint64(quantileObj)|uint64(function.Distinct),
+		uint64(windowFunc.F.Func.Obj),
+		"the DISTINCT window binding must carry the distinct bit into the plan function")
+	require.EqualValues(t, quantileObj,
+		uint64(windowFunc.F.Func.Obj)&uint64(function.DistinctMask),
+		"the aggregate id below the flag bits must be preserved")
+
+	plainCtx, _, err := bindQuantileWindow(tree.FUNC_TYPE_DEFAULT)
+	require.NoError(t, err)
+	plainFunc := plainCtx.windows[0].Expr.(*planpb.Expr_W).W.WindowFunc.Expr.(*planpb.Expr_F)
+	require.EqualValues(t, quantileObj, uint64(plainFunc.F.Func.Obj),
+		"a plain window binding must stay unflagged")
+}
+
+func TestRangeFrameBoundTypeWidening(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		orderType types.T
+		boundType types.T
+	}{
+		{name: "tinyint", orderType: types.T_int8, boundType: types.T_int64},
+		{name: "smallint", orderType: types.T_int16, boundType: types.T_int64},
+		{name: "int", orderType: types.T_int32, boundType: types.T_int64},
+		{name: "bigint", orderType: types.T_int64, boundType: types.T_int64},
+		{name: "uint", orderType: types.T_uint32, boundType: types.T_uint32},
+		{name: "decimal", orderType: types.T_decimal64, boundType: types.T_decimal64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := rangeFrameBoundType(tc.orderType.ToType().PlanType())
+			require.Equal(t, int32(tc.boundType), got.Id)
 		})
 	}
 }

@@ -364,12 +364,16 @@ func validatePublicationViewBindings(
 // as an execution- or transaction-layer condition the probe's caller must
 // handle with the error's own identity: context cancellation and deadlines,
 // query interruption, the transaction retry and write-conflict family, and
-// every code moerr.MustRollbackTxn already treats as fatal to the owning
-// transaction (deadlocks, lock timeouts, backend loss). Everything else from
-// the probe is a semantic property of the stored definition - a missing
-// relation, a missing column, a resolution failure - and keeps receiving the
-// stable broken-view verdict below; only forwarding infrastructure conditions
-// with their own code keeps that message truthful.
+// every code moerr.MustRollbackTxn treats as fatal to the owning transaction
+// (deadlocks, backend loss). The lock-wait-timeout family is matched
+// separately because the shared policy deliberately keeps it statement-scoped:
+// the timeout is still an infrastructure condition, not a property of the
+// stored definition, so the probe forwards its identity instead of verdicting
+// a broken view. Everything else from the probe is a semantic property of the
+// stored definition - a missing relation, a missing column, a resolution
+// failure - and keeps receiving the stable broken-view verdict below; only
+// forwarding infrastructure conditions with their own code keeps that message
+// truthful.
 func isPublicationProbeInfrastructureError(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return true
@@ -386,7 +390,39 @@ func isPublicationProbeInfrastructureError(err error) bool {
 			return true
 		}
 	}
+	// The lock-wait-timeout family is statement-scoped in the shared rollback
+	// policy, so MustRollbackTxn no longer surfaces it, and errors.As only
+	// yields the first error of matched type: match the two codes through
+	// every wrapped and joined cause to keep the probe's identity behavior
+	// for this family unchanged.
+	if isLockWaitTimeoutIdentity(err) {
+		return true
+	}
 	return moerr.MustRollbackTxn(err)
+}
+
+// isLockWaitTimeoutIdentity reports whether err carries a local or owner-side
+// lock-wait-timeout code anywhere in its wrapped or joined error tree. Every
+// element of a joined chain is checked, so a timeout joined behind another
+// error keeps its infrastructure identity.
+func isLockWaitTimeoutIdentity(err error) bool {
+	if e, ok := err.(*moerr.Error); ok && e != nil {
+		switch e.ErrorCode() {
+		case moerr.ErrLockWaitTimeout, moerr.ErrRemoteLockWaitTimeout:
+			return true
+		}
+	}
+	switch e := err.(type) {
+	case interface{ Unwrap() []error }:
+		for _, cause := range e.Unwrap() {
+			if isLockWaitTimeoutIdentity(cause) {
+				return true
+			}
+		}
+	case interface{ Unwrap() error }:
+		return isLockWaitTimeoutIdentity(e.Unwrap())
+	}
+	return false
 }
 
 // publicationViewBindingSQL is the empty-result statement whose executed form
@@ -518,7 +554,7 @@ func publicationSystemRelationAvailable(
 			// general account yet; relations the system account keeps to
 			// itself have no such evidence.
 			return hasGeneralRow ||
-				publicationSystemRelationProvisionedAtAccountCreation(bh.Service(), database, relation), nil
+				publicationSystemRelationProvisionedAtAccountCreation(database, relation), nil
 		}
 		if _, owned := ownedAccounts[uint64(target)]; !owned {
 			// The relation resolves inside the target's own catalog only;
@@ -547,14 +583,12 @@ var (
 // created after the publication, so availability of such relations follows
 // the contract rather than the accounts that happen to exist when the
 // publication is created; relations the system account keeps to itself are
-// provisioned for accounts it never creates and stay unavailable. service
-// selects the information_schema generation the session's own tenant
-// initialization installs.
+// provisioned for accounts it never creates and stay unavailable.
 func publicationSystemRelationProvisionedAtAccountCreation(
-	service, database, relation string,
+	database, relation string,
 ) bool {
 	publicationProvisionedSystemRelationsOnce.Do(func() {
-		publicationProvisionedSystemRelationsSet = buildPublicationProvisionedSystemRelations(service)
+		publicationProvisionedSystemRelationsSet = buildPublicationProvisionedSystemRelations()
 	})
 	key := publicationProvisionedSymbolKey(database, relation)
 	_, provisioned := publicationProvisionedSystemRelationsSet[key]
@@ -565,7 +599,7 @@ func publicationProvisionedSymbolKey(database, relation string) string {
 	return strings.ToLower(database) + "." + strings.ToLower(relation)
 }
 
-func buildPublicationProvisionedSystemRelations(service string) map[string]struct{} {
+func buildPublicationProvisionedSystemRelations() map[string]struct{} {
 	provisioned := make(map[string]struct{})
 	collect := func(sql string) {
 		statements, err := parsers.Parse(context.Background(), dialect.MYSQL, sql, 1)
@@ -608,17 +642,8 @@ func buildPublicationProvisionedSystemRelations(service string) map[string]struc
 	for _, sql := range mometric.GetSchemaForAccount(context.Background(), sysAccountName) {
 		collect(sql)
 	}
-	// information_schema and mysql: the views installed for each account.
-	// The account initializer probes peer CN capability through the creating
-	// session's process; this offline discovery has no session, so a nil proc
-	// makes the capability probe report unsupported and selects the same
-	// conservative predecessor generation CREATE ACCOUNT would fall back to.
-	// A failure keeps the minimum generation instead of broadening scope.
-	protocolVersion, err := protocolVersionForTenantInitialization(service, nil)
-	if err != nil {
-		protocolVersion = defines.MORPCMinVersion
-	}
-	for _, sql := range sysview.InitInformationSchemaSysTablesForProtocol(protocolVersion) {
+	// Successful account creation always installs the current definition set.
+	for _, sql := range sysview.InitInformationSchemaSysTables {
 		collect(sql)
 	}
 	for _, sql := range sysview.InitMysqlSysTables {
@@ -796,15 +821,15 @@ func parsePublicationViewRelationRefs(
 		defaultDatabase: defaultDatabase,
 		refs:            make([]publicationRelationRef, 0, 4),
 	}
-	collector.remap = remapDbContext{
+	remap := remapDbContext{
 		lowerCaseTableNames: lowerCaseTableNames,
 		unsupported:         &collector.unsupported,
 		err:                 &collector.walkErr,
 		collectTableName:    collector.collect,
-		enterCTEs:           collector.enterCTEs,
+		enterCTEs:           publicationCTEMember{collector: &collector}.enterCTEs,
 		visitExpr:           collector.observeExpr,
 	}
-	remapDbInSelect(source, collector.remap)
+	remapDbInSelect(source, remap)
 	// WITH members the statement referenced are walked after the whole
 	// statement has been traversed: usage can surface anywhere inside it,
 	// including derived tables and subqueries.
@@ -902,10 +927,9 @@ func isPublicationSequenceFunction(name string) bool {
 // argument-resolved sources.
 func isPublicationIncompatibleTableFunction(name string) bool {
 	switch name {
-	case "table_changes":
-		// buildTableChanges resolves (database, table) string literals
-		// through the compiler context of the executing account, and
-		// validateTableChangesSource rejects subscription sources.
+	case "table_changes", "mo_index_stats":
+		// These binders resolve (database, table) string literals through the
+		// executing account and reject subscription sources.
 		return true
 	case "metadata_scan":
 		// buildMetadataScan exposes a static schema without source
@@ -970,18 +994,8 @@ func isPublicationRelationResolvingScalarFunction(name string) bool {
 	}
 }
 
-// publicationViewRefCollector gathers the catalog relations of one persisted
-// view statement usage-aware, matching the binder: a WITH member's body is
-// bound only when the statement references that member, and a member resolves
-// names against the members declared before it, exactly like preprocessCte
-// masks later-declared names. The shared remap walker is used for all
-// traversal; its enterCTEs/collectCTERef hooks route every SELECT scope -
-// top level, CTE bodies, derived tables and subqueries - through this
-// collector, so an unused CTE never contributes relations and a reference
-// that the binder would resolve to a physical table is never mistaken for a
-// later-declared CTE of the same name.
+// publicationViewRefCollector walks the CTE declarations referenced by a stored view.
 type publicationViewRefCollector struct {
-	remap           remapDbContext
 	defaultDatabase string
 	refs            []publicationRelationRef
 	// sequenceFunctions records the sequence functions the statement calls.
@@ -1071,93 +1085,58 @@ func (c *publicationViewRefCollector) markUsed(cte *tree.CTE) {
 	c.pending = append(c.pending, cte)
 }
 
-// enterCTEs registers the members of one WITH clause for the scope's main
-// statement and remembers each member's declaration scope, mirroring the
-// binder. preprocessCte masks every later-declared name for a member body,
-// and findCTE stops the outward lookup at that mask, so a member resolves
-// references against: the members declared before it (plus itself for
-// RECURSIVE), and the inherited scope minus every name this WITH declares -
-// the remaining names fall to the physical relation, exactly like the binder.
-// The main statement sees every member; nested scopes layer on top through
-// the collectCTERef closure chain.
-func (c *publicationViewRefCollector) enterCTEs(w *tree.With, remap remapDbContext) remapDbContext {
+// A member's later siblings also mask names in nested SELECTs inside its body.
+type publicationCTEMember struct {
+	collector *publicationViewRefCollector
+	positions map[string]int
+	index     int
+}
+
+func (member publicationCTEMember) enterCTEs(w *tree.With, outer remapDbContext) remapDbContext {
+	c := member.collector
 	if c.declRemap == nil {
 		c.declRemap = make(map[*tree.CTE]remapDbContext)
 	}
 	key := func(name string) string {
-		return tree.NewCStr(name, remap.lowerCaseTableNames).Compare()
+		return tree.NewCStr(name, outer.lowerCaseTableNames).Compare()
+	}
+	positions := make(map[string]int, len(w.CTEs))
+	for i, cte := range w.CTEs {
+		if cte != nil && cte.Name != nil && cte.Name.Alias != "" {
+			positions[key(string(cte.Name.Alias))] = i
+		}
 	}
 
-	members := make([]*tree.CTE, 0, len(w.CTEs))
-	declared := make(map[string]struct{}, len(w.CTEs))
-	for _, cte := range w.CTEs {
-		if cte == nil || cte.Name == nil || cte.Name.Alias == "" {
-			continue
-		}
-		members = append(members, cte)
-		declared[key(string(cte.Name.Alias))] = struct{}{}
-	}
-
-	// A member body never resolves a name this WITH declares through the
-	// outer scopes; drop every declared name from the inherited visibility.
-	base := remap
-	if len(remap.cteNames) > 0 && len(declared) > 0 {
-		filtered := make(map[string]struct{}, len(remap.cteNames))
-		for name := range remap.cteNames {
-			if _, masked := declared[name]; !masked {
-				filtered[name] = struct{}{}
-			}
-		}
-		base.cteNames = filtered
-	}
-	outerRef := remap.collectCTERef
-	resolve := func(own map[string]*tree.CTE) func(*tree.TableName) {
-		return func(name *tree.TableName) {
-			if cte, ok := own[key(string(name.ObjectName))]; ok {
-				c.markUsed(cte)
+	// The main query sees the whole block. Each body sees its predecessors
+	// and, for WITH RECURSIVE, itself. An ordinary self-name searches outward.
+	scopeFor := func(visible int, active publicationCTEMember) remapDbContext {
+		scope := outer
+		scope.enterCTEs = active.enterCTEs
+		scope.collectTableName = func(name *tree.TableName) {
+			if name.ExplicitSchema || name.ObjectName == "dual" {
+				c.collect(name)
 				return
 			}
-			if outerRef != nil {
-				outerRef(name)
+			k := key(string(name.ObjectName))
+			if i, ok := active.positions[k]; ok && i > active.index {
+				c.collect(name)
 				return
 			}
-			// Every name the walker classifies as a visible CTE resolves in
-			// the closure chain; fall back to catalog classification should a
-			// future walker change that invariant.
-			c.collect(name)
+			if i, ok := positions[k]; ok && i < visible {
+				c.markUsed(w.CTEs[i])
+				return
+			}
+			outer.collectTableName(name)
 		}
+		return scope
 	}
 
-	// Declaration scopes: member i sees the snapshot of members declared
-	// before it (plus itself for RECURSIVE); a later-declared sibling of the
-	// same name is masked and its reference stays a physical relation.
-	sequentialScope := base
-	predecessors := make(map[string]*tree.CTE, len(members))
-	for _, cte := range members {
-		own := make(map[string]*tree.CTE, len(predecessors)+1)
-		for name, visible := range predecessors {
-			own[name] = visible
-		}
+	for _, i := range positions {
+		visible := i
 		if w.IsRecursive {
-			own[key(string(cte.Name.Alias))] = cte
+			visible++
 		}
-		scope := sequentialScope
-		scope.collectCTERef = resolve(own)
-		if w.IsRecursive {
-			scope = scope.withVisibleCTEs(cte)
-		}
-		c.declRemap[cte] = scope
-		predecessors[key(string(cte.Name.Alias))] = cte
-		sequentialScope = sequentialScope.withVisibleCTEs(cte)
+		c.declRemap[w.CTEs[i]] = scopeFor(visible, publicationCTEMember{c, positions, i})
 	}
-
-	// The main statement sees every member through its own resolver.
-	allMembers := make(map[string]*tree.CTE, len(members))
-	mainScope := base
-	for _, cte := range members {
-		allMembers[key(string(cte.Name.Alias))] = cte
-		mainScope = mainScope.withVisibleCTEs(cte)
-	}
-	mainScope.collectCTERef = resolve(allMembers)
-	return mainScope
+	return scopeFor(len(w.CTEs), member)
 }

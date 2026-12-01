@@ -37,7 +37,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
-	"github.com/matrixorigin/matrixone/pkg/cdc"
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/common/log"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -47,7 +47,6 @@ import (
 	commonutil "github.com/matrixorigin/matrixone/pkg/common/util"
 	mo_config "github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
-	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -60,10 +59,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
-	planrule "github.com/matrixorigin/matrixone/pkg/sql/plan/rule"
 	"github.com/matrixorigin/matrixone/pkg/util/debug/goroutine"
 	"github.com/matrixorigin/matrixone/pkg/util/resource"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 type CloseFlag struct {
@@ -197,18 +196,26 @@ func WildcardMatch(pattern, target string) bool {
 
 // getExprValue executes the expression and returns the value.
 func getExprValue(e tree.Expr, ses *Session, execCtx *ExecCtx, isBin ...*bool) (interface{}, error) {
-	return getExprValueWithPrepareMode(e, ses, execCtx, false, isBin...)
+	if len(isBin) > 0 {
+		*isBin[0] = false
+	}
+	value, _, err := getExprValueWithPrepareMeta(e, ses, execCtx, false, nil, nil)
+	return value, err
 }
 
-func getExprValueWithPrepareMode(
-	e tree.Expr,
-	ses *Session,
-	execCtx *ExecCtx,
-	preparedExpression bool,
-	isBin ...*bool,
-) (interface{}, error) {
-	value, _, err := getExprValueWithPrepareMeta(e, ses, execCtx, preparedExpression, nil, nil, nil, isBin...)
-	return value, err
+// Capture the binary-literal flag from the SELECT generation that produced the
+// value. The result batches do not carry it, and the PREPARE binding may be stale.
+type setReplayResponder struct {
+	NullResp
+	isBin *bool
+}
+
+func (r *setReplayResponder) RespPreMeta(execCtx *ExecCtx, _ any) error {
+	isBin, err := selectIntoResultIsBin(execCtx.proc, execCtx.cw.Plan())
+	if err == nil && len(isBin) == 1 {
+		*r.isBin = isBin[0]
+	}
+	return err
 }
 
 func getExprValueWithPrepareMeta(
@@ -216,10 +223,8 @@ func getExprValueWithPrepareMeta(
 	ses *Session,
 	execCtx *ExecCtx,
 	preparedExpression bool,
-	materializedResult **plan.Expr,
-	prepareParamKind *vector.PrepareParamKind,
 	runtimeDomain *types.RuntimeStringDomain,
-	isBin ...*bool,
+	leafIsBin *bool,
 ) (interface{}, plan.Type, error) {
 	/*
 		CORNER CASE:
@@ -230,12 +235,6 @@ func getExprValueWithPrepareMeta(
 	switch v := e.(type) {
 	case *tree.UnresolvedName:
 		// set @a = on, type of a is bool.
-		if len(isBin) > 0 {
-			*isBin[0] = false
-		}
-		if prepareParamKind != nil {
-			*prepareParamKind = vector.PrepareParamNone
-		}
 		return v.ColName(), plan.Type{Id: int32(types.T_text)}, nil
 	}
 
@@ -291,8 +290,12 @@ func getExprValueWithPrepareMeta(
 		preparedParamVals = execCtx.cw.ParamVals()
 		preparedBinaryExecute = execCtx.input != nil && execCtx.input.isBinaryProtExecute
 	}
+	var resper Responser = &NullResp{}
+	if leafIsBin != nil {
+		resper = &setReplayResponder{isBin: leafIsBin}
+	}
 	err = executeStmtInSameSession(
-		tempExecCtx.reqCtx, ses, &tempExecCtx, compositedSelect,
+		tempExecCtx.reqCtx, ses, &tempExecCtx, compositedSelect, resper,
 		preparedExpression, preparedParamVals, preparedBinaryExecute)
 	if err != nil {
 		return nil, plan.Type{}, err
@@ -332,34 +335,34 @@ func getExprValueWithPrepareMeta(
 	var planExpr *plan.Expr
 	oid := resultVec.GetType().Oid
 	if oid == types.T_decimal64 || oid == types.T_decimal128 || oid == types.T_decimal256 || resultVec.IsNull(0) {
-		planExpr, err = bindSetVariableResultExpr(
+		planExpr, err = plan2.BindSetVariableResultType(
 			e, ses.GetTxnCompileCtx(), preparedExpression)
 		if err != nil {
 			return nil, plan.Type{}, err
 		}
 	}
 
-	if len(isBin) > 0 {
-		*isBin[0] = resultVec.GetIsBin()
-	}
 	if runtimeDomain != nil {
-		*runtimeDomain = resultVec.GetRuntimeStringDomainAt(0)
-	}
-	if prepareParamKind != nil {
-		*prepareParamKind = resultVec.GetPrepareParamKind()
-		if *prepareParamKind == vector.PrepareParamNone {
-			*prepareParamKind, err = transparentPrepareParamKind(e, ses)
-			if err != nil {
-				return nil, plan.Type{}, err
-			}
-		}
-		if *prepareParamKind == vector.PrepareParamNone {
-			*prepareParamKind = prepareParamKindFromType(resultVec.GetType().Oid)
-		}
+		*runtimeDomain = types.RuntimeStringInherit
 	}
 	resultType := plan2.MakePlan2Type(resultVec.GetType())
+	if planExpr != nil &&
+		(oid == types.T_decimal64 || oid == types.T_decimal128 || oid == types.T_decimal256) {
+		// EXECUTE can specialize the result scale after the assignment binder
+		// captures the template type. Keep the synthetic SELECT's runtime scale
+		// for both formatting and typed NULL assignment.
+		planExpr.Typ.Scale = int32(resultVec.GetType().Scale)
+	}
 	if resultVec.IsNull(0) {
+		if leafIsBin != nil {
+			*leafIsBin = false
+		}
 		resultType = planExpr.Typ
+		runtimeType := resultVec.GetType()
+		if preparedExpression && runtimeType.Oid != types.T_any &&
+			(runtimeType.Oid != types.T_text || planExpr.Typ.Id == int32(types.T_text)) {
+			resultType = plan2.MakePlan2Type(runtimeType)
+		}
 		// A user-variable NULL is displayed as TEXT by the projection binder,
 		// but SET @dst = @src must copy its logical source domain. In
 		// particular, an untyped NULL must remain ANY for the next consumer.
@@ -371,263 +374,76 @@ func getExprValueWithPrepareMeta(
 		}
 	}
 	value, err := getValueFromVector(execCtx.reqCtx, resultVec, ses, planExpr)
+	return value, resultType, err
+}
+
+// systemVariableNumericCopy gives a user variable assigned directly from a
+// system variable (SET @v = @@x, parentheses allowed) the variable's numeric
+// value and type. A Boolean or DOUBLE system variable is projected as TEXT
+// (see systemVariableDeclaredType), but its value is numeric, and in MySQL the
+// copy is too: SET @lim = @@autocommit makes @lim the integer 1, which a
+// prepared LIMIT accepts. Every other assignment is returned unchanged.
+func systemVariableNumericCopy(
+	ses *Session, e tree.Expr, value any, valueType plan.Type,
+) (any, plan.Type, error) {
+	for {
+		paren, ok := e.(*tree.ParenExpr)
+		if !ok {
+			break
+		}
+		e = paren.Expr
+	}
+	source, ok := e.(*tree.VarExpr)
+	if !ok || !source.System || value == nil || !types.T(valueType.Id).IsMySQLString() {
+		return value, valueType, nil
+	}
+	native, err := ses.GetTxnCompileCtx().ResolveVariable(source.Name, true, source.Global)
 	if err != nil {
 		return nil, plan.Type{}, err
 	}
-	if materializedResult != nil {
-		literal := planrule.GetConstantValue(resultVec, false, 0)
-		if literal == nil && resultVec.GetType().Oid == types.T_enum {
-			literal = planrule.GetConstantValue(resultVec, true, 0)
+	switch v := native.(type) {
+	case int:
+		native = int64(v)
+	case int8:
+		native = int64(v)
+	case int16:
+		native = int64(v)
+	case int32:
+		native = int64(v)
+	case int64:
+	case uint:
+		native = uint64(v)
+	case uint8:
+		native = uint64(v)
+	case uint16:
+		native = uint64(v)
+	case uint32:
+		native = uint64(v)
+	case uint64:
+	case float32:
+		native = float64(v)
+	case float64:
+	case bool:
+		// A Boolean system variable is TINYINT(1) in MySQL.
+		native = int64(0)
+		if v {
+			native = int64(1)
 		}
-		if literal != nil {
-			*materializedResult = &plan.Expr{Typ: resultType, Expr: &plan.Expr_Lit{Lit: literal}}
-		} else {
-			source := plan2.MakePlan2StringConstExprWithType(fmt.Sprintf("%v", value))
-			target := &plan.Expr{Typ: resultType, Expr: &plan.Expr_T{T: &plan.TargetType{}}}
-			*materializedResult, err = plan2.BindFuncExprImplByPlanExpr(
-				execCtx.reqCtx, "cast", []*plan.Expr{source, target})
-			if err != nil {
-				return nil, plan.Type{}, err
-			}
-		}
+	default:
+		return value, valueType, nil
 	}
-	return value, resultType, nil
-}
-
-func collectScalarSubqueries(expr tree.Expr, subqueries *[]*tree.Subquery) {
-	if expr == nil {
-		return
-	}
-	switch current := expr.(type) {
-	case *tree.Subquery:
-		*subqueries = append(*subqueries, current)
-	case *tree.ComparisonExpr:
-		collectScalarSubqueries(current.Left, subqueries)
-		collectScalarSubqueries(current.Right, subqueries)
-	case *tree.AndExpr:
-		collectScalarSubqueries(current.Left, subqueries)
-		collectScalarSubqueries(current.Right, subqueries)
-	case *tree.OrExpr:
-		collectScalarSubqueries(current.Left, subqueries)
-		collectScalarSubqueries(current.Right, subqueries)
-	case *tree.XorExpr:
-		collectScalarSubqueries(current.Left, subqueries)
-		collectScalarSubqueries(current.Right, subqueries)
-	case *tree.BinaryExpr:
-		collectScalarSubqueries(current.Left, subqueries)
-		collectScalarSubqueries(current.Right, subqueries)
-	case *tree.UnaryExpr:
-		collectScalarSubqueries(current.Expr, subqueries)
-	case *tree.NotExpr:
-		collectScalarSubqueries(current.Expr, subqueries)
-	case *tree.ParenExpr:
-		collectScalarSubqueries(current.Expr, subqueries)
-	case *tree.IsNullExpr:
-		collectScalarSubqueries(current.Expr, subqueries)
-	case *tree.IsNotNullExpr:
-		collectScalarSubqueries(current.Expr, subqueries)
-	case *tree.IsUnknownExpr:
-		collectScalarSubqueries(current.Expr, subqueries)
-	case *tree.IsNotUnknownExpr:
-		collectScalarSubqueries(current.Expr, subqueries)
-	case *tree.IsTrueExpr:
-		collectScalarSubqueries(current.Expr, subqueries)
-	case *tree.IsNotTrueExpr:
-		collectScalarSubqueries(current.Expr, subqueries)
-	case *tree.IsFalseExpr:
-		collectScalarSubqueries(current.Expr, subqueries)
-	case *tree.IsNotFalseExpr:
-		collectScalarSubqueries(current.Expr, subqueries)
-	case *tree.CastExpr:
-		collectScalarSubqueries(current.Expr, subqueries)
-	case *tree.CollateExpr:
-		collectScalarSubqueries(current.Expr, subqueries)
-	case *tree.BitCastExpr:
-		collectScalarSubqueries(current.Expr, subqueries)
-	case *tree.IntervalExpr:
-		collectScalarSubqueries(current.Expr, subqueries)
-	case *tree.SerialExtractExpr:
-		collectScalarSubqueries(current.SerialExpr, subqueries)
-		collectScalarSubqueries(current.IndexExpr, subqueries)
-	case *tree.FuncExpr:
-		for _, arg := range current.Exprs {
-			collectScalarSubqueries(arg, subqueries)
-		}
-		for _, order := range current.OrderBy {
-			if order != nil {
-				collectScalarSubqueries(order.Expr, subqueries)
-			}
-		}
-		if current.WindowSpec != nil {
-			for _, partition := range current.WindowSpec.PartitionBy {
-				collectScalarSubqueries(partition, subqueries)
-			}
-			for _, order := range current.WindowSpec.OrderBy {
-				if order != nil {
-					collectScalarSubqueries(order.Expr, subqueries)
-				}
-			}
-			if frame := current.WindowSpec.Frame; frame != nil {
-				if frame.Start != nil {
-					collectScalarSubqueries(frame.Start.Expr, subqueries)
-				}
-				if frame.End != nil {
-					collectScalarSubqueries(frame.End.Expr, subqueries)
-				}
-			}
-		}
-	case *tree.Tuple:
-		for _, item := range current.Exprs {
-			collectScalarSubqueries(item, subqueries)
-		}
-	case *tree.RangeCond:
-		collectScalarSubqueries(current.Left, subqueries)
-		collectScalarSubqueries(current.From, subqueries)
-		collectScalarSubqueries(current.To, subqueries)
-	case *tree.CaseExpr:
-		collectScalarSubqueries(current.Expr, subqueries)
-		for _, when := range current.Whens {
-			collectScalarSubqueries(when.Cond, subqueries)
-			collectScalarSubqueries(when.Val, subqueries)
-		}
-		collectScalarSubqueries(current.Else, subqueries)
-	case *tree.ExprList:
-		for _, item := range current.Exprs {
-			collectScalarSubqueries(item, subqueries)
-		}
-	}
-}
-
-func replacePreparedPlanSubqueries(expr *plan.Expr, replacements []*plan.Expr, position *int) (*plan.Expr, error) {
-	if expr == nil {
-		return nil, nil
-	}
-	if expr.GetSub() != nil {
-		if *position >= len(replacements) {
-			return nil, moerr.NewInternalErrorNoCtx("prepared SET expression subquery count mismatch")
-		}
-		replacement := replacements[*position]
-		*position = *position + 1
-		if replacement.GetLit().GetIsnull() {
-			replacement.Typ = expr.Typ
-		}
-		return replacement, nil
-	}
-	if fn := expr.GetF(); fn != nil {
-		for i, arg := range fn.Args {
-			var err error
-			fn.Args[i], err = replacePreparedPlanSubqueries(arg, replacements, position)
-			if err != nil {
-				return nil, err
-			}
-		}
-	}
-	if list := expr.GetList(); list != nil {
-		for i, item := range list.List {
-			var err error
-			list.List[i], err = replacePreparedPlanSubqueries(item, replacements, position)
-			if err != nil {
-				return nil, err
-			}
-		}
-	}
-	if lit := expr.GetLit(); lit != nil && lit.Src != nil {
-		var err error
-		lit.Src, err = replacePreparedPlanSubqueries(lit.Src, replacements, position)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if window := expr.GetW(); window != nil {
-		var err error
-		window.WindowFunc, err = replacePreparedPlanSubqueries(window.WindowFunc, replacements, position)
-		if err != nil {
-			return nil, err
-		}
-		for i, partition := range window.PartitionBy {
-			window.PartitionBy[i], err = replacePreparedPlanSubqueries(partition, replacements, position)
-			if err != nil {
-				return nil, err
-			}
-		}
-		for _, order := range window.OrderBy {
-			if order != nil {
-				order.Expr, err = replacePreparedPlanSubqueries(order.Expr, replacements, position)
-				if err != nil {
-					return nil, err
-				}
-			}
-		}
-		if frame := window.Frame; frame != nil {
-			if frame.Start != nil {
-				frame.Start.Val, err = replacePreparedPlanSubqueries(frame.Start.Val, replacements, position)
-				if err != nil {
-					return nil, err
-				}
-			}
-			if frame.End != nil {
-				frame.End.Val, err = replacePreparedPlanSubqueries(frame.End.Val, replacements, position)
-				if err != nil {
-					return nil, err
-				}
-			}
-		}
-	}
-	return expr, nil
-}
-
-func getPreparedPlanExprValueWithSubqueries(
-	astExpr tree.Expr,
-	specializedExpr *plan.Expr,
-	ses *Session,
-	execCtx *ExecCtx,
-	prepareParamKind *vector.PrepareParamKind,
-	runtimeDomain *types.RuntimeStringDomain,
-	isBin *bool,
-) (interface{}, plan.Type, error) {
-	var subqueries []*tree.Subquery
-	collectScalarSubqueries(astExpr, &subqueries)
-	replacements := make([]*plan.Expr, len(subqueries))
-	for i, subquery := range subqueries {
-		var subqueryKind vector.PrepareParamKind
-		var subqueryIsBin bool
-		_, _, err := getExprValueWithPrepareMeta(
-			subquery, ses, execCtx, true, &replacements[i], &subqueryKind, nil, &subqueryIsBin)
-		if err != nil {
-			return nil, plan.Type{}, err
-		}
-	}
-	runtimeExpr := plan2.DeepCopyExpr(specializedExpr)
-	position := 0
-	var err error
-	runtimeExpr, err = replacePreparedPlanSubqueries(runtimeExpr, replacements, &position)
-	if err != nil {
-		return nil, plan.Type{}, err
-	}
-	if position != len(replacements) {
-		return nil, plan.Type{}, moerr.NewInternalErrorNoCtx("prepared SET expression subquery count mismatch")
-	}
-	return getPreparedPlanExprValueWithMeta(
-		runtimeExpr, ses, execCtx, prepareParamKind, runtimeDomain, isBin)
-}
-
-func preparedPlanExprContainsSubquery(expr *plan.Expr) bool {
-	contains := false
-	_ = plan.VisitExprTree(expr, func(candidate *plan.Expr) error {
-		contains = contains || candidate.GetSub() != nil
-		return nil
-	})
-	return contains
+	return native, inferUserDefinedVarType(native), nil
 }
 
 func getPreparedPlanExprValueWithMeta(
 	expr *plan.Expr,
 	ses *Session,
 	execCtx *ExecCtx,
-	prepareParamKind *vector.PrepareParamKind,
 	runtimeDomain *types.RuntimeStringDomain,
 	isBin *bool,
 ) (interface{}, plan.Type, error) {
+	restore := bindFrontendExpressionContext(execCtx.proc, execCtx.reqCtx)
+	defer restore()
 	executor, err := colexec.NewExpressionExecutor(execCtx.proc, expr)
 	if err != nil {
 		return nil, plan.Type{}, err
@@ -641,61 +457,27 @@ func getPreparedPlanExprValueWithMeta(
 		return nil, plan.Type{}, err
 	}
 	if isBin != nil {
-		*isBin = result.GetIsBin()
+		if *isBin, err = colexec.ExprIsBinLiteral(execCtx.proc, expr); err != nil {
+			return nil, plan.Type{}, err
+		}
 	}
 	if runtimeDomain != nil {
-		*runtimeDomain = result.GetRuntimeStringDomainAt(0)
-	}
-	if prepareParamKind != nil {
-		*prepareParamKind = result.GetPrepareParamKind()
-		if *prepareParamKind == vector.PrepareParamNone {
-			*prepareParamKind = prepareParamKindFromType(result.GetType().Oid)
-		}
+		*runtimeDomain = types.RuntimeStringInherit
 	}
 	value, err := getValueFromVector(execCtx.reqCtx, result, ses, expr)
 	return value, plan2.MakePlan2Type(result.GetType()), err
 }
 
-// transparentPrepareParamKind closes the metadata boundary introduced by SET's
-// synthetic SELECT evaluation. A direct parameter or variable retains its
-// source conversion category even if projection materialization drops vector-
-// local metadata. Parentheses are transparent; casts and other expressions are
-// intentionally not, because their result type defines the conversion category.
-func transparentPrepareParamKind(e tree.Expr, ses *Session) (vector.PrepareParamKind, error) {
-	for {
-		switch expr := e.(type) {
-		case *tree.ParenExpr:
-			e = expr.Expr
-		case *tree.ParamExpr:
-			proc := ses.GetProc()
-			// Parser ordinals are one-based; the normalized plan/process positions
-			// are zero-based (see decrementParamOrdinalRule).
-			if proc == nil || expr.Offset <= 0 {
-				return vector.PrepareParamNone, nil
-			}
-			return proc.GetPrepareParamKind(expr.Offset - 1), nil
-		case *tree.VarExpr:
-			return ses.GetTxnCompileCtx().ResolveVariablePrepareParamKind(
-				expr.Name, expr.System, expr.Global)
-		default:
-			return vector.PrepareParamNone, nil
-		}
-	}
+// bindFrontendExpressionContext borrows only the pipeline context field for
+// synchronous frontend evaluation. The caller must restore it after consuming
+// and freeing the result; query cancellation and compiler state stay untouched.
+func bindFrontendExpressionContext(proc *process.Process, ctx context.Context) func() {
+	previous := proc.Ctx
+	proc.Ctx = ctx
+	return func() { proc.Ctx = previous }
 }
 
-func bindSetVariableResultExpr(
-	e tree.Expr,
-	compilerContext plan2.CompilerContext,
-	preparedExpression bool,
-) (*plan.Expr, error) {
-	builder := plan2.NewQueryBuilder(
-		plan.Query_SELECT, compilerContext, preparedExpression, false)
-	bindContext := plan2.NewBindContext(builder, nil)
-	binder := plan2.NewProjectionBinder(builder, bindContext, plan2.NewHavingBinder(builder, bindContext))
-	return binder.BindExpr(e, 0, false)
-}
-
-// only support single value and unary minus
+// GetSimpleExprValue supports single values and unary minus.
 func GetSimpleExprValue(ctx context.Context, e tree.Expr, feSes FeSession) (interface{}, error) {
 	return getSimpleExprValue(ctx, e, feSes, nil)
 }
@@ -735,21 +517,19 @@ func getSimpleExprValue(ctx context.Context, e tree.Expr, feSes FeSession, targe
 		}
 	}
 
-	txnCompileCtx := feSes.GetTxnCompileCtx()
-	// set @a = 'on', type of a is bool. And mo cast rule does not fit set variable rule so delay to convert type.
-	// Here the evalExpr may execute some function that needs engine.Engine.
-	txnCompileCtx.GetProcess().ReplaceTopCtx(
-		attachValue(txnCompileCtx.GetProcess().GetTopContext(),
-			defines.EngineKey{},
-			feSes.GetTxnHandler().GetStorage()))
-
-	vec, free, err := colexec.GetReadonlyResultFromNoColumnExpression(txnCompileCtx.GetProcess(), planExpr)
+	proc := feSes.GetTxnCompileCtx().GetProcess()
+	// Runtime expressions need the current request, including its values and
+	// cancellation, without resetting compiler-owned query state.
+	evalCtx := attachValue(ctx, defines.EngineKey{}, feSes.GetTxnHandler().GetStorage())
+	restore := bindFrontendExpressionContext(proc, evalCtx)
+	defer restore()
+	vec, free, err := colexec.GetReadonlyResultFromNoColumnExpression(proc, planExpr)
 	if err != nil {
 		return nil, err
 	}
 
+	defer free()
 	value, err := getValueFromVector(ctx, vec, feSes, planExpr)
-	free()
 	return value, err
 }
 
@@ -798,6 +578,14 @@ func getValueFromVector(ctx context.Context, vec *vector.Vector, feSes FeSession
 		return vector.MustFixedColNoTypeCheck[uint64](vec)[0], nil
 	case types.T_float32:
 		return vector.MustFixedColNoTypeCheck[float32](vec)[0], nil
+	case types.T_bf16:
+		return vector.MustFixedColNoTypeCheck[types.BF16](vec)[0].ToFloat32(), nil
+	case types.T_float16:
+		return vector.MustFixedColNoTypeCheck[types.Float16](vec)[0].ToFloat32(), nil
+	case types.T_float8:
+		return vector.MustFixedColNoTypeCheck[types.Float8](vec)[0].ToFloat32(), nil
+	case types.T_float4:
+		return vector.MustFixedColNoTypeCheck[types.Float4](vec)[0].ToFloat32(), nil
 	case types.T_float64:
 		return vector.MustFixedColNoTypeCheck[float64](vec)[0], nil
 	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary, types.T_text, types.T_blob, types.T_datalink:
@@ -806,6 +594,8 @@ func getValueFromVector(ctx context.Context, vec *vector.Vector, feSes FeSession
 		return slices.Clone(vector.GetArrayAt[float32](vec, 0)), nil
 	case types.T_array_float64:
 		return slices.Clone(vector.GetArrayAt[float64](vec, 0)), nil
+	case types.T_array_float8, types.T_array_float4:
+		return types.BlockScaledValue{Oid: vec.GetType().Oid, Cell: bytes.Clone(vec.GetBytesAt(0))}, nil
 	case types.T_array_bf16:
 		return slices.Clone(vector.GetArrayAt[types.BF16](vec, 0)), nil
 	case types.T_array_float16:
@@ -891,6 +681,19 @@ func logStatementStringStatus(
 	status statementStatus,
 	err error,
 ) {
+	logStatementStringStatusWithLog(ctx, ses, stmtStr, status, err, true)
+}
+
+// logStatementStringStatusWithLog always performs statement accounting, even
+// when a caller has suppressed a repetitive statement failure log.
+func logStatementStringStatusWithLog(
+	ctx context.Context,
+	ses FeSession,
+	stmtStr string,
+	status statementStatus,
+	err error,
+	writeLog bool,
+) {
 	var getFormatedSqlStr = func() string {
 		var str = stmtStr
 		if len(stmtStr) == 0 {
@@ -910,7 +713,7 @@ func logStatementStringStatus(
 			ses.Debug(ctx, "query trace status", logutil.StatementField(str), logutil.StatusField(status.String()))
 		}
 		err = nil // make sure: it is nil for EndStatement
-	} else {
+	} else if writeLog {
 		str := getFormatedSqlStr()
 		ses.Error(
 			ctx,
@@ -1481,7 +1284,13 @@ func makeExecuteSql(ctx context.Context, ses *Session, stmt tree.Statement, binE
 		return true
 	}
 	finish := func() string { return commonutil.Abbreviate(bb.String(), limit) }
-	if !appendPart(envStmt) || !appendPart(" // ") || !appendPart(strings.TrimSpace(prepared.Sql)) || !appendPart(" ; ") {
+	if !appendPart(envStmt) || !appendPart(" // ") {
+		return finish()
+	}
+	// Only scan the saved SQL when its diagnostic can be retained. Redact
+	// before clipping so a later privacy marker cannot expose an earlier prefix.
+	preparedSQL := redactStatementTextForLogging(prepared.PrepareStmt, strings.TrimSpace(prepared.Sql))
+	if !appendPart(preparedSQL) || !appendPart(" ; ") {
 		return finish()
 	}
 	if len(variables) != 0 {
@@ -1554,67 +1363,68 @@ func isTextExecuteParam(value string) bool {
 }
 
 func convertRowsIntoBatch(pool *mpool.MPool, cols []Column, rows [][]any) (*batch.Batch, *plan.ResultColDef, error) {
+	return convertRowsIntoBatchInLocation(pool, cols, rows, time.Local)
+}
+
+// convertRowsIntoBatchInLocation converts frontend result rows into a batch.
+// Some producers, such as DATA BRANCH DIFF, render temporal values as text in
+// the session time zone; loc is the zone used to read TIMESTAMP text back.
+func convertRowsIntoBatchInLocation(pool *mpool.MPool, cols []Column, rows [][]any, loc *time.Location) (_ *batch.Batch, _ *plan.ResultColDef, err error) {
+	if loc == nil {
+		loc = time.Local
+	}
 	planColDefs, colTyps, colNames, err := mysqlColDef2PlanResultColDef(cols)
 	if err != nil {
 		return nil, nil, err
 	}
 	//1. make vector type
-	bat := batch.New(colNames)
+	bat := batch.NewWithSize(len(colNames))
+	// On error, free the vectors already built in pool.
+	defer func() {
+		if err != nil {
+			bat.Clean(pool)
+		}
+	}()
 	//2. make batch
 	cnt := len(rows)
 	bat.SetRowCount(cnt)
 	for colIndex, typ := range colTyps {
-		bat.Vecs[colIndex] = vector.NewVec(typ)
-		nsp := nulls.NewWithSize(cnt)
+		vec := vector.NewVec(typ, pool)
+		bat.Vecs[colIndex] = vec
+		mask := vec.GetNulls().GetBitmap()
 
+		// typeswitch:partial colTyps come from mysqlColDef2PlanResultColDef, which maps MySQL FLOAT/DOUBLE only to T_float32/T_float64
 		switch typ.Oid {
-		case types.T_varchar:
+		case types.T_varchar, types.T_text, types.T_varbinary:
+			// Byte-valued and vector-valued cells must save the exact bytes
+			// the client-visible result presents (issue #31535): fmt.Sprintf
+			// renders []byte and vector values as numeric lists.
 			for rowIdx, row := range rows {
-				var val string
+				var val []byte
 				if row[colIndex] == nil {
-					nsp.Add(uint64(rowIdx))
-				} else {
-					strVal, ok := row[colIndex].(string)
-					if ok {
-						val = strVal
-					} else {
-						val = fmt.Sprintf("%v", row[colIndex])
+					if err = markResultNull(mask, rowIdx, cnt); err != nil {
+						return nil, nil, err
 					}
+				} else {
+					val = textRowValueBytes(row[colIndex])
 				}
-				err := vector.AppendBytes(bat.Vecs[colIndex], []byte(val), false, pool)
+				err := vector.AppendBytes(vec, val, false, pool)
 				if err != nil {
 					return nil, nil, err
 				}
 			}
 
-		case types.T_text:
-			for rowIdx, row := range rows {
-				var val string
-				if row[colIndex] == nil {
-					nsp.Add(uint64(rowIdx))
-				} else {
-					strVal, ok := row[colIndex].(string)
-					if ok {
-						val = strVal
-					} else {
-						val = fmt.Sprintf("%v", row[colIndex])
-					}
-				}
-
-				err := vector.AppendBytes(bat.Vecs[colIndex], []byte(val), false, pool)
-				if err != nil {
-					return nil, nil, err
-				}
-			}
 		case types.T_int8:
 			for rowIdx, row := range rows {
 				var val int8
 				if row[colIndex] == nil {
-					nsp.Add(uint64(rowIdx))
+					if err = markResultNull(mask, rowIdx, cnt); err != nil {
+						return nil, nil, err
+					}
 				} else {
 					val = row[colIndex].(int8)
 				}
-				err := vector.AppendFixed[int8](bat.Vecs[colIndex], val, false, pool)
+				err := vector.AppendFixed[int8](vec, val, false, pool)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -1623,12 +1433,14 @@ func convertRowsIntoBatch(pool *mpool.MPool, cols []Column, rows [][]any) (*batc
 			for rowIdx, row := range rows {
 				var val int16
 				if row[colIndex] == nil {
-					nsp.Add(uint64(rowIdx))
+					if err = markResultNull(mask, rowIdx, cnt); err != nil {
+						return nil, nil, err
+					}
 				} else {
 					val = row[colIndex].(int16)
 				}
 
-				err := vector.AppendFixed[int16](bat.Vecs[colIndex], val, false, pool)
+				err := vector.AppendFixed[int16](vec, val, false, pool)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -1637,12 +1449,14 @@ func convertRowsIntoBatch(pool *mpool.MPool, cols []Column, rows [][]any) (*batc
 			for rowIdx, row := range rows {
 				var val types.MoYear
 				if row[colIndex] == nil {
-					nsp.Add(uint64(rowIdx))
+					if err = markResultNull(mask, rowIdx, cnt); err != nil {
+						return nil, nil, err
+					}
 				} else {
 					val = row[colIndex].(types.MoYear)
 				}
 
-				err := vector.AppendFixed[types.MoYear](bat.Vecs[colIndex], val, false, pool)
+				err := vector.AppendFixed[types.MoYear](vec, val, false, pool)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -1651,12 +1465,14 @@ func convertRowsIntoBatch(pool *mpool.MPool, cols []Column, rows [][]any) (*batc
 			for rowIdx, row := range rows {
 				var val int32
 				if row[colIndex] == nil {
-					nsp.Add(uint64(rowIdx))
+					if err = markResultNull(mask, rowIdx, cnt); err != nil {
+						return nil, nil, err
+					}
 				} else {
 					val = row[colIndex].(int32)
 				}
 
-				err := vector.AppendFixed[int32](bat.Vecs[colIndex], val, false, pool)
+				err := vector.AppendFixed[int32](vec, val, false, pool)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -1665,12 +1481,99 @@ func convertRowsIntoBatch(pool *mpool.MPool, cols []Column, rows [][]any) (*batc
 			for rowIdx, row := range rows {
 				var val int64
 				if row[colIndex] == nil {
-					nsp.Add(uint64(rowIdx))
+					if err = markResultNull(mask, rowIdx, cnt); err != nil {
+						return nil, nil, err
+					}
 				} else {
 					val = row[colIndex].(int64)
 				}
 
-				err := vector.AppendFixed[int64](bat.Vecs[colIndex], val, false, pool)
+				err := vector.AppendFixed[int64](vec, val, false, pool)
+				if err != nil {
+					return nil, nil, err
+				}
+			}
+		case types.T_uint8:
+			for rowIdx, row := range rows {
+				var val uint8
+				if row[colIndex] == nil {
+					if err = markResultNull(mask, rowIdx, cnt); err != nil {
+						return nil, nil, err
+					}
+				} else {
+					unchecked, uerr := getUnsignedRowValue(row[colIndex])
+					if uerr != nil {
+						return nil, nil, uerr
+					}
+					if unchecked > math.MaxUint8 {
+						return nil, nil, moerr.NewInternalErrorNoCtxf("%d can't convert to uint8 type", unchecked)
+					}
+					val = uint8(unchecked)
+				}
+
+				err := vector.AppendFixed[uint8](vec, val, false, pool)
+				if err != nil {
+					return nil, nil, err
+				}
+			}
+		case types.T_uint16:
+			for rowIdx, row := range rows {
+				var val uint16
+				if row[colIndex] == nil {
+					if err = markResultNull(mask, rowIdx, cnt); err != nil {
+						return nil, nil, err
+					}
+				} else {
+					unchecked, uerr := getUnsignedRowValue(row[colIndex])
+					if uerr != nil {
+						return nil, nil, uerr
+					}
+					if unchecked > math.MaxUint16 {
+						return nil, nil, moerr.NewInternalErrorNoCtxf("%d can't convert to uint16 type", unchecked)
+					}
+					val = uint16(unchecked)
+				}
+
+				err := vector.AppendFixed[uint16](vec, val, false, pool)
+				if err != nil {
+					return nil, nil, err
+				}
+			}
+		case types.T_uint32:
+			for rowIdx, row := range rows {
+				var val uint32
+				if row[colIndex] == nil {
+					if err = markResultNull(mask, rowIdx, cnt); err != nil {
+						return nil, nil, err
+					}
+				} else {
+					unchecked, uerr := getUnsignedRowValue(row[colIndex])
+					if uerr != nil {
+						return nil, nil, uerr
+					}
+					if unchecked > math.MaxUint32 {
+						return nil, nil, moerr.NewInternalErrorNoCtxf("%d can't convert to uint32 type", unchecked)
+					}
+					val = uint32(unchecked)
+				}
+
+				err := vector.AppendFixed[uint32](vec, val, false, pool)
+				if err != nil {
+					return nil, nil, err
+				}
+			}
+		case types.T_uint64:
+			for rowIdx, row := range rows {
+				var val uint64
+				if row[colIndex] == nil {
+					if err = markResultNull(mask, rowIdx, cnt); err != nil {
+						return nil, nil, err
+					}
+				} else if val, err = getUnsignedRowValue(row[colIndex]); err != nil {
+					return nil, nil, err
+				}
+
+				err := vector.AppendFixed[uint64](vec, val, false, pool)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -1679,12 +1582,14 @@ func convertRowsIntoBatch(pool *mpool.MPool, cols []Column, rows [][]any) (*batc
 			for rowIdx, row := range rows {
 				var val float64
 				if row[colIndex] == nil {
-					nsp.Add(uint64(rowIdx))
+					if err = markResultNull(mask, rowIdx, cnt); err != nil {
+						return nil, nil, err
+					}
 				} else {
 					val = row[colIndex].(float64)
 				}
 
-				err := vector.AppendFixed[float64](bat.Vecs[colIndex], val, false, pool)
+				err := vector.AppendFixed[float64](vec, val, false, pool)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -1693,12 +1598,14 @@ func convertRowsIntoBatch(pool *mpool.MPool, cols []Column, rows [][]any) (*batc
 			for rowIdx, row := range rows {
 				var val float32
 				if row[colIndex] == nil {
-					nsp.Add(uint64(rowIdx))
+					if err = markResultNull(mask, rowIdx, cnt); err != nil {
+						return nil, nil, err
+					}
 				} else {
 					val = row[colIndex].(float32)
 				}
 
-				err := vector.AppendFixed[float32](bat.Vecs[colIndex], val, false, pool)
+				err := vector.AppendFixed[float32](vec, val, false, pool)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -1707,12 +1614,14 @@ func convertRowsIntoBatch(pool *mpool.MPool, cols []Column, rows [][]any) (*batc
 			for rowIdx, row := range rows {
 				var val types.Date
 				if row[colIndex] == nil {
-					nsp.Add(uint64(rowIdx))
-				} else {
-					val = row[colIndex].(types.Date)
+					if err = markResultNull(mask, rowIdx, cnt); err != nil {
+						return nil, nil, err
+					}
+				} else if val, err = getDateFromRowValue(row[colIndex]); err != nil {
+					return nil, nil, err
 				}
 
-				err := vector.AppendFixed[types.Date](bat.Vecs[colIndex], val, false, pool)
+				err := vector.AppendFixed[types.Date](vec, val, false, pool)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -1721,12 +1630,14 @@ func convertRowsIntoBatch(pool *mpool.MPool, cols []Column, rows [][]any) (*batc
 			for rowIdx, row := range rows {
 				var val types.Time
 				if row[colIndex] == nil {
-					nsp.Add(uint64(rowIdx))
-				} else {
-					val = row[colIndex].(types.Time)
+					if err = markResultNull(mask, rowIdx, cnt); err != nil {
+						return nil, nil, err
+					}
+				} else if val, err = getTimeFromRowValue(row[colIndex], typ.Scale); err != nil {
+					return nil, nil, err
 				}
 
-				err := vector.AppendFixed[types.Time](bat.Vecs[colIndex], val, false, pool)
+				err := vector.AppendFixed[types.Time](vec, val, false, pool)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -1735,12 +1646,14 @@ func convertRowsIntoBatch(pool *mpool.MPool, cols []Column, rows [][]any) (*batc
 			for rowIdx, row := range rows {
 				var val types.Datetime
 				if row[colIndex] == nil {
-					nsp.Add(uint64(rowIdx))
-				} else {
-					val = row[colIndex].(types.Datetime)
+					if err = markResultNull(mask, rowIdx, cnt); err != nil {
+						return nil, nil, err
+					}
+				} else if val, err = getDatetimeFromRowValue(row[colIndex], typ.Scale); err != nil {
+					return nil, nil, err
 				}
 
-				err := vector.AppendFixed[types.Datetime](bat.Vecs[colIndex], val, false, pool)
+				err := vector.AppendFixed[types.Datetime](vec, val, false, pool)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -1749,14 +1662,16 @@ func convertRowsIntoBatch(pool *mpool.MPool, cols []Column, rows [][]any) (*batc
 			for rowIdx, row := range rows {
 				var val types.Timestamp
 				if row[colIndex] == nil {
-					nsp.Add(uint64(rowIdx))
+					if err = markResultNull(mask, rowIdx, cnt); err != nil {
+						return nil, nil, err
+					}
 				} else {
 					timeStampRowVal := row[colIndex]
 					switch v := timeStampRowVal.(type) {
 					case types.Timestamp:
 						val = v
 					case string:
-						val, err = types.ParseTimestamp(time.Local, v, typ.Scale)
+						val, err = types.ParseTimestamp(loc, v, typ.Scale)
 						if err != nil {
 							return nil, nil, err
 						}
@@ -1764,7 +1679,7 @@ func convertRowsIntoBatch(pool *mpool.MPool, cols []Column, rows [][]any) (*batc
 						return nil, nil, moerr.NewInternalErrorNoCtxf("%v can't convert to timestamp type", v)
 					}
 				}
-				err := vector.AppendFixed[types.Timestamp](bat.Vecs[colIndex], val, false, pool)
+				err := vector.AppendFixed[types.Timestamp](vec, val, false, pool)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -1773,12 +1688,14 @@ func convertRowsIntoBatch(pool *mpool.MPool, cols []Column, rows [][]any) (*batc
 			for rowIdx, row := range rows {
 				var val types.Decimal64
 				if row[colIndex] == nil {
-					nsp.Add(uint64(rowIdx))
+					if err = markResultNull(mask, rowIdx, cnt); err != nil {
+						return nil, nil, err
+					}
 				} else if val, err = getDecimal64FromRowValue(row[colIndex], typ); err != nil {
 					return nil, nil, err
 				}
 
-				err := vector.AppendFixed[types.Decimal64](bat.Vecs[colIndex], val, false, pool)
+				err := vector.AppendFixed[types.Decimal64](vec, val, false, pool)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -1787,12 +1704,14 @@ func convertRowsIntoBatch(pool *mpool.MPool, cols []Column, rows [][]any) (*batc
 			for rowIdx, row := range rows {
 				var val types.Decimal128
 				if row[colIndex] == nil {
-					nsp.Add(uint64(rowIdx))
+					if err = markResultNull(mask, rowIdx, cnt); err != nil {
+						return nil, nil, err
+					}
 				} else if val, err = getDecimal128FromRowValue(row[colIndex], typ); err != nil {
 					return nil, nil, err
 				}
 
-				err := vector.AppendFixed[types.Decimal128](bat.Vecs[colIndex], val, false, pool)
+				err := vector.AppendFixed[types.Decimal128](vec, val, false, pool)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -1801,12 +1720,14 @@ func convertRowsIntoBatch(pool *mpool.MPool, cols []Column, rows [][]any) (*batc
 			for rowIdx, row := range rows {
 				var val types.Decimal256
 				if row[colIndex] == nil {
-					nsp.Add(uint64(rowIdx))
+					if err = markResultNull(mask, rowIdx, cnt); err != nil {
+						return nil, nil, err
+					}
 				} else if val, err = getDecimal256FromRowValue(row[colIndex], typ); err != nil {
 					return nil, nil, err
 				}
 
-				err := vector.AppendFixed[types.Decimal256](bat.Vecs[colIndex], val, false, pool)
+				err := vector.AppendFixed[types.Decimal256](vec, val, false, pool)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -1815,12 +1736,14 @@ func convertRowsIntoBatch(pool *mpool.MPool, cols []Column, rows [][]any) (*batc
 			for rowIdx, row := range rows {
 				var val types.Enum
 				if row[colIndex] == nil {
-					nsp.Add(uint64(rowIdx))
+					if err = markResultNull(mask, rowIdx, cnt); err != nil {
+						return nil, nil, err
+					}
 				} else {
 					val = row[colIndex].(types.Enum)
 				}
 
-				err := vector.AppendFixed[types.Enum](bat.Vecs[colIndex], val, false, pool)
+				err := vector.AppendFixed[types.Enum](vec, val, false, pool)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -1828,10 +1751,54 @@ func convertRowsIntoBatch(pool *mpool.MPool, cols []Column, rows [][]any) (*batc
 		default:
 			return nil, nil, moerr.NewInternalErrorNoCtxf("unsupported type %d", typ.Oid)
 		}
-
-		bat.Vecs[colIndex].SetNulls(nsp)
 	}
 	return bat, planColDefs, nil
+}
+
+// markResultNull extends the owned mask through the current word, requiring
+// the same backing capacity as extending to row alone.
+func markResultNull(mask *bitmap.Bitmap, row, rowCount int) error {
+	if int64(row) >= mask.Len() {
+		const rowsPerWord = 64
+		end := row + min(rowCount-row, rowsPerWord-row%rowsPerWord)
+		if err := mask.TryExpandWithSize(end); err != nil {
+			return err
+		}
+	}
+	mask.Add(uint64(row))
+	return nil
+}
+
+// textRowValueBytes renders a hand-built result row value as the exact bytes
+// the client-visible result presents. []byte cells (VARCHAR/VARBINARY engine
+// values) carry their raw bytes, and vector cells render with the same
+// ArrayToString text the protocol shows; other scalar types keep their
+// existing fmt.Sprintf presentation (issue #31535).
+func textRowValueBytes(value any) []byte {
+	switch v := value.(type) {
+	case string:
+		return []byte(v)
+	case []byte:
+		return v
+	case []float32:
+		return []byte(types.ArrayToString[float32](v))
+	case []float64:
+		return []byte(types.ArrayToString[float64](v))
+	case []types.BF16:
+		return []byte(types.ArrayToString[types.BF16](v))
+	case []types.Float16:
+		return []byte(types.ArrayToString[types.Float16](v))
+	case []int8:
+		return []byte(types.ArrayToString[int8](v))
+	case types.BlockScaledValue:
+		text, berr := types.BlockScaledToString(v.Cell)
+		if berr != nil {
+			return []byte(fmt.Sprintf("%v", value))
+		}
+		return []byte(text)
+	default:
+		return []byte(fmt.Sprintf("%v", value))
+	}
 }
 
 func getDecimal64FromRowValue(v any, typ types.Type) (types.Decimal64, error) {
@@ -1873,6 +1840,25 @@ func getDecimal256FromRowValue(v any, typ types.Type) (types.Decimal256, error) 
 	}
 }
 
+// getUnsignedRowValue resolves a hand-built result row value into its exact
+// unsigned integer form. Values that cannot be represented without sign
+// wraparound fail instead of being coerced or truncated: unsigned counts,
+// including values above MaxInt64, must never cross into a signed
+// destination type (issue #31498).
+func getUnsignedRowValue(v any) (uint64, error) {
+	switch val := v.(type) {
+	case uint64:
+		return val, nil
+	case int64:
+		if val < 0 {
+			return 0, moerr.NewInternalErrorNoCtxf("%d can't convert to unsigned type", val)
+		}
+		return uint64(val), nil
+	default:
+		return 0, moerr.NewInternalErrorNoCtxf("%v can't convert to unsigned integer type", v)
+	}
+}
+
 func cleanBatch(pool *mpool.MPool, data ...*batch.Batch) {
 	for _, item := range data {
 		if item != nil {
@@ -1908,25 +1894,54 @@ func mysqlColDef2PlanResultColDef(cols []Column) (*plan.ResultColDef, []types.Ty
 		}
 		switch columnType {
 		case defines.MYSQL_TYPE_VAR_STRING, defines.MYSQL_TYPE_VARCHAR:
-			pType = plan.Type{
-				Id: int32(types.T_varchar),
+			// A VAR_STRING/VARCHAR column carrying the binary charset is a
+			// VARBINARY engine value: its cells hold raw bytes, and the saved
+			// result must keep the binary type instead of coercing them into
+			// text (issue #31535).
+			if mysqlColumn, ok := col.(*MysqlColumn); ok && mysqlColumn.Charset() == charsetBinary {
+				pType = plan.Type{
+					Id: int32(types.T_varbinary),
+				}
+				tType = types.New(types.T_varbinary, types.MaxVarBinaryLen, 0)
+			} else {
+				pType = plan.Type{
+					Id: int32(types.T_varchar),
+				}
+				tType = types.New(types.T_varchar, types.MaxVarcharLen, 0)
 			}
-			tType = types.New(types.T_varchar, types.MaxVarcharLen, 0)
 		case defines.MYSQL_TYPE_TEXT:
 			pType = plan.Type{
 				Id: int32(types.T_text),
 			}
 			tType = types.New(types.T_text, types.MaxVarcharLen, 0)
 		case defines.MYSQL_TYPE_TINY:
-			pType = plan.Type{
-				Id: int32(types.T_int8),
+			// Wire integer columns must round-trip their signedness into the
+			// saved result metadata: an unsigned count published by SHOW COUNT(*)
+			// belongs in an unsigned destination vector, where values above
+			// MaxInt64 survive without truncation (issue #31498).
+			if col.IsSigned() {
+				pType = plan.Type{
+					Id: int32(types.T_int8),
+				}
+				tType = types.New(types.T_int8, 0, 0)
+			} else {
+				pType = plan.Type{
+					Id: int32(types.T_uint8),
+				}
+				tType = types.New(types.T_uint8, 0, 0)
 			}
-			tType = types.New(types.T_int8, 0, 0)
 		case defines.MYSQL_TYPE_SHORT:
-			pType = plan.Type{
-				Id: int32(types.T_int16),
+			if col.IsSigned() {
+				pType = plan.Type{
+					Id: int32(types.T_int16),
+				}
+				tType = types.New(types.T_int16, 0, 0)
+			} else {
+				pType = plan.Type{
+					Id: int32(types.T_uint16),
+				}
+				tType = types.New(types.T_uint16, 0, 0)
 			}
-			tType = types.New(types.T_int16, 0, 0)
 		case defines.MYSQL_TYPE_YEAR:
 			pType = plan.Type{
 				Id:    int32(types.T_year),
@@ -1934,15 +1949,29 @@ func mysqlColDef2PlanResultColDef(cols []Column) (*plan.ResultColDef, []types.Ty
 			}
 			tType = types.T_year.ToType()
 		case defines.MYSQL_TYPE_LONG:
-			pType = plan.Type{
-				Id: int32(types.T_int32),
+			if col.IsSigned() {
+				pType = plan.Type{
+					Id: int32(types.T_int32),
+				}
+				tType = types.New(types.T_int32, 0, 0)
+			} else {
+				pType = plan.Type{
+					Id: int32(types.T_uint32),
+				}
+				tType = types.New(types.T_uint32, 0, 0)
 			}
-			tType = types.New(types.T_int32, 0, 0)
 		case defines.MYSQL_TYPE_LONGLONG:
-			pType = plan.Type{
-				Id: int32(types.T_int64),
+			if col.IsSigned() {
+				pType = plan.Type{
+					Id: int32(types.T_int64),
+				}
+				tType = types.New(types.T_int64, 0, 0)
+			} else {
+				pType = plan.Type{
+					Id: int32(types.T_uint64),
+				}
+				tType = types.New(types.T_uint64, 0, 0)
 			}
-			tType = types.New(types.T_int64, 0, 0)
 		case defines.MYSQL_TYPE_DOUBLE:
 			pType = plan.Type{
 				Id: int32(types.T_float64),
@@ -1959,20 +1988,26 @@ func mysqlColDef2PlanResultColDef(cols []Column) (*plan.ResultColDef, []types.Ty
 			}
 			tType = types.New(types.T_date, 0, 0)
 		case defines.MYSQL_TYPE_TIME:
+			scale := mysqlTemporalColScale(col)
 			pType = plan.Type{
-				Id: int32(types.T_time),
+				Id:    int32(types.T_time),
+				Scale: scale,
 			}
-			tType = types.New(types.T_time, 0, 0)
+			tType = types.New(types.T_time, 0, scale)
 		case defines.MYSQL_TYPE_DATETIME:
+			scale := mysqlTemporalColScale(col)
 			pType = plan.Type{
-				Id: int32(types.T_datetime),
+				Id:    int32(types.T_datetime),
+				Scale: scale,
 			}
-			tType = types.New(types.T_datetime, 0, 0)
+			tType = types.New(types.T_datetime, 0, scale)
 		case defines.MYSQL_TYPE_TIMESTAMP:
+			scale := mysqlTemporalColScale(col)
 			pType = plan.Type{
-				Id: int32(types.T_timestamp),
+				Id:    int32(types.T_timestamp),
+				Scale: scale,
 			}
-			tType = types.New(types.T_timestamp, 0, 0)
+			tType = types.New(types.T_timestamp, 0, scale)
 		case defines.MYSQL_TYPE_ENUM:
 			pType = plan.Type{
 				Id: int32(types.T_enum),
@@ -2001,6 +2036,55 @@ func mysqlColDef2PlanResultColDef(cols []Column) (*plan.ResultColDef, []types.Ty
 }
 
 const mysqlDecimalExtraLength uint32 = 1
+
+// mysqlTemporalColScale returns the fractional-second precision a
+// TIME/DATETIME/TIMESTAMP result column declares, so saved results keep it.
+func mysqlTemporalColScale(col Column) int32 {
+	decimalCol, ok := col.(mysqlDecimalColumn)
+	if !ok {
+		return 0
+	}
+	scale := int32(decimalCol.Decimal())
+	if scale < 0 || scale > 6 {
+		return 0
+	}
+	return scale
+}
+
+// Saved result rows carry temporal values either as MatrixOne values or, for
+// producers that render rows as text (DATA BRANCH DIFF), as strings.
+func getDateFromRowValue(value any) (types.Date, error) {
+	switch v := value.(type) {
+	case types.Date:
+		return v, nil
+	case string:
+		return types.ParseDateCast(v)
+	default:
+		return 0, moerr.NewInternalErrorNoCtxf("%v can't convert to date type", v)
+	}
+}
+
+func getTimeFromRowValue(value any, scale int32) (types.Time, error) {
+	switch v := value.(type) {
+	case types.Time:
+		return v, nil
+	case string:
+		return types.ParseTime(v, scale)
+	default:
+		return 0, moerr.NewInternalErrorNoCtxf("%v can't convert to time type", v)
+	}
+}
+
+func getDatetimeFromRowValue(value any, scale int32) (types.Datetime, error) {
+	switch v := value.(type) {
+	case types.Datetime:
+		return v, nil
+	case string:
+		return types.ParseDatetime(v, scale)
+	default:
+		return 0, moerr.NewInternalErrorNoCtxf("%v can't convert to datetime type", v)
+	}
+}
 
 type mysqlDecimalColumn interface {
 	Column
@@ -2064,6 +2148,28 @@ func mysqlDecimalDisplayLength(precision, scale int32, signed bool) uint32 {
 		return 1
 	}
 	return length
+}
+
+// padZerofillDecimalText left-pads the integer part of a formatted DECIMAL
+// cell with zeros to intDigits, matching MySQL's ZEROFILL rendering
+// (field.cc pads the pre-point digits when the column is declared ZEROFILL).
+// Callers gate on the result column's ZEROFILL flag, so derived expressions
+// (mask zero) and plain decimals always pass intDigits 0. NULLs are handled
+// by every caller before this point. Empty or negative text passes through
+// unchanged: the unsigned domain admission already keeps attributed values
+// non-negative, and a defensive pass-through can never corrupt such cells.
+func padZerofillDecimalText(text string, intDigits int) string {
+	if intDigits <= 0 || len(text) == 0 || text[0] == '-' {
+		return text
+	}
+	intLen := len(text)
+	if dot := strings.IndexByte(text, '.'); dot >= 0 {
+		intLen = dot
+	}
+	if intLen >= intDigits {
+		return text
+	}
+	return strings.Repeat("0", intDigits-intLen) + text
 }
 
 func mysqlDecimalType(precision, scale int32) types.Type {
@@ -2221,8 +2327,9 @@ func setMysqlColumnTypeMetadata(col *MysqlColumn, typ types.Type) {
 	}
 	// MySQL uses 0x1f (DECIMAL_NOT_SPECIFIED) for FLOAT and DOUBLE
 	// without an explicit display scale. Clients use this metadata when
-	// converting binary floating-point results to text.
-	if (typ.Oid == types.T_float32 || typ.Oid == types.T_float64) &&
+	// converting binary floating-point results to text. bf16, float16,
+	// float8 and float4 are sent as FLOAT.
+	if (typ.Oid == types.T_float32 || typ.Oid == types.T_float64 || typ.Oid.IsLowPrecisionFloat()) &&
 		(typ.Scale < 0 || typ.Width == 0 && typ.Scale == 0) {
 		col.SetDecimal(mysqlDecimalNotSpecified)
 		return
@@ -2333,8 +2440,13 @@ type UserInput struct {
 	sameStatementAuthorization bool
 	preparePlan                *plan.Plan // binary protocol execute
 	sqlSourceType              []string
-	isRestore                  bool
-	isBinaryProtExecute        bool
+	// Fragments belong only to this input's successful scheduling parse. They
+	// can be reused by statement recording while the SQL and parser mode match.
+	recordFragments     []mysql.SQLFragment
+	recordSQL           string
+	recordSQLMode       string
+	isRestore           bool
+	isBinaryProtExecute bool
 	// preparedDefaultDatabase is captured from COM_STMT_EXECUTE before txn
 	// admission; binary execution passes the inner AST rather than tree.Execute.
 	preparedDefaultDatabase string
@@ -2366,6 +2478,21 @@ type UserInput struct {
 
 func (ui *UserInput) getSql() string {
 	return ui.sql
+}
+
+func (ui *UserInput) clearRecordFragments() {
+	ui.recordFragments = nil
+	ui.recordSQL = ""
+	ui.recordSQLMode = ""
+}
+
+func (ui *UserInput) setRecordFragments(fragments []mysql.SQLFragment, sqlMode string) {
+	if fragments == nil {
+		return
+	}
+	ui.recordFragments = fragments
+	ui.recordSQL = ui.sql
+	ui.recordSQLMode = sqlMode
 }
 
 func (ui *UserInput) genHash() {
@@ -2419,7 +2546,7 @@ func (ui *UserInput) isInternalSQLSource(ses FeSession) bool {
 	tenant := ses.GetTenantInfo()
 	internal := ui.isInternal() || tenant == nil || strings.HasPrefix(ui.getSql(), cmdFieldListSql)
 	if tenant != nil {
-		special, _, _ := isSpecialUser(tenant.GetUser())
+		special := authenticatedSpecialUser(tenant)
 		internal = internal || special || tenant.GetTenant() == sysAccountName && tenant.GetUser() == "internal"
 	}
 	return internal
@@ -2816,8 +2943,28 @@ func colDef2MysqlColumn(ctx context.Context, col *plan.ColDef) (*MysqlColumn, er
 	if err != nil {
 		return nil, err
 	}
+	// Result columns of an attributed DECIMAL carry the catalog numeric
+	// attribute mask in the plan type (#30940). The UNSIGNED flag must be
+	// installed before setMysqlColumnTypeInfo so the DECIMAL display length
+	// follows MySQL's unsigned form (mysqlDecimalDisplayLength signed=false);
+	// ZEROFILL additionally sets the protocol flag and the render pad digits.
+	// Derived expressions carry mask zero and keep the plain signed metadata.
+	if mask := col.Typ.GetNumericAttributes(); mask != 0 && typ.IsDecimal() {
+		c.SetSigned(false)
+		if mask&types.NumericAttributeZerofill != 0 {
+			c.SetFlag(c.Flag() | uint16(defines.ZEROFILL_FLAG))
+			if digits := typ.Width - typ.Scale; digits > 0 {
+				c.zerofillPadIntDigits = digits
+			}
+		}
+	}
 	if err = setMysqlColumnTypeInfo(ctx, typ, c); err != nil {
 		return nil, err
+	}
+	if col.EnumSetResultType != nil && typ.Oid.IsMySQLString() {
+		if err = setEnumSetResultMetadata(ctx, col.EnumSetResultType, typ.Charset, c); err != nil {
+			return nil, err
+		}
 	}
 	if typ.Oid == types.T_blob && typ.Width == 0 && col.OriginTblName != "" {
 		// A directly selected table BLOB has MySQL's regular BLOB capacity.
@@ -2826,6 +2973,11 @@ func colDef2MysqlColumn(ctx context.Context, col *plan.ColDef) (*MysqlColumn, er
 		c.SetLength(math.MaxUint16)
 	}
 	setColFlag(c, col)
+	if presentation := col.IntegerResultPresentation; presentation != nil && (typ.Oid == types.T_int64 || typ.Oid == types.T_uint64) {
+		c.SetLength(presentation.DisplayLength)
+		c.SetDecimal(0)
+	}
+
 	// MySQL represents predicate results as numeric 0/1 values. Keep native
 	// BOOLEAN columns on the dedicated BOOL path, but advertise a computed BOOL
 	// result as a regular TINYINT so JDBC clients do not reinterpret the
@@ -2912,70 +3064,6 @@ func accountNameIsLegal(name string) bool {
 	}
 	return isLegal(name, createAccountSqls)
 }
-
-/*
-dbNameIsLegal checks the database name legal or not.
-rule:
-
-	if create database name or create database `name` can succeed,
-	it is legal.
-
-	it means all most all string can be legal.
-*/
-func dbNameIsLegal(name string) bool {
-	name = strings.TrimSpace(name)
-	if hasSpecialChars(name) {
-		return false
-	}
-	if name == cdc.CDCPitrGranularity_All {
-		return true
-	}
-
-	createDBSqls := []string{
-		"create database " + name,
-		"create database `" + name + "`",
-	}
-	return isLegal(name, createDBSqls)
-}
-
-/*
-tableNameIsLegal checks the table name legal or not.
-rule:
-
-	if create table name or create table `name` can succeed,
-	it is legal.
-
-	it means all most all string can be legal.
-*/
-func tableNameIsLegal(name string) bool {
-	name = strings.TrimSpace(name)
-	if hasSpecialChars(name) {
-		return false
-	}
-	if name == cdc.CDCPitrGranularity_All {
-		return true
-	}
-
-	createTableSqls := []string{
-		"create table " + name + "(a int)",
-		"create table `" + name + "`(a int)",
-	}
-	return isLegal(name, createTableSqls)
-}
-
-//func tableNameIsRegexpr(s string) bool {
-//	if len(s) < 2 {
-//		return false
-//	}
-//	if strings.HasPrefix(s, "/") && strings.HasSuffix(s, "/") {
-//		_, err := regexp.Compile(s)
-//		if err != nil {
-//			return false
-//		}
-//		return true
-//	}
-//	return false
-//}
 
 // replaceStr replaces s[start:end] by s2
 func replaceStr(s string, start, end int, s2 string) string {

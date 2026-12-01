@@ -116,12 +116,10 @@ func TestAggArgumentArenaGrowthFailureIsTransactional(t *testing.T) {
 	account, err := registry.Open(128 << 10)
 	require.NoError(t, err)
 	allocation, err := NewAllocationAccount(account, 1, AllocationAccountSites{
-		VectorData:     1,
-		VectorArea:     2,
-		VectorNulls:    3,
-		VectorGrouping: 4,
-		ArgumentCount:  5,
-		ArgumentArena:  6,
+		VectorData:    1,
+		VectorArea:    2,
+		ArgumentCount: 5,
+		ArgumentArena: 6,
 	})
 	require.NoError(t, err)
 
@@ -170,7 +168,7 @@ func TestVectorsUnmarshalFromReader(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, exec.GroupGrow(2))
 
-	v := vector.NewVec(param)
+	v := vector.NewVec(param, mp)
 	require.NoError(t, vector.AppendFixed(v, float64(1), false, mp))
 	require.NoError(t, vector.AppendFixed(v, float64(3), false, mp))
 	require.NoError(t, exec.Fill(0, 0, []*vector.Vector{v}))
@@ -238,7 +236,7 @@ func TestAggExecUnmarshalReplacesExistingState(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, results, 2)
 		for _, result := range results {
-			result.Free(mp)
+			result.Free(result.MPool())
 		}
 	})
 }
@@ -261,7 +259,7 @@ func TestAggExecSpillDecodeUsesExactSourceCapacity(t *testing.T) {
 	require.NoError(t, source.GroupGrow(2))
 	var encoded bytes.Buffer
 	require.NoError(t, source.SaveSpillIntermediateRows(
-		0, []int32{0, 1}, &encoded))
+		0, []int64{0, 1}, &encoded))
 	source.Free()
 
 	target := newExec()
@@ -279,9 +277,53 @@ func TestAggExecSpillDecodeUsesExactSourceCapacity(t *testing.T) {
 	results, err := destination.Flush()
 	require.NoError(t, err)
 	require.Equal(t, []int64{0, 0}, vector.MustFixedColNoTypeCheck[int64](results[0]))
-	results[0].Free(mp)
+	results[0].Free(results[0].MPool())
 	destination.Free()
 	target.Free()
+
+	t.Run("fixed-max-plain", func(t *testing.T) {
+		f := newFixedMetadataPreflightFixture(t, AggIdOfMax, types.T_float64.ToType())
+		input := vector.NewVec(types.T_float64.ToType(), f.mp)
+		t.Cleanup(func() { input.Free(f.mp) })
+		require.NoError(t, vector.AppendFixedList(input, []float64{7, 4, 0, 9}, []bool{false, false, true, false}, f.mp))
+		require.NoError(t, f.exec.GroupGrow(3))
+		groups := []uint64{1, 1, 2, 3}
+		require.NoError(t, f.exec.PreflightBatchFill(0, groups, []*vector.Vector{input}))
+		require.NoError(t, f.exec.BatchFill(0, groups, []*vector.Vector{input}))
+		var encoded bytes.Buffer
+		require.NoError(t, f.exec.(SpillStateCodec).SaveSpillIntermediateRows(0, []int64{0, 1, 2}, &encoded))
+		decoded := makeMinMaxExec(f.mp, AggIdOfMax, false, types.T_float64.ToType())
+		t.Cleanup(func() {
+			if decoded != nil {
+				decoded.Free()
+			}
+		})
+		require.NoError(t, decoded.(SpillStateCodec).UnmarshalSpillFromReader(bytes.NewReader(encoded.Bytes()), f.mp))
+		decodedState := decoded.(aggregateBaseCarrier).aggregateBase().state[0].vecs[0]
+		require.Equal(t, 3, decodedState.Capacity())
+		require.Equal(t, float64(7), vector.GetFixedAtNoTypeCheck[float64](decodedState, 0))
+		require.Equal(t, float64(9), vector.GetFixedAtNoTypeCheck[float64](decodedState, 2))
+		require.True(t, decodedState.IsNull(1))
+		var before, after bytes.Buffer
+		require.NoError(t, decoded.(SpillStateCodec).SaveSpillIntermediateRows(0, []int64{0, 1, 2}, &before))
+		merged := makeMinMaxExec(f.mp, AggIdOfMax, false, types.T_float64.ToType())
+		t.Cleanup(func() { merged.Free() })
+		require.NoError(t, merged.GroupGrow(3))
+		require.NoError(t, merged.BatchMerge(decoded, 0, []uint64{1, 2, 3}))
+		require.NoError(t, decoded.(SpillStateCodec).SaveSpillIntermediateRows(0, []int64{0, 1, 2}, &after))
+		require.Equal(t, before.Bytes(), after.Bytes(), "merge source must remain immutable")
+		decoded.Free()
+		decoded = nil // consumer owns its result after the compact source is freed
+		results, err := merged.Flush()
+		require.NoError(t, err)
+		require.Len(t, results, 1)
+		t.Cleanup(func() { results[0].Free(results[0].MPool()) })
+		require.Equal(t, float64(7), vector.GetFixedAtNoTypeCheck[float64](results[0], 0))
+		require.Equal(t, float64(9), vector.GetFixedAtNoTypeCheck[float64](results[0], 2))
+		for row := range 3 {
+			require.Equal(t, row == 1, results[0].IsNull(uint64(row)))
+		}
+	})
 }
 
 func TestAggExecSpillDecodeReusesLargeSmallLargeCapacity(t *testing.T) {
@@ -298,9 +340,9 @@ func TestAggExecSpillDecodeReusesLargeSmallLargeCapacity(t *testing.T) {
 	encode := func(rows int) []byte {
 		source := newExec()
 		require.NoError(t, source.GroupGrow(rows))
-		selected := make([]int32, rows)
+		selected := make([]int64, rows)
 		for i := range selected {
-			selected[i] = int32(i)
+			selected[i] = int64(i)
 		}
 		var encoded bytes.Buffer
 		require.NoError(t, source.SaveSpillIntermediateRows(
@@ -341,7 +383,7 @@ func TestAggExecSpillRejectsSelectionBeyondStateRows(t *testing.T) {
 
 	var encoded bytes.Buffer
 	err := exec.SaveSpillIntermediateRows(
-		0, []int32{1}, &encoded)
+		0, []int64{1}, &encoded)
 	require.ErrorContains(t, err, "spill row 1 exceeds state row count 1")
 
 	exec.Free()
@@ -484,7 +526,7 @@ func TestAggStateReadRejectsInconsistentAndTruncatedState(t *testing.T) {
 
 	t.Run("vector row count", func(t *testing.T) {
 		info := aggInfo{stateTypes: []types.Type{types.T_int64.ToType()}}
-		source := vector.NewVec(types.T_int64.ToType())
+		source := vector.NewVec(types.T_int64.ToType(), mp)
 		require.NoError(t, vector.AppendFixedList(source, []int64{1, 2}, nil, mp))
 		var encoded bytes.Buffer
 		require.NoError(t, types.WriteInt32(&encoded, 1))
@@ -632,50 +674,4 @@ func TestAggStateInitSaveArgCleanup(t *testing.T) {
 		require.NotNil(t, ag.vecs)
 		ag.free(mp)
 	})
-}
-
-func TestGroupGrowReturnsPrepareParamSidecarOOM(t *testing.T) {
-	const poolCapacity = int64(1024 * 1024)
-	mp, err := mpool.NewMPool("group-grow-prepare-param", poolCapacity, mpool.NoFixed)
-	require.NoError(t, err)
-
-	input := vector.NewVec(types.T_int64.ToType())
-	exec := makeMinMaxExec(mp, AggIdOfMin, true, types.T_int64.ToType())
-	var filler []byte
-	defer func() {
-		if filler != nil {
-			mp.Free(filler)
-		}
-		input.Free(mp)
-		exec.Free()
-		require.Zero(t, mp.CurrNB())
-		mpool.DeleteMPool(mp)
-	}()
-
-	require.NoError(t, exec.GroupGrow(2))
-	require.NoError(t, vector.AppendFixedList(input, []int64{1, 2}, nil, mp))
-	require.NoError(t, input.SetPrepareParamKindsWithMP([]vector.PrepareParamKind{
-		vector.PrepareParamInteger,
-		vector.PrepareParamFloat,
-	}, mp))
-	require.NoError(t, exec.BatchFill(0, []uint64{1, 2}, []*vector.Vector{input}))
-
-	remaining := poolCapacity - mp.CurrNB()
-	require.Greater(t, remaining, int64(1))
-	filler, err = mp.Alloc(int(remaining-1), true)
-	require.NoError(t, err)
-
-	var growErr error
-	require.NotPanics(t, func() {
-		growErr = exec.GroupGrow(1)
-	})
-	require.Error(t, growErr)
-	require.Equal(t, 2, exec.(*minMaxExecFixed[int64]).GetNumGroups())
-
-	// Capacity-only work retained by the failed attempt is reusable; removing
-	// the pressure lets the same logical grow complete exactly once.
-	mp.Free(filler)
-	filler = nil
-	require.NoError(t, exec.GroupGrow(1))
-	require.Equal(t, 3, exec.(*minMaxExecFixed[int64]).GetNumGroups())
 }

@@ -15,12 +15,14 @@
 package function
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
@@ -186,7 +188,7 @@ func TestBuiltInInternalCharMetadataUsesEncodedWidth(t *testing.T) {
 
 	for _, test := range []struct {
 		name   string
-		fn     func([]*vector.Vector, vector.FunctionResultWrapper, *process.Process, int, *FunctionSelectList) error
+		fn     func([]*vector.Vector, vector.FunctionResultWrapper, *process.Process, int) error
 		values []int64
 	}{
 		{
@@ -247,6 +249,10 @@ func TestBuiltInInternalNumericPrecisionUsesMySQLDigits(t *testing.T) {
 		types.New(types.T_float64, 25, -1),
 		types.New(types.T_float64, 18, 6),
 		types.New(types.T_decimal128, 20, 6),
+		types.T_bf16.ToType(),
+		types.T_float16.ToType(),
+		types.T_float8.ToType(),
+		types.T_float4.ToType(),
 		types.T_year.ToType(),
 		types.T_date.ToType(),
 		types.T_varchar.ToType(),
@@ -266,8 +272,9 @@ func TestBuiltInInternalNumericPrecisionUsesMySQLDigits(t *testing.T) {
 		NewFunctionTestResult(
 			types.T_int64.ToType(),
 			false,
-			[]int64{3, 3, 5, 5, 10, 10, 7, 7, 19, 20, 5, 1, 12, 12, 8, 22, 22, 18, 20, 0, 0, 0},
-			[]bool{false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, true, true, true},
+			// bf16/float16/float8/float4: the significand bits
+			[]int64{3, 3, 5, 5, 10, 10, 7, 7, 19, 20, 5, 1, 12, 12, 8, 22, 22, 18, 20, 8, 11, 4, 2, 0, 0, 0},
+			[]bool{false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, true, true, true},
 		),
 		builtInInternalNumericPrecision,
 	)
@@ -399,10 +406,10 @@ func TestBuiltInNameConst(t *testing.T) {
 	valueVec := vector.NewConstNull(types.T_int64.ToType(), 3, proc.Mp())
 	result := vector.NewFunctionResultWrapper(types.T_int64.ToType(), proc.Mp())
 	require.NoError(t, result.PreExtendAndReset(3))
-	require.NoError(t, builtInNameConst([]*vector.Vector{nameVec, valueVec}, result, proc, 3, nil))
-	require.True(t, nulls.Contains(result.GetResultVector().GetNulls(), 0))
-	require.True(t, nulls.Contains(result.GetResultVector().GetNulls(), 1))
-	require.True(t, nulls.Contains(result.GetResultVector().GetNulls(), 2))
+	require.NoError(t, builtInNameConst([]*vector.Vector{nameVec, valueVec}, result, proc, 3))
+	require.True(t, result.GetResultVector().GetNulls().Contains(0))
+	require.True(t, result.GetResultVector().GetNulls().Contains(1))
+	require.True(t, result.GetResultVector().GetNulls().Contains(2))
 }
 
 func Test_BuiltIn_Rpad(t *testing.T) {
@@ -1139,7 +1146,7 @@ func TestBuiltInConvertUsingCodecCancellation(t *testing.T) {
 	proc.Ctx = ctx
 	cancel()
 	// A cancellation is an error, not CONVERT's successful invalid-byte NULL.
-	require.ErrorIs(t, fc.fn(fc.parameters, fc.result, proc, fc.fnLength, nil), context.Canceled)
+	require.ErrorIs(t, fc.fn(fc.parameters, fc.result, proc, fc.fnLength), context.Canceled)
 	require.Zero(t, fc.result.GetResultVector().Length())
 }
 
@@ -1172,7 +1179,7 @@ func TestBuiltInConvertUsingBatchPublication(t *testing.T) {
 			require.NoError(t, fc.result.PreExtendAndReset(fc.fnLength))
 			ctx := &convertCancelAtPublication{Context: proc.Ctx}
 			proc.Ctx = ctx
-			require.ErrorIs(t, fc.fn(fc.parameters, fc.result, proc, fc.fnLength, nil), context.Canceled)
+			require.ErrorIs(t, fc.fn(fc.parameters, fc.result, proc, fc.fnLength), context.Canceled)
 			// Values are staged, not a successful result: publication must fail.
 			require.Equal(t, 128, fc.result.GetResultVector().Length())
 			require.Equal(t, 2, ctx.checks)
@@ -1260,7 +1267,7 @@ func TestBuiltInConvertUsingRejectsDisabledCharsets(t *testing.T) {
 			defer parameter.Free(fc.proc.Mp())
 		}
 		require.NoError(t, fc.result.PreExtendAndReset(fc.fnLength))
-		require.ErrorContains(t, fc.fn(fc.parameters, fc.result, fc.proc, fc.fnLength, nil), "unsupported character set")
+		require.ErrorContains(t, fc.fn(fc.parameters, fc.result, fc.proc, fc.fnLength), "unsupported character set")
 	}
 	for _, charset := range []string{"utf8", "utf8mb3", "utf8mb4"} {
 		fc := NewFunctionTestCase(proc, []FunctionTestInput{
@@ -1297,64 +1304,6 @@ func TestBuiltInConvertUsingCharsetConstArgs(t *testing.T) {
 	require.True(t, s, info)
 }
 
-func TestBuiltInConvertUsingCharsetSelectList(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	invalidUTF8 := string([]byte{0xff})
-	fcTC := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{"ok", invalidUTF8, invalidUTF8},
-				[]bool{false, false, false}),
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{"utf8mb4", "utf8mb4", "utf8mb4"},
-				[]bool{false, false, false}),
-		},
-		NewFunctionTestResult(types.T_varchar.ToType(), false, nil, nil),
-		builtInConvertUsingCharset)
-	defer fcTC.Free()
-	require.NoError(t, fcTC.result.PreExtendAndReset(fcTC.fnLength))
-
-	selectList := &FunctionSelectList{
-		AnyNull:    true,
-		SelectList: []bool{true, false, true},
-	}
-	require.NoError(t, fcTC.fn(fcTC.parameters, fcTC.result, fcTC.proc, fcTC.fnLength, selectList))
-
-	resultVec := fcTC.result.GetResultVector()
-	strParam := vector.GenerateFunctionStrParameter(resultVec)
-	value, isNull := strParam.GetStrValue(0)
-	require.False(t, isNull)
-	require.Equal(t, "ok", string(value))
-	require.True(t, resultVec.GetNulls().Contains(1))
-	require.True(t, resultVec.GetNulls().Contains(2))
-}
-
-func TestBuiltInConvertUsingCharsetIgnoreAllRows(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	fcTC := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{"a", "b", "c"},
-				[]bool{false, false, false}),
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{"utf8mb4", "utf8mb4", "utf8mb4"},
-				[]bool{false, false, false}),
-		},
-		NewFunctionTestResult(types.T_varchar.ToType(), false, nil, nil),
-		builtInConvertUsingCharset)
-	defer fcTC.Free()
-	require.NoError(t, fcTC.result.PreExtendAndReset(fcTC.fnLength))
-
-	selectList := &FunctionSelectList{AllNull: true}
-	require.NoError(t, fcTC.fn(fcTC.parameters, fcTC.result, fcTC.proc, fcTC.fnLength, selectList))
-
-	resultVec := fcTC.result.GetResultVector()
-	require.Equal(t, fcTC.fnLength, resultVec.Length())
-	require.True(t, resultVec.GetNulls().Contains(0))
-	require.True(t, resultVec.GetNulls().Contains(1))
-	require.True(t, resultVec.GetNulls().Contains(2))
-}
-
 func Test_MakeIntervalParamInvalid(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	_, err := makeIntervalParam(newVectorByType(proc.Mp(), types.T_bool.ToType(), []bool{true}, nil))
@@ -1370,7 +1319,7 @@ func nullsFromBools(nullList []bool) *nulls.Nulls {
 	if len(nullList) == 0 {
 		return nil
 	}
-	nsp := nulls.NewWithSize(len(nullList))
+	nsp := mustNullsOK(nulls.NewWithSize(len(nullList), bitmapTestMP))
 	for i, isNull := range nullList {
 		if isNull {
 			nsp.Set(uint64(i))
@@ -1440,20 +1389,25 @@ func Test_BuiltIn_MoShowVisibleBinArrayMetadata(t *testing.T) {
 }
 
 func Test_BuiltIn_MoShowVisibleBinEnumAndSetPayload(t *testing.T) {
-	proc := testutil.NewProcess(t)
+	proc := newMemoryFunctionTestProcess(t)
+	t.Cleanup(func() { proc.Free(); require.Zero(t, proc.Mp().CurrNB()) })
 	for _, tc := range []struct {
-		oid  types.T
-		want string
+		oid              types.T
+		definition, want string
+		wantNull         bool
 	}{
-		{types.T_enum, `enum('UP','Down word','O''Brien','Back\\slash','Back\\''quote')`},
-		{types.T_uint64, `set('UP','Down word','O''Brien','Back\\slash','Back\\''quote')`},
+		{types.T_enum, `UP,Down word,O'Brien,Back\slash,Back\'quote`, `enum('UP','Down word','O''Brien','Back\\slash','Back\\''quote')`, false},
+		{types.T_uint64, `UP,Down word,O'Brien,Back\slash,Back\'quote`, `set('UP','Down word','O''Brien','Back\\slash','Back\\''quote')`, false},
+		{types.T_uint64, "", "", true},
+		{types.T_uint64, ",", "set('')", false},
+		{types.T_enum, "", "enum('')", false},
 	} {
 		encoded, err := types.Encode(&types.Type{Oid: tc.oid})
 		require.NoError(t, err)
 		testCase := NewFunctionTestCase(proc, []FunctionTestInput{
 			NewFunctionTestInput(types.T_varchar.ToType(), []string{string(encoded)}, nil),
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{`UP,Down word,O'Brien,Back\slash,Back\'quote`}, nil),
-		}, NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.want}, nil), builtInMoShowVisibleBinEnum)
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.definition}, nil),
+		}, NewFunctionTestResult(types.T_varchar.ToType(), false, []string{tc.want}, []bool{tc.wantNull}), builtInMoShowVisibleBinEnum)
 		succeed, info := testCase.RunAndFree()
 		require.True(t, succeed, info)
 	}
@@ -1689,7 +1643,7 @@ func TestPadRejectsAccountedAllocationBeforeBuildingResult(t *testing.T) {
 
 func TestPadAndInsertSizingMatchesRuntimePaths(t *testing.T) {
 	invalid := string([]byte{0xff})
-	size, null := padResultByteLength(invalid, 1, invalid, int64(types.MaxBlobLen))
+	size, null := padResultByteLengthWithCharacterWidth(invalid, 1, invalid, int64(types.MaxBlobLen), utf8.UTFMax)
 	require.False(t, null)
 	require.Equal(t, 1, size, "the exact-source path preserves invalid UTF-8 bytes")
 
@@ -1753,7 +1707,7 @@ func TestTextResultCapacityUsesResultDomain(t *testing.T) {
 	ok, info = multibyteRepeat.RunAndFree()
 	require.True(t, ok, info)
 
-	for name, fn := range map[string]func([]*vector.Vector, vector.FunctionResultWrapper, *process.Process, int, *FunctionSelectList) error{
+	for name, fn := range map[string]func([]*vector.Vector, vector.FunctionResultWrapper, *process.Process, int) error{
 		"lower": builtInToLower,
 		"upper": builtInToUpper,
 	} {
@@ -1999,8 +1953,8 @@ func TestSerialAndSerialFullEncodeNonNullRowsIdentically(t *testing.T) {
 	defer serialOp.Close()
 	serialFullOp := newOpSerial()
 	defer serialFullOp.Close()
-	require.NoError(t, serialOp.BuiltInSerial(parameters, serialResult, proc, 3, nil))
-	require.NoError(t, serialFullOp.BuiltInSerialFull(parameters, serialFullResult, proc, 3, nil))
+	require.NoError(t, serialOp.BuiltInSerial(parameters, serialResult, proc, 3))
+	require.NoError(t, serialFullOp.BuiltInSerialFull(parameters, serialFullResult, proc, 3))
 
 	for row := 0; row < 3; row++ {
 		require.False(t, serialResult.GetResultVector().IsNull(uint64(row)))
@@ -2024,7 +1978,7 @@ func TestSerialFullUnicodeKeepsOriginalValue(t *testing.T) {
 	require.NoError(t, result.PreExtendAndReset(1))
 	op := newOpSerial()
 	defer op.Close()
-	require.NoError(t, op.BuiltInSerialFull([]*vector.Vector{input}, result, proc, 1, nil))
+	require.NoError(t, op.BuiltInSerialFull([]*vector.Vector{input}, result, proc, 1))
 
 	tuple, err := types.Unpack(result.GetResultVector().GetBytesAt(0))
 	require.NoError(t, err)
@@ -2043,7 +1997,7 @@ func TestSerialUnicodeKeepsOriginalValue(t *testing.T) {
 	require.NoError(t, result.PreExtendAndReset(1))
 	op := newOpSerial()
 	defer op.Close()
-	require.NoError(t, op.BuiltInSerial([]*vector.Vector{input}, result, proc, 1, nil))
+	require.NoError(t, op.BuiltInSerial([]*vector.Vector{input}, result, proc, 1))
 
 	tuple, err := types.Unpack(result.GetResultVector().GetBytesAt(0))
 	require.NoError(t, err)
@@ -2062,7 +2016,7 @@ func TestPhysicalSerialUsesUnicodeComparisonKeys(t *testing.T) {
 	require.NoError(t, physicalResult.PreExtendAndReset(1))
 	op := newOpSerial()
 	defer op.Close()
-	require.NoError(t, op.BuiltInPhysicalSerial([]*vector.Vector{input}, physicalResult, proc, 1, nil))
+	require.NoError(t, op.BuiltInPhysicalSerial([]*vector.Vector{input}, physicalResult, proc, 1))
 	tuple, err := types.Unpack(physicalResult.GetResultVector().GetBytesAt(0))
 	require.NoError(t, err)
 	require.Equal(t, []byte(types.CollationKeyOrOriginal(unicodeType.Charset, []byte("b"))), tuple[0])
@@ -2070,7 +2024,7 @@ func TestPhysicalSerialUsesUnicodeComparisonKeys(t *testing.T) {
 	keyResult := vector.NewFunctionResultWrapper(types.T_varchar.ToType(), proc.Mp())
 	defer keyResult.Free()
 	require.NoError(t, keyResult.PreExtendAndReset(1))
-	require.NoError(t, BuiltInPhysicalCollationKey([]*vector.Vector{input}, keyResult, proc, 1, nil))
+	require.NoError(t, BuiltInPhysicalCollationKey([]*vector.Vector{input}, keyResult, proc, 1))
 	require.Equal(t, types.CollationKeyOrOriginal(unicodeType.Charset, []byte("b")), keyResult.GetResultVector().GetBytesAt(0))
 }
 
@@ -2088,7 +2042,7 @@ func TestPhysicalSerialRejectsOutOfRepertoireValues(t *testing.T) {
 	require.NoError(t, result.PreExtendAndReset(1))
 	op := newOpSerial()
 	defer op.Close()
-	err := op.BuiltInPhysicalSerialFull([]*vector.Vector{input}, result, proc, 1, nil)
+	err := op.BuiltInPhysicalSerialFull([]*vector.Vector{input}, result, proc, 1)
 	require.ErrorIs(t, err, collation.ErrRepertoire)
 }
 
@@ -2462,7 +2416,7 @@ func TestSerialExtractNegativeIndexReturnsError(t *testing.T) {
 			}, NewFunctionTestResult(tc.result, true, nil, nil), builtInSerialExtract)
 			defer fc.Free()
 			require.NoError(t, fc.result.PreExtendAndReset(fc.fnLength))
-			err := fc.fn(fc.parameters, fc.result, proc, fc.fnLength, nil)
+			err := fc.fn(fc.parameters, fc.result, proc, fc.fnLength)
 			require.ErrorContains(t, err, "index out of range")
 		})
 	}
@@ -2680,6 +2634,64 @@ func TestSerialExtractUUID(t *testing.T) {
 	}
 }
 
+func TestSerialExtractBlockScaledCell(t *testing.T) {
+	cell8, err := types.AppendBlockScaled(nil, types.BlockScaledMXFP8, []float32{1, -2, 3})
+	require.NoError(t, err)
+	cell4, err := types.AppendBlockScaled(nil, types.BlockScaledNVFP4, []float32{1, -2, 3})
+	require.NoError(t, err)
+	nanScale := bytes.Clone(cell8)
+	nanScale[types.BlockScaledHeaderSize] = 0xff
+	pack := func(b []byte) string {
+		ps := types.NewPacker()
+		defer ps.Close()
+		ps.EncodeStringType(b)
+		return string(ps.Bytes())
+	}
+	vecf8 := func(dim int32) types.Type { return types.New(types.T_array_float8, dim, 0) }
+	vecf4 := func(dim int32) types.Type { return types.New(types.T_array_float4, dim, 0) }
+	run := func(t *testing.T, typ types.Type, element []byte, constant bool, wantErr string) {
+		proc := testutil.NewProcess(t)
+		packed := vecBlockVector(t, proc, types.T_varchar.ToType())
+		require.NoError(t, vector.AppendBytes(packed, []byte(pack(element)), false, proc.Mp()))
+		index := vecBlockVector(t, proc, types.T_int64.ToType())
+		require.NoError(t, vector.AppendFixed(index, int64(0), false, proc.Mp()))
+		if constant {
+			index.SetClass(vector.CONSTANT)
+		}
+		target := vector.NewConstNull(typ, 1, proc.Mp())
+		t.Cleanup(func() { target.Free(proc.Mp()) })
+		got, err := runVecBlockFn(t, proc, builtInSerialExtract, typ, packed, index, target)
+		if wantErr != "" {
+			require.ErrorContains(t, err, wantErr)
+			return
+		}
+		require.NoError(t, err)
+		require.Equal(t, element, got.GetBytesAt(0))
+	}
+	for _, tc := range []struct {
+		name    string
+		typ     types.Type
+		element []byte
+		wantErr string
+	}{
+		{"vecf8 cell", vecf8(3), cell8, ""},
+		{"vecf4 cell", vecf4(3), cell4, ""},
+		{"undeclared dimension", vecf8(types.MaxArrayDimension), cell8, ""},
+		{"plain string", vecf8(1), []byte("x"), "too short"},
+		{"string of cell length", vecf8(1), bytes.Repeat([]byte("a"), types.BlockScaledCellSize(types.BlockScaledMXFP8, 1)), "unsupported block-scaled vector version 97"},
+		{"vecf4 cell as vecf8", vecf8(3), cell4, "is not a vecf8 cell"},
+		{"vecf8 cell as vecf4", vecf4(3), cell8, "is not a vecf4 cell"},
+		{"dimension mismatch", vecf8(4), cell8, "expected vector dimension 4 != actual dimension 3"},
+		{"NaN scale", vecf8(3), nanScale, "NaN scale"},
+	} {
+		for _, constant := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/constant=%v", tc.name, constant), func(t *testing.T) {
+				run(t, tc.typ, tc.element, constant, tc.wantErr)
+			})
+		}
+	}
+}
+
 func TestSerialExtractDecimal256(t *testing.T) {
 	typ := types.New(types.T_decimal256, 65, 2)
 	testSerialExtractNamedType(
@@ -2768,6 +2780,15 @@ func testSerialExtractNamedType[T types.Enum | types.MoYear | types.Decimal256](
 			require.Equal(t, values, vector.MustFixedColWithTypeCheck[T](result))
 		})
 	}
+}
+
+func TestDegreesFiniteOverflowReturnsNull(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	testCase := NewFunctionTestCase(proc,
+		[]FunctionTestInput{NewFunctionTestInput(types.T_float64.ToType(), []float64{3.14e306, -3.14e306, 0, math.Pi}, nil)},
+		NewFunctionTestResult(types.T_float64.ToType(), false, []float64{0, 0, 0, 180}, []bool{true, true, false, false}), builtInDegrees)
+	ok, info := testCase.RunAndFree()
+	require.True(t, ok, info)
 }
 
 func Test_BuiltIn_Math(t *testing.T) {
@@ -3267,7 +3288,7 @@ func TestBuiltInCotUsesStableReciprocalAndNullsOverflow(t *testing.T) {
 	)
 	defer tcc.Free()
 	require.NoError(t, tcc.result.PreExtendAndReset(tcc.fnLength))
-	require.NoError(t, builtInCot(tcc.parameters, tcc.result, proc, tcc.fnLength, nil))
+	require.NoError(t, builtInCot(tcc.parameters, tcc.result, proc, tcc.fnLength))
 
 	result := vector.GenerateFunctionFixedTypeParameter[float64](tcc.result.GetResultVector())
 	for i, input := range inputs {
@@ -3288,91 +3309,12 @@ func TestBuiltInCotUsesStableReciprocalAndNullsOverflow(t *testing.T) {
 	)
 	defer constant.Free()
 	require.NoError(t, constant.result.PreExtendAndReset(constant.fnLength))
-	require.NoError(t, builtInCot(constant.parameters, constant.result, proc, constant.fnLength, nil))
+	require.NoError(t, builtInCot(constant.parameters, constant.result, proc, constant.fnLength))
 	constantResult := vector.GenerateFunctionFixedTypeParameter[float64](constant.result.GetResultVector())
 	for i := 0; i < constant.fnLength; i++ {
 		value, isNull := constantResult.GetValue(uint64(i))
 		require.False(t, isNull)
 		require.Equal(t, 1/math.Tan(1e-20), value)
-	}
-}
-
-func TestBuiltInExpAndCotRespectSelectList(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	testCases := []struct {
-		name  string
-		input []float64
-		value float64
-		fn    executeLogicOfOverload
-	}{
-		{
-			name:  "exp skips masked overflow",
-			input: []float64{710, 1},
-			value: math.E,
-			fn:    builtInExp,
-		},
-		{
-			name:  "cot skips masked zero",
-			input: []float64{0, 1},
-			value: 1 / math.Tan(1),
-			fn:    builtInCot,
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			tcc := NewFunctionTestCase(
-				proc,
-				[]FunctionTestInput{NewFunctionTestInput(types.T_float64.ToType(), tc.input, nil)},
-				NewFunctionTestResult(types.T_float64.ToType(), false, nil, nil),
-				tc.fn,
-			)
-			defer tcc.Free()
-			require.NoError(t, tcc.result.PreExtendAndReset(tcc.fnLength))
-
-			selectList := &FunctionSelectList{
-				AnyNull:    true,
-				SelectList: []bool{false, true},
-			}
-			require.NoError(t, tc.fn(tcc.parameters, tcc.result, proc, tcc.fnLength, selectList))
-
-			resultVec := tcc.result.GetResultVector()
-			require.True(t, resultVec.GetNulls().Contains(0))
-			resultParam := vector.GenerateFunctionFixedTypeParameter[float64](resultVec)
-			value, isNull := resultParam.GetValue(1)
-			require.False(t, isNull)
-			require.InDelta(t, tc.value, value, 1e-15)
-		})
-	}
-
-	for _, tc := range []struct {
-		name  string
-		input FunctionTestInput
-		fn    executeLogicOfOverload
-	}{
-		{
-			name:  "exp skips constant overflow when all rows are masked",
-			input: NewFunctionTestConstInput(types.T_float64.ToType(), []float64{710, 710}, nil),
-			fn:    builtInExp,
-		},
-		{
-			name:  "cot skips constant zero when all rows are masked",
-			input: NewFunctionTestConstInput(types.T_float64.ToType(), []float64{0, 0}, nil),
-			fn:    builtInCot,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			tcc := NewFunctionTestCase(
-				proc,
-				[]FunctionTestInput{tc.input},
-				NewFunctionTestResult(types.T_float64.ToType(), false, []float64{0, 0}, []bool{true, true}),
-				tc.fn,
-			)
-			defer tcc.Free()
-			tcc = tcc.WithSelectList(&FunctionSelectList{AllNull: true})
-			succeed, info := tcc.Run()
-			require.True(t, succeed, info)
-		})
 	}
 }
 
@@ -3396,7 +3338,7 @@ func TestBuiltInExpOverflowAllocationsDoNotScaleWithRows(t *testing.T) {
 			if err := result.PreExtendAndReset(rowCount); err != nil {
 				panic(err)
 			}
-			if err := builtInExp([]*vector.Vector{input}, result, proc, rowCount, nil); err != nil {
+			if err := builtInExp([]*vector.Vector{input}, result, proc, rowCount); err != nil {
 				panic(err)
 			}
 		})
@@ -3429,7 +3371,7 @@ func BenchmarkBuiltInConvertUsingBorrowedBatch(b *testing.B) {
 			result := vector.NewFunctionResultWrapper(types.T_varchar.ToType(), proc.Mp())
 			defer result.Free()
 			require.NoError(b, result.PreExtendAndReset(rows))
-			require.NoError(b, builtInConvertUsingCharset(parameters, result, proc, rows, nil))
+			require.NoError(b, builtInConvertUsingCharset(parameters, result, proc, rows))
 			b.ReportAllocs()
 			b.SetBytes(rows * 8)
 			b.ResetTimer()
@@ -3437,7 +3379,7 @@ func BenchmarkBuiltInConvertUsingBorrowedBatch(b *testing.B) {
 				if err := result.PreExtendAndReset(rows); err != nil {
 					b.Fatal(err)
 				}
-				if err := builtInConvertUsingCharset(parameters, result, proc, rows, nil); err != nil {
+				if err := builtInConvertUsingCharset(parameters, result, proc, rows); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -3464,7 +3406,7 @@ func BenchmarkBuiltInExpOverflowBatch(b *testing.B) {
 		if err := result.PreExtendAndReset(rowCount); err != nil {
 			b.Fatal(err)
 		}
-		if err := builtInExp([]*vector.Vector{input}, result, proc, rowCount, nil); err != nil {
+		if err := builtInExp([]*vector.Vector{input}, result, proc, rowCount); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -3486,7 +3428,28 @@ func TestBuiltInCurrentTimeNoArgDefaultsToZeroFSP(t *testing.T) {
 			result := vector.NewFunctionResultWrapper(tc.typ, proc.Mp())
 			defer result.Free()
 			require.NoError(t, result.PreExtendAndReset(1))
-			require.NoError(t, tc.fn(nil, result, proc, 1, nil))
+			require.NoError(t, tc.fn(nil, result, proc, 1))
+			require.Equal(t, int32(0), result.GetResultVector().GetType().Scale)
+		})
+	}
+}
+
+func TestTimestampFunctionsIgnoreNullPrecisionValue(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	arg := vector.NewVec(types.T_int64.ToType(), proc.Mp())
+	defer arg.Free(proc.Mp())
+	require.NoError(t, vector.AppendFixed(arg, int64(6), false, proc.Mp()))
+	arg.SetNull(0) // A reused non-constant vector can retain its previous data.
+	for _, tc := range []struct {
+		name string
+		fn   executeLogicOfOverload
+	}{{"now", builtInCurrentTimestamp}, {"sysdate", builtInSysdate}} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := vector.NewFunctionResultWrapper(types.T_timestamp.ToType(), proc.Mp())
+			defer result.Free()
+			require.NoError(t, result.PreExtendAndReset(1))
+			require.NoError(t, tc.fn([]*vector.Vector{arg}, result, proc, 1))
 			require.Equal(t, int32(0), result.GetResultVector().GetType().Scale)
 		})
 	}
@@ -3580,7 +3543,7 @@ func TestBuiltInUUIDVersionGenerators(t *testing.T) {
 			result := vector.NewFunctionResultWrapper(types.T_uuid.ToType(), proc.Mp())
 			defer result.Free()
 			require.NoError(t, result.PreExtendAndReset(rows))
-			require.NoError(t, c.fn(nil, result, proc, rows, nil))
+			require.NoError(t, c.fn(nil, result, proc, rows))
 
 			rv := result.GetResultVector()
 			require.Equal(t, rows, rv.Length())
@@ -3672,7 +3635,7 @@ func TestBuiltInUUIDShifted(t *testing.T) {
 			defer units.Free(proc.Mp())
 
 			before := time.Now()
-			require.NoError(t, makeBuiltInUUIDShifted(version)([]*vector.Vector{nums, units}, result, proc, rows, nil))
+			require.NoError(t, makeBuiltInUUIDShifted(version)([]*vector.Vector{nums, units}, result, proc, rows))
 			after := time.Now()
 
 			rv := result.GetResultVector()
@@ -3713,7 +3676,7 @@ func TestBuiltInUUIDShifted(t *testing.T) {
 		require.NoError(t, result.PreExtendAndReset(1))
 		nums := testutil.NewInt64Vector(1, types.T_int64.ToType(), proc.Mp(), false, nil, []int64{c.num})
 		units := testutil.NewInt64Vector(1, types.T_int64.ToType(), proc.Mp(), false, nil, []int64{int64(c.unit)})
-		require.NoError(t, makeBuiltInUUIDShifted(7)([]*vector.Vector{nums, units}, result, proc, 1, nil))
+		require.NoError(t, makeBuiltInUUIDShifted(7)([]*vector.Vector{nums, units}, result, proc, 1))
 		require.True(t, result.GetResultVector().GetNulls().Contains(0), "num=%d unit=%d", c.num, c.unit)
 		nums.Free(proc.Mp())
 		units.Free(proc.Mp())
@@ -4243,7 +4206,11 @@ func Test_BuiltIn_MoShowVisibleBinInvalidInput(t *testing.T) {
 		want  string
 	}{
 		{"x", typWithLen, "short type encoding"},
-		{string(encoded), 255, "the second argument must be in [0, 6]"},
+		{string(encoded), 255, "the second argument must be in [0, 7]"},
+		// Every default-decoding mode surfaces the payload decode error.
+		{"x", defaultExpr, "unexpected EOF"},
+		{"x", defExprInShowColumns, "unexpected EOF"},
+		{"x", generatedDefaultExtra, "unexpected EOF"},
 	} {
 		t.Run(tc.want, func(t *testing.T) {
 			testCase := NewFunctionTestCase(proc, []FunctionTestInput{
@@ -4252,10 +4219,23 @@ func Test_BuiltIn_MoShowVisibleBinInvalidInput(t *testing.T) {
 			}, NewFunctionTestResult(types.T_varchar.ToType(), false, nil, nil), builtInMoShowVisibleBin)
 			t.Cleanup(testCase.Free)
 			require.NoError(t, testCase.result.PreExtendAndReset(testCase.fnLength))
-			require.ErrorContains(t, testCase.fn(testCase.parameters, testCase.result, proc, testCase.fnLength, nil), tc.want)
+			require.ErrorContains(t, testCase.fn(testCase.parameters, testCase.result, proc, testCase.fnLength), tc.want)
 			require.Zero(t, testCase.result.GetResultVector().Length())
 		})
 	}
+
+	// A NULL mode argument is rejected before any payload decoding.
+	t.Run("null mode", func(t *testing.T) {
+		testCase := NewFunctionTestCase(proc, []FunctionTestInput{
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{"x"}, nil),
+			NewFunctionTestInput(types.T_uint8.ToType(), []uint8{0}, []bool{true}),
+		}, NewFunctionTestResult(types.T_varchar.ToType(), false, nil, nil), builtInMoShowVisibleBin)
+		t.Cleanup(testCase.Free)
+		require.NoError(t, testCase.result.PreExtendAndReset(testCase.fnLength))
+		require.ErrorContains(t, testCase.fn(testCase.parameters, testCase.result, proc, testCase.fnLength),
+			"the second argument must be in [0, 7], but got NULL")
+		require.Zero(t, testCase.result.GetResultVector().Length())
+	})
 }
 
 func TestEmptyDomainVisibleMetadata(t *testing.T) {

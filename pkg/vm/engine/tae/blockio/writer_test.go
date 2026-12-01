@@ -45,7 +45,6 @@ const (
 func TestWriter_WriteBlockAndZoneMap(t *testing.T) {
 	ioutil.RunPipelineTest(
 		func() {
-			defer testutils.AfterTest(t)()
 			ctx := context.Background()
 
 			dir := testutils.InitTestEnv(ModuleName, t)
@@ -61,7 +60,7 @@ func TestWriter_WriteBlockAndZoneMap(t *testing.T) {
 			writer, _ := ioutil.NewBlockWriterNew(service, name, 0, nil, false)
 
 			schema := catalog.MockSchemaAll(13, 2)
-			bats := catalog.MockBatch(schema, 40000*2).Split(2)
+			bats := testutils.MockSchemaBatch(schema, 40000*2).Split(2)
 
 			_, err = writer.WriteBatch(containers.ToCNBatch(bats[0]))
 			assert.Nil(t, err)
@@ -138,7 +137,6 @@ func TestWriter_WriteBlockAndZoneMap(t *testing.T) {
 func TestWriter_WriteBlockAfterAlter(t *testing.T) {
 	ioutil.RunPipelineTest(
 		func() {
-			defer testutils.AfterTest(t)()
 			ctx := context.Background()
 
 			dir := testutils.InitTestEnv(ModuleName, t)
@@ -161,9 +159,8 @@ func TestWriter_WriteBlockAfterAlter(t *testing.T) {
 				seqnums = append(seqnums, col.SeqNum)
 			}
 			t.Log(seqnums)
-			bats := containers.MockBatchWithAttrs(
+			bats := testutils.MockBatch(
 				schema.AllTypes(),
-				schema.AllNames(),
 				40000*2,
 				schema.GetSingleSortKey().Idx, nil).Split(2)
 
@@ -226,7 +223,6 @@ func TestWriter_WriteBlockAfterAlter(t *testing.T) {
 func TestWriter_WriteBlockAndBF(t *testing.T) {
 	ioutil.RunPipelineTest(
 		func() {
-			defer testutils.AfterTest(t)()
 			ctx := context.Background()
 
 			dir := testutils.InitTestEnv(ModuleName, t)
@@ -242,7 +238,7 @@ func TestWriter_WriteBlockAndBF(t *testing.T) {
 			writer, _ := ioutil.NewBlockWriterNew(service, name, 0, nil, false)
 
 			schema := catalog.MockSchemaAll(4, 2)
-			bat := catalog.MockBatch(schema, 100)
+			bat := testutils.MockSchemaBatch(schema, 100)
 			writer.SetPrimaryKey(2)
 			_, err = writer.WriteBatch(containers.ToCNBatch(bat))
 			assert.Nil(t, err)
@@ -340,8 +336,8 @@ func TestConstructTombstoneWriter(t *testing.T) {
 	assert.NotNil(t, writer)
 
 	bat := batch.NewWithSize(2)
-	bat.Vecs[0] = vector.NewVec(types.T_Rowid.ToType())
-	bat.Vecs[1] = vector.NewVec(types.T_int32.ToType())
+	bat.Vecs[0] = vector.NewVec(types.T_Rowid.ToType(), mp)
+	bat.Vecs[1] = vector.NewVec(types.T_int32.ToType(), mp)
 
 	for i := 0; i < 100; i++ {
 		row := types.RandomRowid()

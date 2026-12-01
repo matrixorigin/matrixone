@@ -19,6 +19,8 @@ import (
 	"math"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
+	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -175,7 +177,7 @@ func (idx *IvfflatSearchIndex[T]) scanEntriesInDomain(
 			}
 			allFilters = append(allFilters, versionFilter)
 		}
-		if sqlproc.IvfHasMembershipFilter && !((storageTopK || filteredStorageTopK) && exactStorageMembership(sqlproc)) {
+		if sqlproc.IvfHasMembershipFilter && !exactStorageMembership(sqlproc) {
 			membershipFilter, membershipErr := ivfRuntimeMembershipExpr(
 				sqlproc.GetContext(), sqlproc.IvfRuntimeFilterData,
 				ivfColExpr(2, plan.Type{Id: tblcfg.PKeyType}))
@@ -195,13 +197,14 @@ func (idx *IvfflatSearchIndex[T]) scanEntriesInDomain(
 		blockFilters = []*plan.Expr{prefixFilter}
 	}
 	filterHint := engine.FilterHint{}
-	if (storageTopK || filteredStorageTopK) && exactStorageMembership(sqlproc) {
+	if exactStorageMembership(sqlproc) {
 		filterHint.BF = sqlproc.IvfMembershipFilterObject.Share()
 	} else if storageTopK && sqlproc.IvfHasMembershipFilter {
 		// Optional domains retain their existing transported-filter contract.
 		filterHint.MembershipFilterBytes = sqlproc.IvfMembershipFilter
 	}
-	var readPolicy fileservice.Policy
+	// A search reads the probed lists, a small share of each entries object.
+	readPolicy := fileservice.Policy(fileservice.NarrowRead)
 	if sqlproc.IvfHasMembershipFilter || len(filters) > 0 {
 		readPolicy = fileservice.SkipFullFilePreloads
 	}
@@ -249,7 +252,7 @@ func (idx *IvfflatSearchIndex[T]) scanEntriesInDomain(
 				}
 			}
 			if transformErr := idx.filterEntryDistanceRange(&batchResult, sqlproc.IndexReaderParam.GetDistRange(),
-				tblcfg.OrigFuncName, metricType, loadedColumns); transformErr != nil {
+				tblcfg.OrigFuncName, metricType, loadedColumns, sqlproc.Proc.Mp()); transformErr != nil {
 				return transformErr
 			}
 			// Distance and exact filters have consumed the high-width entry vector.
@@ -257,7 +260,7 @@ func (idx *IvfflatSearchIndex[T]) scanEntriesInDomain(
 			// embeddings in the bounded Top-K accumulator.
 			entryType := *bat.Vecs[3].GetType()
 			bat.Vecs[3].Free(sqlproc.Proc.Mp())
-			bat.Vecs[3] = vector.NewVec(entryType)
+			bat.Vecs[3] = vector.NewVec(entryType, batchResult.Mp)
 			return nil
 		},
 	})
@@ -305,7 +308,6 @@ func (idx *IvfflatSearchIndex[T]) scanEntriesInDomain(
 			}
 		}
 		bat.Vecs = out
-		bat.Attrs = append([]string{catalog.SystemSI_IVFFLAT_TblCol_Entries_pk, "vec_dist"}, includeCols...)
 	}
 	return res, nil
 }
@@ -443,7 +445,7 @@ func ivfCentroidPrefixFilter(
 		return nil, err
 	}
 	defer versionVec.Free(mp)
-	centroidVec := vector.NewVec(types.T_int64.ToType())
+	centroidVec := vector.NewVec(types.T_int64.ToType(), mp)
 	defer centroidVec.Free(mp)
 	if err = vector.AppendFixedList(centroidVec, centroidIDs, nil, mp); err != nil {
 		return nil, err
@@ -460,7 +462,7 @@ func ivfCentroidPrefixFilter(
 	cpkeyType := types.T_varchar.ToType()
 	cpkeyType.Width = types.MaxVarcharLen
 	cpkeyType.Charset = types.CharsetBinary
-	prefixVec := vector.NewVec(cpkeyType)
+	prefixVec := vector.NewVec(cpkeyType, mp)
 	defer prefixVec.Free(mp)
 	packer := types.NewPacker()
 	defer packer.Close()
@@ -481,7 +483,9 @@ func ivfCentroidPrefixFilter(
 	// as well would claim sortedness even for an element type its switch does not
 	// handle, which is the assumption this fix exists to remove. Compaction is why
 	// Len below is taken from the vector, not from centroidIDs.
-	prefixVec.InplaceSortAndCompact()
+	if err := prefixVec.InplaceSortAndCompact(mp); err != nil {
+		return nil, err
+	}
 	data, err := prefixVec.MarshalBinary()
 	if err != nil {
 		return nil, err
@@ -522,27 +526,18 @@ func entryScanColumns(includeColumns []string) []string {
 	return columns
 }
 
-func ivfRuntimeMembershipExpr(ctx context.Context, data []byte, left *plan.Expr) (*plan.Expr, error) {
-	if len(data) == 0 || left == nil {
+func ivfRuntimeMembershipExpr(ctx context.Context, keys *keycodec.KeyPayload, left *plan.Expr) (*plan.Expr, error) {
+	if keys.Rows() == 0 || left == nil {
 		return nil, moerr.NewInvalidInputNoCtx("IVF runtime membership filter is empty")
 	}
-	keyVec := new(vector.Vector)
-	if err := keyVec.UnmarshalBinary(data); err != nil {
+	if keys.ChunkCount() != 1 {
+		return nil, moerr.NewInvalidStateNoCtx("chunked IVF membership requires the exact reader filter")
+	}
+	var data []byte
+	if err := keys.VisitEncoded(ctx, func(chunk []byte) error { data = append([]byte(nil), chunk...); return nil }); err != nil {
 		return nil, err
 	}
-	if keyVec.Length() == 0 {
-		return nil, moerr.NewInvalidInputNoCtx("IVF runtime membership key set is empty")
-	}
-	if keyVec.Length() > int(^uint32(0)>>1) {
-		return nil, moerr.NewInvalidInputNoCtx("IVF runtime membership key set is too large")
-	}
-	right := &plan.Expr{
-		Typ: left.Typ,
-		Expr: &plan.Expr_Vec{Vec: &plan.LiteralVec{
-			Len:  int32(keyVec.Length()),
-			Data: append([]byte(nil), data...),
-		}},
-	}
+	right := &plan.Expr{Typ: left.Typ, Expr: &plan.Expr_Vec{Vec: &plan.LiteralVec{Len: int32(keys.Rows()), Data: data}}}
 	return ivfFuncExpr(ctx, function.InFunctionName, left, right)
 }
 
@@ -552,6 +547,7 @@ func (idx *IvfflatSearchIndex[T]) filterEntryDistanceRange(
 	origFuncName string,
 	metricType metric.MetricType,
 	loadedColumns []int,
+	mp *mpool.MPool,
 ) error {
 	if distRange == nil || res == nil {
 		return nil
@@ -586,12 +582,17 @@ func (idx *IvfflatSearchIndex[T]) filterEntryDistanceRange(
 	// makes `1 < 1` false and drops the row (#29040). Conservative float32 widening belongs only in the
 	// storage/candidate gate (squareL2BoundOutward), never here.
 
+	var keep bitmap.Bitmap
+	keep.Init(mp)
+	defer keep.Free()
 	for _, bat := range res.Batches {
 		if bat == nil || bat.RowCount() == 0 || len(bat.Vecs) == 0 {
 			continue
 		}
 		distVec := bat.Vecs[len(bat.Vecs)-1]
-		sels := make([]int64, 0, bat.RowCount())
+		if err := keep.InitWithSize(int64(bat.RowCount()), mp); err != nil {
+			return err
+		}
 		for row := 0; row < bat.RowCount(); row++ {
 			if distVec.IsNull(uint64(row)) {
 				continue
@@ -599,10 +600,12 @@ func (idx *IvfflatSearchIndex[T]) filterEntryDistanceRange(
 			distance := vector.GetFixedAtNoTypeCheck[float64](distVec, row)
 			distance = idx.scoreFromQuantized(distance, origFuncName, metricType)
 			if vectorDistanceInRange(distance, distRange, lower, hasLower, upper, hasUpper) {
-				sels = append(sels, int64(row))
+				keep.Add(uint64(row))
 			}
 		}
-		selectRelationBatchRows(bat, sels, loadedColumns)
+		if _, err := selectRelationBatchRows(bat, &keep, loadedColumns, mp); err != nil {
+			return err
+		}
 	}
 	return nil
 }

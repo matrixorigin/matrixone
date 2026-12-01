@@ -1015,13 +1015,18 @@ func (c *checkpointCleaner) mergeCheckpointFilesLocked(
 	sourcer := window.MakeFilesReader(ctx, c.fs)
 	bf, err := BuildBloomfilter(
 		ctx,
-		Default_Coarse_EstimateRows,
-		Default_Coarse_Probility,
+		c.config.estimateRows,
+		c.config.probility,
 		0,
 		sourcer.Read,
 		memoryBuffer,
 		c.mp,
 	)
+	if err != nil {
+		extraErrMsg = "BuildBloomfilter failed"
+		return err
+	}
+	defer bf.Free()
 
 	if deleteFiles, tmpNewFiles, newCkp, newCkpData, err = MergeCheckpoint(
 		ctx,

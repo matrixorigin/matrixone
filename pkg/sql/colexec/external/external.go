@@ -20,7 +20,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"math"
 	"strconv"
@@ -34,12 +33,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
-	"github.com/matrixorigin/matrixone/pkg/geo"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -47,8 +46,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/crt"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/util/csvparser"
+	"github.com/matrixorigin/matrixone/pkg/util/errutil"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/util/trace"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -122,6 +121,11 @@ func (external *External) Prepare(proc *process.Process) error {
 			}
 			param.Extern.FileService = proc.Base.FileService
 		}
+	} else {
+		// Parallel workers borrow the same configuration. Keep runtime context
+		// and service writes, including those in reader.Open, local to this worker.
+		privateExtern := *param.Extern
+		param.Extern = &privateExtern
 	}
 	if param.Extern.FileService == nil {
 		// Decoded remote parameters carry path/configuration but not the local
@@ -212,6 +216,8 @@ func (external *External) Prepare(proc *process.Process) error {
 	// Error-mode columns are resolved from the pruned attribute list before any
 	// reader is built, so every reader sees the same decision.
 	resolveExternalErrorMode(param)
+	param.colLoaders = nil
+	param.outputMP = external.OutputAllocation
 
 	// Create reader (single dispatch point)
 	switch {
@@ -254,7 +260,7 @@ func (external *External) Prepare(proc *process.Process) error {
 		for i, attr := range param.Attrs {
 			attrs[i] = attr.ColName
 		}
-		external.ctr.buf = batch.NewOffHeap(attrs)
+		external.ctr.buf = batch.NewWithSize(len(attrs))
 		flag := param.ParallelLoad
 		if param.Extern.Format == tree.PARQUET {
 			flag = false
@@ -265,16 +271,10 @@ func (external *External) Prepare(proc *process.Process) error {
 		for i, attr := range param.Attrs {
 			colIndex := int(attr.ColIndex)
 			colType := &param.Cols[colIndex].Typ
-			typ := makeType(colType, flag || loadTimeTextInput(param, types.T(colType.Id)))
-			if external.OutputAllocation != nil {
-				vec, err := vector.NewOffHeapVecWithTypeAndAllocation(typ, external.OutputAllocation)
-				if err != nil {
-					return err
-				}
-				external.ctr.buf.Vecs[i] = vec
-			} else {
-				external.ctr.buf.Vecs[i] = vector.NewOffHeapVecWithType(typ)
-			}
+			typ := makeType(colType, flag || loadTimeTextInput(param, types.T(colType.Id)) ||
+				loadAttributedDecimalTextInput(param, colType))
+			// Readers grow the output through param.outputPool.
+			external.ctr.buf.Vecs[i] = vector.NewVec(typ, param.outputPool(proc))
 		}
 	}
 	return nil
@@ -392,11 +392,19 @@ func (external *External) Call(proc *process.Process) (vm.CallResult, error) {
 		return result, err
 	}
 
-	if external.ctr.buf != nil {
-		external.ctr.buf.CleanOnlyData()
+	// A publishing reader (Arrow) returns a batch it owns; every other reader
+	// fills the operator's own buffer.
+	out := external.ctr.buf
+	var fileFinished bool
+	var err error
+	if publisher, ok := external.reader.(BatchPublisher); ok {
+		out, fileFinished, err = publisher.PublishBatch(ctx, proc, analyzer)
+	} else {
+		if out != nil {
+			out.CleanOnlyData()
+		}
+		fileFinished, err = external.reader.ReadBatch(ctx, out, proc, analyzer)
 	}
-
-	fileFinished, err := external.reader.ReadBatch(ctx, external.ctr.buf, proc, analyzer)
 	if err != nil {
 		external.reader.Close()
 		external.fileOpened = false
@@ -406,8 +414,8 @@ func (external *External) Call(proc *process.Process) (vm.CallResult, error) {
 		}
 		return result, err
 	}
-	if external.ctr.buf != nil && external.ctr.buf.RowCount() > 0 {
-		if err := external.applyIcebergDeletes(ctx, external.ctr.buf, proc); err != nil {
+	if out != nil && out.RowCount() > 0 {
+		if err := external.applyIcebergDeletes(ctx, out, proc); err != nil {
 			external.reader.Close()
 			external.fileOpened = false
 			param.Fileparam.End = true
@@ -416,6 +424,7 @@ func (external *External) Call(proc *process.Process) (vm.CallResult, error) {
 	}
 
 	if fileFinished {
+		// Closing the file keeps a published batch: it is this call's output.
 		if err := external.reader.Close(); err != nil {
 			external.fileOpened = false
 			param.Fileparam.End = true
@@ -427,12 +436,12 @@ func (external *External) Call(proc *process.Process) (vm.CallResult, error) {
 		external.finishCurrentFile(param)
 	}
 
-	analyzer.Input(external.ctr.buf)
+	analyzer.Input(out)
 
-	result.Batch = external.ctr.buf
-	if external.ctr.buf != nil {
-		external.ctr.maxAllocSize = max(external.ctr.maxAllocSize, external.ctr.buf.Size())
-		param.addParquetProfile(process.ParquetProfileStats{PeakBatchBytes: int64(external.ctr.buf.Size())})
+	result.Batch = out
+	if out != nil {
+		external.ctr.maxAllocSize = max(external.ctr.maxAllocSize, out.Size())
+		param.addParquetProfile(process.ParquetProfileStats{PeakBatchBytes: int64(out.Size())})
 		result.Batch.ShuffleIDX = int32(param.Idx)
 	}
 
@@ -449,143 +458,32 @@ func (external *External) finishCurrentFile(param *ExternalParam) {
 }
 
 func isFileLevelColumn(node *plan.Node, col *plan.ColRef) bool {
-	if node == nil || node.TableDef == nil || node.ExternScan == nil || col == nil {
-		return false
-	}
-
-	colPos := int(col.ColPos)
-	if colPos < 0 || colPos >= len(node.TableDef.Cols) || colPos != len(node.TableDef.Cols)-1 {
-		return false
-	}
-	// Two hidden trailing columns exist: __mo_filepath on ordinary external
-	// tables and __mo_query on ESQL/SQL foreign tables. Either one is the
-	// "file-level" column of its scan (the query text plays the file-name
-	// role for foreign tables).
-	switch node.TableDef.Cols[colPos].Name {
-	case catalog.ExternalFilePath:
-		return node.TableDef.Cols[colPos].ColId == catalog.ExternalFilePathColId
-	case catalog.ExternalQuery:
-		return node.TableDef.Cols[colPos].ColId == catalog.ExternalQueryColId
-	}
-	return false
+	return colexec.FileLevelExecution.IsFileLevelColumn(node, col)
 }
 
 func isSafeFileLevelFunction(ref *plan.ObjectRef) bool {
-	if ref == nil {
-		return false
-	}
-	overload, exists := function.GetFunctionByIdWithoutError(ref.Obj)
-	if !exists {
-		return false
-	}
-	// last_kafka_message_id is realTimeRelated (never constant-folded into a
-	// cached plan) but is deterministic WITHIN one compile on the session CN —
-	// it reads session state. Allowing it here is what makes server-side
-	// gap-free chaining work:
-	//   where __mo_read_start_id = last_kafka_message_id()
-	functionID, _ := function.DecodeOverloadID(ref.Obj)
-	if functionID == function.LAST_KAFKA_MESSAGE_ID {
-		return true
-	}
-	if overload.IsRealTimeRelated() {
-		return false
-	}
-	if !overload.CannotFold() {
-		return true
-	}
-
-	// mo_log_date is marked volatile to prevent ordinary constant folding, but
-	// it is a deterministic transform of __mo_filepath and is the established
-	// file-pruning primitive. Other volatile functions (for example rand) are
-	// row-dependent and must remain at row level.
-	return functionID == function.MO_LOG_DATE
+	return colexec.FileLevelExecution.IsSafeFileLevelFunction(ref)
 }
 
-func classifyFileLevelColumns(node *plan.Node, expr *plan.Expr) (hasFileLevelColumn, hasUnsupportedColumn bool) {
-	if expr == nil {
-		return false, false
-	}
-
-	switch typedExpr := expr.Expr.(type) {
-	case *plan.Expr_Col:
-		if typedExpr.Col == nil {
-			return false, true
-		}
-		if isFileLevelColumn(node, typedExpr.Col) {
-			return true, false
-		}
-		return false, true
-	case *plan.Expr_F:
-		if typedExpr.F == nil || typedExpr.F.Func == nil {
-			return false, true
-		}
-		if !isSafeFileLevelFunction(typedExpr.F.Func) {
-			return false, true
-		}
-		for _, arg := range typedExpr.F.Args {
-			hasFileLevel, hasUnsupported := classifyFileLevelColumns(node, arg)
-			hasFileLevelColumn = hasFileLevelColumn || hasFileLevel
-			hasUnsupportedColumn = hasUnsupportedColumn || hasUnsupported
-		}
-		return hasFileLevelColumn, hasUnsupportedColumn
-	case *plan.Expr_List:
-		if typedExpr.List == nil {
-			return false, false
-		}
-		for _, item := range typedExpr.List.List {
-			hasFileLevel, hasUnsupported := classifyFileLevelColumns(node, item)
-			hasFileLevelColumn = hasFileLevelColumn || hasFileLevel
-			hasUnsupportedColumn = hasUnsupportedColumn || hasUnsupported
-		}
-		return hasFileLevelColumn, hasUnsupportedColumn
-	case *plan.Expr_Lit, *plan.Expr_P, *plan.Expr_V, *plan.Expr_T,
-		*plan.Expr_Max, *plan.Expr_Vec, *plan.Expr_Fold:
-		return false, false
-	default:
-		return false, true
-	}
+func classifyFileLevelColumns(node *plan.Node, expr *plan.Expr) (bool, bool) {
+	return colexec.FileLevelExecution.ClassifyFileLevelColumns(node, expr)
 }
 
 func isFileLevelFilter(node *plan.Node, expr *plan.Expr) bool {
-	if expr == nil {
-		return false
-	}
-
-	functionExpr, ok := expr.Expr.(*plan.Expr_F)
-	if !ok || functionExpr.F == nil || functionExpr.F.Func == nil {
-		return false
-	}
-	if !isSafeFileLevelFunction(functionExpr.F.Func) {
-		return false
-	}
-	if functionExpr.F.Func.ObjName == "or" {
-		if len(functionExpr.F.Args) == 0 {
-			return false
-		}
-		for _, arg := range functionExpr.F.Args {
-			if !isFileLevelFilter(node, arg) {
-				return false
-			}
-		}
-		return true
-	}
-
-	hasFileLevelColumn, hasUnsupportedColumn := classifyFileLevelColumns(node, expr)
-	return hasFileLevelColumn && !hasUnsupportedColumn
+	return colexec.FileLevelExecution.IsFileLevelFilter(node, expr)
 }
 
 func makeFilepathBatch(node *plan.Node, proc *process.Process, fileList []string) (bat *batch.Batch, err error) {
 	num := len(node.TableDef.Cols)
 	bat = &batch.Batch{
-		Attrs: make([]string, num),
-		Vecs:  make([]*vector.Vector, num),
+		Vecs: make([]*vector.Vector, num),
 	}
 
 	mp := proc.GetMPool()
 	for i := 0; i < num; i++ {
-		bat.Attrs[i] = node.TableDef.Cols[i].Name
-		if i == num-1 && (catalog.ContainExternalHidenCol(bat.Attrs[i]) ||
-			catalog.IsForeignQueryCol(bat.Attrs[i], node.TableDef.Cols[i].ColId)) {
+		name := node.TableDef.Cols[i].Name
+		if i == num-1 && (catalog.ContainExternalHidenCol(name) ||
+			catalog.IsForeignQueryCol(name, node.TableDef.Cols[i].ColId)) {
 			typ := types.T_varchar.ToType()
 			bat.Vecs[i], err = proc.AllocVectorOfRows(typ, len(fileList), nil)
 			if err != nil {
@@ -675,11 +573,14 @@ func readFile(param *ExternalParam, proc *process.Process) (io.ReadCloser, error
 }
 
 func ReadFileOffset(param *tree.ExternParam, mcpu int, fileSize int64, visibleCols []*plan.ColDef) ([]int64, error) {
+	ctx := param.Ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if crt.GetCompressType(param.CompressType, param.Filepath) != tree.NOCOMPRESS {
-		ctx := param.Ctx
-		if ctx == nil {
-			ctx = context.Background()
-		}
 		return nil, moerr.NewInvalidInputf(ctx, "parallel read is not supported for compressed file %s", param.Filepath)
 	}
 	arr := make([]int64, 0)
@@ -717,8 +618,15 @@ func ReadFileOffset(param *tree.ExternParam, mcpu int, fileSize int64, visibleCo
 	offsets = append(offsets, param.FileStartOff)
 	batchSize := (fileSize - param.FileStartOff) / int64(mcpu)
 	legacyBoundary := param.Format != tree.CSV
+	requiresVerifiedBoundaries := false
 
 	for i := 1; i < mcpu; i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if param.Strict && batchSize > 0 && offsets[i-1] > math.MaxInt64-batchSize {
+			break
+		}
 		guess := offsets[i-1] + batchSize
 		if guess >= fileSize {
 			break
@@ -749,22 +657,67 @@ func ReadFileOffset(param *tree.ExternParam, mcpu int, fileSize int64, visibleCo
 			offsets = append(offsets, boundary)
 			continue
 		}
+		cfg := strictCSVConfig(param)
+		limit, ok := strictProbeInputLimit(&cfg, csvparser.BufferSizeScale)
+		if !ok {
+			break
+		}
+		attempt := &strictProbeAttempt{remaining: limit}
 		vec.Entries[0].Offset = guess
-		if err = fs.Read(param.Ctx, &vec); err != nil {
+		if err = fs.Read(ctx, &vec); err != nil {
 			return nil, err
 		}
-		tailSize, err := getTailSize(param, visibleCols, r)
+		tailSize, err := getTailSizeStrictAttempt(param, visibleCols, r, &cfg, attempt)
 		closeErr := r.Close()
-		if err != nil {
-			// Strict scanning retains its existing parser-resynchronization fallback.
-			break
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
 		}
 		if closeErr != nil {
 			return nil, closeErr
 		}
-		next := vec.Entries[0].Offset + tailSize
-		if next >= fileSize {
+		if err != nil {
+			// Strict scanning retains its existing parser-resynchronization fallback.
 			break
+		}
+		if tailSize <= 0 || guess < 0 || guess > math.MaxInt64-tailSize {
+			break
+		}
+		next := guess + tailSize
+		if next <= offsets[i-1] || next >= fileSize {
+			break
+		}
+		// At the old cap, discovering real EOF can admit a candidate where
+		// the capped reader failed. Verify equality too, then keep verifying
+		// subsequent ranges even when their suffix probes consume less.
+		requiresVerifiedBoundaries = requiresVerifiedBoundaries || limit-attempt.remaining >= strictProbeSoftBytes
+		if requiresVerifiedBoundaries {
+			if param.FileStartOff < 0 || next-param.FileStartOff > attempt.remaining {
+				break
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			vec.Entries[0].Offset = param.FileStartOff
+			if err := fs.Read(ctx, &vec); err != nil {
+				return nil, err
+			}
+			err := verifyStrictTarget(param, &cfg, r, next-param.FileStartOff, attempt)
+			closeErr := r.Close()
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil, err
+			}
+			if closeErr != nil {
+				return nil, closeErr
+			}
+			if err != nil {
+				break
+			}
 		}
 		offsets = append(offsets, next)
 	}
@@ -777,6 +730,9 @@ func ReadFileOffset(param *tree.ExternParam, mcpu int, fileSize int64, visibleCo
 			arr = append(arr, offsets[i])
 			arr = append(arr, -1)
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return arr, nil
 }
@@ -1007,22 +963,128 @@ func getNonStrictFallbackBoundary(param *tree.ExternParam, fs fileservice.ETLFil
 	return guess + tailSize, err
 }
 
-func getTailSizeStrict(param *tree.ExternParam, cols []*plan.ColDef, r io.ReadCloser) (int64, error) {
-	bufR := bufio.NewReader(r)
-	// ensure the first character is not field quote symbol
-	quoteByte := byte('"')
-	if param.Tail.Fields != nil {
-		if enclosed := param.Tail.Fields.EnclosedBy; enclosed != nil && enclosed.Value != 0 {
-			quoteByte = enclosed.Value
-		}
+const (
+	strictProbeSoftBytes  = 256 * 1024
+	strictProbeMaxRecords = 256
+	// CSVParser multiplies its requested block size by BufferSizeScale (5).
+	// Keep reads small even when the record-size-derived hard cap is large.
+	strictProbeBlockSize  = 16 * 1024
+	strictProbeBufferSize = 4096
+)
+
+var errStrictProbeBudgetExceeded = moerr.NewInternalError(moerr.NoReportContext(), "strict CSV boundary probe budget exceeded")
+
+// strictCSVConfig freezes the execution parser's effective record weight for
+// both streams of one attempt. Ordinary execution keeps its existing defaults.
+func strictCSVConfig(param *tree.ExternParam) csvparser.CSVConfig {
+	cfg := *CSVConfigForLoad(param)
+	if cfg.MaxRecordSize <= 0 {
+		cfg.MaxRecordSize = int64(config.LargestEntryLimit)
 	}
+	return cfg
+}
+
+// strictProbeInputLimit bounds one initial fragment, one complete candidate,
+// skipped input and parser read-ahead. Record weight prices content and each
+// field, but not field delimiters or enclosing quotes. For C content bytes and
+// F fields, C+F <= W and physical bytes <= C+(F-1)*D+2*F*Q+L.
+// Thus R=W*max(1,D+2*Q)+L+P+4 also covers STARTING BY and an entry BOM.
+// H=2*R+S+2*(B+U), with one explicitly sized bufio buffer U, is a consumption
+// bound, never an allocation size. Infinite skipped input still stops at H.
+// cfg must carry the effective MaxRecordSize resolved by strictCSVConfig.
+func strictProbeInputLimit(cfg *csvparser.CSVConfig, scale int64) (int64, bool) {
+	weight := cfg.MaxRecordSize
+	if weight <= 0 || scale <= 0 || len(cfg.FieldsTerminatedBy) == 0 {
+		return 0, false
+	}
+	field, quote := int64(len(cfg.FieldsTerminatedBy)), int64(len(cfg.FieldsEnclosedBy))
+	if quote > (math.MaxInt64-field)/2 {
+		return 0, false
+	}
+	factor := max(int64(1), field+2*quote)
+	if weight > math.MaxInt64/factor {
+		return 0, false
+	}
+	record := weight * factor
+	for _, extra := range []int64{max(int64(2), int64(len(cfg.LinesTerminatedBy))), int64(len(cfg.LinesStartingBy)), 4} {
+		if record > math.MaxInt64-extra {
+			return 0, false
+		}
+		record += extra
+	}
+	if scale > math.MaxInt64/strictProbeBlockSize {
+		return 0, false
+	}
+	block := strictProbeBlockSize * scale
+	if block > int64(^uint(0)>>1) || block > (math.MaxInt64-strictProbeSoftBytes)/2-strictProbeBufferSize {
+		return 0, false
+	}
+	overhead := int64(strictProbeSoftBytes) + 2*(block+strictProbeBufferSize)
+	if record > (math.MaxInt64-overhead)/2 {
+		return 0, false
+	}
+	return 2*record + overhead, true
+}
+
+// strictProbeReader borrows the stream. A non-EOF error prevents the parser
+// from accepting an artificially truncated record as a complete final row.
+type strictProbeReader struct {
+	io.Reader
+	remaining int64
+}
+
+func (r *strictProbeReader) Read(p []byte) (int, error) {
+	if r.remaining == 0 {
+		return 0, errStrictProbeBudgetExceeded
+	}
+	if int64(len(p)) > r.remaining {
+		p = p[:int(r.remaining)]
+	}
+	n, err := r.Reader.Read(p)
+	r.remaining -= int64(n)
+	return n, err
+}
+
+func getTailSizeStrict(param *tree.ExternParam, cols []*plan.ColDef, r io.ReadCloser) (int64, error) {
+	cfg := strictCSVConfig(param)
+	limit, ok := strictProbeInputLimit(&cfg, csvparser.BufferSizeScale)
+	if !ok {
+		return 0, errStrictProbeBudgetExceeded
+	}
+	return getTailSizeStrictWithLimit(param, cols, r, &cfg, limit)
+}
+
+func getTailSizeStrictWithLimit(param *tree.ExternParam, cols []*plan.ColDef, r io.Reader, cfg *csvparser.CSVConfig, limit int64) (int64, error) {
+	return getTailSizeStrictAttempt(param, cols, r, cfg, &strictProbeAttempt{remaining: limit})
+}
+
+func getTailSizeStrictAttempt(param *tree.ExternParam, cols []*plan.ColDef, r io.Reader, cfg *csvparser.CSVConfig, attempt *strictProbeAttempt) (int64, error) {
+	limit := attempt.remaining
+	ctx := param.Ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if limit <= 0 {
+		return 0, errStrictProbeBudgetExceeded
+	}
+	quietCtx := errutil.ContextWithNoReport(ctx, true)
+	limited := &strictProbeReader{Reader: r, remaining: limit}
+	defer func() { attempt.remaining = limited.remaining }()
+	bufR := bufio.NewReaderSize(boundaryContextReader{ctx: ctx, Reader: limited}, strictProbeBufferSize)
+	// ensure the first character is not field quote symbol
 	skipCount := int64(0)
-	for {
+	for len(cfg.FieldsEnclosedBy) > 0 {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		ch, err := bufR.ReadByte()
 		if err != nil {
 			return 0, err
 		}
-		if ch != quoteByte {
+		if ch != cfg.FieldsEnclosedBy[0] {
 			err = bufR.UnreadByte()
 			if err != nil {
 				return 0, err
@@ -1030,310 +1092,156 @@ func getTailSizeStrict(param *tree.ExternParam, cols []*plan.ColDef, r io.ReadCl
 			break
 		}
 		skipCount++
+		if skipCount == strictProbeSoftBytes {
+			return 0, errStrictProbeBudgetExceeded
+		}
 	}
-	csvReader, err := newCSVParserFromReader(param, bufR)
+	csvReader, err := csvparser.NewCSVParser(cfg, bufR, strictProbeBlockSize, false)
 	if err != nil {
 		return 0, err
 	}
+	validators := newFieldValidators(quietCtx, param, cols)
 	var fields []csvparser.Field
-	for {
+	for attempts := 0; attempts < strictProbeMaxRecords; attempts++ {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		// Allow an initial fragment and the following complete candidate to
+		// finish, even for long records. Stop between subsequent candidates
+		// once physical reads (including read-ahead) reach the soft budget.
+		if attempts >= 2 && limit-limited.remaining >= strictProbeSoftBytes {
+			return 0, errStrictProbeBudgetExceeded
+		}
+		if err := attempt.nextRecord(); err != nil {
+			return 0, err
+		}
 		fields, err = csvReader.Read(fields)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return 0, ctxErr
+		}
 		if err != nil {
 			return 0, err
 		}
 		if len(fields) < len(cols) {
 			continue
 		}
-		if isLegalLine(param, cols, fields) {
+		legal := isLegalLineWithValidators(quietCtx, param, validators, fields)
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		if legal {
 			return csvReader.Pos() + skipCount, nil
 		}
 	}
+	return 0, errStrictProbeBudgetExceeded
 }
 
 func isLegalLine(param *tree.ExternParam, cols []*plan.ColDef, fields []csvparser.Field) bool {
-	for idx, col := range cols {
-		field := fields[idx]
+	ctx := moerr.Context()
+	return isLegalLineWithValidators(ctx, param, newFieldValidators(ctx, param, cols), fields)
+}
+
+// fieldValidator checks the field of one column during the strict probe,
+// with the parse the loader uses, resolved once per probe.
+type fieldValidator struct {
+	name            string
+	enumValues      string
+	id              types.T
+	enumOrSet, trim bool
+	emptyIsNull     bool
+	valid           func(ctx context.Context, field csvparser.Field) bool
+}
+
+func newFieldValidators(ctx context.Context, param *tree.ExternParam, cols []*plan.ColDef) []fieldValidator {
+	validators := make([]fieldValidator, len(cols))
+	for i, col := range cols {
 		id := types.T(col.Typ.Id)
+		typ := types.New(id, col.Typ.Width, col.Typ.Scale)
 		isSet := id == types.T_uint64 && col.Typ.Enumvalues != ""
-		emptyIsNull := false
+		isString := id == types.T_char || id == types.T_varchar || id == types.T_binary || id == types.T_varbinary ||
+			id == types.T_blob || id == types.T_text || id == types.T_datalink
+		v := fieldValidator{
+			name:       col.Name,
+			enumValues: col.Typ.Enumvalues,
+			id:         id,
+			enumOrSet:  id == types.T_enum || isSet,
+		}
 		// T_bit carries raw bytes (parsed byte-by-byte, not as text), so
 		// whitespace bytes are data and must not be trimmed.
-		if id == types.T_enum || isSet {
-			field.Val, emptyIsNull = normalizeEnumSetCSVValue(id, col.Typ.Enumvalues, field.Val)
-		} else if id != types.T_char && id != types.T_varchar && id != types.T_json &&
-			id != types.T_binary && id != types.T_varbinary && id != types.T_blob && id != types.T_text && id != types.T_datalink &&
-			id != types.T_bit {
+		v.trim = !v.enumOrSet && !isString && id != types.T_json && id != types.T_bit
+		v.emptyIsNull = !v.enumOrSet && !isString && id != types.T_json
+		switch {
+		case isSet:
+			v.valid = func(ctx context.Context, field csvparser.Field) bool {
+				_, err := types.ParseSetWithContext(ctx, col.Typ.Enumvalues, field.Val)
+				return err == nil
+			}
+		case id == types.T_enum:
+			v.valid = func(ctx context.Context, field csvparser.Field) bool {
+				_, err := types.ParseEnumWithContext(ctx, col.Typ.Enumvalues, field.Val)
+				return err == nil
+			}
+		case id == types.T_bit:
+			width := col.Typ.Width
+			v.valid = func(_ context.Context, field csvparser.Field) bool {
+				_, ok := bitFieldValue(field.Val, width)
+				return ok
+			}
+		case isString:
+			v.valid = func(context.Context, csvparser.Field) bool { return true }
+		case id == types.T_json && param.Format != tree.CSV:
+			v.valid = func(context.Context, csvparser.Field) bool { return true }
+		default:
+			// isLegalLine is only used for file offset calculation in
+			// parallel LOAD DATA, not for loading: timestamps are read in
+			// time.Local since the session is not available.
+			opts := types.TextParseOptions{Ctx: ctx, Loc: time.Local, AllowTruncation: true}
+			parse, err := types.ParseAnyFunc(typ, opts)
+			if err != nil {
+				v.valid = func(context.Context, csvparser.Field) bool { return false }
+				break
+			}
+			// unquoted YEAR text is a number (see types.TextParseOptions)
+			opts.NumericYear = true
+			parseUnquoted, _ := types.ParseAnyFunc(typ, opts)
+			trimQuotes := id == types.T_json
+			v.valid = func(_ context.Context, field csvparser.Field) bool {
+				text := field.Val
+				if trimQuotes {
+					text = strings.Trim(text, "\"")
+				}
+				p := parseUnquoted
+				if field.HasStringQuote {
+					p = parse
+				}
+				_, err := p(text)
+				return err == nil
+			}
+		}
+		validators[i] = v
+	}
+	return validators
+}
+
+func isLegalLineWithValidators(ctx context.Context, param *tree.ExternParam, validators []fieldValidator, fields []csvparser.Field) bool {
+	for idx := range validators {
+		if ctx.Err() != nil {
+			return false
+		}
+		v := &validators[idx]
+		field := fields[idx]
+		emptyIsNull := false
+		if v.enumOrSet {
+			field.Val, emptyIsNull = normalizeEnumSetCSVValueWithContext(ctx, v.id, v.enumValues, field.Val)
+		} else if v.trim {
 			field.Val = strings.TrimSpace(field.Val)
 		}
-		isNullOrEmpty := field.IsNull || getNullFlag(param.NullMap, col.Name, field.Val) || emptyIsNull
-		if id != types.T_char && id != types.T_varchar &&
-			id != types.T_binary && id != types.T_varbinary && id != types.T_json && id != types.T_blob && id != types.T_text && id != types.T_datalink &&
-			id != types.T_enum && !isSet {
-			isNullOrEmpty = isNullOrEmpty || len(field.Val) == 0
-		}
+		isNullOrEmpty := field.IsNull || getNullFlag(param.NullMap, v.name, field.Val) || emptyIsNull ||
+			(v.emptyIsNull && len(field.Val) == 0)
 		if isNullOrEmpty {
 			continue
 		}
-		switch id {
-		case types.T_bool:
-			_, err := types.ParseBool(field.Val)
-			if err != nil {
-				return false
-			}
-
-		case types.T_bit:
-			if len(field.Val) > 8 {
-				return false
-			}
-			width := col.Typ.Width
-			var val uint64
-			for i := 0; i < len(field.Val); i++ {
-				val = (val << 8) | uint64(field.Val[i])
-			}
-			if val > uint64(1<<width-1) {
-				return false
-			}
-		case types.T_int8:
-			_, err := strconv.ParseInt(field.Val, 10, 8)
-			if err != nil {
-				if errors.Is(err, strconv.ErrRange) {
-					return false
-				}
-				f, err := strconv.ParseFloat(field.Val, 64)
-				if err != nil || f < math.MinInt8 || f > math.MaxInt8 {
-					return false
-				}
-			}
-		case types.T_int16:
-			_, err := strconv.ParseInt(field.Val, 10, 16)
-			if err != nil {
-				if errors.Is(err, strconv.ErrRange) {
-					return false
-				}
-				f, err := strconv.ParseFloat(field.Val, 64)
-				if err != nil || f < math.MinInt16 || f > math.MaxInt16 {
-					return false
-				}
-			}
-		case types.T_int32:
-			bits := 32
-			min, max := float64(math.MinInt32), float64(math.MaxInt32)
-			if (types.Type{Oid: types.T_int32, Width: col.Typ.Width}).IsMediumInt() {
-				bits = 24
-				min, max = -(1 << 23), (1<<23)-1
-			}
-			_, err := strconv.ParseInt(field.Val, 10, bits)
-			if err != nil {
-				if errors.Is(err, strconv.ErrRange) {
-					return false
-				}
-				f, err := strconv.ParseFloat(field.Val, 64)
-				if err != nil || f < min || f > max {
-					return false
-				}
-			}
-		case types.T_int64:
-			_, err := strconv.ParseInt(field.Val, 10, 64)
-			if err != nil {
-				if errors.Is(err, strconv.ErrRange) {
-					return false
-				}
-				f, err := strconv.ParseFloat(field.Val, 64)
-				if err != nil || f < math.MinInt64 || f > math.MaxInt64 {
-					return false
-				}
-			}
-		case types.T_uint8:
-			_, err := strconv.ParseUint(field.Val, 10, 8)
-			if err != nil {
-				if errors.Is(err, strconv.ErrRange) {
-					return false
-				}
-				f, err := strconv.ParseFloat(field.Val, 64)
-				if err != nil || f < 0 || f > math.MaxUint8 {
-					return false
-				}
-			}
-		case types.T_uint16:
-			_, err := strconv.ParseUint(field.Val, 10, 16)
-			if err != nil {
-				if errors.Is(err, strconv.ErrRange) {
-					return false
-				}
-				f, err := strconv.ParseFloat(field.Val, 64)
-				if err != nil || f < 0 || f > math.MaxUint16 {
-					return false
-				}
-			}
-		case types.T_uint32:
-			bits := 32
-			max := float64(math.MaxUint32)
-			if (types.Type{Oid: types.T_uint32, Width: col.Typ.Width}).IsMediumInt() {
-				bits = 24
-				max = (1 << 24) - 1
-			}
-			_, err := strconv.ParseUint(field.Val, 10, bits)
-			if err != nil {
-				if errors.Is(err, strconv.ErrRange) {
-					return false
-				}
-				f, err := strconv.ParseFloat(field.Val, 64)
-				if err != nil || f < 0 || f > max {
-					return false
-				}
-			}
-		case types.T_uint64:
-			if len(col.Typ.Enumvalues) > 0 {
-				// SET column: validate as set member name or numeric bitmap
-				_, err := types.ParseSet(col.Typ.Enumvalues, field.Val)
-				if err != nil {
-					return false
-				}
-			} else {
-				_, err := strconv.ParseUint(field.Val, 10, 64)
-				if err != nil {
-					if errors.Is(err, strconv.ErrRange) {
-						return false
-					}
-					f, err := strconv.ParseFloat(field.Val, 64)
-					if err != nil || f < 0 || f > math.MaxUint64 {
-						return false
-					}
-				}
-			}
-		case types.T_float32:
-			// origin float32 data type
-			if col.Typ.Scale < 0 || col.Typ.Width == 0 {
-				_, err := strconv.ParseFloat(field.Val, 32)
-				if err != nil {
-					return false
-				}
-			} else {
-				_, err := types.ParseDecimal128(field.Val, col.Typ.Width, col.Typ.Scale)
-				if err != nil {
-					return false
-				}
-			}
-		case types.T_float64:
-			// origin float64 data type
-			if col.Typ.Scale < 0 || col.Typ.Width == 0 {
-				_, err := strconv.ParseFloat(field.Val, 64)
-				if err != nil {
-					return false
-				}
-			} else {
-				_, err := types.ParseDecimal128(field.Val, col.Typ.Width, col.Typ.Scale)
-				if err != nil {
-					return false
-				}
-
-			}
-		case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary, types.T_blob, types.T_text, types.T_datalink:
-			continue
-		case types.T_array_float32:
-			_, err := types.StringToArrayToBytes[float32](field.Val)
-			if err != nil {
-				return false
-			}
-		case types.T_array_float64:
-			_, err := types.StringToArrayToBytes[float64](field.Val)
-			if err != nil {
-				return false
-			}
-		case types.T_array_bf16:
-			_, err := types.StringToArrayToBytes[types.BF16](field.Val)
-			if err != nil {
-				return false
-			}
-		case types.T_array_float16:
-			_, err := types.StringToArrayToBytes[types.Float16](field.Val)
-			if err != nil {
-				return false
-			}
-		case types.T_array_int8:
-			_, err := types.StringToArrayToBytes[int8](field.Val)
-			if err != nil {
-				return false
-			}
-		case types.T_array_uint8:
-			_, err := types.StringToArrayToBytes[uint8](field.Val)
-			if err != nil {
-				return false
-			}
-		case types.T_json:
-			if param.Format == tree.CSV {
-				field.Val = fmt.Sprintf("%v", strings.Trim(field.Val, "\""))
-				byteJson, err := types.ParseStringToByteJson(field.Val)
-				if err != nil {
-					return false
-				}
-				_, err = types.EncodeJson(byteJson)
-				if err != nil {
-					return false
-				}
-			}
-		case types.T_date:
-			_, err := types.ParseDateCast(field.Val)
-			if err != nil {
-				return false
-			}
-		case types.T_time:
-			_, err := types.ParseTime(field.Val, col.Typ.Scale)
-			if err != nil {
-				return false
-			}
-		case types.T_datetime:
-			_, err := types.ParseDatetime(field.Val, col.Typ.Scale)
-			if err != nil {
-				return false
-			}
-		case types.T_year:
-			if _, err := parseLoadDataYear(field); err != nil {
-				return false
-			}
-		case types.T_enum:
-			if _, err := types.ParseEnum(col.Typ.Enumvalues, field.Val); err != nil {
-				return false
-			}
-		case types.T_decimal64:
-			_, err := types.ParseDecimal64(field.Val, col.Typ.Width, col.Typ.Scale)
-			if err != nil {
-				// we tolerate loss of digits.
-				if !moerr.IsMoErrCode(err, moerr.ErrDataTruncated) {
-					return false
-				}
-			}
-		case types.T_decimal128:
-			_, err := types.ParseDecimal128(field.Val, col.Typ.Width, col.Typ.Scale)
-			if err != nil {
-				// we tolerate loss of digits.
-				if !moerr.IsMoErrCode(err, moerr.ErrDataTruncated) {
-					return false
-				}
-			}
-		case types.T_decimal256:
-			_, err := types.ParseDecimal256(field.Val, col.Typ.Width, col.Typ.Scale)
-			if err != nil {
-				// we tolerate loss of digits.
-				if !moerr.IsMoErrCode(err, moerr.ErrDataTruncated) {
-					return false
-				}
-			}
-		case types.T_timestamp:
-			// Note: isLegalLine is only used for file offset calculation in parallel LOAD DATA,
-			// not for actual data loading. It uses time.Local as fallback since proc is not available.
-			// The actual data loading uses getColData which correctly uses session timezone.
-			t := time.Local
-			_, err := types.ParseTimestamp(t, field.Val, col.Typ.Scale)
-			if err != nil {
-				return false
-			}
-		case types.T_uuid:
-			_, err := types.ParseUuid(field.Val)
-			if err != nil {
-				return false
-			}
-		default:
+		if !v.valid(ctx, field) {
 			return false
 		}
 	}
@@ -1353,6 +1261,17 @@ func makeType(typ *plan.Type, flag bool) types.Type {
 // the pipeline while the project casts the value.  Vectors are already parsed
 // by getColData in the non-parallel path, so keeping their target type here
 // avoids that duplicate large allocation.
+// appendFieldText appends a field's raw text. This is where file input
+// becomes a typed value, so a native Unicode column admits only valid text in
+// its charset.
+func appendFieldText(vec *vector.Vector, text string, mp *mpool.MPool) error {
+	value := []byte(text)
+	if err := types.ValidateCollationValue(*vec.GetType(), value); err != nil {
+		return err
+	}
+	return vector.AppendBytes(vec, value, false, mp)
+}
+
 func isDirectParallelLoadType(id types.T) bool {
 	return id == types.T_array_float32 || id == types.T_array_float64
 }
@@ -1412,8 +1331,6 @@ func checkLineStrict(param *ExternalParam) bool {
 	return true
 }
 
-const JsonNull = "\\N"
-
 // JsonBinaryKey is the single-key object wrapper JSONLINE OUTFILE uses to
 // export BINARY/VARBINARY/BLOB values: {"$binary":"<base64>"}. The wrapper
 // lets the jsonline loader distinguish MO-encoded binary payloads from plain-
@@ -1421,8 +1338,6 @@ const JsonNull = "\\N"
 // through byte-exact so historical plain-text files keep loading as-is
 // (matrixone#30635).
 const JsonBinaryKey = "$binary"
-
-var loadZeroBytes = []byte("0")
 
 func getNullFlag(nullMap map[string][]string, attr, field string) bool {
 	if nullMap == nil || len(nullMap[attr]) == 0 {
@@ -1469,6 +1384,10 @@ func isEnumMember(enumValues, name string) bool {
 // member names; numeric fallback follows that existing CSV policy, including
 // whitespace normalization. Unpadded values return early without parsing.
 func isPaddedSetInput(setValues, val string) bool {
+	return isPaddedSetInputWithContext(moerr.Context(), setValues, val)
+}
+
+func isPaddedSetInputWithContext(ctx context.Context, setValues, val string) bool {
 	if len(val) == 0 {
 		return false
 	}
@@ -1477,7 +1396,7 @@ func isPaddedSetInput(setValues, val string) bool {
 	if !unicode.IsSpace(first) && !unicode.IsSpace(last) {
 		return false
 	}
-	return types.MatchSetName(setValues, val)
+	return types.MatchSetNameWithContext(ctx, setValues, val)
 }
 
 // normalizeEnumSetCSVValue shares the member-aware trim and empty-to-NULL
@@ -1485,6 +1404,10 @@ func isPaddedSetInput(setValues, val string) bool {
 // Callers use it only for ENUM or uint64 with SET domain metadata, and apply
 // explicit NULL markers to the returned text before parsing it.
 func normalizeEnumSetCSVValue(id types.T, definition, val string) (text string, emptyIsNull bool) {
+	return normalizeEnumSetCSVValueWithContext(moerr.Context(), id, definition, val)
+}
+
+func normalizeEnumSetCSVValueWithContext(ctx context.Context, id types.T, definition, val string) (text string, emptyIsNull bool) {
 	if id == types.T_enum {
 		if isEnumMember(definition, val) {
 			return val, false
@@ -1492,7 +1415,7 @@ func normalizeEnumSetCSVValue(id types.T, definition, val string) (text string, 
 		val = strings.TrimSpace(val)
 		return val, len(val) == 0 && !isEnumMember(definition, "")
 	}
-	if !isPaddedSetInput(definition, val) {
+	if !isPaddedSetInputWithContext(ctx, definition, val) {
 		val = strings.TrimSpace(val)
 	}
 	return val, false
@@ -1518,75 +1441,12 @@ func shouldApplyLoadDataNonStrictAdjustments(param *ExternalParam) bool {
 		!param.StrictSqlMode
 }
 
-type loadDataTemporalValue struct {
-	date      types.Date
-	datetime  types.Datetime
-	timestamp types.Timestamp
-}
-
-func normalizeLoadDataNonStrictTemporalValue(
-	proc *process.Process,
-	id types.T,
-	scale int32,
-	val string,
-) (string, loadDataTemporalValue) {
-	var parsed loadDataTemporalValue
-	switch id {
-	case types.T_date:
-		var err error
-		parsed.date, err = types.ParseDateCast(val)
-		if err != nil {
-			parsed.date = types.ZeroDate
-			val = "0000-00-00"
-		}
-	case types.T_datetime:
-		var err error
-		parsed.datetime, err = types.ParseDatetime(val, scale)
-		if err != nil {
-			parsed.datetime = types.ZeroDatetime
-			val = "0000-00-00 00:00:00"
-		}
-	case types.T_timestamp:
-		tz := time.Local
-		if proc != nil {
-			tz = proc.GetSessionInfo().TimeZone
-			if tz == nil {
-				tz = time.Local
-			}
-		}
-		var err error
-		parsed.timestamp, err = types.ParseTimestamp(tz, val, scale)
-		if err != nil || !types.ValidTimestamp(parsed.timestamp) {
-			parsed.timestamp = types.ZeroTimestamp
-			val = "0000-00-00 00:00:00"
-		}
-	}
-	return val, parsed
-}
-
 func isLoadNumericZeroFillType(id types.T) bool {
-	switch id {
-	case types.T_bool,
-		types.T_int8, types.T_int16, types.T_int32, types.T_int64,
-		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
-		types.T_float32, types.T_float64,
-		types.T_decimal64, types.T_decimal128, types.T_decimal256:
-		return true
-	default:
-		return false
-	}
+	return id == types.T_bool || isLoadNumericAdjustedValueType(id)
 }
 
 func isLoadNumericAdjustedValueType(id types.T) bool {
-	switch id {
-	case types.T_int8, types.T_int16, types.T_int32, types.T_int64,
-		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
-		types.T_float32, types.T_float64,
-		types.T_decimal64, types.T_decimal128, types.T_decimal256:
-		return true
-	default:
-		return false
-	}
+	return id.IsInteger() || id.IsFloat() || id.IsDecimal()
 }
 
 func loadDataNonStrictNumericPrefix(val string) string {
@@ -1638,44 +1498,6 @@ func truncateLoadDataStringValue(val string, width int32) string {
 		return val
 	}
 	return string([]rune(val)[:width])
-}
-
-func appendLoadEmptyNumericZero(vec *vector.Vector, id types.T, asBytes bool, mp *mpool.MPool) error {
-	if asBytes {
-		return vector.AppendBytes(vec, loadZeroBytes, false, mp)
-	}
-	switch id {
-	case types.T_bool:
-		return vector.AppendFixed(vec, false, false, mp)
-	case types.T_int8:
-		return vector.AppendFixed(vec, int8(0), false, mp)
-	case types.T_int16:
-		return vector.AppendFixed(vec, int16(0), false, mp)
-	case types.T_int32:
-		return vector.AppendFixed(vec, int32(0), false, mp)
-	case types.T_int64:
-		return vector.AppendFixed(vec, int64(0), false, mp)
-	case types.T_uint8:
-		return vector.AppendFixed(vec, uint8(0), false, mp)
-	case types.T_uint16:
-		return vector.AppendFixed(vec, uint16(0), false, mp)
-	case types.T_uint32:
-		return vector.AppendFixed(vec, uint32(0), false, mp)
-	case types.T_uint64:
-		return vector.AppendFixed(vec, uint64(0), false, mp)
-	case types.T_float32:
-		return vector.AppendFixed(vec, float32(0), false, mp)
-	case types.T_float64:
-		return vector.AppendFixed(vec, float64(0), false, mp)
-	case types.T_decimal64:
-		return vector.AppendFixed(vec, types.Decimal64(0), false, mp)
-	case types.T_decimal128:
-		return vector.AppendFixed(vec, types.Decimal128{}, false, mp)
-	case types.T_decimal256:
-		return vector.AppendFixed(vec, types.Decimal256{}, false, mp)
-	default:
-		return moerr.NewInternalErrorNoCtxf("unsupported type %v for empty numeric LOAD DATA zero-fill", id)
-	}
 }
 
 // resolveExternalErrorMode decides, once per scan, whether the error-mode
@@ -1793,7 +1615,7 @@ func getOneRowData(proc *process.Process, bat *batch.Batch, line []csvparser.Fie
 // materialize: every user column NULL, __mo_filepath and __mo_file_line as
 // usual, and the two error columns describing the failure.
 func appendErrorRow(proc *process.Process, bat *batch.Batch, line []csvparser.Field, rowIdx int, param *ExternalParam, cause error) error {
-	mp := proc.GetMPool()
+	mp := param.outputPool(proc)
 	message := cause.Error()
 	text := recordText(line, param)
 	for _, attr := range param.Attrs {
@@ -1859,7 +1681,8 @@ func recordText(line []csvparser.Field, param *ExternalParam) string {
 }
 
 func materializeOneRow(proc *process.Process, bat *batch.Batch, line []csvparser.Field, rowIdx int, param *ExternalParam) error {
-	mp := proc.GetMPool()
+	mp := param.outputPool(proc)
+	loaders := param.columnLoaders(bat, proc)
 	// Kafka JSONL object conversion already checks the declared key count.
 	// Its field slice contains only projected data positions, so its length
 	// cannot be used as the record width. Synthetic attrs are filled by
@@ -1871,8 +1694,8 @@ func materializeOneRow(proc *process.Process, bat *batch.Batch, line []csvparser
 				return err
 			}
 		}
-		for _, attr := range param.Attrs {
-			if err := getColData(bat, line, rowIdx, param, mp, attr, proc); err != nil {
+		for i, attr := range param.Attrs {
+			if err := loaders[i].load(bat.Vecs[attr.ColIndex], line, rowIdx, param, proc, mp); err != nil {
 				return err
 			}
 		}
@@ -1880,17 +1703,17 @@ func materializeOneRow(proc *process.Process, bat *batch.Batch, line []csvparser
 	}
 
 	if kafkaJSON || int32(len(line)) >= param.ColumnListLen {
-		for _, attr := range param.Attrs {
-			if err := getColData(bat, line, rowIdx, param, mp, attr, proc); err != nil {
+		for i, attr := range param.Attrs {
+			if err := loaders[i].load(bat.Vecs[attr.ColIndex], line, rowIdx, param, proc, mp); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
 
-	for _, attr := range param.Attrs {
+	for i, attr := range param.Attrs {
 		if attr.ColFieldIndex < int32(len(line)) {
-			if err := getColData(bat, line, rowIdx, param, mp, attr, proc); err != nil {
+			if err := loaders[i].load(bat.Vecs[attr.ColIndex], line, rowIdx, param, proc, mp); err != nil {
 				return err
 			}
 			continue
@@ -1909,633 +1732,65 @@ func loadTimeTextInput(param *ExternalParam, id types.T) bool {
 		param.Extern.Format != tree.PARQUET && param.Extern.Format != tree.ARROW
 }
 
-// parseCSVInt preserves the integer fast path and LOAD conversion policy. Only
-// unquoted external CSV decimal text uses exact assignment rounding.
-// An initial integer overflow can precede an exponent that scales into range;
-// validate the complete decimal value before enforcing the destination width.
-func parseCSVInt(field csvparser.Field, bits int, round bool) (int64, error) {
-	value, err := strconv.ParseInt(field.Val, 10, bits)
-	if err == nil || !round || field.HasStringQuote {
-		return value, err
-	}
-	integer, err := function.ParseDecimalInteger(field.Val)
-	if err != nil {
-		return 0, err
-	}
-	return strconv.ParseInt(integer, 10, bits)
+// isAttributedDecimalStagingTarget reports a decimal target carrying the
+// unsigned attribute mask — the type contract the text-staging decisions
+// read at allocation, field decoding and mapper rendering.
+func isAttributedDecimalStagingTarget(typ *plan.Type) bool {
+	return typ != nil && types.T(typ.Id).IsDecimal() &&
+		typ.NumericAttributes&types.NumericAttributeUnsigned != 0
 }
 
-func parseCSVUint(field csvparser.Field, bits int, round bool) (uint64, error) {
-	value, err := strconv.ParseUint(field.Val, 10, bits)
-	if err == nil || !round || field.HasStringQuote {
-		return value, err
+// loadAttributedDecimalTextInput is the attributed DECIMAL text staging
+// predicate: the shared admission boundary classifies raw field text
+// (CSV/JSONLINE) or mapper-rendered text (Parquet/Arrow) for LOAD targets
+// carrying the unsigned attribute. Unlike TIME's textual input, this covers
+// every physical format.
+func loadAttributedDecimalTextInput(param *ExternalParam, typ *plan.Type) bool {
+	if param == nil || param.Extern == nil ||
+		param.Extern.ExternType != int32(plan.ExternType_LOAD) {
+		return false
 	}
-	integer, err := function.ParseDecimalInteger(field.Val)
-	if err != nil {
-		return 0, err
-	}
-	// Keep negative zero accepted, while negative fractions that round to zero
-	// still fail unsigned conversion as before.
-	if integer == "-0" {
-		mantissa := field.Val
-		if exponent := strings.IndexAny(mantissa, "eE"); exponent >= 0 {
-			mantissa = mantissa[:exponent]
-		}
-		if strings.Trim(mantissa, "-0.") == "" {
-			integer = "0"
-		}
-	}
-	return strconv.ParseUint(integer, 10, bits)
+	return isAttributedDecimalStagingTarget(typ)
 }
 
-func getColData(bat *batch.Batch, line []csvparser.Field, rowIdx int, param *ExternalParam, mp *mpool.MPool, attr plan.ExternAttr, proc *process.Process) error {
-	colIdx := attr.ColIndex
-	colName := attr.ColName
-	vec := bat.Vecs[colIdx]
-	col := param.Cols[colIdx]
-
-	fieldIdx := attr.ColFieldIndex
-
-	var colId uint64
-	if col != nil {
-		colId = col.ColId
+// jsonNumberBitLexeme converts the canonical decimal lexeme of a nonnegative
+// integer JSON NUMBER token into that BIT value's canonical big-endian byte
+// encoding (single 0x00 for zero, no leading zero bytes, at most 8 bytes).
+// It returns false for everything else -- digits with leading zeros, signs,
+// fractions, exponents, values above uint64, or values above the BIT width
+// -- and the caller keeps the token text, preserving today's byte conversion
+// values and errors bit-for-bit.
+func jsonNumberBitLexeme(lexeme string, width int32) (string, bool) {
+	if len(lexeme) == 0 || len(lexeme) > 20 {
+		return "", false
 	}
-	field := getFieldFromLine(line, colName, colId, param, fieldIdx)
-	id := types.T(col.Typ.Id)
-	// SET is stored as uint64 but is a logical string type: it must not get
-	// the numeric empty-to-zero fill or numeric-prefix rewriting ("0" may be a
-	// member name).
-	isSet := id == types.T_uint64 && len(col.Typ.Enumvalues) > 0
-	loadDataNonStrictAdjustments := shouldApplyLoadDataNonStrictAdjustments(param)
-	trimSpace := false
-	emptyIsNull := false
-	// T_bit carries raw bytes (parsed byte-by-byte, not as text), so whitespace
-	// bytes are data and must not be trimmed (a whitespace-only bit value would
-	// otherwise even be converted to NULL below).
-	if id == types.T_enum || isSet {
-		field.Val, emptyIsNull = normalizeEnumSetCSVValue(id, col.Typ.Enumvalues, field.Val)
-	} else if id != types.T_char && id != types.T_varchar && id != types.T_json &&
-		id != types.T_binary && id != types.T_varbinary && id != types.T_blob && id != types.T_text && id != types.T_datalink &&
-		id != types.T_bit {
-		field.Val = strings.TrimSpace(field.Val)
-		trimSpace = true
-	}
-	// ES|QL CSV renders dates as ISO 8601 UTC ("2026-01-15T10:20:30.123Z");
-	// MO's temporal parsers reject the trailing 'Z' and interpret zone-less
-	// text in the session time zone, so both ESQL paths (foreign table and
-	// schema-mode esql_tvf) rewrite the value as session-zone wall clock,
-	// preserving the UTC instant.
-	if param.ESQLTemporalUTC &&
-		(id == types.T_timestamp || id == types.T_datetime || id == types.T_date) {
-		field.Val = normalizeISO8601Zulu(field.Val, proc.GetSessionInfo().TimeZone)
-	}
-	mappedNull := getNullFlag(param.Extern.NullMap, colName, field.Val)
-	isNullOrEmpty := field.IsNull || mappedNull || emptyIsNull
-	emptyNumericField := len(field.Val) == 0 && !field.IsNull && !mappedNull && !isSet && shouldLoadEmptyNumericAsZero(param, id)
-	if emptyNumericField {
-		field.Val = "0"
-		isNullOrEmpty = false
-	} else if trimSpace && len(field.Val) == 0 && !isNullOrEmpty {
-		isNullOrEmpty = true
-	}
-	if isNullOrEmpty {
-		return vector.AppendBytes(vec, nil, true, mp)
-	}
-
-	var temporalValue loadDataTemporalValue
-	if loadDataNonStrictAdjustments {
-		switch {
-		case isLoadNumericAdjustedValueType(id) && !isSet:
-			if !field.HasStringQuote {
-				field.Val = loadDataNonStrictNumericPrefix(field.Val)
-			}
-		case id == types.T_date || id == types.T_datetime || id == types.T_timestamp:
-			field.Val, temporalValue = normalizeLoadDataNonStrictTemporalValue(proc, id, col.Typ.Scale, field.Val)
-		case id == types.T_char || id == types.T_varchar:
-			field.Val = truncateLoadDataStringValue(field.Val, col.Typ.Width)
+	for i := 0; i < len(lexeme); i++ {
+		if lexeme[i] < '0' || lexeme[i] > '9' {
+			return "", false
 		}
 	}
-
-	// In strict SQL mode (non-LOCAL load), an over-width CHAR/VARCHAR value is
-	// rejected instead of silently truncated, matching strict assignment casts
-	// (cast_strict) and MySQL's "Data too long" behavior. Uses rune count, like
-	// strToStr. LOCAL / non-strict loads keep the lenient (truncate) behavior.
-	if checkLineStrict(param) && (id == types.T_char || id == types.T_varchar) &&
-		col.Typ.Width > 0 && utf8.RuneCountInString(field.Val) > int(col.Typ.Width) {
-		return moerr.NewInternalErrorf(param.Ctx, "Data too long for column '%s' at row %d", colName, rowIdx+1)
+	if len(lexeme) > 1 && lexeme[0] == '0' {
+		return "", false
 	}
-
-	if (param.ParallelLoad && !isDirectParallelLoadType(id)) || loadTimeTextInput(param, id) {
-		err := vector.AppendBytes(vec, []byte(field.Val), false, mp)
-		if err != nil {
-			return err
-		}
-		return nil
-	}
-
-	roundExternalInteger := param.Extern.ExternType == int32(plan.ExternType_EXTERNAL_TB) && param.Extern.Format == tree.CSV
-	switch id {
-	case types.T_bool:
-		b, err := types.ParseBool(field.Val)
-		if err != nil {
-			return err
-		}
-		if err = vector.AppendFixed(vec, b, false, mp); err != nil {
-			return err
-		}
-	case types.T_bit:
-		if len(field.Val) > 8 {
-			return moerr.NewInternalErrorf(param.Ctx, "data too long, len(val) = %v", len(field.Val))
-		}
-
-		width := col.Typ.Width
-		var val uint64
-		for i := 0; i < len(field.Val); i++ {
-			val = (val << 8) | uint64(field.Val[i])
-		}
-		if val > uint64(1<<width-1) {
-			return moerr.NewInternalErrorf(param.Ctx, "data too long, type width = %d, val = %b", width, val)
-		}
-
-		if err := vector.AppendFixed(vec, val, false, mp); err != nil {
-			return err
-		}
-	case types.T_int8:
-		d, err := parseCSVInt(field, 8, roundExternalInteger)
-		if err == nil {
-			if err := vector.AppendFixed(vec, int8(d), false, mp); err != nil {
-				return err
-			}
-		} else {
-			// if field.HasStringQuote is true, like load "1.9" into int type, return error, if load 1.9, can load successful
-			if roundExternalInteger || errors.Is(err, strconv.ErrRange) || field.HasStringQuote {
-				logutil.Errorf("parse field[%v] err:%v", field.Val, err)
-				return moerr.NewInternalErrorf(param.Ctx, "the input value '%v' is not int8 type for column %d", field.Val, colIdx)
-			}
-			f, err := strconv.ParseFloat(field.Val, 64)
-			if err != nil || f < math.MinInt8 || f > math.MaxInt8 {
-				logutil.Errorf("parse field[%v] err:%v", field.Val, err)
-				return moerr.NewInternalErrorf(param.Ctx, "the input value '%v' is not int8 type for column %d", field.Val, colIdx)
-			}
-			if err := vector.AppendFixed(vec, int8(f), false, mp); err != nil {
-				return err
-			}
-		}
-	case types.T_int16:
-		d, err := parseCSVInt(field, 16, roundExternalInteger)
-		if err == nil {
-			if err := vector.AppendFixed(vec, int16(d), false, mp); err != nil {
-				return err
-			}
-		} else {
-			if roundExternalInteger || errors.Is(err, strconv.ErrRange) || field.HasStringQuote {
-				logutil.Errorf("parse field[%v] err:%v", field.Val, err)
-				return moerr.NewInternalErrorf(param.Ctx, "the input value '%v' is not int16 type for column %d", field.Val, colIdx)
-			}
-			f, err := strconv.ParseFloat(field.Val, 64)
-			if err != nil || f < math.MinInt16 || f > math.MaxInt16 {
-				logutil.Errorf("parse field[%v] err:%v", field.Val, err)
-				return moerr.NewInternalErrorf(param.Ctx, "the input value '%v' is not int16 type for column %d", field.Val, colIdx)
-			}
-			if err := vector.AppendFixed(vec, int16(f), false, mp); err != nil {
-				return err
-			}
-		}
-	case types.T_int32:
-		bits := 32
-		min, max := float64(math.MinInt32), float64(math.MaxInt32)
-		valueType := "int32"
-		if (types.Type{Oid: types.T_int32, Width: col.Typ.Width}).IsMediumInt() {
-			bits = 24
-			min, max = -(1 << 23), (1<<23)-1
-			valueType = "mediumint"
-		}
-		d, err := parseCSVInt(field, bits, roundExternalInteger)
-		if err == nil {
-			if err := vector.AppendFixed(vec, int32(d), false, mp); err != nil {
-				return err
-			}
-		} else {
-			if roundExternalInteger || errors.Is(err, strconv.ErrRange) || field.HasStringQuote {
-				logutil.Errorf("parse field[%v] err:%v", field.Val, err)
-				return moerr.NewInternalErrorf(param.Ctx, "the input value '%v' is not %s type for column %d", field.Val, valueType, colIdx)
-			}
-			f, err := strconv.ParseFloat(field.Val, 64)
-			if err != nil || f < min || f > max {
-				logutil.Errorf("parse field[%v] err:%v", field.Val, err)
-				return moerr.NewInternalErrorf(param.Ctx, "the input value '%v' is not %s type for column %d", field.Val, valueType, colIdx)
-			}
-			if err := vector.AppendFixed(vec, int32(f), false, mp); err != nil {
-				return err
-			}
-		}
-	case types.T_int64:
-		d, err := parseCSVInt(field, 64, roundExternalInteger)
-		if err == nil {
-			if err := vector.AppendFixed(vec, d, false, mp); err != nil {
-				return err
-			}
-		} else {
-			if roundExternalInteger || errors.Is(err, strconv.ErrRange) || field.HasStringQuote {
-				logutil.Errorf("parse field[%v] err:%v", field.Val, err)
-				return moerr.NewInternalErrorf(param.Ctx, "the input value '%v' is not int64 type for column %d", field.Val, colIdx)
-			}
-			f, err := strconv.ParseFloat(field.Val, 64)
-			if err != nil || f < math.MinInt64 || f > math.MaxInt64 {
-				logutil.Errorf("parse field[%v] err:%v", field.Val, err)
-				return moerr.NewInternalErrorf(param.Ctx, "the input value '%v' is not int64 type for column %d", field.Val, colIdx)
-			}
-			if err := vector.AppendFixed(vec, int64(f), false, mp); err != nil {
-				return err
-			}
-		}
-	case types.T_uint8:
-		d, err := parseCSVUint(field, 8, roundExternalInteger)
-		if err == nil {
-			if err := vector.AppendFixed(vec, uint8(d), false, mp); err != nil {
-				return err
-			}
-		} else {
-			if roundExternalInteger || errors.Is(err, strconv.ErrRange) || field.HasStringQuote {
-				logutil.Errorf("parse field[%v] err:%v", field.Val, err)
-				return moerr.NewInternalErrorf(param.Ctx, "the input value '%v' is not uint8 type for column %d", field.Val, colIdx)
-			}
-			f, err := strconv.ParseFloat(field.Val, 64)
-			if err != nil || f < 0 || f > math.MaxUint8 {
-				logutil.Errorf("parse field[%v] err:%v", field.Val, err)
-				return moerr.NewInternalErrorf(param.Ctx, "the input value '%v' is not uint8 type for column %d", field.Val, colIdx)
-			}
-			if err := vector.AppendFixed(vec, uint8(f), false, mp); err != nil {
-				return err
-			}
-		}
-	case types.T_uint16:
-		d, err := parseCSVUint(field, 16, roundExternalInteger)
-		if err == nil {
-			if err := vector.AppendFixed(vec, uint16(d), false, mp); err != nil {
-				return err
-			}
-		} else {
-			if roundExternalInteger || errors.Is(err, strconv.ErrRange) || field.HasStringQuote {
-				logutil.Errorf("parse field[%v] err:%v", field.Val, err)
-				return moerr.NewInternalErrorf(param.Ctx, "the input value '%v' is not uint16 type for column %d", field.Val, colIdx)
-			}
-			f, err := strconv.ParseFloat(field.Val, 64)
-			if err != nil || f < 0 || f > math.MaxUint16 {
-				logutil.Errorf("parse field[%v] err:%v", field.Val, err)
-				return moerr.NewInternalErrorf(param.Ctx, "the input value '%v' is not uint16 type for column %d", field.Val, colIdx)
-			}
-			if err := vector.AppendFixed(vec, uint16(f), false, mp); err != nil {
-				return err
-			}
-		}
-	case types.T_uint32:
-		bits := 32
-		max := float64(math.MaxUint32)
-		valueType := "uint32"
-		if (types.Type{Oid: types.T_uint32, Width: col.Typ.Width}).IsMediumInt() {
-			bits = 24
-			max = (1 << 24) - 1
-			valueType = "mediumint unsigned"
-		}
-		d, err := parseCSVUint(field, bits, roundExternalInteger)
-		if err == nil {
-			if err := vector.AppendFixed(vec, uint32(d), false, mp); err != nil {
-				return err
-			}
-		} else {
-			if roundExternalInteger || errors.Is(err, strconv.ErrRange) || field.HasStringQuote {
-				logutil.Errorf("parse field[%v] err:%v", field.Val, err)
-				return moerr.NewInternalErrorf(param.Ctx, "the input value '%v' is not %s type for column %d", field.Val, valueType, colIdx)
-			}
-			f, err := strconv.ParseFloat(field.Val, 64)
-			if err != nil || f < 0 || f > max {
-				logutil.Errorf("parse field[%v] err:%v", field.Val, err)
-				return moerr.NewInternalErrorf(param.Ctx, "the input value '%v' is not %s type for column %d", field.Val, valueType, colIdx)
-			}
-			if err := vector.AppendFixed(vec, uint32(f), false, mp); err != nil {
-				return err
-			}
-		}
-	case types.T_uint64:
-		if len(col.Typ.Enumvalues) > 0 {
-			// SET column: parse member names or numeric bitmap
-			d, err := types.ParseSet(col.Typ.Enumvalues, field.Val)
-			if err != nil {
-				logutil.Errorf("parse field[%v] err:%v", field.Val, err)
-				return err
-			}
-			if err := vector.AppendFixed(vec, d, false, mp); err != nil {
-				return err
-			}
-		} else {
-			d, err := parseCSVUint(field, 64, roundExternalInteger)
-			if err == nil {
-				if err := vector.AppendFixed(vec, d, false, mp); err != nil {
-					return err
-				}
-			} else {
-				if roundExternalInteger || errors.Is(err, strconv.ErrRange) || field.HasStringQuote {
-					logutil.Errorf("parse field[%v] err:%v", field.Val, err)
-					return moerr.NewInternalErrorf(param.Ctx, "the input value '%v' is not uint64 type for column %d", field.Val, colIdx)
-				}
-				f, err := strconv.ParseFloat(field.Val, 64)
-				if err != nil || f < 0 || f > math.MaxUint64 {
-					logutil.Errorf("parse field[%v] err:%v", field.Val, err)
-					return moerr.NewInternalErrorf(param.Ctx, "the input value '%v' is not uint64 type for column %d", field.Val, colIdx)
-				}
-				if err := vector.AppendFixed(vec, uint64(f), false, mp); err != nil {
-					return err
-				}
-			}
-		}
-	case types.T_float32:
-		// origin float32 data type
-		if vec.GetType().Scale < 0 || vec.GetType().Width == 0 {
-			d, err := strconv.ParseFloat(field.Val, 32)
-			if err != nil {
-				logutil.Errorf("parse field[%v] err:%v", field.Val, err)
-				return moerr.NewInternalErrorf(param.Ctx, "the input value '%v' is not float32 type for column %d", field.Val, colIdx)
-			}
-			if err := vector.AppendFixed(vec, float32(d), false, mp); err != nil {
-				return err
-			}
-		} else {
-			d, err := types.ParseDecimal128(field.Val, vec.GetType().Width, vec.GetType().Scale)
-			if err != nil {
-				logutil.Errorf("parse field[%v] err:%v", field.Val, err)
-				return moerr.NewInternalErrorf(param.Ctx, "the input value '%v' is not float32 type for column %d", field.Val, colIdx)
-			}
-			if err := vector.AppendFixed(vec, float32(types.Decimal128ToFloat64(d, vec.GetType().Scale)), false, mp); err != nil {
-				return err
-			}
-		}
-	case types.T_float64:
-		// origin float64 data type
-		if vec.GetType().Scale < 0 || vec.GetType().Width == 0 {
-			d, err := strconv.ParseFloat(field.Val, 64)
-			if err != nil {
-				logutil.Errorf("parse field[%v] err:%v", field.Val, err)
-				return moerr.NewInternalErrorf(param.Ctx, "the input value '%v' is not float64 type for column %d", field.Val, colIdx)
-			}
-			if err := vector.AppendFixed(vec, d, false, mp); err != nil {
-				return err
-			}
-		} else {
-			d, err := types.ParseDecimal128(field.Val, vec.GetType().Width, vec.GetType().Scale)
-			if err != nil {
-				logutil.Errorf("parse field[%v] err:%v", field.Val, err)
-				return moerr.NewInternalErrorf(param.Ctx, "the input value '%v' is not float64 type for column %d", field.Val, colIdx)
-			}
-			if err := vector.AppendFixed(vec, types.Decimal128ToFloat64(d, vec.GetType().Scale), false, mp); err != nil {
-				return err
-			}
-		}
-	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary, types.T_blob, types.T_text, types.T_datalink:
-		err := vector.AppendBytes(vec, []byte(field.Val), false, mp)
-		if err != nil {
-			return err
-		}
-	case types.T_array_float32:
-		arr, err := types.StringToArray[float32](field.Val)
-		if err != nil {
-			return err
-		}
-		if int(vec.GetType().Width) != types.MaxArrayDimension && int(vec.GetType().Width) != len(arr) {
-			return moerr.NewArrayDefMismatchNoCtx(int(vec.GetType().Width), len(arr))
-		}
-		if err = vector.AppendBytes(vec, types.ArrayToBytes[float32](arr), false, mp); err != nil {
-			return err
-		}
-	case types.T_array_float64:
-		arr, err := types.StringToArray[float64](field.Val)
-		if err != nil {
-			return err
-		}
-		if int(vec.GetType().Width) != types.MaxArrayDimension && int(vec.GetType().Width) != len(arr) {
-			return moerr.NewArrayDefMismatchNoCtx(int(vec.GetType().Width), len(arr))
-		}
-		if err = vector.AppendBytes(vec, types.ArrayToBytes[float64](arr), false, mp); err != nil {
-			return err
-		}
-	case types.T_array_bf16:
-		arr, err := types.StringToArray[types.BF16](field.Val)
-		if err != nil {
-			return err
-		}
-		if int(vec.GetType().Width) != types.MaxArrayDimension && int(vec.GetType().Width) != len(arr) {
-			return moerr.NewArrayDefMismatchNoCtx(int(vec.GetType().Width), len(arr))
-		}
-		if err = vector.AppendBytes(vec, types.ArrayToBytes[types.BF16](arr), false, mp); err != nil {
-			return err
-		}
-	case types.T_array_float16:
-		arr, err := types.StringToArray[types.Float16](field.Val)
-		if err != nil {
-			return err
-		}
-		if int(vec.GetType().Width) != types.MaxArrayDimension && int(vec.GetType().Width) != len(arr) {
-			return moerr.NewArrayDefMismatchNoCtx(int(vec.GetType().Width), len(arr))
-		}
-		if err = vector.AppendBytes(vec, types.ArrayToBytes[types.Float16](arr), false, mp); err != nil {
-			return err
-		}
-	case types.T_array_int8:
-		arr, err := types.StringToArray[int8](field.Val)
-		if err != nil {
-			return err
-		}
-		if int(vec.GetType().Width) != types.MaxArrayDimension && int(vec.GetType().Width) != len(arr) {
-			return moerr.NewArrayDefMismatchNoCtx(int(vec.GetType().Width), len(arr))
-		}
-		if err = vector.AppendBytes(vec, types.ArrayToBytes[int8](arr), false, mp); err != nil {
-			return err
-		}
-	case types.T_array_uint8:
-		arr, err := types.StringToArray[uint8](field.Val)
-		if err != nil {
-			return err
-		}
-		if int(vec.GetType().Width) != types.MaxArrayDimension && int(vec.GetType().Width) != len(arr) {
-			return moerr.NewArrayDefMismatchNoCtx(int(vec.GetType().Width), len(arr))
-		}
-		if err = vector.AppendBytes(vec, types.ArrayToBytes[uint8](arr), false, mp); err != nil {
-			return err
-		}
-	case types.T_json:
-		var jsonBytes []byte
-		if param.Extern.Format != tree.CSV {
-			jsonBytes = []byte(field.Val)
-		} else {
-			field.Val = fmt.Sprintf("%v", strings.Trim(field.Val, "\""))
-			byteJson, err := types.ParseStringToByteJson(field.Val)
-			if err != nil {
-				logutil.Errorf("parse field[%v] err:%v", field.Val, err)
-				return moerr.NewInternalErrorf(param.Ctx, "the input value '%v' is not json type for column %d", field.Val, colIdx)
-			}
-			jsonBytes, err = types.EncodeJson(byteJson)
-			if err != nil {
-				logutil.Errorf("encode json[%v] err:%v", field.Val, err)
-				return moerr.NewInternalErrorf(param.Ctx, "the input value '%v' is not json type for column %d", field.Val, colIdx)
-			}
-		}
-
-		if err := vector.AppendBytes(vec, jsonBytes, false, mp); err != nil {
-			return err
-		}
-	case types.T_date:
-		d := temporalValue.date
-		if !loadDataNonStrictAdjustments {
-			var err error
-			d, err = types.ParseDateCast(field.Val)
-			if err != nil {
-				logutil.Errorf("parse field[%v] err:%v", field.Val, err)
-				return moerr.NewInternalErrorf(param.Ctx, "the input value '%v' is not Date type for column %d", field.Val, colIdx)
-			}
-		}
-
-		if err := vector.AppendFixed(vec, d, false, mp); err != nil {
-			return err
-		}
-	case types.T_time:
-		d, err := types.ParseTime(field.Val, vec.GetType().Scale)
-		if err != nil {
-			logutil.Errorf("parse field[%v] err:%v", field.Val, err)
-			return moerr.NewInternalErrorf(param.Ctx, "the input value '%v' is not Time type for column %d", field.Val, colIdx)
-		}
-
-		if err := vector.AppendFixed(vec, d, false, mp); err != nil {
-			return err
-		}
-	case types.T_datetime:
-		d := temporalValue.datetime
-		if !loadDataNonStrictAdjustments {
-			var err error
-			d, err = types.ParseDatetime(field.Val, vec.GetType().Scale)
-			if err != nil {
-				logutil.Errorf("parse field[%v] err:%v", field.Val, err)
-				return moerr.NewInternalErrorf(param.Ctx, "the input value '%v' is not Datetime type for column %d", field.Val, colIdx)
-			}
-		}
-		if err := vector.AppendFixed(vec, d, false, mp); err != nil {
-			return err
-		}
-	case types.T_year:
-		d, err := parseLoadDataYear(field)
-		if err != nil {
-			logutil.Errorf("parse field[%v] err:%v", field.Val, err)
-			return moerr.NewInternalErrorf(param.Ctx, "the input value '%v' is not Year type for column %d", field.Val, colIdx)
-		}
-		if err := vector.AppendFixed(vec, d, false, mp); err != nil {
-			return err
-		}
-	case types.T_enum:
-		v, err := types.ParseEnum(col.Typ.Enumvalues, field.Val)
-		if err != nil {
-			return err
-		}
-		return vector.AppendFixed(vec, v, false, mp)
-	case types.T_decimal64:
-		d, err := types.ParseDecimal64(field.Val, vec.GetType().Width, vec.GetType().Scale)
-		if err != nil {
-			// we tolerate loss of digits.
-			if !moerr.IsMoErrCode(err, moerr.ErrDataTruncated) {
-				logutil.Errorf("parse field[%v] err:%v", field.Val, err)
-				return moerr.NewInternalErrorf(param.Ctx, "the input value '%v' is invalid Decimal64 type for column %d", field.Val, colIdx)
-			}
-		}
-		if err := vector.AppendFixed(vec, d, false, mp); err != nil {
-			return err
-		}
-	case types.T_decimal128:
-		d, err := types.ParseDecimal128(field.Val, vec.GetType().Width, vec.GetType().Scale)
-		if err != nil {
-			// we tolerate loss of digits.
-			if !moerr.IsMoErrCode(err, moerr.ErrDataTruncated) {
-				logutil.Errorf("parse field[%v] err:%v", field.Val, err)
-				return moerr.NewInternalErrorf(param.Ctx, "the input value '%v' is invalid Decimal128 type for column %d", field.Val, colIdx)
-			}
-		}
-		if err := vector.AppendFixed(vec, d, false, mp); err != nil {
-			return err
-		}
-	case types.T_decimal256:
-		d, err := types.ParseDecimal256(field.Val, vec.GetType().Width, vec.GetType().Scale)
-		if err != nil {
-			// we tolerate loss of digits.
-			if !moerr.IsMoErrCode(err, moerr.ErrDataTruncated) {
-				logutil.Errorf("parse field[%v] err:%v", field.Val, err)
-				return moerr.NewInternalErrorf(param.Ctx, "the input value '%v' is invalid Decimal256 type for column %d", field.Val, colIdx)
-			}
-		}
-		if err := vector.AppendFixed(vec, d, false, mp); err != nil {
-			return err
-		}
-	case types.T_timestamp:
-		d := temporalValue.timestamp
-		if !loadDataNonStrictAdjustments {
-			t := time.Local
-			if proc != nil {
-				t = proc.GetSessionInfo().TimeZone
-				if t == nil {
-					t = time.Local
-				}
-			}
-			var err error
-			d, err = types.ParseTimestamp(t, field.Val, vec.GetType().Scale)
-			if err != nil {
-				logutil.Errorf("parse field[%v] err:%v", field.Val, err)
-				return moerr.NewInternalErrorf(param.Ctx, "the input value '%v' is not Timestamp type for column %d", field.Val, colIdx)
-			}
-			if !types.ValidTimestamp(d) {
-				return moerr.NewInternalErrorf(param.Ctx, "the input value '%v' is not Timestamp type for column %d", field.Val, colIdx)
-			}
-		}
-		if err := vector.AppendFixed(vec, d, false, mp); err != nil {
-			return err
-		}
-	case types.T_uuid:
-		d, err := types.ParseUuid(field.Val)
-		if err != nil {
-			logutil.Errorf("parse field[%v] err:%v", field.Val, err)
-			return moerr.NewInternalErrorf(param.Ctx, "the input value '%v' is not uuid type for column %d", field.Val, colIdx)
-		}
-		if err := vector.AppendFixed(vec, d, false, mp); err != nil {
-			return err
-		}
-	case types.T_geometry, types.T_geometry32:
-		// The CSV field is (E)WKT text such as "POINT (-87.6 41.8)". Normalize it
-		// to the stored bare-WKB form (float32 for GEOMETRY32) and enforce the
-		// column's declared subtype, exactly like cast_geometry_to_subtype does
-		// for an INSERT, so an external read and an INSERT store identical bytes.
-		// The column subtype is carried in Typ.Scale as a geo.Subtype enum.
-		columnSubtype := ""
-		if s := geo.Subtype(col.Typ.Scale); s != geo.GENERIC {
-			columnSubtype = strings.ToUpper(s.String())
-		}
-		wkb, err := function.NormalizeGeometryForStorage(proc, []byte(field.Val), columnSubtype, id == types.T_geometry32)
-		if err != nil {
-			logutil.Errorf("parse field[%v] err:%v", field.Val, err)
-			return moerr.NewInternalErrorf(param.Ctx, "the input value '%v' is not a valid geometry for column %d: %v", field.Val, colIdx, err)
-		}
-		if err := vector.AppendBytes(vec, wkb, false, mp); err != nil {
-			return err
-		}
-	default:
-		return moerr.NewInternalErrorf(param.Ctx, "the value type %s is not support now", id.String())
-	}
-	return nil
-}
-
-func parseLoadDataYear(field csvparser.Field) (types.MoYear, error) {
-	if field.HasStringQuote {
-		return types.ParseMoYear(field.Val)
-	}
-	d, err := strconv.ParseInt(field.Val, 10, 64)
+	value, err := strconv.ParseUint(lexeme, 10, 64)
 	if err != nil {
-		return 0, err
+		return "", false
 	}
-	return types.ParseMoYearFromInt(d)
+	// A BIT(64) target accepts the whole uint64 domain; narrower widths are
+	// clamped so out-of-width tokens keep the pre-existing conversion path.
+	if width > 0 && width < 64 && value > 1<<uint(width)-1 {
+		return "", false
+	}
+	var buf [8]byte
+	for i := 7; i >= 0; i-- {
+		buf[i] = byte(value)
+		value >>= 8
+	}
+	n := 8
+	for n > 1 && buf[8-n] == 0 {
+		n--
+	}
+	return string(buf[8-n:]), true
 }
 
 func loadFormatIsValid(param *tree.ExternParam) bool {

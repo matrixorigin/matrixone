@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -41,10 +42,33 @@ type MemPKFilterSpec struct {
 	Keys [][]byte
 }
 
+// workspaceINLookup is pointer-owned because MemPKFilter is copied by value.
+// Candidate bytes are immutable until the filter generation is retired.
+type workspaceINLookup struct {
+	once sync.Once
+	keys [][]byte
+	set  map[string]struct{}
+}
+
+func (l *workspaceINLookup) contains(key []byte) (bool, bool) {
+	l.once.Do(func() {
+		set := make(map[string]struct{}, len(l.keys))
+		for _, candidate := range l.keys {
+			set[string(candidate)] = struct{}{}
+		}
+		l.set = set
+	})
+	if l.set == nil {
+		return false, false
+	}
+	_, ok := l.set[string(key)]
+	return ok, true
+}
+
 type MemPKFilter struct {
 	op        int
 	packed    [][]byte
-	inSet     map[string]struct{}
+	lookup    *workspaceINLookup
 	prefixes  [][]byte
 	disjuncts []MemPKFilter
 	isVec     bool
@@ -58,6 +82,55 @@ type MemPKFilter struct {
 	FilterHint engine.FilterHint
 	HasBF      bool
 	BFSeqNum   int16
+
+	// clusterKey is the optional composite cluster-by filter derived from the
+	// same scan expression. It is set only by NewReader for tables whose sort
+	// key is a composite cluster-by column. Every primary-key accessor --
+	// Valid, Exact, RecordExactHit, FilterVector -- deliberately ignores it:
+	// the cluster filter selects a separate nonunique replay iterator and
+	// takes no part in primary-key semantics.
+	clusterKey *MemClusterKeyFilter
+}
+
+// SetClusterKeyFilter attaches the cluster-key filter. It must be called
+// before the filter is published to a data source.
+func (f *MemPKFilter) SetClusterKeyFilter(cluster *MemClusterKeyFilter) {
+	f.clusterKey = cluster
+}
+
+// ClusterKeyFilter returns the attached cluster-key filter, or nil.
+func (f *MemPKFilter) ClusterKeyFilter() *MemClusterKeyFilter {
+	return f.clusterKey
+}
+
+// ClusterKeyValid reports whether the attached cluster-key filter can prune
+// the committed replay iteration.
+func (f *MemPKFilter) ClusterKeyValid() bool {
+	return f.clusterKey != nil && f.clusterKey.Valid()
+}
+
+// ClusterKeySpecs returns the cluster-key filter specs, or nil when absent.
+func (f *MemPKFilter) ClusterKeySpecs() []MemPKFilterSpec {
+	if f.clusterKey == nil {
+		return nil
+	}
+	return f.clusterKey.Specs()
+}
+
+// ClusterKeyTS returns the snapshot timestamp of the attached cluster-key
+// filter.
+func (f *MemPKFilter) ClusterKeyTS() types.TS {
+	if f.clusterKey == nil {
+		return types.TS{}
+	}
+	return f.clusterKey.TS
+}
+
+func (f *MemPKFilter) ClusterKeyDescriptor() ClusterKeyDescriptor {
+	if f.clusterKey == nil {
+		return ClusterKeyDescriptor{}
+	}
+	return f.clusterKey.Descriptor
 }
 
 func (f *MemPKFilter) Valid() bool {
@@ -144,13 +217,29 @@ func NewMemPKFilter(
 		return
 	}
 
-	var lbVal, ubVal any
-	var packed [][]byte
 	var packer *types.Packer
 	put := packerPool.Get(&packer)
 	defer put.Put()
 
+	op, packed, isVec, ok := encodeMemSortKeySpecs(basePKFilter, packer)
+	if !ok {
+		return
+	}
+	filter.SetFullData(op, isVec, packed...)
+
+	return
+}
+
+// encodeMemSortKeySpecs packs a base sort-key filter into the encoded-key
+// domain shared by the in-memory replay indexes. ok is false when the filter
+// shape is not representable; callers fail open to full row iteration.
+func encodeMemSortKeySpecs(
+	basePKFilter BasePKFilter,
+	packer *types.Packer,
+) (op int, packed [][]byte, isVec bool, ok bool) {
+	var lbVal, ubVal any
 	if basePKFilter.Op != function.IN && basePKFilter.Op != function.PREFIX_IN {
+		// typeswitch:partial bf16/float16/float8/float4 are rejected as primary and cluster keys
 		switch basePKFilter.Oid {
 		case types.T_bool:
 			lbVal = types.DecodeBool(basePKFilter.LB)
@@ -271,11 +360,10 @@ func NewMemPKFilter(
 				ubVal = types.DecodeUuid(basePKFilter.UB)
 			}
 		default:
-			logutil.Warn("NewMemPKFilter skipped data type",
+			logutil.Warn("encodeMemSortKeySpecs skipped data type",
 				zap.Int("expr op", basePKFilter.Op),
 				zap.String("data type", basePKFilter.Oid.String()))
-			return
-			//panic(basePKFilter.Oid.String())
+			return 0, nil, false, false
 		}
 	}
 
@@ -291,7 +379,7 @@ func NewMemPKFilter(
 			//
 			packed[0] = packed[0][0 : len(packed[0])-1]
 		}
-		filter.SetFullData(basePKFilter.Op, false, packed...)
+		return basePKFilter.Op, packed, false, true
 
 	case function.IN, function.PREFIX_IN:
 		packed = EncodePrimaryKeyVector(basePKFilter.Vec, packer)
@@ -301,11 +389,11 @@ func NewMemPKFilter(
 				packed[x] = packed[x][0 : len(packed[x])-1]
 			}
 		}
-		filter.SetFullData(basePKFilter.Op, true, packed...)
+		return basePKFilter.Op, packed, true, true
 
 	case function.LESS_THAN, function.LESS_EQUAL, function.GREAT_THAN, function.GREAT_EQUAL:
 		packed = append(packed, EncodePrimaryKey(lbVal, packer))
-		filter.SetFullData(basePKFilter.Op, false, packed...)
+		return basePKFilter.Op, packed, false, true
 
 	case function.PREFIX_BETWEEN, function.BETWEEN,
 		RangeLeftOpen, RangeRightOpen, RangeBothOpen,
@@ -319,12 +407,10 @@ func NewMemPKFilter(
 			packed[0] = packed[0][0 : len(packed[0])-1]
 			packed[1] = packed[1][0 : len(packed[1])-1]
 		}
-		filter.SetFullData(basePKFilter.Op, false, packed...)
+		return basePKFilter.Op, packed, false, true
 	default:
-		return
+		return 0, nil, false, false
 	}
-
-	return
 }
 
 func (f *MemPKFilter) setFilterHint(tableDef *plan.TableDef, filterHint engine.FilterHint) {
@@ -399,7 +485,7 @@ func (f *MemPKFilter) SetFullData(op int, isVec bool, val ...[]byte) {
 	f.op = op
 	f.isVec = isVec
 	f.isValid = true
-	f.inSet = nil
+	f.lookup = nil
 	f.prefixes = nil
 	f.disjuncts = nil
 
@@ -408,11 +494,8 @@ func (f *MemPKFilter) SetFullData(op int, isVec bool, val ...[]byte) {
 			return bytes.Compare(f.packed[i], f.packed[j]) < 0
 		})
 	}
-	if op == function.IN {
-		f.inSet = make(map[string]struct{}, len(f.packed))
-		for _, key := range f.packed {
-			f.inSet[string(key)] = struct{}{}
-		}
+	if op == function.IN && len(f.packed) > 0 {
+		f.lookup = &workspaceINLookup{keys: f.packed}
 	}
 	if op == function.PREFIX_IN {
 		f.prefixes = make([][]byte, 0, len(f.packed))
@@ -441,8 +524,15 @@ func (f *MemPKFilter) matches(key []byte) bool {
 	case function.PREFIX_EQ:
 		return len(f.packed) == 1 && bytes.HasPrefix(key, f.packed[0])
 	case function.IN:
-		_, ok := f.inSet[string(key)]
-		return ok
+		if f.lookup != nil {
+			if matched, valid := f.lookup.contains(key); valid {
+				return matched
+			}
+		}
+		idx := sort.Search(len(f.packed), func(i int) bool {
+			return bytes.Compare(f.packed[i], key) >= 0
+		})
+		return idx < len(f.packed) && bytes.Equal(f.packed[idx], key)
 	case function.PREFIX_IN:
 		idx := sort.Search(len(f.prefixes), func(idx int) bool {
 			return bytes.Compare(f.prefixes[idx], key) > 0
@@ -483,11 +573,17 @@ func (f *MemPKFilter) FilterVector(
 	skipMask *objectio.Bitmap,
 ) {
 	filterVectorRowsForTest.Add(uint64(vec.Length()))
-	keys := EncodePrimaryKeyVector(vec, packer)
-	for i := 0; i < len(keys); i++ {
-		if !f.matches(keys[i]) {
-			skipMask.Add(uint64(i))
+	row := uint64(0)
+	visitEncodedPrimaryKeyVector(vec, packer, func(key []byte, repeats int) {
+		if !f.matches(key) {
+			for i := 0; i < repeats; i++ {
+				skipMask.Add(row + uint64(i))
+			}
 		}
+		row += uint64(repeats)
+	})
+	if row != uint64(vec.Length()) {
+		panic(fmt.Sprintf("bad result, expecting %v, got %v", vec.Length(), row))
 	}
 }
 

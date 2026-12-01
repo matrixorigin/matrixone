@@ -26,7 +26,6 @@ import (
 	"math/rand"
 	"net"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,7 +37,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
-	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
@@ -103,315 +101,30 @@ func extractRowFromEveryVector(
 	return nil
 }
 
-//func extractRowFromWantedVecs(
-//	ctx context.Context,
-//	dataSet *batch.Batch,
-//	rowIndex int,
-//	wantedVecIdxes []int,
-//	row []any,
-//) error {
-//	for i := 0; i < len(row); i++ {
-//		vec := dataSet.Vecs[wantedVecIdxes[i]]
-//		rowIndexBackup := rowIndex
-//		if vec.IsConstNull() {
-//			row[i] = nil
-//			continue
-//		}
-//		if vec.IsConst() {
-//			rowIndex = 0
-//		}
-//
-//		err := extractRowFromVector(ctx, vec, i, row, rowIndex)
-//		if err != nil {
-//			return err
-//		}
-//		rowIndex = rowIndexBackup
-//	}
-//	return nil
-//}
-
 // extractRowFromVector gets the rowIndex row from the i vector
 func extractRowFromVector(ctx context.Context, vec *vector.Vector, i int, row []any, rowIndex int) error {
-	if vec.IsConstNull() || vec.GetNulls().Contains(uint64(rowIndex)) {
-		row[i] = nil
-		return nil
-	}
-
-	switch vec.GetType().Oid { //get col
-	case types.T_json:
-		row[i] = types.DecodeJson(vec.CloneBytesAt(rowIndex))
-	case types.T_bool:
-		row[i] = vector.GetFixedAtWithTypeCheck[bool](vec, rowIndex)
-	case types.T_bit:
-		row[i] = vector.GetFixedAtWithTypeCheck[uint64](vec, rowIndex)
-	case types.T_int8:
-		row[i] = vector.GetFixedAtWithTypeCheck[int8](vec, rowIndex)
-	case types.T_uint8:
-		row[i] = vector.GetFixedAtWithTypeCheck[uint8](vec, rowIndex)
-	case types.T_int16:
-		row[i] = vector.GetFixedAtWithTypeCheck[int16](vec, rowIndex)
-	case types.T_uint16:
-		row[i] = vector.GetFixedAtWithTypeCheck[uint16](vec, rowIndex)
-	case types.T_int32:
-		row[i] = vector.GetFixedAtWithTypeCheck[int32](vec, rowIndex)
-	case types.T_uint32:
-		row[i] = vector.GetFixedAtWithTypeCheck[uint32](vec, rowIndex)
-	case types.T_int64:
-		row[i] = vector.GetFixedAtWithTypeCheck[int64](vec, rowIndex)
-	case types.T_uint64:
-		row[i] = vector.GetFixedAtWithTypeCheck[uint64](vec, rowIndex)
-	case types.T_float32:
-		row[i] = vector.GetFixedAtWithTypeCheck[float32](vec, rowIndex)
-	case types.T_float64:
-		row[i] = vector.GetFixedAtWithTypeCheck[float64](vec, rowIndex)
-	case types.T_char, types.T_varchar, types.T_blob, types.T_text, types.T_binary, types.T_varbinary, types.T_datalink:
-		row[i] = vec.CloneBytesAt(rowIndex)
-	case types.T_array_float32:
-		// NOTE: Don't merge it with T_varchar. You will get raw binary in the SQL output
-		//+------------------------------+
-		//| abs(cast([1,2,3] as vecf32)) |
-		//+------------------------------+
-		//|   �?   @  @@                  |
-		//+------------------------------+
-		row[i] = vector.GetArrayAt[float32](vec, rowIndex)
-	// Narrow vector element types — kept separate from T_varchar for the same
-	// raw-binary reason noted above. Without these, CDC on a table with a
-	// bf16/f16/int8/uint8 vector column fails permanently on the first row.
-	case types.T_array_bf16:
-		row[i] = vector.GetArrayAt[types.BF16](vec, rowIndex)
-	case types.T_array_float16:
-		row[i] = vector.GetArrayAt[types.Float16](vec, rowIndex)
-	case types.T_array_int8:
-		row[i] = vector.GetArrayAt[int8](vec, rowIndex)
-	case types.T_array_uint8:
-		row[i] = vector.GetArrayAt[uint8](vec, rowIndex)
-	case types.T_array_float64:
-		row[i] = vector.GetArrayAt[float64](vec, rowIndex)
-	case types.T_date:
-		row[i] = vector.GetFixedAtWithTypeCheck[types.Date](vec, rowIndex)
-	case types.T_datetime:
-		scale := vec.GetType().Scale
-		row[i] = vector.GetFixedAtWithTypeCheck[types.Datetime](vec, rowIndex).String2(scale)
-	case types.T_time:
-		scale := vec.GetType().Scale
-		row[i] = vector.GetFixedAtWithTypeCheck[types.Time](vec, rowIndex).String2(scale)
-	case types.T_timestamp:
-		scale := vec.GetType().Scale
-		//TODO:get the right timezone
-		//timeZone := ses.GetTimeZone()
-		timeZone := time.UTC
-		row[i] = vector.GetFixedAtWithTypeCheck[types.Timestamp](vec, rowIndex).String2(timeZone, scale)
-	case types.T_decimal64:
-		scale := vec.GetType().Scale
-		row[i] = vector.GetFixedAtWithTypeCheck[types.Decimal64](vec, rowIndex).Format(scale)
-	case types.T_decimal128:
-		scale := vec.GetType().Scale
-		row[i] = vector.GetFixedAtWithTypeCheck[types.Decimal128](vec, rowIndex).Format(scale)
-	case types.T_uuid:
-		row[i] = vector.GetFixedAtWithTypeCheck[types.Uuid](vec, rowIndex).String()
-	case types.T_Rowid:
-		row[i] = vector.GetFixedAtWithTypeCheck[types.Rowid](vec, rowIndex)
-	case types.T_Blockid:
-		row[i] = vector.GetFixedAtWithTypeCheck[types.Blockid](vec, rowIndex)
-	case types.T_TS:
-		row[i] = vector.GetFixedAtWithTypeCheck[types.TS](vec, rowIndex)
-	case types.T_enum:
-		row[i] = vector.GetFixedAtWithTypeCheck[types.Enum](vec, rowIndex)
-	default:
+	if !vector.SupportsAny(vec.GetType().Oid) {
 		logutil.Error(
 			"Failed to extract row from vector, unsupported type",
 			zap.Int("typeID", int(vec.GetType().Oid)))
 		return moerr.NewInternalErrorf(ctx, "extractRowFromVector : unsupported type %d", vec.GetType().Oid)
 	}
+	row[i] = vector.ExportValue(vec, rowIndex)
 	return nil
 }
 
+// convertColIntoSql renders a value as a SQL literal. Quoted text and JSON
+// literals use backslash escapes, which are only valid when the parsing session
+// does not enable NO_BACKSLASH_ESCAPES; makeMysqlConfig establishes that dialect
+// on every sink session. Binary and bit values use SQL-mode-independent x'...'
+// hex literals.
 func convertColIntoSql(
 	ctx context.Context,
 	data any,
 	typ *types.Type,
 	sqlBuff []byte) ([]byte, error) {
-	if data == nil {
-		sqlBuff = appendString(sqlBuff, "NULL")
-		return sqlBuff, nil
-	}
-	var temp string
-	switch typ.Oid { //get col
-	case types.T_json:
-		sqlBuff = appendByte(sqlBuff, '\'')
-		temp = data.(bytejson.ByteJson).String()
-		temp = strings.Replace(temp, "\\", "\\\\", -1)
-		temp = strings.Replace(temp, "'", "\\'", -1)
-		sqlBuff = appendString(sqlBuff, temp)
-		sqlBuff = appendByte(sqlBuff, '\'')
-	case types.T_bool:
-		b := data.(bool)
-		if b {
-			temp = "true"
-		} else {
-			temp = "false"
-		}
-		sqlBuff = appendString(sqlBuff, temp)
-	case types.T_bit:
-		value := data.(uint64)
-		bitLength := typ.Width
-		byteLength := (bitLength + 7) / 8
-		b := types.EncodeUint64(&value)[:byteLength]
-		slices.Reverse(b)
-		sqlBuff = appendByte(sqlBuff, '\'')
-		sqlBuff = appendBytes(sqlBuff, b)
-		sqlBuff = appendByte(sqlBuff, '\'')
-	case types.T_int8:
-		value := data.(int8)
-		sqlBuff = appendInt64(sqlBuff, int64(value))
-	case types.T_uint8:
-		value := data.(uint8)
-		sqlBuff = appendUint64(sqlBuff, uint64(value))
-	case types.T_int16:
-		value := data.(int16)
-		sqlBuff = appendInt64(sqlBuff, int64(value))
-	case types.T_uint16:
-		value := data.(uint16)
-		sqlBuff = appendUint64(sqlBuff, uint64(value))
-	case types.T_int32:
-		value := data.(int32)
-		sqlBuff = appendInt64(sqlBuff, int64(value))
-	case types.T_uint32:
-		value := data.(uint32)
-		sqlBuff = appendUint64(sqlBuff, uint64(value))
-	case types.T_int64:
-		value := data.(int64)
-		sqlBuff = appendInt64(sqlBuff, value)
-	case types.T_uint64:
-		value := data.(uint64)
-		sqlBuff = appendUint64(sqlBuff, value)
-	case types.T_float32:
-		value := data.(float32)
-		sqlBuff = appendFloat64(sqlBuff, float64(value), 32)
-	case types.T_float64:
-		value := data.(float64)
-		sqlBuff = appendFloat64(sqlBuff, value, 64)
-	case types.T_binary, types.T_varbinary, types.T_blob:
-		sqlBuff = appendHex(sqlBuff, data.([]byte))
-	case types.T_char,
-		types.T_varchar,
-		types.T_text,
-		types.T_datalink:
-		value := string(data.([]byte))
-		value = strings.Replace(value, "\\", "\\\\", -1)
-		value = strings.Replace(value, "'", "\\'", -1)
-		sqlBuff = appendByte(sqlBuff, '\'')
-		sqlBuff = appendBytes(sqlBuff, []byte(value))
-		sqlBuff = appendByte(sqlBuff, '\'')
-	case types.T_array_float32:
-		// NOTE: Don't merge it with T_varchar. You will get raw binary in the SQL output
-		//+------------------------------+
-		//| abs(cast([1,2,3] as vecf32)) |
-		//+------------------------------+
-		//|   �?   @  @@                  |
-		//+------------------------------+
-		value := data.([]float32)
-		sqlBuff = appendByte(sqlBuff, '\'')
-		sqlBuff = appendString(sqlBuff, types.ArrayToString(value))
-		sqlBuff = appendByte(sqlBuff, '\'')
-	case types.T_array_float64:
-		value := data.([]float64)
-		sqlBuff = appendByte(sqlBuff, '\'')
-		sqlBuff = appendString(sqlBuff, types.ArrayToString(value))
-		sqlBuff = appendByte(sqlBuff, '\'')
-	// Narrow vector element types — ArrayToString is generic over
-	// types.ArrayElement, so each decodes to its own slice type and formats the
-	// same way. Quoted like the f32/f64 cases.
-	case types.T_array_bf16:
-		value := data.([]types.BF16)
-		sqlBuff = appendByte(sqlBuff, '\'')
-		sqlBuff = appendString(sqlBuff, types.ArrayToString(value))
-		sqlBuff = appendByte(sqlBuff, '\'')
-	case types.T_array_float16:
-		value := data.([]types.Float16)
-		sqlBuff = appendByte(sqlBuff, '\'')
-		sqlBuff = appendString(sqlBuff, types.ArrayToString(value))
-		sqlBuff = appendByte(sqlBuff, '\'')
-	case types.T_array_int8:
-		value := data.([]int8)
-		sqlBuff = appendByte(sqlBuff, '\'')
-		sqlBuff = appendString(sqlBuff, types.ArrayToString(value))
-		sqlBuff = appendByte(sqlBuff, '\'')
-	case types.T_array_uint8:
-		value := data.([]uint8)
-		sqlBuff = appendByte(sqlBuff, '\'')
-		sqlBuff = appendString(sqlBuff, types.ArrayToString(value))
-		sqlBuff = appendByte(sqlBuff, '\'')
-	case types.T_date:
-		value := data.(types.Date)
-		sqlBuff = appendByte(sqlBuff, '\'')
-		sqlBuff = appendString(sqlBuff, value.String())
-		sqlBuff = appendByte(sqlBuff, '\'')
-	case types.T_datetime:
-		value := data.(string)
-		sqlBuff = appendByte(sqlBuff, '\'')
-		sqlBuff = appendString(sqlBuff, value)
-		sqlBuff = appendByte(sqlBuff, '\'')
-	case types.T_time:
-		value := data.(string)
-		sqlBuff = appendByte(sqlBuff, '\'')
-		sqlBuff = appendString(sqlBuff, value)
-		sqlBuff = appendByte(sqlBuff, '\'')
-	case types.T_timestamp:
-		value := data.(string)
-		sqlBuff = appendByte(sqlBuff, '\'')
-		sqlBuff = appendString(sqlBuff, value)
-		sqlBuff = appendByte(sqlBuff, '\'')
-	case types.T_decimal64:
-		value := data.(string)
-		sqlBuff = appendByte(sqlBuff, '\'')
-		sqlBuff = appendString(sqlBuff, value)
-		sqlBuff = appendByte(sqlBuff, '\'')
-	case types.T_decimal128:
-		value := data.(string)
-		sqlBuff = appendByte(sqlBuff, '\'')
-		sqlBuff = appendString(sqlBuff, value)
-		sqlBuff = appendByte(sqlBuff, '\'')
-	case types.T_uuid:
-		value := data.(string)
-		sqlBuff = appendByte(sqlBuff, '\'')
-		sqlBuff = appendString(sqlBuff, value)
-		sqlBuff = appendByte(sqlBuff, '\'')
-	case types.T_Rowid:
-		value := data.(types.Rowid)
-		sqlBuff = appendByte(sqlBuff, '\'')
-		sqlBuff = appendString(sqlBuff, value.String())
-		sqlBuff = appendByte(sqlBuff, '\'')
-	case types.T_Blockid:
-		value := data.(types.Blockid)
-		sqlBuff = appendByte(sqlBuff, '\'')
-		sqlBuff = appendString(sqlBuff, value.String())
-		sqlBuff = appendByte(sqlBuff, '\'')
-	case types.T_TS:
-		value := data.(types.TS)
-		sqlBuff = appendByte(sqlBuff, '\'')
-		sqlBuff = appendString(sqlBuff, value.ToString())
-		sqlBuff = appendByte(sqlBuff, '\'')
-	case types.T_enum:
-		value := data.(types.Enum)
-		sqlBuff = appendByte(sqlBuff, '\'')
-		sqlBuff = appendString(sqlBuff, value.String())
-		sqlBuff = appendByte(sqlBuff, '\'')
-	default:
-		logutil.Error(
-			"Failed to extract row from vector, unsupported type",
-			zap.Int("typeID", int(typ.Oid)))
-		return nil, moerr.NewInternalErrorf(ctx, "extractRowFromVector : unsupported type %d", typ.Oid)
-	}
-
-	return sqlBuff, nil
-}
-
-func appendHex(dst []byte, src []byte) []byte {
-	dst = append(dst, "x'"...)
-	dst = hex.AppendEncode(dst, src)
-	dst = append(dst, '\'')
-	return dst
+	// a timestamp is written in UTC
+	return types.AppendSQLLiteral(sqlBuff, *typ, data, time.UTC)
 }
 
 func appendByte(buf []byte, d byte) []byte {
@@ -446,152 +159,6 @@ func appendFloat64(buf []byte, value float64, bitSize int) []byte {
 	}
 	return buf
 }
-
-func floatArrayToString[T float32 | float64](arr []T) string {
-	str := "'["
-	for i, v := range arr {
-		if i == 0 {
-			str += fmt.Sprintf("%f", v)
-		} else {
-			str += fmt.Sprintf(",%f", v)
-		}
-	}
-	str += "]'"
-	return str
-}
-
-//func getPkIdxesAndTypes(ctx context.Context, tableDef *plan.TableDef) (pkIdxes []int, pkAndTsTypes []*types.Type, err error) {
-//	pkIdxes = make([]int, 0, len(tableDef.Pkey.Names))
-//	pkAndTsTypes = make([]*types.Type, 0, len(tableDef.Pkey.Names)+1)
-//	for _, colName := range tableDef.Pkey.Names {
-//		idx, ok := tableDef.Name2ColIndex[colName]
-//		if !ok {
-//			err = moerr.NewInternalErrorf(ctx, "pk column %s not found", colName)
-//			return
-//		}
-//
-//		pkIdxes = append(pkIdxes, int(idx))
-//
-//		col := tableDef.Cols[idx]
-//		pkAndTsTypes = append(pkAndTsTypes, &types.Type{
-//			Oid:   types.T(col.Typ.Id),
-//			Width: col.Typ.Width,
-//			Scale: col.Typ.Scale,
-//		})
-//	}
-//	pkAndTsTypes = append(pkAndTsTypes, &types.Type{
-//		Oid:  types.T_TS,
-//		Size: types.TxnTsSize,
-//	})
-//	return
-//}
-//
-//// getPksFromBat gets the pk from the bat, pk is separated by ',' if it's a multi-column pk
-//func getAllPkAndTsFromBat(
-//	ctx context.Context,
-//	bat *batch.Batch,
-//	tableDef *plan.TableDef,
-//	isDelete bool,
-//) (pks []string, err error) {
-//	if bat == nil || len(bat.Vecs) == 0 {
-//		return
-//	}
-//
-//	pkIdxes, pkAndTsTypes, err := getPkIdxesAndTypes(ctx, tableDef)
-//	if err != nil {
-//		return
-//	}
-//
-//	// pk and ts
-//	var wantedIdxes []int
-//	if isDelete {
-//		wantedIdxes = []int{0, 1}
-//	} else {
-//		wantedIdxes = append(pkIdxes, len(bat.Vecs)-1)
-//	}
-//	readRow := make([]any, len(wantedIdxes))
-//	dataRow := make([]any, len(pkAndTsTypes))
-//
-//	pks = make([]string, bat.Vecs[0].Length())
-//	for i := 0; i < len(pks); i++ {
-//		if pks[i], err = getPkAndTsFromRow(ctx, bat, isDelete, i, pkAndTsTypes, wantedIdxes, readRow, dataRow); err != nil {
-//			return
-//		}
-//	}
-//	return
-//}
-//
-//func getRowPkAndTsFromBat(
-//	ctx context.Context,
-//	bat *batch.Batch,
-//	tableDef *plan.TableDef,
-//	isDelete bool,
-//	offset int,
-//) (s string, err error) {
-//	if bat == nil || len(bat.Vecs) == 0 || offset < 0 || offset >= bat.Vecs[0].Length() {
-//		return
-//	}
-//
-//	pkIdxes, pkAndTsTypes, err := getPkIdxesAndTypes(ctx, tableDef)
-//	if err != nil {
-//		return
-//	}
-//
-//	// pk and ts
-//	var wantedIdxes []int
-//	if isDelete {
-//		wantedIdxes = []int{0, 1}
-//	} else {
-//		wantedIdxes = append(pkIdxes, len(bat.Vecs)-1)
-//	}
-//	readRow := make([]any, len(wantedIdxes))
-//	dataRow := make([]any, len(pkAndTsTypes))
-//
-//	return getPkAndTsFromRow(ctx, bat, isDelete, offset, pkAndTsTypes, wantedIdxes, readRow, dataRow)
-//}
-//
-//func getPkAndTsFromRow(
-//	ctx context.Context,
-//	bat *batch.Batch,
-//	isDelete bool,
-//	offset int,
-//	pkAndTsTypes []*types.Type,
-//	wantedIdxes []int,
-//	readRow []any,
-//	dataRow []any,
-//) (s string, err error) {
-//	if err = extractRowFromWantedVecs(ctx, bat, offset, wantedIdxes, readRow); err != nil {
-//		return
-//	}
-//
-//	row := &readRow
-//	if isDelete && len(pkAndTsTypes) > 2 {
-//		// composite pk
-//		var pkTuple types.Tuple
-//		if pkTuple, _, err = unpackWithSchema(readRow[0].([]byte)); err != nil {
-//			return
-//		}
-//
-//		for j := range pkTuple {
-//			dataRow[j] = pkTuple[j]
-//		}
-//		dataRow[len(pkTuple)] = readRow[1]
-//
-//		row = &dataRow
-//	}
-//
-//	pkBytes := make([]byte, 0, 64)
-//	for j := range pkAndTsTypes {
-//		if j != 0 {
-//			pkBytes = appendByte(pkBytes, ',')
-//		}
-//		if pkBytes, err = convertColIntoSql(ctx, (*row)[j], pkAndTsTypes[j], pkBytes); err != nil {
-//			return
-//		}
-//	}
-//	s = string(pkBytes)
-//	return
-//}
 
 const openDbConnAttemptTimeout = 10 * time.Second
 
@@ -658,8 +225,22 @@ func makeMysqlConfig(user, password string, ip string, port int, timeout string)
 	cfg.ReadTimeout = timeoutDuration
 	cfg.WriteTimeout = timeoutDuration
 	cfg.MultiStatements = true
+	// The driver applies Params on every physical connection after the
+	// handshake (and therefore after the server-side init_connect), so each
+	// pooled or reconnected sink session uses the lexical dialect assumed by
+	// convertColIntoSql.
+	cfg.Params = map[string]string{"sql_mode": sinkSessionSQLModeExpr}
 	return cfg, nil
 }
+
+// sinkSessionSQLModeExpr removes NO_BACKSLASH_ESCAPES from the sink session
+// sql_mode and keeps every other mode unchanged. All SQL text on a CDC sink
+// session is generated by CDC, whose string literals use backslash escapes
+// (see convertColIntoSql); under NO_BACKSLASH_ESCAPES those escapes would be
+// stored as data or would terminate the literal early. The comma wrapping
+// matches only the whole mode name at any position without leaving an empty
+// element behind.
+const sinkSessionSQLModeExpr = "TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','))"
 
 var openDbWithConnector = sql.OpenDB
 
@@ -920,13 +501,6 @@ func GetInitDataKeySql(kek string) (_ string, err error) {
 	}
 
 	return fmt.Sprintf(InsertDataKeyFormat, catalog.System_Account, InitKeyId, encryptedKey), nil
-}
-
-func batchRowCount(bat *batch.Batch) int {
-	if bat == nil || len(bat.Vecs) == 0 {
-		return 0
-	}
-	return bat.Vecs[0].Length()
 }
 
 // AddSingleQuotesJoin [a, b, c] -> 'a','b','c'

@@ -154,7 +154,7 @@ func (partition *Partition) prepareTopN(proc *process.Process) (err error) {
 	ctr.isStrHash = keyWidth > 8 || group.HasVariableLengthKey(partitionExprs)
 	if err = ctr.hash.BuildHashTable(
 		proc.Ctx, proc.Mp(), false, ctr.isStrHash, ctr.keyNullable,
-		false, 1024, nil, nil,
+		1024, nil, nil,
 	); err != nil {
 		return err
 	}
@@ -266,24 +266,20 @@ func (ctr *topNContainer) consume(proc *process.Process, input *batch.Batch) err
 	if ctr.retained == nil {
 		ctr.retained = batch.NewWithSize(len(input.Vecs))
 		for i, vec := range input.Vecs {
-			ctr.retained.Vecs[i] = vector.NewVec(*vec.GetType())
+			ctr.retained.Vecs[i] = vector.NewVec(*vec.GetType(), proc.Mp())
 		}
 		ctr.retainedKeys = batch.NewWithSize(len(ctr.orderEval.Vec))
 		for i, vec := range ctr.orderEval.Vec {
-			ctr.retainedKeys.Vecs[i] = vector.NewVec(*vec.GetType())
+			ctr.retainedKeys.Vecs[i] = vector.NewVec(*vec.GetType(), proc.Mp())
 			ctr.compares[i].Set(0, ctr.retainedKeys.Vecs[i])
 		}
 	}
 	for i, cmp := range ctr.compares {
 		cmp.Set(1, ctr.orderEval.Vec[i])
 	}
-	partitionKeys, ownedPartitionKeys, err := normalizeHashPartitionKeys(
-		ctr.partitionEval.Vec, input.RowCount(), proc.Mp())
-	if err != nil {
-		return err
-	}
-	defer freeNormalizedHashPartitionKeys(ownedPartitionKeys, proc.Mp())
+	partitionKeys := ctr.partitionEval.Vec
 
+	reduceSingleRuns := ctr.limit == 1 && !ctr.withTies
 	for start := 0; start < input.RowCount(); start += hashmap.UnitLimit {
 		if err, canceled := vm.CancelCheck(proc); canceled {
 			return err
@@ -293,12 +289,50 @@ func (ctr *topNContainer) consume(proc *process.Process, input *batch.Batch) err
 		if err != nil {
 			return err
 		}
-		for offset, groupID := range groupIDs[:count] {
+		for offset := 0; offset < count; offset++ {
+			groupID := groupIDs[offset]
 			for len(ctr.groups) < int(groupID) {
 				ctr.groups = append(ctr.groups, &partitionHeap{ctr: ctr, tieHead: -1})
 			}
-			row := int64(start + offset)
 			groupHeap := ctr.groups[groupID-1]
+			row := int64(start + offset)
+			if reduceSingleRuns {
+				if groupHeap.Len() != 0 {
+					// Keep the retained winner as the baseline until an input
+					// improves it. Comparing losing inputs with one another can
+					// needlessly scan long common prefixes of ORDER keys.
+					for ctr.compareInput(row, groupHeap.slots[0]) >= 0 {
+						if offset+1 == count || groupIDs[offset+1] != groupID {
+							row = -1
+							break
+						}
+						offset++
+						row = int64(start + offset)
+					}
+					if row < 0 {
+						continue
+					}
+				}
+				// Pick the first best row in this contiguous group run before
+				// copying it. Increasing input otherwise replaces the retained
+				// row (including all payload metadata) for every incoming row.
+				// The candidate never outlives this hash chunk or input batch.
+				for offset+1 < count && groupIDs[offset+1] == groupID {
+					offset++
+					candidate := int64(start + offset)
+					if ctr.compareInputRows(candidate, row) < 0 {
+						row = candidate
+					}
+				}
+				if groupHeap.Len() != 0 {
+					// The candidate already strictly improves the retained row.
+					// A single-slot heap needs no reordering after replacement.
+					if err := ctr.replaceRow(proc, input, row, groupHeap.slots[0]); err != nil {
+						return err
+					}
+					continue
+				}
+			}
 			if uint64(groupHeap.Len()) < ctr.limit {
 				slot, err := ctr.retainRow(proc, input, row)
 				if err != nil {
@@ -481,6 +515,15 @@ func (ctr *topNContainer) compareInput(inputRow, retainedRow int64) int {
 	return 0
 }
 
+func (ctr *topNContainer) compareInputRows(left, right int64) int {
+	for _, cmp := range ctr.compares {
+		if result := cmp.Compare(1, 1, left, right); result != 0 {
+			return result
+		}
+	}
+	return 0
+}
+
 func (ctr *topNContainer) compareRetained(left, right int64) int {
 	for _, cmp := range ctr.compares {
 		if result := cmp.Compare(0, 0, left, right); result != 0 {
@@ -559,9 +602,9 @@ func (ctr *topNContainer) emitRows(proc *process.Process, result *vm.CallResult,
 		return err
 	}
 	if ctr.output == nil {
-		ctr.output = batch.NewOffHeapWithSize(len(ctr.retained.Vecs))
+		ctr.output = batch.NewWithSize(len(ctr.retained.Vecs))
 		for i, vec := range ctr.retained.Vecs {
-			ctr.output.Vecs[i] = vector.NewOffHeapVecWithType(*vec.GetType())
+			ctr.output.Vecs[i] = vector.NewVec(*vec.GetType(), proc.Mp())
 		}
 	} else {
 		ctr.output.CleanOnlyData()

@@ -25,14 +25,15 @@ import (
 
 	"go.uber.org/zap"
 
-	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -44,414 +45,20 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 )
 
-func LinearSearchOffsetByValFactory(pk *vector.Vector) func(*vector.Vector) []int64 {
-	mp := make(map[any]bool)
-	switch pk.GetType().Oid {
-	case types.T_bool:
-		vs := vector.MustFixedColNoTypeCheck[bool](pk)
-		for _, v := range vs {
-			mp[v] = true
-		}
-	case types.T_bit:
-		vs := vector.MustFixedColNoTypeCheck[uint64](pk)
-		for _, v := range vs {
-			mp[v] = true
-		}
-	case types.T_int8:
-		vs := vector.MustFixedColNoTypeCheck[int8](pk)
-		for _, v := range vs {
-			mp[v] = true
-		}
-	case types.T_int16:
-		vs := vector.MustFixedColNoTypeCheck[int16](pk)
-		for _, v := range vs {
-			mp[v] = true
-		}
-	case types.T_int32:
-		vs := vector.MustFixedColNoTypeCheck[int32](pk)
-		for _, v := range vs {
-			mp[v] = true
-		}
-	case types.T_int64:
-		vs := vector.MustFixedColNoTypeCheck[int64](pk)
-		for _, v := range vs {
-			mp[v] = true
-		}
-	case types.T_uint8:
-		vs := vector.MustFixedColNoTypeCheck[uint8](pk)
-		for _, v := range vs {
-			mp[v] = true
-		}
-	case types.T_uint16:
-		vs := vector.MustFixedColNoTypeCheck[uint16](pk)
-		for _, v := range vs {
-			mp[v] = true
-		}
-	case types.T_uint32:
-		vs := vector.MustFixedColNoTypeCheck[uint32](pk)
-		for _, v := range vs {
-			mp[v] = true
-		}
-	case types.T_uint64:
-		vs := vector.MustFixedColNoTypeCheck[uint64](pk)
-		for _, v := range vs {
-			mp[v] = true
-		}
-	case types.T_decimal64:
-		vs := vector.MustFixedColNoTypeCheck[types.Decimal64](pk)
-		for _, v := range vs {
-			mp[v] = true
-		}
-	case types.T_decimal128:
-		vs := vector.MustFixedColNoTypeCheck[types.Decimal128](pk)
-		for _, v := range vs {
-			mp[v] = true
-		}
-	case types.T_uuid:
-		vs := vector.MustFixedColNoTypeCheck[types.Uuid](pk)
-		for _, v := range vs {
-			mp[v] = true
-		}
-	case types.T_float32:
-		vs := vector.MustFixedColNoTypeCheck[float32](pk)
-		for _, v := range vs {
-			mp[v] = true
-		}
-	case types.T_float64:
-		vs := vector.MustFixedColNoTypeCheck[float64](pk)
-		for _, v := range vs {
-			mp[v] = true
-		}
-	case types.T_date:
-		vs := vector.MustFixedColNoTypeCheck[types.Date](pk)
-		for _, v := range vs {
-			mp[v] = true
-		}
-	case types.T_timestamp:
-		vs := vector.MustFixedColNoTypeCheck[types.Timestamp](pk)
-		for _, v := range vs {
-			mp[v] = true
-		}
-	case types.T_time:
-		vs := vector.MustFixedColNoTypeCheck[types.Time](pk)
-		for _, v := range vs {
-			mp[v] = true
-		}
-	case types.T_datetime:
-		vs := vector.MustFixedColNoTypeCheck[types.Datetime](pk)
-		for _, v := range vs {
-			mp[v] = true
-		}
-	case types.T_enum:
-		vs := vector.MustFixedColNoTypeCheck[types.Enum](pk)
-		for _, v := range vs {
-			mp[v] = true
-		}
-	case types.T_year:
-		vs := vector.MustFixedColNoTypeCheck[types.MoYear](pk)
-		for _, v := range vs {
-			mp[v] = true
-		}
-	case types.T_TS:
-		vs := vector.MustFixedColNoTypeCheck[types.TS](pk)
-		for _, v := range vs {
-			mp[v] = true
-		}
-	case types.T_Rowid:
-		vs := vector.MustFixedColNoTypeCheck[types.Rowid](pk)
-		for _, v := range vs {
-			mp[v] = true
-		}
-	case types.T_Blockid:
-		vs := vector.MustFixedColNoTypeCheck[types.Blockid](pk)
-		for _, v := range vs {
-			mp[v] = true
-		}
-	case types.T_char, types.T_varchar, types.T_json,
-		types.T_binary, types.T_varbinary, types.T_blob, types.T_text, types.T_datalink:
-		if pk.IsConst() {
-			for i := 0; i < pk.Length(); i++ {
-				v := pk.UnsafeGetStringAt(i)
-				mp[v] = true
-			}
-		} else {
-			vs := vector.MustFixedColNoTypeCheck[types.Varlena](pk)
-			area := pk.GetArea()
-			for i := 0; i < len(vs); i++ {
-				v := vs[i].UnsafeGetString(area)
-				mp[v] = true
-			}
-		}
-	case types.T_array_float32:
-		for i := 0; i < pk.Length(); i++ {
-			v := types.ArrayToString[float32](vector.GetArrayAt[float32](pk, i))
-			mp[v] = true
-		}
-	case types.T_array_float64:
-		for i := 0; i < pk.Length(); i++ {
-			v := types.ArrayToString[float64](vector.GetArrayAt[float64](pk, i))
-			mp[v] = true
-		}
-	case types.T_array_bf16:
-		for i := 0; i < pk.Length(); i++ {
-			v := types.ArrayToString[types.BF16](vector.GetArrayAt[types.BF16](pk, i))
-			mp[v] = true
-		}
-	case types.T_array_float16:
-		for i := 0; i < pk.Length(); i++ {
-			v := types.ArrayToString[types.Float16](vector.GetArrayAt[types.Float16](pk, i))
-			mp[v] = true
-		}
-	case types.T_array_int8:
-		for i := 0; i < pk.Length(); i++ {
-			v := types.ArrayToString[int8](vector.GetArrayAt[int8](pk, i))
-			mp[v] = true
-		}
-	case types.T_array_uint8:
-		for i := 0; i < pk.Length(); i++ {
-			v := types.ArrayToString[uint8](vector.GetArrayAt[uint8](pk, i))
-			mp[v] = true
-		}
-	default:
+func LinearSearchOffsetByValFactory(pk *vector.Vector) vector.SearchFunc {
+	if !vector.SupportsAny(pk.GetType().Oid) {
 		panic(moerr.NewInternalErrorNoCtxf("%s not supported", pk.GetType().String()))
 	}
-
-	return func(vec *vector.Vector) []int64 {
-		var sels []int64
-		switch vec.GetType().Oid {
-		case types.T_bool:
-			vs := vector.MustFixedColNoTypeCheck[bool](vec)
-			for i, v := range vs {
-				if mp[v] {
-					sels = append(sels, int64(i))
-				}
+	mp := make(map[any]bool, pk.Length())
+	for i := 0; i < pk.Length(); i++ {
+		mp[vector.RowKey(pk, i)] = true
+	}
+	return func(vec *vector.Vector, out *bitmap.Bitmap) {
+		for i := 0; i < vec.Length(); i++ {
+			if mp[vector.RowKey(vec, i)] {
+				out.Add(uint64(i))
 			}
-		case types.T_bit:
-			vs := vector.MustFixedColNoTypeCheck[uint64](vec)
-			for i, v := range vs {
-				if mp[v] {
-					sels = append(sels, int64(i))
-				}
-			}
-		case types.T_int8:
-			vs := vector.MustFixedColNoTypeCheck[int8](vec)
-			for i, v := range vs {
-				if mp[v] {
-					sels = append(sels, int64(i))
-				}
-			}
-		case types.T_int16:
-			vs := vector.MustFixedColNoTypeCheck[int16](vec)
-			for i, v := range vs {
-				if mp[v] {
-					sels = append(sels, int64(i))
-				}
-			}
-		case types.T_int32:
-			vs := vector.MustFixedColNoTypeCheck[int32](vec)
-			for i, v := range vs {
-				if mp[v] {
-					sels = append(sels, int64(i))
-				}
-			}
-		case types.T_int64:
-			vs := vector.MustFixedColNoTypeCheck[int64](vec)
-			for i, v := range vs {
-				if mp[v] {
-					sels = append(sels, int64(i))
-				}
-			}
-		case types.T_uint8:
-			vs := vector.MustFixedColNoTypeCheck[uint8](vec)
-			for i, v := range vs {
-				if mp[v] {
-					sels = append(sels, int64(i))
-				}
-			}
-		case types.T_uint16:
-			vs := vector.MustFixedColNoTypeCheck[uint16](vec)
-			for i, v := range vs {
-				if mp[v] {
-					sels = append(sels, int64(i))
-				}
-			}
-		case types.T_uint32:
-			vs := vector.MustFixedColNoTypeCheck[uint32](vec)
-			for i, v := range vs {
-				if mp[v] {
-					sels = append(sels, int64(i))
-				}
-			}
-		case types.T_uint64:
-			vs := vector.MustFixedColNoTypeCheck[uint64](vec)
-			for i, v := range vs {
-				if mp[v] {
-					sels = append(sels, int64(i))
-				}
-			}
-		case types.T_decimal64:
-			vs := vector.MustFixedColNoTypeCheck[types.Decimal64](vec)
-			for i, v := range vs {
-				if mp[v] {
-					sels = append(sels, int64(i))
-				}
-			}
-		case types.T_decimal128:
-			vs := vector.MustFixedColNoTypeCheck[types.Decimal128](vec)
-			for i, v := range vs {
-				if mp[v] {
-					sels = append(sels, int64(i))
-				}
-			}
-		case types.T_uuid:
-			vs := vector.MustFixedColNoTypeCheck[types.Uuid](vec)
-			for i, v := range vs {
-				if mp[v] {
-					sels = append(sels, int64(i))
-				}
-			}
-		case types.T_float32:
-			vs := vector.MustFixedColNoTypeCheck[float32](vec)
-			for i, v := range vs {
-				if mp[v] {
-					sels = append(sels, int64(i))
-				}
-			}
-		case types.T_float64:
-			vs := vector.MustFixedColNoTypeCheck[float64](vec)
-			for i, v := range vs {
-				if mp[v] {
-					sels = append(sels, int64(i))
-				}
-			}
-		case types.T_date:
-			vs := vector.MustFixedColNoTypeCheck[types.Date](vec)
-			for i, v := range vs {
-				if mp[v] {
-					sels = append(sels, int64(i))
-				}
-			}
-		case types.T_timestamp:
-			vs := vector.MustFixedColNoTypeCheck[types.Timestamp](vec)
-			for i, v := range vs {
-				if mp[v] {
-					sels = append(sels, int64(i))
-				}
-			}
-		case types.T_time:
-			vs := vector.MustFixedColNoTypeCheck[types.Time](vec)
-			for i, v := range vs {
-				if mp[v] {
-					sels = append(sels, int64(i))
-				}
-			}
-		case types.T_datetime:
-			vs := vector.MustFixedColNoTypeCheck[types.Datetime](vec)
-			for i, v := range vs {
-				if mp[v] {
-					sels = append(sels, int64(i))
-				}
-			}
-		case types.T_enum:
-			vs := vector.MustFixedColNoTypeCheck[types.Enum](vec)
-			for i, v := range vs {
-				if mp[v] {
-					sels = append(sels, int64(i))
-				}
-			}
-		case types.T_year:
-			vs := vector.MustFixedColNoTypeCheck[types.MoYear](vec)
-			for i, v := range vs {
-				if mp[v] {
-					sels = append(sels, int64(i))
-				}
-			}
-		case types.T_TS:
-			vs := vector.MustFixedColNoTypeCheck[types.TS](vec)
-			for i, v := range vs {
-				if mp[v] {
-					sels = append(sels, int64(i))
-				}
-			}
-		case types.T_Rowid:
-			vs := vector.MustFixedColNoTypeCheck[types.Rowid](vec)
-			for i, v := range vs {
-				if mp[v] {
-					sels = append(sels, int64(i))
-				}
-			}
-		case types.T_Blockid:
-			vs := vector.MustFixedColNoTypeCheck[types.Blockid](vec)
-			for i, v := range vs {
-				if mp[v] {
-					sels = append(sels, int64(i))
-				}
-			}
-		case types.T_char, types.T_varchar, types.T_json,
-			types.T_binary, types.T_varbinary, types.T_blob, types.T_text, types.T_datalink:
-			if vec.IsConst() {
-				for i := 0; i < vec.Length(); i++ {
-					v := vec.UnsafeGetStringAt(i)
-					if mp[v] {
-						sels = append(sels, int64(i))
-					}
-				}
-			} else {
-				vs := vector.MustFixedColNoTypeCheck[types.Varlena](vec)
-				area := vec.GetArea()
-				for i := 0; i < len(vs); i++ {
-					v := vs[i].UnsafeGetString(area)
-					if mp[v] {
-						sels = append(sels, int64(i))
-					}
-				}
-			}
-		case types.T_array_float32:
-			for i := 0; i < vec.Length(); i++ {
-				v := types.ArrayToString[float32](vector.GetArrayAt[float32](vec, i))
-				if mp[v] {
-					sels = append(sels, int64(i))
-				}
-			}
-		case types.T_array_float64:
-			for i := 0; i < vec.Length(); i++ {
-				v := types.ArrayToString[float64](vector.GetArrayAt[float64](vec, i))
-				if mp[v] {
-					sels = append(sels, int64(i))
-				}
-			}
-		case types.T_array_bf16:
-			for i := 0; i < vec.Length(); i++ {
-				v := types.ArrayToString[types.BF16](vector.GetArrayAt[types.BF16](vec, i))
-				if mp[v] {
-					sels = append(sels, int64(i))
-				}
-			}
-		case types.T_array_float16:
-			for i := 0; i < vec.Length(); i++ {
-				v := types.ArrayToString[types.Float16](vector.GetArrayAt[types.Float16](vec, i))
-				if mp[v] {
-					sels = append(sels, int64(i))
-				}
-			}
-		case types.T_array_int8:
-			for i := 0; i < vec.Length(); i++ {
-				v := types.ArrayToString[int8](vector.GetArrayAt[int8](vec, i))
-				if mp[v] {
-					sels = append(sels, int64(i))
-				}
-			}
-		case types.T_array_uint8:
-			for i := 0; i < vec.Length(); i++ {
-				v := types.ArrayToString[uint8](vector.GetArrayAt[uint8](vec, i))
-				if mp[v] {
-					sels = append(sels, int64(i))
-				}
-			}
-		default:
-			panic(moerr.NewInternalErrorNoCtxf("%s not supported", vec.GetType().String()))
 		}
-		return sels
 	}
 }
 
@@ -855,35 +462,41 @@ func execReadSql(
 	if disableLog {
 		opts = opts.WithStatementOption(executor.StatementOption{}.WithDisableLog())
 	}
-	return exec.Exec(ctx, sql, opts)
+	// Engine catalog reads must see every physical relation in the already
+	// authorized tenant/transaction. User-session visibility filters would
+	// otherwise hide roots from DROP DATABASE and rowids from schema updates.
+	// Keep this capability local to the internal catalog execution.
+	return exec.Exec(defines.AttachTemporaryTableAccess(ctx), sql, opts)
 }
 
 func fillTsVecForSysTableQueryBatch(bat *batch.Batch, ts types.TS, m *mpool.MPool) error {
-	tsvec := vector.NewVec(types.T_TS.ToType())
-	for i := 0; i < bat.RowCount(); i++ {
-		if err := vector.AppendFixed(tsvec, ts, false, m); err != nil {
-			tsvec.Free(m)
-			return err
+	return fillTsVecForSysTableQueryBatchWithAppend(bat, ts, m, nil)
+}
+
+// appendTS is a scoped fault injection for testing partial timestamp allocation.
+// The production path uses the normal append directly.
+func fillTsVecForSysTableQueryBatchWithAppend(bat *batch.Batch, ts types.TS, m *mpool.MPool, appendTS func(*vector.Vector, types.TS, *mpool.MPool) error) error {
+	tsvec := vector.NewVec(types.T_TS.ToType(), m)
+	var err error
+	if appendTS == nil {
+		for i := 0; i < bat.RowCount(); i++ {
+			if err = vector.AppendFixed(tsvec, ts, false, m); err != nil {
+				break
+			}
 		}
+	} else {
+		for i := 0; i < bat.RowCount(); i++ {
+			if err = appendTS(tsvec, ts, m); err != nil {
+				break
+			}
+		}
+	}
+	if err != nil {
+		tsvec.Free(m)
+		return err
 	}
 	bat.Vecs = append([]*vector.Vector{bat.Vecs[0] /*rowid*/, tsvec}, bat.Vecs[1:]...)
 	return nil
-}
-
-func isColumnsBatchPerfectlySplitted(bs []*batch.Batch) bool {
-	tidIdx := 1 /*rowid*/ + catalog.MO_COLUMNS_ATT_RELNAME_ID_IDX
-	if len(bs) <= 1 {
-		return true
-	}
-	prevTableId := vector.GetFixedAtNoTypeCheck[uint64](bs[0].Vecs[tidIdx], bs[0].RowCount()-1)
-	for _, b := range bs[1:] {
-		firstId := vector.GetFixedAtNoTypeCheck[uint64](b.Vecs[tidIdx], 0)
-		if firstId == prevTableId {
-			return false
-		}
-		prevTableId = vector.GetFixedAtNoTypeCheck[uint64](b.Vecs[tidIdx], b.RowCount()-1)
-	}
-	return true
 }
 
 // shrinkBatchWithRowids shrinks the batch with rowids
@@ -895,7 +508,7 @@ func isColumnsBatchPerfectlySplitted(bs []*batch.Batch) bool {
 //	[blk0-0, blk0-1, blk0-2, blk0-3, blk0-4]
 //	[1, 2, 3, 4, 5]
 //
-// toDeleteOffsets: [1, 3]
+// toDeleteOffsets: [1, 3], in any order, possibly repeated
 // result:
 //
 //	[blk0-0, blk0-1, blk0-2]
@@ -903,13 +516,24 @@ func isColumnsBatchPerfectlySplitted(bs []*batch.Batch) bool {
 func shrinkBatchWithRowids(
 	bat *batch.Batch,
 	toDeleteOffsets []int64,
-) {
-	bat.Shrink(toDeleteOffsets, true)
+	mp *mpool.MPool,
+) error {
+	// The offsets may be unordered and repeat; the mask takes each row once.
+	var dels bitmap.Bitmap
+	dels.Init(mp)
+	defer dels.Free()
+	if err := dels.InitWithRows(int64(bat.RowCount()), toDeleteOffsets, mp); err != nil {
+		return err
+	}
+	if err := bat.ShrinkByMask(&dels, true, 0, mp); err != nil {
+		return err
+	}
 	if bat.RowCount() == 0 {
-		return
+		return nil
 	}
 	rowids := vector.MustFixedColWithTypeCheck[objectio.Rowid](bat.Vecs[0])
 	for i := range rowids {
 		rowids[i].SetRowOffset(uint32(i))
 	}
+	return nil
 }

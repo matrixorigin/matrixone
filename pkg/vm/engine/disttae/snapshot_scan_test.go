@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/golang/mock/gomock"
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -27,7 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
@@ -61,7 +61,7 @@ func TestBuildSnapshotBlockFilter(t *testing.T) {
 	})
 
 	t.Run("non pk expr", func(t *testing.T) {
-		vec := vector.NewVec(types.T_int64.ToType())
+		vec := vector.NewVec(types.T_int64.ToType(), mp)
 		defer vec.Free(mp)
 		for _, v := range []int64{1, 3, 5} {
 			require.NoError(t, vector.AppendFixed(vec, v, false, mp))
@@ -78,12 +78,12 @@ func TestBuildSnapshotBlockFilter(t *testing.T) {
 	})
 
 	t.Run("pk in expr", func(t *testing.T) {
-		vec := vector.NewVec(types.T_int64.ToType())
+		vec := vector.NewVec(types.T_int64.ToType(), mp)
 		defer vec.Free(mp)
 		for _, v := range []int64{1, 3, 5} {
 			require.NoError(t, vector.AppendFixed(vec, v, false, mp))
 		}
-		vec.InplaceSort()
+		require.NoError(t, vec.InplaceSort(mp))
 		expr, cerr := readutil.ConstructInExpr(context.Background(), "a", vec)
 		require.NoError(t, cerr)
 
@@ -275,7 +275,7 @@ func TestBuildSnapshotScanReaderConfig(t *testing.T) {
 		},
 	}
 
-	filterVec := vector.NewVec(types.T_int64.ToType())
+	filterVec := vector.NewVec(types.T_int64.ToType(), mp)
 	defer filterVec.Free(mp)
 	require.NoError(t, vector.AppendFixed(filterVec, int64(3), false, mp))
 	filterExpr, cerr := readutil.ConstructInExpr(context.Background(), "id", filterVec)
@@ -537,10 +537,10 @@ func TestCollectSnapshotScanTombstonesUsesProvidedState(t *testing.T) {
 		{rowID: rowID, ts: types.BuildTS(10, 0), id: 7, payload: 70},
 	})
 
-	rowIDVec := vector.NewVec(types.T_Rowid.ToType())
-	tsVec := vector.NewVec(types.T_TS.ToType())
-	pkVec := vector.NewVec(types.T_int64.ToType())
-	tombstoneRowIDVec := vector.NewVec(types.T_Rowid.ToType())
+	rowIDVec := vector.NewVec(types.T_Rowid.ToType(), mp)
+	tsVec := vector.NewVec(types.T_TS.ToType(), mp)
+	pkVec := vector.NewVec(types.T_int64.ToType(), mp)
+	tombstoneRowIDVec := vector.NewVec(types.T_Rowid.ToType(), mp)
 	defer rowIDVec.Free(mp)
 	defer tsVec.Free(mp)
 	defer pkVec.Free(mp)
@@ -552,24 +552,14 @@ func TestCollectSnapshotScanTombstonesUsesProvidedState(t *testing.T) {
 
 	packer := types.NewPacker()
 	defer packer.Close()
-	pState.HandleRowsDelete(context.Background(), &api.Batch{
-		Attrs: []string{"rowid", "time"},
-		Vecs: []api.Vector{
-			mustVectorToProtoForMaterializedSnapshotTest(t, rowIDVec),
-			mustVectorToProtoForMaterializedSnapshotTest(t, tsVec),
-			mustVectorToProtoForMaterializedSnapshotTest(t, pkVec),
-			mustVectorToProtoForMaterializedSnapshotTest(t, tombstoneRowIDVec),
-		},
-	}, packer, mp)
+	pState.HandleRowsDelete(context.Background(), mustMarshalVectors(rowIDVec, tsVec, pkVec, tombstoneRowIDVec), packer, mp)
 
 	tombstones, err := collectSnapshotScanTombstones(pState, types.BuildTS(20, 0))
 	require.NoError(t, err)
 	require.True(t, tombstones.HasAnyInMemoryTombstone())
-	require.Empty(t, tombstones.ApplyInMemTombstones(
-		rowID.BorrowBlockID(),
-		[]int64{int64(rowID.GetRowOffset())},
-		nil,
-	))
+	rows := rowsMask(t, []int64{int64(rowID.GetRowOffset())}, 0)
+	tombstones.ApplyInMemTombstones(rowID.BorrowBlockID(), rows, nil)
+	require.Empty(t, maskRows(rows))
 
 	empty, err := collectSnapshotScanTombstones(nil, types.BuildTS(20, 0))
 	require.NoError(t, err)
@@ -620,7 +610,7 @@ func TestBuildSnapshotBlockFilter_MissingPrimaryKeyColumn(t *testing.T) {
 		},
 	}
 
-	filterVec := vector.NewVec(types.T_int64.ToType())
+	filterVec := vector.NewVec(types.T_int64.ToType(), mp)
 	defer filterVec.Free(mp)
 	require.NoError(t, vector.AppendFixed(filterVec, int64(3), false, mp))
 	expr, cerr := readutil.ConstructInExpr(context.Background(), "missing_pk", filterVec)
@@ -675,12 +665,15 @@ func (s *stubSnapshotDataSource) Next(
 }
 
 func (s *stubSnapshotDataSource) ApplyTombstones(
-	context.Context,
-	*objectio.Blockid,
-	[]int64,
-	engine.TombstoneApplyPolicy,
-) ([]int64, error) {
-	return nil, nil
+	_ context.Context,
+	_ *objectio.Blockid,
+	rows *bitmap.Bitmap,
+	_ engine.TombstoneApplyPolicy,
+) error {
+	if rows != nil {
+		rows.Clear()
+	}
+	return nil
 }
 
 func (s *stubSnapshotDataSource) GetTombstones(context.Context, *objectio.Blockid) (objectio.Bitmap, error) {

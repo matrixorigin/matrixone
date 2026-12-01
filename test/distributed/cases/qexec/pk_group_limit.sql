@@ -149,4 +149,26 @@ having cast(avg(dbl) as varchar) = '0'
 order by id
 limit 10;
 
+-- Same-collation widening text casts are total, including multi-byte CHAR.
+-- Their predicates may participate in singleton-group elimination without
+-- dropping NULL filtering or changing the comparison operands.
+create table text_casts (id int primary key, c char(2), v varchar(3));
+insert into text_casts values
+    (1, 'ab', 'ac'), (2, '中', '文'), (3, null, 'x'), (4, 'yy', 'yy');
+select id, count(*)
+from text_casts
+where cast(c as varchar(4)) <> cast(v as varchar(4))
+group by id
+order by id
+limit 10;
+
+-- BIT inequality can filter rows before bounded primary-key grouping.
+create table bit_values (id int primary key, b8 bit(8), b64 bit(64));
+insert into bit_values values (1, 1, 1), (2, null, 1), (3, 1, 9223372036854775809);
+select id, count(*)
+from bit_values
+where b8 <> b64
+group by id
+limit 1;
+
 drop database pk_group_limit_bvt;

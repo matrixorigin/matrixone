@@ -60,7 +60,7 @@ func TestPublicDependentStreamingExecution(t *testing.T) {
 	stmts, err := mysql.Parse(proc.Ctx, `SELECT n1.N_NATIONKEY, (SELECT (SELECT n1.N_NATIONKEY + n2.N_REGIONKEY FROM NATION n3 WHERE n3.N_NATIONKEY = n2.N_NATIONKEY) FROM NATION n2 WHERE n2.N_NATIONKEY = n1.N_NATIONKEY) FROM NATION n1`, 1)
 	require.NoError(t, err)
 	defer stmts[0].Free()
-	p, err := plan2.BuildPlan(optimizer.CurrentContext(), stmts[0], false)
+	p, err := plan2.BuildPlan(optimizer.CurrentContext(), stmts[0], false, nil)
 	require.NoError(t, err)
 	budget, err := proc.GetExecutionResourceBudget()
 	require.NoError(t, err)
@@ -75,7 +75,7 @@ func TestPublicDependentStreamingExecution(t *testing.T) {
 	}()
 	opened, closed := make(map[int32]int), make(map[int32]int)
 	template, err := dependent.Compile(proc.Ctx, p.GetQuery(), func(node *plan.Node) (dependent.SourceFactory, error) {
-		return func(child *process.Process, sourceAllocation *vector.AllocationAccountSelection, account *mpool.AllocationAccount) (dependent.Source, error) {
+		return func(child *process.Process, sourceAllocation *mpool.MPool, account *mpool.AllocationAccount) (dependent.Source, error) {
 			opened[node.NodeId]++
 			b := batch.NewWithSize(len(node.TableDef.Cols))
 			keys := []int32{1, 2, 3}
@@ -83,9 +83,9 @@ func TestPublicDependentStreamingExecution(t *testing.T) {
 				keys = []int32{1, 2, 2, 4}
 			}
 			for i, col := range node.TableDef.Cols {
-				b.Vecs[i], err = vector.NewOffHeapVecWithTypeAndAllocation(types.T_int32.ToType(), sourceAllocation)
+				b.Vecs[i], err = vector.NewVec(types.T_int32.ToType(), sourceAllocation), nil
 				if err != nil {
-					b.Clean(child.Mp())
+					b.Clean(sourceAllocation)
 					return nil, err
 				}
 				for _, key := range keys {
@@ -93,14 +93,14 @@ func TestPublicDependentStreamingExecution(t *testing.T) {
 					if col.Name == "n_regionkey" {
 						v = key * 10
 					}
-					if err = vector.AppendFixed(b.Vecs[i], v, false, child.Mp()); err != nil {
-						b.Clean(child.Mp())
+					if err = vector.AppendFixed(b.Vecs[i], v, false, sourceAllocation); err != nil {
+						b.Clean(sourceAllocation)
 						return nil, err
 					}
 				}
 			}
 			b.SetRowCount(len(keys))
-			return &testSource{batch: b, close: func() { closed[node.NodeId]++; b.Clean(child.Mp()) }}, nil
+			return &testSource{batch: b, close: func() { closed[node.NodeId]++; b.Clean(sourceAllocation) }}, nil
 		}, nil
 	})
 	require.NoError(t, err)
@@ -115,7 +115,8 @@ func TestPublicDependentStreamingExecution(t *testing.T) {
 			}()
 			require.NoError(t, op.SetAllocationAccount(account))
 			require.NoError(t, op.Prepare(proc))
-			var keys, results []int32
+			var keys []int32
+			var results []int64
 			var nulls []bool
 			for {
 				result, err := vm.Exec(op, proc)
@@ -124,17 +125,19 @@ func TestPublicDependentStreamingExecution(t *testing.T) {
 				if b == nil {
 					break
 				}
+				require.Equal(t, types.T_int32, b.Vecs[0].GetType().Oid)
+				require.Equal(t, types.T_int64, b.Vecs[1].GetType().Oid)
 				for row := 0; row < b.RowCount(); row++ {
 					keys = append(keys, vector.GetFixedAtNoTypeCheck[int32](b.Vecs[0], row))
 					null := b.Vecs[1].IsNull(uint64(row))
 					nulls = append(nulls, null)
 					if !null {
-						results = append(results, vector.GetFixedAtNoTypeCheck[int32](b.Vecs[1], row))
+						results = append(results, vector.GetFixedAtNoTypeCheck[int64](b.Vecs[1], row))
 					}
 				}
 			}
 			require.Equal(t, []int32{1, 2, 2, 4}, keys)
-			require.Equal(t, []int32{11, 22, 22}, results)
+			require.Equal(t, []int64{11, 22, 22}, results)
 			require.Equal(t, []bool{false, false, false, true}, nulls)
 			op.Reset(proc, false, nil)
 			require.Equal(t, opened, closed)

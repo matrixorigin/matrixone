@@ -92,6 +92,73 @@ func TestInsertIgnoreMySQLSpecialTypeLiteralHelpers(t *testing.T) {
 	require.True(t, mysqlYearLiteralIsValid(tree.NewNumVal("ignored", "ignored", false, tree.P_hexnum)))
 }
 
+func TestPreparedUpdateEnumSetMarkers(t *testing.T) {
+	for _, target := range []struct {
+		name string
+		oid  types.T
+	}{
+		{"enum", types.T_enum},
+		{"set", types.T_uint64},
+	} {
+		t.Run(target.name, func(t *testing.T) {
+			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			for _, col := range mock.ctxt.tables["emp"].Cols {
+				if col.Name == "sal" {
+					col.Typ.Id = int32(target.oid)
+					col.Typ.Enumvalues = "low,high"
+				}
+			}
+			for _, rhs := range []string{"?", "(?)", "coalesce(?, sal)"} {
+				query := buildPreparedQuery(t, mock,
+					"prepare special_update from 'update constraint_test.emp set sal="+rhs+" where empno=?'")
+				require.NotNil(t, query, rhs)
+			}
+		})
+	}
+}
+
+func TestPreparedInsertSetMarker(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	for _, col := range mock.ctxt.tables["emp"].Cols {
+		if col.Name == "sal" {
+			col.Typ.Id = int32(types.T_uint64)
+			col.Typ.Enumvalues = "low,high"
+		}
+	}
+	query := buildPreparedQuery(t, mock,
+		"prepare special_insert from 'insert into constraint_test.emp (empno,sal) values (?,?)'")
+	require.NotNil(t, query)
+	require.NotEmpty(t, queryFunctionsNamed(query, moSetCastValueToIndexFun))
+}
+
+func TestPreparedSetAssignmentUsesSourceDomain(t *testing.T) {
+	for _, tc := range []struct {
+		name, sql, converter string
+		source               types.Type
+		value                any
+	}{
+		{"insert label", "insert into constraint_test.emp (empno,sal) values (1,?)", moSetCastValueToIndexFun, types.T_varchar.ToType(), "low,high"},
+		{"insert bitmap", "insert into constraint_test.emp (empno,sal) values (1,?)", moSetCastIndexValueToIndexFun, types.T_int64.ToType(), int64(3)},
+		{"update label", "update constraint_test.emp set sal=? where empno=1", moSetCastValueToIndexFun, types.T_varchar.ToType(), "low,high"},
+		{"update bitmap", "update constraint_test.emp set sal=? where empno=1", moSetCastIndexValueToIndexFun, types.T_int64.ToType(), int64(3)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			for _, col := range mock.ctxt.tables["emp"].Cols {
+				if col.Name == "sal" {
+					col.Typ.Id = int32(types.T_uint64)
+					col.Typ.Enumvalues = "low,high"
+				}
+			}
+			mock.ctxt.SetContext(withPreparedSourceBindings(context.Background(),
+				[]PreparedSourceBinding{{Position: 0, Type: tc.source}}, []any{tc.value}))
+			p, err := runOneStmt(mock, t, tc.sql)
+			require.NoError(t, err)
+			require.NotEmpty(t, queryFunctionsNamed(p.GetQuery(), tc.converter))
+		})
+	}
+}
+
 func TestMySQLSpecialOrderTypeReversibility(t *testing.T) {
 	enum := &plan.Type{Id: int32(types.T_enum), Enumvalues: "a,b,c"}
 	emptyLabelEnum := &plan.Type{Id: int32(types.T_enum), Enumvalues: ",a"}
@@ -120,7 +187,6 @@ func TestMySQLSpecialOrderTypeReversibility(t *testing.T) {
 	require.True(t, setTypeHasEmptyMember(ambiguousSet))
 	require.False(t, setTypeHasEmptyMember(set))
 	require.False(t, mysqlSpecialOrderTypeReversible(&plan.Type{Id: int32(types.T_varchar)}))
-	require.Equal(t, equalFoldKey("K"), equalFoldKey("K"))
 	require.True(t, mysqlSpecialOrderTypesCompatible(enum, DeepCopyType(enum)))
 	require.False(t, mysqlSpecialOrderTypesCompatible(enum, set))
 	require.Error(t, newNonReversibleMySQLSpecialOrderError(context.Background()))
@@ -382,7 +448,7 @@ func TestFindInSetInternalArityIsPlannerOnly(t *testing.T) {
 	_, err := BindFuncExprImplByPlanExpr(ctx, "find_in_set", internalArgs)
 	require.Error(t, err)
 
-	bound, err := bindFuncExprImplByPlanExpr(ctx, "find_in_set", internalArgs, true, nil, nil, true)
+	bound, err := bindFuncExprImplByPlanExpr(ctx, nil, "find_in_set", internalArgs, true, nil, nil, true)
 	require.NoError(t, err)
 	require.Len(t, bound.GetF().GetArgs(), 3)
 
@@ -543,7 +609,7 @@ func TestPreparedGeometrySRIDPlanIsValueSpecialized(t *testing.T) {
 	require.NoError(t, err)
 	defer stmt.Free()
 
-	prepared, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, true)
+	prepared, err := BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, true, nil)
 	require.NoError(t, err)
 	require.NoError(t, NormalizePrepareParamRefs(ctx, prepared))
 	fn := findPlanFunctionExpr(prepared, "st_srid")
@@ -792,7 +858,7 @@ func mockGeometryPreparedDMLPlan(t *testing.T, sql string, srid uint32, sridDefi
 	stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, sql, 1)
 	require.NoError(t, err)
 	defer stmt.Free()
-	p, err := BuildPlan(ctx, stmt, true)
+	p, err := BuildPlan(ctx, stmt, true, nil)
 	require.NoError(t, err)
 	require.NoError(t, NormalizePrepareParamRefs(ctx.GetContext(), p))
 	return p
@@ -811,7 +877,7 @@ func mockInetNtoaPreparedDMLPlan(t *testing.T, sql string) *plan.Plan {
 	stmt, err := parsers.ParseOne(ctx.GetContext(), dialect.MYSQL, sql, 1)
 	require.NoError(t, err)
 	defer stmt.Free()
-	p, err := BuildPlan(ctx, stmt, true)
+	p, err := BuildPlan(ctx, stmt, true, nil)
 	require.NoError(t, err)
 	require.NoError(t, NormalizePrepareParamRefs(ctx.GetContext(), p))
 	return p

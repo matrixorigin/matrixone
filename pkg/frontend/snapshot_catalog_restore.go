@@ -16,17 +16,214 @@ package frontend
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/matrixorigin/matrixone/pkg/udf/udferr"
+	"github.com/matrixorigin/matrixone/pkg/util/errutil"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	icebergsql "github.com/matrixorigin/matrixone/pkg/sql/iceberg"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/udf"
+	pythonudf "github.com/matrixorigin/matrixone/pkg/udf/python"
 )
 
 type systemCatalogRestorePolicy uint8
+
+// A pre-upgrade system snapshot can replace the current CDC watermark table
+// with an older schema while leaving the upgraded catalog version ready. Such
+// a restore would break even newly created CDC tasks, so reject it before any
+// account or catalog mutations. Non-system accounts do not own this catalog.
+func preflightHistoricalCDCAccountRestore(ctx context.Context, bh BackgroundExec, ts int64, sourceAccount uint32) error {
+	if sourceAccount != catalog.System_Account {
+		return nil
+	}
+	query := fmt.Sprintf("select attname from mo_catalog.mo_columns {MO_TS = %d} where account_id = 0 and att_database = 'mo_catalog' and att_relname = 'mo_cdc_watermark' and attname in ('source_table_id','owner_generation','pending_source_table_id','target_identity')", ts)
+	rows, err := getStringColsList(defines.AttachAccountId(ctx, catalog.System_Account), bh, query, 0)
+	if err != nil {
+		return err
+	}
+	columns := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		columns[row[0]] = true
+	}
+	for _, name := range []string{"source_table_id", "owner_generation", "pending_source_table_id", "target_identity"} {
+		if !columns[name] {
+			return moerr.NewNotSupported(ctx, "historical system account restore would replace the CDC watermark catalog with an incompatible schema")
+		}
+	}
+	return nil
+}
+
+func preflightRestoreAccountMetadata(ctx context.Context, bh BackgroundExec, ts int64, sourceAccount, targetAccount uint32, targetExists bool) error {
+	if err := preflightHistoricalCDCAccountRestore(ctx, bh, ts, sourceAccount); err != nil {
+		return err
+	}
+	return preflightIcebergAccountRestore(ctx, bh, ts, sourceAccount, targetAccount, targetExists)
+}
+
+// Whole-account restore recreates object identities, while Iceberg metadata is
+// otherwise cloned verbatim. Reject only histories whose identities cannot be
+// preserved; do this before account creation, deletion, or object mutation.
+func preflightIcebergAccountRestore(ctx context.Context, bh BackgroundExec, ts int64, sourceAccount, targetAccount uint32, targetExists bool) error {
+	sameAccount := targetExists && sourceAccount == targetAccount
+	tables := []string{icebergsql.TableCatalogs, icebergsql.TablePrincipalMap, icebergsql.TableResidencyPolicy,
+		icebergsql.TableTables, icebergsql.TableRefs, icebergsql.TablePublishJobs, icebergsql.TableOrphanFiles, icebergsql.TableMaintenanceJobs}
+	names := make([]string, len(tables))
+	for i, name := range tables {
+		names[i] = quoteSQLStringLiteral(name)
+	}
+	sourceCtx := defines.AttachAccountId(ctx, sourceAccount)
+	query := fmt.Sprintf("select relname from mo_catalog.mo_tables {MO_TS = %d} where account_id = %d and reldatabase = 'mo_catalog' and relname in (%s)", ts, sourceAccount, strings.Join(names, ","))
+	present, err := getStringColsList(sourceCtx, bh, query, 0)
+	if err != nil {
+		return err
+	}
+	historical := make(map[string]bool, len(present))
+	for _, row := range present {
+		table := row[0]
+		historical[table] = true
+		// Only names returned by the constant allowlist above can reach the SQL.
+		query = fmt.Sprintf("select '1' from %s {MO_TS = %d}", qualifiedTableName(moCatalog, table), ts)
+		if sameAccount && table == icebergsql.TableCatalogs {
+			query += fmt.Sprintf(" where account_id <> %d", sourceAccount)
+		}
+		query += " limit 1"
+		rows, err := getStringColsList(sourceCtx, bh, query, 0)
+		if err != nil {
+			return err
+		}
+		if len(rows) != 0 {
+			return moerr.NewNotSupportedf(ctx, "account restore cannot safely rebind historical Iceberg metadata in %s for account %d", table, sourceAccount)
+		}
+	}
+	// Tables absent from the source are not replaced by catalog restore. Reject
+	// existing target metadata that would otherwise survive an older snapshot.
+	if targetExists {
+		targetCtx := defines.AttachAccountId(ctx, targetAccount)
+		for _, table := range tables {
+			if historical[table] {
+				continue
+			}
+			query = fmt.Sprintf("select '1' from %s limit 1", qualifiedTableName(moCatalog, table))
+			rows, err := getStringColsList(targetCtx, bh, query, 0)
+			if err != nil {
+				return err
+			}
+			if len(rows) != 0 {
+				return moerr.NewNotSupportedf(ctx, "account restore cannot preserve current Iceberg metadata in %s absent from the historical snapshot", table)
+			}
+		}
+	}
+	return nil
+}
+
+// Partial restore recreates a database or table. Iceberg external mappings are
+// skipped by the generic restore and must not be silently lost or overwritten.
+func preflightIcebergPartialRestore(ctx context.Context, bh BackgroundExec, ts int64, account uint32, database, table string) error {
+	accountCtx := defines.AttachAccountId(ctx, account)
+	for _, historical := range []bool{true, false} {
+		snapshot := ""
+		if historical {
+			snapshot = fmt.Sprintf(" {MO_TS = %d}", ts)
+		}
+		query := fmt.Sprintf("select relname, rel_createsql from mo_catalog.mo_tables%s where account_id = %d and reldatabase = %s and relkind = %s", snapshot, account, quoteSQLStringLiteral(database), quoteSQLStringLiteral(catalog.SystemExternalRel))
+		if table != "" {
+			query += " and relname = " + quoteSQLStringLiteral(table)
+		}
+		rows, err := getStringColsList(accountCtx, bh, query, 0, 1)
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			_, iceberg, err := icebergsql.ParseCreateSQLEnvelope(ctx, row[1])
+			if err != nil {
+				return err
+			}
+			if iceberg {
+				return moerr.NewNotSupportedf(ctx, "restore cannot safely restore or replace Iceberg table %s.%s", database, row[0])
+			}
+		}
+	}
+	return nil
+}
+
+func restoreTargetAccountID(ctx context.Context, bh BackgroundExec, targetName string) (uint32, bool, error) {
+	systemCtx := defines.AttachAccountId(ctx, catalog.System_Account)
+	query := "select cast(account_id as varchar(20)) from mo_catalog.mo_account where account_name = " + quoteSQLStringLiteral(targetName)
+	rows, err := getStringColsList(systemCtx, bh, query, 0)
+	if err != nil {
+		return 0, false, err
+	}
+	if len(rows) == 0 {
+		return 0, false, nil
+	}
+	if len(rows) != 1 {
+		return 0, false, moerr.NewInternalErrorNoCtx("duplicate restore target account")
+	}
+	id, err := strconv.ParseUint(rows[0][0], 10, 32)
+	if err != nil {
+		return 0, false, err
+	}
+	return uint32(id), true, nil
+}
+
+// A historical clone may predate the index required by the running Iceberg
+// catalog. Repair it in the same transaction without rewriting historical IDs.
+func ensureRestoredIcebergAllocator(ctx context.Context, bh BackgroundExec, table *tableInfo) error {
+	if table.dbName != moCatalog || table.tblName != icebergsql.TableCatalogs {
+		return nil
+	}
+	rows, err := getStringColsList(ctx, bh, "show create table mo_catalog.mo_iceberg_catalogs", 1)
+	if err != nil {
+		return err
+	}
+	if len(rows) != 1 {
+		return moerr.NewInternalErrorNoCtx("missing Iceberg catalog definition after restore")
+	}
+	statements, err := mysql.Parse(ctx, rows[0][0], 1)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		for _, stmt := range statements {
+			stmt.Free()
+		}
+	}()
+	if len(statements) != 1 {
+		return moerr.NewInternalErrorNoCtx("invalid Iceberg catalog definition after restore")
+	}
+	definition, ok := statements[0].(*tree.CreateTable)
+	if !ok {
+		return moerr.NewInternalErrorNoCtx("invalid Iceberg catalog definition after restore")
+	}
+	for _, def := range definition.Defs {
+		switch index := def.(type) {
+		case *tree.Index:
+			if !strings.EqualFold(index.Name, "catalog_id_allocator") {
+				continue
+			}
+			if (index.KeyType != tree.INDEX_TYPE_INVALID && index.KeyType != tree.INDEX_TYPE_BTREE) || len(index.KeyParts) != 1 || index.KeyParts[0] == nil || index.KeyParts[0].ColName == nil || index.KeyParts[0].Expr != nil || index.KeyParts[0].Length != 0 || index.KeyParts[0].Direction == tree.Descending || !strings.EqualFold(index.KeyParts[0].ColName.ColName(), "catalog_id") {
+				return moerr.NewInvalidStateNoCtxf("unexpected Iceberg catalog_id_allocator definition")
+			}
+			return nil
+		case *tree.UniqueIndex:
+			if strings.EqualFold(index.GetIndexName(), "catalog_id_allocator") {
+				return moerr.NewInvalidStateNoCtxf("unexpected Iceberg catalog_id_allocator definition")
+			}
+		}
+	}
+	internalCtx := context.WithValue(ctx, defines.InternalExecutorKey{}, true)
+	return bh.Exec(internalCtx, "create index catalog_id_allocator on mo_catalog.mo_iceberg_catalogs(catalog_id)")
+}
 
 const (
 	// systemCatalogRestoreSkip means that DDL or another subsystem owns the
@@ -74,52 +271,138 @@ type systemCatalogPostRestoreHandler struct {
 // The runtime policy/handler cross-check below makes a half-registered catalog
 // fail before any target catalog rows are rewritten.
 var systemCatalogPostRestoreHandlers = []systemCatalogPostRestoreHandler{
+	{tableName: "mo_role_grant", handler: restoreRoleGrantsAfterObjects},
 	{tableName: "mo_role_privs", handler: restoreRolePrivilegesAfterObjects},
 }
 
 const rolePrivilegeRestoreInsertBatchSize = 256
 
-const userDefinedFunctionCatalogColumns = `function_id, name, owner, args, arg_types, retType, body, language, db, definer, modified_time, created_time, type, security_type, comment, character_set_client, collation_connection, database_collation, sql_mode`
+const userDefinedFunctionCatalogColumns = `function_id, active_revision, namespace_version, name, owner, args, arg_types, canonical_input_descriptor, return_descriptor, signature_key_schema_version, signature_fingerprint, retType, body, language, db, definer, modified_time, created_time, type, security_type, comment, character_set_client, collation_connection, database_collation, sql_mode`
 
-const userDefinedFunctionCatalogSourceColumns = `function_id, name, owner, args, ` +
-	catalog.UserDefinedFunctionArgumentTypesSQL + `, retType, body, language, db, definer, modified_time, created_time, type, security_type, comment, character_set_client, collation_connection, database_collation, sql_mode`
+const userDefinedFunctionCatalogSourceColumns = `function_id, active_revision, namespace_version, name, owner, args, ` +
+	catalog.UserDefinedFunctionArgumentTypesSQL + `, canonical_input_descriptor, return_descriptor, signature_key_schema_version, signature_fingerprint, retType, body, language, db, definer, modified_time, created_time, type, security_type, comment, character_set_client, collation_connection, database_collation, sql_mode`
 
-// isCurrentSchemaUserDefinedFunctionCatalog identifies the catalog whose
-// schema is owned by the running binary. Restoring a historical CREATE TABLE
-// for it would remove arg_types even when the current tenant-upgrade state is
-// already complete.
+// userDefinedFunctionCatalogRevisionSourceColumns preserves immutable heads
+// from a snapshot that has the revision columns but predates the exact
+// descriptor identity fields. Python rows from such a snapshot remain
+// rejected by the current resolver because their identity metadata is absent;
+// ordinary SQL rows retain their historical catalog behavior.
+const userDefinedFunctionCatalogRevisionSourceColumns = `function_id, active_revision, namespace_version, name, owner, args, ` +
+	catalog.UserDefinedFunctionArgumentTypesSQL + `, '', '', 0, '', retType, body, language, db, definer, modified_time, created_time, type, security_type, comment, character_set_client, collation_connection, database_collation, sql_mode`
+
+// userDefinedFunctionCatalogLegacySourceColumns is used for snapshots whose
+// historical table predates immutable revision heads. Such rows remain
+// usable for existing SQL catalog behavior, while the new Python resolver
+// rejects the zero revision and requires an explicit CREATE/replace.
+const userDefinedFunctionCatalogLegacySourceColumns = `function_id, 0, 0, name, owner, args, ` +
+	catalog.UserDefinedFunctionArgumentTypesSQL + `, '', '', 0, '', retType, body, language, db, definer, modified_time, created_time, type, security_type, comment, character_set_client, collation_connection, database_collation, sql_mode`
+
+const functionRevisionCatalogColumns = `function_id, revision, namespace_version, name, args, arg_types, rettype, body, language, definition_schema_version, abi_contract, adapter_version, artifact_digest, environment_digest, sdk_version, null_policy, volatility, definition_fingerprint, created_time, security_type`
+
+const storedProcedureCatalogColumns = `proc_id, name, creator, args, lang, body, sql_mode, db, definer, modified_time, created_time, type, security_type, comment, character_set_client, collation_connection, database_collation`
+
+// The 4.1 routine catalogs do not have sql_mode. Use the 4.2 catalog default
+// when projecting their rows into the current schema.
+const legacyRoutineSQLMode = "PIPES_AS_CONCAT"
+
+func isCurrentSchemaRoutineCatalog(tblInfo *tableInfo) bool {
+	return isCurrentSchemaUserDefinedFunctionCatalog(tblInfo) ||
+		(tblInfo != nil && tblInfo.dbName == moCatalog && tblInfo.tblName == "mo_stored_procedure")
+}
+
+// UDF projections additionally need the historical definition to distinguish
+// revision heads/descriptors. Procedures only need the source sql_mode probe.
 func isCurrentSchemaUserDefinedFunctionCatalog(tblInfo *tableInfo) bool {
 	return tblInfo != nil && tblInfo.dbName == moCatalog && tblInfo.tblName == "mo_user_defined_function"
 }
 
-// restoreUserDefinedFunctionCatalogWithCurrentSchema restores historical UDF
-// rows into the current catalog shape. The source may predate arg_types, so
-// the copy deliberately derives it from args through the same ByteJson SQL
-// expression used by the v4.0.6 backfill. This keeps restore independent of
-// the snapshot's DDL generation and preserves exact overload identities.
-func restoreUserDefinedFunctionCatalogWithCurrentSchema(
+// isCurrentFunctionRevisionCatalog identifies the immutable shared revision
+// catalog whose schema is owned by the running binary. A historical CREATE
+// TABLE must never replace it: SQL and Python resolvers need every contract
+// column to reject stale or partially restored definitions before execution.
+func isCurrentFunctionRevisionCatalog(tblInfo *tableInfo) bool {
+	return tblInfo != nil && tblInfo.dbName == moCatalog && tblInfo.tblName == "mo_function_revisions"
+}
+
+// historicalRoutineSQLModeExpression checks the source account at the same
+// snapshot as the copied rows. An absent column is distinct from a failed
+// metadata query: only the former uses the released 4.2 default.
+func historicalRoutineSQLModeExpression(
 	ctx context.Context,
 	bh BackgroundExec,
+	tableName, sourceSnapshot string,
+	sourceAccount uint32,
+) (string, error) {
+	query := fmt.Sprintf("select attname from mo_catalog.mo_columns%s where account_id = %d and att_database = 'mo_catalog' and att_relname = %s and attname = 'sql_mode' limit 2",
+		sourceSnapshot, sourceAccount, quoteSQLStringLiteral(tableName))
+	rows, err := getStringColsList(defines.AttachAccountId(ctx, sourceAccount), bh, query, 0)
+	if err != nil {
+		return "", err
+	}
+	if len(rows) > 1 {
+		return "", moerr.NewInvalidStateNoCtxf("duplicate historical sql_mode columns in %s", tableName)
+	}
+	if len(rows) == 0 {
+		return quoteSQLStringLiteral(legacyRoutineSQLMode), nil
+	}
+	return "sql_mode", nil
+}
+
+// Restore routine rows into the running binary's schema. UDF arg_types is
+// derived from historical args, as in the catalog migration.
+func restoreRoutineCatalogWithCurrentSchema(
+	ctx context.Context,
+	bh BackgroundExec,
+	catalogName string,
 	sourceSnapshot string,
 	sourceAccount uint32,
 	targetAccount uint32,
+	sourceCreateSQL string,
 ) error {
+	mode, err := historicalRoutineSQLModeExpression(ctx, bh, catalogName, sourceSnapshot, sourceAccount)
+	if err != nil {
+		return err
+	}
+	var ddl, targetColumns, sourceColumns string
+	switch catalogName {
+	case "mo_user_defined_function":
+		ddl = MoCatalogMoUserDefinedFunctionDDL
+		targetColumns = userDefinedFunctionCatalogColumns
+		sourceColumns = userDefinedFunctionCatalogLegacySourceColumns
+		lowerCreateSQL := strings.ToLower(sourceCreateSQL)
+		if strings.Contains(lowerCreateSQL, "active_revision") && strings.Contains(lowerCreateSQL, "namespace_version") {
+			sourceColumns = userDefinedFunctionCatalogRevisionSourceColumns
+			if strings.Contains(lowerCreateSQL, "canonical_input_descriptor") &&
+				strings.Contains(lowerCreateSQL, "return_descriptor") &&
+				strings.Contains(lowerCreateSQL, "signature_key_schema_version") &&
+				strings.Contains(lowerCreateSQL, "signature_fingerprint") {
+				sourceColumns = userDefinedFunctionCatalogSourceColumns
+			}
+		}
+		sourceColumns = strings.TrimSuffix(sourceColumns, "sql_mode") + mode
+	case "mo_stored_procedure":
+		ddl = MoCatalogMoStoredProcedureDDL
+		targetColumns = storedProcedureCatalogColumns
+		sourceColumns = strings.Replace(storedProcedureCatalogColumns, "sql_mode", mode, 1)
+	default:
+		return moerr.NewInvalidInputNoCtxf("unsupported routine catalog %q", catalogName)
+	}
 	targetCtx := defines.AttachAccountId(ctx, targetAccount)
-	tableName := qualifiedTableName(moCatalog, "mo_user_defined_function")
-	if err := bh.Exec(targetCtx, dropTableIfExistsSQL(moCatalog, "mo_user_defined_function")); err != nil {
+	tableName := qualifiedTableName(moCatalog, catalogName)
+	if err := bh.Exec(targetCtx, dropTableIfExistsSQL(moCatalog, catalogName)); err != nil {
 		return err
 	}
 	// The running binary owns this catalog schema, including historical widths.
 	internalDDL := context.WithValue(targetCtx, defines.InternalExecutorKey{}, true)
-	if err := bh.Exec(internalDDL, MoCatalogMoUserDefinedFunctionDDL); err != nil {
+	if err := bh.Exec(internalDDL, ddl); err != nil {
 		return err
 	}
 
 	copySQL := fmt.Sprintf(
 		"insert into %s (%s) select %s from %s%s",
 		tableName,
-		userDefinedFunctionCatalogColumns,
-		userDefinedFunctionCatalogSourceColumns,
+		targetColumns,
+		sourceColumns,
 		tableName,
 		sourceSnapshot,
 	)
@@ -127,6 +410,355 @@ func restoreUserDefinedFunctionCatalogWithCurrentSchema(
 		return bh.Exec(targetCtx, copySQL)
 	}
 	return bh.ExecRestore(targetCtx, copySQL, sourceAccount, targetAccount)
+}
+
+// Both passes use the existing restore transaction's stable catalog view.
+// Revision history is not bounded by the distinct artifact publication budget.
+const restoredFunctionRevisionPageSize = 128
+
+func forEachRestoredFunctionRevision(ctx context.Context, bh BackgroundExec, columns string, count int, visit func(int, []string) error) error {
+	defer bh.ClearExecResultSet()
+	indices := make([]uint64, count)
+	for i := range indices {
+		indices[i] = uint64(i)
+	}
+	var lastFunction, lastRevision uint64
+	rowIndex := 0
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		where := ""
+		if rowIndex != 0 {
+			where = fmt.Sprintf(" where function_id > %d or (function_id = %d and revision > %d)", lastFunction, lastFunction, lastRevision)
+		}
+		query := fmt.Sprintf("select %s from mo_catalog.mo_function_revisions%s order by function_id, revision limit %d;", columns, where, restoredFunctionRevisionPageSize)
+		rows, err := getStringColsList(ctx, bh, query, indices...)
+		if err != nil {
+			return errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: restored revision catalog cannot be validated")
+		}
+		for _, row := range rows {
+			if err := visit(rowIndex, row); err != nil {
+				return err
+			}
+			functionID, e1 := strconv.ParseUint(row[0], 10, 64)
+			revision, e2 := strconv.ParseUint(row[1], 10, 64)
+			if e1 != nil || e2 != nil || functionID == 0 || revision == 0 || functionID < lastFunction || (functionID == lastFunction && revision <= lastRevision) {
+				return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored revision cursor is invalid or not increasing")
+			}
+			lastFunction, lastRevision = functionID, revision
+			rowIndex++
+		}
+		if len(rows) < restoredFunctionRevisionPageSize {
+			return nil
+		}
+	}
+}
+
+// validateRestoredFunctionRevisionCatalog validates the shared immutable
+// revision table. Each language owns a distinct typed implementation contract;
+// accepting a SQL row as Python (or vice versa) would make restore fail for a
+// valid mixed catalog or publish a row that the resolver cannot execute.
+func validateRestoredFunctionRevisionCatalog(
+	ctx context.Context,
+	bh BackgroundExec,
+	targetCtx context.Context,
+) error {
+	return forEachRestoredFunctionRevision(targetCtx, bh, functionRevisionCatalogColumns, 20, func(rowIndex int, row []string) error {
+		if len(row) != 20 {
+			return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored Python revision row %d has %d columns", rowIndex, len(row))
+		}
+		functionID, err := strconv.ParseUint(row[0], 10, 64)
+		if err != nil || functionID == 0 {
+			return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored Python revision row %d has an invalid function identity", rowIndex)
+		}
+		revision, err := strconv.ParseUint(row[1], 10, 64)
+		if err != nil || revision == 0 {
+			return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored Python function %d has an invalid revision", functionID)
+		}
+		namespace, err := strconv.ParseUint(row[2], 10, 64)
+		if err != nil || namespace == 0 {
+			return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored Python function %d has an invalid namespace version", functionID)
+		}
+		definitionSchema, err := strconv.Atoi(row[9])
+		if err != nil {
+			return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored function %d revision %d has an invalid definition schema", functionID, revision)
+		}
+		if row[8] == udf.LanguageSQL {
+			if err := validateRestoredSQLFunctionRevision(functionID, revision, row, definitionSchema); err != nil {
+				return err
+			}
+			return nil
+		}
+		if row[8] != udf.LanguagePython ||
+			definitionSchema != udf.PythonDefinitionSchemaVersion ||
+			row[10] != udf.PythonABIContract ||
+			row[11] != udf.PythonAdapterVersion ||
+			row[14] != udf.PythonSDKVersion ||
+			!strings.EqualFold(row[16], "VOLATILE") ||
+			!strings.EqualFold(row[19], "INVOKER") {
+			return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored function %d revision %d has an unsupported execution contract", functionID, revision)
+		}
+
+		body, err := function.DecodePythonRoutineBody(row[7])
+		if err != nil {
+			return errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: restored Python function %d revision %d body is invalid", functionID, revision)
+		}
+		if body.DefinitionSchemaVersion != definitionSchema ||
+			body.ABIContract != row[10] ||
+			body.AdapterVersion != row[11] ||
+			body.ArtifactDigest != row[12] ||
+			body.EnvironmentDigest != row[13] ||
+			body.SDKVersion != row[14] ||
+			body.NullPolicy != row[15] {
+			return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored Python function %d revision %d metadata does not match its definition", functionID, revision)
+		}
+		fingerprint, err := function.PythonRoutineFingerprint(row[7])
+		if err != nil || row[17] == "" || row[17] != fingerprint {
+			return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored Python function %d revision %d fingerprint mismatch", functionID, revision)
+		}
+		// `args` retains the shared logical names while `arg_types` in the
+		// current Python revision is the exact descriptor identity used for
+		// overload selection. Validate both representations independently;
+		// comparing arg_types with the logical OID list would reject every
+		// current Python revision after restore.
+		if _, err := userDefinedFunctionArgumentTypesFromJSON(row[4]); err != nil {
+			return errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: restored Python function %d revision %d arguments are invalid", functionID, revision)
+		}
+		var args []*function.Arg
+		if err := json.Unmarshal([]byte(row[4]), &args); err != nil {
+			return errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: restored Python function %d revision %d arguments are invalid", functionID, revision)
+		}
+		routine := &function.Udf{
+			Language:         udf.LanguagePython,
+			Args:             args,
+			RetType:          row[6],
+			PythonArgTypes:   append([]function.PythonTypeDescriptor(nil), body.ArgTypes...),
+			PythonReturnType: body.ReturnType,
+		}
+		if err := routine.ValidatePythonTypeContract(); err != nil {
+			return errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: restored Python function %d revision %d type contract mismatch", functionID, revision)
+		}
+		if err := routine.ValidatePythonCatalogSignature(); err != nil {
+			return errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: restored Python function %d revision %d catalog signature mismatch", functionID, revision)
+		}
+		expectedInput, _, _, err := function.PythonSignatureMetadata(body.ArgTypes, body.ReturnType)
+		if err != nil || row[5] != expectedInput {
+			return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored Python function %d revision %d argument descriptor mismatch", functionID, revision)
+		}
+		return nil
+	})
+}
+
+func validateRestoredSQLFunctionRevision(functionID, revision uint64, row []string, definitionSchema int) error {
+	if definitionSchema != udf.SQLDefinitionSchemaVersion ||
+		row[10] != "" || row[11] != "" || row[12] != "" || row[13] != "" || row[14] != "" ||
+		row[15] != udf.NullCallHandler || !strings.EqualFold(row[16], "VOLATILE") ||
+		!strings.EqualFold(row[19], "DEFINER") {
+		return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored SQL function %d revision %d has an unsupported execution contract", functionID, revision)
+	}
+	logicalArgTypes, err := userDefinedFunctionArgumentTypesFromJSON(row[4])
+	if err != nil || logicalArgTypes != row[5] {
+		return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored SQL function %d revision %d argument metadata is invalid", functionID, revision)
+	}
+	fingerprint, err := function.SQLRoutineFingerprint(row[7], row[5], row[6])
+	if err != nil || row[17] == "" || row[17] != fingerprint {
+		return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored SQL function %d revision %d fingerprint mismatch", functionID, revision)
+	}
+	return nil
+}
+
+// validateRestoredFunctionCatalogHeads checks the other half of the shared
+// immutable publication. The revision validator proves each copied row is
+// self-consistent; this check proves that the active head points at that exact
+// row after restore.
+func validateRestoredFunctionCatalogHeads(
+	ctx context.Context,
+	bh BackgroundExec,
+	targetCtx context.Context,
+) error {
+	// Bound the head page before the join, and restrict the revision side to
+	// the page's exact active keys. An outer LIMIT alone permits building an
+	// unbounded hash table of revision bodies before any rows are returned.
+	const pagePrefix = `with head_page as (
+		select function_id, active_revision, namespace_version,
+			canonical_input_descriptor, return_descriptor, signature_key_schema_version,
+			signature_fingerprint, language, security_type
+		from mo_catalog.mo_user_defined_function
+		where lower(language) in ("python", "sql")`
+	const validatePage = `
+		select cast(f.function_id as char), cast(f.active_revision as char), cast(f.namespace_version as char),
+		cast(coalesce(r.revision, 0) as char), cast(coalesce(r.namespace_version, 0) as char),
+		f.canonical_input_descriptor, f.return_descriptor,
+		cast(f.signature_key_schema_version as char), f.signature_fingerprint,
+		coalesce(r.arg_types, ''), coalesce(r.rettype, ''), coalesce(r.body, ''),
+		lower(f.language), coalesce(r.definition_fingerprint, ''),
+		coalesce(r.security_type, ''), coalesce(f.security_type, '')
+		from head_page f
+		left join (
+			select function_id, revision, namespace_version, arg_types, rettype,
+				body, definition_fingerprint, security_type
+			from mo_catalog.mo_function_revisions
+			where (function_id, revision) in (select function_id, active_revision from head_page)
+		) r
+			on r.function_id = f.function_id and r.revision = f.active_revision
+			and r.namespace_version = f.namespace_version
+		order by f.function_id;`
+	defer bh.ClearExecResultSet()
+	var lastFunction uint64
+	var rowIndex int
+	for {
+		if err := targetCtx.Err(); err != nil {
+			return err
+		}
+		query := pagePrefix
+		if rowIndex != 0 {
+			query += fmt.Sprintf(" and function_id > %d", lastFunction)
+		}
+		query += fmt.Sprintf(" order by function_id limit %d)", restoredFunctionRevisionPageSize) + validatePage
+		rows, err := getStringColsList(targetCtx, bh, query, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
+		if err != nil {
+			return errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: restored routine catalog heads cannot be validated")
+		}
+		for _, row := range rows {
+			if len(row) != 16 {
+				return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored routine catalog head row %d has %d columns", rowIndex, len(row))
+			}
+			functionID, err := strconv.ParseUint(row[0], 10, 64)
+			if err != nil || functionID <= lastFunction {
+				return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored routine catalog head row %d has an invalid or non-increasing function identity", rowIndex)
+			}
+			lastFunction = functionID
+			rowIndex++
+			activeRevision, err := strconv.ParseUint(row[1], 10, 64)
+			if err != nil {
+				return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored routine function %d has an invalid active revision: %v", functionID, err)
+			}
+			namespaceVersion, err := strconv.ParseUint(row[2], 10, 64)
+			if err != nil {
+				return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored routine function %d has an invalid namespace version: %v", functionID, err)
+			}
+			language := strings.ToLower(row[12])
+			if (language == udf.LanguageSQL || language == udf.LanguagePython) && activeRevision == 0 && namespaceVersion == 0 {
+				// Legacy SQL rows predate the shared revision table and retain their
+				// old execution path. Legacy Python demo rows are preserved as inert
+				// catalog data as well: the current Python resolver has no execution
+				// path for them and rejects them before user code, while DROP/CREATE
+				// can replace the row explicitly. A current head is validated below.
+				continue
+			}
+			if activeRevision == 0 {
+				return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored %s function %d has no active immutable revision", language, functionID)
+			}
+			if namespaceVersion == 0 {
+				return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored %s function %d has an invalid namespace version", language, functionID)
+			}
+			revision, err := strconv.ParseUint(row[3], 10, 64)
+			if err != nil || revision != activeRevision {
+				return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored %s function %d active revision does not exist", language, functionID)
+			}
+			revisionNamespace, err := strconv.ParseUint(row[4], 10, 64)
+			if err != nil || revisionNamespace != namespaceVersion {
+				return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored %s function %d head namespace does not match its revision", language, functionID)
+			}
+			if language == udf.LanguageSQL {
+				if row[10] == "" || row[11] == "" {
+					return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored SQL function %d has incomplete active revision", functionID)
+				}
+				if !strings.EqualFold(row[14], "DEFINER") || !strings.EqualFold(row[15], "DEFINER") {
+					return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored SQL function %d has inconsistent security contract", functionID)
+				}
+				expectedFingerprint, fingerprintErr := function.SQLRoutineFingerprint(row[11], row[9], row[10])
+				if fingerprintErr != nil || row[13] == "" || row[13] != expectedFingerprint {
+					return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored SQL function %d head fingerprint does not match its active revision", functionID)
+				}
+				continue
+			}
+			if language != udf.LanguagePython {
+				return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored function %d has unsupported language %q", functionID, row[12])
+			}
+			if row[5] == "" || row[6] == "" || row[7] == "" || row[8] == "" || row[9] == "" || row[10] == "" || row[11] == "" || row[13] == "" ||
+				!strings.EqualFold(row[14], "INVOKER") || !strings.EqualFold(row[15], "INVOKER") ||
+				!strings.EqualFold(row[14], row[15]) {
+				return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored Python function %d has incomplete head identity", functionID)
+			}
+			body, err := function.DecodePythonRoutineBody(row[11])
+			if err != nil {
+				return errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: restored Python function %d head body is invalid", functionID)
+			}
+			input, output, signature, err := function.PythonSignatureMetadata(body.ArgTypes, body.ReturnType)
+			if err != nil {
+				return errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: restored Python function %d head signature is invalid", functionID)
+			}
+			bodyFingerprint, fingerprintErr := function.PythonRoutineFingerprint(row[11])
+			if fingerprintErr != nil || row[13] != bodyFingerprint ||
+				row[5] != input || row[6] != output || row[7] != strconv.Itoa(udf.PythonSignatureKeySchemaVersion) || row[8] != signature || row[9] != input {
+				return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored Python function %d head identity does not match its active revision", functionID)
+			}
+		}
+		if len(rows) < restoredFunctionRevisionPageSize {
+			return nil
+		}
+	}
+}
+
+// restoreFunctionRevisionCatalogWithCurrentSchema restores only a revision
+// table that already carries the current immutable shared contract. Older/demo
+// revision tables are intentionally left empty after the current table is
+// created. Their rows cannot be losslessly interpreted by the new resolver, and
+// the corresponding active head will be rejected until the function is
+// explicitly recreated with the current DDL.
+func restoreFunctionRevisionCatalogWithCurrentSchema(
+	ctx context.Context,
+	bh BackgroundExec,
+	sourceSnapshot string,
+	sourceAccount uint32,
+	targetAccount uint32,
+	sourceCreateSQL string,
+) error {
+	targetCtx := defines.AttachAccountId(ctx, targetAccount)
+	tableName := qualifiedTableName(moCatalog, "mo_function_revisions")
+	if err := bh.Exec(targetCtx, dropTableIfExistsSQL(moCatalog, "mo_function_revisions")); err != nil {
+		return err
+	}
+	// This schema is owned by the running binary, just like the function head
+	// table. Its historical VARCHAR widths require trusted catalog DDL admission.
+	internalDDL := context.WithValue(targetCtx, defines.InternalExecutorKey{}, true)
+	if err := bh.Exec(internalDDL, MoCatalogMoFunctionRevisionDDL); err != nil {
+		return err
+	}
+
+	// Requiring every current column makes the refusal stable for all older
+	// layouts. Checking the CREATE text also avoids querying a historical table
+	// with columns that only exist in the target schema.
+	lowerCreateSQL := strings.ToLower(sourceCreateSQL)
+	for _, column := range strings.Split(functionRevisionCatalogColumns, ", ") {
+		if !strings.Contains(lowerCreateSQL, strings.ToLower(column)) {
+			return nil
+		}
+	}
+
+	copySQL := fmt.Sprintf(
+		"insert into %s (%s) select %s from %s%s",
+		tableName,
+		functionRevisionCatalogColumns,
+		functionRevisionCatalogColumns,
+		tableName,
+		sourceSnapshot,
+	)
+	if sourceAccount == targetAccount {
+		if err := bh.Exec(targetCtx, copySQL); err != nil {
+			return err
+		}
+	} else if err := bh.ExecRestore(targetCtx, copySQL, sourceAccount, targetAccount); err != nil {
+		return err
+	}
+	// A current revision table is executable metadata. Validate the copied
+	// rows after the transport has completed so a backup/restore or cross
+	// account path cannot publish a row whose body, logical catalog columns,
+	// digest, or current ABI disagree. The resolver repeats this check at bind
+	// time; restore must fail early as well, before a bad head can be reused.
+	return validateRestoredFunctionRevisionCatalog(ctx, bh, targetCtx)
 }
 
 func restoreSystemCatalogsAfterObjects(
@@ -153,7 +785,66 @@ func restoreSystemCatalogsAfterObjects(
 			return err
 		}
 	}
-	return nil
+	if bh == nil {
+		return nil
+	}
+	if err := validateRestoredFunctionCatalogHeads(
+		ctx,
+		bh,
+		defines.AttachAccountId(ctx, targetAccount),
+	); err != nil {
+		return err
+	}
+	return publishRestoredPythonArtifacts(
+		ctx,
+		sid,
+		bh,
+		defines.AttachAccountId(ctx, targetAccount),
+		targetAccount,
+	)
+}
+
+// publishRestoredPythonArtifacts rebuilds the account-scoped immutable
+// artifact objects after a catalog restore. Catalog rows and FileService
+// objects are separate persistence domains; copying only the revision table
+// would leave a syntactically valid head that cannot execute after restore.
+// This runs after all catalog identity/head checks, uses the exact restored
+// revision body, and publishes write-once objects before restore returns.
+func publishRestoredPythonArtifacts(
+	ctx context.Context,
+	sid string,
+	bh BackgroundExec,
+	targetCtx context.Context,
+	targetAccount uint32,
+) error {
+	var store pythonudf.ArtifactStore
+	return forEachRestoredFunctionRevision(targetCtx, bh, "function_id, revision, language, artifact_digest, body", 5, func(rowIndex int, row []string) error {
+		if row[2] != udf.LanguagePython {
+			return nil
+		}
+		if store == nil {
+			pu := getPuIfPresent(sid)
+			if pu == nil || pu.FileService == nil {
+				return moerr.NewNotSupportedNoCtx("Python artifact store is required to restore a current Python revision")
+			}
+			var err error
+			store, err = pythonudf.NewFileArtifactStore(pu.FileService, pythonudf.DefaultMaxArtifactBytes)
+			if err != nil {
+				return err
+			}
+		}
+		body, decodeErr := function.DecodePythonRoutineBody(row[4])
+		if decodeErr != nil {
+			return errutil.Wrapf(decodeErr, "UNSUPPORTED_ROUTINE_VERSION: restored Python artifact row %d is invalid", rowIndex)
+		}
+		if body.ArtifactDigest != row[3] {
+			return udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: restored Python artifact row %d digest does not match its revision", rowIndex)
+		}
+		if _, publishErr := store.Publish(ctx, uint64(targetAccount), body.Handler, body.Source); publishErr != nil {
+			return publishErr
+		}
+		return nil
+	})
 }
 
 func validateSystemCatalogRestoreHandlers(ctx context.Context) error {
@@ -219,6 +910,21 @@ type rolePrivilegeRestoreRow struct {
 	operationUserID uint64
 	grantedTime     string
 	withGrantOption bool
+}
+
+// Restore rows into the current table so the current role-grant indexes remain
+// available even when the snapshot predates their creation.
+func restoreRoleGrantsAfterObjects(restoreCtx *systemCatalogRestoreContext) error {
+	targetCtx := defines.AttachAccountId(restoreCtx.ctx, restoreCtx.targetAccount)
+	if err := restoreCtx.bh.Exec(targetCtx, "delete from mo_catalog.mo_role_grant"); err != nil {
+		return err
+	}
+	const columns = "granted_id,grantee_id,operation_role_id,operation_user_id,granted_time,with_grant_option"
+	statement := fmt.Sprintf("insert into mo_catalog.mo_role_grant (%s) select %s from mo_catalog.mo_role_grant {MO_TS = %d}", columns, columns, restoreCtx.snapshotTS)
+	if restoreCtx.sourceAccount != restoreCtx.targetAccount {
+		return restoreCtx.bh.ExecRestore(targetCtx, statement, restoreCtx.sourceAccount, restoreCtx.targetAccount)
+	}
+	return restoreCtx.bh.Exec(targetCtx, statement)
 }
 
 func restoreRolePrivilegesAfterObjects(restoreCtx *systemCatalogRestoreContext) error {

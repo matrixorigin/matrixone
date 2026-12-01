@@ -34,7 +34,6 @@ import (
 	"go.uber.org/zap/zapcore"
 
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions"
-	"github.com/matrixorigin/matrixone/pkg/common/buffer"
 	"github.com/matrixorigin/matrixone/pkg/common/log"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -42,7 +41,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -264,10 +262,14 @@ type Session struct {
 	// A loaded cache is reused only while a fresh proof still matches it, so a
 	// rule change committed through another CN is observed here (issue #29133).
 	// The zero version never authorizes reuse.
-	ruleCacheIdentity        rewriteRuleIdentity
-	ruleCacheVersion         any
-	ruleCacheVersionProvider func(context.Context, *Session) (any, error)
-	ruleCacheRevision        uint64 // changes on every publication, including equal policy
+	ruleVariants                 *roleRuleVariants
+	ruleCacheIdentity            rewriteRuleIdentity
+	ruleCacheLowerCaseTableNames int64
+	ruleCacheSQLMode             string
+	ruleCacheDatabase            string
+	ruleCacheVersion             any
+	ruleCacheVersionProvider     func(context.Context, *Session) (any, error)
+	ruleCacheRevision            uint64 // changes on every publication, including equal policy
 	// rewritePolicyGeneration changes whenever session policy state is
 	// invalidated. Prepared statements capture this generation at publication
 	// time so a request-frozen policy cannot be registered after a refresh.
@@ -365,6 +367,14 @@ type Session struct {
 	statsCache         *plan2.StatsCache
 	statsCacheVersions map[uint64]optimizerStatsCacheTag
 	seqCurValues       map[uint64]string
+	// seqObligations tracks issued values of transaction-local sequence
+	// generations (created inside explicit-transaction CLONE/snapshot
+	// restore) so statement rewinds cannot re-issue them and the pre-commit
+	// stamp can persist a safe counter position. Session-owned and shared
+	// into each statement's process via CopySeqToProc; deliberately outside
+	// the statement-level sequence snapshot/restore machinery. Consumed by
+	// the pre-commit stamp and discarded on transaction rollback.
+	seqObligations *process.SequenceObligationSet
 
 	/*
 		CORNER CASE:
@@ -597,57 +607,22 @@ func (ses *Session) SetUserDefinedVar(name string, value interface{}, sql string
 }
 
 func (ses *Session) setUserDefinedVar(name string, value interface{}, sql string, isBin bool) error {
-	return ses.setUserDefinedVarWithTypeAndKind(
-		name, value, sql, isBin, inferUserDefinedVarType(value), prepareParamKindFromValue(value))
+	return ses.setUserDefinedVarWithType(name, value, sql, isBin, inferUserDefinedVarType(value))
 }
 
 func (ses *Session) setUserDefinedVarWithType(name string, value interface{}, sql string, isBin bool, typ plan.Type) error {
-	return ses.setUserDefinedVarWithTypeAndKind(
-		name, value, sql, isBin, typ, prepareParamKindFromType(types.T(typ.Id)))
+	return ses.setUserDefinedVarWithTypeAndReplayability(name, value, sql, isBin, typ, false)
 }
 
-func (ses *Session) setUserDefinedVarWithKind(
-	name string,
-	value interface{},
-	sql string,
-	isBin bool,
-	kind vector.PrepareParamKind,
-) error {
-	return ses.setUserDefinedVarWithTypeAndKind(
-		name, value, sql, isBin, inferUserDefinedVarType(value), kind)
-}
-
-func (ses *Session) setUserDefinedVarWithKindAndReplayability(
-	name string,
-	value interface{},
-	sql string,
-	isBin bool,
-	kind vector.PrepareParamKind,
-	replayable bool,
-) error {
-	return ses.setUserDefinedVarWithTypeAndKindAndReplayability(
-		name, value, sql, isBin, inferUserDefinedVarType(value), kind, replayable)
-}
-
-func (ses *Session) setUserDefinedVarWithTypeAndKind(
+// setUserDefinedVarWithTypeAndReplayability stores a user variable. Its type
+// is the only record of what the value is: a prepared parameter's conversion
+// kind is derived from it (see plan.ParamValueKind), never stored beside it.
+func (ses *Session) setUserDefinedVarWithTypeAndReplayability(
 	name string,
 	value interface{},
 	sql string,
 	isBin bool,
 	typ plan.Type,
-	kind vector.PrepareParamKind,
-) error {
-	return ses.setUserDefinedVarWithTypeAndKindAndReplayability(
-		name, value, sql, isBin, typ, kind, false)
-}
-
-func (ses *Session) setUserDefinedVarWithTypeAndKindAndReplayability(
-	name string,
-	value interface{},
-	sql string,
-	isBin bool,
-	typ plan.Type,
-	kind vector.PrepareParamKind,
 	replayable bool,
 	runtimeDomains ...types.RuntimeStringDomain,
 ) error {
@@ -690,7 +665,6 @@ func (ses *Session) setUserDefinedVarWithTypeAndKindAndReplayability(
 		IsBin:               isBin,
 		Type:                typ,
 		RegexpStringResult:  regexpStringResult,
-		PrepareParamKind:    kind,
 		RuntimeStringDomain: runtimeDomain,
 		Replayable:          replayable,
 	}
@@ -786,7 +760,7 @@ func (ses *Session) addTempTableWithIdentity(
 ) {
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
-	key := dbName + "." + alias
+	key := defines.TempTableAliasKey(dbName, alias)
 	if ses.tempTableIdentities == nil {
 		ses.tempTableIdentities = make(map[string]tempTableIdentity)
 	}
@@ -868,7 +842,7 @@ func (ses *Session) snapshotTempTablesForMigration(ctx context.Context) ([]*quer
 func (ses *Session) GetTempTable(dbName, alias string) (string, bool) {
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
-	val, ok := ses.tempTables[dbName+"."+alias]
+	val, ok := ses.tempTables[defines.TempTableAliasKey(dbName, alias)]
 	return val, ok
 }
 
@@ -930,7 +904,7 @@ func (ses *Session) removeTempTablesByDatabase(dbName, txnKey, stmtKey string) {
 func (ses *Session) removeTempTable(dbName, alias, txnKey, stmtKey string) {
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
-	key := dbName + "." + alias
+	key := defines.TempTableAliasKey(dbName, alias)
 	if realName, ok := ses.tempTables[key]; ok {
 		ses.recordTempTableMutationLocked(txnKey, stmtKey, key)
 		delete(ses.tempTables, key)
@@ -1249,6 +1223,13 @@ func (ses *Session) SetSeqLastValue(proc *process.Process) {
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
 	*ses.seqLastValue = proc.GetSessionInfo().SeqLastValue[0]
+	// Statement-success publication point (J2): a SETVAL/restart boundary
+	// staged during this statement is made permanent exactly here, on the
+	// single statement-success funnel, so a later same-statement failure
+	// could never have cleared the obligation of the boundary it rewound.
+	// A failed statement never reaches this funnel; the statement-rollback
+	// path restores staged removals instead.
+	ses.seqObligations.ApplyStaged()
 }
 
 func (ses *Session) DeleteSeqValues(proc *process.Process) {
@@ -1280,6 +1261,35 @@ func (ses *Session) CopySeqToProc(proc *process.Process) {
 		proc.GetSessionInfo().SeqCurValues[k] = v
 	}
 	proc.GetSessionInfo().SeqLastValue[0] = *ses.seqLastValue
+	// Share the session-owned obligation store with the statement process.
+	// Pointer fields are re-seeded per statement because the process is
+	// rebuilt wholesale for each execution.
+	proc.GetSessionInfo().SeqObligations = ses.seqObligations
+}
+
+// getSequenceObligationSet exposes the session-owned store to the terminal
+// transaction hooks (pre-commit stamp, rollback cleanup).
+func (ses *Session) getSequenceObligationSet() *process.SequenceObligationSet {
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	return ses.seqObligations
+}
+
+// restoreStagedSequenceObligations returns staged boundary removals to
+// enforcement after the statement that staged them failed and its workspace
+// writes were rewound.
+func (ses *Session) restoreStagedSequenceObligations() {
+	if set := ses.getSequenceObligationSet(); set != nil {
+		set.RestoreStaged()
+	}
+}
+
+// clearSequenceObligations discards the transaction's issued-value records
+// after a terminal rollback outcome.
+func (ses *Session) clearSequenceObligations() {
+	if set := ses.getSequenceObligationSet(); set != nil {
+		set.Clear()
+	}
 }
 
 func (ses *Session) InheritSequenceData(other *Session) {
@@ -2029,8 +2039,10 @@ func NewSession(
 	// For seq init values.
 	ses.seqCurValues = make(map[uint64]string)
 	ses.seqLastValue = new(string)
+	// The obligation store outlives single statements: it is bounded by the
+	// owning transaction and cleaned at every terminal transaction outcome.
+	ses.seqObligations = process.NewSequenceObligationSet()
 
-	ses.buf = buffer.New()
 	ses.sqlHelper = &SqlHelper{ses: ses}
 	u, _ := util.FastUuid()
 	ses.uuid = uuid.UUID(u)
@@ -2153,8 +2165,15 @@ func dropSessionTempTables(
 				WithRoleID(tenant.GetDefaultRoleID()),
 		)
 	}
+	ctx = defines.AttachTemporaryTableAccess(ctx)
 	var cleanupErr error
 	for _, tbl := range tempTables {
+		// Hidden indexes are destroyed by their root's DROP. Independently
+		// dropping one first (or after a failed root DROP) corrupts the root's
+		// remaining index metadata and prevents a later cleanup retry.
+		if tbl.identity.internal {
+			continue
+		}
 		dropSQL := "DROP TABLE IF EXISTS " + sqlquote.QualifiedIdent(tbl.dbName, tbl.realName)
 		res, err := exec.Exec(ctx, dropSQL, opts)
 		if err != nil {
@@ -2234,7 +2253,7 @@ func (ses *Session) Close() {
 	defer ses.mu.Unlock()
 	ses.feSessionImpl.Close()
 	ses.feSessionImpl.Clear()
-	ses.respr = nil
+	ses.feSessionImpl.setResponser(nil)
 	ses.mrs = nil
 	ses.data = nil
 	ses.ep = nil
@@ -2272,6 +2291,7 @@ func (ses *Session) Close() {
 	ses.planCache = nil
 	ses.seqCurValues = nil
 	ses.seqLastValue = nil
+	ses.seqObligations = nil
 	if ses.sqlHelper != nil {
 		ses.sqlHelper.ses = nil
 		ses.sqlHelper = nil
@@ -2283,11 +2303,6 @@ func (ses *Session) Close() {
 
 	for _, bat := range ses.resultBatches {
 		bat.Clean(ses.pool)
-	}
-
-	if ses.buf != nil {
-		ses.buf.Free()
-		ses.buf = nil
 	}
 
 	//  The mpool cleanup must be placed at the end,
@@ -2487,6 +2502,31 @@ func (ses *Session) invalidateCachedPlans(prepared bool) {
 	}
 }
 
+func (ses *Session) invalidateForeignKeyDeletePlans() {
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	if ses.planCache != nil {
+		ses.planCache.invalidateForeignKeyDeletePlans()
+	}
+	for _, stmt := range ses.prepareStmts {
+		if deletePlanDependsOnForeignKeyChecks(stmt.PreparePlan.GetDcl().GetPrepare().GetPlan()) {
+			stmt.needsRebuild = true
+		}
+	}
+}
+
+// markPreparedPlansForRollupAlgorithmChange marks prepared plan generations
+// stale without closing their handles. The session variable is read while
+// building the physical rollup plan, so EXECUTE must rebuild the plan after
+// the value changes.
+func (ses *Session) markPreparedPlansForRollupAlgorithmChange() {
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	for _, stmt := range ses.prepareStmts {
+		stmt.needsRebuild = true
+	}
+}
+
 // markPreparedPlansForWindowPartitionAlgorithmChange marks prepared plan
 // generations stale without closing their handles. The session variable is
 // read while building the logical plan, so EXECUTE must rebuild the plan and
@@ -2591,6 +2631,7 @@ func (ses *Session) invalidateRewriteRuleCacheLocked() {
 	ses.ruleCacheMu.Lock()
 	roleRulesActive := len(ses.ruleCache) > 0
 	ses.ruleCache = nil
+	ses.ruleVariants = nil
 	ses.ruleCacheVersion = nil
 	ses.rewritePolicyGeneration++
 	ses.ruleCacheMu.Unlock()
@@ -2689,7 +2730,7 @@ func (ses *Session) GetShareTxnBackgroundExec(ctx context.Context, newRawBatch b
 		callback = fakeDataSetFetcher2
 	}
 
-	be := ses.InitBackExec(txnOp, ses.respr.GetStr(DBNAME), callback)
+	be := ses.InitBackExec(txnOp, ses.GetResponser().GetStr(DBNAME), callback)
 	//the derived statement execute in a shared transaction in background session
 	be.(*backExec).backSes.ReplaceDerivedStmt(true)
 	return be
@@ -2705,6 +2746,7 @@ func (ses *Session) InitBackExec(txnOp TxnOperator, db string, callBack outputCa
 		be.backSes.cloneSnapshotUsesBackgroundTxn = opts[0].cloneSnapshotUsesBackgroundTxn
 		be.backSes.cancelTxnCreateWithRequest = opts[0].cancelTxnCreateWithRequest
 		be.backSes.authorizationSnapshot = opts[0].authorizationSnapshot
+		be.internalExecution = opts[0].internalExecution
 	}
 	return be
 }
@@ -2742,7 +2784,8 @@ func (ses *Session) AppendData(row []interface{}) {
 func (ses *Session) InitExportConfig(ep *tree.ExportParam) {
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
-	ses.ep = &ExportConfig{userConfig: ep, service: ses.service, proc: ses.proc}
+	auditEnabled := ses.tStmt != nil && ses.tStmt.HasOutfileReceipt()
+	ses.ep = &ExportConfig{userConfig: ep, service: ses.service, proc: ses.proc, auditEnabled: auditEnabled}
 }
 
 func (ses *Session) GetExportConfig() *ExportConfig {
@@ -2772,6 +2815,21 @@ func (ses *Session) GetShowStmtType() ShowStatementType {
 func (ses *Session) GetOutputCallback(execCtx *ExecCtx) func(*batch.Batch, *perfcounter.CounterSet) error {
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
+	if execCtx != nil && execCtx.input != nil && execCtx.input.isCursorExecute &&
+		ses.proc != nil && ses.proc.Base != nil {
+		// The cursor branch below retains output batches for COM_STMT_FETCH
+		// instead of publishing them to the wire, so the statement remains
+		// eligible for a tier-2 retry after rows were captured. Replay
+		// without a discard would append the retried result behind the
+		// failed generation's stale rows (#30359 review): arm the
+		// transition-time discard that releases the stale row set, its byte
+		// reservation and any staged saved-result blocks. The per-statement
+		// SessionInfo rebuild (mysql_cmd_executor.go) reseats or clears the
+		// hook at the next statement boundary.
+		ses.proc.Base.SessionInfo.RetryDiscardOutput = func() error {
+			return discardPreparedCursorRetryOutput(execCtx)
+		}
+	}
 	return func(bat *batch.Batch, crs *perfcounter.CounterSet) error {
 		if execCtx != nil && execCtx.resultMetadata != nil && bat != nil && bat.RowCount() > 0 {
 			if err := execCtx.resultMetadata.publish(); err != nil {
@@ -3148,8 +3206,8 @@ func (ses *Session) getPrepareStmt(ctx context.Context, name string, allowInvali
 		return prepareStmt, nil
 	}
 	var connID uint32
-	if ses.respr != nil {
-		connID = ses.respr.GetU32(CONNID)
+	if r := ses.GetResponser(); r != nil {
+		connID = r.GetU32(CONNID)
 	}
 	ses.Errorf(ctx, "prepared statement '%s' does not exist on connection %d", name, connID)
 	return nil, moerr.NewInvalidStatef(ctx, "prepared statement '%s' does not exist", name)
@@ -3217,17 +3275,6 @@ func (ses *Session) RemoveAllPrepareStmts() {
 
 // GetUserDefinedVar gets value of the config
 func (ses *Session) GetConfig(ctx context.Context, varName, dbName, tblName string) (any, error) {
-	// if val, ok := ses.configs[dbName+"-"+varName]; ok {
-	// 	return val, nil
-	// }
-	// if varName == "unique_check_on_autoincr" {
-	// 	ret, err := GetUniqueCheckOnAutoIncr(ctx, ses, dbName)
-	// 	if err != nil {
-	// 		return nil, err
-	// 	}
-	// 	ses.configs[dbName+"-"+varName] = ret
-	// 	return ret, nil
-	// }
 	return nil, moerr.NewInternalError(ctx, errorConfigDoesNotExist())
 }
 
@@ -3295,8 +3342,7 @@ func (ses *Session) skipAuthForSpecialUser() bool {
 
 	acc := ses.GetTenantInfo()
 	if acc != nil {
-		ok, _, _ := isSpecialUser(acc.GetUser())
-		return ok
+		return authenticatedSpecialUser(acc)
 	}
 	return false
 }
@@ -3681,11 +3727,11 @@ func (ses *Session) AuthenticateUser(ctx context.Context, userInput string, dbNa
 		return nil, err
 	}
 
-	userLockInfoSql := getLockInfoOfUserSql(tenant.GetUser())
+	userLockInfoSql := loginUserStateSQL(userID, false)
 	statusColIdx := uint64(0)
 	loginAttemptsColIdx := uint64(1)
 	lockTimeColIdx := uint64(2)
-	userRsset, err = executeSQLInBackgroundSession(tenantCtx, bh, userLockInfoSql)
+	userRsset, err = executeLoginUserRead(tenantCtx, bh, userLockInfoSql)
 	if err != nil {
 		return nil, err
 	}
@@ -3736,8 +3782,8 @@ func (ses *Session) AuthenticateUser(ctx context.Context, userInput string, dbNa
 			}
 
 			if defPwdLife > 0 {
-				userExpiredSql := getExpiredTimeOfUserSql(tenant.GetUser())
-				userRsset, err = executeSQLInBackgroundSession(tenantCtx, bh, userExpiredSql)
+				userExpiredSql := loginUserStateSQL(userID, true)
+				userRsset, err = executeLoginUserRead(tenantCtx, bh, userExpiredSql)
 				if err != nil {
 					return nil, err
 				}
@@ -3756,7 +3802,7 @@ func (ses *Session) AuthenticateUser(ctx context.Context, userInput string, dbNa
 
 			if needCheckLock && userStatus == userStatusLock {
 				// if user lock status is locked, update status to unlock
-				if err = setUserUnlock(tenantCtx, tenant.GetUser(), bh); err != nil {
+				if err = setUserUnlock(tenantCtx, userID, bh); err != nil {
 					return nil, err
 				}
 			}
@@ -3771,19 +3817,19 @@ func (ses *Session) AuthenticateUser(ctx context.Context, userInput string, dbNa
 				}
 				if int64(loginAttempts) >= maxLoginAttempts {
 					// if login attempts is greater than max login attempts, update user status to lock
-					if err = setUserLock(tenantCtx, tenant.GetUser(), bh); err != nil {
+					if err = setUserLock(tenantCtx, userID, bh); err != nil {
 						return nil, err
 					}
 				} else {
 					// if login attempts is less than max login attempts, update login_attempts
-					if err = increaseLoginAttempts(tenantCtx, tenant.GetUser(), bh); err != nil {
+					if err = increaseLoginAttempts(tenantCtx, userID, bh); err != nil {
 						return nil, err
 					}
 				}
 
 			} else {
 				// if user lock status is locked, update lock_time to now
-				if err = updateLockTime(tenantCtx, tenant.GetUser(), bh); err != nil {
+				if err = updateLockTime(tenantCtx, userID, bh); err != nil {
 					return nil, err
 				}
 			}
@@ -4327,34 +4373,6 @@ func (ses *Session) closeForReset(ctx context.Context) error {
 }
 
 func commitAfterMigrate(ses *Session, err error) error {
-	//if ses == nil {
-	//	logutil.Error("session is nil")
-	//	return moerr.NewInternalErrorNoCtx("session is nil")
-	//}
-	//txnHandler := ses.GetTxnHandler()
-	//if txnHandler == nil {
-	//	logutil.Error("txn handler is nil")
-	//	return moerr.NewInternalErrorNoCtx("txn handler is nil")
-	//}
-	//if txnHandler.GetSession() == nil {
-	//	logutil.Error("ses in txn handler is nil")
-	//	return moerr.NewInternalErrorNoCtx("ses in txn handler is nil")
-	//}
-	//defer func() {
-	//	txnHandler.ClearServerStatus(SERVER_STATUS_IN_TRANS)
-	//	txnHandler.ClearOptionBits(OPTION_BEGIN)
-	//}()
-	//if err != nil {
-	//	if rErr := txnHandler.RollbackTxn(); rErr != nil {
-	//		logutil.Errorf("failed to rollback txn: %v", rErr)
-	//	}
-	//	return err
-	//} else {
-	//	if cErr := txnHandler.CommitTxn(); cErr != nil {
-	//		logutil.Errorf("failed to commit txn: %v", cErr)
-	//		return cErr
-	//	}
-	//}
 	return nil
 }
 
@@ -4542,7 +4560,35 @@ func migrateTempTables(
 	return nil
 }
 
+// verifyMigrationPrincipal never rebinds authentication or imports session state.
+// Callers hold the routine operation lease while inspecting its session.
+func verifyMigrationPrincipal(ctx context.Context, ses *Session, principal *query.MigrateSessionPrincipal) error {
+	if ctx != nil {
+		if err := context.Cause(ctx); err != nil {
+			return err
+		}
+	}
+	if ses == nil || principal == nil {
+		return moerr.GetOkExpectedNotSafeToStartTransfer()
+	}
+	tenant := ses.GetTenantInfo()
+	if tenant == nil || tenant.GetTenantID() != principal.AccountID || tenant.GetUserID() != principal.UserID {
+		return moerr.GetOkExpectedNotSafeToStartTransfer()
+	}
+	return nil
+}
+
 func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest) error {
+	if req == nil {
+		return moerr.GetOkExpectedNotSafeToStartTransfer()
+	}
+	if err := verifyMigrationPrincipal(ctx, ses, req.Principal); err != nil {
+		return err
+	}
+	if req.VerifyPrincipalOnly {
+		return nil
+	}
+
 	ses.EnterFPrint(FPMigrate)
 	defer ses.ExitFPrint(FPMigrate)
 
@@ -4773,7 +4819,7 @@ func Migrate(ctx context.Context, ses *Session, req *query.MigrateConnToRequest)
 
 func (ses *Session) applySessionSysVarSideEffects(name string, value interface{}) {
 	switch strings.ToLower(name) {
-	case "optimizer_hints", "runtime_filter_limit_in", "runtime_filter_limit_bloom_filter":
+	case "runtime_filter_limit_in", "runtime_filter_limit_bloom_filter":
 		moruntime.ServiceRuntime(ses.service).SetGlobalVariables(strings.ToLower(name), value)
 	case "disable_agg_statement":
 		boolVal := InitSystemVariableBoolType("_")
@@ -5038,12 +5084,12 @@ func whetherNeedCheckLoginAttempts(ctx context.Context, ses *Session) (bool, err
 	return loginMaxTimes > 0 && loginMaxDelay > 0, nil
 }
 
-func setUserUnlock(ctx context.Context, userName string, bh BackgroundExec) error {
+func setUserUnlock(ctx context.Context, userID int64, bh BackgroundExec) error {
 	var (
 		sql string
 		err error
 	)
-	sql = getSqlForUpdateUnlcokStatusOfUser(userStatusUnlock, userName)
+	sql = fmt.Sprintf(`update mo_catalog.mo_user set status = "%s", login_attempts = 0 where user_id = %d;`, userStatusUnlock, userID)
 	err = bh.Exec(ctx, sql)
 	if err != nil {
 		return err
@@ -5051,12 +5097,12 @@ func setUserUnlock(ctx context.Context, userName string, bh BackgroundExec) erro
 	return nil
 }
 
-func increaseLoginAttempts(ctx context.Context, userName string, bh BackgroundExec) error {
+func increaseLoginAttempts(ctx context.Context, userID int64, bh BackgroundExec) error {
 	var (
 		sql string
 		err error
 	)
-	sql = getSqlForUpdateLoginAttemptsOfUser(userName)
+	sql = fmt.Sprintf(`update mo_catalog.mo_user set login_attempts = login_attempts + 1 where user_id = %d;`, userID)
 	err = bh.Exec(ctx, sql)
 	if err != nil {
 		return err
@@ -5064,12 +5110,12 @@ func increaseLoginAttempts(ctx context.Context, userName string, bh BackgroundEx
 	return nil
 }
 
-func updateLockTime(ctx context.Context, userName string, bh BackgroundExec) error {
+func updateLockTime(ctx context.Context, userID int64, bh BackgroundExec) error {
 	var (
 		sql string
 		err error
 	)
-	sql = getSqlForUpdateLockTimeOfUser(userName)
+	sql = fmt.Sprintf(`update mo_catalog.mo_user set lock_time = utc_timestamp() where user_id = %d;`, userID)
 	err = bh.Exec(ctx, sql)
 	if err != nil {
 		return err
@@ -5077,12 +5123,12 @@ func updateLockTime(ctx context.Context, userName string, bh BackgroundExec) err
 	return nil
 }
 
-func setUserLock(ctx context.Context, userName string, bh BackgroundExec) error {
+func setUserLock(ctx context.Context, userID int64, bh BackgroundExec) error {
 	var (
 		sql string
 		err error
 	)
-	sql = getSqlForUpdateStatusLockOfUser(userStatusLock, userName)
+	sql = fmt.Sprintf(`update mo_catalog.mo_user set status = "%s", login_attempts = login_attempts + 1, lock_time = utc_timestamp() where user_id = %d;`, userStatusLock, userID)
 	err = bh.Exec(ctx, sql)
 	if err != nil {
 		return err

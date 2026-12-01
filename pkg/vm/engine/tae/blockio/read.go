@@ -19,10 +19,10 @@ import (
 	"slices"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
-	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
@@ -32,32 +32,20 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"go.uber.org/zap"
 )
 
-func removeIf[T any](data []T, pred func(t T) bool) []T {
-	// from plan.RemoveIf
-	if len(data) == 0 {
-		return data
-	}
-	res := 0
-	for i := 0; i < len(data); i++ {
-		if !pred(data[i]) {
-			if res != i {
-				data[res] = data[i]
-			}
-			res++
-		}
-	}
-	return data[:res]
-}
-
 // ReadDataByFilter only read block data from storage by filter, don't apply deletes.
 // Right now, it cannot support filter by physical address column.
 // len(columns) == len(colTypes) >= 1 (supports multiple columns for optimization)
+//
+// The search result is the bitmap out, which the caller owns: it is
+// (re)initialized here over the block's rows, and holds the visible matching
+// rows on return. Row-selection bitmaps in this file are private scratch:
+// they use mp.Base(), so they are never charged to an output allocation view
+// (readerOutputMP), as the row lists they replace were not.
 func ReadDataByFilter(
 	ctx context.Context,
 	tableName string,
@@ -69,19 +57,20 @@ func ReadDataByFilter(
 	searchFunc objectio.ReadFilterSearchFuncType,
 	cachedSearch *objectio.ReadFilterSearch,
 	cachedSearchSorted bool,
-	cacheVectors containers.Vectors,
+	cacheBat *batch.Batch,
+	out *bitmap.Bitmap,
 	mp *mpool.MPool,
 	fs fileservice.FileService,
 	stats *objectio.IndexReaderTopStats,
 	policy fileservice.Policy,
-) (sels []int64, err error) {
+) (err error) {
 	if cachedSearch != nil {
-		cacheVectors.Free(mp)
+		cacheBat.FreeColumns(mp)
 		var visibilityTS *types.TS
 		if info.IsAppendable() {
 			visibilityTS = &ts
 		}
-		sels, _, err = ioutil.LoadColumnDataBySearch(
+		if _, err = ioutil.LoadColumnDataBySearch(
 			ctx,
 			columns[0],
 			colTypes[0],
@@ -90,10 +79,10 @@ func ReadDataByFilter(
 			cachedSearch,
 			cachedSearchSorted,
 			visibilityTS,
+			out,
 			mp,
 			policy,
-		)
-		if err != nil {
+		); err != nil {
 			return
 		}
 		if stats != nil {
@@ -108,128 +97,43 @@ func ReadDataByFilter(
 			info,
 			ts,
 			policy,
-			cacheVectors,
+			cacheBat,
 			mp,
 			fs,
 		)
 		if readErr != nil {
-			return nil, readErr
+			return readErr
 		}
 		defer release()
 		defer deleteMask.Release()
 
-		if stats != nil && len(cacheVectors) > 0 {
-			stats.StorageFilterInputRows += uint64(cacheVectors[0].Length())
+		rows := 0
+		if len(cacheBat.Vecs) > 0 {
+			rows = cacheBat.Vecs[0].Length()
 		}
-		sels = searchFunc(cacheVectors)
+		if stats != nil {
+			stats.StorageFilterInputRows += uint64(rows)
+		}
+		pool := mp.Base()
+		if owned := out.MPool(); owned != nil {
+			pool = owned // out keeps its pool and words
+		}
+		if err = out.InitWithSize(int64(rows), pool); err != nil {
+			return
+		}
+		searchFunc(cacheBat.Vecs, out)
 		if !deleteMask.IsEmpty() {
-			sels = removeIf(sels, func(i int64) bool {
-				return deleteMask.Contains(uint64(i))
-			})
+			out.AndNot(deleteMask.Bitmap())
 		}
 	}
-	if len(sels) == 0 {
+	if out.IsEmpty() {
 		return
 	}
-	sels, err = ds.ApplyTombstones(ctx, &info.BlockID, sels, engine.Policy_CheckAll)
+	err = ds.ApplyTombstones(ctx, &info.BlockID, out, engine.Policy_CheckAll)
 	if err == nil && stats != nil {
-		stats.StorageFilterOutputRows += uint64(len(sels))
+		stats.StorageFilterOutputRows += uint64(out.Count())
 	}
 	return
-}
-
-// BlockDataReadNoCopy only read block data from storage, don't apply deletes.
-func BlockDataReadNoCopy(
-	ctx context.Context,
-	info *objectio.BlockInfo,
-	ds engine.DataSource,
-	columns []uint16,
-	colTypes []types.Type,
-	ts types.TS,
-	policy fileservice.Policy,
-	mp *mpool.MPool,
-	fs fileservice.FileService,
-) (*batch.Batch, *nulls.Bitmap, func(), error) {
-	if logutil.GetSkip1Logger().Core().Enabled(zap.DebugLevel) {
-		logutil.Debugf("read block %s, columns %v, types %v", info.BlockID.String(), columns, colTypes)
-	}
-
-	var (
-		deleteMask objectio.Bitmap
-		release    func()
-		err        error
-	)
-
-	defer func() {
-		if err != nil {
-			if release != nil {
-				release()
-			}
-		}
-	}()
-
-	cacheVectors := containers.NewVectors(len(columns) + 2)
-
-	phyAddrColumnPos := -1
-	for i := range columns {
-		if columns[i] == objectio.SEQNUM_ROWID {
-			phyAddrColumnPos = i
-			break
-		}
-	}
-
-	// read block data from storage specified by meta location
-	if deleteMask, release, err = readBlockData(
-		ctx, columns, colTypes, phyAddrColumnPos, info, ts, policy, cacheVectors, mp, fs,
-	); err != nil {
-		return nil, nil, nil, err
-	}
-	defer deleteMask.Release()
-
-	tombstones, err := ds.GetTombstones(ctx, &info.BlockID)
-	if err != nil {
-		release()
-		return nil, nil, nil, err
-	}
-
-	// merge deletes from tombstones
-	if !deleteMask.IsValid() {
-		deleteMask = tombstones
-	} else {
-		deleteMask.Or(tombstones)
-		tombstones.Release()
-	}
-	outputBat := batch.NewWithSize(len(columns))
-
-	loadedColumnPos := 0
-	for outputColPos := range columns {
-		if outputColPos != phyAddrColumnPos {
-			outputBat.Vecs[outputColPos] = &cacheVectors[loadedColumnPos]
-			loadedColumnPos++
-		} else {
-			outputBat.Vecs[outputColPos] = vector.NewOffHeapVecWithType(objectio.RowidType)
-			if err = buildRowidColumn(
-				info, outputBat.Vecs[phyAddrColumnPos], nil, mp,
-			); err != nil {
-				release()
-				return nil, nil, nil, err
-			}
-			release = func() {
-				release()
-				outputBat.Vecs[phyAddrColumnPos].Free(mp)
-			}
-		}
-	}
-	outputBat.SetRowCount(outputBat.Vecs[0].Length())
-
-	// FIXME: w-zr
-	var retMask *nulls.Bitmap
-
-	if !deleteMask.IsEmpty() {
-		retMask = &nulls.Bitmap{}
-		retMask.OrBitmap(deleteMask.Bitmap())
-	}
-	return outputBat, retMask, release, nil
 }
 
 // BlockDataRead only read block data from storage, don't apply deletes.
@@ -248,7 +152,7 @@ func BlockDataRead(
 	policy fileservice.Policy,
 	tableName string,
 	bat *batch.Batch,
-	cacheVectors containers.Vectors,
+	cacheBat *batch.Batch,
 	mp *mpool.MPool,
 	fs fileservice.FileService,
 ) error {
@@ -267,7 +171,7 @@ func BlockDataRead(
 		policy,
 		tableName,
 		bat,
-		cacheVectors,
+		cacheBat,
 		mp,
 		fs,
 		nil,
@@ -296,16 +200,25 @@ func BlockDataReadWithFilter(
 	policy fileservice.Policy,
 	tableName string,
 	bat *batch.Batch,
-	cacheVectors containers.Vectors,
+	cacheBat *batch.Batch,
 	mp *mpool.MPool,
 	fs fileservice.FileService,
 	earlyColumns []int,
-	applyFilter engine.ReaderFilter,
+	applyFilter *engine.ReaderFilterRequest,
 ) (preFilterRows int, err error) {
-	if applyFilter == nil {
+	if applyFilter == nil || applyFilter.Apply == nil {
 		return 0, moerr.NewInvalidInputNoCtx("nil residual block filter")
 	}
-	if err := validateEarlyColumns(earlyColumns, len(columns)); err != nil {
+	if (applyFilter.Exact != nil || applyFilter.Select != nil) && len(columns) > 0 && len(earlyColumns) == len(columns) {
+		// Exact and selection-only filtering may consume the full requested
+		// schema without changing its eager scheduling. Legacy Apply-only
+		// late materialization still requires a proper subset.
+		for i, pos := range earlyColumns {
+			if pos != i {
+				return 0, moerr.NewInvalidInputNoCtx("invalid complete filter column positions")
+			}
+		}
+	} else if err := validateEarlyColumns(earlyColumns, len(columns)); err != nil {
 		return 0, err
 	}
 	err = blockDataRead(
@@ -323,7 +236,7 @@ func BlockDataReadWithFilter(
 		policy,
 		tableName,
 		bat,
-		cacheVectors,
+		cacheBat,
 		mp,
 		fs,
 		earlyColumns,
@@ -331,6 +244,16 @@ func BlockDataReadWithFilter(
 		&preFilterRows,
 	)
 	return preFilterRows, err
+}
+
+// readerOutputMP is the pool a filtered read allocates through. Output vectors
+// carry no allocation account, so a request with an output allocation view
+// reads through that view and the produced columns stay charged to it.
+func readerOutputMP(mp *mpool.MPool, applyFilter *engine.ReaderFilterRequest) *mpool.MPool {
+	if applyFilter != nil && applyFilter.OutputAllocation != nil {
+		return applyFilter.OutputAllocation
+	}
+	return mp
 }
 
 func blockDataRead(
@@ -348,13 +271,14 @@ func blockDataRead(
 	policy fileservice.Policy,
 	tableName string,
 	bat *batch.Batch,
-	cacheVectors containers.Vectors,
+	cacheBat *batch.Batch,
 	mp *mpool.MPool,
 	fs fileservice.FileService,
 	earlyColumns []int,
-	applyFilter engine.ReaderFilter,
+	applyFilter *engine.ReaderFilterRequest,
 	preFilterRows *int,
 ) error {
+	mp = readerOutputMP(mp, applyFilter)
 	if logutil.GetSkip1Logger().Core().Enabled(zap.DebugLevel) {
 		logutil.Debugf("read block %s, columns %v, types %v", info.BlockID.String(), columns, colTypes)
 	}
@@ -362,9 +286,13 @@ func blockDataRead(
 	snapshotTS := types.TimestampToTS(ts)
 
 	var (
-		sels []int64
-		err  error
+		// sels is the storage search result: nil without a search, else the
+		// visible matching rows of the block.
+		sels       *bitmap.Bitmap
+		selsHandle objectio.Bitmap
+		err        error
 	)
+	defer objectio.ReleaseSearchBitmap(&selsHandle)
 
 	searchFunc := filter.DecideSearchFunc(info.IsSorted())
 	var topStats *objectio.IndexReaderTopStats
@@ -381,7 +309,7 @@ func blockDataRead(
 		len(columns),
 		applyFilter,
 	) {
-		cacheVectors.Free(mp)
+		cacheBat.FreeColumns(mp)
 		v2.TxnSelReadFilterTotal.Observe(1.0)
 		filterRows := 0
 		err = blockDataReadWithExactMembershipTopK(
@@ -409,7 +337,14 @@ func blockDataRead(
 	}
 
 	if searchFunc != nil {
-		if sels, err = ReadDataByFilter(
+		if orderByLimit != nil && len(cacheBat.Vecs) == 0 {
+			// The limit may read the block columns too: size for both reads.
+			ensureCacheVectors(cacheBat, max(len(columns), len(filterSeqnums)), info.IsAppendable())
+		}
+		if selsHandle, err = objectio.GetSearchBitmap(int(info.MetaLocation().Rows())); err != nil {
+			return err
+		}
+		if err = ReadDataByFilter(
 			ctx,
 			tableName,
 			info,
@@ -420,7 +355,8 @@ func blockDataRead(
 			searchFunc,
 			filter.CachedSearch,
 			info.IsSorted() && !filter.HasFakePK,
-			cacheVectors,
+			cacheBat,
+			selsHandle.Bitmap(),
 			mp,
 			fs,
 			topStats,
@@ -428,12 +364,20 @@ func blockDataRead(
 		); err != nil {
 			return err
 		}
+		sels = selsHandle.Bitmap()
 		v2.TxnSelReadFilterTotal.Observe(1.0)
 
-		if len(sels) == 0 {
+		if sels.IsEmpty() {
 			v2.TxnSelReadFilterFiltered.Observe(1.0)
 			return nil
 		}
+	}
+
+	if applyFilter != nil && applyFilter.Exact != nil &&
+		orderByLimit == nil && !info.IsAppendable() && phyAddrColumnPos < 0 {
+		cacheBat.FreeColumns(mp)
+		applyFilter.FreeMembership(mp)
+		return blockDataReadExactFilter(ctx, info, ds, columns, colTypes, sels, policy, bat, mp, fs, applyFilter, preFilterRows)
 	}
 
 	if applyFilter == nil {
@@ -449,7 +393,7 @@ func blockDataRead(
 			orderByLimit,
 			policy,
 			bat,
-			cacheVectors,
+			cacheBat,
 			mp,
 			fs,
 		)
@@ -465,7 +409,7 @@ func blockDataRead(
 			sels,
 			policy,
 			bat,
-			cacheVectors,
+			cacheBat,
 			mp,
 			fs,
 			earlyColumns,
@@ -492,7 +436,7 @@ func canFuseExactMembershipTopK(
 	top *objectio.IndexReaderTopOp,
 	phyAddrColumnPos int,
 	columnCount int,
-	applyFilter engine.ReaderFilter,
+	applyFilter *engine.ReaderFilterRequest,
 ) bool {
 	if info == nil || info.IsAppendable() || !filter.ExactMembership || filter.HasFakePK ||
 		filter.CachedSearch != nil || searchFunc == nil || len(filterColumns) == 0 ||
@@ -555,30 +499,22 @@ func blockDataReadWithExactMembershipTopK(
 		materializePositions = append(materializePositions, position)
 	}
 
-	finalize := func(selected []int64, inputRows int) ([]int64, error) {
+	finalize := func(selected *bitmap.Bitmap) error {
 		if top.Stats != nil {
-			top.Stats.StorageFilterInputRows += uint64(inputRows)
+			top.Stats.StorageFilterInputRows += uint64(selected.Len())
 		}
-		if len(selected) == 0 {
-			if filterRows != nil {
-				*filterRows = 0
+		if !selected.IsEmpty() {
+			if err := ds.ApplyTombstones(ctx, &info.BlockID, selected, engine.Policy_CheckAll); err != nil {
+				return err
 			}
-			return []int64{}, nil
-		}
-		selected, err := ds.ApplyTombstones(ctx, &info.BlockID, selected, engine.Policy_CheckAll)
-		if err != nil {
-			return nil, err
 		}
 		if top.Stats != nil {
-			top.Stats.StorageFilterOutputRows += uint64(len(selected))
+			top.Stats.StorageFilterOutputRows += uint64(selected.Count())
 		}
 		if filterRows != nil {
-			*filterRows = len(selected)
+			*filterRows = selected.Count()
 		}
-		if len(selected) == 0 {
-			return []int64{}, nil
-		}
-		return selected, nil
+		return nil
 	}
 	var (
 		topRows   []int64
@@ -599,8 +535,9 @@ func blockDataReadWithExactMembershipTopK(
 		topRows, distances, _, err = objectio.ReadBlockBySearchAndTopN(
 			ctx, filterColumns, filterTypes, materializeColumns, materializeTypes,
 			materializeDestinations, columns[topColumnPos], colTypes[topColumnPos],
-			func(filterVectors []vector.Vector) ([]int64, error) {
-				return finalize(searchFunc(containers.Vectors(filterVectors)), filterVectors[0].Length())
+			func(filterVectors []*vector.Vector, out *bitmap.Bitmap) error {
+				searchFunc(filterVectors, out)
+				return finalize(out)
 			}, top, fs, info.MetaLocation(), mp, policy,
 		)
 	}
@@ -611,7 +548,9 @@ func blockDataReadWithExactMembershipTopK(
 	if phyAddrColumnPos >= 0 {
 		if len(topRows) == 0 {
 			output.Vecs[phyAddrColumnPos].CleanOnlyData()
-		} else if err = buildRowidColumn(info, output.Vecs[phyAddrColumnPos], topRows, mp); err != nil {
+		} else if err = objectio.ConstructRowidColumnToWithSels(
+			output.Vecs[phyAddrColumnPos], &info.BlockID, topRows, mp,
+		); err != nil {
 			return err
 		}
 	}
@@ -633,7 +572,7 @@ func blockDataReadWithExactMembershipTopK(
 func CopyBlockData(
 	ctx context.Context,
 	location objectio.Location,
-	deletes []int64,
+	deletes *bitmap.Bitmap,
 	seqnums []uint16,
 	colTypes []types.Type,
 	outputBat *batch.Batch,
@@ -641,26 +580,32 @@ func CopyBlockData(
 	mp *mpool.MPool,
 ) (err error) {
 	var (
-		release      func()
-		cacheVectors = containers.NewVectors(len(seqnums))
+		release  func()
+		cacheBat batch.Batch
 	)
 
+	cacheBat.InitVectors(len(seqnums))
 	if release, _, err = ioutil.LoadColumns(
-		ctx, seqnums, colTypes, fs, location, cacheVectors, mp, fileservice.Policy(0),
+		ctx, seqnums, colTypes, fs, location, &cacheBat, mp, fileservice.Policy(0),
 	); err != nil {
 		return
 	}
 	defer release()
 
-	if err = containers.VectorsCopyToBatch(
-		cacheVectors, outputBat, mp,
+	if err = containers.CopyBatch(
+		&cacheBat, outputBat, mp,
 	); err != nil {
 		return
 	}
-	outputBat.Shrink(deletes, true)
+	if deletes != nil && !deletes.IsEmpty() {
+		err = outputBat.ShrinkByMask(deletes, true, 0, mp)
+	}
 	return
 }
 
+// BlockDataReadBackup loads a block for backup. Columns it has to shrink are
+// copied into mp; the others are read-only references to the cache. The
+// caller cleans the batch with mp.
 func BlockDataReadBackup(
 	ctx context.Context,
 	info *objectio.BlockInfo,
@@ -668,6 +613,7 @@ func BlockDataReadBackup(
 	idxes []uint16,
 	ts types.TS,
 	fs fileservice.FileService,
+	mp *mpool.MPool,
 ) (loaded *batch.Batch, sortKey uint16, err error) {
 	location := info.MetaLocation()
 	requestedColumnCount := len(idxes)
@@ -716,19 +662,16 @@ func BlockDataReadBackup(
 	}
 	defer func() {
 		if err != nil {
-			loaded.Clean(common.DebugAllocator)
+			loaded.Clean(mp)
 			loaded = nil
 			return
 		}
 		if requestedColumnCount > 0 {
 			for i := requestedColumnCount; i < len(loaded.Vecs); i++ {
-				loaded.Vecs[i].Free(common.DebugAllocator)
+				loaded.Vecs[i].Free(mp)
 				loaded.Vecs[i] = nil
 			}
 			loaded.Vecs = loaded.Vecs[:requestedColumnCount]
-			if len(loaded.Attrs) > requestedColumnCount {
-				loaded.Attrs = loaded.Attrs[:requestedColumnCount]
-			}
 		}
 	}()
 	tombstones, err := ds.GetTombstones(ctx, &info.BlockID)
@@ -741,10 +684,15 @@ func BlockDataReadBackup(
 			err = moerr.NewInternalError(ctx, "backup object has no commit timestamp")
 			return
 		}
-		rows := tombstones.ToI64Array(nil)
-		if len(rows) > 0 {
-			logutil.Info("[BlockDataReadBackup Shrink]", zap.String("location", location.String()), zap.Int("rows", len(rows)))
-			loaded.Shrink(rows, true)
+		if !tombstones.IsEmpty() {
+			logutil.Info("[BlockDataReadBackup Shrink]", zap.String("location", location.String()), zap.Int("rows", tombstones.Count()))
+			// The decoded columns reference the cache; shrink owned copies.
+			if err = loaded.OwnReadOnlyVectors(mp); err != nil {
+				return
+			}
+			if err = loaded.ShrinkByMask(tombstones.Bitmap(), true, 0, mp); err != nil {
+				return
+			}
 		}
 		return
 	}
@@ -757,29 +705,39 @@ func BlockDataReadBackup(
 			aborts = vector.MustFixedColWithTypeCheck[bool](abortVec)
 		}
 	}
-	visibleRows := make([]int64, 0, len(commitTSs))
+	var hidden bitmap.Bitmap
+	hidden.Init(mp)
+	defer hidden.Free()
+	if err = hidden.InitWithSize(int64(len(commitTSs)), mp); err != nil {
+		return
+	}
 	for row, commitTS := range commitTSs {
 		if (!ts.IsEmpty() && commitTS.GT(&ts)) ||
 			commitTS.Equal(&txnif.UncommitTS) ||
 			(aborts != nil && aborts[row]) ||
 			tombstones.Contains(uint64(row)) {
-			continue
+			hidden.Add(uint64(row))
 		}
-		visibleRows = append(visibleRows, int64(row))
 	}
-	if len(visibleRows) != len(commitTSs) {
-		loaded.Shrink(visibleRows, false)
+	if !hidden.IsEmpty() {
+		// The decoded columns reference the cache; shrink owned copies.
+		if err = loaded.OwnReadOnlyVectors(mp); err != nil {
+			return
+		}
+		if err = loaded.ShrinkByMask(&hidden, true, 0, mp); err != nil {
+			return
+		}
 		logutil.Info("[BlockDataReadBackup]",
 			zap.String("ts", ts.ToString()),
 			zap.String("location", location.String()),
-			zap.Int("rows", len(visibleRows)))
+			zap.Int("rows", len(commitTSs)-hidden.Count()))
 	}
 	return
 }
 
 func HandleOrderByLimitOnIVFFlatIndex(
 	ctx context.Context,
-	selectRows []int64,
+	selectRows *bitmap.Bitmap,
 	vecCol *vector.Vector,
 	orderByLimit *objectio.IndexReaderTopOp,
 ) ([]int64, []float64, error) {
@@ -791,8 +749,8 @@ func fillOutputBatchBySelectedRows(
 	columns []uint16,
 	phyAddrColumnPos int,
 	outputBat *batch.Batch,
-	cacheVectors containers.Vectors,
-	selectRows []int64,
+	cacheBat *batch.Batch,
+	selectRows *bitmap.Bitmap,
 	orderByLimit *objectio.IndexReaderTopOp,
 	dists []float64,
 	mp *mpool.MPool,
@@ -800,7 +758,7 @@ func fillOutputBatchBySelectedRows(
 	// phyAddrColumnPos >= 0 means one of the columns is the physical address column.
 	// The physical address column should be generated by blockid + rowid.
 	if phyAddrColumnPos >= 0 {
-		if len(selectRows) == 0 {
+		if selectRows.IsEmpty() {
 			outputBat.Vecs[phyAddrColumnPos].CleanOnlyData()
 		} else if err = buildRowidColumn(
 			info, outputBat.Vecs[phyAddrColumnPos], selectRows, mp,
@@ -809,7 +767,7 @@ func fillOutputBatchBySelectedRows(
 		}
 	}
 
-	// cacheVectors contains all loaded columns from storage, and excludes the
+	// cacheBat contains all loaded columns from storage, and excludes the
 	// physical address column. Fill output columns by selected rows.
 	loadedColumnPos := 0
 	for outputColPos := range columns {
@@ -821,12 +779,12 @@ func fillOutputBatchBySelectedRows(
 			continue
 		}
 		if err = outputBat.Vecs[outputColPos].PreExtendWithArea(
-			len(selectRows), 0, mp,
+			selectRows.Count(), 0, mp,
 		); err != nil {
 			return err
 		}
-		if err = outputBat.Vecs[outputColPos].Union(
-			&cacheVectors[loadedColumnPos], selectRows, mp,
+		if err = outputBat.Vecs[outputColPos].UnionByMask(
+			cacheBat.Vecs[loadedColumnPos], selectRows, mp,
 		); err != nil {
 			return err
 		}
@@ -835,7 +793,7 @@ func fillOutputBatchBySelectedRows(
 
 	if orderByLimit != nil && !orderByLimit.OrderedLimit {
 		if len(outputBat.Vecs) == len(columns) {
-			distVec := vector.NewVec(types.T_float64.ToType())
+			distVec := vector.NewVec(types.T_float64.ToType(), mp)
 			if err = vector.AppendFixedList(distVec, dists, nil, mp); err != nil {
 				return err
 			}
@@ -852,14 +810,15 @@ func fillOutputBatchBySelectedRows(
 
 // materializeBlockData copies block columns directly from pinned FileService
 // cache entries into the output batch. Cached Vectors remain scoped inside
-// ObjectIO; only caller-owned output data survives this call.
+// ObjectIO. Full non-appendable reads publish private, retained varlen payloads;
+// selected/visibility reads keep the existing uniquely owned materialization.
 func materializeBlockData(
 	ctx context.Context,
 	info *objectio.BlockInfo,
 	columns []uint16,
 	colTypes []types.Type,
 	phyAddrColumnPos int,
-	selectRows []int64,
+	selectRows *bitmap.Bitmap,
 	visibilityTS *types.TS,
 	policy fileservice.Policy,
 	outputBat *batch.Batch,
@@ -901,24 +860,22 @@ func materializeBlockData(
 		}
 	}
 
-	deleteMask, _, err = ioutil.LoadColumnsDataInto(
-		ctx,
-		idxes,
-		typs,
-		fs,
-		info.MetaLocation(),
-		destinations,
-		selectRows,
-		visibilityTS,
-		mp,
-		policy,
-	)
+	if selectRows == nil && visibilityTS == nil {
+		_, err = ioutil.LoadColumnsDataIntoReadonly(
+			ctx, idxes, typs, fs, info.MetaLocation(), destinations, mp, policy,
+		)
+	} else {
+		deleteMask, _, err = ioutil.LoadColumnsDataInto(
+			ctx, idxes, typs, fs, info.MetaLocation(), destinations,
+			selectRows, visibilityTS, mp, policy,
+		)
+	}
 	if err != nil {
 		return
 	}
 
 	if phyAddrColumnPos >= 0 {
-		if selectRows != nil && len(selectRows) == 0 {
+		if selectRows != nil && selectRows.IsEmpty() {
 			outputBat.Vecs[phyAddrColumnPos].CleanOnlyData()
 		} else if err = buildRowidColumn(
 			info,
@@ -1010,7 +967,7 @@ func materializeBlockColumnsAtPositions(
 	colTypes []types.Type,
 	phyAddrColumnPos int,
 	positions []int,
-	selectRows []int64,
+	selectRows *bitmap.Bitmap,
 	visibilityTS *types.TS,
 	policy fileservice.Policy,
 	outputBat *batch.Batch,
@@ -1019,6 +976,9 @@ func materializeBlockColumnsAtPositions(
 ) (objectio.Bitmap, error) {
 	if outputBat == nil {
 		return objectio.NullBitmap, moerr.NewInvalidInputNoCtx("nil output batch for block columns")
+	}
+	if len(positions) == 0 {
+		return objectio.NullBitmap, nil
 	}
 	selectedColumns := make([]uint16, len(positions))
 	selectedTypes := make([]types.Type, len(positions))
@@ -1068,6 +1028,26 @@ func validateReaderFilterResult(
 		}
 		return nil
 	}
+	if result.Mask != nil {
+		if result.Sels != nil {
+			return moerr.NewInvalidInputNoCtx("residual filter returned both a row mask and a row list")
+		}
+		if result.Mask.Len() != int64(inputRows) {
+			return moerr.NewInvalidInputNoCtxf(
+				"residual filter mask covers %d rows for %d input rows",
+				result.Mask.Len(),
+				inputRows,
+			)
+		}
+		if count := result.Mask.Count(); count != outputRows {
+			return moerr.NewInvalidInputNoCtxf(
+				"residual filter returned %d selections for %d output rows",
+				count,
+				outputRows,
+			)
+		}
+		return nil
+	}
 	if len(result.Sels) != outputRows {
 		return moerr.NewInvalidInputNoCtxf(
 			"residual filter returned %d selections for %d output rows",
@@ -1100,22 +1080,28 @@ func blockDataReadWithFilter(
 	colTypes []types.Type,
 	phyAddrColumnPos int,
 	ts types.TS,
-	storageSelectRows []int64,
+	storageSelectRows *bitmap.Bitmap,
 	policy fileservice.Policy,
 	outputBat *batch.Batch,
-	cacheVectors containers.Vectors,
+	cacheBat *batch.Batch,
 	mp *mpool.MPool,
 	fs fileservice.FileService,
 	earlyColumns []int,
-	applyFilter engine.ReaderFilter,
+	applyFilter *engine.ReaderFilterRequest,
 	orderByLimit *objectio.IndexReaderTopOp,
 	preFilterRows *int,
 ) (err error) {
+	mp = readerOutputMP(mp, applyFilter)
 	if err = validateLateMaterializationOutput(columns, colTypes, outputBat); err != nil {
 		return err
 	}
-	cacheVectors.Free(mp)
-	if len(storageSelectRows) > 0 &&
+	cacheBat.FreeColumns(mp)
+	stageMembership := phyAddrColumnPos < 0 && orderByLimit == nil && ds != nil && len(outputBat.ExtraBuf()) == 0 &&
+		canReadMembership(ctx, info, columns, colTypes, storageSelectRows, earlyColumns, applyFilter)
+	if !stageMembership {
+		applyFilter.FreeMembership(mp)
+	}
+	if storageSelectRows != nil && !storageSelectRows.IsEmpty() &&
 		!info.IsAppendable() && orderByLimit != nil && !orderByLimit.OrderedLimit {
 		topColPos := int(orderByLimit.ColPos)
 		if topColPos >= 0 && topColPos < len(columns) &&
@@ -1143,7 +1129,7 @@ func blockDataReadWithFilter(
 
 	var (
 		deleteMask       objectio.Bitmap
-		physicalRows     []int64
+		physicalRows     *bitmap.Bitmap
 		physicalRowCount int
 	)
 	if storageSelectRows != nil {
@@ -1175,24 +1161,56 @@ func blockDataReadWithFilter(
 			tombstones.Release()
 			return tombstoneErr
 		}
+		if stageMembership {
+			if tombstones.IsEmpty() {
+				handled, memberErr := blockDataReadMembership(ctx, info, columns, colTypes, earlyColumns,
+					policy, outputBat, mp, fs, applyFilter, preFilterRows)
+				if handled || memberErr != nil {
+					tombstones.Release()
+					return memberErr
+				}
+			} else {
+				applyFilter.FreeMembership(mp)
+			}
+		}
+
+		if applyFilter.Select != nil && applyFilter.OutputAllocation != nil && !applyFilter.PublishSelection && !info.IsAppendable() && tombstones.IsEmpty() && phyAddrColumnPos < 0 && orderByLimit == nil && len(outputBat.ExtraBuf()) == 0 && scopedOwnedColumns(applyFilter, len(outputBat.Vecs)) {
+			defer tombstones.Release()
+			return blockDataReadScopedOwned(ctx, info, columns, colTypes, earlyColumns, policy, outputBat, mp, fs, applyFilter, preFilterRows)
+		}
 		var visibilityTS *types.TS
 		if info.IsAppendable() {
 			visibilityTS = &ts
 		}
-		if deleteMask, err = materializeBlockColumnsAtPositions(
-			ctx,
-			info,
-			columns,
-			colTypes,
-			phyAddrColumnPos,
-			earlyColumns,
-			nil,
-			visibilityTS,
-			policy,
-			outputBat,
-			mp,
-			fs,
-		); err != nil {
+		if applyFilter.Select != nil && applyFilter.OutputAllocation != nil && !info.IsAppendable() && tombstones.IsEmpty() && phyAddrColumnPos < 0 && orderByLimit == nil {
+			idxes := make([]uint16, len(earlyColumns))
+			typs := make([]types.Type, len(earlyColumns))
+			dest := make([]*vector.Vector, len(earlyColumns))
+			for i, pos := range earlyColumns {
+				idxes[i] = columns[pos]
+				typs[i] = colTypes[pos]
+				dest[i] = outputBat.Vecs[pos]
+			}
+			// The request's owner is the lender of every borrowed column: the
+			// request pins the cache entries until the output batch is reused.
+			_, err = ioutil.LoadColumnsDataIntoBorrowed(ctx, idxes, typs, fs, info.MetaLocation(), dest, mp, policy, applyFilter.BorrowColumns(earlyColumns, len(outputBat.Vecs)), applyFilter.Pins())
+		} else {
+			deleteMask, err = materializeBlockColumnsAtPositions(
+				ctx,
+				info,
+				columns,
+				colTypes,
+				phyAddrColumnPos,
+				earlyColumns,
+				nil,
+				visibilityTS,
+				policy,
+				outputBat,
+				mp,
+				fs,
+			)
+		}
+		if err != nil {
 			tombstones.Release()
 			return err
 		}
@@ -1206,11 +1224,10 @@ func blockDataReadWithFilter(
 
 		physicalRowCount = outputBat.Vecs[earlyColumns[0]].Length()
 		if !deleteMask.IsEmpty() {
-			deleted := vector.GetSels()
-			defer func() { vector.PutSels(deleted) }()
-			deleted = deleteMask.ToI64Array(&deleted)
 			for _, pos := range earlyColumns {
-				outputBat.Vecs[pos].Shrink(deleted, true)
+				if err := outputBat.Vecs[pos].ShrinkByMask(deleteMask.Bitmap(), true, 0, mp); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -1234,14 +1251,49 @@ func blockDataReadWithFilter(
 		return nil
 	}
 
-	filterResult, err := applyFilter(outputBat, earlyColumns)
-	if err != nil {
-		return err
-	}
-	if err = validateReaderFilterResult(filterResult, liveRows, outputBat.RowCount()); err != nil {
-		return err
+	var filterResult engine.ReaderFilterResult
+	selectedOutput := applyFilter.Select != nil && applyFilter.OutputAllocation != nil && !info.IsAppendable() &&
+		orderByLimit == nil && phyAddrColumnPos < 0 && len(outputBat.ExtraBuf()) == 0
+	if selectedOutput {
+		filterResult, err = applyFilter.Select(outputBat, earlyColumns)
+		if err != nil {
+			return err
+		}
+		selectedRows := filterResult.Count(liveRows)
+		if err = validateReaderFilterResult(filterResult, liveRows, selectedRows); err != nil {
+			return err
+		}
+		// The block's live rows are its physical rows only without deletes or
+		// a storage row selection. Then every column can stay a read-only
+		// reference to the cache and the batch carries the selection.
+		publishSelection := applyFilter.PublishSelection && deleteMask.IsEmpty() &&
+			physicalRows == nil
+		if !filterResult.All {
+			if publishSelection && selectedRows > 0 {
+				if err := publishBatchSelection(outputBat, earlyColumns, filterResult, liveRows, applyFilter, mp); err != nil {
+					return err
+				}
+				return loadBorrowedLateColumns(ctx, info, columns, colTypes, earlyColumns, policy, outputBat, mp, fs, applyFilter)
+			}
+			if err = publishReaderSelection(outputBat, earlyColumns, filterResult, applyFilter, mp); err != nil {
+				return err
+			}
+		} else if publishSelection {
+			return loadBorrowedLateColumns(ctx, info, columns, colTypes, earlyColumns, policy, outputBat, mp, fs, applyFilter)
+		}
+	} else {
+		filterResult, err = applyFilter.Apply(outputBat, earlyColumns)
+		if err != nil {
+			return err
+		}
+		if err = validateReaderFilterResult(filterResult, liveRows, outputBat.RowCount()); err != nil {
+			return err
+		}
 	}
 	for _, pos := range earlyColumns {
+		if selectedOutput && applyFilter.ColumnUse(pos, len(outputBat.Vecs)) == engine.ReaderColumnUnused && outputBat.Vecs[pos].Length() == 0 {
+			continue
+		}
 		if outputBat.Vecs[pos].Length() != outputBat.RowCount() {
 			return moerr.NewInvalidInputNoCtxf(
 				"residual filter left early column %d with %d rows for batch row count %d",
@@ -1255,42 +1307,53 @@ func blockDataReadWithFilter(
 		return nil
 	}
 
-	selectedPhysicalRows := physicalRows
-	if physicalRows == nil && !deleteMask.IsEmpty() {
-		// Map only the surviving logical rows back to block offsets. In
-		// particular, a zero-result filter returns above without building an
-		// O(block rows) live-row slice.
-		selectedPhysicalRows = vector.GetSels()
-		defer func() { vector.PutSels(selectedPhysicalRows) }()
-		nextSelected := 0
-		liveRow := int64(0)
-		for physicalRow := 0; physicalRow < physicalRowCount; physicalRow++ {
-			if deleteMask.Contains(uint64(physicalRow)) {
-				continue
-			}
-			if filterResult.All ||
-				(nextSelected < len(filterResult.Sels) && filterResult.Sels[nextSelected] == liveRow) {
-				selectedPhysicalRows = append(selectedPhysicalRows, int64(physicalRow))
-				if !filterResult.All {
-					nextSelected++
-				}
-			}
-			liveRow++
+	// Map the filter's kept live rows back to physical block rows: deposit
+	// them into the live rows' positions. The live rows are the storage
+	// selection, the rows the delete mask leaves, or (with neither) the
+	// physical rows themselves.
+	var (
+		keptLive     *bitmap.Bitmap
+		keptLiveBuf  bitmap.Bitmap
+		liveBase     *bitmap.Bitmap
+		liveBaseBuf  bitmap.Bitmap
+		physicalBuf  bitmap.Bitmap
+		winnersBuf   bitmap.Bitmap
+		selectedRows *bitmap.Bitmap // nil: every physical row
+	)
+	defer keptLiveBuf.Free()
+	defer liveBaseBuf.Free()
+	defer physicalBuf.Free()
+	defer winnersBuf.Free()
+	if !filterResult.All {
+		if keptLive, err = filterResultMask(filterResult, liveRows, &keptLiveBuf, mp); err != nil {
+			return err
 		}
-	} else if !filterResult.All {
-		if physicalRows == nil {
-			selectedPhysicalRows = filterResult.Sels
-		} else {
-			selectedPhysicalRows = vector.GetSels()
-			defer func() { vector.PutSels(selectedPhysicalRows) }()
-			for _, row := range filterResult.Sels {
-				selectedPhysicalRows = append(selectedPhysicalRows, physicalRows[row])
-			}
+	}
+	switch {
+	case physicalRows != nil:
+		liveBase = physicalRows
+	case !deleteMask.IsEmpty():
+		if err = liveBaseBuf.InitWithSize(int64(physicalRowCount), mp.Base()); err != nil {
+			return err
 		}
+		liveBaseBuf.AddRange(0, uint64(physicalRowCount))
+		liveBaseBuf.AndNot(deleteMask.Bitmap())
+		liveBase = &liveBaseBuf
+	}
+	switch {
+	case liveBase == nil:
+		selectedRows = keptLive
+	case keptLive == nil:
+		selectedRows = liveBase
+	default:
+		if err = physicalBuf.InitDeposit(liveBase, keptLive, mp.Base()); err != nil {
+			return err
+		}
+		selectedRows = &physicalBuf
 	}
 
 	lateColumns := columnPositionsComplement(earlyColumns, len(columns))
-	materializeRows := selectedPhysicalRows
+	materializeRows := selectedRows
 	if orderByLimit != nil {
 		if orderByLimit.OrderedLimit {
 			return moerr.NewInvalidInputNoCtx("filtered block Top-K requires a vector order expression")
@@ -1310,7 +1373,7 @@ func blockDataReadWithFilter(
 			colTypes[topColPos],
 			fs,
 			info.MetaLocation(),
-			slices.Clone(selectedPhysicalRows),
+			selectedRows,
 			orderByLimit,
 			mp,
 			policy,
@@ -1318,7 +1381,7 @@ func blockDataReadWithFilter(
 		if topErr != nil {
 			return topErr
 		}
-		winnerPositions, mapErr := positionsOfSelectedRows(selectedPhysicalRows, topRows)
+		winnerPositions, mapErr := positionsOfSelectedRows(selectedRows, topRows)
 		if mapErr != nil {
 			return mapErr
 		}
@@ -1327,10 +1390,15 @@ func blockDataReadWithFilter(
 				outputBat.Vecs[pos].CleanOnlyData()
 				continue
 			}
-			outputBat.Vecs[pos].Shrink(winnerPositions, false)
+			if err := outputBat.Vecs[pos].ShrinkByRows(winnerPositions, mp); err != nil {
+				return err
+			}
 		}
 		outputBat.SetRowCount(len(topRows))
-		materializeRows = topRows
+		if err = winnersMask(topRows, int(info.MetaLocation().Rows()), &winnersBuf, mp); err != nil {
+			return err
+		}
+		materializeRows = &winnersBuf
 		lateColumns = slices.DeleteFunc(lateColumns, func(pos int) bool { return pos == topColPos })
 		outputBat.Vecs[topColPos].CleanOnlyData()
 		if err = appendVectorTopNDistances(outputBat, len(columns), dists, mp); err != nil {
@@ -1380,13 +1448,13 @@ func blockDataReadWithSelectedFilterTopK(
 	columns []uint16,
 	colTypes []types.Type,
 	phyAddrColumnPos int,
-	storageSelectRows []int64,
+	storageSelectRows *bitmap.Bitmap,
 	policy fileservice.Policy,
 	outputBat *batch.Batch,
 	mp *mpool.MPool,
 	fs fileservice.FileService,
 	earlyColumns []int,
-	applyFilter engine.ReaderFilter,
+	applyFilter *engine.ReaderFilterRequest,
 	orderByLimit *objectio.IndexReaderTopOp,
 	preFilterRows *int,
 ) error {
@@ -1414,11 +1482,14 @@ func blockDataReadWithSelectedFilterTopK(
 	}
 
 	var (
-		filterResult         engine.ReaderFilterResult
-		selectedPhysicalRows []int64
-		pooledPhysicalRows   []int64
-		filteredRowCount     int
+		filterResult     engine.ReaderFilterResult
+		keptLiveBuf      bitmap.Bitmap
+		selectedBuf      bitmap.Bitmap
+		selectedRows     *bitmap.Bitmap // the TopN candidates, owned here or by the caller
+		filteredRowCount int
 	)
+	defer keptLiveBuf.Free()
+	defer selectedBuf.Free()
 	topRows, dists, _, err := ioutil.LoadColumnsDataIntoAndTopN(
 		ctx,
 		filterColumns,
@@ -1432,12 +1503,12 @@ func blockDataReadWithSelectedFilterTopK(
 		deferredColumns,
 		deferredTypes,
 		deferredDestinations,
-		func() ([]int64, error) {
-			liveRows := len(storageSelectRows)
+		func(selected *bitmap.Bitmap) error {
+			liveRows := storageSelectRows.Count()
 			outputBat.SetRowCount(liveRows)
 			for _, pos := range earlyColumns {
 				if outputBat.Vecs[pos].Length() != liveRows {
-					return nil, moerr.NewInvalidInputNoCtxf(
+					return moerr.NewInvalidInputNoCtxf(
 						"early column %d has %d rows before filtering, expected %d",
 						pos, outputBat.Vecs[pos].Length(), liveRows,
 					)
@@ -1448,47 +1519,50 @@ func blockDataReadWithSelectedFilterTopK(
 			}
 
 			var filterErr error
-			filterResult, filterErr = applyFilter(outputBat, earlyColumns)
+			filterResult, filterErr = applyFilter.Apply(outputBat, earlyColumns)
 			if filterErr != nil {
-				return nil, filterErr
+				return filterErr
 			}
 			if filterErr = validateReaderFilterResult(
 				filterResult, liveRows, outputBat.RowCount(),
 			); filterErr != nil {
-				return nil, filterErr
+				return filterErr
 			}
 			filteredRowCount = outputBat.RowCount()
 			for _, pos := range earlyColumns {
 				if outputBat.Vecs[pos].Length() != filteredRowCount {
-					return nil, moerr.NewInvalidInputNoCtxf(
+					return moerr.NewInvalidInputNoCtxf(
 						"residual filter left early column %d with %d rows for batch row count %d",
 						pos, outputBat.Vecs[pos].Length(), filteredRowCount,
 					)
 				}
 			}
+			// selected is cleared: no surviving row leaves it empty.
 			if filteredRowCount == 0 {
-				selectedPhysicalRows = []int64{}
-				return selectedPhysicalRows, nil
+				return nil
 			}
+			// selected belongs to the loader and is freed when it returns;
+			// selectedRows outlives it for the winner positions below.
 			if filterResult.All {
-				selectedPhysicalRows = storageSelectRows
-				return selectedPhysicalRows, nil
+				selectedRows = storageSelectRows
+			} else {
+				keptLive, maskErr := filterResultMask(filterResult, liveRows, &keptLiveBuf, mp)
+				if maskErr != nil {
+					return maskErr
+				}
+				// Deposit the kept live rows into the storage selection's rows.
+				if maskErr = selectedBuf.InitDeposit(storageSelectRows, keptLive, mp.Base()); maskErr != nil {
+					return maskErr
+				}
+				selectedRows = &selectedBuf
 			}
-
-			pooledPhysicalRows = vector.GetSels()
-			for _, row := range filterResult.Sels {
-				pooledPhysicalRows = append(pooledPhysicalRows, storageSelectRows[row])
-			}
-			selectedPhysicalRows = pooledPhysicalRows
-			return selectedPhysicalRows, nil
+			selected.Or(selectedRows)
+			return nil
 		},
 		orderByLimit,
 		mp,
 		policy,
 	)
-	if pooledPhysicalRows != nil {
-		defer vector.PutSels(pooledPhysicalRows)
-	}
 	if err != nil {
 		return err
 	}
@@ -1496,7 +1570,7 @@ func blockDataReadWithSelectedFilterTopK(
 		return nil
 	}
 
-	winnerPositions, err := positionsOfSelectedRows(selectedPhysicalRows, topRows)
+	winnerPositions, err := positionsOfSelectedRows(selectedRows, topRows)
 	if err != nil {
 		return err
 	}
@@ -1505,7 +1579,9 @@ func blockDataReadWithSelectedFilterTopK(
 			outputBat.Vecs[pos].CleanOnlyData()
 			continue
 		}
-		outputBat.Vecs[pos].Shrink(winnerPositions, false)
+		if err := outputBat.Vecs[pos].ShrinkByRows(winnerPositions, mp); err != nil {
+			return err
+		}
 	}
 	outputBat.SetRowCount(len(topRows))
 	outputBat.Vecs[topColPos].CleanOnlyData()
@@ -1514,8 +1590,8 @@ func blockDataReadWithSelectedFilterTopK(
 	}
 
 	if phyAddrColumnPos >= 0 {
-		if err = buildRowidColumn(
-			info, outputBat.Vecs[phyAddrColumnPos], topRows, mp,
+		if err = objectio.ConstructRowidColumnToWithSels(
+			outputBat.Vecs[phyAddrColumnPos], &info.BlockID, topRows, mp,
 		); err != nil {
 			return err
 		}
@@ -1531,25 +1607,54 @@ func blockDataReadWithSelectedFilterTopK(
 	return nil
 }
 
-// A nil selection is the implicit identity map; its result aliases subsetRows.
-func positionsOfSelectedRows(selectedRows, subsetRows []int64) ([]int64, error) {
+// positionsOfSelectedRows returns the position of each of subsetRows (TopN
+// winners, ascending) among the rows of selectedRows: its rank. A nil
+// selection is the implicit identity map; its result aliases subsetRows.
+func positionsOfSelectedRows(selectedRows *bitmap.Bitmap, subsetRows []int64) ([]int64, error) {
 	if selectedRows == nil {
 		return subsetRows, nil
 	}
 	positions := make([]int64, 0, len(subsetRows))
-	next := 0
+	var prev int64 = -1
+	rank := 0
 	for _, row := range subsetRows {
-		for next < len(selectedRows) && selectedRows[next] < row {
-			next++
-		}
-		if next >= len(selectedRows) || selectedRows[next] != row {
+		if row < 0 || row <= prev || !selectedRows.Contains(uint64(row)) {
 			return nil, moerr.NewInvalidStateNoCtxf(
 				"vector Top-K row %d is not present in the filtered row set", row)
 		}
-		positions = append(positions, int64(next))
-		next++
+		// The rank grows by the selected rows in [prev+1, row).
+		rank += selectedRows.CountRange(uint64(prev+1), uint64(row))
+		positions = append(positions, int64(rank))
+		rank++
+		prev = row
 	}
 	return positions, nil
+}
+
+// filterResultMask returns a residual filter's kept rows, over liveRows
+// input rows, as a bitmap: its Mask, or its Sels set in buf.
+func filterResultMask(
+	res engine.ReaderFilterResult, liveRows int, buf *bitmap.Bitmap, mp *mpool.MPool,
+) (*bitmap.Bitmap, error) {
+	if res.Mask != nil {
+		return res.Mask, nil
+	}
+	if err := buf.InitWithRows(int64(liveRows), res.Sels, mp.Base()); err != nil {
+		return nil, err
+	}
+	return buf, nil
+}
+
+// winnersMask sets in buf, a bitmap over a block's rows, the TopN winners.
+// TopN returns its winners in row order (their order in the candidate
+// selection), so the mask visits them in the order of their distances.
+func winnersMask(rows []int64, blockRows int, buf *bitmap.Bitmap, mp *mpool.MPool) error {
+	for i, row := range rows {
+		if row < 0 || row >= int64(blockRows) || i > 0 && row <= rows[i-1] {
+			return moerr.NewInvalidStateNoCtxf("vector Top-K winner row %d is out of order or range", row)
+		}
+	}
+	return buf.InitWithRows(int64(blockRows), rows, mp.Base())
 }
 
 func appendVectorTopNDistances(
@@ -1560,7 +1665,7 @@ func appendVectorTopNDistances(
 ) error {
 	var distVec *vector.Vector
 	if len(outputBat.Vecs) == columnCount {
-		distVec = vector.NewVec(types.T_float64.ToType())
+		distVec = vector.NewVec(types.T_float64.ToType(), mp)
 		outputBat.Vecs = append(outputBat.Vecs, distVec)
 	} else {
 		distVec = outputBat.Vecs[columnCount]
@@ -1578,11 +1683,11 @@ func BlockDataReadInner(
 	colTypes []types.Type,
 	phyAddrColumnPos int,
 	ts types.TS,
-	selectRows []int64, // if selectRows is not empty, it was already filtered by filter
+	selectRows *bitmap.Bitmap, // a storage search result: non-nil means already filtered
 	orderByLimit *objectio.IndexReaderTopOp,
 	policy fileservice.Policy,
 	outputBat *batch.Batch,
-	cacheVectors containers.Vectors,
+	cacheBat *batch.Batch,
 	mp *mpool.MPool,
 	fs fileservice.FileService,
 ) (err error) {
@@ -1590,9 +1695,11 @@ func BlockDataReadInner(
 	// selectRows. For the common point/range lookup path, copy only those rows
 	// while the cache entries are pinned. Vector TopN still needs the complete
 	// source Vector and therefore keeps the existing owned-vector path below.
+	var rowsBuf bitmap.Bitmap
+	defer rowsBuf.Free()
 	if selectRows != nil &&
 		(orderByLimit == nil || orderByLimit.OrderedLimit) {
-		cacheVectors.Free(mp)
+		cacheBat.FreeColumns(mp)
 		if orderByLimit != nil {
 			selectRows, _, err = handleOrderByLimitOnSelectRows(
 				ctx,
@@ -1601,12 +1708,15 @@ func BlockDataReadInner(
 				info,
 				phyAddrColumnPos,
 				nil,
+				&rowsBuf,
+				mp,
 			)
 			if err != nil {
 				return err
 			}
 		}
-		_, err = materializeBlockData(
+		var ignored objectio.Bitmap
+		ignored, err = materializeBlockData(
 			ctx,
 			info,
 			columns,
@@ -1619,13 +1729,13 @@ func BlockDataReadInner(
 			mp,
 			fs,
 		)
+		ignored.Release()
 		return err
 	}
 
 	var (
-		deletedRows []int64
-		deleteMask  objectio.Bitmap
-		release     func()
+		deleteMask objectio.Bitmap
+		release    func()
 	)
 
 	// Normal scans must materialize the complete result, but they do not need
@@ -1634,7 +1744,7 @@ func BlockDataReadInner(
 	// output batch, then apply the same persisted/in-memory delete masks as the
 	// legacy path.
 	if orderByLimit == nil {
-		cacheVectors.Free(mp)
+		cacheBat.FreeColumns(mp)
 		if ds == nil {
 			return moerr.NewInvalidInputNoCtx("nil data source for full block read")
 		}
@@ -1672,11 +1782,10 @@ func BlockDataReadInner(
 		defer deleteMask.Release()
 
 		if !deleteMask.IsEmpty() {
-			arr := vector.GetSels()
-			defer vector.PutSels(arr)
-			deletedRows = deleteMask.ToI64Array(&arr)
 			for i := range columns {
-				outputBat.Vecs[i].Shrink(deletedRows, true)
+				if err := outputBat.Vecs[i].ShrinkByMask(deleteMask.Bitmap(), true, 0, mp); err != nil {
+					return err
+				}
 			}
 		}
 		return nil
@@ -1707,11 +1816,14 @@ func BlockDataReadInner(
 				return tombstoneErr
 			}
 			defer tombstones.Release()
-			inputRows = buildTopInputRows(int(info.MetaLocation().Rows()), tombstones)
+			if inputRows, err = buildTopInputRows(
+				int(info.MetaLocation().Rows()), tombstones, &rowsBuf, mp,
+			); err != nil {
+				return err
+			}
 		}
 
-		var dists []float64
-		selectRows, dists, _, err = ioutil.LoadColumnDataByTopN(
+		winners, dists, _, err := ioutil.LoadColumnDataByTopN(
 			ctx,
 			columns[topColPos],
 			colTypes[topColPos],
@@ -1732,7 +1844,7 @@ func BlockDataReadInner(
 			colTypes,
 			phyAddrColumnPos,
 			topColPos,
-			selectRows,
+			winners,
 			dists,
 			policy,
 			outputBat,
@@ -1750,7 +1862,7 @@ func BlockDataReadInner(
 		info,
 		ts,
 		policy,
-		cacheVectors,
+		cacheBat,
 		mp,
 		fs,
 	); err != nil {
@@ -1759,13 +1871,15 @@ func BlockDataReadInner(
 	defer release()
 	defer deleteMask.Release()
 
-	// len(selectRows) > 0 means it was already filtered by pk filter
-	if len(selectRows) > 0 {
+	// a non-empty selectRows was already filtered by the pk filter
+	if selectRows != nil && !selectRows.IsEmpty() {
 		var dists []float64
 
 		// The selected-row fast path above already returned when orderByLimit
 		// was nil (or is an ordered-limit); this remaining path is vector TopN.
-		selectRows, dists, err = handleOrderByLimitOnSelectRows(ctx, selectRows, orderByLimit, info, phyAddrColumnPos, cacheVectors)
+		selectRows, dists, err = handleOrderByLimitOnSelectRows(
+			ctx, selectRows, orderByLimit, info, phyAddrColumnPos, cacheBat, &rowsBuf, mp,
+		)
 		if err != nil {
 			return err
 		}
@@ -1775,7 +1889,7 @@ func BlockDataReadInner(
 			columns,
 			phyAddrColumnPos,
 			outputBat,
-			cacheVectors,
+			cacheBat,
 			selectRows,
 			orderByLimit,
 			dists,
@@ -1798,17 +1912,6 @@ func BlockDataReadInner(
 
 	// Note: it always goes here if no filter or the block is not sorted
 
-	// transform delete mask to deleted rows
-	// TODO: avoid this transformation
-	if !deleteMask.IsEmpty() {
-		arr := vector.GetSels()
-		defer func() {
-			vector.PutSels(arr)
-		}()
-
-		deletedRows = deleteMask.ToI64Array(&arr)
-	}
-
 	if shouldFallbackOrderedLimitToFullBlockRead(orderByLimit, info) {
 		// Ordered-limit pushdown can only prune sorted blocks. Fall back to the
 		// normal UnionBatch+Shrink path on unsorted blocks to avoid building
@@ -1820,7 +1923,9 @@ func BlockDataReadInner(
 	// apply TopN on live rows (exclude tombstones first), then materialize selected rows.
 	if orderByLimit != nil {
 		var dists []float64
-		selectRows, dists, err = handleOrderByLimitOnLiveRows(ctx, orderByLimit, info, phyAddrColumnPos, deleteMask, cacheVectors)
+		selectRows, dists, err = handleOrderByLimitOnLiveRows(
+			ctx, orderByLimit, info, phyAddrColumnPos, deleteMask, cacheBat, &rowsBuf, mp,
+		)
 		if err != nil {
 			return err
 		}
@@ -1830,7 +1935,7 @@ func BlockDataReadInner(
 			columns,
 			phyAddrColumnPos,
 			outputBat,
-			cacheVectors,
+			cacheBat,
 			selectRows,
 			orderByLimit,
 			dists,
@@ -1850,7 +1955,7 @@ func BlockDataReadInner(
 	loadedColumnPos := 0
 	for outputColPos := range columns {
 		if outputColPos != phyAddrColumnPos {
-			loadedCol := &cacheVectors[loadedColumnPos]
+			loadedCol := cacheBat.Vecs[loadedColumnPos]
 			if err = outputBat.Vecs[outputColPos].UnionBatch(
 				loadedCol,
 				0,
@@ -1862,8 +1967,10 @@ func BlockDataReadInner(
 			}
 			loadedColumnPos++
 		}
-		if len(deletedRows) > 0 {
-			outputBat.Vecs[outputColPos].Shrink(deletedRows, true)
+		if !deleteMask.IsEmpty() {
+			if err = outputBat.Vecs[outputColPos].ShrinkByMask(deleteMask.Bitmap(), true, 0, mp); err != nil {
+				return
+			}
 		}
 	}
 	return
@@ -1876,13 +1983,18 @@ func materializeVectorTopNRows(
 	colTypes []types.Type,
 	phyAddrColumnPos int,
 	topColPos int,
-	selectRows []int64,
+	winners []int64,
 	dists []float64,
 	policy fileservice.Policy,
 	outputBat *batch.Batch,
 	mp *mpool.MPool,
 	fs fileservice.FileService,
 ) error {
+	var rows bitmap.Bitmap
+	defer rows.Free()
+	if err := winnersMask(winners, int(info.MetaLocation().Rows()), &rows, mp); err != nil {
+		return err
+	}
 	loadColumns := make([]uint16, 0, len(columns)-1)
 	loadTypes := make([]types.Type, 0, len(columns)-1)
 	destinations := make([]*vector.Vector, 0, len(columns)-1)
@@ -1902,7 +2014,7 @@ func materializeVectorTopNRows(
 			fs,
 			info.MetaLocation(),
 			destinations,
-			selectRows,
+			&rows,
 			nil,
 			mp,
 			policy,
@@ -1913,12 +2025,12 @@ func materializeVectorTopNRows(
 
 	outputBat.Vecs[topColPos].CleanOnlyData()
 	if phyAddrColumnPos >= 0 {
-		if len(selectRows) == 0 {
+		if rows.IsEmpty() {
 			outputBat.Vecs[phyAddrColumnPos].CleanOnlyData()
 		} else if err := buildRowidColumn(
 			info,
 			outputBat.Vecs[phyAddrColumnPos],
-			selectRows,
+			&rows,
 			mp,
 		); err != nil {
 			return err
@@ -1927,7 +2039,7 @@ func materializeVectorTopNRows(
 
 	var distVec *vector.Vector
 	if len(outputBat.Vecs) == len(columns) {
-		distVec = vector.NewVec(types.T_float64.ToType())
+		distVec = vector.NewVec(types.T_float64.ToType(), mp)
 		outputBat.Vecs = append(outputBat.Vecs, distVec)
 	} else {
 		distVec = outputBat.Vecs[len(columns)]
@@ -1935,23 +2047,31 @@ func materializeVectorTopNRows(
 	return vector.AppendFixedList(distVec, dists, nil, mp)
 }
 
-// buildTopInputRows constructs a slice of live row indices by excluding rows
-// present in the deleteMask. Returns nil when there is nothing to filter.
-func buildTopInputRows(length int, deleteMask objectio.Bitmap) []int64 {
+// buildTopInputRows returns the live rows of a block of length rows, the rows
+// deleteMask leaves, set in out. It returns nil, meaning every row, when no
+// row is deleted, and an empty bitmap when every row is.
+func buildTopInputRows(
+	length int, deleteMask objectio.Bitmap, out *bitmap.Bitmap, mp *mpool.MPool,
+) (*bitmap.Bitmap, error) {
 	if length <= 0 || deleteMask.IsEmpty() {
-		return nil
+		return nil, nil
 	}
-	capHint := length - deleteMask.Count()
-	if capHint < 0 {
-		capHint = 0
+	if err := liveRowsMask(length, deleteMask, out, mp); err != nil {
+		return nil, err
 	}
-	rows := make([]int64, 0, capHint)
-	for i := 0; i < length; i++ {
-		if !deleteMask.Contains(uint64(i)) {
-			rows = append(rows, int64(i))
-		}
+	return out, nil
+}
+
+// liveRowsMask sets in out the rows of [0, length) that deleteMask leaves.
+func liveRowsMask(length int, deleteMask objectio.Bitmap, out *bitmap.Bitmap, mp *mpool.MPool) error {
+	if err := out.InitWithSize(int64(length), mp.Base()); err != nil {
+		return err
 	}
-	return rows
+	out.AddRange(0, uint64(length))
+	if !deleteMask.IsEmpty() {
+		out.AndNot(deleteMask.Bitmap())
+	}
+	return nil
 }
 
 func excludePhyAddrColumn(
@@ -1969,43 +2089,39 @@ func excludePhyAddrColumn(
 	return idxes, typs
 }
 
+// buildRowidColumn appends the rowids of the rows set in sels, or of every
+// row of the block when sels is nil.
 func buildRowidColumn(
 	info *objectio.BlockInfo,
 	vec *vector.Vector,
-	sels []int64,
+	sels *bitmap.Bitmap,
 	m *mpool.MPool,
 ) (err error) {
-	if len(sels) == 0 {
-		err = objectio.ConstructRowidColumnTo(
+	if sels == nil {
+		return objectio.ConstructRowidColumnTo(
 			vec,
 			&info.BlockID,
 			0,
 			info.MetaLocation().Rows(),
 			m,
 		)
-	} else {
-		err = objectio.ConstructRowidColumnToWithSels(
-			vec,
-			&info.BlockID,
-			sels,
-			m,
-		)
 	}
-	return
+	return objectio.ConstructRowidColumnToWithMask(vec, &info.BlockID, sels, m)
 }
 
 // This func load columns from storage of specified column indexes
-// No memory copy, the loaded data is directly stored in the cacheVectors
+// No memory copy, the loaded data is directly stored in cacheBat, whose vectors
+// are created here when it has too few
 // if `phyAddrColumnPos` >= 0, it means one of the columns is the physical address column,
 // which is not loaded from storage, but generated by the blockid and rowid. We should exclude it.
 // `release` is a function to release the pinned memory cache
 // Example 1:
 // colIndexes = [0, 1, 2, 3], phyAddrColumnPos = 2
 // 1) exclude the physical address column => [0, 1, 3]
-// 2) load columns [0, 1, 3] from storage into cacheVectors[0, 1, 2]
+// 2) load columns [0, 1, 3] from storage into cacheBat[0, 1, 2]
 // Example 2:
 // colIndexes = [0, 1, 2, 3], phyAddrColumnPos = -1
-// load columns [0, 1, 2, 3] from storage into cacheVectors[0, 1, 2, 3]
+// load columns [0, 1, 2, 3] from storage into cacheBat.Vecs[0, 1, 2, 3]
 func readBlockData(
 	ctx context.Context,
 	colIndexes []uint16,
@@ -2014,7 +2130,7 @@ func readBlockData(
 	info *objectio.BlockInfo,
 	ts types.TS,
 	policy fileservice.Policy,
-	cacheVectors containers.Vectors,
+	cacheBat *batch.Batch,
 	m *mpool.MPool,
 	fs fileservice.FileService,
 ) (
@@ -2022,13 +2138,14 @@ func readBlockData(
 	release func(),
 	err error,
 ) {
-	cacheVectors.Free(m)
+	cacheBat.FreeColumns(m)
+	ensureCacheVectors(cacheBat, len(colIndexes), info.IsAppendable())
 
 	idxes, typs := excludePhyAddrColumn(colIndexes, colTypes, phyAddrColumnPos)
 
 	readColumns := func(
 		cols []uint16,
-		cacheVectors2 containers.Vectors,
+		cacheBat2 *batch.Batch,
 	) (err2 error) {
 		if len(cols) == 0 && phyAddrColumnPos >= 0 {
 			// only read rowid column on non appendable block, return early
@@ -2037,14 +2154,14 @@ func readBlockData(
 		}
 
 		release, _, err2 = ioutil.LoadColumns(
-			ctx, cols, typs, fs, info.MetaLocation(), cacheVectors2, m, policy,
+			ctx, cols, typs, fs, info.MetaLocation(), cacheBat2, m, policy,
 		)
 		return
 	}
 
 	readABlkColumns := func(
 		cols []uint16,
-		cacheVectors2 containers.Vectors,
+		cacheBat2 *batch.Batch,
 	) (
 		deletes objectio.Bitmap,
 		err2 error,
@@ -2056,7 +2173,7 @@ func readBlockData(
 		typs = append(typs, objectio.TSType, types.T_bool.ToType())
 
 		if err2 = readColumns(
-			cols, cacheVectors2,
+			cols, cacheBat2,
 		); err2 != nil {
 			return
 		}
@@ -2064,8 +2181,8 @@ func readBlockData(
 		deletes = objectio.GetReusableBitmap()
 
 		t0 := time.Now()
-		abortVec := &cacheVectors2[len(cols)-1]
-		commits := vector.MustFixedColWithTypeCheck[types.TS](&cacheVectors2[len(cols)-2])
+		abortVec := cacheBat2.Vecs[len(cols)-1]
+		commits := vector.MustFixedColWithTypeCheck[types.TS](cacheBat2.Vecs[len(cols)-2])
 		var aborts []bool
 		if !abortVec.IsConstNull() {
 			aborts = vector.MustFixedColWithTypeCheck[bool](abortVec)
@@ -2086,67 +2203,118 @@ func readBlockData(
 	}
 
 	if info.IsAppendable() {
-		deleteMask, err = readABlkColumns(idxes, cacheVectors)
+		deleteMask, err = readABlkColumns(idxes, cacheBat)
 	} else {
-		err = readColumns(idxes, cacheVectors)
+		err = readColumns(idxes, cacheBat)
 	}
 
 	return
 }
 
+// ensureCacheVectors makes room in cacheBat, which holds no rows, for columns
+// columns and, of an appendable block, its two visibility columns. It keeps
+// the vectors cacheBat has.
+func ensureCacheVectors(cacheBat *batch.Batch, columns int, appendable bool) {
+	if appendable {
+		columns += 2
+	}
+	switch have := len(cacheBat.Vecs); {
+	case have >= columns:
+	case have == 0:
+		cacheBat.InitVectors(columns)
+	default:
+		var more batch.Batch
+		more.InitVectors(columns - have)
+		cacheBat.Vecs = append(cacheBat.Vecs, more.Vecs...)
+	}
+}
+
+// handleOrderByLimitOnSelectRows applies the limit or vector TopN to a
+// storage selection. The result is selectRows itself when the limit keeps
+// every row, or is set in out.
 func handleOrderByLimitOnSelectRows(
 	ctx context.Context,
-	selectRows []int64,
+	selectRows *bitmap.Bitmap,
 	orderByLimit *objectio.IndexReaderTopOp,
 	info *objectio.BlockInfo,
 	phyAddrColumnPos int,
-	cacheVectors containers.Vectors,
-) ([]int64, []float64, error) {
+	cacheBat *batch.Batch,
+	out *bitmap.Bitmap,
+	mp *mpool.MPool,
+) (*bitmap.Bitmap, []float64, error) {
 	if orderByLimit.OrderedLimit {
-		if info == nil || !info.IsSorted() || uint64(len(selectRows)) <= orderByLimit.Limit {
+		if info == nil || !info.IsSorted() || uint64(selectRows.Count()) <= orderByLimit.Limit {
 			return selectRows, nil, nil
 		}
-		limit := int(orderByLimit.Limit)
-		if orderByLimit.Desc {
-			return selectRows[len(selectRows)-limit:], nil, nil
+		if err := out.InitWith(selectRows, mp.Base()); err != nil {
+			return nil, nil, err
 		}
-		return selectRows[:limit], nil, nil
+		keepLimit(out, int(orderByLimit.Limit), orderByLimit.Desc)
+		return out, nil, nil
 	}
 
 	vecColPos := orderByLimit.ColPos
 	if phyAddrColumnPos >= 0 && vecColPos > int32(phyAddrColumnPos) {
 		vecColPos--
 	}
-	vecCol := &cacheVectors[vecColPos]
+	vecCol := cacheBat.Vecs[vecColPos]
 
-	return HandleOrderByLimitOnIVFFlatIndex(ctx, selectRows, vecCol, orderByLimit)
+	winners, dists, err := HandleOrderByLimitOnIVFFlatIndex(ctx, selectRows, vecCol, orderByLimit)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err = winnersMask(winners, vecCol.Length(), out, mp); err != nil {
+		return nil, nil, err
+	}
+	return out, dists, nil
 }
 
+// handleOrderByLimitOnLiveRows applies the limit or vector TopN to the rows
+// deleteMask leaves. The result is set in out.
 func handleOrderByLimitOnLiveRows(
 	ctx context.Context,
 	orderByLimit *objectio.IndexReaderTopOp,
 	info *objectio.BlockInfo,
 	phyAddrColumnPos int,
 	deleteMask objectio.Bitmap,
-	cacheVectors containers.Vectors,
-) ([]int64, []float64, error) {
+	cacheBat *batch.Batch,
+	out *bitmap.Bitmap,
+	mp *mpool.MPool,
+) (*bitmap.Bitmap, []float64, error) {
 	vecColPos := orderByLimit.ColPos
 	if phyAddrColumnPos >= 0 && vecColPos > int32(phyAddrColumnPos) {
 		vecColPos--
 	}
 	if orderByLimit.OrderedLimit {
 		rowCount := 0
-		if int(vecColPos) < len(cacheVectors) {
-			rowCount = cacheVectors[vecColPos].Length()
+		if int(vecColPos) < len(cacheBat.Vecs) {
+			rowCount = cacheBat.Vecs[vecColPos].Length()
 		} else if info != nil {
 			rowCount = int(info.MetaLocation().Rows())
 		}
-		return buildOrderedLiveRows(rowCount, deleteMask, orderByLimit, info != nil && info.IsSorted()), nil, nil
+		if err := buildOrderedLiveRows(
+			rowCount, deleteMask, orderByLimit, info != nil && info.IsSorted(), out, mp,
+		); err != nil {
+			return nil, nil, err
+		}
+		return out, nil, nil
 	}
 
-	vecCol := &cacheVectors[vecColPos]
-	selectRows := buildTopInputRows(vecCol.Length(), deleteMask)
-	return HandleOrderByLimitOnIVFFlatIndex(ctx, selectRows, vecCol, orderByLimit)
+	vecCol := cacheBat.Vecs[vecColPos]
+	var liveBuf bitmap.Bitmap
+	defer liveBuf.Free()
+	live, err := buildTopInputRows(vecCol.Length(), deleteMask, &liveBuf, mp)
+	if err != nil {
+		return nil, nil, err
+	}
+	winners, dists, err := HandleOrderByLimitOnIVFFlatIndex(ctx, live, vecCol, orderByLimit)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err = winnersMask(winners, vecCol.Length(), out, mp); err != nil {
+		return nil, nil, err
+	}
+	return out, dists, nil
 }
 
 func shouldFallbackOrderedLimitToFullBlockRead(
@@ -2156,65 +2324,36 @@ func shouldFallbackOrderedLimitToFullBlockRead(
 	return orderByLimit != nil && orderByLimit.OrderedLimit && (info == nil || !info.IsSorted())
 }
 
+// buildOrderedLiveRows sets in out the live rows of a block of rowCount rows
+// that an ordered limit reads: on a sorted block the first (or, descending,
+// the last) Limit live rows, else every live row.
 func buildOrderedLiveRows(
 	rowCount int,
 	deleteMask objectio.Bitmap,
 	orderByLimit *objectio.IndexReaderTopOp,
 	isSorted bool,
-) []int64 {
-	if rowCount <= 0 {
-		return nil
+	out *bitmap.Bitmap,
+	mp *mpool.MPool,
+) error {
+	if err := liveRowsMask(max(rowCount, 0), deleteMask, out, mp); err != nil {
+		return err
 	}
-	if !isSorted {
-		if deleteMask.IsEmpty() {
-			return buildContiguousRows(0, rowCount)
-		}
-		return buildTopInputRows(rowCount, deleteMask)
+	if isSorted && orderByLimit.Limit > 0 && orderByLimit.Limit < uint64(rowCount) {
+		keepLimit(out, int(orderByLimit.Limit), orderByLimit.Desc)
 	}
-	limit := rowCount
-	if orderByLimit.Limit > 0 && orderByLimit.Limit < uint64(rowCount) {
-		limit = int(orderByLimit.Limit)
-	}
-	if orderByLimit.Desc {
-		return buildOrderedLiveRowsDesc(rowCount, deleteMask, limit)
-	}
-	return buildOrderedLiveRowsAsc(rowCount, deleteMask, limit)
+	return nil
 }
 
-func buildOrderedLiveRowsAsc(rowCount int, deleteMask objectio.Bitmap, limit int) []int64 {
-	if deleteMask.IsEmpty() {
-		return buildContiguousRows(0, limit)
+// keepLimit keeps the first limit set rows of rows, or the last limit when
+// desc.
+func keepLimit(rows *bitmap.Bitmap, limit int, desc bool) {
+	if !desc {
+		rows.KeepFirstN(limit)
+		return
 	}
-	rows := make([]int64, 0, limit)
-	for i := 0; i < rowCount && len(rows) < limit; i++ {
-		if !deleteMask.Contains(uint64(i)) {
-			rows = append(rows, int64(i))
-		}
+	skip := rows.Count() - limit
+	itr := rows.IteratorValue()
+	for ; skip > 0 && itr.HasNext(); skip-- {
+		rows.Remove(itr.Next())
 	}
-	return rows
-}
-
-func buildOrderedLiveRowsDesc(rowCount int, deleteMask objectio.Bitmap, limit int) []int64 {
-	if deleteMask.IsEmpty() {
-		return buildContiguousRows(rowCount-limit, rowCount)
-	}
-	rows := make([]int64, 0, limit)
-	for i := rowCount - 1; i >= 0 && len(rows) < limit; i-- {
-		if !deleteMask.Contains(uint64(i)) {
-			rows = append(rows, int64(i))
-		}
-	}
-	slices.Reverse(rows)
-	return rows
-}
-
-func buildContiguousRows(start, end int) []int64 {
-	if end <= start {
-		return nil
-	}
-	rows := make([]int64, end-start)
-	for i := range rows {
-		rows[i] = int64(start + i)
-	}
-	return rows
 }

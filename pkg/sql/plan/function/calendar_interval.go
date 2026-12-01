@@ -112,6 +112,7 @@ func calendarIntervalOverloads() []overload {
 
 func calendarIntervalGetter(vec *vector.Vector) (func(uint64) (string, bool), error) {
 	scale := vec.GetType().Scale
+	// typeswitch:partial bf16/float16/float8/float4 intervals are cast to float32 by resetDateFunctionArgs
 	switch vec.GetType().Oid {
 	case types.T_char, types.T_varchar, types.T_text:
 		values := vector.GenerateFunctionStrParameter(vec)
@@ -171,7 +172,7 @@ func unsignedCalendarIntervalGetter[T interface {
 	return typedCalendarIntervalGetter(vec, 0, func(v T, _ int32) string { return strconv.FormatUint(uint64(v), 10) })
 }
 
-func ToCalendarInterval(ivecs []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+func ToCalendarInterval(ivecs []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
 	get, err := calendarIntervalGetter(ivecs[0])
 	if err != nil {
 		return err
@@ -180,12 +181,6 @@ func ToCalendarInterval(ivecs []*vector.Vector, result vector.FunctionResultWrap
 	units := vector.GenerateFunctionFixedTypeParameter[int64](ivecs[1])
 	rs := vector.MustFunctionResult[int64](result)
 	for i := uint64(0); i < uint64(length); i++ {
-		if selectList.IgnoreAllRow() || (!selectList.ShouldEvalAllRow() && selectList.Contains(i)) {
-			if err := rs.Append(0, true); err != nil {
-				return err
-			}
-			continue
-		}
 		text, null := get(i)
 		unit, unitNull := units.GetValue(i)
 		if null || unitNull {

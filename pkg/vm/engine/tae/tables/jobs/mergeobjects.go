@@ -79,7 +79,7 @@ type mergeObjectsTask struct {
 	num       uint16
 
 	arena      *objectio.WriteArena
-	tnDataBats []*containers.Batch // cached TN batch wrappers, one per merged object
+	tnDataBats []*batch.BatchWithDeletes // cached TN batch wrappers, one per merged object
 }
 
 func NewMergeObjectsTask(
@@ -114,7 +114,7 @@ func NewMergeObjectsTask(
 		isTombstone:      isTombstone,
 		nMergedBlk:       make([]int, len(mergedObjs)),
 		blkCnt:           make([]int, len(mergedObjs)),
-		tnDataBats:       make([]*containers.Batch, len(mergedObjs)),
+		tnDataBats:       make([]*batch.BatchWithDeletes, len(mergedObjs)),
 		targetObjSize:    targetObjSize,
 		createAt:         time.Now(),
 		segmentID:        objectio.NewSegmentid(),
@@ -219,7 +219,7 @@ func (task *mergeObjectsTask) GetSortKeyType() types.Type {
 // impl DisposableVecPool
 func (task *mergeObjectsTask) GetVector(typ *types.Type) (*vector.Vector, func()) {
 	v := task.rt.VectorPool.Transient.GetVector(typ)
-	return v.GetDownstreamVector(), v.Close
+	return v, func() { containers.ReleaseVector(v) }
 }
 
 func (task *mergeObjectsTask) GetMPool() *mpool.MPool {
@@ -236,7 +236,7 @@ func (task *mergeObjectsTask) LoadNextBatch(
 		return nil, nil, nil, mergesort.ErrNoMoreBlocks
 	}
 	var err error
-	var data *containers.Batch
+	var data *batch.BatchWithDeletes
 	var retBatch *batch.Batch
 
 	// Zero-copy mode: always get a fresh TN batch so vectors wrap
@@ -265,6 +265,7 @@ func (task *mergeObjectsTask) LoadNextBatch(
 
 	obj := task.mergedObjsHandle[objIdx]
 	ctx = fileservice.WithFileServicePolicy(ctx, fileservice.SkipAllCache)
+	ctx = tables.WithPreservePhysicalRows(ctx)
 	if task.isTombstone {
 		err = obj.Scan(
 			ctx,
@@ -290,15 +291,12 @@ func (task *mergeObjectsTask) LoadNextBatch(
 
 	if task.isTombstone {
 		mergeStartTS := task.txn.GetStartTS()
-		err = data.Vecs[0].Foreach(func(v any, isNull bool, row int) error {
+		err = containers.ForeachVectorWindow(data.Vecs[0], 0, data.Vecs[0].Length(), nil, func(v any, isNull bool, row int) error {
 			rowID := v.(types.Rowid)
 			objectID := rowID.BorrowObjectID()
 			obj, err := task.tableEntry.GetObjectByID(objectID, false)
 			if err != nil || canPruneTombstoneTarget(obj, mergeStartTS) {
-				if data.Deletes == nil {
-					data.Deletes = &nulls.Nulls{}
-				}
-				data.Deletes.Add(uint64(row))
+				data.Delete(row, common.MergeAllocator)
 				return nil
 			}
 			return nil
@@ -313,15 +311,15 @@ func (task *mergeObjectsTask) LoadNextBatch(
 	task.nMergedBlk[objIdx]++
 
 	if retBatch == nil {
-		retBatch = batch.New(task.attrs)
+		retBatch = batch.NewWithSize(len(task.attrs))
 	}
 	// Re-wire CN batch vectors to the new TN batch's downstream vectors.
 	for i, idx := range task.idxs {
 		if idx == objectio.SEQNUM_COMMITTS {
 			id := slices.Index(task.attrs, objectio.TombstoneAttr_CommitTs_Attr)
-			retBatch.Vecs[id] = data.Vecs[i].GetDownstreamVector()
+			retBatch.Vecs[id] = data.Vecs[i]
 		} else {
-			retBatch.Vecs[idx] = data.Vecs[i].GetDownstreamVector()
+			retBatch.Vecs[idx] = data.Vecs[i]
 		}
 	}
 
@@ -329,9 +327,9 @@ func (task *mergeObjectsTask) LoadNextBatch(
 	if task.tid == 2 && !task.isTombstone {
 		// reuse the rel_id column
 		logical_idx := slices.Index(task.attrs, pkgcatalog.SystemRelAttr_LogicalID)
-		if data.Vecs[logical_idx].GetDownstreamVector().IsConstNull() {
+		if data.Vecs[logical_idx].IsConstNull() {
 			tid_idx := slices.Index(task.attrs, pkgcatalog.SystemRelAttr_ID)
-			retBatch.Vecs[logical_idx] = data.Vecs[tid_idx].GetDownstreamVector()
+			retBatch.Vecs[logical_idx] = data.Vecs[tid_idx]
 			logutil.Info("LIDX-DEBUG vector sub", zap.Int("logical_id", data.Length()))
 		}
 	}
@@ -459,26 +457,23 @@ func (task *mergeObjectsTask) Execute(ctx context.Context) (err error) {
 				return
 			}
 			fs := task.rt.Fs
-			// for io task, dispatch by round robin, scope can be nil
-			task.rt.Scheduler.ScheduleScopedFn(
-				&tasks.Context{},
-				tasks.IOTask, nil,
-				func() error {
-					// TODO: variable as timeout
-					ctx, cancel := context.WithTimeoutCause(
-						context.Background(),
-						2*time.Minute,
-						moerr.CausePrepareRollback2,
-					)
-
-					defer cancel()
-					for _, obj := range task.commitEntry.CreatedObjs {
-						stat := objectio.ObjectStats(obj)
-						_ = fs.Delete(ctx, stat.ObjectName().String())
+			cleanup := func() error {
+				ctx, cancel := context.WithTimeoutCause(context.Background(), 2*time.Minute, moerr.CausePrepareRollback2)
+				defer cancel()
+				for _, obj := range task.commitEntry.CreatedObjs {
+					stat := objectio.ObjectStats(obj)
+					name := stat.ObjectName().String()
+					if deleteErr := fs.Delete(ctx, name); deleteErr != nil && !moerr.IsMoErrCode(deleteErr, moerr.ErrFileNotFound) {
+						logutil.Warnf("[MergeObjects] delete failed task output %s: %v", name, deleteErr)
 					}
-					return nil
-				},
-			)
+				}
+				return nil
+			}
+			// For IO tasks, dispatch by round robin; scope can be nil.
+			if _, scheduleErr := task.rt.Scheduler.ScheduleScopedFn(&tasks.Context{}, tasks.IOTask, nil, cleanup); scheduleErr != nil {
+				logutil.Warnf("[MergeObjects] schedule failed task output cleanup: %v", scheduleErr)
+				_ = cleanup()
+			}
 		}
 	}()
 	begin := time.Now()

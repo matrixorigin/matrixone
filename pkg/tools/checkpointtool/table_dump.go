@@ -114,17 +114,20 @@ type TableColumn struct {
 	Position         int    // SQL ordinal position
 	PhysicalPosition int    // physical/object column position
 	Unsigned         bool
-	NotNull          bool
-	Default          string
-	HasDefault       bool
-	OnUpdate         string
-	Generated        string
-	GeneratedStored  bool
-	Comment          string
-	ConstraintType   string
-	AutoIncrement    bool
-	ClusterBy        bool
-	EnumValues       string
+	// Zerofill is the SECOND numeric attribute bit of a DECIMAL column
+	// (catalog mask 3). It renders only with Unsigned and only on DECIMAL.
+	Zerofill        bool
+	NotNull         bool
+	Default         string
+	HasDefault      bool
+	OnUpdate        string
+	Generated       string
+	GeneratedStored bool
+	Comment         string
+	ConstraintType  string
+	AutoIncrement   bool
+	ClusterBy       bool
+	EnumValues      string
 }
 
 type TableUniqueKey struct {
@@ -502,10 +505,14 @@ func renderCreateTableDDLFullWithForeignKeysAndClusterBy(tableName string, cols 
 			sb.WriteString(sqlType)
 			// SET is stored as an unsigned integer in the catalog. Once the
 			// physical type has been restored to SET(...), the unsigned marker
-			// must not leak into the logical DDL.
+			// must not leak into the logical DDL. ZEROFILL is a DECIMAL-only
+			// bit of the same catalog mask and renders with UNSIGNED.
 			if col.Unsigned && !strings.Contains(strings.ToUpper(sqlType), "UNSIGNED") &&
 				!strings.HasPrefix(strings.ToUpper(sqlType), "SET(") {
 				sb.WriteString(" UNSIGNED")
+				if col.Zerofill && strings.HasPrefix(strings.ToUpper(sqlType), "DECIMAL") {
+					sb.WriteString(" ZEROFILL")
+				}
 			}
 		}
 		appendColumnDDLAttributes(&sb, col)
@@ -2891,54 +2898,21 @@ func appendCSVQuotedVecValue(w *bytes.Buffer, vec *vector.Vector, rowIdx int) {
 		appendEscapedSQLLoadString(w, types.DecodeJson(vec.GetBytesAt(rowIdx)).String(), '"')
 	case types.T_bit:
 		appendEscapedSQLLoadBytes(w, bitValueToLoadBytes(vector.MustFixedColWithTypeCheck[uint64](vec)[rowIdx], vec.GetType().Width), '"')
+	case types.T_array_float8, types.T_array_float4:
+		// the exact text, which LOAD rebuilds into the same cell
+		text, err := types.BlockScaledToJSON(vec.GetBytesAt(rowIdx))
+		if err != nil {
+			text = vecValueToString(vec, rowIdx)
+		}
+		appendEscapedSQLLoadString(w, text, '"')
 	default:
 		appendEscapedSQLLoadString(w, vecValueToString(vec, rowIdx), '"')
 	}
 }
 
 func appendCSVUnquotedVecValue(w *bytes.Buffer, typ types.Type, vec *vector.Vector, rowIdx int) {
-	switch vec.GetType().Oid {
-	case types.T_bool:
-		if vector.MustFixedColWithTypeCheck[bool](vec)[rowIdx] {
-			w.WriteString("true")
-		} else {
-			w.WriteString("false")
-		}
-	case types.T_int8:
-		appendCSVInt(w, int64(vector.MustFixedColWithTypeCheck[int8](vec)[rowIdx]))
-	case types.T_int16:
-		appendCSVInt(w, int64(vector.MustFixedColWithTypeCheck[int16](vec)[rowIdx]))
-	case types.T_int32:
-		appendCSVInt(w, int64(vector.MustFixedColWithTypeCheck[int32](vec)[rowIdx]))
-	case types.T_int64:
-		appendCSVInt(w, vector.MustFixedColWithTypeCheck[int64](vec)[rowIdx])
-	case types.T_uint8:
-		appendCSVUint(w, uint64(vector.MustFixedColWithTypeCheck[uint8](vec)[rowIdx]))
-	case types.T_uint16:
-		appendCSVUint(w, uint64(vector.MustFixedColWithTypeCheck[uint16](vec)[rowIdx]))
-	case types.T_uint32:
-		appendCSVUint(w, uint64(vector.MustFixedColWithTypeCheck[uint32](vec)[rowIdx]))
-	case types.T_uint64:
-		appendCSVUint(w, vector.MustFixedColWithTypeCheck[uint64](vec)[rowIdx])
-	case types.T_float32:
-		appendCSVFloat(w, float64(vector.MustFixedColWithTypeCheck[float32](vec)[rowIdx]), 32)
-	case types.T_float64:
-		appendCSVFloat(w, vector.MustFixedColWithTypeCheck[float64](vec)[rowIdx], 64)
-	case types.T_decimal64:
-		appendDecimal64(w, vector.MustFixedColWithTypeCheck[types.Decimal64](vec)[rowIdx], vec.GetType().Scale)
-	case types.T_decimal128:
-		appendDecimal128(w, vector.MustFixedColWithTypeCheck[types.Decimal128](vec)[rowIdx], vec.GetType().Scale)
-	case types.T_date:
-		appendDate(w, vector.MustFixedColWithTypeCheck[types.Date](vec)[rowIdx])
-	case types.T_time:
-		w.WriteString(vector.MustFixedColWithTypeCheck[types.Time](vec)[rowIdx].String2(vec.GetType().Scale))
-	case types.T_datetime:
-		w.WriteString(vector.MustFixedColWithTypeCheck[types.Datetime](vec)[rowIdx].String2(vec.GetType().Scale))
-	case types.T_timestamp:
-		w.WriteString(vector.MustFixedColWithTypeCheck[types.Timestamp](vec)[rowIdx].String2(time.Local, vec.GetType().Scale))
-	default:
-		w.WriteString(vecValueToString(vec, rowIdx))
-	}
+	var scratch [64]byte
+	w.Write(types.AppendValueText(scratch[:0], *vec.GetType(), vector.GetAny(vec, rowIdx, false), time.Local))
 }
 
 func appendEscapedSQLLoadString(w *bytes.Buffer, s string, enclosed byte) {
@@ -3013,32 +2987,6 @@ func bitValueToLoadBytes(value uint64, width int32) []byte {
 	return out
 }
 
-func appendDecimal64(w *bytes.Buffer, value types.Decimal64, scale int32) {
-	if value.Sign() {
-		w.WriteByte('-')
-		value = value.Minus()
-	}
-	v := uint64(value)
-	if scale <= 0 {
-		appendCSVUint(w, v)
-		return
-	}
-	pow := uint64(1)
-	for i := int32(0); i < scale; i++ {
-		pow *= 10
-	}
-	intPart := v / pow
-	fracPart := v % pow
-	appendCSVUint(w, intPart)
-	w.WriteByte('.')
-	var scratch [32]byte
-	frac := strconv.AppendUint(scratch[:0], fracPart, 10)
-	for i := len(frac); i < int(scale); i++ {
-		w.WriteByte('0')
-	}
-	w.Write(frac)
-}
-
 func appendDecimal128(w *bytes.Buffer, value types.Decimal128, scale int32) {
 	if value.Sign() {
 		w.WriteByte('-')
@@ -3076,15 +3024,6 @@ func appendDecimal128(w *bytes.Buffer, value types.Decimal128, scale int32) {
 		scratch[i] = '0'
 	}
 	w.Write(scratch[i:])
-}
-
-func appendDate(w *bytes.Buffer, value types.Date) {
-	year, month, day, _ := value.Calendar(true)
-	appendZeroPaddedInt(w, int64(year), 4)
-	w.WriteByte('-')
-	appendZeroPaddedInt(w, int64(month), 2)
-	w.WriteByte('-')
-	appendZeroPaddedInt(w, int64(day), 2)
 }
 
 func appendZeroPaddedInt(w *bytes.Buffer, value int64, width int) {
@@ -3147,6 +3086,7 @@ func shouldQuoteSQLLoadType(typ types.Type) bool {
 		types.T_binary, types.T_varbinary, types.T_datalink, types.T_json,
 		types.T_geometry, types.T_array_float32, types.T_array_float64,
 		types.T_array_bf16, types.T_array_float16, types.T_array_int8, types.T_array_uint8,
+		types.T_array_float8, types.T_array_float4,
 		types.T_bit:
 		return true
 	default:
@@ -3951,7 +3891,9 @@ func buildColumnsFromMoColumnsRowsAt(
 			col.ConstraintType = row[constraintCol]
 		}
 		if unsignedCol >= 0 && unsignedCol < len(row) {
-			col.Unsigned = isTruthyCatalogValue(row[unsignedCol])
+			mask := catalogNumericAttributeMask(row[unsignedCol])
+			col.Unsigned = mask&types.NumericAttributeUnsigned != 0
+			col.Zerofill = mask&types.NumericAttributeZerofill != 0
 		}
 		if autoIncrementCol >= 0 && autoIncrementCol < len(row) {
 			col.AutoIncrement = isTruthyCatalogValue(row[autoIncrementCol])
@@ -5194,6 +5136,24 @@ func quoteDDLString(s string) string {
 
 func isTruthyCatalogValue(s string) bool {
 	return s == "1" || strings.EqualFold(s, "true")
+}
+
+// catalogNumericAttributeMask reads mo_columns.att_is_unsigned. The column is
+// a legacy boolean for unsigned integers and carries the UNSIGNED(bit
+// 0)/ZEROFILL(bit 1) mask (1 or 3 after authoring normalization) for DECIMAL
+// columns. Values outside 0..3 degrade to the legacy boolean read so
+// pre-change and manual rows keep their rendering byte-identically.
+func catalogNumericAttributeMask(s string) uint32 {
+	if n, err := strconv.ParseInt(strings.TrimSpace(s), 10, 8); err == nil {
+		if n >= 0 && n <= int64(types.NumericAttributeZerofillMask) {
+			return uint32(n)
+		}
+		return 0
+	}
+	if isTruthyCatalogValue(s) {
+		return types.NumericAttributeUnsigned
+	}
+	return 0
 }
 
 // buildCreateTableFromMoColumns reconstructs a CREATE TABLE DDL from mo_columns data.

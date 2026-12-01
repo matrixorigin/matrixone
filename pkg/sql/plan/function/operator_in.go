@@ -17,6 +17,8 @@ package function
 import (
 	"bytes"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -154,7 +156,7 @@ func (op *opOperatorStrIn) containsKey(value []byte) bool {
 	return ok
 }
 
-func (op *opOperatorFixedIn[T]) operatorIn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func (op *opOperatorFixedIn[T]) operatorIn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	if !op.ready {
 		op.init(parameters[1])
 	}
@@ -183,7 +185,7 @@ func (op *opOperatorFixedIn[T]) operatorIn(parameters []*vector.Vector, result v
 	return nil
 }
 
-func (op *opOperatorFixedIn[T]) operatorNotIn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func (op *opOperatorFixedIn[T]) operatorNotIn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	if !op.ready {
 		op.init(parameters[1])
 	}
@@ -212,12 +214,13 @@ func (op *opOperatorFixedIn[T]) operatorNotIn(parameters []*vector.Vector, resul
 	return nil
 }
 
-func (op *opOperatorStrIn) operatorIn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func (op *opOperatorStrIn) operatorIn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	if !op.ready {
 		op.init(parameters[0], parameters[1])
 	}
 
-	p := vector.GenerateFunctionStrParameter(parameters[0])
+	result.UseOptFunctionParamFrame(1)
+	p := vector.OptGetBytesParamFromWrapper(result, 0, parameters[0])
 	rs := vector.MustFunctionResult[bool](result)
 	for i := uint64(0); i < uint64(length); i++ {
 		v, null := p.GetStrValue(i)
@@ -241,12 +244,13 @@ func (op *opOperatorStrIn) operatorIn(parameters []*vector.Vector, result vector
 	return nil
 }
 
-func (op *opOperatorStrIn) operatorNotIn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func (op *opOperatorStrIn) operatorNotIn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	if !op.ready {
 		op.init(parameters[0], parameters[1])
 	}
 
-	p := vector.GenerateFunctionStrParameter(parameters[0])
+	result.UseOptFunctionParamFrame(1)
+	p := vector.OptGetBytesParamFromWrapper(result, 0, parameters[0])
 	rs := vector.MustFunctionResult[bool](result)
 	for i := uint64(0); i < uint64(length); i++ {
 		v, null := p.GetStrValue(i)
@@ -264,6 +268,144 @@ func (op *opOperatorStrIn) operatorNotIn(parameters []*vector.Vector, result vec
 			}
 			if err := rs.Append(!ok, false); err != nil {
 				return err
+			}
+		}
+	}
+	return nil
+}
+
+// A sorted integer list can use a bounded exact bitmap. The embedded operator
+// remains the owner of readiness and fallback map construction.
+type opOperatorIntegerIn[T constraints.Integer] struct {
+	opOperatorFixedIn[T]
+	lower uint64
+	bits  *bitmap.Bitmap
+}
+
+func newOpOperatorIntegerIn[T constraints.Integer]() *opOperatorIntegerIn[T] {
+	return new(opOperatorIntegerIn[T])
+}
+
+// free releases the bitmap; it is the overload's free hook.
+func (op *opOperatorIntegerIn[T]) free() error {
+	if op.bits != nil {
+		op.bits.Free()
+		op.bits = nil
+	}
+	return nil
+}
+
+// newIntegerInWithFree registers op's IN or NOT IN with its free hook.
+func newIntegerInWithFree[T constraints.Integer](negate bool) (
+	executeLogicOfOverload, executeResetOfOverload, executeFreeOfOverload, executeRetainedBytesOfOverload,
+) {
+	op := newOpOperatorIntegerIn[T]()
+	if negate {
+		return op.operatorNotIn, nil, op.free, nil
+	}
+	return op.operatorIn, nil, op.free, nil
+}
+
+// initBitmap builds the bitmap from mp, or reports false to use the map.
+func (op *opOperatorIntegerIn[T]) initBitmap(tuple *vector.Vector, mp *mpool.MPool) bool {
+	const maxBitmapBits = 64 * 1024 * 8
+	if tuple.IsConst() || tuple.Length() < 16 || !tuple.GetSorted() || tuple.GetNulls().Any() {
+		return false
+	}
+	values := vector.MustFixedColWithTypeCheck[T](tuple)
+	lower := uint64(values[0])
+	span := uint64(values[len(values)-1]) - lower
+	// Subtract in the unsigned domain before adding one, including signed
+	// endpoints. Reject huge spans before length arithmetic or allocation.
+	// Rounded storage must also fit one uint64 word per input value.
+	if span >= maxBitmapBits || span/64 >= uint64(len(values)) {
+		return false
+	}
+	bits := new(bitmap.Bitmap)
+	if bits.InitWithSize(int64(span)+1, mp) != nil {
+		// Without the bitmap the operator falls back to the map.
+		return false
+	}
+	op.lower = lower
+	op.bits = bits
+	for _, v := range values {
+		op.bits.Add(uint64(v) - lower)
+	}
+	op.ready = true
+	return true
+}
+
+func (op *opOperatorIntegerIn[T]) operatorIn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	return op.eval(parameters, result, proc, length, false)
+}
+
+func (op *opOperatorIntegerIn[T]) operatorNotIn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	return op.eval(parameters, result, proc, length, true)
+}
+
+func (op *opOperatorIntegerIn[T]) eval(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, negate bool) error {
+	if !op.ready && !op.initBitmap(parameters[1], proc.Mp()) {
+		op.init(parameters[1])
+	}
+	probe := parameters[0]
+	rs := result.GetResultVector()
+	resultNulls := rs.GetNulls()
+	if probe.IsConstNull() {
+		resultNulls.AddRange(0, uint64(length))
+		return nil
+	}
+	values := vector.MustFixedColWithTypeCheck[T](probe)
+	output := vector.MustFixedColWithTypeCheck[bool](rs)[:length]
+	if probe.IsConst() {
+		var found bool
+		if op.bits != nil {
+			found = op.bits.Contains(uint64(values[0]) - op.lower)
+		} else {
+			_, found = op.mp[values[0]]
+		}
+		if !found && op.hasNull {
+			resultNulls.AddRange(0, uint64(length))
+		} else {
+			for i := range output {
+				output[i] = found != negate
+			}
+		}
+		return nil
+	}
+	// Nullable probes must skip membership work for NULL rows: a sparse map
+	// lookup can cost more than the entire NULL-result path.
+	probeNulls := probe.GetNulls()
+	if probeNulls.Any() {
+		for i, v := range values[:length] {
+			if probeNulls.Contains(uint64(i)) {
+				resultNulls.Add(uint64(i))
+				continue
+			}
+			var found bool
+			if op.bits != nil {
+				found = op.bits.Contains(uint64(v) - op.lower)
+			} else {
+				_, found = op.mp[v]
+			}
+			output[i] = found != negate
+			if !found && op.hasNull {
+				resultNulls.Add(uint64(i))
+			}
+		}
+		return nil
+	}
+	// Keep representation and vector-shape decisions outside the hot loop.
+	// PreExtendAndReset owns result allocation and length, as for comparisons.
+	if op.bits != nil {
+		for i, v := range values[:length] {
+			output[i] = op.bits.Contains(uint64(v)-op.lower) != negate
+		}
+	} else {
+		for i, v := range values[:length] {
+			_, found := op.mp[v]
+			output[i] = found != negate
+			if !found && op.hasNull {
+				resultNulls.Add(uint64(i))
 			}
 		}
 	}

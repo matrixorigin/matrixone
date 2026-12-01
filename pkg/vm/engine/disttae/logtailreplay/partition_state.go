@@ -43,7 +43,6 @@ import (
 	metricv2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 const (
@@ -77,7 +76,13 @@ type PartitionState struct {
 	dataObjectsNameIndex      *btree.BTreeG[objectio.ObjectEntry]
 	tombstoneObjectsNameIndex *btree.BTreeG[objectio.ObjectEntry]
 
-	rowPrimaryKeyIndex       *btree.BTreeG[*PrimaryIndexEntry]
+	rowPrimaryKeyIndex *btree.BTreeG[*PrimaryIndexEntry]
+	rowClusterIndex    *btree.BTreeG[*PrimaryIndexEntry]
+
+	// The optional index is Fresh (zero key), Active, or permanently Disabled.
+	// A disabled mutable copy drops its tree; published snapshots stay intact.
+	clusterKey               readutil.ClusterKeyDescriptor
+	clusterIndexDisabled     bool
 	inMemTombstoneRowIdIndex *btree.BTreeG[*PrimaryIndexEntry]
 
 	dataObjectTSIndex       *btree.BTreeG[ObjectIndexByTSEntry]
@@ -332,22 +337,23 @@ func forEachVisibleCommitTS(
 	}
 	cols := []uint16{objectio.SEQNUM_COMMITTS, objectio.SEQNUM_ABORT}
 	typs := []types.Type{types.T_TS.ToType(), types.T_bool.ToType()}
-	cacheVectors := containers.NewVectors(len(cols))
+	var cacheBat batch.Batch
+	cacheBat.InitVectors(len(cols))
 	var loadErr error
 	objectio.ForeachBlkInObjStatsList(true, nil,
 		func(blk objectio.BlockInfo, _ objectio.BlockObject) bool {
 			_, release, _, err := ioutil.LoadColumnsData(
-				ctx, cols, typs, fs, blk.MetaLocation(), cacheVectors, mp, fileservice.Policy(0))
+				ctx, cols, typs, fs, blk.MetaLocation(), &cacheBat, mp, fileservice.Policy(0))
 			if err != nil {
 				loadErr = err
 				return false
 			}
 			defer release()
-			if cacheVectors[0].Length() == 0 {
+			if cacheBat.RowCount() == 0 {
 				return true
 			}
-			commitTSCol := vector.MustFixedColWithTypeCheck[types.TS](&cacheVectors[0])
-			abortColumn, err := ioutil.ValidateTombstoneAbortColumn(len(commitTSCol), &cacheVectors[1])
+			commitTSCol := vector.MustFixedColWithTypeCheck[types.TS](cacheBat.Vecs[0])
+			abortColumn, err := ioutil.ValidateTombstoneAbortColumn(len(commitTSCol), cacheBat.Vecs[1])
 			if err != nil {
 				loadErr = err
 				return false
@@ -392,7 +398,7 @@ func (p *PartitionState) GetEnd() types.TS {
 }
 
 func (p *PartitionState) LogEntry(entry *api.Entry, msg string) {
-	data, _ := batch.ProtoBatchToBatch(entry.Bat)
+	data, _ := batch.ViewBinary(entry.Bat.Bytes())
 	logutil.Info(
 		msg,
 		zap.String("table-name", entry.TableName),
@@ -444,6 +450,8 @@ func (p *PartitionState) handleDataObjectEntry(
 	fs fileservice.FileService,
 	objEntry objectio.ObjectEntry,
 ) (err error) {
+	var clusterPacker types.Packer
+	defer clusterPacker.Close()
 	commitTS := objEntry.CreateTime
 	if !objEntry.DeleteTime.IsEmpty() {
 		commitTS = objEntry.DeleteTime
@@ -529,13 +537,7 @@ func (p *PartitionState) handleDataObjectEntry(
 				p.rows.Delete(entry)
 
 				// delete the row's primary index
-				if len(entry.PrimaryIndexBytes) > 0 {
-					p.rowPrimaryKeyIndex.Delete(&PrimaryIndexEntry{
-						Bytes:      entry.PrimaryIndexBytes,
-						RowEntryID: entry.ID,
-						Time:       entry.Time,
-					})
-				}
+				p.deleteRowIndexes(entry, &clusterPacker)
 				numDeleted++
 			}
 
@@ -570,6 +572,8 @@ func (p *PartitionState) handleTombstoneObjectEntry(
 	fs fileservice.FileService,
 	objEntry objectio.ObjectEntry,
 ) (err error) {
+	var clusterPacker types.Packer
+	defer clusterPacker.Close()
 	commitTS := objEntry.CreateTime
 	if !objEntry.DeleteTime.IsEmpty() {
 		commitTS = objEntry.DeleteTime
@@ -642,13 +646,7 @@ func (p *PartitionState) handleTombstoneObjectEntry(
 
 			p.rows.Delete(deletedRow)
 			p.inMemTombstoneRowIdIndex.Delete(tbIter.Item())
-			if len(deletedRow.PrimaryIndexBytes) > 0 {
-				p.rowPrimaryKeyIndex.Delete(&PrimaryIndexEntry{
-					Bytes:      deletedRow.PrimaryIndexBytes,
-					RowEntryID: deletedRow.ID,
-					Time:       deletedRow.Time,
-				})
-			}
+			p.deleteRowIndexes(deletedRow, &clusterPacker)
 		}
 	}
 
@@ -656,6 +654,9 @@ func (p *PartitionState) handleTombstoneObjectEntry(
 
 	return
 }
+
+// HandleLogtailEntry consumes a received entry. Its decoded buffers must be
+// immutable: partition snapshots can retain row data after this call returns.
 func (p *PartitionState) HandleLogtailEntry(
 	ctx context.Context,
 	fs fileservice.FileService,
@@ -663,6 +664,7 @@ func (p *PartitionState) HandleLogtailEntry(
 	primarySeqnum int,
 	packer *types.Packer,
 	pool *mpool.MPool,
+	keys ...*readutil.ClusterKeyDescriptor,
 ) {
 	switch entry.EntryType {
 	case api.Entry_Insert:
@@ -680,14 +682,18 @@ func (p *PartitionState) HandleLogtailEntry(
 			if ok, _ := objectio.PartitionStateInjected(entry.DatabaseName, entry.TableName); ok {
 				p.LogEntry(entry, "INJECT-TRACE-PS-MEM-INS")
 			}
-			p.HandleRowsInsert(ctx, entry.Bat, primarySeqnum, packer, pool)
+			// Insert replay keeps only an owned copy of the user columns, so
+			// it reads the bytes in place.
+			p.HandleRowsInsert(ctx, entry.Bat.Bytes(), entry.Attrs, primarySeqnum, packer, pool, keys...)
 		}
 
 	case api.Entry_Delete:
 		if ok, _ := objectio.PartitionStateInjected(entry.DatabaseName, entry.TableName); ok {
 			p.LogEntry(entry, "INJECT-TRACE-PS-MEM-DEL")
 		}
-		p.HandleRowsDelete(ctx, entry.Bat, packer, pool)
+		// Delete replay keeps only an owned copy of the primary key, so it
+		// reads the bytes in place.
+		p.HandleRowsDelete(ctx, entry.Bat.Bytes(), packer, pool)
 	case api.Entry_DataObject:
 		if ok, _ := objectio.PartitionStateInjected(entry.DatabaseName, entry.TableName); ok {
 			p.LogEntry(entry, "INJECT-TRACE-PS-OBJ-INS")
@@ -708,27 +714,18 @@ func (p *PartitionState) HandleDataObjectList(
 	ee *api.Entry,
 	fs fileservice.FileService,
 	pool *mpool.MPool) {
+	var clusterPacker types.Packer
+	defer clusterPacker.Close()
 
 	var numDeleted, blockDeleted int64
 
-	statsVec := mustVectorFromProto(ee.Bat.Vecs[2])
-	defer statsVec.Free(pool)
-
-	vec := mustVectorFromProto(ee.Bat.Vecs[5])
-	defer vec.Free(pool)
-	createTSCol := vector.MustFixedColWithTypeCheck[types.TS](vec)
-
-	vec = mustVectorFromProto(ee.Bat.Vecs[6])
-	defer vec.Free(pool)
-	deleteTSCol := vector.MustFixedColWithTypeCheck[types.TS](vec)
-
-	vec = mustVectorFromProto(ee.Bat.Vecs[7])
-	defer vec.Free(pool)
-	startTSCol := vector.MustFixedColWithTypeCheck[types.TS](vec)
-
-	vec = mustVectorFromProto(ee.Bat.Vecs[9])
-	defer vec.Free(pool)
-	commitTSCol := vector.MustFixedColWithTypeCheck[types.TS](vec)
+	objBat := viewObjectList(ee.Bat.Bytes())
+	defer releaseObjectList(objBat)
+	statsVec := objBat.Vecs[2]
+	createTSCol := vector.MustFixedColWithTypeCheck[types.TS](objBat.Vecs[5])
+	deleteTSCol := vector.MustFixedColWithTypeCheck[types.TS](objBat.Vecs[6])
+	startTSCol := vector.MustFixedColWithTypeCheck[types.TS](objBat.Vecs[7])
+	commitTSCol := vector.MustFixedColWithTypeCheck[types.TS](objBat.Vecs[9])
 
 	for idx := 0; idx < statsVec.Length(); idx++ {
 		if t := commitTSCol[idx]; t.GT(&p.lastFlushTimestamp) {
@@ -804,13 +801,7 @@ func (p *PartitionState) HandleDataObjectList(
 					}
 					if entry.Time.LE(&trunctPoint) {
 						p.rows.Delete(entry)
-						if len(entry.PrimaryIndexBytes) > 0 {
-							p.rowPrimaryKeyIndex.Delete(&PrimaryIndexEntry{
-								Bytes:      entry.PrimaryIndexBytes,
-								RowEntryID: entry.ID,
-								Time:       entry.Time,
-							})
-						}
+						p.deleteRowIndexes(entry, &clusterPacker)
 						numDeleted++
 						blockDeleted++
 					}
@@ -836,25 +827,16 @@ func (p *PartitionState) HandleTombstoneObjectList(
 	ee *api.Entry,
 	fs fileservice.FileService,
 	pool *mpool.MPool) {
+	var clusterPacker types.Packer
+	defer clusterPacker.Close()
 
-	statsVec := mustVectorFromProto(ee.Bat.Vecs[2])
-	defer statsVec.Free(pool)
-
-	vec := mustVectorFromProto(ee.Bat.Vecs[5])
-	defer vec.Free(pool)
-	createTSCol := vector.MustFixedColWithTypeCheck[types.TS](vec)
-
-	vec = mustVectorFromProto(ee.Bat.Vecs[6])
-	defer vec.Free(pool)
-	deleteTSCol := vector.MustFixedColWithTypeCheck[types.TS](vec)
-
-	vec = mustVectorFromProto(ee.Bat.Vecs[7])
-	defer vec.Free(pool)
-	startTSCol := vector.MustFixedColWithTypeCheck[types.TS](vec)
-
-	vec = mustVectorFromProto(ee.Bat.Vecs[9])
-	defer vec.Free(pool)
-	commitTSCol := vector.MustFixedColWithTypeCheck[types.TS](vec)
+	objBat := viewObjectList(ee.Bat.Bytes())
+	defer releaseObjectList(objBat)
+	statsVec := objBat.Vecs[2]
+	createTSCol := vector.MustFixedColWithTypeCheck[types.TS](objBat.Vecs[5])
+	deleteTSCol := vector.MustFixedColWithTypeCheck[types.TS](objBat.Vecs[6])
+	startTSCol := vector.MustFixedColWithTypeCheck[types.TS](objBat.Vecs[7])
+	commitTSCol := vector.MustFixedColWithTypeCheck[types.TS](objBat.Vecs[9])
 
 	var tbIter = p.inMemTombstoneRowIdIndex.Copy().Iter()
 	defer tbIter.Release()
@@ -929,13 +911,7 @@ func (p *PartitionState) HandleTombstoneObjectList(
 
 			p.rows.Delete(deletedRow)
 			p.inMemTombstoneRowIdIndex.Delete(tbIter.Item())
-			if len(deletedRow.PrimaryIndexBytes) > 0 {
-				p.rowPrimaryKeyIndex.Delete(&PrimaryIndexEntry{
-					Bytes:      deletedRow.PrimaryIndexBytes,
-					RowEntryID: deletedRow.ID,
-					Time:       deletedRow.Time,
-				})
-			}
+			p.deleteRowIndexes(deletedRow, &clusterPacker)
 		}
 
 		p.prefetchObject(fs, objEntry)
@@ -945,32 +921,33 @@ func (p *PartitionState) HandleTombstoneObjectList(
 	})
 }
 
+// HandleRowsDelete replays an encoded batch of deleted rows. It reads input
+// only during the call: the rows keep their own copy of the primary key,
+// the one column they retain, so input — and the row ids and timestamps it
+// also holds — can be reused or collected afterwards.
 func (p *PartitionState) HandleRowsDelete(
 	ctx context.Context,
-	input *api.Batch,
+	input []byte,
 	packer *types.Packer,
 	_ *mpool.MPool,
 ) {
 	ctx, task := trace.NewTask(ctx, "PartitionState.HandleRowsDelete")
 	defer task.End()
 
-	batch, err := batch.ProtoBatchToBatch(input)
-	if err != nil {
-		panic(err)
-	}
-	rowIDVector := vector.MustFixedColWithTypeCheck[types.Rowid](batch.Vecs[0])
-	timeVector := vector.MustFixedColWithTypeCheck[types.TS](batch.Vecs[1])
-	tbRowIdVector := vector.MustFixedColWithTypeCheck[types.Rowid](batch.Vecs[3])
+	sourceBatch := mustViewEntryBatch(input)
+	rowIDVector := vector.MustFixedColWithTypeCheck[types.Rowid](sourceBatch.Vecs[0])
+	timeVector := vector.MustFixedColWithTypeCheck[types.TS](sourceBatch.Vecs[1])
+	tbRowIdVector := vector.MustFixedColWithTypeCheck[types.Rowid](sourceBatch.Vecs[3])
+	replayed := &ReplayBatch{Batch: sourceBatch}
 
 	var primaryKeys [][]byte
-	if len(input.Vecs) > 2 {
+	if len(sourceBatch.Vecs) > 2 {
 		// has primary key
 		primaryKeys = readutil.EncodePrimaryKeyVector(
-			batch.Vecs[2],
+			sourceBatch.Vecs[2],
 			packer,
 		)
 	}
-
 	numDeletes := int64(0)
 	for i, rowID := range rowIDVector {
 		blockID := rowID.CloneBlockID()
@@ -980,10 +957,19 @@ func (p *PartitionState) HandleRowsDelete(
 			Time:    timeVector[i],
 		}
 		entry, ok := p.rows.Get(pivot)
+		if ok {
+			copy := *entry
+			entry = &copy
+		}
 		if !ok {
 			entry = pivot
 			entry.ID = atomic.AddInt64(&nextRowEntryID, 1)
 			numDeletes++
+		}
+		// An insert and its delete can share the physical version identity.
+		// Release the insertion's index ownership before replacing its batch.
+		if ok && !entry.Deleted && p.rowClusterIndex != nil {
+			p.deleteRowIndexes(entry, packer)
 		}
 
 		entry.Deleted = true
@@ -991,7 +977,7 @@ func (p *PartitionState) HandleRowsDelete(
 			entry.PrimaryIndexBytes = primaryKeys[i]
 		}
 		if !p.noData {
-			entry.Batch = batch
+			entry.Batch = replayed
 			entry.Offset = int64(i)
 		}
 		p.rows.Set(entry)
@@ -1024,33 +1010,51 @@ func (p *PartitionState) HandleRowsDelete(
 
 		p.inMemTombstoneRowIdIndex.Set(&index)
 	}
+	if !p.noData {
+		// No reader can observe this mutable replay state until the handler
+		// returns. The rows keep a batch of the primary key alone, in bytes
+		// of its own: a view would pin the whole encoding it came from.
+		kept := batch.NewWithSize(1)
+		kept.Vecs[0] = ownReplayVector(sourceBatch.Vecs[2])
+		kept.SetRowCount(sourceBatch.RowCount())
+		replayed.Batch = kept
+	}
 
 	perfcounter.Update(ctx, func(c *perfcounter.CounterSet) {
 	})
 }
 
+// HandleRowsInsert replays an encoded batch of inserted rows whose columns
+// attrs names. It reads input only during the call: the rows keep a copy of
+// the user columns in bytes of their own.
 func (p *PartitionState) HandleRowsInsert(
 	ctx context.Context,
-	input *api.Batch,
+	input []byte,
+	attrs []string,
 	primarySeqnum int,
 	packer *types.Packer,
 	_ *mpool.MPool,
+	keys ...*readutil.ClusterKeyDescriptor,
 ) (
 	primaryKeys [][]byte,
 ) {
 	ctx, task := trace.NewTask(ctx, "PartitionState.HandleRowsInsert")
 	defer task.End()
 
-	batch, err := batch.ProtoBatchToBatch(input)
-	if err != nil {
-		panic(err)
+	// Snapshots share RowEntry batches. Their immutable payload must follow
+	// Go reachability: removing a row is not a last-owner notification.
+	sourceBatch := mustViewEntryBatch(input)
+	rowIDVector := vector.MustFixedColWithTypeCheck[types.Rowid](sourceBatch.Vecs[0])
+	timeVector := vector.MustFixedColWithTypeCheck[types.TS](sourceBatch.Vecs[1])
+	var replayed *ReplayBatch
+	if !p.noData {
+		replayed = &ReplayBatch{Batch: ownReplayRows(sourceBatch), Attrs: attrs}
 	}
-	rowIDVector := vector.MustFixedColWithTypeCheck[types.Rowid](batch.Vecs[0])
-	timeVector := vector.MustFixedColWithTypeCheck[types.TS](batch.Vecs[1])
 	primaryKeys = readutil.EncodePrimaryKeyVector(
-		batch.Vecs[2+primarySeqnum],
+		sourceBatch.Vecs[2+primarySeqnum],
 		packer,
 	)
+	clusterKeys := p.encodeClusterKeys(sourceBatch, attrs, packer, keys)
 
 	var numInserted int64
 	for i, rowID := range rowIDVector {
@@ -1061,6 +1065,10 @@ func (p *PartitionState) HandleRowsInsert(
 			Time:    timeVector[i],
 		}
 		entry, ok := p.rows.Get(pivot)
+		if ok {
+			copy := *entry
+			entry = &copy
+		}
 		if !ok {
 			entry = pivot
 			entry.ID = atomic.AddInt64(&nextRowEntryID, 1)
@@ -1068,7 +1076,7 @@ func (p *PartitionState) HandleRowsInsert(
 		}
 
 		if !p.noData {
-			entry.Batch = batch
+			entry.Batch = replayed
 			entry.Offset = int64(i)
 		}
 		entry.PrimaryIndexBytes = primaryKeys[i]
@@ -1085,15 +1093,123 @@ func (p *PartitionState) HandleRowsInsert(
 			}
 			p.rowPrimaryKeyIndex.Set(pe)
 		}
-	}
 
+		if clusterKeys != nil && !entry.Deleted {
+			pe := &PrimaryIndexEntry{
+				Bytes:      clusterKeys[i],
+				RowEntryID: entry.ID,
+				BlockID:    blockID,
+				RowID:      rowID,
+				Time:       entry.Time,
+				Deleted:    entry.Deleted,
+			}
+			p.rowClusterIndex.Set(pe)
+		}
+	}
 	perfcounter.Update(ctx, func(c *perfcounter.CounterSet) {
 	})
 
 	return
 }
 
+// WantsClusterKeyMetadata is read from a published state at dispatch time.
+func (p *PartitionState) WantsClusterKeyMetadata() bool {
+	return !p.noData && !p.clusterIndexDisabled
+}
+
+func (p *PartitionState) disableClusterIndex() {
+	p.clusterIndexDisabled = true
+	p.clusterKey = readutil.ClusterKeyDescriptor{}
+	p.rowClusterIndex = nil
+}
+
+// encodeClusterKeys encodes the cluster-key column of bat, whose columns attrs
+// names.
+func (p *PartitionState) encodeClusterKeys(bat *batch.Batch, attrs []string, packer *types.Packer, keys []*readutil.ClusterKeyDescriptor) [][]byte {
+	if p.clusterIndexDisabled || p.noData {
+		return nil
+	}
+	if len(bat.Vecs) == 0 || bat.Vecs[0].Length() == 0 {
+		return nil
+	}
+	if len(keys) != 1 || keys[0] == nil {
+		p.disableClusterIndex()
+		return nil
+	}
+	key := *keys[0]
+	if key.TableID != p.tid || key.Name == "" || key.Through.IsEmpty() ||
+		(p.clusterKey.Name != "" && !p.clusterKey.SameSchema(key)) {
+		p.disableClusterIndex()
+		return nil
+	}
+	pos := int(key.Seqnum) + 2
+	if pos < 2 || pos >= len(attrs) || pos >= len(bat.Vecs) ||
+		attrs[pos] != key.Name || bat.Vecs[pos] == nil ||
+		bat.Vecs[pos].GetType().Oid != types.T_varchar ||
+		bat.Vecs[pos].Length() != bat.Vecs[0].Length() || (bat.Vecs[pos].IsConstNull() || bat.Vecs[pos].GetNulls().Any()) {
+		p.disableClusterIndex()
+		return nil
+	}
+	matches := 0
+	for _, name := range attrs {
+		if name == key.Name {
+			matches++
+		}
+	}
+	if matches != 1 {
+		p.disableClusterIndex()
+		return nil
+	}
+	for _, ts := range vector.MustFixedColWithTypeCheck[types.TS](bat.Vecs[1]) {
+		if ts.LT(&key.Effective) || ts.GT(&key.Through) {
+			p.disableClusterIndex()
+			return nil
+		}
+	}
+	// Eligibility is complete before any payload encoding or index allocation.
+	encoded := readutil.EncodePrimaryKeyVector(bat.Vecs[pos], packer)
+	if p.rowClusterIndex == nil {
+		p.rowClusterIndex = btree.NewBTreeGOptions((*PrimaryIndexEntry).Less, btree.Options{Degree: 32, NoLocks: true})
+	}
+	p.clusterKey = key
+	return encoded
+}
+
+// deleteRowIndexes removes a row version's primary-key and cluster-key index
+// entries. It is the single removal path shared by every physical
+// row-removal site (appendable-object GC), so the two indexes cannot drift
+// apart.
+func (p *PartitionState) deleteRowIndexes(entry *RowEntry, packer *types.Packer) {
+	if len(entry.PrimaryIndexBytes) > 0 {
+		p.rowPrimaryKeyIndex.Delete(&PrimaryIndexEntry{
+			Bytes:      entry.PrimaryIndexBytes,
+			RowEntryID: entry.ID,
+			Time:       entry.Time,
+		})
+	}
+	if p.rowClusterIndex == nil || entry.Deleted {
+		return
+	}
+	// The row's batch passed encodeClusterKeys's name check when it was
+	// inserted: a non-empty batch that fails it disables the index for good.
+	pos := int(p.clusterKey.Seqnum) + 2
+	if entry.Batch == nil || pos >= len(entry.Batch.Vecs) ||
+		entry.Batch.Vecs[pos] == nil || entry.Offset < 0 ||
+		entry.Batch.Vecs[pos].GetType().Oid != types.T_varchar ||
+		entry.Offset >= int64(entry.Batch.Vecs[pos].Length()) {
+		p.disableClusterIndex()
+		return
+	}
+	packer.Reset()
+	packer.EncodeStringType(entry.Batch.Vecs[pos].GetBytesAt(int(entry.Offset)))
+	p.rowClusterIndex.Delete(&PrimaryIndexEntry{Bytes: packer.GetBuf(), RowEntryID: entry.ID, Time: entry.Time})
+}
+
 func (p *PartitionState) Copy() *PartitionState {
+	var clusterIndex *btree.BTreeG[*PrimaryIndexEntry]
+	if p.rowClusterIndex != nil {
+		clusterIndex = p.rowClusterIndex.Copy()
+	}
 	state := PartitionState{
 		service:                   p.service,
 		tid:                       p.tid,
@@ -1101,6 +1217,9 @@ func (p *PartitionState) Copy() *PartitionState {
 		dataObjectsNameIndex:      p.dataObjectsNameIndex.Copy(),
 		tombstoneObjectsNameIndex: p.tombstoneObjectsNameIndex.Copy(),
 		rowPrimaryKeyIndex:        p.rowPrimaryKeyIndex.Copy(),
+		rowClusterIndex:           clusterIndex,
+		clusterKey:                p.clusterKey,
+		clusterIndexDisabled:      p.clusterIndexDisabled,
 		inMemTombstoneRowIdIndex:  p.inMemTombstoneRowIdIndex.Copy(),
 		noData:                    p.noData,
 		dataObjectTSIndex:         p.dataObjectTSIndex.Copy(),
@@ -1686,7 +1805,13 @@ func (p *PartitionState) CollectDataStats(
 			if estimatedOneRowSize > 0 {
 				stats.Size += estimatedOneRowSize
 			} else if entry.Batch != nil {
-				stats.Size += float64(entry.Batch.Size()) / float64(entry.Batch.RowCount())
+				rowSize := float64(entry.Batch.Size()) / float64(entry.Batch.RowCount())
+				// Compact replay keeps these two physical values on RowEntry,
+				// but they still contribute to the logical row-size estimate.
+				if len(entry.Batch.Vecs) >= 2 && entry.Batch.Vecs[0].Length() == 0 && entry.Batch.Vecs[1].Length() == 0 {
+					rowSize += types.RowidSize + types.TxnTsSize
+				}
+				stats.Size += rowSize
 			}
 		}
 		return true
@@ -1851,7 +1976,8 @@ func (p *PartitionState) countTombstoneStatsLinear(
 		hidden = objectio.HiddenColumnSelection_None
 	}
 	attrs := objectio.GetTombstoneAttrs(hidden)
-	persistedDeletes := containers.NewVectors(len(attrs))
+	var persistedDeletes batch.Batch
+	persistedDeletes.InitVectors(len(attrs))
 
 	var readErr error
 	var lastRowId types.Rowid
@@ -1861,23 +1987,23 @@ func (p *PartitionState) countTombstoneStatsLinear(
 		func(blk objectio.BlockInfo, blkMeta objectio.BlockObject) bool {
 			var release func()
 			if _, release, readErr = ioutil.ReadDeletes(
-				ctx, blk.MetaLoc[:], fs, cnCreated, persistedDeletes, nil,
+				ctx, blk.MetaLoc[:], fs, cnCreated, &persistedDeletes, nil,
 			); readErr != nil {
 				return false
 			}
 			defer release()
 
-			rowIds := vector.MustFixedColNoTypeCheck[types.Rowid](&persistedDeletes[0])
+			rowIds := vector.MustFixedColNoTypeCheck[types.Rowid](persistedDeletes.Vecs[0])
 
 			var commitTSs ioutil.TombstoneCommitTSColumn
 			var abortColumn ioutil.TombstoneAbortColumn
 			// ReadDeletes exposes commitTS only for TN-created tombstones.
-			if needCheckCommitTs && !cnCreated && len(persistedDeletes) > 2 {
-				commitTSs, readErr = ioutil.ValidateTombstoneCommitTSColumn(len(rowIds), &persistedDeletes[1])
+			if needCheckCommitTs && !cnCreated && len(persistedDeletes.Vecs) > 2 {
+				commitTSs, readErr = ioutil.ValidateTombstoneCommitTSColumn(len(rowIds), persistedDeletes.Vecs[1])
 				if readErr != nil {
 					return false
 				}
-				abortColumn, readErr = ioutil.ValidateTombstoneAbortColumn(len(rowIds), &persistedDeletes[2])
+				abortColumn, readErr = ioutil.ValidateTombstoneAbortColumn(len(rowIds), persistedDeletes.Vecs[2])
 				if readErr != nil {
 					return false
 				}
@@ -1962,7 +2088,8 @@ func (p *PartitionState) countTombstoneStatsWithMap(
 			hidden = objectio.HiddenColumnSelection_None
 		}
 		attrs := objectio.GetTombstoneAttrs(hidden)
-		persistedDeletes := containers.NewVectors(len(attrs))
+		var persistedDeletes batch.Batch
+		persistedDeletes.InitVectors(len(attrs))
 
 		var readErr error
 		var lastRowId types.Rowid
@@ -1972,23 +2099,23 @@ func (p *PartitionState) countTombstoneStatsWithMap(
 			func(blk objectio.BlockInfo, blkMeta objectio.BlockObject) bool {
 				var release func()
 				if _, release, readErr = ioutil.ReadDeletes(
-					ctx, blk.MetaLoc[:], fs, cnCreated, persistedDeletes, nil,
+					ctx, blk.MetaLoc[:], fs, cnCreated, &persistedDeletes, nil,
 				); readErr != nil {
 					return false
 				}
 				defer release()
 
-				rowIds := vector.MustFixedColNoTypeCheck[types.Rowid](&persistedDeletes[0])
+				rowIds := vector.MustFixedColNoTypeCheck[types.Rowid](persistedDeletes.Vecs[0])
 
 				var commitTSs ioutil.TombstoneCommitTSColumn
 				var abortColumn ioutil.TombstoneAbortColumn
 				// ReadDeletes exposes commitTS only for TN-created tombstones.
-				if needCheckCommitTs && !cnCreated && len(persistedDeletes) > 2 {
-					commitTSs, readErr = ioutil.ValidateTombstoneCommitTSColumn(len(rowIds), &persistedDeletes[1])
+				if needCheckCommitTs && !cnCreated && len(persistedDeletes.Vecs) > 2 {
+					commitTSs, readErr = ioutil.ValidateTombstoneCommitTSColumn(len(rowIds), persistedDeletes.Vecs[1])
 					if readErr != nil {
 						return false
 					}
-					abortColumn, readErr = ioutil.ValidateTombstoneAbortColumn(len(rowIds), &persistedDeletes[2])
+					abortColumn, readErr = ioutil.ValidateTombstoneAbortColumn(len(rowIds), persistedDeletes.Vecs[2])
 					if readErr != nil {
 						return false
 					}
@@ -2091,7 +2218,7 @@ type tombstoneBlockIterator struct {
 	rowIdx       int
 	needCheckTS  bool
 	snapshot     types.TS
-	persistedDel containers.Vectors
+	persistedDel []*vector.Vector
 	ctx          context.Context
 	fs           fileservice.FileService
 	err          error
@@ -2117,20 +2244,21 @@ func (it *tombstoneBlockIterator) loadNextBlock() bool {
 	it.blockIdx++
 
 	cnCreated := it.obj.GetCNCreated()
+	persistedDel := batch.Batch{Vecs: it.persistedDel}
 	if _, it.release, it.err = ioutil.ReadDeletes(
-		it.ctx, blk.MetaLoc[:], it.fs, cnCreated, it.persistedDel, nil,
+		it.ctx, blk.MetaLoc[:], it.fs, cnCreated, &persistedDel, nil,
 	); it.err != nil {
 		return false
 	}
 
-	it.rowIds = vector.MustFixedColNoTypeCheck[types.Rowid](&it.persistedDel[0])
+	it.rowIds = vector.MustFixedColNoTypeCheck[types.Rowid](it.persistedDel[0])
 
 	if it.needCheckTS && !cnCreated && len(it.persistedDel) > 2 {
-		it.commitTSs, it.err = ioutil.ValidateTombstoneCommitTSColumn(len(it.rowIds), &it.persistedDel[1])
+		it.commitTSs, it.err = ioutil.ValidateTombstoneCommitTSColumn(len(it.rowIds), it.persistedDel[1])
 		if it.err != nil {
 			return false
 		}
-		it.abortColumn, it.err = ioutil.ValidateTombstoneAbortColumn(len(it.rowIds), &it.persistedDel[2])
+		it.abortColumn, it.err = ioutil.ValidateTombstoneAbortColumn(len(it.rowIds), it.persistedDel[2])
 		if it.err != nil {
 			return false
 		}
@@ -2262,7 +2390,8 @@ func (p *PartitionState) countTombstoneStatsWithMerge(
 			hidden = objectio.HiddenColumnSelection_None
 		}
 		attrs := objectio.GetTombstoneAttrs(hidden)
-		persistedDeletes := containers.NewVectors(len(attrs))
+		var persistedDeletes batch.Batch
+		persistedDeletes.InitVectors(len(attrs))
 
 		var blocks []objectio.BlockInfo
 		objectio.ForeachBlkInObjStatsList(true, nil,
@@ -2281,7 +2410,7 @@ func (p *PartitionState) countTombstoneStatsWithMerge(
 			blockIdx:     0,
 			needCheckTS:  needCheckCommitTs,
 			snapshot:     snapshot,
-			persistedDel: persistedDeletes,
+			persistedDel: persistedDeletes.Vecs,
 			ctx:          ctx,
 			fs:           fs,
 			p:            p,

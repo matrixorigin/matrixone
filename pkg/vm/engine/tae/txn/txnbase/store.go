@@ -17,6 +17,7 @@ package txnbase
 import (
 	"context"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
@@ -39,7 +40,7 @@ func (store *NoopTxnStore) WaitPrepared(ctx context.Context) (err error) { retur
 func (store *NoopTxnStore) GetLSN() uint64                               { return 0 }
 func (store *NoopTxnStore) BindTxn(txn txnif.AsyncTxn, _ bool)           {}
 func (store *NoopTxnStore) Close() error                                 { return nil }
-func (store *NoopTxnStore) Append(ctx context.Context, dbId, id uint64, data *containers.Batch) error {
+func (store *NoopTxnStore) Append(ctx context.Context, dbId, id uint64, data *batch.BatchWithDeletes) error {
 	return nil
 }
 func (store *NoopTxnStore) AddDataFiles(
@@ -172,7 +173,7 @@ func (store *NoopTxnStore) ObserveTxn(
 	visitTable func(tbl any),
 	rotateTable func(aid uint32, dbName, tblName string, dbid, tid uint64, pkSeqnum uint16),
 	visitObject func(any),
-	visitAppend func(bat any, isTombstone bool)) {
+	visitAppend func(bat, schema any, isTombstone bool)) {
 }
 
 func (store *NoopTxnStore) IsHeartbeat() bool {

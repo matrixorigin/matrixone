@@ -18,10 +18,12 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -32,8 +34,53 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
+
+func TestPreparedConsumerKeepsUnaryConversionBeforePrefixAdmission(t *testing.T) {
+	textType := types.T_varchar.ToType()
+	for _, tc := range []struct {
+		name      string
+		value     any
+		decimal   bool
+		dependent bool
+	}{
+		{name: "exact", value: "-2.25", decimal: true, dependent: true},
+		{name: "invalid", value: "not-a-number", dependent: true},
+		{name: "null", value: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := withPreparedSourceBindings(context.Background(),
+				[]PreparedSourceBinding{{Position: 0, Type: textType}},
+				[]any{ParamValue{Value: tc.value, SourceType: textType, HasSourceType: true, EnableNumericPrefix: true}})
+			state := preparedBindingState(ctx)
+			prior := makePlan2Int64ConstExprWithType(42)
+			state.diagnosticCandidates = []*Expr{prior}
+			source := &Expr{Typ: makePlan2Type(&textType), Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}}}
+			original := []*Expr{source}
+			args, err := bindPreparedConsumerArguments(ctx, "ABS", original)
+			require.NoError(t, err)
+			require.Same(t, source, original[0])
+			require.NotSame(t, source, args[0])
+			require.Equal(t, tc.decimal, types.T(args[0].Typ.Id).IsDecimal())
+			if !tc.decimal {
+				require.Equal(t, types.T_float64, types.T(args[0].Typ.Id))
+			}
+			require.Equal(t, tc.dependent, state.valueDependent)
+			require.True(t, state.diagnosticFree)
+			require.Equal(t, []*Expr{prior}, state.diagnosticCandidates)
+			args[0] = prior
+			require.Same(t, source, original[0], "consumer owns its argument slice")
+		})
+	}
+
+	source := &Expr{Typ: makePlan2Type(&textType), Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}}}
+	original := []*Expr{source}
+	args, err := bindPreparedConsumerArguments(context.Background(), "ABS", original)
+	require.NoError(t, err)
+	require.Same(t, source, args[0], "without binding state the existing argument is retained")
+}
 
 func TestPreparedDecimalFloatFilterUsesUniqueValueProof(t *testing.T) {
 	for _, test := range []struct {
@@ -98,7 +145,7 @@ func TestPreparedDecimalComparisonPruning(t *testing.T) {
 					mock.ctxt.tables[table.Name] = table
 					mock.ctxt.objects[table.Name] = &ObjectRef{ObjName: table.Name, Obj: int64(table.TblId)}
 					proc := mock.ctxt.GetProcess()
-					params := vector.NewVec(types.T_text.ToType())
+					params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 					defer func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) }()
 					require.NoError(t, vector.AppendBytes(params, []byte(tc.value), false, proc.Mp()))
 					proc.SetPrepareParams(params)
@@ -106,9 +153,7 @@ func TestPreparedDecimalComparisonPruning(t *testing.T) {
 						"select c from decimal_filters where "+tc.predicate, 1)
 					require.NoError(t, err)
 					defer stmt.Free()
-					bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt,
-						[]PreparedSourceBinding{{Position: 0, Type: tc.binding.ToType()}},
-						[]any{ParamValue{Value: tc.value, IsBinaryProtocol: true, EnableNumericPrefix: tc.binding == types.T_text}})
+					bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt, []PreparedSourceBinding{{Position: 0, Type: tc.binding.ToType()}}, []any{ParamValue{Value: tc.value, IsBinaryProtocol: true, EnableNumericPrefix: tc.binding == types.T_text}})
 					require.NoError(t, err)
 					if tc.binding.IsInteger() && tc.native {
 						require.False(t, bound.ValueDependent, "safe plans reuse the existing per-execution conversion guard")
@@ -127,7 +172,7 @@ func TestPreparedDecimalComparisonPruning(t *testing.T) {
 							{"9223372036854775807", false, false}, {"", true, true},
 						} {
 							func() {
-								current := vector.NewVec(types.T_text.ToType())
+								current := vector.NewVec(types.T_text.ToType(), proc.Mp())
 								defer func() { proc.SetPrepareParams(params); current.Free(proc.Mp()) }()
 								require.NoError(t, vector.AppendBytes(current, []byte(probe.value), probe.null, proc.Mp()))
 								proc.SetPrepareParams(current)
@@ -221,7 +266,13 @@ func TestPreparedDecimalIntegerConsumerPruning(t *testing.T) {
 			{"signed cast integer", "c = cast(? as signed)", types.T_int64, []string{"16001"}, true, true},
 			{"signed cast unsigned control", "c = cast(? as signed)", types.T_uint64, []string{"18446744073709551615"}, false, false},
 			{"signed cast double control", "c = cast(? as signed)", types.T_float64, []string{"16001.75"}, false, false},
-			{"double cast integer control", "c = cast(? as double)", types.T_int64, []string{"16001"}, false, false},
+			{"double cast integer", "c = cast(? as double)", types.T_int64, []string{"16001"}, true, false},
+			{"double cast integer range", "c >= cast(? as double)", types.T_int64, []string{"-16001"}, true, false},
+			{"double cast unsigned commuted", "cast(? as double) <= c", types.T_uint64, []string{"16001"}, true, false},
+			{"double cast injective chain", "c = cast(cast(? as signed) as double)", types.T_int64, []string{"16001"}, true, false},
+			{"double cast wide integer", "c = cast(? as double)", types.T_int64, []string{"1152921504606846976"}, false, false},
+			{"double cast float32 control", "c = cast(cast(? as float) as double)", types.T_int64, []string{"16001"}, false, false},
+			{"double cast rounded control", "c = cast(? as double(5,0))", types.T_int64, []string{"16001"}, false, false},
 			{"abs double cast integer control", "c = abs(cast(? as double))", types.T_int64, []string{"-16001"}, false, false},
 			{"double cast collision", "c = cast(? as double)", types.T_int64, []string{"9007199254740992"}, false, false},
 		} {
@@ -236,7 +287,7 @@ func TestPreparedDecimalIntegerConsumerPruning(t *testing.T) {
 				mock.ctxt.tables[table.Name] = table
 				mock.ctxt.objects[table.Name] = &ObjectRef{ObjName: table.Name, Obj: int64(table.TblId)}
 				proc := mock.ctxt.GetProcess()
-				params := vector.NewVec(types.T_text.ToType())
+				params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 				t.Cleanup(func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) })
 				bindings := make([]PreparedSourceBinding, len(tc.values))
 				values := make([]any, len(tc.values))
@@ -252,6 +303,11 @@ func TestPreparedDecimalIntegerConsumerPruning(t *testing.T) {
 				t.Cleanup(stmt.Free)
 				bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt, bindings, values)
 				require.NoError(t, err)
+				if tc.native && strings.Contains(tc.name, "double cast") || tc.name == "double cast wide integer" || tc.name == "double cast collision" {
+					require.NotEmpty(t, bound.DecimalFloatProofs)
+					require.False(t, bound.ValueDependent, "both proved classes can occupy the single cache slot")
+					require.True(t, MatchPreparedDecimalFloatProofs(bound.DecimalFloatProofs, bindings, values))
+				}
 				if tc.guarded {
 					require.False(t, bound.ValueDependent, "safe admitted domains remain reusable")
 					require.NotEmpty(t, bound.DiagnosticCandidates)
@@ -266,7 +322,7 @@ func TestPreparedDecimalIntegerConsumerPruning(t *testing.T) {
 							{"16001", false, true},
 						} {
 							func() {
-								current := vector.NewVec(types.T_text.ToType())
+								current := vector.NewVec(types.T_text.ToType(), proc.Mp())
 								defer func() { proc.SetPrepareParams(params); current.Free(proc.Mp()) }()
 								for i, value := range tc.values {
 									null := false
@@ -477,7 +533,7 @@ func TestPreparedNumericPredicateFiltering(t *testing.T) {
 			mock.ctxt.tables[table.Name] = table
 			mock.ctxt.objects[table.Name] = &ObjectRef{ObjName: table.Name, Obj: int64(table.TblId)}
 			proc := mock.ctxt.GetProcess()
-			params := vector.NewVec(types.T_text.ToType())
+			params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 			defer func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) }()
 			bindings := make([]PreparedSourceBinding, len(tc.values))
 			values := make([]any, len(tc.values))
@@ -581,7 +637,7 @@ func TestPreparedTemporalDecimalSpecialization(t *testing.T) {
 			mock := NewMockOptimizer(false, proc)
 			sink := &loadAssignmentWarningSink{}
 			proc.WarningSink = sink
-			params := vector.NewVec(types.T_text.ToType())
+			params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 			t.Cleanup(func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) })
 			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, fmt.Sprintf(
 				"select 1 where date_sub(time '00:00:00', interval cast(? as decimal(%d,1)) hour) is null", width), 1)
@@ -592,9 +648,7 @@ func TestPreparedTemporalDecimalSpecialization(t *testing.T) {
 				params.CleanOnlyData()
 				require.NoError(t, vector.AppendBytes(params, []byte(value), false, proc.Mp()))
 				proc.SetPrepareParams(params)
-				bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt,
-					[]PreparedSourceBinding{{Position: 0, Type: types.T_text.ToType()}},
-					[]any{ParamValue{Value: value}})
+				bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt, []PreparedSourceBinding{{Position: 0, Type: types.T_text.ToType()}}, []any{ParamValue{Value: value}})
 				require.NoError(t, err)
 				require.True(t, bound.ValueDependent, "even a refused specialization must avoid the type-only cache")
 				cast := false
@@ -631,7 +685,7 @@ func TestPreparedTemporalDecimalProbeControls(t *testing.T) {
 			proc := newPlanTestProcess(t)
 			sink := &loadAssignmentWarningSink{}
 			proc.WarningSink = sink
-			params := vector.NewVec(types.T_text.ToType())
+			params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 			t.Cleanup(func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) })
 			require.NoError(t, vector.AppendBytes(params, []byte(tc.value), tc.null, proc.Mp()))
 			if !tc.missing {
@@ -677,7 +731,7 @@ func TestPreparedTemporalDecimalProbeControls(t *testing.T) {
 				executor, err := colexec.NewExpressionExecutor(proc, &decoded)
 				require.NoError(t, err)
 				defer executor.Free()
-				input := batch.New(nil)
+				input := batch.NewWithSize(0)
 				defer input.Clean(proc.Mp())
 				for _, rows := range []int{2, 3} {
 					input.SetRowCount(rows)
@@ -756,6 +810,53 @@ func TestPreparedSQLPresentationKeepsDerivedNumericConsumer(t *testing.T) {
 			require.Equal(t, int32(types.T_text), root.ProjectList[0].Typ.Id)
 		}
 		require.Equal(t, int32(types.T_decimal128), root.ProjectList[1].Typ.Id)
+	}
+}
+
+func TestPreparedSQLPresentationKeepsDependentProgramTypes(t *testing.T) {
+	const query = `SELECT ?, (o.N_NATIONKEY,(SELECT ?)) <=>
+		(SELECT COUNT(*),MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_NATIONKEY<=o.N_NATIONKEY)
+		FROM NATION o`
+	for _, binary := range []bool{false, true} {
+		for _, tc := range []struct {
+			name  string
+			typ   types.Type
+			value any
+		}{
+			{"integer", types.T_int64.ToType(), "1"},
+			{"decimal", types.New(types.T_decimal128, 20, 2), "1.25"},
+			{"boolean", types.T_bool.ToType(), "true"},
+			{"text", types.T_text.ToType(), "2"},
+			{"null", types.T_any.ToType(), nil},
+		} {
+			t.Run(fmt.Sprintf("binary=%v/%s", binary, tc.name), func(t *testing.T) {
+				mock := NewMockOptimizer(true, newPlanTestProcess(t))
+				proc := mock.ctxt.GetProcess()
+				params := vector.NewVec(types.T_text.ToType(), proc.Mp())
+				defer func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) }()
+				for range 2 {
+					require.NoError(t, vector.AppendBytes(params, []byte(fmt.Sprint(tc.value)), tc.value == nil, proc.Mp()))
+				}
+				proc.SetPrepareParams(params)
+				stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, query, 1)
+				require.NoError(t, err)
+				defer stmt.Free()
+				value := ParamValue{Value: tc.value, IsBinaryProtocol: binary}
+				bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt, []PreparedSourceBinding{{Position: 0, Type: tc.typ}, {Position: 1, Type: tc.typ}}, []any{value, value})
+				require.NoError(t, err)
+				q := bound.Plan.GetQuery()
+				require.NotNil(t, q.Correlation)
+				require.NoError(t, q.ValidateCorrelation(), "presentation must not rewrite internal program outputs")
+				if tc.value != nil {
+					root := q.Nodes[q.Steps[q.MainOutputStep()]]
+					want := types.T_text
+					if binary {
+						want = tc.typ.Oid
+					}
+					require.Equal(t, int32(want), root.ProjectList[0].Typ.Id, "preserve the public bare-marker contract")
+				}
+			})
+		}
 	}
 }
 
@@ -839,19 +940,9 @@ func TestPreparedSourceBindingKeepsCurrentValuesAndOrdinals(t *testing.T) {
 	project := query.Nodes[query.Steps[0]].ProjectList
 	require.Len(t, project, 3)
 	before := p.String()
-	// Physical lowering must retain exactly the SQL behavior while ensuring
-	// an older remote CN only receives TEXT-backed parameter expressions.
-	physical := DeepCopyPlan(p)
-	require.NoError(t, lowerPreparedSourceTransports(context.Background(), physical))
-	require.NoError(t, planpb.VisitExpressionsInOwner(physical, func(root *Expr) error {
-		return planpb.VisitExprTree(root, func(expr *Expr) error {
-			if expr.GetP() != nil {
-				require.Equal(t, int32(types.T_text), expr.Typ.Id)
-			}
-			return nil
-		})
-	}))
-	project = append(project, physical.GetQuery().Nodes[physical.GetQuery().Steps[0]].ProjectList...)
+	// The typed transport must retain exactly the SQL behavior of the TEXT
+	// transport, which a peer without typed values still uses.
+	bindingTypes := []types.Type{types.T_int64.ToType(), types.T_float64.ToType(), types.T_int64.ToType()}
 	for _, tc := range []struct {
 		values        []string
 		first, second bool
@@ -863,25 +954,29 @@ func TestPreparedSourceBindingKeepsCurrentValuesAndOrdinals(t *testing.T) {
 	} {
 		func() {
 			proc := testutil.NewProcess(t)
-			params := vector.NewVec(types.T_text.ToType())
+			params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 			defer func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) }()
 			for _, value := range tc.values {
 				require.NoError(t, vector.AppendBytes(params, []byte(value), false, proc.Mp()))
 			}
-			proc.SetPrepareParams(params)
-			for i, expression := range project {
-				i %= 3
-				result, free, err := colexec.GetReadonlyResultFromExpression(proc, expression, []*batch.Batch{batch.EmptyForConstFoldBatch})
-				require.NoError(t, err)
-				defer free()
-				if i < 2 {
-					want := tc.first
-					if i == 1 {
-						want = tc.second
+			for _, typed := range []bool{false, true} {
+				proc.SetPrepareParams(params)
+				if typed {
+					installTestTypedParams(t, proc, bindingTypes, tc.values)
+				}
+				for i, expression := range project {
+					result, free, err := colexec.GetReadonlyResultFromExpression(proc, expression, []*batch.Batch{batch.EmptyForConstFoldBatch})
+					require.NoError(t, err)
+					defer free()
+					if i < 2 {
+						want := tc.first
+						if i == 1 {
+							want = tc.second
+						}
+						require.Equal(t, want, vector.GetFixedAtNoTypeCheck[bool](result, 0))
+					} else {
+						require.Equal(t, tc.third, vector.GetFixedAtNoTypeCheck[float64](result, 0))
 					}
-					require.Equal(t, want, vector.GetFixedAtNoTypeCheck[bool](result, 0))
-				} else {
-					require.Equal(t, tc.third, vector.GetFixedAtNoTypeCheck[float64](result, 0))
 				}
 			}
 		}()
@@ -897,16 +992,14 @@ func TestPreparedTextSourceRemainsText(t *testing.T) {
 	}))
 	p, err := runOneStmt(mock, t, "select ?, ?=cast(2 as int)")
 	require.NoError(t, err)
-	physical := DeepCopyPlan(p)
-	require.NoError(t, lowerPreparedSourceTransports(context.Background(), physical))
 	proc := testutil.NewProcess(t)
-	params := vector.NewVec(types.T_text.ToType())
+	params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 	defer func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) }()
 	require.NoError(t, vector.AppendBytes(params, []byte("你好abc"), false, proc.Mp()))
 	require.NoError(t, vector.AppendBytes(params, []byte("2.5"), false, proc.Mp()))
 	proc.SetPrepareParams(params)
-	for _, plan := range []*Plan{p, physical} {
-		project := plan.GetQuery().Nodes[plan.GetQuery().Steps[0]].ProjectList
+	{
+		project := p.GetQuery().Nodes[p.GetQuery().Steps[0]].ProjectList
 		require.Equal(t, int32(types.T_text), project[0].Typ.Id)
 		require.NotNil(t, project[0].GetP())
 		for i, expr := range project {
@@ -941,13 +1034,11 @@ func TestPreparedSourceTransportDiagnosticOwnership(t *testing.T) {
 	for _, tc := range []struct {
 		typ        types.T
 		valid, bad string
-		badSafe    bool
 	}{
-		{types.T_int64, "12", "12.5", false},
-		{types.T_time, "00:00:01", "900:00:00", false},
-		// Expression DATE casts return NULL without a warning for lexical
-		// errors; conservative classification must still accept that proof.
-		{types.T_date, "2024-01-02", "invalid-date", true},
+		{types.T_int64, "12", "12.5"},
+		{types.T_time, "00:00:01", "900:00:00"},
+		// Invalid expression DATE casts emit a warning and cannot be folded.
+		{types.T_date, "2024-01-02", "invalid-date"},
 	} {
 		t.Run(tc.typ.String(), func(t *testing.T) {
 			proc := testutil.NewProcess(t)
@@ -961,9 +1052,9 @@ func TestPreparedSourceTransportDiagnosticOwnership(t *testing.T) {
 			for _, binding := range []struct {
 				value      string
 				null, safe bool
-			}{{tc.valid, false, true}, {tc.bad, false, tc.badSafe}, {"", true, true}, {tc.valid, false, true}} {
+			}{{tc.valid, false, true}, {tc.bad, false, false}, {"", true, true}, {tc.valid, false, true}} {
 				func() {
-					params := vector.NewVec(types.T_text.ToType())
+					params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 					defer func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) }()
 					require.NoError(t, vector.AppendBytes(params, []byte(binding.value), binding.null, proc.Mp()))
 					proc.SetPrepareParams(params)
@@ -981,12 +1072,15 @@ func TestPreparedSourceTransportDiagnosticOwnership(t *testing.T) {
 func TestPreparedSourceBindingPreservesComparisonContracts(t *testing.T) {
 	for _, tc := range []struct {
 		column, source types.T
-		comparisonType types.T
-		adapter        string
+		// argTypes are the comparison's argument types (column first).
+		argTypes []types.T
+		adapter  string
 	}{
-		{types.T_time, types.T_varchar, types.T_time, "cast"},
-		{types.T_json, types.T_int64, types.T_json, function.JsonComparisonParamFunctionName},
-		{types.T_decimal64, types.T_float64, types.T_float64, ""},
+		{types.T_time, types.T_varchar, []types.T{types.T_time, types.T_time}, "cast"},
+		// A typed parameter binds like a literal of its type: JSON = BIGINT
+		// is a direct JSON numeric comparison, with no hidden adapter.
+		{types.T_json, types.T_int64, []types.T{types.T_json, types.T_int64}, ""},
+		{types.T_decimal64, types.T_float64, []types.T{types.T_float64, types.T_float64}, ""},
 	} {
 		t.Run(tc.column.String(), func(t *testing.T) {
 			mock := NewMockOptimizer(false, newPlanTestProcess(t))
@@ -1002,8 +1096,10 @@ func TestPreparedSourceBindingPreservesComparisonContracts(t *testing.T) {
 			require.NoError(t, err)
 			comparison := findPlanFunctionExpr(p, "=")
 			require.NotNil(t, comparison)
-			for _, arg := range comparison.GetF().Args {
-				require.Equal(t, int32(tc.comparisonType), arg.Typ.Id)
+			args := comparison.GetF().Args
+			require.Len(t, args, len(tc.argTypes))
+			for i, arg := range args {
+				require.Equal(t, int32(tc.argTypes[i]), arg.Typ.Id)
 			}
 			if tc.adapter != "" {
 				require.NotNil(t, findPlanFunctionExpr(p, tc.adapter))
@@ -1040,7 +1136,8 @@ func TestPreparedSourceBindingPreservesUpdateDomains(t *testing.T) {
 	require.NoError(t, planpb.VisitExpressionsInOwner(p, func(root *Expr) error {
 		return planpb.VisitExprTree(root, func(e *Expr) error {
 			fn := e.GetF()
-			if fn != nil && fn.Func.GetObjName() == "cast" && e.Typ.Id == int32(types.T_decimal64) &&
+			if fn != nil && (fn.Func.GetObjName() == "cast" || fn.Func.GetObjName() == "cast_assign") &&
+				e.Typ.Id == int32(types.T_decimal64) &&
 				len(fn.Args) > 0 && fn.Args[0].GetP() != nil && fn.Args[0].GetP().Pos == 0 {
 				require.Equal(t, int32(types.T_float64), fn.Args[0].Typ.Id)
 				writeCast = true
@@ -1090,16 +1187,14 @@ func TestPreparedDMLIntegerKeyDomains(t *testing.T) {
 				table.Cols[0].Typ = makeSimplePlan2Type(tc.column)
 				mock.ctxt.tables["nation"] = table
 				proc := mock.ctxt.GetProcess()
-				params := vector.NewVec(types.T_text.ToType())
+				params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 				t.Cleanup(func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) })
 				require.NoError(t, vector.AppendBytes(params, []byte(tc.value), false, proc.Mp()))
 				proc.SetPrepareParams(params)
 				stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, statement+tc.predicate, 1)
 				require.NoError(t, err)
 				defer stmt.Free()
-				bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt,
-					[]PreparedSourceBinding{{Position: 0, Type: tc.source.ToType()}},
-					[]any{ParamValue{Value: tc.value, IsBinaryProtocol: true}})
+				bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt, []PreparedSourceBinding{{Position: 0, Type: tc.source.ToType()}}, []any{ParamValue{Value: tc.value, IsBinaryProtocol: true}})
 				require.NoError(t, err)
 				found, columnCast := false, false
 				for _, node := range bound.Plan.GetQuery().Nodes {
@@ -1136,7 +1231,7 @@ func TestPreparedSignedKeyGuardPreservesOtherDependencies(t *testing.T) {
 		for _, dependent := range []bool{false, true} {
 			ctx := withPreparedSourceBindings(context.Background(),
 				[]PreparedSourceBinding{{Position: 0, Type: types.T_int64.ToType()}},
-				[]any{ParamValue{Value: "7", IsBinaryProtocol: true, PrepareParamKind: vector.PrepareParamInteger}})
+				[]any{comStmtIntParam(7)})
 			state := preparedBindingState(ctx)
 			state.valueDependent = dependent
 			state.selectStatement = selectStatement
@@ -1179,7 +1274,7 @@ func TestPreparedSignedKeyGuardPreservesOtherDependencies(t *testing.T) {
 			require.Same(t, firstGuard, state.diagnosticCandidates[0])
 			require.Equal(t, int32(types.T_int64), firstGuard.GetF().Args[0].Typ.Id)
 			proc := testutil.NewProcess(t)
-			params := vector.NewVec(types.T_text.ToType())
+			params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 			t.Cleanup(func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()); proc.Free() })
 			require.NoError(t, vector.AppendBytes(params, []byte("7"), false, proc.Mp()))
 			proc.SetPrepareParams(params)
@@ -1198,10 +1293,10 @@ func TestPreparedSignedKeyGuardPreservesOtherDependencies(t *testing.T) {
 
 func TestPreparedIntegerConsumerLoweringProvenance(t *testing.T) {
 	for _, value := range []ParamValue{
-		{Value: "7", PrepareParamKind: vector.PrepareParamInteger},
+		sqlIntParam(7),
 		{Value: "7", IsBinaryProtocol: true},
-		{Value: "7", IsBinaryProtocol: true, IsBin: true, PrepareParamKind: vector.PrepareParamInteger},
-		{Value: "7", IsBinaryProtocol: true, IsBinaryString: true, PrepareParamKind: vector.PrepareParamInteger},
+		{Value: "7", IsBinaryProtocol: true, IsBin: true, RuntimeType: types.T_int64.ToType(), HasRuntimeType: true},
+		{Value: "7", IsBinaryProtocol: true, IsBinaryString: true, RuntimeType: types.T_int64.ToType(), HasRuntimeType: true},
 	} {
 		ctx := withPreparedSourceBindings(context.Background(), []PreparedSourceBinding{{Position: 0, Type: types.T_int64.ToType()}}, []any{value})
 		param := &Expr{Typ: makeSimplePlan2Type(types.T_int64), Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}}}
@@ -1371,7 +1466,7 @@ func TestPreparedSourceBindingDiagnosticProofIsLocal(t *testing.T) {
 	}, []any{"00:00:01", int32(1)})
 	mock.ctxt.SetContext(ctx)
 	proc := mock.ctxt.GetProcess()
-	params := vector.NewVec(types.T_text.ToType())
+	params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 	defer func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) }()
 	require.NoError(t, vector.AppendBytes(params, []byte("00:00:01"), false, proc.Mp()))
 	require.NoError(t, vector.AppendBytes(params, []byte("1"), false, proc.Mp()))
@@ -1428,13 +1523,10 @@ func TestPreparedSourceBindingStringConsumers(t *testing.T) {
 			}
 			require.NoError(t, err)
 			proc := mock.ctxt.GetProcess()
-			params := vector.NewVec(types.T_text.ToType())
+			params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 			defer func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) }()
 			require.NoError(t, vector.AppendBytes(params, []byte(tc.value), tc.null, proc.Mp()))
 			proc.SetPrepareParams(params)
-			if tc.typ == types.T_varbinary {
-				proc.SetPrepareParamsWithMeta(params, nil, nil, []bool{true})
-			}
 			q := p.GetQuery()
 			result, free, err := colexec.GetReadonlyResultFromExpression(proc, q.Nodes[q.Steps[0]].ProjectList[0], []*batch.Batch{batch.EmptyForConstFoldBatch})
 			if free != nil {
@@ -1457,12 +1549,11 @@ func TestPreparedSourceBindingJSONComparisonExecution(t *testing.T) {
 	for _, tc := range []struct {
 		name, json, value string
 		typ               types.Type
-		kind              vector.PrepareParamKind
 	}{
-		{"integer", "7", "7", types.T_int64.ToType(), vector.PrepareParamInteger},
-		{"float", "1.25", "1.25", types.T_float64.ToType(), vector.PrepareParamFloat},
-		{"boolean", "true", "true", types.T_bool.ToType(), vector.PrepareParamBoolean},
-		{"decimal", "1.25", "1.25", types.New(types.T_decimal64, 3, 2), vector.PrepareParamDecimal},
+		{"integer", "7", "7", types.T_int64.ToType()},
+		{"float", "1.25", "1.25", types.T_float64.ToType()},
+		{"boolean", "true", "true", types.T_bool.ToType()},
+		{"decimal", "1.25", "1.25", types.New(types.T_decimal64, 3, 2)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := NewMockOptimizer(false, newPlanTestProcess(t))
@@ -1470,32 +1561,43 @@ func TestPreparedSourceBindingJSONComparisonExecution(t *testing.T) {
 			p, err := runOneStmt(mock, t, "select cast('"+tc.json+"' as json)=?")
 			require.NoError(t, err)
 			proc := mock.ctxt.GetProcess()
-			params := vector.NewVec(types.T_text.ToType())
+			params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 			defer func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) }()
 			require.NoError(t, vector.AppendBytes(params, []byte(tc.value), false, proc.Mp()))
-			proc.SetPrepareParamsWithMeta(params, nil, []vector.PrepareParamKind{tc.kind})
-			for _, physical := range []bool{false, true} {
-				if physical {
-					require.NoError(t, lowerPreparedSourceTransports(proc.Ctx, p))
-				}
-				q := p.GetQuery()
-				result, free, err := colexec.GetReadonlyResultFromExpression(proc, q.Nodes[q.Steps[0]].ProjectList[0], []*batch.Batch{batch.EmptyForConstFoldBatch})
-				if free != nil {
-					defer free()
-				}
-				require.NoError(t, err)
-				require.False(t, result.IsNull(0))
-				require.True(t, vector.GetFixedAtNoTypeCheck[bool](result, 0))
+			proc.SetPrepareParams(params)
+			installTestTypedParams(t, proc, []types.Type{tc.typ}, []string{tc.value})
+			q := p.GetQuery()
+			result, free, err := colexec.GetReadonlyResultFromExpression(proc, q.Nodes[q.Steps[0]].ProjectList[0], []*batch.Batch{batch.EmptyForConstFoldBatch})
+			if free != nil {
+				defer free()
 			}
+			require.NoError(t, err)
+			require.False(t, result.IsNull(0))
+			require.True(t, vector.GetFixedAtNoTypeCheck[bool](result, 0))
 		})
 	}
 }
 
+type preparedBitCountWarning struct {
+	code    uint16
+	message string
+}
+
+type preparedBitCountWarningSink struct {
+	warnings []preparedBitCountWarning
+}
+
+func (s *preparedBitCountWarningSink) AppendWarningDiagnostic(code uint16, message string) {
+	s.warnings = append(s.warnings, preparedBitCountWarning{code: code, message: message})
+}
+
 func TestPreparedExecutionPlanConsumerDomains(t *testing.T) {
+	decimal256 := types.New(types.T_decimal256, 65, 30)
 	for _, tc := range []struct {
 		name, sql, value, want   string
 		source, numeric, latch   types.Type
 		null, dependent, decimal bool
+		warningType              string
 	}{
 		{name: "prefix absent", sql: "coalesce(?, cast('7' as decimal(6,2)))", value: "abc", want: "abc", source: types.T_varchar.ToType(), dependent: true},
 		{name: "prefix zero", sql: "coalesce(?, cast('7' as decimal(6,2)))", value: "0xx", want: "0.00", source: types.T_varchar.ToType(), dependent: true, decimal: true},
@@ -1513,12 +1615,40 @@ func TestPreparedExecutionPlanConsumerDomains(t *testing.T) {
 		{name: "bit count initial", sql: "bit_count(?)", value: "64", want: "7", source: types.T_varchar.ToType()},
 		{name: "bit count numeric", sql: "bit_count(?)", value: "64", want: "1", source: types.T_int32.ToType(), latch: types.T_int64.ToType()},
 		{name: "bit count latched", sql: "bit_count(?)", value: "65", want: "2", source: types.T_varchar.ToType(), latch: types.T_int64.ToType()},
+		{name: "bit count latched numeric prefix", sql: "bit_count(?)", value: "2024-01-01", want: "7", source: types.T_varchar.ToType(), latch: types.T_int64.ToType(), warningType: "INTEGER"},
+		{name: "bit count latched binary numeric prefix", sql: "bit_count(?)", value: "2024-01-01", want: "7", source: types.T_varbinary.ToType(), latch: types.T_int64.ToType(), warningType: "INTEGER"},
+		{name: "bit count signed exponent", sql: "bit_count(?)", value: "1e2", want: "3", source: types.T_varchar.ToType(), latch: types.T_int64.ToType()},
+		{name: "bit count signed fraction", sql: "bit_count(?)", value: "2.5", want: "2", source: types.T_varchar.ToType(), latch: types.T_int64.ToType()},
+		{name: "bit count signed negative fraction", sql: "bit_count(?)", value: "-1.9", want: "63", source: types.T_varchar.ToType(), latch: types.T_int64.ToType()},
+		{name: "bit count signed suffix", sql: "bit_count(?)", value: "1.9x", want: "1", source: types.T_varchar.ToType(), latch: types.T_int64.ToType(), warningType: "INTEGER"},
+		{name: "bit count signed invalid", sql: "bit_count(?)", value: "abc", want: "0", source: types.T_varchar.ToType(), latch: types.T_int64.ToType(), warningType: "INTEGER"},
+		{name: "bit count signed empty", sql: "bit_count(?)", value: "", want: "0", source: types.T_varchar.ToType(), latch: types.T_int64.ToType(), warningType: "INTEGER"},
+		{name: "bit count signed overflow", sql: "bit_count(?)", value: "9223372036854775808", want: "63", source: types.T_varchar.ToType(), latch: types.T_int64.ToType(), warningType: "DECIMAL"},
+		{name: "bit count signed negative overflow", sql: "bit_count(?)", value: "-9223372036854775809", want: "1", source: types.T_varchar.ToType(), latch: types.T_int64.ToType(), warningType: "DECIMAL"},
+		{name: "bit count unsigned negative", sql: "bit_count(?)", value: "-1", want: "64", source: types.T_varchar.ToType(), latch: types.T_uint64.ToType()},
+		{name: "bit count unsigned maximum", sql: "bit_count(?)", value: "18446744073709551615", want: "63", source: types.T_varchar.ToType(), latch: types.T_uint64.ToType(), warningType: "DECIMAL"},
+		{name: "bit count unsigned overflow", sql: "bit_count(?)", value: "18446744073709551616", want: "63", source: types.T_varchar.ToType(), latch: types.T_uint64.ToType(), warningType: "DECIMAL"},
+		{name: "bit count double fraction", sql: "bit_count(?)", value: "2.5", want: "1", source: types.T_varchar.ToType(), latch: types.T_float64.ToType()},
+		// Extreme values retain the existing numeric DOUBLE consumer's behavior;
+		// changing direct numeric overflow semantics is outside this repair.
+		{name: "bit count double large finite", sql: "bit_count(?)", value: "1e20", want: "64", source: types.T_varchar.ToType(), latch: types.T_float64.ToType()},
+		{name: "bit count double positive infinity", sql: "bit_count(?)", value: "1e309", want: "64", source: types.T_varchar.ToType(), latch: types.T_float64.ToType(), warningType: "INTEGER"},
+		{name: "bit count double negative infinity", sql: "bit_count(?)", value: "-1e309", want: "1", source: types.T_varchar.ToType(), latch: types.T_float64.ToType(), warningType: "INTEGER"},
+		{name: "bit count double underflow", sql: "bit_count(?)", value: "1e-4000", want: "0", source: types.T_varchar.ToType(), latch: types.T_float64.ToType()},
+		{name: "bit count decimal exponent", sql: "bit_count(?)", value: "1e2", want: "3", source: types.T_varchar.ToType(), latch: decimal256},
+		{name: "bit count decimal fraction", sql: "bit_count(?)", value: "2.5", want: "2", source: types.T_varchar.ToType(), latch: decimal256},
+		{name: "bit count decimal suffix", sql: "bit_count(?)", value: "1.9x", want: "1", source: types.T_varchar.ToType(), latch: decimal256, warningType: "INTEGER"},
+		{name: "bit count decimal invalid", sql: "bit_count(?)", value: "abc", want: "0", source: types.T_varchar.ToType(), latch: decimal256, warningType: "INTEGER"},
+		{name: "bit count latched double fractional time", sql: "bit_count(?)", value: "00:00:00.500000", want: "1", source: types.T_time.ToTypeWithScale(6), latch: types.T_float64.ToType()},
+		{name: "bit count latched double datetime calendar carry", sql: "bit_count(?)", value: "2024-02-29 23:59:59.500000", want: "20", source: types.T_datetime.ToTypeWithScale(6), latch: types.T_float64.ToType()},
+		{name: "bit count latched double text after temporal", sql: "bit_count(?)", value: "2024-01-01", want: "7", source: types.T_varchar.ToType(), latch: types.T_float64.ToType(), warningType: "INTEGER"},
+		{name: "bit count latched double null after temporal", sql: "bit_count(?)", null: true, source: types.T_any.ToType(), latch: types.T_float64.ToType()},
 		{name: "bit count null", sql: "bit_count(?)", null: true, source: types.T_any.ToType(), latch: types.T_int64.ToType()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := NewMockOptimizer(false, newPlanTestProcess(t))
 			proc := mock.ctxt.GetProcess()
-			params := vector.NewVec(types.T_text.ToType())
+			params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 			defer func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) }()
 			require.NoError(t, vector.AppendBytes(params, []byte(tc.value), tc.null, proc.Mp()))
 			proc.SetPrepareParams(params)
@@ -1530,8 +1660,7 @@ func TestPreparedExecutionPlanConsumerDomains(t *testing.T) {
 			require.NoError(t, err)
 			defer stmt.Free()
 			previous := mock.ctxt.GetContext()
-			bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt,
-				[]PreparedSourceBinding{{Position: 0, Type: tc.source, NumericType: tc.numeric, BitCountType: tc.latch}}, []any{value})
+			bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt, []PreparedSourceBinding{{Position: 0, Type: tc.source, NumericType: tc.numeric, BitCountType: tc.latch}}, []any{value})
 			require.NoError(t, err)
 			require.Equal(t, previous, mock.ctxt.GetContext())
 			require.Equal(t, tc.dependent, bound.ValueDependent, "%s", bound.Plan.String())
@@ -1544,6 +1673,10 @@ func TestPreparedExecutionPlanConsumerDomains(t *testing.T) {
 			textType := types.T_varchar.ToType()
 			display, err := makePlan2CastExpr(proc.Ctx, expr, makePlan2Type(&textType))
 			require.NoError(t, err)
+			warnings := &preparedBitCountWarningSink{}
+			if tc.sql == "bit_count(?)" {
+				proc.WarningSink = warnings
+			}
 			result, free, err := colexec.GetReadonlyResultFromExpression(proc, display, []*batch.Batch{batch.EmptyForConstFoldBatch})
 			if free != nil {
 				defer free()
@@ -1553,11 +1686,21 @@ func TestPreparedExecutionPlanConsumerDomains(t *testing.T) {
 			if !tc.null {
 				require.Equal(t, tc.want, result.GetStringAt(0))
 			}
+			if tc.sql == "bit_count(?)" {
+				if tc.warningType == "" {
+					require.Empty(t, warnings.warnings)
+				} else {
+					require.Equal(t, []preparedBitCountWarning{{
+						code:    moerr.ER_TRUNCATED_WRONG_VALUE,
+						message: fmt.Sprintf("Truncated incorrect %s value: '%s'", tc.warningType, tc.value),
+					}}, warnings.warnings)
+				}
+			}
 		})
 	}
 }
 
-func TestPreparedBinarySourceKeepsRuntimeTextWidth(t *testing.T) {
+func TestPreparedBinarySourceKeepsDeclaredWidth(t *testing.T) {
 	for _, sql := range []string{"select left(?,1)", "select left(v,1) from (select ? v) s"} {
 		t.Run(sql, func(t *testing.T) {
 			mock := NewMockOptimizer(false, newPlanTestProcess(t))
@@ -1565,18 +1708,15 @@ func TestPreparedBinarySourceKeepsRuntimeTextWidth(t *testing.T) {
 			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt,
-				[]PreparedSourceBinding{{Position: 0, Type: sourceType}},
-				[]any{ParamValue{Value: "你好", SourceType: sourceType, HasSourceType: true, RuntimeStringDomain: types.RuntimeStringText}})
+			bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt, []PreparedSourceBinding{{Position: 0, Type: sourceType}}, []any{ParamValue{Value: "你好", SourceType: sourceType, HasSourceType: true}})
 			require.NoError(t, err)
 			expr := findPlanFunctionExpr(bound.Plan, "left")
 			require.NotNil(t, expr)
 			require.Equal(t, int32(512), expr.Typ.Width)
 			proc := mock.ctxt.GetProcess()
-			params := vector.NewVec(types.T_text.ToType())
+			params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 			defer func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) }()
 			require.NoError(t, vector.AppendBytes(params, []byte("你好"), false, proc.Mp()))
-			require.NoError(t, params.SetRuntimeStringDomainWithMP(types.RuntimeStringText, proc.Mp()))
 			proc.SetPrepareParams(params)
 			for _, value := range []string{"你好", "世界", "你好"} {
 				func() {
@@ -1586,7 +1726,8 @@ func TestPreparedBinarySourceKeepsRuntimeTextWidth(t *testing.T) {
 						defer free()
 					}
 					require.NoError(t, err)
-					require.Equal(t, string([]rune(value)[:1]), result.GetStringAt(0))
+					// The static VARBINARY type owns the row semantics: LEFT slices bytes.
+					require.Equal(t, value[:1], result.GetStringAt(0))
 				}()
 			}
 		})
@@ -1671,6 +1812,84 @@ func TestPreparedExplainSelectClassification(t *testing.T) {
 	require.False(t, preparedUnderlyingSelect(nil))
 }
 
+func TestPreparedExplicitIntegerCastFilters(t *testing.T) {
+	for _, predicate := range []string{
+		"cast(id as int)=?", "cast(cast(id as int) as signed)=?",
+		"?<cast(id as signed)", "cast(id as int) between ? and ?", "cast(id as int) in (?,?)",
+	} {
+		t.Run(predicate, func(t *testing.T) {
+			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			addIndexHintChoiceTableForTest(mock)
+			proc := mock.ctxt.GetProcess()
+			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
+				"select id from index_hint_t use index() where "+predicate, 1)
+			require.NoError(t, err)
+			t.Cleanup(stmt.Free)
+			count := strings.Count(predicate, "?")
+			bindings := make([]PreparedSourceBinding, count)
+			for i := range bindings {
+				bindings[i] = PreparedSourceBinding{Position: int32(i), Type: types.T_int64.ToType()}
+			}
+			for _, tc := range []struct {
+				name, value  string
+				null, native bool
+			}{
+				{"safe", "7", false, true},
+				{"above maximum", "2147483648", false, false},
+				{"below minimum", "-2147483649", false, false},
+				{"null", "", true, false},
+				{"safe again", "9", false, true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					params := vector.NewVec(types.T_text.ToType(), proc.Mp())
+					t.Cleanup(func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) })
+					values := make([]any, count)
+					for i := range values {
+						value := tc.value
+						if i > 0 && !tc.null {
+							value = "11"
+						}
+						require.NoError(t, vector.AppendBytes(params, []byte(value), tc.null, proc.Mp()))
+						if !tc.null {
+							values[i] = ParamValue{Value: value, IsBinaryProtocol: true, RuntimeType: types.T_int64.ToType(), HasRuntimeType: true}
+						}
+					}
+					proc.SetPrepareParams(params)
+					bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt, bindings, values)
+					require.NoError(t, err)
+					var found bool
+					for _, node := range bound.Plan.GetQuery().Nodes {
+						if node.NodeType != planpb.Node_TABLE_SCAN {
+							continue
+						}
+						for _, filter := range node.FilterList {
+							require.NoError(t, planpb.VisitExprTree(filter, func(expr *Expr) error {
+								fn := expr.GetF()
+								if fn == nil || fn.Func == nil || len(fn.Args) != 2 ||
+									(!isPreparedNumericComparison(fn.Func.ObjName) && fn.Func.ObjName != "in" && fn.Func.ObjName != "not_in") {
+									return nil
+								}
+								found = true
+								if tc.native {
+									require.NotNil(t, fn.Args[0].GetCol(), expr.String())
+									require.Equal(t, int32(types.T_int32), fn.Args[0].Typ.Id)
+									require.True(t, function.ContainsParameter(expr), "proof must retain the executable parameter")
+								} else if count == 1 && !tc.null {
+									require.Nil(t, fn.Args[0].GetCol(), "out-of-domain bindings must not be narrowed")
+								}
+								return nil
+							}))
+						}
+					}
+					if tc.native {
+						require.True(t, found, bound.Plan.String())
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestPreparedIntegerComparisonProofDiagnostics(t *testing.T) {
 	for _, tc := range []struct {
 		name, expression, value string
@@ -1687,7 +1906,7 @@ func TestPreparedIntegerComparisonProofDiagnostics(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := NewMockOptimizer(false, newPlanTestProcess(t))
 			proc := mock.ctxt.GetProcess()
-			params := vector.NewVec(types.T_text.ToType())
+			params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 			defer func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) }()
 			require.NoError(t, vector.AppendBytes(params, []byte(tc.value), tc.null, proc.Mp()))
 			proc.SetPrepareParams(params)
@@ -1712,7 +1931,7 @@ func TestPreparedIntegerComparisonProofDiagnostics(t *testing.T) {
 			require.Empty(t, sink.codes, "a proof must not publish warnings")
 			if tc.warningCode != 0 {
 				input := batch.NewWithSize(1)
-				input.Vecs[0] = vector.NewVec(types.T_int64.ToType())
+				input.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
 				defer input.Clean(proc.Mp())
 				require.NoError(t, vector.AppendFixed(input.Vecs[0], tc.row, false, proc.Mp()))
 				input.SetRowCount(1)
@@ -1754,7 +1973,7 @@ func TestPreparedSingletonJoinIntegerComparison(t *testing.T) {
 			mock.ctxt.tables[table.Name] = table
 			mock.ctxt.objects[table.Name] = &ObjectRef{ObjName: table.Name, Obj: int64(table.TblId)}
 			proc := mock.ctxt.GetProcess()
-			params := vector.NewVec(types.T_text.ToType())
+			params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 			defer func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) }()
 			require.NoError(t, vector.AppendBytes(params, []byte(tc.value), false, proc.Mp()))
 			proc.SetPrepareParams(params)
@@ -1843,6 +2062,107 @@ func TestSingletonProjectedPeerAdmission(t *testing.T) {
 	}
 }
 
+func TestPreparedLowPrecisionFloatMarkerNarrowing(t *testing.T) {
+	decimalSource := types.New(types.T_decimal64, 1, 1)
+	type param struct {
+		value   any
+		binding types.Type
+	}
+	sqlDecimal := param{"0.3", decimalSource}
+	for _, tc := range []struct {
+		name      string
+		predicate string
+		params    []param
+		binary    bool
+		narrowed  int
+	}{
+		{"equal sql decimal", "f = ?", []param{sqlDecimal}, false, 1},
+		{"in sql decimal", "f in (?, 9)", []param{sqlDecimal}, false, 1},
+		{"not in sql decimal", "f not in (?, 9)", []param{sqlDecimal}, false, 1},
+		{"less equal sql decimal", "f <= ?", []param{sqlDecimal}, false, 1},
+		{"between sql decimal", "f between ? and ?", []param{sqlDecimal, {"2", decimalSource}}, false, 2},
+		{"equal sql integer", "f = ?", []param{{int64(257), types.T_int64.ToType()}}, false, 1},
+		{"in sql decimal and integer", "f in (?, ?)", []param{sqlDecimal, {int64(6), types.T_int64.ToType()}}, false, 2},
+		{"in binary double", "f in (?, 9)", []param{{"0.3", types.T_float64.ToType()}}, true, 1},
+		{"in binary text", "f in (?, 9)", []param{{"0.3", types.T_varchar.ToType()}}, true, 1},
+		{"equal hex float text", "f = ?", []param{{"0x1p0", types.T_varchar.ToType()}}, true, 0},
+		{"equal out of range", "f = ?", []param{{"1e300", types.T_float64.ToType()}}, true, 0},
+		{"in out of range", "f in (?, 9)", []param{{"1e300", types.T_float64.ToType()}}, true, 0},
+		{"in one sql value out of range", "f in (?, ?)", []param{sqlDecimal, {"1e39", types.T_float64.ToType()}}, false, 1},
+		{"not in one sql value out of range", "f not in (?, ?)", []param{sqlDecimal, {"1e39", types.T_float64.ToType()}}, false, 1},
+		// in range by the value CAST rounds the marker to (to odd, from the exact source)
+		{"float4 above max binary double", "h <= ?", []param{{"6.0000001", types.T_float64.ToType()}}, true, 0},
+		{"float4 below min binary double", "h >= ?", []param{{"-6.0000001", types.T_float64.ToType()}}, true, 0},
+		{"float4 above max binary text", "h <= ?", []param{{"6.0000001", types.T_varchar.ToType()}}, true, 0},
+		{"float4 above max beyond float64 binary text", "h <= ?", []param{{"6.0000000000000000000000001", types.T_varchar.ToType()}}, true, 0},
+		{"float4 max binary double", "h <= ?", []param{{"6", types.T_float64.ToType()}}, true, 1},
+		{"float4 min binary text", "h >= ?", []param{{"-6", types.T_varchar.ToType()}}, true, 1},
+		{"float8 above max binary double", "g <= ?", []param{{"448.000001", types.T_float64.ToType()}}, true, 0},
+		{"float8 below min binary text", "g >= ?", []param{{"-448.000001", types.T_varchar.ToType()}}, true, 0},
+		{"float8 max binary double", "g <= ?", []param{{"448", types.T_float64.ToType()}}, true, 1},
+		{"float16 above max binary double", "k < ?", []param{{"65505", types.T_float64.ToType()}}, true, 0},
+		{"float16 below min binary text", "k > ?", []param{{"-65505", types.T_varchar.ToType()}}, true, 0},
+		{"float16 above max sql integer", "k < ?", []param{{int64(65505), types.T_int64.ToType()}}, false, 0},
+		{"float16 max binary double", "k <= ?", []param{{"65504", types.T_float64.ToType()}}, true, 1},
+		{"bf16 above max binary double", "f < ?", []param{{"3.39e38", types.T_float64.ToType()}}, true, 0},
+		{"bf16 below min binary text", "f > ?", []param{{"-3.39e38", types.T_varchar.ToType()}}, true, 0},
+		// bf16's printed maximum narrows, as CAST accepts it by its float32 value
+		{"bf16 printed max binary double", "f = ?", []param{{"3.3895314e+38", types.T_float64.ToType()}}, true, 1},
+		{"bf16 printed min binary double", "f = ?", []param{{"-3.3895314e+38", types.T_float64.ToType()}}, true, 1},
+		{"bf16 printed max binary text", "f = ?", []param{{"3.3895314e+38", types.T_varchar.ToType()}}, true, 1},
+		{"bf16 printed min binary text", "f = ?", []param{{"-3.3895314e+38", types.T_varchar.ToType()}}, true, 1},
+		{"bf16 next float32 above max binary double", "f = ?", []param{{"3.3895316e+38", types.T_float64.ToType()}}, true, 0},
+		// as for a literal, only a column narrows the marker
+		{"bf16 expression sql decimal", "cast(id as bf16) = ?", []param{sqlDecimal}, false, 0},
+		{"float4 expression binary double", "cast(id as float4) = ?", []param{{"1.1", types.T_float64.ToType()}}, true, 0},
+		{"bf16 expression in sql decimal", "cast(id as bf16) in (?, 9)", []param{sqlDecimal}, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			proc := mock.ctxt.GetProcess()
+			params := vector.NewVec(types.T_text.ToType(), proc.Mp())
+			defer func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) }()
+			bindings := make([]PreparedSourceBinding, len(tc.params))
+			values := make([]any, len(tc.params))
+			for i, p := range tc.params {
+				require.NoError(t, vector.AppendBytes(params, []byte(fmt.Sprint(p.value)), false, proc.Mp()))
+				bindings[i] = PreparedSourceBinding{Position: int32(i), Type: p.binding}
+				value := ParamValue{Value: p.value, IsBinaryProtocol: tc.binary}
+				if !tc.binary {
+					value.EnableNumericPrefix = true
+					value.SourceType, value.HasSourceType = p.binding, true
+				}
+				values[i] = value
+			}
+			proc.SetPrepareParams(params)
+			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL,
+				"select id from vecblock_t where "+tc.predicate, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			bound, err := BuildPreparedExecutionPlan(&mock.ctxt, stmt, bindings, values)
+			require.NoError(t, err)
+			narrowed, filters := 0, 0
+			for _, node := range bound.Plan.GetQuery().Nodes {
+				for _, filter := range node.FilterList {
+					filters++
+					require.NoError(t, planpb.VisitExprTree(filter, func(expr *Expr) error {
+						if fn := expr.GetF(); fn != nil && fn.Func.ObjName == "cast" &&
+							types.T(expr.Typ.Id).IsLowPrecisionFloat() && function.ContainsParameter(fn.Args[0]) {
+							narrowed++
+						}
+						return nil
+					}))
+				}
+			}
+			require.Positive(t, filters)
+			require.Equal(t, tc.narrowed, narrowed, bound.Plan.String())
+			if tc.narrowed > 0 {
+				require.True(t, bound.ValueDependent, "a narrowed marker must not enter the type-only cache")
+			}
+		})
+	}
+}
+
 func TestPreparedWideIntegerComparisonKeepsColumn(t *testing.T) {
 	for _, predicate := range []string{"val in (?,?)", "val not in (?,?)", "val=?", "?<=val", "val between ? and ?", "val between ? and ? or val between ? and ?"} {
 		for _, value := range []int64{math.MinInt32, math.MaxInt32, math.MinInt32 - 1, math.MaxInt32 + 1} {
@@ -1853,7 +2173,7 @@ func TestPreparedWideIntegerComparisonKeepsColumn(t *testing.T) {
 				require.NoError(t, err)
 				defer stmt.Free()
 				count := tree.ParameterCount(stmt)
-				params := vector.NewVec(types.T_text.ToType())
+				params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 				defer func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) }()
 				bindings := make([]PreparedSourceBinding, count)
 				values := make([]any, count)
@@ -1888,4 +2208,43 @@ func TestPreparedWideIntegerComparisonKeepsColumn(t *testing.T) {
 			})
 		}
 	}
+}
+
+// installTestTypedParams installs typed values parsed from texts, the way the
+// frontend does for a bound EXECUTE.
+func installTestTypedParams(t *testing.T, proc *process.Process, typs []types.Type, texts []string) {
+	t.Helper()
+	typed := batch.NewWithSize(len(typs))
+	for i, typ := range typs {
+		var vec *vector.Vector
+		var err error
+		switch typ.Oid {
+		case types.T_int64:
+			var v int64
+			v, err = strconv.ParseInt(texts[i], 10, 64)
+			require.NoError(t, err)
+			vec, err = vector.NewConstFixed(typ, v, 1, proc.Mp())
+		case types.T_float64:
+			var v float64
+			v, err = strconv.ParseFloat(texts[i], 64)
+			require.NoError(t, err)
+			vec, err = vector.NewConstFixed(typ, v, 1, proc.Mp())
+		case types.T_bool:
+			var v bool
+			v, err = strconv.ParseBool(texts[i])
+			require.NoError(t, err)
+			vec, err = vector.NewConstFixed(typ, v, 1, proc.Mp())
+		case types.T_decimal64:
+			var v types.Decimal64
+			v, err = types.ParseDecimal64(texts[i], typ.Width, typ.Scale)
+			require.NoError(t, err)
+			vec, err = vector.NewConstFixed(typ, v, 1, proc.Mp())
+		default:
+			t.Fatalf("unsupported typed test parameter %s", typ.String())
+		}
+		require.NoError(t, err)
+		typed.Vecs[i] = vec
+	}
+	typed.SetRowCount(1)
+	proc.SetTypedPrepareParams(typed)
 }

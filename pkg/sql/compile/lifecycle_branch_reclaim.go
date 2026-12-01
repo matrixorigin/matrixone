@@ -74,7 +74,7 @@ func (c *Compile) prepareBranchReclaimRC(deadTIDs []uint64, exclusiveSnapshotGat
 		return nil, dag, nil
 	}
 	keys := batch.NewWithSize(1)
-	keys.Vecs[0] = vector.NewVec(types.T_uint64.ToType())
+	keys.Vecs[0] = vector.NewVec(types.T_uint64.ToType(), c.proc.Mp())
 	for _, id := range present {
 		if err = vector.AppendFixed(keys.Vecs[0], id, false, c.proc.Mp()); err != nil {
 			keys.Vecs[0].Free(c.proc.Mp())
@@ -214,7 +214,7 @@ func (c *Compile) compactExpiredAlterDataBranchLineageRC(deadTIDs []uint64) ([]u
 	batchSize := min(128, max(1, int(c.proc.GetLockService().GetConfig().MaxLockRowCount)))
 	for start := 0; start < len(selectedIDs); start += batchSize {
 		keys := batch.NewWithSize(1)
-		keys.Vecs[0] = vector.NewVec(types.T_uint64.ToType())
+		keys.Vecs[0] = vector.NewVec(types.T_uint64.ToType(), c.proc.Mp())
 		for _, id := range selectedIDs[start:min(start+batchSize, len(selectedIDs))] {
 			if err = vector.AppendFixed(keys.Vecs[0], id, false, c.proc.Mp()); err != nil {
 				keys.Vecs[0].Free(c.proc.Mp())
@@ -304,7 +304,7 @@ func (c *Compile) databaseHasBranchLineageRC(tableIDs []uint64) (bool, error) {
 
 // lockBranchCatalogRowsRC retains exact PK locks through the outer owner.
 // Admission locks disable later cumulative range coarsening on this table.
-func (c *Compile) lockBranchCatalogRowsRC(relationName string, keys *batch.Batch) (uint64, error) {
+func (c *Compile) lockBranchCatalogRowsRC(relationName string, keys *batch.Batch, waitPolicy ...lock.WaitPolicy) (uint64, error) {
 	ctx := context.WithValue(
 		defines.AttachAccountId(c.proc.Ctx, catalog.System_Account),
 		defines.LockWriterFairKey{}, false,
@@ -320,7 +320,7 @@ func (c *Compile) lockBranchCatalogRowsRC(relationName string, keys *batch.Batch
 	id := relation.GetTableID(ctx)
 	_, err = lockop.LockRowsForAdmissionWithContext(
 		ctx, c.e, c.proc, id, keys, 0, *keys.Vecs[0].GetType(),
-		lock.LockMode_Exclusive, catalog.System_Account,
+		lock.LockMode_Exclusive, catalog.System_Account, waitPolicy...,
 	)
 	return id, err
 }
@@ -338,7 +338,7 @@ func (c *Compile) branchCatalogRelationIDRC(relationName string) (uint64, error)
 	return relation.GetTableID(ctx), nil
 }
 
-func (c *Compile) loadBranchReclaimComponentsRC(deadTIDs []uint64) (databranchutils.BranchReclaimDag, error) {
+func (c *Compile) loadBranchReclaimComponentsRC(deadTIDs []uint64, waitPolicy ...lock.WaitPolicy) (databranchutils.BranchReclaimDag, error) {
 	return databranchutils.LoadLockedBranchComponents(
 		c.proc.Ctx, deadTIDs,
 		func(ctx context.Context, sql string) (executor.Result, error) {
@@ -349,14 +349,14 @@ func (c *Compile) loadBranchReclaimComponentsRC(deadTIDs []uint64) (databranchut
 		},
 		func(roots []uint64) error {
 			keys := batch.NewWithSize(1)
-			keys.Vecs[0] = vector.NewVec(types.T_uint64.ToType())
+			keys.Vecs[0] = vector.NewVec(types.T_uint64.ToType(), c.proc.Mp())
 			defer keys.Vecs[0].Free(c.proc.Mp())
 			for _, root := range roots {
 				if err := vector.AppendFixed(keys.Vecs[0], root, false, c.proc.Mp()); err != nil {
 					return err
 				}
 			}
-			lockedID, err := c.lockBranchCatalogRowsRC(catalog.MO_BRANCH_METADATA, keys)
+			lockedID, err := c.lockBranchCatalogRowsRC(catalog.MO_BRANCH_METADATA, keys, waitPolicy...)
 			if err != nil {
 				return err
 			}
@@ -380,7 +380,7 @@ func (c *Compile) lockBranchSnapshotNamesRC(names []string) error {
 		return nil
 	}
 	keys := batch.NewWithSize(1)
-	keys.Vecs[0] = vector.NewVec(types.T_varchar.ToType())
+	keys.Vecs[0] = vector.NewVec(types.T_varchar.ToType(), c.proc.Mp())
 	defer keys.Vecs[0].Free(c.proc.Mp())
 	for _, name := range names {
 		if err := vector.AppendBytes(keys.Vecs[0], []byte(name), false, c.proc.Mp()); err != nil {
@@ -412,7 +412,7 @@ func validateActiveBranchDeleteRows(
 ) error {
 	for _, id := range target.TableIDs {
 		row, ok := dag.Info[id]
-		if !ok || row.Deleted || row.Level == databranchutils.AlterLineageLevel {
+		if !ok || row.Deleted || !databranchutils.IsLiveBranchLevel(row.Level) {
 			name := target.Database
 			if target.Table != "" {
 				name += "." + target.Table
@@ -491,7 +491,7 @@ func (c *Compile) validateBranchDeleteDatabaseRC(
 		for _, id := range current {
 			if !slices.Contains(target.TableIDs, id) {
 				row, ok := dag.Info[id]
-				if !ok || row.Deleted || row.Level == databranchutils.AlterLineageLevel {
+				if !ok || row.Deleted || !databranchutils.IsLiveBranchLevel(row.Level) {
 					return moerr.NewInternalErrorf(c.proc.Ctx,
 						"DATA BRANCH DELETE target %s.%s is not an active branch table",
 						target.Database, names[id])

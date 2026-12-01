@@ -21,7 +21,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
-	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -117,7 +116,7 @@ func TestDecodeDatabaseDefaults(t *testing.T) {
 				}
 				r = defaultsResult(t, mp, ids, revisions, versions)
 				if tc.null {
-					nulls.Add(r.Batches[0].Vecs[0].GetNulls(), 0)
+					r.Batches[0].Vecs[0].GetNulls().Add(0)
 				}
 			}
 			defer r.Close()
@@ -151,7 +150,7 @@ func TestDatabaseDefaultsPublicDDLPlans(t *testing.T) {
 			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			p, err := BuildPlan(ctx, stmt, false)
+			p, err := BuildPlan(ctx, stmt, false, nil)
 			require.NoError(t, err)
 			copy := DeepCopyPlan(p)
 			var defaults *planpb.DatabaseDefaults
@@ -171,7 +170,7 @@ func TestDatabaseDefaultsPublicDDLPlans(t *testing.T) {
 	for _, sql := range []string{"alter database mo_catalog collate utf8mb4_bin", "alter database target collate unknown"} {
 		stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
 		require.NoError(t, err)
-		_, err = BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false)
+		_, err = BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
 		stmt.Free()
 		require.Error(t, err)
 	}
@@ -181,7 +180,7 @@ func TestDatabaseDefaultsPublicDDLPlans(t *testing.T) {
 			for _, sql := range []string{"alter database target collate utf8mb4_bin", "create database target collate utf8mb4_bin"} {
 				stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, sql, 1)
 				require.NoError(t, err)
-				_, err = BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false)
+				_, err = BuildPlan(NewMockCompilerContext(false, newPlanTestProcess(t)), stmt, false, nil)
 				stmt.Free()
 				require.ErrorContains(t, err, "protocol version 118")
 			}
@@ -235,7 +234,7 @@ func TestCreateTableInheritsDatabaseDefaults(t *testing.T) {
 			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, tc.sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			p, err := BuildPlan(ctx, stmt, false)
+			p, err := BuildPlan(ctx, stmt, false, nil)
 			if tc.readError {
 				require.ErrorIs(t, err, injected)
 			} else {
@@ -282,9 +281,29 @@ func TestDatabaseDefaultsPreserveReplayedTableCollation(t *testing.T) {
 			require.NoError(t, err)
 			defer stmt.Free()
 			require.Contains(t, sql, "COLLATE=utf8mb4_general_ci")
-			rebound, err := BuildPlan(&mock.ctxt, stmt, false)
+			rebound, err := BuildPlan(&mock.ctxt, stmt, false, nil)
 			require.NoError(t, err)
 			require.Equal(t, uint32(types.CharsetUTF8), rebound.GetDdl().GetCreateTable().TableDef.Cols[0].Typ.Charset)
 		})
 	}
+}
+
+func TestDatabaseDefaultOmitSafeCollationClassification(t *testing.T) {
+	// The SHOW CREATE renderer omits the table-level collation exactly while
+	// the database's defaults still supply utf8mb4_general_ci (review
+	// 6099442104). Prepared reuse revalidates this class, so the
+	// classification must stay identical to the renderer's emission rule.
+	require.True(t, DatabaseDefaultOmitSafeCollation(nil),
+		"an unread default keeps the omission supply class")
+	require.True(t, DatabaseDefaultOmitSafeCollation(&planpb.DatabaseDefaults{DatabaseId: 7}),
+		"an absent defaults row stays in the omission supply class")
+	require.True(t, DatabaseDefaultOmitSafeCollation(
+		&planpb.DatabaseDefaults{DatabaseId: 7, Version: 3, Collation: "utf8mb4_general_ci"}),
+		"a row whose collation is exactly general_ci still supplies the omission")
+	require.False(t, DatabaseDefaultOmitSafeCollation(
+		&planpb.DatabaseDefaults{DatabaseId: 7, Version: 3, Collation: "utf8mb4_bin"}),
+		"any other committed default flips the render to the explicit class")
+	require.False(t, DatabaseDefaultOmitSafeCollation(
+		&planpb.DatabaseDefaults{DatabaseId: 7, Version: 3, Collation: "utf8mb4_0900_ai_ci"}),
+		"a non-general_ci collation never supplies the omission")
 }

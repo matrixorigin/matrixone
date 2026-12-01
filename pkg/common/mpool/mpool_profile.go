@@ -22,18 +22,22 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 )
 
-var profilingEnabled atomic.Bool
-
 // EnableProfiling turns on tracking for off-heap mpool allocations. Ordinary
 // allocations are grouped by sampled call stack; accounted allocations are
 // grouped by their explicit owner/site provenance.
-func EnableProfiling() { profilingEnabled.Store(true) }
+func EnableProfiling() {
+	enabled := true
+	malloc.SetDefaultConfig(malloc.Config{MpoolProfiling: &enabled})
+}
 
 // DisableProfiling turns off per-allocation stack tracking.
-func DisableProfiling() { profilingEnabled.Store(false) }
+func DisableProfiling() {
+	enabled := false
+	malloc.SetDefaultConfig(malloc.Config{MpoolProfiling: &enabled})
+}
 
 // ProfilingEnabled reports whether mpool profiling is active.
-func ProfilingEnabled() bool { return profilingEnabled.Load() }
+func ProfilingEnabled() bool { return malloc.MpoolProfileFraction() != 0 }
 
 // Sharded map to track per-pointer profile sample values for inuse tracking.
 const numProfileShards = 128
@@ -45,6 +49,17 @@ type profileShard struct {
 
 var globalProfileShards [numProfileShards]profileShard
 
+// profileTracked is the global count of live entries across all shards. It
+// backs a bounded empty-store fast path so that plain Free/Realloc retirement
+// of pointer-keyed records can skip the shard lock when no record can exist:
+// profiling disabled from start, or every recorded pointer already retired.
+// Invariant: profileTracked is always >= the number of live entries. Every
+// mutation happens inside the owning shard's critical section; Add(1) is
+// ordered before the map insert and Add(-1) after the map delete. Therefore a
+// load of 0 proves the shards are empty, and a transient overcount only costs
+// the full lookup, whose miss is a no-op nil.
+var profileTracked atomic.Int64
+
 // Accounted allocations already carry stable, bounded provenance. Reusing one
 // synthetic sample per owner/site avoids collecting and hashing the same
 // runtime stack for every vector growth in a hash build.
@@ -54,11 +69,6 @@ func init() {
 	for i := range globalProfileShards {
 		globalProfileShards[i].m = make(map[uintptr]*malloc.HeapSampleValues, 64)
 	}
-	// Register with the malloc config system so that patching MpoolProfiling
-	// via malloc.SetDefaultConfig dynamically enables/disables profiling.
-	malloc.SetMpoolProfilingHandler(func(enabled bool) {
-		profilingEnabled.Store(enabled)
-	})
 }
 
 func getProfileShard(ptr uintptr) *profileShard {
@@ -72,11 +82,12 @@ func getProfileShard(ptr uintptr) *profileShard {
 }
 
 func profileRecordAlloc(skip int, ptr uintptr, sz int64) {
-	if !profilingEnabled.Load() {
+	fraction := malloc.MpoolProfileFraction()
+	if fraction == 0 {
 		return
 	}
 	profiler := malloc.GlobalProfiler()
-	values := profiler.Sample(skip, 1)
+	values := profiler.Sample(skip, fraction)
 	values.Bytes.Allocated.Add(uint64(sz))
 	values.Objects.Allocated.Add(1)
 	values.Bytes.Inuse.Add(sz)
@@ -95,7 +106,14 @@ func profileRecordFree(ptr uintptr, sz int64) {
 // Detach address-keyed state before the physical allocator can reuse its address.
 // The caller owns the returned sample until rollback or successful retirement.
 func profileDetach(ptr uintptr) *malloc.HeapSampleValues {
-	if !profilingEnabled.Load() {
+	// Retirement is record-driven, not toggle-driven: a pointer recorded while
+	// profiling was on must still retire on Free/teardown/Realloc when
+	// profiling is turned off later, otherwise the released address keeps a
+	// phantom sample with stale inuse accounting. The empty-store count keeps
+	// the profiling-off default at one atomic read, exactly like the alloc
+	// direction's enabled gate; a non-empty store takes the same shard-lock
+	// lookup that the enabled path has always paid.
+	if profileTracked.Load() == 0 {
 		return nil
 	}
 	shard := getProfileShard(ptr)
@@ -103,6 +121,7 @@ func profileDetach(ptr uintptr) *malloc.HeapSampleValues {
 	values, ok := shard.m[ptr]
 	if ok {
 		delete(shard.m, ptr)
+		profileTracked.Add(-1)
 	}
 	shard.mu.Unlock()
 	return values
@@ -112,6 +131,9 @@ func profileRestore(ptr uintptr, values *malloc.HeapSampleValues) {
 	if values != nil {
 		shard := getProfileShard(ptr)
 		shard.mu.Lock()
+		if _, ok := shard.m[ptr]; !ok {
+			profileTracked.Add(1)
+		}
 		shard.m[ptr] = values
 		shard.mu.Unlock()
 	}

@@ -88,6 +88,13 @@ const (
 	T_text     T = 71
 	T_datalink T = 72
 
+	// scalar low-precision floats (#20567). Stored as fixed-width uint16/uint8;
+	// arithmetic runs on the float32 bridge (see float16.go/float8.go/float4.go).
+	T_bf16    T = 73 // SQL bf16    (bfloat16, 2 bytes)
+	T_float16 T = 74 // SQL float16 (IEEE binary16, 2 bytes)
+	T_float8  T = 75 // SQL float8  (FP8 e4m3, 1 byte)
+	T_float4  T = 76 // SQL float4  (FP4 e2m1, 1 byte)
+
 	// Transaction TS
 	T_TS       T = 100
 	T_Rowid    T = 101
@@ -104,6 +111,8 @@ const (
 	T_array_float16 T = 227 // In SQL , it is vecf16  (IEEE fp16/half)
 	T_array_int8    T = 228 // In SQL , it is vecint8  (int8)
 	T_array_uint8   T = 229 // In SQL , it is vecuint8 (uint8)
+	T_array_float8  T = 230 // In SQL , it is vecf8 (MXFP8 block-scaled, see vecblock.go)
+	T_array_float4  T = 231 // In SQL , it is vecf4 (NVFP4 block-scaled, see vecblock.go)
 
 	//note: max value of uint8 is 255
 )
@@ -119,7 +128,33 @@ const (
 	ArrayFloat16SQLName = "vecf16"
 	ArrayInt8SQLName    = "vecint8"
 	ArrayUint8SQLName   = "vecuint8"
+	ArrayFloat8SQLName  = "vecf8"
+	ArrayFloat4SQLName  = "vecf4"
 )
+
+// ArrayTypeBySQLName returns the T_array_* type for a lowercase SQL type name
+// (e.g. "vecf8" -> T_array_float8).
+func ArrayTypeBySQLName(name string) (T, bool) {
+	switch name {
+	case ArrayFloat32SQLName:
+		return T_array_float32, true
+	case ArrayFloat64SQLName:
+		return T_array_float64, true
+	case ArrayBF16SQLName:
+		return T_array_bf16, true
+	case ArrayFloat16SQLName:
+		return T_array_float16, true
+	case ArrayInt8SQLName:
+		return T_array_int8, true
+	case ArrayUint8SQLName:
+		return T_array_uint8, true
+	case ArrayFloat8SQLName:
+		return T_array_float8, true
+	case ArrayFloat4SQLName:
+		return T_array_float4, true
+	}
+	return 0, false
+}
 
 // ArraySQLName returns the lowercase SQL type name for an array element type
 // (e.g. T_array_float32 -> "vecf32"), or "" if t is not an array/vector type.
@@ -137,6 +172,10 @@ func (t T) ArraySQLName() string {
 		return ArrayInt8SQLName
 	case T_array_uint8:
 		return ArrayUint8SQLName
+	case T_array_float8:
+		return ArrayFloat8SQLName
+	case T_array_float4:
+		return ArrayFloat4SQLName
 	}
 	return ""
 }
@@ -479,12 +518,6 @@ func (b *Blockid) Unmarshal(data []byte) error {
 	return nil
 }
 
-// Fixed bytes.   Decimal64/128 and Varlena are not included because they
-// has special meanings.  In general you cannot compare them as bytes.
-type FixedBytes interface {
-	TS | Rowid
-}
-
 type Ints interface {
 	int8 | int16 | int32 | int64
 }
@@ -546,6 +579,28 @@ type FixedSizeTExceptStrType interface {
 	bool | OrderedT | Decimal | TS | Rowid | Uuid | Blockid
 }
 
+// LowPrecFloat is the set of scalar low-precision float types (bf16/float16/float8/
+// float4): fixed-size values that widen losslessly to float32. It combines the
+// fixed-size storage bound (so DecodeFixed / column accessors work) with the
+// ToFloat32 method (so ordering / compare / sum / min-max / cast helpers compute by
+// float VALUE, not raw bits). The union + method together admit exactly the four
+// types. It is the single constraint for the generic helpers these types share
+// instead of an inline `interface{ ToFloat32() float32 }` repeated per site.
+type LowPrecFloat interface {
+	FixedSizeTExceptStrType
+	ToFloat32() float32
+}
+
+// CanonicalLowPrecFloat stores a zero of either sign as +0 (code 0 in every format), so
+// equal bf16/float16/float8/float4 values have equal bits for hashing and equality.
+func CanonicalLowPrecFloat[T LowPrecFloat](v T) T {
+	if v.ToFloat32() == 0 {
+		var zero T
+		return zero
+	}
+	return v
+}
+
 type Number interface {
 	Ints | UInts | Floats | Decimal
 }
@@ -595,6 +650,10 @@ var Types = map[string]T{
 	"text":       T_text,
 	"datalink":   T_datalink,
 	"blob":       T_blob,
+	"bf16":       T_bf16,
+	"float16":    T_float16,
+	"float8":     T_float8,
+	"float4":     T_float4,
 	"uuid":       T_uuid,
 
 	"transaction timestamp": T_TS,
@@ -607,6 +666,8 @@ var Types = map[string]T{
 	"array float16": T_array_float16,
 	"array int8":    T_array_int8,
 	"array uint8":   T_array_uint8,
+	"array float8":  T_array_float8,
+	"array float4":  T_array_float4,
 }
 
 func New(oid T, width, scale int32) Type {
@@ -687,21 +748,11 @@ func (t Type) IsTuple() bool {
 }
 
 func (t Type) IsInt() bool {
-	switch t.Oid {
-	case T_int8, T_int16, T_int32, T_int64:
-		return true
-	default:
-		return false
-	}
+	return t.Oid.IsSignedInt()
 }
 
 func (t Type) IsUInt() bool {
-	switch t.Oid {
-	case T_uint8, T_uint16, T_uint32, T_uint64:
-		return true
-	default:
-		return false
-	}
+	return t.Oid.IsUnsignedInt()
 }
 
 func (t Type) IsIntOrUint() bool {
@@ -727,21 +778,11 @@ func (t Type) MediumIntBounds() (min, max int64, ok bool) {
 }
 
 func (t Type) IsFloat() bool {
-	switch t.Oid {
-	case T_float32, T_float64:
-		return true
-	default:
-		return false
-	}
+	return t.Oid.IsFloat()
 }
 
 func (t Type) IsDecimal() bool {
-	switch t.Oid {
-	case T_decimal64, T_decimal128, T_decimal256:
-		return true
-	default:
-		return false
-	}
+	return t.Oid.IsDecimal()
 }
 
 func (t Type) IsNumeric() bool {
@@ -794,10 +835,24 @@ func (t Type) DescString() string {
 		return fmt.Sprintf("VECINT8(%d)", t.Width)
 	case T_array_uint8:
 		return fmt.Sprintf("VECUINT8(%d)", t.Width)
+	case T_array_float8:
+		return fmt.Sprintf("VECF8(%d)", t.Width)
+	case T_array_float4:
+		return fmt.Sprintf("VECF4(%d)", t.Width)
 	}
 	return t.Oid.String()
 }
 
+// ArrayCellBytes returns the cell byte length of a T_array_* type of dimension Width.
+func (t Type) ArrayCellBytes() int {
+	if f, ok := t.Oid.BlockScaledFormat(); ok {
+		return BlockScaledCellSize(f, int(t.Width))
+	}
+	return int(t.Width) * t.GetArrayElementSize()
+}
+
+// GetArrayElementSize returns the element byte size of an IsArrayRelate type; it
+// panics for any other type, including vecf8/vecf4.
 func (t Type) GetArrayElementSize() int {
 	switch t.Oid {
 	case T_array_float32:
@@ -834,82 +889,22 @@ func (t Type) Eq(b Type) bool {
 }
 
 func (t T) ToType() Type {
-	var typ Type
-
-	typ.Oid = t
-	switch t {
-	case T_bool:
-		typ.Size = 1
-	case T_bit:
-		typ.Size = 8
-		typ.Width = MaxBitLen
-	case T_int8:
-		typ.Size = 1
-	case T_int16:
-		typ.Size = 2
-	case T_int32, T_date:
-		typ.Size = 4
-	case T_int64, T_datetime, T_time, T_timestamp:
-		typ.Size = 8
-	case T_year:
-		typ.Size = 2
-		typ.Width = 4
-	case T_uint8:
-		typ.Size = 1
-	case T_uint16:
-		typ.Size = 2
-	case T_uint32:
-		typ.Size = 4
-	case T_uint64:
-		typ.Size = 8
-	case T_float32:
-		typ.Size = 4
-	case T_float64:
-		typ.Size = 8
-	case T_decimal64:
-		typ.Size = 8
-		typ.Width = 18
-	case T_decimal128:
-		typ.Size = 16
-		typ.Width = 38
-	case T_decimal256:
-		typ.Size = 32
-		typ.Width = 76
-	case T_uuid:
-		typ.Size = 16
-	case T_TS:
-		typ.Size = TxnTsSize
-	case T_Rowid:
-		typ.Size = RowidSize
-	case T_Blockid:
-		typ.Size = BlockidSize
-	case T_json, T_blob, T_text, T_datalink, T_geometry, T_geometry32:
-		typ.Size = VarlenaSize
-	case T_char:
-		typ.Size = VarlenaSize
-		typ.Width = MaxCharLen
-	case T_varchar:
-		typ.Size = VarlenaSize
-		typ.Width = MaxVarcharLen
-	case T_array_float32, T_array_float64, T_array_bf16, T_array_float16, T_array_int8, T_array_uint8:
-		typ.Size = VarlenaSize
-		typ.Width = MaxArrayDimension
-	case T_binary:
-		typ.Size = VarlenaSize
-		typ.Width = MaxBinaryLen
-	case T_varbinary:
-		typ.Size = VarlenaSize
-		typ.Width = MaxVarBinaryLen
-	case T_enum:
-		typ.Size = 2
-	case T_any:
-		// XXX I don't know about this one ...
-		typ.Size = 0
-	default:
+	typ, ok := t.TryToType()
+	if !ok {
 		panic("Unknown type")
 	}
-	typ.Charset = CharsetType(t)
 	return typ
+}
+
+// TryToType returns the default type for a supported OID.
+func (t T) TryToType() (Type, bool) {
+	d := traits[t].deflt
+	if !d.ok {
+		return Type{}, false
+	}
+	typ := Type{Oid: t, Size: d.size, Width: d.width}
+	typ.Charset = CharsetType(t)
+	return typ, true
 }
 
 func (t T) ToTypeWithScale(scale int32) Type {
@@ -919,280 +914,32 @@ func (t T) ToTypeWithScale(scale int32) Type {
 }
 
 func (t T) String() string {
-	switch t {
-	case T_any:
-		return "ANY"
-	case T_bool:
-		return "BOOL"
-	case T_bit:
-		return "BIT"
-	case T_int8:
-		return "TINYINT"
-	case T_int16:
-		return "SMALLINT"
-	case T_int32:
-		return "INT"
-	case T_int64:
-		return "BIGINT"
-	case T_uint8:
-		return "TINYINT UNSIGNED"
-	case T_uint16:
-		return "SMALLINT UNSIGNED"
-	case T_uint32:
-		return "INT UNSIGNED"
-	case T_uint64:
-		return "BIGINT UNSIGNED"
-	case T_float32:
-		return "FLOAT"
-	case T_float64:
-		return "DOUBLE"
-	case T_date:
-		return "DATE"
-	case T_datetime:
-		return "DATETIME"
-	case T_time:
-		return "TIME"
-	case T_timestamp:
-		return "TIMESTAMP"
-	case T_char:
-		return "CHAR"
-	case T_varchar:
-		return "VARCHAR"
-	case T_binary:
-		return "BINARY"
-	case T_varbinary:
-		return "VARBINARY"
-	case T_json:
-		return "JSON"
-	case T_geometry:
-		return "GEOMETRY"
-	case T_geometry32:
-		return "GEOMETRY32"
-	case T_tuple:
-		return "TUPLE"
-	case T_decimal64:
-		return "DECIMAL64"
-	case T_decimal128:
-		return "DECIMAL128"
-	case T_decimal256:
-		return "DECIMAL256"
-	case T_blob:
-		return "BLOB"
-	case T_text:
-		return "TEXT"
-	case T_datalink:
-		return "DATALINK"
-	case T_TS:
-		return "TRANSACTION TIMESTAMP"
-	case T_Objectid:
-		return "OBJECTID"
-	case T_Rowid:
-		return "ROWID"
-	case T_uuid:
-		return "UUID"
-	case T_Blockid:
-		return "BLOCKID"
-	case T_interval:
-		return "INTERVAL"
-	case T_year:
-		return "YEAR"
-	case T_array_float32:
-		return "VECF32"
-	case T_array_float64:
-		return "VECF64"
-	case T_array_bf16:
-		return "VECBF16"
-	case T_array_float16:
-		return "VECF16"
-	case T_array_int8:
-		return "VECINT8"
-	case T_array_uint8:
-		return "VECUINT8"
-	case T_enum:
-		return "ENUM"
+	if name := traits[t].name; name != "" {
+		return name
 	}
 	return fmt.Sprintf("unexpected type: %d", t)
 }
 
 // OidString returns T string
 func (t T) OidString() string {
-	switch t {
-	case T_uuid:
-		return "T_uuid"
-	case T_json:
-		return "T_json"
-	case T_geometry:
-		return "T_geometry"
-	case T_geometry32:
-		return "T_geometry32"
-	case T_bool:
-		return "T_bool"
-	case T_bit:
-		return "T_bit"
-	case T_int64:
-		return "T_int64"
-	case T_int32:
-		return "T_int32"
-	case T_int16:
-		return "T_int16"
-	case T_int8:
-		return "T_int8"
-	case T_float64:
-		return "T_float64"
-	case T_float32:
-		return "T_float32"
-	case T_uint8:
-		return "T_uint8"
-	case T_uint16:
-		return "T_uint16"
-	case T_uint32:
-		return "T_uint32"
-	case T_uint64:
-		return "T_uint64"
-	case T_char:
-		return "T_char"
-	case T_varchar:
-		return "T_varchar"
-	case T_binary:
-		return "T_binary"
-	case T_varbinary:
-		return "T_varbinary"
-	case T_date:
-		return "T_date"
-	case T_datetime:
-		return "T_datetime"
-	case T_time:
-		return "T_time"
-	case T_timestamp:
-		return "T_timestamp"
-	case T_decimal64:
-		return "T_decimal64"
-	case T_decimal128:
-		return "T_decimal128"
-	case T_decimal256:
-		return "T_decimal256"
-	case T_blob:
-		return "T_blob"
-	case T_text:
-		return "T_text"
-	case T_datalink:
-		return "T_datalink"
-	case T_TS:
-		return "T_TS"
-	case T_Rowid:
-		return "T_Rowid"
-	case T_Blockid:
-		return "T_Blockid"
-	case T_interval:
-		return "T_interval"
-	case T_year:
-		return "T_year"
-	case T_enum:
-		return "T_enum"
-	case T_array_float32:
-		return "T_array_float32"
-	case T_array_float64:
-		return "T_array_float64"
-	case T_array_bf16:
-		return "T_array_bf16"
-	case T_array_float16:
-		return "T_array_float16"
-	case T_array_int8:
-		return "T_array_int8"
-	case T_array_uint8:
-		return "T_array_uint8"
+	if name := traits[t].oidName; name != "" {
+		return name
 	}
 	return "unknown_type"
 }
 
 // TypeLen returns type's length whose type oid is T
 func (t T) TypeLen() int {
-	switch t {
-	case T_any:
-		return 0
-	case T_bit:
-		return 8
-	case T_int8, T_bool:
-		return 1
-	case T_int16:
-		return 2
-	case T_int32, T_date:
-		return 4
-	case T_int64, T_datetime, T_time, T_timestamp:
-		return 8
-	case T_year:
-		return 2
-	case T_uint8:
-		return 1
-	case T_uint16:
-		return 2
-	case T_uint32:
-		return 4
-	case T_uint64:
-		return 8
-	case T_float32:
-		return 4
-	case T_float64:
-		return 8
-	case T_char, T_varchar, T_json, T_blob, T_text, T_binary, T_varbinary, T_array_float32, T_array_float64, T_array_bf16, T_array_float16, T_array_int8, T_array_uint8, T_datalink, T_geometry, T_geometry32:
-		return VarlenaSize
-	case T_decimal64:
-		return 8
-	case T_decimal128:
-		return 16
-	case T_decimal256:
-		return 32
-	case T_uuid:
-		return 16
-	case T_TS:
-		return TxnTsSize
-	case T_Rowid:
-		return RowidSize
-	case T_Blockid:
-		return BlockidSize
-	case T_tuple, T_interval:
-		return 0
-	case T_enum:
-		return 2
+	if l := traits[t].typeLen; l.ok {
+		return int(l.n)
 	}
 	panic(fmt.Sprintf("unknown type %d", t))
 }
 
 // FixedLength dangerous code, use TypeLen() if you don't want -8, -16, -24
 func (t T) FixedLength() int {
-	switch t {
-	case T_any:
-		return 0
-	case T_bit:
-		return 8
-	case T_int8, T_uint8, T_bool:
-		return 1
-	case T_int16, T_uint16:
-		return 2
-	case T_year:
-		return 2
-	case T_int32, T_uint32, T_date, T_float32:
-		return 4
-	case T_int64, T_uint64, T_datetime, T_time, T_float64, T_timestamp:
-		return 8
-	case T_decimal64:
-		return 8
-	case T_decimal128:
-		return 16
-	case T_decimal256:
-		return 32
-	case T_uuid:
-		return 16
-	case T_TS:
-		return TxnTsSize
-	case T_Rowid:
-		return RowidSize
-	case T_Blockid:
-		return BlockidSize
-	case T_char, T_varchar, T_blob, T_json, T_text, T_binary, T_varbinary, T_array_float32, T_array_float64, T_array_bf16, T_array_float16, T_array_int8, T_array_uint8, T_datalink, T_geometry, T_geometry32:
-		return -24
-	case T_enum:
-		return 2
+	if l := traits[t].fixedLen; l.ok {
+		return int(l.n)
 	}
 	panic(moerr.NewInternalErrorNoCtx(fmt.Sprintf("unknown type %d", t)))
 }
@@ -1202,48 +949,32 @@ func (t T) IsFixedLen() bool {
 }
 
 func (t T) IsOrdered() bool {
-	switch t {
-	case T_int8, T_int16, T_int32, T_int64,
-		T_uint8, T_uint16, T_uint32, T_uint64,
-		T_float32, T_float64,
-		T_date, T_time, T_datetime, T_timestamp, T_year,
-		T_bit:
-		return true
-	default:
-		return false
-	}
+	return t.is(flagOrdered)
 }
 
 // IsUnsignedInt return true if the types.T is UnSigned integer type
 func (t T) IsUnsignedInt() bool {
-	if t == T_uint8 || t == T_uint16 || t == T_uint32 || t == T_uint64 {
-		return true
-	}
-	return false
+	return t.is(flagUnsignedInt)
 }
 
 // IsSignedInt return true if the types.T is Signed integer type
 func (t T) IsSignedInt() bool {
-	if t == T_int8 || t == T_int16 || t == T_int32 || t == T_int64 {
-		return true
-	}
-	return false
+	return t.is(flagSignedInt)
 }
 
 // IsInteger if expr type is integer return true,else return false
 func (t T) IsInteger() bool {
-	if t.IsUnsignedInt() || t.IsSignedInt() {
-		return true
-	}
-	return false
+	return t.is(flagSignedInt | flagUnsignedInt)
 }
 
 // IsFloat return true if the types.T is floating Point Types
 func (t T) IsFloat() bool {
-	if t == T_float32 || t == T_float64 {
-		return true
-	}
-	return false
+	return t.is(flagFloat)
+}
+
+// IsLowPrecisionFloat reports the scalar bf16, float16, float8 and float4 types.
+func (t T) IsLowPrecisionFloat() bool {
+	return t.is(flagLowPrecisionFloat)
 }
 
 // IsEnum return true if the types.T is Enum type
@@ -1254,27 +985,38 @@ func (t T) IsEnum() bool {
 // IsMySQLString return true if the types.T is a MySQL string type (https://dev.mysql.com/doc/refman/8.0/en/string-types.html)
 // NOTE: types.IsVarlen() and t.IsMySQLString() are different. t.IsMySQLString() doesn't have T_Json type.
 func (t T) IsMySQLString() bool {
-	// NOTE: Don't replace this with t.FixedLength()<0
-	// The t.FixedLength()<0 logic includes T_Json, which is not a MySQL string type.
-	if t == T_char || t == T_varchar || t == T_blob || t == T_text || t == T_binary || t == T_varbinary {
-		return true
-	}
-	return false
+	return t.is(flagMySQLString)
 }
 
 func (t T) IsDateRelate() bool {
-	if t == T_date || t == T_datetime || t == T_timestamp || t == T_time || t == T_year {
-		return true
-	}
-	return false
+	return t.is(flagDateRelate)
 }
 
+// IsArrayRelate reports the fixed-element vector types, whose cell is Width
+// elements of GetArrayElementSize bytes. It excludes vecf8/vecf4.
 func (t T) IsArrayRelate() bool {
-	if t == T_array_float32 || t == T_array_float64 ||
-		t == T_array_bf16 || t == T_array_float16 || t == T_array_int8 || t == T_array_uint8 {
-		return true
+	return t.is(flagArrayRelate)
+}
+
+// IsBlockScaledArray reports vecf8/vecf4, whose cell is a vecblock.go cell.
+func (t T) IsBlockScaledArray() bool {
+	return t.is(flagBlockScaledArray)
+}
+
+// IsArray reports every T_array_* type: IsArrayRelate or IsBlockScaledArray.
+func (t T) IsArray() bool {
+	return t.is(flagArrayRelate | flagBlockScaledArray)
+}
+
+// BlockScaledFormat returns the cell format of vecf8/vecf4.
+func (t T) BlockScaledFormat() (BlockScaledFormat, bool) {
+	switch t {
+	case T_array_float8:
+		return BlockScaledMXFP8, true
+	case T_array_float4:
+		return BlockScaledNVFP4, true
 	}
-	return false
+	return 0, false
 }
 
 func (t T) IsDatalink() bool {
@@ -1283,8 +1025,29 @@ func (t T) IsDatalink() bool {
 
 // IsDecimal return true if the types.T is decimal64 or decimal128
 func (t T) IsDecimal() bool {
-	if t == T_decimal64 || t == T_decimal128 || t == T_decimal256 {
-		return true
-	}
-	return false
+	return t.is(flagDecimal)
+}
+
+// Numeric type attribute bits shared by the plan-side attribute channel
+// (plan.Type numeric_attributes), the durable catalog mask
+// (mo_columns.att_is_unsigned for DECIMAL rows), and the in-memory engine
+// mirror (engine.Attribute.NumericAttributes).
+const (
+	// NumericAttributeUnsigned marks the MySQL UNSIGNED domain bit.
+	NumericAttributeUnsigned uint32 = 0x1
+	// NumericAttributeZerofill marks the MySQL ZEROFILL presentation bit.
+	// Declared ZEROFILL implies UNSIGNED, so authoring normalizes a zerofill
+	// declaration to NumericAttributeZerofillMask (both bits set).
+	NumericAttributeZerofill uint32 = 0x2
+	// NumericAttributeMask is the union of the legal attribute bits.
+	NumericAttributeMask = NumericAttributeUnsigned | NumericAttributeZerofill
+	// NumericAttributeZerofillMask is the normalized stored form of a ZEROFILL
+	// declaration (unsigned bit set, since ZEROFILL implies UNSIGNED).
+	NumericAttributeZerofillMask = NumericAttributeUnsigned | NumericAttributeZerofill
+)
+
+// IsAttributedDecimalOid reports whether oid is a decimal family OID that can
+// legally carry a nonzero numeric attribute mask.
+func (t T) IsAttributedDecimalOid() bool {
+	return t.IsDecimal()
 }

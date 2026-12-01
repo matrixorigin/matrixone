@@ -15,6 +15,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math"
@@ -47,23 +48,6 @@ func NewTestTxnService(
 	sender rpc.TxnSender,
 	clock clock.Clock) TxnService {
 	return NewTestTxnServiceWithLog(t, shard, sender, clock, nil)
-}
-
-// NewTestTxnServiceWithAllocator create a test TxnService for test
-func NewTestTxnServiceWithAllocator(
-	t *testing.T,
-	shard uint64,
-	sender rpc.TxnSender,
-	clock clock.Clock,
-	allocator lockservice.LockTableAllocator) TxnService {
-	return NewTestTxnServiceWithLogAndZombieAndLockTableAllocator(
-		t,
-		shard,
-		sender,
-		clock,
-		nil,
-		time.Minute,
-		allocator)
 }
 
 // NewTestTxnServiceWithLog is similar to NewTestTxnService, used to recovery tests
@@ -155,11 +139,6 @@ func NewTestClock(start int64) clock.Clock {
 	}, math.MaxInt64)
 }
 
-// NewTestSpecClock create test clock with timestamp factory
-func NewTestSpecClock(fn func() int64) clock.Clock {
-	return clock.NewHLCClock(fn, math.MaxInt64)
-}
-
 // TestSender test TxnSender for sending messages between TxnServices
 type TestSender struct {
 	router map[string]rpc.TxnRequestHandleFunc
@@ -212,12 +191,34 @@ func (s *TestSender) Send(ctx context.Context, requests []txn.TxnRequest) (*rpc.
 
 		resp := txn.TxnResponse{}
 		h := s.router[s.getRouteKey(req.Method, req.GetTargetTN())]
+		req = ownPayloads(req)
 		if err := h(ctx, &req, &resp); err != nil {
 			return nil, moerr.AttachCause(ctx, err)
 		}
 		responses = append(responses, resp)
 	}
 	return &rpc.SendResult{Responses: responses}, nil
+}
+
+// ownPayloads gives the handler its own copy of req's CN payloads, as the
+// wire does: TN may keep views of a payload after the RPC returns, while the
+// CN reuses its payload buffer once its commit ends.
+func ownPayloads(req txn.TxnRequest) txn.TxnRequest {
+	if req.CNRequest != nil {
+		cn := *req.CNRequest
+		cn.Payload = bytes.Clone(cn.Payload)
+		req.CNRequest = &cn
+	}
+	if req.CommitRequest != nil {
+		commit := *req.CommitRequest
+		commit.Payload = make([]*txn.TxnRequest, len(req.CommitRequest.Payload))
+		for i, payload := range req.CommitRequest.Payload {
+			owned := ownPayloads(*payload)
+			commit.Payload[i] = &owned
+		}
+		req.CommitRequest = &commit
+	}
+	return req
 }
 
 // Close close the test TxnSender

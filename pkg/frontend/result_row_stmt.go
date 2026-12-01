@@ -383,6 +383,47 @@ func publishSelectResultMetadata(ses *Session, execCtx *ExecCtx) error {
 	return execCtx.resper.RespPreMeta(execCtx, columns)
 }
 
+// updateWithChangedRowsSemanticsCoversSpool decides whether a divergence
+// between the DML RETURNING spool row count and runResult.AffectRows is legal.
+//
+// The spool holds the final image of every row the DML matched, so its row
+// count equals the matched-row count. runResult.AffectRows is the
+// client-protocol affected-row count: with CLIENT_FOUND_ROWS enabled it is
+// also the matched-row count, but on a default-capability session an UPDATE
+// reports only physically changed rows (MySQL changed-row semantics). There,
+// and only there, a no-op or partially no-op UPDATE legitimately spools more
+// row images than the affected-row count reports; the invariant that still
+// holds -- and is enforced -- is that every changed row is covered by a
+// spooled matched image, i.e. spooled >= affected. Every other statement kind
+// and capability keeps the original strict-equality guard: INSERT and DELETE
+// count each spooled row as affected, MERGE action rows are never
+// changed-row filtered, and ODKU RETURNING is rejected upstream before this
+// point. See issue #31422.
+func updateWithChangedRowsSemanticsCoversSpool(ses *Session, execCtx *ExecCtx, spooled, affected uint64) bool {
+	return spoolCoversAffectedRows(spooled, affected, updateStmtWithChangedRowSemantics(ses, execCtx))
+}
+
+// spoolCoversAffectedRows is the pure gate predicate: strict equality always
+// passes; a larger spool passes only for changed-row UPDATE semantics; every
+// other divergence fails.
+func spoolCoversAffectedRows(spooled, affected uint64, updateChangedRows bool) bool {
+	if spooled == affected {
+		return true
+	}
+	return updateChangedRows && spooled > affected
+}
+
+// updateStmtWithChangedRowSemantics reports whether this statement is an
+// UPDATE planned for a session whose protocol reports changed rows only
+// (CLIENT_FOUND_ROWS disabled).
+func updateStmtWithChangedRowSemantics(ses *Session, execCtx *ExecCtx) bool {
+	if !countUpdateChangedRows(ses) {
+		return false
+	}
+	query := execCtx.cw.Plan().GetQuery()
+	return query != nil && query.StmtType == plan.Query_UPDATE
+}
+
 // executeResultRowStmt run the statemet that responses result rows
 func executeResultRowStmt(ses *Session, execCtx *ExecCtx) (err error) {
 	var columns []interface{}
@@ -415,7 +456,8 @@ func executeResultRowStmt(ses *Session, execCtx *ExecCtx) (err error) {
 		ses.rs = &plan.ResultColDef{ResultCols: colDefs}
 		execCtx.returning.columns = columns
 		execCtx.returning.affectedRows = execCtx.runResult.AffectRows
-		if got := execCtx.returning.spool.RowCount(); got != execCtx.runResult.AffectRows {
+		if got := execCtx.returning.spool.RowCount(); got != execCtx.runResult.AffectRows &&
+			!updateWithChangedRowsSemanticsCoversSpool(ses, execCtx, got, execCtx.runResult.AffectRows) {
 			return moerr.NewInternalErrorf(execCtx.reqCtx,
 				"DML RETURNING row count %d does not match affected rows %d", got, execCtx.runResult.AffectRows)
 		}
@@ -697,6 +739,16 @@ func (resper *MysqlResp) writeColumnDefs(ses *Session, execCtx *ExecCtx, columns
 	return
 }
 
+// hasExplainRoleRules uses the snapshot that supplied the query's rules,
+// including the retained snapshot marker for prepared execution.
+func (execCtx *ExecCtx) hasExplainRoleRules() bool {
+	if execCtx.input != nil && execCtx.input.rewritePolicy != nil && len(execCtx.input.rewritePolicy.roleRules) > 0 {
+		return true
+	}
+	cw, ok := execCtx.cw.(*TxnComputationWrapper)
+	return ok && cw.preparedStmt != nil && cw.preparedStmt.rewritePolicyHasRoleRules
+}
+
 func (resper *MysqlResp) respStreamResultRow(ses *Session,
 	execCtx *ExecCtx) (err error) {
 	ses.EnterFPrint(FPRespStreamResultRow)
@@ -766,11 +818,15 @@ func (resper *MysqlResp) respStreamResultRow(ses *Session,
 			return
 		}
 
+		option.ResultRowsOnly = execCtx.hasExplainRoleRules()
+		option.ResultRowsLine = execCtx.explainResultRowsLine
 		err = explainQuery.ExplainPlan(execCtx.reqCtx, buffer, option)
 		if err != nil {
 			return
 		}
-		appendSchedulingExplain(buffer, schedulingTraceForExplain(ses, execCtx.cw))
+		if !option.ResultRowsOnly {
+			appendSchedulingExplain(buffer, schedulingTraceForExplain(ses, execCtx.cw))
+		}
 
 		err = buildMoExplainQuery(execCtx, explainColName, buffer, ses, getDataFromPipeline)
 		if err != nil {
@@ -793,13 +849,17 @@ func (resper *MysqlResp) respStreamResultRow(ses *Session,
 
 		txnCompileWrapper := execCtx.cw.(*TxnComputationWrapper)
 		reader := bufio.NewReader(txnCompileWrapper.explainBuffer)
+		var trace schedule.Trace
+		if !execCtx.hasExplainRoleRules() {
+			trace = schedulingTraceForExplain(ses, execCtx.cw)
+		}
 		err = buildMoExplainPhyPlan(
 			execCtx,
 			explainColName,
 			reader,
 			ses,
 			getDataFromPipeline,
-			schedulingTraceForExplain(ses, execCtx.cw),
+			trace,
 		)
 		if err != nil {
 			return

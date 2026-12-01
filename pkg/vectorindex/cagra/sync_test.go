@@ -88,7 +88,7 @@ func installNextChunkIdMock(t *testing.T, proc *process.Process, nextId int64) f
 			t.Fatalf("unexpected runSql call from sync: %s", sql)
 		}
 		b := batch.NewWithSize(1)
-		b.Vecs[0] = vector.NewVec(types.New(types.T_int64, 8, 0))
+		b.Vecs[0] = vector.NewVec(types.New(types.T_int64, 8, 0), proc.Mp())
 		vector.AppendFixed[int64](b.Vecs[0], nextId, false, proc.Mp())
 		b.SetRowCount(1)
 		return executor.Result{Mp: proc.Mp(), Batches: []*batch.Batch{b}}, nil
@@ -97,22 +97,6 @@ func installNextChunkIdMock(t *testing.T, proc *process.Process, nextId int64) f
 }
 
 var unhexLitRe2 = regexp.MustCompile(`unhex\('([0-9a-fA-F]*)'\)`)
-
-// extractRecordsFromSql concatenates every unhex blob found in the given
-// SQL statements (in document order) — the bytes the storage layer would
-// see for tag=1 chunks.
-func extractRecordsFromSql(t *testing.T, sqls []string) []byte {
-	t.Helper()
-	var out []byte
-	for _, s := range sqls {
-		for _, m := range unhexLitRe2.FindAllStringSubmatch(s, -1) {
-			b, err := hex.DecodeString(m[1])
-			require.NoError(t, err)
-			out = append(out, b...)
-		}
-	}
-	return out
-}
 
 // chunksFromSql converts the captured sync output into one EventChunk per
 // unhex literal. ChunkIds increment from startId so the test can drive them
@@ -487,7 +471,7 @@ func TestCagraSync_MultiFlush(t *testing.T) {
 		nextId := int64(calls)
 		calls++
 		b := batch.NewWithSize(1)
-		b.Vecs[0] = vector.NewVec(types.New(types.T_int64, 8, 0))
+		b.Vecs[0] = vector.NewVec(types.New(types.T_int64, 8, 0), proc.Mp())
 		vector.AppendFixed[int64](b.Vecs[0], nextId, false, proc.Mp())
 		b.SetRowCount(1)
 		return executor.Result{Mp: proc.Mp(), Batches: []*batch.Batch{b}}, nil

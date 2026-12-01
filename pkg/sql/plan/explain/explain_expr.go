@@ -226,7 +226,7 @@ func describeExpr(ctx context.Context, expr *plan.Expr, options *ExplainOptions,
 		buf.WriteString(value)
 	case *plan.Expr_T:
 		tt := types.T(expr.Typ.Id)
-		if tt == types.T_decimal64 || tt == types.T_decimal128 {
+		if tt.IsDecimal() {
 			fmt.Fprintf(buf, "%s(%d, %d))", tt.String(), expr.Typ.Width, expr.Typ.Scale)
 		} else {
 			fmt.Fprintf(buf, "%s)", tt.String())
@@ -269,7 +269,7 @@ func literalVecText(ctx context.Context, literalVec *plan.LiteralVec, complete b
 			text, err = invalid()
 		}
 	}()
-	vec := vector.NewVec(types.T_any.ToType())
+	vec := vector.NewVec(types.T_any.ToType(), nil)
 	defer vec.Free(nil)
 	if err := vec.UnmarshalBinary(literalVec.Data); err != nil {
 		return invalid()
@@ -354,6 +354,14 @@ func literalVecElementText(vec *vector.Vector, index int) string {
 		return strconv.FormatFloat(float64(vector.GetFixedAtWithTypeCheck[float32](vec, index)), 'g', -1, 32)
 	case types.T_float64:
 		return strconv.FormatFloat(vector.GetFixedAtWithTypeCheck[float64](vec, index), 'g', -1, 64)
+	case types.T_bf16:
+		return strconv.FormatFloat(float64(vector.GetFixedAtWithTypeCheck[types.BF16](vec, index).ToFloat32()), 'g', -1, 32)
+	case types.T_float16:
+		return strconv.FormatFloat(float64(vector.GetFixedAtWithTypeCheck[types.Float16](vec, index).ToFloat32()), 'g', -1, 32)
+	case types.T_float8:
+		return strconv.FormatFloat(float64(vector.GetFixedAtWithTypeCheck[types.Float8](vec, index).ToFloat32()), 'g', -1, 32)
+	case types.T_float4:
+		return strconv.FormatFloat(float64(vector.GetFixedAtWithTypeCheck[types.Float4](vec, index).ToFloat32()), 'g', -1, 32)
 	case types.T_date:
 		return vector.GetFixedAtWithTypeCheck[types.Date](vec, index).String()
 	case types.T_datetime:
@@ -402,6 +410,14 @@ func literalVecElementText(vec *vector.Vector, index int) string {
 		return fmt.Sprintf("%v", vector.GetArrayAt[int8](vec, index))
 	case types.T_array_uint8:
 		return fmt.Sprintf("%v", vector.GetArrayAt[uint8](vec, index))
+	case types.T_array_float8, types.T_array_float4:
+		// vecf8/vecf4 render as their dequantized values; an invalid cell as its bytes.
+		cell := vec.GetBytesAt(index)
+		arr, err := types.BlockScaledToFloat32(cell)
+		if err != nil {
+			return fmt.Sprintf("0x%X", cell)
+		}
+		return fmt.Sprintf("%v", arr)
 	default:
 		return printableVectorText(fmt.Sprint(vec.String()))
 	}
@@ -555,7 +571,7 @@ func funcExprExplain(ctx context.Context, funcExpr *plan.Function, Typ *plan.Typ
 			return err
 		}
 		tt := types.T(Typ.Id)
-		if tt == types.T_decimal64 || tt == types.T_decimal128 {
+		if tt.IsDecimal() {
 			fmt.Fprintf(buf, " AS %s(%d, %d))", tt.String(), Typ.Width, Typ.Scale)
 		} else {
 			fmt.Fprintf(buf, " AS %s)", tt.String())
@@ -620,6 +636,10 @@ func funcExprExplain(ctx context.Context, funcExpr *plan.Function, Typ *plan.Typ
 			if err != nil {
 				return err
 			}
+		} else {
+			// A hidden-key value is deliberately redacted. An empty pair of
+			// parentheses would instead suggest an empty IN set.
+			buf.WriteString("<opaque>")
 		}
 		buf.WriteString(")")
 	case function.EXISTS_ANY_PREDICATE:

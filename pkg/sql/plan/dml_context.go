@@ -62,6 +62,7 @@ type DMLContext struct {
 	// tables and CTEs.
 	hasReadOnlySource bool
 
+	updateRewrites map[string]*dmlTargetRewrite
 	updateCol2Expr []map[string]tree.Expr // This slice index correspond to tableDefs
 	// updateTargetOrder records writable targets in the table-list binding order.
 	// MySQL evaluates repeated physical targets in this order, independently of
@@ -75,12 +76,8 @@ type DMLContext struct {
 	// left to right, so UPDATE t SET a = a + 1, a = a + 1 must apply both
 	// occurrences instead of retaining only the final RHS in updateCol2Expr.
 	updateAssignments [][]UpdateAssignment
-	updatePartCol     []bool //If update cols contains col that Partition expr used
-	//oldColPosMap   []map[string]int       // origin table values to their position in derived table
-	//newColPosMap   []map[string]int       // insert/update values to their position in derived table
-	//nameToIdx      map[string]int         // Mapping of table full path name to tableDefs index，such as： 'tpch.nation -> 0'
-	//idToName       map[uint64]string      // Mapping of tableId to full path name of table
-	aliasMap map[string]int // Mapping of table aliases to tableDefs array index,If there is no alias, replace it with the original name of the table
+	updatePartCol     []bool         //If update cols contains col that Partition expr used
+	aliasMap          map[string]int // Mapping of table aliases to tableDefs array index,If there is no alias, replace it with the original name of the table
 }
 
 type UpdateAssignment struct {
@@ -90,8 +87,6 @@ type UpdateAssignment struct {
 
 func NewDMLContext() *DMLContext {
 	return &DMLContext{
-		//nameToIdx: make(map[string]int),
-		//idToName:  make(map[uint64]string),
 		aliasMap: make(map[string]int),
 	}
 }
@@ -104,16 +99,22 @@ func (dmlCtx *DMLContext) ResolveUpdateTables(ctx CompilerContext, stmt *tree.Up
 		return classifyUpdateTableResolutionError(ctx, stmt, err)
 	}
 
-	// check update field and set updateKeys
+	dmlCtx.updateRewrites = resolveDMLTargetRewrites(ctx, stmt.RewriteOption, stmt.Tables, stmt.With, dmlCtx.aliasMap, dmlCtx.tableDefs)
+
 	usedTbl := make(map[string]map[string]tree.Expr)
 	updateColOrder := make(map[string][]string)
 	updateAssignments := make(map[string][]UpdateAssignment)
-	allColumns := make(map[string]map[string]bool)
-	for alias, idx := range dmlCtx.aliasMap {
-		allColumns[alias] = make(map[string]bool)
-		for _, col := range dmlCtx.tableDefs[idx].Cols {
-			allColumns[alias][col.Name] = true
+
+	// Identify provisional write targets from their visible schemas. The FROM
+	// binder checks SET against the exposed columns of all sources.
+	writableColumn := func(alias string, idx int, name string) (writable, found bool) {
+		if target := dmlCtx.updateRewrites[alias]; target != nil {
+			_, found = target.visible[name]
+			return target.visible != nil, found
 		}
+		def := dmlCtx.tableDefs[idx]
+		pos, ok := def.Name2ColIndex[name]
+		return true, ok && !def.Cols[pos].Hidden
 	}
 
 	appendToTbl := func(table, column string, expr tree.Expr) {
@@ -133,44 +134,56 @@ func (dmlCtx *DMLContext) ResolveUpdateTables(ctx CompilerContext, stmt *tree.Up
 		}
 
 		parts := updateExpr.Names[0]
+		colName := parts.ColName()
 		expr := updateExpr.Expr
 		if parts.NumParts > 1 {
-			colName := parts.ColName()
 			tblName := parts.TblName()
-			if _, tblExists := dmlCtx.aliasMap[tblName]; tblExists {
-				if allColumns[tblName][colName] {
-					appendToTbl(tblName, colName, expr)
-				} else {
-					return moerr.NewBadFieldErrorf(ctx.GetContext(), "internal error: column '%v' not found in table %s", parts.ColNameOrigin(), parts.TblNameOrigin())
-				}
-			} else {
+			idx, exists := dmlCtx.aliasMap[tblName]
+			if !exists {
 				return moerr.NewNoSuchTable(ctx.GetContext(), "", parts.TblNameOrigin())
 			}
-		} else {
-			colName := parts.ColName()
-			found := false
-			for alias, columns := range allColumns {
-				if columns[colName] {
-					if found {
-						return moerr.NewInternalErrorf(ctx.GetContext(), "Column '%v' in field list is ambiguous", parts.ColNameOrigin())
-					}
-					found = true
-					appendToTbl(alias, colName, expr)
-				}
+			writable, found := writableColumn(tblName, idx, colName)
+			if !writable {
+				return rewritePrivilegeError(ctx.GetContext())
 			}
-			if !found && stmt.With != nil {
-				var str string
-				for i, c := range stmt.With.CTEs {
-					if i > 0 {
-						str += ", "
-					}
-					str += string(c.Name.Alias)
-				}
-				return moerr.NewBadFieldErrorf(ctx.GetContext(), "internal error: column '%v' not found in table or the target table %s of the UPDATE is not updatable", parts.ColNameOrigin(), str)
-			} else if !found {
-				return moerr.NewBadFieldErrorf(ctx.GetContext(), "internal error: column '%v' not found in table", parts.ColNameOrigin())
+			if !found {
+				return moerr.NewBadFieldErrorf(ctx.GetContext(), "internal error: column '%v' not found in table %s", parts.ColNameOrigin(), parts.TblNameOrigin())
 			}
+			appendToTbl(tblName, colName, expr)
+			continue
 		}
+
+		found := false
+		hasWritableTarget := false
+		for alias, idx := range dmlCtx.aliasMap {
+			writable, hasColumn := writableColumn(alias, idx, colName)
+			hasWritableTarget = hasWritableTarget || writable
+			if !hasColumn {
+				continue
+			}
+			if found {
+				return moerr.NewInternalErrorf(ctx.GetContext(), "Column '%v' in field list is ambiguous", parts.ColNameOrigin())
+			}
+			found = true
+			appendToTbl(alias, colName, expr)
+		}
+		if found {
+			continue
+		}
+		if !hasWritableTarget && len(dmlCtx.updateRewrites) != 0 {
+			return rewritePrivilegeError(ctx.GetContext())
+		}
+		if stmt.With != nil {
+			var str string
+			for i, c := range stmt.With.CTEs {
+				if i > 0 {
+					str += ", "
+				}
+				str += string(c.Name.Alias)
+			}
+			return moerr.NewBadFieldErrorf(ctx.GetContext(), "internal error: column '%v' not found in table or the target table %s of the UPDATE is not updatable", parts.ColNameOrigin(), str)
+		}
+		return moerr.NewBadFieldErrorf(ctx.GetContext(), "internal error: column '%v' not found in table", parts.ColNameOrigin())
 	}
 
 	dmlCtx.updateCol2Expr = make([]map[string]tree.Expr, len(dmlCtx.tableDefs))
@@ -309,7 +322,7 @@ const externalTableUnsupportedDMLCause = "external table"
 // moerr.NewUnsupportedDML formats it ("unsupported DML: %s").
 const externalTableUnsupportedDMLMsg = "unsupported DML: " + externalTableUnsupportedDMLCause
 
-// noPkOnDupUpdateCause is the cause bindInsert raises for ON DUPLICATE KEY
+// noPkOnDupUpdateCause is the cause bindInsert raises for strict ON DUPLICATE KEY
 // UPDATE on a table with neither a primary key nor a unique key: the modern
 // dedup+MULTI_UPDATE has no key to represent the upsert, so this degenerate
 // corner (semantically a plain INSERT) is deferred to the legacy planner. The
@@ -330,7 +343,7 @@ const unsupportedTableTypeDMLMsg = "unsupported DML: unsupported table type"
 
 const emptyTableNameDMLMsg = "unsupported DML: empty table name"
 
-func (dmlCtx *DMLContext) ResolveTables(ctx CompilerContext, tableExprs tree.TableExprs, with *tree.With, aliasMap map[string][2]string, respectFKCheck bool) error {
+func (dmlCtx *DMLContext) ResolveTables(ctx CompilerContext, tableExprs tree.TableExprs, with *tree.With, aliasMap map[string]deleteSource, respectFKCheck bool) error {
 	policy := foreignKeyResolveAlwaysReject
 	if respectFKCheck {
 		policy = foreignKeyResolveRespectSession
@@ -342,7 +355,7 @@ func (dmlCtx *DMLContext) resolveTables(
 	ctx CompilerContext,
 	tableExprs tree.TableExprs,
 	with *tree.With,
-	aliasMap map[string][2]string,
+	aliasMap map[string]deleteSource,
 	foreignKeyPolicy foreignKeyResolvePolicy,
 	allowReadOnlySources bool,
 ) error {
@@ -363,7 +376,7 @@ func (dmlCtx *DMLContext) resolveTables(
 	return nil
 }
 
-func (dmlCtx *DMLContext) ResolveSingleTable(ctx CompilerContext, tbl tree.TableExpr, aliasMap map[string][2]string, withMap map[string]bool, respectFKCheck bool) error {
+func (dmlCtx *DMLContext) ResolveSingleTable(ctx CompilerContext, tbl tree.TableExpr, aliasMap map[string]deleteSource, withMap map[string]bool, respectFKCheck bool) error {
 	policy := foreignKeyResolveAlwaysReject
 	if respectFKCheck {
 		policy = foreignKeyResolveRespectSession
@@ -374,12 +387,13 @@ func (dmlCtx *DMLContext) ResolveSingleTable(ctx CompilerContext, tbl tree.Table
 func (dmlCtx *DMLContext) resolveSingleTable(
 	ctx CompilerContext,
 	tbl tree.TableExpr,
-	aliasMap map[string][2]string,
+	aliasMap map[string]deleteSource,
 	withMap map[string]bool,
 	foreignKeyPolicy foreignKeyResolvePolicy,
 	allowReadOnlySources bool,
 ) error {
 	var tblName, dbName, alias string
+	var tableNode *tree.TableName
 
 	if aliasTbl, ok := tbl.(*tree.AliasedTableExpr); ok {
 		alias = string(aliasTbl.As.Alias)
@@ -419,6 +433,7 @@ func (dmlCtx *DMLContext) resolveSingleTable(
 	}
 
 	if baseTbl, ok := tbl.(*tree.TableName); ok {
+		tableNode = baseTbl
 		dbName = string(baseTbl.SchemaName)
 		tblName = string(baseTbl.ObjectName)
 	} else {
@@ -429,18 +444,14 @@ func (dmlCtx *DMLContext) resolveSingleTable(
 		return moerr.NewUnsupportedDML(ctx.GetContext(), "unsupported table type")
 	}
 
-	if withMap[tblName] {
+	if dbName == "" && withMap[tblName] {
 		if allowReadOnlySources {
 			dmlCtx.hasReadOnlySource = true
 		}
 		return nil
 	}
 
-	if aliasNames, exist := aliasMap[tblName]; exist {
-		alias = tblName // work in delete statement
-		dbName = aliasNames[0]
-		tblName = aliasNames[1]
-	}
+	dbName, tblName, alias = ResolveDMLTargetName(dbName, tblName, alias, aliasMap)
 
 	if len(tblName) == 0 {
 		return moerr.NewUnsupportedDML(ctx.GetContext(), "empty table name")
@@ -450,7 +461,7 @@ func (dmlCtx *DMLContext) resolveSingleTable(
 		dbName = ctx.DefaultDatabase()
 	}
 
-	objRef, tableDef, err := ctx.Resolve(dbName, tblName, nil)
+	objRef, tableDef, err := resolveIndexMaintenanceSource(ctx, tableNode, dbName, tblName, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -536,9 +547,6 @@ func (dmlCtx *DMLContext) resolveSingleTable(
 	dmlCtx.isClusterTable = append(dmlCtx.isClusterTable, isClusterTable)
 	dmlCtx.objRefs = append(dmlCtx.objRefs, objRef)
 	dmlCtx.tableDefs = append(dmlCtx.tableDefs, tableDef)
-	//key := dbName + "." + tblName
-	//dmlCtx.nameToIdx[key] = nowIdx
-	//dmlCtx.idToName[tableDef.TblId] = key
 	if alias == "" {
 		alias = tblName
 	}

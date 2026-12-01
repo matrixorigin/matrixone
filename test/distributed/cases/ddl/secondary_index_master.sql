@@ -194,6 +194,15 @@ alter table t1 drop primary key;
 insert into t1 values("Congress","Lane", "7");
 select * from t1 where a="Congress";
 
+-- 2.5.g COPY ADD FIRST renumbers the column encoded in MASTER keys (#33316)
+drop table if exists mst_copy_first;
+create table mst_copy_first(a varchar(30), b varchar(30), index mi using master(a));
+insert into mst_copy_first values ('x','payload'),('y','other');
+alter table mst_copy_first add column lead int default 7 first, algorithm=copy;
+select a,b,lead from mst_copy_first ignore index(mi) where a='x';
+select a,b,lead from mst_copy_first force index(mi) where a='x';
+drop table mst_copy_first;
+
 -- 2.6.a Non Varchar column
 drop table if exists t1;
 create table t1(a varchar(30), b bigint, c varchar(30) primary key);

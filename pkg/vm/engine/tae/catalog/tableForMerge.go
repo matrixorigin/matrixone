@@ -75,6 +75,7 @@ type MergeTable interface {
 	IterDataItem() iter.Seq[MergeDataItem]
 	IterTombstoneItem() iter.Seq[MergeTombstoneItem]
 	GetNameDesc() string
+	GetBlockMaxRows() uint32
 	ID() uint64
 	HasDropCommitted() bool
 
@@ -87,11 +88,19 @@ type TNTombstoneItem struct {
 }
 
 func (catalog *Catalog) SetMergeNotifier(notifier MergeNotifierOnCatalog) {
-	catalog.mergeNotifier = notifier
+	if notifier == nil {
+		catalog.mergeNotifier.Store(nil)
+		return
+	}
+	catalog.mergeNotifier.Store(&notifier)
 }
 
 func (catalog *Catalog) getMergeNotifier() MergeNotifierOnCatalog {
-	return catalog.mergeNotifier
+	notifier := catalog.mergeNotifier.Load()
+	if notifier == nil {
+		return nil
+	}
+	return *notifier
 }
 
 func (catalog *Catalog) InitSource() iter.Seq[MergeTable] {
@@ -109,7 +118,6 @@ func (catalog *Catalog) InitSource() iter.Seq[MergeTable] {
 
 func (t TNTombstoneItem) MakeBufferBatch() (any, func()) {
 	bat := containers.BuildBatchWithPool(
-		[]string{objectio.TombstoneAttr_Rowid_Attr},
 		[]types.Type{types.T_Rowid.ToType()},
 		8192,
 		t.GetObjectData().GetRuntime().VectorPool.Transient,
@@ -122,7 +130,7 @@ func (t TNTombstoneItem) ForeachRowid(
 	reuseBatch any,
 	each func(rowid types.Rowid, isNull bool, rowIdx int) error,
 ) error {
-	bufferBatch := reuseBatch.(*containers.Batch)
+	bufferBatch := reuseBatch.(*batch.BatchWithDeletes)
 
 	obj := t.GetObjectData()
 	for blk := range t.BlockCnt() {
@@ -157,6 +165,15 @@ type TNMergeTable struct {
 
 func (t TNMergeTable) ID() uint64 {
 	return t.TableEntry.ID
+}
+
+// GetBlockMaxRows returns the configured data and tombstone block capacity.
+func (t TNMergeTable) GetBlockMaxRows() uint32 {
+	schema := t.GetLastestSchema(false)
+	if schema == nil || schema.Extra == nil {
+		return 0
+	}
+	return schema.Extra.BlockMaxRows
 }
 
 func (t TNMergeTable) IsSpecialBigTable() bool {
@@ -360,7 +377,7 @@ func LogInputTombstoneObjectAsync(
 			if err != nil {
 				continue
 			}
-			cnVec := vectors[0].GetDownstreamVector()
+			cnVec := vectors[0]
 			rids := vector.MustFixedColNoTypeCheck[types.Rowid](cnVec)
 			for j := range len(rids) {
 				rowids[*rids[j].BorrowObjectID()]++

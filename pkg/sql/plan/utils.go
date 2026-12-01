@@ -31,7 +31,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -52,33 +51,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"go.uber.org/zap"
 )
-
-func GetBindings(expr *plan.Expr) []int32 {
-	bindingSet := doGetBindings(expr)
-	bindings := make([]int32, 0, len(bindingSet))
-	for id := range bindingSet {
-		bindings = append(bindings, id)
-	}
-	return bindings
-}
-
-func doGetBindings(expr *plan.Expr) map[int32]bool {
-	res := make(map[int32]bool)
-
-	switch expr := expr.Expr.(type) {
-	case *plan.Expr_Col:
-		res[expr.Col.RelPos] = true
-
-	case *plan.Expr_F:
-		for _, child := range expr.F.Args {
-			for id := range doGetBindings(child) {
-				res[id] = true
-			}
-		}
-	}
-
-	return res
-}
 
 func hasCorrCol(expr *plan.Expr) bool {
 	if expr == nil {
@@ -469,6 +441,20 @@ func splitAndBindCondition(astExpr tree.Expr, expandAlias ExpandAliasMode, ctx *
 		// expr must be bool type, if not, try to do type convert
 		// but just ignore the subQuery. It will be solved at optimizer.
 		if expr.GetSub() == nil && needCast {
+			// A GROUP BY can flatten a bare HAVING ENUM/SET condition into its
+			// display reference. Restore the stored ordinal/bitmap before the
+			// BOOL cast so truth follows MySQL numeric semantics. Ungrouped
+			// display wrappers and unrelated operands stay untouched for the
+			// cast-time display rewrite below.
+			if b, ok := ctx.binder.(interface {
+				mysqlSpecialBooleanPredicateOperand(context.Context, *plan.Expr) (*plan.Expr, error)
+			}); ok {
+				recovered, recoveredErr := b.mysqlSpecialBooleanPredicateOperand(ctx.binder.GetContext(), expr)
+				if recoveredErr != nil {
+					return nil, recoveredErr
+				}
+				expr = recovered
+			}
 			expr, err = makePlan2CastExpr(ctx.binder.GetContext(), expr, plan.Type{Id: int32(types.T_bool)})
 			if err != nil {
 				return nil, err
@@ -478,6 +464,17 @@ func splitAndBindCondition(astExpr tree.Expr, expandAlias ExpandAliasMode, ctx *
 	}
 
 	return exprs, nil
+}
+
+// PredicateExpr returns the bound condition expr as the BOOL predicate a
+// WHERE clause evaluates, for callers that bind a condition outside a query
+// (the SHOW ... WHERE filters): a non-boolean condition, such as an untyped
+// NULL or a number, is cast to BOOL with MySQL truth semantics.
+func PredicateExpr(ctx context.Context, expr *plan.Expr) (*plan.Expr, error) {
+	if err := rejectStandaloneIntervalExpr(ctx, expr, "predicate"); err != nil {
+		return nil, err
+	}
+	return makePlan2CastExpr(ctx, expr, plan.Type{Id: int32(types.T_bool)})
 }
 
 // splitAstConjunction split a expression to a list of AND conditions.
@@ -1117,6 +1114,14 @@ func PreparedPlanNumericFallbackParamPositions(preparePlan *Plan) []int32 {
 		_ = plan.VisitExpressionsInOwner(node, func(expr *plan.Expr) error {
 			fn := expr.GetF()
 			_ = plan.VisitExprTree(expr, func(nested *plan.Expr) error {
+				nestedFn := nested.GetF()
+				if nestedFn != nil && nestedFn.Func != nil &&
+					strings.EqualFold(nestedFn.Func.GetObjName(), "bit_count") &&
+					len(nestedFn.Args) == 1 && isPreparedNumericFallbackExpr(nestedFn.Args[0]) {
+					// BIT_COUNT's dedicated collector owns this fallback marker.
+					// Other consumers of the marker are still visited separately.
+					return nil
+				}
 				for _, source := range integerArgumentSources(nested) {
 					collectPreparedIntegerArgumentParamPositions(
 						query, int32(nodeID), source, positions,
@@ -1663,10 +1668,16 @@ func increaseRefCnt(expr *plan.Expr, inc int, colRefCnt map[[2]int32]int) {
 func getHyperEdgeFromExpr(expr *plan.Expr, leafByTag map[int32]int32, hyperEdge map[int32]bool) {
 	switch exprImpl := expr.Expr.(type) {
 	case *plan.Expr_Col:
-		hyperEdge[leafByTag[exprImpl.Col.RelPos]] = true
+		if leaf, ok := leafByTag[exprImpl.Col.RelPos]; ok {
+			hyperEdge[leaf] = true
+		}
 
 	case *plan.Expr_F:
 		for _, arg := range exprImpl.F.Args {
+			getHyperEdgeFromExpr(arg, leafByTag, hyperEdge)
+		}
+	case *plan.Expr_List:
+		for _, arg := range exprImpl.List.List {
 			getHyperEdgeFromExpr(arg, leafByTag, hyperEdge)
 		}
 	}
@@ -1677,6 +1688,8 @@ func getNumOfCharacters(str string) int {
 	return len(strRune)
 }
 
+// Preserve every input until binding and execution. SQL formatting is lossy,
+// and even identical inputs may produce different rows or have side effects.
 func getUnionSelects(ctx context.Context, stmt *tree.UnionClause, selects *[]tree.Statement, unionTypes *[]plan.Node_NodeType) error {
 	switch leftStmt := stmt.Left.(type) {
 	case *tree.UnionClause:
@@ -1697,24 +1710,10 @@ func getUnionSelects(ctx context.Context, stmt *tree.UnionClause, selects *[]tre
 	// right is not UNION always
 	switch rightStmt := stmt.Right.(type) {
 	case *tree.SelectClause:
-		if stmt.Type == tree.UNION && !stmt.All {
-			rightStr := tree.String(rightStmt, dialect.MYSQL)
-			if len(*selects) == 1 && tree.String((*selects)[0], dialect.MYSQL) == rightStr {
-				return nil
-			}
-		}
-
 		*selects = append(*selects, rightStmt)
 	case *tree.ValuesClause:
 		*selects = append(*selects, rightStmt)
 	case *tree.ParenSelect:
-		if stmt.Type == tree.UNION && !stmt.All {
-			rightStr := tree.String(rightStmt.Select, dialect.MYSQL)
-			if len(*selects) == 1 && tree.String((*selects)[0], dialect.MYSQL) == rightStr {
-				return nil
-			}
-		}
-
 		*selects = append(*selects, rightStmt.Select)
 	default:
 		return moerr.NewParseErrorf(ctx, "unexpected statement in union2: '%v'", tree.String(rightStmt, dialect.MYSQL))
@@ -1800,68 +1799,6 @@ func GetColumnsByExpr(
 		i = i + 1
 	}
 	return
-}
-
-func EvalFilterExpr(ctx context.Context, expr *plan.Expr, bat *batch.Batch, proc *process.Process) (bool, error) {
-	if len(bat.Vecs) == 0 { //that's constant expr
-		e, err := ConstantFold(bat, expr, proc, false, true)
-		if err != nil {
-			return false, err
-		}
-
-		if cExpr, ok := e.Expr.(*plan.Expr_Lit); ok {
-			if bVal, bOk := cExpr.Lit.Value.(*plan.Literal_Bval); bOk {
-				return bVal.Bval, nil
-			}
-		}
-		return false, moerr.NewInternalError(ctx, "cannot eval filter expr")
-	} else {
-		executor, err := colexec.NewExpressionExecutor(proc, expr)
-		if err != nil {
-			return false, err
-		}
-		defer executor.Free()
-
-		vec, err := executor.Eval(proc, []*batch.Batch{bat}, nil)
-		if err != nil {
-			return false, err
-		}
-		if vec.GetType().Oid != types.T_bool {
-			return false, moerr.NewInternalError(ctx, "cannot eval filter expr")
-		}
-		cols := vector.MustFixedColWithTypeCheck[bool](vec)
-		for _, isNeed := range cols {
-			if isNeed {
-				return true, nil
-			}
-		}
-		return false, nil
-	}
-}
-
-func exchangeVectors(datas [][2]any, depth int, tmpResult []any, result *[]*vector.Vector, mp *mpool.MPool) {
-	for i := 0; i < len(datas[depth]); i++ {
-		tmpResult[depth] = datas[depth][i]
-		if depth != len(datas)-1 {
-			exchangeVectors(datas, depth+1, tmpResult, result, mp)
-		} else {
-			for j, val := range tmpResult {
-				vector.AppendAny((*result)[j], val, false, mp)
-			}
-		}
-	}
-}
-
-func BuildVectorsByData(datas [][2]any, dataTypes []uint8, mp *mpool.MPool) []*vector.Vector {
-	vectors := make([]*vector.Vector, len(dataTypes))
-	for i, typ := range dataTypes {
-		vectors[i] = vector.NewVec(types.T(typ).ToType())
-	}
-
-	tmpResult := make([]any, len(datas))
-	exchangeVectors(datas, 0, tmpResult, &vectors, mp)
-
-	return vectors
 }
 
 func ExprIsZonemappable(ctx context.Context, expr *plan.Expr) bool {
@@ -1977,7 +1914,42 @@ func normalizeNativeRangeDirection(expr *plan.Expr, proc *process.Process) (*pla
 
 func ConstantFold(bat *batch.Batch, expr *plan.Expr, proc *process.Process, varAndParamIsConst bool, foldInExpr bool) (*plan.Expr, error) {
 	return constantFoldWithPreparedExactSource(
-		bat, expr, proc, varAndParamIsConst, foldInExpr, containsDynamicParam(expr), false)
+		bat, expr, proc, varAndParamIsConst, foldInExpr, containsDynamicParam(expr), false, false)
+}
+
+func foldBoundConstant(ctx context.Context, expr *plan.Expr, proc *process.Process) (*plan.Expr, error) {
+	return ConstantFold(batch.EmptyForConstFoldBatch, expr, processForBoundExpr(ctx, expr, proc), false, true)
+}
+
+func processForBoundExpr(ctx context.Context, expr *plan.Expr, proc *process.Process) *process.Process {
+	if proc != nil && ctx != nil && containsJSONExtraction(expr) {
+		// A binder fold can run after the previous pipeline has stopped.
+		// Use the current request for this expression, including any JSON
+		// extraction the executor still has to evaluate inside a parent call.
+		proc = proc.NewNoContextChildProc(0)
+		proc.Ctx = ctx
+	}
+	return proc
+}
+
+func containsJSONExtraction(expr *plan.Expr) bool {
+	if fn := expr.GetF(); fn != nil {
+		id, _ := function.DecodeOverloadID(fn.GetFunc().GetObj())
+		if id == function.JSON_EXTRACT {
+			return true
+		}
+		for _, arg := range fn.Args {
+			if containsJSONExtraction(arg) {
+				return true
+			}
+		}
+	}
+	for _, item := range expr.GetList().GetList() {
+		if containsJSONExtraction(item) {
+			return true
+		}
+	}
+	return false
 }
 
 func constantFoldWithPreparedExactSource(
@@ -1988,7 +1960,11 @@ func constantFoldWithPreparedExactSource(
 	foldInExpr bool,
 	preservePreparedExactSource bool,
 	spatialChecked bool,
+	jsonFeatureChecked bool,
 ) (*plan.Expr, error) {
+	if function.RequiresRuntimeEvaluation(expr) {
+		return expr, nil
+	}
 	if expr.Typ.Id == int32(types.T_interval) {
 		// INTERVAL is an executable argument type but has no standalone scalar
 		// constant-fold representation. Keep it unchanged so callers can fold an
@@ -2003,7 +1979,7 @@ func constantFoldWithPreparedExactSource(
 		cannotFold := false
 		for i := range exprList {
 			foldExpr, err := constantFoldWithPreparedExactSource(
-				bat, exprList[i], proc, varAndParamIsConst, foldInExpr, preservePreparedExactSource, spatialChecked)
+				bat, exprList[i], proc, varAndParamIsConst, foldInExpr, preservePreparedExactSource, spatialChecked, jsonFeatureChecked)
 			if err != nil {
 				return nil, err
 			}
@@ -2032,18 +2008,23 @@ func constantFoldWithPreparedExactSource(
 		}
 		isSerialized := rule.ContainsSerializedLiteral(exprList)
 
+		// LiteralVec has only a uniform source field. Keep mixed-owner lists
+		// structured so each scalar literal retains its identity.
+		listSource, uniform := rule.ListStringSource(exprList, proc)
+		if !uniform {
+			return expr, nil
+		}
 		vec, err := colexec.GenerateConstListExpressionExecutor(proc, exprList)
 		if err != nil {
 			return nil, err
 		}
 		defer vec.Free(proc.Mp())
-		if vec.GetStringSources() != nil {
-			return expr, nil
-		}
 
 		// Nullable IN-lists must keep their null bitmap aligned with values.
 		if !vec.IsConstNull() && !vec.GetNulls().Any() {
-			vec.InplaceSortAndCompact()
+			if err := vec.InplaceSortAndCompact(proc.Mp()); err != nil {
+				return nil, err
+			}
 		}
 		data, err := vec.MarshalBinary()
 		if err != nil {
@@ -2057,7 +2038,7 @@ func constantFoldWithPreparedExactSource(
 					Len:                       int32(vec.Length()),
 					Data:                      data,
 					IsSerialized:              isSerialized,
-					StringSource:              uint32(vec.GetStringSource()),
+					StringSource:              uint32(listSource),
 					DecimalLiteralRequiresV82: requiresDecimalProvenance,
 				},
 			},
@@ -2066,6 +2047,11 @@ func constantFoldWithPreparedExactSource(
 
 	fn := expr.GetF()
 	if fn == nil || proc == nil {
+		return expr, nil
+	}
+	// Typed external routines are execute-time calls. Do not let statistics or
+	// binder-side folding execute or replace a captured FunctionRef/revision.
+	if fn.RoutineCall != nil {
 		return expr, nil
 	}
 
@@ -2078,16 +2064,23 @@ func constantFoldWithPreparedExactSource(
 	if err != nil {
 		return nil, err
 	}
-	// Keep spatial provenance visible to persisted-expression admission. Once
-	// the whole subtree is known to be spatial-free, its children need no scan:
-	// folding constants cannot introduce a spatial function. Rechecking every
-	// descendant would make folding a deep expression quadratic.
-	if !spatialChecked {
-		if requiresSpatial, spatialErr := plan.RequiresMORPCVersion90SpatialDistanceSemantics(expr); spatialErr != nil || requiresSpatial {
+	// One feature walk preserves spatial and JSON admission identities. A
+	// negative result covers every descendant: folding cannot introduce either
+	// contract, and JSON ELT's selected subtree remains owned by its executor.
+	if !spatialChecked || !jsonFeatureChecked {
+		features, featureErr := plan.RequiredRemoteExpressionFeatures(expr)
+		if featureErr != nil || (!spatialChecked && features.SpatialDistanceSemantics) ||
+			(!jsonFeatureChecked && (features.JSONStringConsumerOverload || features.JSONOpaqueTextContracts && !historicalFloatDefaultFolding(proc.Ctx))) {
 			return expr, nil
 		}
-		spatialChecked = true
+		spatialChecked, jsonFeatureChecked = true, true
 	}
+	// Preserve lazy ELT evaluation instead of folding unselected arguments.
+	if functionID == function.ELT && int32(overloadID) == 1 {
+		return expr, nil
+	}
+	// Row-scoped diagnostics are admitted speculatively below; only a
+	// warning-free evaluation may replace them with a literal.
 	if f.IsVolatile() {
 		return expr, nil
 	}
@@ -2106,7 +2099,7 @@ func constantFoldWithPreparedExactSource(
 	isVec := false
 	for i := range fn.Args {
 		foldExpr, errFold := constantFoldWithPreparedExactSource(
-			bat, fn.Args[i], proc, varAndParamIsConst, foldInExpr, preservePreparedExactSource, spatialChecked)
+			bat, fn.Args[i], proc, varAndParamIsConst, foldInExpr, preservePreparedExactSource, spatialChecked, jsonFeatureChecked)
 		if errFold != nil {
 			if functionID == function.CASE || functionID == function.IFF || functionID == function.COALESCE {
 				// Selection owns branch errors. Retain the failing subtree for
@@ -2132,9 +2125,18 @@ func constantFoldWithPreparedExactSource(
 		return expr, nil
 	}
 
+	if rule.ContainsTruncatedFloatTextConversion(expr) {
+		return expr, nil
+	}
+
 	// Preserve diagnostic-bearing division subtrees through their parents;
 	// a later execution may use a different sql_mode or statement policy.
 	if rule.ContainsSqlModeDependentDivision(expr) {
+		return expr, nil
+	}
+	// Catalog proof can pre-fold independent children once while retaining
+	// session-dependent islands for a later, private witness evaluation.
+	if preserved, _ := proc.Ctx.Value(legacyFloatSessionFoldKey{}).(map[*plan.Expr]bool); preserved[expr] {
 		return expr, nil
 	}
 
@@ -2151,9 +2153,6 @@ func constantFoldWithPreparedExactSource(
 		requiresDecimalProvenance, err := plan.RequiresMORPCVersion89DecimalLiteralSemantics(fn.Args)
 		if err != nil {
 			return nil, err
-		}
-		if vec.GetStringSources() != nil {
-			return expr, nil
 		}
 		data, err := vec.MarshalBinary()
 		if err != nil {
@@ -2172,13 +2171,20 @@ func constantFoldWithPreparedExactSource(
 				Vec: &plan.LiteralVec{
 					Len:                       int32(vec.Length()),
 					Data:                      data,
-					StringSource:              uint32(vec.GetStringSource()),
+					StringSource:              uint32(rule.ExprStringSource(expr, proc)),
 					DecimalLiteralRequiresV82: requiresDecimalProvenance,
 				},
 			},
 		}, nil
 	}
-	c := rule.GetConstantValue(vec, false, 0)
+	source := rule.ExprStringSource(expr, proc)
+	if function.LegacyPowerForTableDump(proc.Ctx) {
+		// The released DEFAULT folder did not annotate computed scalar
+		// literals with string-source provenance. Reproduce that encoding
+		// when proving its POW binding, leaving current folding unchanged.
+		source = types.StringSourceLiteral
+	}
+	c := rule.GetConstantValue(vec, false, 0, source)
 	if c == nil {
 		constant, err := rule.MaterializeDecimal256Constant(proc, expr, vec)
 		if err != nil {
@@ -2191,9 +2197,6 @@ func constantFoldWithPreparedExactSource(
 	}
 	rule.PreserveFoldedLiteralStringDomain(expr, c)
 	rule.PreserveFoldedDecimalLiteralSemantics(expr, c)
-	if source := vec.GetStringSource(); source != types.StringSourceLiteral {
-		c.StringSource = uint32(source) + 1
-	}
 	rule.MarkFoldedLiteralSerialized(overloadID, fn.Args, c)
 	// This annotation is itself PREPARE provenance. An enclosing expression
 	// can contain only ColRefs after relational binding, so a marker scan alone
@@ -2552,6 +2555,35 @@ func boundedFloatComparisonPreservesValue(columnT types.Type, expr *plan.Expr) b
 		types.NewFloat32ScaleNormalizer(columnT.Scale).Normalize(float32(value)) == float32(value)
 }
 
+// integerConstantFitsDeclaredDecimalDomain reports whether an integer
+// constant magnitude stays inside the declared domain of a DECIMAL column.
+// Converting an integer to DECIMAL(w,s) multiplies it by 10^s, and the
+// strict integer->decimal conversion rejects scaled magnitudes that reach
+// 10^w. The col-vs-const comparison rewrite replaces the constant with
+// cast(const AS DECIMAL(w,s)); that replacement is only valid while the
+// cast cannot raise the range error. A non-positive column width marks a
+// synthesized decimal type whose conversion skips the declared-range check,
+// so the rewrite remains valid there.
+func integerConstantFitsDeclaredDecimalDomain(columnT types.Type, magnitude uint64) bool {
+	if columnT.Width <= 0 {
+		return true
+	}
+	intDigits := columnT.Width - columnT.Scale
+	if intDigits < 0 {
+		intDigits = 0
+	}
+	if intDigits > 18 {
+		// Declared integer digits beyond the int64 range impose no extra
+		// constraint on a 64-bit constant.
+		return true
+	}
+	bound := uint64(1)
+	for i := int32(0); i < intDigits; i++ {
+		bound *= 10
+	}
+	return magnitude < bound
+}
+
 func checkNoNeedCast(ctx context.Context, constT, columnT types.Type, constExpr *plan.Expr) bool {
 	if columnT.Oid.IsInteger() && constT.Oid.IsDecimal() {
 		return exactDecimalIntegerFits(constExpr, columnT.Oid)
@@ -2567,7 +2599,7 @@ func checkNoNeedCast(ctx context.Context, constT, columnT types.Type, constExpr 
 	// casts. When their domain already equals the IN left side, they are safe to
 	// keep in the typed list just like a direct literal. Do not extend this to
 	// row-dependent expressions merely because their declared types match.
-	if constT.Eq(columnT) && (rule.IsConstant(constExpr, false) || isCastOfConstant(constExpr)) {
+	if constT.Eq(columnT) && (function.IsConstant(constExpr, false) || isCastOfConstant(constExpr)) {
 		return true
 	}
 
@@ -2620,11 +2652,10 @@ func checkNoNeedCast(ctx context.Context, constT, columnT types.Type, constExpr 
 		}
 
 	case types.T_int8, types.T_int16, types.T_int32, types.T_int64:
-		val, valOk := lit.Value.(*plan.Literal_I64Val)
+		constVal, valOk := literalSignedValue(lit)
 		if !valOk {
 			return false
 		}
-		constVal := val.I64Val
 		switch columnT.Oid {
 		case types.T_bit:
 			return constVal >= 0 && uint64(constVal) <= uint64(1<<columnT.Width-1)
@@ -2655,17 +2686,21 @@ func checkNoNeedCast(ctx context.Context, constT, columnT types.Type, constExpr 
 			// Use MaxInt32 as conservative limit for practical purposes
 			return constVal <= int64(math.MaxInt32) && constVal >= int64(math.MinInt32)
 		case types.T_decimal64:
-			return constVal <= int64(math.MaxInt32) && constVal >= int64(math.MinInt32)
+			magnitude := uint64(constVal)
+			if constVal < 0 {
+				magnitude = -magnitude
+			}
+			return constVal <= int64(math.MaxInt32) && constVal >= int64(math.MinInt32) &&
+				integerConstantFitsDeclaredDecimalDomain(columnT, magnitude)
 		default:
 			return false
 		}
 
 	case types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64:
-		val_u, valOk := lit.Value.(*plan.Literal_U64Val)
+		constVal, valOk := literalUnsignedValue(lit)
 		if !valOk {
 			return false
 		}
-		constVal := val_u.U64Val
 		switch columnT.Oid {
 		case types.T_bit:
 			return constVal <= uint64(1<<columnT.Width-1)
@@ -2693,7 +2728,8 @@ func checkNoNeedCast(ctx context.Context, constT, columnT types.Type, constExpr 
 			// Use MaxUint32 as conservative limit
 			return constVal <= math.MaxUint32
 		case types.T_decimal64:
-			return constVal <= math.MaxInt32
+			return constVal <= math.MaxInt32 &&
+				integerConstantFitsDeclaredDecimalDomain(columnT, constVal)
 		default:
 			return false
 		}
@@ -2752,7 +2788,7 @@ func isCastOfConstant(expr *plan.Expr) bool {
 	if fn == nil || fn.Func == nil || fn.Func.GetObjName() != "cast" || len(fn.Args) == 0 {
 		return false
 	}
-	return rule.IsConstant(fn.Args[0], false) || isCastOfConstant(fn.Args[0])
+	return function.IsConstant(fn.Args[0], false) || isCastOfConstant(fn.Args[0])
 }
 
 // parseHiveOptionKV handles hive_partitioning / hive_partition_columns keys in
@@ -2838,6 +2874,8 @@ func InitInfileParam(param *tree.ExternParam) error {
 			}
 			param.JsonData = jsondata
 			param.Format = tree.JSONLINE
+		case JSONBinaryOptionKey:
+			// Parsed and validated by initJSONBinaryOption after format resolution.
 		case ExternalWriteFilePatternKey, CSVCommentKey:
 			// write_file_pattern is write-only; comment is read at parse time. Both
 			// are kept in Option and consumed elsewhere, ignored here.
@@ -2860,7 +2898,7 @@ func InitInfileParam(param *tree.ExternParam) error {
 	if err := validateArrowContainerOption(param); err != nil {
 		return err
 	}
-	return nil
+	return initJSONBinaryOption(param)
 }
 
 func InitS3Param(param *tree.ExternParam) error {
@@ -2913,6 +2951,8 @@ func InitS3Param(param *tree.ExternParam) error {
 			}
 			param.JsonData = jsondata
 			param.Format = tree.JSONLINE
+		case JSONBinaryOptionKey:
+			// Parsed and validated by initJSONBinaryOption after format resolution.
 		case ExternalWriteFilePatternKey, CSVCommentKey:
 			// write_file_pattern is write-only; comment is read at parse time. Both
 			// are kept in Option and consumed elsewhere, ignored here.
@@ -2932,6 +2972,45 @@ func InitS3Param(param *tree.ExternParam) error {
 	if err := validateArrowContainerOption(param); err != nil {
 		return err
 	}
+	return initJSONBinaryOption(param)
+}
+
+// JSONBinaryOptionKey explicitly identifies pre-wrapper MatrixOne JSONLINE
+// archives. Bare strings are otherwise ambiguous and must remain plain text.
+const JSONBinaryOptionKey = "json_binary"
+
+const JSONBinaryLegacyBase64 = "legacy_base64"
+
+func initJSONBinaryOption(param *tree.ExternParam) error {
+	mode, format := param.JsonBinary, param.Format
+	seen := false
+	for i := 0; i+1 < len(param.Option); i += 2 {
+		switch strings.ToLower(param.Option[i]) {
+		case "format":
+			format = strings.ToLower(param.Option[i+1])
+		case "jsondata":
+			format = tree.JSONLINE
+		case JSONBinaryOptionKey:
+			if seen {
+				return moerr.NewBadConfig(param.Ctx, "duplicate json_binary option")
+			}
+			seen = true
+			mode = strings.ToLower(strings.TrimSpace(param.Option[i+1]))
+		}
+	}
+	if !seen && mode == "" {
+		return nil
+	}
+	if mode != JSONBinaryLegacyBase64 {
+		return moerr.NewBadConfigf(param.Ctx, "unsupported json_binary '%s'; use 'legacy_base64' for old MatrixOne JSONLINE archives", mode)
+	}
+	if format != tree.JSONLINE {
+		return moerr.NewBadConfig(param.Ctx, "json_binary requires format='jsonline'")
+	}
+	if _, writable := GetWriteFilePattern(param); writable {
+		return moerr.NewBadConfig(param.Ctx, "json_binary is only supported on read-only JSONLINE inputs")
+	}
+	param.JsonBinary = mode
 	return nil
 }
 
@@ -3091,6 +3170,8 @@ func InitStageS3Param(param *tree.ExternParam, s stage.StageDef) error {
 			}
 			param.JsonData = jsondata
 			param.Format = tree.JSONLINE
+		case JSONBinaryOptionKey:
+			// Parsed and validated by initJSONBinaryOption after format resolution.
 		case ExternalWriteFilePatternKey, CSVCommentKey:
 			// write_file_pattern is write-only; comment is read at parse time. Both
 			// are kept in Option and consumed elsewhere, ignored here.
@@ -3112,8 +3193,7 @@ func InitStageS3Param(param *tree.ExternParam, s stage.StageDef) error {
 		return err
 	}
 
-	return nil
-
+	return initJSONBinaryOption(param)
 }
 
 func InitInfileOrStageParam(param *tree.ExternParam, proc *process.Process) error {
@@ -3330,115 +3410,6 @@ func GetUniqueColAndIdxFromTableDef(tableDef *TableDef) ([]map[string]int, map[s
 	return uniqueCols, uniqueColNames
 }
 
-// GenUniqueColJoinExpr
-// if get table:  t1(a int primary key, b int, c int, d int, unique key(b,c));
-// uniqueCols is: []map[string]int { {'a'=1},  {'b'=2,'c'=3} }
-// we will get expr like: 'leftTag.a = rightTag.a or (leftTag.b = rightTag.b and leftTag.c = rightTag. c)
-func GenUniqueColJoinExpr(ctx context.Context, tableDef *TableDef, uniqueCols []map[string]int, leftTag int32, rightTag int32) (*Expr, error) {
-	var checkExpr *Expr
-	var err error
-
-	for i, uniqueColMap := range uniqueCols {
-		var condExpr *Expr
-		condIdx := int(0)
-		for _, colIdx := range uniqueColMap {
-			col := tableDef.Cols[colIdx]
-			leftExpr := &Expr{
-				Typ: col.Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: leftTag,
-						ColPos: int32(colIdx),
-					},
-				},
-			}
-			rightExpr := &plan.Expr{
-				Typ: col.Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: rightTag,
-						ColPos: int32(colIdx),
-					},
-				},
-			}
-			eqExpr, err := BindFuncExprImplByPlanExpr(ctx, "=", []*Expr{leftExpr, rightExpr})
-			if err != nil {
-				return nil, err
-			}
-			if condIdx == 0 {
-				condExpr = eqExpr
-			} else {
-				condExpr, err = BindFuncExprImplByPlanExpr(ctx, "and", []*Expr{condExpr, eqExpr})
-				if err != nil {
-					return nil, err
-				}
-			}
-			condIdx++
-		}
-
-		if i == 0 {
-			checkExpr = condExpr
-		} else {
-			checkExpr, err = BindFuncExprImplByPlanExpr(ctx, "or", []*Expr{checkExpr, condExpr})
-			if err != nil {
-				return nil, err
-			}
-		}
-	}
-
-	return checkExpr, nil
-}
-
-// GenUniqueColCheckExpr   like GenUniqueColJoinExpr. but use for on duplicate key clause to check conflict
-// if get table:  t1(a int primary key, b int, c int, d int, unique key(b,c));
-// we get batch like [1,2,3,4, origin_a, origin_b, origin_c, origin_d, row_id ....]。
-// we get expr like:  []*Expr{ 1=origin_a ,  (2 = origin_b and 3 = origin_c) }
-func GenUniqueColCheckExpr(ctx context.Context, tableDef *TableDef, uniqueCols []map[string]int, colCount int) ([]*Expr, error) {
-	checkExpr := make([]*Expr, len(uniqueCols))
-
-	for i, uniqueColMap := range uniqueCols {
-		var condExpr *Expr
-		condIdx := int(0)
-		for _, colIdx := range uniqueColMap {
-			col := tableDef.Cols[colIdx]
-			// insert values
-			leftExpr := &Expr{
-				Typ: col.Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 0,
-						ColPos: int32(colIdx),
-					},
-				},
-			}
-			rightExpr := &plan.Expr{
-				Typ: col.Typ,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: 1,
-						ColPos: int32(colIdx + colCount),
-					},
-				},
-			}
-			eqExpr, err := BindFuncExprImplByPlanExpr(ctx, "=", []*Expr{leftExpr, rightExpr})
-			if err != nil {
-				return nil, err
-			}
-			if condIdx == 0 {
-				condExpr = eqExpr
-			} else {
-				condExpr, err = BindFuncExprImplByPlanExpr(ctx, "and", []*Expr{condExpr, eqExpr})
-				if err != nil {
-					return nil, err
-				}
-			}
-			condIdx++
-		}
-		checkExpr[i] = condExpr
-	}
-
-	return checkExpr, nil
-}
 func onlyContainsTag(filter *Expr, tag int32) bool {
 	switch ex := filter.Expr.(type) {
 	case *plan.Expr_Col:
@@ -3467,44 +3438,6 @@ func AssignAuxIdForExpr(expr *plan.Expr, start int32) int32 {
 
 	return vertexCnt
 }
-
-func ResetAuxIdForExpr(expr *plan.Expr) {
-	expr.AuxId = 0
-
-	if f, ok := expr.Expr.(*plan.Expr_F); ok {
-		for _, child := range f.F.Args {
-			ResetAuxIdForExpr(child)
-		}
-	}
-}
-
-// func SubstitueParam(expr *plan.Expr, proc *process.Process) *plan.Expr {
-// 	switch t := expr.Expr.(type) {
-// 	case *plan.Expr_F:
-// 		for _, arg := range t.F.Args {
-// 			SubstitueParam(arg, proc)
-// 		}
-// 	case *plan.Expr_P:
-// 		vec, _ := proc.GetPrepareParamsAt(int(t.P.Pos))
-// 		c := rule.GetConstantValue(vec, false)
-// 		ec := &plan.Expr_C{
-// 			C: c,
-// 		}
-// 		expr.Typ = &plan.Type{Id: int32(vec.GetType().Oid), Scale: vec.GetType().Scale, Width: vec.GetType().Width}
-// 		expr.Expr = ec
-// 	case *plan.Expr_V:
-// 		val, _ := proc.GetResolveVariableFunc()(t.V.Name, t.V.System, t.V.Global)
-// 		typ := types.New(types.T(expr.Typ.Id), expr.Typ.Width, expr.Typ.Scale)
-// 		vec, _ := util.GenVectorByVarValue(proc, typ, val)
-// 		c := rule.GetConstantValue(vec, false)
-// 		ec := &plan.Expr_C{
-// 			C: c,
-// 		}
-// 		expr.Typ = &plan.Type{Id: int32(vec.GetType().Oid), Scale: vec.GetType().Scale, Width: vec.GetType().Width}
-// 		expr.Expr = ec
-// 	}
-// 	return expr
-// }
 
 func ExprType2Type(typ *plan.Type) types.Type {
 	return types.MustTypeFromPlan(*typ)
@@ -3770,7 +3703,7 @@ func resetPreparePlan(
 	resolveIndexDependencies := func(getParamRule *GetParamRule) ([]*plan.ObjectRef, error) {
 		querySchemas := getParamRule.schemas
 		for _, dependency := range getParamRule.indexDependencies {
-			objRef, tableDef, err := ctx.ResolveIndexTableByRef(dependency.baseRef, dependency.tableName, dependency.snapshot)
+			objRef, tableDef, err := ctx.ResolveIndexTableByRef(dependency.baseRef, dependency.tableName, dependency.snapshot, nil)
 			if err != nil {
 				return nil, err
 			}
@@ -3885,6 +3818,9 @@ func resetPreparePlan(
 				}
 			}
 		}
+		if transientQuery != nil {
+			subqueryRoots.pending = append(subqueryRoots.pending, transientQuery.Steps...)
+		}
 		visitedRoots := make(map[int32]struct{})
 		for len(subqueryRoots.pending) > 0 {
 			root := subqueryRoots.pending[0]
@@ -3933,6 +3869,7 @@ func resetPreparePlan(
 			querySchemas = appendPrepareSchemas(
 				querySchemas, transientQuery.GetCatalogDependencies()...)
 		}
+		querySchemas = appendPrepareSchemas(nil, querySchemas...)
 		return querySchemas, getParamRule.paramTypes, nil
 	}
 
@@ -4127,34 +4064,6 @@ func MakeFalseExpr() *Expr {
 				Value:  &plan.Literal_Bval{Bval: false},
 			},
 		},
-	}
-}
-
-func MakeCPKEYRuntimeFilter(tag int32, upperlimit int32, expr *Expr, tableDef *plan.TableDef, notOnPk bool) *plan.RuntimeFilterSpec {
-	cpkeyIdx, ok := tableDef.Name2ColIndex[catalog.CPrimaryKeyColName]
-	if !ok {
-		panic("fail to convert runtime filter to composite primary key!")
-	}
-	col := expr.GetCol()
-	col.ColPos = cpkeyIdx
-	expr.Typ = tableDef.Cols[cpkeyIdx].Typ
-	return &plan.RuntimeFilterSpec{
-		Tag:         tag,
-		UpperLimit:  upperlimit,
-		Expr:        expr,
-		MatchPrefix: true,
-		NotOnPk:     notOnPk,
-	}
-}
-
-func MakeSerialRuntimeFilter(ctx context.Context, tag int32, matchPrefix bool, upperlimit int32, expr *Expr, notOnPk bool) *plan.RuntimeFilterSpec {
-	serialExpr, _ := BindFuncExprImplByPlanExpr(ctx, "serial", []*plan.Expr{expr})
-	return &plan.RuntimeFilterSpec{
-		Tag:         tag,
-		UpperLimit:  upperlimit,
-		Expr:        serialExpr,
-		MatchPrefix: matchPrefix,
-		NotOnPk:     notOnPk,
 	}
 }
 
@@ -4406,14 +4315,20 @@ func isPreparedDMLStmt(stmtType plan.Query_StatementType) bool {
 	}
 }
 
-func preparedDMLWriteExpressions(query *plan.Query) map[*plan.Expr]struct{} {
-	writeExprs := make(map[*plan.Expr]struct{})
+// Nonzero types identify destination row images; zero types mark intermediate
+// projections whose generated temporal consumer casts may be re-inferred.
+func preparedDMLWriteExpressions(query *plan.Query) map[*plan.Expr]plan.Type {
+	writeExprs := make(map[*plan.Expr]plan.Type)
 	if query == nil || !isPreparedDMLStmt(query.StmtType) {
 		return writeExprs
 	}
-	add := func(expr *plan.Expr) {
+	add := func(expr *plan.Expr, target bool) {
 		if preparedExprContainsParam(expr) {
-			writeExprs[expr] = struct{}{}
+			if target {
+				writeExprs[expr] = expr.Typ
+			} else if _, exists := writeExprs[expr]; !exists {
+				writeExprs[expr] = plan.Type{}
+			}
 		}
 	}
 
@@ -4423,31 +4338,34 @@ func preparedDMLWriteExpressions(query *plan.Query) map[*plan.Expr]struct{} {
 	// outside the preservation set so their marker comparisons can be rebound.
 	// The final row-image projection and any unary projections below it are the
 	// positional roots consumed by the writer.
-	visited := make(map[int32]struct{})
-	var visitWritePath func(int32)
-	visitWritePath = func(nodeID int32) {
+	visited := make(map[int32]bool)
+	var visitWritePath func(int32, bool)
+	visitWritePath = func(nodeID int32, target bool) {
 		if nodeID < 0 || int(nodeID) >= len(query.Nodes) {
 			return
 		}
-		if _, ok := visited[nodeID]; ok {
+		if wasTarget, ok := visited[nodeID]; ok && (wasTarget || !target) {
 			return
 		}
-		visited[nodeID] = struct{}{}
+		// A shared source can later be another writer's final row image.
+		// Revisit once to promote its destination contract, never downgrade it.
+		visited[nodeID] = target
 		node := query.Nodes[nodeID]
 		if node == nil {
 			return
 		}
 		if node.NodeType == plan.Node_PROJECT {
 			for _, expr := range node.ProjectList {
-				add(expr)
+				add(expr, target)
 			}
+			target = false
 		}
 		if len(node.Children) > 0 {
 			// A DML input can fan out through joins/applies. The final
 			// positional projection is above that fan-out; once below it,
 			// follow only the primary (left) path and leave secondary
 			// subquery/derived-table projections to normal specialization.
-			visitWritePath(node.Children[0])
+			visitWritePath(node.Children[0], target)
 		}
 	}
 	for _, node := range query.Nodes {
@@ -4464,7 +4382,7 @@ func preparedDMLWriteExpressions(query *plan.Query) map[*plan.Expr]struct{} {
 				input := query.Nodes[childID]
 				if input != nil {
 					for _, expr := range input.ProjectList {
-						add(expr)
+						add(expr, true)
 					}
 				}
 			}
@@ -4474,25 +4392,25 @@ func preparedDMLWriteExpressions(query *plan.Query) map[*plan.Expr]struct{} {
 		// filter expressions and must remain eligible for specialization.
 		if node.NodeType == plan.Node_INSERT || node.NodeType == plan.Node_MULTI_UPDATE {
 			for _, expr := range node.ProjectList {
-				add(expr)
+				add(expr, true)
 			}
 			for _, childID := range node.Children {
-				visitWritePath(childID)
+				visitWritePath(childID, true)
 			}
 		}
 		for _, expr := range node.OnUpdateExprs {
-			add(expr)
+			add(expr, true)
 		}
 		if node.DedupJoinCtx != nil {
 			for _, expr := range node.DedupJoinCtx.UpdateColExprList {
-				add(expr)
+				add(expr, true)
 			}
 		}
 		if node.RowsetData != nil {
 			for _, col := range node.RowsetData.Cols {
 				for _, row := range col.Data {
 					if row != nil {
-						add(row.Expr)
+						add(row.Expr, true)
 					}
 				}
 			}
@@ -4706,7 +4624,7 @@ func (rule *preparedRuntimeTextComparisonScanRule) paramTypeIsText(position int)
 }
 
 func preparedParamValueIsNull(param ParamValue) bool {
-	return param.Value == nil && param.MaterializedValue == ""
+	return param.Value == nil
 }
 
 func preparedGeometrySRIDParamPositionsInExpr(expr *plan.Expr) []int32 {
@@ -4955,6 +4873,7 @@ func fillValuesOfParamsInPlanWithSpecializationSelected(
 			if err != nil {
 				return nil, false, err
 			}
+			refreshIntegerPrecisionParameters(pp.Ddl.Query, effectiveParamVals, selected)
 			return copied, specialized || numericPrefixSpecialization, nil
 		}
 
@@ -4964,6 +4883,7 @@ func fillValuesOfParamsInPlanWithSpecializationSelected(
 		if err != nil {
 			return nil, false, err
 		}
+		refreshIntegerPrecisionParameters(copied.GetQuery(), effectiveParamVals, selected)
 		return copied, specialized || runtimeDecimalPrefix, nil
 	}
 	return copied, false, nil
@@ -4998,7 +4918,7 @@ func specializePreparedGenerateSeries(ctx context.Context, plan0 *Plan, values [
 			if marker.Pos < 0 || int(marker.Pos) >= len(values) {
 				continue
 			}
-			param, ok := values[marker.Pos].(ParamValue)
+			param, ok := AsParamValue(values[marker.Pos])
 			if !ok {
 				continue
 			}
@@ -5154,12 +5074,133 @@ func PreparedPlanHasPercentileParams(preparePlan *Plan) bool {
 			}
 			seen[expr] = struct{}{}
 			fn := expr.GetF()
-			if fn == nil || fn.Func == nil || len(fn.Args) != 2 {
+			if fn == nil || fn.Func == nil {
+				return nil
+			}
+			if strings.EqualFold(fn.Func.ObjName, NameQuantileExactWeighted) {
+				// quantileExactWeighted keeps [value, weight, level]; only
+				// the level is value-bound configuration.
+				if len(fn.Args) == 3 {
+					found = preparedExprContainsParam(fn.Args[2])
+				}
+				return nil
+			}
+			if len(fn.Args) != 2 {
 				return nil
 			}
 			switch strings.ToLower(fn.Func.ObjName) {
 			case NameApproxPercentile, NamePercentileCont, NamePercentileDisc:
 				found = preparedExprContainsParam(fn.Args[1])
+			}
+			return nil
+		})
+	})
+	return found
+}
+
+// preparedEwmConfigIsExecutionDependent reports whether one ewm decay or
+// policy argument depends on the EXECUTING statement rather than on the
+// prepare-time plan alone: a prepared marker, a user variable, or a
+// real-time function subtree (CURRENT_TIMESTAMP and kin) that the window
+// binder admits as a per-execution constant. constructEwmConfig evaluates
+// such a position with the executing process (its statement clock) while
+// the aggregate configuration bytes stay immutable, so every prepared
+// cache must treat the statement as execution-dependent: excluding it
+// makes each EXECUTE rebuild the configuration from a fresh evaluation.
+func preparedEwmConfigIsExecutionDependent(expr *plan.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	switch exprImpl := expr.Expr.(type) {
+	case *plan.Expr_P, *plan.Expr_V:
+		return true
+	case *plan.Expr_F:
+		if exprImpl.F == nil {
+			return false
+		}
+		if exprImpl.F.Func != nil {
+			if overload, ok := function.GetFunctionByIdWithoutError(exprImpl.F.Func.GetObj()); ok && overload.IsRealTimeRelated() {
+				return true
+			}
+		}
+		for _, arg := range exprImpl.F.Args {
+			if preparedEwmConfigIsExecutionDependent(arg) {
+				return true
+			}
+		}
+	case *plan.Expr_W:
+		if exprImpl.W == nil {
+			return false
+		}
+		if preparedEwmConfigIsExecutionDependent(exprImpl.W.WindowFunc) {
+			return true
+		}
+		for _, part := range exprImpl.W.PartitionBy {
+			if preparedEwmConfigIsExecutionDependent(part) {
+				return true
+			}
+		}
+		for _, order := range exprImpl.W.OrderBy {
+			if order != nil && preparedEwmConfigIsExecutionDependent(order.Expr) {
+				return true
+			}
+		}
+	case *plan.Expr_List:
+		if exprImpl.List == nil {
+			return false
+		}
+		for _, item := range exprImpl.List.List {
+			if preparedEwmConfigIsExecutionDependent(item) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// PreparedPlanHasEwmParams reports whether an ewm window statistic's decay
+// or policy positions are execution-dependent: a prepared marker, a user
+// variable, or a real-time function subtree the binder admits as a
+// per-execution constant. Those values are compiled into
+// the immutable window-arg configuration at construction time (constructEwmConfig),
+// so a plan with such a position must rebuild the physical configuration for every
+// EXECUTE value: both the prepare-compile cache and the diagnostic-free
+// runtime-specialization cache must exclude such statements.
+func PreparedPlanHasEwmParams(preparePlan *Plan) bool {
+	if preparePlan == nil {
+		return false
+	}
+	found := false
+	seen := make(map[*plan.Expr]struct{})
+	_ = plan.VisitExpressionsInOwner(preparePlan, func(root *plan.Expr) error {
+		if found {
+			return nil
+		}
+		return plan.VisitExprTree(root, func(expr *plan.Expr) error {
+			if found || expr == nil {
+				return nil
+			}
+			if _, ok := seen[expr]; ok {
+				return nil
+			}
+			seen[expr] = struct{}{}
+			fn := expr.GetF()
+			if fn == nil || fn.Func == nil {
+				return nil
+			}
+			switch strings.ToLower(fn.Func.ObjName) {
+			case NameEwmMean, NameEwmVar, NameEwmStd, NameEwmCov, NameEwmCorr:
+				valueArgs := 1
+				if strings.ToLower(fn.Func.ObjName) == NameEwmCov ||
+					strings.ToLower(fn.Func.ObjName) == NameEwmCorr {
+					valueArgs = 2
+				}
+				for i := valueArgs; i < len(fn.Args); i++ {
+					if preparedEwmConfigIsExecutionDependent(fn.Args[i]) {
+						found = true
+						return nil
+					}
+				}
 			}
 			return nil
 		})
@@ -5407,13 +5448,6 @@ func collectPreparedJSONComparisonParamPositions(
 				}
 			}
 		}
-		if functionName == function.JsonComparisonParamFunctionName && len(impl.F.Args) == 1 {
-			if positions != nil {
-				if param := impl.F.Args[0].GetP(); param != nil {
-					positions[param.Pos] = struct{}{}
-				}
-			}
-		}
 		if functionName == function.JsonMemberOfFunctionName && len(impl.F.Args) == 2 {
 			if positions != nil {
 				if param := impl.F.Args[0].GetP(); param != nil {
@@ -5456,14 +5490,6 @@ func addPreparedJSONMemberOfParamPosition(expr *plan.Expr, positions map[int32]s
 		return
 	}
 	if param := expr.GetP(); param != nil {
-		positions[param.Pos] = struct{}{}
-		return
-	}
-	fn := expr.GetF()
-	if fn == nil || fn.GetFunc().GetObjName() != function.JsonComparisonParamFunctionName || len(fn.Args) != 1 {
-		return
-	}
-	if param := fn.Args[0].GetP(); param != nil {
 		positions[param.Pos] = struct{}{}
 	}
 }
@@ -5510,17 +5536,17 @@ func collectPreparedParamPositions(expr *Expr, positions map[int32]struct{}) {
 }
 
 func validatePreparedPaginationValue(value any) (valid bool, negative bool) {
-	kind := vector.PrepareParamNone
+	kind := types.StringConversionString
 	isBinaryProtocol := false
-	if param, ok := value.(ParamValue); ok {
+	if param, ok := AsParamValue(value); ok {
 		value = param.Value
-		kind = param.PrepareParamKind
+		kind = ParamValueKind(param)
 		isBinaryProtocol = param.IsBinaryProtocol
 	}
 	if value == nil {
 		return true, false
 	}
-	if kind != vector.PrepareParamNone && kind != vector.PrepareParamInteger && kind != vector.PrepareParamBoolean {
+	if kind != types.StringConversionString && kind != types.StringConversionInteger && kind != types.StringConversionBoolean {
 		return false, false
 	}
 
@@ -5538,15 +5564,14 @@ func validatePreparedPaginationValue(value any) (valid bool, negative bool) {
 	case uint, uint8, uint16, uint32, uint64, types.MoYear, bool:
 		return true, false
 	case string:
-		if kind == vector.PrepareParamBoolean {
-			return value == "0" || value == "1", false
-		}
-		// Connector/ODBC converts SQL_INTEGER and SQL_BIGINT values to their
-		// decimal text form and binds them as MYSQL_TYPE_STRING for server-side
-		// prepared statements. Accept that wire representation only when the
-		// value came from COM_STMT_EXECUTE. SQL PREPARE user variables and
-		// other non-binary-protocol text values keep the stricter validation.
-		if kind != vector.PrepareParamInteger && !isBinaryProtocol {
+		// Integer and Boolean parameters arrive as native values. Text is valid
+		// only in one form: Connector/ODBC converts SQL_INTEGER and SQL_BIGINT
+		// values to their decimal text form and binds them as MYSQL_TYPE_STRING
+		// for server-side prepared statements. Accept that wire representation
+		// only when the value came from COM_STMT_EXECUTE. SQL PREPARE user
+		// variables and other non-binary-protocol text values keep the stricter
+		// validation.
+		if !isBinaryProtocol || kind != types.StringConversionString {
 			return false, false
 		}
 		if strings.HasPrefix(value, "-") {
@@ -5580,7 +5605,7 @@ func PreparedParamValueHasNumericRuntime(value any) bool {
 // direct SELECT ? remains TEXT unless the protocol supplied an explicit
 // numeric type; this helper is only used while rebinding a function argument.
 func PreparedParamValueNumericReprepareType(value any) (types.Type, bool) {
-	if param, ok := value.(ParamValue); ok {
+	if param, ok := AsParamValue(value); ok {
 		if param.Value == nil {
 			return types.Type{}, false
 		}
@@ -5590,20 +5615,8 @@ func PreparedParamValueNumericReprepareType(value any) (types.Type, bool) {
 		if param.HasSourceType && preparedRuntimeTypeIsNumeric(param.SourceType) {
 			return preparedNumericReprepareType(param.SourceType)
 		}
-		switch param.PrepareParamKind {
-		case vector.PrepareParamInteger:
-			if typ, ok := PreparedRuntimeTypeFromString(strings.TrimSpace(fmt.Sprint(param.Value))); ok && typ.Oid.IsInteger() {
-				return preparedNumericReprepareType(typ)
-			}
-			// Preserve the protocol domain even for an internally malformed value;
-			// materialization remains responsible for returning the existing error.
-			return types.T_int64.ToType(), true
-		case vector.PrepareParamFloat:
-			return types.T_float64.ToType(), true
-		case vector.PrepareParamDecimal:
+		if ParamValueKind(param) == types.StringConversionDecimal {
 			return mysqlPreparedDecimalReprepareType(), true
-		case vector.PrepareParamBoolean:
-			return types.T_int64.ToType(), true
 		}
 		return PreparedParamValueNumericReprepareType(param.Value)
 	}
@@ -6166,7 +6179,7 @@ func preparedNumericPrefixParamPositions(preparePlan *Plan, paramVals []any) map
 	positions := make(map[int]bool)
 	candidates := make([]any, len(paramVals))
 	for i, value := range paramVals {
-		param, ok := value.(ParamValue)
+		param, ok := AsParamValue(value)
 		if !ok {
 			candidates[i] = value
 			continue
@@ -6192,7 +6205,7 @@ func preparedNumericPrefixParamPositions(preparePlan *Plan, paramVals []any) map
 		return positions
 	}
 	for i, value := range candidates {
-		param, ok := value.(ParamValue)
+		param, ok := AsParamValue(value)
 		if ok && param.EnableNumericPrefix {
 			positions[i] = true
 		}
@@ -6406,12 +6419,12 @@ func preparedWindowArgumentParamPosition(expr *Expr) (int32, bool) {
 }
 
 func isPositivePreparedInteger(value any) bool {
-	kind := vector.PrepareParamNone
-	if paramValue, ok := value.(ParamValue); ok {
+	kind := types.StringConversionString
+	if paramValue, ok := AsParamValue(value); ok {
 		value = paramValue.Value
-		kind = paramValue.PrepareParamKind
+		kind = ParamValueKind(paramValue)
 	}
-	if value == nil || kind != vector.PrepareParamNone && kind != vector.PrepareParamInteger {
+	if value == nil || kind != types.StringConversionString && kind != types.StringConversionInteger {
 		return false
 	}
 
@@ -6438,12 +6451,6 @@ func isPositivePreparedInteger(value any) bool {
 		return value > 0 && value <= uint64(math.MaxInt64)
 	case types.MoYear:
 		return value > 0
-	case string:
-		if kind != vector.PrepareParamInteger {
-			return false
-		}
-		parsed, err := strconv.ParseUint(value, 10, 63)
-		return err == nil && parsed > 0
 	default:
 		return false
 	}
@@ -6532,9 +6539,19 @@ func preparedRuntimeParamExpr(ctx context.Context, value any, isBin bool, runtim
 		return &Expr{Typ: paramType, Expr: &plan.Expr_Lit{Lit: lit}}
 	}
 	castText := func() (*Expr, error) {
+		textExpr := makePlan2StringConstExprWithType(rawText, isBin)
+		if isBin && textExpr.GetLit() != nil {
+			// A prepared runtime parameter is a string value that arrived over
+			// the binary protocol, not a parsed bit/hex literal. Rebadge the
+			// isBin container's default HEX form to the binary-introducer form
+			// so the pending cast keeps ordinary string truthiness (the same
+			// contract _binary'..' text has) instead of being folded by the
+			// bit/hex literal BOOL rule.
+			textExpr.GetLit().LiteralForm = plan.StringLiteralForm_STRING_LITERAL_BINARY_INTRODUCER
+		}
 		return makePlan2CastExpr(
 			ctx,
-			makePlan2StringConstExprWithType(rawText, isBin),
+			textExpr,
 			paramType,
 		)
 	}
@@ -6679,31 +6696,24 @@ func preparedRuntimeParamExpr(ctx context.Context, value any, isBin bool, runtim
 }
 
 func isNonNegativePreparedInteger(value any) bool {
-	kind := vector.PrepareParamNone
-	if paramValue, ok := value.(ParamValue); ok {
+	kind := types.StringConversionString
+	if paramValue, ok := AsParamValue(value); ok {
 		value = paramValue.Value
-		kind = paramValue.PrepareParamKind
+		kind = ParamValueKind(paramValue)
 	}
-	if value == nil || kind == vector.PrepareParamFloat || kind == vector.PrepareParamDecimal {
+	if value == nil || kind == types.StringConversionFloat || kind == types.StringConversionDecimal {
 		return false
 	}
-	if kind == vector.PrepareParamBoolean {
-		switch value := value.(type) {
-		case bool:
-			return true
-		case string:
-			return value == "0" || value == "1"
-		default:
-			return false
-		}
+	if kind == types.StringConversionBoolean {
+		_, isBool := value.(bool)
+		return isBool
 	}
 	if _, ok := value.(bool); ok {
 		return true
 	}
-	valid, negative := validatePreparedPaginationValue(ParamValue{
-		Value:            value,
-		PrepareParamKind: kind,
-	})
+	// Validate the bare value: the COM_STMT integer-text form accepted for
+	// LIMIT/OFFSET (see validatePreparedPaginationValue) is not accepted here.
+	valid, negative := validatePreparedPaginationValue(value)
 	return valid && !negative
 }
 
@@ -6760,11 +6770,8 @@ func replaceParamValsWithSelection(
 		numericPrefixSource := false
 		retainParamRef := false
 		runtimeStringDomain := types.RuntimeStringInherit
-		if param, ok := val.(ParamValue); ok {
+		if param, ok := AsParamValue(val); ok {
 			val = param.Value
-			if param.MaterializedValue != "" {
-				val = param.MaterializedValue
-			}
 			isBin = param.IsBin
 			runtimeType = param.RuntimeType
 			hasRuntimeType = param.HasRuntimeType
@@ -6879,7 +6886,7 @@ func replaceParamValsWithSelection(
 		if selected != nil && (i >= len(selected) || !selected[i]) {
 			continue
 		}
-		param, ok := val.(ParamValue)
+		param, ok := AsParamValue(val)
 		if !ok {
 			continue
 		}
@@ -6889,7 +6896,7 @@ func replaceParamValsWithSelection(
 			}
 			continue
 		}
-		if param.PrepareParamKind == vector.PrepareParamBoolean {
+		if ParamValueKind(param) == types.StringConversionBoolean {
 			// database/sql encodes bool as MYSQL_TYPE_TINY. Keep the Boolean
 			// literal for functions such as JSON_SET, but retain its numeric
 			// protocol domain while selecting comparison coercion.
@@ -6910,7 +6917,7 @@ func replaceParamValsWithSelection(
 		if selected != nil && (i >= len(selected) || !selected[i]) {
 			continue
 		}
-		if param, ok := val.(ParamValue); ok {
+		if param, ok := AsParamValue(val); ok {
 			if param.IsBinaryProtocol {
 				paramRule.inferTextParamPositions[i] = true
 			}
@@ -6919,7 +6926,7 @@ func replaceParamValsWithSelection(
 			}
 			if param.EnableNumericPrefix && numericPrefixPositions[i] {
 				paramRule.numericPrefixParamPositions[i] = true
-				paramRule.numericPrefixParamKinds[i] = param.PrepareParamKind
+				paramRule.numericPrefixParamKinds[i] = ParamValueKind(param)
 				// The numeric-prefix capability is the stronger execute-time
 				// contract only when this position is selected by the
 				// decimal-aware common-type path. Do not also route that marker
@@ -7744,6 +7751,18 @@ func preparedSetOperationCommonType(
 		original := makeTypeByPlan2Expr(&plan.Expr{Typ: currentOutputType})
 		return original, original.Oid != types.T_any, nil
 	}
+	// Recompute the string domain and bound when EXECUTE replaces provisional
+	// input types. A raw binary-character output still belongs to the original
+	// grouping or expression producer rather than a materialized set column.
+	oldType := makeTypeByPlan2Type(currentOutputType)
+	if oldType.Oid.IsMySQLString() && !function.IsBinaryCharacterType(oldType) &&
+		slices.ContainsFunc(argTypes, function.IsBinaryCharacterType) {
+		target, err := setOperationMaterializedStringType(ctx, argExprs, currentOutputType)
+		if err != nil {
+			return types.Type{}, false, err
+		}
+		return makeTypeByPlan2Type(target), true, nil
+	}
 	if pureCharType, ok := setOperationPureCharCommonType(argTypes); ok {
 		return pureCharType, true, nil
 	}
@@ -8522,7 +8541,7 @@ func refreshPreparedPlanProjectionTypes(
 }
 
 func runtimeParamHasExplicitType(value any) bool {
-	param, ok := value.(ParamValue)
+	param, ok := AsParamValue(value)
 	return ok && param.HasRuntimeType
 }
 
@@ -8571,23 +8590,6 @@ func (set UnorderedSet[T]) Find(val T) bool {
 		return ok
 	}
 	return false
-}
-
-// RemoveIf removes the elements that pred is true.
-func RemoveIf[T any](data []T, pred func(t T) bool) []T {
-	if len(data) == 0 {
-		return data
-	}
-	res := 0
-	for i := 0; i < len(data); i++ {
-		if !pred(data[i]) {
-			if res != i {
-				data[res] = data[i]
-			}
-			res++
-		}
-	}
-	return data[:res]
 }
 
 func Find[T ~string | ~int, S any](data map[T]S, val T) bool {
@@ -8675,9 +8677,13 @@ func ReplaceFoldExpr(proc *process.Process, expr *Expr, exes *[]colexec.Expressi
 				if _, isTargetType := fn.Args[i].Expr.(*plan.Expr_T); isTargetType {
 					continue
 				}
-				folded, foldErr := ConstantFold(batch.EmptyForConstFoldBatch, fn.Args[i], proc, false, true)
+				original := fn.Args[i]
+				folded, foldErr := ConstantFold(batch.EmptyForConstFoldBatch, original, proc, false, true)
 				if foldErr != nil {
 					return false, foldErr
+				}
+				if original.GetCandidateFilter() {
+					folded.CandidateFilter = true
 				}
 				fn.Args[i] = folded
 				if _, ok := fn.Args[i].Expr.(*plan.Expr_Vec); ok {
@@ -8698,9 +8704,10 @@ func ReplaceFoldExpr(proc *process.Process, expr *Expr, exes *[]colexec.Expressi
 							Id: int32(newID),
 						},
 					},
-					AuxId:       fn.Args[i].AuxId,
-					Ndv:         fn.Args[i].Ndv,
-					Selectivity: fn.Args[i].Selectivity,
+					AuxId:           fn.Args[i].AuxId,
+					CandidateFilter: fn.Args[i].CandidateFilter,
+					Ndv:             fn.Args[i].Ndv,
+					Selectivity:     fn.Args[i].Selectivity,
 				}
 
 			}
@@ -8728,7 +8735,9 @@ func EvalFoldExpr(proc *process.Process, expr *Expr, executors *[]colexec.Expres
 			}
 			// Nullable folded lists must keep their null bitmap aligned with values.
 			if !vec.IsConstNull() && !vec.GetNulls().Any() {
-				vec.InplaceSortAndCompact()
+				if err := vec.InplaceSortAndCompact(proc.Mp()); err != nil {
+					return err
+				}
 			}
 			data, err = vec.MarshalBinary()
 			if err != nil {
@@ -8739,6 +8748,12 @@ func EvalFoldExpr(proc *process.Process, expr *Expr, executors *[]colexec.Expres
 			vec, err = exe.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 			if err != nil {
 				return err
+			}
+			// Timestamp functions can choose their result precision at execution
+			// time (for example NOW(?) uses the bound FSP). Storage comparisons
+			// must use the same precision as the row executor for this value.
+			if types.T(expr.Typ.Id) == types.T_timestamp && vec.GetType().Oid == types.T_timestamp {
+				expr.Typ.Scale = vec.GetType().Scale
 			}
 			data, _ = getConstantBytes(vec, false, 0)
 			ef.Fold.IsConst = true
@@ -8835,6 +8850,15 @@ func getConstantBytes(vec *vector.Vector, transAll bool, row uint64) (ret []byte
 		val := vector.MustFixedColNoTypeCheck[float64](vec)[row]
 		ret = types.EncodeFloat64(&val)
 
+	case types.T_bf16:
+		ret = types.EncodeFixed(vector.MustFixedColNoTypeCheck[types.BF16](vec)[row])
+	case types.T_float16:
+		ret = types.EncodeFixed(vector.MustFixedColNoTypeCheck[types.Float16](vec)[row])
+	case types.T_float8:
+		ret = types.EncodeFixed(vector.MustFixedColNoTypeCheck[types.Float8](vec)[row])
+	case types.T_float4:
+		ret = types.EncodeFixed(vector.MustFixedColNoTypeCheck[types.Float4](vec)[row])
+
 	case types.T_varchar, types.T_char,
 		types.T_binary, types.T_varbinary, types.T_text, types.T_blob, types.T_datalink:
 		ret = []byte(vec.GetStringAt(int(row)))
@@ -8888,31 +8912,6 @@ func getConstantBytes(vec *vector.Vector, transAll bool, row uint64) (ret []byte
 
 	return
 }
-
-//func getOffsetFromUTC() string {
-//	now := time.Now()
-//	_, localOffset := now.Zone()
-//	return offsetToString(localOffset)
-//}
-//
-//func offsetToString(offset int) string {
-//	hours := offset / 3600
-//	minutes := (offset % 3600) / 60
-//	if hours < 0 {
-//		return fmt.Sprintf("-%02d:%02d", -hours, -minutes)
-//	}
-//	return fmt.Sprintf("+%02d:%02d", hours, minutes)
-//}
-
-// do not lock table if lock no rows now.
-// if need to lock table, uncomment these codes
-// func getLockTableAtTheEnd(tableDef *TableDef) bool {
-// if tableDef.Pkey.PkeyColName == catalog.FakePrimaryKeyColName || //fake pk, skip
-// 	tableDef.Partition != nil { // unsupport partition table
-// 	return false
-// }
-// return !strings.HasPrefix(tableDef.Name, catalog.IndexTableNamePrefix)
-// }
 
 // DbNameOfObjRef return subscription name of ObjectRef if exists, to avoid the mismatching of account id and db name
 func DbNameOfObjRef(objRef *ObjectRef) string {

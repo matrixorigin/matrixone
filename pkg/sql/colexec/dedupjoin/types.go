@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/fklookup"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/spillutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
@@ -50,16 +51,16 @@ const (
 	dedupJoinAllocationSiteCaptured
 	dedupJoinAllocationSiteCaptureData
 	dedupJoinAllocationSiteCaptureArea
-	dedupJoinAllocationSiteCaptureNulls
-	dedupJoinAllocationSiteCaptureGrouping
+	_ // reserved: was dedupJoinAllocationSiteCaptureNulls
+	_ // reserved: was dedupJoinAllocationSiteCaptureGrouping
 	dedupJoinAllocationSiteFinalizeSelections
 )
 
 const (
 	dedupJoinAllocationSiteResultData mpool.AllocationSite = iota + 110
 	dedupJoinAllocationSiteResultArea
-	dedupJoinAllocationSiteResultNulls
-	dedupJoinAllocationSiteResultGrouping
+	_ // reserved: was dedupJoinAllocationSiteResultNulls
+	_ // reserved: was dedupJoinAllocationSiteResultGrouping
 )
 
 // WorkerJoinMsg carries per-worker state from non-merger workers to the
@@ -68,12 +69,13 @@ const (
 // populates captured and capturedVecs.
 //
 // Ownership: once a non-merger successfully publishes this message to the
-// mailbox, it must relinquish captured / capturedVecs. The merger then becomes
-// the sole owner and is responsible for Free'ing capturedVecs.
+// mailbox, it must relinquish captured / capturedVecs / capturedMP. The merger
+// then becomes the sole owner and frees capturedVecs with capturedMP.
 type WorkerJoinMsg struct {
 	matched      *bitmap.Bitmap
 	captured     *bitmap.Bitmap
 	capturedVecs []*vector.Vector
+	capturedMP   *mpool.MPool // exact pool used to create capturedVecs
 	aborted      bool
 	err          error
 }
@@ -149,7 +151,7 @@ func (m *WorkerJoinMailbox) completeRound() {
 	m.roundDone = make(chan struct{})
 }
 
-func (m *WorkerJoinMailbox) stopAndDrain(proc *process.Process) {
+func (m *WorkerJoinMailbox) stopAndDrain() {
 	if m == nil {
 		return
 	}
@@ -160,26 +162,26 @@ func (m *WorkerJoinMailbox) stopAndDrain(proc *process.Process) {
 		close(m.roundDone)
 		m.roundDone = nil
 	}
-	m.drainLocked(proc)
+	m.drainLocked()
 }
 
-func (m *WorkerJoinMailbox) drain(proc *process.Process) {
+func (m *WorkerJoinMailbox) drain() {
 	if m == nil {
 		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.drainLocked(proc)
+	m.drainLocked()
 }
 
-func (m *WorkerJoinMailbox) drainLocked(proc *process.Process) {
+func (m *WorkerJoinMailbox) drainLocked() {
 	for {
 		select {
 		case msg, ok := <-m.ch:
 			if !ok {
 				return
 			}
-			freeWorkerJoinMsg(msg, proc)
+			freeWorkerJoinMsg(msg)
 		default:
 			return
 		}
@@ -189,7 +191,7 @@ func (m *WorkerJoinMailbox) drainLocked(proc *process.Process) {
 // resetParticipant closes one participant's use of the current generation.
 // The last Reset drains any residual status and reopens a clean mailbox for a
 // prepared pipeline's next execution.
-func (m *WorkerJoinMailbox) resetParticipant(proc *process.Process) {
+func (m *WorkerJoinMailbox) resetParticipant() {
 	if m == nil {
 		return
 	}
@@ -199,34 +201,37 @@ func (m *WorkerJoinMailbox) resetParticipant(proc *process.Process) {
 	if m.resetCount < m.participants {
 		return
 	}
-	m.drainLocked(proc)
+	m.drainLocked()
 	m.resetCount = 0
 	m.stopped = false
 	m.roundDone = make(chan struct{})
 }
 
-// freeCapturedVecs releases vectors owned by a WorkerJoinMsg. Intended to be
-// called by the merger after it has finished merging captures out of the
-// message (ownership was transferred from the sender).
-func freeCapturedVecs(vecs []*vector.Vector, proc *process.Process) {
-	for _, v := range vecs {
+// freeCapturedVecs releases vectors owned by a WorkerJoinMsg using the pool
+// transferred with them. It clears each released slot so cleanup can safely
+// resume if a later vector violates the pool invariant.
+func freeCapturedVecs(vecs []*vector.Vector, mp *mpool.MPool) {
+	for i, v := range vecs {
 		if v != nil {
-			v.Free(proc.GetMPool())
+			if mp == nil {
+				panic(moerr.NewInternalErrorNoCtx("dedup join captured vectors have no owning memory pool"))
+			}
+			v.Free(mp)
+			vecs[i] = nil
 		}
 	}
 }
 
-func freeWorkerJoinMsg(msg *WorkerJoinMsg, proc *process.Process) {
+func freeWorkerJoinMsg(msg *WorkerJoinMsg) {
 	if msg != nil {
-		colexec.FreeAccountedBitmap(msg.matched, proc.Mp())
-		colexec.FreeAccountedBitmap(msg.captured, proc.Mp())
-		freeCapturedVecs(msg.capturedVecs, proc)
+		freeCapturedVecs(msg.capturedVecs, msg.capturedMP)
+		msg.capturedVecs = nil
+		msg.capturedMP = nil
+		msg.matched.Free()
+		msg.captured.Free()
+		msg.matched = nil
+		msg.captured = nil
 	}
-}
-
-type evalVector struct {
-	executor colexec.ExpressionExecutor
-	vec      *vector.Vector
 }
 
 type container struct {
@@ -254,12 +259,17 @@ type container struct {
 	finalizeActionIdx     int
 	finalizeActionActive  bool
 	finalizeLogicalAffect uint64
+	finalizeAnyChanged    bool
+	finalizeBeforeVecs    []*vector.Vector
 	finalizeCurrentVecs   []*vector.Vector
+	odkuSummary           process.ODKUResultSummary
 
 	batches       []*batch.Batch
 	batchRowCount int64
 
 	exprExecs         []colexec.ExpressionExecutor
+	rowChecks         []colexec.ExpressionExecutor
+	parentChecks      []fklookup.Membership
 	updateExpressions func(*process.Process, *batch.Batch, *batch.Batch) ([]*vector.Vector, error)
 	updateSuspended   bool
 
@@ -280,7 +290,7 @@ type container struct {
 	stableSources         []*vector.Vector
 	stableDests           []*vector.Vector
 
-	evecs []evalVector
+	evecs []colexec.ExpressionExecutor
 	vecs  []*vector.Vector
 
 	mp        *message.JoinMap
@@ -301,7 +311,11 @@ type container struct {
 	// source column into capturedVecs[i] at position `sel`. In finalize() the
 	// captured values are emitted into the Result slots that point at the
 	// build-side placeholder columns.
-	capturedVecs     []*vector.Vector
+	capturedVecs []*vector.Vector
+	// resultVecMP is the pool result vectors are created with (resultMP).
+	resultVecMP *mpool.MPool
+	// capturedMP is the pool capturedVecs were created with (the state view).
+	capturedMP       *mpool.MPool
 	captured         *bitmap.Bitmap
 	captureResultIdx []int32
 
@@ -331,29 +345,40 @@ type DedupJoin struct {
 	NumCPU   uint64
 	IsMerger bool
 
-	OnDuplicateAction         plan.Node_OnDuplicateAction
-	DedupBuildKeepLast        bool
-	DedupColName              string
-	SpillThreshold            int64
-	DedupColTypes             []plan.Type
-	DedupKeyExprs             []*plan.Expr
+	OnDuplicateAction  plan.Node_OnDuplicateAction
+	DedupBuildKeepLast bool
+	DedupColName       string
+	SpillThreshold     int64
+	DedupColTypes      []plan.Type
+	DedupKeyExprs      []*plan.Expr
+	// AuxiliaryRowIdColIdx is a one-based build-side row-ID column. NULL marks
+	// reservation/release evidence for IGNORE; zero disables that contract.
+	AuxiliaryRowIdColIdx      int32
 	DelColIdx                 int32
 	DedupDeleteMarkerColIdx   int32
 	DedupDeleteKeepColIdxList []int32
 	UpdateColIdxList          []int32
 	UpdateColExprList         []*plan.Expr
+	UpdateRowChecks           []*plan.Expr
+	Parents                   []fklookup.Constraint
+	CheckInsertFK             bool
 	// UpdateExpressions evaluates one ordered action against its current row
 	// image. A nil result requests ExecYield without publishing that action.
 	// Results remain borrowed until the next invocation or operator cleanup.
-	UpdateExpressions        func(*process.Process, *batch.Batch, *batch.Batch) ([]*vector.Vector, error)
-	HasODKUAffectedRows      bool
-	AffectedRowsResultPos    int32
-	PhysicalChangedResultPos int32
-	UpdateCheckColIdxList    []int32
-	CountFoundRows           bool
-	EmitActionRows           bool
-	ActionFinalResultPos     int32
-	ForeignKeyChecks         []ODKUForeignKeyCheck
+	UpdateExpressions             func(*process.Process, *batch.Batch, *batch.Batch) ([]*vector.Vector, error)
+	HasODKUAffectedRows           bool
+	AffectedRowsResultPos         int32
+	PhysicalChangedResultPos      int32
+	UpdateCheckColIdxList         []int32
+	CountFoundRows                bool
+	EmitActionRows                bool
+	ActionFinalResultPos          int32
+	ForeignKeyChecks              []ODKUForeignKeyCheck
+	ODKUResultTracking            bool
+	ODKUTargetAutoIncrementCol    int32
+	ODKUGeneratedCol              int32
+	ODKUOrdinalCol                int32
+	ODKUGeneratedAutoIncrementCol int32
 
 	// OldColCapturePlaceholderIdxList / OldColCaptureProbeIdxList are parallel
 	// arrays. For each i, when probe hits a build bucket the probe-side column
@@ -364,8 +389,8 @@ type DedupJoin struct {
 	OldColCapturePlaceholderIdxList []int32
 	OldColCaptureProbeIdxList       []int32
 	allocationAccount               *mpool.AllocationAccount
-	stateAllocation                 *vector.AllocationAccountSelection
-	resultAllocation                *vector.AllocationAccountSelection
+	stateAllocation                 *mpool.AccountBinding
+	resultAllocation                *mpool.AccountBinding
 
 	vm.OperatorBase
 }
@@ -388,24 +413,18 @@ func (dedupJoin *DedupJoin) SetAllocationAccount(
 	if dedupJoin.allocationAccount == account {
 		return nil
 	}
-	selection, err := vector.NewAllocationAccountSelection(
+	selection, err := mpool.NewAccountBinding(
 		account,
 		mpool.AllocationOwnerHashBuild,
 		dedupJoinAllocationSiteCaptureData,
-		dedupJoinAllocationSiteCaptureArea,
-		dedupJoinAllocationSiteCaptureNulls,
-		dedupJoinAllocationSiteCaptureGrouping,
 	)
 	if err != nil {
 		return err
 	}
-	resultSelection, err := vector.NewAllocationAccountSelection(
+	resultSelection, err := mpool.NewAccountBinding(
 		account,
 		mpool.AllocationOwnerHashBuild,
 		dedupJoinAllocationSiteResultData,
-		dedupJoinAllocationSiteResultArea,
-		dedupJoinAllocationSiteResultNulls,
-		dedupJoinAllocationSiteResultGrouping,
 	)
 	if err != nil {
 		return err
@@ -426,7 +445,7 @@ func (dedupJoin *DedupJoin) ClearAllocationAccount(
 		return mpool.ErrAllocationAccountMismatch
 	}
 	if dedupJoin.ctr.mp != nil || dedupJoin.ctr.spillEngine != nil ||
-		len(dedupJoin.ctr.evecs) != 0 || len(dedupJoin.ctr.exprExecs) != 0 ||
+		len(dedupJoin.ctr.evecs) != 0 || len(dedupJoin.ctr.exprExecs) != 0 || len(dedupJoin.ctr.rowChecks) != 0 || len(dedupJoin.ctr.parentChecks) != 0 ||
 		dedupJoin.ctr.matched != nil || dedupJoin.ctr.captured != nil ||
 		len(dedupJoin.ctr.capturedVecs) != 0 || dedupJoin.ctr.rbat != nil ||
 		len(dedupJoin.ctr.buf) != 0 {
@@ -484,7 +503,7 @@ func (dedupJoin *DedupJoin) Reset(proc *process.Process, pipelineFailed bool, er
 			// Reset follows process cancellation. Stop before cleaning merger
 			// state so no late worker can transfer capture ownership to an
 			// execution that no longer has a consumer.
-			dedupJoin.Mailbox.stopAndDrain(proc)
+			dedupJoin.Mailbox.stopAndDrain()
 		} else if !ctr.roundStatusPublished {
 			if pipelineFailed && err == nil {
 				err = context.Cause(proc.Ctx)
@@ -499,7 +518,7 @@ func (dedupJoin *DedupJoin) Reset(proc *process.Process, pipelineFailed bool, er
 				err:     err,
 			})
 		}
-		dedupJoin.Mailbox.resetParticipant(proc)
+		dedupJoin.Mailbox.resetParticipant()
 	}
 	if dedupJoin.OpAnalyzer != nil {
 		dedupJoin.OpAnalyzer.Alloc(ctr.maxAllocSize)
@@ -517,6 +536,7 @@ func (dedupJoin *DedupJoin) Reset(proc *process.Process, pipelineFailed bool, er
 	}
 	ctr.cleanEvalVectors()
 	ctr.roundStatusPublished = false
+	ctr.odkuSummary = process.ODKUResultSummary{}
 	ctr.state = Build
 	ctr.updateSuspended = false
 	ctr.lastPos = 0
@@ -527,7 +547,7 @@ func (dedupJoin *DedupJoin) Free(proc *process.Process, pipelineFailed bool, err
 	if dedupJoin.IsMerger && dedupJoin.needsFinalizeMerge() {
 		// Pipeline cleanup always calls Reset first. Do not leave a newly
 		// reopened prepared-pipeline generation stopped from Free.
-		dedupJoin.Mailbox.drain(proc)
+		dedupJoin.Mailbox.drain()
 	}
 	ctr.cleanResultBatches(proc)
 	ctr.cleanBucketState(proc)
@@ -539,6 +559,7 @@ func (dedupJoin *DedupJoin) Free(proc *process.Process, pipelineFailed bool, err
 		ctr.spillEngine = nil
 	}
 	ctr.cleanEvalVectors()
+	ctr.odkuSummary = process.ODKUResultSummary{}
 }
 
 func (ctr *container) cleanExprExecutor() {
@@ -548,6 +569,14 @@ func (ctr *container) cleanExprExecutor() {
 		}
 	}
 	ctr.exprExecs = nil
+	for _, check := range ctr.rowChecks {
+		check.Free()
+	}
+	ctr.rowChecks = nil
+	for i := range ctr.parentChecks {
+		ctr.parentChecks[i].Free()
+	}
+	ctr.parentChecks = nil
 }
 
 func (ctr *container) cleanStableUpdateVecs(proc *process.Process) {
@@ -566,13 +595,26 @@ func (ctr *container) cleanStableUpdateVecs(proc *process.Process) {
 	ctr.foreignKeyBeforeVecs = nil
 	ctr.foreignKeyEligibility = nil
 	ctr.probeCurrentVecs = nil
+	ctr.finalizeBeforeVecs = nil
 	ctr.finalizeCurrentVecs = nil
+}
+
+// cleanResultBatch frees a result batch. Every result vector is created with
+// the result pool (build columns are copied into it, never moved).
+func cleanResultBatch(bat *batch.Batch, mp *mpool.MPool) {
+	for i, vec := range bat.Vecs {
+		if vec != nil {
+			vec.Free(mp)
+			bat.Vecs[i] = nil
+		}
+	}
+	bat.Clean(nil)
 }
 
 func (ctr *container) cleanBuf(proc *process.Process) {
 	for _, bat := range ctr.buf {
 		if bat != nil && bat != ctr.rbat {
-			bat.Clean(proc.GetMPool())
+			cleanResultBatch(bat, ctr.resultVecMP)
 		}
 	}
 	ctr.buf = nil
@@ -581,7 +623,7 @@ func (ctr *container) cleanBuf(proc *process.Process) {
 func (ctr *container) cleanResultBatches(proc *process.Process) {
 	ctr.cleanBuf(proc)
 	if ctr.rbat != nil {
-		ctr.rbat.Clean(proc.GetMPool())
+		cleanResultBatch(ctr.rbat, ctr.resultVecMP)
 		ctr.rbat = nil
 	}
 }
@@ -589,11 +631,12 @@ func (ctr *container) cleanResultBatches(proc *process.Process) {
 func (ctr *container) cleanCaptured(proc *process.Process) {
 	for _, v := range ctr.capturedVecs {
 		if v != nil {
-			v.Free(proc.GetMPool())
+			v.Free(ctr.capturedMP)
 		}
 	}
+	ctr.capturedMP = nil
 	ctr.capturedVecs = nil
-	colexec.FreeAccountedBitmap(ctr.captured, proc.Mp())
+	ctr.captured.Free()
 	ctr.captured = nil
 	ctr.captureResultIdx = nil
 }
@@ -602,7 +645,7 @@ func (ctr *container) cleanBatch(proc *process.Process) {
 	ctr.batches = nil
 
 	if ctr.rbat != nil {
-		ctr.rbat.Clean(proc.GetMPool())
+		cleanResultBatch(ctr.rbat, ctr.resultVecMP)
 		ctr.rbat = nil
 	}
 	if ctr.joinBat1 != nil {
@@ -627,7 +670,7 @@ func (ctr *container) cleanBucketState(proc *process.Process) {
 	ctr.cleanHashMap()
 	ctr.batches = nil
 	ctr.batchRowCount = 0
-	colexec.FreeAccountedBitmap(ctr.matched, proc.Mp())
+	ctr.matched.Free()
 	ctr.matched = nil
 	ctr.resetActionReplayCursors()
 }
@@ -648,6 +691,8 @@ func (ctr *container) resetActionReplayCursors() {
 	ctr.finalizeActionIdx = 0
 	ctr.finalizeActionActive = false
 	ctr.finalizeLogicalAffect = 0
+	ctr.finalizeAnyChanged = false
+	ctr.finalizeBeforeVecs = nil
 	ctr.finalizeCurrentVecs = nil
 }
 
@@ -662,10 +707,9 @@ func (ctr *container) cleanHashMap() {
 
 func (ctr *container) cleanEvalVectors() {
 	for i := range ctr.evecs {
-		if ctr.evecs[i].executor != nil {
-			ctr.evecs[i].executor.Free()
+		if ctr.evecs[i] != nil {
+			ctr.evecs[i].Free()
 		}
-		ctr.evecs[i].vec = nil
 	}
 	ctr.evecs = nil
 	ctr.vecs = nil

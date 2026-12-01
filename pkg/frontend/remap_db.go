@@ -34,8 +34,8 @@ type remapDbContext struct {
 	// control-flow branches, and assigning one database to every unqualified
 	// reference would risk both false omission and an unsafe persisted body.
 	rejectUseStateChanges bool
-	// cteNames is populated only while dependency collection/remapping walks a
-	// SELECT. It prevents an unqualified CTE reference from being collected as
+	// cteNames is populated while dependency collection/remapping walks a
+	// WITH-bearing statement. It prevents an unqualified CTE reference from being collected as
 	// a source table while preserving qualified references such as db.cte.
 	cteNames             map[string]struct{}
 	collectTableName     func(*tree.TableName)
@@ -50,10 +50,6 @@ type remapDbContext struct {
 	// uses this; database remapping must keep rewriting every CTE body, so it
 	// leaves enterCTEs nil.
 	enterCTEs func(w *tree.With, remap remapDbContext) remapDbContext
-	// collectCTERef, when set, receives unqualified references that resolve to
-	// a CTE visible in the current scope instead of being skipped, so the
-	// dependency collector can record which members a statement uses.
-	collectCTERef func(name *tree.TableName)
 	// visitExpr, when set, observes every expression node the walker reaches,
 	// in every position it walks (projections, filters, subqueries, CTE
 	// bodies, order and limit). Publication scope validation uses it to find
@@ -66,9 +62,13 @@ type remapDbContext struct {
 	err *error
 }
 
-func (remap remapDbContext) lookup(database string) (string, bool) {
-	target, ok := remap.databases[tree.NewCStr(database, remap.lowerCaseTableNames).Compare()]
+func lookupRemappedDatabase(databases map[string]string, database string, lowerCaseTableNames int64) (string, bool) {
+	target, ok := databases[tree.NewCStr(database, lowerCaseTableNames).Compare()]
 	return target, ok
+}
+
+func (remap remapDbContext) lookup(database string) (string, bool) {
+	return lookupRemappedDatabase(remap.databases, database, remap.lowerCaseTableNames)
 }
 
 func (remap remapDbContext) fail(err error) {
@@ -105,7 +105,7 @@ func (remap remapDbContext) isVisibleCTE(name string) bool {
 	return ok
 }
 
-// applyRemapDb substitutes the database of qualified table and column
+// applyRemapDbByStatement substitutes the database of qualified table and column
 // references in parsed statements (db.table -> remap[db].table and
 // db.table.column -> remap[db].table.column). It runs after parsing and before
 // privilege checks / planning, which otherwise resolve the original database
@@ -123,29 +123,6 @@ func (remap remapDbContext) isVisibleCTE(name string) bool {
 // Sub-selects nested in
 // expressions (e.g. WHERE id IN (SELECT ... FROM dbx.t), EXISTS (...), join ON, projections,
 // GROUP/HAVING) are also walked so their qualified references are remapped.
-func applyRemapDb(
-	ctx context.Context,
-	stmts []tree.Statement,
-	remap map[string]string,
-	lowerCaseTableNames int64,
-) error {
-	if len(remap) == 0 {
-		return nil
-	}
-	normalized, err := parsers.NormalizeAndValidateRemapDb(ctx, remap, lowerCaseTableNames)
-	if err != nil {
-		return err
-	}
-	var walkErr error
-	remapCtx := remapDbContext{
-		ctx: ctx, databases: normalized, lowerCaseTableNames: lowerCaseTableNames, err: &walkErr,
-	}
-	for _, stmt := range stmts {
-		remapDbInStmt(stmt, remapCtx)
-	}
-	return walkErr
-}
-
 func applyRemapDbByStatement(
 	ctx context.Context,
 	stmts []tree.Statement,
@@ -275,8 +252,11 @@ func remapDbInStmt(stmt tree.Statement, remap remapDbContext) bool {
 		remapDbInSelect(s.Select, remap)
 	case *tree.Insert:
 		scoped := remapDbInWithScope(s.With, remap)
-		remapDbInTableExpr(s.Table, scoped)
-		remapInsertTarget(s.ColumnNames, &s.TargetDatabaseName, scoped)
+		// INTO is a physical target; only the read side can name a CTE.
+		targetScope := scoped
+		targetScope.cteNames = nil
+		remapDbInTableExpr(s.Table, targetScope)
+		remapInsertTarget(s.ColumnNames, &s.TargetDatabaseName, targetScope)
 		if s.Rows != nil {
 			remapDbInSelect(s.Rows, scoped)
 		}
@@ -284,9 +264,11 @@ func remapDbInStmt(stmt tree.Statement, remap remapDbContext) bool {
 		remapDbInSelectExprs(s.Returning, scoped)
 	case *tree.MultiInsert:
 		scoped := remapDbInWithScope(s.With, remap)
+		targetScope := scoped
+		targetScope.cteNames = nil
 		for _, target := range s.AllTargets() {
-			remapDbInTableExpr(target.Table, scoped)
-			remapInsertTarget(target.ColumnNames, nil, scoped)
+			remapDbInTableExpr(target.Table, targetScope)
+			remapInsertTarget(target.ColumnNames, nil, targetScope)
 			remapDbInExprs(target.Values, scoped)
 		}
 		for _, when := range s.Whens {
@@ -313,6 +295,7 @@ func remapDbInStmt(stmt tree.Statement, remap remapDbContext) bool {
 		remapDbInOrderBy(s.OrderBy, scoped)
 		remapDbInLimit(s.Limit, scoped)
 		remapDbInSelectExprs(s.Returning, scoped)
+		remap.fail(remapRewriteOption(s.RewriteOption, remap))
 	case *tree.Delete:
 		scoped := remapDbInWithScope(s.With, remap)
 		remapDbInTableExprs(s.Tables, scoped)
@@ -321,6 +304,7 @@ func remapDbInStmt(stmt tree.Statement, remap remapDbContext) bool {
 		remapDbInOrderBy(s.OrderBy, scoped)
 		remapDbInLimit(s.Limit, scoped)
 		remapDbInSelectExprs(s.Returning, scoped)
+		remap.fail(remapRewriteOption(s.RewriteOption, remap))
 	case *tree.ValuesStatement:
 		for _, row := range s.Rows {
 			remapDbInExprs(row, remap)
@@ -336,6 +320,8 @@ func remapDbInStmt(stmt tree.Statement, remap remapDbContext) bool {
 	case *tree.ExplainStmt:
 		remappable = remapDbInStmt(s.Statement, remap)
 	case *tree.ExplainAnalyze:
+		remappable = remapDbInStmt(s.Statement, remap)
+	case *tree.ExplainPhyPlan:
 		remappable = remapDbInStmt(s.Statement, remap)
 	case *tree.LockTableStmt:
 		for i := range s.TableLocks {
@@ -382,6 +368,9 @@ func remapDbInStmt(stmt tree.Statement, remap remapDbContext) bool {
 		if s.AtTsExpr != nil {
 			remapDbInExpr(s.AtTsExpr.Expr, remap)
 		}
+		if len(remap.databases) > 0 {
+			remap.fail(remapRewriteOption(s.RewriteOption, remap))
+		}
 	case *tree.ShowCreateView:
 		remapObjectName(s.Name, remap)
 		if s.AtTsExpr != nil {
@@ -403,10 +392,22 @@ func remapDbInStmt(stmt tree.Statement, remap remapDbContext) bool {
 		remapDatabaseName(&s.DBName, remap)
 		remapDbInOptionalComparisonExpr(s.Like, remap)
 		remapDbInWhere(s.Where, remap)
+		if len(remap.databases) > 0 {
+			remap.fail(remapRewriteOption(s.RewriteOption, remap))
+		}
 	case *tree.ShowIndex:
 		remapObjectName(s.TableName, remap)
 		remapDatabaseName(&s.DbName, remap)
 		remapDbInWhere(s.Where, remap)
+		remap.fail(remapRewriteOption(s.RewriteOption, remap))
+	case *tree.ShowIndexIgnored:
+		remapObjectName(s.TableName, remap)
+		remapDbInWhere(s.Where, remap)
+		remap.fail(remapRewriteOption(s.RewriteOption, remap))
+	case *tree.ShowIndexStatus:
+		remapObjectName(s.TableName, remap)
+		remapDbInWhere(s.Where, remap)
+		remap.fail(remapRewriteOption(s.RewriteOption, remap))
 	case *tree.ShowColumnNumber:
 		remapObjectName(s.Table, remap)
 		remapDatabaseName(&s.DbName, remap)
@@ -692,27 +693,13 @@ func remapDbInSelect(sel *tree.Select, remap remapDbContext) {
 	if sel == nil {
 		return
 	}
-	if remap.enterCTEs != nil && sel.With != nil {
-		// On-demand CTE walk: enterCTEs registers the members of this scope
-		// (references to them reach collectCTERef) and defers their bodies,
-		// so nested SELECTs anywhere in the statement get the same
-		// binder-consistent handling as the top level.
-		scoped := remap.enterCTEs(sel.With, remap)
-		remapDbInSelectStatement(sel.Select, scoped)
-		remapDbInTimeWindow(sel.TimeWindow, scoped)
-		remapDbInOrderBy(sel.OrderBy, scoped)
-		remapDbInLimit(sel.Limit, scoped)
-		// Role/session/inline rewrite keys and rule bodies must stay aligned with
-		// the remapped table references. The planner builds its lookup key from the
-		// post-remap schema+table, so a source-keyed rewrite would otherwise miss
-		// and silently drop row-level policy (issue #29161).
-		remap.fail(remapRewriteOption(sel.RewriteOption, scoped))
-		return
-	}
-	remapDbInWith(sel.With, remap)
-	scoped := remap
-	if sel.With != nil {
-		scoped = remap.withVisibleCTEs(sel.With.CTEs...)
+	var scoped remapDbContext
+	rewriteScope := remap
+	if sel.With != nil && remap.enterCTEs != nil {
+		scoped = remap.enterCTEs(sel.With, remap)
+		rewriteScope = scoped
+	} else {
+		scoped = remapDbInWithScope(sel.With, remap)
 	}
 	remapDbInSelectStatement(sel.Select, scoped)
 	remapDbInTimeWindow(sel.TimeWindow, scoped)
@@ -722,7 +709,7 @@ func remapDbInSelect(sel *tree.Select, remap remapDbContext) {
 	// the remapped table references. The planner builds its lookup key from the
 	// post-remap schema+table, so a source-keyed rewrite would otherwise miss
 	// and silently drop row-level policy (issue #29161).
-	remap.fail(remapRewriteOption(sel.RewriteOption, remap))
+	remap.fail(remapRewriteOption(sel.RewriteOption, rewriteScope))
 }
 
 func remapDbInSelectStatement(s tree.SelectStatement, remap remapDbContext) {
@@ -1127,21 +1114,9 @@ func remapTableName(tn *tree.TableName, remap remapDbContext) {
 	if tn == nil {
 		return
 	}
-	// The binder resolves an unqualified dual to a value scan before any CTE
-	// lookup, so the dependency collector must not classify it as a CTE
-	// reference even when a WITH member is named dual; the collector's own
-	// classification then drops it. Qualified db.dual stays a real table
-	// reference. Remapping without a collector keeps its previous behavior.
-	unqualifiedDual := remap.collectCTERef != nil && !tn.ExplicitSchema &&
-		string(tn.ObjectName) == "dual"
 	if remap.collectTableName != nil && tn.ObjectName != "" &&
-		(tn.ExplicitSchema || unqualifiedDual || !remap.isVisibleCTE(string(tn.ObjectName))) {
+		(tn.ExplicitSchema || !remap.isVisibleCTE(string(tn.ObjectName))) {
 		remap.collectTableName(tn)
-	} else if remap.collectCTERef != nil && tn.ObjectName != "" &&
-		!tn.ExplicitSchema && remap.isVisibleCTE(string(tn.ObjectName)) {
-		// A dependency collector wants to see which CTE the statement uses;
-		// every other walker keeps skipping these references.
-		remap.collectCTERef(tn)
 	}
 	if tn.ExplicitSchema {
 		if target, ok := remap.lookup(string(tn.SchemaName)); ok {

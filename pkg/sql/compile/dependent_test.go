@@ -16,11 +16,12 @@ package compile
 
 import (
 	"context"
-	"errors"
+	"encoding/json"
 	"fmt"
 	"testing"
 
 	"github.com/gogo/protobuf/proto"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -59,7 +60,7 @@ func TestDependentValueSourceAllocation(t *testing.T) {
 		_, err := registry.Finalize(account)
 		require.NoError(t, err)
 	}()
-	allocation, err := vector.NewAllocationAccountSelection(account, mpool.AllocationOwnerDependent, 1, 2, 3, 4)
+	allocation, err := p.Mp().WithAccount(account, mpool.AllocationOwnerDependent, 1, mpool.AllocationCapacityClassDefault)
 	require.NoError(t, err)
 	typ := types.T_int32.ToType().PlanType()
 	n := &plan.Node{NodeType: plan.Node_VALUE_SCAN,
@@ -80,7 +81,7 @@ func TestDependentValueSourceAllocation(t *testing.T) {
 	b, err := source.Read(p.Ctx)
 	require.NoError(t, err)
 	require.Equal(t, []int32{1, 2}, vector.MustFixedColNoTypeCheck[int32](b.Vecs[0]))
-	require.Same(t, allocation, b.Vecs[0].AllocationAccountSelection())
+	require.Positive(t, account.Snapshot().Used)
 	require.NoError(t, source.Close())
 	require.Zero(t, account.Snapshot().Used)
 	require.Zero(t, budget.Used())
@@ -120,9 +121,10 @@ func TestDependentUnionEqualityKeys(t *testing.T) {
 				defer distinct.Release()
 				defer distinct.GetChildren(0).(*unionall.UnionAll).Release()
 				if physical {
-					require.Len(t, distinct.GroupBy, 2)
-					require.Equal(t, []int32{1}, distinct.GroupByHashKey)
-					require.True(t, proto.Equal(n.PhysicalEqualityKeyList[0], distinct.GroupBy[1]))
+					require.Len(t, distinct.GroupBy, 1)
+					require.Empty(t, distinct.GroupByHashKey)
+					require.True(t, proto.Equal(n.PhysicalEqualityKeyList[0], distinct.GroupBy[0]))
+					require.Len(t, n.PhysicalEqualityKeyList, 1, "set tuple remains complete")
 					require.Len(t, distinct.ProjectList, 1)
 					require.Zero(t, distinct.ProjectList[0].GetCol().ColPos)
 				} else {
@@ -135,11 +137,73 @@ func TestDependentUnionEqualityKeys(t *testing.T) {
 	}
 }
 
+func TestDependentUnionMixedEqualityKeys(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	defer proc.Free()
+	typ := types.T_varchar.ToType().PlanType()
+	visible := []*plan.Expr{plan2.GetColExpr(typ, 0, 0), plan2.GetColExpr(typ, 0, 1)}
+	physical := plan2.DeepCopyExprList(visible)
+	physical[1].Typ.PadSpace = true
+	n := &plan.Node{NodeType: plan.Node_UNION, ProjectList: visible, PhysicalEqualityKeyList: physical}
+	factory, _, err := (&Compile{proc: proc}).compileDependentKernel(n, []*plan.Node{{}, {}})
+	require.NoError(t, err)
+	op, err := factory(proc, nil)
+	require.NoError(t, err)
+	distinct := op.(*group.Group)
+	defer distinct.Release()
+	defer distinct.GetChildren(0).(*unionall.UnionAll).Release()
+	require.Len(t, distinct.GroupBy, 3)
+	require.Equal(t, []int32{0, 2}, distinct.GroupByHashKey)
+	require.Len(t, distinct.ProjectList, 2)
+	require.Len(t, n.PhysicalEqualityKeyList, 2)
+	require.True(t, proto.Equal(physical[1], distinct.GroupBy[2]))
+}
+
 func TestDependentNativeStages(t *testing.T) {
 	cases := []struct {
 		name, sql string
 		want      []string
 	}{
+		{"range_row_operand_skipped", `SELECT CASE WHEN o.N_NATIONKEY<0 THEN (o.N_NATIONKEY,(SELECT j.N_NATIONKEY FROM NATION j WHERE j.N_NATIONKEY<=o.N_NATIONKEY))=(SELECT COUNT(*),MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_NATIONKEY<=o.N_NATIONKEY) ELSE 0 END FROM NATION o`, []string{"0", "0", "0"}},
+		{"range_row_operand_selected_error", `SELECT CASE WHEN o.N_NATIONKEY>0 THEN (o.N_NATIONKEY,(SELECT j.N_NATIONKEY FROM NATION j WHERE j.N_NATIONKEY<=o.N_NATIONKEY))=(SELECT COUNT(*),MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_NATIONKEY<=o.N_NATIONKEY) ELSE 0 END FROM NATION o WHERE o.N_NATIONKEY=2`, nil},
+		{"range_row_operand_selected_one", `SELECT CASE WHEN o.N_NATIONKEY=1 THEN (o.N_NATIONKEY,(SELECT j.N_NATIONKEY FROM NATION j WHERE j.N_NATIONKEY<=o.N_NATIONKEY))=(SELECT COUNT(*),MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_NATIONKEY<=o.N_NATIONKEY) ELSE 0 END FROM NATION o`, []string{"1", "0", "0"}},
+		{"range_row_operand_empty", `SELECT (o.N_NATIONKEY,(SELECT j.N_NATIONKEY FROM NATION j WHERE j.N_NATIONKEY<0))=(SELECT COUNT(*),MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_NATIONKEY<=o.N_NATIONKEY) FROM NATION o`, []string{"NULL", "NULL", "NULL"}},
+		{"range_row_operand_uncorrelated", `SELECT CASE WHEN o.N_NATIONKEY<0 THEN (o.N_NATIONKEY,(SELECT j.N_NATIONKEY FROM NATION j))=(SELECT COUNT(*),MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_NATIONKEY<=o.N_NATIONKEY) ELSE 0 END FROM NATION o`, []string{"0", "0", "0"}},
+		{"range_row_operand_inner_case", `SELECT (o.N_NATIONKEY,CASE WHEN o.N_NATIONKEY<0 THEN (SELECT j.N_NATIONKEY FROM NATION j WHERE j.N_NATIONKEY<=o.N_NATIONKEY) ELSE o.N_NATIONKEY END)=(SELECT COUNT(*),MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_NATIONKEY<=o.N_NATIONKEY) FROM NATION o`, []string{"true", "true", "true"}},
+		{"range_row_operand_deep_guard", `SELECT (SELECT CASE WHEN o.N_NATIONKEY<0 THEN (o.N_NATIONKEY,(SELECT j.N_NATIONKEY FROM NATION j WHERE j.N_NATIONKEY<=o.N_NATIONKEY))=(SELECT COUNT(*),MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_NATIONKEY<=o.N_NATIONKEY) ELSE 0 END) FROM NATION o`, []string{"0", "0", "0"}},
+		{"range_row_operand_coalesce", `SELECT COALESCE(o.N_NATIONKEY=1,(o.N_NATIONKEY,(SELECT j.N_NATIONKEY FROM NATION j WHERE j.N_NATIONKEY<=o.N_NATIONKEY))=(SELECT COUNT(*),MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_NATIONKEY<=o.N_NATIONKEY)) FROM NATION o`, []string{"true", "false", "false"}},
+		{"range_row_limit_zero", `SELECT (0,NULL)<=>(SELECT COUNT(*),SUM(i.N_NATIONKEY) FROM NATION i WHERE i.N_NATIONKEY<o.N_NATIONKEY LIMIT 0) FROM NATION o`, []string{"false", "false", "false"}},
+		{"range_row_computed_input", `SELECT (0,NULL)<=>(SELECT SUM(COALESCE(i.N_NATIONKEY,0)),SUM(i.N_NATIONKEY) FROM NATION i WHERE i.N_NATIONKEY<o.N_NATIONKEY) FROM NATION o`, []string{"false", "false", "false"}},
+		{"range_row_composed_operand", `SELECT (o.N_NATIONKEY-1,(SELECT MAX(N_NATIONKEY) FROM NATION))=(SELECT COUNT(*),SUM(i.N_NATIONKEY) FROM NATION i WHERE i.N_NATIONKEY<o.N_NATIONKEY) FROM NATION o`, []string{"NULL", "false", "true"}},
+		// Plain result expressions use set-based execution; the SQL integration
+		// fixture retains their original value oracles. HAVING keeps these
+		// witnesses on the complete-relation runtime and its lifecycle checks.
+		{"range_having_expression", `SELECT (SELECT MAX(i.N_NATIONKEY)+1 FROM NATION i WHERE i.N_NATIONKEY<=o.N_NATIONKEY HAVING COUNT(*)>=0) FROM NATION o`, []string{"2", "3", "4"}},
+		{"range_having_empty_coalesce", `SELECT (SELECT COALESCE(MAX(i.N_NATIONKEY),-1) FROM NATION i WHERE i.N_NATIONKEY<o.N_NATIONKEY HAVING COUNT(*)>=0) FROM NATION o`, []string{"-1", "1", "2"}},
+		{"range_having", `SELECT (SELECT MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_NATIONKEY<=o.N_NATIONKEY HAVING MAX(i.N_NATIONKEY)>=2) FROM NATION o`, []string{"NULL", "2", "3"}},
+		{"range_having_empty_count", `SELECT (SELECT COUNT(*) FROM NATION i WHERE i.N_NATIONKEY<o.N_NATIONKEY HAVING COUNT(*)=0) FROM NATION o`, []string{"0", "NULL", "NULL"}},
+		{"range_distinct", `SELECT (SELECT DISTINCT MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_NATIONKEY<=o.N_NATIONKEY) FROM NATION o`, []string{"1", "2", "3"}},
+		{"range_grouped_top_one", `SELECT (SELECT MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY<=o.N_REGIONKEY GROUP BY i.N_REGIONKEY ORDER BY i.N_REGIONKEY DESC LIMIT 1) FROM NATION o`, []string{"1", "2", "3"}},
+		{"range_grouped_cardinality", `SELECT (SELECT COUNT(*) FROM NATION i WHERE i.N_REGIONKEY<=o.N_REGIONKEY GROUP BY i.N_REGIONKEY HAVING i.N_REGIONKEY>0) FROM NATION o WHERE o.N_NATIONKEY=3`, nil},
+		{"range_grouped_empty", `SELECT (SELECT COUNT(*) FROM NATION i WHERE i.N_NATIONKEY>o.N_NATIONKEY+5 GROUP BY i.N_REGIONKEY) FROM NATION o`, []string{"NULL", "NULL", "NULL"}},
+		{"range_limit_zero", `SELECT (SELECT COUNT(*) FROM NATION i WHERE i.N_NATIONKEY<=o.N_NATIONKEY LIMIT 0) FROM NATION o`, []string{"NULL", "NULL", "NULL"}},
+		{"range_aggregate_offset", `SELECT (SELECT COUNT(*) FROM NATION i WHERE i.N_NATIONKEY<=o.N_NATIONKEY LIMIT 1 OFFSET 1) FROM NATION o`, []string{"NULL", "NULL", "NULL"}},
+		{"range_derived_outer", `SELECT (SELECT MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_NATIONKEY<=o.N_NATIONKEY) FROM (SELECT N_NATIONKEY FROM NATION) o`, []string{"1", "2", "3"}},
+		{"range_duplicate_outer", `WITH q AS (SELECT N_NATIONKEY FROM NATION UNION ALL SELECT N_NATIONKEY FROM NATION) SELECT (SELECT COUNT(*) FROM NATION i WHERE i.N_NATIONKEY<=o.N_NATIONKEY) FROM q o ORDER BY o.N_NATIONKEY`, []string{"1", "1", "2", "2", "3", "3"}},
+		{"range_two_outer_bindings", `SELECT (SELECT MAX(i.N_NATIONKEY) FROM NATION i WHERE i.N_REGIONKEY<=o.N_REGIONKEY AND i.N_NATIONKEY<x.N_NATIONKEY) FROM NATION o JOIN NATION x ON x.N_NATIONKEY=o.N_NATIONKEY`, []string{"NULL", "1", "2"}},
+		{"correlated_on_exists", `SELECT o.N_NATIONKEY FROM NATION o WHERE EXISTS (SELECT 1 FROM NATION a JOIN NATION b ON b.N_NATIONKEY=o.N_NATIONKEY+1) ORDER BY o.N_NATIONKEY`, []string{"1", "2"}},
+		{"correlated_on_in", `SELECT o.N_NATIONKEY FROM NATION o WHERE o.N_NATIONKEY IN (SELECT b.N_NATIONKEY FROM NATION a JOIN NATION b ON b.N_REGIONKEY=o.N_REGIONKEY AND a.N_NATIONKEY>o.N_NATIONKEY) ORDER BY o.N_NATIONKEY`, []string{"1", "2"}},
+		{"correlated_on_left_scalar", `SELECT (SELECT COUNT(*)-COUNT(b.N_NATIONKEY) FROM NATION a LEFT JOIN NATION b ON b.N_NATIONKEY=a.N_NATIONKEY+o.N_NATIONKEY) FROM NATION o ORDER BY o.N_NATIONKEY`, []string{"1", "2", "3"}},
+		{"correlated_union_in", `SELECT o.N_NATIONKEY FROM NATION o WHERE 2 IN (SELECT a.N_NATIONKEY FROM NATION a WHERE a.N_NATIONKEY=1 UNION SELECT b.N_NATIONKEY FROM NATION b WHERE b.N_REGIONKEY=o.N_REGIONKEY AND b.N_NATIONKEY=2) ORDER BY o.N_NATIONKEY`, []string{"2"}},
+		{"correlated_union_identical_inputs", `SELECT 1 IN (SELECT o.N_NATIONKEY FROM NATION a WHERE a.N_NATIONKEY=o.N_NATIONKEY UNION SELECT o.N_NATIONKEY FROM NATION a WHERE a.N_NATIONKEY=o.N_NATIONKEY) FROM NATION o ORDER BY o.N_NATIONKEY`, []string{"true", "false", "false"}},
+		{"correlated_union_set_limit", `SELECT o.N_NATIONKEY FROM NATION o WHERE EXISTS ((SELECT o.N_NATIONKEY FROM NATION a WHERE a.N_NATIONKEY=o.N_NATIONKEY) UNION (SELECT o.N_NATIONKEY FROM NATION a WHERE a.N_NATIONKEY=o.N_NATIONKEY) LIMIT 0) ORDER BY o.N_NATIONKEY`, []string{}},
+		{"correlated_union_input_limit", `SELECT 2 IN ((SELECT a.N_NATIONKEY FROM NATION a CROSS JOIN NATION d WHERE a.N_NATIONKEY>=o.N_NATIONKEY ORDER BY a.N_NATIONKEY LIMIT 2) UNION (SELECT a.N_NATIONKEY FROM NATION a CROSS JOIN NATION d WHERE a.N_NATIONKEY>=o.N_NATIONKEY ORDER BY a.N_NATIONKEY LIMIT 2)) FROM NATION o ORDER BY o.N_NATIONKEY`, []string{"false", "true", "false"}},
+		{"correlated_union_column_and_literal", `SELECT 'o.k' IN (SELECT o.k FROM NATION a WHERE a.N_NATIONKEY=o.id UNION SELECT 'o.k' FROM NATION a WHERE a.N_NATIONKEY=o.id) FROM (SELECT N_NATIONKEY AS id, CAST(N_NATIONKEY AS CHAR) AS k FROM NATION) o`, []string{"true", "true", "true"}},
+		{"range_union_inner", `SELECT (SELECT COUNT(*) FROM (SELECT N_NATIONKEY FROM NATION UNION ALL SELECT N_NATIONKEY FROM NATION) i WHERE i.N_NATIONKEY<=o.N_NATIONKEY) FROM NATION o`, []string{"2", "4", "6"}},
+		{"range_derived_inner", `SELECT (SELECT MAX(i.N_NATIONKEY) FROM (SELECT N_NATIONKEY FROM NATION) i WHERE i.N_NATIONKEY<=o.N_NATIONKEY) FROM NATION o`, []string{"1", "2", "3"}},
+		{"range_unselected_cardinality", `SELECT CASE WHEN o.N_NATIONKEY<0 THEN (SELECT COUNT(*) FROM NATION i WHERE i.N_NATIONKEY<=o.N_NATIONKEY GROUP BY i.N_REGIONKEY) ELSE 7 END FROM NATION o`, []string{"7", "7", "7"}},
+		{"range_non_aggregate_top_one", `SELECT (SELECT i.N_NATIONKEY FROM NATION i WHERE i.N_NATIONKEY<o.N_NATIONKEY ORDER BY i.N_NATIONKEY DESC LIMIT 1) FROM NATION o`, []string{"NULL", "1", "2"}},
+		{"range_recursive_top_one", `WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) SELECT (SELECT COUNT(*) FROM r i WHERE i.n<=o.n GROUP BY i.n HAVING i.n>0 ORDER BY i.n DESC LIMIT 1) FROM r o`, []string{"1", "1", "1"}},
 		{"independent_equi_join", `SELECT (SELECT (SELECT a.N_NATIONKEY)) FROM NATION a JOIN NATION b ON a.N_NATIONKEY=b.N_NATIONKEY`, []string{"1", "2", "3"}},
 		{"independent_left_join", `SELECT (SELECT (SELECT a.N_NATIONKEY)) FROM NATION a LEFT JOIN NATION b ON a.N_NATIONKEY=b.N_NATIONKEY+1`, []string{"1", "2", "3"}},
 		{"independent_full_join", `SELECT (SELECT (SELECT a.N_NATIONKEY)) FROM NATION a FULL JOIN NATION b ON a.N_NATIONKEY+1=b.N_NATIONKEY`, []string{"1", "2", "3", "NULL"}},
@@ -181,6 +245,8 @@ func TestDependentNativeStages(t *testing.T) {
 		{"cte_capture_two_ancestors", `SELECT (SELECT (WITH x AS (SELECT n1.N_NATIONKEY+n2.N_NATIONKEY k) SELECT (SELECT k FROM x)) FROM NATION n2 WHERE n2.N_NATIONKEY=2) FROM NATION n1`, []string{"3", "4", "5"}},
 		{"cte_capture_definition_chain", `SELECT (WITH x AS (SELECT n2.N_NATIONKEY+n1.N_NATIONKEY k FROM NATION n2),y AS (SELECT k+1 j FROM x) SELECT (SELECT MIN(j) FROM y)) FROM NATION n1`, []string{"3", "4", "5"}},
 		{"recursive_cte_two_programs", `SELECT (WITH RECURSIVE x(k) AS (SELECT (SELECT n1.N_NATIONKEY) UNION ALL SELECT k+1 FROM x WHERE k<3) SELECT (SELECT MIN(k) FROM x)+(SELECT MAX(k) FROM x)) FROM NATION n1`, []string{"4", "5", "6"}},
+		{"recursive_cte_wrapper_two_programs", `SELECT (WITH RECURSIVE x(k) AS (SELECT (SELECT n1.N_NATIONKEY) UNION ALL SELECT k+1 FROM x WHERE k<3),y(j) AS (SELECT k+1 FROM x) SELECT (SELECT MIN(j) FROM y)+(SELECT MAX(j) FROM y)) FROM NATION n1`, []string{"6", "7", "8"}},
+		{"recursive_cte_stable_predecessor", `SELECT (WITH RECURSIVE base(k) AS (SELECT 1 UNION ALL SELECT k+1 FROM base WHERE k<2),r(n) AS (SELECT (SELECT n1.N_NATIONKEY) FROM base UNION ALL SELECT n-1 FROM r,base WHERE base.k=1 AND n>1) SELECT COUNT(*) FROM r) FROM NATION n1`, []string{"2", "4", "6"}},
 		{"cross_apply", `SELECT (SELECT COUNT(g.result) FROM NATION n2 CROSS APPLY generate_series(n2.N_NATIONKEY,3) g WHERE n2.N_NATIONKEY=(SELECT n1.N_NATIONKEY)) FROM NATION n1`, []string{"3", "2", "1"}},
 		{"outer_apply", `SELECT (SELECT 10*COUNT(*)+COUNT(g.result) FROM NATION n2 OUTER APPLY generate_series(n2.N_NATIONKEY,0,1) g WHERE n2.N_NATIONKEY=(SELECT n1.N_NATIONKEY)) FROM NATION n1`, []string{"10", "10", "10"}},
 		{"sample_argument", `SELECT (SELECT SUM(x.k) FROM (SELECT SAMPLE((SELECT n1.N_NATIONKEY),100 PERCENT) k FROM NATION n2) x) FROM NATION n1`, []string{"3", "6", "9"}},
@@ -236,9 +302,12 @@ func TestDependentNativeStages(t *testing.T) {
 			stmts, err := mysql.Parse(proc.Ctx, tc.sql, 1)
 			require.NoError(t, err)
 			defer stmts[0].Free()
-			query, err := plan2.NewBaseOptimizer(mock.CurrentContext()).Optimize(stmts[0], false)
+			query, err := plan2.NewBaseOptimizer(mock.CurrentContext()).Optimize(stmts[0], false, nil)
 			require.NoError(t, err)
 			require.NotNil(t, query.Correlation)
+			// Wider aggregate state can trigger spilling; this fixture exercises
+			// dependent execution rather than spill disk admission limits.
+			proc.Base.Lim.SpillSize = 64 << 20
 			budget, err := proc.GetExecutionResourceBudget()
 			require.NoError(t, err)
 			registry, err := mpool.NewAllocationAccountRegistry(1, 8192)
@@ -250,38 +319,35 @@ func TestDependentNativeStages(t *testing.T) {
 				_, err := registry.Finalize(account)
 				require.NoError(t, err)
 			}()
-			allocation, err := vector.NewAllocationAccountSelection(account, mpool.AllocationOwnerDependent, 64, 65, 66, 67)
+			allocation, err := proc.Mp().WithAccount(account, mpool.AllocationOwnerDependent, 64, mpool.AllocationCapacityClassDefault)
 			require.NoError(t, err)
-			opened, closed := 0, 0
+			compiled, opened, closed := 0, 0, 0
 			sourceCompiler := func(node *plan.Node) (dependent.SourceFactory, error) {
+				compiled++
 				if node.NodeType == plan.Node_VALUE_SCAN {
-					return func(p *process.Process, sourceAllocation *vector.AllocationAccountSelection, account *mpool.AllocationAccount) (dependent.Source, error) {
+					return func(p *process.Process, sourceAllocation *mpool.MPool, account *mpool.AllocationAccount) (dependent.Source, error) {
 						opened++
 						return &dependentFixtureSource{batch: batch.EmptyForConstFoldBatch, rows: 1, close: func() { closed++ }}, nil
 					}, nil
 				}
-				return func(p *process.Process, sourceAllocation *vector.AllocationAccountSelection, account *mpool.AllocationAccount) (dependent.Source, error) {
+				return func(p *process.Process, sourceAllocation *mpool.MPool, account *mpool.AllocationAccount) (dependent.Source, error) {
 					opened++
 					b := batch.NewWithSize(len(node.TableDef.Cols))
 					for i, col := range node.TableDef.Cols {
-						b.Vecs[i], err = vector.NewOffHeapVecWithTypeAndAllocation(types.T_int32.ToType(), sourceAllocation)
-						if err != nil {
-							b.Clean(p.Mp())
-							return nil, err
-						}
+						b.Vecs[i] = vector.NewVec(types.T_int32.ToType(), dependentFixtureMP(p, sourceAllocation))
 						for key := int32(1); key <= 3; key++ {
 							v := key
 							if col.Name == "n_regionkey" {
 								v = key * 10
 							}
-							if err := vector.AppendFixed(b.Vecs[i], v, false, p.Mp()); err != nil {
-								b.Clean(p.Mp())
+							if err := vector.AppendFixed(b.Vecs[i], v, false, dependentFixtureMP(p, sourceAllocation)); err != nil {
+								b.Clean(dependentFixtureMP(p, sourceAllocation))
 								return nil, err
 							}
 						}
 					}
 					b.SetRowCount(3)
-					return &dependentFixtureSource{batch: b, rows: 1, close: func() { closed++; b.Clean(p.Mp()) }}, nil
+					return &dependentFixtureSource{batch: b, rows: 1, close: func() { closed++; b.Clean(dependentFixtureMP(p, sourceAllocation)) }}, nil
 				}, nil
 			}
 			c := &Compile{proc: proc, stmt: stmts[0]}
@@ -354,6 +420,10 @@ func TestDependentNativeStages(t *testing.T) {
 					require.Zero(t, budget.Used())
 				}()
 			}
+			if tc.name == "range_having_expression" {
+				require.Equal(t, 2, compiled, "compile each lexical source once, not per outer row or generation")
+				require.Equal(t, 8, opened, "each generation opens one outer source and three inner sources")
+			}
 		})
 	}
 }
@@ -373,7 +443,7 @@ func TestDependentExternalSourceReuse(t *testing.T) {
 	stmts, err := mysql.Parse(proc.Ctx, `SELECT (SELECT (SELECT MAX(n2.N_NATIONKEY) FROM NATION n2 WHERE n2.N_NATIONKEY<=n1.N_NATIONKEY)) FROM NATION n1`, 1)
 	require.NoError(t, err)
 	defer stmts[0].Free()
-	q, err := plan2.NewBaseOptimizer(mock.CurrentContext()).Optimize(stmts[0], false)
+	q, err := plan2.NewBaseOptimizer(mock.CurrentContext()).Optimize(stmts[0], false, nil)
 	require.NoError(t, err)
 	require.NotNil(t, q.Correlation)
 	scans := 0
@@ -386,6 +456,22 @@ func TestDependentExternalSourceReuse(t *testing.T) {
 		n.ExternScan = &plan.ExternScan{Type: int32(plan.ExternType_EXTERNAL_TB), LoadType: tree.INLINE,
 			Data: "1\n2\n3\n", Format: tree.CSV, Terminated: ",", EnclosedBy: []byte{'"'}, EscapedBy: []byte{'\\'},
 			TbColToDataCol: map[string]int32{n.TableDef.Cols[0].Name: 0}}
+		// An inline external scan reconstructs its reader options from the
+		// serialized source param in TableDef.Createsql; the inline payload
+		// and the flat escape byte travel in ExternScan like the LOAD planners
+		// encode them.
+		src := &tree.ExternParam{
+			ExParamConst: tree.ExParamConst{
+				ScanType: tree.INLINE,
+				Format:   tree.CSV,
+				Tail: &tree.TailParameter{
+					Fields: &tree.Fields{Terminated: &tree.Terminated{Value: ","}},
+				},
+			},
+		}
+		payload, err := json.Marshal(src)
+		require.NoError(t, err)
+		n.TableDef.Createsql = string(payload)
 		scans++
 	}
 	require.Equal(t, 2, scans)
@@ -405,7 +491,7 @@ func TestDependentExternalSourceReuse(t *testing.T) {
 		_, err := registry.Finalize(account)
 		require.NoError(t, err)
 	}()
-	selection, err := vector.NewAllocationAccountSelection(account, mpool.AllocationOwnerDependent, 64, 65, 66, 67)
+	selection, err := proc.Mp().WithAccount(account, mpool.AllocationOwnerDependent, 64, mpool.AllocationCapacityClassDefault)
 	require.NoError(t, err)
 	for range 2 {
 		func() {
@@ -444,7 +530,7 @@ func TestDependentFuzzyFilterDemand(t *testing.T) {
 				stmts, err := mysql.Parse(proc.Ctx, `SELECT (SELECT (SELECT n.N_NATIONKEY)) FROM NATION n`, 1)
 				require.NoError(t, err)
 				defer stmts[0].Free()
-				q, err := plan2.NewBaseOptimizer(mock.CurrentContext()).Optimize(stmts[0], false)
+				q, err := plan2.NewBaseOptimizer(mock.CurrentContext()).Optimize(stmts[0], false, nil)
 				require.NoError(t, err)
 				require.NotNil(t, q.Correlation)
 				var scan *plan.Node
@@ -475,14 +561,9 @@ func TestDependentFuzzyFilterDemand(t *testing.T) {
 					if node.NodeType == plan.Node_VALUE_SCAN {
 						return c.compileDependentSource(node)
 					}
-					return func(p *process.Process, a *vector.AllocationAccountSelection, _ *mpool.AllocationAccount) (dependent.Source, error) {
+					return func(p *process.Process, a *mpool.MPool, _ *mpool.AllocationAccount) (dependent.Source, error) {
 						b := batch.NewWithSize(1)
-						var err error
-						b.Vecs[0], err = vector.NewOffHeapVecWithTypeAndAllocation(types.T_int32.ToType(), a)
-						if err != nil {
-							b.Clean(p.Mp())
-							return nil, err
-						}
+						b.Vecs[0] = vector.NewVec(types.T_int32.ToType(), dependentFixtureMP(p, a))
 						keys := []int32{1, 2, 3}
 						if node.NodeId == left.NodeId {
 							keys = []int32{9}
@@ -491,13 +572,13 @@ func TestDependentFuzzyFilterDemand(t *testing.T) {
 							}
 						}
 						for _, v := range keys {
-							if err := vector.AppendFixed(b.Vecs[0], v, false, p.Mp()); err != nil {
-								b.Clean(p.Mp())
+							if err := vector.AppendFixed(b.Vecs[0], v, false, dependentFixtureMP(p, a)); err != nil {
+								b.Clean(dependentFixtureMP(p, a))
 								return nil, err
 							}
 						}
 						b.SetRowCount(len(keys))
-						return &dependentFixtureSource{batch: b, rows: 1, close: func() { b.Clean(p.Mp()) }}, nil
+						return &dependentFixtureSource{batch: b, rows: 1, close: func() { b.Clean(dependentFixtureMP(p, a)) }}, nil
 					}, nil
 				}
 				template, err := dependent.Compile(proc.Ctx, q, sourceCompiler, c.compileDependentKernel)
@@ -513,7 +594,7 @@ func TestDependentFuzzyFilterDemand(t *testing.T) {
 					_, err := registry.Finalize(account)
 					require.NoError(t, err)
 				}()
-				allocation, err := vector.NewAllocationAccountSelection(account, mpool.AllocationOwnerDependent, 64, 65, 66, 67)
+				allocation, err := proc.Mp().WithAccount(account, mpool.AllocationOwnerDependent, 64, mpool.AllocationCapacityClassDefault)
 				require.NoError(t, err)
 				for range 2 {
 					func() {
@@ -550,8 +631,8 @@ func TestDependentSourceAdmissionBeforeOpen(t *testing.T) {
 	defer generation.Close()
 	require.NoError(t, p.SetExecutionResourceBudgetForTesting(generation))
 	opened := 0
-	failure := errors.New("source open failure")
-	factory := dependentSourceFactory(128, func(*process.Process, *vector.AllocationAccountSelection) (vm.Operator, error) {
+	failure := moerr.NewTxnNeedRetry(p.Ctx)
+	factory := dependentSourceFactory(128, func(*process.Process, *mpool.MPool) (vm.Operator, error) {
 		opened++
 		return nil, failure
 	})
@@ -572,9 +653,18 @@ func TestDependentSourceAdmissionBeforeOpen(t *testing.T) {
 	require.NoError(t, later.SetExecutionResourceBudgetForTesting(next))
 	for range 2 {
 		source, err = factory(later, nil, nil)
-		require.ErrorIs(t, err, failure)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry))
 		require.Nil(t, source)
 		require.Zero(t, next.Used())
 	}
 	require.Equal(t, 2, opened)
+}
+
+// dependentFixtureMP returns the pool a fixture source batch allocates from:
+// the execution's source view when one is bound, otherwise p's pool.
+func dependentFixtureMP(p *process.Process, view *mpool.MPool) *mpool.MPool {
+	if view != nil {
+		return view
+	}
+	return p.Mp()
 }

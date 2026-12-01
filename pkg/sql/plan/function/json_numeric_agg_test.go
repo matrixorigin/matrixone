@@ -51,7 +51,7 @@ func jsonNumericAggNulls(values []bool) *nulls.Nulls {
 	if len(values) == 0 {
 		return nil
 	}
-	nsp := nulls.NewWithSize(len(values))
+	nsp := mustNullsOK(nulls.NewWithSize(len(values), bitmapTestMP))
 	for i, isNull := range values {
 		if isNull {
 			nsp.Set(uint64(i))
@@ -323,6 +323,8 @@ func TestJSONNumericAggMySQLWarningConversion(t *testing.T) {
 		{text: "SQL NULL", sqlNull: true},
 		{text: `"12"`, want: 12},
 		{text: `" 12 "`, want: 12},
+		{text: `"inf"`, want: 0, warnings: 1, code: moerr.ER_TRUNCATED_WRONG_VALUE},
+		{text: `"nan"`, want: 0, warnings: 1, code: moerr.ER_TRUNCATED_WRONG_VALUE},
 		{text: `null`, want: 0, warnings: 1, code: moerr.WARN_DATA_TRUNCATED},
 		{text: `[1]`, want: 0, warnings: 1, code: moerr.WARN_DATA_TRUNCATED},
 		{text: `{"v":1}`, want: 0, warnings: 1, code: moerr.WARN_DATA_TRUNCATED},
@@ -439,33 +441,9 @@ func TestJSONNumericAggScalarConversionBranches(t *testing.T) {
 	require.Zero(t, got)
 }
 
-func TestJSONNumericAggSelectionAndArity(t *testing.T) {
+func TestJSONNumericAggArity(t *testing.T) {
 	proc := testutil.NewProcess(t)
-
-	input := makeJSONEncodedFromText(t, []string{`1`, `2`}, nil)
-	selected := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_json.ToType(), input, nil),
-		},
-		NewFunctionTestResult(types.T_float64.ToType(), false, []float64{0, 2}, []bool{true, false}),
-		JsonAggToDouble,
-	).WithSelectList(&FunctionSelectList{AnyNull: true, SelectList: []bool{true, false}})
-	ok, info := selected.RunAndFree()
-	require.True(t, ok, info)
-
-	allNull := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_json.ToType(), input, nil),
-		},
-		NewFunctionTestResult(types.T_float64.ToType(), false, []float64{0, 0}, []bool{true, true}),
-		JsonAggToDouble,
-	).WithSelectList(&FunctionSelectList{AllNull: true, SelectList: []bool{false, false}})
-	ok, info = allNull.RunAndFree()
-	require.True(t, ok, info)
-
-	err := JsonAggToDouble(nil, nil, proc, 0, nil)
+	err := JsonAggToDouble(nil, nil, proc, 0)
 	require.ErrorContains(t, err, "expects one argument")
 }
 

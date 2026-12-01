@@ -20,9 +20,11 @@ import (
 	"io"
 	"slices"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/compress"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
@@ -48,7 +50,8 @@ type BlockTopNRead struct {
 // ReadBlockBySearchAndTopN keeps exact storage-filter columns pinned while it
 // scores their selected vector rows and copies only winner output columns.
 // selectRows borrows the filter vectors for the duration of the callback and
-// must return sorted physical block offsets. Output destinations retain
+// sets the selected physical block rows in out, a cleared bitmap over the
+// block that this function owns. Output destinations retain
 // ownership of any successfully copied prefix when an error is returned.
 func ReadBlockBySearchAndTopN(
 	ctx context.Context,
@@ -59,7 +62,7 @@ func ReadBlockBySearchAndTopN(
 	outputDestinations []*vector.Vector,
 	topColumn uint16,
 	topType types.Type,
-	selectRows func([]vector.Vector) ([]int64, error),
+	selectRows func([]*vector.Vector, *bitmap.Bitmap) error,
 	topReader *IndexReaderTopOp,
 	fs fileservice.FileService,
 	location Location,
@@ -72,7 +75,8 @@ func ReadBlockBySearchAndTopN(
 }
 
 // ReadBlockByMembershipAndTopN evaluates a supported read-only membership
-// operation inside ObjectIO. finalize may apply tombstones to owned row offsets;
+// operation inside ObjectIO. finalize may remove rows (apply tombstones) from
+// the selected-row bitmap, which ObjectIO owns;
 // it never receives a writable alias to the pinned filter columns. The caller
 // must keep search's membership filter alive until this call returns.
 func ReadBlockByMembershipAndTopN(
@@ -86,7 +90,7 @@ func ReadBlockByMembershipAndTopN(
 	topType types.Type,
 	search *ReadFilterMembership,
 	sorted bool,
-	finalize func([]int64, int) ([]int64, error),
+	finalize func(*bitmap.Bitmap) error,
 	topReader *IndexReaderTopOp,
 	fs fileservice.FileService,
 	location Location,
@@ -98,12 +102,9 @@ func ReadBlockByMembershipAndTopN(
 	}
 	return readBlockBySearchAndTopN(ctx, filterColumns, filterTypes, outputColumns,
 		outputTypes, outputDestinations, topColumn, topType,
-		func(vectors []vector.Vector) ([]int64, error) {
-			selected := search.search(vectors, sorted)
-			if selected == nil {
-				selected = []int64{}
-			}
-			return finalize(selected, vectors[0].Length())
+		func(vectors []*vector.Vector, out *bitmap.Bitmap) error {
+			search.search(vectors, sorted, out)
+			return finalize(out)
 		}, true, topReader, fs, location, mp, policy)
 }
 
@@ -116,7 +117,7 @@ func readBlockBySearchAndTopN(
 	outputDestinations []*vector.Vector,
 	topColumn uint16,
 	topType types.Type,
-	selectRows func([]vector.Vector) ([]int64, error),
+	selectRows func([]*vector.Vector, *bitmap.Bitmap) error,
 	scopedMembership bool,
 	topReader *IndexReaderTopOp,
 	fs fileservice.FileService,
@@ -171,47 +172,36 @@ func readBlockBySearchAndTopN(
 	}
 	defer filterRead.Release()
 	fromCache = len(filterRead.Entries) > 0
-	filterVectors := make([]vector.Vector, len(filterColumns))
-	defer func() {
-		for i := range filterVectors {
-			filterVectors[i].Free(nil)
-		}
-	}()
+	var filterBat batch.Batch
+	filterBat.InitVectors(len(filterColumns))
+	defer filterBat.FreeColumns(nil)
+	filterVectors := filterBat.Vecs
 	for i := range filterColumns {
 		fromCache = fromCache && filterRead.Entries[i].WasFromCache()
 		if scopedMembership {
-			err = bindCachedVectorForScope(&filterVectors[i], filterRead.Entries[i].CachedData)
+			err = bindCachedVectorForScope(filterVectors[i], filterRead.Entries[i].CachedData)
 		} else {
 			// Arbitrary callbacks retain the independent-snapshot boundary.
-			err = MustVectorToCached(&filterVectors[i], filterRead.Entries[i].CachedData)
+			err = MustVectorToCached(filterVectors[i], filterRead.Entries[i].CachedData)
 		}
 		if err != nil {
 			return nil, nil, false, err
 		}
 	}
 
-	selectedRows, err := selectRows(filterVectors)
-	if err != nil {
+	var selectedRows bitmap.Bitmap
+	defer selectedRows.Free()
+	if err = selectedRows.InitWithSize(int64(filterVectors[0].Length()), mp.Base()); err != nil {
 		return nil, nil, false, err
 	}
-	if selectedRows == nil {
-		return nil, nil, false, moerr.NewInvalidInputNoCtx("exact-filter block topn returned nil rows")
+	if err = selectRows(filterVectors, &selectedRows); err != nil {
+		return nil, nil, false, err
 	}
-	previous := int64(-1)
-	rowCount := filterVectors[0].Length()
-	for _, row := range selectedRows {
-		if row < 0 || row >= int64(rowCount) || row <= previous {
-			return nil, nil, false, moerr.NewInvalidInputNoCtx(
-				"exact-filter block topn rows must be sorted, unique, and in range",
-			)
-		}
-		previous = row
-	}
-	if len(selectedRows) == 0 {
+	if selectedRows.IsEmpty() {
 		return []int64{}, []float64{}, fromCache, nil
 	}
 	rows, distances, topFromCache, err := readColumnTopNWithMeta(
-		ctx, &dataMeta, name, block, topColumn, topType, selectedRows, topReader, mp, fs, policy,
+		ctx, &dataMeta, name, block, topColumn, topType, &selectedRows, topReader, mp, fs, policy,
 	)
 	if err != nil {
 		return nil, nil, false, err
@@ -504,7 +494,7 @@ func (r *BlockTopNRead) chunk(ctx context.Context, i int) (fileservice.IOEntry, 
 	return v.Entries[0], v.Release, nil
 }
 
-func (r *BlockTopNRead) TopN(ctx context.Context, selected []int64) ([]int64, []float64, error) {
+func (r *BlockTopNRead) TopN(ctx context.Context, selected *bitmap.Bitmap) ([]int64, []float64, error) {
 	if r.released {
 		return nil, nil, moerr.NewInvalidStateNoCtx("block topn read already released")
 	}
@@ -512,11 +502,11 @@ func (r *BlockTopNRead) TopN(ctx context.Context, selected []int64) ([]int64, []
 		return SearchCachedVectorTopN(ctx, r.block.Entries[r.position], selected, r.top)
 	}
 	reader := r.reader // type-validation state is local to this traversal
-	if !slices.IsSorted(selected) || r.top.OrderedLimit || r.top.Desc || r.top.Typ != reader.kind {
+	if r.top.OrderedLimit || r.top.Desc || r.top.Typ != reader.kind {
 		return r.wholeTopN(ctx, &reader, selected)
 	}
 	return searchChunkedTopN(ctx, r.rows, r.metas, selected, r.top,
-		func(i int, meta columnChunkMeta, rows []int64, ordinal int, acc *vectorTopAccumulator) error {
+		func(i int, meta columnChunkMeta, rows *bitmap.Bitmap, ordinal int, acc *vectorTopAccumulator) error {
 			entry, release, err := r.chunk(ctx, i)
 			if err != nil {
 				return err
@@ -527,7 +517,7 @@ func (r *BlockTopNRead) TopN(ctx context.Context, selected []int64) ([]int64, []
 		})
 }
 
-func (r *BlockTopNRead) wholeTopN(ctx context.Context, reader *chunkTopNReader, selected []int64) ([]int64, []float64, error) {
+func (r *BlockTopNRead) wholeTopN(ctx context.Context, reader *chunkTopNReader, selected *bitmap.Bitmap) ([]int64, []float64, error) {
 	var whole *vector.Vector
 	defer func() {
 		if whole != nil {
@@ -547,7 +537,7 @@ func (r *BlockTopNRead) wholeTopN(ctx context.Context, reader *chunkTopNReader, 
 		err = reader.bindChunk(&source, entry.CachedData, meta)
 		if err == nil {
 			if whole == nil {
-				whole = vector.NewVec(*source.GetType())
+				whole = vector.NewVec(*source.GetType(), r.mp)
 			}
 			err = whole.UnionBatch(&source, 0, source.Length(), nil, r.mp)
 		}

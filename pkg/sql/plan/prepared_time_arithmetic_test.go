@@ -168,15 +168,15 @@ func TestPreparedTimeArithmeticFillsAndExecutes(t *testing.T) {
 
 	for _, tc := range []struct {
 		value string
-		kind  vector.PrepareParamKind
+		kind  types.StringConversionKind
 		want  string
 	}{
-		{value: "10", kind: vector.PrepareParamInteger, want: "304051.234560"},
-		{value: "1.25", kind: vector.PrepareParamDecimal, want: "38006.40432000"},
+		{value: "10", kind: types.StringConversionInteger, want: "304051.234560"},
+		{value: "1.25", kind: types.StringConversionDecimal, want: "38006.40432000"},
 	} {
 		t.Run(tc.value, func(t *testing.T) {
 			filled, _, err := FillValuesOfParamsInPlanWithSpecialization(context.Background(), preparePlan, []any{
-				ParamValue{Value: tc.value, PrepareParamKind: tc.kind},
+				sqlKindParam(tc.value, tc.kind),
 			})
 			require.NoError(t, err)
 
@@ -216,9 +216,9 @@ func TestPreparedTimeArithmeticAsIntegerArgument(t *testing.T) {
 				param ParamValue
 				null  bool
 			}{
-				{"integer", ParamValue{Value: "0", PrepareParamKind: vector.PrepareParamInteger}, false},
-				{"null", ParamValue{Value: nil, PrepareParamKind: vector.PrepareParamNone}, true},
-				{"integer after null", ParamValue{Value: "0", PrepareParamKind: vector.PrepareParamInteger}, false},
+				{"integer", sqlIntParam(0), false},
+				{"null", ParamValue{Value: nil}, true},
+				{"integer after null", sqlIntParam(0), false},
 			} {
 				t.Run(input.name, func(t *testing.T) {
 					filled, _, err := FillValuesOfParamsInPlanWithSpecialization(context.Background(), cached, []any{input.param})
@@ -258,14 +258,18 @@ func TestPreparedTimeArithmeticPreservesTemporalIntegerDomain(t *testing.T) {
 			require.NoError(t, err)
 			filled, _, err := FillValuesOfParamsInPlanWithSpecialization(context.Background(),
 				prepared.GetDcl().GetPrepare().Plan, []any{
-					ParamValue{Value: "10", PrepareParamKind: vector.PrepareParamInteger},
+					sqlIntParam(10),
 				})
 			require.NoError(t, err)
 			preparedExpr := filled.GetQuery().Nodes[len(filled.GetQuery().Nodes)-1].ProjectList[0]
 
 			for _, expr := range []*planpb.Expr{ordinaryExpr, preparedExpr} {
-				require.Equal(t, int32(types.T_decimal64), expr.Typ.Id)
-				require.Equal(t, int32(18), expr.Typ.Width)
+				require.Equal(t, int32(types.T_decimal128), expr.Typ.Id)
+				width := int32(20)
+				if op == "%" {
+					width = 19
+				}
+				require.Equal(t, width, expr.Typ.Width)
 				require.Equal(t, int32(0), expr.Typ.Scale)
 			}
 
@@ -279,24 +283,34 @@ func TestPreparedTimeArithmeticPreservesTemporalIntegerDomain(t *testing.T) {
 			proc := testutil.NewProc(t)
 			executor, err := colexec.NewExpressionExecutor(proc, ordinaryMaxExpr)
 			require.NoError(t, err)
-			_, ordinaryErr := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+			ordinaryResult, ordinaryErr := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+			ordinaryValue := ""
+			if ordinaryErr == nil {
+				ordinaryValue = formatDecimalResult(ordinaryResult)
+			}
 			executor.Free()
 			proc.Free()
-			require.Error(t, ordinaryErr)
+			require.NoError(t, ordinaryErr)
+			require.Equal(t, "9223372036854775808", ordinaryValue)
 
 			preparedMax, _, err := FillValuesOfParamsInPlanWithSpecialization(context.Background(),
 				prepared.GetDcl().GetPrepare().Plan, []any{
-					ParamValue{Value: "9223372036854775807", PrepareParamKind: vector.PrepareParamInteger},
+					sqlIntParam(9223372036854775807),
 				})
 			require.NoError(t, err)
 			preparedMaxExpr := preparedMax.GetQuery().Nodes[len(preparedMax.GetQuery().Nodes)-1].ProjectList[0]
 			proc = testutil.NewProc(t)
 			executor, err = colexec.NewExpressionExecutor(proc, preparedMaxExpr)
 			require.NoError(t, err)
-			_, preparedErr := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+			preparedResult, preparedErr := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+			preparedValue := ""
+			if preparedErr == nil {
+				preparedValue = formatDecimalResult(preparedResult)
+			}
 			executor.Free()
 			proc.Free()
-			require.Error(t, preparedErr)
+			require.NoError(t, preparedErr)
+			require.Equal(t, "9223372036854775808", preparedValue)
 		})
 	}
 
@@ -314,7 +328,7 @@ func TestPreparedTimeArithmeticPreservesTemporalIntegerDomain(t *testing.T) {
 			require.NoError(t, err)
 			filled, _, err := FillValuesOfParamsInPlanWithSpecialization(context.Background(),
 				prepared.GetDcl().GetPrepare().Plan, []any{
-					ParamValue{Value: "10", PrepareParamKind: vector.PrepareParamInteger},
+					sqlIntParam(10),
 				})
 			require.NoError(t, err)
 			preparedExpr := filled.GetQuery().Nodes[len(filled.GetQuery().Nodes)-1].ProjectList[0]
@@ -363,14 +377,13 @@ func TestPreparedTimeArithmeticFallbackPreservesIntegerBoundary(t *testing.T) {
 				}
 				for i, value := range values {
 					t.Run(fmt.Sprintf("%d/%s", i, value), func(t *testing.T) {
-						param := ParamValue{Value: value, PrepareParamKind: vector.PrepareParamInteger}
+						param := ParamValue{Value: value, SourceType: types.T_int64.ToType(), HasSourceType: true}
 						sourceType, castType := types.T_int64.ToType(), "signed"
 						if tc.name == "unsigned" {
 							sourceType, castType = types.T_uint64.ToType(), "unsigned"
 						}
 						if tc.name == "decimal-parameter" {
 							sourceType, castType = types.New(types.T_decimal128, 20, 2), "decimal(20,2)"
-							param.PrepareParamKind = vector.PrepareParamDecimal
 						}
 						if binary {
 							param.IsBinaryProtocol = true
@@ -379,7 +392,7 @@ func TestPreparedTimeArithmeticFallbackPreservesIntegerBoundary(t *testing.T) {
 							param.SourceType, param.HasSourceType = sourceType, true
 						}
 						if value == "NULL" {
-							param = ParamValue{Value: nil, PrepareParamKind: vector.PrepareParamNone}
+							param = ParamValue{Value: nil}
 						}
 						params := make([]any, strings.Count(tc.expression, "?"))
 						for j := range params {
@@ -405,7 +418,7 @@ func TestPreparedTimeArithmeticFallbackPreservesIntegerBoundary(t *testing.T) {
 							strings.ReplaceAll(tc.expression, "?", "cast("+value+" as "+castType+")"))
 						require.NoError(t, err)
 						expected := ordinary.GetQuery().Nodes[len(ordinary.GetQuery().Nodes)-1].ProjectList[0]
-						require.Equal(t, expected.Typ.Id, actual.Typ.Id)
+						require.Equal(t, expected.Typ.Id, actual.Typ.Id, "expected=%s actual=%s", expected.String(), actual.String())
 						require.Equal(t, expected.Typ.Width, actual.Typ.Width)
 						require.Equal(t, expected.Typ.Scale, actual.Typ.Scale)
 						want, wantErr := eval(expected)
@@ -463,7 +476,7 @@ func TestPreparedTimeArithmeticPreservesFractionalTemporalIntegerDomain(t *testi
 			require.NoError(t, err)
 			filled, _, err := FillValuesOfParamsInPlanWithSpecialization(context.Background(),
 				prepared.GetDcl().GetPrepare().Plan, []any{
-					ParamValue{Value: "10", PrepareParamKind: vector.PrepareParamInteger},
+					sqlIntParam(10),
 				})
 			require.NoError(t, err)
 
@@ -474,8 +487,12 @@ func TestPreparedTimeArithmeticPreservesFractionalTemporalIntegerDomain(t *testi
 			require.NoError(t, ordinaryErr)
 			require.NoError(t, preparedErr)
 			require.Equal(t, ordinaryType, preparedType)
-			require.Equal(t, types.T_decimal64, ordinaryType.Oid)
-			require.Equal(t, int32(18), ordinaryType.Width)
+			require.Equal(t, types.T_decimal128, ordinaryType.Oid)
+			width := int32(26)
+			if op == "%" {
+				width = 19
+			}
+			require.Equal(t, width, ordinaryType.Width)
 			require.Equal(t, int32(6), ordinaryType.Scale)
 			require.Equal(t, ordinaryValue, preparedValue)
 		})
@@ -489,15 +506,17 @@ func TestPreparedTimeArithmeticPreservesFractionalTemporalIntegerDomain(t *testi
 	require.NoError(t, err)
 	filledMax, _, err := FillValuesOfParamsInPlanWithSpecialization(context.Background(),
 		preparedMax.GetDcl().GetPrepare().Plan, []any{
-			ParamValue{Value: "9223372036854775807", PrepareParamKind: vector.PrepareParamInteger},
+			sqlIntParam(9223372036854775807),
 		})
 	require.NoError(t, err)
-	_, _, ordinaryErr := evaluate(t,
+	_, ordinaryValue, ordinaryErr := evaluate(t,
 		ordinaryMax.GetQuery().Nodes[len(ordinaryMax.GetQuery().Nodes)-1].ProjectList[0])
-	_, _, preparedErr := evaluate(t,
+	_, preparedValue, preparedErr := evaluate(t,
 		filledMax.GetQuery().Nodes[len(filledMax.GetQuery().Nodes)-1].ProjectList[0])
-	require.Error(t, ordinaryErr)
-	require.Error(t, preparedErr)
+	require.NoError(t, ordinaryErr)
+	require.NoError(t, preparedErr)
+	require.Equal(t, "9223372036854806212.123456", ordinaryValue)
+	require.Equal(t, ordinaryValue, preparedValue)
 }
 
 func TestPreparedTimeArithmeticCoercesNestedIntegerAtBoundary(t *testing.T) {
@@ -510,8 +529,8 @@ func TestPreparedTimeArithmeticCoercesNestedIntegerAtBoundary(t *testing.T) {
 	require.NoError(t, err)
 	filled, _, err := FillValuesOfParamsInPlanWithSpecialization(context.Background(),
 		prepared.GetDcl().GetPrepare().Plan, []any{
-			ParamValue{Value: "10000000000000", PrepareParamKind: vector.PrepareParamInteger},
-			ParamValue{Value: "9999999999999", PrepareParamKind: vector.PrepareParamInteger},
+			sqlIntParam(10000000000000),
+			sqlIntParam(9999999999999),
 		})
 	require.NoError(t, err)
 
@@ -531,8 +550,8 @@ func TestPreparedTimeArithmeticCoercesNestedIntegerAtBoundary(t *testing.T) {
 	preparedExpr := filled.GetQuery().Nodes[len(filled.GetQuery().Nodes)-1].ProjectList[0]
 	ordinaryType, ordinaryValue := evaluate(ordinaryExpr)
 	preparedType, preparedValue := evaluate(preparedExpr)
-	require.Equal(t, types.T_decimal64, ordinaryType.Oid)
-	require.Equal(t, int32(18), ordinaryType.Width)
+	require.Equal(t, types.T_decimal128, ordinaryType.Oid)
+	require.Equal(t, int32(26), ordinaryType.Width)
 	require.Equal(t, int32(6), ordinaryType.Scale)
 	require.Equal(t, ordinaryType, preparedType)
 	require.Equal(t, "2.000000", ordinaryValue)
@@ -549,7 +568,7 @@ func TestPreparedTimeArithmeticPreservesUnsignedDomain(t *testing.T) {
 	filled, _, err := FillValuesOfParamsInPlanWithSpecialization(context.Background(),
 		prepared.GetDcl().GetPrepare().Plan, []any{
 			ParamValue{
-				Value: "10", PrepareParamKind: vector.PrepareParamInteger,
+				Value:       "10",
 				RuntimeType: types.T_uint64.ToType(), HasRuntimeType: true,
 				IsBinaryProtocol: true,
 			},
@@ -558,8 +577,8 @@ func TestPreparedTimeArithmeticPreservesUnsignedDomain(t *testing.T) {
 
 	ordinaryExpr := ordinary.GetQuery().Nodes[len(ordinary.GetQuery().Nodes)-1].ProjectList[0]
 	preparedExpr := filled.GetQuery().Nodes[len(filled.GetQuery().Nodes)-1].ProjectList[0]
-	require.Equal(t, int32(types.T_decimal64), ordinaryExpr.Typ.Id)
-	require.Equal(t, int32(18), ordinaryExpr.Typ.Width)
+	require.Equal(t, int32(types.T_decimal128), ordinaryExpr.Typ.Id)
+	require.Equal(t, int32(21), ordinaryExpr.Typ.Width)
 	require.Equal(t, int32(0), ordinaryExpr.Typ.Scale)
 	require.Equal(t, ordinaryExpr.Typ.Id, preparedExpr.Typ.Id)
 	require.Equal(t, ordinaryExpr.Typ.Width, preparedExpr.Typ.Width)
@@ -592,21 +611,21 @@ func TestPreparedTimeArithmeticPreservesNullEnvelope(t *testing.T) {
 		id     types.T
 	}{
 		{name: "left null", values: []any{
-			ParamValue{Value: nil, PrepareParamKind: vector.PrepareParamNone},
-			ParamValue{Value: "2", PrepareParamKind: vector.PrepareParamInteger},
-		}, width: 65, id: types.T_decimal256},
+			ParamValue{Value: nil},
+			sqlIntParam(2),
+		}, width: 38, id: types.T_decimal128},
 		{name: "right null", values: []any{
-			ParamValue{Value: "1", PrepareParamKind: vector.PrepareParamInteger},
-			ParamValue{Value: nil, PrepareParamKind: vector.PrepareParamNone},
-		}, width: 65, id: types.T_decimal256},
+			sqlIntParam(1),
+			ParamValue{Value: nil},
+		}, width: 38, id: types.T_decimal128},
 		{name: "both null", values: []any{
-			ParamValue{Value: nil, PrepareParamKind: vector.PrepareParamNone},
-			ParamValue{Value: nil, PrepareParamKind: vector.PrepareParamNone},
-		}, width: 65, id: types.T_decimal256},
-		{name: "both integers", values: []any{
-			ParamValue{Value: "1", PrepareParamKind: vector.PrepareParamInteger},
-			ParamValue{Value: "2", PrepareParamKind: vector.PrepareParamInteger},
+			ParamValue{Value: nil},
+			ParamValue{Value: nil},
 		}, width: 18, id: types.T_decimal64},
+		{name: "both integers", values: []any{
+			sqlIntParam(1),
+			sqlIntParam(2),
+		}, width: 20, id: types.T_decimal128},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			filled, _, err := FillValuesOfParamsInPlanWithSpecialization(
@@ -632,13 +651,13 @@ func TestPreparedTimeArithmeticPreservesNullEnvelopeThroughAbs(t *testing.T) {
 	require.NoError(t, err)
 	filled, _, err := FillValuesOfParamsInPlanWithSpecialization(
 		context.Background(), prepared.GetDcl().GetPrepare().Plan, []any{
-			ParamValue{Value: nil, PrepareParamKind: vector.PrepareParamNone},
-			ParamValue{Value: "2", PrepareParamKind: vector.PrepareParamInteger},
+			ParamValue{Value: nil},
+			sqlIntParam(2),
 		})
 	require.NoError(t, err)
 	expr := filled.GetQuery().Nodes[len(filled.GetQuery().Nodes)-1].ProjectList[0]
-	require.Equal(t, int32(types.T_decimal256), expr.Typ.Id)
-	require.Equal(t, int32(65), expr.Typ.Width)
+	require.Equal(t, int32(types.T_decimal128), expr.Typ.Id)
+	require.Equal(t, int32(38), expr.Typ.Width)
 	require.Equal(t, int32(0), expr.Typ.Scale)
 	require.False(t, expr.Typ.NotNullable)
 }
@@ -649,13 +668,13 @@ func TestPreparedTimeArithmeticPreservesExplicitIntegerBoundary(t *testing.T) {
 	require.NoError(t, err)
 	filled, _, err := FillValuesOfParamsInPlanWithSpecialization(
 		context.Background(), prepared.GetDcl().GetPrepare().Plan, []any{
-			ParamValue{Value: nil, PrepareParamKind: vector.PrepareParamNone},
-			ParamValue{Value: "2", PrepareParamKind: vector.PrepareParamInteger},
+			ParamValue{Value: nil},
+			sqlIntParam(2),
 		})
 	require.NoError(t, err)
 	expr := filled.GetQuery().Nodes[len(filled.GetQuery().Nodes)-1].ProjectList[0]
-	require.Equal(t, int32(types.T_decimal64), expr.Typ.Id)
-	require.Equal(t, int32(18), expr.Typ.Width)
+	require.Equal(t, int32(types.T_decimal128), expr.Typ.Id)
+	require.Equal(t, int32(20), expr.Typ.Width)
 	require.Equal(t, int32(0), expr.Typ.Scale)
 
 	for _, tc := range []struct {
@@ -682,12 +701,12 @@ func TestPreparedTimeArithmeticPreservesExplicitIntegerBoundary(t *testing.T) {
 			require.NoError(t, err)
 			foldedPlan, _, err := FillValuesOfParamsInPlanWithSpecialization(
 				context.Background(), folded.GetDcl().GetPrepare().Plan, []any{
-					ParamValue{Value: "2", PrepareParamKind: vector.PrepareParamInteger},
+					sqlIntParam(2),
 				})
 			require.NoError(t, err)
 			foldedExpr := foldedPlan.GetQuery().Nodes[len(foldedPlan.GetQuery().Nodes)-1].ProjectList[0]
-			require.Equal(t, int32(types.T_decimal64), foldedExpr.Typ.Id)
-			require.Equal(t, int32(18), foldedExpr.Typ.Width)
+			require.Equal(t, int32(types.T_decimal128), foldedExpr.Typ.Id)
+			require.Equal(t, int32(20), foldedExpr.Typ.Width)
 			require.Equal(t, int32(0), foldedExpr.Typ.Scale)
 			if tc.want == "" {
 				return
@@ -717,8 +736,8 @@ func TestPreparedTimeArithmeticPositionScopeKeepsUnselectedMarkers(t *testing.T)
 	runtimePlan, specialized, err := FillValuesOfParamsInPlanWithSpecializationAtPositions(
 		context.Background(), preparePlan, []any{
 			ParamValue{Value: "7", RuntimeType: types.T_int64.ToType(), HasRuntimeType: true, IsBinaryProtocol: true},
-			ParamValue{Value: nil, PrepareParamKind: vector.PrepareParamNone},
-			ParamValue{Value: "2", PrepareParamKind: vector.PrepareParamInteger},
+			ParamValue{Value: nil},
+			sqlIntParam(2),
 		}, []int32{0})
 	require.NoError(t, err)
 	require.True(t, specialized)
@@ -737,7 +756,7 @@ func TestPreparedTimeArithmeticPreservesExplicitDecimalAndNestedDomains(t *testi
 	require.NoError(t, err)
 	ordinaryExpr := ordinary.GetQuery().Nodes[len(ordinary.GetQuery().Nodes)-1].ProjectList[0]
 	require.Equal(t, int32(types.T_decimal128), ordinaryExpr.Typ.Id)
-	require.Equal(t, int32(38), ordinaryExpr.Typ.Width)
+	require.Equal(t, int32(22), ordinaryExpr.Typ.Width)
 	require.Equal(t, int32(2), ordinaryExpr.Typ.Scale)
 
 	prepared, err := runOneStmt(mock, t,
@@ -746,7 +765,7 @@ func TestPreparedTimeArithmeticPreservesExplicitDecimalAndNestedDomains(t *testi
 	for _, value := range []string{"10", "9223372036854775807"} {
 		filled, _, err := FillValuesOfParamsInPlanWithSpecialization(context.Background(),
 			prepared.GetDcl().GetPrepare().Plan, []any{
-				ParamValue{Value: value, PrepareParamKind: vector.PrepareParamInteger},
+				ParamValue{Value: value, SourceType: types.T_int64.ToType(), HasSourceType: true},
 			})
 		require.NoError(t, err)
 		preparedExpr := filled.GetQuery().Nodes[len(filled.GetQuery().Nodes)-1].ProjectList[0]
@@ -775,8 +794,8 @@ func TestPreparedTimeArithmeticPreservesExplicitDecimalAndNestedDomains(t *testi
 			require.NoError(t, err)
 			filled, _, err := FillValuesOfParamsInPlanWithSpecialization(context.Background(),
 				prepared.GetDcl().GetPrepare().Plan, []any{
-					ParamValue{Value: "1", PrepareParamKind: vector.PrepareParamInteger},
-					ParamValue{Value: "2", PrepareParamKind: vector.PrepareParamInteger},
+					sqlIntParam(1),
+					sqlIntParam(2),
 				})
 			require.NoError(t, err)
 			preparedExpr := filled.GetQuery().Nodes[len(filled.GetQuery().Nodes)-1].ProjectList[0]
@@ -801,14 +820,14 @@ func TestPreparedTimeArithmeticTimeZeroFractionalParameter(t *testing.T) {
 		{
 			name: "text transport",
 			param: ParamValue{
-				Value: "1.2345678901234", PrepareParamKind: vector.PrepareParamDecimal,
+				Value: "1.2345678901234", SourceType: decimalParamType("1.2345678901234"), HasSourceType: true,
 			},
 			want: "1.2345678901234",
 		},
 		{
 			name: "SQL decimal source",
 			param: ParamValue{
-				Value: "1.2345678901234", PrepareParamKind: vector.PrepareParamDecimal,
+				Value:      "1.2345678901234",
 				SourceType: types.New(types.T_decimal64, 14, 13), HasSourceType: true,
 			},
 			want: "1.2345678901234",
@@ -816,7 +835,7 @@ func TestPreparedTimeArithmeticTimeZeroFractionalParameter(t *testing.T) {
 		{
 			name: "binary decimal source",
 			param: ParamValue{
-				Value: "1.2345678901234", PrepareParamKind: vector.PrepareParamDecimal,
+				Value:       "1.2345678901234",
 				RuntimeType: types.New(types.T_decimal64, 14, 13), HasRuntimeType: true,
 				IsBinaryProtocol: true,
 			},
@@ -825,7 +844,7 @@ func TestPreparedTimeArithmeticTimeZeroFractionalParameter(t *testing.T) {
 		{
 			name: "large integer transport",
 			param: ParamValue{
-				Value: "1000000", PrepareParamKind: vector.PrepareParamInteger,
+				Value: "1000000", SourceType: types.T_int64.ToType(), HasSourceType: true,
 			},
 			want: "1000000",
 		},

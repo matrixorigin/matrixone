@@ -59,8 +59,6 @@ type Scan struct {
 	n_result         uint64
 	sacc             *fulltext.SearchAccum
 	limit            uint64
-	nrows            int
-	idx2word         map[int]string
 	agghtab          map[any]uint64
 	aggcnt           []int64
 	mpool            *fulltext.FixedBytePool
@@ -155,8 +153,6 @@ func (u *Scan) ResetRowState(proc *process.Process) {
 	u.streamingStarted = false
 	u.n_result = 0
 	u.sacc = nil
-	u.nrows = 0
-	u.idx2word = make(map[int]string)
 	u.agghtab = nil
 	u.aggcnt = nil
 	u.docLenMap = make(map[any]int32)
@@ -280,7 +276,9 @@ func (u *Scan) returnResult(proc *process.Process, scoremap map[any]float32) (vm
 		for key := range scoremap {
 			doc_id := u.outputDocID(key)
 			// type of id follow primary key column
-			vector.AppendAny(u.batch.Vecs[0], doc_id, false, proc.Mp())
+			if err := vector.AppendAny(u.batch.Vecs[0], doc_id, false, u.batch.Vecs[0].MPool()); err != nil {
+				return vm.CancelResult, err
+			}
 			delete(u.docIDMap, key)
 		}
 	} else {
@@ -288,10 +286,14 @@ func (u *Scan) returnResult(proc *process.Process, scoremap map[any]float32) (vm
 		for key := range scoremap {
 			doc_id := u.outputDocID(key)
 			// type of id follow primary key column
-			vector.AppendAny(u.batch.Vecs[0], doc_id, false, proc.Mp())
+			if err := vector.AppendAny(u.batch.Vecs[0], doc_id, false, u.batch.Vecs[0].MPool()); err != nil {
+				return vm.CancelResult, err
+			}
 
 			// score
-			vector.AppendFixed[float32](u.batch.Vecs[1], scoremap[key], false, proc.Mp())
+			if err := vector.AppendFixed[float32](u.batch.Vecs[1], scoremap[key], false, u.batch.Vecs[1].MPool()); err != nil {
+				return vm.CancelResult, err
+			}
 			delete(u.docIDMap, key)
 		}
 	}
@@ -323,10 +325,14 @@ func (u *Scan) returnResultFromBuffer(proc *process.Process, limit uint64) (vm.C
 		// get result in reversed order
 		sr := u.resbuf[nres-i-1]
 		doc_id := u.outputDocID(sr.Id)
-		vector.AppendAny(u.batch.Vecs[0], doc_id, false, proc.Mp())
+		if err := vector.AppendAny(u.batch.Vecs[0], doc_id, false, u.batch.Vecs[0].MPool()); err != nil {
+			return vm.CancelResult, err
+		}
 
 		if u.batch.VectorCount() > 1 {
-			vector.AppendFixed[float32](u.batch.Vecs[1], float32(sr.GetDistance()), false, proc.Mp())
+			if err := vector.AppendFixed[float32](u.batch.Vecs[1], float32(sr.GetDistance()), false, u.batch.Vecs[1].MPool()); err != nil {
+				return vm.CancelResult, err
+			}
 		}
 		delete(u.docIDMap, sr.Id)
 	}
@@ -762,8 +768,6 @@ func groupby(u *Scan, proc *process.Process, s *fulltext.SearchAccum) (stream_cl
 		return false, moerr.NewInternalError(proc.Ctx, "output vector columns not match")
 	}
 	needSetDocLen := len(bat.Vecs) == 3
-
-	u.nrows += bat.RowCount()
 
 	for i := 0; i < bat.RowCount(); i++ {
 		// doc_id any

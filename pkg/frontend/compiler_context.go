@@ -26,15 +26,19 @@ import (
 	"sync"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/udf/udferr"
+	"github.com/matrixorigin/matrixone/pkg/util/errutil"
+
 	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
@@ -43,6 +47,7 @@ import (
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
+	"github.com/matrixorigin/matrixone/pkg/udf"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/util/sysview"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
@@ -298,8 +303,7 @@ func (tcc *TxnCompilerContext) DefaultDatabase() string {
 		if execCtx.ses != nil {
 			lowerCaseTableNames = parserLowerCaseTableNames(execCtx.ses)
 		}
-		databaseKey := tree.NewCStr(db, lowerCaseTableNames).Compare()
-		if dst, ok := execCtx.remapDb[databaseKey]; ok {
+		if dst, ok := lookupRemappedDatabase(execCtx.remapDb, db, lowerCaseTableNames); ok {
 			return dst
 		}
 	}
@@ -508,6 +512,7 @@ func (tcc *TxnCompilerContext) getRelation(
 	tableName string,
 	sub *plan.SubscriptionMeta,
 	snapshot *plan2.Snapshot,
+	capture *tableReadCapture,
 ) (context.Context, engine.Relation, error) {
 	dbName, _, err := tcc.ensureDatabaseIsNotEmpty(dbName, false, snapshot)
 	if err != nil {
@@ -548,6 +553,7 @@ func (tcc *TxnCompilerContext) getRelation(
 	if ShouldSwitchToSysAccount(dbName, tableName) {
 		tempCtx = defines.AttachAccountId(tempCtx, uint32(sysAccountID))
 	}
+	capture.begin(tcc, txn)
 
 	start = time.Now()
 
@@ -613,7 +619,7 @@ func (tcc *TxnCompilerContext) recoverLegacyTinyText(
 		if sourceDB == "" {
 			sourceDB = dbName
 		}
-		sourceCtx, relation, err := tcc.getRelation(sourceDB, sourceTable, sub, snapshot)
+		sourceCtx, relation, err := tcc.getRelation(sourceDB, sourceTable, sub, snapshot, nil)
 		if err != nil || relation == nil {
 			return nil, err
 		}
@@ -628,7 +634,10 @@ func (tcc *TxnCompilerContext) recoverLegacyTinyText(
 	}); err != nil {
 		return err
 	}
-	return plan2.MigrateLegacyHexTableDef(tcc.GetProcess(), tableDef)
+	if err := plan2.MigrateLegacyFloatStringTableDef(tcc, tableDef); err != nil {
+		return err
+	}
+	return plan2.MigrateLegacyCatalogTableDef(ctx, tcc.GetProcess(), tableDef)
 }
 
 func (tcc *TxnCompilerContext) ensureDatabaseIsNotEmpty(dbName string, checkSub bool, snapshot *plan2.Snapshot) (string, *plan.SubscriptionMeta, error) {
@@ -717,7 +726,138 @@ func (tcc *TxnCompilerContext) ResolveSubscriptionTableById(tableId uint64, subM
 	return obj, tableDef, nil
 }
 
-func (tcc *TxnCompilerContext) Resolve(dbName string, tableName string, snapshot *plan2.Snapshot) (*plan2.ObjectRef, *plan2.TableDef, error) {
+// ResolveForDrop also forgets a stale session alias when planning cannot find
+// its physical relation. General resolution must remain free of DDL side effects.
+func (tcc *TxnCompilerContext) ResolveForDrop(dbName, tableName string) (*plan2.ObjectRef, *plan2.TableDef, error) {
+	ses := tcc.GetSession()
+	physical, temporary := ses.GetTempTable(dbName, tableName)
+	obj, def, err := tcc.Resolve(dbName, tableName, nil, nil)
+	missing := func(err error) bool {
+		return moerr.IsMoErrCode(err, moerr.ErrBadDB) || moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) || moerr.IsMoErrCode(err, moerr.OkExpectedEOB)
+	}
+	if temporary && def == nil && (err == nil || missing(err)) {
+		// Resolve can hide a relation for subscription/view scope reasons.
+		// Confirm absence in the session's own database before changing ownership.
+		_, relation, lookupErr := tcc.getRelation(dbName, physical, nil, nil, nil)
+		if (lookupErr == nil && relation == nil) || missing(lookupErr) {
+			if owner, ok := ses.(process.MissingTemporaryTableForgetter); ok {
+				owner.ForgetMissingTemporaryTable(dbName, tableName, physical)
+			}
+		}
+	}
+	return obj, def, err
+}
+
+func (tcc *TxnCompilerContext) Resolve(dbName string, tableName string, snapshot *plan2.Snapshot, borrowOutput *plan2.TableResolution) (*plan2.ObjectRef, *plan2.TableDef, error) {
+	borrowOutput.Reset()
+	return tcc.resolveUserRelation(dbName, tableName, snapshot, true, borrowOutput)
+}
+
+func (tcc *TxnCompilerContext) ResolveWithoutTemporaryAlias(dbName string, tableName string, snapshot *plan2.Snapshot, borrowOutput *plan2.TableResolution) (*plan2.ObjectRef, *plan2.TableDef, error) {
+	borrowOutput.Reset()
+	return tcc.resolveUserRelation(dbName, tableName, snapshot, false, borrowOutput)
+}
+
+// ResolveTemporaryTable checks a destination in the session namespace only.
+// When an alias exists, normal resolution still enforces physical-index access.
+func (tcc *TxnCompilerContext) ResolveTemporaryTable(dbName, tableName string, snapshot *plan2.Snapshot) (*plan2.ObjectRef, *plan2.TableDef, error) {
+	if dbName == "" {
+		dbName = tcc.DefaultDatabase()
+	}
+	ses := tcc.GetSession()
+	if ses == nil {
+		return nil, nil, moerr.NewInternalError(tcc.GetContext(), "session is unavailable for temporary table resolution")
+	}
+	if _, ok := ses.GetTempTable(dbName, tableName); !ok {
+		if owner, ok := ses.(process.TemporaryTableDDL); !ok || !owner.OwnsTemporaryTable(dbName, tableName) {
+			return nil, nil, nil
+		}
+	}
+	return tcc.Resolve(dbName, tableName, snapshot, nil)
+}
+
+func (tcc *TxnCompilerContext) resolveUserRelation(dbName, tableName string, snapshot *plan2.Snapshot, temporaryAlias bool, result *plan2.TableResolution) (*plan2.ObjectRef, *plan2.TableDef, error) {
+	var resolved plan2.TableResolution
+	var captureOutput *plan2.TableResolution
+	if result != nil {
+		captureOutput = &resolved
+	}
+	obj, def, err := tcc.resolve(dbName, tableName, snapshot, temporaryAlias, captureOutput)
+	if err != nil || def == nil {
+		return obj, def, err
+	}
+	physical := def.Name
+	if obj != nil && obj.ObjName != "" {
+		physical = obj.ObjName
+	}
+	if err = tcc.checkUserRelationIndexAccess(tableName, physical, obj, def, snapshot); err != nil {
+		return nil, nil, err
+	}
+	if result != nil {
+		result.Borrow = resolved.Borrow
+	}
+	return obj, def, nil
+}
+
+// checkUserRelationIndexAccess tests the read exception before constructing a
+// denial. Constructing a moerr reports it, even if the caller later discards it.
+func (tcc *TxnCompilerContext) checkUserRelationIndexAccess(requested, physical string, obj *plan2.ObjectRef, def *plan2.TableDef, snapshot *plan2.Snapshot) error {
+	if (catalog.RequiresPrivilegedRelationAccess(requested, def.TableType, def.FeatureFlag) ||
+		catalog.RequiresPrivilegedRelationAccess(physical, def.TableType, def.FeatureFlag)) &&
+		tcc.mayReadOwnIndexForDirectSelect(obj, def, snapshot) {
+		tcc.execCtx.directIndexReadAdmitted = true
+		return nil
+	}
+	return checkResolvedIndexRelation(tcc.execCtx, requested, physical, def.TableType, def.FeatureFlag)
+}
+
+// mayReadOwnIndexForDirectSelect admits only a real tenant administrator's
+// direct SELECT in its own catalog. Other statement types and catalog scopes
+// stay on the existing restrictive path.
+func (tcc *TxnCompilerContext) mayReadOwnIndexForDirectSelect(obj *plan2.ObjectRef, def *plan2.TableDef, snapshot *plan2.Snapshot) bool {
+	if tcc == nil || tcc.execCtx == nil || tcc.execCtx.ses == nil || obj == nil || def == nil ||
+		snapshot != nil || obj.PubInfo != nil || tcc.viewSchemaRead || hiddenIndexCaller(tcc.execCtx.reqCtx) != nil {
+		return false
+	}
+	ses := tcc.execCtx.ses
+	if ses.IsBackgroundSession() || !ses.GetFromRealUser() {
+		return false
+	}
+	stmt := tcc.execCtx.stmt
+	if prepare, ok := stmt.(*tree.PrepareStmt); ok {
+		stmt = prepare.Stmt
+	}
+	if _, ok := stmt.(*tree.Select); !ok {
+		return false
+	}
+	tenant := ses.GetTenantInfo()
+	if tenant == nil || tenant.GetUser() == "" || !tenant.IsAccountAdminRole() {
+		return false
+	}
+	accountID, err := defines.GetAccountId(tcc.GetContext())
+	if err != nil || accountID != tenant.GetTenantID() {
+		return false
+	}
+	return tcc.resolvePhysicalObjectAccount(obj, def, snapshot) == tenant.GetTenantID()
+}
+
+// resolveForCatalogValidation checks a cached plan's object identity/version.
+// Its inputs include optimizer-generated index nodes and are not SQL targets.
+func (tcc *TxnCompilerContext) resolveForCatalogValidation(dbName, tableName string, snapshot *plan2.Snapshot, borrowOutput *plan2.TableResolution) (*plan2.ObjectRef, *plan2.TableDef, error) {
+	borrowOutput.Reset()
+	return tcc.resolve(dbName, tableName, snapshot, true, nil)
+}
+
+// normalizeSystemRelationNames matches the catalog lookup for MySQL system schemas.
+func normalizeSystemRelationNames(dbName, tableName string) (string, string) {
+	lowerDB := strings.ToLower(dbName)
+	if slices.Contains(mysql.CaseInsensitiveDbs, lowerDB) {
+		return lowerDB, strings.ToLower(tableName)
+	}
+	return dbName, tableName
+}
+
+func (tcc *TxnCompilerContext) resolve(dbName string, tableName string, snapshot *plan2.Snapshot, resolveTemporaryAlias bool, result *plan2.TableResolution) (*plan2.ObjectRef, *plan2.TableDef, error) {
 	start := time.Now()
 	defer func() {
 		end := time.Since(start).Seconds()
@@ -725,11 +865,7 @@ func (tcc *TxnCompilerContext) Resolve(dbName string, tableName string, snapshot
 		v2.TotalResolveDurationHistogram.Observe(end)
 	}()
 
-	// In order to be compatible with various GUI clients and BI tools, lower case db and table name if it's a mysql system table
-	if slices.Contains(mysql.CaseInsensitiveDbs, strings.ToLower(dbName)) {
-		dbName = strings.ToLower(dbName)
-		tableName = strings.ToLower(tableName)
-	}
+	dbName, tableName = normalizeSystemRelationNames(dbName, tableName)
 
 	dbName, sub, err := tcc.ensureDatabaseIsNotEmpty(dbName, true, snapshot)
 	if err != nil {
@@ -767,27 +903,42 @@ func (tcc *TxnCompilerContext) Resolve(dbName string, tableName string, snapshot
 		useSessionTemporary = false
 	}
 	isTmpTable := false
-	if useSessionTemporary {
+	if useSessionTemporary && resolveTemporaryAlias && !defines.IsPersistentViewBinding(tcc.GetContext()) {
 		realName, temporary := tcc.GetSession().GetTempTable(dbName, tableName)
 		if temporary {
 			tableName, isTmpTable = realName, true
 		}
 	}
 
-	ctx, table, err := tcc.getRelation(dbName, tableName, sub, snapshot)
+	var capture *tableReadCapture
+	if result != nil && !borrowSnapshotOverride(snapshot) && sub == nil && !isTmpTable {
+		capture = &tableReadCapture{}
+	}
+	ctx, table, err := tcc.getRelation(dbName, tableName, sub, snapshot, capture)
 	if err != nil {
 		return nil, nil, err
 	}
 	if table == nil {
 		return nil, nil, nil
 	}
-	tableDef := plan2.CloneTableDefForPlan(table.GetTableDef(ctx), true)
+	resolvedDef := table.GetTableDef(ctx)
+	if resolvedDef == nil {
+		return nil, nil, moerr.NewInternalError(ctx, "table definition is unavailable for index relation admission")
+	}
+	tableDef := plan2.CloneTableDefForPlan(resolvedDef, true)
 	if err := tcc.recoverLegacyTinyText(ctx, dbName, tableDef, sub, snapshot); err != nil {
 		return nil, nil, err
 	}
 	ownedTemporary := false
 	if owner, ok := tcc.GetSession().(process.TemporaryTableDDL); ok && useSessionTemporary {
 		ownedTemporary = owner.OwnsTemporaryTable(dbName, tableName)
+	}
+	var extraInfo *api.SchemaExtra
+	if tableDef.TableType == catalog.SystemOrdinaryRel && defines.IsTempTableName(tableName) {
+		extraInfo = table.GetExtraInfo()
+	}
+	if !plan2.TemporaryTableAccessAllowed(tcc.GetContext(), tcc.GetSession(), dbName, tableName, tableDef, extraInfo, isTmpTable) {
+		return nil, nil, nil
 	}
 	tableDef.IsTemporary = isTmpTable || ownedTemporary
 
@@ -813,13 +964,26 @@ func (tcc *TxnCompilerContext) Resolve(dbName string, tableName string, snapshot
 			TenantId: pubAccountId,
 		}
 	}
+	if result != nil {
+		result.Borrow = capture.finish(tcc, ctx, table, obj, tableDef)
+	}
 	return obj, tableDef, nil
 }
 
 func (tcc *TxnCompilerContext) ResolveIndexTableByRef(
 	ref *plan.ObjectRef,
 	tblName string,
+	snapshot *plan2.Snapshot, borrowOutput *plan2.TableResolution,
+) (*plan2.ObjectRef, *plan2.TableDef, error) {
+	borrowOutput.Reset()
+	return tcc.resolveIndexTableByRef(ref, tblName, snapshot, borrowOutput)
+}
+
+func (tcc *TxnCompilerContext) resolveIndexTableByRef(
+	ref *plan.ObjectRef,
+	tblName string,
 	snapshot *plan2.Snapshot,
+	result *plan2.TableResolution,
 ) (*plan2.ObjectRef, *plan2.TableDef, error) {
 	start := time.Now()
 	defer func() {
@@ -840,14 +1004,20 @@ func (tcc *TxnCompilerContext) ResolveIndexTableByRef(
 
 	// The caller's temporary index names cannot replace a foreign publisher's
 	// physical index relation in a private View read.
+	isTmpTable := false
 	if !tcc.viewSchemaRead || tcc.resolvePhysicalObjectAccount(ref, nil, snapshot) == tcc.GetSession().GetAccountId() {
-		realName, isTmpTable := tcc.GetSession().GetTempTable(ref.SchemaName, tblName)
-		if isTmpTable {
+		realName, ok := tcc.GetSession().GetTempTable(ref.SchemaName, tblName)
+		if ok {
 			tblName = realName
+			isTmpTable = true
 		}
 	}
 
-	ctx, table, err := tcc.getRelation(ref.SchemaName, tblName, subMeta, snapshot)
+	var capture *tableReadCapture
+	if result != nil && !borrowSnapshotOverride(snapshot) && subMeta == nil && !isTmpTable && ref.SubscriptionName == "" {
+		capture = &tableReadCapture{}
+	}
+	ctx, table, err := tcc.getRelation(ref.SchemaName, tblName, subMeta, snapshot, capture)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -869,10 +1039,20 @@ func (tcc *TxnCompilerContext) ResolveIndexTableByRef(
 	if err := tcc.recoverLegacyTinyText(ctx, ref.SchemaName, tableDef, subMeta, snapshot); err != nil {
 		return nil, nil, err
 	}
+	var extraInfo *api.SchemaExtra
+	if tableDef.TableType == catalog.SystemOrdinaryRel && defines.IsTempTableName(tblName) {
+		extraInfo = table.GetExtraInfo()
+	}
+	if !plan2.TemporaryTableAccessAllowed(tcc.GetContext(), tcc.GetSession(), ref.SchemaName, tblName, tableDef, extraInfo, isTmpTable) {
+		return nil, nil, moerr.NewNoSuchTable(ctx, ref.SchemaName, tblName)
+	}
 	if tableDef.IsTemporary {
 		tableDef.Name = tblName
 	}
 
+	if result != nil {
+		result.Borrow = capture.finish(tcc, ctx, table, obj, tableDef)
+	}
 	return obj, tableDef, nil
 }
 
@@ -886,7 +1066,6 @@ func (tcc *TxnCompilerContext) ResolveViewUdf(name string, args []*plan.Expr, da
 
 func (tcc *TxnCompilerContext) resolveUdfInDatabase(name string, args []*plan.Expr, database string) (udf *function.Udf, err error) {
 	var matchNum int
-	var argstr string
 	var argTypeStr string
 	var sql string
 	var erArray []ExecResult
@@ -931,6 +1110,7 @@ func (tcc *TxnCompilerContext) resolveUdfInDatabase(name string, args []*plan.Ex
 		}
 	}
 
+	defer pinRoutineCatalogReads(bh)()
 	snapshot := tcc.GetSnapshot()
 	if sub := tcc.GetQueryingSubscription(); sub != nil && snapshot != nil {
 		// The subscriber owns the snapshot name; publisher UDFs live in the
@@ -949,15 +1129,25 @@ func (tcc *TxnCompilerContext) resolveUdfInDatabase(name string, args []*plan.Ex
 	if err != nil {
 		return nil, err
 	}
+	if len(erArray) > 1 || (len(erArray) == 1 && erArray[0] == nil) {
+		return nil, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: UDF %s lookup returned %d result sets, expected one or an empty candidate result", name, len(erArray))
+	}
 
 	if execResultArrayHasData(erArray) {
 		fromList := make([]types.Type, len(args))
 		for i, arg := range args {
-			fromList[i] = types.Type{
-				Oid:   types.T(arg.Typ.Id),
-				Width: arg.Typ.Width,
-				Scale: arg.Typ.Scale,
-			}
+			// Reconstruct the complete SQL type instead of filling only the
+			// plan-visible fields.  Type.Eq includes the physical size, which is
+			// not serialized in plan.Type but is required for exact Python ABI
+			// matching.  In particular, a vector type built with Size == 0 is
+			// rejected against the declared VECF32/VECF64 descriptor because its
+			// fixed child width is no longer comparable.
+			fromList[i] = types.NewWithCharset(
+				types.T(arg.Typ.Id),
+				arg.Typ.Width,
+				arg.Typ.Scale,
+				uint8(arg.Typ.Charset),
+			)
 
 			argTypeStr += strings.ToLower(fromList[i].String())
 			if i+1 != len(args) {
@@ -974,51 +1164,127 @@ func (tcc *TxnCompilerContext) resolveUdfInDatabase(name string, args []*plan.Ex
 		matchedList := make([]*MatchUdf, 0)
 
 		for i := uint64(0); i < erArray[0].GetRowCount(); i++ {
-			argstr, err = erArray[0].GetString(ctx, i, 0)
-			if err != nil {
+			functionID, getErr := erArray[0].GetInt64(ctx, i, 0)
+			if getErr != nil {
+				return nil, getErr
+			}
+			catalogArgs, getErr := erArray[0].GetString(ctx, i, 1)
+			if getErr != nil {
+				return nil, getErr
+			}
+			var argList []*function.Arg
+			if err = json.Unmarshal([]byte(catalogArgs), &argList); err != nil {
 				return nil, err
 			}
+			// A legacy overload can lack a revision. Only resolve revisions for
+			// candidates whose catalog arity makes them eligible for this call.
+			if len(argList) != len(args) {
+				continue
+			}
+			argstr := catalogArgs
 			udf = &function.Udf{}
-			udf.Body, err = erArray[0].GetString(ctx, i, 1)
+			udf.Body, err = erArray[0].GetString(ctx, i, 2)
 			if err != nil {
 				return nil, err
 			}
-			udf.Language, err = erArray[0].GetString(ctx, i, 2)
+			udf.Language, err = erArray[0].GetString(ctx, i, 3)
 			if err != nil {
 				return nil, err
 			}
-			udf.RetType, err = erArray[0].GetString(ctx, i, 3)
+			udf.RetType, err = erArray[0].GetString(ctx, i, 4)
 			if err != nil {
 				return nil, err
 			}
-			udf.Db, err = erArray[0].GetString(ctx, i, 4)
+			udf.Db, err = erArray[0].GetString(ctx, i, 5)
 			if err != nil {
 				return nil, err
 			}
-			udf.ModifiedTime, err = erArray[0].GetString(ctx, i, 5)
+			udf.ModifiedTime, err = erArray[0].GetString(ctx, i, 6)
 			if err != nil {
 				return nil, err
 			}
 			udf.ModifiedTime = strings.ReplaceAll(udf.ModifiedTime, " ", "_")
 			udf.ModifiedTime = strings.ReplaceAll(udf.ModifiedTime, ":", "-")
-			mode, getErr := erArray[0].GetString(ctx, i, 6)
+			mode, getErr := erArray[0].GetString(ctx, i, 7)
 			if getErr != nil {
 				return nil, getErr
 			}
 			udf.SQLMode = &mode
-			// arg type check
-			argList := make([]*function.Arg, 0)
-			err = json.Unmarshal([]byte(argstr), &argList)
-			if err != nil {
-				return nil, err
+			udf.FunctionID = functionID
+			if udf.Language == string(tree.PYTHON) {
+				revision, revisionErr := readPythonRevision(queryCtx, bh, functionID, tcc.GetSnapshot())
+				if revisionErr != nil {
+					return nil, revisionErr
+				}
+				if revision.Revision != 0 {
+					argstr = revision.Args
+					udf.Body = revision.Body
+					udf.Language = revision.Language
+					udf.RetType = revision.RetType
+					udf.Revision = revision.Revision
+					udf.NamespaceVersion = revision.NamespaceVersion
+				}
+			} else if udf.Language == string(tree.SQL) {
+				revision, found, revisionErr := readSQLRevision(queryCtx, bh, functionID, tcc.GetSnapshot())
+				if revisionErr != nil {
+					return nil, revisionErr
+				}
+				if found {
+					argstr = revision.Args
+					udf.Body = revision.Body
+					udf.Language = revision.Language
+					udf.RetType = revision.RetType
+					udf.Revision = revision.Revision
+					udf.NamespaceVersion = revision.NamespaceVersion
+					udf.DefinitionFingerprint = revision.DefinitionFingerprint
+					udf.SemanticDefinitionSchemaVersion = int(revision.DefinitionSchema)
+					udf.Volatility = revision.Volatility
+					udf.NullPolicy = revision.NullPolicy
+				}
+			}
+			// Keep revision validation on the catalog bytes. Decode only the
+			// authoritative executable body after selecting the active revision.
+			udf.Body, udf.LegacyPower = function.DecodeUdfCatalogBody(udf.Language, udf.Body)
+			// Known legacy rows contribute their logical signature to overload
+			// ranking. Their body is never eligible for execution.
+			legacyPython := udf.Language == string(tree.PYTHON) && udf.Revision == 0
+			if !legacyPython {
+				if err = udf.LoadPythonTypeContract(); err != nil {
+					return nil, err
+				}
+			}
+			if argstr != catalogArgs {
+				// The active revision supplies the definition for binding.
+				argList = nil
+				if err = json.Unmarshal([]byte(argstr), &argList); err != nil {
+					return nil, err
+				}
 			}
 			if len(argList) != len(args) { // mismatch
 				continue
 			}
+			udf.Args = argList
+			if !legacyPython {
+				if err = udf.ValidatePythonTypeContract(); err != nil {
+					return nil, err
+				}
+				if err = udf.ValidatePythonCatalogSignature(); err != nil {
+					return nil, err
+				}
+			}
 
 			toList := make([]types.T, len(args))
+			var pythonTargetTypes []types.Type
+			if udf.Language == string(tree.PYTHON) && !legacyPython {
+				pythonTargetTypes = udf.GetArgsType()
+			}
 			for j := range argList {
-				if fromList[j].IsDecimal() && argList[j].Type == "decimal" {
+				if argList[j] == nil {
+					return nil, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: function %d has a missing catalog argument at position %d", functionID, j+1)
+				}
+				if len(pythonTargetTypes) != 0 {
+					toList[j] = pythonTargetTypes[j].Oid
+				} else if fromList[j].IsDecimal() && argList[j].Type == "decimal" {
 					toList[j] = fromList[j].Oid
 				} else {
 					toList[j] = types.Types[argList[j].Type]
@@ -1026,11 +1292,13 @@ func (tcc *TxnCompilerContext) resolveUdfInDatabase(name string, args []*plan.Ex
 			}
 
 			canCast, cost := function.UdfArgTypeMatch(fromList, toList)
+			if len(pythonTargetTypes) != 0 {
+				canCast, cost = function.PythonUdfArgTypeMatch(fromList, pythonTargetTypes)
+			}
 			if !canCast { // mismatch
 				continue
 			}
 
-			udf.Args = argList
 			matchedList = append(matchedList, &MatchUdf{
 				Udf:      udf,
 				Cost:     cost,
@@ -1054,7 +1322,39 @@ func (tcc *TxnCompilerContext) resolveUdfInDatabase(name string, args []*plan.Ex
 		}
 
 		if matchNum == 1 {
-			matchedList[0].Udf.ArgsType = function.UdfArgTypeCast(fromList, matchedList[0].TypeList)
+			if strings.EqualFold(matchedList[0].Udf.Language, string(tree.PYTHON)) {
+				if matchedList[0].Udf.Revision == 0 {
+					return nil, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: legacy Python function %d requires DROP and CREATE", matchedList[0].Udf.FunctionID)
+				}
+				matchedList[0].Udf.ArgsType = function.PythonUdfArgTypeCast(fromList, matchedList[0].Udf.GetArgsType())
+				if len(matchedList[0].Udf.ArgsType) != len(fromList) {
+					return nil, udferr.Newf("python udf: argument descriptor count changed during resolution")
+				}
+			} else {
+				matchedList[0].Udf.ArgsType = function.UdfArgTypeCast(fromList, matchedList[0].TypeList)
+			}
+			if matchedList[0].Udf.Revision != 0 {
+				accountID, accountErr := tcc.GetAccountId()
+				if accountErr != nil {
+					return nil, accountErr
+				}
+				accountID = routineCatalogAccountID(accountID, tcc.GetSnapshot())
+				databaseID, databaseErr := routineCatalogDatabaseID(queryCtx, bh, matchedList[0].Udf.Db, accountID, tcc.GetSnapshot())
+				if databaseErr != nil {
+					return nil, errutil.Wrapf(databaseErr, "python routine database identity")
+				}
+				matchedList[0].Udf.AccountID = uint64(accountID)
+				matchedList[0].Udf.DatabaseID = databaseID
+				namespaces, namespaceErr := readRoutineNamespaces(queryCtx, bh, []uint64{uint64(matchedList[0].Udf.FunctionID)}, tcc.GetSnapshot())
+				if namespaceErr != nil && !errors.Is(namespaceErr, errRoutineNamespaceBudget) {
+					return nil, namespaceErr
+				}
+				matchedList[0].Udf.NamespaceFingerprint = namespaces[uint64(matchedList[0].Udf.FunctionID)]
+				if namespaceErr == nil && matchedList[0].Udf.NamespaceFingerprint == "" {
+					return nil, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: missing routine namespace")
+				}
+
+			}
 			return matchedList[0].Udf, err
 		}
 
@@ -1084,11 +1384,422 @@ func udfCatalogLookup(
 		}
 	}
 	return ctx, fmt.Sprintf(
-		`select args, body, language, rettype, db, modified_time, sql_mode from %s where name = "%s" and db = "%s";`,
+		`select function_id, args, body, language, rettype, db, modified_time, sql_mode from %s where name = "%s" and db = "%s";`,
 		catalogTable,
 		name,
 		database,
 	)
+}
+
+// exactlyOneCatalogResultSet is for catalog reads that must be interpreted
+// atomically. A BackgroundExec result array is a transport shape, not a
+// guarantee that a single SELECT produced one result set. Treating the first
+// result set as authoritative would let a split or malformed reader hide
+// catalog corruption from the planner/cache validator.
+func exactlyOneCatalogResultSet(ctx context.Context, rows []ExecResult, label string) (ExecResult, error) {
+	if len(rows) != 1 || rows[0] == nil {
+		return nil, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: %s returned %d result sets, expected exactly one", label, len(rows))
+	}
+	return rows[0], nil
+}
+
+// candidateCatalogResultSet is used only for a name/signature lookup. The
+// execution engine represents a SELECT with no matching rows as an empty
+// result-set slice, and that is the normal state before the first CREATE.
+// Multiple result sets or a nil result remain malformed and fail closed.
+func candidateCatalogResultSet(rows []ExecResult, label string) (ExecResult, error) {
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	return exactlyOneCatalogResultSet(context.Background(), rows, label)
+}
+
+// exactlyOneCatalogRow is for identity and revision point reads. A catalog
+// query with a function_id/revision predicate is expected to return one
+// logical row in one result set. Treating the first row as authoritative
+// would turn duplicate or split result sets caused by corruption, restore, or
+// a malformed reader into an arbitrary executable contract.
+func exactlyOneCatalogRow(ctx context.Context, rows []ExecResult, label string) (ExecResult, error) {
+	result, err := exactlyOneCatalogResultSet(ctx, rows, label)
+	if err != nil {
+		return nil, err
+	}
+	rowCount := result.GetRowCount()
+	if rowCount != 1 {
+		return nil, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: %s returned %d rows, expected exactly one", label, rowCount)
+	}
+	return result, nil
+}
+
+type pythonRevisionCatalogRow struct {
+	Args                      string
+	ArgTypes                  string
+	Body                      string
+	Language                  string
+	RetType                   string
+	Revision                  uint64
+	NamespaceVersion          uint64
+	CanonicalInputDescriptor  string
+	ReturnDescriptor          string
+	SignatureKeySchemaVersion int64
+	SignatureFingerprint      string
+	DefinitionSchema          int64
+	ABIContract               string
+	AdapterVersion            string
+	SDKVersion                string
+	NullPolicy                string
+	Volatility                string
+	DefinitionFingerprint     string
+	ArtifactDigest            string
+	EnvironmentDigest         string
+	SecurityType              string
+}
+
+type sqlRevisionCatalogRow struct {
+	Args                  string
+	ArgTypes              string
+	Body                  string
+	Language              string
+	RetType               string
+	Revision              uint64
+	NamespaceVersion      uint64
+	DefinitionSchema      int64
+	DefinitionFingerprint string
+	Volatility            string
+	NullPolicy            string
+	SecurityType          string
+}
+
+// readSQLRevision resolves the immutable shared revision head. A historical
+// catalog or snapshot without revision columns retains SQL compatibility through
+// its legacy row. A non-zero head with a missing or malformed revision is a
+// hard catalog error; it is never synthesized from that row.
+func readSQLRevision(
+	ctx context.Context,
+	bh BackgroundExec,
+	functionID int64,
+	snapshot *plan2.Snapshot,
+) (sqlRevisionCatalogRow, bool, error) {
+
+	baseTable := "mo_catalog.mo_user_defined_function"
+	revisionTable := "mo_catalog.mo_function_revisions"
+	if snapshot != nil && snapshot.TS != nil {
+		suffix := fmt.Sprintf(" {MO_TS = %d}", snapshot.TS.PhysicalTime)
+		baseTable += suffix
+		revisionTable += suffix
+	}
+
+	bh.ClearExecResultSet()
+	if err := bh.Exec(ctx, fmt.Sprintf(
+		"select active_revision, namespace_version, security_type from %s where function_id = %d;",
+		baseTable, functionID,
+	)); err != nil {
+		// A retained snapshot may predate the revision columns. The
+		// historical binder reports an absent column as ErrBadFieldError.
+		var catalogErr *moerr.Error
+		if isMissingCatalogObjectError(err) ||
+			(snapshot != nil && snapshot.TS != nil && errors.As(err, &catalogErr) && catalogErr.ErrorCode() == moerr.ErrBadFieldError) {
+			return sqlRevisionCatalogRow{}, false, nil
+		}
+		return sqlRevisionCatalogRow{}, false, errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: SQL function %d revision head is unavailable", functionID)
+	}
+	rows, err := getResultSet(ctx, bh)
+	if err != nil {
+		return sqlRevisionCatalogRow{}, false, err
+	}
+	row, err := exactlyOneCatalogRow(ctx, rows, fmt.Sprintf("SQL function %d revision head", functionID))
+	if err != nil {
+		return sqlRevisionCatalogRow{}, false, err
+	}
+	activeRevision, err := row.GetInt64(ctx, 0, 0)
+	if err != nil {
+		return sqlRevisionCatalogRow{}, false, err
+	}
+	namespaceVersion, err := row.GetInt64(ctx, 0, 1)
+	if err != nil {
+		return sqlRevisionCatalogRow{}, false, err
+	}
+	baseSecurityType, err := row.GetString(ctx, 0, 2)
+	if err != nil {
+		return sqlRevisionCatalogRow{}, false, err
+	}
+	if activeRevision == 0 && namespaceVersion == 0 {
+		return sqlRevisionCatalogRow{}, false, nil
+	}
+	if activeRevision <= 0 || namespaceVersion <= 0 {
+		return sqlRevisionCatalogRow{}, false, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: SQL function %d has an invalid revision head", functionID)
+	}
+
+	bh.ClearExecResultSet()
+	if err := bh.Exec(ctx, fmt.Sprintf(
+		"select revision, args, arg_types, body, rettype, language, "+
+			"definition_schema_version, definition_fingerprint, volatility, null_policy, security_type "+
+			"from %s where function_id = %d and revision = %d and namespace_version = %d;",
+		revisionTable, functionID, activeRevision, namespaceVersion,
+	)); err != nil {
+		if isMissingCatalogObjectError(err) {
+			return sqlRevisionCatalogRow{}, false, errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: SQL function %d revision table is unavailable", functionID)
+		}
+		return sqlRevisionCatalogRow{}, false, errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: SQL function %d revision is unavailable", functionID)
+	}
+	rows, err = getResultSet(ctx, bh)
+	if err != nil {
+		return sqlRevisionCatalogRow{}, false, err
+	}
+	row, err = exactlyOneCatalogRow(ctx, rows, fmt.Sprintf("SQL function %d active revision", functionID))
+	if err != nil {
+		return sqlRevisionCatalogRow{}, false, err
+	}
+	getString := func(column uint64) (string, error) { return row.GetString(ctx, 0, column) }
+	revisionValue, err := row.GetInt64(ctx, 0, 0)
+	if err != nil {
+		return sqlRevisionCatalogRow{}, false, err
+	}
+	args, err := getString(1)
+	if err != nil {
+		return sqlRevisionCatalogRow{}, false, err
+	}
+	argTypes, err := getString(2)
+	if err != nil {
+		return sqlRevisionCatalogRow{}, false, err
+	}
+	body, err := getString(3)
+	if err != nil {
+		return sqlRevisionCatalogRow{}, false, err
+	}
+	retType, err := getString(4)
+	if err != nil {
+		return sqlRevisionCatalogRow{}, false, err
+	}
+	language, err := getString(5)
+	if err != nil {
+		return sqlRevisionCatalogRow{}, false, err
+	}
+	definitionSchema, err := row.GetInt64(ctx, 0, 6)
+	if err != nil {
+		return sqlRevisionCatalogRow{}, false, err
+	}
+	fingerprint, err := getString(7)
+	if err != nil {
+		return sqlRevisionCatalogRow{}, false, err
+	}
+	volatility, err := getString(8)
+	if err != nil {
+		return sqlRevisionCatalogRow{}, false, err
+	}
+	nullPolicy, err := getString(9)
+	if err != nil {
+		return sqlRevisionCatalogRow{}, false, err
+	}
+	securityType, err := getString(10)
+	if err != nil {
+		return sqlRevisionCatalogRow{}, false, err
+	}
+	if revisionValue <= 0 || uint64(revisionValue) != uint64(activeRevision) ||
+		language != string(tree.SQL) ||
+		definitionSchema != udf.SQLDefinitionSchemaVersion ||
+		volatility != "VOLATILE" || nullPolicy != udf.NullCallHandler ||
+		!strings.EqualFold(securityType, "DEFINER") ||
+		!strings.EqualFold(baseSecurityType, securityType) {
+		return sqlRevisionCatalogRow{}, false, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: SQL function %d revision contract is not supported", functionID)
+	}
+	logicalArgTypes, err := userDefinedFunctionArgumentTypesFromJSON(args)
+	if err != nil || logicalArgTypes != argTypes {
+		return sqlRevisionCatalogRow{}, false, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: SQL function %d revision argument metadata is invalid", functionID)
+	}
+	expectedFingerprint, err := function.SQLRoutineFingerprint(body, argTypes, retType)
+	if err != nil || fingerprint == "" || fingerprint != expectedFingerprint {
+		return sqlRevisionCatalogRow{}, false, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: SQL function %d revision fingerprint mismatch", functionID)
+	}
+	return sqlRevisionCatalogRow{
+		Args: args, ArgTypes: argTypes, Body: body, Language: language, RetType: retType,
+		Revision: uint64(revisionValue), NamespaceVersion: uint64(namespaceVersion),
+		DefinitionSchema: definitionSchema, DefinitionFingerprint: fingerprint,
+		Volatility: volatility, NullPolicy: nullPolicy, SecurityType: securityType,
+	}, true, nil
+}
+
+// readPythonRevision returns a zero revision only for a legacy catalog row
+// with no published revision or signature metadata.
+func readPythonRevision(ctx context.Context, bh BackgroundExec, functionID int64, snapshot *plan2.Snapshot) (pythonRevisionCatalogRow, error) {
+	bh.ClearExecResultSet()
+	query := pythonRevisionCatalogSQL(snapshot, functionID)
+	if err := bh.Exec(ctx, query); err != nil {
+		return pythonRevisionCatalogRow{}, errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: Python catalog revision is unavailable")
+	}
+	rows, err := getResultSet(ctx, bh)
+	if err != nil {
+		return pythonRevisionCatalogRow{}, err
+	}
+	row, err := exactlyOneCatalogRow(ctx, rows, fmt.Sprintf("Python function %d active revision", functionID))
+	if err != nil {
+		return pythonRevisionCatalogRow{}, err
+	}
+	activeRevision, err := row.GetInt64(ctx, 0, 0)
+	if err != nil {
+		return pythonRevisionCatalogRow{}, err
+	}
+	namespaceVersion, err := row.GetInt64(ctx, 0, 1)
+	if err != nil {
+		return pythonRevisionCatalogRow{}, err
+	}
+	getString := func(column uint64) (string, error) { return row.GetString(ctx, 0, column) }
+	canonicalInput, err := getString(3)
+	if err != nil {
+		return pythonRevisionCatalogRow{}, err
+	}
+	returnDescriptor, err := getString(4)
+	if err != nil {
+		return pythonRevisionCatalogRow{}, err
+	}
+	signatureKeySchemaVersion, err := row.GetInt64(ctx, 0, 5)
+	if err != nil {
+		return pythonRevisionCatalogRow{}, err
+	}
+	signatureFingerprint, err := getString(6)
+	if err != nil {
+		return pythonRevisionCatalogRow{}, err
+	}
+	missingRevision, err := row.ColumnIsNull(ctx, 0, 2)
+	if err != nil {
+		return pythonRevisionCatalogRow{}, err
+	}
+	if activeRevision == 0 && namespaceVersion == 0 && missingRevision &&
+		signatureKeySchemaVersion == 0 && canonicalInput == "" && returnDescriptor == "" && signatureFingerprint == "" {
+		return pythonRevisionCatalogRow{}, nil
+	}
+	if missingRevision || activeRevision <= 0 || namespaceVersion <= 0 {
+		return pythonRevisionCatalogRow{}, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: Python function %d has an invalid revision head", functionID)
+	}
+	revision, err := row.GetInt64(ctx, 0, 2)
+	if err != nil {
+		return pythonRevisionCatalogRow{}, err
+	}
+	if revision != activeRevision {
+		return pythonRevisionCatalogRow{}, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: Python function %d has an invalid revision head", functionID)
+	}
+	args, err := getString(7)
+	if err != nil {
+		return pythonRevisionCatalogRow{}, err
+	}
+	argTypes, err := getString(8)
+	if err != nil {
+		return pythonRevisionCatalogRow{}, err
+	}
+	body, err := getString(9)
+	if err != nil {
+		return pythonRevisionCatalogRow{}, err
+	}
+	language, err := getString(10)
+	if err != nil {
+		return pythonRevisionCatalogRow{}, err
+	}
+	retType, err := getString(11)
+	if err != nil {
+		return pythonRevisionCatalogRow{}, err
+	}
+	definitionSchema, err := row.GetInt64(ctx, 0, 12)
+	if err != nil {
+		return pythonRevisionCatalogRow{}, err
+	}
+	abi, err := getString(13)
+	if err != nil {
+		return pythonRevisionCatalogRow{}, err
+	}
+	adapter, err := getString(14)
+	if err != nil {
+		return pythonRevisionCatalogRow{}, err
+	}
+	sdk, err := getString(15)
+	if err != nil {
+		return pythonRevisionCatalogRow{}, err
+	}
+	nullPolicy, err := getString(16)
+	if err != nil {
+		return pythonRevisionCatalogRow{}, err
+	}
+	volatility, err := getString(17)
+	if err != nil {
+		return pythonRevisionCatalogRow{}, err
+	}
+	fingerprint, err := getString(18)
+	if err != nil {
+		return pythonRevisionCatalogRow{}, err
+	}
+	artifact, err := getString(19)
+	if err != nil {
+		return pythonRevisionCatalogRow{}, err
+	}
+	environment, err := getString(20)
+	if err != nil {
+		return pythonRevisionCatalogRow{}, err
+	}
+	securityType, err := getString(21)
+	if err != nil {
+		return pythonRevisionCatalogRow{}, err
+	}
+	baseSecurityType, err := getString(22)
+	if err != nil {
+		return pythonRevisionCatalogRow{}, err
+	}
+	if language != string(tree.PYTHON) || definitionSchema != udf.PythonDefinitionSchemaVersion || abi != udf.PythonABIContract || adapter != udf.PythonAdapterVersion || sdk != udf.PythonSDKVersion || volatility != "VOLATILE" || !strings.EqualFold(securityType, "INVOKER") || !strings.EqualFold(baseSecurityType, securityType) {
+		return pythonRevisionCatalogRow{}, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: Python function %d revision contract is not supported", functionID)
+	}
+	bodyDefinition, err := function.DecodePythonRoutineBody(body)
+	if err != nil {
+		return pythonRevisionCatalogRow{}, errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: Python function %d revision body is invalid", functionID)
+	}
+	if bodyDefinition.ABIContract != abi || bodyDefinition.AdapterVersion != adapter || bodyDefinition.SDKVersion != sdk || bodyDefinition.NullPolicy != nullPolicy || bodyDefinition.ArtifactDigest != artifact || bodyDefinition.EnvironmentDigest != environment {
+		return pythonRevisionCatalogRow{}, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: Python function %d revision metadata does not match its definition", functionID)
+	}
+	actualFingerprint, err := function.PythonRoutineFingerprint(body)
+	if err != nil {
+		return pythonRevisionCatalogRow{}, errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: Python function %d revision fingerprint cannot be computed", functionID)
+	}
+	if fingerprint == "" || fingerprint != actualFingerprint {
+		return pythonRevisionCatalogRow{}, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: Python function %d revision fingerprint mismatch", functionID)
+	}
+	expectedInput, expectedReturn, expectedSignature, err := function.PythonSignatureMetadata(bodyDefinition.ArgTypes, bodyDefinition.ReturnType)
+	if err != nil {
+		return pythonRevisionCatalogRow{}, errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: Python function %d signature cannot be computed", functionID)
+	}
+	if signatureKeySchemaVersion != udf.PythonSignatureKeySchemaVersion ||
+		canonicalInput != expectedInput || returnDescriptor != expectedReturn || signatureFingerprint != expectedSignature {
+		return pythonRevisionCatalogRow{}, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: Python function %d identity descriptor metadata mismatch", functionID)
+	}
+	if argTypes != expectedInput {
+		return pythonRevisionCatalogRow{}, udferr.Newf("UNSUPPORTED_ROUTINE_VERSION: Python function %d revision argument descriptor mismatch", functionID)
+	}
+	return pythonRevisionCatalogRow{
+		Args: args, ArgTypes: argTypes, Body: body, Language: language, RetType: retType,
+		Revision: uint64(revision), NamespaceVersion: uint64(namespaceVersion),
+		CanonicalInputDescriptor: canonicalInput, ReturnDescriptor: returnDescriptor,
+		SignatureKeySchemaVersion: signatureKeySchemaVersion, SignatureFingerprint: signatureFingerprint,
+		DefinitionSchema: definitionSchema, ABIContract: abi, AdapterVersion: adapter,
+		SDKVersion: sdk, NullPolicy: nullPolicy, Volatility: volatility, DefinitionFingerprint: fingerprint,
+		ArtifactDigest: artifact, EnvironmentDigest: environment, SecurityType: securityType,
+	}, nil
+}
+
+func pythonRevisionCatalogSQL(snapshot *plan2.Snapshot, functionID int64) string {
+	userFunctionTable := "mo_catalog.mo_user_defined_function"
+	revisionTable := "mo_catalog.mo_function_revisions"
+	if snapshot != nil && snapshot.TS != nil {
+		userFunctionTable += fmt.Sprintf(" {MO_TS = %d}", snapshot.TS.PhysicalTime)
+		revisionTable += fmt.Sprintf(" {MO_TS = %d}", snapshot.TS.PhysicalTime)
+	}
+	return fmt.Sprintf(`select f.active_revision, f.namespace_version, r.revision,
+		f.canonical_input_descriptor, f.return_descriptor,
+		f.signature_key_schema_version, f.signature_fingerprint,
+		r.args, r.arg_types, r.body, r.language, r.rettype, r.definition_schema_version,
+		r.abi_contract, r.adapter_version, r.sdk_version, r.null_policy, r.volatility,
+		r.definition_fingerprint, r.artifact_digest, r.environment_digest,
+		r.security_type, f.security_type
+		from %s f
+		left join %s r
+			on r.function_id = f.function_id and r.revision = f.active_revision
+			and r.namespace_version = f.namespace_version
+		where f.function_id = %d;`, userFunctionTable, revisionTable, functionID)
 }
 
 func (tcc *TxnCompilerContext) ResolveVariable(varName string, isSystemVar, isGlobalVar bool) (varValue interface{}, err error) {
@@ -1139,9 +1850,48 @@ func (tcc *TxnCompilerContext) ResolveVariable(varName string, isSystemVar, isGl
 // assigned. The value itself may be represented as text for protocol and
 // compatibility reasons (notably DECIMAL), so planner numeric binding must
 // not infer a narrower type from a sibling literal.
+// systemVariableDeclaredType returns the registry-declared engine type for
+// integer system variables. MySQL's Item_func_get_system_var::resolve_type
+// maps the unsigned integer SHOW_* families (SHOW_LONG, SHOW_INT, SHOW_
+// HA_ROWS, SHOW_LONGLONG; sql/item_func.cc@9fc8d600:6992-6997) to an
+// unsigned LONGLONG column, and only the SHOW_SIGNED_* families render
+// signed. The pinned primary declarations (sql/sys_vars.cc@9fc8d600) define
+// the family — for example Sys_max_connections :2970 and Sys_net_wait_timeout
+// :5327 as Sys_var_ulong — all ten reported variables in unsigned families.
+// The registry declaration carries the same fact: an integer variable whose
+// declared domain admits no negative value (minimum >= 0 and no -1 sentinel)
+// renders unsigned; a declaration permitting negatives such as
+// optimizer_trace_offset (minimum -2147483647, default -1) renders signed.
+// Signedness derives from the declaration alone, never from the current
+// value. Every other class (string, bool, enum, set, double, locale) and
+// every unknown name keeps the historical empty resolution and therefore
+// the legacy TEXT result envelope unchanged.
+func systemVariableDeclaredType(name string) plan2.Type {
+	def, ok := gSysVarsDefs[strings.ToLower(name)]
+	if !ok {
+		return plan2.Type{}
+	}
+	var engineType types.T
+	switch svType := def.Type.(type) {
+	case SystemVariableIntType:
+		engineType = types.T_uint64
+		if svType.minimum < 0 || svType.maybeMinusOne {
+			engineType = types.T_int64
+		}
+	case SystemVariableUintType:
+		engineType = types.T_uint64
+	default:
+		return plan2.Type{}
+	}
+	return plan2.Type{
+		Id:      int32(engineType),
+		Charset: uint32(types.CharsetType(engineType)),
+	}
+}
+
 func (tcc *TxnCompilerContext) ResolveVariableType(varName string, isSystemVar, isGlobalVar bool) (plan2.Type, error) {
 	if isSystemVar {
-		return plan2.Type{}, nil
+		return systemVariableDeclaredType(varName), nil
 	}
 	if tcc.execCtx != nil {
 		if value, declaredType, hasDeclaredType, ok := resolveStoredProcedureVariableWithType(
@@ -1241,7 +1991,7 @@ func (tcc *TxnCompilerContext) ResolveVariableBinaryString(
 func (tcc *TxnCompilerContext) ResolveVariablePrepareParamKind(
 	varName string,
 	isSystemVar, isGlobalVar bool,
-) (vector.PrepareParamKind, error) {
+) (types.StringConversionKind, error) {
 	if value, declaredType, hasDeclaredType, ok := resolveStoredProcedureVariableWithType(
 		tcc.execCtx.reqCtx, varName,
 	); ok {
@@ -1253,7 +2003,7 @@ func (tcc *TxnCompilerContext) ResolveVariablePrepareParamKind(
 	if isSystemVar {
 		value, err := tcc.ResolveVariable(varName, true, isGlobalVar)
 		if err != nil {
-			return vector.PrepareParamNone, err
+			return types.StringConversionString, err
 		}
 		return prepareParamKindFromValue(value), nil
 	}
@@ -1261,9 +2011,9 @@ func (tcc *TxnCompilerContext) ResolveVariablePrepareParamKind(
 	if err != nil {
 		// See ResolveVariable: an unassigned user variable is NULL and has no
 		// prepared-parameter conversion category.
-		return vector.PrepareParamNone, nil
+		return types.StringConversionString, nil
 	}
-	return udVar.PrepareParamKind, nil
+	return udVar.prepareParamKind(), nil
 }
 
 func resolveStoredProcedureVariable(ctx context.Context, varName string) (interface{}, bool) {
@@ -1430,11 +2180,13 @@ func (tcc *TxnCompilerContext) doStatsHeavyWork(obj *plan2.ObjectRef, snapshot *
 	dbName := obj.GetSchemaName()
 	tableName := obj.GetObjName()
 
-	// Resolve temporary table alias: the ObjectRef may carry the original
-	// user-visible name while the real engine name is the session-scoped
-	// temp name.  Without this lookup Stats() would fail with "no such table".
-	if realName, ok := tcc.GetSession().GetTempTable(dbName, tableName); ok {
-		tableName = realName
+	// Only session-owned temporary references may need alias translation.
+	// Statistics can run after leaving the View binding scope; translating a
+	// bound permanent source here would read/cache the shadow's statistics.
+	if obj.NotLockMeta {
+		if realName, ok := tcc.GetSession().GetTempTable(dbName, tableName); ok {
+			tableName = realName
+		}
 	}
 
 	// 1. Check database and subscription
@@ -1454,7 +2206,7 @@ func (tcc *TxnCompilerContext) doStatsHeavyWork(obj *plan2.ObjectRef, snapshot *
 	}
 
 	// 2. Get table relation
-	ctx, table, err := tcc.getRelation(dbName, tableName, sub, snapshot)
+	ctx, table, err := tcc.getRelation(dbName, tableName, sub, snapshot, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1533,7 +2285,8 @@ func (tcc *TxnCompilerContext) GetSubscriptionMeta(dbName string, snapshot *plan
 	// executed in a cloned historical transaction, not another user root.
 	tempCtx := plan2.ViewSchemaCatalogContext(tcc.execCtx.reqCtx)
 	txn := tcc.GetTxnHandler().GetTxn()
-	if plan2.IsSnapshotValid(snapshot) && snapshot.TS.Less(txn.Txn().SnapshotTS) {
+	historical := plan2.IsSnapshotValid(snapshot) && snapshot.TS.Less(txn.Txn().SnapshotTS)
+	if historical {
 		txn = txn.CloneSnapshotOp(*snapshot.TS)
 
 		if snapshot.Tenant != nil {
@@ -1541,7 +2294,9 @@ func (tcc *TxnCompilerContext) GetSubscriptionMeta(dbName string, snapshot *plan
 		}
 	}
 
-	if tcc.viewSchemaRead && plan2.IsSnapshotValid(snapshot) && snapshot.TS.Less(tcc.GetTxnHandler().GetTxn().SnapshotTS()) {
+	// The subscription alias belongs to data T even on the ordinary SELECT
+	// path. checkSubscriptionValid separately admits its publication at A.
+	if historical {
 		ses := tcc.GetSession()
 		bh := ses.InitBackExec(txn, ses.GetDatabaseName(), fakeDataSetFetcher2)
 		if back, ok := bh.(*backExec); ok {
@@ -1793,4 +2548,63 @@ func (tcc *TxnCompilerContext) ResolveSnapshotWithSnapshotName(snapshotName stri
 
 func (tcc *TxnCompilerContext) CheckTimeStampValid(ts int64) (bool, error) {
 	return checkTimeStampValid(tcc.GetContext(), tcc.GetSession(), ts)
+}
+
+func (tcc *TxnCompilerContext) GetCurrentUserID() (uint32, error) {
+	tcc.mu.Lock()
+	defer tcc.mu.Unlock()
+	tenant := tcc.execCtx.ses.GetTenantInfo()
+	if tenant == nil {
+		return 0, moerr.NewInternalError(tcc.GetContext(), "current user identity is unavailable")
+	}
+	return tenant.GetUserID(), nil
+}
+
+// GetCurrentUserName returns the authenticated catalog user, not the raw protocol login.
+func (tcc *TxnCompilerContext) GetCurrentUserName() (string, error) {
+	tcc.mu.Lock()
+	defer tcc.mu.Unlock()
+	tenant := tcc.execCtx.ses.GetTenantInfo()
+	if tenant == nil {
+		return "", moerr.NewInternalError(tcc.GetContext(), "current user identity is unavailable")
+	}
+	return tenant.GetUser(), nil
+}
+
+// SamplePointIndexMatches is optional for compiler contexts that own a local
+// transaction and its file service. The plan may discard the observation.
+func (tcc *TxnCompilerContext) SamplePointIndexMatches(db, table uint64, rows int, candidates [][]engine.IndexPointKey) ([engine.MaxPointSampleCandidates]int, bool) {
+	var empty [engine.MaxPointSampleCandidates]int
+	proc := tcc.GetProcess()
+	if proc == nil || proc.Base == nil || proc.Mp() == nil {
+		return empty, false
+	}
+	th := tcc.GetTxnHandler()
+	storage := th.GetStorage()
+	if wrapped, ok := storage.(*engine.EntireEngine); ok {
+		storage = wrapped.Engine
+	}
+	observer, ok := storage.(interface {
+		SamplePointIndexMatches(context.Context, TxnOperator, uint64, uint64, int, [][]engine.IndexPointKey, *mpool.MPool) ([engine.MaxPointSampleCandidates]int, bool)
+	})
+	if !ok {
+		return empty, false
+	}
+	return observer.SamplePointIndexMatches(tcc.GetContext(), th.GetTxn(), db, table, rows, candidates, proc.Mp())
+}
+
+// BoundEqualityRows only uses metadata already present on the planning CN.
+func (tcc *TxnCompilerContext) BoundEqualityRows(table *plan.TableDef, column *plan.ColDef, value []byte, valueType types.Type) (candidates, total uint64) {
+	th := tcc.GetTxnHandler()
+	storage := th.GetStorage()
+	if wrapped, ok := storage.(*engine.EntireEngine); ok {
+		storage = wrapped.Engine
+	}
+	observer, ok := storage.(interface {
+		BoundEqualityRows(context.Context, TxnOperator, *plan.TableDef, *plan.ColDef, []byte, types.Type) (candidates, total uint64)
+	})
+	if !ok {
+		return 0, 0
+	}
+	return observer.BoundEqualityRows(tcc.GetContext(), th.GetTxn(), table, column, value, valueType)
 }

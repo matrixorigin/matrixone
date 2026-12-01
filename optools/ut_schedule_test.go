@@ -87,8 +87,17 @@ const scheduleFixturePID = `function fixture_self_pid() {
 
 func scheduleHarnessWithMockTransform(t *testing.T, script, mock string, transform func(string) string, variables ...string) ([]byte, error) {
 	t.Helper()
+	return scheduleHarnessWithMockTimeout(t, 15*time.Second, script, mock, transform, variables...)
+}
+
+func scheduleHarnessWithMockTimeout(t *testing.T, timeout time.Duration, script, mock string, transform func(string) string, variables ...string) ([]byte, error) {
+	t.Helper()
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Fatal(err)
+	}
 	script = scheduleFixturePID + script
-	mock = strings.Replace(mock, "#!/bin/bash\n", "#!/bin/bash\n"+scheduleFixturePID, 1)
+	mock = strings.Replace(mock, "#!/bin/bash\n", "#!"+bash+"\n"+scheduleFixturePID, 1)
 	root := t.TempDir()
 	dir := filepath.Join(root, "optools")
 	if err := os.MkdirAll(dir, 0755); err != nil {
@@ -118,9 +127,30 @@ func scheduleHarnessWithMockTransform(t *testing.T, script, mock string, transfo
 	if err := os.WriteFile(filepath.Join(dir, "go"), []byte(mock), 0755); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	// The scheduler fixture has no repository package tree, so it cannot run
+	// the real dependency bootstrap. Simulate only the already-prepared
+	// pyarrow probe and pass every other Python invocation to the host
+	// interpreter so the existing report/heartbeat helpers keep their coverage.
+	python3, err := exec.LookPath("python3")
+	if err != nil {
+		python3 = ""
+	}
+	pythonStub := `#!/bin/bash
+if [[ "$#" == 2 && "$1" == -c && "$2" == "import pyarrow" ]]; then
+  exit 0
+fi
+if [[ -n "${MATRIXONE_TEST_REAL_PYTHON3:-}" ]]; then
+  exec "${MATRIXONE_TEST_REAL_PYTHON3}" "$@"
+fi
+echo "python3 is unavailable in the scheduler harness" >&2
+exit 127
+`
+	if err := os.WriteFile(filepath.Join(dir, "python3"), []byte(pythonStub), 0755); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "bash", "-c", script)
+	cmd := exec.CommandContext(ctx, bash, "-c", script)
 	cmd.Dir = dir
 	// Start each fixture from the runner's defaults and its own explicit overrides.
 	for _, value := range os.Environ() {
@@ -135,6 +165,9 @@ func scheduleHarnessWithMockTransform(t *testing.T, script, mock string, transfo
 		cmd.Env = append(cmd.Env, value)
 	}
 	cmd.Env = append(cmd.Env, "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "UT_WORKDIR="+root, "CASE_DIR="+root, "UT_LINK_PARALLEL=0", "GOFLAGS=")
+	if python3 != "" {
+		cmd.Env = append(cmd.Env, "MATRIXONE_TEST_REAL_PYTHON3="+python3)
+	}
 	cmd.Env = append(cmd.Env, variables...)
 	out, err, diagnostic := runScheduleHarnessCommand(ctx, cmd, root)
 	if diagnostic != "" {
@@ -144,6 +177,61 @@ func scheduleHarnessWithMockTransform(t *testing.T, script, mock string, transfo
 		t.Fatalf("runner harness timed out: %v\n%s\n%s", err, out, diagnostic)
 	}
 	return out, err
+}
+
+func TestRunUTPreservesInheritedLibraryPath(t *testing.T) {
+	for _, inherited := range []string{"", "/toolcache/python/lib"} {
+		name := "empty"
+		if inherited != "" {
+			name = "prepared-python"
+		}
+		t.Run(name, func(t *testing.T) {
+			script := `inherited="$LD_LIBRARY_PATH"
+source ./run_ut.sh UT
+expected="$BUILD_WKSP/thirdparties/install/lib:$BUILD_WKSP/cgo${inherited:+:$inherited}"
+actual=$(bash -c 'printf "%s" "$LD_LIBRARY_PATH"')
+if [[ "$actual" != "$expected" ]]; then
+    printf 'child library path: got %s, want %s\n' "$actual" "$expected"
+    exit 1
+fi
+`
+			if out, err := scheduleHarnessWithMock(t, script, "", "LD_LIBRARY_PATH="+inherited); err != nil {
+				t.Fatalf("inherited library path: %v\n%s", err, out)
+			}
+		})
+	}
+}
+
+func TestRunUTPreparesPythonDependenciesForWorkerShards(t *testing.T) {
+	for _, tc := range []struct {
+		shard string
+		want  string
+	}{
+		{"all", "1"}, {"light", "1"}, {"embedded", "1"}, {"issues", "0"}, {"heavy-plan", "0"},
+	} {
+		t.Run(tc.shard, func(t *testing.T) {
+			script := `source ./run_ut.sh UT
+UT_SHARD="$SHARD"
+prepared=0
+function logger() { :; }
+function prepare_python_udf_dependencies() { (( prepared += 1 )); return 0; }
+function go() {
+ if [[ "$*" == "clean -testcache" ]]; then
+  [[ "$prepared" == "$WANT_PREPARE" ]] || exit 90
+  printf 'python preparation checked\n'
+  exit 0
+ fi
+ exit 91
+}
+run_tests
+exit 92`
+			out, err := scheduleHarnessWithMock(t, script, "#!/bin/bash\nexit 93\n",
+				"SHARD="+tc.shard, "WANT_PREPARE="+tc.want)
+			if err != nil || !strings.Contains(string(out), "python preparation checked") {
+				t.Fatalf("shard %s did not reach the cache boundary with expected Python setup: %v\n%s", tc.shard, err, out)
+			}
+		})
+	}
 }
 
 func TestMakeUTProcessPoolConfiguration(t *testing.T) {
@@ -165,6 +253,10 @@ func TestMakeUTProcessPoolConfiguration(t *testing.T) {
 	ciParallel := workflow.Jobs["matrixone-ci"].With.Parallel
 	if ciParallel <= 0 {
 		t.Fatal("CI workflow must supply a positive UT parallel budget")
+	}
+	ciPlanParallel := "1"
+	if ciParallel == 8 {
+		ciPlanParallel = "2"
 	}
 
 	// CI uses a detached, untagged shallow checkout. Reproduce its real Git
@@ -203,8 +295,13 @@ func TestMakeUTProcessPoolConfiguration(t *testing.T) {
 		{name: "embedded-batches-rollback", args: []string{"UT_EMBEDDED_BATCHES=1"}, want: "8 2 2 0", embeddedBatches: "1", accepted: true},
 		{name: "embedded-batches-invalid", args: []string{"UT_EMBEDDED_BATCHES=8"}, want: "8 2 2 0", embeddedBatches: "8", validationError: "UT_EMBEDDED_BATCHES must be"},
 		{name: "bounded-issues-default", want: "8 2 2 0", accepted: true},
-		{name: "ci-issues-budget", args: []string{"UT_PARALLEL=" + strconv.Itoa(ciParallel)}, want: "8 4 4 0", accepted: true},
-		{name: "eight-core-linux-default", args: []string{"UT_PARALLEL=8"}, want: "8 4 4 0", accepted: true},
+		{name: "ci-issues-budget", args: []string{"UT_PARALLEL=" + strconv.Itoa(ciParallel)}, want: "8 4 4 0", planParallel: ciPlanParallel, accepted: true},
+		{name: "eight-core-linux-default", args: []string{"UT_PARALLEL=8"}, want: "8 4 4 0", planParallel: "2", accepted: true},
+		{name: "eight-core-one-heavy-slot", args: []string{"UT_PARALLEL=8", "HEAVY_RACE_PARALLEL=1"}, want: "8 4 4 0", planParallel: "1", accepted: true},
+		{name: "eight-core-explicit-plan-overrides-heavy-slot", args: []string{"UT_PARALLEL=8", "HEAVY_RACE_PARALLEL=1", "PLAN_RACE_PARALLEL=2"}, want: "8 4 4 0", planParallel: "2", accepted: true},
+		{name: "eight-core-one-plan-shard", args: []string{"UT_PARALLEL=8", "PLAN_RACE_SHARDS=1"}, want: "8 4 4 0", planParallel: "1", accepted: true},
+		{name: "eight-core-explicit-plan-overrides-shard", args: []string{"UT_PARALLEL=8", "PLAN_RACE_SHARDS=1", "PLAN_RACE_PARALLEL=2"}, want: "8 4 4 0", planParallel: "2", accepted: true},
+		{name: "nine-core-linux-unmeasured", args: []string{"UT_PARALLEL=9"}, want: "8 4 4 0", accepted: true},
 		{name: "seven-core-linux-default", args: []string{"UT_PARALLEL=7"}, want: "8 2 2 0", accepted: true},
 		{name: "eight-core-darwin-default", args: []string{"UNAME_S=darwin", "UT_PARALLEL=8"}, want: "8 2 2 0", accepted: true},
 		{name: "explicit-three-issues-workers", args: []string{"UT_ISSUES_BATCH_PARALLEL=3"}, want: "8 3 2 0", accepted: true},
@@ -226,6 +323,7 @@ func TestMakeUTProcessPoolConfiguration(t *testing.T) {
 		{name: "issues-parallel-overflow", args: []string{"UT_ISSUES_BATCH_PARALLEL=18446744073709551618"}, want: "8 18446744073709551618 1 1", validationError: "UT_ISSUES_BATCH_PARALLEL must be"},
 		{name: "embedded-parallel-overflow", args: []string{"UT_EMBEDDED_PACKAGE_PARALLEL=18446744073709551618"}, want: "8 2 18446744073709551618 0", validationError: "UT_EMBEDDED_PACKAGE_PARALLEL must be"},
 		{name: "explicit-plan-two-worker-opt-in", args: []string{"UT_PARALLEL=8", "PLAN_RACE_PARALLEL=2"}, want: "8 4 4 0", planParallel: "2", accepted: true},
+		{name: "explicit-plan-serial-rollback", args: []string{"UT_PARALLEL=8", "PLAN_RACE_PARALLEL=1"}, want: "8 4 4 0", planParallel: "1", accepted: true},
 		{name: "explicit-plan-two-on-small-budget", args: []string{"UT_PARALLEL=7", "PLAN_RACE_PARALLEL=2"}, want: "8 2 2 0", planParallel: "2", accepted: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -245,7 +343,7 @@ func TestMakeUTProcessPoolConfiguration(t *testing.T) {
 			for _, value := range append(os.Environ(), "UT_PARALLEL=8") {
 				key, _, _ := strings.Cut(value, "=")
 				switch key {
-				case "UT_PARALLEL", "UT_EMBEDDED_BATCHES", "UT_ISSUES_BATCHES", "UT_ISSUES_BATCH_PARALLEL", "UT_EMBEDDED_PACKAGE_PARALLEL", "UT_PREBUILD_EMBEDDED", "PLAN_RACE_PARALLEL", "MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES", "GIT_DIR", "GIT_WORK_TREE":
+				case "UT_PARALLEL", "UT_EMBEDDED_BATCHES", "UT_ISSUES_BATCHES", "UT_ISSUES_BATCH_PARALLEL", "UT_EMBEDDED_PACKAGE_PARALLEL", "UT_PREBUILD_EMBEDDED", "HEAVY_RACE_PARALLEL", "PLAN_RACE_PARALLEL", "PLAN_RACE_SHARDS", "MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES", "GIT_DIR", "GIT_WORK_TREE":
 					continue
 				}
 				cmd.Env = append(cmd.Env, value)
@@ -262,6 +360,8 @@ func TestMakeUTProcessPoolConfiguration(t *testing.T) {
 			}
 			values := strings.Fields(string(out))
 			script := `source ./run_ut.sh UT
+# These cases do not override shards: each requested process gets one generation.
+[[ "$PLAN_RACE_SHARDS" == "$PLAN_RACE_PARALLEL" ]] || exit 93
 function logger() { printf '%s\n' "$*" >> "$CASE_DIR/validation-log"; }
 # Stop at the existing post-validation boundary, before cache/native work.
 function mark_ut_stage() {
@@ -415,32 +515,42 @@ printf 'scope=%s limit=%s complete=%s events_hierarchical=%s boundaries=%s\n' "$
 
 func TestHeavyPlanSchedulesEngineBeforeResourceWave(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct{ name, budget, global, overlap, planParallel, engine, heavy, plan, expected, engineShards string }{
-		{"default-safe", "", "8", "1", "1", "0", "0", "0", "0", "6"},
-		{"global-one", "", "1", "1", "1", "0", "0", "0", "0", "1"},
-		{"global-two", "", "2", "1", "1", "0", "0", "0", "0", "2"},
-		{"global-three", "", "3", "1", "1", "0", "0", "0", "0", "3"},
-		{"global-six", "", "6", "1", "1", "0", "0", "0", "0", "6"},
-		{"global-caps-explicit", "4", "2", "1", "1", "0", "0", "0", "0", "2"},
-		{"explicit-three", "3", "8", "", "1", "0", "0", "0", "0", "3"},
-		{"overlap", "3", "8", "1", "1", "0", "0", "0", "0", "3"},
-		{"plan-two-slots", "3", "8", "1", "2", "0", "0", "0", "0", "3"},
-		{"engine-failure", "3", "8", "1", "1", "7", "0", "0", "1", "3"},
-		{"heavy-failure", "3", "8", "1", "1", "0", "8", "0", "1", "3"},
-		{"plan-failure", "3", "8", "1", "1", "0", "0", "9", "1", "3"},
-		{"plan-undrained", "3", "8", "1", "1", "0", "0", "125", "1", "3"},
-		{"plan-undrained-sequential", "3", "8", "0", "1", "0", "0", "125", "1", "3"},
-		{"engine-undrained", "3", "8", "1", "1", "125", "0", "0", "1", "3"},
-		{"sequential-baseline", "3", "8", "0", "1", "0", "0", "0", "0", "3"},
-		{"one-slot", "1", "8", "1", "1", "0", "0", "0", "0", "1"},
-		{"two-slots", "2", "8", "1", "1", "0", "0", "0", "0", "2"},
-		{"one-budget-two-plan-slots", "1", "8", "1", "2", "0", "0", "0", "0", "1"},
+	for _, tc := range []struct{ name, budget, global, overlap, planParallel, engine, heavy, plan, expected, engineShards, osPrefix, planShards, defaultBudget string }{
+		{"default-safe", "", "8", "1", "1", "0", "0", "0", "0", "6", "linux", "1", "3"},
+		{"global-one", "", "1", "1", "1", "0", "0", "0", "0", "1", "linux", "1", "3"},
+		{"global-two", "", "2", "1", "1", "0", "0", "0", "0", "2", "linux", "1", "3"},
+		{"global-three", "", "3", "1", "1", "0", "0", "0", "0", "3", "linux", "1", "3"},
+		{"global-six", "", "6", "1", "1", "0", "0", "0", "0", "6", "linux", "1", "3"},
+		{"global-caps-explicit", "4", "2", "1", "1", "0", "0", "0", "0", "2", "linux", "1", "3"},
+		{"explicit-three", "3", "8", "", "1", "0", "0", "0", "0", "3", "linux", "1", "3"},
+		{"overlap", "3", "8", "1", "1", "0", "0", "0", "0", "3", "linux", "1", "3"},
+		{"plan-two-slots", "3", "8", "1", "2", "0", "0", "0", "0", "3", "linux", "2", "3"},
+		{"engine-failure", "3", "8", "1", "1", "7", "0", "0", "1", "3", "linux", "1", "3"},
+		{"heavy-failure", "3", "8", "1", "1", "0", "8", "0", "1", "3", "linux", "1", "3"},
+		{"plan-failure", "3", "8", "1", "1", "0", "0", "9", "1", "3", "linux", "1", "3"},
+		{"plan-undrained", "3", "8", "1", "1", "0", "0", "125", "1", "3", "linux", "1", "3"},
+		{"plan-undrained-sequential", "3", "8", "0", "1", "0", "0", "125", "1", "3", "linux", "1", "3"},
+		{"engine-undrained", "3", "8", "1", "1", "125", "0", "0", "1", "3", "linux", "1", "3"},
+		{"sequential-baseline", "3", "8", "0", "1", "0", "0", "0", "0", "3", "linux", "1", "3"},
+		{"one-slot", "1", "8", "1", "1", "0", "0", "0", "0", "1", "linux", "1", "3"},
+		{"two-slots", "2", "8", "1", "1", "0", "0", "0", "0", "2", "linux", "1", "3"},
+		{"one-budget-two-plan-slots", "1", "8", "1", "2", "0", "0", "0", "0", "1", "linux", "2", "3"},
+		{"default-linux-two-plan-slots", "", "8", "1", "2", "0", "0", "0", "0", "6", "linux", "2", "4"},
+		{"default-darwin-two-plan-slots", "", "8", "1", "2", "0", "0", "0", "0", "6", "darwin", "2", "3"},
+		{"default-other-plan-generations", "", "8", "1", "2", "0", "0", "0", "0", "6", "linux", "4", "3"},
+		{"default-sequential-two-plan-slots", "", "8", "0", "2", "0", "0", "0", "0", "6", "linux", "2", "3"},
+		{"explicit-four-two-plan-slots", "4", "8", "1", "2", "0", "0", "0", "0", "4", "linux", "2", "4"},
+		{"profile-engine-failure", "", "8", "1", "2", "7", "0", "0", "1", "6", "linux", "2", "4"},
+		{"profile-heavy-failure", "", "8", "1", "2", "0", "8", "0", "1", "6", "linux", "2", "4"},
+		{"profile-plan-failure", "", "8", "1", "2", "0", "0", "9", "1", "6", "linux", "2", "4"},
+		{"profile-plan-undrained", "", "8", "1", "2", "0", "0", "125", "1", "6", "linux", "2", "4"},
+		{"profile-engine-undrained", "", "8", "1", "2", "125", "0", "0", "1", "6", "linux", "2", "4"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			expectedOverlap := "0"
 			effectiveBudget := tc.budget
 			if effectiveBudget == "" {
-				effectiveBudget = "3"
+				effectiveBudget = tc.defaultBudget
 			}
 			budget, err := strconv.Atoi(effectiveBudget)
 			if err != nil {
@@ -454,6 +564,7 @@ func TestHeavyPlanSchedulesEngineBeforeResourceWave(t *testing.T) {
 				expectedOverlap = "1"
 			}
 			script := `source ./run_ut.sh UT
+OSTYPE_PREFIX="${UT_TEST_OS_PREFIX}"
 trap handle_ut_termination TERM
 function logger() { :; }
 function report_cgroup_memory_usage() {
@@ -471,6 +582,7 @@ UT_SHARD=heavy-plan
 function list_embedded_cluster_test_packages() { echo example/embed; }
 function go() {
  if [[ "$1" == clean ]]; then return 0; fi
+ if [[ "$*" == "env GOFLAGS" ]]; then return 0; fi
  shift 2
  if [[ "$1" == ./... ]]; then
   printf '%s\n' example/embed github.com/matrixorigin/matrixone/pkg/{sql/plan,vm/engine/test,vectorindex/hnsw,tests/issues,backup,fileservice,sql/plan/function,vm/engine/tae/db/test}
@@ -535,7 +647,7 @@ printf '\nREPORT\n'
 			if expectedHeavyParallel == "" {
 				expectedHeavyParallel = "3"
 			}
-			out, err := scheduleHarnessWithDefaultMockTransform(t, script, transform, "UT_PARALLEL="+tc.global, "HEAVY_RACE_PARALLEL="+tc.budget, "UT_OVERLAP_PLAN="+tc.overlap, "PLAN_RACE_PARALLEL="+tc.planParallel, "ENGINE_STATUS="+tc.engine, "HEAVY_STATUS="+tc.heavy, "PLAN_STATUS="+tc.plan, "EXPECTED_STATUS="+tc.expected, "EXPECT_OVERLAP="+expectedOverlap, "EXPECT_ENGINE_BEFORE_HEAVY=1", "EXPECTED_ENGINE_SHARDS="+tc.engineShards, "EXPECTED_PLAN_PARALLEL="+tc.planParallel, "EXPECTED_HEAVY_PARALLEL="+expectedHeavyParallel)
+			out, err := scheduleHarnessWithDefaultMockTransform(t, script, transform, "UT_PARALLEL="+tc.global, "UT_TEST_OS_PREFIX="+tc.osPrefix, "PLAN_RACE_SHARDS="+tc.planShards, "HEAVY_RACE_PARALLEL="+tc.budget, "UT_OVERLAP_PLAN="+tc.overlap, "PLAN_RACE_PARALLEL="+tc.planParallel, "ENGINE_STATUS="+tc.engine, "HEAVY_STATUS="+tc.heavy, "PLAN_STATUS="+tc.plan, "EXPECTED_STATUS="+tc.expected, "EXPECT_OVERLAP="+expectedOverlap, "EXPECT_ENGINE_BEFORE_HEAVY=1", "EXPECTED_ENGINE_SHARDS="+tc.engineShards, "EXPECTED_PLAN_PARALLEL="+tc.planParallel, "EXPECTED_HEAVY_PARALLEL="+expectedHeavyParallel)
 			if tc.plan == "125" || tc.engine == "125" {
 				exit, ok := err.(*exec.ExitError)
 				if !ok || exit.ExitCode() != 125 {
@@ -548,6 +660,9 @@ printf '\nREPORT\n'
 			}
 			if err != nil {
 				t.Fatalf("schedule: %v\n%s", err, out)
+			}
+			if !strings.Contains(string(out), "#  HEAVY/PLAN UT:   "+effectiveBudget+" total package slots\n") {
+				t.Fatalf("displayed heavy budget differs from dispatch: %s", out)
 			}
 			if !strings.HasSuffix(string(out), "REPORT\nengine\nheavy-start\nheavy-end\nplan\n") {
 				t.Fatalf("lost or duplicated report events:\n%s", out)
@@ -567,9 +682,36 @@ func withDelayedHelperCompletion(t *testing.T, script, owner, report, event stri
 	}
 	probe := "delayed_owner=" + owner + "\ndelayed_report=" + report + "\ndelayed_event=" + event + "\n" + `
 [[ "$UT_HELPER_TERM_GRACE_TICKS" == 60 ]] || exit 99
+mkfifo "$CASE_DIR/helper-cancel"
+exec 7<>"$CASE_DIR/helper-cancel"
+# Readiness follows arming. A TERM before read leaves a durable wake token;
+# a TERM during read may interrupt it. Neither path blocks inside the trap.
+function ut_test_arm_cancellation() {
+ ut_test_cancelled=0
+ trap 'trap "" TERM; ut_test_cancelled=1; printf "cancel\n" >&7' TERM
+}
+function ut_test_wait_cancellation() {
+ local token= read_status=0
+ IFS= read -r token <&7 || read_status=$?
+ if (( ut_test_cancelled != 1 || (read_status != 0 && read_status != 143) )); then
+  printf 'helper cancellation wait: status=%s token=%q cancelled=%s\n' "$read_status" "$token" "$ut_test_cancelled" >&2
+  exit 96
+ fi
+}
+function ut_test_read_completion() {
+ local phase=$1 fd=$2 expected=$3 token= read_status=0 self_pid
+ fixture_self_pid self_pid
+ printf 'pid=%s phase=%s tick=%s waiting\n' "$self_pid" "$phase" "${tick:-none}" >>"$CASE_DIR/ut-signal-trace.log"
+ IFS= read -r -t 10 token <&"$fd" || read_status=$?
+ printf 'pid=%s phase=%s tick=%s status=%s token=%q\n' "$self_pid" "$phase" "${tick:-none}" "$read_status" "$token" >>"$CASE_DIR/ut-signal-trace.log"
+ if (( read_status != 0 )) || [[ "$token" != "$expected" ]]; then
+  printf 'helper completion %s: pid=%s status=%s token=%q expected=%q\n' "$phase" "$self_pid" "$read_status" "$token" "$expected" >&2
+  exit 96
+ fi
+}
 function ut_test_publish_completion() {
  printf 'held\n' >&9
- IFS= read -r -t 10 token <&8 && [[ "$token" == release ]] || exit 96
+ ut_test_read_completion release 8 release
  publish_ut_helper_completion 143 || exit 125
  printf 'published\n' >&9
 }
@@ -584,15 +726,15 @@ wait_function=${wait_function/wait_for_ut_process_group/wait_for_ut_observed_gro
 wait_function=${wait_function/"$wait_anchor"/'tick=$((tick + 1)); ut_test_grace_tick "$tick"'}
 eval "$wait_function"
 function ut_test_grace_tick() {
- local token completion="$G_WKSP/$G_TS-owner-complete.$delayed_owner"
+ local completion="$G_WKSP/$G_TS-owner-complete.$delayed_owner"
  if (( $1 == 1 )); then
-  IFS= read -r -t 10 token <&9 && [[ "$token" == held ]] || exit 96
+  ut_test_read_completion held 9 held
   [[ -f "$completion" && ! -s "$completion" && -s "${!delayed_report}" ]] || exit 97
   if [[ -f "$UT_REPORT" ]] && grep -q "^$delayed_event" "$UT_REPORT"; then exit 97; fi
  fi
  if (( $1 == 5 )); then
   printf 'release\n' >&8
-  IFS= read -r -t 10 token <&9 && [[ "$token" == published ]] || exit 96
+  ut_test_read_completion published 9 published
   [[ "$(<"$completion")" == 143 ]] || exit 97
  fi
 }
@@ -619,15 +761,19 @@ mkfifo "$CASE_DIR/engine-ready" "$CASE_DIR/engine-hold"
 exec 8<>"$CASE_DIR/engine-hold"
 exec 9<>"$CASE_DIR/engine-ready"
 function run_engine_race_shards() {
-	trap 'if grep -q "^engine$" "$UT_REPORT"; then touch "$CASE_DIR/report-consumed-early"; fi; touch "$CASE_DIR/engine-stopped"; ut_test_publish_completion; exit 143' TERM
+	ut_test_arm_cancellation
 	printf 'engine\n' > "$ENGINE_RACE_REPORT"
 	touch "$CASE_DIR/engine-started"
 	printf 'ready\n' >&9
-	read -r _ <&8
+	ut_test_wait_cancellation
+	if grep -q "^engine$" "$UT_REPORT"; then touch "$CASE_DIR/report-consumed-early"; fi
+	touch "$CASE_DIR/engine-stopped"
+	ut_test_publish_completion
+	exit 143
 }
 cleanup() {
 	status=$?
-	exec 8>&- 9>&-
+	exec 7>&- 8>&- 9>&-
 	[[ -e "$CASE_DIR/engine-started" && -e "$CASE_DIR/engine-stopped" ]] || status=90
 	[[ ! -e "$CASE_DIR/report-consumed-early" ]] || status=91
 	[[ -f "$UT_REPORT" ]] || status=92
@@ -808,17 +954,19 @@ func TestRaceBinaryBuildPolicyAndFailure(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			script := `source ./run_ut.sh UT
+configure_race_test_flags || exit $?
 ENGINE_RACE_REPORT="$CASE_DIR/engine-report"
 ENGINE_RACE_TEST_BINARY="$CASE_DIR/engine.test"
 ` + tc.command
 			mock := `#!/bin/bash
 if [[ "$1" == version ]]; then exit 0; fi
+if [[ "$*" == "env GOFLAGS" ]]; then exit 0; fi
 if [[ "$1" == list ]]; then
     printf '%s\t%s\n' "$CASE_DIR" example/package
     exit 0
 fi
 if [[ "$1" == test ]]; then
-    for flag in -ldflags=-w -race -short -c -mod=readonly -vet=off; do
+    for flag in -ldflags=-w -gcflags=all=-dwarf=false -race -short -c -mod=readonly -vet=off; do
         [[ " $* " == *" $flag "* ]] || exit 98
     done
     [[ " $* " == *' -tags matrixone_test '* && " $* " == *' -p 1 '* ]] || exit 99
@@ -831,6 +979,51 @@ exit 97
 			exit, ok := err.(*exec.ExitError)
 			if !ok || exit.ExitCode() != 42 || !strings.Contains(string(out), "COMPILE_POLICY_VERIFIED") {
 				t.Fatalf("compile policy/failure propagation: %v\n%s", err, out)
+			}
+		})
+	}
+}
+
+func TestRaceCompilerFlagOverrides(t *testing.T) {
+	t.Parallel()
+	const script = `source ./run_ut.sh UT
+configure_race_test_flags || exit $?
+printf 'selected %s\n' "${GO_RACE_TEST_FLAGS[@]}"
+`
+	const mock = `#!/bin/bash
+case "$*" in
+    version) exit 0 ;;
+    'env GOFLAGS') printf '%s\n' "$EFFECTIVE_GOFLAGS"; exit "$GO_ENV_STATUS" ;;
+    *) exit 97 ;;
+esac
+`
+	for _, tc := range []struct {
+		name, compileDwarf, goFlags, goEnvStatus string
+		wantCompact, wantError                   bool
+	}{
+		{name: "default", compileDwarf: "0", goEnvStatus: "0", wantCompact: true},
+		{name: "classic", compileDwarf: "1", goEnvStatus: "97"},
+		{name: "caller-compiler-flags", compileDwarf: "0", goFlags: "-gcflags=all=-N", goEnvStatus: "0"},
+		{name: "unrelated-flags", compileDwarf: "0", goFlags: "-modcacherw -p=4", goEnvStatus: "0", wantCompact: true},
+		{name: "quoted-unrelated-flags", compileDwarf: "0", goFlags: `'-ldflags=-X "main.value= -gcflags=all=-N"'`, goEnvStatus: "0", wantCompact: true},
+		{name: "quoted-package-override", compileDwarf: "0", goFlags: "-modcacherw\t\"--gcflags=example/pkg=-N -l\"", goEnvStatus: "0"},
+		{name: "empty-compiler-override", compileDwarf: "0", goFlags: "-modcacherw --gcflags=", goEnvStatus: "0"},
+		{name: "override-after-non-utf8-flag", compileDwarf: "0", goFlags: "-ldflags=-X=main.value=\xff -gcflags=-N", goEnvStatus: "0"},
+		{name: "invalid-profile", compileDwarf: "unexpected", goEnvStatus: "0", wantError: true},
+		{name: "go-env-failure", compileDwarf: "0", goEnvStatus: "97", wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := scheduleHarnessWithMock(t, script, mock, "UT_RACE_COMPILE_DWARF="+tc.compileDwarf,
+				"EFFECTIVE_GOFLAGS="+tc.goFlags, "GO_ENV_STATUS="+tc.goEnvStatus)
+			if (err != nil) != tc.wantError {
+				t.Fatalf("compiler flag selection: %v\n%s", err, out)
+			}
+			if tc.wantError {
+				return
+			}
+			if !strings.Contains(string(out), "selected -race\n") ||
+				(strings.Contains(string(out), "selected -gcflags=all=-dwarf=false\n") != tc.wantCompact) {
+				t.Fatalf("unexpected compiler flags:\n%s", out)
 			}
 		})
 	}
@@ -1006,6 +1199,7 @@ function logger() { :; }
 trap handle_ut_termination TERM
 function check_cancellation() {
  status=$?
+ exec 7>&-
  if [[ "$status" == 143 ]]; then
   [[ -z "$CURRENT_UT_PID$PLAN_RACE_JOB_PID" ]] || status=94
   if ut_process_group_alive "$writer_pid" || ut_process_group_alive "$plan_pid"; then status=95; fi
@@ -1027,10 +1221,13 @@ start_ut_command heavy 'heavy writer' bash -c '
 '
 writer_pid=$CURRENT_UT_PID
 function run_plan_race_shards() {
- trap 'printf "plan-stopped\n" >> "$PLAN_RACE_REPORT"; ut_test_publish_completion; exit 143' TERM
+ ut_test_arm_cancellation
  printf 'plan-start\n' > "$PLAN_RACE_REPORT"
  printf 'plan\n' >&9
- IFS= read -r _ <&8
+ ut_test_wait_cancellation
+ printf 'plan-stopped\n' >> "$PLAN_RACE_REPORT"
+ ut_test_publish_completion
+ exit 143
 }
 start_plan_race example/plan
 plan_pid=$PLAN_RACE_JOB_PID
@@ -1053,13 +1250,20 @@ kill -TERM "$$"
 func TestCancellationReportsCompletedSlowCases(t *testing.T) {
 	t.Parallel()
 	script := `source ./run_ut.sh UT
-function logger() { printf "%s\n" "$2"; }
+function logger() { printf "%s\n" "$2"; echo called >> "$CASE_DIR/logger-calls"; }
 UT_REPORT="$CASE_DIR/report.json"
 UT_DIAGNOSTIC_DIR="$CASE_DIR/diagnostics"
 mkdir -p "$UT_DIAGNOSTIC_DIR"
 cat > "$UT_REPORT" <<'EOF'
 {"Time":"2026-09-10T01:00:01Z","Action":"run","Package":"example/slow","Test":"TestSlow"}
 {"Time":"2026-09-10T01:00:04Z","Action":"pass","Package":"example/slow","Test":"TestSlow","Elapsed":3.5}
+EOF
+for ((i=0; i<200; i++)); do
+ printf '%s\n' '{"Action":"output","Package":"example/fast","Test":"TestFailed","Output":"detail line\n"}' >> "$UT_REPORT"
+done
+cat >> "$UT_REPORT" <<'EOF'
+{"Time":"2026-09-10T01:00:04Z","Action":"output","Package":"example/fast","Test":"TestFailed","Output":"assertion: unexpected result\n"}
+{"Time":"2026-09-10T01:00:04Z","Action":"fail","Package":"example/fast","Test":"TestFailed","Elapsed":0.01}
 {"Time":"2026-09-10T01:00:05Z","Action":"run","Package":"example/slow","Test":"TestBlocked"}
 EOF
 trap handle_ut_termination TERM
@@ -1072,6 +1276,9 @@ set -e
 [[ -s "$UT_DIAGNOSTIC_DIR/ut-report.json" ]] || exit 92
 [[ -s "$UT_DIAGNOSTIC_DIR/ut-checkpoint.log" ]] || exit 93
 grep -q 'TestSlow' "$UT_DIAGNOSTIC_DIR/top.txt"
+grep -q 'TestFailed' "$UT_DIAGNOSTIC_DIR/top.txt"
+grep -q 'assertion: unexpected result' "$UT_DIAGNOSTIC_DIR/top.txt"
+[[ $(wc -l < "$CASE_DIR/logger-calls" | tr -d ' ') -lt 50 ]] || exit 94
 `
 	out, err := scheduleHarnessWithMock(t, script, `#!/bin/bash
 if [[ "$1" == version ]]; then exit 0; fi
@@ -1079,6 +1286,127 @@ exit 0
 `)
 	if err != nil {
 		t.Fatalf("cancellation diagnostics: %v\n%s", err, out)
+	}
+}
+
+func TestCancellationSummarizesUnmergedFailureReports(t *testing.T) {
+	for _, mode := range []string{"joined", "prebuilt", "empty-main", "light", "engine", "plan", "prebuilt-symlink", "prebuilt-nonnumeric", "midpoint"} {
+		t.Run(mode, func(t *testing.T) {
+			script := `source ./run_ut.sh UT
+UT_DIAGNOSTIC_DIR="$CASE_DIR/diagnostics"
+UT_REPORT="$CASE_DIR/main-report"
+: > "$UT_REPORT"
+if [[ "$MODE" != empty-main ]]; then
+ printf '%s\n' '{"Action":"pass","Package":"example/main","Elapsed":3}' > "$UT_REPORT"
+fi
+report="$CASE_DIR/helper-report"
+cat > "$report.00" <<'EOF'
+{"Action":"start","Package":"example/issues"}
+{"Action":"run","Package":"example/issues","Test":"TestShardFailure"}
+{"Action":"output","Package":"example/issues","Test":"TestShardFailure","Output":"shard assertion\n"}
+{"Action":"fail","Package":"example/issues","Test":"TestShardFailure","Elapsed":0.01}
+{"Action":"fail","Package":"example/issues","Elapsed":0.1}
+EOF
+printf '%s' '{"Action":"fail","Package":"example/issues","Test":"TestIncomplete","Elapsed":1}' > "$report.01"
+case "$MODE" in
+ prebuilt-symlink|prebuilt-nonnumeric)
+  mv "$report.00" "$report"; rm "$report.01"
+  printf '%s\n' '{"Action":"fail","Package":"example/issues","Test":"TestIneligible"}' > "$CASE_DIR/other"
+  if [[ "$MODE" == prebuilt-symlink ]]; then
+   ln -s "$CASE_DIR/other" "$report.00"
+  else
+   cp "$CASE_DIR/other" "$report.other"
+  fi
+  PREBUILT_RACE_REPORT="$report"; CLUSTER_PREBUILD_DRAIN_FAILED=1 ;;
+ joined) PREBUILT_RACE_REPORT="$report" ;;
+ midpoint)
+  python3 - "$report.00" "${UT_MIDPOINT_FILL_MIB:-9}" <<'PYFIXTURE'
+import pathlib, sys
+report = pathlib.Path(sys.argv[1])
+terminal = report.read_bytes()
+line = b'{"Action":"run","Package":"example/noise","Test":"TestNoise"}\n'
+# Other tests can emit output between an assertion and its terminal event.
+terminal = terminal.replace(
+    b'{"Action":"fail","Package":"example/issues","Test":"TestShardFailure"',
+    line * 100 + b'{"Action":"output","Package":"example/noise","n":' + b'9' * 5000 + b'}\n' +
+    b'{"Action":"fail","Package":"example/issues","Test":"TestShardFailure"',
+    1,
+)
+block = line * ((1024 * 1024 + len(line) - 1) // len(line))
+with report.open("wb") as stream:
+    for group in range(2):
+        for _ in range(int(sys.argv[2])):
+            stream.write(block)
+        if not group:
+            stream.write(terminal)
+PYFIXTURE
+  PREBUILT_RACE_REPORT="$report"; CURRENT_UT_DRAIN_FAILED=1 ;;
+ prebuilt|empty-main) PREBUILT_RACE_REPORT="$report"; CURRENT_UT_DRAIN_FAILED=1 ;;
+ light) LIGHT_RACE_REPORT="$report.00"; LIGHT_RACE_DRAIN_FAILED=1 ;;
+ engine) ENGINE_RACE_REPORT="$report"; ENGINE_RACE_DRAIN_FAILED=1; cp "$report.00" "$report"; : > "$report.ready" ;;
+ plan) PLAN_RACE_REPORT="$report"; PLAN_RACE_DRAIN_FAILED=1; printf 'partial base\n' > "$report" ;;
+esac
+set +e
+( trap handle_ut_termination TERM; fixture_self_pid pid; kill -TERM "$pid"; exit 89 )
+status=$?
+set -e
+if [[ "$MODE" == joined ]]; then
+ [[ "$status" == 143 ]] || exit 90
+ grep -q TestShardFailure "$UT_DIAGNOSTIC_DIR/ut-report.json" || exit 91
+else
+ [[ "$status" == 125 ]] || exit 92
+ ! grep -q TestShardFailure "$UT_DIAGNOSTIC_DIR/ut-report.json" || exit 93
+ if [[ "$MODE" == prebuilt-* ]]; then
+  [[ "$report" -ef "$UT_DIAGNOSTIC_DIR/live-prebuilt-$G_TS/live.base.jsonl" ]] || exit 94
+  ! grep -q TestIneligible "$UT_DIAGNOSTIC_DIR/top.txt" || exit 98
+ else
+  [[ -f "$report.00" ]] || exit 94
+ fi
+fi
+[[ $(grep -c 'action=fail package="example/issues" test="TestShardFailure"' "$UT_DIAGNOSTIC_DIR/top.txt") == 1 ]] || exit 95
+grep -A 1 'action=fail package="example/issues" test="TestShardFailure"' "$UT_DIAGNOSTIC_DIR/top.txt" |
+ grep -q '^\[failed_ut_output\] shard assertion' || exit 96
+if [[ "$MODE" != joined ]]; then
+ ! grep -q TestIncomplete "$UT_DIAGNOSTIC_DIR/top.txt" || exit 97
+fi
+`
+			out, err := scheduleHarnessWithMock(t, script, `#!/bin/bash
+if [[ "$1" == version ]]; then exit 0; fi
+exit 0
+`, "MODE="+mode)
+			if err != nil {
+				t.Fatalf("termination report %s: %v\n%s", mode, err, out)
+			}
+		})
+	}
+}
+
+func TestCancellationSummarizesMainWhenHelperHasNoSource(t *testing.T) {
+	for _, mode := range []string{"absent", "missing-ready-base"} {
+		t.Run(mode, func(t *testing.T) {
+			script := `source ./run_ut.sh UT
+set -u
+UT_DIAGNOSTIC_DIR="$CASE_DIR/diagnostics"
+UT_REPORT="$CASE_DIR/main-report"
+printf '%s\n' '{"Action":"fail","Package":"example/main","Test":"TestMainFailure"}' > "$UT_REPORT"
+PREBUILT_RACE_REPORT="$CASE_DIR/helper-report"
+CURRENT_UT_DRAIN_FAILED=1
+if [[ "$MODE" == missing-ready-base ]]; then : > "$PREBUILT_RACE_REPORT.ready"; fi
+set +e
+( handle_ut_termination )
+status=$?
+set -e
+[[ "$status" == 125 ]] || exit 90
+grep -q 'action=fail package="example/main" test="TestMainFailure"' "$UT_DIAGNOSTIC_DIR/top.txt" || exit 91
+`
+			out, err := scheduleHarnessWithMock(t, script, `#!/bin/bash
+if [[ "$1" == version ]]; then exit 0; fi
+exit 0
+`, "MODE="+mode)
+			if err != nil {
+				t.Fatalf("termination report %s: %v\n%s", mode, err, out)
+			}
+		})
 	}
 }
 
@@ -1112,14 +1440,12 @@ cgroup_resource_breakdown "$CASE_DIR/missing"
 func TestUTHeartbeatStopsCleanly(t *testing.T) {
 	t.Parallel()
 	script := `source ./run_ut.sh UT
-mkfifo "$CASE_DIR/heartbeat-ready"
-exec 9<> "$CASE_DIR/heartbeat-ready"
-trap 'stop_ut_heartbeat; exec 9>&-' EXIT
+mkfifo "$CASE_DIR/heartbeat-tick" "$CASE_DIR/heartbeat-waiting" || exit 90
+exec 8<> "$CASE_DIR/heartbeat-tick"
+exec 9<> "$CASE_DIR/heartbeat-waiting"
+trap 'stop_ut_heartbeat; exec 8>&- 9>&-' EXIT
 function logger() {
     printf "%s\n" "$2" >> "$CASE_DIR/ut.log"
-    if [[ "$2" == *active_cases=3* && "$2" == *TestPrivate* && "$2" == *TestShard* && "$2" == *TestBatched* ]]; then
-        printf 'ready\n' >&9
-    fi
 }
 UT_HEARTBEAT_INTERVAL=60
 start_ut_heartbeat
@@ -1131,12 +1457,30 @@ stop_ut_heartbeat
 ! kill -0 "$heartbeat_pid" 2>/dev/null || exit 90
 
 UT_HEARTBEAT_INTERVAL=1
+# Release one timer only after the reports are ready. Its next wait confirms
+# the previous iteration wrote both the log and checkpoint.
+function sleep() {
+    if [[ "$*" == 1 ]]; then
+        printf 'waiting\n' >&9
+        read -r tick <&8
+    else
+        command sleep "$@"
+    fi
+}
+function heartbeat_waiting() {
+    local state
+    read -r -t 10 state <&9 && [[ "$state" == waiting ]]
+}
+function heartbeat_tick() {
+    printf 'tick\n' >&8 && heartbeat_waiting
+}
 # Exercise the actual heartbeat formatting without exposing real process data.
 function ps() {
     [[ "$*" == '-eo pid=,ppid=,rss=,comm=' ]] || return 93
     printf '1 0 100 tiny\n2 1 200 small\n3 1 300 third\n4 1 400 fourth\n5 1 500 fifth\n6 1 600 sixth\n7 1 700 seventh\n8 1 800 eighth\n9 1 900 largest\n'
 }
 start_ut_heartbeat
+heartbeat_waiting || exit 92
 LIGHT_RACE_REPORT="$G_WKSP/${G_TS}-light-race-report.out"
 cat > "$LIGHT_RACE_REPORT" <<'EOF'
 {"Time":"2026-09-10T01:00:01Z","Action":"run","Package":"example/light","Test":"TestPrivate"}
@@ -1147,19 +1491,42 @@ EOF
 cat > "$G_WKSP/${G_TS}-embedded-batched-race-report.out.0" <<'EOF'
 {"Time":"2026-09-10T01:00:01Z","Action":"run","Package":"example/embedded","Test":"TestBatched"}
 EOF
-read -r -t 10 heartbeat_ready <&9 || exit 92
+cat > "$G_WKSP/${G_TS}-engine-race-report.out.tmp.staging" <<'EOF'
+{"Time":"2026-09-10T01:00:01Z","Action":"run","Package":"example/engine","Test":"TestStaged"}
+EOF
+cat > "$UT_REPORT" <<'EOF'
+{"Time":"2026-09-10T00:00:00Z","Action":"start","Package":"example/retired"}
+{"Time":"2026-09-10T00:00:01Z","Action":"run","Package":"example/retired","Test":"TestRetired"}
+{"Time":"2026-09-10T00:00:02Z","Action":"fail","Package":"example/retired"}
+EOF
+heartbeat_tick || exit 92
 stop_ut_heartbeat
-exec 9>&-
 [[ -z "$UT_HEARTBEAT_PID" ]] || exit 91
-grep -q 'event=heartbeat' "$UT_CHECKPOINT"
-grep -q 'active_cases=3' "$CASE_DIR/ut.log"
-grep -q 'TestPrivate' "$CASE_DIR/ut.log"
-grep -q 'TestShard' "$CASE_DIR/ut.log"
-grep -q 'TestBatched' "$CASE_DIR/ut.log"
-grep -q 'processes=9' "$CASE_DIR/ut.log"
-grep -q 'processes.top_rss=pid=9,ppid=1,rss_kib=900,comm=largest;pid=8,ppid=1,rss_kib=800,comm=eighth;' "$CASE_DIR/ut.log"
-grep -q 'pid=2,ppid=1,rss_kib=200,comm=small;' "$CASE_DIR/ut.log"
-! grep -q 'pid=1,ppid=0,rss_kib=100,comm=tiny;' "$CASE_DIR/ut.log"
+grep -q 'event=heartbeat ' "$UT_CHECKPOINT" || exit 93
+grep -q 'active_cases=3 ' "$CASE_DIR/ut.log" || exit 93
+grep -q 'TestPrivate' "$CASE_DIR/ut.log" || exit 93
+grep -q 'TestShard' "$CASE_DIR/ut.log" || exit 93
+grep -q 'TestBatched' "$CASE_DIR/ut.log" || exit 93
+! grep -qE 'active_cases=unknown|TestRetired|TestStaged' "$CASE_DIR/ut.log" || exit 94
+grep -q 'processes=9' "$CASE_DIR/ut.log" || exit 93
+grep -q 'processes.top_rss=pid=9,ppid=1,rss_kib=900,comm=largest;pid=8,ppid=1,rss_kib=800,comm=eighth;' "$CASE_DIR/ut.log" || exit 93
+grep -q 'pid=2,ppid=1,rss_kib=200,comm=small;' "$CASE_DIR/ut.log" || exit 93
+! grep -q 'pid=1,ppid=0,rss_kib=100,comm=tiny;' "$CASE_DIR/ut.log" || exit 95
+
+function python3() { return 1; }
+function awk() {
+    if [[ "$*" == *active_ut_cases.awk* ]]; then
+        touch "$CASE_DIR/rescanned"
+        return 1
+    fi
+    command awk "$@"
+}
+: > "$CASE_DIR/ut.log"
+start_ut_heartbeat
+heartbeat_waiting && heartbeat_tick || exit 96
+stop_ut_heartbeat
+exec 8>&- 9>&-
+grep -q 'active_cases=unknown active=unclassified report' "$CASE_DIR/ut.log" && [[ ! -e "$CASE_DIR/rescanned" ]]
 `
 	mock := `#!/bin/bash
 if [[ "$1" == version ]]; then exit 0; fi
@@ -1168,6 +1535,59 @@ exit 0
 	out, err := scheduleHarnessWithMock(t, script, mock)
 	if err != nil {
 		t.Fatalf("heartbeat lifecycle: %v\n%s", err, out)
+	}
+}
+
+func TestPlanRaceReportSeparatesTornShard(t *testing.T) {
+	script := `source ./run_ut.sh UT
+PLAN_RACE_SHARDS=2
+PLAN_RACE_PARALLEL=2
+PLAN_RACE_REPORT="$CASE_DIR/plan.out"
+status=0
+run_plan_race_shards example/plan || status=$?
+[[ "$status" == 1 && -f "$PLAN_RACE_REPORT.ready" ]] || exit 90
+append_ut_report "$PLAN_RACE_REPORT" "$CASE_DIR/ready.out" || exit 91
+rm "$PLAN_RACE_REPORT.ready"
+append_ut_report "$PLAN_RACE_REPORT" "$CASE_DIR/recovered.out" || exit 92
+cmp "$CASE_DIR/ready.out" "$CASE_DIR/recovered.out" || exit 93
+python3 -B ./optools/summarize_ut_slow_cases.py "$CASE_DIR/ready.out" \
+    --active-out "$CASE_DIR/lifecycle" || exit 94
+grep -q 'unresolved UT case .*test=TestOne' "$CASE_DIR/lifecycle" || exit 95
+[[ $(wc -l < "$CASE_DIR/lifecycle") == 1 ]] || exit 96
+`
+	mock := `#!/bin/bash
+case "$1" in
+ version) exit 0 ;;
+ list) printf '%s\t%s\n' "$CASE_DIR" example/plan ;;
+ test)
+  while [[ "$1" != -o ]]; do shift; done
+  cat > "$2" <<'BINARY'
+#!/bin/bash
+printf 'TestOne\nTestTwo\n'
+BINARY
+  chmod +x "$2"
+  ;;
+ tool)
+  printf '%s\n' '{"Action":"start","Package":"example/plan"}'
+  case "$*" in
+   *TestOne*)
+    printf '%s\n' '{"Action":"run","Package":"example/plan","Test":"TestOne"}'
+    printf '%s' '{"Action":"fail","Package":"example/plan"'
+    exit 1
+    ;;
+   *TestTwo*)
+    printf '%s\n' '{"Action":"run","Package":"example/plan","Test":"TestTwo"}' \
+     '{"Action":"pass","Package":"example/plan","Test":"TestTwo"}' \
+     '{"Action":"pass","Package":"example/plan"}'
+    ;;
+   *) exit 99 ;;
+  esac
+  ;;
+ *) exit 99 ;;
+esac
+`
+	if out, err := scheduleHarnessWithMock(t, script, mock); err != nil {
+		t.Fatalf("plan report publication: %v\n%s", err, out)
 	}
 }
 

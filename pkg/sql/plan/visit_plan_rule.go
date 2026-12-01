@@ -28,7 +28,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	planfunction "github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -170,7 +169,7 @@ func (builder *QueryBuilder) recordPreparedPluginDependencies(scanNode *Node) er
 			continue
 		}
 		objRef, tableDef, err := builder.compCtx.ResolveIndexTableByRef(
-			scanNode.ObjRef, indexDef.IndexTableName, scanNode.ScanSnapshot)
+			scanNode.ObjRef, indexDef.IndexTableName, scanNode.ScanSnapshot, nil)
 		if err != nil {
 			return err
 		}
@@ -227,14 +226,6 @@ func (rule *GetParamRule) applyExpr(e *plan.Expr) (*plan.Expr, error) {
 	case *plan.Expr_P:
 		pos := int(exprImpl.P.Pos)
 		rule.params[pos] = 0
-		/*
-			if e.Typ.Id == int32(types.T_any) && e.Typ.NotNullable {
-				// is not null, use string
-				rule.mapTypes[pos] = int32(types.T_varchar)
-			} else {
-				rule.mapTypes[pos] = e.Typ.Id
-			}
-		*/
 		return e, nil
 	case *plan.Expr_List:
 		for i := range exprImpl.List.List {
@@ -473,7 +464,7 @@ type ResetParamRefRule struct {
 	// consumes these expressions positionally; rebuilding the outer function
 	// can change its assignment-cast contract even when the predicate needs a
 	// different execute-time overload.
-	preserveRoots map[*plan.Expr]struct{}
+	preserveRoots map[*plan.Expr]plan.Type
 	// specialized is set when execute-time rebinding changes the cached plan's
 	// execution semantics, including value-only rewrites whose overload and
 	// result type remain stable.
@@ -539,7 +530,7 @@ type ResetParamRefRule struct {
 	// deliberately kept on the rule rather than inferred from Expr.Typ: a
 	// prepared marker is TEXT at prepare time while COM_STMT carries the
 	// protocol's actual numeric category.
-	paramKinds  []vector.PrepareParamKind
+	paramKinds  []types.StringConversionKind
 	paramValues []any
 }
 
@@ -553,11 +544,11 @@ func PreparedPlanNeedsNumericPrefixSpecialization(preparePlan *Plan, paramVals [
 	}
 	positions := make(map[int]types.StringConversionKind)
 	for i, value := range paramVals {
-		param, ok := value.(ParamValue)
+		param, ok := AsParamValue(value)
 		if !ok || !param.EnableNumericPrefix {
 			continue
 		}
-		positions[i] = param.PrepareParamKind
+		positions[i] = ParamValueKind(param)
 	}
 	if len(positions) == 0 {
 		return false
@@ -688,9 +679,9 @@ func hasRuntimeDecimalPrefixFilter(preparePlan *Plan, paramVals []any) bool {
 	}
 	positions := make(map[int]types.StringConversionKind)
 	for i, value := range paramVals {
-		param, ok := value.(ParamValue)
-		if ok && param.EnableNumericPrefix && param.PrepareParamKind == types.StringConversionDecimal {
-			positions[i] = param.PrepareParamKind
+		param, ok := AsParamValue(value)
+		if ok && param.EnableNumericPrefix && ParamValueKind(param) == types.StringConversionDecimal {
+			positions[i] = ParamValueKind(param)
 		}
 	}
 	if len(positions) == 0 {
@@ -928,7 +919,7 @@ func preparedConcreteStringCommonValueBoundary(pos int, values []any) bool {
 	if pos < 0 || pos >= len(values) {
 		return false
 	}
-	param, ok := values[pos].(ParamValue)
+	param, ok := AsParamValue(values[pos])
 	if !ok || param.IsBinaryProtocol || !param.HasSourceType || !param.SourceType.Oid.IsMySQLString() {
 		return false
 	}
@@ -1139,36 +1130,36 @@ func (rule *ResetParamRefRule) setPreparedPlan(preparePlan *Plan) {
 // that already decoded the protocol metadata.  Production replacement passes
 // the richer ParamValue slice through SetParamValues below; keeping the kind
 // setter makes the rule useful for the small, plan-only helpers as well.
-func (rule *ResetParamRefRule) SetParamKinds(kinds []vector.PrepareParamKind) {
+func (rule *ResetParamRefRule) SetParamKinds(kinds []types.StringConversionKind) {
 	rule.paramKinds = append(rule.paramKinds[:0], kinds...)
 }
 
 func (rule *ResetParamRefRule) SetParamValues(values []any) {
 	rule.paramValues = append(rule.paramValues[:0], values...)
 	if len(rule.paramKinds) == 0 {
-		rule.paramKinds = make([]vector.PrepareParamKind, len(values))
+		rule.paramKinds = make([]types.StringConversionKind, len(values))
 	}
 	for i, value := range values {
 		if i >= len(rule.paramKinds) {
 			break
 		}
-		if param, ok := value.(ParamValue); ok {
-			rule.paramKinds[i] = param.PrepareParamKind
+		if param, ok := AsParamValue(value); ok {
+			rule.paramKinds[i] = ParamValueKind(param)
 		}
 	}
 }
 
-func (rule *ResetParamRefRule) runtimeParamValue(pos int) (any, vector.PrepareParamKind, bool) {
+func (rule *ResetParamRefRule) runtimeParamValue(pos int) (any, types.StringConversionKind, bool) {
 	if pos < 0 {
-		return nil, vector.PrepareParamNone, false
+		return nil, types.StringConversionString, false
 	}
 	if pos < len(rule.paramValues) {
 		value := rule.paramValues[pos]
-		if param, ok := value.(ParamValue); ok {
-			return param.Value, param.PrepareParamKind, true
+		if param, ok := AsParamValue(value); ok {
+			return param.Value, ParamValueKind(param), true
 		}
 		if value != nil {
-			kind := vector.PrepareParamNone
+			kind := types.StringConversionString
 			if pos < len(rule.paramKinds) {
 				kind = rule.paramKinds[pos]
 			}
@@ -1176,10 +1167,10 @@ func (rule *ResetParamRefRule) runtimeParamValue(pos int) (any, vector.PreparePa
 		}
 	}
 	if pos >= len(rule.params) || rule.params[pos] == nil {
-		return nil, vector.PrepareParamNone, false
+		return nil, types.StringConversionString, false
 	}
 	param := rule.params[pos]
-	kind := vector.PrepareParamNone
+	kind := types.StringConversionString
 	if pos < len(rule.paramKinds) {
 		kind = rule.paramKinds[pos]
 	}
@@ -1242,10 +1233,9 @@ func (rule *ResetParamRefRule) preparedGeometrySRIDParamExpr(pos int, sourceIsNu
 			Expr: &plan.Expr_Lit{Lit: &plan.Literal{Isnull: true}},
 		}, true, nil
 	}
-	if pos >= 0 && pos < len(rule.paramValues) {
-		if param, isParam := rule.paramValues[pos].(ParamValue); isParam &&
-			value == nil && param.MaterializedValue != "" {
-			value = param.MaterializedValue
+	if pos < len(rule.paramValues) {
+		if _, isParam := AsParamValue(rule.paramValues[pos]); isParam {
+			value = preparedProtocolTextValue(rule.paramValues[pos])
 		}
 	}
 	srid, isNull, err := geometrySRIDRuntimeValue(value)
@@ -1263,10 +1253,15 @@ func (rule *ResetParamRefRule) preparedGeometrySRIDParamExpr(pos int, sourceIsNu
 	}, true, nil
 }
 
-func (rule *ResetParamRefRule) preparedBitCountUsesNumericRuntime(expr *plan.Expr) bool {
+func (rule *ResetParamRefRule) preparedBitCountUsesIntegerRuntime(expr *plan.Expr) bool {
 	for pos := range preparedNumericValueParamPositions(expr) {
 		if pos >= 0 && int(pos) < len(rule.paramValues) {
-			if PreparedParamValueHasNumericRuntime(rule.paramValues[pos]) {
+			value := rule.paramValues[pos]
+			if PreparedParamValueHasNumericRuntime(value) {
+				return true
+			}
+			if param, ok := AsParamValue(value); ok && param.HasRuntimeType &&
+				planfunction.IntegerArgumentUsesTemporalIntegerCast("bit_count", 0, param.RuntimeType.Oid) {
 				return true
 			}
 		}
@@ -1280,7 +1275,7 @@ func (rule *ResetParamRefRule) runtimeParamType(pos int) (types.Type, bool) {
 		return types.Type{}, false
 	}
 	if pos < len(rule.paramValues) {
-		if param, ok := rule.paramValues[pos].(ParamValue); ok {
+		if param, ok := AsParamValue(rule.paramValues[pos]); ok {
 			// SQL EXECUTE values are transported through a text vector, so their
 			// logical source type must drive overload rebinding without becoming
 			// the visible type of a bare result marker.  An explicit RuntimeType
@@ -1299,23 +1294,16 @@ func (rule *ResetParamRefRule) runtimeParamType(pos int) (types.Type, bool) {
 	if value == nil {
 		return types.Type{}, false
 	}
-	switch kind {
-	case vector.PrepareParamInteger:
-		if typ, ok := PreparedRuntimeTypeFromString(strings.TrimSpace(fmt.Sprint(value))); ok && typ.Oid.IsInteger() {
-			return typ, true
-		}
-	case vector.PrepareParamDecimal:
+	// Integer, float and Boolean parameters carry their type (RuntimeType or
+	// SourceType, above). DECIMAL and text are typed from their spelling.
+	if kind == types.StringConversionDecimal {
 		if typ, ok := PreparedRuntimeTypeFromString(strings.TrimSpace(fmt.Sprint(value))); ok && typ.IsDecimal() {
 			return typ, true
 		}
-	case vector.PrepareParamFloat:
-		return types.T_float64.ToType(), true
-	case vector.PrepareParamBoolean:
-		return types.T_bool.ToType(), true
-	default:
-		if typ, ok := PreparedRuntimeTypeFromString(strings.TrimSpace(fmt.Sprint(value))); ok {
-			return typ, true
-		}
+		return types.Type{}, false
+	}
+	if typ, ok := PreparedRuntimeTypeFromString(strings.TrimSpace(fmt.Sprint(value))); ok {
+		return typ, true
 	}
 	return types.Type{}, false
 }
@@ -1326,14 +1314,14 @@ func (rule *ResetParamRefRule) hasNumericRuntimeParam(pos int) bool {
 		return false
 	}
 	switch kind {
-	case vector.PrepareParamInteger, vector.PrepareParamDecimal,
-		vector.PrepareParamFloat, vector.PrepareParamBoolean:
+	case types.StringConversionInteger, types.StringConversionDecimal,
+		types.StringConversionFloat, types.StringConversionBoolean:
 		return true
 	}
 	if pos < 0 || pos >= len(rule.paramValues) {
 		return false
 	}
-	param, ok := rule.paramValues[pos].(ParamValue)
+	param, ok := AsParamValue(rule.paramValues[pos])
 	if !ok {
 		return false
 	}
@@ -1353,7 +1341,7 @@ func (rule *ResetParamRefRule) typedIntegerParamExpr(pos int32) (*Expr, bool) {
 	if !ok || value == nil {
 		return nil, false
 	}
-	if kind != vector.PrepareParamInteger && kind != vector.PrepareParamNone {
+	if kind != types.StringConversionInteger && kind != types.StringConversionString {
 		return nil, false
 	}
 	typ, ok := rule.runtimeParamType(int(pos))
@@ -1362,7 +1350,7 @@ func (rule *ResetParamRefRule) typedIntegerParamExpr(pos int32) (*Expr, bool) {
 	}
 	isBin := false
 	if int(pos) < len(rule.paramValues) {
-		if param, ok := rule.paramValues[pos].(ParamValue); ok {
+		if param, ok := AsParamValue(rule.paramValues[pos]); ok {
 			isBin = param.IsBin
 		}
 	}
@@ -1376,7 +1364,7 @@ func (rule *ResetParamRefRule) typedIntegerParamExpr(pos int32) (*Expr, bool) {
 
 func (rule *ResetParamRefRule) typedDecimalParamExpr(pos int32) (*Expr, bool, error) {
 	value, kind, ok := rule.runtimeParamValue(int(pos))
-	if !ok || value == nil || (kind != vector.PrepareParamDecimal && kind != vector.PrepareParamNone) {
+	if !ok || value == nil || (kind != types.StringConversionDecimal && kind != types.StringConversionString) {
 		return nil, false, nil
 	}
 	typ, ok := rule.runtimeParamType(int(pos))
@@ -1385,7 +1373,7 @@ func (rule *ResetParamRefRule) typedDecimalParamExpr(pos int32) (*Expr, bool, er
 	}
 	isBin := false
 	if int(pos) < len(rule.paramValues) {
-		if param, ok := rule.paramValues[pos].(ParamValue); ok {
+		if param, ok := AsParamValue(rule.paramValues[pos]); ok {
 			isBin = param.IsBin
 		}
 	}
@@ -1418,13 +1406,13 @@ func (rule *ResetParamRefRule) typedRuntimeParamExpr(pos int) (*Expr, bool, erro
 	if !typOK {
 		return nil, false, nil
 	}
-	if kind != vector.PrepareParamFloat && typ.Oid != types.T_float64 && typ.Oid != types.T_float32 {
+	if kind != types.StringConversionFloat && typ.Oid != types.T_float64 && typ.Oid != types.T_float32 {
 		if !typ.Oid.IsMySQLString() {
 			return nil, false, nil
 		}
 		raw := fmt.Sprint(value)
 		if pos < len(rule.paramValues) {
-			if param, ok := rule.paramValues[pos].(ParamValue); ok {
+			if param, ok := AsParamValue(rule.paramValues[pos]); ok {
 				raw = preparedParamValueText(param)
 			}
 		}
@@ -1434,7 +1422,7 @@ func (rule *ResetParamRefRule) typedRuntimeParamExpr(pos int) (*Expr, bool, erro
 		}
 		isBin := false
 		if pos < len(rule.paramValues) {
-			if param, ok := rule.paramValues[pos].(ParamValue); ok {
+			if param, ok := AsParamValue(rule.paramValues[pos]); ok {
 				isBin = param.IsBin
 			}
 		}
@@ -1447,7 +1435,7 @@ func (rule *ResetParamRefRule) typedRuntimeParamExpr(pos int) (*Expr, bool, erro
 	}
 	isBin := false
 	if pos < len(rule.paramValues) {
-		if param, ok := rule.paramValues[pos].(ParamValue); ok {
+		if param, ok := AsParamValue(rule.paramValues[pos]); ok {
 			isBin = param.IsBin
 		}
 	}
@@ -1469,7 +1457,7 @@ func (rule *ResetParamRefRule) retainRuntimeParamRef(pos int, expr *Expr) {
 	if expr == nil || pos < 0 || pos >= len(rule.paramValues) {
 		return
 	}
-	param, ok := rule.paramValues[pos].(ParamValue)
+	param, ok := AsParamValue(rule.paramValues[pos])
 	if !ok || !param.RetainParamRef {
 		return
 	}
@@ -1799,7 +1787,7 @@ func (rule *ResetParamRefRule) rebindPreparedNumericExprWithBound(
 				// coerce the completed integer operand before choosing an overload.
 				for i, original := range fn.Args {
 					coerced, _, err := rule.coercePreparedTemporalIntegerOperand(
-						original, copy.GetF().Args[i], temporalPeer,
+						name, original, copy.GetF().Args[i], temporalPeer,
 						len(preparedNumericValueParamPositions(original)) > 0)
 					if err != nil {
 						return nil, false, err
@@ -1808,7 +1796,11 @@ func (rule *ResetParamRefRule) rebindPreparedNumericExprWithBound(
 				}
 			}
 		}
-		bound, err := BindFuncExprImplByPlanExpr(rule.ctx, name, copy.GetF().Args)
+		var originalBoundExpr *Expr
+		if name == "+" || name == "-" || name == "*" {
+			originalBoundExpr = expr
+		}
+		bound, err := rebindFuncExprImplByPlanExpr(rule.ctx, fn, name, copy.GetF().Args, nil, originalBoundExpr, false)
 		if err != nil {
 			return nil, false, err
 		}
@@ -1949,21 +1941,29 @@ func restorePreparedIntegerArithmeticOperands(name string, args []*Expr) {
 }
 
 func preparedTemporalNumericPeer(expr *Expr) (types.Type, bool) {
-	if expr == nil {
+	if expr == nil || !types.T(expr.Typ.Id).IsDecimal() {
 		return types.Type{}, false
 	}
-	if metadata := expr.GetPreparedNumeric(); metadata.GetProvisionalResultPeer() &&
-		metadata.GetProvisionalResultPeerTypeId() == int32(types.T_time) {
-		return makeTypeByPlan2Expr(expr), true
-	}
-	if literal := expr.GetLit(); literal != nil && literal.Src != nil &&
-		types.T(literal.Src.Typ.Id) == types.T_time {
-		return makeTypeByPlan2Expr(expr), true
-	}
-	if fn := expr.GetF(); fn != nil && fn.Func != nil &&
-		strings.EqualFold(fn.Func.GetObjName(), "cast") && !isExplicitPreparedCast(expr) && len(fn.Args) > 0 &&
-		types.T(fn.Args[0].Typ.Id) == types.T_time {
-		return makeTypeByPlan2Expr(expr), true
+	for current := expr; current != nil; {
+		if metadata := current.GetPreparedNumeric(); metadata.GetProvisionalResultPeer() {
+			if metadata.GetProvisionalResultPeerTypeId() == int32(types.T_time) {
+				return types.New(types.T_decimal64, 18, metadata.GetProvisionalResultPeerScale()), true
+			}
+			// An explicit numeric peer owns its domain, even if its source was TIME.
+			return types.Type{}, false
+		}
+		if types.T(current.Typ.Id) == types.T_time {
+			return types.New(types.T_decimal64, 18, current.Typ.Scale), true
+		}
+		if literal := current.GetLit(); literal != nil {
+			current = literal.Src
+			continue
+		}
+		fn := current.GetF()
+		if fn == nil || fn.Func == nil || !strings.EqualFold(fn.Func.GetObjName(), "cast") || isExplicitPreparedCast(current) || len(fn.Args) == 0 {
+			break
+		}
+		current = fn.Args[0]
 	}
 	return types.Type{}, false
 }
@@ -1992,8 +1992,9 @@ func isPreparedTemporalIntegerArithmetic(name string) bool {
 // parameter leaves would move the TIME scale into an inner integer operation
 // and can change both its overflow behavior and its result. Keep the inner
 // expression in its execute-time integer domain, then cast the whole integer
-// result to the TIME peer's DECIMAL64 domain with scale zero.
+// result to the same decimal domain selected for ordinary TIME arithmetic.
 func (rule *ResetParamRefRule) coercePreparedTemporalIntegerOperand(
+	functionName string,
 	original, bound *Expr,
 	temporalPeer types.Type,
 	hasNumericValueParam bool,
@@ -2003,9 +2004,28 @@ func (rule *ResetParamRefRule) coercePreparedTemporalIntegerOperand(
 		!types.T(bound.Typ.Id).IsInteger() || !temporalPeer.Oid.IsDecimal() {
 		return bound, false, nil
 	}
-	temporalPeer.Scale = 0
-	coerced, err := appendCastBeforeExpr(rule.ctx, bound, makePlan2Type(&temporalPeer))
+	target, err := rule.preparedTemporalIntegerTarget(functionName, temporalPeer, makeTypeByPlan2Expr(bound))
+	if err != nil {
+		return nil, false, err
+	}
+	coerced, err := appendCastBeforeExpr(rule.ctx, bound, makePlan2Type(&target))
 	return coerced, true, err
+}
+
+func (rule *ResetParamRefRule) preparedTemporalIntegerTarget(functionName string, peer, integer types.Type) (types.Type, error) {
+	// The decimal peer is a PREPARE-time envelope, not the original TIME
+	// domain. Resolve from TIME so a BIGINT/UINT64 is never narrowed to
+	// DECIMAL(18,0), while inner integer operations retain their own domain.
+	resolved, err := planfunction.GetFunctionByName(rule.ctx, functionName,
+		[]types.Type{types.New(types.T_time, 0, peer.Scale), integer})
+	if err != nil {
+		return types.Type{}, err
+	}
+	targets, cast := resolved.ShouldDoImplicitTypeCast()
+	if !cast {
+		return integer, nil
+	}
+	return targets[1], nil
 }
 
 // preparedTemporalStrictNullNestedArithmetic reports whether expr is a nested
@@ -2086,7 +2106,7 @@ func (rule *ResetParamRefRule) preparedRuntimeParamIsNull(pos int) bool {
 		return false
 	}
 	if pos < len(rule.paramValues) {
-		if param, ok := rule.paramValues[pos].(ParamValue); ok {
+		if param, ok := AsParamValue(rule.paramValues[pos]); ok {
 			return preparedParamValueIsNull(param)
 		}
 	}
@@ -2183,22 +2203,15 @@ func (rule *ResetParamRefRule) preparedTemporalNullEnvelopeType(
 	argTypes := make([]types.Type, len(originalArgs))
 	for i, arg := range originalArgs {
 		if peer, ok := preparedTemporalNumericPeer(arg); ok && peer.Oid.IsDecimal() {
-			argTypes[i] = peer
+			argTypes[i] = types.New(types.T_time, 0, peer.Scale)
 			continue
 		}
 		typ, ok, err := rule.inferPreparedTemporalNullExpr(arg)
 		if err != nil || !ok {
 			return plan.Type{}, false, err
 		}
-		// The executable TIME boundary first coerces a completed integer
-		// operand into the TIME peer's DECIMAL64 domain. Reproduce that boundary
-		// in the type-only inference as well; resolving DECIMAL64 + INT directly
-		// would widen an explicit CAST(... AS SIGNED/UNSIGNED) to DECIMAL128.
-		if types.T(typ.Oid).IsInteger() {
-			integerPeer := temporalPeer
-			integerPeer.Scale = 0
-			typ = integerPeer
-		}
+		// Infer from the original integer domain, just as executable lookup
+		// does before the synthesized boundary cast is applied.
 		argTypes[i] = typ
 	}
 	resolved, err := planfunction.GetFunctionByName(rule.ctx, functionName, argTypes)
@@ -2339,7 +2352,7 @@ func (rule *ResetParamRefRule) refreshPreparedNumericSource(expr *plan.Expr) (*E
 		if !changed {
 			return expr, false, nil
 		}
-		bound, err := BindFuncExprImplByPlanExpr(rule.ctx, fn.Func.GetObjName(), copy.GetF().Args)
+		bound, err := rebindFuncExprImplByPlanExpr(rule.ctx, fn, fn.Func.GetObjName(), copy.GetF().Args, nil, nil, false)
 		if err != nil {
 			return nil, false, err
 		}
@@ -2427,6 +2440,12 @@ func (rule *ResetParamRefRule) ApplyExpr(e *plan.Expr) (*plan.Expr, error) {
 		rule.specialized = true
 	} else if fn := e.GetF(); fn != nil && fn.Func != nil && fn.Func.ObjName == "timestampadd_second_interval" && len(fn.Args) == 1 {
 		rewritten, err = rule.rebindTimestampAddSecondInterval(e)
+	} else if fn := e.GetF(); fn != nil && fn.Func != nil && strings.EqualFold(fn.Func.ObjName, "bit_count") &&
+		len(fn.Args) == 1 && isPreparedNumericFallbackExpr(fn.Args[0]) &&
+		!rule.preparedBitCountUsesIntegerRuntime(fn.Args[0]) {
+		// Source-dependent integer rebinding must not bypass BIT_COUNT's
+		// prepared binary-string default for a nonnumeric runtime value.
+		rewritten, err = rule.applyExpr(e)
 	} else if hasSourceDependentIntegerArguments(e) {
 		fallbackSource = nil
 		rewritten, err = rule.rebindSourceDependentIntegerArguments(e)
@@ -2511,7 +2530,7 @@ func (rule *ResetParamRefRule) applyExprPreservingRoot(e *plan.Expr) (*plan.Expr
 	// Do not reinterpret string parameters or descend through user expressions.
 	if pos, ok := directIntegerAssignmentParam(e); ok {
 		if pos < len(rule.paramValues) {
-			if param, ok := rule.paramValues[pos].(ParamValue); ok &&
+			if param, ok := AsParamValue(rule.paramValues[pos]); ok &&
 				((param.IsBinaryProtocol && (!param.HasRuntimeType || param.RuntimeType.Oid.IsMySQLString())) ||
 					(param.HasSourceType && param.SourceType.Oid.IsMySQLString())) {
 				return e, nil
@@ -2530,7 +2549,7 @@ func (rule *ResetParamRefRule) applyExprPreservingRoot(e *plan.Expr) (*plan.Expr
 		return e, nil
 	}
 	// A sibling direct assignment marker must keep its runtime vector metadata
-	// (notably PrepareParamKind for BIT). Replacing it with a TEXT literal while
+	// (notably the BIT type). Replacing it with a TEXT literal while
 	// another assignment triggers specialization changes numeric values to bytes.
 	if fn := e.GetF(); fn != nil && len(fn.Args) == 2 && !types.T(e.Typ.Id).IsInteger() {
 		switch fn.Func.GetObjName() {
@@ -2538,8 +2557,8 @@ func (rule *ResetParamRefRule) applyExprPreservingRoot(e *plan.Expr) (*plan.Expr
 			if param := fn.Args[0].GetP(); param != nil {
 				position := int(param.Pos)
 				if position >= 0 && position < len(rule.paramValues) {
-					if value, ok := rule.paramValues[position].(ParamValue); ok &&
-						(value.PrepareParamKind != vector.PrepareParamNone ||
+					if value, ok := AsParamValue(rule.paramValues[position]); ok &&
+						(ParamValueKind(value) != types.StringConversionString ||
 							(value.HasSourceType && value.SourceType.IsNumeric()) ||
 							(value.HasRuntimeType && value.RuntimeType.IsNumeric())) {
 						return e, nil
@@ -2563,6 +2582,28 @@ func (rule *ResetParamRefRule) applyExprPreservingRoot(e *plan.Expr) (*plan.Expr
 	case *plan.Expr_F:
 		if exprImpl.F == nil {
 			return e, nil
+		}
+		if _, _, generated := preparedCalendarResultCast(e); generated {
+			rewritten, err := rule.applyExpr(e)
+			if err != nil {
+				return nil, err
+			}
+			if target := rule.preserveRoots[e]; target.Id != 0 {
+				return appendCastBeforeExpr(rule.ctx, rewritten, target)
+			}
+			return rewritten, nil
+		}
+		if exprImpl.F.Func != nil && strings.EqualFold(exprImpl.F.Func.GetObjName(), "from_unixtime") &&
+			len(exprImpl.F.Args) == 1 && temporalDirectMarker(exprImpl.F.Args[0]) {
+			// FSP6 can make the consumer itself a positional write root, with
+			// no surrounding assignment cast. Rebind its numeric input anyway;
+			// preserving the PREPARE-time INT64 cast rejects decimal parameters.
+			target := e.Typ
+			rewritten, err := rule.applyExpr(e)
+			if err != nil {
+				return nil, err
+			}
+			return appendCastBeforeExpr(rule.ctx, rewritten, target)
 		}
 		if exprImpl.F.Func != nil && strings.EqualFold(exprImpl.F.Func.GetObjName(), "inet_ntoa") &&
 			len(exprImpl.F.Args) == 1 {
@@ -2694,7 +2735,7 @@ func preparedExecutionParamType(
 		markerType = types.T_text.ToType()
 	}
 
-	if param, ok := value.(ParamValue); ok {
+	if param, ok := AsParamValue(value); ok {
 		if param.Value == nil {
 			// A NULL execution does not erase the marker's PREPARE-time type.
 			// This differs from a bare NULL literal, which has no domain. MySQL
@@ -2795,7 +2836,7 @@ func preparedExecutionExprType(
 			}
 			if pos, direct := preparedParamPosition(arg); direct {
 				if value, _, found := lookup(pos); found {
-					if param, ok := value.(ParamValue); ok {
+					if param, ok := AsParamValue(value); ok {
 						if target, ok := preparedSQLExecuteTextConsumerType(functionName, arg, param); ok {
 							currentType, childDomainless = target, false
 						}
@@ -2909,24 +2950,18 @@ func (rule *ResetParamRefRule) applyExpr(e *plan.Expr) (*plan.Expr, error) {
 	case *plan.Expr_Dependent:
 		return applyDependentOperands(e, rule.ApplyExpr)
 	case *plan.Expr_F:
-		var originalTemporalExpr *Expr
-		if exprImpl.F.Func != nil {
-			switch strings.ToLower(exprImpl.F.Func.GetObjName()) {
-			case "date_add", "date_sub", "str_to_date", "to_date", "addtime", "subtime", "timediff", "time", "timestamp", "timestampadd":
-				originalTemporalExpr = DeepCopyExpr(e)
-			}
-		}
+		calendarPosition, calendarOnly, calendarCast := preparedCalendarResultCast(e)
 		functionName := ""
 		if exprImpl.F.Func != nil {
 			functionName = exprImpl.F.Func.GetObjName()
 		}
 		if strings.EqualFold(functionName, "bit_count") && len(exprImpl.F.Args) == 1 &&
 			isPreparedNumericFallbackExpr(exprImpl.F.Args[0]) &&
-			!rule.preparedBitCountUsesNumericRuntime(exprImpl.F.Args[0]) {
+			!rule.preparedBitCountUsesIntegerRuntime(exprImpl.F.Args[0]) {
 			// An unresolved BIT_COUNT marker has a binary-string default in
 			// MySQL. Text/BLOB protocol values therefore keep the prepared
-			// VARBINARY cast; only an actual numeric runtime domain reparses the
-			// function and selects a numeric overload.
+			// VARBINARY cast; only an actual numeric or native temporal runtime
+			// domain reparses the function and selects an integer overload.
 			return e, nil
 		}
 		isDeferredNumeric := isPreparedNumericFallbackFunctionCall(functionName, len(exprImpl.F.Args))
@@ -3076,7 +3111,7 @@ func (rule *ResetParamRefRule) applyExpr(e *plan.Expr) (*plan.Expr, error) {
 				(implicitParamCast || types.T(arg.Typ.Id).IsMySQLString() || types.T(arg.Typ.Id) == types.T_any) &&
 				(functionName == "field" || functionName == "greatest" || functionName == "least") &&
 				paramPos < len(rule.paramValues) {
-				if param, ok := rule.paramValues[paramPos].(ParamValue); ok &&
+				if param, ok := AsParamValue(rule.paramValues[paramPos]); ok &&
 					((param.Value == nil && (param.IsBinaryProtocol || param.HasSourceType || param.HasRuntimeType)) ||
 						(!param.IsBinaryProtocol && param.HasSourceType && param.SourceType.Oid != types.T_any) ||
 						(functionName == "field" && param.IsBinaryProtocol && param.HasRuntimeType &&
@@ -3136,7 +3171,7 @@ func (rule *ResetParamRefRule) applyExpr(e *plan.Expr) (*plan.Expr, error) {
 			// Common results preserve concrete SQL strings, including typed NULL.
 			// Prefix eligibility belongs to transport-only text and numeric consumers.
 			if hasParamPos && isPreparedCommonValueFunction(functionName) && !fixedDecimalCommonValue && paramPos < len(rule.paramValues) {
-				if param, ok := rule.paramValues[paramPos].(ParamValue); ok && !param.IsBinaryProtocol &&
+				if param, ok := AsParamValue(rule.paramValues[paramPos]); ok && !param.IsBinaryProtocol &&
 					param.HasSourceType && param.SourceType.Oid.IsMySQLString() {
 					prefixEligibleOccurrence = false
 				}
@@ -3179,13 +3214,22 @@ func (rule *ResetParamRefRule) applyExpr(e *plan.Expr) (*plan.Expr, error) {
 			numericTemporalSource := false
 			if numericTemporalArg && hasParamPos && !isExplicitPreparedCast(arg) &&
 				paramPos < len(rule.paramValues) {
-				if param, ok := rule.paramValues[paramPos].(ParamValue); ok {
+				if param, ok := AsParamValue(rule.paramValues[paramPos]); ok {
 					numericTemporalSource = !param.IsBinaryProtocol && param.HasSourceType &&
 						(param.SourceType.IsDecimal() || param.SourceType.Oid == types.T_float32 ||
 							param.SourceType.Oid == types.T_float64)
+					if functionName == "sec_to_time" && param.IsBinaryProtocol && param.HasRuntimeType {
+						// Native temporal parameters carry the same source domain as a
+						// direct temporal expression. Do not leave them behind the
+						// provisional TEXT cast selected while preparing the statement.
+						numericTemporalSource = param.RuntimeType.Oid.IsDateRelate() &&
+							param.RuntimeType.Oid != types.T_year
+					}
 				}
 			}
-			if functionName == "timestamp" && len(originalArgs) == 1 && temporalDirectMarker(originalArgs[i]) {
+			if (functionName == "timestamp" && len(originalArgs) == 1 && temporalDirectMarker(originalArgs[i])) ||
+				((functionName == "date_add" || functionName == "date_sub") && i == 0 &&
+					rawPreparedCalendarMarker(originalArgs[i])) {
 				var known bool
 				rewrittenArg, known, err = rule.preparedRuntimeSourceExpr(paramPos, false)
 				if err != nil {
@@ -3209,6 +3253,30 @@ func (rule *ResetParamRefRule) applyExpr(e *plan.Expr) (*plan.Expr, error) {
 				needResetFunction = true
 				compareArgTypes = true
 				rule.specialized = true
+			} else if hasParamPos && !isExplicitPreparedCast(arg) && functionName == "tmrank" && i == 1 &&
+				len(originalArgs) == 3 {
+				// tmrank's retained width marker (issue #29947, decision D19):
+				// SQL EXECUTE transports most markers as TEXT, which would
+				// collapse the width's source domain (window text grammar for
+				// strings, MySQL nearest-integer for numerics). Route the count
+				// slot through the same source-domain reconstruction owner raw
+				// frame bounds use, so cached plan restoration still interprets
+				// the next value in the original unit.
+				source, known, sourceErr := rule.preparedRuntimeSourceExpr(paramPos, true)
+				if sourceErr != nil {
+					return nil, sourceErr
+				}
+				if known {
+					rewrittenArg = source
+					needResetFunction = true
+					compareArgTypes = true
+					rule.specialized = true
+				} else {
+					rewrittenArg, err = rule.ApplyExpr(arg)
+					if err != nil {
+						return nil, err
+					}
+				}
 			} else if hasParamPos && !isExplicitPreparedCast(arg) &&
 				((functionName == "json_arrayagg" && i == 0) ||
 					(functionName == "json_objectagg" && i == 1)) {
@@ -3399,8 +3467,8 @@ func (rule *ResetParamRefRule) applyExpr(e *plan.Expr) (*plan.Expr, error) {
 					// preserving the original string payload.
 					stringType := types.T_varchar.ToType()
 					rewrittenArg.Typ = makePlan2Type(&stringType)
-				} else if param, ok := rule.paramValues[paramPos].(ParamValue); ok &&
-					param.Value != nil && param.PrepareParamKind != vector.PrepareParamNone {
+				} else if param, ok := AsParamValue(rule.paramValues[paramPos]); ok &&
+					param.Value != nil && ParamValueKind(param) != types.StringConversionString {
 					// SQL EXECUTE still materializes the value through a text
 					// transport literal. Recreate the assignment-time numeric
 					// literal before rebinding, otherwise the already-selected unit
@@ -3441,7 +3509,7 @@ func (rule *ResetParamRefRule) applyExpr(e *plan.Expr) (*plan.Expr, error) {
 			}
 			if !implicitParamCast && hasPreparedNumericValue {
 				coerced, coercedChanged, coercedErr := rule.coercePreparedTemporalIntegerOperand(
-					originalArgs[i], rewrittenArg, temporalPeer, hasPreparedNumericValue)
+					functionName, originalArgs[i], rewrittenArg, temporalPeer, hasPreparedNumericValue)
 				if coercedErr != nil {
 					return nil, coercedErr
 				}
@@ -3504,7 +3572,7 @@ func (rule *ResetParamRefRule) applyExpr(e *plan.Expr) (*plan.Expr, error) {
 						if hasPreparedNumericValue {
 							coerced, coercedChanged, coercedErr :=
 								rule.coercePreparedTemporalIntegerOperand(
-									originalArgs[i], typed, temporalPeer, hasPreparedNumericValue)
+									functionName, originalArgs[i], typed, temporalPeer, hasPreparedNumericValue)
 							if coercedErr != nil {
 								return nil, coercedErr
 							}
@@ -3839,6 +3907,20 @@ func (rule *ResetParamRefRule) applyExpr(e *plan.Expr) (*plan.Expr, error) {
 			}
 		}
 
+		if calendarCast {
+			// Generic COM_STMT strings intentionally have no concrete runtime
+			// type metadata. They still carry a known text source and value.
+			source, known, sourceErr := rule.preparedRuntimeSourceExpr(calendarPosition, true)
+			if sourceErr != nil {
+				return nil, sourceErr
+			}
+			if known {
+				target := inferPreparedCalendarResult(makeTypeByPlan2Expr(source), true, temporalParamValue(rule.paramValues[calendarPosition]), calendarOnly)
+				rule.specialized = true
+				return appendCastBeforeExpr(rule.ctx, boundArgs[0], makePlan2Type(&target))
+			}
+		}
+
 		// reset function
 		if needResetFunction {
 			restorePreparedIntegerArithmeticOperands(functionName, boundArgs)
@@ -3852,9 +3934,21 @@ func (rule *ResetParamRefRule) applyExpr(e *plan.Expr) (*plan.Expr, error) {
 				rewritten, err = rebindExplicitPreparedCast(rule.ctx, e, boundArgs)
 				rule.specialized = true
 			} else {
+				originalBoundExpr := e
+				switch functionName {
+				case "+", "-", "*", "date_add", "date_sub", "str_to_date", "to_date", "addtime", "subtime", "timediff", "time", "timestamp", "timestampadd", "from_unixtime":
+					// The saved operands already own immutable provenance. Share
+					// them only when rebinding, without copying the tree again.
+					originalFunction := *exprImpl.F
+					originalFunction.Args = originalArgs
+					original := *e
+					original.Typ = originalTyp
+					original.Expr = &plan.Expr_F{F: &originalFunction}
+					originalBoundExpr = &original
+				}
 				rewritten, err = bindPreparedFuncExprImplByPlanExpr(
 					rule.ctx,
-					originalTemporalExpr,
+					originalBoundExpr,
 					exprImpl.F.Func.GetObjName(),
 					boundArgs,
 					stringDomainModes,
@@ -3862,6 +3956,20 @@ func (rule *ResetParamRefRule) applyExpr(e *plan.Expr) (*plan.Expr, error) {
 			}
 			if err != nil {
 				return nil, err
+			}
+			// A serialized legacy call with an already-JSON argument keeps that
+			// argument. A new unresolved marker can instead acquire the text
+			// conversion when its actual input domain becomes known.
+			if originalFuncObj == planfunction.EncodeOverloadID(planfunction.CRC32, 0) && rewritten.GetF() != nil {
+				rewritten.GetF().Func.Obj = originalFuncObj
+				rewritten.Typ = originalTyp
+				// A persisted legacy JSON call owns its original binary argument;
+				// rebinding it must not retain the explicit text cast inserted for
+				// new JSON calls. An unresolved parameter is rebound normally so
+				// its actual JSON, text, or binary domain can be selected.
+				if len(originalArgs) == 1 && originalArgs[0] != nil && types.T(originalArgs[0].Typ.Id) == types.T_json {
+					rewritten.GetF().Args = boundArgs
+				}
 			}
 			preserveReboundFunctionMetadata(exprImpl.F, rewritten.GetF())
 			if restored, restoredChanged, restoreErr := rule.restorePreparedTemporalNullEnvelope(
@@ -3917,6 +4025,13 @@ func (rule *ResetParamRefRule) applyExpr(e *plan.Expr) (*plan.Expr, error) {
 			param.Typ.Id == int32(types.T_text) && param.GetLit() != nil {
 			runtimeType := preparedNumericComparisonTextType()
 			return makePlan2CastExpr(rule.ctx, param, makePlan2Type(&runtimeType))
+		}
+		// A marker bound to a non-string source type receives the TEXT
+		// transport literal. Cast it to that type instead of relabeling the
+		// string literal, so folding and EXPLAIN see a value of the bound type.
+		if param.Typ.Id == int32(types.T_text) && param.GetLit() != nil &&
+			e.Typ.Id != int32(types.T_any) && !types.T(e.Typ.Id).IsMySQLString() {
+			return makePlan2CastExpr(rule.ctx, param, e.Typ)
 		}
 		typ := e.Typ
 		// Most prepared parameters are intentionally replaced as TEXT to retain
@@ -4002,40 +4117,18 @@ func isPreparedSpatialUnitFunction(name string, argIndex int) bool {
 }
 
 func preparedParamValueUsesStringDomain(value any) bool {
-	param, ok := value.(ParamValue)
+	param, ok := AsParamValue(value)
 	if !ok || param.Value == nil {
 		return false
 	}
-	// SQL EXECUTE uses the marker's string type as a transport placeholder. Its
-	// assignment-time PrepareParamKind is the stronger signal: a numeric user
-	// variable must keep the legacy SRID overload even when the marker itself
-	// was provisionally typed VARCHAR during PREPARE.
-	if !param.IsBinaryProtocol && param.PrepareParamKind != vector.PrepareParamNone {
-		return false
+	// The parameter's own type decides, not the marker's: SQL EXECUTE
+	// transports user variables through a TEXT vector, so a numeric user
+	// variable keeps the legacy SRID overload even though the marker was
+	// provisionally typed VARCHAR during PREPARE. An untyped value is text.
+	if typ, ok := ParamValueType(param); ok {
+		return isStringBackedType(typ)
 	}
-	// SQL EXECUTE transports user variables through a TEXT vector. When the
-	// assignment was numeric, the transport type remains TEXT but the prepared
-	// parameter kind is the authoritative numeric domain. Do not reinterpret
-	// that neutral transport type as a length-unit string.
-	if param.HasRuntimeType {
-		return isStringBackedType(param.RuntimeType)
-	}
-	if param.HasSourceType {
-		if param.SourceType.Oid == types.T_text && param.PrepareParamKind != vector.PrepareParamNone {
-			return false
-		}
-		return isStringBackedType(param.SourceType)
-	}
-	// An explicit non-string source/runtime type is authoritative even when
-	// PrepareParamKind is left at None (the SQL EXECUTE path does not attach a
-	// protocol category). Do not mistake a numeric SRID marker for a unit name.
-	if param.HasSourceType || param.HasRuntimeType {
-		return false
-	}
-	if param.IsBinaryProtocol {
-		return param.PrepareParamKind == vector.PrepareParamNone
-	}
-	return param.PrepareParamKind == vector.PrepareParamNone
+	return true
 }
 
 // preparedComparisonExactIntegerExpr keeps an exact integral text prefix in
@@ -4345,6 +4438,15 @@ func preparedNumericPrefixArgs(
 	return sources, true, nil
 }
 
+func isPreparedNumericPrefixFunction(name string) bool {
+	switch name {
+	case "coalesce", "greatest", "least", "=", "<=>", "!=", "<>", "<", "<=", ">", ">=", "between", "in_range", "in", "not_in":
+		return true
+	default:
+		return false
+	}
+}
+
 func preparedNumericPrefixContext(
 	name string,
 	args []*plan.Expr,
@@ -4353,9 +4455,7 @@ func preparedNumericPrefixContext(
 	prefixListArgs [][]bool,
 	prefixListKinds [][]types.StringConversionKind,
 ) bool {
-	switch name {
-	case "coalesce", "greatest", "least", "=", "<=>", "!=", "<>", "<", "<=", ">", ">=", "between", "in_range", "in", "not_in":
-	default:
+	if !isPreparedNumericPrefixFunction(name) {
 		return false
 	}
 
@@ -4909,7 +5009,7 @@ func preparedSQLExecuteNumericResultValueArg(name string, argIndex, argCount int
 }
 
 func preparedRuntimeResultOccurrenceType(value any, fallback plan.Type) plan.Type {
-	param, ok := value.(ParamValue)
+	param, ok := AsParamValue(value)
 	if !ok {
 		return fallback
 	}
@@ -4981,7 +5081,7 @@ func (rule *ResetParamRefRule) preparedInetNtoaSourceExpr(pos int) (*Expr, bool,
 	if pos < 0 || pos >= len(rule.paramValues) {
 		return nil, false, nil
 	}
-	param, ok := rule.paramValues[pos].(ParamValue)
+	param, ok := AsParamValue(rule.paramValues[pos])
 	if !ok || param.Value == nil {
 		return nil, false, nil
 	}
@@ -4994,12 +5094,8 @@ func (rule *ResetParamRefRule) preparedInetNtoaSourceExpr(pos int) (*Expr, bool,
 	if !hasSourceType || !isInetNtoaDomainSourceType(sourceType) {
 		return nil, false, nil
 	}
-	value := param.Value
-	if param.MaterializedValue != "" {
-		value = param.MaterializedValue
-	}
 	source, err := preparedRuntimeParamExpr(
-		rule.ctx, value, param.IsBin, sourceType)
+		rule.ctx, param.Value, param.IsBin, sourceType)
 	if err != nil {
 		return nil, false, err
 	}
@@ -5018,11 +5114,11 @@ func (rule *ResetParamRefRule) preparedCharSourceExpr(pos int) (*plan.Expr, bool
 	if pos < 0 || pos >= len(rule.paramValues) || pos >= len(rule.params) {
 		return nil, false, nil
 	}
-	param, ok := rule.paramValues[pos].(ParamValue)
+	param, ok := AsParamValue(rule.paramValues[pos])
 	if !ok || param.Value == nil {
 		return nil, false, nil
 	}
-	comStmtText := param.IsBinaryProtocol && param.PrepareParamKind == vector.PrepareParamNone &&
+	comStmtText := param.IsBinaryProtocol && ParamValueKind(param) == types.StringConversionString &&
 		(param.Value != nil || param.HasRuntimeType)
 	if !(param.HasSourceType && isStringBackedType(param.SourceType)) &&
 		!(param.HasRuntimeType && isStringBackedType(param.RuntimeType)) && !comStmtText {
@@ -5044,7 +5140,7 @@ func (rule *ResetParamRefRule) preparedRuntimeSourceExpr(pos int, preserveProtoc
 	if pos < 0 || pos >= len(rule.paramValues) || pos >= len(rule.params) {
 		return nil, false, nil
 	}
-	param, ok := rule.paramValues[pos].(ParamValue)
+	param, ok := AsParamValue(rule.paramValues[pos])
 	if !ok {
 		return nil, false, nil
 	}
@@ -5092,9 +5188,7 @@ func (rule *ResetParamRefRule) preparedRuntimeSourceExpr(pos int, preserveProtoc
 	}
 
 	value := param.Value
-	if param.MaterializedValue != "" {
-		value = param.MaterializedValue
-	} else if bytes, ok := value.([]byte); ok {
+	if bytes, ok := value.([]byte); ok {
 		value = string(bytes)
 	}
 	source, err := preparedRuntimeParamExpr(rule.ctx, value, param.IsBin, sourceType)
@@ -5140,7 +5234,7 @@ func (rule *ResetParamRefRule) preparedSQLExecuteTextFunctionParamType(functionN
 	if !ok || pos < 0 || pos >= len(rule.paramValues) {
 		return types.Type{}, false
 	}
-	param, ok := rule.paramValues[pos].(ParamValue)
+	param, ok := AsParamValue(rule.paramValues[pos])
 	if !ok {
 		return types.Type{}, false
 	}
@@ -5203,9 +5297,6 @@ func isBitwiseAggregatePrivateCast(expr *plan.Expr) bool {
 }
 
 func preparedParamValueText(param ParamValue) string {
-	if param.MaterializedValue != "" {
-		return param.MaterializedValue
-	}
 	switch value := param.Value.(type) {
 	case []byte:
 		return string(value)

@@ -17,12 +17,15 @@ package function
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"math/big"
 	"slices"
 	"strconv"
+	"time"
 	"unicode/utf8"
 
 	"github.com/itchyny/gojq"
@@ -60,26 +63,20 @@ func newOpBuiltInJq() *opBuiltInJq {
 }
 
 func (op *opBuiltInJq) jq(params []*vector.Vector, result vector.FunctionResultWrapper,
-	proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return op.tryJqImpl(params, result, proc, length, selectList, false)
+	proc *process.Process, length int) error {
+	return op.tryJqImpl(params, result, proc, length, false)
 }
 
 func (op *opBuiltInJq) tryJq(params []*vector.Vector, result vector.FunctionResultWrapper,
-	proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return op.tryJqImpl(params, result, proc, length, selectList, true)
+	proc *process.Process, length int) error {
+	return op.tryJqImpl(params, result, proc, length, true)
 }
 
 func (op *opBuiltInJq) tryJqImpl(params []*vector.Vector, result vector.FunctionResultWrapper,
-	proc *process.Process, length int, selectList *FunctionSelectList,
+	proc *process.Process, length int,
 	isTry bool) error {
 	rs := vector.MustFunctionResult[types.Varlena](result)
 	if length == 0 {
-		return nil
-	}
-
-	// special case
-	if selectList.IgnoreAllRow() {
-		rs.SetNullResult(uint64(length))
 		return nil
 	}
 
@@ -105,7 +102,7 @@ func (op *opBuiltInJq) tryJqImpl(params []*vector.Vector, result vector.Function
 					return err
 				}
 			}
-			return op.appendJqConstResult(rs, length, selectList)
+			return op.appendJqConstResult(rs, length)
 		}
 		return nil
 	} else if c1 {
@@ -118,7 +115,7 @@ func (op *opBuiltInJq) tryJqImpl(params []*vector.Vector, result vector.Function
 		} else {
 			for i := uint64(0); i < uint64(length); i++ {
 				v2, null2 := p2.GetStrValue(i)
-				if null2 || selectList.Contains(i) {
+				if null2 {
 					if err := rs.AppendBytes(nil, true); err != nil {
 						return err
 					}
@@ -163,7 +160,7 @@ func (op *opBuiltInJq) tryJqImpl(params []*vector.Vector, result vector.Function
 
 		for i := uint64(0); i < uint64(length); i++ {
 			v1, null1 := p1.GetStrValue(i)
-			if null1 || selectList.Contains(i) {
+			if null1 {
 				if err = rs.AppendBytes(nil, true); err != nil {
 					return err
 				}
@@ -189,7 +186,7 @@ func (op *opBuiltInJq) tryJqImpl(params []*vector.Vector, result vector.Function
 		for i := uint64(0); i < uint64(length); i++ {
 			v1, null1 := p1.GetStrValue(i)
 			v2, null2 := p2.GetStrValue(i)
-			if null1 || null2 || selectList.Contains(i) {
+			if null1 || null2 {
 				if err := rs.AppendBytes(nil, true); err != nil {
 					return err
 				}
@@ -226,10 +223,9 @@ func (op *opBuiltInJq) appendJqRowResult(rs *vector.FunctionResult[types.Varlena
 func (op *opBuiltInJq) appendJqConstResult(
 	rs *vector.FunctionResult[types.Varlena],
 	length int,
-	selectList *FunctionSelectList,
 ) (err error) {
 	defer op.enc.done()
-	return appendRepeatedBytesResultWithSelection(rs, op.enc.bytes(), length, selectList)
+	return appendRepeatedBytesResult(rs, op.enc.bytes(), length)
 }
 
 // run jq.  The result is stored in the encoder bytes().  If succeeded, caller
@@ -237,12 +233,39 @@ func (op *opBuiltInJq) appendJqConstResult(
 func (op *opBuiltInJq) jqImpl(jsonStr []byte, code *gojq.Code) error {
 	// first, turn jsonstr to any
 	var jv any
-	err := json.Unmarshal(jsonStr, &jv)
-	if err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(jsonStr))
+	decoder.UseNumber()
+	if err := decoder.Decode(&jv); err != nil {
+		var validated any
+		if syntaxErr := json.Unmarshal(jsonStr, &validated); syntaxErr != nil {
+			return syntaxErr
+		}
 		return err
+	}
+	// json.Decoder accepts multiple top-level values, while jq() accepts one
+	// JSON document. Preserve that contract and its existing syntax errors.
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		var validated any
+		if syntaxErr := json.Unmarshal(jsonStr, &validated); syntaxErr != nil {
+			return syntaxErr
+		}
+		if err == nil {
+			return moerr.NewInvalidInputNoCtx("multiple top-level JSON values")
+		}
+		return err
+	}
+	if jqJSONNumberOutOfFloat64Range(jsonStr) {
+		// Keep json.Unmarshal's historical range error while retaining the
+		// original json.Number values for integers that float64 can represent.
+		var validated any
+		if err := json.Unmarshal(jsonStr, &validated); err != nil {
+			return err
+		}
 	}
 
 	iter := code.Run(jv)
+	first := true
 	for {
 		v, ok := iter.Next()
 		if !ok {
@@ -253,12 +276,56 @@ func (op *opBuiltInJq) jqImpl(jsonStr []byte, code *gojq.Code) error {
 			return verr
 		}
 
+		if !first {
+			op.enc.w.WriteByte('\n')
+		}
 		if err := op.enc.encode(v); err != nil {
 			op.enc.done()
 			return err
 		}
+		first = false
 	}
 	return nil
+}
+
+func jqJSONNumberOutOfFloat64Range(data []byte) bool {
+	// The decoder above has already validated the JSON grammar. Scan the source
+	// so duplicate object keys cannot discard an out-of-range number before it
+	// is checked, while avoiding a second decoded object tree on the common path.
+	for i := 0; i < len(data); {
+		if data[i] == '"' {
+			i++
+			for i < len(data) {
+				if data[i] == '\\' {
+					i += 2
+					continue
+				}
+				if data[i] == '"' {
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if data[i] != '-' && (data[i] < '0' || data[i] > '9') {
+			i++
+			continue
+		}
+
+		start := i
+		for i < len(data) {
+			b := data[i]
+			if (b < '0' || b > '9') && b != '-' && b != '+' && b != '.' && b != 'e' && b != 'E' {
+				break
+			}
+			i++
+		}
+		if _, err := strconv.ParseFloat(string(data[start:i]), 64); err != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func (op *opBuiltInJq) getJqCode(jq string) (*gojq.Code, error) {
@@ -543,7 +610,7 @@ func (op *opBuiltInJsonRow) grow(length int) {
 }
 
 func (op *opBuiltInJsonRow) jsonRow(params []*vector.Vector, result vector.FunctionResultWrapper,
-	proc *process.Process, length int, selectList *FunctionSelectList) error {
+	proc *process.Process, length int) error {
 	op.grow(length)
 	defer func() {
 		for i := range op.enc[:length] {
@@ -592,18 +659,14 @@ func (op *opBuiltInJsonRow) jsonRow(params []*vector.Vector, result vector.Funct
 			encodeFloat[float32](op, params[i], ulen)
 		case types.T_float64:
 			encodeFloat[float64](op, params[i], ulen)
-		case types.T_decimal64:
-			encodeDecimal[types.Decimal64](op, params[i], ulen)
-		case types.T_decimal128:
-			encodeDecimal[types.Decimal128](op, params[i], ulen)
-		case types.T_date:
-			encodeFixedStringer[types.Date](op, params[i], ulen)
-		case types.T_time:
-			encodeFixedStringer[types.Time](op, params[i], ulen)
-		case types.T_datetime:
-			encodeFixedStringer[types.Datetime](op, params[i], ulen)
-		case types.T_timestamp:
-			encodeFixedStringer[types.Timestamp](op, params[i], ulen)
+		case types.T_bf16:
+			encodeLowPrecFloat[types.BF16](op, params[i], ulen)
+		case types.T_float16:
+			encodeLowPrecFloat[types.Float16](op, params[i], ulen)
+		case types.T_float8:
+			encodeLowPrecFloat[types.Float8](op, params[i], ulen)
+		case types.T_float4:
+			encodeLowPrecFloat[types.Float4](op, params[i], ulen)
 		case types.T_char, types.T_varchar, types.T_text:
 			encodeString(op, params[i], ulen)
 		case types.T_binary, types.T_varbinary, types.T_blob:
@@ -628,27 +691,26 @@ func (op *opBuiltInJsonRow) jsonRow(params []*vector.Vector, result vector.Funct
 		case types.T_array_uint8:
 			encodeNarrowArray[uint8](op, params[i], ulen,
 				func(x uint8) float64 { return float64(x) })
-		case types.T_uuid:
-			encodeFixedStringer[types.Uuid](op, params[i], ulen)
+		case types.T_array_float8, types.T_array_float4:
+			if err := encodeBlockScaledArray(op, params[i], ulen); err != nil {
+				return err
+			}
 		case types.T_json:
-			if err := encodeJson(op, params[i], ulen); err != nil {
+			if err := encodeJson(proc.Ctx, op, params[i], ulen); err != nil {
 				return err
 			}
 		default:
-			return moerr.NewInvalidInputf(proc.Ctx, "unsupported type for json_row: %v", fromType.String())
+			if !vector.SupportsAny(fromType.Oid) {
+				return moerr.NewInvalidInputf(proc.Ctx, "unsupported type for json_row: %v", fromType.String())
+			}
+			encodeValueText(op, params[i], ulen, proc.GetSessionInfo().TimeZone)
 		}
 	}
 
 	for j := 0; j < length; j++ {
 		op.enc[j].w.WriteByte(']')
-		if selectList.Contains(uint64(j)) {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-		} else {
-			if err := rs.AppendBytes(op.enc[j].bytes(), false); err != nil {
-				return err
-			}
+		if err := rs.AppendBytes(op.enc[j].bytes(), false); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -700,28 +762,22 @@ func encodeFloat[T constraints.Float](op *opBuiltInJsonRow, v *vector.Vector, le
 	}
 }
 
-func encodeDecimal[T types.DecimalWithFormat](op *opBuiltInJsonRow, v *vector.Vector, length uint64) {
-	p := vector.GenerateFunctionFixedTypeParameter[T](v)
-	fromTyp := v.GetType()
+// encodeValueText encodes each row as its types.ValueText: a decimal as a
+// JSON number, any other value as a JSON string. Timestamps are shown in
+// loc.
+func encodeValueText(op *opBuiltInJsonRow, v *vector.Vector, length uint64, loc *time.Location) {
+	typ := *v.GetType()
+	var buf []byte
 	for i := uint64(0); i < length; i++ {
-		v, null := p.GetValue(i)
-		if null {
+		if v.IsNull(i) {
 			op.enc[i].w.WriteString("null")
-		} else {
-			bs := []byte(v.Format(fromTyp.Scale))
-			op.enc[i].w.Write(bs)
+			continue
 		}
-	}
-}
-
-func encodeFixedStringer[T types.FixedWithStringer](op *opBuiltInJsonRow, v *vector.Vector, length uint64) {
-	p := vector.GenerateFunctionFixedTypeParameter[T](v)
-	for i := uint64(0); i < length; i++ {
-		v, null := p.GetValue(i)
-		if null {
-			op.enc[i].w.WriteString("null")
+		buf = types.AppendValueText(buf[:0], typ, vector.GetAny(v, int(i), false), loc)
+		if typ.Oid.IsDecimal() {
+			op.enc[i].w.Write(buf)
 		} else {
-			op.enc[i].encodeString(v.String())
+			op.enc[i].encodeString(string(buf))
 		}
 	}
 }
@@ -783,7 +839,45 @@ func encodeNarrowArray[T types.ArrayElement](op *opBuiltInJsonRow, v *vector.Vec
 	}
 }
 
-func encodeJson(op *opBuiltInJsonRow, v *vector.Vector, length uint64) error {
+// encodeLowPrecFloat writes bf16/float16/float8/float4 values as their float32 values.
+func encodeLowPrecFloat[T types.LowPrecFloat](op *opBuiltInJsonRow, v *vector.Vector, length uint64) {
+	p := vector.GenerateFunctionFixedTypeParameter[T](v)
+	for i := uint64(0); i < length; i++ {
+		v, null := p.GetValue(i)
+		if null {
+			op.enc[i].w.WriteString("null")
+		} else {
+			op.enc[i].encodeFloat64(float64(v.ToFloat32()))
+		}
+	}
+}
+
+// encodeBlockScaledArray writes vecf8/vecf4 cells as JSON arrays of their decoded values.
+func encodeBlockScaledArray(op *opBuiltInJsonRow, v *vector.Vector, length uint64) error {
+	p := vector.GenerateFunctionStrParameter(v)
+	for i := uint64(0); i < length; i++ {
+		cell, null := p.GetStrValue(i)
+		if null {
+			op.enc[i].w.WriteString("null")
+			continue
+		}
+		vv, err := types.BlockScaledToFloat32(cell)
+		if err != nil {
+			return err
+		}
+		op.enc[i].w.WriteByte('[')
+		for j, val := range vv {
+			if j > 0 {
+				op.enc[i].w.WriteByte(',')
+			}
+			op.enc[i].encodeFloat64(float64(val))
+		}
+		op.enc[i].w.WriteByte(']')
+	}
+	return nil
+}
+
+func encodeJson(ctx context.Context, op *opBuiltInJsonRow, v *vector.Vector, length uint64) error {
 	// GenStrParam: json is varlena also.
 	p := vector.GenerateFunctionStrParameter(v)
 	for i := uint64(0); i < length; i++ {
@@ -792,7 +886,7 @@ func encodeJson(op *opBuiltInJsonRow, v *vector.Vector, length uint64) error {
 			op.enc[i].w.WriteString("null")
 		} else {
 			bj := types.DecodeJson(v)
-			val, err := bj.MarshalJSON()
+			val, err := marshalJSONForFloatStringProof(ctx, bj)
 			// this should a valid json and we should never
 			// error here.   Check it anyway.
 			if err != nil {

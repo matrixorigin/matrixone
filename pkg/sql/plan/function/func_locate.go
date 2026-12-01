@@ -25,20 +25,14 @@ import (
 )
 
 // LOCATE(substr, str)
-func buildInLocate2Args(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+func buildInLocate2Args(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
 	rs := vector.MustFunctionResult[int64](result)
 	substrVs := vector.GenerateFunctionStrParameter(parameters[0])
 	strVs := vector.GenerateFunctionStrParameter(parameters[1])
-	uniformBinary, perRow := stringDomainMode(parameters[1])
+	uniformBinary := isBinaryStringVector(parameters[1], result.ArgumentIsBin(1))
 	caseInsensitive := types.IsCaseInsensitiveCollation(parameters[1].GetType().Charset)
 
 	for row := uint64(0); row < uint64(length); row++ {
-		if functionRowSkipped(selectList, row) {
-			if err := rs.Append(0, true); err != nil {
-				return err
-			}
-			continue
-		}
 		substr, null1 := substrVs.GetStrValue(row)
 		str, null2 := strVs.GetStrValue(row)
 		if null1 || null2 {
@@ -47,28 +41,22 @@ func buildInLocate2Args(parameters []*vector.Vector, result vector.FunctionResul
 			}
 			continue
 		}
-		binary := binaryStringAt(parameters[1], int(row), uniformBinary, perRow)
+		binary := uniformBinary
 		rs.AppendMustValue(locateString(substr, str, 1, binary, caseInsensitive))
 	}
 	return nil
 }
 
 // LOCATE(substr, str, position)
-func buildInLocate3Args(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+func buildInLocate3Args(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
 	rs := vector.MustFunctionResult[int64](result)
 	substrVs := vector.GenerateFunctionStrParameter(parameters[0])
 	strVs := vector.GenerateFunctionStrParameter(parameters[1])
 	posVs := vector.GenerateFunctionFixedTypeParameter[int64](parameters[2])
-	uniformBinary, perRow := stringDomainMode(parameters[1])
+	uniformBinary := isBinaryStringVector(parameters[1], result.ArgumentIsBin(1))
 	caseInsensitive := types.IsCaseInsensitiveCollation(parameters[1].GetType().Charset)
 
 	for row := uint64(0); row < uint64(length); row++ {
-		if functionRowSkipped(selectList, row) {
-			if err := rs.Append(0, true); err != nil {
-				return err
-			}
-			continue
-		}
 		substr, null1 := substrVs.GetStrValue(row)
 		str, null2 := strVs.GetStrValue(row)
 		position, null3 := posVs.GetValue(row)
@@ -78,7 +66,7 @@ func buildInLocate3Args(parameters []*vector.Vector, result vector.FunctionResul
 			}
 			continue
 		}
-		binary := binaryStringAt(parameters[1], int(row), uniformBinary, perRow)
+		binary := uniformBinary
 		rs.AppendMustValue(locateString(substr, str, position, binary, caseInsensitive))
 	}
 	return nil
@@ -134,24 +122,4 @@ func runeByteOffset(value string, runeIndex int64) (int, bool) {
 		offset += size
 	}
 	return offset, true
-}
-
-// Locate2Args is retained for direct callers and follows the existing text
-// general-ci approximation.
-func Locate2Args(str string, subStr string) int64 {
-	return locateString([]byte(subStr), []byte(str), 1, false, false)
-}
-
-// Locate3Args is retained for direct callers and uses character positions.
-func Locate3Args(str string, subStr string, pos int64) int64 {
-	return locateString([]byte(subStr), []byte(str), pos, false, false)
-}
-
-// getSubstring returns a suffix whose start is measured in characters.
-func getSubstring(str string, start int) string {
-	offset, ok := runeByteOffset(str, int64(start))
-	if !ok {
-		return ""
-	}
-	return str[offset:]
 }

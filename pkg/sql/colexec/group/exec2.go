@@ -15,9 +15,9 @@
 package group
 
 import (
-	"bytes"
 	"context"
 	"io"
+	"math"
 
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -74,12 +74,12 @@ func hasInactiveGroupingColumn(flags []bool) bool {
 	return false
 }
 
-// UsesGroupingAwareHash reports whether partial group keys use the extended
-// hash grammar that distinguishes a rolled-up grouping sentinel from SQL NULL.
-// MergeGroup must know this from the plan: an individual partial can contain
-// only the fully active grouping set and therefore carry no sentinel bits even
-// though later partials in the same stream do.
-func (group *Group) UsesGroupingAwareHash() bool {
+// ProducesGroupingSets reports whether this group emits grouping-set rows, in
+// which a rolled-up key is a NULL constant regardless of its declared type.
+// Its hash table must therefore keep NULL keys. MergeGroup must know this from
+// the plan: an individual partial can contain only the fully active grouping
+// set and therefore carry no rolled-up NULLs even though later partials do.
+func (group *Group) ProducesGroupingSets() bool {
 	return group != nil &&
 		(group.DynamicGrouping || hasInactiveGroupingColumn(group.GroupingFlag))
 }
@@ -88,18 +88,15 @@ func (group *Group) Prepare(proc *process.Process) (err error) {
 	group.diagnosticsLogged = false
 	group.ctr.state = vm.Build
 	if group.ctr.mp != nil {
-		group.ctr.free()
+		group.ctr.free(proc.Mp())
 	}
 	group.ctr.groupConcatSourceRowsUntrusted = proc != nil &&
 		!proc.GroupConcatSourceRowProvenanceTrusted()
-	group.ctr.prepareParamKind.Reset(group.Aggs)
 	group.ctr.aggExprs = group.Aggs
 	group.ctr.warningRetentionLimit = process.WarningDiagnosticRetentionLimitForProcess(proc)
 	group.ctr.warningRetentionSet = true
 	group.ctr.groupConcatWarnings.SetWarningBudget(
 		process.WarningDiagnosticBudgetForProcess(proc))
-	group.ctr.prepareParamKindWireV1 = prepareParamKindWireV1Enabled(proc) &&
-		hasPrepareParamKindPreservingAgg(group.Aggs)
 	group.ctr.mp = mpool.MustNewNoLock("group_mpool")
 	if group.ctr.allocationAccount != nil {
 		if err = group.ctr.mp.BindAllocationAccount(
@@ -111,24 +108,13 @@ func (group *Group) Prepare(proc *process.Process) (err error) {
 		if err != nil {
 			return err
 		}
+		if err = group.ctr.bindAllocationViews(proc); err != nil {
+			return err
+		}
 		if err = group.ctr.installRecoveryCapacity(); err != nil {
 			return err
 		}
 	}
-	group.ctr.legacyTextMinMax = useLegacyTextMinMaxForRemote(proc)
-	group.ctr.legacyVarianceState = useLegacyVarianceStateForRemote(proc)
-	group.ctr.legacyDecimalSumState = useLegacyDecimalSumState(proc)
-	group.ctr.legacyDecimalSumResult = useLegacyDecimalSumResultForRemote(proc, group.NeedEval)
-	group.ctr.legacyApproxPercentileState = useLegacyApproxPercentileStateForRemote(proc)
-	group.ctr.legacyHLLState = useLegacyHLLStateForRemote(proc)
-	group.ctr.floatZeroHLLState = useFloatZeroHLLStateForRemote(proc)
-	group.ctr.legacyVectorHLLState = useLegacyVectorHLLStateForRemote(proc)
-	group.ctr.legacyTextHLLAddState = useLegacyTextHLLAddStateForRemote(proc)
-	group.ctr.legacyFloatHLLAddState = useLegacyFloatHLLAddStateForRemote(proc)
-	// Freeze the FLOAT DISTINCT key policy before makeAggList creates any
-	// states. A pre-v79 remote producer keeps every legacy float key (including
-	// distinct NaN payloads); local and v79+ execution uses canonical keys.
-	group.ctr.legacyDistinctFloatKeys = !canonicalDistinctKeyWireEnabled(proc)
 	group.ctr.timeZone = proc.Base.SessionInfo.TimeZone
 
 	// debug,
@@ -155,6 +141,14 @@ func (group *Group) Prepare(proc *process.Process) (err error) {
 	if err = group.prepareGroupAndAggArg(proc); err != nil {
 		return err
 	}
+	if group.SortRollup {
+		if group.DynamicGrouping || hasInactiveGroupingColumn(group.GroupingFlag) {
+			return moerr.NewInternalErrorNoCtx("sort rollup does not support dynamic grouping metadata")
+		}
+		if err = group.prepareSortRollup(proc); err != nil {
+			return err
+		}
+	}
 
 	if err = group.PrepareProjectionWithAllocation(
 		proc, group.ctr.expressionAllocation); err != nil {
@@ -165,18 +159,17 @@ func (group *Group) Prepare(proc *process.Process) (err error) {
 }
 
 func (group *Group) prepareGroupAndAggArg(proc *process.Process) (err error) {
-	group.ctr.legacyH8CharSemantics = false
 	if len(group.ctr.groupByEvaluate.Executor) == len(group.GroupBy) {
 		group.ctr.groupByEvaluate.ResetForNextQuery()
 	} else {
 		// calculate the key width and key nullable, and hash table type.
-		group.ctr.keyWidth, group.ctr.keyNullable = 0, false
+		// A rolled-up key is a NULL constant even when its expression is NOT NULL.
+		group.ctr.keyWidth, group.ctr.keyNullable = 0, group.ProducesGroupingSets()
 		hashKeyCount := len(group.GroupBy)
 		if len(group.GroupByHashKey) > 0 {
 			hashKeyCount = len(group.GroupByHashKey)
 		}
 		compactHashKey := true
-		variableLengthKey := false
 		for i := 0; i < hashKeyCount; i++ {
 			exprIdx := i
 			if len(group.GroupByHashKey) > 0 {
@@ -200,18 +193,22 @@ func (group *Group) prepareGroupAndAggArg(proc *process.Process) (err error) {
 				// variable-length keys on the length-delimited HStr codec, even
 				// when their declared width happens to fit in eight bytes.
 				compactHashKey = false
-				variableLengthKey = true
 			}
 			width := GetKeyWidth(types.T(expr.Typ.Id), expr.Typ.Width, group.ctr.keyNullable)
-			group.ctr.keyWidth += int32(width)
+			// Width only selects the hash-key codec. A LONGTEXT key plus its
+			// NULL marker already exceeds int32; wrapping a composite width can
+			// misclassify real keys as H0 or H8. Saturate wide estimates
+			// while preserving exact widths for the eight-byte fast path.
+			if width < 0 || width > math.MaxInt32-int(group.ctr.keyWidth) {
+				group.ctr.keyWidth = math.MaxInt32
+			} else {
+				group.ctr.keyWidth += int32(width)
+			}
 		}
 
-		legacyShortVariableKey := variableLengthKey && group.ctr.keyWidth <= 8 &&
-			!groupHashStringWireEnabled(proc)
-		group.ctr.legacyH8CharSemantics = legacyShortVariableKey
-		if group.ctr.keyWidth == 0 {
+		if hashKeyCount == 0 {
 			group.ctr.mtyp = H0
-		} else if (compactHashKey || legacyShortVariableKey) && group.ctr.keyWidth <= 8 {
+		} else if compactHashKey && group.ctr.keyWidth <= 8 {
 			group.ctr.mtyp = H8
 		} else {
 			group.ctr.mtyp = HStr
@@ -221,19 +218,6 @@ func (group *Group) prepareGroupAndAggArg(proc *process.Process) (err error) {
 		// expects the historical H8 producer behavior. Keep that legacy wire until
 		// the shared rollout gate reaches v78; the planner prevents new plans from
 		// creating a new short-varlen remote boundary before then.
-
-		group.ctr.groupingAware = false
-		if group.DynamicGrouping {
-			group.ctr.mtyp = HStr
-			group.ctr.groupingAware = true
-		}
-		for _, flag := range group.GroupingFlag {
-			if !flag {
-				group.ctr.mtyp = HStr
-				group.ctr.groupingAware = true
-				break
-			}
-		}
 
 		// create group by evaluate
 		group.ctr.groupByEvaluate.Free()
@@ -291,6 +275,12 @@ func (group *Group) prepareGroupAndAggArg(proc *process.Process) (err error) {
 			)
 			if err != nil {
 				return err
+			}
+			for i, arg := range ag.GetArgExpressions() {
+				// Most aggregate arguments need no specialization discovery.
+				if f := arg.GetF(); f != nil && f.Func != nil && (f.Func.ObjName == "+" || f.Func.ObjName == "-" || f.Func.ObjName == "*") && types.T(arg.Typ.Id).IsDecimal() {
+					e.Executor[i] = colexec.FuseDecimalAggregateArgument(arg, e.Executor[i])
+				}
 			}
 			group.ctr.aggArgEvaluate = append(group.ctr.aggArgEvaluate, e)
 		}
@@ -351,6 +341,9 @@ func GetKeyWidth(id types.T, width0 int32, nullable bool) (width int) {
 		if id == types.T_array_bf16 || id == types.T_array_float16 {
 			width *= 2
 		}
+		if f, ok := id.BlockScaledFormat(); ok {
+			width = types.BlockScaledCellSize(f, width)
+		}
 		// T_array_int8 / T_array_uint8 are 1 byte/element -> width unchanged
 		// (width0 already counts).
 	} else {
@@ -370,6 +363,9 @@ func (group *Group) Call(
 	defer func() {
 		callErr = hashbuild.TerminalBudgetErrorForOperator(proc.Ctx, "group", callErr)
 	}()
+	if group.SortRollup {
+		return group.callSortRollup(proc)
+	}
 	var err error
 
 	var isCancel bool
@@ -464,19 +460,15 @@ func (group *Group) Call(
 
 		// spilling -- spill whatever left in memory, and load first spilled bucket.
 		if group.ctr.isSpilling() {
-			if group.ctr.distinctSpill != nil {
-				if _, err = group.ctr.drainExactCountDistinct(
-					proc, group.OpAnalyzer); err != nil {
-					return vm.CancelResult, err
-				}
-			}
 			if bytes, rows, err := group.ctr.spillDataToDisk(proc, group.OpAnalyzer, nil); err != nil {
 				return vm.CancelResult, err
 			} else {
 				group.OpAnalyzer.Spill(bytes)
 				group.OpAnalyzer.SpillRows(rows)
 			}
-			if group.ctr.distinctSpill != nil && group.ctr.mtyp != H0 {
+			// Only final evaluation may reduce exact keys to cardinalities.
+			// Partials retain identities for downstream DISTINCT deduplication.
+			if group.NeedEval && group.ctr.distinctSpill != nil && group.ctr.mtyp != H0 {
 				if err = group.ctr.prepareGroupedDistinctContributions(proc); err != nil {
 					return vm.CancelResult, err
 				}
@@ -536,13 +528,13 @@ func (group *Group) ensureRuntimeEmptyGroupingSet() error {
 	if len(group.ctr.aggList) != len(group.Aggs) {
 		group.ctr.aggList, err = group.ctr.makeAggList(group.Aggs)
 		if err != nil {
-			output.Clean(group.ctr.mp)
+			group.ctr.cleanGroupBatch(output)
 			return err
 		}
 	}
 	for _, agg := range group.ctr.aggList {
 		if err = agg.GroupGrow(1); err != nil {
-			output.Clean(group.ctr.mp)
+			group.ctr.cleanGroupBatch(output)
 			return err
 		}
 	}
@@ -632,27 +624,32 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 		// here is a strange loop.   our hash table exposed something called
 		// hashmap.UnitLimit -- which limits per iteration insert mini batch size.
 		count := bat.RowCount()
-		evaluated := false
 		var hashBytesBefore int64
+		var compactHitRows int64
+		compactEligible := !group.ProducesGroupingSets() &&
+			compactGroupExpressions(group.GroupBy)
 		if !group.ctr.hr.IsEmpty() {
 			hashBytesBefore = group.ctr.hr.Hash.Size()
+		}
+		if count > 0 {
+			if err = group.evaluateBuildInput(proc, bat); err != nil {
+				// A failed expression may already have side effects. There is
+				// no general safe way to replay a partially evaluated batch.
+				return false, err
+			}
 		}
 		for i := 0; i < count; i += hashmap.UnitLimit {
 			n := min(count-i, hashmap.UnitLimit)
 			var preview groupInsertPreview
-			var aggregateGroupScratch [hashmap.UnitLimit]uint64
+			// Only dynamic grouping needs to mask synthetic rows. Passing this
+			// scratch to aggregate interfaces makes it escape, so ordinary GROUP
+			// BY must not allocate a row-sized array for every input chunk.
+			var aggregateGroupScratch []uint64
+			if group.DynamicGrouping {
+				aggregateGroupScratch = make([]uint64, n)
+			}
 			for {
 				err = nil
-				if !evaluated {
-					if err = group.evaluateBuildInput(proc, bat); err != nil {
-						if retried, retryErr := group.retryBuildBatchAfterCapacity(proc, err); retried {
-							continue
-						} else {
-							return false, retryErr
-						}
-					}
-					evaluated = true
-				}
 				if group.ctr.hr.IsEmpty() {
 					err = group.ctr.buildHashTable(proc.Ctx, 0)
 					if err == nil {
@@ -662,14 +659,20 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 				if err == nil {
 					hashKeyVecs := group.ctr.hashKeyVectors(
 						group.ctr.groupByEvaluate.Vec)
-					err = group.ctr.hr.TxnItr.PreviewInsert(
-						i, n, hashKeyVecs,
-						group.ctr.hr.Hash.GroupCount(),
-						&group.ctr.hr.insertPlan)
-					if err == nil {
-						preview.values = group.ctr.hr.insertPlan.Values()
-						preview.inserted = group.ctr.hr.insertPlan.Inserted()
-						preview.newGroups = int(group.ctr.hr.insertPlan.NewGroups())
+					var compact bool
+					if compactEligible {
+						preview, compact, err = group.ctr.previewCompactGroups(hashKeyVecs, i, n)
+					}
+					if err == nil && !compact {
+						err = group.ctr.hr.TxnItr.PreviewInsert(
+							i, n, hashKeyVecs,
+							group.ctr.hr.Hash.GroupCount(),
+							&group.ctr.hr.insertPlan)
+						if err == nil {
+							preview.values = group.ctr.hr.insertPlan.Values()
+							preview.inserted = group.ctr.hr.insertPlan.Inserted()
+							preview.newGroups = int(group.ctr.hr.insertPlan.NewGroups())
+						}
 					}
 					if err == nil && preview.newGroups > 0 {
 						var growth uint64
@@ -683,7 +686,6 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 									proc, mpool.ErrAllocationAccountCapacity); !retried {
 									return false, retryErr
 								}
-								evaluated = false
 								continue
 							}
 						}
@@ -701,7 +703,7 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 					}
 					if err == nil {
 						err = group.ctr.hr.Hash.PreAlloc(
-							group.ctr.hr.insertPlan.NewGroups())
+							uint64(preview.newGroups))
 					}
 					if err == nil {
 						err = group.ctr.preflightBuildChunk(
@@ -760,11 +762,15 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 								return false, err
 							}
 						}
+						if preview.existingOnly {
+							compactHitRows += int64(n)
+						} else {
+							group.ctr.hr.publishCompactGroups(vals[:n])
+						}
 						break
 					}
 				}
 				if retried, retryErr := group.retryBuildBatchAfterCapacity(proc, err); retried {
-					evaluated = false
 					continue
 				} else {
 					return false, retryErr
@@ -772,6 +778,9 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 			}
 		} // end of mini batch for loop
 
+		if compactHitRows > 0 {
+			group.OpAnalyzer.GetOpStats().AddExtraStat("GroupCompactLookupRows", compactHitRows)
+		}
 		observeHashGrowth(group.OpAnalyzer.GetOpStats(), "GroupHashBuild", hashBytesBefore, group.ctr.hr.Hash.Size())
 		// Prefer subdividing eligible exact DISTINCT keys before generic Group
 		// spill. A hot group's key set can make progress only on this axis.
@@ -836,23 +845,45 @@ func dynamicGroupingAggregateGroups(
 	if marker == nil || marker.GetType().Oid != types.T_bool || offset < 0 || offset+len(groups) > marker.Length() {
 		return nil, moerr.NewInvalidInputNoCtx("invalid dynamic grouping aggregate marker")
 	}
+	if len(groups) == 0 {
+		return groups, nil
+	}
 
-	hasSynthetic := false
-	for i := range groups {
-		row := offset + i
-		if marker.IsNull(uint64(row)) {
+	// Projection produces constant markers, while shuffle can materialize them.
+	// Avoid inspecting every row of the ordinary constant-false marker.
+	if marker.IsConst() {
+		if marker.IsConstNull() {
 			return nil, moerr.NewInvalidInputNoCtx("dynamic grouping aggregate marker cannot be NULL")
 		}
-		if vector.GetFixedAtNoTypeCheck[bool](marker, row) {
-			hasSynthetic = true
+		if !vector.GetFixedAtNoTypeCheck[bool](marker, 0) {
+			return groups, nil
+		}
+		for i := range groups {
+			scratch[i] = aggexec.GroupNotMatched
+		}
+		return scratch[:len(groups)], nil
+	}
+
+	// Validate the entire selected window before changing scratch. NULLs outside
+	// this mini-batch are checked when their own window is consumed.
+	if nulls := marker.GetNulls(); nulls.Any() {
+		for i := range groups {
+			if nulls.Contains(uint64(offset + i)) {
+				return nil, moerr.NewInvalidInputNoCtx("dynamic grouping aggregate marker cannot be NULL")
+			}
 		}
 	}
-	if !hasSynthetic {
+	markers := vector.MustFixedColNoTypeCheck[bool](marker)[offset : offset+len(groups)]
+	firstSynthetic := 0
+	for firstSynthetic < len(markers) && !markers[firstSynthetic] {
+		firstSynthetic++
+	}
+	if firstSynthetic == len(markers) {
 		return groups, nil
 	}
 	copy(scratch, groups)
-	for i := range groups {
-		if vector.GetFixedAtNoTypeCheck[bool](marker, offset+i) {
+	for i := firstSynthetic; i < len(markers); i++ {
+		if markers[i] {
 			scratch[i] = aggexec.GroupNotMatched
 		}
 	}
@@ -863,20 +894,7 @@ func (group *Group) evaluateBuildInput(
 	proc *process.Process,
 	bat *batch.Batch,
 ) error {
-	if err := group.evaluateGroupByAndAggArgs(proc, bat); err != nil {
-		return err
-	}
-	for i := range group.Aggs {
-		if i >= len(group.ctr.aggArgEvaluate) ||
-			len(group.ctr.aggArgEvaluate[i].Vec) == 0 {
-			continue
-		}
-		arg := group.ctr.aggArgEvaluate[i].Vec[0]
-		if arg.Length() > 0 && !arg.AllNull() {
-			group.ctr.prepareParamKind.Observe(i, arg.GetPrepareParamKind())
-		}
-	}
-	return nil
+	return group.evaluateGroupByAndAggArgs(proc, bat)
 }
 
 func (group *Group) retryBuildBatchAfterCapacity(
@@ -898,7 +916,7 @@ func (group *Group) retryBuildBatchAfterCapacity(
 		return false, cause
 	}
 	before := group.ctr.hr.Hash.GroupCount()
-	bytes, rows, err := group.ctr.spillDataToDisk(proc, group.OpAnalyzer, nil)
+	bytes, rows, err := group.ctr.spillDataToDiskWithInput(proc, group.OpAnalyzer, nil, true)
 	if err != nil {
 		return false, err
 	}
@@ -934,22 +952,11 @@ func (ctr *container) buildHashTable(ctx context.Context, preAllocated uint64) e
 		false,
 		ctr.mtyp == HStr,
 		ctr.keyNullable,
-		ctr.groupingAware,
 		preAllocated,
 		ctr.hashAllocation,
 		ctr.hashIterator,
 	); err != nil {
 		return err
-	}
-	if ctr.mtyp == H8 && ctr.legacyH8CharSemantics {
-		legacy, ok := ctr.hr.Hash.(*hashmap.IntHashMap)
-		if !ok {
-			return moerr.NewInternalErrorNoCtx(
-				"legacy H8 CHAR semantics require IntHashMap")
-		}
-		if err := legacy.SetLegacyCharPadding(true); err != nil {
-			return err
-		}
 	}
 
 	// pre-allocate groups for each agg.
@@ -1005,23 +1012,27 @@ func (ctr *container) preflightBuildChunk(
 		}
 	}
 	preAllocateVectors := func(
-		destinations []*vector.Vector,
+		slot *groupByPreflight,
+		target *batch.Batch,
 		targetRows int,
 		flags []uint8,
 	) error {
-		for i, destination := range destinations {
+		slot.reset(target)
+		for i, destination := range target.Vecs {
 			if i >= len(vs) || vs[i] == nil {
 				return mpool.ErrAllocationAccountInvariant
 			}
-			if err := destination.PreExtendSelectedBatchValidated(
-				vs[i], offset, rows, flags, targetRows, ctr.mp,
-			); err != nil {
+			preflight, err := destination.PreExtendSelectedBatchValidated(
+				vs[i], offset, rows, flags, targetRows, ctr.groupByMP(),
+			)
+			if err != nil {
 				return err
 			}
+			slot.vecs[i] = preflight
 		}
 		return nil
 	}
-	cancelPreflight := cancelSelectedBatchPreflights
+	currentSlot, standbySlot := &ctr.groupByPreflights[0], &ctr.groupByPreflights[1]
 	var currentFlags, standbyFlags [hashmap.UnitLimit]uint8
 	currentRows, standbyRows := 0, 0
 	for row, flag := range insertList[:rows] {
@@ -1038,7 +1049,8 @@ func (ctr *container) preflightBuildChunk(
 	}
 	if currentRows > 0 {
 		if err := preAllocateVectors(
-			current.Vecs,
+			currentSlot,
+			current,
 			current.RowCount()+currentRows,
 			currentFlags[:rows],
 		); err != nil {
@@ -1046,17 +1058,18 @@ func (ctr *container) preflightBuildChunk(
 			return err
 		}
 	} else {
-		cancelPreflight(current.Vecs)
+		currentSlot.reset(nil)
 	}
 	if standbyRows == 0 && ctr.groupByStandby != nil {
-		cancelPreflight(ctr.groupByStandby.Vecs)
+		standbySlot.reset(nil)
 	}
 	if standbyRows > 0 {
 		if ctr.groupByStandby == nil {
 			return mpool.ErrAllocationAccountInvariant
 		}
 		if err := preAllocateVectors(
-			ctr.groupByStandby.Vecs,
+			standbySlot,
+			ctr.groupByStandby,
 			standbyRows,
 			standbyFlags[:rows],
 		); err != nil {
@@ -1073,20 +1086,11 @@ func (ctr *container) preflightBuildChunk(
 	return nil
 }
 
-func cancelSelectedBatchPreflights(vectors []*vector.Vector) {
-	for _, destination := range vectors {
-		destination.CancelSelectedBatchPreflight()
-	}
-}
-
+// cancelGroupByPreflights drops the selected-batch preflights of an
+// unpublished selection. It never releases admitted backing storage; a later
+// work unit may reuse that capacity.
 func (ctr *container) cancelGroupByPreflights() {
-	if len(ctr.groupByBatches) != 0 {
-		cancelSelectedBatchPreflights(
-			ctr.groupByBatches[len(ctr.groupByBatches)-1].Vecs)
-	}
-	if ctr.groupByStandby != nil {
-		cancelSelectedBatchPreflights(ctr.groupByStandby.Vecs)
-	}
+	ctr.clearGroupByPreflights()
 }
 
 func (ctr *container) boundedSpillReloadPreAlloc(bucketRows int64) uint64 {
@@ -1158,14 +1162,14 @@ func (ctr *container) createNewGroupByBatch(
 	return ctr.createNewGroupByBatchWithAllocation(
 		vs,
 		size,
-		ctr.groupByAllocation,
+		ctr.groupByMP(),
 	)
 }
 
 func (ctr *container) createNewGroupByBatchWithAllocation(
 	vs []*vector.Vector,
 	size int,
-	allocation *vector.AllocationAccountSelection,
+	mp *mpool.MPool,
 ) (*batch.Batch, error) {
 	// initialize the groupByTypes.   this is again very bad design.
 	// types should be resolved at plan time.
@@ -1175,42 +1179,30 @@ func (ctr *container) createNewGroupByBatchWithAllocation(
 		}
 	}
 
-	b := batch.NewOffHeapWithSize(len(ctr.groupByTypes))
+	b := batch.NewWithSize(len(ctr.groupByTypes))
 	for i, typ := range ctr.groupByTypes {
-		b.Vecs[i] = vector.NewOffHeapVecWithType(typ)
+		b.Vecs[i] = vector.NewVec(typ, mp)
 	}
-	if err := b.SetAllocationAccount(allocation); err != nil {
-		b.Clean(ctr.mp)
-		return nil, err
-	}
-	if err := b.PreExtend(ctr.mp, size); err != nil {
-		b.Clean(ctr.mp)
+	if err := b.PreExtend(mp, size); err != nil {
+		ctr.cleanGroupBatch(b)
 		return nil, err
 	}
 	b.SetRowCount(0)
 	return b, nil
 }
 
+// toIncrease is the exact selection count validated before hash publication.
+// Keep that count when splitting a chunk across output batches.
 func (ctr *container) appendGroupByBatch(
 	vs []*vector.Vector,
 	offset int,
 	insertList []uint8,
-) (int, error) {
-	return ctr.appendGroupByBatchWithStringSources(vs, offset, insertList, nil, 0)
-}
-
-func (ctr *container) appendGroupByBatchWithStringSources(
-	vs []*vector.Vector,
-	offset int,
-	insertList []uint8,
-	stringSources [][]types.StringSource,
-	stringSourceOffset int,
-) (int, error) {
-	toIncrease, _ := countNonZeroAndFindKth(insertList, len(insertList)+1)
+	toIncrease int,
+) error {
 	if toIncrease == 0 {
 		// A duplicate-only chunk must not create a fresh retained batch after
 		// the hash preview has committed no new groups.
-		return 0, nil
+		return nil
 	}
 
 	// first find the target batch.
@@ -1222,7 +1214,7 @@ func (ctr *container) appendGroupByBatchWithStringSources(
 			var err error
 			groupByBatch, err = ctr.createNewGroupByBatch(vs, aggBatchSize)
 			if err != nil {
-				return 0, err
+				return err
 			}
 		}
 		ctr.groupByBatches = append(ctr.groupByBatches, groupByBatch)
@@ -1234,27 +1226,21 @@ func (ctr *container) appendGroupByBatchWithStringSources(
 	addedRows := toIncrease
 	kth := -1
 	if toIncrease > spaceLeft {
-		_, kth = countNonZeroAndFindKth(insertList, spaceLeft)
+		kth = findKthNonZero(insertList, spaceLeft)
 		thisTime = insertList[:kth+1]
 		addedRows = spaceLeft
 	}
 
 	// there is enough space in the current batch to insert thisTime.
+	preflights := ctr.groupByPreflightsFor(currBatch)
 	for i, vec := range currBatch.Vecs {
-		var err error
-		if stringSources == nil {
-			err = vec.UnionBatchPreflighted(
-				vs[i], int64(offset), len(thisTime), thisTime, ctr.mp)
-		} else if i >= len(stringSources) || stringSourceOffset < 0 ||
-			stringSourceOffset+len(thisTime) > len(stringSources[i]) {
-			return 0, mpool.ErrAllocationAccountInvariant
-		} else {
-			err = vec.UnionBatchPreflightedWithStringSourcesDeferredNormalization(
-				vs[i], int64(offset), len(thisTime), thisTime,
-				stringSources[i][stringSourceOffset:stringSourceOffset+len(thisTime)], ctr.mp)
+		var preflight *vector.SelectedBatchPreflight
+		if i < len(preflights) {
+			preflight = &preflights[i]
 		}
-		if err != nil {
-			return 0, err
+		if err := vec.UnionBatchPreflighted(
+			vs[i], int64(offset), len(thisTime), thisTime, preflight, ctr.groupByMP()); err != nil {
+			return err
 		}
 	}
 	currBatch.AddRowCount(addedRows)
@@ -1262,14 +1248,10 @@ func (ctr *container) appendGroupByBatchWithStringSources(
 	if toIncrease > spaceLeft {
 		// there is not enough space in the current batch to insert thisTime.
 		// so we need to append the rest of the insertList to the next batch.
-		_, err := ctr.appendGroupByBatchWithStringSources(
-			vs, offset+kth+1, insertList[kth+1:], stringSources,
-			stringSourceOffset+kth+1)
-		if err != nil {
-			return 0, err
-		}
+		return ctr.appendGroupByBatch(
+			vs, offset+kth+1, insertList[kth+1:], toIncrease-spaceLeft)
 	}
-	return toIncrease, nil
+	return nil
 }
 
 func (group *Group) outputOneBatch(proc *process.Process) (vm.CallResult, error) {
@@ -1284,28 +1266,36 @@ func (group *Group) outputOneBatch(proc *process.Process) (vm.CallResult, error)
 	if group.NeedEval {
 		return group.ctr.outputOneBatchFinal(proc, group.OpAnalyzer, group.Aggs)
 	} else {
-		// The previous partial batch has returned to the caller. Only now may we
-		// release its state and materialize the next exact-key leaf.
-		if group.ctr.inputDone &&
-			group.ctr.currBatchIdx >= len(group.ctr.groupByBatches) &&
-			group.ctr.distinctSpill != nil {
-			loaded, err := group.ctr.loadNextDistinctPartialLeaf(proc)
-			if err != nil {
-				return vm.CancelResult, err
-			}
-			if !loaded {
-				group.ctr.state = vm.End
-				return vm.CancelResult, nil
+		// Retire the previous batch only after it has returned to the caller.
+		// Generic reload can drain more exact keys, so finish its queue before
+		// consuming exact-key leaves. Those leaves remain deferred until EOF.
+		if group.ctr.currBatchIdx >= len(group.ctr.groupByBatches) {
+			if len(group.ctr.spillBkts) != 0 {
+				if _, err := group.ctr.loadSpilledData(proc, group.OpAnalyzer, group.Aggs); err != nil {
+					return vm.CancelResult, err
+				}
+			} else if group.ctr.inputDone && group.ctr.distinctSpill != nil {
+				loaded, err := group.ctr.loadNextDistinctPartialLeaf(proc)
+				if err != nil {
+					return vm.CancelResult, err
+				}
+				if !loaded {
+					group.ctr.state = vm.End
+					return vm.CancelResult, nil
+				}
 			}
 		}
-		// no need to eval, we are in streaming mode.  spill never happen
-		// here.
+		// Publish intermediate aggregate state rather than final values.
 		res, hasMore, err := group.getNextIntermediateResult(proc)
 		if err != nil {
 			return vm.CancelResult, err
 		}
 		if !hasMore {
-			if group.ctr.inputDone {
+			if len(group.ctr.spillBkts) != 0 {
+				// Keep Eval until all generic spill buckets have been returned.
+				// Resetting or ending here would discard every remaining bucket.
+				group.ctr.state = vm.Eval
+			} else if group.ctr.inputDone {
 				if group.ctr.distinctSpill != nil {
 					// Keep Eval so the next Call can safely retire this returned
 					// batch before loading another exact-key leaf.
@@ -1322,6 +1312,40 @@ func (group *Group) outputOneBatch(proc *process.Process) (vm.CallResult, error)
 		}
 		return res, nil
 	}
+}
+
+// pooledWriter is an io.Writer over memory allocated from mp, for partial
+// results written without an allocation account. detach hands the bytes to a
+// new owner; free releases whatever was not detached.
+type pooledWriter struct {
+	mp   *mpool.MPool
+	data []byte
+}
+
+func (w *pooledWriter) Write(p []byte) (int, error) {
+	n := len(w.data)
+	if n+len(p) > cap(w.data) {
+		grown, err := w.mp.Grow(w.data, n+len(p), true)
+		if err != nil {
+			return 0, err
+		}
+		w.data = grown
+	}
+	w.data = append(w.data[:n], p...)
+	return len(p), nil
+}
+
+func (w *pooledWriter) detach() []byte {
+	data := w.data
+	w.data = nil
+	return data
+}
+
+func (w *pooledWriter) free() {
+	if cap(w.data) != 0 {
+		w.mp.Free(w.data)
+	}
+	w.data = nil
 }
 
 func (group *Group) getNextIntermediateResult(proc *process.Process) (vm.CallResult, bool, error) {
@@ -1342,10 +1366,11 @@ func (group *Group) getNextIntermediateResult(proc *process.Process) (vm.CallRes
 	// dump group state to a vector and put the vector into the batch.
 	// But well,
 	var (
-		legacyBuffer bytes.Buffer
-		accounted    *mpool.AccountedBuffer
-		writer       io.Writer = &legacyBuffer
+		pooled    = pooledWriter{mp: proc.Mp()}
+		accounted *mpool.AccountedBuffer
+		writer    io.Writer = &pooled
 	)
+	defer pooled.free()
 	if group.ctr.allocationAccount != nil {
 		var err error
 		accounted, err = mpool.NewAccountedBuffer(
@@ -1370,62 +1395,11 @@ func (group *Group) getNextIntermediateResult(proc *process.Process) (vm.CallRes
 	if err := types.WriteInt32(writer, nAggs); err != nil {
 		return vm.CancelResult, false, err
 	}
-	var prepareParamKindSources []prepareParamKindRowsSource
-	if group.ctr.prepareParamKindWireV1 {
-		prepareParamKindSources = make(
-			[]prepareParamKindRowsSource, len(group.ctr.aggList))
-	}
-	for i, ag := range group.ctr.aggList {
+	for _, ag := range group.ctr.aggList {
 		aggexec.SetGroupConcatSourceRowWire(ag, groupConcatSourceRowWireEnabled(proc))
-		aggexec.SetGroupConcatSourceRowProvenanceWire(
-			ag, groupConcatSourceRowProvenanceWireEnabled(proc))
-		// The FLOAT DISTINCT membership policy is frozen when the aggregate
-		// state is admitted. If the capability gate advances while a prepared
-		// Group is draining, keep legacy-policy state on the legacy framing;
-		// the v79 marker would make a receiver treat legacy float bytes as
-		// already canonical and preserve distinct NaN payloads incorrectly.
-		canonicalDistinctWire := canonicalDistinctKeyWireEnabled(proc) &&
-			!group.ctr.legacyDistinctFloatKeys
-		if aggexec.RequiresModernDistinctFloatKeyWire(ag) &&
-			!canonicalDistinctWire {
-			return vm.CancelResult, false, moerr.NewInvalidStateNoCtx(
-				"modern FLOAT DISTINCT key state requires MORPCVersion79")
-		}
-		aggexec.SetCanonicalDistinctKeyWire(
-			ag, canonicalDistinctWire)
-		if aggexec.RequiresCanonicalDistinctKeyWire(ag) &&
-			!canonicalDistinctKeyWireEnabled(proc) {
-			return vm.CancelResult, false, moerr.NewInvalidStateNoCtx(
-				"canonical DISTINCT argument keys require MORPCVersion79")
-		}
-		if vec := ag.PrepareParamKindVectorForChunk(curr); vec != nil &&
-			vec.HasBinaryStringMetadata() && !binaryStringWireEnabled(proc) {
-			return vm.CancelResult, false, moerr.NewInvalidStateNoCtx(
-				"aggregate binary-string metadata requires MORPCVersion18")
-		}
-		if vec := ag.PrepareParamKindVectorForChunk(curr); vec != nil &&
-			vec.HasExplicitTextStringMetadata() && !explicitTextWireEnabled(proc) {
-			return vm.CancelResult, false, moerr.NewInvalidStateNoCtx(
-				"aggregate explicit-text metadata requires MORPCVersion23")
-		}
-		if err := saveAggregateChunkForProtocol(
-			ag, curr, writer, stringSourceWireEnabled(proc)); err != nil {
-			return vm.CancelResult, false, err
-		}
-		if !group.ctr.prepareParamKindWireV1 ||
-			!group.Aggs[i].PreservesFirstArgPrepareParamKind() {
-			continue
-		}
-		var err error
-		prepareParamKindSources[i], err = newPrepareParamKindRowsSource(
-			ag.PrepareParamKindVectorForChunk(curr), nil)
-		if err != nil {
-			return vm.CancelResult, false, err
-		}
-	}
-	if group.ctr.prepareParamKindWireV1 {
-		if err := writePrepareParamKindTrailer(proc.Ctx, writer, group.Aggs,
-			&group.ctr.prepareParamKind, prepareParamKindSources); err != nil {
+		aggexec.SetGroupConcatSourceRowProvenanceWire(ag, proc != nil)
+		aggexec.SetCanonicalDistinctKeyWire(ag, true)
+		if err := ag.SaveIntermediateResultOfChunk(curr, writer); err != nil {
 			return vm.CancelResult, false, err
 		}
 	}
@@ -1434,8 +1408,7 @@ func (group *Group) getNextIntermediateResult(proc *process.Process) (vm.CallRes
 			return vm.CancelResult, false, err
 		}
 	} else {
-		batch.DropExtraBuffer()
-		batch.ExtraBuf = legacyBuffer.Bytes()
+		batch.AdoptExtraBuf(pooled.mp, pooled.detach())
 	}
 
 	res := vm.NewCallResult()

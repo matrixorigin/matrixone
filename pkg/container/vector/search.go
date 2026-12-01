@@ -18,225 +18,256 @@ import (
 	"bytes"
 	"sort"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 )
+
+// SearchFunc sets in out the rows of vec that match a storage search.
+//
+// out is owned by the caller and covers at least vec.Length() rows. A search
+// only sets bits: it never clears or resizes out, so running several
+// searches on the same out computes their union (an OR of disjuncts), and a
+// caller that wants one search's hits starts from a cleared out. The rows are
+// a set, so a search may visit them in any order (pk > x walks a sorted
+// block from its end).
+type SearchFunc = func(vec *Vector, out *bitmap.Bitmap)
 
 const kMinLenForSubVector = 4
 const kMaxLenForBinarySearch = 64
 
-func OrderedSearchOffsetsByLess[T types.OrderedT](ub T, closed bool, quick bool) func(vector *Vector) []int64 {
-	return func(vector *Vector) []int64 {
-		var sels []int64
-		rows := MustFixedColNoTypeCheck[T](vector)
-		if len(rows) == 0 {
-			return sels
-		}
+// The less/greater searches take quick on a sorted block. The matches are then
+// the rows before (less) or after (greater) the first row that fails, found by
+// a compare-only walk and set with one AddRange. The walk keeps the exact
+// first-failure semantics, which a binary search would not for values such as
+// a float NaN that break the order.
 
+func OrderedSearchOffsetsByLess[T types.OrderedT](ub T, closed bool, quick bool) SearchFunc {
+	match := func(v T) bool { return v < ub || closed && v == ub }
+	return func(vector *Vector, out *bitmap.Bitmap) {
+		rows := MustFixedColNoTypeCheck[T](vector)
+		if quick {
+			x := 0
+			for x < len(rows) && match(rows[x]) {
+				x++
+			}
+			out.AddRange(0, uint64(x))
+			return
+		}
 		for x := range rows {
-			if closed && rows[x] <= ub {
-				sels = append(sels, int64(x))
-			} else if !closed && rows[x] < ub {
-				sels = append(sels, int64(x))
-			} else if quick {
-				break
+			if match(rows[x]) {
+				out.Add(uint64(x))
 			}
 		}
-		return sels
 	}
 }
 
-func OrderedSearchOffsetsByGreat[T types.OrderedT](lb T, closed bool, quick bool) func(vector *Vector) []int64 {
-	return func(vector *Vector) []int64 {
-		var sels []int64
+func OrderedSearchOffsetsByGreat[T types.OrderedT](lb T, closed bool, quick bool) SearchFunc {
+	match := func(v T) bool { return v > lb || closed && v == lb }
+	return func(vector *Vector, out *bitmap.Bitmap) {
 		rows := MustFixedColNoTypeCheck[T](vector)
-		if len(rows) == 0 {
-			return sels
+		if quick {
+			x := len(rows)
+			for x > 0 && match(rows[x-1]) {
+				x--
+			}
+			out.AddRange(uint64(x), uint64(len(rows)))
+			return
 		}
-		ll := len(rows)
-		for x := ll - 1; x >= 0; x-- {
-			if closed && rows[x] >= lb {
-				sels = append(sels, int64(x))
-			} else if !closed && rows[x] > lb {
-				sels = append(sels, int64(x))
-			} else if quick {
-				break
+		for x := range rows {
+			if match(rows[x]) {
+				out.Add(uint64(x))
 			}
 		}
-		return sels
 	}
 }
 
 func FixedSizeSearchOffsetsByLessTypeChecked[
 	T types.FixedSizeTExceptStrType](
-	ub T, closed bool, quick bool, cmp func(a, b T) int) func(vector *Vector) []int64 {
-	return func(vector *Vector) []int64 {
-		var sels []int64
+	ub T, closed bool, quick bool, cmp func(a, b T) int) SearchFunc {
+	match := func(v T) bool {
+		c := cmp(v, ub)
+		return c < 0 || closed && c == 0
+	}
+	return func(vector *Vector, out *bitmap.Bitmap) {
 		rows := MustFixedColNoTypeCheck[T](vector)
-		if len(rows) == 0 {
-			return sels
+		if quick {
+			x := 0
+			for x < len(rows) && match(rows[x]) {
+				x++
+			}
+			out.AddRange(0, uint64(x))
+			return
 		}
-
 		for x := range rows {
-			if closed && cmp(rows[x], ub) <= 0 {
-				sels = append(sels, int64(x))
-			} else if !closed && cmp(rows[x], ub) < 0 {
-				sels = append(sels, int64(x))
-			} else if quick {
-				break
+			if match(rows[x]) {
+				out.Add(uint64(x))
 			}
 		}
-		return sels
 	}
 }
 
 func FixedSizeSearchOffsetsByGTTypeChecked[T types.FixedSizeTExceptStrType](
 	lb T, closed bool, quick bool, cmp func(a, b T) int,
-) func(vector *Vector) []int64 {
-	return func(vector *Vector) []int64 {
-		var sels []int64
+) SearchFunc {
+	match := func(v T) bool {
+		c := cmp(v, lb)
+		return c > 0 || closed && c == 0
+	}
+	return func(vector *Vector, out *bitmap.Bitmap) {
 		rows := MustFixedColNoTypeCheck[T](vector)
-		if len(rows) == 0 {
-			return sels
+		if quick {
+			x := len(rows)
+			for x > 0 && match(rows[x-1]) {
+				x--
+			}
+			out.AddRange(uint64(x), uint64(len(rows)))
+			return
 		}
-
-		for x := len(rows) - 1; x >= 0; x-- {
-			if closed && cmp(rows[x], lb) >= 0 {
-				sels = append(sels, int64(x))
-			} else if !closed && cmp(rows[x], lb) > 0 {
-				sels = append(sels, int64(x))
-			} else if quick {
-				break
+		for x := range rows {
+			if match(rows[x]) {
+				out.Add(uint64(x))
 			}
 		}
-		return sels
 	}
 }
 
-func VarlenSearchOffsetByLess(ub []byte, closed bool, quick bool) func(*Vector) []int64 {
-	return func(vector *Vector) []int64 {
-		var sels []int64
+func VarlenSearchOffsetByLess(ub []byte, closed bool, quick bool) SearchFunc {
+	match := func(v []byte) bool {
+		c := bytes.Compare(v, ub)
+		return c < 0 || closed && c == 0
+	}
+	return func(vector *Vector, out *bitmap.Bitmap) {
 		vecLen := vector.Length()
 		if vecLen == 0 {
-			return sels
+			return
 		}
-
+		if quick {
+			x := 0
+			for x < vecLen && match(vector.GetBytesAt(x)) {
+				x++
+			}
+			out.AddRange(0, uint64(x))
+			return
+		}
 		for x := 0; x < vecLen; x++ {
-			if closed && bytes.Compare(vector.GetBytesAt(x), ub) <= 0 {
-				sels = append(sels, int64(x))
-			} else if !closed && bytes.Compare(vector.GetBytesAt(x), ub) < 0 {
-				sels = append(sels, int64(x))
-			} else if quick {
-				break
+			if match(vector.GetBytesAt(x)) {
+				out.Add(uint64(x))
 			}
 		}
-
-		return sels
 	}
 }
 
-func VarlenSearchOffsetByGreat(lb []byte, closed bool, quick bool) func(*Vector) []int64 {
-	return func(vector *Vector) []int64 {
-		var sels []int64
+func VarlenSearchOffsetByGreat(lb []byte, closed bool, quick bool) SearchFunc {
+	match := func(v []byte) bool {
+		c := bytes.Compare(v, lb)
+		return c > 0 || closed && c == 0
+	}
+	return func(vector *Vector, out *bitmap.Bitmap) {
 		vecLen := vector.Length()
 		if vecLen == 0 {
-			return sels
+			return
 		}
-
-		for x := vecLen - 1; x >= 0; x-- {
-			if closed && bytes.Compare(vector.GetBytesAt(x), lb) >= 0 {
-				sels = append(sels, int64(x))
-			} else if !closed && bytes.Compare(vector.GetBytesAt(x), lb) > 0 {
-				sels = append(sels, int64(x))
-			} else if quick {
-				break
+		if quick {
+			x := vecLen
+			for x > 0 && match(vector.GetBytesAt(x-1)) {
+				x--
+			}
+			out.AddRange(uint64(x), uint64(vecLen))
+			return
+		}
+		for x := 0; x < vecLen; x++ {
+			if match(vector.GetBytesAt(x)) {
+				out.Add(uint64(x))
 			}
 		}
-
-		return sels
 	}
 }
 
 func OrderedLinearSearchOffsetByValFactory[T types.OrderedT | types.Decimal | types.Uuid](
-	vals []T, cmp func(T, T) int) func(*Vector) []int64 {
-	return func(vector *Vector) []int64 {
-		var sels []int64
+	vals []T, cmp func(T, T) int) SearchFunc {
+	if cmp == nil {
+		return func(vector *Vector, out *bitmap.Bitmap) {
+			for row, value := range MustFixedColNoTypeCheck[T](vector) {
+				for _, candidate := range vals {
+					if value == candidate {
+						out.Add(uint64(row))
+						break
+					}
+				}
+			}
+		}
+	}
+	return func(vector *Vector, out *bitmap.Bitmap) {
 		rows := MustFixedColNoTypeCheck[T](vector)
 		if len(rows) == 0 {
-			return sels
+			return
 		}
 		// sort the rows first maybe better if there has many vals
 		for x := range rows {
 			for y := range vals {
-				if (cmp != nil && cmp(rows[x], vals[y]) == 0) || (cmp == nil && rows[x] == vals[y]) {
-					sels = append(sels, int64(x))
+				if cmp(rows[x], vals[y]) == 0 {
+					out.Add(uint64(x))
 					break
 				}
 			}
 		}
-		return sels
 	}
 }
 
 func FixedSizeLinearSearchOffsetByValFactory[T types.Decimal | types.Uuid](
-	vals []T, cmp func(T, T) int) func(*Vector) []int64 {
+	vals []T, cmp func(T, T) int) SearchFunc {
 	return OrderedLinearSearchOffsetByValFactory(vals, cmp)
 }
 
-func VarlenLinearSearchOffsetByValFactory(vals [][]byte) func(*Vector) []int64 {
-	return func(vector *Vector) []int64 {
-		var sels []int64
+func VarlenLinearSearchOffsetByValFactory(vals [][]byte) SearchFunc {
+	return func(vector *Vector, out *bitmap.Bitmap) {
 		vecLen := vector.Length()
 		if vecLen == 0 {
-			return sels
+			return
 		}
 		for x := 0; x < vecLen; x++ {
 			for y := range vals {
 				if bytes.Equal(vals[y], vector.GetBytesAt(x)) {
-					sels = append(sels, int64(x))
+					out.Add(uint64(x))
 					break
 				}
 			}
 		}
-		return sels
 	}
 }
 
-func LinearCollectOffsetsByPrefixEqFactory(val []byte) func(*Vector) []int64 {
-	return func(vector *Vector) []int64 {
-		var sels []int64
+func LinearCollectOffsetsByPrefixEqFactory(val []byte) SearchFunc {
+	return func(vector *Vector, out *bitmap.Bitmap) {
 		vecLen := vector.Length()
 		if vecLen == 0 {
-			return sels
+			return
 		}
 		col, area := MustVarlenaRawData(vector)
 		for x := 0; x < vecLen; x++ {
 			if bytes.HasPrefix(col[x].GetByteSlice(area), val) {
-				sels = append(sels, int64(x))
+				out.Add(uint64(x))
 			}
 		}
-		return sels
 	}
 }
 
-func LinearCollectOffsetsByPrefixBetweenFactory(lb, ub []byte) func(*Vector) []int64 {
-	return func(vector *Vector) []int64 {
-		var sels []int64
+func LinearCollectOffsetsByPrefixBetweenFactory(lb, ub []byte) SearchFunc {
+	return func(vector *Vector, out *bitmap.Bitmap) {
 		vecLen := vector.Length()
 		if vecLen == 0 {
-			return sels
+			return
 		}
 		col, area := MustVarlenaRawData(vector)
 		for x := 0; x < vecLen; x++ {
 			bb := col[x].GetByteSlice(area)
 			if types.PrefixCompare(bb, lb) >= 0 && types.PrefixCompare(bb, ub) <= 0 {
-				sels = append(sels, int64(x))
+				out.Add(uint64(x))
 			}
 		}
-		return sels
 	}
 }
 
-func LinearCollectOffsetsByBetweenString(lb, ub string, hint uint8) func(*Vector) []int64 {
+func LinearCollectOffsetsByBetweenString(lb, ub string, hint uint8) SearchFunc {
 	// 0: [,]
 	// 1: (,]
 	// 2: [,)
@@ -254,26 +285,24 @@ func LinearCollectOffsetsByBetweenString(lb, ub string, hint uint8) func(*Vector
 	default:
 		panic(hint)
 	}
-	return func(vector *Vector) []int64 {
-		var sels []int64
+	return func(vector *Vector, out *bitmap.Bitmap) {
 		vecLen := vector.Length()
 		if vecLen == 0 {
-			return sels
+			return
 		}
 		col, area := MustVarlenaRawData(vector)
 		for x := 0; x < vecLen; x++ {
 			if check(col[x].UnsafeGetString(area)) {
-				sels = append(sels, int64(x))
+				out.Add(uint64(x))
 			}
 			//if cols[x] >= lb && cols[x] <= ub {
 			//
 			//}
 		}
-		return sels
 	}
 }
 
-func LinearCollectOffsetsByBetweenFactory[T types.BuiltinNumber | types.Times | types.Enum](lb, ub T, hint uint8) func(*Vector) []int64 {
+func LinearCollectOffsetsByBetweenFactory[T types.BuiltinNumber | types.Times | types.Enum](lb, ub T, hint uint8) SearchFunc {
 	// 0: [,]
 	// 1: (,]
 	// 2: [,)
@@ -291,50 +320,45 @@ func LinearCollectOffsetsByBetweenFactory[T types.BuiltinNumber | types.Times | 
 	default:
 		panic(hint)
 	}
-	return func(vector *Vector) []int64 {
-		var sels []int64
+	return func(vector *Vector, out *bitmap.Bitmap) {
 		vecLen := vector.Length()
 		if vecLen == 0 {
-			return sels
+			return
 		}
 		cols := MustFixedColNoTypeCheck[T](vector)
 		for x := 0; x < vecLen; x++ {
 			if check(cols[x]) {
-				sels = append(sels, int64(x))
+				out.Add(uint64(x))
 			}
 			//if cols[x] >= lb && cols[x] <= ub {
 			//
 			//}
 		}
-		return sels
 	}
 }
 
 func FixedSizedLinearCollectOffsetsByBetweenFactory[
-	T types.FixedSizeTExceptStrType](lb, ub T, cmp func(T, T) int) func(*Vector) []int64 {
-	return func(vector *Vector) []int64 {
-		var sels []int64
+	T types.FixedSizeTExceptStrType](lb, ub T, cmp func(T, T) int) SearchFunc {
+	return func(vector *Vector, out *bitmap.Bitmap) {
 		vecLen := vector.Length()
 		if vecLen == 0 {
-			return sels
+			return
 		}
 		cols := MustFixedColNoTypeCheck[T](vector)
 		for x := 0; x < vecLen; x++ {
 			if cmp(cols[x], lb) >= 0 && cmp(cols[x], ub) <= 0 {
-				sels = append(sels, int64(x))
+				out.Add(uint64(x))
 			}
 		}
-		return sels
 	}
 }
 
-func LinearCollectOffsetsByPrefixInFactory(rvec *Vector) func(*Vector) []int64 {
-	return func(lvec *Vector) []int64 {
-		var sels []int64
+func LinearCollectOffsetsByPrefixInFactory(rvec *Vector) SearchFunc {
+	return func(lvec *Vector, out *bitmap.Bitmap) {
 		lvecLen := lvec.Length()
 		rvecLen := rvec.Length()
 		if lvecLen == 0 || rvecLen == 0 {
-			return sels
+			return
 		}
 		lcol, larea := MustVarlenaRawData(lvec)
 		rcol, rarea := MustVarlenaRawData(rvec)
@@ -343,21 +367,19 @@ func LinearCollectOffsetsByPrefixInFactory(rvec *Vector) func(*Vector) []int64 {
 			bb := lcol[x].GetByteSlice(larea)
 			for y := 0; y < rvecLen; y++ {
 				if types.PrefixCompare(bb, rcol[y].GetByteSlice(rarea)) == 0 {
-					sels = append(sels, int64(x))
+					out.Add(uint64(x))
 					break
 				}
 			}
 		}
-		return sels
 	}
 }
 
-func OrderedBinarySearchOffsetByValFactory[T types.OrderedT](vals []T) func(*Vector) []int64 {
-	return func(vec *Vector) []int64 {
-		var sels []int64
+func OrderedBinarySearchOffsetByValFactory[T types.OrderedT](vals []T) SearchFunc {
+	return func(vec *Vector, out *bitmap.Bitmap) {
 		rows := MustFixedColNoTypeCheck[T](vec)
 		if len(rows) == 0 || len(vals) == 0 {
-			return sels
+			return
 		}
 		subVals := vals
 		if len(vals) >= kMinLenForSubVector {
@@ -371,7 +393,7 @@ func OrderedBinarySearchOffsetByValFactory[T types.OrderedT](vals []T) func(*Vec
 			})
 			subVals = vals[lowerBound:upperBound]
 			if len(subVals) == 0 {
-				return sels
+				return
 			}
 		}
 
@@ -394,9 +416,7 @@ func OrderedBinarySearchOffsetByValFactory[T types.OrderedT](vals []T) func(*Vec
 					for runEnd < n1 && rows[runEnd] == subVals[i] {
 						runEnd++
 					}
-					for j := pos; j < runEnd; j++ {
-						sels = append(sels, int64(j))
-					}
+					out.AddRange(uint64(pos), uint64(runEnd))
 					start = runEnd
 					continue
 				}
@@ -412,9 +432,7 @@ func OrderedBinarySearchOffsetByValFactory[T types.OrderedT](vals []T) func(*Vec
 					for i1 < n1 && rows[i1] == val {
 						i1++
 					}
-					for j := runStart; j < i1; j++ {
-						sels = append(sels, int64(j))
-					}
+					out.AddRange(uint64(runStart), uint64(i1))
 					for i2 < n2 && subVals[i2] == val {
 						i2++
 					}
@@ -426,16 +444,14 @@ func OrderedBinarySearchOffsetByValFactory[T types.OrderedT](vals []T) func(*Vec
 			}
 		}
 
-		return sels
 	}
 }
 
-func VarlenBinarySearchOffsetByValFactory(vals [][]byte) func(*Vector) []int64 {
-	return func(vec *Vector) []int64 {
-		var sels []int64
+func VarlenBinarySearchOffsetByValFactory(vals [][]byte) SearchFunc {
+	return func(vec *Vector, out *bitmap.Bitmap) {
 		n1 := vec.Length()
 		if n1 == 0 || len(vals) == 0 {
-			return sels
+			return
 		}
 		varlenas := MustFixedColNoTypeCheck[types.Varlena](vec)
 		area := vec.GetArea()
@@ -450,7 +466,7 @@ func VarlenBinarySearchOffsetByValFactory(vals [][]byte) func(*Vector) []int64 {
 			})
 			subVals = vals[lowerBound:upperBound]
 			if len(subVals) == 0 {
-				return sels
+				return
 			}
 		}
 
@@ -472,9 +488,7 @@ func VarlenBinarySearchOffsetByValFactory(vals [][]byte) func(*Vector) []int64 {
 					for runEnd < n1 && bytes.Equal(varlenas[runEnd].GetByteSlice(area), subVals[i]) {
 						runEnd++
 					}
-					for j := pos; j < runEnd; j++ {
-						sels = append(sels, int64(j))
-					}
+					out.AddRange(uint64(pos), uint64(runEnd))
 					start = runEnd
 					continue
 				}
@@ -491,9 +505,7 @@ func VarlenBinarySearchOffsetByValFactory(vals [][]byte) func(*Vector) []int64 {
 					for i1 < n1 && bytes.Equal(varlenas[i1].GetByteSlice(area), val) {
 						i1++
 					}
-					for j := runStart; j < i1; j++ {
-						sels = append(sels, int64(j))
-					}
+					out.AddRange(uint64(runStart), uint64(i1))
 					for i2 < n2 && bytes.Equal(subVals[i2], val) {
 						i2++
 					}
@@ -505,16 +517,14 @@ func VarlenBinarySearchOffsetByValFactory(vals [][]byte) func(*Vector) []int64 {
 			}
 		}
 
-		return sels
 	}
 }
 
-func FixedSizedBinarySearchOffsetByValFactory[T any](vals []T, cmp func(T, T) int) func(*Vector) []int64 {
-	return func(vec *Vector) []int64 {
-		var sels []int64
+func FixedSizedBinarySearchOffsetByValFactory[T any](vals []T, cmp func(T, T) int) SearchFunc {
+	return func(vec *Vector, out *bitmap.Bitmap) {
 		rows := MustFixedColNoTypeCheck[T](vec)
 		if len(rows) == 0 || len(vals) == 0 {
-			return sels
+			return
 		}
 
 		subVals := vals
@@ -529,7 +539,7 @@ func FixedSizedBinarySearchOffsetByValFactory[T any](vals []T, cmp func(T, T) in
 			})
 			subVals = vals[lowerBound:upperBound]
 			if len(subVals) == 0 {
-				return sels
+				return
 			}
 		}
 
@@ -552,9 +562,7 @@ func FixedSizedBinarySearchOffsetByValFactory[T any](vals []T, cmp func(T, T) in
 					for runEnd < n1 && cmp(rows[runEnd], subVals[i]) == 0 {
 						runEnd++
 					}
-					for j := pos; j < runEnd; j++ {
-						sels = append(sels, int64(j))
-					}
+					out.AddRange(uint64(pos), uint64(runEnd))
 					start = runEnd
 					continue
 				}
@@ -571,9 +579,7 @@ func FixedSizedBinarySearchOffsetByValFactory[T any](vals []T, cmp func(T, T) in
 					for i1 < n1 && cmp(rows[i1], val) == 0 {
 						i1++
 					}
-					for j := runStart; j < i1; j++ {
-						sels = append(sels, int64(j))
-					}
+					out.AddRange(uint64(runStart), uint64(i1))
 					for i2 < n2 && cmp(subVals[i2], val) == 0 {
 						i2++
 					}
@@ -585,15 +591,14 @@ func FixedSizedBinarySearchOffsetByValFactory[T any](vals []T, cmp func(T, T) in
 			}
 		}
 
-		return sels
 	}
 }
 
-func CollectOffsetsByPrefixEqFactory(val []byte) func(*Vector) []int64 {
-	return func(lvec *Vector) []int64 {
+func CollectOffsetsByPrefixEqFactory(val []byte) SearchFunc {
+	return func(lvec *Vector, out *bitmap.Bitmap) {
 		lvlen := lvec.Length()
 		if lvlen == 0 {
-			return nil
+			return
 		}
 		lcol, larea := MustVarlenaRawData(lvec)
 		start, _ := sort.Find(lvlen, func(i int) int {
@@ -604,48 +609,40 @@ func CollectOffsetsByPrefixEqFactory(val []byte) func(*Vector) []int64 {
 			end++
 		}
 		if start == end {
-			return nil
+			return
 		}
-		sels := make([]int64, end-start)
-		for i := start; i < end; i++ {
-			sels[i-start] = int64(i)
-		}
-		return sels
+		out.AddRange(uint64(start), uint64(end))
 	}
 }
 
-func CollectOffsetsByPrefixBetweenFactory(lval, rval []byte) func(*Vector) []int64 {
-	return func(lvec *Vector) []int64 {
+func CollectOffsetsByPrefixBetweenFactory(lval, rval []byte) SearchFunc {
+	return func(lvec *Vector, out *bitmap.Bitmap) {
 		lvlen := lvec.Length()
 		if lvlen == 0 {
-			return nil
+			return
 		}
 		lcol, larea := MustVarlenaRawData(lvec)
 		start := sort.Search(lvlen, func(i int) bool {
 			return bytes.Compare(lcol[i].GetByteSlice(larea), lval) >= 0
 		})
 		if start == lvlen {
-			return nil
+			return
 		}
 		end := sort.Search(lvlen, func(i int) bool {
 			return types.PrefixCompare(lcol[i].GetByteSlice(larea), rval) > 0
 		})
 		if start >= end {
-			return nil
+			return
 		}
-		sels := make([]int64, end-start)
-		for i := start; i < end; i++ {
-			sels[i-start] = int64(i)
-		}
-		return sels
+		out.AddRange(uint64(start), uint64(end))
 	}
 }
 
-func CollectOffsetsByPrefixInRangeFactory(lb, ub []byte, hint uint8) func(*Vector) []int64 {
-	return func(lvec *Vector) []int64 {
+func CollectOffsetsByPrefixInRangeFactory(lb, ub []byte, hint uint8) SearchFunc {
+	return func(lvec *Vector, out *bitmap.Bitmap) {
 		lvlen := lvec.Length()
 		if lvlen == 0 {
-			return nil
+			return
 		}
 		lcol, larea := MustVarlenaRawData(lvec)
 		var start, end int
@@ -680,22 +677,17 @@ func CollectOffsetsByPrefixInRangeFactory(lb, ub []byte, hint uint8) func(*Vecto
 			})
 		}
 		if start >= end {
-			return nil
+			return
 		}
-		sels := make([]int64, end-start)
-		for i := start; i < end; i++ {
-			sels[i-start] = int64(i)
-		}
-		return sels
+		out.AddRange(uint64(start), uint64(end))
 	}
 }
 
-func LinearCollectOffsetsByPrefixInRangeFactory(lb, ub []byte, hint uint8) func(*Vector) []int64 {
-	return func(vector *Vector) []int64 {
-		var sels []int64
+func LinearCollectOffsetsByPrefixInRangeFactory(lb, ub []byte, hint uint8) SearchFunc {
+	return func(vector *Vector, out *bitmap.Bitmap) {
 		vecLen := vector.Length()
 		if vecLen == 0 {
-			return sels
+			return
 		}
 		col, area := MustVarlenaRawData(vector)
 		for x := 0; x < vecLen; x++ {
@@ -714,41 +706,36 @@ func LinearCollectOffsetsByPrefixInRangeFactory(lb, ub []byte, hint uint8) func(
 				match = cmpLB > 0 && cmpUB < 0
 			}
 			if match {
-				sels = append(sels, int64(x))
+				out.Add(uint64(x))
 			}
 		}
-		return sels
 	}
 }
 
-func CollectOffsetsByBetweenWithCompareFactory[T types.FixedSizeTExceptStrType](lval, rval T, cmp func(T, T) int) func(*Vector) []int64 {
-	return func(vec *Vector) []int64 {
+func CollectOffsetsByBetweenWithCompareFactory[T types.FixedSizeTExceptStrType](lval, rval T, cmp func(T, T) int) SearchFunc {
+	return func(vec *Vector, out *bitmap.Bitmap) {
 		vecLen := vec.Length()
 		if vecLen == 0 {
-			return nil
+			return
 		}
 		cols := MustFixedColNoTypeCheck[T](vec)
 		start := sort.Search(vecLen, func(i int) bool {
 			return cmp(cols[i], lval) >= 0
 		})
 		if start == vecLen {
-			return nil
+			return
 		}
 		end := sort.Search(vecLen, func(i int) bool {
 			return cmp(cols[i], rval) > 0
 		})
 		if start == end {
-			return nil
+			return
 		}
-		sels := make([]int64, end-start)
-		for i := start; i < end; i++ {
-			sels[i-start] = int64(i)
-		}
-		return sels
+		out.AddRange(uint64(start), uint64(end))
 	}
 }
 
-func CollectOffsetsByBetweenFactory[T types.BuiltinNumber | types.Times | types.Enum](lval, rval T, hint uint8) func(*Vector) []int64 {
+func CollectOffsetsByBetweenFactory[T types.BuiltinNumber | types.Times | types.Enum](lval, rval T, hint uint8) SearchFunc {
 	// 0: [,]
 	// 1: (,]
 	// 2: [,)
@@ -771,10 +758,10 @@ func CollectOffsetsByBetweenFactory[T types.BuiltinNumber | types.Times | types.
 		panic(hint)
 	}
 
-	return func(vec *Vector) []int64 {
+	return func(vec *Vector, out *bitmap.Bitmap) {
 		vecLen := vec.Length()
 		if vecLen == 0 {
-			return nil
+			return
 		}
 		cols := MustFixedColNoTypeCheck[T](vec)
 		start := sort.Search(vecLen, func(i int) bool {
@@ -782,24 +769,20 @@ func CollectOffsetsByBetweenFactory[T types.BuiltinNumber | types.Times | types.
 			return cmpLeft(cols[i], lval)
 		})
 		if start == vecLen {
-			return nil
+			return
 		}
 		end := sort.Search(vecLen, func(i int) bool {
 			//return cols[i] > rval
 			return cmpRight(cols[i], rval)
 		})
 		if start >= end {
-			return nil
+			return
 		}
-		sels := make([]int64, end-start)
-		for i := start; i < end; i++ {
-			sels[i-start] = int64(i)
-		}
-		return sels
+		out.AddRange(uint64(start), uint64(end))
 	}
 }
 
-func CollectOffsetsByBetweenString(lval, rval string, hint uint8) func(*Vector) []int64 {
+func CollectOffsetsByBetweenString(lval, rval string, hint uint8) SearchFunc {
 	// 0: [,]
 	// 1: (,]
 	// 2: [,)
@@ -822,10 +805,10 @@ func CollectOffsetsByBetweenString(lval, rval string, hint uint8) func(*Vector) 
 		panic(hint)
 	}
 
-	return func(vec *Vector) []int64 {
+	return func(vec *Vector, out *bitmap.Bitmap) {
 		vecLen := vec.Length()
 		if vecLen == 0 {
-			return nil
+			return
 		}
 		col, area := MustVarlenaRawData(vec)
 		start := sort.Search(vecLen, func(i int) bool {
@@ -833,20 +816,16 @@ func CollectOffsetsByBetweenString(lval, rval string, hint uint8) func(*Vector) 
 			return cmpLeft(col[i].UnsafeGetString(area), lval)
 		})
 		if start == vecLen {
-			return nil
+			return
 		}
 		end := sort.Search(vecLen, func(i int) bool {
 			//return cols[i] > rval
 			return cmpRight(col[i].UnsafeGetString(area), rval)
 		})
 		if start >= end {
-			return nil
+			return
 		}
-		sels := make([]int64, end-start)
-		for i := start; i < end; i++ {
-			sels[i-start] = int64(i)
-		}
-		return sels
+		out.AddRange(uint64(start), uint64(end))
 	}
 }
 
@@ -869,22 +848,20 @@ func CollectOffsetsByBetweenString(lval, rval string, hint uint8) func(*Vector) 
 //     zone-map PrefixIn rely on.
 //
 // Do not call this directly on data that is not known to be sorted.
-func CollectOffsetsByPrefixInFactory(rvec *Vector) func(*Vector) []int64 {
-	return func(lvec *Vector) []int64 {
+func CollectOffsetsByPrefixInFactory(rvec *Vector) SearchFunc {
+	return func(lvec *Vector, out *bitmap.Bitmap) {
 		lvlen := lvec.Length()
 		if lvlen == 0 {
-			return nil
+			return
 		}
 
 		rvlen := rvec.Length()
 		if rvlen == 0 {
-			return nil
+			return
 		}
 
 		lcol, larea := MustVarlenaRawData(lvec)
 		rcol, rarea := MustVarlenaRawData(rvec)
-
-		sels := make([]int64, 0, rvlen)
 
 		rpos := 0
 		rval := rcol[0].GetByteSlice(rarea)
@@ -903,7 +880,7 @@ func CollectOffsetsByPrefixInFactory(rvec *Vector) func(*Vector) []int64 {
 			}
 			if cmp == 0 {
 				// lval has rval as a prefix (PrefixCompare == 0 iff HasPrefix).
-				sels = append(sels, int64(i))
+				out.Add(uint64(i))
 				i++
 				continue
 			}
@@ -918,7 +895,6 @@ func CollectOffsetsByPrefixInFactory(rvec *Vector) func(*Vector) []int64 {
 			i = gallopPrefixGE(lcol, larea, rval, i+1, lvlen)
 		}
 
-		return sels
 	}
 }
 

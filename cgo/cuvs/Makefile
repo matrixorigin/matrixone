@@ -29,13 +29,18 @@ INCLUDES := -I. $(MO_GPU_CFLAGS) $(foreach root,$(MO_GPU_RAPIDS_INCLUDE_DIRS),-I
 # being dropped with a -Wunknown-pragmas warning.
 #
 # HOST_ARCH gates the auto-vectorize ISA tier used by the host compiler for
-# the cmp loops in filter.hpp's eval_pred_word_typed. Default is -march=haswell
+# the cmp loops in filter.hpp's eval_pred_word_typed. ARM defaults to armv8-a.
+# The x86 default is -march=haswell
 # (AVX2 + BMI2 + FMA, the lowest tier we ship), so the shipped artifact runs
 # on any x86_64 datacenter node from Haswell forward. To target a newer floor
 # at build time, pass HOST_ARCH=znver3 / skylake-avx512 / native — but NEVER
 # leave HOST_ARCH=native in CI artifacts: deploying onto an older node will
 # fail with SIGILL the moment an AVX-512 (or newer) instruction executes.
+ifeq ($(MO_GPU_TARGET_ARCH),aarch64)
+HOST_ARCH ?= armv8-a
+else
 HOST_ARCH ?= haswell
+endif
 NVCC_FLAGS := -O3 -std=c++20 -x cu -Xcompiler "-Wall -Wextra -fPIC -fopenmp -march=$(HOST_ARCH)" --extended-lambda --expt-relaxed-constexpr $(INCLUDES) -DLIBCUDACXX_ENABLE_EXPERIMENTAL_MEMORY_RESOURCE -DRAFT_SYSTEM_LITTLE_ENDIAN=1 \
     -gencode arch=compute_75,code=sm_75 \
     -gencode arch=compute_80,code=sm_80 \
@@ -59,7 +64,7 @@ LDFLAGS := -O3 -std=c++17 -Xcompiler "-Wall -Wextra -fPIC -fopenmp"
 HEADERS := $(wildcard *.h *.hpp) ../membership.h ../cbitmap.h ../croaring.h ../sorted64.h
 
 # Source files
-C_SRCS := brute_force_c.cpp ivf_flat_c.cpp ivf_pq_c.cpp cagra_c.cpp kmeans_c.cpp adhoc_c.cpp distance_c.cpp
+C_SRCS := brute_force_c.cpp ivf_flat_c.cpp ivf_pq_c.cpp cagra_c.cpp kmeans_c.cpp adhoc_c.cpp distance_c.cpp blockscaled_matmul_c.cpp
 CPP_SRCS := helper.cpp host_meminfo.cpp
 TEST_SRCS := test/main_test.cu test/brute_force_test.cu test/ivf_flat_test.cu test/ivf_pq_test.cu test/cagra_test.cu test/kmeans_test.cu test/quantize_test.cu test/distance_test.cu test/adhoc_test.cu test/batching_test.cu test/snmg_test.cu test/verify_half_conversion.cu test/filter_test.cu test/device_memory_test.cu test/host_meminfo_test.cu test/host_memory_test.cu test/rows_fitting_test.cu
 
@@ -84,7 +89,7 @@ all: libmocuvs.so
 # deadlock. Building them here is what catches an API break at build time --
 # bench_upload_cost silently rotted through the cuVS 26.08 migration precisely
 # because no target compiled it, and only turned up when built by hand.
-test: test_cuvs_worker benchmark_cuvs benchmark_filter test_kmeans test_dynb test_ivfpq_filter \
+test: test_cuvs_worker benchmark_cuvs benchmark_filter test_kmeans test_dynb test_ivfpq_filter test_blockscaled_matmul \
       bench_hostview bench_wiki88 bench_upload_cost
 
 release: all
@@ -150,6 +155,10 @@ test_kmeans: obj/test/test_kmeans.o $(OBJS)
 	@echo "Linking $@"
 	$(NVCC) $(LDFLAGS) $^ $(LIBS) -o $@
 
+test_blockscaled_matmul: obj/test/blockscaled_matmul_test.o $(OBJS)
+	@echo "Linking $@"
+	$(NVCC) $(LDFLAGS) $^ $(LIBS) -o $@
+
 # Standalone reproducer for the uint8 quantization recall collapse
 # (f32->uint8 and f16->uint8). Has its own main(); runs in isolation
 # rather than as part of the full test_cuvs_worker suite.
@@ -200,5 +209,5 @@ bench_upload_cost: obj/test/bench_upload_cost.o
 
 clean:
 	@echo "Cleaning up..."
-	rm -f libmocuvs.so *.o test_cuvs_worker benchmark_cuvs benchmark_filter test_kmeans test_dynb test_ivfpq_filter bench_hostview bench_wiki88 bench_upload_cost
+	rm -f libmocuvs.so *.o test_cuvs_worker benchmark_cuvs benchmark_filter test_kmeans test_blockscaled_matmul test_dynb test_ivfpq_filter bench_hostview bench_wiki88 bench_upload_cost
 	rm -rf obj

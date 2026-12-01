@@ -413,7 +413,8 @@ func TestStartNonVotingLogService(t *testing.T) {
 							ShardID:  1,
 							Replicas: map[uint64]string{1: "a"},
 						},
-						ReplicaID: 1,
+						ReplicaID:   1,
+						IsNonVoting: true,
 					}},
 				}},
 			},
@@ -689,5 +690,49 @@ func TestDeleteProxyStore(t *testing.T) {
 			CNState:    pb.CNState{},
 			ProxyState: c.state,
 		}))
+	}
+}
+
+func TestLogRemovalCompletionUsesStoreAndShard(t *testing.T) {
+	replica := Replica{UUID: "store-a", ShardID: 7, ReplicaID: 3}
+	steps := []OpStep{StopLogService{Replica: replica}, StopNonVotingLogService{Replica: replica}, KillLogZombie{Replica: replica}}
+	cases := []struct {
+		name     string
+		stores   map[string]pb.LogStoreInfo
+		finished bool
+	}{
+		{name: "missing store", finished: true},
+		{name: "empty store", stores: map[string]pb.LogStoreInfo{"store-a": {}}, finished: true},
+		{name: "different shard", stores: map[string]pb.LogStoreInfo{"store-a": {Replicas: []pb.LogReplicaInfo{{LogShardInfo: pb.LogShardInfo{ShardID: 8}}}}}, finished: true},
+		{name: "same shard different replica", stores: map[string]pb.LogStoreInfo{"store-a": {Replicas: []pb.LogReplicaInfo{{LogShardInfo: pb.LogShardInfo{ShardID: 7}, ReplicaID: 99}}}}, finished: false},
+		{name: "same shard other store", stores: map[string]pb.LogStoreInfo{"store-b": {Replicas: []pb.LogReplicaInfo{{LogShardInfo: pb.LogShardInfo{ShardID: 7}, ReplicaID: 3}}}}, finished: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			state := ClusterState{LogState: pb.LogState{Stores: tc.stores}}
+			for _, step := range steps {
+				assert.Equal(t, tc.finished, step.IsFinish(state), "%T", step)
+			}
+		})
+	}
+}
+
+// A bootstrap remains owned until its exact voting replica is reported.
+func TestBootstrapShardCompletion(t *testing.T) {
+	step := BootstrapShard{UUID: "a", ShardID: 1, ReplicaID: 3}
+	for _, tc := range []struct {
+		name     string
+		stores   map[string]pb.LogStoreInfo
+		finished bool
+	}{
+		{name: "store gone", finished: true},
+		{name: "not reported", stores: map[string]pb.LogStoreInfo{"a": {}}},
+		{name: "wrong identity", stores: map[string]pb.LogStoreInfo{"a": {Replicas: []pb.LogReplicaInfo{{LogShardInfo: pb.LogShardInfo{ShardID: 1}, ReplicaID: 4}}}}},
+		{name: "wrong role", stores: map[string]pb.LogStoreInfo{"a": {Replicas: []pb.LogReplicaInfo{{LogShardInfo: pb.LogShardInfo{ShardID: 1}, ReplicaID: 3, IsNonVoting: true}}}}},
+		{name: "reported", stores: map[string]pb.LogStoreInfo{"a": {Replicas: []pb.LogReplicaInfo{{LogShardInfo: pb.LogShardInfo{ShardID: 1}, ReplicaID: 3}}}}, finished: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.finished, step.IsFinish(ClusterState{LogState: pb.LogState{Stores: tc.stores}}))
+		})
 	}
 }

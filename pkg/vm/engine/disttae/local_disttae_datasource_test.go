@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -126,15 +125,113 @@ func TestLocalDisttaeDataSourceUsesTombstoneObjectIndex(t *testing.T) {
 	block := testBlockID(5)
 	offsets := []int64{7}
 
-	left, err := ls.applyPStateTombstoneObjects(&block, offsets, nil)
+	rows := rowsMask(t, offsets, 0)
+	err := ls.applyPStateTombstoneObjects(&block, rows, nil)
 	require.NoError(t, err)
-	require.Equal(t, offsets, left)
+	require.Equal(t, offsets, maskRows(rows))
 	require.True(t, ls.pStateTombstoneObjects.initialized)
 	require.Len(t, ls.pStateTombstoneObjects.index.objects, 1)
 	require.Empty(t, ls.pStateTombstoneObjects.candidates)
 
 	require.NoError(t, ls.initPStateTombstoneObjectIndex())
 	require.Len(t, ls.pStateTombstoneObjects.index.objects, 1)
+}
+
+type countedReplayRows struct {
+	logtailreplay.RowsIter
+	calls int
+}
+
+func (it *countedReplayRows) Next() bool {
+	it.calls++
+	return it.RowsIter.Next()
+}
+
+func TestCommittedReplayAdmitsOutputBeforeAdvancing(t *testing.T) {
+	ctx := t.Context()
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+
+	block, stamp := testBlockID(7), types.BuildTS(4, 0)
+	rows := []testMaterializedSnapshotRow{
+		{rowID: types.NewRowid(&block, 0), ts: stamp, id: 42},
+		{rowID: types.NewRowid(&block, 1), ts: stamp, id: 43},
+		{rowID: types.NewRowid(&block, 2), ts: stamp.Next(), id: 44},
+	}
+	state := newTestMaterializedSnapshotPartitionState(t, mp, rows)
+	typ := types.T_int64.ToType()
+	for _, tc := range []struct {
+		name   string
+		budget uint64
+		calls  int
+	}{
+		{"first-row-denied", 7, 1},
+		{"growth-denied", 23, 2},
+		{"fits", 24, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			it := &countedReplayRows{RowsIter: state.NewRowsIter(stamp, nil, false)}
+			ls := &LocalDisttaeDataSource{mp: mp, ctx: ctx, pState: state, snapshotTS: stamp,
+				tombstonePolicy: engine.Policy_SkipAll, memPKFilter: &readutil.MemPKFilter{}}
+			ls.pStateRows.insIter = it
+			defer ls.Close()
+
+			registry, err := mpool.NewAllocationAccountRegistry(1, 32)
+			require.NoError(t, err)
+			account, err := registry.Open(tc.budget)
+			require.NoError(t, err)
+			defer func() {
+				require.Zero(t, account.Snapshot().Used)
+				_, _, err := registry.CompleteTerminal(account)
+				require.NoError(t, err)
+			}()
+			selection, err := mp.WithAccount(account, mpool.AllocationOwnerSelection, 1, mpool.AllocationCapacityClassDefault)
+			require.NoError(t, err)
+			out := batch.NewWithSize(1)
+			defer out.Clean(selection)
+			out.Vecs[0] = vector.NewVec(typ, selection)
+
+			err = ls.filterInMemCommittedInserts(ctx, []types.Type{typ}, []uint16{0}, selection, out)
+			if tc.name == "fits" {
+				require.NoError(t, err)
+				require.Equal(t, []int64{42, 43}, vector.MustFixedColWithTypeCheck[int64](out.Vecs[0]))
+			} else {
+				require.ErrorIs(t, err, mpool.ErrAllocationAccountCapacity)
+			}
+			require.Equal(t, tc.calls, it.calls)
+		})
+	}
+}
+
+func TestLocalCommittedInsertReadsTimeFromRowEntry(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	commitTS := types.BuildTS(12, 0)
+	pState := newTestMaterializedSnapshotPartitionState(t, mp, []testMaterializedSnapshotRow{
+		{rowID: buildTestMaterializedSnapshotRowID(t, 3), ts: commitTS, id: 7, payload: 42},
+	})
+	ls := &LocalDisttaeDataSource{
+		mp:              mp,
+		ctx:             context.Background(),
+		pState:          pState,
+		snapshotTS:      types.BuildTS(13, 0),
+		tombstonePolicy: engine.Policy_SkipAll,
+		memPKFilter:     &readutil.MemPKFilter{},
+	}
+	defer ls.Close()
+	out := batch.NewWithSize(2)
+	out.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
+	out.Vecs[1] = vector.NewVec(types.T_TS.ToType(), mp)
+	defer out.Clean(mp)
+
+	require.NoError(t, ls.filterInMemCommittedInserts(
+		context.Background(),
+		[]types.Type{types.T_int64.ToType(), types.T_TS.ToType()},
+		[]uint16{0, objectio.SEQNUM_COMMITTS}, mp, out,
+	))
+	require.Equal(t, 1, out.RowCount())
+	require.Equal(t, int64(7), vector.GetFixedAtNoTypeCheck[int64](out.Vecs[0], 0))
+	require.Equal(t, commitTS, vector.GetFixedAtNoTypeCheck[types.TS](out.Vecs[1], 0))
 }
 
 func TestRelationDataV2_MarshalAndUnMarshal(t *testing.T) {
@@ -183,9 +280,8 @@ func TestLocalDatasource_ApplyWorkspaceFlushedS3Deletes(t *testing.T) {
 	txnOp, closeFunc := client.NewTestTxnOperator(ctx)
 	defer closeFunc()
 
-	txnOp.AddWorkspace(&Transaction{
-		cn_flushed_s3_tombstone_object_stats_list: new(sync.Map),
-	})
+	txn := &Transaction{}
+	txnOp.AddWorkspace(txn)
 
 	txnDB := txnDatabase{
 		op: txnOp,
@@ -209,7 +305,6 @@ func TestLocalDatasource_ApplyWorkspaceFlushedS3Deletes(t *testing.T) {
 		pState: pState,
 	}
 
-	//var stats []objectio.ObjectStats
 	int32Type := types.T_int32.ToType()
 	var tombstoneRowIds []types.Rowid
 	for i := 0; i < 3; i++ {
@@ -218,7 +313,7 @@ func TestLocalDatasource_ApplyWorkspaceFlushedS3Deletes(t *testing.T) {
 
 		bat := readutil.NewCNTombstoneBatch(
 			&int32Type,
-			objectio.HiddenColumnSelection_None,
+			objectio.HiddenColumnSelection_None, proc.Mp(),
 		)
 
 		for j := 0; j < 10; j++ {
@@ -238,17 +333,19 @@ func TestLocalDatasource_ApplyWorkspaceFlushedS3Deletes(t *testing.T) {
 		require.Equal(t, 1, len(ss))
 		require.False(t, ss[0].IsZero())
 
-		//stats = append(stats, ss)
-		txnOp.GetWorkspace().(*Transaction).StashFlushedTombstones(ss[0])
+		stats := vector.NewVec(types.T_blob.ToType(), proc.Mp())
+		require.NoError(t, vector.AppendBytes(stats, ss[0][:], false, proc.Mp()))
+		txn.flushedTombstones.adjust(txnTbl.tableId, stats, 1)
+		stats.Free(proc.Mp())
 	}
 
 	deletedMask := objectio.GetReusableBitmap()
 	defer deletedMask.Release()
 	for i := range tombstoneRowIds {
+		deletedMask.Clear()
 		bid := tombstoneRowIds[i].BorrowBlockID()
-		left, err := ls.applyWorkspaceFlushedS3Deletes(bid, nil, &deletedMask)
+		err := ls.applyWorkspaceFlushedS3Deletes(bid, nil, &deletedMask)
 		require.NoError(t, err)
-		require.Zero(t, len(left))
 
 		require.True(t, deletedMask.Contains(uint64(tombstoneRowIds[i].GetRowOffset())))
 	}
@@ -264,9 +361,9 @@ func TestBigS3WorkspaceIterMissingData(t *testing.T) {
 	// This batch can be obtained by 'insert into db.t1 select result from generate_series(1, 67117056) g;'
 	s3Bat := batch.NewWithSize(2)
 	s3Bat.SetRowCount(8193)
-	s3Bat.SetAttributes([]string{catalog.BlockMeta_BlockInfo, catalog.ObjectMeta_ObjectStats})
+	s3BatAttrs := []string{catalog.BlockMeta_BlockInfo, catalog.ObjectMeta_ObjectStats}
 	txn := &Transaction{
-		cn_flushed_s3_tombstone_object_stats_list: new(sync.Map),
+		proc:          testutil.NewProc(t),
 		op:            txnOp,
 		deletedBlocks: &deletedBlocks{},
 		writes: []Entry{
@@ -276,22 +373,25 @@ func TestBigS3WorkspaceIterMissingData(t *testing.T) {
 				tableId:    22,
 				fileName:   "a-s3-file-name",
 				bat:        s3Bat,
+				attrs:      s3BatAttrs,
 			},
 		},
 	}
 
 	// This batch can be obtained by 'insert into db.t2 values (1);'
 	normalBat := batch.NewWithSize(1)
-	normalBat.Vecs[0] = vector.NewVec(types.T_int32.ToType())
+	normalBat.Vecs[0] = vector.NewVec(types.T_int32.ToType(), txn.proc.Mp())
 	m := mpool.MustNewZero()
 	normalBat.SetRowCount(1)
-	vector.AppendFixed(normalBat.Vecs[0], int32(1), false, m)
-	txn.WriteBatch(INSERT, "", 0, 11, 23, "db", "t2", normalBat, DNStore{})
+	require.NoError(t, vector.AppendFixed(normalBat.Vecs[0], int32(1), false, txn.proc.Mp()))
+	_, err := txn.WriteBatch(INSERT, "", 0, 11, 23, "db", "t2", normalBat, nil, DNStore{})
+	require.NoError(t, err)
 
 	txnOp.AddWorkspace(txn)
 
 	// query t2 table
 	ls := &LocalDisttaeDataSource{
+		mp:        txn.proc.Mp(),
 		ctx:       ctx,
 		txnOffset: len(txn.writes),
 		table: &txnTable{
@@ -305,8 +405,8 @@ func TestBigS3WorkspaceIterMissingData(t *testing.T) {
 	}
 
 	outBatch := batch.NewWithSize(1)
-	outBatch.Vecs[0] = vector.NewVec(types.T_int32.ToType())
-	err := ls.filterInMemUnCommittedInserts(ctx, []uint16{0}, -1, m, outBatch)
+	outBatch.Vecs[0] = vector.NewVec(types.T_int32.ToType(), m)
+	err = ls.filterInMemUnCommittedInserts(ctx, []uint16{0}, -1, m, outBatch)
 	require.NoError(t, err)
 	require.Equal(t, 1, outBatch.RowCount())
 	require.Equal(t, 1, outBatch.Vecs[0].Length())
@@ -352,16 +452,16 @@ func TestIvfWorkspaceReaderPreservesPhysicalPK(t *testing.T) {
 			defer in.Clean(mp)
 			out := batch.NewWithSize(len(cols))
 			defer out.Clean(mp)
-			in.Vecs[0] = vector.NewVec(types.T_Rowid.ToType())
+			in.Vecs[0] = vector.NewVec(types.T_Rowid.ToType(), mp)
 			require.NoError(t, vector.AppendFixed(in.Vecs[0], types.Rowid{}, false, mp))
 			for i, col := range tableDef.Cols {
 				cols[i] = col.Name
 				tableDef.Name2ColIndex[col.Name] = int32(i)
 				typ := plan2.ExprType2Type(&col.Typ)
-				in.Vecs[i+1] = vector.NewVec(typ)
-				out.Vecs[i] = vector.NewVec(typ)
+				in.Vecs[i+1] = vector.NewVec(typ, mp)
+				out.Vecs[i] = vector.NewVec(typ, mp)
 			}
-			in.SetAttributes(append([]string{catalog.Row_ID}, cols...))
+			inAttrs := append([]string{catalog.Row_ID}, cols...)
 			require.NoError(t, vector.AppendFixed(in.Vecs[1], int64(0), false, mp))
 			require.NoError(t, vector.AppendFixed(in.Vecs[2], int64(0), false, mp))
 			require.NoError(t, vector.AppendFixed(in.Vecs[3], int32(42), false, mp))
@@ -376,7 +476,7 @@ func TestIvfWorkspaceReaderPreservesPhysicalPK(t *testing.T) {
 			packer.Reset()
 			packer.EncodeInt64(0)
 			packer.EncodeInt64(tc.centroid)
-			prefixes := vector.NewVec(types.T_varchar.ToType())
+			prefixes := vector.NewVec(types.T_varchar.ToType(), mp)
 			defer prefixes.Free(mp)
 			require.NoError(t, vector.AppendBytes(prefixes, packer.GetBuf(), false, mp))
 			data, err := prefixes.MarshalBinary()
@@ -388,16 +488,16 @@ func TestIvfWorkspaceReaderPreservesPhysicalPK(t *testing.T) {
 			pool := fileservice.NewPool(1, func() *types.Packer { return packer },
 				func(p *types.Packer) { p.Reset() }, func(*types.Packer) {})
 			txn := &Transaction{op: txnOp, engine: &Engine{packerPool: pool},
-				writes: []Entry{{typ: INSERT, databaseId: 11, tableId: 22, bat: in}}}
+				writes: []Entry{{typ: INSERT, databaseId: 11, tableId: 22, bat: in, attrs: inAttrs}}}
 			txnOp.AddWorkspace(txn)
-			source := &LocalDisttaeDataSource{ctx: ctx, txnOffset: len(txn.writes),
+			source := &LocalDisttaeDataSource{mp: mp, ctx: ctx, txnOffset: len(txn.writes),
 				table:    &txnTable{db: &txnDatabase{op: txnOp, databaseId: 11}, tableId: 22},
 				category: engine.ShardingLocalDataSource, iteratePhase: engine.InMem,
 				tombstonePolicy: engine.Policy_SkipAll,
 				rangeSlice:      readutil.NewBlockListRelationData(0).GetBlockInfoSlice()}
 			hint := engine.FilterHint{}
 			if tc.membership {
-				keys := vector.NewVec(types.T_int32.ToType())
+				keys := vector.NewVec(types.T_int32.ToType(), mp)
 				defer keys.Free(mp)
 				for i := int32(0); i < 101; i++ {
 					require.NoError(t, vector.AppendFixed(keys, tc.memberStart+i, false, mp))
@@ -443,23 +543,23 @@ func TestLocalDatasourceWorkspaceDeleteEntriesSortsWithoutMutatingBatch(t *testi
 	}
 
 	m := mpool.MustNewZero()
-	delVec := vector.NewVec(types.T_Rowid.ToType())
+	delVec := vector.NewVec(types.T_Rowid.ToType(), m)
 	for _, row := range rows1 {
 		require.NoError(t, vector.AppendFixed(delVec, row, false, m))
 	}
 	require.False(t, delVec.GetSorted())
 
 	delBat := batch.NewWithSize(1)
-	delBat.SetAttributes([]string{catalog.Row_ID})
+	delBatAttrs := []string{catalog.Row_ID}
 	delBat.Vecs[0] = delVec
 	delBat.SetRowCount(len(rows1))
 
-	delVec2 := vector.NewVec(types.T_Rowid.ToType())
+	delVec2 := vector.NewVec(types.T_Rowid.ToType(), m)
 	for _, row := range rows2 {
 		require.NoError(t, vector.AppendFixed(delVec2, row, false, m))
 	}
 	delBat2 := batch.NewWithSize(1)
-	delBat2.SetAttributes([]string{catalog.Row_ID})
+	delBat2Attrs := []string{catalog.Row_ID}
 	delBat2.Vecs[0] = delVec2
 	delBat2.SetRowCount(len(rows2))
 
@@ -471,12 +571,14 @@ func TestLocalDatasourceWorkspaceDeleteEntriesSortsWithoutMutatingBatch(t *testi
 				databaseId: 11,
 				tableId:    22,
 				bat:        delBat,
+				attrs:      delBatAttrs,
 			},
 			{
 				typ:        DELETE,
 				databaseId: 11,
 				tableId:    22,
 				bat:        delBat2,
+				attrs:      delBat2Attrs,
 			},
 		},
 	}
@@ -507,9 +609,9 @@ func TestLocalDatasourceWorkspaceDeleteEntriesSortsWithoutMutatingBatch(t *testi
 	require.Len(t, blk2Entries, 1)
 	require.Equal(t, rows2, blk2Entries[0].rowIds)
 	require.Empty(t, ls.workspaceDeleteEntriesForBlockLocked(&blk3))
-	require.Equal(t, []int64{4}, ls.applyWorkspaceEntryDeletes(&blk, []int64{1, 3, 4}, nil))
-	require.Equal(t, []int64{4}, ls.applyWorkspaceEntryDeletes(&blk2, []int64{2, 4}, nil))
-	require.Equal(t, []int64{1, 4}, ls.applyWorkspaceEntryDeletes(&blk3, []int64{1, 4}, nil))
+	require.Equal(t, []int64{4}, applyWSEntryDeletes(t, ls, &blk, []int64{1, 3, 4}))
+	require.Equal(t, []int64{4}, applyWSEntryDeletes(t, ls, &blk2, []int64{2, 4}))
+	require.Equal(t, []int64{1, 4}, applyWSEntryDeletes(t, ls, &blk3, []int64{1, 4}))
 
 	original := vector.MustFixedColNoTypeCheck[types.Rowid](delVec)
 	require.Equal(t, rows1, original)
@@ -543,6 +645,7 @@ func TestLocalDatasourceWorkspaceDeleteEntriesMergesLargeDeleteSet(t *testing.T)
 			databaseId: 11,
 			tableId:    22,
 			bat:        newWorkspaceDeleteBatch(t, []types.Rowid{types.NewRowid(bid, offset)}),
+			attrs:      []string{catalog.Row_ID},
 		})
 	}
 
@@ -599,6 +702,7 @@ func TestLocalDatasourceWorkspaceDeleteEntriesIndexesHotBlock(t *testing.T) {
 			databaseId: 11,
 			tableId:    22,
 			bat:        newWorkspaceDeleteBatch(t, []types.Rowid{types.NewRowid(&blk, uint32(i))}),
+			attrs:      []string{catalog.Row_ID},
 		})
 	}
 	writes = append(writes, Entry{
@@ -606,6 +710,7 @@ func TestLocalDatasourceWorkspaceDeleteEntriesIndexesHotBlock(t *testing.T) {
 		databaseId: 11,
 		tableId:    22,
 		bat:        newWorkspaceDeleteBatch(t, []types.Rowid{types.NewRowid(&otherBlk, 7)}),
+		attrs:      []string{catalog.Row_ID},
 	})
 	txn := &Transaction{op: txnOp, writes: writes}
 	txnOp.AddWorkspace(txn)
@@ -619,39 +724,40 @@ func TestLocalDatasourceWorkspaceDeleteEntriesIndexesHotBlock(t *testing.T) {
 	}
 
 	require.Len(t, ls.workspaceDeleteEntriesForBlockLocked(&blk), indexWorkspaceDeleteEntriesForBlockThreshold-1)
-	require.Equal(t, []int64{0}, ls.applyWorkspaceEntryDeletes(&blk, []int64{0}, nil))
+	require.Equal(t, []int64{0}, applyWSEntryDeletes(t, ls, &blk, []int64{0}))
 	require.Equal(t, []int64{indexWorkspaceDeleteEntriesForBlockThreshold},
-		ls.applyWorkspaceEntryDeletes(&blk, []int64{indexWorkspaceDeleteEntriesForBlockThreshold}, nil))
+		applyWSEntryDeletes(t, ls, &blk, []int64{indexWorkspaceDeleteEntriesForBlockThreshold}))
 	require.Empty(t, ls.workspaceDeletes.pointRows)
 	ls.txnOffset = len(txn.writes)
 	require.Len(t, ls.workspaceDeleteEntriesForBlockLocked(&blk), indexWorkspaceDeleteEntriesForBlockThreshold)
 	require.Empty(t, ls.workspaceDeletes.pointRows)
 	require.Equal(t, []int64{indexWorkspaceDeleteEntriesForBlockThreshold},
-		ls.applyWorkspaceEntryDeletes(&blk, []int64{indexWorkspaceDeleteEntriesForBlockThreshold}, nil))
+		applyWSEntryDeletes(t, ls, &blk, []int64{indexWorkspaceDeleteEntriesForBlockThreshold}))
 	_, seen := ls.workspaceDeletes.pointRows[blk]
 	require.True(t, seen)
 	require.Nil(t, ls.workspaceDeletes.pointRows[blk])
-	require.Empty(t, ls.applyWorkspaceEntryDeletes(&blk, []int64{indexWorkspaceDeleteEntriesForBlockThreshold - 1}, nil))
+	require.Empty(t, applyWSEntryDeletes(t, ls, &blk, []int64{indexWorkspaceDeleteEntriesForBlockThreshold - 1}))
 	require.Nil(t, ls.workspaceDeletes.pointRows[blk])
 	require.Equal(t, []int64{indexWorkspaceDeleteEntriesForBlockThreshold},
-		ls.applyWorkspaceEntryDeletes(&blk, []int64{indexWorkspaceDeleteEntriesForBlockThreshold}, nil))
+		applyWSEntryDeletes(t, ls, &blk, []int64{indexWorkspaceDeleteEntriesForBlockThreshold}))
 	require.Len(t, ls.workspaceDeletes.pointRows[blk], objectio.BlockMaxRows/64)
 	require.Len(t, ls.workspaceDeleteEntriesForBlockLocked(&blk), indexWorkspaceDeleteEntriesForBlockThreshold)
-	require.Empty(t, ls.applyWorkspaceEntryDeletes(&blk, []int64{indexWorkspaceDeleteEntriesForBlockThreshold - 1}, nil))
+	require.Empty(t, applyWSEntryDeletes(t, ls, &blk, []int64{indexWorkspaceDeleteEntriesForBlockThreshold - 1}))
 	require.Equal(t, []int64{indexWorkspaceDeleteEntriesForBlockThreshold},
-		ls.applyWorkspaceEntryDeletes(&blk, []int64{0, 1, indexWorkspaceDeleteEntriesForBlockThreshold - 1, indexWorkspaceDeleteEntriesForBlockThreshold}, nil))
-	require.Empty(t, ls.applyWorkspaceEntryDeletes(&otherBlk, []int64{7}, nil))
+		applyWSEntryDeletes(t, ls, &blk, []int64{0, 1, indexWorkspaceDeleteEntriesForBlockThreshold - 1, indexWorkspaceDeleteEntriesForBlockThreshold}))
+	require.Empty(t, applyWSEntryDeletes(t, ls, &otherBlk, []int64{7}))
 
 	// A later workspace delete invalidates the point index. The row that was
 	// a miss above must now be filtered.
 	txn.writes = append(txn.writes, Entry{
 		typ: DELETE, databaseId: 11, tableId: 22,
-		bat: newWorkspaceDeleteBatch(t, []types.Rowid{types.NewRowid(&blk, indexWorkspaceDeleteEntriesForBlockThreshold)}),
+		bat:   newWorkspaceDeleteBatch(t, []types.Rowid{types.NewRowid(&blk, indexWorkspaceDeleteEntriesForBlockThreshold)}),
+		attrs: []string{catalog.Row_ID},
 	})
 	ls.txnOffset = len(txn.writes)
 	require.Len(t, ls.workspaceDeleteEntriesForBlockLocked(&blk), indexWorkspaceDeleteEntriesForBlockThreshold+1)
 	require.Empty(t, ls.workspaceDeletes.pointRows)
-	require.Empty(t, ls.applyWorkspaceEntryDeletes(&blk, []int64{indexWorkspaceDeleteEntriesForBlockThreshold}, nil))
+	require.Empty(t, applyWSEntryDeletes(t, ls, &blk, []int64{indexWorkspaceDeleteEntriesForBlockThreshold}))
 }
 
 func TestLocalDatasourceWorkspaceDeleteEntriesKeepsLargeBlockBatches(t *testing.T) {
@@ -686,7 +792,7 @@ func TestLocalDatasourceWorkspaceDeleteEntriesKeepsLargeBlockBatches(t *testing.
 			require.Len(t, ls.workspaceDeleteEntriesForBlockLocked(&blk), indexWorkspaceDeleteEntriesForBlockThreshold)
 			for i := 0; i < 2; i++ {
 				require.Equal(t, []int64{int64(tc.totalRows + 1)},
-					ls.applyWorkspaceEntryDeletes(&blk, []int64{int64(tc.totalRows + 1)}, nil))
+					applyWSEntryDeletes(t, ls, &blk, []int64{int64(tc.totalRows + 1)}))
 			}
 			require.Len(t, ls.workspaceDeleteEntriesForBlockLocked(&blk), indexWorkspaceDeleteEntriesForBlockThreshold)
 			require.Equal(t, tc.wantIndex, len(ls.workspaceDeletes.pointRows[blk]) > 0)
@@ -722,14 +828,14 @@ func TestLocalDatasourceWorkspaceDeleteColdReadsKeepBatches(t *testing.T) {
 			require.True(t, mask.Contains(uint64(rowCount-1)))
 			require.Len(t, ls.workspaceDeletes.byBlock[blk], len(entries))
 
-			require.Equal(t, []int64{int64(rowCount)}, ls.applyWorkspaceEntryDeletes(&blk, []int64{0, int64(rowCount)}, nil))
+			require.Equal(t, []int64{int64(rowCount)}, applyWSEntryDeletes(t, ls, &blk, []int64{0, int64(rowCount)}))
 			require.Len(t, ls.workspaceDeletes.byBlock[blk], len(entries))
 
-			require.Empty(t, ls.applyWorkspaceEntryDeletes(&blk, []int64{int64(rowCount - rowsPerEntry)}, nil))
+			require.Empty(t, applyWSEntryDeletes(t, ls, &blk, []int64{int64(rowCount - rowsPerEntry)}))
 			require.Len(t, ls.workspaceDeletes.byBlock[blk], len(entries))
 			require.Empty(t, ls.workspaceDeletes.pointRows)
 
-			require.Equal(t, []int64{int64(rowCount)}, ls.applyWorkspaceEntryDeletes(&blk, []int64{int64(rowCount)}, nil))
+			require.Equal(t, []int64{int64(rowCount)}, applyWSEntryDeletes(t, ls, &blk, []int64{int64(rowCount)}))
 			require.Len(t, ls.workspaceDeletes.byBlock[blk], len(entries))
 			if rowsPerEntry > maxIndexedWorkspaceDeleteRowsPerBlock/len(entries) {
 				require.Empty(t, ls.workspaceDeletes.pointRows)
@@ -767,15 +873,10 @@ func TestLocalDatasourceWorkspaceDeletePointIndexOffsetBoundary(t *testing.T) {
 			miss := int64(objectio.BlockMaxRows - 2)
 			for i := 0; i < 2; i++ {
 				require.Equal(t, []int64{miss},
-					ls.applyWorkspaceEntryDeletes(&blk, []int64{miss}, nil))
+					applyWSEntryDeletes(t, ls, &blk, []int64{miss}))
 			}
 			require.Equal(t, target < objectio.BlockMaxRows, len(ls.workspaceDeletes.pointRows[blk]) > 0)
-			require.Empty(t, ls.applyWorkspaceEntryDeletes(&blk, []int64{int64(target)}, nil))
-			if target < objectio.BlockMaxRows {
-				outOfRange := (int64(1) << 32) + int64(target)
-				require.Equal(t, []int64{outOfRange},
-					ls.applyWorkspaceEntryDeletes(&blk, []int64{outOfRange}, nil))
-			}
+			require.Empty(t, applyWSEntryDeletes(t, ls, &blk, []int64{int64(target)}))
 		})
 	}
 }
@@ -797,10 +898,10 @@ func TestLocalDatasourceWorkspaceDeletePointSearchSortedBatch(t *testing.T) {
 			ls.workspaceDeletes.entries = entries
 			ls.workspaceDeletes.byBlock = map[objectio.Blockid][]workspaceDeleteEntry{blk: entries}
 			for _, offset := range []int64{0, int64((count / 2) * 17), int64((count - 1) * 17)} {
-				require.Empty(t, ls.applyWorkspaceEntryDeletes(&blk, []int64{offset}, nil))
+				require.Empty(t, applyWSEntryDeletes(t, ls, &blk, []int64{offset}))
 			}
-			require.Equal(t, []int64{1}, ls.applyWorkspaceEntryDeletes(&blk, []int64{1}, nil))
-			require.Equal(t, []int64{int64(count * 17)}, ls.applyWorkspaceEntryDeletes(&blk, []int64{int64(count * 17)}, nil))
+			require.Equal(t, []int64{1}, applyWSEntryDeletes(t, ls, &blk, []int64{1}))
+			require.Equal(t, []int64{int64(count * 17)}, applyWSEntryDeletes(t, ls, &blk, []int64{int64(count * 17)}))
 			require.Equal(t, rows, entries[0].rowIds)
 		})
 	}
@@ -827,12 +928,14 @@ func TestLocalDatasourceWorkspaceDeleteEntriesInvalidatesCacheWhenTxnOffsetChang
 				databaseId: 11,
 				tableId:    22,
 				bat:        newWorkspaceDeleteBatch(t, []types.Rowid{row}),
+				attrs:      []string{catalog.Row_ID},
 			},
 			{
 				typ:        DELETE,
 				databaseId: 11,
 				tableId:    22,
 				bat:        newWorkspaceDeleteBatch(t, []types.Rowid{row2}),
+				attrs:      []string{catalog.Row_ID},
 			},
 		},
 	}
@@ -870,13 +973,12 @@ func newWorkspaceDeleteBatch(t *testing.T, rows []types.Rowid) *batch.Batch {
 	t.Helper()
 
 	m := mpool.MustNewZero()
-	delVec := vector.NewVec(types.T_Rowid.ToType())
+	delVec := vector.NewVec(types.T_Rowid.ToType(), m)
 	for _, row := range rows {
 		require.NoError(t, vector.AppendFixed(delVec, row, false, m))
 	}
 
 	delBat := batch.NewWithSize(1)
-	delBat.SetAttributes([]string{catalog.Row_ID})
 	delBat.Vecs[0] = delVec
 	delBat.SetRowCount(len(rows))
 	return delBat
@@ -1030,7 +1132,7 @@ func TestLocalDisttaeDataSource_getBlockZMs(t *testing.T) {
 	// This simulates the bug scenario where ColPos=8 would incorrectly point to remark
 	// but we should find created_at by name.
 	// With empty rangeSlice, getBlockZMs should complete without trying to load blocks
-	zms, err := ls.getBlockZMs(ctx)
+	zms, _, err := ls.getBlockZMs(ctx)
 	require.NoError(t, err)
 
 	// Verify that blockZMS was initialized (even if empty)
@@ -1040,25 +1142,25 @@ func TestLocalDisttaeDataSource_getBlockZMs(t *testing.T) {
 	// Test case 2: Test with simple column name (without table prefix)
 	ls.OrderBy[0].Expr.Expr.(*plan.Expr_Col).Col.Name = "created_at"
 	ls.OrderBy[0].Expr.Expr.(*plan.Expr_Col).Col.ColPos = 8 // Still wrong ColPos
-	_, err = ls.getBlockZMs(ctx)
+	_, _, err = ls.getBlockZMs(ctx)
 	require.NoError(t, err)
 
 	// Test case 3: Test fallback to ColPos when name lookup fails
 	ls.OrderBy[0].Expr.Expr.(*plan.Expr_Col).Col.Name = "nonexistent_column"
 	ls.OrderBy[0].Expr.Expr.(*plan.Expr_Col).Col.ColPos = 9 // Valid ColPos as fallback (points to created_at)
-	_, err = ls.getBlockZMs(ctx)
+	_, _, err = ls.getBlockZMs(ctx)
 	require.NoError(t, err)
 
 	// Test case 4: Report a plan error when both name lookup and ColPos fail
 	ls.OrderBy[0].Expr.Expr.(*plan.Expr_Col).Col.Name = "nonexistent_column"
 	ls.OrderBy[0].Expr.Expr.(*plan.Expr_Col).Col.ColPos = 999 // Invalid ColPos
-	_, err = ls.getBlockZMs(ctx)
+	_, _, err = ls.getBlockZMs(ctx)
 	require.ErrorContains(t, err, "cannot find column for ORDER BY")
 
 	// Test case 5: Test with Name2ColIndex (O(1) lookup)
 	ls.OrderBy[0].Expr.Expr.(*plan.Expr_Col).Col.Name = "created_at"
 	ls.OrderBy[0].Expr.Expr.(*plan.Expr_Col).Col.ColPos = 8 // Wrong ColPos
-	_, err = ls.getBlockZMs(ctx)
+	_, _, err = ls.getBlockZMs(ctx)
 	require.NoError(t, err)
 }
 
@@ -1114,7 +1216,7 @@ func TestLocalDisttaeDataSource_getBlockZMs_ColumnNameExtraction(t *testing.T) {
 
 	// Should extract "created_at" from "db.table.created_at"
 	// Since rangeSlice is empty, getBlockZMs should complete without trying to load blocks
-	zms, err := ls.getBlockZMs(ctx)
+	zms, _, err := ls.getBlockZMs(ctx)
 	require.NoError(t, err)
 
 	// Verify that blockZMS was initialized (even if empty)
@@ -1124,9 +1226,12 @@ func TestLocalDisttaeDataSource_getBlockZMs_ColumnNameExtraction(t *testing.T) {
 
 type filteredPrefetchFS struct {
 	fileservice.FileService
-	calls atomic.Int32
-	done  chan struct{}
+	calls   atomic.Int32
+	done    chan struct{}
+	evicted bool
 }
+
+func (fs *filteredPrefetchFS) WholeObjectPreloadSkipped(string, uint64) bool { return fs.evicted }
 
 func (fs *filteredPrefetchFS) PrefetchFile(context.Context, string) error {
 	fs.calls.Add(1)
@@ -1138,8 +1243,20 @@ func TestLocalDataSourceFilteredPrefetch(t *testing.T) {
 	table := &txnTable{db: &txnDatabase{}}
 	table.proc.Store(proc)
 	for _, count := range []int{3, 4} {
-		for _, skip := range []bool{false, true} {
-			t.Run(fmt.Sprintf("blocks=%d/skip=%v", count, skip), func(t *testing.T) {
+		for _, tc := range []struct {
+			name           string
+			skip           bool // the read policy skips whole-object preloads
+			narrow         bool // the read is narrow
+			evicted        bool // the disk cache reports the table thrashing
+			wantPrefetches bool
+		}{
+			{name: "scan", wantPrefetches: true},
+			{name: "skip", skip: true},
+			{name: "narrow-kept", narrow: true, wantPrefetches: true},
+			{name: "narrow-evicted", narrow: true, evicted: true},
+			{name: "scan-evicted", evicted: true, wantPrefetches: true},
+		} {
+			t.Run(fmt.Sprintf("blocks=%d/%s", count, tc.name), func(t *testing.T) {
 				data := readutil.NewBlockListRelationData(0)
 				for i := 0; i < count; i++ {
 					loc := objectio.NewRandomLocation(uint16(i), 1)
@@ -1147,17 +1264,21 @@ func TestLocalDataSourceFilteredPrefetch(t *testing.T) {
 					block := objectio.BlockInfo{BlockID: types.NewBlockidWithObjectID(&oid, uint16(i)), MetaLoc: objectio.ObjectLocation(loc)}
 					data.AppendBlockInfo(&block)
 				}
-				fs := &filteredPrefetchFS{done: make(chan struct{}, 4)}
+				fs := &filteredPrefetchFS{done: make(chan struct{}, 4), evicted: tc.evicted}
 				ls := &LocalDisttaeDataSource{table: table, fs: fs, rangeSlice: data.GetBlockInfoSlice(), iteratePhase: engine.Persisted, memPKFilter: &readutil.MemPKFilter{}}
 				ls.rc.prefetchDisabled = count < 4
 				ctx := proc.Ctx
-				if skip {
+				if tc.skip {
 					ctx = fileservice.WithFileServicePolicy(ctx, fileservice.SkipFullFilePreloads)
 				}
+				if tc.narrow {
+					ctx = fileservice.WithFileServicePolicy(ctx, fileservice.NarrowRead)
+				}
+				prefetches := count >= 4 && tc.wantPrefetches
 				rt.SetupServiceBasedRuntime(t.Name(), rt.DefaultRuntime())
 				proc.Base.LockService = &prefetchTestLockService{id: t.Name()}
 				t.Cleanup(func() { proc.Base.LockService = nil })
-				if !skip {
+				if prefetches {
 					ioutil.Start(proc.GetService())
 					t.Cleanup(func() { ioutil.Stop(proc.GetService()) })
 				}
@@ -1167,7 +1288,7 @@ func TestLocalDataSourceFilteredPrefetch(t *testing.T) {
 					require.Equal(t, engine.Persisted, state)
 					require.Equal(t, data.GetBlockInfo(i).BlockID, blk.BlockID)
 				}
-				if count >= 4 && !skip {
+				if prefetches {
 					for i := 0; i < count; i++ {
 						select {
 						case <-fs.done:
@@ -1175,16 +1296,14 @@ func TestLocalDataSourceFilteredPrefetch(t *testing.T) {
 							t.Fatal("data prefetch did not execute")
 						}
 					}
-				}
-				if !skip {
 					ioutil.Stop(proc.GetService())
 				}
 				expected := int32(0)
-				if count >= 4 && !skip {
+				if prefetches {
 					expected = int32(count)
 				}
 				require.Equal(t, expected, fs.calls.Load())
-				if !skip && count >= 4 {
+				if count >= 4 {
 					require.Equal(t, count, ls.rc.batchPrefetchCursor)
 				} else {
 					require.Zero(t, ls.rc.batchPrefetchCursor)

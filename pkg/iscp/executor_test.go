@@ -23,7 +23,9 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -208,7 +210,7 @@ func TestTableEntryDoesNotShareInitIterations(t *testing.T) {
 	exec := newRuntimeTestExecutor()
 	table := NewTableEntry(exec, 1, 2, 3, "db", "table")
 	spec := &JobSpec{
-		ConsumerInfo: ConsumerInfo{InitSQL: "select 1"},
+		ConsumerInfo: ConsumerInfo{ConsumerType: int8(ConsumerType_IndexSync), InitSQL: "select 1"},
 		TriggerSpec:  TriggerSpec{JobType: TriggerType_Default},
 	}
 	watermark := types.BuildTS(10, 0)
@@ -251,7 +253,7 @@ func TestTableEntryDoesNotShareInitIterations(t *testing.T) {
 		require.Len(t, iter.jobNames, 1)
 	}
 
-	// Normal running jobs retain the existing shared-iteration behavior.
+	// In-step Running index jobs share one change read.
 	table.AddOrUpdateSinker(
 		context.Background(),
 		"index_hv",
@@ -457,7 +459,7 @@ func TestUpdateWatermarkDiscontinuityFencesWithoutAdvancing(t *testing.T) {
 		_ []uint64,
 		_ []uint64,
 		statuses []*JobStatus,
-		_ types.TS,
+		_ *types.TS,
 		state int8,
 		_ []uint64,
 	) error {
@@ -497,7 +499,7 @@ func TestUpdateWatermarkDiscontinuityKeepsLocalStateWhenFenceFails(t *testing.T)
 	FlushJobStatusOnIterationState = func(
 		context.Context, string, engine.Engine, client.TxnClient,
 		uint32, uint64, []string, []uint64, []uint64, []*JobStatus,
-		types.TS, int8, []uint64,
+		*types.TS, int8, []uint64,
 	) error {
 		return wantErr
 	}
@@ -540,7 +542,7 @@ func TestJobEntryUpdateFencesDurableWatermarkRegression(t *testing.T) {
 		_ []uint64,
 		lsns []uint64,
 		statuses []*JobStatus,
-		_ types.TS,
+		_ *types.TS,
 		state int8,
 		prevLSN []uint64,
 	) error {
@@ -592,7 +594,7 @@ func TestJobEntryUpdateKeepsLocalStateWhenRegressionFenceFails(t *testing.T) {
 	FlushJobStatusOnIterationState = func(
 		context.Context, string, engine.Engine, client.TxnClient,
 		uint32, uint64, []string, []uint64, []uint64, []*JobStatus,
-		types.TS, int8, []uint64,
+		*types.TS, int8, []uint64,
 	) error {
 		return wantErr
 	}
@@ -638,7 +640,7 @@ func TestJobEntryUpdateAcceptsDurableErrorWithoutRefencing(t *testing.T) {
 	FlushJobStatusOnIterationState = func(
 		context.Context, string, engine.Engine, client.TxnClient,
 		uint32, uint64, []string, []uint64, []uint64, []*JobStatus,
-		types.TS, int8, []uint64,
+		*types.TS, int8, []uint64,
 	) error {
 		t.Fatal("an already durable Error must not be fenced again")
 		return nil
@@ -680,7 +682,7 @@ func TestNestedStatusRetriesStopOnCASLoss(t *testing.T) {
 					FlushJobStatusOnIterationState = func(
 						_ context.Context, _ string, _ engine.Engine, _ client.TxnClient,
 						_ uint32, _ uint64, _ []string, _ []uint64, _ []uint64,
-						_ []*JobStatus, _ types.TS, gotState int8, _ []uint64,
+						_ []*JobStatus, _ *types.TS, gotState int8, _ []uint64,
 					) error {
 						writes++
 						require.Equal(t, state, gotState)
@@ -692,7 +694,7 @@ func TestNestedStatusRetriesStopOnCASLoss(t *testing.T) {
 					err := retryISCPTaskIteration(context.Background(), func() error {
 						attempts++
 						return flushFinalJobStatusOnIterationState(context.Background(), "", nil, nil,
-							iter, 0, &JobStatus{Stage: JobStage_Running}, types.TS{}, state)
+							iter, 0, &JobStatus{Stage: JobStage_Running}, nil, state)
 					})
 					require.Equal(t, 1, writes)
 					require.Equal(t, 1, attempts)
@@ -724,7 +726,7 @@ func TestFlushPermanentErrorMessagePopulatesDefaultStatus(t *testing.T) {
 		_ []uint64,
 		_ []uint64,
 		got []*JobStatus,
-		_ types.TS,
+		_ *types.TS,
 		state int8,
 		_ []uint64,
 	) error {
@@ -740,7 +742,7 @@ func TestFlushPermanentErrorMessagePopulatesDefaultStatus(t *testing.T) {
 	err := FlushPermanentErrorMessage(
 		context.Background(), "cn", nil, nil,
 		1, 2, []string{"job"}, []uint64{3}, []uint64{7}, statuses,
-		types.MaxTs(), "invalid catalog status", []uint64{6},
+		"invalid catalog status", []uint64{6},
 	)
 
 	require.NoError(t, err)
@@ -766,7 +768,9 @@ func TestTryFlushWatermarkPreservesRunningStage(t *testing.T) {
 	table.jobs[JobKey{JobName: job.jobName, JobID: job.jobID}] = job
 
 	var updateSQL string
-	ExecWithResult = func(_ context.Context, sql string, _ string, _ client.TxnOperator) (executor.Result, error) {
+	ExecWithResult = func(_ context.Context, sql string, _ string, _ client.TxnOperator, options ...executor.StatementOption) (executor.Result, error) {
+		require.Len(t, options, 1)
+		require.Equal(t, lock.WaitPolicy_FastFail, options[0].WaitPolicy())
 		updateSQL = sql
 		return executor.Result{AffectedRows: 1}, nil
 	}
@@ -799,7 +803,7 @@ func TestTryFlushWatermarkRejectsLostCAS(t *testing.T) {
 	job.watermark = types.BuildTS(2, 0)
 	persistedBefore := job.persistedWatermark
 
-	ExecWithResult = func(_ context.Context, _ string, _ string, _ client.TxnOperator) (executor.Result, error) {
+	ExecWithResult = func(_ context.Context, _ string, _ string, _ client.TxnOperator, _ ...executor.StatementOption) (executor.Result, error) {
 		return executor.Result{AffectedRows: 0}, nil
 	}
 
@@ -830,7 +834,7 @@ func TestRollbackWatermarkFlushRestoresRetryableState(t *testing.T) {
 	job.watermark = types.BuildTS(2, 0)
 	table.jobs[jobKey] = job
 
-	ExecWithResult = func(_ context.Context, _ string, _ string, _ client.TxnOperator) (executor.Result, error) {
+	ExecWithResult = func(_ context.Context, _ string, _ string, _ client.TxnOperator, _ ...executor.StatementOption) (executor.Result, error) {
 		return executor.Result{AffectedRows: 1}, nil
 	}
 	reservations, err := table.tryFlushWatermark(context.Background(), nil, 0)
@@ -882,7 +886,7 @@ func TestFlushWatermarkForAllTablesRollsBackLocalStateOnCommitError(t *testing.T
 
 	exec := &ISCPTaskExecutor{ctx: context.Background(), tables: newISCPTableTree()}
 	job := newWatermarkFlushTestJob(exec, 3, "index_idx")
-	ExecWithResult = func(_ context.Context, _ string, _ string, _ client.TxnOperator) (executor.Result, error) {
+	ExecWithResult = func(_ context.Context, _ string, _ string, _ client.TxnOperator, _ ...executor.StatementOption) (executor.Result, error) {
 		return executor.Result{AffectedRows: 1}, nil
 	}
 	commitErr := errors.New("commit failed")
@@ -904,7 +908,7 @@ func TestFlushWatermarkForAllTablesCommitsLocalState(t *testing.T) {
 
 	exec := &ISCPTaskExecutor{ctx: context.Background(), tables: newISCPTableTree()}
 	job := newWatermarkFlushTestJob(exec, 3, "index_idx")
-	ExecWithResult = func(_ context.Context, _ string, _ string, _ client.TxnOperator) (executor.Result, error) {
+	ExecWithResult = func(_ context.Context, _ string, _ string, _ client.TxnOperator, _ ...executor.StatementOption) (executor.Result, error) {
 		return executor.Result{AffectedRows: 1}, nil
 	}
 	txn := &iscpTxnForTest{}
@@ -920,33 +924,59 @@ func TestFlushWatermarkForAllTablesCommitsLocalState(t *testing.T) {
 }
 
 func TestFlushWatermarkForAllTablesRollsBackPartialTransaction(t *testing.T) {
-	oldExecWithResult := ExecWithResult
-	t.Cleanup(func() { ExecWithResult = oldExecWithResult })
-
-	exec := &ISCPTaskExecutor{ctx: context.Background(), tables: newISCPTableTree()}
-	first := newWatermarkFlushTestJob(exec, 3, "first")
-	second := newWatermarkFlushTestJob(exec, 4, "second")
-	wantErr := errors.New("second update failed")
-	calls := 0
-	ExecWithResult = func(_ context.Context, _ string, _ string, _ client.TxnOperator) (executor.Result, error) {
-		calls++
-		if calls == 2 {
-			return executor.Result{}, wantErr
-		}
-		return executor.Result{AffectedRows: 1}, nil
-	}
-	txn := &iscpTxnForTest{}
-
-	err := exec.flushWatermarkForAllTablesWithTxn(0, txn)
-
-	require.ErrorIs(t, err, wantErr)
-	require.Equal(t, 2, calls)
-	require.False(t, txn.committed)
-	require.True(t, txn.rolledBack)
-	for _, job := range []*JobEntry{first, second} {
-		require.Equal(t, ISCPJobState_Completed, job.state)
-		expected := types.BuildTS(1, 0)
-		require.True(t, job.persistedWatermark.EQ(&expected))
+	for _, tc := range []struct {
+		name                      string
+		operationErr, rollbackErr error
+	}{
+		{"statement failure", errors.New("second update failed"), nil},
+		{"lock contention", moerr.NewLockConflictNoCtx(), nil},
+		{"cleanup failure", moerr.NewLockConflictNoCtx(), errors.New("rollback failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldExecWithResult := ExecWithResult
+			t.Cleanup(func() { ExecWithResult = oldExecWithResult })
+			exec := &ISCPTaskExecutor{ctx: context.Background(), tables: newISCPTableTree()}
+			first := newWatermarkFlushTestJob(exec, 3, "first")
+			second := newWatermarkFlushTestJob(exec, 4, "second")
+			calls := 0
+			ExecWithResult = func(_ context.Context, _ string, _ string, _ client.TxnOperator, options ...executor.StatementOption) (executor.Result, error) {
+				require.Len(t, options, 1)
+				require.Equal(t, lock.WaitPolicy_FastFail, options[0].WaitPolicy())
+				calls++
+				if calls == 2 {
+					return executor.Result{}, tc.operationErr
+				}
+				return executor.Result{AffectedRows: 1}, nil
+			}
+			txn := &iscpTxnForTest{rollbackErr: tc.rollbackErr}
+			err := exec.flushWatermarkForAllTablesWithTxn(0, txn)
+			require.ErrorIs(t, err, tc.operationErr)
+			if tc.rollbackErr != nil {
+				require.ErrorIs(t, err, tc.rollbackErr)
+			}
+			require.Equal(t, 2, calls)
+			require.False(t, txn.committed)
+			require.True(t, txn.rolledBack)
+			for _, job := range []*JobEntry{first, second} {
+				require.Equal(t, ISCPJobState_Completed, job.state)
+				expected := types.BuildTS(1, 0)
+				require.True(t, job.persistedWatermark.EQ(&expected))
+				require.Equal(t, uint64(5), job.currentLSN)
+			}
+			if tc.rollbackErr != nil {
+				return
+			}
+			// The next existing periodic flush retries both rows, not just the failed suffix.
+			next := &iscpTxnForTest{}
+			require.NoError(t, exec.flushWatermarkForAllTablesWithTxn(0, next))
+			require.Equal(t, 4, calls)
+			require.True(t, next.committed)
+			require.False(t, next.rolledBack)
+			for _, job := range []*JobEntry{first, second} {
+				require.Equal(t, ISCPJobState_Pending, job.state)
+				require.True(t, job.persistedWatermark.EQ(&job.watermark))
+			}
+		})
 	}
 }
 
@@ -1028,6 +1058,8 @@ func TestISCPRecoveryQuarantinesAmbiguousInitStage(t *testing.T) {
 		LSN: 5, LifecycleVersion: atomicInitLifecycleVersion, ErrorMsg: "retry initialization",
 	})
 	require.NoError(t, err)
+	atomicFreshStatus, err := MarshalJobStatus(&JobStatus{LifecycleVersion: atomicInitLifecycleVersion})
+	require.NoError(t, err)
 	encodeJSON := func(value string) []byte {
 		byteJSON, encodeErr := types.ParseStringToByteJson(value)
 		require.NoError(t, encodeErr)
@@ -1060,6 +1092,10 @@ func TestISCPRecoveryQuarantinesAmbiguousInitStage(t *testing.T) {
 		1, 3, "atomic-retryable", 9, ISCPJobState_Completed, "10-0",
 		encodeJSON(spec), encodeJSON(atomicRetryStatus), 0, true,
 	))
+	require.NoError(t, exec.addOrUpdateRecoveredJob(
+		1, 3, "atomic-fresh", 10, ISCPJobState_Completed, "10-0",
+		encodeJSON(spec), encodeJSON(atomicFreshStatus), 0, true,
+	))
 
 	table, ok := exec.getTable(1, 3)
 	require.True(t, ok)
@@ -1075,12 +1111,16 @@ func TestISCPRecoveryQuarantinesAmbiguousInitStage(t *testing.T) {
 	require.Equal(t, ISCPJobState_Error, table.jobs[JobKey{JobName: "error", JobID: 7}].state)
 	require.Equal(t, ISCPJobState_Error, table.jobs[JobKey{JobName: "legacy-retryable", JobID: 8}].state)
 
-	// Only generations carrying durable atomic-protocol evidence remain
-	// schedulable, including a genuine retry after an atomic rollback.
+	// Both a fresh registration and a retry after an atomic rollback carry
+	// durable protocol evidence, so first-start recovery can schedule them.
 	iters, _ := table.getCandidate()
-	require.Len(t, iters, 1)
-	require.Equal(t, []string{"atomic-retryable"}, iters[0].jobNames)
-	require.Equal(t, []int8{JobStage_Init}, iters[0].stages)
+	require.Len(t, iters, 2)
+	var initJobs []string
+	for _, iter := range iters {
+		initJobs = append(initJobs, iter.jobNames...)
+		require.Equal(t, []int8{JobStage_Init}, iter.stages)
+	}
+	require.ElementsMatch(t, []string{"atomic-fresh", "atomic-retryable"}, initJobs)
 }
 
 func TestInitIterationCannotUseCleanTableWatermarkPath(t *testing.T) {
@@ -1137,7 +1177,7 @@ func TestUpdateWatermarkValidatesSharedIterationBeforeAdvancing(t *testing.T) {
 	FlushJobStatusOnIterationState = func(
 		context.Context, string, engine.Engine, client.TxnClient,
 		uint32, uint64, []string, []uint64, []uint64, []*JobStatus,
-		types.TS, int8, []uint64,
+		*types.TS, int8, []uint64,
 	) error {
 		return nil
 	}

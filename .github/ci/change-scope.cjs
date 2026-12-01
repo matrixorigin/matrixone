@@ -23,7 +23,7 @@ const sdkControlPaths = ['.github/workflows/python-sdk.yml',
   '.github/ci/change-scope.cjs', '.github/workflows/entrypoint.yaml'];
 function category(path) {
   if (!validPath(path)) return 'full';
-  if (path.startsWith('clients/python/')) return 'sdk';
+  if (path.startsWith('clients/python/') || path === '.github/workflows/python-sdk.yml') return 'sdk';
   if (/(^|\/)(testdata|fixtures)\//i.test(path)) return 'full';
   const extension = path.slice(path.lastIndexOf('.')).toLowerCase();
   if (extension === '.md' || extension === '.rst' ||
@@ -33,9 +33,11 @@ function category(path) {
   return 'full';
 }
 
+const fileListLimit = 3000;
+
 function classify(files, expectedCount, forceFull = false) {
   if (forceFull || !Array.isArray(files) || files.length === 0 ||
-      files.length !== expectedCount || files.length >= 3000) return { scope: 'full', sdk_required: true };
+      files.length !== expectedCount || files.length >= fileListLimit) return { scope: 'full', sdk_required: true };
   const kinds = new Set();
   const names = new Set();
   let sdkRequired = false;
@@ -61,24 +63,71 @@ function classify(files, expectedCount, forceFull = false) {
   return { scope, sdk_required: sdkRequired };
 }
 
-async function resolveScope({ github, context, forceFull }) {
+function rateLimit(error) {
+  const headers = error?.response?.headers ?? {};
+  const retryAfter = headers['retry-after'];
+  const exhausted = headers['x-ratelimit-remaining'] === '0';
+  const rateLimited = error?.status === 429 || (error?.status === 403 &&
+    (retryAfter !== undefined || exhausted ||
+      /^api rate limit exceeded|secondary rate limit/i.test(error.message ?? '')));
+  if (!rateLimited) return undefined;
+  const seconds = Number(retryAfter);
+  const reset = Number(headers['x-ratelimit-reset']);
+  const delay = Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 :
+    exhausted && Number.isFinite(reset) ? reset * 1000 - Date.now() : undefined;
+  return { delay: delay === undefined ? undefined : Math.max(delay, 1000), exhausted };
+}
+
+async function resolveScope({ github, context, forceFull, sleep = require('node:timers/promises').setTimeout }) {
   const eventPR = context.payload.pull_request;
   if (!eventPR) throw new Error('Missing pull request');
+  const baseRef = eventPR.base?.ref;
+  if (typeof baseRef !== 'string' || !baseRef) throw new Error('Missing pull request base branch');
   const params = { ...context.repo, pull_number: eventPR.number };
-  const sameRevision = pr => pr.head.sha === eventPR.head.sha && pr.base.sha === eventPR.base.sha;
-  const before = (await github.rest.pulls.get(params)).data;
+  const sameRevision = pr => pr.head.sha === eventPR.head.sha &&
+    pr.base.sha === eventPR.base.sha && pr.base.ref === baseRef;
+  // Share one recovery allowance across all reads inside the preflight job.
+  let remainingWait = 120_000;
+  async function waitForQuota(error, delay) {
+    if (delay > remainingWait) throw error;
+    remainingWait -= delay;
+    await sleep(delay);
+  }
+  async function readRevision() {
+    let backoff = 0;
+    for (;;) {
+      try {
+        return (await github.rest.pulls.get(params)).data;
+      } catch (error) {
+        const throttle = rateLimit(error);
+        if (!throttle) throw error;
+        backoff = throttle.delay === undefined ? Math.max(60_000, backoff * 2) : 0;
+        await waitForQuota(error, throttle.delay ?? backoff);
+      }
+    }
+  }
+  const before = await readRevision();
   if (!sameRevision(before)) throw new Error('PR revision changed; use the newer CI run');
   let plan = { scope: 'full', sdk_required: true };
-  try {
-    const files = await github.paginate(github.rest.pulls.listFiles, { ...params, per_page: 100 });
-    plan = classify(files, before.changed_files, forceFull);
-  } catch {
-    // An unavailable or incomplete file list must never grant a test exemption.
-    plan = { scope: 'full', sdk_required: true };
+  if (!forceFull && before.changed_files > 0 && before.changed_files < fileListLimit) {
+    try {
+      const files = await github.paginate(github.rest.pulls.listFiles, { ...params, per_page: 100 });
+      plan = classify(files, before.changed_files);
+    } catch (error) {
+      // Keep the full plan. Only a proven shared quota blocks the next
+      // revision read too. Do not restart a partial file-list pagination.
+      const throttle = rateLimit(error);
+      if (throttle?.exhausted) await waitForQuota(error, throttle.delay ?? 60_000);
+    }
   }
-  const after = (await github.rest.pulls.get(params)).data;
+  const after = await readRevision();
   if (!sameRevision(after)) throw new Error('PR revision changed while classifying');
-  return plan;
+  // The SDK PR contract is maintained on main. SDK-only release edits retain
+  // full kernel CI instead of becoming a successful empty plan.
+  return baseRef === 'main' ? plan : {
+    scope: plan.scope === 'sdk' ? 'full' : plan.scope,
+    sdk_required: false,
+  };
 }
 
 function verifyResults(scope, needs) {
@@ -124,7 +173,8 @@ function verifyResults(scope, needs) {
 
 // Shared by the analyzer and BVT consumers, after checkout. No API pagination,
 // mutable branch comparison, or remembered plan can change the tested revision.
-function immutableChanges({ cwd = process.cwd(), env = process.env, git } = {}) {
+function immutableChanges({ cwd = process.cwd(), env = process.env, git, report = () => {} } = {}) {
+  const full = reason => { report(reason); return null; };
   const fs = require('node:fs');
   const { execFileSync } = require('node:child_process');
   git ||= args => execFileSync('git', args, {
@@ -132,21 +182,21 @@ function immutableChanges({ cwd = process.cwd(), env = process.env, git } = {}) 
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   if (env.GITHUB_ACTIONS !== 'true' || !env.GITHUB_EVENT_PATH ||
-      !['pull_request', 'pull_request_target'].includes(env.GITHUB_EVENT_NAME)) return null;
+      !['pull_request', 'pull_request_target'].includes(env.GITHUB_EVENT_NAME)) return full('immutable PR event unavailable');
   try {
     const pr = JSON.parse(fs.readFileSync(env.GITHUB_EVENT_PATH, 'utf8')).pull_request;
     const base = pr?.base?.sha;
     const head = pr?.head?.sha;
     if (![base, head].every(sha => /^[0-9a-f]{40}$/.test(sha || '')) ||
-        git(['rev-parse', 'HEAD']).trim() !== head) return null;
+        git(['rev-parse', 'HEAD']).trim() !== head) return full('invalid PR revision or checkout head mismatch');
     // Local edits cannot use a committed-input exemption. Include untracked
     // inputs too; ignored native outputs and runner reports are not source.
-    if (git(['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none']).trim()) return null;
+    if (git(['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none']).trim()) return full('checkout contains uncommitted inputs');
     try {
       git(['cat-file', '-e', `${base}^{commit}`]);
     } catch {
       // Fetch the immutable object only. Do not move a checkout or local ref.
-      if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(env.GITHUB_REPOSITORY || '')) return null;
+      if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(env.GITHUB_REPOSITORY || '')) return full('base unavailable and repository identity invalid');
       git(['fetch', '--no-tags', '--depth=1',
         `https://github.com/${env.GITHUB_REPOSITORY}.git`, base]);
     }
@@ -154,15 +204,15 @@ function immutableChanges({ cwd = process.cwd(), env = process.env, git } = {}) 
     // sides of a rename are roots; do not hide removals behind rename matching.
     const raw = git(['diff', '--no-ext-diff', '--no-renames', '--ignore-submodules=none', '--name-status', '-z', base, head]);
     const fields = raw.split('\0');
-    if (fields.pop() !== '' || fields.length === 0 || fields.length % 2) return null;
+    if (fields.pop() !== '' || fields.length === 0 || fields.length % 2) return full('empty or malformed immutable diff');
     const files = [];
     for (let i = 0; i < fields.length; i += 2) {
-      if (!['A', 'M', 'D', 'T'].includes(fields[i]) || !validPath(fields[i + 1])) return null;
+      if (!['A', 'M', 'D', 'T'].includes(fields[i]) || !validPath(fields[i + 1])) return full('unsupported immutable diff entry');
       files.push({ status: fields[i], filename: fields[i + 1] });
     }
     return files;
   } catch {
-    return null;
+    return full('immutable event, Git status, base fetch or diff unavailable');
   }
 }
 

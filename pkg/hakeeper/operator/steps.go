@@ -137,7 +137,7 @@ func (a StartLogService) IsFinish(state ClusterState) bool {
 		return true
 	}
 	for _, replicaInfo := range state.LogState.Stores[a.UUID].Replicas {
-		if replicaInfo.ShardID == a.ShardID {
+		if replicaInfo.ShardID == a.ShardID && replicaInfo.ReplicaID == a.ReplicaID && !replicaInfo.IsNonVoting {
 			return true
 		}
 	}
@@ -158,11 +158,23 @@ func (a StartNonVotingLogService) IsFinish(state ClusterState) bool {
 		return true
 	}
 	for _, replicaInfo := range state.LogState.Stores[a.UUID].Replicas {
-		if replicaInfo.ShardID == a.ShardID {
+		if replicaInfo.ShardID == a.ShardID && replicaInfo.ReplicaID == a.ReplicaID && replicaInfo.IsNonVoting {
 			return true
 		}
 	}
 	return false
+}
+
+func (a Replica) logShardStopped(state ClusterState) bool {
+	if store, ok := state.LogState.Stores[a.UUID]; ok {
+		for _, replicaInfo := range store.Replicas {
+			if replicaInfo.ShardID == a.ShardID {
+				return false
+			}
+		}
+	}
+
+	return true
 }
 
 type StopLogService struct {
@@ -174,15 +186,7 @@ func (a StopLogService) String() string {
 }
 
 func (a StopLogService) IsFinish(state ClusterState) bool {
-	if store, ok := state.LogState.Stores[a.UUID]; ok {
-		for _, replicaInfo := range store.Replicas {
-			if replicaInfo.ShardID == a.ShardID {
-				return false
-			}
-		}
-	}
-
-	return true
+	return a.Replica.logShardStopped(state)
 }
 
 type StopNonVotingLogService struct {
@@ -194,14 +198,7 @@ func (a StopNonVotingLogService) String() string {
 }
 
 func (a StopNonVotingLogService) IsFinish(state ClusterState) bool {
-	if store, ok := state.LogState.Stores[a.UUID]; ok {
-		for _, replicaInfo := range store.Replicas {
-			if replicaInfo.ShardID == a.ShardID {
-				return false
-			}
-		}
-	}
-	return true
+	return a.Replica.logShardStopped(state)
 }
 
 type KillLogZombie struct {
@@ -213,15 +210,7 @@ func (a KillLogZombie) String() string {
 }
 
 func (a KillLogZombie) IsFinish(state ClusterState) bool {
-	if store, ok := state.LogState.Stores[a.UUID]; ok {
-		for _, replicaInfo := range store.Replicas {
-			if replicaInfo.ShardID == a.ShardID {
-				return false
-			}
-		}
-	}
-
-	return true
+	return a.Replica.logShardStopped(state)
 }
 
 type AddTnReplica struct {
@@ -262,38 +251,6 @@ func (a RemoveTnReplica) IsFinish(state ClusterState) bool {
 		if a.ShardID == info.GetShardID() && a.ReplicaID == info.GetReplicaID() {
 			return false
 		}
-	}
-	return true
-}
-
-// StopTnStore corresponds to tn store shutdown command.
-type StopTnStore struct {
-	StoreID string
-}
-
-func (a StopTnStore) String() string {
-	return fmt.Sprintf("stopping tn store %s", a.StoreID)
-}
-
-func (a StopTnStore) IsFinish(state ClusterState) bool {
-	if _, ok := state.TNState.Stores[a.StoreID]; ok {
-		return false
-	}
-	return true
-}
-
-// StopLogStore corresponds to log store shutdown command.
-type StopLogStore struct {
-	StoreID string
-}
-
-func (a StopLogStore) String() string {
-	return fmt.Sprintf("stopping log store %s", a.StoreID)
-}
-
-func (a StopLogStore) IsFinish(state ClusterState) bool {
-	if _, ok := state.LogState.Stores[a.StoreID]; ok {
-		return false
 	}
 	return true
 }
@@ -401,7 +358,7 @@ func (a BootstrapShard) IsFinish(state ClusterState) bool {
 		return true
 	}
 	for _, replicaInfo := range state.LogState.Stores[a.UUID].Replicas {
-		if replicaInfo.ShardID == a.ShardID {
+		if replicaInfo.ShardID == a.ShardID && replicaInfo.ReplicaID == a.ReplicaID && !replicaInfo.IsNonVoting {
 			return true
 		}
 	}

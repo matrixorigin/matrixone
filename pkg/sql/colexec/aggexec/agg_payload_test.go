@@ -80,12 +80,12 @@ func TestEncodeGroupConcatPayloadAndFieldBytes(t *testing.T) {
 
 	textVec, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte("const"), 2, mp)
 	require.NoError(t, err)
-	intVec := vector.NewVec(types.T_int64.ToType())
+	intVec := vector.NewVec(types.T_int64.ToType(), mp)
 	require.NoError(t, vector.AppendFixedList(intVec, []int64{7, 9}, nil, mp))
-	geometryVec := vector.NewVec(types.T_geometry.ToType())
+	geometryVec := vector.NewVec(types.T_geometry.ToType(), mp)
 	geometryBytes := geo.WriteWKB(geo.Point{X: 1, Y: 2})
 	require.NoError(t, vector.AppendBytes(geometryVec, geometryBytes, false, mp))
-	arrayVec := vector.NewVec(types.T_array_float32.ToType())
+	arrayVec := vector.NewVec(types.T_array_float32.ToType(), mp)
 	arrayBytes := types.ArrayToBytes([]float32{1, 2, 3})
 	require.NoError(t, vector.AppendBytes(arrayVec, arrayBytes, false, mp))
 
@@ -106,7 +106,7 @@ func TestEncodeGroupConcatPayloadAndFieldBytes(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "const", got[0])
 
-	nullVec := vector.NewVec(types.T_varchar.ToType())
+	nullVec := vector.NewVec(types.T_varchar.ToType(), mp)
 	require.NoError(t, vector.AppendBytes(nullVec, nil, true, mp))
 	payload, err = encodeGroupConcatPayload([]*vector.Vector{nullVec}, 0, []types.Type{types.T_varchar.ToType()})
 	require.NoError(t, err)
@@ -200,11 +200,12 @@ func TestAppendGroupConcatDataCoversTypes(t *testing.T) {
 		{name: "uint32", typ: types.T_uint32.ToType(), data: types.EncodeUint32(ptr(uint32(8))), want: "8"},
 		{name: "uint64", typ: types.T_uint64.ToType(), data: types.EncodeUint64(ptr(uint64(9))), want: "9"},
 		{name: "float32", typ: types.T_float32.ToType(), data: types.EncodeFloat32(ptr(float32(1.5))), want: "1.5"},
-		{name: "float32 scientific", typ: types.T_float32.ToType(), data: types.EncodeFloat32(ptr(float32(1e20))), want: "1E+20"},
+		{name: "float32 scientific", typ: types.T_float32.ToType(), data: types.EncodeFloat32(ptr(float32(1e20))), want: "1e20"},
+		{name: "float32 six significant digits", typ: types.T_float32.ToType(), data: types.EncodeFloat32(ptr(float32(1.23456789))), want: "1.23457"},
 		{name: "float64", typ: types.T_float64.ToType(), data: types.EncodeFloat64(ptr(2.5)), want: "2.5"},
 		{name: "float64 fixed small", typ: types.T_float64.ToType(), data: types.EncodeFloat64(ptr(1e-7)), want: "0.0000001"},
-		{name: "float64 scientific small", typ: types.T_float64.ToType(), data: types.EncodeFloat64(ptr(1e-14)), want: "1E-14"},
-		{name: "float64 scientific large", typ: types.T_float64.ToType(), data: types.EncodeFloat64(ptr(1e20)), want: "1E+20"},
+		{name: "float64 fixed lower range", typ: types.T_float64.ToType(), data: types.EncodeFloat64(ptr(1e-14)), want: "0.00000000000001"},
+		{name: "float64 scientific large", typ: types.T_float64.ToType(), data: types.EncodeFloat64(ptr(1e20)), want: "1e20"},
 		{name: "float64 negative zero", typ: types.T_float64.ToType(), data: types.EncodeFloat64(ptr(math.Copysign(0, -1))), want: "-0"},
 		{name: "float64 nan", typ: types.T_float64.ToType(), data: types.EncodeFloat64(ptr(math.NaN())), want: "NaN"},
 		{name: "float64 positive infinity", typ: types.T_float64.ToType(), data: types.EncodeFloat64(ptr(math.Inf(1))), want: "+Inf"},

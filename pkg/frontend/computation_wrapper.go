@@ -17,6 +17,7 @@ package frontend
 import (
 	"bytes"
 	"context"
+	"errors"
 	"maps"
 	"slices"
 	"strconv"
@@ -29,6 +30,7 @@ import (
 	"github.com/mohae/deepcopy"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -93,12 +95,13 @@ type TxnComputationWrapper struct {
 	// specialization outside the live PrepareStmt cache. The candidate is
 	// installed only after its Compile succeeds, so a failed replacement leaves
 	// the preceding category and Compile intact.
-	runtimeCacheTarget          *PrepareStmt
-	runtimeCacheKey             string
-	runtimeCachePlan            *plan.Plan
-	runtimeCacheDiagnostics     []*plan.Expr
-	runtimeCacheColDefData      [][]byte
-	runtimeCacheRetiredCompiles []retiredRuntimeCompile
+	runtimeCacheTarget             *PrepareStmt
+	runtimeCacheKey                string
+	runtimeCachePlan               *plan.Plan
+	runtimeCacheDiagnostics        []*plan.Expr
+	runtimeCacheDecimalFloatProofs []plan2.PreparedDecimalFloatProof
+	runtimeCacheColDefData         [][]byte
+	runtimeCacheRetiredCompiles    []retiredRuntimeCompile
 
 	explainBuffer *bytes.Buffer
 	binaryPrepare bool
@@ -108,7 +111,9 @@ type TxnComputationWrapper struct {
 	// definition-change retry.
 	preparedStmt *PrepareStmt
 
-	schedulingTrace schedule.TraceRecorder
+	schedulingTrace          schedule.TraceRecorder
+	executionIntent          *plan2.ExecutionIntent
+	executionIntentValidated bool
 
 	// remapDb is the effective database remap for this statement only. A COM_QUERY
 	// can contain statements with different inline overrides, so this metadata
@@ -213,6 +218,8 @@ func (cwft *TxnComputationWrapper) setPlanSnapshotTS(ts timestamp.Timestamp) {
 
 func (cwft *TxnComputationWrapper) ResetPlanAndStmt(stmt tree.Statement) {
 	cwft.plan = nil
+	cwft.executionIntent = nil
+	cwft.executionIntentValidated = false
 	cwft.planSnapshotTS = timestamp.Timestamp{}
 	cwft.hasPlanSnapshotTS = false
 	cwft.planGenerationReused = false
@@ -267,6 +274,8 @@ func (cwft *TxnComputationWrapper) Clear() {
 	cwft.cachedPlanIndex = 0
 	cwft.cachedPlanGeneration = nil
 	cwft.schedulingTrace.Reset()
+	cwft.executionIntent = nil
+	cwft.executionIntentValidated = false
 }
 
 func (cwft *TxnComputationWrapper) recordOptimizerStatsVersion(key optimizerStatsTableKey, version uint64) {
@@ -313,31 +322,8 @@ func (cwft *TxnComputationWrapper) getColumnsWithResultColumns(ctx context.Conte
 
 func (cwft *TxnComputationWrapper) GetColumns(ctx context.Context) ([]interface{}, error) {
 	cols := plan2.GetResultColumnsFromPlan(cwft.plan)
-	switch cwft.GetAst().(type) {
-	case *tree.ShowColumns:
-		if len(cols) == 7 {
-			cols = []*plan2.ColDef{
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Field"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Type"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Null"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Key"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Default"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Extra"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Comment"},
-			}
-		} else {
-			cols = []*plan2.ColDef{
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Field"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Type"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Collation"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Null"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Key"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Default"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Extra"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Privileges"},
-				{Typ: plan2.Type{Id: int32(types.T_char)}, Name: "Comment"},
-			}
-		}
+	if _, ok := cwft.GetAst().(*tree.ShowColumns); ok {
+		return showColumnsWireMetadata(ctx, len(cols))
 	}
 	return columnsToMysqlColumns(ctx, cols, directIntegerResultLengths(cwft.GetAst(), cols)...)
 }
@@ -352,7 +338,7 @@ func checkResultQueryPrivilege(proc *process.Process, p *plan.Plan, reqCtx conte
 	var stats statistic.StatsArray
 	stats.Reset()
 
-	if ids, err = isResultQuery(proc, p); err != nil || ids == nil {
+	if ids, err = isResultQuery(reqCtx, proc, p); err != nil || ids == nil {
 		return stats, err
 	}
 	return checkPrivilege(sid, ids, reqCtx, ses)
@@ -404,20 +390,33 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 	stats := statistic.StatsInfoFromContext(execCtx.reqCtx)
 
 	var preparedExprRetry *preparedExecutionRetry
+	ordinaryAccessRebuilt := false
 	if execCtx.input.isPreparedExpr() {
 		preparedExprRetry = newPreparedExecutionRetry(
 			execCtx.input.preparedParamVals)
 	}
+	cwft.executionIntent = nil
+	cwft.executionIntentValidated = false
 	cacheHit := cwft.plan != nil
 	if !cacheHit {
 		cwft.protocolVersion = currentProtocolVersion(cwft.proc)
 		clear(cwft.optimizerStatsVersions)
+		compiler := cwft.ses.GetTxnCompileCtx()
+		var planningInput *plan2.PlanningInput
+		if !execCtx.input.isPreparedExpr() && !execCtx.input.isBinaryProtExecute {
+			if input, intent, ok := planningInputForStatement(cwft.ses, cwft.proc, cwft.schedulingSQL,
+				sessionSQLModeForScheduling(cwft.ses), cwft.stmt); ok {
+				cwft.executionIntent = &intent
+				planningInput = input
+			}
+		}
 		cwft.plan, err = buildPlanWithPrepareMode(
 			execCtx.reqCtx,
 			cwft.ses,
-			cwft.ses.GetTxnCompileCtx(),
+			compiler,
 			cwft.stmt,
 			execCtx.input.isPreparedExpr(),
+			planningInput,
 		)
 		if err != nil {
 			return nil, err
@@ -437,6 +436,17 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 			}
 			cwft.plan = runtimePlan
 		}
+	}
+	if !execCtx.input.isBinaryProtExecute && plan2.HasCapturedExecutionAccess(cwft.plan) {
+		previousPlan := cwft.plan
+		cwft.plan, cwft.executionIntentValidated, err = validateCapturedExecutionBeforeCompile(
+			cwft.plan, cwft.executionIntent, cwft.ses, cwft.proc,
+			cwft.schedulingSQLOr(execCtx.sqlOfStmt), sessionSQLModeForScheduling(cwft.ses), cwft.stmt,
+			func() (*plan2.Plan, error) { return cwft.rebuildWithoutCapturedAccess(execCtx) })
+		if err != nil {
+			return nil, err
+		}
+		ordinaryAccessRebuilt = cwft.plan != previousPlan
 	}
 
 	if cwft.ses != nil && cwft.ses.GetTenantInfo() != nil && !cwft.ses.IsBackgroundSession() {
@@ -478,18 +488,17 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 		var stmt tree.Statement
 		var sql string
 		var stmtOwned bool
+
 		if isTextProtExecute {
 			executePlan := cwft.plan.GetDcl().GetExecute()
-			retComp, plan, stmt, sql, stmtOwned, err = initExecuteStmtParamInSession(
-				execCtx, owner, cwft.ses, cwft, executePlan, executePlan.GetName())
+			retComp, plan, stmt, sql, stmtOwned, err = initExecuteStmtParamInSession(execCtx, owner, cwft.ses, cwft, executePlan, executePlan.GetName())
 			if err != nil {
 				return nil, err
 			}
 			if stmtOwned {
-				cwft.freeStmt()
-				cwft.stmt = stmt
-				cwft.stmtBorrowed = false
+				cwft.installPreparedExecutionStatement(stmt, true)
 			}
+
 			if !cwft.ses.IsBackgroundSession() {
 				// Prepared plans are cached across privilege-cache refreshes. Recheck
 				// the resolved statement and plan at execution time so a revoke cannot
@@ -510,17 +519,15 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 
 			cwft.plan = plan
 			if !stmtOwned {
-				cwft.freeStmt()
-				cwft.stmt = stmt
-				cwft.stmtBorrowed = true
+				cwft.installPreparedExecutionStatement(stmt, false)
 			}
 		} else {
 			// binary protocol execute
-			retComp, plan, stmt, sql, stmtOwned, err = initExecuteStmtParamInSession(
-				execCtx, owner, cwft.ses, cwft, nil, execCtx.input.stmtName)
+			retComp, plan, stmt, sql, stmtOwned, err = initExecuteStmtParamInSession(execCtx, owner, cwft.ses, cwft, nil, execCtx.input.stmtName)
 			if err != nil {
 				return nil, err
 			}
+
 			if plan != nil {
 				cwft.plan = plan
 			}
@@ -545,9 +552,16 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 				cwft.stmtBorrowed = true
 			}
 		}
+
 		refreshProcessStmtProfileForPreparedStmt(cwft.proc, stmt)
 		originSQL = sql
 		cwft.ifIsExeccute = true
+
+		// Explicit-account CLONE has a source-only prepared carrier. The
+		// frontend owner resolves and plans the destination in its real account.
+		if clone, ok := cwft.stmt.(*tree.CloneTable); ok && clone.ToAccountOpt != nil && !clone.IsRestore {
+			return nil, nil
+		}
 
 		// reset some special stmt for execute statement
 		switch cwft.stmt.(type) {
@@ -593,7 +607,9 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 				&cwft.schedulingTrace,
 				preparedRetry,
 				cwft.preparedStmt.groupConcatMaxLenFloor,
+				nil,
 			)
+
 			if err != nil {
 				cwft.completeRuntimeCacheCandidate(nil, err)
 				return nil, err
@@ -616,6 +632,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 				cwft.preparedExecutionRetry(),
 				cwft.preparedStmt.defaultDatabase,
 				true,
+				nil,
 			))
 			retComp.SetPlanGenerationReused(cwft.planGenerationReused)
 			// originSQL is the prepared statement text here; the wrapper carries
@@ -637,42 +654,98 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 			cwft.compile = retComp
 		}
 
-		//check privilege
-		/* prepare not need check privilege
-		   err = authenticateUserCanExecutePrepareOrExecute(requestCtx, cwft.ses, prepareStmt.PrepareStmt, newPlan)
-		   if err != nil {
-		   	return nil, err
-		   }
-		*/
 	} else {
+		if plan2.HasCapturedExecutionAccess(cwft.plan) {
+			previousPlan := cwft.plan
+			cwft.plan, cwft.executionIntentValidated, err = validateCapturedExecutionBeforeCompile(
+				cwft.plan, cwft.executionIntent, cwft.ses, cwft.proc,
+				cwft.schedulingSQLOr(execCtx.sqlOfStmt), sessionSQLModeForScheduling(cwft.ses), cwft.stmt,
+				func() (*plan2.Plan, error) { return cwft.rebuildWithoutCapturedAccess(execCtx) })
+			if err != nil {
+				return nil, err
+			}
+			if cwft.plan != previousPlan {
+				ordinaryAccessRebuilt = true
+			}
+			if cwft.plan != previousPlan && !cwft.ses.IsBackgroundSession() {
+				if cwft.ses.GetTenantInfo() != nil {
+					authStats, authErr := authenticateCanExecuteStatementAndPlan(execCtx.reqCtx, cwft.ses.(*Session), cwft.stmt, cwft.plan)
+					if authErr != nil {
+						return nil, authErr
+					}
+					stats.PermissionAuth.Add(&authStats)
+				}
+				cwft.ses.SetPlan(cwft.plan)
+				authStats, authErr := checkResultQueryPrivilege(cwft.proc, cwft.plan, execCtx.reqCtx, cwft.ses.GetService(), cwft.ses.(*Session))
+				if authErr != nil {
+					return nil, authErr
+				}
+				stats.PermissionAuth.Add(&authStats)
+			}
+		}
 		var planSnapshotTS *timestamp.Timestamp
 		if cwft.preparedStmt != nil {
 			// Executable EXPLAIN uses the already bound prepared plan. Carry the
 			// binding's diagnostic proof and snapshot into Compile as EXECUTE does.
 			preparedExprRetry = cwft.preparedExecutionRetry()
-			planSnapshotTS = &cwft.preparedStmt.Ts
+			if ordinaryAccessRebuilt && cwft.hasPlanSnapshotTS {
+				planSnapshotTS = &cwft.planSnapshotTS
+			} else if !ordinaryAccessRebuilt {
+				planSnapshotTS = &cwft.preparedStmt.Ts
+			}
 		} else if cwft.hasPlanSnapshotTS {
 			planSnapshotTS = &cwft.planSnapshotTS
 		}
-		cwft.compile, err = createCompile(
-			execCtx,
-			cwft.ses,
-			cwft.proc,
-			cwft.ses.GetDatabaseName(),
-			false,
-			execCtx.sqlOfStmt,
-			cwft.schedulingSQLOr(execCtx.sqlOfStmt),
-			nil,
-			cwft.stmt,
-			cwft.plan,
-			planSnapshotTS,
-			cwft.planGenerationReused,
-			fill,
-			false,
-			&cwft.schedulingTrace,
-			preparedExprRetry,
-			0,
-		)
+		compileCurrentPlan := func() (*compile.Compile, error) {
+			return createCompile(
+				execCtx,
+				cwft.ses,
+				cwft.proc,
+				cwft.ses.GetDatabaseName(),
+				false,
+				execCtx.sqlOfStmt,
+				cwft.schedulingSQLOr(execCtx.sqlOfStmt),
+				nil,
+				cwft.stmt,
+				cwft.plan,
+				planSnapshotTS,
+				cwft.planGenerationReused,
+				fill,
+				false,
+				&cwft.schedulingTrace,
+				preparedExprRetry,
+				0,
+				cwft.validatedExecutionIntent(),
+			)
+		}
+		cwft.compile, err = compileCurrentPlan()
+		if errors.Is(err, compile.ErrExecutionIntentDrift) {
+			cwft.plan, err = cwft.rebuildWithoutCapturedAccess(execCtx)
+			if err == nil && !cwft.ses.IsBackgroundSession() {
+				if cwft.ses.GetTenantInfo() != nil {
+					var authStats statistic.StatsArray
+					authStats, err = authenticateCanExecuteStatementAndPlan(execCtx.reqCtx, cwft.ses.(*Session), cwft.stmt, cwft.plan)
+					if err == nil {
+						stats.PermissionAuth.Add(&authStats)
+					}
+				}
+				if err == nil {
+					cwft.ses.SetPlan(cwft.plan)
+					var authStats statistic.StatsArray
+					authStats, err = checkResultQueryPrivilege(cwft.proc, cwft.plan, execCtx.reqCtx, cwft.ses.GetService(), cwft.ses.(*Session))
+					if err == nil {
+						stats.PermissionAuth.Add(&authStats)
+					}
+				}
+			}
+			if err == nil {
+				planSnapshotTS = nil
+				if cwft.hasPlanSnapshotTS {
+					planSnapshotTS = &cwft.planSnapshotTS
+				}
+				cwft.compile, err = compileCurrentPlan()
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -682,7 +755,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 }
 
 func (cwft *TxnComputationWrapper) RecordExecPlan(ctx context.Context, phyPlan *models.PhyPlan) error {
-	return cwft.recordExecPlan(ctx, phyPlan, nil)
+	return cwft.recordExecPlan(ctx, phyPlan, nil, nil)
 }
 
 // statementWaitActiveCost copies the admission measurement before transaction
@@ -696,13 +769,17 @@ func (cwft *TxnComputationWrapper) statementWaitActiveCost() time.Duration {
 	return -1
 }
 
-func (cwft *TxnComputationWrapper) recordExecPlan(ctx context.Context, phyPlan *models.PhyPlan, runErr error) error {
+func (cwft *TxnComputationWrapper) recordExecPlan(ctx context.Context, phyPlan *models.PhyPlan, runErr error, partial *plan.Query) error {
 	if stm := cwft.ses.GetStmtInfo(); stm != nil {
 		opts := []marshalPlanOptions{
 			WithWaitActiveCost(cwft.statementWaitActiveCost()),
 			withSchedulingTraceRecorder(&cwft.schedulingTrace),
 		}
-		handler := newJsonPlanHandler(ctx, stm, cwft.ses, cwft.plan, phyPlan, runErr, opts...)
+		executionPlan := cwft.plan
+		if partial != nil {
+			executionPlan = &plan.Plan{Plan: &plan.Plan_Query{Query: partial}}
+		}
+		handler := newJsonPlanHandler(ctx, stm, cwft.ses, executionPlan, phyPlan, runErr, opts...)
 		if handler.persistSchedulingTrace {
 			stm.DisableAgg()
 		}
@@ -801,7 +878,7 @@ func (cwft *TxnComputationWrapper) completeCompileExecution(
 	if cwft.cachedPlanSQL != "" {
 		if ses, ok := cwft.ses.(*Session); ok {
 			updated := false
-			if runErr == nil && cwft.hasPlanSnapshotTS {
+			if runErr == nil && cwft.hasPlanSnapshotTS && planReuse(false, cwft.cachedPlanGeneration, ordinaryPlanGeneration).reusable {
 				updated = ses.updateCachedPlanGeneration(
 					cwft.cachedPlanSQL,
 					cwft.cachedPlanIndex,
@@ -957,6 +1034,11 @@ func rebuildPreparePlan(
 	}
 	var newPlan *plan2.Plan
 	err = execCtx.withRootSQL(prepareStmt.Sql, func() (err error) {
+		// EXECUTE's outer statement is not the parsed SELECT being rebound.
+		// Admission checks must see the prepared statement on every rebuild.
+		previousStmt := execCtx.stmt
+		execCtx.stmt = originPrepareStmt
+		defer func() { execCtx.stmt = previousStmt }()
 		compilerCtx := executionSes.GetTxnCompileCtx()
 		currentDatabase := compilerCtx.GetDatabase()
 		currentContext := compilerCtx.GetContext()
@@ -996,7 +1078,7 @@ func initExecuteStmtParamInSession(
 		cwft,
 		execPlan,
 		stmtName,
-		executionSes.GetTxnCompileCtx().Resolve,
+		executionSes.GetTxnCompileCtx().resolveForCatalogValidation,
 		executionSes.GetTxnCompileCtx(),
 	)
 }
@@ -1004,14 +1086,14 @@ func initExecuteStmtParamInSession(
 type preparedSchemaResolver func(
 	databaseName string,
 	tableName string,
-	snapshot *plan.Snapshot,
+	snapshot *plan.Snapshot, borrowOutput *plan2.TableResolution,
 ) (*plan.ObjectRef, *plan.TableDef, error)
 
 func binaryProtocolPrepareParamKind(
 	mysqlType defines.MysqlType,
 	isUnsigned bool,
 	value []byte,
-) vector.PrepareParamKind {
+) types.StringConversionKind {
 	switch mysqlType {
 	case defines.MYSQL_TYPE_TINY:
 		// The binary protocol has no usable Boolean parameter type. Go's
@@ -1019,19 +1101,19 @@ func binaryProtocolPrepareParamKind(
 		// other clients can use TINY for integers. Preserve unsigned and other
 		// TINY values as integers and restore the driver's bool values.
 		if !isUnsigned && (bytes.Equal(value, []byte("0")) || bytes.Equal(value, []byte("1"))) {
-			return vector.PrepareParamBoolean
+			return types.StringConversionBoolean
 		}
-		return vector.PrepareParamInteger
+		return types.StringConversionInteger
 	case defines.MYSQL_TYPE_SHORT, defines.MYSQL_TYPE_INT24,
 		defines.MYSQL_TYPE_LONG, defines.MYSQL_TYPE_LONGLONG, defines.MYSQL_TYPE_BIT,
 		defines.MYSQL_TYPE_YEAR:
-		return vector.PrepareParamInteger
+		return types.StringConversionInteger
 	case defines.MYSQL_TYPE_FLOAT, defines.MYSQL_TYPE_DOUBLE:
-		return vector.PrepareParamFloat
+		return types.StringConversionFloat
 	case defines.MYSQL_TYPE_DECIMAL, defines.MYSQL_TYPE_NEWDECIMAL:
-		return vector.PrepareParamDecimal
+		return types.StringConversionDecimal
 	default:
-		return vector.PrepareParamNone
+		return types.StringConversionString
 	}
 }
 
@@ -1172,7 +1254,7 @@ func binaryProtocolPrepareParamConcreteType(
 
 // binaryProtocolPrepareParamIsBinaryString identifies protocol domains whose
 // payload is an opaque byte string rather than a character string.  The
-// binary-string sidecar is intentionally independent from PrepareParamKind so
+// binary-string sidecar is intentionally independent from the conversion kind so
 // a BLOB value cannot be reparsed as a numeric or JSON text value.
 func binaryProtocolPrepareParamIsBinaryString(mysqlType defines.MysqlType) bool {
 	switch mysqlType {
@@ -1182,37 +1264,6 @@ func binaryProtocolPrepareParamIsBinaryString(mysqlType defines.MysqlType) bool 
 	default:
 		return false
 	}
-}
-
-func binaryProtocolPrepareParamBinaryStringMetadata(
-	paramTypes []byte,
-	paramCount int,
-	reusable []bool,
-) []bool {
-	if paramCount <= 0 {
-		return nil
-	}
-	hasBinaryString := false
-	for i := 0; i < paramCount && i*2 < len(paramTypes); i++ {
-		if binaryProtocolPrepareParamIsBinaryString(defines.MysqlType(paramTypes[i*2])) {
-			hasBinaryString = true
-			break
-		}
-	}
-	if !hasBinaryString {
-		return nil
-	}
-	if cap(reusable) < paramCount {
-		reusable = make([]bool, paramCount)
-	} else {
-		reusable = reusable[:paramCount]
-		clear(reusable)
-	}
-	for i := 0; i < paramCount && i*2 < len(paramTypes); i++ {
-		reusable[i] = binaryProtocolPrepareParamIsBinaryString(
-			defines.MysqlType(paramTypes[i*2]))
-	}
-	return reusable
 }
 
 // preparedFixedIntegerParamPositions returns static execute-time metadata for
@@ -1383,7 +1434,7 @@ func initExecuteStmtParamWithResolverInSession(
 	execPlan *plan.Execute,
 	stmtName string,
 	resolve preparedSchemaResolver, planningContext plan2.CompilerContext,
-) (*compile.Compile, *plan.Plan, tree.Statement, string, bool, error) {
+) (_ *compile.Compile, _ *plan.Plan, _ tree.Statement, _ string, _ bool, _ error) {
 	reqCtx := execCtx.reqCtx
 	if execPlan != nil { // binary protocol, don't have to buildplan, execPlan is nil
 		stmtName = execPlan.GetName()
@@ -1429,6 +1480,11 @@ func initExecuteStmtParamWithResolverInSession(
 	currentDDLVersion := owner.getDDLVersion()
 	change := prepareStmt.tempTableVersion != currentTempTableVersion ||
 		prepareStmt.ddlVersion != currentDDLVersion
+	routineChanged, routineErr := validateRoutinePlanDependencies(reqCtx, executionSes, executionPlan)
+	if routineErr != nil {
+		return nil, nil, nil, "", false, routineErr
+	}
+	change = change || routineChanged
 	var preparedMetadataTS timestamp.Timestamp
 	if catalogCache != nil {
 		preparedMetadataTS = catalogCache.GetPreparedMetadataTS()
@@ -1447,16 +1503,26 @@ func initExecuteStmtParamWithResolverInSession(
 			change = true
 		}
 	}
-	rebuildEveryExecute := shouldRebuildPreparePlan(false, executionPlan)
+	// The direct-user exception is a binding-time decision. A procedure can
+	// execute its caller's retained handle in a background session, so its
+	// cached logical plan must not cross that execution-scope boundary.
+	rebuildEveryExecute := !planReuse(false, executionPlan, preparedLogicalPlan).reusable ||
+		prepareStmt.directIndexReadAdmitted && executionSes.IsBackgroundSession()
 	schemaChanged, schemasValidated, err := validateCapturedPrepareSchemas(
-		owner.GetAccountId(), preparePlan.GetSchemas(), resolve, catalogCache,
+		owner.GetAccountId(), preparePlan.GetSchemas(), resolve, planningContext, catalogCache,
 		prepareStmt.Ts, validateSubscriptions, rebuildEveryExecute)
 	if err != nil {
 		return nil, nil, nil, "", false, err
 	}
 	change = change || schemaChanged
 	if schemasValidated && !change && validateSubscriptions {
-		prepareStmt.preparedMetadataCheckTS = preparedMetadataTS
+		// The validations above resolved metadata through the EXECUTING
+		// transaction, whose snapshot can sit below the shared catalog-cache
+		// watermark (a repeatable-read transaction opened before a metadata
+		// change). Cap the checked watermark at that transaction's own
+		// snapshot so a later execution revalidates the newer metadata.
+		prepareStmt.preparedMetadataCheckTS = metadataCheckedThrough(
+			preparedMetadataTS, currentTxnSnapshotTSForProcess(cwft.proc))
 	}
 
 	// These DDL plans cache catalog state that is not represented by a table
@@ -1500,15 +1566,20 @@ func initExecuteStmtParamWithResolverInSession(
 	}
 	cwft.planGenerationReused = !needRebuild
 	fieldTypes := prepareStmt.fieldTypes
+	temporalTypes := prepareStmt.temporalTypes
 	// Session DDL and temporary-table revisions conservatively invalidate plans,
-	// not SQL type history. Reset only for changed captured dependencies or
+	// not SQL type history. Reset for changed captured table/routine dependencies or
 	// type-affecting mode/protocol changes. Rebinding may discover a different
 	// dependency (e.g. a temporary table shadow), checked before publication.
 	boolModeMismatch := prepareStmt.sqlModeFlagsSet && prepareStmt.BoolSumAvg != currentBoolSumAvg
 	numericModeMismatch := boolModeMismatch ||
 		prepareStmt.sqlModeFlagsSet && prepareStmt.NoUnsignedSubtraction != currentNoUnsignedSubtraction ||
 		prepareStmt.divPrecisionIncrementSet && prepareStmt.divPrecisionIncrement != currentDivPrecisionIncrement
-	resetFieldTypes := schemaChanged || prepareStmt.NativeMode != currentNativeMode || protocolMismatch || prepareStmt.fieldTypesResetPending
+	resetTemporalTypes := schemaChanged || routineChanged || prepareStmt.NativeMode != currentNativeMode || protocolMismatch || prepareStmt.temporalTypesResetPending
+	if resetTemporalTypes {
+		temporalTypes = nil
+	}
+	resetFieldTypes := schemaChanged || routineChanged || prepareStmt.NativeMode != currentNativeMode || protocolMismatch || prepareStmt.fieldTypesResetPending
 	if resetFieldTypes {
 		fieldTypes = nil
 	}
@@ -1532,6 +1603,9 @@ func initExecuteStmtParamWithResolverInSession(
 			if resetFieldTypes {
 				prepareStmt.fieldTypesResetPending = true
 			}
+			if resetTemporalTypes {
+				prepareStmt.temporalTypesResetPending = true
+			}
 		}
 	}()
 
@@ -1540,6 +1614,7 @@ func initExecuteStmtParamWithResolverInSession(
 	// rollout gate also forces a current-transaction plan until every lock owner
 	// understands the plan-generation snapshot wire contract.
 	if needRebuild {
+		execCtx.directIndexReadAdmitted = false
 		newPlan, err := rebuildPreparePlan(execCtx, executionSes, prepareStmt, buildPlan)
 		if err != nil {
 			return nil, nil, nil, "", false, err
@@ -1549,6 +1624,8 @@ func initExecuteStmtParamWithResolverInSession(
 		if preparedFieldDependenciesChanged(preparePlan.GetSchemas(), newPreparePlan.GetSchemas()) {
 			resetFieldTypes = true
 			fieldTypes = nil
+			resetTemporalTypes = true
+			temporalTypes = nil
 		}
 		var txnHaveDDL bool
 		switch prepareStmt.PrepareStmt.(type) {
@@ -1561,7 +1638,7 @@ func initExecuteStmtParamWithResolverInSession(
 		if executionSes.IsBackgroundSession() {
 			resper = owner.GetResponser()
 		}
-		newColDefData, err := resper.MysqlRrWr().MakeColumnDefData(reqCtx, columns, directIntegerResultLengths(prepareStmt.PrepareStmt, columns)...)
+		newColDefData, err := makeStatementColumnDefData(reqCtx, resper.MysqlRrWr(), prepareStmt.PrepareStmt, columns, directIntegerResultLengths(prepareStmt.PrepareStmt, columns)...)
 		if err != nil {
 			return nil, nil, nil, "", false, err
 		}
@@ -1569,6 +1646,7 @@ func initExecuteStmtParamWithResolverInSession(
 		preparePlan = newPreparePlan
 		executionPlan = preparePlan.Plan
 		prepareStmt.PreparePlan = newPlan
+		prepareStmt.directIndexReadAdmitted = execCtx.directIndexReadAdmitted
 		rebuildCommitted = true
 		prepareStmt.directResultParamPositions = plan2.PreparedPlanDirectResultParamPositions(executionPlan)
 		prepareStmt.jsonComparisonParamPositions =
@@ -1577,9 +1655,9 @@ func initExecuteStmtParamWithResolverInSession(
 			plan2.PreparedJSONMemberOfParamPositions(executionPlan)
 		prepareStmt.numericOverloadParamPositions = plan2.PreparedPlanNumericFallbackParamPositions(
 			newPreparePlan.Plan)
-		prepareStmt.refreshGenerateSeriesParamMetadata(newPreparePlan.Plan)
 		prepareStmt.bitCountOverloadParamPositions = plan2.PreparedPlanBitCountFallbackParamPositions(
 			newPreparePlan.Plan)
+		prepareStmt.refreshGenerateSeriesParamMetadata(newPreparePlan.Plan)
 		prepareStmt.conversionParamPositions = plan2.PreparedPlanConversionParamPositions(
 			newPreparePlan.Plan)
 		prepareStmt.inetNtoaParamPositions = plan2.PreparedPlanInetNtoaParamPositions(
@@ -1603,9 +1681,13 @@ func initExecuteStmtParamWithResolverInSession(
 		prepareStmt.Ts = prepareTs
 		prepareStmt.tempTableVersion = currentTempTableVersion
 		prepareStmt.ddlVersion = currentDDLVersion
-		// The rebuilt plan has incorporated the metadata visible through this
-		// high-watermark. A later logtail event will advance it again.
-		prepareStmt.preparedMetadataCheckTS = preparedMetadataTS
+		// The rebuilt plan resolved metadata through the EXECUTING transaction,
+		// whose snapshot can sit below the shared catalog-cache watermark (a
+		// repeatable-read transaction opened before a metadata change). Cap the
+		// checked watermark at that transaction's own snapshot so a later
+		// execution revalidates the newer metadata.
+		prepareStmt.preparedMetadataCheckTS = metadataCheckedThrough(
+			preparedMetadataTS, prepareTs)
 		prepareStmt.protocolVersion = protocolVersion
 		prepareStmt.needsRebuild = false
 	}
@@ -1621,7 +1703,7 @@ func initExecuteStmtParamWithResolverInSession(
 			if executionSes.IsBackgroundSession() {
 				resper = owner.GetResponser()
 			}
-			newColDefData, metadataErr := resper.MysqlRrWr().MakeColumnDefData(reqCtx, columns, directIntegerResultLengths(prepareStmt.PrepareStmt, columns)...)
+			newColDefData, metadataErr := makeStatementColumnDefData(reqCtx, resper.MysqlRrWr(), prepareStmt.PrepareStmt, columns, directIntegerResultLengths(prepareStmt.PrepareStmt, columns)...)
 			if metadataErr != nil {
 				return nil, nil, nil, "", false, metadataErr
 			}
@@ -1659,7 +1741,7 @@ func initExecuteStmtParamWithResolverInSession(
 			owner, originSQL, prepareStmt.schedulingSQLMode)
 		if !executionSes.IsBackgroundSession() && !executionIntent.Explicit {
 			if _, ok := preparePlan.Plan.Plan.(*plan.Plan_Query); ok &&
-				shouldCachePrepareCompile(preparePlan.Plan) {
+				planReuse(false, preparePlan.Plan, preparedPhysicalCompile).reusable {
 				// Prepare-time compiles are cached and must not retain a statement-owned trace.
 				// The execution path attaches the current wrapper trace after cache retrieval.
 				comp, err := createCompile(
@@ -1680,6 +1762,7 @@ func initExecuteStmtParamWithResolverInSession(
 					nil,
 					nil,
 					groupConcatMaxLenFloor,
+					nil,
 				)
 				if err != nil {
 					if !moerr.IsMoErrCode(err, moerr.ErrCantCompileForPrepare) {
@@ -1701,47 +1784,27 @@ func initExecuteStmtParamWithResolverInSession(
 		prepareStmt.percentileParamPlan = executionPlan
 		prepareStmt.hasPercentileParams = plan2.PreparedPlanHasPercentileParams(executionPlan)
 	}
+	if prepareStmt.ewmParamPlan != executionPlan {
+		prepareStmt.ewmParamPlan = executionPlan
+		prepareStmt.hasEwmParams = plan2.PreparedPlanHasEwmParams(executionPlan)
+	}
 	cwft.paramVals = nil
 	if prepareStmt.params != nil && prepareStmt.params.Length() > 0 { // use binary protocol
 		if prepareStmt.params.Length() != numParams {
-			return nil, nil, nil, originSQL, false, moerr.NewInvalidInput(reqCtx, "Incorrect arguments to EXECUTE")
+			return nil, nil, nil, originSQL, false, moerr.NewWrongArguments(reqCtx, "EXECUTE")
 		}
 		paramCount := prepareStmt.params.Length()
-		if err = prepareStmt.params.SetStringSource(types.StringSourceCOMStmt); err != nil {
-			return nil, nil, nil, originSQL, false, err
-		}
 		if cap(prepareStmt.paramKinds) < paramCount {
-			prepareStmt.paramKinds = make([]vector.PrepareParamKind, paramCount)
+			prepareStmt.paramKinds = make([]types.StringConversionKind, paramCount)
 		} else {
 			prepareStmt.paramKinds = prepareStmt.paramKinds[:paramCount]
 			clear(prepareStmt.paramKinds)
-		}
-		hasParamKind := false
-		hasConcreteType := false
-		if cap(prepareStmt.paramConcreteTypes) < paramCount {
-			prepareStmt.paramConcreteTypes = make([]types.T, paramCount)
-		} else {
-			prepareStmt.paramConcreteTypes = prepareStmt.paramConcreteTypes[:paramCount]
-			clear(prepareStmt.paramConcreteTypes)
 		}
 		for i := 0; i < paramCount && i*2+1 < len(prepareStmt.ParamTypes); i++ {
 			mysqlType := defines.MysqlType(prepareStmt.ParamTypes[i*2])
 			isUnsigned := prepareStmt.ParamTypes[i*2+1]&0x80 != 0
 			kind := binaryProtocolPrepareParamKind(
 				mysqlType, isUnsigned, prepareStmt.params.GetRawBytesAt(i))
-			// Several non-string protocol domains have PrepareParamKind=None
-			// because their wire payload is length-encoded text. Keep their
-			// concrete SQL domain in metadata even when the parameter is consumed
-			// by JSON_STORAGE, whose position is not a JSON-comparison adapter
-			// position. Numeric and Boolean domains continue to use their existing
-			// kind metadata and therefore do not need a second type section.
-			if kind == vector.PrepareParamNone {
-				concreteType, supported := binaryProtocolPrepareParamConcreteType(mysqlType, isUnsigned)
-				if supported && concreteType != types.T_any && !concreteType.IsMySQLString() {
-					prepareStmt.paramConcreteTypes[i] = concreteType
-					hasConcreteType = true
-				}
-			}
 			if _, relevant := slices.BinarySearch(
 				prepareStmt.jsonComparisonParamPositions, int32(i)); relevant {
 				_, memberOfParam := slices.BinarySearch(
@@ -1754,36 +1817,19 @@ func initExecuteStmtParamWithResolverInSession(
 				// and text conversion paths. MEMBER OF has its own protocol-domain
 				// contract and must not inherit those fallbacks.
 				if preparedJSONConcreteTypeAllowed(concreteType, kind, memberOfParam) {
-					if expectedKind, supported := vector.PrepareParamKindForType(concreteType); supported {
+					if expectedKind, supported := types.StringConversionKindForType(concreteType); supported {
 						// For JSON comparison operands, the protocol type is the
 						// source of truth. In particular, TINYINT 0/1 must not inherit
 						// the generic driver Boolean compatibility heuristic.
 						kind = expectedKind
-						prepareStmt.paramConcreteTypes[i] = concreteType
-						hasConcreteType = true
 					}
 				}
 			}
 			prepareStmt.paramKinds[i] = kind
-			hasParamKind = hasParamKind || kind != vector.PrepareParamNone
 		}
-		binaryStringMetadata := binaryProtocolPrepareParamBinaryStringMetadata(
-			prepareStmt.ParamTypes, paramCount, prepareStmt.paramBinaryStrings)
-		if binaryStringMetadata != nil {
-			prepareStmt.paramBinaryStrings = binaryStringMetadata
-		}
-		if hasConcreteType {
-			prepareStmt.paramMetadata = cwft.proc.SetPrepareParamsWithReusableTypedMeta(
-				prepareStmt.params, nil, prepareStmt.paramKinds,
-				prepareStmt.paramConcreteTypes, prepareStmt.paramMetadata, binaryStringMetadata)
-		} else if hasParamKind || binaryStringMetadata != nil {
-			prepareStmt.paramMetadata = cwft.proc.SetPrepareParamsWithReusableMeta(
-				prepareStmt.params, nil, prepareStmt.paramKinds, prepareStmt.paramMetadata,
-				binaryStringMetadata)
-		} else {
-			cwft.proc.SetPrepareParams(prepareStmt.params)
-		}
-		cwft.paramVals, err = preparedParamValues(cwft.proc, prepareStmt.ParamTypes,
+		cwft.proc.SetPrepareParams(prepareStmt.params)
+		cwft.proc.SetPrepareParamsStringSource(types.StringSourceCOMStmt)
+		cwft.paramVals, err = preparedParamValues(cwft.proc, &prepareStmt.paramValues, prepareStmt.ParamTypes, prepareStmt.paramKinds,
 			prepareStmt.inetNtoaParamPositions, prepareStmt.temporalRuntimeParamPositions)
 		if err != nil {
 			return nil, nil, nil, originSQL, false, err
@@ -1793,7 +1839,7 @@ func initExecuteStmtParamWithResolverInSession(
 		}
 	} else if execPlan != nil && len(execPlan.Args) > 0 {
 		if len(execPlan.Args) != numParams {
-			return nil, nil, nil, originSQL, false, moerr.NewInvalidInput(reqCtx, "Incorrect arguments to EXECUTE")
+			return nil, nil, nil, originSQL, false, moerr.NewWrongArguments(reqCtx, "EXECUTE")
 		}
 		showPublicationPatternPositions := []int32(nil)
 		if show, ok := prepareStmt.PrepareStmt.(*tree.ShowPublications); ok && show.Like != nil {
@@ -1801,22 +1847,16 @@ func initExecuteStmtParamWithResolverInSession(
 				showPublicationPatternPositions = []int32{0}
 			}
 		}
-		params, paramVals, paramIsBin, paramBinaryString, paramKinds, paramTypes, err := buildExecuteUserParamsWithMemberOfPositions(
-			cwft.proc, execPlan.Args, prepareStmt.jsonComparisonParamPositions,
+		params, paramVals, paramIsBin, _, _, _, err := buildExecuteUserParamsInto(
+			&prepareStmt.userParams, cwft.proc, executionSes.GetTxnCompileCtx().ResolveVariablePrepareParamKind, execPlan.Args, prepareStmt.jsonComparisonParamPositions,
 			prepareStmt.jsonMemberOfParamPositions, prepareStmt.inetNtoaParamPositions, showPublicationPatternPositions)
 		if err != nil {
 			return nil, nil, nil, originSQL, false, err
 		}
-		if err = params.SetStringSource(types.StringSourceSQLPrepare); err != nil {
-			params.Free(cwft.proc.Mp())
-			return nil, nil, nil, originSQL, false, err
-		}
-		if paramTypes != nil {
-			cwft.proc.SetOwnedPrepareParamsWithTypedMeta(
-				params, paramIsBin, paramKinds, paramTypes, paramBinaryString)
-		} else {
-			cwft.proc.SetOwnedPrepareParamsWithMeta(params, paramIsBin, paramKinds, paramBinaryString)
-		}
+		// The statement owns the parameters; the process borrows them.
+		cwft.proc.SetPrepareParamsWithIsBin(params, paramIsBin)
+		prepareStmt.userParams.lend(cwft.proc)
+		cwft.proc.SetPrepareParamsStringSource(types.StringSourceSQLPrepare)
 		cwft.paramVals = paramVals
 		if !sourceBindingQuery {
 			applyPreparedConversionRuntimeTypes(cwft.paramVals, prepareStmt.conversionParamPositions)
@@ -1824,7 +1864,7 @@ func initExecuteStmtParamWithResolverInSession(
 		}
 	} else {
 		if numParams > 0 {
-			return nil, nil, nil, originSQL, false, moerr.NewInvalidInput(reqCtx, "Incorrect arguments to EXECUTE")
+			return nil, nil, nil, originSQL, false, moerr.NewWrongArguments(reqCtx, "EXECUTE")
 		}
 	}
 	if err = plan2.ValidatePreparedWindowParams(reqCtx, preparePlan.Plan, cwft.paramVals); err != nil {
@@ -1840,23 +1880,40 @@ func initExecuteStmtParamWithResolverInSession(
 			return nil, nil, nil, originSQL, false, err
 		}
 	}
+	if !sourceBindingQuery && len(cwft.paramVals) > 0 {
+		// Statements that are not re-bound per execution (DDL, SET, SHOW, ...)
+		// still read their parameters with source types. A parameter whose
+		// source type cannot be determined keeps the TEXT transport.
+		if bindings, bindErr := preparedExecutionBindingsInto(reqCtx, &prepareStmt.bindings, cwft.paramVals, prepareStmt.ParamTypes, nil); bindErr == nil {
+			if err = installTypedPrepareParams(cwft.proc, bindings, &prepareStmt.typedParams); err != nil {
+				return nil, nil, nil, originSQL, false, err
+			}
+		}
+	}
 	runtimePlanApplied := false
 	var cachedRuntimeCompile *compile.Compile
 	var runtimeColDefData [][]byte
 	if sourceBindingQuery {
 		prepareStmt.rememberBitCountSourceTypes(cwft.paramVals)
-		cwft.paramBindings, err = preparedExecutionBindings(reqCtx, cwft.paramVals, prepareStmt.ParamTypes, prepareStmt.bitCountNumericParamTypes)
+		cwft.paramBindings, err = preparedExecutionBindingsInto(reqCtx, &prepareStmt.bindings, cwft.paramVals, prepareStmt.ParamTypes, prepareStmt.bitCountNumericParamTypes)
 		if err != nil {
 			return nil, nil, nil, originSQL, false, err
 		}
+		if err = installTypedPrepareParams(cwft.proc, cwft.paramBindings, &prepareStmt.typedParams); err != nil {
+			return nil, nil, nil, originSQL, false, err
+		}
+		// Update only after the full protocol payload and typed bindings are
+		// admitted. The effective domain also owns the specialization/packet key.
+		prepareStmt.rememberIntegerArithmeticBindings(preparePlan.Plan, cwft.paramBindings, cwft.paramVals)
 		bindingKey := preparedExecutionBindingKey(cwft.paramBindings, cwft.paramVals)
-		key := preparedFieldBindingKey(bindingKey, fieldTypes)
+		key := preparedTemporalBindingKey(preparedFieldBindingKey(bindingKey, fieldTypes), temporalTypes)
 		var proof func(*plan.Expr) bool
 		if binaryExecute {
 			proof = func(expr *plan.Expr) bool { return preparedBinaryIntegerCastDiagnosticFree(prepareStmt, expr, true) }
 		}
 		if key == prepareStmt.runtimeSpecializationKey && prepareStmt.runtimePlan != nil &&
-			!fieldTypes.NeedsReprepare(cwft.paramBindings, cwft.paramVals) {
+			!fieldTypes.NeedsReprepare(cwft.paramBindings, cwft.paramVals) &&
+			plan2.MatchPreparedDecimalFloatProofs(prepareStmt.runtimeDecimalFloatProofs, cwft.paramBindings, cwft.paramVals) {
 			safe, probeErr := plan2.ProbePreparedDiagnosticCandidatesWithProof(cwft.proc, prepareStmt.runtimeDiagnosticCandidates, proof)
 			if probeErr != nil {
 				return nil, nil, nil, originSQL, false, probeErr
@@ -1885,6 +1942,7 @@ func initExecuteStmtParamWithResolverInSession(
 				}
 				build := func(history *plan2.PreparedFieldTypes) (*plan2.PreparedExecutionPlan, error) {
 					ctx := plan2.WithPreparedFieldTypes(planningCtx, history, preparePlan.Plan)
+					ctx = plan2.WithPreparedTemporalTypes(ctx, temporalTypes)
 					return buildPreparedBoundQuery(ctx, executionSes, planningContext, prepareStmt.PrepareStmt, cwft.paramBindings, cwft.paramVals)
 				}
 				if previousNumericContext != nil && fieldTypes != nil {
@@ -1909,10 +1967,12 @@ func initExecuteStmtParamWithResolverInSession(
 			}
 			executionPlan = bound.Plan
 			fieldTypes = bound.FieldTypes
-			key = preparedFieldBindingKey(bindingKey, fieldTypes)
+			temporalTypes = bound.TemporalTypes
+			key = preparedTemporalBindingKey(preparedFieldBindingKey(bindingKey, fieldTypes), temporalTypes)
 			runtimePlanApplied = true
 			cwft.preparedJoinDiagnosticFree = bound.DiagnosticFree
-			cacheable := bound.DiagnosticFree && !bound.ValueDependent && !prepareStmt.hasPaginationParams && !prepareStmt.hasPercentileParams
+			cacheable := bound.DiagnosticFree && !bound.ValueDependent && planReuse(false, bound.Plan, ordinaryPlanGeneration).reusable &&
+				!prepareStmt.hasPaginationParams && !prepareStmt.hasPercentileParams && !prepareStmt.hasEwmParams
 			switch prepareStmt.PrepareStmt.(type) {
 			case *tree.ExplainStmt, *tree.ExplainAnalyze, *tree.ExplainPhyPlan:
 				cacheable = false
@@ -1920,6 +1980,7 @@ func initExecuteStmtParamWithResolverInSession(
 			if cacheable {
 				cwft.runtimeCacheTarget, cwft.runtimeCacheKey, cwft.runtimeCachePlan = prepareStmt, key, executionPlan
 				cwft.runtimeCacheDiagnostics = bound.DiagnosticCandidates
+				cwft.runtimeCacheDecimalFloatProofs = bound.DecimalFloatProofs
 			}
 		}
 	} else if numParams > 0 && (executionPlan.GetDdl().GetQuery() != nil || executionPlan.GetDcl().GetSetVariables() != nil) {
@@ -1940,7 +2001,7 @@ func initExecuteStmtParamWithResolverInSession(
 		if executionSes.IsBackgroundSession() {
 			resper = owner.GetResponser()
 		}
-		colDefData, metadataErr := resper.MysqlRrWr().MakeColumnDefData(reqCtx, columns, directIntegerResultLengths(prepareStmt.PrepareStmt, columns)...)
+		colDefData, metadataErr := makeStatementColumnDefData(reqCtx, resper.MysqlRrWr(), prepareStmt.PrepareStmt, columns, directIntegerResultLengths(prepareStmt.PrepareStmt, columns)...)
 		if metadataErr != nil {
 			return nil, nil, nil, originSQL, false, metadataErr
 		}
@@ -2006,6 +2067,8 @@ func initExecuteStmtParamWithResolverInSession(
 		// succeed. A rejected execution leaves the previous snapshot intact.
 		prepareStmt.fieldTypes = fieldTypes
 		prepareStmt.fieldTypesResetPending = false
+		prepareStmt.temporalTypes = temporalTypes
+		prepareStmt.temporalTypesResetPending = false
 	}
 	if needRebuild {
 		// These describe the last successfully bound numeric environment, not
@@ -2026,6 +2089,7 @@ func (cwft *TxnComputationWrapper) discardRuntimeCacheCandidate() {
 	cwft.runtimeCacheKey = ""
 	cwft.runtimeCachePlan = nil
 	cwft.runtimeCacheDiagnostics = nil
+	cwft.runtimeCacheDecimalFloatProofs = nil
 	cwft.runtimeCacheColDefData = nil
 }
 
@@ -2046,7 +2110,7 @@ func (cwft *TxnComputationWrapper) installRuntimeCacheCandidate(runtimeCompile *
 		return false
 	}
 	retiredCompile := cwft.runtimeCacheTarget.installRuntimeSpecializationCache(
-		cwft.runtimeCacheKey, cwft.runtimeCachePlan, runtimeCompile, cwft.runtimeCacheDiagnostics, cwft.runtimeCacheColDefData)
+		cwft.runtimeCacheKey, cwft.runtimeCachePlan, runtimeCompile, cwft.runtimeCacheDiagnostics, cwft.runtimeCacheDecimalFloatProofs, cwft.runtimeCacheColDefData)
 	if retiredCompile != nil {
 		// NewCompile has already installed runtimeCompile's execution state on the
 		// shared session Process. Releasing the displaced compile here would call
@@ -2068,12 +2132,16 @@ func (cwft *TxnComputationWrapper) releaseRuntimeCacheRetiredCompiles() {
 }
 
 // preparedExecutionRetry is an immutable snapshot of the execution-time
-// binding needed when Compile rebuilds a plan after a definition change. The
-// slice must not alias TxnComputationWrapper.paramVals because that field is
-// replaced on the next execution of the cached prepared statement.
+// binding needed when Compile rebuilds a plan after a definition change. Its
+// values and bindings are copies: they do not alias the statement storage
+// the execution reads (TxnComputationWrapper.paramVals and paramBindings),
+// which the next execution of the prepared statement rewrites.
 type preparedExecutionRetry struct {
+	temporalTypes      *plan2.PreparedTemporalTypes
 	fieldTypes         *plan2.PreparedFieldTypes
 	fieldSchemas       []*plan2.ObjectRef
+	fieldRoutines      []*plan.RoutinePlanDependency
+	fieldRoutineErr    error
 	bindings           []plan2.PreparedSourceBinding
 	paramVals          []any
 	preparedPlan       *plan2.Plan
@@ -2084,7 +2152,7 @@ func newPreparedExecutionRetry(paramVals []any) *preparedExecutionRetry {
 	if len(paramVals) == 0 {
 		return nil
 	}
-	return &preparedExecutionRetry{paramVals: append([]any(nil), paramVals...)}
+	return &preparedExecutionRetry{paramVals: plan2.CopyParamValues(paramVals)}
 }
 
 func normalizePreparedOffsetBooleans(proc *process.Process, fixedIntegerPositions []int32, paramVals []any) error {
@@ -2096,8 +2164,8 @@ func normalizePreparedOffsetBooleans(proc *process.Process, fixedIntegerPosition
 		if position < 0 || int(position) >= len(paramVals) {
 			continue
 		}
-		param, ok := paramVals[position].(plan2.ParamValue)
-		if !ok || param.PrepareParamKind != vector.PrepareParamBoolean {
+		param, ok := plan2.AsParamValue(paramVals[position])
+		if !ok || plan2.ParamValueKind(param) != types.StringConversionBoolean {
 			continue
 		}
 		value, ok := param.Value.(bool)
@@ -2144,6 +2212,23 @@ func preparedSubscriptionsNeedValidation(
 	return metadataTS.Greater(checkedTS) && metadataTS.Greater(prepareTS)
 }
 
+// metadataCheckedThrough returns the metadata watermark that the EXECUTING
+// transaction could actually observe. A transaction pinned below the shared
+// catalog-cache watermark — a repeatable-read transaction opened before a
+// metadata change (issues #33353/#33367) — cannot have validated that change,
+// so the checked watermark captured on its behalf must not advance past the
+// transaction's own snapshot. The next execution in a later transaction then
+// revalidates against the newer metadata instead of skipping it.
+func metadataCheckedThrough(
+	metadataTS timestamp.Timestamp,
+	executionSnapshotTS timestamp.Timestamp,
+) timestamp.Timestamp {
+	if executionSnapshotTS.Less(metadataTS) {
+		return executionSnapshotTS
+	}
+	return metadataTS
+}
+
 func preparedNamedSnapshotsNeedValidation(
 	schemas []*plan.ObjectRef,
 	metadataTS timestamp.Timestamp,
@@ -2171,6 +2256,7 @@ func validateCapturedPrepareSchemas(
 	currentAccountID uint32,
 	schemas []*plan.ObjectRef,
 	resolve preparedSchemaResolver,
+	planningContext plan2.CompilerContext,
 	catalogCache *cache.CatalogCache,
 	prepareTS timestamp.Timestamp,
 	validateSubscriptions bool,
@@ -2189,6 +2275,24 @@ func validateCapturedPrepareSchemas(
 			if subscriptionChanged {
 				return true, true, nil
 			}
+		}
+		if plan2.IsDatabaseDefaultDependency(obj) {
+			// The SHOW CREATE render's table-level charset spelling read
+			// this database's defaults row. Couple reuse to that exact
+			// catalog input (review 6099442104): a committed ALTER DATABASE
+			// that flips the omission class in either direction must
+			// rebuild the plan; an unchanged row keeps the cached plan.
+			if planningContext == nil {
+				continue
+			}
+			current, defaultsErr := plan2.GetDatabaseDefaults(planningContext, obj.SchemaName, nil)
+			if defaultsErr != nil {
+				return false, true, defaultsErr
+			}
+			if (obj.Server == 1) != plan2.DatabaseDefaultOmitSafeCollation(current) {
+				return true, true, nil
+			}
+			continue
 		}
 		// A historical dependency is immutable at its captured snapshot. Newer
 		// versions of the current object must not invalidate that plan.
@@ -2217,9 +2321,13 @@ func preparedSubscriptionSchemaChanged(resolve preparedSchemaResolver, expected 
 	if expected.GetPubInfo() == nil {
 		return true, nil
 	}
+	// The alias belongs to captured data T. The resolver independently checks
+	// that alias's publication at current authorization A; a current same-named
+	// alias may refer to an unrelated (and denied) publication.
 	currentRef, currentDef, err := resolve(
 		expected.GetSubscriptionName(),
 		expected.GetObjName(),
+		expected.GetSnapshot(),
 		nil,
 	)
 	if err != nil {
@@ -2229,23 +2337,6 @@ func preparedSubscriptionSchemaChanged(resolve preparedSchemaResolver, expected 
 		return true, nil
 	}
 	expectedTenant := expected.GetPubInfo().GetTenantId()
-	if plan2.IsSnapshotValid(expected.GetSnapshot()) {
-		if currentRef.GetSubscriptionName() != expected.GetSubscriptionName() ||
-			currentRef.GetPubInfo().GetTenantId() != expectedTenant {
-			return true, nil
-		}
-		currentRef, currentDef, err = resolve(
-			expected.GetSubscriptionName(),
-			expected.GetObjName(),
-			expected.GetSnapshot(),
-		)
-		if err != nil {
-			return false, err
-		}
-		if currentRef == nil || currentDef == nil || currentRef.GetPubInfo() == nil {
-			return true, nil
-		}
-	}
 	return currentRef.GetSubscriptionName() != expected.GetSubscriptionName() ||
 		currentRef.GetPubInfo().GetTenantId() != expectedTenant ||
 		currentRef.GetSchemaName() != expected.GetSchemaName() ||
@@ -2262,12 +2353,19 @@ func preparedDDLNeedsCatalogRefresh(stmt tree.Statement) bool {
 		return ddl.SubscriptionOption != nil
 	case *tree.CreatePitr, *tree.DropDatabase, *tree.CloneTable:
 		return true
+	case *tree.ShowIndexIgnored, *tree.ShowIndexStatus:
+		// their plans hold the state of the index jobs when they were built
+		return true
 	default:
 		return false
 	}
 }
 
-func preparedParamValues(proc *process.Process, paramTypes []byte, positionArgs ...[]int32) ([]any, error) {
+// preparedParamValues reads the binary-protocol parameters. kinds holds each
+// parameter's protocol conversion kind, as computed for the prepared statement.
+// store, when not nil, is the prepared statement's value storage: the result
+// points into it and is rewritten by the next execution.
+func preparedParamValues(proc *process.Process, store *plan2.ParamValueStore, paramTypes []byte, kinds []types.StringConversionKind, positionArgs ...[]int32) ([]any, error) {
 	params := proc.GetPrepareParams()
 	if params == nil || params.Length() == 0 {
 		return nil, nil
@@ -2280,14 +2378,21 @@ func preparedParamValues(proc *process.Process, paramTypes []byte, positionArgs 
 	if len(positionArgs) > 1 {
 		temporalRuntimePositions = positionArgs[1]
 	}
-	values := make([]any, params.Length())
+	if store == nil {
+		store = &plan2.ParamValueStore{}
+	}
+	values := store.Reset(params.Length())
 	for i := range values {
 		paramValue := plan2.ParamValue{
-			IsBin:               proc.GetPrepareParamIsBin(i),
-			IsBinaryString:      proc.GetPrepareParamIsBinaryString(i),
+			IsBin: proc.GetPrepareParamIsBin(i),
+			IsBinaryString: i*2 < len(paramTypes) &&
+				binaryProtocolPrepareParamIsBinaryString(defines.MysqlType(paramTypes[i*2])),
 			IsBinaryProtocol:    true,
-			PrepareParamKind:    proc.GetPrepareParamKind(i),
 			EnableNumericPrefix: currentProtocolVersion(proc) >= defines.MORPCVersion30,
+		}
+		kind := types.StringConversionString
+		if i < len(kinds) {
+			kind = kinds[i]
 		}
 		if params.IsNull(uint64(i)) && i*2+1 < len(paramTypes) {
 			mysqlType := defines.MysqlType(paramTypes[i*2])
@@ -2301,7 +2406,7 @@ func preparedParamValues(proc *process.Process, paramTypes []byte, positionArgs 
 			// position, protocol source, and negotiated capabilities. A bare nil
 			// would make execute-time common-type rebinding forget that this is the
 			// same eligible marker used by a preceding non-NULL execution.
-			values[i] = paramValue
+			*store.Ref(i) = paramValue
 			continue
 		}
 		raw, err := proc.GetPrepareParamsAt(i)
@@ -2326,7 +2431,7 @@ func preparedParamValues(proc *process.Process, paramTypes []byte, positionArgs 
 			// ordinary TINYINT callers, but restore the Boolean semantic kind
 			// before constructing the execute-time literal.  Otherwise JSON
 			// functions receive an integer 0/1 and change the stored JSON type.
-			if paramValue.PrepareParamKind == vector.PrepareParamBoolean {
+			if kind == types.StringConversionBoolean {
 				paramValue.RuntimeType = types.T_bool.ToType()
 				paramValue.HasRuntimeType = true
 			} else if runtimeType, directResultType, materializedValue, hasDirectResultType, ok :=
@@ -2343,11 +2448,12 @@ func preparedParamValues(proc *process.Process, paramTypes []byte, positionArgs 
 				}
 				paramValue.DirectResultType = directResultType
 				paramValue.HasDirectResultType = hasDirectResultType
-				paramValue.MaterializedValue = materializedValue
 				if materializedValue != "" {
-					// The restored cached plan executes a typed ParamRef against this
-					// vector. Keep the raw packet spelling only in ParamValue provenance;
-					// otherwise the executor reparses input-sized leading zeroes.
+					// A DECIMAL is decoded once into its bounded canonical lexeme;
+					// the planner and the executor (which reads this vector) both use
+					// it, never the input-sized packet spelling. The visible scale of
+					// the spelling is already in DirectResultType.
+					paramValue.Value = materializedValue
 					if err = vector.SetStringAt(params, i, materializedValue, proc.Mp()); err != nil {
 						return nil, err
 					}
@@ -2356,13 +2462,52 @@ func preparedParamValues(proc *process.Process, paramTypes []byte, positionArgs 
 				return nil, invalidBinaryDecimalParameter(proc.Ctx, paramValue.Value)
 			}
 		}
+		// A fixed-width numeric or Boolean parameter is planned from its value,
+		// not from a TEXT spelling that every consumer would parse again: give
+		// the planner the same native value the typed parameter batch holds.
+		if native, ok := binaryProtocolNativeParamValue(paramValue); ok {
+			paramValue.Value = native
+		}
 		// COM_STMT_EXECUTE values are binary-protocol values even when their
 		// declared MySQL type is VAR_STRING. Keep this provenance separate from
 		// RuntimeType so text values can safely participate in numeric overload
 		// inference without changing direct string result metadata.
-		values[i] = paramValue
+		*store.Ref(i) = paramValue
 	}
 	return values, nil
+}
+
+// binaryProtocolNativeParamValue parses the canonical text of a COM_STMT
+// parameter whose runtime type is a fixed-width integer, BIT, YEAR, float or
+// Boolean into the Go value SQL EXECUTE user variables use for that type
+// (int64, uint64, float64, bool). The runtime type keeps the SQL domain, so a
+// BIT stays BIT and a YEAR stays YEAR. ok is false for every other type, which
+// keeps its text.
+func binaryProtocolNativeParamValue(param plan2.ParamValue) (any, bool) {
+	text, isText := param.Value.(string)
+	if !isText || !param.HasRuntimeType {
+		return nil, false
+	}
+	// typeswitch:partial COM_STMT runtime types come from MySQL wire types, which map FLOAT/DOUBLE only to T_float32/T_float64; other types keep their text
+	switch oid := param.RuntimeType.Oid; {
+	case oid == types.T_bool:
+		v, err := strconv.ParseBool(text)
+		return v, err == nil
+	case oid.IsSignedInt():
+		v, err := strconv.ParseInt(text, 10, 64)
+		return v, err == nil
+	case oid.IsUnsignedInt() || oid == types.T_bit:
+		v, err := strconv.ParseUint(text, 10, 64)
+		return v, err == nil
+	case oid == types.T_year:
+		v, err := strconv.ParseInt(text, 10, 64)
+		return v, err == nil
+	// typeswitch:partial the MySQL wire has only FLOAT and DOUBLE; no COM_STMT parameter has a low-precision float type
+	case oid == types.T_float32 || oid == types.T_float64:
+		v, err := strconv.ParseFloat(text, 64)
+		return v, err == nil
+	}
+	return nil, false
 }
 
 func applyPreparedConversionRuntimeTypes(paramVals []any, positions []int32) {
@@ -2370,7 +2515,7 @@ func applyPreparedConversionRuntimeTypes(paramVals []any, positions []int32) {
 		if position < 0 || int(position) >= len(paramVals) {
 			continue
 		}
-		param, ok := paramVals[position].(plan2.ParamValue)
+		param, ok := plan2.AsParamValue(paramVals[position])
 		if !ok || param.Value == nil || param.HasRuntimeType {
 			continue
 		}
@@ -2383,7 +2528,7 @@ func applyPreparedConversionRuntimeTypes(paramVals []any, positions []int32) {
 		}
 		param.RuntimeType = runtimeType
 		param.HasRuntimeType = true
-		paramVals[position] = param
+		plan2.SetParamValueAt(paramVals, int(position), param)
 	}
 }
 
@@ -2462,10 +2607,10 @@ func (prepareStmt *PrepareStmt) applyBitCountNumericRuntimeTypes(values []any) b
 			// parameter category. Rewrite it together with the latch so planning,
 			// cache identity, and later string executions cannot observe different
 			// sides of the same state transition.
-			if paramValue, ok := values[index].(plan2.ParamValue); ok {
+			if paramValue, ok := plan2.AsParamValue(values[index]); ok {
 				paramValue.RuntimeType = runtimeType
 				paramValue.HasRuntimeType = true
-				values[index] = paramValue
+				plan2.SetParamValueAt(values, index, paramValue)
 			}
 			numeric = true
 			continue
@@ -2474,7 +2619,7 @@ func (prepareStmt *PrepareStmt) applyBitCountNumericRuntimeTypes(values []any) b
 		// NULL has no runtime type and must not clear the marker's last numeric
 		// type. It does not need specialization for this execution, because both
 		// overloads return NULL. A later non-NULL value will reuse the latch.
-		paramValue, ok := values[index].(plan2.ParamValue)
+		paramValue, ok := plan2.AsParamValue(values[index])
 		if !ok || paramValue.Value == nil {
 			continue
 		}
@@ -2484,7 +2629,7 @@ func (prepareStmt *PrepareStmt) applyBitCountNumericRuntimeTypes(values []any) b
 		}
 		paramValue.RuntimeType = rememberedType
 		paramValue.HasRuntimeType = true
-		values[index] = paramValue
+		plan2.SetParamValueAt(values, index, paramValue)
 		numeric = true
 	}
 	return numeric
@@ -2500,13 +2645,13 @@ func executeUserParamConcreteType(
 	proc *process.Process,
 	arg *plan.Expr,
 	param any,
-	kind vector.PrepareParamKind,
+	kind types.StringConversionKind,
 	position int,
 	memberOfParam bool,
 ) (types.T, error) {
 	if arg != nil {
 		concreteType := types.T(arg.Typ.Id)
-		if expectedKind, supported := vector.PrepareParamKindForType(concreteType); supported {
+		if expectedKind, supported := types.StringConversionKindForType(concreteType); supported {
 			if expectedKind != kind {
 				return types.T_any, moerr.NewInternalErrorf(
 					proc.Ctx,
@@ -2528,7 +2673,7 @@ func executeUserParamConcreteType(
 	// BIGINT/UBIGINT rather than treated as proof of an SQL assignment type.
 	concreteType := types.T(inferUserDefinedVarType(param).Id)
 	if memberOfParam && concreteType != types.T_any {
-		if _, supported := vector.PrepareParamKindForType(concreteType); supported {
+		if _, supported := types.StringConversionKindForType(concreteType); supported {
 			return concreteType, nil
 		}
 	}
@@ -2559,13 +2704,13 @@ func preparedJSONGenericConcreteTypeSupported(concreteType types.T) bool {
 
 func preparedJSONConcreteTypeAllowed(
 	concreteType types.T,
-	kind vector.PrepareParamKind,
+	kind types.StringConversionKind,
 	memberOfParam bool,
 ) bool {
 	if memberOfParam {
 		return true
 	}
-	if kind == vector.PrepareParamBoolean || kind == vector.PrepareParamDecimal {
+	if kind == types.StringConversionBoolean || kind == types.StringConversionDecimal {
 		return false
 	}
 	switch concreteType {
@@ -2576,20 +2721,96 @@ func preparedJSONConcreteTypeAllowed(
 	}
 }
 
-func untypedUserParamKindForType(typ types.T) (vector.PrepareParamKind, bool) {
+func untypedUserParamKindForType(typ types.T) (types.StringConversionKind, bool) {
 	switch typ {
 	case types.T_int8, types.T_int16, types.T_int32, types.T_int64,
 		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64:
-		return vector.PrepareParamInteger, true
+		return types.StringConversionInteger, true
 	case types.T_float32:
-		return vector.PrepareParamFloat, true
+		return types.StringConversionFloat, true
 	default:
-		return vector.PrepareParamNone, false
+		return types.StringConversionString, false
+	}
+}
+
+// executeUserParams is the storage SQL EXECUTE ... USING binds its
+// parameters into. A prepared statement owns one for its whole life and every
+// execution rewrites it in place: the TEXT vector restarts from an empty area
+// that keeps its capacity and the slices are reused, so after the first
+// execution binding allocates only when a value needs more room than before.
+// The process borrows the vector.
+type executeUserParams struct {
+	mp           *mpool.MPool
+	vec          *vector.Vector
+	values       plan2.ParamValueStore
+	isBin        []bool
+	binaryString []bool
+	domains      []types.RuntimeStringDomain
+	kinds        []types.StringConversionKind
+	types        []types.T
+	borrowers    []*process.Process
+}
+
+// release frees the storage, detaching the processes that borrowed it.
+func (u *executeUserParams) release() {
+	if u == nil || u.vec == nil {
+		return
+	}
+	for _, proc := range u.borrowers {
+		if proc != nil && proc.GetPrepareParams() == u.vec {
+			proc.SetPrepareParams(nil)
+		}
+	}
+	u.vec.Free(u.mp)
+	*u = executeUserParams{}
+}
+
+// lend records that proc borrows the storage. A process that no longer
+// borrows it (freed, or rebound to other parameters) is forgotten, so an
+// owner that runs many executions, each on a fresh process, such as a stored
+// procedure, retains only the processes that still borrow the storage.
+func (u *executeUserParams) lend(proc *process.Process) {
+	u.borrowers = slices.DeleteFunc(u.borrowers, func(borrower *process.Process) bool {
+		return borrower != proc && (borrower == nil || borrower.GetPrepareParams() != u.vec)
+	})
+	if !slices.Contains(u.borrowers, proc) {
+		u.borrowers = append(u.borrowers, proc)
+	}
+}
+
+func resetSlice[T any](s []T, n int) []T {
+	if cap(s) < n {
+		return make([]T, n)
+	}
+	s = s[:n]
+	clear(s)
+	return s
+}
+
+// prepare readies the storage for an execution with n parameters.
+func (u *executeUserParams) prepare(proc *process.Process, n int) {
+	if u.vec != nil && u.mp != proc.Mp() {
+		// The vector is rewritten through this execution's pool.
+		u.release()
+	}
+	if u.vec == nil {
+		u.mp = proc.Mp()
+		u.vec = vector.NewVec(types.T_text.ToType(), u.mp)
+	} else {
+		u.vec.CleanOnlyData()
+	}
+	u.isBin = resetSlice(u.isBin, n)
+	u.binaryString = resetSlice(u.binaryString, n)
+	u.domains = resetSlice(u.domains, n)
+	u.kinds = resetSlice(u.kinds, n)
+	if u.types != nil {
+		u.types = resetSlice(u.types, n)
 	}
 }
 
 func buildExecuteUserParamsWithMemberOfPositions(
 	proc *process.Process,
+	resolveKind func(name string, system, global bool) (types.StringConversionKind, error),
 	args []*plan.Expr,
 	typedPositions []int32,
 	memberOfPositions []int32,
@@ -2599,22 +2820,51 @@ func buildExecuteUserParamsWithMemberOfPositions(
 	paramVals []any,
 	paramIsBin []bool,
 	paramBinaryString []bool,
-	paramKinds []vector.PrepareParamKind,
+	paramKinds []types.StringConversionKind,
 	paramTypes []types.T,
 	err error,
 ) {
-	params = vector.NewVec(types.T_text.ToType())
+	var store executeUserParams
+	params, paramVals, paramIsBin, paramBinaryString, paramKinds, paramTypes, err = buildExecuteUserParamsInto(
+		&store, proc, resolveKind, args, typedPositions, memberOfPositions, inetNtoaPositionsArg...)
+	if err != nil {
+		store.release()
+	}
+	return
+}
+
+// buildExecuteUserParamsInto binds SQL EXECUTE ... USING arguments into store,
+// reusing its storage. The returned vector and slices belong to store.
+func buildExecuteUserParamsInto(
+	store *executeUserParams,
+	proc *process.Process,
+	resolveKind func(name string, system, global bool) (types.StringConversionKind, error),
+	args []*plan.Expr,
+	typedPositions []int32,
+	memberOfPositions []int32,
+	inetNtoaPositionsArg ...[]int32,
+) (
+	params *vector.Vector,
+	paramVals []any,
+	paramIsBin []bool,
+	paramBinaryString []bool,
+	paramKinds []types.StringConversionKind,
+	paramTypes []types.T,
+	err error,
+) {
+	store.prepare(proc, len(args))
+	params = store.vec
+	paramVals = store.values.Reset(len(args))
+	paramIsBin = store.isBin
+	paramBinaryString = store.binaryString
+	paramDomains := store.domains
+	paramKinds = store.kinds
+	usedTypes := false
 	defer func() {
-		if err != nil {
-			params.Free(proc.Mp())
+		if !usedTypes {
+			paramTypes = nil
 		}
 	}()
-	paramVals = make([]any, len(args))
-	paramIsBin = make([]bool, len(args))
-	paramBinaryString = make([]bool, len(args))
-	paramDomains := make([]types.RuntimeStringDomain, len(args))
-	effectiveParamDomains := make([]types.RuntimeStringDomain, len(args))
-	paramKinds = make([]vector.PrepareParamKind, len(args))
 	var inetNtoaPositions, showPublicationPatternPositions []int32
 	if len(inetNtoaPositionsArg) > 0 {
 		inetNtoaPositions = inetNtoaPositionsArg[0]
@@ -2659,15 +2909,6 @@ func buildExecuteUserParamsWithMemberOfPositions(
 			}
 			paramBinaryString[i] = paramDomains[i] == types.RuntimeStringBinary
 		}
-		effectiveParamDomains[i] = paramDomains[i]
-		if effectiveParamDomains[i] == types.RuntimeStringInherit &&
-			types.StaticStringDomain(executeArgumentSourceType(sourceType)) == types.StringDomainBinary {
-			// SQL EXECUTE transports all values through a text-shaped vector. Carry
-			// the assignment-time binary domain on that vector so a remote CN or a
-			// scalar-subquery lineage source does not reinterpret the bytes as text.
-			effectiveParamDomains[i] = types.RuntimeStringBinary
-		}
-		resolveKind := proc.GetResolveVariablePrepareParamKindFunc()
 		if resolveKind != nil {
 			paramKinds[i], err = resolveKind(exprImpl.V.Name, exprImpl.V.System, exprImpl.V.Global)
 			if err != nil {
@@ -2691,8 +2932,9 @@ func buildExecuteUserParamsWithMemberOfPositions(
 			if concreteType == types.T_any {
 				concreteType = types.T(inferUserDefinedVarType(param).Id)
 			}
-			if paramTypes == nil {
-				paramTypes = make([]types.T, len(args))
+			if !usedTypes {
+				store.types = resetSlice(store.types, len(args))
+				paramTypes, usedTypes = store.types, true
 			}
 			paramTypes[i] = concreteType
 		}
@@ -2704,8 +2946,9 @@ func buildExecuteUserParamsWithMemberOfPositions(
 				return
 			}
 			if concreteType != types.T_any {
-				if paramTypes == nil {
-					paramTypes = make([]types.T, len(args))
+				if !usedTypes {
+					store.types = resetSlice(store.types, len(args))
+					paramTypes, usedTypes = store.types, true
 				}
 				paramTypes[i] = concreteType
 			}
@@ -2718,7 +2961,6 @@ func buildExecuteUserParamsWithMemberOfPositions(
 			Value:               param,
 			IsBin:               paramIsBin[i],
 			IsBinaryString:      paramBinaryString[i],
-			PrepareParamKind:    paramKinds[i],
 			RuntimeStringDomain: paramDomains[i],
 			EnableNumericPrefix: currentProtocolVersion(proc) >= defines.MORPCVersion30,
 		}
@@ -2727,7 +2969,7 @@ func buildExecuteUserParamsWithMemberOfPositions(
 			paramValue.InetNtoaSourceType = resolvedSourceType
 			paramValue.HasInetNtoaSourceType = true
 		}
-		if paramKinds[i] == vector.PrepareParamBoolean {
+		if paramKinds[i] == types.StringConversionBoolean {
 			// SQL EXECUTE keeps its historical text transport for a bare result
 			// parameter.  Carry the logical source type so numeric consumers can
 			// rebind Boolean values as 0/1, but do not advertise a runtime result
@@ -2751,10 +2993,7 @@ func buildExecuteUserParamsWithMemberOfPositions(
 			paramValue.SourceType = executeArgumentSourceType(sourceType)
 			paramValue.HasSourceType = true
 		}
-		paramVals[i] = paramValue
-	}
-	if err = params.SetRuntimeStringDomainsWithMP(effectiveParamDomains, proc.Mp()); err != nil {
-		return
+		*store.values.Ref(i) = paramValue
 	}
 	return
 }
@@ -2795,63 +3034,52 @@ func executeArgumentSourceType(typ plan.Type) types.Type {
 	return types.MustTypeFromPlan(typ)
 }
 
-func shouldCachePrepareCompile(p *plan.Plan) bool {
-	if p == nil {
-		return true
-	}
-	if plan2.PreparedPlanHasPercentileParams(p) {
-		// The percentile marker is evaluated while the physical aggregate is
-		// constructed and becomes immutable executor configuration. Reusing that
-		// compile would reuse an earlier EXECUTE value for the same parameter type.
-		return false
-	}
-	query := p.GetQuery()
-	if query == nil {
-		return true
-	}
-	for _, node := range query.GetNodes() {
-		if node != nil && node.GetExternScan() != nil && node.GetExternScan().GetIcebergScan() != nil {
-			// Iceberg tasks are resolved from an external snapshot while the
-			// pipeline is compiled. That snapshot is not covered by MatrixOne's
-			// schema-change timestamp, so a cached Compile would keep scanning the
-			// old snapshot across EXECUTE calls. If Iceberg planning moves to an
-			// execution-time operator in the future this restriction can be
-			// revisited without weakening the generic prepared-statement cache.
-			return false
-		}
-	}
-	return !query.GetHasForeignKeyAction()
-}
-
 func (prepareStmt *PrepareStmt) refreshGenerateSeriesParamMetadata(p *plan.Plan) {
 	endpoints, _ := plan2.PreparedPlanGenerateSeriesParameterInfo(p)
-	positions := slices.Concat(prepareStmt.numericOverloadParamPositions, endpoints)
+	positions := slices.Concat(
+		prepareStmt.numericOverloadParamPositions,
+		prepareStmt.bitCountOverloadParamPositions,
+		endpoints,
+	)
 	slices.Sort(positions)
 	prepareStmt.temporalRuntimeParamPositions = slices.Compact(positions)
-}
-
-func shouldRebuildPreparePlan(schemaChanged bool, p *plan.Plan) bool {
-	if schemaChanged || p == nil {
-		return schemaChanged
-	}
-	if ddl := p.GetDdl(); ddl != nil {
-		if create := ddl.GetCreateTable(); create != nil && create.DatabaseDefaults != nil {
-			return true
-		}
-		if ddl.GetAlterDatabase() != nil || ddl.GetCreateDatabase().GetDefaults() != nil {
-			return true
-		}
-	}
-	query := p.GetQuery()
-	return query != nil && (query.GetHasForeignKeyAction() ||
-		query.GetViewMetadataDependsOnUdf() ||
-		plan2.PreparedPlanDependsOnSubscriptionMetadata(p) ||
-		plan2.PreparedPlanDependsOnIndexCoverage(p))
 }
 
 func preparedCTASNeedsSemanticParams(stmt tree.Statement) bool {
 	ctas, ok := stmt.(*tree.CreateTable)
 	return ok && ctas.IsAsSelect
+}
+
+func (cwft *TxnComputationWrapper) validatedExecutionIntent() *plan2.ExecutionIntent {
+	if !cwft.executionIntentValidated {
+		return nil
+	}
+	return cwft.executionIntent
+}
+
+func (cwft *TxnComputationWrapper) rebuildWithoutCapturedAccess(execCtx *ExecCtx) (*plan2.Plan, error) {
+	rebuilt, err := buildPlanWithPrepareMode(execCtx.reqCtx, cwft.ses, cwft.ses.GetTxnCompileCtx(), cwft.stmt, execCtx.input.isPreparedExpr(), nil)
+	if err != nil {
+		return nil, err
+	}
+	if plan2.HasCapturedExecutionAccess(rebuilt) {
+		return nil, moerr.NewInternalErrorNoCtx("unscoped plan rebuild retained captured execution")
+	}
+	cwft.executionIntentValidated = false
+	cwft.markUnscopedPlanRebuilt()
+	return rebuilt, nil
+}
+
+func (cwft *TxnComputationWrapper) markUnscopedPlanRebuilt() {
+	cwft.planGenerationReused = false
+	cwft.planSnapshotTS = timestamp.Timestamp{}
+	cwft.hasPlanSnapshotTS = false
+	if cwft.proc != nil && cwft.proc.GetTxnOperator() != nil {
+		cwft.setPlanSnapshotTS(currentTxnSnapshotTSForProcess(cwft.proc))
+	}
+	if ses, ok := cwft.ses.(*Session); ok && cwft.cachedPlanSQL != "" {
+		ses.invalidateCachedPlanGeneration(cwft.cachedPlanSQL, cwft.cachedPlanIndex, cwft.cachedPlanGeneration)
+	}
 }
 
 func createCompile(
@@ -2872,8 +3100,21 @@ func createCompile(
 	schedulingTrace *schedule.TraceRecorder,
 	preparedRetry *preparedExecutionRetry,
 	groupConcatMaxLenFloor uint64,
+	executionIntent *plan2.ExecutionIntent,
 ) (retCompile *compile.Compile, err error) {
 
+	if executionIntent != nil {
+		previousRequestContext := execCtx.reqCtx
+		previousProcessContext := proc.GetTopContext()
+		previousFileService := proc.Base.FileService
+		defer func() {
+			if errors.Is(err, compile.ErrExecutionIntentDrift) {
+				execCtx.reqCtx = previousRequestContext
+				proc.ReplaceTopCtx(previousProcessContext)
+				proc.Base.FileService = previousFileService
+			}
+		}()
+	}
 	addr := currentCNPipelineAddress(ses)
 	pu := getPu(ses.GetService())
 	if schedulingSQL == "" {
@@ -2925,6 +3166,10 @@ func createCompile(
 	// was current at PREPARE time. Keep that binding on the Compile as well,
 	// because CTAS and other DDL may execute follow-up SQL through the internal
 	// executor after the client has switched databases.
+	setup := compile.ImmediateSetup
+	if executionIntent != nil && plan2.HasCapturedExecutionAccess(plan) {
+		setup = compile.PreflightSetup
+	}
 	retCompile = compile.NewCompile(
 		addr,
 		databaseName,
@@ -2937,6 +3182,7 @@ func createCompile(
 		ses.GetIsInternal(),
 		deepcopy.Copy(ses.getCNLabels()).(map[string]string),
 		getStatementStartAt(execCtx.reqCtx),
+		setup,
 	)
 	retCompile.SetIsPrepare(isPrepare)
 	if preparedRetry != nil {
@@ -2946,12 +3192,15 @@ func createCompile(
 		retCompile.SetPreparedParamValues(preparedRetry.paramVals)
 	}
 	retCompile.SetGroupConcatMaxLenFloor(groupConcatMaxLenFloor)
-	if schedulingSQLMode != nil {
+	if executionIntent != nil {
+		retCompile.SetQuerySchedulingIntent(executionIntent.Placement.Scheduling)
+	} else if schedulingSQLMode != nil {
 		retCompile.SetQuerySchedulingIntent(querySchedulingIntentForStatementWithSQLMode(
 			ses, schedulingSQL, *schedulingSQLMode))
 	} else {
 		retCompile.SetQuerySchedulingIntent(querySchedulingIntentForStatement(ses, schedulingSQL))
 	}
+	retCompile.SetValidatedExecutionIntent(executionIntent)
 	if resourceAttemptOwnerEligible(ses) {
 		retCompile.SetResourceAttemptOwnerEligible()
 	}
@@ -2960,12 +3209,46 @@ func createCompile(
 		retCompile.SetPlanSnapshotTS(*planSnapshotTS)
 		retCompile.SetPlanGenerationReused(planGenerationReused)
 	} else if planGenerationReused {
-		return nil, moerr.NewInternalError(execCtx.reqCtx,
+		err = moerr.NewInternalError(execCtx.reqCtx,
 			"reused plan generation is missing its snapshot binding")
+		return
 	}
 	forcePrepare := execCtx.input.isPreparedExpr()
 	retCompile.SetBuildPlanFunc(preparedExecutionBuildPlanFunc(
-		ses, stmt, forcePrepare, preparedRetry, databaseName, usePreparedDatabase))
+		ses, stmt, forcePrepare, preparedRetry, databaseName, usePreparedDatabase, executionIntent))
+	if executionIntent != nil {
+		buildSafe := preparedExecutionBuildPlanFunc(ses, stmt, forcePrepare, preparedRetry, databaseName, usePreparedDatabase, nil)
+		retCompile.SetBuildFallbackPlanFunc(func(ctx context.Context) (*plan2.Plan, error) {
+			var safe *plan2.Plan
+			if err := execCtx.withRootSQL(schedulingSQL, func() (err error) {
+				safe, err = buildSafe(ctx)
+				return err
+			}); err != nil {
+				return nil, err
+			}
+			if plan2.HasCapturedExecutionAccess(safe) {
+				return nil, moerr.NewInternalErrorNoCtx("unscoped retry retained captured execution")
+			}
+			if !ses.IsBackgroundSession() {
+				var authStats statistic.StatsArray
+				var err error
+				if ses.GetTenantInfo() != nil {
+					authStats, err = authenticateCanExecuteStatementAndPlan(ctx, ses.(*Session), stmt, safe)
+				}
+				if err != nil {
+					return nil, err
+				}
+				stats.PermissionAuth.Add(&authStats)
+				authStats, err = checkResultQueryPrivilege(proc, safe, ctx, ses.GetService(), ses.(*Session))
+				if err != nil {
+					return nil, err
+				}
+				stats.PermissionAuth.Add(&authStats)
+				ses.SetPlan(safe)
+			}
+			return safe, nil
+		})
+	}
 
 	err = retCompile.Compile(compileCtx, plan, compileOutputCallback(execCtx, ses, stmt, fill))
 	if err != nil {
@@ -3018,14 +3301,15 @@ func buildPlanForCompileRetry(
 	stmt tree.Statement,
 	forcePrepare bool,
 	preparedRetry *preparedExecutionRetry,
+	intent *plan2.ExecutionIntent,
 ) (*plan2.Plan, error) {
+	if intent != nil && !plan2.ProcessAllowsIndexObservation(compilerContext.GetProcess()) {
+		intent = nil
+	}
 	originalContext := compilerContext.GetContext()
 	planningContext := originalContext
 	if planningContext == nil {
 		planningContext = ctx
-	}
-	if ctx.Value(defines.HnswSnapshotFallbackKey{}) == true {
-		planningContext = context.WithValue(planningContext, defines.HnswSnapshotFallbackKey{}, true)
 	}
 	compilerContext.SetContext(plan2.WithJSONMergeWarningOrigin(planningContext, plan2.JSONMergeWarningInternalReprepare))
 	defer compilerContext.SetContext(originalContext)
@@ -3036,17 +3320,35 @@ func buildPlanForCompileRetry(
 	if preparedRetry != nil && preparedRetry.bindings != nil && !forcePrepare {
 		ctx = plan2.WithPreparedUserVariableBindings(ctx, preparedRetry.preparedPlan)
 		ctx = plan2.WithPreparedFieldTypes(ctx, preparedRetry.fieldTypes)
-		if preparedRetry.fieldTypes != nil {
+		ctx = plan2.WithPreparedTemporalTypes(ctx, preparedRetry.temporalTypes)
+		if preparedRetry.fieldTypes != nil || preparedRetry.temporalTypes != nil {
+			if preparedRetry.fieldRoutineErr != nil {
+				return nil, preparedRetry.fieldRoutineErr
+			}
 			previous := compilerContext.GetContext()
 			compilerContext.SetContext(ctx)
 			defer compilerContext.SetContext(previous)
-			// FIELD's result metadata can stay unchanged when its source switches
-			// TEXT/BINARY. Validate the original declaration generation before
+			// Retained FIELD and temporal history belongs to one declaration
+			// generation. Validate that generation before
 			// binding with retained history; retry is not another history publisher.
 			dependencies := &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{
 				CatalogDependencies: preparedRetry.fieldSchemas,
+				RoutineDependencies: preparedRetry.fieldRoutines,
 			}}}
-			changed, err := checkModify(dependencies, compilerContext.Resolve)
+			resolve := compilerContext.Resolve
+			if tcc, ok := compilerContext.(*TxnCompilerContext); ok {
+				resolve = tcc.resolveForCatalogValidation
+			}
+			changed, err := checkModify(dependencies, resolve)
+			if err != nil {
+				return nil, err
+			}
+			if changed {
+				return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+			}
+			// Routine return declarations also belong to this generation, even
+			// when the plan has no table dependency or retains the same UINT64 result.
+			changed, err = validateRoutinePlanDependencies(ctx, ses, dependencies)
 			if err != nil {
 				return nil, err
 			}
@@ -3054,7 +3356,8 @@ func buildPlanForCompileRetry(
 				return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
 			}
 		}
-		bound, err := buildPreparedBoundQuery(ctx, ses, compilerContext, stmt, preparedRetry.bindings, preparedRetry.paramVals)
+		bound, err := buildPreparedBoundQuery(ctx, ses, compilerContext, stmt,
+			preparedRetry.bindings, preparedRetry.paramVals)
 		if err != nil {
 			return nil, err
 		}
@@ -3067,8 +3370,12 @@ func buildPlanForCompileRetry(
 		return bound.Plan, nil
 	}
 	// No permission verification is required when retry execute buildPlan.
+	var input *plan2.PlanningInput
+	if intent != nil && !forcePrepare {
+		input = plan2.NewPlanningInput(planningInputRoot(stmt), *intent, planningCompiler(compilerContext))
+	}
 	retryPlan, err := buildPlanWithPrepareMode(
-		ctx, ses, compilerContext, stmt, forcePrepare)
+		ctx, ses, compilerContext, stmt, forcePrepare, input)
 	if err != nil {
 		return nil, err
 	}
@@ -3104,7 +3411,13 @@ func preparedExecutionBuildPlanFunc(
 	preparedRetry *preparedExecutionRetry,
 	bindingDatabase string,
 	useBindingDatabase bool,
+	executionIntent *plan2.ExecutionIntent,
 ) func(context.Context) (*plan2.Plan, error) {
+	var intent *plan2.ExecutionIntent
+	if executionIntent != nil {
+		copy := *executionIntent
+		intent = &copy
+	}
 	return func(ctx context.Context) (*plan2.Plan, error) {
 		compilerCtx := ses.GetTxnCompileCtx()
 		if useBindingDatabase {
@@ -3112,11 +3425,28 @@ func preparedExecutionBuildPlanFunc(
 			// let an EXECUTE-time USE leak into that retry, and always restore the
 			// session context even when planning fails.
 			currentDatabase := compilerCtx.GetDatabase()
+			if session, ok := ses.(*Session); ok {
+				restoreDatabase := bindSessionDatabaseForStatement(session, bindingDatabase)
+				defer restoreDatabase()
+			}
 			compilerCtx.SetDatabase(bindingDatabase)
 			defer compilerCtx.SetDatabase(currentDatabase)
 		}
-		return buildPlanForCompileRetry(
-			ctx, ses, compilerCtx, stmt, forcePrepare, preparedRetry)
+		p, err := buildPlanForCompileRetry(ctx, ses, compilerCtx, stmt, forcePrepare, preparedRetry, intent)
+		if err != nil {
+			return nil, err
+		}
+		// A retry can bind a different view body. CTAS discards its source Query
+		// in ordinary plans, so it must use the source authorization/replanning
+		// path even when the rebuilt plan has no top-level lock references.
+		ctas, isCTAS := stmt.(*tree.CreateTable)
+		needsAuthorization := len(p.GetQuery().GetSelectLockReferences()) > 0 || (isCTAS && ctas.IsAsSelect)
+		if session, ok := ses.(*Session); ok && !session.IsBackgroundSession() && session.GetTenantInfo() != nil && needsAuthorization {
+			if _, err = authenticateCanExecuteStatementAndPlan(ctx, session, stmt, p); err != nil {
+				return nil, err
+			}
+		}
+		return p, nil
 	}
 }
 
@@ -3175,4 +3505,11 @@ func currentCNPipelineAddress(ses FeSession) string {
 		return ""
 	}
 	return pu.ClusterNodes[0].Addr
+}
+
+// Replace the outer text EXECUTE AST with its prepared execution statement.
+func (cwft *TxnComputationWrapper) installPreparedExecutionStatement(stmt tree.Statement, owned bool) {
+	cwft.freeStmt()
+	cwft.stmt = stmt
+	cwft.stmtBorrowed = !owned
 }

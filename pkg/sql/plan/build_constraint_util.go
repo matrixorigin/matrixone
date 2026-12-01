@@ -16,7 +16,10 @@ package plan
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math/big"
+	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
@@ -31,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
+	"golang.org/x/exp/constraints"
 )
 
 const (
@@ -41,15 +45,13 @@ const (
 type dmlSelectInfo struct {
 	typ string
 
-	projectList    []*Expr
-	tblInfo        *dmlTableInfo
-	idx            int32
-	rootId         int32
-	derivedTableId int32
+	projectList []*Expr
+	tblInfo     *dmlTableInfo
+	idx         int32
+	rootId      int32
 
-	onDuplicateIdx      []int32
-	onDuplicateExpr     map[string]*Expr
-	onDuplicateIsIgnore bool
+	onDuplicateIdx  []int32
+	onDuplicateExpr map[string]*Expr
 }
 
 type dmlTableInfo struct {
@@ -57,35 +59,9 @@ type dmlTableInfo struct {
 	objRef         []*ObjectRef
 	tableDefs      []*TableDef
 	isClusterTable []bool
-	haveConstraint bool
 	isMulti        bool
 	needAggFilter  bool
-	updateKeys     []map[string]tree.Expr // This slice index correspond to tableDefs
-	oldColPosMap   []map[string]int       // origin table values to their position in derived table
-	newColPosMap   []map[string]int       // insert/update values to their position in derived table
-	nameToIdx      map[string]int         // Mapping of table full path name to tableDefs index，such as： 'tpch.nation -> 0'
-	idToName       map[uint64]string      // Mapping of tableId to full path name of table
-	alias          map[string]int         // Mapping of table aliases to tableDefs array index,If there is no alias, replace it with the original name of the table
-}
-
-func getAliasToName(ctx CompilerContext, expr tree.TableExpr, alias string, aliasMap map[string][2]string) {
-	switch t := expr.(type) {
-	case *tree.TableName:
-		dbName := string(t.SchemaName)
-		if dbName == "" {
-			dbName = ctx.DefaultDatabase()
-		}
-		tblName := string(t.ObjectName)
-		if alias != "" {
-			aliasMap[alias] = [2]string{dbName, tblName}
-		}
-	case *tree.AliasedTableExpr:
-		alias := string(t.As.Alias)
-		getAliasToName(ctx, t.Expr, alias, aliasMap)
-	case *tree.JoinTableExpr:
-		getAliasToName(ctx, t.Left, alias, aliasMap)
-		getAliasToName(ctx, t.Right, alias, aliasMap)
-	}
+	alias          map[string]int // Mapping of table aliases to tableDefs array index,If there is no alias, replace it with the original name of the table
 }
 
 func appendCheckConstraintPlan(
@@ -142,13 +118,36 @@ func appendCheckConstraintPlanWithColLookupAndEligibility(
 	ignoreMode bool,
 	targetEligible *plan.Expr,
 ) (int32, error) {
-	if len(tableDef.Checks) == 0 {
-		return lastNodeID, nil
-	}
-	if err := requireCheckConstraintProtocol(builder.GetContext(), builder.compCtx.GetProcess()); err != nil {
+	filterList, err := bindRowCheckPredicates(builder, tableDef, inputTag, lookupColPos, targetEligible)
+	if err != nil {
 		return 0, err
 	}
 
+	if len(filterList) == 0 {
+		return lastNodeID, nil
+	}
+	nodeType := plan.Node_ASSERT
+	if ignoreMode {
+		nodeType = plan.Node_FILTER
+	}
+	return builder.appendNode(&plan.Node{
+		NodeType:        nodeType,
+		Children:        []int32{lastNodeID},
+		FilterList:      filterList,
+		ProjectList:     getProjectionByLastNodeIfAvailable(builder, lastNodeID),
+		FilterIsBarrier: ignoreMode,
+	}, bindCtx), nil
+}
+
+func bindRowCheckPredicates(builder *QueryBuilder, tableDef *TableDef, inputTag int32,
+	lookupColPos func(string) (int32, bool), targetEligible *plan.Expr,
+) ([]*plan.Expr, error) {
+	if len(tableDef.Checks) == 0 {
+		return nil, nil
+	}
+	if err := requireCheckConstraintProtocol(builder.GetContext(), builder.compCtx.GetProcess()); err != nil {
+		return nil, err
+	}
 	tableColProjList := make([]*plan.Expr, len(tableDef.Cols))
 	for i, col := range tableDef.Cols {
 		if col.Name == catalog.Row_ID {
@@ -156,7 +155,7 @@ func appendCheckConstraintPlanWithColLookupAndEligibility(
 		}
 		colPos, ok := lookupColPos(col.Name)
 		if !ok {
-			return 0, moerr.NewInternalErrorf(
+			return nil, moerr.NewInternalErrorf(
 				builder.GetContext(),
 				"cannot find column %s.%s for check constraint",
 				tableDef.Name,
@@ -184,12 +183,12 @@ func appendCheckConstraintPlanWithColLookupAndEligibility(
 			[]*plan.Expr{checkExpr, makePlan2BoolConstExprWithType(true)},
 		)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
 		passExpr, err = guardConstraintByEligibility(
 			builder.GetContext(), passExpr, targetEligible)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
 		errMsg := makePlan2StringConstExprWithType(
 			fmt.Sprintf("Check constraint '%s' is violated", check.Name),
@@ -200,22 +199,12 @@ func appendCheckConstraintPlanWithColLookupAndEligibility(
 			[]*plan.Expr{passExpr, errMsg},
 		)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
 		filterList = append(filterList, assertExpr)
 	}
 
-	nodeType := plan.Node_ASSERT
-	if ignoreMode {
-		nodeType = plan.Node_FILTER
-	}
-	return builder.appendNode(&plan.Node{
-		NodeType:        nodeType,
-		Children:        []int32{lastNodeID},
-		FilterList:      filterList,
-		ProjectList:     getProjectionByLastNodeIfAvailable(builder, lastNodeID),
-		FilterIsBarrier: ignoreMode,
-	}, bindCtx), nil
+	return filterList, nil
 }
 
 // guardConstraintByEligibility makes a row outside a constraint's mutation
@@ -325,174 +314,6 @@ func getProjectionByLastNodeIfAvailable(builder *QueryBuilder, lastNodeID int32)
 	}
 }
 
-func getUpdateTableInfo(ctx CompilerContext, stmt *tree.Update) (*dmlTableInfo, error) {
-	tblInfo, err := getDmlTableInfo(ctx, stmt.Tables, stmt.With, nil, "update")
-	if err != nil {
-		return nil, err
-	}
-
-	// A PostgreSQL-style UPDATE ... FROM may match a single target row from
-	// multiple source rows. Mark it for dedup so the planner does not
-	// produce duplicate-row writes.
-	if stmt.From != nil && len(stmt.From.Tables) > 0 {
-		tblInfo.needAggFilter = true
-	}
-
-	// check update field and set updateKeys
-	usedTbl := make(map[string]map[string]tree.Expr)
-	allColumns := make(map[string]map[string]struct{})
-	for alias, idx := range tblInfo.alias {
-		allColumns[alias] = make(map[string]struct{})
-		for _, col := range tblInfo.tableDefs[idx].Cols {
-			allColumns[alias][col.Name] = struct{}{}
-		}
-	}
-
-	// checkSetGeneratedCol returns skip=true when the SET assigns DEFAULT to a
-	// stored generated column (which should be silently dropped so the base
-	// column's recomputation fills it), or an error when a non-DEFAULT value
-	// is assigned to any generated column. Mirrors bind_update.go's behaviour.
-	checkSetGeneratedCol := func(alias, column string, expr tree.Expr) (bool, error) {
-		idx, ok := tblInfo.alias[alias]
-		if !ok {
-			return false, nil
-		}
-		tableDef := tblInfo.tableDefs[idx]
-		for _, col := range tableDef.Cols {
-			if col.Name != column || col.GeneratedCol == nil {
-				continue
-			}
-			if _, ok := expr.(*tree.DefaultVal); ok {
-				return true, nil
-			}
-			return false, moerr.NewInvalidInputf(ctx.GetContext(),
-				"the value specified for generated column '%s' in table '%s' is not allowed",
-				column, tableDef.Name)
-		}
-		return false, nil
-	}
-
-	appendToTbl := func(table, column string, expr tree.Expr) {
-		if _, exists := usedTbl[table]; !exists {
-			usedTbl[table] = make(map[string]tree.Expr)
-		}
-		usedTbl[table][column] = expr
-	}
-
-	for _, updateExpr := range stmt.Exprs {
-		if len(updateExpr.Names) > 1 {
-			return nil, moerr.NewNYI(ctx.GetContext(), "unsupport expr")
-		}
-		parts := updateExpr.Names[0]
-		expr := updateExpr.Expr
-		if parts.NumParts > 1 {
-			colName := parts.ColName()
-			tblName := parts.TblName()
-			if _, tblExists := tblInfo.alias[tblName]; tblExists {
-				if _, colExists := allColumns[tblName][colName]; colExists {
-					skip, err := checkSetGeneratedCol(tblName, colName, expr)
-					if err != nil {
-						return nil, err
-					}
-					if !skip {
-						appendToTbl(tblName, colName, expr)
-					}
-				} else {
-					return nil, moerr.NewInternalErrorf(ctx.GetContext(), "column '%v' not found in table %s", parts.ColNameOrigin(), parts.TblNameOrigin())
-				}
-			} else {
-				return nil, moerr.NewNoSuchTable(ctx.GetContext(), "", parts.TblNameOrigin())
-			}
-		} else {
-			colName := parts.ColName()
-			tblName := ""
-			found := false
-			for alias, columns := range allColumns {
-				if _, colExists := columns[colName]; colExists {
-					if tblName != "" {
-						return nil, moerr.NewInternalErrorf(ctx.GetContext(), "Column '%v' in field list is ambiguous", parts.ColNameOrigin())
-					}
-					found = true
-					skip, err := checkSetGeneratedCol(alias, colName, expr)
-					if err != nil {
-						return nil, err
-					}
-					if !skip {
-						appendToTbl(alias, colName, expr)
-					}
-				}
-			}
-			if !found && stmt.With != nil {
-				var str string
-				for i, c := range stmt.With.CTEs {
-					if i > 0 {
-						str += ", "
-					}
-					str += string(c.Name.Alias)
-				}
-				return nil, moerr.NewInternalErrorf(ctx.GetContext(), "column '%v' not found in table or the target table %s of the UPDATE is not updatable", parts.ColNameOrigin(), str)
-			} else if !found {
-				return nil, moerr.NewInternalErrorf(ctx.GetContext(), "column '%v' not found in table %s", parts.ColNameOrigin(), tblName)
-			}
-		}
-	}
-
-	// remove unused table
-	newTblInfo := &dmlTableInfo{
-		nameToIdx:     make(map[string]int),
-		idToName:      make(map[uint64]string),
-		alias:         make(map[string]int),
-		isMulti:       tblInfo.isMulti,
-		needAggFilter: tblInfo.needAggFilter,
-	}
-	// Preserve the original target-table order from tblInfo. Iterating
-	// usedTbl directly would randomize order across runs (Go map
-	// iteration), which makes downstream UPDATE consumers observe
-	// non-deterministic per-target column blocks.
-	aliasByIdx := make([]string, len(tblInfo.tableDefs))
-	for alias, idx := range tblInfo.alias {
-		aliasByIdx[idx] = alias
-	}
-	for _, alias := range aliasByIdx {
-		columns, ok := usedTbl[alias]
-		if !ok {
-			continue
-		}
-		idx := tblInfo.alias[alias]
-		tblDef := tblInfo.tableDefs[idx]
-		if err := checkCatalogDMLTarget(ctx.GetContext(), tblInfo.objRef[idx], true); err != nil {
-			return nil, err
-		}
-		newTblInfo.objRef = append(newTblInfo.objRef, tblInfo.objRef[idx])
-		newTblInfo.tableDefs = append(newTblInfo.tableDefs, tblDef)
-		newTblInfo.isClusterTable = append(newTblInfo.isClusterTable, tblInfo.isClusterTable[idx])
-		newTblInfo.alias[alias] = len(newTblInfo.tableDefs) - 1
-		newTblInfo.updateKeys = append(newTblInfo.updateKeys, columns)
-
-		if !newTblInfo.haveConstraint {
-			if len(tblDef.RefChildTbls) > 0 {
-				newTblInfo.haveConstraint = true
-			} else if len(tblDef.Fkeys) > 0 {
-				newTblInfo.haveConstraint = true
-			} else {
-				for _, indexdef := range tblDef.Indexes {
-					if indexdef.Unique {
-						newTblInfo.haveConstraint = true
-						break
-					}
-				}
-			}
-		}
-	}
-	for idx, ref := range newTblInfo.objRef {
-		key := ref.SchemaName + "." + ref.ObjName
-		newTblInfo.idToName[newTblInfo.tableDefs[idx].TblId] = key
-		newTblInfo.nameToIdx[key] = idx
-	}
-
-	return newTblInfo, nil
-}
-
 func checkTableType(ctx context.Context, tableDef *TableDef, op string) error {
 	if tableDef.TableType == catalog.SystemSourceRel {
 		return moerr.NewInvalidInput(ctx, "cannot insert/update/delete from source")
@@ -523,8 +344,9 @@ func checkTableType(ctx context.Context, tableDef *TableDef, op string) error {
 	return nil
 }
 
-func setTableExprToDmlTableInfo(ctx CompilerContext, tbl tree.TableExpr, tblInfo *dmlTableInfo, aliasMap map[string][2]string, withMap map[string]struct{}) error {
+func setTableExprToDmlTableInfo(ctx CompilerContext, tbl tree.TableExpr, tblInfo *dmlTableInfo, aliasMap map[string]deleteSource, withMap map[string]struct{}) error {
 	var tblName, dbName, alias string
+	var tableNode *tree.TableName
 
 	if aliasTbl, ok := tbl.(*tree.AliasedTableExpr); ok {
 		alias = string(aliasTbl.As.Alias)
@@ -544,6 +366,7 @@ func setTableExprToDmlTableInfo(ctx CompilerContext, tbl tree.TableExpr, tblInfo
 	}
 
 	if baseTbl, ok := tbl.(*tree.TableName); ok {
+		tableNode = baseTbl
 		tblName = string(baseTbl.ObjectName)
 		dbName = string(baseTbl.SchemaName)
 	}
@@ -552,11 +375,7 @@ func setTableExprToDmlTableInfo(ctx CompilerContext, tbl tree.TableExpr, tblInfo
 		return nil
 	}
 
-	if aliasNames, exist := aliasMap[tblName]; exist {
-		alias = tblName // work in delete statement
-		dbName = aliasNames[0]
-		tblName = aliasNames[1]
-	}
+	dbName, tblName, alias = ResolveDMLTargetName(dbName, tblName, alias, aliasMap)
 
 	if tblName == "" {
 		return nil
@@ -566,17 +385,15 @@ func setTableExprToDmlTableInfo(ctx CompilerContext, tbl tree.TableExpr, tblInfo
 		dbName = ctx.DefaultDatabase()
 	}
 
-	obj, tableDef, err := ctx.Resolve(dbName, tblName, nil)
+	obj, tableDef, err := resolveIndexMaintenanceSource(ctx, tableNode, dbName, tblName, nil, nil)
 	if err != nil {
 		return err
 	}
 	if tableDef == nil {
 		return moerr.NewNoSuchTable(ctx.GetContext(), dbName, tblName)
 	}
-	if tblInfo.typ != "update" {
-		if err := checkCatalogDMLTarget(ctx.GetContext(), obj, false); err != nil {
-			return err
-		}
+	if err := checkCatalogDMLTarget(ctx.GetContext(), obj, false); err != nil {
+		return err
 	}
 	if err := validateTableIndexDefinitions(tableDef); err != nil {
 		return err
@@ -619,21 +436,6 @@ func setTableExprToDmlTableInfo(ctx CompilerContext, tbl tree.TableExpr, tblInfo
 		return moerr.NewInternalError(ctx.GetContext(), "cannot insert/update/delete from public table")
 	}
 
-	if !tblInfo.haveConstraint {
-		if len(tableDef.RefChildTbls) > 0 {
-			tblInfo.haveConstraint = true
-		} else if len(tableDef.Fkeys) > 0 {
-			tblInfo.haveConstraint = true
-		} else {
-			for _, indexdef := range tableDef.Indexes {
-				if indexdef.Unique {
-					tblInfo.haveConstraint = true
-					break
-				}
-			}
-		}
-	}
-
 	nowIdx := len(tblInfo.tableDefs)
 	tblInfo.isClusterTable = append(tblInfo.isClusterTable, isClusterTable)
 	objName := tblName
@@ -648,9 +450,6 @@ func setTableExprToDmlTableInfo(ctx CompilerContext, tbl tree.TableExpr, tblInfo
 		ObjName:    objName,
 	})
 	tblInfo.tableDefs = append(tblInfo.tableDefs, tableDef)
-	key := dbName + "." + tblName
-	tblInfo.nameToIdx[key] = nowIdx
-	tblInfo.idToName[tableDef.TblId] = key
 	if alias == "" {
 		alias = tblName
 	}
@@ -662,12 +461,10 @@ func setTableExprToDmlTableInfo(ctx CompilerContext, tbl tree.TableExpr, tblInfo
 	return nil
 }
 
-func getDmlTableInfo(ctx CompilerContext, tableExprs tree.TableExprs, with *tree.With, aliasMap map[string][2]string, typ string) (*dmlTableInfo, error) {
+func getDmlTableInfo(ctx CompilerContext, tableExprs tree.TableExprs, with *tree.With, aliasMap map[string]deleteSource, typ string) (*dmlTableInfo, error) {
 	tblInfo := &dmlTableInfo{
-		typ:       typ,
-		nameToIdx: make(map[string]int),
-		idToName:  make(map[uint64]string),
-		alias:     make(map[string]int),
+		typ:   typ,
+		alias: make(map[string]int),
 	}
 
 	cteMap := make(map[string]struct{})
@@ -697,15 +494,11 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 	tableDef := info.tblInfo.tableDefs[0]
 	tableObjRef := info.tblInfo.objRef[0]
 	colToIdx := make(map[string]int)
-	oldColPosMap := make(map[string]int)
 	tableDef.Name2ColIndex = make(map[string]int32)
 	for i, col := range tableDef.Cols {
 		colToIdx[col.Name] = i
-		oldColPosMap[col.Name] = i
 		tableDef.Name2ColIndex[col.Name] = int32(i)
 	}
-	info.tblInfo.oldColPosMap = append(info.tblInfo.oldColPosMap, oldColPosMap)
-	info.tblInfo.newColPosMap = append(info.tblInfo.newColPosMap, oldColPosMap)
 
 	// dbName := string(stmt.Table.(*tree.TableName).SchemaName)
 	// if dbName == "" {
@@ -836,7 +629,6 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 	}
 
 	tag := builder.qry.Nodes[info.rootId].BindingTags[0]
-	info.derivedTableId = info.rootId
 	oldProject := append([]*Expr{}, lastNode.ProjectList...)
 
 	insertColToExpr := make(map[string]*Expr)
@@ -867,8 +659,12 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 				return false, nil, nil, err
 			}
 		} else {
+			projExpr, err = builder.insertDecimalRadixAssignment(info.rootId, i, projExpr, tableDef.Cols[colIdx].Typ)
+			if err != nil {
+				return false, nil, nil, err
+			}
 			projExpr, err = builder.forceProjectedAssignmentCastExpr(
-				projExpr, oldProject[i], tableDef.Cols[colIdx].Typ, builder.isInsertIgnore)
+				projExpr, oldProject[i], tableDef.Cols[colIdx].Typ, builder.isInsertIgnore, tableDef.Cols[colIdx].Name)
 			if err != nil {
 				return false, nil, nil, err
 			}
@@ -935,19 +731,8 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 				materializeCols[int32(colIdx)] = true
 				materializeOrder = append(materializeOrder, int32(colIdx))
 			}
-			// if col.Typ.AutoIncr {
-			// if _, ok := pkCols[col.Name]; ok {
-			// 	uniqueCheckOnAutoIncr, err = builder.compCtx.GetDbLevelConfig(dbName, "unique_check_on_autoincr")
-			// 	if err != nil {
-			// 		return false, nil, err
-			// 	}
-			// 	if uniqueCheckOnAutoIncr == "Error" {
-			// 		return false, nil, moerr.NewInvalidInput(builder.GetContext(), "When unique_check_on_autoincr is set to error, insertion of the specified value into auto-incr pk column is not allowed.")
-			// 	}
-			// }
-			// }
 		} else {
-			defExpr, err := getDefaultExprForAssignment(builder.GetContext(), col, builder.compCtx.GetProcess(), builder.isInsertIgnore)
+			defExpr, err := getDefaultExprForAssignment(builder.GetContext(), col, tableDef.DbName, builder.compCtx.GetProcess(), builder.isInsertIgnore)
 			if err != nil {
 				return false, nil, nil, err
 			}
@@ -989,7 +774,6 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 	}
 
 	info.projectList = make([]*Expr, 0, len(projectList))
-	info.derivedTableId = info.rootId
 	for i, e := range projectList {
 		info.projectList = append(info.projectList, &plan.Expr{
 			Typ: e.Typ,
@@ -1061,7 +845,7 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 				idxs[i] = info.idx
 				if updateExpr, exists := updateCols[col.Name]; exists {
 					if _, ok := updateExpr.(*tree.DefaultVal); ok {
-						defExpr, err = getDefaultExprForAssignment(builder.GetContext(), col, builder.compCtx.GetProcess(), builder.isInsertIgnore)
+						defExpr, err = getDefaultExprForAssignment(builder.GetContext(), col, tableDef.DbName, builder.compCtx.GetProcess(), builder.isInsertIgnore)
 						if err != nil {
 							return false, nil, nil, err
 						}
@@ -1088,8 +872,11 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 						if err != nil {
 							return false, nil, nil, err
 						}
+						if radix := boundDecimalRadixAssignmentSource(defExpr, col.Typ); radix != nil {
+							defExpr = radix
+						}
 					}
-					defExpr, err = builder.forceAssignmentCastExpr(defExpr, col.Typ, builder.isInsertIgnore)
+					defExpr, err = builder.forceAssignmentCastExpr(defExpr, col.Typ, builder.isInsertIgnore, col.Name)
 					if err != nil {
 						return false, nil, nil, err
 					}
@@ -1174,7 +961,6 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 			info.rootId = newRootId
 			info.onDuplicateIdx = idxs
 			info.onDuplicateExpr = updateExprs
-			info.onDuplicateIsIgnore = stmt.IsIgnore()
 
 			// append ProjectNode
 			info.rootId = builder.appendNode(&plan.Node{
@@ -1190,7 +976,7 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 	return existAutoPkCol, insertWithoutUniqueKeyMap, ifInsertFromUniqueColMap, nil
 }
 
-func deleteToSelect(builder *QueryBuilder, bindCtx *BindContext, node *tree.Delete, haveConstraint bool, tblInfo *dmlTableInfo) (int32, []map[string]int32, error) {
+func deleteToSelect(builder *QueryBuilder, bindCtx *BindContext, node *tree.Delete, tblInfo *dmlTableInfo) (int32, []map[string]int32, error) {
 	var selectList []tree.SelectExpr
 	fromTables := &tree.From{}
 	colName2Idx := make([]map[string]int32, len(tblInfo.tableDefs))
@@ -1199,28 +985,17 @@ func deleteToSelect(builder *QueryBuilder, bindCtx *BindContext, node *tree.Dele
 		var ret *tree.UnresolvedName
 		defIdx := tblInfo.alias[alias]
 		colName2Idx[defIdx] = make(map[string]int32)
-		if haveConstraint {
-			for _, col := range tblInfo.tableDefs[defIdx].Cols {
-				colName2Idx[defIdx][col.Name] = int32(len(selectList))
-				ret = tree.NewUnresolvedName(tree.NewCStr(alias, bindCtx.lower), tree.NewCStr(col.Name, 1))
-				selectList = append(selectList, tree.SelectExpr{
-					Expr: ret,
-				})
+		for _, col := range tblInfo.tableDefs[defIdx].Cols {
+			colName2Idx[defIdx][col.Name] = int32(len(selectList))
+			ret = tree.NewUnresolvedName(tree.NewCStr(alias, bindCtx.lower), tree.NewCStr(col.Name, 1))
+			bindCtx.markDMLPhysicalRef(ret)
+			if bindCtx.dmlPhysicalRefs != nil && col.GeneratedCol != nil {
+				if bindCtx.physicalGeneratedRefs == nil {
+					bindCtx.physicalGeneratedRefs = make(map[*tree.UnresolvedName]struct{})
+				}
+				bindCtx.physicalGeneratedRefs[ret] = struct{}{}
 			}
-		} else {
-			colName2Idx[defIdx][catalog.Row_ID] = int32(len(selectList))
-			ret = tree.NewUnresolvedName(tree.NewCStr(alias, bindCtx.lower), tree.NewCStr(catalog.Row_ID, 1))
-			selectList = append(selectList, tree.SelectExpr{
-				Expr: ret,
-			})
-			pkName := getTablePriKeyName(tblInfo.tableDefs[defIdx].Pkey)
-			if pkName != "" {
-				colName2Idx[defIdx][pkName] = int32(len(selectList))
-				ret = tree.NewUnresolvedName(tree.NewCStr(alias, bindCtx.lower), tree.NewCStr(pkName, 1))
-				selectList = append(selectList, tree.SelectExpr{
-					Expr: ret,
-				})
-			}
+			selectList = append(selectList, tree.SelectExpr{Expr: ret})
 		}
 	}
 
@@ -1251,9 +1026,10 @@ func deleteToSelect(builder *QueryBuilder, bindCtx *BindContext, node *tree.Dele
 			From:     fromTables,
 			Where:    node.Where,
 		},
-		OrderBy: node.OrderBy,
-		Limit:   node.Limit,
-		With:    node.With,
+		OrderBy:       node.OrderBy,
+		Limit:         node.Limit,
+		With:          node.With,
+		RewriteOption: node.RewriteOption,
 	}
 	// ftCtx := tree.NewFmtCtx(dialectType)
 	// astSelect.Format(ftCtx)
@@ -1285,15 +1061,6 @@ func checkNotNull(ctx context.Context, expr *Expr, tableDef *TableDef, col *ColD
 	// 	return moerr.NewConstraintViolation(ctx, fmt.Sprintf("Column '%s' cannot be null", col.Name))
 	// }
 
-	// if tableDef.Pkey != nil && len(tableDef.Pkey.Names) > 1 {
-	// 	names := tableDef.Pkey.Names
-	// 	for _, name := range names {
-	// 		if name == col.Name {
-	// 			return moerr.NewConstraintViolation(ctx, fmt.Sprintf("Column '%s' cannot be null", name))
-	// 		}
-	// 	}
-	// }
-
 	return nil
 }
 
@@ -1306,7 +1073,7 @@ func useAssignmentStrictCast(targetType Type) bool {
 		return true
 	}
 	switch targetType.Id {
-	case int32(types.T_char), int32(types.T_varchar), int32(types.T_date), int32(types.T_time), int32(types.T_datetime), int32(types.T_timestamp), int32(types.T_year):
+	case int32(types.T_char), int32(types.T_varchar), int32(types.T_binary), int32(types.T_varbinary), int32(types.T_date), int32(types.T_time), int32(types.T_datetime), int32(types.T_timestamp), int32(types.T_year):
 		return true
 	case int32(types.T_blob), int32(types.T_text):
 		return true
@@ -1318,19 +1085,52 @@ func useAssignmentStrictCast(targetType Type) bool {
 func useSqlModeStringAssignmentCast(targetType Type) bool {
 	return targetType.Id == int32(types.T_char) ||
 		targetType.Id == int32(types.T_varchar) ||
+		targetType.Id == int32(types.T_binary) ||
+		targetType.Id == int32(types.T_varbinary) ||
 		targetType.Id == int32(types.T_blob) ||
 		targetType.Id == int32(types.T_text)
 }
 
 func useSqlModeAssignmentCast(targetType Type) bool {
-	return useSqlModeStringAssignmentCast(targetType) ||
+	return usesUnconditionalAssignmentCast(targetType) ||
+		useSqlModeStringAssignmentCast(targetType) ||
+		types.T(targetType.Id).IsFloat() ||
 		isMediumIntPlanType(targetType) ||
 		targetType.Id == int32(types.T_year) ||
 		targetType.Id == int32(types.T_time)
 }
 
+func usesUnconditionalAssignmentCast(target Type) bool {
+	oid := types.T(target.Id)
+	return (oid.IsInteger() && !isMediumIntPlanType(target)) || oid.IsDecimal() ||
+		oid == types.T_date || oid == types.T_binary || oid == types.T_varbinary
+}
+
 func isMediumIntPlanType(targetType Type) bool {
 	return (targetType.Id == int32(types.T_int32) || targetType.Id == int32(types.T_uint32)) && targetType.Width == 24
+}
+
+// assignmentCastFamilyNames enumerates the planner-owned assignment-cast
+// wrapper names emitted by makePlan2AssignmentCastExpr /
+// forceAssignmentCastExprWithName (make.go) around catalog default
+// expressions and assignment targets: the plain "cast" plus the strict,
+// sql-mode and ignore variants chosen by assignmentCastFunctionName.
+var assignmentCastFamilyNames = [4]string{"cast", "cast_strict", "cast_assign", "cast_ignore"}
+
+// IsAssignmentCastFamilyName reports whether name is one of the planner's
+// assignment-cast wrapper names. Consumers that must see through a
+// planner-owned wrapper to the wrapped value (generated-column replay,
+// sequence-default classification in DATA BRANCH MERGE reconciliation)
+// share this boundary so a new variant is recognized everywhere at once.
+// Deliberate subsets (e.g. build_util.go's non-plain assignment set) keep
+// their own enumerations.
+func IsAssignmentCastFamilyName(name string) bool {
+	for _, family := range assignmentCastFamilyNames {
+		if name == family {
+			return true
+		}
+	}
+	return false
 }
 
 // useIgnoreConversionAssignmentCast identifies conversions whose lexical
@@ -1364,28 +1164,243 @@ func assignmentCastProtocolSupported(proc *process.Process) bool {
 	return ok && valid && protocolVersion >= defines.MORPCVersion5
 }
 
+// isAttributedDecimalPlanType reports whether a DECIMAL plan type carries a
+// numeric attribute mask. After authoring normalization any nonzero mask has
+// the UNSIGNED bit set, so bit 0 is the enforcement gate.
+func isAttributedDecimalPlanType(t Type) bool {
+	return types.T(t.Id).IsDecimal() &&
+		t.NumericAttributes&types.NumericAttributeUnsigned != 0
+}
+
+const (
+	unsignedDecimalAdmissionName       = "unsigned_decimal_admission"
+	unsignedDecimalAdmissionStrictName = "unsigned_decimal_admission_strict"
+	unsignedDecimalAdmissionIgnoreName = "unsigned_decimal_admission_ignore"
+)
+
+// unsignedDecimalAdmissionFunctionName selects the admission entry on the
+// build-time ignore axis, mirroring assignmentCastFunctionName. The strict
+// entry is selected by name only inside the authoring-time strict-validation
+// composition.
+func unsignedDecimalAdmissionFunctionName(isIgnore bool) string {
+	if isIgnore {
+		return unsignedDecimalAdmissionIgnoreName
+	}
+	return unsignedDecimalAdmissionName
+}
+
+// forceUnsignedDecimalAdmissionExpr wraps expr in the unsigned DECIMAL domain
+// admission step for an attributed DECIMAL target. The admission preserves the
+// source type: the shape (0x02 = ignore entry) is decided at build time while
+// sql_mode strictness resolves at execution time inside the entry. The third
+// argument is a constant carrying the destination column name, which the
+// execution-time 1264 diagnostics report verbatim.
+func forceUnsignedDecimalAdmissionExpr(
+	ctx context.Context,
+	expr *Expr,
+	targetType Type,
+	admissionFuncName string,
+	columnName string,
+) (*Expr, error) {
+	t1 := makeTypeByPlan2Expr(expr)
+	t2 := makeTypeByPlan2Type(targetType)
+	nameType := types.T_varchar.ToType()
+	fGet, err := function.GetFunctionByName(ctx, admissionFuncName, []types.Type{t1, t2, nameType})
+	if err != nil {
+		return nil, err
+	}
+	resultType := expr.Typ
+	if function.IsBinaryCharacterType(t1) {
+		// Admission renders the coefficient as text. The outer cast must
+		// parse that text without applying the byte interpretation again.
+		resultType.Charset = uint32(types.CharsetUTF8)
+	}
+	return &plan.Expr{
+		Expr: &plan.Expr_F{
+			F: &plan.Function{
+				Func: &ObjectRef{Obj: fGet.GetEncodedOverloadID(), ObjName: admissionFuncName},
+				Args: []*Expr{expr, &plan.Expr{
+					Typ:  targetType,
+					Expr: &plan.Expr_T{T: &plan.TargetType{}},
+				}, {
+					Typ: plan.Type{
+						Id:          int32(types.T_varchar),
+						NotNullable: true,
+						Width:       int32(len(columnName)),
+					},
+					Expr: &plan.Expr_Lit{Lit: &plan.Literal{
+						Isnull:      false,
+						LiteralForm: plan.StringLiteralForm_STRING_LITERAL_TEXT,
+						Value:       &plan.Literal_Sval{Sval: columnName},
+					}},
+				}},
+			},
+		},
+		Typ: resultType,
+	}, nil
+}
+
+// unsignedDecimalAssignmentCastName selects the outer assignment cast for an
+// attributed DECIMAL target. IGNORE replays use cast_ignore so both layers of
+// the boundary carry the statement policy; other assignments use cast_assign
+// so sql_mode resolves at execution time.
+func unsignedDecimalAssignmentCastName(targetType Type, isIgnore bool, proc *process.Process) string {
+	if isIgnore && useIgnoreConversionAssignmentCast(targetType) && assignmentCastProtocolSupported(proc) {
+		return "cast_ignore"
+	}
+	if assignmentCastProtocolSupported(proc) {
+		return "cast_assign"
+	}
+	return "cast"
+}
+
+// unsignedDecimalNullIdentitySource reports sources that are NULL by
+// construction: a NULL literal or an ANY-typed expression (scalar null). A
+// NULL passes every domain check, so composing the admission over it adds
+// nothing but a spurious ANY-typed runtime dispatch; the boundary degrades to
+// the plain cast wrapper, byte-identical to the unattributed shape (I4).
+func unsignedDecimalNullIdentitySource(expr *Expr) bool {
+	if lit := expr.GetLit(); lit != nil && lit.GetIsnull() {
+		return true
+	}
+	return types.T(expr.Typ.Id) == types.T_any
+}
+
+// forceUnsignedDecimalAssignmentComposition builds the complete attributed
+// DECIMAL assignment boundary outerName(admission(src), target). The nullary
+// guard keeps unattributed plans byte-identical. NULL-by-construction sources
+// take only the plain cast wrapper: they have no domain to police and must
+// not leave an ANY-typed admission node in the persisted boundary.
+func forceUnsignedDecimalAssignmentComposition(
+	ctx context.Context,
+	expr *Expr,
+	targetType Type,
+	outerName string,
+	columnName string,
+) (*Expr, error) {
+	if unsignedDecimalNullIdentitySource(expr) {
+		return forceCastExprWithNameAndAssignment(ctx, expr, targetType, "cast", true, true)
+	}
+	inner, err := forceUnsignedDecimalAdmissionExpr(
+		ctx, expr, targetType, unsignedDecimalAdmissionFunctionName(outerName == "cast_ignore"), columnName)
+	if err != nil {
+		return nil, err
+	}
+	return forceCastExprWithNameAndAssignment(ctx, inner, targetType, outerName, true, true)
+}
+
+// isUnsignedDecimalAdmissionName reports the plan-owned admission entries.
+// Function names from user SQL arrive in the caller's spelling, so the
+// comparison folds case.
+func isUnsignedDecimalAdmissionName(name string) bool {
+	switch strings.ToLower(name) {
+	case unsignedDecimalAdmissionName,
+		unsignedDecimalAdmissionStrictName,
+		unsignedDecimalAdmissionIgnoreName:
+		return true
+	}
+	return false
+}
+
+// matchUnsignedDecimalAssignmentComposition recognizes a persisted attributed
+// DECIMAL assignment boundary by typed shape: an assignment-cast-family outer
+// node (the name set the existing consumers already match) whose arg0 is the
+// plan-owned admission node feeding the same attributed target. User-written
+// CASTs or subexpressions inside the source are never matched; the admission
+// arg1 must be the target-type carrier for the identical attributed type.
+func matchUnsignedDecimalAssignmentComposition(expr *plan.Expr) (src *plan.Expr, columnName string, ok bool) {
+	if expr == nil {
+		return nil, "", false
+	}
+	if !isAttributedDecimalPlanType(expr.Typ) {
+		return nil, "", false
+	}
+	f := expr.GetF()
+	if f == nil || f.Func == nil || len(f.Args) != 2 {
+		return nil, "", false
+	}
+	switch f.Func.ObjName {
+	case "cast", "cast_assign", "cast_strict", "cast_ignore":
+	default:
+		return nil, "", false
+	}
+	inner := f.Args[0].GetF()
+	if inner == nil || inner.Func == nil || !isUnsignedDecimalAdmissionName(inner.Func.ObjName) {
+		return nil, "", false
+	}
+	// The three-argument shape carries the destination column name; the
+	// two-argument shape predates it and replays with the label fallback.
+	if len(inner.Args) != 2 && len(inner.Args) != 3 {
+		return nil, "", false
+	}
+	carrier := inner.Args[1]
+	if carrier == nil || carrier.GetT() == nil || !isAttributedDecimalPlanType(carrier.Typ) {
+		return nil, "", false
+	}
+	if carrier.Typ.Id != expr.Typ.Id || carrier.Typ.Width != expr.Typ.Width ||
+		carrier.Typ.Scale != expr.Typ.Scale ||
+		carrier.Typ.NumericAttributes != expr.Typ.NumericAttributes {
+		return nil, "", false
+	}
+	name := ""
+	if len(inner.Args) == 3 {
+		if lit, isLit := inner.Args[2].Expr.(*plan.Expr_Lit); isLit && lit.Lit != nil {
+			if sval, isSval := lit.Lit.Value.(*plan.Literal_Sval); isSval {
+				name = sval.Sval
+			}
+		}
+	}
+	return inner.Args[0], name, true
+}
+
+// rePoliceUnsignedDecimalAssignmentBoundary restores the complete assignment
+// boundary of a persisted attributed DECIMAL expression under the current
+// statement policy: IGNORE switches BOTH layers to the ignore entries,
+// non-IGNORE to cast_assign plus the mode-resolved admission entry. Anything
+// outside the typed boundary shape passes through byte-identically. The
+// rewrite is idempotent under a fixed policy, and an IGNORE -> non-IGNORE
+// sequence reproduces the DDL-authored boundary.
+func rePoliceUnsignedDecimalAssignmentBoundary(
+	ctx context.Context,
+	expr *plan.Expr,
+	isIgnore bool,
+	proc *process.Process,
+) (*plan.Expr, error) {
+	src, columnName, ok := matchUnsignedDecimalAssignmentComposition(expr)
+	if !ok {
+		return expr, nil
+	}
+	return forceUnsignedDecimalAssignmentComposition(ctx, src, expr.Typ,
+		unsignedDecimalAssignmentCastName(expr.Typ, isIgnore, proc), columnName)
+}
+
 // needsSameTypeAssignmentCast 判断相同规划器类型是否仍需要赋值检查。
-// BLOB/TEXT 和扩展 TIME 可能携带超出目标列范围的值。
+// DECIMAL、BLOB/TEXT 和扩展 TIME 可能携带超出目标列范围的值。
 // 固定维度向量的实际载荷长度也可能不符合其声明宽度。
 // 这些类型都不能仅根据元数据相等省略赋值检查。
 func needsSameTypeAssignmentCast(targetType Type) bool {
 	return isMediumIntPlanType(targetType) ||
+		types.T(targetType.Id).IsDecimal() ||
+		targetType.Id == int32(types.T_binary) ||
+		targetType.Id == int32(types.T_varbinary) ||
 		targetType.Id == int32(types.T_blob) ||
 		targetType.Id == int32(types.T_text) ||
 		targetType.Id == int32(types.T_time) ||
-		(types.T(targetType.Id).IsArrayRelate() && targetType.Width > 0 && targetType.Width != types.MaxArrayDimension)
+		(types.T(targetType.Id).IsArray() && targetType.Width > 0 && targetType.Width != types.MaxArrayDimension)
 }
 
-func forceCastExpr2(ctx context.Context, expr *Expr, t2 types.Type, targetType *plan.Expr) (*Expr, error) {
-	return forceCastExpr2WithIgnore(ctx, expr, t2, targetType, false)
+func forceCastExpr2(ctx context.Context, expr *Expr, t2 types.Type, targetType *plan.Expr, columnName ...string) (*Expr, error) {
+	return forceCastExpr2WithIgnore(ctx, expr, t2, targetType, false, columnName...)
 }
 
 // forceCastExpr2WithIgnore builds the assignment cast for a DML write when the
 // target plan.Expr is already known. SQL-mode-sensitive targets normally use
 // cast_assign so width-constrained strings, YEAR values, and TIME range checks
-// can apply strict, non-strict, and IGNORE semantics at runtime.
-func forceCastExpr2WithIgnore(ctx context.Context, expr *Expr, t2 types.Type, targetType *plan.Expr, isIgnore bool) (*Expr, error) {
-	return forceCastExpr2WithProcess(ctx, expr, t2, targetType, isIgnore, nil)
+// can apply strict, non-strict, and IGNORE semantics at runtime. The optional
+// columnName is reported verbatim by the attributed-DECIMAL admission
+// boundary's 1264 diagnostics.
+func forceCastExpr2WithIgnore(ctx context.Context, expr *Expr, t2 types.Type, targetType *plan.Expr, isIgnore bool, columnName ...string) (*Expr, error) {
+	return forceCastExpr2WithProcess(ctx, expr, t2, targetType, isIgnore, nil, columnName...)
 }
 
 func forceCastExpr2WithProcess(
@@ -1395,9 +1410,14 @@ func forceCastExpr2WithProcess(
 	targetType *plan.Expr,
 	isIgnore bool,
 	proc *process.Process,
+	columnName ...string,
 ) (*Expr, error) {
 	if targetType.Typ.Id == 0 {
 		return expr, nil
+	}
+	admissionColumnName := ""
+	if len(columnName) > 0 {
+		admissionColumnName = columnName[0]
 	}
 	if err := requireMediumIntProtocolForAuthoring(ctx, proc, targetType.Typ); err != nil {
 		return nil, err
@@ -1415,8 +1435,23 @@ func forceCastExpr2WithProcess(
 		return funcCastForTypedArrayType(ctx, expr, targetType.Typ)
 	}
 	t1 := makeTypeByPlan2Expr(expr)
-	if t1.Eq(t2) && !needsSameTypeAssignmentCast(targetType.Typ) && !alterCopyBinaryAssignment(ctx, targetType.Typ) {
+	if t1.Eq(t2) && (!needsSameTypeAssignmentCast(targetType.Typ) || validatedDecimalLiteralFitsAssignmentTarget(expr, targetType.Typ)) &&
+		!alterCopyBinaryAssignment(ctx, targetType.Typ) {
 		return expr, nil
+	}
+	if isAttributedDecimalPlanType(targetType.Typ) {
+		// An already-composed admission boundary (for example a persisted
+		// DEFAULT replay) is re-policed under this statement's policy instead
+		// of nesting a second composition around it.
+		if _, _, ok := matchUnsignedDecimalAssignmentComposition(expr); ok {
+			return rePoliceUnsignedDecimalAssignmentBoundary(ctx, expr, isIgnore, proc)
+		}
+		// Attributed DECIMAL targets route through the shared NULL-aware
+		// assignment composition: admission(src) keeps the source type, so a
+		// scalar-NULL (ANY) source would otherwise leave an ANY-typed
+		// admission node the executor's result allocation cannot represent.
+		return forceUnsignedDecimalAssignmentComposition(ctx, expr, targetType.Typ,
+			unsignedDecimalAssignmentCastName(targetType.Typ, isIgnore, proc), admissionColumnName)
 	}
 
 	targetType.Typ.NotNullable = expr.Typ.NotNullable
@@ -1444,6 +1479,7 @@ func (builder *QueryBuilder) forceCastExpr2(
 	t2 types.Type,
 	targetType *plan.Expr,
 	isIgnore bool,
+	columnName ...string,
 ) (*Expr, error) {
 	return forceCastExpr2WithProcess(
 		builder.GetContext(),
@@ -1452,6 +1488,7 @@ func (builder *QueryBuilder) forceCastExpr2(
 		targetType,
 		isIgnore,
 		builder.compCtx.GetProcess(),
+		columnName...,
 	)
 }
 
@@ -1464,6 +1501,13 @@ func forceAssignmentCastExpr(ctx context.Context, expr *Expr, targetType Type) (
 }
 
 func assignmentCastFunctionName(targetType Type, isIgnore bool, proc *process.Process) string {
+	// These assignments are authored for a same-version cluster.
+	if usesUnconditionalAssignmentCast(targetType) {
+		if isIgnore {
+			return "cast_ignore"
+		}
+		return "cast_assign"
+	}
 	if isIgnore && useIgnoreConversionAssignmentCast(targetType) && assignmentCastProtocolSupported(proc) {
 		return "cast_ignore"
 	}
@@ -1488,8 +1532,8 @@ func assignmentCastFunctionName(targetType Type, isIgnore bool, proc *process.Pr
 // forceAssignmentCastExprWithIgnore builds the assignment cast for a DML write.
 // SQL-mode-sensitive targets normally use cast_assign; IGNORE paths use
 // cast_ignore so invalid writes are adjusted regardless of sql_mode.
-func forceAssignmentCastExprWithIgnore(ctx context.Context, expr *Expr, targetType Type, isIgnore bool) (*Expr, error) {
-	return forceAssignmentCastExprWithProcess(ctx, expr, targetType, isIgnore, nil)
+func forceAssignmentCastExprWithIgnore(ctx context.Context, expr *Expr, targetType Type, isIgnore bool, columnName ...string) (*Expr, error) {
+	return forceAssignmentCastExprWithProcess(ctx, expr, targetType, isIgnore, nil, columnName...)
 }
 
 func forceAssignmentCastExprWithProcess(
@@ -1498,9 +1542,18 @@ func forceAssignmentCastExprWithProcess(
 	targetType Type,
 	isIgnore bool,
 	proc *process.Process,
+	columnName ...string,
 ) (*Expr, error) {
 	if err := requireMediumIntProtocolForAuthoring(ctx, proc, targetType); err != nil {
 		return nil, err
+	}
+	if isAttributedDecimalPlanType(targetType) {
+		name := ""
+		if len(columnName) > 0 {
+			name = columnName[0]
+		}
+		return forceUnsignedDecimalAssignmentComposition(ctx, expr, targetType,
+			unsignedDecimalAssignmentCastName(targetType, isIgnore, proc), name)
 	}
 	return forceAssignmentCastExprWithName(ctx, expr, targetType,
 		assignmentCastFunctionNameForSource(ctx, expr, targetType, isIgnore, proc))
@@ -1525,29 +1578,117 @@ func alterCopyBinaryAssignment(ctx context.Context, target Type) bool {
 }
 
 func assignmentCastFunctionNameForSource(ctx context.Context, expr *Expr, targetType Type, isIgnore bool, proc *process.Process) string {
+	// Numeric-to-DATE is unsupported by the cast registry. Keep the legacy
+	// strict-cast diagnostic instead of exposing the new assignment-cast name.
+	if targetType.Id == int32(types.T_date) && types.T(expr.Typ.Id).IsInteger() {
+		return "cast_strict"
+	}
 	if alterCopyBinaryAssignment(ctx, targetType) {
 		return "cast_strict"
 	}
-	name := assignmentCastFunctionName(targetType, isIgnore, proc)
-	if types.T(targetType.Id).IsInteger() &&
-		(types.T(expr.Typ.Id).IsFloat() ||
-			(types.T(targetType.Id).IsUnsignedInt() && makeTypeByPlan2Expr(expr).IsDecimal()) ||
-			expr.GetP() != nil) && assignmentCastProtocolSupported(proc) {
-		name = "cast_assign"
-		if isIgnore {
-			name = "cast_ignore"
-		}
+	if integerLiteralFitsAssignmentTarget(expr, targetType) || validatedDecimalLiteralFitsAssignmentTarget(expr, targetType) {
+		return "cast"
 	}
-	return name
+	return assignmentCastFunctionName(targetType, isIgnore, proc)
 }
 
-func (builder *QueryBuilder) forceAssignmentCastExpr(expr *Expr, targetType Type, isIgnore bool) (*Expr, error) {
+func validatedDecimalLiteralFitsAssignmentTarget(expr *Expr, targetType Type) bool {
+	if expr.GetLit() == nil || !types.T(targetType.Id).IsDecimal() ||
+		isAttributedDecimalPlanType(targetType) || expr.Typ.Id != targetType.Id {
+		return false
+	}
+	if expr.Typ.Scale != targetType.Scale || expr.Typ.Width > targetType.Width {
+		return false
+	}
+	switch value := expr.GetLit().Value.(type) {
+	case *plan.Literal_Decimal64Val:
+		if targetType.Id != int32(types.T_decimal64) || value.Decimal64Val == nil {
+			return false
+		}
+		coefficient := types.Decimal64(value.Decimal64Val.A).Format(0)
+		return len(strings.TrimPrefix(coefficient, "-")) <= int(targetType.Width)
+	case *plan.Literal_Decimal128Val:
+		if targetType.Id != int32(types.T_decimal128) || value.Decimal128Val == nil {
+			return false
+		}
+		decimal := types.Decimal128{B0_63: uint64(value.Decimal128Val.A), B64_127: uint64(value.Decimal128Val.B)}
+		return len(strings.TrimPrefix(decimal.Format(0), "-")) <= int(targetType.Width)
+	}
+	return false
+}
+
+func integerLiteralFitsAssignmentTarget(expr *Expr, targetType Type) bool {
+	lit := expr.GetLit()
+	if lit == nil || lit.Isnull || !types.T(targetType.Id).IsInteger() || isMediumIntPlanType(targetType) {
+		return false
+	}
+	var negative bool
+	var magnitude uint64
+	switch v := lit.Value.(type) {
+	case *plan.Literal_I8Val:
+		negative, magnitude = signedPlanLiteralMagnitude(int64(v.I8Val))
+	case *plan.Literal_I16Val:
+		negative, magnitude = signedPlanLiteralMagnitude(int64(v.I16Val))
+	case *plan.Literal_I32Val:
+		negative, magnitude = signedPlanLiteralMagnitude(int64(v.I32Val))
+	case *plan.Literal_I64Val:
+		negative, magnitude = signedPlanLiteralMagnitude(v.I64Val)
+	case *plan.Literal_U8Val:
+		magnitude = uint64(v.U8Val)
+	case *plan.Literal_U16Val:
+		magnitude = uint64(v.U16Val)
+	case *plan.Literal_U32Val:
+		magnitude = uint64(v.U32Val)
+	case *plan.Literal_U64Val:
+		magnitude = v.U64Val
+	default:
+		return false
+	}
+	var bits uint
+	signed := types.T(targetType.Id).IsSignedInt()
+	switch types.T(targetType.Id) {
+	case types.T_int8, types.T_uint8:
+		bits = 8
+	case types.T_int16, types.T_uint16:
+		bits = 16
+	case types.T_int32, types.T_uint32:
+		bits = 32
+	case types.T_int64, types.T_uint64:
+		bits = 64
+	default:
+		return false
+	}
+	if signed {
+		limit := uint64(1) << (bits - 1)
+		if negative {
+			return magnitude <= limit
+		}
+		return magnitude < limit
+	}
+	if negative {
+		return magnitude == 0
+	}
+	if bits == 64 {
+		return true
+	}
+	return magnitude < uint64(1)<<bits
+}
+
+func signedPlanLiteralMagnitude(value int64) (bool, uint64) {
+	if value < 0 {
+		return true, uint64(-(value + 1)) + 1
+	}
+	return false, uint64(value)
+}
+
+func (builder *QueryBuilder) forceAssignmentCastExpr(expr *Expr, targetType Type, isIgnore bool, columnName ...string) (*Expr, error) {
 	return forceAssignmentCastExprWithProcess(
 		builder.GetContext(),
 		expr,
 		targetType,
 		isIgnore,
 		builder.compCtx.GetProcess(),
+		columnName...,
 	)
 }
 
@@ -1555,11 +1696,15 @@ func (builder *QueryBuilder) forceProjectedAssignmentCastExpr(
 	expr, sourceExpr *Expr,
 	targetType Type,
 	isIgnore bool,
+	columnName ...string,
 ) (*Expr, error) {
 	if err := requireMediumIntProtocolForAuthoring(
 		builder.GetContext(), builder.compCtx.GetProcess(), targetType,
 	); err != nil {
 		return nil, err
+	}
+	if radix := boundDecimalRadixAssignmentSource(sourceExpr, targetType); radix != nil {
+		expr = radix
 	}
 	var err error
 	var rewritten bool
@@ -1575,13 +1720,56 @@ func (builder *QueryBuilder) forceProjectedAssignmentCastExpr(
 		// pass through their strict destination-assignment owners.
 		return expr, nil
 	}
+	if types.T(targetType.Id).IsDecimal() &&
+		!isAttributedDecimalPlanType(targetType) &&
+		makeTypeByPlan2Expr(expr).Eq(makeTypeByPlan2Type(targetType)) &&
+		builder.isStoredDecimalAssignmentSource(sourceExpr, makeTypeByPlan2Type(targetType)) {
+		// A stored DECIMAL column has already passed its declared precision
+		// boundary. Preserve the direct projection when DML carries it forward.
+		return expr, nil
+	}
 	if types.T(targetType.Id).IsInteger() && preparedExprContainsParam(sourceExpr) &&
 		makeTypeByPlan2Expr(expr).Eq(makeTypeByPlan2Type(targetType)) {
 		return forceCastExprWithNameAndAssignment(
 			builder.GetContext(), expr, targetType,
 			assignmentCastFunctionName(targetType, isIgnore, builder.compCtx.GetProcess()), true, true)
 	}
-	return builder.forceAssignmentCastExpr(expr, targetType, isIgnore)
+	return builder.forceAssignmentCastExpr(expr, targetType, isIgnore, columnName...)
+}
+
+func (builder *QueryBuilder) isStoredDecimalAssignmentSource(expr *Expr, target types.Type) bool {
+	nextNodeID := int32(len(builder.qry.Nodes))
+	for expr != nil && makeTypeByPlan2Expr(expr).Eq(target) {
+		col := expr.GetCol()
+		if col == nil || col.ColPos < 0 {
+			return false
+		}
+		nodeID, ok := builder.tag2NodeID[col.RelPos]
+		if !ok || nodeID < 0 || nodeID >= nextNodeID {
+			return false
+		}
+		node := builder.qry.Nodes[nodeID]
+		switch node.NodeType {
+		case plan.Node_TABLE_SCAN, plan.Node_EXTERNAL_SCAN:
+			if node.NodeType == plan.Node_EXTERNAL_SCAN {
+				iceberg, err := IsIcebergTableDef(builder.GetContext(), node.TableDef)
+				if err != nil || !iceberg {
+					return false
+				}
+			}
+			cols := node.TableDef.GetCols()
+			return int(col.ColPos) < len(cols) && makeTypeByPlan2Type(cols[col.ColPos].Typ).Eq(target)
+		case plan.Node_PROJECT:
+			if int(col.ColPos) >= len(node.ProjectList) {
+				return false
+			}
+			expr = node.ProjectList[col.ColPos]
+			nextNodeID = nodeID
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 func (builder *QueryBuilder) rewriteProjectedMySQLSpecialTypeDisplayCast(expr, sourceExpr *Expr, targetType Type) (*Expr, bool, error) {
@@ -1960,7 +2148,8 @@ func forceCastExprWithNameAndAssignment(
 		return funcCastForTypedArrayType(ctx, expr, targetType)
 	}
 	t1, t2 := makeTypeByPlan2Expr(expr), makeTypeByPlan2Type(targetType)
-	if t1.Eq(t2) && !forceSameType && !(isAssignment && needsSameTypeAssignmentCast(targetType)) {
+	if t1.Eq(t2) && !forceSameType && !(isAssignment && needsSameTypeAssignmentCast(targetType) &&
+		!validatedDecimalLiteralFitsAssignmentTarget(expr, targetType)) {
 		return expr, nil
 	}
 
@@ -1986,39 +2175,155 @@ func forceCastExprWithNameAndAssignment(
 	}, nil
 }
 
+// Keep ordinary in-range VALUES literals on their established typed-constant
+// path. Only an adjustment candidate needs its wider source at runtime.
+func insertDecimalLiteralNeedsAdjustment(proc *process.Process, numVal *tree.NumVal, colType *types.Type) bool {
+	if function.DecimalAssignmentLosesScale(numVal.String(), colType.Scale) {
+		return true
+	}
+	var canInsert bool
+	var err error
+	switch colType.Oid {
+	case types.T_decimal64:
+		canInsert, _, err = util.SetInsertValueDecimal64(proc, numVal, colType)
+	case types.T_decimal128:
+		canInsert, _, err = util.SetInsertValueDecimal128(proc, numVal, colType)
+	default:
+		return false
+	}
+	return err != nil || !canInsert
+}
+
+// boundDecimalRadixAssignmentSource normalizes only syntax-owned radix
+// literals. Binary data and persisted column expressions keep their decoding.
+func boundDecimalRadixAssignmentSource(source *Expr, target Type) *Expr {
+	if !types.T(target.Id).IsDecimal() || !isBinaryNumericLiteral(source) {
+		return nil
+	}
+	lit := source.GetLit()
+	if lit.Isnull || lit.Src != nil {
+		return nil
+	}
+	value, ok := lit.Value.(*plan.Literal_Sval)
+	if !ok {
+		return nil
+	}
+	raw := strings.TrimLeft(value.Sval, "\x00")
+	if len(raw) > 32 {
+		return MakePlan2StringConstExprWithType("1e77")
+	}
+	var magnitude big.Int
+	return MakePlan2StringConstExprWithType(magnitude.SetBytes([]byte(raw)).String())
+}
+
+// decimalRadixAssignmentSource serves VALUES before binding their literals.
+// Bound the expansion to DECIMAL's range without narrowing to uint64.
+func decimalRadixAssignmentSource(ast tree.Expr) *plan.Expr {
+	num, ok := unwrapParenExpr(ast).(*tree.NumVal)
+	if !ok {
+		return nil
+	}
+	var base, limit int
+	switch num.ValType {
+	case tree.P_hexnum:
+		base, limit = 16, 64
+	case tree.P_bit:
+		base, limit = 2, 256
+	default:
+		return nil
+	}
+	digits := strings.TrimLeft(num.String()[2:], "0")
+	if len(digits) > limit {
+		return MakePlan2StringConstExprWithType("1e77")
+	}
+	var magnitude big.Int
+	if digits != "" {
+		if _, ok = magnitude.SetString(digits, base); !ok {
+			return nil
+		}
+	}
+	return MakePlan2StringConstExprWithType(magnitude.String())
+}
+
+// Use the same checked conversion to decide whether a fast-path integer
+// constant fits. Only overflowing values in an adjusting mode need a cast.
+func makeIntegerAssignmentLiteral[T constraints.Integer](
+	proc *process.Process, numVal *tree.NumVal, colType *types.Type, isIgnore bool,
+	makeConst func(T) *plan.Expr,
+) (*plan.Expr, error) {
+	canInsert, value, err := util.SetInsertValueNumber[T](proc, numVal, colType)
+	if err == nil && canInsert {
+		return makeConst(value), nil
+	}
+	overflow := moerr.IsMoErrCode(err, moerr.ErrOutOfRange) || errors.Is(err, strconv.ErrRange)
+	if overflow && (isIgnore || !function.StrictSqlModeForAssignment(proc)) {
+		switch numVal.ValType {
+		case tree.P_int64, tree.P_uint64, tree.P_hexnum, tree.P_bit:
+			return bindIntegerAssignmentLiteral(proc, numVal, colType, isIgnore)
+		}
+	}
+	return nil, err
+}
+
+func bindIntegerAssignmentLiteral(
+	proc *process.Process, numVal *tree.NumVal, colType *types.Type, isIgnore bool,
+) (*plan.Expr, error) {
+	binder := NewDefaultBinder(proc.Ctx, nil, nil, plan.Type{}, nil)
+	source, err := binder.BindExpr(numVal, 0, true)
+	if err != nil {
+		return nil, err
+	}
+	return forceAssignmentCastExprWithProcess(proc.Ctx, source, makePlan2Type(colType), isIgnore, proc)
+}
+
 func MakeInsertValueConstExpr(proc *process.Process, numVal *tree.NumVal, colType *types.Type, isIgnore bool) (*plan.Expr, error) {
+	return makeInsertValueConstExprWithMode(proc, numVal, colType, isIgnore, function.StrictSqlModeForAssignment(proc))
+}
+
+// All literal cells in one VALUES plan use the same SQL mode. The caller
+// resolves it once so a large VALUES list does not repeatedly query the session.
+func makeInsertValueConstExprWithMode(proc *process.Process, numVal *tree.NumVal, colType *types.Type, isIgnore, strictMode bool) (*plan.Expr, error) {
 	if numVal.ValType == tree.P_null || numVal.ValType == tree.P_nulltext {
 		return makePlan2NullConstExprWithType(), nil
 	}
-	// Do not parse IGNORE string assignments to numeric/temporal columns while
+	decimalTarget := colType.Oid.IsDecimal()
+	lenient := decimalTarget && (isIgnore || !strictMode)
+	scaleLoss := decimalTarget && !lenient && function.DecimalAssignmentLosesScale(numVal.String(), colType.Scale)
+	if decimalTarget {
+		if source := decimalRadixAssignmentSource(numVal); source != nil {
+			return forceAssignmentCastExprWithProcess(proc.Ctx, source, makePlan2Type(colType), isIgnore, proc)
+		}
+	}
+	if decimalTarget && (lenient || scaleLoss) &&
+		(numVal.ValType == tree.P_decimal || numVal.ValType == tree.P_int64 ||
+			numVal.ValType == tree.P_uint64 || numVal.ValType == tree.P_float64) &&
+		insertDecimalLiteralNeedsAdjustment(proc, numVal, colType) {
+		binder := NewDefaultBinder(proc.Ctx, nil, nil, plan.Type{}, nil)
+		source, err := binder.BindExpr(numVal, 0, true)
+		if err != nil {
+			return nil, err
+		}
+		return forceAssignmentCastExprWithProcess(proc.Ctx, source, makePlan2Type(colType), isIgnore, proc)
+	}
+	// Do not parse adjustment-eligible string assignments to numeric/temporal columns while
 	// building the plan. The runtime assignment cast owns the adjustment and
 	// warning so INSERT ... VALUES, INSERT ... SELECT, UPDATE, and prepared
 	// executions share one contract and diagnostics are emitted per logical row.
-	if isIgnore && numVal.ValType == tree.P_char && useIgnoreConversionAssignmentCast(makePlan2Type(colType)) {
+	if numVal.ValType == tree.P_char &&
+		useIgnoreConversionAssignmentCast(makePlan2Type(colType)) &&
+		(isIgnore || colType.Oid == types.T_date || scaleLoss ||
+			(useSqlModeAssignmentCast(makePlan2Type(colType)) && !strictMode)) {
 		expr := MakePlan2StringConstExprWithType(numVal.String())
-		return forceAssignmentCastExprWithProcess(proc.Ctx, expr, makePlan2Type(colType), true, proc)
+		return forceAssignmentCastExprWithProcess(proc.Ctx, expr, makePlan2Type(colType), isIgnore, proc)
 	}
-	// MEDIUMINT's 24-bit domain is narrower than its int32/uint32 storage.
-	// Keep the literal's original source type so assignment checking cannot be
-	// bypassed by the VALUES fast path.
-	if colType.IsMediumInt() {
-		binder := NewDefaultBinder(proc.Ctx, nil, nil, plan.Type{}, nil)
-		source, err := binder.BindExpr(numVal, 0, true)
-		if err != nil {
-			return nil, err
-		}
-		return forceAssignmentCastExprWithProcess(proc.Ctx, source, makePlan2Type(colType), isIgnore, proc)
+	// Preserve the source before conversion whenever the physical constant
+	// would lose fractional information or bypass a logical column bound.
+	if colType.Oid.IsInteger() && (colType.IsMediumInt() ||
+		numVal.ValType == tree.P_decimal || numVal.ValType == tree.P_float64) {
+		return bindIntegerAssignmentLiteral(proc, numVal, colType, isIgnore)
 	}
-	// Integer assignment must consume the literal's source type, not parse its
-	// spelling as an integer or truncate it in the VALUES fast path.
-	if colType.Oid.IsInteger() && (numVal.ValType == tree.P_decimal || numVal.ValType == tree.P_float64) {
-		binder := NewDefaultBinder(proc.Ctx, nil, nil, plan.Type{}, nil)
-		source, err := binder.BindExpr(numVal, 0, true)
-		if err != nil {
-			return nil, err
-		}
-		return forceAssignmentCastExprWithProcess(proc.Ctx, source, makePlan2Type(colType), isIgnore, proc)
-	}
+	// typeswitch:partial only float32/64 and vecf32/vecf64 have this literal
+	// fast path; low-precision floats and other vectors use generic binding.
 	switch colType.Oid {
 	case types.T_bool:
 		canInsert, num, err := util.SetInsertValueBool(proc, numVal)
@@ -2034,53 +2339,21 @@ func MakeInsertValueConstExpr(proc *process.Process, numVal *tree.NumVal, colTyp
 		}
 		return MakePlan2Uint64ConstExprWithType(num), err
 	case types.T_int8:
-		canInsert, num, err := util.SetInsertValueNumber[int8](proc, numVal, colType)
-		if err != nil || !canInsert {
-			return nil, err
-		}
-		return MakePlan2Int8ConstExprWithType(num), err
+		return makeIntegerAssignmentLiteral(proc, numVal, colType, isIgnore, MakePlan2Int8ConstExprWithType)
 	case types.T_int16:
-		canInsert, num, err := util.SetInsertValueNumber[int16](proc, numVal, colType)
-		if err != nil || !canInsert {
-			return nil, err
-		}
-		return MakePlan2Int16ConstExprWithType(num), err
+		return makeIntegerAssignmentLiteral(proc, numVal, colType, isIgnore, MakePlan2Int16ConstExprWithType)
 	case types.T_int32:
-		canInsert, num, err := util.SetInsertValueNumber[int32](proc, numVal, colType)
-		if err != nil || !canInsert {
-			return nil, err
-		}
-		return MakePlan2Int32ConstExprWithType(num), err
+		return makeIntegerAssignmentLiteral(proc, numVal, colType, isIgnore, MakePlan2Int32ConstExprWithType)
 	case types.T_int64:
-		canInsert, num, err := util.SetInsertValueNumber[int64](proc, numVal, colType)
-		if err != nil || !canInsert {
-			return nil, err
-		}
-		return MakePlan2Int64ConstExprWithType(num), err
+		return makeIntegerAssignmentLiteral(proc, numVal, colType, isIgnore, MakePlan2Int64ConstExprWithType)
 	case types.T_uint8:
-		canInsert, num, err := util.SetInsertValueNumber[uint8](proc, numVal, colType)
-		if err != nil || !canInsert {
-			return nil, err
-		}
-		return MakePlan2Uint8ConstExprWithType(num), err
+		return makeIntegerAssignmentLiteral(proc, numVal, colType, isIgnore, MakePlan2Uint8ConstExprWithType)
 	case types.T_uint16:
-		canInsert, num, err := util.SetInsertValueNumber[uint16](proc, numVal, colType)
-		if err != nil || !canInsert {
-			return nil, err
-		}
-		return MakePlan2Uint16ConstExprWithType(num), err
+		return makeIntegerAssignmentLiteral(proc, numVal, colType, isIgnore, MakePlan2Uint16ConstExprWithType)
 	case types.T_uint32:
-		canInsert, num, err := util.SetInsertValueNumber[uint32](proc, numVal, colType)
-		if err != nil || !canInsert {
-			return nil, err
-		}
-		return MakePlan2Uint32ConstExprWithType(num), err
+		return makeIntegerAssignmentLiteral(proc, numVal, colType, isIgnore, MakePlan2Uint32ConstExprWithType)
 	case types.T_uint64:
-		canInsert, num, err := util.SetInsertValueNumber[uint64](proc, numVal, colType)
-		if err != nil || !canInsert {
-			return nil, err
-		}
-		return MakePlan2Uint64ConstExprWithType(num), err
+		return makeIntegerAssignmentLiteral(proc, numVal, colType, isIgnore, makePlan2Uint64ConstExprWithType)
 	case types.T_float32:
 		canInsert, num, err := util.SetInsertValueNumber[float32](proc, numVal, colType)
 		if err != nil || !canInsert {
@@ -2107,18 +2380,33 @@ func MakeInsertValueConstExpr(proc *process.Process, numVal *tree.NumVal, colTyp
 		}
 		planType := MakePlan2TypeValue(colType)
 		return MakePlan2Decimal128ExprWithType(num, &planType), err
-	case types.T_char, types.T_varchar:
+	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary:
 		canInsert, num, err := util.SetInsertValueString(proc, numVal, colType)
 		if err != nil || !canInsert {
 			return nil, err
 		}
 		expr := MakePlan2StringConstExprWithType(string(num))
 		// The plan-time width check in SetInsertValueString no longer rejects
-		// over-length CHAR/VARCHAR (relaxed to defer to sql_mode). Enforce width
+		// over-length text or binary strings (defer to sql_mode). Enforce width
 		// at runtime via the assignment cast (cast_assign / lenient for IGNORE).
 		return forceAssignmentCastExprWithProcess(proc.Ctx, expr, makePlan2Type(colType), isIgnore, proc)
-	case types.T_blob, types.T_binary, types.T_varbinary, types.T_text, types.T_datalink, types.T_geometry,
+	case types.T_blob, types.T_text, types.T_datalink, types.T_geometry,
 		types.T_array_float32, types.T_array_float64:
+		// A BIT literal is the one origin kind in this case whose payload can
+		// bypass array parsing: SetInsertValueString's P_bit arm returns
+		// DecodeBinaryString bytes directly, while every other arm (bool,
+		// numeric, char, hexnum) is routed through the array parser with its
+		// fixed/dynamic dimension checks and those carriers are genuinely
+		// pre-parsed vector payloads. An array destination must not receive the
+		// raw bits as a fast-path constant: downstream re-emit as an
+		// array-domain constant reaches the float decoder with an unaligned
+		// payload (panic, skipping assignment validation) or, when aligned,
+		// silently decodes unvalidated bits as element floats. Return no
+		// fast-path expression so the row falls to the generic binder and its
+		// assignment cast keeps the checked string-to-array conversion.
+		if colType.Oid.IsArray() && numVal.ValType == tree.P_bit {
+			return nil, nil
+		}
 		canInsert, num, err := util.SetInsertValueString(proc, numVal, colType)
 		if err != nil || !canInsert {
 			return nil, err
@@ -2213,6 +2501,7 @@ func buildValueScan(
 	effectiveColumns := append([]string(nil), updateColumns...)
 
 	proc := builder.compCtx.GetProcess()
+	strictMode := function.StrictSqlModeForAssignment(proc)
 	lastTag := builder.genNewBindTag()
 	colCount := len(updateColumns)
 	rowsetData := &plan.RowsetData{
@@ -2240,11 +2529,11 @@ func buildValueScan(
 		}
 		var defExpr *Expr
 		if isAllDefault {
-			defExpr, err := getDefaultExprForAssignment(builder.GetContext(), col, builder.compCtx.GetProcess(), builder.isInsertIgnore)
+			defExpr, err := getDefaultExprForAssignment(builder.GetContext(), col, tableDef.DbName, builder.compCtx.GetProcess(), builder.isInsertIgnore)
 			if err != nil {
 				return nil, err
 			}
-			defExpr, err = builder.forceCastExpr2(defExpr, colTyp, targetTyp, builder.isInsertIgnore)
+			defExpr, err = builder.forceCastExpr2(defExpr, colTyp, targetTyp, builder.isInsertIgnore, col.Name)
 			if err != nil {
 				return nil, err
 			}
@@ -2257,7 +2546,12 @@ func buildValueScan(
 			}
 		} else {
 			sourceType := col.Typ
-			if types.T(col.Typ.Id).IsInteger() {
+			// Attributed decimals join integers on the target-free route: raw
+			// string sources keep their text so unsigned-domain admission
+			// applies the string prefix grammar (including IGNORE
+			// retained-prefix truncation) instead of a context-typed early
+			// conversion.
+			if types.T(col.Typ.Id).IsInteger() || isAttributedDecimalPlanType(col.Typ) {
 				sourceType = plan.Type{}
 			}
 			binder := NewDefaultBinder(builder.GetContext(), nil, nil, sourceType, nil)
@@ -2288,8 +2582,26 @@ func buildValueScan(
 						continue
 					}
 				}
-				if nv, ok := r[i].(*tree.NumVal); ok && !isEnumOrSetPlanType(&col.Typ) && !isTypedArrayPlanType(&col.Typ) {
-					expr, err := MakeInsertValueConstExpr(proc, nv, &colTyp, builder.isInsertIgnore)
+				if isAttributedDecimalPlanType(col.Typ) {
+					if source := decimalRadixAssignmentSource(r[i]); source != nil {
+						expr, err := builder.forceCastExpr2(source, colTyp, targetTyp, builder.isInsertIgnore, col.Name)
+						if err != nil {
+							return nil, err
+						}
+						rowsetData.Cols[i].Data = append(rowsetData.Cols[i].Data, &plan.RowsetExpr{Expr: expr})
+						continue
+					}
+				}
+				// An attributed decimal literal must bind in its natural type
+				// and pass through unsigned-domain admission; the const fast
+				// path materializes the target type directly and would bypass
+				// the admission composition.
+				literal := r[i]
+				if colTyp.Oid.IsDecimal() || colTyp.Oid.IsInteger() {
+					literal = unwrapParenExpr(literal)
+				}
+				if nv, ok := literal.(*tree.NumVal); ok && !isEnumOrSetPlanType(&col.Typ) && !isTypedArrayPlanType(&col.Typ) && !isAttributedDecimalPlanType(col.Typ) {
+					expr, err := makeInsertValueConstExprWithMode(proc, nv, &colTyp, builder.isInsertIgnore, strictMode)
 					if err != nil {
 						return nil, err
 					}
@@ -2303,7 +2615,7 @@ func buildValueScan(
 				}
 
 				if _, ok := r[i].(*tree.DefaultVal); ok {
-					defExpr, err = getDefaultExprForAssignment(builder.GetContext(), col, builder.compCtx.GetProcess(), builder.isInsertIgnore)
+					defExpr, err = getDefaultExprForAssignment(builder.GetContext(), col, tableDef.DbName, builder.compCtx.GetProcess(), builder.isInsertIgnore)
 					if err != nil {
 						return nil, err
 					}
@@ -2329,7 +2641,7 @@ func buildValueScan(
 						}
 					}
 				}
-				defExpr, err = builder.forceCastExpr2(defExpr, colTyp, targetTyp, builder.isInsertIgnore)
+				defExpr, err = builder.forceCastExpr2(defExpr, colTyp, targetTyp, builder.isInsertIgnore, col.Name)
 				if err != nil {
 					return nil, err
 				}
@@ -2384,11 +2696,11 @@ func buildValueScan(
 			col := tableDef.Cols[colIdx]
 			colTyp := makeTypeByPlan2Type(col.Typ)
 			targetTyp := &plan.Expr{Typ: col.Typ, Expr: &plan.Expr_T{T: &plan.TargetType{}}}
-			defExpr, err := getDefaultExprForAssignment(builder.GetContext(), col, builder.compCtx.GetProcess(), builder.isInsertIgnore)
+			defExpr, err := getDefaultExprForAssignment(builder.GetContext(), col, tableDef.DbName, builder.compCtx.GetProcess(), builder.isInsertIgnore)
 			if err != nil {
 				return nil, err
 			}
-			defExpr, err = builder.forceCastExpr2(defExpr, colTyp, targetTyp, builder.isInsertIgnore)
+			defExpr, err = builder.forceCastExpr2(defExpr, colTyp, targetTyp, builder.isInsertIgnore, col.Name)
 			if err != nil {
 				return nil, err
 			}

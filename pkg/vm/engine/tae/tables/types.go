@@ -18,6 +18,7 @@ import (
 	"context"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -45,7 +46,7 @@ type NodeT interface {
 	GetDuplicatedRows(
 		ctx context.Context,
 		txn txnif.TxnReader,
-		getRowOffset func() (min, max int32, err error),
+		lower, to types.TS,
 		keys containers.Vector,
 		keysZM index.ZM,
 		rowIDs containers.Vector,
@@ -56,7 +57,7 @@ type NodeT interface {
 
 	Scan(
 		ctx context.Context,
-		bat **containers.Batch,
+		bat **batch.BatchWithDeletes,
 		txn txnif.TxnReader,
 		readSchema *catalog.Schema,
 		blkID uint16,
@@ -67,7 +68,7 @@ type NodeT interface {
 		ctx context.Context,
 		start, end types.TS,
 		objID *types.Objectid,
-		bat **containers.Batch,
+		bat **batch.BatchWithDeletes,
 		mp *mpool.MPool,
 		vpool *containers.VectorPool,
 	) (err error)

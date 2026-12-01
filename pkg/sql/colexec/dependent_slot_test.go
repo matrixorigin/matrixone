@@ -15,19 +15,20 @@
 package colexec
 
 import (
+	"testing"
+
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/stretchr/testify/require"
-	"testing"
 )
 
 func TestDependentSlotPreservesNativeValueAndLifetime(t *testing.T) {
 	proc, allocation, _ := dependentTestAllocation(t)
 	typ := types.T_varbinary.ToType()
 	typ.Width = 4
-	source := vector.NewVec(typ)
+	source := vector.NewVec(typ, proc.Mp())
 	defer source.Free(proc.Mp())
 	require.NoError(t, vector.AppendBytes(source, []byte{0, 255, 1}, false, proc.Mp()))
 	child, err := proc.NewDependentProcess(3, []*vector.Vector{source}, 0)
@@ -50,7 +51,7 @@ func TestDependentSlotPreservesNativeValueAndLifetime(t *testing.T) {
 	require.Equal(t, []byte{0, 255, 1}, result.GetBytesAt(0))
 	// An empty selection neither reads a retired slot nor preserves stale bytes.
 	child.CloseDependentProcess()
-	result, err = executor.Eval(child, []*batch.Batch{input}, []bool{false, false, false})
+	result, err = executor.Eval(child, []*batch.Batch{input}, boolSelection([]bool{false, false, false}))
 	require.NoError(t, err)
 	require.True(t, result.IsConstNull())
 	_, err = executor.Eval(child, []*batch.Batch{input}, nil)

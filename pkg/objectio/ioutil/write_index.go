@@ -66,7 +66,7 @@ func (b *ObjectColumnMetasBuilder) InspectVector(idx int, vec containers.Vector,
 	if b.sks[idx] == nil {
 		b.sks[idx] = hll.NewNoSparse()
 	}
-	containers.ForeachWindowBytes(vec.GetDownstreamVector(), 0, vec.Length(), func(v []byte, isNull bool, row int) (err error) {
+	containers.ForeachWindowBytes(vec, 0, vec.Length(), func(v []byte, isNull bool, row int) (err error) {
 		if isNull {
 			return
 		}
@@ -84,11 +84,7 @@ func (b *ObjectColumnMetasBuilder) UpdateZm(idx int, zm index.ZM) {
 	if b.zms[idx] == nil {
 		b.zms[idx] = index.NewZM(types.T(zm.GetType()), zm.GetScale())
 	}
-	index.UpdateZM(b.zms[idx], zm.GetMinBuf())
-	index.UpdateZM(b.zms[idx], zm.GetMaxBuf())
-	if zm.IsString() && zm.MaxTruncated() {
-		b.zms[idx].SetMaxTruncated()
-	}
+	index.MergeZM(b.zms[idx], zm)
 	b.zms[idx].SetSum(zm.GetSumBuf())
 }
 

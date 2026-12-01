@@ -20,11 +20,10 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
-	"github.com/matrixorigin/matrixone/pkg/logutil"
+
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
@@ -53,39 +52,21 @@ func CreateRelation(
 	return err
 }
 
-func TableDefs(rel handle.Relation) ([]engine.TableDef, error) {
+// AppendDataToTable appends bat, whose columns attrs names, to rel. They must
+// be the first columns of the table, in order.
+func AppendDataToTable(ctx context.Context, rel handle.Relation, bat *batch.Batch, attrs []string) (err error) {
 	schema := rel.Schema(false).(*catalog.Schema)
-	return catalog.SchemaToDefs(schema)
-}
-
-func TableNamesOfDB(db handle.Database) ([]string, error) {
-	var names []string
-
-	it := db.MakeRelationIt()
-	for it.Valid() {
-		names = append(names, it.GetRelation().Schema(false).(*catalog.Schema).Name)
-		it.Next()
+	if len(attrs) != len(bat.Vecs) {
+		return moerr.NewInternalErrorf(ctx, "append to table %s: %d column names for %d columns", schema.Name, len(attrs), len(bat.Vecs))
 	}
-	return names, nil
-}
-
-func AppendDataToTable(ctx context.Context, rel handle.Relation, bat *batch.Batch) (err error) {
-	tnBat := containers.ToTNBatch(bat, common.WorkspaceAllocator)
+	for i, attr := range attrs {
+		if schema.GetColIdx(attr) != i {
+			return moerr.NewInternalErrorf(ctx, "append to table %s: column %d is %s, which the schema has at %d",
+				schema.Name, i, attr, schema.GetColIdx(attr))
+		}
+	}
+	tnBat := containers.ToTNBatch(bat)
 	defer tnBat.Close()
 	err = rel.Append(ctx, tnBat)
 	return
-}
-
-func GetHideKeysOfTable(rel handle.Relation) ([]*engine.Attribute, error) {
-	schema := rel.Schema(false).(*catalog.Schema)
-	if schema.PhyAddrKey == nil {
-		return nil, moerr.NewNotSupportedNoCtx("system table has no rowid")
-	}
-	key := new(engine.Attribute)
-	key.Name = schema.PhyAddrKey.Name
-	key.Type = schema.PhyAddrKey.Type
-	key.IsRowId = true
-	// key.IsHidden = true
-	logutil.Debugf("GetHideKey: %v", key)
-	return []*engine.Attribute{key}, nil
 }

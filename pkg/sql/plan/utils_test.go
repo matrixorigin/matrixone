@@ -537,47 +537,35 @@ func TestIsPositivePreparedInteger(t *testing.T) {
 		{name: "year positive", value: types.MoYear(1), want: true},
 		{name: "year zero", value: types.MoYear(0)},
 		{
-			name: "binary integer string",
-			value: ParamValue{
-				Value:            "2",
-				PrepareParamKind: vector.PrepareParamInteger,
-			},
-			want: true,
+			name:  "binary integer string",
+			value: comStmtIntParam(2),
+			want:  true,
 		},
 		{
-			name: "binary integer zero",
-			value: ParamValue{
-				Value:            "0",
-				PrepareParamKind: vector.PrepareParamInteger,
-			},
+			name:  "binary integer zero",
+			value: comStmtIntParam(0),
 		},
 		{
-			name: "binary integer negative",
-			value: ParamValue{
-				Value:            "-1",
-				PrepareParamKind: vector.PrepareParamInteger,
-			},
+			name:  "binary integer negative",
+			value: comStmtIntParam(-1),
 		},
 		{
-			name: "binary integer overflow",
-			value: ParamValue{
-				Value:            "9223372036854775808",
-				PrepareParamKind: vector.PrepareParamInteger,
-			},
+			name:  "binary integer overflow",
+			value: comStmtUintParam(9223372036854775808),
 		},
 		{
 			name: "binary integer malformed",
 			value: ParamValue{
-				Value:            "2.5",
-				PrepareParamKind: vector.PrepareParamInteger,
+				Value:      "2.5",
+				SourceType: types.T_int64.ToType(), HasSourceType: true,
 			},
 		},
 		{name: "ordinary string", value: "2"},
 		{
 			name: "float provenance",
 			value: ParamValue{
-				Value:            int64(2),
-				PrepareParamKind: vector.PrepareParamFloat,
+				Value:      int64(2),
+				SourceType: types.T_float64.ToType(), HasSourceType: true,
 			},
 		},
 		{name: "float value", value: float64(2)},
@@ -647,13 +635,13 @@ func TestPreparedParamValueNumericReprepareType(t *testing.T) {
 		{name: "runtime integer widens", value: ParamValue{Value: "64", RuntimeType: types.T_int32.ToType(), HasRuntimeType: true}, want: types.T_int64.ToType(), ok: true},
 		{name: "unsigned integer preserves sign domain", value: ParamValue{Value: "64", RuntimeType: types.T_uint8.ToType(), HasRuntimeType: true}, want: types.T_uint64.ToType(), ok: true},
 		{name: "source decimal gets parameter envelope", value: ParamValue{Value: "64.5", SourceType: decimalType, HasSourceType: true}, want: wideDecimalType, ok: true},
-		{name: "integer kind fallback", value: ParamValue{Value: "64", PrepareParamKind: vector.PrepareParamInteger}, want: types.T_int64.ToType(), ok: true},
-		{name: "malformed integer keeps protocol domain", value: ParamValue{Value: "bad", PrepareParamKind: vector.PrepareParamInteger}, want: types.T_int64.ToType(), ok: true},
-		{name: "float kind fallback", value: ParamValue{Value: "1.5", PrepareParamKind: vector.PrepareParamFloat}, want: types.T_float64.ToType(), ok: true},
+		{name: "integer kind fallback", value: sqlIntParam(64), want: types.T_int64.ToType(), ok: true},
+		{name: "malformed integer keeps protocol domain", value: ParamValue{Value: "bad", IsBinaryProtocol: true, RuntimeType: types.T_int64.ToType(), HasRuntimeType: true}, want: types.T_int64.ToType(), ok: true},
+		{name: "float kind fallback", value: sqlFloatParam(1.5), want: types.T_float64.ToType(), ok: true},
 		{name: "float32 widens", value: ParamValue{Value: "1.5", RuntimeType: types.T_float32.ToType(), HasRuntimeType: true}, want: types.T_float64.ToType(), ok: true},
-		{name: "decimal kind gets parameter envelope", value: ParamValue{Value: "1.5", PrepareParamKind: vector.PrepareParamDecimal}, want: wideDecimalType, ok: true},
-		{name: "malformed decimal keeps protocol domain", value: ParamValue{Value: "bad", PrepareParamKind: vector.PrepareParamDecimal}, want: wideDecimalType, ok: true},
-		{name: "boolean becomes integer parameter", value: ParamValue{Value: "true", PrepareParamKind: vector.PrepareParamBoolean}, want: types.T_int64.ToType(), ok: true},
+		{name: "decimal kind gets parameter envelope", value: ParamValue{Value: "1.5", SourceType: decimalParamType("1.5"), HasSourceType: true}, want: wideDecimalType, ok: true},
+		{name: "malformed decimal keeps protocol domain", value: ParamValue{Value: "bad", SourceType: decimalParamType("bad"), HasSourceType: true}, want: wideDecimalType, ok: true},
+		{name: "boolean becomes integer parameter", value: sqlBoolParam(true), want: types.T_int64.ToType(), ok: true},
 		{name: "null has no type", value: ParamValue{RuntimeType: types.T_int64.ToType(), HasRuntimeType: true}},
 		{name: "untyped text stays text", value: ParamValue{Value: "64"}},
 		{name: "primitive unsigned widens", value: uint16(64), want: types.T_uint64.ToType(), ok: true},
@@ -960,8 +948,7 @@ func TestPreparedDecimalRuntimeDomainsCanonicalMaterialization(t *testing.T) {
 	}}}
 	filled, specialized, err := FillValuesOfParamsInPlanWithSpecialization(
 		context.Background(), planUnderTest, []any{ParamValue{
-			Value: raw, MaterializedValue: canonical,
-			RuntimeType: visible, HasRuntimeType: true,
+			Value: canonical, RuntimeType: visible, HasRuntimeType: true,
 			IsBinaryProtocol: true, RetainParamRef: true,
 		}})
 	require.NoError(t, err)
@@ -1045,8 +1032,7 @@ func BenchmarkPreparedDecimalDomainsAndMaterializationLargeLexeme(b *testing.B) 
 		}
 		candidate := DeepCopyPlan(template)
 		if _, err := replaceParamVals(ctx, candidate, []any{ParamValue{
-			Value: value, MaterializedValue: canonical,
-			RuntimeType: visible, HasRuntimeType: true,
+			Value: canonical, RuntimeType: visible, HasRuntimeType: true,
 			IsBinaryProtocol: true, RetainParamRef: true,
 		}}); err != nil {
 			b.Fatal(err)
@@ -1409,11 +1395,8 @@ func TestValidatePreparedPaginationParams(t *testing.T) {
 	}
 
 	limitPlan := buildPreparedPlan(t, "select n_nationkey from nation limit ?")
-	t.Run("SQL source type does not replace limit domain", func(t *testing.T) {
-		value := ParamValue{
-			Value: int64(2), PrepareParamKind: vector.PrepareParamInteger,
-			SourceType: types.New(types.T_decimal128, 1, 0), HasSourceType: true,
-		}
+	t.Run("SQL integer source keeps the limit domain", func(t *testing.T) {
+		value := sqlIntParam(2)
 		require.NoError(t, ValidatePreparedPaginationParams(context.Background(), limitPlan, []any{value}))
 		filled := DeepCopyPlan(limitPlan)
 		_, err := replaceParamVals(context.Background(), filled, []any{value})
@@ -1441,20 +1424,20 @@ func TestValidatePreparedPaginationParams(t *testing.T) {
 		{name: "string", value: "3", wrongArgs: true},
 		{name: "float", value: float64(3), wrongArgs: true},
 		{name: "decimal", value: types.Decimal64(3), wrongArgs: true},
-		{name: "text integer", value: ParamValue{Value: int64(2), PrepareParamKind: vector.PrepareParamInteger}},
-		{name: "binary integer", value: ParamValue{Value: "2", PrepareParamKind: vector.PrepareParamInteger}},
-		{name: "binary uint64", value: ParamValue{Value: "18446744073709551615", PrepareParamKind: vector.PrepareParamInteger}},
-		{name: "runtime boolean", value: ParamValue{Value: true, PrepareParamKind: vector.PrepareParamBoolean}},
-		{name: "binary boolean", value: ParamValue{Value: "1", PrepareParamKind: vector.PrepareParamBoolean}},
+		{name: "text integer", value: ParamValue{Value: int64(2), SourceType: types.T_int64.ToType(), HasSourceType: true}},
+		{name: "binary integer", value: sqlIntParam(2)},
+		{name: "binary uint64", value: sqlUintParam(18446744073709551615)},
+		{name: "runtime boolean", value: ParamValue{Value: true, SourceType: types.T_bool.ToType(), HasSourceType: true}},
+		{name: "binary boolean", value: sqlBoolParam(true)},
 		{name: "wrapped text integer", value: ParamValue{Value: "2"}, wrongArgs: true},
 		{name: "binary protocol integer text", value: ParamValue{Value: "2", IsBinaryProtocol: true}},
 		{name: "binary protocol uint64 text", value: ParamValue{Value: "18446744073709551615", IsBinaryProtocol: true}},
 		{name: "binary protocol malformed text", value: ParamValue{Value: "two", IsBinaryProtocol: true}, wrongArgs: true},
 		{name: "binary protocol decimal text", value: ParamValue{Value: "2.0", IsBinaryProtocol: true}, wrongArgs: true},
-		{name: "binary float", value: ParamValue{Value: "2", PrepareParamKind: vector.PrepareParamFloat}, wrongArgs: true},
-		{name: "binary decimal", value: ParamValue{Value: "2", PrepareParamKind: vector.PrepareParamDecimal}, wrongArgs: true},
+		{name: "binary float", value: sqlFloatParam(2), wrongArgs: true},
+		{name: "binary decimal", value: ParamValue{Value: "2", SourceType: decimalParamType("2"), HasSourceType: true}, wrongArgs: true},
 		{name: "negative signed", value: int64(-1), outOfRange: true},
-		{name: "negative binary", value: ParamValue{Value: "-1", PrepareParamKind: vector.PrepareParamInteger}, outOfRange: true},
+		{name: "negative binary", value: sqlIntParam(-1), outOfRange: true},
 		{name: "negative binary protocol text", value: ParamValue{Value: "-1", IsBinaryProtocol: true}, outOfRange: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -1714,6 +1697,43 @@ func TestPreparedPlanHasDirectResultParamsBoundaries(t *testing.T) {
 	}
 }
 
+func TestCheckNoNeedCastIntegerLiteralEncodings(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		expr   *plan.Expr
+		target types.T
+		fits   bool
+	}{
+		{"I8 minimum widens", makePlan2Int8ConstExprWithType(math.MinInt8), types.T_int16, true},
+		{"I8 negative to unsigned", makePlan2Int8ConstExprWithType(-1), types.T_uint8, false},
+		{"I16 at I8 minimum", makePlan2Int16ConstExprWithType(math.MinInt8), types.T_int8, true},
+		{"I16 below I8 minimum", makePlan2Int16ConstExprWithType(math.MinInt8 - 1), types.T_int8, false},
+		{"I16 at I8 maximum", makePlan2Int16ConstExprWithType(math.MaxInt8), types.T_int8, true},
+		{"I16 above I8 maximum", makePlan2Int16ConstExprWithType(math.MaxInt8 + 1), types.T_int8, false},
+		{"I16 positive to unsigned", makePlan2Int16ConstExprWithType(math.MaxUint8), types.T_uint8, true},
+		{"I32 at I16 maximum", makePlan2Int32ConstExprWithType(math.MaxInt16), types.T_int16, true},
+		{"I32 above I16 maximum", makePlan2Int32ConstExprWithType(math.MaxInt16 + 1), types.T_int16, false},
+		{"I32 at I16 minimum", makePlan2Int32ConstExprWithType(math.MinInt16), types.T_int16, true},
+		{"I32 below I16 minimum", makePlan2Int32ConstExprWithType(math.MinInt16 - 1), types.T_int16, false},
+		{"I64 minimum to unsigned", makePlan2Int64ConstExprWithType(math.MinInt64), types.T_uint64, false},
+		{"I64 maximum narrows", makePlan2Int64ConstExprWithType(math.MaxInt64), types.T_int32, false},
+		{"U8 widens to signed", makePlan2Uint8ConstExprWithType(math.MaxUint8), types.T_int16, true},
+		{"U8 exceeds signed", makePlan2Uint8ConstExprWithType(math.MaxUint8), types.T_int8, false},
+		{"U16 at I16 maximum", makePlan2Uint16ConstExprWithType(math.MaxInt16), types.T_int16, true},
+		{"U16 exceeds signed", makePlan2Uint16ConstExprWithType(math.MaxInt16 + 1), types.T_int16, false},
+		{"U32 at U16 maximum", makePlan2Uint32ConstExprWithType(math.MaxUint16), types.T_uint16, true},
+		{"U32 exceeds unsigned", makePlan2Uint32ConstExprWithType(math.MaxUint16 + 1), types.T_uint16, false},
+		{"U64 at I64 maximum", makePlan2Uint64ConstExprWithType(math.MaxInt64), types.T_int64, true},
+		{"U64 exceeds signed", makePlan2Uint64ConstExprWithType(math.MaxInt64 + 1), types.T_int64, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := DeepCopyExpr(tc.expr)
+			require.Equal(t, tc.fits, checkNoNeedCast(context.Background(), makeTypeByPlan2Expr(tc.expr), tc.target.ToType(), tc.expr))
+			require.Equal(t, before, tc.expr, "range proof must not mutate the literal")
+		})
+	}
+}
+
 func TestCheckNoNeedCastWithTrailingZeros(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -1797,6 +1817,65 @@ func TestCheckNoNeedCastWithTrailingZeros(t *testing.T) {
 			t.Logf("Expected: %v, Got: %v", tt.expectResult, result)
 
 			require.Equal(t, tt.expectResult, result, "checkNoNeedCast result mismatch")
+		})
+	}
+}
+
+// TestCheckNoNeedCastIntIntoDecimalDomain pins the contract behind the
+// integer->DECIMAL precision fix (#30367): a constant comparison rewrite may
+// only replace `n < 1000` with `n < cast(1000 AS DECIMAL(5,2))` while that
+// cast cannot raise the declared-range error enforced by the strict
+// integer->decimal conversion. Out-of-domain constants must keep a widened
+// plan instead of erroring at execution time.
+func TestCheckNoNeedCastIntIntoDecimalDomain(t *testing.T) {
+	intLiteral := func(v int64) *plan.Expr {
+		return &plan.Expr{
+			Typ: plan.Type{Id: int32(types.T_int64)},
+			Expr: &plan.Expr_Lit{
+				Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: v}},
+			},
+		}
+	}
+	uintLiteral := func(v uint64) *plan.Expr {
+		return &plan.Expr{
+			Typ: plan.Type{Id: int32(types.T_uint64)},
+			Expr: &plan.Expr_Lit{
+				Lit: &plan.Literal{Value: &plan.Literal_U64Val{U64Val: v}},
+			},
+		}
+	}
+	column := func(width, scale int32) types.Type {
+		return types.Type{Oid: types.T_decimal64, Width: width, Scale: scale}
+	}
+
+	cases := []struct {
+		name   string
+		expr   *plan.Expr
+		column types.Type
+		want   bool
+	}{
+		{"in range below integer capacity", intLiteral(999), column(5, 2), true},
+		{"negative in range", intLiteral(-999), column(5, 2), true},
+		{"boundary value cannot cram", intLiteral(1000), column(5, 2), false},
+		{"negative boundary cannot cram", intLiteral(-1000), column(5, 2), false},
+		{"beyond declared integer digits", intLiteral(2000), column(5, 2), false},
+		{"only zero fits decimal(2,2)", intLiteral(0), column(2, 2), true},
+		{"one exceeds decimal(2,2)", intLiteral(1), column(2, 2), false},
+		{"negative one exceeds decimal(2,2)", intLiteral(-1), column(2, 2), false},
+		{"scale-free width uses int32 bound", intLiteral(math.MaxInt32), column(18, 0), true},
+		{"scale-free width keeps int32 bound", intLiteral(math.MaxInt32 + 1), column(18, 0), false},
+		{"synthesized zero width keeps legacy bound", intLiteral(math.MaxInt32), column(0, 0), true},
+		{"synthesized zero width rejects beyond legacy bound", intLiteral(math.MaxInt32 + 1), column(0, 0), false},
+		{"unsigned in range", uintLiteral(999), column(5, 2), true},
+		{"unsigned boundary cannot cram", uintLiteral(1000), column(5, 2), false},
+		{"unsigned zero fits decimal(2,2)", uintLiteral(0), column(2, 2), true},
+		{"unsigned one exceeds decimal(2,2)", uintLiteral(1), column(2, 2), false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			constT := makeTypeByPlan2Expr(tc.expr)
+			require.Equal(t, tc.want, checkNoNeedCast(context.Background(), constT, tc.column, tc.expr))
 		})
 	}
 }
@@ -3409,7 +3488,7 @@ func TestConstantTransposeArithmeticSemantics(t *testing.T) {
 			normalized, err := ConstantTranspose(DeepCopyExpr(source), proc)
 			require.NoError(t, err)
 			input := batch.NewWithSize(1)
-			input.Vecs[0] = vector.NewVec(typ)
+			input.Vecs[0] = vector.NewVec(typ, proc.Mp())
 			defer input.Clean(proc.Mp())
 			if tc.overflow {
 				require.NoError(t, vector.AppendFixed(input.Vecs[0], int64(math.MaxInt64), false, proc.Mp()))
@@ -3434,6 +3513,20 @@ func TestConstantTransposeArithmeticSemantics(t *testing.T) {
 				require.True(t, result.IsNull(3))
 			}
 		})
+	}
+}
+
+func TestValidateAndSetHivePartitionOptions_LowPrecisionFloat(t *testing.T) {
+	stmt := &tree.CreateTable{Param: &tree.ExternParam{}}
+	stmt.Param.Option = []string{
+		"format", "parquet",
+		"hive_partitioning", "true",
+		"hive_partition_columns", "p",
+	}
+	for _, id := range []types.T{types.T_bf16, types.T_float16, types.T_float8, types.T_float4} {
+		ct := makeHivePlan(&plan.ColDef{Name: "p", Typ: plan.Type{Id: int32(id)}})
+		err := validateAndSetHivePartitionOptions(context.Background(), hiveInferenceProcess(t), stmt, ct)
+		require.ErrorContains(t, err, "partition column 'p' cannot be a "+id.String()+" type")
 	}
 }
 

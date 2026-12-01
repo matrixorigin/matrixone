@@ -19,29 +19,15 @@ import (
 	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 )
-
-// var newObjectCnt atomic.Int64
-// var getObjectCnt atomic.Int64
-// var putObjectCnt atomic.Int64
-// func GetStatsString() string {
-// 	return fmt.Sprintf(
-// 		"NewObj: %d, GetObj: %d, PutObj: %d, NewBlk: %d, GetBlk: %d, PutBlk: %d",
-// 		newObjectCnt.Load(),
-// 		getObjectCnt.Load(),
-// 		putObjectCnt.Load(),
-// 		newBlockCnt.Load(),
-// 		getBlockCnt.Load(),
-// 		putBlockCnt.Load())
-// }
 
 var (
 	_objPool = sync.Pool{
@@ -189,28 +175,26 @@ func (obj *txnObject) Fingerprint() *common.ID { return obj.entry.AsCommonID() }
 
 func (obj *txnObject) Scan(
 	ctx context.Context,
-	bat **containers.Batch,
+	bat **batch.BatchWithDeletes,
 	blkID uint16,
 	colIdxes []int,
 	mp *mpool.MPool,
 ) (err error) {
 	if obj.entry.IsLocal {
-		obj.table.dataTable.tableSpace.Scan(ctx, bat, colIdxes, mp)
-		return
+		return obj.table.dataTable.tableSpace.Scan(ctx, bat, colIdxes, mp)
 	}
 	return obj.entry.GetObjectData().Scan(ctx, bat, obj.Txn, obj.table.getSchema(obj.entry.IsTombstone), blkID, colIdxes, mp)
 }
 
 func (obj *txnObject) HybridScan(
 	ctx context.Context,
-	bat **containers.Batch,
+	bat **batch.BatchWithDeletes,
 	blkOffset uint16,
 	colIdxs []int,
 	mp *mpool.MPool,
 ) error {
 	if obj.entry.IsLocal {
-		obj.table.dataTable.tableSpace.HybridScan(ctx, bat, colIdxs, mp)
-		return nil
+		return obj.table.dataTable.tableSpace.HybridScan(ctx, bat, colIdxs, mp)
 	}
 	blkID := objectio.NewBlockidWithObjectID(obj.GetID(), blkOffset)
 	return tables.HybridScanByBlock(

@@ -65,23 +65,35 @@ func MakePlan2Decimal128ExprWithType(v types.Decimal128, typ *Type) *plan.Expr {
 	}
 }
 
+// A DUMP/LOAD origin proof for v4.2 CHECKs reconstructs the original numeric
+// token and string carrier before binding its casts.
+func makePlan2ReleasedDecimalSourceExpr(value string, isBin ...bool) *plan.Expr {
+	expr := makePlan2StringConstExprWithType(value, isBin...)
+	expr.Typ.Charset = uint32(types.CharsetLegacy)
+	expr.GetLit().LiteralForm = plan.StringLiteralForm_STRING_LITERAL_NONE
+	return expr
+}
+
 func makePlan2DecimalExprWithType(ctx context.Context, v string, isBin ...bool) (*plan.Expr, error) {
 	var typ plan.Type
 	canonical := v
 	width := decimalLiteralPrecision(v)
 	plain := isPlainDecimalLiteral(v)
+	legacy := function.LegacyPowerForTableDump(ctx)
 	requiresV82 := false
-	if normalized, normalizedWidth, _, ok := normalizePlainDecimalLiteral(v); ok {
-		canonical = normalized
-		width = normalizedWidth
-		requiresV82 = decimalLiteralRequiresV82(v, canonical, width)
+	if !legacy {
+		if normalized, normalizedWidth, _, ok := normalizePlainDecimalLiteral(v); ok {
+			canonical = normalized
+			width = normalizedWidth
+			requiresV82 = decimalLiteralRequiresV82(v, canonical, width)
+		}
 	}
 	// Parse128 rounds the first digit after its 38-digit physical boundary and
 	// still returns nil error. Select the wide carrier from the source token
 	// before parsing so an exact DECIMAL256 literal is never materialized from
 	// an already-rounded Decimal128 value. Scientific notation keeps the
 	// existing parser path because its effective precision is exponent-sensitive.
-	if isPlainDecimalLiteral(v) && width > types.T_decimal128.ToType().Width {
+	if !legacy && plain && width > types.T_decimal128.ToType().Width {
 		if width > types.T_decimal256.ToType().Width {
 			return nil, moerr.NewInvalidInputNoCtxf(
 				"%s beyond the range, can't be converted to Decimal256.", v)
@@ -125,6 +137,9 @@ func makePlan2DecimalExprWithType(ctx context.Context, v string, isBin ...bool) 
 			Scale:       scale,
 			NotNullable: true,
 		}
+	}
+	if legacy {
+		return appendCastBeforeExpr(ctx, makePlan2ReleasedDecimalSourceExpr(v, isBin...), typ)
 	}
 	return appendCastBeforeExpr(ctx,
 		makePlan2DecimalSourceExpr(canonical, requiresV82 && plain, isBin...), typ)
@@ -735,7 +750,7 @@ func makePlan2VecUint8ConstExprWithType(v string, l int32) *plan.Expr {
 var MakePlan2StringVecExprWithType = makePlan2StringVecExprWithType
 
 func makePlan2StringVecExprWithType(mp *mpool.MPool, vals ...string) *plan.Expr {
-	vec := vector.NewVec(types.T_varchar.ToType())
+	vec := vector.NewVec(types.T_varchar.ToType(), mp)
 	for _, val := range vals {
 		vector.AppendBytes(vec, []byte(val), false, mp)
 	}
@@ -755,7 +770,7 @@ func makePlan2StringVecExprWithType(mp *mpool.MPool, vals ...string) *plan.Expr 
 var MakePlan2Int64VecExprWithType = makePlan2Int64VecExprWithType
 
 func makePlan2Int64VecExprWithType(mp *mpool.MPool, vals ...int64) *plan.Expr {
-	vec := vector.NewVec(types.T_int64.ToType())
+	vec := vector.NewVec(types.T_int64.ToType(), mp)
 	for _, val := range vals {
 		vector.AppendFixed(vec, val, false, mp)
 	}
@@ -972,11 +987,30 @@ func makePlan2CastExpr(ctx context.Context, expr *Expr, targetType Type) (*Expr,
 // preservation. DDL-specific error mapping is applied by the DDL validation
 // layer rather than changing cast_strict's execution contract.
 func makePlan2AssignmentCastExpr(ctx context.Context, expr *Expr, targetType Type) (*Expr, error) {
+	return makePlan2AssignmentCastExprForColumn(ctx, expr, targetType, "")
+}
+
+// makePlan2AssignmentCastExprForColumn additionally carries the destination
+// column name, which the attributed-DECIMAL admission boundary reports in its
+// execution-time 1264 diagnostics. Callers without a name keep the legacy
+// type-label fallback.
+func makePlan2AssignmentCastExprForColumn(ctx context.Context, expr *Expr, targetType Type, columnName string) (*Expr, error) {
 	if isMediumIntPlanType(targetType) {
 		return forceAssignmentCastExprWithName(
 			ctx, expr, targetType, assignmentCastFunctionName(targetType, false, nil))
 	}
-	if types.T(targetType.Id).IsArrayRelate() {
+	if isAttributedDecimalPlanType(targetType) {
+		// Attributed DECIMAL targets persist the complete assignment boundary:
+		// the mode-resolved admission entry in front of cast_assign. DML replay
+		// re-polices BOTH layers to the statement policy (see
+		// rePoliceUnsignedDecimalAssignmentBoundary); the DDL constant
+		// validation uses a separate both-layers-strict composition. The
+		// authoring floor is enforced where the attributed type itself is
+		// declared or replayed (CREATE/ALTER/CTAS column sites and the DML
+		// assignment builders), mirroring the MEDIUMINT protocol gates.
+		return forceUnsignedDecimalAssignmentComposition(ctx, expr, targetType, "cast_assign", columnName)
+	}
+	if types.T(targetType.Id).IsArray() {
 		// 生成列即使类型元数据相同，也必须校验实际载荷的维度。
 		return forceAssignmentCastExprWithName(ctx, expr, targetType, "cast")
 	}
@@ -984,7 +1018,8 @@ func makePlan2AssignmentCastExpr(ctx context.Context, expr *Expr, targetType Typ
 	if useAssignmentStrictCast(targetType) {
 		funcName = "cast_strict"
 	}
-	if targetType.Id == int32(types.T_blob) || targetType.Id == int32(types.T_text) {
+	if targetType.Id == int32(types.T_binary) || targetType.Id == int32(types.T_varbinary) ||
+		targetType.Id == int32(types.T_blob) || targetType.Id == int32(types.T_text) {
 		return forceAssignmentCastExprWithName(ctx, expr, targetType, funcName)
 	}
 	return makePlan2CastExprWithName(ctx, expr, targetType, funcName)
@@ -994,7 +1029,7 @@ func makePlan2AssignmentCastExpr(ctx context.Context, expr *Expr, targetType Typ
 // semantics. Stored procedure declarations and assignments use the same
 // conversion contract as values written to SQL columns.
 func MakePlan2AssignmentCastExpr(ctx context.Context, expr *Expr, targetType Type) (*Expr, error) {
-	if isMediumIntPlanType(targetType) {
+	if isMediumIntPlanType(targetType) || targetType.Id == int32(types.T_binary) || targetType.Id == int32(types.T_varbinary) {
 		return forceAssignmentCastExprWithName(
 			ctx, expr, targetType, assignmentCastFunctionName(targetType, false, nil))
 	}
@@ -1192,24 +1227,6 @@ func funcCastForSetType(ctx context.Context, expr *Expr, targetType Type) (*Expr
 	}
 	expr.Typ = targetType
 	return expr, nil
-}
-
-// if typ is decimal128 and decimal64 without scalar and width
-// set a default value for it.
-func rewriteDecimalTypeIfNecessary(typ *plan.Type) *plan.Type {
-	if typ.Id == int32(types.T_decimal128) && typ.Scale == 0 && typ.Width == 0 {
-		typ.Scale = 10
-		typ.Width = 38 // width
-	}
-	if typ.Id == int32(types.T_decimal64) && typ.Scale == 0 && typ.Width == 0 {
-		typ.Scale = 2
-		typ.Width = 6 // width
-	}
-	if typ.Id == int32(types.T_decimal256) && typ.Scale == 0 && typ.Width == 0 {
-		typ.Scale = 10
-		typ.Width = 65 // width
-	}
-	return typ
 }
 
 var MakePlan2Type = makePlan2Type

@@ -49,6 +49,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/idxcron"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -87,6 +88,7 @@ type alterDataBranchLineagePlan struct {
 	preserveHistoricalSource bool
 	cloneTS                  int64
 	fixedCopyTS              bool
+	clearsRows               bool
 }
 
 type alterDataBranchLineageInspection struct {
@@ -94,11 +96,25 @@ type alterDataBranchLineageInspection struct {
 	plan         alterDataBranchLineagePlan
 }
 
-func alterCopySQLAtLineageSnapshot(sql string, plan alterDataBranchLineagePlan) string {
-	if !plan.enabled || !plan.fixedCopyTS {
-		return sql
+// alterCopySourceRead binds the freshness check to the snapshot used by the
+// source SELECT. The lineage timestamp is a physical-only historical boundary.
+func alterCopySourceRead(sql string, plan alterDataBranchLineagePlan, txnSnapshot timestamp.Timestamp) (string, types.TS) {
+	if plan.enabled && plan.fixedCopyTS {
+		return sql + fmt.Sprintf(" {MO_TS = %d}", plan.cloneTS), types.BuildTS(plan.cloneTS, 0)
 	}
-	return sql + fmt.Sprintf(" {MO_TS = %d}", plan.cloneTS)
+	return sql, types.TimestampToTS(txnSnapshot)
+}
+
+// alterCopyValidationTS requires both the replica and the published lineage
+// edge to cover every committed source mutation.
+func alterCopyValidationTS(readTS types.TS, lineage alterDataBranchLineagePlan) types.TS {
+	if lineage.enabled {
+		edgeTS := types.BuildTS(lineage.cloneTS, 0)
+		if edgeTS.LT(&readTS) {
+			return edgeTS
+		}
+	}
+	return readTS
 }
 
 func isExplicitAlterTxn(byBegin, autocommit bool) bool {
@@ -107,6 +123,12 @@ func isExplicitAlterTxn(byBegin, autocommit bool) bool {
 
 func shouldUseFixedAlterCopySnapshot(snapshotAdvanced, txnHasWorkspaceHistory bool) bool {
 	return snapshotAdvanced && !txnHasWorkspaceHistory
+}
+
+func alterCopyHasWorkspaceHistory(op client.TxnOperator, haveDDL bool) bool {
+	opts := op.TxnOptions()
+	return isExplicitAlterTxn(opts.GetByBegin(), opts.GetAutocommit()) ||
+		haveDDL || op.GetWorkspace().WriteOffset() != 0
 }
 
 func alterDataBranchParticipationSQL(oldTableID uint64) string {
@@ -716,16 +738,21 @@ func (c *Compile) compactExpiredAlterDataBranchLineage(now time.Time) error {
 func alterDataBranchLineageMetadata(
 	dag databranchutils.BranchReclaimDag,
 	oldTableID uint64,
+	clearsRows bool,
 ) (creator uint32, level string) {
+	nextLevel := databranchutils.NextAlterLineageLevel
+	if clearsRows {
+		nextLevel = databranchutils.NextTruncateLineageLevel
+	}
 	meta, ok := dag.Info[oldTableID]
 	if !ok || meta.Deleted {
-		return catalog.System_Account, databranchutils.AlterLineageLevel
+		return catalog.System_Account, nextLevel("")
 	}
-	return uint32(meta.Creator), databranchutils.NextAlterLineageLevel(meta.Level)
+	return uint32(meta.Creator), nextLevel(meta.Level)
 }
 
-// preserveAlterDataBranchLineage models ALTER's copy-and-swap as a lineage
-// edge whenever the old physical table has a live branch descendant. The
+// preserveAlterDataBranchLineage publishes a physical rebuild edge for COPY
+// ALTER and TRUNCATE when the old generation still has lineage owners. The
 // matching snapshot pins the old generation until every later generation and
 // descendant has been dropped.
 func (c *Compile) preserveAlterDataBranchLineage(
@@ -754,7 +781,7 @@ func (c *Compile) preserveAlterDataBranchLineage(
 	if err != nil {
 		return err
 	}
-	creator, lineageLevel := alterDataBranchLineageMetadata(dag, oldTableID)
+	creator, lineageLevel := alterDataBranchLineageMetadata(dag, oldTableID, plan.clearsRows)
 	metadataSQL, snapshotSQL := buildAlterDataBranchLineageSQL(
 		oldTableID, newTableID, plan.cloneTS, creator, lineageLevel,
 		c.proc.GetSessionInfo().Account, databaseName, tableName, snapshotID.String(),
@@ -806,6 +833,22 @@ func (cleanup *alterAutoIncrementResetCleanup) track(tableID uint64) {
 	}
 	cleanup.tracked[tableID] = struct{}{}
 	cleanup.tableIDs = append(cleanup.tableIDs, tableID)
+}
+
+// Retiring a successful private generation must discard its reset explicitly;
+// finish(nil) intentionally leaves the published generation's allocator intact.
+func (cleanup *alterAutoIncrementResetCleanup) discard(tableID uint64) error {
+	if _, ok := cleanup.tracked[tableID]; !ok {
+		return nil
+	}
+	if err := incrservice.GetAutoIncrementService(cleanup.c.proc.GetService()).DiscardOffsetReset(
+		cleanup.c.proc.Ctx, tableID, cleanup.c.proc.GetTxnOperator(),
+	); err != nil {
+		return err
+	}
+	delete(cleanup.tracked, tableID)
+	cleanup.tableIDs = slices.DeleteFunc(cleanup.tableIDs, func(id uint64) bool { return id == tableID })
+	return nil
 }
 
 func (cleanup *alterAutoIncrementResetCleanup) finish(statementErr *error) {
@@ -886,12 +929,7 @@ func isAlterAffectedColumnName(affected []string, name string) bool {
 }
 
 func alterCopyStatementOption(alterOpt *plan.AlterCopyOpt) executor.StatementOption {
-	opt := executor.StatementOption{}.WithDisableLock()
-	if alterOpt != nil &&
-		(alterOpt.SkipPkDedup || len(alterOpt.SkipUniqueIdxDedup) > 0 || len(alterOpt.NewPluginIndexes) > 0) {
-		opt = opt.WithAlterCopyOpt(alterOpt)
-	}
-	return opt
+	return executor.StatementOption{}.WithDisableLock().WithAlterCopyOpt(alterOpt)
 }
 
 func alterCopyPkPrecheckColumns(tableDef *plan.TableDef) []string {
@@ -1110,6 +1148,65 @@ func cloneAlterCopyOpt(opt *plan.AlterCopyOpt) *plan.AlterCopyOpt {
 	return &clone
 }
 
+// alterCopyIndexOptions finalizes clone eligibility against the materialized
+// layouts. CREATE assigns sequence numbers, and MASTER stores them in its keys.
+func alterCopyIndexOptions(
+	ctx context.Context,
+	opt *plan.AlterCopyOpt,
+	planned, replica *plan.TableDef,
+	getSourceDef func(context.Context) *plan.TableDef,
+	partitions []alterCopyPartition,
+	samePartitionLayout bool,
+) (*plan.AlterCopyOpt, error) {
+	for _, part := range partitions {
+		for _, index := range replica.GetIndexes() {
+			if catalog.IsMasterIndexAlgo(index.IndexAlgo) && !masterIndexSeqnumsMatch(index, replica, part.replica) {
+				return nil, moerr.NewInternalErrorf(ctx, "ALTER COPY MASTER index %q has different column sequence numbers in partition %q", index.IndexName, part.replica.GetName())
+			}
+		}
+	}
+
+	skip := opt.GetSkipIndexesCopy()
+	if len(skip) == 0 {
+		return opt, nil
+	}
+	effective := opt
+	var source *plan.TableDef
+	for _, index := range planned.GetIndexes() {
+		if !skip[index.IndexName] || !catalog.IsMasterIndexAlgo(index.IndexAlgo) {
+			continue
+		}
+		if source == nil {
+			source = getSourceDef(ctx)
+			if source.GetTblId() != planned.GetTblId() || source.GetVersion() != planned.GetVersion() {
+				return nil, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+			}
+		}
+		if samePartitionLayout && masterIndexSeqnumsMatch(index, source, replica) &&
+			!slices.ContainsFunc(partitions, func(part alterCopyPartition) bool {
+				return !masterIndexSeqnumsMatch(index, part.source, part.replica)
+			}) {
+			continue
+		}
+		if effective == opt {
+			effective = cloneAlterCopyOpt(opt)
+		}
+		delete(effective.SkipIndexesCopy, index.IndexName)
+	}
+	return effective, nil
+}
+
+func masterIndexSeqnumsMatch(index *plan.IndexDef, source, replica *plan.TableDef) bool {
+	for _, name := range index.Parts {
+		oldPos, oldOK := source.GetName2ColIndex()[name]
+		newPos, newOK := replica.GetName2ColIndex()[name]
+		if !oldOK || !newOK || source.Cols[oldPos].Seqnum != replica.Cols[newPos].Seqnum {
+			return false
+		}
+	}
+	return true
+}
+
 func (c *Compile) precheckAlterCopyPkDedup(dbName, tblName string, qry *plan.AlterTable) (*plan.AlterCopyOpt, error) {
 	if qry == nil || qry.Options == nil {
 		return nil, nil
@@ -1199,7 +1296,8 @@ func (c *Compile) lockAlterCopySource(
 	originRel engine.Relation,
 	qry *plan.AlterTable,
 ) error {
-	if !c.proc.GetTxnOperator().Txn().IsPessimistic() {
+	txn := c.proc.GetTxnOperator().Txn()
+	if !txn.IsPessimistic() {
 		return nil
 	}
 
@@ -1214,7 +1312,13 @@ func (c *Compile) lockAlterCopySource(
 		}
 		retryErr = moerr.NewTxnNeedRetryWithDefChanged(c.proc.Ctx)
 	}
-	if err := lockTable(c.proc.Ctx, c.e, c.proc, originRel, dbName, true); err != nil {
+	lockSourceTable := lockTable
+	if txn.IsRCIsolation() && !qry.GetTableDef().GetIsTemporary() {
+		// The locked publication path revalidates and can rebuild a stale
+		// private copy. Retain definition-change errors from the lock fence.
+		lockSourceTable = lockTableForSnapshotRefresh
+	}
+	if err := lockSourceTable(c.proc.Ctx, c.e, c.proc, originRel, dbName, true); err != nil {
 		if !moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry) &&
 			!moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged) {
 			c.proc.Error(c.proc.Ctx, "lock origin table for alter table",
@@ -1261,9 +1365,8 @@ func (c *Compile) lockAlterCopySource(
 
 func (c *Compile) alterCopySourceChangedSinceCopy(
 	rel engine.Relation,
-	copyTS int64,
+	mustExceed types.TS,
 ) (bool, error) {
-	mustExceed := types.BuildTS(copyTS, 0)
 	if mustExceed.IsEmpty() {
 		mustExceed = mustExceed.Next()
 	}
@@ -1310,13 +1413,110 @@ func (c *Compile) alterCopyPostPublicationRetryConflict(err error) error {
 	return err
 }
 
+// alterCopyStaleRefreshTerminatingError enforces the stale-refresh policy of
+// a source-changed ALTER COPY: once the refresh starts, every later failure
+// must terminate the transaction - never a retry under retained locks. Errors
+// the shared transaction policy already treats as fatal and non-retryable keep
+// their own identity; every other failure, including the lock-wait-timeout
+// family now statement-scoped in the shared policy and the retry family, is
+// converted into the terminating write-conflict verdict that the shared policy
+// already treats as fatal to the whole transaction.
+func (c *Compile) alterCopyStaleRefreshTerminatingError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if moerr.MustRollbackTxn(err) && !c.isRetryErr(err) {
+		return err
+	}
+	return c.alterCopyPostPublicationConflict("stale source refresh failed: " + err.Error())
+}
+
+// retireAlterCopyReplica is called only after RC admission and all source locks
+// have succeeded. A scoped caller supplies exact private-root authority; the
+// default receipt borrows broad ownership. Neither receipt grants admission.
+// Verify every physical member before giving the complete DROP path authority
+// over a replica which deliberately shares the public source's logical ID.
+func (c *Compile) retireAlterCopyReplica(
+	db engine.Database, database, name string, replica engine.Relation,
+	sourceID uint64, cleanup *alterAutoIncrementResetCleanup,
+	authority ...dropLifecycleAdmission,
+) error {
+	ctx := c.proc.Ctx
+	created, ok := c.proc.GetTxnOperator().GetWorkspace().(client.TableCreationView)
+	if !ok {
+		return moerr.NewInternalError(ctx, "ALTER COPY cannot prove private replica ownership")
+	}
+	seen := make(map[uint64]string)
+	var validate func(string, uint64) error
+	validate = func(table string, expected uint64) error {
+		rel, err := db.Relation(ctx, table, nil)
+		if err != nil {
+			return err
+		}
+		id := rel.GetTableID(ctx)
+		if id == sourceID || !created.IsTableCreatedInTxn(id) || (expected != 0 && id != expected) {
+			return moerr.NewInternalErrorf(ctx, "ALTER COPY replica member %s is not owned by this preparation", table)
+		}
+		if previous, exists := seen[id]; exists {
+			if previous != table {
+				return moerr.NewInternalError(ctx, "ALTER COPY replica member identity changed")
+			}
+			return nil
+		}
+		seen[id] = table
+		for _, index := range rel.GetTableDef(ctx).GetIndexes() {
+			if index.TableExist {
+				if err := validate(index.IndexTableName, 0); err != nil {
+					return err
+				}
+			}
+		}
+		if extra := rel.GetExtraInfo(); extra != nil && features.IsPartitioned(extra.FeatureFlag) {
+			metadata, err := c.proc.GetPartitionService().GetPartitionMetadata(ctx, id, c.proc.GetTxnOperator())
+			if err != nil {
+				return err
+			}
+			if metadata.TableID != id || len(metadata.Partitions) == 0 {
+				return moerr.NewInternalError(ctx, "ALTER COPY private partition metadata is unavailable")
+			}
+			for _, part := range metadata.Partitions {
+				if err := validate(part.PartitionTableName, part.PartitionID); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	if err := validate(name, replica.GetTableID(ctx)); err != nil {
+		return err
+	}
+	admission := dropLifecycleAdmission{}
+	if len(authority) != 0 {
+		admission = authority[0]
+		if len(authority) != 1 || admission.rootID != replica.GetTableID(ctx) || len(seen) != 1 ||
+			!scalarAlterCopyDefinition(replica.GetTableDef(ctx)) {
+			return moerr.NewInternalError(ctx, "invalid scalar ALTER COPY retirement authority")
+		}
+	}
+	for id := range seen {
+		if err := cleanup.discard(id); err != nil {
+			return err
+		}
+	}
+	return c.withDropLifecycle(admission, func() error {
+		return c.runSqlWithOptions("drop table "+sqlquote.QualifiedIdent(database, name),
+			executor.StatementOption{}.WithDisableLock().WithIgnoreForeignKey().
+				WithIgnorePublish().WithSkipDataBranchReclaim())
+	})
+}
+
 func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 	cleanup := newAlterAutoIncrementResetCleanup(c)
 	defer cleanup.finish(&err)
 	return s.alterTableCopy(c, cleanup)
 }
 
-func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetCleanup) error {
+func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetCleanup) (err error) {
 	qry := s.Plan.GetDdl().GetAlterTable()
 	dbName := qry.Database
 
@@ -1375,6 +1575,7 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 
 	replacementAdmission := dropLifecycleAdmission{}
 	oldId := originRel.GetTableID(c.proc.Ctx)
+	var sourceDatabaseID, sourceLogicalID uint64
 	sourceDefVersion := originRel.GetTableDef(c.proc.Ctx).GetVersion()
 	lineagePlan := alterDataBranchLineagePlan{}
 	initialSnapshotAdvanced := false
@@ -1422,12 +1623,10 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 	} else {
 		lineagePlan.cloneTS = c.proc.GetTxnOperator().SnapshotTS().PhysicalTime
 	}
+	// Capture caller history before private preparation adds its own DDL/writes.
+	// Borrowed executors can have local writes without frontend BEGIN flags.
+	txnHasWorkspaceHistory := alterCopyHasWorkspaceHistory(lineageTxnOp, c.getHaveDDL())
 	if lineagePlan.enabled && initialSnapshotAdvanced {
-		lineageTxnOpts := lineageTxnOp.TxnOptions()
-		txnHasWorkspaceHistory := isExplicitAlterTxn(
-			lineageTxnOpts.GetByBegin(),
-			lineageTxnOpts.GetAutocommit(),
-		) || c.getHaveDDL()
 		lineagePlan.fixedCopyTS = shouldUseFixedAlterCopySnapshot(
 			initialSnapshotAdvanced,
 			txnHasWorkspaceHistory,
@@ -1474,150 +1673,253 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 	}
 
 	var preparationLockBaseline map[uint64]struct{}
+	scalarCandidate := false
 	if !isTemp && c.isLifecycleRC() {
+		if scalarCandidate, err = c.scalarAlterCopyEligible(qry, originRel); err != nil {
+			return err
+		}
+		if scalarCandidate {
+			sourceDatabaseID = originRel.GetDBID(c.proc.Ctx)
+			sourceLogicalID = plan2.SnapshotTableID(originRel.GetTableDef(c.proc.Ctx))
+		}
 		if preparationLockBaseline, err = c.retainedLockTableIDs(); err != nil {
 			return err
 		}
 	}
 
-	// 3. Create the temporary replica. Ignore parent back-reference publication;
-	// those relationships are reconciled after the source relation is replaced.
-	// Get logicalId from tableDef and pass it when creating the temporary table.
-	createTmpOpts := alterCopyCreateOptions(qry)
-	err = func() error {
-		originalCtx := c.proc.Ctx
-		baseCtx := originalCtx
-		if baseCtx == nil {
-			baseCtx = c.proc.GetTopContext()
-		}
-		replayCtx, err := plan2.WithAlterTableDDLReplay(baseCtx, dbName, sourceTableDef, qry.CopyTableDef)
-		if err != nil {
-			return err
-		}
-		c.proc.Ctx = replayCtx
-		defer func() { c.proc.Ctx = originalCtx }()
-		create := func() error { return c.runSqlWithOptions(qry.CreateTmpTableSql, createTmpOpts) }
-		if !isTemp && c.isLifecycleRC() {
-			return c.withDropLifecycle(replacementAdmission, create)
-		}
-		return create()
-	}()
-	if err != nil {
-		c.proc.Error(c.proc.Ctx, "Create copy table for alter table",
-			zap.String("databaseName", dbName),
-			zap.String("origin tableName", qry.GetTableDef().Name),
-			zap.String("copy tableName", qry.CopyTableDef.Name),
-			zap.String("CreateTmpTableSql", qry.CreateTmpTableSql),
-			zap.Error(err))
-		return err
-	}
-
-	if isTemp {
-		defer c.proc.GetSession().RemoveTempTable(dbName, qry.CopyTableDef.Name)
-	}
-
-	//4. obtain relation for new tables
+	var newRel engine.Relation
+	var copyReadTS types.TS
 	copyTblName := qry.CopyTableDef.Name
-	if isTemp {
-		copyTblName, err = resolveAlterTemporaryTable(c, dbName, qry.CopyTableDef)
+	replicaCreated := false
+	// Both generations use the same preparation, including index seeds and
+	// allocator reconciliation. Only publication owns the source replacement.
+	prepareReplica := func() error {
+		var err error
+		// 3. Create the temporary replica. Ignore parent back-reference publication;
+		// those relationships are reconciled after the source relation is replaced.
+		// Get logicalId from tableDef and pass it when creating the temporary table.
+		createTmpOpts := alterCopyCreateOptions(qry)
+		err = func() error {
+			originalCtx := c.proc.Ctx
+			baseCtx := originalCtx
+			if baseCtx == nil {
+				baseCtx = c.proc.GetTopContext()
+			}
+			// The live source refresh above returns stored catalog expressions,
+			// while the planned replacement already uses execution-owned repairs.
+			// Replay must compare the same binding era or an unchanged folded
+			// DEFAULT would be rebound under the ALTER session's settings.
+			replaySource := plan2.CloneTableDefForPlan(sourceTableDef, true)
+			bindCtx := &compilerContext{ctx: baseCtx, defaultDB: dbName, engine: c.e, proc: c.proc}
+			if err := plan2.MigrateLegacyFloatStringTableDef(bindCtx, replaySource); err != nil {
+				return err
+			}
+			if err := plan2.MigrateLegacyCatalogTableDef(baseCtx, c.proc, replaySource); err != nil {
+				return err
+			}
+			replayCtx, err := plan2.WithAlterTableDDLReplay(baseCtx, dbName, replaySource, qry.CopyTableDef)
+			if err != nil {
+				return err
+			}
+			c.proc.Ctx = replayCtx
+			defer func() { c.proc.Ctx = originalCtx }()
+			create := func() error {
+				run := func() error { return c.runSqlWithOptions(qry.CreateTmpTableSql, createTmpOpts) }
+				if scalarCandidate {
+					return c.withScalarAlterCopyCreate(dbName, qry.CopyTableDef, run)
+				}
+				return run()
+			}
+			if !isTemp && c.isLifecycleRC() {
+				if scalarCandidate && replacementAdmission.rootID == 0 {
+					// Initial private preparation has no lifecycle authority yet.
+					// Its actual CREATE is certified separately before effects.
+					return create()
+				}
+				return c.withDropLifecycle(replacementAdmission, create)
+			}
+			return create()
+		}()
+		if err != nil {
+			c.proc.Error(c.proc.Ctx, "Create copy table for alter table",
+				zap.String("databaseName", dbName),
+				zap.String("origin tableName", qry.GetTableDef().Name),
+				zap.String("copy tableName", qry.CopyTableDef.Name),
+				zap.String("CreateTmpTableSql", qry.CreateTmpTableSql),
+				zap.Error(err))
+			return err
+		}
+		replicaCreated = true
+
+		//4. obtain relation for new tables
+		if isTemp {
+			copyTblName, err = resolveAlterTemporaryTable(c, dbName, qry.CopyTableDef)
+			if err != nil {
+				return err
+			}
+			qry.Options.TargetTableName = copyTblName
+		}
+		newRel, err = dbSource.Relation(c.proc.Ctx, copyTblName, nil)
+		if err != nil {
+			c.proc.Error(c.proc.Ctx, "obtain new relation for copy table for alter table",
+				zap.String("databaseName", dbName),
+				zap.String("origin tableName", qry.GetTableDef().Name),
+				zap.String("copy table name", qry.CopyTableDef.Name),
+				zap.Error(err))
+			return err
+		}
+
+		//5. copy the original table data to the temporary replica table
+		alterCopyOpt, err := c.precheckAlterCopyPkDedup(dbName, tblName, qry)
+		if err != nil {
+			c.proc.Error(c.proc.Ctx, "precheck primary key for alter table copy",
+				zap.String("databaseName", dbName),
+				zap.String("origin tableName", qry.GetTableDef().Name),
+				zap.String("copy tableName", qry.CopyTableDef.Name),
+				zap.Error(err))
+			return err
+		}
+		replica := newRel.GetTableDef(c.proc.Ctx)
+		var copySnapshot *plan.Snapshot
+		if lineagePlan.enabled && lineagePlan.fixedCopyTS {
+			copySnapshot = &plan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: lineagePlan.cloneTS}}
+		}
+		partitions, sameLayout, err := c.resolveAlterCopyPartitions(dbName, dbSource, qry.TableDef, replica, copySnapshot)
 		if err != nil {
 			return err
 		}
-		qry.Options.TargetTableName = copyTblName
-	}
-	newRel, err := dbSource.Relation(c.proc.Ctx, copyTblName, nil)
-	if err != nil {
-		c.proc.Error(c.proc.Ctx, "obtain new relation for copy table for alter table",
-			zap.String("databaseName", dbName),
-			zap.String("origin tableName", qry.GetTableDef().Name),
-			zap.String("copy table name", qry.CopyTableDef.Name),
-			zap.Error(err))
-		return err
-	}
+		alterCopyOpt, err = alterCopyIndexOptions(
+			c.proc.Ctx, alterCopyOpt, qry.TableDef, replica, originRel.GetTableDef, partitions, sameLayout,
+		)
+		if err != nil {
+			return err
+		}
+		opt := alterCopyStatementOption(alterCopyOpt)
+		// The nested lock-free copy uses this transaction and does not open a
+		// new statement. Capture its snapshot before preparing each generation.
+		insertTmpDataSQL, readTS := alterCopySourceRead(qry.InsertTmpDataSql, lineagePlan, lineageTxnOp.SnapshotTS())
+		copyReadTS = readTS
+		err = func() error {
+			if !shouldEnableAlterCopyPipelineFlush(alterCopyOpt) {
+				return c.runSqlWithOptions(insertTmpDataSQL, opt)
+			}
 
-	//5. copy the original table data to the temporary replica table
-	alterCopyOpt, err := c.precheckAlterCopyPkDedup(dbName, tblName, qry)
-	if err != nil {
-		c.proc.Error(c.proc.Ctx, "precheck primary key for alter table copy",
-			zap.String("databaseName", dbName),
-			zap.String("origin tableName", qry.GetTableDef().Name),
-			zap.String("copy tableName", qry.CopyTableDef.Name),
-			zap.Error(err))
-		return err
-	}
-	opt := alterCopyStatementOption(alterCopyOpt)
-	insertTmpDataSQL := alterCopySQLAtLineageSnapshot(qry.InsertTmpDataSql, lineagePlan)
-	err = func() error {
-		if !shouldEnableAlterCopyPipelineFlush(alterCopyOpt) {
+			// Enable pipeline flush only when PK dedup can be skipped or was proven safe
+			// by the alter-copy precheck.
+			origCtx := c.proc.Ctx
+			restoreCtx := origCtx
+			if restoreCtx == nil {
+				restoreCtx = c.proc.GetTopContext()
+				if restoreCtx == nil {
+					restoreCtx = context.Background()
+				}
+			}
+			c.proc.Ctx = context.WithValue(restoreCtx, ioutil.PipelineFlushKey, true)
+			defer func() {
+				c.proc.Ctx = restoreCtx
+			}()
 			return c.runSqlWithOptions(insertTmpDataSQL, opt)
+		}()
+		if err != nil {
+			c.proc.Error(c.proc.Ctx, "insert data to copy table for alter table",
+				zap.String("databaseName", dbName),
+				zap.String("origin tableName", qry.GetTableDef().Name),
+				zap.String("copy tableName", qry.CopyTableDef.Name),
+				zap.String("InsertTmpDataSql", insertTmpDataSQL),
+				zap.Error(err))
+			return err
+		}
+		if err = func() error {
+			// Allocator reconciliation runs before the publication gate on the
+			// outer ALTER context, and its allocator UPDATE publishes offsets for
+			// the private replacement's own keys through a service executor. Mark
+			// the statement tree so that SQL inherits the private-preparation
+			// lock policy instead of arming catalog locks admission cannot
+			// certify as private.
+			originalCtx := c.proc.Ctx
+			c.proc.Ctx = context.WithValue(originalCtx, lockFreeStatementTree{}, true)
+			defer func() { c.proc.Ctx = originalCtx }()
+			return c.reconcileAlterCopyAutoIncrement(
+				dbName,
+				qry.TableDef,
+				qry.CopyTableDef,
+				newRel,
+				hasAlterAutoIncrementReset(qry.Actions),
+				cleanup,
+			)
+		}(); err != nil {
+			return err
 		}
 
-		// Enable pipeline flush only when PK dedup can be skipped or was proven safe
-		// by the alter-copy precheck.
-		origCtx := c.proc.Ctx
-		restoreCtx := origCtx
-		if restoreCtx == nil {
-			restoreCtx = c.proc.GetTopContext()
-			if restoreCtx == nil {
-				restoreCtx = context.Background()
+		// The parent holds index metadata and plugin seeds. Physical index
+		// rows belong to the corresponding replica partitions.
+		skip := alterCopyOpt.GetSkipIndexesCopy()
+		if err = cloneUnaffectedIndexes(c, dbName, skip, qry.AffectedCols, qry.TableDef, replica, copySnapshot); err != nil {
+			return err
+		}
+		for _, part := range partitions {
+			if err = cloneUnaffectedIndexes(c, dbName, skip, qry.AffectedCols, part.source, part.replica, copySnapshot); err != nil {
+				return err
+			}
+			for _, index := range part.replica.GetIndexes() {
+				if index.TableExist && !skip[index.IndexName] && catalog.IsMasterIndexAlgo(index.IndexAlgo) {
+					if err = c.populateMasterIndexTable(dbName, part.replica, index, executor.StatementOption{}.WithDisableLock()); err != nil {
+						return err
+					}
+				}
 			}
 		}
-		c.proc.Ctx = context.WithValue(restoreCtx, ioutil.PipelineFlushKey, true)
+		return nil
+	}
+	if isTemp {
 		defer func() {
-			c.proc.Ctx = restoreCtx
+			if replicaCreated {
+				c.proc.GetSession().RemoveTempTable(dbName, qry.CopyTableDef.Name)
+			}
 		}()
-		return c.runSqlWithOptions(insertTmpDataSQL, opt)
-	}()
-	if err != nil {
-		c.proc.Error(c.proc.Ctx, "insert data to copy table for alter table",
-			zap.String("databaseName", dbName),
-			zap.String("origin tableName", qry.GetTableDef().Name),
-			zap.String("copy tableName", qry.CopyTableDef.Name),
-			zap.String("InsertTmpDataSql", insertTmpDataSQL),
-			zap.Error(err))
+	}
+	if err = prepareReplica(); err != nil {
 		return err
 	}
-	if err = func() error {
-		// Allocator reconciliation runs before the publication gate on the
-		// outer ALTER context, and its allocator UPDATE publishes offsets for
-		// the private replacement's own keys through a service executor. Mark
-		// the statement tree so that SQL inherits the private-preparation
-		// lock policy instead of arming catalog locks admission cannot
-		// certify as private.
-		originalCtx := c.proc.Ctx
-		c.proc.Ctx = context.WithValue(originalCtx, lockFreeStatementTree{}, true)
-		defer func() { c.proc.Ctx = originalCtx }()
-		return c.reconcileAlterCopyAutoIncrement(
-			dbName,
-			qry.TableDef,
-			qry.CopyTableDef,
-			newRel,
-			hasAlterAutoIncrementReset(qry.Actions),
-			cleanup,
-		)
-	}(); err != nil {
-		return err
-	}
-
-	//6. copy on writing unaffected index table
-	if err = cloneUnaffectedIndexes(
-		c, dbName, qry.Options.SkipIndexesCopy, qry.AffectedCols, newRel, qry.TableDef, nil,
-	); err != nil {
-		return err
-	}
+	scopedCopy := false
+	var sourceAdmission dropLifecycleAdmission
 
 	if !isTemp {
 		var publicationRel engine.Relation
+		var publicationCopyTS int64
 		if c.isLifecycleRC() {
+			scopedWaitPolicy := lock.WaitPolicy_Wait
 			privatePreparationLockTables, err := c.privatePreparationLockTables(preparationLockBaseline)
 			if err != nil {
 				return err
 			}
-			dbSource, publicationRel, err = c.admitBroadTableLifecycleRC(
-				dbName, tblName, oldId, privatePreparationLockTables...,
-			)
+			if scalarCandidate {
+				dbSource, publicationRel, scopedCopy, scopedWaitPolicy, err = c.admitScalarAlterCopyRC(dbName, tblName, oldId, privatePreparationLockTables)
+				if err == nil && !scopedCopy {
+					// K discovered late protection. Retained C/G/D/K forces a
+					// nonwaiting G promotion; never restart physical preparation.
+					err = c.admitLifecycleRC(nil, true)
+				}
+			} else {
+				dbSource, publicationRel, err = c.admitBroadTableLifecycleRC(
+					dbName, tblName, oldId, privatePreparationLockTables...,
+				)
+			}
 			if err != nil {
 				return c.alterCopyPostPublicationRetryConflict(err)
+			}
+			if scalarCandidate {
+				// K and a successful G promotion each advance the frontier.
+				// Resolve again before deriving any replacement-name domain.
+				publicationRel, err = dbSource.Relation(c.proc.Ctx, tblName, nil)
+				if err != nil {
+					return c.alterCopyPostPublicationRetryConflict(err)
+				}
+				if publicationRel.GetTableID(c.proc.Ctx) != oldId || publicationRel.GetDBID(c.proc.Ctx) != sourceDatabaseID ||
+					plan2.SnapshotTableID(publicationRel.GetTableDef(c.proc.Ctx)) != sourceLogicalID ||
+					publicationRel.GetTableDef(c.proc.Ctx).GetVersion() != sourceDefVersion {
+					return c.alterCopyPostPublicationConflict("source definition changed during admission")
+				}
 			}
 			if plannedID := qry.TableDef.GetTblId(); plannedID != 0 && plannedID != oldId {
 				return c.alterCopyPostPublicationConflict("planned relation id changed")
@@ -1628,9 +1930,21 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 					added = append(added, fk)
 				}
 			}
-			replacementAdmission.createNames, err = c.admitReplacementNames(
-				dbName, tblName, qry.CopyTableDef.Name, originRel, added, lock.WaitPolicy_Wait,
-			)
+			if scopedCopy {
+				// The only admissible domain is fixed before any T acquisition.
+				replacementAdmission.createNames = map[plan2.FkReferKey]struct{}{
+					{Db: dbName, Tbl: tblName}: {}, {Db: dbName, Tbl: copyTblName}: {},
+				}
+				err = c.pinReplacementNames(replacementAdmission.createNames, scopedWaitPolicy)
+			} else {
+				policy := lock.WaitPolicy_Wait
+				if scalarCandidate {
+					policy = lock.WaitPolicy_FastFail
+				}
+				replacementAdmission.createNames, err = c.admitReplacementNames(
+					dbName, tblName, qry.CopyTableDef.Name, publicationRel, added, policy,
+				)
+			}
 			if err != nil {
 				return c.alterCopyPostPublicationRetryConflict(err)
 			}
@@ -1653,7 +1967,7 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 			// The source metadata lock excludes new current-source branch clones.
 			// Advance after lock acquisition so the postgate lineage probe sees a
 			// branch that committed just before the lock was granted.
-			if _, err = c.advanceAlterDataBranchLineageSnapshot(); err != nil {
+			if publicationCopyTS, err = c.advanceAlterDataBranchLineageSnapshot(); err != nil {
 				return c.alterCopyPostPublicationRetryConflict(err)
 			}
 		}
@@ -1661,31 +1975,81 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 		if err != nil {
 			return c.alterCopyPostPublicationRetryConflict(err)
 		}
-		if originRel.GetTableID(c.proc.Ctx) != oldId {
+		if originRel.GetTableID(c.proc.Ctx) != oldId || scopedCopy && (originRel.GetDBID(c.proc.Ctx) != sourceDatabaseID ||
+			plan2.SnapshotTableID(originRel.GetTableDef(c.proc.Ctx)) != sourceLogicalID) {
 			return c.alterCopyPostPublicationConflict("source relation was replaced")
-		}
-		if err = c.lockDataBranchLineageOwnerLifecycle(); err != nil {
-			return c.alterCopyPostPublicationRetryConflict(err)
 		}
 		if originRel.GetTableDef(c.proc.Ctx).GetVersion() != sourceDefVersion {
 			return c.alterCopyPostPublicationConflict("source definition changed")
 		}
+		if scopedCopy {
+			if err := c.validateScalarAlterCopyReplica(newRel, oldId, sourceDatabaseID, sourceLogicalID); err != nil {
+				return err
+			}
+			eligible, checkErr := c.scalarAlterCopyEligible(qry, originRel)
+			if checkErr != nil {
+				return c.alterCopyPostPublicationRetryConflict(checkErr)
+			}
+			privateShape, checkErr := scalarReplacementShape(c.proc.Ctx, newRel)
+			if checkErr != nil {
+				return checkErr
+			}
+			if !eligible || !privateShape || !scalarAlterCopyDefinition(newRel.GetTableDef(c.proc.Ctx)) {
+				// All lower keys are retained: admitLifecycleRC derives FastFail,
+				// and any newly discovered D/T names use FastFail too.
+				if err = c.admitLifecycleRC(nil, true); err != nil {
+					return c.alterCopyPostPublicationRetryConflict(err)
+				}
+				scopedCopy = false
+				originRel, err = dbSource.Relation(c.proc.Ctx, tblName, nil)
+				if err != nil {
+					return c.alterCopyPostPublicationRetryConflict(err)
+				}
+				if originRel.GetTableID(c.proc.Ctx) != oldId || originRel.GetTableDef(c.proc.Ctx).GetVersion() != sourceDefVersion {
+					return c.alterCopyPostPublicationConflict("source definition changed during promotion")
+				}
+				replacementAdmission.createNames, err = c.admitReplacementNames(
+					dbName, tblName, copyTblName, originRel, nil, lock.WaitPolicy_FastFail)
+				if err != nil {
+					return c.alterCopyPostPublicationRetryConflict(err)
+				}
+				if publicationCopyTS, err = c.advanceAlterDataBranchLineageSnapshot(); err != nil {
+					return c.alterCopyPostPublicationRetryConflict(err)
+				}
+			} else {
+				sourceAdmission = scalarAlterCopyReceipt(dbName, tblName, originRel, c.proc.Ctx)
+				sourceAdmission.createNames = replacementAdmission.createNames
+				replacementAdmission = sourceAdmission
+			}
+		}
+		if !scopedCopy {
+			if err = c.lockDataBranchLineageOwnerLifecycle(); err != nil {
+				return c.alterCopyPostPublicationRetryConflict(err)
+			}
+		}
 		sourceChanged, sourceChangedErr := c.alterCopySourceChangedSinceCopy(
-			originRel, lineagePlan.cloneTS,
+			originRel, copyReadTS,
 		)
 		if sourceChangedErr != nil {
 			return c.alterCopyPostPublicationRetryConflict(sourceChangedErr)
 		}
-		if sourceChanged {
+		if sourceChanged && !c.isLifecycleRC() {
 			return c.alterCopyPostPublicationConflict("source data changed")
 		}
+		// A stale replica (including a stale lineage edge discovered below)
+		// requires terminal cleanup if refresh or publication fails.
+		defer func() {
+			if sourceChanged && err != nil {
+				err = c.alterCopyStaleRefreshTerminatingError(err)
+			}
+		}()
 		sourceForeignKeys, sourceRefChildTbls, err = snapshotAlterCopyForeignKeyState(
 			c.proc.Ctx, originRel,
 		)
 		if err != nil {
 			return err
 		}
-		if !plan2.IsFkBannedDatabase(dbName) {
+		if !scopedCopy && !plan2.IsFkBannedDatabase(dbName) {
 			if err = checkAlterCopyForeignKeyColumns(
 				c, qry, originRel.CopyTableDef(c.proc.Ctx), sourceForeignKeys,
 				sourceRefChildTbls, oldId, dbName, tblName,
@@ -1693,33 +2057,91 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 				return err
 			}
 		}
-		publicationPlan, publicationErr := c.prepareAlterDataBranchLineage(
-			oldId, dbName, tblName, "ALTER",
-		)
-		if publicationErr != nil {
-			return publicationErr
-		}
-		if publicationPlan, err = c.completeAlterDataBranchLineagePlan(
-			publicationPlan, oldId, dbName, tblName,
-		); err != nil {
-			return err
+		publicationPlan := alterDataBranchLineagePlan{}
+		if !scopedCopy {
+			publicationPlan, err = c.prepareAlterDataBranchLineage(oldId, dbName, tblName, "ALTER")
+			if err != nil {
+				return err
+			}
+			if publicationPlan, err = c.completeAlterDataBranchLineagePlan(publicationPlan, oldId, dbName, tblName); err != nil {
+				return err
+			}
 		}
 		publicationPlan.cloneTS = lineagePlan.cloneTS
 		publicationPlan.fixedCopyTS = lineagePlan.fixedCopyTS
-		lineagePlan = publicationPlan
-		if err = validateAlterDataBranchLineageColumnReplacement(qry, lineagePlan); err != nil {
+		// A branch or historical owner can appear during the unlocked copy.
+		// Its edge must describe the same source data as the replica.
+		if validationTS := alterCopyValidationTS(copyReadTS, publicationPlan); !sourceChanged && validationTS != copyReadTS {
+			sourceChanged, err = c.alterCopySourceChangedSinceCopy(originRel, validationTS)
+			if err != nil {
+				return c.alterCopyPostPublicationRetryConflict(err)
+			}
+			if sourceChanged && !c.isLifecycleRC() {
+				return c.alterCopyPostPublicationConflict("source data changed after the lineage snapshot")
+			}
+		}
+		if err = validateAlterDataBranchLineageColumnReplacement(qry, publicationPlan); err != nil {
 			return err
+		}
+		if sourceChanged {
+			publicationPlan.cloneTS = publicationCopyTS
+			publicationPlan.fixedCopyTS = publicationPlan.enabled &&
+				shouldUseFixedAlterCopySnapshot(true, txnHasWorkspaceHistory)
+			if publicationPlan.enabled {
+				// Move the physical lineage cut past all commits visible at the
+				// locked frontier. This also covers copies that read workspace data.
+				publicationPlan.cloneTS, err = c.advanceAlterDataBranchLineageSnapshot()
+				if err != nil {
+					return err
+				}
+			}
+		}
+		lineagePlan = publicationPlan
+		if sourceChanged {
+			// G and all source locks are held. Retire the entire stale private
+			// generation and prepare once at the fresh frontier; never enter the
+			// generic RC retry loop with retained publication locks.
+			var authority []dropLifecycleAdmission
+			if scopedCopy {
+				authority = []dropLifecycleAdmission{scalarAlterCopyReceipt(dbName, copyTblName, newRel, c.proc.Ctx)}
+			}
+			if err := c.retireAlterCopyReplica(dbSource, dbName, copyTblName, newRel, oldId, cleanup, authority...); err != nil {
+				return err
+			}
+			sourceTableDef = originRel.CopyTableDef(c.proc.Ctx)
+			if err := prepareReplica(); err != nil {
+				return err
+			}
+			if scopedCopy {
+				if err := c.validateScalarAlterCopyReplica(newRel, oldId, sourceDatabaseID, sourceLogicalID); err != nil {
+					return err
+				}
+			}
+			current, err := dbSource.Relation(c.proc.Ctx, tblName, nil)
+			if err != nil {
+				return err
+			}
+			if current.GetTableID(c.proc.Ctx) != oldId || current.GetTableDef(c.proc.Ctx).GetVersion() != sourceDefVersion {
+				return c.alterCopyPostPublicationConflict("source definition changed during rebuild")
+			}
+			changed, err := c.alterCopySourceChangedSinceCopy(current, alterCopyValidationTS(copyReadTS, lineagePlan))
+			if err != nil {
+				return err
+			}
+			if changed {
+				return c.alterCopyPostPublicationConflict("source data changed during rebuild")
+			}
 		}
 	}
 
 	newId := newRel.GetTableID(c.proc.Ctx)
-	if err = c.preserveAlterDataBranchLineage(
-		lineagePlan, oldId, newId, dbName, tblName,
-	); err != nil {
-		return err
+	if !scopedCopy {
+		if err = c.preserveAlterDataBranchLineage(lineagePlan, oldId, newId, dbName, tblName); err != nil {
+			return err
+		}
 	}
 
-	if !isTemp && !plan2.IsFkBannedDatabase(qry.Database) {
+	if !scopedCopy && !isTemp && !plan2.IsFkBannedDatabase(qry.Database) {
 		// Apply ALTER actions to the source rows first, then make those rows
 		// follow the replacement relation. This preserves catalog-only forward
 		// references and avoids exposing a half-renamed self reference.
@@ -1727,6 +2149,13 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 			if err = c.runSql(sql); err != nil {
 				return err
 			}
+		}
+		// Keep each referencing child's stored ForeignKeyDef binding in step
+		// with the catalog rows updated above, in this same DDL transaction,
+		// so the durable constraint and the catalog binding commit together
+		// (review 5691776262).
+		if err = c.syncDurableForeignKeyIndexBindings(qry); err != nil {
+			return err
 		}
 		prepareFkSqls, _ := plan2.GetSqlForTransferAlterCopyFk(
 			qry.Database,
@@ -1742,22 +2171,28 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 
 	//6. drop original table.
 	// ISCP: That will also drop ISCP related jobs and pitr of the original table.
-	dropSql := fmt.Sprintf("drop table `%s`.`%s`", dbName, tblName)
+	// Internal SQL must quote identifiers: a legal db/table name may
+	// contain an embedded backtick (issue #30550).
+	dropSql := "drop table " + sqlquote.QualifiedIdent(dbName, tblName)
 	if isTemp {
 		dropSql = "drop temporary table " + sqlquote.QualifiedIdent(dbName, qry.TableDef.Name)
 	}
 	drop := func() error {
+		opts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish()
+		if scopedCopy {
+			opts = opts.WithSkipDataBranchReclaim()
+		}
 		return c.runSqlWithOptions(
 			dropSql,
 			// ALTER TABLE COPY replaces the source table internally. It is not a
 			// user-visible DROP TABLE, so keep table-level publications unchanged.
-			executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish(),
+			opts,
 		)
 	}
 	if !isTemp && c.isLifecycleRC() {
-		// G-X and the source table lock are already held. The synchronous
-		// internal DROP must not reacquire C after G or advance its snapshot.
-		err = c.withDropLifecycle(dropLifecycleAdmission{}, drop)
+		// Broad G-X or certified scoped G-S and the source lock are held.
+		// The synchronous DROP must not reacquire C or advance its snapshot.
+		err = c.withDropLifecycle(sourceAdmission, drop)
 	} else {
 		err = drop()
 	}
@@ -1796,7 +2231,7 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 		c.proc.GetSession().AddTempTable(dbName, qry.TableDef.Name, tblName)
 	}
 
-	if !isTemp && !plan2.IsFkBannedDatabase(qry.Database) {
+	if !scopedCopy && !isTemp && !plan2.IsFkBannedDatabase(qry.Database) {
 		_, finalizeFkSqls := plan2.GetSqlForTransferAlterCopyFk(
 			qry.Database,
 			qry.TableDef.Name,
@@ -1961,28 +2396,21 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 			zap.Error(err))
 		return err
 	}
-	addedForeignKeys, err := collectAlterCopyAddedForeignKeys(
-		c.proc.Ctx, qry, newTableDef,
-	)
-	if err != nil {
-		return err
-	}
+	if !scopedCopy {
+		addedForeignKeys, err := collectAlterCopyAddedForeignKeys(
+			c.proc.Ctx, qry, newTableDef,
+		)
+		if err != nil {
+			return err
+		}
 
-	if err = applyAlterCopyForeignKeyState(
-		c,
-		newRel,
-		sourceForeignKeys,
-		addedForeignKeys,
-		sourceRefChildTbls,
-		qry.ChangeTblColIdMap,
-		originRel.GetTableID(c.proc.Ctx),
-		newRel.GetTableID(c.proc.Ctx),
-	); err != nil {
-		c.proc.Error(c.proc.Ctx, "restore and reconcile foreign keys for alter table copy",
-			zap.String("origin tableName", qry.GetTableDef().Name),
-			zap.String("copy table name", qry.CopyTableDef.Name),
-			zap.Error(err))
-		return err
+		if err = c.finalizeAlterCopyForeignKeyState(
+			qry, originRel, newRel,
+			sourceForeignKeys, addedForeignKeys, sourceRefChildTbls,
+			isTemp,
+		); err != nil {
+			return err
+		}
 	}
 
 	// update merge settings in mo_catalog.mo_merge_settings
@@ -2445,14 +2873,24 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 				return err
 			}
 
-			st, _ := parsers.ParseOne(
+			st, err := parsers.ParseOne(
 				c.proc.Ctx,
 				dialect.MYSQL,
 				qry.RawSQL,
 				c.getLower(),
 			)
+			if err != nil {
+				// Propagate the original parse error instead of dropping
+				// it and asserting the statement type downstream.
+				return err
+			}
+			alterPartitionStmt, ok := st.(*tree.AlterTable)
+			if !ok {
+				return moerr.NewParseError(c.proc.Ctx,
+					fmt.Sprintf("not an ALTER TABLE statement: %s", qry.RawSQL))
+			}
 			return c.alterPartitionTables(
-				st.(*tree.AlterTable),
+				alterPartitionStmt,
 				metadata.Partitions,
 				hasAlterAutoIncrementReset(qry.Actions),
 				cleanup,
@@ -2591,6 +3029,11 @@ func (s *Scope) doAlterTable(c *Compile, cleanup *alterAutoIncrementResetCleanup
 			if err != nil {
 				return err
 			}
+		}
+		// Same-transaction durable alignment of every referencing child's
+		// stored binding (review 5691776262).
+		if err = c.syncDurableForeignKeyIndexBindings(qry); err != nil {
+			return err
 		}
 	}
 	databaseName := qry.Database
@@ -2816,6 +3259,58 @@ func checkAlterCopyForeignKeyColumnsForKeys(
 					ctx, columnName, foreignKey.Name, referencingTable,
 				)
 			}
+		}
+	}
+	return nil
+}
+
+// finalizeAlterCopyForeignKeyState runs a COPY statement's post-publication
+// foreign-key reconciliation as one production boundary: first the
+// snapshot-authoritative state restore onto the published replacement, then
+// the same-transaction durable alignment of the replacement's own
+// (self-referencing) stored binding with the mo_foreign_keys rows this
+// statement updated. One error return covers both steps, so the DDL
+// transaction rolls the catalog rebinding and the durable repair back
+// together instead of publishing half of the change (review 5695003826).
+func (c *Compile) finalizeAlterCopyForeignKeyState(
+	qry *plan.AlterTable,
+	originRel engine.Relation,
+	newRel engine.Relation,
+	sourceForeignKeys []*plan.ForeignKeyDef,
+	addedForeignKeys []*plan.ForeignKeyDef,
+	sourceRefChildTbls []uint64,
+	isTemp bool,
+) error {
+	if err := applyAlterCopyForeignKeyState(
+		c,
+		newRel,
+		sourceForeignKeys,
+		addedForeignKeys,
+		sourceRefChildTbls,
+		qry.ChangeTblColIdMap,
+		originRel.GetTableID(c.proc.Ctx),
+		newRel.GetTableID(c.proc.Ctx),
+	); err != nil {
+		c.proc.Error(c.proc.Ctx, "restore and reconcile foreign keys for alter table copy",
+			zap.String("origin tableName", qry.GetTableDef().Name),
+			zap.String("copy table name", qry.CopyTableDef.Name),
+			zap.Error(err))
+		return err
+	}
+	// The restore above republished the pre-transition snapshot, whose
+	// self-referencing binding still names the removed key. Align the
+	// published relation's stored ForeignKeyDef with the mo_foreign_keys
+	// rows this statement updated (those rows were already renamed back to
+	// the original table name), in the same DDL transaction: the catalog
+	// rebind and the durable constraint commit together immediately,
+	// without waiting for any later re-materialization (review 5695003826).
+	if !isTemp && !plan2.IsFkBannedDatabase(qry.Database) && len(qry.GetUpdateFkSqls()) > 0 {
+		if err := c.syncChildDurableForeignKeyIndexBinding(newRel.GetTableID(c.proc.Ctx)); err != nil {
+			c.proc.Error(c.proc.Ctx, "align self-referencing durable fk binding for alter table copy",
+				zap.String("origin tableName", qry.GetTableDef().Name),
+				zap.String("copy table name", qry.CopyTableDef.Name),
+				zap.Error(err))
+			return err
 		}
 	}
 	return nil
@@ -3194,10 +3689,12 @@ func cloneUnaffectedIndexes(
 	dbName string,
 	skipIndexesCopy map[string]bool,
 	affectedCols []string,
-	newRel engine.Relation,
-	oriTblDef *plan.TableDef,
+	oriTblDef, newTblDef *plan.TableDef,
 	cloneSnapshot *plan.Snapshot,
 ) (err error) {
+	if len(skipIndexesCopy) == 0 {
+		return nil
+	}
 
 	type IndexTypeInfo struct {
 		IndexTableName string
@@ -3216,8 +3713,6 @@ func cloneUnaffectedIndexes(
 
 		oriIdxTblDef *plan.TableDef
 		oriIdxObjRef *plan.ObjectRef
-
-		newTblDef = newRel.GetTableDef(c.proc.Ctx)
 
 		oriIdxColNameToTblName = make(map[string]*IndexTableInfo)
 		newIdxColNameToTblName = make(map[string]*IndexTableInfo)
@@ -3240,21 +3735,8 @@ func cloneUnaffectedIndexes(
 
 	for _, idxTbl := range oriTblDef.Indexes {
 
-		// NOTE: The index name of regular, maste, unqiue index is same as affected column name.
-		// SkipIndexesCopy means UnaffectedIndexes[string][bool].
-		// Affected indexes are processed in bind_insert when SkipIndexesCopy = false (UnaffectedIndexes = false)
-		// Unaffected indexes is cloned here.
-		//
-		// 1. If affectedPk == true, SkipIndexesCopy[indexname] always false (empty) and nothing being cloned. All indexes are affected.
-		// 2. If affectedPK == false, SkipIndexesCopy[indexname] will set to true when index is affected with affected column.
-		// The condition is (indexname NOT IN affected_columns) wil set SkipIndexesCopy to true (UnAffectedIndexes == true)
-		//
-		// NOTE for Fulltext/HNSW/Ivfflat Index:
-		// However, fulltext/hnsw/ivfflat index name is user-defined which is not related to column name so
-		// SkipIndexesCopy will always be true in these cases (UnAffectedIndex==true).
-		// Even SkipIndexesCopy is true, it does not mean it is really unaffected Index for fulltext/hnsw/ivfflat index.
-		// check the plan-carried affected index name, Parts, and included columns to determine affected or not.
-		// If unaffected index, try clone.  Otherwise, re-build the index
+		// The copy INSERT skipped these index tables. Plugin indexes also
+		// consult their own rebuild policy below.
 		if !skipIndexesCopy[idxTbl.IndexName] {
 			// This index is affected index, skip it
 			continue
@@ -3386,7 +3868,9 @@ func cloneUnaffectedIndexes(
 			// clone copies source rows on top of the seed.
 			if cloneBehavior.ContainsDelete(oriIdxTblName.AlgoTableType) {
 				// delete all content but avoid truncate table with WHERE TRUE
-				sql := fmt.Sprintf("DELETE FROM `%s`.`%s` WHERE TRUE", dbName, newIdxTblName.IndexTableName)
+				// Escape identifiers here too: the db name may legally
+				// contain a backtick (same class as issue #30550).
+				sql := fmt.Sprintf("DELETE FROM %s WHERE TRUE", sqlquote.QualifiedIdent(dbName, newIdxTblName.IndexTableName))
 				if err := c.runSqlWithOptions(
 					sql,
 					executor.StatementOption{}.WithDisableLock(),
@@ -3404,7 +3888,7 @@ func cloneUnaffectedIndexes(
 			}
 
 			logutil.Infof("cloneUnaffectedIndex: clone %v -> %v\n", oriIdxTblName, newIdxTblName)
-			oriIdxObjRef, oriIdxTblDef, err = cctx.Resolve(dbName, oriIdxTblName.IndexTableName, cloneSnapshot)
+			oriIdxObjRef, oriIdxTblDef, err = cctx.Resolve(dbName, oriIdxTblName.IndexTableName, cloneSnapshot, nil)
 			if err != nil {
 				return err
 			}
@@ -3439,8 +3923,75 @@ func cloneUnaffectedIndexes(
 
 		}
 	}
-
 	return nil
+}
+
+type alterCopyPartition struct {
+	source, replica *plan.TableDef
+}
+
+// resolveAlterCopyPartitions retains the same source and replica members for
+// clone eligibility and index population within this preparation attempt.
+func (c *Compile) resolveAlterCopyPartitions(
+	dbName string,
+	replicaDB engine.Database,
+	source, replica *plan.TableDef,
+	snapshot *plan.Snapshot,
+) ([]alterCopyPartition, bool, error) {
+	ps := c.proc.GetPartitionService()
+	if !ps.Enabled() || !features.IsPartitioned(source.GetFeatureFlag()) {
+		return nil, true, nil
+	}
+	ctx := c.proc.Ctx
+	txn := c.proc.GetTxnOperator()
+	sourceTxn := txn
+	sourceDB := replicaDB
+	if snapshot != nil {
+		sourceTxn = txn.CloneSnapshotOp(*snapshot.TS)
+		var err error
+		sourceDB, err = c.e.Database(ctx, dbName, sourceTxn)
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	old, err := ps.GetPartitionMetadata(ctx, source.GetTblId(), sourceTxn)
+	if err != nil {
+		return nil, false, err
+	}
+	newLayout, err := ps.GetPartitionMetadata(ctx, replica.GetTblId(), txn)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(old.Partitions) == 0 || len(old.Partitions) != len(newLayout.Partitions) {
+		return nil, false, moerr.NewInternalError(ctx, "ALTER COPY index partition domain changed")
+	}
+	targets := make(map[string]partition.Partition, len(newLayout.Partitions))
+	for _, part := range newLayout.Partitions {
+		targets[part.Name] = part
+	}
+	sameLayout := old.Method == newLayout.Method && old.Description == newLayout.Description &&
+		slices.Equal(old.Columns, newLayout.Columns)
+	pairs := make([]alterCopyPartition, 0, len(old.Partitions))
+	for _, part := range old.Partitions {
+		destination, ok := targets[part.Name]
+		if !ok || part.Position != destination.Position {
+			return nil, false, moerr.NewInternalError(ctx, "ALTER COPY index partition identity changed")
+		}
+		sameLayout = sameLayout && part.ExprStr == destination.ExprStr
+		src, err := sourceDB.Relation(ctx, part.PartitionTableName, nil)
+		if err != nil {
+			return nil, false, err
+		}
+		dst, err := replicaDB.Relation(ctx, destination.PartitionTableName, nil)
+		if err != nil {
+			return nil, false, err
+		}
+		if src.GetTableID(ctx) != part.PartitionID || dst.GetTableID(ctx) != destination.PartitionID {
+			return nil, false, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+		}
+		pairs = append(pairs, alterCopyPartition{source: src.GetTableDef(ctx), replica: dst.GetTableDef(ctx)})
+	}
+	return pairs, sameLayout, nil
 }
 
 // resolveAlterTemporaryTable never falls through to a permanent table when a

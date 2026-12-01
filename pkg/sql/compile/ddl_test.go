@@ -37,7 +37,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
-	"github.com/matrixorigin/matrixone/pkg/common/buffer"
+	"github.com/matrixorigin/matrixone/pkg/cdc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
@@ -58,7 +58,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	planfunction "github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
-	"github.com/matrixorigin/matrixone/pkg/txn/clock"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	hnswruntime "github.com/matrixorigin/matrixone/pkg/vectorindex/hnsw/plugin/runtime"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -167,28 +166,6 @@ func installDDLLineageLifecycleTestExecutor(t *testing.T, proc *process.Process)
 			rt.CompareAndDeleteGlobalVariables(moruntime.InternalSQLExecutor, exec)
 		}
 	})
-}
-
-func TestRequireCheckRenameProtocol(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	c := &Compile{proc: proc}
-	rt := moruntime.ServiceRuntime(proc.GetService())
-	original, hadOriginal := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	defer func() {
-		if hadOriginal {
-			rt.SetGlobalVariables(moruntime.MOProtocolVersion, original)
-		} else {
-			rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCLatestVersion)
-		}
-	}()
-
-	checks := []*plan2.CheckDef{{OriginSql: "`renamed_col` > 0"}}
-	rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion14)
-	require.ErrorContains(t, c.requireCheckRenameProtocol(checks), "protocol version 15")
-	require.NoError(t, c.requireCheckRenameProtocol(nil))
-
-	rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion15)
-	require.NoError(t, c.requireCheckRenameProtocol(checks))
 }
 
 func TestValidateAlterForeignKeyNameActionsUsesSequentialState(t *testing.T) {
@@ -308,7 +285,6 @@ func TestAlterTableInplaceUpdatesVisibilityForAllLogicalIndexParts(t *testing.T)
 			}}}}
 
 			proc := testutil.NewProcess(t)
-			proc.Base.SessionInfo.Buf = buffer.New()
 			ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
 			proc.Ctx = ctx
 			proc.ReplaceTopCtx(ctx)
@@ -767,7 +743,6 @@ func TestCompileRunRetriesCreateDatabaseAtCatalogLockBoundary(t *testing.T) {
 
 			ctx := defines.AttachAccountId(context.Background(), sysAccountId)
 			proc := testutil.NewProcess(t)
-			proc.GetSessionInfo().Buf = buffer.New()
 			proc.Ctx = ctx
 			proc.ReplaceTopCtx(ctx)
 			txnClient, txnOp := newTestTxnClientAndOpWithIsolation(ctrl, txn.TxnIsolation_RC)
@@ -789,7 +764,6 @@ func TestCompileRunRetriesCreateDatabaseAtCatalogLockBoundary(t *testing.T) {
 			require.Equal(t, tc.wantAffected, result.AffectRows)
 			require.Equal(t, tc.wantEvents, events)
 			c.Release()
-			proc.GetSessionInfo().Buf.Free()
 		})
 	}
 
@@ -812,7 +786,6 @@ func TestCompileRunRetriesCreateDatabaseAtCatalogLockBoundary(t *testing.T) {
 
 		ctx := defines.AttachAccountId(context.Background(), sysAccountId)
 		proc := testutil.NewProcess(t)
-		proc.GetSessionInfo().Buf = buffer.New()
 		proc.Ctx = ctx
 		proc.ReplaceTopCtx(ctx)
 		txnClient, txnOp := newTestTxnClientAndOpWithIsolation(ctrl, txn.TxnIsolation_RC)
@@ -831,7 +804,6 @@ func TestCompileRunRetriesCreateDatabaseAtCatalogLockBoundary(t *testing.T) {
 		require.ErrorIs(t, err, lockErr)
 		require.Zero(t, c.retryTimes)
 		c.Release()
-		proc.GetSessionInfo().Buf.Free()
 	})
 }
 
@@ -839,7 +811,6 @@ func TestTableScopedDDLDatabaseEOBMapsToNoSuchTable(t *testing.T) {
 	newCompileWithStubEngine := func(t *testing.T, eng *stubEngine, sql string) *Compile {
 		t.Helper()
 		proc := testutil.NewProcess(t)
-		proc.Base.SessionInfo.Buf = buffer.New()
 		proc.Ctx = defines.AttachAccountId(context.Background(), sysAccountId)
 		ctrl := gomock.NewController(t)
 		txnOp := mock_frontend.NewMockTxnOperator(ctrl)
@@ -994,7 +965,6 @@ func TestCreateIndexLockProtocol(t *testing.T) {
 	newCompile := func(t *testing.T, eng *stubEngine) *Compile {
 		t.Helper()
 		proc := testutil.NewProcess(t)
-		proc.Base.SessionInfo.Buf = buffer.New()
 		proc.Ctx = defines.AttachAccountId(context.Background(), sysAccountId)
 		return NewCompile("test", "db1", "create index idx_a on t1(a)", "", "", eng, proc, nil, false, nil, time.Now())
 	}
@@ -1060,45 +1030,6 @@ func TestCreateIndexLockProtocol(t *testing.T) {
 		err := newScope().CreateIndex(newCompile(t, eng))
 		require.ErrorIs(t, err, stop)
 	})
-}
-
-func TestAdvanceCreateIndexSnapshotUsesRollingUpgradeFence(t *testing.T) {
-	const service = "create-index-legacy-logtail-fence"
-	frontier := timestamp.Timestamp{PhysicalTime: 125, LogicalTime: 3}
-
-	rt := moruntime.NewRuntime(
-		metadata.ServiceType_CN,
-		service,
-		nil,
-		moruntime.WithClock(clock.NewHLCClock(func() int64 { return 100 }, 20*time.Nanosecond)),
-	)
-	moruntime.SetupServiceBasedRuntime(service, rt)
-	rt.SetGlobalVariables(moruntime.MOProtocolVersion, defines.MORPCVersion38)
-
-	ctrl := gomock.NewController(t)
-	lockService := mock_lock.NewMockLockService(ctrl)
-	lockService.EXPECT().GetConfig().Return(lockservice.Config{ServiceID: service}).AnyTimes()
-	txnClient := mock_frontend.NewMockTxnClient(ctrl)
-	txnClient.EXPECT().WaitLogTailAppliedAt(
-		gomock.Any(),
-		timestamp.Timestamp{PhysicalTime: 121},
-	).Return(frontier, nil)
-	workspace := mock_frontend.NewMockWorkspace(ctrl)
-	workspace.EXPECT().AdvanceSnapshot(gomock.Any(), frontier).Return(nil)
-	txnOp := mock_frontend.NewMockTxnOperator(ctrl)
-	txnOp.EXPECT().Txn().Return(txn.TxnMeta{
-		Mode:      txn.TxnMode_Pessimistic,
-		Isolation: txn.TxnIsolation_RC,
-	}).AnyTimes()
-	txnOp.EXPECT().GetWorkspace().Return(workspace)
-	txnOp.EXPECT().SnapshotTS().Return(frontier.Next())
-
-	proc := testutil.NewProcess(t)
-	proc.Base.LockService = lockService
-	proc.Base.TxnClient = txnClient
-	proc.Base.TxnOperator = txnOp
-
-	require.NoError(t, (&Compile{proc: proc}).advanceIndexDDLSnapshot())
 }
 
 type testCreateIndexLogtailBarrier struct {
@@ -1396,7 +1327,6 @@ func TestScope_CreateTable(t *testing.T) {
 
 	convey.Convey("create table FaultTolerance1", t, func() {
 		proc := testutil.NewProcess(t)
-		proc.Base.SessionInfo.Buf = buffer.New()
 		proc.Ctx = defines.AttachAccountId(context.Background(), sysAccountId)
 
 		eng := newStubEngine()
@@ -1410,7 +1340,6 @@ func TestScope_CreateTable(t *testing.T) {
 
 	convey.Convey("create table FaultTolerance2", t, func() {
 		proc := testutil.NewProcess(t)
-		proc.Base.SessionInfo.Buf = buffer.New()
 		proc.Ctx = defines.AttachAccountId(context.Background(), sysAccountId)
 
 		eng := newStubEngine()
@@ -1425,7 +1354,6 @@ func TestScope_CreateTable(t *testing.T) {
 
 	convey.Convey("create table FaultTolerance3", t, func() {
 		proc := testutil.NewProcess(t)
-		proc.Base.SessionInfo.Buf = buffer.New()
 		proc.Ctx = defines.AttachAccountId(context.Background(), sysAccountId)
 
 		eng := newStubEngine()
@@ -1442,7 +1370,6 @@ func TestScope_CreateTable(t *testing.T) {
 
 	convey.Convey("create table FaultTolerance4", t, func() {
 		proc := testutil.NewProcess(t)
-		proc.Base.SessionInfo.Buf = buffer.New()
 		proc.Ctx = defines.AttachAccountId(context.Background(), sysAccountId)
 
 		eng := newStubEngine()
@@ -1464,7 +1391,6 @@ func TestScope_CreateTable(t *testing.T) {
 
 	convey.Convey("create table FaultTolerance5", t, func() {
 		proc := testutil.NewProcess(t)
-		proc.Base.SessionInfo.Buf = buffer.New()
 		proc.Ctx = defines.AttachAccountId(context.Background(), sysAccountId)
 
 		eng := newStubEngine()
@@ -1488,7 +1414,6 @@ func TestScope_CreateTable(t *testing.T) {
 
 	convey.Convey("create table FaultTolerance10", t, func() {
 		proc := testutil.NewProcess(t)
-		proc.Base.SessionInfo.Buf = buffer.New()
 		proc.Ctx = defines.AttachAccountId(context.Background(), sysAccountId)
 
 		eng := newStubEngine()
@@ -1556,16 +1481,16 @@ type trackingTempTableSession struct {
 }
 
 func (s *trackingTempTableSession) GetTempTable(dbName, alias string) (string, bool) {
-	realName, ok := s.tables[dbName+"."+alias]
+	realName, ok := s.tables[defines.TempTableAliasKey(dbName, alias)]
 	return realName, ok
 }
 
 func (s *trackingTempTableSession) AddTempTable(dbName, alias, realName string) {
-	s.tables[dbName+"."+alias] = realName
+	s.tables[defines.TempTableAliasKey(dbName, alias)] = realName
 }
 
 func (s *trackingTempTableSession) RemoveTempTable(dbName, alias string) {
-	delete(s.tables, dbName+"."+alias)
+	delete(s.tables, defines.TempTableAliasKey(dbName, alias))
 }
 
 func (s *trackingTempTableSession) RemoveTempTableByRealName(string) {}
@@ -1667,8 +1592,10 @@ func TestScopeRestoreTemporaryCloneValidatesPhysicalDestination(t *testing.T) {
 			test.setup(proc, eng)
 			c := NewCompile("test", "test", "create temporary table temporary_table clone src", "", "", eng, proc, nil, false, nil, time.Now())
 
+			originalCtx := proc.Ctx
 			err := (&Scope{}).RestoreTable(c, newClonePlan())
 			require.ErrorContains(t, err, test.wantErr)
+			require.Same(t, originalCtx, proc.Ctx, "failed restore must not retain the borrowed session context")
 		})
 	}
 }
@@ -1786,7 +1713,6 @@ func TestScope_CreateView(t *testing.T) {
 		defer ctrl.Finish()
 
 		proc := testutil.NewProcess(t)
-		proc.Base.SessionInfo.Buf = buffer.New()
 
 		ctx := defines.AttachAccountId(context.Background(), sysAccountId)
 		proc.Ctx = defines.AttachAccountId(context.Background(), sysAccountId)
@@ -1815,7 +1741,6 @@ func TestScope_CreateView(t *testing.T) {
 		defer ctrl.Finish()
 
 		proc := testutil.NewProcess(t)
-		proc.Base.SessionInfo.Buf = buffer.New()
 
 		ctx := context.Background()
 		proc.Ctx = context.Background()
@@ -1886,7 +1811,6 @@ func TestScope_CreateTableIfNotExistsAsSelectWhenTableExists(t *testing.T) {
 	}
 
 	proc := testutil.NewProcess(t)
-	proc.Base.SessionInfo.Buf = buffer.New()
 	proc.Ctx = defines.AttachAccountId(context.Background(), sysAccountId)
 
 	eng := newStubEngine()
@@ -2031,7 +1955,6 @@ func TestAlterTableInplaceDropIndexUsesParentOwnedDelete(t *testing.T) {
 	unexpectedSQL := make(chan string, 1)
 
 	proc := testutil.NewProcess(t)
-	proc.Base.SessionInfo.Buf = buffer.New()
 	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
 	proc.Ctx = ctx
 	proc.ReplaceTopCtx(ctx)
@@ -2123,7 +2046,6 @@ func TestDropSequenceCleansLogicalObjectPrivileges(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	proc.Ctx = ctx
 	proc.ReplaceTopCtx(ctx)
-	proc.Base.SessionInfo.Buf = buffer.New()
 	var sqls []string
 	moruntime.ServiceRuntime(proc.GetService()).SetGlobalVariables(
 		moruntime.InternalSQLExecutor,
@@ -2157,6 +2079,70 @@ func TestDropSequenceCleansLogicalObjectPrivileges(t *testing.T) {
 	require.False(t, exists)
 }
 
+func TestCreateOrReplaceViewPreservesIdentity(t *testing.T) {
+	createErr := errors.New("stop after create context is captured")
+	deleteErr := errors.New("delete failed")
+	lockErr := errors.New("lock failed")
+	for _, tc := range []struct {
+		name                           string
+		absent, baseTable, ifNotExists bool
+		logicalID                      uint64
+		deleteErr, lockErr             error
+		wantErr                        error
+		wantIdentity                   uint64
+		wantCreate, wantRetained       bool
+	}{
+		{name: "view", logicalID: 77, wantErr: createErr, wantIdentity: 77, wantCreate: true},
+		{name: "legacy view", wantErr: createErr, wantIdentity: 101, wantCreate: true},
+		{name: "absent view gets new identity", absent: true, wantErr: createErr, wantCreate: true},
+		{name: "if not exists retains view", ifNotExists: true, logicalID: 77, wantRetained: true},
+		{name: "base table cannot be replaced", baseTable: true, wantRetained: true},
+		{name: "delete failure stops create", deleteErr: deleteErr, wantErr: deleteErr, wantRetained: true},
+		{name: "lock failure stops delete", lockErr: lockErr, wantErr: lockErr, wantRetained: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eng := newStubEngine()
+			db := newStubDatabase("db")
+			db.createErr, db.deleteErr = createErr, tc.deleteErr
+			old := &stubRelation{name: "v", tableID: 101, tableDef: &plan2.TableDef{TblId: 101, LogicalId: tc.logicalID}}
+			if !tc.baseTable {
+				old.tableDef.ViewSql = &plan2.ViewDef{}
+			}
+			if !tc.absent {
+				db.rels["v"] = old
+			}
+			eng.dbs["db"] = db
+			stubs := gostub.New()
+			defer stubs.Reset()
+			stubs.Stub(&lockMoDatabase, func(*Compile, string, lock.LockMode) error { return nil })
+			stubs.Stub(&lockMoTable, func(*Compile, string, string, lock.LockMode) error { return tc.lockErr })
+			proc := testutil.NewProcess(t)
+			proc.Ctx = defines.AttachAccountId(context.Background(), sysAccountId)
+			c := NewCompile("test", "db", "create or replace view v as select 1", "", "", eng, proc, nil, false, nil, time.Now())
+			s := &Scope{Proc: proc, Plan: &plan2.Plan{Plan: &plan2.Plan_Ddl{Ddl: &plan2.DataDefinition{
+				Definition: &plan2.DataDefinition_CreateView{CreateView: &plan2.CreateView{
+					Replace: true, IfNotExists: tc.ifNotExists, Database: "db", TableDef: &plan2.TableDef{Name: "v"},
+				}},
+			}}}}
+			err := s.CreateView(c)
+			if tc.baseTable {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrTableAlreadyExists), "%v", err)
+			} else {
+				require.ErrorIs(t, err, tc.wantErr)
+			}
+			if tc.wantCreate {
+				require.NotNil(t, db.createCtx)
+				identity, _ := db.createCtx.Value(defines.LogicalIdKey{}).(uint64)
+				require.Equal(t, tc.wantIdentity, identity)
+			} else {
+				require.Nil(t, db.createCtx)
+			}
+			_, retained := db.rels["v"]
+			require.Equal(t, tc.wantRetained, retained)
+		})
+	}
+}
+
 func TestAlterViewPreservesLogicalID(t *testing.T) {
 	eng := newStubEngine()
 	db := newStubDatabase("db")
@@ -2177,7 +2163,6 @@ func TestAlterViewPreservesLogicalID(t *testing.T) {
 	}}}}
 
 	proc := testutil.NewProcess(t)
-	proc.Base.SessionInfo.Buf = buffer.New()
 	proc.Ctx = defines.AttachAccountId(context.Background(), sysAccountId)
 	c := NewCompile("test", "db", "alter view v as select 1", "", "", eng, proc, nil, false, nil, time.Now())
 	err := s.AlterView(c)
@@ -2214,7 +2199,6 @@ func TestAlterViewUsesPlanDatabase(t *testing.T) {
 	}}}}
 
 	proc := testutil.NewProcess(t)
-	proc.Base.SessionInfo.Buf = buffer.New()
 	proc.Ctx = defines.AttachAccountId(context.Background(), sysAccountId)
 	c := NewCompile("test", "current_db", "alter view target_db.v as select 1", "", "", eng, proc, nil, false, nil, time.Now())
 	err := s.AlterView(c)
@@ -2253,7 +2237,6 @@ func TestAlterViewEmptyDatabaseFallsBackToSession(t *testing.T) {
 	}}}}
 
 	proc := testutil.NewProcess(t)
-	proc.Base.SessionInfo.Buf = buffer.New()
 	proc.Ctx = defines.AttachAccountId(context.Background(), sysAccountId)
 	c := NewCompile("test", "current_db", "alter view v as select 1", "", "", eng, proc, nil, false, nil, time.Now())
 	err := s.AlterView(c)
@@ -2573,7 +2556,6 @@ func TestDoLockTableForSnapshotRefresh(t *testing.T) {
 func TestAlterTableAddForeignKeyLocksDistinctParentData(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	proc := testutil.NewProcess(t)
-	proc.Base.SessionInfo.Buf = buffer.New()
 	txnClient, txnOp := newTestTxnClientAndOpWithPessimistic(ctrl)
 	proc.Base.TxnClient = txnClient
 	proc.Base.TxnOperator = txnOp
@@ -2700,7 +2682,6 @@ func TestScope_Database(t *testing.T) {
 		defer ctrl.Finish()
 
 		proc := testutil.NewProcess(t)
-		proc.Base.SessionInfo.Buf = buffer.New()
 
 		proc.Ctx = context.Background()
 		txnCli, txnOp := newTestTxnClientAndOp(ctrl)
@@ -2839,8 +2820,8 @@ func TestCheckSysMoCatalogPitrResult(t *testing.T) {
 	})
 
 	t.Run("insert needed", func(t *testing.T) {
-		v1 := vector.NewVec(types.T_uint64.ToType())
-		v2 := vector.NewVec(types.T_varchar.ToType())
+		v1 := vector.NewVec(types.T_uint64.ToType(), mp)
+		v2 := vector.NewVec(types.T_varchar.ToType(), mp)
 		// no data in vectors
 		needInsert, needUpdate, length, unit, err := CheckSysMoCatalogPitrResult(ctx, []*vector.Vector{v1, v2}, 10, "d")
 		assert.NoError(t, err)
@@ -2851,9 +2832,9 @@ func TestCheckSysMoCatalogPitrResult(t *testing.T) {
 	})
 
 	t.Run("update needed", func(t *testing.T) {
-		v1 := vector.NewVec(types.T_uint64.ToType())
+		v1 := vector.NewVec(types.T_uint64.ToType(), mp)
 		_ = vector.AppendFixed(v1, uint64(5), false, mp)
-		v2 := vector.NewVec(types.T_varchar.ToType())
+		v2 := vector.NewVec(types.T_varchar.ToType(), mp)
 		_ = vector.AppendBytes(v2, []byte("d"), false, mp)
 		needInsert, needUpdate, length, unit, err := CheckSysMoCatalogPitrResult(ctx, []*vector.Vector{v1, v2}, 10, "d")
 		assert.NoError(t, err)
@@ -2864,9 +2845,9 @@ func TestCheckSysMoCatalogPitrResult(t *testing.T) {
 	})
 
 	t.Run("update needed with catalog tinyint length", func(t *testing.T) {
-		v1 := vector.NewVec(types.T_uint8.ToType())
+		v1 := vector.NewVec(types.T_uint8.ToType(), mp)
 		_ = vector.AppendFixed(v1, uint8(5), false, mp)
-		v2 := vector.NewVec(types.T_varchar.ToType())
+		v2 := vector.NewVec(types.T_varchar.ToType(), mp)
 		_ = vector.AppendBytes(v2, []byte("d"), false, mp)
 		needInsert, needUpdate, length, unit, err := CheckSysMoCatalogPitrResult(ctx, []*vector.Vector{v1, v2}, 10, "d")
 		assert.NoError(t, err)
@@ -2877,9 +2858,9 @@ func TestCheckSysMoCatalogPitrResult(t *testing.T) {
 	})
 
 	t.Run("no update needed", func(t *testing.T) {
-		v1 := vector.NewVec(types.T_uint64.ToType())
+		v1 := vector.NewVec(types.T_uint64.ToType(), mp)
 		_ = vector.AppendFixed(v1, uint64(20), false, mp)
-		v2 := vector.NewVec(types.T_varchar.ToType())
+		v2 := vector.NewVec(types.T_varchar.ToType(), mp)
 		_ = vector.AppendBytes(v2, []byte("d"), false, mp)
 		needInsert, needUpdate, length, unit, err := CheckSysMoCatalogPitrResult(ctx, []*vector.Vector{v1, v2}, 10, "d")
 		assert.NoError(t, err)
@@ -2890,9 +2871,9 @@ func TestCheckSysMoCatalogPitrResult(t *testing.T) {
 	})
 
 	t.Run("mixed month and days use stable envelope", func(t *testing.T) {
-		v1 := vector.NewVec(types.T_uint64.ToType())
+		v1 := vector.NewVec(types.T_uint64.ToType(), mp)
 		_ = vector.AppendFixed(v1, uint64(1), false, mp)
-		v2 := vector.NewVec(types.T_varchar.ToType())
+		v2 := vector.NewVec(types.T_varchar.ToType(), mp)
 		_ = vector.AppendBytes(v2, []byte("mo"), false, mp)
 		needInsert, needUpdate, length, unit, err := CheckSysMoCatalogPitrResult(ctx, []*vector.Vector{v1, v2}, 30, "d")
 		assert.NoError(t, err)
@@ -2954,8 +2935,8 @@ func Test_isValidFrequency(t *testing.T) {
 		{"", false},
 	}
 	for _, c := range cases {
-		if got := isValidFrequency(c.in); got != c.ok {
-			t.Fatalf("isValidFrequency(%q)=%v, want %v", c.in, got, c.ok)
+		if got := cdc.IsValidFrequency(c.in); got != c.ok {
+			t.Fatalf("cdc.IsValidFrequency(%q)=%v, want %v", c.in, got, c.ok)
 		}
 	}
 }
@@ -2973,8 +2954,8 @@ func Test_transformIntoHours(t *testing.T) {
 		{"", 0},
 	}
 	for _, c := range cases {
-		if got := transformIntoHours(c.in); got != c.hours {
-			t.Fatalf("transformIntoHours(%q)=%d, want %d", c.in, got, c.hours)
+		if got := cdc.FrequencyHours(c.in); got != c.hours {
+			t.Fatalf("cdc.FrequencyHours(%q)=%d, want %d", c.in, got, c.hours)
 		}
 	}
 }
@@ -3069,7 +3050,6 @@ func TestDropDatabaseKeepsFixedSISnapshot(t *testing.T) {
 			}
 			return executor.Result{}, nil
 		}))
-		proc.Base.SessionInfo.Buf = buffer.New()
 		ctx := defines.AttachAccountId(context.Background(), sysAccountId)
 		proc.Ctx = ctx
 		proc.ReplaceTopCtx(ctx)
@@ -3129,7 +3109,6 @@ func TestRemoveFkeysRelationshipsSkipsDeletedRelationsDuringDropDatabase(t *test
 	defer ctrl.Finish()
 
 	proc := testutil.NewProcess(t)
-	proc.Base.SessionInfo.Buf = buffer.New()
 	ctx := defines.AttachAccountId(context.Background(), sysAccountId)
 	proc.Ctx = ctx
 	proc.ReplaceTopCtx(ctx)
@@ -3172,7 +3151,6 @@ func TestDropDatabaseSkipsDeletedRelationsWhenCollectingTables(t *testing.T) {
 	defer ctrl.Finish()
 
 	proc := testutil.NewProcess(t)
-	proc.Base.SessionInfo.Buf = buffer.New()
 	ctx := defines.AttachAccountId(context.Background(), sysAccountId)
 	proc.Ctx = ctx
 	proc.ReplaceTopCtx(ctx)
@@ -3268,7 +3246,6 @@ func TestDropDatabaseSkipsForeignKeyCleanupWhenIgnored(t *testing.T) {
 	installDropDDLExecutor(t, proc, executor.NewMemExecutor(func(string) (executor.Result, error) {
 		return executor.Result{}, nil
 	}))
-	proc.Base.SessionInfo.Buf = buffer.New()
 	ctx := defines.AttachAccountId(context.Background(), sysAccountId)
 	ctx = context.WithValue(ctx, defines.IgnoreForeignKey{}, true)
 	proc.Ctx = ctx
@@ -3325,7 +3302,6 @@ func TestDropDatabaseReturnsInternalRelationErrorWhenCollectingTables(t *testing
 	installDropDDLExecutor(t, proc, executor.NewMemExecutor(func(string) (executor.Result, error) {
 		return executor.Result{}, nil
 	}))
-	proc.Base.SessionInfo.Buf = buffer.New()
 	ctx := defines.AttachAccountId(context.Background(), sysAccountId)
 	proc.Ctx = ctx
 	proc.ReplaceTopCtx(ctx)
@@ -3422,7 +3398,6 @@ func TestDropDatabaseLookupErrorIsNotMissing(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			proc := testutil.NewProcess(t)
-			proc.Base.SessionInfo.Buf = buffer.New()
 			ctx := defines.AttachAccountId(context.Background(), sysAccountId)
 			proc.Ctx = ctx
 			proc.ReplaceTopCtx(ctx)
@@ -3476,7 +3451,6 @@ func TestRemoveFkeysRelationshipsSkipsDeletedChildTableIds(t *testing.T) {
 	defer ctrl.Finish()
 
 	proc := testutil.NewProcess(t)
-	proc.Base.SessionInfo.Buf = buffer.New()
 	ctx := defines.AttachAccountId(context.Background(), sysAccountId)
 	proc.Ctx = ctx
 	proc.ReplaceTopCtx(ctx)
@@ -3523,7 +3497,6 @@ func TestRemoveFkeysRelationshipsSkipsDeletedParentTableIds(t *testing.T) {
 	defer ctrl.Finish()
 
 	proc := testutil.NewProcess(t)
-	proc.Base.SessionInfo.Buf = buffer.New()
 	ctx := defines.AttachAccountId(context.Background(), sysAccountId)
 	proc.Ctx = ctx
 	proc.ReplaceTopCtx(ctx)
@@ -3634,7 +3607,6 @@ func TestDropTableSingleSkipsMissingFkTables(t *testing.T) {
 	defer ctrl.Finish()
 
 	proc := testutil.NewProcess(t)
-	proc.Base.SessionInfo.Buf = buffer.New()
 	ctx := defines.AttachAccountId(context.Background(), sysAccountId)
 	proc.Ctx = ctx
 	proc.ReplaceTopCtx(ctx)
@@ -3721,7 +3693,7 @@ func TestAlterTemporaryTableRejectsRecreatedRelation(t *testing.T) {
 			proc.Ctx = defines.AttachAccountId(proc.Ctx, 0)
 			c := NewCompile("test", "test", "alter table t add column v int", "", "", eng, proc, nil, false, nil, time.Now())
 			defer c.Release()
-			c.proc.Session = &trackingTempTableSession{tables: map[string]string{"test.t": "physical_t"}}
+			c.proc.Session = &trackingTempTableSession{tables: map[string]string{defines.TempTableAliasKey("test", "t"): "physical_t"}}
 			s := &Scope{Plan: &plan2.Plan{Plan: &plan2.Plan_Ddl{Ddl: &plan2.DataDefinition{
 				Definition: &plan2.DataDefinition_AlterTable{AlterTable: &plan2.AlterTable{
 					Database: "test", TableDef: &plan2.TableDef{Name: "t", TblId: 1, IsTemporary: true},
@@ -3745,7 +3717,6 @@ func TestAlterTemporaryTableRejectsRecreatedRelation(t *testing.T) {
 func TestTruncateLocksLifecycleBeforeTable(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	proc := testutil.NewProcess(t)
-	proc.Base.SessionInfo.Buf = buffer.New()
 	proc.Ctx = defines.AttachAccountId(context.Background(), catalog.System_Account)
 	proc.ReplaceTopCtx(proc.Ctx)
 	txnClient, txnOp := newTestTxnClientAndOpWithPessimistic(ctrl)
@@ -4084,7 +4055,7 @@ func TestTruncateTemporaryTableRejectsStaleRelation(t *testing.T) {
 			plannedID:    1,
 			relationName: "physical_t",
 			relationID:   2,
-			tempTables:   map[string]string{"test.t": "physical_t"},
+			tempTables:   map[string]string{defines.TempTableAliasKey("test", "t"): "physical_t"},
 		},
 	}
 
@@ -4156,7 +4127,7 @@ func TestTruncateTemporaryTableRebuildsTemporaryRelation(t *testing.T) {
 	originalCtx := defines.AttachAccountId(context.Background(), 0)
 	proc.Ctx = originalCtx
 	proc.ReplaceTopCtx(originalCtx)
-	session := &trackingTempTableSession{tables: map[string]string{"test.t": "physical_t"}}
+	session := &trackingTempTableSession{tables: map[string]string{defines.TempTableAliasKey("test", "t"): "physical_t"}}
 	proc.Session = session
 
 	internalExecutor := &recordingInternalSQLExecutor{mocker: func(sql string) (executor.Result, error) {

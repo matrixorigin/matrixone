@@ -17,6 +17,7 @@ package process
 import (
 	"context"
 	"io"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,7 +25,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/hayageek/threadsafe"
-	"github.com/matrixorigin/matrixone/pkg/common/buffer"
 	"github.com/matrixorigin/matrixone/pkg/common/log"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
@@ -117,6 +117,7 @@ type SessionInfo struct {
 	Role                string
 	ConnectionID        uint64
 	LastInsertID        uint64
+	LastInsertIDSet     bool // authoritative transported session baseline, including zero
 	Database            string
 	Version             string
 	TimeZone            *time.Location
@@ -174,11 +175,43 @@ type SessionInfo struct {
 	SeqDeleteKeys     []uint64
 	SeqAddValues      map[uint64]string
 	SeqLastValue      []string
-	SqlHelper         sqlHelper
+	// SeqObligations is the session-owned issued-value tracking for
+	// transaction-local sequence generations (rollback/statement-rewind
+	// non-reissue and pre-commit stamping). The pointer is seeded from the
+	// owning session per statement; it is deliberately outside the
+	// statement-level sequence snapshot/restore machinery.
+	SeqObligations *SequenceObligationSet
+	// SeqRetry is the per-statement tier-2 allocation-retry state
+	// (synchronized publication flag, sticky retry window, pending converted
+	// exhaustion; design docs/design/sequence_ownership_state_consistency.md
+	// §4 D, v13–v16). Installed once per statement execution by the compiler
+	// and shared with the statement's pipeline processes through Base; nil in
+	// background/internal processes means default-deny.
+	SeqRetry *SequenceRetryState
+	// RetryDiscardOutput, when armed, releases every output the failed
+	// statement generation retained for later delivery before the compiler's
+	// retry transition replays the statement. The frontend arms it for
+	// prepared-cursor EXECUTEs: the cursor capture path retains row bytes
+	// without publishing them to the wire, so a replayed generation would
+	// otherwise append a fresh result behind the failed generation's stale
+	// rows (and its byte reservations and staged saved-result blocks),
+	// duplicating the prefix into COM_STMT_FETCH. It also covers the other
+	// unpublished retention shapes the autonomous retry admits: SELECT ...
+	// INTO @var's per-statement capture and PERFORM's saved-result blocks
+	// (#30359 review). A non-nil return reports an attempt-cleanup failure:
+	// the retry transition surfaces it and abandons the replay instead of
+	// rebuilding over surviving stale output, and the failed cleanup keeps
+	// its owner so terminal statement cleanup can still reach the files.
+	// The hook never marks anything published and is itself never
+	// serialized — the process codec copies SessionInfo field by explicit
+	// field, remote processes therefore observe nil, and the per-statement
+	// SessionInfo rebuild in the frontend clears it at the next statement
+	// boundary.
+	RetryDiscardOutput func() error
+	SqlHelper          sqlHelper
 	// CompilerContext is request-local and never serialized. Origin-only metadata
 	// operators use it to bind View definitions in the executing transaction.
 	CompilerContext any
-	Buf             *buffer.Buffer
 	LogLevel        zapcore.Level
 	SessionId       uuid.UUID
 }
@@ -199,8 +232,15 @@ type Session interface {
 type TemporaryTableDDL interface {
 	CheckTemporaryTableCapacity(context.Context) error
 	OwnsTemporaryTable(database, physicalName string) bool
-	PublishTemporaryTable(database, alias, physicalName string)
+	PublishTemporaryTable(database, alias, physicalName string, indexes map[string]string)
 	RetireTemporaryTable(database, alias, physicalName string, indexNames []string)
+}
+
+// MissingTemporaryTableForgetter removes logical ownership after an authoritative
+// lookup proves the physical table absent. It must not schedule physical DROP:
+// legacy temporary names can be reused by the next CREATE in the same transaction.
+type MissingTemporaryTableForgetter interface {
+	ForgetMissingTemporaryTable(database, alias, physicalName string)
 }
 
 // ForeignConn is a connection to a foreign data source (Elasticsearch, an
@@ -337,6 +377,8 @@ func (sp *StmtProfile) SetSqlSourceType(st string) {
 }
 
 func (sp *StmtProfile) GetSqlSourceType() string {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
 	return sp.sqlSourceType
 }
 
@@ -467,37 +509,56 @@ type BaseProcess struct {
 	// value when an INSERT supplies all auto-increment values explicitly.
 	StatementLastInsertID *uint64
 	statementInsertIDMu   sync.Mutex
+	// ODKUResult keeps the transient facts needed to publish an
+	// INSERT ... ON DUPLICATE KEY UPDATE result.  It is statement-scoped and
+	// shared by child processes; unlike LastInsertID it is not visible to SQL
+	// expressions or the session until the statement succeeds.
+	ODKUResult       *ODKUResultState
+	ODKUInputOrdinal *uint64
+	// Immutable per-attempt range, initialized before child pipelines run.
+	odkuInputOrdinalBase  uint64
+	odkuInputOrdinalLimit uint64
 	// AffectedRows carries the number of rows affected by the previous
 	// statement in the same session, used by the ROW_COUNT() builtin.
 	// It follows MySQL semantics: -1 after a result-set statement (e.g. SELECT),
 	// 0 after DDL, and the affected row count after DML.
-	AffectedRows                        *int64
-	LoadLocalReader                     *io.PipeReader
-	Aicm                                *defines.AutoIncrCacheManager
-	resolveVariableFunc                 func(varName string, isSystemVar, isGlobalVar bool) (interface{}, error)
-	resolveVariableTypeFunc             func(varName string, isSystemVar, isGlobalVar bool) (plan.Type, error)
-	resolveVariableIsBinFunc            func(varName string, isSystemVar, isGlobalVar bool) (bool, error)
-	resolveVariableStringDomainFunc     func(varName string, isSystemVar, isGlobalVar bool) (types.RuntimeStringDomain, error)
-	resolveVariablePrepareParamKindFunc func(varName string, isSystemVar, isGlobalVar bool) (vector.PrepareParamKind, error)
-	prepareParams                       *vector.Vector
-	prepareParamsIsBin                  []bool
-	prepareParamsBinaryString           []bool
-	prepareParamsOwned                  bool
-	QueryClient                         qclient.QueryClient
-	Hakeeper                            logservice.CNHAKeeperClient
-	UdfService                          udf.Service
-	WaitPolicy                          lock.WaitPolicy
-	messageBoard                        *message.MessageBoard
-	executionResourceBudgetBorrowed     bool
-	executionResourceBudgetMu           sync.Mutex
-	executionResourceBudget             *ExecutionResourceGeneration
-	warningDiagnosticBudgetMu           sync.Mutex
-	warningDiagnosticBudget             *WarningDiagnosticBudget
-	cteMemoryBudgetMu                   sync.Mutex
-	cteMemoryBudget                     *CTEMemoryBudget
-	logger                              *log.MOLogger
-	TxnOperator                         client.TxnOperator
-	CloneTxnOperator                    client.TxnOperator
+	AffectedRows                    *int64
+	LoadLocalReader                 *io.PipeReader
+	Aicm                            *defines.AutoIncrCacheManager
+	resolveVariableFunc             func(varName string, isSystemVar, isGlobalVar bool) (interface{}, error)
+	resolveVariableTypeFunc         func(varName string, isSystemVar, isGlobalVar bool) (plan.Type, error)
+	resolveVariableIsBinFunc        func(varName string, isSystemVar, isGlobalVar bool) (bool, error)
+	resolveVariableStringDomainFunc func(varName string, isSystemVar, isGlobalVar bool) (types.RuntimeStringDomain, error)
+	prepareParams                   *vector.Vector
+	prepareParamsIsBin              []bool
+	prepareParamsOwned              bool
+	// typedPrepareParams carries each prepared parameter as one row of its
+	// source SQL type (column i is parameter i). It is nil when the caller
+	// only supplied the legacy text transport.
+	typedPrepareParams      *batch.Batch
+	typedPrepareParamsOwned bool
+	// typedPrepareParamConversions holds typedPrepareParams converted once
+	// to the narrower integer types the plan reads them as; it lives and dies
+	// with typedPrepareParams.
+	typedPrepareParamConversions *TypedParamConversions
+	// prepareParamsStringSource records where this execution's parameter
+	// values came from (SQL PREPARE or COM_STMT_EXECUTE). Constant folding
+	// stamps it on literals built from parameters.
+	prepareParamsStringSource       types.StringSource
+	QueryClient                     qclient.QueryClient
+	Hakeeper                        logservice.CNHAKeeperClient
+	UdfService                      udf.Runtime
+	WaitPolicy                      lock.WaitPolicy
+	messageBoard                    *message.MessageBoard
+	executionResourceBudgetBorrowed bool
+	executionResourceBudgetMu       sync.Mutex
+	executionResourceBudget         *ExecutionResourceGeneration
+	warningDiagnosticBudgetMu       sync.Mutex
+	warningDiagnosticBudget         *WarningDiagnosticBudget
+	cteMemoryBudgetMu               sync.Mutex
+	cteMemoryBudget                 *CTEMemoryBudget
+	logger                          *log.MOLogger
+	TxnOperator                     client.TxnOperator
 	// userLevelLockIdentity is session-scoped rather than statement-scoped.
 	// SessionInfo is rebuilt before every statement, so keeping this identity
 	// there would lose the synthetic transaction owner while locks are held.
@@ -510,6 +571,14 @@ type BaseProcess struct {
 	// It is intentionally not part of SessionInfo: remote/rebuilt session state
 	// must not copy or replace a live synchronization object.
 	sequenceGate sequenceGate
+	// readOnlyTxnAccessMode stamps the effective client-facing READ ONLY
+	// access mode of the executing statement's transaction, resolved by the
+	// frontend gate once per user statement, for mutation boundaries that
+	// fire after admission (sequence builtins evaluating inside
+	// temporary-target DML or stored views). Child processes share this
+	// Base, so the stamp set before pipeline construction is visible to
+	// every operator in the statement.
+	readOnlyTxnAccessMode atomic.Bool
 	// groupConcatInputRowCounters gives each logical Group operator one
 	// statement-scoped source-row cursor. A BaseProcess is shared by local
 	// parallel child processes, so partial producers do not restart at row 1.
@@ -556,6 +625,86 @@ type BaseProcess struct {
 	// captured Metadata, ProcessInitSQL via executor.DefaultResolveVariable).
 	IsFrontend bool
 }
+
+// ODKUResultSummary is the reduced, statement-local result of the main-table
+// ODKU actions.  Valid bits are separate from the values because zero is a
+// valid explicit primary-key value in the protocol fallback path.
+type ODKUResultSummary struct {
+	HasGenerated          bool
+	FirstGeneratedOrdinal uint64
+	FirstGeneratedID      uint64
+	HasAction             bool
+	LastActionOrdinal     uint64
+	LastActionID          uint64
+	HasSuccessfulAction   bool
+	LastSuccessfulOrdinal uint64
+	LastSuccessfulID      uint64
+}
+
+func (summary *ODKUResultSummary) RecordGenerated(ordinal, id uint64) {
+	if summary == nil {
+		return
+	}
+	if !summary.HasGenerated || ordinal < summary.FirstGeneratedOrdinal {
+		summary.HasGenerated = true
+		summary.FirstGeneratedOrdinal = ordinal
+		summary.FirstGeneratedID = id
+	}
+}
+
+func (summary *ODKUResultSummary) RecordAction(ordinal, id uint64, successful bool) {
+	if summary == nil {
+		return
+	}
+	if !summary.HasAction || ordinal >= summary.LastActionOrdinal {
+		summary.HasAction = true
+		summary.LastActionOrdinal = ordinal
+		summary.LastActionID = id
+	}
+	if successful && (!summary.HasSuccessfulAction || ordinal >= summary.LastSuccessfulOrdinal) {
+		summary.HasSuccessfulAction = true
+		summary.LastSuccessfulOrdinal = ordinal
+		summary.LastSuccessfulID = id
+	}
+}
+
+func (summary *ODKUResultSummary) Merge(other ODKUResultSummary) {
+	if summary == nil {
+		return
+	}
+	if other.HasGenerated {
+		summary.RecordGenerated(other.FirstGeneratedOrdinal, other.FirstGeneratedID)
+	}
+	if other.HasAction {
+		if !summary.HasAction || other.LastActionOrdinal >= summary.LastActionOrdinal {
+			summary.HasAction = true
+			summary.LastActionOrdinal = other.LastActionOrdinal
+			summary.LastActionID = other.LastActionID
+		}
+	}
+	if other.HasSuccessfulAction {
+		if !summary.HasSuccessfulAction || other.LastSuccessfulOrdinal >= summary.LastSuccessfulOrdinal {
+			summary.HasSuccessfulAction = true
+			summary.LastSuccessfulOrdinal = other.LastSuccessfulOrdinal
+			summary.LastSuccessfulID = other.LastSuccessfulID
+		}
+	}
+}
+
+// ODKUResultState is shared by all parallel scopes of one statement. Operators
+// reduce rows locally and merge a bounded summary at batch or terminal
+// boundaries, so this mutex is not acquired for every input row.
+type ODKUResultState struct {
+	mu         sync.Mutex
+	generation uint64
+	Summary    ODKUResultSummary
+}
+
+// One remote pipeline gets a disjoint ordinal range before it starts. The
+// range is intentionally much larger than a practical batch/statement row
+// count, while local child processes continue reserving individual ordinals
+// from the same statement counter.
+const odkuRemoteOrdinalBlockSize uint64 = 1 << 32
 
 // StringShuffleHashAlgorithm identifies the exact owner mapping used for
 // string-key shuffle. It is execution metadata, not a service-local feature
@@ -605,6 +754,9 @@ type Process struct {
 	// WarningSink is an immutable execution-attempt destination. Children inherit
 	// the pointer; remote callbacks retain it after a failed attempt is sealed.
 	WarningSink any
+	// WarningRowOffset maps a singleton VALUES evaluation to its statement row.
+	// VALUE_SCAN restores it before leaving the current evaluation.
+	WarningRowOffset uint64
 }
 
 type sqlHelper interface {
@@ -724,33 +876,6 @@ func (proc *Process) GetPrepareParamIsBin(i int) bool {
 	return proc.getPrepareParamMeta(i, 0)
 }
 
-func (proc *Process) GetPrepareParamKind(i int) vector.PrepareParamKind {
-	var kind vector.PrepareParamKind
-	if proc.getPrepareParamMeta(i, 1) {
-		kind |= 1
-	}
-	if proc.getPrepareParamMeta(i, 2) {
-		kind |= 2
-	}
-	if proc.getPrepareParamMeta(i, 3) {
-		kind |= 4
-	}
-	return kind
-}
-
-// GetPrepareParamType returns the concrete SQL type retained for a direct
-// prepared parameter. T_any means that the sender did not provide exact type
-// metadata, as is expected for legacy peers and parameters that do not need it.
-func (proc *Process) GetPrepareParamType(i int) types.T {
-	var typ types.T
-	for bit := 0; bit < 8; bit++ {
-		if proc.getPrepareParamMeta(i, 4+bit) {
-			typ |= types.T(1 << bit)
-		}
-	}
-	return typ
-}
-
 func (proc *Process) getPrepareParamMeta(i, section int) bool {
 	paramCount := 0
 	if proc.Base.prepareParams != nil {
@@ -759,10 +884,6 @@ func (proc *Process) getPrepareParamMeta(i, section int) bool {
 	offset := section*paramCount + i
 	return section >= 0 && i >= 0 && i < paramCount && offset < len(proc.Base.prepareParamsIsBin) &&
 		proc.Base.prepareParamsIsBin[offset]
-}
-
-func (proc *Process) GetPrepareParamIsBinaryString(i int) bool {
-	return i >= 0 && i < len(proc.Base.prepareParamsBinaryString) && proc.Base.prepareParamsBinaryString[i]
 }
 
 // SetIncrStatementDisabled marks this process (and every child process
@@ -796,14 +917,9 @@ func (proc *Process) GetResolveVariableTypeFunc() func(string, bool, bool) (plan
 	return proc.Base.resolveVariableTypeFunc
 }
 
-func (proc *Process) SetResolveVariableIsBinFunc(f func(varName string, isSystemVar, isGlobalVar bool) (bool, error)) {
-	proc.Base.resolveVariableIsBinFunc = f
-}
-
-func (proc *Process) GetResolveVariableIsBinFunc() func(varName string, isSystemVar, isGlobalVar bool) (bool, error) {
-	return proc.Base.resolveVariableIsBinFunc
-}
-
+// SetResolveVariableStringDomainFunc installs the session lookup for a user
+// variable's assignment-time string domain. SQL EXECUTE uses it to give a
+// parameter its static source type; vectors carry no string domain.
 func (proc *Process) SetResolveVariableStringDomainFunc(
 	f func(varName string, isSystemVar, isGlobalVar bool) (types.RuntimeStringDomain, error),
 ) {
@@ -816,42 +932,12 @@ func (proc *Process) GetResolveVariableStringDomainFunc() func(
 	return proc.Base.resolveVariableStringDomainFunc
 }
 
-// SetResolveVariableBinaryStringFunc is a compatibility adapter for callers
-// that still consume a binary boolean instead of the three-state domain.
-func (proc *Process) SetResolveVariableBinaryStringFunc(
-	f func(varName string, isSystemVar, isGlobalVar bool) (bool, error),
-) {
-	proc.SetResolveVariableStringDomainFunc(func(varName string, isSystemVar, isGlobalVar bool) (types.RuntimeStringDomain, error) {
-		binary, err := f(varName, isSystemVar, isGlobalVar)
-		if err != nil || !binary {
-			return types.RuntimeStringInherit, err
-		}
-		return types.RuntimeStringBinary, nil
-	})
+func (proc *Process) SetResolveVariableIsBinFunc(f func(varName string, isSystemVar, isGlobalVar bool) (bool, error)) {
+	proc.Base.resolveVariableIsBinFunc = f
 }
 
-func (proc *Process) GetResolveVariableBinaryStringFunc() func(string, bool, bool) (bool, error) {
-	f := proc.GetResolveVariableStringDomainFunc()
-	if f == nil {
-		return nil
-	}
-	return func(name string, system, global bool) (bool, error) {
-		domain, err := f(name, system, global)
-		return domain == types.RuntimeStringBinary, err
-	}
-}
-
-func (proc *Process) SetResolveVariablePrepareParamKindFunc(
-	f func(varName string, isSystemVar, isGlobalVar bool) (vector.PrepareParamKind, error),
-) {
-	proc.Base.resolveVariablePrepareParamKindFunc = f
-}
-
-func (proc *Process) GetResolveVariablePrepareParamKindFunc() func(
-	varName string,
-	isSystemVar, isGlobalVar bool,
-) (vector.PrepareParamKind, error) {
-	return proc.Base.resolveVariablePrepareParamKindFunc
+func (proc *Process) GetResolveVariableIsBinFunc() func(varName string, isSystemVar, isGlobalVar bool) (bool, error) {
+	return proc.Base.resolveVariableIsBinFunc
 }
 
 func (proc *Process) SetLastInsertID(num uint64) {
@@ -874,6 +960,172 @@ func (proc *Process) SetStatementLastInsertID(num uint64) {
 	if proc.Base.StatementLastInsertID != nil {
 		atomic.StoreUint64(proc.Base.StatementLastInsertID, num)
 	}
+}
+
+// ResetODKUResult starts a fresh ODKU statement generation.  It deliberately
+// leaves the session-visible LastInsertID untouched.
+func (proc *Process) ResetODKUResult() {
+	if proc == nil || proc.Base == nil {
+		return
+	}
+	if proc.Base.ODKUResult != nil {
+		proc.Base.ODKUResult.mu.Lock()
+		proc.Base.ODKUResult.Summary = ODKUResultSummary{}
+		proc.Base.ODKUResult.generation++
+		proc.Base.ODKUResult.mu.Unlock()
+	}
+	if proc.Base.ODKUInputOrdinal != nil {
+		atomic.StoreUint64(proc.Base.ODKUInputOrdinal, proc.Base.odkuInputOrdinalBase)
+	}
+}
+
+// NextODKUInputOrdinal reserves one PRE_INSERT batch before any row is changed.
+// Ordinals describe the coordinator input stream, not generated ID magnitude.
+func (proc *Process) NextODKUInputOrdinal(count int) (uint64, error) {
+	if count < 0 {
+		return 0, moerr.NewInvalidInputNoCtx("negative ODKU input ordinal count")
+	}
+	return proc.reserveODKUInputOrdinals(uint64(count))
+}
+
+// NextODKURemoteOrdinalBase reserves a disjoint range, not SQL row order.
+func (proc *Process) NextODKURemoteOrdinalBase() (uint64, error) {
+	return proc.reserveODKUInputOrdinals(odkuRemoteOrdinalBlockSize)
+}
+
+func (proc *Process) reserveODKUInputOrdinals(count uint64) (uint64, error) {
+	if proc == nil || proc.Base == nil || proc.Base.ODKUInputOrdinal == nil {
+		return 0, moerr.NewInternalErrorNoCtx("ODKU input ordinal owner is missing")
+	}
+	limit := proc.Base.odkuInputOrdinalLimit
+	if limit == 0 {
+		limit = math.MaxUint64
+	}
+	for {
+		start := atomic.LoadUint64(proc.Base.ODKUInputOrdinal)
+		if start > limit || count > limit-start {
+			return 0, moerr.NewInvalidInputNoCtx("ODKU input ordinal range exhausted")
+		}
+		if atomic.CompareAndSwapUint64(proc.Base.ODKUInputOrdinal, start, start+count) {
+			return start, nil
+		}
+	}
+}
+
+// ValidateODKUInputOrdinalBase rejects an invalid wire range before allocating
+// the remote process or publishing its generation to child pipelines.
+func ValidateODKUInputOrdinalBase(base uint64) error {
+	if base > math.MaxUint64-odkuRemoteOrdinalBlockSize {
+		return moerr.NewInvalidInputNoCtx("ODKU input ordinal base overflows its range")
+	}
+	return nil
+}
+
+// SetODKUInputOrdinalBase initializes the immutable retry boundary before use.
+func (proc *Process) SetODKUInputOrdinalBase(base uint64) error {
+	if err := ValidateODKUInputOrdinalBase(base); err != nil {
+		return err
+	}
+	if proc == nil || proc.Base == nil || proc.Base.ODKUInputOrdinal == nil {
+		return moerr.NewInternalErrorNoCtx("ODKU input ordinal owner is missing")
+	}
+	proc.Base.odkuInputOrdinalBase = base
+	proc.Base.odkuInputOrdinalLimit = base + odkuRemoteOrdinalBlockSize
+	atomic.StoreUint64(proc.Base.ODKUInputOrdinal, base)
+	return nil
+}
+
+func (proc *Process) RecordODKUGenerated(ordinal, id uint64) {
+	if proc == nil || proc.Base == nil || proc.Base.ODKUResult == nil {
+		return
+	}
+	state := proc.Base.ODKUResult
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	state.Summary.RecordGenerated(ordinal, id)
+}
+
+func (proc *Process) RecordODKUAction(ordinal, id uint64, successful bool) {
+	if proc == nil || proc.Base == nil || proc.Base.ODKUResult == nil {
+		return
+	}
+	state := proc.Base.ODKUResult
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	state.Summary.RecordAction(ordinal, id, successful)
+}
+
+func (proc *Process) GetODKUResultSummary() ODKUResultSummary {
+	if proc == nil || proc.Base == nil || proc.Base.ODKUResult == nil {
+		return ODKUResultSummary{}
+	}
+	state := proc.Base.ODKUResult
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	return state.Summary
+}
+
+// MergeODKUResultSummary merges a remote terminal summary using the same
+// ordinal rules as local action owners.
+func (proc *Process) MergeODKUResultSummary(summary ODKUResultSummary) {
+	if proc == nil || proc.Base == nil || proc.Base.ODKUResult == nil {
+		return
+	}
+	state := proc.Base.ODKUResult
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	state.Summary.Merge(summary)
+}
+
+// ODKUResultGeneration captures the existing statement-result owner, rather
+// than looking up a new generation when an old remote callback arrives.
+func (proc *Process) ODKUResultGeneration() uint64 {
+	if proc == nil || proc.Base == nil || proc.Base.ODKUResult == nil {
+		return 0
+	}
+	state := proc.Base.ODKUResult
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	return state.generation
+}
+
+func (proc *Process) MergeODKUResultSummaryAtGeneration(summary ODKUResultSummary, generation uint64) {
+	if proc == nil || proc.Base == nil || proc.Base.ODKUResult == nil {
+		return
+	}
+	state := proc.Base.ODKUResult
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.generation == generation {
+		state.Summary.Merge(summary)
+	}
+}
+
+// GetODKUProtocolID returns the OK-packet value. A successfully generated
+// value wins over the UPDATE fallback. When at least one action changed or
+// inserted a row, the fallback is the auto-increment value of the last logical
+// action (including a final no-op action); an all-no-op statement returns zero.
+// The fallback never updates the session value in LastInsertID.
+func (proc *Process) GetODKUProtocolID() (uint64, bool) {
+	summary := proc.GetODKUResultSummary()
+	if summary.HasGenerated {
+		return summary.FirstGeneratedID, true
+	}
+	if summary.HasSuccessfulAction {
+		return summary.LastActionID, false
+	}
+	return 0, false
+}
+
+// GetODKUProtocolIDForSource preserves MySQL's separate VALUES and SELECT
+// terminal owners. INSERT SELECT restores the default AUTO_INCREMENT field
+// before taking its non-generated fallback; that default is zero.
+func (proc *Process) GetODKUProtocolIDForSource(valuesSource bool) (uint64, bool) {
+	id, generated := proc.GetODKUProtocolID()
+	if !valuesSource && !generated {
+		return 0, false
+	}
+	return id, generated
 }
 
 // SetStatementLastInsertIDIfEarlier publishes the smallest non-zero generated
@@ -998,21 +1250,6 @@ func (proc *Process) SetCacheForAutoCol(name string) {
 	aicm.Mu.Lock()
 	defer aicm.Mu.Unlock()
 	aicm.AutoIncrCaches[name] = defines.AutoIncrCache{CurNum: 0, MaxNum: aicm.MaxSize, Step: 1}
-}
-
-func (proc *Process) SetCloneTxnOperator(op client.TxnOperator) {
-	if proc.dependent != nil {
-		proc.dependent.cloneTxn = op
-		return
-	}
-	proc.Base.CloneTxnOperator = op
-}
-
-func (proc *Process) GetCloneTxnOperator() client.TxnOperator {
-	if proc.dependent != nil {
-		return proc.dependent.cloneTxn
-	}
-	return proc.Base.CloneTxnOperator
 }
 
 func (proc *Process) GetTxnOperator() client.TxnOperator {

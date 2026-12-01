@@ -59,44 +59,33 @@ func TestJSONMemberOfScalarAndNullSemantics(t *testing.T) {
 		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0, 0, 0}, []bool{true, true, false}))
 }
 
-func TestJSONMemberOfPreparedScalarKinds(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	testCase := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_text.ToType(), []string{"17", "17", "true", "true"}, nil),
-			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{`[17,true,"true"]`}, nil),
-		},
-		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1, 0, 1, 1}, nil),
-		jsonMemberOf,
-	)
-	defer testCase.Free()
-	testCase.parameters[0].SetPrepareParamKinds([]vector.PrepareParamKind{
-		vector.PrepareParamInteger,
-		vector.PrepareParamNone,
-		vector.PrepareParamBoolean,
-		vector.PrepareParamNone,
-	})
-	succeed, message := testCase.Run()
-	require.True(t, succeed, message)
+func TestJSONMemberOfPreparedScalarTypes(t *testing.T) {
+	// Prepared parameters reach execution as typed values, so a numeric or
+	// boolean parameter keeps its JSON scalar domain while a string does not.
+	right := func() FunctionTestInput {
+		return NewFunctionTestConstInput(types.T_varchar.ToType(), []string{`[17,true,"true"]`}, nil)
+	}
+	runJSONMemberOfCase(t,
+		[]FunctionTestInput{NewFunctionTestInput(types.T_int64.ToType(), []int64{17}, nil), right()},
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1}, nil))
+	runJSONMemberOfCase(t,
+		[]FunctionTestInput{NewFunctionTestInput(types.T_text.ToType(), []string{"17"}, nil), right()},
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0}, nil))
+	runJSONMemberOfCase(t,
+		[]FunctionTestInput{NewFunctionTestInput(types.T_bool.ToType(), []bool{true}, nil), right()},
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1}, nil))
+	runJSONMemberOfCase(t,
+		[]FunctionTestInput{NewFunctionTestInput(types.T_text.ToType(), []string{"true"}, nil), right()},
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1}, nil))
 }
 
 func TestJSONMemberOfPreparedConcreteFloat32PreservesWireValue(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	testCase := NewFunctionTestCase(
-		proc,
+	runJSONMemberOfCase(t,
 		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_text.ToType(), []string{"0.1"}, nil),
+			NewFunctionTestInput(types.T_float32.ToType(), []float32{0.1}, nil),
 			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"[0.10000000149011612]"}, nil),
 		},
-		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1}, nil),
-		jsonMemberOf,
-	)
-	defer testCase.Free()
-	testCase.parameters[0].SetPrepareParamKind(vector.PrepareParamFloat)
-	testCase.parameters[0].SetPrepareParamType(types.T_float32)
-	succeed, message := testCase.Run()
-	require.True(t, succeed, message)
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1}, nil))
 }
 
 func TestJSONMemberOfYearUsesNumericJSONDomain(t *testing.T) {
@@ -113,47 +102,6 @@ func TestJSONMemberOfYearUsesNumericJSONDomain(t *testing.T) {
 			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{`["2024"]`}, nil),
 		},
 		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0}, nil))
-}
-
-func TestJSONMemberOfPreparedYearUsesNumericJSONDomain(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	testCase := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_text.ToType(), []string{"2024"}, nil),
-			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{`[2024]`}, nil),
-		},
-		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1}, nil),
-		jsonMemberOf,
-	)
-	defer testCase.Free()
-	testCase.parameters[0].SetPrepareParamKind(vector.PrepareParamInteger)
-	testCase.parameters[0].SetPrepareParamType(types.T_year)
-	succeed, message := testCase.Run()
-	require.True(t, succeed, message)
-}
-
-func TestJSONMemberOfPreparedBinaryStringKeepsOpaqueDomain(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	raw := string([]byte{0, 1, 2})
-	array, err := bytejson.CreateByteJSON([]any{newTypedByteJson(bytejson.TpCodeOpaque, raw)})
-	require.NoError(t, err)
-	encoded, err := array.Marshal()
-	require.NoError(t, err)
-
-	testCase := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_text.ToType(), []string{raw}, nil),
-			NewFunctionTestConstInput(types.T_json.ToType(), []string{string(encoded)}, nil),
-		},
-		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1}, nil),
-		jsonMemberOf,
-	)
-	defer testCase.Free()
-	testCase.parameters[0].SetIsBinaryString(true)
-	succeed, message := testCase.Run()
-	require.True(t, succeed, message)
 }
 
 func TestJSONMemberOfStaticBinaryLeftMatchesBinarySubtype(t *testing.T) {
@@ -190,7 +138,6 @@ func TestJSONMemberOfConstructorBinaryValuesPreserveDomain(t *testing.T) {
 		typ       types.Type
 		makeInput func(values []string) FunctionTestInput
 		makeLeft  func(values []string, nulls []bool) FunctionTestInput
-		prepared  bool
 	}{
 		{
 			name: "binary",
@@ -201,7 +148,6 @@ func TestJSONMemberOfConstructorBinaryValuesPreserveDomain(t *testing.T) {
 			makeLeft: func(values []string, nulls []bool) FunctionTestInput {
 				return NewFunctionTestInput(types.New(types.T_binary, 3, 0), values, nulls)
 			},
-			prepared: true,
 		},
 		{
 			name: "varbinary",
@@ -212,7 +158,6 @@ func TestJSONMemberOfConstructorBinaryValuesPreserveDomain(t *testing.T) {
 			makeLeft: func(values []string, nulls []bool) FunctionTestInput {
 				return NewFunctionTestInput(types.New(types.T_varbinary, 3, 0), values, nulls)
 			},
-			prepared: true,
 		},
 		{
 			name: "blob",
@@ -223,15 +168,14 @@ func TestJSONMemberOfConstructorBinaryValuesPreserveDomain(t *testing.T) {
 			makeLeft: func(values []string, nulls []bool) FunctionTestInput {
 				return NewFunctionTestInput(types.T_blob.ToType(), values, nulls)
 			},
-			prepared: true,
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			array := runJsonFunctionWithSelectList(t, proc,
+			array := runJsonFunctionForTest(t, proc,
 				[]FunctionTestInput{tc.makeInput([]string{raw})},
-				types.T_json.ToType(), newOpBuiltInJsonArray().jsonArray, nil)
+				types.T_json.ToType(), newOpBuiltInJsonArray().jsonArray)
 			encoded, isNull := vector.GenerateFunctionStrParameter(array).GetStrValue(0)
 			require.False(t, isNull)
 
@@ -243,21 +187,6 @@ func TestJSONMemberOfConstructorBinaryValuesPreserveDomain(t *testing.T) {
 				NewFunctionTestResult(types.T_int64.ToType(), false,
 					[]int64{1, 0, 0}, []bool{false, false, true}))
 
-			if tc.prepared {
-				prepared := NewFunctionTestCase(
-					proc,
-					[]FunctionTestInput{
-						NewFunctionTestInput(types.T_text.ToType(), []string{raw}, nil),
-						NewFunctionTestConstInput(types.T_json.ToType(), []string{string(encoded)}, nil),
-					},
-					NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1}, nil),
-					jsonMemberOf)
-				defer prepared.Free()
-				prepared.parameters[0].SetPrepareParamKind(vector.PrepareParamNone)
-				prepared.parameters[0].SetPrepareParamType(tc.typ.Oid)
-				succeed, message := prepared.Run()
-				require.True(t, succeed, message)
-			}
 		})
 	}
 
@@ -265,8 +194,8 @@ func TestJSONMemberOfConstructorBinaryValuesPreserveDomain(t *testing.T) {
 	for i := range largeInputs {
 		largeInputs[i] = tests[0].makeInput([]string{raw})
 	}
-	largeArray := runJsonFunctionWithSelectList(t, proc, largeInputs,
-		types.T_json.ToType(), newOpBuiltInJsonArray().jsonArray, nil)
+	largeArray := runJsonFunctionForTest(t, proc, largeInputs,
+		types.T_json.ToType(), newOpBuiltInJsonArray().jsonArray)
 	largeEncoded, isNull := vector.GenerateFunctionStrParameter(largeArray).GetStrValue(0)
 	require.False(t, isNull)
 	// A single probe deliberately takes the linear path even for a large
@@ -291,10 +220,10 @@ func TestJSONMemberOfConstructorBinaryValuesPreserveDomain(t *testing.T) {
 func TestJSONMemberOfConstructorBitValuePreservesDomain(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	typ := types.New(types.T_bit, 9, 0)
-	array := runJsonFunctionWithSelectList(t, proc,
+	array := runJsonFunctionForTest(t, proc,
 		[]FunctionTestInput{
 			NewFunctionTestInput(typ, []uint64{0x10a}, nil),
-		}, types.T_json.ToType(), newOpBuiltInJsonArray().jsonArray, nil)
+		}, types.T_json.ToType(), newOpBuiltInJsonArray().jsonArray)
 	encoded, isNull := vector.GenerateFunctionStrParameter(array).GetStrValue(0)
 	require.False(t, isNull)
 
@@ -346,14 +275,13 @@ func TestJSONMemberOfSelectListAndInvalidJSON(t *testing.T) {
 		proc,
 		[]FunctionTestInput{
 			NewFunctionTestInput(types.T_int64.ToType(), []int64{1, 2, 3}, nil),
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{`[1]`, `invalid`, `[3]`}, nil),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{`[1]`, `invalid`, `[3]`}, []bool{false, true, false}),
 		},
 		NewFunctionTestResult(types.T_int64.ToType(), false, nil, nil),
 		jsonMemberOf)
 	defer testCase.Free()
-	selectList := &FunctionSelectList{AnyNull: true, SelectList: []bool{true, false, true}}
 	require.NoError(t, testCase.result.PreExtendAndReset(3))
-	require.NoError(t, testCase.fn(testCase.parameters, testCase.result, proc, 3, selectList))
+	require.NoError(t, testCase.fn(testCase.parameters, testCase.result, proc, 3))
 	result := testCase.result.GetResultVector()
 	require.Equal(t, int64(1), vector.MustFixedColWithTypeCheck[int64](result)[0])
 	require.True(t, result.IsNull(1))
@@ -422,21 +350,6 @@ func TestJSONMemberOfNullLeftSkipsRightValidation(t *testing.T) {
 			require.True(t, succeed, message)
 		})
 	}
-
-	prepared := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{0}, []bool{true}),
-			NewFunctionTestInput(types.T_text.ToType(), []string{"1"}, nil),
-		},
-		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0}, []bool{true}),
-		jsonMemberOf,
-	)
-	defer prepared.Free()
-	prepared.parameters[1].SetPrepareParamKind(vector.PrepareParamInteger)
-	prepared.parameters[1].SetPrepareParamType(types.T_int64)
-	succeed, message := prepared.Run()
-	require.True(t, succeed, message)
 }
 
 func TestJSONMemberOfNullRightSkipsPreparedLeftValidation(t *testing.T) {
@@ -444,14 +357,13 @@ func TestJSONMemberOfNullRightSkipsPreparedLeftValidation(t *testing.T) {
 	testCase := NewFunctionTestCase(
 		proc,
 		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_text.ToType(), []string{"10"}, nil),
+			NewFunctionTestInput(types.New(types.T_bit, 8, 0), []uint64{10}, nil),
 			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{""}, []bool{true}),
 		},
 		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0}, []bool{true}),
 		jsonMemberOf,
 	)
 	defer testCase.Free()
-	testCase.parameters[0].SetPrepareParamType(types.T_bit)
 	succeed, message := testCase.Run()
 	require.True(t, succeed, message)
 }
@@ -487,7 +399,7 @@ func TestJSONMemberOfRejectsInvalidRightDomainsAtExecution(t *testing.T) {
 			)
 			defer testCase.Free()
 			require.NoError(t, testCase.result.PreExtendAndReset(1), oid.String())
-			err := testCase.fn(testCase.parameters, testCase.result, testCase.proc, 1, nil)
+			err := testCase.fn(testCase.parameters, testCase.result, testCase.proc, 1)
 			require.EqualError(t, err, want, oid.String())
 			require.Equal(t, uint16(moerr.ER_INVALID_JSON_CHARSET), err.(*moerr.Error).MySQLCode(), oid.String())
 		}()
@@ -505,7 +417,7 @@ func TestJSONMemberOfRejectsInvalidRightDomainsAtExecution(t *testing.T) {
 	)
 	defer testCase.Free()
 	require.NoError(t, testCase.result.PreExtendAndReset(1))
-	err := testCase.fn(testCase.parameters, testCase.result, testCase.proc, 1, nil)
+	err := testCase.fn(testCase.parameters, testCase.result, testCase.proc, 1)
 	require.EqualError(t, err, want)
 	require.Equal(t, uint16(moerr.ER_INVALID_JSON_CHARSET), err.(*moerr.Error).MySQLCode())
 }
@@ -522,7 +434,7 @@ func TestJSONMemberOfRejectsUnsupportedRightDomainAtExecution(t *testing.T) {
 	)
 	defer testCase.Free()
 	require.NoError(t, testCase.result.PreExtendAndReset(1))
-	err := testCase.fn(testCase.parameters, testCase.result, testCase.proc, 1, nil)
+	err := testCase.fn(testCase.parameters, testCase.result, testCase.proc, 1)
 	require.EqualError(t, err,
 		"Invalid data type for JSON data in argument 2 to function member of; a JSON string or JSON type is required.")
 }
@@ -539,7 +451,7 @@ func TestJSONMemberOfCountEvaluableRows(t *testing.T) {
 		jsonMemberOf,
 	)
 	defer testCase.Free()
-	require.Equal(t, 2, jsonMemberOfCountEvaluableRows(testCase.parameters[0], 4, nil))
+	require.Equal(t, 2, jsonMemberOfCountEvaluableRows(testCase.parameters[0], 4))
 	require.False(t, jsonOverlapShouldPrepareScalar(512, 2))
 	require.True(t, jsonOverlapShouldPrepareScalar(512, 20))
 }
@@ -550,15 +462,14 @@ func TestJSONMemberOfRejectsBinaryRightRuntimeProvenance(t *testing.T) {
 		proc,
 		[]FunctionTestInput{
 			NewFunctionTestInput(types.T_int64.ToType(), []int64{1}, nil),
-			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{`[1]`}, nil),
+			NewFunctionTestConstInput(types.T_varbinary.ToType(), []string{`[1]`}, nil),
 		},
 		NewFunctionTestResult(types.T_int64.ToType(), false, nil, nil),
 		jsonMemberOf,
 	)
 	defer testCase.Free()
-	testCase.parameters[1].SetIsBinaryString(true)
 	require.NoError(t, testCase.result.PreExtendAndReset(1))
-	err := testCase.fn(testCase.parameters, testCase.result, proc, 1, nil)
+	err := testCase.fn(testCase.parameters, testCase.result, proc, 1)
 	require.EqualError(t, err, "Cannot create a JSON value from a string with CHARACTER SET 'binary'.")
 	require.Equal(t, uint16(moerr.ER_INVALID_JSON_CHARSET), err.(*moerr.Error).MySQLCode())
 }
@@ -592,70 +503,4 @@ func TestJSONMemberOfPreservesSpecialScalarDomains(t *testing.T) {
 			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{geoJSON}, nil),
 		},
 		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1}, nil))
-}
-
-func TestJSONMemberOfPreparedSpecialDomains(t *testing.T) {
-	const geoJSON = `[{"type":"Point","coordinates":[1,2]}]`
-	proc := testutil.NewProcess(t)
-	preparedGeometry := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_text.ToType(), []string{string(encodeGeometryPayload("POINT(1 2)", 0, false))}, nil),
-			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{geoJSON}, nil),
-		},
-		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1}, nil),
-		jsonMemberOf,
-	)
-	defer preparedGeometry.Free()
-	preparedGeometry.parameters[0].SetPrepareParamType(types.T_geometry)
-	preparedGeometry.parameters[0].SetPrepareParamKind(vector.PrepareParamNone)
-	succeed, message := preparedGeometry.Run()
-	require.True(t, succeed, message)
-
-	preparedEnum := NewFunctionTestCase(
-		proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_text.ToType(), []string{"red"}, nil),
-			NewFunctionTestConstInput(types.T_varchar.ToType(), []string{`["red"]`}, nil),
-		},
-		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1}, nil),
-		jsonMemberOf,
-	)
-	defer preparedEnum.Free()
-	preparedEnum.parameters[0].SetPrepareParamType(types.T_enum)
-	preparedEnum.parameters[0].SetPrepareParamKind(vector.PrepareParamNone)
-	succeed, message = preparedEnum.Run()
-	require.True(t, succeed, message)
-}
-
-func TestJSONMemberOfRejectsLossyPreparedDomains(t *testing.T) {
-	// Children are sequential; each case owns its vectors and result.
-	proc := testutil.NewProcess(t)
-	for _, test := range []struct {
-		name string
-		typ  types.T
-		data any
-	}{
-		{name: "bit", typ: types.T_bit, data: "266"},
-		{name: "vecf32", typ: types.T_array_float32, data: "[1 2]"},
-		{name: "vecf64", typ: types.T_array_float64, data: "[1 2]"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			testCase := NewFunctionTestCase(
-				proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_text.ToType(), []string{test.data.(string)}, nil),
-					NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"[1]"}, nil),
-				},
-				NewFunctionTestResult(types.T_int64.ToType(), false, nil, nil),
-				jsonMemberOf,
-			)
-			defer testCase.Free()
-			testCase.parameters[0].SetPrepareParamType(test.typ)
-			testCase.parameters[0].SetPrepareParamKind(vector.PrepareParamNone)
-			require.NoError(t, testCase.result.PreExtendAndReset(1))
-			err := testCase.fn(testCase.parameters, testCase.result, proc, 1, nil)
-			require.Error(t, err)
-		})
-	}
 }

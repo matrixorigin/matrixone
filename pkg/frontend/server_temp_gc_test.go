@@ -79,8 +79,8 @@ func (t *stubTxnExec) Txn() client.TxnOperator { return nil }
 // buildResult constructs executor.Result with two varchar columns.
 func buildResult(dbs, names []string) executor.Result {
 	mp := mpool.MustNewZeroNoFixed()
-	vecDB := vector.NewVec(types.T_varchar.ToType())
-	vecName := vector.NewVec(types.T_varchar.ToType())
+	vecDB := vector.NewVec(types.T_varchar.ToType(), mp)
+	vecName := vector.NewVec(types.T_varchar.ToType(), mp)
 	for _, v := range dbs {
 		_ = vector.AppendBytes(vecDB, []byte(v), false, mp)
 	}
@@ -123,7 +123,7 @@ func TestCleanOrphanTempTables(t *testing.T) {
 
 	// mock ExecWithResult
 	origExecWithResult := iscp.ExecWithResult
-	iscp.ExecWithResult = func(ctx context.Context, sql, cnUUID string, txn client.TxnOperator) (executor.Result, error) {
+	iscp.ExecWithResult = func(ctx context.Context, sql, cnUUID string, txn client.TxnOperator, _ ...executor.StatementOption) (executor.Result, error) {
 		return exec.Exec(ctx, sql, executor.Options{})
 	}
 	defer func() { iscp.ExecWithResult = origExecWithResult }()
@@ -160,7 +160,7 @@ func TestStartTempTableGC_Lifecycle(t *testing.T) {
 	// We mock ExecWithResult to signal via a channel.
 	called := make(chan struct{}, 1)
 	origExecWithResult := iscp.ExecWithResult
-	iscp.ExecWithResult = func(ctx context.Context, sql, cnUUID string, txn client.TxnOperator) (executor.Result, error) {
+	iscp.ExecWithResult = func(ctx context.Context, sql, cnUUID string, txn client.TxnOperator, _ ...executor.StatementOption) (executor.Result, error) {
 		select {
 		case called <- struct{}{}:
 		default:
@@ -216,7 +216,7 @@ func TestStartTempTableGC_PanicRecovery(t *testing.T) {
 	recovered := make(chan struct{}, 1)
 
 	origExecWithResult := iscp.ExecWithResult
-	iscp.ExecWithResult = func(ctx context.Context, sql, cnUUID string, txn client.TxnOperator) (executor.Result, error) {
+	iscp.ExecWithResult = func(ctx context.Context, sql, cnUUID string, txn client.TxnOperator, _ ...executor.StatementOption) (executor.Result, error) {
 		n := callCount.Add(1)
 		if n == 1 {
 			panic("simulated panic in GC")

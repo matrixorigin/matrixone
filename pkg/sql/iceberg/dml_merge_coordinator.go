@@ -169,7 +169,7 @@ func (c *DMLMergeCoordinator) AppendWithProcess(proc *process.Process, bat *batc
 		if err := c.budget.reserve(ctx, retainedBytes); err != nil {
 			return err
 		}
-		cloned, err := updateBatch.CloneSelectedColumns(replacementCols, append([]string(nil), c.replacementAttrs...), proc.Mp())
+		cloned, err := updateBatch.CloneSelectedColumns(replacementCols, proc.Mp())
 		if err != nil {
 			c.budget.release(retainedBytes)
 			return api.ToMOErr(ctx, api.WrapError(api.ErrInternal, "Iceberg DML merge coordinator failed to clone matched update rows", nil, err))
@@ -187,7 +187,7 @@ func (c *DMLMergeCoordinator) AppendWithProcess(proc *process.Process, bat *batc
 		if err := c.budget.reserve(ctx, retainedBytes); err != nil {
 			return err
 		}
-		cloned, err := insertBatch.CloneSelectedColumns(replacementCols, append([]string(nil), c.replacementAttrs...), proc.Mp())
+		cloned, err := insertBatch.CloneSelectedColumns(replacementCols, proc.Mp())
 		if err != nil {
 			c.budget.release(retainedBytes)
 			return api.ToMOErr(ctx, api.WrapError(api.ErrInternal, "Iceberg DML merge coordinator failed to clone unmatched insert rows", nil, err))
@@ -236,7 +236,7 @@ func (c *DMLMergeCoordinator) rejectDuplicateMatchedTargets(ctx context.Context,
 		if err != nil {
 			return err
 		}
-		key := lengthPrefixedKey(path, strconv.FormatInt(ordinal, 10))
+		key := api.LengthPrefixedKey(path, strconv.FormatInt(ordinal, 10))
 		if _, exists := c.matchedRows[key]; exists {
 			return api.ToMOErr(ctx, api.NewError(api.ErrMetadataInvalid, "Iceberg MERGE matched multiple source rows for the same target row", map[string]string{
 				"path":        api.RedactPath(path),
@@ -277,7 +277,7 @@ func (c *DMLMergeCoordinator) Commit(ctx context.Context) error {
 	req := DMLMergeActionStreamRequest{
 		TableLocation:                   "",
 		Schema:                          c.spec.Schema,
-		Base:                            c.commitBase(),
+		Base:                            resolveDMLCommitBase(c.spec.Base, c.writeReq),
 		DeleteSchemaID:                  c.spec.DeleteSchemaID,
 		ObjectWriter:                    c.spec.ObjectWriter,
 		MatchedDeletes:                  matchedDeletes,
@@ -324,21 +324,21 @@ func (c *DMLMergeCoordinator) splitMergeActionBatch(ctx context.Context, bat *ba
 		switch normalizeMergeAction(action) {
 		case api.DMLMergeActionDelete:
 			if deleteBatch == nil {
-				deleteBatch = emptyBatchLike(bat)
+				deleteBatch = emptyBatchLike(bat, mp)
 			}
 			if err := deleteBatch.UnionOne(bat, int64(row), mp); err != nil {
 				return nil, nil, nil, api.ToMOErr(ctx, api.WrapError(api.ErrInternal, "Iceberg DML merge coordinator failed to copy delete row", nil, err))
 			}
 		case api.DMLMergeActionUpdate:
 			if updateBatch == nil {
-				updateBatch = emptyBatchLike(bat)
+				updateBatch = emptyBatchLike(bat, mp)
 			}
 			if err := updateBatch.UnionOne(bat, int64(row), mp); err != nil {
 				return nil, nil, nil, api.ToMOErr(ctx, api.WrapError(api.ErrInternal, "Iceberg DML merge coordinator failed to copy update row", nil, err))
 			}
 		case api.DMLMergeActionInsert:
 			if insertBatch == nil {
-				insertBatch = emptyBatchLike(bat)
+				insertBatch = emptyBatchLike(bat, mp)
 			}
 			if err := insertBatch.UnionOne(bat, int64(row), mp); err != nil {
 				return nil, nil, nil, api.ToMOErr(ctx, api.WrapError(api.ErrInternal, "Iceberg DML merge coordinator failed to copy insert row", nil, err))
@@ -369,17 +369,16 @@ func normalizeMergeAction(action string) string {
 	}
 }
 
-func emptyBatchLike(src *batch.Batch) *batch.Batch {
+func emptyBatchLike(src *batch.Batch, mp *mpool.MPool) *batch.Batch {
 	if src == nil {
 		return nil
 	}
 	out := batch.NewWithSize(len(src.Vecs))
-	out.Attrs = append([]string(nil), src.Attrs...)
 	for idx, vec := range src.Vecs {
 		if vec == nil {
 			continue
 		}
-		out.Vecs[idx] = vector.NewVec(*vec.GetType())
+		out.Vecs[idx] = vector.NewVec(*vec.GetType(), mp)
 	}
 	return out
 }
@@ -407,32 +406,6 @@ func (c *DMLMergeCoordinator) replacementBatches(bats []*batch.Batch) []DMLRepla
 		})
 	}
 	return out
-}
-
-func (c *DMLMergeCoordinator) commitBase() dml.CommitBase {
-	base := c.spec.Base
-	if len(base.Namespace) == 0 && c.writeReq.Namespace != "" {
-		base.Namespace = dottedNamespace(c.writeReq.Namespace)
-	}
-	if base.Table == "" {
-		base.Table = c.writeReq.Table
-	}
-	if base.TargetRef == "" {
-		base.TargetRef = firstNonEmpty(c.writeReq.DMLScan.Ref, c.writeReq.DefaultRef, "main")
-	}
-	if base.IdempotencyKey == "" {
-		base.IdempotencyKey = firstNonEmpty(c.writeReq.IdempotencyKey, c.writeReq.StatementID)
-	}
-	if base.StatementID == "" {
-		base.StatementID = firstNonEmpty(c.writeReq.StatementID, c.writeReq.IdempotencyKey)
-	}
-	if base.BaseSnapshotID == 0 {
-		base.BaseSnapshotID = c.writeReq.DMLScan.BaseSnapshotID
-	}
-	if base.BaseSchemaID == 0 {
-		base.BaseSchemaID = c.writeReq.DMLScan.BaseSchemaID
-	}
-	return base
 }
 
 func (c *DMLMergeCoordinator) cleanReplacementBatches() {

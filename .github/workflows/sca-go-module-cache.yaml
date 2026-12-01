@@ -1,21 +1,6 @@
 name: Warm SCA caches
 
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - go.mod
-      - go.sum
-      - .golangci.yml
-      - Makefile
-      - cgo/*.c
-      - cgo/*.h
-      - cgo/Makefile
-      - thirdparties/Makefile
-      - thirdparties/*.tar.gz
-      - thirdparties/download
-      - .github/workflows/sca-go-module-cache.yaml
   schedule:
     # Keep the pre-existing module/native/tool caches inside the configured
     # retention window. The expensive analysis below runs only on a cache miss,
@@ -38,7 +23,10 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-      - name: Configure Shanghai Go proxy
+        with:
+          fetch-depth: 1
+      - &sca-proxy
+        name: Configure Shanghai Go proxy
         if: ${{ !vars.SCA_RUNNER_LABEL || contains(vars.SCA_RUNNER_LABEL, 'shanghai') }}
         run: |
           echo "GOPROXY=http://goproxy.goproxy.svc.cluster.local|https://goproxy.cn|direct" >> "$GITHUB_ENV"
@@ -135,6 +123,52 @@ jobs:
           # action IDs. Keep this path identical to the PR consumer instead of
           # moving it into a fresh mktemp directory on every job.
           test "$(go env GOMODCACHE)" = "$GITHUB_WORKSPACE/.sca-go-module-cache"
+      # Publish the small tool bundle before native/analysis work can fail.
+      - &tool-key
+        name: Resolve static-check tool cache metadata
+        id: static-check-tool-cache-metadata
+        run: |
+          set -euo pipefail
+          sed -n '/^install-static-check-tools:/,/^$/p' Makefile > "$RUNNER_TEMP/sca-tool-recipe"
+          test -s "$RUNNER_TEMP/sca-tool-recipe"
+          recipe_hash=$(sha256sum "$RUNNER_TEMP/sca-tool-recipe" | cut -d' ' -f1)
+          go_version=$(go env GOVERSION)
+          echo "key=matrixone-sca-tools-v1-$RUNNER_OS-$RUNNER_ARCH-$go_version-$recipe_hash" >> "$GITHUB_OUTPUT"
+      - &restore-tools
+        name: Restore static-check tools
+        id: static-check-tool-cache
+        uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: .sca-static-check-tools
+          key: ${{ steps.static-check-tool-cache-metadata.outputs.key }}
+          lookup-only: ${{ env.SCA_TOOLS_LOOKUP_ONLY == 'true' }}
+      - &install-tools
+        name: Install static-check tools
+        if: steps.static-check-tool-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          # Make recipes install through both GOPATH/bin and GOBIN. Give this
+          # bundle its own binaries while reusing the runner's module cache.
+          tool_root="$(mktemp -d "$RUNNER_TEMP/sca-tools.XXXXXX")"
+          GOMODCACHE="$(go env GOMODCACHE)" GOPATH="$tool_root" GOBIN="$tool_root/bin" \
+            make install-static-check-tools
+          mkdir .sca-static-check-tools
+          mv "$tool_root/bin/"{golangci-lint,molint,license-eye} .sca-static-check-tools/
+      - &verify-tools
+        name: Verify static-check tools
+        if: env.SCA_TOOLS_LOOKUP_ONLY != 'true' || steps.static-check-tool-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          .sca-static-check-tools/golangci-lint --version
+          .sca-static-check-tools/molint -flags > /dev/null
+          .sca-static-check-tools/license-eye --help > /dev/null
+      - &save-tools
+        name: Save static-check tools
+        if: steps.static-check-tool-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: .sca-static-check-tools
+          key: ${{ steps.static-check-tool-cache.outputs.cache-primary-key }}
       - name: Restore golangci-lint analysis cache
         id: golangci-analysis-cache
         uses: matrixorigin/CI/actions/restore-sca-analysis-cache@main
@@ -245,39 +279,6 @@ jobs:
             cgo/libmo.a
             cgo/libmo.so
           key: ${{ steps.native-cache.outputs.cache-primary-key }}
-      - name: Resolve static-check tool cache metadata
-        id: static-check-tool-cache-metadata
-        run: |
-          set -euo pipefail
-          recipe_hash="$(sed -n '/^install-static-check-tools:/,/^$/p' Makefile | sha256sum | awk '{print $1}')"
-          test -n "$recipe_hash"
-          echo "recipe-hash=$recipe_hash" >> "$GITHUB_OUTPUT"
-      - name: Restore static-check tools
-        id: static-check-tool-cache
-        uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
-        with:
-          path: .sca-static-check-tools
-          key: matrixone-sca-tools-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.go-module-cache-metadata.outputs.version }}-${{ steps.static-check-tool-cache-metadata.outputs.recipe-hash }}
-      - name: Install static-check tools
-        if: steps.static-check-tool-cache.outputs.cache-hit != 'true'
-        run: |
-          set -euo pipefail
-          make install-static-check-tools
-          mkdir .sca-static-check-tools
-          tool_bin="$(go env GOPATH)/bin"
-          cp "$tool_bin/golangci-lint" "$tool_bin/molint" "$tool_bin/license-eye" .sca-static-check-tools/
-      - name: Verify static-check tools
-        run: |
-          set -euo pipefail
-          test -x .sca-static-check-tools/golangci-lint
-          test -x .sca-static-check-tools/molint
-          test -x .sca-static-check-tools/license-eye
-      - name: Save static-check tools
-        if: steps.static-check-tool-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
-        with:
-          path: .sca-static-check-tools
-          key: ${{ steps.static-check-tool-cache.outputs.cache-primary-key }}
       - name: Prepare SCA environment
         run: |
           set -euo pipefail
@@ -357,3 +358,35 @@ jobs:
         with:
           path: .sca-golangci-analysis-cache
           key: ${{ steps.golangci-analysis-cache.outputs.cache-primary-key }}
+
+  warm-release-sca-tools:
+    name: Warm 4.2-dev SCA tools
+    if: github.ref == 'refs/heads/main'
+    runs-on: ${{ vars.SCA_RUNNER_LABEL || 'arm64-mo-shanghai-4c8g' }}
+    timeout-minutes: 45
+    env:
+      SCA_TOOLS_LOOKUP_ONLY: 'true'
+    steps:
+      # Publishing in the default branch scope makes this exact release key
+      # visible to PRs. A warm hit only needs the recipe and Go version.
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: 4.2-dev
+          sparse-checkout: |
+            /Makefile
+            /go.mod
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - *sca-proxy
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - *tool-key
+      - *restore-tools
+      - name: Materialize the release source on a cache miss
+        if: steps.static-check-tool-cache.outputs.cache-hit != 'true'
+        run: git sparse-checkout disable
+      - *install-tools
+      - *verify-tools
+      - *save-tools

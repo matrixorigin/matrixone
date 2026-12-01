@@ -4,7 +4,7 @@
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
+//      http://www.apache.org/licenses/LICENSE-2.0
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -16,57 +16,146 @@ package indexwrapper
 
 import (
 	"context"
+	"errors"
 	"testing"
-
-	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
+	"github.com/stretchr/testify/require"
 )
 
-func TestContainsSkipsDuplicateAbortedOffsets(t *testing.T) {
-	mp := mpool.MustNewZero()
-	defer mpool.DeleteMPool(mp)
+func TestMutIndexDeleteAtPreservesOtherPositions(t *testing.T) {
 	idx := NewMutIndex(types.T_int32.ToType())
+	keys := containers.MakeVector(types.T_int32.ToType(), common.DefaultAllocator)
+	defer containers.ReleaseVector(keys)
+	keys.MustAppendValue(int32(7), false)
+	keys.MustAppendValue(int32(7), false)
+	require.NoError(t, idx.BatchUpsert(keys, 0))
 
-	insert := func(offset int) {
-		vec := vector.NewVec(types.T_int32.ToType())
-		require.NoError(t, vector.AppendFixed(vec, int32(7), false, mp))
-		require.NoError(t, idx.BatchUpsert(vec, offset))
-		vec.Free(mp)
+	require.NoError(t, idx.DeleteAt(int32(7), 0))
+	rows, err := idx.GetActiveRow(int32(7))
+	require.NoError(t, err)
+	require.Equal(t, []uint32{1}, rows)
+}
+
+func TestForeachRowsByKeysSkipsNullAndMissingKeys(t *testing.T) {
+	idx := NewMutIndex(types.T_int32.ToType())
+	indexed := containers.MakeVector(types.T_int32.ToType(), common.DefaultAllocator)
+	defer containers.ReleaseVector(indexed)
+	indexed.MustAppendValue(int32(7), false)
+	indexed.MustAppendValue(int32(8), false)
+	indexed.MustAppendValue(int32(7), false)
+	require.NoError(t, idx.BatchUpsert(indexed, 0))
+
+	query := containers.MakeVector(types.T_int32.ToType(), common.DefaultAllocator)
+	defer containers.ReleaseVector(query)
+	query.MustAppendValue(int32(7), false)
+	query.MustAppendValue(nil, true)
+	query.MustAppendValue(int32(9), false)
+	queryZM := index.NewZM(types.T_int32, 0)
+	require.NoError(t, index.BatchUpdateZM(queryZM, query))
+
+	var rows []uint32
+	require.NoError(t, idx.ForeachRowsByKeys(
+		query, queryZM,
+		func(row uint32) { rows = append(rows, row) },
+	))
+	require.Equal(t, []uint32{0, 2}, rows)
+}
+
+func TestGetDuplicatedRowsSkipsIneligibleCandidates(t *testing.T) {
+	idx := NewMutIndex(types.T_int32.ToType())
+	indexedKeys := containers.MakeVector(types.T_int32.ToType(), common.DefaultAllocator)
+	defer containers.ReleaseVector(indexedKeys)
+	for i := 0; i < 3; i++ {
+		indexedKeys.MustAppendValue(int32(7), false)
 	}
-	insert(0)
-	insert(1)
+	require.NoError(t, idx.BatchUpsert(indexedKeys, 0))
 
-	check := func(skipFn func(uint32) error) bool {
-		keys := vector.NewVec(types.T_int32.ToType())
-		require.NoError(t, vector.AppendFixed(keys, int32(7), false, mp))
-		err := idx.Contains(
-			context.Background(),
-			keys,
-			index.NewZM(types.T_int32, 0),
-			&types.Blockid{},
-			skipFn,
-			mp,
-		)
-		require.NoError(t, err)
-		deleted := keys.IsNull(0)
-		keys.Free(mp)
-		return deleted
-	}
+	query := containers.MakeVector(types.T_int32.ToType(), common.DefaultAllocator)
+	defer containers.ReleaseVector(query)
+	query.MustAppendValue(int32(7), false)
+	rowIDs := containers.MakeVector(types.T_Rowid.ToType(), common.DefaultAllocator)
+	defer containers.ReleaseVector(rowIDs)
+	rowIDs.MustAppendValue(nil, true)
 
-	require.True(t, check(func(row uint32) error {
-		if row == 0 {
-			return index.ErrNotFound
-		}
-		return nil
-	}), "a live retry offset must still classify the key as deleted")
-	require.False(t, check(func(uint32) error {
-		return index.ErrNotFound
-	}), "all-aborted offsets must leave the key visible")
+	objID := types.NewObjectid()
+	blkID := types.NewBlockidWithObjectID(&objID, 0)
+	err := idx.GetDuplicatedRows(
+		context.Background(),
+		query,
+		nil,
+		&blkID,
+		rowIDs,
+		func(row uint32) bool { return row < 3 },
+		func(row uint32) error {
+			if row > 0 {
+				return index.ErrNotFound
+			}
+			return nil
+		},
+		common.DefaultAllocator,
+	)
+	require.NoError(t, err)
+	require.False(t, rowIDs.IsNull(0))
+	rid := rowIDs.GetValue(0).(types.Rowid)
+	require.Equal(t, uint32(0), rid.GetRowOffset())
+
+	skippedRowIDs := containers.MakeVector(types.T_Rowid.ToType(), common.DefaultAllocator)
+	defer containers.ReleaseVector(skippedRowIDs)
+	skippedRowIDs.MustAppendValue(nil, true)
+	err = idx.GetDuplicatedRows(
+		context.Background(),
+		query,
+		nil,
+		&blkID,
+		skippedRowIDs,
+		func(row uint32) bool { return row < 3 },
+		func(uint32) error { return index.ErrNotFound },
+		common.DefaultAllocator,
+	)
+	require.NoError(t, err)
+	require.True(t, skippedRowIDs.IsNull(0))
+}
+
+func TestGetDuplicatedRowsChecksOnlyMatchingRows(t *testing.T) {
+	idx := NewMutIndex(types.T_int32.ToType())
+	defer idx.Close()
+	indexed := containers.MakeVector(types.T_int32.ToType(), common.DefaultAllocator)
+	defer containers.ReleaseVector(indexed)
+	indexed.MustAppendValue(int32(7), false)
+	indexed.MustAppendValue(int32(9), false)
+	require.NoError(t, idx.BatchUpsert(indexed, 0))
+
+	query := containers.MakeVector(types.T_int32.ToType(), common.DefaultAllocator)
+	defer containers.ReleaseVector(query)
+	query.MustAppendValue(int32(8), false) // Inside the zonemap, absent from ART.
+	query.MustAppendValue(int32(9), false)
+	rowIDs := containers.MakeVector(types.T_Rowid.ToType(), common.DefaultAllocator)
+	defer containers.ReleaseVector(rowIDs)
+	rowIDs.MustAppendValue(nil, true)
+	rowIDs.MustAppendValue(nil, true)
+
+	var checked []uint32
+	blockID := types.Blockid{}
+	err := idx.GetDuplicatedRows(
+		context.Background(), query, nil, &blockID,
+		rowIDs,
+		func(row uint32) bool {
+			checked = append(checked, row)
+			return true
+		},
+		nil, common.DefaultAllocator,
+	)
+	require.NoError(t, err)
+	require.True(t, rowIDs.IsNull(0))
+	require.False(t, rowIDs.IsNull(1))
+	require.Equal(t, []uint32{1}, checked)
 }
 
 func TestGetDuplicatedRowsWindow(t *testing.T) {
@@ -92,17 +181,17 @@ func TestGetDuplicatedRowsWindow(t *testing.T) {
 			defer mpool.DeleteMPool(mp)
 			idx := NewMutIndex(types.T_int32.ToType())
 			defer idx.Close()
-			keys := vector.NewVec(types.T_int32.ToType())
+			keys := vector.NewVec(types.T_int32.ToType(), mp)
 			defer keys.Free(mp)
 			require.NoError(t, vector.AppendFixed(keys, int32(7), false, mp))
 			for _, offset := range tc.offsets {
 				require.NoError(t, idx.BatchUpsert(keys, offset))
 			}
-			rows := vector.NewVec(types.T_Rowid.ToType())
+			rows := vector.NewVec(types.T_Rowid.ToType(), mp)
 			defer rows.Free(mp)
 			require.NoError(t, vector.AppendFixed(rows, types.Rowid{}, true, mp))
 			err := idx.GetDuplicatedRows(context.Background(), keys, index.NewZM(types.T_int32, 0), &types.Blockid{}, rows,
-				func() (int32, int32, error) { return tc.min, tc.max, nil },
+				func(row uint32) bool { return int32(row) >= tc.min && int32(row) < tc.max },
 				func(row uint32) error {
 					if tc.aborted[row] {
 						return index.ErrNotFound
@@ -123,4 +212,108 @@ func TestGetDuplicatedRowsWindow(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestContainsSkipsIneligibleTombstoneCandidates(t *testing.T) {
+	idx := NewMutIndex(types.T_Rowid.ToType())
+	objID := types.NewObjectid()
+	blkID := types.NewBlockidWithObjectID(&objID, 0)
+	rowID := types.NewRowid(&blkID, 42)
+
+	indexedKeys := containers.MakeVector(types.T_Rowid.ToType(), common.DefaultAllocator)
+	defer containers.ReleaseVector(indexedKeys)
+	for i := 0; i < 3; i++ {
+		indexedKeys.MustAppendValue(rowID, false)
+	}
+	require.NoError(t, idx.BatchUpsert(indexedKeys, 0))
+
+	query := containers.MakeVector(types.T_Rowid.ToType(), common.DefaultAllocator)
+	defer containers.ReleaseVector(query)
+	query.MustAppendValue(rowID, false)
+	err := idx.Contains(
+		context.Background(),
+		query,
+		nil,
+		&blkID,
+		func(row uint32) error {
+			if row > 0 {
+				return index.ErrNotFound
+			}
+			return nil
+		},
+		common.DefaultAllocator,
+	)
+	require.NoError(t, err)
+	require.True(t, query.IsNull(0))
+
+	allSkipped := containers.MakeVector(types.T_Rowid.ToType(), common.DefaultAllocator)
+	defer containers.ReleaseVector(allSkipped)
+	allSkipped.MustAppendValue(rowID, false)
+	err = idx.Contains(
+		context.Background(),
+		allSkipped,
+		nil,
+		&blkID,
+		func(uint32) error { return index.ErrNotFound },
+		common.DefaultAllocator,
+	)
+	require.NoError(t, err)
+	require.False(t, allSkipped.IsNull(0))
+
+	conflicting := containers.MakeVector(types.T_Rowid.ToType(), common.DefaultAllocator)
+	defer containers.ReleaseVector(conflicting)
+	conflicting.MustAppendValue(rowID, false)
+	conflictErr := errors.New("prepared tombstone conflict")
+	err = idx.Contains(
+		context.Background(),
+		conflicting,
+		nil,
+		&blkID,
+		func(row uint32) error {
+			if row == 2 {
+				return index.ErrNotFound
+			}
+			return conflictErr
+		},
+		common.DefaultAllocator,
+	)
+	require.ErrorIs(t, err, conflictErr)
+	require.False(t, conflicting.IsNull(0))
+}
+
+func TestContainsReturnsTombstoneBitmapCapacityError(t *testing.T) {
+	const capacity = 1 << 20
+	pool, err := mpool.NewMPool(t.Name(), capacity, mpool.NoFixed)
+	require.NoError(t, err)
+	defer mpool.DeleteMPool(pool)
+
+	objID := types.NewObjectid()
+	blkID := types.NewBlockidWithObjectID(&objID, 0)
+	rowID := types.NewRowid(&blkID, 42)
+	keys := containers.MakeVector(types.T_Rowid.ToType(), pool)
+	defer containers.ReleaseVector(keys)
+	keys.MustAppendValue(rowID, false)
+
+	idx := NewMutIndex(types.T_Rowid.ToType())
+	defer idx.Close()
+	require.NoError(t, idx.BatchUpsert(keys, 0))
+
+	contains := func(skip func(uint32) error) error {
+		return idx.Contains(t.Context(), keys, nil, &blkID, skip, pool)
+	}
+	before := pool.CurrNB()
+	t.Run("under pressure", func(t *testing.T) {
+		filler, err := pool.Alloc(capacity-int(before), true)
+		require.NoError(t, err)
+		defer pool.Free(filler)
+		require.NoError(t, contains(func(uint32) error { return index.ErrNotFound }))
+		require.False(t, keys.IsNull(0))
+		err = contains(func(uint32) error { return nil })
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrMPoolCapacity), "%v", err)
+		require.False(t, keys.IsNull(0))
+		require.EqualValues(t, capacity, pool.CurrNB())
+	})
+	require.Equal(t, before, pool.CurrNB())
+	require.NoError(t, contains(func(uint32) error { return nil }))
+	require.True(t, keys.IsNull(0))
 }

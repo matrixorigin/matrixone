@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"maps"
 	"math"
 	gotrace "runtime/trace"
 	"strings"
@@ -38,6 +39,7 @@ import (
 	util2 "github.com/matrixorigin/matrixone/pkg/util"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/matrixorigin/matrixone/pkg/util/resource"
 	"github.com/matrixorigin/matrixone/pkg/util/trace"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -50,6 +52,26 @@ type runSQLCoordinator interface {
 
 type runSQLCoordinatorWithSQL interface {
 	CancelAndWaitRunningSQLWithSQL(ctx context.Context, keepToken uint64, currentSQL string) error
+}
+
+var errPythonRoutineInRetryPlan = moerr.NewInternalErrorNoCtx("retry plan contains a Python routine")
+
+// A worker can have run on another CN even when this coordinator only saw a
+// transaction conflict. Inspect the failed attempt's bound expressions,
+// including a DDL's source query, before allowing a new execution generation.
+func planMayReplayPython(p *plan.Plan) bool {
+	query := p.GetQuery()
+	if query == nil {
+		query = p.GetDdl().GetQuery()
+	}
+	return plan.VisitExpressionsInOwner(query, func(root *plan.Expr) error {
+		return plan.VisitExprTree(root, func(expr *plan.Expr) error {
+			if expr.GetF().GetRoutineCall().GetPython() != nil {
+				return errPythonRoutineInRetryPlan
+			}
+			return nil
+		})
+	}) != nil
 }
 
 func statementHasSQLCalcFoundRows(stmt tree.Statement) bool {
@@ -148,17 +170,35 @@ func (c *Compile) Compile(
 		v2.TxnStatementCompileDurationHistogram.Observe(time.Since(compileStart).Seconds())
 	}()
 
+	requiresCapturedExecution := plan2.HasCapturedExecutionAccess(queryPlan)
+	if requiresCapturedExecution && (!c.capturedExecutionAllowed(execTopContext) || !c.capturedExecutionPlacementAllowed(queryPlan)) {
+		return ErrExecutionIntentDrift
+	}
+	if c.preflightPending && (c.capturedExecutionTopology || requiresCapturedExecution) &&
+		!c.capturedExecutionAllowed(execTopContext) {
+		return ErrExecutionIntentDrift
+	}
+	if c.preflightPending {
+		if c.txnOffsetPending {
+			c.TxnOffset = txnOffsetOfCompile(c.proc)
+			c.txnOffsetPending = false
+		}
+		c.proc.SetMessageBoard(c.MessageBoard)
+		c.preflightPending = false
+	}
+
 	// Reject unsupported lock policies before query scheduling, source/scope
 	// construction, Sirius offload, or any later MergeRun can publish work.
-	if err = c.validateNonBlockingLockPlan(queryPlan); err != nil {
+	if err = c.validateLockPlan(queryPlan); err != nil {
 		return err
 	}
+	c.capturedExecutionTopology = c.capturedExecutionTopology || requiresCapturedExecution
 
 	// Refresh borrowed CREATE plans before effects without advancing or
 	// rolling back the caller's workspace statement. This also covers
 	// frontend background execution and reused Compile instances.
 	if c.proc != nil && c.proc.IncrStatementDisabled() {
-		if err = validateTemporalResultProtocol(c.proc, queryPlan); err != nil {
+		if err = validateTemporalResultContracts(queryPlan); err != nil {
 			return err
 		}
 		queryPlan, err = c.prepareCreateNamePlan(queryPlan)
@@ -169,14 +209,14 @@ func (c *Compile) Compile(
 	if err = plan.RequireLegacyCollations(queryPlan); err != nil {
 		return err
 	}
-	if err = validateTemporalResultProtocol(c.proc, queryPlan); err != nil {
+	if err = validateTemporalResultContracts(queryPlan); err != nil {
 		return err
 	}
-	if err = validateOctStringProtocol(c.proc, queryPlan); err != nil {
-		return err
-	}
-	if err = validateHexMySQLNumericProtocol(c.proc, queryPlan); err != nil {
-		return err
+	if c.indexMaintenanceSpec != nil {
+		c.indexMaintenanceNodeID, err = selectIndexMaintenanceNode(queryPlan.GetQuery(), c.indexMaintenanceSpec, c.indexMaintenanceLiterals)
+		if err != nil {
+			return err
+		}
 	}
 
 	c.proc.BeginFoundRowsStatement(statementHasSQLCalcFoundRows(c.stmt))
@@ -184,9 +224,6 @@ func (c *Compile) Compile(
 
 	// clear the last query context to avoid process reuse.
 	c.proc.ResetQueryContext()
-
-	// clear the clone txn operator to avoid reuse.
-	c.proc.ResetCloneTxnOperator()
 
 	// Bind a new plan to the transaction snapshot before any pipeline or
 	// pre-pipeline lock can advance an RC transaction's mutable snapshot. A
@@ -425,7 +462,7 @@ func expressionsContainUnresolvedFullText(expressions []*plan.Expr) bool {
 // Run executes the pipeline and returns the result.
 func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 	defer func() { err = process.UnwrapPipelineFailure(err) }()
-	if err = validateTemporalResultProtocol(c.proc, c.pn); err != nil {
+	if err = validateTemporalResultContracts(c.pn); err != nil {
 		return nil, err
 	}
 	if c.pn.GetDdl().GetDropTable() != nil {
@@ -445,13 +482,6 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 	warningsSucceeded := false
 	defer func() { warnings.finish(warningsSucceeded, warningDestination) }()
 
-	// Cached plans can outlive the negotiated cluster capability.
-	if err = validateOctStringProtocol(c.proc, c.pn); err != nil {
-		return nil, err
-	}
-	if err = validateHexMySQLNumericProtocol(c.proc, c.pn); err != nil {
-		return nil, err
-	}
 	var txnOperator = c.proc.GetTxnOperator()
 
 	// init context for pipeline.
@@ -562,6 +592,13 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 	var coordinatorPhaseStart time.Time
 	var coordinatorPhaseBase time.Duration
 	var allocationAttempt *statementAllocationAttempt
+	localJoined, analyzed := false, false
+	defer func() {
+		if err != nil && localJoined && !analyzed {
+			resourceRecorder.publish()
+			c.capturePartialExecution(runC, uint64(retryTimes))
+		}
+	}()
 	finishAllocationAttempt := func() error {
 		if allocationAttempt == nil {
 			return nil
@@ -607,6 +644,7 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
+			localJoined = false
 			var panicErr error = moerr.NewInternalError(execTopContext, "panic while executing DML RETURNING")
 			if c.resultSink != nil {
 				panicErr = errors.Join(panicErr, c.cancelAndWaitRunningSQL(&attemptRemoteWait))
@@ -650,7 +688,8 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 		if err == nil {
 			allocationAttempt, err = runC.beginAllocationAccountAttempt()
 		}
-		if err == nil {
+		executionMayHaveStarted := err == nil
+		if executionMayHaveStarted {
 			err = runC.runPipelineAttempt(func() error {
 				preRunWall = carriedPreRunWall + time.Since(preRunOnceStart)
 				attemptPreRunWall = preRunWall
@@ -662,7 +701,9 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 				coordinatorPhaseStart = time.Time{}
 				coordinatorPhaseBase = 0
 
-				if runErr := runC.runOnce(); runErr != nil {
+				joined, runErr := runC.runOnce()
+				localJoined = joined
+				if runErr != nil {
 					return runErr
 				}
 				return runC.proc.GetQueryContextError()
@@ -694,7 +735,7 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 		// Seal before cancellation: a late terminal RPC must not leak diagnostics.
 		warnings.discard()
 		c.fatalLog(retryTimes, err)
-		if !c.canRetry(err) {
+		if !c.canRetry(err) || (executionMayHaveStarted && planMayReplayPython(runC.pn)) {
 			// runOnce may return after a local or coordinator branch fails while a
 			// remote branch is still unwinding. Quiesce every producer before the
 			// attempt-owned sink releases its file and reservations; a generation
@@ -731,7 +772,6 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 			return nil, err
 		}
 		defChanged := moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged)
-		coverageChanged := moerr.IsMoErrCode(err, moerr.ErrVectorIndexSnapshotChanged)
 		c.onLoadUniqueIndexPromotionRetry(defChanged)
 
 		retryTransitionStart := time.Now()
@@ -751,6 +791,36 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 			attemptOpen = false
 			return nil, err
 		}
+		// Tier-2 allocation-retry arbitration (design §4 D, G1/F1): the
+		// authoritative admission phase runs exactly here — at the retry
+		// quiescence boundary, after prepareRetryTransition's producer join
+		// and before the retry generation is rebuilt below. A converted
+		// sequence exhaustion pending on this statement is re-verified
+		// (publication flag, sticky window, frozen envelope facts, isolation,
+		// generic acceptance). When publication won the race the retry is
+		// declined and the client receives the ORIGINAL named exhaustion
+		// error exactly once — the delivered prefix is never replayed or
+		// duplicated.
+		if retryState := c.proc.GetSequenceRetryState(); retryState != nil {
+			if pendings := retryState.ConsumePendings(); len(pendings) > 0 {
+				admitted, verdictErr := c.arbitrateSequenceRetryAdmission(retryState, pendings, err)
+				if !admitted {
+					resourceRecorder.finishAttempt(
+						uint64(retryTimes), attemptStart, attemptPreRunWall, attemptRemoteWait, stats,
+						attemptScopes, attemptAnal, c.addr, false,
+					)
+					attemptOpen = false
+					// Prefer cancellation or the expiry decision's named
+					// terminal; ordinary declines retain the first pending.
+					cause := verdictErr
+					if cause == nil {
+						cause = pendings[0].Pending.Original
+					}
+					err = abortSinkAttempt(cause)
+					return nil, err
+				}
+			}
+		}
 		if c.resultSink != nil {
 			if abortErr := c.resultSink.AbortAttempt(c.executionGeneration, err); abortErr != nil {
 				err = errors.Join(err, abortErr)
@@ -765,6 +835,7 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 		)
 		attemptOpen = false
 		warnings.finish(false, nil)
+		localJoined = false
 		if runC != c {
 			releaseRetryCompile(runC)
 		}
@@ -786,11 +857,7 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 
 		// Retry compilation can itself emit expression diagnostics.
 		warnings = newWarningAttempt(c.proc, promoteGroupConcatCut)
-		retryContext := c.proc.GetTopContext()
-		if coverageChanged {
-			retryContext = context.WithValue(retryContext, defines.HnswSnapshotFallbackKey{}, true)
-		}
-		nextRunC, buildErr := c.buildRetryCompile(defChanged || coverageChanged, retryContext)
+		nextRunC, buildErr := c.buildRetryCompile(defChanged, false, nil)
 		carriedPreRunWall = time.Since(attemptStart)
 		attemptPreRunWall = carriedPreRunWall
 		if buildErr != nil {
@@ -817,7 +884,7 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 		}
 
 		// rebuild context for the retry.
-		runC.InitPipelineContextToRetryQuery()
+		runC.initPipelineContextToRetryQuery(c.resourceAttemptOwnerEligible)
 		carriedPreRunWall = time.Since(attemptStart)
 		attemptPreRunWall = carriedPreRunWall
 		coordinatorPhaseStart = time.Time{}
@@ -856,6 +923,7 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 	// outcome. The panic defer above remains the single terminal owner until
 	// this call returns.
 	c.AnalyzeExecPlan(runC, queryResult, stats, isExplainPhyPlan, option)
+	analyzed = true
 	if terminalErr := finishAllocationAttempt(); terminalErr != nil {
 		err = joinAllocationLifecycleErrors(err, terminalErr)
 		err = abortSinkAttempt(err)
@@ -904,6 +972,24 @@ func (c *Compile) prepareRetryTransition(remoteWait *time.Duration) error {
 	if err := c.cancelAndWaitRunningSQL(remoteWait); err != nil {
 		return err
 	}
+	// A prepared-cursor EXECUTE retains its output rows for COM_STMT_FETCH
+	// instead of publishing them, so the failed generation's prefix sits in
+	// the cursor's retained set (never delivered). Replay would append the
+	// fresh result behind that stale prefix; release the failed generation's
+	// retained rows, byte reservation and staged saved-result blocks before
+	// any new-generated output is captured (#30359 review). Running only
+	// after the generation quiesced above guarantees no pipeline can still
+	// append to the set being discarded.
+	if hook := c.proc.GetSessionInfo().RetryDiscardOutput; hook != nil {
+		// Attempt-cleanup failures abort the transition: surfacing the
+		// error declines this retry instead of rebuilding a replay over
+		// output that survived its cleanup (#30359 review). The failed
+		// cleanup retains its owner, so terminal statement cleanup can
+		// still reach those files.
+		if err := hook(); err != nil {
+			return err
+		}
+	}
 
 	topContext := c.proc.GetTopContext()
 	// clear the workspace of the failed statement
@@ -916,6 +1002,19 @@ func (c *Compile) prepareRetryTransition(remoteWait *time.Duration) error {
 	// retry generation. Otherwise a rolled-back value can change LASTVAL or
 	// CURRVAL on the retry even when the retried plan never calls that sequence.
 	c.restoreSequenceStatementState()
+	// The rewind above is a statement-failure boundary: a SETVAL/restart the
+	// failed attempt staged (SequenceObligationSet.StageRemoval) never
+	// persisted its reposition, so the issued-value protection it hid must
+	// come back — mirroring the frontend statement-rollback restore
+	// (txn.go). Without this the retried attempt would see the staged
+	// boundary as still applied and could re-issue pre-boundary values
+	// before SETVAL executes again (#30359 review). Issued-value obligations
+	// raised by the failed attempt stay recorded: RollbackLastStatement
+	// rewound the workspace but not any observed emissions, so
+	// envelope-restored protection only ever produces gaps, never reuse.
+	if seqSet := c.proc.GetSequenceObligationSet(); seqSet != nil {
+		seqSet.RestoreStaged()
+	}
 
 	// increase the statement id
 	if e := c.proc.GetTxnOperator().GetWorkspace().IncrStatementID(topContext, false); e != nil {
@@ -927,6 +1026,7 @@ func (c *Compile) prepareRetryTransition(remoteWait *time.Duration) error {
 	// generates a replacement value.
 	c.proc.SetStatementLastInsertID(0)
 	c.proc.SetLastInsertID(c.lastInsertIDBaseline)
+	c.proc.ResetODKUResult()
 
 	// clear PostDmlSqlList
 	c.proc.GetPostDmlSqlList().Clear()
@@ -978,7 +1078,18 @@ func measureRetryRemoteWait(total *time.Duration, wait func() error) (err error)
 // buildRetryCompile starts the next generation. A build or compile failure is
 // therefore a terminal outcome of that new attempt instead of disappearing
 // into the previous attempt's closing phase.
-func (c *Compile) buildRetryCompile(rebuildPlan bool, topContext context.Context) (*Compile, error) {
+func (c *Compile) buildRetryCompile(rebuildPlan, safeFallback bool, existingOffset *int) (*Compile, error) {
+	topContext := c.proc.GetTopContext()
+	if safeFallback {
+		rebuildPlan = true
+	}
+	if !safeFallback && c.capturedExecutionRetryNeedsRebuild() {
+		if c.buildFallbackPlanFunc == nil {
+			return nil, moerr.NewInternalError(topContext, "captured execution retry has no safe plan rebuild owner")
+		}
+		rebuildPlan = true
+		safeFallback = true
+	}
 	// Invalidate a completed proof before a different logical generation can be
 	// built or observed.
 	c.onLoadUniqueIndexPromotionRetry(rebuildPlan)
@@ -987,7 +1098,45 @@ func (c *Compile) buildRetryCompile(rebuildPlan bool, topContext context.Context
 	// improved to refresh expression in the future.
 
 	var e error
-	runC := NewCompile(c.addr, c.db, c.sql, c.tenant, c.uid, c.e, c.proc, c.stmt, c.isInternal, c.cnLabel, c.startAt)
+	// NewCompile installs a fresh tier-2 retry state for a NEW statement, but
+	// a retry generation is the SAME logical statement: the sticky retry
+	// window and the publication flag must survive the rebuild (design §4 D
+	// G1/G2). Carry the existing instance over the reseed instead of letting
+	// each retried compilation restart (and so indefinitely extend) the
+	// statement's bounded retry window.
+	seqRetryState := c.proc.GetSequenceRetryState()
+	setup := ImmediateSetup
+	labels := c.cnLabel
+	if c.executionIntent != nil {
+		labels = maps.Clone(labels)
+		setup = RetryPreflightSetup
+		if existingOffset != nil {
+			setup = PreflightSetup
+		}
+	}
+	runC := NewCompile(c.addr, c.db, c.sql, c.tenant, c.uid, c.e, c.proc, c.stmt, c.isInternal, labels, c.startAt, setup)
+	runC.indexMaintenanceSpec = c.indexMaintenanceSpec.Clone()
+	runC.indexMaintenanceLiterals = append([]string(nil), c.indexMaintenanceLiterals...)
+	if seqRetryState != nil {
+		c.proc.ReplaceSequenceRetryState(seqRetryState)
+	}
+	keepRun := false
+	releaseRun := func() {
+		if c.executionIntent != nil {
+			releaseRetryCompile(runC)
+		} else {
+			runC.Release()
+		}
+	}
+	defer func() {
+		if !keepRun && runC != nil {
+			releaseRun()
+		}
+	}()
+	if existingOffset != nil {
+		runC.TxnOffset = *existingOffset
+		runC.txnOffsetPending = false
+	}
 	runC.temporaryDropRetryStage = c.temporaryDropRetryStage
 	runC.temporaryDropRetryActive = c.temporaryDropRetryActive
 	runC.preparedJoinDiagnosticFree = c.preparedJoinDiagnosticFree
@@ -1005,22 +1154,31 @@ func (c *Compile) buildRetryCompile(rebuildPlan bool, topContext context.Context
 	runC.createNamePinsAdmitted = c.createNamePinsAdmitted
 	c.copyAllocationAccountLifecycleTo(runC)
 	runC.SetQuerySchedulingIntent(c.querySchedulingIntent)
+	if !safeFallback {
+		runC.SetValidatedExecutionIntent(c.executionIntent)
+	}
+	if !rebuildPlan {
+		runC.capturedExecutionTopology = c.capturedExecutionTopology
+	}
 	runC.SetSchedulingTraceRecorder(c.schedulingTrace)
 	runC.SetOriginSQL(c.originSQL)
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			runC.Release()
-			panic(recovered)
-		}
-		if e != nil {
-			runC.Release()
-		}
-	}()
 	planForRetry := c.pn
 	if rebuildPlan {
 		runC.preparedJoinDiagnosticFree = false
-		planForRetry, e = c.buildPlanFunc(topContext)
+		if safeFallback {
+			if c.buildFallbackPlanFunc == nil {
+				e = moerr.NewInternalError(topContext, "captured execution retry has no safe plan rebuild owner")
+				return nil, e
+			}
+			planForRetry, e = c.buildFallbackPlanFunc(topContext)
+		} else {
+			planForRetry, e = c.buildPlanFunc(topContext)
+		}
 		if e != nil {
+			return nil, e
+		}
+		if safeFallback && plan2.HasCapturedExecutionAccess(planForRetry) {
+			e = moerr.NewInternalError(topContext, "unscoped retry retained captured execution")
 			return nil, e
 		}
 		if e = c.validateRetryResultMetadata(topContext, planForRetry); e != nil {
@@ -1038,6 +1196,12 @@ func (c *Compile) buildRetryCompile(rebuildPlan bool, topContext context.Context
 		return nil, e
 	}
 	if e = runC.Compile(topContext, planForRetry, c.fill); e != nil {
+		if errors.Is(e, ErrExecutionIntentDrift) && !safeFallback {
+			offset := runC.TxnOffset
+			releaseRun()
+			runC = nil
+			return c.buildRetryCompile(true, true, &offset)
+		}
 		return nil, e
 	}
 	if rebuildPlan {
@@ -1045,6 +1209,8 @@ func (c *Compile) buildRetryCompile(rebuildPlan bool, topContext context.Context
 		// after physical compilation succeeds. A subsequent ordinary retry must
 		// inherit this generation rather than the one that first hit the fence.
 		c.pn = planForRetry
+		c.lockingReadPlan = runC.lockingReadPlan
+		c.capturedExecutionTopology = runC.capturedExecutionTopology
 		c.preparedJoinDiagnosticFree = runC.preparedJoinDiagnosticFree
 		c.inheritPlanSnapshot(runC)
 		// Update c.anal.qry to point to the new plan's Query. This ensures
@@ -1053,6 +1219,7 @@ func (c *Compile) buildRetryCompile(rebuildPlan bool, topContext context.Context
 			c.anal.qry = qry.Query
 		}
 	}
+	keepRun = true
 	return runC, nil
 }
 
@@ -1104,6 +1271,20 @@ func (c *Compile) bindRetryPlanGeneration(runC *Compile, rebuildPlan bool) {
 	c.planGenerationRebuilt = true
 }
 
+func (c *Compile) lockReadQueryContext(ctx context.Context, ownerEligible bool) context.Context {
+	var lockReadRoot *resource.Root
+	// Metadata locks can also occur on ordinary SELECTs. Use the compiled
+	// locking-read classification to avoid walking the plan on execution.
+	if c.lockingReadPlan && ownerEligible && !c.isInternal {
+		if stmt, ok := c.stmt.(*tree.Select); ok && stmt != nil {
+			if root := resource.RootFromContext(ctx); root.LockReadEnabled() {
+				lockReadRoot = root
+			}
+		}
+	}
+	return resource.ContextWithLockReadRoot(ctx, lockReadRoot)
+}
+
 // InitPipelineContextToExecuteQuery initializes the context for each pipeline tree.
 //
 // the entire process must follow these rules:
@@ -1111,7 +1292,7 @@ func (c *Compile) bindRetryPlanGeneration(runC *Compile, rebuildPlan bool) {
 // 2. if there's a data transfer between two pipelines, the lifecycle of the sender's context ends with the receiver's termination.
 func (c *Compile) InitPipelineContextToExecuteQuery() {
 	contextBase := c.proc.Base.GetContextBase()
-	contextBase.BuildQueryCtx(c.proc.GetTopContext())
+	contextBase.BuildQueryCtx(c.lockReadQueryContext(c.proc.GetTopContext(), c.resourceAttemptOwnerEligible))
 	contextBase.SaveToQueryContext(defines.EngineKey{}, c.e)
 	queryContext := contextBase.WithCounterSetToQueryContext(c.counterSet)
 
@@ -1125,12 +1306,12 @@ func (c *Compile) InitPipelineContextToExecuteQuery() {
 	}
 }
 
-// InitPipelineContextToRetryQuery initializes the context for each pipeline tree.
-// the only place diff to InitPipelineContextToExecuteQuery is this function build query context from the last query.
-func (c *Compile) InitPipelineContextToRetryQuery() {
+// initPipelineContextToRetryQuery retains the statement context and determines
+// lock observation eligibility from the retry's compiled plan.
+func (c *Compile) initPipelineContextToRetryQuery(ownerEligible bool) {
 	lastQueryCtx, _ := process.GetQueryCtxFromProc(c.proc)
 	contextBase := c.proc.Base.GetContextBase()
-	contextBase.BuildQueryCtx(lastQueryCtx)
+	contextBase.BuildQueryCtx(c.lockReadQueryContext(lastQueryCtx, ownerEligible))
 	contextBase.SaveToQueryContext(defines.EngineKey{}, c.e)
 	queryContext := contextBase.WithCounterSetToQueryContext(c.counterSet)
 

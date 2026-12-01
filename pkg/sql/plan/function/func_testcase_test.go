@@ -23,9 +23,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/matrixorigin/matrixone/pkg/common/assertx"
-	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -77,7 +76,6 @@ type FunctionTestCase struct {
 	expected   FunctionTestResult
 	fn         executeLogicOfOverload
 	fnLength   int
-	selectList *FunctionSelectList
 }
 
 // FunctionTestInput
@@ -152,7 +150,7 @@ func NewFunctionTestCase(
 		// generate the nulls.
 		var nsp *nulls.Nulls = nil
 		if len(inputs[i].nullList) != 0 {
-			nsp = nulls.NewWithSize(len(inputs[i].nullList))
+			nsp = mustNullsOK(nulls.NewWithSize(len(inputs[i].nullList), bitmapTestMP))
 			for j, b := range inputs[i].nullList {
 				if b {
 					nsp.Set(uint64(j))
@@ -176,15 +174,6 @@ func NewFunctionTestCase(
 	f.fn = fn
 	owned = nil
 	return f
-}
-
-// WithSelectList sets the FunctionSelectList handed to the evaluated function. The
-// expression framework supplies one whenever short-circuit evaluation has masked rows off;
-// without it a test can only ever exercise the evaluate-every-row path, which is exactly
-// where a batched fast path can wrongly evaluate (and raise errors from) a masked row.
-func (fc FunctionTestCase) WithSelectList(selectList *FunctionSelectList) FunctionTestCase {
-	fc.selectList = selectList
-	return fc
 }
 
 // Free releases the case's input and result vectors. The process and evaluator
@@ -224,7 +213,7 @@ func (fc *FunctionTestCase) Run() (succeed bool, errInfo string) {
 		panic(err)
 	}
 
-	err = fc.fn(fc.parameters, fc.result, fc.proc, fc.fnLength, fc.selectList)
+	err = fc.fn(fc.parameters, fc.result, fc.proc, fc.fnLength)
 	if err != nil {
 		if fc.expected.wantErr {
 			return true, ""
@@ -262,6 +251,8 @@ func (fc *FunctionTestCase) Run() (succeed bool, errInfo string) {
 		return compareFunctionFixedResult[uint8](v, fc.expected, fc.fnLength)
 	case types.T_uint16:
 		return compareFunctionFixedResult[uint16](v, fc.expected, fc.fnLength)
+	case types.T_year:
+		return compareFunctionFixedResult[types.MoYear](v, fc.expected, fc.fnLength)
 	case types.T_uint32:
 		return compareFunctionFixedResult[uint32](v, fc.expected, fc.fnLength)
 	case types.T_uint64:
@@ -288,7 +279,7 @@ func (fc *FunctionTestCase) Run() (succeed bool, errInfo string) {
 			if null2 {
 				return false, fmt.Sprintf("the %dth row expected %v, but get NULL", i+1, want)
 			}
-			if !assertx.InEpsilonF64(want, get) {
+			if !util.InEpsilonF64(want, get) {
 				return false, fmt.Sprintf("the %dth row expected %v, but get %v",
 					i+1, want, get)
 			}
@@ -322,7 +313,7 @@ func (fc *FunctionTestCase) Run() (succeed bool, errInfo string) {
 	// generate the expected nsp
 	var expectedNsp *nulls.Nulls = nil
 	if fc.expected.nullList != nil {
-		expectedNsp = nulls.NewWithSize(len(fc.expected.nullList))
+		expectedNsp = mustNullsOK(nulls.NewWithSize(len(fc.expected.nullList), bitmapTestMP))
 		for i, b := range fc.expected.nullList {
 			if b {
 				expectedNsp.Add(uint64(i))
@@ -335,6 +326,22 @@ func (fc *FunctionTestCase) Run() (succeed bool, errInfo string) {
 	defer vExpected.Free(fc.proc.Mp())
 	var i uint64
 	switch v.GetType().Oid {
+	case types.T_bf16:
+		if ok, info := compareFixedResult[types.BF16](fc, v, vExpected); !ok {
+			return ok, info
+		}
+	case types.T_float16:
+		if ok, info := compareFixedResult[types.Float16](fc, v, vExpected); !ok {
+			return ok, info
+		}
+	case types.T_float8:
+		if ok, info := compareFixedResult[types.Float8](fc, v, vExpected); !ok {
+			return ok, info
+		}
+	case types.T_float4:
+		if ok, info := compareFixedResult[types.Float4](fc, v, vExpected); !ok {
+			return ok, info
+		}
 	case types.T_geometry, types.T_geometry32:
 		// Geometry values are stored as WKB; expectations are written as WKT.
 		// Canonicalize both sides to WKT before comparing.
@@ -424,7 +431,7 @@ func (fc *FunctionTestCase) Run() (succeed bool, errInfo string) {
 			if null2 {
 				return false, fmt.Sprintf("the %dth row expected %s, but get NULL", i+1, string(want))
 			}
-			if !assertx.InEpsilonF64Slice(types.BytesToArray[float64](want), types.BytesToArray[float64](get)) {
+			if !util.InEpsilonF64Slice(types.BytesToArray[float64](want), types.BytesToArray[float64](get)) {
 				return false, fmt.Sprintf("the %dth row expected %v, but get %v",
 					i+1, types.BytesToArray[float64](want), types.BytesToArray[float64](get))
 			}
@@ -508,7 +515,7 @@ func (fc *FunctionTestCase) DebugRun() (*vector.Vector, error) {
 	if err := fc.result.PreExtendAndReset(fc.fnLength); err != nil {
 		return nil, err
 	}
-	err := fc.fn(fc.parameters, fc.result, fc.proc, fc.fnLength, fc.selectList)
+	err := fc.fn(fc.parameters, fc.result, fc.proc, fc.fnLength)
 	return fc.result.GetResultVector(), err
 }
 
@@ -523,7 +530,7 @@ func (fc *FunctionTestCase) Benchmark(b *testing.B) {
 		if err := fc.result.PreExtendAndReset(fc.fnLength); err != nil {
 			b.Fatal(err)
 		}
-		err := fc.fn(fc.parameters, fc.result, fc.proc, fc.fnLength, fc.selectList)
+		err := fc.fn(fc.parameters, fc.result, fc.proc, fc.fnLength)
 		if err != nil && !fc.expected.wantErr {
 			b.Fatal(err)
 		}
@@ -533,8 +540,32 @@ func (fc *FunctionTestCase) Benchmark(b *testing.B) {
 	}
 }
 
+// compareFixedResult compares a fixed-width result vector with the expected one row by
+// row: NULL slots and values.
+func compareFixedResult[T types.FixedSizeTExceptStrType](fc *FunctionTestCase, v, vExpected *vector.Vector) (bool, string) {
+	r := vector.GenerateFunctionFixedTypeParameter[T](v)
+	s := vector.GenerateFunctionFixedTypeParameter[T](vExpected)
+	for i := uint64(0); i < uint64(fc.fnLength); i++ {
+		want, null1 := s.GetValue(i)
+		get, null2 := r.GetValue(i)
+		if null1 {
+			if null2 {
+				continue
+			}
+			return false, fmt.Sprintf("the %dth row expected NULL, but get not null", i+1)
+		}
+		if null2 {
+			return false, fmt.Sprintf("the %dth row expected %v, but get NULL", i+1, want)
+		}
+		if want != get {
+			return false, fmt.Sprintf("the %dth row expected %v, but get %v", i+1, want, get)
+		}
+	}
+	return true, ""
+}
+
 func newVectorByType(mp *mpool.MPool, typ types.Type, val any, nsp *nulls.Nulls) *vector.Vector {
-	vec := vector.NewVec(typ)
+	vec := vector.NewVec(typ, mp)
 	owned := vec
 	defer func() {
 		if owned != nil {
@@ -649,6 +680,14 @@ func newVectorByType(mp *mpool.MPool, typ types.Type, val any, nsp *nulls.Nulls)
 	case types.T_year:
 		values := val.([]types.MoYear)
 		err = vector.AppendFixedList(vec, values, nil, mp)
+	case types.T_bf16:
+		err = vector.AppendFixedList(vec, val.([]types.BF16), nil, mp)
+	case types.T_float16:
+		err = vector.AppendFixedList(vec, val.([]types.Float16), nil, mp)
+	case types.T_float8:
+		err = vector.AppendFixedList(vec, val.([]types.Float8), nil, mp)
+	case types.T_float4:
+		err = vector.AppendFixedList(vec, val.([]types.Float4), nil, mp)
 	default:
 		panic(fmt.Sprintf("function test framework do not support typ %s", typ))
 	}
@@ -680,22 +719,23 @@ func TestFunctionTestCaseOwnership(t *testing.T) {
 		assertReleased(t)
 	})
 	t.Run("current vector rollback", func(t *testing.T) {
-		value, err := types.ParseStringToByteJson(`{"v":"01234567890123456789012345678901"}`)
+		// The capped pool admits the first, longer-than-inline value and
+		// refuses the second, so construction fails with a partly built vector.
+		capped, err := mpool.NewMPool(t.Name(), 1<<20, mpool.NoFixed)
 		require.NoError(t, err)
-		encoded, err := types.EncodeJson(value)
-		require.NoError(t, err)
+		cappedProc := testutil.NewProcessWithOwnedMPool(t, "", capped)
 		var recovered any
 		func() {
 			defer func() { recovered = recover() }()
-			_ = NewFunctionTestCase(proc, []FunctionTestInput{
+			_ = NewFunctionTestCase(cappedProc, []FunctionTestInput{
 				NewFunctionTestInput(types.T_int64.ToType(), []int64{7}, nil),
-				NewFunctionTestInput(types.T_json.ToType(), []string{string(encoded), ""}, nil),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{"01234567890123456789012345678901", strings.Repeat("x", 2<<20)}, nil),
 			}, NewFunctionTestResult(types.T_int64.ToType(), false, []int64{7}, nil), AbsInt64)
 		}()
 		err, ok := recovered.(error)
-		require.True(t, ok)
-		require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput))
-		require.Equal(t, "invalid input: invalid JSON vector payload", err.Error())
+		require.True(t, ok, "recovered %v", recovered)
+		require.Error(t, err)
+		require.Zero(t, capped.CurrNB())
 		assertReleased(t)
 	})
 	t.Run("borrow and reuse", func(t *testing.T) {
@@ -754,27 +794,13 @@ func TestFunctionTestCaseOwnership(t *testing.T) {
 		f32.Free()
 		assertReleased(t)
 
-		mask := &FunctionSelectList{AnyNull: true, SelectList: []bool{true, false}}
 		debug := NewFunctionTestCase(proc, []FunctionTestInput{
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{-7, math.MinInt64}, nil),
-		}, NewFunctionTestResult(types.T_int64.ToType(), false, nil, nil), AbsInt64).WithSelectList(mask)
+			NewFunctionTestInput(types.T_int64.ToType(), []int64{-9, -8}, nil),
+		}, NewFunctionTestResult(types.T_int64.ToType(), false, nil, nil), AbsInt64)
 		defer debug.Free()
 		result, err := debug.DebugRun()
 		require.NoError(t, err)
 		require.Equal(t, types.T_int64.ToType(), *result.GetType())
-		require.Equal(t, 2, result.Length())
-		values := vector.GenerateFunctionFixedTypeParameter[int64](result)
-		value, isNull := values.GetValue(0)
-		require.False(t, isNull)
-		require.Equal(t, int64(7), value)
-		_, isNull = values.GetValue(1)
-		require.True(t, isNull)
-		require.Equal(t, []int64{-7, math.MinInt64}, vector.MustFixedColNoTypeCheck[int64](debug.parameters[0]))
-		require.Equal(t, []bool{true, false}, mask.SelectList)
-		debug.selectList = nil
-		copy(vector.MustFixedColNoTypeCheck[int64](debug.parameters[0]), []int64{-9, -8})
-		result, err = debug.DebugRun()
-		require.NoError(t, err)
 		require.Equal(t, []int64{9, 8}, vector.MustFixedColNoTypeCheck[int64](result))
 		require.False(t, result.IsNull(0))
 		require.False(t, result.IsNull(1))
@@ -831,9 +857,9 @@ func TestFunctionTestCaseOwnership(t *testing.T) {
 	})
 	t.Run("JSON borrowed subtest lifetime", func(t *testing.T) {
 		t.Run("evaluate", func(t *testing.T) {
-			vec := runJsonFunctionWithSelectList(t, proc, []FunctionTestInput{
+			vec := runJsonFunctionForTest(t, proc, []FunctionTestInput{
 				NewFunctionTestInput(types.T_varchar.ToType(), []string{`{"a":1}`}, nil),
-			}, types.T_json.ToType(), JsonKeys, nil)
+			}, types.T_json.ToType(), JsonKeys)
 			require.Equal(t, `["a"]`, jsonVectorRowString(t, vec, 0))
 		})
 		assertReleased(t)
@@ -857,10 +883,9 @@ func TestFunctionTestCaseOwnership(t *testing.T) {
 			NewFunctionTestInput(types.T_uint64.ToType(), []uint64{0, 0}, nil),
 		}, NewFunctionTestResult(types.T_uint8.ToType(), false, []uint8{0, 0}, nil), Sleep[uint64])
 		defer fc.Free()
-		selection, err := vector.NewAllocationAccountSelection(account, 1, 1, 2, 3, 4)
+		selection, err := mp.WithAccount(account, 1, 1, mpool.AllocationCapacityClassDefault)
 		require.NoError(t, err)
-		result, err := vector.NewFunctionResultWrapperWithAllocation(types.T_uint8.ToType(), mp, selection)
-		require.NoError(t, err)
+		result := vector.NewFunctionResultWrapper(types.T_uint8.ToType(), selection)
 		fc.result.Free()
 		fc.result = result
 		value, debugErr := fc.DebugRun()
@@ -904,7 +929,7 @@ func TestFunctionResultMetadataContract(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				fc := NewFunctionTestCase(proc, []FunctionTestInput{NewFunctionTestInput(types.T_array_float32.ToType(), [][]float32{{1}}, nil)},
 					NewFunctionTestResult(types.T_array_float32.ToType(), false, [][]float32{tc.want}, nil),
-					func(_ []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, _ int, _ *FunctionSelectList) error {
+					func(_ []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, _ int) error {
 						return vector.MustFunctionResult[types.Varlena](result).AppendBytes(types.ArrayToBytes(tc.actual), false)
 					})
 				t.Cleanup(fc.Free)
@@ -940,7 +965,7 @@ func TestFunctionResultMetadataContract(t *testing.T) {
 				mask[0] = tc.null
 			}
 			fc := NewFunctionTestCase(proc, []FunctionTestInput{NewFunctionTestInput(typ, values, mask)}, NewFunctionTestResult(typ, false, values, mask),
-				func(_ []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, _ *FunctionSelectList) error {
+				func(_ []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
 					v := result.GetResultVector()
 					if length > 0 {
 						if err := vector.SetFixedAtWithTypeCheck(v, 0, types.Decimal64(123)); err != nil {

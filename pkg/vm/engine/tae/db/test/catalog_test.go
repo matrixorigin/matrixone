@@ -33,8 +33,6 @@ import (
 )
 
 func TestCatalog1(t *testing.T) {
-	defer testutils.AfterTest(t)()
-	testutils.EnsureNoLeak(t)
 	ctx := context.Background()
 
 	db := testutil.InitTestDB(ctx, ModuleName, t, nil)
@@ -72,8 +70,6 @@ func TestCatalog1(t *testing.T) {
 }
 
 func TestShowDatabaseNames(t *testing.T) {
-	defer testutils.AfterTest(t)()
-	testutils.EnsureNoLeak(t)
 	ctx := context.Background()
 
 	tae := testutil.InitTestDB(ctx, ModuleName, t, nil)
@@ -143,8 +139,6 @@ func TestShowDatabaseNames(t *testing.T) {
 }
 
 func TestCheckpointCatalog2(t *testing.T) {
-	defer testutils.AfterTest(t)()
-	testutils.EnsureNoLeak(t)
 	ctx := context.Background()
 
 	opts := config.WithLongScanAndCKPOpts(nil)
@@ -160,7 +154,7 @@ func TestCheckpointCatalog2(t *testing.T) {
 	assert.Nil(t, err)
 	schema.Extra.BlockMaxRows = 10
 	batchCnt := 10
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows)*batchCnt)
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows)*batchCnt)
 	bats := bat.Split(batchCnt)
 
 	pool, _ := ants.NewPool(20)

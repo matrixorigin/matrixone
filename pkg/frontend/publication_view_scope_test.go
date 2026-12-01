@@ -911,6 +911,16 @@ func TestParsePublicationViewRelationRefs(t *testing.T) {
 			want: []publicationRelationRef{},
 		},
 		{
+			name: "a plain member's own name finds the enclosing declaration",
+			stmt: "CREATE VIEW v AS WITH x AS (SELECT id FROM base) SELECT * FROM (WITH x AS (SELECT id FROM x) SELECT id FROM x) AS d",
+			want: []publicationRelationRef{{database: testPublicationScopeDatabase, relation: "base"}},
+		},
+		{
+			name: "a later sibling still masks a nested WITH main query",
+			stmt: "CREATE VIEW v AS WITH picked AS (WITH x AS (SELECT id FROM unused) SELECT id FROM x), x AS (SELECT 9 AS id) SELECT id FROM picked",
+			want: []publicationRelationRef{{database: testPublicationScopeDatabase, relation: "x"}},
+		},
+		{
 			name: "an inner predecessor resolves before the masked outer CTE",
 			stmt: "CREATE VIEW v AS WITH b AS (SELECT 9 AS id) SELECT * FROM (WITH b AS (SELECT 1 AS id), a AS (SELECT id FROM b) SELECT id FROM a) AS d",
 			want: []publicationRelationRef{},
@@ -1052,6 +1062,7 @@ func TestCreatePublicationValidatesViewScope(t *testing.T) {
 			{int64(1), "acc1", "open", uint64(1), nil},
 		})
 	// resolve publication database
+	mockPublicationTargetRows(bh, 1)
 	sql, err := getSqlForGetDbIdAndType(context.Background(), testPublicationScopeDatabase, true, sysAccountID)
 	require.NoError(t, err)
 	bh.sql2result[sql] = newMrsForPublicationColumns(
@@ -1104,6 +1115,7 @@ func TestCreatePublicationAcceptsCompleteViewScope(t *testing.T) {
 			{int64(1), "acc1", "open", uint64(1), nil},
 		})
 	sql, err := getSqlForGetDbIdAndType(context.Background(), testPublicationScopeDatabase, true, sysAccountID)
+	mockPublicationTargetRows(bh, 1)
 	require.NoError(t, err)
 	bh.sql2result[sql] = newMrsForPublicationColumns(
 		[]string{"dat_id", "dat_type"}, [][]interface{}{{uint64(1), ""}})
@@ -1545,6 +1557,10 @@ func TestDoAlterPublicationAccountChangeValidatesInheritedScope(t *testing.T) {
 		ses.tenant = tenant
 		bh := &backgroundExecTest{}
 		bh.init()
+		mockPublicationTargetRows(bh, 1)
+		mockPublicationTargetRows(bh, 2)
+		mockPublicationTargetRows(bh, 1, 2)
+		mockPublicationTargetRows(bh, 1, 2, 3)
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		t.Cleanup(bhStub.Reset)
 		bh.sql2result[getAccountIdNamesSql] = newMrsForPublicationColumns(
@@ -1760,9 +1776,9 @@ func TestPublicationSystemRelationProvisionedForFutureAccounts(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("the classification follows the account-initialization contract", func(t *testing.T) {
-		require.True(t, publicationSystemRelationProvisionedAtAccountCreation("", "mo_catalog", "mo_user"),
+		require.True(t, publicationSystemRelationProvisionedAtAccountCreation("mo_catalog", "mo_user"),
 			"CREATE ACCOUNT provisions mo_user for every account it creates")
-		require.False(t, publicationSystemRelationProvisionedAtAccountCreation("", "mo_catalog", "mo_account"),
+		require.False(t, publicationSystemRelationProvisionedAtAccountCreation("mo_catalog", "mo_account"),
 			"mo_account stays with the system account")
 	})
 
@@ -2293,6 +2309,8 @@ func TestDoAlterPublicationForeignSourceAuthorization(t *testing.T) {
 		ses.tenant = tenant
 		bh := &backgroundExecTest{}
 		bh.init()
+		mockPublicationTargetRows(bh, 2)
+		mockPublicationTargetRows(bh, 3)
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		t.Cleanup(bhStub.Reset)
 		bh.sql2result[getAccountIdNamesSql] = newMrsForPublicationColumns(
@@ -3438,4 +3456,40 @@ func TestPublicationBackgroundLowerCaseTableNamesResolution(t *testing.T) {
 	require.Error(t, err)
 	require.ErrorContains(t, err,
 		"session variable lower_case_table_names is unavailable")
+}
+
+// TestIsPublicationProbeInfrastructureErrorClassifiesFamilies pins the DDL
+// publication-probe's error identity contract after the lock-wait-timeout
+// family became statement-scoped in the shared whole-transaction rollback
+// policy: a timeout (local or owner-side), deadlock, retry/write-conflict,
+// backend loss and cancellation conditions keep their own infrastructure
+// identity instead of receiving the stable broken-view verdict, while
+// semantic definition failures (unknown table, bad input) and plain errors
+// stay probe-semantic.
+func TestIsPublicationProbeInfrastructureErrorClassifiesFamilies(t *testing.T) {
+	for name, err := range map[string]error{
+		"lock wait timeout":     moerr.NewLockWaitTimeoutNoCtx(),
+		"remote owner timeout":  moerr.NewRemoteLockWaitTimeoutNoCtx(),
+		"deadlock":              moerr.NewDeadLockDetectedNoCtx(),
+		"write conflict":        moerr.NewTxnWriteConflictNoCtx("concurrent change"),
+		"txn need retry":        moerr.NewTxnNeedRetryNoCtx(),
+		"retry with def change": moerr.NewTxnNeedRetryWithDefChangedNoCtx(),
+		"backend closed":        moerr.NewBackendClosedNoCtx(),
+		"cancellation":          context.Canceled,
+		"deadline exceeded":     context.DeadlineExceeded,
+		"wrapped lock timeout":  fmt.Errorf("probe depth: %w", moerr.NewLockWaitTimeoutNoCtx()),
+		"joined remote timeout": errors.Join(moerr.NewInternalErrorNoCtx("x"), moerr.NewRemoteLockWaitTimeoutNoCtx()),
+	} {
+		require.True(t, isPublicationProbeInfrastructureError(err),
+			"%s must keep its own infrastructure identity", name)
+	}
+	for name, err := range map[string]error{
+		"unknown table": moerr.NewNoSuchTableNoCtx("db", "v"),
+		"invalid input": moerr.NewInvalidInputNoCtx("stored definition does not bind"),
+		"plain error":   errors.New("resolution failed"),
+		"nil error":     nil,
+	} {
+		require.False(t, isPublicationProbeInfrastructureError(err),
+			"%s is a semantic property of the stored definition", name)
+	}
 }

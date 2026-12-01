@@ -21,6 +21,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -74,7 +75,9 @@ func TestAsofJSONNumericResidualMatches(t *testing.T) {
 					tc.arg.Reset(tc.proc, false, nil)
 					tc.barg.Reset(tc.proc, false, nil)
 					tc.arg.Free(tc.proc, false, nil)
+					freeTestChildren(tc.arg)
 					tc.barg.Free(tc.proc, false, nil)
+					freeTestChildren(tc.barg)
 					tc.proc.Free()
 					tc.cancel()
 					require.Zero(t, tc.proc.Mp().CurrNB())
@@ -91,16 +94,16 @@ func TestAsofJSONNumericResidualMatches(t *testing.T) {
 				tc.arg.NonEqCond = jsonNumericAsofFn(t, "and", makeAsofCondition(t, tm, ">="), jsonNumericAsofFn(t, "=", l, r))
 				left := batch.NewWithSize(3)
 				left.Vecs[0] = testutil.MakeInt32Vector([]int32{1}, nil, tc.proc.Mp())
-				left.Vecs[1] = vector.NewVec(tm)
+				left.Vecs[1] = vector.NewVec(tm, tc.proc.Mp())
 				require.NoError(t, vector.AppendFixedList(left.Vecs[1], []types.Timestamp{10}, nil, tc.proc.Mp()))
-				left.Vecs[2] = vector.NewVec(num)
+				left.Vecs[2] = vector.NewVec(num, tc.proc.Mp())
 				require.NoError(t, vector.AppendFixedList(left.Vecs[2], []int64{1}, nil, tc.proc.Mp()))
 				left.SetRowCount(1)
 				right := batch.NewWithSize(3)
 				right.Vecs[0] = testutil.MakeInt32Vector([]int32{1, 1}, nil, tc.proc.Mp())
-				right.Vecs[1] = vector.NewVec(tm)
+				right.Vecs[1] = vector.NewVec(tm, tc.proc.Mp())
 				require.NoError(t, vector.AppendFixedList(right.Vecs[1], c.times, nil, tc.proc.Mp()))
-				right.Vecs[2] = vector.NewVec(js)
+				right.Vecs[2] = vector.NewVec(js, tc.proc.Mp())
 				for _, s := range c.values {
 					j, err := types.ParseStringToByteJson(s)
 					require.NoError(t, err)
@@ -150,6 +153,7 @@ func newJSONNumericAsofScan(t testing.TB, constant bool, values []string, times 
 		arg.ctr.rightBats = nil
 		arg.Reset(proc, false, nil)
 		arg.Free(proc, false, nil)
+		freeTestChildren(arg)
 		if left != nil {
 			left.Clean(proc.Mp())
 		}
@@ -163,16 +167,16 @@ func newJSONNumericAsofScan(t testing.TB, constant bool, values []string, times 
 	require.NoError(t, arg.Prepare(proc))
 	left = batch.NewWithSize(3)
 	left.Vecs[0] = testutil.MakeInt32Vector([]int32{1}, nil, proc.Mp())
-	left.Vecs[1] = vector.NewVec(tm)
+	left.Vecs[1] = vector.NewVec(tm, proc.Mp())
 	require.NoError(t, vector.AppendFixed(left.Vecs[1], types.Timestamp(100000), false, proc.Mp()))
-	left.Vecs[2] = vector.NewVec(num)
+	left.Vecs[2] = vector.NewVec(num, proc.Mp())
 	require.NoError(t, vector.AppendFixed(left.Vecs[2], int64(1), false, proc.Mp()))
 	left.SetRowCount(1)
 	right = batch.NewWithSize(3)
 	right.Vecs[0] = testutil.MakeInt32Vector(make([]int32, len(values)), nil, proc.Mp())
-	right.Vecs[1] = vector.NewVec(tm)
+	right.Vecs[1] = vector.NewVec(tm, proc.Mp())
 	require.NoError(t, vector.AppendFixedList(right.Vecs[1], times, nil, proc.Mp()))
-	right.Vecs[2] = vector.NewVec(js)
+	right.Vecs[2] = vector.NewVec(js, proc.Mp())
 	for _, s := range values {
 		j, err := types.ParseStringToByteJson(s)
 		require.NoError(t, err)
@@ -238,11 +242,13 @@ func TestAsofJSONNumericRepeatedGroups(t *testing.T) {
 
 type jsonNumericAsofObservedExecutor struct {
 	colexec.ExpressionExecutor
-	before func()
+	before func() error
 }
 
-func (e *jsonNumericAsofObservedExecutor) Eval(proc *process.Process, bats []*batch.Batch, selectList []bool) (*vector.Vector, error) {
-	e.before()
+func (e *jsonNumericAsofObservedExecutor) Eval(proc *process.Process, bats []*batch.Batch, selectList *bitmap.Bitmap) (*vector.Vector, error) {
+	if err := e.before(); err != nil {
+		return nil, err
+	}
 	return e.ExpressionExecutor.Eval(proc, bats, selectList)
 }
 
@@ -258,11 +264,12 @@ func TestAsofJSONNumericScanCancelAndReuse(t *testing.T) {
 	defer cancel()
 	proc.Ctx = ctx
 	calls := 0
-	arg.ctr.nonEqCondExec = &jsonNumericAsofObservedExecutor{ExpressionExecutor: arg.ctr.nonEqCondExec, before: func() {
+	arg.ctr.nonEqCondExec = &jsonNumericAsofObservedExecutor{ExpressionExecutor: arg.ctr.nonEqCondExec, before: func() error {
 		calls++
 		if calls == 1 {
 			cancel()
 		}
+		return nil
 	}}
 	_, found, err := arg.ctr.findAsofPredecessor(arg, proc, 0, 1, sels)
 	require.ErrorIs(t, err, context.Canceled)
@@ -287,10 +294,28 @@ func TestAsofJSONNumericScanCancelAndReuse(t *testing.T) {
 
 func TestAsofJSONNumericScanErrorsAndEmpty(t *testing.T) {
 	arg, proc, sels := newJSONNumericAsofScan(t, true, []string{"1", "18446744073709551615"}, []types.Timestamp{1, 2})
-	_, found, err := arg.ctr.findAsofPredecessor(arg, proc, 0, 1, sels)
-	require.Error(t, err)
-	require.False(t, found, "range errors cannot become NULL extension after an earlier match")
-	best, found, err := arg.ctr.findAsofPredecessor(arg, proc, 0, 1, sels[:1])
+	best, found, err := arg.ctr.findAsofPredecessor(arg, proc, 0, 1, sels)
+	require.NoError(t, err)
+	require.True(t, found, "a wider nonmatching JSON number must not hide the earlier match")
+	require.Zero(t, best)
+
+	// A genuine residual evaluation error must still propagate after a match.
+	executor := arg.ctr.nonEqCondExec
+	calls := 0
+	evalErr := moerr.NewInternalErrorNoCtx("residual evaluation failed")
+	arg.ctr.nonEqCondExec = &jsonNumericAsofObservedExecutor{ExpressionExecutor: executor, before: func() error {
+		calls++
+		if calls == 2 {
+			return evalErr
+		}
+		return nil
+	}}
+	_, found, err = arg.ctr.findAsofPredecessor(arg, proc, 0, 1, sels)
+	require.ErrorIs(t, err, evalErr)
+	require.False(t, found, "evaluation errors cannot become NULL extension after an earlier match")
+	require.Equal(t, 2, calls)
+	arg.ctr.nonEqCondExec = executor
+	best, found, err = arg.ctr.findAsofPredecessor(arg, proc, 0, 1, sels[:1])
 	require.NoError(t, err)
 	require.True(t, found)
 	require.Zero(t, best)
@@ -386,9 +411,9 @@ func TestAsofConstantGroupBroadcastBudgetFailure(t *testing.T) {
 	// The single constant key must not be interpreted as one retained row.
 	right := batch.NewWithSize(3)
 	right.Vecs[0] = testutil.MakeInt32Vector(make([]int32, 16), nil, tc.proc.Mp())
-	right.Vecs[1] = vector.NewVec(tm)
+	right.Vecs[1] = vector.NewVec(tm, tc.proc.Mp())
 	require.NoError(t, vector.AppendFixedList(right.Vecs[1], make([]types.Timestamp, 16), nil, tc.proc.Mp()))
-	right.Vecs[2] = vector.NewVec(js)
+	right.Vecs[2] = vector.NewVec(js, tc.proc.Mp())
 	j, err := types.ParseStringToByteJson(`"` + strings.Repeat("x", 8192) + `"`)
 	require.NoError(t, err)
 	encoded, err := types.EncodeJson(j)
@@ -403,7 +428,9 @@ func TestAsofConstantGroupBroadcastBudgetFailure(t *testing.T) {
 		tc.arg.Reset(tc.proc, true, buildErr)
 		tc.barg.Reset(tc.proc, true, buildErr)
 		tc.arg.Free(tc.proc, true, buildErr)
+		freeTestChildren(tc.arg)
 		tc.barg.Free(tc.proc, true, buildErr)
+		freeTestChildren(tc.barg)
 		tc.proc.Free()
 		tc.cancel()
 		require.Zero(t, account.Snapshot().Used)

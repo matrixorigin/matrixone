@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"hash/fnv"
 	"math"
-	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -45,7 +44,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/proxy"
 	"github.com/matrixorigin/matrixone/pkg/tnservice"
-	"github.com/matrixorigin/matrixone/pkg/udf/pythonservice"
+	"github.com/matrixorigin/matrixone/pkg/udf/python"
 	"github.com/matrixorigin/matrixone/pkg/util/debug/goroutine"
 	tomlutil "github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/matrixorigin/matrixone/pkg/version"
@@ -118,8 +117,10 @@ type Config struct {
 	CN cnservice.Config `toml:"cn"`
 	// ProxyConfig is the config of proxy.
 	ProxyConfig proxy.Config `toml:"proxy"`
-	// PythonUdfServerConfig is the config of python udf server
-	PythonUdfServerConfig pythonservice.Config `toml:"python-udf-server"`
+	// PythonUdfWorkerConfig is the config of the Python UDF worker.
+	PythonUdfWorkerConfig python.Config `toml:"python-udf-worker"`
+	// Released manifests used this role for the retired Python server.
+	legacyPythonUdfServer bool
 	// Observability parameters for the metric/trace
 	Observability config.ObservabilityParameters `toml:"observability"`
 
@@ -195,7 +196,14 @@ func parseFromString(data string, cfg any) error {
 	if err != nil {
 		return err
 	}
-	return cnservice.ValidateSiriusConfigKeys(metadata)
+	if err := cnservice.ValidateSiriusConfigKeys(metadata); err != nil {
+		return err
+	}
+	if serviceConfig, ok := cfg.(*Config); ok {
+		serviceConfig.legacyPythonUdfServer =
+			metadata.IsDefined("python-udf-server") && !metadata.IsDefined("python-udf-worker")
+	}
+	return nil
 }
 
 func (c *Config) validate() error {
@@ -363,7 +371,7 @@ func (c *Config) createFileServiceWithCreator(
 
 	// set distributed cache callbacks
 	for i := range c.FileServices {
-		c.setCacheCallbacks(&c.FileServices[i])
+		c.FileServices[i].Cache.SetRemoteCacheCallback()
 	}
 
 	services := make([]fileservice.FileService, 0, len(c.FileServices))
@@ -385,6 +393,8 @@ func (c *Config) createFileServiceWithCreator(
 	metricScope := fileservice.ServiceMetricScope(serviceType.String(), nodeUUID)
 	for _, config := range c.FileServices {
 		config.Cache.MetricScope = metricScope
+		config.Cache.IndexFileCacheEnabled = serviceType == metadata.ServiceType_CN &&
+			strings.EqualFold(config.Name, defines.SharedFileServiceName)
 		counterSet := new(perfcounter.CounterSet)
 		service, err := creator(
 			ctx,
@@ -507,37 +517,6 @@ func (c *Config) getObservabilityConfig() config.ObservabilityParameters {
 	return c.Observability
 }
 
-// memberlist requires all gossip seed addresses to be provided as IP:PORT
-func (c *Config) resolveGossipSeedAddresses() error {
-	result := make([]string, 0)
-	for _, addr := range c.LogService.GossipSeedAddresses {
-		host, port, err := net.SplitHostPort(addr)
-		if err != nil {
-			return err
-		}
-		ips, err := net.LookupIP(host)
-		if err != nil {
-			// the configured member may be failed currently, keep the host name anyway since
-			// memberlist would try to resolve it again
-			result = append(result, addr)
-			continue
-		}
-		// only keep IPv4 addresses
-		filtered := make([]string, 0)
-		for _, ip := range ips {
-			if ip.To4() != nil {
-				filtered = append(filtered, ip.String())
-			}
-		}
-		if len(filtered) != 1 {
-			return moerr.NewBadConfigf(context.Background(), "GossipSeedAddress %s", addr)
-		}
-		result = append(result, net.JoinHostPort(filtered[0], port))
-	}
-	c.LogService.GossipSeedAddresses = result
-	return nil
-}
-
 func (c *Config) hashNodeID() uint16 {
 	st, err := c.getServiceType()
 	if err != nil {
@@ -594,13 +573,9 @@ func (c *Config) mustGetServiceUUID() string {
 	case metadata.ServiceType_PROXY:
 		return c.ProxyConfig.UUID
 	case metadata.ServiceType_PYTHON_UDF:
-		return c.PythonUdfServerConfig.UUID
+		return c.PythonUdfWorkerConfig.UUID
 	}
 	panic("impossible")
-}
-
-func (c *Config) setCacheCallbacks(fsConfig *fileservice.Config) {
-	fsConfig.Cache.SetRemoteCacheCallback()
 }
 
 // dumpCommonConfig gets the common config items except cn,tn,log,proxy

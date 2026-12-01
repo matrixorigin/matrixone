@@ -18,6 +18,8 @@ import (
 	"bytes"
 	"math"
 
+	"github.com/matrixorigin/matrixone/pkg/common/minmax"
+	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 )
 
@@ -40,39 +42,6 @@ func OrderedFindFirstIndexInSortedSlice[T types.OrderedT](v T, s []T) int {
 	for l < r {
 		mid := (l + r) / 2
 		if s[mid] >= v {
-			r = mid
-		} else {
-			l = mid + 1
-		}
-	}
-	if s[l] == v {
-		return l
-	}
-	return -1
-}
-
-// FindFirstIndexInSortedSlice finds the first index of v in a sorted slice s
-// If v is not found, return -1
-// compare is a function to compare two elements in s
-func FixedSizeFindFirstIndexInSortedSliceWithCompare[T types.FixedSizeTExceptStrType](
-	v T, s []T, compare func(T, T) int,
-) int {
-	if len(s) == 0 {
-		return -1
-	}
-	if len(s) == 1 {
-		if s[0] == v {
-			return 0
-		}
-		return -1
-	}
-	if s[0] == v {
-		return 0
-	}
-	l, r := 0, len(s)-1
-	for l < r {
-		mid := (l + r) / 2
-		if compare(s[mid], v) >= 0 {
 			r = mid
 		} else {
 			l = mid + 1
@@ -186,101 +155,117 @@ func Decimal64GetSum(vec *Vector) (sum types.Decimal64) {
 	return
 }
 
-// OrderedGetMinAndMax returns the min and max value of a vector of ordered type
-// If the vector has null, the null value will be ignored
-func OrderedGetMinAndMax[T types.OrderedT](vec *Vector) (minv, maxv T) {
+// IntegerGetMinAndMax returns the min and max of an integer-backed vector
+// that has at least one non-NULL row.
+func IntegerGetMinAndMax[T minmax.IntegerT](vec *Vector) (minv, maxv T) {
 	col := MustFixedColNoTypeCheck[T](vec)
-	if vec.HasNull() {
-		first := true
-		for i, j := 0, vec.Length(); i < j; i++ {
-			if vec.IsNull(uint64(i)) {
-				continue
-			}
-			if first {
-				minv, maxv = col[i], col[i]
-				first = false
-			} else {
-				if minv > col[i] {
-					minv = col[i]
-				}
-				if maxv < col[i] {
-					maxv = col[i]
-				}
-			}
+	if vec.IsConst() || !vec.HasNull() {
+		return minmax.Integer(col)
+	}
+
+	var buf validWords
+	found := false
+	for start := 0; start < len(col); start += 64 * len(buf) {
+		rows := col[start:min(start+64*len(buf), len(col))]
+		lo, hi, ok := minmax.IntegerValid(rows, buf.load(&vec.nsp, start, len(rows)))
+		if !ok {
+			continue
 		}
-	} else {
-		minv, maxv = col[0], col[0]
-		for i, j := 1, vec.Length(); i < j; i++ {
-			if minv > col[i] {
-				minv = col[i]
-			}
-			if maxv < col[i] {
-				maxv = col[i]
-			}
+		if !found {
+			minv, maxv, found = lo, hi, true
+		} else {
+			minv, maxv = min(minv, lo), max(maxv, hi)
 		}
 	}
 	return
 }
 
-// FloatGetMinAndMax computes the comparable floating-point bounds of vec.
-// NaN is not equal to any SQL value, including itself, so it cannot widen a
-// useful min/max summary. Returning ok=false for an all-NULL/all-NaN vector
-// keeps the zonemap uninitialized instead of publishing poisoned NaN bounds.
-func FloatGetMinAndMax[T ~float32 | ~float64](vec *Vector) (
+// FloatGetMinAndMax returns the min and max of a float vector, ignoring NULL
+// and NaN. NaN is not equal to any SQL value, including itself, so it cannot
+// widen a useful min/max summary. ok is false for an all-NULL/all-NaN vector,
+// which keeps the zonemap uninitialized instead of publishing NaN bounds. When
+// +0 and -0 tie for a bound either may be returned; they are equal as values.
+func FloatGetMinAndMax[T minmax.FloatT](vec *Vector) (minv, maxv T, ok bool) {
+	col := MustFixedColNoTypeCheck[T](vec)
+	// The bounds of no values: minv > maxv until a value is seen.
+	minv, maxv = T(math.Inf(1)), T(math.Inf(-1))
+	if vec.IsConst() || !vec.HasNull() {
+		minv, maxv = minmax.Float(col, minv, maxv)
+		return minv, maxv, minv <= maxv
+	}
+
+	var buf validWords
+	for start := 0; start < len(col); start += 64 * len(buf) {
+		rows := col[start:min(start+64*len(buf), len(col))]
+		minv, maxv = minmax.FloatValid(rows, buf.load(&vec.nsp, start, len(rows)), minv, maxv)
+	}
+	return minv, maxv, minv <= maxv
+}
+
+// validWords holds the valid rows of a block: bit r%64 of word r/64 is set
+// when row r is not NULL.
+type validWords [128]uint64
+
+// load returns the words of the n rows, at least one, that begin at row start,
+// a multiple of 64. Bits at or beyond n are clear.
+func (b *validWords) load(nsp *nulls.Nulls, start, n int) []uint64 {
+	np := nsp.GetBitmap()
+	words := b[:(n+63)/64]
+	for i := range words {
+		words[i] = ^np.Word(start/64 + i)
+	}
+	if tail := n % 64; tail != 0 {
+		words[len(words)-1] &= 1<<tail - 1
+	}
+	return words
+}
+
+// LowPrecFloatGetSum sums a low-precision float vector (bf16/float16/float8/float4)
+// by widening each value to float64 via ToFloat32. Raw bits do not order or add as
+// floats, so the widen is mandatory; the result is float64 like FloatGetSum.
+func LowPrecFloatGetSum[T types.LowPrecFloat](vec *Vector) (sum float64) {
+	col := MustFixedColNoTypeCheck[T](vec)
+	if vec.HasNull() {
+		for i, v := range col {
+			if vec.IsNull(uint64(i)) {
+				continue
+			}
+			sum += float64(v.ToFloat32())
+		}
+	} else {
+		for _, v := range col {
+			sum += float64(v.ToFloat32())
+		}
+	}
+	return
+}
+
+// LowPrecFloatGetMinAndMax computes the comparable bounds of a low-precision float
+// vector (bf16/float16/float8/float4) by float VALUE, not raw bits (the sign bit
+// makes raw uint order disagree with value order). NaN is skipped like
+// FloatGetMinAndMax; ok=false for an all-NULL/all-NaN vector keeps the zonemap
+// uninitialized rather than publishing poisoned bounds.
+func LowPrecFloatGetMinAndMax[T types.LowPrecFloat](vec *Vector) (
 	minv, maxv T,
 	ok bool,
 ) {
 	col := MustFixedColNoTypeCheck[T](vec)
 	nulls := vec.GetNulls()
+	var minf, maxf float32
 	for i, value := range col {
-		if nulls.Contains(uint64(i)) || math.IsNaN(float64(value)) {
+		f := value.ToFloat32()
+		if nulls.Contains(uint64(i)) || math.IsNaN(float64(f)) {
 			continue
 		}
 		if !ok {
-			minv, maxv, ok = value, value, true
+			minv, maxv, minf, maxf, ok = value, value, f, f, true
 			continue
 		}
-		if minv > value {
-			minv = value
+		if f < minf {
+			minv, minf = value, f
 		}
-		if maxv < value {
-			maxv = value
-		}
-	}
-	return
-}
-
-func FixedSizeGetMinMax[T types.OrderedT](
-	vec *Vector, comp func(T, T) int64,
-) (minv, maxv T) {
-	col := MustFixedColNoTypeCheck[T](vec)
-	if vec.HasNull() {
-		first := true
-		for i, j := 0, vec.Length(); i < j; i++ {
-			if vec.IsNull(uint64(i)) {
-				continue
-			}
-			if first {
-				minv, maxv = col[i], col[i]
-				first = false
-			} else {
-				if comp(minv, col[i]) > 0 {
-					minv = col[i]
-				}
-				if comp(maxv, col[i]) < 0 {
-					maxv = col[i]
-				}
-			}
-		}
-	} else {
-		minv, maxv = col[0], col[0]
-		for i, j := 1, vec.Length(); i < j; i++ {
-			if comp(minv, col[i]) > 0 {
-				minv = col[i]
-			}
-			if comp(maxv, col[i]) < 0 {
-				maxv = col[i]
-			}
+		if f > maxf {
+			maxv, maxf = value, f
 		}
 	}
 	return
@@ -421,6 +406,14 @@ func typeCompatible[T any](typ types.Type) bool {
 		return typ.Oid == types.T_float32
 	case float64:
 		return typ.Oid == types.T_float64
+	case types.BF16:
+		return typ.Oid == types.T_bf16
+	case types.Float16:
+		return typ.Oid == types.T_float16
+	case types.Float8:
+		return typ.Oid == types.T_float8
+	case types.Float4:
+		return typ.Oid == types.T_float4
 	case types.Decimal64:
 		return typ.Oid == types.T_decimal64
 	case types.Decimal128:
@@ -449,4 +442,20 @@ func typeCompatible[T any](typ types.Type) bool {
 		return typ.Oid == types.T_year
 	}
 	return false
+}
+
+// GetLowPrecisionFloatAt returns the bf16, float16, float8 or float4 value at i widened to
+// float32, which holds every such value exactly; ok is false for any other type.
+func GetLowPrecisionFloatAt(v *Vector, i int) (f float32, ok bool) {
+	switch v.GetType().Oid {
+	case types.T_bf16:
+		return GetFixedAtNoTypeCheck[types.BF16](v, i).ToFloat32(), true
+	case types.T_float16:
+		return GetFixedAtNoTypeCheck[types.Float16](v, i).ToFloat32(), true
+	case types.T_float8:
+		return GetFixedAtNoTypeCheck[types.Float8](v, i).ToFloat32(), true
+	case types.T_float4:
+		return GetFixedAtNoTypeCheck[types.Float4](v, i).ToFloat32(), true
+	}
+	return 0, false
 }

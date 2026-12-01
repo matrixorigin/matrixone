@@ -16,14 +16,10 @@ package tables
 
 import (
 	"github.com/cespare/xxhash/v2"
-	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/compute"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
@@ -118,7 +114,7 @@ var containsAlkFunctions = map[types.T]any{
 }
 
 func parseNAGetDuplicatedArgs(args ...any) (vec *vector.Vector, rowIDs containers.Vector, blkID types.Blockid) {
-	vec = args[0].(containers.Vector).GetDownstreamVector()
+	vec = args[0].(containers.Vector)
 	if args[1] != nil {
 		rowIDs = args[1].(containers.Vector)
 	}
@@ -129,7 +125,7 @@ func parseNAGetDuplicatedArgs(args ...any) (vec *vector.Vector, rowIDs container
 }
 
 func parseNAContainsArgs(args ...any) (vec *vector.Vector, rowIDs containers.Vector) {
-	vec = args[0].(containers.Vector).GetDownstreamVector()
+	vec = args[0].(containers.Vector)
 	if args[1] != nil {
 		rowIDs = args[1].(containers.Vector)
 	}
@@ -186,22 +182,22 @@ func isAborted(abort containers.Vector, row int) bool {
 	if abort == nil || abort.IsConstNull() || row >= abort.Length() {
 		return false
 	}
-	return vector.GetFixedAtNoTypeCheck[bool](abort.GetDownstreamVector(), row)
+	return vector.GetFixedAtNoTypeCheck[bool](abort, row)
 }
 
 func (loader *commitTSLoader) close() {
 	if loader.commitTS != nil {
-		loader.commitTS.Close()
+		containers.ReleaseVector(loader.commitTS)
 		loader.commitTS = nil
 	}
 	if loader.abort != nil {
-		loader.abort.Close()
+		containers.ReleaseVector(loader.abort)
 		loader.abort = nil
 	}
 }
 
 func missingCommitTS(vec containers.Vector, row int) bool {
-	return vec == nil || row >= vec.Length() || vec.IsNull(row)
+	return vec == nil || row >= vec.Length() || vec.IsNull(uint64(row))
 }
 
 func parseAContainsArgs(args ...any) (
@@ -231,7 +227,7 @@ func getDuplicateRowIDNABlkFuncFactory[T any](comp func(T, T) int) func(args ...
 		vs := vector.MustFixedColNoTypeCheck[T](vec)
 		return func(v T, _ bool, row int) (err error) {
 			// logutil.Infof("row=%d,v=%v", row, v)
-			if !rowIDs.IsNull(row) {
+			if !rowIDs.IsNull(uint64(row)) {
 				return
 			}
 			if offset, existed := compute.GetOffsetWithFunc(
@@ -241,7 +237,7 @@ func getDuplicateRowIDNABlkFuncFactory[T any](comp func(T, T) int) func(args ...
 				nil,
 			); existed {
 				rowID := objectio.NewRowid(&blkID, uint32(offset))
-				rowIDs.Update(row, rowID, false)
+				containers.UpdateValue(rowIDs, uint32(row), rowID, false, rowIDs.MPool())
 			}
 			return
 		}
@@ -254,7 +250,7 @@ func containsNABlkFuncFactory[T any](comp func(T, T) int) func(args ...any) func
 		vs := vector.MustFixedColNoTypeCheck[T](vec)
 		return func(v T, isNull bool, row int) (err error) {
 			// logutil.Infof("row=%d,v=%v", row, v)
-			if rowIDs.IsNull(row) {
+			if rowIDs.IsNull(uint64(row)) {
 				return
 			}
 			if _, existed := compute.GetOffsetWithFunc(
@@ -263,7 +259,7 @@ func containsNABlkFuncFactory[T any](comp func(T, T) int) func(args ...any) func
 				comp,
 				nil,
 			); existed {
-				rowIDs.Update(row, nil, true)
+				return containers.MarkNull(rowIDs, uint32(row))
 			}
 			return
 		}
@@ -274,7 +270,7 @@ func getDuplicatedRowIDsNABlkBytesFunc(args ...any) func([]byte, bool, int) erro
 	vec, rowIDs, blkID := parseNAGetDuplicatedArgs(args...)
 	return func(v []byte, _ bool, row int) (err error) {
 		// logutil.Infof("row=%d,v=%v", row, v)
-		if !rowIDs.IsNull(row) {
+		if !rowIDs.IsNull(uint64(row)) {
 			return
 		}
 		if offset, existed := compute.GetOffsetOfBytes(
@@ -283,7 +279,7 @@ func getDuplicatedRowIDsNABlkBytesFunc(args ...any) func([]byte, bool, int) erro
 			nil,
 		); existed {
 			rowID := objectio.NewRowid(&blkID, uint32(offset))
-			rowIDs.Update(row, rowID, false)
+			containers.UpdateValue(rowIDs, uint32(row), rowID, false, rowIDs.MPool())
 		}
 		return
 	}
@@ -294,7 +290,7 @@ func getDuplicatedRowIDNABlkOrderedFunc[T types.OrderedT](args ...any) func(T, b
 	vs := vector.MustFixedColNoTypeCheck[T](vec)
 	return func(v T, _ bool, row int) (err error) {
 		// logutil.Infof("row=%d,v=%v", row, v)
-		if !rowIDs.IsNull(row) {
+		if !rowIDs.IsNull(uint64(row)) {
 			return
 		}
 		if offset, existed := compute.GetOffsetOfOrdered(
@@ -303,7 +299,7 @@ func getDuplicatedRowIDNABlkOrderedFunc[T types.OrderedT](args ...any) func(T, b
 			nil,
 		); existed {
 			rowID := objectio.NewRowid(&blkID, uint32(offset))
-			rowIDs.Update(row, rowID, false)
+			containers.UpdateValue(rowIDs, uint32(row), rowID, false, rowIDs.MPool())
 		}
 		return
 	}
@@ -312,7 +308,7 @@ func getDuplicatedRowIDNABlkOrderedFunc[T types.OrderedT](args ...any) func(T, b
 func getDuplicatedRowIDABlkBytesFunc(args ...any) func([]byte, bool, int) error {
 	vec, rowIDs, blkID, loader, txn, from, to := parseAGetDuplicateRowIDsArgs(args...)
 	blockRows := vec.Length()
-	data := vec.GetDownstreamVector()
+	data := vec
 	// The immutable block is consumed sequentially. Index repeated probes with
 	// bounded samples: hashing and retained memory must not grow with key width.
 	// Full bytes are checked before MVCC is loaded, including bucket collisions.
@@ -327,7 +323,7 @@ func getDuplicatedRowIDABlkBytesFunc(args ...any) func([]byte, bool, int) error 
 		next   []int
 	}{}
 	return func(v1 []byte, _ bool, rowOffset int) error {
-		if !rowIDs.IsNull(rowOffset) {
+		if !rowIDs.IsNull(uint64(rowOffset)) {
 			return nil
 		}
 		if lookup.heads == nil && blockRows > 32 {
@@ -337,7 +333,7 @@ func getDuplicatedRowIDABlkBytesFunc(args ...any) func([]byte, bool, int) error 
 				lookup.next = make([]int, blockRows)
 				for row := 0; row < blockRows; row++ {
 					var value []byte
-					if !vec.IsNull(row) {
+					if !vec.IsNull(uint64(row)) {
 						value = data.GetBytesAt(row)
 					}
 					key := bucketKey(value)
@@ -365,10 +361,10 @@ func getDuplicatedRowIDABlkBytesFunc(args ...any) func([]byte, bool, int) error 
 					return nil
 				}
 				rowID := objectio.NewRowid(&blkID, uint32(row))
-				rowIDs.Update(rowOffset, rowID, false)
+				containers.UpdateValue(rowIDs, uint32(rowOffset), rowID, false, rowIDs.MPool())
 				return nil
 			}
-			commitTS := vector.GetFixedAtNoTypeCheck[types.TS](tsVec.GetDownstreamVector(), row)
+			commitTS := vector.GetFixedAtNoTypeCheck[types.TS](tsVec, row)
 			if commitTS.Equal(&txnif.UncommitTS) {
 				return nil
 			}
@@ -391,13 +387,13 @@ func getDuplicatedRowIDABlkBytesFunc(args ...any) func([]byte, bool, int) error 
 				return txnif.ErrTxnWWConflict
 			}
 			rowID := objectio.NewRowid(&blkID, uint32(row))
-			rowIDs.Update(rowOffset, rowID, false)
+			containers.UpdateValue(rowIDs, uint32(rowOffset), rowID, false, rowIDs.MPool())
 			return nil
 		}
 		if lookup.heads != nil {
 			for pos := lookup.heads[bucketKey(v1)]; pos != 0; pos = lookup.next[pos-1] {
 				var value []byte
-				if !vec.IsNull(pos - 1) {
+				if !vec.IsNull(uint64(pos - 1)) {
 					value = data.GetBytesAt(pos - 1)
 				}
 				if compute.CompareBytes(v1, value) != 0 {
@@ -406,7 +402,7 @@ func getDuplicatedRowIDABlkBytesFunc(args ...any) func([]byte, bool, int) error 
 				if err := visitMatch(pos - 1); err != nil {
 					return err
 				}
-				if !rowIDs.IsNull(rowOffset) {
+				if !rowIDs.IsNull(uint64(rowOffset)) {
 					return nil
 				}
 			}
@@ -414,7 +410,7 @@ func getDuplicatedRowIDABlkBytesFunc(args ...any) func([]byte, bool, int) error 
 		}
 		for row := blockRows - 1; row >= 0; row-- {
 			var value []byte
-			if !vec.IsNull(row) {
+			if !vec.IsNull(uint64(row)) {
 				value = data.GetBytesAt(row)
 			}
 			if compute.CompareBytes(v1, value) != 0 {
@@ -423,7 +419,7 @@ func getDuplicatedRowIDABlkBytesFunc(args ...any) func([]byte, bool, int) error 
 			if err := visitMatch(row); err != nil {
 				return err
 			}
-			if !rowIDs.IsNull(rowOffset) {
+			if !rowIDs.IsNull(uint64(rowOffset)) {
 				return nil
 			}
 		}
@@ -435,16 +431,16 @@ func getDuplicatedRowIDABlkFuncFactory[T types.FixedSizeT](comp func(T, T) int) 
 	return func(args ...any) func(T, bool, int) error {
 		vec, rowIDs, blkID, loader, txn, from, to := parseAGetDuplicateRowIDsArgs(args...)
 		return func(v1 T, _ bool, rowOffset int) error {
-			if !rowIDs.IsNull(rowOffset) {
+			if !rowIDs.IsNull(uint64(rowOffset)) {
 				return nil
 			}
 			return containers.ForeachWindowFixed(
-				vec.GetDownstreamVector(),
+				vec,
 				0,
 				vec.Length(),
 				true,
 				func(v2 T, _ bool, row int) (err error) {
-					if !rowIDs.IsNull(rowOffset) {
+					if !rowIDs.IsNull(uint64(rowOffset)) {
 						return nil
 					}
 					if comp(v1, v2) != 0 {
@@ -464,10 +460,10 @@ func getDuplicatedRowIDABlkFuncFactory[T types.FixedSizeT](comp func(T, T) int) 
 							return nil
 						}
 						rowID := objectio.NewRowid(&blkID, uint32(row))
-						rowIDs.Update(rowOffset, rowID, false)
+						containers.UpdateValue(rowIDs, uint32(rowOffset), rowID, false, rowIDs.MPool())
 						return nil
 					}
-					commitTS := tsVec.Get(row).(types.TS)
+					commitTS := tsVec.GetValue(row).(types.TS)
 					if commitTS.Equal(&txnif.UncommitTS) {
 						return nil
 					}
@@ -488,7 +484,7 @@ func getDuplicatedRowIDABlkFuncFactory[T types.FixedSizeT](comp func(T, T) int) 
 						return txnif.ErrTxnWWConflict
 					}
 					rowID := objectio.NewRowid(&blkID, uint32(row))
-					rowIDs.Update(rowOffset, rowID, false)
+					containers.UpdateValue(rowIDs, uint32(rowOffset), rowID, false, rowIDs.MPool())
 					return nil
 				}, nil, nil)
 		}
@@ -498,19 +494,19 @@ func getDuplicatedRowIDABlkFuncFactory[T types.FixedSizeT](comp func(T, T) int) 
 func containsABlkFuncFactory[T types.FixedSizeT](comp func(T, T) int) func(args ...any) func(T, bool, int) error {
 	return func(args ...any) func(T, bool, int) error {
 		vec, rowIDs, scanFn, txn, delsFn := parseAContainsArgs(args...)
-		vs := vector.MustFixedColNoTypeCheck[T](vec.GetDownstreamVector())
+		vs := vector.MustFixedColNoTypeCheck[T](vec)
 		return func(v1 T, _ bool, rowOffset int) error {
-			if rowIDs.IsNull(rowOffset) {
+			if rowIDs.IsNull(uint64(rowOffset)) {
 				return nil
 			}
 			var tsVec, abortVec containers.Vector
 			defer func() {
 				if tsVec != nil {
-					tsVec.Close()
+					containers.ReleaseVector(tsVec)
 					tsVec = nil
 				}
 				if abortVec != nil {
-					abortVec.Close()
+					containers.ReleaseVector(abortVec)
 					abortVec = nil
 				}
 			}()
@@ -535,11 +531,13 @@ func containsABlkFuncFactory[T types.FixedSizeT](comp func(T, T) int) func(args 
 					if isAborted(abortVec, row) {
 						continue
 					}
-					commitTS := tsVec.Get(row).(types.TS)
+					commitTS := tsVec.GetValue(row).(types.TS)
 					if commitTS.Equal(&txnif.UncommitTS) {
 						continue
 					}
-					rowIDs.Update(rowOffset, nil, true)
+					if err := containers.MarkNull(rowIDs, uint32(rowOffset)); err != nil {
+						return err
+					}
 					startTS := txn.GetStartTS()
 					if commitTS.GT(&startTS) {
 						ts, err := delsFn(v1, commitTS)
@@ -559,68 +557,6 @@ func containsABlkFuncFactory[T types.FixedSizeT](comp func(T, T) int) func(args 
 				}
 			}
 			return nil
-		}
-	}
-}
-
-func dedupNABlkClosure(
-	vec containers.Vector,
-	txn txnif.TxnReader,
-	mask *nulls.Bitmap,
-	def *catalog.ColDef) func(any, bool, int) error {
-	return func(v any, _ bool, _ int) (err error) {
-		if _, existed := compute.GetOffsetByVal(vec, v, mask); existed {
-			entry := common.TypeStringValue(*vec.GetType(), v, false)
-			return moerr.NewDuplicateEntryNoCtx(entry, def.Name)
-		}
-		return nil
-	}
-}
-
-func dedupABlkClosureFactory(
-	scan func() (containers.Vector, error),
-) func(
-	containers.Vector,
-	txnif.TxnReader,
-	*nulls.Bitmap,
-	*catalog.ColDef,
-) func(any, bool, int) error {
-	return func(vec containers.Vector, txn txnif.TxnReader, mask *nulls.Bitmap, def *catalog.ColDef) func(any, bool, int) error {
-		return func(v1 any, _ bool, _ int) (err error) {
-			var tsVec containers.Vector
-			defer func() {
-				if tsVec != nil {
-					tsVec.Close()
-					tsVec = nil
-				}
-			}()
-			return vec.Foreach(func(v2 any, _ bool, row int) (err error) {
-				// logutil.Infof("%v, %v, %d", v1, v2, row)
-				if mask.Contains(uint64(row)) {
-					return
-				}
-				if compute.CompareGeneric(v1, v2, vec.GetType().Oid) != 0 {
-					return
-				}
-				if tsVec == nil {
-					tsVec, err = scan()
-					if err != nil {
-						return
-					}
-				}
-				commitTS := vector.GetFixedAtNoTypeCheck[types.TS](tsVec.GetDownstreamVector(), row)
-				startTS := txn.GetStartTS()
-				if commitTS.GT(&startTS) {
-					logutil.Info("Dedup-WW",
-						zap.String("txn", txn.Repr()),
-						zap.Int("row offset", row),
-						zap.String("commit ts", commitTS.ToString()),
-					)
-					return txnif.ErrTxnWWConflict
-				}
-				entry := common.TypeStringValue(*vec.GetType(), v1, false)
-				return moerr.NewDuplicateEntryNoCtx(entry, def.Name)
-			}, nil)
 		}
 	}
 }

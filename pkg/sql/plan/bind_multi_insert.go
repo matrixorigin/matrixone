@@ -60,6 +60,7 @@ func bindAndOptimizeMultiInsertQuery(ctx CompilerContext, stmt *tree.MultiInsert
 	}()
 
 	builder := NewQueryBuilder(plan.Query_INSERT, ctx, isPrepareStmt, true)
+	builder.zeroScalarPolicy = zeroScalarRetainOnly
 	builder.parseOptimizeHints()
 	bindCtx := NewBindContext(builder, nil)
 	if IsSnapshotValid(ctx.GetSnapshot()) {
@@ -156,6 +157,7 @@ func (builder *QueryBuilder) bindMultiInsert(stmt *tree.MultiInsert, bindCtx *Bi
 	// on this builder.
 	builder.insertInputKeysUnique = false
 	builder.isInsertIgnore = false
+	builder.isODKU = false
 
 	if stmt.Source == nil {
 		return moerr.NewInternalError(builder.GetContext(), "multi-table insert has no source query")
@@ -579,7 +581,7 @@ func (builder *QueryBuilder) bindMultiInsertGroup(
 			return err
 		}
 		lastNodeID, colName2Idx, skipUniqueIdx, autoIncrementGeneratedColumn, err = builder.appendInsertReplaceSourceCasts(
-			tCtx, lastNodeID, branch.insertColumns, objRef, tableDef, false)
+			tCtx, lastNodeID, branch.insertColumns, objRef, tableDef, false, false)
 		if err != nil {
 			return err
 		}
@@ -638,25 +640,7 @@ func (builder *QueryBuilder) bindMultiInsertGroup(
 	// the builder's single-target fields; queue it so every target's
 	// maintenance is emitted by finishIrregularIndexMaintenance.
 	if len(builder.irregularMaintIndexes) > 0 || len(builder.irregularMaintInsertOnlyIndexes) > 0 {
-		builder.irregularUpdateMaints = append(builder.irregularUpdateMaints, irregularUpdateMaintenance{
-			sourceStep:              builder.irregularMaintSourceStep,
-			deleteStep:              builder.irregularMaintDeleteStep,
-			deletePkPos:             builder.irregularMaintDeletePkPos,
-			deletePkTyp:             builder.irregularMaintDeletePkTyp,
-			indexes:                 builder.irregularMaintIndexes,
-			insertOnlySourceStep:    builder.irregularMaintInsertOnlySourceStep,
-			insertOnlyIndexes:       builder.irregularMaintInsertOnlyIndexes,
-			valueChangedSourceSteps: builder.irregularMaintValueChangedSourceSteps,
-			tableDef:                builder.irregularMaintTableDef,
-			objRef:                  builder.irregularMaintObjRef,
-		})
-		builder.irregularMaintIndexes = nil
-		builder.irregularMaintInsertOnlyIndexes = nil
-		builder.irregularMaintValueChangedSourceSteps = nil
-		builder.irregularMaintTableDef = nil
-		builder.irregularMaintObjRef = nil
-		builder.irregularMaintDeleteStep = -1
-		builder.irregularMaintInsertOnlySourceStep = -1
+		builder.queueIrregularUpdateMaint()
 	}
 	return nil
 }
@@ -1109,7 +1093,7 @@ func (builder *QueryBuilder) bindMultiInsertBranchSource(
 			if ok {
 				expr, err = builder.castInsertSourceColumn(expr, expr, colDef)
 			} else {
-				expr, err = getDefaultExprForAssignment(sysCtx, colDef, builder.compCtx.GetProcess(), builder.isInsertIgnore)
+				expr, err = getDefaultExprForAssignment(sysCtx, colDef, tableDef.DbName, builder.compCtx.GetProcess(), builder.isInsertIgnore)
 			}
 			if err != nil {
 				return 0, err

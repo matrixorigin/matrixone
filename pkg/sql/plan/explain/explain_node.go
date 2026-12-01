@@ -342,7 +342,7 @@ func (ndesc *NodeDescribeImpl) GetNodeBasicInfo(ctx context.Context, options *Ex
 					buf.WriteString(spec.DistanceFunction)
 					buf.WriteString("]")
 				}
-				if work := spec.ScanWork; work != nil {
+				if work := spec.ScanWork; work != nil && !options.ResultRowsOnly {
 					fmt.Fprintf(buf, " [Estimated Scan Rows: %.0f, Blocks: %d, Vector Bytes/Row: %.0f, Objects: %d, Planned DOP: %d]",
 						work.Rows, work.Blocks, work.VectorBytesPerRow, work.Objects, ndesc.Node.Stats.GetDop())
 				}
@@ -659,17 +659,6 @@ func (ndesc *NodeDescribeImpl) GetExtraInfo(ctx context.Context, options *Explai
 		}
 		lines = append(lines, buf.String())
 	}
-
-	//if ndesc.Node.UpdateList != nil {
-	//	updateListDesc := &UpdateListDescribeImpl{
-	//		UpdateList: ndesc.Node.UpdateList,
-	//	}
-	//	updatedesc, err := updateListDesc.GetDescription(options)
-	//	if err != nil {
-	//		return nil, err
-	//	}
-	//	lines = append(lines, "Set columns with("+updatedesc+")")
-	//}
 
 	if len(ndesc.Node.SendMsgList) > 0 {
 		msgInfo, err := ndesc.GetSendMessageInfo(ctx, options)

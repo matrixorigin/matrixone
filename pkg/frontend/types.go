@@ -27,7 +27,6 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 
-	"github.com/matrixorigin/matrixone/pkg/common/buffer"
 	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -269,33 +268,10 @@ type ComputationWrapper interface {
 	BinaryExecute() (bool, string) //binary execute for COM_STMT_EXECUTE
 }
 
-type ColumnInfo interface {
-	GetName() string
-
-	GetType() types.T
-}
-
-var _ ColumnInfo = &engineColumnInfo{}
-
-type TableInfo interface {
-	GetColumns()
-}
-
-type engineColumnInfo struct {
-	name string
-	typ  types.Type
-}
-
-func (ec *engineColumnInfo) GetName() string {
-	return ec.name
-}
-
-func (ec *engineColumnInfo) GetType() types.T {
-	return ec.typ.Oid
-}
-
 type PrepareStmt struct {
-	fieldTypes *plan2.PreparedFieldTypes
+	temporalTypes             *plan2.PreparedTemporalTypes
+	temporalTypesResetPending bool
+	fieldTypes                *plan2.PreparedFieldTypes
 	// A committed type-generation rebuild can fail before execution metadata
 	// publishes its replacement snapshot. Retry must not restore the old facts.
 	fieldTypesResetPending bool
@@ -317,15 +293,32 @@ type PrepareStmt struct {
 	sqlModeFlagsSet bool
 	// divPrecisionIncrementSet distinguishes a captured default value from
 	// legacy and minimal in-memory prepared-statement fixtures.
-	divPrecisionIncrementSet bool
-	ParamTypes               []byte
-	ColDefData               [][]byte
-	IsCloudNonuser           bool
-	proc                     *process.Process
-	remapDb                  map[string]string
-	defaultDatabase          string
+	divPrecisionIncrementSet  bool
+	ParamTypes                []byte
+	integerArithmeticBindings []plan2.PreparedSourceBinding
+	ColDefData                [][]byte
+	IsCloudNonuser            bool
+	proc                      *process.Process
+	remapDb                   map[string]string
+	defaultDatabase           string
+	// A direct tenant-admin read of a physical index was admitted while this
+	// plan was bound. A caller-owned procedure must rebind before using it.
+	directIndexReadAdmitted bool
 
-	params              *vector.Vector
+	// params is owned by the statement; paramsMP is the pool it was created
+	// with (the executing process's pool) and is freed with.
+	params   *vector.Vector
+	paramsMP *mpool.MPool
+	// typedParams is the typed form of params, owned by the statement and
+	// rewritten in place by every execution.
+	typedParams typedPrepareParams
+	// userParams holds SQL EXECUTE ... USING parameters, owned by the
+	// statement and rewritten in place by every execution.
+	userParams executeUserParams
+	// paramValues backs the planner's parameter values of an execution.
+	paramValues plan2.ParamValueStore
+	// bindings backs an execution's parameter source bindings.
+	bindings            []plan2.PreparedSourceBinding
 	getFromSendLongData map[int]struct{}
 	// COM_STMT_SEND_LONG_DATA owns its chunks until EXECUTE materializes each
 	// parameter once. The pool must be the one that allocated the buffers,
@@ -366,9 +359,10 @@ type PrepareStmt struct {
 	rewritePolicyInvalidated atomic.Bool
 	// rewritePolicyGeneration identifies the session policy snapshot used to
 	// build this handle. It is checked while the handle is published.
-	rewritePolicyGeneration uint64
-	rewritePolicyCaptured   bool
-	rewritePolicyEnabled    bool
+	rewritePolicyGeneration   uint64
+	rewritePolicyCaptured     bool
+	rewritePolicyEnabled      bool
+	rewritePolicyHasRoleRules bool
 	// compileNeedsRebuild remembers that this statement had an eligible cached
 	// topology before it was invalidated, even after that topology is released.
 	compileNeedsRebuild bool
@@ -379,8 +373,14 @@ type PrepareStmt struct {
 	// Percentile configuration is fixed by a value during compilation. Cache
 	// this static trait with the conservative generation rather than walking
 	// the plan on every EXECUTE.
-	percentileParamPlan        *plan.Plan
-	hasPercentileParams        bool
+	percentileParamPlan *plan.Plan
+	hasPercentileParams bool
+	// Ewm decay/policy positions carry the same per-EXECUTE configuration
+	// contract as the percentile parameters (constructEwmConfig at compile):
+	// markers, user variables and per-execution real-time expressions all
+	// flag the statement so the configuration is rebuilt on every EXECUTE.
+	ewmParamPlan               *plan.Plan
+	hasEwmParams               bool
 	directResultParamPositions []int32
 	// fixedIntegerParamPositions identifies parameters with a fixed unsigned-
 	// integer contract (LIMIT/OFFSET and LAG/LEAD offsets). It is installed
@@ -389,23 +389,19 @@ type PrepareStmt struct {
 	fixedIntegerParamPositions []int32
 	hasPaginationParams        bool
 	hasLagLeadParams           bool
-	paramKinds                 []vector.PrepareParamKind
-	paramBinaryStrings         []bool
-	paramMetadata              []bool
+	paramKinds                 []types.StringConversionKind
 	// jsonComparisonParamPositions is computed once per prepared-plan
-	// generation. Only these parameters need an exact SQL type in Process
-	// metadata; paramConcreteTypes is a reusable execution buffer.
+	// generation; the protocol type decides those parameters' binding kind.
 	jsonComparisonParamPositions []int32
 	jsonMemberOfParamPositions   []int32
-	paramConcreteTypes           []types.T
 	// numericOverloadParamPositions is computed from explicit plan metadata
 	// once per prepared-plan generation.  It identifies ABS arguments whose
 	// runtime integer/decimal domain may require overload rebinding without
 	// rescanning the full plan for every EXECUTE.
 	numericOverloadParamPositions []int32
-	// temporalRuntimeParamPositions combines numeric-function and prepared
-	// GENERATE_SERIES endpoint positions. Only these markers retain a temporal
-	// COM_STMT_EXECUTE packet domain instead of generic text transport.
+	// temporalRuntimeParamPositions combines numeric-function, BIT_COUNT, and
+	// prepared GENERATE_SERIES endpoint positions. Only these markers retain a
+	// temporal COM_STMT_EXECUTE packet domain instead of generic text transport.
 	temporalRuntimeParamPositions []int32
 	// bitCountOverloadParamPositions owns BIT_COUNT's asymmetric prepared
 	// contract. Each marker starts with the binary-string default; after an
@@ -432,6 +428,7 @@ type PrepareStmt struct {
 	runtimeSpecializationKey    string
 	runtimePlan                 *plan.Plan
 	runtimeDiagnosticCandidates []*plan.Expr
+	runtimeDecimalFloatProofs   []plan2.PreparedDecimalFloatProof
 	runtimeColDefData           [][]byte
 	runtimeCompile              *compile.Compile
 
@@ -467,6 +464,28 @@ func (cursor *preparedStmtCursor) close() {
 	cursor.offset = 0
 	cursor.bytes = 0
 	cursor.owner = nil
+}
+
+// resetAttempt discards the row set one failed statement generation
+// retained while preserving the statement-lifetime cursor state: the frozen
+// result metadata installed exactly once per EXECUTE before the pipeline
+// started (setPreparedCursorColumns) plus the retention limits and owner.
+// The compiler retries a cursor execute internally without repeating that
+// installation, so Columns must survive the retry transition; the retried
+// generation decodes and appends against them. The session byte reservation
+// of the discarded generation returns to the shared budget (#30359 review).
+func (cursor *preparedStmtCursor) resetAttempt() {
+	if cursor == nil {
+		return
+	}
+	if cursor.owner != nil && cursor.bytes > 0 {
+		cursor.owner.releasePreparedCursorBytes(cursor.bytes)
+	}
+	if cursor.result != nil {
+		cursor.result.Data = nil
+	}
+	cursor.offset = 0
+	cursor.bytes = 0
 }
 
 func (prepareStmt *PrepareStmt) closeCursor() {
@@ -778,6 +797,13 @@ type BackgroundExecOption struct {
 	// transactions whose request context owns a blocked TxnClient.New call.
 	cancelTxnCreateWithRequest bool
 	authorizationSnapshot      *client.SnapshotAdmission
+	// internalExecution marks the produced executor as running trusted
+	// implementation SQL (e.g. the catalog writes generated for SET GLOBAL)
+	// rather than caller-authored statements. It flows to the back session's
+	// isInternal so internal-execution exemptions apply — including the
+	// client-facing READ ONLY transaction gate, which must never observe
+	// generated catalog maintenance as user writes.
+	internalExecution bool
 }
 
 // BackgroundExec executes the sql in background session without network output.
@@ -816,12 +842,6 @@ func getStatementType(stmt tree.Statement) tree.StatementType {
 	}
 }
 
-// TableInfoCache tableInfos of a database
-//type TableInfoCache struct {
-//	db         string
-//	tableInfos map[string][]ColumnInfo
-//}
-
 func (prepareStmt *PrepareStmt) releaseRuntimeCompile(runtimeCompile *compile.Compile) {
 	if runtimeCompile == nil || runtimeCompile == prepareStmt.compile {
 		return
@@ -845,6 +865,7 @@ func (prepareStmt *PrepareStmt) installRuntimeSpecializationCache(
 	runtimePlan *plan.Plan,
 	runtimeCompile *compile.Compile,
 	diagnosticCandidates []*plan.Expr,
+	decimalFloatProofs []plan2.PreparedDecimalFloatProof,
 	colDefData [][]byte,
 ) *compile.Compile {
 	oldRuntimeCompile := prepareStmt.runtimeCompile
@@ -859,6 +880,7 @@ func (prepareStmt *PrepareStmt) installRuntimeSpecializationCache(
 	prepareStmt.runtimeSpecializationKey = key
 	prepareStmt.runtimePlan = runtimePlan
 	prepareStmt.runtimeDiagnosticCandidates = diagnosticCandidates
+	prepareStmt.runtimeDecimalFloatProofs = decimalFloatProofs
 	prepareStmt.runtimeColDefData = colDefData
 	prepareStmt.runtimeCompile = runtimeCompile
 	if oldRuntimeCompile == runtimeCompile {
@@ -875,12 +897,15 @@ func (prepareStmt *PrepareStmt) clearRuntimeSpecializationCache() {
 	prepareStmt.runtimeSpecializationKey = ""
 	prepareStmt.runtimePlan = nil
 	prepareStmt.runtimeDiagnosticCandidates = nil
+	prepareStmt.runtimeDecimalFloatProofs = nil
 	prepareStmt.runtimeColDefData = nil
 	prepareStmt.runtimeCompile = nil
 	prepareStmt.releaseRuntimeCompile(oldRuntimeCompile)
 }
 
 func (prepareStmt *PrepareStmt) Close() {
+	prepareStmt.temporalTypes = nil
+	prepareStmt.temporalTypesResetPending = false
 	prepareStmt.fieldTypes = nil
 	prepareStmt.fieldTypesResetPending = false
 	prepareStmt.closeCursor()
@@ -893,9 +918,14 @@ func (prepareStmt *PrepareStmt) Close() {
 		if prepareStmt.proc != nil && prepareStmt.proc.GetPrepareParams() == prepareStmt.params {
 			prepareStmt.proc.SetPrepareParams(nil)
 		}
-		prepareStmt.params.Free(prepareStmt.proc.Mp())
-		prepareStmt.params = nil
+		prepareStmt.params.Free(prepareStmt.paramsMP)
+		prepareStmt.params, prepareStmt.paramsMP = nil, nil
 	}
+	prepareStmt.typedParams.release(prepareStmt.proc)
+	prepareStmt.userParams.release()
+	// Drop the last execution's values, which may hold large payloads.
+	prepareStmt.paramValues = plan2.ParamValueStore{}
+	prepareStmt.bindings = nil
 
 	if prepareStmt.compile != nil {
 		prepareStmt.compile.FreeOperator()
@@ -906,6 +936,7 @@ func (prepareStmt *PrepareStmt) Close() {
 	if prepareStmt.PrepareStmt != nil {
 		prepareStmt.PrepareStmt.Free()
 	}
+	prepareStmt.integerArithmeticBindings = nil
 	if prepareStmt.ParamTypes != nil {
 		prepareStmt.ParamTypes = nil
 	}
@@ -914,6 +945,7 @@ func (prepareStmt *PrepareStmt) Close() {
 	}
 	prepareStmt.directResultParamPositions = nil
 	prepareStmt.percentileParamPlan = nil
+	prepareStmt.ewmParamPlan = nil
 	prepareStmt.remapDb = nil
 	prepareStmt.getFromSendLongData = nil
 }
@@ -953,6 +985,14 @@ func (prepareStmt *PrepareStmt) resetBinaryParamState() {
 		return
 	}
 	prepareStmt.clearBinaryParamState(prepareStmt.proc)
+	// An explicit reset also drops the previous execution's planner values,
+	// which can hold a large string payload, and returns the statement's
+	// parameter storage, which every execution otherwise keeps for the next one.
+	prepareStmt.paramValues.Clear()
+	if prepareStmt.params != nil {
+		prepareStmt.params.Free(prepareStmt.paramsMP)
+		prepareStmt.params, prepareStmt.paramsMP = nil, nil
+	}
 	prepareStmt.longDataErr = nil
 }
 
@@ -969,15 +1009,17 @@ func (prepareStmt *PrepareStmt) clearBinaryParamState(proc *process.Process) {
 	if proc == nil {
 		proc = prepareStmt.proc
 	}
-	if prepareStmt.params != nil && proc != nil {
+	if prepareStmt.params != nil {
 		if prepareStmt.proc != nil && prepareStmt.proc.GetPrepareParams() == prepareStmt.params {
 			prepareStmt.proc.SetPrepareParams(nil)
 		}
-		if proc.GetPrepareParams() == prepareStmt.params {
+		if proc != nil && proc.GetPrepareParams() == prepareStmt.params {
 			proc.SetPrepareParams(nil)
 		}
-		prepareStmt.params.Free(proc.Mp())
-		prepareStmt.params = nil
+		// The statement keeps its parameter storage for the next execution
+		// (Close frees it): only this execution's values are dropped. An empty
+		// vector reads as "no binary parameters" to every consumer.
+		prepareStmt.params.CleanOnlyData()
 	}
 	for k := range prepareStmt.getFromSendLongData {
 		delete(prepareStmt.getFromSendLongData, k)
@@ -1095,7 +1137,6 @@ type FeSession interface {
 	GetProc() *process.Process
 	GetLastInsertID() uint64
 	GetSqlHelper() *SqlHelper
-	GetBuffer() *buffer.Buffer
 	GetStmtProfile() *process.StmtProfile
 	CopySeqToProc(proc *process.Process)
 	getQueryId(internal bool) []string
@@ -1176,6 +1217,16 @@ type ExecCtx struct {
 	// transaction-boundary policy and later execution use the same prepared AST.
 	// The statement is borrowed from the computation wrapper or prepare cache.
 	effectiveTxnStatement tree.Statement
+	// Set only when binding uses the direct-user physical-index read exception.
+	// PREPARE captures this in its handle, while EXECUTE refreshes it on rebind.
+	directIndexReadAdmitted bool
+	// deferReadOnlyOwnership marks that the pre-Create READ ONLY admission
+	// deferred an unqualified multi-source UPDATE verdict because no catalog
+	// transaction existed yet for owner resolution. executeStmtWithWorkspace
+	// re-runs the gate right after Create with the transaction attached.
+	// Only that call site consumes the flag; every other admission site
+	// already runs with an active transaction and never produces it.
+	deferReadOnlyOwnership bool
 	// implicitCommitBefore is the generation-level policy for a top-level
 	// implicit-commit statement. It is copied into txnOpt after admission.
 	implicitCommitBefore bool
@@ -1221,6 +1272,9 @@ type ExecCtx struct {
 	returning         *returningState
 	selectInto        *selectIntoUserVariables
 	isIssue3482       bool
+
+	// Captured after the successful EXPLAIN execution and consumed by its response.
+	explainResultRowsLine string
 	// remapDb is the effective database remap (role/session/inline merged) for
 	// this statement. It is applied at the AST level to qualified references by
 	// applyRemapDb, and to the current database (for unqualified references) by
@@ -1236,6 +1290,7 @@ type ExecCtx struct {
 
 func (execCtx *ExecCtx) beginStatementGeneration(input *UserInput) {
 	execCtx.resultMetadata = nil
+	execCtx.explainResultRowsLine = ""
 	execCtx.effectiveTxnDefaultDatabase = ""
 	execCtx.effectiveTxnStatement = nil
 	execCtx.implicitCommitBefore = false
@@ -1324,6 +1379,7 @@ func (execCtx *ExecCtx) Close() {
 	execCtx.prepareColDef = nil
 	execCtx.resultMetadata = nil
 	execCtx.selectInto = nil
+	execCtx.explainResultRowsLine = ""
 	execCtx.rewriteEnabled = false
 }
 
@@ -1337,7 +1393,6 @@ type outputCallBackFunc func(FeSession, *ExecCtx, *batch.Batch, *perfcounter.Cou
 
 type feSessionImpl struct {
 	pool          *mpool.MPool
-	buf           *buffer.Buffer
 	stmtProfile   process.StmtProfile
 	tenant        *TenantInfo
 	txnHandler    *TxnHandler
@@ -1385,6 +1440,7 @@ type feSessionImpl struct {
 	uuid         uuid.UUID
 	debugStr     string
 	respr        Responser
+	resprMu      sync.RWMutex
 	runSQLTokens []uint64
 	//refreshed once
 	staticTxnInfo string
@@ -1462,8 +1518,10 @@ func (ses *feSessionImpl) currentRunSQLToken() uint64 {
 // Close releases all reference.
 // close txn handler also
 func (ses *feSessionImpl) Close() {
-	if ses.respr != nil && !ses.reserveConn {
-		ses.respr.Close()
+	if !ses.reserveConn {
+		if r := ses.GetResponser(); r != nil {
+			r.Close()
+		}
 	}
 	ses.Reset()
 }
@@ -1499,10 +1557,6 @@ func (ses *feSessionImpl) Reset() {
 	for _, bat := range ses.resultBatches {
 		bat.Clean(ses.pool)
 	}
-	if ses.buf != nil {
-		ses.buf.Free()
-		ses.buf = nil
-	}
 	ses.upstream = nil
 	ses.fromRealUser = false
 }
@@ -1517,16 +1571,16 @@ func (ses *feSessionImpl) Clear() {
 }
 
 func (ses *feSessionImpl) SetDatabaseName(db string) {
-	ses.respr.SetStr(DBNAME, db)
+	ses.GetResponser().SetStr(DBNAME, db)
 	ses.txnCompileCtx.SetDatabase(db)
 }
 
 func (ses *feSessionImpl) GetDatabaseName() string {
-	return ses.respr.GetStr(DBNAME)
+	return ses.GetResponser().GetStr(DBNAME)
 }
 
 func (ses *feSessionImpl) GetUserName() string {
-	return ses.respr.GetStr(USERNAME)
+	return ses.GetResponser().GetStr(USERNAME)
 }
 
 func (ses *feSessionImpl) SetMemPool(mp *mpool.MPool) {
@@ -1535,10 +1589,6 @@ func (ses *feSessionImpl) SetMemPool(mp *mpool.MPool) {
 
 func (ses *feSessionImpl) GetMemPool() *mpool.MPool {
 	return ses.pool
-}
-
-func (ses *feSessionImpl) GetBuffer() *buffer.Buffer {
-	return ses.buf
 }
 
 func (ses *feSessionImpl) GetStmtProfile() *process.StmtProfile {
@@ -1708,7 +1758,7 @@ func (ses *feSessionImpl) GetResultBatches() []*batch.Batch {
 func (ses *feSessionImpl) AppendResultBatch(bat *batch.Batch) error {
 	// Result batches belong to the session and can remain reachable after the
 	// producing statement has sealed its allocation account.
-	copied, err := bat.DupWithoutAllocationAccount(ses.pool)
+	copied, err := bat.Dup(ses.pool)
 	if err != nil {
 		return err
 	}
@@ -1803,6 +1853,13 @@ func (ses *Session) SetGlobalSysVar(ctx context.Context, name string, val interf
 
 	if name == "wait_timeout" || name == "interactive_timeout" {
 		if err = validateTimeoutLimits(ctx, ses, name, val); err != nil {
+			return err
+		}
+	}
+	if name == "time_zone" {
+		// An unknown zone stored globally would fail every new session's
+		// initialization, so reject it here like SET SESSION does.
+		if _, _, err = resolveTimeZone(ctx, val); err != nil {
 			return err
 		}
 	}
@@ -1909,6 +1966,12 @@ func (ses *Session) setSessionSysVar(ctx context.Context, name string, val inter
 	if name == "div_precision_increment" {
 		oldDivPrecisionIncrement = ses.currentDivPrecisionIncrement()
 	}
+	oldRollupAlgorithm := ""
+	if name == "rollup_algorithm" {
+		if old, getErr := ses.GetSessionSysVar(name); getErr == nil {
+			oldRollupAlgorithm, _ = old.(string)
+		}
+	}
 
 	oldWindowPartitionAlgorithm := ""
 	if name == "window_partition_algorithm" {
@@ -1941,11 +2004,15 @@ func (ses *Session) setSessionSysVar(ctx context.Context, name string, val inter
 			return err
 		}
 	}
-	// These values shape bound defaults, constant-folded expressions or LOAD validation.
+	// These values shape bound defaults, constant-folded expressions, LOAD validation, planned index scan options,
+	// or the join/aggregate/sort spill thresholds baked into Node.SpillMem at plan-build time.
 	// Compare converted values so equivalent SET spellings retain warm plans.
-	planDependencyVariable := name == "sql_mode" || name == "lc_time_names" || name == "explicit_defaults_for_timestamp" || name == "mo_pk_check_by_cn"
+	planDependencyVariable := name == "sql_mode" || name == "optimizer_hints" || name == "lc_time_names" || name == "time_zone" || name == "explicit_defaults_for_timestamp" || name == "mo_pk_check_by_cn" ||
+		name == "fulltext2_search_df_cutoff" || name == "fulltext2_threads_search" || name == "fulltext_bloom_filter_pushdown" ||
+		name == "join_spill_mem" || name == "agg_spill_mem" || name == "sort_spill_mem"
+	foreignKeyChecks := name == "foreign_key_checks"
 	var oldPlanDependency interface{}
-	if planDependencyVariable {
+	if planDependencyVariable || foreignKeyChecks {
 		oldValue, getErr := ses.GetSessionSysVar(name)
 		if getErr != nil {
 			return getErr
@@ -2016,7 +2083,7 @@ func (ses *Session) setSessionSysVar(ctx context.Context, name string, val inter
 	if err == nil && name == "sql_mode" {
 		ses.updateSqlModeNoAutoValueOnZero(val)
 	}
-	if err == nil && planDependencyVariable {
+	if err == nil && (planDependencyVariable || foreignKeyChecks) {
 		newValue, getErr := ses.GetSessionSysVar(name)
 		if getErr != nil {
 			return getErr
@@ -2026,12 +2093,22 @@ func (ses *Session) setSessionSysVar(ctx context.Context, name string, val inter
 			return getErr
 		}
 		if oldPlanDependency != newValue {
-			ses.invalidateCachedPlans(true)
+			if foreignKeyChecks {
+				ses.invalidateForeignKeyDeletePlans()
+			} else {
+				ses.invalidateCachedPlans(true)
+			}
 		}
 	}
 	if err == nil && name == "div_precision_increment" {
 		if increment, ok := val.(int64); ok && increment != oldDivPrecisionIncrement {
 			ses.cleanCache()
+		}
+	}
+	if err == nil && name == "rollup_algorithm" {
+		if newValue, ok := val.(string); ok && oldRollupAlgorithm != newValue {
+			ses.cleanCache()
+			ses.markPreparedPlansForRollupAlgorithmChange()
 		}
 	}
 	if err == nil && vectorModeVariable {
@@ -2152,12 +2229,24 @@ func (ses *feSessionImpl) GetUUIDString() string {
 }
 
 func (ses *feSessionImpl) ReplaceResponser(resper Responser) Responser {
+	ses.resprMu.Lock()
+	defer ses.resprMu.Unlock()
 	old := ses.respr
 	ses.respr = resper
 	return old
 }
 
+// setResponser is the single locked writer for the embedded Responser, used
+// by teardown/copy paths that previously wrote ses.respr directly.
+func (ses *feSessionImpl) setResponser(resper Responser) {
+	ses.resprMu.Lock()
+	defer ses.resprMu.Unlock()
+	ses.respr = resper
+}
+
 func (ses *feSessionImpl) GetResponser() Responser {
+	ses.resprMu.RLock()
+	defer ses.resprMu.RUnlock()
 	return ses.respr
 }
 
@@ -2308,15 +2397,6 @@ type MysqlRrWr interface {
 	MysqlHelper
 }
 
-// MysqlPayloadWriter make final payload for the packet
-type MysqlPayloadWriter interface {
-	OpenRow() error
-	CloseRow() error
-	OpenPayload() error
-	FillPayload() error
-	ClosePayload(bool) error
-}
-
 // BinaryWriter write batch into fileservice
 type BinaryWriter interface {
 	MediaWriter
@@ -2334,11 +2414,6 @@ type StagedBinaryWriter interface {
 
 // CsvWriter write batch into csv file
 type CsvWriter interface {
-	MediaWriter
-}
-
-// MemWriter write batch into memory pool
-type MemWriter interface {
 	MediaWriter
 }
 

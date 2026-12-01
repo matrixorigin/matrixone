@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util"
+	"github.com/matrixorigin/matrixone/pkg/util/fault"
 
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
@@ -77,6 +78,21 @@ func executeStatusStmt(ses *Session, execCtx *ExecCtx) (err error) {
 				ResultCols: plan2.GetResultColumnsFromPlan(execCtx.cw.Plan()),
 			}
 			freezeResultMetadata(execCtx.runner)
+			// PERFORM persists every result batch through the saved-result
+			// writer without marking the statement published (resp_client
+			// writeClientBatch returns before the publication mark), so a
+			// tier-2 statement retry stays eligible after rows were
+			// retained. Arm the transition-time discard so the failed
+			// generation's blocks and accounting are dropped after
+			// quiescence and before the replay — the same attempt-output
+			// lifecycle the prepared-cursor arms (design §4 D; #30359
+			// review). The per-statement SessionInfo rebuild clears the
+			// hook at the next statement boundary.
+			if ses.proc != nil && ses.proc.Base != nil {
+				ses.proc.Base.SessionInfo.RetryDiscardOutput = func() error {
+					return abortPerformAttemptSavedResult(execCtx)
+				}
+			}
 			runBegin := time.Now()
 			if execCtx.runResult, err = execCtx.runner.Run(0); err != nil {
 				return
@@ -104,7 +120,11 @@ func executeStatusStmt(ses *Session, execCtx *ExecCtx) (err error) {
 			if execCtx.selectInto == nil {
 				return moerr.NewInternalError(execCtx.reqCtx, "SELECT INTO user-variable collector is not initialized")
 			}
-			if err = execCtx.selectInto.apply(execCtx.reqCtx, ses, execCtx.sqlOfStmt); err != nil {
+			var resultIsBin []bool
+			if resultIsBin, err = selectIntoResultIsBin(execCtx.proc, execCtx.cw.Plan()); err != nil {
+				return
+			}
+			if err = execCtx.selectInto.apply(execCtx.reqCtx, ses, execCtx.sqlOfStmt, resultIsBin); err != nil {
 				return
 			}
 			appendSelectIntoDeprecatedWarning(ses, st.DeprecatedInto)
@@ -114,7 +134,25 @@ func executeStatusStmt(ses *Session, execCtx *ExecCtx) (err error) {
 			return
 		}
 		if ep.needExportToFile() {
-			defer func() { err = ep.finish(err) }()
+			exportCompleted := false
+			defer func() {
+				// A producer panic skips the ordered drain. Abort before joining
+				// abandoned publishers; the panic continues to the existing outer
+				// recovery boundary without changing its payload.
+				cause := err
+				if !exportCompleted && cause == nil {
+					cause = context.Canceled
+				}
+				err = ep.finish(cause)
+				if ep.auditEnabled && ses.tStmt != nil {
+					ses.tStmt.UpdateOutfileReceipt(
+						outfileFormat(ep.userConfig),
+						ep.auditBytesWritten,
+						ep.auditRowsWritten,
+						exportCompleted && err == nil,
+					)
+				}
+			}()
 			columns, err = execCtx.cw.GetColumns(execCtx.reqCtx)
 			if err != nil {
 				ses.Error(execCtx.reqCtx,
@@ -159,6 +197,7 @@ func executeStatusStmt(ses *Session, execCtx *ExecCtx) (err error) {
 			if err = exportAllDataFromBatches(ep); err != nil {
 				return
 			}
+			exportCompleted = true
 
 		} else {
 			return moerr.NewInternalError(execCtx.reqCtx, "select without it generates the result rows")
@@ -204,7 +243,7 @@ func executeStatusStmt(ses *Session, execCtx *ExecCtx) (err error) {
 			}
 
 		case *tree.DropIndex, *tree.DropView, *tree.DropSequence,
-			*tree.CreateUser, *tree.DropUser, *tree.AlterUser,
+			*tree.CreateUser, *tree.DropUser, *tree.AlterUser, *tree.RenameUser,
 			*tree.CreateRole, *tree.DropRole,
 			*tree.Revoke, *tree.Grant,
 			*tree.SetDefaultRole, *tree.SetRole:
@@ -248,7 +287,7 @@ func executeStatusStmt(ses *Session, execCtx *ExecCtx) (err error) {
 				}()
 				loadLocalErrGroup = new(errgroup.Group)
 				loadLocalErrGroup.Go(func() error {
-					return processLoadLocal(uploadCtx, ses, execCtx, st.Param, writer, reader)
+					return processLoadLocal(uploadCtx, ses, execCtx, st.Param, writer)
 				})
 			}
 		}
@@ -263,6 +302,8 @@ func executeStatusStmt(ses *Session, execCtx *ExecCtx) (err error) {
 			if err != nil { // executor success, but processLoadLocal goroutine failed
 				return
 			}
+			// Test barrier after all LOAD work, before transaction finalization.
+			_, _, _ = fault.TriggerFault("load-local-before-finalize")
 		}
 
 		// only log if run time is longer than 1s
@@ -369,14 +410,11 @@ func (resper *MysqlResp) respStatus(ses *Session,
 		}
 
 	case *tree.Deallocate:
-		//we will not send response in COM_STMT_CLOSE command
-		if ses.GetCmd() != COM_STMT_CLOSE {
-			res := setResponse(ses, execCtx.isLastStmt, rspLen)
-			if err2 := resper.mysqlRrWr.WriteResponse(execCtx.reqCtx, res); err2 != nil {
-				err = moerr.NewInternalErrorf(execCtx.reqCtx, "routine send response failed. error:%v ", err2)
-				logStatementStatus(execCtx.reqCtx, ses, execCtx.stmt, fail, err)
-				return err
-			}
+		res := setResponse(ses, execCtx.isLastStmt, rspLen)
+		if err2 := resper.mysqlRrWr.WriteResponse(execCtx.reqCtx, res); err2 != nil {
+			err = moerr.NewInternalErrorf(execCtx.reqCtx, "routine send response failed. error:%v ", err2)
+			logStatementStatus(execCtx.reqCtx, ses, execCtx.stmt, fail, err)
+			return err
 		}
 	case *tree.CreateTable:
 		res := setResponse(ses, execCtx.isLastStmt, rspLen)
@@ -413,9 +451,19 @@ func (resper *MysqlResp) respStatus(ses *Session,
 		localFileName := ""
 		switch st := execCtx.stmt.(type) {
 		case *tree.Insert:
-			res.lastInsertId = execCtx.proc.GetStatementLastInsertID()
-			if res.lastInsertId != 0 {
-				ses.SetLastInsertID(res.lastInsertId)
+			isODKU := len(st.OnDuplicateUpdate) > 0 &&
+				!(len(st.OnDuplicateUpdate) == 1 && st.OnDuplicateUpdate[0] == nil)
+			if isODKU && execCtx.cw != nil && execCtx.cw.Plan().GetQuery().HasODKUResultTracking() {
+				lastInsertID, generated := execCtx.proc.GetODKUProtocolIDForSource(st.IsValuesSource())
+				res.lastInsertId = lastInsertID
+				if generated {
+					ses.SetLastInsertID(res.lastInsertId)
+				}
+			} else {
+				res.lastInsertId = execCtx.proc.GetStatementLastInsertID()
+				if res.lastInsertId != 0 {
+					ses.SetLastInsertID(res.lastInsertId)
+				}
 			}
 		case *tree.Replace:
 			// REPLACE uses the same PRE_INSERT auto-increment pipeline as INSERT,
@@ -471,6 +519,10 @@ func (resper *MysqlResp) respStatus(ses *Session,
 			err = doDropProcedureWithDB(execCtx.reqCtx, ses, execCtx.stmt)
 
 		case *tree.Load:
+			res.lastInsertId = execCtx.proc.GetStatementLastInsertID()
+			if res.lastInsertId != 0 {
+				ses.SetLastInsertID(res.lastInsertId)
+			}
 			if st.Local && execCtx.isIssue3482 {
 				isIssue3482 = true
 				localFileName = st.Param.Filepath

@@ -48,7 +48,7 @@ func TestColumnBufferRoundTrip(t *testing.T) {
 		return k
 	}
 	toVec := func(pkType types.T, vals []any) *vector.Vector {
-		vec := vector.NewVec(pkType.ToType())
+		vec := vector.NewVec(pkType.ToType(), mp)
 		require.NoError(t, vectorindex.AppendColumnBuffer(build(pkType, vals), vec, mp))
 		require.Equal(t, len(vals), vec.Length())
 		return vec
@@ -128,13 +128,13 @@ func TestStreamLoadedSegmentAllPkTypes(t *testing.T) {
 		t.Cleanup(func() { _ = loaded.dict.Close() })
 
 		idx := NewIndex([]*Segment{loaded}, nil)
-		out := vector.NewVec(pkType.ToType())
+		out := vector.NewVec(pkType.ToType(), mp)
 		err = idx.StreamBagOfWords([]byte("alpha"), ParserDefault, BM25, nil, false,
 			func(o *vectorindex.SearchOutput) error {
 				e := vectorindex.AppendColumnBuffer(o.Keys, out, mp)
 				PutColumnBuffer(o.Keys) // recycle, as the real consumer does
 				return e
-			})
+			}, 0)
 		require.NoError(t, err)
 		require.Equal(t, len(pks), out.Length())
 		return out
@@ -162,12 +162,12 @@ func TestStreamBagOfWordsEdges(t *testing.T) {
 		return nil
 	}
 	// empty index → globalN == 0 → nil, no emit.
-	require.NoError(t, NewIndex(nil, nil).StreamBagOfWords([]byte("alpha"), ParserDefault, BM25, nil, false, noEmit))
+	require.NoError(t, NewIndex(nil, nil).StreamBagOfWords([]byte("alpha"), ParserDefault, BM25, nil, false, noEmit, 0))
 
 	// non-empty index but a pattern that tokenizes to nothing → no resolvable tokens → nil.
 	b := NewBuilder("e", int32(types.T_int64))
 	feed(t, b, int64(1), "alpha")
 	seg, err := b.Finish()
 	require.NoError(t, err)
-	require.NoError(t, NewIndex([]*Segment{seg}, nil).StreamBagOfWords([]byte("   "), ParserDefault, BM25, nil, false, noEmit))
+	require.NoError(t, NewIndex([]*Segment{seg}, nil).StreamBagOfWords([]byte("   "), ParserDefault, BM25, nil, false, noEmit, 0))
 }

@@ -16,12 +16,13 @@ package merge
 
 import (
 	"context"
-	"fmt"
+
 	"os"
-	"strings"
+
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
@@ -31,8 +32,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/require"
-	"github.com/tidwall/btree"
 )
 
 // region: test utils
@@ -94,41 +95,6 @@ func newTestObjectEntry(t *testing.T, size uint32, isTombstone bool) *catalog.Ob
 		ObjectMVCCNode: catalog.ObjectMVCCNode{ObjectStats: *stats},
 		ObjectNode:     catalog.ObjectNode{IsTombstone: isTombstone},
 	}
-}
-
-func StatsString(stats objectio.ObjectStats, zonemapKind common.ZonemapPrintKind) string {
-	zonemapStr := "nil"
-	if z := stats.SortKeyZoneMap(); z != nil {
-		switch zonemapKind {
-		case common.ZonemapPrintKindNormal:
-			zonemapStr = z.String()
-		case common.ZonemapPrintKindCompose:
-			zonemapStr = z.StringForCompose()
-		case common.ZonemapPrintKindHex:
-			zonemapStr = z.StringForHex()
-		}
-	}
-	return fmt.Sprintf(
-		"%s oSize:%s, cSzie:%s rows:%d, zm: %s",
-		stats.ObjectName().ObjectId().ShortStringEx(),
-		common.HumanReadableBytes(int(stats.OriginSize())),
-		common.HumanReadableBytes(int(stats.Size())),
-		stats.Rows(),
-		zonemapStr,
-	)
-}
-
-func DisplayPointEvents(events *btree.BTreeG[*pointEvent]) string {
-	iter := events.Iter()
-	var sb strings.Builder
-	sb.Grow(events.Len() * 50) // Pre-allocate buffer based on estimated size per event
-
-	for iter.Next() {
-		event := iter.Item()
-		sb.WriteString(event.String())
-		sb.WriteByte('\n')
-	}
-	return sb.String()
 }
 
 // endregion: test utils
@@ -525,8 +491,8 @@ func TestVacuumOpts(t *testing.T) {
 
 	schema := catalog.MockSchema(3, 1)
 	schema.Name = "test"
-	batch := catalog.MockBatch(schema, 8192*4)
-	bats := batch.Split(4)
+	input := testutils.MockSchemaBatch(schema, 8192*4)
+	bats := input.Split(4)
 	names := []objectio.ObjectName{
 		objectio.BuildObjectName(objectio.NewSegmentid(), 0),
 		objectio.BuildObjectName(objectio.NewSegmentid(), 0),
@@ -550,25 +516,17 @@ func TestVacuumOpts(t *testing.T) {
 			break // only 3 objects have tombstone
 		}
 
-		bat := containers.NewBatch()
+		bat := batch.NewBatchWithDeletes(0)
 		bat.AddVector(
-			objectio.TombstoneAttrs_CN_Created[0],
-			containers.NewVector(types.T_Rowid.ToType()),
+			containers.MakeVector(types.T_Rowid.ToType(), nil),
 		)
 		bat.AddVector(
-			objectio.TombstoneAttrs_CN_Created[1],
-			containers.NewVector(types.T_int32.ToType()),
+			containers.MakeVector(types.T_int32.ToType(), nil),
 		)
 
 		for j := 2000 * i; j < 2000*(i+1); j++ {
-			bat.Vecs[0].Append(
-				types.NewRowIDWithObjectIDBlkNumAndRowID(*name.ObjectId(), 0, uint32(j)),
-				false,
-			)
-			bat.Vecs[1].Append(
-				int32(j),
-				false,
-			)
+			bat.Vecs[0].MustAppendValue(types.NewRowIDWithObjectIDBlkNumAndRowID(*name.ObjectId(), 0, uint32(j)), false)
+			bat.Vecs[1].MustAppendValue(int32(j), false)
 		}
 
 		tombwriter, err := ioutil.NewBlockWriterNew(

@@ -85,6 +85,7 @@ func TestService(t *testing.T) {
 		t.Log("===> wait subscription response via logtail client")
 		resp, err := logtailClient.Receive(context.Background())
 		require.NoError(t, err)
+		defer resp.Release()
 		require.NotNil(t, resp.GetSubscribeResponse())
 		require.Equal(t, tableA.String(), resp.GetSubscribeResponse().Logtail.Table.String())
 	}
@@ -94,6 +95,7 @@ func TestService(t *testing.T) {
 		t.Log("===> wait update response via logtail client")
 		resp, err := logtailClient.Receive(context.Background())
 		require.NoError(t, err)
+		defer resp.Release()
 		require.NotNil(t, resp.GetUpdateResponse())
 		require.Equal(t, 1, len(resp.GetUpdateResponse().LogtailList))
 		require.Equal(t, tableA.String(), resp.GetUpdateResponse().LogtailList[0].Table.String())
@@ -114,8 +116,12 @@ func TestService(t *testing.T) {
 		for {
 			resp, err := logtailClient.Receive(context.Background())
 			require.NoError(t, err)
-			if resp.GetUnsubscribeResponse() != nil {
-				require.Equal(t, tableA.String(), resp.GetUnsubscribeResponse().Table.String())
+			unsubscribed := resp.GetUnsubscribeResponse()
+			if unsubscribed != nil {
+				require.Equal(t, tableA.String(), unsubscribed.Table.String())
+			}
+			resp.Release()
+			if unsubscribed != nil {
 				break
 			}
 		}
@@ -130,7 +136,9 @@ func TestReadBarrierResponseFollowsEarlierLogtailUpdate(t *testing.T) {
 			return frontier, nil
 		},
 	}
-	server := newUnitLogtailServer(t, logtailer)
+	server := newUnitLogtailServerWithStart(t, logtailer, false)
+	server.readBarrierSlots = make(chan struct{}, 1)
+	startUnitLogtailServer(t, server, logtailer)
 	transport := newCaptureSession()
 	stream := newCaptureStream(transport)
 	session, err := server.getSession(stream)
@@ -162,8 +170,16 @@ func TestReadBarrierResponseFollowsEarlierLogtailUpdate(t *testing.T) {
 	require.NotNil(t, barrier)
 	require.Equal(t, uint64(7), barrier.BarrierId)
 	require.Equal(t, frontier, *barrier.Timestamp)
-	require.Empty(t, server.readBarrierSlots,
-		"the end-to-end admission slot must be released after response hand-off")
+	// Receiving the response does not wait for the publisher's deferred release.
+	// Reacquire the sole slot to synchronize with release and detect a leak.
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	select {
+	case server.readBarrierSlots <- struct{}{}:
+		<-server.readBarrierSlots
+	case <-ctx.Done():
+		t.Fatal("the end-to-end admission slot was not released after response hand-off")
+	}
 }
 
 func TestReadBarrierServerAdmissionHonorsCancellation(t *testing.T) {

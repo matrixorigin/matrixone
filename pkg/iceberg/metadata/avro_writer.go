@@ -128,8 +128,8 @@ func EncodeManifestList(manifests []api.ManifestFile, opts ManifestListWriteOpti
 func EncodeManifestListBounded(manifests []api.ManifestFile, opts ManifestListWriteOptions, maxBytes int64) ([]byte, error) {
 	buf := boundedAvroOutput{maxBytes: maxBytes}
 	err := WriteManifestList(&buf, manifests, opts)
-	if buf.exceeded {
-		return nil, avroOutputLimitExceeded(maxBytes)
+	if buf.failure != nil {
+		return nil, buf.failure
 	}
 	if err != nil {
 		return nil, err
@@ -178,8 +178,8 @@ func EncodeManifest(entries []api.ManifestEntry, opts ManifestWriteOptions) ([]b
 func EncodeManifestBounded(entries []api.ManifestEntry, opts ManifestWriteOptions, maxBytes int64) ([]byte, error) {
 	buf := boundedAvroOutput{maxBytes: maxBytes}
 	err := WriteManifest(&buf, entries, opts)
-	if buf.exceeded {
-		return nil, avroOutputLimitExceeded(maxBytes)
+	if buf.failure != nil {
+		return nil, buf.failure
 	}
 	if err != nil {
 		return nil, err
@@ -190,13 +190,15 @@ func EncodeManifestBounded(entries []api.ManifestEntry, opts ManifestWriteOption
 type boundedAvroOutput struct {
 	data     []byte
 	maxBytes int64
-	exceeded bool
+	failure  *api.MemoryLimitError
 }
 
 func (b *boundedAvroOutput) Write(payload []byte) (int, error) {
 	if b.maxBytes <= 0 || int64(len(payload)) > b.maxBytes-int64(len(b.data)) {
-		b.exceeded = true
-		return 0, avroOutputLimitExceeded(b.maxBytes)
+		if b.failure == nil {
+			b.failure = api.NewEncoderMemoryLimitError(int64(len(b.data)), int64(len(payload)), b.maxBytes, api.MemoryEncoderOutput)
+		}
+		return 0, b.failure
 	}
 	required := len(b.data) + len(payload)
 	if required > cap(b.data) {
@@ -215,8 +217,10 @@ func (b *boundedAvroOutput) Write(payload []byte) (int, error) {
 			nextCapacity = maxCapacity
 		}
 		if cap(b.data) > maxCapacity-nextCapacity {
-			b.exceeded = true
-			return 0, avroOutputLimitExceeded(b.maxBytes)
+			if b.failure == nil {
+				b.failure = api.NewEncoderMemoryLimitError(int64(cap(b.data)), int64(nextCapacity), b.maxBytes, api.MemoryEncoderGrowth)
+			}
+			return 0, b.failure
 		}
 		next := make([]byte, len(b.data), nextCapacity)
 		copy(next, b.data)
@@ -230,12 +234,6 @@ func (b *boundedAvroOutput) Write(payload []byte) (int, error) {
 
 func (b *boundedAvroOutput) Bytes() []byte {
 	return b.data
-}
-
-func avroOutputLimitExceeded(limit int64) error {
-	return api.NewError(api.ErrPlanningLimitExceeded, "Iceberg Avro output exceeds its memory limit", map[string]string{
-		"limit_bytes": strconv.FormatInt(limit, 10),
-	})
 }
 
 func validateManifestWriteOptions(opts ManifestWriteOptions, entries []api.ManifestEntry) error {
@@ -497,16 +495,16 @@ func dataFileRecord(file api.DataFile, fields []partitionField) (map[string]any,
 	return map[string]any{
 		"content":              int32(file.Content),
 		"file_path":            file.FilePath,
-		"file_format":          strings.ToUpper(firstNonEmpty(file.FileFormat, "parquet")),
+		"file_format":          strings.ToUpper(api.FirstNonEmptyTrimmed(file.FileFormat, "parquet")),
 		"partition":            partition,
 		"record_count":         file.RecordCount,
 		"file_size_in_bytes":   file.FileSizeInBytes,
-		"column_sizes":         intLongRecords(file.ColumnSizes),
-		"value_counts":         intLongRecords(file.ValueCounts),
-		"null_value_counts":    intLongRecords(file.NullValueCounts),
-		"nan_value_counts":     intLongRecords(file.NaNValueCounts),
-		"lower_bounds":         intBytesRecords(file.LowerBounds),
-		"upper_bounds":         intBytesRecords(file.UpperBounds),
+		"column_sizes":         intMetricRecords(file.ColumnSizes),
+		"value_counts":         intMetricRecords(file.ValueCounts),
+		"null_value_counts":    intMetricRecords(file.NullValueCounts),
+		"nan_value_counts":     intMetricRecords(file.NaNValueCounts),
+		"lower_bounds":         intMetricRecords(file.LowerBounds),
+		"upper_bounds":         intMetricRecords(file.UpperBounds),
 		"split_offsets":        file.SplitOffsets,
 		"equality_ids":         optionalInt32Slice(file.EqualityIDs),
 		"sort_order_id":        int32(file.SortOrderID),
@@ -531,23 +529,7 @@ func partitionSummaryRecords(in []api.PartitionFieldSummary) []map[string]any {
 	return out
 }
 
-func intLongRecords(in map[int]int64) []map[string]any {
-	if len(in) == 0 {
-		return []map[string]any{}
-	}
-	keys := make([]int, 0, len(in))
-	for key := range in {
-		keys = append(keys, key)
-	}
-	sort.Ints(keys)
-	out := make([]map[string]any, 0, len(keys))
-	for _, key := range keys {
-		out = append(out, map[string]any{"key": int32(key), "value": in[key]})
-	}
-	return out
-}
-
-func intBytesRecords(in map[int][]byte) []map[string]any {
+func intMetricRecords[T int64 | []byte](in map[int]T) []map[string]any {
 	if len(in) == 0 {
 		return []map[string]any{}
 	}
@@ -753,15 +735,6 @@ func manifestPartitionAvroType(kind api.IcebergTypeKind, source api.IcebergType,
 			"type":     source.String(),
 		})
 	}
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, value := range values {
-		if strings.TrimSpace(value) != "" {
-			return strings.TrimSpace(value)
-		}
-	}
-	return ""
 }
 
 type partitionField struct {

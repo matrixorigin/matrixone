@@ -18,7 +18,9 @@ import (
 	"context"
 	"slices"
 	"sort"
+	"strings"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -50,6 +52,46 @@ type RemoteDataSource struct {
 	batchPrefetchCursor int
 	cursor              int
 	data                engine.RelData
+
+	orderBy []*plan.OrderBySpec
+	// The permutation belongs to this reader; never reorder shared RelData.
+	orderedBlocks []orderedRemoteBlock
+	filterZM      objectio.ZoneMap
+}
+
+type orderedRemoteBlock struct {
+	index int
+	zm    objectio.ZoneMap
+}
+
+// UsableOrderZoneMap reports whether a block bound can safely participate in
+// ordered pruning. Missing or incompatible metadata must leave the block in
+// the scan. A truncated string maximum can be smaller than an actual value.
+func UsableOrderZoneMap(zm objectio.ZoneMap, typ plan.Type, desc bool) bool {
+	if !zm.IsInited() || int32(zm.GetType()) != typ.Id || (desc && zm.MaxTruncated()) {
+		return false
+	}
+	if zm.GetType().IsDecimal() {
+		return zm.GetScale() == int32(uint8(typ.Scale)&0x3f)
+	}
+	return true
+}
+
+// OrderHeadNullsLead reports the effective NULL placement of a leading order
+// spec: whether NULL keys may lead the requested head. It resolves exactly
+// like the Order comparator (pkg/sql/colexec/order): the NULLS FIRST bit is
+// consulted first — it also wins when both NULLS bits are present — then the
+// NULLS LAST bit, and otherwise a DESC order trails NULLs while an ASC order
+// leads with them. Readers and the cutoff summary must reach the same verdict
+// from the same flag, so the shared definition lives here.
+func OrderHeadNullsLead(flag plan.OrderBySpec_OrderByFlag) bool {
+	if flag&plan.OrderBySpec_NULLS_FIRST != 0 {
+		return true
+	}
+	if flag&plan.OrderBySpec_NULLS_LAST != 0 {
+		return false
+	}
+	return flag&plan.OrderBySpec_DESC == 0
 }
 
 func (rs *RemoteDataSource) String() string {
@@ -58,8 +100,8 @@ func (rs *RemoteDataSource) String() string {
 
 func (rs *RemoteDataSource) Next(
 	ctx context.Context,
-	_ []string,
-	_ []types.Type,
+	cols []string,
+	colTypes []types.Type,
 	seqNums []uint16,
 	_ int32,
 	_ any,
@@ -67,14 +109,40 @@ func (rs *RemoteDataSource) Next(
 	_ *batch.Batch,
 ) (*objectio.BlockInfo, engine.DataState, error) {
 
-	rs.batchPrefetch(ctx, seqNums)
-
+	if err := ctx.Err(); err != nil {
+		return nil, engine.End, err
+	}
+	if len(rs.orderBy) > 0 && rs.orderedBlocks == nil {
+		if err := rs.orderBlocks(ctx, cols, colTypes, seqNums); err != nil {
+			return nil, engine.End, err
+		}
+	}
+	for rs.cursor < rs.data.DataCnt() {
+		if rs.orderedBlocks == nil || !rs.filterZM.IsInited() {
+			break
+		}
+		zm := rs.orderedBlocks[rs.cursor].zm
+		if !zm.IsInited() ||
+			(rs.descending() && rs.filterZM.CompareMax(zm) <= 0) ||
+			(!rs.descending() && rs.filterZM.CompareMin(zm) >= 0) {
+			break
+		}
+		rs.cursor++
+	}
 	if rs.cursor >= rs.data.DataCnt() {
 		return nil, engine.End, nil
 	}
+	rs.batchPrefetch(ctx, seqNums)
+	cur := rs.blockAt(rs.cursor)
 	rs.cursor++
-	cur := rs.data.GetBlockInfo(rs.cursor - 1)
 	return &cur, engine.Persisted, nil
+}
+
+func (rs *RemoteDataSource) blockAt(i int) objectio.BlockInfo {
+	if rs.orderedBlocks != nil {
+		i = rs.orderedBlocks[i].index
+	}
+	return rs.data.GetBlockInfo(i)
 }
 
 func (rs *RemoteDataSource) batchPrefetch(ctx context.Context, seqNums []uint16) {
@@ -89,18 +157,18 @@ func (rs *RemoteDataSource) batchPrefetch(ctx context.Context, seqNums []uint16)
 
 	bathSize := min(BatchPrefetchSize, rs.data.DataCnt()-rs.cursor)
 
-	begin := rs.batchPrefetchCursor
+	begin := rs.cursor
 	end := begin + bathSize
 
 	bids := make([]objectio.Blockid, end-begin)
 	blks := make([]*objectio.BlockInfo, end-begin)
 	for idx := begin; idx < end; idx++ {
-		blk := rs.data.GetBlockInfo(idx)
+		blk := rs.blockAt(idx)
 		blks[idx-begin] = &blk
 		bids[idx-begin] = blk.BlockID
 	}
 
-	if !fileservice.GetFileServicePolicy(ctx).Any(fileservice.SkipFullFilePreloads) {
+	if !ioutil.PrefetchSkipped(ctx, rs.fs, fileservice.GetFileServicePolicy(ctx), blks[0]) {
 		err := ioutil.Prefetch(
 			rs.proc.GetService(), rs.fs, blks[0].MetaLocation())
 		if err != nil {
@@ -118,61 +186,50 @@ func (rs *RemoteDataSource) batchPrefetch(ctx context.Context, seqNums []uint16)
 
 func (rs *RemoteDataSource) Close() {
 	rs.cursor = 0
+	rs.batchPrefetchCursor = 0
+	rs.orderedBlocks = nil
+	rs.filterZM = nil
 }
 
 func (rs *RemoteDataSource) applyInMemTombstones(
 	bid *objectio.Blockid,
-	rowsOffset []int64,
+	rows *bitmap.Bitmap,
 	deletedRows *objectio.Bitmap,
-) (leftRows []int64) {
+) {
 	tombstones := rs.data.GetTombstones()
 	if tombstones == nil || !tombstones.HasAnyInMemoryTombstone() {
-		return rowsOffset
+		return
 	}
-	return rs.data.GetTombstones().ApplyInMemTombstones(
-		bid,
-		rowsOffset,
-		deletedRows)
+	tombstones.ApplyInMemTombstones(bid, rows, deletedRows)
 }
 
 func (rs *RemoteDataSource) applyPersistedTombstones(
 	ctx context.Context,
 	bid *objectio.Blockid,
-	rowsOffset []int64,
+	rows *bitmap.Bitmap,
 	mask *objectio.Bitmap,
-) (leftRows []int64, err error) {
+) error {
 	tombstones := rs.data.GetTombstones()
 	if tombstones == nil || !tombstones.HasAnyTombstoneFile() {
-		return rowsOffset, nil
+		return nil
 	}
-
-	return rs.data.GetTombstones().ApplyPersistedTombstones(
-		ctx,
-		rs.fs,
-		&rs.ts,
-		bid,
-		rowsOffset,
-		mask)
+	return tombstones.ApplyPersistedTombstones(ctx, rs.fs, &rs.ts, bid, rows, mask)
 }
 
 func (rs *RemoteDataSource) ApplyTombstones(
 	ctx context.Context,
 	bid *objectio.Blockid,
-	rowsOffset []int64,
+	rows *bitmap.Bitmap,
 	applyPolicy engine.TombstoneApplyPolicy,
-) (left []int64, err error) {
-
-	slices.SortFunc(rowsOffset, func(a, b int64) int {
-		return int(a - b)
-	})
-
-	left = rs.applyInMemTombstones(bid, rowsOffset, nil)
-
-	left, err = rs.applyPersistedTombstones(ctx, bid, left, nil)
-	if err != nil {
-		return
+) error {
+	if rows.IsEmpty() {
+		return nil
 	}
-	return
+	rs.applyInMemTombstones(bid, rows, nil)
+	if rows.IsEmpty() {
+		return nil
+	}
+	return rs.applyPersistedTombstones(ctx, bid, rows, nil)
 }
 
 func (rs *RemoteDataSource) GetTombstones(
@@ -183,7 +240,7 @@ func (rs *RemoteDataSource) GetTombstones(
 
 	rs.applyInMemTombstones(bid, nil, &mask)
 
-	if _, err = rs.applyPersistedTombstones(ctx, bid, nil, &mask); err != nil {
+	if err = rs.applyPersistedTombstones(ctx, bid, nil, &mask); err != nil {
 		mask.Release()
 		return
 	}
@@ -191,15 +248,105 @@ func (rs *RemoteDataSource) GetTombstones(
 	return
 }
 
-func (rs *RemoteDataSource) SetOrderBy(_ []*plan.OrderBySpec) {
+func (rs *RemoteDataSource) SetOrderBy(orderBy []*plan.OrderBySpec) {
+	// Zonemaps alone cannot exclude a block containing a better NULL key.
+	rs.orderBy = nil
+	if len(orderBy) > 0 && orderBy[0] != nil && orderBy[0].Expr != nil &&
+		orderBy[0].Expr.GetCol() != nil && orderBy[0].Expr.Typ.NotNullable {
+		rs.orderBy = orderBy
+	}
 }
 
 func (rs *RemoteDataSource) GetOrderBy() []*plan.OrderBySpec {
-	return nil
+	return rs.orderBy
 }
 
-func (rs *RemoteDataSource) SetFilterZM(_ objectio.ZoneMap) {
+func (rs *RemoteDataSource) descending() bool {
+	return rs.orderBy[0].Flag&plan.OrderBySpec_DESC != 0
+}
 
+func (rs *RemoteDataSource) SetFilterZM(zm objectio.ZoneMap) {
+	if len(rs.orderBy) == 0 || !UsableOrderZoneMap(zm, rs.orderBy[0].Expr.Typ, rs.descending()) {
+		return
+	}
+	if !rs.filterZM.IsInited() ||
+		(rs.descending() && rs.filterZM.CompareMax(zm) < 0) ||
+		(!rs.descending() && rs.filterZM.CompareMin(zm) > 0) {
+		rs.filterZM = zm.Clone()
+	}
+}
+
+func (rs *RemoteDataSource) orderBlocks(ctx context.Context, cols []string, colTypes []types.Type, seqNums []uint16) error {
+	// A literal dotted column can alias another column's qualified name.
+	// Without an unambiguous mapping, never use either column's zonemap.
+	if slices.ContainsFunc(cols, func(name string) bool { return strings.Contains(name, ".") }) {
+		rs.orderBy = nil
+		rs.filterZM = nil
+		return nil
+	}
+	orderExpr := rs.orderBy[0].Expr
+	name := strings.ToLower(orderExpr.GetCol().Name)
+	// ColPos is relative to the compiled projection, not the storage schema.
+	// Match the schema's lower-case normalization, not broader Unicode folding.
+	col := slices.IndexFunc(cols, func(candidate string) bool { return strings.ToLower(candidate) == name })
+	if col < 0 {
+		name = name[strings.LastIndex(name, ".")+1:]
+		col = slices.IndexFunc(cols, func(candidate string) bool { return strings.ToLower(candidate) == name })
+	}
+	if col < 0 || col >= len(seqNums) || col >= len(colTypes) || int32(colTypes[col].Oid) != orderExpr.Typ.Id {
+		rs.orderBy = nil
+		rs.filterZM = nil
+		return nil
+	}
+
+	blocks := make([]orderedRemoteBlock, rs.data.DataCnt())
+	var meta objectio.ObjectDataMeta
+	for i := range blocks {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		blk := rs.data.GetBlockInfo(i)
+		blocks[i].index = i
+		if blk.IsAppendable() {
+			continue
+		}
+		location := blk.MetaLocation()
+		if !objectio.IsSameObjectLocVsMeta(location, meta) {
+			loaded, err := objectio.FastLoadObjectMeta(ctx, &location, false, rs.fs)
+			if err != nil {
+				return err
+			}
+			meta = loaded.MustDataMeta()
+		}
+		blockMeta := meta.GetBlockMeta(uint32(location.ID()))
+		if seqNums[col] <= blockMeta.GetMaxSeqnum() {
+			zm := blockMeta.ColumnMeta(seqNums[col]).ZoneMap()
+			if UsableOrderZoneMap(zm, orderExpr.Typ, rs.descending()) {
+				blocks[i].zm = zm
+			}
+		}
+	}
+	slices.SortFunc(blocks, func(a, b orderedRemoteBlock) int {
+		ai, bi := a.zm.IsInited(), b.zm.IsInited()
+		if !ai && !bi {
+			return 0
+		}
+		if !ai {
+			return -1
+		}
+		if !bi {
+			return 1
+		}
+		if rs.descending() {
+			return b.zm.CompareMax(a.zm)
+		}
+		return a.zm.CompareMin(b.zm)
+	})
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	rs.orderedBlocks = blocks
+	return nil
 }
 
 func NewRemoteDataSource(
@@ -249,202 +396,94 @@ func stripFirstEmptyBlock(relData engine.RelData) engine.RelData {
 //	util functions
 // --------------------------------------------------------------------------------
 
-// FastApplyDeletesByRowIds apply deleted RowIds on the leftRows or deletedMask if leftRows is nil.
-// Note that this function is stable,
-// means the relative order between elements in the leftRows would not change after applies.
-// Example: [3,2,5,6,1,4,1] ==> after remove the even numbers ==> [3,5,1,1]
+// FastApplyDeletesByRowIds applies the deleted rowids of block checkBid.
+// With a non-nil rows (a selection of the block's rows) it removes them from
+// rows; otherwise it adds them to deletesMask, when that is non-nil.
+// isDeletedRowIdsSorted says deletedRowIds is sorted, so the block's rowids
+// are one contiguous run found by binary search.
 func FastApplyDeletesByRowIds(
 	checkBid *objectio.Blockid,
-	leftRows *[]int64,
+	rows *bitmap.Bitmap,
 	deletesMask *objectio.Bitmap,
 	deletedRowIds []objectio.Rowid,
 	isDeletedRowIdsSorted bool,
 ) {
-
-	if isDeletedRowIdsSorted {
-		panicIfRowIdsUnsortedIfRaceDetectorEnabled(deletedRowIds)
+	if rows == nil && deletesMask == nil {
+		return
 	}
-	if len(deletedRowIds) >= 32 && isDeletedRowIdsSorted && len(*leftRows) == 1 {
-		// Catalog point reads can revisit a block with many transaction-local
-		// deletes. Avoid scanning the whole sorted delete list for one row.
-		rowID := types.NewRowid(checkBid, uint32((*leftRows)[0]))
-		_, found := sort.Find(len(deletedRowIds), func(i int) int {
-			return rowID.Compare(&deletedRowIds[i])
-		})
-		if found {
-			*leftRows = (*leftRows)[:0]
+	if rows != nil && rows.IsEmpty() {
+		return
+	}
+	apply := func(o uint32) {
+		if rows != nil {
+			rows.Remove(uint64(o))
+		} else {
+			deletesMask.Add(uint64(o))
+		}
+	}
+	if !isDeletedRowIdsSorted {
+		for i := range deletedRowIds {
+			if bid, o := deletedRowIds[i].Decode(); bid.EQ(checkBid) {
+				apply(o)
+			}
 		}
 		return
 	}
-
-	var (
-		ptr int
-		cur types.Rowid
-	)
-
-	wayA := func() {
-		n := len(deletedRowIds)
-		m := len(*leftRows)
-
-		updateOffset := func(idx int) {
-			if idx < m {
-				cur.SetRowOffset(uint32((*leftRows)[idx]))
+	s, e := ioutil.FindStartEndOfBlockFromSortedRowids(deletedRowIds, checkBid)
+	if rows != nil && e-s >= 32 && rows.Count() < e-s {
+		// A selection smaller than the block's deletes (a point read,
+		// or a sparse search result): merge the selected rows, ascending,
+		// with the block's deletes, which share one block id and so are
+		// ascending by offset, galloping over the deletes between them.
+		block := deletedRowIds[s:e]
+		j := 0
+		itr := rows.IteratorValue()
+		for itr.HasNext() && j < len(block) {
+			row := uint32(itr.Next())
+			if block[j].GetRowOffset() < row {
+				lo, step := j, 1
+				for lo+step < len(block) && block[lo+step].GetRowOffset() < row {
+					lo += step
+					step <<= 1
+				}
+				hi := min(lo+step, len(block))
+				j = lo + 1 + sort.Search(hi-lo-1, func(i int) bool {
+					return block[lo+1+i].GetRowOffset() >= row
+				})
 			}
-		}
-
-		i, j := 0, 0
-		cur = types.NewRowid(checkBid, uint32((*leftRows)[0]))
-
-		for i < m && j < n {
-			if cur.GT(&deletedRowIds[j]) {
+			if j < len(block) && block[j].GetRowOffset() == row {
+				rows.Remove(uint64(row))
 				j++
-				continue
 			}
-
-			if cur.LT(&deletedRowIds[j]) {
-				(*leftRows)[ptr] = (*leftRows)[i]
-				i++
-				ptr++
-				updateOffset(i)
-				continue
-			}
-
-			// equal
-			i++
-			j++
-
-			updateOffset(i)
 		}
-
-		for i < len(*leftRows) {
-			(*leftRows)[ptr] = (*leftRows)[i]
-			i++
-			ptr++
-		}
-
-		*leftRows = (*leftRows)[:ptr]
+		return
 	}
-
-	wayB := func() {
-		for i := 0; i < len(deletedRowIds); i++ {
-			bid, o := deletedRowIds[i].Decode()
-			idx, found := sort.Find(len(*leftRows), func(x int) int { return int(int64(o) - (*leftRows)[x]) })
-
-			if found && bid.EQ(checkBid) {
-				copy((*leftRows)[idx:], (*leftRows)[idx+1:])
-				*leftRows = (*leftRows)[:len(*leftRows)-1]
-			}
-
-			if len(*leftRows) == 0 {
-				break
-			}
-		}
-	}
-
-	if len(*leftRows) != 0 {
-		if isDeletedRowIdsSorted {
-			wayA()
-		} else {
-			wayB()
-		}
-	} else if deletesMask != nil {
-		if isDeletedRowIdsSorted {
-			s, e := ioutil.FindStartEndOfBlockFromSortedRowids(deletedRowIds, checkBid)
-			for i := s; i < e; i++ {
-				bid, o := deletedRowIds[i].Decode()
-				if bid.EQ(checkBid) {
-					deletesMask.Add(uint64(o))
-				}
-			}
-		} else {
-			for i := 0; i < len(deletedRowIds); i++ {
-				bid, o := deletedRowIds[i].Decode()
-				if bid.EQ(checkBid) {
-					deletesMask.Add(uint64(o))
-				}
-			}
+	for i := s; i < e; i++ {
+		if bid, o := deletedRowIds[i].Decode(); bid.EQ(checkBid) {
+			apply(o)
 		}
 	}
 }
 
-// FastApplyDeletesByRowOffsets apply deleted RowIds on the leftRows or deletedMask if leftRows is nil.
-// Note that this function is stable,
-// means the relative order between elements in the leftRows would not change after applies.
-// Example: [3,2,5,6,1,4,1] ==> after remove the even numbers ==> [3,5,1,1]
+// FastApplyDeletesByRowOffsets applies the deleted row offsets of a block.
+// With a non-nil rows it removes them from rows; otherwise it adds them to
+// deletedMask, when that is non-nil.
 func FastApplyDeletesByRowOffsets(
-	leftRows *[]int64,
+	rows *bitmap.Bitmap,
 	deletedMask *objectio.Bitmap,
 	offsets []int64,
 ) {
-	var (
-		ptr int
-		hit bool
-	)
-
-	wayA := func() {
-		for _, cur := range *leftRows {
-			hit = false
-			for _, o := range offsets {
-				if cur == o {
-					hit = true
-					break
-				}
-			}
-
-			if !hit {
-				(*leftRows)[ptr] = cur
-				ptr++
+	if rows != nil {
+		for _, o := range offsets {
+			if o >= 0 {
+				rows.Remove(uint64(o))
 			}
 		}
-
-		*leftRows = (*leftRows)[:ptr]
+		return
 	}
-
-	wayB := func() {
-		for i := 0; i < len(offsets); i++ {
-			idx, found := sort.Find(len(*leftRows), func(x int) int { return int(offsets[i] - (*leftRows)[x]) })
-
-			// if the binary search applied, no need to check the block id again.
-			if found {
-				copy((*leftRows)[idx:], (*leftRows)[idx+1:])
-				*leftRows = (*leftRows)[:len(*leftRows)-1]
-			}
-
-			if len(*leftRows) == 0 {
-				break
-			}
+	if deletedMask != nil {
+		for _, o := range offsets {
+			deletedMask.Add(uint64(o))
 		}
 	}
-
-	if len(*leftRows) != 0 {
-		// how many items are we going to remove from the leftRows?
-		if len(offsets) <= len(*leftRows)/10 {
-			// expected a few removals to happen
-			wayB()
-		} else {
-			wayA()
-		}
-
-	} else if deletedMask != nil {
-		for i := 0; i < len(offsets); i++ {
-			deletedMask.Add(uint64(offsets[i]))
-		}
-	}
-}
-
-// RemoveIf removes the elements that pred is true.
-func RemoveIf[T any](data []T, pred func(t T) bool) []T {
-	if len(data) == 0 {
-		return data
-	}
-	res := 0
-	for i := 0; i < len(data); i++ {
-		if !pred(data[i]) {
-			if res != i {
-				data[res] = data[i]
-			}
-			res++
-		}
-	}
-	return data[:res]
 }

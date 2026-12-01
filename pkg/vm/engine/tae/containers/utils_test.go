@@ -35,7 +35,7 @@ func TestOneSchemaBatchBuffer(t *testing.T) {
 
 	var bats []*batch.Batch
 	for i := 0; i < 10; i++ {
-		bat := buffer.FetchWithSchema(attr, typs)
+		bat := buffer.FetchWithTypes(typs, mp)
 		bats = append(bats, bat)
 		require.NotNil(t, bat)
 	}
@@ -46,11 +46,11 @@ func TestOneSchemaBatchBuffer(t *testing.T) {
 
 	bats = bats[:0]
 	for i := 0; i < 10; i += 2 {
-		bat := buffer.FetchWithSchema(attr, typs)
+		bat := buffer.FetchWithTypes(typs, mp)
 		require.NotNil(t, bat)
 		bats = append(bats, bat)
 
-		bat = buffer.Fetch()
+		bat = buffer.Fetch(mp)
 		require.NotNil(t, bat)
 		bats = append(bats, bat)
 	}
@@ -65,13 +65,11 @@ func TestGeneralBatchBuffer1(t *testing.T) {
 	mp := mpool.MustNewZero()
 	buffer := NewGeneralBatchBuffer(mpool.KB*2, false, 1024, 4096)
 
-	attrs1 := []string{"a", "b", "c"}
 	typs1 := []types.Type{types.T_int64.ToType(), types.T_int64.ToType(), types.T_char.ToType()}
 
-	attrs2 := []string{"a", "b", "c"}
 	typs2 := []types.Type{types.T_int64.ToType(), types.T_char.ToType(), types.T_int64.ToType()}
 
-	bat1 := buffer.FetchWithSchema(attrs1, typs1)
+	bat1 := buffer.FetchWithTypes(typs1, mp)
 	require.NotNil(t, bat1)
 	curr, high, _, _ := buffer.Usage()
 	require.Equal(t, 0, curr)
@@ -93,7 +91,7 @@ func TestGeneralBatchBuffer1(t *testing.T) {
 	require.Equal(t, 2048, curr)
 	require.Equal(t, 2048, high)
 
-	bat2 := buffer.FetchWithSchema(attrs2, typs2)
+	bat2 := buffer.FetchWithTypes(typs2, mp)
 
 	require.Equal(t, 1024, bat2.Vecs[0].Allocated())
 	require.Equal(t, 1024, bat2.Vecs[2].Allocated())
@@ -132,7 +130,7 @@ func TestNarrowArrayValue(t *testing.T) {
 	}
 
 	for _, c := range cases {
-		vec := vector.NewVec(types.New(c.oid, 3, 0))
+		vec := vector.NewVec(types.New(c.oid, 3, 0), mp)
 		require.NoError(t, vector.AppendBytes(vec, c.initial, false, mp))
 
 		// read back (was panic "No Support")
@@ -146,41 +144,58 @@ func TestNarrowArrayValue(t *testing.T) {
 	}
 }
 
-func TestVectorsCopyToBatch(t *testing.T) {
-	var vecs Vectors
-	require.NoError(t, VectorsCopyToBatch(vecs, nil, nil))
+func TestCopyBatch(t *testing.T) {
+	require.NoError(t, CopyBatch(&batch.Batch{}, nil, nil))
 
-	vecs = NewVectors(2)
+	src := batch.NewWithVectors(2)
 	mp1 := mpool.MustNewZero()
 
 	for i := 0; i < 2; i++ {
 		typ := types.T_int64.ToType()
-		vecs[i].ResetWithNewType(&typ)
+		src.Vecs[i].InitVec(typ, mp1)
 		for j := 0; j < 100; j++ {
-			vector.AppendFixed(&vecs[i], int64(j), false, mp1)
+			require.NoError(t, vector.AppendFixed(src.Vecs[i], int64(j), false, mp1))
 		}
 	}
 
+	src.SetRowCount(100)
+
 	bat := batch.NewWithSize(2)
 	defer bat.Clean(mp1)
-	require.NoError(t, VectorsCopyToBatch(vecs, bat, mp1))
-	require.Equal(t, vecs.Rows(), bat.RowCount())
+	require.NoError(t, CopyBatch(src, bat, mp1))
+	require.Equal(t, src.RowCount(), bat.RowCount())
 
 	bat.CleanOnlyData()
-	require.NoError(t, VectorsCopyToBatch(vecs, bat, mp1))
-	require.Equal(t, vecs.Rows(), bat.RowCount())
+	require.NoError(t, CopyBatch(src, bat, mp1))
+	require.Equal(t, src.RowCount(), bat.RowCount())
 
-	vecs[0].ResetWithSameType()
-	vecs[1].ResetWithSameType()
+	src.Vecs[0].ResetWithSameType()
+	src.Vecs[1].ResetWithSameType()
 	for i := 0; i < 70000; i++ {
-		vector.AppendFixed(&vecs[0], int64(i), false, mp1)
-		vector.AppendFixed(&vecs[1], int64(i), false, mp1)
+		require.NoError(t, vector.AppendFixed(src.Vecs[0], int64(i), false, mp1))
+		require.NoError(t, vector.AppendFixed(src.Vecs[1], int64(i), false, mp1))
 	}
-	defer vecs.Free(mp1)
+	src.SetRowCount(70000)
+	defer src.FreeColumns(mp1)
 
-	mp2, err := mpool.NewMPool(t.Name(), mpool.MB, mpool.NoFixed)
-	require.NoError(t, err)
+	mp2 := mpool.MustNewZero()
 	bat2 := batch.NewWithSize(2)
 	defer bat2.Clean(mp2)
-	require.Equal(t, nil, VectorsCopyToBatch(vecs, bat2, mp2))
+	require.NoError(t, CopyBatch(src, bat2, mp2))
+	require.Equal(t, 70000, bat2.RowCount())
+	require.Equal(t, int64(69999), vector.GetFixedAtNoTypeCheck[int64](bat2.Vecs[1], 69999))
+}
+
+// Mutating a read-only vector fails instead of copying it.
+func TestMutatingReadOnlyPanics(t *testing.T) {
+	mp := mpool.MustNewZero()
+	owner := vector.NewVec(types.T_int32.ToType(), mp)
+	defer owner.Free(mp)
+	require.NoError(t, vector.AppendFixed(owner, int32(1), false, mp))
+	view, err := owner.Window(0, 1)
+	require.NoError(t, err)
+	require.Panics(t, func() { view.MustAppendValue(int32(2), false) })
+	require.Panics(t, func() { UpdateValue(view, uint32(0), int32(2), false, view.MPool()) })
+	require.Error(t, view.ShrinkByRows([]int64{0}, view.MPool()))
+	require.Equal(t, int32(1), owner.GetValue(0), "the owner is untouched")
 }

@@ -54,6 +54,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/txn/rpc"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail/service"
@@ -61,6 +62,48 @@ import (
 
 type barrierTimestampWaiter struct {
 	get func(context.Context, timestamp.Timestamp) (timestamp.Timestamp, error)
+}
+
+func TestReconnectHandlerConcurrentUpdate(t *testing.T) {
+	var c PushClient
+	var calls atomic.Int64
+	handler := func() { calls.Add(1) }
+	start := make(chan struct{})
+	var workers sync.WaitGroup
+	workers.Add(2)
+	go func() {
+		defer workers.Done()
+		<-start
+		for range 1000 {
+			c.SetReconnectHandler(handler)
+			c.SetReconnectHandler(nil)
+		}
+	}()
+	go func() {
+		defer workers.Done()
+		<-start
+		for range 1000 {
+			c.notifyReconnect()
+		}
+	}()
+	close(start)
+	workers.Wait()
+	c.SetReconnectHandler(handler)
+	c.notifyReconnect()
+	require.Positive(t, calls.Load())
+
+	// A callback can change the handler; notification must not retain the lock.
+	done := make(chan struct{})
+	c.SetReconnectHandler(func() {
+		c.SetReconnectHandler(nil)
+		close(done)
+	})
+	go c.notifyReconnect()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("reconnect callback could not update its handler")
+	}
 }
 
 func (w *barrierTimestampWaiter) GetTimestamp(
@@ -227,14 +270,19 @@ func TestBlockInfoSlice(t *testing.T) {
 
 func TestDca(t *testing.T) {
 	pClient := &PushClient{}
+	var applied []int
 
-	signalCnt := 0
-	assert.True(t, pClient.dcaTryDelay(true, func() { signalCnt++ }))  // skip for sub response
-	assert.True(t, pClient.dcaTryDelay(false, func() { signalCnt++ })) // delay
+	assert.True(t, pClient.dcaTryDelay(false, func() { applied = append(applied, -1) }))
+	pClient.dcaReset()
+	assert.Nil(t, pClient.dca.flist, "reset must release queued closures")
+	assert.True(t, pClient.dcaTryDelay(true, func() { applied = append(applied, -2) }))
+	assert.True(t, pClient.dcaTryDelay(false, func() { applied = append(applied, 1) }))
+	assert.True(t, pClient.dcaTryDelay(false, func() { applied = append(applied, 2) }))
 	pClient.dcaConfirmAndApply()
-	assert.Equal(t, 1, signalCnt)
-	assert.False(t, pClient.dcaTryDelay(false, func() {})) // skip for finished replay
-
+	assert.Nil(t, pClient.dca.flist, "confirmation must release applied closures")
+	pClient.dcaConfirmAndApply()
+	assert.Equal(t, []int{1, 2}, applied)
+	assert.False(t, pClient.dcaTryDelay(false, func() {}))
 }
 
 type testHAKeeperClient struct {
@@ -545,12 +593,11 @@ func TestPushClient_DoGCPartitionState(t *testing.T) {
 		Vecs: []*vector.Vector{
 			testutil.MakeVarcharVector([]string{"a", "b", "c"}, nil, m),
 		},
-		Attrs: []string{"varchar_column"},
 	}
 	rowBatch.SetRowCount(3)
-	ibat, err := fillRandomRowidAndZeroTs(rowBatch, m)
+	ibat, iattrs, err := fillRandomRowidAndZeroTs(rowBatch, []string{"varchar_column"}, m)
 	assert.NoError(t, err)
-	state.HandleRowsInsert(ctx, ibat, 0, packer, m)
+	state.HandleRowsInsert(ctx, ibat, iattrs, 0, packer, m)
 	assert.Equal(t, 3, state.ApproxInMemRows())
 	state.UpdateDuration(types.BuildTS(10, 10), types.MaxTs())
 	c.eng.partitions[[2]uint64{200, 300}] = ps
@@ -938,7 +985,7 @@ func TestDispatchUpdateResponseAdvancesTimestampAfterLastLogtail(t *testing.T) {
 
 	e := &Engine{
 		partitions:  make(map[[2]uint64]*logtailreplay.Partition),
-		globalStats: &GlobalStats{tailC: make(chan *logtail.TableLogtail, 8)},
+		globalStats: &GlobalStats{tailC: make(chan statsLogtail, 8)},
 		mp:          mp,
 		packerPool: fileservice.NewPool(1,
 			func() *types.Packer { return packer },
@@ -956,12 +1003,11 @@ func TestDispatchUpdateResponseAdvancesTimestampAfterLastLogtail(t *testing.T) {
 	e.pClient.receivedLogTailTime.initLogTailTimestamp(tw)
 	e.pClient.receivedLogTailTime.ready.Store(true)
 	rowBatch := &batch.Batch{
-		Vecs:  []*vector.Vector{testutil.MakeVarcharVector([]string{"a"}, nil, mp)},
-		Attrs: []string{"pk"},
+		Vecs: []*vector.Vector{testutil.MakeVarcharVector([]string{"a"}, nil, mp)},
 	}
 	t.Cleanup(func() { rowBatch.Clean(mp) })
 	rowBatch.SetRowCount(1)
-	rows, err := fillRandomRowidAndZeroTs(rowBatch, mp)
+	rows, rowAttrs, err := fillRandomRowidAndZeroTs(rowBatch, []string{"pk"}, mp)
 	require.NoError(t, err)
 
 	recRoutines := newTestRoutineControllers(8)
@@ -970,9 +1016,9 @@ func TestDispatchUpdateResponseAdvancesTimestampAfterLastLogtail(t *testing.T) {
 		To: &to,
 		LogtailList: []logtail.TableLogtail{
 			{Table: &api.TableID{DbId: 10, TbId: 101, DbName: "db", TbName: "t1"},
-				Commands: []api.Entry{{EntryType: api.Entry_Insert, TableId: 101, TableName: "t1", Bat: rows}}},
+				Commands: []api.Entry{{EntryType: api.Entry_Insert, TableId: 101, TableName: "t1", Attrs: rowAttrs, Bat: api.NewEncodedBatch(rows)}}},
 			{Table: &api.TableID{DbId: 10, TbId: 105, DbName: "db", TbName: "t2"},
-				Commands: []api.Entry{{EntryType: api.Entry_Insert, TableId: 105, TableName: "t2", Bat: rows}}},
+				Commands: []api.Entry{{EntryType: api.Entry_Insert, TableId: 105, TableName: "t2", Attrs: rowAttrs, Bat: api.NewEncodedBatch(rows)}}},
 		},
 	}
 	require.NoError(t, dispatchUpdateResponse(ctx, e, response, recRoutines, time.Now()))
@@ -1063,7 +1109,7 @@ func TestWaitCanServeTableSnapshotWaitsForPendingUpdate(t *testing.T) {
 
 	e := &Engine{
 		partitions:  make(map[[2]uint64]*logtailreplay.Partition),
-		globalStats: &GlobalStats{tailC: make(chan *logtail.TableLogtail, 8)},
+		globalStats: &GlobalStats{tailC: make(chan statsLogtail, 8)},
 	}
 	e.pClient.eng = e
 	e.pClient.subscribed = subscribedTable{
@@ -3818,4 +3864,96 @@ func TestLogtailConsumerPreservesLiveOwnerError(t *testing.T) {
 		rc.close()
 		rc.wait()
 	})
+}
+
+// The cache's column-only-update proof depends on this dispatcher ordering,
+// including when reconnect buffers updates until the catalog snapshot is ready.
+func TestDispatchCatalogUpdateOrdersTablesBeforeColumns(t *testing.T) {
+	for _, delayed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("delayed=%v", delayed), func(t *testing.T) {
+			ctx := t.Context()
+			tw := client.NewTimestampWaiter(runtime.GetLogger(""))
+			defer tw.Close()
+			mp := mpool.MustNewZeroNoFixed()
+			t.Cleanup(func() { mpool.DeleteMPool(mp) })
+			packer := types.NewPacker()
+			t.Cleanup(packer.Close)
+			e := &Engine{partitions: make(map[[2]uint64]*logtailreplay.Partition),
+				globalStats: &GlobalStats{tailC: make(chan statsLogtail, 16)}, mp: mp,
+				packerPool: fileservice.NewPool(1, func() *types.Packer { return packer }, func(p *types.Packer) { p.Reset() }, nil)}
+			e.catalog.Store(cache.NewCatalog())
+			e.pClient.receivedLogTailTime.initLogTailTimestamp(tw)
+			if !delayed {
+				e.pClient.dcaConfirmAndApply()
+			}
+			routines := newTestRoutineControllers(16)
+			makeTail := func(bat *batch.Batch, id uint64, name string, seq uint32, at int64) logtail.TableLogtail {
+				t.Helper()
+				_, attrs, err := fillRandomRowidAndZeroTs(bat, catalogTupleAttrsForTest(id), mp)
+				require.NoError(t, err)
+				ts := vector.MustFixedColWithTypeCheck[types.TS](bat.Vecs[cache.MO_TIMESTAMP_IDX])
+				for i := range ts {
+					ts[i] = types.BuildTS(at, 0)
+				}
+				// Re-encode: the commit timestamps changed after the fill.
+				encoded, err := batch.MarshalVectors(bat.Vecs)
+				require.NoError(t, err)
+				t.Cleanup(func() { bat.Clean(mp) })
+				return logtail.TableLogtail{Table: &api.TableID{DbId: catalog.MO_CATALOG_ID, TbId: id, DbName: catalog.MO_CATALOG, TbName: name, PrimarySeqnum: seq},
+					Commands: []api.Entry{{EntryType: api.Entry_Insert, TableId: id, TableName: name, DatabaseId: catalog.MO_CATALOG_ID, DatabaseName: catalog.MO_CATALOG, Attrs: attrs, Bat: api.NewEncodedBatch(encoded)}}}
+			}
+			cols, err := catalog.GenColumnsFromDefs(7, "t", "db", 90, 80, []engine.TableDef{&engine.AttributeDef{Attr: engine.Attribute{Name: "n", Type: types.T_uint64.ToType()}}})
+			require.NoError(t, err)
+			cols[0].IsUnsigned = 0
+			for _, at := range []int64{100, 200} {
+				cols[0].Comment = fmt.Sprint(at)
+				cb, err := catalog.GenCreateColumnTuples(cols, mp, packer)
+				require.NoError(t, err)
+				tb, err := catalog.GenCreateTableTuple(catalog.Table{AccountId: 7, TableId: 90, DatabaseId: 80, TableName: "t", DatabaseName: "db", Version: uint32(at)}, mp, packer)
+				require.NoError(t, err)
+				to := timestamp.Timestamp{PhysicalTime: at}
+				// Deliberately put the column event first in the incoming atomic response.
+				response := &logtail.UpdateResponse{To: &to, LogtailList: []logtail.TableLogtail{
+					makeTail(cb, catalog.MO_COLUMNS_ID, catalog.MO_COLUMNS, catalog.MO_COLUMNS_ATT_CPKEY_IDX, at),
+					makeTail(tb, catalog.MO_TABLES_ID, catalog.MO_TABLES, catalog.MO_TABLES_CPKEY_IDX, at)}}
+				require.NoError(t, dispatchUpdateResponse(ctx, e, response, routines, time.Now()))
+			}
+			q := &cache.TableItem{AccountId: 7, DatabaseId: 80, Name: "t", Ts: timestamp.Timestamp{PhysicalTime: 300}}
+			if delayed {
+				require.False(t, e.GetLatestCatalogCache().GetTable(q))
+				e.pClient.dcaConfirmAndApply()
+			}
+			require.True(t, e.GetLatestCatalogCache().GetTable(q))
+			require.NotNil(t, q.ReadPlanTableDef())
+			require.Equal(t, "200", q.ReadPlanTableDef().Cols[0].Comment)
+			// Both versions must have been initialized, not only the last buffered one.
+			q.Ts.PhysicalTime = 100
+			require.True(t, e.GetLatestCatalogCache().GetTable(q))
+			require.NotNil(t, q.ReadPlanTableDef())
+			require.Equal(t, "100", q.ReadPlanTableDef().Cols[0].Comment)
+			cols[0].IsUnsigned = 1
+			cb, err := catalog.GenCreateColumnTuples(cols[:1], mp, packer)
+			require.NoError(t, err)
+			to := timestamp.Timestamp{PhysicalTime: 300}
+			require.NoError(t, dispatchUpdateResponse(ctx, e, &logtail.UpdateResponse{To: &to, LogtailList: []logtail.TableLogtail{
+				makeTail(cb, catalog.MO_COLUMNS_ID, catalog.MO_COLUMNS, catalog.MO_COLUMNS_ATT_CPKEY_IDX, 300)}}, routines, time.Now()))
+			q.Ts = to
+			require.True(t, e.GetLatestCatalogCache().GetTable(q))
+			require.Equal(t, uint32(200), q.Version)
+			require.Equal(t, "200", q.ReadPlanTableDef().Cols[0].Comment)
+		})
+	}
+}
+
+// catalogTupleAttrsForTest names the columns of a catalog tuple batch built
+// for the catalog table id.
+func catalogTupleAttrsForTest(id uint64) []string {
+	switch id {
+	case catalog.MO_DATABASE_ID:
+		return catalog.MoDatabaseSchema
+	case catalog.MO_COLUMNS_ID:
+		return catalog.MoColumnsSchema
+	default:
+		return catalog.MoTablesSchema
+	}
 }

@@ -119,7 +119,7 @@ func allocationFailureCases(long string) []allocationFailureCase {
 			name: "json-array", groupCount: 2, id: AggIdOfJsonArrayAgg,
 			params: []types.Type{types.T_json.ToType()},
 			build: func(t *testing.T, mp *mpool.MPool, own func(*vector.Vector)) []*vector.Vector {
-				vec := vector.NewVec(types.T_json.ToType())
+				vec := vector.NewVec(types.T_json.ToType(), mp)
 				own(vec)
 				for _, value := range []any{long + "-a", int64(2), true, nil} {
 					require.NoError(t, vector.AppendBytes(vec, jsonValue(t, value), false, mp))
@@ -133,7 +133,7 @@ func allocationFailureCases(long string) []allocationFailureCase {
 			build: func(t *testing.T, mp *mpool.MPool, own func(*vector.Vector)) []*vector.Vector {
 				keys := buildVarlenVec(t, mp, types.T_varchar.ToType(),
 					[]string{"a", "b", "c", "d"}, own)
-				values := vector.NewVec(types.T_json.ToType())
+				values := vector.NewVec(types.T_json.ToType(), mp)
 				own(values)
 				for _, value := range []any{long + "-a", int64(2), true, nil} {
 					require.NoError(t, vector.AppendBytes(values, jsonValue(t, value), false, mp))
@@ -196,6 +196,38 @@ func allocationFailureCases(long string) []allocationFailureCase {
 			build: func(t *testing.T, mp *mpool.MPool, own func(*vector.Vector)) []*vector.Vector {
 				return []*vector.Vector{buildFixedVec(t, mp,
 					types.T_int64.ToType(), []int64{9, 1, 5, 8}, own)}
+			},
+		},
+		{
+			// The exact weighted percentile keeps typed (value, weight) pairs
+			// in the saved-argument arena, so every physical fill, merge and
+			// finalization allocation is accountable and rollback-correct.
+			name: "quantile-exact-weighted", groupCount: 2,
+			mergeName: "quantile-exact-weighted",
+			id:        AggIdOfQuantileExactWeighted,
+			extra:     EncodeQuantileExactWeightedConfig([]byte("0.5")),
+			params:    []types.Type{types.T_int64.ToType(), types.T_int64.ToType()},
+			build: func(t *testing.T, mp *mpool.MPool, own func(*vector.Vector)) []*vector.Vector {
+				return []*vector.Vector{
+					buildFixedVec(t, mp, types.T_int64.ToType(),
+						[]int64{9, 1, 5, 8}, own),
+					buildFixedVec(t, mp, types.T_int64.ToType(),
+						[]int64{1, 2, 1, 3}, own),
+				}
+			},
+		},
+		{
+			name: "quantile-exact-weighted-distinct", groupCount: 2,
+			id: AggIdOfQuantileExactWeighted, distinct: true,
+			extra:  EncodeQuantileExactWeightedConfig([]byte("0.5")),
+			params: []types.Type{types.T_int64.ToType(), types.T_int64.ToType()},
+			build: func(t *testing.T, mp *mpool.MPool, own func(*vector.Vector)) []*vector.Vector {
+				return []*vector.Vector{
+					buildFixedVec(t, mp, types.T_int64.ToType(),
+						[]int64{9, 1, 5, 8}, own),
+					buildFixedVec(t, mp, types.T_int64.ToType(),
+						[]int64{1, 2, 1, 3}, own),
+				}
 			},
 		},
 		{
@@ -269,7 +301,7 @@ func attemptAggregateAllocation(t *testing.T, tc allocationFailureCase, vectors 
 	defer func() {
 		for _, result := range results {
 			if result != nil {
-				result.Free(mp)
+				result.Free(result.MPool())
 			}
 		}
 		for _, exec := range execs {
@@ -296,7 +328,7 @@ func attemptAggregateAllocation(t *testing.T, tc allocationFailureCase, vectors 
 	account, err = registry.OpenWithController(128<<20, controller)
 	require.NoError(t, err)
 	allocation, err = NewAllocationAccount(account, mpool.AllocationOwnerGroup, AllocationAccountSites{
-		VectorData: 1, VectorArea: 2, VectorNulls: 3, VectorGrouping: 4, ArgumentCount: 5, ArgumentArena: 6,
+		VectorData: 1, VectorArea: 2, ArgumentCount: 5, ArgumentArena: 6,
 	})
 	require.NoError(t, err)
 	makeExec := func() GroupAggFuncExec {

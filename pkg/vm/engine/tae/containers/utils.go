@@ -20,6 +20,7 @@ import (
 	"sync"
 
 	"github.com/RoaringBitmap/roaring/v2"
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -29,12 +30,26 @@ import (
 )
 
 type IBatchBuffer interface {
-	FetchWithSchema([]string, []types.Type) *batch.Batch
-	Fetch() *batch.Batch
+	// FetchWithTypes and Fetch return a batch whose vectors belong to mp.
+	FetchWithTypes([]types.Type, *mpool.MPool) *batch.Batch
+	Fetch(*mpool.MPool) *batch.Batch
 	Putback(*batch.Batch, *mpool.MPool)
 	Close(*mpool.MPool)
 	Len() int
 	Usage() (int, int, int, int)
+}
+
+// MarkNull marks an existing row in an owned mutable vector as NULL. Unlike
+// UpdateValue, it returns bitmap allocation errors to the caller.
+func MarkNull(vec *vector.Vector, row uint32) error {
+	mask := vec.GetNulls()
+	if int64(row) >= mask.Len() {
+		if err := nulls.TryExpand(mask, int(row)+1); err != nil {
+			return err
+		}
+	}
+	mask.Add(uint64(row))
+	return nil
 }
 
 type GeneralBatchBuffer struct {
@@ -57,29 +72,19 @@ func (bb *GeneralBatchBuffer) Len() int {
 	return len(bb.fixedSizeVectors) + len(bb.varlenVectors)
 }
 
-func (bb *GeneralBatchBuffer) FetchWithSchema(attrs []string, types []types.Type) *batch.Batch {
+func (bb *GeneralBatchBuffer) FetchWithTypes(types []types.Type, mp *mpool.MPool) *batch.Batch {
 	bb.Lock()
 	defer bb.Unlock()
 
 	// Create the batch shell with nil vectors — we fill them below,
 	// either from the pool or by allocating fresh ones.  This avoids
 	// wasting vector allocations for positions that the pool can serve.
-	var bat *batch.Batch
-	if bb.offHeap {
-		bat = batch.NewOffHeapWithSize(len(types))
-	} else {
-		bat = batch.NewWithSize(len(types))
-	}
-	bat.Attrs = attrs
+	bat := batch.NewWithSize(len(types))
 
 	// if no vectors in buffer, allocate all fresh and return
 	if len(bb.fixedSizeVectors) == 0 && len(bb.varlenVectors) == 0 {
 		for i, t := range types {
-			if bb.offHeap {
-				bat.Vecs[i] = vector.NewOffHeapVecWithType(t)
-			} else {
-				bat.Vecs[i] = vector.NewVec(t)
-			}
+			bat.Vecs[i] = vector.NewVec(t, mp)
 		}
 		return bat
 	}
@@ -91,7 +96,7 @@ func (bb *GeneralBatchBuffer) FetchWithSchema(attrs []string, types []types.Type
 	// if there are vectors in buffer, try to fetch from buffer
 	for i, typ := range types {
 		if typ.IsVarlen() {
-			if len(bb.varlenVectors) == 0 {
+			if len(bb.varlenVectors) == 0 || bb.varlenVectors[len(bb.varlenVectors)-1].MPool() != mp {
 				notReused.Add(uint32(i))
 				continue
 			}
@@ -102,7 +107,7 @@ func (bb *GeneralBatchBuffer) FetchWithSchema(attrs []string, types []types.Type
 			bb.reuseBytes += vec.Allocated()
 			bb.reuseCount++
 		} else {
-			if len(bb.fixedSizeVectors) == 0 {
+			if len(bb.fixedSizeVectors) == 0 || bb.fixedSizeVectors[len(bb.fixedSizeVectors)-1].MPool() != mp {
 				notReused.Add(uint32(i))
 				continue
 			}
@@ -123,10 +128,10 @@ func (bb *GeneralBatchBuffer) FetchWithSchema(attrs []string, types []types.Type
 			}
 
 			var vec *vector.Vector
-			if len(bb.fixedSizeVectors) > 0 {
+			if len(bb.fixedSizeVectors) > 0 && bb.fixedSizeVectors[len(bb.fixedSizeVectors)-1].MPool() == mp {
 				vec = bb.fixedSizeVectors[len(bb.fixedSizeVectors)-1]
 				bb.fixedSizeVectors = bb.fixedSizeVectors[:len(bb.fixedSizeVectors)-1]
-			} else if len(bb.varlenVectors) > 0 {
+			} else if len(bb.varlenVectors) > 0 && bb.varlenVectors[len(bb.varlenVectors)-1].MPool() == mp {
 				vec = bb.varlenVectors[len(bb.varlenVectors)-1]
 				bb.varlenVectors = bb.varlenVectors[:len(bb.varlenVectors)-1]
 			} else {
@@ -153,17 +158,13 @@ func (bb *GeneralBatchBuffer) FetchWithSchema(attrs []string, types []types.Type
 		if bat.Vecs[i] != nil {
 			continue
 		}
-		if bb.offHeap {
-			bat.Vecs[i] = vector.NewOffHeapVecWithType(t)
-		} else {
-			bat.Vecs[i] = vector.NewVec(t)
-		}
+		bat.Vecs[i] = vector.NewVec(t, mp)
 	}
 
 	return bat
 }
 
-func (bb *GeneralBatchBuffer) Fetch() *batch.Batch {
+func (bb *GeneralBatchBuffer) Fetch(*mpool.MPool) *batch.Batch {
 	panic("not supported")
 }
 
@@ -296,29 +297,31 @@ func NewOneSchemaBatchBuffer(
 	}
 }
 
+// Attrs returns the column names of the buffer's schema.
+func (bb *OneSchemaBatchBuffer) Attrs() []string {
+	return bb.attrs
+}
+
 func (bb *OneSchemaBatchBuffer) Len() int {
 	bb.Lock()
 	defer bb.Unlock()
 	return len(bb.buffer)
 }
 
-func (bb *OneSchemaBatchBuffer) FetchWithSchema(attrs []string, types []types.Type) *batch.Batch {
+func (bb *OneSchemaBatchBuffer) FetchWithTypes(types []types.Type, mp *mpool.MPool) *batch.Batch {
 	bb.Lock()
 	defer bb.Unlock()
-	if len(attrs) != len(bb.attrs) || len(types) != len(bb.typs) {
-		panic(fmt.Sprintf("the length of attrs or types not match: bb.attrs=%v, bb.types=%v, attrs=%v, types=%v",
-			bb.attrs, bb.typs, attrs, types))
+	if len(types) != len(bb.typs) {
+		panic(fmt.Sprintf("the length of types not match: bb.types=%v, types=%v",
+			bb.typs, types))
 	}
-	for i, attr := range attrs {
-		if attr != bb.attrs[i] || types[i] != bb.typs[i] {
-			panic(fmt.Sprintf("attrs not match: %s %s", attr, bb.attrs[i]))
-		}
+	for i := range types {
 		if types[i].Oid != bb.typs[i].Oid {
 			panic(fmt.Sprintf("types not match: %s %s", types[i].String(), bb.typs[i].String()))
 		}
 	}
-	if len(bb.buffer) == 0 {
-		return batch.NewWithSchema(bb.offHeap, bb.attrs, bb.typs)
+	if len(bb.buffer) == 0 || !batchOfPool(bb.buffer[len(bb.buffer)-1], mp) {
+		return batch.NewWithTypes(bb.typs, mp)
 	}
 	bat := bb.buffer[len(bb.buffer)-1]
 	bb.buffer = bb.buffer[:len(bb.buffer)-1]
@@ -328,11 +331,11 @@ func (bb *OneSchemaBatchBuffer) FetchWithSchema(attrs []string, types []types.Ty
 	return bat
 }
 
-func (bb *OneSchemaBatchBuffer) Fetch() *batch.Batch {
+func (bb *OneSchemaBatchBuffer) Fetch(mp *mpool.MPool) *batch.Batch {
 	bb.Lock()
 	defer bb.Unlock()
-	if len(bb.buffer) == 0 {
-		return batch.NewWithSchema(bb.offHeap, bb.attrs, bb.typs)
+	if len(bb.buffer) == 0 || !batchOfPool(bb.buffer[len(bb.buffer)-1], mp) {
+		return batch.NewWithTypes(bb.typs, mp)
 	}
 	bat := bb.buffer[len(bb.buffer)-1]
 	bb.buffer = bb.buffer[:len(bb.buffer)-1]
@@ -383,269 +386,70 @@ func (bb *OneSchemaBatchBuffer) Close(mp *mpool.MPool) {
 
 // ### Shallow copy Functions
 
-func ToCNBatch(tnBat *Batch) *batch.Batch {
-	cnBat := batch.New(tnBat.Attrs)
-	for i, vec := range tnBat.Vecs {
-		cnBat.Vecs[i] = vec.GetDownstreamVector()
-	}
+func ToCNBatch(tnBat *batch.BatchWithDeletes) *batch.Batch {
+	cnBat := batch.NewWithSize(len(tnBat.Vecs))
+	copy(cnBat.Vecs, tnBat.Vecs)
 	cnBat.SetRowCount(tnBat.Length())
 	return cnBat
 }
 
-func ToTNBatch(cnBat *batch.Batch, mp *mpool.MPool) *Batch {
-	tnBat := NewEmptyBatch()
-	for i, vec := range cnBat.Vecs {
-		v := ToTNVector(vec, mp)
-		tnBat.AddVector(cnBat.Attrs[i], v)
-	}
+// ToTNBatch wraps cnBat's vectors in a TN batch.
+func ToTNBatch(cnBat *batch.Batch) *batch.BatchWithDeletes {
+	tnBat := batch.NewBatchWithDeletes(len(cnBat.Vecs))
+	tnBat.Vecs = append(tnBat.Vecs, cnBat.Vecs...)
 	return tnBat
 }
 
-func ToTNVector(v *vector.Vector, mp *mpool.MPool) Vector {
-	vec := MakeVector(*v.GetType(), mp)
-	vec.setDownstreamVector(v)
-	return vec
-}
-
+// CloneVector copies src into a vector lent by vp, or owned by mp when vp is
+// nil.
 func CloneVector(src *vector.Vector, mp *mpool.MPool, vp *VectorPool) (Vector, error) {
-	var vec Vector
 	if vp != nil {
-		vec = vp.GetVector(src.GetType())
-		mp = vp.GetMPool()
-		if err := src.CloneWindowTo(
-			vec.GetDownstreamVector(), 0, src.Length(), mp,
-		); err != nil {
-			vec.Close()
+		vec := vp.GetVector(src.GetType())
+		if err := src.CloneWindowTo(vec, 0, src.Length(), vp.GetMPool()); err != nil {
+			ReleaseVector(vec)
 			return nil, err
 		}
-	} else {
-		vec = MakeVector(*src.GetType(), mp)
-		if v, err := src.CloneWindow(0, src.Length(), mp); err != nil {
-			vec.Close()
-			return nil, err
-		} else {
-			vec.setDownstreamVector(v)
-		}
+		return vec, nil
 	}
-	return vec, nil
+	return src.CloneWindow(0, src.Length(), mp)
 }
 
 // ### Get Functions
 
-// getNonNullValue Please don't merge it with GetValue(). Used in Vector for getting NonNullValue.
+// getNonNullValue returns row row of col as a value, without copying a
+// varlena value and without looking at its NULL bit. Please don't merge it
+// with GetValue(): Vector uses it for getting a non-null value.
 func getNonNullValue(col *vector.Vector, row uint32) any {
-
-	switch col.GetType().Oid {
-	case types.T_bool:
-		return vector.GetFixedAtNoTypeCheck[bool](col, int(row))
-	case types.T_bit:
-		return vector.GetFixedAtNoTypeCheck[uint64](col, int(row))
-	case types.T_int8:
-		return vector.GetFixedAtNoTypeCheck[int8](col, int(row))
-	case types.T_int16:
-		return vector.GetFixedAtNoTypeCheck[int16](col, int(row))
-	case types.T_int32:
-		return vector.GetFixedAtNoTypeCheck[int32](col, int(row))
-	case types.T_int64:
-		return vector.GetFixedAtNoTypeCheck[int64](col, int(row))
-	case types.T_uint8:
-		return vector.GetFixedAtNoTypeCheck[uint8](col, int(row))
-	case types.T_uint16:
-		return vector.GetFixedAtNoTypeCheck[uint16](col, int(row))
-	case types.T_uint32:
-		return vector.GetFixedAtNoTypeCheck[uint32](col, int(row))
-	case types.T_uint64:
-		return vector.GetFixedAtNoTypeCheck[uint64](col, int(row))
-	case types.T_decimal64:
-		return vector.GetFixedAtNoTypeCheck[types.Decimal64](col, int(row))
-	case types.T_decimal128:
-		return vector.GetFixedAtNoTypeCheck[types.Decimal128](col, int(row))
-	case types.T_uuid:
-		return vector.GetFixedAtNoTypeCheck[types.Uuid](col, int(row))
-	case types.T_float32:
-		return vector.GetFixedAtNoTypeCheck[float32](col, int(row))
-	case types.T_float64:
-		return vector.GetFixedAtNoTypeCheck[float64](col, int(row))
-	case types.T_date:
-		return vector.GetFixedAtNoTypeCheck[types.Date](col, int(row))
-	case types.T_time:
-		return vector.GetFixedAtNoTypeCheck[types.Time](col, int(row))
-	case types.T_datetime:
-		return vector.GetFixedAtNoTypeCheck[types.Datetime](col, int(row))
-	case types.T_timestamp:
-		return vector.GetFixedAtNoTypeCheck[types.Timestamp](col, int(row))
-	case types.T_enum:
-		return vector.GetFixedAtNoTypeCheck[types.Enum](col, int(row))
-	case types.T_year:
-		return vector.GetFixedAtNoTypeCheck[types.MoYear](col, int(row))
-	case types.T_TS:
-		return vector.GetFixedAtNoTypeCheck[types.TS](col, int(row))
-	case types.T_Rowid:
-		return vector.GetFixedAtNoTypeCheck[types.Rowid](col, int(row))
-	case types.T_Blockid:
-		return vector.GetFixedAtNoTypeCheck[types.Blockid](col, int(row))
-	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary, types.T_json, types.T_blob, types.T_text,
-		types.T_array_float32, types.T_array_float64,
-		types.T_array_bf16, types.T_array_float16, types.T_array_int8, types.T_array_uint8, types.T_datalink:
-		return col.GetBytesAt(int(row))
-	default:
-		//return vector.ErrVecTypeNotSupport
+	if !vector.SupportsAny(col.GetType().Oid) {
 		panic(any("No Support"))
 	}
+	return vector.GetAny(col, int(row), false)
 }
 
 // ### Update Function
 
-func GenericUpdateFixedValue[T types.FixedSizeT](
-	vec *vector.Vector, row uint32, v any, isNull bool, _ *mpool.MPool,
-) {
-	if isNull {
-		nulls.Add(vec.GetNulls(), uint64(row))
-	} else {
-		err := vector.SetFixedAtNoTypeCheck(vec, int(row), v.(T))
-		if err != nil {
-			panic(err)
-		}
-		if vec.GetNulls().Contains(uint64(row)) {
-			vec.GetNulls().Unset(uint64(row))
-		}
-	}
-}
-
-func GenericUpdateBytes(
-	vec *vector.Vector, row uint32, v any, isNull bool, mp *mpool.MPool,
-) {
-	if isNull {
-		nulls.Add(vec.GetNulls(), uint64(row))
-	} else {
-		err := vector.SetBytesAt(vec, int(row), v.([]byte), mp)
-		if err != nil {
-			panic(err)
-		}
-		if vec.GetNulls().Contains(uint64(row)) {
-			vec.GetNulls().Unset(uint64(row))
-		}
-	}
-}
-
+// UpdateValue sets row to val, or to NULL. It panics on a const or read-only
+// vector.
 func UpdateValue(col *vector.Vector, row uint32, val any, isNull bool, mp *mpool.MPool) {
-	switch col.GetType().Oid {
-	case types.T_bool:
-		GenericUpdateFixedValue[bool](col, row, val, isNull, mp)
-	case types.T_bit:
-		GenericUpdateFixedValue[uint64](col, row, val, isNull, mp)
-	case types.T_int8:
-		GenericUpdateFixedValue[int8](col, row, val, isNull, mp)
-	case types.T_int16:
-		GenericUpdateFixedValue[int16](col, row, val, isNull, mp)
-	case types.T_int32:
-		GenericUpdateFixedValue[int32](col, row, val, isNull, mp)
-	case types.T_int64:
-		GenericUpdateFixedValue[int64](col, row, val, isNull, mp)
-	case types.T_uint8:
-		GenericUpdateFixedValue[uint8](col, row, val, isNull, mp)
-	case types.T_uint16:
-		GenericUpdateFixedValue[uint16](col, row, val, isNull, mp)
-	case types.T_uint32:
-		GenericUpdateFixedValue[uint32](col, row, val, isNull, mp)
-	case types.T_uint64:
-		GenericUpdateFixedValue[uint64](col, row, val, isNull, mp)
-	case types.T_decimal64:
-		GenericUpdateFixedValue[types.Decimal64](col, row, val, isNull, mp)
-	case types.T_decimal128:
-		GenericUpdateFixedValue[types.Decimal128](col, row, val, isNull, mp)
-	case types.T_float32:
-		GenericUpdateFixedValue[float32](col, row, val, isNull, mp)
-	case types.T_float64:
-		GenericUpdateFixedValue[float64](col, row, val, isNull, mp)
-	case types.T_date:
-		GenericUpdateFixedValue[types.Date](col, row, val, isNull, mp)
-	case types.T_time:
-		GenericUpdateFixedValue[types.Time](col, row, val, isNull, mp)
-	case types.T_datetime:
-		GenericUpdateFixedValue[types.Datetime](col, row, val, isNull, mp)
-	case types.T_timestamp:
-		GenericUpdateFixedValue[types.Timestamp](col, row, val, isNull, mp)
-	case types.T_enum:
-		GenericUpdateFixedValue[types.Enum](col, row, val, isNull, mp)
-	case types.T_uuid:
-		GenericUpdateFixedValue[types.Uuid](col, row, val, isNull, mp)
-	case types.T_TS:
-		GenericUpdateFixedValue[types.TS](col, row, val, isNull, mp)
-	case types.T_Rowid:
-		GenericUpdateFixedValue[types.Rowid](col, row, val, isNull, mp)
-	case types.T_Blockid:
-		GenericUpdateFixedValue[types.Blockid](col, row, val, isNull, mp)
-	case types.T_varchar, types.T_char, types.T_json,
-		types.T_binary, types.T_varbinary, types.T_blob, types.T_text,
-		types.T_array_float32, types.T_array_float64,
-		types.T_array_bf16, types.T_array_float16, types.T_array_int8, types.T_array_uint8, types.T_datalink:
-		GenericUpdateBytes(col, row, val, isNull, mp)
-	default:
+	if col.IsConst() {
+		panic(moerr.NewInternalErrorNoCtx("update to const vector"))
+	}
+	if !vector.SupportsAny(col.GetType().Oid) {
 		panic(moerr.NewInternalErrorNoCtxf("%v not supported", col.GetType()))
 	}
+	if isNull {
+		col.SetNull(uint64(row))
+		return
+	}
+	if err := vector.SetAny(col, int(row), val, mp); err != nil {
+		panic(err)
+	}
+	if col.GetNulls().Contains(uint64(row)) {
+		col.UnsetNull(uint64(row))
+	}
 }
 
-// ### Only used in testcases
-
-func SplitBatch(bat *batch.Batch, cnt int) []*batch.Batch {
-	if cnt == 1 {
-		return []*batch.Batch{bat}
-	}
-	length := bat.Vecs[0].Length()
-	rows := length / cnt
-	if length%cnt == 0 {
-		bats := make([]*batch.Batch, 0, cnt)
-		for i := 0; i < cnt; i++ {
-			newBat := batch.New(bat.Attrs)
-			for j := 0; j < len(bat.Vecs); j++ {
-				window, _ := bat.Vecs[j].CloneWindow(i*rows, (i+1)*rows, nil)
-				newBat.Vecs[j] = window
-			}
-			bats = append(bats, newBat)
-		}
-		return bats
-	}
-	rowArray := make([]int, 0)
-	if length/cnt == 0 {
-		for i := 0; i < length; i++ {
-			rowArray = append(rowArray, 1)
-		}
-	} else {
-		left := length
-		for i := 0; i < cnt; i++ {
-			if left >= rows && i < cnt-1 {
-				rowArray = append(rowArray, rows)
-			} else {
-				rowArray = append(rowArray, left)
-			}
-			left -= rows
-		}
-	}
-	start := 0
-	bats := make([]*batch.Batch, 0, cnt)
-	for _, row := range rowArray {
-		newBat := batch.New(bat.Attrs)
-		for j := 0; j < len(bat.Vecs); j++ {
-			window, _ := bat.Vecs[j].CloneWindow(start, start+row, nil)
-			newBat.Vecs[j] = window
-		}
-		start += row
-		bats = append(bats, newBat)
-	}
-	return bats
-}
-
-func NewNonNullBatchWithSharedMemory(b *batch.Batch, mp *mpool.MPool) *Batch {
-	bat := NewBatch()
-	for i, attr := range b.Attrs {
-		v := ToTNVector(b.Vecs[i], mp)
-		bat.AddVector(attr, v)
-	}
-	return bat
-}
-
-func ForeachVector(vec Vector, op any, sel *nulls.Bitmap) (err error) {
+func ForeachVector(vec Vector, op any, sel *nulls.Nulls) (err error) {
 	return ForeachVectorWindow(vec, 0, vec.Length(), op, nil, sel)
 }
 
@@ -654,10 +458,10 @@ func ForeachVectorWindow(
 	start, length int,
 	op1 any,
 	op2 ItOp,
-	sel *nulls.Bitmap,
+	sel *nulls.Nulls,
 ) (err error) {
 	typ := vec.GetType()
-	col := vec.GetDownstreamVector()
+	col := vec
 	if typ.IsVarlen() {
 		var op func([]byte, bool, int) error
 		if op1 != nil {
@@ -672,6 +476,7 @@ func ForeachVectorWindow(
 			op2,
 			sel)
 	}
+	// typeswitch:partial low-precision floats cannot be primary keys; callers iterate keys, row ids or object stats
 	switch typ.Oid {
 	case types.T_bool:
 		var op func(bool, bool, int) error
@@ -994,7 +799,7 @@ func ForeachWindowBytes(
 	vec *vector.Vector,
 	start, length int,
 	op ItOpT[[]byte],
-	sels *nulls.Bitmap,
+	sels *nulls.Nulls,
 ) (err error) {
 	typ := vec.GetType()
 	if typ.IsVarlen() {
@@ -1034,7 +839,7 @@ func ForeachWindowFixed[T any](
 	reverse bool,
 	op ItOpT[T],
 	opAny ItOp,
-	sels *nulls.Bitmap,
+	sels *nulls.Nulls,
 ) (err error) {
 	if vec.IsConst() {
 		var v T
@@ -1165,7 +970,7 @@ func ForeachWindowVarlen(
 	reverse bool,
 	op ItOpT[[]byte],
 	opAny ItOp,
-	sels *nulls.Bitmap,
+	sels *nulls.Nulls,
 ) (err error) {
 	if vec.IsConst() {
 		var v []byte
@@ -1283,6 +1088,7 @@ func MakeForeachVectorOp(t types.T, overloads map[types.T]any, args ...any) any 
 		overload := overloads[t].(func(...any) func([]byte, bool, int) error)
 		return overload(args...)
 	}
+	// typeswitch:partial low-precision floats cannot be primary keys; callers iterate keys, row ids or object stats
 	switch t {
 	case types.T_bool:
 		overload := overloads[t].(func(...any) func(bool, bool, int) error)
@@ -1360,6 +1166,7 @@ func MakeForeachVectorOp(t types.T, overloads map[types.T]any, args ...any) any 
 func DedupSortedBatches(
 	uniqueIdx int,
 	batches []*batch.Batch,
+	mp *mpool.MPool,
 ) error {
 	if len(batches) == 0 {
 		return nil
@@ -1367,45 +1174,56 @@ func DedupSortedBatches(
 	var (
 		curr, last []byte
 	)
-	var sels []int64
+	var dups bitmap.Bitmap
+	dups.Init(mp)
+	defer dups.Free()
 	for i := 0; i < len(batches); i++ {
 		uniqueKey := batches[i].Vecs[uniqueIdx]
+		if err := dups.InitWithSize(int64(uniqueKey.Length()), mp); err != nil {
+			return err
+		}
 		for j := 0; j < uniqueKey.Length(); j++ {
 			if i == 0 && j == 0 {
 				last = uniqueKey.GetRawBytesAt(j)
 			} else {
 				curr = uniqueKey.GetRawBytesAt(j)
 				if bytes.Equal(curr, last) {
-					sels = append(sels, int64(j))
+					dups.Add(uint64(j))
 				} else {
 					last = curr
 				}
 			}
 		}
-		if len(sels) > 0 {
-			batches[i].Shrink(sels, true)
-			sels = sels[:0]
+		if !dups.IsEmpty() {
+			if err := batches[i].ShrinkByMask(&dups, true, 0, mp); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
 }
 
-func VectorsCopyToBatch(
-	vecs Vectors,
+// CopyBatch replaces the rows of outputBat with those of src.
+func CopyBatch(
+	src *batch.Batch,
 	outputBat *batch.Batch,
 	mp *mpool.MPool,
 ) (err error) {
-	if len(vecs) == 0 {
+	if len(src.Vecs) == 0 {
 		return
 	}
-	for i, vec := range vecs {
+	for i, vec := range src.Vecs {
+		if outputBat.Vecs[i] != nil && outputBat.Vecs[i].IsReadOnly() {
+			outputBat.Vecs[i].Free(nil)
+			outputBat.Vecs[i] = nil
+		}
 		if outputBat.Vecs[i] == nil {
-			outputBat.Vecs[i] = vector.NewVec(*vec.GetType())
+			outputBat.Vecs[i] = vector.NewVec(*vec.GetType(), mp)
 		} else {
 			outputBat.Vecs[i].ResetWithNewType(vec.GetType())
 		}
 		if err = outputBat.Vecs[i].UnionBatch(
-			&vec,
+			vec,
 			0,
 			vec.Length(),
 			nil,
@@ -1416,4 +1234,15 @@ func VectorsCopyToBatch(
 	}
 	outputBat.SetRowCount(outputBat.Vecs[0].Length())
 	return
+}
+
+// batchOfPool reports whether every vector of bat belongs to mp, so bat can
+// be handed to a caller that allocates through mp.
+func batchOfPool(bat *batch.Batch, mp *mpool.MPool) bool {
+	for _, vec := range bat.Vecs {
+		if vec != nil && vec.MPool() != mp {
+			return false
+		}
+	}
+	return true
 }

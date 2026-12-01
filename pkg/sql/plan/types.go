@@ -232,9 +232,14 @@ type CompilerContext interface {
 	// check if database exist
 	DatabaseExists(name string, snapshot *Snapshot) bool
 	// get table definition by database/schema
-	Resolve(schemaName string, tableName string, snapshot *Snapshot) (*ObjectRef, *TableDef, error)
+	Resolve(schemaName string, tableName string, snapshot *Snapshot, resolution *TableResolution) (*ObjectRef, *TableDef, error)
+	// ResolveWithoutTemporaryAlias skips session aliases for standalone RENAME TABLE.
+	// It retains catalog visibility, temporary ownership and access checks.
+	ResolveWithoutTemporaryAlias(schemaName string, tableName string, snapshot *Snapshot, resolution *TableResolution) (*ObjectRef, *TableDef, error)
 	// get index table definition by an ObjectRef, will skip unnecessary subscription check
-	ResolveIndexTableByRef(ref *ObjectRef, tblName string, snapshot *Snapshot) (*ObjectRef, *TableDef, error)
+	ResolveIndexTableByRef(ref *ObjectRef, tblName string, snapshot *Snapshot, resolution *TableResolution) (*ObjectRef, *TableDef, error)
+	// Revalidate borrowed ordinary results after synchronous planning/reentry.
+	BorrowedTableStillCurrent(*process.Process, *BorrowedTable) bool
 	// get table definition by table id
 	ResolveById(tableId uint64, snapshot *Snapshot) (*ObjectRef, *TableDef, error)
 	// get the value of variable
@@ -361,9 +366,10 @@ type Rule interface {
 
 // BaseOptimizer is base optimizer, capable of handling only a few simple rules
 type BaseOptimizer struct {
-	qry   *Query
-	rules []Rule
-	ctx   CompilerContext
+	skipLocalDomains bool
+	qry              *Query
+	rules            []Rule
+	ctx              CompilerContext
 }
 
 type ViewData struct {
@@ -375,22 +381,51 @@ type ViewData struct {
 	SecurityType        string           `json:"security_type,omitempty"`
 	LowerCaseTableNames *int64           `json:"lower_case_table_names,omitempty"`
 	Dependencies        []ViewDependency `json:"dependencies,omitempty"`
+	// Views without this marker retain the released POW error behavior.
+	PowerNullOnNonFinite bool `json:"power_null_on_non_finite,omitempty"`
 	// RequiredProtocolVersion records the minimum protocol needed to bind the
 	// persisted view expression on a local CN. It is a defense-in-depth marker;
 	// cluster admission remains the authoritative old-CN re-entry fence.
 	RequiredProtocolVersion *int64 `json:"required_protocol_version,omitempty"`
 }
 
+// updateTargetScope borrows the existing target-side binding while UPDATE FROM
+// temporarily joins its separate read sources. It is local to one bindUpdate call.
+type updateTargetScope struct {
+	join    *tree.JoinTableExpr
+	context *BindContext
+}
+
 type QueryBuilder struct {
-	correlationRouteNodes map[int32]bool
-	dependentRelations    map[int32]bool
-	preparedBindingProof  *bool
+	dmlRewriteTargets map[*tree.TableName]*dmlTargetRewrite
+	dmlRewriteFilters map[int32]struct{}
+	// mixedDomainCoalesce is set when the statement binds a binary-typed
+	// COALESCE that can return a text value; see coalesce_text_domain.go.
+	mixedDomainCoalesce bool
+
+	updateTargetScope *updateTargetScope
+
+	// DELETE owns these generated scan identities. Optimizer consumers must
+	// revalidate the binding and table after join rewrites.
+	deleteIndexScanTables    map[int32]deleteIndexScan
+	equalityRowBounds        map[*plan.Expr]float64
+	planningInput            *PlanningInput
+	scanBorrows              []scanBorrow
+	borrowResolutionDisabled bool
+	originalIndexScan        originalIndexScan
+	integerPrecision         *integerPrecisionBuilder
+	correlationRouteNodes    map[int32]bool
+	dependentRelations       map[int32]bool
+	preparedBindingProof     *bool
 	// Deep existential regions are owned by a SQL block, never by a partially
 	// constructed node. The registry stays nil on the ordinary flattening path.
 	nextExistentialBlock    uint64
 	pendingExistentials     map[uint64]*pendingExistential
 	hadPendingExistentials  bool
 	existentialGateProjects map[int32]struct{}
+	// DML projects that must export physical columns for downstream consumers,
+	// including lock keys across CHECK/FK barriers and conflict-action slots.
+	materializedDMLProjects map[int32]struct{}
 
 	qry     *plan.Query
 	compCtx CompilerContext
@@ -426,22 +461,28 @@ type QueryBuilder struct {
 	// Synthetic scalar reaggregations preserve earlier scalar outputs as
 	// grouping keys. Each alias keeps its original column identity through
 	// final column pruning without changing the executable plan format.
-	scalarReaggAliases      map[int32][]scalarReaggAlias
-	headingProvenanceByNode map[int32]headingProvenanceMap
-	windowValidationScans   []*plan.Node
-	nameByColRef            map[[2]int32]string
-	protectedScans          map[int32]int
-	updateTargetScans       map[int32]struct{}
-	projectSpecialGuards    map[int32]*specialIndexGuard
+	scalarReaggAliases             map[int32][]scalarReaggAlias
+	headingProvenanceByNode        map[int32]headingProvenanceMap
+	validationPrivilegeCarriers    []*plan.Node
+	validationPrivilegeCarrierKeys map[string]struct{}
+	nameByColRef                   map[[2]int32]string
+	protectedScans                 map[int32]int
+	updateTargetScans              map[int32]struct{}
+	projectSpecialGuards           map[int32]*specialIndexGuard
 	// projectAnchoredSorts holds Top-K SORT node ids that a PROJECT directly above them
 	// will anchor the vector rewrite on. applyIndices walks children first, so without
 	// this the SORT-anchored entry point would claim the classic
 	// PROJECT -> SORT -> SCAN shape before the project ever ran, losing the project's
 	// column information and with it the index-only scan.
-	projectAnchoredSorts        map[int32]struct{}
-	setBitmapByDisplayNode      map[[2]int32]int32
-	indexHintsByScan            map[int32]*indexHintSet
-	indexHintOwnerByNode        map[int32]int32
+	projectAnchoredSorts   map[int32]struct{}
+	setBitmapByDisplayNode map[[2]int32]int32
+	indexHintsByScan       map[int32]*indexHintSet
+	indexHintOwnerByNode   map[int32]int32
+	// normalizedForcedJoins records INNER joins whose forced table was moved
+	// from build to probe before physical distribution planning. The marker is
+	// statement-local so applyIndicesForJoins can retain generic hint fallback
+	// only for joins whose orientation this rewrite changed.
+	normalizedForcedJoins       map[int32]struct{}
 	preserveSinkProjection      map[int32]struct{}
 	preserveLockProjection      map[int32]struct{}
 	preserveFilterProjection    map[int32]struct{}
@@ -475,6 +516,10 @@ type QueryBuilder struct {
 	// carries the final physical decision after shuffle planning.
 	distinctKeyShuffleCols map[*plan.Node]int32
 
+	// base-table joins built by the fulltext rewrite whose driving search an outer score
+	// sort may bound like the implicit LIMIT, keyed by join node id.
+	fulltextBoundableJoins map[int32]fulltextBoundableJoin
+
 	// ftJoinServed records the MATCHes rewritten while applyIndices walked a JOIN's children,
 	// paired with the fulltext node producing each score. applyIndices recurses children
 	// first, so those scans already exist when the PROJECT above the join is visited -- but
@@ -494,12 +539,29 @@ type QueryBuilder struct {
 	// synthetic bindings must not make arbitrary carried estimates authoritative.
 	syntheticNDVCols map[[2]int32]struct{}
 
-	nextBindTag      int32
-	nextMsgTag       int32
-	nextSQLUdfCallID uint64
+	nextBindTag                 int32
+	nextMsgTag                  int32
+	nextSQLUdfCallID            uint64
+	udfResolutionCount          uint64
+	udfExpansionDepth           uint32
+	zeroScalarRewriteGeneration uint64
+	zeroScalarArgumentWrappers  []int32
+	// Tracks discarded scalar sources even when their carrier was deduplicated.
+	zeroScalarRetentionGeneration uint64
+	// Tracks special checks in isolated validation builders nested in a scalar.
+	zeroScalarValidationSpecialGeneration uint64
+	zeroScalarPrograms                    map[uint32]struct{}
+	zeroScalarPolicy                      zeroScalarPolicy
+	zeroScalarRequiredLiveNodes           map[int32]zeroScalarLiveRequirement
+	hasZeroScalarSourceCandidate          bool
 	// Negative AuxIds identify memoized expression sources across every bind
 	// context that can contribute expressions to this query.
 	nextVolatileExprMemoID int32
+	// nextRoutineCallID gives every typed routine expression a plan-local
+	// callsite identity. It is deliberately separate from the SQL body
+	// substitution counter: lowering must not make a callsite depend on the
+	// number of generated parameter markers.
+	nextRoutineCallID uint64
 
 	isPrepareStatement     bool
 	mysqlCompatible        bool
@@ -509,12 +571,22 @@ type QueryBuilder struct {
 	// window, PREPARE) reads the same decision.
 	boolSumAvgCompat      bool
 	noUnsignedSubtraction bool
+	// matrixOneNativeMode is the statement's D11 MatrixOneNativeMode
+	// decision, resolved once by the same single resolver the BindContext and
+	// DDL expression carriers use. It is stored as the native-mode flag by
+	// itself (false by zero value) so literal QueryBuilder constructions -
+	// the stats re-planner - keep the MySQL-compatible default; GetContext
+	// attaches the resulting boolean-contracts scalar so builder-scoped DML
+	// assignment casts and projected rewrites bind with the statement's
+	// actual mode instead of the absent-scalar default.
+	matrixOneNativeMode   bool
 	divPrecisionIncrement int32
 	isForUpdate           bool // if it's a query plan for update
 	isRestore             bool
 	isRestoreByTs         bool
 	skipStats             bool
 	isInsertIgnore        bool             // INSERT IGNORE: over-length CHAR/VARCHAR writes are truncated instead of rejected
+	isODKU                bool             // INSERT ... ON DUPLICATE KEY UPDATE: retain action provenance
 	deleteNode            map[uint64]int32 //delete node in this query. key is tableId, value is the nodeId of sinkScan node in the delete plan
 
 	// Ordinary LOAD validates real primary keys while retaining the bulk-write plan.
@@ -564,6 +636,9 @@ type QueryBuilder struct {
 	// common input can be shared after CTE reuse has established any nested
 	// producer boundaries.
 	groupingSetCandidates []groupingSetCandidate
+	// groupingFlags records each aggregate group tag's active GROUP BY keys,
+	// for foldGroupingFunctions.
+	groupingFlags map[int32][]bool
 	// splitGroupingSetCoarseAggs marks the large coarser half of a direct
 	// ROLLUP split. Keep its partial aggregation local: shuffling a key that
 	// the coarser sets roll up creates a hot owner for those sets.
@@ -611,6 +686,12 @@ type QueryBuilder struct {
 	irregularMaintObjRef                  *plan.ObjectRef
 	irregularMaintSkipInsert              bool
 	irregularUpdateMaints                 []irregularUpdateMaintenance
+	// These exact filters are attached before late DML shuffle/placement passes.
+	// Finalize their delivery after those passes have made the physical decision.
+	irregularDeleteRuntimeFilters []irregularDeleteRuntimeFilter
+	// queryCreated is set once createQuery has run. Irregular-index
+	// maintenance planned before it is queued for finishIrregularIndexMaintenance.
+	queryCreated bool
 
 	// DML RETURNING consumes an attempt-local row image from a dedicated sink.
 	// The mutation plan and the returning projection use independent SINK_SCAN
@@ -619,13 +700,13 @@ type QueryBuilder struct {
 	// returningFilterPos identifies an optional semantic eligibility selector in
 	// the materialized row image. It filters only the RETURNING reader; mutation
 	// readers continue to consume implicit FK action rows.
-	returningFilterPos int32
-	returningRequested bool
-	returningTableDef  *plan.TableDef
-	returningObjRef    *plan.ObjectRef
-	returningTableName string
-	returningAlias     string
-	returningColPos    map[string]int32
+	returningFilterPos         int32
+	returningRequested         bool
+	bindingReturningProjection bool
+	returningTableDef          *plan.TableDef
+	returningTableName         string
+	returningAlias             string
+	returningColPos            map[string]int32
 	// updateParentActionStack bounds recursive ON UPDATE actions by the active
 	// physical-table path. Acyclic multi-layer cascades recurse normally; a
 	// cycle is rejected before any mutation step is appended.
@@ -653,6 +734,16 @@ type QueryBuilder struct {
 	// semantics.
 	cteRefs []*CTERef
 
+	// Required CTE identity belongs to this builder, including validation-only builders.
+	boundCTEs        map[*CTERef]map[*BindContext]*boundCTE
+	semanticCTESinks map[int32]*boundCTE
+	// Finalize after the complete statement binds, before optimizer rewrites.
+	cteIdentityFinalized bool
+	// Completed stable CTE roots, valid only until the next binding rewrite.
+	stableCTERoots           map[int32]bool
+	cteRecursiveBindingDepth int
+	recursiveCTEOwners       map[int32]*CTERef
+
 	// cteSinkNodes owns shared CTE publication schemas. Unlike other users of
 	// CTESinkOption, all of their readers register for positional column remapping.
 	cteSinkNodes map[int32]struct{}
@@ -673,10 +764,10 @@ type irregularUpdateMaintenance struct {
 	valueChangedSourceSteps map[string]int32
 	tableDef                *plan.TableDef
 	objRef                  *plan.ObjectRef
+	skipInsert              bool
 }
 
 type OptimizerHints struct {
-	vectorLocalDOP             int
 	pushDownLimitToScan        int
 	pushDownTopThroughLeftJoin int
 	pushDownSemiAntiJoins      int
@@ -702,17 +793,23 @@ type OptimizerHints struct {
 	printShuffle               int
 	skipDedup                  int
 	outerAntiPlanning          int
+	// rollupSort: 1 forces the sort rollup path, 2 forces the legacy hash/
+	// grouping-set path, and 0 selects using the ROLLUP cost model.
+	rollupSort int
 }
 
 type CTERef struct {
-	isRecursive    bool
-	ast            *tree.CTE
-	maskedCTEs     map[string]bool
-	snapshot       *Snapshot
-	declarationCtx *BindContext
-	occurrences    []cteOccurrence
-	hasNestedRef   bool
-	hasNestedUse   bool
+	// The declaration flag survives classification of a nonrecursive member.
+	declaredRecursive bool
+	isRecursive       bool
+	ast               *tree.CTE
+	blockByName       map[string]*CTERef
+	position          int
+	snapshot          *Snapshot
+	declarationCtx    *BindContext
+	occurrences       []cteOccurrence
+	hasNestedRef      bool
+	hasNestedUse      bool
 }
 
 type cteOccurrence struct {
@@ -733,12 +830,13 @@ type CteBindState struct {
 }
 
 func (state CteBindState) masked(name string) bool {
-	if state.cte == nil {
-		return false
-	} else {
-		_, ok := state.cte.maskedCTEs[name]
-		return ok
+	if ref := state.cte; ref != nil {
+		// Only later declarations from the active member's own WITH block
+		// mask this name, even while binding a nested block.
+		peer := ref.blockByName[name]
+		return peer != nil && peer.position > ref.position
 	}
+	return false
 }
 
 const (
@@ -852,8 +950,23 @@ type orderResolutionMetadata struct {
 }
 
 type BindContext struct {
-	existentialBlock     uint64
-	subqueryNestingDepth uint32
+	builder *QueryBuilder
+	// Internal UPDATE/DELETE target projections need the persisted value for
+	// old secondary-index keys. The user predicate in the same SELECT still
+	// observes the session's virtual-column value.
+	physicalGeneratedRefs    map[*tree.UnresolvedName]struct{}
+	physicalMySQLSpecialRefs map[*tree.UnresolvedName]struct{}
+	// Only the generated write projection can address policy-pruned columns.
+	dmlPhysicalRefs map[*tree.UnresolvedName]struct{}
+	// Tags whose rows can be NULL-extended by a join in this query block.
+	nullExtendedTags map[int32]bool
+	// The grouping/window rewrite owns this exact generated source. Neither
+	// field is inherited by NewBindContext: genuine SQL boundaries stay real.
+	integerPrecisionGeneratedSource     *tree.Select
+	integerPrecisionTransparentBoundary bool
+	integerPrecision                    *integerPrecisionBuilder
+	existentialBlock                    uint64
+	subqueryNestingDepth                uint32
 
 	binder Binder
 
@@ -882,6 +995,29 @@ type BindContext struct {
 	// raw ENUM/SET sidecar in the query block's PROJECT. It is populated only
 	// for row-preserving View ORDER BY boundaries.
 	mysqlSpecialRawProjectPositions map[int32]int32
+	// mysqlSpecialGroupStorageSlots maps a visible GROUP BY slot whose group
+	// expression is an ENUM/SET display call to a hidden storage-identity group
+	// slot appended beside it. Grouping on (display, storage) gives the group
+	// key MySQL's ordinal/bitmask identity for declarations whose zero sentinel
+	// and a valid member display identically as text (an empty label member),
+	// and boolean-truth consumers above the GROUP BY read the hidden slot so
+	// stored truth, never display text, decides the outcome. Planner-local only.
+	mysqlSpecialGroupStorageSlots map[int32]int32
+
+	// mysqlConditionalBooleanContracts resolves the statement's compatibility
+	// scalar from the session flag (MatrixOneNativeMode) once per root context:
+	// true binds IF/CASE conditions and every boolean context with the MySQL
+	// storage-truth / in-domain JSON conditional semantics; false keeps the
+	// exact pre-contract behavior (D11 two-carrier design, one scalar carried
+	// on BindContext for the SELECT path and attached to contexts from
+	// ddlExpressionContext for the standalone DDL binders). Children inherit
+	// it; the hidden grouping sibling exists only when it is true.
+	// mysqlConditionalBooleanContractsValid marks that a root context (or a
+	// context with a resolved ancestor) resolved the session's decision - an
+	// unsettled value never gates behavior, because the default session is
+	// MySQL-compatible.
+	mysqlConditionalBooleanContracts      bool
+	mysqlConditionalBooleanContractsValid bool
 
 	//cteByName saves all cte definitions in the current stmt
 	cteByName map[string]*CTERef
@@ -910,6 +1046,9 @@ type BindContext struct {
 	hasSingleRow              bool
 	isGroupingSet             bool
 	groupingFuncAllowed       bool
+	// sortRollup is set only for the single-query-block ROLLUP fast path. The
+	// normal grouping-set rewrite remains available for all other forms.
+	sortRollup bool
 
 	//cteName denotes the alias of this BindContext.
 	//it may be from view name, cte name or subquery name
@@ -1006,6 +1145,9 @@ type BindContext struct {
 	projectColByAst map[string]int32
 
 	projectByAst []SelectField
+	// sampledProjectFields means the visible fields came from a grouping
+	// branch whose SAMPLE executor can rearrange the physical slots.
+	sampledProjectFields bool
 	// projectSemanticKeys is populated only when preserveOrderSemanticKeys is
 	// set, keeping the ordinary-query projection path allocation-free.
 	projectSemanticKeys []string
@@ -1037,6 +1179,10 @@ type BindContext struct {
 	// names for its $n parameters; resolving those markers from a child query
 	// block turns the argument's column references into correlated references.
 	sqlUdfArgs map[string]*plan.Expr
+	// zeroScalarRootSourceSafe is set only after the original AST and the
+	// complete binding pass prove the narrow LIMIT 0 source has no hidden
+	// dependency or UDF expansion.
+	zeroScalarRootSourceSafe bool
 
 	// for join tables
 	bindingTree *BindingTreeNode
@@ -1084,14 +1230,16 @@ type BindContext struct {
 // source expression's nullability.
 func (bc *BindContext) groupOutputType(groupPos int32) Type {
 	typ := bc.groups[groupPos].Typ
-	if groupPos >= 0 && int(groupPos) < len(bc.groupingFlag) && !bc.groupingFlag[groupPos] {
+	if bc.sortRollup ||
+		(groupPos >= 0 && int(groupPos) < len(bc.groupingFlag) && !bc.groupingFlag[groupPos]) {
 		typ.NotNullable = false
 	}
 	return typ
 }
 
-func groupingFlagOutputType(typ Type, groupingFlag []bool, groupPos int32) Type {
-	if groupPos >= 0 && int(groupPos) < len(groupingFlag) && !groupingFlag[groupPos] {
+func groupingFlagOutputType(typ Type, groupingFlag []bool, groupPos int32, sortRollup bool) Type {
+	if sortRollup ||
+		(groupPos >= 0 && int(groupPos) < len(groupingFlag) && !groupingFlag[groupPos]) {
 		typ.NotNullable = false
 	}
 	return typ
@@ -1165,6 +1313,13 @@ type baseBinder struct {
 	// resolves that literal.  Some functions, such as INET_NTOA, have a
 	// string-valued result but still preserve native numeric input overloads.
 	suppressDefaultValueBindType bool
+	// binaryLiteralUnderExplicitTextCast marks the source subtree of the
+	// innermost user-written explicit CAST when that cast targets
+	// non-binary-charset char/varchar/text. In that scope only hex/bit
+	// literals skip the destination-column pre-coercion so the explicit
+	// cast's own binary-to-text contract (invalid UTF-8 -> NULL + Warning
+	// 1300) can apply. See numValDefaultBindType.
+	binaryLiteralUnderExplicitTextCast bool
 	// inetNtoaNumericLiteralContext preserves HEX/BIT literal provenance until
 	// INET_NTOA can select its numeric overload.  Those literals are otherwise
 	// materialized as binary strings by the generic literal binder.
@@ -1220,10 +1375,16 @@ type OndupUpdateBinder struct {
 type TableBinder struct {
 	baseBinder
 	allowSubquery bool
+	// joinOn marks the binder that resolves a JOIN ON predicate: there, an
+	// unresolved table qualifier is out of clause scope, and the failure is
+	// classified per MySQL as an unknown on-clause column instead of a
+	// Postgres-style missing FROM entry.
+	joinOn bool
 }
 
 type WhereBinder struct {
 	baseBinder
+	preparedSetSubqueries map[*tree.Subquery][]int32
 }
 
 type GroupBinder struct {
@@ -1290,15 +1451,23 @@ const (
 )
 
 type Binding struct {
-	tag     int32
-	nodeId  int32
-	db      string
-	table   string
-	tableID uint64
+	tag    int32
+	nodeId int32
+	// A sequential UPDATE binds RHS expressions against a projection of the
+	// current row. Its generated columns still use the base table expression.
+	virtualTimestampTable  *plan.TableDef
+	virtualTimestampClass  []uint8
+	virtualTimestampStaged bool
+	db                     string
+	table                  string
+	tableID                uint64
+	caseInsensitiveTable   bool // unaliased relation in a case-insensitive system schema
 	// lower case: used for binding/lookup
 	cols []string
 	// original case: only for SELECT * display, must be same length as cols (or empty)
 	originCols []string
+	// Optional logical order of star expansion over the binding's physical columns.
+	starColumnOrder []int32
 	// headingProvenance carries expression-heading syntax through a derived
 	// table/CTE so SELECT * can retain the original literal spelling. It is
 	// sparse and keyed by column ordinal.
@@ -1315,11 +1484,12 @@ type Binding struct {
 	// outputColumnProvenance is aligned with cols and carries planner-local
 	// source or pure-NULL output identity. It is never serialized into the plan.
 	outputColumnProvenance []OutputColumnProvenance
-	refCnts                []uint
 	// lower case
 	colIdByName    map[string]int32
 	isClusterTable bool
 	defaults       []string
+
+	dmlStorageColumns map[string]int32
 }
 
 const (

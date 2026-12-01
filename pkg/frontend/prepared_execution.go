@@ -23,8 +23,8 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -35,11 +35,23 @@ import (
 // category must never change another occurrence's SQL source type.
 func preparedExecutionBindings(ctx context.Context, values []any, protocolTypes []byte,
 	bitCountTypes []types.Type) ([]plan2.PreparedSourceBinding, error) {
-	bindings := make([]plan2.PreparedSourceBinding, len(values))
+	var bindings []plan2.PreparedSourceBinding
+	return preparedExecutionBindingsInto(ctx, &bindings, values, protocolTypes, bitCountTypes)
+}
+
+// preparedExecutionBindingsInto computes the bindings of an execution into
+// *dst, the prepared statement's storage, reusing it once it is large enough.
+// The result is valid until the statement's next execution.
+func preparedExecutionBindingsInto(ctx context.Context, dst *[]plan2.PreparedSourceBinding, values []any,
+	protocolTypes []byte, bitCountTypes []types.Type) ([]plan2.PreparedSourceBinding, error) {
+	if cap(*dst) < len(values) {
+		*dst = make([]plan2.PreparedSourceBinding, len(values))
+	}
+	bindings := (*dst)[:len(values)]
 	for i, value := range values {
 		binding := &bindings[i]
-		binding.Position = int32(i)
-		param, ok := value.(plan2.ParamValue)
+		*binding = plan2.PreparedSourceBinding{Position: int32(i)}
+		param, ok := plan2.AsParamValue(value)
 		if !ok {
 			binding.Type, _ = preparedConversionRuntimeType(value)
 			continue
@@ -57,7 +69,7 @@ func preparedExecutionBindings(ctx context.Context, values []any, protocolTypes 
 					return nil, moerr.NewInvalidInput(ctx, "prepared parameter has no protocol source type")
 				}
 				mysqlType := defines.MysqlType(protocolTypes[i*2])
-				if param.PrepareParamKind == vector.PrepareParamBoolean {
+				if plan2.ParamValueKind(param) == types.StringConversionBoolean {
 					binding.Type = types.T_bool.ToType()
 				} else if mysqlType == defines.MYSQL_TYPE_DECIMAL || mysqlType == defines.MYSQL_TYPE_NEWDECIMAL {
 					binding.Type, binding.NumericType = param.DirectResultType, param.RuntimeType
@@ -113,8 +125,8 @@ func preparedExecutionBindingKey(bindings []plan2.PreparedSourceBinding, values 
 		writeType(binding.Type)
 		writeType(binding.NumericType)
 		writeType(binding.BitCountType)
-		if param, ok := values[i].(plan2.ParamValue); ok {
-			writeInt(int64(param.PrepareParamKind), ':')
+		if param, ok := plan2.AsParamValue(values[i]); ok {
+			writeInt(int64(plan2.ParamValueKind(param)), ':')
 			writeBool(param.IsBinaryProtocol, ':')
 			writeBool(param.IsBin, ':')
 			writeBool(param.IsBinaryString, ':')
@@ -131,6 +143,13 @@ func preparedFieldBindingKey(key string, state *plan2.PreparedFieldTypes) string
 		return key
 	}
 	return key + "field:" + strconv.FormatUint(state.Revision(), 10)
+}
+
+func preparedTemporalBindingKey(key string, state *plan2.PreparedTemporalTypes) string {
+	if state == nil {
+		return key
+	}
+	return key + "temporal:" + strconv.FormatUint(state.Revision(), 10)
 }
 
 func (prepareStmt *PrepareStmt) rememberBitCountSourceTypes(values []any) {
@@ -169,7 +188,11 @@ func buildPreparedBoundQuery(ctx context.Context, ses FeSession, compiler plan2.
 	var bound *plan2.PreparedExecutionPlan
 	_, err := buildPlanWithStats(planning, ses, compiler, func() (*plan2.Plan, error) {
 		var buildErr error
-		bound, buildErr = plan2.BuildPreparedExecutionPlan(compiler, stmt, bindings, values)
+		var selected bool
+		bound, selected, buildErr = buildViewSchemaValidationPreparedPlan(planning, ses, compiler, stmt, bindings, values)
+		if !selected {
+			bound, buildErr = plan2.BuildPreparedExecutionPlan(compiler, stmt, bindings, values)
+		}
 		if buildErr != nil {
 			return nil, buildErr
 		}
@@ -184,10 +207,14 @@ func (cwft *TxnComputationWrapper) preparedExecutionRetry() *preparedExecutionRe
 	}
 	var preparedPlan *plan2.Plan
 	var fieldTypes *plan2.PreparedFieldTypes
+	var temporalTypes *plan2.PreparedTemporalTypes
 	var fieldSchemas []*plan2.ObjectRef
+	var fieldRoutines []*plan.RoutinePlanDependency
+	var fieldRoutineErr error
 	if cwft.preparedStmt != nil {
 		fieldTypes = cwft.preparedStmt.fieldTypes
-		if fieldTypes != nil {
+		temporalTypes = cwft.preparedStmt.temporalTypes
+		if fieldTypes != nil || temporalTypes != nil {
 			// Keep immutable declaration facts, not another retained plan graph
 			// or a later EXECUTE's mutable handle, as the retry generation proof.
 			schemas := cwft.preparedStmt.PreparePlan.GetDcl().GetPrepare().GetSchemas()
@@ -197,6 +224,18 @@ func (cwft *TxnComputationWrapper) preparedExecutionRetry() *preparedExecutionRe
 					fieldSchemas[i] = proto.Clone(schema).(*plan2.ObjectRef)
 				}
 			}
+			// Include nested background-query dependencies under the existing
+			// count/byte/depth bounds. Retry must retain facts, not the mutable plan.
+			var routines []*plan.RoutinePlanDependency
+			routines, fieldRoutineErr = routinePlanDependencies(cwft.preparedStmt.PreparePlan.GetDcl().GetPrepare().Plan)
+			if fieldRoutineErr == nil {
+				fieldRoutines = make([]*plan.RoutinePlanDependency, len(routines))
+				for i, dependency := range routines {
+					if dependency != nil {
+						fieldRoutines[i] = proto.Clone(dependency).(*plan.RoutinePlanDependency)
+					}
+				}
+			}
 		}
 	}
 	if cwft.preparedStmt != nil && strings.IndexByte(cwft.preparedStmt.Sql, '@') >= 0 {
@@ -204,10 +243,46 @@ func (cwft *TxnComputationWrapper) preparedExecutionRetry() *preparedExecutionRe
 	}
 	return &preparedExecutionRetry{
 		fieldTypes:         fieldTypes,
+		temporalTypes:      temporalTypes,
 		fieldSchemas:       fieldSchemas,
-		paramVals:          append([]any(nil), cwft.paramVals...),
+		fieldRoutines:      fieldRoutines,
+		fieldRoutineErr:    fieldRoutineErr,
+		paramVals:          plan2.CopyParamValues(cwft.paramVals),
 		bindings:           append([]plan2.PreparedSourceBinding(nil), cwft.paramBindings...),
 		preparedPlan:       preparedPlan,
 		diagnosticFreeJoin: cwft.preparedJoinDiagnosticFree,
+	}
+}
+
+// Keep inferred domains only for markers owned by integer +/* metadata. NULL
+// retains the previous effective domain; a valid non-NULL source replaces it,
+// including decimal/string transitions. This state belongs to the statement,
+// and is committed before SQL evaluation (an arithmetic error does not undo it).
+func (prepareStmt *PrepareStmt) rememberIntegerArithmeticBindings(p *plan2.Plan, bindings []plan2.PreparedSourceBinding, values []any) {
+	defaults := plan2.IntegerPrecisionParameterBindings(p)
+	if len(defaults) == 0 {
+		return
+	}
+	if len(prepareStmt.integerArithmeticBindings) != len(bindings) {
+		prepareStmt.integerArithmeticBindings = make([]plan2.PreparedSourceBinding, len(bindings))
+	}
+	for _, initial := range defaults {
+		pos := int(initial.Position)
+		if pos < 0 || pos >= len(bindings) || pos >= len(values) {
+			continue
+		}
+		value := values[pos]
+		if param, ok := plan2.AsParamValue(value); ok {
+			value = param.Value
+		}
+		if value == nil {
+			previous := prepareStmt.integerArithmeticBindings[pos]
+			if previous.Type.Oid == types.T_any {
+				previous = initial
+			}
+			bindings[pos] = previous
+		} else {
+			prepareStmt.integerArithmeticBindings[pos] = bindings[pos]
+		}
 	}
 }

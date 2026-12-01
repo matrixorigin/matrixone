@@ -39,6 +39,7 @@ type FmtCtx struct {
 	// as hex-to-varchar casts so the SQL reparses identically with or without
 	// NO_BACKSLASH_ESCAPES.
 	modeIndependentStringLiterals bool
+	preserveBinaryHexLiterals     bool
 	viewDefinition                bool
 	paramExprOffset               bool
 	detectDateTimeFormat          bool
@@ -46,6 +47,12 @@ type FmtCtx struct {
 	stringLiteralPositions        *[]StringLiteralPosition
 	parameterCount                *int
 	caseExpressions               *[]*CaseExpr
+	// compactArgLists joins expression-list items with "," instead of ", ".
+	// It is for single-expression diagnostic text where the reader (a human or
+	// an oracle with a substring expectation) matches the authored spelling;
+	// persistence rendering must NOT use it, because its output is re-parsed
+	// and compared canonically.
+	compactArgLists bool
 }
 
 // CaseExpressions enumerates syntax producers before binding can duplicate or
@@ -106,6 +113,17 @@ func WithSingleQuoteString() FmtCtxOption {
 	})
 }
 
+// WithCompactArgLists renders expression-list items (function argument lists,
+// IN lists, value lists) separated by "," with no following space, so the
+// rendered text stays a substring-faithful spelling of expressions authored
+// without argument spacing. Intended for diagnostic messages that quote the
+// offending expression; persisted SQL keeps the default ", " separator.
+func WithCompactArgLists() FmtCtxOption {
+	return FmtCtxOption(func(ctx *FmtCtx) {
+		ctx.compactArgLists = true
+	})
+}
+
 func WithQuoteIdentifier() FmtCtxOption {
 	return FmtCtxOption(func(ctx *FmtCtx) {
 		ctx.quoteIdentifier = true
@@ -125,6 +143,14 @@ func WithNoBackslashEscape() FmtCtxOption {
 // NoBackslashEscape reports whether string literals should be formatted for the
 // NO_BACKSLASH_ESCAPES sql_mode.
 func (ctx *FmtCtx) NoBackslashEscape() bool { return ctx.noBackslashEscape }
+
+// WithPreserveBinaryHexLiterals retains the binary introducer in executable SQL
+// without converting string literals or changing their escaping rules.
+func WithPreserveBinaryHexLiterals() FmtCtxOption {
+	return FmtCtxOption(func(ctx *FmtCtx) {
+		ctx.preserveBinaryHexLiterals = true
+	})
+}
 
 func WithModeIndependentStringLiterals() FmtCtxOption {
 	return FmtCtxOption(func(ctx *FmtCtx) {

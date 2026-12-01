@@ -26,6 +26,25 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type testMergeNotifier struct{}
+
+func (*testMergeNotifier) OnCreateTableCommit(MergeTable)     {}
+func (*testMergeNotifier) OnCreateNonAppendObject(MergeTable) {}
+
+func TestCatalogMergeNotifierCanBeCleared(t *testing.T) {
+	catalog := MockCatalog(nil)
+	require.Nil(t, catalog.getMergeNotifier())
+
+	notifier := &testMergeNotifier{}
+	catalog.SetMergeNotifier(notifier)
+	require.Same(t, notifier, catalog.getMergeNotifier())
+
+	require.NotPanics(t, func() {
+		catalog.SetMergeNotifier(nil)
+	})
+	require.Nil(t, catalog.getMergeNotifier())
+}
+
 func newTestObjectStats(t testing.TB,
 	v1, v2 int32, size, row uint32, lv int8, segid *types.Segmentid, num uint16,
 ) *objectio.ObjectStats {
@@ -70,8 +89,8 @@ func TestLogInputTombstoneObjectWithExistingBatches(t *testing.T) {
 
 	tombstone := newTestObjectStats(t, 1, 2, 100, 100, 0, objectio.NewSegmentid(), 0)
 	ts := types.BuildTS(10000001, 1)
-	vec := vector.NewVec(types.T_Rowid.ToType())
 	mp := mpool.MustNew("test")
+	vec := vector.NewVec(types.T_Rowid.ToType(), mp)
 	for i := 0; i < 50; i++ {
 		blk := objectio.NewBlockid(segid, 0, 0)
 		vector.AppendFixed(vec, types.NewRowid(blk, uint32(i)), false, mp)

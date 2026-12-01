@@ -17,8 +17,8 @@ package disttae
 import (
 	"context"
 	"fmt"
-	"slices"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -127,18 +127,17 @@ func (ds *materializedSnapshotDataSource) Next(
 func (ds *materializedSnapshotDataSource) ApplyTombstones(
 	ctx context.Context,
 	bid *objectio.Blockid,
-	rowsOffset []int64,
+	rows *bitmap.Bitmap,
 	_ engine.TombstoneApplyPolicy,
-) ([]int64, error) {
+) error {
 	if ds.remote != nil {
-		return ds.remote.ApplyTombstones(ctx, bid, rowsOffset, engine.Policy_CheckAll)
+		return ds.remote.ApplyTombstones(ctx, bid, rows, engine.Policy_CheckAll)
 	}
-	if ds.tombstone == nil || len(rowsOffset) == 0 {
-		return rowsOffset, nil
+	if ds.tombstone == nil || rows.IsEmpty() {
+		return nil
 	}
-	slices.Sort(rowsOffset)
-	left := ds.tombstone.ApplyInMemTombstones(bid, rowsOffset, nil)
-	return ds.tombstone.ApplyPersistedTombstones(ctx, ds.fs, &ds.snapshotTS, bid, left, nil)
+	ds.tombstone.ApplyInMemTombstones(bid, rows, nil)
+	return ds.tombstone.ApplyPersistedTombstones(ctx, ds.fs, &ds.snapshotTS, bid, rows, nil)
 }
 
 func (ds *materializedSnapshotDataSource) GetTombstones(
@@ -153,7 +152,7 @@ func (ds *materializedSnapshotDataSource) GetTombstones(
 		return bm, nil
 	}
 	ds.tombstone.ApplyInMemTombstones(bid, nil, &bm)
-	if _, err := ds.tombstone.ApplyPersistedTombstones(ctx, ds.fs, &ds.snapshotTS, bid, nil, &bm); err != nil {
+	if err := ds.tombstone.ApplyPersistedTombstones(ctx, ds.fs, &ds.snapshotTS, bid, nil, &bm); err != nil {
 		bm.Release()
 		return objectio.Bitmap{}, err
 	}
@@ -218,12 +217,19 @@ func (ds *materializedSnapshotDataSource) buildCommittedInMemBatches(
 			ds.snapshotTS,
 			ds.memPKFilter.Specs(),
 		)
+	} else if ds.memPKFilter != nil && ds.memPKFilter.ClusterKeyValid() {
+		iterKind = "cluster-key"
+		iter = ds.pState.NewClusterKeyIterWithFilters(
+			ds.snapshotTS,
+			ds.memPKFilter.ClusterKeyDescriptor(),
+			ds.memPKFilter.ClusterKeySpecs(),
+		)
 	} else {
 		iter = ds.pState.NewRowsIter(ds.snapshotTS, nil, false)
 	}
 	defer iter.Close()
 
-	out := newMaterializedInMemBatch(attrs, colTypes)
+	out := newMaterializedInMemBatch(attrs, colTypes, mp)
 	totalRows := 0
 	scan := 0
 	bfSkipped := 0
@@ -246,7 +252,7 @@ func (ds *materializedSnapshotDataSource) buildCommittedInMemBatches(
 		}
 		if out.RowCount() >= int(objectio.BlockMaxRows) {
 			ds.inMemBatches = append(ds.inMemBatches, out)
-			out = newMaterializedInMemBatch(attrs, colTypes)
+			out = newMaterializedInMemBatch(attrs, colTypes, mp)
 		}
 		if err := appendCommittedInMemEntry(out, entry, seqNums, mp); err != nil {
 			out.Clean(mp)
@@ -305,7 +311,7 @@ func (ds *materializedSnapshotDataSource) isDeletedByCommittedTombstones(
 	if !ok {
 		bm := objectio.GetReusableBitmap()
 		ds.tombstone.ApplyInMemTombstones(bid, nil, &bm)
-		if _, err := ds.tombstone.ApplyPersistedTombstones(
+		if err := ds.tombstone.ApplyPersistedTombstones(
 			ctx,
 			ds.fs,
 			&ds.snapshotTS,
@@ -325,11 +331,11 @@ func (ds *materializedSnapshotDataSource) isDeletedByCommittedTombstones(
 func newMaterializedInMemBatch(
 	attrs []string,
 	colTypes []types.Type,
+	mp *mpool.MPool,
 ) *batch.Batch {
 	bat := batch.NewWithSize(len(attrs))
-	bat.SetAttributes(attrs)
 	for i := range attrs {
-		bat.Vecs[i] = vector.NewVec(colTypes[i])
+		bat.Vecs[i] = vector.NewVec(colTypes[i], mp)
 	}
 	return bat
 }
@@ -340,7 +346,7 @@ func appendCommittedInMemEntry(
 	seqNums []uint16,
 	mp *mpool.MPool,
 ) error {
-	for i := range out.Attrs {
+	for i := range out.Vecs {
 		switch seqNums[i] {
 		case objectio.SEQNUM_ROWID:
 			if err := vector.AppendFixed(out.Vecs[i], entry.RowID, false, mp); err != nil {

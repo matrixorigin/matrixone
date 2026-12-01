@@ -704,7 +704,7 @@ func d128MulInline(x, y, dst *types.Decimal128, scaleAdj, scale1, scale2 int32) 
 	signy := d128Abs(&ay)
 	neg := signx ^ signy
 
-	// Try 128×128→128 unsigned multiply (inline Mul128InPlace).
+	// Try unsigned 128×128→128 multiplication with overflow checks.
 	// result = ax.lo*ay.lo + cross*2^64 where cross = ax.lo*ay.hi or ax.hi*ay.lo.
 	if ax.B64_127 == 0 || ay.B64_127 == 0 {
 		zhi, zlo := bits.Mul64(ax.B0_63, ay.B0_63)
@@ -891,7 +891,7 @@ func d128DivAtScale(v1, v2 []types.Decimal128, rs []types.Decimal128, scale1, sc
 			if shouldError {
 				return moerr.NewDivByZeroNoCtx()
 			}
-			nulls.AddRange(rsnull, 0, uint64(len1))
+			rsnull.AddRange(0, uint64(len1))
 			return nil
 		}
 		signyU := b.B64_127 >> 63
@@ -1265,7 +1265,9 @@ func decimal128IntDivLegacyDecimalOverflow(x, y types.Decimal128, scale1, scale2
 	scaleAdj := scale - scale1 + scale2
 
 	var divResult types.Decimal128
-	err := d128DivOne(x, y, &divResult, scaleAdj, nulls.NewWithSize(1), 0, true, scale1, scale2)
+	// With shouldError, d128DivOne reports division by zero as an error and
+	// never touches the null bitmap.
+	err := d128DivOne(x, y, &divResult, scaleAdj, nil, 0, true, scale1, scale2)
 	return err != nil
 }
 
@@ -1754,8 +1756,8 @@ func d128ModDiffScaleYPow10(x, y types.Decimal128, pow10a uint64, twoStep bool, 
 // ---- Decimal128 integer division ----
 
 // d128IntDivKernel returns a closure for Decimal128 → int64 integer division.
-func d128IntDivKernel(proc *process.Process, selectList *FunctionSelectList) func(v1, v2 []types.Decimal128, rs []int64, scale1, scale2 int32, rsnull *nulls.Nulls) error {
-	shouldError := checkDivisionByZeroBehavior(proc, selectList)
+func d128IntDivKernel(proc *process.Process) func(v1, v2 []types.Decimal128, rs []int64, scale1, scale2 int32, rsnull *nulls.Nulls) error {
+	shouldError := checkDivisionByZeroBehavior(proc)
 	return func(v1, v2 []types.Decimal128, rs []int64, scale1, scale2 int32, rsnull *nulls.Nulls) error {
 		return d128IntDiv(v1, v2, rs, scale1, scale2, rsnull, shouldError)
 	}
@@ -1914,7 +1916,7 @@ func d128IntDiv(v1, v2 []types.Decimal128, rs []int64, scale1, scale2 int32, rsn
 			if shouldError {
 				return moerr.NewDivByZeroNoCtx()
 			}
-			nulls.AddRange(rsnull, 0, uint64(len1))
+			rsnull.AddRange(0, uint64(len1))
 			return nil
 		}
 		// vec/const: precompute divisor properties for inline path.
@@ -2859,10 +2861,35 @@ func d256SubDiffScale(v1, v2, rs []types.Decimal256, scale1, scale2 int32, rsnul
 
 // ---- Decimal256 multiply ----
 
+// decimalOperandRange describes a bound implied by a valid operand type, not
+// sampled values or optimizer statistics. It is never stored on a vector.
+type decimalOperandRange uint8
+
+const (
+	decimalRangeUnknown decimalOperandRange = iota
+	decimalRangeInt32
+	decimalRangeInt64
+)
+
+func decimal256OperandRange(typ types.Type) decimalOperandRange {
+	if typ.Oid != types.T_decimal256 || typ.Width <= 0 || typ.Scale < 0 || typ.Scale > typ.Width {
+		return decimalRangeUnknown
+	}
+	// A p-digit signed coefficient has magnitude at most 10^p-1.
+	if typ.Width <= 9 {
+		return decimalRangeInt32
+	}
+	if typ.Width <= 18 {
+		return decimalRangeInt64
+	}
+	return decimalRangeUnknown
+}
+
 // d256Mul is the batch kernel for Decimal256 multiplication.
 // Inlines the schoolbook 4×4 Mul256 cross-product to avoid
 // per-element method calls (Mul256 cost 1230 >> inlining budget 80).
-func d256Mul(v1, v2, rs []types.Decimal256, scale1, scale2 int32, rsnull *nulls.Nulls) error {
+func d256Mul(v1, v2, rs []types.Decimal256, scale1, scale2 int32, rsnull *nulls.Nulls,
+	leftRange, rightRange decimalOperandRange) error {
 	desiredScale := int32(12)
 	if scale1 > desiredScale {
 		desiredScale = scale1
@@ -2893,7 +2920,8 @@ func d256Mul(v1, v2, rs []types.Decimal256, scale1, scale2 int32, rsnull *nulls.
 	// Tier 1 prescan: if all values fit in int32, products fit in int64 →
 	// single 64-bit multiply + single 64÷64 division per scale step.
 	// Saves one DIV instruction per element vs the int64 tier.
-	if d256AllFitInt32(v1, len1) && d256AllFitInt32(v2, len2) {
+	if (leftRange == decimalRangeInt32 || d256AllFitInt32(v1, len1)) &&
+		(rightRange == decimalRangeInt32 || d256AllFitInt32(v2, len2)) {
 		needScale := scaleAdj < 0
 		negScaleAdj := -scaleAdj
 		pow10a, twoStep, pow10b := scalePow10Factors(negScaleAdj)
@@ -2985,7 +3013,8 @@ func d256Mul(v1, v2, rs []types.Decimal256, scale1, scale2 int32, rsnull *nulls.
 	// 10-multiply schoolbook in d256MulInline (cost >> 80, never inlines).
 	// When scaleAdj < 0, fuse scale-down into the loop (d128DivPow10 on
 	// the unsigned 128-bit product) to avoid a second pass over the array.
-	if d256AllFitInt64(v1, len1) && d256AllFitInt64(v2, len2) {
+	if (leftRange != decimalRangeUnknown || d256AllFitInt64(v1, len1)) &&
+		(rightRange != decimalRangeUnknown || d256AllFitInt64(v2, len2)) {
 		needScale := scaleAdj < 0
 		negScaleAdj := -scaleAdj
 		if len1 == len2 {
@@ -3352,7 +3381,7 @@ func d256DivAtScale(v1, v2, rs []types.Decimal256, scale1, scale2, resultScale i
 			if shouldError {
 				return moerr.NewDivByZeroNoCtx()
 			}
-			nulls.AddRange(rsnull, 0, uint64(len1))
+			rsnull.AddRange(0, uint64(len1))
 			return nil
 		}
 		for i := 0; i < len1; i++ {
@@ -3417,11 +3446,11 @@ func d256DivBig(
 		return nil
 	}
 
-	divisor := d256MagnitudeBigInt(b)
+	divisor := b.MagnitudeBigInt()
 	if divisor.Sign() == 0 {
 		return moerr.NewDivByZeroNoCtx()
 	}
-	numerator := d256MagnitudeBigInt(a)
+	numerator := a.MagnitudeBigInt()
 	if scaleAdj >= 0 {
 		multiplier := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(scaleAdj)), nil)
 		numerator.Mul(numerator, multiplier)
@@ -3564,7 +3593,7 @@ func d256DivViaD128(v1, v2 []types.Decimal256, rs []types.Decimal256, scaleAdj i
 			if shouldError {
 				return moerr.NewDivByZeroNoCtx()
 			}
-			nulls.AddRange(rsnull, 0, uint64(len1))
+			rsnull.AddRange(0, uint64(len1))
 			return nil
 		}
 		// vec/const: pre-compute divisor properties for inline path.
@@ -3901,25 +3930,11 @@ func d256ModViaD128(v1, v2, rs []types.Decimal256, scale1, scale2 int32,
 // ---- Decimal256 integer division ----
 
 // d256IntDivKernel returns a closure for Decimal256 → int64 integer division.
-func d256IntDivKernel(proc *process.Process, selectList *FunctionSelectList) func(v1, v2 []types.Decimal256, rs []int64, scale1, scale2 int32, rsnull *nulls.Nulls) error {
-	shouldError := checkDivisionByZeroBehavior(proc, selectList)
+func d256IntDivKernel(proc *process.Process) func(v1, v2 []types.Decimal256, rs []int64, scale1, scale2 int32, rsnull *nulls.Nulls) error {
+	shouldError := checkDivisionByZeroBehavior(proc)
 	return func(v1, v2 []types.Decimal256, rs []int64, scale1, scale2 int32, rsnull *nulls.Nulls) error {
 		return d256IntDiv(v1, v2, rs, scale1, scale2, rsnull, shouldError)
 	}
-}
-
-func d256MagnitudeBigInt(x types.Decimal256) *big.Int {
-	if x.Sign() {
-		x = x.Minus()
-	}
-	value := new(big.Int).SetUint64(x.B192_255)
-	value.Lsh(value, 64)
-	value.Or(value, new(big.Int).SetUint64(x.B128_191))
-	value.Lsh(value, 64)
-	value.Or(value, new(big.Int).SetUint64(x.B64_127))
-	value.Lsh(value, 64)
-	value.Or(value, new(big.Int).SetUint64(x.B0_63))
-	return value
 }
 
 // d256IntDivScaleUpOverflow computes the final quotient only when the usual
@@ -3941,12 +3956,12 @@ func d256IntDivScaleUpOverflow(
 		// BIGINT, so no exact quotient needs to be materialized.
 		return moerr.NewOutOfRangeNoCtx("BIGINT", "")
 	}
-	divisor := d256MagnitudeBigInt(b)
+	divisor := b.MagnitudeBigInt()
 	if divisor.Sign() == 0 {
 		return moerr.NewDivByZeroNoCtx()
 	}
 	multiplier := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(scaleAdj)), nil)
-	numerator := d256MagnitudeBigInt(a)
+	numerator := a.MagnitudeBigInt()
 	numerator.Mul(numerator, multiplier)
 	quotient := new(big.Int).Quo(numerator, divisor)
 	if negative {
@@ -4056,7 +4071,7 @@ func d256IntDiv(v1, v2 []types.Decimal256, rs []int64, scale1, scale2 int32, rsn
 			if shouldError {
 				return moerr.NewDivByZeroNoCtx()
 			}
-			nulls.AddRange(rsnull, 0, uint64(len1))
+			rsnull.AddRange(0, uint64(len1))
 			return nil
 		}
 		for i := 0; i < len1; i++ {
@@ -4195,7 +4210,7 @@ func d256IntDivViaD128(v1, v2 []types.Decimal256, rs []int64, scaleAdj int32, rs
 			if shouldError {
 				return moerr.NewDivByZeroNoCtx()
 			}
-			nulls.AddRange(rsnull, 0, uint64(len1))
+			rsnull.AddRange(0, uint64(len1))
 			return nil
 		}
 		// vec/const: precompute divisor for inline path.
@@ -4874,7 +4889,7 @@ func d64DivAtScale(v1, v2 []types.Decimal64, rs []types.Decimal128, scale1, scal
 			if shouldError {
 				return moerr.NewDivByZeroNoCtx()
 			}
-			nulls.AddRange(rsnull, 0, uint64(len1))
+			rsnull.AddRange(0, uint64(len1))
 			return nil
 		}
 		// D64 values always fit in 64 bits of D128, so use fully-inlined path.
@@ -5196,8 +5211,8 @@ func d64Mod(v1, v2, rs []types.Decimal64, scale1, scale2 int32, rsnull *nulls.Nu
 // ---- Decimal64 integer division ----
 
 // d64IntDivKernel returns a closure for Decimal64 to int64 integer division.
-func d64IntDivKernel(proc *process.Process, selectList *FunctionSelectList) func(v1, v2 []types.Decimal64, rs []int64, scale1, scale2 int32, rsnull *nulls.Nulls) error {
-	shouldError := checkDivisionByZeroBehavior(proc, selectList)
+func d64IntDivKernel(proc *process.Process) func(v1, v2 []types.Decimal64, rs []int64, scale1, scale2 int32, rsnull *nulls.Nulls) error {
+	shouldError := checkDivisionByZeroBehavior(proc)
 	return func(v1, v2 []types.Decimal64, rs []int64, scale1, scale2 int32, rsnull *nulls.Nulls) error {
 		return d64IntDiv(v1, v2, rs, scale1, scale2, rsnull, shouldError)
 	}
@@ -5336,7 +5351,7 @@ func d64IntDiv(v1, v2 []types.Decimal64, rs []int64, scale1, scale2 int32, rsnul
 			if shouldError {
 				return moerr.NewDivByZeroNoCtx()
 			}
-			nulls.AddRange(rsnull, 0, uint64(len1))
+			rsnull.AddRange(0, uint64(len1))
 			return nil
 		}
 		y := d64toD128(v2[0])

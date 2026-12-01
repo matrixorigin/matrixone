@@ -16,6 +16,7 @@ package frontend
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strconv"
@@ -489,12 +490,12 @@ func cloneCatalogLockBatch(
 			}
 		}
 	}()
-	inputs[0] = vector.NewVec(types.T_uint32.ToType())
+	inputs[0] = vector.NewVec(types.T_uint32.ToType(), proc.Mp())
 	if err := vector.AppendFixed(inputs[0], accountID, false, proc.GetMPool()); err != nil {
 		return nil, err
 	}
 	for i, name := range names {
-		inputs[i+1] = vector.NewVec(types.T_varchar.ToType())
+		inputs[i+1] = vector.NewVec(types.T_varchar.ToType(), proc.Mp())
 		if err := vector.AppendBytes(inputs[i+1], []byte(name), false, proc.GetMPool()); err != nil {
 			return nil, err
 		}
@@ -951,6 +952,11 @@ func handleCloneTable(
 			return
 		}
 	}
+	if resolvedAccounts == nil && stmt.ToAccountOpt != nil {
+		if err = checkCloneDestinationAtAccount(execCtx, ses, &stmt.CreateTable.Table, opAccountId, toAccountId); err != nil {
+			return
+		}
+	}
 	if admission != nil {
 		var dag databranchutils.BranchReclaimDag
 		dag, err = admission.admitBranchCloneRC(reqCtx, ses, bh,
@@ -1250,6 +1256,22 @@ func handleCloneDatabaseWithSource(
 			}
 		}
 	}
+	for _, definition := range source.userDefinedFuncs {
+		if !strings.EqualFold(definition.lang, string(tree.PYTHON)) {
+			continue
+		}
+		// Database clone is a new Python publication in the target account.
+		// Apply the same runtime and catalog gates before creating the target
+		// database, so a disabled or partially upgraded node cannot leave a
+		// clone that contains an unrunnable routine.
+		if err = ensurePythonUdfRuntimeReady(reqCtx, ses); err != nil {
+			return
+		}
+		if err = ensurePythonUdfCatalogReady(reqCtx, bh); err != nil {
+			return
+		}
+		break
+	}
 	fromAccountID := source.opAccountId
 	if source.snapshot != nil && source.snapshot.Tenant != nil {
 		fromAccountID = source.snapshot.Tenant.TenantID
@@ -1273,6 +1295,9 @@ func handleCloneDatabaseWithSource(
 	}
 	if err = revalidateTimestampDataBranchCloneDatabaseSource(reqCtx, ses, bh, source); err != nil {
 		return
+	}
+	if err = validateCloneRoutineTransaction(reqCtx, bh, source); err != nil {
+		return nil, err
 	}
 	if source.hasFkCycle {
 		oldForeignKeyChecksReplayable, hadForeignKeyChecksReplayability :=
@@ -1499,6 +1524,7 @@ func handleCloneDatabaseWithSource(
 	}
 	if err = restoreCloneDatabaseUserDefinedFunctions(
 		ctx1, bh, routineTenant, source.userDefinedFuncs, stmt.DstDatabase.String(),
+		getPu(ses.GetService()).FileService,
 	); err != nil {
 		return
 	}
@@ -1575,12 +1601,16 @@ func rewriteCloneViewInfos(
 		} else if dbName == srcDBName {
 			key = genKey(dstDBName, tblName)
 		}
-		createSQL, err := rewriteCloneCreateSQL(
-			info.createSql,
-			srcDBName,
-			dstDBName,
-			lowerCaseTableNames,
-		)
+		mode, err := viewParserSQLModeForRestore(info.viewDef)
+		if err != nil {
+			return nil, nil, err
+		}
+		ctx := plan.WithRestoredViewDefinition(context.Background(), info.dbName, info.tblName, info.viewDef, info.createSql)
+		lower, err := plan.RestoredViewLowerCaseTableNames(ctx, info.createSql, lowerCaseTableNames)
+		if err != nil {
+			return nil, nil, err
+		}
+		createSQL, err := rewriteCloneCreateSQLWithMode(info.createSql, srcDBName, dstDBName, lower, mode)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1588,21 +1618,56 @@ func rewriteCloneViewInfos(
 		clonedInfo := *info
 		clonedInfo.dbName = dstDBName
 		clonedInfo.createSql = createSQL
+		clonedInfo.viewDef, err = rebindCloneViewCreationDatabase(info.viewDef, srcDBName, dstDBName, lower)
+		if err != nil {
+			return nil, nil, err
+		}
 		rewrittenViewMap[key] = &clonedInfo
 	}
 
 	return rewrittenViewMap, rewrittenViews, nil
 }
 
+// Only the clone owner knows the logical database remapping. A creation database
+// outside that mapping is an external dependency, not the View's target database.
+func rebindCloneViewCreationDatabase(definition, source, target string, lowerCaseTableNames int64) (string, error) {
+	if definition == "" || source == "" || source == target {
+		return definition, nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(definition), &fields); err != nil {
+		return "", err
+	}
+	value, present := fields["DefaultDatabase"]
+	if !present {
+		return definition, nil
+	}
+	var database string
+	if err := json.Unmarshal(value, &database); err != nil {
+		return "", err
+	}
+	if tree.NewCStr(database, lowerCaseTableNames).Compare() != tree.NewCStr(source, lowerCaseTableNames).Compare() {
+		return definition, nil
+	}
+	fields["DefaultDatabase"], _ = json.Marshal(target)
+	encoded, err := json.Marshal(fields)
+	return string(encoded), err
+}
+
 func rewriteCloneCreateSQL(sql, srcDBName, dstDBName string, lowerCaseTableNames int64) (string, error) {
+	return rewriteCloneCreateSQLWithMode(sql, srcDBName, dstDBName, lowerCaseTableNames, "")
+}
+
+func rewriteCloneCreateSQLWithMode(sql, srcDBName, dstDBName string, lowerCaseTableNames int64, sqlMode string) (string, error) {
 	if srcDBName == "" || srcDBName == dstDBName {
 		return sql, nil
 	}
 
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, lowerCaseTableNames)
+	stmt, err := parsers.ParseOneWithSQLMode(context.Background(), dialect.MYSQL, sql, lowerCaseTableNames, sqlMode)
 	if err != nil {
 		return "", err
 	}
+	defer stmt.Free()
 	createView, ok := stmt.(*tree.CreateView)
 	if !ok {
 		return "", moerr.NewInternalErrorNoCtxf("clone view SQL is %T, expected *tree.CreateView", stmt)
@@ -1620,15 +1685,16 @@ func rewriteCloneCreateSQL(sql, srcDBName, dstDBName string, lowerCaseTableNames
 		var localDDL string
 		switch {
 		case strings.EqualFold(string(createView.Name.ObjectName), "TABLES"):
-			localDDL = sysview.InformationSchemaTablesV41DDL
+			localDDL = sysview.InformationSchemaTablesLocalCurrentDDL
 		case strings.EqualFold(string(createView.Name.ObjectName), "COLUMNS"):
-			localDDL = sysview.InformationSchemaColumnsV41DDL
+			localDDL = sysview.InformationSchemaColumnsLocalCurrentDDL
 		}
 		if localDDL != "" {
 			localStmt, parseErr := parsers.ParseOne(context.Background(), dialect.MYSQL, localDDL, lowerCaseTableNames)
 			if parseErr != nil {
 				return "", parseErr
 			}
+			defer localStmt.Free()
 			localCreateView, localOK := localStmt.(*tree.CreateView)
 			if !localOK {
 				return "", moerr.NewInternalErrorNoCtxf(
@@ -1775,5 +1841,18 @@ func updateBranchMetaTable(
 		return err
 	}
 
+	return nil
+}
+
+// Routine publication must share RENAME USER's pessimistic-RC creator exclusion.
+// Read the actual operator: explicit transactions do not inherit private options.
+func validateCloneRoutineTransaction(ctx context.Context, bh BackgroundExec, source cloneDatabaseSource) error {
+	if len(source.userDefinedFuncs) == 0 && len(source.storedProcedures) == 0 {
+		return nil
+	}
+	op := backgroundExecTxnOperator(bh)
+	if op == nil || !op.Txn().IsPessimistic() || !op.Txn().IsRCIsolation() {
+		return moerr.NewNotSupported(ctx, "CLONE containing routines requires pessimistic RC")
+	}
 	return nil
 }

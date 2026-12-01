@@ -110,13 +110,10 @@ func TestBuild(t *testing.T) {
 		tc.marg.Reset(tc.proc, false, nil)
 		tc.proc.GetMessageBoard().Reset()
 
-		// Projection metadata must not leak from a previous execution generation.
-		tc.arg.ctr.autoSpillHasGrouping = true
 		err = tc.marg.Prepare(tc.proc)
 		require.NoError(t, err)
 		err = tc.arg.Prepare(tc.proc)
 		require.NoError(t, err)
-		require.False(t, tc.arg.ctr.autoSpillHasGrouping)
 		tc.proc.Reg.MergeReceivers[0].Ch2 <- process.NewPipelineSignalToDirectly(newBatch(tc.types, tc.proc, Rows), nil, tc.proc.Mp())
 		tc.proc.Reg.MergeReceivers[0].Ch2 <- process.NewPipelineSignalToDirectly(batch.EmptyBatch, nil, tc.proc.Mp())
 		tc.proc.Reg.MergeReceivers[0].Ch2 <- process.NewPipelineSignalToDirectly(nil, nil, tc.proc.Mp())
@@ -369,82 +366,6 @@ func newBatch(ts []types.Type, proc *process.Process, rows int64) *batch.Batch {
 	return testutil.NewBatch(ts, false, int(rows), proc.Mp())
 }
 
-func TestCalculateBloomFilterProbability(t *testing.T) {
-	tests := []struct {
-		name     string
-		rowCount int
-		wantProb float64
-	}{
-		{
-			name:     "very small row count",
-			rowCount: 1000,
-			wantProb: 0.00001,
-		},
-		{
-			name:     "small row count boundary",
-			rowCount: 10_0000,
-			wantProb: 0.00001,
-		},
-		{
-			name:     "medium row count lower bound",
-			rowCount: 10_0001,
-			wantProb: 0.000003,
-		},
-		{
-			name:     "medium row count upper bound",
-			rowCount: 100_0000,
-			wantProb: 0.000003,
-		},
-		{
-			name:     "large row count lower bound",
-			rowCount: 100_0001,
-			wantProb: 0.000001,
-		},
-		{
-			name:     "large row count upper bound",
-			rowCount: 1000_0000,
-			wantProb: 0.000001,
-		},
-		{
-			name:     "very large row count lower bound",
-			rowCount: 1000_0001,
-			wantProb: 0.0000005,
-		},
-		{
-			name:     "very large row count upper bound",
-			rowCount: 1_0000_0000,
-			wantProb: 0.0000005,
-		},
-		{
-			name:     "huge row count lower bound",
-			rowCount: 1_0000_0001,
-			wantProb: 0.0000002,
-		},
-		{
-			name:     "huge row count upper bound",
-			rowCount: 10_0000_0000,
-			wantProb: 0.0000002,
-		},
-		{
-			name:     "extremely large row count",
-			rowCount: 10_0000_0001,
-			wantProb: 0.0000001,
-		},
-		{
-			name:     "maximum row count",
-			rowCount: 100_0000_0000,
-			wantProb: 0.0000001,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := calculateBloomFilterProbability(tt.rowCount)
-			require.Equal(t, tt.wantProb, got, "calculateBloomFilterProbability(%d) = %v, want %v", tt.rowCount, got, tt.wantProb)
-		})
-	}
-}
-
 func TestHashBuildTypeName(t *testing.T) {
 	arg := NewArgument()
 	require.Equal(t, "hash_build", arg.TypeName())
@@ -537,7 +458,7 @@ func TestHashBuildFloatRuntimeFilterFallsBackToPass(t *testing.T) {
 	require.NoError(t, tc.arg.Prepare(tc.proc))
 
 	build := batch.NewWithSize(1)
-	build.Vecs[0] = vector.NewVec(buildType)
+	build.Vecs[0] = vector.NewVec(buildType, tc.proc.Mp())
 	require.NoError(t, vector.AppendFixed(build.Vecs[0], float32(1.234), false, tc.proc.Mp()))
 	require.NoError(t, vector.AppendFixed(build.Vecs[0], float32(1.23), false, tc.proc.Mp()))
 	build.SetRowCount(2)
@@ -580,7 +501,7 @@ func TestHashBuildFloatRuntimeFilterFallsBackToPass(t *testing.T) {
 		"SQL-equal build values must still form one resident hash key")
 	require.False(t, joinMap.PushedRuntimeFilterIn())
 	joinMap.Free()
-	require.Nil(t, tc.arg.ctr.hashmapBuilder.UniqueJoinKeys)
+	require.Nil(t, tc.arg.ctr.hashmapBuilder.uniqueKeys.first.vecs)
 }
 
 func TestHashBuildOptionalRuntimeFilterCollectionFallsBackToJoinMap(
@@ -797,7 +718,7 @@ func TestHashmapBuilderUniqueGrowthFailureAbandonsOptionalKeysInPlace(
 		tc.arg.ctr.hashmapBuilder.runtimeFilterFallbackState()
 	require.True(t, fallback)
 	require.True(t, rebuildSafe)
-	require.Nil(t, tc.arg.ctr.hashmapBuilder.UniqueJoinKeys)
+	require.Nil(t, tc.arg.ctr.hashmapBuilder.uniqueKeys.first.vecs)
 	require.Greater(t,
 		tc.arg.ctr.hashmapBuilder.GetGroupCount(), uint64(0))
 
@@ -851,11 +772,11 @@ func TestHashmapBuilderRuntimeFilterLimitAbandonsOptionalKeysInPlace(
 				require.Equal(t, test.wantFallback, fallback)
 				require.True(t, rebuildSafe)
 				if test.wantFallback {
-					require.Nil(t, tc.arg.ctr.hashmapBuilder.UniqueJoinKeys)
+					require.Nil(t, tc.arg.ctr.hashmapBuilder.uniqueKeys.first.vecs)
 				} else {
-					require.Len(t, tc.arg.ctr.hashmapBuilder.UniqueJoinKeys, 1)
+					require.Len(t, tc.arg.ctr.hashmapBuilder.uniqueKeys.first.vecs, 1)
 					require.Equal(t, test.rows,
-						tc.arg.ctr.hashmapBuilder.UniqueJoinKeys[0].Length())
+						tc.arg.ctr.hashmapBuilder.uniqueKeys.first.vecs[0].Length())
 				}
 				require.Equal(t, uint64(test.rows),
 					tc.arg.ctr.hashmapBuilder.GetGroupCount(),
@@ -928,6 +849,92 @@ func TestHashBuildRuntimeFilterLimitFailsOpenWithoutLosingJoinKeys(
 	require.Zero(t, tc.proc.Mp().CurrNB())
 }
 
+func TestRuntimeFilterDeduplicatesFanoutBeforeApplyingLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		limit    int32
+		values   []int32
+		nulls    []uint64
+		wantType int32
+		wantKeys []int32
+		probe    []int32
+	}{
+		{name: "duplicates and null at limit", limit: 3, values: []int32{1, 1, 2, 2, 3, 3, 0}, nulls: []uint64{6}, wantType: message.RuntimeFilter_IN, wantKeys: []int32{1, 2, 3}},
+		{name: "distinct values over limit", limit: 3, values: []int32{1, 1, 2, 2, 3, 3, 4, 0}, nulls: []uint64{7}, wantType: message.RuntimeFilter_PASS},
+		{name: "one distinct key with fanout", limit: 1, values: []int32{7, 7, 7}, wantType: message.RuntimeFilter_IN, wantKeys: []int32{7}},
+		{name: "two keys exceed one-key estimate", limit: 1, values: []int32{7, 7, 8}, wantType: message.RuntimeFilter_PASS, probe: []int32{7, 8}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			typ := types.T_int32.ToType()
+			fixture := newTestCase(t, []types.Type{typ}, []*plan.Expr{newExpr(0, typ)})
+			endSent := false
+			t.Cleanup(func() {
+				if !endSent {
+					fixture.proc.Reg.MergeReceivers[0].Ch2 <- process.NewEndSignal()
+				}
+				fixture.arg.Reset(fixture.proc, false, nil)
+				fixture.arg.Free(fixture.proc, false, nil)
+				fixture.marg.Reset(fixture.proc, false, nil)
+				fixture.proc.GetMessageBoard().Reset()
+				fixture.proc.Free()
+				require.Zero(t, fixture.proc.Mp().CurrNB())
+			})
+			fixture.arg.RuntimeFilterSpec = rawRuntimeFilterSpec(fixture.arg.JoinMapTag+802, tc.limit, typ)
+			fixture.arg.SetChildren([]vm.Operator{fixture.marg})
+			require.NoError(t, fixture.marg.Prepare(fixture.proc))
+			require.NoError(t, fixture.arg.Prepare(fixture.proc))
+			input := batch.NewWithSize(1)
+			defer func() {
+				if input != nil {
+					input.Clean(fixture.proc.Mp())
+				}
+			}()
+			input.Vecs[0] = testutil.MakeInt32Vector(tc.values, tc.nulls, fixture.proc.Mp())
+			input.SetRowCount(len(tc.values))
+			fixture.proc.Reg.MergeReceivers[0].Ch2 <- process.NewPipelineSignalToDirectly(input, nil, fixture.proc.Mp())
+			input = nil // The merge receiver now owns the batch.
+			fixture.proc.Reg.MergeReceivers[0].Ch2 <- process.NewEndSignal()
+			endSent = true
+			result, err := vm.Exec(fixture.arg, fixture.proc)
+			require.NoError(t, err)
+			require.Equal(t, vm.ExecStop, result.Status)
+			receiver := message.NewMessageReceiver([]int32{fixture.arg.RuntimeFilterSpec.Tag}, message.AddrBroadCastOnCurrentCN(), fixture.proc.GetMessageBoard())
+			msgs, done, err := receiver.ReceiveMessage(false, fixture.proc.Ctx)
+			require.NoError(t, err)
+			require.False(t, done)
+			require.Len(t, msgs, 1)
+			filter := msgs[0].(message.RuntimeFilterMessage)
+			require.Equal(t, tc.wantType, filter.Typ)
+			if tc.wantType == message.RuntimeFilter_IN {
+				payload := vector.NewVec(types.T_any.ToType(), fixture.proc.Mp())
+				defer payload.Free(fixture.proc.Mp())
+				require.NoError(t, payload.UnmarshalBinary(filter.Data))
+				require.Equal(t, int32(len(tc.wantKeys)), filter.Card)
+				require.ElementsMatch(t, tc.wantKeys, vector.MustFixedColNoTypeCheck[int32](payload))
+			}
+			joinResult, err := message.ReceiveJoinMapResult(fixture.arg.JoinMapTag, false, 0, fixture.proc.GetMessageBoard(), fixture.proc.Ctx)
+			require.NoError(t, err)
+			require.True(t, joinResult.IsSuccess())
+			joinMap := joinResult.JoinMap()
+			require.NotNil(t, joinMap)
+			defer joinMap.Free()
+			require.Equal(t, int64(len(tc.values)), joinMap.GetRowCount())
+			if len(tc.probe) != 0 {
+				keys := testutil.MakeInt32Vector(tc.probe, nil, fixture.proc.Mp())
+				defer keys.Free(fixture.proc.Mp())
+				iterator := joinMap.NewIterator()
+				defer hashmap.IteratorClearOwner(iterator)
+				groups, zs, err := iterator.Find(0, len(tc.probe), []*vector.Vector{keys})
+				require.NoError(t, err)
+				require.Equal(t, []int64{1, 1}, zs)
+				require.NotZero(t, groups[0])
+				require.NotZero(t, groups[1])
+				require.NotEqual(t, groups[0], groups[1])
+			}
+		})
+	}
+}
+
 func TestDedupBatchRewriteRecollectsOptionalKeysWithoutUnsafeReplay(
 	t *testing.T,
 ) {
@@ -960,9 +967,9 @@ func TestDedupBatchRewriteRecollectsOptionalKeysWithoutUnsafeReplay(
 		"canonical rebuild should preserve the runtime-filter optimization")
 	require.False(t, rebuildSafe,
 		"a failed build cannot replay across an in-place Dedup rewrite")
-	require.Len(t, tc.arg.ctr.hashmapBuilder.UniqueJoinKeys, 1)
+	require.Len(t, tc.arg.ctr.hashmapBuilder.uniqueKeys.first.vecs, 1)
 	require.Equal(t, 2,
-		tc.arg.ctr.hashmapBuilder.UniqueJoinKeys[0].Length())
+		tc.arg.ctr.hashmapBuilder.uniqueKeys.first.vecs[0].Length())
 	require.Equal(t, 2,
 		tc.arg.ctr.hashmapBuilder.InputBatchRowCount)
 	require.Equal(t, uint64(2),
@@ -1192,7 +1199,7 @@ func TestHashBuildFloatRuntimeFilterClosesSignedZero(t *testing.T) {
 			require.NoError(t, tc.arg.Prepare(tc.proc))
 
 			build := batch.NewWithSize(1)
-			build.Vecs[0] = vector.NewVec(test.typ)
+			build.Vecs[0] = vector.NewVec(test.typ, tc.proc.Mp())
 			switch test.typ.Oid {
 			case types.T_float32:
 				zero := float32(0)
@@ -1233,7 +1240,7 @@ func TestHashBuildFloatRuntimeFilterClosesSignedZero(t *testing.T) {
 			require.Equal(t, int32(message.RuntimeFilter_IN), runtimeFilter.Typ)
 			require.Equal(t, int32(3), runtimeFilter.Card)
 
-			payload := vector.NewVec(types.T_any.ToType())
+			payload := vector.NewVec(types.T_any.ToType(), tc.proc.Mp())
 			require.NoError(t, payload.UnmarshalBinary(runtimeFilter.Data))
 			require.Equal(t, test.typ.Oid, payload.GetType().Oid)
 			require.Equal(t, 3, payload.Length())
@@ -1276,7 +1283,7 @@ func TestHashBuildFloatRuntimeFilterClosesSignedZero(t *testing.T) {
 			require.True(t, joinResult.IsSuccess())
 			require.Equal(t, uint64(2), joinResult.JoinMap().GetGroupCount())
 			joinResult.JoinMap().Free()
-			require.Nil(t, tc.arg.ctr.hashmapBuilder.UniqueJoinKeys)
+			require.Nil(t, tc.arg.ctr.hashmapBuilder.uniqueKeys.first.vecs)
 		})
 	}
 }
@@ -1305,11 +1312,12 @@ func TestHashBuildFloatRuntimeFilterAllocationFailureFallsBackToPass(t *testing.
 	require.NoError(t, err)
 	installTestExecutionResourceBudget(t, arg, generation)
 
-	keyVec := vector.NewOffHeapVecWithType(typ)
+	keyVec := vector.NewVec(typ, mp)
 	require.NoError(t, keyVec.PreExtend(256, mp))
 	keyVec.SetLength(keyVec.Capacity())
 	arg.ctr.hashmapBuilder.InputBatchRowCount = keyVec.Length()
-	arg.ctr.hashmapBuilder.UniqueJoinKeys = []*vector.Vector{keyVec}
+	arg.ctr.hashmapBuilder.uniqueKeys.first.vecs = []*vector.Vector{keyVec}
+	arg.ctr.hashmapBuilder.uniqueKeys.first.mp = keyVec.MPool()
 
 	var filler []byte
 	defer func() {
@@ -1330,7 +1338,7 @@ func TestHashBuildFloatRuntimeFilterAllocationFailureFallsBackToPass(t *testing.
 	require.NoError(t, arg.handleRuntimeFilter(proc))
 	require.True(t, arg.ctr.runtimeFilterDone)
 	require.False(t, arg.ctr.runtimeFilterIn)
-	require.Nil(t, arg.ctr.hashmapBuilder.UniqueJoinKeys)
+	require.Nil(t, arg.ctr.hashmapBuilder.uniqueKeys.first.vecs)
 	require.Zero(t, generation.RejectCount())
 	require.Zero(t, generation.Used())
 	extra := arg.OpAnalyzer.GetOpStats().ExtraStats
@@ -1481,15 +1489,17 @@ func TestRuntimeFilterPayloadStateContract(t *testing.T) {
 			tc.arg.ctr.hashmapBuilder.InputBatchRowCount = test.inputRows
 			switch test.keyState {
 			case "nil":
-				tc.arg.ctr.hashmapBuilder.UniqueJoinKeys = []*vector.Vector{nil}
+				tc.arg.ctr.hashmapBuilder.uniqueKeys.first.vecs = []*vector.Vector{nil}
 			case "empty":
-				tc.arg.ctr.hashmapBuilder.UniqueJoinKeys = []*vector.Vector{
-					vector.NewVec(types.T_int32.ToType()),
+				tc.arg.ctr.hashmapBuilder.uniqueKeys.first.vecs = []*vector.Vector{
+					vector.NewVec(types.T_int32.ToType(), tc.proc.Mp()),
 				}
+				tc.arg.ctr.hashmapBuilder.uniqueKeys.first.mp = tc.proc.Mp()
 			case "value":
-				tc.arg.ctr.hashmapBuilder.UniqueJoinKeys = []*vector.Vector{
+				tc.arg.ctr.hashmapBuilder.uniqueKeys.first.vecs = []*vector.Vector{
 					testutil.MakeInt32Vector([]int32{1}, nil, tc.proc.Mp()),
 				}
+				tc.arg.ctr.hashmapBuilder.uniqueKeys.first.mp = tc.proc.Mp()
 			}
 
 			require.NotPanics(t, func() {
@@ -1497,7 +1507,7 @@ func TestRuntimeFilterPayloadStateContract(t *testing.T) {
 			})
 			require.True(t, tc.arg.ctr.runtimeFilterDone)
 			require.False(t, tc.arg.ctr.runtimeFilterIn)
-			require.Nil(t, tc.arg.ctr.hashmapBuilder.UniqueJoinKeys)
+			require.Nil(t, tc.arg.ctr.hashmapBuilder.uniqueKeys.first.vecs)
 
 			receiver := message.NewMessageReceiver(
 				[]int32{spec.Tag},
@@ -1572,7 +1582,7 @@ func TestScalarRuntimeFilterUsesActualCardinality(t *testing.T) {
 			if test.wantType == message.RuntimeFilter_IN {
 				require.True(t, tc.arg.ctr.runtimeFilterIn)
 				require.Equal(t, int32(1), runtimeFilter.Card)
-				payload := vector.NewVec(types.T_any.ToType())
+				payload := vector.NewVec(types.T_any.ToType(), tc.proc.Mp())
 				require.NoError(t, payload.UnmarshalBinary(runtimeFilter.Data))
 				require.Equal(t, []int32{test.wantValue},
 					vector.MustFixedColNoTypeCheck[int32](payload))
@@ -1640,8 +1650,8 @@ func TestRuntimeFilterStaleProbeContractFailsOpen(t *testing.T) {
 	tc.arg.ctr.hashmapBuilder.InputBatchRowCount = 1
 
 	oracleBatch := batch.NewWithSize(2)
-	oracleBatch.Vecs[0] = vector.NewVec(probeType)
-	oracleBatch.Vecs[1] = vector.NewVec(payloadType)
+	oracleBatch.Vecs[0] = vector.NewVec(probeType, tc.proc.Mp())
+	oracleBatch.Vecs[1] = vector.NewVec(payloadType, tc.proc.Mp())
 	require.NoError(t, vector.AppendFixed(
 		oracleBatch.Vecs[0], types.Decimal64(100), false, tc.proc.Mp()))
 	require.NoError(t, vector.AppendFixed(
@@ -1678,14 +1688,15 @@ func TestRuntimeFilterStaleProbeContractFailsOpen(t *testing.T) {
 	// 1.000, while both the build spec and materialized payload use scale 3.
 	// A build-only self-pair check would accept raw value 1000 and could reject
 	// the SQL-equal probe raw value 100.
-	payload := vector.NewVec(payloadType)
+	payload := vector.NewVec(payloadType, tc.proc.Mp())
 	require.NoError(t, vector.AppendFixed(payload, types.Decimal64(1000), false, tc.proc.Mp()))
-	tc.arg.ctr.hashmapBuilder.UniqueJoinKeys = []*vector.Vector{payload}
+	tc.arg.ctr.hashmapBuilder.uniqueKeys.first.vecs = []*vector.Vector{payload}
+	tc.arg.ctr.hashmapBuilder.uniqueKeys.first.mp = payload.MPool()
 
 	require.NoError(t, tc.arg.handleRuntimeFilter(tc.proc))
 	require.True(t, tc.arg.ctr.runtimeFilterDone)
 	require.False(t, tc.arg.ctr.runtimeFilterIn)
-	require.Nil(t, tc.arg.ctr.hashmapBuilder.UniqueJoinKeys)
+	require.Nil(t, tc.arg.ctr.hashmapBuilder.uniqueKeys.first.vecs)
 
 	receiver := message.NewMessageReceiver(
 		[]int32{spec.Tag},
@@ -1717,14 +1728,15 @@ func TestRuntimeFilterExplicitDecimalContractProducesIn(t *testing.T) {
 	generation, err := budget.OpenGeneration(1)
 	require.NoError(t, err)
 	installTestExecutionResourceBudget(t, tc.arg, generation)
-	payload := vector.NewVec(decimalType)
+	payload := vector.NewVec(decimalType, tc.proc.Mp())
 	require.NoError(t, vector.AppendFixed(
 		payload, types.Decimal64(1000), false, tc.proc.Mp()))
-	tc.arg.ctr.hashmapBuilder.UniqueJoinKeys = []*vector.Vector{payload}
+	tc.arg.ctr.hashmapBuilder.uniqueKeys.first.vecs = []*vector.Vector{payload}
+	tc.arg.ctr.hashmapBuilder.uniqueKeys.first.mp = payload.MPool()
 	require.NoError(t, tc.arg.handleRuntimeFilter(tc.proc))
 	require.True(t, tc.arg.ctr.runtimeFilterDone)
 	require.True(t, tc.arg.ctr.runtimeFilterIn)
-	require.Nil(t, tc.arg.ctr.hashmapBuilder.UniqueJoinKeys)
+	require.Nil(t, tc.arg.ctr.hashmapBuilder.uniqueKeys.first.vecs)
 
 	receiver := message.NewMessageReceiver(
 		[]int32{spec.Tag},
@@ -1762,10 +1774,11 @@ func TestDirectRuntimeFilterUsesDeclaredHashSlot(t *testing.T) {
 	generation, err := budget.OpenGeneration(1)
 	require.NoError(t, err)
 	installTestExecutionResourceBudget(t, tc.arg, generation)
-	tc.arg.ctr.hashmapBuilder.UniqueJoinKeys = []*vector.Vector{
+	tc.arg.ctr.hashmapBuilder.uniqueKeys.first.vecs = []*vector.Vector{
 		testutil.MakeInt32Vector([]int32{901, 902}, nil, tc.proc.Mp()),
 		testutil.MakeInt32Vector([]int32{11, 12}, nil, tc.proc.Mp()),
 	}
+	tc.arg.ctr.hashmapBuilder.uniqueKeys.first.mp = tc.proc.Mp()
 	require.NoError(t, tc.arg.handleRuntimeFilter(tc.proc))
 	receiver := message.NewMessageReceiver(
 		[]int32{spec.Tag},
@@ -1780,7 +1793,7 @@ func TestDirectRuntimeFilterUsesDeclaredHashSlot(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, int32(message.RuntimeFilter_IN), runtimeFilter.Typ)
 
-	payload := vector.NewVec(types.T_any.ToType())
+	payload := vector.NewVec(types.T_any.ToType(), tc.proc.Mp())
 	require.NoError(t, payload.UnmarshalBinary(runtimeFilter.Data))
 	require.True(t, payload.GetSorted(),
 		"the runtime-filter producer must publish comparator-ordered metadata")
@@ -1873,9 +1886,10 @@ func TestHashBuildSerializedRuntimeFilterCastAllocationFailureFallsBackToPass(t 
 	require.NoError(t, err)
 	installTestExecutionResourceBudget(t, arg, generation)
 	arg.ctr.hashmapBuilder.InputBatchRowCount = 1
-	arg.ctr.hashmapBuilder.UniqueJoinKeys = []*vector.Vector{
+	arg.ctr.hashmapBuilder.uniqueKeys.first.vecs = []*vector.Vector{
 		testutil.MakeInt64Vector([]int64{1}, nil, mp),
 	}
+	arg.ctr.hashmapBuilder.uniqueKeys.first.mp = mp
 
 	service := proc.GetService()
 	rt := moruntime.ServiceRuntime(service)
@@ -1909,7 +1923,7 @@ func TestHashBuildSerializedRuntimeFilterCastAllocationFailureFallsBackToPass(t 
 	require.NoError(t, arg.handleRuntimeFilter(proc))
 	require.True(t, arg.ctr.runtimeFilterDone)
 	require.False(t, arg.ctr.runtimeFilterIn)
-	require.Nil(t, arg.ctr.hashmapBuilder.UniqueJoinKeys)
+	require.Nil(t, arg.ctr.hashmapBuilder.uniqueKeys.first.vecs)
 	require.Zero(t, generation.RejectCount())
 	require.Zero(t, generation.Used())
 	require.NotZero(t, generation.Peak())
@@ -1997,10 +2011,11 @@ func TestSerializedRuntimeFilterNarrowingExecution(t *testing.T) {
 			generation, err := budget.OpenGeneration(1)
 			require.NoError(t, err)
 			installTestExecutionResourceBudget(t, tc.arg, generation)
-			tc.arg.ctr.hashmapBuilder.UniqueJoinKeys = []*vector.Vector{
+			tc.arg.ctr.hashmapBuilder.uniqueKeys.first.vecs = []*vector.Vector{
 				testutil.MakeInt64Vector(test.wide, nil, tc.proc.Mp()),
 				testutil.MakeInt32Vector(test.direct, nil, tc.proc.Mp()),
 			}
+			tc.arg.ctr.hashmapBuilder.uniqueKeys.first.mp = tc.proc.Mp()
 
 			service := tc.proc.GetService()
 			rt := moruntime.ServiceRuntime(service)
@@ -2016,7 +2031,7 @@ func TestSerializedRuntimeFilterNarrowingExecution(t *testing.T) {
 
 			require.NoError(t, tc.arg.handleRuntimeFilter(tc.proc))
 			require.True(t, tc.arg.ctr.runtimeFilterDone)
-			require.Nil(t, tc.arg.ctr.hashmapBuilder.UniqueJoinKeys)
+			require.Nil(t, tc.arg.ctr.hashmapBuilder.uniqueKeys.first.vecs)
 
 			receiver := message.NewMessageReceiver(
 				[]int32{spec.Tag},
@@ -2032,7 +2047,7 @@ func TestSerializedRuntimeFilterNarrowingExecution(t *testing.T) {
 
 			if test.expectedRF == message.RuntimeFilter_IN {
 				require.Equal(t, int32(len(test.wide)), runtimeFilter.Card)
-				payload := vector.NewVec(types.T_any.ToType())
+				payload := vector.NewVec(types.T_any.ToType(), tc.proc.Mp())
 				require.NoError(t, payload.UnmarshalBinary(runtimeFilter.Data))
 				require.Equal(t, len(test.wide), payload.Length())
 				expected := make(map[string]struct{}, len(test.wide))
@@ -2090,10 +2105,11 @@ func TestSerializedRuntimeFilterUsesTightBudgetAndProducesIn(t *testing.T) {
 		first[i] = int32(i)
 		second[i] = int32(i * 2)
 	}
-	tc.arg.ctr.hashmapBuilder.UniqueJoinKeys = []*vector.Vector{
+	tc.arg.ctr.hashmapBuilder.uniqueKeys.first.vecs = []*vector.Vector{
 		testutil.MakeInt32Vector(first, nil, tc.proc.Mp()),
 		testutil.MakeInt32Vector(second, nil, tc.proc.Mp()),
 	}
+	tc.arg.ctr.hashmapBuilder.uniqueKeys.first.mp = tc.proc.Mp()
 
 	service := tc.proc.GetService()
 	rt := moruntime.ServiceRuntime(service)
@@ -2114,7 +2130,7 @@ func TestSerializedRuntimeFilterUsesTightBudgetAndProducesIn(t *testing.T) {
 	require.NoError(t, tc.arg.handleRuntimeFilter(tc.proc))
 	require.True(t, tc.arg.ctr.runtimeFilterDone)
 	require.True(t, tc.arg.ctr.runtimeFilterIn)
-	require.Nil(t, tc.arg.ctr.hashmapBuilder.UniqueJoinKeys)
+	require.Nil(t, tc.arg.ctr.hashmapBuilder.uniqueKeys.first.vecs)
 	require.Less(t, generation.Peak(), uint64(512<<10))
 
 	receiver := message.NewMessageReceiver(
@@ -2131,7 +2147,7 @@ func TestSerializedRuntimeFilterUsesTightBudgetAndProducesIn(t *testing.T) {
 	require.Equal(t, int32(message.RuntimeFilter_IN), runtimeFilter.Typ)
 	require.Equal(t, int32(rowCount), runtimeFilter.Card)
 
-	payload := vector.NewVec(types.T_any.ToType())
+	payload := vector.NewVec(types.T_any.ToType(), tc.proc.Mp())
 	require.NoError(t, payload.UnmarshalBinary(runtimeFilter.Data))
 	require.Equal(t, types.T_varchar, payload.GetType().Oid)
 	require.True(t, payload.GetSorted(),
@@ -2172,9 +2188,10 @@ func TestSerializedRuntimeFilterScratchUsesPhysicalAccount(t *testing.T) {
 	installTestExecutionResourceBudget(t, arg, generation)
 
 	value := strings.Repeat("x", 300<<10)
-	arg.ctr.hashmapBuilder.UniqueJoinKeys = []*vector.Vector{
+	arg.ctr.hashmapBuilder.uniqueKeys.first.vecs = []*vector.Vector{
 		testutil.MakeVarcharVector([]string{value}, nil, proc.Mp()),
 	}
+	arg.ctr.hashmapBuilder.uniqueKeys.first.mp = proc.Mp()
 	arg.ctr.hashmapBuilder.InputBatchRowCount = 1
 
 	data, release, rows, usable, err :=
@@ -2228,10 +2245,11 @@ func TestSerializedRuntimeFilterActualComponentMismatchFailsOpen(t *testing.T) {
 		t, tc.proc, 107, 100, []types.Type{declaredType}, false)
 	tc.arg.RuntimeFilterSpec = spec
 	tc.arg.ctr.hashmapBuilder.InputBatchRowCount = 1
-	actual := vector.NewVec(actualType)
+	actual := vector.NewVec(actualType, tc.proc.Mp())
 	require.NoError(t, vector.AppendFixed(
 		actual, types.Decimal64(1000), false, tc.proc.Mp()))
-	tc.arg.ctr.hashmapBuilder.UniqueJoinKeys = []*vector.Vector{actual}
+	tc.arg.ctr.hashmapBuilder.uniqueKeys.first.vecs = []*vector.Vector{actual}
+	tc.arg.ctr.hashmapBuilder.uniqueKeys.first.mp = actual.MPool()
 
 	service := tc.proc.GetService()
 	rt := moruntime.ServiceRuntime(service)
@@ -2314,10 +2332,11 @@ func TestSerializedRuntimeFilterMetadataMismatchFailsOpen(t *testing.T) {
 			test.mutate(spec)
 			tc.arg.RuntimeFilterSpec = spec
 			tc.arg.ctr.hashmapBuilder.InputBatchRowCount = 1
-			tc.arg.ctr.hashmapBuilder.UniqueJoinKeys = []*vector.Vector{
+			tc.arg.ctr.hashmapBuilder.uniqueKeys.first.vecs = []*vector.Vector{
 				testutil.MakeInt32Vector(
 					[]int32{1}, nil, tc.proc.Mp()),
 			}
+			tc.arg.ctr.hashmapBuilder.uniqueKeys.first.mp = tc.proc.Mp()
 
 			require.NoError(t, tc.arg.handleRuntimeFilter(tc.proc))
 			receiver := message.NewMessageReceiver(
@@ -2341,27 +2360,42 @@ func TestSerializedRuntimeFilterMetadataMismatchFailsOpen(t *testing.T) {
 func TestRuntimeFilterMarshalBudgetAdmissionFallsBackToPass(t *testing.T) {
 	tests := []struct {
 		name       string
+		wide       bool
 		membership bool
 		mustApply  bool
 		wantErr    bool
 	}{
 		{name: "in"},
+		{name: "wide binary key in", wide: true},
 		{name: "unique join keys", membership: true},
 		{name: "required unique join keys", membership: true, mustApply: true, wantErr: true},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			tc := newTestCase(t, []types.Type{types.T_int32.ToType()},
-				[]*plan.Expr{newExpr(0, types.T_int32.ToType())})
+			typ := types.T_int32.ToType()
+			if test.wide {
+				typ = types.T_varchar.ToType()
+			}
+			tc := newTestCase(t, []types.Type{typ}, []*plan.Expr{newExpr(0, typ)})
+			var generation *process.ExecutionResourceGeneration
+			t.Cleanup(func() {
+				tc.arg.Free(tc.proc, false, nil)
+				tc.proc.GetMessageBoard().Reset()
+				if generation != nil {
+					generation.Close()
+				}
+				tc.proc.Free()
+				require.Zero(t, tc.proc.Mp().CurrNB())
+			})
 			spec := &plan.RuntimeFilterSpec{
 				Tag:                 101,
 				UpperLimit:          100,
-				BuildExpr:           newExpr(0, types.T_int32.ToType()),
+				BuildExpr:           newExpr(0, typ),
 				UseMembershipFilter: test.membership,
 				MustApply:           test.mustApply,
 				KeyEncoding:         plan.RuntimeFilterKeyEncoding_RUNTIME_FILTER_KEY_RAW_V1,
-				ProbeType:           runtimeFilterPlanType(types.T_int32.ToType()),
+				ProbeType:           runtimeFilterPlanType(typ),
 			}
 			if test.membership {
 				spec.BuildExpr = nil
@@ -2370,11 +2404,20 @@ func TestRuntimeFilterMarshalBudgetAdmissionFallsBackToPass(t *testing.T) {
 			tc.arg.OpAnalyzer = process.NewAnalyzer(0, false, false, "hash build")
 			tc.arg.ctr.hashmapBuilder.InputBatchRowCount = 1
 			budget := process.MustNewExecutionResourceBudget(1, 1)
-			generation, err := budget.OpenGeneration(1)
+			var err error
+			generation, err = budget.OpenGeneration(1)
 			require.NoError(t, err)
 			installTestExecutionResourceBudget(t, tc.arg, generation)
-			tc.arg.ctr.hashmapBuilder.UniqueJoinKeys = []*vector.Vector{
-				testutil.MakeInt32Vector([]int32{1}, nil, tc.proc.Mp()),
+			if test.wide {
+				tc.arg.ctr.hashmapBuilder.uniqueKeys.first.vecs = []*vector.Vector{
+					testutil.MakeVarcharVector([]string{strings.Repeat("x", 8192)}, nil, tc.proc.Mp()),
+				}
+				tc.arg.ctr.hashmapBuilder.uniqueKeys.first.mp = tc.proc.Mp()
+			} else {
+				tc.arg.ctr.hashmapBuilder.uniqueKeys.first.vecs = []*vector.Vector{
+					testutil.MakeInt32Vector([]int32{1}, nil, tc.proc.Mp()),
+				}
+				tc.arg.ctr.hashmapBuilder.uniqueKeys.first.mp = tc.proc.Mp()
 			}
 
 			handleErr := tc.arg.handleRuntimeFilter(tc.proc)
@@ -2385,7 +2428,7 @@ func TestRuntimeFilterMarshalBudgetAdmissionFallsBackToPass(t *testing.T) {
 			}
 			require.True(t, tc.arg.ctr.runtimeFilterDone)
 			require.False(t, tc.arg.ctr.runtimeFilterIn)
-			require.Nil(t, tc.arg.ctr.hashmapBuilder.UniqueJoinKeys)
+			require.Nil(t, tc.arg.ctr.hashmapBuilder.uniqueKeys.first.vecs)
 			require.Zero(t, generation.Used())
 			require.Equal(t, uint64(1), generation.RejectCount())
 
@@ -2413,9 +2456,6 @@ func TestRuntimeFilterMarshalBudgetAdmissionFallsBackToPass(t *testing.T) {
 				require.Equal(t, int64(1), extra["HashBuildRuntimeFilterBudgetFallbackCapBytes"])
 			}
 
-			generation.Close()
-			tc.proc.Free()
-			require.Zero(t, tc.proc.Mp().CurrNB())
 		})
 	}
 }
@@ -2551,9 +2591,10 @@ func TestRuntimeFilterMarshalAccountedOneByteShortFallsBackToPass(t *testing.T) 
 		104, 100, types.T_int32.ToType())
 	tc.arg.OpAnalyzer = process.NewAnalyzer(0, false, false, "hash build")
 	tc.arg.ctr.hashmapBuilder.InputBatchRowCount = 4
-	tc.arg.ctr.hashmapBuilder.UniqueJoinKeys = []*vector.Vector{
+	tc.arg.ctr.hashmapBuilder.uniqueKeys.first.vecs = []*vector.Vector{
 		testutil.MakeInt32Vector([]int32{1, 2, 3, 4}, nil, tc.proc.Mp()),
 	}
+	tc.arg.ctr.hashmapBuilder.uniqueKeys.first.mp = tc.proc.Mp()
 
 	require.NoError(t, tc.arg.handleRuntimeFilter(tc.proc))
 	require.Zero(t, account.Snapshot().Used)
@@ -2580,40 +2621,6 @@ func TestRuntimeFilterMarshalAccountedOneByteShortFallsBackToPass(t *testing.T) 
 	_, _, err = registry.CompleteTerminal(account)
 	require.NoError(t, err)
 	generation.Close()
-	tc.proc.Free()
-	require.Zero(t, tc.proc.Mp().CurrNB())
-}
-
-func TestRuntimeFilterWithGroupingKeyFallsBackToPass(t *testing.T) {
-	tc := newTestCase(t, []types.Type{types.T_int32.ToType()},
-		[]*plan.Expr{newExpr(0, types.T_int32.ToType())})
-	tc.arg.RuntimeFilterSpec = &plan.RuntimeFilterSpec{
-		Tag:                 105,
-		UpperLimit:          100,
-		UseMembershipFilter: true,
-	}
-	tc.arg.ctr.hashmapBuilder.InputBatchRowCount = 1
-	tc.arg.ctr.hashmapBuilder.UniqueJoinKeys = []*vector.Vector{
-		vector.NewRollupConst(types.T_int32.ToType(), 1, tc.proc.Mp()),
-	}
-
-	require.NoError(t, tc.arg.handleRuntimeFilter(tc.proc))
-	receiver := message.NewMessageReceiver(
-		[]int32{tc.arg.RuntimeFilterSpec.Tag},
-		message.AddrBroadCastOnCurrentCN(),
-		tc.proc.GetMessageBoard(),
-	)
-	msgs, done, err := receiver.ReceiveMessage(false, tc.proc.Ctx)
-	require.NoError(t, err)
-	require.False(t, done)
-	require.Len(t, msgs, 1)
-	runtimeFilter, ok := msgs[0].(message.RuntimeFilterMessage)
-	require.True(t, ok)
-	require.Equal(t, int32(message.RuntimeFilter_PASS), runtimeFilter.Typ)
-	require.Empty(t, runtimeFilter.Data)
-	require.Nil(t, tc.arg.ctr.hashmapBuilder.UniqueJoinKeys)
-
-	tc.arg.Free(tc.proc, false, nil)
 	tc.proc.Free()
 	require.Zero(t, tc.proc.Mp().CurrNB())
 }
@@ -3224,5 +3231,5 @@ func TestObserveExecutionResourceBudgetUsesGenerationSnapshot(t *testing.T) {
 
 func TestHashBuildExpressionAllocationSiteLedger(t *testing.T) {
 	require.Equal(t, uint8(98), uint8(executionResourceAllocationSiteExpressionData))
-	require.Equal(t, uint8(101), uint8(executionResourceAllocationSiteExpressionGrouping))
+	require.Equal(t, uint8(99), uint8(executionResourceAllocationSiteExpressionArea))
 }

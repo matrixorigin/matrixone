@@ -32,9 +32,14 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/gossip"
 	querypb "github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
@@ -55,6 +60,30 @@ func newTestGlobalStats(
 		owner = value
 	}, opts...)
 	return owner
+}
+
+func TestPatchStatsOwnsShuffleResult(t *testing.T) {
+	gs := &GlobalStats{}
+	key := statsinfo.StatsInfoKey{AccId: 1, DatabaseID: 2, TableID: 3}
+	gs.mu.statsInfoMap = make(map[statsinfo.StatsInfoKey]*statsinfo.StatsInfo)
+	gs.mu.cond = sync.NewCond(&gs.mu.Mutex)
+
+	values := []float64{7, 8}
+	patch := &PatchArgs{ShuffleRangeMap: map[string]*ShuffleRangePartialUpdate{
+		"d": {Result: values},
+	}}
+	require.NoError(t, gs.PatchStats(key, patch))
+	values[0] = 999
+	require.Equal(t, []float64{7, 8}, gs.mu.statsInfoMap[key].ShuffleRangeMap["d"].Result)
+
+	patch.ShuffleRangeMap["d"].Result = nil
+	require.NoError(t, gs.PatchStats(key, patch))
+	require.Equal(t, []float64{7, 8}, gs.mu.statsInfoMap[key].ShuffleRangeMap["d"].Result)
+
+	patch.ShuffleRangeMap["d"].Result = []float64{}
+	require.NoError(t, gs.PatchStats(key, patch))
+	require.NotNil(t, gs.mu.statsInfoMap[key].ShuffleRangeMap["d"].Result)
+	require.Empty(t, gs.mu.statsInfoMap[key].ShuffleRangeMap["d"].Result)
 }
 
 func TestGlobalStatsCloseJoinsOwnedRoots(t *testing.T) {
@@ -231,6 +260,7 @@ func insertTable(
 	e *Engine,
 	did, tid uint64,
 	dname, tname string,
+	cols ...catalog.Column,
 ) (uint64, uint64) {
 	tbl := catalog.Table{
 		AccountId:    0,
@@ -242,24 +272,28 @@ func insertTable(
 		TableName:    tname,
 	}
 	packer := types.NewPacker()
+	defer packer.Close()
 	bat, err := catalog.GenCreateTableTuple(tbl, e.mp, packer)
-	assert.NoError(t, err)
-	_, err = fillRandomRowidAndZeroTs(bat, e.mp)
+	require.NoError(t, err)
+	defer bat.Clean(e.mp)
+	_, _, err = fillRandomRowidAndZeroTs(bat, catalog.MoTablesSchema, e.mp)
 	assert.NoError(t, err)
 	ccache := e.catalog.Load()
 	ccache.InsertTable(bat)
 	tableItem := ccache.GetTableByName(0, did, tname)
 	assert.NotNil(t, tableItem)
-	defs, err := catalog.GenColumnsFromDefs(
-		0,
-		tname,
-		dname,
-		tid,
-		did,
-		catalog.GetDefines(e.service).MoDatabaseTableDefs,
-	)
-	assert.NoError(t, err)
-	cache.InitTableItemWithColumns(tableItem, defs)
+	if len(cols) == 0 {
+		cols, err = catalog.GenColumnsFromDefs(
+			0,
+			tname,
+			dname,
+			tid,
+			did,
+			catalog.GetDefines(e.service).MoDatabaseTableDefs,
+		)
+		require.NoError(t, err)
+	}
+	cache.InitTableItemWithColumns(tableItem, cols)
 	return tableItem.DatabaseId, tableItem.Id
 }
 
@@ -297,26 +331,63 @@ func TestUpdateStats(t *testing.T) {
 		})
 	})
 
-	t.Run("objs", func(t *testing.T) {
+	t.Run("persisted object", func(t *testing.T) {
 		runTest(t, func(ctx context.Context, e *Engine) {
-			did := uint64(1000)
-			dname := "test-db"
-			tid := uint64(1001)
-			tname := "test-table"
-			did1, tid1 := insertTable(t, e, did, tid, dname, tname)
-			assert.Equal(t, did, did1)
-			assert.Equal(t, tid, tid1)
-			k := statsinfo.StatsInfoKey{
-				DatabaseID: did,
-				TableID:    tid,
-			}
-			stats := plan2.NewStatsInfo()
+			columnType := types.T_int64.ToType()
+			typ, err := columnType.Marshal()
+			require.NoError(t, err)
+			rowIDType := types.T_Rowid.ToType()
+			rowID, err := rowIDType.Marshal()
+			require.NoError(t, err)
+			const seqnum = 3
+			did, tid := insertTable(t, e, 1000, 1001, "test-db", "events",
+				catalog.Column{Name: "event_id", Num: 1, Seqnum: seqnum, Typ: typ},
+				catalog.Column{Name: catalog.Row_ID, Num: 2, Seqnum: objectio.SEQNUM_ROWID, Typ: rowID, IsHidden: 1},
+			)
+			item := e.catalog.Load().GetTableByName(0, did, "events")
+			require.True(t, item.SchemaSource().Valid())
+
+			fs, err := fileservice.NewMemoryFS(defines.SharedFileServiceName, fileservice.DisabledCacheConfig, nil)
+			require.NoError(t, err)
+			e.fs = fs
+			bat := batch.NewWithSize(1)
+			bat.Vecs[0] = vector.NewVec(columnType, e.mp)
+			defer bat.Clean(e.mp)
+			values := []int64{10, 20, 30}
+			require.NoError(t, vector.AppendFixedList(bat.Vecs[0], values, nil, e.mp))
+			bat.SetRowCount(len(values))
+			id := objectio.NewObjectid()
+			writer, err := ioutil.NewBlockWriterNew(fs, objectio.BuildObjectNameWithObjectID(&id), 0, []uint16{seqnum}, false)
+			require.NoError(t, err)
+			_, err = writer.WriteBatch(bat)
+			require.NoError(t, err)
+			_, _, err = writer.Sync(ctx)
+			require.NoError(t, err)
+
+			ts := types.BuildTS(1, 0)
 			ps := logtailreplay.NewPartitionState("", true, tid, false)
-			updated, _ := e.globalStats.executeStatsUpdate(ctx, ps, k, stats)
-			assert.True(t, updated)
-		}, WithApproxObjectNumUpdater(func() int64 {
-			return 10
-		}))
+			ps.UpdateDuration(types.TS{}, types.MaxTs())
+			require.NoError(t, ps.HandleObjectEntry(ctx, nil, objectio.ObjectEntry{
+				ObjectStats: writer.GetObjectStats(),
+				CreateTime:  ts,
+			}, false))
+
+			key := statsinfo.StatsInfoKey{DatabaseID: did, TableID: tid}
+			borrowed := plan2.NewStatsInfo()
+			updated, ratio := e.globalStats.executeStatsUpdate(ctx, ps, key, borrowed)
+			require.True(t, updated)
+			require.Equal(t, 1.0, ratio)
+			require.Equal(t, float64(len(values)), borrowed.TableCnt)
+			require.EqualValues(t, 1, borrowed.AccurateObjectNumber)
+			require.EqualValues(t, 1, borrowed.BlockNumber)
+			require.Equal(t, 3.0, borrowed.NdvMap["event_id"])
+
+			owned := plan2.NewStatsInfo()
+			req := newUpdateStatsRequest(item.ReadPlanTableDef(), ps, fs, ts, 1, owned)
+			_, err = CollectAndCalculateStats(ctx, req, e.globalStats.concurrentExecutor)
+			require.NoError(t, err)
+			require.Equal(t, owned, borrowed)
+		})
 	})
 }
 
@@ -540,29 +611,7 @@ func TestGetMinMaxValueByFloat64_Decimal(t *testing.T) {
 	})
 }
 
-// calculateConcurrency is a helper function that mirrors the concurrency calculation logic
-// in NewGlobalStats. This allows us to test the logic independently.
-func calculateConcurrency(gomaxprocs, updateWorkerFactor int) (executorConcurrency, updateWorkerConcurrency int) {
-	executorConcurrency = gomaxprocs
-	if updateWorkerFactor > 0 {
-		executorConcurrency = executorConcurrency * updateWorkerFactor
-	}
-	// Apply limits: min MinExecutorConcurrency, max MaxExecutorConcurrency
-	if executorConcurrency < MinExecutorConcurrency {
-		executorConcurrency = MinExecutorConcurrency
-	}
-	if executorConcurrency > MaxExecutorConcurrency {
-		executorConcurrency = MaxExecutorConcurrency
-	}
-	// Calculate updateWorker concurrency: executorConcurrency / WorkerConcurrencyRatio, but minimum MinWorkerConcurrency
-	updateWorkerConcurrency = executorConcurrency / WorkerConcurrencyRatio
-	if updateWorkerConcurrency < MinWorkerConcurrency {
-		updateWorkerConcurrency = MinWorkerConcurrency
-	}
-	return executorConcurrency, updateWorkerConcurrency
-}
-
-// TestCalculateConcurrency tests the concurrency calculation logic with various scenarios
+// TestCalculateConcurrency checks the production pool sizing across boundary cases.
 func TestCalculateConcurrency(t *testing.T) {
 	tests := []struct {
 		name               string
@@ -721,7 +770,7 @@ func TestCalculateConcurrency(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			executor, worker := calculateConcurrency(tt.gomaxprocs, tt.updateWorkerFactor)
+			executor, worker := globalStatsConcurrency(tt.gomaxprocs, tt.updateWorkerFactor)
 
 			assert.Equal(t, tt.expectedExecutor, executor,
 				"executor concurrency mismatch for %s: expected %d, got %d", tt.description, tt.expectedExecutor, executor)
@@ -739,8 +788,8 @@ func TestCalculateConcurrency(t *testing.T) {
 	}
 }
 
-// TestGlobalStatsConcurrency_ActualCreation tests that GlobalStats actually creates
-// the correct number of goroutines by checking the concurrentExecutor's concurrency
+// TestGlobalStatsConcurrency_ActualCreation checks the executor pool size and
+// the worker sizing used by GlobalStats.
 func TestGlobalStatsConcurrency_ActualCreation(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 
@@ -815,7 +864,7 @@ func TestGlobalStatsConcurrency_ActualCreation(t *testing.T) {
 				"executor concurrency should be <= MaxExecutorConcurrency")
 
 			// Verify worker concurrency matches expected calculation
-			_, expectedWorker := calculateConcurrency(tc.setGOMAXPROCS, tc.updateWorkerFactor)
+			_, expectedWorker := globalStatsConcurrency(tc.setGOMAXPROCS, tc.updateWorkerFactor)
 			assert.Equal(t, tc.expectedWorker, expectedWorker,
 				"worker concurrency calculation should match")
 
@@ -1008,7 +1057,7 @@ func TestGlobalStatsConcurrency_EdgeCases(t *testing.T) {
 				"%s: executor should be <= MaxExecutorConcurrency, got %d", tt.description, executorConcurrency)
 
 			// Verify it matches expected calculation
-			expectedExecutor, expectedWorker := calculateConcurrency(tt.setGOMAXPROCS, tt.updateWorkerFactor)
+			expectedExecutor, expectedWorker := globalStatsConcurrency(tt.setGOMAXPROCS, tt.updateWorkerFactor)
 			assert.Equal(t, expectedExecutor, executorConcurrency,
 				"%s: executor concurrency mismatch", tt.description)
 
@@ -1132,7 +1181,7 @@ func TestGlobalStatsConcurrency_ReductionVerification(t *testing.T) {
 			require.NotNil(t, gs)
 
 			executorConcurrency := gs.concurrentExecutor.GetConcurrency()
-			_, workerConcurrency := calculateConcurrency(tc.setGOMAXPROCS, tc.updateWorkerFactor)
+			_, workerConcurrency := globalStatsConcurrency(tc.setGOMAXPROCS, tc.updateWorkerFactor)
 			actualTotal := executorConcurrency + workerConcurrency
 
 			assert.Equal(t, tc.newTotal, actualTotal,
@@ -2052,6 +2101,92 @@ func TestStatsPublicationRejectsStoppedOwnerLifecycle(t *testing.T) {
 	gs.updatingMu.Unlock()
 }
 
+func TestStatsPublicationCanceledWhileWaitingForCache(t *testing.T) {
+	for _, scenario := range []string{"request", "owner", "automatic owner"} {
+		t.Run(scenario, func(t *testing.T) {
+			key := statsinfo.StatsInfoKey{TableID: 42}
+			old, fresh := plan2.NewStatsInfo(), plan2.NewStatsInfo()
+			generation := &updateRecord{inProgress: true}
+			owner, stopOwner := context.WithCancelCause(context.Background())
+			defer stopOwner(nil)
+			ctx, stopRequest := context.WithCancelCause(context.Background())
+			defer stopRequest(nil)
+			gs := &GlobalStats{ctx: owner}
+			gs.mu.statsInfoMap = map[statsinfo.StatsInfoKey]*statsinfo.StatsInfo{key: old}
+			gs.mu.tableDefVersions = map[statsinfo.StatsInfoKey]uint32{key: 7}
+			gs.updatingMu.updating = map[statsinfo.StatsInfoKey]*updateRecord{key: generation}
+
+			type result struct {
+				published bool
+				err       error
+			}
+			done := make(chan result, 1)
+			gs.observationMu.RLock()
+			locked := true
+			finished := false
+			defer func() {
+				if locked {
+					gs.observationMu.RUnlock()
+				}
+				if !finished {
+					select {
+					case <-done:
+					case <-time.After(5 * time.Second):
+						t.Error("publication goroutine did not exit")
+					}
+				}
+			}()
+			go func() {
+				if scenario == "automatic owner" {
+					done <- result{published: gs.completeAutomaticStatsCacheUpdate(key, generation, fresh, true)}
+					return
+				}
+				published, err := gs.publishStatsForGeneration(ctx, key, generation, fresh)
+				done <- result{published: published, err: err}
+			}()
+
+			// A queued RWMutex writer prevents new readers. This is the observable
+			// handoff after generation validation and before cache publication.
+			guard := time.NewTimer(5 * time.Second)
+			defer guard.Stop()
+			for gs.observationMu.TryRLock() {
+				gs.observationMu.RUnlock()
+				select {
+				case <-guard.C:
+					t.Fatal("publication did not reserve the observation write lock")
+				default:
+					goruntime.Gosched()
+				}
+			}
+			want := fmt.Errorf("stop %s publication", scenario)
+			if scenario == "request" {
+				stopRequest(want)
+			} else {
+				stopOwner(want)
+			}
+			gs.observationMu.RUnlock()
+			locked = false
+			select {
+			case got := <-done:
+				finished = true
+				require.False(t, got.published)
+				if scenario == "automatic owner" {
+					require.NoError(t, got.err)
+				} else {
+					require.ErrorIs(t, got.err, want)
+				}
+			case <-guard.C:
+				t.Fatal("publication did not return after the observation finished")
+			}
+			gs.mu.Lock()
+			current, version := gs.mu.statsInfoMap[key], gs.mu.tableDefVersions[key]
+			gs.mu.Unlock()
+			require.Same(t, old, current)
+			require.Equal(t, uint32(7), version)
+		})
+	}
+}
+
 func TestMetadataRefreshClearsSchemaBoundObservationVersion(t *testing.T) {
 	key := statsinfo.StatsInfoKey{AccId: 1, DatabaseID: 10, TableID: 42}
 	old := plan2.NewStatsInfo()
@@ -2863,4 +2998,106 @@ func TestGlobalStatsGetReleasesRemoteResponseWithoutStatsPayload(t *testing.T) {
 		require.Equal(t, key, *qc.request.GetStatsInfoRequest.StatsInfoKey)
 		require.Equal(t, int32(1), qc.releases.Load())
 	})
+}
+
+func TestGlobalStatsCloseDuringSynchronousPublicationDoesNotStartRoots(t *testing.T) {
+	gs := NewGlobalStats(context.Background(), nil, nil, func(value *GlobalStats) {
+		value.Close()
+	})
+	require.True(t, gs.startSealed)
+	require.Nil(t, gs.concurrentExecutor)
+	select {
+	case <-gs.lifecycleDone():
+	default:
+		t.Fatal("published owner is not closed")
+	}
+	gs.Close()
+}
+
+func TestGlobalStatsCloseBeforePublicationReturnsDoesNotStartRoots(t *testing.T) {
+	published := make(chan *GlobalStats, 1)
+	resume := make(chan struct{})
+	done := make(chan *GlobalStats, 1)
+	go func() {
+		done <- NewGlobalStats(context.Background(), nil, nil, func(value *GlobalStats) {
+			published <- value
+			<-resume
+		})
+	}()
+	gs := <-published
+	gs.Close()
+	close(resume)
+	require.Same(t, gs, <-done)
+	require.True(t, gs.startSealed)
+	require.Nil(t, gs.concurrentExecutor)
+}
+
+func TestGlobalStatsCloseFromOptionBeforePanic(t *testing.T) {
+	var owner *GlobalStats
+	require.PanicsWithValue(t, "option after close", func() {
+		NewGlobalStats(context.Background(), nil, nil, func(value *GlobalStats) { owner = value }, func(value *GlobalStats) {
+			value.Close()
+			panic("option after close")
+		})
+	})
+	require.NotNil(t, owner)
+	require.True(t, owner.startSealed)
+	require.Nil(t, owner.concurrentExecutor)
+	owner.Close()
+}
+
+func TestGlobalStatsCloseAfterRootStartup(t *testing.T) {
+	published := make(chan *GlobalStats, 1)
+	started, release := make(chan struct{}), make(chan struct{})
+	constructed := make(chan *GlobalStats, 1)
+	go func() {
+		constructed <- NewGlobalStats(context.Background(), nil, nil, func(value *GlobalStats) { published <- value }, func(value *GlobalStats) {
+			value.afterRootsStarted = func() { close(started); <-release }
+		})
+	}()
+	gs := <-published
+	<-started
+	locked := gs.startMu.TryLock()
+	if locked {
+		gs.startMu.Unlock()
+	}
+	closed := make(chan struct{})
+	closeStarted := make(chan struct{})
+	go func() { close(closeStarted); gs.Close(); close(closed) }()
+	<-closeStarted
+	close(release)
+	actual := <-constructed
+	<-closed
+	require.Same(t, gs, actual)
+	require.False(t, locked, "startup must retain its lifecycle fence")
+	ex, ok := gs.concurrentExecutor.(*concurrentExecutor)
+	require.True(t, ok)
+	select {
+	case <-ex.done:
+	default:
+		t.Fatal("Close did not join the executor")
+	}
+	select {
+	case <-gs.lifecycleDone():
+	default:
+		t.Fatal("owner context was not canceled")
+	}
+}
+
+func TestGlobalStatsStartupPanicReleasesFenceAndJoins(t *testing.T) {
+	var owner *GlobalStats
+	require.PanicsWithValue(t, "startup failed", func() {
+		NewGlobalStats(context.Background(), nil, nil, func(value *GlobalStats) { owner = value }, func(value *GlobalStats) {
+			value.afterRootsStarted = func() { panic("startup failed") }
+		})
+	})
+	require.NotNil(t, owner)
+	ex, ok := owner.concurrentExecutor.(*concurrentExecutor)
+	require.True(t, ok)
+	select {
+	case <-ex.done:
+	default:
+		t.Fatal("startup panic did not join executor")
+	}
+	owner.Close()
 }

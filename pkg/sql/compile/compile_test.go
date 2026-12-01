@@ -18,8 +18,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	goruntime "runtime"
 	godebug "runtime/debug"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -37,7 +39,6 @@ import (
 	mock_lock "github.com/matrixorigin/matrixone/pkg/frontend/test/mock_lock"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	lockpb "github.com/matrixorigin/matrixone/pkg/pb/lock"
-	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	statspb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
@@ -53,19 +54,17 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
-	"github.com/matrixorigin/matrixone/pkg/common/buffer"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dependent"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/dispatch"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/group"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
 	limitop "github.com/matrixorigin/matrixone/pkg/sql/colexec/limit"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
-	orderop "github.com/matrixorigin/matrixone/pkg/sql/colexec/order"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/mergerecursive"
 	partitionop "github.com/matrixorigin/matrixone/pkg/sql/colexec/partition"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/projection"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/shuffle"
@@ -85,7 +84,7 @@ import (
 func TestBroadcastJoinUsesHashAfterPreparedDiagnosticProof(t *testing.T) {
 	ctx := plan2.NewMockCompilerContext(true, newPlanTestProcess(t))
 	proc := ctx.GetProcess()
-	params := vector.NewVec(types.T_text.ToType())
+	params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 	defer func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) }()
 	require.NoError(t, vector.AppendBytes(params, []byte("00:00:01"), false, proc.Mp()))
 	proc.SetPrepareParams(params)
@@ -295,6 +294,18 @@ func TestCompileMongoDBQueryDiagnosticsAreRedacted(t *testing.T) {
 	}
 }
 
+func TestScalarReaderLimitRequiresStorageQualification(t *testing.T) {
+	key := plan2.GetColExpr(plan.Type{Id: int32(types.T_int64)}, 0, 0)
+	param := &plan.IndexReaderParam{OrderBy: []*plan.OrderBySpec{{Expr: key}}, Limit: plan2.MakePlan2Uint64ConstExprWithType(3)}
+	rowFilter := plan2.MakePlan2BoolConstExprWithType(true)
+	source := &Source{IndexReaderParam: param, node: &plan.Node{FilterList: []*plan.Expr{rowFilter}}}
+	require.Nil(t, source.readerIndexParam())
+	source.FilterExpr = rowFilter
+	require.Same(t, param, source.readerIndexParam())
+	source.RuntimeFilterSpecs = []*plan.RuntimeFilterSpec{{}}
+	require.Nil(t, source.readerIndexParam())
+}
+
 func TestFilterScanStorageExprsExcludesVolatilePredicates(t *testing.T) {
 	randFn, err := function.GetFunctionByName(context.Background(), "rand", nil)
 	require.NoError(t, err)
@@ -305,6 +316,37 @@ func TestFilterScanStorageExprsExcludesVolatilePredicates(t *testing.T) {
 
 	filters := filterScanStorageExprs(nil, []*plan.Expr{stable, volatile}, false)
 	require.Equal(t, []*plan.Expr{stable}, filters)
+}
+
+func TestAppendTemporalStorageHintsKeepsRowFilterIndependent(t *testing.T) {
+	row := plan2.MakePlan2Int64ConstExprWithType(1)
+	unrelated := plan2.MakePlan2Int64ConstExprWithType(2)
+	helper := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{
+		Obj: function.EncodeOverloadID(function.TEMPORAL_DATETIME_BOUND, 0), ObjName: "__mo_temporal_datetime_bound",
+	}, Args: []*plan.Expr{plan2.MakePlan2BoolConstExprWithType(false)}}}}
+	helper.CandidateFilter = true
+	unmarked := plan2.DeepCopyExpr(helper)
+	unmarked.CandidateFilter = false
+	storage := make([]*plan.Expr, 1, 2)
+	storage[0] = row
+	result := appendCandidateStorageHints(storage, []*plan.Expr{unrelated, unmarked, helper})
+	require.Equal(t, []*plan.Expr{row, helper}, result)
+	require.Nil(t, storage[:2][1])
+	require.Equal(t, []*plan.Expr{row}, appendCandidateStorageHints(storage, nil))
+	staticHint := plan2.MakePlan2Int64ConstExprWithType(3)
+	staticHint.CandidateFilter = true
+	require.Equal(t, []*plan.Expr{row, staticHint}, appendCandidateStorageHints(storage, []*plan.Expr{staticHint}),
+		"a proved hint does not require a runtime-only function")
+	copy := plan2.DeepCopyExpr(helper)
+	copy.Selectivity = 0.25
+	copy.Ndv = 17
+	copy.GetF().Args[0].Selectivity = 0.7
+	require.Equal(t, []*plan.Expr{row, copy}, appendCandidateStorageHints([]*plan.Expr{row, copy}, []*plan.Expr{helper}),
+		"statistics differences must not forward the same candidate twice")
+	different := plan2.DeepCopyExpr(helper)
+	different.GetF().Args = []*plan.Expr{plan2.MakePlan2BoolConstExprWithType(true)}
+	require.Len(t, appendCandidateStorageHints([]*plan.Expr{row, different}, []*plan.Expr{helper}), 3,
+		"different values must not be deduplicated")
 }
 
 func TestCompileRunPreservesBinaryPrepareParamAcrossRetries(t *testing.T) {
@@ -322,7 +364,6 @@ func TestCompileRunPreservesBinaryPrepareParamAcrossRetries(t *testing.T) {
 			ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
 			proc := testutil.NewProcess(t)
 			proc.Base.SessionInfo.ApplySQLSelectLimit = true
-			proc.GetSessionInfo().Buf = buffer.New()
 			proc.SetResolveVariableFunc(func(name string, _, _ bool) (interface{}, error) {
 				if name == plan2.SQLSelectLimitVariable {
 					return ^uint64(0), nil
@@ -333,7 +374,7 @@ func TestCompileRunPreservesBinaryPrepareParamAcrossRetries(t *testing.T) {
 			compilerCtx.SetContext(ctx)
 			stmts, err := mysql.Parse(ctx, "select ?", 1)
 			require.NoError(t, err)
-			query, err := plan2.NewPrepareOptimizer(compilerCtx).Optimize(stmts[0], true)
+			query, err := plan2.NewPrepareOptimizer(compilerCtx).Optimize(stmts[0], true, nil)
 			require.NoError(t, err)
 			pn := &plan.Plan{Plan: &plan.Plan_Query{Query: query}, IsPrepare: true}
 			_, _, err = plan2.ResetPreparePlan(compilerCtx, pn)
@@ -350,7 +391,7 @@ func TestCompileRunPreservesBinaryPrepareParamAcrossRetries(t *testing.T) {
 			proc.ReplaceTopCtx(ctx)
 
 			want := []byte{'A', 'B', 0, 0}
-			params := vector.NewVec(types.T_text.ToType())
+			params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 			require.NoError(t, vector.AppendBytes(params, want, false, proc.Mp()))
 			proc.SetOwnedPrepareParamsWithIsBin(params, []bool{true})
 
@@ -360,7 +401,12 @@ func TestCompileRunPreservesBinaryPrepareParamAcrossRetries(t *testing.T) {
 					return nil
 				}
 				require.Len(t, bat.Vecs, 1)
-				require.True(t, bat.Vecs[0].GetIsBin(), "binary semantics were lost on evaluation %d", evaluations+1)
+				// Vectors carry no binary flag; the consumer derives it from the
+				// final projection and the execution's parameter metadata.
+				query := pn.GetQuery()
+				isBin, err := colexec.ExprIsBinLiteral(proc, query.Nodes[query.Steps[query.MainOutputStep()]].ProjectList[0])
+				require.NoError(t, err)
+				require.True(t, isBin, "binary semantics were lost on evaluation %d", evaluations+1)
 				require.Equal(t, want, bat.Vecs[0].GetBytesAt(0))
 				evaluations++
 				if evaluations <= 2 {
@@ -389,8 +435,148 @@ func TestCompileRunPreservesBinaryPrepareParamAcrossRetries(t *testing.T) {
 			}
 			c.Release()
 			proc.Free()
-			proc.GetSessionInfo().Buf.Free()
 
+		})
+	}
+}
+
+func TestCompileRunPartialAnalysisPreparedReuse(t *testing.T) {
+	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
+	proc := testutil.NewProcess(t)
+	ctrl := gomock.NewController(t)
+	proc.Base.TxnClient, proc.Base.TxnOperator = newTestTxnClientAndOpWithIsolation(ctrl, txn.TxnIsolation_RC)
+	proc.Ctx = ctx
+	proc.ReplaceTopCtx(ctx)
+	compilerCtx := plan2.NewEmptyCompilerContext(newPlanTestProcess(t))
+	compilerCtx.SetContext(ctx)
+
+	const sql = "select 1"
+	stmts, err := mysql.Parse(ctx, sql, 1)
+	require.NoError(t, err)
+	query, err := plan2.NewPrepareOptimizer(compilerCtx).Optimize(stmts[0], false, nil)
+	require.NoError(t, err)
+	pn := &plan.Plan{Plan: &plan.Plan_Query{Query: query}}
+	c := NewCompile("test", "test", sql, "", "", newStubEngine(), proc, stmts[0], false, nil, time.Now())
+	defer func() {
+		c.FreeOperator()
+		c.SetIsPrepare(false)
+		c.Release()
+	}()
+	c.SetIsPrepare(true)
+
+	var outputErr error
+	fill := func(bat *batch.Batch, _ *perfcounter.CounterSet) error {
+		if bat != nil {
+			return outputErr
+		}
+		return nil
+	}
+	require.NoError(t, c.Compile(ctx, pn, fill))
+	_, err = c.Run(0)
+	require.NoError(t, err)
+	require.NotNil(t, c.anal.GetPhyPlan())
+	require.False(t, c.anal.GetPhyPlan().Partial.Interrupted)
+
+	require.NoError(t, c.Reset(proc, time.Now(), fill, sql))
+	aborted, cancel := context.WithCancel(ctx)
+	cancel()
+	proc.ReplaceTopCtx(aborted)
+	_, err = c.Run(0)
+	require.Error(t, err)
+	require.Nil(t, c.anal.GetPartialExecutionQuery())
+	require.False(t, c.anal.GetPhyPlan().Partial.Interrupted)
+	require.Nil(t, c.anal.GetPhyPlan().Resource)
+
+	proc.ReplaceTopCtx(ctx)
+	require.NoError(t, c.Reset(proc, time.Now(), fill, sql))
+	outputErr = moerr.NewInvalidInputNoCtx("test output failure")
+	_, err = c.Run(0)
+	require.ErrorIs(t, err, outputErr)
+	partial, observed := c.anal.GetPhyPlan(), c.anal.GetPartialExecutionQuery()
+	require.NotNil(t, observed)
+	require.True(t, partial.Partial.Interrupted)
+	require.Zero(t, partial.Partial.Attempt)
+	require.NotEmpty(t, partial.LocalScope)
+	require.True(t, slices.ContainsFunc(observed.Nodes, func(n *plan.Node) bool {
+		return n.AnalyzeInfo != nil && n.AnalyzeInfo.OutputRows > 0
+	}))
+
+	outputErr = nil
+	require.NoError(t, c.Reset(proc, time.Now(), fill, sql))
+	_, err = c.Run(0)
+	require.NoError(t, err)
+	require.Nil(t, c.anal.GetPartialExecutionQuery())
+	require.False(t, c.anal.GetPhyPlan().Partial.Interrupted)
+	require.True(t, partial.Partial.Interrupted)
+	require.True(t, slices.ContainsFunc(observed.Nodes, func(n *plan.Node) bool {
+		return n.AnalyzeInfo != nil && n.AnalyzeInfo.OutputRows > 0
+	}))
+}
+
+func TestCompileRunPartialAnalysisRetryGeneration(t *testing.T) {
+	for _, rebuildFails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rebuild fails=%t", rebuildFails), func(t *testing.T) {
+			ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
+			proc := testutil.NewProcess(t)
+			defer proc.Free()
+			proc.Base.TxnClient, proc.Base.TxnOperator = newTier2AutocommitRCTxn(t)
+			proc.Ctx = ctx
+			proc.ReplaceTopCtx(ctx)
+			compilerCtx := plan2.NewEmptyCompilerContext(newPlanTestProcess(t))
+			compilerCtx.SetContext(ctx)
+			const sql = "select 1"
+			stmts, err := mysql.Parse(ctx, sql, 1)
+			require.NoError(t, err)
+			defer stmts[0].Free()
+			optimizer := plan2.NewPrepareOptimizer(compilerCtx)
+			initial, err := optimizer.Optimize(stmts[0], false, nil)
+			require.NoError(t, err)
+
+			c := NewCompile("test", "test", sql, "", "", newStubEngine(), proc, stmts[0], false, nil, time.Now())
+			defer c.Release()
+			terminalErr := moerr.NewInvalidInputNoCtx("terminal retry error")
+			var values []int64
+			require.NoError(t, c.Compile(ctx, &plan.Plan{Plan: &plan.Plan_Query{Query: initial}}, func(bat *batch.Batch, _ *perfcounter.CounterSet) error {
+				if bat == nil {
+					return nil
+				}
+				value := vector.MustFixedColWithTypeCheck[int64](bat.Vecs[0])[0]
+				values = append(values, value)
+				if value == 1 {
+					return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+				}
+				return terminalErr
+			}))
+			var rebuilt *plan.Query
+			c.SetBuildPlanFunc(func(context.Context) (*plan.Plan, error) {
+				if rebuildFails {
+					return nil, terminalErr
+				}
+				fresh, err := mysql.Parse(ctx, "select 2", 1)
+				if err != nil {
+					return nil, err
+				}
+				defer fresh[0].Free()
+				rebuilt, err = plan2.NewPrepareOptimizer(compilerCtx).Optimize(fresh[0], false, nil)
+				return &plan.Plan{Plan: &plan.Plan_Query{Query: rebuilt}}, err
+			})
+
+			_, err = c.Run(0)
+			require.ErrorIs(t, err, terminalErr)
+			observed := c.anal.GetPartialExecutionQuery()
+			if rebuildFails {
+				require.Equal(t, []int64{1}, values)
+				require.Nil(t, observed, "retry build failure has no current-generation operators")
+				return
+			}
+			require.Equal(t, []int64{1, 2}, values)
+			require.NotNil(t, observed)
+			require.True(t, c.anal.GetPhyPlan().Partial.Interrupted)
+			require.EqualValues(t, 1, c.anal.GetPhyPlan().Partial.Attempt)
+			root := observed.Steps[0]
+			require.Equal(t, rebuilt.Nodes[root].ProjectList, observed.Nodes[root].ProjectList)
+			require.NotEqual(t, initial.Nodes[initial.Steps[0]].ProjectList, observed.Nodes[root].ProjectList)
+			require.EqualValues(t, 1, observed.Nodes[root].GetAnalyzeInfo().GetOutputRows())
 		})
 	}
 }
@@ -399,10 +585,8 @@ func TestSQLSelectLimitIsResolvedForEachExecution(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
 	proc := testutil.NewProcess(t)
 	proc.Base.SessionInfo.ApplySQLSelectLimit = true
-	proc.GetSessionInfo().Buf = buffer.New()
 	t.Cleanup(func() {
 		proc.Free()
-		proc.GetSessionInfo().Buf.Free()
 	})
 	limitValue := uint64(1)
 	proc.SetResolveVariableFunc(func(name string, _, _ bool) (interface{}, error) {
@@ -417,7 +601,7 @@ func TestSQLSelectLimitIsResolvedForEachExecution(t *testing.T) {
 	const sql = "select 1 union all select 2"
 	stmts, err := mysql.Parse(ctx, sql, 1)
 	require.NoError(t, err)
-	query, err := plan2.NewPrepareOptimizer(compilerCtx).Optimize(stmts[0], false)
+	query, err := plan2.NewPrepareOptimizer(compilerCtx).Optimize(stmts[0], false, nil)
 	require.NoError(t, err)
 	pn := &plan.Plan{Plan: &plan.Plan_Query{Query: query}}
 
@@ -510,10 +694,8 @@ func TestSQLSelectLimitOperatorSelection(t *testing.T) {
 			ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
 			proc := testutil.NewProcess(t)
 			proc.Base.SessionInfo.ApplySQLSelectLimit = true
-			proc.GetSessionInfo().Buf = buffer.New()
 			t.Cleanup(func() {
 				proc.Free()
-				proc.GetSessionInfo().Buf.Free()
 			})
 			proc.SetResolveVariableFunc(func(name string, _, _ bool) (interface{}, error) {
 				if name == plan2.SQLSelectLimitVariable {
@@ -527,7 +709,7 @@ func TestSQLSelectLimitOperatorSelection(t *testing.T) {
 			const sql = "select 1 union all select 2"
 			stmts, err := mysql.Parse(ctx, sql, 1)
 			require.NoError(t, err)
-			query, err := plan2.NewPrepareOptimizer(compilerCtx).Optimize(stmts[0], false)
+			query, err := plan2.NewPrepareOptimizer(compilerCtx).Optimize(stmts[0], false, nil)
 			require.NoError(t, err)
 			pn := &plan.Plan{Plan: &plan.Plan_Query{Query: query}}
 
@@ -969,7 +1151,6 @@ func TestResultWriterCapturesExecutionGeneration(t *testing.T) {
 func TestCompileResultSinkDiscardsRetriedGenerations(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
 	proc := testutil.NewProcess(t)
-	proc.GetSessionInfo().Buf = buffer.New()
 	proc.SetResolveVariableFunc(func(name string, _, _ bool) (interface{}, error) {
 		if name == plan2.SQLSelectLimitVariable {
 			return ^uint64(0), nil
@@ -980,7 +1161,7 @@ func TestCompileResultSinkDiscardsRetriedGenerations(t *testing.T) {
 	compilerCtx.SetContext(ctx)
 	stmts, err := mysql.Parse(ctx, "select 1", 1)
 	require.NoError(t, err)
-	query, err := plan2.NewPrepareOptimizer(compilerCtx).Optimize(stmts[0], false)
+	query, err := plan2.NewPrepareOptimizer(compilerCtx).Optimize(stmts[0], false, nil)
 	require.NoError(t, err)
 	pn := &plan.Plan{Plan: &plan.Plan_Query{Query: query}}
 
@@ -1025,7 +1206,6 @@ func TestCompileResultSinkDiscardsRetriedGenerations(t *testing.T) {
 
 	c.Release()
 	proc.Free()
-	proc.GetSessionInfo().Buf.Free()
 }
 
 func TestApplyExecutorLockWaitTimeout(t *testing.T) {
@@ -1867,13 +2047,12 @@ func TestPlanSnapshotGenerationCaptureAndScopeReuse(t *testing.T) {
 	// binding to a newer transaction process must not recapture its snapshot.
 	c.SetPlanGenerationReused(true)
 	currentSnapshot = timestamp.Timestamp{PhysicalTime: 20}
-	serviceRuntime.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion32)
 	require.NoError(t, c.Reset(proc, time.Now(), nil, "execute prepared_stmt"))
 	got, ok = proc.GetPlanSnapshotTS()
 	require.True(t, ok)
 	require.Equal(t, timestamp.Timestamp{PhysicalTime: 10}, got)
 	require.True(t, proc.PlanGenerationReused())
-	require.Equal(t, process.StringShuffleHashLegacy, proc.StringShuffleHashAlgorithm())
+	require.Equal(t, process.StringShuffleHashComplete, proc.StringShuffleHashAlgorithm())
 	// The prior execution's already-created child remains immutable until the
 	// prepared scope is explicitly reset for the next execution.
 	require.Equal(t, process.StringShuffleHashComplete, child.StringShuffleHashAlgorithm())
@@ -1883,7 +2062,7 @@ func TestPlanSnapshotGenerationCaptureAndScopeReuse(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, timestamp.Timestamp{PhysicalTime: 10}, got)
 	require.True(t, child.PlanGenerationReused())
-	require.Equal(t, process.StringShuffleHashLegacy, child.StringShuffleHashAlgorithm())
+	require.Equal(t, process.StringShuffleHashComplete, child.StringShuffleHashAlgorithm())
 
 	// A data-only retry recompiles pipelines from the same logical plan. It
 	// retains the original binding even after the transaction snapshot moves.
@@ -1895,7 +2074,7 @@ func TestPlanSnapshotGenerationCaptureAndScopeReuse(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, timestamp.Timestamp{PhysicalTime: 10}, got)
 	require.True(t, proc.PlanGenerationReused())
-	require.Equal(t, process.StringShuffleHashLegacy, proc.StringShuffleHashAlgorithm())
+	require.Equal(t, process.StringShuffleHashComplete, proc.StringShuffleHashAlgorithm())
 
 	// A definition-change retry rebuilds the logical plan and starts a new plan
 	// generation at the transaction's refreshed snapshot. The old prepared
@@ -1936,71 +2115,6 @@ func TestPlanSnapshotGenerationCaptureAndScopeReuse(t *testing.T) {
 	got, ok = proc.GetPlanSnapshotTS()
 	require.True(t, ok)
 	require.Equal(t, timestamp.Timestamp{PhysicalTime: 5}, got)
-}
-
-func TestStringShuffleHashCaptureIgnoresParticipantRuntimeAfterAdmission(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	const (
-		coordinatorID = "string-shuffle-v33-coordinator"
-		participantID = "string-shuffle-v32-participant"
-	)
-	coordinatorRuntime := runtime.NewRuntime(
-		metadata.ServiceType_CN, coordinatorID, zap.NewNop())
-	participantRuntime := runtime.NewRuntime(
-		metadata.ServiceType_CN, participantID, zap.NewNop())
-	runtime.SetupServiceBasedRuntime(coordinatorID, coordinatorRuntime)
-	runtime.SetupServiceBasedRuntime(participantID, participantRuntime)
-	coordinatorRuntime.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion33)
-	participantRuntime.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion32)
-
-	coordinatorProc := testutil.NewProcess(t)
-	participantProc := testutil.NewProcess(t)
-	defer coordinatorProc.Free()
-	defer participantProc.Free()
-	coordinatorLock := mock_lock.NewMockLockService(ctrl)
-	participantLock := mock_lock.NewMockLockService(ctrl)
-	coordinatorLock.EXPECT().GetConfig().Return(
-		lockservice.Config{ServiceID: coordinatorID}).AnyTimes()
-	participantLock.EXPECT().GetConfig().Return(
-		lockservice.Config{ServiceID: participantID}).AnyTimes()
-	coordinatorProc.Base.LockService = coordinatorLock
-	participantProc.Base.LockService = participantLock
-
-	compile := &Compile{proc: coordinatorProc}
-	compile.captureStringShuffleHashAlgorithm()
-	require.Equal(t, process.StringShuffleHashComplete,
-		coordinatorProc.StringShuffleHashAlgorithm())
-	require.False(t, supportsStableStringShuffleHash(participantProc.GetService()))
-
-	// Model the ProcessInfo decoder's copy of the coordinator's exact selection
-	// (its codec round trip is covered separately). A new participant must
-	// consume that value instead of consulting its v32 local gate during Prepare
-	// or remote-pipeline reconstruction.
-	participantProc.CopyStringShuffleHashAlgorithmFrom(coordinatorProc)
-	require.Equal(t, process.StringShuffleHashComplete,
-		participantProc.StringShuffleHashAlgorithm())
-	arg := shuffle.NewArgument()
-	defer arg.Release()
-	arg.ShuffleType = int32(plan.ShuffleType_Hash)
-	arg.StringHashKey = true
-	_, instruction, err := convertToPipelineInstruction(
-		arg, participantProc, &scopeContext{}, 1)
-	require.NoError(t, err)
-	require.Equal(t, int32(vm.ShuffleStable), instruction.Op)
-
-	// A rollout gate change applies only to the next execution. It cannot alter
-	// either process already admitted into this one.
-	coordinatorRuntime.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion32)
-	require.Equal(t, process.StringShuffleHashComplete,
-		coordinatorProc.StringShuffleHashAlgorithm())
-	require.Equal(t, process.StringShuffleHashComplete,
-		participantProc.StringShuffleHashAlgorithm())
-	next := &Compile{proc: coordinatorProc}
-	next.captureStringShuffleHashAlgorithm()
-	require.Equal(t, process.StringShuffleHashLegacy,
-		coordinatorProc.StringShuffleHashAlgorithm())
-	require.Equal(t, process.StringShuffleHashComplete,
-		participantProc.StringShuffleHashAlgorithm())
 }
 
 func TestShuffleConstructionMarksOnlyStringHashKeys(t *testing.T) {
@@ -2596,7 +2710,6 @@ func TestLockMeta_doLock(t *testing.T) {
 	defer ctrl.Finish()
 
 	proc := testutil.NewProcess(t)
-	proc.Base.SessionInfo.Buf = buffer.New()
 	proc.Ctx = context.Background()
 	eng := mock_frontend.NewMockEngine(ctrl)
 
@@ -2646,7 +2759,7 @@ func TestCompileClearReleasesLockMetaBeforeProcess(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	c := allocateNewCompile(proc)
 	c.lockMeta = NewLockMeta()
-	c.lockMeta.lockMetaVecs = []*vector.Vector{vector.NewVec(types.T_uint32.ToType())}
+	c.lockMeta.lockMetaVecs = []*vector.Vector{vector.NewVec(types.T_uint32.ToType(), proc.Mp())}
 
 	require.NotPanics(t, c.clear)
 	require.Nil(t, c.proc)
@@ -2699,12 +2812,16 @@ func TestCompilePreparedApproxPercentilePreflightsBeforeChildScope(t *testing.T)
 			nodes := []*plan.Node{child, aggregate}
 
 			compileWithParam := func(param []byte, isNull bool) ([]*Scope, error) {
-				params := vector.NewVec(types.T_text.ToType())
+				params := vector.NewVec(types.T_text.ToType(), c.proc.Mp())
 				require.NoError(t, vector.AppendBytes(params, param, isNull, c.proc.Mp()))
 				c.proc.SetPrepareParams(params)
 				baseline := c.proc.Mp().CurrNB()
 				scopes, compileErr := c.compilePlanScope(0, 1, nodes)
-				require.Equal(t, baseline, c.proc.Mp().CurrNB())
+				if compileErr != nil {
+					// A rejected compile owns nothing; a compiled scope retains
+					// its value-scan batch until ReleaseScopes.
+					require.Equal(t, baseline, c.proc.Mp().CurrNB())
+				}
 				c.proc.SetPrepareParams(nil)
 				params.Free(c.proc.Mp())
 				return scopes, compileErr
@@ -2863,406 +2980,6 @@ func TestCompileShuffleGroupSupportsOrderedGroupConcat(t *testing.T) {
 	require.IsType(t, &shuffle.Shuffle{}, result[0].PreScopes[0].RootOp.GetOperatorBase().GetChildren(0))
 }
 
-func TestCompileShuffleGroupGatesOrderedAggregateByProtocolVersion(t *testing.T) {
-	c := newCompileForShuffleGroupTest(t)
-	aggNode, _ := newShuffleGroupTestNodes(16)
-	aggNode.AggList = []*plan.Expr{{
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{
-				ObjName: plan2.NameGroupConcat,
-			},
-			AggConfigType: plan.AggregateConfigType_AGG_CONFIG_GROUP_CONCAT_ORDER,
-		}},
-	}}
-	rt := runtime.ServiceRuntime(c.proc.GetService())
-	defer rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCLatestVersion)
-
-	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion5)
-	require.False(t, c.supportsRemoteOrderedAggregates())
-	require.False(t, c.canCompileShuffleGroup(aggNode),
-		"mixed-version clusters must keep the final ordered aggregate local")
-
-	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion6)
-	require.True(t, c.supportsRemoteOrderedAggregates())
-	require.True(t, c.canCompileShuffleGroup(aggNode))
-
-	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion5)
-	require.False(t, c.canCompileShuffleGroup(aggNode),
-		"rollback must disable the v6 pipeline field before contacting old CNs")
-
-	aggNode.AggList = nil
-	require.True(t, c.canCompileShuffleGroup(aggNode),
-		"legacy shuffle aggregates remain safe on protocol v5")
-}
-
-func TestCompileShuffleGroupGatesVarianceByProtocolVersion(t *testing.T) {
-	c := newCompileForShuffleGroupTest(t)
-	aggNode, _ := newShuffleGroupTestNodes(16)
-	aggNode.AggList = []*plan.Expr{{
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{Obj: int64(function.VAR_POP) << 32},
-		}},
-	}}
-	rt := runtime.ServiceRuntime(c.proc.GetService())
-	defer rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCLatestVersion)
-
-	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion34)
-	require.False(t, c.supportsRemoteVarianceAggregates())
-	require.False(t, c.canCompileShuffleGroup(aggNode),
-		"mixed-version clusters must keep exponent-scaled variance state local")
-
-	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion35)
-	require.True(t, c.supportsRemoteVarianceAggregates())
-	require.True(t, c.canCompileShuffleGroup(aggNode))
-}
-
-func TestCompileShuffleGroupGatesWidenedDecimalSumByProtocolVersion(t *testing.T) {
-	c := newCompileForShuffleGroupTest(t)
-	aggNode, _ := newShuffleGroupTestNodes(16)
-	rt := runtime.ServiceRuntime(c.proc.GetService())
-	defer rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCLatestVersion)
-
-	for _, input := range []types.Type{
-		types.New(types.T_decimal64, 18, 2),
-		types.New(types.T_decimal128, 38, 2),
-		types.New(types.T_decimal256, 65, 2),
-	} {
-		aggNode.AggList = []*plan.Expr{{
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{Obj: aggexec.AggIdOfSum},
-				Args: []*plan.Expr{{Typ: plan.Type{
-					Id:    int32(input.Oid),
-					Width: input.Width,
-					Scale: input.Scale,
-				}}},
-			}},
-		}}
-
-		rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion72)
-		require.True(t, hasWidenedDecimalSum(aggNode))
-		require.False(t, c.supportsRemoteWidenedDecimalSum())
-		require.False(t, c.canCompileShuffleGroup(aggNode),
-			"mixed-version clusters must finalize widened decimal SUM on the coordinator")
-
-		rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion73)
-		require.True(t, c.supportsRemoteWidenedDecimalSum())
-		require.True(t, c.canCompileShuffleGroup(aggNode))
-	}
-
-	// DECIMAL(16,2) SUM stays Decimal128 and therefore keeps the established
-	// final shuffle result type on both sides of a v72/v73 rolling upgrade.
-	aggNode.AggList[0].GetF().Args[0].Typ.Width = 16
-	aggNode.AggList[0].GetF().Args[0].Typ.Id = int32(types.T_decimal64)
-	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion72)
-	require.False(t, hasWidenedDecimalSum(aggNode))
-	require.True(t, c.canCompileShuffleGroup(aggNode))
-}
-
-func TestCompileShuffleGroupGatesOrderedSetPercentileByProtocolVersion(t *testing.T) {
-	c := newCompileForShuffleGroupTest(t)
-	aggNode, _ := newShuffleGroupTestNodes(16)
-	aggNode.AggList = []*plan.Expr{{
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{
-				ObjName: plan2.NamePercentileCont,
-			},
-			Args: []*plan.Expr{
-				aggNode.GroupBy[0],
-				plan2.MakePlan2Float64ConstExprWithType(0.5),
-			},
-		}},
-	}}
-	rt := runtime.ServiceRuntime(c.proc.GetService())
-	defer rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCLatestVersion)
-
-	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion16)
-	require.False(t, c.supportsRemoteOrderedSetAggregates())
-	require.False(t, c.canCompileShuffleGroup(aggNode),
-		"mixed-version clusters must keep ordered-set percentile aggregates local")
-
-	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion17)
-	require.True(t, c.supportsRemoteOrderedSetAggregates())
-	require.True(t, c.canCompileShuffleGroup(aggNode))
-}
-
-func TestCompileShuffleGroupGatesApproxPercentileByProtocolVersion(t *testing.T) {
-	c := newCompileForShuffleGroupTest(t)
-	aggNode, nodes := newShuffleGroupTestNodes(16)
-	aggNode.AggList = []*plan.Expr{{
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: plan2.NameApproxPercentile},
-			Args: []*plan.Expr{
-				aggNode.GroupBy[0],
-				plan2.MakePlan2Float64ConstExprWithType(0.5),
-			},
-		}},
-	}}
-	rt := runtime.ServiceRuntime(c.proc.GetService())
-	defer rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCLatestVersion)
-
-	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion70)
-	require.True(t, hasApproxPercentile(aggNode))
-	require.False(t, c.supportsRemoteApproxPercentile())
-	require.False(t, c.canCompileShuffleGroup(aggNode),
-		"mixed-version clusters must keep changed approx_percentile state local")
-	local := c.compileGroupWithoutShuffle(
-		aggNode,
-		[]*Scope{newShuffleGroupInputScope(t, 1)},
-		nodes,
-		false,
-	)
-	require.Len(t, local, 1)
-	require.True(t, local[0].RootOp.(*group.Group).NeedEval,
-		"unsupported remote state must use one local aggregate owner")
-
-	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion73)
-	require.False(t, c.supportsRemoteApproxPercentile())
-	require.False(t, c.canCompileShuffleGroup(aggNode))
-	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion74)
-	require.False(t, c.supportsRemoteApproxPercentile(),
-		"v74 is reserved for HEX and must keep the legacy approx_percentile state")
-	require.False(t, c.canCompileShuffleGroup(aggNode))
-	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion75)
-	require.False(t, c.supportsRemoteApproxPercentile())
-	require.False(t, c.canCompileShuffleGroup(aggNode))
-	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion76)
-	require.True(t, c.supportsRemoteApproxPercentile())
-	require.True(t, c.canCompileShuffleGroup(aggNode))
-
-	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion70)
-	require.False(t, c.canCompileShuffleGroup(aggNode),
-		"rollback must disable the v76 approx_percentile state before exchange")
-}
-
-func TestCompileShuffleGroupGatesHLLByProtocolVersion(t *testing.T) {
-	c := newCompileForShuffleGroupTest(t)
-	aggNode, nodes := newShuffleGroupTestNodes(16)
-	aggNode.AggList = []*plan.Expr{{
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: "approx_count"},
-			Args: []*plan.Expr{aggNode.GroupBy[0]},
-		}},
-	}}
-	rt := runtime.ServiceRuntime(c.proc.GetService())
-	defer rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCLatestVersion)
-
-	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion70)
-	require.True(t, hasHLLAggregate(aggNode))
-	require.False(t, c.supportsRemoteHLL())
-	require.False(t, c.canCompileShuffleGroup(aggNode))
-	local := c.compileGroupWithoutShuffle(
-		aggNode,
-		[]*Scope{newShuffleGroupInputScope(t, 1)},
-		nodes,
-		false,
-	)
-	require.Len(t, local, 1)
-
-	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion73)
-	require.False(t, c.supportsRemoteHLL(),
-		"v73 peers must not receive the v4 typed-key HLL state")
-	require.False(t, c.canCompileShuffleGroup(aggNode))
-
-	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion74)
-	require.False(t, c.supportsRemoteHLL(),
-		"v74 peers must not receive the v4 typed-key HLL state")
-	require.False(t, c.canCompileShuffleGroup(aggNode))
-
-	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion75)
-	require.False(t, c.supportsRemoteHLL(),
-		"v75 peers must not receive the v4 typed-key HLL state")
-	require.False(t, c.canCompileShuffleGroup(aggNode))
-
-	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion76)
-	require.False(t, c.supportsRemoteHLL())
-	require.False(t, c.canCompileShuffleGroup(aggNode))
-	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion77)
-	require.True(t, c.supportsRemoteHLL())
-	require.True(t, c.canCompileShuffleGroup(aggNode))
-
-	vectorHLL := &plan.Expr{
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{ObjName: "hll_add_agg"},
-			Args: []*plan.Expr{{Typ: plan.Type{Id: int32(types.T_array_float32)}}},
-		}},
-	}
-	aggNode.AggList = []*plan.Expr{vectorHLL}
-	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion87)
-	require.False(t, c.supportsRemoteCanonicalHLLAdd())
-	require.False(t, c.canCompileShuffleGroup(aggNode),
-		"vector HLL_ADD_AGG must stay local before MORPC v88")
-	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion88)
-	require.True(t, c.supportsRemoteCanonicalHLLAdd())
-	require.True(t, c.canCompileShuffleGroup(aggNode))
-}
-
-func TestCompileShuffleGroupGatesCanonicalHLLAddByProtocolVersion(t *testing.T) {
-	c := newCompileForShuffleGroupTest(t)
-	aggNode, nodes := newShuffleGroupTestNodes(16)
-	rt := runtime.ServiceRuntime(c.proc.GetService())
-	defer rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCLatestVersion)
-
-	for _, tc := range []struct {
-		name      string
-		typ       types.Type
-		canonical bool
-	}{
-		{name: "char", typ: types.New(types.T_char, 4, 0), canonical: true},
-		{name: "json", typ: types.T_json.ToType(), canonical: true},
-		{name: "varchar-control", typ: types.New(types.T_varchar, 4, 0)},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			arg := &plan.Expr{Typ: plan.Type{
-				Id:    int32(tc.typ.Oid),
-				Width: tc.typ.Width,
-				Scale: tc.typ.Scale,
-			}}
-			aggNode.AggList = []*plan.Expr{{
-				Expr: &plan.Expr_F{F: &plan.Function{
-					Func: &plan.ObjectRef{ObjName: "hll_add_agg"},
-					Args: []*plan.Expr{arg},
-				}},
-			}}
-
-			rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion87)
-			require.Equal(t, tc.canonical, hasCanonicalHLLAddAggregate(aggNode))
-			require.Equal(t, !tc.canonical, c.canCompileShuffleGroup(aggNode))
-			if tc.canonical {
-				local := c.compileGroupWithoutShuffle(
-					aggNode,
-					[]*Scope{newShuffleGroupInputScope(t, 1)},
-					nodes,
-					false,
-				)
-				require.Len(t, local, 1)
-				require.True(t, local[0].RootOp.(*group.Group).NeedEval)
-			}
-
-			rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion88)
-			require.True(t, c.supportsRemoteCanonicalHLLAdd())
-			require.Equal(t, !tc.canonical, c.canCompileShuffleGroup(aggNode))
-			rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion90)
-			require.False(t, c.supportsRemoteCanonicalTextHLLAdd())
-			require.Equal(t, !tc.canonical, c.canCompileShuffleGroup(aggNode))
-			rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion91)
-			require.True(t, c.supportsRemoteCanonicalTextHLLAdd())
-			require.True(t, c.canCompileShuffleGroup(aggNode))
-		})
-	}
-}
-
-func TestCompileShuffleGroupGatesScalarFloatHLLAddByProtocolVersion(t *testing.T) {
-	c := newCompileForShuffleGroupTest(t)
-	aggNode, _ := newShuffleGroupTestNodes(16)
-	rt := runtime.ServiceRuntime(c.proc.GetService())
-	defer rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCLatestVersion)
-
-	makeAgg := func(typ types.T) *plan.Expr {
-		return &plan.Expr{
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{ObjName: "hll_add_agg"},
-				Args: []*plan.Expr{{Typ: plan.Type{Id: int32(typ)}}},
-			}},
-		}
-	}
-	aggNode.AggList = []*plan.Expr{makeAgg(types.T_float32)}
-	require.Equal(t, defines.MORPCVersion92, canonicalHLLAddRequiredVersion(aggNode))
-	for _, version := range []int64{defines.MORPCVersion91, defines.MORPCVersion92} {
-		rt.SetGlobalVariables(runtime.MOProtocolVersion, version)
-		require.Equal(t, version >= defines.MORPCVersion92,
-			c.supportsRemoteCanonicalFloatHLLAdd())
-		require.Equal(t, version >= defines.MORPCVersion92,
-			c.canCompileShuffleGroup(aggNode))
-	}
-
-	// The requirement is the maximum across all HLL_ADD_AGG expressions; a
-	// later scalar FLOAT must not be hidden by an earlier CHAR expression.
-	aggNode.AggList = []*plan.Expr{makeAgg(types.T_char), makeAgg(types.T_float64)}
-	require.Equal(t, defines.MORPCVersion92, canonicalHLLAddRequiredVersion(aggNode))
-}
-
-func TestCompileShuffleGroupGatesAggregateWireByProtocolVersion(t *testing.T) {
-	c := newCompileForShuffleGroupTest(t)
-	aggNode, _ := newShuffleGroupTestNodes(16)
-	rt := runtime.ServiceRuntime(c.proc.GetService())
-	defer rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCLatestVersion)
-
-	aggNode.GroupBy[0].Typ = plan.Type{
-		Id:    int32(types.T_varchar),
-		Width: 2,
-	}
-	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion77)
-	require.True(t, hasVariableLengthGroupKey(aggNode))
-	require.False(t, c.canCompileShuffleGroup(aggNode),
-		"short variable-length group keys must stay local before MORPC v78")
-	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion78)
-	require.True(t, c.canCompileShuffleGroup(aggNode))
-
-	arg := &plan.Expr{Typ: plan.Type{Id: int32(types.T_varchar), Width: 2}}
-	aggNode.AggList = []*plan.Expr{{
-		Typ: plan.Type{Id: int32(types.T_int64)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{
-				Obj:     int64(uint64(function.EncodeOverloadID(function.COUNT, 0)) | uint64(function.Distinct)),
-				ObjName: "count",
-			},
-			Args: []*plan.Expr{arg},
-		}},
-	}}
-	require.True(t, hasCanonicalDistinctKeyWire(aggNode))
-	require.False(t, c.canCompileShuffleGroup(aggNode),
-		"canonical opaque DISTINCT keys must stay local before MORPC v79")
-	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion79)
-	require.True(t, c.canCompileShuffleGroup(aggNode))
-
-	floatArg := &plan.Expr{Typ: plan.Type{Id: int32(types.T_float64)}}
-	aggNode.AggList = []*plan.Expr{{
-		Typ: plan.Type{Id: int32(types.T_int64)},
-		Expr: &plan.Expr_F{F: &plan.Function{
-			Func: &plan.ObjectRef{
-				Obj:     int64(uint64(function.EncodeOverloadID(function.COUNT, 0)) | uint64(function.Distinct)),
-				ObjName: "count",
-			},
-			Args: []*plan.Expr{floatArg},
-		}},
-	}}
-	require.True(t, hasLegacyFloatDistinctKeyWire(aggNode))
-	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion78)
-	require.False(t, c.canCompileShuffleGroup(aggNode),
-		"fixed FLOAT DISTINCT must stay local before MORPC v79")
-	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion79)
-	require.True(t, c.canCompileShuffleGroup(aggNode))
-}
-
-func TestRemoteApproxPercentileAndHLLCapabilitiesDefaultClosed(t *testing.T) {
-	service := "missing-protocol-" + t.Name()
-	rt := runtime.NewRuntime(metadata.ServiceType_CN, service, nil)
-	runtime.SetupServiceBasedRuntime(service, rt)
-	require.True(t, rt.CompareAndDeleteGlobalVariables(
-		runtime.MOProtocolVersion, defines.MORPCLatestVersion))
-	require.False(t, supportsRemoteApproxPercentile(service))
-	require.False(t, supportsRemoteHLL(service))
-}
-
-func TestCompilePartitionTopNGatedByProtocolVersion(t *testing.T) {
-	c := newCompileForShuffleGroupTest(t)
-	rt := runtime.ServiceRuntime(c.proc.GetService())
-	defer rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCLatestVersion)
-
-	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion17)
-	require.False(t, c.supportsRemotePartitionTopN())
-
-	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion19)
-	require.True(t, c.supportsRemotePartitionTopN())
-	require.False(t, c.supportsRemotePartitionTopNWithTies())
-
-	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion69)
-	require.True(t, c.supportsRemotePartitionTopNWithTies())
-
-	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion17)
-	require.False(t, c.supportsRemotePartitionTopN(), "rollback must select the legacy partition path")
-}
-
 func TestCompilePartitionTopNPhysicalTopology(t *testing.T) {
 	newNode := func() *plan.Node {
 		return &plan.Node{
@@ -3294,39 +3011,6 @@ func TestCompilePartitionTopNPhysicalTopology(t *testing.T) {
 		require.True(t, physicalWindow.PartitionTopN)
 	})
 
-	t.Run("v17 keeps legacy window contract", func(t *testing.T) {
-		c := newCompileForShuffleGroupTest(t)
-		rt := runtime.ServiceRuntime(c.proc.GetService())
-		defer rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCLatestVersion)
-		rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion17)
-
-		partitionScopes := c.compilePartition(newNode(), []*Scope{newShuffleGroupInputScope(t, 1)})
-		physicalPartition := partitionScopes[0].RootOp.(*partitionop.Partition)
-		require.Nil(t, physicalPartition.Limit)
-		windowScopes := c.compileWin(&plan.Node{}, partitionScopes)
-		physicalWindow := windowScopes[0].RootOp.(*windowop.Window)
-		require.False(t, physicalWindow.PartitionTopN)
-	})
-
-	t.Run("rank with ties requires v68", func(t *testing.T) {
-		c := newCompileForShuffleGroupTest(t)
-		rt := runtime.ServiceRuntime(c.proc.GetService())
-		defer rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCLatestVersion)
-		node := newNode()
-		node.PartitionTopNWithTies = true
-
-		rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion68)
-		legacyScopes := c.compilePartition(node, []*Scope{newShuffleGroupInputScope(t, 1)})
-		legacyPartition := legacyScopes[0].RootOp.(*partitionop.Partition)
-		require.Nil(t, legacyPartition.Limit)
-		require.False(t, legacyPartition.WithTies)
-
-		rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion69)
-		boundedScopes := c.compilePartition(node, []*Scope{newShuffleGroupInputScope(t, 1)})
-		boundedPartition := boundedScopes[0].RootOp.(*partitionop.Partition)
-		require.NotNil(t, boundedPartition.Limit)
-		require.True(t, boundedPartition.WithTies)
-	})
 }
 
 func TestCompileHashPartitionPhysicalTopology(t *testing.T) {
@@ -3355,29 +3039,6 @@ func TestCompileHashPartitionPhysicalTopology(t *testing.T) {
 		// leave that previous root untouched instead of adding local Order.
 		require.IsType(t, &colexec.MockOperator{}, input.RootOp.GetOperatorBase().GetChildren(0))
 	}
-}
-
-func TestCompileHashPartitionGatedByProtocolVersion(t *testing.T) {
-	c := newCompileForShuffleGroupTest(t)
-	rt := runtime.ServiceRuntime(c.proc.GetService())
-	defer rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCLatestVersion)
-
-	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion46)
-	require.False(t, c.supportsRemoteHashPartition())
-	node := &plan.Node{
-		NodeType:           plan.Node_PARTITION,
-		PartitionAlgorithm: plan.Node_PARTITION_ALGORITHM_HASH,
-		OrderBy: []*plan.OrderBySpec{{
-			Expr: &plan.Expr{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}}},
-		}},
-	}
-	legacy := c.compilePartition(node, []*Scope{newShuffleGroupInputScope(t, 1)})
-	require.Len(t, legacy, 1)
-	require.Equal(t, plan.Node_PARTITION_ALGORITHM_SORT, legacy[0].RootOp.(*partitionop.Partition).Algorithm)
-	require.IsType(t, &orderop.Order{}, legacy[0].PreScopes[0].RootOp.GetOperatorBase().GetChildren(0))
-
-	rt.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion47)
-	require.True(t, c.supportsRemoteHashPartition())
 }
 
 func TestCompileOrderedSetPercentileUsesSingleStageForNonShuffleMerge(t *testing.T) {
@@ -3518,6 +3179,33 @@ func TestCompileShuffleJoinKeepsReusableLocalShuffle(t *testing.T) {
 
 	require.Len(t, result, 1,
 		"reusing an existing probe partition must keep the single local fast path")
+}
+
+func TestCompileRecursiveProbeJoinUsesUnshuffledBroadcast(t *testing.T) {
+	nodes := engine.Nodes{
+		{Addr: "cn1:6001", Mcpu: 1},
+		{Addr: "cn2:6001", Mcpu: 1},
+	}
+	c := newCompileForShuffleJoinTest(t, nodes)
+	c.execType = plan2.ExecTypeAP_MULTICN
+
+	node := newShuffleJoinTestNode(1)
+	node.Stats.HashmapStats.Shuffle = false
+	node.Stats.HashmapStats.ShuffleColIdx = -1
+	left := &plan.Node{Stats: &plan.Stats{Outcnt: 10}}
+	right := &plan.Node{Stats: &plan.Stats{Outcnt: 20}}
+
+	probe := newShuffleJoinTestScope(t, nodes[0], 1)
+	probe.setRootOperator(mergerecursive.NewArgument())
+	build := newShuffleJoinTestScope(t, nodes[1], 1)
+
+	result := c.compileJoin(node, left, right, []*Scope{probe}, []*Scope{build})
+	t.Cleanup(func() { ReleaseScopes(result) })
+
+	require.Len(t, result, 1)
+	require.Same(t, probe, result[0], "broadcast join keeps the recursive probe scope")
+	require.True(t, scopesContainOperator(result, vm.MergeRecursive))
+	require.False(t, scopesContainOperator(result, vm.Shuffle))
 }
 
 func TestCompileLocalShuffleJoinOnlySkipsProvenProbeShuffle(t *testing.T) {
@@ -3830,6 +3518,10 @@ func TestCompileLocalPreAggregationKeepsEveryInputScope(t *testing.T) {
 		}},
 	}
 	require.True(t, isLocalPreAggregationGroup(final, local))
+	final.Stats.HashmapStats.ShuffleMethod = plan.ShuffleMethod_Reuse
+	require.False(t, isLocalPreAggregationGroup(final, local),
+		"reusing the child's partition must preserve the child's complete aggregation")
+	final.Stats.HashmapStats.ShuffleMethod = plan.ShuffleMethod_Normal
 	final.Stats.HashmapStats.Shuffle = false
 	require.False(t, isLocalPreAggregationGroup(final, local),
 		"a downstream complete Group is required before localizing its child")
@@ -3849,7 +3541,7 @@ func TestCompileLocalPreAggregationKeepsEveryInputScope(t *testing.T) {
 		inputRoots[i] = inputs[i].RootOp
 	}
 
-	result := c.compileLocalGroupBy(local, inputs, nodes)
+	result := c.compileLocalGroupBy(local, final, inputs, nodes)
 
 	require.Len(t, result, 4,
 		"local pre-dedup output must remain parallel for the parent exchange")
@@ -3872,6 +3564,217 @@ func TestCompileLocalPreAggregationKeepsEveryInputScope(t *testing.T) {
 	}
 }
 
+func newLocalPreAggregationTestNodes() (*plan.Node, *plan.Node, []*plan.Node) {
+	local, nodes := newShuffleGroupTestNodes(4)
+	input := nodes[0]
+	input.Stats.Outcnt = 8_000_000
+	key := plan2.DeepCopyExpr(local.GroupBy[0])
+	key.GetCol().ColPos = 1
+	input.ProjectList = []*plan.Expr{
+		{Typ: plan.Type{Id: int32(types.T_int32)}},
+		plan2.DeepCopyExpr(key),
+	}
+	local.NodeId = 1
+	local.GroupBy = []*plan.Expr{key}
+	local.ProjectList = []*plan.Expr{{
+		Typ: key.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: -1, ColPos: 0}},
+	}}
+	local.Stats.Outcnt = 2_000_000
+	local.Stats.HashmapStats.Shuffle = false
+	final := &plan.Node{
+		NodeType: plan.Node_AGG, Children: []int32{1},
+		Stats: &plan.Stats{Dop: 4, HashmapStats: &plan.HashMapStats{
+			Shuffle: true, ShuffleColIdx: 0, ShuffleType: plan.ShuffleType_Hash,
+		}},
+		GroupBy: []*plan.Expr{{
+			Typ: key.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}},
+		}},
+	}
+	return local, final, append(nodes, local)
+}
+
+func TestCompileLocalPreAggregationPhysicalSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		mcpu         int
+		sources      int
+		targets      int
+		remoteSource bool
+		partial      bool
+		dop          int32
+		coordinator  bool
+		wantOmit     bool
+	}{
+		{name: "packed local shuffle", mcpu: 4, sources: 1, targets: 1, dop: 4, wantOmit: true},
+		{name: "parallel local sources", mcpu: 1, sources: 4, targets: 1, dop: 4, wantOmit: true},
+		{name: "local dispatch fallback", mcpu: 1, sources: 1, targets: 1, dop: 4, wantOmit: true},
+		{name: "distributed targets", mcpu: 1, sources: 1, targets: 2, dop: 4},
+		{name: "remote source to local target", mcpu: 1, sources: 1, targets: 1, remoteSource: true, dop: 4},
+		{name: "single owner", mcpu: 1, sources: 1, targets: 1, dop: 1},
+		{name: "metadata partial results", mcpu: 4, sources: 1, targets: 1, dop: 4, partial: true},
+		{name: "parent coordinator projection", mcpu: 4, sources: 1, targets: 1, dop: 4, coordinator: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCompileForShuffleGroupTest(t)
+			c.addr = "127.0.0.1:18000"
+			// Placement, rather than this nominal classification, owns selection.
+			c.execType = plan2.ExecTypeAP_MULTICN
+			c.cnList = engine.Nodes{{Addr: c.addr, Mcpu: 4}}
+			if tc.targets == 2 {
+				c.cnList = append(c.cnList, engine.Node{Addr: "127.0.0.1:18001", Mcpu: 4})
+			}
+			local, final, nodes := newLocalPreAggregationTestNodes()
+			local.Stats.Dop, final.Stats.Dop = tc.dop, tc.dop
+			if tc.coordinator {
+				c.addr = "127.0.0.1:18002"
+				fn, err := plan2.BindFuncExprImplByPlanExpr(c.proc.Ctx, "found_rows", nil)
+				require.NoError(t, err)
+				final.ProjectList = []*plan.Expr{plan2.DeepCopyExpr(local.ProjectList[0]), fn}
+			}
+			beforeLocal, err := local.Marshal()
+			require.NoError(t, err)
+			beforeFinal, err := final.Marshal()
+			require.NoError(t, err)
+			inputs := make([]*Scope, tc.sources)
+			for i := range inputs {
+				inputs[i] = newShuffleGroupInputScope(t, tc.mcpu)
+				inputs[i].HasPartialResults = tc.partial
+				if tc.remoteSource {
+					inputs[i].NodeInfo.Addr = "127.0.0.1:18001"
+				}
+			}
+			result := c.compileLocalGroupBy(local, final, inputs, nodes)
+			require.Len(t, result, tc.sources)
+			for i, source := range result {
+				require.Same(t, inputs[i], source)
+				if tc.wantOmit {
+					proj, ok := source.RootOp.(*projection.Projection)
+					require.True(t, ok)
+					require.Equal(t, local.GroupBy, proj.ProjectList)
+					require.NotSame(t, local.GroupBy[0], proj.ProjectList[0])
+					require.Equal(t, int32(1), proj.ProjectList[0].GetCol().ColPos,
+						"raw key slot 1 must be projected into final key slot 0")
+				} else {
+					op, ok := source.RootOp.(*group.Group)
+					require.True(t, ok)
+					require.False(t, op.NeedEval)
+				}
+			}
+			if tc.coordinator {
+				relocated := c.ensureCoordinatorOnlyFunctions(final, result)
+				require.Len(t, relocated, 1)
+				require.NotSame(t, result[0], relocated[0])
+				require.Equal(t, c.addr, relocated[0].NodeInfo.Addr)
+				require.IsType(t, &group.Group{}, result[0].RootOp.GetOperatorBase().GetChildren(0),
+					"local reduction must precede the parent coordinator transfer")
+			}
+			if tc.wantOmit || tc.targets == 2 || tc.remoteSource {
+				owners := c.compileShuffleGroup(final, result, nodes)
+				ownerSlots := 0
+				for _, owner := range owners {
+					ownerSlots += owner.NodeInfo.Mcpu
+					op, ok := owner.RootOp.(*group.Group)
+					require.True(t, ok)
+					require.True(t, op.NeedEval)
+					require.Equal(t, int32(0), op.GroupBy[0].GetCol().ColPos)
+				}
+				require.Equal(t, tc.targets*int(tc.dop), ownerSlots)
+			}
+			afterLocal, err := local.Marshal()
+			require.NoError(t, err)
+			afterFinal, err := final.Marshal()
+			require.NoError(t, err)
+			require.Equal(t, beforeLocal, afterLocal, "physical selection must not mutate a reusable plan")
+			require.Equal(t, beforeFinal, afterFinal)
+		})
+	}
+}
+
+func TestLocalPreAggregationOmissionGuards(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(local, final, input *plan.Node, source *Scope)
+		want   bool
+	}{
+		{name: "inclusive size and ratio", want: true},
+		{name: "below size", change: func(l, _, _ *plan.Node, _ *Scope) { l.Stats.Outcnt-- }},
+		{name: "below ratio", change: func(_, _, in *plan.Node, _ *Scope) { in.Stats.Outcnt++ }},
+		{name: "missing input stats", change: func(_, _, in *plan.Node, _ *Scope) { in.Stats = nil }},
+		{name: "missing group stats", change: func(l, _, _ *plan.Node, _ *Scope) { l.Stats = nil }},
+		{name: "zero input", change: func(_, _, in *plan.Node, _ *Scope) { in.Stats.Outcnt = 0 }},
+		{name: "unknown groups", change: func(l, _, _ *plan.Node, _ *Scope) { l.Stats.Outcnt = -1 }},
+		{name: "NaN groups", change: func(l, _, _ *plan.Node, _ *Scope) { l.Stats.Outcnt = math.NaN() }},
+		{name: "infinite input", change: func(_, _, in *plan.Node, _ *Scope) { in.Stats.Outcnt = math.Inf(1) }},
+		{name: "inconsistent cardinality", change: func(l, _, in *plan.Node, _ *Scope) { l.Stats.Outcnt = in.Stats.Outcnt + 1 }},
+		{name: "computed key", change: func(l, _, _ *plan.Node, _ *Scope) { l.GroupBy[0] = plan2.MakePlan2Int64ConstExprWithType(7) }},
+		{name: "PAD SPACE key", change: func(l, _, _ *plan.Node, _ *Scope) { l.GroupBy[0].Typ.PadSpace = true }},
+		{name: "multiple keys", change: func(l, f, _ *plan.Node, _ *Scope) {
+			l.GroupBy = append(l.GroupBy, l.GroupBy[0])
+			f.GroupBy = append(f.GroupBy, f.GroupBy[0])
+		}},
+		{name: "physical key transform", change: func(l, _, _ *plan.Node, _ *Scope) { l.GroupByHashKey = []int32{1} }},
+		{name: "final key transform", change: func(_, f, _ *plan.Node, _ *Scope) { f.GroupByHashKey = []int32{1} }},
+		{name: "local shuffle", change: func(l, _, _ *plan.Node, _ *Scope) { l.Stats.HashmapStats.Shuffle = true }},
+		{name: "transformed output", change: func(l, _, _ *plan.Node, _ *Scope) { l.ProjectList[0].GetCol().ColPos = 1 }},
+		{name: "order", change: func(l, _, _ *plan.Node, _ *Scope) { l.OrderBy = []*plan.OrderBySpec{{Expr: l.GroupBy[0]}} }},
+		{name: "limit", change: func(l, _, _ *plan.Node, _ *Scope) { l.Limit = plan2.MakePlan2Int64ConstExprWithType(1) }},
+		{name: "filter", change: func(l, _, _ *plan.Node, _ *Scope) {
+			l.FilterList = []*plan.Expr{plan2.MakePlan2BoolConstExprWithType(true)}
+		}},
+		{name: "runtime filter", change: func(l, _, _ *plan.Node, _ *Scope) { l.RuntimeFilterProbeList = []*plan.RuntimeFilterSpec{{}} }},
+		{name: "parent filter", change: func(_, f, _ *plan.Node, _ *Scope) {
+			f.FilterList = []*plan.Expr{plan2.MakePlan2BoolConstExprWithType(true)}
+		}},
+		{name: "raw grouping expansion", change: func(_, _, in *plan.Node, _ *Scope) { in.ExtraOptions = "grouping_set_expand:2" }},
+		{name: "physical equality transform", change: func(l, _, _ *plan.Node, _ *Scope) { l.PhysicalEqualityKeyList = l.GroupBy }},
+		{name: "grouping option", change: func(l, _, _ *plan.Node, _ *Scope) { l.ExtraOptions = "nonempty" }},
+		{name: "invalid input key", change: func(l, _, _ *plan.Node, _ *Scope) { l.GroupBy[0].GetCol().ColPos = 2 }},
+		{name: "input type mismatch", change: func(_, _, in *plan.Node, _ *Scope) { in.ProjectList[1].Typ.Id = int32(types.T_int32) }},
+		{name: "unsupported key", change: func(l, _, in *plan.Node, _ *Scope) {
+			l.GroupBy[0].Typ.Id = int32(types.T_float64)
+			in.ProjectList[1].Typ.Id = int32(types.T_float64)
+		}},
+		{name: "unknown placement", change: func(_, _, _ *plan.Node, s *Scope) { s.NodeInfo = engine.Node{} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCompileForShuffleGroupTest(t)
+			local, final, nodes := newLocalPreAggregationTestNodes()
+			source := newShuffleGroupInputScope(t, 4)
+			if tc.change != nil {
+				tc.change(local, final, nodes[0], source)
+			}
+			require.Equal(t, tc.want, c.canOmitLocalPreAggregation(final, local, nodes[0], []*Scope{source}))
+		})
+	}
+}
+
+func TestLocalPreAggregationOmissionProjectsRawKey(t *testing.T) {
+	c := newCompileForShuffleGroupTest(t)
+	local, final, nodes := newLocalPreAggregationTestNodes()
+	source := newShuffleGroupInputScope(t, 4)
+	proc := source.Proc
+	baseline := proc.Mp().CurrNB()
+	in := batch.NewWithSize(2)
+	in.Vecs[0] = testutil.MakeInt32Vector([]int32{100, 200, 300, 400}, nil, proc.Mp())
+	in.Vecs[1] = testutil.MakeInt64Vector([]int64{7, 0, 7, 8}, []uint64{1}, proc.Mp())
+	in.SetRowCount(4)
+	mock := source.RootOp.(*colexec.MockOperator).WithBatchs([]*batch.Batch{in})
+	result := c.compileLocalGroupBy(local, final, []*Scope{source}, nodes)
+	proj := result[0].RootOp.(*projection.Projection)
+	t.Cleanup(func() {
+		proj.Free(proc, false, nil)
+		mock.Free(proc, false, nil)
+		require.Equal(t, baseline, proc.Mp().CurrNB())
+	})
+	require.NoError(t, mock.Prepare(proc))
+	require.NoError(t, proj.Prepare(proc))
+	out, err := vm.Exec(proj, proc)
+	require.NoError(t, err)
+	require.Len(t, out.Batch.Vecs, 1)
+	require.Equal(t, []int64{7, 0, 7, 8}, vector.MustFixedColWithTypeCheck[int64](out.Batch.Vecs[0]))
+	require.True(t, out.Batch.Vecs[0].GetNulls().Contains(1))
+}
+
 type distinctPreAggregationCompilerContext struct {
 	*plan2.MockCompilerContext
 	stats *statspb.StatsInfo
@@ -3892,7 +3795,7 @@ func (c *distinctPreAggregationCompilerContext) GetStatsCache() *plan2.StatsCach
 func TestLocalPreAggregationCompileShapeIsReachableFromSQL(t *testing.T) {
 	base := plan2.NewMockCompilerContext(false, newPlanTestProcess(t))
 	base.SetContext(context.Background())
-	_, tableDef, err := base.Resolve("tpch", "lineitem", nil)
+	_, tableDef, err := base.Resolve("tpch", "lineitem", nil, nil)
 	require.NoError(t, err)
 	require.NotNil(t, tableDef)
 
@@ -3901,6 +3804,7 @@ func TestLocalPreAggregationCompileShapeIsReachableFromSQL(t *testing.T) {
 	stats.BlockNumber = 1_000
 	stats.NdvMap["l_returnflag"] = 3
 	stats.NdvMap["l_orderkey"] = 1_500_000
+	stats.NdvMap["l_suppkey"] = 10_000
 	cache := plan2.NewStatsCache()
 	cache.Set(tableDef.TblId, stats)
 	compilerCtx := &distinctPreAggregationCompilerContext{
@@ -3909,29 +3813,111 @@ func TestLocalPreAggregationCompileShapeIsReachableFromSQL(t *testing.T) {
 		cache:               cache,
 	}
 
-	const sql = "select l_returnflag, count(distinct l_orderkey) " +
-		"from lineitem group by l_returnflag"
-	statements, err := mysql.Parse(context.Background(), sql, 1)
-	require.NoError(t, err)
-	query, err := plan2.NewPrepareOptimizer(compilerCtx).Optimize(statements[0], false)
-	require.NoError(t, err)
-
-	found := false
-	for _, parent := range query.Nodes {
-		if parent == nil || len(parent.Children) != 1 {
-			continue
-		}
-		childID := parent.Children[0]
-		if childID < 0 || int(childID) >= len(query.Nodes) {
-			continue
-		}
-		if isLocalPreAggregationGroup(parent, query.Nodes[childID]) {
-			found = true
-			break
-		}
+	for _, tc := range []struct {
+		name     string
+		sql      string
+		ndv      float64
+		wantOmit bool
+		reuse    bool
+	}{
+		{name: "grouped fallback", sql: "select l_returnflag, count(distinct l_orderkey) from lineitem group by l_returnflag", ndv: 1_500_000},
+		{name: "large global key", sql: "select count(distinct l_orderkey) from lineitem", ndv: 5_000_000, wantOmit: true},
+		{name: "grouped tuple", sql: "select l_returnflag, count(distinct l_suppkey,l_orderkey) from lineitem group by l_returnflag", ndv: 1_500_000},
+		{name: "global tuple spelling", sql: "select count(distinct (l_orderkey,l_suppkey)) from lineitem", ndv: 1_500_000},
+		{name: "nested distinct preserves complete owner", sql: "select distinct l_orderkey from (select distinct l_orderkey from lineitem) q", ndv: 5_000_000, reuse: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stats.NdvMap["l_orderkey"] = tc.ndv
+			statements, err := mysql.Parse(context.Background(), tc.sql, 1)
+			require.NoError(t, err)
+			query, err := plan2.NewPrepareOptimizer(compilerCtx).Optimize(statements[0], false, nil)
+			require.NoError(t, err)
+			plan2.CalcQueryDOP(&plan.Plan{Plan: &plan.Plan_Query{Query: query}}, 4, 1, plan2.ExecTypeAP_ONECN)
+			for _, parent := range query.Nodes {
+				if len(parent.Children) != 1 {
+					continue
+				}
+				local := query.Nodes[parent.Children[0]]
+				if tc.reuse {
+					if parent.NodeType != plan.Node_AGG || local.NodeType != plan.Node_AGG ||
+						parent.Stats.HashmapStats.ShuffleMethod != plan.ShuffleMethod_Reuse {
+						continue
+					}
+					require.True(t, local.Stats.HashmapStats.Shuffle)
+					require.False(t, isLocalPreAggregationGroup(parent, local),
+						"the compiler must preserve the distribution the finalized SQL plan reuses")
+					for _, targets := range []int{1, 2} {
+						t.Run(fmt.Sprintf("targets-%d", targets), func(t *testing.T) {
+							c := newCompileForShuffleGroupTest(t)
+							c.addr = "127.0.0.1:18000"
+							c.cnList = engine.Nodes{{Addr: c.addr, Mcpu: 4}}
+							if targets == 2 {
+								c.cnList = append(c.cnList, engine.Node{Addr: "127.0.0.1:18001", Mcpu: 4})
+							}
+							// Keep the finalized aggregate plan and replace only storage
+							// access. Public SQL separately verifies cross-worker results.
+							nodes := plan2.DeepCopyQuery(query).Nodes
+							for i, node := range nodes {
+								// DeepCopyStats omits the physical DOP computed above.
+								node.Stats.Dop = query.Nodes[i].Stats.Dop
+								if node.NodeType == plan.Node_TABLE_SCAN {
+									node.NodeType = plan.Node_VALUE_SCAN
+								}
+							}
+							scopes, err := c.compilePlanScope(0, parent.NodeId, nodes)
+							require.NoError(t, err)
+							t.Cleanup(func() { ReleaseScopes(scopes) })
+							childGroups, parentGroups, exchanges, mergeGroups := 0, 0, 0, 0
+							var visit func(*Scope)
+							visit = func(scope *Scope) {
+								require.NoError(t, vm.HandleAllOp(scope.RootOp, func(_ vm.Operator, op vm.Operator) error {
+									switch op.OpType() {
+									case vm.Group:
+										if op.GetOperatorBase().GetIdx() == int(local.NodeId) {
+											childGroups++
+										} else if op.GetOperatorBase().GetIdx() == int(parent.NodeId) {
+											parentGroups++
+										}
+									case vm.Shuffle:
+										exchanges++
+									case vm.MergeGroup:
+										mergeGroups++
+									}
+									return nil
+								}))
+								for _, child := range scope.PreScopes {
+									visit(child)
+								}
+							}
+							for _, scope := range scopes {
+								visit(scope)
+							}
+							require.Equal(t, 1, exchanges, "preserve the child exchange without adding a second one")
+							require.Equal(t, 4*targets, childGroups)
+							require.Equal(t, childGroups, parentGroups)
+							require.Zero(t, mergeGroups, "complete owners can still be reused")
+						})
+					}
+					return
+				}
+				if !isLocalPreAggregationGroup(parent, local) {
+					continue
+				}
+				c := newCompileForShuffleGroupTest(t)
+				source := newShuffleGroupInputScope(t, 4)
+				require.Equal(t, tc.wantOmit,
+					c.canOmitLocalPreAggregation(parent, local, query.Nodes[local.Children[0]], []*Scope{source}))
+				result := c.compileLocalGroupBy(local, parent, []*Scope{source}, query.Nodes)
+				if tc.wantOmit {
+					require.IsType(t, &projection.Projection{}, result[0].RootOp)
+				} else {
+					require.IsType(t, &group.Group{}, result[0].RootOp)
+				}
+				return
+			}
+			t.Fatal("finalized SQL plan did not retain the local-pair compile contract")
+		})
 	}
-	require.True(t, found,
-		"the finalized and column-remapped SQL plan must retain the local-pair compile contract")
 }
 
 func newCompileForShuffleGroupTest(t *testing.T) *Compile {
@@ -4209,6 +4195,38 @@ func TestNewCompileTxnOffsetForInternalSql(t *testing.T) {
 	})
 }
 
+func TestCompileODKUPreInsertSingleInputStream(t *testing.T) {
+	for _, tracked := range []bool{false, true} {
+		t.Run(fmt.Sprint(tracked), func(t *testing.T) {
+			c := NewMockCompile(t)
+			c.addr = "local-cn:6001"
+			c.anal = &AnalyzeModule{qry: &plan.Query{}}
+			inputs := make([]*Scope, 0, 2)
+			for range 2 {
+				input := newScope(Remote)
+				input.NodeInfo = engine.Node{Addr: "remote-cn:6001", Mcpu: 2}
+				input.Proc = c.proc.NewNoContextChildProc(0)
+				input.setRootOperator(projection.NewArgument())
+				inputs = append(inputs, input)
+			}
+			node := &plan.Node{PreInsertCtx: &plan.PreInsertCtx{
+				Ref: &plan.ObjectRef{}, TableDef: &plan.TableDef{}, TrackOdkuResult: tracked}}
+			out, err := c.compilePreInsert(nil, node, inputs)
+			require.NoError(t, err)
+			t.Cleanup(func() { ReleaseScopes(out) })
+			if tracked {
+				require.Len(t, out, 1)
+				require.Equal(t, 1, out[0].NodeInfo.Mcpu)
+				require.Len(t, out[0].PreScopes, 2)
+				require.Same(t, c.proc.Base, out[0].Proc.Base)
+			} else {
+				require.Len(t, out, 2)
+				require.Equal(t, 2, out[0].NodeInfo.Mcpu)
+			}
+		})
+	}
+}
+
 func TestWindowIntervalValidationPrecedesSourceInitialization(t *testing.T) {
 	c := newPrePipelineLockTestCompile(t, plan.Query_SELECT)
 	ctrl := gomock.NewController(t)
@@ -4234,4 +4252,38 @@ func TestWindowIntervalValidationPrecedesSourceInitialization(t *testing.T) {
 	require.ErrorContains(t, err, "frame start or end is negative, NULL")
 	require.False(t, started)
 	require.Nil(t, c.scopes[0].DataSource.R)
+}
+
+func TestCompileODKUSourceOrderBoundaries(t *testing.T) {
+	c := NewMockCompile(t)
+	c.addr = "local-cn:6001"
+	c.execType = plan2.ExecTypeAP_MULTICN
+	c.anal = &AnalyzeModule{}
+	t.Cleanup(c.proc.Free)
+	input := func(addr string, mcpu int) *Scope {
+		s := newScope(Remote)
+		s.NodeInfo = engine.Node{Addr: addr, Mcpu: mcpu}
+		s.Proc = c.proc.NewNoContextChildProc(0)
+		s.setRootOperator(colexec.NewMockOperator())
+		return s
+	}
+	numbered := c.compileWin(newRowNumberWindowNodeForTest(), []*Scope{input("remote-cn-a:6001", 2), input("remote-cn-b:6001", 2)})
+	t.Cleanup(func() { ReleaseScopes(numbered) })
+	require.Len(t, numbered, 1)
+	require.Equal(t, 1, numbered[0].NodeInfo.Mcpu)
+	require.Equal(t, vm.Window, numbered[0].RootOp.OpType())
+	// Lookup joins may repartition the numbered input. The following global
+	// order must merge every such scope before the stateful arbiter is attached.
+	key := &plan.Expr{Typ: plan.Type{Id: int32(types.T_int64)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0}}}
+	ordered := c.compileSort(&plan.Node{NodeType: plan.Node_SORT, OrderBy: []*plan.OrderBySpec{{Expr: key, Flag: plan.OrderBySpec_ASC}}}, []*Scope{input("remote-cn-a:6001", 2), input("remote-cn-b:6001", 2)})
+	require.Len(t, ordered, 1)
+	require.Equal(t, 1, ordered[0].NodeInfo.Mcpu)
+	require.Equal(t, vm.MergeOrder, ordered[0].RootOp.OpType())
+	sorted := ordered[0].RootOp
+	result := c.compilePreInsertUk(&plan.Node{PreInsertUkCtx: &plan.PreInsertUkCtx{OdkuTargetArbitration: true}}, ordered)
+	t.Cleanup(func() { ReleaseScopes(result) })
+	require.Len(t, result, 1)
+	require.Same(t, ordered[0], result[0])
+	require.Equal(t, vm.PreInsertUnique, result[0].RootOp.OpType())
+	require.Same(t, sorted, result[0].RootOp.GetOperatorBase().GetChildren(0))
 }

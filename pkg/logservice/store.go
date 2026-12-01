@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -150,6 +151,7 @@ type store struct {
 	hakeeperCheckWakeup chan struct{}
 
 	bootstrapCheckDeadline time.Time
+	bootstrapCheckTerm     uint64
 	bootstrapMgr           *bootstrap.Manager
 	lastBootstrapLogTime   time.Time
 	bootstrapCommandsAdded func()
@@ -160,12 +162,10 @@ type store struct {
 		sync.Mutex
 		metadata metadata.LogStore
 		// skippedZombies is the set of (shardID, replicaID) pairs that
-		// startReplicas decided not to start because the cluster membership
-		// no longer listed them. Persisted here so later bootstrap paths
-		// (BootstrapHAKeeper in particular) can honor the same decision
-		// and do not re-start a replica we have already classified as
-		// removed.
-		skippedZombies map[zombieKey]struct{}
+		// startReplicas decided not to start because cluster membership no
+		// longer listed them or a newer local HAKeeper ID superseded them.
+		// BootstrapHAKeeper must honor the same decision.
+		skippedZombies map[zombieKey]startupAbsence
 	}
 	shardSnapshotInfo shardSnapshotInfo
 	snapshotMgr       *snapshotManager
@@ -261,6 +261,12 @@ type zombieKey struct {
 	replicaID uint64
 }
 
+type startupAbsence struct {
+	epoch             uint64
+	genesisPrefixOnly bool
+	retired           bool
+}
+
 // getShardMembershipFn is overridable in tests. Production code uses the real
 // getShardMembership RPC defined in shardinfo.go.
 //
@@ -298,8 +304,11 @@ func getHAKeeperStateForZombieCheck(
 func classifyZombiesFromHAKeeperState(
 	shards []metadata.LogShard,
 	state pb.CheckerState,
-) map[zombieKey]struct{} {
-	zombies := make(map[zombieKey]struct{})
+	initial map[uint64]string,
+	bare map[zombieKey]struct{},
+	local string,
+) map[zombieKey]startupAbsence {
+	zombies := make(map[zombieKey]startupAbsence)
 	for _, rec := range shards {
 		if rec.NonVoting {
 			continue
@@ -310,8 +319,14 @@ func classifyZombiesFromHAKeeperState(
 			// This is the normal state before the first cluster bootstrap.
 			continue
 		}
-		if _, present := shard.Replicas[rec.ReplicaID]; !present {
-			zombies[zombieKey{shardID: rec.ShardID, replicaID: rec.ReplicaID}] = struct{}{}
+		owner, present := shard.Replicas[rec.ReplicaID]
+		_, orphan := bare[zombieKey{rec.ShardID, rec.ReplicaID}]
+		if !present || orphan && owner != local {
+			zombies[zombieKey{shardID: rec.ShardID, replicaID: rec.ReplicaID}] = startupAbsence{
+				epoch: shard.Epoch,
+				genesisPrefixOnly: orphan && rec.ShardID == hakeeper.DefaultHAKeeperShardID &&
+					pb.IsInitialMembershipPrefix(initial, shard.Replicas, shard.NonVotingReplicas, shard.Epoch),
+			}
 		}
 	}
 	return zombies
@@ -362,12 +377,16 @@ func classifyZombiesFromHAKeeperState(
 // epoch-zero shard is likewise considered uninitialized, not evidence of
 // removal. The whole sweep is bounded by zombieSelfCheckTimeout; if the budget
 // expires, normal startup continues.
-func (l *store) checkZombieReplicas(ctx context.Context, shards []metadata.LogShard) map[zombieKey]struct{} {
-	zombies := make(map[zombieKey]struct{})
+func (l *store) checkZombieReplicas(ctx context.Context, shards []metadata.LogShard, initial map[uint64]string, bare map[zombieKey]struct{}) map[zombieKey]startupAbsence {
+	zombies := make(map[zombieKey]startupAbsence)
 	if len(shards) == 0 {
 		return zombies
 	}
 
+	local := ""
+	if len(bare) != 0 {
+		local = l.id()
+	}
 	addresses := l.zombieCheckAddresses()
 	if len(addresses) == 0 {
 		if l.cfg.HAKeeperClientConfig.DiscoveryAddress == "" {
@@ -390,7 +409,7 @@ func (l *store) checkZombieReplicas(ctx context.Context, shards []metadata.LogSh
 				zap.Error(err))
 			return zombies
 		}
-		return classifyZombiesFromHAKeeperState(shards, state)
+		return classifyZombiesFromHAKeeperState(shards, state, initial, bare, local)
 	}
 
 	logger := l.runtime.Logger()
@@ -404,11 +423,34 @@ func (l *store) checkZombieReplicas(ctx context.Context, shards []metadata.LogSh
 			continue
 		}
 		var authoritative, presentReplies int
+		_, orphan := bare[zombieKey{rec.ShardID, rec.ReplicaID}]
+		var positiveEpoch uint64
+		absence := startupAbsence{genesisPrefixOnly: orphan && rec.ShardID == hakeeper.DefaultHAKeeperShardID && initial[rec.ReplicaID] == local}
+		observe := func(members, nonVoters map[uint64]string, epoch uint64) {
+			authoritative++
+			if owner, present := members[rec.ReplicaID]; present && (!orphan || owner == local) {
+				presentReplies++
+				positiveEpoch = max(positiveEpoch, epoch)
+				return
+			}
+			absence.epoch = max(absence.epoch, epoch)
+			absence.genesisPrefixOnly = absence.genesisPrefixOnly && pb.IsInitialMembershipPrefix(initial, members, nonVoters, epoch)
+		}
+		if orphan {
+			if registry, ok := l.nh.GetNodeHostRegistry(); ok {
+				if current, ok := registry.GetShardInfo(rec.ShardID); ok && current.ConfigChangeIndex != 0 {
+					observe(current.Nodes, current.NonVotingNodes, current.ConfigChangeIndex)
+				}
+			}
+		}
 		for _, address := range addresses {
 			if ctx.Err() != nil {
+				if orphan {
+					break // Keep any newer removal already observed for an orphan.
+				}
 				return zombies
 			}
-			members, ok, err := getShardMembershipFn(ctx, l.cfg.UUID, address, rec.ShardID)
+			members, epoch, ok, err := getShardMembershipFn(ctx, l.cfg.UUID, address, rec.ShardID)
 			if err != nil {
 				logger.Warn("zombie self-check: getShardMembership failed",
 					zap.String("address", address),
@@ -420,13 +462,10 @@ func (l *store) checkZombieReplicas(ctx context.Context, shards []metadata.LogSh
 			if !ok {
 				continue
 			}
-			authoritative++
-			if _, present := members[rec.ReplicaID]; present {
-				presentReplies++
-			}
+			observe(members, nil, epoch)
 		}
-		if authoritative > 0 && presentReplies == 0 {
-			zombies[zombieKey{shardID: rec.ShardID, replicaID: rec.ReplicaID}] = struct{}{}
+		if authoritative > 0 && (presentReplies == 0 || orphan && absence.epoch > positiveEpoch) {
+			zombies[zombieKey{shardID: rec.ShardID, replicaID: rec.ReplicaID}] = absence
 		}
 	}
 	return zombies
@@ -468,18 +507,108 @@ func (l *store) zombieCheckAddresses() []string {
 	return addresses
 }
 
-// isSkippedZombie reports whether startReplicas's membership self-check
-// already classified (shardID, replicaID) as a zombie and chose not to
-// start it. Used by bootstrap paths to honor the same decision rather
-// than re-starting a replica we have deemed removed.
-func (l *store) isSkippedZombie(shardID, replicaID uint64) bool {
+func (l *store) canBootstrapHAKeeper(replicaID uint64, members map[uint64]string) bool {
+	key := zombieKey{shardID: hakeeper.DefaultHAKeeperShardID, replicaID: replicaID}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.mu.skippedZombies == nil {
+	absence, skipped := l.mu.skippedZombies[key]
+	if skipped && (absence.retired || !absence.genesisPrefixOnly) {
 		return false
 	}
-	_, ok := l.mu.skippedZombies[zombieKey{shardID: shardID, replicaID: replicaID}]
-	return ok
+	for _, rec := range l.mu.metadata.Shards {
+		if rec.ShardID == key.shardID && rec.ReplicaID == key.replicaID {
+			return !skipped && !rec.Retiring
+		}
+	}
+	if !l.nh.HasNodeInfo(key.shardID, key.replicaID) {
+		return !skipped
+	}
+	initial, err := l.cfg.GetInitHAKeeperMembers()
+	if err != nil || members[replicaID] != l.id() || !maps.Equal(initial, members) {
+		return false
+	}
+	if registry, ok := l.nh.GetNodeHostRegistry(); ok {
+		if shard, ok := registry.GetShardInfo(key.shardID); ok && shard.ConfigChangeIndex != 0 && shard.ConfigChangeIndex >= absence.epoch {
+			if shard.Nodes[replicaID] != l.id() &&
+				!pb.IsInitialMembershipPrefix(members, shard.Nodes, shard.NonVotingNodes, shard.ConfigChangeIndex) {
+				return false
+			}
+		}
+	}
+	// Only startup can attempt the original bootstrap against this absence.
+	// Keep the epoch for validation of subsequent scheduled Starts.
+	if skipped {
+		absence.genesisPrefixOnly = false
+		l.mu.skippedZombies[key] = absence
+	}
+	return true
+}
+
+func (l *store) canStartScheduledReplica(replica pb.Replica, nonVoting, persisted bool, initialMembers map[uint64]string) bool {
+	shardID, replicaID := replica.ShardID, replica.ReplicaID
+	l.mu.Lock()
+	absence, skipped := l.mu.skippedZombies[zombieKey{shardID, replicaID}]
+	recordKnown := false
+	for _, rec := range l.mu.metadata.Shards {
+		if rec.ShardID == shardID && rec.ReplicaID == replicaID {
+			if rec.Retiring || rec.NonVoting != nonVoting {
+				l.mu.Unlock()
+				return false
+			}
+			recordKnown = true
+			break
+		}
+	}
+	l.mu.Unlock()
+	if absence.retired {
+		return false
+	}
+	epoch := absence.epoch
+	initialSize := uint64(len(initialMembers))
+	if !skipped && replica.Epoch == 0 && initialSize == 0 {
+		return !persisted || recordKnown
+	}
+
+	// A committed heartbeat can confirm an orphan even after quorum is lost.
+	// If local gossip already knows a later configuration, honor that view.
+	// A non-voter can be present at an index where it was absent as a voter.
+	initialConfirmed := initialSize != 0
+	if skipped && initialConfirmed {
+		// Dragonboat applies the initial AddNode entries in replica ID order.
+		rank := uint64(1)
+		for id := range initialMembers {
+			if id < replicaID {
+				rank++
+			}
+		}
+		initialConfirmed = epoch < rank
+	}
+	confirmed := initialConfirmed || replica.Epoch > epoch ||
+		nonVoting && replica.Epoch != 0 && replica.Epoch == epoch
+	registry, ok := l.nh.GetNodeHostRegistry()
+	if !ok {
+		return confirmed
+	}
+	shard, ok := registry.GetShardInfo(shardID)
+	if !ok || shard.ConfigChangeIndex < replica.Epoch ||
+		shard.ConfigChangeIndex < epoch || shard.ConfigChangeIndex == epoch && !nonVoting {
+		return confirmed
+	}
+	if shard.ConfigChangeIndex < initialSize {
+		return pb.IsInitialMembershipPrefix(initialMembers, shard.Nodes, shard.NonVotingNodes, shard.ConfigChangeIndex) &&
+			(confirmed || shard.Nodes[replicaID] == l.id())
+	}
+	if initialSize != 0 && !persisted &&
+		!pb.IsInitialMembership(initialMembers, shard.Nodes, shard.NonVotingNodes, shard.ConfigChangeIndex) {
+		// Opening native data and creating a fresh Raft genesis are different.
+		// A later configuration can authorize a join, not the old genesis.
+		return false
+	}
+	members := shard.Nodes
+	if nonVoting {
+		members = shard.NonVotingNodes
+	}
+	return members[replicaID] == l.id()
 }
 
 func (l *store) startReplicas(ctx context.Context) error {
@@ -489,6 +618,8 @@ func (l *store) startReplicas(ctx context.Context) error {
 	l.mu.Unlock()
 
 	checkShards := shards
+	var orphanInitial map[uint64]string
+	bare := make(map[zombieKey]struct{})
 	if l.catalogExecutor.enabled {
 		// The maintenance cutover restores admitted HAKeeper metadata before
 		// a quorum exists. Asking that quorum whether its own replicas are
@@ -505,16 +636,115 @@ func (l *store) startReplicas(ctx context.Context) error {
 			}
 		}
 	}
-	zombies := l.checkZombieReplicas(ctx, checkShards)
+	if !l.catalogExecutor.enabled {
+		if replicaID, bootstrapping := l.cfg.Bootstrapping(); bootstrapping {
+			found := false
+			for _, shard := range checkShards {
+				if shard.ShardID == hakeeper.DefaultHAKeeperShardID && shard.ReplicaID == replicaID {
+					found = true
+					break
+				}
+			}
+			if !found {
+				// The initial ID may remain in bootstrap config after L/Kill has
+				// removed it from local metadata. Check it before bootstrap can
+				// replay its old Dragonboat files; do not persist this candidate.
+				candidate := metadata.LogShard{
+					LogShardRecord: metadata.LogShardRecord{ShardID: hakeeper.DefaultHAKeeperShardID},
+					ReplicaID:      replicaID,
+				}
+				// Give the bootstrap decision the first share of the bounded
+				// startup check, ahead of unrelated data-shard replicas.
+				checkShards = append([]metadata.LogShard{candidate}, checkShards...)
+				if l.nh.HasNodeInfo(candidate.ShardID, replicaID) {
+					orphanInitial, _ = l.cfg.GetInitHAKeeperMembers()
+					bare[zombieKey{candidate.ShardID, replicaID}] = struct{}{}
+				}
+			}
+		}
+	}
+	// Native bootstrap records survive a crash before metadata is written
+	// and may also survive removal. Observe membership before using them
+	// to reopen a data replica via a scheduled Start.
+	known := make(map[zombieKey]struct{}, len(checkShards))
+	for _, rec := range checkShards {
+		known[zombieKey{rec.ShardID, rec.ReplicaID}] = struct{}{}
+	}
+	for _, native := range l.nh.GetNodeHostInfo(dragonboat.DefaultNodeHostInfoOption).LogInfo {
+		if native.ShardID == hakeeper.DefaultHAKeeperShardID {
+			continue
+		}
+		key := zombieKey{native.ShardID, native.ReplicaID}
+		if _, ok := known[key]; !ok {
+			bare[key] = struct{}{}
+			checkShards = append(checkShards, metadata.LogShard{
+				LogShardRecord: metadata.LogShardRecord{ShardID: native.ShardID}, ReplicaID: native.ReplicaID,
+			})
+		}
+	}
+	// A durable retirement marker already decides startup. Avoid waiting on
+	// HAKeeper membership for a replica that must only be cleaned up.
+	checkable := make([]metadata.LogShard, 0, len(checkShards))
+	for _, shard := range checkShards {
+		if !shard.Retiring {
+			checkable = append(checkable, shard)
+		}
+	}
+	zombies := l.checkZombieReplicas(ctx, checkable, orphanInitial, bare)
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	// A retiring replica is already fenced by durable local metadata. It
+	// must also be blocked from the configured initial HAKeeper bootstrap
+	// path, which consults skippedZombies after startReplicas returns.
+	for _, rec := range shards {
+		if rec.Retiring {
+			zombies[zombieKey{shardID: rec.ShardID, replicaID: rec.ReplicaID}] = startupAbsence{retired: true}
+		}
+	}
+	superseded := make(map[zombieKey]struct{})
+	if !l.catalogExecutor.enabled {
+		// Local metadata records every successful start. When old HAKeeper
+		// replicas survive an unclean removal, a cold cluster cannot answer
+		// the membership probe. Replica IDs are allocated monotonically by
+		// HAKeeper, so resume the newest locally persisted candidate and
+		// suppress older ones, including the initial bootstrap ID.
+		var newest uint64
+		for _, rec := range shards {
+			if rec.ShardID != hakeeper.DefaultHAKeeperShardID {
+				continue
+			}
+			if _, zombie := zombies[zombieKey{shardID: rec.ShardID, replicaID: rec.ReplicaID}]; !zombie && rec.ReplicaID > newest {
+				newest = rec.ReplicaID
+			}
+		}
+		if newest != 0 {
+			for _, rec := range shards {
+				if rec.ShardID == hakeeper.DefaultHAKeeperShardID && rec.ReplicaID != newest {
+					key := zombieKey{shardID: rec.ShardID, replicaID: rec.ReplicaID}
+					zombies[key] = startupAbsence{retired: true}
+					superseded[key] = struct{}{}
+				}
+			}
+		}
 	}
 	l.mu.Lock()
 	l.mu.skippedZombies = zombies
 	l.mu.Unlock()
 
 	for _, rec := range shards {
+		if rec.Retiring {
+			// The durable retirement marker owns retry after a crash. Never
+			// start this replica again while its exports still need cleanup.
+			continue
+		}
 		if _, isZombie := zombies[zombieKey{shardID: rec.ShardID, replicaID: rec.ReplicaID}]; isZombie {
+			if _, isSuperseded := superseded[zombieKey{shardID: rec.ShardID, replicaID: rec.ReplicaID}]; isSuperseded {
+				l.runtime.Logger().Warn("skip superseded HAKeeper replica during restart",
+					zap.Uint64("shardID", rec.ShardID),
+					zap.Uint64("replicaID", rec.ReplicaID))
+				continue
+			}
 			l.runtime.Logger().Warn(
 				"skip starting zombie replica, waiting for HAKeeper to re-add",
 				zap.Uint64("shardID", rec.ShardID),
@@ -536,6 +766,9 @@ func (l *store) startReplicas(ctx context.Context) error {
 				}
 			}
 		} else {
+			if err := l.snapshotMgr.ReconcileInterruptedExport(rec.ShardID, rec.ReplicaID); err != nil {
+				return err
+			}
 			if !rec.NonVoting {
 				if err := l.startReplica(rec.ShardID, rec.ReplicaID, nil, false); err != nil {
 					return err
@@ -609,45 +842,51 @@ func (l *store) startHAKeeperTicker() error {
 	return l.hakeeperTickerErr
 }
 
-func (l *store) startReplica(shardID uint64, replicaID uint64,
+func (l *store) startReplica(shardID, replicaID uint64,
 	initialReplicas map[uint64]dragonboat.Target, join bool) error {
-	if shardID == hakeeper.DefaultHAKeeperShardID {
-		return moerr.NewInvalidInputNoCtxf("shardID %d does not match DefaultHAKeeperShardID %d", shardID, hakeeper.DefaultHAKeeperShardID)
-	}
-	cfg := getRaftConfig(shardID, replicaID)
-	if err := l.snapshotMgr.Init(shardID, replicaID); err != nil {
-		panic(err)
-	}
-	if err := l.nh.StartReplica(initialReplicas, join, newStateMachine, cfg); err != nil {
-		return err
-	}
-	l.addMetadata(shardID, replicaID, false)
-	if l.onReplicaChanged != nil {
-		l.onReplicaChanged(shardID, replicaID, AddReplica)
-	}
-	return nil
+	return l.startDataReplica(shardID, replicaID, initialReplicas, join, false)
 }
 
-func (l *store) startNonVotingReplica(shardID uint64, replicaID uint64,
+func (l *store) startNonVotingReplica(shardID, replicaID uint64,
 	initialReplicas map[uint64]dragonboat.Target, join bool) error {
+	return l.startDataReplica(shardID, replicaID, initialReplicas, join, true)
+}
+
+func (l *store) startDataReplica(shardID, replicaID uint64,
+	initialReplicas map[uint64]dragonboat.Target, join, nonVoting bool) error {
 	if shardID == hakeeper.DefaultHAKeeperShardID {
-		return moerr.NewInvalidInputNoCtx(fmt.Sprintf(
-			"shardID %d does not match DefaultHAKeeperShardID %d",
-			shardID, hakeeper.DefaultHAKeeperShardID),
-		)
+		return moerr.NewInvalidInputNoCtxf("shardID %d is reserved for HAKeeper", shardID)
+	}
+	l.mu.Lock()
+	err := l.openDataReplicaLocked(shardID, replicaID, initialReplicas, join, nonVoting)
+	l.mu.Unlock()
+	if err == nil && l.onReplicaChanged != nil {
+		l.onReplicaChanged(shardID, replicaID, AddReplica)
+	}
+	return err
+}
+
+func (l *store) openDataReplicaLocked(shardID, replicaID uint64,
+	initialReplicas map[uint64]dragonboat.Target, join, nonVoting bool) error {
+	if l.mu.skippedZombies[zombieKey{shardID, replicaID}].retired {
+		return dragonboat.ErrShardNotFound
+	}
+	for _, rec := range l.mu.metadata.Shards {
+		if rec.ShardID == shardID && rec.ReplicaID == replicaID && rec.Retiring {
+			return dragonboat.ErrShardNotFound
+		}
 	}
 	cfg := getRaftConfig(shardID, replicaID)
-	cfg.IsNonVoting = true
+	cfg.IsNonVoting = nonVoting
 	if err := l.snapshotMgr.Init(shardID, replicaID); err != nil {
-		panic(err)
+		return err
 	}
 	if err := l.nh.StartReplica(initialReplicas, join, newStateMachine, cfg); err != nil {
 		return err
 	}
-	l.addMetadata(shardID, replicaID, true)
-	if l.onReplicaChanged != nil {
-		l.onReplicaChanged(shardID, replicaID, AddReplica)
-	}
+	l.snapshotMgr.MarkPreviousReplicaStopped(shardID, replicaID)
+	l.addMetadataLocked(shardID, replicaID, nonVoting)
+	delete(l.mu.skippedZombies, zombieKey{shardID, replicaID})
 	return nil
 }
 
@@ -829,12 +1068,31 @@ func (l *store) propose(ctx context.Context,
 	session *cli.Session, cmd []byte) (sm.Result, error) {
 	count := 0
 	for {
+		if err := ctx.Err(); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return sm.Result{}, dragonboat.ErrTimeout
+			}
+			return sm.Result{}, err
+		}
 		count++
 		result, err := l.nh.SyncPropose(ctx, session, cmd)
 		if err != nil {
 			if errors.Is(err, dragonboat.ErrShardNotReady) ||
 				errors.Is(err, dragonboat.ErrSystemBusy) {
-				l.retryWait()
+				wait := time.Duration(l.nh.NodeHostConfig().RTTMillisecond/2) * time.Millisecond
+				if l.nh.NodeHostConfig().RTTMillisecond == 1 {
+					wait += time.Millisecond
+				}
+				timer := time.NewTimer(wait)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+						return sm.Result{}, dragonboat.ErrTimeout
+					}
+					return sm.Result{}, ctx.Err()
+				case <-timer.C:
+				}
 				continue
 			}
 			if errors.Is(err, dragonboat.ErrTimeoutTooSmall) && count > 1 {
@@ -850,6 +1108,14 @@ func (l *store) read(ctx context.Context,
 	shardID uint64, query interface{}) (interface{}, error) {
 	count := 0
 	for {
+		// Preserve Dragonboat's cancellation error while refusing a request
+		// canceled before admission (including a retry of an unready shard).
+		if ctx.Err() == context.Canceled {
+			// Keep the driver's missing/expired-deadline error precedence.
+			if deadline, ok := ctx.Deadline(); ok && time.Now().Before(deadline) {
+				return nil, dragonboat.ErrCanceled
+			}
+		}
 		count++
 		result, err := l.nh.SyncRead(ctx, shardID, query)
 		if err != nil {
@@ -870,28 +1136,68 @@ func (l *store) getOrExtendTNLease(ctx context.Context,
 	shardID uint64, tnID uint64) error {
 	session := l.nh.GetNoOPSession(shardID)
 	cmd := getSetLeaseHolderCmd(tnID)
-	_, err := l.propose(ctx, session, cmd)
-	return err
+	result, err := l.propose(ctx, session, cmd)
+	if err != nil {
+		return err
+	}
+	if len(result.Data) > 0 {
+		return moerr.NewNotLeaseHolder(ctx, binaryEnc.Uint64(result.Data))
+	}
+	return nil
 }
 
 func (l *store) truncateLog(ctx context.Context,
-	shardID uint64, index Lsn) error {
+	shardID uint64, index Lsn, tnID ...uint64) error {
 	session := l.nh.GetNoOPSession(shardID)
-	cmd := getSetTruncatedLsnCmd(index)
+	cmd := getSetTruncatedLsnCmd(index, tnID...)
 	result, err := l.propose(ctx, session, cmd)
 	if err != nil {
 		l.runtime.Logger().Error("propose truncate log cmd failed", zap.Error(err))
 		return err
 	}
+	if len(result.Data) > 0 {
+		return moerr.NewNotLeaseHolder(ctx, binaryEnc.Uint64(result.Data))
+	}
 	if result.Value > 0 {
-		l.runtime.Logger().Error(fmt.Sprintf("shardID %d already truncated to index %d", shardID, result.Value))
+		l.runtime.Logger().Error(fmt.Sprintf("shardID %d rejected truncate index %d at boundary %d", shardID, index, result.Value))
 		return moerr.NewInvalidTruncateLsn(ctx, shardID, result.Value)
 	}
 	return nil
 }
 
+func (l *store) truncateWAL(ctx context.Context, shardID uint64, psn, checkpointedDSN Lsn, tnID ...uint64) error {
+	session := l.nh.GetNoOPSession(shardID)
+	result, err := l.propose(ctx, session, getWALTruncateCmd(psn, checkpointedDSN, tnID...))
+	if err != nil {
+		return err
+	}
+	if len(result.Data) > 0 {
+		return moerr.NewNotLeaseHolder(ctx, binaryEnc.Uint64(result.Data))
+	}
+	if result.Value != 0 {
+		return moerr.NewInvalidTruncateLsn(ctx, shardID, result.Value)
+	}
+	return nil
+}
+
+func (l *store) getWALTruncate(ctx context.Context, shardID uint64) (walTruncateState, error) {
+	v, err := l.read(ctx, shardID, walTruncateStateQuery{})
+	if err != nil {
+		return walTruncateState{}, err
+	}
+	return v.(walTruncateState), nil
+}
+
 func (l *store) append(ctx context.Context,
-	shardID uint64, cmd []byte) (Lsn, error) {
+	shardID uint64, cmd []byte, walRequest ...bool) (Lsn, error) {
+	wal := len(walRequest) != 0 && walRequest[0]
+	if wal {
+		// A proposal may already have committed when this deadline expires.
+		// WAL callers retry the same logical DSN and replay reconcile duplicates.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 7*time.Second)
+		defer cancel()
+	}
 	session := l.nh.GetNoOPSession(shardID)
 	result, err := l.propose(ctx, session, cmd)
 	if err != nil {
@@ -941,7 +1247,7 @@ func handleNotHAKeeperError(ctx context.Context, err error) error {
 func (l *store) addLogStoreHeartbeat(ctx context.Context,
 	hb pb.LogStoreHeartbeat) (pb.CommandBatch, error) {
 	data := MustMarshal(&hb)
-	cmd := hakeeper.GetLogStoreHeartbeatCmd(data)
+	cmd := hakeeper.GetGuardedLogStoreHeartbeatCmd(data)
 	session := l.nh.GetNoOPSession(hakeeper.DefaultHAKeeperShardID)
 	if result, err := l.propose(ctx, session, cmd); err != nil {
 		l.runtime.Logger().Error("propose failed", zap.Error(err))
@@ -1321,6 +1627,12 @@ func (l *store) getClusterDetails(ctx context.Context) (pb.ClusterDetails, error
 
 func (l *store) addScheduleCommands(ctx context.Context,
 	term uint64, cmds []pb.ScheduleCommand) error {
+	downTime := time.Now().UnixNano()
+	for i := range cmds {
+		if cmds[i].DeleteCNStore != nil {
+			cmds[i].DeleteCNStore.DownTime = downTime
+		}
+	}
 	cmd := hakeeper.GetUpdateCommandsCmd(term, cmds)
 	session := l.nh.GetNoOPSession(hakeeper.DefaultHAKeeperShardID)
 	result, err := l.propose(ctx, session, cmd)
@@ -1335,7 +1647,7 @@ func (l *store) addScheduleCommands(ctx context.Context,
 }
 
 func (l *store) updateCNLabel(ctx context.Context, label pb.CNStoreLabel) error {
-	state, err := l.getCheckerState()
+	state, err := l.getCheckerStateWithContext(ctx)
 	if err != nil {
 		return err
 	}
@@ -1379,7 +1691,7 @@ func (l *store) updateCNWorkState(ctx context.Context, workState pb.CNWorkState)
 }
 
 func (l *store) patchCNStore(ctx context.Context, stateLabel pb.CNStateLabel) error {
-	state, err := l.getCheckerState()
+	state, err := l.getCheckerStateWithContext(ctx)
 	if err != nil {
 		return err
 	}
@@ -1401,13 +1713,14 @@ func (l *store) patchCNStore(ctx context.Context, stateLabel pb.CNStateLabel) er
 }
 
 func (l *store) deleteCNStore(ctx context.Context, cnStore pb.DeleteCNStore) error {
-	state, err := l.getCheckerState()
+	state, err := l.getCheckerStateWithContext(ctx)
 	if err != nil {
 		return err
 	}
 	if _, ok := state.CNState.Stores[cnStore.StoreID]; !ok {
 		return nil
 	}
+	cnStore.DownTime = time.Now().UnixNano()
 	cmd := hakeeper.GetDeleteCNStoreCmd(cnStore)
 	session := l.nh.GetNoOPSession(hakeeper.DefaultHAKeeperShardID)
 	if result, err := l.propose(ctx, session, cmd); err != nil {
@@ -1476,10 +1789,67 @@ func (l *store) setRequiredLsn(ctx context.Context, shardID uint64, lsn Lsn) err
 		l.runtime.Logger().Error("propose set required lsn cmd failed", zap.Error(err))
 		return err
 	}
-	if result.Value > 0 {
-		l.runtime.Logger().Warn(fmt.Sprintf("shardID %d already set required to lsn %d", shardID, result.Value))
+	if len(result.Data) != 0 || result.Value > 0 {
+		return moerr.NewInternalErrorf(ctx,
+			"required LSN update rejected for shard %d at %d", shardID, result.Value)
 	}
 	return nil
+}
+
+func (l *store) setRequiredLsnIfCurrent(
+	ctx context.Context, shardID uint64, lsn, expectedLsn, revision, owner Lsn,
+) error {
+	leaderID, term, ok, err := l.nh.GetLeaderID(shardID)
+	if err != nil {
+		return err
+	}
+	state, err := l.getRequiredLsnState(ctx, shardID)
+	if err != nil {
+		return err
+	}
+	if !ok || state.term == 0 || leaderID != state.leaderID || term != state.term {
+		return moerr.NewInternalError(ctx, "required LSN owner is from an older leader term")
+	}
+	session := l.nh.GetNoOPSession(shardID)
+	result, err := l.propose(ctx, session,
+		getSetRequiredLsnIfCurrentCmd(lsn, expectedLsn, revision, owner))
+	if err != nil {
+		return err
+	}
+	if result.Value != 0 {
+		return moerr.NewInternalError(ctx, "required LSN revision conflict")
+	}
+	return nil
+}
+
+func (l *store) claimRequiredLsn(
+	ctx context.Context, shardID, expectedLsn, revision, owner, leaderTerm, leaderID uint64,
+) error {
+	currentLeader, currentTerm, ok, err := l.nh.GetLeaderID(shardID)
+	if err != nil {
+		return err
+	}
+	if !ok || currentLeader != leaderID || currentTerm != leaderTerm {
+		return moerr.NewInternalError(ctx, "required LSN claim is not from the current leader term")
+	}
+	session := l.nh.GetNoOPSession(shardID)
+	result, err := l.propose(ctx, session,
+		getClaimRequiredLsnCmd(expectedLsn, revision, owner, leaderTerm, leaderID))
+	if err != nil {
+		return err
+	}
+	if result.Value != 0 {
+		return moerr.NewInternalError(ctx, "required LSN claim conflict")
+	}
+	return nil
+}
+
+func (l *store) getRequiredLsnState(ctx context.Context, shardID uint64) (requiredLsnState, error) {
+	v, err := l.read(ctx, shardID, requiredLsnStateQuery{})
+	if err != nil {
+		return requiredLsnState{}, err
+	}
+	return v.(requiredLsnState), nil
 }
 
 func (l *store) getRequiredLsn(ctx context.Context, shardID uint64) (uint64, error) {
@@ -1511,12 +1881,18 @@ func isRaftInternalEntry(e raftpb.Entry) bool {
 }
 
 func (l *store) markEntries(ctx context.Context,
-	shardID uint64, entries []raftpb.Entry) ([]pb.LogRecord, error) {
+	entries []raftpb.Entry, entryState userEntryState) ([]pb.LogRecord, error) {
 	if len(entries) == 0 {
 		return []pb.LogRecord{}, nil
 	}
+	lease := entryState.lease
+	transition := 0
 	result := make([]pb.LogRecord, 0)
 	for _, e := range entries {
+		for transition < len(entryState.transitions) && entryState.transitions[transition].index < e.Index {
+			lease = entryState.transitions[transition].holder
+			transition++
+		}
 		if isRaftInternalEntry(e) {
 			// raft internal stuff
 			result = append(result, LogRecord{
@@ -1534,9 +1910,15 @@ func (l *store) markEntries(ctx context.Context,
 			continue
 		}
 		if isUserUpdate(cmd) {
+			recordType := pb.UserRecord
+			if lease != 0 && (parseLeaseHolderID(cmd) != lease ||
+				(lease == walRecoveryLeaseHolderID &&
+					(e.Index <= entryState.recoveryBaseLSN || e.Index > entryState.recoveryLastLSN))) {
+				recordType = pb.LeaseRejected
+			}
 			result = append(result, LogRecord{
 				Data: cmd,
-				Type: pb.UserRecord,
+				Type: recordType,
 				Lsn:  e.Index,
 			})
 		}
@@ -1577,7 +1959,20 @@ func (l *store) queryLog(ctx context.Context, shardID uint64,
 		if v.Completed() {
 			entries, logRange := v.RaftLogs()
 			next := getNextIndex(entries, firstIndex, logRange.LastIndex)
-			results, err := l.markEntries(ctx, shardID, entries)
+			if len(entries) == 0 {
+				return []LogRecord{}, next, nil
+			}
+			stateValue, err := l.read(ctx, shardID, userEntryStateQuery{
+				first: entries[0].Index, last: entries[len(entries)-1].Index,
+			})
+			if err != nil {
+				return nil, 0, err
+			}
+			entryState := stateValue.(userEntryState)
+			if entries[0].Index <= entryState.truncatedLSN {
+				return nil, 0, dragonboat.ErrInvalidRange
+			}
+			results, err := l.markEntries(ctx, entries, entryState)
 			if err != nil {
 				l.runtime.Logger().Error("markEntries failed", zap.Error(err))
 				return nil, 0, err
@@ -1783,14 +2178,16 @@ func (l *store) waitHAKeeperLeaderReady(ctx context.Context, maxWait time.Durati
 
 // TODO: add test for this
 func (l *store) hakeeperTick() {
-	isLeader, _, err := l.isLeaderHAKeeper()
+	isLeader, term, err := l.isLeaderHAKeeper()
 	if err != nil {
 		l.runtime.Logger().Error("failed to get HAKeeper Leader ID", zap.Error(err))
 		return
 	}
 
 	if isLeader {
-		cmd := hakeeper.GetTickCmd()
+		cfg := l.cfg.GetHAKeeperConfig()
+		cfg.Fill()
+		cmd := hakeeper.GetTickCmdWithLogStorePolicy(term, cfg.LogStoreTimeoutTicks())
 		ctx, cancel := context.WithTimeoutCause(context.Background(), hakeeperDefaultTimeout, moerr.CauseHakeeperTick)
 		defer cancel()
 		session := l.nh.GetNoOPSession(hakeeper.DefaultHAKeeperShardID)
@@ -1824,7 +2221,13 @@ func (l *store) getHeartbeatMessage() pb.LogStoreHeartbeat {
 		SkipLogInfo: true,
 	}
 	nhi := l.nh.GetNodeHostInfo(opts)
-	for _, ci := range nhi.ShardInfoList {
+	m.Replicas = l.appendHeartbeatReplicas(m.Replicas, nhi.ShardInfoList)
+	return m
+}
+
+// appendHeartbeatReplicas builds the replica list from one NodeHost snapshot.
+func (l *store) appendHeartbeatReplicas(replicas []pb.LogReplicaInfo, shards []dragonboat.ShardInfo) []pb.LogReplicaInfo {
+	for i, ci := range shards {
 		if ci.Pending {
 			l.runtime.Logger().Info(fmt.Sprintf("shard %d is pending, not included into the heartbeat",
 				ci.ShardID))
@@ -1832,6 +2235,16 @@ func (l *store) getHeartbeatMessage() pb.LogStoreHeartbeat {
 		}
 		if ci.ConfigChangeIndex == 0 {
 			panic("ci.ConfigChangeIndex is 0")
+		}
+		if len(replicas) == 0 {
+			// Earlier shards were pending; reserve only the ready replicas.
+			ready := 1
+			for _, shard := range shards[i+1:] {
+				if !shard.Pending {
+					ready++
+				}
+			}
+			replicas = make([]pb.LogReplicaInfo, 0, ready)
 		}
 		replicaInfo := pb.LogReplicaInfo{
 			LogShardInfo: pb.LogShardInfo{
@@ -1851,19 +2264,24 @@ func (l *store) getHeartbeatMessage() pb.LogStoreHeartbeat {
 		if replicaInfo.Replicas == nil {
 			replicaInfo.Replicas = make(map[uint64]dragonboat.Target)
 		}
-		m.Replicas = append(m.Replicas, replicaInfo)
+		replicas = append(replicas, replicaInfo)
 	}
-	return m
+	return replicas
 }
 
 // leaderID returns the leader ID of the specified shard.
 func (l *store) leaderID(shardID uint64) (uint64, error) {
-	leaderID, _, ok, err := l.nh.GetLeaderID(shardID)
+	leaderID, _, err := l.leaderState(shardID)
+	return leaderID, err
+}
+
+func (l *store) leaderState(shardID uint64) (uint64, uint64, error) {
+	leaderID, term, ok, err := l.nh.GetLeaderID(shardID)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	if !ok {
-		return 0, nil
+		return 0, 0, nil
 	}
-	return leaderID, nil
+	return leaderID, term, nil
 }

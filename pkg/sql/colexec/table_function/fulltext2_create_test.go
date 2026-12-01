@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/bytedance/sonic"
@@ -29,8 +30,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 	"github.com/matrixorigin/matrixone/pkg/vm"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
@@ -39,10 +42,12 @@ import (
 func ft2CreateCfg(t *testing.T, parser string, positionFree bool) string {
 	t.Helper()
 	b, err := sonic.Marshal(fulltext2.TableConfig{
-		DbName:       "db",
-		IndexTable:   "__idx",
-		Parser:       parser,
-		PositionFree: positionFree,
+		ThreadsBuild:  1,
+		DbName:        "db",
+		IndexTable:    "__idx",
+		MetadataTable: "__meta",
+		Parser:        parser,
+		PositionFree:  positionFree,
 	})
 	require.NoError(t, err)
 	return string(b)
@@ -52,14 +57,14 @@ func ft2CreateCfg(t *testing.T, parser string, positionFree bool) string {
 // matching tf.Args (rowTerms reads tf.Args[i].Typ.Id for the datalink check).
 func ft2CreateArgVecs(t *testing.T, mp *mpool.MPool, cfg string, pk int64, texts ...string) (*TableFunction, []*vector.Vector) {
 	t.Helper()
-	pkVec := vector.NewVec(types.T_int64.ToType())
+	pkVec := vector.NewVec(types.T_int64.ToType(), mp)
 	require.NoError(t, vector.AppendFixed[int64](pkVec, pk, false, mp))
 	vecs := make([]*vector.Vector, 0, 2+len(texts))
 	vecs = append(vecs, ft2ConstStr(t, mp, cfg), pkVec)
 	args := make([]*plan.Expr, 0, 2+len(texts))
 	args = append(args, makeStrConstExpr(cfg), makeStrConstExpr("pk"))
 	for _, s := range texts {
-		tv := vector.NewVec(types.T_varchar.ToType())
+		tv := vector.NewVec(types.T_varchar.ToType(), mp)
 		require.NoError(t, vector.AppendBytes(tv, []byte(s), false, mp))
 		vecs = append(vecs, tv)
 		args = append(args, makeStrConstExpr("col"))
@@ -76,14 +81,14 @@ func ft2CreateArgVecs(t *testing.T, mp *mpool.MPool, cfg string, pk int64, texts
 // column and continue processing the other indexed columns.
 func ft2CreateNullableArgVecs(t *testing.T, mp *mpool.MPool, cfg string, pk int64, values ...any) (*TableFunction, []*vector.Vector) {
 	t.Helper()
-	pkVec := vector.NewVec(types.T_int64.ToType())
+	pkVec := vector.NewVec(types.T_int64.ToType(), mp)
 	require.NoError(t, vector.AppendFixed[int64](pkVec, pk, false, mp))
 	vecs := make([]*vector.Vector, 0, 2+len(values))
 	vecs = append(vecs, ft2ConstStr(t, mp, cfg), pkVec)
 	args := make([]*plan.Expr, 0, 2+len(values))
 	args = append(args, makeStrConstExpr(cfg), makeStrConstExpr("pk"))
 	for _, value := range values {
-		tv := vector.NewVec(types.T_varchar.ToType())
+		tv := vector.NewVec(types.T_varchar.ToType(), mp)
 		s, ok := value.(string)
 		if value == nil {
 			require.NoError(t, vector.AppendBytes(tv, nil, true, mp))
@@ -122,7 +127,7 @@ func TestFulltext2CreateStartValidation(t *testing.T) {
 		tf := newFT2TF([]string{"status"}, ft2StatusRets())
 		nonStr, err := vector.NewConstFixed(types.T_int64.ToType(), int64(1), 1, mp)
 		require.NoError(t, err)
-		pkVec := vector.NewVec(types.T_int64.ToType())
+		pkVec := vector.NewVec(types.T_int64.ToType(), mp)
 		require.NoError(t, vector.AppendFixed[int64](pkVec, 1, false, mp))
 		tf.ctr.argVecs = []*vector.Vector{nonStr, pkVec}
 		require.ErrorContains(t, st.start(tf, proc, 0, nil), "must be a string")
@@ -131,7 +136,7 @@ func TestFulltext2CreateStartValidation(t *testing.T) {
 	{
 		st := &fulltext2CreateState{}
 		tf := newFT2TF([]string{"status"}, ft2StatusRets())
-		pkVec := vector.NewVec(types.T_int64.ToType())
+		pkVec := vector.NewVec(types.T_int64.ToType(), mp)
 		require.NoError(t, vector.AppendFixed[int64](pkVec, 1, false, mp))
 		tf.ctr.argVecs = []*vector.Vector{ft2NonConstStr(t, mp, "{}"), pkVec}
 		require.ErrorContains(t, st.start(tf, proc, 0, nil), "must be a string constant")
@@ -140,7 +145,7 @@ func TestFulltext2CreateStartValidation(t *testing.T) {
 	{
 		st := &fulltext2CreateState{}
 		tf := newFT2TF([]string{"status"}, ft2StatusRets())
-		pkVec := vector.NewVec(types.T_int64.ToType())
+		pkVec := vector.NewVec(types.T_int64.ToType(), mp)
 		require.NoError(t, vector.AppendFixed[int64](pkVec, 1, false, mp))
 		tf.ctr.argVecs = []*vector.Vector{ft2ConstStr(t, mp, ""), pkVec}
 		require.ErrorContains(t, st.start(tf, proc, 0, nil), "config is empty")
@@ -149,7 +154,7 @@ func TestFulltext2CreateStartValidation(t *testing.T) {
 	{
 		st := &fulltext2CreateState{}
 		tf := newFT2TF([]string{"status"}, ft2StatusRets())
-		pkVec := vector.NewVec(types.T_int64.ToType())
+		pkVec := vector.NewVec(types.T_int64.ToType(), mp)
 		require.NoError(t, vector.AppendFixed[int64](pkVec, 1, false, mp))
 		tf.ctr.argVecs = []*vector.Vector{ft2ConstStr(t, mp, "{not json"), pkVec}
 		require.Error(t, st.start(tf, proc, 0, nil))
@@ -161,6 +166,7 @@ func TestFulltext2CreateStartValidation(t *testing.T) {
 func TestFulltext2CreateStartFeedsBuilder(t *testing.T) {
 	mp := mpool.MustNewZero()
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+	installOrdinaryMaintenanceRelations(t, proc)
 
 	st := &fulltext2CreateState{}
 	tf, _ := ft2CreateArgVecs(t, mp, ft2CreateCfg(t, fulltext2.ParserNgram, false), 1, "hello world")
@@ -172,7 +178,7 @@ func TestFulltext2CreateStartFeedsBuilder(t *testing.T) {
 	require.Equal(t, 1, st.cur.NumDocs())
 
 	// a NULL pk row is skipped (no doc added).
-	pkNull := vector.NewVec(types.T_int64.ToType())
+	pkNull := vector.NewVec(types.T_int64.ToType(), mp)
 	require.NoError(t, vector.AppendFixed[int64](pkNull, 0, true, mp))
 	tf.ctr.argVecs[1] = pkNull
 	require.NoError(t, st.start(tf, proc, 0, nil))
@@ -186,22 +192,49 @@ func TestFulltext2CreateStartFeedsBuilder(t *testing.T) {
 	st.free(tf, proc, false, nil)
 }
 
+func TestFulltext2CreateLongPhysicalIdentity(t *testing.T) {
+	var ids []string
+	for _, suffix := range []string{"first", "second"} {
+		t.Run(suffix, func(t *testing.T) {
+			mp := mpool.MustNewZero()
+			proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+			installOrdinaryMaintenanceRelations(t, proc)
+			cfg, err := sonic.Marshal(fulltext2.TableConfig{DbName: "db", IndexTable: strings.Repeat("long_physical_generation_", 8) + suffix, MetadataTable: "__meta", Parser: fulltext2.ParserNgram})
+			require.NoError(t, err)
+			tf, vecs := ft2CreateArgVecs(t, mp, string(cfg), 1, "apple")
+			defer func() {
+				for _, vec := range vecs {
+					vec.Free(mp)
+				}
+			}()
+			st := &fulltext2CreateState{}
+			defer st.free(tf, proc, false, nil)
+			require.NoError(t, st.start(tf, proc, 0, nil))
+			require.LessOrEqual(t, len(fulltext2.SubIndexId(st.uid, int(^uint(0)>>1))), 128)
+			ids = append(ids, strings.Split(st.uid, ":")[0])
+		})
+	}
+	require.NotEqual(t, ids[0], ids[1], "do not truncate distinct physical identities to a shared prefix")
+}
+
 func TestFulltext2CreatePartialNullKeepsInclude(t *testing.T) {
 	mp := mpool.MustNewZero()
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+	installOrdinaryMaintenanceRelations(t, proc)
 	cfg, err := sonic.Marshal(fulltext2.TableConfig{
-		DbName: "db", IndexTable: "__idx", Parser: fulltext2.ParserNgram,
+		ThreadsBuild: 1,
+		DbName:       "db", IndexTable: "__idx", MetadataTable: "__meta", Parser: fulltext2.ParserNgram,
 		IncludeTypes: []int32{int32(types.T_varchar)},
 	})
 	require.NoError(t, err)
 
-	pk := vector.NewVec(types.T_int64.ToType())
+	pk := vector.NewVec(types.T_int64.ToType(), mp)
 	require.NoError(t, vector.AppendFixed[int64](pk, 1, false, mp))
-	left := vector.NewVec(types.T_varchar.ToType())
+	left := vector.NewVec(types.T_varchar.ToType(), mp)
 	require.NoError(t, vector.AppendBytes(left, nil, true, mp))
-	right := vector.NewVec(types.T_varchar.ToType())
+	right := vector.NewVec(types.T_varchar.ToType(), mp)
 	require.NoError(t, vector.AppendBytes(right, []byte("right"), false, mp))
-	status := vector.NewVec(types.T_varchar.ToType())
+	status := vector.NewVec(types.T_varchar.ToType(), mp)
 	require.NoError(t, vector.AppendBytes(status, []byte("active"), false, mp))
 
 	st := &fulltext2CreateState{}
@@ -407,13 +440,13 @@ func TestFulltext2CreateRowTermsBinaryJSONNullSibling(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
 	st := &fulltext2CreateState{tblcfg: fulltext2.TableConfig{Parser: fulltext2.ParserJSON}}
 
-	pk := vector.NewVec(types.T_int64.ToType())
+	pk := vector.NewVec(types.T_int64.ToType(), mp)
 	require.NoError(t, vector.AppendFixed[int64](pk, 1, false, mp))
-	left := vector.NewVec(types.T_json.ToType())
+	left := vector.NewVec(types.T_json.ToType(), mp)
 	bj, err := bytejson.ParseFromString(`{"k":"binary"}`)
 	require.NoError(t, err)
 	require.NoError(t, vector.AppendByteJson(left, bj, false, mp))
-	right := vector.NewVec(types.T_json.ToType())
+	right := vector.NewVec(types.T_json.ToType(), mp)
 	require.NoError(t, vector.AppendByteJson(right, bytejson.ByteJson{}, true, mp))
 
 	tf := newFT2TF([]string{"status"}, ft2StatusRets())
@@ -432,13 +465,13 @@ func TestFulltext2CreateRowTermsNullBitmapAndConstNull(t *testing.T) {
 	// Two rows carry opposite NULL patterns. Each row must use its own bitmap;
 	// a NULL in row 0 must not suppress row 1's sibling (or vice versa).
 	cfg := ft2ConstStr(t, mp, "{}")
-	pk := vector.NewVec(types.T_int64.ToType())
+	pk := vector.NewVec(types.T_int64.ToType(), mp)
 	require.NoError(t, vector.AppendFixed[int64](pk, 1, false, mp))
 	require.NoError(t, vector.AppendFixed[int64](pk, 2, false, mp))
-	left := vector.NewVec(types.T_varchar.ToType())
+	left := vector.NewVec(types.T_varchar.ToType(), mp)
 	require.NoError(t, vector.AppendBytes(left, []byte("alpha"), false, mp))
 	require.NoError(t, vector.AppendBytes(left, nil, true, mp))
-	right := vector.NewVec(types.T_varchar.ToType())
+	right := vector.NewVec(types.T_varchar.ToType(), mp)
 	require.NoError(t, vector.AppendBytes(right, nil, true, mp))
 	require.NoError(t, vector.AppendBytes(right, []byte("beta"), false, mp))
 	tf := newFT2TF([]string{"status"}, ft2StatusRets())
@@ -454,7 +487,7 @@ func TestFulltext2CreateRowTermsNullBitmapAndConstNull(t *testing.T) {
 	// A constant NULL vector represents a NULL expression for every row and
 	// must be skipped without affecting the other vector's row values.
 	constNull := vector.NewConstNull(types.T_varchar.ToType(), 2, mp)
-	other := vector.NewVec(types.T_varchar.ToType())
+	other := vector.NewVec(types.T_varchar.ToType(), mp)
 	require.NoError(t, vector.AppendBytes(other, []byte("one"), false, mp))
 	require.NoError(t, vector.AppendBytes(other, []byte("two"), false, mp))
 	tf.Args = []*plan.Expr{makeStrConstExpr("{}"), makeStrConstExpr("pk"), makeStrConstExpr("null"), makeStrConstExpr("other")}
@@ -525,6 +558,7 @@ func TestFulltext2CreateSealAndEnd(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			mp := mpool.MustNewZero()
 			proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+			installOrdinaryMaintenanceRelations(t, proc)
 			proc.Base.SessionInfo.Account = "tenant"
 			proc.Base.SessionInfo.Role = "accountadmin"
 			prev := fulltext2_runSql
@@ -548,19 +582,15 @@ func TestFulltext2CreateSealAndEnd(t *testing.T) {
 				require.NotContains(t, sql, "load_file")
 				files, err := filepath.Glob(filepath.Join(dir, "ft2build*"))
 				require.NoError(t, err)
-				require.Len(t, files, 1, "owned spill exists through synchronous execution")
-				if opts.HasParams() {
-					vec, err := opts.Params(mp)
-					require.NoError(t, err)
-					require.NotEmpty(t, vec.GetRawBytesAt(1))
-					vec.Free(mp)
+				require.Empty(t, files, "the spill is unlinked while its handle serves the insert")
+				if strings.Contains(sql, "index_file_chunks") {
 					return executor.Result{}, tc.err
 				}
 				return executor.Result{}, nil
 			})
 
 			// capacity=1 seals one real spill without additional data or services.
-			cfg, err := sonic.Marshal(fulltext2.TableConfig{DbName: "db", IndexTable: "__idx", MetadataTable: "__meta", Parser: fulltext2.ParserNgram, Capacity: 1})
+			cfg, err := sonic.Marshal(fulltext2.TableConfig{DbName: "db", IndexTable: "__idx", MetadataTable: "__meta", Parser: fulltext2.ParserNgram, Capacity: 1, ThreadsBuild: 1})
 			require.NoError(t, err)
 			st := &fulltext2CreateState{}
 			tf, vecs := ft2CreateArgVecs(t, mp, string(cfg), 1, "hello world")
@@ -592,4 +622,173 @@ func TestFulltext2CreateSealAndEnd(t *testing.T) {
 			require.Equal(t, "accountadmin", proc.GetSessionInfo().Role)
 		})
 	}
+}
+
+// ft2PipelineHarness drives the create TVF with threads_build through the pipelined build
+// and records the metadata inserts the build writes.
+type ft2PipelineHarness struct {
+	t        *testing.T
+	mp       *mpool.MPool
+	proc     *process.Process
+	dir      string
+	metaSQLs []string
+	writeErr error
+}
+
+func newFT2PipelineHarness(t *testing.T, writeErr error) *ft2PipelineHarness {
+	h := &ft2PipelineHarness{t: t, mp: mpool.MustNewZero(), dir: t.TempDir(), writeErr: writeErr}
+	h.proc = testutil.NewProcessWithOwnedMPool(t, "", h.mp)
+	installOrdinaryMaintenanceRelations(t, h.proc)
+	h.proc.Base.FileService = nil
+	t.Setenv("TMPDIR", h.dir)
+	prev := fulltext2_runSql
+	t.Cleanup(func() { fulltext2_runSql = prev })
+	fulltext2_runSql = func(*sqlexec.SqlProcess, string) (executor.Result, error) { return executor.Result{}, nil }
+	mockIndexTxn(t, h.proc, func(sql string, opts executor.StatementOption) (executor.Result, error) {
+		if strings.Contains(sql, "index_file_chunks") {
+			return executor.Result{}, h.writeErr
+		}
+		if !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(sql)), "INSERT ") {
+			return executor.Result{}, nil
+		}
+		h.metaSQLs = append(h.metaSQLs, sql)
+		return executor.Result{}, nil
+	})
+	return h
+}
+
+func (h *ft2PipelineHarness) feed(st *fulltext2CreateState, threads int64, rows int) error {
+	cfg, err := sonic.Marshal(fulltext2.TableConfig{DbName: "db", IndexTable: "__idx", MetadataTable: "__meta",
+		Parser: fulltext2.ParserNgram, Capacity: 2, ThreadsBuild: threads})
+	require.NoError(h.t, err)
+	for i := 0; i < rows; i++ {
+		tf, vecs := ft2CreateArgVecs(h.t, h.mp, string(cfg), int64(i+1), "hello world row")
+		err := st.start(tf, h.proc, 0, nil)
+		for _, v := range vecs {
+			v.Free(h.mp)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (h *ft2PipelineHarness) spillFiles() []string {
+	files, err := filepath.Glob(filepath.Join(h.dir, "ft2build*"))
+	require.NoError(h.t, err)
+	return files
+}
+
+func TestFulltext2CreatePipelinedBuild(t *testing.T) {
+	h := newFT2PipelineHarness(t, nil)
+	st := &fulltext2CreateState{}
+	require.NoError(t, h.feed(st, 4, 10))
+	require.Equal(t, 4, st.threads)
+	require.NotNil(t, st.pipe)
+	require.Nil(t, st.cur)
+	tf, vecs := ft2CreateArgVecs(t, h.mp, ft2CreateCfg(t, fulltext2.ParserNgram, false), 1, "x")
+	t.Cleanup(func() {
+		for _, v := range vecs {
+			v.Free(h.mp)
+		}
+	})
+	require.NoError(t, st.end(tf, h.proc))
+	require.Nil(t, st.pipe)
+	require.Equal(t, 5, st.segIdx)
+	require.True(t, st.basesCleared)
+	require.Len(t, h.metaSQLs, 5)
+	for i, sql := range h.metaSQLs {
+		require.Contains(t, sql, fulltext2.SubIndexId(st.uid, i))
+	}
+	require.Empty(t, h.spillFiles())
+	st.reset(tf, h.proc)
+	st.free(tf, h.proc, false, nil)
+}
+
+func TestFulltext2CreatePipelinedBuildWriteError(t *testing.T) {
+	boom := errors.New("chunk write failed")
+	h := newFT2PipelineHarness(t, boom)
+	st := &fulltext2CreateState{}
+	err := h.feed(st, 4, 10)
+	tf, vecs := ft2CreateArgVecs(t, h.mp, ft2CreateCfg(t, fulltext2.ParserNgram, false), 1, "x")
+	t.Cleanup(func() {
+		for _, v := range vecs {
+			v.Free(h.mp)
+		}
+	})
+	if err == nil {
+		err = st.end(tf, h.proc)
+	}
+	require.ErrorIs(t, err, boom)
+	st.free(tf, h.proc, true, err)
+	require.Nil(t, st.pipe)
+	require.Empty(t, h.spillFiles())
+}
+
+func TestFulltext2CreatePipelinedBuildAbortBeforeEnd(t *testing.T) {
+	h := newFT2PipelineHarness(t, nil)
+	st := &fulltext2CreateState{}
+	require.NoError(t, h.feed(st, 4, 9))
+	require.NotNil(t, st.pipe)
+	tf, vecs := ft2CreateArgVecs(t, h.mp, ft2CreateCfg(t, fulltext2.ParserNgram, false), 1, "x")
+	t.Cleanup(func() {
+		for _, v := range vecs {
+			v.Free(h.mp)
+		}
+	})
+	st.reset(tf, h.proc)
+	require.Nil(t, st.pipe)
+	st.free(tf, h.proc, true, nil)
+	require.Empty(t, h.spillFiles())
+}
+
+func TestFulltext2CreateThreadsBuildResolution(t *testing.T) {
+	h := newFT2PipelineHarness(t, nil)
+	serial := &fulltext2CreateState{}
+	require.NoError(t, h.feed(serial, 1, 1))
+	require.Equal(t, 1, serial.threads)
+	require.Nil(t, serial.pipe)
+	require.NotNil(t, serial.cur)
+
+	auto := &fulltext2CreateState{}
+	require.NoError(t, h.feed(auto, 0, 1))
+	require.Equal(t, int(vectorindex.GetConcurrencyForBuild(0)), auto.threads)
+	tf, vecs := ft2CreateArgVecs(t, h.mp, ft2CreateCfg(t, fulltext2.ParserNgram, false), 1, "x")
+	t.Cleanup(func() {
+		for _, v := range vecs {
+			v.Free(h.mp)
+		}
+	})
+	serial.free(tf, h.proc, false, nil)
+	auto.free(tf, h.proc, false, nil)
+
+	require.Equal(t, 1, fulltext2BuildMaxFinishing(1))
+	require.Equal(t, 1, fulltext2BuildMaxFinishing(3))
+	require.Equal(t, 2, fulltext2BuildMaxFinishing(8))
+}
+
+func TestFulltext2CreatePipelinedRerunContinuesSegmentIds(t *testing.T) {
+	h := newFT2PipelineHarness(t, nil)
+	st := &fulltext2CreateState{}
+	tf, vecs := ft2CreateArgVecs(t, h.mp, ft2CreateCfg(t, fulltext2.ParserNgram, false), 1, "x")
+	t.Cleanup(func() {
+		for _, v := range vecs {
+			v.Free(h.mp)
+		}
+	})
+	require.NoError(t, h.feed(st, 4, 6))
+	require.NoError(t, st.end(tf, h.proc))
+	require.Equal(t, 3, st.segIdx)
+	st.reset(tf, h.proc)
+
+	require.NoError(t, h.feed(st, 4, 6))
+	require.NoError(t, st.end(tf, h.proc))
+	require.Equal(t, 6, st.segIdx)
+	require.Len(t, h.metaSQLs, 6)
+	for i, sql := range h.metaSQLs {
+		require.Contains(t, sql, "'"+fulltext2.SubIndexId(st.uid, i)+"'")
+	}
+	st.free(tf, h.proc, false, nil)
+	require.Empty(t, h.spillFiles())
 }

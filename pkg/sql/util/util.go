@@ -20,8 +20,8 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
-	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -43,20 +43,8 @@ func InitPredefinedTables(tables []string) {
 
 func CopyBatch(bat *batch.Batch, proc *process.Process) (*batch.Batch, error) {
 	rbat := batch.NewWithSize(len(bat.Vecs))
-	rbat.Attrs = append(rbat.Attrs, bat.Attrs...)
 	for i, srcVec := range bat.Vecs {
-		var (
-			vec *vector.Vector
-			err error
-		)
-		if srcVec.AllocationAccountSelection() != nil {
-			// CopyBatch is an ownership boundary: the source keeps its physical
-			// account until Free, while the independent destination belongs to
-			// the generic downstream batch owner.
-			vec, err = srcVec.CloneToFlatCompactWithAllocation(proc.Mp(), nil)
-		} else {
-			vec, err = srcVec.CloneToFlatCompact(proc.Mp())
-		}
+		vec, err := srcVec.CloneToFlatCompact(proc.Mp())
 		if err != nil {
 			rbat.Clean(proc.Mp())
 			return nil, err
@@ -67,23 +55,24 @@ func CopyBatch(bat *batch.Batch, proc *process.Process) (*batch.Batch, error) {
 	return rbat, nil
 }
 
-func SplitTableAndColumn(name string) (string, string) {
-	var schema string
-
-	{ // determine if it is a function call
-		i, j := strings.Index(name, "("), strings.Index(name, ")")
-		if i >= 0 && j >= 0 && j > i {
-			return "", name
-		}
+// CopyBatchWithAllocation creates an independent off-heap copy charged through
+// mp, the destination owner's accounted view. A nil mp is CopyBatch. Later
+// growth of the copy must again go through the owner's view.
+func CopyBatchWithAllocation(bat *batch.Batch, proc *process.Process, mp *mpool.MPool) (*batch.Batch, error) {
+	if mp == nil {
+		return CopyBatch(bat, proc)
 	}
-	xs := strings.Split(name, ".")
-	for i := 0; i < len(xs)-1; i++ {
-		if i > 0 {
-			schema += "."
+	dst := batch.NewWithSize(len(bat.Vecs))
+	for i, src := range bat.Vecs {
+		v, err := src.CloneToFlatCompact(mp)
+		if err != nil {
+			dst.Clean(mp)
+			return nil, err
 		}
-		schema += xs[i]
+		dst.SetVector(int32(i), v)
 	}
-	return schema, xs[len(xs)-1]
+	dst.SetRowCount(bat.RowCount())
+	return dst, nil
 }
 
 func TableIsLoggingTable(dbName string, tableName string) bool {
@@ -195,6 +184,76 @@ func BuildTableScanAccountFilter(
 	default:
 		return nil
 	}
+}
+
+// BuildTableScanTemporaryFilter hides session temporary roots from direct
+// mo_catalog.mo_tables scans. The durable relkind marker is the classifier;
+// the generated physical-name prefix only selects the current session's rows.
+// An empty string leaves the scan unchanged. Internal processes normally pass
+// the zero UUID instead, which hides all real session-owned temporary rows.
+// Authorized maintenance bypasses this filter with TemporaryTableAccessKey;
+// it must not rely on an absent frontend session to obtain catalog visibility.
+func BuildTableScanTemporaryFilter(sessionID string) tree.Expr {
+	if sessionID == "" {
+		return nil
+	}
+	sessionID = strings.ReplaceAll(sessionID, "-", "")
+	relKind := tree.NewUnresolvedColName(catalog.SystemRelAttr_Kind)
+	relName := tree.NewUnresolvedColName(catalog.SystemRelAttr_Name)
+	temporaryRoot := tree.NewComparisonExpr(
+		tree.EQUAL,
+		relKind,
+		tree.NewNumVal(catalog.SystemTemporaryTable, catalog.SystemTemporaryTable, false, tree.P_char),
+	)
+	coalesce := func(column string) tree.Expr {
+		return &tree.FuncExpr{
+			Func: tree.FuncName2ResolvableFunctionReference(tree.NewUnresolvedName(tree.NewCStr("coalesce", 1))),
+			Exprs: tree.Exprs{
+				tree.NewUnresolvedColName(column),
+				tree.NewNumVal("", "", false, tree.P_char),
+			},
+		}
+	}
+	legacyTemporary := &tree.FuncExpr{
+		Func: tree.FuncName2ResolvableFunctionReference(tree.NewUnresolvedName(tree.NewCStr("mo_is_legacy_temporary_table", 1))),
+		Exprs: tree.Exprs{
+			coalesce(catalog.SystemRelAttr_Kind),
+			coalesce(catalog.SystemRelAttr_Name),
+			coalesce(catalog.SystemRelAttr_DBName),
+			coalesce(catalog.SystemRelAttr_CreateSQL),
+			coalesce(catalog.SystemRelAttr_ExtraInfo),
+		},
+	}
+	temporary := tree.NewOrExpr(temporaryRoot, legacyTemporary)
+	legacyDerived := tree.NewAndExpr(
+		tree.NewComparisonExpr(tree.NOT_IN, relKind, tree.NewTuple(tree.Exprs{
+			tree.NewNumVal(catalog.SystemOrdinaryRel, catalog.SystemOrdinaryRel, false, tree.P_char),
+			tree.NewNumVal(catalog.SystemViewRel, catalog.SystemViewRel, false, tree.P_char),
+			tree.NewNumVal(catalog.SystemExternalRel, catalog.SystemExternalRel, false, tree.P_char),
+			tree.NewNumVal(catalog.SystemMaterializedRel, catalog.SystemMaterializedRel, false, tree.P_char),
+			tree.NewNumVal(catalog.SystemSourceRel, catalog.SystemSourceRel, false, tree.P_char),
+			tree.NewNumVal(catalog.SystemClusterRel, catalog.SystemClusterRel, false, tree.P_char),
+			tree.NewNumVal(catalog.SystemPartitionRel, catalog.SystemPartitionRel, false, tree.P_char),
+			tree.NewNumVal(catalog.SystemSequenceRel, catalog.SystemSequenceRel, false, tree.P_char),
+		})),
+		&tree.FuncExpr{
+			Func: tree.FuncName2ResolvableFunctionReference(tree.NewUnresolvedName(tree.NewCStr("regexp_like", 1))),
+			Exprs: tree.Exprs{
+				relName,
+				tree.NewNumVal(`^__mo_tmp_[0-9a-f]{32}_`, `^__mo_tmp_[0-9a-f]{32}_`, false, tree.P_char),
+			},
+		},
+	)
+	temporary = tree.NewOrExpr(temporary, legacyDerived)
+	prefix := defines.TempTableNamePrefix + sessionID + "_"
+	owned := &tree.FuncExpr{
+		Func: tree.FuncName2ResolvableFunctionReference(tree.NewUnresolvedName(tree.NewCStr("startswith", 1))),
+		Exprs: tree.Exprs{
+			relName,
+			tree.NewNumVal(prefix, prefix, false, tree.P_char),
+		},
+	}
+	return tree.NewOrExpr(tree.NewNotExpr(temporary), owned)
 }
 
 // BuildViewMetadataDependenciesFilter exposes only the current account's

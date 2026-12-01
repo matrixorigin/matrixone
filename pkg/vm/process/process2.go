@@ -57,7 +57,7 @@ func NewTopProcess(
 	fileService fileservice.FileService,
 	lockService lockservice.LockService,
 	queryClient qclient.QueryClient, HAKeeper logservice.CNHAKeeperClient,
-	udfService udf.Service,
+	udfService udf.Runtime,
 	autoIncrease *defines.AutoIncrCacheManager,
 	taskService taskservice.TaskService) *Process {
 
@@ -93,6 +93,8 @@ func NewTopProcess(
 		// 2. fields from make.
 		LastInsertID:          new(uint64),
 		StatementLastInsertID: new(uint64),
+		ODKUResult:            &ODKUResultState{},
+		ODKUInputOrdinal:      new(uint64),
 		AffectedRows:          new(int64),
 
 		// 3. other fields.
@@ -144,7 +146,6 @@ func (proc *Process) NewViewBindingProcess(ctx context.Context) *Process {
 	child.Base.resolveVariableTypeFunc = proc.Base.resolveVariableTypeFunc
 	child.Base.resolveVariableIsBinFunc = proc.Base.resolveVariableIsBinFunc
 	child.Base.resolveVariableStringDomainFunc = proc.Base.resolveVariableStringDomainFunc
-	child.Base.resolveVariablePrepareParamKindFunc = proc.Base.resolveVariablePrepareParamKindFunc
 	child.Session = proc.Session
 	child.WarningSink = proc.WarningSink
 	child.CopyPlanSnapshotFrom(proc)
@@ -222,6 +223,25 @@ func (proc *Process) ReplaceTopCtx(topCtx context.Context) {
 	proc.Base.sqlContext.outerContext = topCtx
 }
 
+// SetReadOnlyTxnAccessMode stamps the effective client-facing READ ONLY
+// transaction access mode for the executing statement on the shared
+// BaseProcess.
+func (proc *Process) SetReadOnlyTxnAccessMode(readOnly bool) {
+	if proc == nil || proc.Base == nil {
+		return
+	}
+	proc.Base.readOnlyTxnAccessMode.Store(readOnly)
+}
+
+// ReadOnlyTxnAccessMode reports the stamped client-facing READ ONLY
+// transaction access mode of the executing statement.
+func (proc *Process) ReadOnlyTxnAccessMode() bool {
+	if proc == nil || proc.Base == nil {
+		return false
+	}
+	return proc.Base.readOnlyTxnAccessMode.Load()
+}
+
 // SaveToTopContext for easy access to change the top context.
 // it's same to a combined operator list like `GetTopContext() + ReplaceTopCtx() + GetTopContext()`.
 func (proc *Process) SaveToTopContext(key, value any) context.Context {
@@ -287,17 +307,6 @@ func (proc *Process) ResetQueryContext() {
 	proc.doPrepareForRunningWithoutPipeline()
 }
 
-// ResetCloneTxnOperator cleans the clone txn operator for process reuse.
-func (proc *Process) ResetCloneTxnOperator() {
-	if proc.dependent != nil {
-		proc.dependent.cloneTxn = nil
-		return
-	}
-	if proc.Base.CloneTxnOperator != nil {
-		proc.Base.CloneTxnOperator = nil
-	}
-}
-
 // Free do memory clean for the process.
 func (proc *Process) Free() {
 	if proc == nil {
@@ -320,7 +329,7 @@ func (proc *Process) Free() {
 		proc.Base.cteMemoryBudget = nil
 	}
 	proc.Base.cteMemoryBudgetMu.Unlock()
-	proc.setPrepareParams(nil, nil, nil, false)
+	proc.setPrepareParams(nil, nil, false)
 }
 
 type QueryBaseContext struct {

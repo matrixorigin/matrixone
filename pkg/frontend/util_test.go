@@ -37,6 +37,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/cdc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	commonutil "github.com/matrixorigin/matrixone/pkg/common/util"
@@ -67,7 +68,7 @@ func init() {
 	testutil.SetupAutoIncrService("")
 }
 
-func TestCollectScalarSubqueriesCollate(t *testing.T) {
+func TestCollectOuterSubqueriesCollate(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		sql  string
@@ -86,7 +87,7 @@ func TestCollectScalarSubqueriesCollate(t *testing.T) {
 			defer stmts[0].Free()
 			expr := stmts[0].(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr
 			var subqueries []*tree.Subquery
-			collectScalarSubqueries(expr, &subqueries)
+			tree.CollectOuterSubqueries(expr, &subqueries)
 			got := make([]string, len(subqueries))
 			for i, subquery := range subqueries {
 				got[i] = tree.StringWithOpts(subquery, dialect.MYSQL, tree.WithSingleQuoteString())
@@ -746,10 +747,10 @@ func TestBindSetVariableResultExprUsesPreparedModeForDecimalParam(t *testing.T) 
 	selectStmt := stmt.(*tree.Select)
 	expr := selectStmt.Select.(*tree.SelectClause).Exprs[0].Expr
 
-	_, err = bindSetVariableResultExpr(expr, plan.NewEmptyCompilerContext(newPlanTestProcess(t)), false)
+	_, err = plan.BindSetVariableResultType(expr, plan.NewEmptyCompilerContext(newPlanTestProcess(t)), false)
 	require.ErrorContains(t, err, "only prepare statement can use ? expr")
 
-	bound, err := bindSetVariableResultExpr(expr, plan.NewEmptyCompilerContext(newPlanTestProcess(t)), true)
+	bound, err := plan.BindSetVariableResultType(expr, plan.NewEmptyCompilerContext(newPlanTestProcess(t)), true)
 	require.NoError(t, err)
 	require.NotNil(t, bound)
 }
@@ -938,11 +939,29 @@ func TestGetExprValue(t *testing.T) {
 			cvey.So(ses.txnCompileCtx.execCtx, cvey.ShouldEqual, ec)
 		}
 
+		// A SET value read back from the synthetic SELECT's result is a
+		// column of that result and never a binary literal, even when the
+		// expression is a bare hex/bit literal or a binary user variable.
+		ec.proc.SetResolveVariableIsBinFunc(ses.txnCompileCtx.ResolveVariableIsBin)
+		cvey.So(setUserDefinedVarWithIsBin(ses, "bin_src", []byte("A"), "set @bin_src = 0x41", true), cvey.ShouldBeNil)
+		for _, sql := range []string{
+			"set @x=0x41", "set @x=X'41'", "set @x=b'01000001'", "set @x=(0x41)",
+			"set @x=concat(0x41)", "set @x=(select 0x41)", "set @x=@bin_src",
+		} {
+			stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 1)
+			cvey.So(err, cvey.ShouldBeNil)
+			isBin := true
+			value, err := getExprValue(stmt.(*tree.SetVar).Assignments[0].Value, ses, ec, &isBin)
+			cvey.So(err, cvey.ShouldBeNil)
+			cvey.So(value, cvey.ShouldNotBeNil)
+			cvey.So(isBin, cvey.ShouldBeFalse)
+		}
+
 		// The next statement in the same packet must still be able to plan
 		// through the session compiler context after SET evaluation.
 		nextStmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "select 1", 1)
 		cvey.So(err, cvey.ShouldBeNil)
-		_, err = buildPlanWithPrepareMode(ctx, ses, ses.txnCompileCtx, nextStmt, false)
+		_, err = buildPlanWithPrepareMode(ctx, ses, ses.txnCompileCtx, nextStmt, false, nil)
 		cvey.So(err, cvey.ShouldBeNil)
 
 	})
@@ -1062,6 +1081,13 @@ func TestRewriteError(t *testing.T) {
 		want1 string
 		want2 string
 	}{
+		{
+			name:  "deadlock retains MySQL retry identity",
+			args:  args{err: moerr.NewDeadLockDetectedNoCtx()},
+			want:  1213,
+			want1: "40001",
+			want2: "deadlock detected",
+		},
 		{
 			name: "t1",
 			args: args{
@@ -1201,7 +1227,7 @@ func Test_makeExecuteSql(t *testing.T) {
 
 	testProc := process.NewTopProcess(context.Background(), mp, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 
-	params1 := vector.NewVec(types.T_text.ToType())
+	params1 := vector.NewVec(types.T_text.ToType(), mp)
 	defer params1.Free(testProc.GetMPool())
 	for i := 0; i < 3; i++ {
 		err = vector.AppendBytes(params1, []byte{}, false, testProc.GetMPool())
@@ -1213,9 +1239,10 @@ func Test_makeExecuteSql(t *testing.T) {
 	util.SetAnyToStringVector(testProc, "bVal", params1, 2)
 
 	ses1.SetPrepareStmt(ctx, "st4", &PrepareStmt{
-		Name:   "st4",
-		Sql:    "prepare st4 select * from t where a = ? and b = ?",
-		params: params1,
+		Name:     "st4",
+		Sql:      "prepare st4 select * from t where a = ? and b = ?",
+		params:   params1,
+		paramsMP: mp,
 	})
 
 	ses1.SetPrepareStmt(ctx, "st5", nil)
@@ -1379,8 +1406,8 @@ func Test_makeExecuteSql(t *testing.T) {
 		{"text NULL", "NULL", "NULL"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			params := vector.NewVec(types.T_text.ToType())
-			prepared := &PrepareStmt{Name: "binary_diagnostic", Sql: "select ?, ?, ?", params: params}
+			params := vector.NewVec(types.T_text.ToType(), mp)
+			prepared := &PrepareStmt{Name: "binary_diagnostic", Sql: "select ?, ?, ?", params: params, paramsMP: mp}
 			t.Cleanup(func() { prepared.params = nil; params.Free(mp) })
 			for _, value := range []string{tc.value, "", "42"} {
 				require.NoError(t, vector.AppendBytes(params, []byte(value), false, mp))
@@ -1445,14 +1472,17 @@ func (t testErr) Error() string {
 func Test_isErrorRollbackWholeTxn(t *testing.T) {
 	assert.Equal(t, false, isErrorRollbackWholeTxn(nil))
 	assert.Equal(t, false, isErrorRollbackWholeTxn(&testError{}))
-	assert.Equal(t, true, isErrorRollbackWholeTxn(moerr.NewLockWaitTimeoutNoCtx()))
+	// MySQL's default (innodb_rollback_on_timeout=OFF) scopes an expired lock
+	// wait to the failing statement only; the transaction stays open, so the
+	// local and remote lock-wait-timeout codes are NOT whole-transaction fatal.
+	assert.Equal(t, false, isErrorRollbackWholeTxn(moerr.NewLockWaitTimeoutNoCtx()))
 	assert.Equal(t, true, isErrorRollbackWholeTxn(moerr.NewRetryForCNRollingRestart()))
 	assert.Equal(t, true, isErrorRollbackWholeTxn(moerr.NewDeadLockDetectedNoCtx()))
 	assert.Equal(t, true, isErrorRollbackWholeTxn(moerr.NewLockTableBindChangedNoCtx()))
 	assert.Equal(t, true, isErrorRollbackWholeTxn(moerr.NewLockTableNotFoundNoCtx()))
 	assert.Equal(t, true, isErrorRollbackWholeTxn(moerr.NewDeadlockCheckBusyNoCtx()))
 	assert.Equal(t, true, isErrorRollbackWholeTxn(moerr.NewLockConflictNoCtx()))
-	assert.Equal(t, true, isErrorRollbackWholeTxn(moerr.NewRemoteLockWaitTimeoutNoCtx()))
+	assert.Equal(t, false, isErrorRollbackWholeTxn(moerr.NewRemoteLockWaitTimeoutNoCtx()))
 	assert.Equal(t, true, isErrorRollbackWholeTxn(moerr.NewTxnUnknown(context.Background(), "test")))
 	assert.Equal(t, true, isErrorRollbackWholeTxn(moerr.NewBackendClosedNoCtx()))
 	assert.Equal(t, true, isErrorRollbackWholeTxn(moerr.NewNoAvailableBackendNoCtx()))
@@ -1778,7 +1808,7 @@ func TestGetValueFromVectorPreservesTemporalScale(t *testing.T) {
 		{name: "datetime", typ: types.New(types.T_datetime, 0, 6), value: datetime, want: datetime.String2(6)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			vec := vector.NewVec(tc.typ)
+			vec := vector.NewVec(tc.typ, mp)
 			t.Cleanup(func() { vec.Free(mp) })
 			switch value := tc.value.(type) {
 			case types.Time:
@@ -2931,6 +2961,231 @@ func Test_convertRowsIntoBatchError(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func Test_mysqlColDef2PlanResultColDefIntegerSignedness(t *testing.T) {
+	// Saved-result metadata must round-trip wire integer signedness so an
+	// unsigned count column saves into an unsigned destination type (issue
+	// #31498) instead of forcing values through a signed destination.
+	cases := []struct {
+		mysqlType defines.MysqlType
+		signed    bool
+		wantOid   types.T
+	}{
+		{defines.MYSQL_TYPE_TINY, true, types.T_int8},
+		{defines.MYSQL_TYPE_TINY, false, types.T_uint8},
+		{defines.MYSQL_TYPE_SHORT, true, types.T_int16},
+		{defines.MYSQL_TYPE_SHORT, false, types.T_uint16},
+		{defines.MYSQL_TYPE_LONG, true, types.T_int32},
+		{defines.MYSQL_TYPE_LONG, false, types.T_uint32},
+		{defines.MYSQL_TYPE_LONGLONG, true, types.T_int64},
+		{defines.MYSQL_TYPE_LONGLONG, false, types.T_uint64},
+	}
+	for _, c := range cases {
+		column := new(MysqlColumn)
+		column.SetColumnType(c.mysqlType)
+		column.SetSigned(c.signed)
+		pCols, oids, _, err := mysqlColDef2PlanResultColDef([]Column{column})
+		require.NoError(t, err)
+		require.Equal(t, c.wantOid, oids[0].Oid)
+		require.Equal(t, int32(c.wantOid), pCols.ResultCols[0].Typ.Id)
+	}
+}
+
+func Test_convertRowsIntoBatchUnsignedRoundTrip(t *testing.T) {
+	// The SHOW COUNT(*) WARNINGS/ERRORS column publishes uint64 values with
+	// unsigned LONGLONG metadata. Saving must keep unsigned metadata and must
+	// not truncate counts above MaxInt64 (issue #31498).
+	column := new(MysqlColumn)
+	column.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+	column.SetSigned(false)
+	column.SetName("@@session.warning_count")
+	mrs := &MysqlResultSet{}
+	mrs.AddColumn(column)
+	values := []uint64{0, 1, math.MaxInt64, uint64(math.MaxInt64) + 1, math.MaxUint64}
+	for _, v := range values {
+		mrs.AddRow([]any{v})
+	}
+	mrs.AddRow([]any{nil}) // NULL rows must keep the unsigned metadata intact.
+
+	pool, err := mpool.NewMPool("test", 0, mpool.NoFixed)
+	assert.NoError(t, err)
+	data, pColDefs, err := convertRowsIntoBatch(pool, mrs.Columns, mrs.Data)
+	assert.NoError(t, err)
+	assert.NotNil(t, data)
+	assert.Equal(t, int32(types.T_uint64), pColDefs.ResultCols[0].Typ.Id)
+	vec := data.Vecs[0]
+	assert.Equal(t, types.T_uint64, vec.GetType().Oid)
+	assert.Equal(t, len(values)+1, vec.Length())
+	assert.Equal(t, values, vector.MustFixedColWithTypeCheck[uint64](vec)[:len(values)])
+	assert.True(t, vec.GetNulls().Contains(uint64(len(values))))
+
+	// Nonnegative int64 row values also save for narrower unsigned metadata.
+	tinyCol := new(MysqlColumn)
+	tinyCol.SetColumnType(defines.MYSQL_TYPE_TINY)
+	tinyCol.SetSigned(false)
+	tinyCol.SetName("tiny_unsigned")
+	tiny := &MysqlResultSet{}
+	tiny.AddColumn(tinyCol)
+	tiny.AddRow([]any{int64(7)})
+	tinyData, tinyDefs, err := convertRowsIntoBatch(pool, tiny.Columns, tiny.Data)
+	assert.NoError(t, err)
+	assert.Equal(t, int32(types.T_uint8), tinyDefs.ResultCols[0].Typ.Id)
+	assert.Equal(t, []uint8{7}, vector.MustFixedColWithTypeCheck[uint8](tinyData.Vecs[0]))
+}
+
+func Test_convertRowsIntoBatchVarStringBytesAndBinaryType(t *testing.T) {
+	// Engine-extracted VARCHAR/TEXT/VARBINARY cells arrive as []byte, and the
+	// diff path also publishes VARBINARY columns as VAR_STRING with the binary
+	// charset. Saving must keep the exact bytes and the binary type instead of
+	// rendering []byte as a Go numeric list (issue #31535).
+	pool, err := mpool.NewMPool("test", 0, mpool.NoFixed)
+	assert.NoError(t, err)
+
+	textCol := new(MysqlColumn)
+	textCol.SetColumnType(defines.MYSQL_TYPE_VAR_STRING)
+	textCol.SetName("v")
+	textCol.SetCharset(charsetVarchar)
+
+	binCol := new(MysqlColumn)
+	binCol.SetColumnType(defines.MYSQL_TYPE_VAR_STRING)
+	binCol.SetName("bin")
+	binCol.SetCharset(charsetBinary)
+
+	mrs := &MysqlResultSet{}
+	mrs.AddColumn(textCol)
+	mrs.AddColumn(binCol)
+	mrs.AddRow([]any{[]byte("中文"), []byte{0xFF, 0x00, 0x0A}})
+	mrs.AddRow([]any{"plain", []byte{}})
+	mrs.AddRow([]any{nil, nil})
+	// Counterexample: NULL, empty string and embedded NUL must stay distinct.
+	mrs.AddRow([]any{[]byte{0x00, 0x31}, []byte{0x00, 0x31}})
+
+	data, pColDefs, err := convertRowsIntoBatch(pool, mrs.Columns, mrs.Data)
+	assert.NoError(t, err)
+	assert.NotNil(t, data)
+	assert.Equal(t, int32(types.T_varchar), pColDefs.ResultCols[0].Typ.Id)
+	assert.Equal(t, int32(types.T_varbinary), pColDefs.ResultCols[1].Typ.Id)
+
+	textVec := data.Vecs[0]
+	assert.Equal(t, types.T_varchar, textVec.GetType().Oid)
+	require.Equal(t, []byte("中文"), (textVec.GetBytesAt(0)))
+	require.Equal(t, []byte("plain"), (textVec.GetBytesAt(1)))
+	assert.True(t, textVec.GetNulls().Contains(2))
+	require.Equal(t, []byte{0x00, 0x31}, (textVec.GetBytesAt(3)))
+
+	binVec := data.Vecs[1]
+	assert.Equal(t, types.T_varbinary, binVec.GetType().Oid)
+	require.Equal(t, []byte{0xFF, 0x00, 0x0A}, (binVec.GetBytesAt(0)))
+	require.Empty(t, (binVec.GetBytesAt(1)))
+	assert.True(t, binVec.GetNulls().Contains(2))
+	require.Equal(t, []byte{0x00, 0x31}, (binVec.GetBytesAt(3)))
+}
+
+func Test_convertRowsIntoBatchVectorTextPresentation(t *testing.T) {
+	// VECF32 cells published under VARCHAR metadata must save the same
+	// "[2, 2]" display text the client sees, not the Go "%v" form "[2 2]"
+	// (issue #31535 comment case).
+	pool, err := mpool.NewMPool("test", 0, mpool.NoFixed)
+	assert.NoError(t, err)
+
+	vecCol := new(MysqlColumn)
+	vecCol.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
+	vecCol.SetName("vec")
+	vecCol.SetCharset(charsetVarchar)
+
+	textCol := new(MysqlColumn)
+	textCol.SetColumnType(defines.MYSQL_TYPE_TEXT)
+	textCol.SetName("t")
+	textCol.SetCharset(charsetVarchar)
+
+	mrs := &MysqlResultSet{}
+	mrs.AddColumn(vecCol)
+	mrs.AddColumn(textCol)
+	mrs.AddRow([]any{[]float32{2, 2}, []byte("bytes text")})
+	mrs.AddRow([]any{[]float64{1.5, 2.5}, nil})
+
+	data, _, err := convertRowsIntoBatch(pool, mrs.Columns, mrs.Data)
+	assert.NoError(t, err)
+	require.Equal(t, []byte("[2, 2]"), (data.Vecs[0].GetBytesAt(0)))
+	require.Equal(t, []byte("[1.5, 2.5]"), (data.Vecs[0].GetBytesAt(1)))
+	require.Equal(t, []byte("bytes text"), (data.Vecs[1].GetBytesAt(0)))
+	assert.True(t, data.Vecs[1].GetNulls().Contains(1))
+}
+
+func Test_convertRowsIntoBatchBlockScaledAndNarrowVectorText(t *testing.T) {
+	// BF16/Float16/int8 vector cells and a block-scaled (vecf8) cell published
+	// under VARCHAR metadata must save the same text the client-visible result
+	// presents; an unparseable block-scaled cell keeps the pre-fix "%v"
+	// rendering instead of failing the saved result (issue #31535).
+	pool, err := mpool.NewMPool("test", 0, mpool.NoFixed)
+	assert.NoError(t, err)
+
+	vecCol := new(MysqlColumn)
+	vecCol.SetColumnType(defines.MYSQL_TYPE_VAR_STRING)
+	vecCol.SetName("v")
+	vecCol.SetCharset(charsetVarchar)
+
+	mrs := &MysqlResultSet{}
+	mrs.AddColumn(vecCol)
+	// Counterexample: fmt.Sprintf("%v") would render these as Go numeric
+	// lists such as "[16384 48640]".
+	mrs.AddRow([]any{[]types.BF16{types.BF16FromFloat32(2), types.BF16FromFloat32(-0.5)}})
+	mrs.AddRow([]any{[]types.Float16{types.Float16FromFloat32(1.5), types.Float16FromFloat32(0.25)}})
+	mrs.AddRow([]any{[]int8{3, -7}})
+
+	cell, cellErr := types.StringToBlockScaled(types.BlockScaledMXFP8, "[1, 2]")
+	require.NoError(t, cellErr)
+	blockScaled := types.BlockScaledValue{Oid: types.T_array_float8, Cell: cell}
+	mrs.AddRow([]any{blockScaled})
+	corruptCell := types.BlockScaledValue{Oid: types.T_array_float8, Cell: []byte{}}
+	mrs.AddRow([]any{corruptCell})
+
+	data, _, err := convertRowsIntoBatch(pool, mrs.Columns, mrs.Data)
+	assert.NoError(t, err)
+	require.NotNil(t, data)
+	require.Equal(t, 5, int(data.Vecs[0].Length()))
+
+	require.Equal(t, []byte("[2, -0.5]"), (data.Vecs[0].GetBytesAt(0)))
+	require.Equal(t, []byte("[1.5, 0.25]"), (data.Vecs[0].GetBytesAt(1)))
+	require.Equal(t, []byte("[3, -7]"), (data.Vecs[0].GetBytesAt(2)))
+
+	// The client-visible presentation is the oracle for the block-scaled
+	// cell: the saved bytes must equal MysqlResultSet.GetString for it.
+	clientText, clientErr := mrs.GetString(context.TODO(), 3, 0)
+	require.NoError(t, clientErr)
+	require.Equal(t, []byte(clientText), (data.Vecs[0].GetBytesAt(3)))
+
+	// A cell that cannot be parsed keeps the pre-fix "%v" presentation
+	// instead of failing the whole saved result: BlockScaledValue implements
+	// fmt.Stringer through BlockScaledToJSON, whose text for a corrupt cell
+	// is "", so fmt.Sprintf("%v") saves the same empty text as before this fix.
+	require.Empty(t, (data.Vecs[0].GetBytesAt(4)))
+}
+
+func Test_convertRowsIntoBatchUnsignedRejections(t *testing.T) {
+	// Values that cannot be represented exactly must fail fast instead of
+	// panicking, wrapping sign, or truncating (issue #31498).
+	pool, err := mpool.NewMPool("test", 0, mpool.NoFixed)
+	assert.NoError(t, err)
+	run := func(mysqlType defines.MysqlType, value any) error {
+		column := new(MysqlColumn)
+		column.SetColumnType(mysqlType)
+		column.SetSigned(false)
+		mrs := &MysqlResultSet{}
+		mrs.AddColumn(column)
+		mrs.AddRow([]any{value})
+		_, _, err := convertRowsIntoBatch(pool, mrs.Columns, mrs.Data)
+		return err
+	}
+	// Negative signed values fail instead of wrapping around.
+	assert.Error(t, run(defines.MYSQL_TYPE_LONGLONG, int64(-1)))
+	// Out-of-range values fail instead of truncating to the wire width.
+	assert.Error(t, run(defines.MYSQL_TYPE_TINY, uint64(math.MaxUint8)+1))
+	assert.Error(t, run(defines.MYSQL_TYPE_SHORT, uint64(math.MaxUint16)+1))
+	assert.Error(t, run(defines.MYSQL_TYPE_LONG, uint64(math.MaxUint32)+1))
+	// Foreign value types surface a clean error rather than a panic.
+	assert.Error(t, run(defines.MYSQL_TYPE_LONGLONG, "7"))
+}
+
 func Test_issue3482(t *testing.T) {
 	s := issue3482SqlPrefix + " "
 	ui := UserInput{sql: s}
@@ -2977,8 +3232,10 @@ func Test_isLegal(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equalf(t, tt.want, accountNameIsLegal(tt.args.name), "accountNameIsLegal(%v)", tt.args.name)
-			assert.Equalf(t, tt.want, dbNameIsLegal(tt.args.name), "dbNameIsLegal(%v)", tt.args.name)
-			assert.Equalf(t, tt.want, tableNameIsLegal(tt.args.name), "tableNameIsLegal(%v)", tt.args.name)
+			_, _, dbErr := CDCParseTableInfo(context.Background(), tt.args.name, cdc.CDCPitrGranularity_DB)
+			assert.Equalf(t, tt.want, dbErr == nil, "dbNameIsLegal(%v)", tt.args.name)
+			_, _, tableErr := CDCParseTableInfo(context.Background(), "*."+tt.args.name, cdc.CDCPitrGranularity_Table)
+			assert.Equalf(t, tt.want, tableErr == nil, "tableNameIsLegal(%v)", tt.args.name)
 		})
 	}
 }
@@ -3028,8 +3285,10 @@ func Test_islegal(t *testing.T) {
 
 func Test_accountNameIsLegal(t *testing.T) {
 	assert.False(t, accountNameIsLegal(",."))
-	assert.False(t, dbNameIsLegal(",."))
-	assert.False(t, tableNameIsLegal(",."))
+	_, _, dbErr := CDCParseTableInfo(context.Background(), ",.", cdc.CDCPitrGranularity_DB)
+	assert.Error(t, dbErr)
+	_, _, tableErr := CDCParseTableInfo(context.Background(), "*.,.", cdc.CDCPitrGranularity_Table)
+	assert.Error(t, tableErr)
 }
 
 func Test_replaceStr2(t *testing.T) {
@@ -3553,5 +3812,232 @@ func Test_parseCmdCheckSnapshotFlushed_GoodPath(t *testing.T) {
 		_, err = parseCmdCheckSnapshotFlushed(ctx, cmdCheckSnapshotFlushedSql+" snapshot_only")
 		convey.So(err, convey.ShouldNotBeNil)
 		convey.So(err.Error(), convey.ShouldContainSubstring, "invalid")
+	})
+}
+
+// TestLowPrecFloatFrontendPaths covers the frontend value paths for the scalar
+// low-precision float types (#20567): getValueFromVector (const scalar), the legacy
+// extractRowFromVector row path, and convertEngineTypeToMysqlType (presented as FLOAT).
+func TestLowPrecFloatFrontendPaths(t *testing.T) {
+	mp := mpool.MustNew(t.Name())
+	ctx := context.Background()
+
+	cases := []struct {
+		oid types.T
+		app func(*vector.Vector, float32)
+	}{
+		{types.T_bf16, func(v *vector.Vector, f float32) { vector.AppendFixed(v, types.BF16FromFloat32(f), false, mp) }},
+		{types.T_float16, func(v *vector.Vector, f float32) { vector.AppendFixed(v, types.Float16FromFloat32(f), false, mp) }},
+		{types.T_float8, func(v *vector.Vector, f float32) { vector.AppendFixed(v, types.Float8FromFloat32(f), false, mp) }},
+		{types.T_float4, func(v *vector.Vector, f float32) { vector.AppendFixed(v, types.Float4FromFloat32(f), false, mp) }},
+	}
+
+	for _, c := range cases {
+		t.Run(c.oid.String(), func(t *testing.T) {
+			// convertEngineTypeToMysqlType -> FLOAT.
+			col := &MysqlColumn{}
+			require.NoError(t, convertEngineTypeToMysqlType(ctx, c.oid, col))
+			require.Equal(t, defines.MYSQL_TYPE_FLOAT, col.ColumnType())
+
+			// getValueFromVector widens a const scalar to float32.
+			cv := vector.NewVec(c.oid.ToType(), mp)
+			defer cv.Free(mp)
+			c.app(cv, 1.5)
+			got, err := getValueFromVector(ctx, cv, nil, nil)
+			require.NoError(t, err)
+			require.Equal(t, float32(1.5), got)
+
+			// extractRowFromVector (legacy any-row path) yields float32.
+			rv := vector.NewVec(c.oid.ToType(), mp)
+			defer rv.Free(mp)
+			c.app(rv, -2.0)
+			row := make([]any, 1)
+			require.NoError(t, extractRowFromVector(ctx, nil, rv, 0, row, 0, false))
+			require.Equal(t, float32(-2.0), row[0])
+		})
+	}
+}
+
+func BenchmarkMakeExecuteSqlDiscardedPreparedSQL(b *testing.B) {
+	for _, size := range []int{16, 1 << 20} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			prepared := &PrepareStmt{Sql: "select '" + strings.Repeat("x", size) + "'"}
+			ses := &Session{prepareStmts: map[string]*PrepareStmt{"audit": prepared}}
+			stmt := &tree.Select{}
+			b.ReportAllocs()
+			for b.Loop() {
+				if got := makeExecuteSql(b.Context(), ses, stmt, true, "audit", "execute audit", 4); got != "exec..." {
+					b.Fatalf("unexpected diagnostic: %q", got)
+				}
+			}
+		})
+	}
+}
+
+// A column that fails to convert must not leak the vectors and null bitmaps
+// already built for earlier columns.
+func Test_convertRowsIntoBatchFreesPartialBatchOnError(t *testing.T) {
+	mrs := &MysqlResultSet{}
+	text := new(MysqlColumn)
+	text.SetName("s")
+	text.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
+	text.SetLength(64)
+	mrs.AddColumn(text)
+	dec := new(MysqlColumn)
+	dec.SetName("d")
+	dec.SetColumnType(defines.MYSQL_TYPE_DECIMAL)
+	dec.SetSigned(true)
+	dec.SetLength(20)
+	dec.SetDecimal(2)
+	mrs.AddColumn(dec)
+	mrs.AddRow([]any{"a value long enough to live in the area", "1.00"})
+	mrs.AddRow([]any{nil, "not a decimal"})
+
+	pool, err := mpool.NewMPool("test", 0, mpool.NoFixed)
+	require.NoError(t, err)
+	defer mpool.DeleteMPool(pool)
+	data, pColDefs, err := convertRowsIntoBatch(pool, mrs.Columns, mrs.Data)
+	require.Error(t, err)
+	require.Nil(t, data)
+	require.Nil(t, pColDefs)
+	require.Zero(t, pool.CurrNB())
+}
+
+func TestConvertRowsIntoBatchNullAtPoolCapacity(t *testing.T) {
+	col := new(MysqlColumn)
+	col.SetName("v")
+	col.SetColumnType(defines.MYSQL_TYPE_TINY)
+	col.SetSigned(true)
+
+	for _, tc := range []struct {
+		name      string
+		value     any
+		remaining int
+		wantError bool
+	}{
+		{name: "null fits without a copy", remaining: 16},
+		{name: "non-null needs only data", value: int8(7), remaining: 8},
+		{name: "null cannot fit", remaining: 8, wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const capacity = 1 << 20
+			pool, err := mpool.NewMPool(t.Name(), capacity, mpool.NoFixed)
+			require.NoError(t, err)
+			defer mpool.DeleteMPool(pool)
+			filler, err := pool.Alloc(capacity-tc.remaining, true)
+			require.NoError(t, err)
+			defer pool.Free(filler)
+			before := pool.CurrNB()
+
+			data, defs, err := convertRowsIntoBatch(pool, []Column{col}, [][]any{{tc.value}})
+			if tc.wantError {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrMPoolCapacity), "%v", err)
+				require.Nil(t, data)
+				require.Nil(t, defs)
+			} else {
+				require.NoError(t, err)
+				require.NotNil(t, defs)
+				require.Equal(t, 1, data.RowCount())
+				require.Equal(t, tc.value == nil, data.Vecs[0].GetNulls().Contains(0))
+				if tc.value != nil {
+					require.Equal(t, tc.value, vector.GetFixedAtNoTypeCheck[int8](data.Vecs[0], 0))
+				}
+				data.Clean(pool)
+			}
+			require.Equal(t, before, pool.CurrNB())
+		})
+	}
+}
+
+func TestConvertRowsIntoBatchDistinguishesNullAndEmptyBytes(t *testing.T) {
+	col := new(MysqlColumn)
+	col.SetName("v")
+	col.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
+	col.SetLength(64)
+	pool := mpool.MustNewZeroNoFixed()
+	defer mpool.DeleteMPool(pool)
+
+	data, _, err := convertRowsIntoBatch(pool, []Column{col}, [][]any{{""}, {nil}, {"last"}})
+	require.NoError(t, err)
+	defer data.Clean(pool)
+	vec := data.Vecs[0]
+	require.False(t, vec.GetNulls().Contains(0))
+	require.Empty(t, vec.GetBytesAt(0))
+	require.True(t, vec.GetNulls().Contains(1))
+	require.False(t, vec.GetNulls().Contains(2))
+	require.Equal(t, []byte("last"), vec.GetBytesAt(2))
+}
+
+func TestConvertRowsIntoBatchNullWordGrowth(t *testing.T) {
+	col := new(MysqlColumn)
+	col.SetName("v")
+	col.SetColumnType(defines.MYSQL_TYPE_TINY)
+	col.SetSigned(true)
+	cols := []Column{col}
+	rows := make([][]any, 257)
+	for i := range rows {
+		rows[i] = []any{int8(7)}
+	}
+
+	// Measure the data-only peak, so the constrained pool has room for
+	// the data and exactly one bitmap word during the largest data growth.
+	dataPeak := func() int64 {
+		pool := mpool.MustNewZeroNoFixed()
+		defer mpool.DeleteMPool(pool)
+		data, _, err := convertRowsIntoBatch(pool, cols, rows)
+		require.NoError(t, err)
+		defer data.Clean(pool)
+		return pool.Stats().HighWaterMark.Load()
+	}()
+	rows[0][0] = nil
+	t.Run("early null only needs one word", func(t *testing.T) {
+		const capacity = 1 << 20
+		const bitmapWordBytes = 8
+		pool, err := mpool.NewMPool(t.Name(), capacity, mpool.NoFixed)
+		require.NoError(t, err)
+		defer mpool.DeleteMPool(pool)
+		filler, err := pool.Alloc(capacity-int(dataPeak)-bitmapWordBytes, true)
+		require.NoError(t, err)
+		defer pool.Free(filler)
+		before := pool.CurrNB()
+
+		data, _, err := convertRowsIntoBatch(pool, cols, rows)
+		require.NoError(t, err)
+		func() {
+			defer data.Clean(pool)
+			mask := data.Vecs[0].GetNulls().GetBitmap()
+			require.Equal(t, 1, mask.CapWords())
+			require.True(t, mask.Contains(0))
+			require.False(t, mask.Contains(uint64(len(rows)-1)))
+		}()
+		// A late NULL needs more words. The allocation error must clean
+		// the partially filled vector.
+		rows[len(rows)-1][0] = nil
+		defer func() { rows[len(rows)-1][0] = int8(7) }()
+		data, defs, err := convertRowsIntoBatch(pool, cols, rows)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrMPoolCapacity), "%v", err)
+		require.Nil(t, data)
+		require.Nil(t, defs)
+		require.Equal(t, before, pool.CurrNB())
+	})
+
+	t.Run("nulls cross word boundaries", func(t *testing.T) {
+		for _, i := range []int{63, 64, 129, len(rows) - 1} {
+			rows[i][0] = nil
+		}
+		pool := mpool.MustNewZeroNoFixed()
+		defer mpool.DeleteMPool(pool)
+		data, _, err := convertRowsIntoBatch(pool, cols, rows)
+		require.NoError(t, err)
+		defer data.Clean(pool)
+		require.Equal(t, len(rows), data.RowCount())
+		vec := data.Vecs[0]
+		getNulls := vec.GetNulls()
+		for i, row := range rows {
+			require.Equal(t, row[0] == nil, getNulls.Contains(uint64(i)), "row %d", i)
+			if row[0] != nil {
+				require.Equal(t, int8(7), vector.GetFixedAtNoTypeCheck[int8](vec, i))
+			}
+		}
 	})
 }

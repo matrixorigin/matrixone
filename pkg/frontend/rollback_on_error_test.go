@@ -16,15 +16,28 @@ package frontend
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/rand"
 	"testing"
+	"time"
 
 	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
 )
+
+func TestTxnUnknownIsRecognizedThroughCleanupErrors(t *testing.T) {
+	unknown := moerr.NewTxnUnknown(context.Background(), "txn")
+	require.True(t, isTxnCommitResultUnknown(errors.Join(moerr.NewInternalErrorNoCtx("cleanup"), fmt.Errorf("wrapped: %w", unknown))))
+	require.False(t, isTxnCommitResultUnknown(moerr.NewInternalErrorNoCtx("ordinary")))
+}
 
 // TestSessionRollsBackTxnOnError: the opt-in is per session, applies to ANY
 // real error, and is off unless the session asks for it. Default off is
@@ -110,12 +123,19 @@ func TestBackgroundSessionNeverRollsBackWholeTxn(t *testing.T) {
 // TestStaticRollbackSetIsInfrastructureOnly: the static set is failures after
 // which a transaction cannot continue. Data errors must stay out of it, or the
 // session variable would have nothing to control and MySQL compatibility would
-// be lost by default.
+// be lost by default. The lock-wait-timeout family is also kept out of the set
+// on purpose (MySQL's innodb_rollback_on_timeout=OFF default): an expired lock
+// wait rolls back only the failing statement, so the transaction keeps its
+// earlier work and can still COMMIT.
 func TestStaticRollbackSetIsInfrastructureOnly(t *testing.T) {
 	for _, code := range []uint16{moerr.ErrDuplicateEntry, moerr.ErrInvalidInput, moerr.ErrNoSuchTable} {
 		require.NotContains(t, errCodeRollbackWholeTxn, code)
 	}
 	require.False(t, isErrorRollbackWholeTxn(moerr.NewDuplicateEntryNoCtx("1", "a")))
+	require.NotContains(t, errCodeRollbackWholeTxn, moerr.ErrLockWaitTimeout)
+	require.False(t, isErrorRollbackWholeTxn(moerr.NewLockWaitTimeoutNoCtx()))
+	require.NotContains(t, errCodeRollbackWholeTxn, moerr.ErrRemoteLockWaitTimeout)
+	require.False(t, isErrorRollbackWholeTxn(moerr.NewRemoteLockWaitTimeoutNoCtx()))
 	// a genuine infrastructure failure still ends the transaction, with or
 	// without the session variable
 	require.True(t, isErrorRollbackWholeTxn(moerr.NewDeadLockDetectedNoCtx()))
@@ -220,6 +240,126 @@ func TestPreExecutionRollbackIsGuarded(t *testing.T) {
 	require.NoError(t, ses.SetSessionSysVar(ctx, "mo_rollback_txn_on_error", int64(0)))
 }
 
+func setupActiveExplicitTxnForRollbackTest(t *testing.T, ctx context.Context, ctrl *gomock.Controller) (*Session, *testTxnOp) {
+	t.Helper()
+	ses := newTestSession(t, ctrl)
+	t.Cleanup(ses.Close)
+	eng := mock_frontend.NewMockEngine(ctrl)
+	eng.EXPECT().Hints().Return(engine.Hints{CommitOrRollbackTimeout: time.Second}).AnyTimes()
+	ses.txnHandler.storage = eng
+	op := newTestTxnOp()
+	op.meta = txn.TxnMeta{ID: []byte{1, 2, 3, 4}, Status: txn.TxnStatus_Active}
+	op.wp.stack = []uint64{0, 1}
+	op.wp.stmtId = 2
+	ses.txnHandler.txnOp = op
+	ses.txnHandler.txnCtx = ctx
+	ses.txnHandler.SetOptionBits(OPTION_BEGIN)
+	ses.txnHandler.SetServerStatus(SERVER_STATUS_IN_TRANS)
+	ses.cachePlan("cached-sql", nil, nil)
+	require.True(t, ses.isCached("cached-sql"))
+	return ses, op
+}
+
+func TestPreExecutionRollbackCleansPlanCacheAndRollsBackWholeTxn(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
+
+	t.Run("rolls_back_whole_txn_and_cleans_plan_cache", func(t *testing.T) {
+		ses, op := setupActiveExplicitTxnForRollbackTest(t, ctx, ctrl)
+		require.NoError(t, ses.SetSessionSysVar(ctx, "mo_rollback_txn_on_error", int64(1)))
+		ec := newTestExecCtx(ctx, ctrl)
+		ec.ses = ses
+
+		rollbackWholeTxnOnPreExecutionError(ses, ec, moerr.NewParseErrorNoCtx("bad sql"))
+		require.Equal(t, 1, op.rollbackCalls)
+		require.Equal(t, []uint64{0, 1}, op.wp.stack, "must roll back whole txn rather than last statement")
+		require.False(t, ses.GetTxnHandler().InActiveTxn())
+		require.Zero(t, ses.GetTxnHandler().GetServerStatus()&SERVER_STATUS_IN_TRANS)
+		require.False(t, ses.isCached("cached-sql"))
+	})
+
+	t.Run("preserves_txn_on_unknown_commit_outcome", func(t *testing.T) {
+		ses, op := setupActiveExplicitTxnForRollbackTest(t, ctx, ctrl)
+		require.NoError(t, ses.SetSessionSysVar(ctx, "mo_rollback_txn_on_error", int64(1)))
+		ec := newTestExecCtx(ctx, ctrl)
+		ec.ses = ses
+
+		rollbackWholeTxnOnPreExecutionError(ses, ec, moerr.NewTxnUnknown(ctx, "txn"))
+		require.Equal(t, 0, op.rollbackCalls)
+		require.True(t, ses.GetTxnHandler().InActiveTxn())
+		require.True(t, ses.isCached("cached-sql"))
+	})
+}
+
+func TestExecRequestPreExecutionBinaryErrorsRespectRollbackPolicy(t *testing.T) {
+	unknownReset := make([]byte, 4)
+	binary.LittleEndian.PutUint32(unknownReset, 999)
+
+	unknownFetch := make([]byte, 8)
+	binary.LittleEndian.PutUint32(unknownFetch[:4], 999)
+	binary.LittleEndian.PutUint32(unknownFetch[4:8], 1)
+
+	noCursorFetch := make([]byte, 8)
+	binary.LittleEndian.PutUint32(noCursorFetch[:4], 42)
+	binary.LittleEndian.PutUint32(noCursorFetch[4:8], 1)
+
+	cases := []struct {
+		name     string
+		cmd      CommandType
+		data     []byte
+		register bool
+	}{
+		{name: "reset_malformed", cmd: COM_STMT_RESET, data: []byte{1, 2}},
+		{name: "reset_unknown_stmt", cmd: COM_STMT_RESET, data: unknownReset},
+		{name: "fetch_malformed", cmd: COM_STMT_FETCH, data: []byte{1, 2, 3, 4}},
+		{name: "fetch_unknown_stmt", cmd: COM_STMT_FETCH, data: unknownFetch},
+		{name: "fetch_no_active_cursor", cmd: COM_STMT_FETCH, data: noCursorFetch, register: true},
+	}
+
+	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
+	for _, tc := range cases {
+		for _, mode := range []int64{0, 1} {
+			t.Run(fmt.Sprintf("%s_mode%d", tc.name, mode), func(t *testing.T) {
+				ctrl := gomock.NewController(t)
+				defer ctrl.Finish()
+				ses, op := setupActiveExplicitTxnForRollbackTest(t, ctx, ctrl)
+				require.NoError(t, ses.SetSessionSysVar(ctx, "mo_rollback_txn_on_error", mode))
+				if tc.register {
+					stmtName := getPrepareStmtName(42)
+					ses.prepareStmts[stmtName] = &PrepareStmt{
+						Name:        stmtName,
+						PrepareStmt: &tree.Select{},
+					}
+				}
+				ec := newTestExecCtx(ctx, ctrl)
+				ec.ses = ses
+
+				resp, err := ExecRequest(ses, ec, &Request{cmd: tc.cmd, data: tc.data})
+				require.NoError(t, err)
+				require.NotNil(t, resp)
+				require.Equal(t, ErrorResponse, resp.category)
+				require.Equal(t, int(tc.cmd), resp.cmd)
+				require.Error(t, resp.GetData().(error))
+				require.Equal(t, int64(-1), ses.GetLastAffectedRows())
+
+				if mode == 0 {
+					require.Equal(t, 0, op.rollbackCalls)
+					require.True(t, ses.GetTxnHandler().InActiveTxn())
+					require.NotZero(t, resp.GetStatus()&SERVER_STATUS_IN_TRANS)
+					require.True(t, ses.isCached("cached-sql"))
+				} else {
+					require.Equal(t, 1, op.rollbackCalls)
+					require.Equal(t, []uint64{0, 1}, op.wp.stack)
+					require.False(t, ses.GetTxnHandler().InActiveTxn())
+					require.Zero(t, resp.GetStatus()&SERVER_STATUS_IN_TRANS)
+					require.False(t, ses.isCached("cached-sql"))
+				}
+			})
+		}
+	}
+}
+
 // Test-only factories derive their cases from the shared failure owner.
 var errCodeRollbackWholeTxn = func() map[uint16]bool {
 	ret := make(map[uint16]bool)
@@ -255,10 +395,6 @@ func newErrorRollbackWholeTxn(code uint16) error {
 		return moerr.NewDeadlockCheckBusyNoCtx()
 	case moerr.ErrLockConflict:
 		return moerr.NewLockConflictNoCtx()
-	case moerr.ErrRemoteLockWaitTimeout:
-		return moerr.NewRemoteLockWaitTimeoutNoCtx()
-	case moerr.ErrLockWaitTimeout:
-		return moerr.NewLockWaitTimeoutNoCtx()
 	case moerr.ErrTxnUnknown:
 		return moerr.NewTxnUnknown(context.Background(), "test")
 	case moerr.ErrBackendClosed:

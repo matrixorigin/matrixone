@@ -36,7 +36,6 @@ func builtInIsLegacyTemporaryTable(
 	result vector.FunctionResultWrapper,
 	proc *process.Process,
 	length int,
-	selectList *FunctionSelectList,
 ) error {
 	relKinds := vector.GenerateFunctionStrParameter(parameters[0])
 	relNames := vector.GenerateFunctionStrParameter(parameters[1])
@@ -46,13 +45,6 @@ func builtInIsLegacyTemporaryTable(
 	results := vector.MustFunctionResult[bool](result)
 
 	for row := uint64(0); row < uint64(length); row++ {
-		if selectList != nil && !selectList.ShouldEvalAllRow() && selectList.Contains(row) {
-			if err := results.Append(false, true); err != nil {
-				return err
-			}
-			continue
-		}
-
 		relKind, nullKind := relKinds.GetStrValue(row)
 		relName, nullName := relNames.GetStrValue(row)
 		database, nullDatabase := databases.GetStrValue(row)
@@ -129,6 +121,14 @@ func isLegacyTemporaryTable(ctx context.Context, relKind, relName, database, cre
 		}
 	}
 	return temporaryStatementMatches
+}
+
+// IsLegacyTemporaryTable exposes the durable compatibility classifier to
+// relation-resolution code. Callers must pass the catalog relkind, physical
+// name, database, original CREATE SQL, and serialized SchemaExtra unchanged;
+// malformed rename metadata intentionally fails open as a permanent object.
+func IsLegacyTemporaryTable(ctx context.Context, relKind, relName, database, createSQL, extraInfo string) bool {
+	return isLegacyTemporaryTable(ctx, relKind, relName, database, createSQL, extraInfo)
 }
 
 func createTableNamesRelation(createTable *tree.CreateTable, name, database string) bool {

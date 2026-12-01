@@ -19,10 +19,10 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
-	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
@@ -78,7 +78,7 @@ func TestBackupDataSinkerCleanupAfterWriteError(t *testing.T) {
 		mpool.DeleteMPool(mp)
 	}()
 
-	data := ckputil.NewObjectListBatch()
+	data := ckputil.NewObjectListBatch(mp)
 	defer data.Clean(mp)
 	stats := objectio.NewObjectStats()
 	require.NoError(t, objectio.SetObjectStatsObjectName(stats, objectio.MockObjectName()))
@@ -114,6 +114,44 @@ func (fs *failingReadFileService) Read(ctx context.Context, vector *fileservice.
 		return errors.New("checkpoint data read failure")
 	}
 	return fs.FileService.Read(ctx, vector)
+}
+
+func TestBackupShrinksReadOnlyTombstones(t *testing.T) {
+	source := newBackupTombstoneTestBatch(t, types.T_int64, nil)
+	defer source.Clean(common.DebugAllocator)
+	var target, other types.Blockid
+	other[0] = 1
+	remaining := types.NewRowid(&other, 2)
+	require.NoError(t, vector.SetFixedAtWithTypeCheck(source.Vecs[0], 2, remaining))
+
+	loaded, err := source.Window(0, source.RowCount())
+	require.NoError(t, err)
+	defer loaded.Clean(common.DebugAllocator)
+	stats := objectio.NewObjectStats()
+	require.NoError(t, objectio.SetObjectStatsBlkCnt(stats, 1))
+	tombstone := &objData{stats: stats, appendable: true, data: []*batch.Batch{loaded}}
+	scan := func(visit func(*objData) (bool, error)) error {
+		_, err := visit(tombstone)
+		return err
+	}
+
+	for _, shrink := range []bool{false, true} {
+		mask := objectio.GetNoReuseBitmap()
+		err := GetTombstonesByBlockId(&target, &mask, scan, shrink)
+		rows := mask.ToI64Array(nil)
+		mask.Release()
+		require.NoError(t, err)
+		require.Equal(t, []int64{0, 1}, rows)
+		if !shrink {
+			require.True(t, loaded.Vecs[0].IsReadOnly())
+			require.Equal(t, 3, loaded.RowCount())
+		}
+	}
+	require.Equal(t, 1, loaded.RowCount())
+	require.Equal(t, remaining, vector.GetFixedAtWithTypeCheck[types.Rowid](loaded.Vecs[0], 0))
+	require.Equal(t, int64(3), vector.GetFixedAtWithTypeCheck[int64](loaded.Vecs[1], 0))
+	require.Equal(t, types.NewRowid(&target, 0), vector.GetFixedAtWithTypeCheck[types.Rowid](source.Vecs[0], 0))
+	require.Equal(t, int64(1), vector.GetFixedAtWithTypeCheck[int64](source.Vecs[1], 0))
 }
 
 func TestCanonicalizeBackupTombstone(t *testing.T) {
@@ -179,10 +217,10 @@ func TestCanonicalizeBackupTombstone(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			input := test.newBatch()
 			defer input.Clean(common.DebugAllocator)
-			visibleRows, err := visibleAppendableRows(
-				context.Background(), input, test.layout, &test.cutoff)
-			require.NoError(t, err)
-			input.Shrink(visibleRows, false)
+			visible := newVisibleRows(t)
+			require.NoError(t, visibleAppendableRows(
+				context.Background(), input, test.layout, &test.cutoff, visible))
+			require.NoError(t, input.ShrinkByMask(visible, false, 0, common.DebugAllocator))
 			result, err := canonicalizeBackupTombstone(context.Background(), input, test.layout)
 			require.NoError(t, err)
 			defer result.Clean(common.DebugAllocator)
@@ -210,16 +248,17 @@ func TestVisibleAppendableRowsBroadcastsConstantCommitTS(t *testing.T) {
 	require.NoError(t, err)
 	defer input.Clean(common.DebugAllocator)
 
-	visibleRows, err := visibleAppendableRows(
+	visible := newVisibleRows(t)
+	require.NoError(t, visibleAppendableRows(
 		context.Background(),
 		input,
 		backupTombstoneLayout(2, objectio.InvalidSpecialColumnPosition, objectio.InvalidSpecialColumnPosition),
 		ptrTo(types.BuildTS(15, 0)),
-	)
-	require.NoError(t, err)
-	require.Equal(t, []int64{0, 1, 2}, visibleRows)
+		visible,
+	))
+	require.Equal(t, []uint64{0, 1, 2}, visible.ToArray())
 
-	input.Shrink(visibleRows, false)
+	require.NoError(t, input.ShrinkByMask(visible, false, 0, common.DebugAllocator))
 	result, err := canonicalizeBackupTombstone(
 		context.Background(),
 		input,
@@ -266,14 +305,14 @@ func TestBackupTombstoneValidationRejectsMalformedColumns(t *testing.T) {
 			name:   "null commit timestamp",
 			layout: backupTombstoneLayout(2, objectio.InvalidSpecialColumnPosition, 3),
 			mutate: func(bat *batch.Batch) {
-				nulls.Add(bat.Vecs[2].GetNulls(), 1)
+				bat.Vecs[2].GetNulls().Add(1)
 			},
 		},
 		{
 			name:   "null abort flag",
 			layout: backupTombstoneLayout(2, objectio.InvalidSpecialColumnPosition, 3),
 			mutate: func(bat *batch.Batch) {
-				nulls.Add(bat.Vecs[3].GetNulls(), 1)
+				bat.Vecs[3].GetNulls().Add(1)
 			},
 		},
 	}
@@ -286,8 +325,7 @@ func TestBackupTombstoneValidationRejectsMalformedColumns(t *testing.T) {
 				test.mutate(input)
 			}
 
-			_, err := visibleAppendableRows(context.Background(), input, test.layout, nil)
-			require.Error(t, err)
+			require.Error(t, visibleAppendableRows(context.Background(), input, test.layout, nil, newVisibleRows(t)))
 		})
 	}
 }
@@ -299,10 +337,10 @@ func TestBackupTombstoneWriterPreservesHiddenCommitTS(t *testing.T) {
 	input := newBackupTombstoneTestBatch(t, types.T_int64, []types.T{types.T_Rowid, types.T_TS, types.T_bool})
 	defer input.Clean(common.DebugAllocator)
 	layout := backupTombstoneLayout(3, 2, 4)
-	visibleRows, err := visibleAppendableRows(ctx, input, layout, ptrTo(types.BuildTS(15, 0)))
-	require.NoError(t, err)
-	require.Equal(t, []int64{0}, visibleRows)
-	input.Shrink(visibleRows, false)
+	visible := newVisibleRows(t)
+	require.NoError(t, visibleAppendableRows(ctx, input, layout, ptrTo(types.BuildTS(15, 0)), visible))
+	require.Equal(t, []uint64{0}, visible.ToArray())
+	require.NoError(t, input.ShrinkByMask(visible, false, 0, common.DebugAllocator))
 
 	output, err := canonicalizeBackupTombstone(ctx, input, layout)
 	require.NoError(t, err)
@@ -577,10 +615,10 @@ func newBackupTombstoneTestBatch(t *testing.T, pkType types.T, trailingTypes []t
 	t.Helper()
 
 	bat := batch.NewWithSize(len(objectio.TombstoneSeqnums_CN_Created) + len(trailingTypes))
-	bat.Vecs[0] = vector.NewVec(types.T_Rowid.ToType())
-	bat.Vecs[1] = vector.NewVec(pkType.ToType())
+	bat.Vecs[0] = vector.NewVec(types.T_Rowid.ToType(), common.DebugAllocator)
+	bat.Vecs[1] = vector.NewVec(pkType.ToType(), common.DebugAllocator)
 	for pos, typ := range trailingTypes {
-		bat.Vecs[len(objectio.TombstoneSeqnums_CN_Created)+pos] = vector.NewVec(typ.ToType())
+		bat.Vecs[len(objectio.TombstoneSeqnums_CN_Created)+pos] = vector.NewVec(typ.ToType(), common.DebugAllocator)
 	}
 
 	var deletedBlock, physicalBlock types.Blockid
@@ -630,4 +668,28 @@ func backupTombstoneLayout(commit, physical, abort uint16) objectio.SpecialColum
 
 func ptrTo[T any](value T) *T {
 	return &value
+}
+
+func newVisibleRows(t *testing.T) *bitmap.Bitmap {
+	visible := new(bitmap.Bitmap)
+	visible.Init(common.DebugAllocator)
+	t.Cleanup(visible.Free)
+	return visible
+}
+
+func TestRemoveRowRange(t *testing.T) {
+	bat := batch.NewWithSize(1)
+	bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), common.DebugAllocator)
+	defer bat.Clean(common.DebugAllocator)
+	for i := range 70 {
+		require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(i), false, common.DebugAllocator))
+	}
+	bat.SetRowCount(70)
+	// The range crosses a word boundary.
+	require.NoError(t, removeRowRange(bat, 60, 66))
+	require.Equal(t, 64, bat.RowCount())
+	values := vector.MustFixedColNoTypeCheck[int64](bat.Vecs[0])
+	require.Equal(t, int64(59), values[59])
+	require.Equal(t, int64(66), values[60])
+	require.Equal(t, int64(69), values[63])
 }

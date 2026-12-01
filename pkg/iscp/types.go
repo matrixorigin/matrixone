@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	iscpmeta "github.com/matrixorigin/matrixone/pkg/iscp/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -44,12 +45,12 @@ const (
 )
 
 const (
-	ISCPJobState_Invalid int8 = iota
-	ISCPJobState_Pending
-	ISCPJobState_Running
-	ISCPJobState_Completed
-	ISCPJobState_Error
-	ISCPJobState_Canceled
+	ISCPJobState_Invalid   = iscpmeta.StateInvalid
+	ISCPJobState_Pending   = iscpmeta.StatePending
+	ISCPJobState_Running   = iscpmeta.StateRunning
+	ISCPJobState_Completed = iscpmeta.StateCompleted
+	ISCPJobState_Error     = iscpmeta.StateError
+	ISCPJobState_Canceled  = iscpmeta.StateCanceled
 )
 
 type DataRetriever interface {
@@ -94,12 +95,15 @@ type DataRetriever interface {
 type IterationContext struct {
 	accountID uint32
 	tableID   uint64
-	jobNames  []string
-	jobIDs    []uint64
-	lsn       []uint64
-	stages    []int8
-	fromTS    types.TS
-	toTS      types.TS
+	// indexJob keeps index reads separate from ordinary consumer reads.
+	indexJob bool
+	budget   iterationRowBudget
+	jobNames []string
+	jobIDs   []uint64
+	lsn      []uint64
+	stages   []int8
+	fromTS   types.TS
+	toTS     types.TS
 }
 
 type ISCPData struct {
@@ -112,14 +116,14 @@ type ISCPData struct {
 }
 
 const (
-	JobStage_Init int8 = iota
-	JobStage_Running
+	JobStage_Init    = iscpmeta.StageInit
+	JobStage_Running = iscpmeta.StageRunning
 )
 
-// atomicInitLifecycleVersion marks job generations handled with the invariant
-// that InitSQL effects and the Init -> Running status transition share one
-// transaction. An absent/zero value means that invariant cannot be proven after
-// a restart; this includes legacy rows and fresh jobs not yet handled durably.
+// atomicInitLifecycleVersion marks generations whose InitSQL effects and
+// Init -> Running transition share one transaction. Persist it at registration,
+// before an executor can recover the fresh row. An absent/zero value cannot
+// establish that guarantee for an existing Init row.
 const atomicInitLifecycleVersion uint64 = 1
 
 type JobStatus struct {
@@ -135,20 +139,11 @@ type JobStatus struct {
 	ErrorMsg         string
 }
 
-type InitWatermark struct {
-	AccountID uint32
-	TableID   uint64
-	JobName   string
-	JobID     uint64
-	Watermark types.TS
-}
-
 // Intra-System Change Propagation Task Executor
 // iscp executor manages iterations, updates watermarks, and updates the iscp table.
 type ISCPTaskExecutor struct {
 	tables      *btree.BTreeG[*TableEntry]
 	tableMu     sync.RWMutex
-	packer      *types.Packer
 	mp          *mpool.MPool
 	cnUUID      string
 	txnEngine   engine.Engine
@@ -199,9 +194,8 @@ type JobFence struct {
 }
 
 type RunningJobConsumer struct {
-	key    JobRuntimeKey
-	jobID  uint64
-	iterID uint64
+	key   JobRuntimeKey
+	jobID uint64
 
 	cancel          context.CancelFunc
 	cancelRetriever func(error)
@@ -221,8 +215,8 @@ type JobEntry struct {
 	stage              int8
 	dropAt             types.Timestamp
 	currentLSN         uint64
-	// isIndexJob marks a ConsumerType_IndexSync job, whose watermark is flushed
-	// on IndexFlushWatermarkInterval rather than the general threshold.
+	// isIndexJob marks a ConsumerType_IndexSync job. It selects its own
+	// range, may share an in-step read, and uses IndexFlushWatermarkInterval.
 	isIndexJob bool
 }
 
@@ -263,6 +257,9 @@ type Schedule struct {
 type TriggerSpec struct {
 	JobType uint16
 	Schedule
+	// TargetRows opts this independent iteration into a soft source-change
+	// row budget. Zero preserves the historical full-range behavior.
+	TargetRows int
 }
 
 type ConsumerInfo struct {
@@ -315,7 +312,7 @@ const (
 
 type RowIterator interface {
 	Next() bool
-	Row(ctx context.Context, row []any, repr ValueRepr) error
+	Row(ctx context.Context, row []any) error
 	Close()
 }
 
@@ -407,22 +404,6 @@ func (bat *AtomicBatch) GetRowIterator() RowIterator {
 	}
 }
 
-//func (bat *AtomicBatch) DebugString(tableDef *plan.TableDef, isDelete bool) string {
-//	ctx := context.Background()
-//	keys := make([]string, 0, bat.Rows.Len())
-//	iter := bat.Rows.Iter()
-//	defer iter.Release()
-//	for iter.Next() {
-//		row := iter.Item()
-//		s, err := getRowPkAndTsFromBat(ctx, row.Src, tableDef, isDelete, row.Offset)
-//		if err != nil {
-//			return ""
-//		}
-//		keys = append(keys, s)
-//	}
-//	return fmt.Sprintf("count=%d, key=%v", bat.Rows.Len(), keys)
-//}
-
 var _ RowIterator = new(atomicBatchRowIter)
 
 type atomicBatchRowIter struct {
@@ -437,14 +418,13 @@ func (iter *atomicBatchRowIter) Next() bool {
 	return iter.iter.Next()
 }
 
-func (iter *atomicBatchRowIter) Row(ctx context.Context, row []any, repr ValueRepr) error {
+func (iter *atomicBatchRowIter) Row(ctx context.Context, row []any) error {
 	batchRow := iter.iter.Item()
 	return extractRowFromEveryVector(
 		ctx,
 		batchRow.Src,
 		batchRow.Offset,
 		row,
-		repr,
 	)
 }
 

@@ -223,22 +223,24 @@ func callSkipLocked(
 			continue
 		}
 
-		accepted := make([]int64, 0, input.RowCount())
+		accepted := &lockOp.ctr.accepted
+		if err := accepted.InitWithSize(int64(input.RowCount()), proc.Mp()); err != nil {
+			return result, err
+		}
 		for rowIdx := 0; rowIdx < input.RowCount(); rowIdx++ {
 			if err := proc.Ctx.Err(); err != nil {
 				return result, err
 			}
-			window, err := input.Window(rowIdx, rowIdx+1)
-			if err != nil {
-				return result, err
-			}
-			candidate, err := window.Dup(proc.Mp())
-			window.Clean(nil)
+			// The window is a read-only reference to the row; performLock only
+			// reads it.
+			candidate, err := input.Window(rowIdx, rowIdx+1)
 			if err != nil {
 				return result, err
 			}
 			err = performLock(candidate, proc, lockOp, analyzer, -1)
-			candidate.Clean(proc.Mp())
+			candidate.FreeWindow()
+			// A candidate's refreshed timestamps are not published.
+			clear(lockOp.ctr.refresh.replaced)
 			if err == lockservice.ErrLockConflict {
 				if lockOp.ctr.retryError != nil {
 					// A completed target can have advanced the snapshot or detected a
@@ -260,16 +262,19 @@ func callSkipLocked(
 				result.Batch = nil
 				return result, lockOp.ctr.retryError
 			}
-			accepted = append(accepted, int64(rowIdx))
+			accepted.Add(uint64(rowIdx))
 		}
 
 		output, err := input.Dup(proc.Mp())
 		if err != nil {
 			return result, err
 		}
-		output.Shrink(accepted, false)
+		if err := output.ShrinkByMask(accepted, false, 0, proc.Mp()); err != nil {
+			output.Clean(proc.Mp())
+			return result, err
+		}
 		result.Batch = output
-		if len(accepted) == 0 && !input.Last() && result.Status != vm.ExecStop {
+		if accepted.IsEmpty() && !input.Last() && result.Status != vm.ExecStop {
 			output.Clean(proc.Mp())
 			// An all-skipped batch must not look like EOF to LIMIT or any other
 			// downstream operator. Pull another candidate batch instead.
@@ -312,8 +317,11 @@ func callNonBlocking(
 		if !result.Batch.IsEmpty() {
 			lockOp.ctr.lockCount += int64(result.Batch.RowCount())
 			if err := performLock(result.Batch, proc, lockOp, analyzer, -1); err != nil {
+				clear(lockOp.ctr.refresh.replaced)
 				return result, err
 			}
+			// Publish refreshed timestamp columns through the operator's view.
+			result.Batch = lockOp.ctr.refresh.publish(result.Batch)
 		}
 
 		if lockOp.ctr.retryError == nil {
@@ -335,18 +343,7 @@ func mergeableLockTargets(left, right lockTarget) bool {
 		left.refreshTimestampIndexInBatch == right.refreshTimestampIndexInBatch
 }
 
-// getHasNewVersionInRangeFunc returns the configured checker when one is
-// supplied, and otherwise uses the normal lock checker. The callback is
-// optional for lock operators created by the planner; merged targets must not
-// dereference a nil callback while checking each target's relation.
-func (lockOp *LockOp) getHasNewVersionInRangeFunc() hasNewVersionInRangeFunc {
-	if lockOp.ctr.hasNewVersionInRange != nil {
-		return lockOp.ctr.hasNewVersionInRange
-	}
-	return hasNewVersionInRange
-}
-
-func (lockOp *LockOp) hasNewVersionInRangeForTargets(group []int) hasNewVersionInRangeFunc {
+func (lockOp *LockOp) hasNewVersionInRangeForTargets(group []int, observation *resource.LockReadObservation) hasNewVersionInRangeFunc {
 	return func(
 		proc *process.Process,
 		_ engine.Relation,
@@ -359,10 +356,10 @@ func (lockOp *LockOp) hasNewVersionInRangeForTargets(group []int) hasNewVersionI
 		from timestamp.Timestamp,
 		to timestamp.Timestamp,
 	) (bool, error) {
-		hasNewVersionInRange := lockOp.getHasNewVersionInRangeFunc()
+		opts := LockOptions{hasNewVersionInRangeFunc: lockOp.ctr.hasNewVersionInRange, lockRead: observation}
 		for _, groupIdx := range group {
 			groupTarget := lockOp.targets[groupIdx]
-			changed, err := hasNewVersionInRange(
+			changed, err := opts.checkPKVersions(
 				proc,
 				lockOp.ctr.relations[groupIdx],
 				analyzer,
@@ -386,7 +383,7 @@ func (lockOp *LockOp) hasNewVersionInRangeForTargets(group []int) hasNewVersionI
 func getVec(proc *process.Process, vec *vector.Vector) (*vector.Vector, error) {
 	if vec.HasNull() {
 		nulls := vec.GetNulls()
-		newVec := vector.NewOffHeapVecWithType(*vec.GetType())
+		newVec := vector.NewVec(*vec.GetType(), proc.Mp())
 		for i := 0; i < vec.Length(); i++ {
 			if !nulls.Contains(uint64(i)) {
 				if err := vector.AppendBytes(newVec, nil, true, proc.Mp()); err != nil {
@@ -494,9 +491,13 @@ func performLock(
 		// order. Use one full-domain range lock for the group. This keeps the
 		// operator streaming and bounds memory independently of input size.
 		lockTable := target.lockTable || len(group) > 1
-		hasNewVersionInRangeFunc := lockOp.getHasNewVersionInRangeFunc()
+		var observation *resource.LockReadObservation
+		hasNewVersionInRangeFunc := lockOp.ctr.hasNewVersionInRange
 		if len(group) > 1 {
-			hasNewVersionInRangeFunc = lockOp.hasNewVersionInRangeForTargets(group)
+			if resource.LockReadRootFromContext(proc.Ctx) != nil {
+				observation = &resource.LockReadObservation{}
+			}
+			hasNewVersionInRangeFunc = lockOp.hasNewVersionInRangeForTargets(group, observation)
 		}
 		// Keep the planner target row-scoped. fetchRows bounds an oversized batch,
 		// and lockservice additionally bounds the actual keys retained across calls
@@ -514,6 +515,7 @@ func performLock(
 			target.primaryColumnType,
 			target.partitionColumnIndexInBatch,
 			DefaultLockOptions(lockOp.ctr.parker).
+				withLockRead(observation).
 				WithLockMode(target.mode).
 				WithFetchLockRowsFunc(fetchRows).
 				WithMaxBytesPerLock(int(proc.GetLockService().GetConfig().MaxLockRowCount)).
@@ -550,15 +552,29 @@ func performLock(
 		// refreshTS is last commit ts + 1, because we need see the committed data.
 		// A definition change must rebuild the plan instead; forwarding only the
 		// refreshed row timestamp would keep the stale physical table ID.
+		// The refreshed column is the operator's own vector: a copy of the
+		// child's column with the timestamps appended, published through
+		// lockOp.ctr.refresh in place of the child's vector, which is never
+		// modified.
 		if !defChanged && proc.Base.TxnClient.RefreshExpressionEnabled() &&
 			target.refreshTimestampIndexInBatch != -1 {
 			priVec := bat.GetVector(target.primaryColumnIndexInBatch)
-			vec := bat.GetVector(target.refreshTimestampIndexInBatch)
+			src := bat.GetVector(target.refreshTimestampIndexInBatch)
+			dst := lockOp.ctr.refresh.vector(target.refreshTimestampIndexInBatch, *src.GetType(), proc.Mp())
+			if err := dst.UnionBatch(src, 0, src.Length(), nil, proc.Mp()); err != nil {
+				return err
+			}
 			ts := types.BuildTS(refreshTS.PhysicalTime, refreshTS.LogicalTime)
 			n := priVec.Length()
 			for i := 0; i < n; i++ {
-				vector.AppendFixed(vec, ts, false, proc.Mp())
+				if err := vector.AppendFixed(dst, ts, false, proc.Mp()); err != nil {
+					return err
+				}
 			}
+			if lockOp.ctr.refresh.replaced == nil {
+				lockOp.ctr.refresh.replaced = make(map[int32]*vector.Vector)
+			}
+			lockOp.ctr.refresh.replaced[target.refreshTimestampIndexInBatch] = dst
 			continue
 		}
 
@@ -745,7 +761,18 @@ func LockRows(
 	sharding lock.Sharding,
 	group uint32,
 ) error {
-	return lockRows(eng, proc, rel, tableID, bat, idx, pkType, lockMode, sharding, group, true)
+	return lockRows(eng, proc, rel, tableID, bat, idx, pkType, true, LockOptions{mode: lockMode, sharding: sharding, group: group})
+}
+
+// LockSharedRowsWithoutWidening protects the supplied keys until transaction
+// end. A covering lock already held by the transaction is sufficient.
+func LockSharedRowsWithoutWidening(
+	eng engine.Engine, proc *process.Process, rel engine.Relation, tableID uint64,
+	bat *batch.Batch, idx int32, pkType types.Type, group uint32,
+) error {
+	return lockRows(eng, proc, rel, tableID, bat, idx, pkType, true, LockOptions{
+		mode: lock.LockMode_Shared, group: group, reuseOwnedRange: true,
+	})
 }
 
 // LockRowsWithWaitPolicy uses the existing row-lock path with a request-local policy.
@@ -754,7 +781,7 @@ func LockRowsWithWaitPolicy(
 	bat *batch.Batch, idx int32, pkType types.Type, mode lock.LockMode,
 	sharding lock.Sharding, group uint32, policy lock.WaitPolicy,
 ) error {
-	return lockRows(eng, proc, rel, tableID, bat, idx, pkType, mode, sharding, group, true, policy)
+	return lockRows(eng, proc, rel, tableID, bat, idx, pkType, true, LockOptions{mode: mode, sharding: sharding, group: group, waitPolicy: &policy})
 }
 
 // LockRowsForSnapshotRefresh admits caller-supplied rows before their values
@@ -773,7 +800,7 @@ func LockRowsForSnapshotRefresh(
 	sharding lock.Sharding,
 	group uint32,
 ) error {
-	return lockRows(eng, proc, rel, tableID, bat, idx, pkType, lockMode, sharding, group, false)
+	return lockRows(eng, proc, rel, tableID, bat, idx, pkType, false, LockOptions{mode: lockMode, sharding: sharding, group: group})
 }
 
 func lockRows(
@@ -784,11 +811,8 @@ func lockRows(
 	bat *batch.Batch,
 	idx int32,
 	pkType types.Type,
-	lockMode lock.LockMode,
-	sharding lock.Sharding,
-	group uint32,
 	retryOnRefresh bool,
-	waitPolicy ...lock.WaitPolicy,
+	opts LockOptions,
 ) error {
 	txnOp := proc.GetTxnOperator()
 	if !txnOp.Txn().IsPessimistic() {
@@ -819,15 +843,8 @@ func lockRows(
 		})
 	}()
 
-	opts := DefaultLockOptions(parker).
-		WithLockTable(false, false).
-		WithLockSharding(sharding).
-		WithLockMode(lockMode).
-		WithLockGroup(group).
-		WithFetchLockRowsFunc(GetFetchRowsFunc(pkType))
-	if len(waitPolicy) > 0 {
-		opts.waitPolicy = &waitPolicy[0]
-	}
+	opts.parker = parker
+	opts.fetchFunc = GetFetchRowsFunc(pkType)
 	_, defChanged, refreshTS, err := doLock(
 		proc.Ctx,
 		eng,
@@ -912,7 +929,7 @@ func doLock(
 	}
 	exactMutation := exactMutationRows(ctx)
 	if exactMutation && opts.lockTable {
-		return false, false, timestamp.Timestamp{}, moerr.NewLockNeedUpgradeNoCtx()
+		return false, false, timestamp.Timestamp{}, moerr.NewInvalidStateNoCtx("exact row mutation cannot acquire a table lock")
 	}
 	fetchFunc := opts.fetchFunc
 	if fetchFunc == nil {
@@ -957,7 +974,8 @@ func doLock(
 		Policy:          proc.GetWaitPolicy(),
 		Mode:            opts.mode,
 		WriterFair:      isWriterFairLockRequest(ctx),
-		KeepRows:        opts.admissionOnly || exactMutation,
+		KeepRows:        opts.admissionOnly || exactMutation || opts.reuseOwnedRange,
+		ReuseOwnedRange: opts.reuseOwnedRange,
 		TableDefChanged: opts.changeDef,
 		Sharding:        opts.sharding,
 		Group:           opts.group,
@@ -1029,19 +1047,27 @@ func doLock(
 		}
 	}
 
+	// Both pre-pipeline locks and LockOp converge here. A grouped LockOp
+	// supplies its observation so the per-target PK checks share this owner.
+	if root := resource.LockReadRootFromContext(ctx); root != nil {
+		if opts.lockRead == nil {
+			opts.lockRead = &resource.LockReadObservation{}
+		}
+		defer root.MergeLockRead(opts.lockRead)
+	}
+	lockCtx := resource.ContextWithLockReadAcquisition(ctx, opts.lockRead)
+	acquisitionStart := opts.lockRead.Start()
 	result, err := lockWithRetry(
-		ctx,
+		lockCtx,
 		lockService,
 		table,
 		rows,
 		txn.ID,
 		options,
 		txnOp,
-		fetchFunc,
-		vec,
-		opts,
-		pkType,
 	)
+	opts.lockRead.Finish(lockCtx, resource.LockReadAcquisition, acquisitionStart, err)
+	opts.lockRead.ObserveAcquisitionConflict(result.HasConflict, err)
 	if err != nil {
 		if fastFail {
 			if result.LockedOn.Valid {
@@ -1110,7 +1136,7 @@ func doLock(
 		}
 
 		start = time.Now()
-		newSnapshotTS, err := txnClient.WaitLogTailAppliedAt(ctx, lockedTS)
+		newSnapshotTS, err := waitLockReadLogtail(ctx, txnClient, lockedTS, opts.lockRead)
 		if err != nil {
 			return false, false, timestamp.Timestamp{}, err
 		}
@@ -1137,7 +1163,7 @@ func doLock(
 				moerr.NewTxnWWConflict(ctx, tableID, "table snapshot is stale")
 		}
 		start = time.Now()
-		newSnapshotTS, err := txnClient.WaitLogTailAppliedAt(ctx, lockedTS)
+		newSnapshotTS, err := waitLockReadLogtail(ctx, txnClient, lockedTS, opts.lockRead)
 		if err != nil {
 			return false, false, timestamp.Timestamp{}, err
 		}
@@ -1155,18 +1181,13 @@ func doLock(
 		txnOp.Txn().IsRCIsolation() {
 
 		start = time.Now()
-		newSnapshotTS, err := txnClient.WaitLogTailAppliedAt(ctx, lockedTS)
+		newSnapshotTS, err := waitLockReadLogtail(ctx, txnClient, lockedTS, opts.lockRead)
 		if err != nil {
 			return false, false, timestamp.Timestamp{}, err
 		}
 		analyzeLockWaitTime(analyzer, start)
 
-		fn := opts.hasNewVersionInRangeFunc
-		if fn == nil {
-			fn = hasNewVersionInRange
-		}
-
-		changed, err := fn(proc, rel, analyzer, tableID, eng, bat, idx, partitionIdx, snapshotTS, newSnapshotTS)
+		changed, err := opts.checkPKVersions(proc, rel, analyzer, tableID, eng, bat, idx, partitionIdx, snapshotTS, newSnapshotTS)
 		if err != nil {
 			return false, false, timestamp.Timestamp{}, err
 		}
@@ -1213,18 +1234,13 @@ func doLock(
 
 	if needsExtraCheck && snapshotTS.LessEq(lockedTS) && txnOp.Txn().IsRCIsolation() {
 		start = time.Now()
-		newSnapshotTS, err := txnClient.WaitLogTailAppliedAt(ctx, lockedTS)
+		newSnapshotTS, err := waitLockReadLogtail(ctx, txnClient, lockedTS, opts.lockRead)
 		if err != nil {
 			return false, false, timestamp.Timestamp{}, err
 		}
 		analyzeLockWaitTime(analyzer, start)
 
-		fn := opts.hasNewVersionInRangeFunc
-		if fn == nil {
-			fn = hasNewVersionInRange
-		}
-
-		changed, err := fn(proc, rel, analyzer, tableID, eng, bat, idx, partitionIdx, snapshotTS, newSnapshotTS)
+		changed, err := opts.checkPKVersions(proc, rel, analyzer, tableID, eng, bat, idx, partitionIdx, snapshotTS, newSnapshotTS)
 		if err != nil {
 			return false, false, timestamp.Timestamp{}, err
 		}
@@ -1254,18 +1270,13 @@ func doLock(
 
 	// HasConflict=true, HasPrevCommit=true, RC isolation - check hasNewVersionInRange
 	start = time.Now()
-	newSnapshotTS, err := txnClient.WaitLogTailAppliedAt(ctx, lockedTS)
+	newSnapshotTS, err := waitLockReadLogtail(ctx, txnClient, lockedTS, opts.lockRead)
 	if err != nil {
 		return false, false, timestamp.Timestamp{}, err
 	}
 	analyzeLockWaitTime(analyzer, start)
 
-	fn := opts.hasNewVersionInRangeFunc
-	if fn == nil {
-		fn = hasNewVersionInRange
-	}
-
-	changed, err := fn(proc, rel, analyzer, tableID, eng, bat, idx, partitionIdx, snapshotTS, newSnapshotTS)
+	changed, err := opts.checkPKVersions(proc, rel, analyzer, tableID, eng, bat, idx, partitionIdx, snapshotTS, newSnapshotTS)
 	if err != nil {
 		return false, false, timestamp.Timestamp{}, err
 	}
@@ -1435,103 +1446,25 @@ func lockWithRetry(
 	txnID []byte,
 	options lock.LockOptions,
 	txnOp client.TxnOperator,
-	fetchFunc FetchLockRowsFunc,
-	vec *vector.Vector,
-	opts LockOptions,
-	pkType types.Type,
 ) (lock.Result, error) {
-	if opts.noWait || opts.skipLocked {
-		return LockWithMayUpgrade(
-			ctx,
-			lockService,
-			tableID,
-			rows,
-			txnID,
-			options,
-			fetchFunc,
-			vec,
-			opts,
-			pkType,
-		)
-	}
 	var result lock.Result
 	var err error
-	retryState := lockRetryState{}
-
+	var retryState lockRetryState
 	for {
 		options, err = refreshLockWaitOptions(options)
 		if err != nil {
 			return result, err
 		}
-		// A retryable bind/backend error can be returned by the table-level attempt
-		// after the row-level request already reported NeedUpgrade. Keep every
-		// attempt in one upgrade-aware state machine so retries cannot drift back to
-		// raw row locking and surface NeedUpgrade to the caller.
-		result, err = LockWithMayUpgrade(
-			ctx,
-			lockService,
-			tableID,
-			rows,
-			txnID,
-			options,
-			fetchFunc,
-			vec,
-			opts,
-			pkType,
-		)
+		// The lock owner decides how to represent these keys. Retrying a
+		// routing failure must preserve the request's scope.
+		result, err = lockService.Lock(ctx, tableID, rows, txnID, options)
+		if options.NoWait {
+			return result, err
+		}
 		if !canRetryLock(ctx, tableID, txnOp, err, &retryState) {
 			return result, getLockRetryExitError(ctx, err)
 		}
 	}
-}
-
-func LockWithMayUpgrade(
-	ctx context.Context,
-	lockService lockservice.LockService,
-	tableID uint64,
-	rows [][]byte,
-	txnID []byte,
-	options lock.LockOptions,
-	fetchFunc FetchLockRowsFunc,
-	vec *vector.Vector,
-	opts LockOptions,
-	pkType types.Type,
-) (lock.Result, error) {
-	var err error
-	options, err = refreshLockWaitOptions(options)
-	if err != nil {
-		return lock.Result{}, err
-	}
-	result, err := lockService.Lock(ctx, tableID, rows, txnID, options)
-	if !moerr.IsMoErrCode(err, moerr.ErrLockNeedUpgrade) {
-		return result, err
-	}
-	if opts.noWait || opts.skipLocked || options.NoWait {
-		return result, err
-	}
-	if (opts.admissionOnly || exactMutationRows(ctx)) && !opts.lockTable {
-		// Catalog name admission must not widen to unrelated catalog rows.
-		return result, err
-	}
-
-	// if return ErrLockNeedUpgrade, manually upgrade the lock and retry
-	logutil.Infof("Trying to upgrade lock level due to too many row level locks for txn %s", txnID)
-	opts = opts.WithLockTable(true, false)
-	_, nrows, ng := fetchFunc(
-		vec,
-		opts.parker,
-		pkType,
-		opts.maxCountPerLock,
-		opts.lockTable,
-		opts.filter,
-		opts.filterCols,
-	)
-	options.Granularity = ng
-	options, err = refreshLockWaitOptions(options)
-	if err != nil {
-		return lock.Result{}, err
-	}
-	return lockService.Lock(ctx, tableID, nrows, txnID, options)
 }
 
 func canRetryLock(
@@ -2106,6 +2039,9 @@ func (lockOp *LockOp) AddLockTargetWithPartitionAndMode(
 
 func (lockOp *LockOp) Reset(proc *process.Process, pipelineFailed bool, err error) {
 	lockOp.cleanSkipLockedOutput(proc)
+	// The next run may use another process pool.
+	lockOp.ctr.accepted.Free()
+	clear(lockOp.ctr.refresh.replaced)
 	lockOp.resetParker()
 	lockOp.ctr.retryError = nil
 	lockOp.ctr.defChanged = false
@@ -2115,6 +2051,8 @@ func (lockOp *LockOp) Reset(proc *process.Process, pipelineFailed bool, err erro
 // Free free mem
 func (lockOp *LockOp) Free(proc *process.Process, pipelineFailed bool, err error) {
 	lockOp.cleanSkipLockedOutput(proc)
+	lockOp.ctr.accepted.Free()
+	lockOp.ctr.refresh.free()
 	lockOp.cleanParker()
 	lockOp.ctr.relations = nil
 }
@@ -2158,6 +2096,36 @@ func getRowsFilter(
 	}
 }
 
+func (opts LockOptions) withLockRead(observation *resource.LockReadObservation) LockOptions {
+	opts.lockRead = observation
+	return opts
+}
+
+func waitLockReadLogtail(ctx context.Context, txnClient client.TxnClient, target timestamp.Timestamp, observation *resource.LockReadObservation) (timestamp.Timestamp, error) {
+	start := observation.Start()
+	ts, err := txnClient.WaitLogTailAppliedAt(ctx, target)
+	observation.Finish(ctx, resource.LockReadLogtail, start, err)
+	return ts, err
+}
+
+func (opts LockOptions) checkPKVersions(
+	proc *process.Process,
+	rel engine.Relation,
+	analyzer process.Analyzer,
+	tableID uint64,
+	eng engine.Engine,
+	bat *batch.Batch,
+	idx int32,
+	partitionIdx int32,
+	from, to timestamp.Timestamp,
+) (bool, error) {
+	if opts.hasNewVersionInRangeFunc != nil {
+		return opts.hasNewVersionInRangeFunc(proc, rel, analyzer, tableID, eng, bat, idx, partitionIdx, from, to)
+	}
+
+	return hasNewVersionInRange(proc, rel, analyzer, tableID, eng, bat, idx, partitionIdx, from, to, opts.lockRead)
+}
+
 // [from, to].
 // 1. if has a mvcc record <= from, return false, means no changed
 // 2. otherwise return true, changed
@@ -2171,6 +2139,7 @@ func hasNewVersionInRange(
 	idx int32,
 	partitionIdx int32,
 	from, to timestamp.Timestamp,
+	observation *resource.LockReadObservation,
 ) (bool, error) {
 	if bat == nil {
 		return false, nil
@@ -2190,12 +2159,16 @@ func hasNewVersionInRange(
 
 	crs := analyzer.GetOpCounterSet()
 	newCtx := perfcounter.AttachS3RequestKey(proc.Ctx, crs)
+	newCtx = resource.ContextWithLockReadPK(newCtx, observation)
 
 	fromTS := types.BuildTS(from.PhysicalTime, from.LogicalTime)
 	toTS := types.BuildTS(to.PhysicalTime, to.LogicalTime)
 
 	changed, err := process.MeasureFilesystemWait(analyzer, func() (bool, error) {
-		return rel.PrimaryKeysMayBeModified(newCtx, fromTS, toTS, bat, idx, partitionIdx)
+		start := observation.Start()
+		changed, err := rel.PrimaryKeysMayBeModified(newCtx, fromTS, toTS, bat, idx, partitionIdx)
+		observation.Finish(newCtx, resource.LockReadPKCheck, start, err)
+		return changed, err
 	})
 
 	return changed, err
@@ -2255,5 +2228,8 @@ func lockTargetWithRows(
 	bat.Vecs[target.primaryColumnIndexInBatch] = vec
 	bat.SetRowCount(vec.Length())
 
-	return performLock(bat, proc, lockOp, lockOp.OpAnalyzer, idx)
+	err = performLock(bat, proc, lockOp, lockOp.OpAnalyzer, idx)
+	// lock rows are not a published batch.
+	clear(lockOp.ctr.refresh.replaced)
+	return err
 }

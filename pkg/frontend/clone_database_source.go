@@ -25,12 +25,15 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	pythonudf "github.com/matrixorigin/matrixone/pkg/udf/python"
 )
 
 type cloneDatabaseSource struct {
@@ -450,23 +453,14 @@ func collectCloneRoutineReferences(
 		return references, cloneRoutineDependenciesUninspectable, nil
 	}
 
-	parseBody := body
-	parseAsExpression := isFunction && !cloneSQLFunctionBodyIsQuery(body)
-	if parseAsExpression {
-		// SQL UDF metadata stores scalar bodies without a SELECT wrapper. Parse
-		// them as a projection so calls to another SQL UDF remain visible to the
-		// dependency graph without changing the stored definition.
-		parseBody = "select " + body
+	if isFunction {
+		body, _ = function.DecodeSQLUdfBody(body)
 	}
-	statements, err := parsers.ParseWithSQLMode(
-		ctx, dialect.MYSQL, parseBody, lowerCaseTableNames, sqlMode,
-	)
+	statements, parseAsExpression, err := parseCloneRoutineBody(ctx, body, sqlMode, lowerCaseTableNames, isFunction)
 	if err != nil {
 		if parseAsExpression {
-			// Existing scalar UDF clone support does not parse these bodies. Keep
-			// that compatibility behavior, but let the caller omit this
-			// uninspectable SQL routine whenever the clone already omits a
-			// relation.
+			// Preserve historical scalar metadata that cannot be parsed and
+			// let the caller omit it if the clone already omits a relation.
 			return references, cloneRoutineDependenciesUninspectable, nil
 		}
 		return references, cloneRoutineDependenciesUninspectable, err
@@ -505,27 +499,6 @@ func collectCloneRoutineReferences(
 		return references, cloneRoutineDependenciesUninspectable, nil
 	}
 	return references, cloneRoutineDependenciesInspected, nil
-}
-
-// filterCloneDatabaseRoutines keeps independent routine families and omits
-// families whose direct or transitive dependencies cannot exist in the target.
-// SQL routines whose bodies cannot be inspected are omitted when the source
-// has an omitted relation. Supported non-SQL UDFs are opaque but cloneable and
-// are preserved after validateCloneUserDefinedFunctions rejects imported
-// package bodies. UDF overloads are one family here: call sites do not carry
-// enough resolved type information for this metadata pass to distinguish
-// overloads safely.
-func filterCloneDatabaseRoutines(
-	ctx context.Context,
-	source cloneDatabaseSource,
-	lowerCaseTableNames int64,
-) ([]userDefinedFunctionDefinition, []storedProcedureDefinition, error) {
-	omissions, err := collectCloneDatabaseOmissionSet(ctx, source, lowerCaseTableNames)
-	if err != nil {
-		return nil, nil, err
-	}
-	applyCloneDatabaseOmissionSet(&source, omissions, lowerCaseTableNames)
-	return source.userDefinedFuncs, source.storedProcedures, nil
 }
 
 func collectCloneDatabaseSource(
@@ -688,13 +661,34 @@ func validateCloneUserDefinedFunctions(functions []userDefinedFunctionDefinition
 			continue
 		}
 
-		var body function.NonSqlUdfBody
-		if json.Unmarshal([]byte(definition.body), &body) == nil && body.Import {
+		var raw map[string]json.RawMessage
+		if json.Unmarshal([]byte(definition.body), &raw) != nil {
+			return moerr.NewNotSupportedNoCtxf(
+				"CREATE DATABASE CLONE with malformed %s function %s is not supported",
+				definition.lang,
+				definition.name,
+			)
+		}
+		var importedBody bool
+		if value, ok := raw["import"]; ok {
+			_ = json.Unmarshal(value, &importedBody)
+		}
+		if importedBody {
 			return moerr.NewNotSupportedNoCtxf(
 				"CREATE DATABASE CLONE with imported %s function %s is not supported: imported UDF packages are not snapshot-versioned",
 				definition.lang,
 				definition.name,
 			)
+		}
+		if strings.EqualFold(definition.lang, string(tree.PYTHON)) {
+			if _, err := function.DecodePythonRoutineBody(definition.body); err != nil {
+				return moerr.NewNotSupportedNoCtxf(
+					"CREATE DATABASE CLONE with unsupported %s function %s is not supported: %v",
+					definition.lang,
+					definition.name,
+					err,
+				)
+			}
 		}
 	}
 	return nil
@@ -709,7 +703,7 @@ func getUserDefinedFunctionInfos(
 	rows, err := getDatabaseRoutineMetadataRows(
 		ctx, bh, snapshot, dbName,
 		"mo_catalog.mo_user_defined_function",
-		"name, args, retType, body, language, sql_mode",
+		"name, args, retType, body, language",
 		0, 1, 2, 3, 4, 5,
 	)
 	if err != nil {
@@ -745,7 +739,7 @@ func getStoredProcedureInfos(
 	rows, err := getDatabaseRoutineMetadataRows(
 		ctx, bh, snapshot, dbName,
 		"mo_catalog.mo_stored_procedure",
-		"name, args, lang, body, sql_mode",
+		"name, args, lang, body",
 		0, 1, 2, 3, 4,
 	)
 	if err != nil {
@@ -776,15 +770,27 @@ func getDatabaseRoutineMetadataRows(
 	colIndices ...uint64,
 ) ([][]string, error) {
 	queryCtx := ctx
-	sql := fmt.Sprintf("select %s from %s", columns, catalogTable)
+	sourceSnapshot := ""
 	if snapshot != nil {
 		if snapshot.TS != nil {
-			sql += fmt.Sprintf(" {MO_TS = %d}", snapshot.TS.PhysicalTime)
+			sourceSnapshot = fmt.Sprintf(" {MO_TS = %d}", snapshot.TS.PhysicalTime)
 		}
 		if snapshot.Tenant != nil {
 			queryCtx = defines.AttachAccountId(queryCtx, snapshot.Tenant.TenantID)
 		}
 	}
+	mode := "sql_mode"
+	if sourceSnapshot != "" {
+		account, err := defines.GetAccountId(queryCtx)
+		if err != nil {
+			return nil, err
+		}
+		mode, err = historicalRoutineSQLModeExpression(queryCtx, bh, strings.TrimPrefix(catalogTable, "mo_catalog."), sourceSnapshot, account)
+		if err != nil {
+			return nil, err
+		}
+	}
+	sql := fmt.Sprintf("select %s, %s from %s%s", columns, mode, catalogTable, sourceSnapshot)
 	sql += fmt.Sprintf(" where db = %s order by name", quoteSQLStringLiteral(dbName))
 	return getStringColsList(queryCtx, bh, sql, colIndices...)
 }
@@ -795,11 +801,35 @@ func restoreCloneDatabaseUserDefinedFunctions(
 	tenant *TenantInfo,
 	functions []userDefinedFunctionDefinition,
 	dbName string,
+	artifactFileServices ...fileservice.FileService,
 ) error {
-	for _, function := range functions {
-		function.dbName = dbName
+	var artifactStore *pythonudf.FileArtifactStore
+	if len(artifactFileServices) > 0 && artifactFileServices[0] != nil {
+		var err error
+		artifactStore, err = pythonudf.NewFileArtifactStore(
+			artifactFileServices[0],
+			pythonudf.DefaultMaxArtifactBytes,
+		)
+		if err != nil {
+			return err
+		}
+	}
+	for _, definition := range functions {
+		definition.dbName = dbName
+		if strings.EqualFold(definition.lang, string(tree.PYTHON)) {
+			if artifactStore == nil {
+				return moerr.NewNotSupportedNoCtx("Python artifact store is required to clone a current Python routine")
+			}
+			body, err := function.DecodePythonRoutineBody(definition.body)
+			if err != nil {
+				return moerr.NewInvalidInputNoCtxf("UNSUPPORTED_ROUTINE_VERSION: Python clone source is invalid: %v", err)
+			}
+			if _, err := artifactStore.Publish(ctx, uint64(tenant.GetTenantID()), body.Handler, body.Source); err != nil {
+				return err
+			}
+		}
 		if err := persistUserDefinedFunction(
-			ctx, bh, tenant, tenant.GetDefaultRoleID(), function, nil,
+			ctx, bh, tenant, tenant.GetDefaultRoleID(), definition, nil,
 		); err != nil {
 			return err
 		}
@@ -899,6 +929,7 @@ func rewriteCloneStoredProcedureBodies(
 			srcDBName,
 			dstDBName,
 			lowerCaseTableNames,
+			false,
 		)
 		if err != nil {
 			return nil, err
@@ -936,20 +967,6 @@ func rewriteCloneUserDefinedFunctionBodies(
 	return rewritten, nil
 }
 
-func cloneSQLFunctionBodyIsQuery(body string) bool {
-	trimmed := strings.TrimSpace(body)
-	lower := strings.ToLower(trimmed)
-	return strings.HasPrefix(lower, "select ") ||
-		strings.HasPrefix(lower, "select\n") ||
-		strings.HasPrefix(lower, "select\t") ||
-		strings.HasPrefix(lower, "with ") ||
-		strings.HasPrefix(lower, "with\n") ||
-		strings.HasPrefix(lower, "with\t")
-}
-
-// SQL UDF query bodies need the same case-insensitive query detection as the
-// binder. Scalar expressions cannot contain a qualified table reference, so
-// they need no database remap and remain byte-for-byte unchanged.
 func rewriteCloneSQLFunctionBody(
 	ctx context.Context,
 	body string,
@@ -958,12 +975,17 @@ func rewriteCloneSQLFunctionBody(
 	dstDBName string,
 	lowerCaseTableNames int64,
 ) (string, error) {
-	if !cloneSQLFunctionBodyIsQuery(body) {
-		return body, nil
+	sql, nullOnNonFinite := function.DecodeSQLUdfBody(body)
+	rewritten, err := plan2.RewriteSQLUdfBodyPreservingArguments(sql, sqlMode, dstDBName, func(protected string) (string, error) {
+		return rewriteCloneSQLRoutineBody(ctx, protected, sqlMode, srcDBName, dstDBName, lowerCaseTableNames, true)
+	})
+	if err != nil {
+		return "", err
 	}
-	return rewriteCloneSQLRoutineBody(
-		ctx, body, sqlMode, srcDBName, dstDBName, lowerCaseTableNames,
-	)
+	if nullOnNonFinite {
+		rewritten = function.EncodeSQLUdfBody(rewritten)
+	}
+	return rewritten, nil
 }
 
 func rewriteCloneSQLRoutineBody(
@@ -973,18 +995,26 @@ func rewriteCloneSQLRoutineBody(
 	srcDBName string,
 	dstDBName string,
 	lowerCaseTableNames int64,
+	isFunction bool,
 ) (string, error) {
 	if srcDBName == "" || srcDBName == dstDBName {
 		return body, nil
 	}
 
-	stmts, err := parsers.ParseWithSQLMode(ctx, dialect.MYSQL, body, lowerCaseTableNames, sqlMode)
+	stmts, parseAsExpression, err := parseCloneRoutineBody(ctx, body, sqlMode, lowerCaseTableNames, isFunction)
 	if err != nil {
+		if parseAsExpression {
+			return body, nil
+		}
 		return "", err
 	}
 	defer freeStatements(stmts)
 
-	options := []tree.FmtCtxOption{tree.WithSingleQuoteString(), tree.WithQuoteIdentifier()}
+	options := []tree.FmtCtxOption{
+		tree.WithSingleQuoteString(),
+		tree.WithQuoteIdentifier(),
+		tree.WithPreserveBinaryHexLiterals(),
+	}
 	if mysql.ParseSQLModeFlags(sqlMode).Has(mysql.SQLModeNoBackslashEscapes) {
 		options = append(options, tree.WithNoBackslashEscape())
 	}
@@ -998,7 +1028,21 @@ func rewriteCloneSQLRoutineBody(
 	if rewritten == original {
 		return body, nil
 	}
+	if parseAsExpression {
+		rewritten = strings.TrimPrefix(rewritten, "select ")
+	}
 	return rewritten, nil
+}
+
+func parseCloneRoutineBody(
+	ctx context.Context, body, sqlMode string, lowerCaseTableNames int64, isFunction bool,
+) (statements []tree.Statement, parseAsExpression bool, err error) {
+	if isFunction {
+		statements, _, queryBody, err := function.ParseSQLUdfBody(ctx, body, lowerCaseTableNames, sqlMode)
+		return statements, !queryBody, err
+	}
+	statements, err = parsers.ParseWithSQLMode(ctx, dialect.MYSQL, body, lowerCaseTableNames, sqlMode)
+	return statements, false, err
 }
 
 func formatCloneRoutineStatements(stmts []tree.Statement, options ...tree.FmtCtxOption) string {

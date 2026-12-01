@@ -15,6 +15,8 @@
 package logtailreplay
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -28,6 +30,107 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/stretchr/testify/require"
 )
+
+func TestVisitChangedDataObjectsProjection(t *testing.T) {
+	state := NewPartitionState("", false, 0, false)
+	ts := func(n int64) types.TS { return types.BuildTS(n, 0) }
+	for _, life := range []struct {
+		name             string
+		created, deleted types.TS
+	}{
+		{"old-deleted", ts(5), ts(15)},
+		{"at-begin-deleted", ts(10), ts(20)},
+		{"transient", ts(11), ts(15)},
+		{"same-time", ts(12), ts(12)},
+		{"live", ts(13), types.TS{}},
+		{"deleted-after-end", ts(14), ts(21)},
+		{"created-at-end", ts(20), types.TS{}},
+		{"created-after-end", ts(21), types.TS{}},
+	} {
+		var stats objectio.ObjectStats
+		require.NoError(t, objectio.SetObjectStatsObjectName(&stats, objectio.ObjectName(life.name)))
+		obj := objectio.ObjectEntry{ObjectStats: stats, CreateTime: life.created, DeleteTime: life.deleted}
+		state.dataObjectsNameIndex.Set(obj)
+		state.dataObjectTSIndex.Set(ObjectIndexByTSEntry{Time: life.created, ShortObjName: *obj.ObjectShortName()})
+		if !life.deleted.IsEmpty() {
+			state.dataObjectTSIndex.Set(ObjectIndexByTSEntry{Time: life.deleted, ShortObjName: *obj.ObjectShortName(), IsDelete: true})
+		}
+	}
+	// An index entry without an object is ignored by the old caller as well.
+	var missing objectio.ObjectStats
+	require.NoError(t, objectio.SetObjectStatsObjectName(&missing, objectio.ObjectName("missing")))
+	state.dataObjectTSIndex.Set(ObjectIndexByTSEntry{Time: ts(16), ShortObjName: *missing.ObjectShortName()})
+	boundary := ts(10)
+	times := []types.TS{ts(5), boundary, boundary.Next(), ts(12), ts(15), ts(20), ts(21), types.MaxTs()}
+	for i, begin := range times {
+		for _, end := range times[i:] {
+			t.Run(fmt.Sprintf("%s_%s", begin.ToString(), end.ToString()), func(t *testing.T) {
+				deleted, inserted := state.GetChangedObjsBetween(begin, end)
+				want := make(map[objectio.ObjectNameShort]bool)
+				for name := range inserted {
+					if _, ok := state.GetObject(name); ok {
+						want[name] = false
+					}
+				}
+				for name := range deleted {
+					if _, ok := state.GetObject(name); ok {
+						want[name] = true
+					}
+				}
+				got := make(map[objectio.ObjectNameShort]bool)
+				err := state.VisitChangedDataObjects(context.Background(), begin, end, func(obj objectio.ObjectEntry, isDelete bool) (bool, error) {
+					name := *obj.ObjectShortName()
+					require.NotContains(t, got, name)
+					got[name] = isDelete
+					return true, nil
+				})
+				require.NoError(t, err)
+				require.Equal(t, want, got)
+			})
+		}
+	}
+
+	t.Run("stop-error-cancel", func(t *testing.T) {
+		calls := 0
+		err := state.VisitChangedDataObjects(context.Background(), ts(5), types.MaxTs(), func(objectio.ObjectEntry, bool) (bool, error) {
+			calls++
+			return false, nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, 1, calls)
+		failure := errors.New("injected visitor error")
+		err = state.VisitChangedDataObjects(context.Background(), ts(5), types.MaxTs(), func(objectio.ObjectEntry, bool) (bool, error) {
+			return false, failure
+		})
+		require.ErrorIs(t, err, failure)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		err = state.VisitChangedDataObjects(ctx, ts(5), types.MaxTs(), func(objectio.ObjectEntry, bool) (bool, error) {
+			t.Fatal("cancelled visitor called")
+			return false, nil
+		})
+		require.ErrorIs(t, err, context.Canceled)
+		empty := NewPartitionState("", false, 0, false)
+		err = empty.VisitChangedDataObjects(ctx, ts(5), types.MaxTs(), func(objectio.ObjectEntry, bool) (bool, error) {
+			t.Fatal("empty visitor called")
+			return false, nil
+		})
+		require.ErrorIs(t, err, context.Canceled)
+		ctx, cancel = context.WithCancel(context.Background())
+		err = state.VisitChangedDataObjects(ctx, ts(5), types.MaxTs(), func(objectio.ObjectEntry, bool) (bool, error) {
+			cancel()
+			return true, nil
+		})
+		require.ErrorIs(t, err, context.Canceled)
+		ctx, cancel = context.WithCancel(context.Background())
+		defer cancel()
+		err = state.VisitChangedDataObjects(ctx, ts(5), types.MaxTs(), func(objectio.ObjectEntry, bool) (bool, error) {
+			cancel()
+			return false, nil // a result was already selected by the visitor
+		})
+		require.NoError(t, err)
+	})
+}
 
 func TestPartitionState_CollectObjectsBetweenInProgress(t *testing.T) {
 	pState := NewPartitionState("", false, 0x3fff, false)
@@ -382,42 +485,42 @@ func TestFilterBatchCase2InsertThenDelete(t *testing.T) {
 	pkValue := int32(999)
 	primarySeqnum := 0
 	// Create data batch with 1 insert operation
-	dataBatch := batch.New([]string{"pk", "col1", "ts"})
+	dataBatch := batch.NewWithSize(3)
 	dataBatch.Vecs = make([]*vector.Vector, 3)
 
 	// Primary key column
-	pkVec := vector.NewVec(types.T_int32.ToType())
+	pkVec := vector.NewVec(types.T_int32.ToType(), mp)
 	vector.AppendFixed(pkVec, pkValue, false, mp) // Insert at ts=100
 	dataBatch.Vecs[0] = pkVec
 
 	// Data column
-	col1Vec := vector.NewVec(types.T_int64.ToType())
+	col1Vec := vector.NewVec(types.T_int64.ToType(), mp)
 	vector.AppendFixed(col1Vec, int64(100), false, mp)
 	dataBatch.Vecs[1] = col1Vec
 
 	// Timestamp column (last column)
-	tsVec := vector.NewVec(types.T_TS.ToType())
+	tsVec := vector.NewVec(types.T_TS.ToType(), mp)
 	vector.AppendFixed(tsVec, types.BuildTS(100, 0), false, mp) // Insert at ts=100
 	dataBatch.Vecs[2] = tsVec
 	dataBatch.SetRowCount(1)
 
 	// Create tombstone batch with 1 delete operation
-	tombstoneBatch := batch.New([]string{"pk", "ts"})
+	tombstoneBatch := batch.NewWithSize(2)
 	tombstoneBatch.Vecs = make([]*vector.Vector, 2)
 
 	// Primary key column
-	tombstonePkVec := vector.NewVec(types.T_int32.ToType())
+	tombstonePkVec := vector.NewVec(types.T_int32.ToType(), mp)
 	vector.AppendFixed(tombstonePkVec, pkValue, false, mp) // Delete at ts=200
 	tombstoneBatch.Vecs[0] = tombstonePkVec
 
 	// Timestamp column
-	tombstoneTsVec := vector.NewVec(types.T_TS.ToType())
+	tombstoneTsVec := vector.NewVec(types.T_TS.ToType(), mp)
 	vector.AppendFixed(tombstoneTsVec, types.BuildTS(200, 0), false, mp) // Delete at ts=200 (last)
 	tombstoneBatch.Vecs[1] = tombstoneTsVec
 	tombstoneBatch.SetRowCount(1)
 
 	// Call filterBatch with skipDeletes=true (CDC scenario)
-	err := filterBatch(dataBatch, tombstoneBatch, primarySeqnum, true, true)
+	err := filterBatch(dataBatch, tombstoneBatch, primarySeqnum, true, true, mp)
 	require.NoError(t, err)
 
 	// Verify the fix:
@@ -464,42 +567,42 @@ func TestFilterBatchCase2InsertThenDeleteMultiple(t *testing.T) {
 	primarySeqnum := 0
 
 	// Create data batch with 2 insert operations
-	dataBatch := batch.New([]string{"pk", "col1", "ts"})
+	dataBatch := batch.NewWithSize(3)
 	dataBatch.Vecs = make([]*vector.Vector, 3)
 
-	pkVec := vector.NewVec(types.T_int32.ToType())
+	pkVec := vector.NewVec(types.T_int32.ToType(), mp)
 	vector.AppendFixed(pkVec, pkValue, false, mp) // Insert at ts=100
 	vector.AppendFixed(pkVec, pkValue, false, mp) // Insert at ts=200
 	dataBatch.Vecs[0] = pkVec
 
-	col1Vec := vector.NewVec(types.T_int64.ToType())
+	col1Vec := vector.NewVec(types.T_int64.ToType(), mp)
 	vector.AppendFixed(col1Vec, int64(100), false, mp)
 	vector.AppendFixed(col1Vec, int64(200), false, mp)
 	dataBatch.Vecs[1] = col1Vec
 
-	tsVec := vector.NewVec(types.T_TS.ToType())
+	tsVec := vector.NewVec(types.T_TS.ToType(), mp)
 	vector.AppendFixed(tsVec, types.BuildTS(100, 0), false, mp)
 	vector.AppendFixed(tsVec, types.BuildTS(200, 0), false, mp)
 	dataBatch.Vecs[2] = tsVec
 	dataBatch.SetRowCount(2)
 
 	// Create tombstone batch with 2 delete operations
-	tombstoneBatch := batch.New([]string{"pk", "ts"})
+	tombstoneBatch := batch.NewWithSize(2)
 	tombstoneBatch.Vecs = make([]*vector.Vector, 2)
 
-	tombstonePkVec := vector.NewVec(types.T_int32.ToType())
+	tombstonePkVec := vector.NewVec(types.T_int32.ToType(), mp)
 	vector.AppendFixed(tombstonePkVec, pkValue, false, mp) // Delete at ts=300
 	vector.AppendFixed(tombstonePkVec, pkValue, false, mp) // Delete at ts=400
 	tombstoneBatch.Vecs[0] = tombstonePkVec
 
-	tombstoneTsVec := vector.NewVec(types.T_TS.ToType())
+	tombstoneTsVec := vector.NewVec(types.T_TS.ToType(), mp)
 	vector.AppendFixed(tombstoneTsVec, types.BuildTS(300, 0), false, mp)
 	vector.AppendFixed(tombstoneTsVec, types.BuildTS(400, 0), false, mp) // Last operation
 	tombstoneBatch.Vecs[1] = tombstoneTsVec
 	tombstoneBatch.SetRowCount(2)
 
 	// Call filterBatch with skipDeletes=true
-	err := filterBatch(dataBatch, tombstoneBatch, primarySeqnum, true, true)
+	err := filterBatch(dataBatch, tombstoneBatch, primarySeqnum, true, true, mp)
 	require.NoError(t, err)
 
 	// Verify: data should be empty, tombstone should have 1 row (last delete)
@@ -520,10 +623,10 @@ func TestChangeHandlerCoalesceBatchPreservesAllVersions(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
 
-	data := batch.New([]string{"pk", "ts"})
+	data := batch.NewWithSize(2)
 	data.Vecs = []*vector.Vector{
-		vector.NewVec(types.T_int32.ToType()),
-		vector.NewVec(types.T_TS.ToType()),
+		vector.NewVec(types.T_int32.ToType(), mp),
+		vector.NewVec(types.T_TS.ToType(), mp),
 	}
 	require.NoError(t, vector.AppendFixed(data.Vecs[0], int32(7), false, mp))
 	require.NoError(t, vector.AppendFixed(data.Vecs[0], int32(7), false, mp))
@@ -532,10 +635,10 @@ func TestChangeHandlerCoalesceBatchPreservesAllVersions(t *testing.T) {
 	data.SetRowCount(2)
 	defer data.Clean(mp)
 
-	tombstone := batch.New([]string{"pk", "ts"})
+	tombstone := batch.NewWithSize(2)
 	tombstone.Vecs = []*vector.Vector{
-		vector.NewVec(types.T_int32.ToType()),
-		vector.NewVec(types.T_TS.ToType()),
+		vector.NewVec(types.T_int32.ToType(), mp),
+		vector.NewVec(types.T_TS.ToType(), mp),
 	}
 	require.NoError(t, vector.AppendFixed(tombstone.Vecs[0], int32(7), false, mp))
 	require.NoError(t, vector.AppendFixed(tombstone.Vecs[1], types.BuildTS(20, 0), false, mp))
@@ -543,7 +646,56 @@ func TestChangeHandlerCoalesceBatchPreservesAllVersions(t *testing.T) {
 	defer tombstone.Clean(mp)
 
 	h := &ChangeHandler{primarySeqnum: 0, preserveAllVersions: true}
-	require.NoError(t, h.coalesceBatch(data, tombstone))
+	require.NoError(t, h.coalesceBatch(data, tombstone, mp))
 	require.Equal(t, 2, data.RowCount())
 	require.Equal(t, 1, tombstone.RowCount())
+}
+
+func TestFilterBatchPreservesReplacementAtSameCommit(t *testing.T) {
+	for _, skipDeletes := range []bool{false, true} {
+		t.Run(fmt.Sprintf("skipDeletes=%t", skipDeletes), func(t *testing.T) {
+			mp := mpool.MustNewZero()
+			defer mpool.DeleteMPool(mp)
+			data := batch.NewWithSize(3)
+			deletes := batch.NewWithSize(3)
+			defer data.Clean(mp)
+			defer deletes.Clean(mp)
+
+			oldRow := types.Rowid{1}
+			newRow := types.Rowid{2}
+			otherRow := types.Rowid{3}
+			ts := types.BuildTS(100, 0)
+			key := []byte("customer-long-primary-key")
+			otherKey := []byte("another-long-primary-key")
+			for _, b := range []*batch.Batch{data, deletes} {
+				b.Vecs[0] = vector.NewVec(types.T_Rowid.ToType(), mp)
+				b.Vecs[1] = vector.NewVec(types.T_varchar.ToType(), mp)
+				b.Vecs[2] = vector.NewVec(types.T_TS.ToType(), mp)
+			}
+			for _, row := range []struct {
+				id  types.Rowid
+				key []byte
+			}{{newRow, key}, {otherRow, otherKey}} {
+				require.NoError(t, vector.AppendFixed(data.Vecs[0], row.id, false, mp))
+				require.NoError(t, vector.AppendBytes(data.Vecs[1], row.key, false, mp))
+				require.NoError(t, vector.AppendFixed(data.Vecs[2], ts, false, mp))
+			}
+			data.SetRowCount(2)
+			require.NoError(t, vector.AppendFixed(deletes.Vecs[0], oldRow, false, mp))
+			require.NoError(t, vector.AppendBytes(deletes.Vecs[1], key, false, mp))
+			require.NoError(t, vector.AppendFixed(deletes.Vecs[2], ts, false, mp))
+			deletes.SetRowCount(1)
+
+			require.NoError(t, filterBatch(data, deletes, 0, skipDeletes, false, mp))
+			require.Equal(t, []types.Rowid{newRow, otherRow}, vector.MustFixedColWithTypeCheck[types.Rowid](data.Vecs[0]))
+			require.Equal(t, key, data.Vecs[1].GetBytesAt(0))
+			if skipDeletes {
+				require.Empty(t, vector.MustFixedColWithTypeCheck[types.Rowid](deletes.Vecs[0]))
+			} else {
+				require.Equal(t, []types.Rowid{oldRow}, vector.MustFixedColWithTypeCheck[types.Rowid](deletes.Vecs[0]))
+				require.Equal(t, key, deletes.Vecs[1].GetBytesAt(0))
+				require.Equal(t, ts, vector.GetFixedAtNoTypeCheck[types.TS](deletes.Vecs[2], 0))
+			}
+		})
+	}
 }

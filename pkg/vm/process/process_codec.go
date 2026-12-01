@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -70,6 +71,7 @@ func (proc *Process) BuildProcessInfo(
 		// path as they do on the coordinating CN.
 		procInfo.StatementRuntimeIgnore = proc.GetStmtProfile().GetStatementIgnore()
 		procInfo.StatementRuntimeSelect = proc.IsSelectStatement()
+		procInfo.StatementRuntimeDml = proc.IsDMLStatement()
 		if planSnapshotTS, ok := proc.GetPlanSnapshotTS(); ok {
 			procInfo.PlanSnapshotTs = &planSnapshotTS
 		}
@@ -89,32 +91,16 @@ func (proc *Process) BuildProcessInfo(
 
 		vec := proc.GetPrepareParams()
 		if vec != nil {
-			var runtimeStringDomains []uint32
-			if vec.HasBinaryStringMetadata() {
-				runtimeStringDomains = make([]uint32, vec.Length())
-				for i := range runtimeStringDomains {
-					runtimeStringDomains[i] = uint32(vec.GetRuntimeStringDomainAt(i))
-				}
-			}
-			runtimeStringDomains, err = RuntimeStringDomainPrepareParamMetadataForRemote(
-				proc.GetService(), vec.Length(), runtimeStringDomains)
-			if err != nil {
-				return procInfo, err
-			}
+			// The wire keeps one source per parameter; they share one value.
 			var stringSources []uint32
-			if vec.HasStringSourceMetadata() {
+			if source := proc.Base.prepareParamsStringSource; source != types.StringSourceExpression {
 				stringSources = make([]uint32, vec.Length())
 				for i := range stringSources {
-					stringSources[i] = uint32(vec.GetStringSourceAt(i))
+					stringSources[i] = uint32(source)
 				}
 			}
 			stringSources, err = StringSourcePrepareParamMetadataForRemote(
 				proc.GetService(), vec.Length(), stringSources)
-			if err != nil {
-				return procInfo, err
-			}
-			binaryStringMetadata, err := BinaryStringPrepareParamMetadataForRemote(
-				proc.GetService(), vec.Length(), proc.Base.prepareParamsBinaryString)
 			if err != nil {
 				return procInfo, err
 			}
@@ -136,11 +122,11 @@ func (proc *Process) BuildProcessInfo(
 				return procInfo, err
 			}
 			procInfo.PrepareParams.IsBin = metadata
-			if binaryStringMetadata != nil {
-				procInfo.PrepareParams.IsBinaryString = binaryStringMetadata
-			}
 			procInfo.PrepareParams.StringSources = stringSources
-			procInfo.PrepareParams.RuntimeStringDomains = runtimeStringDomains
+			if procInfo.PrepareParams.TypedParams, err = encodeTypedPrepareParams(
+				proc.Base.typedPrepareParams, vec.Length()); err != nil {
+				return procInfo, err
+			}
 		}
 	}
 	{ // session info
@@ -159,11 +145,22 @@ func (proc *Process) BuildProcessInfo(
 			return procInfo, moerr.NewInvalidInputNoCtxf(
 				"invalid max_error_count %d", maxErrorCount)
 		}
-		timeBytes, err := time.Time{}.In(loc).MarshalBinary()
-		if err != nil {
-			return procInfo, err
+		offset, fixed := types.FixedZoneOffset(loc)
+		zoneName := TimeZoneLocationName(loc)
+		var timeBytes []byte
+		if fixed {
+			if int64(offset) < math.MinInt32 || int64(offset) > math.MaxInt32 {
+				return procInfo, moerr.NewInvalidInputNoCtxf("invalid fixed time zone offset %d", offset)
+			}
+			zoneName = ""
+		} else {
+			offset = 0
+			var err error
+			timeBytes, err = time.Time{}.In(loc).MarshalBinary()
+			if err != nil {
+				return procInfo, err
+			}
 		}
-
 		procInfo.SessionInfo = pipeline.SessionInfo{
 			Account:                proc.Base.SessionInfo.Account,
 			User:                   proc.Base.SessionInfo.GetUser(),
@@ -173,7 +170,9 @@ func (proc *Process) BuildProcessInfo(
 			Database:               proc.Base.SessionInfo.GetDatabase(),
 			Version:                proc.Base.SessionInfo.GetVersion(),
 			TimeZone:               timeBytes,
-			TimeZoneName:           TimeZoneLocationName(loc),
+			TimeZoneName:           zoneName,
+			FixedOffsetPresent:     fixed,
+			FixedOffsetSeconds:     int64(offset),
 			QueryId:                proc.Base.SessionInfo.QueryId,
 			LockWaitTimeout:        resolveLockWaitTimeoutSeconds(proc),
 			LockWaitTimeoutSet:     proc.Base.SessionInfo.LockWaitTimeoutSet,
@@ -181,6 +180,8 @@ func (proc *Process) BuildProcessInfo(
 			SqlMode:                resolveSqlMode(proc),
 			AutoIncrementIncrement: proc.Base.SessionInfo.AutoIncrementIncrement,
 			AutoIncrementOffset:    proc.Base.SessionInfo.AutoIncrementOffset,
+			LastInsertId:           proc.GetLastInsertID(),
+			LastInsertIdSet:        proc.Base.LastInsertID != nil,
 			MaxErrorCount:          uint32(maxErrorCount),
 			MaxErrorCountSet:       maxErrorCountSet,
 		}
@@ -229,7 +230,7 @@ func NewCodecService(
 	partitionService partitionservice.PartitionService,
 	queryClient qclient.QueryClient,
 	hakeeper logservice.CNHAKeeperClient,
-	udfService udf.Service,
+	udfService udf.Runtime,
 	engine engine.Engine,
 ) ProcessCodecService {
 	mp, err := mpool.NewMPool("codec", 1<<40, mpool.NoFixed)
@@ -256,7 +257,7 @@ type codecService struct {
 	partitionService partitionservice.PartitionService
 	queryClient      qclient.QueryClient
 	hakeeper         logservice.CNHAKeeperClient
-	udfService       udf.Service
+	udfService       udf.Runtime
 	mp               *mpool.MPool
 	engine           engine.Engine
 }
@@ -284,6 +285,9 @@ func (c *codecService) Decode(
 	ctx context.Context,
 	value pipeline.ProcessInfo,
 ) (*Process, error) {
+	if err := ValidateStatementRuntimeClassification(value.StatementRuntimeSelect, value.StatementRuntimeDml); err != nil {
+		return nil, err
+	}
 	stringShuffleHashAlgorithm, err := DecodeStringShuffleHashAlgorithm(
 		value.StringShuffleHashAlgorithm,
 	)
@@ -302,12 +306,13 @@ func (c *codecService) Decode(
 	if err != nil {
 		return nil, err
 	}
-	binaryStringMetadata, err := BinaryStringPrepareParamMetadataForRemote(
+	// Binary-string flags and runtime string domains are retired: an older
+	// peer's values are validated and dropped. Plan types carry the domain.
+	if _, err = BinaryStringPrepareParamMetadataForRemote(
 		service,
 		int(value.PrepareParams.Length),
 		value.PrepareParams.IsBinaryString,
-	)
-	if err != nil {
+	); err != nil {
 		return nil, err
 	}
 	stringSources, err := StringSourcePrepareParamMetadataForRemote(
@@ -318,12 +323,11 @@ func (c *codecService) Decode(
 	if err != nil {
 		return nil, err
 	}
-	runtimeStringDomains, err := RuntimeStringDomainPrepareParamMetadataForRemote(
+	if _, err = RuntimeStringDomainPrepareParamMetadataForRemote(
 		service,
 		int(value.PrepareParams.Length),
 		value.PrepareParams.RuntimeStringDomains,
-	)
-	if err != nil {
+	); err != nil {
 		return nil, err
 	}
 	txnOp, err := c.txnClient.NewWithSnapshot(ctx, value.Snapshot)
@@ -366,6 +370,8 @@ func (c *codecService) Decode(
 	stmtProfile.SetStatementRuntimeProfile("", "", value.StatementRuntimeIgnore)
 	if value.StatementRuntimeSelect {
 		stmtProfile.SetStatementRuntimeProfile("Select", "DQL", value.StatementRuntimeIgnore)
+	} else if value.StatementRuntimeDml {
+		stmtProfile.SetStatementRuntimeProfile("", "DML", value.StatementRuntimeIgnore)
 	}
 	proc.Base.StmtProfile = stmtProfile
 	if value.PrepareParams.Length > 0 {
@@ -385,35 +391,84 @@ func (c *codecService) Decode(
 				prepareParams.GetNulls().Add(uint64(i))
 			}
 		}
+		proc.SetOwnedPrepareParamsWithIsBin(prepareParams, prepareParamMetadata)
+		// Older peers could send a different source per parameter; all
+		// parameters of one execution share one origin, so merge them.
 		if len(stringSources) > 0 {
-			sources := make([]types.StringSource, len(stringSources))
-			for i, source := range stringSources {
-				sources[i] = types.StringSource(source)
+			merged := types.StringSource(stringSources[0])
+			for _, source := range stringSources[1:] {
+				if merged, err = types.MergeStringSources(merged, types.StringSource(source)); err != nil {
+					proc.Free()
+					return nil, err
+				}
 			}
-			if err = prepareParams.SetStringSourcesWithMP(sources, proc.Mp()); err != nil {
-				prepareParams.Free(proc.Mp())
-				proc.Free()
-				return nil, err
-			}
+			proc.SetPrepareParamsStringSource(merged)
 		}
-		proc.SetOwnedPrepareParamsWithMetadata(
-			prepareParams,
-			prepareParamMetadata,
-			binaryStringMetadata,
-		)
-		if len(runtimeStringDomains) > 0 {
-			domains := make([]types.RuntimeStringDomain, len(runtimeStringDomains))
-			for i, domain := range runtimeStringDomains {
-				domains[i] = types.RuntimeStringDomain(domain)
-			}
-			if err = prepareParams.SetRuntimeStringDomainsWithMP(domains, proc.Mp()); err != nil {
-				prepareParams.Free(proc.Mp())
-				proc.Free()
-				return nil, err
-			}
+		typed, err := decodeTypedPrepareParams(
+			value.PrepareParams.TypedParams, prepareParams.Length(), proc.Mp())
+		if err != nil {
+			proc.Free()
+			return nil, err
+		}
+		if typed != nil {
+			proc.SetTypedPrepareParams(typed)
 		}
 	}
 	return proc, nil
+}
+
+// encodeTypedPrepareParams encodes one entry per parameter position; an empty
+// entry means the position has only the TEXT transport.
+func encodeTypedPrepareParams(typed *batch.Batch, paramCount int) ([][]byte, error) {
+	if typed == nil {
+		return nil, nil
+	}
+	if len(typed.Vecs) != paramCount {
+		return nil, moerr.NewInternalErrorNoCtxf(
+			"typed prepare parameters: %d columns for %d parameters", len(typed.Vecs), paramCount)
+	}
+	encoded := make([][]byte, paramCount)
+	for i, vec := range typed.Vecs {
+		if vec == nil {
+			continue
+		}
+		data, err := vec.MarshalBinary()
+		if err != nil {
+			return nil, err
+		}
+		encoded[i] = data
+	}
+	return encoded, nil
+}
+
+func decodeTypedPrepareParams(encoded [][]byte, paramCount int, mp *mpool.MPool) (*batch.Batch, error) {
+	if len(encoded) == 0 {
+		return nil, nil
+	}
+	if len(encoded) != paramCount {
+		return nil, moerr.NewInvalidInputNoCtxf(
+			"typed prepare parameters: %d entries for %d parameters", len(encoded), paramCount)
+	}
+	typed := batch.NewWithSize(paramCount)
+	for i, data := range encoded {
+		if len(data) == 0 {
+			continue
+		}
+		vec := vector.NewVec(types.T_any.ToType(), mp)
+		if err := vec.UnmarshalBinaryWithCopy(data, mp); err != nil {
+			typed.Clean(mp)
+			return nil, err
+		}
+		if vec.Length() != 1 {
+			vec.Free(mp)
+			typed.Clean(mp)
+			return nil, moerr.NewInvalidInputNoCtxf(
+				"typed prepare parameter %d has %d rows", i, vec.Length())
+		}
+		typed.Vecs[i] = vec
+	}
+	typed.SetRowCount(1)
+	return typed, nil
 }
 
 // convert process.Limitation to pipeline.ProcessLimitation
@@ -502,8 +557,25 @@ func ConvertToProcessSessionInfo(
 		LCTimeNames:                         sei.LcTimeNames,
 		AutoIncrementIncrement:              sei.AutoIncrementIncrement,
 		AutoIncrementOffset:                 sei.AutoIncrementOffset,
+		LastInsertID:                        sei.LastInsertId,
+		LastInsertIDSet:                     sei.LastInsertIdSet,
 		MaxErrorCount:                       int(sei.MaxErrorCount),
 		MaxErrorCountSet:                    sei.MaxErrorCountSet,
+	}
+	if sei.FixedOffsetPresent {
+		if sei.TimeZoneName != "" || sei.FixedOffsetSeconds < math.MinInt32 ||
+			sei.FixedOffsetSeconds > math.MaxInt32 || int64(int(sei.FixedOffsetSeconds)) != sei.FixedOffsetSeconds {
+			return sessionInfo, moerr.NewInvalidInputNoCtx("invalid fixed time zone metadata")
+		}
+		if sei.FixedOffsetSeconds == 0 {
+			sessionInfo.TimeZone = time.UTC
+		} else {
+			sessionInfo.TimeZone = time.FixedZone("", int(sei.FixedOffsetSeconds))
+		}
+		return sessionInfo, nil
+	}
+	if sei.FixedOffsetSeconds != 0 {
+		return sessionInfo, moerr.NewInvalidInputNoCtx("fixed time zone offset without presence")
 	}
 	if sei.TimeZoneName != "" {
 		if sei.TimeZoneName == "Local" {
@@ -630,4 +702,13 @@ func lockWaitTimeoutSeconds(v any) int64 {
 		}
 	}
 	return 0
+}
+
+// ValidateStatementRuntimeClassification rejects contradictory wire intent
+// before a receiver allocates a process or takes ownership of parameters.
+func ValidateStatementRuntimeClassification(selectStatement, dml bool) error {
+	if selectStatement && dml {
+		return moerr.NewInvalidInputNoCtx("conflicting SELECT and DML statement classifications")
+	}
+	return nil
 }

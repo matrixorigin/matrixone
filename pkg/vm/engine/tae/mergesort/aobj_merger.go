@@ -23,11 +23,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sort"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 type AObjMerger interface {
-	Merge(context.Context) ([]*batch.Batch, func(), []int, error)
+	Merge(context.Context) ([]*batch.Batch, func(), []int64, error)
 }
 
 type aObjMerger[T comparable] struct {
@@ -36,11 +35,11 @@ type aObjMerger[T comparable] struct {
 	df    dataFetcher[T]
 	nulls []*nulls.Nulls
 
-	bats      []*containers.Batch
+	bats      []*batch.BatchWithDeletes
 	rowIdx    []int64
 	accRowCnt []int64
+	totalRows int
 
-	mapping  []int
 	toLayout []uint32
 	vpool    DisposableVecPool
 }
@@ -48,9 +47,9 @@ type aObjMerger[T comparable] struct {
 func MergeAObj(
 	ctx context.Context,
 	vpool DisposableVecPool,
-	batches []*containers.Batch,
+	batches []*batch.BatchWithDeletes,
 	sortKeyPos int,
-	toLayout []uint32) ([]*batch.Batch, func(), []int, error) {
+	toLayout []uint32) ([]*batch.Batch, func(), []int64, error) {
 	var merger AObjMerger
 	typ := batches[0].Vecs[sortKeyPos].GetType()
 	size := len(batches)
@@ -112,6 +111,30 @@ func MergeAObj(
 				cols:        make([][]float64, size),
 			}
 			merger = newAObjMerger(vpool, batches, sort.GenericLess[float64], sortKeyPos, df, toLayout)
+		case types.T_bf16:
+			df := &fixedDataFetcher[types.BF16]{
+				mustColFunc: vector.MustFixedColNoTypeCheck[types.BF16],
+				cols:        make([][]types.BF16, size),
+			}
+			merger = newAObjMerger(vpool, batches, sort.LowPrecisionLess[types.BF16], sortKeyPos, df, toLayout)
+		case types.T_float16:
+			df := &fixedDataFetcher[types.Float16]{
+				mustColFunc: vector.MustFixedColNoTypeCheck[types.Float16],
+				cols:        make([][]types.Float16, size),
+			}
+			merger = newAObjMerger(vpool, batches, sort.LowPrecisionLess[types.Float16], sortKeyPos, df, toLayout)
+		case types.T_float8:
+			df := &fixedDataFetcher[types.Float8]{
+				mustColFunc: vector.MustFixedColNoTypeCheck[types.Float8],
+				cols:        make([][]types.Float8, size),
+			}
+			merger = newAObjMerger(vpool, batches, sort.LowPrecisionLess[types.Float8], sortKeyPos, df, toLayout)
+		case types.T_float4:
+			df := &fixedDataFetcher[types.Float4]{
+				mustColFunc: vector.MustFixedColNoTypeCheck[types.Float4],
+				cols:        make([][]types.Float4, size),
+			}
+			merger = newAObjMerger(vpool, batches, sort.LowPrecisionLess[types.Float4], sortKeyPos, df, toLayout)
 		case types.T_uint8:
 			df := &fixedDataFetcher[uint8]{
 				mustColFunc: vector.MustFixedColNoTypeCheck[uint8],
@@ -223,7 +246,7 @@ func MergeAObj(
 
 func newAObjMerger[T comparable](
 	vpool DisposableVecPool,
-	batches []*containers.Batch,
+	batches []*batch.BatchWithDeletes,
 	lessFunc sort.LessFunc[T],
 	sortKeyPos int,
 	df dataFetcher[T],
@@ -242,22 +265,34 @@ func newAObjMerger[T comparable](
 
 	totalRowCnt := 0
 	for i, blk := range batches {
-		sortKeyCol := blk.Vecs[sortKeyPos].GetDownstreamVector()
+		sortKeyCol := blk.Vecs[sortKeyPos]
 		m.df.mustToCol(sortKeyCol, uint32(i))
 		m.nulls[i] = sortKeyCol.GetNulls()
 		m.rowIdx[i] = 0
 		m.accRowCnt[i] = int64(totalRowCnt)
 		totalRowCnt += m.df.length(uint32(i))
 	}
-	m.mapping = make([]int, totalRowCnt)
-	for i := range m.mapping {
-		m.mapping[i] = -1
-	}
+	m.totalRows = totalRowCnt
 
 	return m
 }
 
-func (am *aObjMerger[T]) Merge(ctx context.Context) ([]*batch.Batch, func(), []int, error) {
+// Merge merges the batches by sort key into blocks of toLayout sizes,
+// skipping deleted rows. The heap only records the output order; the columns
+// are then gathered one at a time. It also returns the old → new map over the
+// global row ids, -1 for deleted rows, valid until the release function is
+// called.
+func (am *aObjMerger[T]) Merge(ctx context.Context) ([]*batch.Batch, func(), []int64, error) {
+	layoutRows := 0
+	for _, size := range am.toLayout {
+		layoutRows += int(size)
+	}
+	var order mergeOrder
+	defer order.free()
+	if err := order.init(am.vpool, am.accRowCnt, min(am.totalRows, layoutRows)); err != nil {
+		return nil, nil, nil, err
+	}
+
 	for i := 0; i < len(am.bats); i++ {
 		heapPush(am.heap, heapElem[T]{
 			data:   am.df.at(uint32(i), 0),
@@ -265,25 +300,9 @@ func (am *aObjMerger[T]) Merge(ctx context.Context) ([]*batch.Batch, func(), []i
 			src:    uint32(i),
 		})
 	}
-
-	cnBat := containers.ToCNBatch(am.bats[0])
-	batches := make([]*batch.Batch, len(am.toLayout))
-	releaseFs := make([]func(), len(am.toLayout))
-
-	blkCnt := 0
-	bufferRowCnt := 0
-	k := 0
-	releaseAll := func() {
-		for _, f := range releaseFs {
-			if f != nil {
-				f()
-			}
-		}
-	}
 	for am.heap.Len() != 0 {
 		select {
 		case <-ctx.Done():
-			releaseAll()
 			return nil, nil, nil, ctx.Err()
 		default:
 		}
@@ -293,36 +312,29 @@ func (am *aObjMerger[T]) Merge(ctx context.Context) ([]*batch.Batch, func(), []i
 			am.pushNewElem(blkIdx)
 			continue
 		}
-		if batches[blkCnt] == nil {
-			batches[blkCnt], releaseFs[blkCnt] = getSimilarBatch(cnBat, int(am.toLayout[blkCnt]), am.vpool)
+		if err := order.add(int(blkIdx), am.rowIdx[blkIdx]); err != nil {
+			return nil, nil, nil, err
 		}
-		rowIdx := am.rowIdx[blkIdx]
-		for i := range batches[blkCnt].Vecs {
-			err := batches[blkCnt].Vecs[i].UnionOne(am.bats[blkIdx].Vecs[i].GetDownstreamVector(), rowIdx, am.vpool.GetMPool())
-			if err != nil {
-				releaseAll()
-				return nil, nil, nil, err
-			}
-		}
-
-		am.mapping[am.accRowCnt[blkIdx]+rowIdx] = k
-		k++
-		bufferRowCnt++
-		// write new block
-		if bufferRowCnt == int(am.toLayout[blkCnt]) {
-			bufferRowCnt = 0
-			blkCnt++
-		}
-
 		am.pushNewElem(blkIdx)
 	}
-	return batches, func() {
+
+	batches, releaseFs, err := order.gather(ctx, am.bats, am.toLayout, am.vpool)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	releaseAll := func() {
 		for _, f := range releaseFs {
 			if f != nil {
 				f()
 			}
 		}
-	}, am.mapping, nil
+	}
+	mapping, freeMapping, err := order.mapping(am.vpool, am.totalRows)
+	if err != nil {
+		releaseAll()
+		return nil, nil, nil, err
+	}
+	return batches, func() { releaseAll(); freeMapping() }, mapping, nil
 }
 
 func (am *aObjMerger[T]) nextPos() uint32 {

@@ -108,6 +108,14 @@ func newCompareFor(typ types.Type, desc, nullsLast, sqlOrder bool) Compare {
 			return newCompare(types.Float64OrderDescCompare, genericCopy[float64], nullsLast)
 		}
 		return newCompare(types.Float64OrderAscCompare, genericCopy[float64], nullsLast)
+	case types.T_bf16:
+		return newCompare(lowPrecisionCompare[types.BF16](desc), valueCopy[types.BF16], nullsLast)
+	case types.T_float16:
+		return newCompare(lowPrecisionCompare[types.Float16](desc), valueCopy[types.Float16], nullsLast)
+	case types.T_float8:
+		return newCompare(lowPrecisionCompare[types.Float8](desc), valueCopy[types.Float8], nullsLast)
+	case types.T_float4:
+		return newCompare(lowPrecisionCompare[types.Float4](desc), valueCopy[types.Float4], nullsLast)
 	case types.T_date:
 		if desc {
 			return newCompare(types.GenericDescCompare[types.Date], genericCopy[types.Date], nullsLast)
@@ -174,18 +182,14 @@ func newCompareFor(typ types.Type, desc, nullsLast, sqlOrder bool) Compare {
 		}
 		return newCompare(types.GenericAscCompare[types.MoYear], genericCopy[types.MoYear], nullsLast)
 	case types.T_json:
-		if sqlOrder {
-			return &jsonCompare{
-				desc:        desc,
-				nullsLast:   nullsLast,
-				vs:          make([]*vector.Vector, 2),
-				isConstNull: make([]bool, 2),
-			}
-		}
-		return &strCompare{
+		// JSON equality/identity follows MySQL JSON value semantics, never raw
+		// bytes: 1, 1.0 and 1e0 are one value, and members/elements compare by
+		// their own typed semantics. This is the same comparator ORDER BY uses,
+		// so grouping/splitting consumers (window PARTITION BY feeds, transfer
+		// identity checks) agree with the SQL = operator and GROUP BY.
+		return &jsonCompare{
 			desc:        desc,
 			nullsLast:   nullsLast,
-			typ:         typ,
 			vs:          make([]*vector.Vector, 2),
 			isConstNull: make([]bool, 2),
 		}
@@ -194,12 +198,14 @@ func newCompareFor(typ types.Type, desc, nullsLast, sqlOrder bool) Compare {
 		return &strCompare{
 			desc:        desc,
 			nullsLast:   nullsLast,
+			sqlOrder:    sqlOrder,
 			typ:         typ,
 			vs:          make([]*vector.Vector, 2),
 			isConstNull: make([]bool, 2),
 		}
 	case types.T_array_float32, types.T_array_float64,
-		types.T_array_bf16, types.T_array_float16, types.T_array_int8, types.T_array_uint8:
+		types.T_array_bf16, types.T_array_float16, types.T_array_int8, types.T_array_uint8,
+		types.T_array_float8, types.T_array_float4:
 		//NOTE: Used by merge_order, merge_top, top agg operators.
 		return &arrayCompare{
 			desc:        desc,
@@ -242,6 +248,19 @@ func blockidCopy(vecDst, vecSrc []types.Blockid, dst, src int64) {
 	vecDst[dst] = vecSrc[src]
 }
 
+// lowPrecisionCompare orders bf16, float16, float8 and float4 values by their float32
+// value, with the float32 ORDER BY relation (NaNs are peers and sort last).
+func lowPrecisionCompare[T interface{ ToFloat32() float32 }](desc bool) func(T, T) int {
+	if desc {
+		return func(x, y T) int { return types.Float32OrderDescCompare(x.ToFloat32(), y.ToFloat32()) }
+	}
+	return func(x, y T) int { return types.Float32OrderAscCompare(x.ToFloat32(), y.ToFloat32()) }
+}
+
+func valueCopy[T any](vecDst, vecSrc []T, dst, src int64) {
+	vecDst[dst] = vecSrc[src]
+}
+
 func genericCopy[T types.OrderedT](vecDst, vecSrc []T, dst, src int64) {
 	vecDst[dst] = vecSrc[src]
 }
@@ -252,7 +271,6 @@ func newCompare[T any](cmp func(T, T) int, cpy func([]T, []T, int64, int64), nul
 		cpy:         cpy,
 		xs:          make([][]T, 2),
 		ns:          make([]*nulls.Nulls, 2),
-		gs:          make([]*nulls.Nulls, 2),
 		vs:          make([]*vector.Vector, 2),
 		isConstNull: make([]bool, 2),
 		nullsLast:   nullsLast,
@@ -268,14 +286,11 @@ func (c *compare[T]) Set(idx int, vec *vector.Vector) {
 	c.ns[idx] = vec.GetNulls()
 	c.xs[idx] = vector.ExpandFixedCol[T](vec)
 	c.isConstNull[idx] = vec.IsConstNull()
-	c.gs[idx] = vec.GetGrouping()
 }
 
 func (c *compare[T]) Compare(veci, vecj int, vi, vj int64) int {
-	n0 := c.isConstNull[veci] || c.ns[veci].Contains(uint64(vi)) ||
-		c.gs[veci].Contains(uint64(vi))
-	n1 := c.isConstNull[vecj] || c.ns[vecj].Contains(uint64(vj)) ||
-		c.gs[vecj].Contains(uint64(vj))
+	n0 := c.isConstNull[veci] || c.ns[veci].Contains(uint64(vi))
+	n1 := c.isConstNull[vecj] || c.ns[vecj].Contains(uint64(vj))
 	cmp := nullsCompare(n0, n1, c.nullsLast)
 	if cmp != 0 {
 		return cmp - nullsCompareFlag
@@ -284,14 +299,10 @@ func (c *compare[T]) Compare(veci, vecj int, vi, vj int64) int {
 }
 
 func (c *compare[T]) Copy(vecSrc, vecDst int, src, dst int64, proc *process.Process) error {
-	if c.gs[vecSrc].Contains(uint64(src)) ||
-		c.gs[vecDst].Contains(uint64(dst)) {
-		return c.vs[vecDst].Copy(c.vs[vecSrc], dst, src, proc.Mp())
-	}
 	if c.isConstNull[vecSrc] || c.ns[vecSrc].Contains(uint64(src)) {
-		return c.vs[vecDst].Copy(c.vs[vecSrc], dst, src, proc.Mp())
+		return c.vs[vecDst].Copy(c.vs[vecSrc], dst, src, c.vs[vecDst].MPool())
 	} else {
-		nulls.Del(c.ns[vecDst], uint64(dst))
+		c.ns[vecDst].Del(uint64(dst))
 		c.cpy(c.xs[vecDst], c.xs[vecSrc], dst, src)
 	}
 	return nil

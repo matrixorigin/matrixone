@@ -34,8 +34,8 @@ const DecimalIntegerDivUnsignedOverload = 1
 func DecimalIntegerDivReturnType(original []types.Type) (types.Type, bool) {
 	if len(original) != 2 ||
 		!(original[0].Oid.IsDecimal() || original[1].Oid.IsDecimal()) ||
-		!(original[0].Oid.IsDecimal() || original[0].Oid.IsInteger()) ||
-		!(original[1].Oid.IsDecimal() || original[1].Oid.IsInteger()) {
+		!(original[0].Oid.IsDecimal() || original[0].Oid.IsInteger() || original[0].Oid == types.T_bool) ||
+		!(original[1].Oid.IsDecimal() || original[1].Oid.IsInteger() || original[1].Oid == types.T_bool) {
 		return types.Type{}, false
 	}
 	p0, s0, _ := exactDivisionOperandType(original[0], original[0])
@@ -82,15 +82,15 @@ func (fr *FuncGetResult) applyDecimalIntegerDivMetadata(original []types.Type) {
 	}
 }
 
-func decimalIntegerDivUnsignedFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selection *FunctionSelectList) error {
-	shouldError := checkDivisionByZeroBehavior(proc, selection)
+func decimalIntegerDivUnsignedFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	shouldError := checkDivisionByZeroBehavior(proc)
 	if err := decimalBatchArith[types.Decimal256, uint64](parameters, result, proc, length,
 		func(left, right []types.Decimal256, out []uint64, s0, s1 int32, ns *nulls.Nulls) error {
 			return decimalIntegerDivUnsigned(left, right, out, s0, s1, ns, shouldError)
-		}, selection); err != nil {
+		}); err != nil {
 		return err
 	}
-	appendDivisionByZeroWarnings(parameters, result.GetResultVector(), proc, length, selection)
+	appendDivisionByZeroWarnings(parameters, result.GetResultVector(), proc, length)
 	return nil
 }
 
@@ -162,9 +162,9 @@ func decimalIntegerDivUnsignedScaleOverflow(a, b types.Decimal256, adjustment in
 	if adjustment >= 96 {
 		return 0, moerr.NewOutOfRangeNoCtx("BIGINT UNSIGNED", "")
 	}
-	numerator := d256MagnitudeBigInt(a)
+	numerator := a.MagnitudeBigInt()
 	numerator.Mul(numerator, new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(adjustment)), nil))
-	quotient := new(big.Int).Quo(numerator, d256MagnitudeBigInt(b))
+	quotient := new(big.Int).Quo(numerator, b.MagnitudeBigInt())
 	if !quotient.IsUint64() || (negative && quotient.Sign() != 0) {
 		return 0, moerr.NewOutOfRangeNoCtx("BIGINT UNSIGNED", "")
 	}

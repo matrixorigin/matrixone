@@ -15,11 +15,13 @@
 package preinsertunique
 
 import (
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/hashtable"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/fklookup"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
@@ -36,17 +38,25 @@ const (
 	preInsertUniqueAllocationSiteHashDescriptor
 	preInsertUniqueAllocationSiteRetainedData
 	preInsertUniqueAllocationSiteRetainedArea
-	preInsertUniqueAllocationSiteRetainedNulls
-	preInsertUniqueAllocationSiteRetainedGrouping
+	_ // reserved: was preInsertUniqueAllocationSiteRetainedNulls
+	_ // reserved: was preInsertUniqueAllocationSiteRetainedGrouping
 )
 
 type container struct {
-	buf             *batch.Batch
+	buf          *batch.Batch
+	parentChecks []fklookup.Membership
+	// sels holds the input rows of the current batch that are emitted; it is
+	// allocated from the process pool on first use and freed with the
+	// accepted state.
+	sels            bitmap.Bitmap
 	acceptedMaps    []*hashmap.StrHashMap
 	acceptedIters   []hashmap.Iterator
 	acceptedKeyVecs [][]*vector.Vector
 	acceptedTarget  *vector.Vector
-	acceptedRows    []*vector.Vector
+	// acceptedMP is the retained view acceptedTarget and acceptedRows are
+	// created with.
+	acceptedMP   *mpool.MPool
+	acceptedRows []*vector.Vector
 	// INSERT ... SELECT can feed PRE_INSERT_UK in multiple batches. Keep
 	// generated candidates which were not consumed by accepted rows until the
 	// next batch, but only for this operator/statement. The stream stores
@@ -67,6 +77,7 @@ type container struct {
 type PreInsertUnique struct {
 	ctr          container
 	PreInsertCtx *plan.PreInsertUkCtx
+	Parents      []fklookup.Constraint
 	// warningKeyMetadata is immutable for one prepared plan.  Build it lazily
 	// on the first warning-producing batch so ordinary INSERT IGNORE keeps the
 	// existing no-diagnostic fast path, while INSERT ... SELECT does not copy
@@ -78,7 +89,7 @@ type PreInsertUnique struct {
 
 	allocationAccount  *mpool.AllocationAccount
 	hashAllocation     *hashtable.AllocationAccountSelection
-	retainedAllocation *vector.AllocationAccountSelection
+	retainedAllocation *mpool.AccountBinding
 
 	vm.OperatorBase
 }
@@ -103,7 +114,7 @@ func (preInsertUnique *PreInsertUnique) SetAllocationAccount(
 		}
 		return mpool.ErrAllocationAccountMismatch
 	}
-	if len(preInsertUnique.ctr.acceptedMaps) != 0 ||
+	if len(preInsertUnique.ctr.parentChecks) != 0 || len(preInsertUnique.ctr.acceptedMaps) != 0 ||
 		preInsertUnique.ctr.acceptedTarget != nil || len(preInsertUnique.ctr.acceptedRows) != 0 {
 		return mpool.ErrAllocationAccountInvariant
 	}
@@ -116,13 +127,10 @@ func (preInsertUnique *PreInsertUnique) SetAllocationAccount(
 	if err != nil {
 		return err
 	}
-	retainedAllocation, err := vector.NewAllocationAccountSelection(
+	retainedAllocation, err := mpool.NewAccountBinding(
 		account,
 		mpool.AllocationOwnerDML,
 		preInsertUniqueAllocationSiteRetainedData,
-		preInsertUniqueAllocationSiteRetainedArea,
-		preInsertUniqueAllocationSiteRetainedNulls,
-		preInsertUniqueAllocationSiteRetainedGrouping,
 	)
 	if err != nil {
 		return err
@@ -142,7 +150,7 @@ func (preInsertUnique *PreInsertUnique) ClearAllocationAccount(
 	if preInsertUnique.allocationAccount != account {
 		return mpool.ErrAllocationAccountMismatch
 	}
-	if len(preInsertUnique.ctr.acceptedMaps) != 0 ||
+	if len(preInsertUnique.ctr.parentChecks) != 0 || len(preInsertUnique.ctr.acceptedMaps) != 0 ||
 		preInsertUnique.ctr.acceptedTarget != nil || len(preInsertUnique.ctr.acceptedRows) != 0 {
 		return mpool.ErrAllocationAccountInvariant
 	}
@@ -205,6 +213,11 @@ func (preInsertUnique *PreInsertUnique) Free(proc *process.Process, pipelineFail
 }
 
 func (preInsertUnique *PreInsertUnique) freeAcceptedState(proc *process.Process) {
+	for i := range preInsertUnique.ctr.parentChecks {
+		preInsertUnique.ctr.parentChecks[i].Free()
+	}
+	preInsertUnique.ctr.parentChecks = nil
+	preInsertUnique.ctr.sels.Free()
 	for i := range preInsertUnique.ctr.acceptedMaps {
 		if preInsertUnique.ctr.acceptedMaps[i] != nil {
 			preInsertUnique.ctr.acceptedMaps[i].Free()
@@ -214,15 +227,16 @@ func (preInsertUnique *PreInsertUnique) freeAcceptedState(proc *process.Process)
 	preInsertUnique.ctr.acceptedIters = nil
 	preInsertUnique.ctr.acceptedKeyVecs = nil
 	if preInsertUnique.ctr.acceptedTarget != nil {
-		preInsertUnique.ctr.acceptedTarget.Free(proc.Mp())
+		preInsertUnique.ctr.acceptedTarget.Free(preInsertUnique.ctr.acceptedMP)
 	}
 	preInsertUnique.ctr.acceptedTarget = nil
 	for i := range preInsertUnique.ctr.acceptedRows {
 		if preInsertUnique.ctr.acceptedRows[i] != nil {
-			preInsertUnique.ctr.acceptedRows[i].Free(proc.Mp())
+			preInsertUnique.ctr.acceptedRows[i].Free(preInsertUnique.ctr.acceptedMP)
 		}
 	}
 	preInsertUnique.ctr.acceptedRows = nil
+	preInsertUnique.ctr.acceptedMP = nil
 	preInsertUnique.ctr.autoIncrementCandidates.reset(proc.Mp())
 	if preInsertUnique.ctr.acceptedAutoIncrementValues != nil {
 		preInsertUnique.ctr.acceptedAutoIncrementValues.Free()

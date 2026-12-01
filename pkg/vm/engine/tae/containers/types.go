@@ -15,12 +15,7 @@
 package containers
 
 import (
-	"io"
-
-	"github.com/RoaringBitmap/roaring/v2"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
-	"github.com/matrixorigin/matrixone/pkg/container/nulls"
-	"github.com/matrixorigin/matrixone/pkg/container/types"
 	cnVector "github.com/matrixorigin/matrixone/pkg/container/vector"
 )
 
@@ -34,88 +29,21 @@ type ItOpT[T any] func(v T, isNull bool, row int) error
 
 // type ItBytesOp func(v []byte, isNull bool, row int) error
 
-type Vector interface {
-	GetType() *types.Type
+// Vector is the project-wide vector; TAE used to wrap it. The functions in
+// vector.go are what the wrapper's methods were.
+type Vector = *cnVector.Vector
 
-	IsConst() bool
-	IsConstNull() bool
+// VectorPool and the functions below are vector's.
+type VectorPool = cnVector.VectorPool
 
-	// Deep copy ops
-	Get(i int) any
-	Append(v any, isNull bool)
-	CloneWindow(offset, length int, allocator ...*mpool.MPool) Vector
-	CloneWindowWithPool(offset, length int, pool *VectorPool) Vector
-	PreExtend(length int) error
+type VectorPoolOption = cnVector.VectorPoolOption
 
-	WriteTo(w io.Writer) (int64, error)
-	WriteToV1(w io.Writer) (int64, error)
-	ReadFrom(r io.Reader) (int64, error)
-	ReadFromV1(r io.Reader) (int64, error)
-
-	// Shallow Ops
-	ShallowGet(i int) any
-	Window(offset, length int) Vector
-
-	// Deepcopy if const
-	TryConvertConst() Vector
-
-	GetDownstreamVector() *cnVector.Vector
-	setDownstreamVector(vec *cnVector.Vector)
-
-	Update(i int, v any, isNull bool)
-	Compact(*roaring.Bitmap)
-	CompactByBitmap(*nulls.Bitmap)
-
-	Extend(o Vector)
-	ExtendWithOffset(src Vector, srcOff, srcLen int)
-	ExtendVec(o *cnVector.Vector) error
-
-	Foreach(op ItOp, sels *nulls.Bitmap) error
-	ForeachWindow(offset, length int, op ItOp, sels *nulls.Bitmap) error
-
-	Length() int
-	ApproxSize() int
-	Allocated() int
-	GetAllocator() *mpool.MPool
-
-	IsNull(i int) bool
-	HasNull() bool
-	NullMask() *nulls.Nulls
-	// NullCount will consider ConstNull and Const vector
-	NullCount() int
-
-	Close()
-
-	// Test functions
-	Equals(o Vector) bool
-	String() string
-	PPString(num int) string
-	AppendMany(vs []any, isNulls []bool)
-	Delete(i int)
+func NewVectorPool(name string, cnt int, opts ...VectorPoolOption) *VectorPool {
+	return cnVector.NewVectorPool(name, cnt, opts...)
 }
 
-type Batch struct {
-	Attrs   []string
-	Vecs    []Vector
-	Deletes *nulls.Bitmap
-	Nameidx map[string]int
-	Pool    *VectorPool
-	// DataRelease is called to free external data buffers (e.g. fileservice IOVectors)
-	// when the batch was loaded with zero-copy (needCopy=false).
-	DataRelease func()
-}
+func WithAllocationLimit(maxv int) VectorPoolOption { return cnVector.WithAllocationLimit(maxv) }
 
-// BatchSplitter is used to split a batch into several batches
-// with the same size.
-type BatchSplitter struct {
-	internal  *Batch
-	sliceSize int
-	offset    int
-}
+func WithMPool(mp *mpool.MPool) VectorPoolOption { return cnVector.WithMPool(mp) }
 
-type BatchWithVersion struct {
-	*Batch
-	Seqnums    []uint16
-	NextSeqnum uint16
-	Version    uint32
-}
+func ReleaseVector(vec Vector) { cnVector.ReleaseVector(vec) }

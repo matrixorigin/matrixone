@@ -32,7 +32,6 @@ type compare[T any] struct {
 	xs          [][]T
 	cmp         func(T, T) int
 	ns          []*nulls.Nulls
-	gs          []*nulls.Nulls
 	vs          []*vector.Vector
 	isConstNull []bool
 	cpy         func([]T, []T, int64, int64)
@@ -40,8 +39,12 @@ type compare[T any] struct {
 }
 
 type strCompare struct {
-	desc        bool
-	nullsLast   bool
+	desc      bool
+	nullsLast bool
+	// sqlOrder selects the SQL ORDER BY comparison domain (NewOrder). The
+	// zero value keeps the value-identity relation used by equality and
+	// identity consumers (New).
+	sqlOrder    bool
 	typ         types.Type
 	vs          []*vector.Vector
 	isConstNull []bool

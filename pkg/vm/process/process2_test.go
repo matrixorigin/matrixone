@@ -228,6 +228,116 @@ func TestStatementLastInsertIDSemantics(t *testing.T) {
 	require.Equal(t, uint64(8), legacyProc.GetLastInsertID())
 }
 
+func TestODKUResultSummaryOrderingAndSessionSplit(t *testing.T) {
+	last := uint64(500)
+	statement := uint64(0)
+	proc := &Process{Base: &BaseProcess{
+		LastInsertID:          &last,
+		StatementLastInsertID: &statement,
+		ODKUResult:            &ODKUResultState{},
+		ODKUInputOrdinal:      new(uint64),
+	}}
+
+	proc.RecordODKUAction(9, 42, true)
+	proc.RecordODKUAction(3, 7, true)
+	proc.RecordODKUAction(6, 0, false) // zero is a valid fallback value
+	proc.RecordODKUGenerated(8, 101)
+	proc.RecordODKUGenerated(2, 99)
+
+	summary := proc.GetODKUResultSummary()
+	require.True(t, summary.HasGenerated)
+	require.Equal(t, uint64(2), summary.FirstGeneratedOrdinal)
+	require.Equal(t, uint64(99), summary.FirstGeneratedID)
+	require.True(t, summary.HasAction)
+	require.Equal(t, uint64(9), summary.LastActionOrdinal)
+	require.Equal(t, uint64(42), summary.LastActionID)
+	require.True(t, summary.HasSuccessfulAction)
+	require.Equal(t, uint64(9), summary.LastSuccessfulOrdinal)
+	require.Equal(t, uint64(42), summary.LastSuccessfulID)
+	id, generated := proc.GetODKUProtocolID()
+	require.True(t, generated)
+	require.Equal(t, uint64(99), id)
+	require.Equal(t, uint64(500), proc.GetLastInsertID())
+
+	proc.ResetODKUResult()
+	proc.RecordODKUAction(1, 42, true)
+	proc.RecordODKUAction(2, 77, false)
+	proc.MergeODKUResultSummary(ODKUResultSummary{
+		HasAction:             true,
+		LastActionOrdinal:     4,
+		LastActionID:          88,
+		HasSuccessfulAction:   true,
+		LastSuccessfulOrdinal: 3,
+		LastSuccessfulID:      66,
+	})
+	id, generated = proc.GetODKUProtocolID()
+	require.False(t, generated)
+	require.Equal(t, uint64(88), id)
+	require.Equal(t, uint64(4), proc.GetODKUResultSummary().LastActionOrdinal)
+	require.Equal(t, uint64(3), proc.GetODKUResultSummary().LastSuccessfulOrdinal)
+	require.Equal(t, uint64(500), proc.GetLastInsertID())
+
+	proc.ResetODKUResult()
+	proc.RecordODKUAction(0, 0, false)
+	id, generated = proc.GetODKUProtocolID()
+	require.False(t, generated)
+	require.Zero(t, id)
+
+	proc.ResetODKUResult()
+	base0, err := proc.NextODKURemoteOrdinalBase()
+	require.NoError(t, err)
+	base1, err := proc.NextODKURemoteOrdinalBase()
+	require.NoError(t, err)
+	require.Zero(t, base0)
+	require.Equal(t, odkuRemoteOrdinalBlockSize, base1)
+	require.NoError(t, proc.SetODKUInputOrdinalBase(base1))
+	ordinal, err := proc.NextODKUInputOrdinal(1)
+	require.NoError(t, err)
+	require.Equal(t, base1, ordinal)
+	proc.ResetODKUResult()
+	ordinal, err = proc.NextODKUInputOrdinal(1)
+	require.NoError(t, err)
+	require.Equal(t, base1, ordinal, "retry must retain the decoded range")
+}
+
+func TestODKUResultMethodsHandlePartialProcesses(t *testing.T) {
+	var nilProc *Process
+	nilProc.ResetODKUResult()
+	nilProc.RecordODKUGenerated(0, 1)
+	nilProc.RecordODKUAction(0, 1, true)
+	nilProc.MergeODKUResultSummary(ODKUResultSummary{HasAction: true, LastActionID: 1})
+	require.Zero(t, nilProc.GetODKUResultSummary())
+	id, generated := nilProc.GetODKUProtocolID()
+	require.Zero(t, id)
+	require.False(t, generated)
+	_, err := nilProc.NextODKUInputOrdinal(1)
+	require.Error(t, err)
+	_, err = nilProc.NextODKURemoteOrdinalBase()
+	require.Error(t, err)
+	require.Error(t, nilProc.SetODKUInputOrdinalBase(7))
+
+	proc := &Process{Base: &BaseProcess{}}
+	proc.ResetODKUResult()
+	proc.RecordODKUGenerated(0, 1)
+	proc.RecordODKUAction(0, 1, true)
+	proc.MergeODKUResultSummary(ODKUResultSummary{HasAction: true, LastActionID: 1})
+	require.Zero(t, proc.GetODKUResultSummary())
+	_, err = proc.NextODKUInputOrdinal(0)
+	require.Error(t, err)
+	_, err = proc.NextODKUInputOrdinal(-1)
+	require.Error(t, err)
+	_, err = proc.NextODKURemoteOrdinalBase()
+	require.Error(t, err)
+	require.Error(t, proc.SetODKUInputOrdinalBase(7))
+	_, err = proc.NextODKUInputOrdinal(0)
+	require.Error(t, err)
+
+	var nilSummary *ODKUResultSummary
+	nilSummary.RecordGenerated(0, 1)
+	nilSummary.RecordAction(0, 1, true)
+	nilSummary.Merge(ODKUResultSummary{HasAction: true, LastActionID: 1})
+}
+
 func TestFoundRows(t *testing.T) {
 	var nilProc *Process
 	nilProc.BeginFoundRowsStatement(true)
@@ -317,27 +427,18 @@ func TestGetSpillFileServiceError(t *testing.T) {
 func TestOwnedPrepareParamsLifecycle(t *testing.T) {
 	proc := &Process{Base: &BaseProcess{mp: mpool.MustNewZero()}}
 	newParams := func(value string) *vector.Vector {
-		params := vector.NewVec(types.T_text.ToType())
+		params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 		require.NoError(t, vector.AppendBytes(params, []byte(value), false, proc.Mp()))
 		return params
 	}
 
 	plain := newParams("plain")
-	proc.SetOwnedPrepareParamsWithMeta(
-		plain,
-		[]bool{false},
-		[]vector.PrepareParamKind{vector.PrepareParamNone},
-	)
+	proc.SetOwnedPrepareParamsWithIsBin(plain, nil)
 	require.Nil(t, proc.Base.prepareParamsIsBin, "default metadata must keep the zero-allocation path")
 
 	first := newParams("first")
-	proc.SetOwnedPrepareParamsWithMeta(
-		first,
-		[]bool{true},
-		[]vector.PrepareParamKind{vector.PrepareParamDecimal},
-	)
+	proc.SetOwnedPrepareParamsWithIsBin(first, []bool{true})
 	require.True(t, proc.GetPrepareParamIsBin(0))
-	require.Equal(t, vector.PrepareParamDecimal, proc.GetPrepareParamKind(0))
 	require.Zero(t, plain.Length(), "replacing owned default-metadata params must release them")
 	proc.SetPrepareParamsWithIsBin(first, []bool{false})
 	require.Equal(t, 1, first.Length(), "setting the same pointer must not release it")
@@ -363,43 +464,20 @@ func TestOwnedPrepareParamsLifecycle(t *testing.T) {
 	borrowed.Free(proc.Mp())
 }
 
-func TestSetPrepareParamsWithReusableMetaReusesPackedStorage(t *testing.T) {
-	proc := &Process{Base: &BaseProcess{mp: mpool.MustNewZero()}}
-	params := vector.NewVec(types.T_text.ToType())
-	require.NoError(t, vector.AppendBytes(params, []byte("42"), false, proc.Mp()))
-	defer params.Free(proc.Mp())
-
-	metadata := proc.SetPrepareParamsWithReusableTypedMeta(
-		params, nil, []vector.PrepareParamKind{vector.PrepareParamInteger},
-		[]types.T{types.T_int64}, nil, []bool{true})
-	require.Equal(t, vector.PrepareParamInteger, proc.GetPrepareParamKind(0))
-	require.Equal(t, types.T_int64, proc.GetPrepareParamType(0))
-	require.True(t, proc.GetPrepareParamIsBinaryString(0))
-	first := &metadata[0]
-	metadata = proc.SetPrepareParamsWithReusableMeta(
-		params, nil, []vector.PrepareParamKind{vector.PrepareParamDecimal}, metadata)
-	require.Same(t, first, &metadata[0])
-	require.Equal(t, vector.PrepareParamDecimal, proc.GetPrepareParamKind(0))
-	require.Equal(t, types.T_any, proc.GetPrepareParamType(0))
-	require.False(t, proc.GetPrepareParamIsBinaryString(0))
-}
-
 func TestDetachAndRestorePrepareParams(t *testing.T) {
 	proc := &Process{Base: &BaseProcess{mp: mpool.MustNewZero()}}
-	params := vector.NewVec(types.T_text.ToType())
+	params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 	require.NoError(t, vector.AppendBytes(params, []byte("binary"), false, proc.Mp()))
-	proc.SetOwnedPrepareParamsWithMetadata(params, []bool{true}, []bool{true})
+	proc.SetOwnedPrepareParamsWithIsBin(params, []bool{true})
 
 	state := proc.DetachPrepareParams()
 	require.Nil(t, proc.GetPrepareParams())
 	require.False(t, proc.GetPrepareParamIsBin(0))
-	require.False(t, proc.GetPrepareParamIsBinaryString(0))
 	require.Equal(t, 1, params.Length(), "detach must not release owned params")
 
 	proc.BorrowPrepareParams(state)
 	require.Same(t, params, proc.GetPrepareParams())
 	require.True(t, proc.GetPrepareParamIsBin(0))
-	require.True(t, proc.GetPrepareParamIsBinaryString(0))
 	require.False(t, proc.Base.prepareParamsOwned)
 
 	proc.Free()
@@ -408,7 +486,6 @@ func TestDetachAndRestorePrepareParams(t *testing.T) {
 	proc.RestorePrepareParams(state)
 	require.Same(t, params, proc.GetPrepareParams())
 	require.True(t, proc.GetPrepareParamIsBin(0))
-	require.True(t, proc.GetPrepareParamIsBinaryString(0))
 	require.True(t, proc.Base.prepareParamsOwned)
 
 	proc.Free()
@@ -421,6 +498,30 @@ func TestGetPrepareParamsAtWithoutParams(t *testing.T) {
 	value, err := proc.GetPrepareParamsAt(0)
 	require.Error(t, err)
 	require.Nil(t, value)
+}
+
+func TestODKUOrdinalReservationRejectsBeforeMutation(t *testing.T) {
+	proc := &Process{Base: &BaseProcess{ODKUInputOrdinal: new(uint64), ODKUResult: &ODKUResultState{}}}
+	require.NoError(t, proc.SetODKUInputOrdinalBase(odkuRemoteOrdinalBlockSize))
+	start, err := proc.reserveODKUInputOrdinals(odkuRemoteOrdinalBlockSize)
+	require.NoError(t, err)
+	require.Equal(t, odkuRemoteOrdinalBlockSize, start)
+	end := *proc.Base.ODKUInputOrdinal
+	_, err = proc.NextODKUInputOrdinal(1)
+	require.Error(t, err)
+	require.Equal(t, end, *proc.Base.ODKUInputOrdinal)
+	proc.ResetODKUResult()
+	start, err = proc.NextODKUInputOrdinal(1)
+	require.NoError(t, err)
+	require.Equal(t, odkuRemoteOrdinalBlockSize, start)
+	max := ^uint64(0)
+	require.Error(t, proc.SetODKUInputOrdinalBase(max))
+	require.Equal(t, start+1, *proc.Base.ODKUInputOrdinal)
+	proc.Base.odkuInputOrdinalLimit = 0
+	*proc.Base.ODKUInputOrdinal = max - 1
+	_, err = proc.NextODKURemoteOrdinalBase()
+	require.Error(t, err)
+	require.Equal(t, max-1, *proc.Base.ODKUInputOrdinal)
 }
 
 func TestSQLFileAccessContextIsAcquisitionScoped(t *testing.T) {

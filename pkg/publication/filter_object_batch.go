@@ -17,11 +17,10 @@ package publication
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"math"
 
 	"github.com/RoaringBitmap/roaring/v2"
-	"github.com/matrixorigin/matrixone/pkg/common/malloc"
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/compress"
@@ -29,7 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
-	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/sort"
@@ -70,7 +68,7 @@ func readSingleBlockToBatch(
 	// Create vectors for this block
 	vecs := make([]*vector.Vector, len(cols))
 	for i, typ := range typs {
-		vecs[i] = vector.NewVec(typ)
+		vecs[i] = vector.NewVec(typ, mp)
 	}
 
 	for i, seqnum := range cols {
@@ -133,11 +131,6 @@ func readSingleBlockToBatch(
 	// Create batch
 	bat := batch.NewWithSize(len(cols))
 	bat.Vecs = vecs
-	attrs := make([]string, len(cols))
-	for i := range cols {
-		attrs[i] = fmt.Sprintf("col_%d", i)
-	}
-	bat.SetAttributes(attrs)
 	bat.SetRowCount(vecs[0].Length())
 
 	return bat, nil
@@ -211,36 +204,10 @@ func convertObjectToBatch(
 	snapshotTS types.TS,
 	localFS fileservice.FileService,
 	mp *mpool.MPool,
-) (*containers.Batch, error) {
-	// Step 1: Read object meta from objectContent bytes
-	metaExtent := stats.Extent()
-	if int(metaExtent.Offset()+metaExtent.Length()) > len(objectContent) {
-		return nil, moerr.NewInternalErrorf(ctx, "object content too small for meta extent")
-	}
-	metaBytes := objectContent[metaExtent.Offset() : metaExtent.Offset()+metaExtent.Length()]
-
-	// Check if meta needs decompression (same as ReadExtent does)
-	var decompressedMetaBytes []byte
-	var decompressedMetaBuf fscache.Data
-	if metaExtent.Alg() == compress.None {
-		decompressedMetaBytes = metaBytes
-	} else {
-		// Allocate buffer for decompressed data
-		allocator := fileservice.DefaultCacheDataAllocator()
-		decompressedMetaBuf = allocator.AllocateCacheDataWithHint(ctx, int(metaExtent.OriginSize()), malloc.NoClear)
-		bs, err := compress.Decompress(metaBytes, decompressedMetaBuf.Bytes(), compress.Lz4)
-		if err != nil {
-			if decompressedMetaBuf != nil {
-				decompressedMetaBuf.Release()
-			}
-			return nil, moerr.NewInternalErrorf(ctx, "failed to decompress meta data: %v", err)
-		}
-		decompressedMetaBytes = decompressedMetaBuf.Bytes()[:len(bs)]
-		// Clone the data to ensure meta doesn't hold reference to buffer
-		decompressedMetaBytes = append([]byte(nil), decompressedMetaBytes...)
-		if decompressedMetaBuf != nil {
-			decompressedMetaBuf.Release()
-		}
+) (*batch.BatchWithDeletes, error) {
+	decompressedMetaBytes, err := readObjectMetadataBytes(ctx, objectContent, stats)
+	if err != nil {
+		return nil, err
 	}
 
 	meta := objectio.MustObjectMeta(decompressedMetaBytes)
@@ -248,28 +215,11 @@ func convertObjectToBatch(
 	dataMeta := meta.MustGetMeta(objectio.SchemaData)
 	blkCnt := dataMeta.BlockCount()
 	if blkCnt == 0 {
-		return containers.NewBatch(), nil
+		return batch.NewBatchWithDeletes(0), nil
 	}
 
-	// Step 2: Get column information from first block meta
-	firstBlkMeta := dataMeta.GetBlockMeta(0)
-	maxSeqnum := firstBlkMeta.GetMaxSeqnum()
-
-	// Step 3: Prepare columns and types
-	// For appendable objects, we need to include commit TS column
-	cols := make([]uint16, 0, maxSeqnum+3)
-	typs := make([]types.Type, 0, maxSeqnum+3)
-
-	// Add data columns
-	for seqnum := uint16(0); seqnum <= maxSeqnum; seqnum++ {
-		colMeta := firstBlkMeta.ColumnMeta(seqnum)
-		if colMeta.DataType() == 0 {
-			continue // Skip invalid columns
-		}
-		cols = append(cols, seqnum)
-		typ := types.T(colMeta.DataType()).ToType()
-		typs = append(typs, typ)
-	}
+	// Reserve space for the commit and abort columns of appendable objects.
+	cols, typs, maxSeqnum := publicationObjectColumns(dataMeta.GetBlockMeta(0), 3)
 
 	// Add commit TS column for appendable objects
 	cols = append(cols, objectio.SEQNUM_COMMITTS)
@@ -288,7 +238,7 @@ func convertObjectToBatch(
 		if !ownershipTransferred {
 			for _, vec := range vecs {
 				if vec != nil {
-					vec.Close()
+					containers.ReleaseVector(vec)
 				}
 			}
 		}
@@ -308,8 +258,8 @@ func convertObjectToBatch(
 				pos, ok := objectio.ResolveSpecialColumnLayout(blkMeta).Resolve(seqnum)
 				if !ok {
 					if seqnum == objectio.SEQNUM_ABORT {
-						for range int(blkMeta.GetRows()) {
-							vecs[i].Append(false, false)
+						if err := vector.AppendMultiFixed(vecs[i], false, false, int(blkMeta.GetRows()), vecs[i].MPool()); err != nil {
+							return nil, err
 						}
 						continue
 					}
@@ -322,7 +272,9 @@ func convertObjectToBatch(
 					// Generate null values for missing columns
 					length := int(blkMeta.GetRows())
 					for j := 0; j < length; j++ {
-						vecs[i].Append(nil, true)
+						if err := vector.AppendAny(vecs[i], nil, true, vecs[i].MPool()); err != nil {
+							return nil, err
+						}
 					}
 					continue
 				}
@@ -350,70 +302,61 @@ func convertObjectToBatch(
 			vec := obj.(*vector.Vector)
 
 			// Extend result vector with this block's data
-			if err := vecs[i].ExtendVec(vec); err != nil {
+			if err := vecs[i].UnionBatch(vec, 0, vec.Length(), nil, vecs[i].MPool()); err != nil {
 				return nil, moerr.NewInternalErrorf(ctx, "failed to extend vector: %v", err)
 			}
 		}
 	}
 
 	// Step 5: Create batch with columns
-	bat := containers.NewBatch()
-	for i, vec := range vecs {
-		var attr string
-		if cols[i] == objectio.SEQNUM_COMMITTS {
-			attr = objectio.TombstoneAttr_CommitTs_Attr
-		} else if cols[i] == objectio.SEQNUM_ABORT {
-			attr = objectio.TombstoneAttr_Abort_Attr
-		} else {
-			attr = fmt.Sprintf("tmp_%d", i)
-		}
-		bat.AddVector(attr, vec)
+	bat := batch.NewBatchWithDeletes(len(vecs))
+	for _, vec := range vecs {
+		bat.AddVector(vec)
 	}
 
 	ownershipTransferred = true
 	return bat, nil
 }
 
+// mvccColumns returns the positions of the commit timestamps and the abort
+// flags of bat, a batch of convertObjectToBatch: its last two columns.
+func mvccColumns(ctx context.Context, bat *batch.BatchWithDeletes) (commitTSIdx, abortIdx int, err error) {
+	commitTSIdx, abortIdx = len(bat.Vecs)-2, len(bat.Vecs)-1
+	if commitTSIdx < 0 ||
+		bat.Vecs[commitTSIdx].GetType().Oid != types.T_TS ||
+		bat.Vecs[abortIdx].GetType().Oid != types.T_bool {
+		return 0, 0, moerr.NewInternalError(ctx, "batch does not end with the MVCC columns")
+	}
+	return
+}
+
 // filterBatchBySnapshotTS removes appendable-object rows that are not visible at
 // the snapshot, including rows whose persisted abort marker is set.
 func filterBatchBySnapshotTS(
 	ctx context.Context,
-	bat *containers.Batch,
+	bat *batch.BatchWithDeletes,
 	snapshotTS types.TS,
 	mp *mpool.MPool,
-) (*containers.Batch, []uint32, error) {
+) (*batch.BatchWithDeletes, []uint32, error) {
 	if bat == nil {
 		return nil, nil, nil
 	}
 
-	// Find the commit TS column
-	commitTSVec := bat.GetVectorByName(objectio.TombstoneAttr_CommitTs_Attr)
-	if commitTSVec == nil {
-		return nil, nil, moerr.NewInternalErrorf(ctx, "commit TS column not found in batch")
-	}
-
-	// Verify the column type is TS
-	if commitTSVec.GetType().Oid != types.T_TS {
-		return nil, nil, moerr.NewInternalErrorf(ctx, "commit TS column type mismatch: expected TS, got %s", commitTSVec.GetType().String())
+	commitTSIdx, abortIdx, err := mvccColumns(ctx, bat)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	// Get commit TS values
-	commitTSs := vector.MustFixedColWithTypeCheck[types.TS](commitTSVec.GetDownstreamVector())
-	var aborts []bool
-	if abortPos, ok := bat.Nameidx[objectio.TombstoneAttr_Abort_Attr]; ok {
-		abortVec := bat.Vecs[abortPos]
-		if abortVec.GetType().Oid != types.T_bool {
-			return nil, nil, moerr.NewInternalErrorf(ctx, "abort column has invalid type")
-		}
-		aborts = vector.MustFixedColWithTypeCheck[bool](abortVec.GetDownstreamVector())
-		if len(aborts) != len(commitTSs) {
-			return nil, nil, moerr.NewInternalErrorf(
-				ctx,
-				"abort column length %d does not match commit TS length %d",
-				len(aborts),
-				len(commitTSs),
-			)
-		}
+	commitTSs := vector.MustFixedColWithTypeCheck[types.TS](bat.Vecs[commitTSIdx])
+	aborts := vector.MustFixedColWithTypeCheck[bool](bat.Vecs[abortIdx])
+	if len(aborts) != len(commitTSs) {
+		return nil, nil, moerr.NewInternalErrorf(
+			ctx,
+			"abort column length %d does not match commit TS length %d",
+			len(aborts),
+			len(commitTSs),
+		)
 	}
 
 	// Build a bitmap of rows hidden at the snapshot and retain the original
@@ -421,7 +364,7 @@ func filterBatchBySnapshotTS(
 	deletes := roaring.New()
 	originalRowOffsets := make([]uint32, 0, len(commitTSs))
 	for i, ts := range commitTSs {
-		if ts.GT(&snapshotTS) || (aborts != nil && aborts[i]) {
+		if ts.GT(&snapshotTS) || aborts[i] {
 			deletes.Add(uint32(i))
 			continue
 		}
@@ -434,8 +377,20 @@ func filterBatchBySnapshotTS(
 	}
 
 	// Compact all vectors to remove deleted rows
+	var dels bitmap.Bitmap
+	dels.Init(mp)
+	defer dels.Free()
+	if err := dels.InitWithSize(int64(len(commitTSs)), mp); err != nil {
+		return nil, nil, err
+	}
+	itr := deletes.Iterator()
+	for itr.HasNext() {
+		dels.Add(uint64(itr.Next()))
+	}
 	for _, vec := range bat.Vecs {
-		vec.Compact(deletes)
+		if err := vec.ShrinkByMask(&dels, true, 0, vec.MPool()); err != nil {
+			return nil, nil, err
+		}
 	}
 
 	return bat, originalRowOffsets, nil
@@ -449,7 +404,7 @@ func filterBatchBySnapshotTS(
 // Also returns rowOffsetMap: maps original rowoffset to new rowoffset after sorting
 func createObjectFromBatch(
 	ctx context.Context,
-	bat *containers.Batch,
+	bat *batch.BatchWithDeletes,
 	originalRowOffsets []uint32,
 	originalStats *objectio.ObjectStats,
 	snapshotTS types.TS,
@@ -500,32 +455,23 @@ func createObjectFromBatch(
 	}
 
 	for i := 0; i < len(cnBat.Vecs); i++ {
-		if err := cnBat.Vecs[i].Shuffle(sortedIdx, mp); err != nil {
+		if err := cnBat.Vecs[i].Permute(sortedIdx, mp); err != nil {
 			return objectio.ObjectStats{}, nil, moerr.NewInternalErrorf(ctx, "failed to shuffle vector: %v", err)
 		}
 	}
 
 	// Step 3: Remove appendable-only MVCC columns.
-	commitTSIdx, abortIdx := -1, -1
-	for i, attr := range cnBat.Attrs {
-		if attr == objectio.TombstoneAttr_CommitTs_Attr {
-			commitTSIdx = i
-		} else if attr == objectio.TombstoneAttr_Abort_Attr {
-			abortIdx = i
-		}
-	}
-	if commitTSIdx == -1 || abortIdx == -1 {
-		return objectio.ObjectStats{}, nil, moerr.NewInternalErrorf(ctx, "MVCC columns not found")
+	commitTSIdx, abortIdx, err := mvccColumns(ctx, bat)
+	if err != nil {
+		return objectio.ObjectStats{}, nil, err
 	}
 
 	// Create new batch without commit TS and abort.
 	newBat := &batch.Batch{
-		Vecs:  make([]*vector.Vector, 0, len(cnBat.Vecs)-2),
-		Attrs: make([]string, 0, len(cnBat.Attrs)-2),
+		Vecs: make([]*vector.Vector, 0, len(cnBat.Vecs)-2),
 	}
 	for i, vec := range cnBat.Vecs {
 		if i != commitTSIdx && i != abortIdx {
-			newBat.Attrs = append(newBat.Attrs, cnBat.Attrs[i])
 			newBat.Vecs = append(newBat.Vecs, vec)
 		}
 	}
@@ -595,7 +541,7 @@ func createObjectFromBatch(
 	// Write batch to appropriate schema
 	// WriteBatch will use isTombstone flag to write to correct schema (SchemaData or SchemaTombstone)
 	// and build objMetaBuilder and update zonemap
-	_, err := writer.WriteBatch(newBat)
+	_, err = writer.WriteBatch(newBat)
 	if err != nil {
 		return objectio.ObjectStats{}, nil, moerr.NewInternalErrorf(ctx, "failed to write batch: %v", err)
 	}

@@ -23,11 +23,11 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/wal"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
@@ -92,7 +92,7 @@ func Open(
 		Dir:       dirname,
 		Opts:      opts,
 		Closed:    new(atomic.Value),
-		usageMemo: logtail.NewTNUsageMemo(nil),
+		usageMemo: logtail.NewTNUsageMemo(),
 	}
 	for _, opt := range dbOpts {
 		opt(db)
@@ -111,7 +111,8 @@ func Open(
 
 	logutil.Info(Phase_Open + "-open-wal-start")
 	if opts.WalClientFactory != nil {
-		db.Wal = wal.NewLogserviceHandle(opts.WalClientFactory)
+		db.Wal = wal.NewLogserviceHandleWithContext(
+			opts.WalClientFactory, opts.WalContextClientFactory, opts.MaxWALRecordSize)
 	} else {
 		db.Wal = wal.NewLocalHandle(dirname, WALDir, nil)
 	}
@@ -125,6 +126,10 @@ func Open(
 	)
 	rollbackSteps.Add("rollback open scheduler", func() error {
 		scheduler.Stop()
+		if db.Runtime != nil {
+			db.Runtime.VectorPool.Small.Close()
+			db.Runtime.VectorPool.Transient.Close()
+		}
 		return nil
 	})
 
@@ -146,7 +151,6 @@ func Open(
 		logutil.Error(Phase_Open+"-open-catalog-error", zap.Error(err))
 		return
 	}
-	db.usageMemo.C = db.Catalog
 	rollbackSteps.Add("rollback open catalog", func() error {
 		db.Catalog.Close()
 		return nil
@@ -162,18 +166,6 @@ func Open(
 	return
 }
 
-// TODO: remove it
-// func checkObjectState(db *DB) {
-// 	p := &catalog.LoopProcessor{}
-// 	p.ObjectFn = func(oe *catalog.ObjectEntry) error {
-// 		if oe.IsAppendable() == oe.IsSorted() {
-// 			panic(fmt.Sprintf("logic err %v", oe.ID.String()))
-// 		}
-// 		return nil
-// 	}
-// 	db.Catalog.RecurLoop(p)
-// }
-
 func mpoolAllocatorSubTask() {
 	v2.MemTAEDefaultAllocatorGauge.Set(float64(common.DefaultAllocator.CurrNB()))
 	v2.MemTAEDefaultHighWaterMarkGauge.Set(float64(common.DefaultAllocator.Stats().HighWaterMark.Load()))
@@ -184,8 +176,8 @@ func mpoolAllocatorSubTask() {
 	v2.MemTAESmallAllocatorGauge.Set(float64(common.SmallAllocator.CurrNB()))
 	v2.MemTAESmallHighWaterMarkGauge.Set(float64(common.SmallAllocator.Stats().HighWaterMark.Load()))
 
-	v2.MemTAEVectorPoolDefaultAllocatorGauge.Set(float64(containers.GetDefaultVectorPoolALLocator().CurrNB()))
-	v2.MemTAEVectorPoolDefaultHighWaterMarkGauge.Set(float64(containers.GetDefaultVectorPoolALLocator().Stats().HighWaterMark.Load()))
+	v2.MemTAEVectorPoolDefaultAllocatorGauge.Set(float64(vector.GetDefaultVectorPoolALLocator().CurrNB()))
+	v2.MemTAEVectorPoolDefaultHighWaterMarkGauge.Set(float64(vector.GetDefaultVectorPoolALLocator().Stats().HighWaterMark.Load()))
 
 	v2.MemTAELogtailAllocatorGauge.Set(float64(common.LogtailAllocator.CurrNB()))
 	v2.MemTAELogtailHighWaterMarkGauge.Set(float64(common.LogtailAllocator.Stats().HighWaterMark.Load()))

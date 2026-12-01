@@ -15,9 +15,11 @@
 package types
 
 import (
+	"context"
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/stretchr/testify/require"
 )
 
@@ -99,6 +101,26 @@ func TestParseEnum(t *testing.T) {
 	}
 }
 
+func TestNormalizeEnumValues(t *testing.T) {
+	values, err := NormalizeEnumValues(context.Background(), []string{"red  ", "  blue", "GREEN", "", "中文 "})
+	require.NoError(t, err)
+	require.Equal(t, []string{"red", "  blue", "GREEN", "", "中文"}, values)
+
+	for _, dup := range [][]string{
+		{"a", "a "}, {"a", "A"}, {" ", ""}, {"", "   "}, {"x ", "X  "},
+		// Duplicate detection uses the assignment equivalence
+		// (strings.EqualFold), where final sigma folds with capital sigma.
+		{"Σ ", "ς"}, {"K", "\u212a"},
+	} {
+		_, err = NormalizeEnumValues(context.Background(), dup)
+		require.ErrorContains(t, err, "duplicate enum member", "%q", dup)
+	}
+	// Only ASCII space is trailing padding; NBSP and leading spaces count.
+	values, err = NormalizeEnumValues(context.Background(), []string{"a", "a ", " a", "a\t"})
+	require.NoError(t, err)
+	require.Equal(t, []string{"a", "a ", " a", "a\t"}, values)
+}
+
 func TestParseEnumIndex(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -171,6 +193,22 @@ func TestEmptyEnumDomain(t *testing.T) {
 	}
 }
 
+func TestParseEnumValueBoundaries(t *testing.T) {
+	for _, domain := range []string{"", "a,b,c", ",,", strings.Repeat(",", 65535), strings.Repeat(",", 65536)} {
+		members := strings.Split(domain, ",")
+		for _, number := range []uint16{0, 1, 2, 3, 4, 65535} {
+			got, err := ParseEnumValue(domain, number)
+			if number == 0 || number > uint16(len(members)) {
+				require.EqualError(t, err, moerr.NewInternalErrorNoCtxf("convert to MySQL enum failed: number %d overflow enum boundary [1, %d]", number, len(members)).Error())
+				require.Zero(t, got)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, Enum(number), got)
+			}
+		}
+	}
+}
+
 func TestEnumAssignmentParsing(t *testing.T) {
 	const domain = "l01,l02,l03,l04,l05,l06,l07,l08,l09,l10"
 	for _, tc := range []struct {
@@ -225,7 +263,13 @@ func TestEnumAssignmentParsing(t *testing.T) {
 	}{
 		{"02,x,y,2,z", "02", 1}, {"02,x,y,2,z", "2 ", 4},
 		{"", " ", 1}, {",a", "", 1},
+		// Raw labels keep their released precedence in legacy definitions
+		// that new DDL would reject as duplicates after trimming.
 		{"a ,a", "a ", 1}, {"a ,a", "a", 2}, {"a ,a", "a  ", 2},
+		{" ,red,", "", 3}, {" ,red,", " ", 1}, {" ,red,", "  ", 3},
+		// Padded stored labels also match their trimmed spelling.
+		{"a ,b", "a", 1}, {"a ,b", "a  ", 1}, {"a,b", "a ", 1},
+		{" ,red ,", "RED", 2}, {" ,red ,", "red  ", 2}, {" ,red ,", "red ", 2},
 	} {
 		got, truncated, err := ParseEnumAssignment(tc.def, tc.input)
 		require.NoError(t, err)
