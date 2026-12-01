@@ -231,6 +231,7 @@ type asofBuildLeftGroup struct {
 }
 
 type HashJoin struct {
+	siblingLookup lookupProbeState
 	// ExistenceOnly emits a Boolean marker for a proven EXISTS consumer.
 	// Ordinary MARK retains its three-valued comparison contract.
 	ExistenceOnly bool
@@ -412,6 +413,7 @@ func (hashJoin *HashJoin) Release() {
 }
 
 func (hashJoin *HashJoin) Reset(proc *process.Process, pipelineFailed bool, err error) {
+	hashJoin.siblingLookup = lookupProbeState{}
 	if hashJoin.JoinDiagnostic != nil {
 		hashJoin.JoinDiagnostic.Reset()
 	}
@@ -453,6 +455,7 @@ func (hashJoin *HashJoin) Reset(proc *process.Process, pipelineFailed bool, err 
 }
 
 func (hashJoin *HashJoin) Free(proc *process.Process, pipelineFailed bool, err error) {
+	hashJoin.siblingLookup = lookupProbeState{}
 	if hashJoin.JoinDiagnostic != nil {
 		hashJoin.JoinDiagnostic.Reset()
 	}
