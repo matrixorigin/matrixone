@@ -75,16 +75,12 @@ type OpaqueValueEncoder struct {
 // NewOpaqueValueEncoder selects the subtype, BIT width, and null handling once.
 // It returns false for types outside the aggregate opaque family.
 func NewOpaqueValueEncoder(ctx context.Context, v *vector.Vector) (OpaqueValueEncoder, bool) {
-	return newOpaqueValueEncoder(ctx, v, false)
-}
-
-func newOpaqueValueEncoder(ctx context.Context, v *vector.Vector, scalar bool) (OpaqueValueEncoder, bool) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	typ := v.GetType()
 	fieldType, binaryType := mysqlOpaqueFieldType(typ.Oid)
-	if !scalar && !binaryType && typ.Oid != types.T_bit {
+	if !binaryType && typ.Oid != types.T_bit {
 		return OpaqueValueEncoder{}, false
 	}
 
@@ -92,13 +88,12 @@ func newOpaqueValueEncoder(ctx context.Context, v *vector.Vector, scalar bool) (
 	nullAppend := func(dst []byte, _ int) ([]byte, error) {
 		return append(dst, bytejson.TpCodeLiteral, bytejson.LiteralNull), nil
 	}
-	if v.IsConstNull() || typ.Oid == types.T_any {
+	if v.IsConstNull() {
 		return OpaqueValueEncoder{Size: nullSize, Append: nullAppend}, true
 	}
 
 	var encoder OpaqueValueEncoder
-	switch {
-	case binaryType:
+	if binaryType {
 		values, area := vector.MustVarlenaRawData(v)
 		encoder.Size = func(row int) (int, error) {
 			return bytejson.MySQLOpaqueValueSize(fieldType, len(values[row].GetByteSlice(area)))
@@ -106,25 +101,22 @@ func newOpaqueValueEncoder(ctx context.Context, v *vector.Vector, scalar bool) (
 		encoder.Append = func(dst []byte, row int) ([]byte, error) {
 			return bytejson.AppendMySQLOpaque(dst, fieldType, values[row].GetByteSlice(area))
 		}
-	case typ.Oid == types.T_bit:
+	} else {
 		byteLen, err := bitPayloadLen(typ.Width, ctx)
 		if err != nil {
 			encoder = opaqueValueEncoderError(err)
-			break
+		} else {
+			width := max(typ.Width, 1)
+			mask := ^uint64(0) >> uint(64-width)
+			values := vector.MustFixedColNoTypeCheck[uint64](v)
+			size, err := bytejson.MySQLOpaqueValueSize(mysqlTypeBit, byteLen)
+			encoder.Size = func(int) (int, error) { return size, err }
+			encoder.Append = func(dst []byte, row int) ([]byte, error) {
+				var raw [8]byte
+				binary.BigEndian.PutUint64(raw[:], values[row]&mask)
+				return bytejson.AppendMySQLOpaque(dst, mysqlTypeBit, raw[8-byteLen:])
+			}
 		}
-		width := max(typ.Width, 1)
-		mask := ^uint64(0) >> uint(64-width)
-		values := vector.MustFixedColNoTypeCheck[uint64](v)
-		size, err := bytejson.MySQLOpaqueValueSize(mysqlTypeBit, byteLen)
-		encoder.Size = func(int) (int, error) { return size, err }
-		encoder.Append = func(dst []byte, row int) ([]byte, error) {
-			var raw [8]byte
-			binary.BigEndian.PutUint64(raw[:], values[row]&mask)
-			return bytejson.AppendMySQLOpaque(dst, mysqlTypeBit, raw[8-byteLen:])
-		}
-	default:
-		encoder = opaqueValueEncoderError(moerr.NewInvalidInputf(ctx,
-			"unsupported opaque type for JSON conversion: %s", typ.String()))
 	}
 
 	if !v.IsConst() && v.HasNull() {
@@ -153,40 +145,6 @@ func opaqueValueEncoderError(err error) OpaqueValueEncoder {
 		Size:   func(int) (int, error) { return 0, err },
 		Append: func(dst []byte, _ int) ([]byte, error) { return dst, err },
 	}
-}
-
-// OpaqueValueSize returns the exact binary JSON size of a single scalar.
-func OpaqueValueSize(ctx context.Context, v *vector.Vector, row int) (int, error) {
-	if v.IsConst() {
-		row = 0
-	}
-	encoder, _ := newOpaqueValueEncoder(ctx, v, true)
-	return encoder.Size(row)
-}
-
-// AppendOpaqueValue appends the canonical binary JSON encoding of one scalar.
-func AppendOpaqueValue(ctx context.Context, dst []byte, v *vector.Vector, row int) ([]byte, error) {
-	if v.IsConst() {
-		row = 0
-	}
-	encoder, _ := newOpaqueValueEncoder(ctx, v, true)
-	return encoder.Append(dst, row)
-}
-
-// BuildOpaqueValue constructs the same canonical scalar used by the SQL JSON
-// constructors. It intentionally accepts only the aggregate opaque family so
-// Geometry/ENUM/SET/UUID/vector and ordinary JSON values retain their existing
-// aggregate semantics.
-func BuildOpaqueValue(
-	ctx context.Context,
-	v *vector.Vector,
-	row int,
-) (bytejson.ByteJson, error) {
-	data, err := AppendOpaqueValue(ctx, nil, v, row)
-	if err != nil {
-		return bytejson.ByteJson{}, err
-	}
-	return types.DecodeJson(data), nil
 }
 
 // FromVector converts one resolved SQL value to the scalar representation used

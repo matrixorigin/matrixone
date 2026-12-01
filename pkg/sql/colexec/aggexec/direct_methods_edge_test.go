@@ -601,11 +601,10 @@ func TestJSONAggregateValueEncodingTypeMatrix(t *testing.T) {
 	} {
 		vec := vector.NewVec(typ, mp)
 		require.NoError(t, vector.AppendBytes(vec, []byte{1}, false, mp))
-		size, err := jsonAggregateValueSize(
-			vec, 0)
+		encoder := jsonAggregateValueEncoder(vec, nil, false)
+		size, err := encoder.Size(0)
 		require.NoError(t, err)
-		encoded, err := appendJSONAggregateValue(
-			make([]byte, 0, size), vec, 0)
+		encoded, err := encoder.Append(make([]byte, 0, size), 0)
 		require.NoError(t, err)
 		require.Len(t, encoded, size)
 		require.Equal(t, bytejson.TpCodeBlob, types.DecodeJson(encoded).Type)
@@ -613,11 +612,10 @@ func TestJSONAggregateValueEncodingTypeMatrix(t *testing.T) {
 	}
 	bit := vector.NewVec(types.New(types.T_bit, 8, 0), mp)
 	require.NoError(t, vector.AppendFixed(bit, uint64(0xaa), false, mp))
-	size, err := jsonAggregateValueSize(
-		bit, 0)
+	encoder := jsonAggregateValueEncoder(bit, nil, false)
+	size, err := encoder.Size(0)
 	require.NoError(t, err)
-	encoded, err := appendJSONAggregateValue(
-		make([]byte, 0, size), bit, 0)
+	encoded, err := encoder.Append(make([]byte, 0, size), 0)
 	require.NoError(t, err)
 	require.Len(t, encoded, size)
 	value := types.DecodeJson(encoded)

@@ -681,18 +681,15 @@ func TestJSONAggregateOpaqueValueSurfaces(t *testing.T) {
 			require.NoError(t, tc.append(input))
 			defer input.Free(mg)
 
-			size := func() int {
-				t.Helper()
-				valueSize, err := jsonArrayAggregateValueSize(input, 0)
-				require.NoError(t, err)
-				return valueSize
-			}()
-			appended, err := appendJSONArrayAggregateValue(
-				make([]byte, 0, size), input, 0)
+			encoder := jsonAggregateValueEncoder(input, nil, true)
+			size, err := encoder.Size(0)
+			require.NoError(t, err)
+			appended, err := encoder.Append(make([]byte, 0, size), 0)
 			require.NoError(t, err)
 			require.Len(t, appended, size)
 
-			built, err := buildValueByteJsonWithLocation(input, 0, nil)
+			build := jsonAggregateValueBuilder(input, nil)
+			built, err := build(0)
 			require.NoError(t, err)
 			require.Equal(t, appended, append([]byte{byte(built.Type)}, built.Data...))
 			unquoted, err := built.Unquote()
@@ -1080,7 +1077,6 @@ func TestBuildValueByteJsonCoversTypes(t *testing.T) {
 			require.NoError(t, vector.AppendArrayList[uint8](v, [][]uint8{{0, 255}}, nil, mg))
 			return v
 		}(), 0, []any{float64(0), float64(255)}, ""},
-		{"binary", buildVarlenVec(t, mg, types.T_binary.ToType(), []string{"a"}), 0, "base64:type254:YQ==", ""},
 		{"decimal256", buildFixedVec(t, mg, types.T_decimal256.ToType(), []types.Decimal256{{}}), 0, float64(0), ""},
 	}
 

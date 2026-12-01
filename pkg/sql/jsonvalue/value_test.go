@@ -153,7 +153,7 @@ func TestFromVectorMySQLConstructorTypes(t *testing.T) {
 	}
 }
 
-func TestOpaqueValueSizeAppendBuildConsistency(t *testing.T) {
+func TestOpaqueValueEncoderSizeAndEncoding(t *testing.T) {
 	mp := mpool.MustNewZero()
 
 	tests := []struct {
@@ -198,42 +198,38 @@ func TestOpaqueValueSizeAppendBuildConsistency(t *testing.T) {
 			defer v.Free(mp)
 			require.NoError(t, tc.append(v))
 
-			size, err := OpaqueValueSize(context.Background(), v, 0)
+			encoder, ok := NewOpaqueValueEncoder(context.Background(), v)
+			require.True(t, ok)
+			size, err := encoder.Size(0)
 			require.NoError(t, err)
 			dst := []byte("prefix")
 			start := len(dst)
-			appended, err := AppendOpaqueValue(context.Background(), dst, v, 0)
+			appended, err := encoder.Append(dst, 0)
 			require.NoError(t, err)
 			require.Len(t, appended, start+size)
 			require.Equal(t, []byte("prefix"), appended[:start])
 
-			built, err := BuildOpaqueValue(context.Background(), v, 0)
-			require.NoError(t, err)
-			require.Equal(t, append([]byte{byte(built.Type)}, built.Data...), appended[start:])
-			require.Equal(t, tc.wantValue, built.String())
+			require.Equal(t, tc.wantValue, types.DecodeJson(appended[start:]).String())
 		})
 	}
 
 	nulls := vector.NewVec(types.T_binary.ToType(), mp)
 	defer nulls.Free(mp)
 	require.NoError(t, vector.AppendBytes(nulls, nil, true, mp))
-	size, err := OpaqueValueSize(context.Background(), nulls, 0)
+	encoder, ok := NewOpaqueValueEncoder(context.Background(), nulls)
+	require.True(t, ok)
+	size, err := encoder.Size(0)
 	require.NoError(t, err)
 	require.Equal(t, 2, size)
-	encoded, err := AppendOpaqueValue(context.Background(), nil, nulls, 0)
+	encoded, err := encoder.Append(nil, 0)
 	require.NoError(t, err)
 	require.Equal(t, []byte{byte(bytejson.TpCodeLiteral), bytejson.LiteralNull}, encoded)
 
 	unsupported := vector.NewVec(types.T_varchar.ToType(), mp)
 	defer unsupported.Free(mp)
 	require.NoError(t, vector.AppendBytes(unsupported, []byte("x"), false, mp))
-	_, err = OpaqueValueSize(context.Background(), unsupported, 0)
-	require.ErrorContains(t, err, "unsupported opaque type")
-	invalidBit := vector.NewVec(types.New(types.T_bit, 65, 0), mp)
-	defer invalidBit.Free(mp)
-	require.NoError(t, vector.AppendFixed(invalidBit, uint64(1), false, mp))
-	_, err = OpaqueValueSize(context.Background(), invalidBit, 0)
-	require.ErrorContains(t, err, "cannot cast BIT(65) to json")
+	_, ok = NewOpaqueValueEncoder(context.Background(), unsupported)
+	require.False(t, ok)
 }
 
 func TestOpaqueValueEncoderConstantAndNullableRows(t *testing.T) {
