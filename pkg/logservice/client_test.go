@@ -163,19 +163,57 @@ func TestClientCanBeConnectedByReverseProxy(t *testing.T) {
 	}()
 }
 
-func TestConnectToLogServiceShufflesTargetsLength(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
+func TestLogServiceAddressesPreservesConfiguredTargets(t *testing.T) {
+	targets := []string{"one", "two", "three"}
+	addresses, err := logServiceAddresses(context.Background(), "", ClientConfig{ServiceAddresses: targets})
+	require.NoError(t, err)
+	require.ElementsMatch(t, targets, addresses)
+	addresses[0] = "changed"
+	require.Equal(t, []string{"one", "two", "three"}, targets)
+}
 
-	require.NotPanics(t, func() {
-		_, _ = connectToLogService(ctx, "", []string{"127.0.0.1:1"}, ClientConfig{
-			ServiceAddresses: []string{
-				"127.0.0.1:1",
-				"127.0.0.1:2",
-				"127.0.0.1:3",
-			},
+func TestReadRetryExhaustsPeersBeforeReusingOne(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		addresses  []string
+		failedDial string
+		wantReads  []string
+	}{
+		{"two-stalled-reads", []string{"first", "second", "third"}, "", []string{"first", "second", "third"}},
+		{"only-peer-recovers", []string{"first"}, "", []string{"first", "first"}},
+		{"alternative-cannot-connect", []string{"first", "offline"}, "offline", []string{"first", "first"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var closeMu sync.Mutex
+			var closed int
+			conn := &closeTrackingRPCClient{closeMu: &closeMu, closeCount: &closed}
+			original := connectToLogServiceAddressFn
+			defer func() { connectToLogServiceAddressFn = original }()
+			var failedDials atomic.Int32
+			connectToLogServiceAddressFn = func(_ context.Context, _, addr string, _ ClientConfig) (*client, error) {
+				if addr == tc.failedDial {
+					failedDials.Add(1)
+					return nil, errors.New("peer offline")
+				}
+				return &client{addr: addr, client: conn}, nil
+			}
+			c := &managedClient{cfg: ClientConfig{ServiceAddresses: tc.addresses}, client: &client{addr: "first", client: conn}}
+			defer func() { assert.NoError(t, c.Close()) }()
+			var reads []string
+			err := c.readWithRetry(t.Context(), func(cc *client, _ context.Context) error {
+				reads = append(reads, cc.addr)
+				if len(reads) < len(tc.wantReads) {
+					return dragonboat.ErrShardNotFound
+				}
+				return nil
+			})
+			require.NoError(t, err)
+			require.ElementsMatch(t, tc.wantReads, reads)
+			if tc.failedDial != "" {
+				require.Positive(t, failedDials.Load())
+			}
 		})
-	})
+	}
 }
 
 func TestClientCreationFallsBackFromUnreachableReplicaAddress(t *testing.T) {
@@ -244,9 +282,9 @@ func TestClientCreationFallsBackFromUnreachableReplicaAddress(t *testing.T) {
 	assert.Less(t, elapsed, time.Second)
 }
 
-func TestConnectToLogServiceWithNoTargets(t *testing.T) {
-	c, err := connectToLogService(context.Background(), "", nil, ClientConfig{})
-	require.NoError(t, err)
+func TestNewClientWithNoTargets(t *testing.T) {
+	c, err := newClient(context.Background(), "", ClientConfig{})
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrLogServiceNotReady))
 	require.Nil(t, c)
 }
 

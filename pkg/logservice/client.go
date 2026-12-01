@@ -17,6 +17,7 @@ package logservice
 import (
 	"context"
 	"math/rand"
+	"slices"
 	"sync"
 	"time"
 
@@ -39,7 +40,7 @@ const (
 	// established connection stops responding.
 	requiredLSNAttemptTimeout = 10 * time.Second
 	requiredLSNRetryDelay     = 100 * time.Millisecond
-	// Read and GetTruncatedLsn are safe to repeat after an isolated connection
+	// Log reads are safe to repeat after an isolated connection
 	// stops answering. This leaves room to try another replica within the WAL
 	// caller's deadline.
 	defaultLogServiceReadAttemptTimeout = 7 * time.Second
@@ -277,26 +278,14 @@ func (c *managedClient) appendWithMode(ctx context.Context, rec pb.LogRecord, wa
 
 func (c *managedClient) Read(ctx context.Context,
 	firstLsn Lsn, maxSize uint64) ([]pb.LogRecord, Lsn, error) {
-	for {
-		if err := c.prepareClient(ctx); err != nil {
-			return nil, 0, err
-		}
-		attemptCtx, cancel := context.WithTimeout(ctx, defaultLogServiceReadAttemptTimeout)
-		recs, v, err := c.client.read(attemptCtx, firstLsn, maxSize)
-		attemptExpired := attemptCtx.Err() == context.DeadlineExceeded
-		cancel()
-		if err != nil {
-			c.resetClient()
-		}
-		if ctx.Err() == nil && err != nil &&
-			(attemptExpired || morpc.IsConnectionError(err)) {
-			continue
-		}
-		if c.isRetryableError(err) {
-			continue
-		}
-		return recs, v, err
-	}
+	var records []pb.LogRecord
+	var next Lsn
+	err := c.readWithRetry(ctx, func(cc *client, attempt context.Context) error {
+		var err error
+		records, next, err = cc.read(attempt, firstLsn, maxSize)
+		return err
+	})
+	return records, next, err
 }
 
 func (c *managedClient) ReadLsn(ctx context.Context, ts time.Time) (Lsn, error) {
@@ -343,49 +332,70 @@ func (c *managedClient) TruncateWAL(ctx context.Context, psn, checkpointedDSN Ls
 }
 
 func (c *managedClient) GetWALTruncate(ctx context.Context) (Lsn, Lsn, error) {
-	for {
-		if err := c.prepareClient(ctx); err != nil {
-			return 0, 0, err
-		}
-		attemptCtx, cancel := context.WithTimeout(ctx, defaultLogServiceReadAttemptTimeout)
-		psn, dsn, err := c.client.getWALTruncate(attemptCtx)
-		attemptExpired := attemptCtx.Err() == context.DeadlineExceeded
-		cancel()
-		if err != nil {
-			c.resetClient()
-		}
-		if ctx.Err() == nil && err != nil &&
-			(attemptExpired || morpc.IsConnectionError(err)) {
-			continue
-		}
-		if c.isRetryableError(err) {
-			continue
-		}
-		return psn, dsn, err
-	}
+	var psn, dsn Lsn
+	err := c.readWithRetry(ctx, func(cc *client, attempt context.Context) error {
+		var err error
+		psn, dsn, err = cc.getWALTruncate(attempt)
+		return err
+	})
+	return psn, dsn, err
 }
 
 func (c *managedClient) GetTruncatedLsn(ctx context.Context) (Lsn, error) {
-	for {
-		if err := c.prepareClient(ctx); err != nil {
-			return 0, err
-		}
-		attemptCtx, cancel := context.WithTimeout(ctx, defaultLogServiceReadAttemptTimeout)
-		v, err := c.client.getTruncatedLsn(attemptCtx)
-		attemptExpired := attemptCtx.Err() == context.DeadlineExceeded
+	psn, _, err := c.GetWALTruncate(ctx)
+	return psn, err
+}
+
+func (c *managedClient) readWithRetry(ctx context.Context, read func(*client, context.Context) error) error {
+	var failed []string
+	err := c.prepareClient(ctx)
+	for err == nil {
+		attempt, cancel := context.WithTimeout(ctx, defaultLogServiceReadAttemptTimeout)
+		err = read(c.client, attempt)
+		expired := attempt.Err() == context.DeadlineExceeded
 		cancel()
-		if err != nil {
-			c.resetClient()
+		if err == nil {
+			return nil
 		}
-		if ctx.Err() == nil && err != nil &&
-			(attemptExpired || morpc.IsConnectionError(err)) {
-			continue
+		addr := c.client.addr
+		c.resetClient()
+		if ctx.Err() != nil || !(expired || morpc.IsConnectionError(err) || c.isRetryableError(err)) {
+			break
 		}
-		if c.isRetryableError(err) {
-			continue
-		}
-		return v, err
+		failed, err = c.reconnectForRead(ctx, append(failed, addr))
 	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
+}
+
+// CONNECT can succeed on a peer whose reads stall. Try each currently
+// advertised peer before retrying one that already failed this read.
+func (c *managedClient) reconnectForRead(ctx context.Context, failed []string) ([]string, error) {
+	addresses, err := logServiceAddresses(ctx, c.sid, c.cfg)
+	if err != nil {
+		return nil, err
+	}
+	untried := addresses[:0]
+	var previous []string
+	for _, addr := range addresses {
+		if slices.Contains(failed, addr) {
+			previous = append(previous, addr)
+		} else {
+			untried = append(untried, addr)
+		}
+	}
+	if len(untried) > 0 {
+		c.client, err = connectToLogServiceAddresses(ctx, c.sid, untried, c.cfg)
+		if err == nil || len(previous) == 0 || ctx.Err() != nil {
+			return previous, err
+		}
+	}
+	// All alternatives failed their read or handshake. The original peer
+	// may have recovered, including when it is the only advertised replica.
+	c.client, err = connectToLogServiceAddresses(ctx, c.sid, previous, c.cfg)
+	return nil, err
 }
 
 func (c *managedClient) GetTSOTimestamp(ctx context.Context, count uint64) (uint64, error) {
@@ -557,41 +567,32 @@ func newClient(
 	sid string,
 	cfg ClientConfig,
 ) (*client, error) {
-	var c *client
-	var err error
-	// If the discovery address is configured, we used it first.
-	if len(cfg.DiscoveryAddress) > 0 {
-		c, err = connectToLogServiceByReverseProxy(ctx, sid, cfg.DiscoveryAddress, cfg)
-		if c != nil && err == nil {
-			return c, nil
-		}
-	} else if len(cfg.ServiceAddresses) > 0 {
-		c, err = connectToLogService(ctx, sid, cfg.ServiceAddresses, cfg)
-		if c != nil && err == nil {
-			return c, nil
-		}
-	}
+	addresses, err := logServiceAddresses(ctx, sid, cfg)
 	if err != nil {
 		return nil, err
 	}
-	return nil, moerr.NewLogServiceNotReady(ctx)
+	return connectToLogServiceAddresses(ctx, sid, addresses, cfg)
 }
 
-func connectToLogServiceByReverseProxy(
-	ctx context.Context,
-	sid string,
-	discoveryAddress string,
-	cfg ClientConfig,
-) (*client, error) {
-	si, ok, err := getShardInfoWithContext(ctx, sid, discoveryAddress, cfg.LogShardID, true)
-	if err != nil {
-		return nil, err
+func logServiceAddresses(ctx context.Context, sid string, cfg ClientConfig) ([]string, error) {
+	if cfg.DiscoveryAddress != "" {
+		si, ok, err := getShardInfoWithContext(ctx, sid, cfg.DiscoveryAddress, cfg.LogShardID, true)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, moerr.NewLogServiceNotReady(ctx)
+		}
+		return shardInfoReplicaAddresses(si), nil
 	}
-	if !ok {
+	if len(cfg.ServiceAddresses) == 0 {
 		return nil, moerr.NewLogServiceNotReady(ctx)
 	}
-	addresses := shardInfoReplicaAddresses(si)
-	return connectToLogServiceAddresses(ctx, sid, addresses, cfg)
+	addresses := slices.Clone(cfg.ServiceAddresses)
+	rand.Shuffle(len(addresses), func(i, j int) {
+		addresses[i], addresses[j] = addresses[j], addresses[i]
+	})
+	return addresses, nil
 }
 
 func shardInfoReplicaAddresses(si ShardInfo) []string {
@@ -606,22 +607,6 @@ func shardInfoReplicaAddresses(si ShardInfo) []string {
 		}
 	}
 	return addresses
-}
-
-func connectToLogService(
-	ctx context.Context,
-	sid string,
-	targets []string,
-	cfg ClientConfig,
-) (*client, error) {
-	if len(targets) == 0 {
-		return nil, nil
-	}
-	addresses := append([]string{}, targets...)
-	rand.Shuffle(len(addresses), func(i, j int) {
-		addresses[i], addresses[j] = addresses[j], addresses[i]
-	})
-	return connectToLogServiceAddresses(ctx, sid, addresses, cfg)
 }
 
 func connectToLogServiceAddress(
@@ -822,10 +807,6 @@ func (c *client) truncate(ctx context.Context, lsn Lsn) error {
 		return moerr.NewInvalidInput(ctx, "incompatible client")
 	}
 	return c.doTruncate(ctx, lsn)
-}
-
-func (c *client) getTruncatedLsn(ctx context.Context) (Lsn, error) {
-	return c.doGetTruncatedLsn(ctx)
 }
 
 func (c *client) getTSOTimestamp(ctx context.Context, count uint64) (uint64, error) {
@@ -1051,14 +1032,6 @@ func (c *client) doReadLsn(ctx context.Context, ts time.Time) (Lsn, error) {
 func (c *client) doTruncate(ctx context.Context, lsn Lsn) error {
 	_, _, err := c.request(ctx, pb.TRUNCATE, nil, lsn, 0, time.Time{})
 	return err
-}
-
-func (c *client) doGetTruncatedLsn(ctx context.Context) (Lsn, error) {
-	resp, _, err := c.request(ctx, pb.GET_TRUNCATE, nil, 0, 0, time.Time{})
-	if err != nil {
-		return 0, err
-	}
-	return resp.LogResponse.Lsn, nil
 }
 
 func (c *client) doGetLatestLsn(ctx context.Context) (Lsn, error) {

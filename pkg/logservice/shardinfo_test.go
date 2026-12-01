@@ -119,7 +119,7 @@ func TestGetShardInfo(t *testing.T) {
 // membership entries whose owning store's gossip metadata has not yet been
 // delivered (ServiceAddress == ""). The membership self-check needs those
 // entries in the raw response so the ID set is authoritative, but
-// GetShardInfo's callers (e.g. connectToLogServiceByReverseProxy) must
+// GetShardInfo's callers must
 // still see "leader unknown" in that state — otherwise they would dial an
 // empty leader address.
 func TestGetShardInfo_LeaderAddressEmptyReturnsNotReady(t *testing.T) {

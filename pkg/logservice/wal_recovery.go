@@ -1474,7 +1474,7 @@ func (s *Service) replayWALEntries(
 	}
 	truncateCtx, truncateCancel := context.WithTimeoutCause(
 		ctx, 30*time.Second, moerr.CauseLogServiceBootstrap)
-	truncatedLSN, truncateErr := replayClient.doGetTruncatedLsn(truncateCtx)
+	truncatedLSN, _, truncateErr := replayClient.getWALTruncate(truncateCtx)
 	truncateCancel()
 	if truncateErr != nil {
 		return moerr.NewInternalErrorf(ctx,
