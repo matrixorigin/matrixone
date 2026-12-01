@@ -14,59 +14,44 @@
 
 package catalog
 
-import (
-	"fmt"
-	"github.com/matrixorigin/matrixone/pkg/common/util"
-)
+import "sync/atomic"
 
+// firstID is the first database, table and object id that is allocated.
+const firstID = 1000
+
+// IDAllocator allocates increasing ids. Each counter holds the last id used.
 type IDAllocator struct {
-	dbAlloc  *util.IdAllocator
-	tblAlloc *util.IdAllocator
-	objAlloc *util.IdAllocator
-	blkAlloc *util.IdAllocator
+	db  atomic.Uint64
+	tbl atomic.Uint64
+	obj atomic.Uint64
 }
 
 func NewIDAllocator() *IDAllocator {
-	return &IDAllocator{
-		dbAlloc:  util.NewIdAllocator(1000),
-		tblAlloc: util.NewIdAllocator(1000),
-		objAlloc: util.NewIdAllocator(1000),
-		blkAlloc: util.NewIdAllocator(1000),
+	alloc := &IDAllocator{}
+	alloc.db.Store(firstID - 1)
+	alloc.tbl.Store(firstID - 1)
+	alloc.obj.Store(firstID - 1)
+	return alloc
+}
+
+func (alloc *IDAllocator) NextDB() uint64     { return alloc.db.Add(1) }
+func (alloc *IDAllocator) NextTable() uint64  { return alloc.tbl.Add(1) }
+func (alloc *IDAllocator) NextObject() uint64 { return alloc.obj.Add(1) }
+
+func (alloc *IDAllocator) CurrDB() uint64     { return alloc.db.Load() }
+func (alloc *IDAllocator) CurrTable() uint64  { return alloc.tbl.Load() }
+func (alloc *IDAllocator) CurrObject() uint64 { return alloc.obj.Load() }
+
+func (alloc *IDAllocator) OnReplayDBID(id uint64)     { advanceTo(&alloc.db, id) }
+func (alloc *IDAllocator) OnReplayTableID(id uint64)  { advanceTo(&alloc.tbl, id) }
+func (alloc *IDAllocator) OnReplayObjectID(id uint64) { advanceTo(&alloc.obj, id) }
+
+// advanceTo includes a recovered id without allowing concurrent replay workers
+// to lower the last id used.
+func advanceTo(last *atomic.Uint64, id uint64) {
+	for current := last.Load(); current < id; current = last.Load() {
+		if last.CompareAndSwap(current, id) {
+			return
+		}
 	}
-}
-
-func (alloc *IDAllocator) Init(prevDb, prevTbl, prevObj, prevBlk uint64) {
-	alloc.dbAlloc.SetStart(prevDb)
-	alloc.tblAlloc.SetStart(prevTbl)
-	alloc.objAlloc.SetStart(prevObj)
-	alloc.blkAlloc.SetStart(prevBlk)
-}
-
-func (alloc *IDAllocator) NextDB() uint64     { return alloc.dbAlloc.Alloc() }
-func (alloc *IDAllocator) NextTable() uint64  { return alloc.tblAlloc.Alloc() }
-func (alloc *IDAllocator) NextObject() uint64 { return alloc.objAlloc.Alloc() }
-func (alloc *IDAllocator) NextBlock() uint64  { return alloc.blkAlloc.Alloc() }
-
-func (alloc *IDAllocator) CurrDB() uint64     { return alloc.dbAlloc.Get() }
-func (alloc *IDAllocator) CurrTable() uint64  { return alloc.tblAlloc.Get() }
-func (alloc *IDAllocator) CurrObject() uint64 { return alloc.objAlloc.Get() }
-func (alloc *IDAllocator) CurrBlock() uint64  { return alloc.blkAlloc.Get() }
-
-func (alloc *IDAllocator) OnReplayBlockID(id uint64) {
-	alloc.blkAlloc.AdvanceTo(id)
-}
-
-func (alloc *IDAllocator) OnReplayObjectID(id uint64) {
-	alloc.objAlloc.AdvanceTo(id)
-}
-func (alloc *IDAllocator) OnReplayTableID(id uint64) {
-	alloc.tblAlloc.AdvanceTo(id)
-}
-func (alloc *IDAllocator) OnReplayDBID(id uint64) {
-	alloc.dbAlloc.AdvanceTo(id)
-}
-
-func (alloc *IDAllocator) IDStates() string {
-	return fmt.Sprintf("Current DBID=%d,TID=%d,SID=%d,BID=%d",
-		alloc.CurrDB(), alloc.CurrTable(), alloc.CurrObject(), alloc.CurrBlock())
 }

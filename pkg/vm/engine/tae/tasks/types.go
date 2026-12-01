@@ -17,9 +17,9 @@ package tasks
 import (
 	"context"
 	"hash/fnv"
+	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
@@ -35,7 +35,8 @@ type FuncT = func() error
 
 type TaskType uint16
 
-var taskIdAllocator *util.IdAllocator
+// lastTaskID is the last task id used.
+var lastTaskID atomic.Uint64
 
 const (
 	NoopTask TaskType = iota
@@ -71,14 +72,10 @@ func TaskName(t TaskType) string {
 	return taskNames[t]
 }
 
-func init() {
-	taskIdAllocator = util.NewIdAllocator(1)
-}
-
 type TxnTaskFactory = func(ctx *Context, txn txnif.AsyncTxn) (Task, error)
 
 func NextTaskId() uint64 {
-	return taskIdAllocator.Alloc()
+	return lastTaskID.Add(1)
 }
 
 type Task interface {

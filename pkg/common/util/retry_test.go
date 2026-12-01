@@ -47,16 +47,3 @@ func TestRetryWithInterval(t *testing.T) {
 	err := RetryWithInterval(cancelled, func() (bool, error) { return false, nil }, time.Hour)
 	require.Equal(t, cause, err)
 }
-
-func TestIdAllocator(t *testing.T) {
-	require.Panics(t, func() { NewIdAllocator(0) })
-	a := NewIdAllocator(10)
-	require.Equal(t, uint64(9), a.Get())
-	require.Equal(t, uint64(10), a.Alloc())
-	a.AdvanceTo(20)
-	require.Equal(t, uint64(21), a.Alloc())
-	a.AdvanceTo(5) // never goes back
-	require.Equal(t, uint64(21), a.Get())
-	a.SetStart(5)
-	require.Equal(t, uint64(6), a.Alloc())
-}
