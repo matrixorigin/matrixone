@@ -65,12 +65,13 @@ func TestConnManagerRouteOriginFollowsBackendRegistration(t *testing.T) {
 			manager.connect(newCN, original)
 			oldOrigin := routeOriginForCN(oldCN)
 			newOrigin := routeOriginForCN(newCN)
-			require.Equal(t, oldOrigin, manager.conns[hash].cnTunnels["old"][original])
-			require.Equal(t, newOrigin, manager.conns[hash].cnTunnels["new"][original])
+			registration := manager.conns[hash].cnTunnels["old"][original]
+			require.Equal(t, oldOrigin, registration.origin)
+			require.Equal(t, newOrigin, manager.conns[hash].cnTunnels["new"][original].origin)
 
 			// A failed candidate removes only its own registration.
 			manager.disconnect(newCN, original)
-			require.Equal(t, oldOrigin, manager.conns[hash].cnTunnels["old"][original])
+			require.Equal(t, registration, manager.conns[hash].cnTunnels["old"][original])
 			_, present := manager.conns[hash].cnTunnels["new"][original]
 			require.False(t, present)
 
@@ -79,7 +80,9 @@ func TestConnManagerRouteOriginFollowsBackendRegistration(t *testing.T) {
 			manager.rebind(oldCN, original, next)
 			_, present = manager.conns[hash].cnTunnels["old"][original]
 			require.False(t, present)
-			require.Equal(t, oldOrigin, manager.conns[hash].cnTunnels["old"][next])
+			rebound := manager.conns[hash].cnTunnels["old"][next]
+			require.Equal(t, oldOrigin, rebound.origin)
+			require.Greater(t, rebound.sequence, registration.sequence)
 		})
 	}
 }

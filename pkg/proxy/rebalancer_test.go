@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -36,9 +37,48 @@ import (
 
 type noRefreshCluster struct{ clusterservice.MOCluster }
 
+// Pause after the collector has observed discovery, before it can use the view.
+type gatedDiscoveryCluster struct {
+	clusterservice.MOCluster
+	once             sync.Once
+	observed, resume chan struct{}
+}
+
+func (c *gatedDiscoveryCluster) GetCNService(s clusterservice.Selector, apply func(metadata.CNService) bool) {
+	c.MOCluster.GetCNService(s, apply)
+	c.pause()
+}
+
+func (c *gatedDiscoveryCluster) GetCNServiceWithoutWorkingState(s clusterservice.Selector, apply func(metadata.CNService) bool) {
+	c.MOCluster.GetCNServiceWithoutWorkingState(s, apply)
+	c.pause()
+}
+
+func (c *gatedDiscoveryCluster) pause() {
+	c.once.Do(func() {
+		close(c.observed)
+		<-c.resume
+	})
+}
+
+func (r *rebalancer) collectTunnels(hash LabelHash) []*tunnel {
+	pass := r.startRebalancePass()
+	return r.collectTunnelsContext(context.Background(), hash, pass)
+}
+
 type failedRefreshCluster struct{ clusterservice.MOCluster }
 
 func (failedRefreshCluster) Refresh(context.Context) error { return context.DeadlineExceeded }
+
+type countingRefreshCluster struct {
+	clusterservice.MOCluster
+	calls int
+}
+
+func (c *countingRefreshCluster) Refresh(context.Context) error {
+	c.calls++
+	return context.DeadlineExceeded
+}
 
 type gatedRefreshCluster struct {
 	clusterservice.MOCluster
@@ -76,7 +116,7 @@ func testRebalancer(
 		withRebalancerInterval(200*time.Millisecond),
 		withRebalancerTolerance(0.3),
 	)
-	re, err := newRebalancer("", st, logger, mc, opts...)
+	re, err := newRebalancer(st, logger, mc, opts...)
 	require.NoError(t, err)
 	return re
 }
@@ -356,7 +396,7 @@ func TestCollectTunnelsSourceOutsideCurrentRoute(t *testing.T) {
 			}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			re := &rebalancer{sid: "", mc: mc, connManager: newConnManager(), tolerance: 0}
+			re := &rebalancer{mc: mc, connManager: newConnManager(), tolerance: 0}
 			tunnels := []*tunnel{newTunnel(ctx, rt.Logger(), nil), newTunnel(ctx, rt.Logger(), nil)}
 			for _, tun := range tunnels {
 				re.connManager.connect(source, tun)
@@ -379,6 +419,84 @@ func TestCollectTunnelsSourceOutsideCurrentRoute(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCollectTunnelsDoesNotSelectLateBuiltinRegistration(t *testing.T) {
+	rt := runtime.DefaultRuntime()
+	runtime.SetupServiceBasedRuntime("", rt)
+	hc := &mockHAKeeperClient{}
+	mc := clusterservice.NewMOCluster("", hc, time.Hour)
+	defer mc.Close()
+	rt.SetGlobalVariables(runtime.ClusterService, mc)
+	labels := newLabelInfo("t1", nil)
+	hash := LabelHash("late-builtin")
+	prepareCN("shared", hc, hash, labels, nil)
+	mc.ForceRefresh(true)
+	gate := &gatedDiscoveryCluster{MOCluster: mc, observed: make(chan struct{}), resume: make(chan struct{})}
+	resume := sync.OnceFunc(func() { close(gate.resume) })
+	defer resume()
+	re := &rebalancer{mc: gate, connManager: newConnManager()}
+	oldTunnel := newTunnel(t.Context(), rt.Logger(), nil)
+	re.connManager.connect(&CNServer{uuid: "removed", hash: hash, reqLabel: labels}, oldTunnel)
+
+	result := make(chan []*tunnel, 1)
+	go func() { result <- re.collectTunnels(hash) }()
+	select {
+	case <-gate.observed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("collector did not read discovery")
+	}
+	prepareCN("tenant", hc, hash, labels, map[string]metadata.LabelList{
+		tenantLabelKey: {Labels: []string{"t1"}},
+	})
+	mc.ForceRefresh(true)
+	router := newRouter(mc, re, nil, true)
+	cn, err := router.Route(t.Context(), "", clientInfo{labelInfo: labels, hash: hash}, nil)
+	require.NoError(t, err)
+	require.Equal(t, "tenant", cn.uuid)
+	lateTunnel := newTunnel(t.Context(), rt.Logger(), nil)
+	re.connManager.connect(cn, lateTunnel)
+	resume()
+	select {
+	case got := <-result:
+		require.Equal(t, []*tunnel{oldTunnel}, got, "only the obsolete registration may be rebalanced")
+	case <-time.After(3 * time.Second):
+		t.Fatal("collection did not finish")
+	}
+}
+
+func TestCollectTunnelsUsesSysSessionFallback(t *testing.T) {
+	rt := runtime.DefaultRuntime()
+	runtime.SetupServiceBasedRuntime("", rt)
+	hc := &mockHAKeeperClient{}
+	mc := clusterservice.NewMOCluster("", hc, time.Hour)
+	defer mc.Close()
+	rt.SetGlobalVariables(runtime.ClusterService, mc)
+	labels := newLabelInfo("sys", nil)
+	hash := LabelHash("sys-fallback")
+	target := prepareCN("tenant", hc, hash, labels, map[string]metadata.LabelList{
+		tenantLabelKey: {Labels: []string{"t1"}},
+	})
+	mc.ForceRefresh(true)
+	source := &CNServer{uuid: "removed", addr: "old", hash: hash, reqLabel: labels}
+	re := &rebalancer{mc: mc, connManager: newConnManager()}
+	router := newRouter(mc, re, nil, true).(transferRouter)
+	var expected []*tunnel
+	for _, username := range []string{"operator", "root", "DUMP"} {
+		client := clientInfo{labelInfo: labels, hash: hash, username: username}
+		tun := newTunnel(t.Context(), rt.Logger(), nil)
+		tun.cc = &clientConn{clientInfo: client}
+		re.connManager.connect(source, tun)
+		cn, err := router.RouteForTransfer(t.Context(), "", client, func(addr string) bool { return addr == source.addr })
+		if username == "operator" {
+			require.Error(t, err)
+			continue
+		}
+		require.NoError(t, err)
+		require.Equal(t, target.uuid, cn.uuid)
+		expected = append(expected, tun)
+	}
+	require.ElementsMatch(t, expected, re.collectTunnels(hash))
 }
 
 func TestCollectTunnelsUnknownWorkStateMatchesRouting(t *testing.T) {
@@ -420,7 +538,7 @@ func TestCollectTunnelsUnknownWorkStateMatchesRouting(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			tunnel := newTunnel(ctx, rt.Logger(), nil)
-			re := &rebalancer{sid: "", mc: mc, connManager: newConnManager()}
+			re := &rebalancer{mc: mc, connManager: newConnManager()}
 			re.connManager.connect(source, tunnel)
 			got := re.collectTunnels(hash)
 			if tc.wantMove {
@@ -449,7 +567,7 @@ func TestCollectTunnelsMixedRouteOrigins(t *testing.T) {
 	mc.ForceRefresh(true)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	re := &rebalancer{sid: "", mc: mc, connManager: newConnManager()}
+	re := &rebalancer{mc: mc, connManager: newConnManager()}
 	builtin := newTunnel(ctx, rt.Logger(), nil)
 	pluginTunnel := newTunnel(ctx, rt.Logger(), nil)
 	re.connManager.connect(source, builtin)
@@ -480,7 +598,7 @@ func TestCollectTunnelsPluginSessionsDoNotMaskBuiltinImbalance(t *testing.T) {
 	mc.ForceRefresh(true)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	re := &rebalancer{sid: "", mc: mc, connManager: newConnManager(), tolerance: 0.3}
+	re := &rebalancer{mc: mc, connManager: newConnManager(), tolerance: 0.3}
 	builtin := make(map[*tunnel]bool)
 	for range 10 {
 		tun := newTunnel(ctx, rt.Logger(), nil)
@@ -525,7 +643,7 @@ func TestCollectTunnelsPluginSourceNeedsFreshSnapshot(t *testing.T) {
 		{"refresh succeeds", mc},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			re := &rebalancer{sid: "", mc: tc.mc, connManager: manager}
+			re := &rebalancer{mc: tc.mc, connManager: manager}
 			require.Empty(t, re.collectTunnels(hash))
 		})
 	}
@@ -534,7 +652,7 @@ func TestCollectTunnelsPluginSourceNeedsFreshSnapshot(t *testing.T) {
 	hc.value.CNStores = hc.value.CNStores[:1]
 	hc.Unlock()
 	mc.ForceRefresh(true)
-	re := &rebalancer{sid: "", mc: mc, connManager: manager}
+	re := &rebalancer{mc: mc, connManager: manager}
 	require.Equal(t, []*tunnel{tun}, re.collectTunnels(hash))
 }
 
@@ -552,10 +670,11 @@ func TestCollectTunnelsPluginOnlyTarget(t *testing.T) {
 		"k":            {Labels: []string{"wanted"}},
 	})
 	source.pluginSelected = true
-	target := prepareCN("target", hc, hash, labels, map[string]metadata.LabelList{
+	pluginLabels := map[string]metadata.LabelList{
 		tenantLabelKey: {Labels: []string{"t1"}},
 		"k":            {Labels: []string{"plugin"}},
-	})
+	}
+	target := prepareCN("target", hc, hash, labels, pluginLabels)
 	hc.Lock()
 	hc.value.CNStores = hc.value.CNStores[1:]
 	hc.Unlock()
@@ -575,7 +694,7 @@ func TestCollectTunnelsPluginOnlyTarget(t *testing.T) {
 	tun.cc = &clientConn{router: pr, clientInfo: clientInfo{labelInfo: labels, hash: hash, username: "allowed"}}
 	tun.mu.Unlock()
 	manager.connect(source, tun)
-	re := &rebalancer{sid: "", mc: mc, connManager: manager}
+	re := &rebalancer{mc: mc, connManager: manager}
 	require.Empty(t, re.collectTunnels(hash), "plugin rejected the only available target")
 	recommended = &metadata.CNService{ServiceID: "source", SQLAddress: source.addr}
 	require.Empty(t, re.collectTunnels(hash), "plugin still recommends the old source")
@@ -587,6 +706,20 @@ func TestCollectTunnelsPluginOnlyTarget(t *testing.T) {
 	blocked.mu.Unlock()
 	manager.connect(source, blocked)
 	require.Equal(t, []*tunnel{tun}, re.collectTunnels(hash), "plugin must inspect each client's username")
+
+	// Waits in the event handler must not stall the whole pass.
+	func() {
+		tun.mu.Lock()
+		defer tun.mu.Unlock()
+		result := make(chan []*tunnel, 1)
+		go func() { result <- re.collectTunnels(hash) }()
+		select {
+		case got := <-result:
+			require.Empty(t, got)
+		case <-time.After(3 * time.Second):
+			t.Fatal("collector waited for a busy tunnel")
+		}
+	}()
 
 	// The plugin may block on a control-plane call. The manager must remain
 	// usable, and a registration removed during the call must not be queued.
@@ -629,6 +762,39 @@ func TestCollectTunnelsPluginOnlyTarget(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("plugin probe did not finish")
 	}
+
+	// An initially bypassed session can have a plugin-only destination after
+	// its serving CN is relabeled. The plugin owns its RPC timeout.
+	source.pluginSelected = false
+	hc.updateCN(source.uuid, source.addr, pluginLabels)
+	mc.ForceRefresh(true)
+	manager.connect(source, tun)
+	probeCtx, cancelProbe := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelProbe()
+	deadline, _ := probeCtx.Deadline()
+	pr.plugin = &mockPlugin{mockRecommendCNFn: func(ctx context.Context, _ clientInfo) (*pluginpb.Recommendation, error) {
+		got, ok := ctx.Deadline()
+		require.True(t, ok)
+		require.Equal(t, deadline, got)
+		return &pluginpb.Recommendation{Action: pluginpb.Select, CN: recommended}, nil
+	}}
+	pass := re.startRebalancePass()
+	require.Equal(t, []*tunnel{tun}, re.collectTunnelsContext(probeCtx, hash, pass))
+}
+
+func TestRebalanceSharesFailedRefreshAcrossLabels(t *testing.T) {
+	rt := runtime.DefaultRuntime()
+	hc := &mockHAKeeperClient{}
+	mc := clusterservice.NewMOCluster("", hc, time.Hour)
+	defer mc.Close()
+	view := &countingRefreshCluster{MOCluster: mc}
+	re := &rebalancer{mc: view, connManager: newConnManager()}
+	for _, hash := range []LabelHash{"a", "b"} {
+		re.connManager.connect(&CNServer{uuid: "missing", hash: hash, pluginSelected: true},
+			newTunnel(t.Context(), rt.Logger(), nil))
+	}
+	re.doRebalanceContext(t.Context())
+	require.Equal(t, 1, view.calls)
 }
 
 func TestCollectTunnelsFreshnessAppliesOnlyToObservedRegistrations(t *testing.T) {
@@ -651,7 +817,7 @@ func TestCollectTunnelsFreshnessAppliesOnlyToObservedRegistrations(t *testing.T)
 	oldTunnel := newTunnel(ctx, rt.Logger(), nil)
 	manager.connect(old, oldTunnel)
 	gate := gatedRefreshCluster{MOCluster: mc, entered: make(chan struct{}), release: make(chan struct{})}
-	re := &rebalancer{sid: "", mc: gate, connManager: manager}
+	re := &rebalancer{mc: gate, connManager: manager}
 	result := make(chan []*tunnel, 1)
 	go func() { result <- re.collectTunnels(hash) }()
 	select {
@@ -691,10 +857,13 @@ func TestCollectTunnelsRefreshHonorsCancellation(t *testing.T) {
 	manager.connect(&CNServer{uuid: "missing", hash: hash, reqLabel: labels, pluginSelected: true},
 		newTunnel(context.Background(), rt.Logger(), nil))
 	gate := blockingRefreshCluster{MOCluster: mc, entered: make(chan struct{})}
-	re := &rebalancer{sid: "", mc: gate, connManager: manager}
+	re := &rebalancer{mc: gate, connManager: manager}
 	ctx, cancel := context.WithCancel(context.Background())
 	result := make(chan []*tunnel, 1)
-	go func() { result <- re.collectTunnelsContext(ctx, hash) }()
+	go func() {
+		pass := re.startRebalancePass()
+		result <- re.collectTunnelsContext(ctx, hash, pass)
+	}()
 	select {
 	case <-gate.entered:
 	case <-time.After(3 * time.Second):
@@ -785,21 +954,37 @@ func TestDoRebalance(t *testing.T) {
 	cleanup := testStartNClients(t, tp, ci, cn11, 4)
 	defer cleanup()
 
-	tick := time.NewTicker(time.Millisecond * 200)
-	for {
-		select {
-		case <-ctx.Done():
-			require.Fail(t, "rebalance failed")
-		case <-tick.C:
-			tunnels := tp.re.connManager.getCNTunnels(cn11.hash)
-			tp.re.connManager.Lock()
-			if tunnels["cn11"].count() == 3 && tunnels["cn12"].count() == 1 {
-				tp.re.connManager.Unlock()
-				return
+	waitForCounts := func(source, target int) {
+		t.Helper()
+		tick := time.NewTicker(50 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				t.Fatalf("rebalance did not reach %d/%d connections", source, target)
+			case <-tick.C:
+				manager := tp.re.connManager
+				manager.Lock()
+				tunnels := manager.conns[cn11.hash].cnTunnels
+				matched := tunnels["cn11"].count() == source && tunnels["cn12"].count() == target
+				manager.Unlock()
+				if matched {
+					return
+				}
 			}
-			tp.re.connManager.Unlock()
 		}
 	}
+	waitForCounts(3, 1)
+
+	// The same live sessions must leave cn11 once it no longer serves t1,
+	// even though the remaining target can absorb every session on its own.
+	tp.hc.updateCN("cn11", cn11.addr, map[string]metadata.LabelList{
+		tenantLabelKey: {Labels: []string{"other"}},
+		"k1":           {Labels: []string{"v1"}},
+		"k2":           {Labels: []string{"v2"}},
+	})
+	tp.mc.ForceRefresh(true)
+	waitForCounts(0, 4)
 }
 
 func prepareCN(uid string, hc *mockHAKeeperClient, ha LabelHash, reLabels labelInfo, cnLabels map[string]metadata.LabelList) *CNServer {

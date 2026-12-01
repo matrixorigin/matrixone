@@ -52,6 +52,21 @@ func TestTunnelDeliver_Deliver(t *testing.T) {
 
 	// start the tunnel
 	startTunnel(tun1)
+	func() {
+		tun1.mu.Lock()
+		defer tun1.mu.Unlock()
+		returned := make(chan struct{})
+		go func() {
+			deliver.Deliver(tun1, transferByRebalance)
+			close(returned)
+		}()
+		select {
+		case <-returned:
+			require.Empty(t, queue)
+		case <-time.After(3 * time.Second):
+			t.Fatal("delivery waited for a busy tunnel")
+		}
+	}()
 	tun1.deferMigration(moerr.GetOkExpectedNotSafeToStartTransfer(), time.Now())
 	for range 2 {
 		deliver.Deliver(tun1, transferByScaling)

@@ -36,7 +36,6 @@ const (
 )
 
 type rebalancer struct {
-	sid     string
 	stopper *stopper.Stopper
 	logger  *log.MOLogger
 	// diagnosticLogger aggregates repeated backend connection failures across
@@ -89,14 +88,12 @@ func withRebalancerTolerance(tolerance float64) rebalancerOption {
 
 // newRebalancer creates a new rebalancer.
 func newRebalancer(
-	sid string,
 	stopper *stopper.Stopper,
 	logger *log.MOLogger,
 	mc clusterservice.MOCluster,
 	opts ...rebalancerOption,
 ) (*rebalancer, error) {
 	r := &rebalancer{
-		sid:         sid,
 		stopper:     stopper,
 		logger:      logger,
 		connManager: newConnManager(),
@@ -146,269 +143,257 @@ func (r *rebalancer) run(ctx context.Context) {
 }
 
 func (r *rebalancer) doRebalanceContext(ctx context.Context) {
-	// Re-balance is disabled, nothing to do.
-	if r.disabled {
+	if r.disabled || ctx.Err() != nil {
 		return
 	}
 	hashes := r.connManager.getLabelHashes()
-	for _, h := range hashes {
-		if ctx.Err() != nil {
-			return
-		}
-		r.rebalanceByHashContext(ctx, h)
-	}
-}
-
-func (r *rebalancer) rebalanceByHashContext(ctx context.Context, hash LabelHash) {
-	// Collect the tunnels that need to migrate.
-	tuns := r.collectTunnelsContext(ctx, hash)
-	if ctx.Err() != nil {
+	if len(hashes) == 0 {
 		return
 	}
-	v2.ProxyConnectionsNeedToTransferGauge.Set(float64(len(tuns)))
-
-	// Put the tunnels to the queue.
-	for _, t := range tuns {
+	pass := r.startRebalancePass()
+	for _, hash := range hashes {
 		if ctx.Err() != nil {
 			return
 		}
-		r.tunnelDeliver.Deliver(t, transferByRebalance)
-	}
-}
-
-func (r *rebalancer) collectTunnels(hash LabelHash) []*tunnel {
-	return r.collectTunnelsContext(context.Background(), hash)
-}
-
-func (r *rebalancer) collectTunnelsContext(parent context.Context, hash LabelHash) []*tunnel {
-	if parent.Err() != nil {
-		return nil
-	}
-	// get CN servers from mocluster for this label.
-	li := r.connManager.getLabelInfo(hash)
-	tuns := r.connManager.getCNTunnels(hash)
-	if tuns == nil {
-		return nil
-	}
-	// Routing and plugin RPCs must run without the connection-manager lock.
-	var cns, emptyCNs map[string]struct{}
-	var liveCNs map[string]metadata.CNService
-	readSnapshot := func() {
-		// CNs are the CN server UUIDs that match the given labelHash
-		cns = make(map[string]struct{})
-		// emptyCNs are the fallback CN UUIDs that used to serve the connections when there is no CN match the label hash
-		emptyCNs = make(map[string]struct{})
-		// liveCNs keeps plugin-selected sources eligible even when their labels do
-		// not match the built-in route. Removed or draining sources must still move.
-		liveCNs = make(map[string]metadata.CNService)
-
-		selector := li.genSelector(clusterservice.EQ_Globbing)
-		appendFn := func(s *metadata.CNService) {
-			if s.WorkState != metadata.WorkState_Working && s.WorkState != metadata.WorkState_Unknown {
+		tuns := r.collectTunnelsContext(ctx, hash, pass)
+		v2.ProxyConnectionsNeedToTransferGauge.Set(float64(len(tuns)))
+		for _, tun := range tuns {
+			if ctx.Err() != nil {
 				return
 			}
-			cns[s.ServiceID] = struct{}{}
+			r.tunnelDeliver.Deliver(tun, transferByRebalance)
 		}
-		if li.isSuperTenant() {
-			route.RouteForSuperTenant(r.sid, selector, "", nil, appendFn)
-		} else {
-			route.RouteForCommonTenant(r.sid, selector, nil, appendFn)
-		}
+	}
+}
 
-		r.mc.GetCNService(clusterservice.NewSelector(), func(s metadata.CNService) bool {
-			if s.WorkState != metadata.WorkState_Working && s.WorkState != metadata.WorkState_Unknown {
-				return true
-			}
-			liveCNs[s.ServiceID] = s
-			if len(s.Labels) == 0 {
-				emptyCNs[s.ServiceID] = struct{}{}
-			}
-			return true
-		})
-	}
-	readSnapshot()
+type rebalancePass struct {
+	cutoff       uint64
+	matcher      clusterservice.SelectorMatcher
+	candidates   []metadata.CNService
+	byID         map[string]metadata.CNService
+	refreshTried bool
+	refreshed    bool
+	probeUntil   time.Time
+}
 
-	// A missing plugin-selected CN may have been admitted while an asynchronous
-	// cluster refresh was still pending. Only a successful synchronous refresh
-	// establishes that it really disappeared.
-	type pluginSourceTunnel struct {
-		source string
-		tun    *tunnel
-	}
-	initialMissingPlugin := make(map[pluginSourceTunnel]bool)
-	r.connManager.Lock()
-	for uuid, ts := range tuns {
-		if _, live := liveCNs[uuid]; live {
-			continue
-		}
-		for tun, origin := range ts {
-			if origin == routeOriginPlugin {
-				initialMissingPlugin[pluginSourceTunnel{uuid, tun}] = true
-			}
-		}
-	}
-	r.connManager.Unlock()
-	missingPlugin := len(initialMissingPlugin) > 0
-	pluginAbsenceConfirmed := true
-	if missingPlugin {
-		refresher, ok := r.mc.(clusterservice.AuthoritativeRefresher)
-		if !ok {
-			pluginAbsenceConfirmed = false
-		} else {
-			ctx, cancel := context.WithTimeout(parent, 2*time.Second)
-			err := refresher.Refresh(ctx)
-			cancel()
-			pluginAbsenceConfirmed = err == nil
-			if pluginAbsenceConfirmed {
-				readSnapshot()
-			}
-		}
-	}
-	if parent.Err() != nil {
-		return nil
-	}
-	knownDraining := make(map[string]bool)
-	if missingPlugin {
-		r.mc.GetCNServiceWithoutWorkingState(clusterservice.NewSelector(), func(s metadata.CNService) bool {
-			if s.WorkState != metadata.WorkState_Working && s.WorkState != metadata.WorkState_Unknown {
-				knownDraining[s.ServiceID] = true
-			}
-			return true
-		})
-	}
+func (r *rebalancer) startRebalancePass() *rebalancePass {
+	// Observe the registration boundary before reading discovery. A backend
+	// registered later can have been selected using a newer view.
+	pass := &rebalancePass{cutoff: r.connManager.rebalanceCutoff()}
+	pass.readDiscovery(r.mc)
+	return pass
+}
 
-	// The current routing set determines which CNs may keep existing tunnels.
-	selectedCNs := cns
-	if len(selectedCNs) == 0 {
-		// Preserve the shared-CN fallback when no CN was selected.
-		selectedCNs = emptyCNs
+func (p *rebalancePass) readDiscovery(mc clusterservice.MOCluster) {
+	clear(p.byID)
+	if p.byID == nil {
+		p.byID = make(map[string]metadata.CNService)
 	}
-	desiredCnCount := len(selectedCNs)
-	// A plugin may supply a legal destination even when the built-in selector
-	// has no target. Probe those decisions outside the manager lock.
-	pluginTargets := make(map[pluginSourceTunnel]bool)
-	if desiredCnCount == 0 && missingPlugin && len(liveCNs) > 0 {
-		var probes []pluginSourceTunnel
-		r.connManager.Lock()
-		for uuid, ts := range tuns {
-			if _, live := liveCNs[uuid]; live {
-				continue
-			}
-			if !pluginAbsenceConfirmed && !knownDraining[uuid] {
-				continue
-			}
-			for tun, origin := range ts {
-				if origin == routeOriginPlugin && initialMissingPlugin[pluginSourceTunnel{uuid, tun}] {
-					probes = append(probes, pluginSourceTunnel{uuid, tun})
-				}
-			}
+	p.candidates = p.candidates[:0]
+	mc.GetCNServiceWithoutWorkingState(clusterservice.NewSelector(), func(cn metadata.CNService) bool {
+		p.byID[cn.ServiceID] = cn
+		if canRouteToCN(cn) {
+			p.candidates = append(p.candidates, cn)
 		}
-		r.connManager.Unlock()
-		ctx, cancel := context.WithTimeout(parent, 2*time.Second)
-		for _, p := range probes {
-			if ctx.Err() != nil {
-				break
-			}
-			p.tun.mu.Lock()
-			cc, ok := p.tun.cc.(*clientConn)
-			var pr *pluginRouter
-			var ci clientInfo
-			if ok {
-				pr, _ = cc.router.(*pluginRouter)
-				ci = cc.clientInfo
-			}
-			p.tun.mu.Unlock()
-			if pr == nil || pr.plugin == nil {
-				continue
-			}
-			rec, err := pr.plugin.RecommendCN(ctx, ci)
-			if err != nil || rec == nil || rec.Action != pluginpb.Select || rec.CN == nil || rec.CN.ServiceID == p.source {
-				continue
-			}
-			if service, ok := liveCNs[rec.CN.ServiceID]; ok && service.SQLAddress == rec.CN.SQLAddress {
-				pluginTargets[p] = true
-			}
-		}
-		cancel()
-	}
-	if parent.Err() != nil {
-		return nil
-	}
+		return true
+	})
+}
 
-	// Calculate the upper limit of tunnels that each CN server could take
+func canRouteToCN(cn metadata.CNService) bool {
+	return cn.WorkState == metadata.WorkState_Working || cn.WorkState == metadata.WorkState_Unknown
+}
+
+func (r *rebalancer) hasMissingPluginSource(hash LabelHash, pass *rebalancePass) bool {
 	r.connManager.Lock()
 	defer r.connManager.Unlock()
-	// Sessions kept by a plugin on a CN outside the built-in route cannot be
-	// redistributed across the selected CNs. Exclude them from that pool's
-	// average so they do not hide an imbalance among its own CNs.
-	tunnelCount := 0
-	for uuid, ts := range tuns {
-		_, selected := selectedCNs[uuid]
-		for _, origin := range ts {
-			if selected || origin == routeOriginBuiltin {
-				tunnelCount++
+	ci := r.connManager.conns[hash]
+	if ci == nil {
+		return false
+	}
+	for source, tuns := range ci.cnTunnels {
+		if _, present := pass.byID[source]; present {
+			continue
+		}
+		for _, reg := range tuns {
+			if reg.origin == routeOriginPlugin && reg.sequence <= pass.cutoff {
+				return true
 			}
 		}
 	}
-	upperLimit, pluginUpperLimit := 0, 0
-	if desiredCnCount > 0 {
-		avg := float64(tunnelCount) / float64(desiredCnCount)
-		upperLimit = int(math.Max(1, math.Ceil(avg*(1+r.tolerance))))
-		pluginAvg := float64(tuns.count()) / float64(desiredCnCount)
-		pluginUpperLimit = int(math.Max(1, math.Ceil(pluginAvg*(1+r.tolerance))))
+	return false
+}
+
+type rebalanceCandidate struct {
+	source string
+	tunnel *tunnel
+	reg    tunnelRegistration
+}
+
+func (r *rebalancer) collectTunnelsContext(ctx context.Context, hash LabelHash, pass *rebalancePass) []*tunnel {
+	if ctx.Err() != nil {
+		return nil
+	}
+	// Plugin admission can precede discovery. Confirm absence once per pass;
+	// a known draining CN needs no refresh to establish its state.
+	if !pass.refreshTried && r.hasMissingPluginSource(hash, pass) {
+		pass.refreshTried = true
+		if refresher, ok := r.mc.(clusterservice.AuthoritativeRefresher); ok {
+			refreshCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			err := refresher.Refresh(refreshCtx)
+			cancel()
+			if err == nil {
+				pass.refreshed = true
+				pass.readDiscovery(r.mc)
+			}
+		}
+	}
+	if ctx.Err() != nil {
+		return nil
 	}
 
-	var ret []*tunnel
-	// For each CN server, pick the tunnels that need to move to other
-	// CN servers.
-	for uuid, ts := range tuns {
-		if _, selected := selectedCNs[uuid]; !selected {
-			if _, live := liveCNs[uuid]; !live {
-				// A removed or draining source cannot keep any tunnel, including
-				// one that was originally selected by a plugin.
-				eligible := make(tunnelSet)
-				for tun, origin := range ts {
-					if origin == routeOriginBuiltin && desiredCnCount > 0 ||
-						origin == routeOriginPlugin && initialMissingPlugin[pluginSourceTunnel{uuid, tun}] &&
-							(pluginAbsenceConfirmed || knownDraining[uuid]) &&
-							(desiredCnCount > 0 || pluginTargets[pluginSourceTunnel{uuid, tun}]) {
-						eligible.addWithOrigin(tun, origin)
-					}
-				}
-				ret = append(ret, pickTunnels(eligible, eligible.count())...)
-				continue
-			}
-			if desiredCnCount == 0 {
-				continue
-			}
-			var pluginTunnels tunnelSet
-			for tun, origin := range ts {
-				if origin == routeOriginPlugin {
-					if pluginTunnels == nil {
-						pluginTunnels = make(tunnelSet)
-					}
-					pluginTunnels.addWithOrigin(tun, origin)
-				} else {
-					// The built-in route no longer selects this source.
-					ret = append(ret, tun)
-				}
-			}
-			// Preserve load balancing for plugin-selected connections without
-			// overriding the plugin merely because its labels differ.
-			if num := pluginTunnels.countWithoutIntent(); num > pluginUpperLimit {
-				ret = append(ret, pickTunnels(pluginTunnels, num-pluginUpperLimit)...)
-			}
+	label := r.connManager.getLabelInfo(hash)
+	selected := make(map[string]struct{})
+	appendCN := func(cn *metadata.CNService) { selected[cn.ServiceID] = struct{}{} }
+	selector := pass.matcher.Bind(label.genSelector(clusterservice.EQ_Globbing))
+	if label.isSuperTenant() {
+		// When the ordinary sys tiers are empty, the session's own user
+		// determines whether it may use the final privileged tier.
+		_ = route.RouteForSuperTenantCandidates(ctx, pass.candidates, selector, "", nil, appendCN)
+	} else {
+		_ = route.RouteForCommonTenantCandidates(ctx, pass.candidates, selector, nil, appendCN)
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+
+	result, needsTarget := r.selectRebalanceTunnels(hash, pass, selected)
+	for _, candidate := range needsTarget {
+		if ctx.Err() != nil {
+			return nil
+		}
+		if !pass.hasTarget(ctx, candidate, label.isSuperTenant()) {
 			continue
 		}
-		if desiredCnCount == 0 {
-			continue
-		}
-		num := ts.countWithoutIntent()
-		if num > upperLimit {
-			ret = append(ret, pickTunnels(ts, num-upperLimit)...)
+		// A plugin RPC can overlap disconnect or a new backend registration.
+		r.connManager.Lock()
+		ci := r.connManager.conns[hash]
+		current := ci != nil && ci.cnTunnels[candidate.source][candidate.tunnel] == candidate.reg
+		r.connManager.Unlock()
+		if current {
+			result = append(result, candidate.tunnel)
 		}
 	}
-	return ret
+	return result
+}
+
+func (r *rebalancer) selectRebalanceTunnels(
+	hash LabelHash, pass *rebalancePass, selected map[string]struct{},
+) ([]*tunnel, []rebalanceCandidate) {
+	r.connManager.Lock()
+	defer r.connManager.Unlock()
+	ci := r.connManager.conns[hash]
+	if ci == nil {
+		return nil, nil
+	}
+
+	var upperLimit, pluginUpperLimit int
+	if len(selected) > 0 {
+		var routeCount, total int
+		for source, tuns := range ci.cnTunnels {
+			_, inRoute := selected[source]
+			for _, reg := range tuns {
+				if reg.sequence > pass.cutoff {
+					continue
+				}
+				total++
+				if inRoute || reg.origin == routeOriginBuiltin {
+					routeCount++
+				}
+			}
+		}
+		limit := func(count int) int {
+			avg := float64(count) / float64(len(selected))
+			return int(math.Max(1, math.Ceil(avg*(1+r.tolerance))))
+		}
+		upperLimit, pluginUpperLimit = limit(routeCount), limit(total)
+	}
+
+	var result []*tunnel
+	var needsTarget []rebalanceCandidate
+	now := time.Now()
+	for source, tuns := range ci.cnTunnels {
+		if _, inRoute := selected[source]; inRoute {
+			excess := tuns.countWithoutIntent(pass.cutoff, false) - upperLimit
+			result = append(result, pickTunnels(tuns, excess, pass.cutoff, false)...)
+			continue
+		}
+
+		cn, present := pass.byID[source]
+		serving := present && canRouteToCN(cn)
+		for tun, reg := range tuns {
+			if reg.sequence == 0 || reg.sequence > pass.cutoff || tun.migrationDeferred(now) {
+				continue
+			}
+			if reg.origin == routeOriginPlugin && (serving || !present && !pass.refreshed) {
+				continue
+			}
+			if len(selected) > 0 {
+				result = append(result, tun)
+			} else if len(pass.candidates) > 0 {
+				needsTarget = append(needsTarget, rebalanceCandidate{source, tun, reg})
+			}
+		}
+		if serving && len(selected) > 0 {
+			// Preserve load balancing on live plugin-selected sources without
+			// treating a label mismatch as a reason to evacuate them.
+			excess := tuns.countWithoutIntent(pass.cutoff, true) - pluginUpperLimit
+			result = append(result, pickTunnels(tuns, excess, pass.cutoff, true)...)
+		}
+	}
+	return result, needsTarget
+}
+
+func (p *rebalancePass) hasTarget(ctx context.Context, candidate rebalanceCandidate, superTenant bool) bool {
+	tun := candidate.tunnel
+	// The event handler can hold this lock during a client write. A busy
+	// tunnel can be reconsidered in the next pass.
+	if !tun.mu.TryLock() {
+		return false
+	}
+	cc, ok := tun.cc.(*clientConn)
+	if !ok || tun.mu.closed || tun.mu.inTransfer {
+		tun.mu.Unlock()
+		return false
+	}
+	client, router := cc.clientInfo, cc.router
+	tun.mu.Unlock()
+
+	source, present := p.byID[candidate.source]
+	if superTenant && route.CanUsePrivilegedCNFallback(client.username) {
+		// The collector only comes here when the normal sys tiers are empty.
+		// Any working source remains legal for this user.
+		return !present || !canRouteToCN(source)
+	}
+
+	pr, ok := router.(*pluginRouter)
+	if !ok || pr.plugin == nil || ctx.Err() != nil {
+		return false
+	}
+	// Bound how long a pass starts additional probes. Each admitted RPC
+	// retains the plugin's configured timeout and observes proxy shutdown.
+	now := time.Now()
+	if p.probeUntil.IsZero() {
+		p.probeUntil = now.Add(2 * time.Second)
+	} else if !now.Before(p.probeUntil) {
+		return false
+	}
+	rec, err := pr.plugin.RecommendCN(ctx, client)
+	if err != nil || rec == nil || rec.Action != pluginpb.Select || rec.CN == nil ||
+		rec.CN.ServiceID == candidate.source || present && rec.CN.SQLAddress == source.SQLAddress {
+		return false
+	}
+	target, ok := p.byID[rec.CN.ServiceID]
+	return ok && canRouteToCN(target) && target.SQLAddress == rec.CN.SQLAddress
 }
 
 // handlerTransfer gets the tunnel transfer request from queue and handles it.

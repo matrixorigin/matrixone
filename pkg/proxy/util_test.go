@@ -65,22 +65,22 @@ func TestConvert(t *testing.T) {
 
 func TestPickTunnels(t *testing.T) {
 	ts := make(tunnelSet)
-	res := pickTunnels(ts, 3)
+	res := pickTunnels(ts, 3, 0, false)
 	require.Equal(t, len(res), 0)
 
 	t1 := &tunnel{}
 	ts.add(t1)
-	res = pickTunnels(ts, 3)
+	res = pickTunnels(ts, 3, 0, false)
 	require.Equal(t, len(res), 1)
 
 	t2 := &tunnel{}
 	ts.add(t2)
 	t3 := &tunnel{}
 	ts.add(t3)
-	res = pickTunnels(ts, 2)
+	res = pickTunnels(ts, 2, 0, false)
 	require.Equal(t, len(res), 2)
 	t1.deferMigration(moerr.GetOkExpectedNotSafeToStartTransfer(), time.Now())
-	require.ElementsMatch(t, []*tunnel{t2, t3}, pickTunnels(ts, 3))
+	require.ElementsMatch(t, []*tunnel{t2, t3}, pickTunnels(ts, 3, 0, false))
 }
 
 func TestSortSlice(t *testing.T) {

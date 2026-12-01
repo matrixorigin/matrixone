@@ -172,7 +172,7 @@ func getStatement(msg []byte) string {
 
 // pickTunnels pick N tunnels from the given tunnels. Simply, just
 // pick the first N tunnels.
-func pickTunnels(tuns tunnelSet, n int) []*tunnel {
+func pickTunnels(tuns tunnelSet, n int, cutoff uint64, pluginOnly bool) []*tunnel {
 	if len(tuns) == 0 || n <= 0 {
 		return nil
 	}
@@ -182,7 +182,10 @@ func pickTunnels(tuns tunnelSet, n int) []*tunnel {
 	}
 	ret := make([]*tunnel, 0, size)
 	i := 1
-	for t := range tuns {
+	for t, reg := range tuns {
+		if reg.sequence > cutoff || (pluginOnly && reg.origin != routeOriginPlugin) {
+			continue
+		}
 		if t.migrationDeferred(time.Now()) {
 			continue
 		}

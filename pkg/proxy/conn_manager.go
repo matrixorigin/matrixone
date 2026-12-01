@@ -50,17 +50,21 @@ const (
 	routeOriginPlugin
 )
 
-// tunnelSet contains tunnels and the route origin of each backend registration.
-type tunnelSet map[*tunnel]tunnelRouteOrigin
+type tunnelRegistration struct {
+	sequence uint64
+	origin   tunnelRouteOrigin
+}
+
+type tunnelSet map[*tunnel]tunnelRegistration
 
 // add adds a new tunnel to tunnelSet. This method needs lock in connManager.
 func (s tunnelSet) add(t *tunnel) {
-	s.addWithOrigin(t, routeOriginBuiltin)
+	s.addRegistration(t, tunnelRegistration{})
 }
 
-func (s tunnelSet) addWithOrigin(t *tunnel, origin tunnelRouteOrigin) {
+func (s tunnelSet) addRegistration(t *tunnel, registration tunnelRegistration) {
 	if _, ok := s[t]; !ok {
-		s[t] = origin
+		s[t] = registration
 	}
 }
 
@@ -82,10 +86,12 @@ func (s tunnelSet) count() int {
 
 // countWithoutIntent returns the number of tunnels in tunnelSet whose transfer intent is false.
 // This method needs lock in connManager.
-func (s tunnelSet) countWithoutIntent() int {
+func (s tunnelSet) countWithoutIntent(cutoff uint64, pluginOnly bool) int {
 	var r int
-	for t := range s {
-		if !t.transferIntent.Load() {
+	for t, registration := range s {
+		if registration.sequence <= cutoff &&
+			(!pluginOnly || registration.origin == routeOriginPlugin) &&
+			!t.transferIntent.Load() {
 			r++
 		}
 	}
@@ -103,17 +109,17 @@ func newCNTunnels() cnTunnels {
 // add adds a new tunnel to the CN server. This method needs lock in connManager.
 // Note: nil is not allowed, but placeholderTunnel is allowed.
 func (t cnTunnels) add(uuid string, tun *tunnel) {
-	t.addWithOrigin(uuid, tun, routeOriginBuiltin)
+	t.addRegistration(uuid, tun, tunnelRegistration{})
 }
 
-func (t cnTunnels) addWithOrigin(uuid string, tun *tunnel, origin tunnelRouteOrigin) {
+func (t cnTunnels) addRegistration(uuid string, tun *tunnel, registration tunnelRegistration) {
 	if tun == nil {
 		return
 	}
 	if t[uuid] == nil {
 		t[uuid] = make(tunnelSet)
 	}
-	t[uuid].addWithOrigin(tun, origin)
+	t[uuid].addRegistration(tun, registration)
 }
 
 // del deletes a tunnel from the CN server. This method needs lock in connManager.
@@ -180,13 +186,16 @@ func (ci *connInfo) count() int {
 // connManager tracks the connections to backend CN servers.
 type connManager struct {
 	sync.Mutex
+	// A rebalance pass observes registrations up through the sequence it
+	// captured before reading CN discovery.
+	registrationSequence uint64
 	// LabelHash => connInfo
 	// The hash is a hashed value from labelInfo.
 	conns map[LabelHash]*connInfo
 
 	// cn uuid => tunnels
 	// It is mainly used in CN server draining.
-	cnTunnels cnTunnels
+	cnTunnels map[string]map[*tunnel]struct{}
 
 	// Map from connection ID to CN server. It is used for testing.
 	connIDServers map[uint32]*CNServer
@@ -196,7 +205,7 @@ type connManager struct {
 func newConnManager() *connManager {
 	m := &connManager{
 		conns:         make(map[LabelHash]*connInfo),
-		cnTunnels:     make(cnTunnels),
+		cnTunnels:     make(map[string]map[*tunnel]struct{}),
 		connIDServers: make(map[uint32]*CNServer),
 	}
 	return m
@@ -258,30 +267,38 @@ func routeOriginForCN(cn *CNServer) tunnelRouteOrigin {
 	return routeOriginBuiltin
 }
 
+// registerBackend runs under the connection-manager lock. The CN index is
+// used for draining and only needs tunnel membership.
+func (m *connManager) registerBackend(cn *CNServer, ci *connInfo, t *tunnel) {
+	if !ci.cnTunnels[cn.uuid].exists(t) {
+		m.registrationSequence++
+		ci.cnTunnels.addRegistration(cn.uuid, t, tunnelRegistration{
+			sequence: m.registrationSequence,
+			origin:   routeOriginForCN(cn),
+		})
+	}
+	if m.cnTunnels[cn.uuid] == nil {
+		m.cnTunnels[cn.uuid] = make(map[*tunnel]struct{})
+	}
+	m.cnTunnels[cn.uuid][t] = struct{}{}
+}
+
 // connect adds a new connection to connection manager.
 // This method replaces the placeholder tunnel with the real tunnel.
 func (m *connManager) connect(cn *CNServer, t *tunnel) {
 	m.Lock()
 	defer m.Unlock()
-	origin := routeOriginForCN(cn)
 	if t != nil {
 		ci, ok := m.conns[cn.hash]
 		if !ok {
-			// This should not happen if selectOne was called first, but handle it gracefully.
-			m.conns[cn.hash] = newConnInfo(cn.reqLabel)
-			ci = m.conns[cn.hash]
-			ci.cnTunnels.addWithOrigin(cn.uuid, t, origin)
+			ci = newConnInfo(cn.reqLabel)
+			m.conns[cn.hash] = ci
 		} else {
 			// Remove one placeholder tunnel and add the real tunnel.
 			// The placeholder was added in selectOne to reserve the connection slot.
 			ci.cnTunnels.delOnePlaceholder(cn.uuid)
-			ci.cnTunnels.addWithOrigin(cn.uuid, t, origin)
 		}
-
-		if _, ok := m.cnTunnels[cn.uuid]; !ok {
-			m.cnTunnels[cn.uuid] = make(tunnelSet)
-		}
-		m.cnTunnels[cn.uuid][t] = origin
+		m.registerBackend(cn, ci, t)
 	}
 	m.connIDServers[cn.connID] = cn
 	eventProxyBackendConnected.DebugLazy(func() []zap.Field {
@@ -347,12 +364,14 @@ func (m *connManager) rebind(cn *CNServer, old, next *tunnel) {
 			ci = newConnInfo(cn.reqLabel)
 			m.conns[cn.hash] = ci
 		}
-		ci.cnTunnels.addWithOrigin(cn.uuid, next, routeOriginForCN(cn))
-		if m.cnTunnels[cn.uuid] == nil {
-			m.cnTunnels[cn.uuid] = make(tunnelSet)
-		}
-		m.cnTunnels[cn.uuid][next] = routeOriginForCN(cn)
+		m.registerBackend(cn, ci, next)
 	}
+}
+
+func (m *connManager) rebalanceCutoff() uint64 {
+	m.Lock()
+	defer m.Unlock()
+	return m.registrationSequence
 }
 
 // count returns the total connection count.
