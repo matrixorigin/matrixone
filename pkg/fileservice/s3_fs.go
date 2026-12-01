@@ -2799,12 +2799,12 @@ func (r *objectStream) Close() error {
 
 // streamOf returns the reader of a stream of data, which the read holds, of a copy of it
 // in a buffer it owns until it closes: outside the memory of the server when data is at
-// most a part, else charged to it when that fits now. Otherwise it returns open, a stream
+// most the part buffers of a stream, else charged to it when that fits now. Otherwise it returns open, a stream
 // that reads the bytes again.
 func (s *S3FS) streamOf(ctx context.Context, data []byte, open func() (io.ReadCloser, error)) (io.ReadCloser, error) {
 	size := int64(len(data))
 	release := func() {}
-	if size > streamPartSize {
+	if size > streamBufs*streamPartSize {
 		charge, c := flightBufSize(size), requestClassOf(ctx)
 		if !s.server.takeMemory(charge, c) {
 			return open()

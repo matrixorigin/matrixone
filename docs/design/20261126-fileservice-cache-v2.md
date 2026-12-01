@@ -197,7 +197,8 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
   stream as changed (`ErrObjectChanged`), so a stream never returns bytes of two
   versions.
 - A stream of bytes its read already holds in memory owns a copy of them: outside the
-  budget when they are at most a part, charged to the budget when that fits then;
+  budget when they are at most the size of a stream's part buffers, charged to the budget
+  when that fits then;
   otherwise it reads its range again as a stream of object storage.
 - A read owns the stream slots of its entries. It empties them when it starts; a stream a
   slot held before is neither closed nor kept. A read that fails closes the streams it
