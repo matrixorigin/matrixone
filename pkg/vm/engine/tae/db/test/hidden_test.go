@@ -19,12 +19,14 @@ import (
 	"sort"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -43,7 +45,7 @@ func TestHiddenWithPK1(t *testing.T) {
 	schema := catalog.MockSchemaAll(13, 2)
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows*4))
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows*4))
 	defer bat.Close()
 	bats := bat.Split(10)
 
@@ -54,7 +56,7 @@ func TestHiddenWithPK1(t *testing.T) {
 		it := rel.MakeObjectIt(false)
 		for it.Next() {
 			blk := it.GetObject()
-			var view *containers.Batch
+			var view *batch.BatchWithDeletes
 			err := blk.Scan(ctx, &view, 0, []int{schema.PhyAddrKey.Idx}, common.DefaultAllocator)
 			assert.NoError(t, err)
 			fp := blk.Fingerprint()
@@ -78,7 +80,7 @@ func TestHiddenWithPK1(t *testing.T) {
 	txn, rel = testutil.GetDefaultRelation(t, tae, schema.Name)
 	{
 		blk := testutil.GetOneObject(rel)
-		var view *containers.Batch
+		var view *batch.BatchWithDeletes
 		err := blk.Scan(ctx, &view, 0, []int{schema.GetColIdx(catalog.PhyAddrColumnName)}, common.DefaultAllocator)
 		assert.NoError(t, err)
 		defer view.Close()
@@ -123,7 +125,7 @@ func TestHiddenWithPK1(t *testing.T) {
 		for it.Next() {
 			blk := it.GetObject()
 			for j := 0; j < blk.BlkCnt(); j++ {
-				var view *containers.Batch
+				var view *batch.BatchWithDeletes
 				err := blk.Scan(ctx, &view, uint16(j), []int{schema.GetColIdx(catalog.PhyAddrColumnName)}, common.DefaultAllocator)
 				assert.NoError(t, err)
 				defer view.Close()
@@ -168,7 +170,7 @@ func TestHiddenWithPK1(t *testing.T) {
 			blk := it.GetObject()
 			objIdx++
 			for j := 0; j < blk.BlkCnt(); j++ {
-				var view *containers.Batch
+				var view *batch.BatchWithDeletes
 				err := blk.Scan(ctx, &view, uint16(j), []int{schema.GetColIdx(catalog.PhyAddrColumnName)}, common.DefaultAllocator)
 				assert.NoError(t, err)
 				defer view.Close()
@@ -215,7 +217,7 @@ func TestHidden2(t *testing.T) {
 	schema := catalog.MockSchemaAll(3, -1)
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows*4))
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows*4))
 	defer bat.Close()
 	bats := bat.Split(10)
 
@@ -225,7 +227,7 @@ func TestHidden2(t *testing.T) {
 		blk := testutil.GetOneObject(rel)
 		var hidden containers.Vector
 		for _, def := range schema.ColDefs {
-			var view *containers.Batch
+			var view *batch.BatchWithDeletes
 			err := blk.Scan(ctx, &view, 0, []int{def.Idx}, common.DefaultAllocator)
 			assert.NoError(t, err)
 			defer view.Close()
@@ -249,7 +251,7 @@ func TestHidden2(t *testing.T) {
 		}, nil)
 
 		for _, def := range schema.ColDefs {
-			var view *containers.Batch
+			var view *batch.BatchWithDeletes
 			err := blk.HybridScan(ctx, &view, 0, []int{def.Idx}, common.DefaultAllocator)
 			assert.NoError(t, err)
 			defer view.Close()
@@ -265,7 +267,7 @@ func TestHidden2(t *testing.T) {
 		blk := testutil.GetOneObject(rel)
 		var hidden containers.Vector
 		for _, def := range schema.ColDefs {
-			var view *containers.Batch
+			var view *batch.BatchWithDeletes
 			err := blk.Scan(ctx, &view, 0, []int{def.Idx}, common.DefaultAllocator)
 			assert.NoError(t, err)
 			defer view.Close()
@@ -315,7 +317,7 @@ func TestHidden2(t *testing.T) {
 		for it.Next() {
 			blk := it.GetObject()
 			for j := 0; j < blk.BlkCnt(); j++ {
-				var hidden *containers.Batch
+				var hidden *batch.BatchWithDeletes
 				err := blk.HybridScan(ctx, &hidden, uint16(j), []int{schema.PhyAddrKey.Idx}, common.DefaultAllocator)
 				assert.NoError(t, err)
 				defer hidden.Close()

@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -34,7 +35,7 @@ import (
 
 type flushObjTask struct {
 	*tasks.BaseTask
-	data      *containers.Batch
+	data      *batch.BatchWithDeletes
 	meta      *catalog.ObjectEntry
 	fs        fileservice.FileService
 	schemaVer uint32
@@ -55,7 +56,7 @@ func NewFlushObjTask(
 	seqnums []uint16,
 	fs fileservice.FileService,
 	meta *catalog.ObjectEntry,
-	data *containers.Batch,
+	data *batch.BatchWithDeletes,
 	parentTask string,
 ) *flushObjTask {
 
@@ -63,9 +64,6 @@ func NewFlushObjTask(
 		// [data rowId, pk, tombstone rowId, commitTS]
 		// remove the `tombstone rowId`
 		seqnums = append(seqnums[:2], seqnums[3:]...)
-		delete(data.Nameidx, data.Attrs[2])
-		data.Attrs = append(data.Attrs[:2], data.Attrs[3:]...)
-
 		containers.ReleaseVector(data.Vecs[2])
 		data.Vecs = append(data.Vecs[:2], data.Vecs[3:]...)
 	}

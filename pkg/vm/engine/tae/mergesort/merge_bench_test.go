@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
@@ -28,12 +29,12 @@ import (
 // mergeBenchInput is 4 appendable batches of 8192 rows with an int64 sort key
 // that interleaves across the batches, an int64, a decimal128 and a varchar
 // column. Every 10th row is deleted.
-func mergeBenchInput() ([]*containers.Batch, []uint32) {
+func mergeBenchInput() ([]*batch.BatchWithDeletes, []uint32) {
 	const batches, rows = 4, 8192
-	bats := make([]*containers.Batch, batches)
+	bats := make([]*batch.BatchWithDeletes, batches)
 	kept := 0
 	for b := range bats {
-		bat := containers.NewBatch()
+		bat := batch.NewBatchWithDeletes(0)
 		key := containers.MakeVector(types.T_int64.ToType(), common.DefaultAllocator)
 		i64 := containers.MakeVector(types.T_int64.ToType(), common.DefaultAllocator)
 		dec := containers.MakeVector(types.New(types.T_decimal128, 38, 2), common.DefaultAllocator)
@@ -44,15 +45,15 @@ func mergeBenchInput() ([]*containers.Batch, []uint32) {
 			dec.MustAppendValue(types.Decimal128{B0_63: uint64(r)}, false)
 			str.MustAppendValue([]byte(fmt.Sprintf("payload-%08d-%d", r, b)), false)
 			if r%10 == 3 {
-				bat.Delete(r)
+				bat.Delete(r, common.DefaultAllocator)
 			} else {
 				kept++
 			}
 		}
-		bat.AddVector("key", key)
-		bat.AddVector("i64", i64)
-		bat.AddVector("dec", dec)
-		bat.AddVector("str", str)
+		bat.AddVector(key)
+		bat.AddVector(i64)
+		bat.AddVector(dec)
+		bat.AddVector(str)
 		bats[b] = bat
 	}
 	var layout []uint32

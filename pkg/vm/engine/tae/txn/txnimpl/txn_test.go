@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	apipb "github.com/matrixorigin/matrixone/pkg/pb/api"
 
@@ -722,7 +723,7 @@ func TestTable(t *testing.T) {
 		db, err := txn.CreateDatabase("db", "", "")
 		assert.Nil(t, err)
 		rel, _ := db.CreateRelation(schema)
-		bat := catalog.MockBatch(schema, int(mpool.KB)*100)
+		bat := testutils.MockSchemaBatch(schema, int(mpool.KB)*100)
 		defer bat.Close()
 		bats := bat.Split(100)
 		for _, data := range bats {
@@ -771,7 +772,7 @@ func TestAppend(t *testing.T) {
 	rows := uint64(MaxNodeRows) / 8 * 3
 	brows := rows / 3
 
-	bat := catalog.MockBatch(tbl.GetLocalSchema(false), int(rows))
+	bat := testutils.MockSchemaBatch(tbl.GetLocalSchema(false), int(rows))
 	defer bat.Close()
 	bats := bat.Split(3)
 
@@ -822,7 +823,7 @@ func TestConcurrentFreezeAppendReservations(t *testing.T) {
 
 	const txnCount = 8
 	const rowsPerTxn = 16
-	allRows := catalog.MockBatch(schema, txnCount*rowsPerTxn)
+	allRows := testutils.MockSchemaBatch(schema, txnCount*rowsPerTxn)
 	defer allRows.Close()
 	batches := allRows.Split(txnCount)
 	txns := make([]txnif.AsyncTxn, txnCount)
@@ -893,7 +894,7 @@ func TestConcurrentDedupSamePK(t *testing.T) {
 
 	const txnCount = 16
 	txns := make([]txnif.AsyncTxn, txnCount)
-	batches := make([]*containers.Batch, txnCount)
+	batches := make([]*batch.BatchWithDeletes, txnCount)
 	for i := range txns {
 		txns[i], err = mgr.StartTxn(nil)
 		require.NoError(t, err)
@@ -902,7 +903,7 @@ func TestConcurrentDedupSamePK(t *testing.T) {
 		txnRel, err := txnDB.GetRelationByName(schema.Name)
 		require.NoError(t, err)
 		// Offset zero makes every batch contain the same primary key.
-		batches[i] = containers.MockBatchWithAttrsAndOffset(schema.Types(), schema.Attrs(), 1, 0)
+		batches[i] = testutils.MockBatchWithOffset(schema.Types(), 1, 0)
 		require.NoError(t, txnRel.Append(ctx, batches[i]))
 	}
 	defer func() {
@@ -983,55 +984,55 @@ func TestIndex(t *testing.T) {
 	assert.NotNil(t, err)
 
 	schema := catalog.MockSchemaAll(14, 1)
-	bat := catalog.MockBatch(schema, 500)
+	bat := testutils.MockSchemaBatch(schema, 500)
 	defer bat.Close()
 
 	idx := NewSimpleTableIndex()
-	err = idx.BatchDedup(bat.Attrs[0], bat.Vecs[0])
+	err = idx.BatchDedup(schema.Attrs()[0], bat.Vecs[0])
 	assert.Nil(t, err)
-	err = idx.BatchInsert(bat.Attrs[0], bat.Vecs[0], 0, bat.Vecs[0].Length(), 0, false)
+	err = idx.BatchInsert(schema.Attrs()[0], bat.Vecs[0], 0, bat.Vecs[0].Length(), 0, false)
 	assert.NotNil(t, err)
 
-	err = idx.BatchDedup(bat.Attrs[1], bat.Vecs[1])
+	err = idx.BatchDedup(schema.Attrs()[1], bat.Vecs[1])
 	assert.Nil(t, err)
-	err = idx.BatchInsert(bat.Attrs[1], bat.Vecs[1], 0, bat.Vecs[1].Length(), 0, false)
+	err = idx.BatchInsert(schema.Attrs()[1], bat.Vecs[1], 0, bat.Vecs[1].Length(), 0, false)
 	assert.Nil(t, err)
 
 	window, err := bat.Vecs[1].Window(20, 22)
 	require.NoError(t, err)
 	assert.Equal(t, 2, window.Length())
-	err = idx.BatchDedup(bat.Attrs[1], window)
+	err = idx.BatchDedup(schema.Attrs()[1], window)
 	assert.NotNil(t, err)
 
 	schema = catalog.MockSchemaAll(14, 12)
-	bat = catalog.MockBatch(schema, 500)
+	bat = testutils.MockSchemaBatch(schema, 500)
 	defer bat.Close()
 	idx = NewSimpleTableIndex()
-	err = idx.BatchDedup(bat.Attrs[12], bat.Vecs[12])
+	err = idx.BatchDedup(schema.Attrs()[12], bat.Vecs[12])
 	assert.Nil(t, err)
-	err = idx.BatchInsert(bat.Attrs[12], bat.Vecs[12], 0, bat.Vecs[12].Length(), 0, false)
+	err = idx.BatchInsert(schema.Attrs()[12], bat.Vecs[12], 0, bat.Vecs[12].Length(), 0, false)
 	assert.Nil(t, err)
 
 	window, err = bat.Vecs[12].Window(20, 22)
 	require.NoError(t, err)
 	assert.Equal(t, 2, window.Length())
-	err = idx.BatchDedup(bat.Attrs[12], window)
+	err = idx.BatchDedup(schema.Attrs()[12], window)
 	assert.Error(t, err)
 
 	// T_array
 	schema = catalog.MockSchemaAll(20, 12)
-	bat = catalog.MockBatch(schema, 500)
+	bat = testutils.MockSchemaBatch(schema, 500)
 	defer bat.Close()
 	idx = NewSimpleTableIndex()
-	err = idx.BatchDedup(bat.Attrs[19], bat.Vecs[19])
+	err = idx.BatchDedup(schema.Attrs()[19], bat.Vecs[19])
 	assert.Nil(t, err)
-	err = idx.BatchInsert(bat.Attrs[19], bat.Vecs[19], 0, bat.Vecs[19].Length(), 0, false)
+	err = idx.BatchInsert(schema.Attrs()[19], bat.Vecs[19], 0, bat.Vecs[19].Length(), 0, false)
 	assert.Nil(t, err)
 
 	window, err = bat.Vecs[19].Window(20, 22)
 	require.NoError(t, err)
 	assert.Equal(t, 2, window.Length())
-	err = idx.BatchDedup(bat.Attrs[19], window)
+	err = idx.BatchDedup(schema.Attrs()[19], window)
 	assert.Error(t, err)
 }
 
@@ -1204,7 +1205,7 @@ func TestLoad(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10000
 	schema.Extra.ObjectMaxBlocks = 10
 
-	bat := catalog.MockBatch(schema, 60000)
+	bat := testutils.MockSchemaBatch(schema, 60000)
 	defer bat.Close()
 	bats := bat.Split(5)
 
@@ -1235,7 +1236,7 @@ func TestNodeCommand(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10000
 	schema.Extra.ObjectMaxBlocks = 10
 
-	bat := catalog.MockBatch(schema, 15000)
+	bat := testutils.MockSchemaBatch(schema, 15000)
 	defer bat.Close()
 
 	txn, _ := mgr.StartTxn(nil)
@@ -1598,7 +1599,7 @@ func TestIsEmptyDroppedAppendableObject(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, txn.Commit(ctx))
 
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 	defer bat.Close()
 	txn, err = mgr.StartTxn(nil)
 	require.NoError(t, err)
@@ -1664,7 +1665,7 @@ func TestDedup1(t *testing.T) {
 	schema.Extra.ObjectMaxBlocks = 4
 	cnt := uint64(10)
 	rows := uint64(schema.Extra.BlockMaxRows) / 2 * cnt
-	bat := catalog.MockBatch(schema, int(rows))
+	bat := testutils.MockSchemaBatch(schema, int(rows))
 	defer bat.Close()
 	bats := bat.Split(int(cnt))
 	{
@@ -2002,7 +2003,7 @@ func TestPrePrepareDedupRangeCoverage(t *testing.T) {
 			conflict := moerr.NewTxnWWConflictNoCtx(0, "")
 			for _, isTombstone := range []bool{false, true} {
 				base := tbl.getBaseTable(isTombstone)
-				bat := containers.BuildBatch(base.schema.Attrs(), base.schema.Types(), containers.Options{Allocator: common.DefaultAllocator})
+				bat := containers.BuildBatch(base.schema.Types(), containers.Options{Allocator: common.DefaultAllocator})
 				defer bat.Close()
 				for _, vec := range bat.Vecs {
 					vec.MustAppendValue(nil, true)

@@ -62,7 +62,7 @@ func filterSearchRows(s *ReadFilterSearch, vec *vector.Vector, sorted bool) []in
 
 // membershipSearchRows runs a ReadFilterMembership over vectors and returns
 // its rows.
-func membershipSearchRows(s *ReadFilterMembership, vectors []vector.Vector, sorted bool) []int64 {
+func membershipSearchRows(s *ReadFilterMembership, vectors []*vector.Vector, sorted bool) []int64 {
 	var out bitmap.Bitmap
 	defer out.Free()
 	if err := out.InitWithSize(int64(vectors[0].Length()), testRowsMP); err != nil {

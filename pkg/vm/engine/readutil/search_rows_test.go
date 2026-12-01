@@ -24,7 +24,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/stretchr/testify/require"
 )
 
@@ -53,7 +52,7 @@ func searchRows(search vector.SearchFunc, vec *vector.Vector) []int64 {
 // readSearchRows runs a read-filter search over vecs into a cleared bitmap of
 // vecs[0]'s rows (0 when vecs is empty) and returns the rows it set,
 // ascending, or nil when it set none.
-func readSearchRows(search objectio.ReadFilterSearchFuncType, vecs containers.Vectors) []int64 {
+func readSearchRows(search objectio.ReadFilterSearchFuncType, vecs []*vector.Vector) []int64 {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
 	n := 0
@@ -115,7 +114,7 @@ func searchCount(tb testing.TB, search vector.SearchFunc, vec *vector.Vector, ou
 }
 
 // readSearchCount is searchCount for a read-filter search over vecs.
-func readSearchCount(tb testing.TB, search objectio.ReadFilterSearchFuncType, vecs containers.Vectors, out *bitmap.Bitmap, mp *mpool.MPool) int {
+func readSearchCount(tb testing.TB, search objectio.ReadFilterSearchFuncType, vecs []*vector.Vector, out *bitmap.Bitmap, mp *mpool.MPool) int {
 	n := 0
 	if len(vecs) > 0 {
 		n = vecs[0].Length()

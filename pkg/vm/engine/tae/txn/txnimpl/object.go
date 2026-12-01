@@ -19,11 +19,11 @@ import (
 	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
@@ -175,7 +175,7 @@ func (obj *txnObject) Fingerprint() *common.ID { return obj.entry.AsCommonID() }
 
 func (obj *txnObject) Scan(
 	ctx context.Context,
-	bat **containers.Batch,
+	bat **batch.BatchWithDeletes,
 	blkID uint16,
 	colIdxes []int,
 	mp *mpool.MPool,
@@ -188,7 +188,7 @@ func (obj *txnObject) Scan(
 
 func (obj *txnObject) HybridScan(
 	ctx context.Context,
-	bat **containers.Batch,
+	bat **batch.BatchWithDeletes,
 	blkOffset uint16,
 	colIdxs []int,
 	mp *mpool.MPool,
