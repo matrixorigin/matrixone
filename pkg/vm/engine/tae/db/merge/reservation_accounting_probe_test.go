@@ -1028,6 +1028,10 @@ func TestNamedObjectRetryRejectsMissingInputAsAWhole(t *testing.T) {
 	_, err := jobs.NewMergeObjectsTaskExact(nil, nil,
 		[]*catalog.ObjectEntry{a, dropped}, nil, 0, false)
 	require.ErrorContains(t, err, "specified merge object is no longer available")
+	_, err = jobs.NewMergeObjectsTaskExact(nil, nil,
+		[]*catalog.ObjectEntry{b}, nil, 0, false)
+	require.ErrorContains(t, err, "specified merge object is no longer available",
+		"the captured pre-drop version must not pass exact admission")
 }
 
 func TestManualMergeRetryRetainsExecutorRejection(t *testing.T) {
@@ -1362,6 +1366,9 @@ func TestDeferredMergeOwnsGatheredTasksAcrossTriggers(t *testing.T) {
 	require.Len(t, supp.triggers, 2)
 	require.Equal(t, firstObjs, supp.triggers[0].assigns[0].objs)
 	require.Equal(t, secondObjs, supp.triggers[1].assigns[0].objs)
+	for _, task := range sched.pad.revisedResults[:cap(sched.pad.revisedResults)] {
+		require.Empty(t, task.objs, "the reusable launch pad must release gathered object references")
+	}
 	require.Zero(t, rc.reserved.Load())
 }
 
@@ -1406,6 +1413,10 @@ func TestQueuedOneShotWakesAfterEarlierTaskCompletes(t *testing.T) {
 		t.Cleanup(func() { second.doneCB.OnExecDone(nil) })
 		require.Equal(t, firstObjs, second.objs)
 		second.doneCB.OnExecDone(nil)
+		// ExecuteFor can publish a task before returning to the scheduler.
+		// Query waits for admission so completion has released its reservation.
+		_, err := sched.Query(ctx, table)
+		require.NoError(t, err)
 	case <-ctx.Done():
 		t.Fatal("an earlier task's completion did not wake queued one-shot work")
 	}

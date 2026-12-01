@@ -116,8 +116,17 @@ func newMergeObjectsTask(
 	objs := mergedObjs
 	mergedObjs = make([]*catalog.ObjectEntry, 0, len(objs))
 	for _, obj := range objs {
-		if requireComplete && (obj == nil || obj.HasDropIntent()) {
-			return nil, moerr.NewInvalidInputNoCtx("specified merge object is no longer available")
+		if requireComplete {
+			if obj == nil {
+				return nil, moerr.NewInvalidInputNoCtx("specified merge object is no longer available")
+			}
+			// A drop installs a new catalog version. The version captured by
+			// the scheduler can still look active when this factory runs.
+			current, lookupErr := obj.GetTable().GetObjectByID(obj.ID(), isTombstone)
+			if lookupErr != nil || current == nil || current.HasDropIntent() {
+				return nil, moerr.NewInvalidInputNoCtx("specified merge object is no longer available")
+			}
+			obj = current
 		}
 		if obj.HasDropIntent() {
 			continue

@@ -1508,6 +1508,10 @@ func (a *MergeScheduler) doSchedTrigger(
 	var tasks, denied []mergeTask
 	if trigger.retryUntil.IsZero() {
 		tasks = a.pad.gatherByTrigger(context.Background(), trigger, supp.lastMergeTime, rc)
+		// The gathered tasks can contain pointers into catalog entries. Once
+		// denied work has been copied into its retry, the reusable pad must no
+		// longer keep those entries alive.
+		defer a.pad.Reset()
 	} else {
 		// Retry the same candidates. Compact further denials in place.
 		tasks = trigger.assigns
@@ -1642,11 +1646,16 @@ func newLaunchPad(clock Clock) *launchPad {
 
 func (p *launchPad) Reset() {
 	for i := range p.leveledObjects {
+		clear(p.leveledObjects[i][:cap(p.leveledObjects[i])])
 		p.leveledObjects[i] = p.leveledObjects[i][:0]
 	}
+	clear(p.smallTombstone[:cap(p.smallTombstone)])
 	p.smallTombstone = p.smallTombstone[:0]
+	clear(p.bigTombstone[:cap(p.bigTombstone)])
 	p.bigTombstone = p.bigTombstone[:0]
+	clear(p.tombstoneStats[:cap(p.tombstoneStats)])
 	p.tombstoneStats = p.tombstoneStats[:0]
+	clear(p.revisedResults[:cap(p.revisedResults)])
 	p.revisedResults = p.revisedResults[:0]
 	p.table = nil
 }
