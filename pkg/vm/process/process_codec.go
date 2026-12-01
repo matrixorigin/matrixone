@@ -114,7 +114,7 @@ func (proc *Process) BuildProcessInfo(
 			LockWaitTimeout:       resolveLockWaitTimeoutSeconds(proc),
 			LockWaitTimeoutSet:    proc.Base.SessionInfo.LockWaitTimeoutSet,
 			MatrixoneNativeMode:   proc.Base.SessionInfo.MatrixOneNativeMode,
-			SqlMode:               resolveSqlMode(proc),
+			SqlMode:               ResolveSQLMode(proc),
 			CnLabels:              maps.Clone(proc.Base.SessionInfo.CNLabels),
 			QuerySchedulingIntent: encodeQuerySchedulingIntent(proc.Base.SessionInfo.QuerySchedulingIntent),
 			CurrentRoleContext:    encodeCurrentRoleContext(proc.Base.SessionInfo.CurrentRoleContext),
@@ -397,7 +397,9 @@ func decodeQuerySchedulingIntent(intent *pipeline.QuerySchedulingIntent) schedul
 	}
 }
 
-func resolveSqlMode(proc *Process) string {
+// ResolveSQLMode returns the initiating session mode or its serialized value on a remote CN.
+// EmptySqlModeSentinel distinguishes an explicitly empty mode from an unavailable mode.
+func ResolveSQLMode(proc *Process) string {
 	if proc == nil {
 		return ""
 	}

@@ -212,6 +212,9 @@ message PreInsert {
   bool is_old_update = 10;
   bool is_new_update = 11;
   bool reject_zero_temporal = 12;
+  reserved 13;
+  reserved "preserve_auto_values";
+  repeated string preserved_auto_cols = 14;
 }
 
 message PostDml {

@@ -31,7 +31,7 @@ func TestIvfExactPKIn(t *testing.T) {
 	defer proc.Free()
 	eval, reset, free, _ := newIvfExactPKIn()
 	defer func() { require.NoError(t, free()) }()
-	run := func(probe, keys *vector.Vector, want []bool) {
+	run := func(t *testing.T, probe, keys *vector.Vector, want []bool) {
 		t.Helper()
 		defer probe.Free(mp)
 		defer keys.Free(mp)
@@ -55,21 +55,23 @@ func TestIvfExactPKIn(t *testing.T) {
 		probe := vector.NewVec(bin)
 		require.NoError(t, vector.AppendBytesList(build, [][]byte{key, {1}}, []bool{false, true}, mp))
 		require.NoError(t, vector.AppendBytesList(probe, [][]byte{{1}, key, key, {0, 0x27, 0x5c, 0x80}}, []bool{false, false, true, false}, mp))
-		run(probe, build, []bool{false, true, false, false})
+		run(t, probe, build, []bool{false, true, false, false})
 	})
 	t.Run("scaled float and signed zero", func(t *testing.T) {
 		typ := types.New(types.T_float32, 8, 2)
 		probe, build := vector.NewVec(typ), vector.NewVec(typ)
-		require.NoError(t, vector.AppendFixedList(build, []float32{1.231, float32(math.Copysign(0, -1)), float32(math.NaN())}, nil, mp))
-		require.NoError(t, vector.AppendFixedList(probe, []float32{1.234, 1.236, 0, float32(math.NaN())}, nil, mp))
-		run(probe, build, []bool{true, false, true, false})
+		selected, other := math.Float32frombits(0x7fc00001), math.Float32frombits(0x7fc00002)
+		require.NoError(t, vector.AppendFixedList(build, []float32{1.231, float32(math.Copysign(0, -1)), selected}, nil, mp))
+		require.NoError(t, vector.AppendFixedList(probe, []float32{1.234, 1.236, 0, selected, other}, nil, mp))
+		run(t, probe, build, []bool{true, false, true, true, false})
 	})
 	t.Run("double keys", func(t *testing.T) {
 		typ := types.T_float64.ToType()
 		probe, build := vector.NewVec(typ), vector.NewVec(typ)
-		require.NoError(t, vector.AppendFixedList(build, []float64{math.SmallestNonzeroFloat64, 0, math.NaN()}, nil, mp))
-		require.NoError(t, vector.AppendFixedList(probe, []float64{math.SmallestNonzeroFloat64, 1e90, math.Copysign(0, -1), math.NaN()}, nil, mp))
-		run(probe, build, []bool{true, false, true, false})
+		selected, other := math.Float64frombits(0x7ff8000000000001), math.Float64frombits(0x7ff8000000000002)
+		require.NoError(t, vector.AppendFixedList(build, []float64{math.SmallestNonzeroFloat64, 0, selected}, nil, mp))
+		require.NoError(t, vector.AppendFixedList(probe, []float64{math.SmallestNonzeroFloat64, 1e90, math.Copysign(0, -1), selected, other}, nil, mp))
+		run(t, probe, build, []bool{true, false, true, true, false})
 	})
 }
 

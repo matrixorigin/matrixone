@@ -29,12 +29,11 @@ import (
 func TestDataBranchDatabaseMutableTail(t *testing.T) {
 	// This case restarts the cluster. Own an exclusive instance instead of
 	// closing the package fixture that later integration tests still need.
-	cluster, err := startBasicCluster()
+	cluster, err := startBasicCluster(t.Context())
 	if cluster != nil {
 		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
 	}
 	require.NoError(t, err)
-	prepareBasicCluster(cluster)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
 	open := func(index int) *sql.DB {
