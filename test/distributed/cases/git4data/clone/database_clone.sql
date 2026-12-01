@@ -39,6 +39,11 @@ $$
 values = {}
 for values[mo.sql("update db0.clone_probe set v = 'clone-for' where id = 1")[1]] in [1]: pass
 $$;
+create procedure db0.p_clone_probe_starlark_json(out answer varchar) language 'starlark'
+$$
+rows, err = mo.sql("select jt.`item-id` from db0.clone_probe t, json_table(json_array(t.v), '$[*]' columns (`item-id` varchar(32) path '$')) jt where t.id = 1")
+out_answer = "ERR" if err != None else rows[0][0]
+$$;
 create procedure db0.p_clone_probe_starlark_shadowed(in `set` int, out answer int) language 'starlark'
 $$
 def add_one(mo): return mo + 1
@@ -79,6 +84,8 @@ select @db0_clone_starlark;
 select count(*) as preserved_loop_comment from mo_catalog.mo_stored_procedure where db = 'db0_copy_0' and name = 'p_clone_probe_starlark' and body like '%# Starlark loop comment%';
 call db0_copy_0.p_clone_probe_starlark_lhs(@db0_clone_starlark_lhs);
 select @db0_clone_starlark_lhs;
+call db0_copy_0.p_clone_probe_starlark_json(@cloned_json);
+select @cloned_json;
 call db0_copy_0.p_clone_probe_starlark_shadowed(7, @shadowed_names);
 select @shadowed_names;
 call db0.p_clone_probe_starlark_literal(@src_literal);
@@ -137,6 +144,13 @@ drop procedure db_clone_unaudited.p;
 create procedure db_clone_unaudited.p() language 'starlark'
 $$
 rows, err = mo.sql("select * from metadata_scan('fixture.probe', '*')")
+$$;
+create database db_clone_unaudited_copy clone db_clone_unaudited;
+select count(*) as target_databases from mo_catalog.mo_database where datname = 'db_clone_unaudited_copy';
+drop procedure db_clone_unaudited.p;
+create procedure db_clone_unaudited.p() language 'starlark'
+$$
+rows, err = mo.sql("load data inline format='csv', data='7' into table db_clone_unaudited.probe fields terminated by ','")
 $$;
 create database db_clone_unaudited_copy clone db_clone_unaudited;
 select count(*) as target_databases from mo_catalog.mo_database where datname = 'db_clone_unaudited_copy';

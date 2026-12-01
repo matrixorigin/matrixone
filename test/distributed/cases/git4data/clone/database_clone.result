@@ -32,6 +32,11 @@ $$
 values = {}
 for values[mo.sql("update db0.clone_probe set v = 'clone-for' where id = 1")[1]] in [1]: pass
 $$;
+create procedure db0.p_clone_probe_starlark_json(out answer varchar) language 'starlark'
+$$
+rows, err = mo.sql("select jt.`item-id` from db0.clone_probe t, json_table(json_array(t.v), '$[*]' columns (`item-id` varchar(32) path '$')) jt where t.id = 1")
+out_answer = "ERR" if err != None else rows[0][0]
+$$;
 create procedure db0.p_clone_probe_starlark_shadowed(in `set` int, out answer int) language 'starlark'
 $$
 def add_one(mo): return mo + 1
@@ -70,6 +75,7 @@ p_answer
 p_clone_probe_sql
 p_clone_probe_starlark
 p_clone_probe_starlark_for
+p_clone_probe_starlark_json
 p_clone_probe_starlark_lhs
 p_clone_probe_starlark_literal
 p_clone_probe_starlark_shadowed
@@ -106,6 +112,10 @@ preserved_loop_comment
 call db0_copy_0.p_clone_probe_starlark_lhs(@db0_clone_starlark_lhs);
 select @db0_clone_starlark_lhs;
 @db0_clone_starlark_lhs
+clone-v2
+call db0_copy_0.p_clone_probe_starlark_json(@cloned_json);
+select @cloned_json;
+@cloned_json
 clone-v2
 call db0_copy_0.p_clone_probe_starlark_shadowed(7, @shadowed_names);
 select @shadowed_names;
@@ -200,6 +210,16 @@ drop procedure db_clone_unaudited.p;
 create procedure db_clone_unaudited.p() language 'starlark'
 $$
 rows, err = mo.sql("select * from metadata_scan('fixture.probe', '*')")
+$$;
+create database db_clone_unaudited_copy clone db_clone_unaudited;
+not supported: cannot safely rewrite SQL passed to mo.sql in cloned Starlark routine at line 2: not supported: cloned SQL routine contains a statement whose database references cannot be safely remapped
+select count(*) as target_databases from mo_catalog.mo_database where datname = 'db_clone_unaudited_copy';
+target_databases
+0
+drop procedure db_clone_unaudited.p;
+create procedure db_clone_unaudited.p() language 'starlark'
+$$
+rows, err = mo.sql("load data inline format='csv', data='7' into table db_clone_unaudited.probe fields terminated by ','")
 $$;
 create database db_clone_unaudited_copy clone db_clone_unaudited;
 not supported: cannot safely rewrite SQL passed to mo.sql in cloned Starlark routine at line 2: not supported: cloned SQL routine contains a statement whose database references cannot be safely remapped

@@ -971,6 +971,11 @@ rows, err = run_sql("select 1")
 			want: "cannot be safely remapped",
 		},
 		{
+			name: "inline load has a non-round-trippable payload",
+			body: `rows, err = mo.sql("load data inline format='csv', data='O''Brien' into table source_db.probe fields terminated by ','")`,
+			want: "cannot be safely remapped",
+		},
+		{
 			name: "table function with opaque relation arguments",
 			body: `rows, err = mo.sql("select * from metadata_scan('fixture.probe', '*')")`,
 			want: "cannot be safely remapped",
@@ -1023,6 +1028,14 @@ func TestRewriteCloneStarlarkSQLAllowsValueTableFunctions(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.Equal(t, query, rewritten)
+}
+
+func TestRewriteCloneStarlarkSQLPreservesJSONTableColumnSyntax(t *testing.T) {
+	const query = "select jt.`item-id` from source_db.probe t, json_table(t.doc, '$[*]' columns (`item-id` int path '$' null on error null on empty)) jt"
+	rewritten, err := rewriteCloneSQLRoutineBody(context.Background(), query, "", "source_db", "target_db", 1, cloneStarlarkSQLLiteral)
+	require.NoError(t, err)
+	require.Contains(t, rewritten, "`target_db`.`probe`")
+	require.Contains(t, rewritten, "columns(`item-id` int path '$' null on error null on empty)")
 }
 
 func TestCloneStarlarkWalkerCoversLanguageForms(t *testing.T) {

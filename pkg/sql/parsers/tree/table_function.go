@@ -88,10 +88,7 @@ func formatJSONTableColumns(ctx *FmtCtx, columns []*JSONTableColumn) {
 			formatJSONTableColumns(ctx, column.Children)
 			continue
 		}
-		name := Identifier(column.Name)
-		nameCtx := *ctx
-		nameCtx.quoteIdentifier = true
-		name.Format(&nameCtx)
+		ctx.WriteIdentifier(Identifier(column.Name))
 		if column.Kind == "ordinality" {
 			ctx.WriteString(" for ordinality")
 			continue
@@ -107,10 +104,14 @@ func formatJSONTableColumns(ctx *FmtCtx, columns []*JSONTableColumn) {
 		}
 		ctx.WriteString(" path ")
 		formatJSONTableString(ctx, column.Path)
-		for _, response := range []struct {
+		responses := [...]struct {
 			value  *JSONTableResponse
 			clause string
-		}{{column.OnEmpty, " empty"}, {column.OnError, " error"}} {
+		}{{column.OnEmpty, " empty"}, {column.OnError, " error"}}
+		if column.ReversePolicies {
+			responses[0], responses[1] = responses[1], responses[0]
+		}
+		for _, response := range responses {
 			if response.value != nil {
 				ctx.WriteByte(' ')
 				ctx.WriteString(response.value.Action)

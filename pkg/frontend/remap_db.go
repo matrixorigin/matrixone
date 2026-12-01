@@ -355,6 +355,12 @@ func remapDbInStmt(stmt tree.Statement, remap remapDbContext) bool {
 		}
 		remapDbInSelectExprs(s.Returning, scoped)
 	case *tree.Load:
+		// LOAD formatting can change inline data and field delimiters when
+		// the statement is persisted and reparsed, so do not install it in
+		// a cloned Starlark routine.
+		if remap.starlarkSQL {
+			return false
+		}
 		remapTableName(s.Table, remap)
 	case *tree.DumpTable:
 		remapTableName(s.Table, remap)

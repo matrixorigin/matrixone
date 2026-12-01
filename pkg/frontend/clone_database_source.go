@@ -1053,6 +1053,18 @@ func rewriteCloneSQLRoutineBody(
 	if rewritten == original {
 		return body, nil
 	}
+	if starlarkSQL {
+		// Background execution reparses the persisted SQL as a single statement.
+		// Reject lossy formatter output that no longer satisfies that boundary.
+		formatted, err := parsers.ParseWithSQLMode(ctx, dialect.MYSQL, rewritten, lowerCaseTableNames, sqlMode)
+		if err != nil {
+			return "", err
+		}
+		defer freeStatements(formatted)
+		if len(formatted) != 1 {
+			return "", moerr.NewNotSupported(ctx, "mo.sql requires a single SQL statement")
+		}
+	}
 	if parseAsExpression {
 		rewritten = strings.TrimPrefix(rewritten, "select ")
 	}
