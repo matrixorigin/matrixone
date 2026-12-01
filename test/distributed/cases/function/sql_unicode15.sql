@@ -18,6 +18,24 @@ select value from `ɤ`;
 select mo_ctl('dn','flush','sql_unicode15.Ɤ');
 select mo_table_col_min('sql_unicode15','Ɤ','ɤ'), mo_table_col_max('sql_unicode15','Ɤ','ɤ');
 
+-- A predicate on a different column must not prune the matching partition.
+create table partition_keys (`Ɤ` int primary key, `ɤ` int)
+partition by range (`Ɤ`) (partition p0 values less than (1), partition p1 values less than maxvalue);
+insert into partition_keys values (0,1), (1,0);
+select count(*) as matching from partition_keys where `ɤ` = 1;
+select count(*) as matching from partition_keys where `Ɤ` = 1;
+
+-- Changing a generated unique key reads the previous row from this transaction.
+create table workspace_keys (
+  id int primary key, `Ɤ` varchar(16), `ɤ` int not null unique, hits int not null,
+  marker int generated always as (100 + hits) stored unique
+);
+begin;
+insert into workspace_keys (id,`Ɤ`,`ɤ`,hits) values (1,'keep',22,0);
+insert into workspace_keys (id,`Ɤ`,`ɤ`,hits) values (2,'input',22,0) on duplicate key update hits = hits + 1;
+commit;
+select id, `Ɤ`, `ɤ`, hits, marker from workspace_keys order by id;
+
 create table generated_keys (
   id int primary key,
   s varchar(32),
