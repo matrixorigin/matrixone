@@ -21,15 +21,15 @@ import (
 	"sync/atomic"
 	"time"
 
+	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/data"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
@@ -180,9 +180,9 @@ func (obj *aobject) PrepareCompact() bool {
 	return prepareCompact
 }
 
-func (obj *aobject) Pin() *common.PinnedItem[*aobject] {
+func (obj *aobject) Pin() *refs.PinnedItem[*aobject] {
 	obj.Ref()
-	return &common.PinnedItem[*aobject]{
+	return &refs.PinnedItem[*aobject]{
 		Val: obj,
 	}
 }
@@ -199,10 +199,10 @@ func (obj *aobject) CoarseCheckAllRowsCommittedBefore(ts types.TS) bool {
 func (obj *aobject) GetDuplicatedRows(
 	ctx context.Context,
 	txn txnif.TxnReader,
-	keys containers.Vector,
+	keys *vector.Vector,
 	keysZM index.ZM,
 	from, to types.TS,
-	rowIDs containers.Vector,
+	rowIDs *vector.Vector,
 	mp *mpool.MPool,
 ) (err error) {
 	defer func() {
@@ -275,13 +275,13 @@ func (obj *aobject) ApplyDebugBatch(bat *batch.BatchWithDeletes, txn txnif.Async
 	// without the commit timestamps
 	data := batch.NewBatchWithDeletes(0)
 	data.Vecs = bat.Vecs[:len(bat.Vecs)-1]
-	_, err = mnode.ApplyAppendLocked(data)
+	_, err = mnode.ApplyAppendLocked(data, nil)
 	return
 }
 func (obj *aobject) Contains(
 	ctx context.Context,
 	txn txnif.TxnReader,
-	keys containers.Vector,
+	keys *vector.Vector,
 	keysZM index.ZM,
 	mp *mpool.MPool,
 ) (err error) {
@@ -323,7 +323,11 @@ func (obj *aobject) OnReplayAppend(node txnif.AppendNode) (err error) {
 	return
 }
 
-func (obj *aobject) OnReplayAppendPayload(bat *batch.BatchWithDeletes, attrs []string, offset uint32) (err error) {
+func (obj *aobject) OnReplayAppendPayload(bat *batch.BatchWithDeletes, attrs []string, offset uint32, writeSchema any) (err error) {
+	source, ok := writeSchema.(*catalog.Schema)
+	if !ok || source == nil {
+		return moerr.NewInternalErrorNoCtx("WAL append requires a source schema")
+	}
 	// MakeAppender returns a lightweight view and does not acquire an object
 	// reference.  Replay owns the appender only for this call, so acquire the
 	// matching reference before Close releases it.
@@ -334,17 +338,44 @@ func (obj *aobject) OnReplayAppendPayload(bat *batch.BatchWithDeletes, attrs []s
 		return
 	}
 	defer appender.Close()
-	node := obj.PinNode()
-	defer node.Unref()
-	ordered, err := schemaOrder(bat, attrs, node.MustMNode().writeSchema)
+	ordered, err := schemaOrder(bat, attrs, source)
 	if err != nil {
 		return err
 	}
-	err = appender.ApplyAppendAt(ordered, offset, nil)
+	normalizeLegacyCatalogWALTypes(obj.meta.Load().GetTable().ID, ordered, source)
+	err = appender.ApplyAppendAt(ordered, offset, source)
 	if err == nil {
 		obj.meta.Load().GetTable().AddRows(uint64(bat.Length()))
 	}
 	return
+}
+
+// The 4.2 catalog used charset zero for its built-in text columns. The
+// current bootstrap schema declares an explicit UTF8 identity for these
+// columns, but their WAL carries the same bytes and physical vector layout.
+// Keep user-column collations and all other type metadata strict.
+func normalizeLegacyCatalogWALTypes(tableID uint64, bat *batch.BatchWithDeletes, schema *catalog.Schema) {
+	if !pkgcatalog.IsSystemTable(tableID) {
+		return
+	}
+	for i, col := range schema.ColDefs {
+		if !hasColumn(bat, i) {
+			continue
+		}
+		expected := col.Type
+		if expected.Charset != types.CharsetUTF8 {
+			continue
+		}
+		actual := bat.Vecs[i].GetType()
+		if actual.Charset != types.CharsetLegacy {
+			continue
+		}
+		normalized := *actual
+		normalized.Charset = types.CharsetUTF8
+		if expected.Eq(normalized) {
+			*actual = normalized
+		}
+	}
 }
 
 func (obj *aobject) MakeAppender() (appender data.ObjectAppender, err error) {

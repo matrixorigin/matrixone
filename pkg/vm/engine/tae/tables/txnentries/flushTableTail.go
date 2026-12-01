@@ -32,9 +32,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
@@ -69,7 +68,7 @@ type flushTableTailEntry struct {
 	// in the flushing process, before packed them into the created object.
 	delTbls []*objectio.Blockid
 	// some statistics
-	pageIds              []*common.ID
+	pageIds              []*model.ID
 	transCntBeforeCommit int
 	nextRoundDirties     map[*catalog.ObjectEntry]struct{}
 	transferredDels      transferredDeleteSet
@@ -208,14 +207,14 @@ func (entry *flushTableTailEntry) collectDelsAndTransfer(
 	if entry.createdObjHandle == nil {
 		return
 	}
-	var rowIDVec, pkVec containers.Vector
+	var rowIDVec, pkVec *vector.Vector
 	pendingDels := make(transferredDeleteSet)
 	defer func() {
 		if rowIDVec != nil {
-			containers.ReleaseVector(rowIDVec)
+			vector.ReleaseVector(rowIDVec)
 		}
 		if pkVec != nil {
-			containers.ReleaseVector(pkVec)
+			vector.ReleaseVector(pkVec)
 		}
 	}()
 	for i, obj := range entry.aobjMetas {
@@ -233,7 +232,7 @@ func (entry *flushTableTailEntry) collectDelsAndTransfer(
 			*obj.ID(),
 			scanStart, // NOTE HERE
 			to,
-			common.MergeAllocator,
+			engine.MergeAllocator,
 			entry.rt.VectorPool.Small,
 		); err != nil {
 			return
@@ -264,10 +263,10 @@ func (entry *flushTableTailEntry) collectDelsAndTransfer(
 			id := entry.createdObjHandle.Fingerprint()
 			id.SetBlockOffset(uint16(destpos.BlkIdx))
 			if pkVec == nil {
-				pkVec = containers.MakeVector(*deletesPK.GetType(), entry.rt.VectorPool.Small.GetMPool())
+				pkVec = vector.NewVec(*deletesPK.GetType(), entry.rt.VectorPool.Small.GetMPool())
 			}
 			if rowIDVec == nil {
-				rowIDVec = containers.MakeVector(types.T_Rowid.ToType(), entry.rt.VectorPool.Small.GetMPool())
+				rowIDVec = vector.NewVec(types.T_Rowid.ToType(), entry.rt.VectorPool.Small.GetMPool())
 			}
 			rowID := types.NewRowIDWithObjectIDBlkNumAndRowID(*entry.createdObjHandle.GetID(), destpos.BlkIdx, destpos.RowIdx)
 			if err = vector.AppendFixed(rowIDVec, rowID, false, rowIDVec.MPool()); err == nil {
@@ -275,8 +274,8 @@ func (entry *flushTableTailEntry) collectDelsAndTransfer(
 			}
 			if err != nil {
 				bat.Close()
-				containers.ReleaseVector(rowIDVec)
-				containers.ReleaseVector(pkVec)
+				vector.ReleaseVector(rowIDVec)
+				vector.ReleaseVector(pkVec)
 				return
 			}
 			pendingDels.add(rowid[i])

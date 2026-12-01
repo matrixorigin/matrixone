@@ -50,8 +50,6 @@ import (
 	cmd_util "github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 	catalog2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	testutil2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
@@ -304,7 +302,7 @@ func TestChangesHandle1(t *testing.T) {
 	err = disttaeEngine.SubscribeTable(ctx, id.DbID, id.TableID, databaseName, tableName, false)
 	require.Nil(t, err)
 	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
-	mp := common.DebugAllocator
+	mp := engine.DebugAllocator
 
 	// check partition state, before flush
 	{
@@ -370,7 +368,7 @@ func TestChangesHandle2(t *testing.T) {
 	schema := catalog2.MockSchemaAll(10, 0)
 	schema.Name = tableName
 	bat := testutils.MockSchemaBatch(schema, 10)
-	mp := common.DebugAllocator
+	mp := engine.DebugAllocator
 
 	ctx, cancel = context.WithTimeout(ctx, time.Minute*5)
 	defer cancel()
@@ -504,7 +502,7 @@ func TestChangesHandle3(t *testing.T) {
 	schema.Name = tableName
 	rowCount := changesHandleTestRowCount()
 	bat := testutils.MockSchemaBatch(schema, rowCount)
-	mp := common.DebugAllocator
+	mp := engine.DebugAllocator
 
 	ctx, cancel = context.WithTimeout(ctx, time.Minute*5)
 	defer cancel()
@@ -632,7 +630,7 @@ func TestChangesHandleForCNWrite(t *testing.T) {
 		require.NoError(t, err)
 
 		for idx := 0; idx < blockCnt; idx++ {
-			require.NoError(t, relation.Write(ctx, containers.ToCNBatch(bats[idx]), schema.Attrs()))
+			require.NoError(t, relation.Write(ctx, bats[idx].AsBatch(), schema.Attrs()))
 		}
 
 		require.NoError(t, txn.Commit(ctx))
@@ -747,7 +745,7 @@ func TestChangesHandle4(t *testing.T) {
 		require.NoError(t, err)
 
 		for idx := 3; idx < batchCount; idx++ {
-			require.NoError(t, relation.Write(ctx, containers.ToCNBatch(bats[idx]), schema.Attrs()))
+			require.NoError(t, relation.Write(ctx, bats[idx].AsBatch(), schema.Attrs()))
 		}
 
 		require.NoError(t, txn.Commit(ctx))
@@ -882,7 +880,7 @@ func TestChangesHandle5(t *testing.T) {
 	err = disttaeEngine.SubscribeTable(ctx, id.DbID, id.TableID, databaseName, tableName, false)
 	require.Nil(t, err)
 	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
-	mp := common.DebugAllocator
+	mp := engine.DebugAllocator
 
 	// check partition state, before flush
 	{
@@ -979,7 +977,7 @@ func TestChangesHandle6(t *testing.T) {
 	err = disttaeEngine.SubscribeTable(ctx, id.DbID, id.TableID, databaseName, tableName, false)
 	require.Nil(t, err)
 	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
-	mp := common.DebugAllocator
+	mp := engine.DebugAllocator
 
 	// check partition state, before flush
 	{
@@ -1066,7 +1064,7 @@ func TestChangesHandleStaleFiles1(t *testing.T) {
 	err = disttaeEngine.SubscribeTable(ctx, id.DbID, id.TableID, databaseName, tableName, false)
 	require.Nil(t, err)
 	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
-	mp := common.DebugAllocator
+	mp := engine.DebugAllocator
 
 	fs := taeHandler.GetDB().Runtime.Fs
 	deleteFileName := obj.ObjectStats.ObjectName().String()
@@ -1078,7 +1076,7 @@ func TestChangesHandleStaleFiles1(t *testing.T) {
 	)
 	writer, err := objectio.NewObjectWriterSpecial(objectio.WriterCheckpoint, gcTSFileName, fs)
 	assert.NoError(t, err)
-	_, err = writer.Write(containers.ToCNBatch(bat))
+	_, err = writer.Write(bat.AsBatch())
 	assert.NoError(t, err)
 	_, err = writer.WriteEnd(ctx)
 	assert.NoError(t, err)
@@ -1160,7 +1158,7 @@ func TestChangesHandleStaleFiles2(t *testing.T) {
 		require.NoError(t, err)
 
 		for idx := 0; idx < blockCnt; idx++ {
-			require.NoError(t, relation.Write(ctx, containers.ToCNBatch(bats[idx]), schema.Attrs()))
+			require.NoError(t, relation.Write(ctx, bats[idx].AsBatch(), schema.Attrs()))
 		}
 
 		require.NoError(t, txn.Commit(ctx))
@@ -1202,7 +1200,7 @@ func TestChangesHandleStaleFiles2(t *testing.T) {
 			)
 			writer, err := objectio.NewObjectWriterSpecial(objectio.WriterCheckpoint, gcTSFileName, fs)
 			assert.NoError(t, err)
-			_, err = writer.Write(containers.ToCNBatch(bat))
+			_, err = writer.Write(bat.AsBatch())
 			assert.NoError(t, err)
 			_, err = writer.WriteEnd(ctx)
 			assert.NoError(t, err)
@@ -1238,7 +1236,7 @@ func TestChangesHandleStaleFiles5(t *testing.T) {
 	schema.Name = tableName
 	rowCount := changesHandleTestRowCount()
 	bat := testutils.MockSchemaBatch(schema, rowCount)
-	mp := common.DebugAllocator
+	mp := engine.DebugAllocator
 
 	ctx, cancel = context.WithTimeout(ctx, time.Minute*5)
 	defer cancel()
@@ -1362,7 +1360,7 @@ func TestChangeHandleFilterBatch1(t *testing.T) {
 	err = disttaeEngine.SubscribeTable(ctx, id.DbID, id.TableID, databaseName, tableName, false)
 	require.Nil(t, err)
 	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
-	mp := common.DebugAllocator
+	mp := engine.DebugAllocator
 
 	{
 		_, rel, _, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
@@ -1480,7 +1478,7 @@ func TestChangeHandleFilterBatch2(t *testing.T) {
 			blkCnt := uint16(blk.BlkCnt())
 			for i := uint16(0); i < blkCnt; i++ {
 				var view *batch.BatchWithDeletes
-				err := blk.HybridScan(context.Background(), &view, i, []int{rowIDIdx, pkIdx}, common.DefaultAllocator)
+				err := blk.HybridScan(context.Background(), &view, i, []int{rowIDIdx, pkIdx}, engine.DefaultAllocator)
 				assert.NoError(t, err)
 				defer view.Close()
 				view.Compact()
@@ -1503,7 +1501,7 @@ func TestChangeHandleFilterBatch2(t *testing.T) {
 	err = disttaeEngine.SubscribeTable(ctx, id.DbID, id.TableID, databaseName, tableName, false)
 	require.Nil(t, err)
 	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
-	mp := common.DebugAllocator
+	mp := engine.DebugAllocator
 
 	{
 		_, rel, _, err := disttaeEngine.GetTable(ctx, databaseName, tableName)
@@ -1569,7 +1567,7 @@ func TestChangesHandle7(t *testing.T) {
 	err = disttaeEngine.SubscribeTable(ctx, id.DbID, id.TableID, databaseName, tableName, false)
 	require.Nil(t, err)
 	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
-	mp := common.DebugAllocator
+	mp := engine.DebugAllocator
 
 	// check partition state, before flush
 	{
@@ -1667,7 +1665,7 @@ func TestPartitionChangesHandle(t *testing.T) {
 	err = disttaeEngine.SubscribeTable(ctx, id.DbID, id.TableID, databaseName, tableName, false)
 	require.Nil(t, err)
 	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
-	mp := common.DebugAllocator
+	mp := engine.DebugAllocator
 
 	disttaeEngine.Engine.ForceGC(ctx, t1.Next())
 	{
@@ -1995,7 +1993,7 @@ func TestISCPExecutor1(t *testing.T) {
 
 	tableID := rel.GetTableID(ctxWithTimeout)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]), cnConsumerAttrs)
+	err = rel.Write(ctxWithTimeout, bats[0].AsBatch(), cnConsumerAttrs)
 	require.NoError(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -2025,7 +2023,7 @@ func TestISCPExecutor1(t *testing.T) {
 			FlushWatermarkInterval: time.Millisecond * 100,
 			RetryTimes:             1,
 		},
-		common.DebugAllocator,
+		engine.DebugAllocator,
 	)
 	require.NoError(t, err)
 	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
@@ -2072,7 +2070,7 @@ func TestISCPExecutor1(t *testing.T) {
 	_, rel, txn, err = disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
 	require.Nil(t, err)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[1]), cnConsumerAttrs)
+	err = rel.Write(ctxWithTimeout, bats[1].AsBatch(), cnConsumerAttrs)
 	require.NoError(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -2192,7 +2190,7 @@ func TestISCPRegisterUnregisterIdempotence(t *testing.T) {
 		disttaeEngine.GetTxnClient(),
 		"",
 		opts,
-		common.DebugAllocator,
+		engine.DebugAllocator,
 	)
 	require.NoError(t, err)
 	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
@@ -2410,7 +2408,7 @@ func TestISCPExecutor3(t *testing.T) {
 			GCInterval:             time.Hour,
 			RetryTimes:             1,
 		},
-		common.DebugAllocator,
+		engine.DebugAllocator,
 	)
 	require.NoError(t, err)
 	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
@@ -2464,7 +2462,7 @@ func TestISCPExecutor3(t *testing.T) {
 		_, rel, txn, err := disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
 		require.Nil(t, err)
 
-		err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[idx]), cnConsumerAttrs)
+		err = rel.Write(ctxWithTimeout, bats[idx].AsBatch(), cnConsumerAttrs)
 		require.NoError(t, err)
 
 		require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -2648,7 +2646,7 @@ func TestISCPExecutor4(t *testing.T) {
 			GCInterval:             time.Hour,
 			RetryTimes:             1,
 		},
-		common.DebugAllocator,
+		engine.DebugAllocator,
 	)
 	require.NoError(t, err)
 	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
@@ -2687,7 +2685,7 @@ func TestISCPExecutor4(t *testing.T) {
 		_, rel, txn, err := disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
 		require.NoError(t, err)
 
-		err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[idx]), cnConsumerAttrs)
+		err = rel.Write(ctxWithTimeout, bats[idx].AsBatch(), cnConsumerAttrs)
 		require.NoError(t, err)
 
 		require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -2880,7 +2878,7 @@ func TestISCPExecutor5(t *testing.T) {
 			GCInterval:             time.Hour,
 			RetryTimes:             1,
 		},
-		common.DebugAllocator,
+		engine.DebugAllocator,
 	)
 	require.NoError(t, err)
 	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
@@ -3036,7 +3034,7 @@ func TestISCPExecutor6(t *testing.T) {
 			GCInterval:             time.Hour,
 			RetryTimes:             1,
 		},
-		common.DebugAllocator,
+		engine.DebugAllocator,
 	)
 	require.NoError(t, err)
 	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
@@ -3122,7 +3120,7 @@ func TestISCPExecutor7(t *testing.T) {
 
 	tableID := rel.GetTableID(ctxWithTimeout)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]), cnConsumerAttrs)
+	err = rel.Write(ctxWithTimeout, bats[0].AsBatch(), cnConsumerAttrs)
 	require.NoError(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -3153,7 +3151,7 @@ func TestISCPExecutor7(t *testing.T) {
 			FlushWatermarkInterval: time.Millisecond * 100,
 			RetryTimes:             1,
 		},
-		common.DebugAllocator,
+		engine.DebugAllocator,
 	)
 	require.NoError(t, err)
 	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
@@ -3524,7 +3522,7 @@ func TestISCPExecutor8(t *testing.T) {
 
 	tableID := rel.GetTableID(ctxWithTimeout)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]), cnConsumerAttrs)
+	err = rel.Write(ctxWithTimeout, bats[0].AsBatch(), cnConsumerAttrs)
 	require.NoError(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -3555,7 +3553,7 @@ func TestISCPExecutor8(t *testing.T) {
 			FlushWatermarkInterval: time.Millisecond * 100,
 			RetryTimes:             1,
 		},
-		common.DebugAllocator,
+		engine.DebugAllocator,
 	)
 	require.NoError(t, err)
 	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
@@ -3676,7 +3674,7 @@ func TestUpdateJobSpec(t *testing.T) {
 			GCInterval:             time.Hour,
 			RetryTimes:             1,
 		},
-		common.DebugAllocator,
+		engine.DebugAllocator,
 	)
 	require.NoError(t, err)
 	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
@@ -3711,7 +3709,7 @@ func TestUpdateJobSpec(t *testing.T) {
 		_, rel, txn, err := disttaeEngine.GetTable(ctxWithTimeout, dbName, tableName)
 		require.NoError(t, err)
 
-		err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[idx]), cnConsumerAttrs)
+		err = rel.Write(ctxWithTimeout, bats[idx].AsBatch(), cnConsumerAttrs)
 		require.NoError(t, err)
 
 		require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -3874,7 +3872,7 @@ func TestFlushWatermark(t *testing.T) {
 			GCInterval:             time.Hour,
 			RetryTimes:             1,
 		},
-		common.DebugAllocator,
+		engine.DebugAllocator,
 	)
 	require.NoError(t, err)
 	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
@@ -3960,7 +3958,7 @@ func TestGCInMemoryJob(t *testing.T) {
 
 	tableID := rel.GetTableID(ctxWithTimeout)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]), cnConsumerAttrs)
+	err = rel.Write(ctxWithTimeout, bats[0].AsBatch(), cnConsumerAttrs)
 	require.NoError(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -3990,7 +3988,7 @@ func TestGCInMemoryJob(t *testing.T) {
 			FlushWatermarkInterval: time.Millisecond * 100,
 			RetryTimes:             1,
 		},
-		common.DebugAllocator,
+		engine.DebugAllocator,
 	)
 	require.NoError(t, err)
 	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
@@ -4124,7 +4122,7 @@ func TestIteration(t *testing.T) {
 			GCInterval:             time.Hour,
 			RetryTimes:             1,
 		},
-		common.DebugAllocator,
+		engine.DebugAllocator,
 	)
 	require.NoError(t, err)
 	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
@@ -4174,7 +4172,7 @@ func TestIteration(t *testing.T) {
 	_, rel, txn, err := disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table1")
 	require.Nil(t, err)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bat1), cnConsumerAttrs)
+	err = rel.Write(ctxWithTimeout, bat1.AsBatch(), cnConsumerAttrs)
 	require.NoError(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -4182,7 +4180,7 @@ func TestIteration(t *testing.T) {
 	_, rel, txn, err = disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table2")
 	require.Nil(t, err)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bat2), cnConsumerAttrs)
+	err = rel.Write(ctxWithTimeout, bat2.AsBatch(), cnConsumerAttrs)
 	require.NoError(t, err)
 
 	tableID2 := rel.GetTableID(ctxWithTimeout)
@@ -4278,7 +4276,7 @@ func TestDropJobsByDBName(t *testing.T) {
 			FlushWatermarkInterval: time.Hour,
 			RetryTimes:             1,
 		},
-		common.DebugAllocator,
+		engine.DebugAllocator,
 	)
 	require.NoError(t, err)
 	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
@@ -4427,7 +4425,7 @@ func TestInvalidTimestamp(t *testing.T) {
 			FlushWatermarkInterval: time.Millisecond * 100,
 			RetryTimes:             1,
 		},
-		common.DebugAllocator,
+		engine.DebugAllocator,
 	)
 	require.NoError(t, err)
 	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
@@ -4448,7 +4446,7 @@ func TestInvalidTimestamp(t *testing.T) {
 
 	tableID := rel.GetTableID(ctxWithTimeout)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]), cnConsumerAttrs)
+	err = rel.Write(ctxWithTimeout, bats[0].AsBatch(), cnConsumerAttrs)
 	require.Nil(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -4592,7 +4590,7 @@ func TestCancelIteration1(t *testing.T) {
 			disttaeEngine.Engine,
 			disttaeEngine.GetTxnClient(),
 			iscp.NewIterationContext(accountId, tableID, []string{"job1"}, []uint64{1}, []uint64{1}, types.TS{}, types.TS{}),
-			common.DebugAllocator,
+			engine.DebugAllocator,
 		)
 		assert.Error(t, err)
 	}()
@@ -4725,7 +4723,7 @@ func TestCancelIteration2(t *testing.T) {
 			disttaeEngine.Engine,
 			disttaeEngine.GetTxnClient(),
 			iscp.NewIterationContext(accountId, tableID, []string{"job1"}, []uint64{1}, []uint64{1}, types.TS{}, types.TS{}),
-			common.DebugAllocator,
+			engine.DebugAllocator,
 		)
 	}()
 	<-cancelCh
@@ -4777,7 +4775,7 @@ func TestStartFromNow(t *testing.T) {
 
 	tableID := rel.GetTableID(ctxWithTimeout)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]), cnConsumerAttrs)
+	err = rel.Write(ctxWithTimeout, bats[0].AsBatch(), cnConsumerAttrs)
 	require.Nil(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -4807,7 +4805,7 @@ func TestStartFromNow(t *testing.T) {
 			FlushWatermarkInterval: time.Millisecond * 100,
 			RetryTimes:             1,
 		},
-		common.DebugAllocator,
+		engine.DebugAllocator,
 	)
 	require.NoError(t, err)
 	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
@@ -4890,7 +4888,7 @@ func TestApplyISCPLog(t *testing.T) {
 
 	tableID := rel.GetTableID(ctxWithTimeout)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]), cnConsumerAttrs)
+	err = rel.Write(ctxWithTimeout, bats[0].AsBatch(), cnConsumerAttrs)
 	require.Nil(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -4920,7 +4918,7 @@ func TestApplyISCPLog(t *testing.T) {
 			FlushWatermarkInterval: time.Hour,
 			RetryTimes:             1,
 		},
-		common.DebugAllocator,
+		engine.DebugAllocator,
 	)
 	require.NoError(t, err)
 	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
@@ -5016,7 +5014,7 @@ func TestISCPResumeRecoversAcceptedIteration(t *testing.T) {
 	_, rel, txn, err := disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
 	require.NoError(t, err)
 	tableID := rel.GetTableID(ctxWithTimeout)
-	require.NoError(t, rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]), cnConsumerAttrs))
+	require.NoError(t, rel.Write(ctxWithTimeout, bats[0].AsBatch(), cnConsumerAttrs))
 	require.NoError(t, txn.Commit(ctxWithTimeout))
 	minimumRecoveredWatermark := taeHandler.GetDB().TxnMgr.Now()
 
@@ -5058,7 +5056,7 @@ func TestISCPResumeRecoversAcceptedIteration(t *testing.T) {
 			FlushWatermarkInterval: time.Hour,
 			RetryTimes:             1,
 		},
-		common.DebugAllocator,
+		engine.DebugAllocator,
 	)
 	require.NoError(t, err)
 	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
@@ -5209,7 +5207,7 @@ func TestRenameSrcTable(t *testing.T) {
 		disttaeEngine.GetTxnClient(),
 		"",
 		opts,
-		common.DebugAllocator,
+		engine.DebugAllocator,
 	)
 	require.NoError(t, err)
 	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
@@ -5352,7 +5350,7 @@ func TestISCPExecutorStartError(t *testing.T) {
 			FlushWatermarkInterval: time.Millisecond * 100,
 			RetryTimes:             1,
 		},
-		common.DebugAllocator,
+		engine.DebugAllocator,
 	)
 	require.NoError(t, err)
 	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
@@ -5434,7 +5432,7 @@ func TestStaleRead(t *testing.T) {
 			FlushWatermarkInterval: time.Millisecond * 100,
 			RetryTimes:             1,
 		},
-		common.DebugAllocator,
+		engine.DebugAllocator,
 	)
 	require.NoError(t, err)
 	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
@@ -5455,7 +5453,7 @@ func TestStaleRead(t *testing.T) {
 
 	tableID := rel.GetTableID(ctxWithTimeout)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]), cnConsumerAttrs)
+	err = rel.Write(ctxWithTimeout, bats[0].AsBatch(), cnConsumerAttrs)
 	require.NoError(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -5571,7 +5569,7 @@ func TestInitSql(t *testing.T) {
 
 	err = iscp.ExecuteIteration(ctxWithTimeout, "", disttaeEngine.Engine, disttaeEngine.GetTxnClient(),
 		iscp.NewIterationContext(tableAccountID, tableID, []string{retired.JobName},
-			[]uint64{1}, []uint64{1}, types.TS{}, types.TS{}), common.DebugAllocator)
+			[]uint64{1}, []uint64{1}, types.TS{}, types.TS{}), engine.DebugAllocator)
 	require.ErrorContains(t, err, "affected 0 rows")
 	txn, err = disttaeEngine.NewTxnOperator(ctx, disttaeEngine.Engine.LatestLogtailAppliedTime())
 	require.NoError(t, err)
@@ -5606,7 +5604,7 @@ func TestInitSql(t *testing.T) {
 		disttaeEngine.GetTxnClient(),
 		"",
 		opts,
-		common.DebugAllocator,
+		engine.DebugAllocator,
 	)
 	require.NoError(t, err)
 	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
@@ -5744,7 +5742,7 @@ func TestCheckLeaseFailed(t *testing.T) {
 			FlushWatermarkInterval: time.Millisecond * 100,
 			RetryTimes:             1,
 		},
-		common.DebugAllocator,
+		engine.DebugAllocator,
 	)
 	require.NoError(t, err)
 	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
@@ -5764,7 +5762,7 @@ func TestCheckLeaseFailed(t *testing.T) {
 
 	tableID := rel.GetTableID(ctxWithTimeout)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]), cnConsumerAttrs)
+	err = rel.Write(ctxWithTimeout, bats[0].AsBatch(), cnConsumerAttrs)
 	require.Nil(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -5821,7 +5819,7 @@ func TestCheckLeaseFailed(t *testing.T) {
 	_, rel, txn, err = disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
 	require.Nil(t, err)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[1]), cnConsumerAttrs)
+	err = rel.Write(ctxWithTimeout, bats[1].AsBatch(), cnConsumerAttrs)
 	require.Nil(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -5917,7 +5915,7 @@ func TestPartitionChangesHandleStaleRead(t *testing.T) {
 	err = disttaeEngine.SubscribeTable(ctx, id.DbID, id.TableID, databaseName, tableName, false)
 	require.Nil(t, err)
 
-	mp := common.DebugAllocator
+	mp := engine.DebugAllocator
 
 	// Force GC to clean up old partition state, making t1 fall outside the current partition state range
 	// This will force the code to use RequestSnapshotRead
@@ -6091,7 +6089,7 @@ func TestPartitionChangesHandleGCKPBoundaryStaleRead(t *testing.T) {
 	err = disttaeEngine.SubscribeTable(ctx, id.DbID, id.TableID, databaseName, tableName, false)
 	require.Nil(t, err)
 
-	mp := common.DebugAllocator
+	mp := engine.DebugAllocator
 
 	// Force GC to clean up old partition state
 	// This forces the code path to use RequestSnapshotRead in getNextChangeHandle
@@ -6180,7 +6178,7 @@ func TestISCPTableIDChange(t *testing.T) {
 
 	tableID := rel.GetTableID(ctxWithTimeout)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[0]), cnConsumerAttrs)
+	err = rel.Write(ctxWithTimeout, bats[0].AsBatch(), cnConsumerAttrs)
 	require.NoError(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -6211,7 +6209,7 @@ func TestISCPTableIDChange(t *testing.T) {
 			FlushWatermarkInterval: time.Millisecond * 100,
 			RetryTimes:             1,
 		},
-		common.DebugAllocator,
+		engine.DebugAllocator,
 	)
 	require.NoError(t, err)
 	cdcExecutor.SetRpcHandleFn(taeHandler.GetRPCHandle().HandleGetChangedTableList)
@@ -6267,7 +6265,7 @@ func TestISCPTableIDChange(t *testing.T) {
 	_, rel, txn, err = disttaeEngine.GetTable(ctxWithTimeout, "srcdb", "src_table")
 	require.NoError(t, err)
 
-	err = rel.Write(ctxWithTimeout, containers.ToCNBatch(bats[1]), cnConsumerAttrs)
+	err = rel.Write(ctxWithTimeout, bats[1].AsBatch(), cnConsumerAttrs)
 	require.NoError(t, err)
 
 	require.NoError(t, txn.Commit(ctxWithTimeout))
@@ -6390,7 +6388,7 @@ func TestFileNotFoundFallbackToSnapshotRead(t *testing.T) {
 	err = disttaeEngine.SubscribeTable(ctx, id.DbID, id.TableID, databaseName, tableName, false)
 	require.Nil(t, err)
 
-	mp := common.DebugAllocator
+	mp := engine.DebugAllocator
 
 	// Inject FileNotFound to simulate GC-ed object files while PartitionState
 	// still references them. The partition state path will fail, and the code
@@ -6491,7 +6489,7 @@ func TestRealStaleReadStillReturnsError(t *testing.T) {
 	err = disttaeEngine.SubscribeTable(ctx, id.DbID, id.TableID, databaseName, tableName, false)
 	require.Nil(t, err)
 
-	mp := common.DebugAllocator
+	mp := engine.DebugAllocator
 
 	// Force GC so that state.start > t1, making the partition state unable
 	// to serve the requested range. This is a real stale read.

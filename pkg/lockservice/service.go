@@ -30,6 +30,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/log"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
@@ -117,7 +118,7 @@ type service struct {
 		txnClosures        uint64
 		drainSnapshotReady bool
 		groupTables        [][]pb.LockTable
-		lockTableRef       map[uint32]map[uint64]uint64
+		lockTableRef       map[uint32]refs.KeyedCount[uint64]
 		// remoteBindRefs is a source-local index of exact remote binds that a
 		// transaction may still depend on. A bind enters before its first remote
 		// Lock RPC and leaves only after transaction cleanup succeeds. Route-cache
@@ -144,7 +145,7 @@ type service struct {
 
 type txnClosureAdmission struct {
 	token         chan struct{}
-	refs          int
+	refs          refs.LockedCount
 	txnID         []byte
 	hash          uint64
 	collisionNext *txnClosureAdmission
@@ -236,7 +237,7 @@ func (s *service) refTxnClosureAdmission(txnID []byte) *txnClosureAdmission {
 		entry.collisionNext = shard.entries[hash]
 		shard.entries[hash] = entry
 	}
-	entry.refs++
+	entry.refs.Retain()
 	return entry
 }
 
@@ -255,8 +256,7 @@ func (s *service) unrefTxnClosureAdmission(
 	if current == nil || entry.refs <= 0 {
 		panic("BUG: invalid transaction closure admission reference")
 	}
-	entry.refs--
-	if entry.refs == 0 {
+	if entry.refs.Release() {
 		if previous == nil {
 			if entry.collisionNext == nil {
 				delete(shard.entries, entry.hash)
@@ -380,7 +380,7 @@ type remoteBindKey struct {
 
 type remoteBindRef struct {
 	bind        pb.LockTable
-	refs        uint64
+	refs        refs.LockedCount
 	invalidated bool
 }
 
@@ -438,7 +438,7 @@ func NewLockService(
 
 	s.tableGroups = &lockTableHolders{service: s.serviceID, logger: s.logger, holders: map[uint32]*lockTableHolder{}}
 	s.mu.allocating = make(map[uint32]map[uint64]chan struct{})
-	s.mu.lockTableRef = make(map[uint32]map[uint64]uint64)
+	s.mu.lockTableRef = make(map[uint32]refs.KeyedCount[uint64])
 	s.mu.remoteBindRefs = make(map[remoteBindKey]remoteBindRef)
 	s.deadlockDetector = newDeadlockDetector(
 		s.logger,
@@ -1601,7 +1601,7 @@ func (s *service) acquireRemoteBindRefLocked(key remoteBindKey, bind pb.LockTabl
 	if ref.refs == 0 {
 		ref.bind = bind
 	}
-	ref.refs++
+	ref.refs.Retain()
 	s.mu.remoteBindRefs[key] = ref
 	return true
 }
@@ -1613,7 +1613,7 @@ func (s *service) releaseRemoteBindRefLocked(bind pb.LockTable) {
 		return
 	}
 	if ref.refs > 1 {
-		ref.refs--
+		ref.refs.Release()
 		s.mu.remoteBindRefs[key] = ref
 		return
 	}
@@ -1676,11 +1676,9 @@ func (s *service) releaseBindRefLocked(
 	if _, ok := s.mu.lockTableRef[group][table]; !ok {
 		return
 	}
-	s.mu.lockTableRef[group][table]--
-	if s.mu.lockTableRef[group][table] != 0 {
+	if !s.mu.lockTableRef[group].Release(table) {
 		return
 	}
-	delete(s.mu.lockTableRef[group], table)
 	if addMovable {
 		s.mu.groupTables = append(s.mu.groupTables, []pb.LockTable{bind})
 	}
@@ -1729,9 +1727,9 @@ func (s *service) incRef(group uint32, table uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.mu.lockTableRef[group]; !ok {
-		s.mu.lockTableRef[group] = make(map[uint64]uint64)
+		s.mu.lockTableRef[group] = make(refs.KeyedCount[uint64])
 	}
-	s.mu.lockTableRef[group][table]++
+	s.mu.lockTableRef[group].Retain(table)
 }
 
 func (s *service) canLockOnServiceStatusLocked(
@@ -1812,7 +1810,7 @@ func (s *service) beginLockAdmission(
 		}
 		admission.reservedBind = l.getBind()
 		admission.reserved = true
-		s.mu.lockTableRef[opts.Group][tableID]++
+		s.mu.lockTableRef[opts.Group].Retain(tableID)
 	}
 	s.mu.lockAdmissions++
 	s.mu.Unlock()

@@ -19,9 +19,8 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
@@ -46,7 +45,7 @@ func (store *NoopTxnStore) Append(ctx context.Context, dbId, id uint64, data *ba
 func (store *NoopTxnStore) AddDataFiles(
 	ctx context.Context,
 	dbId, tid uint64,
-	stats containers.Vector,
+	stats *vector.Vector,
 ) error {
 	return nil
 }
@@ -98,7 +97,7 @@ func (store *NoopTxnStore) UnsafeGetRelation(dbId, id uint64) (rel handle.Relati
 func (store *NoopTxnStore) GetDatabase(name string) (db handle.Database, err error)   { return }
 func (store *NoopTxnStore) GetDatabaseByID(id uint64) (db handle.Database, err error) { return }
 func (store *NoopTxnStore) DatabaseNames() (names []string)                           { return }
-func (store *NoopTxnStore) GetObject(id *common.ID, isTombstone bool) (obj handle.Object, err error) {
+func (store *NoopTxnStore) GetObject(id *model.ID, isTombstone bool) (obj handle.Object, err error) {
 	return
 }
 
@@ -111,50 +110,50 @@ func (store *NoopTxnStore) CreateObjectWithOpt(dbId, tid uint64, _ bool, _ *obje
 func (store *NoopTxnStore) CreateNonAppendableObject(dbId, tid uint64, _ bool, _ *objectio.CreateObjOpt) (obj handle.Object, err error) {
 	return
 }
-func (store *NoopTxnStore) UpdateMetaLoc(id *common.ID, un objectio.Location) (err error) {
+func (store *NoopTxnStore) UpdateMetaLoc(id *model.ID, un objectio.Location) (err error) {
 	return
 }
-func (store *NoopTxnStore) SoftDeleteBlock(id *common.ID) (err error)                    { return }
-func (store *NoopTxnStore) SoftDeleteObject(isTombstone bool, id *common.ID) (err error) { return }
-func (store *NoopTxnStore) SoftDeleteObjectByCN(isTombstone bool, id *common.ID) (err error) {
+func (store *NoopTxnStore) SoftDeleteBlock(id *model.ID) (err error)                    { return }
+func (store *NoopTxnStore) SoftDeleteObject(isTombstone bool, id *model.ID) (err error) { return }
+func (store *NoopTxnStore) SoftDeleteObjectByCN(isTombstone bool, id *model.ID) (err error) {
 	return
 }
 func (store *NoopTxnStore) BatchDedup(
-	uint64, uint64, containers.Vector,
+	uint64, uint64, *vector.Vector,
 ) (err error) {
 	return
 }
-func (store *NoopTxnStore) Update(uint64, *common.ID, uint32, uint16, any) (err error) {
+func (store *NoopTxnStore) Update(uint64, *model.ID, uint32, uint16, any) (err error) {
 	return
 }
 func (store *NoopTxnStore) RangeDelete(
-	*common.ID, uint32, uint32, containers.Vector, handle.DeleteType,
+	*model.ID, uint32, uint32, *vector.Vector, handle.DeleteType,
 ) (err error) {
 	return
 }
 func (store *NoopTxnStore) DeleteByPhyAddrKeys(
-	id *common.ID,
-	rowIDVec, pkVec containers.Vector, dt handle.DeleteType,
+	id *model.ID,
+	rowIDVec, pkVec *vector.Vector, dt handle.DeleteType,
 ) (err error) {
 	return
 }
 
-func (store *NoopTxnStore) AddPersistedTombstoneFile(id *common.ID, stats objectio.ObjectStats) (ok bool, err error) {
+func (store *NoopTxnStore) AddPersistedTombstoneFile(id *model.ID, stats objectio.ObjectStats) (ok bool, err error) {
 	return
 }
 
 func (store *NoopTxnStore) GetByFilter(
 	context.Context, uint64, uint64, *handle.Filter,
-) (id *common.ID, offset uint32, err error) {
+) (id *model.ID, offset uint32, err error) {
 	return
 }
 func (store *NoopTxnStore) GetValue(
-	*common.ID, uint32, uint16, bool,
+	*model.ID, uint32, uint16, bool,
 ) (v any, isNull bool, err error) {
 	return
 }
 
-func (store *NoopTxnStore) LogTxnEntry(dbId, tableId uint64, entry txnif.TxnEntry, readedObject, readedTombstone []*common.ID) (err error) {
+func (store *NoopTxnStore) LogTxnEntry(dbId, tableId uint64, entry txnif.TxnEntry, readedObject, readedTombstone []*model.ID) (err error) {
 	return
 }
 
@@ -180,10 +179,10 @@ func (store *NoopTxnStore) IsHeartbeat() bool {
 	return false
 }
 
-func (store *NoopTxnStore) UpdateObjectStats(*common.ID, *objectio.ObjectStats, bool) error {
+func (store *NoopTxnStore) UpdateObjectStats(*model.ID, *objectio.ObjectStats, bool) error {
 	return nil
 }
-func (store *NoopTxnStore) FillInWorkspaceDeletes(id *common.ID, deletes **nulls.Nulls, deleteStartOffset uint64) error {
+func (store *NoopTxnStore) FillInWorkspaceDeletes(id *model.ID, deletes **nulls.Nulls, deleteStartOffset uint64) error {
 	return nil
 }
 

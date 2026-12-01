@@ -28,7 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	apipb "github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/stretchr/testify/require"
@@ -126,7 +125,7 @@ func TestReplaySystemTablesOwnsRowsAcrossBlocks(t *testing.T) {
 	}
 	scan := func(ctx context.Context, entry *TableEntry, _ txnif.AsyncTxn, visit func(*batch.BatchWithDeletes, int) error) error {
 		for _, source := range blocks[entry.ID] {
-			b := containers.ToTNBatch(source)
+			b := batch.NewBatchWithDeletesOf(source)
 			if source == legacyLabel {
 				b.Vecs[entry.GetLastestSchema(false).GetColIdx(pkgcatalog.SystemColAttr_Seqnum)] = nil
 			}
@@ -224,7 +223,7 @@ func TestReplaySystemTablesStopsOnScannerError(t *testing.T) {
 			return want
 		}
 		require.NoError(t, err)
-		b := containers.ToTNBatch(source)
+		b := batch.NewBatchWithDeletesOf(source)
 		defer b.Close()
 		return visit(b, 0)
 	}
@@ -325,7 +324,7 @@ func TestReplaySystemTablesRejectsIncompleteCatalog(t *testing.T) {
 					}
 				}
 				require.NoError(t, e)
-				b := containers.ToTNBatch(source)
+				b := batch.NewBatchWithDeletesOf(source)
 				defer b.Close()
 				for row := 0; row < b.Length(); row++ {
 					if err := visit(b, row); err != nil {

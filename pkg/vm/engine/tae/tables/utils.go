@@ -26,22 +26,21 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index/indexwrapper"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 )
 
 func PreparePhyAddrData(
-	id *objectio.Blockid, startRow, length uint32, pool *containers.VectorPool,
-) (col containers.Vector, err error) {
+	id *objectio.Blockid, startRow, length uint32, pool *vector.VectorPool,
+) (col *vector.Vector, err error) {
 	col = pool.GetVector(&objectio.RowidType)
 	vec := col
 	m := col.MPool()
 	if err = objectio.ConstructRowidColumnTo(
 		vec, id, startRow, length, m,
 	); err != nil {
-		containers.ReleaseVector(col)
+		vector.ReleaseVector(col)
 		col = nil
 	}
 	return
@@ -51,16 +50,17 @@ func LoadPersistedColumnData(
 	ctx context.Context,
 	schema *catalog.Schema,
 	rt *dbutils.Runtime,
-	id *common.ID,
+	id *model.ID,
 	colIdxs []int,
 	location objectio.Location,
 	mp *mpool.MPool,
 	tsForAppendable *types.TS,
 	needCopy bool,
-) ([]containers.Vector, *nulls.Nulls, func(), error) {
+) ([]*vector.Vector, *nulls.Nulls, func(), error) {
+	spec := schema.ColumnReadSpec()
 	cols := make([]uint16, 0, len(colIdxs))
 	typs := make([]types.Type, 0, len(colIdxs))
-	vectors := make([]containers.Vector, len(colIdxs))
+	vectors := make([]*vector.Vector, len(colIdxs))
 	outputPositions := make([]int, 0, len(colIdxs))
 	commitTSIdx := -1
 	abortIdx := -1
@@ -86,7 +86,7 @@ func LoadPersistedColumnData(
 			if err != nil {
 				for _, existing := range vectors {
 					if existing != nil {
-						containers.ReleaseVector(existing)
+						vector.ReleaseVector(existing)
 					}
 				}
 				return nil, deletes, nil, err
@@ -115,11 +115,8 @@ func LoadPersistedColumnData(
 	if len(cols) == 0 {
 		return vectors, deletes, nil, nil
 	}
-	var vecs []containers.Vector
-	var release func()
-	var err error
-	vecs, release, err = ioutil.LoadColumns2(
-		ctx, cols,
+	vecs, release, err := ioutil.LoadColumns2(
+		objectio.WithColumnReadSpec(ctx, spec), cols,
 		typs,
 		rt.Fs,
 		location,
@@ -129,7 +126,7 @@ func LoadPersistedColumnData(
 	if err != nil {
 		for _, vec := range vectors {
 			if vec != nil {
-				containers.ReleaseVector(vec)
+				vector.ReleaseVector(vec)
 			}
 		}
 		return nil, deletes, nil, err
@@ -150,12 +147,12 @@ func LoadPersistedColumnData(
 							release()
 						}
 						for _, vec := range vecs {
-							containers.ReleaseVector(vec)
+							vector.ReleaseVector(vec)
 						}
 						// Vectors made before the load, e.g. row IDs.
 						for _, vec := range vectors {
 							if vec != nil {
-								containers.ReleaseVector(vec)
+								vector.ReleaseVector(vec)
 							}
 						}
 						return nil, nil, nil, err
@@ -168,7 +165,7 @@ func LoadPersistedColumnData(
 	for i, vec := range vecs {
 		outputPos := outputPositions[i]
 		if outputPos == -1 {
-			containers.ReleaseVector(vec)
+			vector.ReleaseVector(vec)
 			continue
 		}
 		vectors[outputPos] = vec
@@ -191,7 +188,7 @@ func MakeImmuIndex(
 // appendTombstoneRow appends one tombstone row (rowID, row pkRow of pk,
 // commitTS) to a batch made by catalog.NewTombstoneBatchByPKType.
 func appendTombstoneRow(
-	bat *batch.BatchWithDeletes, rowID types.Rowid, pk containers.Vector, pkRow int, commitTS types.TS,
+	bat *batch.BatchWithDeletes, rowID types.Rowid, pk *vector.Vector, pkRow int, commitTS types.TS,
 ) error {
 	rowIDs := bat.Vecs[objectio.TombstoneAttr_Rowid_Idx]
 	if err := vector.AppendFixed(rowIDs, rowID, false, rowIDs.MPool()); err != nil {

@@ -19,34 +19,42 @@ import (
 	"math"
 	"math/rand"
 	"strconv"
+	"sync/atomic"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
+// MockPool is the pool of the mocked vectors; whoever frees one passes it.
+// This package cannot use the pools of pkg/vm/engine: the tests of tae/index,
+// which that package depends on, import it.
+var MockPool = mpool.MustNew("tae_mock")
+
+// mockSeq supplies distinct values to the mocked columns of all batches.
+var mockSeq atomic.Uint64
+
 type MockDataProvider struct {
-	providers map[int]containers.Vector
+	providers map[int]*vector.Vector
 }
 
 func NewMockDataProvider() *MockDataProvider {
 	return &MockDataProvider{
-		providers: make(map[int]containers.Vector),
+		providers: make(map[int]*vector.Vector),
 	}
 }
 
 func (p *MockDataProvider) Reset() {
-	p.providers = make(map[int]containers.Vector)
+	p.providers = make(map[int]*vector.Vector)
 }
 
-func (p *MockDataProvider) AddColumnProvider(colIdx int, provider containers.Vector) {
+func (p *MockDataProvider) AddColumnProvider(colIdx int, provider *vector.Vector) {
 	p.providers[colIdx] = provider
 }
 
-func (p *MockDataProvider) GetColumnProvider(colIdx int) containers.Vector {
+func (p *MockDataProvider) GetColumnProvider(colIdx int) *vector.Vector {
 	if p == nil {
 		return nil
 	}
@@ -54,7 +62,7 @@ func (p *MockDataProvider) GetColumnProvider(colIdx int) containers.Vector {
 }
 
 func appendMockFloats[T ~float32 | ~float64](
-	vec containers.Vector,
+	vec *vector.Vector,
 	rows int,
 	unique bool,
 	next func() T,
@@ -84,8 +92,8 @@ func appendMockFloats[T ~float32 | ~float64](
 	}
 }
 
-func MockVector(t types.Type, rows int, unique bool, provider containers.Vector) (vec containers.Vector) {
-	vec = containers.MakeVector(t, common.DefaultAllocator)
+func MockVector(t types.Type, rows int, unique bool, provider *vector.Vector) (vec *vector.Vector) {
+	vec = vector.NewVec(t, MockPool)
 	if provider != nil {
 		if n := provider.Length(); n > 0 {
 			if err := vec.UnionBatch(provider, 0, n, nil, vec.MPool()); err != nil {
@@ -249,7 +257,7 @@ func MockVector(t types.Type, rows int, unique bool, provider containers.Vector)
 	case types.T_timestamp:
 		if unique {
 			for i := int32(1); i <= int32(rows); i++ {
-				vec.MustAppendValue(types.Timestamp(common.NextGlobalSeqNum()), false)
+				vec.MustAppendValue(types.Timestamp(mockSeq.Add(1)), false)
 			}
 		} else {
 			for i := int32(1); i <= int32(rows); i++ {
@@ -262,12 +270,12 @@ func MockVector(t types.Type, rows int, unique bool, provider containers.Vector)
 		}
 	case types.T_decimal64:
 		for i := int32(1); i <= int32(rows); i++ {
-			d := types.Decimal64(common.NextGlobalSeqNum())
+			d := types.Decimal64(mockSeq.Add(1))
 			vec.MustAppendValue(d, false)
 		}
 	case types.T_decimal128:
 		for i := int32(1); i <= int32(rows); i++ {
-			d := types.Decimal128{B0_63: common.NextGlobalSeqNum(), B64_127: 0}
+			d := types.Decimal128{B0_63: mockSeq.Add(1), B64_127: 0}
 			vec.MustAppendValue(d, false)
 		}
 	case types.T_TS:
@@ -301,14 +309,14 @@ func MockVector(t types.Type, rows int, unique bool, provider containers.Vector)
 		}
 		// any other fixed-size type: distinct values from the global sequence
 		for i := 0; i < rows; i++ {
-			vec.MustAppendValue(vector.FixedValueOfInt(t.Oid, int64(common.NextGlobalSeqNum())), false)
+			vec.MustAppendValue(vector.FixedValueOfInt(t.Oid, int64(mockSeq.Add(1))), false)
 		}
 	}
 	return
 }
 
-func MockVector2(typ types.Type, rows int, offset int) containers.Vector {
-	vec := containers.MakeVector(typ, common.DefaultAllocator)
+func MockVector2(typ types.Type, rows int, offset int) *vector.Vector {
+	vec := vector.NewVec(typ, MockPool)
 	// typeswitch:partial default mocks the other fixed-size types and panics on varlen types
 	switch typ.Oid {
 	case types.T_bool:

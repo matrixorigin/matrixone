@@ -52,7 +52,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/route"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/panjf2000/ants/v2"
@@ -552,7 +551,7 @@ func (e *Engine) loadDatabaseFromStorage(
 			zap.String("sql", sql),
 			zap.String("batch", stringifySlice(res.Batches, func(a any) string {
 				bat := a.(*batch.Batch)
-				return common.MoBatchToString(bat, 10)
+				return batch.MoBatchToString(bat, 10)
 			})),
 		)
 	}
@@ -934,7 +933,7 @@ func (e *Engine) Delete(ctx context.Context, name string, op client.TxnOperator)
 			zap.String("workspace", op.GetWorkspace().PPString()),
 			zap.String("bat", stringifySlice(res.Batches, func(a any) string {
 				bat := a.(*batch.Batch)
-				return common.MoBatchToString(bat, 10)
+				return batch.MoBatchToString(bat, 10)
 			})),
 		)
 		panic("delete table failed: query failed")
@@ -996,7 +995,7 @@ func isDeleteDatabaseRelationDeletedInTxn(db *txnDatabase, accountId uint32, rel
 }
 
 func (e *Engine) New(ctx context.Context, op client.TxnOperator) error {
-	common.DoIfDebugEnabled(func() {
+	logutil.DoIfDebugEnabled(func() {
 		logutil.Debug(
 			"Transaction.New",
 			zap.String("txn", op.Txn().DebugString()),

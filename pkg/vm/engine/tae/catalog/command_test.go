@@ -19,7 +19,7 @@ import (
 	"io"
 	"testing"
 
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -120,7 +120,7 @@ func TestEntryCommand_MarshalBinary_LargeBuffer(t *testing.T) {
 
 	cmd := &EntryCommand[*EmptyMVCCNode, *largeDBNode]{
 		cmdType:  IOET_WALTxnCommand_Database,
-		ID:       &common.ID{},
+		ID:       &model.ID{},
 		mvccNode: NewEmptyMVCCNodeFactory(NewEmptyEmptyMVCCNode)(),
 		node:     largeNode,
 		version:  IOET_WALTxnCommand_Database_V1,
@@ -147,7 +147,7 @@ func TestEntryCommand_MarshalBinary_Error(t *testing.T) {
 
 	cmd := &EntryCommand[*EmptyMVCCNode, *errorDBNode]{
 		cmdType:  IOET_WALTxnCommand_Database,
-		ID:       &common.ID{},
+		ID:       &model.ID{},
 		mvccNode: NewEmptyMVCCNodeFactory(NewEmptyEmptyMVCCNode)(),
 		node:     errorNode,
 		version:  IOET_WALTxnCommand_Database_V1,

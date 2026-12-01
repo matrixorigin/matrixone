@@ -22,15 +22,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/require"
@@ -103,23 +105,23 @@ func newTestObjectEntry(t *testing.T, size uint32, isTombstone bool) *catalog.Ob
 
 func TestIsConstantObj(t *testing.T) {
 	// Test object with max truncated zonemap
-	obj := newTestVarcharObjectEntry(t, "test", "test", common.DefaultMinOsizeQualifiedBytes)
+	obj := newTestVarcharObjectEntry(t, "test", "test", options.DefaultMinOsizeQualifiedBytes)
 	obj.ObjectStats.SortKeyZoneMap().SetMaxTruncated()
 	require.True(t, IsConstantObj(obj.GetObjectStats()),
 		"Object with max truncated should be constant")
 
 	// Test object smaller than MinOsizeQualifiedMB
-	obj = newTestVarcharObjectEntry(t, "same", "same", common.DefaultMinOsizeQualifiedBytes-1)
+	obj = newTestVarcharObjectEntry(t, "same", "same", options.DefaultMinOsizeQualifiedBytes-1)
 	require.False(t, IsConstantObj(obj.GetObjectStats()),
 		"Small object should not be constant regardless of min/max")
 
 	// Test string object with same min and max values
-	obj = newTestVarcharObjectEntry(t, "test", "test", common.DefaultMinOsizeQualifiedBytes)
+	obj = newTestVarcharObjectEntry(t, "test", "test", options.DefaultMinOsizeQualifiedBytes)
 	require.True(t, IsConstantObj(obj.GetObjectStats()),
 		"String object with same min/max should be constant")
 
 	// Test string object with different min and max values
-	obj = newTestVarcharObjectEntry(t, "aaa", "zzz", common.DefaultMinOsizeQualifiedBytes)
+	obj = newTestVarcharObjectEntry(t, "aaa", "zzz", options.DefaultMinOsizeQualifiedBytes)
 	require.False(t, IsConstantObj(obj.GetObjectStats()),
 		"String object with different min/max should not be constant")
 
@@ -127,25 +129,25 @@ func TestIsConstantObj(t *testing.T) {
 	obj = newTestVarcharObjectEntry(t,
 		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", // 30 'a's
 		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaab", // 29 'a's + 'b'
-		common.DefaultMinOsizeQualifiedBytes)
+		options.DefaultMinOsizeQualifiedBytes)
 	require.True(t, IsConstantObj(obj.GetObjectStats()))
 
 	obj = newTestVarcharObjectEntry(t,
 		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-		common.DefaultMinOsizeQualifiedBytes)
+		options.DefaultMinOsizeQualifiedBytes)
 	require.True(t, IsConstantObj(obj.GetObjectStats()))
 
 	obj = newTestVarcharObjectEntry(t,
 		"\x61\x61\x61\x61\x61\x61\x61\x61\x61\x61\x61\x61\x61\x61\x61\x61\x61\x61\x61\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff",
 		"\x61\x61\x61\x61\x61\x61\x61\x61\x61\x61\x61\x61\x61\x61\x61\x61\x61\x61\x62\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
-		common.DefaultMinOsizeQualifiedBytes)
+		options.DefaultMinOsizeQualifiedBytes)
 	require.True(t, IsConstantObj(obj.GetObjectStats()))
 
 	obj = newTestVarcharObjectEntry(t,
 		"\x61\x61\x61\x61\x61\x61\x61\x61\x61\x61\x61\x61\x61\x61\x61\x61\x61\x61\x61\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff",
 		"\x61\x61\x61\x61\x61\x61\x61\x61\x61\x61\x61\x61\x61\x61\x61\x61\x61\x61\x62\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00",
-		common.DefaultMinOsizeQualifiedBytes)
+		options.DefaultMinOsizeQualifiedBytes)
 	require.False(t, IsConstantObj(obj.GetObjectStats()))
 
 	// Test object with uninitialized zonemap
@@ -154,12 +156,12 @@ func TestIsConstantObj(t *testing.T) {
 		"Object with uninitialized zonemap should not be constant")
 
 	// Test numeric object with same min and max values
-	obj = newSortedTestObjectEntry(t, 42, 42, common.DefaultMinOsizeQualifiedBytes)
+	obj = newSortedTestObjectEntry(t, 42, 42, options.DefaultMinOsizeQualifiedBytes)
 	require.True(t, IsConstantObj(obj.GetObjectStats()),
 		"Numeric object with same min/max should be constant")
 
 	// Test numeric object with different min and max values
-	obj = newSortedTestObjectEntry(t, 1, 100, common.DefaultMinOsizeQualifiedBytes)
+	obj = newSortedTestObjectEntry(t, 1, 100, options.DefaultMinOsizeQualifiedBytes)
 	require.False(t, IsConstantObj(obj.GetObjectStats()),
 		"Numeric object with different min/max should not be constant")
 }
@@ -191,8 +193,8 @@ func TestOverlapStatsWithoutInitializedZoneMap(t *testing.T) {
 }
 
 func TestOverlapStats(t *testing.T) {
-	size := uint32(3 * common.Const1MBytes)
-	bigSize := uint32(131 * common.Const1MBytes)
+	size := uint32(3 * mpool.MB)
+	bigSize := uint32(131 * mpool.MB)
 
 	seg := objectio.NewSegmentid()
 	stats := []*objectio.ObjectStats{
@@ -246,7 +248,7 @@ func TestOverlapStats(t *testing.T) {
 // region: zero layer test cases
 
 func TestL0Stats(t *testing.T) {
-	size := uint32(20 * common.Const1MBytes)
+	size := uint32(20 * mpool.MB)
 	stats := make([]*objectio.ObjectStats, 0, 7)
 	stats = append(stats,
 		newTestObjectStats(t, 1, 100, size, 2, 1, nil, 0),
@@ -268,7 +270,7 @@ func TestL0Stats(t *testing.T) {
 	l0stats = CalculateLayerZeroStats(ctx, stats, 1*time.Hour, opts)
 	require.Less(t, l0stats.Tolerance, l0stats.Count)
 
-	l0stats = CalculateLayerZeroStats(ctx, stats, 2*time.Hour, opts.Clone().WithLowerBoundSize(30*common.Const1MBytes))
+	l0stats = CalculateLayerZeroStats(ctx, stats, 2*time.Hour, opts.Clone().WithLowerBoundSize(30*mpool.MB))
 	require.Zero(t, l0stats.Count)
 
 	mergeTasks := GatherLayerZeroMergeTasks(ctx, stats, 10*time.Minute, opts)
@@ -504,7 +506,7 @@ func TestVacuumOpts(t *testing.T) {
 	for i, name := range names {
 		writer, err := ioutil.NewBlockWriterNew(fs, name, 1, nil, false)
 		require.NoError(t, err)
-		_, err = writer.WriteBatch(containers.ToCNBatch(bats[i]))
+		_, err = writer.WriteBatch(bats[i].AsBatch())
 		require.NoError(t, err)
 		blocks, _, err := writer.Sync(context.Background())
 		require.NoError(t, err)
@@ -518,10 +520,10 @@ func TestVacuumOpts(t *testing.T) {
 
 		bat := batch.NewBatchWithDeletes(0)
 		bat.AddVector(
-			containers.MakeVector(types.T_Rowid.ToType(), nil),
+			vector.NewVec(types.T_Rowid.ToType(), engine.DefaultAllocator),
 		)
 		bat.AddVector(
-			containers.MakeVector(types.T_int32.ToType(), nil),
+			vector.NewVec(types.T_int32.ToType(), engine.DefaultAllocator),
 		)
 
 		for j := 2000 * i; j < 2000*(i+1); j++ {
@@ -537,7 +539,7 @@ func TestVacuumOpts(t *testing.T) {
 			true,
 		)
 		require.NoError(t, err)
-		tombwriter.WriteBatch(containers.ToCNBatch(bat))
+		tombwriter.WriteBatch(bat.AsBatch())
 		blocks, _, err = tombwriter.Sync(context.Background())
 		require.NoError(t, err)
 		require.Equal(t, 1, len(blocks))

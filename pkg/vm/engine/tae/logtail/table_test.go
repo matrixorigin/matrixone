@@ -18,7 +18,6 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"github.com/stretchr/testify/assert"
@@ -64,12 +63,11 @@ func TestReaderDirtyTablesAcrossCompaction(t *testing.T) {
 func TestTxnTable1(t *testing.T) {
 	txnCnt := 22
 	blockSize := 10
-	idAlloc := common.NewTxnIDAllocator()
 	tsAlloc := types.GlobalTsAlloctor
 	table := NewTxnTable(blockSize, tsAlloc.Alloc)
 	for i := 0; i < txnCnt; i++ {
 		txn := new(txnbase.Txn)
-		txn.TxnCtx = txnbase.NewTxnCtx(idAlloc.Alloc(), tsAlloc.Alloc(), types.TS{})
+		txn.TxnCtx = txnbase.NewTxnCtx(txnbase.NewTxnID(), tsAlloc.Alloc(), types.TS{})
 		txn.PrepareTS = tsAlloc.Alloc()
 		assert.NoError(t, table.AddTxn(txn))
 	}

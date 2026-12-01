@@ -19,8 +19,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/docker/go-units"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -445,5 +445,5 @@ func TestCoverage_mergeTask_StringVerbose(t *testing.T) {
 	assert.Contains(t, s, "objs: 5")
 	assert.Contains(t, s, "level: 1")
 	assert.Contains(t, s, "compact 5 objects")
-	assert.Contains(t, s, common.HumanReadableBytes(15360))
+	assert.Contains(t, s, units.BytesSize(float64(15360)))
 }

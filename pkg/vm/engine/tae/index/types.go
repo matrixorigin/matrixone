@@ -22,8 +22,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 var (
@@ -53,78 +51,6 @@ type PrefixFn struct {
 	Fn func([]byte) []byte
 }
 
-// RowSelection describes selected rows in [MinRow, MaxRow). Holes contains
-// absolute row offsets inside that range. MaxRow <= MinRow means empty.
-// Holes is allocated from TAE's small allocator; whoever receives a
-// RowSelection calls Release once, and copies share the same Holes.
-type RowSelection struct {
-	MinRow uint32
-	MaxRow uint32
-	Holes  *nulls.Nulls
-}
-
-func (s RowSelection) IsEmpty() bool { return s.MaxRow <= s.MinRow }
-
-// Release frees Holes.
-func (s *RowSelection) Release() {
-	s.Holes.Free()
-	s.Holes = nil
-}
-
-func (s *RowSelection) ensureHoles() {
-	if s.Holes == nil {
-		s.Holes = &nulls.Nulls{}
-		s.Holes.Init(common.SmallAllocator)
-	}
-}
-
-func (s RowSelection) Contains(row uint32) bool {
-	return row >= s.MinRow && row < s.MaxRow &&
-		(s.Holes == nil || !s.Holes.Contains(uint64(row)))
-}
-
-// AddRange adds an ascending, non-overlapping selected range.
-func (s *RowSelection) AddRange(start, end uint32) {
-	if start >= end {
-		return
-	}
-	if s.IsEmpty() {
-		s.MinRow, s.MaxRow = start, end
-		return
-	}
-	if start > s.MaxRow {
-		s.ensureHoles()
-		s.Holes.AddRange(uint64(s.MaxRow), uint64(start))
-	}
-	if end > s.MaxRow {
-		s.MaxRow = end
-	}
-}
-
-func (s *RowSelection) MakePrefix() {
-	if s.IsEmpty() || s.MinRow == 0 {
-		return
-	}
-	s.ensureHoles()
-	s.Holes.AddRange(0, uint64(s.MinRow))
-	s.MinRow = 0
-}
-
-func (s RowSelection) ForEachRange(fn func(start, end uint32) bool) {
-	for row := s.MinRow; row < s.MaxRow; {
-		for row < s.MaxRow && !s.Contains(row) {
-			row++
-		}
-		start := row
-		for row < s.MaxRow && s.Contains(row) {
-			row++
-		}
-		if start < row && !fn(start, row) {
-			return
-		}
-	}
-}
-
 type SecondaryIndex interface {
 	Insert(key []byte, offset uint32) (err error)
 	BatchInsert(keys *vector.Vector, offset, length int, startRow uint32) (err error)
@@ -139,7 +65,7 @@ type StaticFilter interface {
 	MayContainsKey(key []byte) (bool, error)
 	// MayContainsAnyKeys returns the rows of keys that may be present, as a
 	// bitmap allocated from mp that the caller frees.
-	MayContainsAnyKeys(keys containers.Vector, mp *mpool.MPool) (bool, *nulls.Nulls, error)
+	MayContainsAnyKeys(keys *vector.Vector, mp *mpool.MPool) (bool, *nulls.Nulls, error)
 	MayContainsAny(keys *vector.Vector, lowerBound int, upperBound int) bool
 
 	PrefixMayContainsKey(key []byte, prefixFnId uint8, level uint8) (bool, error)

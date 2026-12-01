@@ -18,10 +18,10 @@ import (
 	"bytes"
 	"context"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -107,7 +107,7 @@ type IterationContext struct {
 }
 
 type ISCPData struct {
-	refcnt atomic.Int32
+	refcnt refs.Count
 
 	insertBatch *AtomicBatch
 	deleteBatch *AtomicBatch

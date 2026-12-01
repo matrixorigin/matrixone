@@ -29,9 +29,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 )
@@ -131,7 +130,7 @@ func MergeCheckpoint(
 		if objectBatch, err = data.GetCheckpointData(ctx); err != nil {
 			return
 		}
-		defer objectBatch.Clean(common.CheckpointAllocator)
+		defer objectBatch.Clean(engine.CheckpointAllocator)
 		statsVec := objectBatch.Vecs[ckputil.TableObjectsAttr_ID_Idx]
 		bf.Test(statsVec,
 			func(exists bool, i int) {
@@ -183,7 +182,7 @@ func MergeCheckpoint(
 	if err != nil {
 		return
 	}
-	if _, err = writer.Write(containers.ToCNBatch(bat)); err != nil {
+	if _, err = writer.Write(bat.AsBatch()); err != nil {
 		return
 	}
 
@@ -233,7 +232,7 @@ func getCheckpointLocation(
 	reader := logtail.NewCKPReader(
 		checkpoint.GetVersion(),
 		checkpoint.GetLocation(),
-		common.CheckpointAllocator,
+		engine.CheckpointAllocator,
 		service,
 	)
 	if err := reader.ReadMeta(ctx); err != nil {

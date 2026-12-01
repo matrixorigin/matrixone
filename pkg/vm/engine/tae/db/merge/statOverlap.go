@@ -23,9 +23,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/compute"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/openacid/slimarray/polyfit"
 	"github.com/tidwall/btree"
 )
@@ -143,8 +142,9 @@ func MakePointEventsSortedMap(
 		return nil, 0, len(statsList), nil
 	}
 
+	compare := types.RawComparator(typ)
 	events := btree.NewBTreeG(func(a *pointEvent, b *pointEvent) bool {
-		return compute.Compare(a.val, b.val, typ, scale, scale) < 0
+		return compare(a.val, b.val, scale, scale) < 0
 	})
 
 	constants := 0
@@ -180,7 +180,7 @@ func MakePointEventsSortedMap(
 }
 
 func IsConstantObj(stats *objectio.ObjectStats) bool {
-	if stats.OriginSize() < common.DefaultMinOsizeQualifiedBytes {
+	if stats.OriginSize() < options.DefaultMinOsizeQualifiedBytes {
 		return false
 	}
 	return IsConstantZM(stats.SortKeyZoneMap())
@@ -225,7 +225,7 @@ func IsConstantZM(zm index.ZM) bool {
 	// for those non-string types, or string without any truncation,
 	// if the min and max are the same,
 	// it is a constant object and not a good candidate for merge
-	return compute.Compare(
+	return types.CompareRaw(
 		zm.GetMinBuf(), zm.GetMaxBuf(),
 		zm.GetType(), zm.GetScale(), zm.GetScale(),
 	) == 0

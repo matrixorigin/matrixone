@@ -26,14 +26,15 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
@@ -197,7 +198,7 @@ func (c *APP1Client) CheckBound() {
 }
 
 // TODO: rewrite
-func (c *APP1Client) GetGoodRepetory(goodId uint64) (id *common.ID, offset uint32, count uint64, err error) {
+func (c *APP1Client) GetGoodRepetory(goodId uint64) (id *model.ID, offset uint32, count uint64, err error) {
 	rel, _ := c.DB.GetRelationByName(repertory.Name)
 	blockIt := rel.MakeObjectIt(false)
 	defer blockIt.Close()
@@ -206,13 +207,12 @@ func (c *APP1Client) GetGoodRepetory(goodId uint64) (id *common.ID, offset uint3
 		blk := blockIt.GetObject()
 		for j := 0; j < blk.BlkCnt(); j++ {
 			var view *batch.BatchWithDeletes
-			err = blk.HybridScan(context.Background(), &view, uint16(j), []int{repertory.ColDefs[1].Idx}, common.DefaultAllocator)
+			err = blk.HybridScan(context.Background(), &view, uint16(j), []int{repertory.ColDefs[1].Idx}, engine.DefaultAllocator)
 			if err != nil {
 				return
 			}
 			defer view.Close()
-			_ = containers.ForeachVectorWindow(view.Vecs[0], 0, view.Vecs[0].Length(), nil, func(v any, _ bool, row int) (err error) {
-				pk := v.(uint64)
+			_ = vector.ForeachFixed(view.Vecs[0], nil, func(pk uint64, _ bool, row int) (err error) {
 				if pk != goodId {
 					return
 				}
@@ -229,7 +229,7 @@ func (c *APP1Client) GetGoodRepetory(goodId uint64) (id *common.ID, offset uint3
 				offset = uint32(row)
 				count = cntv.(uint64)
 				return moerr.NewInternalErrorNoCtx("stop iteration")
-			}, nil)
+			})
 
 			if found {
 				return
@@ -241,7 +241,7 @@ func (c *APP1Client) GetGoodRepetory(goodId uint64) (id *common.ID, offset uint3
 }
 
 // TODO: rewrite
-func (c *APP1Client) GetGoodEntry(goodId uint64) (id *common.ID, offset uint32, entry *APP1Goods, err error) {
+func (c *APP1Client) GetGoodEntry(goodId uint64) (id *model.ID, offset uint32, entry *APP1Goods, err error) {
 	filter := handle.NewEQFilter(goodId)
 	goodRel, _ := c.DB.GetRelationByName(goods.Name)
 	id, offset, err = goodRel.GetByFilter(context.Background(), filter)
@@ -392,8 +392,8 @@ func (app1 *APP1) Init(factor int) {
 	if err = userRel.Append(context.Background(), userData); err != nil {
 		panic(err)
 	}
-	price := containers.MakeVector(goods.ColDefs[2].Type, common.DefaultAllocator)
-	defer containers.ReleaseVector(price)
+	price := vector.NewVec(goods.ColDefs[2].Type, engine.DefaultAllocator)
+	defer vector.ReleaseVector(price)
 	for i := 0; i < conf.GoodKinds; i++ {
 		goodPrice := float64(rand.Intn(1000)+20) / float64(rand.Intn(10)+1) / float64(20)
 		price.MustAppendValue(goodPrice, false)
@@ -411,8 +411,8 @@ func (app1 *APP1) Init(factor int) {
 	}
 
 	goodIds := goodsData.Vecs[0]
-	count := containers.MakeVector(repertory.ColDefs[2].Type, common.DefaultAllocator)
-	defer containers.ReleaseVector(count)
+	count := vector.NewVec(repertory.ColDefs[2].Type, engine.DefaultAllocator)
+	defer vector.ReleaseVector(count)
 	for i := 0; i < conf.GoodKinds; i++ {
 		goodCount := rand.Intn(1000) + 100
 		count.MustAppendValue(uint64(goodCount), false)
@@ -478,7 +478,7 @@ func TestApp1(t *testing.T) {
 		assert.Nil(t, err)
 	}
 	wg.Wait()
-	t.Log(c.SimplePPString(common.PPL1))
+	t.Log(c.SimplePPString(model.PPL1))
 }
 
 func TestWarehouse(t *testing.T) {
@@ -491,7 +491,7 @@ func TestWarehouse(t *testing.T) {
 	err := MockWarehouses("test", 20, txn)
 	assert.Nil(t, err)
 	assert.Nil(t, txn.Commit(context.Background()))
-	t.Log(db.Catalog.SimplePPString(common.PPL1))
+	t.Log(db.Catalog.SimplePPString(model.PPL1))
 
 	{
 		txn, _ = db.StartTxn(nil)
@@ -499,7 +499,7 @@ func TestWarehouse(t *testing.T) {
 		assert.Nil(t, err)
 		blk := testutil.GetOneObject(rel)
 		var view *batch.BatchWithDeletes
-		blk.Scan(ctx, &view, 0, []int{1}, common.DefaultAllocator)
+		blk.Scan(ctx, &view, 0, []int{1}, engine.DefaultAllocator)
 		t.Log(view.Vecs[0].String())
 		defer view.Close()
 		testutil.CheckAllColRowsByScan(t, rel, 20, false)

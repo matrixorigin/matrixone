@@ -18,8 +18,8 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
 )
 
@@ -27,8 +27,8 @@ func TestAppendMockFloatsHonorsUnique(t *testing.T) {
 	t.Run("resample collisions", func(t *testing.T) {
 		values := []float32{1, 1, 2, 2, 3}
 		next := 0
-		vec := containers.MakeVector(types.T_float32.ToType(), common.DefaultAllocator)
-		defer containers.ReleaseVector(vec)
+		vec := vector.NewVec(types.T_float32.ToType(), engine.DefaultAllocator)
+		defer vector.ReleaseVector(vec)
 
 		appendMockFloats(vec, 3, true, func() float32 {
 			value := values[next]
@@ -46,8 +46,8 @@ func TestAppendMockFloatsHonorsUnique(t *testing.T) {
 	t.Run("preserve duplicates when allowed", func(t *testing.T) {
 		values := []float64{1, 1, 2}
 		next := 0
-		vec := containers.MakeVector(types.T_float64.ToType(), common.DefaultAllocator)
-		defer containers.ReleaseVector(vec)
+		vec := vector.NewVec(types.T_float64.ToType(), engine.DefaultAllocator)
+		defer vector.ReleaseVector(vec)
 
 		appendMockFloats(vec, len(values), false, func() float64 {
 			value := values[next]

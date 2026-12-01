@@ -36,14 +36,14 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/mergesort"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables/txnentries"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
@@ -66,7 +66,7 @@ type flushTableTailTask struct {
 	txn txnif.AsyncTxn
 	rt  *dbutils.Runtime
 
-	scopes          []common.ID
+	scopes          []model.ID
 	schema          *catalog.Schema
 	tombstoneSchema *catalog.Schema
 
@@ -186,7 +186,7 @@ func NewFlushTableTailTask(
 			logutil.Info(
 				"[FLUSH-NEED-RETRY]",
 				zap.String("task", task.Name()),
-				common.AnyField("obj", obj.ID().String()),
+				zap.Any("obj", obj.ID().String()),
 			)
 			return nil, txnif.ErrTxnNeedRetry
 		}
@@ -236,7 +236,7 @@ func NewFlushTableTailTask(
 // impl DisposableVecPool
 func (task *flushTableTailTask) GetVector(typ *types.Type) (*vector.Vector, func()) {
 	v := task.rt.VectorPool.Transient.GetVector(typ)
-	return v, func() { containers.ReleaseVector(v) }
+	return v, func() { vector.ReleaseVector(v) }
 }
 
 func (task *flushTableTailTask) GetMPool() *mpool.MPool {
@@ -244,7 +244,7 @@ func (task *flushTableTailTask) GetMPool() *mpool.MPool {
 }
 
 // Scopes is used in conflict checking in scheduler. For ScopedTask interface
-func (task *flushTableTailTask) Scopes() []common.ID { return task.scopes }
+func (task *flushTableTailTask) Scopes() []model.ID { return task.scopes }
 
 // Name is for ScopedTask interface
 func (task *flushTableTailTask) Name() string {
@@ -295,7 +295,7 @@ func (task *flushTableTailTask) Execute(ctx context.Context) (err error) {
 		"[FLUSH-START]",
 		zap.String("task", task.Name()),
 		zap.Any("extra-info", task),
-		common.AnyField("txn-info", task.txn.String()),
+		zap.Any("txn-info", task.txn.String()),
 		zap.Int("aobj-ndv", len(task.aObjHandles)+len(task.aTombstoneHandles)),
 	)
 
@@ -304,7 +304,7 @@ func (task *flushTableTailTask) Execute(ctx context.Context) (err error) {
 		if err != nil {
 			logutil.Error("[FLUSH-ERR]",
 				zap.String("task", task.Name()),
-				common.AnyField("phase", phaseDesc),
+				zap.Any("phase", phaseDesc),
 				zap.Error(err),
 			)
 		}
@@ -441,7 +441,7 @@ func (task *flushTableTailTask) Execute(ctx context.Context) (err error) {
 		zap.Int("aobj-deletes", task.aObjDeletesCnt),
 		zap.Int("aobj-merge-rows", task.mergeRowsCnt),
 		zap.Int("tombstone-rows", task.tombstoneMergeRowsCnt),
-		common.DurationField(duration),
+		zap.Duration("duration", duration),
 		zap.Any("extra-info", task))
 	v2.TaskFlushTableTailDurationHistogram.Observe(duration.Seconds())
 
@@ -460,14 +460,14 @@ func (task *flushTableTailTask) Execute(ctx context.Context) (err error) {
 		logutil.Info(
 			"[FLUSH-SUMMARY]",
 			zap.String("task", task.Name()),
-			common.AnyField("wait-execute", statWait),
-			common.AnyField("schedule-flush-aobj", statFlushAobj),
-			common.AnyField("schedule-flush-dels", statFlushTombStone),
-			common.AnyField("do-merge-data", statMergeAobj),
-			common.AnyField("do-merge-tombstone", statMergeATombstones),
-			common.AnyField("wait-aobj-flush", statWaitAobj),
-			common.AnyField("wait-dels-flush", statWaitTombstones),
-			common.AnyField("log-txn-entry", statNewFlushEntry),
+			zap.Any("wait-execute", statWait),
+			zap.Any("schedule-flush-aobj", statFlushAobj),
+			zap.Any("schedule-flush-dels", statFlushTombStone),
+			zap.Any("do-merge-data", statMergeAobj),
+			zap.Any("do-merge-tombstone", statMergeATombstones),
+			zap.Any("wait-aobj-flush", statWaitAobj),
+			zap.Any("wait-dels-flush", statWaitTombstones),
+			zap.Any("log-txn-entry", statNewFlushEntry),
 		)
 	}
 
@@ -500,11 +500,11 @@ func (task *flushTableTailTask) prepareAObjSortedData(
 	var obj handle.Object
 	if isTombstone {
 		obj = task.aTombstoneHandles[objIdx]
-		err = obj.Scan(ctx, &bat, 0, idxs, common.MergeAllocator)
+		err = obj.Scan(ctx, &bat, 0, idxs, engine.MergeAllocator)
 	} else {
 		obj = task.aObjHandles[objIdx]
 		ctx = tables.WithPreservePhysicalRows(ctx)
-		err = obj.HybridScan(ctx, &bat, 0, idxs, common.MergeAllocator)
+		err = obj.HybridScan(ctx, &bat, 0, idxs, engine.MergeAllocator)
 	}
 
 	if err != nil {
@@ -536,7 +536,7 @@ func (task *flushTableTailTask) prepareAObjSortedData(
 			if isTombstone {
 				sortKey = task.tombstoneSchema.ColDefs[idxs[sortKeyPos]].Name
 			}
-			logutil.Info("[FLUSH-STEP]", zap.String("task", task.Name()), common.AnyField("sort-key", sortKey))
+			logutil.Info("[FLUSH-STEP]", zap.String("task", task.Name()), zap.Any("sort-key", sortKey))
 		}
 		sortMapping, err = mergesort.SortBlockColumns(bat.Vecs, sortKeyPos, task.rt.VectorPool.Transient)
 		if bat.Deletes != nil && err == nil {
@@ -830,7 +830,7 @@ func (task *flushTableTailTask) flushAObjsForSnapshot(ctx context.Context, isTom
 	for i, obj := range metas {
 		dataVers := make(map[uint32]*batch.BatchWithDeletes)
 		if err = tables.RangeScanInMemoryByObject(
-			ctx, obj, dataVers, types.TS{}, task.txn.GetStartTS(), common.MergeAllocator,
+			ctx, obj, dataVers, types.TS{}, task.txn.GetStartTS(), engine.MergeAllocator,
 		); err != nil {
 			return
 		}
@@ -855,7 +855,7 @@ func (task *flushTableTailTask) flushAObjsForSnapshot(ctx context.Context, isTom
 			if err != nil {
 				logutil.Info(
 					"[FLUSH-AOBJ-ERR]",
-					common.AnyField("error", err),
+					zap.Any("error", err),
 					zap.String("task", task.Name()),
 					zap.String("obj", obj.ID().String()),
 				)

@@ -27,6 +27,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 )
 
 const (
@@ -65,20 +67,20 @@ func TestAdmissionRejectsImplicitReentrancyAndAllowsExplicitConcurrency(t *testi
 					if !next.borrow {
 						require.ErrorContains(t, err, "another complete test cluster")
 						require.Nil(t, lease)
-						require.Equal(t, 1, owner.references)
+						require.Equal(t, refs.LockedCount(1), owner.references)
 						return
 					}
 					require.NoError(t, err)
 					t.Cleanup(func() { require.NoError(t, lease.Release()) })
 					require.NoError(t, lease.Release())
-					require.Equal(t, 1, owner.references)
+					require.Equal(t, refs.LockedCount(1), owner.references)
 				})
 			}
 			canceled, cancel := context.WithCancel(t.Context())
 			cancel()
 			_, err = owner.Acquire(canceled, AllowConcurrent|AllowConcurrentProcesses)
 			require.ErrorIs(t, err, context.Canceled)
-			require.Equal(t, 1, owner.references)
+			require.Equal(t, refs.LockedCount(1), owner.references)
 			second, err := owner.Acquire(t.Context(), AllowConcurrent)
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, second.Release()) })

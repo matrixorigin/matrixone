@@ -79,6 +79,28 @@ select count(*) as self_fk_count from information_schema.table_constraints where
 select count(*) as self_fk_catalog_count from mo_catalog.mo_foreign_keys where db_name='fk_alter_copy_checks' and table_name='inplace_self';
 ➤ self_fk_catalog_count[-5,64,0]  𝄀
 1
+set @saved_sql_mode=@@session.sql_mode;
+set session sql_mode='ONLY_FULL_GROUP_BY';
+create table dp(id decimal(10,2) primary key, x decimal(10,2), g decimal(10,2) generated always as (x*2) stored, unique key ug(g));
+create table dc(id decimal(10,2), g decimal(10,2), constraint fk_id foreign key(id) references dp(id), constraint fk_g foreign key(g) references dp(g));
+insert into dp(id,x) values(-1,-1.25);
+insert into dc values(-1,-2.50);
+alter table dp algorithm=copy, modify id decimal(10,2) unsigned;
+Cannot change column 'id': used in a foreign key constraint 'fk_id' of table 'fk_alter_copy_checks.dc'
+alter table dp algorithm=copy, modify x decimal(10,2) zerofill;
+Cannot change column 'g': used in a foreign key constraint 'fk_g' of table 'fk_alter_copy_checks.dc'
+select dc.id as child_id,dc.g as child_g,dp.id as parent_id,dp.x,dp.g as parent_g
+from dc left join dp on dc.id=dp.id and dc.g=dp.g;
+➤ child_id[3,10,2]  ¦  child_g[3,10,2]  ¦  parent_id[3,10,2]  ¦  x[3,10,2]  ¦  parent_g[3,10,2]  𝄀
+-1.00  ¦  -2.50  ¦  -1.00  ¦  -1.25  ¦  -2.50
+insert into dc values(-1,-9);
+Cannot add or update a child row: a foreign key constraint fails
+drop table dc;
+alter table dp algorithm=copy, modify id decimal(10,2) unsigned;
+select id,x,g from dp;
+➤ id[3,10,2]  ¦  x[3,10,2]  ¦  g[3,10,2]  𝄀
+0.00  ¦  -1.25  ¦  -2.50
+set session sql_mode=@saved_sql_mode;
 set foreign_key_checks=0;
 drop database fk_alter_copy_checks;
 set foreign_key_checks=1;

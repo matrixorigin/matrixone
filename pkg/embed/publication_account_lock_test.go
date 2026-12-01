@@ -61,35 +61,48 @@ func startPublicationAccountLockCluster(t *testing.T, lockBudget toml.ByteSize) 
 	return c
 }
 
-func TestCreatePublicationExplicitTargetLockScope(t *testing.T) {
+func TestPublicationAccountLockScopes(t *testing.T) {
 	// Keep the budget small while testing more targets than one lock batch.
 	const lockBudget = 4
 	c := startPublicationAccountLockCluster(t, lockBudget)
+	setup := newPublicationAccountSQL(t, c)
+	defer setup.stopStatements()
+	for _, name := range []string{"range_a", "range_b", "range_c", "range_d", "range_e"} {
+		setup.createAccount(name)
+	}
+
+	// ACCOUNT ALL must see exactly the five subscriber accounts. Run it
+	// before adding the extra accounts for the explicit-target cases.
+	if !t.Run("covering_range", func(t *testing.T) {
+		testPublicationAccountCoveringRange(t, c)
+	}) {
+		return
+	}
+	t.Run("explicit_targets", func(t *testing.T) {
+		testCreatePublicationExplicitTargetLockScope(t, c)
+	})
+}
+
+func testCreatePublicationExplicitTargetLockScope(t *testing.T, c Cluster) {
 	fixture := newPublicationAccountSQL(t, c)
 	defer fixture.stopStatements()
 	fixture.exec(fixture.left, "create database pub_lock_src")
-	fixture.createAccount("pub_lock_first")
 	// The unrelated account falls inside the span of the wide list, so a
 	// covering range and a full table lock both fail the DROP oracle.
-	fixture.createAccount("pub_lock_unrelated_wide")
-	targets := []string{"pub_lock_first"}
-	for i := 1; i <= lockBudget; i++ {
-		name := fmt.Sprintf("pub_lock_target_%02d", i)
-		fixture.createAccount(name)
-		targets = append(targets, name)
-	}
+	targets := []string{"range_a", "range_c", "range_d", "range_e", "pub_lock_last"}
+	fixture.createAccount("pub_lock_last")
 	fixture.createAccount("pub_lock_unrelated_single")
 	accountID := func(name string) int {
 		return fixture.number(fixture.left, "select account_id from mo_catalog.mo_account where account_name=?", name)
 	}
-	unrelatedID := accountID("pub_lock_unrelated_wide")
+	unrelatedID := accountID("range_b")
 	require.Less(t, accountID(targets[0]), unrelatedID)
 	require.Less(t, unrelatedID, accountID(targets[1]))
 
 	t.Run("existing publication during recipient drop", func(t *testing.T) {
 		f := newPublicationAccountSQL(t, c)
 		defer f.stopStatements()
-		f.exec(f.left, "create publication pub_lock_existing database pub_lock_src account pub_lock_first")
+		f.exec(f.left, "create publication pub_lock_existing database pub_lock_src account range_a")
 		f.createAccount("pub_lock_unused")
 		id := f.number(f.left, "select account_id from mo_catalog.mo_account where account_name='pub_lock_unused'")
 		gate, err := f.left.BeginTx(f.ctx, nil)
@@ -112,18 +125,18 @@ func TestCreatePublicationExplicitTargetLockScope(t *testing.T) {
 		require.False(t, waited, "an existing publication must return before the recipient DROP is unblocked")
 		require.NoError(t, gate.Rollback())
 		require.NoError(t, <-drop)
-		require.Equal(t, 1, f.number(f.left, "select count(*) from mo_catalog.mo_subs where pub_name='pub_lock_existing' and sub_account_name='pub_lock_first' and status=0"))
+		require.Equal(t, 1, f.number(f.left, "select count(*) from mo_catalog.mo_subs where pub_name='pub_lock_existing' and sub_account_name='range_a' and status=0"))
 		require.Zero(t, f.number(f.left, "select count(*) from mo_catalog.mo_subs where pub_name='pub_lock_existing' and sub_account_id=?", id))
 	})
 
 	t.Run("publication dropped before source table becomes valid", func(t *testing.T) {
 		f := newPublicationAccountSQL(t, c)
 		defer f.stopStatements()
-		const create = "create publication if not exists pub_recheck database pub_new_src table t account pub_lock_target_01"
+		const create = "create publication if not exists pub_recheck database pub_new_src table t account range_c"
 		const publications = "select count(*) from mo_catalog.mo_pubs where account_id=0 and pub_name='pub_recheck'"
 		const grants = "select count(*) from mo_catalog.mo_subs where pub_account_id=0 and pub_name='pub_recheck'"
 		f.exec(f.left, "create database pub_new_src")
-		f.exec(f.left, "create publication pub_recheck database pub_lock_src account pub_lock_first")
+		f.exec(f.left, "create publication pub_recheck database pub_lock_src account range_a")
 
 		// Pause after the shared source lock is granted. An exclusive lock as a
 		// barrier would itself force this statement to retry before validation.
@@ -169,7 +182,7 @@ func TestCreatePublicationExplicitTargetLockScope(t *testing.T) {
 		f.exec(f.right, create)
 		require.Equal(t, 1, f.number(f.left, publications+" and database_name='pub_new_src' and table_list='t'"))
 		require.Equal(t, 1, f.number(f.left, grants))
-		require.Equal(t, 1, f.number(f.left, grants+" and sub_account_name='pub_lock_target_01' and status=0"))
+		require.Equal(t, 1, f.number(f.left, grants+" and sub_account_name='range_c' and status=0"))
 	})
 
 	for _, tc := range []struct {
@@ -178,7 +191,7 @@ func TestCreatePublicationExplicitTargetLockScope(t *testing.T) {
 		targets   []string
 		unrelated string
 	}{
-		{name: "wide", create: "create publication", targets: targets, unrelated: "pub_lock_unrelated_wide"},
+		{name: "wide", create: "create publication", targets: targets, unrelated: "range_b"},
 		{name: "singleton", create: "create publication if not exists", targets: targets[:1], unrelated: "pub_lock_unrelated_single"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -355,15 +368,11 @@ func (f *publicationAccountSQL) waitForLockOrResult(result <-chan error, index i
 	}
 }
 
-func TestPublicationAccountCoveringRange(t *testing.T) {
-	c := startPublicationAccountLockCluster(t, 4)
+func testPublicationAccountCoveringRange(t *testing.T, c Cluster) {
 	setup := newPublicationAccountSQL(t, c)
+	defer setup.stopStatements()
 	setup.exec(setup.left, "create database pub_range_db")
 	setup.exec(setup.left, "create table pub_range_db.t (id int primary key)")
-	// ACCOUNT ALL with five subscribers crosses the row budget.
-	for _, name := range []string{"range_a", "range_b", "range_c", "range_d", "range_e"} {
-		setup.createAccount(name)
-	}
 	const active = "select count(*) from mo_catalog.mo_subs where pub_account_id=0 and status=0 and pub_name=?"
 
 	t.Run("foreign range", func(t *testing.T) {
@@ -407,5 +416,11 @@ func TestPublicationAccountCoveringRange(t *testing.T) {
 		require.Equal(t, 5, f.number(f.left, active, "a_range_all"))
 		require.Equal(t, 2, f.number(f.left, active, "z_range_named"))
 		require.Equal(t, 2, f.number(f.left, active+" and sub_account_name in ('range_a','range_e')", "z_range_named"))
+		// Later cases drop these accounts while independent publications are
+		// parked. Remove the restored grants before reusing the accounts.
+		f.exec(f.left, "drop publication a_range_all")
+		f.exec(f.left, "drop publication z_range_named")
+		f.exec(f.left, "drop snapshot pub_range_snap")
 	})
+	setup.exec(setup.left, "drop database pub_range_db")
 }

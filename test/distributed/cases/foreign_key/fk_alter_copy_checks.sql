@@ -48,6 +48,23 @@ set foreign_key_checks=1;
 select id,parent_id from inplace_self;
 select count(*) as self_fk_count from information_schema.table_constraints where constraint_schema='fk_alter_copy_checks' and table_name='inplace_self' and constraint_type='FOREIGN KEY';
 select count(*) as self_fk_catalog_count from mo_catalog.mo_foreign_keys where db_name='fk_alter_copy_checks' and table_name='inplace_self';
+
+-- COPY must preserve the keys of existing children, including a generated parent key.
+set @saved_sql_mode=@@session.sql_mode;
+set session sql_mode='ONLY_FULL_GROUP_BY';
+create table dp(id decimal(10,2) primary key, x decimal(10,2), g decimal(10,2) generated always as (x*2) stored, unique key ug(g));
+create table dc(id decimal(10,2), g decimal(10,2), constraint fk_id foreign key(id) references dp(id), constraint fk_g foreign key(g) references dp(g));
+insert into dp(id,x) values(-1,-1.25);
+insert into dc values(-1,-2.50);
+alter table dp algorithm=copy, modify id decimal(10,2) unsigned;
+alter table dp algorithm=copy, modify x decimal(10,2) zerofill;
+select dc.id as child_id,dc.g as child_g,dp.id as parent_id,dp.x,dp.g as parent_g
+from dc left join dp on dc.id=dp.id and dc.g=dp.g;
+insert into dc values(-1,-9);
+drop table dc;
+alter table dp algorithm=copy, modify id decimal(10,2) unsigned;
+select id,x,g from dp;
+set session sql_mode=@saved_sql_mode;
 set foreign_key_checks=0;
 drop database fk_alter_copy_checks;
 set foreign_key_checks=1;

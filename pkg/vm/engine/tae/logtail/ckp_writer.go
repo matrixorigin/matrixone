@@ -24,15 +24,15 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/intervals"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"go.uber.org/zap"
 )
@@ -48,7 +48,7 @@ type BaseCollector_V2 struct {
 func NewBaseCollector_V2(start, end types.TS, size int, fs fileservice.FileService) *BaseCollector_V2 {
 	collector := &BaseCollector_V2{
 		LoopProcessor: &catalog.LoopProcessor{},
-		data:          NewCheckpointData_V2(common.CheckpointAllocator, size, fs),
+		data:          NewCheckpointData_V2(engine.CheckpointAllocator, size, fs),
 		start:         start,
 		end:           end,
 		objectSize:    size,
@@ -64,7 +64,7 @@ func NewBaseCollector_V2(start, end types.TS, size int, fs fileservice.FileServi
 func NewBackupCollector_V2(start, end types.TS, fs fileservice.FileService) *BaseCollector_V2 {
 	collector := &BaseCollector_V2{
 		LoopProcessor: &catalog.LoopProcessor{},
-		data:          NewCheckpointData_V2(common.CheckpointAllocator, 0, fs),
+		data:          NewCheckpointData_V2(engine.CheckpointAllocator, 0, fs),
 		start:         start,
 		end:           end,
 		packer:        types.NewPacker(),
@@ -385,7 +385,7 @@ func MockCheckpointV12(
 				tableMeta.tables[metaIdx].Start = uint64(dataStart)
 				tableMeta.tables[metaIdx].End = uint64(dataEnd)
 			} else {
-				if !tableMeta.tables[metaIdx].TryMerge(common.ClosedInterval{Start: uint64(dataStart), End: uint64(dataEnd)}) {
+				if !tableMeta.tables[metaIdx].TryMerge(intervals.ClosedInterval{Start: uint64(dataStart), End: uint64(dataEnd)}) {
 					panic(fmt.Sprintf("logic error interval %v, start %d, end %d", tableMeta.tables[metaIdx].ClosedInterval, start, end))
 				}
 			}
@@ -410,7 +410,7 @@ func MockCheckpointV12(
 		dataBatch,
 		tombstoneBatch,
 		meta,
-		common.Const1MBytes,
+		mpool.MB,
 		20,
 		mp,
 		fs,
@@ -475,7 +475,7 @@ func mockCheckpointV12_writeTo(
 		}
 		if srcBatch.Length() == 0 {
 			if block, size, err = writer.WriteSubBatch(
-				containers.ToCNBatch(srcBatch),
+				srcBatch.AsBatch(),
 				objectio.DataMetaType(dataType),
 			); err != nil {
 				return
@@ -491,7 +491,7 @@ func mockCheckpointV12_writeTo(
 			for offset < srcBatch.Length() {
 				bat = srcBatch.CloneWindow(offset, min(blockRows, srcBatch.Length()-offset), mp)
 				defer bat.Close()
-				if block, size, err = writer.WriteSubBatch(containers.ToCNBatch(bat), objectio.DataMetaType(dataType)); err != nil {
+				if block, size, err = writer.WriteSubBatch(bat.AsBatch(), objectio.DataMetaType(dataType)); err != nil {
 					return
 				}
 				Endoffset := offset + bat.Length()
@@ -593,13 +593,13 @@ func mockCheckpointV12_writeTo(
 		return
 	}
 	if _, _, err = writer2.WriteSubBatch(
-		containers.ToCNBatch(cnMetaBatch),
+		cnMetaBatch.AsBatch(),
 		objectio.ConvertToSchemaType(uint16(MetaIDX)),
 	); err != nil {
 		return
 	}
 	if _, _, err = writer2.WriteSubBatch(
-		containers.ToCNBatch(tnMetaBatch),
+		tnMetaBatch.AsBatch(),
 		objectio.ConvertToSchemaType(uint16(TNMetaIDX)),
 	); err != nil {
 		return
@@ -925,7 +925,7 @@ func syncTableIDBatch(
 	}
 
 	if !ckpLocation.IsEmpty() {
-		reader := NewCKPReader(ckpVersion, ckpLocation, common.CheckpointAllocator, fs)
+		reader := NewCKPReader(ckpVersion, ckpLocation, engine.CheckpointAllocator, fs)
 		if err = reader.ReadMeta(ctx); err != nil {
 			return
 		}

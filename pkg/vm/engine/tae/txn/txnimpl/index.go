@@ -21,8 +21,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 var notFoundErr = moerr.NewNotFoundNoCtx()
@@ -33,15 +31,15 @@ func newDuplicateEntryWithLog(attr, entry, _ string) error {
 
 type TableIndex interface {
 	io.Closer
-	BatchDedup(string, containers.Vector) error
-	BatchInsert(string, containers.Vector, int, int, uint32, bool) error
+	BatchDedup(string, *vector.Vector) error
+	BatchInsert(string, *vector.Vector, int, int, uint32, bool) error
 	Insert(any, uint32) error
 	Delete(any) error
 	Search(any) (uint32, error)
 	Name() string
 	Count() int
-	KeyToVector(types.Type) containers.Vector
-	KeyToVectors(types.Type) []containers.Vector
+	KeyToVector(types.Type) *vector.Vector
+	KeyToVectors(types.Type) []*vector.Vector
 }
 
 type simpleTableIndex struct {
@@ -57,10 +55,10 @@ func NewSimpleTableIndex() *simpleTableIndex {
 
 // DedupOp returns a duplicate-entry error for the first row of col whose key
 // is in tree.
-func DedupOp(attr string, col containers.Vector, tree map[any]uint32) error {
+func DedupOp(attr string, col *vector.Vector, tree map[any]uint32) error {
 	for i := 0; i < col.Length(); i++ {
 		if _, ok := tree[vector.RowKeyView(col, i)]; ok {
-			entry := common.TypeStringValue(*col.GetType(), vector.GetAny(col, i, false), false)
+			entry := types.TypeStringValue(*col.GetType(), vector.GetAny(col, i, false), false)
 			return newDuplicateEntryWithLog(attr, entry, "txnimpl.DedupOp")
 		}
 	}
@@ -72,7 +70,7 @@ func DedupOp(attr string, col containers.Vector, tree map[any]uint32) error {
 // that the rows have distinct keys.
 func InsertOp(
 	attr string,
-	col containers.Vector,
+	col *vector.Vector,
 	start, count int,
 	fromRow uint32,
 	dedupInput bool,
@@ -83,7 +81,7 @@ func InsertOp(
 		for i := start; i < start+count; i++ {
 			key := vector.RowKeyView(col, i)
 			if _, ok := set[key]; ok {
-				entry := common.TypeStringValue(*t, vector.GetAny(col, i, false), false)
+				entry := types.TypeStringValue(*t, vector.GetAny(col, i, false), false)
 				return newDuplicateEntryWithLog(attr, entry, "txnimpl.InsertOp.dedupInput")
 			}
 			set[key] = true
@@ -93,7 +91,7 @@ func InsertOp(
 	for i := start; i < start+count; i++ {
 		key := vector.RowKey(col, i)
 		if _, ok := tree[key]; ok {
-			entry := common.TypeStringValue(*t, vector.GetAny(col, i, false), false)
+			entry := types.TypeStringValue(*t, vector.GetAny(col, i, false), false)
 			return newDuplicateEntryWithLog(attr, entry, "txnimpl.InsertOp.tree")
 		}
 		tree[key] = fromRow
@@ -102,7 +100,7 @@ func InsertOp(
 	return nil
 }
 
-func (idx *simpleTableIndex) KeyToVector(kType types.Type) containers.Vector {
+func (idx *simpleTableIndex) KeyToVector(kType types.Type) *vector.Vector {
 	vec := makeWorkspaceVector(kType)
 	for k := range idx.tree {
 		vec.MustAppendValue(vector.RowKeyValue(k), false)
@@ -110,9 +108,9 @@ func (idx *simpleTableIndex) KeyToVector(kType types.Type) containers.Vector {
 	return vec
 }
 
-func (idx *simpleTableIndex) KeyToVectors(kType types.Type) []containers.Vector {
+func (idx *simpleTableIndex) KeyToVectors(kType types.Type) []*vector.Vector {
 	vec := makeWorkspaceVector(kType)
-	var vecs []containers.Vector
+	var vecs []*vector.Vector
 	for k := range idx.tree {
 		if vec.Length() > int(MaxNodeRows) {
 			vecs = append(vecs, vec)
@@ -178,7 +176,7 @@ func (idx *simpleTableIndex) Search(v any) (uint32, error) {
 
 func (idx *simpleTableIndex) BatchInsert(
 	attr string,
-	col containers.Vector,
+	col *vector.Vector,
 	start, count int,
 	row uint32,
 	dedupInput bool) error {
@@ -191,7 +189,7 @@ func (idx *simpleTableIndex) BatchInsert(
 }
 
 // TODO: rewrite
-func (idx *simpleTableIndex) BatchDedup(attr string, col containers.Vector) error {
+func (idx *simpleTableIndex) BatchDedup(attr string, col *vector.Vector) error {
 	idx.RLock()
 	defer idx.RUnlock()
 	if !vector.SupportsAny(col.GetType().Oid) {

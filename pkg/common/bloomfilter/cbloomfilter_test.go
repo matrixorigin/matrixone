@@ -654,30 +654,30 @@ func TestCBloomFilter_SharePointer(t *testing.T) {
 	require.NotNil(t, bf)
 
 	// Initial refcnt should be 1
-	assert.Equal(t, int32(1), bf.refcnt)
+	assert.Equal(t, int32(1), bf.refcnt.Load())
 	assert.NotNil(t, bf.ptr)
 
 	// SharePointer should increment refcnt
 	sharedBf1 := bf.SharePointer()
-	assert.Equal(t, int32(2), bf.refcnt)
+	assert.Equal(t, int32(2), bf.refcnt.Load())
 	assert.Equal(t, bf.ptr, sharedBf1.ptr)
 
 	sharedBf2 := bf.SharePointer()
-	assert.Equal(t, int32(3), bf.refcnt)
+	assert.Equal(t, int32(3), bf.refcnt.Load())
 	assert.Equal(t, bf.ptr, sharedBf2.ptr)
 
 	// Free should decrement refcnt, but not free C memory until 0
 	sharedBf1.Free()
-	assert.Equal(t, int32(2), bf.refcnt)
+	assert.Equal(t, int32(2), bf.refcnt.Load())
 	assert.NotNil(t, bf.ptr) // C memory still allocated
 
 	sharedBf2.Free()
-	assert.Equal(t, int32(1), bf.refcnt)
+	assert.Equal(t, int32(1), bf.refcnt.Load())
 	assert.NotNil(t, bf.ptr) // C memory still allocated
 
 	// Last Free should free C memory
 	bf.Free()
-	assert.Equal(t, int32(0), bf.refcnt)
+	assert.Equal(t, int32(0), bf.refcnt.Load())
 	assert.Nil(t, bf.ptr) // C memory should be freed
 }
 

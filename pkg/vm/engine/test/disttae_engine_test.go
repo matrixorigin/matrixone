@@ -45,8 +45,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 	catalog2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	testutil2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
@@ -106,7 +104,7 @@ func Test_InsertRows(t *testing.T) {
 	require.Contains(t, rel.GetTableName(), tableName)
 
 	bat := testutils.MockSchemaBatch(schema, 10)
-	err = rel.Write(ctx, containers.ToCNBatch(bat), schema.Attrs())
+	err = rel.Write(ctx, bat.AsBatch(), schema.Attrs())
 	require.Nil(t, err)
 
 	err = txn.Commit(ctx)
@@ -185,13 +183,13 @@ func TestSystemDB1(t *testing.T) {
 		blk := it.GetObject()
 		var view *batch.BatchWithDeletes
 		err := blk.Scan(p.Ctx, &view, 0, []int{
-			tableSchema.GetColIdx(catalog.SystemDBAttr_Name)}, common.DefaultAllocator)
+			tableSchema.GetColIdx(catalog.SystemDBAttr_Name)}, engine.DefaultAllocator)
 		require.Equal(t, 2, view.Length())
 		require.Nil(t, err)
 		view.Close()
 		view = nil
 		err = blk.Scan(p.Ctx, &view, 0, []int{
-			tableSchema.GetColIdx(catalog.SystemDBAttr_Name)}, common.DefaultAllocator)
+			tableSchema.GetColIdx(catalog.SystemDBAttr_Name)}, engine.DefaultAllocator)
 		require.Nil(t, err)
 		require.Equal(t, 2, view.Length())
 		view.Close()
@@ -204,13 +202,13 @@ func TestSystemDB1(t *testing.T) {
 		blk := it.GetObject()
 		var view *batch.BatchWithDeletes
 		err := blk.Scan(p.Ctx, &view, 0, []int{
-			tableSchema.GetColIdx(catalog.SystemDBAttr_Name)}, common.DefaultAllocator)
+			tableSchema.GetColIdx(catalog.SystemDBAttr_Name)}, engine.DefaultAllocator)
 		require.Nil(t, err)
 		require.Equal(t, 1, view.Length())
 		view.Close()
 		view = nil
 		err = blk.Scan(p.Ctx, &view, 0, []int{
-			tableSchema.GetColIdx(catalog.SystemDBAttr_Name)}, common.DefaultAllocator)
+			tableSchema.GetColIdx(catalog.SystemDBAttr_Name)}, engine.DefaultAllocator)
 		require.NoError(t, err)
 		defer view.Close()
 		require.Equal(t, 1, view.Length())
@@ -226,7 +224,7 @@ func TestSystemDB1(t *testing.T) {
 		err := blk.Scan(p.Ctx, &bat, 0, []int{
 			tableSchema.GetColIdx(catalog.SystemColAttr_DBName),
 			tableSchema.GetColIdx(catalog.SystemColAttr_RelName),
-			tableSchema.GetColIdx(catalog.SystemColAttr_Name)}, common.DefaultAllocator)
+			tableSchema.GetColIdx(catalog.SystemColAttr_Name)}, engine.DefaultAllocator)
 		require.NoError(t, err)
 	}
 	require.Equal(t, 3, bat.Length())
@@ -660,9 +658,9 @@ func TestInProgressTransfer(t *testing.T) {
 		_, rel := p.CreateDBAndTable(txnop, dbName, schema)
 		did, tid = rel.GetDBID(p.Ctx), rel.GetTableID(p.Ctx)
 		bat := testutils.MockSchemaBatch(schema, 10)
-		theRow = containers.ToCNBatch(bat.CloneWindow(7, 1, p.Mp))
+		theRow = bat.CloneWindow(7, 1, p.Mp).AsBatch()
 		theRowAttrs = schema.Attrs()
-		require.NoError(t, rel.Write(p.Ctx, containers.ToCNBatch(bat), schema.Attrs()))
+		require.NoError(t, rel.Write(p.Ctx, bat.AsBatch(), schema.Attrs()))
 		require.NoError(t, txnop.Commit(p.Ctx))
 		require.Nil(t, p.D.SubscribeTable(p.Ctx, did, tid, dbName, tName, false))
 	}
@@ -1099,7 +1097,7 @@ func TestApplyDeletesForWorkspaceAndPart(t *testing.T) {
 	bats := testutils.MockSchemaBatch(schema, 4).Split(2)
 	bat, bat1 := bats[0], bats[1]
 	_, rel := p.CreateDBAndTable(txnop, dbName, schema)
-	rel.Write(p.Ctx, containers.ToCNBatch(bat), schema.Attrs()) // pk 0 and 1
+	rel.Write(p.Ctx, bat.AsBatch(), schema.Attrs()) // pk 0 and 1
 	require.NoError(t, txnop.Commit(p.Ctx))
 
 	did, tid := rel.GetDBID(p.Ctx), rel.GetTableID(p.Ctx)
@@ -1145,7 +1143,7 @@ func TestApplyDeletesForWorkspaceAndPart(t *testing.T) {
 	require.NoError(t, err)
 	rel, err = db.Relation(p.Ctx, "mo_account", nil)
 	require.NoError(t, err)
-	require.NoError(t, rel.Write(p.Ctx, containers.ToCNBatch(bat1), schema.Attrs())) // pk 2 and 3
+	require.NoError(t, rel.Write(p.Ctx, bat1.AsBatch(), schema.Attrs())) // pk 2 and 3
 	res, err := exec.Exec(p.Ctx, "select * from db.mo_account", executor.Options{}.WithTxn(txnop))
 	require.NoError(t, err)
 	require.Equal(t, 1, len(res.Batches))
@@ -1351,11 +1349,11 @@ func TestWorkspaceQuota2(t *testing.T) {
 
 	rowsCount := 30
 	bat := testutils.MockSchemaBatch(schema, rowsCount)
-	bat1, _ := containers.ToCNBatch(bat).Window(0, 10)
+	bat1, _ := bat.AsBatch().Window(0, 10)
 	bat1Attrs := schema.Attrs()
-	bat2, _ := containers.ToCNBatch(bat).Window(10, 20)
+	bat2, _ := bat.AsBatch().Window(10, 20)
 	bat2Attrs := schema.Attrs()
-	bat3, _ := containers.ToCNBatch(bat).Window(20, 30)
+	bat3, _ := bat.AsBatch().Window(20, 30)
 	bat3Attrs := schema.Attrs()
 
 	{
@@ -1455,11 +1453,11 @@ func TestWorkspaceQuota3(t *testing.T) {
 
 	rowsCount := 30
 	bat := testutils.MockSchemaBatch(schema, rowsCount)
-	bat1, _ := containers.ToCNBatch(bat).Window(0, 10)
+	bat1, _ := bat.AsBatch().Window(0, 10)
 	bat1Attrs := schema.Attrs()
-	bat2, _ := containers.ToCNBatch(bat).Window(10, 20)
+	bat2, _ := bat.AsBatch().Window(10, 20)
 	bat2Attrs := schema.Attrs()
-	bat3, _ := containers.ToCNBatch(bat).Window(20, 30)
+	bat3, _ := bat.AsBatch().Window(20, 30)
 	bat3Attrs := schema.Attrs()
 
 	{
@@ -1622,7 +1620,7 @@ func Test_SubUnsubTable(t *testing.T) {
 	require.Contains(t, rel.GetTableName(), tableName)
 
 	bat := testutils.MockSchemaBatch(schema, 10)
-	err = rel.Write(ctx, containers.ToCNBatch(bat), schema.Attrs())
+	err = rel.Write(ctx, bat.AsBatch(), schema.Attrs())
 	require.Nil(t, err)
 
 	err = txn.Commit(ctx)

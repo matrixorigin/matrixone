@@ -23,11 +23,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/stretchr/testify/require"
@@ -97,14 +97,14 @@ func TestCopyBackupTableIDHistory(t *testing.T) {
 					int8(tc.entryType), []byte(locations),
 				}
 				for col := range checkpoint.CheckpointSchema.Attrs() {
-					vec := containers.MakeVector(checkpoint.CheckpointSchema.Types()[col], common.CheckpointAllocator)
+					vec := vector.NewVec(checkpoint.CheckpointSchema.Types()[col], engine.CheckpointAllocator)
 					meta.AddVector(vec)
 					vec.MustAppendValue(values[col], false)
 				}
 				metaName := path.Clean(ioutil.EncodeCKPMetadataFullName(types.TS{}, predecessorEnd))
 				writer, err := objectio.NewObjectWriterSpecial(objectio.WriterCheckpoint, metaName, dst)
 				require.NoError(t, err)
-				_, err = writer.Write(containers.ToCNBatch(meta))
+				_, err = writer.Write(meta.AsBatch())
 				require.NoError(t, err)
 				_, err = writer.WriteEnd(ctx)
 				require.NoError(t, err)

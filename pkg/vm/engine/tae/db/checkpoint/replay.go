@@ -29,10 +29,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/compute"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/sm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
@@ -145,7 +143,7 @@ func (c *CkpReplayer) readCheckpointEntries() (
 			maxEntry.GetName(),
 			0,
 			nil,
-			common.CheckpointAllocator,
+			engine.CheckpointAllocator,
 			c.r.rt.Fs,
 		); err != nil {
 			return
@@ -199,7 +197,7 @@ func (c *CkpReplayer) readCheckpointEntries() (
 				oneFile.GetName(),
 				0,
 				updateGlobal,
-				common.CheckpointAllocator,
+				engine.CheckpointAllocator,
 				c.r.rt.Fs,
 			); err != nil {
 				return
@@ -210,21 +208,7 @@ func (c *CkpReplayer) readCheckpointEntries() (
 				allEntries = append(allEntries, loopEntries...)
 			}
 		}
-		allEntries = compute.SortAndDedup(
-			allEntries,
-			func(lh, rh **CheckpointEntry) bool {
-				lhEnd, rhEnd := (*lh).GetEnd(), (*rh).GetEnd()
-				return lhEnd.LT(&rhEnd)
-			},
-			func(lh, rh **CheckpointEntry) bool {
-				lhStart, rhStart := (*lh).GetStart(), (*rh).GetStart()
-				if !lhStart.EQ(&rhStart) {
-					return false
-				}
-				lhEnd, rhEnd := (*lh).GetEnd(), (*rh).GetEnd()
-				return lhEnd.EQ(&rhEnd)
-			},
-		)
+		allEntries = sortAndDedupEntries(allEntries)
 		for _, entry := range allEntries {
 			entry.sid = c.r.rt.SID()
 			logutil.Info(
@@ -234,6 +218,24 @@ func (c *CkpReplayer) readCheckpointEntries() (
 		}
 	}
 	return
+}
+
+// sortAndDedupEntries sorts entries by end and then start, and keeps one of the
+// entries with the same range. Ordering by start too puts them next to each
+// other.
+func sortAndDedupEntries(entries []*CheckpointEntry) []*CheckpointEntry {
+	compare := func(a, b *CheckpointEntry) int {
+		aEnd, bEnd := a.GetEnd(), b.GetEnd()
+		if order := aEnd.Compare(&bEnd); order != 0 {
+			return order
+		}
+		aStart, bStart := a.GetStart(), b.GetStart()
+		return aStart.Compare(&bStart)
+	}
+	slices.SortFunc(entries, compare)
+	return slices.CompactFunc(entries, func(a, b *CheckpointEntry) bool {
+		return compare(a, b) == 0
+	})
 }
 
 func (c *CkpReplayer) ReadCkpFiles() (err error) {
@@ -251,7 +253,7 @@ func (c *CkpReplayer) ReadCkpFiles() (err error) {
 
 	// step2. read checkpoint data, output is the ckpdatas
 
-	c.ckpReader = NewCheckpointReader(ctx, c.ckpEntries, maxGlobalEnd, common.CheckpointAllocator, r.rt.Fs)
+	c.ckpReader = NewCheckpointReader(ctx, c.ckpEntries, maxGlobalEnd, engine.CheckpointAllocator, r.rt.Fs)
 
 	if err = c.ckpReader.Prepare(ctx); err != nil {
 		return
@@ -287,8 +289,8 @@ func (c *CkpReplayer) replayObjectList(
 	ctx context.Context,
 	forSys bool,
 ) (maxTS types.TS, maxLsn uint64, err error) {
-	tmpBatch := ckputil.MakeDataScanTableIDBatch(common.CheckpointAllocator)
-	defer tmpBatch.Clean(common.CheckpointAllocator)
+	tmpBatch := ckputil.MakeDataScanTableIDBatch(engine.CheckpointAllocator)
+	defer tmpBatch.Clean(engine.CheckpointAllocator)
 	defer c.ckpReader.Reset(ctx)
 	for {
 		tmpBatch.CleanOnlyData()
@@ -516,14 +518,14 @@ func MergeCkpMeta(
 	if err != nil {
 		return "", err
 	}
-	bats, closeCB, err := reader.LoadAllColumns(ctx, nil, common.CheckpointAllocator)
+	bats, closeCB, err := reader.LoadAllColumns(ctx, nil, engine.CheckpointAllocator)
 	if err != nil {
 		return "", err
 	}
 	defer func() {
 		for i := range bats {
 			for j := range bats[i].Vecs {
-				bats[i].Vecs[j].Free(common.CheckpointAllocator)
+				bats[i].Vecs[j].Free(engine.CheckpointAllocator)
 			}
 		}
 		if closeCB != nil {
@@ -537,12 +539,12 @@ func MergeCkpMeta(
 		if len(bats) == 0 {
 			continue
 		}
-		var vec containers.Vector
+		var vec *vector.Vector
 		if src := bats[0].Vecs[i]; src.Length() == 0 {
-			vec = containers.MakeVector(colTypes[i], common.CheckpointAllocator)
+			vec = vector.NewVec(colTypes[i], engine.CheckpointAllocator)
 		} else if src.IsReadOnly() {
 			// rows are appended below: copy a cache-backed vector first
-			if vec, err = src.Dup(common.CheckpointAllocator); err != nil {
+			if vec, err = src.Dup(engine.CheckpointAllocator); err != nil {
 				return "", err
 			}
 		} else {
@@ -576,7 +578,7 @@ func MergeCkpMeta(
 	if err != nil {
 		return "", err
 	}
-	if _, err = writer.Write(containers.ToCNBatch(bat)); err != nil {
+	if _, err = writer.Write(bat.AsBatch()); err != nil {
 		return "", err
 	}
 

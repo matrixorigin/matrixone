@@ -41,8 +41,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	taeCatalog "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	taeCommon "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	taeContainers "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	taeDBTestutil "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	taeLogtail "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	taeConfig "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
@@ -112,12 +110,12 @@ func TestClusterByRealLogtailIntegration(t *testing.T) {
 	// shuffled order. Nothing is flushed: every row is
 	// committed-but-unflushed, exactly the reported pre-flush scenario.
 	// ------------------------------------------------------------------
-	allocatorBaseline := taeCommon.DefaultAllocator.CurrNB()
+	allocatorBaseline := engine.DefaultAllocator.CurrNB()
 	// Registered first so it runs last, after the engine-close defer and
 	// every batch cleanup: the pooled fixture allocations must return the
 	// allocator to its pre-fixture baseline.
 	t.Cleanup(func() {
-		end := taeCommon.DefaultAllocator.CurrNB()
+		end := engine.DefaultAllocator.CurrNB()
 		t.Logf("TAE DefaultAllocator bytes: baseline=%d end=%d", allocatorBaseline, end)
 		require.LessOrEqual(t, end, allocatorBaseline,
 			"every fixture batch must be closed back to the pool: a leak of the 10x10000-row batches alone would be tens of MB")
@@ -443,8 +441,8 @@ func clusterBySpecTaeBatch(
 	cbType := types.T_varchar.ToType()
 	cbType.Width = 65535
 	bat := batch.NewBatchWithDeletes(0)
-	newVec := func(typ types.Type) taeContainers.Vector {
-		return taeContainers.MakeVector(typ, taeCommon.DefaultAllocator)
+	newVec := func(typ types.Type) *vector.Vector {
+		return vector.NewVec(typ, engine.DefaultAllocator)
 	}
 	tenantVec := newVec(types.T_int32.ToType())
 	deviceVec := newVec(types.T_int32.ToType())
@@ -507,7 +505,7 @@ func churnTaeBatch(t *testing.T, rows int) *batch.BatchWithDeletes {
 	t.Helper()
 
 	bat := batch.NewBatchWithDeletes(0)
-	vec := taeContainers.MakeVector(types.T_int32.ToType(), taeCommon.DefaultAllocator)
+	vec := vector.NewVec(types.T_int32.ToType(), engine.DefaultAllocator)
 	for i := 0; i < rows; i++ {
 		vec.MustAppendValue(int32(i), false)
 	}
