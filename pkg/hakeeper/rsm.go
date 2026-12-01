@@ -699,6 +699,44 @@ func (s *stateMachine) discardSupersededLogStarts(command pb.ScheduleCommand) {
 	}
 }
 
+// A delivered removal is not a committed removal: its heartbeat response can
+// be lost or the service can fail to apply it. Retire retained Starts only
+// after a newer reported shard membership excludes their replica identity.
+func (s *stateMachine) pruneObsoleteLogStarts(updatedShards map[uint64]struct{}) {
+	if len(updatedShards) == 0 ||
+		(!s.state.CommandDeliveryEnabled && !s.state.CommandDeliveryPreparing) {
+		return
+	}
+	for uuid, batch := range s.state.ScheduleCommands {
+		kept := make([]pb.ScheduleCommand, 0, len(batch.Commands))
+		var ids []pb.ScheduleCommandID
+		if len(batch.CommandIDs) == len(batch.Commands) {
+			ids = make([]pb.ScheduleCommandID, 0, len(batch.CommandIDs))
+		}
+		for i, cmd := range batch.Commands {
+			if cmd.ConfigChange != nil {
+				if _, updated := updatedShards[cmd.ConfigChange.Replica.ShardID]; updated &&
+					s.ordinaryLogStartObsolete(cmd) {
+					continue
+				}
+			}
+			kept = append(kept, cmd)
+			if ids != nil {
+				ids = append(ids, batch.CommandIDs[i])
+			}
+		}
+		if len(kept) == len(batch.Commands) {
+			continue
+		}
+		if len(kept) == 0 {
+			delete(s.state.ScheduleCommands, uuid)
+		} else {
+			batch.Commands, batch.CommandIDs = kept, ids
+			s.state.ScheduleCommands[uuid] = batch
+		}
+	}
+}
+
 type scheduleCommandIDKey struct {
 	originBatchID uint64
 	commandIndex  uint64
@@ -992,10 +1030,6 @@ func (s *stateMachine) getCommandBatchFiltered(
 			retained.CommandIDs = pendingIDs
 			s.state.ScheduleCommands[uuid] = retained
 		}
-		for _, terminal := range deliveredRemovals {
-			s.discardSupersededLogStarts(terminal)
-		}
-
 		batch.Commands = deliver
 		batch.CommandIDs = deliverIDs
 		data, err := batch.Marshal()
@@ -1380,7 +1414,17 @@ func (s *stateMachine) handleLogHeartbeat(cmd []byte, guarded bool) (result sm.R
 		hb.StoreIncarnation != previous.StoreIncarnation {
 		s.discardReplacedStoreBootstraps(hb.UUID)
 	}
+	var updatedShards map[uint64]struct{}
+	for _, replica := range hb.Replicas {
+		if replica.Epoch > s.state.LogState.Shards[replica.ShardID].Epoch {
+			if updatedShards == nil {
+				updatedShards = make(map[uint64]struct{})
+			}
+			updatedShards[replica.ShardID] = struct{}{}
+		}
+	}
 	s.state.LogState.Update(hb, s.state.Tick)
+	s.pruneObsoleteLogStarts(updatedShards)
 	defer func() {
 		if !registered ||
 			deliveryReady != s.state.CommandDeliveryReady[hb.UUID] ||
