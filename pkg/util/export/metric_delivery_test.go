@@ -789,36 +789,99 @@ func TestMetricPublicationRetryPreservesSequence(t *testing.T) {
 	}
 }
 
+type saturatedMetricFileService struct {
+	fileservice.FileService
+	pendingBlocked bool
+	activeFailures int
+	activeAttempts int
+	activeSequence uint64
+	cancelActive   context.CancelFunc
+}
+
+func (fs *saturatedMetricFileService) Write(ctx context.Context, vec fileservice.IOVector) error {
+	if vec.FilePath != "active.csv" {
+		if fs.pendingBlocked {
+			return errMetricTestWrite
+		}
+		return fs.FileService.Write(ctx, vec)
+	}
+	fs.activeAttempts++
+	sequence := binary.BigEndian.Uint64(vec.Entries[0].Data[16:24])
+	if fs.activeAttempts == 1 {
+		fs.activeSequence = sequence
+	} else if sequence != fs.activeSequence {
+		return errors.New("active metric upload changed sequence")
+	}
+	if fs.cancelActive != nil {
+		fs.cancelActive()
+		return errMetricTestWrite
+	}
+	if fs.activeFailures > 0 {
+		fs.activeFailures--
+		return errMetricTestWrite
+	}
+	return fs.FileService.Write(ctx, vec)
+}
+
 func TestMetricPublicationRetryBufferFull(t *testing.T) {
-	ctx := t.Context()
-	base, err := fileservice.NewLocalETLFS("etl", t.TempDir())
-	require.NoError(t, err)
-	t.Cleanup(func() { base.Close(context.Background()) })
-	fs := &metricWriteFailure{FileService: base, failures: 2 * maxMetricPendingFiles}
-	publisher := newMetricPublisher(false)
-	write := func(i int) error {
-		writer := &metricFileWriter{ctx: ctx, fs: fs, path: strconv.Itoa(i) + ".csv", publisher: publisher}
-		_, err := writer.WriteString("sample")
-		return err
-	}
+	for _, capacity := range []struct {
+		name    string
+		files   int
+		payload string
+	}{
+		{"file_count", maxMetricPendingFiles, "pending sample"},
+		{"payload_bytes", 1, strings.Repeat("p", maxMetricPendingBytes)},
+	} {
+		for _, scenario := range []string{"healthy_key", "recovered_key", "canceled"} {
+			t.Run(capacity.name+"/"+scenario, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				base, err := fileservice.NewLocalETLFS("etl", t.TempDir())
+				require.NoError(t, err)
+				t.Cleanup(func() { base.Close(context.Background()) })
+				fs := &saturatedMetricFileService{FileService: base, pendingBlocked: true}
+				publisher := newMetricPublisher(false)
+				fileWriter := func(file string) *metricFileWriter {
+					return &metricFileWriter{ctx: ctx, fs: fs, path: file, publisher: publisher}
+				}
+				for i := range capacity.files {
+					_, err := fileWriter(strconv.Itoa(i) + ".csv").WriteString(capacity.payload)
+					require.ErrorIs(t, err, errMetricTestWrite)
+				}
 
-	for i := range maxMetricPendingFiles {
-		require.ErrorIs(t, write(i), errMetricTestWrite)
+				switch scenario {
+				case "recovered_key":
+					fs.activeFailures = 1
+				case "canceled":
+					fs.cancelActive = cancel
+				}
+				csv := etl.NewCSVWriter(ctx, fileWriter("active.csv"))
+				require.NoError(t, csv.WriteStrings([]string{"new sample"}))
+				_, err = table.NewRowRequest(csv, nil).Handle()
+				if scenario == "canceled" {
+					require.ErrorIs(t, err, context.Canceled)
+					_, err = base.StatFile(t.Context(), "active.csv")
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound))
+				} else {
+					require.NoError(t, err)
+					vec := fileservice.IOVector{FilePath: "active.csv", Entries: []fileservice.IOEntry{{Size: -1}}}
+					require.NoError(t, base.Read(ctx, &vec))
+					defer vec.Release()
+					require.Equal(t, "new sample\n", string(vec.Entries[0].Data[metricFileHeaderSize:]))
+				}
+				wantAttempts := 1
+				if scenario == "recovered_key" {
+					wantAttempts = 2
+				}
+				require.Equal(t, wantAttempts, fs.activeAttempts)
+				require.EqualValues(t, capacity.files+1, fs.activeSequence)
+				require.EqualValues(t, capacity.files+1, publisher.next)
+				require.Len(t, publisher.pending, capacity.files)
+				require.Equal(t, capacity.files*len(capacity.payload), publisher.pendingBytes)
+				require.Empty(t, publisher.slot)
+			})
+		}
 	}
-	err = write(maxMetricPendingFiles)
-	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidState), "%v", err)
-	require.EqualValues(t, maxMetricPendingFiles, publisher.next)
-	require.Len(t, publisher.pending, maxMetricPendingFiles)
-
-	// Recovery reuses the pending sequence and makes room for re-admission.
-	require.NoError(t, write(maxMetricPendingFiles))
-	require.EqualValues(t, maxMetricPendingFiles+1, publisher.next)
-	require.Len(t, publisher.pending, maxMetricPendingFiles-1)
-	for i := 0; i < maxMetricPendingFiles-1; i++ {
-		require.NoError(t, write(maxMetricPendingFiles+1+i))
-	}
-	require.Empty(t, publisher.pending)
-	require.Zero(t, publisher.pendingBytes)
 }
 
 func TestMetricLegacyApprovalReplaysInPlace(t *testing.T) {

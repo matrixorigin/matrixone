@@ -267,6 +267,8 @@ func newMetricFSCollector(writerFactory table.WriterFactory, opts ...collectorOp
 	}
 	pipeOpts := []bp.BaseBatchPipeOpt{bp.PipeWithBatchWorkerNum(c.opts.sqlWorkerNum),
 		bp.PipeWithBufferWorkerNum(1), // only one table
+		// A full upload retry queue can block until storage recovers.
+		bp.PipeWithGracefulStopTimeout(10 * time.Second),
 		bp.PipeWithItemNameFormatter(func(bp.HasName) string {
 			return SingleMetricTable.GetName()
 		}),
