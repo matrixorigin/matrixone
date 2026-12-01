@@ -29,6 +29,27 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestPartitionLikeIndexOrder(t *testing.T) {
+	// The parent acquired a multi-table index before its UNIQUE index. CREATE
+	// builds UNIQUE first; each physical component still has to match its parent.
+	idx := func(name, role string) *plan.IndexDef {
+		return &plan.IndexDef{IndexName: name, IndexAlgoTableType: role}
+	}
+	parent := []*plan.IndexDef{idx("v", "metadata"), idx("v", "entries"), idx("u", "")}
+	child := &plan.CreateTable{
+		TableDef:    &plan.TableDef{Indexes: []*plan.IndexDef{idx("u", ""), idx("v", "metadata"), idx("v", "entries")}},
+		IndexTables: []*plan.TableDef{{Name: "unique_table"}, {Name: "metadata_table"}, {Name: "entries_table"}},
+	}
+	require.NoError(t, alignPartitionIndexTables(t.Context(), child, parent))
+	require.Equal(t, parent, child.TableDef.Indexes)
+	require.Equal(t, "metadata_table", child.IndexTables[0].Name)
+	require.Equal(t, "entries_table", child.IndexTables[1].Name)
+	require.Equal(t, "unique_table", child.IndexTables[2].Name)
+
+	parent[1] = idx("v", "centroids")
+	require.ErrorContains(t, alignPartitionIndexTables(t.Context(), child, parent), "centroids")
+}
+
 func TestCreateTableLikePreservesTextCollationMetadata(t *testing.T) {
 	mock := NewMockOptimizer(false, newPlanTestProcess(t))
 	stmt, err := mysql.ParseOne(t.Context(), `create table source_t(
