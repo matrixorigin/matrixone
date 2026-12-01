@@ -288,6 +288,20 @@ rows, err = mo.sql("prepare clone_ctas from create table made (extra int default
 $$;
 create database db_clone_unaudited_copy clone db_clone_unaudited;
 select count(*) as target_databases from mo_catalog.mo_database where datname = 'db_clone_unaudited_copy';
+drop procedure db_clone_unaudited.p;
+create table db_clone_unaudited.sort_probe (id int, `abs(db_clone_unaudited.sort_probe.id)` int);
+insert into db_clone_unaudited.sort_probe values (1,0),(2,-1);
+create procedure db_clone_unaudited.p(out answer varchar(128)) language 'starlark'
+$$
+rows, err = mo.sql("select abs(db_clone_unaudited.sort_probe.id) from db_clone_unaudited.sort_probe order by `abs(db_clone_unaudited.sort_probe.id)` limit 1")
+out_answer = rows[0][0] if err == None else err
+$$;
+call db_clone_unaudited.p(@original_sort_result);
+select @original_sort_result;
+create database db_clone_unaudited_copy clone db_clone_unaudited;
+select count(*) as target_databases from mo_catalog.mo_database where datname = 'db_clone_unaudited_copy';
+select count(*) as target_tables from mo_catalog.mo_tables where reldatabase = 'db_clone_unaudited_copy';
+select count(*) as target_procedures from mo_catalog.mo_stored_procedure where db = 'db_clone_unaudited_copy';
 drop database db_clone_unaudited;
 
 -- View dependency sorting runs before the restore loop. Its UDF lookup must

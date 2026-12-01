@@ -179,18 +179,25 @@ func remapCloneRoutineStatements(
 		return false, err
 	}
 	unsupported := false
-	var starlark *cloneStarlarkRemap
-	if starlarkSQL {
-		starlark = &cloneStarlarkRemap{}
-	}
-	if !remapDbInStatements(stmts, remapDbContext{
+	var walkErr error
+	walk := remapDbContext{
 		ctx: ctx, databases: normalized, lowerCaseTableNames: lowerCaseTableNames,
-		remapUseDatabase: true, starlark: starlark, unsupported: &unsupported,
-	}) || unsupported {
+		remapUseDatabase: true, unsupported: &unsupported,
+	}
+	if starlarkSQL {
+		walk.starlark = &cloneStarlarkRemap{}
+		walk.err = &walkErr
+	}
+	remappable := remapDbInStatements(stmts, walk)
+	if walkErr != nil {
+		return false, walkErr
+	}
+	if !remappable || unsupported {
 		return false, moerr.NewNotSupported(ctx,
 			"cloned SQL routine contains a statement whose database references cannot be safely remapped",
 		)
 	}
+	starlark := walk.starlark
 	if starlark == nil || !starlark.remapped {
 		return false, nil
 	}
@@ -734,9 +741,9 @@ func remapRewriteOption(opt *tree.RewriteOption, remap remapDbContext) error {
 	return nil
 }
 
-func remapDbInSelect(sel *tree.Select, remap remapDbContext) {
+func remapDbInSelect(sel *tree.Select, remap remapDbContext) []string {
 	if sel == nil {
-		return
+		return nil
 	}
 	var scoped remapDbContext
 	rewriteScope := remap
@@ -746,46 +753,52 @@ func remapDbInSelect(sel *tree.Select, remap remapDbContext) {
 	} else {
 		scoped = remapDbInWithScope(sel.With, remap)
 	}
-	remapDbInSelectStatement(sel.Select, scoped)
+	generatedAliases := remapDbInSelectStatement(sel.Select, scoped)
 	remapDbInTimeWindow(sel.TimeWindow, scoped)
-	remapDbInOrderBy(sel.OrderBy, scoped)
+	remapDbInOrderBy(sel.OrderBy, scoped.guardCloneProjectionAliases(generatedAliases))
 	remapDbInLimit(sel.Limit, scoped)
 	// Role/session/inline rewrite keys and rule bodies must stay aligned with
 	// the remapped table references. The planner builds its lookup key from the
 	// post-remap schema+table, so a source-keyed rewrite would otherwise miss
 	// and silently drop row-level policy (issue #29161).
 	remap.fail(remapRewriteOption(sel.RewriteOption, rewriteScope))
+	return generatedAliases
 }
 
-func remapDbInSelectStatement(s tree.SelectStatement, remap remapDbContext) {
+func remapDbInSelectStatement(s tree.SelectStatement, remap remapDbContext) []string {
 	switch c := s.(type) {
 	case *tree.SelectClause:
 		if c.From != nil {
 			remapDbInTableExprs(c.From.Tables, remap)
 		}
+		var generatedAliases []string
 		for i := range c.Exprs {
-			remapDbInSelectProjection(&c.Exprs[i], remap)
+			if name := remapDbInSelectProjection(&c.Exprs[i], remap); name != "" {
+				generatedAliases = append(generatedAliases, name)
+			}
 		}
 		remapDbInWhere(c.Where, remap)
-		remapDbInWhere(c.Having, remap)
+		aliasScope := remap.guardCloneProjectionAliases(generatedAliases)
+		remapDbInWhere(c.Having, aliasScope)
 		if c.GroupBy != nil {
 			for _, exprs := range c.GroupBy.GroupByExprsList {
-				remapDbInExprs(exprs, remap)
+				remapDbInExprs(exprs, aliasScope)
 			}
-			remapDbInExprs(c.GroupBy.GroupingSet, remap)
+			remapDbInExprs(c.GroupBy.GroupingSet, aliasScope)
 		}
 		for _, definition := range c.Windows {
 			if definition != nil {
 				remapDbInWindowSpec(definition.Spec, remap)
 			}
 		}
+		return generatedAliases
 	case *tree.UnionClause:
 		remapDbInSelectStatement(c.Left, remap)
 		remapDbInSelectStatement(c.Right, remap)
 	case *tree.ParenSelect:
-		remapDbInSelect(c.Select, remap)
+		return remapDbInSelect(c.Select, remap)
 	case *tree.Select:
-		remapDbInSelect(c, remap)
+		return remapDbInSelect(c, remap)
 	case *tree.ValuesClause:
 		for _, row := range c.Rows {
 			remapDbInExprs(row, remap)
@@ -794,12 +807,38 @@ func remapDbInSelectStatement(s tree.SelectStatement, remap remapDbContext) {
 	default:
 		remap.markUnsupported()
 	}
+	return nil
 }
 
-func remapDbInSelectProjection(expr *tree.SelectExpr, remap remapDbContext) {
+func (remap remapDbContext) guardCloneProjectionAliases(generated []string) remapDbContext {
+	if len(generated) == 0 {
+		return remap
+	}
+	observe := remap.visitExpr
+	remap.visitExpr = func(expr tree.Expr) {
+		if observe != nil {
+			observe(expr)
+		}
+		name, ok := expr.(*tree.UnresolvedName)
+		if !ok || name.Star || name.NumParts != 1 {
+			return
+		}
+		for _, alias := range generated {
+			if strings.EqualFold(alias, name.ColName()) {
+				// An explicit alias can take precedence over an input column
+				// in ORDER BY and change which rows survive LIMIT.
+				remap.fail(moerr.NewNotSupported(remap.ctx, "cannot safely preserve a cloned Starlark SQL column name used by an unqualified clause reference"))
+				return
+			}
+		}
+	}
+	return remap
+}
+
+func remapDbInSelectProjection(expr *tree.SelectExpr, remap remapDbContext) string {
 	if remap.starlark == nil || (expr.As != nil && !expr.As.Empty()) {
 		remapDbInExpr(expr.Expr, remap)
-		return
+		return ""
 	}
 	switch expr.Expr.(type) {
 	case *tree.UnresolvedName, tree.UnqualifiedStar, *tree.SampleExpr:
@@ -812,8 +851,10 @@ func remapDbInSelectProjection(expr *tree.SelectExpr, remap remapDbContext) {
 			// An outer query can refer to the old implicit heading, including
 			// the source qualifier inside an expression such as MAX(db.t.v).
 			expr.As = tree.NewCStr(heading, remap.lowerCaseTableNames)
+			return heading
 		}
 	}
+	return ""
 }
 
 func remapDbInWhere(w *tree.Where, remap remapDbContext) {

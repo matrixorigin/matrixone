@@ -404,6 +404,29 @@ not supported: cannot safely rewrite SQL passed to mo.sql in cloned Starlark rou
 select count(*) as target_databases from mo_catalog.mo_database where datname = 'db_clone_unaudited_copy';
 target_databases
 0
+drop procedure db_clone_unaudited.p;
+create table db_clone_unaudited.sort_probe (id int, `abs(db_clone_unaudited.sort_probe.id)` int);
+insert into db_clone_unaudited.sort_probe values (1,0),(2,-1);
+create procedure db_clone_unaudited.p(out answer varchar(128)) language 'starlark'
+$$
+rows, err = mo.sql("select abs(db_clone_unaudited.sort_probe.id) from db_clone_unaudited.sort_probe order by `abs(db_clone_unaudited.sort_probe.id)` limit 1")
+out_answer = rows[0][0] if err == None else err
+$$;
+call db_clone_unaudited.p(@original_sort_result);
+select @original_sort_result;
+@original_sort_result
+2
+create database db_clone_unaudited_copy clone db_clone_unaudited;
+not supported: cannot safely rewrite SQL passed to mo.sql in cloned Starlark routine at line 2: not supported: cannot safely preserve a cloned Starlark SQL column name used by an unqualified clause reference
+select count(*) as target_databases from mo_catalog.mo_database where datname = 'db_clone_unaudited_copy';
+target_databases
+0
+select count(*) as target_tables from mo_catalog.mo_tables where reldatabase = 'db_clone_unaudited_copy';
+target_tables
+0
+select count(*) as target_procedures from mo_catalog.mo_stored_procedure where db = 'db_clone_unaudited_copy';
+target_procedures
+0
 drop database db_clone_unaudited;
 drop database if exists db_snapshot_udf;
 drop database if exists db_snapshot_udf_copy;
