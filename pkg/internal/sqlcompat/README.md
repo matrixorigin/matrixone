@@ -21,3 +21,20 @@ The corresponding upstream conformance tests exercise the pinned code under
 the new compiler, including decoding released DEFLATE output with its reader.
 An intentional semantic change must verify the effect on released values,
 identifiers, and dependent indexes before changing the pinned source.
+
+## Explicit compression versions
+
+`COMPRESS` retains its 4.2 function ID and bytes. `COMPRESS_V2` has a separate
+function ID. A stored expression keeps the ID selected at bind time, including
+when a CN reopens the catalog. Explicit function names survive a logical dump.
+Both encoders write a four-byte little-endian input length and one raw DEFLATE
+stream. V2 uses level 6 of the already pinned klauspost/compress v1.18.7
+encoder. This fixes its output independently of the compiler release. A change
+to that dependency must preserve the V2 encoder for released expressions.
+
+`UNCOMPRESS_V2` reads either stream to completion and returns the original
+bytes as a BLOB. Its input length and output length must agree. The separate
+reader preserves the meaning of existing 4.2 expressions using `UNCOMPRESS`,
+which can return NULL for valid multi-block streams. Both V2 functions propagate
+SQL NULL. The writer is selected once by the SQL function registry. Each vector
+reuses its own writer and scratch buffer.
