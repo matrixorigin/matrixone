@@ -365,6 +365,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.OrderBySpecs = t.OrderBySpecs
 		op.Limit = t.Limit
 		op.PartitionByCount = t.PartitionByCount
+		op.BatchRank = t.BatchRank
 		op.PreReduce = t.PreReduce
 		op.WithTies = t.WithTies
 		op.Algorithm = t.Algorithm

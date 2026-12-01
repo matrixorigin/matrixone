@@ -2277,14 +2277,24 @@ func (c *Compile) compilePlanScopeWithUnionAllDemand(
 		ss = c.compileProjection(node, c.compileRestrict(node, c.compileSort(node, ss)))
 		return ss, nil
 	case plan.Node_PARTITION:
-		ss, err = c.compilePlanScope(step, node.Children[0], nodes)
+		spec := c.unionBatchRank(step, node, nodes, outerUnionAllDemand)
+		if spec == nil {
+			ss, err = c.compilePlanScope(step, node.Children[0], nodes)
+		} else {
+			child := nodes[node.Children[0]]
+			ss, err = c.compileParallelUnionAllInput(step, child.Children[0], nodes)
+			if err == nil {
+				c.setAnalyzeCurrent(ss, int(node.Children[0]))
+				ss = c.compileProjection(child, ss)
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
 
 		c.setAnalyzeCurrent(ss, int(curNodeIdx))
 		ss = c.ensureCoordinatorOnlyFunctions(node, ss)
-		ss = c.compileProjection(node, c.compileRestrict(node, c.compilePartition(node, ss)))
+		ss = c.compileProjection(node, c.compileRestrict(node, c.compilePartitionWithBatchRank(node, ss, spec)))
 		return ss, nil
 	case plan.Node_UNION:
 		return c.compileUnionInput(step, curNodeIdx, nodes, false)
@@ -7756,10 +7766,24 @@ func (c *Compile) compilePostDml(node *plan.Node, ss []*Scope) []*Scope {
 }
 
 func (c *Compile) compilePartition(node *plan.Node, ss []*Scope) []*Scope {
+	return c.compilePartitionWithBatchRank(node, ss, nil)
+}
+
+func (c *Compile) compilePartitionWithBatchRank(node *plan.Node, ss []*Scope, spec *partition.BatchRankSpec) []*Scope {
 	if node.Limit != nil {
 		currentFirstFlag := c.anal.isFirst
+		if spec != nil {
+			// In aggregate all local prefilters may borrow at most the capacity
+			// of a standard pipeline credit window. No allocation until needed.
+			lanes := 0
+			for _, s := range ss {
+				lanes += max(1, s.NodeInfo.Mcpu)
+			}
+			spec.MaxBytes = int(pipelineBatchCreditBytes) / max(1, lanes)
+		}
 		for i := range ss {
 			op := constructPartition(node)
+			op.BatchRank = spec
 			op.PreReduce = true
 			op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 			ss[i].setRootOperator(op)
