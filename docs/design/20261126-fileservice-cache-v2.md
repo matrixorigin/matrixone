@@ -152,16 +152,14 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
 
 - One budget per server: `object-storage-memory`; by default 5% of available memory,
   re-measured about every second, or 256 MiB when it cannot be measured.
-- **Nobody waits for memory.** Every take is "fits now, otherwise a file" (or, for a
-  stream's read-ahead, otherwise none): foreground up to the whole budget, background up
-  to half.
+- **Nobody waits for memory.** Every take is "fits now, otherwise a file": foreground up
+  to the whole budget, background up to half.
 - Memory stays charged to the class it was taken in until it is freed. Promotion changes
   the order of requests, not the charge of memory already taken.
 
 | Memory | When it does not fit now |
 |---|---|
 | A fill's buffer | the fill is file-backed |
-| A stream's part read ahead (`ReadCloserForRead`, `WriterForRead`) | the part is not read ahead |
 | A write part read from the caller's reader | the part is read into a temporary file |
 | A write of bytes in memory (`IOEntry.Data`) | takes no memory: sent without a copy |
 
@@ -169,32 +167,35 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
 
 | Caller code | How it runs |
 |---|---|
-| reads a stream | parts of at most 8 MiB, each one request into memory that ends before the caller reads it |
+| reads a stream | parts of at most 4 MiB, each one request into a buffer of the stream that ends before the caller reads it |
 | receives bytes (`WriterForRead`, `ToCacheData`) | runs after its request ends |
 | supplies a write (`ReaderForWrite`) | each part is read from the caller first, then one request writes it |
 | handles listed entries (`List`) | one request per page; entries go to the caller between pages |
 
-- A stream holds its own backing until it closes: its part buffer and a part read ahead,
-  a copy of bytes its read held in memory, or a section of a cache or fill file it holds
-  open. A stream of a cache hit reads the cache file; an open stream keeps its bytes after
-  the file is evicted or deleted.
+- A stream holds its own backing until it closes: its part buffers, a copy of bytes its
+  read held in memory, or a section of a cache or fill file it holds open. A stream of a
+  cache hit reads the cache file; an open stream keeps its bytes after the file is
+  evicted or deleted.
 - **A stream of object storage reads in parts** (decision, 2026-12-01). A stream that
   reads object storage, not a cache hit or a joined fill, reads its range as parts of at
-  most 8 MiB, each one ranged request admitted on its own. A stream owns one part
-  buffer, outside the server's memory budget, for as long as it is open; a part read
-  ahead is charged to the budget and taken only when it fits. The part buffer is no
-  larger than the stream's range, or, for a range of unknown length, than the rest of
-  the object as the first response tells it. It holds at most two
-  parts: the one its caller reads and the next, read ahead once the caller has read half
-  of the one before; without a part read ahead, the next part is read into its own
-  buffer once the caller has read the one before. The read that opens a stream requests
-  its first part and returns once that request is open, with its error when it ended
-  before. Closing a stream stops its part in flight and frees its parts. A range of
-  unknown length ends with a part shorter than asked, at the object size the first
-  response tells, or with a part answered as past the object's end. Every part after the
-  first reads the version of the object the first response named; a part that finds
-  another version fails the stream as changed (`ErrObjectChanged`), so a stream never
-  returns bytes of two versions.
+  most 4 MiB, each one ranged request admitted on its own. A stream owns two part
+  buffers, outside the server's memory budget, for as long as it is open, and never
+  charges the budget. A part buffer is no larger than the stream's range, or, for a range
+  of unknown length, than the rest of the object as the first response tells it; a range
+  of one part has one buffer. A buffer is free once the caller's read copies the last
+  byte of its part, and the next part is requested into it then, so up to two parts are
+  in flight while the caller parses. A part the caller waits for, and the first part, are
+  foreground requests; a part requested before the caller needs it is a background
+  request, promoted to foreground when the caller reaches it while it still waits for
+  room. On a server with no background share (a room of 1) a stream owns one buffer and
+  has one request at a time. The read that opens a stream requests its first part and
+  returns once that request is open, with its error when it ended before. Closing a
+  stream stops its parts in flight and frees its buffers. A range of unknown length ends
+  with a part shorter than asked, at the object size the first response tells, or with a
+  part answered as past the object's end. Every part after the first reads the version of
+  the object the first response named; a part that finds another version fails the
+  stream as changed (`ErrObjectChanged`), so a stream never returns bytes of two
+  versions.
 - A stream of bytes its read already holds in memory owns a copy of them: outside the
   budget when they are at most a part, charged to the budget when that fits then;
   otherwise it reads its range again as a stream of object storage.
@@ -371,7 +372,7 @@ So nothing waits in a cycle, whatever callers do.
   Disk object storage and HDFS name no version, so a stream's parts there read whatever
   the object holds when each is read; their objects are written once (see "Paths
   written again"). Without a size in the first response (MinIO), a stream of unknown
-  length owns a full 8 MiB part buffer.
+  length owns two full 4 MiB part buffers.
 - **A read to the end of an object reads its own range.** An entry of size -1 does not
   join a fill of part of its bytes, and a storage error of such a fill does not fail it.
 - **A partly cached range is read whole.** A read or prefetch of a range the cache holds
