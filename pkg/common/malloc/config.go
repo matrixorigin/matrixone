@@ -47,8 +47,9 @@ type Config struct {
 	MpoolProfiling *bool `toml:"mpool-profiling"`
 
 	// MpoolFullStackFraction captures a full stack for roughly 1/N ordinary
-	// profiled MPool allocations. Unattributed allocations still count in
-	// "| stack omitted |". Unset, 0 and 1 select full attribution.
+	// profiled MPool allocations. An omitted service setting uses the default
+	// fraction of 10; set it to 1 for full stack attribution. Allocations without
+	// a captured stack still count in "| stack omitted |".
 	MpoolFullStackFraction *uint32 `toml:"mpool-full-stack-fraction"`
 }
 
@@ -74,13 +75,15 @@ var configMu sync.Mutex
 var defaultConfig = func() *atomic.Pointer[configSnapshot] {
 	ret := new(atomic.Pointer[configSnapshot])
 
-	// default config
+	// Default to sampled stack attribution when MPool profiling is enabled;
+	// the profiler still records exact allocation and in-use totals.
 	ret.Store(snapshot(Config{
-		CheckFraction:     ptrTo(uint32(4096)),
-		EnableMetrics:     ptrTo(true),
-		FullStackFraction: ptrTo(uint32(10)),
-		HashmapSoftLimit:  ptrTo(uint64(48 * (1 << 30))),
-		HashmapHardLimit:  ptrTo(uint64(64 * (1 << 30))),
+		CheckFraction:          ptrTo(uint32(4096)),
+		EnableMetrics:          ptrTo(true),
+		FullStackFraction:      ptrTo(uint32(10)),
+		MpoolFullStackFraction: ptrTo(uint32(10)),
+		HashmapSoftLimit:       ptrTo(uint64(48 * (1 << 30))),
+		HashmapHardLimit:       ptrTo(uint64(64 * (1 << 30))),
 	}))
 
 	return ret

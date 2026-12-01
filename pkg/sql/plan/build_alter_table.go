@@ -1472,6 +1472,7 @@ func droppedFkNames(specs []tree.AlterTableOption) map[string]bool {
 
 func buildCopyTableDef(ctx context.Context, tableDef *TableDef) (*TableDef, error) {
 	replicaTableDef := DeepCopyTableDef(tableDef, true)
+	replicaTableDef.FeatureFlag &^= features.SchemaEvolved
 
 	id, err := uuid.NewV7()
 	if err != nil {
