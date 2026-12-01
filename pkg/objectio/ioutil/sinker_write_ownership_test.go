@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -48,12 +49,12 @@ func TestFailedWriteReturnsStagedBufferOnce(t *testing.T) {
 			sinker := NewSinker(-1, attrs, typs, mockFactory(wantErr, nil), proc.Mp(), fs, WithMemorySizeThreshold(threshold))
 			t.Cleanup(func() { _ = sinker.Close() })
 			if tc.firstRows > 0 {
-				first := containers.MockBatch(typs, tc.firstRows, 2, nil)
+				first := testutils.MockBatch(typs, tc.firstRows, 2, nil)
 				defer first.Close()
 				require.NoError(t, sinker.Write(context.Background(), containers.ToCNBatch(first)))
 				sinker.staged.memorySizeThreshold = 1
 			}
-			data := containers.MockBatch(typs, tc.rows, 2, nil)
+			data := testutils.MockBatch(typs, tc.rows, 2, nil)
 			defer data.Close()
 			require.ErrorIs(t, sinker.Write(context.Background(), containers.ToCNBatch(data)), wantErr)
 			require.Empty(t, sinker.staged.inMemory)

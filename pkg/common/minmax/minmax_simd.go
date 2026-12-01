@@ -16,7 +16,11 @@
 
 package minmax
 
-import "github.com/matrixorigin/matrixone/pkg/common/util"
+import (
+	"math/bits"
+
+	"github.com/matrixorigin/matrixone/pkg/common/util"
+)
 
 // integerSIMD runs the kernel of T's representation. ok is false when col is
 // too short for the kernel.
@@ -108,10 +112,35 @@ func floatValidSIMD[T FloatT](col []T, valid []uint64, lo, hi T) (_, _ T, ok boo
 	if len(valid) == 0 {
 		return
 	}
+	below := scalarBelow64
+	if util.UnsafeSizeOf[T]() == 4 {
+		below = scalarBelow32
+	}
+	if below > 0 && mostlyNull(valid, len(col)*below/100) {
+		// The scalar loop is faster on a mostly NULL column.
+		return
+	}
 	if util.UnsafeSizeOf[T]() == 4 {
 		l, h := float32ValidSIMD(util.UnsafeSliceCast[float32](col), valid, float32(lo), float32(hi))
 		return T(l), T(h), true
 	}
 	l, h := float64ValidSIMD(util.UnsafeSliceCast[float64](col), valid, float64(lo), float64(hi))
 	return T(l), T(h), true
+}
+
+// mostlyNull reports whether valid has fewer than need rows set. It stops
+// counting once there are enough, so a dense column costs a few words.
+func mostlyNull(valid []uint64, need int) bool {
+	rows := 0
+	for ; len(valid) >= 4; valid = valid[4:] {
+		rows += bits.OnesCount64(valid[0]) + bits.OnesCount64(valid[1]) +
+			bits.OnesCount64(valid[2]) + bits.OnesCount64(valid[3])
+		if rows >= need {
+			return false
+		}
+	}
+	for _, w := range valid {
+		rows += bits.OnesCount64(w)
+	}
+	return rows < need
 }

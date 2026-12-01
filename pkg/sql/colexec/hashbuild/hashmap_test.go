@@ -287,7 +287,7 @@ func TestAccountedEmptyJoinMapUsesPhysicalAllocationAsSoleCharge(t *testing.T) {
 			require.NoError(t, err)
 			mp := mpool.MustNewZero()
 
-			jm, err := NewAccountedEmptyJoinMap(tc.keyWidth, account, mp)
+			jm, err := NewAccountedEmptyJoinMap(tc.keyWidth, false, account, mp)
 			require.NoError(t, err)
 			descriptorBytes := hashtable.HashMapBlockDescriptorBytes()
 			expectedInitial := tc.initialBytes + descriptorBytes
@@ -320,7 +320,7 @@ func TestAccountedEmptyJoinMapInitialFailureRollsBackController(t *testing.T) {
 	require.NoError(t, err)
 	mp := mpool.MustNewZero()
 
-	jm, err := NewAccountedEmptyJoinMap(4, account, mp)
+	jm, err := NewAccountedEmptyJoinMap(4, false, account, mp)
 	require.Nil(t, jm)
 	require.ErrorIs(t, err, mpool.ErrAllocationAccountCapacity)
 	require.Zero(t, account.Snapshot().Used)
@@ -343,7 +343,7 @@ func TestAccountedJoinMapLateFreeKeepsOriginalGeneration(t *testing.T) {
 	firstAccount, err := registry.OpenWithController(capBytes, firstGeneration)
 	require.NoError(t, err)
 	mp := mpool.MustNewZero()
-	jm, err := NewAccountedEmptyJoinMap(4, firstAccount, mp)
+	jm, err := NewAccountedEmptyJoinMap(4, false, firstAccount, mp)
 	require.NoError(t, err)
 	firstUsed := firstGeneration.Used()
 	require.Positive(t, firstUsed)

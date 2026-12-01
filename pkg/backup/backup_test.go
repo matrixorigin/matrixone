@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
@@ -42,13 +43,13 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -60,7 +61,7 @@ const (
 
 func appendBatchesConcurrently(
 	t *testing.T,
-	batches []*containers.Batch,
+	batches []*batch.BatchWithDeletes,
 	relation string,
 	engine *db.DB,
 ) {
@@ -347,7 +348,7 @@ func TestBackupData(t *testing.T) {
 	}
 
 	totalRows := uint64(schema.Extra.BlockMaxRows * 30)
-	bat := catalog.MockBatch(schema, int(totalRows))
+	bat := testutils.MockSchemaBatch(schema, int(totalRows))
 	defer bat.Close()
 	// Eight competing appends keep all 300 typed rows, multiple blocks,
 	// and full/partial block boundaries in this backup/restore fixture.
@@ -459,7 +460,7 @@ func TestBackupCheckpointBeforeFirstAppend(t *testing.T) {
 	require.NoError(t, txn.Commit(ctx))
 	_, err = engine.ForceCheckpointForBackup(ctx, engine.TxnMgr.Now())
 	require.NoError(t, err)
-	data := catalog.MockBatch(schema, 1)
+	data := testutils.MockSchemaBatch(schema, 1)
 	defer data.Close()
 	txn, rel = engine.GetRelation()
 	require.NoError(t, rel.Append(ctx, data))
@@ -499,7 +500,7 @@ func TestBackupData2(t *testing.T) {
 	}
 
 	totalRows := uint64(schema.Extra.BlockMaxRows * 30)
-	bat := catalog.MockBatch(schema, int(totalRows))
+	bat := testutils.MockSchemaBatch(schema, int(totalRows))
 	defer bat.Close()
 	// Eight competing appends keep all 300 typed rows, multiple blocks,
 	// and full/partial block boundaries in this backup/restore fixture.
@@ -597,7 +598,7 @@ func TestBackupData3(t *testing.T) {
 	db.BindSchema(schema)
 
 	totalRows := 20
-	bat := catalog.MockBatch(schema, int(totalRows))
+	bat := testutils.MockSchemaBatch(schema, int(totalRows))
 	defer bat.Close()
 	db.CreateRelAndAppend2(bat, true)
 	t.Log(db.Catalog.SimplePPString(common.PPL1))
@@ -694,7 +695,7 @@ func TestBackupRestoreGlobalCheckpointWithFreshWAL(t *testing.T) {
 		sourceRows    = 20
 		historyWindow = 24 * time.Hour
 	)
-	data := catalog.MockBatch(schema, sourceRows+1)
+	data := testutils.MockSchemaBatch(schema, sourceRows+1)
 	defer data.Close()
 	dstFs, err := fileservice.NewFileService(ctx, fileservice.Config{
 		Name: defines.LocalFileServiceName, Backend: "DISK", DataDir: t.TempDir(),
@@ -743,7 +744,7 @@ func TestBackupRestoreGlobalCheckpointWithFreshWAL(t *testing.T) {
 				} else {
 					rel = source.GetRelationWithTxn(txn)
 				}
-				rows := data.CloneWindow(offset, 5)
+				rows := data.CloneWindow(offset, 5, common.DefaultAllocator)
 				defer rows.Close()
 				require.NoError(t, rel.Append(ctx, rows))
 				require.NoError(t, txn.Commit(ctx))
@@ -872,7 +873,7 @@ func TestBackupRestoreGlobalCheckpointWithFreshWAL(t *testing.T) {
 			}
 		}()
 		require.NoError(t, rel.DeleteByFilter(ctx, handle.NewEQFilter(data.Vecs[0].GetValue(0))))
-		row := data.CloneWindow(sourceRows, 1)
+		row := data.CloneWindow(sourceRows, 1, common.DefaultAllocator)
 		defer row.Close()
 		require.NoError(t, rel.Append(ctx, row))
 		require.NoError(t, txn.Commit(ctx))
@@ -937,7 +938,7 @@ func TestBackupData4(t *testing.T) {
 	db.BindSchema(schema)
 
 	totalRows := 20
-	bat := catalog.MockBatch(schema, int(totalRows))
+	bat := testutils.MockSchemaBatch(schema, int(totalRows))
 	defer bat.Close()
 	db.CreateRelAndAppend2(bat, true)
 	t.Log(db.Catalog.SimplePPString(common.PPL1))
@@ -1020,7 +1021,7 @@ func TestBackupData5(t *testing.T) {
 	}
 
 	totalRows := uint64(schema.Extra.BlockMaxRows * 30)
-	bat := catalog.MockBatch(schema, int(totalRows))
+	bat := testutils.MockSchemaBatch(schema, int(totalRows))
 	defer bat.Close()
 	// Eight competing appends keep all 300 typed rows, multiple blocks,
 	// and full/partial block boundaries in this backup/restore fixture.

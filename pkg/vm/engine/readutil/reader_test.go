@@ -730,6 +730,15 @@ func TestReaderSetIndexParamSupportsOrderedLimit(t *testing.T) {
 	require.Equal(t, int32(1), r.orderByLimit.ColPos)
 	require.Equal(t, uint64(8), r.orderByLimit.Limit)
 	require.Nil(t, r.orderByLimit.NumVec)
+
+	r.filterState.expr = plan2.MakePlan2BoolConstExprWithType(true)
+	r.SetIndexParam(param)
+	require.Nil(t, r.orderByLimit, "a declined storage predicate must see all rows")
+
+	r.filterState.expr = nil
+	r.filterState.hasBF = true
+	r.SetIndexParam(param)
+	require.Nil(t, r.orderByLimit, "membership still requires exact qualification")
 }
 
 func TestReaderSetIndexParamIgnoresUnevaluatedLimit(t *testing.T) {

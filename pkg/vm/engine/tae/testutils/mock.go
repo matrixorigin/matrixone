@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package containers
+package testutils
 
 import (
 	"fmt"
@@ -21,30 +21,32 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 type MockDataProvider struct {
-	providers map[int]Vector
+	providers map[int]containers.Vector
 }
 
 func NewMockDataProvider() *MockDataProvider {
 	return &MockDataProvider{
-		providers: make(map[int]Vector),
+		providers: make(map[int]containers.Vector),
 	}
 }
 
 func (p *MockDataProvider) Reset() {
-	p.providers = make(map[int]Vector)
+	p.providers = make(map[int]containers.Vector)
 }
 
-func (p *MockDataProvider) AddColumnProvider(colIdx int, provider Vector) {
+func (p *MockDataProvider) AddColumnProvider(colIdx int, provider containers.Vector) {
 	p.providers[colIdx] = provider
 }
 
-func (p *MockDataProvider) GetColumnProvider(colIdx int) Vector {
+func (p *MockDataProvider) GetColumnProvider(colIdx int) containers.Vector {
 	if p == nil {
 		return nil
 	}
@@ -52,7 +54,7 @@ func (p *MockDataProvider) GetColumnProvider(colIdx int) Vector {
 }
 
 func appendMockFloats[T ~float32 | ~float64](
-	vec Vector,
+	vec containers.Vector,
 	rows int,
 	unique bool,
 	next func() T,
@@ -82,15 +84,18 @@ func appendMockFloats[T ~float32 | ~float64](
 	}
 }
 
-func MockVector(t types.Type, rows int, unique bool, provider Vector) (vec Vector) {
-	vec = MakeVector(t, common.DefaultAllocator)
+func MockVector(t types.Type, rows int, unique bool, provider containers.Vector) (vec containers.Vector) {
+	vec = containers.MakeVector(t, common.DefaultAllocator)
 	if provider != nil {
-		if err := extendVector(vec, provider); err != nil {
-			panic(err)
+		if n := provider.Length(); n > 0 {
+			if err := vec.UnionBatch(provider, 0, n, nil, vec.MPool()); err != nil {
+				panic(err)
+			}
 		}
 		return
 	}
 
+	// typeswitch:partial default mocks the other fixed-size types and panics on varlen types
 	switch t.Oid {
 	case types.T_bool:
 		for i := 0; i < rows; i++ {
@@ -302,8 +307,9 @@ func MockVector(t types.Type, rows int, unique bool, provider Vector) (vec Vecto
 	return
 }
 
-func MockVector2(typ types.Type, rows int, offset int) Vector {
-	vec := MakeVector(typ, common.DefaultAllocator)
+func MockVector2(typ types.Type, rows int, offset int) containers.Vector {
+	vec := containers.MakeVector(typ, common.DefaultAllocator)
+	// typeswitch:partial default mocks the other fixed-size types and panics on varlen types
 	switch typ.Oid {
 	case types.T_bool:
 		for i := 0; i < rows; i++ {
@@ -413,32 +419,43 @@ func MockVector2(typ types.Type, rows int, offset int) Vector {
 	return vec
 }
 
-func MockBatchWithAttrs(vecTypes []types.Type, attrs []string, rows int, uniqueIdx int, provider *MockDataProvider) (bat *Batch) {
-	bat = MockNullableBatch(vecTypes, rows, uniqueIdx, provider)
-	bat.Attrs = attrs
-	return
-}
-
-func MockNullableBatch(vecTypes []types.Type, rows int, uniqueIdx int, provider *MockDataProvider) (bat *Batch) {
-	bat = NewEmptyBatch()
+func MockBatch(vecTypes []types.Type, rows int, uniqueIdx int, provider *MockDataProvider) (bat *batch.BatchWithDeletes) {
+	bat = batch.NewBatchWithDeletes(len(vecTypes))
 	for idx := range vecTypes {
-		attr := "mock_" + strconv.Itoa(idx)
-		unique := uniqueIdx == idx
-		vec := MockVector(vecTypes[idx], rows, unique, provider.GetColumnProvider(idx))
-		bat.AddVector(attr, vec)
+		bat.AddVector(MockVector(vecTypes[idx], rows, uniqueIdx == idx, provider.GetColumnProvider(idx)))
 	}
 	return bat
 }
 
-func MockBatch(vecTypes []types.Type, rows int, uniqueIdx int, provider *MockDataProvider) *Batch {
-	return MockNullableBatch(vecTypes, rows, uniqueIdx, provider)
-}
-
-func MockBatchWithAttrsAndOffset(vecTypes []types.Type, attrs []string, rows int, offset int) (bat *Batch) {
-	bat = NewEmptyBatch()
+func MockBatchWithOffset(vecTypes []types.Type, rows int, offset int) (bat *batch.BatchWithDeletes) {
+	bat = batch.NewBatchWithDeletes(len(vecTypes))
 	for idx := range vecTypes {
-		vec := MockVector2(vecTypes[idx], rows, offset)
-		bat.AddVector(attrs[idx], vec)
+		bat.AddVector(MockVector2(vecTypes[idx], rows, offset))
 	}
 	return bat
+}
+
+// fakePrimaryKeyColName is pkg/catalog's FakePrimaryKeyColName. pkg/catalog
+// itself cannot be imported here: it depends on packages whose tests use this
+// one.
+const fakePrimaryKeyColName = "__mo_fake_pk_col"
+
+// MockSchema is the part of *catalog.Schema that MockSchemaBatch needs.
+type MockSchema interface {
+	Types() []types.Type
+	HasSortKey() bool
+	GetSingleSortKeyIdx() int
+	GetColIdx(attr string) int
+}
+
+// MockSchemaBatch returns rows mock rows of schema, unique in the sort key or,
+// without one, in the fake primary key.
+func MockSchemaBatch(schema MockSchema, rows int) *batch.BatchWithDeletes {
+	var uniqueIdx int
+	if schema.HasSortKey() {
+		uniqueIdx = schema.GetSingleSortKeyIdx()
+	} else if uniqueIdx = schema.GetColIdx(fakePrimaryKeyColName); uniqueIdx < 0 {
+		panic("schema has neither a sort key nor a fake primary key")
+	}
+	return MockBatch(schema.Types(), rows, uniqueIdx, nil)
 }

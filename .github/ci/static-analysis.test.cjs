@@ -346,3 +346,38 @@ if [ "\${BAD_ARCHIVE:-0}" = 1 ]; then echo corrupt > "$3"; else cp "$INSTALL_FIX
   assert.notEqual(failure.result.status, 0);
   assert.equal(failure.commands.length, 2, 'a failed source tool must stop the installer');
 });
+
+test('SCA warmer bundles the selected recipe when the runner sets GOBIN', t => {
+  const dir = temporary(t), gopath = path.join(dir, 'go'), bin = path.join(gopath, 'bin');
+  const tools = ['golangci-lint', 'molint', 'license-eye'];
+  fs.mkdirSync(bin, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'go.mod'), 'module example.org/tools\n\ngo 1.23\n');
+  for (const tool of tools) {
+    fs.mkdirSync(path.join(dir, tool));
+    fs.writeFileSync(path.join(dir, tool, 'main.go'), `package main\nimport "fmt"\nfunc main() { fmt.Println("${tool}") }\n`);
+    fs.writeFileSync(path.join(bin, tool), '#!/bin/sh\necho prior\n', { mode: 0o755 });
+  }
+  // The release recipe sets an explicit destination only for golangci-lint.
+  fs.writeFileSync(path.join(dir, 'Makefile'), 'install-static-check-tools:\n' +
+    '\tGOBIN="$(shell go env GOPATH)/bin" go install ./golangci-lint\n' +
+    '\tgo install ./molint ./license-eye\n');
+  const workflow = fs.readFileSync(path.join(__dirname, '../workflows/sca-go-module-cache.yaml'), 'utf8');
+  const gobin = path.join(dir, 'runner-bin');
+  const bundle = path.join(dir, '.sca-static-check-tools');
+  function runStep(name) {
+    const step = workflow.split(`name: ${name}\n`)[1].split('\n      - ')[0];
+    const script = step.split('run: |\n')[1];
+    execFileSync('bash', ['-euc', script], { cwd: dir, env: { ...process.env, GOPATH: gopath, GOBIN: gobin,
+      GOWORK: 'off', GOPROXY: 'off', GOTOOLCHAIN: 'local', RUNNER_TEMP: dir } });
+  }
+  runStep('Install static-check tools');
+  runStep('Verify static-check tools');
+  const output = file => execFileSync(file, { encoding: 'utf8' }).trim();
+  for (const tool of tools) {
+    assert.equal(output(path.join(bundle, tool)), tool);
+    assert.equal(output(path.join(bin, tool)), 'prior');
+  }
+  assert.ok(!fs.existsSync(gobin));
+  fs.writeFileSync(path.join(bundle, 'molint'), '#!/bin/sh\nexit 7\n');
+  assert.throws(() => runStep('Verify static-check tools'), { status: 7 });
+});

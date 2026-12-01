@@ -799,14 +799,17 @@ type OptimizerHints struct {
 }
 
 type CTERef struct {
-	isRecursive    bool
-	ast            *tree.CTE
-	maskedCTEs     map[string]bool
-	snapshot       *Snapshot
-	declarationCtx *BindContext
-	occurrences    []cteOccurrence
-	hasNestedRef   bool
-	hasNestedUse   bool
+	// The declaration flag survives classification of a nonrecursive member.
+	declaredRecursive bool
+	isRecursive       bool
+	ast               *tree.CTE
+	blockByName       map[string]*CTERef
+	position          int
+	snapshot          *Snapshot
+	declarationCtx    *BindContext
+	occurrences       []cteOccurrence
+	hasNestedRef      bool
+	hasNestedUse      bool
 }
 
 type cteOccurrence struct {
@@ -827,12 +830,13 @@ type CteBindState struct {
 }
 
 func (state CteBindState) masked(name string) bool {
-	if state.cte == nil {
-		return false
-	} else {
-		_, ok := state.cte.maskedCTEs[name]
-		return ok
+	if ref := state.cte; ref != nil {
+		// Only later declarations from the active member's own WITH block
+		// mask this name, even while binding a nested block.
+		peer := ref.blockByName[name]
+		return peer != nil && peer.position > ref.position
 	}
+	return false
 }
 
 const (

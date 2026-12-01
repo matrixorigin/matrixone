@@ -21,6 +21,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -233,7 +234,7 @@ type TxnStore interface {
 
 	BatchDedup(dbId, id uint64, pk containers.Vector) error
 
-	Append(ctx context.Context, dbId, id uint64, data *containers.Batch) error
+	Append(ctx context.Context, dbId, id uint64, data *batch.BatchWithDeletes) error
 	AddDataFiles(ctx context.Context, dbId, id uint64, stats containers.Vector) error
 
 	RangeDelete(
@@ -288,7 +289,7 @@ type TxnStore interface {
 		visitTable func(tbl any),
 		rotateTable func(aid uint32, dbName, tblName string, dbid, tid uint64, pkSeqnum uint16),
 		visitObject func(obj any),
-		visitAppend func(bat any, isTombstone bool))
+		visitAppend func(bat, schema any, isTombstone bool))
 	IsHeartbeat() bool
 	UpdateObjectStats(*common.ID, *objectio.ObjectStats, bool) error
 	FillInWorkspaceDeletes(id *common.ID, deletes **nulls.Nulls, deleteStartOffset uint64) error

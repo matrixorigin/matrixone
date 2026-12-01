@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -82,7 +83,7 @@ func TestFreeBatches_WithBatches(t *testing.T) {
 	require.NoError(t, err)
 
 	typs := []types.Type{types.T_int32.ToType()}
-	bat := containers.MockBatch(typs, 10, 0, nil)
+	bat := testutils.MockBatch(typs, 10, 0, nil)
 	cnBat := containers.ToCNBatch(bat)
 
 	// MockBatch allocates from its default pool.
@@ -228,7 +229,7 @@ func TestSinkPool_SubmitSuccess(t *testing.T) {
 	r := &pipelineResult{ctx: ctx, cancel: cancel}
 
 	typs := []types.Type{types.T_int32.ToType()}
-	bat := containers.MockBatch(typs, 10, 0, nil)
+	bat := testutils.MockBatch(typs, 10, 0, nil)
 	cnBat := containers.ToCNBatch(bat)
 
 	err = pool.Submit(&poolSinkJob{
@@ -260,7 +261,7 @@ func TestSinkPool_SubmitMultipleJobs(t *testing.T) {
 	typs := []types.Type{types.T_int32.ToType()}
 
 	for i := 0; i < numJobs; i++ {
-		bat := containers.MockBatch(typs, 10, 0, nil)
+		bat := testutils.MockBatch(typs, 10, 0, nil)
 		cnBat := containers.ToCNBatch(bat)
 
 		err = pool.Submit(&poolSinkJob{
@@ -290,7 +291,7 @@ func TestSinkPool_SubmitSinkError(t *testing.T) {
 	r := &pipelineResult{ctx: ctx, cancel: cancel}
 
 	typs := []types.Type{types.T_int32.ToType()}
-	bat := containers.MockBatch(typs, 10, 0, nil)
+	bat := testutils.MockBatch(typs, 10, 0, nil)
 	cnBat := containers.ToCNBatch(bat)
 
 	sinkErr := fmt.Errorf("sink failure")
@@ -319,7 +320,7 @@ func TestSinkPool_SubmitSyncError(t *testing.T) {
 	r := &pipelineResult{ctx: ctx, cancel: cancel}
 
 	typs := []types.Type{types.T_int32.ToType()}
-	bat := containers.MockBatch(typs, 10, 0, nil)
+	bat := testutils.MockBatch(typs, 10, 0, nil)
 	cnBat := containers.ToCNBatch(bat)
 
 	syncErr := fmt.Errorf("sync failure")
@@ -357,7 +358,7 @@ func TestSinkPool_SubmitAfterError(t *testing.T) {
 	r.setError(fmt.Errorf("pre-existing error"))
 
 	typs := []types.Type{types.T_int32.ToType()}
-	bat := containers.MockBatch(typs, 10, 0, nil)
+	bat := testutils.MockBatch(typs, 10, 0, nil)
 	cnBat := containers.ToCNBatch(bat)
 
 	err = pool.Submit(&poolSinkJob{
@@ -386,7 +387,7 @@ func TestSinkPool_SubmitContextCancelled(t *testing.T) {
 
 	typs := []types.Type{types.T_int32.ToType()}
 
-	bat := containers.MockBatch(typs, 10, 0, nil)
+	bat := testutils.MockBatch(typs, 10, 0, nil)
 	cnBat := containers.ToCNBatch(bat)
 
 	err = pool.Submit(&poolSinkJob{
@@ -421,7 +422,7 @@ func TestSinkPool_WorkerSkipsOnError(t *testing.T) {
 			wantErr := fmt.Errorf("sink failure")
 			first := &mockFileSinker{sinkErr: wantErr}
 			makeBatch := func() *batch.Batch {
-				return containers.ToCNBatch(containers.MockBatch([]types.Type{types.T_int32.ToType()}, 1, 0, nil))
+				return containers.ToCNBatch(testutils.MockBatch([]types.Type{types.T_int32.ToType()}, 1, 0, nil))
 			}
 			require.NoError(t, pool.Submit(&poolSinkJob{
 				data: []*batch.Batch{makeBatch()}, mp: mp, result: r,
@@ -494,7 +495,7 @@ func TestSinkPool_SyncWorkerSkipsOnError(t *testing.T) {
 	}
 
 	// Submit 2 jobs: first has sync error, second should be skipped in sync worker
-	bat1 := containers.MockBatch(typs, 10, 0, nil)
+	bat1 := testutils.MockBatch(typs, 10, 0, nil)
 	cnBat1 := containers.ToCNBatch(bat1)
 	err = pool.Submit(&poolSinkJob{
 		data:    []*batch.Batch{cnBat1},
@@ -506,7 +507,7 @@ func TestSinkPool_SyncWorkerSkipsOnError(t *testing.T) {
 	require.NoError(t, err)
 	<-syncStart
 
-	bat2 := containers.MockBatch(typs, 10, 0, nil)
+	bat2 := testutils.MockBatch(typs, 10, 0, nil)
 	cnBat2 := containers.ToCNBatch(bat2)
 	err = pool.Submit(&poolSinkJob{
 		data:    []*batch.Batch{cnBat2},
@@ -561,7 +562,7 @@ func TestSinkPool_ConcurrentSubmit(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for j := 0; j < jobsPerGoroutine; j++ {
-				bat := containers.MockBatch(typs, 5, 0, nil)
+				bat := testutils.MockBatch(typs, 5, 0, nil)
 				cnBat := containers.ToCNBatch(bat)
 				_ = pool.Submit(&poolSinkJob{
 					data:    []*batch.Batch{cnBat},
@@ -613,7 +614,7 @@ func TestSinker_WithPipelineFlush_NoSortKey(t *testing.T) {
 
 	// write enough data to trigger spill
 	for i := 0; i < 3; i++ {
-		bat := containers.MockBatch(typs, 8192, -1, nil)
+		bat := testutils.MockBatch(typs, 8192, -1, nil)
 		err = sinker.Write(context.Background(), containers.ToCNBatch(bat))
 		assert.NoError(t, err)
 	}
@@ -663,7 +664,7 @@ func TestSinker_WithPipelineFlush_WithSortKey(t *testing.T) {
 
 	// Write only 1 batch so we get exactly 1 persisted object
 	// (multiple persisted objects with merge sort is not yet implemented)
-	bat := containers.MockBatch(typs, 8192, 2, nil)
+	bat := testutils.MockBatch(typs, 8192, 2, nil)
 	err = sinker.Write(context.Background(), containers.ToCNBatch(bat))
 	assert.NoError(t, err)
 
@@ -711,7 +712,7 @@ func TestSinker_WithPipelineFlush_WithSortKeyGroupsBlocks(t *testing.T) {
 	)
 
 	for i := 0; i < 3; i++ {
-		bat := containers.MockBatch(typs, 8192, 2, nil)
+		bat := testutils.MockBatch(typs, 8192, 2, nil)
 		err = sinker.Write(context.Background(), containers.ToCNBatch(bat))
 		assert.NoError(t, err)
 	}
@@ -755,7 +756,7 @@ func TestSinker_WithPipelineFlush_Reset(t *testing.T) {
 
 	// first round
 	for i := 0; i < 2; i++ {
-		bat := containers.MockBatch(typs, 8192, -1, nil)
+		bat := testutils.MockBatch(typs, 8192, -1, nil)
 		err = sinker.Write(context.Background(), containers.ToCNBatch(bat))
 		assert.NoError(t, err)
 	}
@@ -776,7 +777,7 @@ func TestSinker_WithPipelineFlush_Reset(t *testing.T) {
 	require.Nil(t, sinker.pipe.result)
 
 	for i := 0; i < 2; i++ {
-		bat := containers.MockBatch(typs, 8192, -1, nil)
+		bat := testutils.MockBatch(typs, 8192, -1, nil)
 		err = sinker.Write(context.Background(), containers.ToCNBatch(bat))
 		assert.NoError(t, err)
 	}
@@ -817,7 +818,7 @@ func TestSinkPool_SubmitCloseRace(t *testing.T) {
 			go func() {
 				defer submitWg.Done()
 				for i := 0; i < 10; i++ {
-					bat := containers.MockBatch(typs, 5, 0, nil)
+					bat := testutils.MockBatch(typs, 5, 0, nil)
 					cnBat := containers.ToCNBatch(bat)
 					_ = pool.Submit(&poolSinkJob{
 						data:    []*batch.Batch{cnBat},
@@ -901,7 +902,7 @@ func TestSinkerPipelineContextReleasedAfterWrite(t *testing.T) {
 			parent, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			for i := 0; i < 2; i++ {
-				bat := containers.MockBatch(typs, 100, 2, nil)
+				bat := testutils.MockBatch(typs, 100, 2, nil)
 				require.NoError(t, sinker.Write(parent, containers.ToCNBatch(bat)))
 				bat.Close()
 				r := sinker.pipe.result

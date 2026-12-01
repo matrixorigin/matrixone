@@ -313,7 +313,7 @@ func TestReplay1(t *testing.T) {
 	c := tae2.Catalog
 	t.Log(c.SimplePPString(common.PPL1))
 
-	bat := catalog.MockBatch(schema, 10000)
+	bat := testutils.MockSchemaBatch(schema, 10000)
 	defer bat.Close()
 	txn, _ = tae2.StartTxn(nil)
 	e, err = txn.GetDatabase("db")
@@ -394,7 +394,7 @@ func TestReplay2(t *testing.T) {
 	schema := catalog.MockSchema(2, 1)
 	schema.Extra.BlockMaxRows = 1000
 	schema.Extra.ObjectMaxBlocks = 2
-	bat := catalog.MockBatch(schema, 10000)
+	bat := testutils.MockSchemaBatch(schema, 10000)
 	defer bat.Close()
 	bats := bat.Split(2)
 
@@ -506,7 +506,7 @@ func TestReplay3(t *testing.T) {
 	schema.Extra.BlockMaxRows = 1000
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 	defer bat.Close()
 	v := bat.Vecs[schema.GetSingleSortKeyIdx()].GetValue(0)
 	filter := handle.NewEQFilter(v)
@@ -580,7 +580,7 @@ func TestReplayTableRows(t *testing.T) {
 	schema := catalog.MockSchema(2, 1)
 	schema.Extra.BlockMaxRows = 1000
 	schema.Extra.ObjectMaxBlocks = 2
-	bat := catalog.MockBatch(schema, 4800)
+	bat := testutils.MockSchemaBatch(schema, 4800)
 	defer bat.Close()
 	bats := bat.Split(3)
 	rows := uint64(0)
@@ -675,7 +675,7 @@ func TestReplay4(t *testing.T) {
 	schema := catalog.MockSchemaAll(18, 16)
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows*uint32(schema.Extra.ObjectMaxBlocks+1)+1))
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows*uint32(schema.Extra.ObjectMaxBlocks+1)+1))
 	defer bat.Close()
 	bats := bat.Split(4)
 
@@ -738,7 +738,7 @@ func TestReplay5(t *testing.T) {
 	schema := catalog.MockSchemaAll(18, 16)
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows*uint32(schema.Extra.ObjectMaxBlocks+1)+1))
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows*uint32(schema.Extra.ObjectMaxBlocks+1)+1))
 	defer bat.Close()
 	bats := bat.Split(8)
 
@@ -867,7 +867,7 @@ func TestReplay6(t *testing.T) {
 	schema := catalog.MockSchemaAll(18, 15)
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows*10-1))
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows*10-1))
 	defer bat.Close()
 	bats := bat.Split(4)
 
@@ -933,7 +933,7 @@ func TestReplay7(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 5
 
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows*15+1))
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows*15+1))
 	defer bat.Close()
 	testutil.CreateRelationAndAppend2(t, 0, tae, testutil.DefaultTestDB, schema, bat, true)
 	testutil.CompactBlocks(t, 0, tae, testutil.DefaultTestDB, schema, false)
@@ -973,7 +973,7 @@ func TestReplay8(t *testing.T) {
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
 
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows*3+1))
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows*3+1))
 	defer bat.Close()
 	bats := bat.Split(4)
 
@@ -986,7 +986,7 @@ func TestReplay8(t *testing.T) {
 	assert.NoError(t, txn.Commit(context.Background()))
 
 	txn, rel = tae.GetRelation()
-	window := bat.CloneWindow(2, 1)
+	window := bat.CloneWindow(2, 1, common.DefaultAllocator)
 	defer window.Close()
 	err = rel.Append(context.Background(), window)
 	assert.NoError(t, err)
@@ -1126,7 +1126,7 @@ func TestReplay9(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows*3+2))
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows*3+2))
 	defer bat.Close()
 	bats := bat.Split(4)
 
@@ -1240,7 +1240,7 @@ func TestReplay10(t *testing.T) {
 		Expr: nil,
 	})
 
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows))
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows))
 	defer bat.Close()
 	testutil.CreateRelationAndAppend2(t, 0, tae, testutil.DefaultTestDB, schema, bat, true)
 	time.Sleep(time.Millisecond * 100)

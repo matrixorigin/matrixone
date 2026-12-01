@@ -205,9 +205,9 @@ func TestReadBlockBySearchAndTopNReusesFilterColumns(t *testing.T) {
 		[]*vector.Vector{pk, payloadOut},
 		1,
 		types.T_array_float32.ToType(),
-		func(filters []vector.Vector, out *bitmap.Bitmap) error {
+		func(filters []*vector.Vector, out *bitmap.Bitmap) error {
 			require.Len(t, filters, 1)
-			require.Equal(t, []int64{0, 1, 2, 3, 4, 5}, vector.MustFixedColWithTypeCheck[int64](&filters[0]))
+			require.Equal(t, []int64{0, 1, 2, 3, 4, 5}, vector.MustFixedColWithTypeCheck[int64](filters[0]))
 			setRows(out, []int64{0, 2, 4})
 			return nil
 		},
@@ -248,7 +248,7 @@ func TestReadBlockBySearchAndTopNEmptyFilterSkipsVector(t *testing.T) {
 		[]*vector.Vector{out},
 		1,
 		types.T_array_float32.ToType(),
-		func([]vector.Vector, *bitmap.Bitmap) error { return nil },
+		func([]*vector.Vector, *bitmap.Bitmap) error { return nil },
 		newTopNTestOp(2),
 		fs,
 		location,
@@ -280,7 +280,7 @@ func TestReadBlockBySearchAndTopNLegacyVector(t *testing.T) {
 		[]*vector.Vector{pk},
 		1,
 		types.T_array_float32.ToType(),
-		func(_ []vector.Vector, out *bitmap.Bitmap) error { setRows(out, []int64{0, 1, 3}); return nil },
+		func(_ []*vector.Vector, out *bitmap.Bitmap) error { setRows(out, []int64{0, 1, 3}); return nil },
 		newTopNTestOp(2),
 		storage,
 		location,
@@ -314,7 +314,7 @@ func TestReadBlockBySearchAndTopNSelectionCallback(t *testing.T) {
 		[]*vector.Vector{out},
 		1,
 		types.T_array_float32.ToType(),
-		func(_ []vector.Vector, rows *bitmap.Bitmap) error {
+		func(_ []*vector.Vector, rows *bitmap.Bitmap) error {
 			require.Equal(t, int64(4), rows.Len())
 			require.True(t, rows.IsEmpty())
 			rows.Add(1)
@@ -339,7 +339,7 @@ func TestReadBlockBySearchAndTopNValidatesContract(t *testing.T) {
 		outputDestinations []*vector.Vector
 		topColumn          uint16
 		topType            types.Type
-		selectRows         func([]vector.Vector, *bitmap.Bitmap) error
+		selectRows         func([]*vector.Vector, *bitmap.Bitmap) error
 		topReader          *IndexReaderTopOp
 		mp                 *mpool.MPool
 	}
@@ -356,7 +356,7 @@ func TestReadBlockBySearchAndTopNValidatesContract(t *testing.T) {
 			outputDestinations: []*vector.Vector{out},
 			topColumn:          1,
 			topType:            types.T_array_float32.ToType(),
-			selectRows:         func([]vector.Vector, *bitmap.Bitmap) error { return nil },
+			selectRows:         func([]*vector.Vector, *bitmap.Bitmap) error { return nil },
 			topReader:          newTopNTestOp(1),
 			mp:                 mp,
 		}

@@ -37,7 +37,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 )
 
@@ -660,7 +659,7 @@ func (s *Schema) Marshal() (buf []byte, err error) {
 }
 
 // readReplayColumn copies a catalog row before the scanner releases its block.
-func (s *Schema) readReplayColumn(bat *containers.Batch, row int) error {
+func (s *Schema) readReplayColumn(bat replayBatch, row int) error {
 	def := new(ColDef)
 	def.Name = replayString(bat, pkgcatalog.SystemColAttr_Name, row)
 	if err := types.Decode(replayBytes(bat, pkgcatalog.SystemColAttr_Type, row), &def.Type); err != nil {

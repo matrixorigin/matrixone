@@ -24,6 +24,7 @@ import (
 
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -34,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"github.com/panjf2000/ants/v2"
 	"github.com/stretchr/testify/assert"
@@ -203,7 +205,7 @@ func (c *APP1Client) GetGoodRepetory(goodId uint64) (id *common.ID, offset uint3
 	for blockIt.Next() {
 		blk := blockIt.GetObject()
 		for j := 0; j < blk.BlkCnt(); j++ {
-			var view *containers.Batch
+			var view *batch.BatchWithDeletes
 			err = blk.HybridScan(context.Background(), &view, uint16(j), []int{repertory.ColDefs[1].Idx}, common.DefaultAllocator)
 			if err != nil {
 				return
@@ -293,7 +295,7 @@ func MockWarehouses(dbName string, num uint8, txn txnif.AsyncTxn) (err error) {
 			return
 		}
 	}
-	bat := catalog.MockBatch(wareHouse, int(num))
+	bat := testutils.MockSchemaBatch(wareHouse, int(num))
 	defer bat.Close()
 	err = rel.Append(context.Background(), bat)
 	return
@@ -364,7 +366,7 @@ func (app1 *APP1) Init(factor int) {
 	if err != nil {
 		panic(err)
 	}
-	balanceData := catalog.MockBatch(balance, int(conf.Users))
+	balanceData := testutils.MockSchemaBatch(balance, int(conf.Users))
 	defer balanceData.Close()
 	if err = balanceRel.Append(context.Background(), balanceData); err != nil {
 		panic(err)
@@ -374,9 +376,9 @@ func (app1 *APP1) Init(factor int) {
 	if err != nil {
 		panic(err)
 	}
-	provider := containers.NewMockDataProvider()
+	provider := testutils.NewMockDataProvider()
 	provider.AddColumnProvider(4, balanceData.Vecs[0])
-	userData := containers.MockBatchWithAttrs(user.Types(), user.Attrs(), conf.Users, user.GetSingleSortKeyIdx(), provider)
+	userData := testutils.MockBatch(user.Types(), conf.Users, user.GetSingleSortKeyIdx(), provider)
 	defer userData.Close()
 
 	for i := 0; i < conf.Users; i++ {
@@ -402,7 +404,7 @@ func (app1 *APP1) Init(factor int) {
 	}
 	provider.Reset()
 	provider.AddColumnProvider(2, price)
-	goodsData := containers.MockBatchWithAttrs(goods.Types(), goods.Attrs(), conf.GoodKinds, goods.GetSingleSortKeyIdx(), provider)
+	goodsData := testutils.MockBatch(goods.Types(), conf.GoodKinds, goods.GetSingleSortKeyIdx(), provider)
 	defer goodsData.Close()
 	if err = goodsRel.Append(context.Background(), goodsData); err != nil {
 		panic(err)
@@ -424,7 +426,7 @@ func (app1 *APP1) Init(factor int) {
 	provider.Reset()
 	provider.AddColumnProvider(1, goodIds)
 	provider.AddColumnProvider(2, count)
-	repertoryData := containers.MockBatchWithAttrs(repertory.Types(), repertory.Attrs(), int(conf.GoodKinds), repertory.GetSingleSortKeyIdx(), provider)
+	repertoryData := testutils.MockBatch(repertory.Types(), int(conf.GoodKinds), repertory.GetSingleSortKeyIdx(), provider)
 	defer repertoryData.Close()
 	repertoryRel, err := db.GetRelationByName(repertory.Name)
 	if err != nil {
@@ -496,7 +498,7 @@ func TestWarehouse(t *testing.T) {
 		rel, err := GetWarehouseRelation("test", txn)
 		assert.Nil(t, err)
 		blk := testutil.GetOneObject(rel)
-		var view *containers.Batch
+		var view *batch.BatchWithDeletes
 		blk.Scan(ctx, &view, 0, []int{1}, common.DefaultAllocator)
 		t.Log(view.Vecs[0].String())
 		defer view.Close()
@@ -514,7 +516,7 @@ func TestTxn7(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
 
-	bat := catalog.MockBatch(schema, 20)
+	bat := testutils.MockSchemaBatch(schema, 20)
 	defer bat.Close()
 
 	txn, _ := tae.StartTxn(nil)
@@ -551,7 +553,7 @@ func TestTxn8(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
 
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows*10))
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows*10))
 	defer bat.Close()
 	bats := bat.Split(2)
 
@@ -599,7 +601,7 @@ func TestTxn9(t *testing.T) {
 	schema.Extra.BlockMaxRows = 20
 	schema.Extra.ObjectMaxBlocks = 4
 	expectRows := schema.Extra.BlockMaxRows * 5 / 2
-	bat := catalog.MockBatch(schema, int(expectRows))
+	bat := testutils.MockSchemaBatch(schema, int(expectRows))
 	defer bat.Close()
 	bats := bat.Split(5)
 

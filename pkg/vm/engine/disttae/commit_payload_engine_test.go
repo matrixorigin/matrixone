@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 	catalog2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/test/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -64,7 +65,7 @@ func TestCommitPayloadThroughEngine(t *testing.T) {
 	require.Equal(t, 1, disttae.IdleCommitPayloadsForTest(), "the DDL commit gave its buffer back")
 
 	// Several commits, each inserting fresh rows: one buffer serves them all.
-	rows := catalog2.MockBatch(schema, 40)
+	rows := testutils.MockSchemaBatch(schema, 40)
 	defer rows.Close()
 	allocated := int64(-1)
 	for i := 0; i < 4; i++ {
@@ -72,7 +73,7 @@ func TestCommitPayloadThroughEngine(t *testing.T) {
 		require.NoError(t, err)
 		window := rows.Window(i*10, 10)
 		cnBat := containers.ToCNBatch(window)
-		require.NoError(t, testutil.WriteToRelation(ctx, txn, relation, cnBat, window.Attrs, false, true))
+		require.NoError(t, testutil.WriteToRelation(ctx, txn, relation, cnBat, schema.Attrs(), false, true))
 		require.NoError(t, txn.Commit(ctx))
 		require.False(t, disttae.HoldsCommitPayloadForTest(txn.GetWorkspace().(*disttae.Transaction)))
 		require.Equal(t, 1, disttae.IdleCommitPayloadsForTest())
@@ -91,10 +92,10 @@ func TestCommitPayloadThroughEngine(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			_, relation, txn, err := disttaeEngine.GetTable(ctx, "payload_db", schema.Name)
 			require.NoError(t, err)
-			extra := catalog2.MockBatch(schema, 50)
+			extra := testutils.MockSchemaBatch(schema, 50)
 			defer extra.Close()
 			window := extra.Window(45, 5)
-			require.NoError(t, testutil.WriteToRelation(ctx, txn, relation, containers.ToCNBatch(window), window.Attrs, false, true))
+			require.NoError(t, testutil.WriteToRelation(ctx, txn, relation, containers.ToCNBatch(window), schema.Attrs(), false, true))
 			ws := txn.GetWorkspace().(*disttae.Transaction)
 			reqs, err := ws.Commit(ctx)
 			require.NoError(t, err)
