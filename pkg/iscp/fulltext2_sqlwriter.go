@@ -339,8 +339,18 @@ func (w *Fulltext2SqlWriter) rowText(ctx context.Context, row []any) (string, er
 	jsonValue := fulltext2.IsJSONValueParser(w.cfg.Parser)
 	var b strings.Builder
 	for i, pos := range w.textPos {
-		if row[pos] == nil {
+		value := row[pos]
+		if value == nil {
 			continue
+		}
+		columnType := types.T(w.textTypes[i])
+		if columnType == types.T_datalink {
+			// Like CREATE, pass the resolved file content to the parser.
+			content, err := w.datalinkText(ctx, ftRowText(value))
+			if err != nil {
+				return "", err
+			}
+			value = content
 		}
 		if isJSON {
 			// json_value keeps each value as a separable '\n'-joined whole token (matched
@@ -348,15 +358,15 @@ func (w *Fulltext2SqlWriter) rowText(ctx context.Context, row []any) (string, er
 			var ft []byte
 			var err error
 			if jsonValue {
-				ft, err = fulltext2.FlattenJSONValueColumn(row[pos])
+				ft, err = fulltext2.FlattenJSONValueColumn(value)
 			} else {
-				ft, err = fulltext2.FlattenJSONColumn(row[pos])
+				ft, err = fulltext2.FlattenJSONColumn(value)
 			}
 			if err != nil {
 				// Old writers accepted partial-NULL rows before parsing
 				// JSON text. Skip the bad text and still emit the event so
 				// an upsert can replace its previous postings.
-				if types.T(w.textTypes[i]).IsMySQLString() &&
+				if columnType.IsMySQLString() &&
 					moerr.IsMoErrCode(err, moerr.ErrInvalidInput) &&
 					slices.ContainsFunc(w.textPos, func(pos int32) bool { return row[pos] == nil }) {
 					continue
@@ -372,17 +382,10 @@ func (w *Fulltext2SqlWriter) rowText(ctx context.Context, row []any) (string, er
 		if b.Len() > 0 {
 			b.WriteByte('\n')
 		}
-		if types.T(w.textTypes[i]) == types.T_datalink {
-			// Resolve the datalink to its file CONTENT (parity with the sync build). Any
-			// resolution error is propagated so the CDC iteration retries (see datalinkText);
-			// with no resolver attached (unit tests) it indexes the URL string.
-			dt, err := w.datalinkText(ctx, ftRowText(row[pos]))
-			if err != nil {
-				return "", err
-			}
-			b.Write(dt)
+		if data, ok := value.([]byte); ok {
+			b.Write(data)
 		} else {
-			b.WriteString(ftRowText(row[pos]))
+			b.WriteString(ftRowText(value))
 		}
 	}
 	return b.String(), nil

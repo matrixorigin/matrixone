@@ -249,7 +249,8 @@ func TestSQLFileAccessTenantStageCDC(t *testing.T) {
 				}
 			}
 		}
-		waitTail := func(table, index string, after int64) int64 {
+		waitTail := func(t *testing.T, table, index string, after int64) int64 {
+			t.Helper()
 			var storage string
 			var tail int64
 			poll(t, "CDC tail for "+table, func(ctx context.Context) (bool, error) {
@@ -266,6 +267,8 @@ func TestSQLFileAccessTenantStageCDC(t *testing.T) {
 		mustExec(t, tenant, "use "+dbName)
 		mustExec(t, tenant, fmt.Sprintf("create stage sql_file_access_local_stage URL='file://%s'", dir))
 		remoteObjects := map[string][]byte{"/bucket/content.txt": []byte("matrixone stage content")}
+		remoteObjects["/bucket/build.json"] = []byte(`{"term":"buildleaf"}`)
+		remoteObjects["/bucket/insert.json"] = []byte(`{"term":"insertleaf"}`)
 		for _, name := range []string{"mo.pdf", "chinese.pdf", "file-sample_100kB.docx"} {
 			data, err := os.ReadFile(filepath.Join("..", "..", "test", "distributed", "resources", "fulltext", name))
 			require.NoError(t, err)
@@ -499,7 +502,7 @@ func TestSQLFileAccessTenantStageCDC(t *testing.T) {
 
 		// Do not warm a possibly empty search snapshot while waiting for CDC.
 		// Readiness belongs to the durable tail; MATCH remains the content oracle.
-		waitTail("documents", "ftidx", -1)
+		waitTail(t, "documents", "ftidx", -1)
 		matchCtx, stopMatch := context.WithTimeout(t.Context(), 30*time.Second)
 		defer stopMatch()
 
@@ -515,12 +518,32 @@ func TestSQLFileAccessTenantStageCDC(t *testing.T) {
 		// wait on its durable tail before its first MATCH can cache a snapshot.
 		mustExec(t, tenant, "create table mutation_documents (id bigint primary key, fpath datalink, fulltext2 mutation_ftidx(fpath))")
 		mustExec(t, tenant, "insert into mutation_documents values (4, 'stage://sql_file_access_stage/mo.pdf')")
-		beforeTail := waitTail("mutation_documents", "mutation_ftidx", -1)
+		beforeTail := waitTail(t, "mutation_documents", "mutation_ftidx", -1)
 		mustExec(t, tenant, "update mutation_documents set fpath='stage://sql_file_access_stage/file-sample_100kB.docx' where id=4")
-		waitTail("mutation_documents", "mutation_ftidx", beforeTail)
+		waitTail(t, "mutation_documents", "mutation_ftidx", beforeTail)
 		require.NoError(t, tenant.QueryRow("select id from mutation_documents where match(fpath) against('Nulla facilisi' in natural language mode)").Scan(&documentID))
 		require.Equal(t, int64(4), documentID)
 		require.ErrorIs(t, tenant.QueryRow("select id from mutation_documents where match(fpath) against('matrixone')").Scan(&documentID), sql.ErrNoRows)
+
+		for _, parser := range []string{fulltext2.ParserJSON, fulltext2.ParserJSONValue} {
+			t.Run("DATALINK with NULL sibling "+parser, func(t *testing.T) {
+				table := "dl_" + parser
+				mustExec(t, tenant, "create table "+table+" (id bigint primary key, fpath datalink, sibling text)")
+				mustExec(t, tenant, "insert into "+table+" values (1, 'stage://sql_file_access_stage/build.json', NULL)")
+				mustExec(t, tenant, "create fulltext2 index ftidx on "+table+"(fpath,sibling) with parser "+parser)
+				mustExec(t, tenant, "insert into "+table+" values (2, 'stage://sql_file_access_stage/insert.json', NULL)")
+				waitTail(t, table, "ftidx", -1)
+
+				// Distinct terms prove both the CREATE snapshot and CDC indexed
+				// file content, with the first MATCH after the tail is durable.
+				match := "select id from " + table + " where match(fpath,sibling) against(? in boolean mode)"
+				var id int64
+				require.NoError(t, tenant.QueryRow(match, "buildleaf").Scan(&id))
+				require.Equal(t, int64(1), id)
+				require.NoError(t, tenant.QueryRow(match, "insertleaf").Scan(&id))
+				require.Equal(t, int64(2), id)
+			})
+		}
 
 		// Exercise the server-owned spill-file path with a non-empty CREATE and a
 		// later compaction. Owned artifacts are persisted as binary parameters
@@ -536,7 +559,7 @@ func TestSQLFileAccessTenantStageCDC(t *testing.T) {
 		var store, meta string
 		require.NoError(t, tenant.QueryRow("select index_table_name from mo_catalog.mo_indexes where name = 'build_ftidx' and algo_table_type = 'ftv2_index' and table_id in (select rel_id from mo_catalog.mo_tables where reldatabase = database() and relname = 'build_documents') limit 1").Scan(&store))
 		require.NoError(t, tenant.QueryRow("select index_table_name from mo_catalog.mo_indexes where name = 'build_ftidx' and algo_table_type = 'ftv2_meta' and table_id in (select rel_id from mo_catalog.mo_tables where reldatabase = database() and relname = 'build_documents') limit 1").Scan(&meta))
-		waitTail("build_documents", "build_ftidx", -1)
+		waitTail(t, "build_documents", "build_ftidx", -1)
 		mustExec(t, tenant, fmt.Sprintf("select * from fulltext2_compact('%s', '%s', '%s', '1') as f", dbName, store, meta))
 		require.NoError(t, tenant.QueryRow("select id from build_documents where match(body) against('compaction')").Scan(&id))
 		require.Equal(t, int64(2), id)
