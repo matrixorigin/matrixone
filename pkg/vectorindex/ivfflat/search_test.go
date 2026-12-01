@@ -16,16 +16,17 @@ package ivfflat
 
 import (
 	"context"
-	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
@@ -87,11 +88,11 @@ func TestIvfflatSearchDoesNotAddRowPartitionFilterToEntriesSQL(t *testing.T) {
 }
 
 func TestIvfflatSearchDoesNotAddRowPartitionFilterToExactPkSQL(t *testing.T) {
-	oldRunSql := runSql
-	defer func() { runSql = oldRunSql }()
+	oldRunSql := runIvfExactSearch
+	defer func() { runIvfExactSearch = oldRunSql }()
 
 	var statement string
-	runSql = func(sqlproc *sqlexec.SqlProcess, sql string) (executor.Result, error) {
+	runIvfExactSearch = func(sqlproc *sqlexec.SqlProcess, sql string, _ []byte) (executor.Result, error) {
 		statement = sql
 		return executor.Result{}, nil
 	}
@@ -99,7 +100,6 @@ func TestIvfflatSearchDoesNotAddRowPartitionFilterToExactPkSQL(t *testing.T) {
 	m := mpool.MustNewZero()
 	proc := testutil.NewProcessWithMPool(t, "", m)
 	sqlproc := sqlexec.NewSqlProcess(proc)
-	sqlproc.ExactPkFilter = "1,2,3"
 	sqlproc.IndexReaderParam = &plan.IndexReaderParam{
 		PartitionCnCnt: 4,
 		PartitionCnIdx: 3,
@@ -115,12 +115,22 @@ func TestIvfflatSearchDoesNotAddRowPartitionFilterToExactPkSQL(t *testing.T) {
 	}
 	idx := &IvfflatSearchIndex[float32]{Version: 9}
 
-	_, _, err := idx.Search(sqlproc, idxcfg, tblcfg, []float32{0, 1, 2}, vectorindex.RuntimeConfig{Limit: 4}, 1)
+	_, _, err := idx.Search(sqlproc, idxcfg, tblcfg, []float32{0, 1, 2}, vectorindex.RuntimeConfig{Limit: 4, RuntimeFilterData: integerSearchKeys(t, m, 1, 2, 3)}, 1)
 	require.NoError(t, err)
-	require.Contains(t, statement, "`__mo_index_pri_col` IN (1,2,3)")
+	require.Contains(t, statement, defines.IvfExactPkInName+"(`__mo_index_pri_col`, ?)")
 	require.NotContains(t, statement, "crc32")
 	require.NotContains(t, statement, "mod(")
-	require.False(t, strings.Contains(statement, "ORDER BY vec_dist"), statement)
+	require.Contains(t, statement, "ORDER BY vec_dist LIMIT 4")
+}
+
+func integerSearchKeys(t *testing.T, mp *mpool.MPool, keys ...int64) *keycodec.KeyPayload {
+	t.Helper()
+	v := vector.NewVec(types.T_int64.ToType())
+	defer v.Free(mp)
+	require.NoError(t, vector.AppendFixedList(v, keys, nil, mp))
+	encoded, err := v.MarshalBinary()
+	require.NoError(t, err)
+	return testutil.RuntimeKeyPayload(t, encoded)
 }
 
 func TestIvfflatSearchFloat32(t *testing.T) {
@@ -318,11 +328,6 @@ func TestBuildSearchRoundSQLQuotesIdentifiers(t *testing.T) {
 	require.NotContains(t, sql, "`db`name`")
 	require.NotContains(t, sql, "`"+catalog.SystemSI_IVFFLAT_IncludeColPrefix+"payload`col`")
 
-	exactSQL, err := idx.buildExactSearchSQL(idxcfg, tblcfg, []float32{1, 2, 3}, 7, "11", []string{"payload`col"}, "")
-	require.NoError(t, err)
-	require.Contains(t, exactSQL, sqlquote.QualifiedIdent("db`name", "entries`table"))
-	require.Contains(t, exactSQL, sqlquote.Ident(catalog.SystemSI_IVFFLAT_IncludeColPrefix+"payload`col"))
-	require.NotContains(t, exactSQL, "`db`name`")
 }
 
 func TestIvfSearchIncludeModePreservesNullFlagsAndPushesIsNullFilter(t *testing.T) {
@@ -503,121 +508,43 @@ func TestIvfSearchSequentialCallsDoNotLeakQueryScopedRuntimeState(t *testing.T) 
 	require.Equal(t, uint(1), rt2.SearchCursor.Round)
 }
 
-func TestGetBloomFilterUsesRuntimeFilterPayloadForExactPk(t *testing.T) {
-	m := mpool.MustNewZero()
-	proc := testutil.NewProcessWithMPool(t, "", m)
-	sqlproc := sqlexec.NewSqlProcess(proc)
-	sqlproc.RuntimeFilterSpecs = []*plan.RuntimeFilterSpec{{UseMembershipFilter: true}}
-
-	keyVec := vector.NewVec(types.T_int64.ToType())
-	require.NoError(t, vector.AppendFixed(keyVec, int64(11), false, proc.Mp()))
-	require.NoError(t, vector.AppendFixed(keyVec, int64(22), false, proc.Mp()))
-
-	rawPayload, err := keyVec.MarshalBinary()
-	require.NoError(t, err)
-	sqlproc.IvfRuntimeFilterData = testutil.RuntimeKeyPayload(t, rawPayload)
-
-	idx := &IvfflatSearchIndex[float32]{Version: 3}
-	err = idx.getBloomFilter(sqlproc, nil) // optional integer filter uses one small IN list
-	require.NoError(t, err)
-	require.Equal(t, "11,22", sqlproc.ExactPkFilter)
-	require.Nil(t, sqlproc.IvfMembershipFilter)
-}
-
-func TestIvfSearchIncludeModeConvertsRuntimePayloadBeforeRunSql(t *testing.T) {
-	oldRunSQL := runSql
-	defer func() {
-		runSql = oldRunSQL
-	}()
-
-	m := mpool.MustNewZero()
-	proc := testutil.NewProcessWithMPool(t, "", m)
-	sqlproc := sqlexec.NewSqlProcess(proc)
-	sqlproc.RuntimeFilterSpecs = []*plan.RuntimeFilterSpec{{UseMembershipFilter: true}}
-
-	keyVec := vector.NewVec(types.T_int64.ToType())
-	require.NoError(t, vector.AppendFixed(keyVec, int64(42), false, proc.Mp()))
-	rawPayload, err := keyVec.MarshalBinary()
-	require.NoError(t, err)
-
-	var capturedSQL string
-	runSql = func(sqlproc *sqlexec.SqlProcess, sql string) (executor.Result, error) {
-		capturedSQL = sql
-		require.Nil(t, sqlproc.IvfMembershipFilter)
-		require.Equal(t, "42", sqlproc.ExactPkFilter)
-
-		bat := batch.NewWithSize(3)
-		bat.Vecs[0] = vector.NewVec(types.T_int64.ToType())
-		bat.Vecs[1] = vector.NewVec(types.T_float64.ToType())
-		bat.Vecs[2] = vector.NewVec(types.T_int32.ToType())
-
-		require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(42), false, sqlproc.Proc.Mp()))
-		require.NoError(t, vector.AppendFixed(bat.Vecs[1], float64(0.125), false, sqlproc.Proc.Mp()))
-		require.NoError(t, vector.AppendFixed(bat.Vecs[2], int32(9), false, sqlproc.Proc.Mp()))
-		bat.SetRowCount(1)
-
-		return executor.Result{Mp: sqlproc.Proc.Mp(), Batches: []*batch.Batch{bat}}, nil
-	}
-
-	idxcfg := vectorindex.IndexConfig{}
-	idxcfg.Ivfflat.Metric = uint16(metric.Metric_L2Distance)
-
-	tblcfg := vectorindex.IndexTableConfig{
-		DbName:             "test_db",
-		EntriesTable:       "test_entries",
-		IncludeColumns:     []string{"rank"},
-		IncludeColumnTypes: []int32{int32(types.T_int32)},
-	}
-
-	rt := vectorindex.RuntimeConfig{
-		Limit:                   3,
-		Probe:                   1,
-		OrigFuncName:            "l2_distance",
-		RequestedIncludeColumns: []string{"rank"},
-		IncludeResult:           &vectorindex.IvfIncludeResult{},
-		SearchCursor: &vectorindex.IvfSearchCursor{
-			RankedCentroidIDs: []int64{101},
-		},
-		SearchRoundLimit:  3,
-		RuntimeFilterData: testutil.RuntimeKeyPayload(t, rawPayload),
-	}
-
-	idx := &IvfflatSearchIndex[float32]{Version: 7}
-	keys, distances, err := idx.Search(sqlproc, idxcfg, tblcfg, []float32{0, 0, 0}, rt, 4)
-	require.NoError(t, err)
-	require.Equal(t, []any{int64(42)}, keys.([]any))
-	require.Equal(t, []float64{0.125}, distances)
-	require.Equal(t, []string{"rank"}, rt.IncludeResult.ColNames)
-	require.Equal(t, []any{int32(9)}, rt.IncludeResult.Data["rank"])
-	require.Equal(t, []bool{false}, rt.IncludeResult.Nulls["rank"])
-	require.Contains(t, capturedSQL, "`"+catalog.SystemSI_IVFFLAT_TblCol_Entries_pk+"`")
-	require.Contains(t, capturedSQL, "IN (42)")
-	require.NotContains(t, capturedSQL, "`"+catalog.SystemSI_IVFFLAT_TblCol_Entries_id+"` IN")
-	require.NotContains(t, capturedSQL, "ORDER BY vec_dist")
-	require.NotContains(t, capturedSQL, "LIMIT 3")
-	require.True(t, rt.SearchCursor.Exhausted)
-}
-
 func TestRequiredExactBatchesPublishOnlyGlobalTopK(t *testing.T) {
-	oldRunSQL := runSql
-	t.Cleanup(func() { runSql = oldRunSQL })
+	oldRunSQL := runIvfExactSearch
+	t.Cleanup(func() { runIvfExactSearch = oldRunSQL })
 	for _, failSecond := range []bool{false, true} {
-		sqlproc := setupVarcharKeyFilter(t, 8193, true)
+		mp := mpool.MustNewZero()
+		sqlproc := sqlexec.NewSqlProcess(testutil.NewProcessWithMPool(t, "", mp))
+		sqlproc.RuntimeFilterSpecs = []*plan.RuntimeFilterSpec{{UseMembershipFilter: true, MustApply: true}}
+		chunks := make([][]byte, 0, 2)
+		for _, key := range []string{"first", "second"} {
+			vec := testutil.MakeVarcharVector([]string{key}, nil, mp)
+			data, err := vec.MarshalBinary()
+			vec.Free(mp)
+			require.NoError(t, err)
+			chunks = append(chunks, data)
+		}
+		domain, err := keycodec.NewKeyPayload(t.Context(), chunks, 0, nil)
+		require.NoError(t, err)
+		t.Cleanup(domain.Release)
 		rt := vectorindex.RuntimeConfig{
-			Limit: 1, Probe: 1, OrigFuncName: "l2_distance",
+			Limit: 1, Probe: 1, OrigFuncName: "l2_distance", RuntimeFilterData: domain,
 			RequestedIncludeColumns: []string{"label"}, IncludeResult: &vectorindex.IvfIncludeResult{},
 			SearchCursor: &vectorindex.IvfSearchCursor{RankedCentroidIDs: []int64{1}},
 		}
 		calls := 0
-		runSql = func(p *sqlexec.SqlProcess, sql string) (executor.Result, error) {
+		runIvfExactSearch = func(p *sqlexec.SqlProcess, sql string, encoded []byte) (executor.Result, error) {
 			calls++
-			pk, score := "key-000001", 10.0
+			require.Contains(t, sql, "ORDER BY vec_dist LIMIT 1")
+			var candidates vector.Vector
+			require.NoError(t, candidates.UnmarshalBinary(encoded))
+			defer candidates.Free(nil)
+			pk, score := candidates.GetStringAt(0), 10.0
 			if calls == 2 {
-				require.Contains(t, sql, "IN ('key-008193')")
+				require.Equal(t, "second", pk)
 				if failSecond {
 					return executor.Result{}, context.Canceled
 				}
-				pk, score = "key-008193", 1.0
+				score = 1.0
 			}
 			mp := p.Proc.Mp()
 			b := batch.NewWithSize(3)
@@ -639,10 +566,12 @@ func TestRequiredExactBatchesPublishOnlyGlobalTopK(t *testing.T) {
 			require.ErrorIs(t, err, context.Canceled)
 			require.Nil(t, got)
 			require.Nil(t, distances)
+			require.Empty(t, rt.IncludeResult.Data)
+			require.False(t, rt.SearchCursor.Exhausted)
 			continue
 		}
 		require.NoError(t, err)
-		require.Equal(t, []any{[]byte("key-008193")}, got)
+		require.Equal(t, []any{[]byte("second")}, got)
 		require.Equal(t, []float64{1}, distances)
 		require.Equal(t, []any{nil}, rt.IncludeResult.Data["label"])
 		require.Equal(t, []bool{true}, rt.IncludeResult.Nulls["label"])

@@ -494,6 +494,7 @@ func (hashBuild *HashBuild) build(
 
 		runtimeFilterLimit := int32(-1)
 		ctr.hashmapBuilder.runtimeFilterKeysRequired = needUniqueVec && hashBuild.RuntimeFilterSpec.MustApply
+		ctr.hashmapBuilder.membershipKeyChunks = ctr.hashmapBuilder.runtimeFilterKeysRequired && hashBuild.RuntimeFilterSpec.UseMembershipFilter
 		ctr.hashmapBuilder.optionalRuntimeFilterMaxKeyBytes = hashBuild.OptionalRuntimeFilterMaxKeyBytes
 		ctr.hashmapBuilder.optionalRuntimeFilterMaxKeys = 0
 		if hashBuild.OptionalRuntimeFilterMaxKeyBytes > 0 && hashBuild.RuntimeFilterSpec != nil {
