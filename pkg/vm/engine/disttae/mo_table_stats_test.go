@@ -44,6 +44,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestLazyCNRejectsGlobalTableStats(t *testing.T) {
+	e := &Engine{}
+	WithFullCatalogSubscription(false)(e)
+	err := GetMOTableStatsExecutor("", e, nil)(t.Context(), nil)
+	require.ErrorContains(t, err, "requires a full catalog subscription")
+}
+
 func TestGetChangedTableListWithNoTN(t *testing.T) {
 	ctx := context.Background()
 

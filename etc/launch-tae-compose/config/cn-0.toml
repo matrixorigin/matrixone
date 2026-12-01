@@ -59,6 +59,7 @@ sync-task-interval = "1s"
 index-flush-watermark-interval = "1s"
 
 [cn.Engine]
+catalog-subscription-mode = "lazy"
 type = "distributed-tae"
 
 [cn.frontend]

@@ -246,6 +246,7 @@ func (s *service) newCNStoreHeartbeat() logservicepb.CNStoreHeartbeat {
 		ViewMetadataCatalogFencedEpoch:     s.viewMetadataCatalogFencedEpoch.Load(),
 		ViewMetadataIngressReady:           s.viewMetadataIngressReady.Load(),
 		PersistedExpressionProtocolVersion: uint64(defines.MORPCLatestVersion),
+		FullCatalogSubscription:            s.cfg.Engine.CatalogSubscriptionMode == "full",
 		CatalogMetadataCapabilities: &logservicepb.CatalogMetadataCapabilities{
 			PersistedExpressionProtocol: uint64(defines.MORPCLatestVersion),
 			BarrierParticipantProtocol:  1,

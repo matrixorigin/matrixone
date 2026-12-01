@@ -1774,7 +1774,11 @@ func GetMOTableStatsExecutor(
 	sqlExecutor func() ie.InternalExecutor,
 ) func(ctx context.Context, task task.Task) error {
 	return func(ctx context.Context, task task.Task) error {
-		return eng.(*Engine).dynamicCtx.tableStatsExecutor(ctx, service, eng)
+		e := eng.(*Engine)
+		if e.config.lazyCatalogSubscription {
+			return moerr.NewInvalidStateNoCtx("mo_table_stats requires a full catalog subscription")
+		}
+		return e.dynamicCtx.tableStatsExecutor(ctx, service, eng)
 	}
 }
 

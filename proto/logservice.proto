@@ -198,6 +198,8 @@ message CNStoreHeartbeat {
   uint64          PersistedExpressionProtocolVersion = 25;
   CatalogMetadataCapabilities CatalogMetadataCapabilities = 26;
   CatalogMetadataAck CatalogMetadataAck = 27;
+  // Global table statistics maintenance requires a complete local catalog.
+  bool FullCatalogSubscription = 28;
 }
 
 // CNAllocateID is the periodic message sent tp the HAKeeper by CN stores.
@@ -800,6 +802,7 @@ message CNStoreInfo {
   uint64 PersistedExpressionProtocolVersion = 27;
   CatalogMetadataCapabilities CatalogMetadataCapabilities = 28;
   CatalogMetadataAck CatalogMetadataAck = 29;
+  bool FullCatalogSubscription = 30;
 }
 
 // CNState contains all CN details known to the HAKeeper.

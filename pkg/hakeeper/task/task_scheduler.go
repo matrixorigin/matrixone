@@ -164,6 +164,9 @@ func allocateTask(
 	if t.Metadata.Options.Resource.GetCPU() > 0 {
 		rules = append(rules, withCPU(t.Metadata.Options.Resource.CPU))
 	}
+	if t.Metadata.Executor == task.TaskCode_MOTableStats {
+		rules = append(rules, func(info logservice.CNStoreInfo) bool { return info.FullCatalogSubscription })
+	}
 	if t.Metadata.Options.Resource.GetMemory() > 0 {
 		rules = append(rules, withMemory(t.Metadata.Options.Resource.Memory))
 	}
