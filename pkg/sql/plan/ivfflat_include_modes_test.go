@@ -480,7 +480,18 @@ func TestApplyIndicesForSortUsingIvfflat_ElidesImpliedVectorNotNullOnlyForSyncPo
 }
 
 func TestIvfScalarPrefilterOwnsQualification(t *testing.T) {
-	for _, mode := range []string{"pre", "include", "post"} {
+	t.Run("ordinary residual preserves floating key identity", func(t *testing.T) {
+		builder, _, scan, scanID, index := newIvfIncludeModeTestBuilder(t)
+		scan.TableDef.Cols[0].Typ = plan.Type{Id: int32(types.T_float64)}
+		scan.FilterList = []*plan.Expr{makeCompositeUniqueInt32VecInFilterExpr(t, scan.BindingTags[0], 3, 10, 20)}
+		ctx := newIvfIncludeModeVectorSortContext(scan, scanID, "", 0, 2)
+		ctx.rankOption = nil
+		root, err := builder.applyIndicesForSortUsingIvfflat(scanID, ctx, index, nil, nil)
+		require.NoError(t, err)
+		require.Equal(t, scanID, root)
+		require.Nil(t, findIvfTableFunctionNode(builder, root))
+	})
+	for _, mode := range []string{"pre", "include", "post", "ordinary"} {
 		t.Run(mode, func(t *testing.T) {
 			builder, _, scan, scanID, index := newIvfIncludeModeTestBuilder(t)
 			scan.TableDef.Cols[0].Typ = plan.Type{Id: int32(types.T_varchar), Width: 32}
@@ -492,6 +503,9 @@ func TestIvfScalarPrefilterOwnsQualification(t *testing.T) {
 			access := makeCompositeUniqueInt32VecInFilterExpr(t, scan.BindingTags[0], 3, 10, 20)
 			scan.FilterList = []*plan.Expr{sample, access}
 			ctx := newIvfIncludeModeVectorSortContext(scan, scanID, mode, 0, 2)
+			if mode == "ordinary" {
+				ctx.rankOption = nil
+			}
 			_, err = builder.applyIndicesForSortUsingIvfflat(scanID, ctx, index, nil, nil)
 			require.NoError(t, err)
 			root := ctx.projNode.Children[0]

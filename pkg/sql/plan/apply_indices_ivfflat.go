@@ -1312,6 +1312,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		return nodeID, err
 	}
 
+	ordinaryOrder := vecCtx.rankOption == nil
 	// Persist the inferred auto mode back to the plan nodes so downstream
 	// adaptive-vector-search checks see the same mode consistently.
 	if ivfCtx.isAutoMode && (vecCtx.rankOption == nil || vecCtx.rankOption.Mode == "") {
@@ -1337,7 +1338,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	// when they can be needed to build the exact domain before ranking.
 	keepRangePredicate := vecCtx.hasMembership || ivfCtx.pushdownEnabled ||
 		(vecCtx.rankOption != nil && vecCtx.rankOption.Mode == "include")
-	if keepRangePredicate {
+	if keepRangePredicate || ordinaryOrder {
 		rangeFilters = append([]*plan.Expr(nil), rangeFilters...)
 	}
 	newFilterList, distRange := builder.getDistRangeFromFilters(rangeFilters, ivfCtx.partPos, ivfCtx.origFuncName, ivfCtx.vecLitArg)
@@ -1371,6 +1372,18 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	// pre-filter path and use the legacy single-round IVF search.
 	includeModeFallbackToPre := vecCtx.rankOption != nil && vecCtx.rankOption.Mode == "include" && len(remainingFilters) > 0
 	usePreFilter := ivfCtx.pushdownEnabled || includeModeFallbackToPre
+	// Bound parameters and folded IN lists need not have a lossless SQL
+	// representation in the entries scan. For ordinary INCLUDE searches use
+	// the typed PK domain before Top-K, not a fixed over-fetch followed by WHERE.
+	if ordinaryOrder && !ivfCtx.isAutoMode && len(includeColumns) != 0 && len(remainingFilters) != 0 {
+		businessFilters, _ := removeIvfCandidateImpliedNotNullFilter(remainingFilters, scanNode.BindingTags[0], ivfCtx.partPos)
+		if !usePreFilter && len(businessFilters) != 0 && (distRange != nil || types.T(ivfCtx.pkType.Id).IsFloat()) {
+			// Preserve an extracted range, and do not introduce a SQL-equality
+			// PK join for floating keys (distinct stored +0/-0 compare equal).
+			return nodeID, nil
+		}
+		usePreFilter = usePreFilter || len(businessFilters) != 0
+	}
 	if (vecCtx.hasMembership || (usePreFilter && len(remainingFilters) > 0)) &&
 		types.T(ivfCtx.pkType.Id).IsInteger() &&
 		!localProtocolEnablesSortedMembershipFilter(

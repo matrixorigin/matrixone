@@ -138,6 +138,16 @@ order by l2_distance(embedding, "[0,0,0]") limit 2;
 -- @session:id=1{
 select id from vector_ivfflat_include_rounds.include_rounds_page order by id;
 -- @session}
+-- Default SQL must qualify the full business domain before limiting it.
+create table include_bound_page(id int);
+insert into include_bound_page select id from include_rounds_residual where category in (21,99) order by l2_distance(embedding, "[0,0,0]") limit 2;
+prepare bound_page from insert into include_bound_page select id from include_rounds_residual where category=? order by l2_distance(embedding, "[0,0,0]") limit 2;
+set @category=21;
+execute bound_page using @category;
+deallocate prepare bound_page;
+-- @session:id=1{
+select id from vector_ivfflat_include_rounds.include_bound_page order by id;
+-- @session}
 drop table include_rounds_page;
 drop table include_rounds_residual;
 
