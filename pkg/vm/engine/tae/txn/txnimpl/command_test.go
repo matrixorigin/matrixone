@@ -26,7 +26,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"github.com/stretchr/testify/assert"
@@ -160,7 +159,7 @@ func TestRecoverCheckpointAppendNames(t *testing.T) {
 			if scenario == "incomplete" {
 				attrs, typs = attrs[:2], typs[:2]
 			}
-			bat := containers.BuildBatch(typs, containers.Options{Allocator: common.DefaultAllocator})
+			bat := batch.NewBatchWithDeletesTypes(typs, common.DefaultAllocator)
 			defer bat.Close()
 			require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(1), false, bat.Vecs[0].MPool()))
 			if scenario != "wrong_type" {

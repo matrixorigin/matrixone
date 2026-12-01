@@ -22,10 +22,10 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
@@ -249,8 +249,8 @@ func TestFillInCommitTSVecPreservesPhysicalRowGaps(t *testing.T) {
 	n2.End = ts2
 
 	mp := mpool.MustNewZero()
-	commitTS := containers.MakeVector(types.T_TS.ToType(), mp)
-	defer containers.ReleaseVector(commitTS)
+	commitTS := vector.NewVec(types.T_TS.ToType(), mp)
+	defer vector.ReleaseVector(commitTS)
 	h.RLock()
 	require.NoError(t, h.FillInCommitTSVecLocked(commitTS, 10, mp))
 	h.RUnlock()
@@ -451,8 +451,8 @@ func TestCollectAppendWaitsForTxnPrepareTS(t *testing.T) {
 
 	type collectResult struct {
 		selection index.RowSelection
-		commits   containers.Vector
-		aborts    containers.Vector
+		commits   *vector.Vector
+		aborts    *vector.Vector
 	}
 	done := make(chan collectResult, 1)
 	mp := mpool.MustNewZero()
@@ -477,8 +477,8 @@ func TestCollectAppendWaitsForTxnPrepareTS(t *testing.T) {
 	releaseTxn()
 
 	result := <-done
-	defer containers.ReleaseVector(result.commits)
-	defer containers.ReleaseVector(result.aborts)
+	defer vector.ReleaseVector(result.commits)
+	defer vector.ReleaseVector(result.aborts)
 	require.Equal(t, uint32(1), result.selection.MaxRow)
 	require.Equal(t, 1, result.commits.Length())
 	require.Equal(t, 1, result.aborts.Length())

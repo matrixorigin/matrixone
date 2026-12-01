@@ -25,13 +25,13 @@ import (
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
@@ -120,7 +120,7 @@ func makeRespBatchFromSchema(schema *catalog.Schema) *batch.BatchWithDeletes {
 		if attr == catalog.PhyAddrColumnName {
 			continue
 		}
-		bat.AddVector(containers.MakeVector(typs[i], common.CheckpointAllocator))
+		bat.AddVector(vector.NewVec(typs[i], common.CheckpointAllocator))
 	}
 	return bat
 }
@@ -710,8 +710,8 @@ func GetSingleSortKeyValue(bat *batch.BatchWithDeletes, schema *catalog.Schema, 
 
 func MockCNDeleteInS3(
 	fs fileservice.FileService,
-	rowIDVec containers.Vector,
-	pkVec containers.Vector,
+	rowIDVec *vector.Vector,
+	pkVec *vector.Vector,
 	schema *catalog.Schema,
 	txn txnif.AsyncTxn,
 ) (stats objectio.ObjectStats, err error) {
@@ -726,7 +726,7 @@ func MockCNDeleteInS3(
 	if err != nil {
 		return
 	}
-	_, err = writer.WriteBatch(containers.ToCNBatch(bat))
+	_, err = writer.WriteBatch(bat.AsBatch())
 	if err != nil {
 		return
 	}

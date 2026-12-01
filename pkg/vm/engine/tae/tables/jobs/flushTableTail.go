@@ -38,7 +38,6 @@ import (
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
@@ -236,7 +235,7 @@ func NewFlushTableTailTask(
 // impl DisposableVecPool
 func (task *flushTableTailTask) GetVector(typ *types.Type) (*vector.Vector, func()) {
 	v := task.rt.VectorPool.Transient.GetVector(typ)
-	return v, func() { containers.ReleaseVector(v) }
+	return v, func() { vector.ReleaseVector(v) }
 }
 
 func (task *flushTableTailTask) GetMPool() *mpool.MPool {

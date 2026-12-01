@@ -28,7 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index/indexwrapper"
@@ -53,9 +52,6 @@ func newMemoryNode(object *baseObject, isTombstone bool) *memoryNode {
 	// Get the lastest schema, it will not be modified, so just keep the pointer
 	schema := object.meta.Load().GetTable().GetLastestSchemaLocked(isTombstone)
 	impl.writeSchema = schema
-	// impl.data = containers.BuildBatchWithPool(
-	// 	schema.AllNames(), schema.AllTypes(), 0, object.rt.VectorPool.Memtable,
-	// )
 	impl.initPKIndex(schema)
 	impl.OnZeroCB = impl.close
 	return impl
@@ -66,10 +62,7 @@ func (node *memoryNode) mustData() *batch.BatchWithDeletes {
 		return node.data
 	}
 	schema := node.writeSchema
-	opts := containers.Options{
-		Allocator: common.MutMemAllocator,
-	}
-	node.data = containers.BuildBatch(schema.AllTypes(), opts)
+	node.data = batch.NewBatchWithDeletesTypes(schema.AllTypes(), common.MutMemAllocator)
 	return node.data
 }
 
@@ -100,7 +93,7 @@ func (node *memoryNode) IsPersisted() bool { return false }
 
 func (node *memoryNode) Contains(
 	ctx context.Context,
-	keys containers.Vector,
+	keys *vector.Vector,
 	keysZM index.ZM,
 	txn txnif.TxnReader,
 	mp *mpool.MPool,
@@ -112,9 +105,9 @@ func (node *memoryNode) Contains(
 }
 func (node *memoryNode) getDuplicatedRowsLocked(
 	ctx context.Context,
-	keys containers.Vector,
+	keys *vector.Vector,
 	keysZM index.ZM,
-	rowIDs containers.Vector,
+	rowIDs *vector.Vector,
 	lower, to types.TS,
 	skipFn func(uint32) error,
 	mp *mpool.MPool,
@@ -165,7 +158,7 @@ func (node *memoryNode) getDataWindowOnWriteSchema(
 		return nil
 	}
 	var selection index.RowSelection
-	var commitTSVec, abort containers.Vector
+	var commitTSVec, abort *vector.Vector
 	preserveOffsets := preservePhysicalRows(ctx)
 	if preserveOffsets {
 		selection, commitTSVec, abort, err = node.object.appendMVCC.CollectAppendSnapshotLocked(end, mp)
@@ -195,8 +188,8 @@ func (node *memoryNode) getDataWindowOnWriteSchema(
 		})
 	}
 	if inner == nil {
-		containers.ReleaseVector(commitTSVec)
-		containers.ReleaseVector(abort)
+		vector.ReleaseVector(commitTSVec)
+		vector.ReleaseVector(abort)
 		return nil
 	}
 	dest, ok := batches[node.writeSchema.Version]
@@ -220,7 +213,7 @@ func (node *memoryNode) getDataWindowOnWriteSchema(
 				continue
 			}
 			if err = vector.SetFixedAtNoTypeCheck(commitTSVec, row, txnif.UncommitTS); err != nil {
-				containers.ReleaseVector(abort)
+				vector.ReleaseVector(abort)
 				inner.Close()
 				return
 			}
@@ -230,7 +223,7 @@ func (node *memoryNode) getDataWindowOnWriteSchema(
 				}
 			}
 		}
-		containers.ReleaseVector(abort)
+		vector.ReleaseVector(abort)
 	}
 	if inner.Length() == 0 {
 		inner.Close()
@@ -364,10 +357,10 @@ func (node *memoryNode) ApplyAppendLocked(
 	return
 }
 
-// The catalog can checkpoint a wider CHAR or VARCHAR before the TN stops
-// writing vectors with the old declared width. Widening leaves the stored
+// AppendTypeCompatible accepts narrower CHAR or VARCHAR vectors written
+// before the TN observes the new width. Widening leaves the stored
 // representation intact. Keep all other type checks, including collation.
-func appendTypeCompatible(stored, expected types.Type) bool {
+func AppendTypeCompatible(stored, expected types.Type) bool {
 	if (expected.Oid == types.T_char || expected.Oid == types.T_varchar) &&
 		stored.Width > 0 && stored.Width < expected.Width {
 		stored.Width = expected.Width
@@ -397,12 +390,12 @@ func (node *memoryNode) validateAppendLayout(bat *batch.BatchWithDeletes, source
 		if vec.Length() != rows {
 			return nil, nil, moerr.NewInternalErrorNoCtxf("invalid append vector for column %q", col.Name)
 		}
-		if !appendTypeCompatible(*vec.GetType(), col.Type) {
+		if !AppendTypeCompatible(*vec.GetType(), col.Type) {
 			return nil, nil, moerr.NewInternalErrorNoCtxf("invalid append vector for column %q: expected type %#v, got %#v", col.Name, col.Type, *vec.GetType())
 		}
 		if source != schema {
 			if dst, present := schema.SeqnumMap[col.SeqNum]; present {
-				if !appendTypeCompatible(col.Type, schema.ColDefs[dst].Type) {
+				if !AppendTypeCompatible(col.Type, schema.ColDefs[dst].Type) {
 					return nil, nil, moerr.NewInternalErrorNoCtxf("append column %q changed type at sequence %d", col.Name, col.SeqNum)
 				}
 			} else if !col.PhyAddr && uint32(col.SeqNum) >= schema.Extra.NextColSeqnum {
@@ -483,22 +476,22 @@ func (node *memoryNode) ApplyAppendAtLocked(bat *batch.BatchWithDeletes, offset 
 
 	// Keep allocations and other fallible vector writes ahead of the PK change.
 	// A reserved column can be patched in place when its copy cannot allocate.
-	var staged []containers.Vector
+	var staged []*vector.Vector
 	defer func() {
 		for _, vec := range staged {
 			if vec != nil {
-				containers.ReleaseVector(vec)
+				vector.ReleaseVector(vec)
 			}
 		}
 	}()
-	stage := func(idx int) (containers.Vector, error) {
+	stage := func(idx int) (*vector.Vector, error) {
 		current := data.Vecs[idx]
-		next, err := containers.CloneVector(current, current.MPool(), nil)
+		next, err := current.CloneWindow(0, current.Length(), current.MPool())
 		if err != nil {
 			return nil, err
 		}
 		if staged == nil {
-			staged = make([]containers.Vector, len(data.Vecs))
+			staged = make([]*vector.Vector, len(data.Vecs))
 		}
 		staged[idx] = next
 		if err := extendAppendVector(next, end); err != nil {
@@ -522,7 +515,7 @@ func (node *memoryNode) ApplyAppendAtLocked(bat *batch.BatchWithDeletes, offset 
 	}
 
 	legacyID := node.legacyLogicalID(bat, source)
-	sourceVector := func(col *catalog.ColDef) containers.Vector {
+	sourceVector := func(col *catalog.ColDef) *vector.Vector {
 		if pos, ok := source.SeqnumMap[col.SeqNum]; ok && hasColumn(bat, pos) {
 			return bat.Vecs[pos]
 		}
@@ -556,6 +549,8 @@ func (node *memoryNode) ApplyAppendAtLocked(bat *batch.BatchWithDeletes, offset 
 	}
 	for idx, col := range node.writeSchema.ColDefs {
 		if staged != nil && staged[idx] != nil {
+			// Both vectors are owned by the memory node's allocator, so
+			// swap their backing storage while keeping the live pointer.
 			dst, next := data.Vecs[idx], staged[idx]
 			*dst, *next = *next, *dst
 			continue
@@ -573,7 +568,7 @@ func (node *memoryNode) ApplyAppendAtLocked(bat *batch.BatchWithDeletes, offset 
 	return nil
 }
 
-func extendAppendVector(dest containers.Vector, end int) error {
+func extendAppendVector(dest *vector.Vector, end int) error {
 	if grow := end - dest.Length(); grow > 0 {
 		return vector.AppendMultiFixed(dest, byte(0), true, grow, dest.MPool())
 	}
@@ -582,15 +577,14 @@ func extendAppendVector(dest containers.Vector, end int) error {
 
 // A patch can use the live vector if its row slots, NULL bitmap and varlena
 // area already have enough capacity. The payload owns separate source backing.
-func canInstallAppendInPlace(dst *vector.Vector, source containers.Vector, end int) bool {
+func canInstallAppendInPlace(dst, src *vector.Vector, end int) bool {
 	hasBitmapRoom := dst.GetNulls().GetBitmap().CapWords() >= (end+63)/64
 	if end > dst.Length() && (dst.Capacity() < end || !hasBitmapRoom) {
 		return false
 	}
-	if source == nil {
+	if src == nil {
 		return true
 	}
-	src := source
 	if !hasBitmapRoom && (src.IsConstNull() || src.GetNulls().Any()) {
 		return false
 	}
@@ -615,15 +609,14 @@ func canInstallAppendInPlace(dst *vector.Vector, source containers.Vector, end i
 	return true
 }
 
-func copyAppendRows(dest, source containers.Vector, offset int) error {
-	dst, src := dest, source
+func copyAppendRows(dst, src *vector.Vector, offset int) error {
 	if src.IsConstNull() || src.GetNulls().Any() {
 		if err := nulls.TryExpand(dst.GetNulls(), offset+src.Length()); err != nil {
 			return err
 		}
 	}
 	for row := range src.Length() {
-		if err := dst.Copy(src, int64(offset+row), int64(row), dest.MPool()); err != nil {
+		if err := dst.Copy(src, int64(offset+row), int64(row), dst.MPool()); err != nil {
 			return err
 		}
 	}
@@ -633,7 +626,7 @@ func copyAppendRows(dest, source containers.Vector, offset int) error {
 // legacyLogicalID preserves the pre-logical-ID mo_tables WAL contract for
 // both sequential and positional installation. An explicit column, even NULL,
 // is authoritative; only an absent legacy column is derived from rel_id.
-func (node *memoryNode) legacyLogicalID(bat *batch.BatchWithDeletes, source *catalog.Schema) containers.Vector {
+func (node *memoryNode) legacyLogicalID(bat *batch.BatchWithDeletes, source *catalog.Schema) *vector.Vector {
 	idx := source.GetColIdx(pkgcatalog.SystemRelAttr_LogicalID)
 	if idx < 0 || hasColumn(bat, idx) || node.object.meta.Load().GetTable().ID != pkgcatalog.MO_TABLES_ID {
 		return nil
@@ -696,9 +689,9 @@ func (node *memoryNode) GetDuplicatedRows(
 	ctx context.Context,
 	txn txnif.TxnReader,
 	lower, to types.TS,
-	keys containers.Vector,
+	keys *vector.Vector,
 	keysZM index.ZM,
-	rowIDs containers.Vector,
+	rowIDs *vector.Vector,
 	mp *mpool.MPool,
 ) (err error) {
 	node.object.RLock()
@@ -799,7 +792,7 @@ func (node *memoryNode) CollectObjectTombstoneInRange(
 	objID *types.Objectid,
 	bat **batch.BatchWithDeletes,
 	mp *mpool.MPool,
-	vpool *containers.VectorPool,
+	vpool *vector.VectorPool,
 ) (err error) {
 	node.object.RLock()
 	defer node.object.RUnlock()
@@ -812,8 +805,8 @@ func (node *memoryNode) CollectObjectTombstoneInRange(
 	if commitTSVec == nil {
 		return nil
 	}
-	defer containers.ReleaseVector(commitTSVec)
-	defer containers.ReleaseVector(abort)
+	defer vector.ReleaseVector(commitTSVec)
+	defer vector.ReleaseVector(abort)
 	rowIDs := vector.MustFixedColWithTypeCheck[types.Rowid](
 		node.data.Vecs[objectio.TombstoneAttr_Rowid_Idx])
 	commitTSs := vector.MustFixedColWithTypeCheck[types.TS](commitTSVec)

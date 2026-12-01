@@ -1188,6 +1188,33 @@ func (bat *Batch) CloneSelectedColumnsTo(
 	return nil
 }
 
+// CopyFrom replaces bat's rows with a copy of src's in mp. A nil or read-only
+// vector of bat is replaced by one of mp; the others must be mp's.
+func (bat *Batch) CopyFrom(src *Batch, mp *mpool.MPool) error {
+	if len(src.Vecs) == 0 {
+		return nil
+	}
+	if err := requireCompacted("CopyFrom", src); err != nil {
+		return err
+	}
+	for i, vec := range src.Vecs {
+		if bat.Vecs[i] != nil && bat.Vecs[i].IsReadOnly() {
+			bat.Vecs[i].Free(nil)
+			bat.Vecs[i] = nil
+		}
+		if bat.Vecs[i] == nil {
+			bat.Vecs[i] = vector.NewVec(*vec.GetType(), mp)
+		} else {
+			bat.Vecs[i].ResetWithNewType(vec.GetType())
+		}
+		if err := bat.Vecs[i].UnionBatch(vec, 0, vec.Length(), nil, mp); err != nil {
+			return err
+		}
+	}
+	bat.SetRowCount(bat.Vecs[0].Length())
+	return nil
+}
+
 // ViewInto makes dst a view of bat: the same vectors, row count
 // and selection. dst owns nothing it references (no vectors, selection or
 // ExtraBuf); it is valid while bat is, and is released by dropping it.

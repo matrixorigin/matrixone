@@ -21,10 +21,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/stretchr/testify/require"
@@ -40,9 +40,9 @@ func TestV9RollbackSentinelDoesNotReachPartitionState(t *testing.T) {
 	require.NoError(t, schema.Finalize(false))
 	defer src.Close()
 
-	primaryKeys := containers.MakeVector(types.T_int64.ToType(), mp)
-	rowIDs := containers.MakeVector(types.T_Rowid.ToType(), mp)
-	commitTSs := containers.MakeVector(types.T_TS.ToType(), mp)
+	primaryKeys := vector.NewVec(types.T_int64.ToType(), mp)
+	rowIDs := vector.NewVec(types.T_Rowid.ToType(), mp)
+	commitTSs := vector.NewVec(types.T_TS.ToType(), mp)
 	var blockID types.Blockid
 	for row, key := range []int64{42, 7} {
 		primaryKeys.MustAppendValue(key, false)
@@ -60,7 +60,7 @@ func TestV9RollbackSentinelDoesNotReachPartitionState(t *testing.T) {
 	logtailBatch, attrs, err := logtail.DataChangeToLogtailBatch(src, schema)
 	require.NoError(t, err)
 	require.Equal(t, 1, logtailBatch.Length())
-	encoded, err := batch.MarshalVectors(containers.ToCNBatch(logtailBatch).Vecs)
+	encoded, err := batch.MarshalVectors(logtailBatch.AsBatch().Vecs)
 	require.NoError(t, err)
 
 	state := logtailreplay.NewPartitionState("test", false, 42, false)

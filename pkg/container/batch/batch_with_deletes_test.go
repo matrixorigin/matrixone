@@ -101,3 +101,41 @@ func TestBatchWithDeletes(t *testing.T) {
 	require.Equal(t, 1, released)
 	require.Zero(t, mp.CurrNB())
 }
+
+func TestNewBatchWithDeletesTyped(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	typs := []types.Type{types.T_int64.ToType(), types.T_varchar.ToType()}
+
+	bat := NewBatchWithDeletesTypes(typs, mp)
+	require.Equal(t, typs, bat.Types())
+	require.Zero(t, bat.Length())
+	require.Same(t, mp, bat.Vecs[1].MPool())
+	bat.Close()
+
+	pool := vector.NewVectorPool(t.Name(), 4, vector.WithMPool(mp))
+	bat, err := NewBatchWithDeletesFromPool(typs, 100, pool)
+	require.NoError(t, err)
+	require.Equal(t, typs, bat.Types())
+	require.GreaterOrEqual(t, bat.Vecs[0].Capacity(), 100)
+	used, _ := pool.FixedSizeUsed(false)
+	require.Equal(t, 1, used)
+	bat.Close()
+	used, _ = pool.FixedSizeUsed(false)
+	require.Zero(t, used, "Close returns the lent vectors")
+	pool.Destory()
+	require.Zero(t, mp.CurrNB())
+
+	// a pool without the memory: an error, and the vectors go back
+	small, err := mpool.NewMPool(t.Name(), mpool.MB, mpool.NoFixed)
+	require.NoError(t, err)
+	defer mpool.DeleteMPool(small)
+	pool = vector.NewVectorPool(t.Name(), 4, vector.WithMPool(small))
+	bat, err = NewBatchWithDeletesFromPool(typs, 1<<20, pool)
+	require.Error(t, err)
+	require.Nil(t, bat)
+	used, _ = pool.FixedSizeUsed(false)
+	require.Zero(t, used)
+	pool.Destory()
+	require.Zero(t, small.CurrNB())
+}

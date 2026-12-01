@@ -32,7 +32,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/compute"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/sm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
@@ -537,9 +536,9 @@ func MergeCkpMeta(
 		if len(bats) == 0 {
 			continue
 		}
-		var vec containers.Vector
+		var vec *vector.Vector
 		if src := bats[0].Vecs[i]; src.Length() == 0 {
-			vec = containers.MakeVector(colTypes[i], common.CheckpointAllocator)
+			vec = vector.NewVec(colTypes[i], common.CheckpointAllocator)
 		} else if src.IsReadOnly() {
 			// rows are appended below: copy a cache-backed vector first
 			if vec, err = src.Dup(common.CheckpointAllocator); err != nil {
@@ -576,7 +575,7 @@ func MergeCkpMeta(
 	if err != nil {
 		return "", err
 	}
-	if _, err = writer.Write(containers.ToCNBatch(bat)); err != nil {
+	if _, err = writer.Write(bat.AsBatch()); err != nil {
 		return "", err
 	}
 

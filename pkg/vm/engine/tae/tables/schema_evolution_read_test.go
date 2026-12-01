@@ -31,7 +31,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables/updates"
 	"github.com/stretchr/testify/require"
@@ -58,9 +57,9 @@ func TestSchemaEvolutionMemoryNodeOracle(t *testing.T) {
 	old, current := evolutionSchemas(t)
 	mp := mpool.MustNewZero()
 	defer func() { require.Zero(t, mp.CurrNB()); mpool.DeleteMPool(mp) }()
-	rt := dbutils.NewRuntime(dbutils.WithRuntimeTransientPool(containers.NewVectorPool("oracle", 0, containers.WithMPool(mp))))
+	rt := dbutils.NewRuntime(dbutils.WithRuntimeTransientPool(vector.NewVectorPool("oracle", 0, vector.WithMPool(mp))))
 	makeInput := func(t *testing.T, id int64, isNull bool, schema *catalog.Schema) *batch.BatchWithDeletes {
-		bat := containers.BuildBatch(schema.AllTypes(), containers.Options{Allocator: mp})
+		bat := batch.NewBatchWithDeletesTypes(schema.AllTypes(), mp)
 		t.Cleanup(bat.Close)
 		require.NoError(t, vector.AppendAny(bat.Vecs[0], id, false, bat.Vecs[0].MPool()))
 		require.NoError(t, vector.AppendAny(bat.Vecs[schema.PhyAddrKey.Idx], nil, true, bat.Vecs[schema.PhyAddrKey.Idx].MPool()))
@@ -154,7 +153,7 @@ func TestSchemaEvolutionWALRename(t *testing.T) {
 				bat := batch.NewBatchWithDeletes(len(values))
 				t.Cleanup(bat.Close)
 				for _, value := range values {
-					vec := containers.MakeVector(typ, common.DefaultAllocator)
+					vec := vector.NewVec(typ, common.DefaultAllocator)
 					require.NoError(t, vector.AppendAny(vec, value, false, vec.MPool()))
 					bat.AddVector(vec)
 				}
@@ -176,8 +175,8 @@ func TestSchemaEvolutionWALRename(t *testing.T) {
 			missingTail := makeBatch(oldValues[:len(oldValues)-1]...)
 			missingCurrent := makeBatch(newValues[:len(newValues)-1]...)
 			wrongType := makeBatch(oldValues...)
-			containers.ReleaseVector(wrongType.Vecs[0])
-			wrongType.Vecs[0] = containers.MakeVector(types.T_int32.ToType(), common.DefaultAllocator)
+			vector.ReleaseVector(wrongType.Vecs[0])
+			wrongType.Vecs[0] = vector.NewVec(types.T_int32.ToType(), common.DefaultAllocator)
 			require.NoError(t, vector.AppendAny(wrongType.Vecs[0], int32(1), false, wrongType.Vecs[0].MPool()))
 			wrongLength := makeBatch(oldValues...)
 			require.NoError(t, vector.AppendAny(wrongLength.Vecs[1], int64(456), false, wrongLength.Vecs[1].MPool()))
@@ -288,7 +287,7 @@ func newPositionalWALTestNode(t *testing.T) (*catalog.Schema, *mpool.MPool, *mem
 	node := newMemoryNode(base, false)
 	node.Ref()
 	t.Cleanup(node.Unref)
-	node.data = containers.BuildBatch(schema.AllTypes(), containers.Options{Allocator: mp})
+	node.data = batch.NewBatchWithDeletesTypes(schema.AllTypes(), mp)
 	obj := &aobject{baseObject: base}
 	obj.node.Store(NewNode(node))
 	appender := newAppender(obj)
@@ -302,7 +301,7 @@ func TestApplyAppendAtWALFillFailurePreservesRowsAndPrimaryKey(t *testing.T) {
 
 	inputPool := mpool.MustNewZero()
 	defer mpool.DeleteMPool(inputPool)
-	initial := containers.BuildBatch(schema.AllTypes(), containers.Options{Allocator: inputPool})
+	initial := batch.NewBatchWithDeletesTypes(schema.AllTypes(), inputPool)
 	defer initial.Close()
 	require.NoError(t, vector.AppendAny(initial.Vecs[0], int64(7), false, initial.Vecs[0].MPool()))
 	require.NoError(t, vector.AppendAny(initial.Vecs[1], true, false, initial.Vecs[1].MPool()))
@@ -316,7 +315,7 @@ func TestApplyAppendAtWALFillFailurePreservesRowsAndPrimaryKey(t *testing.T) {
 	oldSchema := catalog.NewEmptySchema(schema.Name)
 	require.NoError(t, oldSchema.AppendPKCol("id", idType, 0))
 	require.NoError(t, oldSchema.Finalize(false))
-	old := containers.BuildBatch([]types.Type{idType}, containers.Options{Allocator: inputPool})
+	old := batch.NewBatchWithDeletesTypes([]types.Type{idType}, inputPool)
 	defer old.Close()
 	for range 128 {
 		require.NoError(t, vector.AppendAny(old.Vecs[0], int64(99), false, old.Vecs[0].MPool()))
@@ -358,7 +357,7 @@ func TestApplyAppendAtInRangeNullBitmapFailure(t *testing.T) {
 	schema, mp, node, appender := newPositionalWALTestNode(t)
 	inputPool := mpool.MustNewZero()
 	defer mpool.DeleteMPool(inputPool)
-	initial := containers.BuildBatch(schema.AllTypes(), containers.Options{Allocator: inputPool})
+	initial := batch.NewBatchWithDeletesTypes(schema.AllTypes(), inputPool)
 	defer initial.Close()
 	for i, key := range []int64{7, 8, 9} {
 		require.NoError(t, vector.AppendAny(initial.Vecs[0], key, false, initial.Vecs[0].MPool()))
@@ -376,7 +375,7 @@ func TestApplyAppendAtInRangeNullBitmapFailure(t *testing.T) {
 	oldSchema := catalog.NewEmptySchema(schema.Name)
 	require.NoError(t, oldSchema.AppendPKCol("id", idType, 0))
 	require.NoError(t, oldSchema.Finalize(false))
-	old := containers.BuildBatch([]types.Type{idType}, containers.Options{Allocator: inputPool})
+	old := batch.NewBatchWithDeletesTypes([]types.Type{idType}, inputPool)
 	defer old.Close()
 	require.NoError(t, vector.AppendAny(old.Vecs[0], int64(99), false, old.Vecs[0].MPool()))
 	const offset = 1
@@ -464,13 +463,11 @@ func TestReplayAppendAfterStringWidthIncrease(t *testing.T) {
 					if tc.changeType != nil {
 						tc.changeType(&walType)
 					}
-					wal := containers.BuildBatch([]types.Type{types.T_int64.ToType(), walType}, containers.Options{Allocator: mp})
+					wal := batch.NewBatchWithDeletesTypes([]types.Type{types.T_int64.ToType(), walType}, mp)
 					defer wal.Close()
 					require.NoError(t, vector.AppendFixed(wal.Vecs[0], int64(1), false, mp))
 					require.NoError(t, vector.AppendBytes(wal.Vecs[1], []byte("released"), false, mp))
-					node := &memoryNode{writeSchema: schema, data: containers.BuildBatch(
-						schema.AllTypes(), containers.Options{Allocator: mp},
-					)}
+					node := &memoryNode{writeSchema: schema, data: batch.NewBatchWithDeletesTypes(schema.AllTypes(), mp)}
 					defer node.data.Close()
 					err := node.ApplyAppendAtLocked(wal, 0, schema, nil)
 					if tc.wantErr {
@@ -507,7 +504,7 @@ func TestReplayAppendLegacyCatalogWALTextType(t *testing.T) {
 			inputTypes := schema.Types()
 			inputTypes[schema.GetColIdx(name)].Charset = types.CharsetLegacy
 			inputTypes[schema.GetColIdx(name)].Width = tc.width
-			payload := containers.BuildBatch(inputTypes, containers.Options{Allocator: mp})
+			payload := batch.NewBatchWithDeletesTypes(inputTypes, mp)
 			defer payload.Close()
 			for i, attr := range schema.Attrs() {
 				if attr == name {
@@ -516,9 +513,7 @@ func TestReplayAppendLegacyCatalogWALTextType(t *testing.T) {
 					require.NoError(t, vector.AppendAny(payload.Vecs[i], nil, true, payload.Vecs[i].MPool()))
 				}
 			}
-			node := &memoryNode{writeSchema: schema, data: containers.BuildBatch(
-				schema.AllTypes(), containers.Options{Allocator: mp},
-			)}
+			node := &memoryNode{writeSchema: schema, data: batch.NewBatchWithDeletesTypes(schema.AllTypes(), mp)}
 			defer node.data.Close()
 			normalizeLegacyCatalogWALTypes(tc.tableID, payload, schema)
 			err := node.ApplyAppendAtLocked(payload, 0, schema, nil)
@@ -544,7 +539,7 @@ func TestSchemaEvolutionPersistedNodeOracle(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer func() { require.Zero(t, mp.CurrNB()); mpool.DeleteMPool(mp) }()
 	rt := dbutils.NewRuntime(dbutils.WithRuntimeObjectFS(fs), dbutils.WithRuntimeTransientPool(
-		containers.NewVectorPool("oracle", 0, containers.WithMPool(mp))))
+		vector.NewVectorPool("oracle", 0, vector.WithMPool(mp))))
 	cat := catalog.MockCatalog(nil)
 	defer cat.Close()
 	db, err := cat.CreateDBEntry("db", "", "", nil)

@@ -22,12 +22,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"go.uber.org/zap"
@@ -102,7 +102,7 @@ func (db *txnDB) Close() error {
 	return err
 }
 
-func (db *txnDB) BatchDedup(id uint64, pk containers.Vector) (err error) {
+func (db *txnDB) BatchDedup(id uint64, pk *vector.Vector) (err error) {
 	table, err := db.getOrSetTable(id)
 	if err != nil {
 		return err
@@ -128,7 +128,7 @@ func (db *txnDB) Append(ctx context.Context, id uint64, bat *batch.BatchWithDele
 func (db *txnDB) AddDataFiles(
 	ctx context.Context,
 	tid uint64,
-	stats containers.Vector) error {
+	stats *vector.Vector) error {
 	table, err := db.getOrSetTable(tid)
 	if err != nil {
 		return err
@@ -141,7 +141,7 @@ func (db *txnDB) AddDataFiles(
 
 func (db *txnDB) RangeDelete(
 	id *common.ID, start, end uint32,
-	pkVec containers.Vector, dt handle.DeleteType,
+	pkVec *vector.Vector, dt handle.DeleteType,
 ) (err error) {
 	table, err := db.getOrSetTable(id.TableID)
 	if err != nil {
@@ -154,8 +154,8 @@ func (db *txnDB) RangeDelete(
 }
 
 func (db *txnDB) DeleteByPhyAddrKeys(
-	id *common.ID, rowIDVec containers.Vector,
-	pkVec containers.Vector, dt handle.DeleteType,
+	id *common.ID, rowIDVec *vector.Vector,
+	pkVec *vector.Vector, dt handle.DeleteType,
 ) (err error) {
 	table, err := db.getOrSetTable(id.TableID)
 	if err != nil {
