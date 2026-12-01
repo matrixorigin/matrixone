@@ -74,7 +74,23 @@ func (node *Update) Format(ctx *FmtCtx) {
 	}
 	if node.From != nil {
 		ctx.WriteByte(' ')
-		node.From.Format(ctx)
+		from := node.From
+		// UPDATE FROM has historically grouped nested right joins in its
+		// display output. Executable SQL already preserves joins and commas
+		// through the shared join formatter.
+		if !ctx.preserveExecutableSyntax {
+			for _, table := range from.Tables {
+				if joinTreeHasRightJoin(table) {
+					grouped := make(TableExprs, len(from.Tables))
+					for i, item := range from.Tables {
+						grouped[i] = parenthesizeRightJoins(item)
+					}
+					from = &From{Tables: grouped}
+					break
+				}
+			}
+		}
+		from.Format(ctx)
 	}
 	if node.Where != nil {
 		ctx.WriteByte(' ')
@@ -98,6 +114,45 @@ func (node *Update) HasReturning() bool { return len(node.Returning) > 0 }
 
 func (node *Update) GetStatementType() string { return "Update" }
 func (node *Update) GetQueryType() string     { return QueryTypeDML }
+
+// joinTreeHasRightJoin reports whether t contains a JoinTableExpr that appears
+// as a right operand of another JoinTableExpr — the shape that re-parses with
+// different associativity if printed without parentheses.
+func joinTreeHasRightJoin(t TableExpr) bool {
+	j, ok := t.(*JoinTableExpr)
+	if !ok {
+		return false
+	}
+	if _, rightIsJoin := j.Right.(*JoinTableExpr); rightIsJoin {
+		return true
+	}
+	return joinTreeHasRightJoin(j.Left) || joinTreeHasRightJoin(j.Right)
+}
+
+// parenthesizeRightJoins returns a copy of t in which any JoinTableExpr that
+// occupies a right-operand position is wrapped in ParenTableExpr. The original
+// AST is left untouched so this rewrite is safe to perform during Format only.
+func parenthesizeRightJoins(t TableExpr) TableExpr {
+	j, ok := t.(*JoinTableExpr)
+	if !ok {
+		return t
+	}
+	left := parenthesizeRightJoins(j.Left)
+	right := j.Right
+	if right != nil {
+		right = parenthesizeRightJoins(right)
+		if _, rightIsJoin := j.Right.(*JoinTableExpr); rightIsJoin {
+			right = NewParenTableExpr(right)
+		}
+	}
+	if left == j.Left && right == j.Right {
+		return t
+	}
+	clone := *j
+	clone.Left = left
+	clone.Right = right
+	return &clone
+}
 
 type UpdateExprs []*UpdateExpr
 
