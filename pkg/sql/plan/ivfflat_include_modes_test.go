@@ -373,22 +373,43 @@ func TestApplyIndicesForSortUsingIvfflat_ElidesImpliedVectorNotNullOnlyForSyncPo
 	})
 }
 
-func TestIvfScalarPreRequiresExactDomain(t *testing.T) {
-	for _, mode := range []string{"pre", "post"} {
+func TestIvfScalarPrefilterOwnsQualification(t *testing.T) {
+	for _, mode := range []string{"pre", "include", "post"} {
 		t.Run(mode, func(t *testing.T) {
 			builder, _, scan, scanID, index := newIvfIncludeModeTestBuilder(t)
 			scan.TableDef.Cols[0].Typ = plan.Type{Id: int32(types.T_varchar), Width: 32}
-			scan.FilterList = []*plan.Expr{makeIvfIncludeModeIsNotNullFilter(scan, 4)} // non-covered note
+			scan.ScanSnapshot = &plan.Snapshot{Tenant: &plan.SnapshotTenant{TenantID: 42}}
+			draw, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "rand", nil)
+			require.NoError(t, err)
+			sample, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "<", []*plan.Expr{draw, MakePlan2Float64ConstExprWithType(0.5)})
+			require.NoError(t, err)
+			access := makeCompositeUniqueInt32VecInFilterExpr(t, scan.BindingTags[0], 3, 10, 20)
+			scan.FilterList = []*plan.Expr{sample, access}
 			ctx := newIvfIncludeModeVectorSortContext(scan, scanID, mode, 0, 2)
-			_, err := builder.applyIndicesForSortUsingIvfflat(scanID, ctx, index, nil, nil)
+			_, err = builder.applyIndicesForSortUsingIvfflat(scanID, ctx, index, nil, nil)
 			require.NoError(t, err)
 			root := ctx.projNode.Children[0]
 			search := findIvfTableFunctionNode(builder, root)
 			require.NotNil(t, search)
+			require.Len(t, search.TblFuncExprList, 2) // no predicate SQL in the entries search
+			var owners []*plan.Node
+			for id := range reachableVectorJoinNodeIDs(builder.qry, root) {
+				node := builder.qry.Nodes[id]
+				for _, filter := range node.FilterList {
+					if exprCallsFunc(filter, "rand") {
+						owners = append(owners, node)
+					}
+				}
+			}
+			require.Len(t, owners, 1)
 			if mode == "post" {
+				require.Same(t, scan, owners[0])
 				require.Empty(t, search.RuntimeFilterProbeList)
 				return
 			}
+			require.NotSame(t, scan, owners[0])
+			require.Equal(t, []*plan.Expr{access}, scan.FilterList)
+			require.Equal(t, scan.ScanSnapshot, owners[0].ScanSnapshot)
 			require.Len(t, search.RuntimeFilterProbeList, 1)
 			probe := search.RuntimeFilterProbeList[0]
 			require.True(t, probe.UseMembershipFilter && probe.MustApply)

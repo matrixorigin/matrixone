@@ -91,5 +91,13 @@ where match(title, body) against('machine learning')
 order by id
 limit 5 offset 3;
 
+-- The matching row advances the sequence exactly once, including its PK lookup.
+create table once_doc(id varchar(24) primary key, body text);
+insert into once_doc values ('one','a database');
+create fulltext index ft_once on once_doc(body);
+create sequence calls start with 1;
+select id from once_doc where match(body) against('database') and nextval('calls') = '1';
+select currval('calls') as predicate_calls;
+
 set fulltext_bloom_filter_pushdown = 0;
 drop database ft_pushdown_test;

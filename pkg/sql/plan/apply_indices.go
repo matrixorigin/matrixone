@@ -160,6 +160,19 @@ func containsDynamicParam(expr *plan.Expr) bool {
 	return false
 }
 
+// copyScanForIndexPrefilter gives the qualified-PK producer its own bindings
+// and predicates. Keep the original scan intact until the rewrite is usable.
+func (builder *QueryBuilder) copyScanForIndexPrefilter(ctx *BindContext, scan *Node, filters []*Expr) int32 {
+	source := *scan
+	source.FilterList = filters
+	producer := DeepCopyNode(&source)
+	producer.ScanSnapshot = DeepCopySnapshot(scan.ScanSnapshot)
+	builder.rebindScanNode(producer)
+	id := builder.appendNode(producer, ctx)
+	builder.inheritIndexHints(id, scan.NodeId)
+	return id
+}
+
 func isRuntimeConstExpr(expr *plan.Expr) bool {
 	switch exprImpl := expr.Expr.(type) {
 	case *plan.Expr_Lit, *plan.Expr_P, *plan.Expr_V, *plan.Expr_Vec, *plan.Expr_T:
