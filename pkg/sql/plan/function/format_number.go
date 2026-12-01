@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package format
+package function
 
 import (
 	"bytes"
@@ -21,9 +21,6 @@ import (
 	"strings"
 	"unicode"
 )
-
-// FormatFunc is the locale format function signature.
-type FormatFunc func(string, string) (string, error)
 
 type formatRoundingMode uint8
 
@@ -35,17 +32,17 @@ const (
 	formatRoundHalfUp
 )
 
-// GetNumberFormat formats a string-domain value. The caller may pass a numeric
+// getNumberFormat formats a string-domain value. The caller may pass a numeric
 // prefix, but the value has already crossed the SQL string boundary and must
 // therefore use the approximate (ties-to-even) rounding contract.
-func GetNumberFormat(number, scale, locale string) (string, error) {
+func getNumberFormat(number, scale, locale string) (string, error) {
 	return getFormatFunctionWithLocaleMode(locale)(number, scale, formatRoundHalfEven)
 }
 
-// GetNumberFormatExact formats an exact DECIMAL/INTEGER value represented as
+// getNumberFormatExact formats an exact DECIMAL/INTEGER value represented as
 // decimal text. It intentionally shares parsing and locale grouping with
-// GetNumberFormat while retaining exact half-up rounding.
-func GetNumberFormatExact(number, scale, locale string) (string, error) {
+// getNumberFormat while retaining exact half-up rounding.
+func getNumberFormatExact(number, scale, locale string) (string, error) {
 	return getFormatFunctionWithLocaleMode(locale)(number, scale, formatRoundHalfUp)
 }
 
@@ -62,10 +59,10 @@ func getFormatFunctionWithLocaleMode(locale string) formatModeFunc {
 	return formatENUSWithMode
 }
 
-// IsValidLocale reports whether locale names a supported FORMAT locale.
+// isValidLocale reports whether locale names a supported FORMAT locale.
 // Anything else falls back to en_US and, in MySQL terms, warrants an
 // ER_UNKNOWN_LOCALE warning from the caller.
-func IsValidLocale(locale string) bool {
+func isValidLocale(locale string) bool {
 	// The supported registry uses five-byte language_region names. Reject
 	// other lengths before lowercasing so unknown input cannot allocate a
 	// full-size copy merely to decide whether to emit a diagnostic.
@@ -218,56 +215,36 @@ var localeToFormatFunctionInsensitive = func() map[string]formatModeFunc {
 }()
 
 // format number like 20,000,000.0000
-func formatENUS(number string, scale string) (string, error) {
-	return formatENUSWithMode(number, scale, formatRoundHalfEven)
-}
-
 func formatENUSWithMode(number, scale string, mode formatRoundingMode) (string, error) {
-	return format(number, scale, []byte{','}, []byte{'.'}, mode)
+	return formatNumber(number, scale, []byte{','}, []byte{'.'}, mode)
 }
 
 // format number like 20000000.0000
-func formatARSA(number string, scale string) (string, error) {
-	return formatARSAWithMode(number, scale, formatRoundHalfEven)
-}
-
 func formatARSAWithMode(number, scale string, mode formatRoundingMode) (string, error) {
-	return format(number, scale, []byte{}, []byte{'.'}, mode)
+	return formatNumber(number, scale, []byte{}, []byte{'.'}, mode)
 }
 
 // format number like 20.000.000,0000
-func formatBEBY(number string, scale string) (string, error) {
-	return formatBEBYWithMode(number, scale, formatRoundHalfEven)
-}
-
 func formatBEBYWithMode(number, scale string, mode formatRoundingMode) (string, error) {
-	return format(number, scale, []byte{'.'}, []byte{','}, mode)
+	return formatNumber(number, scale, []byte{'.'}, []byte{','}, mode)
 }
 
 // format number like 20 000 000,0000
-func formatBGBG(number string, scale string) (string, error) {
-	return formatBGBGWithMode(number, scale, formatRoundHalfEven)
-}
-
 func formatBGBGWithMode(number, scale string, mode formatRoundingMode) (string, error) {
-	return format(number, scale, []byte{' '}, []byte{','}, mode)
+	return formatNumber(number, scale, []byte{' '}, []byte{','}, mode)
 }
 
 // format number like 20'000'000.0000
-func formatDECH(number string, scale string) (string, error) {
-	return formatDECHWithMode(number, scale, formatRoundHalfEven)
-}
-
 func formatDECHWithMode(number, scale string, mode formatRoundingMode) (string, error) {
-	return format(number, scale, []byte{'\''}, []byte{'.'}, mode)
+	return formatNumber(number, scale, []byte{'\''}, []byte{'.'}, mode)
 }
 
 func formatCAESWithMode(number, scale string, mode formatRoundingMode) (string, error) {
-	return format(number, scale, []byte{}, []byte{','}, mode)
+	return formatNumber(number, scale, []byte{}, []byte{','}, mode)
 }
 
 func formatITCHWithMode(number, scale string, mode formatRoundingMode) (string, error) {
-	return format(number, scale, []byte{'\''}, []byte{','}, mode)
+	return formatNumber(number, scale, []byte{'\''}, []byte{','}, mode)
 }
 
 func formatIndianWithMode(number, scale string, mode formatRoundingMode) (string, error) {
@@ -276,7 +253,7 @@ func formatIndianWithMode(number, scale string, mode formatRoundingMode) (string
 
 const maxFormatDecimals = 30
 
-func format(number, scale string, comma, decimalPoint []byte, mode formatRoundingMode) (string, error) {
+func formatNumber(number, scale string, comma, decimalPoint []byte, mode formatRoundingMode) (string, error) {
 	return formatWithGrouping(number, scale, comma, decimalPoint, 3, 3, mode)
 }
 

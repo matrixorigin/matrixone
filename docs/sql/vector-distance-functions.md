@@ -231,7 +231,8 @@ Notes:
 ## Where it is implemented
 
 - SQL registration: `pkg/sql/plan/function/list_builtIn.go`.
-- Scalar functions: `pkg/sql/plan/function/func_binary.go`, `pkg/vectorize/moarray/external.go`;
+- Scalar functions: `pkg/sql/plan/function/func_binary.go`,
+  `pkg/sql/plan/function/array_math.go`;
   `vecf8`/`vecf4`: `pkg/sql/plan/function/func_vecblock.go`.
 - Kernels: `pkg/vectorindex/metric/` (`InnerProduct` returns `-dot`); `vecf8`/`vecf4`:
   `pkg/vectorindex/metric/distance_func_vecblock*.go`.

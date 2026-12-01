@@ -209,9 +209,6 @@
 /pkg/util/metric/v2 @aptend @XuPeng-SH
 /pkg/util/fault @XuPeng-SH
 
-# pkg/vectorize
-/pkg/vectorize @XuPeng-SH @aptend
-
 # engines and engine related stuff
 /pkg/vm @XuPeng-SH
 /pkg/vm/engine @XuPeng-SH
