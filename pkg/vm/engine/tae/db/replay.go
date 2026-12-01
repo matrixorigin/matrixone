@@ -30,12 +30,12 @@ import (
 	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/driver"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/wal"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnimpl"
 )
@@ -270,7 +270,7 @@ func (replayer *WalReplayer) postReplayWal() error {
 	return replayer.db.Catalog.RecurLoop(processor)
 }
 
-func (replayer *WalReplayer) RecordReplayAObjectCreate(id *common.ID, isTombstone bool, ts types.TS) {
+func (replayer *WalReplayer) RecordReplayAObjectCreate(id *model.ID, isTombstone bool, ts types.TS) {
 	key := replayAObjectCreateKey{
 		dbID:        id.DbID,
 		tableID:     id.TableID,

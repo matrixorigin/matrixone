@@ -45,9 +45,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	catalog2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	testutil2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/test/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -456,7 +456,7 @@ func Test_ShardingHandler(t *testing.T) {
 		rel, _ := database.GetRelationByName(schema.Name)
 
 		iter := rel.MakeObjectIt(false)
-		var blkId *common.ID
+		var blkId *model.ID
 		for iter.Next() {
 			if !iter.GetObject().IsAppendable() {
 				continue
@@ -653,7 +653,7 @@ func Test_ShardingRemoteReader(t *testing.T) {
 		rel, _ := database.GetRelationByName(schema.Name)
 
 		iter := rel.MakeObjectIt(false)
-		var blkId *common.ID
+		var blkId *model.ID
 		for iter.Next() {
 			if !iter.GetObject().IsAppendable() {
 				continue
@@ -953,7 +953,7 @@ func Test_ShardingTableDelegate(t *testing.T) {
 		rel, _ := database.GetRelationByName(schema.Name)
 
 		iter := rel.MakeObjectIt(false)
-		var blkId *common.ID
+		var blkId *model.ID
 		for iter.Next() {
 			if !iter.GetObject().IsAppendable() {
 				continue
@@ -1137,7 +1137,7 @@ func Test_ShardingLocalReader(t *testing.T) {
 		rel, _ := database.GetRelationByName(schema.Name)
 
 		iter := rel.MakeObjectIt(false)
-		var blkId *common.ID
+		var blkId *model.ID
 		for iter.Next() {
 			if !iter.GetObject().IsAppendable() {
 				continue

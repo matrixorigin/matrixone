@@ -25,7 +25,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"github.com/stretchr/testify/assert"
@@ -60,7 +59,7 @@ func TestAppendCmdDamagedBatch(t *testing.T) {
 	defer cmd.Data.Close()
 	cmd.Attrs = schema.Attrs()
 	var batchSize bytes.Buffer
-	_, err := cmd.Data.WriteWAL(&batchSize, cmd.Attrs, common.DefaultAllocator)
+	_, err := cmd.Data.WriteWAL(&batchSize, cmd.Attrs, engine.DefaultAllocator)
 	require.NoError(t, err)
 	buf, err := cmd.MarshalBinary()
 	require.NoError(t, err)
@@ -159,7 +158,7 @@ func TestRecoverCheckpointAppendNames(t *testing.T) {
 			if scenario == "incomplete" {
 				attrs, typs = attrs[:2], typs[:2]
 			}
-			bat := batch.NewBatchWithDeletesTypes(typs, common.DefaultAllocator)
+			bat := batch.NewBatchWithDeletesTypes(typs, engine.DefaultAllocator)
 			defer bat.Close()
 			require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(1), false, bat.Vecs[0].MPool()))
 			if scenario != "wrong_type" {

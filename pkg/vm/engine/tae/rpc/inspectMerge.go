@@ -26,8 +26,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/merge"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/spf13/cobra"
 )
 
@@ -281,7 +281,7 @@ func (arg *mergeShowArg) Run() error {
 			stat := obj.GetObjectStats()
 			if checkTime &&
 				obj.GetCreatedAt().Physical() < merge.ReleaseDate &&
-				stat.OriginSize() > common.DefaultMinOsizeQualifiedBytes {
+				stat.OriginSize() > options.DefaultMinOsizeQualifiedBytes {
 				continue
 			}
 			statsList = append(statsList, stat)

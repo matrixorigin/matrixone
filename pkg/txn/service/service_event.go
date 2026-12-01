@@ -20,6 +20,7 @@ import (
 	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 )
 
@@ -57,7 +58,7 @@ type waiter struct {
 		notified bool
 		// The wait will held by notifier and the place to use waiter. The waiter can only be recycled to
 		// sync.Pool if it is no longer referenced by any.
-		ref int
+		ref refs.LockedCount
 	}
 }
 
@@ -65,7 +66,7 @@ func (w *waiter) ref() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	w.mu.ref++
+	w.mu.ref.Retain()
 }
 
 func (w *waiter) unref() {
@@ -77,10 +78,7 @@ func (w *waiter) unref() {
 }
 
 func (w *waiter) unrefLocked() {
-	w.mu.ref--
-	if w.mu.ref < 0 {
-		panic("invalid ref value")
-	}
+	w.mu.ref.Release()
 }
 
 func (w *waiter) notify(status txn.TxnStatus) bool {

@@ -20,8 +20,8 @@ import (
 	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 )
 
 const MaxNodeRows = 10000
@@ -29,7 +29,7 @@ const MaxNodeRows = 10000
 type appendInfo struct {
 	seq              uint32
 	srcOff, srcLen   uint32
-	dest             common.ID
+	dest             model.ID
 	destOff, destLen uint32
 }
 
@@ -41,7 +41,7 @@ func EncodeAppendInfo(info *appendInfo) []byte {
 	return unsafe.Slice((*byte)(unsafe.Pointer(info)), AppendInfoSize)
 }
 
-func (info *appendInfo) GetDest() *common.ID {
+func (info *appendInfo) GetDest() *model.ID {
 	return &info.dest
 }
 func (info *appendInfo) GetSrcOff() uint32 {

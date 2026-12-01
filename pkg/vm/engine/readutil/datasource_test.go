@@ -31,7 +31,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio/mergeutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -372,13 +371,13 @@ func TestFastApplyDeletesByRowIds2(t *testing.T) {
 		"0196ce3f-ce26-7a59-8d9f-9336cc0c797e-0-0-7115", "0196ce3f-ce26-7a59-8d9f-9336cc0c797e-0-0-7234",
 	}
 
-	delRowIdVec := vector.NewVec(types.T_Rowid.ToType(), common.DefaultAllocator)
+	delRowIdVec := vector.NewVec(types.T_Rowid.ToType(), engine.DefaultAllocator)
 
 	for _, rowStr := range rowStrs {
 		rowId, err := types.ParseRowIdFromString(rowStr)
 		require.NoError(t, err)
 
-		err = vector.AppendFixed[types.Rowid](delRowIdVec, *rowId, false, common.DefaultAllocator)
+		err = vector.AppendFixed[types.Rowid](delRowIdVec, *rowId, false, engine.DefaultAllocator)
 		require.NoError(t, err)
 	}
 
@@ -402,7 +401,7 @@ func TestFastApplyDeletesByRowIds2(t *testing.T) {
 
 	{
 		err = mergeutil.SortColumnsByIndex(
-			[]*vector.Vector{delRowIdVec}, 0, common.DefaultAllocator)
+			[]*vector.Vector{delRowIdVec}, 0, engine.DefaultAllocator)
 		require.NoError(t, err)
 
 		rowIds = vector.MustFixedColNoTypeCheck[types.Rowid](delRowIdVec)

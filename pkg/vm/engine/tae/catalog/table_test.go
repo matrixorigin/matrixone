@@ -25,8 +25,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	apipb "github.com/matrixorigin/matrixone/pkg/pb/api"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/data"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 )
 
@@ -43,15 +43,15 @@ func (*nilReplayDataFactory) MakeObjectFactory() ObjectDataFactory {
 func TestTableObjectStats(t *testing.T) {
 	db := MockDBEntryWithAccInfo(0, 0)
 	tbl := MockTableEntryWithDB(db, 1)
-	_, detail := tbl.ObjectStats(common.PPL4, 0, 1, false)
+	_, detail := tbl.ObjectStats(model.PPL4, 0, 1, false)
 	require.Equal(t, "DATA\n", detail.String())
 
 	tbl.dataObjects.Set(MockObjEntryWithTbl(tbl, 10, false))
-	_, detail = tbl.ObjectStats(common.PPL3, 0, 1, false)
+	_, detail = tbl.ObjectStats(model.PPL3, 0, 1, false)
 	require.Equal(t, "DATA\n\n00000000-0000-0000-0000-000000000000_0\n    loaded:true, lv: 0, oSize:0B, cSzie:10B, rows:1, zm: ZM(ANY)0[<nil>,<nil>]--\n", detail.String())
 
 	tbl.tombstoneObjects.Set(MockObjEntryWithTbl(tbl, 20, true))
-	_, detail = tbl.ObjectStats(common.PPL4, 0, 1, true)
+	_, detail = tbl.ObjectStats(model.PPL4, 0, 1, true)
 	require.Equal(t, "TOMBSTONES\n\n000000000000_0 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABQAAAAAAAAAAA==\n", detail.String())
 }
 
