@@ -35,7 +35,7 @@ func updateNewColumnInTableDef(
 ) error {
 	ctx := cctx.GetContext()
 
-	nTy, err := getTypeFromAst(ctx, nColSpec.Type)
+	nTy, err := getDDLColumnType(ctx, nColSpec, enumDDLDefault{})
 	if err != nil {
 		return err
 	}
@@ -43,7 +43,7 @@ func updateNewColumnInTableDef(
 		return err
 	}
 
-	if !applyColumnCharset(&nTy, nColSpec.Attributes) {
+	if !isEnumPlanType(&nTy) && !applyColumnCharset(&nTy, nColSpec.Attributes) {
 		return moerr.NewNotSupported(ctx, "only utf8mb4 and utf8mb4_bin are supported on CHAR, VARCHAR and TEXT columns")
 	}
 

@@ -30,6 +30,7 @@ func TestAlterCopyEnumDomainPreservation(t *testing.T) {
 	}{
 		{"identical bytes, different domain", pb.Type{Id: int32(types.T_enum), Enumvalues: "2#1:a1:b", EnumEncoding: types.EnumEncodingLegacy}, pb.Type{Id: int32(types.T_enum), Enumvalues: "2#1:a1:b", EnumEncoding: types.EnumEncodingFramed}, false},
 		{"same domain, different encoding", pb.Type{Id: int32(types.T_enum), Enumvalues: "a,b", EnumEncoding: types.EnumEncodingLegacy}, pb.Type{Id: int32(types.T_enum), Enumvalues: "2#1:a1:b", EnumEncoding: types.EnumEncodingFramed}, true},
+		{"same members, different collation", pb.Type{Id: int32(types.T_enum), Enumvalues: "a,b", EnumCollation: types.EnumCollationUTF8Bin}, pb.Type{Id: int32(types.T_enum), Enumvalues: "a,b", EnumCollation: types.EnumCollationGeneralCI}, false},
 		{"malformed framed domain", pb.Type{Id: int32(types.T_enum), Enumvalues: "broken", EnumEncoding: types.EnumEncodingFramed}, pb.Type{Id: int32(types.T_enum), Enumvalues: "broken", EnumEncoding: types.EnumEncodingFramed}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

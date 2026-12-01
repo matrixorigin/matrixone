@@ -81,12 +81,6 @@ func BenchmarkInsert(b *testing.B) {
 
 	originStr := "0123456789"
 	testExpr := tree.NewNumVal(originStr, originStr, false, tree.P_char)
-	targetT := &plan.Expr{
-		Typ: targetType,
-		Expr: &plan.Expr_T{
-			T: &plan.TargetType{},
-		},
-	}
 	ctx := context.TODO()
 	for i := 0; i < b.N; i++ {
 		binder := NewDefaultBinder(ctx, nil, nil, targetType, nil)
@@ -94,7 +88,7 @@ func BenchmarkInsert(b *testing.B) {
 		if err != nil {
 			break
 		}
-		_, err = forceCastExpr2(ctx, expr, typ, targetT)
+		_, err = forceAssignmentCastExpr(ctx, expr, targetType)
 		if err != nil {
 			break
 		}

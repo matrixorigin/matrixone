@@ -147,14 +147,14 @@ func TestEnumValueIndexPreservesParseEnumSemantics(t *testing.T) {
 		"low,LOW,2,high,high",
 		"K,K,Σ,ς,σ",
 	} {
-		index := buildEnumMemberIndex(strings.Split(definition, ","))
-		require.NotNil(t, index)
+		index, err := types.NewEnumLookup(strings.Split(definition, ","), types.EnumCollationLegacy, true)
+		require.NoError(t, err)
 		for _, input := range []string{
 			"low", "LOW", "LoW", "2", "0x2", "K", "k", "Σ", "ς", "σ",
 			"missing", "0", "65537", "18446744073709551615",
 		} {
 			want, wantErr := types.ParseEnum(definition, input)
-			got, gotErr := index.parse(input)
+			got, gotErr := index.Parse(input)
 			require.Equal(t, want, got, "definition=%q input=%q", definition, input)
 			if wantErr == nil {
 				require.NoError(t, gotErr, "definition=%q input=%q", definition, input)
@@ -164,12 +164,12 @@ func TestEnumValueIndexPreservesParseEnumSemantics(t *testing.T) {
 		}
 	}
 
-	require.Nil(t, buildEnumValueIndexForBatch(nil, 1024))
+	require.False(t, shouldIndexEnumDomain(nil, 1024))
 	largeDefinition := strings.Repeat("a,", 1023) + "a"
-	require.Nil(t, buildEnumValueIndexForBatch(strings.Split(largeDefinition, ","), 8))
-	require.Nil(t, buildEnumValueIndexForBatch(strings.Split("a,b,c,d,e,f,g", ","), 1024))
-	require.Nil(t, buildEnumValueIndexForBatch(strings.Split("a,b,c,d,e,f,g,h", ","), enumValueIndexMinRows-1))
-	require.NotNil(t, buildEnumValueIndexForBatch(strings.Split("a,b,c,d,e,f,g,h", ","), enumValueIndexMinRows))
+	require.False(t, shouldIndexEnumDomain(strings.Split(largeDefinition, ","), 8))
+	require.False(t, shouldIndexEnumDomain(strings.Split("a,b,c,d,e,f,g", ","), 1024))
+	require.False(t, shouldIndexEnumDomain(strings.Split("a,b,c,d,e,f,g,h", ","), enumValueIndexMinRows-1))
+	require.True(t, shouldIndexEnumDomain(strings.Split("a,b,c,d,e,f,g,h", ","), enumValueIndexMinRows))
 }
 
 func BenchmarkEnumValueIndex(b *testing.B) {
@@ -203,12 +203,12 @@ func BenchmarkEnumValueIndex(b *testing.B) {
 			b.Run(prefix+"/indexed", func(b *testing.B) {
 				b.ReportAllocs()
 				for i := 0; i < b.N; i++ {
-					index := buildEnumValueIndexForBatch(strings.Split(definition, ","), batchSize)
-					if index == nil {
-						b.Fatal("batch should use the enum value index")
+					index, err := types.NewEnumLookup(strings.Split(definition, ","), types.EnumCollationLegacy, true)
+					if err != nil {
+						b.Fatal(err)
 					}
 					for row := 0; row < batchSize; row++ {
-						if _, err := index.parse(input.value); err != nil {
+						if _, err := index.Parse(input.value); err != nil {
 							b.Fatal(err)
 						}
 					}
@@ -536,6 +536,89 @@ func TestEnumChangingDomains(t *testing.T) {
 	}
 }
 
+func TestEnumToEnumAssignment(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	proc.SetStmtProfile(&process.StmtProfile{})
+	text, integer, enum := types.T_varchar.ToType(), types.T_int64.ToType(), types.T_enum.ToType()
+	// Vary both domain codecs and target collation in the same vector.
+	inputs := []FunctionTestInput{
+		NewFunctionTestInput(text, []string{"a,A", "3#0:1:A1:2", "a,A", "a,A", "a,A", "3#0:1:A1:2"}, nil),
+		NewFunctionTestInput(enum, []types.Enum{1, 2, 0, 1, 3, 3}, []bool{false, false, false, true, false, false}),
+		NewFunctionTestInput(integer, []int64{0, 1, 0, 0, 0, 1}, nil),
+		NewFunctionTestInput(integer, []int64{2, 2, 2, 2, 3, 2}, nil),
+		NewFunctionTestInput(text, []string{"A,a,unused", "3#1:A0:1:2", "A,a", "A,a", "x,y,Á", "3#1:A0:1:2"}, nil),
+		NewFunctionTestInput(integer, []int64{0, 1, 0, 0, 0, 1}, nil),
+	}
+	result := NewFunctionTestResult(enum, false, []types.Enum{2, 1, 0, 0, 1, 3}, []bool{false, false, false, true, false, false})
+	check := NewFunctionTestCase(proc, inputs, result, castEnumToEnum)
+	ok, info := check.Run()
+	require.True(t, ok, info)
+
+	// A CASE branch can exclude a row whose stored ordinal would fail to decode.
+	inputs[1] = NewFunctionTestInput(enum, []types.Enum{1, 2, 0, 1, 3, 99}, []bool{false, false, false, true, false, false})
+	result = NewFunctionTestResult(enum, false, []types.Enum{2, 1, 0, 0, 1, 0}, []bool{false, false, false, true, false, true})
+	check = NewFunctionTestCase(proc, inputs, result, func(args []*vector.Vector, out vector.FunctionResultWrapper, p *process.Process, n int, _ *FunctionSelectList) error {
+		mask := &FunctionSelectList{AnyNull: true, SelectList: []bool{true, true, true, true, true, false}}
+		return castEnumToEnum(args, out, p, n, mask)
+	})
+	ok, info = check.Run()
+	require.True(t, ok, info)
+
+	for _, tc := range []struct {
+		name         string
+		value        types.Enum
+		ignore, fail bool
+	}{
+		{"missing target label in strict mode", 2, false, true},
+		{"missing target label under IGNORE", 2, true, false},
+		{"invalid source ordinal under IGNORE", 3, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", tc.ignore)
+			args := []FunctionTestInput{
+				NewFunctionTestConstInput(text, []string{"a"}, nil),
+				NewFunctionTestInput(enum, []types.Enum{tc.value}, nil),
+				NewFunctionTestConstInput(integer, []int64{0}, nil),
+				NewFunctionTestConstInput(integer, []int64{2}, nil),
+				NewFunctionTestConstInput(text, []string{"a,missing"}, nil),
+				NewFunctionTestConstInput(integer, []int64{0}, nil),
+			}
+			want := NewFunctionTestResult(enum, tc.fail, []types.Enum{0}, nil)
+			check := NewFunctionTestCase(proc, args, want, castEnumToEnum)
+			ok, info := check.Run()
+			require.True(t, ok, info)
+		})
+	}
+}
+
+func TestEnumCollationPerRow(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	proc.SetStmtProfile(&process.StmtProfile{})
+	proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", true)
+	text, integer, enum := types.T_varchar.ToType(), types.T_int64.ToType(), types.T_enum.ToType()
+	inputs := []FunctionTestInput{
+		NewFunctionTestConstInput(text, []string{"a,A", "a,A", "a,A", "a,A"}, nil),
+		NewFunctionTestInput(text, []string{"A", "A", "Á", "A"}, nil),
+		NewFunctionTestConstInput(integer, []int64{0, 0, 0, 0}, nil),
+		NewFunctionTestInput(integer, []int64{0, 2, 3, 0}, []bool{false, false, false, true}),
+	}
+	check := NewFunctionTestCase(proc, inputs, NewFunctionTestResult(enum, false, []types.Enum{1, 2, 1, 0}, []bool{false, false, false, true}), CastValueToIndex)
+	ok, info := check.Run()
+	require.True(t, ok, info)
+
+	// An unknown schema tag must still be rejected for a NULL value under IGNORE.
+	for _, tag := range []int64{-1, 1, 1<<32 + 2} {
+		check = NewFunctionTestCase(proc, []FunctionTestInput{
+			NewFunctionTestConstInput(text, []string{"a,A"}, nil),
+			NewFunctionTestInput(text, []string{""}, []bool{true}),
+			NewFunctionTestConstInput(integer, []int64{0}, nil),
+			NewFunctionTestConstInput(integer, []int64{tag}, nil),
+		}, NewFunctionTestResult(enum, true, nil, nil), CastValueToIndex)
+		ok, info = check.Run()
+		require.True(t, ok, info)
+	}
+}
+
 func TestEnumEncodingIgnoreAndNull(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	proc.SetStmtProfile(&process.StmtProfile{})
@@ -612,5 +695,5 @@ func TestFramedEnumIndexedBatch(t *testing.T) {
 	}, NewFunctionTestResult(types.T_enum.ToType(), false, expected, nil), CastValueToIndex)
 	ok, info := check.Run()
 	require.True(t, ok, info)
-	require.Nil(t, buildEnumValueIndexForBatch(types.EnumMembers{"a,b,c,d,e", "f,g,h,i"}, 64))
+	require.False(t, shouldIndexEnumDomain(types.EnumMembers{"a,b,c,d,e", "f,g,h,i"}, 64))
 }
