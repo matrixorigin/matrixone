@@ -1804,8 +1804,8 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead
 				}
 
 			} else if err := func() error {
-				// The range is read before the writer runs; its backing is freed once the
-				// writer returns.
+				// Each part of the range is written once its request ends; the stream's
+				// backing is freed once the writer returns.
 				reader, err := s.openStream(ctx, rangeOf(entryRange(entry)))
 				if err != nil {
 					return sparseErr(err)
@@ -1839,7 +1839,17 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead
 				if err != nil {
 					return err
 				}
-				*ptr = s.streamOf(data)
+				reader, err := s.streamOf(ctx, data, func() (io.ReadCloser, error) {
+					r, err := s.openStream(ctx, rangeOf(entryRange(entry)))
+					if err != nil {
+						return nil, sparseErr(err)
+					}
+					return r, nil
+				})
+				if err != nil {
+					return err
+				}
+				*ptr = reader
 
 			} else {
 				reader, err := s.openStream(ctx, rangeOf(entryRange(entry)))
@@ -2395,6 +2405,29 @@ type streamPart struct {
 	// last is set when the stream ends with this part.
 	last bool
 	err  error
+	// sized, when set, is the stream whose buffer the part takes once its request is
+	// open, of at most size bytes.
+	sized *objectStream
+	size  int64
+}
+
+// openedBuf returns the buffer of p once its request is open: when p.sized is set, the
+// buffer of that stream, taken of at most p.size bytes and at most the rest of the
+// object as its size is known then; otherwise nil.
+func (p *streamPart) openedBuf() []byte {
+	r := p.sized
+	if r == nil {
+		return nil
+	}
+	n := p.size
+	if end := r.end(); end >= 0 {
+		n = max(min(n, end-r.rr.start), 1)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.own = getFlightBuf(n)
+	p.buf = r.own
+	return p.buf
 }
 
 func (p *streamPart) markOpened() {
@@ -2426,9 +2459,12 @@ type objectStream struct {
 	tracker *ReadWaitTracker
 
 	mu sync.Mutex
-	// own is the part buffer of the stream; ownUsed is set while a part holds it.
+	// own is the part buffer of the stream, nil until known or read into; ownUsed is set
+	// while a part holds it.
 	own     []byte
 	ownUsed bool
+	// identity, once set, is the version of the object every part after the first reads.
+	identity *ObjectIdentity
 	// next is the start of the next part to request.
 	next     int64
 	cur      *streamPart
@@ -2445,11 +2481,9 @@ func (s *S3FS) openStream(ctx context.Context, rr rangeRead) (*objectStream, err
 	t0 := time.Now()
 	defer func() { metric.FSReadDurationGetReader.Observe(time.Since(t0).Seconds()) }()
 	r := &objectStream{s: s, rr: rr, size: newObjectSizeNote(), next: rr.start, tracker: ReadWaitTrackerFromContext(ctx)}
-	own := streamPartSize
 	if rr.end >= 0 {
-		own = min(own, rr.end-rr.start)
+		r.own = getFlightBuf(min(streamPartSize, rr.end-rr.start))
 	}
-	r.own = getFlightBuf(max(own, 0))
 	r.ctx, r.cancel = context.WithCancel(withoutReadWaitTracking(ctx))
 	r.mu.Lock()
 	p := r.startLocked()
@@ -2492,7 +2526,11 @@ func (r *objectStream) startLocked() *streamPart {
 	if r.cur != nil && (r.cur.last || r.cur.err != nil) {
 		return nil
 	}
-	start, stop := r.next, r.next+int64(len(r.own))
+	partSize := streamPartSize
+	if r.own != nil {
+		partSize = int64(len(r.own))
+	}
+	start, stop := r.next, r.next+partSize
 	if stop < start {
 		stop = math.MaxInt64
 	}
@@ -2505,7 +2543,12 @@ func (r *objectStream) startLocked() *streamPart {
 	g := r.s.server
 	p := &streamPart{opened: make(chan struct{}), done: make(chan struct{}), class: requestClassOf(r.ctx)}
 	if !r.ownUsed {
-		r.ownUsed, p.own, p.buf = true, true, r.own[:stop-start]
+		r.ownUsed, p.own = true, true
+		if r.own != nil {
+			p.buf = r.own[:stop-start]
+		} else {
+			p.sized, p.size = r, stop-start
+		}
 	} else {
 		charge := flightBufSize(stop - start)
 		if !g.takeMemory(charge, p.class) {
@@ -2514,6 +2557,13 @@ func (r *objectStream) startLocked() *streamPart {
 		p.buf, p.charge = getFlightBuf(stop-start), charge
 	}
 	first := start == r.rr.start
+	if !first && r.identity == nil && r.rr.identity == nil {
+		if _, ok := g.raw.(objectStorageIdentityReader); ok {
+			if etag := r.size.eTag(); etag != "" {
+				r.identity = &ObjectIdentity{ETag: etag, Size: max(r.size.size(), 0)}
+			}
+		}
+	}
 	r.next, r.ahead = stop, p
 	go func() {
 		defer p.markOpened()
@@ -2524,6 +2574,8 @@ func (r *objectStream) startLocked() *streamPart {
 		if first {
 			rr.objectSize = r.size
 			rr.firstPart = start == 0 && r.rr.end < 0
+		} else if r.identity != nil {
+			rr.identity = r.identity
 		}
 		res, err := g.Do(r.ctx, rr)
 		var closeErr *bodyCloseError
@@ -2687,12 +2739,26 @@ func (r *objectStream) Close() error {
 	return r.closeErr
 }
 
-// streamOf returns the reader of a stream of a copy of data in a buffer it owns until
-// it closes, outside the memory of the server.
-func (s *S3FS) streamOf(data []byte) *streamReader {
-	buf := getFlightBuf(int64(len(data)))
+// streamOf returns the reader of a stream of data, which the read holds, of a copy of it
+// in a buffer it owns until it closes: outside the memory of the server when data is at
+// most a part, else charged to it when that fits now. Otherwise it returns open, a stream
+// that reads the bytes again.
+func (s *S3FS) streamOf(ctx context.Context, data []byte, open func() (io.ReadCloser, error)) (io.ReadCloser, error) {
+	size := int64(len(data))
+	release := func() {}
+	if size > streamPartSize {
+		charge, c := flightBufSize(size), requestClassOf(ctx)
+		if !s.server.takeMemory(charge, c) {
+			return open()
+		}
+		release = func() { s.server.freeMemory(charge, c) }
+	}
+	buf := getFlightBuf(size)
 	copy(buf, data)
-	return heldStream(bytes.NewReader(buf), int64(len(data)), func() { putFlightBuf(buf) })
+	return heldStream(bytes.NewReader(buf), size, func() {
+		putFlightBuf(buf)
+		release()
+	}), nil
 }
 
 // streamReader reads the size bytes of at, held where they are, which release gives back

@@ -848,6 +848,9 @@ func readRangeBody(ctx context.Context, raw ObjectStorage, rr rangeRead) ([]byte
 		return nil, 0, err
 	}
 	rr.progress.opened()
+	if rr.buf == nil && rr.progress.stream != nil {
+		rr.buf = rr.progress.stream.openedBuf()
+	}
 	activeReads.Inc()
 	defer activeReads.Dec()
 	var data []byte
@@ -974,7 +977,7 @@ func (e *bodyCloseError) Error() string { return e.err.Error() }
 func (e *bodyCloseError) Unwrap() error { return e.err }
 
 // fillProgress is where a read records the bytes it writes into a part of a download,
-// or that the request of a stream's part is open. Recording takes only the download's own
+// or that the request of a stream's part is open, and takes that part's buffer then. Recording takes only the download's own
 // short lock and never waits.
 type fillProgress struct {
 	download *objectDownload

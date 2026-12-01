@@ -6727,3 +6727,104 @@ func TestStreamReadsBoundedParts(t *testing.T) {
 		})
 	}
 }
+
+// A stream's parts read one version of the object: a part after the object is replaced
+// fails the stream as changed, never returning bytes of two versions. Control: an
+// unchanged object reads whole.
+func TestStreamPartsReadOneVersion(t *testing.T) {
+	SetStreamPartSizeForTest(t, 4<<10)
+	for _, replace := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replace=%v", replace), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			fs, _, _ := newPrefetchRangeFS(t, 0, 16)
+			v1, v2 := bytes.Repeat([]byte("a"), 10<<10), bytes.Repeat([]byte("b"), 10<<10)
+			var mu sync.Mutex
+			data, etag := v1, `"v1"`
+			fs.server.raw = awsStorageOver(func(r *http.Request) (*http.Response, error) {
+				first, last, _ := strings.Cut(strings.TrimPrefix(r.Header.Get("Range"), "bytes="), "-")
+				start, _ := strconv.Atoi(first)
+				end, _ := strconv.Atoi(last)
+				mu.Lock()
+				if replace && start > 0 {
+					data, etag = v2, `"v2"`
+				}
+				cur, tag := data, etag
+				mu.Unlock()
+				if m := r.Header.Get("If-Match"); m != "" && m != tag {
+					return &http.Response{StatusCode: http.StatusPreconditionFailed, Header: make(http.Header), Body: http.NoBody, Request: r}, nil
+				}
+				end = min(end+1, len(cur))
+				return &http.Response{StatusCode: http.StatusPartialContent, ContentLength: int64(end - start),
+					Header: http.Header{"Content-Length": {strconv.Itoa(end - start)}, "Etag": {tag},
+						"Content-Range": {fmt.Sprintf("bytes %d-%d/%d", start, end-1, len(cur))}},
+					Body: io.NopCloser(bytes.NewReader(cur[start:end])), Request: r}, nil
+			})
+			for _, size := range []int64{-1, 10 << 10} {
+				var stream io.ReadCloser
+				require.NoError(t, fs.Read(ctx, &IOVector{FilePath: "object", Policy: SkipAllCache,
+					Entries: []IOEntry{{Size: size, ReadCloserForRead: &stream}}}))
+				got, err := io.ReadAll(stream)
+				require.NoError(t, stream.Close())
+				if replace {
+					require.ErrorIs(t, err, ErrObjectChanged, "read %d bytes: %q...", len(got), got[len(got)-1:])
+					mu.Lock()
+					data, etag = v1, `"v1"`
+					mu.Unlock()
+					continue
+				}
+				require.NoError(t, err)
+				require.Equal(t, v1, got)
+			}
+		})
+	}
+}
+
+// A stream of unknown size owns a part buffer of about its object's size once the first
+// response tells it.
+func TestStreamBufferFitsSmallObject(t *testing.T) {
+	fs, _, objects := newStreamPartFS(t, 1<<10)
+	var stream io.ReadCloser
+	require.NoError(t, fs.Read(t.Context(), &IOVector{FilePath: strconv.Itoa(1 << 10), Policy: SkipAllCache,
+		Entries: []IOEntry{{Size: -1, ReadCloserForRead: &stream}}}))
+	defer stream.Close()
+	got, err := io.ReadAll(stream)
+	require.NoError(t, err)
+	require.Equal(t, objects[1<<10], got)
+	r := stream.(*objectStream)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	require.Equal(t, flightBufSize(1<<10), int64(cap(r.own)))
+}
+
+// A stream of bytes the read already holds, larger than a part, copies them only into
+// memory of the budget that fits; otherwise it reads its range in parts. Both give the
+// bytes and free every charge once closed.
+func TestHeldBytesStreamBounded(t *testing.T) {
+	SetStreamPartSizeForTest(t, 4<<10)
+	for _, budget := range []int64{1, 64 << 20} {
+		t.Run(fmt.Sprintf("budget=%d", budget), func(t *testing.T) {
+			fs, _, data := newPrefetchRangeFS(t, 0, 64<<10)
+			fs.server.memoryLimit = budget
+			fs.server.raw = newBlackBoxStorage(fs.server.raw, func(string, int64) bool { return false })
+			var stream io.ReadCloser
+			var first [1]byte
+			vector := &IOVector{FilePath: "object", Policy: SkipAllCache, Entries: []IOEntry{
+				{Size: 1, Data: first[:]}, {Offset: 1, Size: 32 << 10, ReadCloserForRead: &stream}}}
+			defer vector.Release()
+			require.NoError(t, fs.Read(t.Context(), vector))
+			used := fs.server.memoryInUse()
+			charged := used[foregroundRequest] + used[backgroundRequest]
+			require.LessOrEqual(t, charged, budget)
+			if held, ok := stream.(*streamReader); ok {
+				require.True(t, held.size <= streamPartSize || charged >= flightBufSize(held.size),
+					"a copy of %d bytes outside the budget", held.size)
+			}
+			got, err := io.ReadAll(stream)
+			require.NoError(t, err)
+			require.Equal(t, data[1:1+32<<10], got)
+			require.NoError(t, stream.Close())
+			require.Equal(t, [2]int64{}, fs.server.memoryInUse())
+		})
+	}
+}
