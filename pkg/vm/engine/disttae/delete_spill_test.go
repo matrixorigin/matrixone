@@ -52,8 +52,8 @@ func TestDeleteCommitSpillRetainsSmallTables(t *testing.T) {
 				if table == small && mode == "byte budget" {
 					txn.commitWorkspaceThreshold = uint64(bat.Size() + 1)
 				}
-				txn.appendWorkspaceEntryLocked(Entry{typ: DELETE, accountId: 1, databaseId: table.db.databaseId,
-					tableId: table.tableId, databaseName: table.db.databaseName, tableName: table.tableName, bat: bat})
+				appendWorkspaceEntryForTest(t, txn, Entry{typ: DELETE, accountId: 1, databaseId: table.db.databaseId,
+					tableId: table.tableId, databaseName: table.db.databaseName, tableName: table.tableName, bat: bat, attrs: []string{objectio.PhysicalAddr_Attr, "a"}})
 			}
 			if mode == "byte boundary" {
 				txn.commitWorkspaceThreshold = txn.scanInMemWriteSize(0, DELETE)
