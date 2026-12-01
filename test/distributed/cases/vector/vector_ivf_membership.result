@@ -199,7 +199,7 @@ select id from persisted_match where category='A' order by l2_distance(v,'[0.04,
 2
 set @entries = (select distinct i.index_table_name from mo_catalog.mo_indexes i join mo_catalog.mo_tables t on i.table_id=t.rel_id where t.reldatabase=database() and t.relname='persisted_match' and i.name='vec_idx' and i.algo_table_type='entries');
 select mo_ctl('dn','flush',concat(database(),'.',@entries));
-➤ mo_ctl(dn, flush, concat(database(), ., @entries))[12,65535,0]  𝄀
+➤ mo_ctl(dn, flush, concat(database(), ., @entries))[12,-1,0]  𝄀
 {
   "method": "Flush",
   "result": [
@@ -212,7 +212,7 @@ select mo_ctl('dn','flush',concat(database(),'.',@entries));
 set @stats = concat('select table_cnt, accurate_object_number > 0 as persisted from table_stats("',database(),'.',@entries,'","refresh","full") g');
 prepare entry_stats from @stats;
 execute entry_stats;
-➤ table_cnt[8,53,31]  ¦  persisted[-7,1,0]  𝄀
+➤ table_cnt[8,54,0]  ¦  persisted[-7,1,0]  𝄀
 5.0  ¦  1
 deallocate prepare entry_stats;
 select id from persisted_match where match(body) against('+alpha' in boolean mode) order by l2_distance(v,'[0.04,0,0]') limit 3 by rank with option 'mode=pre';
