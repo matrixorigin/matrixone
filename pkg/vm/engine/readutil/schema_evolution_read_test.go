@@ -115,7 +115,7 @@ func TestSchemaEvolutionReaderAndFastPruningOracle(t *testing.T) {
 						Apply: func(bat *batch.Batch, loaded []int) (engine.ReaderFilterResult, error) {
 							require.Equal(t, []int{0}, loaded)
 							sels := []int64{0}
-							if err := bat.Vecs[0].Shrink(sels, false, mp); err != nil {
+							if err := bat.Vecs[0].ShrinkByRows(sels, mp); err != nil {
 								return engine.ReaderFilterResult{}, err
 							}
 							bat.SetRowCount(1)

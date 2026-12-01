@@ -18,6 +18,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -28,7 +29,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/stretchr/testify/require"
 )
 
@@ -176,41 +176,41 @@ func TestColumnReadSpecLocalFS(t *testing.T) {
 		assertRows(t, vecs, []int64{1, 2, 3, 4})
 	})
 	t.Run("LoadColumns", func(t *testing.T) {
-		cache := containers.NewVectors(len(cols))
+		cache := batch.NewWithVectors(len(cols))
 		release, _, err := ioutil.LoadColumns(ctx, cols, typs, fs, loc, cache, mp, 0)
 		require.NoError(t, err)
 		defer release()
-		vecs := make([]*vector.Vector, len(cols))
-		for i := range vecs {
-			vecs[i] = &cache[i]
-		}
-		assertRows(t, vecs, []int64{1, 2, 3, 4})
+		assertRows(t, cache.Vecs, []int64{1, 2, 3, 4})
 	})
 	t.Run("LoadColumnsData2 without vector pool", func(t *testing.T) {
 		wrapped, release, err := ioutil.LoadColumnsData2(ctx, cols, typs, fs, loc, 0, false, nil)
 		require.NoError(t, err)
 		defer release()
-		vecs := make([]*vector.Vector, len(wrapped))
-		for i, vec := range wrapped {
-			vecs[i] = vec
-		}
-		assertRows(t, vecs, []int64{1, 2, 3, 4})
+		assertRows(t, wrapped, []int64{1, 2, 3, 4})
 	})
-	for _, selected := range [][]int64{nil, {3, 1, 1}} {
-		t.Run("LoadColumnsDataInto", func(t *testing.T) {
+	var selected bitmap.Bitmap
+	require.NoError(t, selected.InitWithSize(4, mp.Base()))
+	defer selected.Free()
+	selected.Add(1)
+	selected.Add(3)
+	for _, tc := range []struct {
+		name string
+		rows *bitmap.Bitmap
+		ids  []int64
+	}{
+		{"all", nil, []int64{1, 2, 3, 4}},
+		{"selected", &selected, []int64{2, 4}},
+	} {
+		t.Run("LoadColumnsDataInto/"+tc.name, func(t *testing.T) {
 			vecs := make([]*vector.Vector, len(cols))
 			for i, typ := range typs {
 				vecs[i] = vector.NewVec(typ, mp)
 				defer vecs[i].Free(mp)
 			}
-			mask, _, err := ioutil.LoadColumnsDataInto(ctx, cols, typs, fs, loc, vecs, selected, nil, mp, 0)
+			mask, _, err := ioutil.LoadColumnsDataInto(ctx, cols, typs, fs, loc, vecs, tc.rows, nil, mp, 0)
 			require.NoError(t, err)
 			defer mask.Release()
-			ids := []int64{1, 2, 3, 4}
-			if selected != nil {
-				ids = []int64{4, 2, 2}
-			}
-			assertRows(t, vecs, ids)
+			assertRows(t, vecs, tc.ids)
 		})
 	}
 	t.Run("TopN", func(t *testing.T) {
@@ -219,12 +219,13 @@ func TestColumnReadSpecLocalFS(t *testing.T) {
 		top := &objectio.IndexReaderTopOp{Typ: types.T_array_float32, MetricType: metric.Metric_L2sqDistance,
 			NumVec: types.ArrayToBytes([]float32{0, 0}), Limit: 2}
 		rows, distances, _, err := objectio.ReadBlockBySearchAndTopN(ctx, []uint16{2}, []types.Type{intType}, []uint16{3}, []types.Type{strType}, []*vector.Vector{dst},
-			5, arrayType, func(filters []vector.Vector) ([]int64, error) {
+			5, arrayType, func(filters []*vector.Vector, selected *bitmap.Bitmap) error {
 				require.Equal(t, 4, filters[0].Length())
 				for i := range 4 {
 					require.True(t, filters[0].IsNull(uint64(i)))
 				}
-				return []int64{1, 2, 3}, nil
+				selected.AddRange(1, 4)
+				return nil
 			}, top, fs, loc, mp, 0)
 		require.NoError(t, err)
 		require.Empty(t, rows)
@@ -238,11 +239,11 @@ func TestColumnReadSpecLocalFS(t *testing.T) {
 	t.Run("without-spec", func(t *testing.T) {
 		ctx := objectio.WithoutColumnReadSpec(ctx)
 		require.Nil(t, objectio.ColumnReadSpecFromContext(ctx))
-		cache := containers.NewVectors(1)
+		cache := batch.NewWithVectors(1)
 		_, release, err := ioutil.LoadTombstoneColumns(ctx, []uint16{2}, []types.Type{intType}, fs, loc, cache, mp, 0)
 		require.NoError(t, err)
 		defer release()
-		require.True(t, cache[0].IsConstNull())
+		require.True(t, cache.Vecs[0].IsConstNull())
 	})
 	t.Run("ReadDeletes strips the data spec", func(t *testing.T) {
 		tombstone := batch.NewWithSize(2)
@@ -258,14 +259,14 @@ func TestColumnReadSpecLocalFS(t *testing.T) {
 		_, _, err = writer.Sync(ctx)
 		require.NoError(t, err)
 		stats := writer.GetObjectStats()
-		cache := containers.NewVectors(2)
+		cache := batch.NewWithVectors(2)
 		assertFS := &specAssertingFS{FileService: fs, t: t}
 		_, release, err := ioutil.ReadDeletes(ctx, stats.ObjectLocation(), assertFS, true, cache, &intType)
 		require.NoError(t, err)
 		defer release()
 		require.True(t, assertFS.read)
-		require.Equal(t, rowID, vector.GetFixedAtNoTypeCheck[types.Rowid](&cache[0], 0))
-		require.Equal(t, int64(2), vector.GetFixedAtNoTypeCheck[int64](&cache[1], 0))
+		require.Equal(t, rowID, vector.GetFixedAtNoTypeCheck[types.Rowid](cache.Vecs[0], 0))
+		require.Equal(t, int64(2), vector.GetFixedAtNoTypeCheck[int64](cache.Vecs[1], 0))
 	})
 }
 
