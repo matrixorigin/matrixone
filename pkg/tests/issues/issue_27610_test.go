@@ -46,7 +46,7 @@ func TestIssue27610PreExecutionRollback(t *testing.T) {
 		require.NoError(t, err)
 		defer conn.ExecContext(ctx, "drop database "+schema)
 		for _, mode := range []int{0, 1} {
-			for _, kind := range []string{"syntax", "prepare"} {
+			for _, kind := range []string{"syntax", "prepare", "close"} {
 				t.Run(fmt.Sprintf("%s_mode%d", kind, mode), func(t *testing.T) {
 					table := fmt.Sprintf("%s.%s_%d", schema, kind, mode)
 					exec := func(query string) {
@@ -56,22 +56,33 @@ func TestIssue27610PreExecutionRollback(t *testing.T) {
 					}
 					exec("create table " + table + " (id int primary key)")
 					exec(fmt.Sprintf("set mo_rollback_txn_on_error=%d", mode))
+					var stmt *sql.Stmt
+					if kind == "close" {
+						stmt, err = conn.PrepareContext(ctx, "select 1")
+						require.NoError(t, err)
+						defer stmt.Close()
+					}
 					exec("begin")
 					exec("insert into " + table + " values (1)")
 					exec("insert into " + table + " values (2)")
-					if kind == "syntax" {
+					switch kind {
+					case "syntax":
 						_, err = conn.ExecContext(ctx, "selec 1")
-					} else {
-						var stmt *sql.Stmt
-						stmt, err = conn.PrepareContext(ctx, "/*+ {invalid} */ select 1")
-						if stmt != nil {
-							defer stmt.Close()
+					case "prepare":
+						rejected, prepareErr := conn.PrepareContext(ctx, "/*+ {invalid} */ select 1")
+						if rejected != nil {
+							defer rejected.Close()
 						}
+						err = prepareErr
+					case "close":
+						require.NoError(t, stmt.Close())
 					}
-					var serverError *mysql.MySQLError
-					require.ErrorAs(t, err, &serverError)
-					// An observer sees this write before COMMIT only if the
-					// failed request ended the explicit transaction.
+					if kind != "close" {
+						var serverError *mysql.MySQLError
+						require.ErrorAs(t, err, &serverError)
+					}
+					// The next write is visible before COMMIT only if the
+					// request ended the explicit transaction.
 					exec("insert into " + table + " values (3)")
 					var visible int
 					require.NoError(t, db.QueryRowContext(ctx, "select count(*) from "+table+" where id=3").Scan(&visible))
@@ -87,11 +98,12 @@ func TestIssue27610PreExecutionRollback(t *testing.T) {
 					}
 					require.NoError(t, rows.Err())
 					t.Logf("observer marker=%d committed ids=%v", visible, ids)
-					require.Equal(t, mode, visible)
-					if mode == 0 {
-						require.Equal(t, []int{1, 2, 3}, ids)
-					} else {
+					if mode == 1 && kind != "close" {
+						require.Equal(t, 1, visible)
 						require.Equal(t, []int{3}, ids)
+					} else {
+						require.Zero(t, visible)
+						require.Equal(t, []int{1, 2, 3}, ids)
 					}
 				})
 			}

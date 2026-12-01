@@ -2239,13 +2239,6 @@ func isTopLevelClientStatement(ses *Session, execCtx *ExecCtx, input *UserInput)
 }
 
 func resetDiagnosticsForStatement(ses *Session, execCtx *ExecCtx, input *UserInput, stmt tree.Statement) {
-	if ses != nil && ses.GetCmd() == COM_STMT_CLOSE {
-		if _, ok := stmt.(*tree.Deallocate); ok {
-			// Protocol cleanup is not a new SQL statement. Drivers may close an
-			// implicit prepared statement before inspecting its diagnostics.
-			return
-		}
-	}
 	if isTopLevelClientStatement(ses, execCtx, input) && !isDiagnosticsStatement(stmt) {
 		limit := ses.beginWarningDiagnostics()
 		execCtx.reqCtx = process.ContextWithWarningRetentionLimit(execCtx.reqCtx, limit)
@@ -6742,11 +6735,7 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		}
 		markRowCountFailed(ses, proc)
 
-		// Binary CLOSE uses an internal DEALLOCATE and sends no statement error
-		// to the client. Its early cleanup errors do not own the user's transaction.
-		if ses.GetCmd() != COM_STMT_CLOSE {
-			rollbackWholeTxnOnPreExecutionError(ses, execCtx, retErr)
-		}
+		rollbackWholeTxnOnPreExecutionError(ses, execCtx, retErr)
 	}()
 
 	if ses.GetTenantInfo() != nil {
@@ -7761,44 +7750,15 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 		return nil, nil
 
 	case COM_STMT_CLOSE:
-		// rewrite to "deallocate Prepare stmt_name"
-		savedRowCount := ses.GetLastAffectedRows()
 		data := req.GetData().([]byte)
 		if len(data) < 4 {
-			restoreRowCount(ses, ses.GetProc(), savedRowCount)
 			return NewGeneralErrorResponse(COM_STMT_CLOSE, ses.GetTxnHandler().GetServerStatus(),
 				moerr.NewInternalError(execCtx.reqCtx, "invalid COM_STMT_CLOSE packet")), nil
 		}
-		stmtID := binary.LittleEndian.Uint32(data[0:4])
-		var preStmt *PrepareStmt
-		stmtName := getPrepareStmtName(stmtID)
-		// Closing an invalidated handle must remain possible. Execution paths use
-		// GetPrepareStmt, which rejects the handle before any retained state is
-		// consumed; COM_STMT_CLOSE is the explicit cleanup/reprepare escape hatch.
-		preStmt, err = ses.getPrepareStmtAllowInvalidated(execCtx.reqCtx, stmtName)
-		if err != nil {
-			// A valid COM_STMT_CLOSE is response-free even when the handle was
-			// already closed. Drivers do not read a reply to this command.
-			restoreRowCount(ses, ses.GetProc(), savedRowCount)
-			return nil, nil
-		}
-		preStmt.closeCursor()
-		preStmt.resetBinaryParamState()
-		prefix := ""
-		if preStmt.IsCloudNonuser {
-			prefix = "/* cloud_nonuser */"
-		}
-		sql = fmt.Sprintf("%sdeallocate prepare %s", prefix, stmtName)
-		ses.Debug(execCtx.reqCtx, "query trace", logutil.QueryField(sql))
-
-		// COM_STMT_CLOSE never changes ROW_COUNT(), including deallocation errors.
-		err = doComQuery(ses, execCtx, &UserInput{sql: sql})
-		if err != nil {
-			// The SQL cleanup path retains its own error bookkeeping. Sending its
-			// error to a binary client would desynchronize the next command.
-			ses.Error(execCtx.reqCtx, "failed to close binary prepared statement", zap.Error(err))
-		}
-		restoreRowCount(ses, ses.GetProc(), savedRowCount)
+		// CLOSE only releases a session-owned handle, including an invalidated
+		// one. A valid request sends no response, even if the handle is gone.
+		stmtID := binary.LittleEndian.Uint32(data[:4])
+		ses.RemovePrepareStmt(getPrepareStmtName(stmtID))
 		return nil, nil
 
 	case COM_STMT_RESET:

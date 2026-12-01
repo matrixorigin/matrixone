@@ -542,20 +542,14 @@ func TestResetDiagnosticsForStatementLifecycle(t *testing.T) {
 	require.Equal(t, uint16(1001), ses.diagnosticsSnapshot().codes[0])
 }
 
-func TestStmtClosePreservesDiagnostics(t *testing.T) {
+func TestSQLDeallocateStartsNewDiagnostics(t *testing.T) {
 	ses := &Session{errInfo: &errInfo{maxCnt: MoDefaultErrorCount}}
 	execCtx := &ExecCtx{}
 	input := &UserInput{}
 	ses.appendWarningDiagnostic(1259, "ZLIB: Input data corrupted")
 	ses.appendErrorDiagnostic(1000, "previous error")
 	ses.AppendWarningCount(3) // Totals may exceed the retained diagnostic records.
-	want := ses.diagnosticsSnapshot()
 
-	ses.SetCmd(COM_STMT_CLOSE)
-	resetDiagnosticsForStatement(ses, execCtx, input, &tree.Deallocate{})
-	require.Equal(t, want, ses.diagnosticsSnapshot())
-
-	// An explicit SQL DEALLOCATE is still a new client statement.
 	ses.SetCmd(COM_QUERY)
 	resetDiagnosticsForStatement(ses, execCtx, input, &tree.Deallocate{})
 	require.Zero(t, ses.diagnosticsSnapshot().length())
@@ -6213,15 +6207,18 @@ func Test_ExecRequestPrepareCommandMissingStmt(t *testing.T) {
 	}
 }
 
-func TestExecRequestStmtCloseSuppressesDeallocateError(t *testing.T) {
+func TestExecRequestStmtClosePreservesActiveTransaction(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
 	ctrl := gomock.NewController(t)
 	ses := newTestSession(t, ctrl)
 	t.Cleanup(ses.Close)
 	ec := newTestExecCtx(ctx, ctrl)
 	ec.ses = ses
-	// Keep this session in an active transaction so the close command reaches
-	// deallocation planning without creating a transaction client.
+	require.NoError(t, ses.SetSessionSysVar(ctx, "mo_rollback_txn_on_error", int64(1)))
+	ses.txnHandler.SetOptionBits(OPTION_BEGIN)
+	ses.txnHandler.SetServerStatus(SERVER_STATUS_IN_TRANS)
+
+	// A CLOSE must only release the handle, even if SQL planning would fail.
 	txnOp := mock_frontend.NewMockTxnOperator(ctrl)
 	txnOp.EXPECT().GetWorkspace().Return(newTestWorkspace()).AnyTimes()
 	txnOp.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
@@ -6237,9 +6234,21 @@ func TestExecRequestStmtCloseSuppressesDeallocateError(t *testing.T) {
 	ses.txnHandler.storage = storage
 	stmtID := uint32(123)
 	stmtName := getPrepareStmtName(stmtID)
-	stmt := &PrepareStmt{Name: stmtName}
+	stmt := &PrepareStmt{
+		Name: stmtName,
+		cursor: &preparedStmtCursor{
+			owner: ses,
+			bytes: 1,
+		},
+	}
+	ses.preparedCursorBytes.Store(1)
+	stmt.invalidateRewritePolicy()
 	require.NoError(t, ses.SetPrepareStmt(ctx, stmtName, stmt))
 	setRowCount(ses, ses.GetProc(), 7)
+	ses.appendWarningDiagnostic(1259, "previous warning")
+	ses.appendErrorDiagnostic(1000, "previous error")
+	ses.AppendWarningCount(3)
+	diagnostics := ses.diagnosticsSnapshot()
 
 	oldBuild := buildPlanWithAuthorization
 	t.Cleanup(func() { buildPlanWithAuthorization = oldBuild })
@@ -6256,8 +6265,15 @@ func TestExecRequestStmtCloseSuppressesDeallocateError(t *testing.T) {
 	binary.LittleEndian.PutUint32(data, stmtID)
 	resp, err := ExecRequest(ses, ec, &Request{cmd: COM_STMT_CLOSE, data: data})
 	require.NoError(t, err)
-	require.True(t, deallocateCalled)
 	require.Nil(t, resp)
+	require.Same(t, txnOp, ses.GetTxnHandler().GetTxn(), "CLOSE must preserve the active transaction")
+	require.NotZero(t, ses.GetTxnHandler().GetServerStatus()&SERVER_STATUS_IN_TRANS)
+	require.False(t, deallocateCalled)
+	_, err = ses.getPrepareStmtAllowInvalidated(ctx, stmtName)
+	require.Error(t, err, "CLOSE must remove an invalidated handle")
+	require.Nil(t, stmt.cursor)
+	require.Zero(t, ses.preparedCursorBytes.Load())
+	require.Equal(t, diagnostics, ses.diagnosticsSnapshot())
 	require.Equal(t, int64(7), ses.GetLastAffectedRows())
 	require.Equal(t, int64(7), ses.GetProc().GetAffectedRows())
 }
