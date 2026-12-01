@@ -18,7 +18,7 @@ package mysql
 import (
     "fmt"
     "strings"
-
+    "github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
     "github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
     "github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
     "github.com/matrixorigin/matrixone/pkg/sql/parsers/util"
@@ -1595,7 +1595,7 @@ restore_snapshot_name:
     }
 |   '{' SNAPSHOT '=' STRING '}'
     {
-        $$ = strings.ToLower($4)
+        $$ = sqlcompat.ToLower($4)
     }
 
 restore_to_account_name_opt:

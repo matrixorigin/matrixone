@@ -17,10 +17,10 @@ package plan
 import (
 	"context"
 	"slices"
-	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -122,7 +122,7 @@ func modifyColPosition(
 		// Find old column position before removing
 		oldPos := int32(-1)
 		for i, col := range tableDef.Cols {
-			if strings.EqualFold(col.Name, oCol.Name) {
+			if sqlcompat.EqualFold(col.Name, oCol.Name) {
 				oldPos = int32(i)
 				break
 			}
@@ -130,7 +130,7 @@ func modifyColPosition(
 
 		// delete old column
 		tableDef.Cols = RemoveIf[*ColDef](tableDef.Cols, func(col *ColDef) bool {
-			return strings.EqualFold(col.Name, oCol.Name)
+			return sqlcompat.EqualFold(col.Name, oCol.Name)
 		})
 		if oldPos >= 0 {
 			remapGeneratedColExprsAfterDrop(tableDef, oldPos)
@@ -147,7 +147,7 @@ func modifyColPosition(
 		remapGeneratedColExprsAfterInsert(tableDef, int32(targetPos))
 	} else {
 		for i, col := range tableDef.Cols {
-			if strings.EqualFold(col.Name, oCol.Name) {
+			if sqlcompat.EqualFold(col.Name, oCol.Name) {
 				tableDef.Cols[i] = nCol
 				break
 			}

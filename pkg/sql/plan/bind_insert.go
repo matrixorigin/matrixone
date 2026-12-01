@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	lockpb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -344,7 +345,7 @@ func (builder *QueryBuilder) appendIrregularMaintSource(
 			if col.Name == catalog.Row_ID {
 				continue
 			}
-			colPos[strings.ToLower(col.Name)] = imagePos
+			colPos[sqlcompat.ToLower(col.Name)] = imagePos
 			imagePos++
 		}
 		builder.recordReturningSource(maintStep, tableDef, objRef, tableDef.Name, tableDef.Name, colPos)
@@ -3266,7 +3267,7 @@ func (builder *QueryBuilder) getInsertColsFromStmt(astCols tree.IdentifierList, 
 	var insertColNames []string
 	colToIdx := make(map[string]int)
 	for i, col := range tableDef.Cols {
-		colToIdx[strings.ToLower(col.Name)] = i
+		colToIdx[sqlcompat.ToLower(col.Name)] = i
 	}
 	if astCols == nil {
 		for _, col := range tableDef.Cols {
@@ -3276,7 +3277,7 @@ func (builder *QueryBuilder) getInsertColsFromStmt(astCols tree.IdentifierList, 
 		}
 	} else {
 		for _, column := range astCols {
-			colName := strings.ToLower(string(column))
+			colName := sqlcompat.ToLower(string(column))
 			idx, ok := colToIdx[colName]
 			if !ok {
 				return nil, moerr.NewBadFieldError(builder.GetContext(), colName, tableDef.Name)
@@ -3298,7 +3299,7 @@ func (builder *QueryBuilder) stripGeneratedDefaultCols(astCols tree.IdentifierLi
 	// Find positions of generated columns in the explicit column list
 	genPositions := make(map[int]bool)
 	for i, col := range astCols {
-		colName := strings.ToLower(string(col))
+		colName := sqlcompat.ToLower(string(col))
 		if idx, ok := tableDef.Name2ColIndex[colName]; ok {
 			if tableDef.Cols[idx].GeneratedCol != nil && !builder.canCopyGeneratedColumn(tableDef, tableDef.Cols[idx]) {
 				genPositions[i] = true

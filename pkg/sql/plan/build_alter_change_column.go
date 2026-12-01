@@ -17,11 +17,11 @@ package plan
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
@@ -186,7 +186,7 @@ func buildColumnAndConstraint(
 			constrNames := map[string]bool{}
 			// Check not empty constraint name whether is duplicated.
 			for _, idx := range targetTableDef.Indexes {
-				nameLower := strings.ToLower(idx.IndexName)
+				nameLower := sqlcompat.ToLower(idx.IndexName)
 				constrNames[nameLower] = true
 			}
 			// set empty constraint names(index and unique index)

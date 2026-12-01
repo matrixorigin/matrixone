@@ -41,6 +41,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -401,13 +402,13 @@ func resolveProjectedIdxes(columns tree.IdentifierList, tblStuff tableStuff) ([]
 
 	nameToIdx := make(map[string]int, len(tblStuff.def.visibleIdxes))
 	for _, idx := range tblStuff.def.visibleIdxes {
-		nameToIdx[strings.ToLower(tblStuff.def.colNames[idx])] = idx
+		nameToIdx[sqlcompat.ToLower(tblStuff.def.colNames[idx])] = idx
 	}
 
 	projected := make([]int, 0, len(columns))
 	seen := make(map[int]bool, len(columns))
 	for _, col := range columns {
-		idx, ok := nameToIdx[strings.ToLower(string(col))]
+		idx, ok := nameToIdx[sqlcompat.ToLower(string(col))]
 		if !ok {
 			if tblStuff.tarRel != nil && tblStuff.tarRel.GetTableName() != "" {
 				return nil, moerr.NewInvalidInputNoCtxf(
@@ -491,7 +492,7 @@ func newDiffOutputTable(
 	usedNames := make(map[string]struct{}, len(projectedIdxes)+2)
 	for _, idx := range projectedIdxes {
 		name := tblStuff.def.colNames[idx]
-		usedNames[strings.ToLower(name)] = struct{}{}
+		usedNames[sqlcompat.ToLower(name)] = struct{}{}
 	}
 	columnNames = append(columnNames,
 		nextAvailableDiffOutputColumnName(diffOutputSourceColumn, usedNames),
@@ -515,7 +516,7 @@ func nextAvailableDiffOutputColumnName(base string, used map[string]struct{}) st
 		if suffix > 0 {
 			name = fmt.Sprintf("%s_%d", base, suffix)
 		}
-		lowerName := strings.ToLower(name)
+		lowerName := sqlcompat.ToLower(name)
 		if _, exists := used[lowerName]; exists {
 			continue
 		}
@@ -600,7 +601,7 @@ func (output *diffOutputTable) createSQL(ctx context.Context, tblStuff tableStuf
 
 func dataBranchColumnDefByName(tableDef *plan2.TableDef, name string) *plan2.ColDef {
 	for _, colDef := range tableDef.Cols {
-		if colDef != nil && strings.EqualFold(colDef.Name, name) {
+		if colDef != nil && sqlcompat.EqualFold(colDef.Name, name) {
 			return colDef
 		}
 	}
@@ -628,14 +629,14 @@ func dataBranchColumnDefByLogicalName(tableDef *plan2.TableDef, sourceColDef *pl
 	if colDef := dataBranchColumnDefByName(tableDef, sourceColDef.Name); colDef != nil {
 		return colDef
 	}
-	if originName := sourceColDef.GetOriginCaseName(); !strings.EqualFold(originName, sourceColDef.Name) {
+	if originName := sourceColDef.GetOriginCaseName(); !sqlcompat.EqualFold(originName, sourceColDef.Name) {
 		if colDef := dataBranchColumnDefByName(tableDef, originName); colDef != nil {
 			return colDef
 		}
 	}
 	for _, colDef := range tableDef.Cols {
-		if colDef != nil && !strings.EqualFold(colDef.GetOriginCaseName(), colDef.Name) &&
-			strings.EqualFold(colDef.GetOriginCaseName(), sourceColDef.Name) {
+		if colDef != nil && !sqlcompat.EqualFold(colDef.GetOriginCaseName(), colDef.Name) &&
+			sqlcompat.EqualFold(colDef.GetOriginCaseName(), sourceColDef.Name) {
 			return colDef
 		}
 	}
@@ -921,7 +922,7 @@ func (output *diffOutputTable) create(ctx context.Context, ses *Session, bh Back
 	}
 	create.InheritedEnums = make(map[string]plan2.Type, len(output.enumDomains))
 	for position, domain := range output.enumDomains {
-		create.InheritedEnums[strings.ToLower(output.columnNames[position])] = domain
+		create.InheritedEnums[sqlcompat.ToLower(output.columnNames[position])] = domain
 	}
 	if err := bh.ExecStmt(ctx, create); err != nil {
 		return err

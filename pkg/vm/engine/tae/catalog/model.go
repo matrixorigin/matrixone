@@ -19,6 +19,7 @@ import (
 
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -92,7 +93,7 @@ func DefsToSchema(name string, defs []engine.TableDef) (schema *Schema, err erro
 	for _, def := range defs {
 		switch defVal := def.(type) {
 		case *engine.AttributeDef:
-			if strings.EqualFold(pkeyColName, defVal.Attr.Name) {
+			if sqlcompat.EqualFold(pkeyColName, defVal.Attr.Name) {
 				if err = schema.AppendSortColWithAttribute(defVal.Attr, 0, true); err != nil {
 					return
 				}

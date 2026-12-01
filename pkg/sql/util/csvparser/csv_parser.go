@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/config"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/spkg/bom"
 )
 
@@ -924,7 +925,7 @@ func (parser *CSVParser) readColumns() error {
 		if err != nil {
 			return err
 		}
-		parser.columns = append(parser.columns, strings.ToLower(colNameStr))
+		parser.columns = append(parser.columns, sqlcompat.ToLower(colNameStr))
 		preIdx = idx
 	}
 	return nil

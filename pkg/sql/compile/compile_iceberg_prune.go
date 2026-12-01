@@ -24,6 +24,7 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	icebergapi "github.com/matrixorigin/matrixone/pkg/iceberg/api"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
 
@@ -124,7 +125,7 @@ func icebergFieldIDsByColumnMapping(node *plan.Node, mappings []icebergapi.Icebe
 }
 
 func icebergNormalizeColumnName(name string) string {
-	return strings.ToLower(strings.TrimSpace(name))
+	return sqlcompat.ToLower(strings.TrimSpace(name))
 }
 
 func icebergPrunePredicatesFromExpr(expr *plan.Expr, fieldIDs []int) []icebergapi.PrunePredicate {

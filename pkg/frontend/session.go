@@ -40,6 +40,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
@@ -404,7 +405,7 @@ func (ses *Session) setUserDefinedVarWithKind(
 ) error {
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
-	ses.userDefinedVars[strings.ToLower(name)] = &UserDefinedVar{
+	ses.userDefinedVars[sqlcompat.ToLower(name)] = &UserDefinedVar{
 		Value:            value,
 		Sql:              sql,
 		IsBin:            isBin,
@@ -417,7 +418,7 @@ func (ses *Session) setUserDefinedVarWithKind(
 func (ses *Session) GetUserDefinedVar(name string) (*UserDefinedVar, error) {
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
-	val, ok := ses.userDefinedVars[strings.ToLower(name)]
+	val, ok := ses.userDefinedVars[sqlcompat.ToLower(name)]
 	if !ok {
 		return nil, moerr.NewInternalErrorNoCtxf(errorUserVariableDoesNotExist(), name)
 	}
@@ -1379,7 +1380,7 @@ func (ses *Session) GetTenantName() string {
 }
 
 func (ses *Session) SetPrepareStmt(ctx context.Context, name string, prepareStmt *PrepareStmt) error {
-	name = strings.ToLower(name)
+	name = sqlcompat.ToLower(name)
 	if prepareStmt != nil {
 		value, err := ses.GetSessionSysVar("optimizer_hints")
 		if err != nil {
@@ -1418,7 +1419,7 @@ func (ses *Session) getMaxPrepareStmtCountLocked() uint64 {
 }
 
 func (ses *Session) GetPrepareStmt(ctx context.Context, name string) (*PrepareStmt, error) {
-	normalizedName := strings.ToLower(name)
+	normalizedName := sqlcompat.ToLower(name)
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
 	if prepareStmt, ok := ses.prepareStmts[normalizedName]; ok {
@@ -1443,7 +1444,7 @@ func (ses *Session) GetPrepareStmts() []*PrepareStmt {
 }
 
 func (ses *Session) RemovePrepareStmt(name string) bool {
-	name = strings.ToLower(name)
+	name = sqlcompat.ToLower(name)
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
 	stmt, ok := ses.prepareStmts[name]

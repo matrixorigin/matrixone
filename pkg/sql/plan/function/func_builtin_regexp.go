@@ -18,9 +18,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"regexp"
-	"strings"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
@@ -29,6 +26,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat/regexp"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat/unicode"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/functionUtil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -85,9 +85,7 @@ func (op *opBuiltInRegexp) iLikeFn(parameters []*vector.Vector, result vector.Fu
 
 	// optimize rule for some special case.
 	if parameters[1].IsConst() && !selectList.IgnoreAllRow() && selectList.ShouldEvalAllRow() {
-		canOptimize, err := optimizeRuleForLike(proc.Ctx, p1, p2, rs, length, func(i []byte) []byte {
-			return bytes.ToLower(i)
-		})
+		canOptimize, err := optimizeRuleForLike(proc.Ctx, p1, p2, rs, length, sqlcompat.ToLowerBytes)
 		if canOptimize {
 			return err
 		}
@@ -787,7 +785,7 @@ func (rs *regexpSet) regularMatchForLikeOpWithEscape(
 		return false, nil
 	}
 	if caseInsensitive {
-		str = []byte(strings.ToLower(util.UnsafeBytesToString(str)))
+		str = sqlcompat.ToLowerBytes(str)
 	}
 	return reg.Match(str), nil
 }
@@ -816,7 +814,7 @@ func (rs *regexpSet) likeMatchFn(ctx context.Context, constantPattern bool, esca
 			return false, nil
 		}
 		if caseInsensitive {
-			value = bytes.ToLower(value)
+			value = sqlcompat.ToLowerBytes(value)
 		}
 		return reg.Match(value), nil
 	}

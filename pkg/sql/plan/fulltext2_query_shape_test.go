@@ -28,7 +28,7 @@ func ft2TestMatch(pattern string, mode int64, rel int32, col string) *plan.Funct
 		Args: []*plan.Expr{
 			makePlan2StringConstExprWithType(pattern),
 			makePlan2Int64ConstExprWithType(mode),
-			{Typ: plan.Type{Id: int32(types.T_varchar)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: rel, Name: col}}},
+			{Typ: plan.Type{Id: int32(types.T_varchar)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: rel, ColPos: -1, Name: col}}},
 		},
 	}
 }

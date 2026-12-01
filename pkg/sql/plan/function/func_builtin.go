@@ -15,7 +15,6 @@
 package function
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"math"
@@ -39,6 +38,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/geo"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -613,7 +613,7 @@ func moShowColUnique(constraintStr string, colName string) bool {
 				for _, index := range indexs {
 					parts := index.Parts
 					for _, part := range parts {
-						if part == strings.ToLower(colName) {
+						if part == sqlcompat.ToLower(colName) {
 							containsCol = true
 							break
 						}
@@ -3883,15 +3883,11 @@ func isUTF8Charset(charset []byte) bool {
 }
 
 func builtInToUpper(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return opUnaryBytesToBytes(parameters, result, proc, length, func(v []byte) []byte {
-		return bytes.ToUpper(v)
-	}, selectList)
+	return opUnaryBytesToBytes(parameters, result, proc, length, sqlcompat.ToUpperBytes, selectList)
 }
 
 func builtInToLower(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return opUnaryBytesToBytes(parameters, result, proc, length, func(v []byte) []byte {
-		return bytes.ToLower(v)
-	}, selectList)
+	return opUnaryBytesToBytes(parameters, result, proc, length, sqlcompat.ToLowerBytes, selectList)
 }
 
 // buildInMOCU extract cu or calculate cu from parameters

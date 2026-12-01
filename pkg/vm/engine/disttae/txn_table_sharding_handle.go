@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/shard"
@@ -65,7 +66,7 @@ func (sr *shardingRemoteReader) updateCols(cols []string, tblDef *plan.TableDef)
 	if len(sr.colTypes) == 0 {
 		sr.colTypes = make([]types.Type, len(cols))
 		for i, column := range cols {
-			column = strings.ToLower(column)
+			column = sqlcompat.ToLower(column)
 			if objectio.IsPhysicalAddr(column) {
 				sr.colTypes[i] = objectio.RowidType
 			} else if strings.EqualFold(column, objectio.DefaultCommitTS_Attr) {

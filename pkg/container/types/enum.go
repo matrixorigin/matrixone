@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 )
 
 func ParseIntToEnum(input int64) (Enum, error) {
@@ -68,7 +69,7 @@ func (elems EnumMembers) ParseName(name string) (Enum, error) {
 
 func parseEnumName(elems []string, name string) (Enum, error) {
 	for i, n := range elems {
-		if strings.EqualFold(n, name) {
+		if sqlcompat.EqualFold(n, name) {
 			return Enum(uint16(i) + 1), nil
 		}
 	}
