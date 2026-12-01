@@ -1194,5 +1194,5 @@ func TestAwsParallelMultipartAbortOnReadError(t *testing.T) {
 
 // writeInParts writes r as key in parts through a server of s.
 func writeInParts(ctx context.Context, s ObjectStorage, key string, r io.Reader, size *int64, opt *ParallelMultipartOption) error {
-	return writeParts(ctx, newObjectStorageServer(s, 0), key, r, size, opt)
+	return writeParts(ctx, newObjectStorageServer(s, minRequestRoom), key, r, size, opt)
 }

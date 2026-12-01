@@ -4390,3 +4390,202 @@ func TestExactReadRunsItsFillsWhenAPieceOnlyJoins(t *testing.T) {
 		t.Fatal("close hung")
 	}
 }
+
+// A SQL cap of one setting is the room by itself; the other setting is not a default cap.
+func TestSQLRequestCapOfOneSetting(t *testing.T) {
+	ctx := WithSQLFileAccess(t.Context(), "sys", "moadmin")
+	previous := configuredConns.Swap(0)
+	t.Cleanup(func() { configuredConns.Store(previous) })
+
+	const limit = 2048
+	configured, err := NewFileService(ctx, Config{
+		Name:    "configured",
+		Backend: s3FileServiceBackend,
+		S3: ObjectStorageArguments{
+			Endpoint:        "disk",
+			Bucket:          t.TempDir(),
+			MaxConnsPerHost: limit,
+			Concurrency:     limit,
+		},
+		Cache: DisabledCacheConfig,
+	}, nil)
+	require.NoError(t, err)
+	defer configured.Close(ctx)
+
+	for _, tc := range []struct {
+		name, options string
+		want          int
+	}{
+		{"ControlBothExplicit", ",max-conns-per-host=2048,concurrency=2048", 2048},
+		{"ControlRoomOfOne", ",concurrency=1", 1},
+		{"ControlAboveConfigured", ",concurrency=2049", 0},
+		{"ConcurrencyOnly", ",concurrency=256", 256},
+		{"MaxConnsOnly", ",max-conns-per-host=2048", 2048},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := JoinPath("s3-opts,endpoint=disk,bucket="+t.TempDir()+tc.options, "object")
+			fs, _, err := GetForETL(ctx, nil, spec)
+			if tc.want == 0 {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
+				return
+			}
+			require.NoError(t, err)
+			defer fs.Close(ctx)
+			if got := fs.(*S3FS).server.capacity; got != tc.want {
+				t.Errorf("SQL options %s: room = %d, want %d", strings.TrimPrefix(tc.options, ","), got, tc.want)
+			}
+		})
+	}
+}
+
+// The kept file of an object deleted twice while the publisher is busy is removed.
+func TestFixMissingRepeatedDeleteRemovesKeptFile(t *testing.T) {
+	for _, count := range []int{1, 2} {
+		name := "ControlSingleDelete"
+		if count > 1 {
+			name = "DuplicateQueuedDelete"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			cacheDir := t.TempDir()
+			fs := newFixMissingFS(t, cacheDir, false)
+			<-fs.diskCache.load.done
+			keepLegacyFiles(t, fs, "deleted")
+			legacy := filepath.Join(cacheDir, "fulldeleted"+cacheFileSuffix)
+			require.FileExists(t, legacy)
+
+			held, release := holdPublisher(t, fs.diskCache)
+			require.NoError(t, fs.Write(ctx, IOVector{
+				FilePath: "unrelated",
+				Entries:  []IOEntry{{Size: 1, Data: []byte("x")}},
+			}))
+			<-held
+			for range count {
+				require.NoError(t, fs.Delete(ctx, "deleted"))
+			}
+			require.FileExists(t, legacy, "publisher is still gated")
+			release()
+			fs.FlushCache(ctx)
+
+			if _, err := os.Stat(legacy); !os.IsNotExist(err) {
+				t.Fatalf("after %d successful deletes and publisher drain, legacy file stat error = %v, want file removed", count, err)
+			}
+		})
+	}
+}
+
+// blockedRestoreStorage is object storage whose writes block until their context ends
+// and then until release closes.
+type blockedRestoreStorage struct {
+	ObjectStorage
+	started, canceled, release chan struct{}
+}
+
+func (s *blockedRestoreStorage) Write(ctx context.Context, _ string, _ io.Reader, _ *int64, _ *time.Time) error {
+	close(s.started)
+	<-ctx.Done()
+	close(s.canceled)
+	<-s.release
+	return ctx.Err()
+}
+
+// waitClosed waits for ch to close, failing after 5 seconds.
+func waitClosed(t *testing.T, ch <-chan struct{}, operation string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", operation)
+	}
+}
+
+// startBlockedRestore keeps a file of object "restoring" and starts a restore whose write
+// blocks.
+func startBlockedRestore(t *testing.T, fs *S3FS) (*blockedRestoreStorage, func()) {
+	t.Helper()
+	<-fs.diskCache.load.done
+	keepLegacyFiles(t, fs, "restoring")
+	raw := &blockedRestoreStorage{
+		ObjectStorage: fs.server.raw,
+		started:       make(chan struct{}),
+		canceled:      make(chan struct{}),
+		release:       make(chan struct{}),
+	}
+	fs.server.raw = raw
+	release := sync.OnceFunc(func() { close(raw.release) })
+	t.Cleanup(release)
+	fs.startRestore()
+	waitClosed(t, raw.started, "restore write to start")
+	return raw, release
+}
+
+// A delete whose context ends while it waits for a restore write still removes the kept
+// file.
+func TestFixMissingCanceledDeleteRemovesKeptFile(t *testing.T) {
+	for _, name := range []string{"ControlLiveDelete", "CanceledDelete"} {
+		t.Run(name, func(t *testing.T) {
+			cacheDir := t.TempDir()
+			fs := newFixMissingFS(t, cacheDir, false)
+			raw, release := startBlockedRestore(t, fs)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- fs.Delete(ctx, "restoring") }()
+			waitClosed(t, raw.canceled, "delete to cancel the restore write")
+			if name == "CanceledDelete" {
+				cancel()
+			} else {
+				release()
+			}
+			select {
+			case err := <-done:
+				if name == "CanceledDelete" {
+					require.ErrorIs(t, err, context.Canceled)
+				} else {
+					require.NoError(t, err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("delete did not return")
+			}
+			release()
+			waitClosed(t, fs.restore.done, "restore to stop")
+			fs.FlushCache(t.Context())
+			legacy := filepath.Join(cacheDir, "fullrestoring"+cacheFileSuffix)
+			if _, err := os.Stat(legacy); !os.IsNotExist(err) {
+				t.Errorf("after %s and publisher drain, legacy file stat error = %v, want file removed", name, err)
+			}
+		})
+	}
+}
+
+// Close closes the server before it waits for the restore, so no request is admitted while
+// it waits.
+func TestFixMissingCloseAdmitsNoRequest(t *testing.T) {
+	for _, name := range []string{"ControlNoRestore", "RestoreUnwinding"} {
+		t.Run(name, func(t *testing.T) {
+			fs := newFixMissingFS(t, t.TempDir(), false)
+			ctx := t.Context()
+			require.NoError(t, writeUncached(ctx, fs, "bystander", []byte("x")))
+			if name == "ControlNoRestore" {
+				fs.Close(ctx)
+			} else {
+				raw, release := startBlockedRestore(t, fs)
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					fs.Close(context.Background())
+				}()
+				defer func() {
+					release()
+					waitClosed(t, done, "close to finish")
+				}()
+				waitClosed(t, raw.canceled, "close to cancel the restore write")
+			}
+			bystander := &IOVector{FilePath: "bystander", Policy: SkipAllCache, Entries: []IOEntry{{Size: 1}}}
+			defer bystander.Release()
+			if err := fs.Read(ctx, bystander); !errors.Is(err, errServerClosed) {
+				t.Errorf("bystander read after Close started: data = %q, error = %v; want server closed", bystander.Entries[0].Data, err)
+			}
+		})
+	}
+}

@@ -117,11 +117,13 @@ func NewS3FS(
 	if err := args.checkRequestRoom(); err != nil {
 		return nil, err
 	}
-	// The room of the server is the connections of its own pool to each host: a cap set
-	// by SQL, or the process's room split among the services of the process, at least
-	// minRequestRoom.
+	// The room of the server is the connections of its own pool to each host: the
+	// smaller of the caps set by SQL, or the process's room split among the services of
+	// the process, at least minRequestRoom.
 	room := min(cmp.Or(args.MaxConnsPerHost, maxConnsPerHost), int(cmp.Or(args.Concurrency, 1024)))
-	if !args.callerCredentialsOnly || args.MaxConnsPerHost == 0 && args.Concurrency == 0 {
+	if args.callerCredentialsOnly && (args.MaxConnsPerHost > 0 || args.Concurrency > 0) {
+		room = min(cmp.Or(args.MaxConnsPerHost, math.MaxInt), int(cmp.Or(args.Concurrency, math.MaxInt64)))
+	} else {
 		room = max(minRequestRoom, room/max(1, int(processServices.Load())))
 	}
 	args.MaxConnsPerHost = room
@@ -2314,13 +2316,15 @@ func (s *S3FS) Delete(ctx context.Context, filePaths ...string) error {
 			s.diskCache.dropFills(file)
 		}
 	}
+	var err error
 	for _, file := range files {
-		if err := s.restore.deleting(ctx, pathpkg.Clean(file)); err != nil {
-			return err
+		if err = s.restore.deleting(ctx, pathpkg.Clean(file)); err != nil {
+			break
 		}
 	}
-
-	_, err := s.server.Do(ctx, deleteRequest{keys: keys})
+	if err == nil {
+		_, err = s.server.Do(ctx, deleteRequest{keys: keys})
+	}
 	return errors.Join(
 		err,
 		func() error {
@@ -2358,10 +2362,10 @@ func (s *S3FS) IndexFileCache() *IndexFileCache {
 
 func (s *S3FS) Close(ctx context.Context) {
 	// The server closes first, so the room a stopped fill frees admits no request; then
-	// the idle connections close and every fill stops, before the caches wait for the
-	// reads in flight, so a read waiting for a fill ends.
-	s.stopRestore(ctx)
+	// the restore stops, the idle connections close and every fill stops, before the
+	// caches wait for the reads in flight, so a read waiting for a fill ends.
 	s.server.close()
+	s.stopRestore(ctx)
 	s.transports.closeIdleConnections()
 	if s.diskCache != nil {
 		s.diskCache.closePrefetches(ctx)

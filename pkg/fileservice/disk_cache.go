@@ -1505,14 +1505,15 @@ func (d *DiskCache) DeletePaths(
 func (d *DiskCache) clearPath(path string) (string, func() error) {
 	key := d.objectKey(path)
 	d.loadDeletes.deleted(key)
-	legacy := d.legacy.drop(pathpkg.Clean(path))
+	object := pathpkg.Clean(path)
+	d.legacy.drop(object)
 	d.stopFills(key)
 	d.prefetched.forget(key)
 	for _, r := range d.ranges.of(key) {
 		d.ranges.retire(r.diskPath, key)
 	}
 	return key, func() error {
-		for _, p := range legacy {
+		for _, p := range d.legacy.takeRemoving(object) {
 			_ = os.Remove(p)
 		}
 		return d.removeRanges(key)

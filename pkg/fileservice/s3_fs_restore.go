@@ -47,6 +47,8 @@ type legacyFiles struct {
 	mu   sync.Mutex
 	keep bool
 	m    map[string]*legacyObject
+	// removing holds, by object path, the kept files of deleted objects not yet removed.
+	removing map[string][]string
 }
 
 // legacyObject is the kept files of one object.
@@ -68,16 +70,28 @@ func (l *legacyFiles) add(object, diskPath string) {
 	o.paths = append(o.paths, diskPath)
 }
 
-// drop forgets the kept files of object and returns their paths.
-func (l *legacyFiles) drop(object string) []string {
+// drop forgets the kept files of object and holds their paths for takeRemoving.
+func (l *legacyFiles) drop(object string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	o := l.m[object]
 	if o == nil {
-		return nil
+		return
 	}
 	delete(l.m, object)
-	return o.paths
+	if l.removing == nil {
+		l.removing = make(map[string][]string)
+	}
+	l.removing[object] = append(l.removing[object], o.paths...)
+}
+
+// takeRemoving returns the paths drop holds for object and forgets them.
+func (l *legacyFiles) takeRemoving(object string) []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	paths := l.removing[object]
+	delete(l.removing, object)
+	return paths
 }
 
 // objects returns the object paths with kept files, sorted.

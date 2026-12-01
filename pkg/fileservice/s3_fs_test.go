@@ -2129,12 +2129,12 @@ func streamFill(
 	ctx context.Context,
 	getReader func(context.Context, *int64, *int64) (io.ReadCloser, error),
 ) (*DiskCache, *IOVector, chan error) {
-	return streamFillOn(t, ctx, newObjectStorageServer(nil, 0), getReader)
+	return streamFillOn(t, ctx, newObjectStorageServer(nil, minRequestRoom), getReader)
 }
 
 // fullBackground returns a server whose background fills all run.
 func fullBackground() *objectStorageServer {
-	g := newObjectStorageServer(nil, 0)
+	g := newObjectStorageServer(nil, minRequestRoom)
 	for g.takeFill(0) {
 	}
 	return g
@@ -2204,7 +2204,7 @@ func TestBackgroundFillsBoundPerFileService(t *testing.T) {
 		cache, err := NewDiskCache(context.Background(), t.TempDir(), fscache.ConstCapacity(1<<20), nil, false, nil, "")
 		require.NoError(t, err)
 		t.Cleanup(func() { cache.Close(context.Background()) })
-		cache.server = newObjectStorageServer(nil, 0)
+		cache.server = newObjectStorageServer(nil, minRequestRoom)
 		return &S3FS{diskCache: cache, server: cache.server}
 	}
 	a, b := newFS(), newFS()
@@ -2237,7 +2237,7 @@ func TestS3FSReadFullObjectToDiskCacheStreamingErrorAfterCapture(t *testing.T) {
 		{name: "cancel while waiting with background full", written: "hello", full: true, cancel: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			g := newObjectStorageServer(nil, 0)
+			g := newObjectStorageServer(nil, minRequestRoom)
 			if tc.full {
 				g = fullBackground()
 			}
@@ -4898,7 +4898,7 @@ func TestJoinedReadReportsUnexpectedEOFAsOwnRead(t *testing.T) {
 		cache, err := NewDiskCache(context.Background(), t.TempDir(), fscache.ConstCapacity(1<<20), nil, false, nil, "")
 		require.NoError(t, err)
 		t.Cleanup(func() { cache.Close(context.Background()) })
-		cache.server = newObjectStorageServer(nil, 0)
+		cache.server = newObjectStorageServer(nil, minRequestRoom)
 		fs := &S3FS{diskCache: cache, server: cache.server}
 		vector := &IOVector{FilePath: "foo/bar", Entries: []IOEntry{{Offset: 6, Size: 20}}}
 		done, err := fs.readFullObjectToDiskCacheStreaming(context.Background(), vector, "foo/bar",
@@ -5815,7 +5815,7 @@ func TestS3FSZeroSizedEntryReadsNoFullObject(t *testing.T) {
 	cache, err := NewDiskCache(ctx, t.TempDir(), fscache.ConstCapacity(1<<20), nil, false, nil, "")
 	require.NoError(t, err)
 	t.Cleanup(func() { cache.Close(ctx) })
-	cache.server = newObjectStorageServer(nil, 0)
+	cache.server = newObjectStorageServer(nil, minRequestRoom)
 	fs := &S3FS{diskCache: cache, server: cache.server}
 	for _, entries := range [][]IOEntry{{{Size: 0}}, {{Size: 1}, {Offset: 1, Size: 0}}} {
 		vec := &IOVector{FilePath: "foo/bar", Entries: entries}
