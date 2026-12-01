@@ -1050,16 +1050,8 @@ func rewriteCloneSQLRoutineBody(
 	if err != nil {
 		return "", err
 	}
-	if starlarkSQL {
-		if !remapped {
-			return body, nil
-		}
-		switch stmts[0].(type) {
-		case *tree.CreateTable, *tree.AlterTable:
-			// Table definition formatting can drop clauses or change literal
-			// values. Preserve the original SQL when no remap was needed.
-			return "", moerr.NewNotSupported(ctx, "cannot safely remap table definitions in a cloned Starlark routine")
-		}
+	if starlarkSQL && !remapped {
+		return body, nil
 	}
 	rewritten := formatCloneRoutineStatements(stmts, options...)
 	if rewritten == original {

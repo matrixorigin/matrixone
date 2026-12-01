@@ -152,6 +152,11 @@ $$
 rows, err = mo.sql("select sample(b, 0.04 percent) from db_join_clone_src.t3")
 out_answer = 1 if err == None else 0
 $$;
+create procedure db_join_clone_src.p_describe(out answer varchar) language 'starlark'
+$$
+rows, err = mo.sql("describe db_join_clone_src.t1 b")
+out_answer = rows[0][0] if err == None and len(rows) == 1 else "ERR"
+$$;
 create database db_join_clone_dst clone db_join_clone_src;
 call db_join_clone_src.p(@join_source);
 call db_join_clone_dst.p(@join_target);
@@ -162,6 +167,9 @@ select count(*) as source_replace_rows from db_join_clone_src.replace_probe;
 select count(*) as preserved_sample_rate from mo_catalog.mo_stored_procedure where db = 'db_join_clone_dst' and name = 'p_sample' and body like '%0.04 percent%';
 call db_join_clone_dst.p_sample(@sample_succeeded);
 select @sample_succeeded;
+call db_join_clone_src.p_describe(@describe_source);
+call db_join_clone_dst.p_describe(@describe_target);
+select concat(@describe_source, ':', @describe_target) as described_columns;
 drop database db_join_clone_dst;
 drop database db_join_clone_src;
 
@@ -215,6 +223,13 @@ drop procedure db_clone_unaudited.p;
 create procedure db_clone_unaudited.p() language 'starlark'
 $$
 rows, err = mo.sql("alter table db_clone_unaudited.probe add column extra int default 7")
+$$;
+create database db_clone_unaudited_copy clone db_clone_unaudited;
+select count(*) as target_databases from mo_catalog.mo_database where datname = 'db_clone_unaudited_copy';
+drop procedure db_clone_unaudited.p;
+create procedure db_clone_unaudited.p() language 'starlark'
+$$
+rows, err = mo.sql("prepare clone_ctas from create table made (extra int default 7, id int primary key) as select id from db_clone_unaudited.probe")
 $$;
 create database db_clone_unaudited_copy clone db_clone_unaudited;
 select count(*) as target_databases from mo_catalog.mo_database where datname = 'db_clone_unaudited_copy';

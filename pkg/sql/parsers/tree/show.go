@@ -112,6 +112,14 @@ type ShowColumns struct {
 }
 
 func (node *ShowColumns) Format(ctx *FmtCtx) {
+	if node.ColName != nil {
+		ctx.WriteString("describe ")
+		table := node.Table.ToTableName()
+		table.Format(ctx)
+		ctx.WriteByte(' ')
+		node.ColName.Format(ctx)
+		return
+	}
 	ctx.WriteString("show")
 	if node.Ext {
 		ctx.WriteString(" extended")

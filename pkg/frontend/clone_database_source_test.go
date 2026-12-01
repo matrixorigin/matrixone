@@ -981,6 +981,11 @@ rows, err = run_sql("select 1")
 			want: "cannot safely remap table definitions",
 		},
 		{
+			name: "prepared CTAS also requires auditing the table definition",
+			body: `rows, err = mo.sql("prepare p from create table dest (extra int default 7, id int primary key) as select id from source_db.probe")`,
+			want: "cannot safely remap table definitions",
+		},
+		{
 			name: "create table cluster key is omitted by formatting",
 			body: `rows, err = mo.sql("create table source_db.clustered (a int, b int) cluster by(a, b)")`,
 			want: "cannot safely remap table definitions",
@@ -1052,9 +1057,18 @@ func TestRewriteCloneStarlarkSQLAllowsValueTableFunctions(t *testing.T) {
 
 func TestRewriteCloneStarlarkSQLKeepsUnqualifiedTableDefinition(t *testing.T) {
 	const query = `create table commented (a int) comment 'left\\nright'`
+	for _, text := range []string{query, "prepare p from " + query} {
+		rewritten, err := rewriteCloneSQLRoutineBody(context.Background(), text, "", "source_db", "target_db", 1, cloneStarlarkSQLLiteral)
+		require.NoError(t, err)
+		require.Equal(t, text, rewritten)
+	}
+}
+
+func TestRewriteCloneStarlarkSQLPreservesDescribeColumn(t *testing.T) {
+	const query = "describe source_db.probe `other-col`"
 	rewritten, err := rewriteCloneSQLRoutineBody(context.Background(), query, "", "source_db", "target_db", 1, cloneStarlarkSQLLiteral)
 	require.NoError(t, err)
-	require.Equal(t, query, rewritten)
+	require.Equal(t, "describe `target_db`.`probe` `other-col`", rewritten)
 }
 
 func TestRewriteCloneStarlarkSQLPreservesJSONTableColumnSyntax(t *testing.T) {

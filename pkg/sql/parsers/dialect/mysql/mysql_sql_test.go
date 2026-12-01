@@ -4069,6 +4069,9 @@ var (
 			input:  "explain a",
 			output: "show columns from a",
 		}, {
+			input:  "describe db.a other_col",
+			output: "describe db.a other_col",
+		}, {
 			input: "show index from t where true",
 		}, {
 			input:  "show databases like 'a%'",

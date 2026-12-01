@@ -30,15 +30,13 @@ type remapDbContext struct {
 	lowerCaseTableNames int64
 	remapUseDatabase    bool
 	unsupported         *bool
-	remapped            *bool
 	// rejectUseStateChanges makes dependency collection fail closed for routine
 	// bodies that execute USE. The default database is then path-dependent for
 	// control-flow branches, and assigning one database to every unqualified
 	// reference would risk both false omission and an unsafe persisted body.
 	rejectUseStateChanges bool
-	// Starlark SQL must not execute SQL or resolve relations hidden from the
-	// syntax tree used to rewrite the literal.
-	starlarkSQL bool
+	// Starlark literals use the stricter audit required for reserializing SQL.
+	starlark *cloneStarlarkRemap
 	// cteNames is populated while dependency collection/remapping walks a
 	// WITH-bearing statement. It prevents an unqualified CTE reference from being collected as
 	// a source table while preserving qualified references such as db.cte.
@@ -67,6 +65,11 @@ type remapDbContext struct {
 	err *error
 }
 
+type cloneStarlarkRemap struct {
+	remapped        bool
+	tableDefinition bool
+}
+
 func lookupRemappedDatabase(databases map[string]string, database string, lowerCaseTableNames int64) (string, bool) {
 	target, ok := databases[tree.NewCStr(database, lowerCaseTableNames).Compare()]
 	return target, ok
@@ -74,8 +77,8 @@ func lookupRemappedDatabase(databases map[string]string, database string, lowerC
 
 func (remap remapDbContext) lookup(database string) (string, bool) {
 	target, ok := lookupRemappedDatabase(remap.databases, database, remap.lowerCaseTableNames)
-	if remap.remapped != nil && ok {
-		*remap.remapped = true
+	if remap.starlark != nil && ok {
+		remap.starlark.remapped = true
 	}
 	return target, ok
 }
@@ -169,25 +172,33 @@ func remapCloneRoutineStatements(
 	remap map[string]string,
 	lowerCaseTableNames int64,
 	starlarkSQL bool,
-) (remapped bool, err error) {
+) (bool, error) {
 	normalized, err := parsers.NormalizeAndValidateRemapDb(ctx, remap, lowerCaseTableNames)
 	if err != nil {
 		return false, err
 	}
 	unsupported := false
-	var remappedFlag *bool
+	var starlark *cloneStarlarkRemap
 	if starlarkSQL {
-		remappedFlag = &remapped
+		starlark = &cloneStarlarkRemap{}
 	}
 	if !remapDbInStatements(stmts, remapDbContext{
 		ctx: ctx, databases: normalized, lowerCaseTableNames: lowerCaseTableNames,
-		remapUseDatabase: true, starlarkSQL: starlarkSQL, unsupported: &unsupported, remapped: remappedFlag,
+		remapUseDatabase: true, starlark: starlark, unsupported: &unsupported,
 	}) || unsupported {
 		return false, moerr.NewNotSupported(ctx,
 			"cloned SQL routine contains a statement whose database references cannot be safely remapped",
 		)
 	}
-	return remapped, nil
+	if starlark == nil || !starlark.remapped {
+		return false, nil
+	}
+	// Formatting a wrapper also formats its nested statements, even if the
+	// mapped reference belongs to a different statement in the wrapper.
+	if starlark.tableDefinition {
+		return false, moerr.NewNotSupported(ctx, "cannot safely remap table definitions in a cloned Starlark routine")
+	}
+	return true, nil
 }
 
 func (remap remapDbContext) markUnsupported() {
@@ -368,7 +379,7 @@ func remapDbInStmt(stmt tree.Statement, remap remapDbContext) bool {
 		// LOAD formatting can change inline data and field delimiters when
 		// the statement is persisted and reparsed, so do not install it in
 		// a cloned Starlark routine.
-		if remap.starlarkSQL {
+		if remap.starlark != nil {
 			remap.markUnsupported()
 			return false
 		}
@@ -490,7 +501,7 @@ func remapDbInStmt(stmt tree.Statement, remap remapDbContext) bool {
 		// fields, where present, are handled by their dedicated cases above.
 	case *tree.Execute:
 		// A session's prepared SQL is not available to the clone-time walker.
-		if remap.starlarkSQL {
+		if remap.starlark != nil {
 			remap.markUnsupported()
 		}
 	case *tree.Use:
@@ -506,6 +517,9 @@ func remapDbInStmt(stmt tree.Statement, remap remapDbContext) bool {
 	// too, as are TRUNCATE TABLE and RENAME TABLE. Database-level statements that
 	// are not structurally remapped remain unsupported in cloned SQL routines.
 	case *tree.CreateTable:
+		if remap.starlark != nil {
+			remap.starlark.tableDefinition = true
+		}
 		remapTableName(&s.Table, remap)
 		remapTableName(&s.LikeTableName, remap)
 		if !remapDbInTableDefs(s.Defs, remap) {
@@ -523,6 +537,9 @@ func remapDbInStmt(stmt tree.Statement, remap remapDbContext) bool {
 	case *tree.CreateIndex:
 		remapTableName(s.Table, remap)
 	case *tree.AlterTable:
+		if remap.starlark != nil {
+			remap.starlark.tableDefinition = true
+		}
 		remappable = remapDbInAlterTable(s, remap)
 	case *tree.AlterView:
 		remapTableName(s.Name, remap)
@@ -819,7 +836,7 @@ func remapDbInTableExpr(te tree.TableExpr, remap remapDbContext) {
 		}
 	case *tree.TableFunction:
 		if t.Func != nil {
-			if remap.starlarkSQL {
+			if remap.starlark != nil {
 				// These functions consume values, not SQL or relation names
 				// encoded as values. Function arguments are still walked.
 				switch t.Id() {
@@ -1086,7 +1103,7 @@ func remapDbInExpr(expr tree.Expr, remap remapDbContext) {
 		remapDbInExpr(e.Expr, remap)
 	case *tree.FuncExpr:
 		if name, ok := e.Func.FunctionReference.(*tree.UnresolvedName); ok {
-			if remap.starlarkSQL && name.NumParts == 1 {
+			if remap.starlark != nil && name.NumParts == 1 {
 				// These builtins resolve storage objects from evaluated
 				// arguments rather than qualified AST references.
 				switch strings.ToLower(name.ColName()) {
