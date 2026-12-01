@@ -386,6 +386,12 @@ data directories** from the legacy `DISK` configs:
 | `DISK-V2` (default) | `etc/launch*` | `mo-data/local2` | `mo-data/shared2` |
 | `DISK` (legacy)     | `etc/v1/**`   | `mo-data/local`  | `mo-data/shared`  |
 
+The bundled static and dynamic multi-CN configs give each CN its own `LOCAL`
+directory. They use `mo-data/local2-cnN` for `DISK-V2` and `mo-data/local-cnN`
+for `DISK`, where `N` is the CN number in that topology. Stop the old topology
+before switching to these configs. Existing files in the previous `LOCAL`
+directories stay there.
+
 **Upgrading the binary and re-running the same launch command is safe:** the
 `DISK-V2` config uses the fresh `local2`/`shared2` dirs and never opens old `DISK`
 data at `local`/`shared`. On the first run after upgrade the cluster starts empty.
