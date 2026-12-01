@@ -158,11 +158,125 @@ func (d *DiskCache) keepLegacyFile(diskPath string) bool {
 	return true
 }
 
+// restoreRun is the restore of a file service from its disk cache, started by
+// startRestore.
+type restoreRun struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+
+	mu sync.Mutex
+	// running is set while the restore runs.
+	running bool
+	// writes holds the writes of the restore in progress, by object path.
+	writes map[string]*restoreWrite
+	// deleted holds the objects deleted while the restore runs.
+	deleted map[string]struct{}
+}
+
+// restoreWrite is a write of the restore in progress.
+type restoreWrite struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+// startRestore runs restoreFromDiskCache in the background until it ends or the file
+// service closes.
+func (s *S3FS) startRestore() {
+	ctx, cancel := context.WithCancel(context.Background())
+	r := &s.restore
+	r.cancel = cancel
+	r.done = make(chan struct{})
+	r.mu.Lock()
+	r.running = true
+	r.mu.Unlock()
+	go func() {
+		defer close(r.done)
+		defer cancel()
+		s.restoreFromDiskCache(ctx)
+	}()
+}
+
+// stopRestore stops the restore and waits until it ends or ctx ends.
+func (s *S3FS) stopRestore(ctx context.Context) {
+	r := &s.restore
+	if r.done == nil {
+		return
+	}
+	r.cancel()
+	select {
+	case <-r.done:
+	case <-ctx.Done():
+	}
+}
+
+// begin starts the write of object by the restore and returns its context, unless object
+// was deleted while the restore runs.
+func (r *restoreRun) begin(ctx context.Context, object string) (context.Context, *restoreWrite, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.deleted[object]; ok {
+		return nil, nil, false
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	w := &restoreWrite{cancel: cancel, done: make(chan struct{})}
+	if r.writes == nil {
+		r.writes = make(map[string]*restoreWrite)
+	}
+	r.writes[object] = w
+	return ctx, w, true
+}
+
+// end ends the write w of object.
+func (r *restoreRun) end(object string, w *restoreWrite) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.writes[object] == w {
+		delete(r.writes, object)
+	}
+	w.cancel()
+	close(w.done)
+}
+
+// finish notes the end of the restore.
+func (r *restoreRun) finish() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.running = false
+	r.deleted = nil
+}
+
+// deleting keeps the restore from writing object from now on, stops its write of object
+// in progress and waits until it ends or ctx ends.
+func (r *restoreRun) deleting(ctx context.Context, object string) error {
+	r.mu.Lock()
+	if !r.running {
+		r.mu.Unlock()
+		return nil
+	}
+	if r.deleted == nil {
+		r.deleted = make(map[string]struct{})
+	}
+	r.deleted[object] = struct{}{}
+	w := r.writes[object]
+	r.mu.Unlock()
+	if w == nil {
+		return nil
+	}
+	w.cancel()
+	select {
+	case <-w.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // restoreFromDiskCache writes to object storage the objects missing there of which the
 // disk cache holds the whole: the files cached by main that the load kept, removed once
 // their object is written or found, then the objects whose cached ranges cover them to
-// the size the cache knows.
+// the size the cache knows. It ends when ctx ends.
 func (s *S3FS) restoreFromDiskCache(ctx context.Context) {
+	defer s.restore.finish()
 	if s.diskCache == nil {
 		return
 	}
@@ -177,11 +291,16 @@ func (s *S3FS) restoreFromDiskCache(ctx context.Context) {
 		zap.Any("cache dir", cache.path),
 	)
 	for _, object := range cache.legacy.objects() {
+		if ctx.Err() != nil {
+			return
+		}
 		o, paths := cache.legacy.get(object)
 		if o == nil {
 			continue
 		}
-		err := s.restoreLegacyObject(ctx, object, paths)
+		err := s.restoreWrite(ctx, object, func(ctx context.Context) error {
+			return s.restoreLegacyObject(ctx, object, paths)
+		})
 		if err != nil {
 			logutil.Info("restore from disk cache error",
 				zap.Any("path", object),
@@ -194,17 +313,34 @@ func (s *S3FS) restoreFromDiskCache(ctx context.Context) {
 		}
 	}
 	for key, size := range cache.prefetched.snapshot() {
+		if ctx.Err() != nil {
+			return
+		}
 		object, ok := cache.objectOfKey(key)
 		if !ok {
 			continue
 		}
-		if err := s.restoreCachedObject(ctx, object, key, size); err != nil {
+		err := s.restoreWrite(ctx, object, func(ctx context.Context) error {
+			return s.restoreCachedObject(ctx, object, key, size)
+		})
+		if err != nil {
 			logutil.Info("restore from disk cache error",
 				zap.Any("path", object),
 				zap.Any("error", err),
 			)
 		}
 	}
+}
+
+// restoreWrite runs write, the write of object by the restore, unless object was deleted
+// while the restore runs, in which case it returns ErrFileNotFound.
+func (s *S3FS) restoreWrite(ctx context.Context, object string, write func(context.Context) error) error {
+	ctx, w, ok := s.restore.begin(ctx, object)
+	if !ok {
+		return moerr.NewFileNotFoundNoCtx(object)
+	}
+	defer s.restore.end(object, w)
+	return write(ctx)
 }
 
 // restoreLegacyObject writes object from the first of paths that opens, unless it exists.
