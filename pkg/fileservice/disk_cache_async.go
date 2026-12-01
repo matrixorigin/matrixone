@@ -15,6 +15,7 @@
 package fileservice
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"io"
@@ -33,7 +34,8 @@ import (
 )
 
 const (
-	// publisherQueueSize is the most publications queued at once.
+	// publisherQueueSize is the most publications queued at once, and the most removals
+	// queued without waiting that a delete queues to.
 	publisherQueueSize = 512
 	// publisherWorkers is the number of publications a publisher publishes at once.
 	publisherWorkers = 4
@@ -112,11 +114,13 @@ type publisher struct {
 		// the order they were taken; finished is closed and replaced when one is done.
 		taken    map[string][]*publication
 		finished chan struct{}
-		// queued holds the removals queued without waiting, taken before jobs once no
-		// publication of their object submitted before them is in jobs; waiting holds them
-		// by job, one of each.
-		queued  []*publication
+		// queued holds the removals queued without waiting, in order, taken before jobs
+		// once no publication of their object submitted before them is in jobs; waiting
+		// holds them by job, one of each.
+		queued  list.List
 		waiting map[queuedJob]*publication
+		// room, when set, is closed and cleared once a removal is taken from queued.
+		room chan struct{}
 		// inJobs holds, by object, the seq of each publication being submitted to jobs or
 		// in it, in ascending order.
 		inJobs map[string][]uint64
@@ -364,7 +368,7 @@ func (p *publisher) leftJobs(pub *publication) {
 	} else {
 		p.mu.inJobs[pub.object] = seqs
 	}
-	queued := len(p.mu.queued) > 0
+	queued := p.mu.queued.Len() > 0
 	p.mu.Unlock()
 	if queued {
 		select {
@@ -452,30 +456,62 @@ func (p *publisher) take(pub *publication) {
 func (p *publisher) takeQueued() *publication {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	i := slices.IndexFunc(p.mu.queued, func(q *publication) bool {
-		seqs := p.mu.inJobs[q.object]
-		return len(seqs) == 0 || seqs[0] > q.seq
-	})
-	if i < 0 {
-		return nil
+	for e := p.mu.queued.Front(); e != nil; e = e.Next() {
+		pub := e.Value.(*publication)
+		if seqs := p.mu.inJobs[pub.object]; len(seqs) > 0 && seqs[0] < pub.seq {
+			continue
+		}
+		p.mu.queued.Remove(e)
+		delete(p.mu.waiting, pub.job)
+		p.mu.taken[pub.object] = append(p.mu.taken[pub.object], pub)
+		if p.mu.room != nil {
+			close(p.mu.room)
+			p.mu.room = nil
+		}
+		return pub
 	}
-	pub := p.mu.queued[i]
-	p.mu.queued = slices.Delete(p.mu.queued, i, i+1)
-	delete(p.mu.waiting, pub.job)
-	p.mu.taken[pub.object] = append(p.mu.taken[pub.object], pub)
-	return pub
+	return nil
 }
 
 // queue has a worker run remove as job, a removal of object, without waiting for it, and
 // reports whether it queued it. A job queued and not yet taken is replaced by the later
 // one in its place. Nothing is queued once the publisher is closed.
 func (p *publisher) queue(object string, job queuedJob, remove func() error) bool {
+	return p.queueWithin(context.Background(), false, object, job, remove)
+}
+
+// queueWithin is queue; when bounded, while publisherQueueSize removals are queued and job
+// is not, it first waits for room until ctx ends, and then queues it regardless.
+func (p *publisher) queueWithin(ctx context.Context, bounded bool, object string, job queuedJob, remove func() error) bool {
 	publish := func(context.Context) (bool, error) { return true, remove() }
+	var start time.Time
 	p.mu.Lock()
-	if p.mu.closed {
+	for {
+		if p.mu.closed {
+			p.mu.Unlock()
+			p.waited(start)
+			return false
+		}
+		if _, ok := p.mu.waiting[job]; ok || !bounded || p.mu.queued.Len() < publisherQueueSize || ctx.Err() != nil {
+			break
+		}
+		if p.mu.room == nil {
+			p.mu.room = make(chan struct{})
+		}
+		room := p.mu.room
 		p.mu.Unlock()
-		return false
+		if start.IsZero() {
+			start = time.Now()
+			metric.FSDiskCachePublisherWaiting.Inc()
+		}
+		select {
+		case <-room:
+		case <-ctx.Done():
+		case <-p.ctx.Done():
+		}
+		p.mu.Lock()
 	}
+	defer p.waited(start)
 	p.mu.seq++
 	if pub, ok := p.mu.waiting[job]; ok {
 		pub.object, pub.publish, pub.seq = object, publish, p.mu.seq
@@ -495,7 +531,7 @@ func (p *publisher) queue(object string, job queuedJob, remove func() error) boo
 		release:  func() error { return nil },
 		seq:      p.mu.seq,
 	}
-	p.mu.queued = append(p.mu.queued, pub)
+	p.mu.queued.PushBack(pub)
 	p.mu.waiting[job] = pub
 	p.mu.Unlock()
 	p.startOnce.Do(p.start)
@@ -562,11 +598,21 @@ func (p *publisher) turnLocked(pub *publication) bool {
 	return true
 }
 
+// waited ends a wait for room begun at start, if any.
+func (p *publisher) waited(start time.Time) {
+	if start.IsZero() {
+		return
+	}
+	metric.FSDiskCachePublisherWaiting.Dec()
+	metric.FSDiskCachePublisherWaitDuration.Observe(time.Since(start).Seconds())
+}
+
 // removeLater has a worker run remove, which removes the cached files of object, after
-// every publication of the object submitted before it, without waiting for it. Once the
-// publisher is closed, remove runs after its workers exit.
-func (p *publisher) removeLater(object string, remove func() error) {
-	if p.queue(object, queuedJob{"delete", object}, remove) {
+// every publication of the object submitted before it, without waiting for it. While
+// publisherQueueSize removals are queued it waits for room until ctx ends, and then
+// queues it regardless. Once the publisher is closed, remove runs after its workers exit.
+func (p *publisher) removeLater(ctx context.Context, object string, remove func() error) {
+	if p.queueWithin(ctx, true, object, queuedJob{"delete", object}, remove) {
 		return
 	}
 	go func() {

@@ -181,6 +181,11 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
 - Every finished fill and cached entry is published by the one publisher of its cache.
   Its queue is bounded; a full queue makes submitters wait, ended by their own context
   (the entry is then not cached). A waiting submitter holds nothing the publisher needs.
+- Removals of cached files are queued apart, in order with the publications of their
+  object. A delete waits for room while that queue holds as many removals as the
+  publication queue holds publications; once its context ends, it queues its removals
+  regardless. Evictions, repairs, reindexes and unloads never wait for room: they come
+  from the publisher, fills and reads, at most one per cache file and reason.
 - Only the publisher writes, renames or removes a published path. There are no path owners.
 - A whole object is cached as the range `[0, size)`; there is no separate whole-file name.
   An object counts as cached whole (`IsWholeObjectCached`) when its cached ranges, one or
@@ -200,7 +205,8 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
   request, so it never waits for room held by fills it stops. Before it returns, it stops
   the fills reads made and makes the object's cached bytes unreadable (memory cache,
   disk-cache ranges, index-file entry). It has each publisher remove the files without
-  waiting for them. A delete whose context ends still has them removed.
+  waiting for the removals; it may wait for room to queue them, until its context ends.
+  A delete whose context ends still has them removed.
 - Removing the files is cleanup: the bytes are unreadable before it runs. A publication of
   a deleted object that lands after the delete holds bytes no read asks for, and evicts
   like any file.
@@ -217,7 +223,9 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
   the idle timeout).
 - A request waiting for room holds nothing but, on a retry, its own buffer.
 - A read waits only for a fill or the server; neither waits for a read or caller code.
-- A submitter waiting for the publisher holds nothing the publisher needs.
+- A submitter waiting for the publisher holds nothing the publisher needs. A delete
+  waiting for room to queue removals holds nothing either; the publisher never waits for
+  that room.
 - Nothing waits for memory. No server calls another.
 
 So nothing waits in a cycle, whatever callers do.
@@ -258,6 +266,8 @@ So nothing waits in a cycle, whatever callers do.
 - **Removals of one path are queued once.** A removal of a path already queued for the
   same reason (evict, reindex, repair, unload, delete) is not queued again; the newest
   request's work runs.
+- **A delete whose context ends queues past the bound.** Its removals are still queued,
+  so the queue may exceed its bound by the objects of such deletes.
 - **A file that cannot be removed is indexed again after a restart.** Which files could not
   be removed is held only in memory, so a restart reads such a file again as cached. Main
   has the same limit.
