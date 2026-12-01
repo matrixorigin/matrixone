@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/stretchr/testify/require"
 )
 
@@ -39,7 +40,7 @@ func TestCloneCommitSpillPublishesOrDiscardsWholeWriterGroup(t *testing.T) {
 		if entryType == DELETE {
 			name = "DELETE"
 		}
-		for _, mode := range []string{"success", "peer failure", "peer failure after persistence", "caller cancellation"} {
+		for _, mode := range []string{"success", "peer failure", "peer failure after persistence", "caller cancellation", "cleanup fails then recovers"} {
 			t.Run(name+"/"+mode, func(t *testing.T) {
 				txn, _, base, first := newCloneTailFixture(t)
 				first.db.accountId = 1
@@ -83,7 +84,17 @@ func TestCloneCommitSpillPublishesOrDiscardsWholeWriterGroup(t *testing.T) {
 				require.NoError(t, err)
 				writeErr := errors.New("injected workspace object write failure")
 				fs := &cloneCommitSpillFS{FileService: base, mode: mode, failure: writeErr,
-					first: make(chan struct{}), entered: make(chan struct{}, 2)}
+					first: make(chan struct{}), entered: make(chan struct{}, 2), deleteFailed: make(chan struct{}, 1)}
+				txn.engine.localInsertObjects = colexec.NewLocalInsertObjectRegistry(t.Context(), fs, 8)
+				t.Cleanup(func() {
+					fs.recovered.Store(true)
+					require.NoError(t, txn.engine.CloseLocalInsertObjects())
+				})
+				if mode == "cleanup fails then recovers" {
+					// A one-writer byte budget admits the peer only after the
+					// first writer has released its buffers and handed off files.
+					txn.writeWorkspaceThreshold = 1
+				}
 				ctx, cancel := context.WithTimeout(defines.AttachAccountId(t.Context(), 1), 10*time.Second)
 				defer cancel()
 				finished := make(chan error, 1)
@@ -122,12 +133,25 @@ func TestCloneCommitSpillPublishesOrDiscardsWholeWriterGroup(t *testing.T) {
 					} else {
 						require.ErrorIs(t, err, writeErr)
 					}
+					if mode == "cleanup fails then recovers" {
+						select {
+						case <-fs.deleteFailed:
+						case <-ctx.Done():
+							t.Fatal("unpublished object cleanup never reached storage")
+						}
+						pending, err := fileservice.SortedList(base.List(t.Context(), ""))
+						require.NoError(t, err)
+						require.NotEqual(t, before, pending, "failed deletion must leave a durable object to retry")
+						fs.recovered.Store(true)
+					}
+					require.NoError(t, txn.engine.CloseLocalInsertObjects())
 					after, err := fileservice.SortedList(base.List(t.Context(), ""))
 					require.NoError(t, err)
 					require.Equal(t, before, after, "unpublished durable objects must be discarded")
 					return
 				}
 				require.NoError(t, err)
+				require.NoError(t, txn.engine.CloseLocalInsertObjects())
 				got := make(map[string][]int64)
 				for _, entry := range txn.writes {
 					if entry.typ != entryType || entry.fileName == "" {
@@ -160,11 +184,13 @@ func TestCloneCommitSpillPublishesOrDiscardsWholeWriterGroup(t *testing.T) {
 
 type cloneCommitSpillFS struct {
 	fileservice.FileService
-	mode    string
-	failure error
-	calls   atomic.Int32
-	first   chan struct{}
-	entered chan struct{}
+	mode         string
+	failure      error
+	calls        atomic.Int32
+	first        chan struct{}
+	entered      chan struct{}
+	deleteFailed chan struct{}
+	recovered    atomic.Bool
 }
 
 func (fs *cloneCommitSpillFS) Write(ctx context.Context, vec fileservice.IOVector) error {
@@ -177,7 +203,7 @@ func (fs *cloneCommitSpillFS) Write(ctx context.Context, vec fileservice.IOVecto
 		return ctx.Err()
 	}
 	if fs.calls.Add(1) == 1 {
-		if fs.mode == "peer failure after persistence" {
+		if fs.mode == "peer failure after persistence" || fs.mode == "cleanup fails then recovers" {
 			err := fs.FileService.Write(ctx, vec)
 			close(fs.first)
 			return err
@@ -188,4 +214,15 @@ func (fs *cloneCommitSpillFS) Write(ctx context.Context, vec fileservice.IOVecto
 	}
 	<-fs.first
 	return fs.failure
+}
+
+func (fs *cloneCommitSpillFS) Delete(ctx context.Context, names ...string) error {
+	if fs.mode == "cleanup fails then recovers" && !fs.recovered.Load() {
+		select {
+		case fs.deleteFailed <- struct{}{}:
+		default:
+		}
+		return errors.New("injected unpublished object deletion failure")
+	}
+	return fs.FileService.Delete(ctx, names...)
 }

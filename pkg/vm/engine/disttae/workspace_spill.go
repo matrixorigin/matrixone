@@ -20,7 +20,6 @@ import (
 	"errors"
 	"runtime"
 	"slices"
-	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -90,6 +89,19 @@ func (txn *Transaction) spillWorkspaceBatchesLocked(
 	mp map[workspaceTableKey][]*batch.Batch, tables map[tableKey]engine.Relation,
 	parallel bool,
 ) (err error) {
+	if len(mp) == 0 {
+		return nil
+	}
+	owner := txn.engine.NewLocalInsertObjectStream()
+	if owner == nil {
+		return moerr.NewInternalErrorNoCtx("missing object reservation registry for workspace spill")
+	}
+	if err := owner.Begin(ctx); err != nil {
+		return err
+	}
+	// Reserve before upload, adopt after publication, and retain every other
+	// output in the CN cleanup owner after all producers and writers stop.
+	defer owner.Finish()
 	// Workers own their writers. Only the transaction owner publishes records.
 	type dumpJob struct {
 		key        workspaceTableKey
@@ -100,8 +112,7 @@ func (txn *Transaction) spillWorkspaceBatchesLocked(
 		writer     *colexec.CNS3Writer
 		metadata   *batch.Batch
 		fileName   string
-		files      []string
-		published  bool
+		objects    []objectio.ObjectId
 	}
 	jobs := make([]dumpJob, 0, len(mp))
 	for key, batches := range mp {
@@ -117,25 +128,14 @@ func (txn *Transaction) spillWorkspaceBatchesLocked(
 		jobs = append(jobs, dumpJob{key: key, table: table, definition: table.GetTableDef(txn.proc.Ctx), batches: batches, size: size})
 	}
 	defer func() {
-		cleanup, cancel := context.WithTimeoutCause(context.WithoutCancel(ctx), time.Minute,
-			moerr.NewInternalErrorNoCtx("discarding unpublished workspace spill outputs"))
-		defer cancel()
-		var files []string
 		for i := range jobs {
 			job := &jobs[i]
 			if job.writer != nil {
-				err = errors.Join(err, job.writer.Discard(cleanup))
-			}
-			if !job.published {
-				files = append(files, job.files...)
+				err = errors.Join(err, job.writer.Close())
 			}
 			if job.metadata != nil {
 				job.metadata.Clean(txn.proc.GetMPool())
 			}
-		}
-		if len(files) != 0 {
-			_, cleanupErr := ioutil.DeleteUnpublishedObjects(cleanup, fs, files...)
-			err = errors.Join(err, cleanupErr)
 		}
 	}()
 	materialize := func(runCtx context.Context, job *dumpJob) (err error) {
@@ -148,10 +148,12 @@ func (txn *Transaction) spillWorkspaceBatchesLocked(
 			return err
 		}
 		if typ == INSERT {
-			job.writer = colexec.NewCNS3DataWriter(txn.proc.GetMPool(), fs, job.definition, -1, false)
+			job.writer = colexec.NewCNS3DataWriter(txn.proc.GetMPool(), fs, job.definition, -1, false,
+				ioutil.WithObjectReservation(owner.Reserve))
 		} else {
 			pk := plan2.PkColByTableDef(job.definition)
-			job.writer = colexec.NewCNS3TombstoneWriter(txn.proc.GetMPool(), fs, plan2.ExprType2Type(&pk.Typ), -1)
+			job.writer = colexec.NewCNS3TombstoneWriter(txn.proc.GetMPool(), fs, plan2.ExprType2Type(&pk.Typ), -1,
+				ioutil.WithObjectReservation(owner.Reserve))
 		}
 		for _, bat := range job.batches {
 			if err = job.writer.Write(runCtx, bat); err != nil {
@@ -177,9 +179,9 @@ func (txn *Transaction) spillWorkspaceBatchesLocked(
 				owned.Clean(txn.proc.GetMPool())
 			}
 		}()
-		files := make([]string, 0, len(stats))
+		objects := make([]objectio.ObjectId, 0, len(stats))
 		for _, stat := range stats {
-			files = append(files, stat.ObjectName().String())
+			objects = append(objects, *stat.ObjectName().ObjectId())
 		}
 		// Sync has completed every upload. Drop the writer's buffers before
 		// releasing its byte reservation; this call then owns only small
@@ -188,7 +190,7 @@ func (txn *Transaction) spillWorkspaceBatchesLocked(
 			return err
 		}
 		job.writer = nil
-		job.metadata, job.files = owned, files
+		job.metadata, job.objects = owned, objects
 		transferred = true
 		return nil
 	}
@@ -202,9 +204,11 @@ func (txn *Transaction) spillWorkspaceBatchesLocked(
 			txn.tnStores[0], job.key.autoIncrEpoch, job.key.autoIncrEpochKnown); err != nil {
 			return err
 		}
-		job.published = true
+		for _, id := range job.objects {
+			owner.Adopt(id)
+		}
 		job.metadata.Clean(txn.proc.GetMPool())
-		job.metadata, job.files = nil, nil
+		job.metadata, job.objects = nil, nil
 		return nil
 	}
 	if !parallel || txn.writeWorkspaceThreshold == 0 {

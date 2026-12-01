@@ -1519,6 +1519,15 @@ func newTransactionWithActivePKTableForTest(
 		tableOps:    newTableOps(),
 		databaseOps: newDbOps(),
 	}
+	fs, err := colexec.GetSharedFSFromProc(proc)
+	require.NoError(t, err)
+	registry := colexec.NewLocalInsertObjectRegistry(t.Context(), fs, 500_000)
+	txn.engine.localInsertObjects = registry
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		require.NoError(t, registry.Close(ctx))
+	})
 	op := newTxnOperatorForTestWithWorkspace(t, txn)
 	txn.op = op
 
