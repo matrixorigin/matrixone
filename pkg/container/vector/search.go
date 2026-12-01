@@ -375,6 +375,25 @@ func LinearCollectOffsetsByPrefixInFactory(rvec *Vector) SearchFunc {
 	}
 }
 
+// SearchSortedFunc returns the position of a value of vals, ordered by compare,
+// that equals key, and whether there is one. Of several equal values it returns
+// any: stopping at the first hit makes it faster than slices.BinarySearchFunc
+// for a costly compare.
+func SearchSortedFunc[E, K any](vals []E, key K, compare func(val E, key K) int) (int, bool) {
+	start, end := 0, len(vals)
+	for start < end {
+		mid := int(uint(start+end) / 2)
+		if order := compare(vals[mid], key); order > 0 {
+			end = mid
+		} else if order < 0 {
+			start = mid + 1
+		} else {
+			return mid, true
+		}
+	}
+	return 0, false
+}
+
 func OrderedBinarySearchOffsetByValFactory[T types.OrderedT](vals []T) SearchFunc {
 	return func(vec *Vector, out *bitmap.Bitmap) {
 		rows := MustFixedColNoTypeCheck[T](vec)
