@@ -48,6 +48,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -917,6 +918,24 @@ func shouldInvalidateTimestampSnapshotBindings(
 	return true, nil
 }
 
+// activateAccountCatalogIfNeeded ensures the lazy catalog for the given
+// account is activated before internal SQL reads that account's catalog.
+// Without this, logtail entries for the target account's catalog tables
+// would be delayed and invisible to background SQL sessions.
+func activateAccountCatalogIfNeeded(ctx context.Context, ses FeSession, accountID uint32) error {
+	if accountID == 0 {
+		return nil // sys account is always activated
+	}
+	txnHandler := ses.GetTxnHandler()
+	if txnHandler == nil {
+		return nil
+	}
+	if activator, ok := txnHandler.GetStorage().(engine.TenantCatalogActivator); ok {
+		return activator.ActivateTenantCatalog(ctx, accountID)
+	}
+	return nil
+}
+
 func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnapShot) (stats statistic.StatsArray, err error) {
 	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{forcePessimisticRC: true})
 	bh.SetRestore(true)
@@ -984,6 +1003,17 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 	if err != nil {
 		return stats, err
 	}
+	accountFromCluster := snapshot.level == tree.RESTORELEVELCLUSTER.String() && len(srcAccountName) != 0
+	if stmt.Level != tree.RESTORELEVELCLUSTER && !accountFromCluster {
+		if err = activateAccountCatalogIfNeeded(ctx, ses, toAccountId); err != nil {
+			return
+		}
+		if restoreAccount != toAccountId {
+			if err = activateAccountCatalogIfNeeded(ctx, ses, restoreAccount); err != nil {
+				return
+			}
+		}
+	}
 	if stmt.Level == tree.RESTORELEVELTABLE {
 		if err = validateRestoreTableTarget(ctx, ses.GetService(), bh, snapshotName, dbName, tblName, toAccountId); err != nil {
 			return stats, err
@@ -1010,7 +1040,7 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 	}
 
 	// restore account by cluster level snapshot
-	if snapshot.level == tree.RESTORELEVELCLUSTER.String() && len(srcAccountName) != 0 {
+	if accountFromCluster {
 		ctx = context.WithValue(ctx, tree.CloneLevelCtxKey{}, tree.RestoreCloneLevelCluster)
 
 		err = restoreToAccountUsingCluster(ctx, ses, bh, stmt, *snapshot)
@@ -1251,7 +1281,7 @@ func preflightRestoreSnapshotEntry(
 		if err != nil {
 			return err
 		}
-		if err = preflightRestoreAccountMetadata(ctx, bh, snapshot.ts, sourceAccount, targetAccount, targetExists); err != nil {
+		if err = preflightRestoreAccountMetadata(ctx, ses, bh, snapshot.ts, sourceAccount, targetAccount, targetExists); err != nil {
 			return err
 		}
 		if snapshot.level == tree.RESTORELEVELCLUSTER.String() {
@@ -3613,7 +3643,7 @@ func restoreToCluster(ctx context.Context,
 	for _, account := range pastExistsAccount {
 		accountID := uint32(account.accountId)
 		targetID, exists := currentIDs[account.accountName]
-		if err = preflightRestoreAccountMetadata(ctx, bh, snapshotTs, accountID, targetID, exists); err != nil {
+		if err = preflightRestoreAccountMetadata(ctx, ses, bh, snapshotTs, accountID, targetID, exists); err != nil {
 			return err
 		}
 		if err = preflightLogicalRestoreAccountFromTS(
@@ -4060,6 +4090,24 @@ func restoreAccountUsingClusterSnapshotToNew(ctx context.Context,
 		return err
 	}
 	ctx = ownershipCtx
+
+	// activate the target account's catalog so internal SQL can see its tables
+	if err = activateAccountCatalogIfNeeded(ctx, ses, uint32(toAccountId)); err != nil {
+		return
+	}
+
+	// Activate the source (from) account's catalog so restore queries
+	// (SHOW DATABASES, SHOW TABLES, CLONE TABLE, etc.) can discover the
+	// from-account's databases and tables in the partition state.
+	// If TN checkpoint has compacted the dropped account's data, the
+	// activation will return empty data — the restore will find no
+	// databases/tables and effectively do nothing for that account.
+	// The downstream FK and table-resolution code handles that gracefully.
+	if uint64(fromAccount) != toAccountId {
+		if err = activateAccountCatalogIfNeeded(ctx, ses, uint32(fromAccount)); err != nil {
+			return
+		}
+	}
 
 	// drop foreign key related tables first
 	if isNeedToCleanToDatabase {
