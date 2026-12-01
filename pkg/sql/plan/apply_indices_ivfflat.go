@@ -821,7 +821,9 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 		// Async index payload may be committed locally before every CN has
 		// replayed the corresponding object metadata. Keep search on one CN
 		// until the async path provides a global visibility watermark.
-		Stats:  &plan.Stats{ForceOneCN: asyncIndex},
+		// Short-page expansion also needs one reader to count matches across
+		// all objects before deciding whether to probe another list.
+		Stats:  &plan.Stats{ForceOneCN: asyncIndex || expandShortPage},
 		ObjRef: DeepCopyObjectRef(scanNode.ObjRef),
 		// Keep the generic node snapshot in sync with the vector-specific
 		// specification.  The compiler uses the node-level field to choose the
@@ -906,7 +908,6 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 			tableFuncNode.Stats.Selectivity = safeSelectivityRatio(outcnt, tableFuncNode.Stats.TableCnt)
 		}
 	}
-	tableFuncNode.Stats.ForceOneCN = asyncIndex
 
 	// Determine join structure based on the effective filtering strategy:
 	//   no pre-filter: JOIN(scanNode, vectorScan)

@@ -653,6 +653,7 @@ func TestApplyIndicesForSortUsingIvfflat_PreModeUsesIncludePushdown(t *testing.T
 	require.Empty(t, scanNode.FilterList)
 	require.False(t, testIvfScanOptions(t, tableFuncNode.IndexSearchScan).Iterative)
 	require.True(t, testIvfScanOptions(t, tableFuncNode.IndexSearchScan).ExpandShortPage)
+	require.True(t, tableFuncNode.Stats.GetForceOneCN())
 }
 
 func TestApplyIndicesForSortUsingIvfflat_PreModeWithoutFiltersUsesCandidateWindow(t *testing.T) {

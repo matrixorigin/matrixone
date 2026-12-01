@@ -500,7 +500,8 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
   `pre` and no `exact` option.
 - The default mode is unchanged. `post` is one search with only primary-key filters inside it;
   there is no `post` widening.
-- `pre` filters inside the search. Filtered ivfflat `pre` can widen a short page (#26241);
+- `pre` filters inside the search. Filtered ivfflat `pre` can widen a short page (#26241).
+  This search uses one reader to count matches across all index objects before probing more lists.
   `iterative` is the explicit widening mode across index types.
   `include`, ivfflat's earlier name for it, is an alias of `iterative` on every index. `auto`'s
   middle branch is `pre`.
