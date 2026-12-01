@@ -532,7 +532,9 @@ func independentPickEndpointCreatedAfterRestore(
 		// lineage. Its catalog entry supplies the root's stable identity
 		// even when that parent was already rebuilt.
 		var err error
-		root, rootOwner, rootSnapshot, err = openPickForkRoot(ctx, ses, bh, independentPath[i-1], snapshot, independentTS[i])
+		root, rootOwner, rootSnapshot, err = openPickForkRoot(
+			ctx, ses, bh, independentPath[i-1], independentPath[i], snapshot, independentTS[i],
+		)
 		if err != nil {
 			return false
 		}
@@ -592,18 +594,15 @@ func independentPickEndpointCreatedAfterRestore(
 // openPickForkRoot resolves the root-side generation by physical ID. The
 // global catalog can identify the owner even for a fork through a publisher.
 func openPickForkRoot(
-	ctx context.Context, ses *Session, bh BackgroundExec, tableID uint64, snapshot, forkSnapshot types.TS,
+	ctx context.Context, ses *Session, bh BackgroundExec, tableID, childID uint64, snapshot, forkSnapshot types.TS,
 ) (engine.Relation, branchIdentity, types.TS, error) {
 	sysCtx := defines.AttachAccountId(ctx, catalog.System_Account)
 	defer bh.ClearExecResultSet()
-	for _, at := range []types.TS{snapshot, forkSnapshot} {
-		if at.IsEmpty() {
-			continue
-		}
+	openAt := func(at types.TS) (engine.Relation, branchIdentity, error) {
 		query := fmt.Sprintf("select account_id from mo_catalog.mo_tables {MO_TS = '%s'} where rel_id = %d", at.ToString(), tableID)
 		results, err := historicalLineageQuery(sysCtx, bh, query)
 		if err != nil {
-			return nil, branchIdentity{}, types.TS{}, err
+			return nil, branchIdentity{}, err
 		}
 		for _, result := range results {
 			if result.GetRowCount() == 0 {
@@ -611,11 +610,34 @@ func openPickForkRoot(
 			}
 			account, err := result.GetUint64(sysCtx, 0, 0)
 			if err != nil {
-				return nil, branchIdentity{}, types.TS{}, err
+				return nil, branchIdentity{}, err
 			}
 			owner := localOperandIdentity(ctx, uint32(account))
-			rel, _, err := reopenDataBranchNodeByID(ctx, ses, bh, []branchIdentity{owner}, tableID, at)
+			return reopenDataBranchNodeByID(ctx, ses, bh, []branchIdentity{owner}, tableID, at)
+		}
+		return nil, branchIdentity{}, nil
+	}
+	for _, at := range []types.TS{snapshot, forkSnapshot} {
+		if at.IsEmpty() {
+			continue
+		}
+		rel, owner, err := openAt(at)
+		if rel != nil || err != nil {
 			return rel, owner, at, err
+		}
+	}
+	if !forkSnapshot.IsEmpty() && forkSnapshot.LT(&snapshot) {
+		// A same-transaction parent is first visible at the child's
+		// creation commit, after the recorded fork snapshot.
+		created, err := getTableCreationCommitTSByCollectChanges(
+			sysCtx, ses, catalog.System_Account, nil, childID, snapshot, forkSnapshot.Next(), false, true,
+		)
+		if err != nil {
+			return nil, branchIdentity{}, types.TS{}, err
+		}
+		rel, owner, err := openAt(created)
+		if rel != nil || err != nil {
+			return rel, owner, created, err
 		}
 	}
 	return nil, branchIdentity{}, types.TS{}, moerr.NewInternalErrorNoCtxf("cannot find catalog owner for PICK root table %d", tableID)

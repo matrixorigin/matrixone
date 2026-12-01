@@ -114,6 +114,7 @@ func TestBoundedPickWithRestoredAndRebuiltTables(t *testing.T) {
 			catalog  bool
 			fork     bool
 			dropRoot bool
+			sameTxn  bool
 		}{
 			{name: "copy_target", catalog: true, rebuild: []string{
 				"alter table dst_fail algorithm=copy, modify column v int",
@@ -132,6 +133,7 @@ func TestBoundedPickWithRestoredAndRebuiltTables(t *testing.T) {
 				"alter table dst_skip algorithm=copy, modify column v int",
 			}},
 			{name: "fork_of_independent_root", fork: true},
+			{name: "fork_and_root_in_same_transaction", fork: true, sameTxn: true, dropRoot: true},
 			{name: "fork_of_rebuilt_and_dropped_root", fork: true, dropRoot: true, rebuild: []string{
 				"alter table independent_root algorithm=copy, modify column v int",
 			}},
@@ -171,11 +173,18 @@ func TestBoundedPickWithRestoredAndRebuiltTables(t *testing.T) {
 					"restore table pick_rebuild.src {snapshot=rebuild_restore}")
 				want := "2:52,3:80"
 				if tc.fork {
+					if tc.sameTxn {
+						run("begin")
+						t.Cleanup(func() { _, _ = conn.ExecContext(context.Background(), "rollback") })
+					}
 					run("create table independent_root(k int primary key, v int)",
 						"insert into independent_root values(9,90)")
 					run(tc.rebuild...)
 					run("data branch create table dst_fail from independent_root",
 						"data branch create table dst_skip from independent_root")
+					if tc.sameTxn {
+						run("commit")
+					}
 					if tc.dropRoot {
 						run("drop table independent_root")
 					}
