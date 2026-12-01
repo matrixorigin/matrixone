@@ -141,7 +141,7 @@ jobs:
       contents: read
       actions: write
     # Updating this pin on main rolls out Coverage to eligible main and 4.2-dev PRs together.
-    uses: matrixorigin/CI/.github/workflows/coverage-ut.yaml@fefa27c793686098205c9ffec600354d5c96271c
+    uses: matrixorigin/CI/.github/workflows/coverage-ut.yaml@37a6ff654e90e6d322551f771abc770135909132
     with:
       bvt_generation: ${{ needs.preflight.outputs.generation }}
       enable_4_2_dev: ${{ github.base_ref == '4.2-dev' }}
@@ -208,11 +208,16 @@ jobs:
       contents: read
       pull-requests: read
       actions: read
-    uses: matrixorigin/CI/.github/workflows/coverage-merge.yaml@fefa27c793686098205c9ffec600354d5c96271c
+    uses: matrixorigin/CI/.github/workflows/coverage-merge.yaml@37a6ff654e90e6d322551f771abc770135909132
     with:
       prerequisites_ready: ${{ needs.preflight.result == 'success' && needs.matrixone-ut-coverage.result == 'success' && needs.matrixone-ut-coverage.outputs.coverage_ready == 'true' && needs.matrixone-compose-ci.result == 'success' && needs.matrixone-standalone-ci.result == 'success' }}
       expected_bvt_generation: ${{ needs.preflight.outputs.generation }}
       ut_group_runs: ${{ needs.matrixone-ut-coverage.outputs.ut_group_runs }}
+      coverage_artifact_ids: >-
+        ${{ format('["{0}","{1}","{2}"]',
+            needs.matrixone-compose-ci.outputs.coverage_artifact_id,
+            needs.matrixone-standalone-ci.outputs.coverage_artifact_id,
+            needs.matrixone-ut-coverage.outputs.coverage_artifact_id) }}
     secrets: inherit
 
   # One required check validates the selected suite as an AND gate; failed/cancelled/missing

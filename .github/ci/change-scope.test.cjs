@@ -269,6 +269,10 @@ test('Coverage workers and the final collector use the dispatcher revision', () 
   assert.equal(new Set(pins).size, 1, 'update the Coverage workflow pins together');
   assert.match(collector, /^      ut_group_runs: \$\{\{ needs\.matrixone-ut-coverage\.outputs\.ut_group_runs \}\}$/m);
   assert.match(collector, /^      actions: read$/m);
+  const artifactSelection = collector.match(/^      coverage_artifact_ids: >-\n[\s\S]+?\}\}/m)[0];
+  const producers = [...artifactSelection.matchAll(/needs\.([\w-]+)\.outputs\.coverage_artifact_id/g)]
+    .map(match => match[1]);
+  assert.deepEqual(producers, ['matrixone-compose-ci', 'matrixone-standalone-ci', 'matrixone-ut-coverage']);
 });
 
 test('actual preflight applies main-only SDK policy to routing and the required check', async () => {
