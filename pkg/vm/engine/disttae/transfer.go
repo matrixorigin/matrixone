@@ -434,8 +434,9 @@ func batchTransferToTombstones(
 			errPKVec1.Free(mp)
 			errPKVec2.Free(mp)
 		}()
+		searchPKs, readPKs := vector.NewSQLColumn(searchPKColumn), vector.NewSQLColumn(readPKColumn)
 		for i, last := 0, searchPKColumn.Length(); i < last; i++ {
-			res := compare(searchPKColumn, int64(i), readPKColumn, int64(i))
+			res := compare(searchPKs, int64(i), readPKs, int64(i))
 			if res != 0 {
 				errCnt++
 				if errCnt > 20 {

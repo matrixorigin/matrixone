@@ -582,8 +582,9 @@ func sortByVector(
 		if err != nil {
 			panic(err)
 		}
+		rows := vector.NewSQLColumn(vec)
 		genericSort(os, os, func(_ []int64, i, j int64) bool {
-			return compare(vec, i, vec, j) < 0
+			return compare(rows, i, rows, j) < 0
 		})
 	}
 }

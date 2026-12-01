@@ -30,6 +30,7 @@ import (
 
 type mergeRun struct {
 	vec      *vector.Vector
+	col      vector.SQLColumn // of vec
 	row      int
 	key      []byte
 	areaBase uint32
@@ -170,7 +171,7 @@ func MarshalExactFilterRuns(ctx context.Context, runs []*vector.Vector, mp *mpoo
 		}
 		less = func(a, b int) bool {
 			left, right := &heap[a], &heap[b]
-			return compare(left.vec, int64(left.row), right.vec, int64(right.row)) < 0
+			return compare(left.col, int64(left.row), right.col, int64(right.row)) < 0
 		}
 	}
 	down := func(root int) {
@@ -192,7 +193,7 @@ func MarshalExactFilterRuns(ctx context.Context, runs []*vector.Vector, mp *mpoo
 	var areaBase uint32
 	for _, v := range runs {
 		if v.Length() != 0 {
-			run := mergeRun{vec: v, areaBase: areaBase}
+			run := mergeRun{vec: v, col: vector.NewSQLColumn(v), areaBase: areaBase}
 			if typ.IsVarlen() {
 				run.key = v.GetRawBytesAt(0)
 			}

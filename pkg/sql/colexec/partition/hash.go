@@ -297,7 +297,7 @@ func (ctr *hashContainer) finalizeSortFallback(proc *process.Process, analyzer p
 	if err != nil {
 		return err
 	}
-	keys := ctr.partitionEval.Vec
+	keys := vector.AppendSQLColumns(nil, ctr.partitionEval.Vec...)
 	selections, err := mpool.MakeSlice[int64](ctr.retained.RowCount(), proc.Mp(), true)
 	if err != nil {
 		return err
@@ -379,7 +379,7 @@ func (ctr *hashContainer) shuffleRetained(proc *process.Process, analyzer proces
 // while polling cancellation between bounded merge runs. A global fallback sort
 // can be large precisely when estimates were wrong, so cancellation must not
 // wait for the entire O(N log N) comparison phase to finish.
-func stableSortPartitionSelections(proc *process.Process, analyzer process.Analyzer, selections []int64, compares vector.SQLCompares, keys []*vector.Vector) error {
+func stableSortPartitionSelections(proc *process.Process, analyzer process.Analyzer, selections []int64, compares vector.SQLCompares, keys []vector.SQLColumn) error {
 	if err, canceled := vm.CancelCheck(proc); canceled {
 		return err
 	}

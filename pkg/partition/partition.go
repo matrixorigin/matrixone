@@ -149,8 +149,9 @@ func comparePartition(
 	// See genericPartition: diffs is accumulated; never overwrite to false.
 	diffs[0] = true
 	partitions = append(partitions, 0)
+	col := vector.NewSQLColumn(vec)
 	for i := 1; i < len(sels); i++ {
-		diffs[i] = diffs[i] || compare(vec, sels[i-1], vec, sels[i]) != 0
+		diffs[i] = diffs[i] || compare(col, sels[i-1], col, sels[i]) != 0
 		if diffs[i] {
 			partitions = append(partitions, int64(i))
 		}

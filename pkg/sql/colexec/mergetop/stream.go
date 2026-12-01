@@ -36,6 +36,7 @@ type orderedStream struct {
 	receiver  *process.PipelineSignalReceiver
 	bat       *batch.Batch
 	orderCols []*vector.Vector
+	orderKeys []vector.SQLColumn // of orderCols
 	// ownedMPs[i] is the pool of orderCols[i] when the stream owns it (an
 	// evaluated column whose ownership EvalWithoutResultReusing transferred,
 	// in the executor's pool), nil for a pass-through input column.
@@ -381,13 +382,14 @@ func (ctr *streamContainer) loadNextBatch(
 			stream.orderCols[i] = vec
 			stream.ownedMPs[i] = vec.MPool()
 		}
+		stream.orderKeys = vector.AppendSQLColumns(stream.orderKeys[:0], stream.orderCols...)
 		return nil
 	}
 }
 
 func (ctr *streamContainer) compareRows(left, right int) int {
 	l, r := &ctr.streams[left], &ctr.streams[right]
-	return ctr.compares.Compare(l.orderCols, l.row, r.orderCols, r.row)
+	return ctr.compares.Compare(l.orderKeys, l.row, r.orderKeys, r.row)
 }
 
 func (ctr *streamContainer) freeOrderCols(proc *process.Process, stream *orderedStream) {
@@ -397,6 +399,8 @@ func (ctr *streamContainer) freeOrderCols(proc *process.Process, stream *ordered
 		}
 	}
 	stream.orderCols = nil
+	clear(stream.orderKeys)
+	stream.orderKeys = stream.orderKeys[:0]
 	stream.ownedMPs = nil
 }
 

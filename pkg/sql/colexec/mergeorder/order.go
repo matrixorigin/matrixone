@@ -189,7 +189,7 @@ func (h *inMemoryMergeHeap) Pop() any {
 }
 
 func (ctr *container) compareInMemoryRows(left int, leftRow int64, right int, rightRow int64) int {
-	return ctr.compares.Compare(ctr.orderCols[left], leftRow, ctr.orderCols[right], rightRow)
+	return ctr.compares.Compare(ctr.orderKeys[left], leftRow, ctr.orderKeys[right], rightRow)
 }
 
 func (ctr *container) computeInMemoryWinnerChunk(winner int, loser int, budgetChunk int) int {
@@ -210,12 +210,12 @@ func (ctr *container) computeInMemoryWinnerChunk(winner int, loser int, budgetCh
 		limit = maxWinnerChunkRows
 	}
 
-	return ctr.winnerChunk(ctr.orderCols[winner], start, ctr.orderCols[loser], loserRow, limit)
+	return ctr.winnerChunk(ctr.orderKeys[winner], start, ctr.orderKeys[loser], loserRow, limit)
 }
 
 // winnerChunk counts the rows of winner from start, which is known to be one,
 // that sort no later than row loserRow of loser, up to limit.
-func (ctr *container) winnerChunk(winner []*vector.Vector, start int64, loser []*vector.Vector, loserRow int64, limit int) int {
+func (ctr *container) winnerChunk(winner []vector.SQLColumn, start int64, loser []vector.SQLColumn, loserRow int64, limit int) int {
 	chunk := 1
 	if len(ctr.compares) == 1 {
 		compare, winnerCol, loserCol := ctr.compares[0], winner[0], loser[0]
@@ -240,11 +240,13 @@ func (ctr *container) initInMemoryHeap() {
 	for i := range ctr.inMemoryHeapPos {
 		ctr.inMemoryHeapPos[i] = -1
 	}
+	ctr.orderKeys = make([][]vector.SQLColumn, len(ctr.batchList))
 	items := make([]int, 0, len(ctr.batchList))
 	for i := range ctr.batchList {
 		if ctr.batchList[i] == nil {
 			continue
 		}
+		ctr.orderKeys[i] = vector.AppendSQLColumns(nil, ctr.orderCols[i]...)
 		ctr.inMemoryHeapPos[i] = len(items)
 		items = append(items, i)
 	}
@@ -267,6 +269,7 @@ func (ctr *container) removeInMemoryBatch(proc *process.Process, index int) erro
 	ctr.spillMemUsage -= int64(bat.Allocated())
 	if ctr.inMemoryHeap != nil {
 		heap.Remove(ctr.inMemoryHeap, ctr.inMemoryHeapPos[index])
+		ctr.orderKeys[index] = nil
 	}
 	freeOrderColumns(proc.GetMPool(), bat, cols)
 	bat.Clean(ctr.residentMP(proc))

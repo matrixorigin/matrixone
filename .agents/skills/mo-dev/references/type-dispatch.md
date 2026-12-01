@@ -28,8 +28,8 @@ add it once in `types`/`vector`, with its case for every type.
   per-type functions for a vector: `GetAny`/`SetAny`, `RowKey` / `RowKeyView` /
   `RowKeyValue` (map keys), `ValueFromRaw` / `RawFromValue`, `ExportValue`
   (values for CDC and index maintenance), `SetConstValue`, `NewSQLCompare` (SQL order
-  of two rows). A new per-type
-  vector operation is a new column on this table, not a switch at the caller.
+  of two rows of `SQLColumn`s, made once per vector). A new per-type vector
+  operation is a new column on this table, not a switch at the caller.
   `TestValueTextCoversTypeOps` checks every type id against them.
 - Design: `docs/design/20261126-type-vft.md`.
 

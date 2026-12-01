@@ -1038,12 +1038,12 @@ func TestSendSpillResultStopsAtChunkBoundary(t *testing.T) {
 	firstReader := &spillRunReader{
 		reader:    &testSpillReader{Reader: bufio.NewReader(firstEOF)},
 		batch:     firstBatch,
-		orderCols: []*vector.Vector{firstBatch.Vecs[0]},
+		orderCols: []*vector.Vector{firstBatch.Vecs[0]}, orderKeys: vector.AppendSQLColumns(nil, firstBatch.Vecs[0]),
 	}
 	secondReader := &spillRunReader{
 		reader:    &testSpillReader{Reader: bufio.NewReader(secondEOF)},
 		batch:     secondBatch,
-		orderCols: []*vector.Vector{secondBatch.Vecs[0]},
+		orderCols: []*vector.Vector{secondBatch.Vecs[0]}, orderKeys: vector.AppendSQLColumns(nil, secondBatch.Vecs[0]),
 	}
 	firstReader.refreshDrainProfile()
 	secondReader.refreshDrainProfile()
@@ -1407,8 +1407,8 @@ func TestComputeWinnerChunkDominant(t *testing.T) {
 	secondBatch := batch.NewWithSize(1)
 	secondBatch.Vecs[0] = secondVec
 	secondBatch.SetRowCount(1)
-	root := &spillRunReader{batch: rootBatch, orderCols: []*vector.Vector{rootVec}, rowIdx: 0}
-	second := &spillRunReader{batch: secondBatch, orderCols: []*vector.Vector{secondVec}, rowIdx: 0}
+	root := &spillRunReader{batch: rootBatch, orderCols: []*vector.Vector{rootVec}, orderKeys: vector.AppendSQLColumns(nil, rootVec), rowIdx: 0}
+	second := &spillRunReader{batch: secondBatch, orderCols: []*vector.Vector{secondVec}, orderKeys: vector.AppendSQLColumns(nil, secondVec), rowIdx: 0}
 	require.Equal(t, 3, ctr.computeWinnerChunk(root, second, 4))
 }
 
@@ -1433,8 +1433,8 @@ func TestComputeWinnerChunkBudgetLimited(t *testing.T) {
 	secondBatch := batch.NewWithSize(1)
 	secondBatch.Vecs[0] = secondVec
 	secondBatch.SetRowCount(1)
-	root := &spillRunReader{batch: rootBatch, orderCols: []*vector.Vector{rootVec}, rowIdx: 0}
-	second := &spillRunReader{batch: secondBatch, orderCols: []*vector.Vector{secondVec}, rowIdx: 0}
+	root := &spillRunReader{batch: rootBatch, orderCols: []*vector.Vector{rootVec}, orderKeys: vector.AppendSQLColumns(nil, rootVec), rowIdx: 0}
+	second := &spillRunReader{batch: secondBatch, orderCols: []*vector.Vector{secondVec}, orderKeys: vector.AppendSQLColumns(nil, secondVec), rowIdx: 0}
 	require.Equal(t, 2, ctr.computeWinnerChunk(root, second, 2))
 }
 
@@ -1459,8 +1459,8 @@ func TestComputeWinnerChunkFallbackToOne(t *testing.T) {
 	secondBatch := batch.NewWithSize(1)
 	secondBatch.Vecs[0] = secondVec
 	secondBatch.SetRowCount(1)
-	root := &spillRunReader{batch: rootBatch, orderCols: []*vector.Vector{rootVec}, rowIdx: 0}
-	second := &spillRunReader{batch: secondBatch, orderCols: []*vector.Vector{secondVec}, rowIdx: 0}
+	root := &spillRunReader{batch: rootBatch, orderCols: []*vector.Vector{rootVec}, orderKeys: vector.AppendSQLColumns(nil, rootVec), rowIdx: 0}
+	second := &spillRunReader{batch: secondBatch, orderCols: []*vector.Vector{secondVec}, orderKeys: vector.AppendSQLColumns(nil, secondVec), rowIdx: 0}
 	require.Equal(t, 1, ctr.computeWinnerChunk(root, second, 3))
 }
 
@@ -1529,6 +1529,7 @@ func TestComputeInMemoryWinnerChunkThreeRuns(t *testing.T) {
 		compares:  int8Compares(t),
 		batchList: []*batch.Batch{left, mid, right},
 		orderCols: [][]*vector.Vector{{left.Vecs[0]}, {mid.Vecs[0]}, {right.Vecs[0]}},
+		orderKeys: [][]vector.SQLColumn{vector.AppendSQLColumns(nil, left.Vecs[0]), vector.AppendSQLColumns(nil, mid.Vecs[0]), vector.AppendSQLColumns(nil, right.Vecs[0])},
 		indexList: []int64{0, 0, 0},
 	}
 	require.Equal(t, 2, ctr.computeInMemoryWinnerChunk(0, 1, 3))
@@ -1554,6 +1555,7 @@ func TestComputeInMemoryWinnerChunkDominant(t *testing.T) {
 		compares:  int8Compares(t),
 		batchList: []*batch.Batch{left, right},
 		orderCols: [][]*vector.Vector{{left.Vecs[0]}, {right.Vecs[0]}},
+		orderKeys: [][]vector.SQLColumn{vector.AppendSQLColumns(nil, left.Vecs[0]), vector.AppendSQLColumns(nil, right.Vecs[0])},
 		indexList: []int64{0, 0},
 	}
 	require.Equal(t, 3, ctr.computeInMemoryWinnerChunk(0, 1, 4))
@@ -1580,6 +1582,7 @@ func TestComputeInMemoryWinnerChunkFallbackToOne(t *testing.T) {
 		compares:  int8Compares(t),
 		batchList: []*batch.Batch{left, right},
 		orderCols: [][]*vector.Vector{{left.Vecs[0]}, {right.Vecs[0]}},
+		orderKeys: [][]vector.SQLColumn{vector.AppendSQLColumns(nil, left.Vecs[0]), vector.AppendSQLColumns(nil, right.Vecs[0])},
 		indexList: []int64{0, 0},
 	}
 	require.Equal(t, 1, ctr.computeInMemoryWinnerChunk(0, 1, 3))
@@ -1609,6 +1612,7 @@ func TestInMemoryHeapAdvance(t *testing.T) {
 		compares:  int8Compares(t),
 		batchList: []*batch.Batch{left, mid, right},
 		orderCols: [][]*vector.Vector{{left.Vecs[0]}, {mid.Vecs[0]}, {right.Vecs[0]}},
+		orderKeys: [][]vector.SQLColumn{vector.AppendSQLColumns(nil, left.Vecs[0]), vector.AppendSQLColumns(nil, mid.Vecs[0]), vector.AppendSQLColumns(nil, right.Vecs[0])},
 		indexList: []int64{0, 0, 0},
 	}
 	ctr.initInMemoryHeap()
@@ -1628,6 +1632,7 @@ func TestPickAndSendAfterFirstBatchReleased(t *testing.T) {
 	ctr := &container{
 		batchList:       []*batch.Batch{nil, remaining},
 		orderCols:       [][]*vector.Vector{nil, {remaining.Vecs[0]}},
+		orderKeys:       make([][]vector.SQLColumn, 2),
 		indexList:       []int64{-1, 0},
 		compares:        int8Compares(t),
 		buf:             output,
@@ -1824,8 +1829,8 @@ func TestFixSpillHeapAfterAdvanceTwoReaders(t *testing.T) {
 	defer left.Clean(proc.Mp())
 	defer right.Clean(proc.Mp())
 
-	leftReader := &spillRunReader{batch: left, orderCols: []*vector.Vector{left.Vecs[0]}}
-	rightReader := &spillRunReader{batch: right, orderCols: []*vector.Vector{right.Vecs[0]}}
+	leftReader := &spillRunReader{batch: left, orderCols: []*vector.Vector{left.Vecs[0]}, orderKeys: vector.AppendSQLColumns(nil, left.Vecs[0])}
+	rightReader := &spillRunReader{batch: right, orderCols: []*vector.Vector{right.Vecs[0]}, orderKeys: vector.AppendSQLColumns(nil, right.Vecs[0])}
 	ctr := &container{
 		compares:     int8Compares(t),
 		spillReaders: []*spillRunReader{leftReader, rightReader},
@@ -1933,6 +1938,7 @@ func TestRemoveInMemoryBatchReleasesAccountedBatch(t *testing.T) {
 	ctr := container{
 		batchList:          []*batch.Batch{input},
 		orderCols:          [][]*vector.Vector{{input.Vecs[0]}},
+		orderKeys:          [][]vector.SQLColumn{vector.AppendSQLColumns(nil, input.Vecs[0])},
 		indexList:          []int64{17},
 		spillMemUsage:      int64(input.Allocated()),
 		retainedAllocation: view,
@@ -2207,6 +2213,7 @@ func TestPrepareInMemoryMergeAndHeapEdgeBranches(t *testing.T) {
 
 	ctr2 := &container{
 		batchList: []*batch.Batch{b1, nil},
+		orderCols: [][]*vector.Vector{{b1.Vecs[0]}, nil},
 	}
 	ctr2.initInMemoryHeap()
 	require.NotNil(t, ctr2.inMemoryHeap)

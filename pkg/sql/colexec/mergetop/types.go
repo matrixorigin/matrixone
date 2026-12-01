@@ -47,6 +47,9 @@ type container struct {
 	poses []int32            // the batch column of each ORDER BY key
 	cmps  vector.SQLCompares // the order of each ORDER BY key
 
+	// The ORDER BY columns of the batch being processed and of bat.
+	inputKeys, retainedKeys []vector.SQLColumn
+
 	limit         uint64
 	limitExecutor colexec.ExpressionExecutor
 
@@ -386,6 +389,7 @@ func (ctr *container) reset(proc *process.Process) {
 	}
 	ctr.sels = nil
 	ctr.poses = nil
+	ctr.inputKeys, ctr.retainedKeys = nil, nil
 	ctr.cmps = nil
 
 	ctr.limit = 0
@@ -419,6 +423,7 @@ func (ctr *container) free(proc *process.Process) {
 	}
 	ctr.sels = nil
 	ctr.poses = nil
+	ctr.inputKeys, ctr.retainedKeys = nil, nil
 	ctr.cmps = nil
 	ctr.limit = 0
 	if ctr.bat != nil {
@@ -447,15 +452,21 @@ func (ctr *container) free(proc *process.Process) {
 	colexec.FreeOperatorMPool(&ctr.bufMP)
 }
 
-// compareRows orders row i of a against row j of b by the ORDER BY keys.
-func (ctr *container) compareRows(a *batch.Batch, i int64, b *batch.Batch, j int64) int {
-	for k, compare := range ctr.cmps {
-		pos := ctr.poses[k]
-		if r := compare(a.Vecs[pos], i, b.Vecs[pos], j); r != 0 {
-			return r
-		}
+// setInputKeys makes the ORDER BY columns of bat.
+func (ctr *container) setInputKeys(bat *batch.Batch) {
+	ctr.inputKeys = ctr.appendKeys(ctr.inputKeys[:0], bat)
+}
+
+// setRetainedKeys makes the ORDER BY columns of ctr.bat.
+func (ctr *container) setRetainedKeys() {
+	ctr.retainedKeys = ctr.appendKeys(ctr.retainedKeys[:0], ctr.bat)
+}
+
+func (ctr *container) appendKeys(keys []vector.SQLColumn, bat *batch.Batch) []vector.SQLColumn {
+	for _, pos := range ctr.poses {
+		keys = append(keys, vector.NewSQLColumn(bat.Vecs[pos]))
 	}
-	return 0
+	return keys
 }
 
 func (ctr *container) Len() int {
@@ -463,7 +474,7 @@ func (ctr *container) Len() int {
 }
 
 func (ctr *container) Less(i, j int) bool {
-	return ctr.compareRows(ctr.bat, ctr.sels[i], ctr.bat, ctr.sels[j]) > 0
+	return ctr.cmps.Compare(ctr.retainedKeys, ctr.sels[i], ctr.retainedKeys, ctr.sels[j]) > 0
 }
 
 func (ctr *container) Swap(i, j int) {

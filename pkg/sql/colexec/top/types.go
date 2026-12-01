@@ -73,6 +73,9 @@ type container struct {
 	batPoses   []int32            // the column of bat of each ORDER BY key
 	cmps       vector.SQLCompares // the order of each ORDER BY key
 
+	// The ORDER BY columns of the batch being processed and of bat.
+	inputKeys, retainedKeys []vector.SQLColumn
+
 	limit         uint64
 	limitExecutor colexec.ExpressionExecutor
 
@@ -459,6 +462,7 @@ func (ctr *container) reset(proc *process.Process) {
 	ctr.state = 0
 	ctr.poses = nil
 	ctr.batPoses = nil
+	ctr.inputKeys, ctr.retainedKeys = nil, nil
 	ctr.cmps = nil
 	ctr.limit = 0
 	if ctr.limitExecutor != nil {
@@ -513,6 +517,7 @@ func (ctr *container) free(proc *process.Process) {
 	ctr.buildBat = nil
 	ctr.poses = nil
 	ctr.batPoses = nil
+	ctr.inputKeys, ctr.retainedKeys = nil, nil
 	ctr.cmps = nil
 	ctr.budget = nil
 	_ = ctr.releaseRecoveryCapacity()
@@ -558,36 +563,36 @@ func (ctr *container) closeSpillFile() error {
 	return err
 }
 
+// setInputKeys makes the ORDER BY columns of bat.
+func (ctr *container) setInputKeys(bat *batch.Batch) {
+	ctr.inputKeys = appendKeys(ctr.inputKeys[:0], bat, ctr.poses)
+}
+
+// setRetainedKeys makes the ORDER BY columns of ctr.bat.
+func (ctr *container) setRetainedKeys() {
+	ctr.retainedKeys = appendKeys(ctr.retainedKeys[:0], ctr.bat, ctr.batPoses)
+}
+
+func appendKeys(keys []vector.SQLColumn, bat *batch.Batch, poses []int32) []vector.SQLColumn {
+	for _, pos := range poses {
+		keys = append(keys, vector.NewSQLColumn(bat.Vecs[pos]))
+	}
+	return keys
+}
+
 // compareRetained orders two retained rows by the ORDER BY keys.
 func (ctr *container) compareRetained(i, j int64) int {
-	for k, compare := range ctr.cmps {
-		vec := ctr.bat.Vecs[ctr.batPoses[k]]
-		if r := compare(vec, i, vec, j); r != 0 {
-			return r
-		}
-	}
-	return 0
+	return ctr.cmps.Compare(ctr.retainedKeys, i, ctr.retainedKeys, j)
 }
 
 // compareInput orders an input row against a retained one.
-func (ctr *container) compareInput(bat *batch.Batch, row, retained int64) int {
-	for k, compare := range ctr.cmps {
-		if r := compare(bat.Vecs[ctr.poses[k]], row, ctr.bat.Vecs[ctr.batPoses[k]], retained); r != 0 {
-			return r
-		}
-	}
-	return 0
+func (ctr *container) compareInput(row, retained int64) int {
+	return ctr.cmps.Compare(ctr.inputKeys, row, ctr.retainedKeys, retained)
 }
 
 // compareInputRows orders two input rows.
-func (ctr *container) compareInputRows(bat *batch.Batch, i, j int64) int {
-	for k, compare := range ctr.cmps {
-		vec := bat.Vecs[ctr.poses[k]]
-		if r := compare(vec, i, vec, j); r != 0 {
-			return r
-		}
-	}
-	return 0
+func (ctr *container) compareInputRows(i, j int64) int {
+	return ctr.cmps.Compare(ctr.inputKeys, i, ctr.inputKeys, j)
 }
 
 func (ctr *container) Len() int {

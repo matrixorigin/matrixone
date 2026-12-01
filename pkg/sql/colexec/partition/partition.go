@@ -195,6 +195,7 @@ func (ctr *container) evaluateOrderColumn(proc *process.Process, index int) erro
 			}
 		}
 	}
+	ctr.orderKeys = append(ctr.orderKeys[:index], vector.AppendSQLColumns(nil, ctr.orderCols[index]...))
 	return nil
 }
 
@@ -227,7 +228,7 @@ func (ctr *container) pickAndSend(proc *process.Process, result *vm.CallResult) 
 	wholeLength, choice := 0, 0
 	hasSame := false
 	var row int64
-	var cols []*vector.Vector
+	var keys []vector.SQLColumn
 	fromRemoveBatch := false
 	for {
 		if err = checkCanceled(proc, wholeLength); err != nil {
@@ -236,13 +237,13 @@ func (ctr *container) pickAndSend(proc *process.Process, result *vm.CallResult) 
 		if wholeLength == 0 || fromRemoveBatch {
 			choice = ctr.pickFirstRow()
 		} else {
-			if choice, hasSame = ctr.pickSameRow(row, cols, choice); !hasSame {
+			if choice, hasSame = ctr.pickSameRow(row, keys, choice); !hasSame {
 				break
 			}
 		}
 
 		row = ctr.indexList[choice]
-		cols = ctr.orderCols[choice]
+		keys = ctr.orderKeys[choice]
 
 		for j := range ctr.buf.Vecs {
 			// here copy
@@ -256,7 +257,7 @@ func (ctr *container) pickAndSend(proc *process.Process, result *vm.CallResult) 
 		ctr.indexList[choice]++
 		removeHasSame := true
 		if ctr.indexList[choice] == int64(ctr.batchList[choice].RowCount()) {
-			removeHasSame = ctr.hasSameRow(row, cols, choice)
+			removeHasSame = ctr.hasSameRow(row, keys, choice)
 			ctr.removeBatch(proc, choice)
 			fromRemoveBatch = true
 		} else {
@@ -279,7 +280,7 @@ func (ctr *container) pickAndSend(proc *process.Process, result *vm.CallResult) 
 // compareRunRows deliberately uses the same comparison as the legacy path.
 // The heap's stable run-ID tie breaker is separate from group equality.
 func (ctr *container) compareRunRows(left int, leftRow int64, right int, rightRow int64) int {
-	return ctr.compares.Compare(ctr.orderCols[left], leftRow, ctr.orderCols[right], rightRow)
+	return ctr.compares.Compare(ctr.orderKeys[left], leftRow, ctr.orderKeys[right], rightRow)
 }
 
 func (ctr *container) lessRun(left, right int) bool {
@@ -335,9 +336,9 @@ func (ctr *container) sameGroupRun(run int, start int64) int {
 	if len(ctr.compares) == 0 {
 		return int(limit)
 	}
-	cols := ctr.orderCols[run]
+	keys := ctr.orderKeys[run]
 	for n := int64(1); n < limit; n++ {
-		if ctr.compares.Compare(cols, start, cols, start+n) != 0 {
+		if ctr.compares.Compare(keys, start, keys, start+n) != 0 {
 			return int(n)
 		}
 	}
@@ -351,6 +352,7 @@ func (ctr *container) releaseRun(proc *process.Process, run int) {
 		col.Free(proc.Mp())
 	}
 	ctr.orderCols[run] = nil
+	ctr.orderKeys[run] = nil
 }
 
 func (ctr *container) pickAndSendHeap(proc *process.Process, result *vm.CallResult) (bool, error) {
@@ -365,6 +367,7 @@ func (ctr *container) pickAndSendHeap(proc *process.Process, result *vm.CallResu
 	if len(ctr.mergeHeap) == 0 {
 		ctr.batchList = nil
 		ctr.orderCols = nil
+		ctr.orderKeys = nil
 		ctr.indexList = nil
 		ctr.mergeHeap = nil
 		return true, nil
@@ -419,6 +422,7 @@ func (ctr *container) pickAndSendHeap(proc *process.Process, result *vm.CallResu
 	if done {
 		ctr.batchList = nil
 		ctr.orderCols = nil
+		ctr.orderKeys = nil
 		ctr.indexList = nil
 		ctr.mergeHeap = nil
 	}
@@ -437,7 +441,7 @@ func (ctr *container) pickFirstRow() (batIndex int) {
 	return i
 }
 
-func (ctr *container) pickSameRow(row int64, cols []*vector.Vector, first int) (batIndex int, hasSame bool) {
+func (ctr *container) pickSameRow(row int64, keys []vector.SQLColumn, first int) (batIndex int, hasSame bool) {
 	l := len(ctr.indexList)
 
 	// Only the previously selected batch advanced. Earlier heads were already
@@ -445,7 +449,7 @@ func (ctr *container) pickSameRow(row int64, cols []*vector.Vector, first int) (
 	// A new group or removal restarts through pickFirstRow in pickAndSend.
 	j := first
 	for ; j < l; j++ {
-		hasSame = ctr.compares.Compare(cols, row, ctr.orderCols[j], ctr.indexList[j]) == 0
+		hasSame = ctr.compares.Compare(keys, row, ctr.orderKeys[j], ctr.indexList[j]) == 0
 		if hasSame {
 			break
 		}
@@ -453,14 +457,14 @@ func (ctr *container) pickSameRow(row int64, cols []*vector.Vector, first int) (
 	return j, hasSame
 }
 
-func (ctr *container) hasSameRow(row int64, cols []*vector.Vector, choice int) (hasSame bool) {
+func (ctr *container) hasSameRow(row int64, keys []vector.SQLColumn, choice int) (hasSame bool) {
 	l := len(ctr.indexList)
 
 	for j := 0; j < l; j++ {
 		if j == choice {
 			continue
 		}
-		hasSame = ctr.compares.Compare(cols, row, ctr.orderCols[j], ctr.indexList[j]) == 0
+		hasSame = ctr.compares.Compare(keys, row, ctr.orderKeys[j], ctr.indexList[j]) == 0
 		if hasSame {
 			break
 		}
@@ -478,4 +482,5 @@ func (ctr *container) removeBatch(proc *process.Process, index int) {
 		vec.Free(proc.Mp())
 	}
 	ctr.orderCols = append(ctr.orderCols[:index], ctr.orderCols[index+1:]...)
+	ctr.orderKeys = append(ctr.orderKeys[:index], ctr.orderKeys[index+1:]...)
 }

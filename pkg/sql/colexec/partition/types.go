@@ -94,6 +94,7 @@ type container struct {
 	// batchList is the data structure to store the all the received batches
 	batchList []*batch.Batch
 	orderCols [][]*vector.Vector
+	orderKeys [][]vector.SQLColumn // of orderCols
 	i         int
 	// indexList[i] = k means the number of rows before k in batchList[i] has been merged and send.
 	indexList []int64
@@ -172,6 +173,7 @@ func (ctr *container) freeVector(mp *mpool.MPool) {
 		}
 	}
 	ctr.orderCols = nil
+	ctr.orderKeys = nil
 }
 
 func (ctr *container) freeExes() {

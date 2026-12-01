@@ -47,6 +47,8 @@ type topNContainer struct {
 	retainedDead []int
 	keyDead      []int
 	compares     vector.SQLCompares
+	inputCols    []vector.SQLColumn // the ORDER BY keys of the batch being consumed
+	retainedCols []vector.SQLColumn // of retainedKeys
 	groups       []*partitionHeap
 	output       *batch.Batch
 	outputGroup  int
@@ -241,6 +243,7 @@ func (ctr *topNContainer) consume(proc *process.Process, input *batch.Batch) err
 		}
 		ctr.orderEval.Vec[i] = vec
 	}
+	ctr.inputCols = vector.AppendSQLColumns(ctr.inputCols[:0], ctr.orderEval.Vec...)
 	// Keep expression-error behavior identical to the generic path even when
 	// the proven upper bound is zero, but do not retain or hash any row.
 	if ctr.limit == 0 {
@@ -255,6 +258,7 @@ func (ctr *topNContainer) consume(proc *process.Process, input *batch.Batch) err
 		for i, vec := range ctr.orderEval.Vec {
 			ctr.retainedKeys.Vecs[i] = vector.NewVec(*vec.GetType(), proc.Mp())
 		}
+		ctr.retainedCols = vector.AppendSQLColumns(ctr.retainedCols[:0], ctr.retainedKeys.Vecs...)
 	}
 	partitionKeys := ctr.partitionEval.Vec
 
@@ -444,6 +448,8 @@ func (ctr *topNContainer) replaceRow(proc *process.Process, input *batch.Batch, 
 		if err := compactTopNVector(proc, ctr.retainedKeys, i, ctr.keyDead); err != nil {
 			return err
 		}
+		// Compaction replaces the vector.
+		ctr.retainedCols[i] = vector.NewSQLColumn(ctr.retainedKeys.Vecs[i])
 	}
 	return nil
 }
@@ -482,15 +488,15 @@ func compactTopNVector(proc *process.Process, bat *batch.Batch, index int, deadB
 }
 
 func (ctr *topNContainer) compareInput(inputRow, retainedRow int64) int {
-	return ctr.compares.Compare(ctr.orderEval.Vec, inputRow, ctr.retainedKeys.Vecs, retainedRow)
+	return ctr.compares.Compare(ctr.inputCols, inputRow, ctr.retainedCols, retainedRow)
 }
 
 func (ctr *topNContainer) compareInputRows(left, right int64) int {
-	return ctr.compares.Compare(ctr.orderEval.Vec, left, ctr.orderEval.Vec, right)
+	return ctr.compares.Compare(ctr.inputCols, left, ctr.inputCols, right)
 }
 
 func (ctr *topNContainer) compareRetained(left, right int64) int {
-	return ctr.compares.Compare(ctr.retainedKeys.Vecs, left, ctr.retainedKeys.Vecs, right)
+	return ctr.compares.Compare(ctr.retainedCols, left, ctr.retainedCols, right)
 }
 
 func (ctr *topNContainer) emitGroup(proc *process.Process, result *vm.CallResult) error {
@@ -596,6 +602,8 @@ func (ctr *topNContainer) reset(proc *process.Process) {
 	ctr.hash.Free0()
 	ctr.groups = nil
 	ctr.compares = nil
+	ctr.inputCols = nil
+	ctr.retainedCols = nil
 	ctr.retainedDead = nil
 	ctr.keyDead = nil
 	if cap(ctr.tieNext) != 0 {

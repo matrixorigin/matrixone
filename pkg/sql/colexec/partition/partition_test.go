@@ -116,7 +116,7 @@ func TestPartitionOutputHonorsCancellation(t *testing.T) {
 // countComparisons makes compares[0] count its calls.
 func countComparisons(compares vector.SQLCompares) *int {
 	count, compare := new(int), compares[0]
-	compares[0] = func(a *vector.Vector, i int64, b *vector.Vector, j int64) int {
+	compares[0] = func(a vector.SQLColumn, i int64, b vector.SQLColumn, j int64) int {
 		*count++
 		return compare(a, i, b, j)
 	}

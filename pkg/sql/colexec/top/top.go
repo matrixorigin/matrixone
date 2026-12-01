@@ -410,7 +410,9 @@ func (ctr *container) build(ap *Top, bat *batch.Batch, proc *process.Process, an
 			}
 			ctr.cmps = append(ctr.cmps, cmp)
 		}
+		ctr.setRetainedKeys()
 	}
+	ctr.setInputKeys(bat)
 
 	start, err := ctr.verifiedBatchSuffix(bat, proc)
 	if err != nil {
@@ -457,8 +459,8 @@ func (ctr *container) verifiedBatchSuffix(bat *batch.Batch, proc *process.Proces
 	// still improve the heap and must be processed there.
 	middle := rows / 2
 	if uint64(middle) < ctr.limit ||
-		ctr.compareInputRows(bat, int64(middle), int64(ctr.limit-1)) >= 0 ||
-		ctr.compareInputRows(bat, int64(rows-1), int64(middle)) > 0 {
+		ctr.compareInputRows(int64(middle), int64(ctr.limit-1)) >= 0 ||
+		ctr.compareInputRows(int64(rows-1), int64(middle)) > 0 {
 		return 0, nil
 	}
 	if err, canceled := vm.CancelCheck(proc); canceled {
@@ -470,7 +472,7 @@ func (ctr *container) verifiedBatchSuffix(bat *batch.Batch, proc *process.Proces
 				return 0, err
 			}
 		}
-		if ctr.compareInputRows(bat, int64(row-1), int64(row)) < 0 {
+		if ctr.compareInputRows(int64(row-1), int64(row)) < 0 {
 			return 0, nil
 		}
 	}
@@ -511,6 +513,7 @@ func (ctr *container) compactResident(proc *process.Process) error {
 	ctr.bat.Clean(ctr.batPool(proc))
 	ctr.bat, next = next, nil
 	ctr.batMP = retainedMP
+	ctr.setRetainedKeys()
 	return nil
 }
 
@@ -559,6 +562,7 @@ func (ctr *container) startResidentSpill(proc *process.Process, analyzer process
 	ctr.bat, keys = keys, nil
 	ctr.batMP = retainedMP
 	ctr.batPoses = keyPositions(len(ctr.poses))
+	ctr.setRetainedKeys()
 	ctr.spilling = true
 	ctr.residentBytes = 0
 	return nil
@@ -579,7 +583,7 @@ func (ctr *container) processBatchResident(bat *batch.Batch, start int, proc *pr
 				return err
 			}
 			end := min(row+evalSpillChunkSize, bat.RowCount())
-			for row < end && ctr.compareInput(bat, int64(row), ctr.sels[0]) >= 0 {
+			for row < end && ctr.compareInput(int64(row), ctr.sels[0]) >= 0 {
 				row++
 			}
 			if row == end {
@@ -697,7 +701,7 @@ func (ctr *container) processBatch(limit uint64, bat *batch.Batch, start int, pr
 	// bat is still have items
 	for i, j := start+processCount, rowCount; i < j; i++ {
 		rowIdx := int64(i)
-		if ctr.compareInput(bat, rowIdx, ctr.sels[0]) < 0 {
+		if ctr.compareInput(rowIdx, ctr.sels[0]) < 0 {
 			for i, vec := range ctr.bat.Vecs {
 				if err := vec.Copy(bat.Vecs[i], ctr.sels[0], rowIdx, retainedMP); err != nil {
 					return err
@@ -924,7 +928,7 @@ func (ctr *container) processBatchSpillFrom(limit uint64, bat *batch.Batch, star
 	// heap is full, compare and replace
 	for i, j := start+processCount, rowCount; i < j; i++ {
 		rowIdx := int64(i)
-		if ctr.compareInput(bat, rowIdx, ctr.sels[0]) < 0 {
+		if ctr.compareInput(rowIdx, ctr.sels[0]) < 0 {
 			if record.size == 0 {
 				record, err = ctr.spillBatch(bat, proc, analyzer)
 				if err != nil {

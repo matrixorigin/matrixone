@@ -285,6 +285,14 @@ func fixedElem[T any](data []byte, i int64) T {
 	return *(*T)(unsafe.Add(unsafe.Pointer(unsafe.SliceData(data)), offset))
 }
 
+// varlenaElem returns the header of element i of data. It panics when data does
+// not hold it.
+func varlenaElem(data []byte, i int64) *types.Varlena {
+	offset := uintptr(i) * types.VarlenaSize
+	_ = data[offset+types.VarlenaSize-1]
+	return (*types.Varlena)(unsafe.Add(unsafe.Pointer(unsafe.SliceData(data)), offset))
+}
+
 // varlenaAtUnchecked returns the header of row r of w, a varlena vector,
 // without a bounds check. The caller has checked r against w's length.
 func varlenaAtUnchecked(w *Vector, r int64) *types.Varlena {

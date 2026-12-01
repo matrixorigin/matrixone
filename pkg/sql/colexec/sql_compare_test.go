@@ -62,7 +62,7 @@ func TestNewSQLCompares(t *testing.T) {
 	defer b.Free(mp)
 	require.NoError(t, vector.AppendFixedList(a, []int32{1, 1, 2}, nil, mp))
 	require.NoError(t, vector.AppendStringList(b, []string{"x", "X", "x"}, nil, mp))
-	cols := []*vector.Vector{a, b}
+	cols := vector.AppendSQLColumns(nil, a, b)
 
 	specs := []*plan.OrderBySpec{
 		spec(types.T_int32, 0, plan.OrderBySpec_DESC),

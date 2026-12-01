@@ -363,7 +363,13 @@ func (ctr *container) canAppendToActiveRun(incomingOrderCols []*vector.Vector) b
 	if !ctr.spillTailReady {
 		return true
 	}
-	return ctr.compares.Compare(ctr.spillTailCols, 0, incomingOrderCols, 0) <= 0
+	for k, compare := range ctr.compares {
+		tail, incoming := vector.NewSQLColumn(ctr.spillTailCols[k]), vector.NewSQLColumn(incomingOrderCols[k])
+		if r := compare(tail, 0, incoming, 0); r != 0 {
+			return r < 0
+		}
+	}
+	return true
 }
 
 func (ctr *container) updateActiveRunTail(proc *process.Process, incomingOrderCols []*vector.Vector, rowIdx int64) error {
@@ -692,7 +698,7 @@ func (ctr *container) compareSpillReaders(i, j int) int {
 }
 
 func (ctr *container) compareSpillReaderRows(left *spillRunReader, leftRow int64, right *spillRunReader, rightRow int64) int {
-	return ctr.compares.Compare(left.orderCols, leftRow, right.orderCols, rightRow)
+	return ctr.compares.Compare(left.orderKeys, leftRow, right.orderKeys, rightRow)
 }
 
 func (ctr *container) computeWinnerChunk(root *spillRunReader, second *spillRunReader, budgetChunk int) int {
@@ -711,7 +717,7 @@ func (ctr *container) computeWinnerChunk(root *spillRunReader, second *spillRunR
 		limit = maxWinnerChunkRows
 	}
 
-	return ctr.winnerChunk(root.orderCols, root.rowIdx, second.orderCols, second.rowIdx, limit)
+	return ctr.winnerChunk(root.orderKeys, root.rowIdx, second.orderKeys, second.rowIdx, limit)
 }
 
 func (ctr *container) Len() int {

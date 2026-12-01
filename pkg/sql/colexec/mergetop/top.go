@@ -238,7 +238,9 @@ func (ctr *container) build(ap *MergeTop, proc *process.Process, analyzer proces
 				}
 				ctr.cmps = append(ctr.cmps, cmp)
 			}
+			ctr.setRetainedKeys()
 		}
+		ctr.setInputKeys(bat)
 
 		if err := ctr.processBatch(ap.ctr.limit, bat, proc); err != nil {
 			ctr.cleanOwned(proc, bat)
@@ -314,7 +316,7 @@ func (ctr *container) processBatch(limit uint64, bat *batch.Batch, proc *process
 	// bat is still have items
 	for i, j := processCount, rowCount; i < j; i++ {
 		rowIdx := int64(i)
-		if ctr.compareRows(bat, rowIdx, ctr.bat, ctr.sels[0]) < 0 {
+		if ctr.cmps.Compare(ctr.inputKeys, rowIdx, ctr.retainedKeys, ctr.sels[0]) < 0 {
 			for i, vec := range ctr.bat.Vecs {
 				if err := vec.Copy(bat.Vecs[i], ctr.sels[0], rowIdx, retainedMP); err != nil {
 					return err

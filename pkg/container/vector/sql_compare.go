@@ -19,15 +19,63 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
+	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 )
 
+// SQLColumn is a vector as a SQLCompare reads it. What depends on the vector
+// being constant is resolved when the column is made, once, and not for every
+// row compared.
+//
+// It borrows the vector and holds no copy of its data: the vector may grow or
+// have its values replaced, but when it changes between flat and constant, or
+// is freed, the column must be made again.
+type SQLColumn struct {
+	vec   *Vector
+	nulls *nulls.Nulls
+	mask  int64 // of a row number: 0 for a constant, whose only row is 0
+}
+
+// nullRow is the null bitmap of every constant NULL: one row, set. It is
+// read-only, over the encoding of a bitmap (count, rows, size, words).
+var nullRow = func() *nulls.Nulls {
+	var n nulls.Nulls
+	if err := n.ReadNoCopy(types.EncodeSlice([]uint64{1, 1, 8, 1})); err != nil {
+		panic(err)
+	}
+	return &n
+}()
+
+// NewSQLColumn makes a column of v.
+func NewSQLColumn(v *Vector) SQLColumn {
+	switch {
+	case v.IsConstNull():
+		return SQLColumn{vec: v, nulls: nullRow}
+	case v.IsConst():
+		return SQLColumn{vec: v}
+	default:
+		return SQLColumn{vec: v, nulls: &v.nsp, mask: -1}
+	}
+}
+
+// Vector returns the vector of the column.
+func (c SQLColumn) Vector() *Vector {
+	return c.vec
+}
+
+// AppendSQLColumns appends the column of each of vecs to dst.
+func AppendSQLColumns(dst []SQLColumn, vecs ...*Vector) []SQLColumn {
+	for _, v := range vecs {
+		dst = append(dst, NewSQLColumn(v))
+	}
+	return dst
+}
+
 // SQLCompare orders row i of a against row j of b: negative, zero or positive.
-// Two NULLs are equal. It has no state and reads both vectors as they are, so
-// one SQLCompare serves any vectors of its type, flat or constant, and any
-// number of goroutines. Type, direction, NULL placement and collation are
-// resolved when it is made.
-type SQLCompare func(a *Vector, i int64, b *Vector, j int64) int
+// Two NULLs are equal. It has no state, so one SQLCompare serves any columns
+// of its type, flat or constant, and any number of goroutines. Type, direction,
+// NULL placement and collation are resolved when it is made.
+type SQLCompare func(a SQLColumn, i int64, b SQLColumn, j int64) int
 
 // NewSQLCompare returns the SQL ORDER BY order of typ: NaN sorts after every
 // number in both directions and equals itself, json compares by value, and a
@@ -48,7 +96,7 @@ func NewSQLIdentityCompare(typ types.Type, desc, nullsLast bool) (SQLCompare, er
 type SQLCompares []SQLCompare
 
 // Compare orders row i of the columns a against row j of the columns b.
-func (cs SQLCompares) Compare(a []*Vector, i int64, b []*Vector, j int64) int {
+func (cs SQLCompares) Compare(a []SQLColumn, i int64, b []SQLColumn, j int64) int {
 	for k, compare := range cs {
 		if r := compare(a[k], i, b[k], j); r != 0 {
 			return r
@@ -94,18 +142,22 @@ func compareNulls(aNull, bNull, nullsLast bool) int {
 }
 
 // compareAnyRows compares the rows of T_any, which has no value but NULL.
-func compareAnyRows(a *Vector, i int64, b *Vector, j int64) int {
-	if !a.IsNull(uint64(i)) || !b.IsNull(uint64(j)) {
+func compareAnyRows(a SQLColumn, i int64, b SQLColumn, j int64) int {
+	if !a.nulls.Contains(uint64(i&a.mask)) || !b.nulls.Contains(uint64(j&b.mask)) {
 		panic(moerr.NewNotSupportedNoCtx("non-NULL ANY comparison"))
 	}
 	return 0
 }
 
+// bytesAt returns the bytes of row i, already masked, of a varlena column.
+func (c SQLColumn) bytesAt(i int64) []byte {
+	return varlenaElem(c.vec.data, i).GetByteSlice(c.vec.area)
+}
+
 // Each kernel below opens with the same inlined steps, since a call here costs
-// as much as the comparison: a constant holds its value, or a NULL with no
-// data, in row 0. The functions that make them are not inlined: the compiler
-// inlines nothing into a closure it has copied into the initializer of the
-// type-ops table.
+// as much as the comparison. The functions that make them are not inlined: the
+// compiler inlines nothing into a closure it has copied into the initializer of
+// the type-ops table.
 
 // orderedSQLCompare compares elements by the language operators, inlined. T
 // must have no NaN.
@@ -117,19 +169,13 @@ func orderedSQLCompare[T types.OrderedT](o sqlOrder) SQLCompare {
 	if o.desc {
 		less, greater = 1, -1
 	}
-	return func(a *Vector, i int64, b *Vector, j int64) int {
-		if a.class == CONSTANT {
-			i = 0
-		}
-		if b.class == CONSTANT {
-			j = 0
-		}
-		aNull := len(a.data) == 0 || a.nsp.Contains(uint64(i))
-		bNull := len(b.data) == 0 || b.nsp.Contains(uint64(j))
+	return func(a SQLColumn, i int64, b SQLColumn, j int64) int {
+		i, j = i&a.mask, j&b.mask
+		aNull, bNull := a.nulls.Contains(uint64(i)), b.nulls.Contains(uint64(j))
 		if aNull || bNull {
 			return compareNulls(aNull, bNull, nullsLast)
 		}
-		x, y := fixedElem[T](a.data, i), fixedElem[T](b.data, j)
+		x, y := fixedElem[T](a.vec.data, i), fixedElem[T](b.vec.data, j)
 		if x < y {
 			return less
 		}
@@ -149,19 +195,13 @@ func fixedSQLCompare[T types.FixedSizeT](o sqlOrder, asc, desc func(x, y T) int)
 	if o.desc {
 		compare = desc
 	}
-	return func(a *Vector, i int64, b *Vector, j int64) int {
-		if a.class == CONSTANT {
-			i = 0
-		}
-		if b.class == CONSTANT {
-			j = 0
-		}
-		aNull := len(a.data) == 0 || a.nsp.Contains(uint64(i))
-		bNull := len(b.data) == 0 || b.nsp.Contains(uint64(j))
+	return func(a SQLColumn, i int64, b SQLColumn, j int64) int {
+		i, j = i&a.mask, j&b.mask
+		aNull, bNull := a.nulls.Contains(uint64(i)), b.nulls.Contains(uint64(j))
 		if aNull || bNull {
 			return compareNulls(aNull, bNull, nullsLast)
 		}
-		return compare(fixedElem[T](a.data, i), fixedElem[T](b.data, j))
+		return compare(fixedElem[T](a.vec.data, i), fixedElem[T](b.vec.data, j))
 	}
 }
 
@@ -171,34 +211,22 @@ func fixedSQLCompare[T types.FixedSizeT](o sqlOrder, asc, desc func(x, y T) int)
 func bytesSQLCompare(o sqlOrder, compare func(x, y []byte) int) SQLCompare {
 	nullsLast := o.nullsLast
 	if o.desc {
-		return func(a *Vector, i int64, b *Vector, j int64) int {
-			if a.class == CONSTANT {
-				i = 0
-			}
-			if b.class == CONSTANT {
-				j = 0
-			}
-			aNull := len(a.data) == 0 || a.nsp.Contains(uint64(i))
-			bNull := len(b.data) == 0 || b.nsp.Contains(uint64(j))
+		return func(a SQLColumn, i int64, b SQLColumn, j int64) int {
+			i, j = i&a.mask, j&b.mask
+			aNull, bNull := a.nulls.Contains(uint64(i)), b.nulls.Contains(uint64(j))
 			if aNull || bNull {
 				return compareNulls(aNull, bNull, nullsLast)
 			}
-			return compare(b.GetBytesAt(int(j)), a.GetBytesAt(int(i)))
+			return compare(b.bytesAt(j), a.bytesAt(i))
 		}
 	}
-	return func(a *Vector, i int64, b *Vector, j int64) int {
-		if a.class == CONSTANT {
-			i = 0
-		}
-		if b.class == CONSTANT {
-			j = 0
-		}
-		aNull := len(a.data) == 0 || a.nsp.Contains(uint64(i))
-		bNull := len(b.data) == 0 || b.nsp.Contains(uint64(j))
+	return func(a SQLColumn, i int64, b SQLColumn, j int64) int {
+		i, j = i&a.mask, j&b.mask
+		aNull, bNull := a.nulls.Contains(uint64(i)), b.nulls.Contains(uint64(j))
 		if aNull || bNull {
 			return compareNulls(aNull, bNull, nullsLast)
 		}
-		return compare(a.GetBytesAt(int(i)), b.GetBytesAt(int(j)))
+		return compare(a.bytesAt(i), b.bytesAt(j))
 	}
 }
 

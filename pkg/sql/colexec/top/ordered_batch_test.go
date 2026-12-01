@@ -75,6 +75,7 @@ func TestTopVerifiedBatchSuffix(t *testing.T) {
 			compare, err := vector.NewSQLCompare(types.T_int64.ToType(), tt.desc, false)
 			require.NoError(t, err)
 			ctr := container{limit: tt.k, poses: []int32{0}, cmps: vector.SQLCompares{compare}}
+			ctr.setInputKeys(bat)
 			got, err := ctr.verifiedBatchSuffix(bat, tc.proc)
 			require.NoError(t, err)
 			require.Equal(t, tt.want, got)
@@ -113,6 +114,7 @@ func TestTopBatchPruningUnsupportedKeysDoNotCompare(t *testing.T) {
 			// Nil comparators prove that even the earlier eligible key is not
 			// compared before an unsupported key causes fallback.
 			ctr := container{limit: 1, poses: []int32{0, 1}, cmps: make(vector.SQLCompares, 2)}
+			ctr.setInputKeys(bat)
 			start, err := ctr.verifiedBatchSuffix(bat, tc.proc)
 			require.NoError(t, err)
 			require.Zero(t, start)
@@ -140,6 +142,7 @@ func TestTopBatchPruningConstantKey(t *testing.T) {
 	compare, err := vector.NewSQLCompare(types.T_int64.ToType(), false, false)
 	require.NoError(t, err)
 	ctr := container{limit: 1, poses: []int32{0, 1}, cmps: vector.SQLCompares{compare, compare}}
+	ctr.setInputKeys(bat)
 	start, err := ctr.verifiedBatchSuffix(bat, tc.proc)
 	require.NoError(t, err)
 	require.Equal(t, 4, start)
