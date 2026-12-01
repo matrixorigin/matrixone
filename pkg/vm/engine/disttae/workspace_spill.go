@@ -1,0 +1,197 @@
+// Copyright 2026 Matrix Origin
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
+
+package disttae
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"runtime"
+	"slices"
+	"time"
+
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"golang.org/x/sync/errgroup"
+)
+
+// Keep small tables inline while respecting both original commit budgets.
+// The threshold is a trigger for relieving the workspace, not a reason to
+// materialize every table once their combined row count reaches the limit.
+func (txn *Transaction) retainSmallDeleteTablesLocked(offset int) map[uint64]bool {
+	if objectio.CNWorkspaceForceFlushInjected() {
+		return nil
+	}
+	type footprint struct {
+		bytes uint64
+		rows  int
+	}
+	byTable := make(map[uint64]footprint)
+	for i := offset; i < len(txn.writes); i++ {
+		e := &txn.writes[i]
+		if e.isCatalog() || e.typ != DELETE || e.fileName != "" || e.bat == nil || e.bat.IsEmpty() {
+			continue
+		}
+		f := byTable[e.tableId]
+		f.bytes += uint64(e.bat.Size())
+		f.rows += e.bat.RowCount()
+		byTable[e.tableId] = f
+	}
+	ids := make([]uint64, 0, len(byTable))
+	for id := range byTable {
+		ids = append(ids, id)
+	}
+	slices.SortFunc(ids, func(a, b uint64) int {
+		if c := cmp.Compare(byTable[a].bytes, byTable[b].bytes); c != 0 {
+			return c
+		}
+		return cmp.Compare(a, b)
+	})
+	keep := make(map[uint64]bool)
+	var bytes uint64
+	var rows int
+	for _, id := range ids {
+		f := byTable[id]
+		if rows+f.rows < txn.engine.config.insertEntryMaxCount &&
+			bytes+f.bytes < txn.commitWorkspaceThreshold {
+			keep[id] = true
+			bytes += f.bytes
+			rows += f.rows
+		}
+	}
+	return keep
+}
+
+// spillWorkspaceBatchesLocked materializes independent table batches under the
+// existing concurrency and byte bounds. Workers only own writers; publication
+// into the transaction and cleanup of unpublished outputs remain with the owner.
+func (txn *Transaction) spillWorkspaceBatchesLocked(
+	ctx context.Context, fs fileservice.FileService, typ int,
+	mp map[workspaceTableKey][]*batch.Batch, tables map[tableKey]engine.Relation,
+	parallel bool,
+) (err error) {
+	// Workers own their writers. Only the transaction owner publishes records.
+	type dumpJob struct {
+		key        workspaceTableKey
+		table      *txnTable
+		definition *plan.TableDef
+		batches    []*batch.Batch
+		size       uint64
+		writer     *colexec.CNS3Writer
+		metadata   *batch.Batch
+		fileName   string
+		published  bool
+	}
+	jobs := make([]dumpJob, 0, len(mp))
+	for key, batches := range mp {
+		relation := tables[key.tableKey]
+		table, ok := relation.(*txnTable)
+		if !ok {
+			table = relation.(*txnTableDelegate).origin
+		}
+		var size uint64
+		for _, bat := range batches {
+			size += uint64(bat.Size())
+		}
+		jobs = append(jobs, dumpJob{key: key, table: table, definition: table.GetTableDef(txn.proc.Ctx), batches: batches, size: size})
+	}
+	defer func() {
+		cleanup, cancel := context.WithTimeoutCause(context.WithoutCancel(ctx), time.Minute,
+			moerr.NewInternalErrorNoCtx("discarding unpublished workspace spill outputs"))
+		defer cancel()
+		for i := range jobs {
+			job := &jobs[i]
+			if job.writer == nil {
+				continue
+			}
+			if job.published {
+				err = errors.Join(err, job.writer.Close())
+			} else {
+				err = errors.Join(err, job.writer.Discard(cleanup))
+			}
+		}
+	}()
+	materialize := func(runCtx context.Context, job *dumpJob) (err error) {
+		defer func() {
+			if failure := recover(); failure != nil {
+				err = moerr.ConvertPanicError(runCtx, failure)
+			}
+		}()
+		if typ == INSERT {
+			job.writer = colexec.NewCNS3DataWriter(txn.proc.GetMPool(), fs, job.definition, -1, false)
+		} else {
+			pk := plan2.PkColByTableDef(job.definition)
+			job.writer = colexec.NewCNS3TombstoneWriter(txn.proc.GetMPool(), fs, plan2.ExprType2Type(&pk.Typ), -1)
+		}
+		for _, bat := range job.batches {
+			if err = job.writer.Write(runCtx, bat); err != nil {
+				return err
+			}
+		}
+		stats, err := job.writer.Sync(runCtx)
+		if err != nil {
+			return err
+		}
+		job.fileName = stats[0].ObjectLocation().String()
+		job.metadata, err = job.writer.FillBlockInfoBat()
+		return err
+	}
+	publish := func(job *dumpJob) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		table := job.table
+		if err := txn.writeFileLockedWithAutoIncrEpochKnown(typ, table.accountId, table.db.databaseId,
+			table.tableId, table.db.databaseName, table.tableName, job.fileName, job.metadata,
+			txn.tnStores[0], job.key.autoIncrEpoch, job.key.autoIncrEpochKnown); err != nil {
+			return err
+		}
+		job.published = true
+		if err := job.writer.Close(); err != nil {
+			return err
+		}
+		job.writer, job.metadata = nil, nil
+		return nil
+	}
+	limit := min(16, 2*runtime.GOMAXPROCS(0))
+	for start := 0; start < len(jobs); {
+		end := start + 1
+		if parallel && jobs[start].size < txn.writeWorkspaceThreshold {
+			bytes := jobs[start].size
+			for end < len(jobs) && end-start < limit && bytes+jobs[end].size <= txn.writeWorkspaceThreshold {
+				bytes += jobs[end].size
+				end++
+			}
+		}
+		if end-start == 1 {
+			if err := materialize(ctx, &jobs[start]); err != nil {
+				return err
+			}
+		} else {
+			group, workCtx := errgroup.WithContext(ctx)
+			for i := start; i < end; i++ {
+				job := &jobs[i]
+				group.Go(func() error { return materialize(workCtx, job) })
+			}
+			if err := group.Wait(); err != nil {
+				return err
+			}
+		}
+		for i := start; i < end; i++ {
+			if err := publish(&jobs[i]); err != nil {
+				return err
+			}
+		}
+		start = end
+	}
+
+	return nil
+}
