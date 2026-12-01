@@ -28,7 +28,10 @@ import (
 // oracle: inline rows and deletes must survive WAL recovery like ordinary DML.
 func TestDataBranchDatabaseMutableTail(t *testing.T) {
 	// This case restarts the cluster. Own an exclusive instance instead of
-	// closing the package fixture that later integration tests still need.
+	// restarting the package fixture. Release either idle shared topology
+	// through its resettable owner so later tests can initialize it again.
+	require.NoError(t, CloseBaseClusterTests())
+	require.NoError(t, CloseSingleCNBaseClusterTests())
 	cluster, err := startBasicCluster(2, basicClusterSetupTracer(t, 2))
 	if cluster != nil {
 		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
