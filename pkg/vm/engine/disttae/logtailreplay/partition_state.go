@@ -42,7 +42,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	metricv2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 )
 
 const (
@@ -404,7 +403,7 @@ func (p *PartitionState) LogEntry(entry *api.Entry, msg string) {
 		zap.String("table-name", entry.TableName),
 		zap.Uint64("table-id", p.tid),
 		zap.String("ps", fmt.Sprintf("%p", p)),
-		zap.String("data", common.MoBatchToString(data, 1000)),
+		zap.String("data", batch.MoBatchToString(data, 1000)),
 	)
 }
 

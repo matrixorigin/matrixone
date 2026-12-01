@@ -27,8 +27,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/stretchr/testify/require"
@@ -36,11 +36,11 @@ import (
 
 func workspaceDeleteFilterFixture(t testing.TB, probes, deletes int) (*txnTable, *vector.Vector, *vector.Vector) {
 	t.Helper()
-	keys := vector.NewVec(objectio.RowidType, common.WorkspaceAllocator)
+	keys := vector.NewVec(objectio.RowidType, engine.WorkspaceAllocator)
 	t.Cleanup(func() { vector.ReleaseVector(keys) })
 	workspace := batch.NewBatchWithDeletes(0)
 	t.Cleanup(workspace.Close)
-	deleted := vector.NewVec(objectio.RowidType, common.WorkspaceAllocator)
+	deleted := vector.NewVec(objectio.RowidType, engine.WorkspaceAllocator)
 	workspace.AddVector(deleted)
 	for i := range probes {
 		keys.MustAppendValue(types.NewRowIDWithObjectIDBlkNumAndRowID(types.Objectid{}, 0, uint32(i)), false)
@@ -114,12 +114,12 @@ func TestFindDeletesPropagatesWorkspaceTombstoneErrors(t *testing.T) {
 	keys.MustAppendValue(rowID, false)
 
 	pkType := types.T_int32.ToType()
-	tombstones := catalog.NewCNTombstoneBatchByPKType(pkType, common.WorkspaceAllocator)
+	tombstones := catalog.NewCNTombstoneBatchByPKType(pkType, engine.WorkspaceAllocator)
 	defer tombstones.Close()
 	tombstones.Vecs[objectio.TombstoneAttr_Rowid_Idx].MustAppendValue(rowID, false)
 	tombstones.Vecs[objectio.TombstoneAttr_PK_Idx].MustAppendValue(int32(1), false)
 	sink := ioutil.NewTombstoneSinker(objectio.HiddenColumnSelection_None, pkType,
-		common.WorkspaceAllocator, fs, ioutil.WithMemorySizeThreshold(1))
+		engine.WorkspaceAllocator, fs, ioutil.WithMemorySizeThreshold(1))
 	defer func() { require.NoError(t, sink.Close()) }()
 	require.NoError(t, sink.Write(ctx, tombstones.AsBatch()))
 	require.NoError(t, sink.Sync(ctx))

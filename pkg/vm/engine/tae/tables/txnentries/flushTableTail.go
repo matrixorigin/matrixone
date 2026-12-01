@@ -32,8 +32,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
@@ -68,7 +68,7 @@ type flushTableTailEntry struct {
 	// in the flushing process, before packed them into the created object.
 	delTbls []*objectio.Blockid
 	// some statistics
-	pageIds              []*common.ID
+	pageIds              []*model.ID
 	transCntBeforeCommit int
 	nextRoundDirties     map[*catalog.ObjectEntry]struct{}
 	transferredDels      transferredDeleteSet
@@ -232,7 +232,7 @@ func (entry *flushTableTailEntry) collectDelsAndTransfer(
 			*obj.ID(),
 			scanStart, // NOTE HERE
 			to,
-			common.MergeAllocator,
+			engine.MergeAllocator,
 			entry.rt.VectorPool.Small,
 		); err != nil {
 			return

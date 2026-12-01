@@ -21,6 +21,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/log"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
@@ -35,7 +36,7 @@ type tableCache struct {
 
 	lifecycle struct {
 		sync.Mutex
-		users   int
+		users   refs.LockedCount
 		retired bool
 		closed  bool
 	}
@@ -221,13 +222,13 @@ func (c *tableCache) epoch() uint32 {
 func (c *tableCache) acquire() {
 	c.lifecycle.Lock()
 	defer c.lifecycle.Unlock()
-	c.lifecycle.users++
+	c.lifecycle.users.Retain()
 }
 
 func (c *tableCache) release() {
 	c.lifecycle.Lock()
-	c.lifecycle.users--
-	closeNow := c.lifecycle.retired && c.lifecycle.users == 0 && !c.lifecycle.closed
+	last := c.lifecycle.users.TryRelease()
+	closeNow := last && c.lifecycle.retired && !c.lifecycle.closed
 	if closeNow {
 		c.lifecycle.closed = true
 	}

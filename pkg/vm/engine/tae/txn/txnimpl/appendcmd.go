@@ -23,7 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 )
@@ -150,7 +150,7 @@ func (c *AppendCmd) WriteTo(w io.Writer) (n int64, err error) {
 		}
 		n += sn
 	}
-	sn, err = c.Data.WriteWAL(w, c.Attrs, common.DefaultAllocator)
+	sn, err = c.Data.WriteWAL(w, c.Attrs, engine.DefaultAllocator)
 	n += sn
 	if err != nil {
 		return n, err
@@ -203,7 +203,7 @@ func (c *AppendCmd) ReadFrom(r io.Reader) (n int64, err error) {
 	//     would have shown it.
 	// Returning the error would make the TN refuse to start on such a WAL
 	// instead. Do not copy this pattern, and do not rely on Data being complete.
-	c.Data, c.Attrs, sn, _ = batch.ReadWAL(r, common.DefaultAllocator)
+	c.Data, c.Attrs, sn, _ = batch.ReadWAL(r, engine.DefaultAllocator)
 	n += sn
 	if err != nil {
 		return n, err

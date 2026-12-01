@@ -20,11 +20,13 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables/jobs"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
+	"go.uber.org/zap"
 )
 
 type MergeTaskExecutor interface {
@@ -81,7 +83,7 @@ func (e *executor) scheduleMergeObjects(
 	note string,
 	doneCB *taskObserver,
 ) (success bool) {
-	scopes := make([]common.ID, 0, len(mObjs))
+	scopes := make([]model.ID, 0, len(mObjs))
 	for _, obj := range mObjs {
 		scopes = append(scopes, *obj.AsCommonID())
 	}
@@ -91,7 +93,7 @@ func (e *executor) scheduleMergeObjects(
 			txn,
 			mObjs,
 			e.rt,
-			common.DefaultMaxOsizeObjBytes,
+			options.DefaultMaxOsizeObjBytes,
 			isTombstone,
 		)
 		if err != nil {
@@ -112,9 +114,9 @@ func (e *executor) scheduleMergeObjects(
 		if !errors.Is(err, tasks.ErrScheduleScopeConflict) {
 			logutil.Info(
 				"MergeExecutorError",
-				common.OperationField("schedule-merge-task"),
-				common.AnyField("error", err),
-				common.AnyField("task", task.Name()),
+				zap.String("operation", "schedule-merge-task"),
+				zap.Any("error", err),
+				zap.Any("task", task.Name()),
 			)
 		}
 		return

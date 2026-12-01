@@ -20,8 +20,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 )
 
 type objectAppender struct {
@@ -48,7 +48,7 @@ func (appender *objectAppender) CheckFreeze() bool {
 	return appender.obj.frozen.Load()
 }
 
-func (appender *objectAppender) GetID() *common.ID {
+func (appender *objectAppender) GetID() *model.ID {
 	return appender.obj.meta.Load().AsCommonID()
 }
 
@@ -61,7 +61,7 @@ func (appender *objectAppender) Close() {
 }
 
 func (appender *objectAppender) PPString() string {
-	return appender.obj.PPString(common.PPL1, 0, "", 0)
+	return appender.obj.PPString(model.PPL1, 0, "", 0)
 }
 
 func (appender *objectAppender) IsSameColumns(other any) bool {

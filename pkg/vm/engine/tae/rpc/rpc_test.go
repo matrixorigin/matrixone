@@ -35,7 +35,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
@@ -332,7 +331,7 @@ func TestHandleCommitImportsMultipleObjects(t *testing.T) {
 	attrs := []string{catalog2.ObjectMeta_ObjectStats}
 	vecTypes := []types.Type{types.New(types.T_varchar, types.MaxVarcharLen, 0)}
 	for _, stat := range stats {
-		metaLocBat := batch.NewBatchWithDeletesTypes(vecTypes, common.DefaultAllocator)
+		metaLocBat := batch.NewBatchWithDeletesTypes(vecTypes, engine.DefaultAllocator)
 		// The protobuf entry borrows the vector bytes through payload marshaling.
 		defer metaLocBat.Close()
 		metaLocBat.Vecs[0].MustAppendValue([]byte(stat[:]), false)
@@ -381,7 +380,7 @@ func TestHandleCommitImportsMultipleObjects(t *testing.T) {
 		for block := 0; block < meta.BlockCnt(); block++ {
 			func() {
 				var view *batch.BatchWithDeletes
-				err := obj.HybridScan(ctx, &view, uint16(block), []int{0, 1}, common.DefaultAllocator)
+				err := obj.HybridScan(ctx, &view, uint16(block), []int{0, 1}, engine.DefaultAllocator)
 				if view != nil {
 					defer view.Close()
 				}
@@ -476,9 +475,9 @@ func TestApplyDeltaloc(t *testing.T) {
 		filter := handle.NewEQFilter(val)
 		id, offset, err := rel.GetByFilter(context.Background(), filter)
 		assert.NoError(t, err)
-		rowIDVec := vector.NewVec(types.T_Rowid.ToType(), common.DefaultAllocator)
+		rowIDVec := vector.NewVec(types.T_Rowid.ToType(), engine.DefaultAllocator)
 		rowIDVec.MustAppendValue(objectio.NewRowid(&id.BlockID, offset), false)
-		pkVec := vector.NewVec(schema.GetPrimaryKey().GetType(), common.DefaultAllocator)
+		pkVec := vector.NewVec(schema.GetPrimaryKey().GetType(), engine.DefaultAllocator)
 		pkVec.MustAppendValue(val, false)
 		bat := batch.NewBatchWithDeletes(0)
 		bat.AddVector(rowIDVec)
@@ -507,9 +506,9 @@ func TestApplyDeltaloc(t *testing.T) {
 	}
 	assert.NoError(t, txn0.Commit(context.Background()))
 
-	pkVec := vector.NewVec(schema.GetPrimaryKey().Type, common.DebugAllocator)
+	pkVec := vector.NewVec(schema.GetPrimaryKey().Type, engine.DebugAllocator)
 	defer vector.ReleaseVector(pkVec)
-	rowIDVec := vector.NewVec(types.T_Rowid.ToType(), common.DebugAllocator)
+	rowIDVec := vector.NewVec(types.T_Rowid.ToType(), engine.DebugAllocator)
 	defer vector.ReleaseVector(rowIDVec)
 	for i := 0; i < rowCount; i++ {
 		val := taeBat.Vecs[schema.GetSingleSortKeyIdx()].GetValue(i)
@@ -538,7 +537,7 @@ func TestApplyDeltaloc(t *testing.T) {
 	attrs := []string{catalog2.ObjectMeta_ObjectStats}
 	vecTypes := []types.Type{types.New(types.T_varchar, types.MaxVarcharLen, 0)}
 
-	delLocBat := batch.NewBatchWithDeletesTypes(vecTypes, common.DefaultAllocator)
+	delLocBat := batch.NewBatchWithDeletesTypes(vecTypes, engine.DefaultAllocator)
 	stats, err := testutil.MockCNDeleteInS3(h.db.Runtime.Fs, rowIDVec, pkVec, schema, txn0)
 	assert.NoError(t, err)
 	require.False(t, stats.IsZero())
@@ -601,7 +600,7 @@ func TestApplyDeltaloc(t *testing.T) {
 			for j := 0; j < blk.BlkCnt(); j++ {
 				var view *batch.BatchWithDeletes
 				blkID := objectio.NewBlockidWithObjectID(meta.ID(), uint16(j))
-				err := tables.HybridScanByBlock(ctx, meta.GetTable(), txn0, &view, schema, []int{def.Idx}, &blkID, common.DefaultAllocator)
+				err := tables.HybridScanByBlock(ctx, meta.GetTable(), txn0, &view, schema, []int{def.Idx}, &blkID, engine.DefaultAllocator)
 				assert.NoError(t, err)
 				view.Compact()
 				length += view.Length()

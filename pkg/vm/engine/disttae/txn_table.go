@@ -57,7 +57,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/blockio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"go.uber.org/zap"
@@ -2682,7 +2681,7 @@ func (tbl *txnTable) Delete(
 
 	default:
 		panic(moerr.NewInternalErrorNoCtxf(
-			"Unsupport type for table delete %s", common.MoBatchToString(bat, 100)))
+			"Unsupport type for table delete %s", batch.MoBatchToString(bat, 100)))
 	}
 }
 

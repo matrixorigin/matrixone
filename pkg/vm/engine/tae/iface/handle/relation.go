@@ -24,15 +24,14 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	apipb "github.com/matrixorigin/matrixone/pkg/pb/api"
-
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 )
 
 type Relation interface {
 	io.Closer
 	ID() uint64
 	String() string
-	SimplePPString(common.PPLevel) string
+	SimplePPString(model.PPLevel) string
 	Schema(bool) any
 	AlterTable(ctx context.Context, req *apipb.AlterTableReq) error
 	MakeObjectIt(bool) ObjectIt
@@ -41,10 +40,10 @@ type Relation interface {
 	DeleteByPhyAddrKey(key any) error
 	GetValueByPhyAddrKey(key any, col int) (any, bool, error)
 	DeleteByPhyAddrKeys(keys *vector.Vector, pkVec *vector.Vector, dt DeleteType) error
-	RangeDelete(id *common.ID, start, end uint32, dt DeleteType) error
-	AddPersistedTombstoneFile(id *common.ID, stats objectio.ObjectStats) (ok bool, err error)
-	GetByFilter(ctx context.Context, filter *Filter) (id *common.ID, offset uint32, err error)
-	GetValue(id *common.ID, row uint32, col uint16, skipCheckDelete bool) (any, bool, error)
+	RangeDelete(id *model.ID, start, end uint32, dt DeleteType) error
+	AddPersistedTombstoneFile(id *model.ID, stats objectio.ObjectStats) (ok bool, err error)
+	GetByFilter(ctx context.Context, filter *Filter) (id *model.ID, offset uint32, err error)
+	GetValue(id *model.ID, row uint32, col uint16, skipCheckDelete bool) (any, bool, error)
 	GetValueByFilter(ctx context.Context, filter *Filter, col int) (any, bool, error)
 	UpdateByFilter(ctx context.Context, filter *Filter, col uint16, v any, isNull bool) error
 	DeleteByFilter(ctx context.Context, filter *Filter) error

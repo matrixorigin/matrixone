@@ -39,7 +39,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"go.uber.org/zap"
 )
@@ -537,7 +536,7 @@ func (ls *LocalDisttaeDataSource) Next(
 					"LOGREADER-INJECTED-2",
 					zap.String("table", ls.table.tableName),
 					zap.String("txn", ls.table.db.op.Txn().DebugString()),
-					zap.String("data", common.MoBatchToString(outBatch, maxLogCnt)),
+					zap.String("data", batch.MoBatchToString(outBatch, maxLogCnt)),
 					zap.String("ps", fmt.Sprintf("%p", ls.pState)),
 				)
 			}
