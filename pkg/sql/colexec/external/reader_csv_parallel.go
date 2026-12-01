@@ -17,14 +17,13 @@ package external
 import (
 	"bytes"
 	"context"
-	"errors"
-	"fmt"
 	"io"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -39,7 +38,7 @@ import (
 
 const localCSVChunkLimit = 1 << 20
 
-var errLocalCSVCaptureFull = errors.New("LOCAL CSV capture needs serial replay")
+var errLocalCSVCaptureFull = moerr.NewInternalErrorNoCtx("LOCAL CSV capture needs serial replay")
 
 // Resolve once in Open; SET cannot change an active reader's policy.
 func localCSVWorkers(p *ExternalParam, proc *process.Process) int {
@@ -152,7 +151,7 @@ func (f *localCSVFramer) next(dst []byte) (raw []byte, start int64, rows int, eo
 	}
 	used := int(f.parser.Pos() - start)
 	if used < 0 || used > len(c.buf) {
-		return nil, start, rows, false, fmt.Errorf("invalid LOCAL CSV boundary")
+		return nil, start, rows, false, moerr.NewInternalErrorNoCtx("invalid LOCAL CSV boundary")
 	}
 	// Caller owns a fixed-capacity slot; never retain a growable raw queue.
 	if cap(dst) < used {
@@ -352,7 +351,7 @@ func (p *localCSVParallel) parseChunk(parser *csvparser.CSVParser, s *localCSVSl
 			return err
 		}
 		if i >= OneBatchMaxRow {
-			return fmt.Errorf("LOCAL CSV chunk row bound exceeded")
+			return moerr.NewInternalError(p.ctx, "LOCAL CSV chunk row bound exceeded")
 		}
 		if err = getOneRowData(p.proc, s.bat, row, i, param); err != nil {
 			return err

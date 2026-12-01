@@ -16,10 +16,10 @@ package csvparser
 
 import (
 	"bytes"
-	"fmt"
 	"io"
 	"strings"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/util"
 )
 
@@ -114,7 +114,7 @@ func (parser *CSVParser) readPlainWorkerRow(row []Field) ([]Field, bool, error) 
 // It keeps parser growth independent of the runtime's append growth policy.
 func (parser *CSVParser) ResetBoundedChunk(raw []byte, limit int) error {
 	if limit <= 0 || len(raw) > limit || (parser.workerChunkLimit != 0 && parser.workerChunkLimit != limit) {
-		return fmt.Errorf("invalid bounded CSV worker input")
+		return moerr.NewInternalErrorNoCtx("invalid bounded CSV worker input")
 	}
 	if parser.workerChunkLimit == 0 {
 		parser.workerChunkLimit = limit

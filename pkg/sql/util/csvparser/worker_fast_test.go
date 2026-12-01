@@ -26,6 +26,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/stretchr/testify/require"
 )
 
@@ -315,6 +316,24 @@ func TestBoundedWorkerRecordWeightAndStorage(t *testing.T) {
 	require.Len(t, row, len(input)-1)
 	require.Equal(t, "x", row[len(row)-1].Val)
 	require.LessOrEqual(t, cap(row), len(input)+1)
+}
+
+func TestResetBoundedChunkRejectsInvalidInput(t *testing.T) {
+	cfg := boundaryConfig("\\")
+	parser, err := NewCSVParser(&cfg, strings.NewReader(""), 4, false)
+	require.NoError(t, err)
+	chunk := []byte("a,b\n")
+
+	require.True(t, moerr.IsMoErrCode(parser.ResetBoundedChunk(chunk, 0), moerr.ErrInternal))
+	require.True(t, moerr.IsMoErrCode(parser.ResetBoundedChunk(chunk, len(chunk)-1), moerr.ErrInternal))
+	require.NoError(t, parser.ResetBoundedChunk(chunk, len(chunk)))
+	require.True(t, moerr.IsMoErrCode(parser.ResetBoundedChunk(nil, len(chunk)+1), moerr.ErrInternal))
+
+	fields, err := parser.Read(nil)
+	require.NoError(t, err)
+	require.Len(t, fields, 2)
+	require.Equal(t, "a", fields[0].Val)
+	require.Equal(t, "b", fields[1].Val)
 }
 
 func TestBoundedWorkerResetClearsHiddenFieldReferences(t *testing.T) {
