@@ -300,7 +300,8 @@ So nothing waits in a cycle, whatever callers do.
   `max-conns-per-host` or `concurrency` given in a SQL file path's options (`s3-opts`)
   caps the requests of each file service made for that path, as on main, not of the
   whole query; any value from 1 up to the configured `max-conns-per-host` is the room of
-  that file service's server, and a larger one is rejected.
+  that file service's server, and a larger one is rejected. Such a file service has no
+  cache, so it makes no background requests; a room of 1 serves only foreground ones.
 - **Removals of one path are queued once.** A removal of a path already queued for the
   same reason (evict, reindex, repair, unload, delete) is not queued again; the newest
   request's work runs.
