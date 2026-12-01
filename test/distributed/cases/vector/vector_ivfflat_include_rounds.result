@@ -144,7 +144,9 @@ insert into include_rounds_residual values
 (10, "[0,0,10]", "reject", 20),
 (11, "[0,0,11]", "reject", 20),
 (12, "[100,100,100]", "far", 20),
-(13, "[0,0,12]", "target", 20);
+(13, "[0,0,12]", "target", 20),
+(14, "[0,0,14]", "page-a", 21),
+(15, "[0,0,15]", "page-b", 21);
 create index idx_ivf_include_residual using ivfflat on include_rounds_residual(embedding)
 lists=1 op_type "vector_l2_ops" include(category);
 select id, note
@@ -154,6 +156,14 @@ order by l2_distance(embedding, "[0,0,0]")
 limit 1 by rank with option 'mode=include';
 ➤ id[4,32,0]  ¦  note[12,-1,0]  𝄀
 13  ¦  target
+create table include_rounds_page(id int);
+insert into include_rounds_page select id from include_rounds_residual where category = 21
+order by l2_distance(embedding, "[0,0,0]") limit 2;
+select id from vector_ivfflat_include_rounds.include_rounds_page order by id;
+id
+14
+15
+drop table include_rounds_page;
 drop table include_rounds_residual;
 set @include_rounds_table_id = (
 select rel_id from mo_catalog.mo_tables

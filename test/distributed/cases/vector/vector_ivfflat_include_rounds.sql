@@ -114,7 +114,9 @@ insert into include_rounds_residual values
     (10, "[0,0,10]", "reject", 20),
     (11, "[0,0,11]", "reject", 20),
     (12, "[100,100,100]", "far", 20),
-    (13, "[0,0,12]", "target", 20);
+    (13, "[0,0,12]", "target", 20),
+    (14, "[0,0,14]", "page-a", 21),
+    (15, "[0,0,15]", "page-b", 21);
 
 create index idx_ivf_include_residual using ivfflat on include_rounds_residual(embedding)
 lists=1 op_type "vector_l2_ops" include(category);
@@ -128,6 +130,15 @@ where category = 20 and note = "target"
 order by l2_distance(embedding, "[0,0,0]")
 limit 1 by rank with option 'mode=include';
 
+-- One list, no distance ties. The nearest entries fail the included predicate.
+-- The committed page must contain the qualifying keys, not just have a successful INSERT.
+create table include_rounds_page(id int);
+insert into include_rounds_page select id from include_rounds_residual where category = 21
+order by l2_distance(embedding, "[0,0,0]") limit 2;
+-- @session:id=1{
+select id from vector_ivfflat_include_rounds.include_rounds_page order by id;
+-- @session}
+drop table include_rounds_page;
 drop table include_rounds_residual;
 
 -- Persist the entries explicitly: vector Top-N leaves its embedding column

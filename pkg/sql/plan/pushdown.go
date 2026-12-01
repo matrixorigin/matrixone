@@ -831,8 +831,11 @@ func (builder *QueryBuilder) pushdownVectorIndexTopToTableScan(nodeID int32) {
 	if scanNode.TableDef.TableType != catalog.SystemSI_IVFFLAT_TblType_Entries {
 		return
 	}
-	// The reader cannot enforce the entries query's exact membership residual.
-	if builder.compCtx.GetProcess().Ctx.Value(defines.IvfExactSearch{}) != nil {
+	// The reader ranks before the table scan evaluates residual predicates.
+	// Keep the SQL sort/limit (and the real distance expression) if any
+	// qualifying row could be displaced by a row rejected after ranking.
+	if builder.compCtx.GetProcess().Ctx.Value(defines.IvfExactSearch{}) != nil ||
+		!ivfEntriesTopFiltersSupported(scanNode) {
 		return
 	}
 
@@ -869,6 +872,37 @@ func (builder *QueryBuilder) pushdownVectorIndexTopToTableScan(nodeID int32) {
 	}
 
 	builder.nameByColRef[[2]int32{orderFuncTag, 0}] = "__dist_func__"
+}
+
+func ivfEntriesTopFiltersSupported(scan *plan.Node) bool {
+	if len(scan.RuntimeFilterProbeList) != 0 {
+		return false
+	}
+	if len(scan.FilterList) == 0 {
+		return true
+	}
+	// Normal centroid selection folds to a prefix probe on the physical
+	// composite key. Unlike an INCLUDE column, this is a reader PK filter.
+	if len(scan.FilterList) != 1 || len(scan.BindingTags) != 1 {
+		return false
+	}
+	f := scan.FilterList[0].GetF()
+	if len(f.GetArgs()) != 2 {
+		return false
+	}
+	col := f.Args[0].GetCol()
+	pk, ok := scan.TableDef.Name2ColIndex[catalog.CPrimaryKeyColName]
+	if !ok || col == nil || col.RelPos != scan.BindingTags[0] || col.ColPos != pk {
+		return false
+	}
+	switch f.GetFunc().GetObjName() {
+	case "prefix_eq":
+		return f.Args[1].GetLit() != nil && !f.Args[1].GetLit().Isnull
+	case "prefix_in":
+		return f.Args[1].GetVec() != nil
+	default:
+		return false
+	}
 }
 
 func applyIvfReaderParamToEntriesScan(scanNode *plan.Node, readerParam *plan.IndexReaderParam) {
