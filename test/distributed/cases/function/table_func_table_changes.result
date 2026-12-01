@@ -386,8 +386,8 @@ insert into bounded_many_rows values (32770, 'new');
 set @bounded_many_until = (select watermark from change_watermark() w);
 select count(*) as row_count, min(id) as first_id, max(id) as last_id
 from table_changes(
-    'table_changes_db', 'bounded_many_rows',
-    @bounded_many_after, @bounded_many_until
+'table_changes_db', 'bounded_many_rows',
+@bounded_many_after, @bounded_many_until
 ) c;
 row_count    first_id    last_id
 32768    2    32770
