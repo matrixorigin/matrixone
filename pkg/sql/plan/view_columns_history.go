@@ -46,17 +46,28 @@ func (builder *QueryBuilder) metadataViewColumnsSQL(schema, table, definition st
 			if !ok {
 				return "", moerr.NewNotSupported(builder.GetContext(), "unsupported cross-account information_schema.COLUMNS definition")
 			}
+			if !derived {
+				adapted = subscriptionViewCandidateSQL(adapted)
+			}
 			return adapted, nil
 		}
 	}
 	if !derived {
-		return definition, nil
+		return subscriptionViewCandidateSQL(definition), nil
 	}
 	adapted, ok := sysview.ViewMetadataColumnsDDL(definition)
 	if !ok {
 		return "", moerr.NewNotSupported(builder.GetContext(), "unsupported derived information_schema.COLUMNS definition")
 	}
 	return adapted, nil
+}
+
+// subscriptionViewCandidateSQL supplies the alias and name already admitted by
+// COLUMNS' candidate query. Leave the persisted template and its projection intact.
+func subscriptionViewCandidateSQL(definition string) string {
+	return strings.ReplaceAll(definition,
+		"mo_subscription_view_columns(mt.publisher_account_id, mt.rel_id)",
+		"mo_subscription_view_columns(mt.reldatabase, mt.relname, mt.publisher_account_id, mt.rel_id)")
 }
 
 // historicalViewColumnsSQL adapts a historical system template only after the

@@ -586,6 +586,138 @@ func TestNativeViewSchemaSubscriptionHistoryAndRoleDenial(t *testing.T) {
 		tenant := &frontend.TenantInfo{Tenant: "schema_subscriber", User: "root", DefaultRole: frontend.GetAccountAdminRole(),
 			TenantID: account, UserID: frontend.GetAdminUserId(), DefaultRoleID: frontend.GetAccountAdminRoleId()}
 		tenantCtx := defines.AttachAccount(ctx, account, tenant.UserID, tenant.DefaultRoleID)
+		t.Run("table publication records subscriber system relation", func(t *testing.T) {
+			_, err := system.ExecContext(ctx, "create view schema_publisher.v_system_user as select user_name from mo_catalog.mo_user")
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				_, err := system.ExecContext(ctx, "drop view schema_publisher.v_system_user")
+				require.NoError(t, err)
+			})
+			_, err = system.ExecContext(ctx, "create view schema_publisher.v_system_schema as select schema_name, default_character_set_name from information_schema.schemata")
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				_, err := system.ExecContext(ctx, "drop view schema_publisher.v_system_schema")
+				require.NoError(t, err)
+			})
+			_, err = system.ExecContext(ctx, "create cluster table mo_catalog.schema_system_source (id int)")
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				_, err := system.ExecContext(ctx, "drop table if exists mo_catalog.schema_system_source")
+				require.NoError(t, err)
+			})
+			_, err = system.ExecContext(ctx, "create view schema_publisher.v_dropped_system as select id from mo_catalog.schema_system_source")
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				_, err := system.ExecContext(ctx, "drop view schema_publisher.v_dropped_system")
+				require.NoError(t, err)
+			})
+			_, err = system.ExecContext(ctx, "create publication schema_system_user database schema_publisher table v_system_user,v_system_schema,v_dropped_system account schema_subscriber")
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				_, err := system.ExecContext(ctx, "drop publication schema_system_user")
+				require.NoError(t, err)
+			})
+			_, err = subscriber.ExecContext(ctx, "create database scoped_sub from sys publication schema_system_user")
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				_, err := subscriber.ExecContext(ctx, "drop database scoped_sub")
+				require.NoError(t, err)
+			})
+			const catalogID = "select rel_id from mo_catalog.mo_tables where reldatabase = 'mo_catalog' and relname = 'mo_user' and account_id = ?"
+			var publisherID, subscriberID uint64
+			require.NoError(t, system.QueryRowContext(ctx, catalogID, catalog.System_Account).Scan(&publisherID))
+			require.NoError(t, subscriber.QueryRowContext(ctx, catalogID, account).Scan(&subscriberID))
+			require.NotEqual(t, publisherID, subscriberID)
+			withNativeViewSchemaRead(t, tenantCtx, cn, svc, "scoped_sub", tenant, func(compiler *frontend.TxnCompilerContext, _ client.TxnOperator, _ *process.Process) {
+				request := compiler.NewViewSchemaRequest(tenantCtx, frontend.NativeViewSchemaRoleAuthorizerForTest(compiler))
+				defer request.Close()
+				description := describeNativeViewSchema(t, request, "scoped_sub", "v_system_user", nil)
+				var source []plan.ViewDependency
+				for _, dep := range description.dependencies {
+					if dep.RelationName == "mo_user" {
+						source = append(source, dep)
+					}
+				}
+				require.Len(t, source, 1)
+				require.Equal(t, account, source[0].AccountID)
+				require.Equal(t, subscriberID, source[0].RelationID)
+				statements, err := mysql.Parse(ctx, "select user_name from scoped_sub.v_system_user", 1)
+				require.NoError(t, err)
+				defer statements[0].Free()
+				built, err := request.BuildPlan(statements[0], false)
+				require.NoError(t, err)
+				assertSource := func(ref *pb.ObjectRef) {
+					require.EqualValues(t, subscriberID, ref.Obj)
+					// No cross-account override: execution uses the subscriber.
+					require.Nil(t, ref.PubInfo)
+					require.Empty(t, ref.SubscriptionName)
+				}
+				var sources, scans int
+				for _, ref := range built.GetQuery().GetCatalogDependencies() {
+					if ref.GetObjName() == "mo_user" {
+						assertSource(ref)
+						sources++
+					}
+				}
+				for _, node := range built.GetQuery().GetNodes() {
+					if ref := node.GetObjRef(); node.NodeType == pb.Node_TABLE_SCAN && ref.GetObjName() == "mo_user" {
+						assertSource(ref)
+						scans++
+					}
+				}
+				require.Equal(t, 1, sources)
+				require.Equal(t, 1, scans)
+
+				const defaults = "mo_database_defaults"
+				const defaultsID = "select rel_id from mo_catalog.mo_tables where reldatabase = 'mo_catalog' and relname = 'mo_database_defaults' and account_id = ?"
+				var publisherDefaults, subscriberDefaults uint64
+				require.NoError(t, system.QueryRowContext(ctx, defaultsID, catalog.System_Account).Scan(&publisherDefaults))
+				require.NoError(t, subscriber.QueryRowContext(ctx, defaultsID, account).Scan(&subscriberDefaults))
+				require.NotEqual(t, publisherDefaults, subscriberDefaults)
+				nested := describeNativeViewSchema(t, request, "scoped_sub", "v_system_schema", nil)
+				require.Len(t, nested.columns, 2)
+				var nestedSources int
+				for _, dep := range nested.dependencies {
+					if dep.RelationName == defaults {
+						require.Equal(t, account, dep.AccountID)
+						require.Equal(t, subscriberDefaults, dep.RelationID)
+						nestedSources++
+					}
+				}
+				require.Equal(t, 1, nestedSources)
+				nestedStmts, err := mysql.Parse(ctx, "select default_character_set_name from scoped_sub.v_system_schema", 1)
+				require.NoError(t, err)
+				defer nestedStmts[0].Free()
+				nestedPlan, err := request.BuildPlan(nestedStmts[0], false)
+				require.NoError(t, err)
+				sources, scans = 0, 0
+				for _, ref := range nestedPlan.GetQuery().GetCatalogDependencies() {
+					if ref.GetObjName() == defaults {
+						require.EqualValues(t, subscriberDefaults, ref.Obj)
+						require.Nil(t, ref.PubInfo)
+						sources++
+					}
+				}
+				for _, node := range nestedPlan.GetQuery().GetNodes() {
+					if ref := node.GetObjRef(); node.NodeType == pb.Node_TABLE_SCAN && ref.GetObjName() == defaults {
+						require.EqualValues(t, subscriberDefaults, ref.Obj)
+						require.Nil(t, ref.PubInfo)
+						require.Empty(t, ref.SubscriptionName)
+						scans++
+					}
+				}
+				require.Equal(t, 1, sources)
+				require.Equal(t, 1, scans)
+			})
+			_, err = system.ExecContext(ctx, "drop table mo_catalog.schema_system_source")
+			require.NoError(t, err)
+			testNativeViewMetadataCase(t, tenantCtx, cn, svc, "scoped_sub", tenant, nativeViewMetadataCase{
+				name:    "missing system dependency in request batch",
+				sql:     "select table_name, column_name from information_schema.columns where table_schema='scoped_sub' and table_name in ('v_dropped_system', 'v_system_user') order by table_name, ordinal_position",
+				want:    [][]string{{"v_system_user", "user_name"}},
+				allowed: []string{"v_dropped_system", "v_system_user"},
+			})
+		})
 		cases := []struct{ view, sourceDatabase, sourceView string }{
 			{"v_collision", "subscribed", ""}, {"v_nested", "subscribed", ""},
 			{"v_saved_collision", "subscribed", ""}, {"v_other", "schema_other", ""},

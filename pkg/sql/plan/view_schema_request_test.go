@@ -56,7 +56,15 @@ type viewSchemaTestCompiler struct {
 	defaultDatabase *string
 	rootSQL         string
 	subscription    *SubscriptionMeta
+	catalogSub      *SubscriptionMeta
 	resolveCatalog  func(string, string, *Snapshot, *TableResolution) (*ObjectRef, *TableDef, error)
+}
+
+func (c *viewSchemaTestCompiler) GetSubscriptionMeta(name string, _ *Snapshot) (*SubscriptionMeta, error) {
+	if c.catalogSub != nil && c.catalogSub.SubName == name {
+		return c.catalogSub, nil
+	}
+	return nil, nil
 }
 
 func (c *viewSchemaTestCompiler) GetQueryingSubscription() *SubscriptionMeta { return c.subscription }
@@ -792,6 +800,7 @@ func TestViewSchemaRequestSubscriptionPublisherIsNotCreationDatabase(t *testing.
 						require.NoError(t, err)
 						published.ViewSql.View = string(encoded)
 						publishedRef := &ObjectRef{Db: 8, Obj: int64(published.TblId), SchemaName: "pub", ObjName: "source_v", SubscriptionName: "sub", PubInfo: &planpb.PubInfo{TenantId: 17}}
+						f.compiler.catalogSub = &SubscriptionMeta{AccountId: 17, DbName: "pub", SubName: "sub", Tables: "*"}
 						publisherSource := proto.Clone(f.compiler.tables["nation"]).(*TableDef)
 						publisherSource.DbName, publisherSource.DbId = "pub", 8
 						publisherSource.TblId, publisherSource.LogicalId = 99, 199
@@ -883,7 +892,9 @@ func TestViewSchemaRequestScopesSubscriptionToResolvedRoot(t *testing.T) {
 			f.addView(t, "published", "select n_name from nation")
 			f.compiler.objects["published"].PubInfo = &planpb.PubInfo{TenantId: 17}
 			f.compiler.objects["published"].SubscriptionName = "sub"
-			inherited := &SubscriptionMeta{AccountId: 17, DbName: "tpch", SubName: "sub", Tables: "published,nation"}
+			catalogSub := &SubscriptionMeta{AccountId: 17, DbName: "tpch", SubName: "sub", Tables: "*"}
+			inherited := &SubscriptionMeta{AccountId: 18, DbName: "other", SubName: "previous", Tables: "unrelated"}
+			f.compiler.catalogSub = catalogSub
 			f.compiler.subscription = inherited
 			lookupError := errors.New("injected root lookup failure")
 			publisher := false
@@ -894,7 +905,7 @@ func TestViewSchemaRequestScopesSubscriptionToResolvedRoot(t *testing.T) {
 						return lookupError
 					}
 				} else if publisher {
-					require.Same(t, inherited, f.compiler.GetQueryingSubscription(), "retain matching publication membership")
+					require.Same(t, catalogSub, f.compiler.GetQueryingSubscription(), "use catalog publication membership")
 				} else {
 					require.Nil(t, f.compiler.GetQueryingSubscription(), "local source must stay in the entry domain")
 				}
@@ -938,36 +949,32 @@ func TestViewSchemaRequestScopesSubscriptionToResolvedRoot(t *testing.T) {
 	}
 }
 
-func TestViewSchemaSubscriptionContextRequiresMatchingIdentity(t *testing.T) {
+func TestPublishedViewWithoutScopedCompilerRequiresRealDatabasePublication(t *testing.T) {
+	f := newViewSchemaTestFixture(t)
 	obj := &ObjectRef{SchemaName: "pub", SubscriptionName: "sub", PubInfo: &planpb.PubInfo{TenantId: 17}}
-	for _, previous := range []*SubscriptionMeta{
-		{AccountId: 17, DbName: "pub", SubName: "sub", Tables: "source_v,nation"},
-		{AccountId: 18, DbName: "pub", SubName: "sub"},
-		{AccountId: 17, DbName: "different_publication", SubName: "sub"},
-		{AccountId: 17, DbName: "PUB", SubName: "sub"},
-		{AccountId: 17, DbName: "pub", SubName: "different_subscription"},
+	for _, tc := range []struct {
+		name string
+		meta *SubscriptionMeta
+		code uint16
+	}{
+		{"database-wide", &SubscriptionMeta{AccountId: 17, DbName: "pub", SubName: "sub", Tables: "*"}, 0},
+		{"table-level", &SubscriptionMeta{AccountId: 17, DbName: "pub", SubName: "sub", Tables: "source_v,nation"}, moerr.ErrNotSupported},
+		{"other-publisher", &SubscriptionMeta{AccountId: 18, DbName: "pub", SubName: "sub", Tables: "*"}, moerr.ErrNoSuchTable},
+		{"missing", nil, moerr.ErrNoSuchTable},
 	} {
-		sub, database, err := viewSchemaSubscriptionContext(t.Context(), obj, previous, "")
-		require.NoError(t, err)
-		require.Empty(t, database, "publisher routing must not erase known no-USE context")
-		require.Equal(t, int32(17), sub.AccountId)
-		require.Equal(t, "pub", sub.DbName)
-		require.Equal(t, "sub", sub.SubName)
-		if previous.AccountId == 17 && previous.DbName == "pub" && previous.SubName == "sub" {
-			require.Same(t, previous, sub, "retain an exact context and its publication membership")
-		} else {
-			require.NotSame(t, previous, sub)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			f.compiler.catalogSub = tc.meta
+			sub, source, err := BindPublishedView(f.compiler, obj, nil, nil, 1, nil)
+			require.Nil(t, source)
+			if tc.code == 0 {
+				require.NoError(t, err)
+				require.Same(t, tc.meta, sub)
+			} else {
+				require.True(t, moerr.IsMoErrCode(err, tc.code), "%v", err)
+				require.Nil(t, sub)
+			}
+		})
 	}
-	_, database, err := viewSchemaSubscriptionContext(t.Context(), obj, nil, "pub")
-	require.NoError(t, err)
-	require.Equal(t, "pub", database, "creation database stays in the publisher namespace")
-	_, database, err = viewSchemaSubscriptionContext(t.Context(), obj, nil, "sub")
-	require.NoError(t, err)
-	require.Equal(t, "sub", database, "same-spelling publisher database is not a subscriber alias here")
-	obj.SchemaName = ""
-	_, _, err = viewSchemaSubscriptionContext(t.Context(), obj, nil, "")
-	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput))
 }
 
 func TestViewSchemaRequestNoUseCreationContext(t *testing.T) {

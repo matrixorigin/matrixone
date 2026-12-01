@@ -5874,10 +5874,16 @@ func resolveViewChainPrivilegeContext(
 	}
 
 	principal := caller
-	for _, step := range viewPath {
+	for i, step := range viewPath {
 		viewDb, viewName, snapshot := step.DatabaseName, step.ViewName, step.Snapshot
 		grantDb := viewDb
 		if step.SubscriptionName != "" && principal.accountID != snapshot.Tenant.TenantID {
+			if i > 0 {
+				visible, err := publicationInvokerCanSee(ctx, bh, ses, principal.accountID, snapshot.Tenant.TenantID, step.SubscriptionName, viewDb, viewName, subscriptionEntrySnapshot(viewPath[:i+1], step.SubscriptionName))
+				if err != nil || !visible {
+					return principal, false, false, err
+				}
+			}
 			grantDb = step.SubscriptionName
 		}
 
@@ -5937,6 +5943,45 @@ func resolveViewChainPrivilegeContext(
 	}
 
 	return principal, true, false, nil
+}
+
+// A dependency inherits the alias established on entry into the published
+// definition, not the physical tenant recorded for its catalog lookup.
+func subscriptionEntrySnapshot(path []*plan.ViewStep, alias string) *plan.Snapshot {
+	for _, step := range path {
+		if step.SubscriptionName == alias {
+			return step.Snapshot
+		}
+	}
+	return nil
+}
+
+// An INVOKER cannot acquire visibility of a private dependency merely by
+// holding a database-wide grant on the subscription alias. Resolve the alias
+// in the data transaction, but consult only current publication membership.
+func publicationInvokerCanSee(ctx context.Context, authority BackgroundExec, ses *Session, principal, publisher uint32, alias, database, relation string, snapshot *plan.Snapshot) (bool, error) {
+	if principal != ses.GetAccountId() {
+		return false, nil
+	}
+	dataCtx := plan2.ViewSchemaCatalogContext(defines.AttachAccountId(ctx, principal))
+	txn := ses.GetTxnHandler().GetTxn()
+	if plan2.IsSnapshotValid(snapshot) && snapshot.TS.Less(txn.Txn().SnapshotTS) {
+		txn = txn.CloneSnapshotOp(*snapshot.TS)
+	}
+	data := ses.InitBackExec(txn, ses.GetDatabaseName(), fakeDataSetFetcher2)
+	if back, ok := data.(*backExec); ok {
+		back.backSes.ReplaceDerivedStmt(true)
+	}
+	defer data.Close()
+	binding, err := readSubscriptionAlias(dataCtx, data, alias)
+	if err != nil {
+		return false, err
+	}
+	sub, err := checkBoundSubscription(dataCtx, ses, binding, authority)
+	if err != nil {
+		return false, err
+	}
+	return sub != nil && uint32(sub.AccountId) == publisher && sub.DbName == database && pubsub.InSubMetaTables(sub, relation), nil
 }
 
 // convertAstObjectTypeToObjectType gets the object type from the ast
@@ -8856,8 +8901,21 @@ func determineRoleSetHasPrivilegeSet(ctx context.Context, bh BackgroundExec, ses
 								checkCtx = defines.AttachAccountId(ctx, principal.accountID)
 								callerAccount, _ := defines.GetAccountId(ctx) // validated by the resolver
 								useCache = useCache && principal.roleID == roleId && principal.accountID == callerAccount
-								if mi.objectRef != nil && mi.objectRef.GetPubInfo() != nil && principal.accountID == uint32(mi.objectRef.GetPubInfo().TenantId) {
-									tempEntry.databaseName = mi.objectRef.GetSchemaName()
+								if ref := mi.objectRef; viewAllowed && ref.GetPubInfo() != nil {
+									publisher := uint32(ref.GetPubInfo().GetTenantId())
+									if principal.accountID == publisher {
+										tempEntry.databaseName = ref.SchemaName
+									} else if ref.SubscriptionName != "" && !isPublicationSystemDatabase(ref.SchemaName) {
+										// A subscription leaf reached through a local View alone
+										// was already admitted at the leaf's own (possibly historical)
+										// snapshot. Only a published body can bind private sources.
+										if snapshot := subscriptionEntrySnapshot(viewPath, ref.SubscriptionName); snapshot != nil {
+											viewAllowed, err = publicationInvokerCanSee(ctx, bh, ses, principal.accountID, publisher, ref.SubscriptionName, ref.SchemaName, mi.tableName, snapshot)
+											if err != nil {
+												return false, 0, err
+											}
+										}
+									}
 								}
 							}
 
