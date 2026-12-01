@@ -1106,6 +1106,18 @@ func TestRewriteCloneStarlarkSQLPreservesShowObjectNames(t *testing.T) {
 	}
 }
 
+func TestRewriteCloneStarlarkSQLShowTablesPredicateScope(t *testing.T) {
+	ctx := context.Background()
+	const unchanged = "show tables from other_db where tables_in_other_db = 'probe'"
+	rewritten, err := rewriteCloneSQLRoutineBody(ctx, unchanged, "", "source_db", "target_db", 1, cloneStarlarkSQLLiteral)
+	require.NoError(t, err)
+	require.Equal(t, unchanged, rewritten)
+
+	const ambiguous = "show tables where exists (select 1 from source_db.probe where tables_in_source_db = 'probe')"
+	_, err = rewriteCloneSQLRoutineBody(ctx, ambiguous, "", "source_db", "target_db", 1, cloneStarlarkSQLLiteral)
+	require.ErrorContains(t, err, "cannot safely remap a SHOW TABLES column reference in a predicate with a subquery")
+}
+
 func TestRewriteCloneStarlarkSQLPreservesOutfileOptions(t *testing.T) {
 	ctx := context.Background()
 	const query = `select id from source_db.probe into outfile 'target''file.csv' format 'csv' splitsize '2K' fields terminated by '||' enclosed by '' escaped by '!' lines starting by '>' terminated by '\r\n' header 'false' max_file_size 8 force_quote (id)`

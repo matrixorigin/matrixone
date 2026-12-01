@@ -1045,7 +1045,7 @@ func rewriteCloneSQLRoutineBody(
 	}
 	original := formatCloneRoutineStatements(stmts, options...)
 	remapped, err := remapCloneRoutineStatements(
-		ctx, stmts, map[string]string{srcDBName: dstDBName}, lowerCaseTableNames, starlarkSQL,
+		ctx, stmts, srcDBName, dstDBName, lowerCaseTableNames, starlarkSQL,
 	)
 	if err != nil {
 		return "", err

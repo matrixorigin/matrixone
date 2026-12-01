@@ -67,6 +67,7 @@ type remapDbContext struct {
 }
 
 type cloneStarlarkRemap struct {
+	sourceDatabase  string
 	remapped        bool
 	tableDefinition bool
 }
@@ -170,11 +171,13 @@ func applyRemapDbByStatement(
 func remapCloneRoutineStatements(
 	ctx context.Context,
 	stmts []tree.Statement,
-	remap map[string]string,
+	sourceDatabase, targetDatabase string,
 	lowerCaseTableNames int64,
 	starlarkSQL bool,
 ) (bool, error) {
-	normalized, err := parsers.NormalizeAndValidateRemapDb(ctx, remap, lowerCaseTableNames)
+	normalized, err := parsers.NormalizeAndValidateRemapDb(
+		ctx, map[string]string{sourceDatabase: targetDatabase}, lowerCaseTableNames,
+	)
 	if err != nil {
 		return false, err
 	}
@@ -185,7 +188,7 @@ func remapCloneRoutineStatements(
 		remapUseDatabase: true, unsupported: &unsupported,
 	}
 	if starlarkSQL {
-		walk.starlark = &cloneStarlarkRemap{}
+		walk.starlark = &cloneStarlarkRemap{sourceDatabase: sourceDatabase}
 		walk.err = &walkErr
 	}
 	remappable := remapDbInStatements(stmts, walk)
@@ -470,9 +473,10 @@ func remapDbInStmt(stmt tree.Statement, remap remapDbContext) bool {
 		remapDatabaseName(&s.DBName, remap)
 		remapDbInWhere(s.Where, remap)
 	case *tree.ShowTables:
+		originalDatabase := s.DBName
 		remapDatabaseName(&s.DBName, remap)
 		remapDbInOptionalComparisonExpr(s.Like, remap)
-		remapDbInWhere(s.Where, remap)
+		remapDbInShowTablesWhere(s, originalDatabase, remap)
 		if s.AtTsExpr != nil {
 			remapDbInExpr(s.AtTsExpr.Expr, remap)
 		}
@@ -883,6 +887,55 @@ func remapDbInSampleProjection(expr *tree.SelectExpr, sample *tree.SampleExpr, r
 		return headings[i]
 	}
 	return ""
+}
+
+func remapDbInShowTablesWhere(stmt *tree.ShowTables, originalDatabase string, remap remapDbContext) {
+	if stmt.Where == nil || remap.starlark == nil {
+		remapDbInWhere(stmt.Where, remap)
+		return
+	}
+	if originalDatabase == "" {
+		originalDatabase = remap.starlark.sourceDatabase
+	}
+	// An omitted FROM follows the invocation database. Only mark the
+	// literal as changed if its predicate actually names the SHOW column.
+	target, mapped := lookupRemappedDatabase(remap.databases, originalDatabase, remap.lowerCaseTableNames)
+	if !mapped {
+		remapDbInWhere(stmt.Where, remap)
+		return
+	}
+
+	var references []*tree.UnresolvedName
+	hasSubquery := false
+	heading := plan.ShowTablesColumnName(originalDatabase)
+	scoped := remap
+	scoped.visitExpr = func(expr tree.Expr) {
+		if remap.visitExpr != nil {
+			remap.visitExpr(expr)
+		}
+		switch node := expr.(type) {
+		case *tree.Subquery:
+			hasSubquery = true
+		case *tree.UnresolvedName:
+			if !node.Star && node.NumParts >= 1 && node.NumParts <= 2 && strings.EqualFold(node.ColName(), heading) {
+				references = append(references, node)
+			}
+		}
+	}
+	remapDbInWhere(stmt.Where, scoped)
+	if len(references) == 0 {
+		return
+	}
+	if hasSubquery {
+		// A matching name in a subquery could be local or correlated.
+		remap.fail(moerr.NewNotSupported(remap.ctx, "cannot safely remap a SHOW TABLES column reference in a predicate with a subquery"))
+		return
+	}
+	heading = plan.ShowTablesColumnName(target)
+	for _, ref := range references {
+		ref.CStrParts[0] = tree.NewCStr(heading, remap.lowerCaseTableNames)
+	}
+	remap.starlark.remapped = true
 }
 
 func remapDbInWhere(w *tree.Where, remap remapDbContext) {

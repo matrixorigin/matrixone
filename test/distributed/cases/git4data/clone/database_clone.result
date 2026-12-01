@@ -256,6 +256,13 @@ $$
 rows, err = mo.sql("select q.`db_join_clone_src.t1.c + 1` from (select sample(db_join_clone_src.t1.c + 1, 100 percent) from db_join_clone_src.t1) q")
 out_answer = rows[0][0] if err == None else err
 $$;
+create table db_join_clone_src.show_filter_src(id int);
+create procedure db_join_clone_src.p_show_filter(out answer varchar(256)) language 'starlark'
+$$
+explicit, err1 = mo.sql("show tables from db_join_clone_src where Tables_in_db_join_clone_src like 'show_filter_%'")
+implicit, err2 = mo.sql("show full tables where tbl.`Tables_in_db_join_clone_src` like 'show_filter_%'")
+out_answer = explicit[0][0] + ":" + implicit[0][0] if err1 == None and err2 == None else str(err1) + ":" + str(err2)
+$$;
 create database db_join_clone_dst clone db_join_clone_src;
 call db_join_clone_src.p(@join_source);
 call db_join_clone_dst.p(@join_target);
@@ -324,6 +331,13 @@ call db_join_clone_dst.p_single_sample_heading(@sample_target);
 select @sample_source, @sample_target;
 @sample_source    @sample_target
 4    10
+drop table db_join_clone_dst.show_filter_src;
+create table db_join_clone_dst.show_filter_dst(id int);
+call db_join_clone_src.p_show_filter(@show_filter_source);
+call db_join_clone_dst.p_show_filter(@show_filter_target);
+select @show_filter_source, @show_filter_target;
+@show_filter_source    @show_filter_target
+show_filter_src:show_filter_src    show_filter_dst:show_filter_dst
 drop database db_join_clone_dst;
 drop database db_join_clone_src;
 
