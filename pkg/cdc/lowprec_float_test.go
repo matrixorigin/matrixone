@@ -29,7 +29,7 @@ var lowPrecTypes = []types.T{types.T_bf16, types.T_float16, types.T_float8, type
 // lowPrecVector holds 1.5 and -0.5, exact in every low-precision type, then a NULL.
 func lowPrecVector(t *testing.T, oid types.T, mp *mpool.MPool) *vector.Vector {
 	t.Helper()
-	vec := vector.NewVec(oid.ToType())
+	vec := vector.NewVec(oid.ToType(), mp)
 	for i, v := range []float32{1.5, -0.5, 0} {
 		null := i == 2
 		var err error
@@ -56,7 +56,7 @@ func TestLowPrecisionFloatColumnSQL(t *testing.T) {
 		for r, want := range []string{"1.5", "-0.5"} {
 			row := make([]any, 1)
 			require.NoError(t, extractRowFromVector(ctx, vec, 0, row, r))
-			require.Equal(t, []any{float32(map[int]float32{0: 1.5, 1: -0.5}[r])}, row, oid.String())
+			require.Equal(t, []any{vector.GetAny(vec, r, false)}, row, oid.String())
 			sql, err := convertColIntoSql(ctx, row[0], vec.GetType(), nil)
 			require.NoError(t, err)
 			require.Equal(t, want, string(sql), oid.String())

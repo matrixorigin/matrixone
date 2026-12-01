@@ -99,6 +99,19 @@ func TestInsertRowAliasSQLContracts(t *testing.T) {
 		exec("create table no_key(a int,b int)")
 		exec("insert into no_key values(1,2) as n on duplicate key update b=n.b+1")
 		scalar("select concat(a,',',b) from no_key", "1,2")
+		exec("create table no_key_ignore(a int,b int check(b>0))")
+		reject("insert ignore into no_key_ignore values(1,10) as n on duplicate key update b=(select n.b)")
+		scalar("select count(*) from no_key_ignore", "0")
+		exec("insert ignore into no_key_ignore values(1,10),(2,-1),(3,30) as n(X,Y) on duplicate key update b=n.y+1")
+		scalar("select group_concat(concat(a,',',b) order by a) from no_key_ignore", "1,10,3,30")
+		exec("create table checked(id int primary key,b int check(b>0))")
+		exec("create table checked_unique(id int primary key,u int unique,b int check(b>0))")
+		exec("insert into checked values(1,10)")
+		exec("insert into checked_unique values(1,20,10)")
+		exec("insert ignore into checked(b,id) values(4,1),(-1,1) as n(X,K) on duplicate key update id=n.k,b=checked.b+n.x")
+		scalar("select concat(id,',',b) from checked", "1,14")
+		exec("insert ignore into checked_unique(b,u,id) values(4,20,2),(-1,20,3) as n(X,U,K) on duplicate key update b=checked_unique.b+n.x")
+		scalar("select concat(id,',',u,',',b) from checked_unique", "1,20,14")
 		exec("create table visible_name(id int primary key,__mo_fake_pk_col int auto_increment,a int)")
 		exec("insert into visible_name(id,a) values(1,5)")
 		exec("insert into visible_name(id,__mo_fake_pk_col,a) values(1,default,6) as n on duplicate key update a=n.__mo_fake_pk_col")
@@ -112,9 +125,13 @@ func TestInsertRowAliasSQLContracts(t *testing.T) {
 		exec("create function alias_lookup() returns int language sql as 'select y from udf_source'")
 		exec("create function alias_nested_lookup() returns int language sql as 'alias_lookup()'")
 		exec("create function alias_constant() returns int language sql as '1+1'")
-		for _, target := range []string{"keyed(id,a,b) values(1,99,88)", "no_key(a,b) values(3,4)"} {
+		for _, insert := range []string{
+			"insert into keyed(id,a,b) values(1,99,88)",
+			"insert into no_key(a,b) values(3,4)",
+			"insert ignore into no_key(a,b) values(3,4)",
+		} {
 			for _, rhs := range []string{"(select y from udf_source)", "alias_lookup()", "alias_nested_lookup()"} {
-				reject("insert into " + target + " as n on duplicate key update b=" + rhs)
+				reject(insert + " as n on duplicate key update b=" + rhs)
 				scalar("select concat(a,',',b) from keyed", "13,14")
 				scalar("select count(*) from no_key", "1")
 			}

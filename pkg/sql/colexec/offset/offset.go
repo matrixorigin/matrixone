@@ -93,15 +93,15 @@ func (offset *Offset) Call(proc *process.Process) (vm.CallResult, error) {
 			offset.ctr.buf.CleanOnlyData()
 		}
 		if offset.ctr.seen+uint64(length) > offset.ctr.offset {
-			sels := newSels(int64(offset.ctr.offset-offset.ctr.seen), int64(length)-int64(offset.ctr.offset-offset.ctr.seen), proc)
-			offset.ctr.buf, err = offset.ctr.buf.AppendWithCopy(proc.Ctx, proc.GetMPool(), input.Batch)
-			if err != nil {
-				vector.PutSels(sels)
-				return vm.CancelResult, err
+			// The rows past the offset are a contiguous tail: copy that window.
+			if offset.ctr.buf == nil {
+				offset.ctr.buf = batch.NewWithSize(len(input.Batch.Vecs))
+				for i, vec := range input.Batch.Vecs {
+					offset.ctr.buf.Vecs[i] = vector.NewVec(*vec.GetType(), proc.Mp())
+				}
 			}
-			err = offset.ctr.buf.Shrink(sels, false, proc.Mp())
-			vector.PutSels(sels)
-			if err != nil {
+			start := int(offset.ctr.offset - offset.ctr.seen)
+			if err = offset.ctr.buf.UnionWindow(input.Batch, start, length-start, proc.Mp()); err != nil {
 				return vm.CancelResult, err
 			}
 			offset.ctr.seen += uint64(length)
@@ -110,12 +110,4 @@ func (offset *Offset) Call(proc *process.Process) (vm.CallResult, error) {
 		}
 		offset.ctr.seen += uint64(length)
 	}
-}
-
-func newSels(start, count int64, proc *process.Process) []int64 {
-	sels := vector.GetSels()
-	for i := int64(0); i < count; i++ {
-		sels = append(sels, start+i)
-	}
-	return sels[:count]
 }

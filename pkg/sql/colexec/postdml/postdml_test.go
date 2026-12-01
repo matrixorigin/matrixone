@@ -60,8 +60,8 @@ func TestFullText(t *testing.T) {
 	eng.EXPECT().Database(gomock.Any(), gomock.Any(), gomock.Any()).Return(database, nil).AnyTimes()
 
 	relation := mock_frontend.NewMockRelation(ctrl)
-	relation.EXPECT().Write(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-	relation.EXPECT().Delete(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	relation.EXPECT().Write(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	relation.EXPECT().Delete(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 
 	database.EXPECT().Relation(gomock.Any(), gomock.Any(), gomock.Any()).Return(relation, nil).AnyTimes()
 
@@ -124,6 +124,7 @@ func TestFullText(t *testing.T) {
 		require.Equal(t, quoteExpectedFulltextColumns(s), rs)
 	}
 	arg.Free(proc, false, nil)
+	colexec.FreeMockChildren(&arg)
 
 	arg.Release()
 	proc.Free()
@@ -223,7 +224,7 @@ func TestAuditFullTextStringKeyPreservesQuotedLiteral(t *testing.T) {
 				ctr: container{},
 			}
 
-			bat := batch.New([]string{"pk"})
+			bat := batch.NewWithSize(1)
 			bat.Vecs[0] = testutil.MakeVarcharVector([]string{tc.pk}, nil, proc.Mp())
 			bat.SetRowCount(1)
 
@@ -248,6 +249,7 @@ func TestAuditFullTextStringKeyPreservesQuotedLiteral(t *testing.T) {
 			require.Equal(t, tc.wantInsertLiterals, scanPostDmlStringLiterals(t, insertSQL, tc.sqlMode))
 
 			arg.Free(proc, false, nil)
+			colexec.FreeMockChildren(&arg)
 			arg.Release()
 			proc.Free()
 			require.Equal(t, int64(0), proc.GetMPool().CurrNB())
@@ -278,6 +280,7 @@ func scanPostDmlStringLiterals(t *testing.T, sql, sqlMode string) []string {
 }
 
 func resetChildren(arg *PostDml, m *mpool.MPool) {
+	colexec.FreeMockChildren(arg)
 	op := colexec.NewMockOperator()
 	bat := colexec.MakeMockBatchsWithRowID(m)
 	op.WithBatchs([]*batch.Batch{bat})
@@ -288,30 +291,30 @@ func resetChildren(arg *PostDml, m *mpool.MPool) {
 func TestGetAny(t *testing.T) {
 	{ // test const vector
 		mp := mpool.MustNewZero()
-		v := vector.NewVec(types.T_int8.ToType())
+		v := vector.NewVec(types.T_int8.ToType(), mp)
 		err := vector.AppendFixed(v, int8(0), false, mp)
 		require.NoError(t, err)
-		s, err := GetAnyAsString(v, 0)
+		s, err := GetAnyAsString(v, 0, time.UTC)
 		require.NoError(t, err)
 		v.Free(mp)
 		require.Equal(t, "0", s)
 	}
 	{ // test const vector
 		mp := mpool.MustNewZero()
-		w := vector.NewVec(types.T_varchar.ToType())
+		w := vector.NewVec(types.T_varchar.ToType(), mp)
 		err := vector.AppendBytes(w, []byte("x"), false, mp)
 		require.NoError(t, err)
-		s, err := GetAnyAsString(w, 0)
+		s, err := GetAnyAsString(w, 0, time.UTC)
 		require.NoError(t, err)
 		w.Free(mp)
 		require.Equal(t, "x", s)
 	}
 	{ // bool
 		mp := mpool.MustNewZero()
-		w := vector.NewVec(types.T_bool.ToType())
+		w := vector.NewVec(types.T_bool.ToType(), mp)
 		err := vector.AppendFixedList(w, []bool{true, false, true, false}, nil, mp)
 		require.NoError(t, err)
-		s, err := GetAnyAsString(w, 0)
+		s, err := GetAnyAsString(w, 0, time.UTC)
 		require.NoError(t, err)
 		require.Equal(t, "true", s)
 
@@ -320,11 +323,11 @@ func TestGetAny(t *testing.T) {
 	}
 	{ // int8
 		mp := mpool.MustNewZero()
-		w := vector.NewVec(types.T_int8.ToType())
+		w := vector.NewVec(types.T_int8.ToType(), mp)
 		err := vector.AppendFixedList(w, []int8{1, 2, 3, 4}, nil, mp)
 		require.NoError(t, err)
 
-		s, err := GetAnyAsString(w, 0)
+		s, err := GetAnyAsString(w, 0, time.UTC)
 		require.NoError(t, err)
 		require.Equal(t, "1", s)
 
@@ -333,11 +336,11 @@ func TestGetAny(t *testing.T) {
 	}
 	{ // int16
 		mp := mpool.MustNewZero()
-		w := vector.NewVec(types.T_int16.ToType())
+		w := vector.NewVec(types.T_int16.ToType(), mp)
 		err := vector.AppendFixedList(w, []int16{1, 2, 3, 4}, nil, mp)
 		require.NoError(t, err)
 
-		s, err := GetAnyAsString(w, 0)
+		s, err := GetAnyAsString(w, 0, time.UTC)
 		require.NoError(t, err)
 		require.Equal(t, "1", s)
 
@@ -346,11 +349,11 @@ func TestGetAny(t *testing.T) {
 	}
 	{ // int32
 		mp := mpool.MustNewZero()
-		w := vector.NewVec(types.T_int32.ToType())
+		w := vector.NewVec(types.T_int32.ToType(), mp)
 		err := vector.AppendFixedList(w, []int32{1, 2, 3, 4}, nil, mp)
 		require.NoError(t, err)
 
-		s, err := GetAnyAsString(w, 0)
+		s, err := GetAnyAsString(w, 0, time.UTC)
 		require.NoError(t, err)
 		require.Equal(t, "1", s)
 
@@ -359,11 +362,11 @@ func TestGetAny(t *testing.T) {
 	}
 	{ // int64
 		mp := mpool.MustNewZero()
-		w := vector.NewVec(types.T_int64.ToType())
+		w := vector.NewVec(types.T_int64.ToType(), mp)
 		err := vector.AppendFixedList(w, []int64{1, 2, 3, 4}, nil, mp)
 		require.NoError(t, err)
 
-		s, err := GetAnyAsString(w, 0)
+		s, err := GetAnyAsString(w, 0, time.UTC)
 		require.NoError(t, err)
 		require.Equal(t, "1", s)
 
@@ -372,11 +375,11 @@ func TestGetAny(t *testing.T) {
 	}
 	{ // uint8
 		mp := mpool.MustNewZero()
-		w := vector.NewVec(types.T_uint8.ToType())
+		w := vector.NewVec(types.T_uint8.ToType(), mp)
 		err := vector.AppendFixedList(w, []uint8{1, 2, 3, 4}, nil, mp)
 		require.NoError(t, err)
 
-		s, err := GetAnyAsString(w, 0)
+		s, err := GetAnyAsString(w, 0, time.UTC)
 		require.NoError(t, err)
 		require.Equal(t, "1", s)
 
@@ -385,11 +388,11 @@ func TestGetAny(t *testing.T) {
 	}
 	{ // int16
 		mp := mpool.MustNewZero()
-		w := vector.NewVec(types.T_uint16.ToType())
+		w := vector.NewVec(types.T_uint16.ToType(), mp)
 		err := vector.AppendFixedList(w, []uint16{1, 2, 3, 4}, nil, mp)
 		require.NoError(t, err)
 
-		s, err := GetAnyAsString(w, 0)
+		s, err := GetAnyAsString(w, 0, time.UTC)
 		require.NoError(t, err)
 		require.Equal(t, "1", s)
 
@@ -398,11 +401,11 @@ func TestGetAny(t *testing.T) {
 	}
 	{ // int32
 		mp := mpool.MustNewZero()
-		w := vector.NewVec(types.T_uint32.ToType())
+		w := vector.NewVec(types.T_uint32.ToType(), mp)
 		err := vector.AppendFixedList(w, []uint32{1, 2, 3, 4}, nil, mp)
 		require.NoError(t, err)
 
-		s, err := GetAnyAsString(w, 0)
+		s, err := GetAnyAsString(w, 0, time.UTC)
 		require.NoError(t, err)
 		require.Equal(t, "1", s)
 
@@ -411,11 +414,11 @@ func TestGetAny(t *testing.T) {
 	}
 	{ // int64
 		mp := mpool.MustNewZero()
-		w := vector.NewVec(types.T_uint64.ToType())
+		w := vector.NewVec(types.T_uint64.ToType(), mp)
 		err := vector.AppendFixedList(w, []uint64{1, 2, 3, 4}, nil, mp)
 		require.NoError(t, err)
 
-		s, err := GetAnyAsString(w, 0)
+		s, err := GetAnyAsString(w, 0, time.UTC)
 		require.NoError(t, err)
 		require.Equal(t, "1", s)
 
@@ -424,11 +427,11 @@ func TestGetAny(t *testing.T) {
 	}
 	{ // text
 		mp := mpool.MustNewZero()
-		v := vector.NewVec(types.T_text.ToType())
+		v := vector.NewVec(types.T_text.ToType(), mp)
 		err := vector.AppendBytesList(v, [][]byte{[]byte("1"), []byte("2"), []byte("3"), []byte("4")}, nil, mp)
 		require.NoError(t, err)
 
-		s, err := GetAnyAsString(v, 0)
+		s, err := GetAnyAsString(v, 0, time.UTC)
 		require.NoError(t, err)
 		require.Equal(t, "1", s)
 
@@ -437,10 +440,10 @@ func TestGetAny(t *testing.T) {
 	}
 	{ // time
 		mp := mpool.MustNewZero()
-		v := vector.NewVec(types.T_time.ToType())
+		v := vector.NewVec(types.T_time.ToType(), mp)
 		err := vector.AppendFixedList(v, []types.Time{12 * 3600 * 1000 * 1000, 2, 3, 4}, nil, mp)
 		require.NoError(t, err)
-		s, err := GetAnyAsString(v, 0)
+		s, err := GetAnyAsString(v, 0, time.UTC)
 		require.NoError(t, err)
 		require.Equal(t, "12:00:00", s)
 		v.Free(mp)
@@ -448,12 +451,12 @@ func TestGetAny(t *testing.T) {
 	}
 	{ // timestamp
 		mp := mpool.MustNewZero()
-		v := vector.NewVec(types.T_timestamp.ToType())
+		v := vector.NewVec(types.T_timestamp.ToType(), mp)
 		err := vector.AppendFixedList(v, []types.Timestamp{10000000, 2, 3, 4}, nil, mp)
 		require.NoError(t, err)
-		s, err := GetAnyAsString(v, 0)
+		s, err := GetAnyAsString(v, 0, time.UTC)
 		require.NoError(t, err)
-		require.Equal(t, "0001-01-01 00:00:10.000000 UTC", s)
+		require.Equal(t, "0001-01-01 00:00:10", s)
 		v.Free(mp)
 		require.Equal(t, int64(0), mp.CurrNB())
 	}
@@ -461,10 +464,10 @@ func TestGetAny(t *testing.T) {
 		mp := mpool.MustNewZero()
 		typ := types.T_decimal64.ToType()
 		typ.Scale = 2
-		v := vector.NewVec(typ)
+		v := vector.NewVec(typ, mp)
 		err := vector.AppendFixedList(v, []types.Decimal64{1234, 2000}, nil, mp)
 		require.NoError(t, err)
-		s, err := GetAnyAsString(v, 0)
+		s, err := GetAnyAsString(v, 0, time.UTC)
 		require.NoError(t, err)
 		require.Equal(t, "12.34", s)
 		v.Free(mp)
@@ -474,10 +477,10 @@ func TestGetAny(t *testing.T) {
 		mp := mpool.MustNewZero()
 		typ := types.T_decimal128.ToType()
 		typ.Scale = 2
-		v := vector.NewVec(typ)
+		v := vector.NewVec(typ, mp)
 		err := vector.AppendFixedList(v, []types.Decimal128{{B0_63: 1234, B64_127: 0}, {B0_63: 2345, B64_127: 0}}, nil, mp)
 		require.NoError(t, err)
-		s, err := GetAnyAsString(v, 0)
+		s, err := GetAnyAsString(v, 0, time.UTC)
 		require.NoError(t, err)
 		require.Equal(t, "12.34", s)
 		v.Free(mp)
@@ -486,10 +489,10 @@ func TestGetAny(t *testing.T) {
 	{ // uuid
 		mp := mpool.MustNewZero()
 		vs := make([]types.Uuid, 4)
-		v := vector.NewVec(types.T_uuid.ToType())
+		v := vector.NewVec(types.T_uuid.ToType(), mp)
 		err := vector.AppendFixedList(v, vs, nil, mp)
 		require.NoError(t, err)
-		s, err := GetAnyAsString(v, 0)
+		s, err := GetAnyAsString(v, 0, time.UTC)
 		require.NoError(t, err)
 		require.Equal(t, "00000000-0000-0000-0000-000000000000", s)
 		v.Free(mp)
@@ -498,10 +501,10 @@ func TestGetAny(t *testing.T) {
 	{ // ts
 		mp := mpool.MustNewZero()
 		vs := make([]types.TS, 4)
-		v := vector.NewVec(types.T_TS.ToType())
+		v := vector.NewVec(types.T_TS.ToType(), mp)
 		err := vector.AppendFixedList(v, vs, nil, mp)
 		require.NoError(t, err)
-		s, err := GetAnyAsString(v, 0)
+		s, err := GetAnyAsString(v, 0, time.UTC)
 		require.NoError(t, err)
 		require.Equal(t, "0-0", s)
 		v.Free(mp)
@@ -510,13 +513,72 @@ func TestGetAny(t *testing.T) {
 	{ // rowid
 		mp := mpool.MustNewZero()
 		vs := make([]types.Rowid, 4)
-		v := vector.NewVec(types.T_Rowid.ToType())
+		v := vector.NewVec(types.T_Rowid.ToType(), mp)
 		err := vector.AppendFixedList(v, vs, nil, mp)
 		require.NoError(t, err)
-		s, err := GetAnyAsString(v, 0)
+		s, err := GetAnyAsString(v, 0, time.UTC)
 		require.NoError(t, err)
 		require.Equal(t, "00000000-0000-0000-0000-000000000000-0-0-0", s)
 		v.Free(mp)
 		require.Equal(t, int64(0), mp.CurrNB())
+	}
+}
+
+// TestPostDmlTimestampKeyUsesSessionTimeZone checks that a TIMESTAMP primary
+// key in the generated fulltext SQL names the same instant when the session
+// that runs that SQL casts it back with its own time zone.
+func TestPostDmlTimestampKeyUsesSessionTimeZone(t *testing.T) {
+	for _, zone := range []string{"UTC", "Asia/Shanghai", "America/New_York"} {
+		t.Run(zone, func(t *testing.T) {
+			loc, err := time.LoadLocation(zone)
+			require.NoError(t, err)
+			proc := testutil.NewProc(t)
+			proc.Ctx = context.TODO()
+			proc.GetSessionInfo().TimeZone = loc
+
+			want, err := types.ParseTimestamp(time.UTC, "2024-03-10 06:30:00", 0)
+			require.NoError(t, err)
+
+			arg := PostDml{
+				PostDmlCtx: &PostDmlCtx{
+					Ref:            &plan.ObjectRef{SchemaName: "d", ObjName: "t"},
+					PrimaryKeyIdx:  0,
+					PrimaryKeyName: "pk",
+					IsDelete:       true,
+					FullText: &PostDmlFullTextCtx{
+						SourceTableName: "t",
+						IndexTableName:  "idx",
+						Parts:           []string{"body"},
+					},
+				},
+				ctr: container{},
+			}
+			bat := batch.NewWithSize(1)
+			bat.Vecs[0] = vector.NewVec(types.T_timestamp.ToType(), proc.Mp())
+			require.NoError(t, vector.AppendFixed(bat.Vecs[0], want, false, proc.Mp()))
+			bat.SetRowCount(1)
+			op := colexec.NewMockOperator()
+			op.WithBatchs([]*batch.Batch{bat})
+			arg.Children = nil
+			arg.AppendChild(op)
+
+			require.NoError(t, arg.Prepare(proc))
+			_, err = vm.Exec(&arg, proc)
+			require.NoError(t, err)
+
+			deleteSQL, ok := proc.Base.PostDmlSqlList.Get(0)
+			require.True(t, ok)
+			literals := scanPostDmlStringLiterals(t, deleteSQL, "")
+			require.Len(t, literals, 1)
+			got, err := types.ParseTimestamp(loc, literals[0], 0)
+			require.NoError(t, err)
+			require.Equal(t, want, got, "literal %q", literals[0])
+
+			arg.Free(proc, false, nil)
+			colexec.FreeMockChildren(&arg)
+			arg.Release()
+			proc.Free()
+			require.Equal(t, int64(0), proc.GetMPool().CurrNB())
+		})
 	}
 }

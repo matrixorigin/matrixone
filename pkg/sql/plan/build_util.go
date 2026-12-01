@@ -135,6 +135,23 @@ func GetFunctionArgTypeStrFromAst(arg tree.FunctionArg) (string, error) {
 	return GetFunctionTypeStrFromAst(argDecl.Type)
 }
 
+// GetFunctionTypeFromAst retains the full type attributes needed by external
+// routine ABIs. GetFunctionTypeStrFromAst intentionally returns only the
+// logical catalog name for legacy UDF overload identity.
+func GetFunctionTypeFromAst(typRef tree.ResolvableTypeReference) (types.Type, error) {
+	typ, err := getTypeFromAst(moerr.Context(), typRef)
+	if err != nil {
+		return types.Type{}, err
+	}
+	// The external routine descriptor has no numeric-attribute channel. Reject
+	// attributed DECIMAL declarations before narrowing to types.Type, whose
+	// native layout deliberately does not carry these plan-side flags.
+	if typ.NumericAttributes != 0 {
+		return types.Type{}, moerr.NewNotSupportedNoCtx("Python UDF does not support attributed DECIMAL declarations")
+	}
+	return types.NewWithCharset(types.T(typ.Id), typ.Width, typ.Scale, uint8(typ.Charset)), nil
+}
+
 func GetFunctionTypeStrFromAst(typRef tree.ResolvableTypeReference) (string, error) {
 	typ, err := getTypeFromAst(moerr.Context(), typRef)
 	if err != nil {
@@ -177,6 +194,24 @@ func getTypeFromAst(ctx context.Context, typ tree.ResolvableTypeReference) (plan
 	return ret, nil
 }
 
+// rawEnumDomainKey marks a replayed ENUM declaration whose labels must be kept
+// exactly as stored rather than normalized as a new declaration.
+type rawEnumDomainKey struct{}
+
+// replayedEnumDomainUnchanged reports whether column re-declares, during
+// persisted DDL replay, the exact ENUM domain its source column already stores.
+func replayedEnumDomainUnchanged(column *tree.ColumnTableDef, astType *tree.T, replay *persistedDDLReplay) bool {
+	if replay == nil || astType == nil ||
+		defines.MysqlType(astType.InternalType.Oid) != defines.MYSQL_TYPE_ENUM {
+		return false
+	}
+	preserved := replay.columns[strings.ToLower(column.Name.ColName())]
+	if preserved == nil || preserved.columnType.Id != int32(types.T_enum) {
+		return false
+	}
+	return preserved.columnType.Enumvalues == strings.Join(astType.InternalType.EnumValues, ",")
+}
+
 // getColumnTypeFromAst resolves a DDL declaration before applying its charset's
 // byte budget. Expression and CAST types deliberately keep their wider domain.
 func getColumnTypeFromAst(
@@ -197,7 +232,15 @@ func getColumnTypeFromAst(
 		bounded.InternalType.DisplayWith = types.MaxVarcharLen
 		parseType = &bounded
 	}
-	typ, err := getTypeFromAst(ctx, parseType)
+	typCtx := ctx
+	if replayedEnumDomainUnchanged(column, astType, replay) {
+		// LIKE/CLONE/COPY replay of an existing column renders its stored labels
+		// verbatim. Keep that authoritative domain and its ordinals instead of
+		// applying the CREATE-time trimming, which can reject or renumber
+		// definitions stored before trimming existed (e.g. ENUM(' ','red','')).
+		typCtx = context.WithValue(ctx, rawEnumDomainKey{}, true)
+	}
+	typ, err := getTypeFromAst(typCtx, parseType)
 	if err != nil {
 		return plan.Type{}, err
 	}
@@ -479,7 +522,14 @@ func getTypeFromAstWithoutCharset(ctx context.Context, typ tree.ResolvableTypeRe
 				return plan.Type{}, moerr.NewNYI(ctx, "enum type length err")
 			}
 
-			return plan.Type{Id: int32(types.T_enum), Enumvalues: strings.Join(n.InternalType.EnumValues, ",")}, nil
+			if raw, _ := ctx.Value(rawEnumDomainKey{}).(bool); raw {
+				return plan.Type{Id: int32(types.T_enum), Enumvalues: strings.Join(n.InternalType.EnumValues, ",")}, nil
+			}
+			enumValues, err := types.NormalizeEnumValues(ctx, n.InternalType.EnumValues)
+			if err != nil {
+				return plan.Type{}, err
+			}
+			return plan.Type{Id: int32(types.T_enum), Enumvalues: strings.Join(enumValues, ",")}, nil
 		case defines.MYSQL_TYPE_SET:
 			setValues, err := types.EncodeSetValues(n.InternalType.EnumValues)
 			if err != nil {
@@ -1206,7 +1256,7 @@ func buildDefaultExprWithColumnsForceDomain(
 	}
 
 	// try to calculate default value, return err if fails
-	newExpr, err := ConstantFold(batch.EmptyForConstFoldBatch, DeepCopyExpr(defaultExpr), proc, false, true)
+	newExpr, err := foldBoundConstant(bindCtx, DeepCopyExpr(defaultExpr), proc)
 	// cast_assign remains an executable expression because its behavior depends
 	// on sql_mode, so function.IsConstant rejects the outer function. Validate when
 	// its source value is constant, without eagerly evaluating volatile defaults.
@@ -1218,6 +1268,7 @@ func buildDefaultExprWithColumnsForceDomain(
 	}
 	if constantMediumIntDefault {
 		cast := newExpr.GetF()
+		proc := processForBoundExpr(bindCtx, cast.Args[0], proc)
 		strictExpr, strictErr := forceAssignmentCastExprWithName(
 			bindCtx, cast.Args[0], typ, "cast_strict")
 		if strictErr != nil {
@@ -1463,9 +1514,37 @@ func buildGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ p
 	}
 
 	binder := NewGeneratedColBinder(bindCtx, colNames, colTypes)
+	if !tableDumpEnumSetOrdinalBinding(bindCtx) {
+		binder.enableDisplayMySQLSpecialTypes()
+	}
 	planExpr, err := binder.bindPersistedExpr(genAttr.Expr, 0, false)
 	if err != nil {
 		return nil, err
+	}
+	// Explicit Boolean casts evaluate ENUM/SET storage truth in both session
+	// modes, never the displayed label text; only the opt-in path synthesizes
+	// the wrappers this recovery recognizes, so a raw-era table-dump binding and
+	// every no-opt-in binder pass through unchanged.
+	if binder.displayMySQLSpecialTypes {
+		var walkErr error
+		planExpr, walkErr = restoreRawStorageUnderBooleanCast(bindCtx, planExpr)
+		if walkErr != nil {
+			return nil, walkErr
+		}
+	}
+	// A bare ENUM/SET reference feeding a storage-coercion target keeps the
+	// raw stored reference: INT/numeric targets consume the ordinal or
+	// bitmap, and BOOL keeps the mode-gated storage-truth contract,
+	// preserving the established DDL admission and target coercion. An
+	// ENUM/SET target with exactly the source's declaration keeps the raw
+	// stored reference too, so the bitmap passes through unmodified; string
+	// targets and differing ENUM/SET declarations keep the displayed label
+	// semantics of this repair.
+	if !types.T(typ.Id).IsMySQLString() && !isEnumOrSetPlanType(&typ) ||
+		bareEnumSetSourceSharesDeclaration(genAttr.Expr, typ, colNames, colTypes) {
+		if raw, unwrapped := bareColumnDisplayRootToStorageRef(genAttr.Expr, planExpr, colNames, colTypes); unwrapped {
+			planExpr = raw
+		}
 	}
 	if err = preservePersistedFormatCompatibility(bindCtx, planExpr); err != nil {
 		return nil, err
@@ -1474,8 +1553,10 @@ func buildGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ p
 		return nil, err
 	}
 
-	// Validate: generated column expression cannot contain non-deterministic functions
-	if err := checkExprForVolatileFunc(bindCtx, planExpr); err != nil {
+	// Validate: generated column expression cannot contain non-deterministic functions.
+	// Binding injected the ENUM/SET display wrappers, so this path accepts exactly
+	// those while still rejecting every other volatile function.
+	if err := checkExprForVolatileFuncWithDisplayConversions(bindCtx, planExpr, true); err != nil {
 		return nil, err
 	}
 	if err := checkGeneratedExprReferences(bindCtx, planExpr, colNameOrigin, existingCols, make(map[int32]bool)); err != nil {
@@ -1706,6 +1787,7 @@ func validateUnsignedDecimalStrictConstantDefault(ctx context.Context, proc *pro
 	if err != nil {
 		return err
 	}
+	proc = processForBoundExpr(ctx, strictExpr, proc)
 	executor, err := colexec.NewExpressionExecutor(proc, strictExpr)
 	if err != nil {
 		return err
@@ -1768,24 +1850,41 @@ func checkGeneratedExprReferences(ctx context.Context, expr *plan.Expr, currentC
 // if any function call is volatile or real-time related, which is not allowed
 // in generated column expressions.
 func checkExprForVolatileFunc(ctx context.Context, expr *plan.Expr) error {
+	return checkExprForVolatileFuncWithDisplayConversions(ctx, expr, false)
+}
+
+// checkExprForVolatileFuncWithDisplayConversions applies the same determinism
+// gate as checkExprForVolatileFunc. CHECK constraints and generated columns
+// pass allowInjectedDisplay because binding wraps each ENUM/SET column
+// reference with the deterministic display conversion
+// cast_index_to_value / cast_index_to_set_value; exactly the wrapper shape
+// binding itself synthesizes - the conversion carrying the column's own
+// member declaration over one raw stored reference - passes while its
+// arguments still recurse. Explicitly authored conversions keep the exact
+// legacy rejection here as everywhere else, including the reverse member-list
+// converters, and callers that do not opt in (functional index validation)
+// keep the default rejection and diagnostics.
+func checkExprForVolatileFuncWithDisplayConversions(ctx context.Context, expr *plan.Expr, allowInjectedDisplay bool) error {
 	if expr == nil {
 		return nil
 	}
 	switch e := expr.Expr.(type) {
 	case *plan.Expr_F:
-		ov, exists := function.GetFunctionByIdWithoutError(e.F.Func.Obj)
-		if exists && (ov.IsVolatile() || ov.IsRealTimeRelated()) {
-			return moerr.NewInvalidInputf(ctx,
-				"expression of generated column cannot refer to a non-deterministic function '%s'", e.F.Func.ObjName)
+		if _, injected := binderInjectedMySQLSpecialTypeDisplayRef(expr); !(allowInjectedDisplay && injected) {
+			ov, exists := function.GetFunctionByIdWithoutError(e.F.Func.Obj)
+			if exists && (ov.IsVolatile() || ov.IsRealTimeRelated()) {
+				return moerr.NewInvalidInputf(ctx,
+					"expression of generated column cannot refer to a non-deterministic function '%s'", e.F.Func.ObjName)
+			}
 		}
 		for _, arg := range e.F.Args {
-			if err := checkExprForVolatileFunc(ctx, arg); err != nil {
+			if err := checkExprForVolatileFuncWithDisplayConversions(ctx, arg, allowInjectedDisplay); err != nil {
 				return err
 			}
 		}
 	case *plan.Expr_List:
 		for _, item := range e.List.List {
-			if err := checkExprForVolatileFunc(ctx, item); err != nil {
+			if err := checkExprForVolatileFuncWithDisplayConversions(ctx, item, allowInjectedDisplay); err != nil {
 				return err
 			}
 		}

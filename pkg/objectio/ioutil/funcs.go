@@ -21,12 +21,13 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 func ListTSRangeFiles(
@@ -182,13 +183,17 @@ func GetTombstonesByBlockId(
 	return
 }
 
+// FindTombstonesOfObject returns the positions in tombstoneObjects that may
+// hold tombstones of objectId, as a bitmap allocated from mp that the caller
+// frees.
 func FindTombstonesOfObject(
 	ctx context.Context,
 	objectId *objectio.ObjectId,
 	tombstoneObjects []objectio.ObjectStats,
 	fs fileservice.FileService,
+	mp *mpool.MPool,
 ) (sels bitmap.Bitmap, err error) {
-	return findTombstoneOfXXX(ctx, objectId[:], tombstoneObjects, fs)
+	return findTombstoneOfXXX(ctx, objectId[:], tombstoneObjects, fs, mp)
 }
 
 func findTombstoneOfXXX(
@@ -196,8 +201,16 @@ func findTombstoneOfXXX(
 	pattern []byte,
 	tombstoneObjects []objectio.ObjectStats,
 	fs fileservice.FileService,
+	mp *mpool.MPool,
 ) (sels bitmap.Bitmap, err error) {
-	sels.InitWithSize(int64(len(tombstoneObjects)))
+	if err = sels.InitWithSize(int64(len(tombstoneObjects)), mp); err != nil {
+		return
+	}
+	defer func() {
+		if err != nil {
+			sels.Free()
+		}
+	}()
 	var curr int
 	getTombstoneFile := func() (*objectio.ObjectStats, error) {
 		if curr >= len(tombstoneObjects) {
@@ -288,16 +301,21 @@ func CoarseFilterTombstoneObject(
 	nextDeletedDataObject func() *objectio.ObjectId,
 	tombstoneObjects []objectio.ObjectStats,
 	fs fileservice.FileService,
+	mp *mpool.MPool,
 ) (filtered []objectio.ObjectStats, err error) {
-	var bm, b bitmap.Bitmap
-	bm.InitWithSize(int64(len(tombstoneObjects)))
+	var bm bitmap.Bitmap
+	if err = bm.InitWithSize(int64(len(tombstoneObjects)), mp); err != nil {
+		return
+	}
+	defer bm.Free()
 	var objid *objectio.ObjectId
 	for objid = nextDeletedDataObject(); objid != nil; objid = nextDeletedDataObject() {
-		b, err = FindTombstonesOfObject(ctx, objid, tombstoneObjects, fs)
+		b, err := FindTombstonesOfObject(ctx, objid, tombstoneObjects, fs, mp)
 		if err != nil {
-			return
+			return nil, err
 		}
 		bm.Or(&b)
+		b.Free()
 	}
 	filtered = make([]objectio.ObjectStats, 0, bm.Count())
 	itr := bm.Iterator()
@@ -322,27 +340,28 @@ func IsRowDeletedByLocation(
 	}
 
 	attrs := objectio.GetTombstoneAttrs(hidden)
-	data := containers.NewVectors(len(attrs))
-	_, release, err := ReadDeletes(ctx, location, fs, createdByCN, data, nil)
+	var data batch.Batch
+	data.InitVectors(len(attrs))
+	_, release, err := ReadDeletes(ctx, location, fs, createdByCN, &data, nil)
 	if err != nil {
 		return
 	}
 	defer release()
-	if data.Rows() == 0 {
+	if data.RowCount() == 0 {
 		return
 	}
-	rowids := vector.MustFixedColNoTypeCheck[types.Rowid](&data[0])
+	rowids := vector.MustFixedColNoTypeCheck[types.Rowid](data.Vecs[0])
 	idx := sort.Search(len(rowids), func(i int) bool {
 		return rowids[i].GE(row)
 	})
 	if createdByCN {
 		deleted = (idx < len(rowids)) && (rowids[idx].EQ(row))
 	} else {
-		tss, err := ValidateTombstoneCommitTSColumn(len(rowids), &data[1])
+		tss, err := ValidateTombstoneCommitTSColumn(len(rowids), data.Vecs[1])
 		if err != nil {
 			return false, err
 		}
-		aborts, err := ValidateTombstoneAbortColumn(len(rowids), &data[2])
+		aborts, err := ValidateTombstoneAbortColumn(len(rowids), data.Vecs[2])
 		if err != nil {
 			return false, err
 		}
@@ -383,22 +402,23 @@ func FillBlockDeleteMask(
 	}
 
 	attrs := objectio.GetTombstoneAttrs(hidden)
-	persistedDeletes := containers.NewVectors(len(attrs))
+	var persistedDeletes batch.Batch
+	persistedDeletes.InitVectors(len(attrs))
 
 	if meta, release, err = ReadDeletes(
-		ctx, location, fs, createdByCN, persistedDeletes, nil,
+		ctx, location, fs, createdByCN, &persistedDeletes, nil,
 	); err != nil {
 		return
 	}
 	defer release()
 
 	if createdByCN {
-		deleteMask = EvalDeleteMaskFromCNCreatedTombstones(blockId, &persistedDeletes[0])
+		deleteMask = EvalDeleteMaskFromCNCreatedTombstones(blockId, persistedDeletes.Vecs[0])
 	} else {
 		deleteMask, err = EvalDeleteMaskFromDNCreatedTombstones(
-			&persistedDeletes[0],
-			&persistedDeletes[1],
-			&persistedDeletes[2],
+			persistedDeletes.Vecs[0],
+			persistedDeletes.Vecs[1],
+			persistedDeletes.Vecs[2],
 			meta.GetBlockMeta(uint32(location.ID())),
 			snapshotTS,
 			blockId,
@@ -414,7 +434,7 @@ func ReadDeletes(
 	deltaLoc objectio.Location,
 	fs fileservice.FileService,
 	isPersistedByCN bool,
-	cacheVectors containers.Vectors,
+	cacheBat *batch.Batch,
 	pkType *types.Type,
 ) (meta objectio.ObjectDataMeta, release func(), err error) {
 
@@ -439,15 +459,15 @@ func ReadDeletes(
 	}
 
 	meta, release, err = LoadTombstoneColumns(
-		ctx, cols, typs, fs, deltaLoc, cacheVectors, nil, fileservice.Policy(0),
+		ctx, cols, typs, fs, deltaLoc, cacheBat, nil, fileservice.Policy(0),
 	)
 	if err != nil || isPersistedByCN {
 		return
 	}
-	if len(cacheVectors) < 3 {
+	if len(cacheBat.Vecs) < 3 {
 		err = moerr.NewInvalidInputNoCtxf(
 			"tombstone column count %d is missing commit-ts or abort metadata",
-			len(cacheVectors),
+			len(cacheBat.Vecs),
 		)
 		if release != nil {
 			release()
@@ -455,23 +475,23 @@ func ReadDeletes(
 		release = nil
 		return
 	}
-	rowCount := cacheVectors[0].Length()
-	commitIdx := len(cacheVectors) - 2
-	if _, err = ValidateTombstoneCommitTSColumn(rowCount, &cacheVectors[commitIdx]); err != nil {
+	rowCount := cacheBat.RowCount()
+	commitIdx := len(cacheBat.Vecs) - 2
+	if _, err = ValidateTombstoneCommitTSColumn(rowCount, cacheBat.Vecs[commitIdx]); err != nil {
 		if physicalCommitTS, ok := resolveLegacyBackupCommitTS(
 			meta.GetBlockMeta(uint32(deltaLoc.ID())),
-			&cacheVectors[commitIdx],
+			cacheBat.Vecs[commitIdx],
 		); ok {
 			release()
 			cols[commitIdx] = physicalCommitTS
 			meta, release, err = LoadTombstoneColumns(
-				ctx, cols, typs, fs, deltaLoc, cacheVectors, nil, fileservice.Policy(0),
+				ctx, cols, typs, fs, deltaLoc, cacheBat, nil, fileservice.Policy(0),
 			)
 			if err != nil {
 				return
 			}
-			rowCount = cacheVectors[0].Length()
-			_, err = ValidateTombstoneCommitTSColumn(rowCount, &cacheVectors[commitIdx])
+			rowCount = cacheBat.RowCount()
+			_, err = ValidateTombstoneCommitTSColumn(rowCount, cacheBat.Vecs[commitIdx])
 		}
 		if err != nil {
 			if release != nil {
@@ -481,7 +501,7 @@ func ReadDeletes(
 			return
 		}
 	}
-	if _, err = ValidateTombstoneAbortColumn(rowCount, &cacheVectors[len(cacheVectors)-1]); err != nil {
+	if _, err = ValidateTombstoneAbortColumn(rowCount, cacheBat.Vecs[len(cacheBat.Vecs)-1]); err != nil {
 		if release != nil {
 			release()
 		}

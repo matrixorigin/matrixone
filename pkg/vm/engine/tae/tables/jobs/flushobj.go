@@ -20,13 +20,14 @@ import (
 	"sync"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
 	"go.uber.org/zap"
@@ -34,7 +35,7 @@ import (
 
 type flushObjTask struct {
 	*tasks.BaseTask
-	data      *containers.Batch
+	data      *batch.BatchWithDeletes
 	meta      *catalog.ObjectEntry
 	fs        fileservice.FileService
 	schemaVer uint32
@@ -44,7 +45,9 @@ type flushObjTask struct {
 	createAt    time.Time
 	partentTask string
 
-	mu sync.Mutex
+	mu      sync.Mutex
+	cancel  context.CancelFunc
+	running sync.WaitGroup
 }
 
 func NewFlushObjTask(
@@ -53,7 +56,7 @@ func NewFlushObjTask(
 	seqnums []uint16,
 	fs fileservice.FileService,
 	meta *catalog.ObjectEntry,
-	data *containers.Batch,
+	data *batch.BatchWithDeletes,
 	parentTask string,
 ) *flushObjTask {
 
@@ -61,10 +64,7 @@ func NewFlushObjTask(
 		// [data rowId, pk, tombstone rowId, commitTS]
 		// remove the `tombstone rowId`
 		seqnums = append(seqnums[:2], seqnums[3:]...)
-		delete(data.Nameidx, data.Attrs[2])
-		data.Attrs = append(data.Attrs[:2], data.Attrs[3:]...)
-
-		data.Vecs[2].Close()
+		vector.ReleaseVector(data.Vecs[2])
 		data.Vecs = append(data.Vecs[:2], data.Vecs[3:]...)
 	}
 
@@ -86,12 +86,17 @@ func (task *flushObjTask) Scope() *common.ID { return task.meta.AsCommonID() }
 func (task *flushObjTask) Execute(ctx context.Context) (err error) {
 	task.mu.Lock()
 	data := task.data
-	task.data = nil
-	task.mu.Unlock()
 	if data == nil {
-		// Parent aborted this task before it started.
+		task.mu.Unlock()
 		return nil
 	}
+	task.data = nil
+	ctx, cancel := context.WithCancel(ctx)
+	task.cancel = cancel
+	task.running.Add(1)
+	task.mu.Unlock()
+	defer task.running.Done()
+	defer cancel()
 	defer func() {
 		if data != nil {
 			data.Close()
@@ -104,7 +109,7 @@ func (task *flushObjTask) Execute(ctx context.Context) (err error) {
 	waitT := time.Since(task.createAt)
 	seg := task.meta.ID().Segment()
 	name := objectio.BuildObjectName(seg, 0)
-	cnBatch := containers.ToCNBatch(data)
+	cnBatch := data.AsBatch()
 	arena := objectio.GetArena(objectio.ArenaSmall)
 	defer func() {
 		arena.Reset()
@@ -141,6 +146,9 @@ func (task *flushObjTask) Execute(ctx context.Context) (err error) {
 		}
 	}
 
+	if err = ctx.Err(); err != nil {
+		return err
+	}
 	dataRows := cnBatch.RowCount()
 	inst := time.Now()
 	_, err = writer.WriteBatch(cnBatch)
@@ -151,6 +159,9 @@ func (task *flushObjTask) Execute(ctx context.Context) (err error) {
 	data = nil
 	copyT := time.Since(inst)
 	inst = time.Now()
+	if err = ctx.Err(); err != nil {
+		return err
+	}
 	_, _, err = writer.Sync(ctx)
 	if err != nil {
 		return err
@@ -178,7 +189,11 @@ func (task *flushObjTask) release() {
 	task.mu.Lock()
 	data := task.data
 	task.data = nil
+	cancel := task.cancel
 	task.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	if data != nil {
 		// Only pending data can be released here; running tasks own their data.
 		data.Close()

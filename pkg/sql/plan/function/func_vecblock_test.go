@@ -120,7 +120,7 @@ func vecBlockProc(t *testing.T) *process.Process {
 
 // vecBlockVector is an empty vector of typ, freed when the test ends.
 func vecBlockVector(t *testing.T, proc *process.Process, typ types.Type) *vector.Vector {
-	vec := vector.NewVec(typ)
+	vec := vector.NewVec(typ, proc.Mp())
 	t.Cleanup(func() { vec.Free(proc.Mp()) })
 	return vec
 }
@@ -162,7 +162,7 @@ func runVecBlockFn(t *testing.T, proc *process.Process, op executeLogicOfOverloa
 	result := vector.NewFunctionResultWrapper(rt, proc.Mp())
 	t.Cleanup(result.Free)
 	require.NoError(t, result.PreExtendAndReset(args[0].Length()))
-	err := op(args, result, proc, args[0].Length(), nil)
+	err := op(args, result, proc, args[0].Length())
 	return result.GetResultVector(), err
 }
 

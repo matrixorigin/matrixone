@@ -53,8 +53,8 @@ func TestTableScanResetRetainsFilterExecutor(t *testing.T) {
 	arg.ctr.allFilterExecutors[0] = executor
 	for i := range 2 {
 		func() {
-			input, _ := orLikeScanBatch(t, proc, 2, "pattern", false)
-			defer input.Clean(proc.Mp())
+			input, _ := orLikeScanBatch(t, arg.mp(proc), 2, "pattern", false)
+			defer input.Clean(arg.mp(proc))
 			orLikeScanEval(t, proc, arg, input, false, []int64{0})
 		}()
 		arg.Reset(proc, false, nil)
@@ -65,4 +65,34 @@ func TestTableScanResetRetainsFilterExecutor(t *testing.T) {
 	}
 	arg.Free(proc, false, nil)
 	require.Equal(t, 1, executor.frees, "final cleanup must free the retained executor")
+}
+
+// A reused scan runs once per execution of a cached prepared statement: the
+// filter's selection bitmaps keep their words across Reset instead of
+// allocating them again for every query, and Free returns them.
+func TestTableScanResetKeepsSelectionWords(t *testing.T) {
+	proc := testutil.NewProc(t)
+	arg := orLikeScanArgument(orLikeOperatorOne(t, proc))
+	require.NoError(t, arg.Prepare(proc))
+	pred := &arg.ctr.selection.pred
+	var words *uint64
+	for i := range 3 {
+		func() {
+			input, _ := orLikeScanBatch(t, arg.mp(proc), 2, "pattern", false)
+			defer input.Clean(arg.mp(proc))
+			orLikeScanEval(t, proc, arg, input, false, []int64{0})
+		}()
+		arg.Reset(proc, false, nil)
+		require.Positive(t, pred.CapWords(), "Reset must keep the predicate words")
+		w := &pred.WordsCovering(1)[0]
+		if i == 0 {
+			words = w
+		} else {
+			require.Same(t, words, w, "execution %d allocated the predicate words again", i)
+		}
+		require.NoError(t, arg.Prepare(proc))
+	}
+	arg.Free(proc, false, nil)
+	require.Zero(t, pred.CapWords())
+	require.Zero(t, proc.Mp().CurrNB())
 }

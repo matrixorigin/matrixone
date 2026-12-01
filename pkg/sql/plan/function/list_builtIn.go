@@ -1550,66 +1550,6 @@ var supportedStringBuiltIns = []FuncNew{
 		},
 	},
 
-	// internal normalization for prepared JSON ordering parameters
-	{
-		functionId: INTERNAL_JSON_ORDERING_PARAM,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
-			return fixedTypeMatchOnly(overloads, inputs, 1)
-		},
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_text},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_json.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return normalizeJsonOrderingParam
-				},
-			},
-			{
-				// v128: numeric parameters retain their comparison category and domain.
-				overloadId: 1,
-				args:       []types.T{types.T_text},
-				retType:    func(parameters []types.Type) types.Type { return types.T_json.ToType() },
-				newOp:      func() executeLogicOfOverload { return normalizeJsonOrderingParam },
-			},
-		},
-	},
-
-	// internal normalization for prepared JSON equality parameters
-	{
-		functionId: INTERNAL_JSON_COMPARISON_PARAM,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
-			return fixedTypeMatchOnly(overloads, inputs, 1)
-		},
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_text},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_json.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return normalizeJsonComparisonParam
-				},
-			},
-			{
-				// v128: numeric parameters retain their comparison category and domain.
-				overloadId: 1,
-				args:       []types.T{types.T_text},
-				retType:    func(parameters []types.Type) types.Type { return types.T_json.ToType() },
-				newOp:      func() executeLogicOfOverload { return normalizeJsonComparisonParam },
-			},
-		},
-	},
-
 	// function `json_quote`
 	{
 		functionId: JSON_QUOTE,
@@ -3294,9 +3234,8 @@ var supportedStringBuiltIns = []FuncNew{
 
 		Overloads: []overload{
 			{
-				dictionaryInput: dictionaryUnaryStringInputs,
-				overloadId:      0,
-				args:            []types.T{types.T_varchar},
+				overloadId: 0,
+				args:       []types.T{types.T_varchar},
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
@@ -3305,9 +3244,8 @@ var supportedStringBuiltIns = []FuncNew{
 				},
 			},
 			{
-				dictionaryInput: dictionaryUnaryStringInputs,
-				overloadId:      1,
-				args:            []types.T{types.T_char},
+				overloadId: 1,
+				args:       []types.T{types.T_char},
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
@@ -3316,9 +3254,8 @@ var supportedStringBuiltIns = []FuncNew{
 				},
 			},
 			{
-				dictionaryInput: dictionaryUnaryStringInputs,
-				overloadId:      2,
-				args:            []types.T{types.T_text},
+				overloadId: 2,
+				args:       []types.T{types.T_text},
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
@@ -3327,9 +3264,8 @@ var supportedStringBuiltIns = []FuncNew{
 				},
 			},
 			{
-				dictionaryInput: dictionaryUnaryStringInputs,
-				overloadId:      3,
-				args:            []types.T{types.T_blob},
+				overloadId: 3,
+				args:       []types.T{types.T_blob},
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
@@ -3340,9 +3276,8 @@ var supportedStringBuiltIns = []FuncNew{
 			{
 				// BIT(M) counts its fixed-width binary string form:
 				// ceil(M/8) bytes for every non-NULL value.
-				dictionaryInput: dictionaryUnaryStringInputs,
-				overloadId:      4,
-				args:            []types.T{types.T_bit},
+				overloadId: 4,
+				args:       []types.T{types.T_bit},
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
@@ -3362,9 +3297,8 @@ var supportedStringBuiltIns = []FuncNew{
 
 		Overloads: []overload{
 			{
-				dictionaryInput: dictionaryUnaryStringInputs,
-				overloadId:      0,
-				args:            []types.T{types.T_varchar},
+				overloadId: 0,
+				args:       []types.T{types.T_varchar},
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
@@ -3373,9 +3307,8 @@ var supportedStringBuiltIns = []FuncNew{
 				},
 			},
 			{
-				dictionaryInput: dictionaryUnaryStringInputs,
-				overloadId:      1,
-				args:            []types.T{types.T_char},
+				overloadId: 1,
+				args:       []types.T{types.T_char},
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
@@ -3384,9 +3317,8 @@ var supportedStringBuiltIns = []FuncNew{
 				},
 			},
 			{
-				dictionaryInput: dictionaryUnaryStringInputs,
-				overloadId:      2,
-				args:            []types.T{types.T_text},
+				overloadId: 2,
+				args:       []types.T{types.T_text},
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
@@ -3395,9 +3327,8 @@ var supportedStringBuiltIns = []FuncNew{
 				},
 			},
 			{
-				dictionaryInput: dictionaryUnaryStringInputs,
-				overloadId:      3,
-				args:            []types.T{types.T_binary},
+				overloadId: 3,
+				args:       []types.T{types.T_binary},
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
@@ -3406,9 +3337,8 @@ var supportedStringBuiltIns = []FuncNew{
 				},
 			},
 			{
-				dictionaryInput: dictionaryUnaryStringInputs,
-				overloadId:      4,
-				args:            []types.T{types.T_varbinary},
+				overloadId: 4,
+				args:       []types.T{types.T_varbinary},
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
@@ -3417,9 +3347,8 @@ var supportedStringBuiltIns = []FuncNew{
 				},
 			},
 			{
-				dictionaryInput: dictionaryUnaryStringInputs,
-				overloadId:      5,
-				args:            []types.T{types.T_blob},
+				overloadId: 5,
+				args:       []types.T{types.T_blob},
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
@@ -3431,9 +3360,8 @@ var supportedStringBuiltIns = []FuncNew{
 				// BIT(M) counts its fixed-width binary string form:
 				// ceil(M/8) bytes, and the binary charset is single-byte,
 				// so the character count equals the byte count.
-				dictionaryInput: dictionaryUnaryStringInputs,
-				overloadId:      6,
-				args:            []types.T{types.T_bit},
+				overloadId: 6,
+				args:       []types.T{types.T_bit},
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_int64.ToType()
 				},
@@ -4850,9 +4778,8 @@ var supportedStringBuiltIns = []FuncNew{
 
 		Overloads: []overload{
 			{
-				dictionaryInput: dictionarySubstringInputs,
-				overloadId:      0,
-				args:            []types.T{types.T_varchar, types.T_int64},
+				overloadId: 0,
+				args:       []types.T{types.T_varchar, types.T_int64},
 				retType: func(parameters []types.Type) types.Type {
 					return derivedStringReturnType(parameters, 0, types.T_varchar)
 				},
@@ -4861,9 +4788,8 @@ var supportedStringBuiltIns = []FuncNew{
 				},
 			},
 			{
-				dictionaryInput: dictionarySubstringInputs,
-				overloadId:      1,
-				args:            []types.T{types.T_char, types.T_int64},
+				overloadId: 1,
+				args:       []types.T{types.T_char, types.T_int64},
 				retType: func(parameters []types.Type) types.Type {
 					return derivedStringReturnType(parameters, 0, types.T_char)
 				},
@@ -4872,9 +4798,8 @@ var supportedStringBuiltIns = []FuncNew{
 				},
 			},
 			{
-				dictionaryInput: dictionarySubstringInputs,
-				overloadId:      2,
-				args:            []types.T{types.T_varchar, types.T_int64, types.T_int64},
+				overloadId: 2,
+				args:       []types.T{types.T_varchar, types.T_int64, types.T_int64},
 				retType: func(parameters []types.Type) types.Type {
 					return derivedStringReturnType(parameters, 0, types.T_varchar)
 				},
@@ -4883,9 +4808,8 @@ var supportedStringBuiltIns = []FuncNew{
 				},
 			},
 			{
-				dictionaryInput: dictionarySubstringInputs,
-				overloadId:      3,
-				args:            []types.T{types.T_char, types.T_int64, types.T_int64},
+				overloadId: 3,
+				args:       []types.T{types.T_char, types.T_int64, types.T_int64},
 				retType: func(parameters []types.Type) types.Type {
 					return derivedStringReturnType(parameters, 0, types.T_char)
 				},
@@ -4894,9 +4818,8 @@ var supportedStringBuiltIns = []FuncNew{
 				},
 			},
 			{
-				dictionaryInput: dictionarySubstringInputs,
-				overloadId:      4,
-				args:            []types.T{types.T_blob, types.T_int64, types.T_int64},
+				overloadId: 4,
+				args:       []types.T{types.T_blob, types.T_int64, types.T_int64},
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
@@ -4905,9 +4828,8 @@ var supportedStringBuiltIns = []FuncNew{
 				},
 			},
 			{
-				dictionaryInput: dictionarySubstringInputs,
-				overloadId:      5,
-				args:            []types.T{types.T_text, types.T_int64, types.T_int64},
+				overloadId: 5,
+				args:       []types.T{types.T_text, types.T_int64, types.T_int64},
 				retType: func(parameters []types.Type) types.Type {
 					return derivedStringReturnType(parameters, 0, types.T_text)
 				},
@@ -4916,9 +4838,8 @@ var supportedStringBuiltIns = []FuncNew{
 				},
 			},
 			{
-				dictionaryInput: dictionarySubstringInputs,
-				overloadId:      6,
-				args:            []types.T{types.T_blob, types.T_int64},
+				overloadId: 6,
+				args:       []types.T{types.T_blob, types.T_int64},
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
@@ -4927,9 +4848,8 @@ var supportedStringBuiltIns = []FuncNew{
 				},
 			},
 			{
-				dictionaryInput: dictionarySubstringInputs,
-				overloadId:      7,
-				args:            []types.T{types.T_binary, types.T_int64},
+				overloadId: 7,
+				args:       []types.T{types.T_binary, types.T_int64},
 				retType: func(parameters []types.Type) types.Type {
 					return derivedStringReturnType(parameters, 0, types.T_binary)
 				},
@@ -4938,9 +4858,8 @@ var supportedStringBuiltIns = []FuncNew{
 				},
 			},
 			{
-				dictionaryInput: dictionarySubstringInputs,
-				overloadId:      8,
-				args:            []types.T{types.T_varbinary, types.T_int64},
+				overloadId: 8,
+				args:       []types.T{types.T_varbinary, types.T_int64},
 				retType: func(parameters []types.Type) types.Type {
 					return derivedStringReturnType(parameters, 0, types.T_varbinary)
 				},
@@ -4949,9 +4868,8 @@ var supportedStringBuiltIns = []FuncNew{
 				},
 			},
 			{
-				dictionaryInput: dictionarySubstringInputs,
-				overloadId:      9,
-				args:            []types.T{types.T_binary, types.T_int64, types.T_int64},
+				overloadId: 9,
+				args:       []types.T{types.T_binary, types.T_int64, types.T_int64},
 				retType: func(parameters []types.Type) types.Type {
 					return derivedStringReturnType(parameters, 0, types.T_binary)
 				},
@@ -4960,9 +4878,8 @@ var supportedStringBuiltIns = []FuncNew{
 				},
 			},
 			{
-				dictionaryInput: dictionarySubstringInputs,
-				overloadId:      10,
-				args:            []types.T{types.T_varbinary, types.T_int64, types.T_int64},
+				overloadId: 10,
+				args:       []types.T{types.T_varbinary, types.T_int64, types.T_int64},
 				retType: func(parameters []types.Type) types.Type {
 					return derivedStringReturnType(parameters, 0, types.T_varbinary)
 				},
@@ -5108,9 +5025,8 @@ var supportedStringBuiltIns = []FuncNew{
 
 		Overloads: []overload{
 			{
-				dictionaryInput: dictionaryUnaryStringInputs,
-				overloadId:      0,
-				args:            []types.T{types.T_varchar},
+				overloadId: 0,
+				args:       []types.T{types.T_varchar},
 				retType: func(parameters []types.Type) types.Type {
 					return caseConversionReturnType(parameters)
 				},
@@ -5130,9 +5046,8 @@ var supportedStringBuiltIns = []FuncNew{
 
 		Overloads: []overload{
 			{
-				dictionaryInput: dictionaryUnaryStringInputs,
-				overloadId:      0,
-				args:            []types.T{types.T_varchar},
+				overloadId: 0,
+				args:       []types.T{types.T_varchar},
 				retType: func(parameters []types.Type) types.Type {
 					return caseConversionReturnType(parameters)
 				},
@@ -9919,10 +9834,22 @@ var supportedMathBuiltIns = []FuncNew{
 		class:      plan.Function_STRICT,
 		layout:     STANDARD_FUNCTION,
 		checkFn:    fixedTypeMatchWithBoolNumericCast,
+		// Persisted expressions from v4.2.9 address overload 0.
+		bindingOverloads: []int{powerNullOnNonFiniteOverload},
 
 		Overloads: []overload{
 			{
 				overloadId: 0,
+				args:       []types.T{types.T_float64, types.T_float64},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_float64.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return powerLegacy
+				},
+			},
+			{
+				overloadId: powerNullOnNonFiniteOverload,
 				args:       []types.T{types.T_float64, types.T_float64},
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
@@ -14248,6 +14175,25 @@ var supportedControlBuiltIns = []FuncNew{
 	},
 }
 
+func fkIgnoreCheckBuiltin(id int) FuncNew {
+	return FuncNew{
+		functionId: id,
+		class:      plan.Function_INTERNAL | plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    fixedTypeMatch,
+		Overloads: []overload{{
+			overloadId:      0,
+			args:            []types.T{types.T_bool},
+			volatile:        true,
+			executionStable: true,
+			retType: func([]types.Type) types.Type {
+				return types.T_bool.ToType()
+			},
+			newOp: func() executeLogicOfOverload { return fkIgnoreCheck },
+		}},
+	}
+}
+
 var supportedOthersBuiltIns = []FuncNew{
 	{functionId: TO_CALENDAR_INTERVAL, class: plan.Function_STRICT,
 		layout: STANDARD_FUNCTION, checkFn: fixedTypeMatch, Overloads: calendarIntervalOverloads()},
@@ -17129,7 +17075,7 @@ var supportedOthersBuiltIns = []FuncNew{
 					return types.T_bool.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) error {
+					return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 						checkFlags := vector.GenerateFunctionFixedTypeParameter[bool](parameters[0])
 						errMsgs := vector.GenerateFunctionStrParameter(parameters[1])
 						value2, null := errMsgs.GetStrValue(0)
@@ -17156,7 +17102,7 @@ var supportedOthersBuiltIns = []FuncNew{
 					return types.T_bool.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) error {
+					return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 						checkFlags := vector.GenerateFunctionFixedTypeParameter[bool](parameters[0])
 						sourceValues := vector.GenerateFunctionStrParameter(parameters[1])
 						columnNames := vector.GenerateFunctionStrParameter(parameters[2])
@@ -17216,7 +17162,7 @@ var supportedOthersBuiltIns = []FuncNew{
 					return types.T_bool.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) error {
+					return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 						checkFlags := vector.GenerateFunctionFixedTypeParameter[bool](parameters[0])
 						errMsgs := vector.GenerateFunctionStrParameter(parameters[1])
 						errTypes := vector.GenerateFunctionStrParameter(parameters[2])
@@ -17258,20 +17204,21 @@ var supportedOthersBuiltIns = []FuncNew{
 		},
 	},
 
+	fkIgnoreCheckBuiltin(LOAD_FK_IGNORE_CHECK),
+	fkIgnoreCheckBuiltin(FK_IGNORE_CHECK),
+
 	{
-		functionId: LOAD_FK_IGNORE_CHECK,
-		class:      plan.Function_INTERNAL | plan.Function_STRICT,
+		functionId: MO_ASSERT_SNAPSHOT_AFTER,
 		layout:     STANDARD_FUNCTION,
 		checkFn:    fixedTypeMatch,
 		Overloads: []overload{{
-			overloadId:      0,
-			args:            []types.T{types.T_bool},
-			volatile:        true,
-			executionStable: true,
+			overloadId: 0,
+			args:       []types.T{types.T_text},
+			volatile:   true,
 			retType: func([]types.Type) types.Type {
 				return types.T_bool.ToType()
 			},
-			newOp: func() executeLogicOfOverload { return loadFKIgnoreCheck },
+			newOp: func() executeLogicOfOverload { return moAssertSnapshotAfter },
 		}},
 	},
 
@@ -17298,7 +17245,6 @@ var supportedOthersBuiltIns = []FuncNew{
 					result vector.FunctionResultWrapper,
 					proc *process.Process,
 					length int,
-					_ *FunctionSelectList,
 				) error {
 					checkFlags := vector.GenerateFunctionFixedTypeParameter[bool](parameters[0])
 					errMsgs := vector.GenerateFunctionStrParameter(parameters[1])
@@ -17361,7 +17307,7 @@ var supportedOthersBuiltIns = []FuncNew{
 					return types.T_bool.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) error {
+					return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 						isEmpty := parameters[0].Length() == 0
 						res := vector.MustFunctionResult[bool](result)
 						for i := uint64(0); i < uint64(length); i++ {
@@ -17396,7 +17342,7 @@ var supportedOthersBuiltIns = []FuncNew{
 					return types.T_bool.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) error {
+					return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 						leftRow := vector.GenerateFunctionFixedTypeParameter[types.Rowid](parameters[0])
 						rightRow := vector.GenerateFunctionFixedTypeParameter[types.Rowid](parameters[1])
 						res := vector.MustFunctionResult[bool](result)
@@ -17437,15 +17383,19 @@ var supportedOthersBuiltIns = []FuncNew{
 	// function `python_user_defined_function`
 	{
 		functionId: PYTHON_UDF,
-		class:      plan.Function_INTERNAL | plan.Function_STRICT,
+		class:      plan.Function_INTERNAL,
 		layout:     STANDARD_FUNCTION,
 		checkFn:    checkPythonUdf,
 		Overloads: []overload{
 			{
 				overloadId: 0,
 				retType:    pythonUdfRetType,
+				// A Python routine is user code.  It may observe invocation
+				// context or maintain process-local state, so planning must never
+				// execute it once and broadcast the result to all rows.
+				volatile: true,
 				newOp: func() executeLogicOfOverload {
-					return runPythonUdf
+					return rejectPythonJSONPlan
 				},
 			},
 		},
@@ -17706,10 +17656,10 @@ func fulltext_expand_overload(rettyp types.T) []overload {
 	return overloads
 }
 
-func MoCtl(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) (err error) {
+func MoCtl(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) (err error) {
 	return ctl.MoCtl(ivecs, result, proc, length)
 }
 
-func FaultInject(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) (err error) {
+func FaultInject(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) (err error) {
 	return fj.FaultInject(ivecs, result, proc, length)
 }

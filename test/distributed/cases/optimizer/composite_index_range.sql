@@ -63,6 +63,11 @@ select mo_ctl('dn','flush',concat(database(),'.',@idx_a));
 create table t_ctl (k int primary key, a int, b int);
 insert into t_ctl select * from t;
 
+-- In both matching blocks the join partner is the second index row.
+select t.k from t force index for order by(idx_ab)
+join (select 6 as k union all select 8) j on t.k=j.k
+order by t.a,t.b,t.k limit 1;
+
 select k,a,b from t force index(idx_ab) where a=9 and b>90 order by k;
 select k,a,b from t_ctl where a=9 and b>90 order by k;
 select k,a,b from t force index(idx_ab) where a=9 and b>=91 order by k;

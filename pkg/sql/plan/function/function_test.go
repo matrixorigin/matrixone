@@ -1112,9 +1112,9 @@ func TestMinConditionalStringsUsesPropagatedBinaryCollation(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	narrowType := types.NewWithCharset(types.T_varchar, 10, 0, types.CharsetUTF8MB4Bin)
 	wideType := types.NewWithCharset(types.T_varchar, 80, 0, types.CharsetUTF8MB4Bin)
-	narrow := vector.NewVec(narrowType)
+	narrow := vector.NewVec(narrowType, proc.Mp())
 	defer narrow.Free(proc.Mp())
-	wide := vector.NewVec(wideType)
+	wide := vector.NewVec(wideType, proc.Mp())
 	defer wide.Free(proc.Mp())
 	for _, value := range []string{"a", "B"} {
 		require.NoError(t, vector.AppendBytes(narrow, []byte(value), false, proc.Mp()))
@@ -1200,7 +1200,7 @@ func TestDerivedStringFunctionsPreserveSourceCollation(t *testing.T) {
 func TestMinConvertUsingAndSubstringUseDerivedCollation(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	inputType := types.NewWithCharset(types.T_varchar, 10, 0, types.CharsetUTF8MB4Bin)
-	input := vector.NewVec(inputType)
+	input := vector.NewVec(inputType, proc.Mp())
 	defer input.Free(proc.Mp())
 	require.NoError(t, vector.AppendBytes(input, []byte("a"), false, proc.Mp()))
 	require.NoError(t, vector.AppendBytes(input, []byte("B"), false, proc.Mp()))
@@ -1260,7 +1260,7 @@ func TestMinConvertUsingAndSubstringUseDerivedCollation(t *testing.T) {
 func TestMinConcatUsesPropagatedBinaryCollation(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	inputType := types.NewWithCharset(types.T_varchar, 10, 0, types.CharsetUTF8MB4Bin)
-	input := vector.NewVec(inputType)
+	input := vector.NewVec(inputType, proc.Mp())
 	defer input.Free(proc.Mp())
 	require.NoError(t, vector.AppendBytes(input, []byte("a"), false, proc.Mp()))
 	require.NoError(t, vector.AppendBytes(input, []byte("B"), false, proc.Mp()))
@@ -1481,7 +1481,7 @@ func TestGetFunctionValueUnstableByID(t *testing.T) {
 		MO_SHOW_VISIBLE_BIN: true, MO_SHOW_VISIBLE_BIN_ENUM: true, MO_SHOW_COL_UNIQUE: true,
 		MO_LOG_DATE: true, MO_WIN_TRUNCATE: true, MO_WIN_DIVISOR: true, MO_EXPLAIN_PHY: true,
 		DATABASE: true, USER: true, FOUND_ROWS: true, ROW_COUNT: true, LAST_INSERT_ID: true, LAST_QUERY_ID: true,
-		CHECK_CONSTRAINT_ASSERT: true, LOAD_FK_IGNORE_CHECK: true,
+		CHECK_CONSTRAINT_ASSERT: true, LOAD_FK_IGNORE_CHECK: true, FK_IGNORE_CHECK: true,
 		// Admission entries mirror cast_assign/cast_ignore: volatile so
 		// sql_mode resolves at execution, execution-stable within one
 		// statement.
@@ -1559,6 +1559,10 @@ func TestFunctionLookupRejectsInvalidOverload(t *testing.T) {
 func TestDeduceNotNullableKeepsNullSynthesizingFunctionsNullable(t *testing.T) {
 	notNull := &plan.Expr{Typ: plan.Type{NotNullable: true}}
 
+	powerArgs := []*plan.Expr{notNull, notNull}
+	require.True(t, DeduceNotNullable(EncodeOverloadID(POW, 0), powerArgs))
+	require.False(t, DeduceNotNullable(EncodeOverloadID(POW, 1), powerArgs))
+
 	for _, tt := range []struct {
 		name     string
 		fid      int32
@@ -1568,7 +1572,6 @@ func TestDeduceNotNullableKeepsNullSynthesizingFunctionsNullable(t *testing.T) {
 		{name: "division by zero", fid: DIV, argCount: 2},
 		{name: "integer division by zero", fid: INTEGER_DIV, argCount: 2},
 		{name: "modulo by zero", fid: MOD, argCount: 2},
-		{name: "power domain or overflow", fid: POW, argCount: 2},
 		{name: "exponential overflow", fid: EXP, argCount: 1},
 		{name: "cotangent zero", fid: COT, argCount: 1},
 		{name: "inverse hyperbolic cosine domain", fid: ACOSH, argCount: 1},
@@ -2088,7 +2091,7 @@ func TestZoneMapMembershipDomain(t *testing.T) {
 	for _, oid := range []types.T{types.T_char, types.T_varchar} {
 		t.Run(oid.String(), func(t *testing.T) {
 			typ := plan.Type{Id: int32(oid), Width: 8}
-			v := vector.NewVec(types.New(oid, 8, 0))
+			v := vector.NewVec(types.New(oid, 8, 0), proc.Mp())
 			t.Cleanup(func() { v.Free(proc.Mp()) })
 			require.NoError(t, vector.AppendBytes(v, []byte("MO "), false, proc.Mp()))
 			data, err := v.MarshalBinary()

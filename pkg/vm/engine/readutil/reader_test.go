@@ -17,6 +17,7 @@ package readutil
 import (
 	"context"
 	"errors"
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"math"
 	"sync/atomic"
 	"testing"
@@ -101,9 +102,11 @@ func (s *singleInMemoryVectorSource) Next(
 }
 
 func (*singleInMemoryVectorSource) ApplyTombstones(
-	context.Context, *objectio.Blockid, []int64, engine.TombstoneApplyPolicy,
-) ([]int64, error) {
-	return nil, nil
+	_ context.Context, _ *objectio.Blockid, rows *bitmap.Bitmap, _ engine.TombstoneApplyPolicy,
+) error {
+	// The old fake returned no rows left: every row is deleted.
+	rows.Clear()
+	return nil
 }
 func (*singleInMemoryVectorSource) GetTombstones(
 	context.Context, *objectio.Blockid,
@@ -164,10 +167,10 @@ func (s *singlePersistedBlockSource) Next(
 func (*singlePersistedBlockSource) ApplyTombstones(
 	_ context.Context,
 	_ *objectio.Blockid,
-	rows []int64,
+	_ *bitmap.Bitmap,
 	_ engine.TombstoneApplyPolicy,
-) ([]int64, error) {
-	return rows, nil
+) error {
+	return nil
 }
 
 func (*singlePersistedBlockSource) GetTombstones(
@@ -199,12 +202,14 @@ func (*readerOwnershipDataSource) Next(
 }
 
 func (*readerOwnershipDataSource) ApplyTombstones(
-	context.Context,
-	*objectio.Blockid,
-	[]int64,
-	engine.TombstoneApplyPolicy,
-) ([]int64, error) {
-	return nil, nil
+	_ context.Context,
+	_ *objectio.Blockid,
+	rows *bitmap.Bitmap,
+	_ engine.TombstoneApplyPolicy,
+) error {
+	// The old fake returned no rows left: every row is deleted.
+	rows.Clear()
+	return nil
 }
 
 func (*readerOwnershipDataSource) GetTombstones(
@@ -337,8 +342,8 @@ func TestReaderLateMaterializationSkipsPersistedPayload(t *testing.T) {
 			t.Cleanup(func() { defer mpool.DeleteMPool(writeMP); require.Zero(t, writeMP.CurrNB()) })
 			input := batch.NewWithSize(2)
 			t.Cleanup(func() { input.Clean(writeMP) })
-			input.Vecs[0] = vector.NewVec(types.T_int32.ToType())
-			input.Vecs[1] = vector.NewVec(types.T_text.ToType())
+			input.Vecs[0] = vector.NewVec(types.T_int32.ToType(), writeMP)
+			input.Vecs[1] = vector.NewVec(types.T_text.ToType(), writeMP)
 			for i := 0; i < 8; i++ {
 				require.NoError(t, vector.AppendFixed(input.Vecs[0], int32(i), false, writeMP))
 				require.NoError(t, vector.AppendBytes(input.Vecs[1], []byte("persisted-payload"), false, writeMP))
@@ -393,8 +398,8 @@ func TestReaderLateMaterializationSkipsPersistedPayload(t *testing.T) {
 
 			output := batch.NewWithSize(2)
 			t.Cleanup(func() { output.Clean(queryMP) })
-			output.Vecs[0] = vector.NewOffHeapVecWithType(types.T_int32.ToType())
-			output.Vecs[1] = vector.NewOffHeapVecWithType(types.T_text.ToType())
+			output.Vecs[0] = vector.NewVec(types.T_int32.ToType(), queryMP)
+			output.Vecs[1] = vector.NewVec(types.T_text.ToType(), queryMP)
 			for read := 0; read < 2; read++ {
 				source.emitted = false
 				observed.policies = nil
@@ -461,7 +466,7 @@ func TestReaderAppliesInMemoryFilterBeforeVectorTopK(t *testing.T) {
 	for pos, typ := range []types.Type{
 		types.T_int32.ToType(), types.New(types.T_array_float32, 2, 0), types.T_int32.ToType(),
 	} {
-		output.Vecs[pos] = vector.NewOffHeapVecWithType(typ)
+		output.Vecs[pos] = vector.NewVec(typ, queryMP)
 	}
 	isEnd, topKApplied, err := r.ReadWithFilterAndTopK(
 		ctx,
@@ -476,7 +481,10 @@ func TestReaderAppliesInMemoryFilterBeforeVectorTopK(t *testing.T) {
 					sels = append(sels, int64(pos))
 				}
 			}
-			require.NoError(t, bat.Shrink(sels, false, queryMP))
+			for _, vec := range bat.Vecs {
+				require.NoError(t, vec.ShrinkByRows(sels, queryMP))
+			}
+			bat.SetRowCount(len(sels))
 			return engine.ReaderFilterResult{Sels: sels}, nil
 		}},
 		testVectorTopKParam(1, 1),
@@ -686,7 +694,7 @@ func TestReaderSetIndexParamConservativelyConvertsL2UpperBounds(t *testing.T) {
 
 			mp := mpool.MustNewZero()
 			defer mpool.DeleteMPool(mp)
-			entries := vector.NewVec(types.New(types.T_array_float32, 3, 0))
+			entries := vector.NewVec(types.New(types.T_array_float32, 3, 0), mp)
 			defer entries.Free(mp)
 			require.NoError(t, vector.AppendArray(entries, test.entry, false, mp))
 			rows, distances, err := objectio.TopNVector(context.Background(), nil, entries, r.orderByLimit)
@@ -722,6 +730,15 @@ func TestReaderSetIndexParamSupportsOrderedLimit(t *testing.T) {
 	require.Equal(t, int32(1), r.orderByLimit.ColPos)
 	require.Equal(t, uint64(8), r.orderByLimit.Limit)
 	require.Nil(t, r.orderByLimit.NumVec)
+
+	r.filterState.expr = plan2.MakePlan2BoolConstExprWithType(true)
+	r.SetIndexParam(param)
+	require.Nil(t, r.orderByLimit, "a declined storage predicate must see all rows")
+
+	r.filterState.expr = nil
+	r.filterState.hasBF = true
+	r.SetIndexParam(param)
+	require.Nil(t, r.orderByLimit, "membership still requires exact qualification")
 }
 
 func TestReaderSetIndexParamIgnoresUnevaluatedLimit(t *testing.T) {
@@ -849,14 +866,14 @@ func TestMergeReaderReadWithFilterAndTopKDelegatesAndFallsBack(t *testing.T) {
 		reader := NewMergeReader([]engine.Reader{child})
 
 		isEnd, topKApplied, err := reader.ReadWithFilterAndTopK(
-			context.Background(), nil, nil, &engine.ReaderFilterRequest{Apply: filter}, nil, nil, batch.New(nil),
+			context.Background(), nil, nil, &engine.ReaderFilterRequest{Apply: filter}, nil, nil, batch.NewWithSize(0),
 		)
 		require.NoError(t, err)
 		require.False(t, isEnd)
 		require.True(t, topKApplied)
 
 		isEnd, topKApplied, err = reader.ReadWithFilterAndTopK(
-			context.Background(), nil, nil, &engine.ReaderFilterRequest{Apply: filter}, nil, nil, batch.New(nil),
+			context.Background(), nil, nil, &engine.ReaderFilterRequest{Apply: filter}, nil, nil, batch.NewWithSize(0),
 		)
 		require.NoError(t, err)
 		require.True(t, isEnd)
@@ -871,7 +888,7 @@ func TestMergeReaderReadWithFilterAndTopKDelegatesAndFallsBack(t *testing.T) {
 		}
 		reader := NewMergeReader([]engine.Reader{child})
 		isEnd, topKApplied, err := reader.ReadWithFilterAndTopK(
-			context.Background(), nil, nil, &engine.ReaderFilterRequest{Apply: filter}, nil, nil, batch.New(nil),
+			context.Background(), nil, nil, &engine.ReaderFilterRequest{Apply: filter}, nil, nil, batch.NewWithSize(0),
 		)
 		require.NoError(t, err)
 		require.False(t, isEnd)
@@ -884,7 +901,7 @@ func TestMergeReaderReadWithFilterAndTopKDelegatesAndFallsBack(t *testing.T) {
 		child := &countingReader{rows: 1, closeCount: &closeCount}
 		reader := NewMergeReader([]engine.Reader{child})
 		isEnd, topKApplied, err := reader.ReadWithFilterAndTopK(
-			context.Background(), nil, nil, &engine.ReaderFilterRequest{Apply: filter}, nil, nil, batch.New(nil),
+			context.Background(), nil, nil, &engine.ReaderFilterRequest{Apply: filter}, nil, nil, batch.NewWithSize(0),
 		)
 		require.NoError(t, err)
 		require.False(t, isEnd)
@@ -899,7 +916,7 @@ func TestMergeReaderReadWithFilterAndTopKDelegatesAndFallsBack(t *testing.T) {
 		}
 		reader := NewMergeReader([]engine.Reader{child})
 		_, _, err := reader.ReadWithFilterAndTopK(
-			context.Background(), nil, nil, &engine.ReaderFilterRequest{Apply: filter}, nil, nil, batch.New(nil),
+			context.Background(), nil, nil, &engine.ReaderFilterRequest{Apply: filter}, nil, nil, batch.NewWithSize(0),
 		)
 		require.ErrorIs(t, err, readErr)
 		require.Equal(t, int32(1), atomic.LoadInt32(&closeCount))
@@ -1075,8 +1092,8 @@ func testReaderTemporalResidualAfterOptionalPKFilter(t *testing.T, reverse bool)
 	values := []int64{keyCenter - 1, keyCenter, keyCenter + 456, keyCenter + 1000, keyCenter + 2000}
 	input := batch.NewWithSize(2)
 	defer input.Clean(proc.Mp())
-	input.Vecs[0] = vector.NewVec(types.T_varchar.ToType())
-	input.Vecs[1] = vector.NewVec(types.T_int64.ToType())
+	input.Vecs[0] = vector.NewVec(types.T_varchar.ToType(), proc.Mp())
+	input.Vecs[1] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
 	var expected []int64
 	for i, value := range values {
 		require.NoError(t, vector.AppendBytes(input.Vecs[0], encode(value), false, proc.Mp()))
@@ -1166,8 +1183,8 @@ func testReaderTemporalResidualAfterOptionalPKFilter(t *testing.T, reverse bool)
 			defer executor.Free()
 			output := batch.NewWithSize(2)
 			defer output.Clean(proc.Mp())
-			output.Vecs[0] = vector.NewOffHeapVecWithType(types.T_varchar.ToType())
-			output.Vecs[1] = vector.NewOffHeapVecWithType(types.T_int64.ToType())
+			output.Vecs[0] = vector.NewVec(types.T_varchar.ToType(), proc.Mp())
+			output.Vecs[1] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
 			observed := 0
 			isEnd, err := r.ReadWithFilter(ctx, []string{"key", "id"}, []int{0},
 				&engine.ReaderFilterRequest{Apply: func(bat *batch.Batch, loaded []int) (engine.ReaderFilterResult, error) {
@@ -1185,7 +1202,7 @@ func testReaderTemporalResidualAfterOptionalPKFilter(t *testing.T, reverse bool)
 							selected = append(selected, int64(i))
 						}
 					}
-					if err := bat.Vecs[0].Shrink(selected, false, proc.Mp()); err != nil {
+					if err := bat.Vecs[0].ShrinkByRows(selected, proc.Mp()); err != nil {
 						return engine.ReaderFilterResult{}, err
 					}
 					bat.SetRowCount(len(selected))

@@ -16,8 +16,10 @@ package plan
 
 import (
 	"context"
+	"errors"
 	"math"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -38,7 +40,9 @@ type windowFuncExprBinder interface {
 	bindFuncExprImplByAstExpr(string, []tree.Expr, int32) (*plan.Expr, error)
 	bindPreparedNumericFuncExpr(string, []tree.Expr, int32) (*plan.Expr, error)
 	bindPreparedWindowFrameBound(tree.Expr, *plan.Type) (*plan.Expr, error)
+	bindYearPreparedWindowFrameBound(tree.Expr, *plan.Type, bool) (*plan.Expr, error)
 	makeFrameConstValue(tree.Expr, *plan.Type) (*plan.Expr, error)
+	makeYearFrameConstValue(tree.Expr, *plan.Type, bool) (*plan.Expr, error)
 	mysqlSpecialOrderKey(*plan.Expr, *plan.Type) (*plan.Expr, error)
 	GetContext() context.Context
 	GetProcess() *process.Process
@@ -670,6 +674,7 @@ func validateNamedWindowDefinitions(builder *QueryBuilder, ctx *BindContext, def
 	}
 
 	validationBuilder := NewQueryBuilder(plan.Query_SELECT, builder.compCtx, builder.isPrepareStatement, true)
+	validationBuilder.zeroScalarPolicy = zeroScalarValidateOnly
 	validationBuilder.nextBindTag = builder.nextBindTag
 	validationCtx := cloneBindContextForWindowValidation(ctx)
 	restoreCTEState := snapshotWindowValidationCTEState(validationCtx)
@@ -682,22 +687,47 @@ func validateNamedWindowDefinitions(builder *QueryBuilder, ctx *BindContext, def
 		if definition == nil || definition.Spec == nil {
 			continue
 		}
+		nodesBefore := len(validationBuilder.qry.Nodes)
+		foldsBefore := validationBuilder.zeroScalarRetentionGeneration
+		specialBefore := validationBuilder.zeroScalarValidationSpecialGeneration
 		windowSpec := cloneWindowSpec(definition.Spec)
 		ensureDefaultWindowFrame(windowSpec)
 		validationExpr := &tree.FuncExpr{WindowSpec: windowSpec}
 		if err := validateWindowFuncNoNested(builder.GetContext(), validationExpr); err != nil {
 			return err
 		}
-		if _, err := bindWindowSpec(
+		boundSpec, err := bindWindowSpec(
 			projectionBinder, validationCtx, "", windowSpec, 0, true, false,
-		); err != nil {
+		)
+		if err != nil {
 			return err
 		}
+		hasSpecialCheck := windowSpecHasMoCtrl(boundSpec)
+		for _, node := range validationBuilder.qry.Nodes[nodesBefore:] {
+			hasSpecialCheck = hasSpecialCheck || zeroScalarNodeLiveRequirements(node) != 0
+		}
+		if hasSpecialCheck {
+			validationBuilder.zeroScalarValidationSpecialGeneration++
+		}
+		if validationBuilder.zeroScalarRetentionGeneration != foldsBefore &&
+			validationBuilder.zeroScalarValidationSpecialGeneration != specialBefore {
+			return moerr.NewNYI(builder.GetContext(), "special source in correlated scalar LIMIT 0 wrapper")
+		}
+	}
+	if validationBuilder.zeroScalarRetentionGeneration != 0 {
+		// An enclosing scalar may later be folded away; its source closure
+		// must include work performed in this isolated validation builder.
+		builder.zeroScalarRetentionGeneration++
+	}
+	if validationBuilder.zeroScalarValidationSpecialGeneration != 0 {
+		// Keep the special-check summary on the owning builder so a later fold
+		// in the same query block cannot hide a validation-only source.
+		builder.zeroScalarValidationSpecialGeneration++
 	}
 	if err := mergeWindowValidationDependencies(builder, validationBuilder); err != nil {
 		return err
 	}
-	appendWindowValidationPrivilegeScans(builder, validationBuilder)
+	mergeValidationPrivilegeCarriers(builder, validationBuilder)
 	if builder.isPrepareStatement {
 		seen := make(map[int]struct{})
 		for _, metadata := range builder.qry.Params {
@@ -747,32 +777,122 @@ func validateNamedWindowDefinitions(builder *QueryBuilder, ctx *BindContext, def
 	return nil
 }
 
-// appendWindowValidationPrivilegeScans makes every validation-only relation
-// recognized by the frontend authorization walk visible without connecting it
-// to a query step. They are compact ownership metadata, never executable plan
-// roots: keeping a complete TableDef here would make a legal 127-window query
-// retain a copy of each wide schema it happens to validate.
-func appendWindowValidationPrivilegeScans(builder, validationBuilder *QueryBuilder) {
-	seen := make(map[string]struct{})
+// mergeValidationPrivilegeCarriers keeps validation-only sources visible to
+// frontend authorization without connecting them to executable query steps.
+// Compact carriers avoid copying each full TableDef into the final plan.
+const validationPrivilegeCarrierExtraOptions = "mo:window-validation-privilege-carrier"
+
+// IsValidationPrivilegeCarrier reports metadata that must not be executed.
+func IsValidationPrivilegeCarrier(node *plan.Node) bool {
+	return node != nil && node.ExtraOptions == validationPrivilegeCarrierExtraOptions
+}
+
+func windowSpecHasMoCtrl(spec *plan.WindowSpec) bool {
+	return HasMoCtrl(&plan.Expr{Expr: &plan.Expr_W{W: spec}})
+}
+
+func mergeValidationPrivilegeCarriers(builder, validationBuilder *QueryBuilder) {
 	for _, node := range validationBuilder.qry.Nodes {
-		carrier := windowValidationPrivilegeCarrier(node)
-		if carrier == nil {
-			continue
+		if node != nil && node.NotCacheable {
+			builder.appendValidationNotCacheableMarker()
 		}
-		key := windowValidationPrivilegeCarrierKey(carrier)
-		if _, exists := seen[key]; exists {
-			continue
-		}
-		seen[key] = struct{}{}
-		builder.windowValidationScans = append(builder.windowValidationScans, carrier)
+		builder.appendValidationCarrier(validationPrivilegeCarrier(node))
+	}
+	for _, carrier := range validationBuilder.validationPrivilegeCarriers {
+		builder.appendValidationCarrier(carrier)
 	}
 }
 
-// windowValidationPrivilegeCarrier mirrors the node classes inspected by
+func (builder *QueryBuilder) appendValidationCarrier(carrier *plan.Node) bool {
+	if carrier == nil {
+		return false
+	}
+	if builder.validationPrivilegeCarrierKeys == nil {
+		builder.validationPrivilegeCarrierKeys = make(map[string]struct{})
+	}
+	key := validationPrivilegeCarrierKey(carrier)
+	if _, exists := builder.validationPrivilegeCarrierKeys[key]; exists {
+		return false
+	}
+	builder.validationPrivilegeCarrierKeys[key] = struct{}{}
+	builder.validationPrivilegeCarriers = append(builder.validationPrivilegeCarriers, carrier)
+	return true
+}
+
+func (builder *QueryBuilder) appendValidationNotCacheableMarker() {
+	builder.appendValidationCarrier(&plan.Node{NodeType: plan.Node_VALUE_SCAN, NotCacheable: true})
+}
+
+// retainZeroScalarAuthorizationSources keeps sources of a bound subquery when
+// an enclosing expression may be simplified away after a root-zero rewrite.
+func (builder *QueryBuilder) retainZeroScalarAuthorizationSources(sources map[int32]struct{}) error {
+	ids := make([]int32, 0, len(sources))
+	for id := range sources {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		if id < 0 || int(id) >= len(builder.qry.Nodes) || builder.qry.Nodes[id] == nil {
+			return moerr.NewInternalError(builder.GetContext(), "invalid zero-limit authorization source")
+		}
+		node := builder.qry.Nodes[id]
+		if required := zeroScalarNodeLiveRequirements(node); required != 0 {
+			if builder.zeroScalarRequiredLiveNodes == nil {
+				builder.zeroScalarRequiredLiveNodes = make(map[int32]zeroScalarLiveRequirement)
+			}
+			builder.zeroScalarRequiredLiveNodes[id] |= required
+		}
+		if node.NotCacheable {
+			builder.appendValidationNotCacheableMarker()
+		}
+		carrier := validationPrivilegeCarrier(node)
+		carrierAdded := builder.appendValidationCarrier(carrier)
+		if !carrierAdded && node.NodeType == plan.Node_TABLE_SCAN {
+			continue
+		}
+		switch node.NodeType {
+		case plan.Node_TABLE_SCAN:
+			if err := builder.recordPreparedPluginDependencies(node); err != nil {
+				return err
+			}
+		case plan.Node_EXTERNAL_SCAN:
+			if carrier != nil && builder.isReusablePlan() {
+				builder.qry.CatalogDependencies = appendPrepareSchemas(
+					builder.qry.CatalogDependencies,
+					prepareSchemaRefWithSnapshot(node.ObjRef, node.TableDef, node.ScanSnapshot))
+			}
+		}
+	}
+	return nil
+}
+
+// The frontend checks saved-result and control-function access using the
+// original nodes. Reject a rewrite if compaction would remove those checks.
+func (builder *QueryBuilder) validateZeroScalarLiveNodes() error {
+	if len(builder.zeroScalarRequiredLiveNodes) == 0 {
+		return nil
+	}
+	seen := make(map[int32]struct{}, len(builder.zeroScalarRequiredLiveNodes))
+	if err := plan.WalkQueryNodes(builder.qry, func(id int32, node *plan.Node) error {
+		if required := builder.zeroScalarRequiredLiveNodes[id]; required != 0 &&
+			zeroScalarNodeLiveRequirements(node)&required == required {
+			seen[id] = struct{}{}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if len(seen) != len(builder.zeroScalarRequiredLiveNodes) {
+		return moerr.NewNYI(builder.GetContext(), "special source in correlated scalar LIMIT 0 wrapper")
+	}
+	return nil
+}
+
+// validationPrivilegeCarrier mirrors the node classes inspected by
 // extractPrivilegeTipsFromPlan. Keep this closure in sync with that frontend
 // contract rather than treating TABLE_SCAN as a proxy for every relation that
 // semantic binding can resolve.
-func windowValidationPrivilegeCarrier(node *plan.Node) *plan.Node {
+func validationPrivilegeCarrier(node *plan.Node) *plan.Node {
 	if node == nil || node.ObjRef == nil {
 		return nil
 	}
@@ -785,38 +905,37 @@ func windowValidationPrivilegeCarrier(node *plan.Node) *plan.Node {
 		ViewPath:     DeepCopyViewPath(node.ViewPath),
 	}
 	if node.TableDef != nil {
-		// Authorization only needs the table type to identify cluster tables.
-		carrier.TableDef = &plan.TableDef{TableType: node.TableDef.TableType}
+		// Cache validation also needs the source catalog identity.
+		carrier.TableDef = &plan.TableDef{TableType: node.TableDef.TableType,
+			Name: node.TableDef.Name, TblId: node.TableDef.TblId, Version: node.TableDef.Version,
+			DbName: node.TableDef.DbName, DbId: node.TableDef.DbId}
 	}
 
 	switch node.NodeType {
 	case plan.Node_TABLE_SCAN:
 		return carrier
 	case plan.Node_EXTERNAL_SCAN:
-		if node.ExternScan == nil || node.ExternScan.Type != int32(plan.ExternType_MONGODB_TB) {
+		if !IsExternalScanRequiringSelectPrivilege(node) {
 			return nil
 		}
-		// The frontend recognizes MongoDB scans from this discriminator alone.
-		carrier.ExternScan = &plan.ExternScan{Type: node.ExternScan.Type}
+		carrier.ExternScan = &plan.ExternScan{Type: node.GetExternScan().GetType()}
 		return carrier
 	case plan.Node_FUNCTION_SCAN:
-		if node.TableDef == nil || node.TableDef.TblFunc == nil || node.TableDef.TblFunc.Name != "table_changes" {
+		if !IsSourceResolvingTableFunction(node) {
 			return nil
 		}
-		// isPrivilegeBearingTableScan identifies this function by name.
-		carrier.TableDef = &plan.TableDef{
-			TableType: node.TableDef.TableType,
-			TblFunc:   &plan.TableFunction{Name: "table_changes"},
-		}
+		// Keep the function discriminator for authorization. Catalog validation
+		// uses the underlying source dependency recorded by the function binder.
+		carrier.TableDef.TblFunc = &plan.TableFunction{Name: node.TableDef.TblFunc.Name}
 		return carrier
 	default:
 		return nil
 	}
 }
 
-// windowValidationPrivilegeCarrierKey preserves distinct view and snapshot
+// validationPrivilegeCarrierKey preserves distinct view and snapshot
 // authorization contexts while coalescing repeated references to one relation.
-func windowValidationPrivilegeCarrierKey(node *plan.Node) string {
+func validationPrivilegeCarrierKey(node *plan.Node) string {
 	data, err := node.Marshal()
 	if err != nil {
 		panic(err) // Compact carriers contain only generated protobuf value fields.
@@ -1011,6 +1130,8 @@ func bindWindowSpec(
 		},
 	}
 	var typ *plan.Type
+	var yearNumericFrame bool
+	var yearStartRoundsUp, yearEndRoundsUp bool
 	switch ws.Frame.Type {
 	case tree.Rows:
 		typ = &plan.Type{Id: int32(types.T_uint64)}
@@ -1030,6 +1151,36 @@ func bindWindowSpec(
 			}
 			w.OrderBy[0].Expr = expr
 		}
+		if isNRange(ws.Frame) && !windowFrameHasIntervalBound(ws.Frame) &&
+			types.T(w.OrderBy[0].Expr.Typ.Id) == types.T_year {
+			// A YEAR key is temporal, yet its bounded numeric RANGE domain is
+			// numeric (#33171), and rule.GetConstantValue has no T_year literal,
+			// so binding the offset in the YEAR domain drops it and the executor
+			// reports a missing window frame bound parameter. Install the
+			// signed effective order key before the offset folds, so the key
+			// and the folded offset share the RANGE search's 64-bit domain.
+			// YEAR values are integers, so the membership a numeric offset
+			// selects depends only on which side of an integer threshold its
+			// boundary lands (PR 33446, review 6102317432 follow-up). Every
+			// bound therefore reduces to that integral distance -- the frame's
+			// low edge keeps Ceil(offset) when the boundary moves up,
+			// Floor(offset) otherwise, mirrored on the high edge -- on the
+			// exact bound value before the signed-integer cast, instead of
+			// coercing literals into one fixed fractional scale, which
+			// rounded 0.999999999999 PRECEDING up to 1 and silently widened
+			// the frame. Literal and prepared bounds take the same reduction
+			// in yearWindowFrameIntegerDistance.
+			i64 := types.T_int64.ToType().PlanType()
+			expr, err := appendCastBeforeExpr(b.GetContext(), w.OrderBy[0].Expr, i64)
+			if err != nil {
+				return nil, err
+			}
+			w.OrderBy[0].Expr = expr
+			yearNumericFrame = true
+			desc := ws.OrderBy[0].Direction == tree.Descending
+			yearStartRoundsUp = yearFrameBoundRoundsUp(true, ws.Frame.Start.Type == tree.Following, desc)
+			yearEndRoundsUp = yearFrameBoundRoundsUp(false, ws.Frame.End.Type == tree.Following, desc)
+		}
 		typ = rangeFrameBoundType(w.OrderBy[0].Expr.Typ)
 		t := types.Type{Oid: types.T(typ.Id)}
 		if consumerSpecific && !function.GetFunctionIsWinOrderFunByName(funcName) && isNRange(ws.Frame) && !t.IsNumericOrTemporal() {
@@ -1042,14 +1193,25 @@ func bindWindowSpec(
 		if isPreparedWindowIntervalBound(bound.Expr) && !isDirectPreparedWindowIntervalBound(bound.Expr) {
 			return nil, moerr.NewNotSupported(b.GetContext(), "prepared parameter markers in interval window frames")
 		}
-		if interval, ok := bound.Expr.(*tree.FuncExpr); ok && len(interval.Exprs) == 2 {
-			if _, isUnit := interval.Exprs[1].(*tree.TimeUnitExpr); isUnit {
-				if ws.Frame.Type != tree.Range {
-					return nil, moerr.NewParseError(b.GetContext(), "INTERVAL can only be used with RANGE frames")
-				}
-				if typ == nil || !(types.Type{Oid: types.T(typ.Id)}).IsTemporal() {
-					return nil, moerr.NewParseError(b.GetContext(), "RANGE INTERVAL frame requires a temporal ORDER BY expression")
-				}
+		if isWindowIntervalBoundExpr(bound.Expr) {
+			if ws.Frame.Type != tree.Range {
+				return nil, moerr.NewParseError(b.GetContext(), "INTERVAL can only be used with RANGE frames")
+			}
+			if typ == nil || !(types.Type{Oid: types.T(typ.Id)}).IsTemporal() {
+				return nil, moerr.NewParseError(b.GetContext(), "RANGE INTERVAL frame requires a temporal ORDER BY expression")
+			}
+			// MySQL 8 rejects an INTERVAL bound on a YEAR order key during
+			// semantic checking -- for EXPLAIN and SELECT alike -- with ER 3589,
+			// because YEAR orders numerically and has no interval arithmetic.
+			// T_year is the temporal id whose RANGE-search interval key domain
+			// is missing: the shared resolver implements DATE, TIME, DATETIME and
+			// TIMESTAMP only (decision D21). Reject the same frame here with that
+			// meaning instead of passing planning (#33396) and failing in the
+			// executor with an internal unsupported-type error.
+			if types.T(typ.Id) == types.T_year {
+				return nil, moerr.NewParseError(
+					b.GetContext(),
+					"Window '<unnamed window>' with RANGE frame has ORDER BY expression of numeric type, INTERVAL bound value not allowed")
 			}
 		}
 	}
@@ -1061,9 +1223,17 @@ func bindWindowSpec(
 	var err error
 	if ws.Frame.Start.Expr != nil {
 		if isWindowFrameParam(ws.Frame.Start.Expr) || isDirectPreparedWindowIntervalBound(ws.Frame.Start.Expr) {
-			w.Frame.Start.Val, err = b.bindPreparedWindowFrameBound(ws.Frame.Start.Expr, typ)
+			if yearNumericFrame {
+				w.Frame.Start.Val, err = b.bindYearPreparedWindowFrameBound(ws.Frame.Start.Expr, typ, yearStartRoundsUp)
+			} else {
+				w.Frame.Start.Val, err = b.bindPreparedWindowFrameBound(ws.Frame.Start.Expr, typ)
+			}
 		} else {
-			w.Frame.Start.Val, err = b.makeFrameConstValue(ws.Frame.Start.Expr, typ)
+			if yearNumericFrame {
+				w.Frame.Start.Val, err = b.makeYearFrameConstValue(ws.Frame.Start.Expr, typ, yearStartRoundsUp)
+			} else {
+				w.Frame.Start.Val, err = b.makeFrameConstValue(ws.Frame.Start.Expr, typ)
+			}
 		}
 		if err != nil {
 			return nil, err
@@ -1074,9 +1244,17 @@ func bindWindowSpec(
 	}
 	if ws.Frame.End.Expr != nil {
 		if isWindowFrameParam(ws.Frame.End.Expr) || isDirectPreparedWindowIntervalBound(ws.Frame.End.Expr) {
-			w.Frame.End.Val, err = b.bindPreparedWindowFrameBound(ws.Frame.End.Expr, typ)
+			if yearNumericFrame {
+				w.Frame.End.Val, err = b.bindYearPreparedWindowFrameBound(ws.Frame.End.Expr, typ, yearEndRoundsUp)
+			} else {
+				w.Frame.End.Val, err = b.bindPreparedWindowFrameBound(ws.Frame.End.Expr, typ)
+			}
 		} else {
-			w.Frame.End.Val, err = b.makeFrameConstValue(ws.Frame.End.Expr, typ)
+			if yearNumericFrame {
+				w.Frame.End.Val, err = b.makeYearFrameConstValue(ws.Frame.End.Expr, typ, yearEndRoundsUp)
+			} else {
+				w.Frame.End.Val, err = b.makeFrameConstValue(ws.Frame.End.Expr, typ)
+			}
 		}
 		if err != nil {
 			return nil, err
@@ -1087,6 +1265,108 @@ func bindWindowSpec(
 	}
 
 	return w, nil
+}
+
+// yearFrameBoundRoundsUp reports whether one numeric YEAR frame bound reduces
+// its exact offset with ceiling: DESC reverses which of PRECEDING and
+// FOLLOWING moves the boundary toward larger keys, and only the frame's
+// minimum-value edge keeps rows at or above it. That low edge holds every
+// integer key at Ceil(offset) when the offset moves its boundary up and at
+// Floor(offset) when it moves it down; the maximum-value edge mirrors it.
+// An ascending start and a descending end are the low edge.
+func yearFrameBoundRoundsUp(isStart bool, following bool, desc bool) bool {
+	movesUp := following != desc
+	lowEdge := (isStart && !desc) || (!isStart && desc)
+	return movesUp == lowEdge
+}
+
+// yearWindowFrameIntegerDistance reduces one bound's exact numerical
+// expression to the integral distance whose frame membership it selects
+// (PR 33446, review 6102317432) before the signed-integer coercion rounds
+// it: 0.999999999999 PRECEDING must stay below the 1 boundary while
+// 1.000000000001 PRECEDING must cross it, for literals and for every
+// prepared execution. Null bounds keep their null literal. Every numeric
+// domain that can carry a frame offset reduces exactly here through the
+// floor/ceiling overloads that domain already has, including a typed
+// DECIMAL(65,20) prepared parameter binding as decimal256: the signed cast
+// then only sees an already-integral distance, so it neither rounds a
+// fractional boundary away nor changes the wide-magnitude out-of-range
+// contract.
+func yearWindowFrameIntegerDistance(ctx context.Context, proc *process.Process, e *plan.Expr, roundsUp bool) (*plan.Expr, error) {
+	if e.GetLit() != nil && e.GetLit().Isnull {
+		return e, nil
+	}
+	if !roundsUp {
+		// Floor maps every negative offset to a negative distance, so the
+		// executor's non-negative RANGE validation already rejects the
+		// original value.
+		return bindFuncExprImplByPlanExpr(ctx, proc, "floor", []*plan.Expr{e}, true, nil, nil, false)
+	}
+	// Ceiling is the directional reduction for valid offsets, but it lifts
+	// every negative offset in (-1, 0) to zero, which slips past the
+	// executor's non-negative validation as a silently widened frame
+	// (review 6103000588). Guard the reduction on the original bound value:
+	// a negative parameter or literal reduces to -1 and takes the
+	// established "window RANGE frame bound must be a finite non-negative
+	// numeric value" rejection, while valid offsets keep their exact
+	// ceiling.
+	negative, err := bindFuncExprImplByPlanExpr(ctx, proc, "<",
+		[]*plan.Expr{e, makeYearFrameGuardLiteral(0)}, true, nil, nil, false)
+	if err != nil {
+		return nil, err
+	}
+	ceiling, err := bindFuncExprImplByPlanExpr(ctx, proc, "ceiling", []*plan.Expr{e}, true, nil, nil, false)
+	if err != nil {
+		return nil, err
+	}
+	return bindFuncExprImplByPlanExpr(ctx, proc, "if",
+		[]*plan.Expr{negative, makeYearFrameGuardLiteral(-1), ceiling}, true, nil, nil, false)
+}
+
+// makeYearFrameGuardLiteral builds the signed guard literal for the
+// integer-distance reduction: the comparison zero against the bound's own
+// domain and the fixed negative distance that routes a rejected bound
+// into the executor's established non-negative validation.
+func makeYearFrameGuardLiteral(v int64) *plan.Expr {
+	return &plan.Expr{
+		Typ:  types.T_int64.ToType().PlanType(),
+		Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_I64Val{I64Val: v}}},
+	}
+}
+
+// makeYearFrameConstValue binds one numeric YEAR frame bound through the
+// shared admission, evaluation and view-binding contracts, with the
+// integer-distance reduction inserted before the signed-integer cast.
+func (b *baseBinder) makeYearFrameConstValue(expr tree.Expr, typ *plan.Type, roundsUp bool) (*plan.Expr, error) {
+	return makeWindowFrameConstValue(b.baseBindExpr, b.builder.compCtx.GetProcess(), b.GetContext(), expr, typ,
+		func(e *plan.Expr) (*plan.Expr, error) {
+			return yearWindowFrameIntegerDistance(b.GetContext(), b.builder.compCtx.GetProcess(), e, roundsUp)
+		})
+}
+
+// bindYearPreparedWindowFrameBound threads a prepared numeric YEAR frame
+// bound through the same reusability and cast contracts as
+// bindPreparedWindowFrameBound, reducing the parameter's exact value to its
+// integral distance at every execution instead of letting the integer cast
+// round it.
+func (b *baseBinder) bindYearPreparedWindowFrameBound(expr tree.Expr, typ *plan.Type, roundsUp bool) (*plan.Expr, error) {
+	if b.builder == nil || !b.builder.isReusablePlan() {
+		return nil, moerr.NewInvalidInput(b.GetContext(), "only prepare statement can use ? expr")
+	}
+	if typ == nil {
+		return nil, moerr.NewInvalidInput(b.GetContext(), "window frame bound parameter requires a target type")
+	}
+	bound, err := b.impl.BindExpr(expr, 0, true)
+	if err != nil {
+		return nil, err
+	}
+	// Interval-shaped bounds never reach the YEAR numeric frame: the binder
+	// rejected them before this specialization.
+	bound, err = yearWindowFrameIntegerDistance(b.GetContext(), b.builder.compCtx.GetProcess(), bound, roundsUp)
+	if err != nil {
+		return nil, err
+	}
+	return appendCastBeforeExpr(b.GetContext(), bound, *typ)
 }
 
 // rangeFrameBoundType returns the arithmetic domain used to fold and carry a
@@ -1272,8 +1552,11 @@ func validateIndicatorWindowSpec(
 	if defines.IsNoEvaluationViewBinding(ctx) {
 		return nil
 	}
-	period, ok := constantFoldedPeriod(fn.Args[1], proc)
-	if !ok || period < 1 || period > 1024 {
+	period, err := constantFoldedPeriod(ctx, fn.Args[1], proc)
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if err != nil || period < 1 || period > 1024 {
 		return moerr.NewInvalidInputf(ctx,
 			"period argument of %s must be a constant integer in [1, 1024]", funcName)
 	}
@@ -1289,57 +1572,37 @@ func validateIndicatorWindowSpec(
 // itself refuses to fold volatile, real-time, aggregate or window
 // functions, expressions that evaluate only with warnings, and errors, so
 // every such form plus non-constant inputs, NULL and non-integer results
-// reports !ok and rejects with the pinned section-4 diagnostic. Without a
+// is rejected by the caller's period check. Without a
 // process (builder-less unit-test stubs) only a directly-bound integer
 // literal qualifies. The folded value decides admission only; the executed
 // period still flows through the argument expression's own evaluation and
 // the executor-side per-row validation.
-func constantFoldedPeriod(expr *plan.Expr, proc *process.Process) (int64, bool) {
+func constantFoldedPeriod(ctx context.Context, expr *plan.Expr, proc *process.Process) (int64, error) {
 	if expr == nil {
-		return 0, false
+		return 0, nil
 	}
 	folded := expr
 	if proc != nil {
 		var err error
-		folded, err = ConstantFold(batch.EmptyForConstFoldBatch, DeepCopyExpr(expr), proc, false, true)
+		folded, err = foldBoundConstant(ctx, DeepCopyExpr(expr), proc)
 		if err != nil {
-			return 0, false
+			return 0, err
 		}
-	} else if folded.GetLit() == nil {
-		return 0, false
-	}
-	if folded.Typ.Id == int32(types.T_any) {
-		return 0, false
 	}
 	if !types.T(folded.Typ.Id).IsInteger() {
-		return 0, false
+		return 0, nil
 	}
 	lit := folded.GetLit()
 	if lit == nil || lit.Isnull {
-		return 0, false
+		return 0, nil
 	}
-	switch val := lit.Value.(type) {
-	case *plan.Literal_I8Val:
-		return int64(val.I8Val), true
-	case *plan.Literal_I16Val:
-		return int64(val.I16Val), true
-	case *plan.Literal_I32Val:
-		return int64(val.I32Val), true
-	case *plan.Literal_I64Val:
-		return val.I64Val, true
-	case *plan.Literal_U8Val:
-		return int64(val.U8Val), true
-	case *plan.Literal_U16Val:
-		return int64(val.U16Val), true
-	case *plan.Literal_U32Val:
-		return int64(val.U32Val), true
-	case *plan.Literal_U64Val:
-		if val.U64Val > math.MaxInt64 {
-			return 0, false
-		}
-		return int64(val.U64Val), true
+	if value, ok := literalSignedValue(lit); ok {
+		return value, nil
 	}
-	return 0, false
+	if value, ok := literalUnsignedValue(lit); ok && value <= math.MaxInt64 {
+		return int64(value), nil
+	}
+	return 0, nil
 }
 
 func isWindowFrameParam(expr tree.Expr) bool {
@@ -1362,6 +1625,27 @@ func isPreparedWindowIntervalBound(expr tree.Expr) bool {
 		return false
 	}
 	return hasWindowFrameParam(interval)
+}
+
+// isWindowIntervalBoundExpr reports whether one frame bound is the
+// INTERVAL n unit function form the RANGE binder treats as an interval bound.
+func isWindowIntervalBoundExpr(expr tree.Expr) bool {
+	interval, ok := expr.(*tree.FuncExpr)
+	if !ok || len(interval.Exprs) != 2 {
+		return false
+	}
+	_, ok = interval.Exprs[1].(*tree.TimeUnitExpr)
+	return ok
+}
+
+// windowFrameHasIntervalBound reports whether either bound of the frame is
+// interval-shaped. A YEAR order key keeps its temporal domain for such frames
+// so the binder can distinguish the numeric-offset install from the interval
+// rejection, instead of silently folding the offset into the numeric domain.
+func windowFrameHasIntervalBound(f *tree.FrameClause) bool {
+	return f != nil &&
+		((f.Start != nil && isWindowIntervalBoundExpr(f.Start.Expr)) ||
+			(f.End != nil && isWindowIntervalBoundExpr(f.End.Expr)))
 }
 
 func hasWindowFrameParam(expr tree.Expr) bool {
@@ -1596,6 +1880,7 @@ func makeWindowFrameConstValue(
 	bindCtx context.Context,
 	expr tree.Expr,
 	typ *plan.Type,
+	wrap ...func(*plan.Expr) (*plan.Expr, error),
 ) (*plan.Expr, error) {
 	e, err := baseBindExpr(expr, 0, true)
 	if err != nil {
@@ -1612,6 +1897,12 @@ func makeWindowFrameConstValue(
 	}
 	if typ == nil {
 		return e, nil
+	}
+	if len(wrap) > 0 && wrap[0] != nil {
+		e, err = wrap[0](e)
+		if err != nil {
+			return nil, err
+		}
 	}
 	e, err = appendCastBeforeExpr(bindCtx, e, *typ)
 	if err != nil {
@@ -1655,7 +1946,7 @@ func makeWindowFrameConstValue(
 			Len: int32(vec.Length()), Data: data, DecimalLiteralRequiresV82: requiresDecimal,
 		}}}, nil
 	}
-	c := rule.GetConstantValue(vec, false, 0)
+	c := rule.GetConstantValue(vec, false, 0, rule.ExprStringSource(e, proc))
 	rule.PreserveFoldedDecimalLiteralSemantics(e, c)
 
 	return &plan.Expr{
@@ -1776,6 +2067,7 @@ func resetWindowIntervalExpr(bindCtx context.Context, proc *process.Process, e *
 		return e, nil
 	}
 
+	proc = processForBoundExpr(bindCtx, numberExpr, proc)
 	executor, err := colexec.NewExpressionExecutor(proc, numberExpr)
 	if err != nil {
 		return nil, err
@@ -1785,7 +2077,7 @@ func resetWindowIntervalExpr(bindCtx context.Context, proc *process.Process, e *
 	if err != nil {
 		return nil, err
 	}
-	c := rule.GetConstantValue(vec, false, 0)
+	c := rule.GetConstantValue(vec, false, 0, rule.ExprStringSource(numberExpr, proc))
 
 	var finalValue int64
 	if c.Isnull {

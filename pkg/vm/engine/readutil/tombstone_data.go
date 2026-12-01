@@ -21,6 +21,7 @@ import (
 	"slices"
 	"sort"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
@@ -337,20 +338,14 @@ func (tomb *tombstoneData) PrefetchTombstones(
 
 func (tomb *tombstoneData) ApplyInMemTombstones(
 	bid *types.Blockid,
-	rowsOffset []int64,
+	rows *bitmap.Bitmap,
 	deleted *objectio.Bitmap,
-) (left []int64) {
-
-	left = rowsOffset
-
+) {
 	if len(tomb.rowids) == 0 {
 		return
 	}
-
 	// is the tomb.rowIds sorted?
-	FastApplyDeletesByRowIds(bid, &left, deleted, tomb.rowids, true)
-
-	return
+	FastApplyDeletesByRowIds(bid, rows, deleted, tomb.rowids, true)
 }
 
 func (tomb *tombstoneData) ApplyPersistedTombstones(
@@ -358,13 +353,11 @@ func (tomb *tombstoneData) ApplyPersistedTombstones(
 	fs fileservice.FileService,
 	snapshot *types.TS,
 	bid *types.Blockid,
-	rowsOffset []int64,
+	rows *bitmap.Bitmap,
 	deletedMask *objectio.Bitmap,
-) (left []int64, err error) {
-
-	left = rowsOffset
-	if tomb.files.Len() == 0 {
-		return
+) error {
+	if tomb.files.Len() == 0 || rows != nil && rows.IsEmpty() {
+		return nil
 	}
 
 	var curr int
@@ -377,15 +370,12 @@ func (tomb *tombstoneData) ApplyPersistedTombstones(
 		return tomb.files.Get(i), nil
 	}
 
-	release := func() {}
-	if deletedMask == nil {
+	if rows != nil || deletedMask == nil {
 		bm := objectio.GetReusableBitmap()
+		defer bm.Release()
 		deletedMask = &bm
-		release = bm.Release
 	}
-	defer release()
-
-	if err = ioutil.GetTombstonesByBlockId(
+	if err := ioutil.GetTombstonesByBlockId(
 		ctx,
 		snapshot,
 		bid,
@@ -393,16 +383,12 @@ func (tomb *tombstoneData) ApplyPersistedTombstones(
 		deletedMask,
 		fs,
 	); err != nil {
-		return nil, err
+		return err
 	}
-
-	if len(rowsOffset) != 0 {
-		left = RemoveIf(rowsOffset, func(t int64) bool {
-			return deletedMask.Contains(uint64(t))
-		})
+	if rows != nil {
+		rows.AndNot(deletedMask.Bitmap())
 	}
-
-	return left, nil
+	return nil
 }
 
 func (tomb *tombstoneData) SortInMemory() {
@@ -429,19 +415,17 @@ func (tomb *tombstoneData) Merge(other engine.Tombstoner) error {
 	)
 }
 
-func RowIdsToOffset(
+// RowIdsToRows sets in rows the row offsets of the rowIds not in skipMask.
+// rows covers the block's rows.
+func RowIdsToRows(
 	rowIds []types.Rowid,
 	skipMask objectio.Bitmap,
-) []int64 {
-
-	ret := make([]int64, 0, 10)
+	rows *bitmap.Bitmap,
+) {
 	for i, rowId := range rowIds {
 		if skipMask.Contains(uint64(i)) {
 			continue
 		}
-		offset := rowId.GetRowOffset()
-		ret = append(ret, int64(offset))
+		rows.Add(uint64(rowId.GetRowOffset()))
 	}
-
-	return ret
 }

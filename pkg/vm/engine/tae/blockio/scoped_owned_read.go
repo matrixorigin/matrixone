@@ -16,6 +16,9 @@ package blockio
 
 import (
 	"context"
+	"slices"
+
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -25,7 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
-	"slices"
 )
 
 func scopedOwnedColumns(request *engine.ReaderFilterRequest, width int) bool {
@@ -83,10 +85,7 @@ func blockDataReadScopedOwned(ctx context.Context, info *objectio.BlockInfo, col
 		if err != nil {
 			return err
 		}
-		count := rows
-		if !selected.All {
-			count = len(selected.Sels)
-		}
+		count := selected.Count(rows)
 		if err = validateReaderFilterResult(selected, rows, count); err != nil {
 			return err
 		}
@@ -101,25 +100,29 @@ func blockDataReadScopedOwned(ctx context.Context, info *objectio.BlockInfo, col
 					destination.CleanOnlyData()
 					continue
 				}
-				if selected.All {
+				switch {
+				case selected.All:
 					err = destination.UnionBatch(inputs[i], 0, rows, nil, mp)
-				} else {
+				case selected.Mask != nil:
+					err = destination.UnionByMask(inputs[i], selected.Mask, mp)
+				default:
 					err = destination.Union(inputs[i], selected.Sels, mp)
 				}
 				if err != nil {
 					return err
 				}
-				inputs[i].CopyExpressionMetadataTo(destination)
 			} else if !selected.All {
-				if err = destination.Shrink(selected.Sels, false, mp); err != nil {
+				if selected.Mask != nil {
+					err = destination.ShrinkByMask(selected.Mask, false, 0, mp)
+				} else {
+					err = destination.ShrinkByRows(selected.Sels, mp)
+				}
+				if err != nil {
 					return err
 				}
 			}
 		}
 		output.SetRowCount(count)
-		if request.ObserveSelection != nil {
-			request.ObserveSelection(count, 0, 0)
-		}
 		return nil
 	})
 	if err != nil {
@@ -128,9 +131,16 @@ func blockDataReadScopedOwned(ctx context.Context, info *objectio.BlockInfo, col
 	if output.RowCount() == 0 {
 		return nil
 	}
-	var physicalRows []int64
+	var (
+		physicalRows *bitmap.Bitmap // nil: every row
+		keptBuf      bitmap.Bitmap
+	)
+	defer keptBuf.Free()
 	if !selected.All {
-		physicalRows = selected.Sels
+		// The late columns load by the kept rows' mask.
+		if physicalRows, err = filterResultMask(selected, int(info.MetaLocation().Rows()), &keptBuf, mp); err != nil {
+			return err
+		}
 	}
 	// The pinned early read has ended; reuse its non-owning operands for the
 	// same late materialization helper, retaining only schema-sized storage.

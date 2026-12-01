@@ -38,9 +38,9 @@ func BenchmarkIntegerMembership(b *testing.B) {
 				for _, build := range []bool{false, true} {
 					b.Run(fmt.Sprintf("%s/set%d/rows%d/build%t", shape, n, rows, build), func(b *testing.B) {
 						proc := testutil.NewProcess(b)
-						list := vector.NewVec(types.T_int32.ToType())
+						list := vector.NewVec(types.T_int32.ToType(), proc.Mp())
 						defer list.Free(proc.Mp())
-						input := vector.NewVec(types.T_int32.ToType())
+						input := vector.NewVec(types.T_int32.ToType(), proc.Mp())
 						defer input.Free(proc.Mp())
 						stride := 2
 						if strings.HasPrefix(shape, "sparse") {
@@ -69,7 +69,7 @@ func BenchmarkIntegerMembership(b *testing.B) {
 						fn, _, _, _ := ov.GetExecuteMethod()
 						params := []*vector.Vector{input, list}
 						require.NoError(b, out.PreExtendAndReset(rows))
-						require.NoError(b, fn(params, out, proc, rows, nil))
+						require.NoError(b, fn(params, out, proc, rows))
 						b.ReportAllocs()
 						b.ResetTimer()
 						for i := 0; i < b.N; i++ {
@@ -79,7 +79,7 @@ func BenchmarkIntegerMembership(b *testing.B) {
 							if err := out.PreExtendAndReset(rows); err != nil {
 								b.Fatal(err)
 							}
-							if err := fn(params, out, proc, rows, nil); err != nil {
+							if err := fn(params, out, proc, rows); err != nil {
 								b.Fatal(err)
 							}
 						}

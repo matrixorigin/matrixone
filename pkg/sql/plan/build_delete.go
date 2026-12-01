@@ -39,8 +39,12 @@ func buildDelete(stmt *tree.Delete, ctx CompilerContext, isPrepareStmt bool) (*P
 		return nil, err
 	}
 	builder := NewQueryBuilder(plan.Query_SELECT, ctx, isPrepareStmt, false)
+	builder.zeroScalarPolicy = zeroScalarRetainOnly
 
 	queryBindCtx := NewBindContext(builder, nil)
+	if err = builder.enableDeleteTargetRewrites(queryBindCtx, stmt, tblInfo.alias, tblInfo.tableDefs); err != nil {
+		return nil, err
+	}
 	lastNodeId, colName2Idx, err := deleteToSelect(builder, queryBindCtx, stmt, tblInfo)
 	if err != nil {
 		return nil, err
@@ -77,7 +81,7 @@ func buildDelete(stmt *tree.Delete, ctx CompilerContext, isPrepareStmt bool) (*P
 	beginIdx := 0
 	// needLockTable := !tblInfo.isMulti && stmt.Where == nil && stmt.Limit == nil
 	// todo will do not lock table now.
-	unrestrictedDelete := isUnrestrictedDelete(stmt, len(tblInfo.tableDefs))
+	unrestrictedDelete := len(builder.dmlRewriteTargets) == 0 && isUnrestrictedDelete(stmt, len(tblInfo.tableDefs))
 	needLockTable := unrestrictedDelete
 	for i, tableDef := range tblInfo.tableDefs {
 		deleteBindCtx := NewBindContext(builder, nil)
@@ -114,6 +118,12 @@ func buildDelete(stmt *tree.Delete, ctx CompilerContext, isPrepareStmt bool) (*P
 	builder.replaceLegacyDMLSourceStep(sourceOutputStep)
 	reduceSinkSinkScanNodes(query)
 	builder.tempOptimizeForDML()
+	if len(builder.irregularDeleteRuntimeFilters) > 0 {
+		// Legacy multi-target DELETE appends irregular-index maintenance after
+		// createQuery as well. Finalize its late scan filters only after the
+		// maintenance joins have their final statistics and placement.
+		builder.determineShuffleForDMLSteps()
+	}
 	applyLockTableFallback(builder)
 	if err = builder.refreshCorrelationBindings(); err != nil {
 		return nil, err

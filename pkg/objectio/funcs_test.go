@@ -23,6 +23,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -525,7 +526,7 @@ func TestConstructorFactoryReleasesDecompressionDataOnError(t *testing.T) {
 
 func TestColumnCacheConstructorValidatesAndMarksV2(t *testing.T) {
 	mp := mpool.MustNewZero()
-	source := vector.NewVec(types.T_varchar.ToType())
+	source := vector.NewVec(types.T_varchar.ToType(), mp)
 	require.NoError(t, vector.AppendBytes(source, []byte("value longer than inline storage"), false, mp))
 	payload, err := source.MarshalBinary()
 	require.NoError(t, err)
@@ -551,13 +552,13 @@ func TestColumnCacheConstructorValidatesAndMarksV2(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "value longer than inline storage", obj.(*vector.Vector).GetStringAt(0))
 
-	target := vector.NewVecFromReuse()
+	target := new(vector.Vector)
 	require.NoError(t, MustVectorToCached(target, cacheData))
 	require.Equal(t, "value longer than inline storage", target.GetStringAt(0))
 
-	ownedTarget := vector.NewVecFromReuse()
+	ownedTarget := new(vector.Vector)
 	require.NoError(t, MustVectorToCachedWithMpool(ownedTarget, cacheData, mp))
-	require.False(t, ownedTarget.NeedDup())
+	require.False(t, ownedTarget.IsReadOnly())
 	require.Equal(t, "value longer than inline storage", ownedTarget.GetStringAt(0))
 	invalidOffset := uint32(len(encoded) + 1)
 	copy(ownedTarget.GetData()[4:8], types.EncodeUint32(&invalidOffset))
@@ -577,7 +578,7 @@ func TestCopyCachedVectorRowsMaterializesOnlySelectedRows(t *testing.T) {
 	)
 
 	writerMP := mpool.MustNewZero()
-	source := vector.NewVec(types.T_varchar.ToType())
+	source := vector.NewVec(types.T_varchar.ToType(), writerMP)
 	for i := 0; i < rowCount; i++ {
 		value := bytes.Repeat([]byte{byte('a' + i%26)}, valueLen)
 		require.NoError(t, vector.AppendBytes(source, value, false, writerMP))
@@ -603,7 +604,7 @@ func TestCopyCachedVectorRowsMaterializesOnlySelectedRows(t *testing.T) {
 	defer mpool.DeleteMPool(queryMP)
 
 	sels := []int64{0, 7, 511, 1024, 2047, 4095, 6000, 7001, 8000, 8191}
-	selected := vector.NewOffHeapVecWithType(types.T_varchar.ToType())
+	selected := vector.NewVec(types.T_varchar.ToType(), queryMP)
 	require.NoError(t, CopyCachedVectorRows(selected, cacheData, sels, queryMP))
 	require.Equal(t, len(sels), selected.Length())
 	for i, sel := range sels {
@@ -617,25 +618,25 @@ func TestCopyCachedVectorRowsMaterializesOnlySelectedRows(t *testing.T) {
 	// The result owns its payload. Mutating it cannot invalidate the cache's
 	// validation marker or affect a later selected-row materialization.
 	selected.GetBytesAt(0)[0] = 'X'
-	again := vector.NewOffHeapVecWithType(types.T_varchar.ToType())
+	again := vector.NewVec(types.T_varchar.ToType(), queryMP)
 	require.NoError(t, CopyCachedVectorRows(again, cacheData, sels[:1], queryMP))
 	require.Equal(t, bytes.Repeat([]byte{'a'}, valueLen), again.GetBytesAt(0))
 	probe := &validatedVectorBytesProbe{
 		backing: cacheData.(validatedVectorCacheDataMarker).validatedVectorBackingForScope(),
 	}
-	probeResult := vector.NewOffHeapVecWithType(types.T_varchar.ToType())
+	probeResult := vector.NewVec(types.T_varchar.ToType(), queryMP)
 	require.NoError(t, CopyCachedVectorRows(probeResult, probe, sels[:1], queryMP))
 	require.Zero(t, probe.bytesCalls.Load(), "sealed backing must not be cloned before scoped materialization")
 
-	invalidRows := vector.NewOffHeapVecWithType(types.T_varchar.ToType())
+	invalidRows := vector.NewVec(types.T_varchar.ToType(), queryMP)
 	require.NotPanics(t, func() {
 		err = CopyCachedVectorRows(invalidRows, cacheData, []int64{-1, rowCount}, queryMP)
 	})
 	require.Error(t, err)
 	require.Zero(t, invalidRows.Length())
-	wrongType := vector.NewOffHeapVecWithType(types.T_int64.ToType())
+	wrongType := vector.NewVec(types.T_int64.ToType(), queryMP)
 	require.Error(t, CopyCachedVectorRows(wrongType, cacheData, sels[:1], queryMP))
-	widerType := vector.NewOffHeapVecWithType(types.New(types.T_varchar, 512, 0))
+	widerType := vector.NewVec(types.New(types.T_varchar, 512, 0), queryMP)
 	require.NoError(t, CopyCachedVectorRows(widerType, cacheData, sels[:1], queryMP))
 	require.Equal(t, bytes.Repeat([]byte{'a'}, valueLen), widerType.GetBytesAt(0))
 	window, err := MaterializeCachedVectorWindow(cacheData, 7000, 3, queryMP)
@@ -654,7 +655,7 @@ func TestCopyCachedVectorRowsMaterializesOnlySelectedRows(t *testing.T) {
 	probeSearch := &validatedVectorBytesProbe{
 		backing: cacheData.(validatedVectorCacheDataMarker).validatedVectorBackingForScope(),
 	}
-	searched, err := SearchCachedVector(
+	searched, err := searchCachedRows(
 		fileservice.IOEntry{CachedData: probeSearch},
 		search,
 		false,
@@ -668,7 +669,7 @@ func TestCopyCachedVectorRowsMaterializesOnlySelectedRows(t *testing.T) {
 	require.Equal(t, expectedSearch, searched)
 
 	require.NotPanics(t, func() {
-		_, err = SearchCachedVector(
+		_, err = searchCachedRows(
 			fileservice.IOEntry{},
 			search,
 			false,
@@ -677,7 +678,7 @@ func TestCopyCachedVectorRowsMaterializesOnlySelectedRows(t *testing.T) {
 	require.Error(t, err)
 
 	wrongOIDSearch := NewReadFilterSearch(types.T_char, [][]byte{[]byte("not present")})
-	allRows, err := SearchCachedVector(
+	allRows, err := searchCachedRows(
 		fileservice.IOEntry{CachedData: cacheData},
 		wrongOIDSearch,
 		false,
@@ -687,7 +688,7 @@ func TestCopyCachedVectorRowsMaterializesOnlySelectedRows(t *testing.T) {
 
 	// Copying the complete 8192-row payload cannot fit in this pool. The same
 	// bounded pool succeeds above because only ten selected values are copied.
-	whole := vector.NewOffHeapVecWithType(types.T_varchar.ToType())
+	whole := vector.NewVec(types.T_varchar.ToType(), queryMP)
 	require.Error(t, CopyCachedVectorAll(whole, cacheData, queryMP))
 
 	selected.Free(queryMP)
@@ -702,7 +703,7 @@ func TestCopyCachedVectorRowsMaterializesOnlySelectedRows(t *testing.T) {
 
 func TestSearchCachedVectorTopNDoesNotCloneSealedBacking(t *testing.T) {
 	mp := mpool.MustNewZero()
-	source := vector.NewVec(types.T_array_float32.ToType())
+	source := vector.NewVec(types.T_array_float32.ToType(), mp)
 	for _, row := range [][]float32{{10, 10}, {1, 2}, {5, 5}} {
 		require.NoError(t, vector.AppendBytes(
 			source,
@@ -751,7 +752,7 @@ func TestReadFilterSearchMatchesLegacyVarlenPredicates(t *testing.T) {
 	defer mpool.DeleteMPool(mp)
 
 	makeVector := func(values []string) *vector.Vector {
-		vec := vector.NewVec(types.T_varchar.ToType())
+		vec := vector.NewVec(types.T_varchar.ToType(), mp)
 		for _, value := range values {
 			require.NoError(t, vector.AppendBytes(vec, []byte(value), false, mp))
 		}
@@ -778,9 +779,9 @@ func TestReadFilterSearchMatchesLegacyVarlenPredicates(t *testing.T) {
 			search: NewReadFilterSearch(types.T_varchar, exactValues),
 			expected: func(vec *vector.Vector, sorted bool) []int64 {
 				if sorted {
-					return vector.VarlenBinarySearchOffsetByValFactory(exactValues)(vec)
+					return searchRows(vector.VarlenBinarySearchOffsetByValFactory(exactValues), vec)
 				}
-				return vector.VarlenLinearSearchOffsetByValFactory(exactValues)(vec)
+				return searchRows(vector.VarlenLinearSearchOffsetByValFactory(exactValues), vec)
 			},
 		},
 		{
@@ -788,9 +789,9 @@ func TestReadFilterSearchMatchesLegacyVarlenPredicates(t *testing.T) {
 			search: NewReadFilterPrefixSearch(types.T_varchar, [][]byte{[]byte("ab")}),
 			expected: func(vec *vector.Vector, sorted bool) []int64 {
 				if sorted {
-					return vector.CollectOffsetsByPrefixEqFactory([]byte("ab"))(vec)
+					return searchRows(vector.CollectOffsetsByPrefixEqFactory([]byte("ab")), vec)
 				}
-				return vector.LinearCollectOffsetsByPrefixEqFactory([]byte("ab"))(vec)
+				return searchRows(vector.LinearCollectOffsetsByPrefixEqFactory([]byte("ab")), vec)
 			},
 		},
 		{
@@ -798,37 +799,37 @@ func TestReadFilterSearchMatchesLegacyVarlenPredicates(t *testing.T) {
 			search: NewReadFilterPrefixSearch(types.T_varchar, prefixValues),
 			expected: func(vec *vector.Vector, sorted bool) []int64 {
 				if sorted {
-					return vector.CollectOffsetsByPrefixInFactory(prefixNeedles)(vec)
+					return searchRows(vector.CollectOffsetsByPrefixInFactory(prefixNeedles), vec)
 				}
-				return vector.LinearCollectOffsetsByPrefixInFactory(prefixNeedles)(vec)
+				return searchRows(vector.LinearCollectOffsetsByPrefixInFactory(prefixNeedles), vec)
 			},
 		},
 		{
 			name:   "less-open",
 			search: NewReadFilterLessSearch(types.T_varchar, []byte("b"), false),
 			expected: func(vec *vector.Vector, sorted bool) []int64 {
-				return vector.VarlenSearchOffsetByLess([]byte("b"), false, sorted)(vec)
+				return searchRows(vector.VarlenSearchOffsetByLess([]byte("b"), false, sorted), vec)
 			},
 		},
 		{
 			name:   "less-closed",
 			search: NewReadFilterLessSearch(types.T_varchar, []byte("b"), true),
 			expected: func(vec *vector.Vector, sorted bool) []int64 {
-				return vector.VarlenSearchOffsetByLess([]byte("b"), true, sorted)(vec)
+				return searchRows(vector.VarlenSearchOffsetByLess([]byte("b"), true, sorted), vec)
 			},
 		},
 		{
 			name:   "greater-open",
 			search: NewReadFilterGreaterSearch(types.T_varchar, []byte("ab"), false),
 			expected: func(vec *vector.Vector, sorted bool) []int64 {
-				return vector.VarlenSearchOffsetByGreat([]byte("ab"), false, sorted)(vec)
+				return searchRows(vector.VarlenSearchOffsetByGreat([]byte("ab"), false, sorted), vec)
 			},
 		},
 		{
 			name:   "greater-closed",
 			search: NewReadFilterGreaterSearch(types.T_varchar, []byte("ab"), true),
 			expected: func(vec *vector.Vector, sorted bool) []int64 {
-				return vector.VarlenSearchOffsetByGreat([]byte("ab"), true, sorted)(vec)
+				return searchRows(vector.VarlenSearchOffsetByGreat([]byte("ab"), true, sorted), vec)
 			},
 		},
 	}
@@ -838,9 +839,9 @@ func TestReadFilterSearchMatchesLegacyVarlenPredicates(t *testing.T) {
 			search: NewReadFilterBetweenSearch(types.T_varchar, []byte("aa"), []byte("ba"), hint),
 			expected: func(vec *vector.Vector, sorted bool) []int64 {
 				if sorted {
-					return vector.CollectOffsetsByBetweenString("aa", "ba", hint)(vec)
+					return searchRows(vector.CollectOffsetsByBetweenString("aa", "ba", hint), vec)
 				}
-				return vector.LinearCollectOffsetsByBetweenString("aa", "ba", hint)(vec)
+				return searchRows(vector.LinearCollectOffsetsByBetweenString("aa", "ba", hint), vec)
 			},
 		})
 		cases = append(cases, searchCase{
@@ -849,14 +850,14 @@ func TestReadFilterSearchMatchesLegacyVarlenPredicates(t *testing.T) {
 			expected: func(vec *vector.Vector, sorted bool) []int64 {
 				if hint == 0 {
 					if sorted {
-						return vector.CollectOffsetsByPrefixBetweenFactory([]byte("a"), []byte("b"))(vec)
+						return searchRows(vector.CollectOffsetsByPrefixBetweenFactory([]byte("a"), []byte("b")), vec)
 					}
-					return vector.LinearCollectOffsetsByPrefixBetweenFactory([]byte("a"), []byte("b"))(vec)
+					return searchRows(vector.LinearCollectOffsetsByPrefixBetweenFactory([]byte("a"), []byte("b")), vec)
 				}
 				if sorted {
-					return vector.CollectOffsetsByPrefixInRangeFactory([]byte("a"), []byte("b"), hint)(vec)
+					return searchRows(vector.CollectOffsetsByPrefixInRangeFactory([]byte("a"), []byte("b"), hint), vec)
 				}
-				return vector.LinearCollectOffsetsByPrefixInRangeFactory([]byte("a"), []byte("b"), hint)(vec)
+				return searchRows(vector.LinearCollectOffsetsByPrefixInRangeFactory([]byte("a"), []byte("b"), hint), vec)
 			},
 		})
 	}
@@ -868,7 +869,7 @@ func TestReadFilterSearchMatchesLegacyVarlenPredicates(t *testing.T) {
 				if sorted {
 					vec = sortedVec
 				}
-				require.Equal(t, test.expected(vec, sorted), test.search.search(vec, sorted))
+				require.Equal(t, test.expected(vec, sorted), filterSearchRows(test.search, vec, sorted))
 			})
 		}
 	}
@@ -877,36 +878,37 @@ func TestReadFilterSearchMatchesLegacyVarlenPredicates(t *testing.T) {
 		NewReadFilterSearch(types.T_varchar, [][]byte{[]byte("aa"), []byte("b")}),
 		NewReadFilterPrefixSearch(types.T_varchar, [][]byte{[]byte("a")}),
 	)
-	require.Equal(t, []int64{0, 1, 2, 3, 4}, combined.search(sortedVec, true))
+	require.Equal(t, []int64{0, 1, 2, 3, 4}, filterSearchRows(combined, sortedVec, true))
 
 	constVec, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte("ab"), 4, mp)
 	require.NoError(t, err)
-	require.Equal(t, []int64{0, 1, 2, 3}, NewReadFilterSearch(
+	require.Equal(t, []int64{0, 1, 2, 3}, filterSearchRows(NewReadFilterSearch(
 		types.T_varchar, [][]byte{[]byte("ab")},
-	).search(constVec, true))
-	require.Equal(t, []int64{3, 2, 1, 0}, NewReadFilterGreaterSearch(
+	), constVec, true))
+	// A greater search sets rows in a bitmap, so its rows are ascending.
+	require.Equal(t, []int64{0, 1, 2, 3}, filterSearchRows(NewReadFilterGreaterSearch(
 		types.T_varchar, []byte("aa"), false,
-	).search(constVec, true))
+	), constVec, true))
 	constVec.Free(mp)
 
 	constNull := vector.NewConstNull(types.T_varchar.ToType(), 4, mp)
-	require.Equal(t, []int64{0, 1, 2, 3}, NewReadFilterSearch(
+	require.Equal(t, []int64{0, 1, 2, 3}, filterSearchRows(NewReadFilterSearch(
 		types.T_varchar, [][]byte{[]byte("ab")},
-	).search(constNull, true))
+	), constNull, true))
 	constNull.Free(mp)
-	flatNull := vector.NewVec(types.T_varchar.ToType())
+	flatNull := vector.NewVec(types.T_varchar.ToType(), mp)
 	require.NoError(t, vector.AppendBytes(flatNull, []byte("ab"), false, mp))
 	require.NoError(t, vector.AppendBytes(flatNull, nil, true, mp))
-	require.Equal(t, []int64{0, 1}, NewReadFilterSearch(
+	require.Equal(t, []int64{0, 1}, filterSearchRows(NewReadFilterSearch(
 		types.T_varchar, [][]byte{[]byte("missing")},
-	).search(flatNull, false))
+	), flatNull, false))
 	flatNull.Free(mp)
 
-	wrongOID := vector.NewVec(types.T_char.ToType())
+	wrongOID := vector.NewVec(types.T_char.ToType(), mp)
 	require.NoError(t, vector.AppendBytes(wrongOID, []byte("missing"), false, mp))
-	require.Equal(t, []int64{0}, NewReadFilterSearch(
+	require.Equal(t, []int64{0}, filterSearchRows(NewReadFilterSearch(
 		types.T_varchar, [][]byte{[]byte("ab")},
-	).search(wrongOID, false))
+	), wrongOID, false))
 	wrongOID.Free(mp)
 }
 
@@ -936,7 +938,7 @@ func TestCachedCommitTSHelpersBroadcastConstants(t *testing.T) {
 
 	matched, usable, err := AnyCachedTSInRange(
 		constData,
-		[]int64{3},
+		rowsMask(t, []int64{3}),
 		types.BuildTS(15, 0),
 		types.BuildTS(20, 0),
 	)
@@ -944,7 +946,7 @@ func TestCachedCommitTSHelpersBroadcastConstants(t *testing.T) {
 	require.True(t, usable)
 	require.True(t, matched)
 
-	abortVec := vector.NewVec(types.T_bool.ToType())
+	abortVec := vector.NewVec(types.T_bool.ToType(), mp)
 	for _, aborted := range []bool{false, false, false, true} {
 		require.NoError(t, vector.AppendFixed(abortVec, aborted, false, mp))
 	}
@@ -954,7 +956,7 @@ func TestCachedCommitTSHelpersBroadcastConstants(t *testing.T) {
 	matched, usable, err = AnyCachedTSInRangeWithAbort(
 		constData,
 		abortData,
-		[]int64{3},
+		rowsMask(t, []int64{3}),
 		types.BuildTS(15, 0),
 		types.BuildTS(20, 0),
 	)
@@ -964,7 +966,7 @@ func TestCachedCommitTSHelpersBroadcastConstants(t *testing.T) {
 
 	matched, usable, err = AnyCachedTSInRange(
 		constData,
-		[]int64{3},
+		rowsMask(t, []int64{3}),
 		types.BuildTS(20, 0),
 		types.BuildTS(30, 0),
 	)
@@ -972,24 +974,20 @@ func TestCachedCommitTSHelpersBroadcastConstants(t *testing.T) {
 	require.True(t, usable)
 	require.False(t, matched, "the commit range is left-open")
 
-	visible, err := FilterCachedRowsByCommitTS(
-		constData,
-		[]int64{0, 1, 2, 3},
-		types.BuildTS(19, 0),
-	)
+	visible, err := filterCommitRows(t, []int64{0, 1, 2, 3}, func(rows *bitmap.Bitmap) error {
+		return FilterCachedRowsByCommitTS(constData, rows, types.BuildTS(19, 0))
+	})
 	require.NoError(t, err)
 	require.Empty(t, visible)
-	visible, err = FilterCachedRowsByCommitTS(
-		constData,
-		[]int64{0, 1, 2, 3},
-		commit,
-	)
+	visible, err = filterCommitRows(t, []int64{0, 1, 2, 3}, func(rows *bitmap.Bitmap) error {
+		return FilterCachedRowsByCommitTS(constData, rows, commit)
+	})
 	require.NoError(t, err)
 	require.Equal(t, []int64{0, 1, 2, 3}, visible)
 
 	matched, usable, err = AnyCachedTSInRange(
 		constData,
-		[]int64{4},
+		rowsMask(t, []int64{4}),
 		types.BuildTS(15, 0),
 		types.BuildTS(25, 0),
 	)
@@ -1001,15 +999,13 @@ func TestCachedCommitTSHelpersBroadcastConstants(t *testing.T) {
 	constNullData := encode(constNull)
 	constNull.Free(mp)
 	defer constNullData.Release()
-	_, err = FilterCachedRowsByCommitTS(
-		constNullData,
-		[]int64{0},
-		commit,
-	)
+	_, err = filterCommitRows(t, []int64{0}, func(rows *bitmap.Bitmap) error {
+		return FilterCachedRowsByCommitTS(constNullData, rows, commit)
+	})
 	require.Error(t, err)
 	matched, usable, err = AnyCachedTSInRange(
 		constNullData,
-		[]int64{0},
+		rowsMask(t, []int64{0}),
 		types.BuildTS(15, 0),
 		types.BuildTS(25, 0),
 	)
@@ -1022,7 +1018,7 @@ func TestReadFilterPrefixSearchDoesNotAllocatePerBlockRow(t *testing.T) {
 	const rowCount = 8192
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
-	source := vector.NewVec(types.T_varchar.ToType())
+	source := vector.NewVec(types.T_varchar.ToType(), mp)
 	for row := 0; row < rowCount; row++ {
 		require.NoError(t, vector.AppendBytes(
 			source,
@@ -1038,11 +1034,15 @@ func TestReadFilterPrefixSearchDoesNotAllocatePerBlockRow(t *testing.T) {
 	}
 	search := NewReadFilterPrefixSearch(types.T_varchar, values)
 
+	var out bitmap.Bitmap
+	defer out.Free()
+	require.NoError(t, out.InitWithSize(rowCount, mp))
 	result := testing.Benchmark(func(b *testing.B) {
 		for i := 0; i < b.N; i++ {
-			rows := search.search(source, true)
-			if len(rows) != len(values) {
-				b.Fatalf("unexpected prefix hits: %v", rows)
+			out.Clear()
+			search.search(source, true, &out)
+			if out.Count() != len(values) {
+				b.Fatalf("unexpected prefix hits: %v", bitmapRows(&out))
 			}
 		}
 	})
@@ -1058,7 +1058,7 @@ func TestCombinedReadFilterSearchDoesNotAllocatePerBlockRow(t *testing.T) {
 	const rowCount = 8192
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
-	source := vector.NewVec(types.T_varchar.ToType())
+	source := vector.NewVec(types.T_varchar.ToType(), mp)
 	for row := 0; row < rowCount; row++ {
 		require.NoError(t, vector.AppendBytes(
 			source,
@@ -1073,11 +1073,15 @@ func TestCombinedReadFilterSearchDoesNotAllocatePerBlockRow(t *testing.T) {
 		NewReadFilterSearch(types.T_varchar, [][]byte{[]byte("key-07111")}),
 	)
 
+	var out bitmap.Bitmap
+	defer out.Free()
+	require.NoError(t, out.InitWithSize(rowCount, mp))
 	result := testing.Benchmark(func(b *testing.B) {
 		for i := 0; i < b.N; i++ {
-			rows := search.search(source, true)
-			if len(rows) != 2 || rows[0] != 123 || rows[1] != 7111 {
-				b.Fatalf("unexpected exact hits: %v", rows)
+			out.Clear()
+			search.search(source, true, &out)
+			if out.Count() != 2 || !out.Contains(123) || !out.Contains(7111) {
+				b.Fatalf("unexpected exact hits: %v", bitmapRows(&out))
 			}
 		}
 	})
@@ -1091,7 +1095,7 @@ func TestCombinedReadFilterSearchDoesNotAllocatePerBlockRow(t *testing.T) {
 
 func TestColumnCacheConstructorRejectsInvalidV2BeforeAdmission(t *testing.T) {
 	mp := mpool.MustNewZero()
-	source := vector.NewVec(types.T_varchar.ToType())
+	source := vector.NewVec(types.T_varchar.ToType(), mp)
 	require.NoError(t, vector.AppendBytes(source, []byte("value longer than inline storage"), false, mp))
 	payload, err := source.MarshalBinary()
 	require.NoError(t, err)
@@ -1157,7 +1161,7 @@ func TestValidatedVectorCacheDataSliceDropsCapability(t *testing.T) {
 
 func TestValidatedVectorCacheDataDoesNotExposeMutableBackingBytes(t *testing.T) {
 	mp := mpool.MustNewZero()
-	source := vector.NewVec(types.T_varchar.ToType())
+	source := vector.NewVec(types.T_varchar.ToType(), mp)
 	require.NoError(t, vector.AppendBytes(source, []byte("value longer than inline storage"), false, mp))
 	payload, err := source.MarshalBinary()
 	require.NoError(t, err)
@@ -1191,7 +1195,7 @@ func TestValidatedVectorCacheDataDoesNotExposeMutableBackingBytes(t *testing.T) 
 
 func TestValidatedVectorCacheDataDecodedVectorDoesNotMutateCache(t *testing.T) {
 	mp := mpool.MustNewZero()
-	source := vector.NewVec(types.T_varchar.ToType())
+	source := vector.NewVec(types.T_varchar.ToType(), mp)
 	const value = "value longer than inline storage"
 	require.NoError(t, vector.AppendBytes(source, []byte(value), false, mp))
 	payload, err := source.MarshalBinary()
@@ -1233,7 +1237,7 @@ func TestValidatedVectorCacheDataDecodedVectorDoesNotMutateCache(t *testing.T) {
 
 func TestValidatedVectorCapabilitySurvivesMemoryCache(t *testing.T) {
 	mp := mpool.MustNewZero()
-	source := vector.NewVec(types.T_varchar.ToType())
+	source := vector.NewVec(types.T_varchar.ToType(), mp)
 	require.NoError(t, vector.AppendBytes(source, []byte("cached value"), false, mp))
 	payload, err := source.MarshalBinary()
 	require.NoError(t, err)
@@ -1278,7 +1282,7 @@ func TestValidatedVectorCapabilitySurvivesMemoryCache(t *testing.T) {
 
 func TestRemoteColumnCacheHitIsValidatedBeforeMemoryAdmission(t *testing.T) {
 	mp := mpool.MustNewZero()
-	source := vector.NewVec(types.T_varchar.ToType())
+	source := vector.NewVec(types.T_varchar.ToType(), mp)
 	require.NoError(t, vector.AppendBytes(source, []byte("remote cached value"), false, mp))
 	payload, err := source.MarshalBinary()
 	require.NoError(t, err)
@@ -1392,7 +1396,7 @@ func TestReadOneBlockAllColumnsReleasesPartialReadOnError(t *testing.T) {
 
 func TestReadOneBlockAllColumnsWindowMaterializesRequestedRows(t *testing.T) {
 	writerMP := mpool.MustNewZero()
-	source := vector.NewVec(types.T_int64.ToType())
+	source := vector.NewVec(types.T_int64.ToType(), writerMP)
 	for i := int64(0); i < 8; i++ {
 		require.NoError(t, vector.AppendFixed(source, i, false, writerMP))
 	}

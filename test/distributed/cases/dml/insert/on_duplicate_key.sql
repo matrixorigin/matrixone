@@ -649,3 +649,18 @@ insert into t_odku_assignment_no_key values('d') as n on duplicate key update a=
 select cast(count(*) as int) as alias_assignment_rows from t_odku_assignment_no_key;
 drop table t_odku_assignment_no_key;
 drop table t_odku_assignment_key;
+
+-- #28160: IGNORE keeps CHECK admission while validating an unreachable alias UPDATE.
+create table t_odku_alias_ignore_no_key(a int,b int check(b>0));
+insert ignore into t_odku_alias_ignore_no_key values(1,10) as n on duplicate key update b=(select n.b);
+select cast(count(*) as int) as alias_ignore_rows from t_odku_alias_ignore_no_key;
+insert ignore into t_odku_alias_ignore_no_key values(1,10),(2,-1),(3,30) as n(X,Y) on duplicate key update b=n.y+1;
+select a,b from t_odku_alias_ignore_no_key order by a;
+drop table t_odku_alias_ignore_no_key;
+
+-- A CHECK projection and secondary UNIQUE arbitration both change the input tag.
+create table t_odku_alias_ignore_unique(id int primary key,u int unique,b int check(b>0));
+insert into t_odku_alias_ignore_unique values(1,20,10);
+insert ignore into t_odku_alias_ignore_unique(b,u,id) values(4,20,2),(-1,20,3) as n(X,U,K) on duplicate key update b=t_odku_alias_ignore_unique.b+n.x;
+select id,u,b from t_odku_alias_ignore_unique;
+drop table t_odku_alias_ignore_unique;

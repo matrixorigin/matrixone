@@ -15,6 +15,7 @@
 package preinsert
 
 import (
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -39,7 +40,10 @@ type container struct {
 	// still references the child's vector - such an entry must be replaced
 	// with independent storage when its conversion runs, and it must never
 	// be cleaned or freed in place, on either the fill or the teardown path.
-	ownedVecSlots     map[int]bool
+	ownedVecSlots map[int]bool
+	// ignoreFill owns the vectors the INSERT IGNORE NOT NULL fill installs
+	// into output slots that hold a child's vector.
+	ignoreFill        colexec.IgnoreFill
 	clusterByExecutor colexec.ExpressionExecutor
 	compPkExecutor    colexec.ExpressionExecutor
 	// autoIncrementGenerated is statement-row provenance captured before the
@@ -51,6 +55,9 @@ type container struct {
 	// refreshAutoIncrementTableID.  Storing it here avoids mutating the
 	// shared *plan.TableDef that other operators may read concurrently.
 	tblId uint64
+	// selected holds the rows a target selector keeps, allocated from the
+	// process pool on first use and freed in Reset and Free.
+	selected bitmap.Bitmap
 }
 type PreInsert struct {
 	ctr container
@@ -119,6 +126,8 @@ func (preInsert *PreInsert) Release() {
 }
 
 func (preInsert *PreInsert) Reset(proc *process.Process, pipelineFailed bool, err error) {
+	// The next run may use another process pool.
+	preInsert.ctr.selected.Free()
 	preInsert.ctr.autoIncrementGenerated = nil
 	preInsert.ctr.odkuOrdinals = nil
 	if preInsert.ctr.compPkExecutor != nil {
@@ -159,4 +168,6 @@ func (preInsert *PreInsert) Free(proc *process.Process, pipelineFailed bool, err
 		preInsert.ctr.buf.Clean(proc.Mp())
 		preInsert.ctr.buf = nil
 	}
+	preInsert.ctr.ignoreFill.Free()
+	preInsert.ctr.selected.Free()
 }

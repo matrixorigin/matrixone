@@ -127,15 +127,6 @@ func TestJsonDepthRejectsMalformedTypeAndBinaryDomain(t *testing.T) {
 		JsonDepth)
 	succeed, info := fc.RunAndFree()
 	require.True(t, succeed, info)
-
-	input := vector.NewVec(types.T_varchar.ToType())
-	defer input.Free(proc.Mp())
-	require.NoError(t, vector.AppendBytes(input, []byte(`1`), false, proc.Mp()))
-	input.SetIsBinaryString(true)
-	result := vector.NewFunctionResultWrapper(types.T_int64.ToType(), proc.Mp())
-	defer result.Free()
-	require.NoError(t, result.PreExtendAndReset(1))
-	require.Error(t, JsonDepth([]*vector.Vector{input}, result, proc, 1, nil))
 }
 
 func TestJsonDepthRejectsEmptyTypedPayloadWithoutPanic(t *testing.T) {
@@ -143,7 +134,7 @@ func TestJsonDepthRejectsEmptyTypedPayloadWithoutPanic(t *testing.T) {
 	// Public T_json append paths reject malformed payloads. Build the
 	// representation as text, then change only the test vector metadata so the
 	// executor's fail-closed boundary is exercised directly.
-	input := vector.NewVec(types.T_varchar.ToType())
+	input := vector.NewVec(types.T_varchar.ToType(), proc.Mp())
 	defer input.Free(proc.Mp())
 	require.NoError(t, vector.AppendBytes(input, []byte{}, false, proc.Mp()))
 	input.SetType(types.T_json.ToType())
@@ -154,7 +145,7 @@ func TestJsonDepthRejectsEmptyTypedPayloadWithoutPanic(t *testing.T) {
 
 	var got error
 	require.NotPanics(t, func() {
-		got = JsonDepth([]*vector.Vector{input}, result, proc, 1, nil)
+		got = JsonDepth([]*vector.Vector{input}, result, proc, 1)
 	})
 	require.ErrorContains(t, got, "invalid argument json_depth, bad value invalid JSON document")
 }
@@ -162,50 +153,36 @@ func TestJsonDepthRejectsEmptyTypedPayloadWithoutPanic(t *testing.T) {
 func TestJsonDepthPreparedProvenanceAndSelectList(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
-	input := vector.NewVec(types.T_varchar.ToType())
+	input := vector.NewVec(types.T_varchar.ToType(), proc.Mp())
 	defer input.Free(proc.Mp())
 	require.NoError(t, vector.AppendBytes(input, []byte(`1`), false, proc.Mp()))
-	input.SetPrepareParamKind(vector.PrepareParamInteger)
-	input.SetPrepareParamType(types.T_int64)
 	result := vector.NewFunctionResultWrapper(types.T_int64.ToType(), proc.Mp())
 	defer result.Free()
 	require.NoError(t, result.PreExtendAndReset(1))
-	require.Error(t, JsonDepth([]*vector.Vector{input}, result, proc, 1, nil))
-
-	input.ResetWithSameType()
-	require.NoError(t, vector.AppendBytes(input, []byte(`1`), false, proc.Mp()))
-	input.SetPrepareParamKind(vector.PrepareParamNone)
-	input.SetPrepareParamType(types.T_varchar)
-	require.NoError(t, result.PreExtendAndReset(1))
-	require.NoError(t, JsonDepth([]*vector.Vector{input}, result, proc, 1, nil))
+	require.NoError(t, JsonDepth([]*vector.Vector{input}, result, proc, 1))
 	value, isNull := vector.GenerateFunctionFixedTypeParameter[int64](result.GetResultVector()).GetValue(0)
 	require.False(t, isNull)
 	require.Equal(t, int64(1), value)
 
 	input.ResetWithSameType()
 	require.NoError(t, vector.AppendBytes(input, []byte(`{"a":[1]}`), false, proc.Mp()))
-	input.SetPrepareParamKind(vector.PrepareParamNone)
-	input.SetPrepareParamType(types.T_any)
 	require.NoError(t, result.PreExtendAndReset(1))
-	require.NoError(t, JsonDepth([]*vector.Vector{input}, result, proc, 1, nil))
+	require.NoError(t, JsonDepth([]*vector.Vector{input}, result, proc, 1))
 	value, isNull = vector.GenerateFunctionFixedTypeParameter[int64](result.GetResultVector()).GetValue(0)
 	require.False(t, isNull)
 	require.Equal(t, int64(3), value)
 
 	input.ResetWithSameType()
 	require.NoError(t, vector.AppendBytes(input, []byte(`1`), true, proc.Mp()))
-	input.SetPrepareParamKind(vector.PrepareParamInteger)
-	input.SetPrepareParamType(types.T_int64)
 	require.NoError(t, result.PreExtendAndReset(1))
-	require.NoError(t, JsonDepth([]*vector.Vector{input}, result, proc, 1, nil))
+	require.NoError(t, JsonDepth([]*vector.Vector{input}, result, proc, 1))
 	_, isNull = vector.GenerateFunctionFixedTypeParameter[int64](result.GetResultVector()).GetValue(0)
 	require.True(t, isNull)
 
-	vec := runJsonFunctionWithSelectList(t, proc,
+	vec := runJsonFunctionForTest(t, proc,
 		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{`not-json`, `{"a":[1]}`}, nil),
-		}, types.T_int64.ToType(), JsonDepth,
-		&FunctionSelectList{AnyNull: true, SelectList: []bool{false, true}})
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{`not-json`, `{"a":[1]}`}, []bool{true, false}),
+		}, types.T_int64.ToType(), JsonDepth)
 	require.True(t, vec.IsNull(0))
 	value, isNull = vector.GenerateFunctionFixedTypeParameter[int64](vec).GetValue(1)
 	require.False(t, isNull)
@@ -232,7 +209,7 @@ func TestJsonDepthLimitAndErrorRecovery(t *testing.T) {
 	succeed, info = fc.RunAndFree()
 	require.True(t, succeed, info)
 
-	input := vector.NewVec(types.T_varchar.ToType())
+	input := vector.NewVec(types.T_varchar.ToType(), proc.Mp())
 	defer input.Free(proc.Mp())
 	result := vector.NewFunctionResultWrapper(types.T_int64.ToType(), proc.Mp())
 	defer result.Free()
@@ -240,7 +217,7 @@ func TestJsonDepthLimitAndErrorRecovery(t *testing.T) {
 		input.ResetWithSameType()
 		require.NoError(t, vector.AppendBytes(input, []byte(raw), false, proc.Mp()))
 		require.NoError(t, result.PreExtendAndReset(1))
-		return JsonDepth([]*vector.Vector{input}, result, proc, 1, nil)
+		return JsonDepth([]*vector.Vector{input}, result, proc, 1)
 	}
 	require.NoError(t, run(`{"a":[1]}`))
 	require.Error(t, run(`not-json`))

@@ -17,12 +17,13 @@ package txnbase
 import (
 	"context"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	apipb "github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 )
@@ -61,18 +62,18 @@ func (db *TxnDatabase) Relations() (rels []handle.Relation)                     
 func (db *TxnDatabase) MakeRelationIt() (it handle.RelationIt)                          { return }
 func (db *TxnDatabase) GetMeta() any                                                    { return nil }
 
-func (rel *TxnRelation) SimplePPString(_ common.PPLevel) string                   { return "" }
-func (rel *TxnRelation) String() string                                           { return "" }
-func (rel *TxnRelation) Close() error                                             { return nil }
-func (rel *TxnRelation) ID() uint64                                               { return 0 }
-func (rel *TxnRelation) Rows() int64                                              { return 0 }
-func (rel *TxnRelation) Size(attr string) int64                                   { return 0 }
-func (rel *TxnRelation) Schema(bool) any                                          { return nil }
-func (rel *TxnRelation) MakeObjectIt(bool) handle.ObjectIt                        { return nil }
-func (rel *TxnRelation) MakeObjectItOnSnap(bool) handle.ObjectIt                  { return nil }
-func (rel *TxnRelation) BatchDedup(containers.Vector) error                       { return nil }
-func (rel *TxnRelation) Append(ctx context.Context, data *containers.Batch) error { return nil }
-func (rel *TxnRelation) AddDataFiles(context.Context, containers.Vector) error {
+func (rel *TxnRelation) SimplePPString(_ common.PPLevel) string                         { return "" }
+func (rel *TxnRelation) String() string                                                 { return "" }
+func (rel *TxnRelation) Close() error                                                   { return nil }
+func (rel *TxnRelation) ID() uint64                                                     { return 0 }
+func (rel *TxnRelation) Rows() int64                                                    { return 0 }
+func (rel *TxnRelation) Size(attr string) int64                                         { return 0 }
+func (rel *TxnRelation) Schema(bool) any                                                { return nil }
+func (rel *TxnRelation) MakeObjectIt(bool) handle.ObjectIt                              { return nil }
+func (rel *TxnRelation) MakeObjectItOnSnap(bool) handle.ObjectIt                        { return nil }
+func (rel *TxnRelation) BatchDedup(*vector.Vector) error                                { return nil }
+func (rel *TxnRelation) Append(ctx context.Context, data *batch.BatchWithDeletes) error { return nil }
+func (rel *TxnRelation) AddDataFiles(context.Context, *vector.Vector) error {
 	return nil
 }
 func (rel *TxnRelation) GetMeta() any                    { return nil }
@@ -98,7 +99,7 @@ func (rel *TxnRelation) GetValueByPhyAddrKey(any, int) (v any, isNull bool, err 
 	return
 }
 func (rel *TxnRelation) DeleteByPhyAddrKey(any) (err error) { return }
-func (rel *TxnRelation) DeleteByPhyAddrKeys(containers.Vector, containers.Vector, handle.DeleteType) (err error) {
+func (rel *TxnRelation) DeleteByPhyAddrKeys(*vector.Vector, *vector.Vector, handle.DeleteType) (err error) {
 	return
 }
 func (rel *TxnRelation) RangeDelete(*common.ID, uint32, uint32, handle.DeleteType) (err error) {
@@ -162,6 +163,6 @@ func (blk *TxnBlock) GetByFilter(*handle.Filter) (offset uint32, err error) { re
 
 func (blk *TxnBlock) GetObject() (obj handle.Object) { return }
 
-func (blk *TxnBlock) Append(*containers.Batch, uint32) (n uint32, err error)    { return }
-func (blk *TxnBlock) Update(uint32, uint16, any) (err error)                    { return }
-func (blk *TxnBlock) RangeDelete(uint32, uint32, handle.DeleteType) (err error) { return }
+func (blk *TxnBlock) Append(*batch.BatchWithDeletes, uint32) (n uint32, err error) { return }
+func (blk *TxnBlock) Update(uint32, uint16, any) (err error)                       { return }
+func (blk *TxnBlock) RangeDelete(uint32, uint32, handle.DeleteType) (err error)    { return }

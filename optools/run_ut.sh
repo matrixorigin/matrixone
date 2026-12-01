@@ -46,6 +46,7 @@ UT_HARD_TIMEOUT=${UT_HARD_TIMEOUT:-"120m"}
 UT_PARALLEL=${UT_PARALLEL:-"1"}
 UT_LIGHT_PARALLEL=${UT_LIGHT_PARALLEL:-"6"}
 UT_LINK_PARALLEL=${UT_LINK_PARALLEL:-"3"}
+UT_RACE_COMPILE_DWARF=${UT_RACE_COMPILE_DWARF:-"0"}
 UT_LINK_DIR=""
 LIGHT_TOOL_FLAGS=()
 UT_SHARD=${UT_SHARD:-"all"}
@@ -151,6 +152,7 @@ GO_MODULE_MODE="-mod=readonly"
 # Static analysis owns vet in the separate SCA job. Running it again for every
 # UT package duplicates work and increases race-test compile CPU/memory.
 GO_TEST_VET_FLAGS="-vet=off"
+GO_RACE_TEST_FLAGS=("${GO_TEST_VET_FLAGS}" -race)
 # Ordinary `go test` omits DWARF, but `go test -c` retains it by default.
 # Our temporary race binaries are executed, not debugged: give the compile-only
 # paths the same policy without stripping the Go symbol table or race support.
@@ -161,7 +163,60 @@ export GOWORK=off
 THIRDPARTIES_INSTALL_DIR=${BUILD_WKSP}/thirdparties/install
 CGO_CFLAGS="-I${BUILD_WKSP}/cgo -I${THIRDPARTIES_INSTALL_DIR}/include"
 CGO_LDFLAGS="-Wl,-rpath,${THIRDPARTIES_INSTALL_DIR}/lib:${BUILD_WKSP}/cgo -L${THIRDPARTIES_INSTALL_DIR}/lib -L${BUILD_WKSP}/cgo -lmo -lusearch_c -lm"
-LD_LIBRARY_PATH="${THIRDPARTIES_INSTALL_DIR}/lib:${BUILD_WKSP}/cgo"
+# Keep the runner's shared libraries available to tools such as setup-python's interpreter.
+LD_LIBRARY_PATH="${THIRDPARTIES_INSTALL_DIR}/lib:${BUILD_WKSP}/cgo${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+
+PYTHON_UDF_DEPS_DIR=""
+
+function cleanup_python_udf_dependencies(){
+    if [[ -n "${PYTHON_UDF_DEPS_DIR}" ]]; then
+        rm -rf -- "${PYTHON_UDF_DEPS_DIR}"
+        PYTHON_UDF_DEPS_DIR=""
+    fi
+}
+
+# UT starts the real Python UDF worker from the host's python3 executable.
+# Keep the fallback dependency installation outside the worktree and clean it
+# up even when the run exits through one of the script's signal handlers.
+trap cleanup_python_udf_dependencies EXIT
+
+function prepare_python_udf_dependencies(){
+    local python3_bin
+    python3_bin=$(command -v python3 || true)
+    if [[ -z "${python3_bin}" ]]; then
+        logger "ERR" "python3 is required for Python UDF UTs"
+        return 1
+    fi
+
+    if "${python3_bin}" -c 'import pyarrow' >/dev/null 2>&1; then
+        logger "INF" "Python UDF UT dependencies are already available"
+        return 0
+    fi
+
+    if ! "${python3_bin}" -m pip --version >/dev/null 2>&1; then
+        logger "ERR" "python3 cannot import pyarrow and its pip module is unavailable"
+        return 1
+    fi
+
+    PYTHON_UDF_DEPS_DIR=$(mktemp -d "${TMPDIR:-/tmp}/matrixone-ut-python.XXXXXX") || {
+        logger "ERR" "failed to create the temporary Python UDF dependency directory"
+        return 1
+    }
+    if ! "${python3_bin}" -m pip install \
+        --isolated --disable-pip-version-check --no-input --no-cache-dir \
+        --only-binary=:all: --target "${PYTHON_UDF_DEPS_DIR}" \
+        -r "${BUILD_WKSP}/pkg/udf/python/worker/requirements.txt"; then
+        logger "ERR" "failed to install Python UDF UT dependencies"
+        return 1
+    fi
+
+    export PYTHONPATH="${PYTHON_UDF_DEPS_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
+    if ! "${python3_bin}" -c 'import pyarrow' >/dev/null 2>&1; then
+        logger "ERR" "Python UDF dependency bootstrap completed but pyarrow is still unavailable"
+        return 1
+    fi
+    logger "INF" "Python UDF UT dependencies installed in ${PYTHON_UDF_DEPS_DIR}"
+}
 
 if [[ -n "${MO_CL_CUDA:-}" ]] ; then
     if [[ ${MO_CL_CUDA} == "1" ]] ; then
@@ -462,6 +517,39 @@ function run_ut_command(){
     finish_ut_command
 }
 
+function goflags_has_gcflags(){
+    local remaining=$1 LC_ALL=C
+    # Go's quoted.Split scans bytes, recognizes quotes only at the start of
+    # a field, and does not interpret escapes. Inspect complete arguments.
+    local field_pattern=$'^[ \t\r\n]*(\'([^\']*)\'|"([^"]*)"|([^\'" \t\r\n][^ \t\r\n]*))'
+    while [[ "${remaining}" =~ ${field_pattern} ]]; do
+        case "${BASH_REMATCH[2]:-}${BASH_REMATCH[3]:-}${BASH_REMATCH[4]:-}" in
+            -gcflags|-gcflags=*|--gcflags|--gcflags=*) return 0 ;;
+        esac
+        remaining=${remaining:${#BASH_REMATCH[0]}}
+    done
+    return 1
+}
+
+function configure_race_test_flags(){
+    local go_flags
+    GO_RACE_TEST_FLAGS=("${GO_TEST_VET_FLAGS}" -race)
+    case "${UT_RACE_COMPILE_DWARF}" in
+        0)
+            go_flags=$(go env GOFLAGS) || return 1
+            # An explicit compiler option also preserves per-package overrides.
+            if ! goflags_has_gcflags "${go_flags}"; then
+                GO_RACE_TEST_FLAGS+=(-gcflags=all=-dwarf=false)
+            fi
+            ;;
+        1) ;;
+        *)
+            logger "ERR" "UT_RACE_COMPILE_DWARF must be 0 or 1, got '${UT_RACE_COMPILE_DWARF}'"
+            return 1
+            ;;
+    esac
+}
+
 function prepare_light_link_gate(){
     LIGHT_TOOL_FLAGS=()
     if ! [[ "${UT_LINK_PARALLEL}" =~ ^(0|[1-9][0-9]?)$ ]] ||
@@ -546,9 +634,9 @@ function start_light_race(){
     env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" \
         CGO_CFLAGS="${CGO_CFLAGS}" \
         CGO_LDFLAGS="${CGO_LDFLAGS}" \
-        go test ${GO_MODULE_MODE} ${GO_TEST_VET_FLAGS} ${LIGHT_TOOL_FLAGS[@]+"${LIGHT_TOOL_FLAGS[@]}"} -short -v -json \
+        go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" ${LIGHT_TOOL_FLAGS[@]+"${LIGHT_TOOL_FLAGS[@]}"} -short -v -json \
         -tags "${TAGS}" -p "${package_parallel}" -timeout "${UT_TIMEOUT}m" \
-        -race ${package_scope} > "${LIGHT_RACE_REPORT}" 2>> "${UT_STDERR}" &
+        ${package_scope} > "${LIGHT_RACE_REPORT}" 2>> "${UT_STDERR}" &
     LIGHT_RACE_JOB_PID=$!
     set +m
     restore_ut_term_trap "${saved_term_trap}"
@@ -644,31 +732,71 @@ function report_active_ut_cases(){
         return 0
     fi
 
-    logger "ERR" "Active or incomplete UT cases from ${UT_REPORT}:"
-    awk -f "${BUILD_WKSP}/optools/active_ut_cases.awk" "${UT_REPORT}" |
-        LC_ALL=C sort |
-        sed 's/^/[active_ut_cases] /'
+    local lifecycle_report="${UT_REPORT}.lifecycle"
+    if [[ -s "${lifecycle_report}" ]]; then
+        logger "ERR" "Active or incomplete UT cases from ${UT_REPORT}:"
+        sed 's/^/[active_ut_cases] /' "${lifecycle_report}"
+    else
+        logger "ERR" "Unclassified UT cases from ${UT_REPORT}:"
+        awk -f "${BUILD_WKSP}/optools/active_ut_cases.awk" "${UT_REPORT}" |
+            LC_ALL=C sort |
+            sed -e 's/^active UT /UT /' -e 's/^/[unclassified_ut_cases] /'
+    fi
 }
 
 function report_slow_ut_cases(){
-    if [[ ! -s "${UT_REPORT}" ]]; then
+    local slow_report="${UT_DIAGNOSTIC_DIR}/top.txt"
+    local slow_output=""
+    local lifecycle_report="${UT_REPORT}.lifecycle"
+    local -a lifecycle_args=(--active-out "${lifecycle_report}")
+    local -a sources=() extra_reports=()
+    local family report source live mode
+    if [[ -n "${CURRENT_UT_PID}" ]] || (( CURRENT_UT_DRAIN_FAILED != 0 )); then
+        lifecycle_args+=(--require-lifecycle-lf)
+    fi
+    if (( UT_TERMINATING != 0 )); then
+        lifecycle_args+=(--failures)
+        # Only still-owned reports were not transferred to UT_REPORT. Select
+        # the same ready base or shards used by the report consumer.
+        for family in LIGHT ENGINE PLAN PREBUILT; do
+            mode=normal
+            case "${family}" in
+                LIGHT) report=${LIGHT_RACE_REPORT}; live=${LIGHT_RACE_DRAIN_FAILED}; [[ -z "${LIGHT_RACE_JOB_PID}" ]] || live=1 ;;
+                ENGINE) report=${ENGINE_RACE_REPORT}; live=${ENGINE_RACE_DRAIN_FAILED}; [[ -z "${ENGINE_RACE_JOB_PID}" ]] || live=1 ;;
+                PLAN) report=${PLAN_RACE_REPORT}; live=${PLAN_RACE_DRAIN_FAILED}; [[ -z "${PLAN_RACE_JOB_PID}" ]] || live=1 ;;
+                PREBUILT)
+                    report=${PREBUILT_RACE_REPORT}; live=${CURRENT_UT_DRAIN_FAILED}; mode=prebuilt-snapshot
+                    if [[ -n "${CURRENT_UT_PID}" ]] || (( CLUSTER_PREBUILD_DRAIN_FAILED != 0 )); then live=1; fi ;;
+            esac
+            [[ -n "${report}" ]] || continue
+            if ! collect_ut_report_sources "${report}" "${mode}"; then
+                logger "ERR" "cannot select UT report sources: ${report}"
+                continue
+            fi
+            for source in ${sources[@]+"${sources[@]}"}; do
+                if (( live != 0 )); then
+                    extra_reports+=(--live-source "${source}")
+                else
+                    extra_reports+=(--stopped-source "${source}")
+                fi
+            done
+        done
+    fi
+    if [[ ! -s "${UT_REPORT}" && -z "${extra_reports[*]-}" ]]; then
         logger "ERR" "No Go test JSON is available to identify slow UT cases"
         return 0
     fi
-
-    local slow_report="${UT_DIAGNOSTIC_DIR}/top.txt"
-    local slow_output=""
-    if ! slow_output=$(python3 "${BUILD_WKSP}/optools/summarize_ut_slow_cases.py" "${UT_REPORT}" 2>&1); then
-        logger "ERR" "failed to summarize slow UT cases: ${slow_output}"
+    rm -f "${lifecycle_report}"
+    if ! slow_output=$(python3 -B "${BUILD_WKSP}/optools/summarize_ut_slow_cases.py" \
+        "${UT_REPORT}" "${lifecycle_args[@]}" ${extra_reports[@]+"${extra_reports[@]}"}); then
+        logger "ERR" "failed to summarize slow UT cases from ${UT_REPORT}"
         return 0
     fi
 
     mkdir -p "${UT_DIAGNOSTIC_DIR}"
     printf '%s\n' "${slow_output}" > "${slow_report}"
     logger "ERR" "Slow or completed UT cases from ${UT_REPORT}:"
-    while IFS= read -r line; do
-        [[ -n "${line}" ]] && logger "ERR" "${line}"
-    done <<< "${slow_output}"
+    printf '%s\n' "${slow_output}" | sed 's/^/[ut_summary] /' | tee -a "${G_WKSP}/${LOG}"
 }
 
 function snapshot_ut_diagnostics(){
@@ -789,7 +917,7 @@ function start_ut_heartbeat(){
                 wait "${heartbeat_scan_pid}" 2>/dev/null || true
                 heartbeat_scan_pid=""
             fi
-            rm -f "${UT_HEARTBEAT_STATE}" "${UT_HEARTBEAT_STATE}.out"
+            rm -f "${UT_HEARTBEAT_STATE}" "${UT_HEARTBEAT_STATE}.out" "${UT_HEARTBEAT_STATE}.tmp."*
             exit 0
         }
         trap request_heartbeat_stop TERM INT
@@ -816,8 +944,8 @@ function start_ut_heartbeat(){
             fi
             [[ "${UT_TERMINATING}" == 0 ]] || exit 0
 
-            local latest stage label active_cases active_detail active_records process_count memory report
-            local -a heartbeat_reports
+            local latest stage label active_cases active_detail active_records unresolved_cases process_count memory report
+            local -a helper_reports
             # A heartbeat can race a stage transition. Never read our own stale
             # stage back as the source of truth on the next tick.
             latest=$(awk '!/event=heartbeat / { latest=$0 } END { print latest }' "${UT_CHECKPOINT}" 2>/dev/null || true)
@@ -828,33 +956,28 @@ function start_ut_heartbeat(){
             # The heartbeat is forked before run_tests assigns the helper
             # report variables. Discover reports from the immutable run
             # workspace instead of relying on those later parent-shell values.
-            heartbeat_reports=(
-                "${UT_REPORT}"
+            helper_reports=(
                 "${G_WKSP}/${G_TS}-light-race-report.out"
                 "${G_WKSP}/${G_TS}-engine-race-report.out"
-                "${G_WKSP}/${G_TS}-engine-race-report.out".*
                 "${G_WKSP}/${G_TS}-plan-race-report.out"
-                "${G_WKSP}/${G_TS}-plan-race-report.out".*
                 "${G_WKSP}/${G_TS}-issues-race-report.out"
-                "${G_WKSP}/${G_TS}-issues-race-report.out".*
                 "${G_WKSP}/${G_TS}-embedded-race-report.out"
-                "${G_WKSP}/${G_TS}-embedded-race-report.out".*
                 "${G_WKSP}/${G_TS}-embedded-batched-race-report.out"
-                "${G_WKSP}/${G_TS}-embedded-batched-race-report.out".*
             )
             # Own the finite scan as a group. A large first scan or fallback
             # must not outlive heartbeat cancellation or keep its pipes open.
             set -m
             (
                 trap - TERM INT
+                local -a heartbeat_reports=("${UT_REPORT}") sources=()
+                for report in "${helper_reports[@]}"; do
+                    if collect_ut_report_sources "${report}" 2>/dev/null && (( ${#sources[@]} > 0 )); then
+                        heartbeat_reports+=("${sources[@]}")
+                    fi
+                done
                 if ! python3 "${BUILD_WKSP}/optools/active_ut_incremental.py" \
                     --state "${UT_HEARTBEAT_STATE}" "${heartbeat_reports[@]}" 2>/dev/null; then
-                    # The original full-scan reader remains the recovery path.
-                    for report in "${heartbeat_reports[@]}"; do
-                        if [[ -s "${report}" ]]; then
-                            awk -f "${BUILD_WKSP}/optools/active_ut_cases.awk" "${report}" 2>/dev/null || true
-                        fi
-                    done
+                    printf '%s\n' "UT lifecycle classification unavailable"
                 fi
             ) > "${UT_HEARTBEAT_STATE}.out" &
             heartbeat_scan_pid=$!
@@ -866,6 +989,12 @@ function start_ut_heartbeat(){
             active_records=$(< "${UT_HEARTBEAT_STATE}.out")
             active_cases=$(grep -c '^active UT case:' <<< "${active_records}" || true)
             active_detail=$(grep '^active UT case:' <<< "${active_records}" | LC_ALL=C sort -u | head -n 3 | paste -sd ';' - || true)
+            unresolved_cases=$(grep -c '^unresolved UT case' <<< "${active_records}" || true)
+            if [[ "${active_records}" == *"UT lifecycle classification unavailable"* ]]; then
+                active_cases=unknown
+                unresolved_cases=unknown
+                active_detail="unclassified report; see raw UT diagnostics"
+            fi
             local process_snapshot
             process_snapshot=$(ps -eo pid=,ppid=,rss=,comm= 2>/dev/null || true)
             process_count=$(awk 'NF { n++ } END { print n+0 }' <<< "${process_snapshot}")
@@ -876,9 +1005,9 @@ function start_ut_heartbeat(){
             local top_rss
             top_rss=$(LC_ALL=C sort -k3,3nr <<< "${process_snapshot}" | awk 'NF && NR <= 8 { printf "pid=%s,ppid=%s,rss_kib=%s,comm=%s;", $1, $2, $3, $4 }' || true)
             memory+=" processes.top_rss=${top_rss:-unavailable}"
-            logger "INF" "[ut_heartbeat] stage=${stage} label=${label} active_cases=${active_cases:-0} active=${active_detail:-none} processes=${process_count:-unknown} memory=${memory:-unknown} report=${UT_REPORT}"
+            logger "INF" "[ut_heartbeat] stage=${stage} label=${label} active_cases=${active_cases:-0} active=${active_detail:-none} unresolved_cases=${unresolved_cases:-0} processes=${process_count:-unknown} memory=${memory:-unknown} report=${UT_REPORT}"
             checkpoint_ut_event "heartbeat" "${stage}" "${label}" "" \
-                "active_cases=${active_cases:-0} active=${active_detail:-none} processes=${process_count:-unknown} memory=${memory:-unknown}"
+                "active_cases=${active_cases:-0} active=${active_detail:-none} unresolved_cases=${unresolved_cases:-0} processes=${process_count:-unknown} memory=${memory:-unknown}"
         done
     ) &
     UT_HEARTBEAT_PID=$!
@@ -1636,7 +1765,7 @@ function run_engine_race_shards(){
     start_engine_child 0 env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" \
         CGO_CFLAGS="${CGO_CFLAGS}" \
         CGO_LDFLAGS="${CGO_LDFLAGS}" \
-        go test ${GO_MODULE_MODE} ${GO_TEST_VET_FLAGS} ${GO_TEST_BINARY_FLAGS} -short -race -tags "${TAGS}" \
+        go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" ${GO_TEST_BINARY_FLAGS} -short -tags "${TAGS}" \
         -p 1 -c -o "${ENGINE_RACE_TEST_BINARY}" "${engine_package}" > "${build_log}" 2>&1
     build_start_status=$?
     if (( build_start_status != 0 )); then
@@ -1825,7 +1954,7 @@ function run_plan_race_shards(){
     LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" \
         CGO_CFLAGS="${CGO_CFLAGS}" \
         CGO_LDFLAGS="${CGO_LDFLAGS}" \
-        go test ${GO_MODULE_MODE} ${GO_TEST_VET_FLAGS} ${GO_TEST_BINARY_FLAGS} -short -race -tags "${TAGS}" \
+        go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" ${GO_TEST_BINARY_FLAGS} -short -tags "${TAGS}" \
         -p 1 -c -o "${plan_test_binary}" "${plan_package}" > "${build_log}" 2>&1 &
     plan_child_pid=$!
     set +m
@@ -1974,7 +2103,7 @@ function run_plan_race_shards(){
         if (( shard_counts[shard] == 0 )); then
             continue
         fi
-        if ! cat "${shard_reports[shard]}" >> "${report_staging}"; then
+        if ! copy_ut_report_chunk "${shard_reports[shard]}" >> "${report_staging}"; then
             logger "ERR" "failed to assemble plan race shard ${shard} report"
             rm -f "${report_staging}"
             restore_ut_term_trap "${previous_term_trap}"
@@ -2076,7 +2205,7 @@ function run_embedded_prebuild(){
             set -m
             env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" \
                 CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" \
-                go test ${GO_MODULE_MODE} ${GO_TEST_VET_FLAGS} ${GO_TEST_BINARY_FLAGS} -short -race \
+                go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" ${GO_TEST_BINARY_FLAGS} -short \
                 -tags "${TAGS}" -p 1 -timeout "${UT_TIMEOUT}m" \
                 -c -o "${output_path}" "${package}" > "${package_report}" 2>&1 &
             child_pids[package_index]=$!
@@ -2338,7 +2467,7 @@ function run_prebuilt_race_commands(){
                 return 1
             fi
             checkpoint_ut_event start "${stage}" "${race_packages[index]}" "" \
-                "package_index=${index} prebuilt=true parallel=${parallel}"
+                "package_index=${index} prebuilt=true parallel=${parallel} timeout_seconds=${remaining}"
             set -m
             (
                 cd "${race_dirs[index]}" || exit 2
@@ -2612,8 +2741,8 @@ function run_batched_race_fallback(){
     if (( use_owned_group == 0 )); then
         if batched_race_cancel_requested; then return 125; fi
         env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" \
-            go test ${GO_MODULE_MODE} ${GO_TEST_VET_FLAGS} -short -v -json -tags "${TAGS}" \
-            -p 1 -timeout "${fallback_timeout}s" -race "${package}" || status=$?
+            go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" -short -v -json -tags "${TAGS}" \
+            -p 1 -timeout "${fallback_timeout}s" "${package}" || status=$?
         if batched_race_cancel_requested; then
             if (( status != 0 )); then logger "ERR" "${package} fallback exited with status ${status} during cancellation" >&2; fi
             return 125
@@ -2630,8 +2759,8 @@ function run_batched_race_fallback(){
         (( ignore_int == 0 )) || trap '' INT
         (( ignore_quit == 0 )) || trap '' QUIT
         exec env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" \
-            go test ${GO_MODULE_MODE} ${GO_TEST_VET_FLAGS} -short -v -json -tags "${TAGS}" \
-            -p 1 -timeout "${fallback_timeout}s" -race "${package}"
+            go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" -short -v -json -tags "${TAGS}" \
+            -p 1 -timeout "${fallback_timeout}s" "${package}"
     ) 0<&0 &
     pid=$!
     while kill -0 "${pid}" 2>/dev/null; do
@@ -2706,8 +2835,8 @@ function run_race_test_batches_impl(){
     if batched_race_cancel_requested; then return 125; fi
     if (( status == 0 )); then
         env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" \
-            go test ${GO_MODULE_MODE} ${GO_TEST_VET_FLAGS} ${GO_TEST_BINARY_FLAGS} \
-            -short -race -tags "${TAGS}" -p 1 -c -o "${binary}" "${package}" >&2 || status=$?
+            go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" ${GO_TEST_BINARY_FLAGS} \
+            -short -tags "${TAGS}" -p 1 -c -o "${binary}" "${package}" >&2 || status=$?
     fi
     if batched_race_cancel_requested; then return 125; fi
     if (( status == 0 )); then
@@ -2717,6 +2846,10 @@ function run_race_test_batches_impl(){
     local partition_layout=contiguous
     if (( status == 0 && 10#${parallel} > 1 )); then
         partition_layout=roundrobin
+        if [[ "${package}" == github.com/matrixorigin/matrixone/pkg/tests/sqlintegration &&
+            "${batches}" == 4 && "${parallel}" == 4 ]]; then
+            partition_layout=cost-roundrobin
+        fi
     fi
     if (( status == 0 )); then
         partition_race_test_inventory "${inventory}" "${batches}" "${partition_layout}" || status=$?
@@ -2877,8 +3010,8 @@ function run_embedded_tests(){
         fi
         run_ut_command embedded "embedded-cluster race-test packages" \
             env ${ordinary_env[@]+"${ordinary_env[@]}"} LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" \
-            go test ${GO_MODULE_MODE} ${GO_TEST_VET_FLAGS} -short -v -json -tags "${TAGS}" \
-            -p "${ordinary_parallel}" -timeout "${UT_TIMEOUT}m" -race ${ordinary_scope}
+            go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" -short -v -json -tags "${TAGS}" \
+            -p "${ordinary_parallel}" -timeout "${UT_TIMEOUT}m" ${ordinary_scope}
         test_status=$?
         if (( test_status == 125 )); then return 125; fi
     fi
@@ -3036,6 +3169,21 @@ function run_tests(){
     fi
     mark_ut_stage "routing" "validate shard and package partition" finish 0
 
+    # The light stage runs the Python adapter tests. The embedded stage runs
+    # pkg/tests/upgrade, including worker-backed SQL tests.
+    if should_run_ut_stage light || should_run_ut_stage embedded; then
+        mark_ut_stage "prepare" "prepare Python UDF dependencies" start
+        prepare_python_udf_dependencies
+        local python_udf_dependency_status=$?
+        mark_ut_stage "prepare" "prepare Python UDF dependencies" finish "${python_udf_dependency_status}"
+        if (( python_udf_dependency_status != 0 )); then
+            UT_TEST_STATUS=1
+            return 0
+        fi
+    else
+        logger "INF" "Skip Python UDF dependency preparation for UT_SHARD=${UT_SHARD}"
+    fi
+
     mark_ut_stage "prepare" "clean go test cache" start
     logger "INF" "Clean go test cache"
     local testcache_status=0
@@ -3101,6 +3249,11 @@ function run_tests(){
         UT_TEST_STATUS=$?
     else
         logger "INF" "Run UT with race check"
+        if ! configure_race_test_flags; then
+            logger "ERR" "Unable to configure the race UT compiler flags"
+            UT_TEST_STATUS=1
+            return 0
+        fi
         local plan_package
         local engine_package
         local hnsw_package
@@ -3285,7 +3438,7 @@ function run_tests(){
             overlap_light=1
             if should_run_ut_stage hnsw; then
                 logger "INF" "Run HNSW race-test package with exclusive runner CPU before light/issues overlap"
-                run_ut_command "hnsw" "HNSW race-test package" env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" go test ${GO_MODULE_MODE} ${GO_TEST_VET_FLAGS} -short -v -json -tags "${TAGS}" -p 1 -timeout "${UT_TIMEOUT}m" -race "${hnsw_package}"
+                run_ut_command "hnsw" "HNSW race-test package" env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" -short -v -json -tags "${TAGS}" -p 1 -timeout "${UT_TIMEOUT}m" "${hnsw_package}"
                 hnsw_status=$?
                 if ut_drain_failed; then UT_TEST_STATUS=1; return 0; fi
             fi
@@ -3297,7 +3450,7 @@ function run_tests(){
                 # from the authoritative suite. Fall back to the original
                 # foreground command so the package scope still executes.
                 logger "ERR" "failed to start overlapping light race-test helper; retrying in foreground"
-                run_ut_command "light" "light race-test packages" env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" go test ${GO_MODULE_MODE} ${GO_TEST_VET_FLAGS} ${LIGHT_TOOL_FLAGS[@]+"${LIGHT_TOOL_FLAGS[@]}"} -short -v -json -tags "${TAGS}" -p ${light_stage_parallel} -timeout "${UT_TIMEOUT}m" -race $light_test_scope
+                run_ut_command "light" "light race-test packages" env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" ${LIGHT_TOOL_FLAGS[@]+"${LIGHT_TOOL_FLAGS[@]}"} -short -v -json -tags "${TAGS}" -p ${light_stage_parallel} -timeout "${UT_TIMEOUT}m" $light_test_scope
                 light_status=$?
                 if ut_drain_failed; then UT_TEST_STATUS=1; return 0; fi
                 overlap_light=0
@@ -3305,14 +3458,14 @@ function run_tests(){
         else
             if should_run_ut_stage light && [[ -n "${light_test_scope}" ]]; then
                 logger "INF" "Run light race-test packages with parallelism ${light_stage_parallel} (requested ${UT_LIGHT_PARALLEL}, global ${UT_PARALLEL})"
-                run_ut_command "light" "light race-test packages" env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" go test ${GO_MODULE_MODE} ${GO_TEST_VET_FLAGS} ${LIGHT_TOOL_FLAGS[@]+"${LIGHT_TOOL_FLAGS[@]}"} -short -v -json -tags "${TAGS}" -p ${light_stage_parallel} -timeout "${UT_TIMEOUT}m" -race $light_test_scope
+                run_ut_command "light" "light race-test packages" env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" ${LIGHT_TOOL_FLAGS[@]+"${LIGHT_TOOL_FLAGS[@]}"} -short -v -json -tags "${TAGS}" -p ${light_stage_parallel} -timeout "${UT_TIMEOUT}m" $light_test_scope
                 light_status=$?
                 if ut_drain_failed; then UT_TEST_STATUS=1; return 0; fi
             fi
 
             if should_run_ut_stage hnsw; then
                 logger "INF" "Run HNSW race-test package with exclusive runner CPU"
-                run_ut_command "hnsw" "HNSW race-test package" env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" go test ${GO_MODULE_MODE} ${GO_TEST_VET_FLAGS} -short -v -json -tags "${TAGS}" -p 1 -timeout "${UT_TIMEOUT}m" -race "${hnsw_package}"
+                run_ut_command "hnsw" "HNSW race-test package" env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" -short -v -json -tags "${TAGS}" -p 1 -timeout "${UT_TIMEOUT}m" "${hnsw_package}"
                 hnsw_status=$?
                 if ut_drain_failed; then UT_TEST_STATUS=1; return 0; fi
             fi
@@ -3348,7 +3501,7 @@ function run_tests(){
                     if ut_drain_failed; then UT_TEST_STATUS=1; return 0; fi
                     consume_race_report PREBUILT_RACE_REPORT PREBUILT_RACE_TEST_BINARY || package_status=1
                 else
-                    run_ut_command "serial" "exclusive race-test package ${package}" env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" go test ${GO_MODULE_MODE} ${GO_TEST_VET_FLAGS} -short -v -json -tags "${TAGS}" -p 1 -timeout "${UT_TIMEOUT}m" -race "${package}"
+                    run_ut_command "serial" "exclusive race-test package ${package}" env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" -short -v -json -tags "${TAGS}" -p 1 -timeout "${UT_TIMEOUT}m" "${package}"
                     package_status=$?
                     if ut_drain_failed; then UT_TEST_STATUS=1; return 0; fi
                 fi
@@ -3424,7 +3577,7 @@ function run_tests(){
             fi
 
             logger "INF" "Run remaining resource-heavy race-test packages with parallelism ${resource_heavy_parallel}"
-            start_ut_command "heavy" "resource-heavy race-test packages" env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" go test ${GO_MODULE_MODE} ${GO_TEST_VET_FLAGS} -short -v -json -tags "${TAGS}" -p ${resource_heavy_parallel} -timeout "${UT_TIMEOUT}m" -race $resource_heavy_test_scope
+            start_ut_command "heavy" "resource-heavy race-test packages" env LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" go test ${GO_MODULE_MODE} "${GO_RACE_TEST_FLAGS[@]}" -short -v -json -tags "${TAGS}" -p ${resource_heavy_parallel} -timeout "${UT_TIMEOUT}m" $resource_heavy_test_scope
             finish_ut_command
             resource_heavy_status=$?
             if ut_drain_failed; then UT_TEST_STATUS=1; return 0; fi
@@ -3537,7 +3690,18 @@ function ut_summary(){
     analysis_status=1
     logger "ERR" "failed to install go-ut-analysis"
   else
-    "${analysis_tool}" test -f "${UT_REPORT}" --first 10 --report-path "${report_path}" --stdout=false
+    (
+      local analyzer_input="${UT_REPORT}"
+      if [[ "${report_validation}" =~ [[:space:]]malformed=[1-9][0-9]*[[:space:]] ]]; then
+        # Keep malformed fragments in the raw report. The pinned analyzer
+        # needs a view containing only complete JSON objects.
+        analyzer_input=$(mktemp "${UT_REPORT}.analyzer.XXXXXX") || exit 1
+        trap 'rm -f "${analyzer_input}"' EXIT
+        python3 "${BUILD_WKSP}/optools/validate_ut_report.py" --emit-analyzer-input \
+          "${UT_REPORT}" > "${analyzer_input}" || exit 1
+      fi
+      "${analysis_tool}" test -f "${analyzer_input}" --first 10 --report-path "${report_path}" --stdout=false
+    )
     analysis_status=$?
   fi
 

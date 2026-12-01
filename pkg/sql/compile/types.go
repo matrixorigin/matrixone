@@ -165,6 +165,16 @@ type Source struct {
 	MembershipFilterBytes []byte
 }
 
+// A scalar reader cap on a filtered scan is valid only after qualification.
+func (s *Source) readerIndexParam() *plan.IndexReaderParam {
+	p := s.IndexReaderParam
+	if p != nil && len(p.OrderBy) > 0 && p.OrderBy[0].GetExpr().GetCol() != nil &&
+		(len(s.RuntimeFilterSpecs) != 0 || len(s.node.GetFilterList()) != 0 && s.FilterExpr == nil) {
+		return nil
+	}
+	return p
+}
+
 // Col is the information of attribute
 type Col struct {
 	Typ  types.T
@@ -465,6 +475,8 @@ type Compile struct {
 	// resourceAttemptOwnerEligible is set only for the top-level statement
 	// Compile. The statement root still arbitrates the single actual owner.
 	resourceAttemptOwnerEligible bool
+	// lockingReadPlan belongs to the compiled plan and survives prepared Reset.
+	lockingReadPlan              bool
 	allocationAccountRegistry    *mpool.AllocationAccountRegistry
 	allocationAccountLimit       uint64
 	allocationControllerProvider func() (mpool.AllocationCapacityController, error)

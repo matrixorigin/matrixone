@@ -20,6 +20,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -27,6 +28,19 @@ import (
 )
 
 var allSupportedFunctions [1000]FuncNew
+
+// resultMPool returns the pool a function result allocates through. A result
+// wrapper built on an accounted MPool view charges its account; growing the
+// result vector directly must use that same pool, not proc's, or the charge
+// is lost. The wrapper exposes its pool through MPool() when available.
+func resultMPool(result vector.FunctionResultWrapper, proc *process.Process) *mpool.MPool {
+	if r, ok := result.(interface{ MPool() *mpool.MPool }); ok {
+		if mp := r.MPool(); mp != nil {
+			return mp
+		}
+	}
+	return proc.Mp()
+}
 
 // register all supported functions.
 func initAllSupportedFunctions() {
@@ -351,11 +365,10 @@ func init() {
 // overloadID, whether the guarded fold of a metadata-only binding probe
 // may evaluate it for a constant tree: the overload's function belongs to
 // the curated provenPureValueFunctions set, the internal-machinery class
-// bit never qualifies (plain or combined with other class flags -
-// python_user_defined_function is INTERNAL|STRICT and carries no volatile
-// flag, so the rejection must test the bit through testFlag, never compare
-// the whole word, or the caller's guarded fold would execute it right into
-// UdfService.Run), and the resolved overload carries neither the volatile
+// bit never qualifies (plain or combined with other class flags, such as
+// mo_is_legacy_temporary_table's INTERNAL|STRICT). The rejection must test
+// the bit through testFlag, never compare the whole word. The resolved
+// overload must also carry neither the volatile
 // (CannotFold) nor the real-time-related flag. Membership is the purity
 // proof: absence of the excluded flags establishes nothing - llm_chat
 // carries none of them and its executor still performs an HTTP request -
@@ -483,7 +496,7 @@ func isConstant(expr *plan.Expr, allowParameters, currentExecution bool, purpose
 		}
 		return true
 	case *plan.Expr_F:
-		if e.F == nil || e.F.Func == nil {
+		if e.F == nil || e.F.Func == nil || e.F.RoutineCall != nil {
 			return false
 		}
 		fid, _ := DecodeOverloadID(e.F.Func.GetObj())
@@ -683,6 +696,13 @@ func getFunctionByName(
 	}
 	if r.fid == UNIX_TIMESTAMP && LegacyUnixTimestampDatetime(ctx) {
 		check = fixedTypeMatch(f.Overloads[:4], args)
+	}
+	if r.fid == POW {
+		if LegacyPowerForTableDump(ctx) {
+			check = fixedTypeMatch(f.Overloads[:1], args)
+		} else if legacyPersistedPowerBinding(ctx) && (check.status == succeedMatched || check.status == succeedWithCast) {
+			check.idx = 0
+		}
 	}
 	if legacy, ok := legacyIncompleteTemporalCheck(ctx, r.fid, f.Overloads, args); ok {
 		check = legacy
@@ -901,12 +921,12 @@ func RunFunctionDirectly(proc *process.Process, overloadID int64, inputs []*vect
 		evalProc.Ctx = proc.Ctx
 		evalProc.WarningSink = probe
 	}
-	err = exec(inputs, result, evalProc, evaluateLength, nil)
+	err = exec(inputs, result, evalProc, evaluateLength)
 	if probe != nil && (err != nil || probe.Warned()) {
 		// The probe has no statement-visible effects. Re-evaluate at the
 		// requested cardinality so the caller owns diagnostics and errors.
 		if err = result.PreExtendAndReset(length); err == nil {
-			err = exec(inputs, result, proc, length, nil)
+			err = exec(inputs, result, proc, length)
 		}
 	}
 	if err != nil {
@@ -1125,8 +1145,12 @@ func deduceNotNullable(ctx context.Context, overloadID int64, args []*plan.Expr)
 	// These STRICT functions can synthesize NULL from non-NULL arguments.
 	// The UUID extractors do so for non-RFC-4122 variants, and
 	// uuid_extract_timestamp also for versions without a time source (e.g. v4).
+	case POW:
+		if oid == powerNullOnNonFiniteOverload {
+			return false
+		}
 	case DIV, INTEGER_DIV, MOD,
-		POW, EXP, COT, ACOSH, ATANH,
+		EXP, COT, DEGREES, ACOSH, ATANH,
 		JSON_EXTRACT, JSON_EXTRACT_STRING, JSON_EXTRACT_FLOAT64,
 		REGEXP_SUBSTR,
 		INET6_ATON, INET_ATON, INET6_NTOA, ELT, UNHEX, CONV, MAKEDATE,
@@ -1341,8 +1365,7 @@ type FuncNew struct {
 
 type executeLogicOfOverload func(parameters []*vector.Vector,
 	result vector.FunctionResultWrapper,
-	proc *process.Process, length int,
-	selectList *FunctionSelectList) error
+	proc *process.Process, length int) error
 
 // executeFreeOfOverload is used to free the resources allocated by the execution logic.
 // It is mainly used in SERIAL and SERIAL_FULL.
@@ -1364,10 +1387,7 @@ type executeRetainedBytesOfOverload func() uint64
 // an overload of a function.
 // stores all information about execution logic.
 type overload struct {
-	// dictionaryInput is opt-in: every execution path must use logical reads,
-	// including specialized/native branches and parameter wrapper raw access.
-	dictionaryInput func([]*vector.Vector) bool
-	overloadId      int
+	overloadId int
 
 	// args records some type information about this overload.
 	// in most case, it records, in order, which parameter types the overload required.
@@ -1421,12 +1441,6 @@ type overload struct {
 	rowScopedDiagnostics bool
 	// if realTimeRelated, overload cannot be folded when `Prepare`.
 	realTimeRelated bool
-}
-
-// DictionaryInputCapability admits only proven runtime argument shapes.
-// A nil capability requires explicit executor-owned normalization.
-func (ov *overload) DictionaryInputCapability() func([]*vector.Vector) bool {
-	return ov.dictionaryInput
 }
 
 // IsVolatile retains the legacy conservative evaluation policy. For value
@@ -1609,33 +1623,6 @@ func newCheckResultWithCast(overloadId int, castType []types.Type) checkResult {
 		idx:       overloadId,
 		finalType: castType,
 	}
-}
-
-type FunctionSelectList struct {
-	AnyNull    bool
-	AllNull    bool
-	SelectList []bool
-}
-
-func (selectList *FunctionSelectList) ShouldEvalAllRow() bool {
-	if selectList == nil {
-		return true
-	}
-	return !selectList.AnyNull
-}
-
-func (selectList *FunctionSelectList) IgnoreAllRow() bool {
-	if selectList == nil {
-		return false
-	}
-	return selectList.AllNull
-}
-
-func (selectList *FunctionSelectList) Contains(row uint64) bool {
-	if selectList == nil || len(selectList.SelectList) <= int(row) {
-		return false
-	}
-	return !selectList.SelectList[row]
 }
 
 var EncodeOverloadID = encodeOverloadID

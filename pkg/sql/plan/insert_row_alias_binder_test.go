@@ -618,6 +618,39 @@ func TestInsertRowAliasAssignmentTypesBeforeNoKeyFallback(t *testing.T) {
 	}
 }
 
+func TestInsertIgnoreRowAliasRejectsInvalidNoKeyUpdate(t *testing.T) {
+	const insert = "insert ignore into constraint_test.fake_pk_no_unique_gen(a) values(1) as n(X) on duplicate key update a="
+	for _, tc := range []struct {
+		rhs  string
+		code uint16
+		msg  string
+	}{
+		{"(n.x,n.x)", moerr.ErrInvalidArg, "TUPLE"},
+		{"n.missing", moerr.ErrBadFieldError, "column 'missing' does not exist"},
+		{"(select n.x)", moerr.ErrUnsupportedDML, odkuRowAliasSubqueryCause},
+	} {
+		t.Run(tc.rhs, func(t *testing.T) {
+			_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, insert+tc.rhs)
+			require.ErrorContains(t, err, tc.msg)
+			require.True(t, moerr.IsMoErrCode(err, tc.code), "%v", err)
+		})
+	}
+}
+
+func TestInsertIgnoreRowAliasPlansNoKeyInsert(t *testing.T) {
+	p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t,
+		"insert ignore into constraint_test.fake_pk_no_unique_gen(a) values(1) as n(X) on duplicate key update a=n.x+1")
+	require.NoError(t, err)
+	query := p.GetQuery()
+	require.NotNil(t, query)
+	sawMultiUpdate := false
+	for _, node := range query.Nodes {
+		require.NotEqual(t, planpb.Node_DEDUP, node.JoinType, "a table without a unique key cannot run ODKU")
+		sawMultiUpdate = sawMultiUpdate || node.NodeType == planpb.Node_MULTI_UPDATE
+	}
+	require.True(t, sawMultiUpdate, "INSERT IGNORE must retain the modern insert planner")
+}
+
 func TestInsertRowAliasExcludesHiddenTargetIdentities(t *testing.T) {
 	tableDef := testInsertAliasTable()
 	tableDef.Cols = append(tableDef.Cols, &planpb.ColDef{Name: catalog.FakePrimaryKeyColName, Hidden: true})

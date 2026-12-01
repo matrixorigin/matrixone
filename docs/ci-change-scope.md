@@ -142,24 +142,25 @@ tests exercise mocked API state transitions, not GitHub's scheduler.
 
 ## Lightweight control runner pool
 
-Preflight, `CI Required` and the cancellation controller share the repository
-variable `CI_CONTROL_RUNNER_LABEL`. If unset or empty, it resolves to
-`ubuntu-latest`. This PR does not provision a runner or change repository variables.
-Setting a nonexistent label will queue jobs indefinitely; there is no automatic
-fallback after a configured pool stops serving work.
+Preflight, `CI Required` and the cancellation controller use the runner label in
+the repository variable `CI_CONTROL_RUNNER_LABEL`. MatrixOne uses
+`cs-medium-2c8g`, shared by ephemeral runners in JED, MNL2, MTY and RUH.
+An unset or empty variable selects `ubuntu-latest`.
 
-An operator should first provision and verify a separate, repository-accessible
-Linux pool with a unique label, Git, Bash, and support for the checked-in checkout
-and github-script action runtimes. Set `CI_CONTROL_RUNNER_LABEL` to that label
-only after a smoke job is picked up. Use ephemeral isolated workers; this pool
+When changing pools, first verify that parallel jobs can check out the trusted
+revision and run the checked-in Git, Bash and github-script steps on the proposed
+label. Use ephemeral isolated workers. This pool
 handles trusted control code, including metadata-validation credentials and the
 cancellation controller's Actions write token. Do not reuse a persistent worker
 that executes untrusted PR tests. UT/BVT pools and the PR documentation-diff job
 do not consume this variable.
 
 Roll out by checking runner assignments for preflight, the summary and the
-cancellation controller, then compare queue times. Clear the variable to restore
-the hosted default. Separate capacity avoids contention with test jobs but still
+cancellation controller, then compare queue times. If the pool stops picking up
+jobs, clear the variable to restore the hosted default for new runs. Already
+queued jobs keep their assigned label. If an obsolete run holds the concurrency
+group, dispatch `Release obsolete CI runs` on `main` with the waiting successor's
+run ID. Separate capacity avoids contention with test jobs but still
 requires its own availability; merging preparation jobs alone saves allocations,
 not a guaranteed number of minutes. Run 34571127635, where producers had already
 failed and only the summary awaited a hosted runner, is a capacity case rather

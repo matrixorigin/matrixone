@@ -61,7 +61,7 @@ func TestDivisionWarningRuntimeFolding(t *testing.T) {
 				executor, err := NewExpressionExecutor(proc, expr)
 				require.NoError(t, err)
 				defer executor.Free()
-				input := batch.New(nil)
+				input := batch.NewWithSize(0)
 				for _, mode := range []string{"", "ERROR_FOR_DIVISION_BY_ZERO", ""} {
 					executor.ResetForNextQuery()
 					proc.GetSessionInfo().SqlMode = mode
@@ -79,7 +79,7 @@ func TestDivisionWarningRuntimeFolding(t *testing.T) {
 						{3, []bool{false, false, false}, 0},
 					} {
 						input.SetRowCount(evaluation.rows)
-						result, err := executor.Eval(proc, []*batch.Batch{input}, evaluation.mask)
+						result, err := executor.Eval(proc, []*batch.Batch{input}, boolSelection(evaluation.mask))
 						require.NoError(t, err)
 						require.Equal(t, evaluation.rows, result.Length())
 						if mode != "" {
@@ -131,7 +131,7 @@ func TestDivisionWarningRuntimeFoldingControls(t *testing.T) {
 			executor, err := NewExpressionExecutor(proc, expr)
 			require.NoError(t, err)
 			defer executor.Free()
-			input := batch.New(nil)
+			input := batch.NewWithSize(0)
 			input.SetRowCount(3)
 			result, err := executor.Eval(proc, []*batch.Batch{input}, nil)
 			if tc.dml {

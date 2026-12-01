@@ -16,8 +16,6 @@ package preinsert
 
 import (
 	"bytes"
-	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -40,9 +38,6 @@ import (
 )
 
 const opName = "preinsert"
-
-const autoIncrementGeneratedAttr = "__mo_auto_increment_generated"
-const odkuInputOrdinalAttr = "__mo_odku_input_ordinal"
 
 func (preInsert *PreInsert) String(buf *bytes.Buffer) {
 	buf.WriteString(opName)
@@ -152,10 +147,9 @@ func (preInsert *PreInsert) constructColBuf(proc *proc, bat *batch.Batch, first 
 			}
 		}
 		if preInsert.IsNewUpdate {
-			preInsert.ctr.buf = batch.NewOffHeapWithSize(len(bat.Vecs))
+			preInsert.ctr.buf = batch.NewWithSize(len(bat.Vecs))
 		} else {
-			preInsert.ctr.buf = batch.NewOffHeapWithSize(len(preInsert.Attrs))
-			preInsert.ctr.buf.Attrs = slices.Clone(preInsert.Attrs)
+			preInsert.ctr.buf = batch.NewWithSize(len(preInsert.Attrs))
 		}
 	} else {
 		preInsert.ctr.buf.SetRowCount(0)
@@ -207,7 +201,7 @@ func (preInsert *PreInsert) constructColBuf(proc *proc, bat *batch.Batch, first 
 				// leave every destination it feeds with zero-length data,
 				// and Free would later release storage the child still owns,
 				// so install fresh independent storage instead.
-				preInsert.ctr.buf.Vecs[idx] = vector.NewOffHeapVecWithType(*typ)
+				preInsert.ctr.buf.Vecs[idx] = vector.NewVec(*typ, proc.Mp())
 				preInsert.ctr.ownedVecSlots[idx] = true
 			}
 			cnt := bat.Vecs[idx].Length()
@@ -222,7 +216,7 @@ func (preInsert *PreInsert) constructColBuf(proc *proc, bat *batch.Batch, first 
 				preInsert.ctr.canFreeVecIdx[idx] = true
 				//expland const vector
 				typ := bat.Vecs[idx].GetType()
-				tmpVec := vector.NewOffHeapVecWithType(*typ)
+				tmpVec := vector.NewVec(*typ, proc.Mp())
 				if err = tmpVec.UnionBatch(bat.Vecs[idx], 0, bat.RowCount(), nil, proc.Mp()); err != nil {
 					tmpVec.Free(proc.Mp())
 					return err
@@ -248,7 +242,6 @@ func (preInsert *PreInsert) constructHiddenColBuf(proc *proc, bat *batch.Batch, 
 			preInsert.ctr.canFreeVecIdx[len(preInsert.ctr.buf.Vecs)] = true
 			preInsert.ctr.ownedVecSlots[len(preInsert.ctr.buf.Vecs)] = true
 			preInsert.ctr.buf.Vecs = append(preInsert.ctr.buf.Vecs, vec)
-			preInsert.ctr.buf.Attrs = append(preInsert.ctr.buf.Attrs, catalog.CPrimaryKeyColName)
 		}
 		if preInsert.ctr.clusterByExecutor != nil {
 			vec, err := preInsert.ctr.clusterByExecutor.Eval(proc, []*batch.Batch{preInsert.ctr.buf}, nil)
@@ -258,12 +251,10 @@ func (preInsert *PreInsert) constructHiddenColBuf(proc *proc, bat *batch.Batch, 
 			preInsert.ctr.canFreeVecIdx[len(preInsert.ctr.buf.Vecs)] = true
 			preInsert.ctr.ownedVecSlots[len(preInsert.ctr.buf.Vecs)] = true
 			preInsert.ctr.buf.Vecs = append(preInsert.ctr.buf.Vecs, vec)
-			preInsert.ctr.buf.Attrs = append(preInsert.ctr.buf.Attrs, preInsert.TableDef.ClusterBy.Name)
 		}
 		if preInsert.IsOldUpdate {
 			rowIdIdx := len(bat.Vecs) - 1
-			preInsert.ctr.buf.Attrs = append(preInsert.ctr.buf.Attrs, catalog.Row_ID)
-			rowIdVec := vector.NewOffHeapVecWithType(*bat.GetVector(int32(rowIdIdx)).GetType())
+			rowIdVec := vector.NewVec(*bat.GetVector(int32(rowIdIdx)).GetType(), proc.Mp())
 			err = rowIdVec.UnionBatch(bat.Vecs[rowIdIdx], 0, bat.Vecs[rowIdIdx].Length(), nil, proc.Mp())
 			if err != nil {
 				rowIdVec.Free(proc.Mp())
@@ -378,8 +369,11 @@ func (preInsert *PreInsert) dropNullPkRowsForIgnoreFill(
 	if keyPos < 0 || keyPos >= len(preInsert.ctr.buf.Vecs) {
 		return nil
 	}
-	_, err := colexec.DropNullPkRowsForIgnore(
-		proc, preInsert.ctr.buf.Vecs[keyPos], fillCols[fillSkipAttr].Name, preInsert.ctr.buf)
+	// Slots holding a child's vector get the fill's shrunk copy; the child's
+	// vectors are never shrunk.
+	_, err := preInsert.ctr.ignoreFill.DropNullPkRows(
+		proc, preInsert.ctr.buf.Vecs[keyPos], fillCols[fillSkipAttr].Name, preInsert.ctr.buf,
+		func(slot int) bool { return preInsert.ctr.ownedVecSlots[slot] })
 	return err
 }
 
@@ -402,21 +396,23 @@ func (preInsert *PreInsert) Call(proc *proc) (vm.CallResult, error) {
 		return result, err
 	}
 	workBat := preInsert.ctr.buf
-	var selectedRows []int64
+	// selectedCount is the number of rows the target selector keeps; without
+	// a selector every row is kept.
+	selectedCount := bat.RowCount()
 	if preInsert.HasTargetSelector {
-		selectedRows, err = preInsert.targetSelectedRows(proc, bat)
-		if err != nil {
+		if err = preInsert.targetSelectedRows(proc, bat); err != nil {
 			return result, err
 		}
-		workBat, err = preInsert.ctr.buf.Clone(proc.Mp(), true)
+		selectedCount = preInsert.ctr.selected.Count()
+		workBat, err = preInsert.ctr.buf.Clone(proc.Mp())
 		if err != nil {
 			return result, err
 		}
 		defer workBat.Clean(proc.Mp())
-		if err := workBat.Shrink(selectedRows, false, proc.Mp()); err != nil {
+		if err := workBat.ShrinkByMask(&preInsert.ctr.selected, false, 0, proc.Mp()); err != nil {
 			return result, err
 		}
-		workBat.SetRowCount(len(selectedRows))
+		workBat.SetRowCount(selectedCount)
 	}
 	if err = checkZeroTemporalInStrictMode(preInsert, workBat, proc); err != nil {
 		return result, err
@@ -430,7 +426,7 @@ func (preInsert *PreInsert) Call(proc *proc) (vm.CallResult, error) {
 	// counted a second time below.
 	preInsert.ctr.buf.AddRowCount(bat.RowCount())
 
-	if preInsert.HasAutoCol && (!preInsert.HasTargetSelector || len(selectedRows) > 0) {
+	if preInsert.HasAutoCol && selectedCount > 0 {
 		if shouldConvertZeroToNull(preInsert, proc) {
 			convertZeroToNull(workBat, preInsert)
 		}
@@ -451,11 +447,8 @@ func (preInsert *PreInsert) Call(proc *proc) (vm.CallResult, error) {
 					continue
 				}
 				vecIdx := int(preInsert.ColOffset) + idx
-				for selectedIdx, inputIdx := range selectedRows {
-					if err = preInsert.ctr.buf.Vecs[vecIdx].Copy(
-						workBat.Vecs[vecIdx], inputIdx, int64(selectedIdx), proc.Mp()); err != nil {
-						return result, err
-					}
+				if err = preInsert.scatterSelected(preInsert.ctr.buf.Vecs[vecIdx], workBat.Vecs[vecIdx], proc); err != nil {
+					return result, err
 				}
 			}
 		}
@@ -465,7 +458,7 @@ func (preInsert *PreInsert) Call(proc *proc) (vm.CallResult, error) {
 	// join placeholders must not participate in target-table constraints.
 	var fillCols []*plan.ColDef
 	fillSkipAttr := -1
-	if !preInsert.HasTargetSelector || len(selectedRows) > 0 {
+	if selectedCount > 0 {
 		// check new rows not null
 		tempVecs := workBat.Vecs[preInsert.ColOffset : int(preInsert.ColOffset)+len(preInsert.Attrs)]
 		if proc != nil && proc.GetStmtProfile() != nil &&
@@ -501,25 +494,49 @@ func (preInsert *PreInsert) Call(proc *proc) (vm.CallResult, error) {
 				}
 				fillVecs, fillAttrs, fillOpCols = vecs2, attrs2, cols2
 			}
-			filledVecIdx, ferr := colexec.BatchDataNotNullFillForIgnore(
-				fillVecs, fillAttrs, fillOpCols, proc)
+			origin := func(j int) int {
+				if originIdx != nil {
+					return originIdx[j]
+				}
+				return j
+			}
+			// The fill never modifies a vector this operator does not own:
+			// a child vector passed through into the output is copied into
+			// one of the fill's own vectors, which then takes the slot. The
+			// selector branch's clone is owned entirely.
+			owned := func(j int) bool {
+				return preInsert.HasTargetSelector ||
+					preInsert.ctr.ownedVecSlots[int(preInsert.ColOffset)+origin(j)]
+			}
+			filledVecIdx, ferr := preInsert.ctr.ignoreFill.Fill(
+				fillVecs, fillAttrs, fillOpCols, owned, proc)
 			if ferr != nil {
 				return result, ferr
 			}
-			if originIdx != nil {
-				for i, j := range filledVecIdx {
-					filledVecIdx[i] = originIdx[j]
-				}
+			for i, j := range filledVecIdx {
+				// Install a replacement into the work batch (fillVecs may be
+				// a filtered copy of its slots).
+				workBat.Vecs[int(preInsert.ColOffset)+origin(j)] = fillVecs[j]
+				filledVecIdx[i] = origin(j)
 			}
 			if preInsert.HasTargetSelector && len(filledVecIdx) > 0 {
 				// The selector branch validates and fills the shrunk clone.
 				// Mirror the adjusted cells back so the full-width output
 				// batch carries them, exactly like the auto-increment column.
+				// A slot still holding the child's vector gets an owned copy
+				// first: the child's vector is never written.
 				for _, j := range filledVecIdx {
 					vecIdx := int(preInsert.ColOffset) + j
-					for selectedIdx, inputIdx := range selectedRows {
-						if cerr := preInsert.ctr.buf.Vecs[vecIdx].Copy(
-							workBat.Vecs[vecIdx], inputIdx, int64(selectedIdx), proc.Mp()); cerr != nil {
+					dst := preInsert.ctr.buf.Vecs[vecIdx]
+					if !preInsert.ctr.ownedVecSlots[vecIdx] {
+						var cerr error
+						if dst, cerr = preInsert.ctr.ignoreFill.Copy(vecIdx, dst, proc); cerr != nil {
+							return result, cerr
+						}
+						preInsert.ctr.buf.Vecs[vecIdx] = dst
+					}
+					if preInsert.HasTargetSelector {
+						if cerr := preInsert.scatterSelected(dst, workBat.Vecs[vecIdx], proc); cerr != nil {
 							return result, cerr
 						}
 					}
@@ -642,8 +659,7 @@ func (preInsert *PreInsert) constructAutoIncrementGeneratedCol(
 		preInsert.ctr.canFreeVecIdx[markerPos] = true
 		preInsert.ctr.ownedVecSlots[markerPos] = true
 		preInsert.ctr.buf.Vecs = append(preInsert.ctr.buf.Vecs,
-			vector.NewOffHeapVecWithType(types.T_bool.ToType()))
-		preInsert.ctr.buf.Attrs = append(preInsert.ctr.buf.Attrs, autoIncrementGeneratedAttr)
+			vector.NewVec(types.T_bool.ToType(), proc.Mp()))
 		if preInsert.TrackODKUResult {
 			ordinalPos := int(preInsert.ODKUOrdinalColumn)
 			if ordinalPos != len(preInsert.ctr.buf.Vecs) {
@@ -654,8 +670,7 @@ func (preInsert *PreInsert) constructAutoIncrementGeneratedCol(
 			preInsert.ctr.canFreeVecIdx[ordinalPos] = true
 			preInsert.ctr.ownedVecSlots[ordinalPos] = true
 			preInsert.ctr.buf.Vecs = append(preInsert.ctr.buf.Vecs,
-				vector.NewOffHeapVecWithType(types.T_uint64.ToType()))
-			preInsert.ctr.buf.Attrs = append(preInsert.ctr.buf.Attrs, odkuInputOrdinalAttr)
+				vector.NewVec(types.T_uint64.ToType(), proc.Mp()))
 		}
 	} else {
 		if markerPos >= len(preInsert.ctr.buf.Vecs) {
@@ -706,13 +721,27 @@ func (preInsert *PreInsert) constructAutoIncrementGeneratedCol(
 	return nil
 }
 
-func (preInsert *PreInsert) targetSelectedRows(proc *proc, bat *batch.Batch) ([]int64, error) {
+// scatterSelected copies the i-th row of the compacted src to the input row
+// of dst that the target selector's i-th selected row came from.
+func (preInsert *PreInsert) scatterSelected(dst, src *vector.Vector, proc *proc) error {
+	itr := preInsert.ctr.selected.IteratorValue()
+	for selectedIdx := int64(0); itr.HasNext(); selectedIdx++ {
+		if err := dst.Copy(src, int64(itr.Next()), selectedIdx, proc.Mp()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// targetSelectedRows sets ctr.selected to the rows of bat the target
+// selector keeps.
+func (preInsert *PreInsert) targetSelectedRows(proc *proc, bat *batch.Batch) error {
 	rowNumberPos := int(preInsert.TargetRowNumberCol)
 	activePos := int(preInsert.TargetActiveCol)
 	rowIDPos := int(preInsert.TargetRowIDCol)
 	if rowNumberPos < 0 || rowNumberPos >= len(bat.Vecs) || activePos < 0 || activePos >= len(bat.Vecs) ||
 		rowIDPos < 0 || rowIDPos >= len(bat.Vecs) {
-		return nil, moerr.NewInternalErrorf(
+		return moerr.NewInternalErrorf(
 			proc.Ctx,
 			"invalid pre-insert target selector columns: row_number=%d active=%d row_id=%d input=%d",
 			rowNumberPos, activePos, rowIDPos, len(bat.Vecs),
@@ -723,18 +752,21 @@ func (preInsert *PreInsert) targetSelectedRows(proc *proc, bat *batch.Batch) ([]
 	rowIDVec := bat.Vecs[rowIDPos]
 	if rowNumberVec.GetType().Oid != types.T_int64 || activeVec.GetType().Oid != types.T_bool ||
 		rowIDVec.GetType().Oid != types.T_Rowid {
-		return nil, moerr.NewInternalError(proc.Ctx, "invalid pre-insert target selector types")
+		return moerr.NewInternalError(proc.Ctx, "invalid pre-insert target selector types")
 	}
-	selected := make([]int64, 0, bat.RowCount())
+	selected := &preInsert.ctr.selected
+	if err := selected.InitWithSize(int64(bat.RowCount()), proc.Mp()); err != nil {
+		return err
+	}
 	for row := 0; row < bat.RowCount(); row++ {
 		if rowNumberVec.IsNull(uint64(row)) || activeVec.IsNull(uint64(row)) || rowIDVec.IsNull(uint64(row)) ||
 			vector.GetFixedAtNoTypeCheck[int64](rowNumberVec, row) != 1 ||
 			!vector.GetFixedAtNoTypeCheck[bool](activeVec, row) {
 			continue
 		}
-		selected = append(selected, int64(row))
+		selected.Add(uint64(row))
 	}
-	return selected, nil
+	return nil
 }
 
 func shouldTreatZeroAsAutoIncr(proc *proc) bool {
@@ -773,44 +805,13 @@ func checkZeroTemporalInStrictMode(preInsert *PreInsert, bat *batch.Batch, proc 
 	if preInsert == nil || bat == nil || proc == nil {
 		return nil
 	}
-
 	for idx := range preInsert.Attrs {
 		vecIdx := int(preInsert.ColOffset) + idx
 		if vecIdx >= len(bat.Vecs) || bat.Vecs[vecIdx] == nil {
 			continue
 		}
-		vec := bat.Vecs[vecIdx]
-		switch vec.GetType().Oid {
-		case types.T_timestamp:
-		case types.T_date, types.T_datetime:
-			if !preInsert.RejectZeroTemporal {
-				continue
-			}
-		default:
-			continue
-		}
-		for row := 0; row < vec.Length(); row++ {
-			if vec.IsNull(uint64(row)) {
-				continue
-			}
-			switch vec.GetType().Oid {
-			case types.T_date:
-				if preInsert.RejectZeroTemporal && vector.GetFixedAtNoTypeCheck[types.Date](vec, row) == types.ZeroDate {
-					return moerr.NewTruncatedValueForField(proc.Ctx, "date", "0000-00-00", "value", row+1)
-				}
-			case types.T_datetime:
-				if preInsert.RejectZeroTemporal && vector.GetFixedAtNoTypeCheck[types.Datetime](vec, row) == types.ZeroDatetime {
-					return moerr.NewTruncatedValueForField(proc.Ctx, "datetime", "0000-00-00 00:00:00", "value", row+1)
-				}
-			case types.T_timestamp:
-				timestamp := vector.GetFixedAtNoTypeCheck[types.Timestamp](vec, row)
-				if !types.ValidTimestamp(timestamp) {
-					return moerr.NewTruncatedValueForField(proc.Ctx, "datetime", fmt.Sprintf("%d", int64(timestamp)), "value", row+1)
-				}
-				if preInsert.RejectZeroTemporal && timestamp == types.ZeroTimestamp {
-					return moerr.NewTruncatedValueForField(proc.Ctx, "datetime", "0000-00-00 00:00:00", "value", row+1)
-				}
-			}
+		if err := colexec.CheckZeroTemporalVector(proc.Ctx, bat.Vecs[vecIdx], preInsert.RejectZeroTemporal); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -850,7 +851,7 @@ func convertZeroToNull(bat *batch.Batch, preInsert *PreInsert) {
 func convertZeroToNullFixed[T constraints.Integer](vals []T, nsp *nulls.Nulls) {
 	for i, v := range vals {
 		if v == 0 {
-			nulls.Add(nsp, uint64(i))
+			nsp.Add(uint64(i))
 		}
 	}
 }

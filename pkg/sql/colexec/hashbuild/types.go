@@ -54,8 +54,8 @@ const (
 const (
 	HashBuildSpillAllocationSiteSelectedData mpool.AllocationSite = iota + 64
 	HashBuildSpillAllocationSiteSelectedArea
-	HashBuildSpillAllocationSiteSelectedNulls
-	HashBuildSpillAllocationSiteSelectedGrouping
+	_ // reserved: was HashBuildSpillAllocationSiteSelectedNulls
+	_ // reserved: was HashBuildSpillAllocationSiteSelectedGrouping
 	HashBuildSpillAllocationSiteHashValues
 	HashBuildSpillAllocationSiteRowIDs
 	HashBuildSpillAllocationSiteMarshalBuffer
@@ -67,8 +67,8 @@ const (
 	HashBuildAllocationSiteHashDescriptor
 	HashBuildAllocationSiteBatchData
 	HashBuildAllocationSiteBatchArea
-	HashBuildAllocationSiteBatchNulls
-	HashBuildAllocationSiteBatchGrouping
+	_ // reserved: was HashBuildAllocationSiteBatchNulls
+	_ // reserved: was HashBuildAllocationSiteBatchGrouping
 	HashBuildAllocationSiteGroupSels
 	HashBuildAllocationSiteHashIterator
 )
@@ -80,8 +80,8 @@ const (
 const (
 	HashBuildAllocationSiteUniqueKeyData mpool.AllocationSite = iota + 44
 	HashBuildAllocationSiteUniqueKeyArea
-	HashBuildAllocationSiteUniqueKeyNulls
-	HashBuildAllocationSiteUniqueKeyGrouping
+	_ // reserved: was HashBuildAllocationSiteUniqueKeyNulls
+	_ // reserved: was HashBuildAllocationSiteUniqueKeyGrouping
 	HashBuildAllocationSiteRuntimeFilterPayload
 	HashBuildAllocationSiteRuntimeFilterScratch
 	HashBuildAllocationSiteDedupIgnoreBitmap
@@ -92,9 +92,11 @@ const (
 	HashBuildAllocationSiteDedupDiscardedRows
 	HashBuildAllocationSiteDedupDeleteOnlyData
 	HashBuildAllocationSiteDedupDeleteOnlyArea
-	HashBuildAllocationSiteDedupDeleteOnlyNulls
-	HashBuildAllocationSiteDedupDeleteOnlyGrouping
+	_ // reserved: was HashBuildAllocationSiteDedupDeleteOnlyNulls
+	_ // reserved: was HashBuildAllocationSiteDedupDeleteOnlyGrouping
 )
+
+const HashBuildAllocationSiteBatchRowEnds mpool.AllocationSite = 61
 
 type container struct {
 	state           int
@@ -122,7 +124,6 @@ type container struct {
 	autoSpillLimitAtTrigger uint64
 	// Monotone while ingress can retain batches; Prepare starts a new generation.
 	// Only the spill projection uses this bit, not the final hashmap selection.
-	autoSpillHasGrouping bool
 
 	// reusable buffers for spill operations
 	spillHashValues []uint64
@@ -130,12 +131,11 @@ type container struct {
 	// input batch.  spillBucketOffsets identifies each bucket's sub-slice;
 	// keeping one array avoids the 32 independent append/growth paths used by
 	// the old scatter implementation.
-	spillBucketRowIds      []int32
-	spillBucketCounts      [spillNumBuckets]int32
-	spillBucketOffsets     [spillNumBuckets + 1]int32
+	spillBucketRowIds      []int64
+	spillBucketOffsets     [spillNumBuckets + 1]int64
 	spillBucketWriteRows   [spillNumBuckets]int64
 	spillKeyVecs           []*vector.Vector
-	spillBatchAllocation   *vector.AllocationAccountSelection
+	spillBatchAllocation   *mpool.AccountBinding
 	spillAllocationMP      *mpool.MPool
 	spillAccountedWrite    *mpool.AccountedBuffer
 	spillAccountedBuckets  [spillNumBuckets]*mpool.AccountedBuffer
@@ -515,22 +515,6 @@ type HashBuild struct {
 	vm.OperatorBase
 }
 
-// AcceptsDictionary admits direct-column builds whose ingress is copied into
-// existing owned retained storage or gathered into flat spill partitions.
-// Computed-key and dedup modes retain the compatibility boundary until their
-// specialized expression and destructive-update paths are converted.
-func (hashBuild *HashBuild) AcceptsDictionary(child int) bool {
-	if child != 0 || hashBuild.IsDedup {
-		return false
-	}
-	for _, condition := range hashBuild.Conditions {
-		if condition == nil || condition.GetCol() == nil {
-			return false
-		}
-	}
-	return true
-}
-
 func (hashBuild *HashBuild) GetOperatorBase() *vm.OperatorBase {
 	return &hashBuild.OperatorBase
 }
@@ -541,13 +525,10 @@ func (hashBuild *HashBuild) GetOperatorBase() *vm.OperatorBase {
 func (hashBuild *HashBuild) SetAllocationAccount(
 	account *mpool.AllocationAccount,
 ) error {
-	selection, err := vector.NewAllocationAccountSelection(
+	selection, err := mpool.NewAccountBinding(
 		account,
 		mpool.AllocationOwnerHashBuild,
 		HashBuildSpillAllocationSiteSelectedData,
-		HashBuildSpillAllocationSiteSelectedArea,
-		HashBuildSpillAllocationSiteSelectedNulls,
-		HashBuildSpillAllocationSiteSelectedGrouping,
 	)
 	if err != nil {
 		return err
@@ -586,13 +567,10 @@ func (hashBuild *HashBuild) installRecoveryCapacity(
 		_ = capacity.Close()
 		return err
 	}
-	selection, err := vector.NewAllocationAccountSelectionWithCapacityClass(
+	selection, err := mpool.NewAccountBindingWithCapacityClass(
 		account,
 		mpool.AllocationOwnerHashBuild,
 		HashBuildSpillAllocationSiteSelectedData,
-		HashBuildSpillAllocationSiteSelectedArea,
-		HashBuildSpillAllocationSiteSelectedNulls,
-		HashBuildSpillAllocationSiteSelectedGrouping,
 		class,
 	)
 	if err != nil {
@@ -642,13 +620,10 @@ func (hashBuild *HashBuild) releaseRecoveryCapacity(
 		ctr.spillBatchAllocation = nil
 		return nil
 	}
-	selection, err := vector.NewAllocationAccountSelection(
+	selection, err := mpool.NewAccountBinding(
 		account,
 		mpool.AllocationOwnerHashBuild,
 		HashBuildSpillAllocationSiteSelectedData,
-		HashBuildSpillAllocationSiteSelectedArea,
-		HashBuildSpillAllocationSiteSelectedNulls,
-		HashBuildSpillAllocationSiteSelectedGrouping,
 	)
 	if err != nil {
 		ctr.spillBatchAllocation = nil
@@ -689,24 +664,18 @@ func (hb *HashmapBuilder) SetAllocationAccount(
 	if err != nil {
 		return err
 	}
-	batchSelection, err := vector.NewAllocationAccountSelection(
+	batchSelection, err := mpool.NewAccountBinding(
 		account,
 		mpool.AllocationOwnerHashBuild,
 		HashBuildAllocationSiteBatchData,
-		HashBuildAllocationSiteBatchArea,
-		HashBuildAllocationSiteBatchNulls,
-		HashBuildAllocationSiteBatchGrouping,
 	)
 	if err != nil {
 		return err
 	}
-	uniqueKeySelection, err := vector.NewAllocationAccountSelection(
+	uniqueKeySelection, err := mpool.NewAccountBinding(
 		account,
 		mpool.AllocationOwnerHashBuild,
 		HashBuildAllocationSiteUniqueKeyData,
-		HashBuildAllocationSiteUniqueKeyArea,
-		HashBuildAllocationSiteUniqueKeyNulls,
-		HashBuildAllocationSiteUniqueKeyGrouping,
 	)
 	if err != nil {
 		return err
@@ -761,6 +730,7 @@ func (hb *HashmapBuilder) ClearAllocationAccount(
 	}
 	if builder.IntHashMap != nil || builder.StrHashMap != nil ||
 		len(builder.Batches.Buf) != 0 || builder.Sels.Size() != 0 ||
+		builder.batchRowEnds != nil ||
 		len(builder.executors) != 0 || len(builder.curVecs) != 0 ||
 		len(builder.uniqueKeys.first.vecs) != 0 ||
 		len(builder.uniqueKeys.rest) != 0 || builder.uniqueKeys.directory != nil ||
@@ -961,7 +931,7 @@ func (hb *HashmapBuilder) CleanCopiedBatchAt(idx int, proc *process.Process) err
 		return process.ErrExecutionResourceInvalid
 	}
 	if bat := hb.Batches.Buf[idx]; bat != nil {
-		bat.Clean(proc.Mp())
+		bat.Clean(hb.batchesPool(proc))
 	}
 	copy(hb.Batches.Buf[idx:], hb.Batches.Buf[idx+1:])
 	hb.Batches.Buf = hb.Batches.Buf[:len(hb.Batches.Buf)-1]
@@ -1001,7 +971,7 @@ func (hb *HashmapBuilder) DrainCopiedBatches(
 			}
 		}
 		if bat != nil {
-			bat.Clean(proc.Mp())
+			bat.Clean(hb.batchesPool(proc))
 			hb.Batches.Buf[idx] = nil
 		}
 	}
@@ -1024,8 +994,10 @@ func (ctr *container) releaseMemoryGrowthParticipant() {
 	ctr.memoryGrowthParticipant = nil
 }
 
-// Admitted build ingress is copied into owned retained batches or flat spill
-// partitions. Prefer owned scan columns without disabling selected filtering.
-func (hashBuild *HashBuild) PrefersOwnedDictionaryInput(child int) bool {
-	return hashBuild.AcceptsDictionary(child)
+// batchesPool is the pool the retained build batches were created with.
+func (hb *HashmapBuilder) batchesPool(proc *process.Process) *mpool.MPool {
+	if mp := hb.Batches.Pool(); mp != nil {
+		return mp
+	}
+	return proc.Mp()
 }

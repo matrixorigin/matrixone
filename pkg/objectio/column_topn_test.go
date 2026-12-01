@@ -19,7 +19,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
-	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -167,7 +166,7 @@ func newTopNTestMP(t testing.TB) *mpool.MPool {
 }
 
 func newTopNTestVector(t testing.TB, mp *mpool.MPool, values []float32) *vector.Vector {
-	source := vector.NewVec(types.T_array_float32.ToType())
+	source := vector.NewVec(types.T_array_float32.ToType(), mp)
 	t.Cleanup(func() { source.Free(mp) })
 	for _, value := range values {
 		require.NoError(t, vector.AppendArray(source, []float32{value, 0}, false, mp))
@@ -198,18 +197,21 @@ func TestReadColumnTopNChunkSelections(t *testing.T) {
 		{"all", nil, 2, []int64{1, 3}, []float64{1, 0}, 3},
 		{"empty", []int64{}, 2, []int64{}, []float64{}, 0},
 		{"sparse", []int64{0, 4, 5}, 2, []int64{4, 5}, []float64{9, 4}, 2},
-		{"duplicates", []int64{1, 1, 2, 3}, 3, []int64{1, 1, 3}, []float64{1, 1, 0}, 2},
-		{"invalid coordinates", []int64{-10, -1, 1, 3, 6, 99}, 2, []int64{1, 3}, []float64{1, 0}, 2},
-		{"unsorted ties", []int64{2, 1}, 1, []int64{2}, []float64{1}, -1},
+		// A bitmap selection is a sorted set: duplicate and negative rows are
+		// unrepresentable, and ties resolve in row order on the chunked path.
+		{"dense range", []int64{1, 2, 3}, 3, []int64{1, 2, 3}, []float64{1, 1, 0}, 2},
+		{"rows past block", []int64{1, 3, 6, 99}, 2, []int64{1, 3}, []float64{1, 0}, 2},
+		{"ties", []int64{1, 2}, 1, []int64{1}, []float64{1}, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tracked := &topNTrackingFS{FileService: fs, ext: ext}
-			before := slices.Clone(tc.selected)
-			rows, distances, _, err := ReadColumnTopN(context.Background(), 0, *source.GetType(), tracked, location, tc.selected, newTopNTestOp(tc.limit), mp, 0)
+			selected := rowsMask(t, tc.selected)
+			before := bitmapRows(selected)
+			rows, distances, _, err := ReadColumnTopN(context.Background(), 0, *source.GetType(), tracked, location, selected, newTopNTestOp(tc.limit), mp, 0)
 			require.NoError(t, err)
 			require.Equal(t, tc.want, rows)
 			require.Equal(t, tc.distances, distances)
-			require.Equal(t, before, tc.selected)
+			require.Equal(t, before, bitmapRows(selected))
 			require.Zero(t, tracked.live)
 			require.Equal(t, 1, tracked.peak)
 			if tc.chunks < 0 {
@@ -258,7 +260,7 @@ func TestReadColumnTopNLegacyKeepsFullObjectPolicy(t *testing.T) {
 			tracked := &topNTrackingFS{FileService: fs, ext: ext}
 			rows, _, _, err := ReadColumnTopN(
 				context.Background(), 0, *source.GetType(), tracked, location,
-				tc.selected, newTopNTestOp(2), mp, tc.policy,
+				rowsMask(t, tc.selected), newTopNTestOp(2), mp, tc.policy,
 			)
 			require.NoError(t, err)
 			require.Equal(t, tc.wantRows, rows)
@@ -451,7 +453,7 @@ func TestReadColumnTopNChunkSharingAndClose(t *testing.T) {
 				}
 				op := newTopNTestOp(1)
 				op.NumVec = types.ArrayToBytes([]float32{4, 0})
-				rows, distances, _, err := ReadColumnTopN(ctx, 0, *source.GetType(), second, location, []int64{0, 1, 3, 4, 5}, op, mp, 0)
+				rows, distances, _, err := ReadColumnTopN(ctx, 0, *source.GetType(), second, location, rowsMask(t, []int64{0, 1, 3, 4, 5}), op, mp, 0)
 				require.NoError(t, err)
 				require.Equal(t, []int64{4}, rows)
 				require.Equal(t, []float64{1}, distances)
@@ -546,7 +548,7 @@ func TestReadColumnTopNChunkTypes(t *testing.T) {
 	} {
 		t.Run(tc.kind.String(), func(t *testing.T) {
 			mp := newTopNTestMP(t)
-			source := vector.NewVec(tc.kind.ToType())
+			source := vector.NewVec(tc.kind.ToType(), mp)
 			t.Cleanup(func() { source.Free(mp) })
 			for _, value := range []float32{6, 1, 1, 0, 3, 2} {
 				require.NoError(t, vector.AppendBytes(source, tc.encode(value), false, mp))
@@ -577,7 +579,7 @@ func TestReadColumnTopNLaterChunkTypeMismatch(t *testing.T) {
 		t.Run(kind.String(), func(t *testing.T) {
 			// Same kind/different width exercises consistency across chunks;
 			// float64 also exercises the declared-kind check after a valid chunk.
-			wrong := vector.NewVec(types.New(kind, 1, 0))
+			wrong := vector.NewVec(types.New(kind, 1, 0), mp)
 			defer wrong.Free(mp)
 			for range 2 {
 				if kind == types.T_array_float32 {
@@ -637,7 +639,7 @@ func TestChunkTopNWideOffsetsAndSkippedPayload(t *testing.T) {
 	const base = int64(math.MaxUint32 - 32)
 	shifted := &topNOffsetFS{FileService: fs, base: base}
 	ext := NewExtent(compress.Lz4Chunked, uint32(base), uint32(len(payload)), uint32(source.Size()))
-	rows, distances, _, err := readChunkedColumnTopN(context.Background(), "column", ext, 6, types.T_array_float32, []int64{0, 4}, newTopNTestOp(2), shifted, 0)
+	rows, distances, _, err := readChunkedColumnTopN(context.Background(), "column", ext, 6, types.T_array_float32, rowsMask(t, []int64{0, 4}), newTopNTestOp(2), shifted, 0)
 	require.NoError(t, err)
 	require.Equal(t, []int64{0, 4}, rows)
 	require.Equal(t, []float64{36, 9}, distances)

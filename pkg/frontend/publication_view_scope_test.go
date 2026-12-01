@@ -911,6 +911,16 @@ func TestParsePublicationViewRelationRefs(t *testing.T) {
 			want: []publicationRelationRef{},
 		},
 		{
+			name: "a plain member's own name finds the enclosing declaration",
+			stmt: "CREATE VIEW v AS WITH x AS (SELECT id FROM base) SELECT * FROM (WITH x AS (SELECT id FROM x) SELECT id FROM x) AS d",
+			want: []publicationRelationRef{{database: testPublicationScopeDatabase, relation: "base"}},
+		},
+		{
+			name: "a later sibling still masks a nested WITH main query",
+			stmt: "CREATE VIEW v AS WITH picked AS (WITH x AS (SELECT id FROM unused) SELECT id FROM x), x AS (SELECT 9 AS id) SELECT id FROM picked",
+			want: []publicationRelationRef{{database: testPublicationScopeDatabase, relation: "x"}},
+		},
+		{
 			name: "an inner predecessor resolves before the masked outer CTE",
 			stmt: "CREATE VIEW v AS WITH b AS (SELECT 9 AS id) SELECT * FROM (WITH b AS (SELECT 1 AS id), a AS (SELECT id FROM b) SELECT id FROM a) AS d",
 			want: []publicationRelationRef{},
@@ -1052,6 +1062,7 @@ func TestCreatePublicationValidatesViewScope(t *testing.T) {
 			{int64(1), "acc1", "open", uint64(1), nil},
 		})
 	// resolve publication database
+	mockPublicationTargetRows(bh, 1)
 	sql, err := getSqlForGetDbIdAndType(context.Background(), testPublicationScopeDatabase, true, sysAccountID)
 	require.NoError(t, err)
 	bh.sql2result[sql] = newMrsForPublicationColumns(
@@ -1104,6 +1115,7 @@ func TestCreatePublicationAcceptsCompleteViewScope(t *testing.T) {
 			{int64(1), "acc1", "open", uint64(1), nil},
 		})
 	sql, err := getSqlForGetDbIdAndType(context.Background(), testPublicationScopeDatabase, true, sysAccountID)
+	mockPublicationTargetRows(bh, 1)
 	require.NoError(t, err)
 	bh.sql2result[sql] = newMrsForPublicationColumns(
 		[]string{"dat_id", "dat_type"}, [][]interface{}{{uint64(1), ""}})
@@ -1545,6 +1557,10 @@ func TestDoAlterPublicationAccountChangeValidatesInheritedScope(t *testing.T) {
 		ses.tenant = tenant
 		bh := &backgroundExecTest{}
 		bh.init()
+		mockPublicationTargetRows(bh, 1)
+		mockPublicationTargetRows(bh, 2)
+		mockPublicationTargetRows(bh, 1, 2)
+		mockPublicationTargetRows(bh, 1, 2, 3)
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		t.Cleanup(bhStub.Reset)
 		bh.sql2result[getAccountIdNamesSql] = newMrsForPublicationColumns(
@@ -2293,6 +2309,8 @@ func TestDoAlterPublicationForeignSourceAuthorization(t *testing.T) {
 		ses.tenant = tenant
 		bh := &backgroundExecTest{}
 		bh.init()
+		mockPublicationTargetRows(bh, 2)
+		mockPublicationTargetRows(bh, 3)
 		bhStub := gostub.StubFunc(&NewBackgroundExec, bh)
 		t.Cleanup(bhStub.Reset)
 		bh.sql2result[getAccountIdNamesSql] = newMrsForPublicationColumns(

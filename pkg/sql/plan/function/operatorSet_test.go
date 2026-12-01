@@ -176,22 +176,6 @@ func Test_Operator_Unary_Tilde(t *testing.T) {
 		succeed, info := tcc.RunAndFree()
 		require.True(t, succeed, tc.info, info)
 	}
-	{
-		// selective evaluation mask must not change the emitted rows.
-		tc := tcTemp{
-			info: "select unary_tilde(tinyint unsigned) with select list",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint8.ToType(),
-					[]uint8{0, 1, 255}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{math.MaxUint64, math.MaxUint64 - 1, 18446744073709551360}, nil),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, operatorUnaryTilde[uint8]).
-			WithSelectList(&FunctionSelectList{AnyNull: true, SelectList: []bool{false, true, false}})
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
 }
 
 func Test_Operator_Unary_Minus(t *testing.T) {
@@ -553,17 +537,15 @@ func Test_Operator_Xor(t *testing.T) {
 		left, right FunctionTestInput
 		wanted      []bool
 		nulls       []bool
-		selection   *FunctionSelectList
 	}{
-		{"left constant", NewFunctionTestConstInput(types.T_bool.ToType(), []bool{false}, nil), NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false, false}, []bool{false, false, true}), []bool{true, false, false}, []bool{false, false, true}, nil},
-		{"right constant", NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false, false}, []bool{false, false, true}), NewFunctionTestConstInput(types.T_bool.ToType(), []bool{true}, nil), []bool{false, true, false}, []bool{false, false, true}, nil},
-		{"both constant broadcast", NewFunctionTestConstInput(types.T_bool.ToType(), []bool{false}, nil), NewFunctionTestConstInput(types.T_bool.ToType(), []bool{true}, nil), []bool{true, true, true}, nil, nil},
-		{"left constant null", NewFunctionTestConstInput(types.T_bool.ToType(), []bool{false}, []bool{true}), NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false, true}, nil), []bool{false, false, false}, []bool{true, true, true}, nil},
-		{"right constant null", NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false, true}, nil), NewFunctionTestConstInput(types.T_bool.ToType(), []bool{false}, []bool{true}), []bool{false, false, false}, []bool{true, true, true}, nil},
-		{"direct row selection", NewFunctionTestInput(types.T_bool.ToType(), []bool{false, false}, nil), NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false}, nil), []bool{false, false}, []bool{true, false}, &FunctionSelectList{AnyNull: true, SelectList: []bool{false, true}}},
+		{"left constant", NewFunctionTestConstInput(types.T_bool.ToType(), []bool{false}, nil), NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false, false}, []bool{false, false, true}), []bool{true, false, false}, []bool{false, false, true}},
+		{"right constant", NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false, false}, []bool{false, false, true}), NewFunctionTestConstInput(types.T_bool.ToType(), []bool{true}, nil), []bool{false, true, false}, []bool{false, false, true}},
+		{"both constant broadcast", NewFunctionTestConstInput(types.T_bool.ToType(), []bool{false}, nil), NewFunctionTestConstInput(types.T_bool.ToType(), []bool{true}, nil), []bool{true, true, true}, nil},
+		{"left constant null", NewFunctionTestConstInput(types.T_bool.ToType(), []bool{false}, []bool{true}), NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false, true}, nil), []bool{false, false, false}, []bool{true, true, true}},
+		{"right constant null", NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false, true}, nil), NewFunctionTestConstInput(types.T_bool.ToType(), []bool{false}, []bool{true}), []bool{false, false, false}, []bool{true, true, true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := NewFunctionTestCase(proc, []FunctionTestInput{tc.left, tc.right}, NewFunctionTestResult(types.T_bool.ToType(), false, tc.wanted, tc.nulls), xorFn).WithSelectList(tc.selection)
+			c := NewFunctionTestCase(proc, []FunctionTestInput{tc.left, tc.right}, NewFunctionTestResult(types.T_bool.ToType(), false, tc.wanted, tc.nulls), xorFn)
 			t.Cleanup(c.Free)
 			c.fnLength = len(tc.wanted)
 			ok, info := c.Run()
@@ -857,16 +839,14 @@ func TestCaseFixedNullElse(t *testing.T) {
 		require.NoError(t, err)
 		account, err := registry.Open(1 << 20)
 		require.NoError(t, err)
-		selection, err := vector.NewAllocationAccountSelection(account, 1, 1, 2, 3, 4)
+		selection, err := proc.Mp().WithAccount(account, 1, 1, mpool.AllocationCapacityClassDefault)
 		require.NoError(t, err)
 		tc.result.Free()
-		tc.result, err = vector.NewFunctionResultWrapperWithAllocation(types.T_int64.ToType(), proc.Mp(), selection)
-		require.NoError(t, err)
+		tc.result = vector.NewFunctionResultWrapper(types.T_int64.ToType(), selection)
 		for _, n := range []int{130, 65, 130} {
 			require.NoError(t, tc.result.PreExtendAndReset(n))
-			require.NoError(t, caseFn(tc.parameters, tc.result, proc, n, nil))
+			require.NoError(t, caseFn(tc.parameters, tc.result, proc, n))
 			result := tc.result.GetResultVector()
-			require.True(t, result.GetNulls().GetBitmap().HasExternalStorage())
 			for i := 0; i < n; i++ {
 				require.Equal(t, !conditions[i], result.IsNull(uint64(i)), "length %d row %d", n, i)
 				if conditions[i] {
@@ -1052,23 +1032,22 @@ func TestIffConditionTruthyAt(t *testing.T) {
 		false, true, true, true, false, true, false, false,
 		true, true, true, false, false,
 	} {
-		got, err := IffConditionTruthyAt(stringVec, uint64(row), SQLCompatibilityMySQL)
+		got, err := IffConditionTruthyAt(stringVec, uint64(row), false, SQLCompatibilityMySQL)
 		require.NoError(t, err)
 		require.Equal(t, want, got)
 	}
-	got, err := IffConditionTruthyAt(stringVec, 4, SQLCompatibilityMatrixOne)
+	got, err := IffConditionTruthyAt(stringVec, 4, false, SQLCompatibilityMatrixOne)
 	require.NoError(t, err)
 	require.True(t, got, "native mode retains NaN truthiness")
 	for _, row := range []uint64{5, 6, 7, 8, 9, 10, 11, 12} {
-		_, err := IffConditionTruthyAt(stringVec, row, SQLCompatibilityMatrixOne)
+		_, err := IffConditionTruthyAt(stringVec, row, false, SQLCompatibilityMatrixOne)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput))
 	}
 
 	binaryVec := newVectorByType(proc.Mp(), types.T_varbinary.ToType(),
 		[]string{"\x00", "16", "\x10", "0x10\x00"}, nil)
-	binaryVec.SetIsBin(true)
 	for row, want := range []bool{false, true, true, true} {
-		got, err := IffConditionTruthyAt(binaryVec, uint64(row), SQLCompatibilityMySQL)
+		got, err := IffConditionTruthyAt(binaryVec, uint64(row), true, SQLCompatibilityMySQL)
 		require.NoError(t, err)
 		require.Equal(t, want, got)
 	}
@@ -1076,7 +1055,7 @@ func TestIffConditionTruthyAt(t *testing.T) {
 	intVec := newVectorByType(proc.Mp(), types.T_int64.ToType(), []int64{0, -1, 9}, nil)
 	intVec.GetNulls().Add(2)
 	for row, want := range []bool{false, true, false} {
-		got, err := IffConditionTruthyAt(intVec, uint64(row), SQLCompatibilityMySQL)
+		got, err := IffConditionTruthyAt(intVec, uint64(row), false, SQLCompatibilityMySQL)
 		require.NoError(t, err)
 		require.Equal(t, want, got)
 	}
@@ -1084,7 +1063,7 @@ func TestIffConditionTruthyAt(t *testing.T) {
 	floatVec := newVectorByType(proc.Mp(), types.T_float64.ToType(), []float64{0, -0.1, 1}, nil)
 	floatVec.GetNulls().Add(2)
 	for row, want := range []bool{false, true, false} {
-		got, err := IffConditionTruthyAt(floatVec, uint64(row), SQLCompatibilityMySQL)
+		got, err := IffConditionTruthyAt(floatVec, uint64(row), false, SQLCompatibilityMySQL)
 		require.NoError(t, err)
 		require.Equal(t, want, got)
 	}
@@ -1092,7 +1071,7 @@ func TestIffConditionTruthyAt(t *testing.T) {
 	decimalVec := newVectorByType(proc.Mp(), types.New(types.T_decimal64, 10, 1), []types.Decimal64{0, 1, 1}, nil)
 	decimalVec.GetNulls().Add(2)
 	for row, want := range []bool{false, true, false} {
-		got, err := IffConditionTruthyAt(decimalVec, uint64(row), SQLCompatibilityMySQL)
+		got, err := IffConditionTruthyAt(decimalVec, uint64(row), false, SQLCompatibilityMySQL)
 		require.NoError(t, err)
 		require.Equal(t, want, got)
 	}
@@ -1100,7 +1079,7 @@ func TestIffConditionTruthyAt(t *testing.T) {
 	bitVec := newVectorByType(proc.Mp(), types.T_bit.ToType(), []uint64{0, 1, 1}, nil)
 	bitVec.GetNulls().Add(2)
 	for row, want := range []bool{false, true, false} {
-		got, err := IffConditionTruthyAt(bitVec, uint64(row), SQLCompatibilityMySQL)
+		got, err := IffConditionTruthyAt(bitVec, uint64(row), false, SQLCompatibilityMySQL)
 		require.NoError(t, err)
 		require.Equal(t, want, got)
 	}
@@ -1108,7 +1087,7 @@ func TestIffConditionTruthyAt(t *testing.T) {
 	enumVec := newVectorByType(proc.Mp(), types.T_enum.ToType(), []types.Enum{0, 2, 1}, nil)
 	enumVec.GetNulls().Add(2)
 	for row, want := range []bool{false, true, false} {
-		got, err := IffConditionTruthyAt(enumVec, uint64(row), SQLCompatibilityMySQL)
+		got, err := IffConditionTruthyAt(enumVec, uint64(row), false, SQLCompatibilityMySQL)
 		require.NoError(t, err)
 		require.Equal(t, want, got)
 	}
@@ -1470,37 +1449,6 @@ func TestIffFn_DecimalConditionBatch(t *testing.T) {
 		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{20, 11, 22}, nil), iffFn)
 	succeed, info := tc.RunAndFree()
 	require.True(t, succeed, info)
-}
-
-func TestIffFn_SkipsInactiveRows(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"0x10", "bad", "0"}, nil),
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{10, 11, 12}, nil),
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{20, 21, 22}, nil),
-		},
-		NewFunctionTestResult(types.T_int64.ToType(), false, nil, nil), iffFn)
-	defer tc.Free()
-
-	require.NoError(t, tc.result.PreExtendAndReset(tc.fnLength))
-	err := iffFn(tc.parameters, tc.result, proc, tc.fnLength,
-		&FunctionSelectList{AnyNull: true, SelectList: []bool{true, false, true}})
-	require.NoError(t, err)
-	result := tc.result.GetResultVector()
-	require.Equal(t, tc.fnLength, result.Length())
-	require.Equal(t, int64(10), vector.GetFixedAtNoTypeCheck[int64](result, 0))
-	require.True(t, result.GetNulls().Contains(1))
-	require.Equal(t, int64(22), vector.GetFixedAtNoTypeCheck[int64](result, 2))
-
-	require.NoError(t, tc.result.PreExtendAndReset(tc.fnLength))
-	err = iffFn(tc.parameters, tc.result, proc, tc.fnLength, &FunctionSelectList{AllNull: true})
-	require.NoError(t, err)
-	result = tc.result.GetResultVector()
-	require.Equal(t, tc.fnLength, result.Length())
-	for i := uint64(0); i < uint64(tc.fnLength); i++ {
-		require.True(t, result.GetNulls().Contains(i))
-	}
 }
 
 func Test_CaseCheck_MixedStringNumeric(t *testing.T) {

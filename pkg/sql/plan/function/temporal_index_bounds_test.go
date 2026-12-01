@@ -30,7 +30,7 @@ func TestTemporalBoundRuntimeValues(t *testing.T) {
 	proc := fixedTruncProcess(t)
 	proc.GetSessionInfo().TimeZone = time.UTC
 	bound := types.Timestamp(types.DatetimeFromClock(2026, 6, 1, 12, 0, 0, 123000))
-	values := vector.NewVec(types.T_timestamp.ToTypeWithScale(3))
+	values := vector.NewVec(types.T_timestamp.ToTypeWithScale(3), proc.Mp())
 	t.Cleanup(func() { values.Free(proc.Mp()) })
 	require.NoError(t, vector.AppendFixedList(values, []types.Timestamp{bound, bound, bound + 1}, []bool{false, true, false}, proc.Mp()))
 	control := func(value int32) *vector.Vector {
@@ -46,7 +46,7 @@ func TestTemporalBoundRuntimeValues(t *testing.T) {
 	eval := func(op, scale, selector *vector.Vector) []types.Datetime {
 		t.Helper()
 		require.NoError(t, out.PreExtendAndReset(3))
-		require.NoError(t, temporalDatetimeBound([]*vector.Vector{values, op, scale, selector}, out, proc, 3, nil))
+		require.NoError(t, temporalDatetimeBound([]*vector.Vector{values, op, scale, selector}, out, proc, 3))
 		return vector.MustFixedColWithTypeCheck[types.Datetime](out.GetResultVector())
 	}
 	lo := eval(op, scale, control(0))
@@ -71,7 +71,7 @@ func TestTemporalBoundRuntimeValues(t *testing.T) {
 	proc.Ctx = ctx
 	cancel()
 	require.NoError(t, out.PreExtendAndReset(3))
-	require.ErrorIs(t, temporalDatetimeBound([]*vector.Vector{values, op, scale, selector}, out, proc, 3, nil), context.Canceled)
+	require.ErrorIs(t, temporalDatetimeBound([]*vector.Vector{values, op, scale, selector}, out, proc, 3), context.Canceled)
 }
 
 func TestTemporalBoundIsRuntimeConstantOnly(t *testing.T) {

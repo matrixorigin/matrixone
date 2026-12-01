@@ -1293,6 +1293,14 @@ func replaceColRefTag(expr *plan.Expr, oldTag, newTag int32) {
 		for _, arg := range impl.F.Args {
 			replaceColRefTag(arg, oldTag, newTag)
 		}
+	case *plan.Expr_Dependent:
+		// Captures and the outer lhs move with the input row. The comparison
+		// addresses the dependent executor's local lhs/rhs tuple.
+		for _, inputs := range [][]*plan.Expr{impl.Dependent.Inputs, impl.Dependent.Lhs} {
+			for _, input := range inputs {
+				replaceColRefTag(input, oldTag, newTag)
+			}
+		}
 	case *plan.Expr_List:
 		for _, sub := range impl.List.List {
 			replaceColRefTag(sub, oldTag, newTag)

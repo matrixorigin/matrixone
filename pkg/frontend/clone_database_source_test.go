@@ -24,13 +24,20 @@ import (
 	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	pythonudf "github.com/matrixorigin/matrixone/pkg/udf/python"
 	"github.com/stretchr/testify/require"
 
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	sqlplan "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
 // filterCloneDatabaseRoutines keeps independent routine families and omits
@@ -141,6 +148,14 @@ func (bt *accountRecordingBackgroundExec) Exec(ctx context.Context, sql string) 
 type erroringBackgroundExec struct {
 	*backgroundExecTest
 	err error
+}
+
+func configureSQLFunctionIdentityLookup(bh *backgroundExecTest, functionID int64) {
+	bh.beforeExec = func(sql string) {
+		if strings.HasPrefix(sql, "select function_id from mo_catalog.mo_user_defined_function where name = ") {
+			bh.sql2result[sql] = newMrsForPasswordOfUser([][]interface{}{{functionID, nil, nil}})
+		}
+	}
 }
 
 func (bt *erroringBackgroundExec) Exec(ctx context.Context, sql string) error {
@@ -310,7 +325,7 @@ func TestUdfCatalogLookupUsesSnapshot(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint32(7), accountID)
 	require.Equal(t,
-		`select args, body, language, rettype, db, modified_time, sql_mode from mo_catalog.mo_user_defined_function {MO_TS = 42} where name = "f_snapshot" and db = "source_db";`,
+		`select function_id, args, body, language, rettype, db, modified_time, sql_mode from mo_catalog.mo_user_defined_function {MO_TS = 42} where name = "f_snapshot" and db = "source_db";`,
 		sql,
 	)
 
@@ -318,9 +333,23 @@ func TestUdfCatalogLookupUsesSnapshot(t *testing.T) {
 	_, err = defines.GetAccountId(queryCtx)
 	require.Error(t, err)
 	require.Equal(t,
-		`select args, body, language, rettype, db, modified_time, sql_mode from mo_catalog.mo_user_defined_function where name = "f_live" and db = "live_db";`,
+		`select function_id, args, body, language, rettype, db, modified_time, sql_mode from mo_catalog.mo_user_defined_function where name = "f_live" and db = "live_db";`,
 		sql,
 	)
+}
+
+func TestPythonRevisionCatalogLookupUsesSameSnapshotForBothTables(t *testing.T) {
+	snapshot := &plan.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 99}}
+	query := pythonRevisionCatalogSQL(snapshot, 41)
+	require.Contains(t, query, "from mo_catalog.mo_user_defined_function {MO_TS = 99} f")
+	require.Contains(t, query, "join mo_catalog.mo_function_revisions {MO_TS = 99} r")
+	require.Contains(t, query, "r.namespace_version = f.namespace_version")
+	require.Contains(t, query, "where f.function_id = 41;")
+
+	liveQuery := pythonRevisionCatalogSQL(nil, 41)
+	require.Contains(t, liveQuery, "from mo_catalog.mo_user_defined_function f")
+	require.Contains(t, liveQuery, "join mo_catalog.mo_function_revisions r")
+	require.Contains(t, liveQuery, "r.namespace_version = f.namespace_version")
 }
 
 func TestGetCloneDatabaseRoutineInfosRespectsSubscriptionBoundary(t *testing.T) {
@@ -433,23 +462,120 @@ func TestRestoreCloneDatabaseUserDefinedFunctions(t *testing.T) {
 
 	bh := &backgroundExecTest{}
 	bh.init()
+	seedAccountUser(bh, 0, "root1")
+	bh.sql2result[functionRevisionCatalogSchemaCheck] = emptyCatalogProbeResult(20)
+	configureSQLFunctionIdentityLookup(bh, 1)
 	require.NoError(t, restoreCloneDatabaseUserDefinedFunctions(ctx, bh, tenant, []userDefinedFunctionDefinition{function}, "target_db"))
-	require.Len(t, bh.executedSQLs, 1)
-	require.Contains(t, bh.executedSQLs[0], "insert into mo_catalog.mo_user_defined_function")
-	require.Contains(t, bh.executedSQLs[0], "\"f_answer\",2")
-	require.Contains(t, bh.executedSQLs[0], "\"target_db\"")
-	require.Contains(t, bh.executedSQLs[0], "\"root1\"")
+	require.Len(t, bh.executedSQLs, 6)
+	require.Equal(t, functionRevisionCatalogSchemaCheck, bh.executedSQLs[0])
+	require.Contains(t, bh.executedSQLs[2], "insert into mo_catalog.mo_user_defined_function")
+	require.Contains(t, bh.executedSQLs[2], "\"f_answer\",2")
+	require.Contains(t, bh.executedSQLs[2], "\"target_db\"")
+	require.Contains(t, bh.executedSQLs[2], "'root1'")
+	require.Contains(t, bh.executedSQLs[3], "select function_id from mo_catalog.mo_user_defined_function")
+	require.Contains(t, bh.executedSQLs[4], "insert into mo_catalog.mo_function_revisions")
+	require.Contains(t, bh.executedSQLs[5], "update mo_catalog.mo_user_defined_function set active_revision")
 	// SQL literal quoting is an implementation detail of EscapeFormat; preserve
 	// the behavior under test rather than coupling this regression to its style.
-	require.Contains(t, bh.executedSQLs[0], "PIPES_AS_CONCAT")
+	require.Contains(t, bh.executedSQLs[2], "PIPES_AS_CONCAT")
 	require.NotContains(t, bh.executedSQLs, "begin;")
 
 	failingBase := &backgroundExecTest{}
 	failingBase.init()
+	failingBase.sql2result[functionRevisionCatalogSchemaCheck] = emptyCatalogProbeResult(20)
 	wantErr := errors.New("function persistence failed")
 	failing := &erroringBackgroundExec{backgroundExecTest: failingBase, err: wantErr}
 	require.ErrorIs(t, restoreCloneDatabaseUserDefinedFunctions(ctx, failing, tenant, []userDefinedFunctionDefinition{function}, "target_db"), wantErr)
 	require.Len(t, failing.executedSQLs, 1)
+}
+
+func TestValidateCloneUserDefinedFunctionsRejectsInertOrMalformedPython(t *testing.T) {
+	validPython := pythonCatalogTestBody(t, types.T_int64)
+	for _, tc := range []struct {
+		name       string
+		definition userDefinedFunctionDefinition
+		wantError  string
+	}{
+		{
+			name:       "current Python definition is cloneable",
+			definition: userDefinedFunctionDefinition{name: "f", lang: "python", body: validPython},
+		},
+		{
+			name:       "old Python demo is rejected",
+			definition: userDefinedFunctionDefinition{name: "legacy", lang: "python", body: `{"handler":"f","source":"old"}`},
+			wantError:  "unsupported python function legacy",
+		},
+		{
+			name:       "malformed body is rejected",
+			definition: userDefinedFunctionDefinition{name: "broken", lang: "python", body: "{"},
+			wantError:  "malformed python function broken",
+		},
+		{
+			name:       "imported non SQL function is rejected",
+			definition: userDefinedFunctionDefinition{name: "imported", lang: "python", body: `{"import":true}`},
+			wantError:  "imported python function imported",
+		},
+		{
+			name:       "SQL definition keeps existing clone behavior",
+			definition: userDefinedFunctionDefinition{name: "sql_f", lang: "sql", body: "select 1"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateCloneUserDefinedFunctions([]userDefinedFunctionDefinition{tc.definition})
+			if tc.wantError == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantError)
+			}
+		})
+	}
+}
+
+func TestRestoreCloneDatabasePythonRoutineRepublishesTargetArtifact(t *testing.T) {
+	ctx := context.Background()
+	const accountID = uint32(27)
+	tenant := &TenantInfo{User: "root1", TenantID: accountID, DefaultRoleID: accountAdminRoleID}
+	body := pythonCatalogTestBody(t, types.T_int64)
+	decoded, err := function.DecodePythonRoutineBody(body)
+	require.NoError(t, err)
+	inputDescriptor, _, _, err := function.PythonSignatureMetadata(decoded.ArgTypes, decoded.ReturnType)
+	require.NoError(t, err)
+	definition := userDefinedFunctionDefinition{
+		name:                     "cloned_python",
+		args:                     `[{"name":"value","type":"bigint"}]`,
+		argTypes:                 `["bigint"]`,
+		retType:                  "bigint",
+		body:                     body,
+		lang:                     "python",
+		dbName:                   "source_db",
+		canonicalInputDescriptor: inputDescriptor,
+	}
+	findSQL := `select function_id from mo_catalog.mo_user_defined_function where name = "cloned_python" and db = "target_db" and canonical_input_descriptor = "` + escapeSQLStringForDoubleQuotes(inputDescriptor) + `" and language = 'python' order by function_id desc limit 1;`
+	background := &backgroundExecTest{}
+	background.init()
+	seedAccountUser(background, 0, "root1")
+	background.sql2result[findSQL] = singleInt64Result("function_id", 97)
+	fs, err := fileservice.NewMemoryFS(defines.SharedFileServiceName, fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+
+	require.NoError(t, restoreCloneDatabaseUserDefinedFunctions(
+		ctx, background, tenant, []userDefinedFunctionDefinition{definition}, "target_db", fs,
+	))
+	require.Contains(t, background.executedSQLs[1], `"cloned_python"`)
+	require.Contains(t, background.executedSQLs[1], `"target_db"`)
+	store, err := pythonudf.NewFileArtifactStore(fs, pythonudf.DefaultMaxArtifactBytes)
+	require.NoError(t, err)
+	resolved, err := store.Resolve(ctx, uint64(accountID), decoded.Handler, decoded.ArtifactDigest)
+	require.NoError(t, err)
+	require.Equal(t, decoded.Source, resolved)
+
+	withoutStore := &backgroundExecTest{}
+	withoutStore.init()
+	err = restoreCloneDatabaseUserDefinedFunctions(
+		ctx, withoutStore, tenant, []userDefinedFunctionDefinition{definition}, "target_db",
+	)
+	require.ErrorContains(t, err, "artifact store is required")
+	require.Empty(t, withoutStore.executedSQLs, "a routine must not be persisted before its artifact store is available")
 }
 
 func TestRestoreCloneDatabaseStoredProcedures(t *testing.T) {
@@ -466,15 +592,16 @@ func TestRestoreCloneDatabaseStoredProcedures(t *testing.T) {
 
 	bh := &backgroundExecTest{}
 	bh.init()
+	seedAccountUser(bh, 0, "root1")
 	bh.sql2result[checkSQL] = newMrsForPasswordOfUser(nil)
 	require.NoError(t, restoreCloneDatabaseStoredProcedures(ctx, bh, tenant, []storedProcedureDefinition{procedure}, "target_db"))
-	require.Len(t, bh.executedSQLs, 2)
+	require.Len(t, bh.executedSQLs, 3)
 	require.Equal(t, checkSQL, bh.executedSQLs[0])
-	require.Contains(t, bh.executedSQLs[1], procedure.args)
-	require.Contains(t, bh.executedSQLs[1], "'PIPES_AS_CONCAT'")
-	require.Contains(t, bh.executedSQLs[1], "'target_db'")
-	require.Contains(t, bh.executedSQLs[1], "'root1'")
-	require.NotContains(t, bh.executedSQLs[1], "create procedure")
+	require.Contains(t, bh.executedSQLs[2], procedure.args)
+	require.Contains(t, bh.executedSQLs[2], "'PIPES_AS_CONCAT'")
+	require.Contains(t, bh.executedSQLs[2], "'target_db'")
+	require.Contains(t, bh.executedSQLs[2], "'root1'")
+	require.NotContains(t, bh.executedSQLs[2], "create procedure")
 	require.NotContains(t, bh.executedSQLs, "begin;")
 
 	bh = &backgroundExecTest{}
@@ -640,7 +767,7 @@ func TestRewriteCloneRoutineBodiesPreserveOpaqueLanguagesAndRejectInvalidSQL(t *
 	})
 
 	t.Run("identity mapping does not parse the body", func(t *testing.T) {
-		body, err := rewriteCloneSQLRoutineBody(ctx, "not valid SQL", "", "source_db", "source_db", 1)
+		body, err := rewriteCloneSQLRoutineBody(ctx, "not valid SQL", "", "source_db", "source_db", 1, false)
 		require.NoError(t, err)
 		require.Equal(t, "not valid SQL", body)
 	})
@@ -1172,4 +1299,321 @@ func TestCloneDatabaseTargetLockProcessUsesOwningBackgroundTxn(t *testing.T) {
 	defer lockProc.Free()
 	require.Same(t, cloneTxn, lockProc.GetTxnOperator())
 	require.Same(t, outerTxn, ses.proc.GetTxnOperator())
+}
+
+type clonedPowerUdfCompiler struct {
+	*sqlplan.MockCompilerContext
+	definition function.Udf
+}
+
+func (c *clonedPowerUdfCompiler) ResolveUdf(name string, _ []*plan.Expr) (*function.Udf, error) {
+	if name == "cloned_pow" {
+		return &c.definition, nil
+	}
+	return nil, nil
+}
+
+func TestCloneSQLUdfPreservesPowerDefinition(t *testing.T) {
+	const query = "select power($1,0.5) from source_db.nation where n_nationkey = 1"
+	for _, modern := range []bool{false, true} {
+		t.Run(fmt.Sprintf("modern=%v", modern), func(t *testing.T) {
+			body := query
+			if modern {
+				body = function.EncodeSQLUdfBody(body)
+			}
+			refs, _, err := collectCloneRoutineReferences(t.Context(), body, "sql", "", "source_db", 1, true)
+			require.NoError(t, err)
+			require.NotEmpty(t, refs.tables)
+			clone, err := rewriteCloneSQLFunctionBody(t.Context(), body, "", "source_db", "tpch", 1)
+			require.NoError(t, err)
+			text, current := function.DecodeSQLUdfBody(clone)
+			require.Equal(t, modern, current)
+			require.Contains(t, text, "`tpch`.`nation`")
+
+			compiler := &clonedPowerUdfCompiler{
+				MockCompilerContext: sqlplan.NewMockCompilerContext(true, newPlanTestProcess(t)),
+				definition:          function.Udf{Body: text, Language: "sql", LegacyPower: !current},
+			}
+			const call = "select cloned_pow(cast(? as double))"
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, call, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			built, err := sqlplan.BuildPlan(compiler, stmt, true, nil)
+			require.NoError(t, err)
+			found := false
+			require.NoError(t, plan.VisitExpressionsInOwner(built.GetQuery(), func(root *plan.Expr) error {
+				return plan.VisitExprTree(root, func(expr *plan.Expr) error {
+					call := expr.GetF()
+					if call.GetFunc() == nil {
+						return nil
+					}
+					id, ordinal := function.DecodeOverloadID(call.Func.Obj)
+					if id != function.POW {
+						return nil
+					}
+					found = true
+					if modern {
+						require.Equal(t, int32(1), ordinal)
+					} else {
+						require.Zero(t, ordinal)
+					}
+					bindsArgument := false
+					require.NoError(t, plan.VisitExprTree(call.Args[0], func(arg *plan.Expr) error {
+						if param := arg.GetP(); param != nil {
+							// BuildPlan retains the lexer's one-based position here.
+							require.Equal(t, int32(1), param.Pos)
+							bindsArgument = true
+						}
+						return nil
+					}))
+					require.True(t, bindsArgument, "the cloned POWER receives the caller's first parameter")
+					return nil
+				})
+			}))
+			require.True(t, found, "the cloned POWER must remain executable for a prepared argument")
+		})
+	}
+}
+
+func TestCloneScalarSQLUdfRemapsPowerSubquery(t *testing.T) {
+	const sqlMode = "ANSI_QUOTES"
+	const sql = `pow((select n_nationkey from "source_db"."nation" where n_nationkey = $1),0.5)`
+	for _, tc := range []struct {
+		name    string
+		body    string
+		ordinal int32
+	}{
+		{name: "released", body: sql, ordinal: 0},
+		{name: "current", body: function.EncodeSQLUdfBody(sql), ordinal: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			refs, status, err := collectCloneRoutineReferences(t.Context(), tc.body, "sql", sqlMode, "source_db", 1, true)
+			require.NoError(t, err)
+			require.Equal(t, cloneRoutineDependenciesInspected, status)
+			require.Contains(t, refs.tables, cloneDatabaseObjectKey("source_db", "nation", 1))
+
+			clone, err := rewriteCloneSQLFunctionBody(t.Context(), tc.body, sqlMode, "source_db", "tpch", 1)
+			require.NoError(t, err)
+			text, legacy := function.DecodeUdfCatalogBody("sql", clone)
+			require.Equal(t, tc.ordinal == 0, legacy)
+			statements, _, queryBody, err := function.ParseSQLUdfBody(t.Context(), text, 1, sqlMode)
+			require.NoError(t, err)
+			defer freeStatements(statements)
+			require.False(t, queryBody)
+			require.Contains(t, text, "from `tpch`.`nation`")
+			require.Contains(t, text, "= $1")
+
+			mode := sqlMode
+			compiler := &clonedPowerUdfCompiler{
+				MockCompilerContext: sqlplan.NewMockCompilerContext(true, newPlanTestProcess(t)),
+				definition:          function.Udf{Body: text, Language: "sql", LegacyPower: legacy, SQLMode: &mode},
+			}
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "select cloned_pow(cast(? as signed))", 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			built, err := sqlplan.BuildPlan(compiler, stmt, true, nil)
+			require.NoError(t, err)
+			query := built.GetQuery()
+			require.NotNil(t, query)
+			var scanFound, powerFound, argumentFound bool
+			for _, node := range query.Nodes {
+				if node.NodeType == plan.Node_TABLE_SCAN {
+					require.Equal(t, "tpch", node.GetTableDef().GetDbName())
+					require.Equal(t, "nation", node.GetTableDef().GetName())
+					scanFound = true
+				}
+			}
+			require.NoError(t, plan.VisitExpressionsInOwner(query, func(root *plan.Expr) error {
+				return plan.VisitExprTree(root, func(expr *plan.Expr) error {
+					if param := expr.GetP(); param != nil {
+						require.Equal(t, int32(1), param.Pos)
+						argumentFound = true
+					}
+					if call := expr.GetF(); call.GetFunc() != nil {
+						if id, ordinal := function.DecodeOverloadID(call.Func.Obj); id == function.POW {
+							require.Equal(t, tc.ordinal, ordinal)
+							powerFound = true
+						}
+					}
+					return nil
+				})
+			}))
+			require.True(t, scanFound, "the scalar subquery must scan the cloned table")
+			require.True(t, powerFound, "the scalar UDF must preserve its POW overload")
+			require.True(t, argumentFound, "the scalar subquery must retain the caller's parameter")
+		})
+	}
+}
+
+func TestCloneSQLUdfRemapsParenthesizedQuery(t *testing.T) {
+	const sqlMode = "ANSI_QUOTES"
+	const body = `(select "n_nationkey" from "source_db"."nation" where "n_nationkey" = $1)
+		union all select "r_regionkey" from "source_db"."region" where "r_regionkey" = $1`
+	for _, tc := range []struct {
+		name, stored string
+		legacy       bool
+	}{
+		{"released", body, true},
+		{"current", function.EncodeSQLUdfBody(body), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			refs, status, err := collectCloneRoutineReferences(t.Context(), tc.stored, "sql", sqlMode, "source_db", 1, true)
+			require.NoError(t, err)
+			require.Equal(t, cloneRoutineDependenciesInspected, status)
+			require.Len(t, refs.tables, 2)
+			for _, name := range []string{"nation", "region"} {
+				require.Contains(t, refs.tables, cloneDatabaseObjectKey("source_db", name, 1))
+			}
+
+			clone, err := rewriteCloneSQLFunctionBody(t.Context(), tc.stored, sqlMode, "source_db", "tpch", 1)
+			require.NoError(t, err)
+			text, legacy := function.DecodeUdfCatalogBody("sql", clone)
+			require.Equal(t, tc.legacy, legacy)
+			require.Contains(t, text, "from `tpch`.`nation`")
+			require.Contains(t, text, "from `tpch`.`region`")
+			require.Equal(t, 2, strings.Count(text, "= $1"))
+			statements, _, queryBody, err := function.ParseSQLUdfBody(t.Context(), text, 1, sqlMode)
+			require.NoError(t, err)
+			defer freeStatements(statements)
+			require.True(t, queryBody)
+			require.IsType(t, &tree.UnionClause{}, statements[0].(*tree.Select).Select)
+		})
+	}
+}
+
+func TestCloneSQLUdfRemapsTableQueryTerm(t *testing.T) {
+	const sqlMode = "ANSI_QUOTES"
+	const body = `TABLE "source_db"."control_t" UNION ALL VALUES ROW($1) LIMIT 1`
+
+	refs, status, err := collectCloneRoutineReferences(t.Context(), body, "sql", sqlMode, "source_db", 1, true)
+	require.NoError(t, err)
+	require.Equal(t, cloneRoutineDependenciesInspected, status)
+	require.Len(t, refs.tables, 1)
+	require.Contains(t, refs.tables, cloneDatabaseObjectKey("source_db", "control_t", 1))
+
+	rewritten, err := rewriteCloneSQLFunctionBody(t.Context(), body, sqlMode, "source_db", "target_db", 1)
+	require.NoError(t, err)
+	require.Contains(t, rewritten, "from `target_db`.`control_t`")
+	require.Contains(t, rewritten, "values row($1)")
+	stmts, _, queryBody, err := function.ParseSQLUdfBody(t.Context(), rewritten, 1, sqlMode)
+	require.NoError(t, err)
+	defer freeStatements(stmts)
+	require.True(t, queryBody)
+	set := stmts[0].(*tree.Select).Select.(*tree.UnionClause)
+	require.IsType(t, &tree.SelectClause{}, set.Left)
+	require.IsType(t, &tree.ValuesClause{}, set.Right)
+	require.NotNil(t, stmts[0].(*tree.Select).Limit)
+}
+
+func TestCloneSQLUdfRemapsPerformQuery(t *testing.T) {
+	const sqlMode = "ANSI_QUOTES"
+	const sql = `perform select power("n_nationkey", 0.5) from "source_db"."nation" where "n_nationkey" = $1`
+	stored := function.EncodeSQLUdfBody(sql)
+
+	refs, status, err := collectCloneRoutineReferences(t.Context(), stored, "sql", sqlMode, "source_db", 1, true)
+	require.NoError(t, err)
+	require.Equal(t, cloneRoutineDependenciesInspected, status)
+	require.Len(t, refs.tables, 1)
+	require.Contains(t, refs.tables, cloneDatabaseObjectKey("source_db", "nation", 1))
+
+	rewritten, err := rewriteCloneSQLFunctionBody(t.Context(), stored, sqlMode, "source_db", "tpch", 1)
+	require.NoError(t, err)
+	text, legacy := function.DecodeUdfCatalogBody("sql", rewritten)
+	require.False(t, legacy)
+	require.Contains(t, text, "from `tpch`.`nation`")
+	require.Contains(t, text, "= $1")
+	stmts, scalar, query, err := function.ParseSQLUdfBody(t.Context(), text, 1, sqlMode)
+	require.NoError(t, err)
+	defer freeStatements(stmts)
+	require.True(t, query)
+	require.Nil(t, scalar)
+	require.True(t, stmts[0].(*tree.Select).IsPerform)
+
+	const scalarSQL = `perform."n_nationkey" + $1`
+	unchanged, err := rewriteCloneSQLFunctionBody(t.Context(), scalarSQL, sqlMode, "source_db", "tpch", 1)
+	require.NoError(t, err)
+	require.Equal(t, scalarSQL, unchanged)
+
+	_, err = rewriteCloneSQLFunctionBody(t.Context(), "perform select from", sqlMode, "source_db", "tpch", 1)
+	require.Error(t, err)
+}
+
+func TestCloneSQLUdfPreservesLiteralSemantics(t *testing.T) {
+	const expr = `concat(inet_ntoa(_binary 0x31), inet_ntoa(0x31), inet_ntoa(_binary '1'),
+		'a''b\\c', _binary '` + "\xff" + `\\', (select n_nationkey from "source_db"."nation" where n_nationkey = $1))`
+	for _, sqlMode := range []string{"ANSI_QUOTES", "ANSI_QUOTES,NO_BACKSLASH_ESCAPES"} {
+		t.Run(sqlMode, func(t *testing.T) {
+			for _, prefix := range []string{"", "select "} {
+				// The routine formatter is shared by scalar and query bodies.
+				text := prefix + expr
+				rewritten, err := rewriteCloneSQLFunctionBody(t.Context(), text, sqlMode, "source_db", "tpch", 1)
+				require.NoError(t, err)
+				require.Contains(t, rewritten, "from `tpch`.`nation`")
+				require.Contains(t, rewritten, "= $1")
+				statements, _, queryBody, err := function.ParseSQLUdfBody(t.Context(), rewritten, 1, sqlMode)
+				require.NoError(t, err)
+				t.Cleanup(func() { freeStatements(statements) })
+				require.Equal(t, prefix != "", queryBody)
+
+				for _, sql := range []string{text, rewritten} {
+					stmt, err := parsers.ParseOneWithSQLMode(t.Context(), dialect.MYSQL, "select "+strings.TrimPrefix(sql, prefix), 1, sqlMode)
+					require.NoError(t, err)
+					t.Cleanup(stmt.Free)
+					args := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr.(*tree.FuncExpr).Exprs
+					for i, want := range []struct {
+						kind  tree.P_TYPE
+						value string
+					}{
+						{tree.P_ScoreBinaryHexnum, "0x31"},
+						{tree.P_hexnum, "0x31"},
+						{tree.P_ScoreBinary, "1"},
+					} {
+						literal := args[i].(*tree.FuncExpr).Exprs[0].(*tree.NumVal)
+						require.Equal(t, want.kind, literal.ValType)
+						require.Equal(t, want.value, literal.String())
+					}
+					wantString, wantBinary := `a'b\c`, "\xff"+`\`
+					if sqlMode == "ANSI_QUOTES,NO_BACKSLASH_ESCAPES" {
+						wantString, wantBinary = `a'b\\c`, "\xff"+`\\`
+					}
+					literal := args[3].(*tree.NumVal)
+					require.Equal(t, tree.P_char, literal.ValType)
+					require.Equal(t, wantString, literal.String())
+					binary := args[4].(*tree.NumVal)
+					require.Equal(t, tree.P_ScoreBinary, binary.ValType)
+					require.Equal(t, wantBinary, binary.String())
+				}
+			}
+		})
+	}
+}
+
+func TestCloneScalarSQLUdfPreservesUnrelatedBody(t *testing.T) {
+	const sqlMode = "ANSI_QUOTES,NO_BACKSLASH_ESCAPES"
+	for _, sql := range []string{
+		`/* keep format */ pow((select n_nationkey from "other_db"."nation" where n_nationkey = $1), 0.5)`,
+		`/* "source_db"."nation" */ concat('$1', 'source_db.nation', '$2\n', $1)`,
+		`pow($1,`,
+	} {
+		for _, body := range []string{sql, function.EncodeSQLUdfBody(sql)} {
+			clone, err := rewriteCloneSQLFunctionBody(t.Context(), body, sqlMode, "source_db", "tpch", 1)
+			require.NoError(t, err)
+			require.Equal(t, body, clone)
+		}
+	}
+}
+
+func TestCloneSQLUdfRetainsQuotedIdentifiersAndParameters(t *testing.T) {
+	const body = "select $1, `$1`, '`__mo_clone_udf_arg_1`', $2 from source_db.nation"
+	rewritten, err := rewriteCloneSQLFunctionBody(t.Context(), body, "", "source_db", "tpch", 1)
+	require.NoError(t, err)
+	require.Equal(t, "select $1, `$1`, '`__mo_clone_udf_arg_1`', $2 from `tpch`.`nation`", rewritten)
+}
+
+func TestCloneSQLUdfArgumentMarkerDoesNotCaptureTargetDatabase(t *testing.T) {
+	const body = "select /*! $1 */, $2 from source_db.nation"
+	const target = "__mo_clone_udf_arg_1"
+	rewritten, err := rewriteCloneSQLFunctionBody(t.Context(), body, "", "source_db", target, 1)
+	require.NoError(t, err)
+	require.Equal(t, "select $1, $2 from `"+target+"`.`nation`", rewritten)
 }

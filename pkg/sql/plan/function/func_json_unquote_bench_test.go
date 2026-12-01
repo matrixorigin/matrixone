@@ -29,7 +29,7 @@ import (
 
 // jsonUnquoteBeforeBorrowedString is the implementation from 730437ed46,
 // retained here to compare the complete vector path with the same append APIs.
-func jsonUnquoteBeforeBorrowedString(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func jsonUnquoteBeforeBorrowedString(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	jsonSingle := func(v []byte) (string, error) {
 		bj := types.DecodeJson(v)
 		return bj.Unquote()
@@ -50,11 +50,7 @@ func jsonUnquoteBeforeBorrowedString(ivecs []*vector.Vector, result vector.Funct
 	}
 
 	single := func(v []byte, row int) (string, error) {
-		// Evaluate the selected row's domain after the template has filtered
-		// NULL and masked rows.  Runtime binary provenance can vary within a
-		// VARCHAR vector, and a selected text row can override a static binary
-		// result type.
-		if ivecs[0].GetIsBinaryStringAt(row) {
+		if isBinaryStringVector(ivecs[0], result.ArgumentIsBin(0)) {
 			return "", moerr.NewInvalidInput(proc.Ctx, "binary data not supported by json_unquote")
 		}
 		if ivecs[0].GetType().Oid.IsMySQLString() {
@@ -63,7 +59,7 @@ func jsonUnquoteBeforeBorrowedString(ivecs []*vector.Vector, result vector.Funct
 		return jsonSingle(v)
 	}
 
-	return opUnaryBytesToStrWithRowErrorCheck(ivecs, result, length, single, selectList)
+	return opUnaryBytesToStrWithRowErrorCheck(ivecs, result, length, single)
 }
 
 func BenchmarkJsonUnquote(b *testing.B) {
@@ -156,7 +152,7 @@ func BenchmarkJsonUnquote(b *testing.B) {
 						if err := fc.result.PreExtendAndReset(scenario.rows); err != nil {
 							b.Fatal(err)
 						}
-						if err := implementation.fn(fc.parameters, fc.result, proc, scenario.rows, nil); err != nil {
+						if err := implementation.fn(fc.parameters, fc.result, proc, scenario.rows); err != nil {
 							b.Fatal(err)
 						}
 					}

@@ -25,13 +25,15 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
 func TestODKUAffectedRowsRules(t *testing.T) {
-	require.EqualValues(t, 2, odkuAffectedRows(true, false))
-	require.EqualValues(t, 0, odkuAffectedRows(false, false))
-	require.EqualValues(t, 1, odkuAffectedRows(false, true))
+	require.EqualValues(t, 2, updateChanged.affectedRows(false))
+	require.EqualValues(t, 0, updateUnchanged.affectedRows(false))
+	require.EqualValues(t, 1, updateUnchanged.affectedRows(true))
+	require.EqualValues(t, 0, updateRejected.affectedRows(true))
 }
 
 func TestODKUResultTrackingRecordsGeneratedAndPerActionValidity(t *testing.T) {
@@ -39,10 +41,10 @@ func TestODKUResultTrackingRecordsGeneratedAndPerActionValidity(t *testing.T) {
 	defer proc.Free()
 	proc.ResetODKUResult()
 
-	marker := vector.NewVec(types.T_bool.ToType())
-	ordinal := vector.NewVec(types.T_uint64.ToType())
-	generatedID := vector.NewVec(types.T_int64.ToType())
-	targetID := vector.NewVec(types.T_int64.ToType())
+	marker := vector.NewVec(types.T_bool.ToType(), proc.Mp())
+	ordinal := vector.NewVec(types.T_uint64.ToType(), proc.Mp())
+	generatedID := vector.NewVec(types.T_int64.ToType(), proc.Mp())
+	targetID := vector.NewVec(types.T_int64.ToType(), proc.Mp())
 	for _, vec := range []*vector.Vector{marker, ordinal, generatedID, targetID} {
 		defer vec.Free(proc.Mp())
 	}
@@ -62,9 +64,11 @@ func TestODKUResultTrackingRecordsGeneratedAndPerActionValidity(t *testing.T) {
 		ODKUTargetAutoIncrementCol:    0,
 	}
 	ctr := &container{}
+	ctr.recordODKUAction(ap, input, 0, target, 0, updateRejected, proc)
+	require.Equal(t, process.ODKUResultSummary{}, ctr.odkuSummary)
 	ctr.recordODKUGenerated(ap, input, 0, proc)
-	ctr.recordODKUAction(ap, input, 0, target, 0, true, proc)
-	ctr.recordODKUAction(ap, input, 0, target, 0, false, proc)
+	ctr.recordODKUAction(ap, input, 0, target, 0, updateChanged, proc)
+	ctr.recordODKUAction(ap, input, 0, target, 0, updateUnchanged, proc)
 	ctr.flushODKUResult(proc)
 
 	summary := proc.GetODKUResultSummary()
@@ -162,7 +166,7 @@ func TestODKUUint64AtAcceptsIntegerStorageDomains(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			vec := vector.NewVec(test.typ)
+			vec := vector.NewVec(test.typ, proc.Mp())
 			t.Cleanup(func() { vec.Free(proc.Mp()) })
 			require.NoError(t, test.append(vec))
 			got, ok := odkuUint64At(vec, 0)
@@ -310,8 +314,8 @@ func TestODKUValueEqualityUsesSQLJSONAndScaledFloatSemantics(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 
-	jsonLeft := vector.NewVec(types.T_json.ToType())
-	jsonRight := vector.NewVec(types.T_json.ToType())
+	jsonLeft := vector.NewVec(types.T_json.ToType(), proc.Mp())
+	jsonRight := vector.NewVec(types.T_json.ToType(), proc.Mp())
 	defer jsonLeft.Free(proc.Mp())
 	defer jsonRight.Free(proc.Mp())
 	one, err := bytejson.ParseJsonByteFromString("1")
@@ -325,8 +329,8 @@ func TestODKUValueEqualityUsesSQLJSONAndScaledFloatSemantics(t *testing.T) {
 
 	floatType := types.T_float32.ToType()
 	floatType.Scale = 2
-	floatLeft := vector.NewVec(floatType)
-	floatRight := vector.NewVec(floatType)
+	floatLeft := vector.NewVec(floatType, proc.Mp())
+	floatRight := vector.NewVec(floatType, proc.Mp())
 	defer floatLeft.Free(proc.Mp())
 	defer floatRight.Free(proc.Mp())
 	require.NoError(t, vector.AppendFixed(floatLeft, float32(1.234), false, proc.Mp()))
@@ -380,7 +384,7 @@ func TestODKUNoOpActionRestoresImplicitColumnsImmediately(t *testing.T) {
 					require.NoError(t, err)
 					return v
 				}
-				v := vector.NewVec(tc.typ)
+				v := vector.NewVec(tc.typ, proc.Mp())
 				require.NoError(t, vector.AppendAny(v, value, isNull, proc.Mp()))
 				return v
 			}
@@ -408,7 +412,7 @@ func TestODKUNoOpActionRestoresImplicitColumnsImmediately(t *testing.T) {
 			defer ctr.cleanStableUpdateVecs(proc)
 			changed, err := ctr.applyUpdateExpressions(proc, []int32{0, 1}, []int32{0})
 			require.NoError(t, err)
-			require.Equal(t, tc.changed, changed)
+			require.Equal(t, tc.changed, changed == updateChanged)
 			if !tc.changed {
 				require.Same(t, storedValue, ctr.joinBat1.Vecs[0])
 				require.Same(t, storedTimestamp, ctr.joinBat1.Vecs[1], "no-op must restore implicit values immediately")
@@ -426,8 +430,8 @@ func TestODKUNoOpActionRestoresImplicitColumnsImmediately(t *testing.T) {
 func TestODKUValueEqualityUsesSQLFloatSemantics(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
-	left := vector.NewVec(types.T_float64.ToType())
-	right := vector.NewVec(types.T_float64.ToType())
+	left := vector.NewVec(types.T_float64.ToType(), proc.Mp())
+	right := vector.NewVec(types.T_float64.ToType(), proc.Mp())
 	defer left.Free(proc.Mp())
 	defer right.Free(proc.Mp())
 	require.NoError(t, vector.AppendFixed(left, math.Copysign(0, -1), false, proc.Mp()))
@@ -440,8 +444,8 @@ func TestODKUValueEqualityUsesSQLFloatSemantics(t *testing.T) {
 	require.NoError(t, vector.AppendFixed(right, math.Float64frombits(0x7ff8000000000002), false, proc.Mp()))
 	require.True(t, odkuValuesEqual(left, right), "all FLOAT NaN values are one SQL comparison peer")
 
-	float32Left := vector.NewVec(types.T_float32.ToType())
-	float32Right := vector.NewVec(types.T_float32.ToType())
+	float32Left := vector.NewVec(types.T_float32.ToType(), proc.Mp())
+	float32Right := vector.NewVec(types.T_float32.ToType(), proc.Mp())
 	defer float32Left.Free(proc.Mp())
 	defer float32Right.Free(proc.Mp())
 	require.NoError(t, vector.AppendFixed(float32Left, math.Float32frombits(0x7fc00001), false, proc.Mp()))
@@ -482,8 +486,8 @@ func TestODKUValueEqualityUsesSQLNarrowVectorSemantics(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			left := vector.NewVec(tc.typ)
-			right := vector.NewVec(tc.typ)
+			left := vector.NewVec(tc.typ, proc.Mp())
+			right := vector.NewVec(tc.typ, proc.Mp())
 			defer left.Free(proc.Mp())
 			defer right.Free(proc.Mp())
 			require.NoError(t, vector.AppendBytes(left, tc.left, false, proc.Mp()))
@@ -512,8 +516,8 @@ func TestODKUValueEqualityTreatsNullsAsEqualOnlyWhenBothAreNull(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 
-	left := vector.NewVec(types.T_int32.ToType())
-	right := vector.NewVec(types.T_int32.ToType())
+	left := vector.NewVec(types.T_int32.ToType(), proc.Mp())
+	right := vector.NewVec(types.T_int32.ToType(), proc.Mp())
 	defer left.Free(proc.Mp())
 	defer right.Free(proc.Mp())
 	require.NoError(t, vector.AppendNull(left, proc.Mp()))
@@ -547,8 +551,8 @@ func TestODKUValueEqualityUsesSQLStringSemantics(t *testing.T) {
 		{name: "VARCHAR preserves trailing spaces", typ: varcharType, equal: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			left := vector.NewVec(tc.typ)
-			right := vector.NewVec(tc.typ)
+			left := vector.NewVec(tc.typ, proc.Mp())
+			right := vector.NewVec(tc.typ, proc.Mp())
 			defer left.Free(proc.Mp())
 			defer right.Free(proc.Mp())
 			require.NoError(t, vector.AppendBytes(left, []byte("a"), false, proc.Mp()))
@@ -562,8 +566,8 @@ func TestODKUSequentialValuesSurviveProbeAdvance(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	typ := types.T_int32.ToType()
-	leftValue := vector.NewVec(typ)
-	rightValue := vector.NewVec(typ)
+	leftValue := vector.NewVec(typ, proc.Mp())
+	rightValue := vector.NewVec(typ, proc.Mp())
 	defer leftValue.Free(proc.Mp())
 	defer rightValue.Free(proc.Mp())
 	require.NoError(t, vector.AppendFixed(leftValue, int32(10), false, proc.Mp()))
@@ -589,7 +593,7 @@ func TestODKUSequentialValuesSurviveProbeAdvance(t *testing.T) {
 
 	changed, err := ctr.applyUpdateExpressions(proc, []int32{0}, []int32{0})
 	require.NoError(t, err)
-	require.True(t, changed)
+	require.Equal(t, updateChanged, changed)
 	require.Equal(t, int32(11), vector.GetFixedAtNoTypeCheck[int32](ctr.joinBat1.Vecs[0], 0))
 	require.NotSame(t, rightValue, ctr.joinBat1.Vecs[0],
 		"the current row must not alias the next incoming VALUES vector")
@@ -600,7 +604,7 @@ func TestODKUSequentialValuesSurviveProbeAdvance(t *testing.T) {
 		"advancing the probe row must not mutate the prior logical result")
 	changed, err = ctr.applyUpdateExpressions(proc, []int32{0}, []int32{0})
 	require.NoError(t, err)
-	require.True(t, changed)
+	require.Equal(t, updateChanged, changed)
 	require.Equal(t, int32(12), vector.GetFixedAtNoTypeCheck[int32](ctr.joinBat1.Vecs[0], 0))
 
 	for value := int32(13); value < 100; value++ {
@@ -608,7 +612,7 @@ func TestODKUSequentialValuesSurviveProbeAdvance(t *testing.T) {
 		require.NoError(t, vector.AppendFixed(rightValue, value, false, proc.Mp()))
 		changed, err = ctr.applyUpdateExpressions(proc, []int32{0}, []int32{0})
 		require.NoError(t, err)
-		require.True(t, changed)
+		require.Equal(t, updateChanged, changed)
 	}
 	require.LessOrEqual(t, len(ctr.stableUpdateVecs[0]), 2,
 		"replaying an arbitrarily long duplicate group must use bounded scratch vectors")
@@ -618,10 +622,10 @@ func TestODKUPhysicalChangeSeparatesImplicitColumnsFromNoOp(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	typ := types.T_int64.ToType()
-	oldValue := vector.NewVec(typ)
-	oldTimestamp := vector.NewVec(typ)
-	finalValue := vector.NewVec(typ)
-	finalTimestamp := vector.NewVec(typ)
+	oldValue := vector.NewVec(typ, proc.Mp())
+	oldTimestamp := vector.NewVec(typ, proc.Mp())
+	finalValue := vector.NewVec(typ, proc.Mp())
+	finalTimestamp := vector.NewVec(typ, proc.Mp())
 	for _, vec := range []*vector.Vector{oldValue, oldTimestamp, finalValue, finalTimestamp} {
 		defer vec.Free(proc.Mp())
 	}
@@ -650,9 +654,9 @@ func TestODKUStableVectorPoolSurvivesJoinBatchWidthChange(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	baseline := proc.Mp().CurrNB()
 	typ := types.T_varchar.ToType()
-	first := vector.NewVec(typ)
-	second := vector.NewVec(typ)
-	extra := vector.NewVec(types.T_int32.ToType())
+	first := vector.NewVec(typ, proc.Mp())
+	second := vector.NewVec(typ, proc.Mp())
+	extra := vector.NewVec(types.T_int32.ToType(), proc.Mp())
 	require.NoError(t, vector.AppendBytes(first, []byte("first allocation"), false, proc.Mp()))
 	require.NoError(t, vector.AppendBytes(second, []byte("second allocation"), false, proc.Mp()))
 	require.NoError(t, vector.AppendFixed(extra, int32(1), false, proc.Mp()))
@@ -681,7 +685,7 @@ func TestODKUOrdinalRejectsSignedIDReinterpretation(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	for _, value := range []int64{-1, 1} {
-		vec := vector.NewVec(types.T_int64.ToType())
+		vec := vector.NewVec(types.T_int64.ToType(), proc.Mp())
 		require.NoError(t, vector.AppendFixed(vec, value, false, proc.Mp()))
 		_, validID := odkuUint64At(vec, 0)
 		require.True(t, validID)

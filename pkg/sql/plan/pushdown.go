@@ -16,8 +16,8 @@ package plan
 
 import (
 	"fmt"
+	"strings"
 
-	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -282,6 +282,66 @@ func (builder *QueryBuilder) filterPushdownBarrier(expr *plan.Expr) bool {
 		builder.containsStatementInvariantFilterDiagnostic(expr)
 }
 
+// DATABASE() is stable within one execution, but must not be folded into a
+// cached plan. Filter the TABLES arms before the local arm observes live
+// AUTO_INCREMENT state for a table outside the requested schema.
+func (builder *QueryBuilder) canPushTablesDatabaseFilter(node *plan.Node, filter *plan.Expr) bool {
+	eq := filter.GetF()
+	if len(eq.GetArgs()) != 2 || !IsEqualFunc(eq.Func.GetObj()) {
+		return false
+	}
+	column, value := eq.Args[0], eq.Args[1]
+	if column.GetCol() == nil {
+		column, value = value, column
+	}
+	col, db := column.GetCol(), value.GetF()
+	if col == nil || db == nil || len(db.Args) != 0 || db.Func.GetObj() != function.EncodeOverloadID(function.DATABASE, 0) {
+		return false
+	}
+	// At an inner join the predicate still names the view's output, not a
+	// UNION arm. Use its binding, not the table name or the other join input.
+	if node.NodeType == plan.Node_JOIN {
+		id, ok := builder.tag2NodeID[col.RelPos]
+		if node.JoinType != plan.Node_INNER || !ok {
+			return false
+		}
+		node = builder.qry.Nodes[id]
+		for node.NodeType == plan.Node_PROJECT {
+			if len(node.Children) != 1 || len(node.BindingTags) != 1 || node.BindingTags[0] != col.RelPos ||
+				node.Limit != nil || node.Offset != nil || !passesTablesColumn(node, column) {
+				return false
+			}
+			column = node.ProjectList[col.ColPos]
+			col = column.GetCol()
+			node = builder.qry.Nodes[node.Children[0]]
+		}
+	}
+	if node.NodeType != plan.Node_UNION_ALL || len(node.BindingTags) != 1 || col.RelPos != node.BindingTags[0] ||
+		len(node.ViewPath) == 0 || len(node.Children) != 2 {
+		return false
+	}
+	owner := node.ViewPath[len(node.ViewPath)-1]
+	if !strings.EqualFold(owner.GetDatabaseName(), INFORMATION_SCHEMA) || !strings.EqualFold(owner.GetViewName(), "tables") {
+		return false
+	}
+	for _, child := range node.Children {
+		if !passesTablesColumn(builder.qry.Nodes[child], column) {
+			return false
+		}
+	}
+	return true
+}
+
+func passesTablesColumn(node *plan.Node, column *plan.Expr) bool {
+	pos := column.GetCol().ColPos
+	if pos < 0 || int(pos) >= len(node.ProjectList) {
+		return false
+	}
+	project := node.ProjectList[pos]
+	return project.GetCol() != nil && project.Typ.Id == column.Typ.Id && project.Typ.PadSpace == column.Typ.PadSpace &&
+		project.Typ.SameCollation(column.Typ)
+}
+
 func normalizeScalarReaggFilterRefs(expr *plan.Expr, groupTag int32, aliases map[[2]int32]int32) {
 	if expr == nil {
 		return
@@ -378,23 +438,16 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 			// A predicate with no column references is not safe below a global
 			// aggregate. If it evaluates to false, filtering the aggregate input
 			// still leaves the single global-aggregate output row alive. This can
-			// happen after set-operation columns are replaced by branch literals.
-			if len(node.GroupBy) == 0 && !exprHasColRef(filter) {
+			// happen after set-operation columns are replaced by branch literals,
+			// and for a grouping-set branch, whose folded GROUPING tests are
+			// constants and whose all-rolled-up set emits a row on empty input.
+			if (len(node.GroupBy) == 0 || hasInactiveGroupingColumn(node.GroupingFlag)) &&
+				!exprHasColRef(filter) {
 				node.FilterList = append(node.FilterList, filter)
 				continue
 			}
 			hasAggregate := containsTag(filter, aggregateTag)
-			hasGrouping := false
-			if !hasAggregate {
-				hasGrouping = containGrouping(filter)
-				if hasGrouping {
-					// Only revisit predicates already blocked by GROUPING. Ordinary
-					// aggregate filters keep their existing expression walks.
-					filter = simplifyActiveGroupingFilter(filter, groupTag, len(node.GroupBy), node.GroupingFlag)
-					hasGrouping = containGrouping(filter)
-				}
-			}
-			if !hasAggregate && !hasGrouping &&
+			if !hasAggregate &&
 				!referencesSyntheticGroupKey(filter, groupTag, len(node.GroupBy), node.GroupingFlag) {
 				if fullTextProjectsMatch(node.GroupBy) {
 					filter = fullTextProjectedScoreAsBool(builder.GetContext(), DeepCopyExpr(filter), groupTag, node.GroupBy)
@@ -527,7 +580,20 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 			return originalNodeID, cantPushdown
 		}
 		if node.FilterIsBarrier {
-			childID, cantPushdownChild := builder.pushdownFilters(node.Children[0], nil, separateNonEquiConds)
+			var safeFilters []*plan.Expr
+			if _, safePolicy := builder.dmlRewriteFilters[nodeID]; safePolicy {
+				preparedDiagnosticsFree := builder.preparedParameterDiagnosticsFree()
+				for _, filter := range filters {
+					if dmlRewritePredicateIsTotal(filter, preparedDiagnosticsFree) {
+						safeFilters = append(safeFilters, filter)
+					} else {
+						cantPushdown = append(cantPushdown, filter)
+					}
+				}
+			} else {
+				cantPushdown = append(cantPushdown, filters...)
+			}
+			childID, cantPushdownChild := builder.pushdownFilters(node.Children[0], safeFilters, separateNonEquiConds)
 			if len(cantPushdownChild) > 0 {
 				childID = builder.appendNode(&plan.Node{
 					NodeType:   plan.Node_FILTER,
@@ -536,7 +602,6 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 				}, nil)
 			}
 			node.Children[0] = childID
-			cantPushdown = append(cantPushdown, filters...)
 			return originalNodeID, cantPushdown
 		}
 		canPushdown = filters
@@ -748,8 +813,11 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 				continue
 			}
 			if builder.filterPushdownBarrier(filter) {
-				cantPushdown = append(cantPushdown, filter)
-				continue
+				singleInput := joinSides[i] == JoinSideLeft || joinSides[i] == JoinSideRight
+				if !singleInput || !builder.canPushTablesDatabaseFilter(node, filter) {
+					cantPushdown = append(cantPushdown, filter)
+					continue
+				}
 			}
 
 			switch joinSides[i] {
@@ -976,7 +1044,7 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 		var canPushDownRight []*plan.Expr
 
 		for _, filter := range filters {
-			if builder.filterPushdownBarrier(filter) {
+			if builder.filterPushdownBarrier(filter) && !builder.canPushTablesDatabaseFilter(node, filter) {
 				cantPushdown = append(cantPushdown, filter)
 				continue
 			}
@@ -1413,82 +1481,6 @@ func unwrapIsTrueFromMarkJoinEqualities(
 	}
 
 	return conditions
-}
-
-// simplifyActiveGroupingFilter removes output NULL normalization only for this
-// static branch's active-key expressions. Their GROUPING bit is zero, making
-// the wrapper a value identity in a predicate. Keep synthetic/dynamic keys and
-// real GROUPING observers intact; output projections retain their boundary.
-func simplifyActiveGroupingFilter(expr *plan.Expr, groupTag int32, groupCount int, flags []bool) *plan.Expr {
-	if len(flags) == 0 {
-		return expr
-	}
-	fn := expr.GetF()
-	if fn == nil || fn.Func == nil {
-		return expr
-	}
-	id, _ := function.DecodeOverloadID(fn.Func.Obj)
-	if id == function.GROUPING {
-		return expr
-	}
-	if id == function.IFF && len(fn.Args) == 3 {
-		key := fn.Args[2]
-		probe := fn.Args[0].GetF()
-		null := fn.Args[1]
-		if key != nil &&
-			probe != nil && probe.Func != nil && len(probe.Args) == 1 &&
-			proto.Equal(probe.Args[0], key) && null.GetLit() != nil && null.GetLit().Isnull {
-			probeID, _ := function.DecodeOverloadID(probe.Func.Obj)
-			keyType, nullType, resultType := key.Typ, null.Typ, expr.Typ
-			keyType.NotNullable, nullType.NotNullable, resultType.NotNullable = false, false, false
-			if probeID == function.GROUPING && proto.Equal(&keyType, &nullType) && proto.Equal(&keyType, &resultType) &&
-				containsTag(key, groupTag) && groupingFilterHasOnlyActiveKeys(key, groupTag, groupCount, flags) &&
-				exprCanRemoveProject(key) && !function.ContainsRowScopedConversion(key) && !function.ContainsTemporalTextDiagnostic(key) {
-				return key
-			}
-		}
-	}
-	for i, arg := range fn.Args {
-		fn.Args[i] = simplifyActiveGroupingFilter(arg, groupTag, groupCount, flags)
-	}
-	return expr
-}
-
-// Ordinary literals and scalar operations on active keys cannot introduce a
-// grouping sentinel. Prove every input's ownership and scalar shape;
-// unknown expression forms and foreign/inactive keys retain the boundary.
-func groupingFilterHasOnlyActiveKeys(expr *plan.Expr, groupTag int32, groupCount int, flags []bool) bool {
-	if expr == nil || groupCount == 0 || len(flags) != groupCount {
-		return false
-	}
-	switch e := expr.Expr.(type) {
-	case *plan.Expr_Col:
-		return e.Col != nil && e.Col.RelPos == groupTag && e.Col.ColPos >= 0 &&
-			int(e.Col.ColPos) < groupCount && flags[e.Col.ColPos]
-	case *plan.Expr_Lit:
-		return e.Lit != nil
-	case *plan.Expr_T:
-		return e.T != nil
-	case *plan.Expr_P:
-		return e.P != nil && e.P.Pos >= 0
-	case *plan.Expr_F:
-		if e.F == nil || e.F.Func == nil {
-			return false
-		}
-		id, _ := function.DecodeOverloadID(e.F.Func.Obj)
-		overload, ok := function.GetFunctionByIdWithoutError(e.F.Func.Obj)
-		if !ok || id == function.GROUPING || overload.IsAgg() || overload.IsWin() {
-			return false
-		}
-		for _, arg := range e.F.Args {
-			if !groupingFilterHasOnlyActiveKeys(arg, groupTag, groupCount, flags) {
-				return false
-			}
-		}
-		return true
-	default:
-		return false
-	}
 }
 
 // referencesSyntheticGroupKey reports whether expr cannot be rewritten below

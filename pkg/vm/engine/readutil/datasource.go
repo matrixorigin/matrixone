@@ -20,8 +20,8 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
-	commonutil "github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
@@ -71,7 +71,7 @@ func UsableOrderZoneMap(zm objectio.ZoneMap, typ plan.Type, desc bool) bool {
 	if !zm.IsInited() || int32(zm.GetType()) != typ.Id || (desc && zm.MaxTruncated()) {
 		return false
 	}
-	if zm.GetType() == types.T_decimal64 || zm.GetType() == types.T_decimal128 {
+	if zm.GetType().IsDecimal() {
 		return zm.GetScale() == int32(uint8(typ.Scale)&0x3f)
 	}
 	return true
@@ -193,57 +193,43 @@ func (rs *RemoteDataSource) Close() {
 
 func (rs *RemoteDataSource) applyInMemTombstones(
 	bid *objectio.Blockid,
-	rowsOffset []int64,
+	rows *bitmap.Bitmap,
 	deletedRows *objectio.Bitmap,
-) (leftRows []int64) {
+) {
 	tombstones := rs.data.GetTombstones()
 	if tombstones == nil || !tombstones.HasAnyInMemoryTombstone() {
-		return rowsOffset
+		return
 	}
-	return rs.data.GetTombstones().ApplyInMemTombstones(
-		bid,
-		rowsOffset,
-		deletedRows)
+	tombstones.ApplyInMemTombstones(bid, rows, deletedRows)
 }
 
 func (rs *RemoteDataSource) applyPersistedTombstones(
 	ctx context.Context,
 	bid *objectio.Blockid,
-	rowsOffset []int64,
+	rows *bitmap.Bitmap,
 	mask *objectio.Bitmap,
-) (leftRows []int64, err error) {
+) error {
 	tombstones := rs.data.GetTombstones()
 	if tombstones == nil || !tombstones.HasAnyTombstoneFile() {
-		return rowsOffset, nil
+		return nil
 	}
-
-	return rs.data.GetTombstones().ApplyPersistedTombstones(
-		ctx,
-		rs.fs,
-		&rs.ts,
-		bid,
-		rowsOffset,
-		mask)
+	return tombstones.ApplyPersistedTombstones(ctx, rs.fs, &rs.ts, bid, rows, mask)
 }
 
 func (rs *RemoteDataSource) ApplyTombstones(
 	ctx context.Context,
 	bid *objectio.Blockid,
-	rowsOffset []int64,
+	rows *bitmap.Bitmap,
 	applyPolicy engine.TombstoneApplyPolicy,
-) (left []int64, err error) {
-
-	slices.SortFunc(rowsOffset, func(a, b int64) int {
-		return int(a - b)
-	})
-
-	left = rs.applyInMemTombstones(bid, rowsOffset, nil)
-
-	left, err = rs.applyPersistedTombstones(ctx, bid, left, nil)
-	if err != nil {
-		return
+) error {
+	if rows.IsEmpty() {
+		return nil
 	}
-	return
+	rs.applyInMemTombstones(bid, rows, nil)
+	if rows.IsEmpty() {
+		return nil
+	}
+	return rs.applyPersistedTombstones(ctx, bid, rows, nil)
 }
 
 func (rs *RemoteDataSource) GetTombstones(
@@ -254,7 +240,7 @@ func (rs *RemoteDataSource) GetTombstones(
 
 	rs.applyInMemTombstones(bid, nil, &mask)
 
-	if _, err = rs.applyPersistedTombstones(ctx, bid, nil, &mask); err != nil {
+	if err = rs.applyPersistedTombstones(ctx, bid, nil, &mask); err != nil {
 		mask.Release()
 		return
 	}
@@ -410,190 +396,94 @@ func stripFirstEmptyBlock(relData engine.RelData) engine.RelData {
 //	util functions
 // --------------------------------------------------------------------------------
 
-// FastApplyDeletesByRowIds apply deleted RowIds on the leftRows or deletedMask if leftRows is nil.
-// Note that this function is stable,
-// means the relative order between elements in the leftRows would not change after applies.
-// Example: [3,2,5,6,1,4,1] ==> after remove the even numbers ==> [3,5,1,1]
+// FastApplyDeletesByRowIds applies the deleted rowids of block checkBid.
+// With a non-nil rows (a selection of the block's rows) it removes them from
+// rows; otherwise it adds them to deletesMask, when that is non-nil.
+// isDeletedRowIdsSorted says deletedRowIds is sorted, so the block's rowids
+// are one contiguous run found by binary search.
 func FastApplyDeletesByRowIds(
 	checkBid *objectio.Blockid,
-	leftRows *[]int64,
+	rows *bitmap.Bitmap,
 	deletesMask *objectio.Bitmap,
 	deletedRowIds []objectio.Rowid,
 	isDeletedRowIdsSorted bool,
 ) {
-
-	if isDeletedRowIdsSorted {
-		panicIfRowIdsUnsortedIfRaceDetectorEnabled(deletedRowIds)
+	if rows == nil && deletesMask == nil {
+		return
 	}
-	if len(deletedRowIds) >= 32 && isDeletedRowIdsSorted && len(*leftRows) == 1 {
-		// Catalog point reads can revisit a block with many transaction-local
-		// deletes. Avoid scanning the whole sorted delete list for one row.
-		rowID := types.NewRowid(checkBid, uint32((*leftRows)[0]))
-		_, found := sort.Find(len(deletedRowIds), func(i int) int {
-			return rowID.Compare(&deletedRowIds[i])
-		})
-		if found {
-			*leftRows = (*leftRows)[:0]
+	if rows != nil && rows.IsEmpty() {
+		return
+	}
+	apply := func(o uint32) {
+		if rows != nil {
+			rows.Remove(uint64(o))
+		} else {
+			deletesMask.Add(uint64(o))
+		}
+	}
+	if !isDeletedRowIdsSorted {
+		for i := range deletedRowIds {
+			if bid, o := deletedRowIds[i].Decode(); bid.EQ(checkBid) {
+				apply(o)
+			}
 		}
 		return
 	}
-
-	var (
-		ptr int
-		cur types.Rowid
-	)
-
-	wayA := func() {
-		n := len(deletedRowIds)
-		m := len(*leftRows)
-
-		updateOffset := func(idx int) {
-			if idx < m {
-				cur.SetRowOffset(uint32((*leftRows)[idx]))
+	s, e := ioutil.FindStartEndOfBlockFromSortedRowids(deletedRowIds, checkBid)
+	if rows != nil && e-s >= 32 && rows.Count() < e-s {
+		// A selection smaller than the block's deletes (a point read,
+		// or a sparse search result): merge the selected rows, ascending,
+		// with the block's deletes, which share one block id and so are
+		// ascending by offset, galloping over the deletes between them.
+		block := deletedRowIds[s:e]
+		j := 0
+		itr := rows.IteratorValue()
+		for itr.HasNext() && j < len(block) {
+			row := uint32(itr.Next())
+			if block[j].GetRowOffset() < row {
+				lo, step := j, 1
+				for lo+step < len(block) && block[lo+step].GetRowOffset() < row {
+					lo += step
+					step <<= 1
+				}
+				hi := min(lo+step, len(block))
+				j = lo + 1 + sort.Search(hi-lo-1, func(i int) bool {
+					return block[lo+1+i].GetRowOffset() >= row
+				})
 			}
-		}
-
-		i, j := 0, 0
-		cur = types.NewRowid(checkBid, uint32((*leftRows)[0]))
-
-		for i < m && j < n {
-			if cur.GT(&deletedRowIds[j]) {
+			if j < len(block) && block[j].GetRowOffset() == row {
+				rows.Remove(uint64(row))
 				j++
-				continue
 			}
-
-			if cur.LT(&deletedRowIds[j]) {
-				(*leftRows)[ptr] = (*leftRows)[i]
-				i++
-				ptr++
-				updateOffset(i)
-				continue
-			}
-
-			// equal
-			i++
-			j++
-
-			updateOffset(i)
 		}
-
-		for i < len(*leftRows) {
-			(*leftRows)[ptr] = (*leftRows)[i]
-			i++
-			ptr++
-		}
-
-		*leftRows = (*leftRows)[:ptr]
+		return
 	}
-
-	wayB := func() {
-		for i := 0; i < len(deletedRowIds); i++ {
-			bid, o := deletedRowIds[i].Decode()
-			idx, found := sort.Find(len(*leftRows), func(x int) int { return int(int64(o) - (*leftRows)[x]) })
-
-			if found && bid.EQ(checkBid) {
-				copy((*leftRows)[idx:], (*leftRows)[idx+1:])
-				*leftRows = (*leftRows)[:len(*leftRows)-1]
-			}
-
-			if len(*leftRows) == 0 {
-				break
-			}
-		}
-	}
-
-	if len(*leftRows) != 0 {
-		if isDeletedRowIdsSorted {
-			wayA()
-		} else {
-			wayB()
-		}
-	} else if deletesMask != nil {
-		if isDeletedRowIdsSorted {
-			s, e := ioutil.FindStartEndOfBlockFromSortedRowids(deletedRowIds, checkBid)
-			for i := s; i < e; i++ {
-				bid, o := deletedRowIds[i].Decode()
-				if bid.EQ(checkBid) {
-					deletesMask.Add(uint64(o))
-				}
-			}
-		} else {
-			for i := 0; i < len(deletedRowIds); i++ {
-				bid, o := deletedRowIds[i].Decode()
-				if bid.EQ(checkBid) {
-					deletesMask.Add(uint64(o))
-				}
-			}
+	for i := s; i < e; i++ {
+		if bid, o := deletedRowIds[i].Decode(); bid.EQ(checkBid) {
+			apply(o)
 		}
 	}
 }
 
-// FastApplyDeletesByRowOffsets apply deleted RowIds on the leftRows or deletedMask if leftRows is nil.
-// Note that this function is stable,
-// means the relative order between elements in the leftRows would not change after applies.
-// Example: [3,2,5,6,1,4,1] ==> after remove the even numbers ==> [3,5,1,1]
+// FastApplyDeletesByRowOffsets applies the deleted row offsets of a block.
+// With a non-nil rows it removes them from rows; otherwise it adds them to
+// deletedMask, when that is non-nil.
 func FastApplyDeletesByRowOffsets(
-	leftRows *[]int64,
+	rows *bitmap.Bitmap,
 	deletedMask *objectio.Bitmap,
 	offsets []int64,
 ) {
-	var (
-		ptr int
-		hit bool
-	)
-
-	wayA := func() {
-		for _, cur := range *leftRows {
-			hit = false
-			for _, o := range offsets {
-				if cur == o {
-					hit = true
-					break
-				}
-			}
-
-			if !hit {
-				(*leftRows)[ptr] = cur
-				ptr++
+	if rows != nil {
+		for _, o := range offsets {
+			if o >= 0 {
+				rows.Remove(uint64(o))
 			}
 		}
-
-		*leftRows = (*leftRows)[:ptr]
+		return
 	}
-
-	wayB := func() {
-		for i := 0; i < len(offsets); i++ {
-			idx, found := sort.Find(len(*leftRows), func(x int) int { return int(offsets[i] - (*leftRows)[x]) })
-
-			// if the binary search applied, no need to check the block id again.
-			if found {
-				copy((*leftRows)[idx:], (*leftRows)[idx+1:])
-				*leftRows = (*leftRows)[:len(*leftRows)-1]
-			}
-
-			if len(*leftRows) == 0 {
-				break
-			}
+	if deletedMask != nil {
+		for _, o := range offsets {
+			deletedMask.Add(uint64(o))
 		}
 	}
-
-	if len(*leftRows) != 0 {
-		// how many items are we going to remove from the leftRows?
-		if len(offsets) <= len(*leftRows)/10 {
-			// expected a few removals to happen
-			wayB()
-		} else {
-			wayA()
-		}
-
-	} else if deletedMask != nil {
-		for i := 0; i < len(offsets); i++ {
-			deletedMask.Add(uint64(offsets[i]))
-		}
-	}
-}
-
-// RemoveIf removes the elements that pred is true.
-func RemoveIf[T any](data []T, pred func(t T) bool) []T {
-	return commonutil.RemoveIf(data, pred)
 }

@@ -393,8 +393,8 @@ const (
 	ErrCannotCommitOrphan uint16 = 20705
 	// ErrLockConflict lock operation conflict
 	ErrLockConflict uint16 = 20706
-	// ErrLockNeedUpgrade row level lock is too large that need upgrade to table level lock
-	ErrLockNeedUpgrade uint16 = 20707
+	// ErrLockCapacityExceeded the lock-key bookkeeping pool is full
+	ErrLockCapacityExceeded uint16 = 20707
 	// ErrCannotCommitOnInvalidCN cannot commit transaction on invalid CN
 	ErrCannotCommitOnInvalidCN uint16 = 20708
 	// ErrRemoteLockWaitTimeout remote lock owner-side wait timeout
@@ -486,6 +486,18 @@ const (
 	// internal fault: the failing statement aborts atomically and the
 	// error is never silently retried.
 	ErrDataBranchConflict uint16 = 22501
+
+	// Group 18: change watch
+	// ErrSnapshotNotAfter is explicitly retriable by the client with a fresh
+	// transaction. It must never enter the SQL executor's statement retry loop.
+	ErrSnapshotNotAfter uint16 = 22601
+	// ErrChangeWatchHistoryUnavailable tells consumers to establish a new
+	// baseline with a NULL marker after the requested history is no longer provable.
+	ErrChangeWatchHistoryUnavailable uint16 = 22602
+	// ErrChangeWatchRetry tells the watch client to retry the same marker.
+	ErrChangeWatchRetry uint16 = 22603
+	// ErrChangeWatchCapacity means the requested watch exceeds a work limit.
+	ErrChangeWatchCapacity uint16 = 22604
 
 	// ErrEnd, the max value of MOErrorCode
 	ErrEnd uint16 = 65535
@@ -756,7 +768,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrDeadlockCheckBusy:       {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "deadlock check is busy"},
 	ErrCannotCommitOrphan:      {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "cannot commit a orphan transaction"},
 	ErrLockConflict:            {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "lock options conflict, wait policy is fast fail"},
-	ErrLockNeedUpgrade:         {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "row level lock is too large that need upgrade to table level lock"},
+	ErrLockCapacityExceeded:    {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "lock bookkeeping capacity exceeded (max-fixed-slice-size)"},
 	ErrCannotCommitOnInvalidCN: {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "cannot commit a orphan transaction on invalid cn"},
 	ErrRemoteLockWaitTimeout:   {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "remote lock wait timeout"},
 	ErrLockWaitTimeout:         {ER_LOCK_WAIT_TIMEOUT, []string{MySQLDefaultSqlState}, "Lock wait timeout exceeded; try restarting transaction"},
@@ -845,6 +857,12 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	// pass the two conflicting sides and the pk as a single pre-formatted
 	// detail; the leading "conflict: " comes from this catalog template.
 	ErrDataBranchConflict: {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "conflict: %s"},
+	// Keep the vendor-specific ERR packet number paired with SQLSTATE 40001.
+	ErrSnapshotNotAfter: {ErrSnapshotNotAfter, []string{"40001"}, "transaction snapshot must be after the requested watermark (retry with a new transaction)"},
+
+	ErrChangeWatchHistoryUnavailable: {ErrChangeWatchHistoryUnavailable, []string{MySQLDefaultSqlState}, "changed-table history unavailable: %s. Restart with a NULL marker"},
+	ErrChangeWatchRetry:              {ErrChangeWatchRetry, []string{MySQLDefaultSqlState}, "changed-table query interrupted: %s. Retry with the same marker"},
+	ErrChangeWatchCapacity:           {ErrChangeWatchCapacity, []string{MySQLDefaultSqlState}, "changed-table capacity exceeded: %s"},
 
 	// Group End: max value of MOErrorCode
 	ErrEnd: {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "internal error: end of errcode code"},
@@ -2059,6 +2077,22 @@ func NewErrTooBigPrecision(ctx context.Context, precision int64, funcName string
 
 func NewCCPRReadOnly(ctx context.Context) *Error {
 	return newError(ctx, ErrCCPRReadOnly)
+}
+
+func NewSnapshotNotAfter(ctx context.Context) *Error {
+	return newError(ctx, ErrSnapshotNotAfter)
+}
+
+func NewChangeWatchHistoryUnavailable(ctx context.Context, detail string) *Error {
+	return newError(ctx, ErrChangeWatchHistoryUnavailable, detail)
+}
+
+func NewChangeWatchRetry(ctx context.Context, detail string) *Error {
+	return newError(ctx, ErrChangeWatchRetry, detail)
+}
+
+func NewChangeWatchCapacity(ctx context.Context, detail string) *Error {
+	return newError(ctx, ErrChangeWatchCapacity, detail)
 }
 
 // NewCantExecuteInReadOnlyTransaction reports MySQL ERROR 1792 (25006): a

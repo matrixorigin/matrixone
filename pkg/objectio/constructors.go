@@ -20,10 +20,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/bits"
 	"slices"
 	"sort"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -44,6 +44,11 @@ var eventVectorDestinationNotEmpty = logutil.Event{
 type CacheConstructor = func(ctx context.Context, r io.Reader, buf []byte, allocator fileservice.CacheDataAllocator) (fscache.Data, error)
 type CacheConstructorFactory = func(size int64, algo uint8) CacheConstructor
 
+// NewColumnReadEntry prepares a physical column read with ObjectIO's cache validator.
+func NewColumnReadEntry(ext Extent) fileservice.IOEntry {
+	return newColumnIOEntry(ext, columnCacheConstructorFactory)
+}
+
 func newColumnIOEntry(ext Extent, factory CacheConstructorFactory) fileservice.IOEntry {
 	return fileservice.IOEntry{
 		Offset:            int64(ext.Offset()),
@@ -60,25 +65,6 @@ func newColumnIOEntry(ext Extent, factory CacheConstructorFactory) fileservice.I
 // Vector cannot mutate the sealed representation retained by the cache.
 type validatedVectorCacheData struct {
 	data fscache.Data
-}
-
-// privateJSONVectorCacheData is created only by the private JSON column
-// constructor, which owns the allocation from creation through validation.
-// The older validation marker alone does not prove absence of writable aliases.
-type privateJSONVectorCacheData struct{ *validatedVectorCacheData }
-
-func (d *privateJSONVectorCacheData) Slice(length int) fscache.Data {
-	buf := d.data.Bytes()
-	if length == len(buf) {
-		return d
-	}
-	return fileservice.NewBytes(bytes.Clone(buf[:length]))
-}
-
-// A public callback may retain both its input and its returned Data. Pass it a
-// snapshot and do not transfer private-reader qualification to its result.
-func (d *privateJSONVectorCacheData) RehomeCacheData(copyData func([]byte) fscache.Data) fscache.Data {
-	return copyData(d.validatedVectorSnapshot())
 }
 
 var _ fscache.Data = (*validatedVectorCacheData)(nil)
@@ -268,29 +254,6 @@ func columnCacheConstructorFactory(size int64, algo uint8) CacheConstructor {
 	}
 }
 
-// privateJSONColumnCacheConstructorFactory is selected only for an actual
-// JSON_VALUE input request. Its allocator cannot retain the constructor's
-// writable buffer; the validated wrapper is published only after construction.
-func privateJSONColumnCacheConstructorFactory(size int64, algo uint8) CacheConstructor {
-	construct := constructorFactory(size, algo)
-	return func(ctx context.Context, reader io.Reader, data []byte, allocator fileservice.CacheDataAllocator) (fscache.Data, error) {
-		privateAllocator := fileservice.NewPrivateCacheDataAllocator(allocator)
-		owned, err := construct(ctx, reader, data, privateAllocator)
-		if err != nil {
-			return nil, err
-		}
-		validated, err := validateVectorCacheData(owned)
-		if err != nil {
-			owned.Release()
-			return nil, err
-		}
-		if marked, ok := validated.(*validatedVectorCacheData); ok {
-			return &privateJSONVectorCacheData{validatedVectorCacheData: marked}, nil
-		}
-		return validated, nil
-	}
-}
-
 func validateVectorCacheData(data fscache.Data) (fscache.Data, error) {
 	if data == nil {
 		return nil, moerr.NewInvalidInputNoCtx("nil object column cache data")
@@ -351,7 +314,7 @@ func decode(buf []byte, trusted bool) (any, error) {
 		return buf[IOEntryHeaderSize:], nil
 	}
 	if trusted && header.Type == IOET_ColData && header.Version == IOET_ColumnData_V2 {
-		vec := vector.NewVec(types.Type{})
+		vec := vector.NewVec(types.Type{}, nil)
 		if err := vec.UnmarshalBinaryTrusted(buf[IOEntryHeaderSize:]); err != nil {
 			return nil, err
 		}
@@ -404,20 +367,30 @@ func MustVectorToCachedWithMpool(toVec *vector.Vector, data fscache.Data, mp *mp
 // is bound only for the duration of this call, while its FileService cache
 // lease is held by the caller.
 func CopyCachedVectorRows(toVec *vector.Vector, data fscache.Data, sels []int64, mp *mpool.MPool) error {
-	return copyCachedVector(toVec, data, sels, false, false, mp)
+	return copyCachedVector(toVec, data, sels, nil, false, false, mp)
+}
+
+// CopyCachedVectorMask materializes the cache-backed rows set in mask, in
+// row order, into toVec. It is the row-selection form of CopyCachedVectorRows:
+// storage search results are bitmaps.
+func CopyCachedVectorMask(toVec *vector.Vector, data fscache.Data, mask *bitmap.Bitmap, mp *mpool.MPool) error {
+	if mask == nil {
+		return moerr.NewInvalidInputNoCtx("nil object column row mask")
+	}
+	return copyCachedVector(toVec, data, nil, mask, false, false, mp)
 }
 
 // CopyCachedVectorAll materializes a complete cache-backed Vector into toVec
 // without exposing a writable alias to the cached representation.
 func CopyCachedVectorAll(toVec *vector.Vector, data fscache.Data, mp *mpool.MPool) error {
-	return copyCachedVector(toVec, data, nil, true, false, mp)
+	return copyCachedVector(toVec, data, nil, nil, true, false, mp)
 }
 
 // CopyCachedVectorAllReadonly materializes into an empty destination while the
 // cache entry is pinned. A non-empty varlen area is a private allocation with a
 // retained read-only owner, never an alias to the sealed cache representation.
 func CopyCachedVectorAllReadonly(toVec *vector.Vector, data fscache.Data, mp *mpool.MPool) error {
-	return copyCachedVector(toVec, data, nil, true, true, mp)
+	return copyCachedVector(toVec, data, nil, nil, true, true, mp)
 }
 
 // MaterializeCachedVectorWindow copies one row window from a cache-backed
@@ -451,9 +424,9 @@ func MaterializeCachedVectorWindow(
 			return nil, err
 		}
 		defer window.Free(nil)
-		return window.DupOffHeap(mp)
+		return window.Dup(mp)
 	}
-	dst := vector.NewVec(*source.GetType())
+	dst := vector.NewVec(*source.GetType(), mp)
 	sels := make([]int64, length)
 	for i := range sels {
 		sels[i] = int64(offset + i)
@@ -497,6 +470,7 @@ func copyCachedVector(
 	toVec *vector.Vector,
 	data fscache.Data,
 	sels []int64,
+	mask *bitmap.Bitmap,
 	allRows bool,
 	readonlyArea bool,
 	mp *mpool.MPool,
@@ -530,15 +504,21 @@ func copyCachedVector(
 		if readonlyArea && source.GetType().IsVarlen() && len(source.GetArea()) > 0 {
 			// The destination is empty and the source is independently pinned
 			// cache storage. Retire scratch from its old owned generation before
-			// admitting a fresh private copy; unused capacity must not consume
-			// the next block's budget. Inline-only and fixed columns keep reuse.
-			data := vector.DetachVectorData(toVec)
-			area := vector.DetachVectorArea(toVec)
-			data.Free(mp)
-			area.Free(mp)
-			return toVec.CopyWithReadonlyArea(&source, mp)
+			// admitting a fresh, exactly-sized private copy; unused capacity must
+			// not consume the next block's budget. Inline-only and fixed columns
+			// keep reuse.
+			toVec.Free(mp)
 		}
 		return toVec.UnionBatch(&source, 0, source.Length(), nil, mp)
+	}
+	if mask != nil {
+		if last := mask.Len(); last > int64(source.Length()) &&
+			mask.CountRange(uint64(source.Length()), uint64(last)) > 0 {
+			return moerr.NewInvalidInputNoCtxf(
+				"object column row mask selects rows past [0, %d)", source.Length(),
+			)
+		}
+		return toVec.UnionByMask(&source, mask, mp)
 	}
 	for _, sel := range sels {
 		if sel < 0 || sel >= int64(source.Length()) {
@@ -553,88 +533,85 @@ func copyCachedVector(
 }
 
 // SearchCachedVector executes a fixed supported varlen search while the cache
-// entry is pinned. The borrowed Vector never crosses the ObjectIO boundary.
+// entry is pinned and sets the matching rows in out. The borrowed Vector never
+// crosses the ObjectIO boundary. out is the caller's: it is re-initialized to
+// the column's row count with out's own pool, or mp when out has none.
 func SearchCachedVector(
 	entry fileservice.IOEntry,
 	search *ReadFilterSearch,
 	sorted bool,
-) ([]int64, error) {
+	out *bitmap.Bitmap,
+	mp *mpool.MPool,
+) error {
 	if search == nil {
-		return nil, moerr.NewInvalidInputNoCtx("nil object column search")
+		return moerr.NewInvalidInputNoCtx("nil object column search")
 	}
 	var source vector.Vector
 	if err := bindCachedVectorForScope(&source, entry.CachedData); err != nil {
-		return nil, err
+		return err
 	}
 	defer source.Free(nil)
-	return search.search(&source, sorted), nil
+	if err := initSearchResult(out, source.Length(), mp); err != nil {
+		return err
+	}
+	search.search(&source, sorted, out)
+	return nil
 }
 
-func (s *ReadFilterSearch) search(source *vector.Vector, sorted bool) []int64 {
+// initSearchResult sizes out to rows cleared rows. An owned out keeps its pool
+// and words; an empty or read-only out takes mp's base pool: a search result
+// is private scratch, never charged to an output allocation view.
+func initSearchResult(out *bitmap.Bitmap, rows int, mp *mpool.MPool) error {
+	if out == nil {
+		return moerr.NewInvalidInputNoCtx("nil object column search result")
+	}
+	if pool := out.MPool(); pool != nil {
+		mp = pool
+	}
+	return out.InitWithSize(int64(rows), mp)
+}
+
+// search sets in out, which covers source, the rows that match any term.
+func (s *ReadFilterSearch) search(source *vector.Vector, sorted bool, out *bitmap.Bitmap) {
 	if source.GetType().Oid != s.oid {
-		return allReadFilterRows(source.Length(), false)
+		out.AddRange(0, uint64(source.Length()))
+		return
 	}
 	if source.Length() == 0 || len(s.terms) == 0 {
-		return nil
+		return
 	}
 	if source.IsConstNull() || source.GetNulls().Any() {
 		// Primary-key columns are non-null. Treat a malformed/unavailable null
 		// column as unknown and fail open; persisted tombstone checks must never
 		// turn it into a false negative.
-		return allReadFilterRows(source.Length(), false)
+		out.AddRange(0, uint64(source.Length()))
+		return
 	}
-	if len(s.terms) == 1 {
-		return s.terms[0].search(source, sorted)
-	}
-	// Keep one bit per source row while unioning the term matches. The old
-	// int64-per-row mark array dominated allocations for large object blocks;
-	// a bitset preserves the same row-order semantics at 1/64 of the size.
-	marks := make([]uint64, (source.Length()+63)/64)
+	// The terms are OR-ed: each sets its rows in the same bitmap.
 	for i := range s.terms {
-		for _, row := range s.terms[i].search(source, sorted) {
-			if row >= 0 && row < int64(source.Length()) {
-				index := uint64(row)
-				marks[index>>6] |= uint64(1) << (index & 63)
-			}
-		}
+		s.terms[i].search(source, sorted, out)
 	}
-
-	matchedRows := 0
-	for _, word := range marks {
-		matchedRows += bits.OnesCount64(word)
-	}
-	rows := make([]int64, 0, matchedRows)
-	for wordIndex, word := range marks {
-		for word != 0 {
-			bit := bits.TrailingZeros64(word)
-			rows = append(rows, int64(wordIndex*64+bit))
-			word &= word - 1
-		}
-	}
-	return rows
 }
 
-func (t *readFilterSearchTerm) search(source *vector.Vector, sorted bool) []int64 {
+func (t *readFilterSearchTerm) search(source *vector.Vector, sorted bool, out *bitmap.Bitmap) {
 	if source.IsConst() {
-		value := source.GetBytesAt(0)
-		if !t.matches(value, sorted) {
-			return nil
+		if t.matches(source.GetBytesAt(0), sorted) {
+			out.AddRange(0, uint64(source.Length()))
 		}
-		return allReadFilterRows(
-			source.Length(),
-			t.kind == readFilterSearchGreater,
-		)
+		return
 	}
 	switch t.kind {
 	case readFilterSearchExact:
 		if len(t.values) == 0 {
-			return nil
+			return
 		}
 		if sorted {
-			return vector.VarlenBinarySearchOffsetByValFactory(t.values)(source)
+			vector.VarlenBinarySearchOffsetByValFactory(t.values)(source, out)
+			return
 		}
 		if len(t.values) <= readFilterLinearKeys {
-			return vector.VarlenLinearSearchOffsetByValFactory(t.values)(source)
+			vector.VarlenLinearSearchOffsetByValFactory(t.values)(source, out)
+			return
 		}
 		// Only the needles are sorted. In particular, tombstone PK columns
 		// follow rowid order and cannot be binary-searched. Reuse the already
@@ -652,7 +629,6 @@ func (t *readFilterSearchTerm) search(source *vector.Vector, sorted bool) []int6
 			members = t.exactTail.members
 		}
 		col, area := vector.MustVarlenaRawData(source)
-		var rows []int64
 		for row := 0; row < source.Length(); row++ {
 			value := col[row].GetByteSlice(area)
 			found := false
@@ -669,57 +645,56 @@ func (t *readFilterSearchTerm) search(source *vector.Vector, sorted bool) []int6
 				found = readFilterExactContains(tail, members, value)
 			}
 			if found {
-				rows = append(rows, int64(row))
+				out.Add(uint64(row))
 			}
 		}
-		return rows
 	case readFilterSearchPrefix:
 		if len(t.values) == 0 {
-			return nil
+			return
 		}
 		if len(t.values) == 1 {
 			if sorted {
-				return vector.CollectOffsetsByPrefixEqFactory(t.values[0])(source)
+				vector.CollectOffsetsByPrefixEqFactory(t.values[0])(source, out)
+			} else {
+				vector.LinearCollectOffsetsByPrefixEqFactory(t.values[0])(source, out)
 			}
-			return vector.LinearCollectOffsetsByPrefixEqFactory(t.values[0])(source)
+			return
 		}
 		if sorted {
-			return searchSortedReadFilterPrefixes(source, t.values)
+			searchSortedReadFilterPrefixes(source, t.values, out)
+			return
 		}
 		col, area := vector.MustVarlenaRawData(source)
-		rows := make([]int64, 0, len(t.values))
 		for row := 0; row < source.Length(); row++ {
 			value := col[row].GetByteSlice(area)
 			for i := range t.values {
 				if bytes.HasPrefix(value, t.values[i]) {
-					rows = append(rows, int64(row))
+					out.Add(uint64(row))
 					break
 				}
 			}
 		}
-		return rows
 	case readFilterSearchLess:
-		return vector.VarlenSearchOffsetByLess(t.ub, t.closed, sorted)(source)
+		vector.VarlenSearchOffsetByLess(t.ub, t.closed, sorted)(source, out)
 	case readFilterSearchGreater:
-		return vector.VarlenSearchOffsetByGreat(t.lb, t.closed, sorted)(source)
+		vector.VarlenSearchOffsetByGreat(t.lb, t.closed, sorted)(source, out)
 	case readFilterSearchBetween:
 		if sorted {
-			return vector.CollectOffsetsByBetweenString(string(t.lb), string(t.ub), t.hint)(source)
+			vector.CollectOffsetsByBetweenString(string(t.lb), string(t.ub), t.hint)(source, out)
+		} else {
+			vector.LinearCollectOffsetsByBetweenString(string(t.lb), string(t.ub), t.hint)(source, out)
 		}
-		return vector.LinearCollectOffsetsByBetweenString(string(t.lb), string(t.ub), t.hint)(source)
 	case readFilterSearchPrefixBetween:
-		if t.hint == 0 {
-			if sorted {
-				return vector.CollectOffsetsByPrefixBetweenFactory(t.lb, t.ub)(source)
-			}
-			return vector.LinearCollectOffsetsByPrefixBetweenFactory(t.lb, t.ub)(source)
+		switch {
+		case t.hint == 0 && sorted:
+			vector.CollectOffsetsByPrefixBetweenFactory(t.lb, t.ub)(source, out)
+		case t.hint == 0:
+			vector.LinearCollectOffsetsByPrefixBetweenFactory(t.lb, t.ub)(source, out)
+		case sorted:
+			vector.CollectOffsetsByPrefixInRangeFactory(t.lb, t.ub, t.hint)(source, out)
+		default:
+			vector.LinearCollectOffsetsByPrefixInRangeFactory(t.lb, t.ub, t.hint)(source, out)
 		}
-		if sorted {
-			return vector.CollectOffsetsByPrefixInRangeFactory(t.lb, t.ub, t.hint)(source)
-		}
-		return vector.LinearCollectOffsetsByPrefixInRangeFactory(t.lb, t.ub, t.hint)(source)
-	default:
-		return nil
 	}
 }
 
@@ -751,9 +726,8 @@ func readFilterExactContains(values [][]byte, members map[string]struct{}, value
 	return found
 }
 
-func searchSortedReadFilterPrefixes(source *vector.Vector, values [][]byte) []int64 {
+func searchSortedReadFilterPrefixes(source *vector.Vector, values [][]byte, out *bitmap.Bitmap) {
 	col, area := vector.MustVarlenaRawData(source)
-	rows := make([]int64, 0, len(values))
 	valuePos := 0
 	value := values[0]
 	row := 0
@@ -769,13 +743,12 @@ func searchSortedReadFilterPrefixes(source *vector.Vector, values [][]byte) []in
 			continue
 		}
 		if cmp == 0 {
-			rows = append(rows, int64(row))
+			out.Add(uint64(row))
 			row++
 			continue
 		}
 		row = gallopReadFilterPrefixGE(col, area, value, row+1, source.Length())
 	}
-	return rows
 }
 
 func gallopReadFilterPrefixGE(
@@ -864,141 +837,168 @@ func readFilterRangeMatches(leftCmp, rightCmp int, hint uint8) bool {
 	}
 }
 
-func allReadFilterRows(length int, reverse bool) []int64 {
-	rows := make([]int64, length)
-	for i := range rows {
-		if reverse {
-			rows[i] = int64(length - i - 1)
-		} else {
-			rows[i] = int64(i)
-		}
-	}
-	return rows
-}
-
-// FilterCachedRowsByCommitTS removes rows newer than snapshot from sels while
-// the cache entry is pinned. It never exposes the commit-ts Vector.
+// FilterCachedRowsByCommitTS removes from rows the rows newer than snapshot
+// while the cache entry is pinned. It never exposes the commit-ts Vector.
 func FilterCachedRowsByCommitTS(
 	data fscache.Data,
-	sels []int64,
+	rows *bitmap.Bitmap,
 	snapshot types.TS,
-) ([]int64, error) {
-	return FilterCachedRowsByCommitTSAndAbort(data, nil, sels, snapshot)
+) error {
+	return FilterCachedRowsByCommitTSAndAbort(data, nil, rows, snapshot)
 }
 
-// FilterCachedRowsByCommitTSAndAbort removes rows newer than snapshot and rows
-// marked aborted. A nil or const-null abort vector is the legacy object format.
-func FilterCachedRowsByCommitTSAndAbort(
-	data fscache.Data,
-	abortData fscache.Data,
-	sels []int64,
-	snapshot types.TS,
-) ([]int64, error) {
-	var commits vector.Vector
-	if err := bindCachedVectorForScope(&commits, data); err != nil {
-		return nil, err
+// cachedCommitColumns binds the commit-ts column and, when the object has
+// one, the abort column. hasAborts is false for a nil or const-null abort
+// vector, the legacy object format. usable is false when the columns cannot
+// give row-level visibility.
+// constStep is the index stride of a vector's rows: 0 for a constant vector,
+// which stores one value, else 1.
+func constStep(v *vector.Vector) uint64 {
+	if v.IsConst() {
+		return 0
 	}
-	defer commits.Free(nil)
-	if commits.GetType().Oid != types.T_TS || commits.IsConstNull() {
-		return nil, moerr.NewInvalidInputNoCtx("object commit-ts column is unavailable")
-	}
-	var aborts vector.Vector
-	hasAborts := abortData != nil
-	if hasAborts {
-		if err := bindCachedVectorForScope(&aborts, abortData); err != nil {
-			return nil, err
-		}
-		defer aborts.Free(nil)
-		if aborts.IsConstNull() {
-			hasAborts = false
-		} else if aborts.GetType().Oid != types.T_bool || aborts.Length() != commits.Length() {
-			return nil, moerr.NewInvalidInputNoCtx("object abort column is unavailable")
-		}
-	}
-
-	filtered := sels[:0]
-	for _, sel := range sels {
-		if sel < 0 || sel >= int64(commits.Length()) {
-			return nil, moerr.NewInvalidInputNoCtxf(
-				"object commit-ts row %d out of range [0, %d)",
-				sel,
-				commits.Length(),
-			)
-		}
-		if commits.IsNull(uint64(sel)) {
-			return nil, moerr.NewInvalidInputNoCtxf("object commit-ts row %d is null", sel)
-		}
-		if hasAborts {
-			if aborts.IsNull(uint64(sel)) {
-				return nil, moerr.NewInvalidInputNoCtxf("object abort row %d is null", sel)
-			}
-			if vector.GetFixedAtNoTypeCheck[bool](&aborts, int(sel)) {
-				continue
-			}
-		}
-		commit := vector.GetFixedAtNoTypeCheck[types.TS](&commits, int(sel))
-		if !commit.GT(&snapshot) {
-			filtered = append(filtered, sel)
-		}
-	}
-	return filtered, nil
+	return 1
 }
 
-// AnyCachedTSInRange checks selected commit timestamps without returning a
-// borrowed Vector. usable is false when the column cannot provide row-level
-// commit timestamps, preserving the caller's conservative fallback.
-func AnyCachedTSInRange(
-	data fscache.Data,
-	sels []int64,
-	from, to types.TS,
-) (matched bool, usable bool, err error) {
-	return AnyCachedTSInRangeWithAbort(data, nil, sels, from, to)
-}
-
-// AnyCachedTSInRangeWithAbort checks selected commit timestamps while ignoring
-// rows marked aborted. A nil or const-null abort vector represents the legacy
-// commitTS-only object format.
-func AnyCachedTSInRangeWithAbort(
-	data fscache.Data,
-	abortData fscache.Data,
-	sels []int64,
-	from, to types.TS,
-) (matched bool, usable bool, err error) {
-	var commits vector.Vector
-	if err = bindCachedVectorForScope(&commits, data); err != nil {
+func cachedCommitColumns(
+	data, abortData fscache.Data, commits, aborts *vector.Vector,
+) (hasAborts, usable bool, err error) {
+	if err = bindCachedVectorForScope(commits, data); err != nil {
 		return
 	}
-	defer commits.Free(nil)
 	if commits.GetType().Oid != types.T_TS || commits.IsConstNull() {
 		return false, false, nil
 	}
-	var aborts vector.Vector
-	hasAborts := abortData != nil
-	if hasAborts {
-		if err = bindCachedVectorForScope(&aborts, abortData); err != nil {
-			return
-		}
-		defer aborts.Free(nil)
-		if aborts.IsConstNull() {
-			hasAborts = false
-		} else if aborts.GetType().Oid != types.T_bool || aborts.Length() != commits.Length() {
-			return false, false, nil
-		}
+	if abortData == nil {
+		return false, true, nil
 	}
-	for _, sel := range sels {
-		if sel < 0 || sel >= int64(commits.Length()) || commits.IsNull(uint64(sel)) {
-			return false, false, nil
+	if err = bindCachedVectorForScope(aborts, abortData); err != nil {
+		return
+	}
+	if aborts.IsConstNull() {
+		return false, true, nil
+	}
+	if aborts.GetType().Oid != types.T_bool || aborts.Length() != commits.Length() {
+		return false, false, nil
+	}
+	return true, true, nil
+}
+
+// FilterCachedRowsByCommitTSAndAbort removes from rows the rows newer than
+// snapshot and the rows marked aborted. A nil or const-null abort vector is
+// the legacy object format.
+func FilterCachedRowsByCommitTSAndAbort(
+	data fscache.Data,
+	abortData fscache.Data,
+	rows *bitmap.Bitmap,
+	snapshot types.TS,
+) error {
+	var commits, aborts vector.Vector
+	defer commits.Free(nil)
+	defer aborts.Free(nil)
+	hasAborts, usable, err := cachedCommitColumns(data, abortData, &commits, &aborts)
+	if err != nil {
+		return err
+	}
+	if !usable {
+		if commits.GetType().Oid != types.T_TS || commits.IsConstNull() {
+			return moerr.NewInvalidInputNoCtx("object commit-ts column is unavailable")
+		}
+		return moerr.NewInvalidInputNoCtx("object abort column is unavailable")
+	}
+	if rows.IsEmpty() {
+		return nil
+	}
+	if last := rows.Len(); last > int64(commits.Length()) && rows.CountRange(uint64(commits.Length()), uint64(last)) > 0 {
+		return moerr.NewInvalidInputNoCtxf(
+			"object commit-ts rows out of range [0, %d)", commits.Length(),
+		)
+	}
+	// A constant column stores one value for every row.
+	tss := vector.MustFixedColNoTypeCheck[types.TS](&commits)
+	tsStep := constStep(&commits)
+	var aborted []bool
+	abortStep := uint64(1)
+	if hasAborts {
+		aborted = vector.MustFixedColNoTypeCheck[bool](&aborts)
+		abortStep = constStep(&aborts)
+	}
+	itr := rows.IteratorValue()
+	for itr.HasNext() {
+		sel := itr.Next()
+		if commits.IsNull(sel) {
+			return moerr.NewInvalidInputNoCtxf("object commit-ts row %d is null", sel)
 		}
 		if hasAborts {
-			if aborts.IsNull(uint64(sel)) {
-				return false, false, nil
+			if aborts.IsNull(sel) {
+				return moerr.NewInvalidInputNoCtxf("object abort row %d is null", sel)
 			}
-			if vector.GetFixedAtNoTypeCheck[bool](&aborts, int(sel)) {
+			if aborted[sel*abortStep] {
+				rows.Remove(sel)
 				continue
 			}
 		}
-		commit := vector.GetFixedAtNoTypeCheck[types.TS](&commits, int(sel))
-		if commit.GT(&from) && commit.LE(&to) {
+		if tss[sel*tsStep].GT(&snapshot) {
+			rows.Remove(sel)
+		}
+	}
+	return nil
+}
+
+// AnyCachedTSInRange checks the commit timestamps of rows without returning
+// a borrowed Vector. usable is false when the column cannot provide row-level
+// commit timestamps, preserving the caller's conservative fallback.
+func AnyCachedTSInRange(
+	data fscache.Data,
+	rows *bitmap.Bitmap,
+	from, to types.TS,
+) (matched bool, usable bool, err error) {
+	return AnyCachedTSInRangeWithAbort(data, nil, rows, from, to)
+}
+
+// AnyCachedTSInRangeWithAbort checks the commit timestamps of rows while
+// ignoring rows marked aborted. A nil or const-null abort vector represents
+// the legacy commitTS-only object format.
+func AnyCachedTSInRangeWithAbort(
+	data fscache.Data,
+	abortData fscache.Data,
+	rows *bitmap.Bitmap,
+	from, to types.TS,
+) (matched bool, usable bool, err error) {
+	var commits, aborts vector.Vector
+	defer commits.Free(nil)
+	defer aborts.Free(nil)
+	hasAborts, usable, err := cachedCommitColumns(data, abortData, &commits, &aborts)
+	if err != nil || !usable {
+		return false, false, err
+	}
+	if last := rows.Len(); last > int64(commits.Length()) && rows.CountRange(uint64(commits.Length()), uint64(last)) > 0 {
+		return false, false, nil
+	}
+	// A constant column stores one value for every row.
+	tss := vector.MustFixedColNoTypeCheck[types.TS](&commits)
+	tsStep := constStep(&commits)
+	var aborted []bool
+	abortStep := uint64(1)
+	if hasAborts {
+		aborted = vector.MustFixedColNoTypeCheck[bool](&aborts)
+		abortStep = constStep(&aborts)
+	}
+	itr := rows.IteratorValue()
+	for itr.HasNext() {
+		sel := itr.Next()
+		if commits.IsNull(sel) {
+			return false, false, nil
+		}
+		if hasAborts {
+			if aborts.IsNull(sel) {
+				return false, false, nil
+			}
+			if aborted[sel*abortStep] {
+				continue
+			}
+		}
+		if tss[sel*tsStep].GT(&from) && tss[sel*tsStep].LE(&to) {
 			return true, true, nil
 		}
 	}
@@ -1012,6 +1012,8 @@ func bindCachedVectorForScope(toVec *vector.Vector, data fscache.Data) error {
 	if data == nil {
 		return moerr.NewInvalidInputNoCtx("nil object cache data")
 	}
+	// A zero vector has no pool: decoding makes it a read-only reference to
+	// the cache bytes.
 	var bound vector.Vector
 	var err error
 	if marked, ok := data.(validatedVectorCacheDataMarker); ok {
@@ -1050,10 +1052,10 @@ func mustVectorTo(toVec *vector.Vector, buf []byte, trusted bool) (err error) {
 }
 
 func warnVectorDestinationNotEmpty(toVec *vector.Vector, inputBytes int) {
-	if !toVec.NeedDup() && toVec.Allocated() > 0 {
+	if !toVec.IsReadOnly() && toVec.Allocated() > 0 {
 		eventVectorDestinationNotEmpty.WarnLazy(func() []zap.Field {
 			return []zap.Field{
-				zap.Bool("need-dup", toVec.NeedDup()),
+				zap.Bool("need-dup", toVec.IsReadOnly()),
 				zap.Int("allocated-bytes", toVec.Allocated()),
 				zap.Int("input-bytes", inputBytes),
 			}
@@ -1069,12 +1071,14 @@ func MustObjectMeta(buffer []byte) ObjectMeta {
 	return ObjectMeta(buffer)
 }
 
-// TryBorrowCachedVector retains a privately validated cache column as a
-// read-only flat source. It never constructs an identity dictionary. Borrowed
-// bytes have a live owner and full physical pin; mutation follows vector COW.
-func TryBorrowCachedVector(dst *vector.Vector, data fscache.Data, mp *mpool.MPool) (bool, error) {
-	marked, ok := data.(validatedVectorCacheDataMarker)
-	if !ok || dst == nil || dst.Length() != 0 || dst.Allocated() != 0 || dst.GetType().Oid == types.T_json {
+// TryBorrowCachedVector turns the empty dst into a read-only reference vector
+// (nil pool) over a privately validated cache column. pins, the lender's
+// (for a scan, its reader request's), takes the cache pin and, through an
+// accounted view mp, a reservation of the full pinned capacity, until the
+// lender drops or reuses dst. dst must never be mutated; a consumer that
+// needs to write copies it first.
+func TryBorrowCachedVector(dst *vector.Vector, data fscache.Data, mp *mpool.MPool, pins *CachePins) (bool, error) {
+	if !isValidatedVectorCacheData(data) || pins == nil || mp == nil || dst == nil || dst.Length() != 0 || dst.Allocated() != 0 || dst.GetType().Oid == types.T_json {
 		return false, nil
 	}
 	var source vector.Vector
@@ -1086,85 +1090,36 @@ func TryBorrowCachedVector(dst *vector.Vector, data fscache.Data, mp *mpool.MPoo
 		return false, moerr.NewInvalidInputNoCtx("cached column type mismatch")
 	}
 	source.SetType(*dst.GetType())
-	data.Retain()
-	lease, err := vector.NewRefCountedBufferLease(marked.validatedVectorBackingForScope(), data.Capacity(), data.Release)
-	if err != nil {
-		data.Release()
-		return false, err
-	}
-	defer lease.Release()
-	admitted, err := vector.RetainBorrowedBufferInto(dst, &source, lease, mp)
-	if errors.Is(err, mpool.ErrAllocationAccountCapacity) {
-		return false, nil
-	}
-	return admitted, err
-}
 
-// JSONCachePinAdmission reserves physical non-MPool backing for the lifetime
-// of a reader owner and returns its unique release function.
-type JSONCachePinAdmission = vector.JSONReaderMemoryAdmission
-
-// OpenJSONReader retains a private cache column only after its complete backing
-// is admitted to the caller's account. Without a pin admission, it returns an
-// independently allocated snapshot. No mutable cache-backed Vector escapes.
-func OpenJSONReader(data fscache.Data, mp *mpool.MPool, selection *vector.AllocationAccountSelection, admissions ...JSONCachePinAdmission) (vector.JSONReader, error) {
-	if data == nil || mp == nil {
-		return nil, moerr.NewInvalidInputNoCtx("JSON cache reader requires data and a pool")
-	}
-	var admission vector.JSONReaderMemoryAdmission
-	if len(admissions) != 0 {
-		admission = admissions[0]
-	}
-	private, isPrivate := data.(*privateJSONVectorCacheData)
-	if isPrivate {
-		capacity := data.Capacity()
-		if capacity < 0 {
-			return nil, moerr.NewInvalidInputNoCtx("invalid JSON cache backing capacity")
+	// mp is the destination's allocation view: an accounted view charges the
+	// cache pin to the destination's account.
+	var pin *mpool.CapacityLease
+	if mp.IsView() {
+		// A transient policy cannot promote an account-only cache pin.
+		// Decline so the loader copies through its admitted owned path.
+		if mp.IsAdmissionView() {
+			return false, nil
 		}
-		var releasePin func()
+		size := data.Capacity()
+		if size < 0 {
+			return false, moerr.NewInvalidInputNoCtx("invalid cache pin size")
+		}
 		var err error
-		switch {
-		case selection != nil:
-			var pin *mpool.CapacityLease
-			pin, err = selection.ReservePinnedCapacity(uint64(capacity))
-			if err == nil {
-				releasePin = pin.Release
-			}
-		case len(admissions) > 0 && admissions[0] != nil:
-			releasePin, err = admissions[0](uint64(capacity))
+		pin, err = mp.ReservePinnedCapacity(uint64(size))
+		if errors.Is(err, mpool.ErrAllocationAccountCapacity) {
+			return false, nil
 		}
 		if err != nil {
-			if releasePin != nil {
-				releasePin()
-			}
-			return nil, err
-		}
-		if releasePin != nil {
-			return newCacheJSONReader(data, private, selection, capacity, releasePin, admission)
-		}
-		if len(admissions) > 0 && admissions[0] != nil {
-			return nil, moerr.NewInternalErrorNoCtx("JSON cache pin admission returned no release")
+			return false, err
 		}
 	}
 	data.Retain()
-	defer data.Release()
-	var buf []byte
-	if marked, ok := data.(validatedVectorCacheDataMarker); ok {
-		buf = marked.validatedVectorBackingForScope()
-	} else {
-		buf = data.Bytes()
+	pins.add(data, pin)
+	view, err := source.Window(0, source.Length())
+	if err != nil {
+		// pins keeps the pin until the lender's next release; dst holds nothing.
+		return false, err
 	}
-	if len(buf) < IOEntryHeaderSize {
-		return nil, io.ErrUnexpectedEOF
-	}
-	header := DecodeIOEntryHeader(buf)
-	if header.Type != IOET_ColData || header.Version != IOET_ColumnData_V1 && header.Version != IOET_ColumnData_V2 {
-		return nil, moerr.NewInvalidInputNoCtx("invalid JSON object column header")
-	}
-	var source vector.Vector
-	defer source.Free(nil)
-	if err := mustVectorTo(&source, buf, isPrivate); err != nil {
-		return nil, err
-	}
-	return vector.NewJSONReaderSnapshotWithAllocation(&source, mp, selection, admission)
+	*dst = *view
+	return true, nil
 }

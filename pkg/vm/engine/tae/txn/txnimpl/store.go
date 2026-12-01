@@ -25,13 +25,14 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/moprobe"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
@@ -285,7 +286,7 @@ func (store *txnStore) BindTxn(txn txnif.AsyncTxn, offline bool) {
 	store.txn = txn
 }
 
-func (store *txnStore) BatchDedup(dbId, id uint64, pk containers.Vector) (err error) {
+func (store *txnStore) BatchDedup(dbId, id uint64, pk *vector.Vector) (err error) {
 	db, err := store.getOrSetDB(dbId)
 	if err != nil {
 		return err
@@ -297,7 +298,7 @@ func (store *txnStore) BatchDedup(dbId, id uint64, pk containers.Vector) (err er
 	return db.BatchDedup(id, pk)
 }
 
-func (store *txnStore) Append(ctx context.Context, dbId, id uint64, data *containers.Batch) error {
+func (store *txnStore) Append(ctx context.Context, dbId, id uint64, data *batch.BatchWithDeletes) error {
 	if err := store.IncreateWriteCnt("append"); err != nil {
 		return err
 	}
@@ -314,7 +315,7 @@ func (store *txnStore) Append(ctx context.Context, dbId, id uint64, data *contai
 func (store *txnStore) AddDataFiles(
 	ctx context.Context,
 	dbId, tid uint64,
-	stats containers.Vector,
+	stats *vector.Vector,
 ) error {
 	if err := store.IncreateWriteCnt("add data files"); err != nil {
 		return err
@@ -328,7 +329,7 @@ func (store *txnStore) AddDataFiles(
 
 func (store *txnStore) RangeDelete(
 	id *common.ID, start, end uint32,
-	pkVec containers.Vector, dt handle.DeleteType,
+	pkVec *vector.Vector, dt handle.DeleteType,
 ) (err error) {
 	if err = store.IncreateWriteCnt("RangeDelete"); err != nil {
 		return
@@ -342,7 +343,7 @@ func (store *txnStore) RangeDelete(
 
 func (store *txnStore) DeleteByPhyAddrKeys(
 	id *common.ID,
-	rowIDVec, pkVec containers.Vector, dt handle.DeleteType,
+	rowIDVec, pkVec *vector.Vector, dt handle.DeleteType,
 ) (err error) {
 	if err = store.IncreateWriteCnt("DeleteByPhyAddrKeys"); err != nil {
 		return
@@ -503,7 +504,7 @@ func (store *txnStore) ObserveTxn(
 	visitTable func(tbl any),
 	rotateTable func(aid uint32, dbName, tblName string, dbid, tid uint64, pkSeqnum uint16),
 	visitObject func(obj any),
-	visitAppend func(bat any, isTombstone bool)) {
+	visitAppend func(bat, schema any, isTombstone bool)) {
 	for _, db := range store.dbs {
 		if db.createEntry != nil || db.dropEntry != nil {
 			visitDatabase(db.entry)
@@ -536,25 +537,11 @@ func (store *txnStore) ObserveTxn(
 			}
 			if tbl.dataTable.tableSpace != nil && tbl.dataTable.tableSpace.node != nil {
 				anode := tbl.dataTable.tableSpace.node
-				schema := anode.table.GetLocalSchema(false)
-				bat := &containers.BatchWithVersion{
-					Version:    schema.Version,
-					NextSeqnum: uint16(schema.Extra.NextColSeqnum),
-					Seqnums:    schema.AllSeqnums(),
-					Batch:      anode.data,
-				}
-				visitAppend(bat, false)
+				visitAppend(anode.data, anode.schema, false)
 			}
 			if tbl.tombstoneTable != nil && tbl.tombstoneTable.tableSpace != nil && tbl.tombstoneTable.tableSpace.node != nil {
 				anode := tbl.tombstoneTable.tableSpace.node
-				schema := anode.table.GetLocalSchema(true)
-				bat := &containers.BatchWithVersion{
-					Version:    schema.Version,
-					NextSeqnum: uint16(schema.Extra.NextColSeqnum),
-					Seqnums:    schema.AllSeqnums(),
-					Batch:      anode.data,
-				}
-				visitAppend(bat, true)
+				visitAppend(anode.data, anode.schema, true)
 			}
 		}
 	}

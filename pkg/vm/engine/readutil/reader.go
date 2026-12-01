@@ -43,7 +43,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/blockio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"go.uber.org/zap"
 )
 
@@ -294,8 +293,10 @@ type reader struct {
 	readBlockCnt uint64 // count of blocks this reader has read
 	threshHold   uint64 //if read block cnt > threshold, will skip memcache write for reader
 
-	// cacheVectors is used for vector reuse
-	cacheVectors containers.Vectors
+	// cacheVecs are the vectors of the scratch batch block reads load columns
+	// into, kept for reuse; nil until a read loads one. They hold no memory
+	// between reads.
+	cacheVecs []*vector.Vector
 
 	explainVectorTopStats *objectio.IndexReaderTopStats
 }
@@ -598,10 +599,10 @@ func (r *reader) Close() error {
 	r.source.Close()
 	r.withFilterMixin.reset()
 	r.explainVectorTopStats = nil
-	if r.cacheVectors.Allocated() > 0 {
+	if cacheBat := (batch.Batch{Vecs: r.cacheVecs}); cacheBat.Allocated() > 0 {
 		logutil.Fatal("cache vector is not empty")
 	}
-	r.cacheVectors = nil
+	r.cacheVecs = nil
 	return nil
 }
 
@@ -625,6 +626,11 @@ func (r *reader) SetIndexParam(param *plan.IndexReaderParam) {
 	}
 
 	if col := param.OrderBy[0].Expr.GetCol(); col != nil {
+		// Optional PK pushdown may decline the expression. Only truncate
+		// qualifying positions; an upper-layer residual must see the full block.
+		if r.filterState.hasBF || r.filterState.expr != nil && r.filterState.filter.DecideSearchFunc(true) == nil {
+			return
+		}
 		r.orderByLimit = &objectio.IndexReaderTopOp{
 			Typ:          types.T(param.OrderBy[0].Expr.Typ.Id),
 			ColPos:       col.ColPos,
@@ -851,6 +857,17 @@ func (r *reader) ReadWithFilterAndTopK(
 	return isEnd, true, err
 }
 
+var (
+	readerFailure = logutil.Event{
+		Name:    "storage.reader.failure",
+		Message: "LOGREADER-ERROR",
+	}
+	readerCancellation = logutil.Event{
+		Name:    "storage.reader.cancellation",
+		Message: "LOGREADER-CANCELED",
+	}
+)
+
 func (r *reader) read(
 	ctx context.Context,
 	cols []string,
@@ -861,7 +878,10 @@ func (r *reader) read(
 	readerFilter *engine.ReaderFilterRequest,
 	filterBeforeTopK bool,
 ) (isEnd bool, lateMaterialized bool, err error) {
+	// Reusing the output batch for the next block drops the cache pins its
+	// borrowed columns aliased.
 	outBatch.CleanOnlyData()
+	readerFilter.ReleasePins()
 
 	var dataState engine.DataState
 	var blkInfo *objectio.BlockInfo
@@ -869,16 +889,29 @@ func (r *reader) read(
 	start := time.Now()
 	defer func() {
 		v2.TxnBlockReaderDurationHistogram.Observe(time.Since(start).Seconds())
+		var readerContextErr error
+		if err != nil {
+			readerContextErr = ctx.Err()
+		}
 		if err != nil || dataState == engine.End {
 			r.Close()
 		}
 		if injected, logLevel := objectio.LogReaderInjected("", r.name); injected || err != nil {
 			if err != nil {
-				logutil.Error(
-					"LOGREADER-ERROR",
-					zap.String("name", r.name),
-					zap.Error(err),
-				)
+				fields := func() []zap.Field {
+					return []zap.Field{
+						zap.String("name", r.name),
+						zap.Error(err),
+						zap.String("error_type", fmt.Sprintf("%T", err)),
+						zap.NamedError("reader_context_error", readerContextErr),
+					}
+				}
+				if (err == context.Canceled || err == context.DeadlineExceeded) && err == readerContextErr {
+					// The scope decides whether a stopped reader failed the query.
+					readerCancellation.DebugLazy(fields)
+				} else {
+					readerFailure.ErrorLazy(fields)
+				}
 				return
 			}
 			if isEnd {
@@ -936,12 +969,6 @@ func (r *reader) read(
 	}()
 
 	r.tryUpdateColumns(cols)
-	if publication := objectio.JSONReadSetFromContext(ctx); publication.MatchesJSONColumns(r.columns.colTypes) {
-		publication.BindColumns(r.columns.seqnums)
-		if r.orderByLimit != nil || r.withFilterMixin.filterState.filter.Valid {
-			publication.Disable()
-		}
-	}
 
 	// source.Next() expects outBatch.Vecs to be aligned with cols/seqnums.
 	// For vector TopN pushdown we may have an extra distVec appended in the previous
@@ -972,15 +999,8 @@ func (r *reader) read(
 		}
 	}()
 
-	// Source.Next may read spill/metadata objects before assembling the
-	// final memory batch. Those nested reads cannot publish an outer column
-	// version; only persisted materialization below or memory delivery can.
-	sourceCtx := ctx
-	if objectio.JSONReadSetFromContext(ctx) != nil {
-		sourceCtx = objectio.WithJSONReadSet(ctx, nil)
-	}
 	blkInfo, state, err := r.source.Next(
-		sourceCtx,
+		ctx,
 		cols,
 		r.columns.colTypes,
 		r.columns.seqnums,
@@ -1014,14 +1034,14 @@ func (r *reader) read(
 			// explicitly; otherwise rowCount can stay > 0 while distVec is empty.
 			if len(sels) == 0 {
 				outBatch.CleanOnlyData()
-			} else if err := outBatch.Shuffle(sels, mp); err != nil {
+			} else if err := outBatch.Permute(sels, mp); err != nil {
 				return false, false, err
 			}
 
 			// Reuse the detached distVec when possible to avoid per-batch allocation.
 			distVec := detachedDistVec
 			if distVec == nil {
-				distVec = vector.NewVec(types.T_float64.ToType())
+				distVec = vector.NewVec(types.T_float64.ToType(), mp)
 			}
 			detachedDistVec = nil
 			if err := vector.AppendFixedList(distVec, dists, nil, mp); err != nil {
@@ -1034,9 +1054,6 @@ func (r *reader) read(
 			if _, err = readerFilter.Apply(outBatch, nil); err != nil {
 				return false, false, err
 			}
-		}
-		if err = objectio.JSONReadSetFromContext(ctx).PublishMutableColumnsForEvaluation(outBatch.Vecs, mp, outBatch.RowCount()); err != nil {
-			return false, false, err
 		}
 		return false, false, nil
 	}
@@ -1060,9 +1077,7 @@ func (r *reader) read(
 	}
 	r.readBlockCnt++
 
-	if len(r.cacheVectors) == 0 {
-		r.cacheVectors = containers.NewVectors(len(r.columns.seqnums) + 2)
-	}
+	cacheBat := batch.Batch{Vecs: r.cacheVecs}
 	if r.orderByLimit != nil && !r.orderByLimit.OrderedLimit && detachedDistVec != nil {
 		// Re-attach the detached distVec so BlockDataRead can take its fast reuse branch.
 		outBatch.Vecs = append(outBatch.Vecs, detachedDistVec)
@@ -1091,7 +1106,7 @@ func (r *reader) read(
 			policy,
 			r.name,
 			outBatch,
-			r.cacheVectors,
+			&cacheBat,
 			mp,
 			r.fs,
 			earlyColumns,
@@ -1118,11 +1133,12 @@ func (r *reader) read(
 			policy,
 			r.name,
 			outBatch,
-			r.cacheVectors,
+			&cacheBat,
 			mp,
 			r.fs,
 		)
 	}
+	r.cacheVecs = cacheBat.Vecs
 	if err != nil {
 		return false, lateMaterialized, err
 	}
@@ -1136,8 +1152,6 @@ func (r *reader) read(
 		// we collect mem cache hit related statistics info for blk read here
 		gatherStats(numRead, numHit)
 	}
-
-	outBatch.SetAttributes(cols)
 
 	if blkInfo.IsSorted() && r.columns.indexOfFirstSortedColumn != -1 {
 		outBatch.GetVector(int32(r.columns.indexOfFirstSortedColumn)).SetSorted(true)

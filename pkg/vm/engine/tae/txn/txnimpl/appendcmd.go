@@ -19,10 +19,11 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 )
@@ -53,7 +54,9 @@ func init() {
 
 type AppendCmd struct {
 	*txnbase.BaseCustomizedCmd
-	Data        *containers.Batch
+	Data *batch.BatchWithDeletes
+	// Attrs names the columns of Data.
+	Attrs       []string
 	Infos       []*appendInfo
 	Ts          types.TS
 	Node        *anode
@@ -66,11 +69,12 @@ func NewEmptyAppendCmd() *AppendCmd {
 	return cmd
 }
 
-func NewAppendCmd(id uint32, node *anode, data *containers.Batch, isTombstone bool) *AppendCmd {
+func NewAppendCmd(id uint32, node *anode, data *batch.BatchWithDeletes, isTombstone bool) *AppendCmd {
 	impl := &AppendCmd{
 		Node:        node,
 		Infos:       node.GetAppends(),
 		Data:        data,
+		Attrs:       node.schema.AllNames(),
 		IsTombstone: isTombstone,
 	}
 	impl.BaseCustomizedCmd = txnbase.NewBaseCustomizedCmd(id, impl)
@@ -146,7 +150,7 @@ func (c *AppendCmd) WriteTo(w io.Writer) (n int64, err error) {
 		}
 		n += sn
 	}
-	sn, err = c.Data.WriteTo(w)
+	sn, err = c.Data.WriteWAL(w, c.Attrs, common.DefaultAllocator)
 	n += sn
 	if err != nil {
 		return n, err
@@ -160,7 +164,7 @@ func (c *AppendCmd) WriteTo(w io.Writer) (n int64, err error) {
 	if _, err = w.Write(ts[:]); err != nil {
 		return
 	}
-	n += 16
+	n += int64(len(ts))
 	if _, err = w.Write(types.EncodeBool(&c.IsTombstone)); err != nil {
 		return
 	}
@@ -186,8 +190,20 @@ func (c *AppendCmd) ReadFrom(r io.Reader) (n int64, err error) {
 		}
 		n += sn
 	}
-	c.Data = containers.NewBatch()
-	c.Data.ReadFrom(r)
+	// DANGER: the error is ignored, so that replay of a damaged record goes on
+	// as it always has. A damaged batch then is not reported here, and:
+	//   - Data is only what could be read. If columns are missing, replay
+	//     fails later, where it maps Attrs to Data, far from the cause. If only
+	//     the deletes are missing, nothing fails: rows the transaction deleted
+	//     come back, silently.
+	//   - r is left in the middle of the batch, so Ts and IsTombstone below are
+	//     read from whatever bytes are there. The rows may be replayed at a
+	//     wrong timestamp, or as tombstones when they are data.
+	//   - A checkpoint makes the wrong rows permanent, and drops the record that
+	//     would have shown it.
+	// Returning the error would make the TN refuse to start on such a WAL
+	// instead. Do not copy this pattern, and do not rely on Data being complete.
+	c.Data, c.Attrs, sn, _ = batch.ReadWAL(r, common.DefaultAllocator)
 	n += sn
 	if err != nil {
 		return n, err
@@ -195,7 +211,7 @@ func (c *AppendCmd) ReadFrom(r io.Reader) (n int64, err error) {
 	if _, err = r.Read(c.Ts[:]); err != nil {
 		return
 	}
-	n += 16
+	n += int64(len(c.Ts))
 	if _, err = r.Read(
 		types.EncodeBool(&c.IsTombstone),
 	); err != nil {

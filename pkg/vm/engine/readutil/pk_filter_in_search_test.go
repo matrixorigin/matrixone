@@ -21,12 +21,12 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/stretchr/testify/require"
 )
 
@@ -34,9 +34,9 @@ func checkFixedUnsortedIN[T any](t *testing.T, oid types.T, values, rows []T, eq
 	t.Helper()
 	mp := mpool.MustNewZero()
 	t.Cleanup(func() { mpool.DeleteMPool(mp) })
-	needles := vector.NewVec(oid.ToType())
+	needles := vector.NewVec(oid.ToType(), mp)
 	t.Cleanup(func() { needles.Free(mp) })
-	input := vector.NewVec(oid.ToType())
+	input := vector.NewVec(oid.ToType(), mp)
 	t.Cleanup(func() { input.Free(mp) })
 	for _, value := range values {
 		require.NoError(t, vector.AppendFixed(needles, value, false, mp))
@@ -64,7 +64,7 @@ func checkFixedUnsortedIN[T any](t *testing.T, oid types.T, values, rows []T, eq
 	// The fake-PK decision must use unsorted rows even for a sorted block.
 	search := filter.DecideSearchFunc(true)
 	require.NotNil(t, search)
-	require.Equal(t, want, search(containers.Vectors{*input}))
+	require.Equal(t, want, readSearchRows(search, []*vector.Vector{input}))
 }
 
 func TestUnsortedPKInSearch(t *testing.T) {
@@ -120,7 +120,7 @@ func TestUnsortedPKInSearch(t *testing.T) {
 func TestUnsortedPKInOrder(t *testing.T) {
 	mp := mpool.MustNewZero()
 	t.Cleanup(func() { mpool.DeleteMPool(mp) })
-	needles := vector.NewVec(types.T_uint64.ToType())
+	needles := vector.NewVec(types.T_uint64.ToType(), mp)
 	t.Cleanup(func() { needles.Free(mp) })
 	for i := 0; i < 1000; i++ {
 		require.NoError(t, vector.AppendFixed(needles, uint64(4*(i/2)), false, mp))
@@ -157,7 +157,7 @@ func TestUnsortedPKInOrder(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			data := slices.Clone(base)
 			tc.mutate(data)
-			rows := vector.NewVec(types.T_uint64.ToType())
+			rows := vector.NewVec(types.T_uint64.ToType(), mp)
 			t.Cleanup(func() { rows.Free(mp) })
 			var want []int64
 			for i, value := range data {
@@ -167,7 +167,7 @@ func TestUnsortedPKInOrder(t *testing.T) {
 					want = append(want, int64(i))
 				}
 			}
-			require.Equal(t, want, search(containers.Vectors{*rows}))
+			require.Equal(t, want, readSearchRows(search, []*vector.Vector{rows}))
 		})
 	}
 }
@@ -320,7 +320,7 @@ func TestUnsortedPKInSearchRowBoundaries(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			mp := mpool.MustNewZero()
 			t.Cleanup(func() { mpool.DeleteMPool(mp) })
-			rows := vector.NewVec(types.T_uint64.ToType())
+			rows := vector.NewVec(types.T_uint64.ToType(), mp)
 			t.Cleanup(func() { rows.Free(mp) })
 			values := make([]uint64, test.keys)
 			for i := range values {
@@ -335,7 +335,7 @@ func TestUnsortedPKInSearchRowBoundaries(t *testing.T) {
 				}
 			}
 			_, search := orderedInSearchFuncs(values, true)
-			require.Equal(t, want, search(rows))
+			require.Equal(t, want, searchRows(search, rows))
 		})
 	}
 }
@@ -355,7 +355,7 @@ func TestUnsortedPKInSearchConstantRows(t *testing.T) {
 	// A constant vector has one physical value, despite its logical length.
 	require.Len(t, vector.MustFixedColNoTypeCheck[uint64](rows), 1)
 	_, search := orderedInSearchFuncs(values, true)
-	require.Equal(t, []int64{0}, search(rows))
+	require.Equal(t, []int64{0}, searchRows(search, rows))
 }
 
 func checkUnsortedPKInFloatFullBlock[T ~float32 | ~float64](t *testing.T, oid types.T) {
@@ -381,12 +381,12 @@ func TestUnsortedPKInFloatFullBlock(t *testing.T) {
 func TestUnsortedPKInSearchConcurrentReuse(t *testing.T) {
 	mp := mpool.MustNewZero()
 	t.Cleanup(func() { mpool.DeleteMPool(mp) })
-	small := vector.NewVec(types.T_uint64.ToType())
+	small := vector.NewVec(types.T_uint64.ToType(), mp)
 	t.Cleanup(func() { small.Free(mp) })
 	for _, v := range []uint64{9, 8, 0, 5, 3, 5, math.MaxUint64} {
 		require.NoError(t, vector.AppendFixed(small, v, false, mp))
 	}
-	large := vector.NewVec(types.T_uint64.ToType())
+	large := vector.NewVec(types.T_uint64.ToType(), mp)
 	t.Cleanup(func() { large.Free(mp) })
 	var largeWant []int64
 	for i := 0; i < objectio.BlockMaxRows; i++ {
@@ -395,7 +395,7 @@ func TestUnsortedPKInSearchConcurrentReuse(t *testing.T) {
 			largeWant = append(largeWant, int64(i))
 		}
 	}
-	ordered := vector.NewVec(types.T_uint64.ToType())
+	ordered := vector.NewVec(types.T_uint64.ToType(), mp)
 	t.Cleanup(func() { ordered.Free(mp) })
 	orderedWant := make([]int64, objectio.BlockMaxRows)
 	for i := range orderedWant {
@@ -421,13 +421,13 @@ func TestUnsortedPKInSearchConcurrentReuse(t *testing.T) {
 			for j := 0; j < 2; j++ {
 				switch kind {
 				case 0:
-					results <- result{offsets: search(large), kind: kind}
+					results <- result{offsets: searchRows(search, large), kind: kind}
 				case 1:
-					results <- result{offsets: search(ordered), kind: kind}
+					results <- result{offsets: searchRows(search, ordered), kind: kind}
 				case 2:
-					results <- result{offsets: orderedSearch(ordered), kind: kind}
+					results <- result{offsets: searchRows(orderedSearch, ordered), kind: kind}
 				default:
-					results <- result{offsets: search(small), kind: kind}
+					results <- result{offsets: searchRows(search, small), kind: kind}
 				}
 			}
 		})
@@ -450,9 +450,9 @@ func TestUnsortedPKInSearchConcurrentReuse(t *testing.T) {
 func TestUnsortedPKInBytes(t *testing.T) {
 	mp := mpool.MustNewZero()
 	t.Cleanup(func() { mpool.DeleteMPool(mp) })
-	needles := vector.NewVec(types.T_varbinary.ToType())
+	needles := vector.NewVec(types.T_varbinary.ToType(), mp)
 	t.Cleanup(func() { needles.Free(mp) })
-	rows := vector.NewVec(types.T_varbinary.ToType())
+	rows := vector.NewVec(types.T_varbinary.ToType(), mp)
 	t.Cleanup(func() { rows.Free(mp) })
 	for _, value := range [][]byte{{0}, {0, 1}, {1}, {1}, {2}, {255}} {
 		require.NoError(t, vector.AppendBytes(needles, value, false, mp))
@@ -464,7 +464,7 @@ func TestUnsortedPKInBytes(t *testing.T) {
 	filter, err := ConstructBlockPKFilter(true, BasePKFilter{Valid: true, Op: function.IN, Oid: types.T_varbinary, Vec: needles}, nil)
 	require.NoError(t, err)
 	require.True(t, filter.Valid)
-	require.Equal(t, []int64{0, 2, 3, 4}, filter.DecideSearchFunc(true)(containers.Vectors{*rows}))
+	require.Equal(t, []int64{0, 2, 3, 4}, readSearchRows(filter.DecideSearchFunc(true), []*vector.Vector{rows}))
 }
 
 func TestUnsortedPKInArrayUsesByteEquality(t *testing.T) {
@@ -472,9 +472,9 @@ func TestUnsortedPKInArrayUsesByteEquality(t *testing.T) {
 		t.Run(oid.String(), func(t *testing.T) {
 			mp := mpool.MustNewZero()
 			t.Cleanup(func() { mpool.DeleteMPool(mp) })
-			needles := vector.NewVec(oid.ToType())
+			needles := vector.NewVec(oid.ToType(), mp)
 			t.Cleanup(func() { needles.Free(mp) })
-			rows := vector.NewVec(oid.ToType())
+			rows := vector.NewVec(oid.ToType(), mp)
 			t.Cleanup(func() { rows.Free(mp) })
 			for i := 1; i <= 6; i++ {
 				if oid == types.T_array_float32 {
@@ -495,7 +495,7 @@ func TestUnsortedPKInArrayUsesByteEquality(t *testing.T) {
 			filter, err := ConstructBlockPKFilter(true, BasePKFilter{Valid: true, Op: function.IN, Oid: oid, Vec: needles}, nil)
 			require.NoError(t, err)
 			require.True(t, filter.Valid)
-			require.Equal(t, []int64{0}, filter.DecideSearchFunc(true)(containers.Vectors{*rows}))
+			require.Equal(t, []int64{0}, readSearchRows(filter.DecideSearchFunc(true), []*vector.Vector{rows}))
 		})
 	}
 }
@@ -503,7 +503,7 @@ func TestUnsortedPKInArrayUsesByteEquality(t *testing.T) {
 func TestUnsortedPKInSearchComparisonBound(t *testing.T) {
 	mp := mpool.MustNewZero()
 	t.Cleanup(func() { mpool.DeleteMPool(mp) })
-	rows := vector.NewVec(types.T_int64.ToType())
+	rows := vector.NewVec(types.T_int64.ToType(), mp)
 	t.Cleanup(func() { rows.Free(mp) })
 	for _, value := range []int64{1023, 2048, -1, 511} {
 		require.NoError(t, vector.AppendFixed(rows, value, false, mp))
@@ -524,7 +524,7 @@ func TestUnsortedPKInSearchComparisonBound(t *testing.T) {
 			return 0
 		}
 	})
-	require.Equal(t, []int64{0, 3}, search(rows))
+	require.Equal(t, []int64{0, 3}, searchRows(search, rows))
 	require.LessOrEqual(t, comparisons, 4*12)
 }
 
@@ -538,7 +538,7 @@ func BenchmarkUnsortedPKInOrderedRows(b *testing.B) {
 		b.Run(name, func(b *testing.B) {
 			mp := mpool.MustNewZero()
 			b.Cleanup(func() { mpool.DeleteMPool(mp) })
-			rows := vector.NewVec(types.T_uint64.ToType())
+			rows := vector.NewVec(types.T_uint64.ToType(), mp)
 			b.Cleanup(func() { rows.Free(mp) })
 			values := make([]uint64, 1000)
 			for i := range values {
@@ -555,12 +555,14 @@ func BenchmarkUnsortedPKInOrderedRows(b *testing.B) {
 					want++
 				}
 			}
+			var out bitmap.Bitmap
+			b.Cleanup(out.Free)
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				_, search := orderedInSearchFuncs(values, true)
 				for block := 0; block < 16; block++ {
-					if got := len(search(rows)); got != want {
+					if got := searchCount(b, search, rows, &out, mp); got != want {
 						b.Fatalf("matches %d want %d", got, want)
 					}
 				}
@@ -574,9 +576,9 @@ func BenchmarkUnsortedPKInSearch(b *testing.B) {
 		b.Run(fmt.Sprintf("keys_%d", count), func(b *testing.B) {
 			mp := mpool.MustNewZero()
 			b.Cleanup(func() { mpool.DeleteMPool(mp) })
-			needles := vector.NewVec(types.T_uint64.ToType())
+			needles := vector.NewVec(types.T_uint64.ToType(), mp)
 			b.Cleanup(func() { needles.Free(mp) })
-			rows := vector.NewVec(types.T_uint64.ToType())
+			rows := vector.NewVec(types.T_uint64.ToType(), mp)
 			b.Cleanup(func() { rows.Free(mp) })
 			for i := 0; i < count; i++ {
 				require.NoError(b, vector.AppendFixed(needles, uint64(i), false, mp))
@@ -588,10 +590,12 @@ func BenchmarkUnsortedPKInSearch(b *testing.B) {
 			filter, err := ConstructBlockPKFilter(true, BasePKFilter{Valid: true, Op: function.IN, Oid: types.T_uint64, Vec: needles}, nil)
 			require.NoError(b, err)
 			search := filter.DecideSearchFunc(true)
+			var out bitmap.Bitmap
+			b.Cleanup(out.Free)
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				if len(search(containers.Vectors{*rows})) != 0 {
+				if readSearchCount(b, search, []*vector.Vector{rows}, &out, mp) != 0 {
 					b.Fatal("unexpected match")
 				}
 			}
@@ -606,7 +610,7 @@ func BenchmarkUnsortedPKInReader(b *testing.B) {
 			b.Run(fmt.Sprintf("keys_%d/blocks_%d", count, blocks), func(b *testing.B) {
 				mp := mpool.MustNewZero()
 				b.Cleanup(func() { mpool.DeleteMPool(mp) })
-				rows := vector.NewVec(types.T_uint64.ToType())
+				rows := vector.NewVec(types.T_uint64.ToType(), mp)
 				b.Cleanup(func() { rows.Free(mp) })
 				mix := func(x uint64) uint64 {
 					x ^= x >> 30
@@ -627,12 +631,14 @@ func BenchmarkUnsortedPKInReader(b *testing.B) {
 				if want > count {
 					want = count
 				}
+				var out bitmap.Bitmap
+				b.Cleanup(out.Free)
 				b.ReportAllocs()
 				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
 					_, search := orderedInSearchFuncs(values, true)
 					for j := 0; j < blocks; j++ {
-						if got := len(search(rows)); got != want {
+						if got := searchCount(b, search, rows, &out, mp); got != want {
 							b.Fatalf("matches %d want %d", got, want)
 						}
 					}
@@ -668,7 +674,7 @@ func BenchmarkUnsortedPKInRowSize(b *testing.B) {
 				}
 				require.NoError(b, err)
 			} else {
-				rows = vector.NewVec(types.T_uint64.ToType())
+				rows = vector.NewVec(types.T_uint64.ToType(), mp)
 				b.Cleanup(func() { rows.Free(mp) })
 				for i := 0; i < test.rows; i++ {
 					require.NoError(b, vector.AppendFixed(rows, uint64(2*(i%1000)+1), false, mp))
@@ -682,12 +688,14 @@ func BenchmarkUnsortedPKInRowSize(b *testing.B) {
 			if test.constant {
 				want = 1
 			}
+			var out bitmap.Bitmap
+			b.Cleanup(out.Free)
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				_, search := orderedInSearchFuncs(values, true)
 				for j := 0; j < test.blocks; j++ {
-					if got := len(search(rows)); got != want {
+					if got := searchCount(b, search, rows, &out, mp); got != want {
 						b.Fatalf("matches %d want %d", got, want)
 					}
 				}
@@ -699,9 +707,9 @@ func BenchmarkUnsortedPKInRowSize(b *testing.B) {
 func BenchmarkUnsortedPKInFloat(b *testing.B) {
 	mp := mpool.MustNewZero()
 	b.Cleanup(func() { mpool.DeleteMPool(mp) })
-	needles := vector.NewVec(types.T_float64.ToType())
+	needles := vector.NewVec(types.T_float64.ToType(), mp)
 	b.Cleanup(func() { needles.Free(mp) })
-	rows := vector.NewVec(types.T_float64.ToType())
+	rows := vector.NewVec(types.T_float64.ToType(), mp)
 	b.Cleanup(func() { rows.Free(mp) })
 	for i := 0; i < 1000; i++ {
 		require.NoError(b, vector.AppendFixed(needles, float64(2*i), false, mp))
@@ -711,7 +719,9 @@ func BenchmarkUnsortedPKInFloat(b *testing.B) {
 		require.NoError(b, vector.AppendFixed(rows, float64(2*(i%1000)+1), false, mp))
 	}
 	base := BasePKFilter{Valid: true, Op: function.IN, Oid: types.T_float64, Vec: needles}
-	batch := containers.Vectors{*rows}
+	batch := []*vector.Vector{rows}
+	var out bitmap.Bitmap
+	b.Cleanup(out.Free)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -723,7 +733,7 @@ func BenchmarkUnsortedPKInFloat(b *testing.B) {
 			if filter.Cleanup != nil {
 				defer filter.Cleanup()
 			}
-			if got := len(filter.DecideSearchFunc(true)(batch)); got != 0 {
+			if got := readSearchCount(b, filter.DecideSearchFunc(true), batch, &out, mp); got != 0 {
 				b.Fatalf("unexpected %d matches", got)
 			}
 		}()

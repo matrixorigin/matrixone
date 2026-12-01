@@ -31,14 +31,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func writeSelectionsForTest(sp *ShufflePool, src *batch.Batch, sels [][]int32, proc *process.Process) (bool, error) {
+func writeSelectionsForTest(sp *ShufflePool, src *batch.Batch, sels [][]int64, proc *process.Process) (bool, error) {
 	return writeSelectionsForProducerForTest(sp, src, sels, 0, proc)
 }
 
 func writeSelectionsForProducerForTest(
 	sp *ShufflePool,
 	src *batch.Batch,
-	sels [][]int32,
+	sels [][]int64,
 	producer int32,
 	proc *process.Process,
 ) (bool, error) {
@@ -47,10 +47,10 @@ func writeSelectionsForProducerForTest(
 }
 
 func writeBatchToBucketForTest(sp *ShufflePool, src *batch.Batch, proc *process.Process, bucket int32) (bool, error) {
-	sels := make([][]int32, sp.bucketNum)
-	sels[bucket] = make([]int32, src.RowCount())
+	sels := make([][]int64, sp.bucketNum)
+	sels[bucket] = make([]int64, src.RowCount())
 	for i := range sels[bucket] {
-		sels[bucket][i] = int32(i)
+		sels[bucket][i] = int64(i)
 	}
 	return writeSelectionsForTest(sp, src, sels, proc)
 }
@@ -202,10 +202,10 @@ func TestShufflePoolBoundsReadyBatchesAndResumes(t *testing.T) {
 
 	rows := objectio.BlockMaxRows * 4
 	input := testutil.NewBatch([]types.Type{types.T_int64.ToType()}, false, rows, proc.Mp())
-	sels := make([][]int32, 1)
-	sels[0] = make([]int32, rows)
+	sels := make([][]int64, 1)
+	sels[0] = make([]int64, rows)
 	for i := range sels[0] {
-		sels[0][i] = int32(i)
+		sels[0][i] = int64(i)
 	}
 
 	bucket, offset, waiter, done, err := sp.tryWrite(input, sels, 0, 0, 0, proc)
@@ -284,80 +284,14 @@ func TestShufflePoolWholeBucketResumesWithoutSelection(t *testing.T) {
 	require.True(t, ownsStats)
 }
 
-func TestShufflePoolReservesReadyCreditForProvenanceChange(t *testing.T) {
-	mp := mpool.MustNewZero()
-	proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
-	defer proc.Free()
-	registry, err := mpool.NewAllocationAccountRegistry(1, 16)
-	require.NoError(t, err)
-	account, err := registry.Open(1 << 20)
-	require.NoError(t, err)
-	selection, err := vector.NewAllocationAccountSelection(account, 1, 1, 2, 3, 4)
-	require.NoError(t, err)
-
-	sp := NewShufflePool(1, 1, true)
-	unaccounted := testutil.NewBatch([]types.Type{types.T_int64.ToType()}, false, 2, mp)
-	done, err := writeBatchToBucketForTest(sp, unaccounted, proc, 0)
-	require.NoError(t, err)
-	require.True(t, done)
-	require.Zero(t, sp.readyCount)
-
-	accounted := batch.NewWithSchema(
-		true,
-		nil,
-		[]types.Type{types.T_int64.ToType()},
-	)
-	require.NoError(t, accounted.SetAllocationAccount(selection))
-	require.NoError(t, vector.AppendFixed(accounted.Vecs[0], int64(7), false, mp))
-	accounted.SetRowCount(1)
-	done, err = writeBatchToBucketForTest(sp, accounted, proc, 0)
-	require.NoError(t, err)
-	require.True(t, done)
-	require.Equal(t, 1, sp.readyCount)
-
-	ready := sp.getAnyFullBatch()
-	require.NotNil(t, ready)
-	require.Equal(t, 2, ready.RowCount())
-	sp.discardBatch(ready, mp)
-	require.Zero(t, sp.readyCount)
-	tail := sp.getAnyLastBatch()
-	require.NotNil(t, tail)
-	require.Equal(t, 1, tail.RowCount())
-	require.Same(t, selection, tail.AllocationAccountSelection())
-	sp.discardBatch(tail, mp)
-
-	unaccounted.Clean(mp)
-	accounted.Clean(mp)
-	sp.abort(mp)
-	require.Zero(t, account.Seal().Used)
-	_, err = registry.Finalize(account)
-	require.NoError(t, err)
-	require.Equal(t, int64(0), mp.CurrNB())
-}
-
 func TestShufflePoolKeepsIndependentProducerTails(t *testing.T) {
 	mp := mpool.MustNewZero()
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
 	defer proc.Free()
-	registry, err := mpool.NewAllocationAccountRegistry(2, 64)
-	require.NoError(t, err)
 
-	accounts := make([]*mpool.AllocationAccount, 2)
-	selections := make([]*vector.AllocationAccountSelection, 2)
 	inputs := make([]*batch.Batch, 2)
 	for producer := range inputs {
-		accounts[producer], err = registry.Open(1 << 20)
-		require.NoError(t, err)
-		selections[producer], err = vector.NewAllocationAccountSelection(
-			accounts[producer], 1, 1, 2, 3, 4,
-		)
-		require.NoError(t, err)
-		inputs[producer] = batch.NewWithSchema(
-			true,
-			nil,
-			[]types.Type{types.T_int64.ToType()},
-		)
-		require.NoError(t, inputs[producer].SetAllocationAccount(selections[producer]))
+		inputs[producer] = batch.NewWithTypes([]types.Type{types.T_int64.ToType()}, mp)
 		for row := range 2 {
 			require.NoError(t, vector.AppendFixed(
 				inputs[producer].Vecs[0], int64(producer*10+row), false, mp,
@@ -372,15 +306,10 @@ func TestShufflePoolKeepsIndependentProducerTails(t *testing.T) {
 		for _, input := range inputs {
 			input.Clean(mp)
 		}
-		for _, account := range accounts {
-			require.Zero(t, account.Seal().Used)
-			_, finalizeErr := registry.Finalize(account)
-			require.NoError(t, finalizeErr)
-		}
 		require.Zero(t, mp.CurrNB())
 	}()
 
-	sels := [][]int32{{0, 1}}
+	sels := [][]int64{{0, 1}}
 	for producer, input := range inputs {
 		done, writeErr := writeSelectionsForProducerForTest(
 			sp, input, sels, int32(producer), proc,
@@ -400,7 +329,7 @@ func TestShufflePoolKeepsIndependentProducerTails(t *testing.T) {
 	}
 	require.Nil(t, sp.getLastBatch(0))
 
-	fullSels := make([]int32, objectio.BlockMaxRows)
+	fullSels := make([]int64, objectio.BlockMaxRows)
 	for producer, input := range inputs {
 		for row := 2; row < objectio.BlockMaxRows; row++ {
 			require.NoError(t, vector.AppendFixed(
@@ -410,21 +339,20 @@ func TestShufflePoolKeepsIndependentProducerTails(t *testing.T) {
 		input.SetRowCount(objectio.BlockMaxRows)
 	}
 	for row := range fullSels {
-		fullSels[row] = int32(row)
+		fullSels[row] = int64(row)
 	}
 	for producer, input := range inputs {
 		done, writeErr := writeSelectionsForProducerForTest(
-			sp, input, [][]int32{fullSels}, int32(producer), proc,
+			sp, input, [][]int64{fullSels}, int32(producer), proc,
 		)
 		require.NoError(t, writeErr)
 		require.True(t, done)
 	}
 	require.Equal(t, 2, sp.readyCount)
-	for producer := range inputs {
+	for range inputs {
 		output := sp.getFullBatch(0)
 		require.NotNil(t, output)
 		require.Equal(t, objectio.BlockMaxRows, output.RowCount())
-		require.Same(t, selections[producer], output.AllocationAccountSelection())
 		sp.discardBatch(output, mp)
 	}
 	require.Nil(t, sp.getFullBatch(0))
@@ -433,15 +361,11 @@ func TestShufflePoolKeepsIndependentProducerTails(t *testing.T) {
 
 func TestShufflePoolMatchingProducersCoalesce(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		drainAll   bool
-		accounted  bool
-		vectorOnly bool
+		name     string
+		drainAll bool
 	}{
 		{name: "fixed bucket"},
 		{name: "all buckets", drainAll: true},
-		{name: "same batch account", accounted: true},
-		{name: "same vector account", accounted: true, vectorOnly: true, drainAll: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const producers = 16
@@ -453,35 +377,11 @@ func TestShufflePoolMatchingProducersCoalesce(t *testing.T) {
 			if tc.drainAll {
 				getFull = sp.getAnyFullBatch
 			}
-			var registry *mpool.AllocationAccountRegistry
-			var account *mpool.AllocationAccount
-			defer func() {
-				sp.abort(proc.Mp())
-				if account != nil {
-					require.Zero(t, account.Seal().Used)
-					_, err := registry.Finalize(account)
-					require.NoError(t, err)
-				}
-			}()
-			input := batch.NewWithSchema(true, nil, []types.Type{types.T_int64.ToType()})
+			input := batch.NewWithTypes([]types.Type{types.T_int64.ToType()}, proc.Mp())
 			defer input.Clean(proc.Mp())
-			if tc.accounted {
-				var err error
-				registry, err = mpool.NewAllocationAccountRegistry(1, 64)
-				require.NoError(t, err)
-				account, err = registry.Open(1 << 20)
-				require.NoError(t, err)
-				selection, err := vector.NewAllocationAccountSelection(account, 1, 1, 2, 3, 4)
-				require.NoError(t, err)
-				if tc.vectorOnly {
-					require.NoError(t, input.Vecs[0].SetAllocationAccount(selection))
-				} else {
-					require.NoError(t, input.SetAllocationAccount(selection))
-				}
-			}
-			sels := make([]int32, objectio.BlockMaxRows)
+			sels := make([]int64, objectio.BlockMaxRows)
 			for row := range sels {
-				sels[row] = int32(row)
+				sels[row] = int64(row)
 				require.NoError(t, vector.AppendFixed(input.Vecs[0], int64(row), false, proc.Mp()))
 			}
 			input.SetRowCount(objectio.BlockMaxRows)
@@ -494,7 +394,7 @@ func TestShufflePoolMatchingProducersCoalesce(t *testing.T) {
 					start := producer * objectio.BlockMaxRows / producers
 					end := (producer + 1) * objectio.BlockMaxRows / producers
 					_, err := writeSelectionsForProducerForTest(
-						sp, input, [][]int32{sels[start:end]}, int32(producer), proc)
+						sp, input, [][]int64{sels[start:end]}, int32(producer), proc)
 					writeErrors <- err
 				}()
 			}
@@ -505,7 +405,7 @@ func TestShufflePoolMatchingProducersCoalesce(t *testing.T) {
 			}
 			output := getFull()
 			require.NotNil(t, output,
-				"inputs with identical allocation provenance can share one full-sized tail")
+				"producers share one full-sized tail")
 			defer func() { sp.discardBatch(output, proc.Mp()) }()
 			require.Equal(t, objectio.BlockMaxRows, output.RowCount())
 			expected := slices.Clone(vector.MustFixedColNoTypeCheck[int64](input.Vecs[0]))
@@ -522,7 +422,7 @@ func TestShufflePoolMatchingProducersCoalesce(t *testing.T) {
 			// The shared tail must also participate in final draining and early close.
 			for _, closeConsumer := range []bool{false, true} {
 				done, err := writeSelectionsForProducerForTest(
-					sp, input, [][]int32{{0}}, producers-1, proc)
+					sp, input, [][]int64{{0}}, producers-1, proc)
 				require.NoError(t, err)
 				require.True(t, done)
 				if closeConsumer {
@@ -547,68 +447,6 @@ func TestShufflePoolMatchingProducersCoalesce(t *testing.T) {
 	}
 }
 
-func TestShufflePoolSplitsInputsAtProducerLaneCapacity(t *testing.T) {
-	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
-	defer proc.Free()
-	sp := NewShufflePool(1, 16, false)
-	defer sp.abort(proc.Mp())
-	registry, err := mpool.NewAllocationAccountRegistry(1, 64)
-	require.NoError(t, err)
-	account, err := registry.Open(1 << 20)
-	require.NoError(t, err)
-	defer func() {
-		sp.abort(proc.Mp())
-		require.Zero(t, account.Seal().Used)
-		_, err := registry.Finalize(account)
-		require.NoError(t, err)
-	}()
-	selection, err := vector.NewAllocationAccountSelection(account, 1, 1, 2, 3, 4)
-	require.NoError(t, err)
-	// Reserve the shared lane for a different provenance, then verify that
-	// accounted input still obeys the bounded producer-local fallback.
-	seed := batch.NewWithSchema(true, nil, []types.Type{types.T_int64.ToType()})
-	defer seed.Clean(proc.Mp())
-	seedSelection, err := vector.NewAllocationAccountSelection(account, 1, 5, 6, 7, 8)
-	require.NoError(t, err)
-	require.NoError(t, seed.Vecs[0].SetAllocationAccount(seedSelection))
-	require.NoError(t, vector.AppendFixed(seed.Vecs[0], int64(0), false, proc.Mp()))
-	seed.SetRowCount(1)
-	done, err := writeBatchToBucketForTest(sp, seed, proc, 0)
-	require.NoError(t, err)
-	require.True(t, done)
-	sp.discardBatch(sp.getLastBatch(0), proc.Mp())
-
-	rows := sp.producerBatchMaxRows * shuffleFixedBucketReadyLimit
-	input := batch.NewWithSchema(true, nil, []types.Type{types.T_int64.ToType()})
-	defer input.Clean(proc.Mp())
-	// Per-vector provenance matters even without a batch-level selection.
-	require.NoError(t, input.Vecs[0].SetAllocationAccount(selection))
-	for row := range rows {
-		require.NoError(t, vector.AppendFixed(input.Vecs[0], int64(row), false, proc.Mp()))
-	}
-	input.SetRowCount(rows)
-	sels := make([]int32, rows)
-	for row := range sels {
-		sels[row] = int32(row)
-	}
-
-	done, err = writeSelectionsForProducerForTest(
-		sp, input, [][]int32{sels}, 0, proc,
-	)
-	require.NoError(t, err)
-	require.True(t, done)
-	require.Equal(t, shuffleFixedBucketReadyLimit, sp.readyCount)
-	for range shuffleFixedBucketReadyLimit {
-		output := sp.getFullBatch(0)
-		require.NotNil(t, output)
-		require.Equal(t, sp.producerBatchMaxRows, output.RowCount())
-		require.Same(t, selection, output.Vecs[0].AllocationAccountSelection())
-		sp.discardBatch(output, proc.Mp())
-	}
-	require.Nil(t, sp.getFullBatch(0))
-	require.Zero(t, sp.readyCount)
-}
-
 func TestShufflePoolFixedBucketsHaveIndependentBackpressure(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	defer proc.Free()
@@ -616,16 +454,15 @@ func TestShufflePoolFixedBucketsHaveIndependentBackpressure(t *testing.T) {
 
 	input := testutil.NewBatch(
 		[]types.Type{types.T_int64.ToType()}, false, objectio.BlockMaxRows, proc.Mp())
-	defer input.Clean(proc.Mp())
 
 	// Fill bucket 0 until its writer is backpressured. With the old global
 	// credit pool, this also exhausted the credits needed by every other bucket.
 	var bucket0Waiter <-chan struct{}
 	for attempts := 0; attempts <= sp.readyLimit; attempts++ {
-		sels := make([][]int32, sp.bucketNum)
-		sels[0] = make([]int32, input.RowCount())
+		sels := make([][]int64, sp.bucketNum)
+		sels[0] = make([]int64, input.RowCount())
 		for i := range sels[0] {
-			sels[0][i] = int32(i)
+			sels[0][i] = int64(i)
 		}
 		_, _, waiter, done, err := sp.tryWrite(input, sels, 0, 0, 0, proc)
 		require.NoError(t, err)
@@ -659,6 +496,7 @@ func TestShufflePoolFixedBucketsHaveIndependentBackpressure(t *testing.T) {
 	}
 	require.Zero(t, sp.readyCount)
 	sp.abort(proc.Mp())
+	input.Clean(proc.Mp())
 	require.Equal(t, int64(0), proc.Mp().CurrNB())
 }
 
@@ -730,8 +568,8 @@ func TestShufflePoolRecycleCacheUsesWorkerBound(t *testing.T) {
 	defer proc.Free()
 	sp := NewShufflePool(128, 2, false)
 	for i := range sp.readyLimit + 3 {
-		bat := batch.NewOffHeapWithSize(1)
-		bat.Vecs[0] = vector.NewOffHeapVecWithType(types.T_int64.ToType())
+		bat := batch.NewWithSize(1)
+		bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
 		require.NoError(t, bat.Vecs[0].PreExtend(1, proc.Mp()))
 		bat.ShuffleIDX = int32(i) % sp.maxHolders
 		sp.putBatchToPool(bat, proc.Mp())
@@ -750,8 +588,8 @@ func fillShufflePoolRecycleCache(
 	tb.Helper()
 	pooled := make(map[*batch.Batch]struct{}, sp.readyLimit)
 	for i := range sp.readyLimit {
-		bat := batch.NewOffHeapWithSize(1)
-		bat.Vecs[0] = vector.NewOffHeapVecWithType(types.T_int64.ToType())
+		bat := batch.NewWithSize(1)
+		bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
 		if err := bat.Vecs[0].PreExtend(rows, proc.Mp()); err != nil {
 			tb.Fatal(err)
 		}
@@ -812,8 +650,8 @@ func TestShufflePoolRecycleCacheFollowsProducerAcrossDestinations(t *testing.T) 
 	sp := NewShufflePool(128, 16, false)
 
 	for range shuffleBatchPoolShardSize {
-		bat := batch.NewOffHeapWithSize(1)
-		bat.Vecs[0] = vector.NewOffHeapVecWithType(types.T_int64.ToType())
+		bat := batch.NewWithSize(1)
+		bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
 		require.NoError(t, bat.Vecs[0].PreExtend(1, proc.Mp()))
 		bat.ShuffleIDX = 0
 		sp.putBatchToPool(bat, proc.Mp())
@@ -983,52 +821,19 @@ func BenchmarkShufflePoolProducerTails(b *testing.B) {
 		rowsPerBatch  = 1024
 	)
 	for _, tc := range []struct {
-		name        string
-		sharedLane  bool
-		unaccounted bool
-		sameAccount bool
+		name       string
+		sharedLane bool
 	}{
 		{name: "shared-tail", sharedLane: true},
 		{name: "producer-tails"},
-		{name: "unaccounted-producer-tails", unaccounted: true},
-		{name: "same-account-producer-tails", sameAccount: true},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			mp := mpool.MustNewZero()
 			proc := testutil.NewProcessWithOwnedMPool(b, "", mp)
-			registry, err := mpool.NewAllocationAccountRegistry(
-				producerCount, 1<<20,
-			)
-			if err != nil {
-				b.Fatal(err)
-			}
-			accounts := make([]*mpool.AllocationAccount, producerCount)
+			var err error
 			inputs := make([]*batch.Batch, producerCount)
 			for producer := range inputs {
-				accounts[producer], err = registry.Open(64 << 20)
-				if err != nil {
-					b.Fatal(err)
-				}
-				account := accounts[producer]
-				if tc.sameAccount {
-					account = accounts[0]
-				}
-				selection, selectionErr := vector.NewAllocationAccountSelection(
-					account, 1, 1, 2, 3, 4,
-				)
-				if selectionErr != nil {
-					b.Fatal(selectionErr)
-				}
-				inputs[producer] = batch.NewWithSchema(
-					true,
-					nil,
-					[]types.Type{types.T_int64.ToType()},
-				)
-				if !tc.unaccounted {
-					if err = inputs[producer].SetAllocationAccount(selection); err != nil {
-						b.Fatal(err)
-					}
-				}
+				inputs[producer] = batch.NewWithTypes([]types.Type{types.T_int64.ToType()}, mp)
 				for row := range rowsPerBatch {
 					if err = vector.AppendFixed(
 						inputs[producer].Vecs[0], int64(row), false, mp,
@@ -1039,10 +844,10 @@ func BenchmarkShufflePoolProducerTails(b *testing.B) {
 				inputs[producer].SetRowCount(rowsPerBatch)
 			}
 
-			sels := make([][]int32, bucketCount)
+			sels := make([][]int64, bucketCount)
 			for row := range rowsPerBatch {
 				bucket := row % bucketCount
-				sels[bucket] = append(sels[bucket], int32(row))
+				sels[bucket] = append(sels[bucket], int64(row))
 			}
 			sp := NewShufflePool(bucketCount, producerCount, false)
 
@@ -1078,14 +883,6 @@ func BenchmarkShufflePoolProducerTails(b *testing.B) {
 			for _, input := range inputs {
 				input.Clean(mp)
 			}
-			for _, account := range accounts {
-				if used := account.Seal().Used; used != 0 {
-					b.Fatalf("account retained %d bytes", used)
-				}
-				if _, err = registry.Finalize(account); err != nil {
-					b.Fatal(err)
-				}
-			}
 			proc.Free()
 			if current := mp.CurrNB(); current != 0 {
 				b.Fatalf("mpool retained %d bytes", current)
@@ -1110,8 +907,8 @@ func benchmarkShufflePoolTryWrite(
 	input := testutil.NewBatch(
 		[]types.Type{types.T_int64.ToType()}, false, 1, proc.Mp())
 	defer input.Clean(proc.Mp())
-	sels := make([][]int32, bucketNum)
-	oneRow := []int32{0}
+	sels := make([][]int64, bucketNum)
+	oneRow := []int64{0}
 	previousBucket := int32(-1)
 
 	b.ReportAllocs()
@@ -1157,10 +954,10 @@ func benchmarkShufflePoolTryWriteParallel(b *testing.B) {
 	input := testutil.NewBatch(
 		[]types.Type{types.T_int64.ToType()}, false, 1, proc.Mp())
 	defer input.Clean(proc.Mp())
-	selsByWorker := make([][][]int32, workers)
+	selsByWorker := make([][][]int64, workers)
 	for worker := range workers {
-		selsByWorker[worker] = make([][]int32, sp.bucketNum)
-		selsByWorker[worker][worker] = []int32{0}
+		selsByWorker[worker] = make([][]int64, sp.bucketNum)
+		selsByWorker[worker][worker] = []int64{0}
 	}
 
 	b.ReportAllocs()
@@ -1214,8 +1011,8 @@ func TestShufflePoolPeakIsReportedByExactlyOneHolder(t *testing.T) {
 		require.NoError(t, arg.Prepare(proc))
 	}
 
-	buf := batch.NewOffHeapWithSize(1)
-	buf.Vecs[0] = vector.NewOffHeapVecWithType(types.T_int64.ToType())
+	buf := batch.NewWithSize(1)
+	buf.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
 	require.NoError(t, buf.Vecs[0].PreExtend(128, proc.Mp()))
 	sp.putBatchToPool(buf, proc.Mp())
 
@@ -1234,8 +1031,8 @@ func TestShufflePoolMemoryAccountingAcrossShards(t *testing.T) {
 	batches := make([]*batch.Batch, 64)
 	var expected int64
 	for i := range batches {
-		batches[i] = batch.NewOffHeapWithSize(1)
-		batches[i].Vecs[0] = vector.NewOffHeapVecWithType(types.T_int64.ToType())
+		batches[i] = batch.NewWithSize(1)
+		batches[i].Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
 		require.NoError(t, batches[i].Vecs[0].PreExtend(128+i, proc.Mp()))
 		batches[i].ShuffleIDX = int32(i)
 		expected += int64(batches[i].Allocated())
@@ -1265,24 +1062,26 @@ func TestShufflePoolRetainsOwnershipWhenBatchSetWriteFails(t *testing.T) {
 		check func(*testing.T, *ShufflePool)
 	}{
 		{
-			name: "extend returns unconsumed reuse buffer to pool",
+			// A reuse buffer the batch set takes is the set's from then on,
+			// whether or not the copy into it succeeds.
+			name: "whole batch transfers consumed reuse buffer to batch set",
 			write: func(sp *ShufflePool, input *batch.Batch, proc *process.Process) error {
 				_, err := writeBatchToBucketForTest(sp, input, proc, 0)
 				return err
 			},
 			check: func(t *testing.T, sp *ShufflePool) {
-				require.Equal(t, 1, sp.batchPoolLength())
-				require.Zero(t, sp.batchSets[0][0].Length())
+				require.Zero(t, sp.batchPoolLength())
+				require.Equal(t, 1, sp.batchSets[0][0].Length())
 			},
 		},
 		{
 			name: "union transfers consumed reuse buffer to batch set",
 			write: func(sp *ShufflePool, input *batch.Batch, proc *process.Process) error {
-				sels := make([]int32, 512)
+				sels := make([]int64, 512)
 				for i := range sels {
-					sels[i] = int32(i * 2)
+					sels[i] = int64(i * 2)
 				}
-				_, err := writeSelectionsForTest(sp, input, [][]int32{sels}, proc)
+				_, err := writeSelectionsForTest(sp, input, [][]int64{sels}, proc)
 				return err
 			},
 			check: func(t *testing.T, sp *ShufflePool) {
@@ -1316,8 +1115,8 @@ func TestShufflePoolRetainsOwnershipWhenBatchSetWriteFails(t *testing.T) {
 				mpool.DeleteMPool(mp)
 			}()
 
-			reuseBuf := batch.NewOffHeapWithSize(1)
-			reuseBuf.Vecs[0] = vector.NewOffHeapVecWithType(types.T_int64.ToType())
+			reuseBuf := batch.NewWithSize(1)
+			reuseBuf.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
 			sp.putBatchToPool(reuseBuf, mp)
 			input = batch.NewWithSize(1)
 			input.Vecs[0] = testutil.NewInt64Vector(1024, types.T_int64.ToType(), mp, false, nil, nil)

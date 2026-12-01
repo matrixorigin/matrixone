@@ -47,7 +47,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
-	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -543,20 +542,14 @@ func TestResetDiagnosticsForStatementLifecycle(t *testing.T) {
 	require.Equal(t, uint16(1001), ses.diagnosticsSnapshot().codes[0])
 }
 
-func TestStmtClosePreservesDiagnostics(t *testing.T) {
+func TestSQLDeallocateStartsNewDiagnostics(t *testing.T) {
 	ses := &Session{errInfo: &errInfo{maxCnt: MoDefaultErrorCount}}
 	execCtx := &ExecCtx{}
 	input := &UserInput{}
 	ses.appendWarningDiagnostic(1259, "ZLIB: Input data corrupted")
 	ses.appendErrorDiagnostic(1000, "previous error")
 	ses.AppendWarningCount(3) // Totals may exceed the retained diagnostic records.
-	want := ses.diagnosticsSnapshot()
 
-	ses.SetCmd(COM_STMT_CLOSE)
-	resetDiagnosticsForStatement(ses, execCtx, input, &tree.Deallocate{})
-	require.Equal(t, want, ses.diagnosticsSnapshot())
-
-	// An explicit SQL DEALLOCATE is still a new client statement.
 	ses.SetCmd(COM_QUERY)
 	resetDiagnosticsForStatement(ses, execCtx, input, &tree.Deallocate{})
 	require.Zero(t, ses.diagnosticsSnapshot().length())
@@ -3852,9 +3845,9 @@ func Test_getDataFromPipeline(t *testing.T) {
 
 		batchCase2 := func() *batch.Batch {
 			bat := genBatch()
-			for i := 0; i < len(bat.Attrs); i++ {
+			for i := 0; i < len(bat.Vecs); i++ {
 				for j := 0; j < bat.Vecs[0].Length(); j++ {
-					nulls.Add(bat.Vecs[i].GetNulls(), uint64(j))
+					bat.Vecs[i].GetNulls().Add(uint64(j))
 				}
 			}
 			return bat
@@ -3926,9 +3919,9 @@ func Test_getDataFromPipeline(t *testing.T) {
 		batchCase2 := func() *batch.Batch {
 			bat := genBatch()
 
-			for i := 0; i < len(bat.Attrs); i++ {
+			for i := 0; i < len(bat.Vecs); i++ {
 				for j := 0; j < 1; j++ {
-					nulls.Add(bat.Vecs[i].GetNulls(), uint64(j))
+					bat.Vecs[i].GetNulls().Add(uint64(j))
 				}
 			}
 			return bat
@@ -3938,7 +3931,7 @@ func Test_getDataFromPipeline(t *testing.T) {
 		err = getDataFromPipeline(ses, ec, batchCase2, nil)
 		convey.So(err, convey.ShouldBeNil)
 
-		batchCase2.Vecs = append(batchCase2.Vecs, vector.NewVec(types.T_any.ToType()))
+		batchCase2.Vecs = append(batchCase2.Vecs, vector.NewVec(types.T_any.ToType(), mp))
 		err = getDataFromPipeline(ses, ec, batchCase2, nil)
 		convey.So(err, convey.ShouldNotBeNil)
 
@@ -4014,11 +4007,11 @@ func Test_typeconvert(t *testing.T) {
 }
 
 func allocTestBatch(mp *mpool.MPool, attrName []string, tt []types.Type, batchSize int) *batch.Batch {
-	batchData := batch.New(attrName)
+	batchData := batch.NewWithSize(len(attrName))
 
 	//alloc space for vector
 	for i := 0; i < len(attrName); i++ {
-		vec := vector.NewVec(tt[i])
+		vec := vector.NewVec(tt[i], mp)
 		if err := vec.PreExtend(batchSize, mp); err != nil {
 			panic(err)
 		}
@@ -4479,6 +4472,32 @@ func TestGetComputationWrapperUsesRequestRewriteSnapshot(t *testing.T) {
 	// or the planner misses the role rule (issue #29161).
 	require.Len(t, selectStmt.RewriteOption.Rewrites["dst.t"], 1)
 	require.NotContains(t, selectStmt.RewriteOption.Rewrites, "src.t")
+}
+
+func TestComStmtPrepareRejectsFlushPrivileges(t *testing.T) {
+	stubEmptyRewriteRuleCache(t)
+	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
+	ctrl := gomock.NewController(t)
+	ses := newTestSession(t, ctrl)
+	defer ses.Close()
+	ses.txnHandler = &TxnHandler{}
+
+	execCtx := newTestExecCtx(ctx, ctrl)
+	execCtx.ses = ses
+	resp, err := ExecRequest(ses, execCtx, &Request{
+		cmd:  COM_STMT_PREPARE,
+		data: []byte("flush privileges"),
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.Equal(t, ErrorResponse, resp.category)
+	require.Equal(t, int(COM_STMT_PREPARE), resp.cmd)
+	require.True(t, moerr.IsMoErrCode(resp.GetData().(error), moerr.ErrParseError),
+		"the COM_STMT_PREPARE rejection must come from the prepareable-statement parser: %v", resp.GetData())
+
+	prepared, err := ses.GetPrepareStmt(ctx, getPrepareStmtName(ses.GetLastStmtId()))
+	require.Error(t, err)
+	require.Nil(t, prepared)
 }
 
 func TestExecRequestStmtPreparePreservesMandatoryRewritePolicy(t *testing.T) {
@@ -6124,7 +6143,7 @@ func Test_doResetClearsPreparedBinaryState(t *testing.T) {
 		prepareStmts: make(map[string]*PrepareStmt),
 	}
 	proc := testutil.NewProc(t)
-	params := vector.NewVec(types.T_text.ToType())
+	params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 	require.NoError(t, vector.AppendBytes(params, []byte("long-data"), false, proc.Mp()))
 	params.GetNulls().Set(0)
 
@@ -6133,13 +6152,14 @@ func Test_doResetClearsPreparedBinaryState(t *testing.T) {
 		Name:                stmtName,
 		proc:                proc,
 		params:              params,
+		paramsMP:            proc.Mp(),
 		getFromSendLongData: map[int]struct{}{0: {}},
 	}
 	defer prepareStmt.Close()
 	ses.prepareStmts[stmtName] = prepareStmt
 
 	require.NoError(t, doReset(ctx, ses, tree.NewReset(tree.Identifier(stmtName))))
-	require.Nil(t, prepareStmt.params)
+	require.Nil(t, prepareStmt.params, "an explicit reset returns the parameter storage")
 	require.Empty(t, prepareStmt.getFromSendLongData)
 }
 
@@ -6187,15 +6207,18 @@ func Test_ExecRequestPrepareCommandMissingStmt(t *testing.T) {
 	}
 }
 
-func TestExecRequestStmtCloseSuppressesDeallocateError(t *testing.T) {
+func TestExecRequestStmtClosePreservesActiveTransaction(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
 	ctrl := gomock.NewController(t)
 	ses := newTestSession(t, ctrl)
 	t.Cleanup(ses.Close)
 	ec := newTestExecCtx(ctx, ctrl)
 	ec.ses = ses
-	// Keep this session in an active transaction so the close command reaches
-	// deallocation planning without creating a transaction client.
+	require.NoError(t, ses.SetSessionSysVar(ctx, "mo_rollback_txn_on_error", int64(1)))
+	ses.txnHandler.SetOptionBits(OPTION_BEGIN)
+	ses.txnHandler.SetServerStatus(SERVER_STATUS_IN_TRANS)
+
+	// A CLOSE must only release the handle, even if SQL planning would fail.
 	txnOp := mock_frontend.NewMockTxnOperator(ctrl)
 	txnOp.EXPECT().GetWorkspace().Return(newTestWorkspace()).AnyTimes()
 	txnOp.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
@@ -6211,9 +6234,21 @@ func TestExecRequestStmtCloseSuppressesDeallocateError(t *testing.T) {
 	ses.txnHandler.storage = storage
 	stmtID := uint32(123)
 	stmtName := getPrepareStmtName(stmtID)
-	stmt := &PrepareStmt{Name: stmtName}
+	stmt := &PrepareStmt{
+		Name: stmtName,
+		cursor: &preparedStmtCursor{
+			owner: ses,
+			bytes: 1,
+		},
+	}
+	ses.preparedCursorBytes.Store(1)
+	stmt.invalidateRewritePolicy()
 	require.NoError(t, ses.SetPrepareStmt(ctx, stmtName, stmt))
 	setRowCount(ses, ses.GetProc(), 7)
+	ses.appendWarningDiagnostic(1259, "previous warning")
+	ses.appendErrorDiagnostic(1000, "previous error")
+	ses.AppendWarningCount(3)
+	diagnostics := ses.diagnosticsSnapshot()
 
 	oldBuild := buildPlanWithAuthorization
 	t.Cleanup(func() { buildPlanWithAuthorization = oldBuild })
@@ -6230,8 +6265,15 @@ func TestExecRequestStmtCloseSuppressesDeallocateError(t *testing.T) {
 	binary.LittleEndian.PutUint32(data, stmtID)
 	resp, err := ExecRequest(ses, ec, &Request{cmd: COM_STMT_CLOSE, data: data})
 	require.NoError(t, err)
-	require.True(t, deallocateCalled)
 	require.Nil(t, resp)
+	require.Same(t, txnOp, ses.GetTxnHandler().GetTxn(), "CLOSE must preserve the active transaction")
+	require.NotZero(t, ses.GetTxnHandler().GetServerStatus()&SERVER_STATUS_IN_TRANS)
+	require.False(t, deallocateCalled)
+	_, err = ses.getPrepareStmtAllowInvalidated(ctx, stmtName)
+	require.Error(t, err, "CLOSE must remove an invalidated handle")
+	require.Nil(t, stmt.cursor)
+	require.Zero(t, ses.preparedCursorBytes.Load())
+	require.Equal(t, diagnostics, ses.diagnosticsSnapshot())
 	require.Equal(t, int64(7), ses.GetLastAffectedRows())
 	require.Equal(t, int64(7), ses.GetProc().GetAffectedRows())
 }
@@ -6254,7 +6296,7 @@ func Test_ExecRequestStmtExecuteErrorClearsPreparedBinaryState(t *testing.T) {
 	require.NoError(t, err)
 
 	proc := ses.GetProc()
-	params := vector.NewVec(types.T_text.ToType())
+	params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 	require.NoError(t, vector.AppendBytes(params, []byte("leftover"), false, proc.Mp()))
 	require.NoError(t, vector.AppendBytes(params, []byte("leftover"), false, proc.Mp()))
 	params.GetNulls().Set(1)
@@ -6265,6 +6307,7 @@ func Test_ExecRequestStmtExecuteErrorClearsPreparedBinaryState(t *testing.T) {
 		PrepareStmt:         stmts[0],
 		proc:                proc,
 		params:              params,
+		paramsMP:            proc.Mp(),
 		getFromSendLongData: map[int]struct{}{0: {}},
 	}
 	defer prepareStmt.Close()
@@ -6283,7 +6326,11 @@ func Test_ExecRequestStmtExecuteErrorClearsPreparedBinaryState(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, resp)
 	require.Equal(t, ErrorResponse, resp.category)
-	require.Nil(t, prepareStmt.params)
+	// The statement keeps its parameter storage for the next execution, but
+	// no values, and no process still reads it.
+	require.Same(t, params, prepareStmt.params)
+	require.Zero(t, prepareStmt.params.Length())
+	require.Nil(t, proc.GetPrepareParams())
 	require.Empty(t, prepareStmt.getFromSendLongData)
 	require.Zero(t, ses.diagnosticsSnapshot().length())
 }
@@ -6554,7 +6601,7 @@ func TestPreparedCursorLimitHonorsExplicitZero(t *testing.T) {
 func TestEstimatePreparedCursorBatchBytesIncludesArrayDisplay(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
-	vec := vector.NewVec(types.T_array_uint8.ToType())
+	vec := vector.NewVec(types.T_array_uint8.ToType(), mp)
 	values := make([]uint8, types.MaxArrayDimension)
 	for i := range values {
 		values[i] = 255
@@ -6610,7 +6657,7 @@ func TestEstimatePreparedCursorMaterializedBytesArrayAndDecimalFamilies(t *testi
 			case "int8":
 				oid = types.T_array_int8
 			}
-			vec := vector.NewVec(oid.ToType())
+			vec := vector.NewVec(oid.ToType(), mp)
 			require.NoError(t, tc.make(vec))
 			bat := batch.NewWithSize(1)
 			bat.Vecs[0] = vec
@@ -6631,7 +6678,7 @@ func TestEstimatePreparedCursorMaterializedBytesArrayAndDecimalFamilies(t *testi
 		{name: "decimal128", typ: types.New(types.T_decimal128, 38, 4), text: "1234.5678"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			vec := vector.NewVec(tc.typ)
+			vec := vector.NewVec(tc.typ, mp)
 			switch tc.typ.Oid {
 			case types.T_decimal64:
 				value, err := types.ParseDecimal64(tc.text, tc.typ.Width, tc.typ.Scale)
@@ -6661,7 +6708,7 @@ func TestPreparedCursorDecimal256MaterializationBoundAndRollback(t *testing.T) {
 	typ := types.New(types.T_decimal256, 65, 0)
 	value, err := types.ParseDecimal256(strings.Repeat("9", 65), typ.Width, typ.Scale)
 	require.NoError(t, err)
-	vec := vector.NewVec(typ)
+	vec := vector.NewVec(typ, mp)
 	require.NoError(t, vector.AppendFixed(vec, value, false, mp))
 	bat := batch.NewWithSize(1)
 	bat.Vecs[0] = vec
@@ -6713,7 +6760,7 @@ func TestPreparedCursorGeometryMaterializationBoundAndRollback(t *testing.T) {
 		{name: "geometry32", typ: types.T_geometry32, payload: line32},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			vec := vector.NewVec(tc.typ.ToType())
+			vec := vector.NewVec(tc.typ.ToType(), mp)
 			require.NoError(t, vector.AppendBytes(vec, tc.payload, false, mp))
 			bat := batch.NewWithSize(1)
 			bat.Vecs[0] = vec
@@ -8785,9 +8832,9 @@ func TestBuildPlanForCompileRetryReappliesPreparedRuntimeSpecialization(t *testi
 			EnableNumericPrefix: true,
 		},
 		plan.ParamValue{
-			Value:               "9007199254740992.0000000000",
-			IsBinaryProtocol:    true,
-			PrepareParamKind:    vector.PrepareParamDecimal,
+			Value:            "9007199254740992.0000000000",
+			IsBinaryProtocol: true,
+			RuntimeType:      types.New(types.T_decimal128, 38, 10), HasRuntimeType: true,
 			EnableNumericPrefix: true,
 		},
 	})
@@ -8819,7 +8866,7 @@ func TestBuildPlanForCompileRetryReprovesPreparedJoin(t *testing.T) {
 	compilerCtx := plan.NewMockCompilerContext(true, newPlanTestProcess(t))
 	compilerCtx.SetContext(ctx)
 	proc := compilerCtx.GetProcess()
-	params := vector.NewVec(types.T_text.ToType())
+	params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 	defer func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) }()
 	require.NoError(t, vector.AppendBytes(params, []byte("01:00:00"), false, proc.Mp()))
 	require.NoError(t, vector.AppendBytes(params, []byte("1"), false, proc.Mp()))
@@ -10197,7 +10244,7 @@ func Test_getSqlType(t *testing.T) {
 			{name: "internal input", tenant: &TenantInfo{User: "dump"}, internal: true},
 			{name: "absent tenant"},
 			{name: "internal account", tenant: &TenantInfo{Tenant: "sys", User: "internal"}},
-			{name: "special user", tenant: &TenantInfo{User: specialUser}},
+			{name: "special user", tenant: &TenantInfo{Tenant: "sys", TenantID: sysAccountID, UserID: ^uint32(0), User: specialUser}},
 			{name: "field list", tenant: &TenantInfo{User: "dump"}, sql: cmdFieldListSql},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -10261,7 +10308,7 @@ func Test_getSqlType(t *testing.T) {
 
 		user := "special_user"
 		tenant := &TenantInfo{
-			User: user,
+			Tenant: "sys", TenantID: sysAccountID, UserID: ^uint32(0), User: user,
 		}
 		ses.SetTenantInfo(tenant)
 		SetSpecialUser(user, nil)
@@ -10338,7 +10385,7 @@ func TestProcessLoadLocal(t *testing.T) {
 			}
 		}(buffer)
 		ec := newTestExecCtx(context.Background(), ctrl)
-		err = processLoadLocal(ec.reqCtx, ses, ec, param, writer, proc.GetLoadLocalReader())
+		err = processLoadLocal(ec.reqCtx, ses, ec, param, writer)
 		convey.So(err, convey.ShouldBeNil)
 		convey.So(buffer[:10], convey.ShouldResemble, []byte("helloworld"))
 		convey.So(buffer[10:], convey.ShouldResemble, make([]byte, 4096-10))
@@ -10527,7 +10574,7 @@ func TestProcessLoadLocalCheckLockTableBindsErrorBeforeRead(t *testing.T) {
 		proc.Ctx = ctx
 		ec.proc = proc
 
-		err = processLoadLocal(ec.reqCtx, ses, ec, param, writer, proc.GetLoadLocalReader())
+		err = processLoadLocal(ec.reqCtx, ses, ec, param, writer)
 		convey.So(err, convey.ShouldEqual, expected)
 		convey.So(op.checkLockTableChecks, convey.ShouldEqual, 1)
 	})
@@ -10587,7 +10634,7 @@ func TestProcessLoadLocalCheckLockTableBindsErrorInLoop(t *testing.T) {
 		proc.Ctx = ctx
 		ec.proc = proc
 
-		err = processLoadLocal(ec.reqCtx, ses, ec, param, writer, proc.GetLoadLocalReader())
+		err = processLoadLocal(ec.reqCtx, ses, ec, param, writer)
 		convey.So(err, convey.ShouldEqual, expected)
 		convey.So(op.checkLockTableChecks, convey.ShouldEqual, 2)
 		convey.So(buffer[:5], convey.ShouldResemble, []byte("hello"))
@@ -10664,7 +10711,7 @@ func TestProcessLoadLocal_NetworkTimeout(t *testing.T) {
 		}()
 
 		ec := newTestExecCtx(context.Background(), ctrl)
-		err = processLoadLocal(ec.reqCtx, ses, ec, param, writer, proc.GetLoadLocalReader())
+		err = processLoadLocal(ec.reqCtx, ses, ec, param, writer)
 
 		// Should return error containing "network read timeout"
 		convey.So(err, convey.ShouldNotBeNil)
@@ -11844,7 +11891,9 @@ func Test_ExecRequestStmtExecuteErrorClearsPreparedParamState(t *testing.T) {
 	resp, err := ExecRequest(ses, execCtx, &Request{cmd: COM_STMT_EXECUTE, data: payload})
 	require.NoError(t, err)
 	require.NotNil(t, resp)
-	require.Nil(t, prepareStmt.params)
+	require.True(t, prepareStmt.params == nil || prepareStmt.params.Length() == 0,
+		"a failed execute leaves no parameter values")
+	require.NotSame(t, prepareStmt.params, ses.GetProc().GetPrepareParams())
 	require.Empty(t, prepareStmt.getFromSendLongData)
 }
 
@@ -13178,7 +13227,8 @@ func TestRecordStatementUTF8(t *testing.T) {
 						if tc.params != nil {
 							proc := testutil.NewProc(t)
 							prepared.proc = proc
-							prepared.params = vector.NewVec(types.T_text.ToType())
+							prepared.params = vector.NewVec(types.T_text.ToType(), proc.Mp())
+							prepared.paramsMP = proc.Mp()
 							defer prepared.Close()
 							for i, value := range tc.params {
 								require.NoError(t, vector.AppendBytes(prepared.params, []byte(value), i == tc.nullIndex, proc.Mp()))
@@ -13309,8 +13359,8 @@ func TestPreparedCTASCompileRetryPreservesNamesAndParameters(t *testing.T) {
 	defer stmt.Free()
 	compiler := plan.NewMockCompilerContext(true, newPlanTestProcess(t))
 	compiler.SetContext(ctx)
-	params := vector.NewVec(types.T_text.ToType())
 	proc := compiler.GetProcess()
+	params := vector.NewVec(types.T_text.ToType(), proc.Mp())
 	defer func() { proc.SetPrepareParams(nil); params.Free(proc.Mp()) }()
 	require.NoError(t, vector.AppendBytes(params, []byte("2"), false, proc.Mp()))
 	proc.SetPrepareParams(params)
@@ -13380,4 +13430,44 @@ func TestTemporalCacheCancelledAfterDependencyCheckKeepsGeneration(t *testing.T)
 	require.True(t, ses.isCached(input.getHash()), "stale rebuilding starts by removing this entry, before parsing")
 	require.Same(t, cached, cw.Plan())
 	require.Same(t, originalAST, cw.GetAst())
+}
+
+// The WHERE condition of SHOW VARIABLES and SHOW COLLATION is a SQL
+// predicate: an untyped NULL or a false number selects no rows, a true
+// number selects every row, as in a query's WHERE.
+func TestShowWhereConditionIsPredicate(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	ctx := defines.AttachAccountId(context.Background(), sysAccountID)
+	ses := newSes(nil, ctrl)
+	ec := newTestExecCtx(ctx, ctrl)
+	ec.proc = ses.proc
+
+	rows := func(sql string) uint64 {
+		stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 1)
+		require.NoError(t, err, sql)
+		ses.SetMysqlResultSet(&MysqlResultSet{})
+		switch st := stmt.(type) {
+		case *tree.ShowVariables:
+			require.NoError(t, doShowVariables(ses, ec, st), sql)
+		case *tree.ShowCollation:
+			require.NoError(t, handleShowCollation(ses, ec, st), sql)
+		default:
+			t.Fatalf("%s: unexpected statement %T", sql, stmt)
+		}
+		return ses.GetMysqlResultSet().GetRowCount()
+	}
+	for _, show := range []string{"show variables", "show collation"} {
+		all := rows(show)
+		require.Positive(t, all, show)
+		for _, cond := range []string{"null", "0", "0.0", "null and 1"} {
+			require.Zero(t, rows(show+" where "+cond), "%s where %s", show, cond)
+		}
+		for _, cond := range []string{"1", "2.5", "true", "null or 1"} {
+			require.Equal(t, all, rows(show+" where "+cond), "%s where %s", show, cond)
+		}
+	}
+	require.Equal(t, uint64(1), rows("show variables where variable_name = 'interactive_timeout'"))
+	require.Equal(t, uint64(1), rows("show collation where collation = 'utf8mb4_bin'"))
 }

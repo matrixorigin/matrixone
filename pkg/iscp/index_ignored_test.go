@@ -65,7 +65,7 @@ func captureIgnoredSql(t *testing.T) (*[]string, *int64) {
 			return executor.Result{}, nil
 		}
 		bat := batch.NewWithSize(1)
-		bat.Vecs[0] = vector.NewVec(types.T_int64.ToType())
+		bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
 		require.NoError(t, vector.AppendFixed(bat.Vecs[0], count, false, mp))
 		bat.SetRowCount(1)
 		return executor.Result{Mp: mp, Batches: []*batch.Batch{bat}}, nil
@@ -183,7 +183,7 @@ func TestIgnoredRowsLoadIsBounded(t *testing.T) {
 	ExecWithResult = func(_ context.Context, sql string, _ string, _ client.TxnOperator, _ ...executor.StatementOption) (executor.Result, error) {
 		sqls = append(sqls, sql)
 		bat := batch.NewWithSize(1)
-		bat.Vecs[0] = vector.NewVec(types.T_int64.ToType())
+		bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
 		for i := 0; i < rows; i++ {
 			require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(1), false, mp))
 		}
@@ -351,9 +351,9 @@ func TestIgnoredRowsPkString(t *testing.T) {
 	g := &ignoredRows{serial: true}
 	require.Equal(t, vectorindex.SerialPkString(p.GetBuf()), g.pkString(p.GetBuf()))
 	require.Equal(t, vectorindex.SerialPkString(p.GetBuf()), g.pkString(string(p.GetBuf())))
-	require.Equal(t, "7", (&ignoredRows{}).pkString(int64(7)))
-	require.Equal(t, "b", (&ignoredRows{pkEnum: "a,b"}).pkString(types.Enum(2)), "users read the member")
-	require.Equal(t, "3", (&ignoredRows{pkEnum: "a,b"}).pkString(types.Enum(3)), "no such member")
+	require.Equal(t, "7", (&ignoredRows{pkType: &types.Type{Oid: types.T_int64}}).pkString(int64(7)))
+	require.Equal(t, "b", (&ignoredRows{pkEnum: "a,b", pkType: &types.Type{Oid: types.T_enum}}).pkString(types.Enum(2)), "users read the member")
+	require.Equal(t, "3", (&ignoredRows{pkEnum: "a,b", pkType: &types.Type{Oid: types.T_enum}}).pkString(types.Enum(3)), "no such member")
 	lit, err := (&ignoredRows{pkEnum: "a,b"}).pkLiteral(context.Background(), types.Enum(0))
 	require.NoError(t, err)
 	require.Equal(t, "SERIAL_EXTRACT(X'503d14', 0 AS ENUM('a','b'))", lit, "a key that names no member")

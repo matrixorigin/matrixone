@@ -27,7 +27,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 // used to scan data with columns: [table object attrs, `phy_addr`]
@@ -35,12 +34,8 @@ var DataScan_TableIDAtrrs = append(TableObjectsAttrs, objectio.PhysicalAddr_Attr
 var DataScan_TableIDTypes = append(TableObjectsTypes, objectio.RowidType)
 var DataScan_TableIDSeqnums = append(TableObjectsSeqnums, objectio.SEQNUM_ROWID)
 
-func MakeDataScanTableIDBatch() *batch.Batch {
-	return batch.NewWithSchema(
-		true,
-		DataScan_TableIDAtrrs,
-		DataScan_TableIDTypes,
-	)
+func MakeDataScanTableIDBatch(mp *mpool.MPool) *batch.Batch {
+	return batch.NewWithTypes(DataScan_TableIDTypes, mp)
 }
 
 var DataScan_ObjectEntryAttrs = []string{
@@ -90,7 +85,7 @@ type ObjectIter struct {
 		blockIdx uint16
 		offset   uint32
 	}
-	data    containers.Vectors
+	data    batch.Batch
 	release func()
 
 	mp *mpool.MPool
@@ -108,7 +103,7 @@ func NewObjectIter(
 	iter.index.rangeIdx = -1
 	iter.mp = mp
 	iter.fs = fs
-	iter.data = containers.NewVectors(len(DataScan_ObjectEntryAttrs))
+	iter.data.InitVectors(len(DataScan_ObjectEntryAttrs))
 	return
 }
 
@@ -164,7 +159,7 @@ func (iter *ObjectIter) Next() (bool, error) {
 			iter.release()
 			iter.release = nil
 		}
-		iter.data.Free(iter.mp)
+		iter.data.FreeColumns(iter.mp)
 		var err error
 		loc := iter.ranges[iter.index.rangeIdx].ObjectStats.ObjectLocation().Clone()
 		loc.SetID(iter.index.blockIdx)
@@ -174,7 +169,7 @@ func (iter *ObjectIter) Next() (bool, error) {
 			DataScan_ObjectEntryTypes,
 			iter.fs,
 			loc,
-			iter.data,
+			&iter.data,
 			iter.mp,
 			0,
 		); err != nil {
@@ -196,12 +191,12 @@ func (iter *ObjectIter) Next() (bool, error) {
 
 func (iter *ObjectIter) Entry() (ret objectio.ObjectEntry) {
 	ret.CreateTime = vector.GetFixedAtNoTypeCheck[types.TS](
-		&iter.data[2], int(iter.index.offset),
+		iter.data.Vecs[2], int(iter.index.offset),
 	)
 	ret.DeleteTime = vector.GetFixedAtNoTypeCheck[types.TS](
-		&iter.data[3], int(iter.index.offset),
+		iter.data.Vecs[3], int(iter.index.offset),
 	)
-	ret.ObjectStats.UnMarshal(iter.data[1].GetBytesAt(int(iter.index.offset)))
+	ret.ObjectStats.UnMarshal(iter.data.Vecs[1].GetBytesAt(int(iter.index.offset)))
 	return
 }
 
@@ -211,7 +206,7 @@ func (iter *ObjectIter) Reset() {
 	iter.index.rangeIdx = -1
 	iter.index.blockIdx = 0
 	iter.index.offset = 0
-	iter.data.Free(iter.mp)
+	iter.data.FreeColumns(iter.mp)
 	if iter.release != nil {
 		iter.release()
 		iter.release = nil

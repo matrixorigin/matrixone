@@ -1053,7 +1053,6 @@ func TestKeepBindFailedWillRemoveAllLocalLockTable(t *testing.T) {
 				1,
 				newLocalLockTable(
 					pb.LockTable{ServiceID: "s1"},
-					nil,
 					events,
 					runtime.DefaultRuntime().Clock(),
 					nil,
@@ -1065,7 +1064,6 @@ func TestKeepBindFailedWillRemoveAllLocalLockTable(t *testing.T) {
 				2,
 				newLocalLockTable(
 					pb.LockTable{ServiceID: "s1"},
-					nil,
 					events,
 					runtime.DefaultRuntime().Clock(),
 					nil,

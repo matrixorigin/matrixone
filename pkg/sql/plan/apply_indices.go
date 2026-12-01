@@ -1295,16 +1295,14 @@ const (
 )
 
 type forceIndexRequirement struct {
-	scope      forceIndexScope
-	columns    []*plan.Expr
-	orderFlag  plan.OrderBySpec_OrderByFlag
-	limit      *plan.Expr
-	canPushLim bool
-	block      *BindContext
+	scope     forceIndexScope
+	columns   []*plan.Expr
+	orderFlag plan.OrderBySpec_OrderByFlag
+	block     *BindContext
 }
 
-func (builder *QueryBuilder) applyForceIndexHints(nodeID int32, requirements []forceIndexRequirement, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr) (int32, error) {
-	return builder.applyForceIndexHintsWithMemo(nodeID, requirements, colRefCnt, idxColMap, make(map[forceIndexMemoKey]int32))
+func (builder *QueryBuilder) applyScanOrderingAndHints(nodeID int32, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr) (int32, error) {
+	return builder.applyScanOrderingAndHintsWithMemo(nodeID, nil, colRefCnt, idxColMap, make(map[forceIndexMemoKey]int32), builder.singleConsumerCheck(nodeID))
 }
 
 type forceIndexMemoKey struct {
@@ -1315,10 +1313,7 @@ type forceIndexMemoKey struct {
 func forceIndexRequirementKey(requirements []forceIndexRequirement) string {
 	var key strings.Builder
 	for _, requirement := range requirements {
-		fmt.Fprintf(&key, "%d:%p:%d:%t:", requirement.scope, requirement.block, requirement.orderFlag, requirement.canPushLim)
-		if requirement.limit != nil {
-			fmt.Fprintf(&key, "limit=%s:", requirement.limit.String())
-		}
+		fmt.Fprintf(&key, "%d:%p:%d:", requirement.scope, requirement.block, requirement.orderFlag)
 		for _, expr := range requirement.columns {
 			if col := expr.GetCol(); col != nil {
 				fmt.Fprintf(&key, "%d/%d,", col.RelPos, col.ColPos)
@@ -1331,7 +1326,7 @@ func forceIndexRequirementKey(requirements []forceIndexRequirement) string {
 	return key.String()
 }
 
-func (builder *QueryBuilder) applyForceIndexHintsWithMemo(nodeID int32, requirements []forceIndexRequirement, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr, memo map[forceIndexMemoKey]int32) (int32, error) {
+func (builder *QueryBuilder) applyScanOrderingAndHintsWithMemo(nodeID int32, requirements []forceIndexRequirement, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr, memo map[forceIndexMemoKey]int32, singleConsumer func(int32) bool) (int32, error) {
 	node := builder.qry.Nodes[nodeID]
 	if node == nil {
 		return nodeID, nil
@@ -1341,7 +1336,7 @@ func (builder *QueryBuilder) applyForceIndexHintsWithMemo(nodeID int32, requirem
 	localRequirements := requirements
 	switch node.NodeType {
 	case plan.Node_SORT:
-		if len(node.OrderBy) > 0 {
+		if len(builder.indexHintsByScan) != 0 && len(node.OrderBy) > 0 {
 			columns := make([]*plan.Expr, len(node.OrderBy))
 			flag := node.OrderBy[0].Flag
 			sameDirection := true
@@ -1352,12 +1347,12 @@ func (builder *QueryBuilder) applyForceIndexHintsWithMemo(nodeID int32, requirem
 			if sameDirection {
 				localRequirements = append(slices.Clone(requirements), forceIndexRequirement{
 					scope: forceIndexForOrder, columns: columns, orderFlag: flag,
-					limit: node.Limit, canPushLim: node.Offset == nil && node.RankOption == nil, block: nodeBlock,
+					block: nodeBlock,
 				})
 			}
 		}
 	case plan.Node_AGG:
-		if len(node.GroupBy) > 0 {
+		if len(builder.indexHintsByScan) != 0 && len(node.GroupBy) > 0 {
 			columns := make([]*plan.Expr, len(node.GroupBy))
 			for i, groupBy := range node.GroupBy {
 				columns[i] = DeepCopyExpr(groupBy)
@@ -1373,6 +1368,16 @@ func (builder *QueryBuilder) applyForceIndexHintsWithMemo(nodeID int32, requirem
 		return rewritten, nil
 	}
 
+	if node.NodeType == plan.Node_SORT && (builder.optimizerHints == nil || builder.optimizerHints.applyIndices == 0) {
+		inputID, err := builder.applyScanOrder(node, colRefCnt, idxColMap, singleConsumer)
+		if err != nil {
+			return -1, err
+		}
+		if inputID != nodeID {
+			nodeID = inputID
+			node = builder.qry.Nodes[nodeID]
+		}
+	}
 	if node.NodeType == plan.Node_TABLE_SCAN {
 		rewritten, err := builder.applyForceIndexHintToScan(node, localRequirements, colRefCnt, idxColMap)
 		if err == nil {
@@ -1388,14 +1393,14 @@ func (builder *QueryBuilder) applyForceIndexHintsWithMemo(nodeID int32, requirem
 	for i, childID := range node.Children {
 		if node.NodeType == plan.Node_PROJECT && len(childRequirements) > 0 && childRequirements[0].block != nil &&
 			builder.ctxByNode[childID] != childRequirements[0].block {
-			newChildID, err := builder.applyForceIndexHintsWithMemo(childID, nil, colRefCnt, idxColMap, memo)
+			newChildID, err := builder.applyScanOrderingAndHintsWithMemo(childID, nil, colRefCnt, idxColMap, memo, singleConsumer)
 			if err != nil {
 				return -1, err
 			}
 			node.Children[i] = newChildID
 			continue
 		}
-		newChildID, err := builder.applyForceIndexHintsWithMemo(childID, childRequirements, colRefCnt, idxColMap, memo)
+		newChildID, err := builder.applyScanOrderingAndHintsWithMemo(childID, childRequirements, colRefCnt, idxColMap, memo, singleConsumer)
 		if err != nil {
 			return -1, err
 		}
@@ -1518,7 +1523,7 @@ func (builder *QueryBuilder) applyForceIndexHintToScan(scanNode *plan.Node, requ
 			if !columnsMatch {
 				continue
 			}
-			accessNodeID, idxNodeID, covering, err := builder.tryHintedIndexAccess(idxDef, scanNode, colRefCnt, idxColMap)
+			accessNodeID, idxNodeID, err := builder.tryHintedIndexAccess(idxDef, scanNode, colRefCnt, idxColMap)
 			if err != nil {
 				return -1, err
 			}
@@ -1532,9 +1537,6 @@ func (builder *QueryBuilder) applyForceIndexHintToScan(scanNode *plan.Node, requ
 					Expr: GetColExpr(idxNode.TableDef.Cols[0].Typ, idxNode.BindingTags[0], 0),
 					Flag: requirement.orderFlag,
 				}}
-				if covering && len(idxNode.FilterList) == 0 && requirement.limit != nil && requirement.canPushLim {
-					builder.applyRegularIndexOrderedLimitParam(idxNode, idxNode.OrderBy[0], requirement.limit)
-				}
 			}
 			return accessNodeID, nil
 		}
@@ -1584,7 +1586,7 @@ func (builder *QueryBuilder) applyForcedHintAccessToScan(scanNode *plan.Node, sc
 		if !usableRegularHintIndex(idxDef) || indexUnsafeForRead(idxDef, scanNode.TableDef) {
 			continue
 		}
-		accessNodeID, _, _, err := builder.tryHintedIndexAccess(idxDef, scanNode, colRefCnt, idxColMap)
+		accessNodeID, _, err := builder.tryHintedIndexAccess(idxDef, scanNode, colRefCnt, idxColMap)
 		if err != nil {
 			return -1, err
 		}
@@ -1598,18 +1600,27 @@ func (builder *QueryBuilder) applyForcedHintAccessToScan(scanNode *plan.Node, sc
 	return scanNode.NodeId, nil
 }
 
-func (builder *QueryBuilder) tryHintedIndexAccess(idxDef *plan.IndexDef, node *plan.Node, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr) (int32, int32, bool, error) {
+func (builder *QueryBuilder) tryHintedIndexAccess(idxDef *plan.IndexDef, node *plan.Node, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr) (int32, int32, error) {
 	// The current index-table reader still probes serialized Unicode keys as
 	// raw bytes. Do not turn an explicit hint into a wrong-result plan while
 	// the physical probe path is being kept separate from generic SERIAL.
 	if node != nil && indexUnsafeForRead(idxDef, node.TableDef) {
-		return -1, -1, false, nil
+		return -1, -1, nil
 	}
-	// Group/order hint processing runs before ordinary index selection. Reuse
-	// its serialized range access here instead of reducing the range to a
-	// decoded residual over the whole covering index. A different driving
-	// predicate must not expose errors on rows the decoded filters would skip.
-	if usableRegularHintIndex(idxDef) && node != nil && node.Stats != nil && node.TableDef != nil &&
+	idxNodeID, err := builder.tryCoveringIndexAccess(idxDef, node, colRefCnt, idxColMap)
+	if err != nil {
+		return -1, -1, err
+	}
+	if idxNodeID != -1 {
+		return idxNodeID, idxNodeID, nil
+	}
+	return builder.buildHintedIndexBackfillJoin(idxDef, node)
+}
+
+func (builder *QueryBuilder) tryCoveringIndexAccess(idxDef *plan.IndexDef, node *plan.Node, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr) (int32, error) {
+	// Reuse the filter planner's packed range when changing its evaluation
+	// domain is safe. Otherwise retain the logical predicates on the covering scan.
+	if usableRegularHintIndex(idxDef) && node != nil && len(node.FilterList) != 0 && node.Stats != nil && node.TableDef != nil &&
 		hintedIndexContainsQualifyingRows(idxDef, node) && regularIndexFiltersHaveStableEvaluation(node) {
 		costCtx := builder.newEncodedRegularIndexCostContext(node, colRefCnt)
 		if match, _ := builder.matchRegularIndexOnlyScan(idxDef, node, costCtx); match != nil && match.filterType != EqualIndexCondition {
@@ -1619,22 +1630,14 @@ func (builder *QueryBuilder) tryHintedIndexAccess(idxDef *plan.IndexDef, node *p
 			}
 			idxNodeID, err := builder.applyRegularIndexOnlyScan(idxDef, node, idxColMap, scanSnapshot, match)
 			if err != nil {
-				return -1, -1, false, err
+				return -1, err
 			}
 			if idxNodeID != -1 {
-				return idxNodeID, idxNodeID, true, nil
+				return idxNodeID, nil
 			}
 		}
 	}
-	idxNodeID, err := builder.tryHintedCoveringIndexScan(idxDef, node, colRefCnt, idxColMap)
-	if err != nil {
-		return -1, -1, false, err
-	}
-	if idxNodeID != -1 {
-		return idxNodeID, idxNodeID, true, nil
-	}
-	accessNodeID, idxNodeID, err := builder.buildHintedIndexBackfillJoin(idxDef, node)
-	return accessNodeID, idxNodeID, false, err
+	return builder.tryHintedCoveringIndexScan(idxDef, node, colRefCnt, idxColMap)
 }
 
 func (builder *QueryBuilder) buildHintedIndexBackfillJoin(idxDef *plan.IndexDef, node *plan.Node) (int32, int32, error) {
@@ -1695,16 +1698,7 @@ func (builder *QueryBuilder) buildHintedIndexBackfillJoin(idxDef *plan.IndexDef,
 	return joinNodeID, idxNodeID, nil
 }
 
-func (builder *QueryBuilder) tryHintedCoveringIndexScan(idxDef *plan.IndexDef, node *plan.Node, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr) (int32, error) {
-	if !usableRegularHintIndex(idxDef) || node == nil || node.TableDef == nil || len(node.BindingTags) == 0 || !hintedIndexContainsQualifyingRows(idxDef, node) {
-		return -1, nil
-	}
-	// Serialized secondary-index keys contain UCA weights for native Unicode
-	// collations. serial_extract cannot reconstruct the original text, so an
-	// index-only/covering plan must keep the base-table row as the value source.
-	if indexUnsafeForRead(idxDef, node.TableDef) {
-		return -1, nil
-	}
+func indexCoversScan(idxDef *plan.IndexDef, node *plan.Node, colRefCnt map[[2]int32]int) bool {
 	for i, col := range node.TableDef.Cols {
 		if colRefCnt[[2]int32{node.BindingTags[0], int32(i)}] == 0 {
 			continue
@@ -1720,8 +1714,24 @@ func (builder *QueryBuilder) tryHintedCoveringIndexScan(idxDef *plan.IndexDef, n
 			covered = true
 		}
 		if !covered {
-			return -1, nil
+			return false
 		}
+	}
+	return true
+}
+
+func (builder *QueryBuilder) tryHintedCoveringIndexScan(idxDef *plan.IndexDef, node *plan.Node, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr) (int32, error) {
+	if !usableRegularHintIndex(idxDef) || node == nil || node.TableDef == nil || len(node.BindingTags) == 0 || !hintedIndexContainsQualifyingRows(idxDef, node) {
+		return -1, nil
+	}
+	// Serialized secondary-index keys contain UCA weights for native Unicode
+	// collations. serial_extract cannot reconstruct the original text, so an
+	// index-only/covering plan must keep the base-table row as the value source.
+	if indexUnsafeForRead(idxDef, node.TableDef) {
+		return -1, nil
+	}
+	if !indexCoversScan(idxDef, node, colRefCnt) {
+		return -1, nil
 	}
 
 	snapshot := node.ScanSnapshot
@@ -1740,24 +1750,9 @@ func (builder *QueryBuilder) tryHintedCoveringIndexScan(idxDef *plan.IndexDef, n
 		return -1, moerr.NewInternalErrorf(builder.GetContext(), "index table metadata for %s has invalid columns", idxDef.IndexName)
 	}
 	hiddenKey := GetColExpr(idxTableDef.Cols[0].Typ, idxTag, 0)
-	colMap := make(map[[2]int32]*plan.Expr, len(idxDef.Parts))
-	for i, part := range idxDef.Parts {
-		colName := catalog.ResolveAlias(part)
-		colIdx, ok := node.TableDef.Name2ColIndex[colName]
-		if !ok {
-			continue
-		}
-		if colName == node.TableDef.Pkey.PkeyColName {
-			colMap[[2]int32{node.BindingTags[0], colIdx}] = GetColExpr(idxTableDef.Cols[1].Typ, idxTag, 1)
-		} else if len(idxDef.Parts) == 1 {
-			colMap[[2]int32{node.BindingTags[0], colIdx}] = DeepCopyExpr(hiddenKey)
-		} else {
-			mappedExpr, bindErr := MakeSerialExtractExpr(builder.GetContext(), DeepCopyExpr(hiddenKey), node.TableDef.Cols[colIdx].Typ, int64(i))
-			if bindErr != nil {
-				return -1, bindErr
-			}
-			colMap[[2]int32{node.BindingTags[0], colIdx}] = mappedExpr
-		}
+	colMap, ok, err := buildRegularIndexColumnMap(builder.GetContext(), node, idxDef, idxTableDef, hiddenKey, idxTag)
+	if err != nil || !ok {
+		return -1, err
 	}
 	if idxDef.Unique {
 		pkIdx := node.TableDef.Name2ColIndex[node.TableDef.Pkey.PkeyColName]
@@ -1773,24 +1768,11 @@ func (builder *QueryBuilder) tryHintedCoveringIndexScan(idxDef *plan.IndexDef, n
 	for key, expr := range colMap {
 		idxColMap[key] = expr
 	}
-	builder.addNameByColRef(idxTag, idxTableDef)
-
-	idxNodeID := builder.appendNode(&plan.Node{
-		NodeType:     plan.Node_TABLE_SCAN,
-		TableDef:     idxTableDef,
-		ObjRef:       idxObjRef,
-		ParentObjRef: DeepCopyObjectRef(node.ObjRef),
-		IndexScanInfo: plan.IndexScanInfo{
-			IsIndexScan: true, IndexName: idxDef.IndexName, BelongToTable: node.ObjRef.ObjName,
-			Parts: slices.Clone(idxDef.Parts), IsUnique: idxDef.Unique, IndexTableName: idxDef.IndexTableName,
-		},
-		FilterList:   newFilters,
-		BindingTags:  []int32{idxTag},
-		ScanSnapshot: node.ScanSnapshot,
-	}, builder.ctxByNode[node.NodeId])
-	builder.inheritIndexHints(idxNodeID, node.NodeId)
-	forceScanNodeStatsTP(idxNodeID, builder)
-	return idxNodeID, nil
+	scan := makeRegularIndexOnlyScan(node, idxDef, &plan.Node{
+		NodeType: plan.Node_TABLE_SCAN, TableDef: idxTableDef, ObjRef: idxObjRef, BindingTags: []int32{idxTag},
+		FilterList: newFilters, Limit: node.Limit, Offset: node.Offset, ScanSnapshot: node.ScanSnapshot,
+	})
+	return builder.appendRegularIndexOnlyScan(node, scan), nil
 }
 
 // indexUsesUnicodeCollation reports whether an index part is stored in the
@@ -1848,22 +1830,46 @@ func canUseRegularIndexHiddenSortKey(scanNode *plan.Node, orderByCol *plan.ColRe
 	return isRegularIndexFullPrefixEquality(scanNode.FilterList[0], numKeyParts)
 }
 
-// canPushCompositePrimaryKeyOrderedLimit recognizes the narrow base-table
-// shape where an ordered reader may cap each physical source before the Sort:
-// the SQL order is the table's hidden serialized composite primary key, and
-// every scan predicate is a folded literal bound on that same key. Literal PK
-// ranges are evaluated by the reader before ordered truncation. A merely
-// column-independent runtime expression may remain an upper-layer residual;
-// admitting it (or any column residual) could therefore under-fetch valid rows.
-func canPushCompositePrimaryKeyOrderedLimit(scanNode *plan.Node, orderByCol *plan.ColRef) bool {
-	if scanNode == nil || scanNode.TableDef == nil || scanNode.TableDef.Pkey == nil || orderByCol == nil ||
-		scanNode.IndexScanInfo.IsIndexScan || len(scanNode.BindingTags) == 0 ||
-		scanNode.TableDef.Pkey.PkeyColName != catalog.CPrimaryKeyColName {
+// Only the physical sort key can cap a sorted block. Unfiltered base and
+// covering scans admit every visible row. A filtered composite PK additionally
+// admits literal reader bounds; a later residual could otherwise under-fill Top.
+func canPushPrimaryKeyOrderedLimit(scanNode *plan.Node, orderByCol *plan.ColRef) bool {
+	if scanNode == nil || scanNode.TableDef == nil || !hasOrderedPrimaryKey(scanNode.TableDef) ||
+		orderByCol == nil || len(scanNode.BindingTags) == 0 || scanNode.Limit != nil || scanNode.Offset != nil ||
+		scanNode.SampleFunc != nil || len(scanNode.RuntimeFilterProbeList) != 0 {
 		return false
 	}
-	pkPos, ok := scanNode.TableDef.Name2ColIndex[catalog.CPrimaryKeyColName]
+	name := scanNode.TableDef.Pkey.PkeyColName
+	pkPos, ok := scanNode.TableDef.Name2ColIndex[name]
 	if !ok || orderByCol.RelPos != scanNode.BindingTags[0] || orderByCol.ColPos != pkPos ||
 		pkPos < 0 || int(pkPos) >= len(scanNode.TableDef.Cols) {
+		return false
+	}
+	if len(scanNode.FilterList) == 0 {
+		return true
+	}
+	if scanNode.IndexScanInfo.IsIndexScan {
+		// One complete reader range on the packed PK. A second SQL predicate
+		// can reject range hits after the read, even when it uses the same key.
+		if name != catalog.IndexTableIndexColName || len(scanNode.FilterList) != 1 {
+			return false
+		}
+		fn := scanNode.FilterList[0].GetF()
+		if fn == nil || fn.Func == nil || !(fn.Func.ObjName == "prefix_between" && len(fn.Args) == 3 || fn.Func.ObjName == "prefix_in_range" && len(fn.Args) == 4) {
+			return false
+		}
+		col := fn.Args[0].GetCol()
+		if col == nil || col.RelPos != orderByCol.RelPos || col.ColPos != pkPos {
+			return false
+		}
+		for _, arg := range fn.Args[1:] {
+			if !isRuntimeConstExpr(arg) || !regularIndexFixedInputs(arg) {
+				return false
+			}
+		}
+		return true
+	}
+	if name != catalog.CPrimaryKeyColName {
 		return false
 	}
 	pkType := scanNode.TableDef.Cols[pkPos].Typ
@@ -2047,14 +2053,7 @@ func (builder *QueryBuilder) applyRegularIndexTopSort(ctx *regularIndexTopSortCo
 	projectHiddenKeyExpr := GetColExpr(ctx.scanNode.TableDef.Cols[0].Typ, ctx.scanNode.BindingTags[0], 0)
 	projectHiddenKeyExpr.GetCol().Name = hiddenKeyName
 
-	sortProjectTag := ctx.sortProjectNode.BindingTags[0]
-	sortProjectColPos := int32(len(ctx.sortProjectNode.ProjectList))
-	ctx.sortProjectNode.ProjectList = append(ctx.sortProjectNode.ProjectList, projectHiddenKeyExpr)
-	builder.nameByColRef[[2]int32{sortProjectTag, sortProjectColPos}] = hiddenKeyName
-
-	sortHiddenKeyExpr := GetColExpr(ctx.scanNode.TableDef.Cols[0].Typ, sortProjectTag, sortProjectColPos)
-	sortHiddenKeyExpr.GetCol().Name = hiddenKeyName
-	ctx.sortNode.OrderBy[0].Expr = sortHiddenKeyExpr
+	ctx.sortNode.OrderBy[0].Expr = builder.projectIndexSortKey(ctx.sortProjectNode, projectHiddenKeyExpr, hiddenKeyName)
 
 	scanHiddenKeyExpr := GetColExpr(ctx.scanNode.TableDef.Cols[0].Typ, ctx.scanNode.BindingTags[0], 0)
 	scanHiddenKeyExpr.GetCol().Name = ctx.scanNode.TableDef.Cols[0].Name
@@ -2492,6 +2491,10 @@ func hasPrimaryKeyEquality(node *plan.Node) bool {
 	return true
 }
 
+func hasOrderedPrimaryKey(table *plan.TableDef) bool {
+	return table.ClusterBy == nil && table.Pkey != nil && !catalog.IsFakePkName(table.Pkey.PkeyColName)
+}
+
 func (builder *QueryBuilder) applyIndicesForFiltersRegularIndex(nodeID int32, node *plan.Node, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr) (int32, error) {
 	return builder.applyIndicesForFiltersRegularIndexAtPhase(nodeID, node, colRefCnt, idxColMap, false)
 }
@@ -2515,7 +2518,7 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexAttempt(
 
 	forceIndex := builder.scanHintsForceIndexes(node)
 	pointBlocked := !forceIndex && hasPrimaryKeyEquality(node)
-	if pointBlocked && node.TableDef.ClusterBy == nil && !catalog.IsFakePkName(node.TableDef.Pkey.PkeyColName) {
+	if pointBlocked && hasOrderedPrimaryKey(node.TableDef) {
 		// A real, physically ordered full PK is already a point lookup.
 		// Do not build or score partial secondary candidates for a singleton.
 		return nodeID, nil
@@ -2596,6 +2599,10 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexAttempt(
 	best := regularIndexAccessCandidate{indexPos: -1, work: math.Inf(1)}
 	fallback := regularIndexAccessCandidate{indexPos: -1}
 	sawScorable := false
+	var sampleGroup [engine.MaxPointSampleCandidates]indexPointAccess
+	var sampleCount int
+	sampleEligible := !ignoreStats && !preferSortedScan && !builder.isReusablePlan() && len(spatialIndexes) == 0 &&
+		len(indexes) >= 2 && len(indexes) <= len(sampleGroup)
 	prefixEvaluationChecked, prefixEvaluationSafe := false, false
 	consider := func(candidate regularIndexAccessCandidate, affectsFallback bool) (bool, error) {
 		prefixCandidate := false
@@ -2672,6 +2679,15 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexAttempt(
 		}
 		work, skip, valid := scoring.scoreWithEstimateAndKeySet(idxDef, candidate.filterIdx, candidate.residualLeadingPos, candidate.shape, estimate, candidate.keySetSize)
 		candidate.work = work
+		if sampleEligible {
+			if !valid || !skip && (candidate.observation != nil || candidate.filterType != EqualIndexCondition ||
+				candidate.shape != encodedRegularIndexCostBackfill || idxDef.Unique || sampleCount == len(sampleGroup)) {
+				sampleEligible = false
+			} else if !skip {
+				sampleGroup[sampleCount] = indexPointAccess{candidate.indexPos, candidate.filterIdx}
+				sampleCount++
+			}
+		}
 		if candidate.observation != nil {
 			if valid && !skip && work < candidate.observation.baseWork && (best.indexPos == -1 || work < best.work) {
 				best = candidate
@@ -2825,6 +2841,37 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexAttempt(
 		best = fallback
 	}
 
+	originalBest := best
+	if sampleEligible && best.indexPos != -1 && sampleCount > 1 {
+		group := sampleGroup[:sampleCount]
+		if intervals, ok := builder.observePointIndexMatches(node, indexes, group); ok {
+			var work [engine.MaxPointSampleCandidates]indexPointInterval
+			for i, access := range group {
+				idx := indexes[access.index]
+				lower, _, lo := costCtx.scoreWithPointSample(idx, access.filters, nil, encodedRegularIndexCostBackfill, nil, 0, intervals[i].lower)
+				upper, _, hi := costCtx.scoreWithPointSample(idx, access.filters, nil, encodedRegularIndexCostBackfill, nil, 0, intervals[i].upper)
+				if !lo || !hi {
+					sampleEligible = false
+					break
+				}
+				work[i] = indexPointInterval{lower, upper}
+			}
+			if sampleEligible {
+				winner := separatedPointSampleWinner(work[:sampleCount])
+				// Sampled candidates keep every residual on the base scan.
+				// The sampled key's lower bound also bounds the filter's build rows.
+				if winner >= 0 && group[winner].index != best.indexPos &&
+					!costCtx.backfillCapacityExceeded(node.Stats.TableCnt*intervals[winner].lower) {
+					best.indexPos = group[winner].index
+					best.filterIdx = group[winner].filters
+				}
+			}
+		}
+		if cause := context.Cause(builder.GetContext()); cause != nil {
+			return nodeID, cause
+		}
+	}
+
 	// Optional observations happen only after ordinary matching has finished.
 	// Existing winners and unscorable fallbacks retain priority.
 	if best.indexPos == -1 && fallback.indexPos == -1 && len(necessaryIndexes) > 0 {
@@ -2914,7 +2961,17 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexAttempt(
 				return retryKeySet(best.indexPos)
 			}
 		}
-		retID, idxTableNodeID := builder.applyIndexJoin(idxDef, node, best.filterType, best.filterIdx, scanSnapshot, reservation)
+		var retID, idxTableNodeID int32
+		if sampleEligible && originalBest.indexPos >= 0 && best.indexPos != originalBest.indexPos {
+			retID, idxTableNodeID = builder.applyIndexJoinWithFallback(idxDef, node, best.filterType, best.filterIdx, scanSnapshot, true)
+			if idxTableNodeID == -1 {
+				best = originalBest
+				idxDef = indexes[best.indexPos]
+				retID, idxTableNodeID = builder.applyIndexJoin(idxDef, node, best.filterType, best.filterIdx, scanSnapshot)
+			}
+		} else {
+			retID, idxTableNodeID = builder.applyIndexJoin(idxDef, node, best.filterType, best.filterIdx, scanSnapshot, reservation)
+		}
 		if idxTableNodeID != -1 {
 			builder.applyExtraFiltersOnIndex(idxDef, node, builder.qry.Nodes[idxTableNodeID], best.filterIdx)
 			return retID, nil
@@ -4542,6 +4599,19 @@ func (ctx *encodedRegularIndexCostContext) scoreWithEstimateAndKeySet(
 	estimate *encodedRegularIndexEstimate,
 	keySetSize int,
 ) (work float64, shouldReject bool, valid bool) {
+	return ctx.scoreWithPointSample(idxDef, leadingPos, residualLeadingPos, shape, estimate, keySetSize, -1)
+}
+
+// sampleSelectivity overrides only the ranking inputs. Admission always uses
+// the native call above, before any sampled candidate comparisons.
+func (ctx *encodedRegularIndexCostContext) scoreWithPointSample(
+	idxDef *IndexDef,
+	leadingPos, residualLeadingPos []int32,
+	shape encodedRegularIndexCostShape,
+	estimate *encodedRegularIndexEstimate,
+	keySetSize int,
+	sampleSelectivity float64,
+) (work float64, shouldReject bool, valid bool) {
 	if idxDef == nil || len(idxDef.Parts) == 0 || !ctx.valid {
 		return 0, false, false
 	}
@@ -4634,6 +4704,9 @@ func (ctx *encodedRegularIndexCostContext) scoreWithEstimateAndKeySet(
 		ctx.touchedLeading = append(ctx.touchedLeading, pos)
 		candidateSelectivity *= selectivity
 		lowerCandidateSelectivity *= lowerSelectivity
+	}
+	if sampleSelectivity >= 0 {
+		candidateSelectivity = sampleSelectivity
 	}
 	leadingCandidateRows := ctx.node.Stats.TableCnt * candidateSelectivity
 	lowerCandidateRows := ctx.node.Stats.TableCnt * lowerCandidateSelectivity
@@ -4833,11 +4906,11 @@ func (ctx *encodedRegularIndexCostContext) scoreWithEstimateAndKeySet(
 			inputRows = indexBlockInputRows(ctx.node.Stats.TableCnt, candidateRows)
 		}
 		hiddenScanInput := inputRows * hiddenInputWidth
-		prefixScanInput := hiddenScanInput
+		admissionScanInput := hiddenScanInput
 		if prefixAccess && ctx.builder.optimizerHints != nil && ctx.builder.optimizerHints.blockFilter == 2 {
 			// Only new prefix access requires the conservative disabled-pruning
 			// admission check. All candidates retain the common ranking score.
-			prefixScanInput = max(hiddenScanInput, ctx.node.Stats.TableCnt*encodedWidth+candidateRows*(hiddenInputWidth-encodedWidth))
+			admissionScanInput = max(hiddenScanInput, ctx.node.Stats.TableCnt*encodedWidth+candidateRows*(hiddenInputWidth-encodedWidth))
 		}
 		hiddenScanOutput := hiddenRows * hiddenOutputWidth
 		hiddenPredicates := candidateRows * float64(hiddenFilterCount) * regularIndexPredicateRowWork
@@ -4867,7 +4940,7 @@ func (ctx *encodedRegularIndexCostContext) scoreWithEstimateAndKeySet(
 			}
 		}
 
-		rankingBaseInput, prefixBaseInput := 0.0, 0.0
+		rankingBackfillWork, admissionBackfillWork := 0.0, 0.0
 		if shape == encodedRegularIndexCostBackfill {
 			compoundPrefixWidth := 0.0
 			for _, name := range ctx.node.TableDef.Pkey.Names {
@@ -4882,46 +4955,44 @@ func (ctx *encodedRegularIndexCostContext) scoreWithEstimateAndKeySet(
 				}
 			}
 
-			rankingBaseInput = hiddenRows * ctx.baseWidth
-			prefixBaseInput = rankingBaseInput
-			// Preserve the relative ranking of index candidates. Build and
-			// physical probe estimates below are admission-only costs.
-			commonWork += hiddenRows * regularIndexPredicateRowWork
-			admissionExtra := 0.0
-			if !optimistic {
+			baseInput := hiddenRows * ctx.baseWidth
+			// Every backfill prepares a PK filter. Rank candidates at one reader
+			// without guessing the selected keys' physical locality.
+			rankingBackfillWork = baseInput + regularIndexBackfillPrepareWork(hiddenRows, packedPKWidth, 1)
+			if optimistic {
+				// Unknown range bounds retain the optimistic per-key estimate.
+				admissionBackfillWork = baseInput + hiddenRows*regularIndexPredicateRowWork
+			} else {
 				lookupRows := hiddenRows
 				probeRows := hiddenRows
 				if hiddenRows > 0 && (!sortedPK || ctx.builder.optimizerHints != nil && ctx.builder.optimizerHints.blockFilter == 2) {
 					probeRows = ctx.baseRows
 				}
-				prefixBaseInput = max(prefixBaseInput, lookupRows*lookupOtherWidth+probeRows*pkWidth)
+				probeInput := max(baseInput, lookupRows*lookupOtherWidth+probeRows*pkWidth)
 				if prefixAccess {
 					// Retain the established conservative prefix admission guard.
 					lookupRows = regularIndexBackfillInputRows(ctx.baseRows, hiddenRows)
 					if sortedPK && (ctx.builder.optimizerHints == nil || ctx.builder.optimizerHints.blockFilter != 2) {
 						probeRows = lookupRows
 					}
-					prefixBaseInput = max(prefixBaseInput, lookupRows*lookupOtherWidth+probeRows*pkWidth)
+					probeInput = max(probeInput, lookupRows*lookupOtherWidth+probeRows*pkWidth)
 				}
-				candidateBuild := regularIndexBackfillPrepareWork(hiddenRows, packedPKWidth, ctx.localScanReaders())
-				// Replace, rather than duplicate, the ranking's per-key proxy.
-				admissionExtra = candidateBuild - hiddenRows*regularIndexPredicateRowWork
+				admissionBackfillWork = probeInput + regularIndexBackfillPrepareWork(hiddenRows, packedPKWidth, ctx.localScanReaders())
 				if !sortedPK {
-					admissionExtra += probeRows * regularIndexInSearchComparisons(hiddenRows) * regularIndexPredicateRowWork
+					admissionBackfillWork += probeRows * regularIndexInSearchComparisons(hiddenRows) * regularIndexPredicateRowWork
 				}
 			}
 			baseChildPredicates := hiddenRows * float64(len(ctx.node.FilterList)) * regularIndexPredicateRowWork
 			joinFixed := regularIndexJoinFixedWork + ctx.outputWidth + float64(ctx.outputCols)*regularIndexPredicateRowWork
 			joinRows := outputRows * (ctx.outputWidth + regularIndexPredicateRowWork)
 			commonWork += baseChildPredicates + joinFixed + joinRows
-			prefixBaseInput += admissionExtra
 		}
 
-		rankingWork := hiddenScanInput + commonWork + rankingBaseInput
-		prefixWork := prefixScanInput + commonWork + prefixBaseInput
+		rankingWork := hiddenScanInput + commonWork + rankingBackfillWork
+		admissionWork := admissionScanInput + commonWork + admissionBackfillWork
 		valid := !math.IsNaN(rankingWork) && !math.IsInf(rankingWork, 0) && rankingWork >= 0 &&
-			!math.IsNaN(prefixWork) && !math.IsInf(prefixWork, 0) && prefixWork >= 0
-		return rankingWork, prefixWork, valid
+			!math.IsNaN(admissionWork) && !math.IsInf(admissionWork, 0) && admissionWork >= 0
+		return rankingWork, admissionWork, valid
 	}
 
 	// Prefix-correlated output estimates cannot discount downstream extraction
@@ -6121,6 +6192,10 @@ func (builder *QueryBuilder) replaceCompositeRangeCondition(
 }
 
 func (builder *QueryBuilder) applyIndexJoin(idxDef *IndexDef, node *plan.Node, filterType int, filterIdx []int32, scanSnapshot *Snapshot, keySetReservations ...*indexKeySetReservation) (int32, int32) {
+	return builder.applyIndexJoinWithFallback(idxDef, node, filterType, filterIdx, scanSnapshot, false, keySetReservations...)
+}
+
+func (builder *QueryBuilder) applyIndexJoinWithFallback(idxDef *IndexDef, node *plan.Node, filterType int, filterIdx []int32, scanSnapshot *Snapshot, sampled bool, keySetReservations ...*indexKeySetReservation) (int32, int32) {
 	if node == nil {
 		return -1, -1
 	}
@@ -6130,10 +6205,13 @@ func (builder *QueryBuilder) applyIndexJoin(idxDef *IndexDef, node *plan.Node, f
 	idxTag := builder.genNewBindTag()
 	idxObjRef, idxTableDef, err := builder.compCtx.ResolveIndexTableByRef(node.ObjRef, idxDef.IndexTableName, scanSnapshot, nil)
 	if err != nil {
-		if filterType == KeySetIndexCondition && keySetPlanningControlError(builder.GetContext(), err) == nil {
+		if (sampled || filterType == KeySetIndexCondition) && keySetPlanningControlError(builder.GetContext(), err) == nil {
 			return node.NodeId, -1
 		}
 		panic(err)
+	}
+	if sampled && (idxObjRef == nil || idxTableDef == nil) {
+		return node.NodeId, -1
 	}
 	if filterType == KeySetIndexCondition {
 		if idxObjRef == nil || idxTableDef == nil || len(keySetReservations) != 1 || keySetReservations[0] == nil {

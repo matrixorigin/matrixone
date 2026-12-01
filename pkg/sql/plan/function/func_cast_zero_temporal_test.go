@@ -40,15 +40,14 @@ func TestEmptyTimeConversionPreservesReleaseContract(t *testing.T) {
 						session := &numericWarningSession{}
 						proc.Session = session
 						inputs := []FunctionTestInput{
-							NewFunctionTestInput(source.ToType(), []string{"", " ", "15", "", "bad"}, []bool{false, false, false, true, false}),
+							NewFunctionTestInput(source.ToType(), []string{"", " ", "15", "", "bad"}, []bool{false, false, false, true, true}),
 							NewFunctionTestInput(types.T_time.ToType(), []types.Time{}, nil),
 						}
 						expect := NewFunctionTestResult(types.T_time.ToType(), false,
 							[]types.Time{0, 0, 15 * types.MicroSecsPerSec, 0, 0}, []bool{true, false, false, true, true})
-						tc := NewFunctionTestCase(proc, inputs, expect, fn).
-							WithSelectList(&FunctionSelectList{AnyNull: true, SelectList: []bool{true, true, true, true, false}})
+						tc := NewFunctionTestCase(proc, inputs, expect, fn)
 						defer tc.Free()
-						tc.parameters[0].SetIsBin(binary)
+						tc.result.SetArgumentIsBin([]bool{binary})
 						ok, info := tc.Run()
 						require.True(t, ok, info)
 						if source == types.T_varchar && !binary && name != "assignment" {
@@ -273,7 +272,7 @@ func TestExplicitCastZeroTemporalStringsHonorStrictNoZeroDate(t *testing.T) {
 			proc.GetSessionInfo().TimeZone = time.UTC
 			tc.configure(proc)
 
-			result := runStringTemporalCast(t, proc, NewCast, tc.input, tc.target, nil)
+			result := runStringTemporalCast(t, proc, NewCast, tc.input, tc.target)
 			require.Equal(t, tc.wantNull, result.nulls[0])
 		})
 	}
@@ -297,10 +296,10 @@ func TestAssignmentCastZeroTemporalStringsPreserveSentinels(t *testing.T) {
 		{name: "timestamp", input: "0000-00-00 00:00:00", target: types.T_timestamp.ToType()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			explicit := runStringTemporalCast(t, proc, NewCast, tc.input, tc.target, nil)
+			explicit := runStringTemporalCast(t, proc, NewCast, tc.input, tc.target)
 			require.True(t, explicit.nulls[0], "explicit cast should return SQL NULL before assignment")
 
-			assignment := runStringTemporalCast(t, proc, NewStrictCast, tc.input, tc.target, nil)
+			assignment := runStringTemporalCast(t, proc, NewStrictCast, tc.input, tc.target)
 			require.False(t, assignment.nulls[0], "assignment cast should preserve zero temporal sentinel")
 		})
 	}
@@ -320,7 +319,6 @@ func TestAssignmentDateCastRejectsInvalidStrings(t *testing.T) {
 				NewCast,
 				input,
 				types.T_date.ToType(),
-				nil,
 			)
 			require.True(t, expression.nulls[0])
 
@@ -340,11 +338,112 @@ func TestAssignmentDateCastRejectsInvalidStrings(t *testing.T) {
 				result,
 				proc,
 				1,
-				nil,
 			)
 			require.Error(t, err)
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidArg), err)
 			require.Contains(t, err.Error(), input)
+		})
+	}
+}
+
+func TestDateAssignmentDiagnosesDatetimeNarrowing(t *testing.T) {
+	explicitProc := testutil.NewProcess(t)
+	explicit := runStringTemporalCast(t, explicitProc, NewExplicitCast,
+		"2026-10-21 10:20:30", types.T_date.ToType())
+	require.False(t, explicit.nulls[0])
+	for _, value := range []string{
+		"2026-10-21 10:20:30",
+		"2026-10-21 10-20-30",
+		"2026-10-21 23:59:59.9999999",
+		"2026-10-21 00:00:00.0000001",
+	} {
+		for _, tc := range []struct {
+			name, mode string
+			ignore     bool
+			wantError  bool
+		}{
+			{"strict", "STRICT_TRANS_TABLES", false, true},
+			{"nonstrict", "", false, false},
+			{"ignore", "STRICT_TRANS_TABLES", true, false},
+		} {
+			t.Run(fmt.Sprintf("%s/%s", tc.name, value), func(t *testing.T) {
+				proc := testutil.NewProcess(t)
+				proc.SetResolveVariableFunc(func(name string, _, _ bool) (interface{}, error) {
+					if name == "sql_mode" {
+						return tc.mode, nil
+					}
+					return nil, nil
+				})
+				warnings := &numericWarningSession{}
+				proc.WarningSink = warnings
+				input := testutil.MakeVarcharVector([]string{value}, nil, proc.Mp())
+				defer input.Free(proc.Mp())
+				target := vector.NewConstNull(types.T_date.ToType(), 1, proc.Mp())
+				defer target.Free(proc.Mp())
+				result := vector.NewFunctionResultWrapper(types.T_date.ToType(), proc.Mp())
+				defer result.Free()
+				require.NoError(t, result.PreExtendAndReset(1))
+				fn := NewAssignCast
+				if tc.ignore {
+					fn = NewAssignIgnoreCast
+				}
+				err := fn([]*vector.Vector{input, target}, result, proc, 1)
+				if tc.wantError {
+					require.Error(t, err)
+					require.Empty(t, warnings.warnings)
+					return
+				}
+				require.NoError(t, err)
+				require.Len(t, warnings.warnings, 1)
+				require.Equal(t, moerr.ER_TRUNCATED_WRONG_VALUE, warnings.warnings[0].code)
+				require.Equal(t, types.DateFromCalendar(2026, 10, 21), vector.GetFixedAtNoTypeCheck[types.Date](result.GetResultVector(), 0))
+			})
+		}
+	}
+}
+
+func TestTypedDatetimeAssignmentDiagnosesDateNarrowing(t *testing.T) {
+	value := types.DatetimeFromClock(2026, 10, 21, 10, 20, 30, 0)
+	for _, tc := range []struct {
+		name, mode string
+		ignore     bool
+		wantError  bool
+	}{
+		{"strict", "STRICT_TRANS_TABLES", false, true},
+		{"nonstrict", "", false, false},
+		{"ignore", "STRICT_TRANS_TABLES", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			proc.SetResolveVariableFunc(func(name string, _, _ bool) (interface{}, error) {
+				if name == "sql_mode" {
+					return tc.mode, nil
+				}
+				return nil, nil
+			})
+			warnings := &numericWarningSession{}
+			proc.WarningSink = warnings
+			input := vector.NewVec(types.T_datetime.ToType(), proc.Mp())
+			defer input.Free(proc.Mp())
+			require.NoError(t, vector.AppendFixed(input, value, false, proc.Mp()))
+			target := vector.NewConstNull(types.T_date.ToType(), 1, proc.Mp())
+			defer target.Free(proc.Mp())
+			result := vector.NewFunctionResultWrapper(types.T_date.ToType(), proc.Mp())
+			defer result.Free()
+			require.NoError(t, result.PreExtendAndReset(1))
+			fn := NewAssignCast
+			if tc.ignore {
+				fn = NewAssignIgnoreCast
+			}
+			err := fn([]*vector.Vector{input, target}, result, proc, 1)
+			if tc.wantError {
+				require.Error(t, err)
+				require.Empty(t, warnings.warnings)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, warnings.warnings, 1)
+			require.Equal(t, types.DateFromCalendar(2026, 10, 21), vector.GetFixedAtNoTypeCheck[types.Date](result.GetResultVector(), 0))
 		})
 	}
 }
@@ -360,12 +459,11 @@ func TestDatetimeExpressionCastInvalidStrings(t *testing.T) {
 				fc := NewFunctionTestCase(proc, []FunctionTestInput{
 					NewFunctionTestInput(source.ToType(),
 						[]string{"2026-02-30", "2026-13-01", "not a date", "", " ", "ignored", "2024-02-29 12:34:56.123456", "masked"},
-						[]bool{false, false, false, false, false, true, false, false}),
+						[]bool{false, false, false, false, false, true, false, true}),
 					NewFunctionTestInput(target, []types.Datetime{}, nil),
 				}, NewFunctionTestResult(target, false,
 					[]types.Datetime{0, 0, 0, 0, 0, 0, types.DatetimeFromClock(2024, 2, 29, 12, 34, 56, 123456), 0},
-					[]bool{true, true, true, true, true, true, false, true}), fn).
-					WithSelectList(&FunctionSelectList{AnyNull: true, SelectList: []bool{true, true, true, true, true, true, true, false}})
+					[]bool{true, true, true, true, true, true, false, true}), fn)
 				ok, info := fc.RunAndFree()
 				require.True(t, ok, info)
 				if isTemporalTextSource(source) {
@@ -381,7 +479,7 @@ func TestDatetimeExpressionCastInvalidStrings(t *testing.T) {
 			t.Run(fmt.Sprintf("precision/%s/%d", sqlMode, scale), func(t *testing.T) {
 				proc := testutil.NewProcess(t)
 				proc.SetResolveVariableFunc(func(string, bool, bool) (interface{}, error) { return sqlMode, nil })
-				result := runStringTemporalCast(t, proc, NewCast, "bad", types.T_datetime.ToTypeWithScale(scale), nil,
+				result := runStringTemporalCast(t, proc, NewCast, "bad", types.T_datetime.ToTypeWithScale(scale),
 					"2024-02-29 12:34:56.9999999")
 				want := types.DatetimeFromClock(2024, 2, 29, 12, 34, 57, 0)
 				if sqlMode == "TIME_TRUNCATE_FRACTIONAL" {
@@ -421,9 +519,9 @@ func TestDatetimeInvalidCastRetainsRestrictedDomains(t *testing.T) {
 				NewFunctionTestInput(target, []types.Datetime{}, nil),
 			}, NewFunctionTestResult(target, true, []types.Datetime{}, nil), tc.fn)
 			defer fc.Free()
-			fc.parameters[0].SetIsBin(tc.binary)
+			fc.result.SetArgumentIsBin([]bool{tc.binary})
 			require.NoError(t, fc.result.PreExtendAndReset(1))
-			err := tc.fn(fc.parameters, fc.result, proc, 1, nil)
+			err := tc.fn(fc.parameters, fc.result, proc, 1)
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), err)
 		})
 	}
@@ -437,7 +535,7 @@ func TestDatetimeInvalidCastRetainsRestrictedDomains(t *testing.T) {
 			defer result.Free()
 			require.NoError(t, result.PreExtendAndReset(1))
 			err := strToDatetime(proc, vector.GenerateFunctionStrParameter(input),
-				vector.MustFunctionResult[types.Datetime](result), 1, nil, castModeNormal)
+				vector.MustFunctionResult[types.Datetime](result), 1, castModeNormal)
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), err)
 		})
 	}
@@ -469,41 +567,10 @@ func TestExplicitCastZeroTemporalResolverErrorPropagates(t *testing.T) {
 			result := vector.NewFunctionResultWrapper(tc.target, proc.Mp())
 			defer result.Free()
 			require.NoError(t, result.PreExtendAndReset(1))
-			err := tc.fn([]*vector.Vector{inputVec, targetType}, result, proc, 1, nil)
+			err := tc.fn([]*vector.Vector{inputVec, targetType}, result, proc, 1)
 			require.ErrorContains(t, err, "sql_mode lookup failed")
 		})
 	}
-}
-
-func TestExplicitCastZeroTemporalSkippedRowsAreNotParsed(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	proc.GetSessionInfo().TimeZone = time.UTC
-	proc.SetResolveVariableFunc(func(string, bool, bool) (interface{}, error) {
-		return "STRICT_TRANS_TABLES,NO_ZERO_DATE", nil
-	})
-
-	selectList := &FunctionSelectList{
-		AnyNull:    true,
-		SelectList: []bool{false, true, true},
-	}
-	result := runStringTemporalCast(
-		t,
-		proc,
-		NewCast,
-		"not-a-timestamp",
-		types.T_timestamp.ToType(),
-		selectList,
-		"0000-00-00 00:00:00",
-		"2024-01-02 03:04:05",
-	)
-
-	require.True(t, result.nulls[0], "skipped rows should append NULL without parsing")
-	require.True(t, result.nulls[1], "strict+NO_ZERO_DATE explicit cast should return NULL")
-	require.False(t, result.nulls[2], "non-zero timestamp should still be parsed")
-
-	expected, err := types.ParseTimestamp(time.UTC, "2024-01-02 03:04:05", 0)
-	require.NoError(t, err)
-	require.Equal(t, expected, result.timestamps[2])
 }
 
 type temporalCastResult struct {
@@ -519,7 +586,6 @@ func runStringTemporalCast(
 	fn executeLogicOfOverload,
 	input string,
 	target types.Type,
-	selectList *FunctionSelectList,
 	extraInputs ...string,
 ) temporalCastResult {
 	t.Helper()
@@ -532,7 +598,7 @@ func runStringTemporalCast(
 	result := vector.NewFunctionResultWrapper(target, proc.Mp())
 	defer result.Free()
 	require.NoError(t, result.PreExtendAndReset(len(values)))
-	require.NoError(t, fn([]*vector.Vector{inputVec, targetType}, result, proc, len(values), selectList))
+	require.NoError(t, fn([]*vector.Vector{inputVec, targetType}, result, proc, len(values)))
 
 	rsVec := result.GetResultVector()
 	out := temporalCastResult{nulls: make([]bool, len(values))}
@@ -808,7 +874,7 @@ func TestUnixTimestampNoArgReturnsIntegerSeconds(t *testing.T) {
 	defer result.Free()
 	require.NoError(t, result.PreExtendAndReset(1))
 
-	require.NoError(t, builtInUnixTimestamp(nil, result, proc, 1, nil))
+	require.NoError(t, builtInUnixTimestamp(nil, result, proc, 1))
 
 	vec := result.GetResultVector()
 	require.False(t, vec.IsNull(0))

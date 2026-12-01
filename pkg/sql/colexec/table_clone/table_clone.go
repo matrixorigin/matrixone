@@ -35,7 +35,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
-	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
@@ -238,8 +237,8 @@ func (tc *TableClone) Prepare(proc *process.Process) error {
 	txnMeta := proc.GetTxnOperator().Txn()
 	proc.GetTxnOperator().GetWorkspace().SetCloneTxn(txnMeta.SnapshotTS.PhysicalTime)
 
-	tc.dataObjBat = colexec.AllocCNS3ResultBat(false)
-	tc.tombstoneObjBat = colexec.AllocCNS3ResultBat(true)
+	tc.dataObjBat = colexec.AllocCNS3ResultBat(false, proc.Mp())
+	tc.tombstoneObjBat = colexec.AllocCNS3ResultBat(true, proc.Mp())
 
 	tc.srcRel = make(map[string]engine.Relation)
 	tc.srcReader = make(map[string]engine.Reader)
@@ -250,12 +249,13 @@ func (tc *TableClone) Prepare(proc *process.Process) error {
 
 	var (
 		err   error
-		txnOp client.TxnOperator
-
 		srcDB engine.Database
 		dstDB engine.Database
 	)
 
+	// A historical source belongs to this clone, even when a later
+	// preparation in the same statement uses the current transaction.
+	txnOp := proc.GetTxnOperator()
 	tc.Ctx.SrcCtx = proc.Ctx
 	if tc.Ctx.SrcObjDef.PubInfo != nil {
 		// the src table is a publication
@@ -269,14 +269,8 @@ func (tc *TableClone) Prepare(proc *process.Process) error {
 
 		// without setting this scan ts, we could read the newly created table !!!
 		if tc.Ctx.ScanSnapshot.TS != nil {
-			txnOp = proc.GetTxnOperator().CloneSnapshotOp(*tc.Ctx.ScanSnapshot.TS)
-			proc.SetCloneTxnOperator(txnOp)
+			txnOp = txnOp.CloneSnapshotOp(*tc.Ctx.ScanSnapshot.TS)
 		}
-	}
-
-	txnOp = proc.GetCloneTxnOperator()
-	if txnOp == nil {
-		txnOp = proc.GetTxnOperator()
 	}
 
 	if srcDB, err = tc.Ctx.Eng.Database(
@@ -428,7 +422,7 @@ func clone(
 		}
 
 		if dataObjBat.RowCount() != 0 {
-			if err = dstRel.Write(dstCtx, dataObjBat); err != nil {
+			if err = dstRel.Write(dstCtx, dataObjBat, colexec.CNS3ResultAttrs); err != nil {
 				return err
 			}
 		}
@@ -445,7 +439,7 @@ func clone(
 		}
 
 		if tombstoneObjBat.RowCount() != 0 {
-			if err = dstRel.Delete(dstCtx, tombstoneObjBat, ""); err != nil {
+			if err = dstRel.Delete(dstCtx, tombstoneObjBat, colexec.CNS3TombstoneResultAttrs, ""); err != nil {
 				return err
 			}
 		}

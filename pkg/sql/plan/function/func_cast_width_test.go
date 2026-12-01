@@ -77,13 +77,13 @@ func TestCastStringWidthContracts(t *testing.T) {
 			fc := NewFunctionTestCase(proc,
 				[]FunctionTestInput{NewFunctionTestInput(tc.source.ToType(), []string{input}, nil)},
 				NewFunctionTestResult(target, false, []string{tc.want}, nil),
-				func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) error {
+				func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 					from := vector.GenerateFunctionStrParameter(parameters[0])
 					to := result.(*vector.FunctionResult[types.Varlena])
 					if tc.source == types.T_json {
-						return jsonToStr(proc, context.Background(), from, to, length, nil, tc.strict, tc.allowTrim, tc.allowTrim, false, tc.allowTrim)
+						return jsonToStr(proc, context.Background(), from, to, length, tc.strict, tc.allowTrim, tc.allowTrim, false, tc.allowTrim)
 					}
-					return strToStr(context.Background(), proc, from, to, length, target, tc.strict, tc.allowTrim, tc.allowTrim, castModeNormal, nil)
+					return strToStr(context.Background(), proc, from, to, length, target, tc.strict, tc.allowTrim, tc.allowTrim, castModeNormal)
 				})
 			t.Cleanup(func() {
 				fc.Free()
@@ -110,7 +110,6 @@ func TestZeroWidthCharVarcharAssignment(t *testing.T) {
 		vector.FunctionResultWrapper,
 		*process.Process,
 		int,
-		*FunctionSelectList,
 	) error
 
 	run := func(
@@ -131,13 +130,13 @@ func TestZeroWidthCharVarcharAssignment(t *testing.T) {
 		var src *vector.Vector
 		switch sourceType {
 		case types.T_text:
-			src = vector.NewVec(types.T_text.ToType())
+			src = vector.NewVec(types.T_text.ToType(), proc.Mp())
 			require.NoError(t, vector.AppendBytes(src, []byte(input), false, proc.Mp()))
 		case types.T_int64:
-			src = vector.NewVec(types.T_int64.ToType())
+			src = vector.NewVec(types.T_int64.ToType(), proc.Mp())
 			require.NoError(t, vector.AppendFixed(src, int64(1), false, proc.Mp()))
 		case types.T_bool:
-			src = vector.NewVec(types.T_bool.ToType())
+			src = vector.NewVec(types.T_bool.ToType(), proc.Mp())
 			require.NoError(t, vector.AppendFixed(src, true, false, proc.Mp()))
 		default:
 			t.Fatalf("unsupported zero-width test source %s", sourceType)
@@ -145,13 +144,13 @@ func TestZeroWidthCharVarcharAssignment(t *testing.T) {
 		defer src.Free(proc.Mp())
 
 		target := types.New(targetType, 0, 0)
-		dst := vector.NewVec(target)
+		dst := vector.NewVec(target, proc.Mp())
 		defer dst.Free(proc.Mp())
 		result := vector.NewFunctionResultWrapper(target, proc.Mp())
 		defer result.Free()
 		require.NoError(t, result.PreExtendAndReset(1))
 
-		if err := cast([]*vector.Vector{src, dst}, result, proc, 1, nil); err != nil {
+		if err := cast([]*vector.Vector{src, dst}, result, proc, 1); err != nil {
 			return "", err
 		}
 		got, null := vector.GenerateFunctionStrParameter(result.GetResultVector()).GetStrValue(0)
@@ -276,13 +275,13 @@ func TestIsStrictSqlMode(t *testing.T) {
 func castTextToVarchar3(t *testing.T, proc *process.Process, input string) (string, error) {
 	t.Helper()
 	vc3 := types.New(types.T_varchar, 3, 0)
-	src := vector.NewVec(types.T_text.ToType())
+	src := vector.NewVec(types.T_text.ToType(), proc.Mp())
 	require.NoError(t, vector.AppendBytes(src, []byte(input), false, proc.Mp()))
-	dst := vector.NewVec(vc3)
+	dst := vector.NewVec(vc3, proc.Mp())
 	rs := vector.NewFunctionResultWrapper(vc3, proc.Mp())
 	defer rs.Free()
 	require.NoError(t, rs.PreExtendAndReset(1))
-	if err := NewAssignCast([]*vector.Vector{src, dst}, rs, proc, 1, nil); err != nil {
+	if err := NewAssignCast([]*vector.Vector{src, dst}, rs, proc, 1); err != nil {
 		return "", err
 	}
 	got, _ := vector.GenerateFunctionStrParameter(rs.GetResultVector()).GetStrValue(0)
@@ -328,13 +327,151 @@ func TestNewAssignCastHonorsSqlMode(t *testing.T) {
 
 	// DDL cast (NewStrictCast) never applies the trailing-space exemption.
 	proc := testutil.NewProcess(t)
-	src := vector.NewVec(types.T_text.ToType())
+	src := vector.NewVec(types.T_text.ToType(), proc.Mp())
 	require.NoError(t, vector.AppendBytes(src, []byte("abc   "), false, proc.Mp()))
-	dst := vector.NewVec(types.New(types.T_varchar, 3, 0))
+	dst := vector.NewVec(types.New(types.T_varchar, 3, 0), proc.Mp())
 	rs := vector.NewFunctionResultWrapper(types.New(types.T_varchar, 3, 0), proc.Mp())
 	defer rs.Free()
 	require.NoError(t, rs.PreExtendAndReset(1))
-	require.Error(t, NewStrictCast([]*vector.Vector{src, dst}, rs, proc, 1, nil))
+	require.Error(t, NewStrictCast([]*vector.Vector{src, dst}, rs, proc, 1))
+}
+
+func TestDecimalAssignmentChecksPrecisionInStrictMode(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		sqlMode string
+	}{
+		{name: "strict", sqlMode: "STRICT_TRANS_TABLES"},
+		{name: "non-strict"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			proc.SetResolveVariableFunc(func(name string, _, _ bool) (interface{}, error) {
+				if name == "sql_mode" {
+					return tc.sqlMode, nil
+				}
+				return nil, nil
+			})
+			source := vector.NewVec(types.T_bool.ToType(), proc.Mp())
+			defer source.Free(proc.Mp())
+			require.NoError(t, vector.AppendFixed(source, true, false, proc.Mp()))
+			targetType := types.New(types.T_decimal64, 1, 1)
+			target := vector.NewConstNull(targetType, 1, proc.Mp())
+			defer target.Free(proc.Mp())
+			result := vector.NewFunctionResultWrapper(targetType, proc.Mp())
+			defer result.Free()
+			require.NoError(t, result.PreExtendAndReset(1))
+			err := NewAssignCast([]*vector.Vector{source, target}, result, proc, 1)
+			if tc.sqlMode != "" {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, "0.9", vector.MustFixedColWithTypeCheck[types.Decimal64](result.GetResultVector())[0].Format(1))
+			}
+		})
+	}
+}
+
+func TestDateAssignmentKeepsZeroAndRejectsInvalidText(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	proc.SetResolveVariableFunc(func(name string, _, _ bool) (interface{}, error) {
+		if name == "sql_mode" {
+			return "", nil
+		}
+		return nil, nil
+	})
+	targetType := types.T_date.ToType()
+	target := vector.NewConstNull(targetType, 1, proc.Mp())
+	defer target.Free(proc.Mp())
+	for _, tc := range []struct {
+		value string
+		valid bool
+	}{
+		{"0000-00-00", true},
+		{"2020-00-00", false},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			source := testutil.MakeVarcharVector([]string{tc.value}, nil, proc.Mp())
+			defer source.Free(proc.Mp())
+			result := vector.NewFunctionResultWrapper(targetType, proc.Mp())
+			defer result.Free()
+			require.NoError(t, result.PreExtendAndReset(1))
+			err := NewAssignCast([]*vector.Vector{source, target}, result, proc, 1)
+			if tc.valid {
+				require.NoError(t, err)
+				require.Equal(t, types.ZeroDate, vector.MustFixedColWithTypeCheck[types.Date](result.GetResultVector())[0])
+			} else {
+				require.Error(t, err)
+			}
+		})
+	}
+}
+
+func TestTypedBinaryAssignmentPreservesShortPayload(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	targetType := types.New(types.T_binary, 4, 0)
+	source := vector.NewVec(targetType, proc.Mp())
+	defer source.Free(proc.Mp())
+	require.NoError(t, vector.AppendBytes(source, []byte{'A', 'B'}, false, proc.Mp()))
+	target := vector.NewConstNull(targetType, 1, proc.Mp())
+	defer target.Free(proc.Mp())
+	result := vector.NewFunctionResultWrapper(targetType, proc.Mp())
+	defer result.Free()
+	require.NoError(t, result.PreExtendAndReset(1))
+	require.NoError(t, NewAssignCast([]*vector.Vector{source, target}, result, proc, 1))
+	got, isNull := vector.GenerateFunctionStrParameter(result.GetResultVector()).GetStrValue(0)
+	require.False(t, isNull)
+	require.Equal(t, []byte{'A', 'B'}, got)
+}
+
+func TestAlterCopyCanNarrowDatetimeToDate(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	proc.SetResolveVariableFunc(func(name string, _, _ bool) (interface{}, error) {
+		if name == "sql_mode" {
+			return "STRICT_TRANS_TABLES", nil
+		}
+		return nil, nil
+	})
+	value, err := types.ParseDatetime("2024-01-02 11:22:33", 0)
+	require.NoError(t, err)
+	source := vector.NewVec(types.T_datetime.ToType(), proc.Mp())
+	defer source.Free(proc.Mp())
+	require.NoError(t, vector.AppendFixed(source, value, false, proc.Mp()))
+	targetType := types.T_date.ToType()
+	target := vector.NewConstNull(targetType, 1, proc.Mp())
+	defer target.Free(proc.Mp())
+	run := func() error {
+		result := vector.NewFunctionResultWrapper(targetType, proc.Mp())
+		defer result.Free()
+		require.NoError(t, result.PreExtendAndReset(1))
+		return NewAssignCast([]*vector.Vector{source, target}, result, proc, 1)
+	}
+	require.Error(t, run())
+	proc.Ctx = context.WithValue(proc.Ctx, defines.AlterCopyOpt{}, &plan.AlterCopyOpt{})
+	require.NoError(t, run())
+}
+
+func TestStrictBinaryAssignmentRejectsOverWidthValue(t *testing.T) {
+	for _, oid := range []types.T{types.T_binary, types.T_varbinary} {
+		t.Run(oid.String(), func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			proc.SetResolveVariableFunc(func(name string, _, _ bool) (interface{}, error) {
+				if name == "sql_mode" {
+					return "STRICT_TRANS_TABLES", nil
+				}
+				return nil, nil
+			})
+			source := testutil.MakeVarcharVector([]string{"ab"}, nil, proc.Mp())
+			defer source.Free(proc.Mp())
+			typ := types.New(oid, 1, 0)
+			target := vector.NewConstNull(typ, 1, proc.Mp())
+			defer target.Free(proc.Mp())
+			result := vector.NewFunctionResultWrapper(typ, proc.Mp())
+			defer result.Free()
+			require.NoError(t, result.PreExtendAndReset(1))
+			require.Error(t, NewAssignCast([]*vector.Vector{source, target}, result, proc, 1))
+		})
+	}
 }
 
 func TestAssignStringWidthWarningDiagnostics(t *testing.T) {
@@ -350,6 +487,8 @@ func TestAssignStringWidthWarningDiagnostics(t *testing.T) {
 		{name: "varchar non-space overflow", target: types.T_varchar, input: "abcd", want: "abc", wantWarning: true},
 		{name: "varchar multibyte overflow", target: types.T_varchar, input: "你好世界", want: "你好世", wantWarning: true},
 		{name: "varchar trailing space overflow", target: types.T_varchar, input: "abc ", want: "abc", wantWarning: true},
+		{name: "binary byte overflow", target: types.T_binary, input: "abcd", want: "abc", wantWarning: true},
+		{name: "varbinary byte overflow", target: types.T_varbinary, input: "abcd", want: "abc", wantWarning: true},
 		{name: "char trailing space exemption", target: types.T_char, input: "abc ", want: "abc", wantWarning: false},
 	}
 
@@ -358,17 +497,17 @@ func TestAssignStringWidthWarningDiagnostics(t *testing.T) {
 			proc := testutil.NewProcess(t)
 			session := &numericWarningSession{}
 			proc.Session = session
-			source := vector.NewVec(types.T_varchar.ToType())
+			source := vector.NewVec(types.T_varchar.ToType(), proc.Mp())
 			defer source.Free(proc.Mp())
 			require.NoError(t, vector.AppendBytes(source, []byte(tc.input), false, proc.Mp()))
 			target := types.New(tc.target, 3, 0)
-			destination := vector.NewVec(target)
+			destination := vector.NewVec(target, proc.Mp())
 			defer destination.Free(proc.Mp())
 			result := vector.NewFunctionResultWrapper(target, proc.Mp())
 			defer result.Free()
 			require.NoError(t, result.PreExtendAndReset(1))
 
-			require.NoError(t, NewAssignIgnoreCast([]*vector.Vector{source, destination}, result, proc, 1, nil))
+			require.NoError(t, NewAssignIgnoreCast([]*vector.Vector{source, destination}, result, proc, 1))
 			got, null := vector.GenerateFunctionStrParameter(result.GetResultVector()).GetStrValue(0)
 			require.False(t, null)
 			require.Equal(t, tc.want, string(got))
@@ -389,17 +528,17 @@ func TestAssignStringWidthWarningUsesExecutionAttemptSink(t *testing.T) {
 	sink := &numericWarningSession{}
 	proc.WarningSink = sink
 
-	source := vector.NewVec(types.T_varchar.ToType())
+	source := vector.NewVec(types.T_varchar.ToType(), proc.Mp())
 	defer source.Free(proc.Mp())
 	require.NoError(t, vector.AppendBytes(source, []byte("abcd"), false, proc.Mp()))
 	target := types.New(types.T_varchar, 3, 0)
-	destination := vector.NewVec(target)
+	destination := vector.NewVec(target, proc.Mp())
 	defer destination.Free(proc.Mp())
 	result := vector.NewFunctionResultWrapper(target, proc.Mp())
 	defer result.Free()
 	require.NoError(t, result.PreExtendAndReset(1))
 
-	require.NoError(t, NewAssignIgnoreCast([]*vector.Vector{source, destination}, result, proc, 1, nil))
+	require.NoError(t, NewAssignIgnoreCast([]*vector.Vector{source, destination}, result, proc, 1))
 	require.Nil(t, proc.Session)
 	require.Len(t, sink.warnings, 1)
 	require.Equal(t, moerr.WARN_DATA_TRUNCATED, sink.warnings[0].code)
@@ -434,7 +573,7 @@ func TestTinyTextAssignmentWidthUsesBytes(t *testing.T) {
 		t *testing.T,
 		sqlMode string,
 		input string,
-		cast func([]*vector.Vector, vector.FunctionResultWrapper, *process.Process, int, *FunctionSelectList) error,
+		cast func([]*vector.Vector, vector.FunctionResultWrapper, *process.Process, int) error,
 	) (string, error) {
 		t.Helper()
 		proc := testutil.NewProcess(t)
@@ -443,18 +582,18 @@ func TestTinyTextAssignmentWidthUsesBytes(t *testing.T) {
 			return sqlMode, nil
 		})
 
-		src := vector.NewVec(types.T_text.ToType())
+		src := vector.NewVec(types.T_text.ToType(), proc.Mp())
 		require.NoError(t, vector.AppendBytes(src, []byte(input), false, proc.Mp()))
 		defer src.Free(proc.Mp())
 
 		target := types.New(types.T_text, types.MaxTinyTextLen, 0)
-		dst := vector.NewVec(target)
+		dst := vector.NewVec(target, proc.Mp())
 		defer dst.Free(proc.Mp())
 		result := vector.NewFunctionResultWrapper(target, proc.Mp())
 		defer result.Free()
 		require.NoError(t, result.PreExtendAndReset(1))
 
-		if err := cast([]*vector.Vector{src, dst}, result, proc, 1, nil); err != nil {
+		if err := cast([]*vector.Vector{src, dst}, result, proc, 1); err != nil {
 			return "", err
 		}
 		got, null := vector.GenerateFunctionStrParameter(result.GetResultVector()).GetStrValue(0)
@@ -489,7 +628,7 @@ func TestTextBlobFamilyAssignmentWidthUsesBytes(t *testing.T) {
 		sourceType, targetType types.Type,
 		input []byte,
 		sqlMode string,
-		cast func([]*vector.Vector, vector.FunctionResultWrapper, *process.Process, int, *FunctionSelectList) error,
+		cast func([]*vector.Vector, vector.FunctionResultWrapper, *process.Process, int) error,
 	) ([]byte, []numericWarning, error) {
 		t.Helper()
 		proc := testutil.NewProcess(t)
@@ -500,16 +639,16 @@ func TestTextBlobFamilyAssignmentWidthUsesBytes(t *testing.T) {
 		session := &numericWarningSession{}
 		proc.Session = session
 
-		src := vector.NewVec(sourceType)
+		src := vector.NewVec(sourceType, proc.Mp())
 		require.NoError(t, vector.AppendBytes(src, input, false, proc.Mp()))
 		defer src.Free(proc.Mp())
-		dst := vector.NewVec(targetType)
+		dst := vector.NewVec(targetType, proc.Mp())
 		defer dst.Free(proc.Mp())
 		result := vector.NewFunctionResultWrapper(targetType, proc.Mp())
 		defer result.Free()
 		require.NoError(t, result.PreExtendAndReset(1))
 
-		err := cast([]*vector.Vector{src, dst}, result, proc, 1, nil)
+		err := cast([]*vector.Vector{src, dst}, result, proc, 1)
 		if err != nil {
 			return nil, session.warnings, err
 		}
@@ -601,18 +740,18 @@ func TestAssignmentCastTypedSource(t *testing.T) {
 	}
 	run := func(
 		proc *process.Process,
-		cast func([]*vector.Vector, vector.FunctionResultWrapper, *process.Process, int, *FunctionSelectList) error,
+		cast func([]*vector.Vector, vector.FunctionResultWrapper, *process.Process, int) error,
 	) (string, error) {
-		src := vector.NewVec(types.T_int64.ToType())
+		src := vector.NewVec(types.T_int64.ToType(), proc.Mp())
 		require.NoError(t, vector.AppendFixed(src, int64(12345), false, proc.Mp()))
 		defer src.Free(proc.Mp())
 		target := types.New(types.T_varchar, 3, 0)
-		dst := vector.NewVec(target)
+		dst := vector.NewVec(target, proc.Mp())
 		defer dst.Free(proc.Mp())
 		result := vector.NewFunctionResultWrapper(target, proc.Mp())
 		defer result.Free()
 		require.NoError(t, result.PreExtendAndReset(1))
-		if err := cast([]*vector.Vector{src, dst}, result, proc, 1, nil); err != nil {
+		if err := cast([]*vector.Vector{src, dst}, result, proc, 1); err != nil {
 			return "", err
 		}
 		got, _ := vector.GenerateFunctionStrParameter(result.GetResultVector()).GetStrValue(0)
@@ -667,7 +806,6 @@ func castGeometryToString(
 		vector.FunctionResultWrapper,
 		*process.Process,
 		int,
-		*FunctionSelectList,
 	) error,
 ) (string, error) {
 	t.Helper()
@@ -684,16 +822,16 @@ func castGeometryToString(
 		src, err = vector.NewConstBytes(sourceType.ToType(), payload, 1, proc.Mp())
 		require.NoError(t, err)
 	} else {
-		src = vector.NewVec(sourceType.ToType())
+		src = vector.NewVec(sourceType.ToType(), proc.Mp())
 		require.NoError(t, vector.AppendBytes(src, payload, false, proc.Mp()))
 	}
 	defer src.Free(proc.Mp())
-	dst := vector.NewVec(toType)
+	dst := vector.NewVec(toType, proc.Mp())
 	defer dst.Free(proc.Mp())
 	rs := vector.NewFunctionResultWrapper(toType, proc.Mp())
 	defer rs.Free()
 	require.NoError(t, rs.PreExtendAndReset(1))
-	if err := cast([]*vector.Vector{src, dst}, rs, proc, 1, nil); err != nil {
+	if err := cast([]*vector.Vector{src, dst}, rs, proc, 1); err != nil {
 		return "", err
 	}
 	got, _ := vector.GenerateFunctionStrParameter(rs.GetResultVector()).GetStrValue(0)
@@ -874,7 +1012,7 @@ func TestJSONBlobAssignmentWidthWarning(t *testing.T) {
 	input := `"` + strings.Repeat("x", types.MaxStringSize+1) + `"`
 	encoded := makeJSONEncodedFromText(t, []string{input}, nil)[0]
 
-	run := func(t *testing.T, sqlMode string, cast func([]*vector.Vector, vector.FunctionResultWrapper, *process.Process, int, *FunctionSelectList) error) ([]byte, *numericWarningSession, error) {
+	run := func(t *testing.T, sqlMode string, cast func([]*vector.Vector, vector.FunctionResultWrapper, *process.Process, int) error) ([]byte, *numericWarningSession, error) {
 		t.Helper()
 		proc := testutil.NewProcess(t)
 		proc.SetResolveVariableFunc(func(name string, _, _ bool) (interface{}, error) {
@@ -884,16 +1022,16 @@ func TestJSONBlobAssignmentWidthWarning(t *testing.T) {
 		session := &numericWarningSession{}
 		proc.Session = session
 
-		source := vector.NewVec(types.T_json.ToType())
+		source := vector.NewVec(types.T_json.ToType(), proc.Mp())
 		require.NoError(t, vector.AppendBytes(source, []byte(encoded), false, proc.Mp()))
 		defer source.Free(proc.Mp())
 		target := types.New(types.T_blob, types.MaxStringSize, 0)
-		destination := vector.NewVec(target)
+		destination := vector.NewVec(target, proc.Mp())
 		defer destination.Free(proc.Mp())
 		result := vector.NewFunctionResultWrapper(target, proc.Mp())
 		defer result.Free()
 		require.NoError(t, result.PreExtendAndReset(1))
-		err := cast([]*vector.Vector{source, destination}, result, proc, 1, nil)
+		err := cast([]*vector.Vector{source, destination}, result, proc, 1)
 		if err != nil {
 			return nil, session, err
 		}
@@ -942,8 +1080,8 @@ func TestCastBinaryAssignmentByteWidth(t *testing.T) {
 			t.Run(oid.String()+"/"+tc.name, func(t *testing.T) {
 				target := types.New(oid, 2, 0)
 				fc := NewFunctionTestCase(proc, []FunctionTestInput{NewFunctionTestInput(types.T_varchar.ToType(), []string{tc.input}, nil)}, NewFunctionTestResult(target, false, []string{tc.want}, nil),
-					func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-						return strToStr(proc.Ctx, proc, vector.GenerateFunctionStrParameter(parameters[0]), result.(*vector.FunctionResult[types.Varlena]), length, target, tc.strict, true, true, tc.mode, selectList)
+					func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+						return strToStr(proc.Ctx, proc, vector.GenerateFunctionStrParameter(parameters[0]), result.(*vector.FunctionResult[types.Varlena]), length, target, tc.strict, true, true, tc.mode)
 					})
 				t.Cleanup(fc.Free)
 				actual, err := fc.DebugRun()
@@ -980,7 +1118,7 @@ func TestRegisteredCastOpaqueZeroWidthPreservesConsumerState(t *testing.T) {
 		for _, oid := range []types.T{types.T_blob, types.T_text, types.T_binary} {
 			t.Run(state.name+"/"+oid.String(), func(t *testing.T) {
 				proc := testutil.NewProcess(t)
-				source := vector.NewVec(oid.ToType())
+				source := vector.NewVec(oid.ToType(), proc.Mp())
 				t.Cleanup(func() { source.Free(proc.Mp()) })
 				require.NoError(t, vector.AppendBytes(source, state.data, false, proc.Mp()))
 				targetType := types.T_varbinary.ToType()
@@ -1015,7 +1153,7 @@ func TestRegisteredCastZeroWidthSQLAssignment(t *testing.T) {
 			t.Run(oid.String()+"/"+tc.name, func(t *testing.T) {
 				proc := testutil.NewProcess(t)
 				proc.SetResolveVariableFunc(func(string, bool, bool) (any, error) { return tc.mode, nil })
-				source := vector.NewVec(types.T_varchar.ToType())
+				source := vector.NewVec(types.T_varchar.ToType(), proc.Mp())
 				t.Cleanup(func() { source.Free(proc.Mp()) })
 				require.NoError(t, vector.AppendBytes(source, []byte("x"), false, proc.Mp()))
 				targetType := types.New(oid, 0, 0)

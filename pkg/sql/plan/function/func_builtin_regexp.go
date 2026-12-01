@@ -26,7 +26,6 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/internal/regexp"
 
 	"github.com/matrixorigin/matrixone/pkg/common/collation"
@@ -54,25 +53,25 @@ func newOpBuiltInRegexp() *opBuiltInRegexp {
 	return &opBuiltInRegexp{}
 }
 
-func (op *opBuiltInRegexp) likeFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func (op *opBuiltInRegexp) likeFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	// LIKE compares with the character equivalence of its resolved text
 	// collation: utf8mb4_general_ci per-character weights, UCA 4.0.0 weight
 	// streams for the unicode_ci family, and the byte matcher for binary
 	// string domains (issue #31175).
 	fold := likeFoldModeFor(parameters[0].GetType().Charset)
 	if len(parameters) == 3 {
-		return op.likeFnWithEscape(parameters, result, proc, length, selectList, fold, false)
+		return op.likeFnWithEscape(parameters, result, proc, length, fold, false)
 	}
 
 	// MySQL compares byte-wise when either LIKE operand is a binary
 	// string, so the pattern domain participates in the routing exactly
 	// as the subject domain does (issue #31175).
-	uniformBinary, perRow := stringDomainMode(parameters[0])
-	patternBinary, patternPerRow := stringDomainMode(parameters[1])
-	if uniformBinary || perRow || patternBinary || patternPerRow {
+	uniformBinary := isBinaryStringVector(parameters[0], result.ArgumentIsBin(0))
+	patternBinary := isBinaryStringVector(parameters[1], result.ArgumentIsBin(1))
+	if uniformBinary || patternBinary {
 		return op.likeByStringDomain(
-			parameters, result, proc, length, selectList, uniformBinary, perRow,
-			patternBinary, patternPerRow,
+			parameters, result, proc, length, uniformBinary,
+			patternBinary,
 			[]byte{byte(DefaultEscapeChar)}, true, fold)
 	}
 
@@ -81,7 +80,7 @@ func (op *opBuiltInRegexp) likeFn(parameters []*vector.Vector, result vector.Fun
 	// represent, so unicode_ci patterns use the per-character matcher.
 	if fold == likeFoldUnicodeCI {
 		return op.likeByStringDomain(
-			parameters, result, proc, length, selectList, false, false, false, false,
+			parameters, result, proc, length, false, false,
 			[]byte{byte(DefaultEscapeChar)}, true, fold)
 	}
 
@@ -90,7 +89,7 @@ func (op *opBuiltInRegexp) likeFn(parameters []*vector.Vector, result vector.Fun
 	rs := vector.MustFunctionResult[bool](result)
 
 	// optimize rule for some special case.
-	if parameters[1].IsConst() && !selectList.IgnoreAllRow() && selectList.ShouldEvalAllRow() {
+	if parameters[1].IsConst() {
 		if fold == likeFoldGeneralCI {
 			if optimized, err := tryGeneralCIPrefixLike(proc.Ctx, p1, p2, rs, length); optimized {
 				return err
@@ -111,13 +110,13 @@ func (op *opBuiltInRegexp) likeFn(parameters []*vector.Vector, result vector.Fun
 	}
 
 	return opBinaryBytesBytesToFixedWithErrorCheck[bool](parameters, result, proc, length,
-		op.regMap.likeMatchFn(proc.Ctx, parameters[1].IsConst(), DefaultEscapeChar, true, fold), selectList)
+		op.regMap.likeMatchFn(proc.Ctx, parameters[1].IsConst(), DefaultEscapeChar, true, fold))
 }
 
-func (op *opBuiltInRegexp) iLikeFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func (op *opBuiltInRegexp) iLikeFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	if len(parameters) == 3 {
 		// ILIKE keeps its historical fold-on-every-domain behavior.
-		return op.likeFnWithEscape(parameters, result, proc, length, selectList, likeFoldILike, true)
+		return op.likeFnWithEscape(parameters, result, proc, length, likeFoldILike, true)
 	}
 
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
@@ -125,7 +124,7 @@ func (op *opBuiltInRegexp) iLikeFn(parameters []*vector.Vector, result vector.Fu
 	rs := vector.MustFunctionResult[bool](result)
 
 	// optimize rule for some special case.
-	if parameters[1].IsConst() && !selectList.IgnoreAllRow() && selectList.ShouldEvalAllRow() {
+	if parameters[1].IsConst() {
 		canOptimize, err := optimizeRuleForLike(proc.Ctx, p1, p2, rs, length, ilikeFold)
 		if canOptimize {
 			return err
@@ -133,7 +132,7 @@ func (op *opBuiltInRegexp) iLikeFn(parameters []*vector.Vector, result vector.Fu
 	}
 
 	return opBinaryBytesBytesToFixedWithErrorCheck[bool](parameters, result, proc, length,
-		op.regMap.likeMatchFn(proc.Ctx, parameters[1].IsConst(), DefaultEscapeChar, true, likeFoldILike), selectList)
+		op.regMap.likeMatchFn(proc.Ctx, parameters[1].IsConst(), DefaultEscapeChar, true, likeFoldILike))
 }
 
 func (op *opBuiltInRegexp) likeFnWithEscape(
@@ -141,7 +140,6 @@ func (op *opBuiltInRegexp) likeFnWithEscape(
 	result vector.FunctionResultWrapper,
 	proc *process.Process,
 	length int,
-	selectList *FunctionSelectList,
 	fold likeFoldMode,
 	foldBinaryDomain bool,
 ) error {
@@ -163,12 +161,12 @@ func (op *opBuiltInRegexp) likeFnWithEscape(
 		return moerr.NewInvalidInputNoCtx("Incorrect arguments to ESCAPE")
 	}
 
-	uniformBinary, perRow := stringDomainMode(parameters[0])
-	patternBinary, patternPerRow := stringDomainMode(parameters[1])
-	if !foldBinaryDomain && (uniformBinary || perRow || patternBinary || patternPerRow) {
+	uniformBinary := isBinaryStringVector(parameters[0], result.ArgumentIsBin(0))
+	patternBinary := isBinaryStringVector(parameters[1], result.ArgumentIsBin(1))
+	if !foldBinaryDomain && (uniformBinary || patternBinary) {
 		return op.likeByStringDomain(
-			parameters[:2], result, proc, length, selectList, uniformBinary, perRow,
-			patternBinary, patternPerRow,
+			parameters[:2], result, proc, length, uniformBinary,
+			patternBinary,
 			escapeBytes, escapeEnabled, fold)
 	}
 	if !escapeIsNull && (!utf8.Valid(escapeBytes) || utf8.RuneCount(escapeBytes) > 1) {
@@ -177,7 +175,7 @@ func (op *opBuiltInRegexp) likeFnWithEscape(
 	if fold == likeFoldUnicodeCI {
 		// The weight-stream matcher owns unicode_ci escapes as well.
 		return op.likeByStringDomain(
-			parameters[:2], result, proc, length, selectList, false, false, false, false,
+			parameters[:2], result, proc, length, false, false,
 			escapeBytes, escapeEnabled, fold)
 	}
 	var escape rune
@@ -185,7 +183,7 @@ func (op *opBuiltInRegexp) likeFnWithEscape(
 		escape, _ = utf8.DecodeRune(escapeBytes)
 	}
 	return opBinaryBytesBytesToFixedWithErrorCheck[bool](parameters[:2], result, proc, length,
-		op.regMap.likeMatchFn(proc.Ctx, parameters[1].IsConst(), escape, escapeEnabled, fold), selectList)
+		op.regMap.likeMatchFn(proc.Ctx, parameters[1].IsConst(), escape, escapeEnabled, fold))
 }
 
 func (op *opBuiltInRegexp) likeByStringDomain(
@@ -193,9 +191,8 @@ func (op *opBuiltInRegexp) likeByStringDomain(
 	result vector.FunctionResultWrapper,
 	proc *process.Process,
 	length int,
-	selectList *FunctionSelectList,
-	uniformBinary, perRow bool,
-	patternBinary, patternPerRow bool,
+	uniformBinary bool,
+	patternBinary bool,
 	escapeBytes []byte,
 	escapeEnabled bool,
 	fold likeFoldMode,
@@ -218,12 +215,6 @@ func (op *opBuiltInRegexp) likeByStringDomain(
 	compiledPatternReady := false
 	defer compiledPattern.free()
 	for row := uint64(0); row < uint64(length); row++ {
-		if functionRowSkipped(selectList, row) {
-			if err := rs.Append(false, true); err != nil {
-				return err
-			}
-			continue
-		}
 		value, valueNull := values.GetStrValue(row)
 		pattern, patternNull := patterns.GetStrValue(row)
 		if valueNull || patternNull {
@@ -234,8 +225,8 @@ func (op *opBuiltInRegexp) likeByStringDomain(
 		}
 		var matched bool
 		var err error
-		if binaryStringAt(parameters[0], int(row), uniformBinary, perRow) ||
-			binaryStringAt(parameters[1], int(row), patternBinary, patternPerRow) {
+		if uniformBinary ||
+			patternBinary {
 			if escapeEnabled && len(escapeBytes) != 1 {
 				return moerr.NewInvalidInputNoCtx("Incorrect arguments to ESCAPE")
 			}
@@ -939,7 +930,7 @@ func optimizeRuleForLike(ctx context.Context, p1, p2 vector.FunctionParameterWra
 	specialFnForV func([]byte) []byte) (bool, error) {
 	pat, null := p2.GetStrValue(0)
 	if null {
-		nulls.AddRange(rs.GetResultVector().GetNulls(), 0, uint64(length))
+		rs.GetResultVector().GetNulls().AddRange(0, uint64(length))
 		return true, nil
 	}
 	pat = specialFnForV(pat)
@@ -1228,12 +1219,12 @@ func optimizeAnchoredLikeSegments(ctx context.Context, p1 vector.FunctionParamet
 	return false, nil
 }
 
-func (op *opBuiltInRegexp) builtInRegMatch(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return op.builtInRegexpPredicate(parameters, result, length, selectList, false, false)
+func (op *opBuiltInRegexp) builtInRegMatch(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	return op.builtInRegexpPredicate(parameters, result, length, false, false)
 }
 
-func (op *opBuiltInRegexp) builtInNotRegMatch(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return op.builtInRegexpPredicate(parameters, result, length, selectList, false, true)
+func (op *opBuiltInRegexp) builtInNotRegMatch(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	return op.builtInRegexpPredicate(parameters, result, length, false, true)
 }
 
 // builtInRegexpPredicate is shared by REGEXP/RLIKE, NOT REGEXP and
@@ -1244,7 +1235,6 @@ func (op *opBuiltInRegexp) builtInRegexpPredicate(
 	parameters []*vector.Vector,
 	result vector.FunctionResultWrapper,
 	length int,
-	selectList *FunctionSelectList,
 	like, negate bool,
 ) error {
 	if len(parameters) < 2 || len(parameters) > 3 || (!like && len(parameters) != 2) {
@@ -1256,7 +1246,8 @@ func (op *opBuiltInRegexp) builtInRegexpPredicate(
 	// match domain still override this default (issue #31175).
 	collationCaseInsensitive := types.IsCaseInsensitiveCollation(parameters[0].GetType().Charset)
 	if len(parameters) == 2 && !parameters[0].HasNull() {
-		if binary, uniform := regexpMatchDomainUniform(parameters); uniform {
+		{
+			binary := regexpMatchDomainBinary(parameters, result)
 			defaultMatchType := "c"
 			pureDefaultMatchType := ""
 			if collationCaseInsensitive && !binary {
@@ -1277,7 +1268,7 @@ func (op *opBuiltInRegexp) builtInRegexpPredicate(
 						match = !match
 					}
 					return match, err
-				}, selectList)
+				})
 		}
 	}
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
@@ -1289,12 +1280,6 @@ func (op *opBuiltInRegexp) builtInRegexpPredicate(
 	rs := vector.MustFunctionResult[bool](result)
 
 	for i := uint64(0); i < uint64(length); i++ {
-		if regexpRowMasked(selectList, i) {
-			if err := rs.Append(false, true); err != nil {
-				return err
-			}
-			continue
-		}
 		subject, subjectNull := p1.GetStrValue(i)
 		pattern, patternNull := p2.GetStrValue(i)
 		matchType, matchTypeNull := []byte("c"), false
@@ -1326,7 +1311,7 @@ func (op *opBuiltInRegexp) builtInRegexpPredicate(
 		}
 
 		patternString := functionUtil.QuickBytesToStr(pattern)
-		binary := regexpMatchUsesBinary(parameters, int(i))
+		binary := regexpMatchUsesBinary(parameters, result, int(i))
 		// Without an explicit match_type case flag, a case-insensitive text
 		// collation supplies the default; a binary match domain stays
 		// case-sensitive unless the caller asked for i (issue #31175).
@@ -1399,7 +1384,7 @@ func (op *opBuiltInRegexp) builtInRegexpPredicate(
 	return nil
 }
 
-func (op *opBuiltInRegexp) builtInRegexpSubstr(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func (op *opBuiltInRegexp) builtInRegexpSubstr(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	p2 := vector.GenerateFunctionStrParameter(parameters[1])
 
@@ -1407,15 +1392,9 @@ func (op *opBuiltInRegexp) builtInRegexpSubstr(parameters []*vector.Vector, resu
 	switch len(parameters) {
 	case 2:
 		for i := uint64(0); i < uint64(length); i++ {
-			if regexpRowMasked(selectList, i) {
-				if err := rs.AppendBytes(nil, true); err != nil {
-					return err
-				}
-				continue
-			}
 			v1, null1 := p1.GetStrValue(i)
 			v2, null2 := p2.GetStrValue(i)
-			matchingIsBinary := regexpMatchUsesBinary(parameters, int(i))
+			matchingIsBinary := regexpMatchUsesBinary(parameters, result, int(i))
 			if null2 {
 				if err := rs.AppendBytes(nil, true); err != nil {
 					return err
@@ -1439,27 +1418,16 @@ func (op *opBuiltInRegexp) builtInRegexpSubstr(parameters []*vector.Vector, resu
 				if err = rs.AppendBytes(functionUtil.QuickStrToBytes(res), !match); err != nil {
 					return err
 				}
-				if match {
-					if err = setRegexpResultDomain(rs.GetResultVector(), int(i), matchingIsBinary, proc); err != nil {
-						return err
-					}
-				}
 			}
 		}
 
 	case 3:
 		positions := vector.GenerateFunctionFixedTypeParameter[int64](parameters[2])
 		for i := uint64(0); i < uint64(length); i++ {
-			if regexpRowMasked(selectList, i) {
-				if err := rs.AppendBytes(nil, true); err != nil {
-					return err
-				}
-				continue
-			}
 			v1, null1 := p1.GetStrValue(i)
 			v2, null2 := p2.GetStrValue(i)
 			pos, null3 := positions.GetValue(i)
-			matchingIsBinary := regexpMatchUsesBinary(parameters, int(i))
+			matchingIsBinary := regexpMatchUsesBinary(parameters, result, int(i))
 			if null2 {
 				if err := rs.AppendBytes(nil, true); err != nil {
 					return err
@@ -1483,11 +1451,6 @@ func (op *opBuiltInRegexp) builtInRegexpSubstr(parameters []*vector.Vector, resu
 				if err = rs.AppendBytes(functionUtil.QuickStrToBytes(res), !match); err != nil {
 					return err
 				}
-				if match {
-					if err = setRegexpResultDomain(rs.GetResultVector(), int(i), matchingIsBinary, proc); err != nil {
-						return err
-					}
-				}
 			}
 		}
 
@@ -1499,17 +1462,11 @@ func (op *opBuiltInRegexp) builtInRegexpSubstr(parameters []*vector.Vector, resu
 			matchTypes = vector.GenerateFunctionStrParameter(parameters[4])
 		}
 		for i := uint64(0); i < uint64(length); i++ {
-			if regexpRowMasked(selectList, i) {
-				if err := rs.AppendBytes(nil, true); err != nil {
-					return err
-				}
-				continue
-			}
 			v1, null1 := p1.GetStrValue(i)
 			v2, null2 := p2.GetStrValue(i)
 			pos, null3 := positions.GetValue(i)
 			ocur, null4 := occurrences.GetValue(i)
-			matchingIsBinary := regexpMatchUsesBinary(parameters, int(i))
+			matchingIsBinary := regexpMatchUsesBinary(parameters, result, int(i))
 			pureMatchType := ""
 			if len(parameters) == 5 {
 				matchType, matchTypeNull := matchTypes.GetStrValue(i)
@@ -1550,11 +1507,6 @@ func (op *opBuiltInRegexp) builtInRegexpSubstr(parameters []*vector.Vector, resu
 				if err = rs.AppendBytes(functionUtil.QuickStrToBytes(res), !match); err != nil {
 					return err
 				}
-				if match {
-					if err = setRegexpResultDomain(rs.GetResultVector(), int(i), matchingIsBinary, proc); err != nil {
-						return err
-					}
-				}
 			}
 		}
 		return nil
@@ -1563,7 +1515,7 @@ func (op *opBuiltInRegexp) builtInRegexpSubstr(parameters []*vector.Vector, resu
 	return nil
 }
 
-func (op *opBuiltInRegexp) builtInRegexpInstr(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func (op *opBuiltInRegexp) builtInRegexpInstr(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	p2 := vector.GenerateFunctionStrParameter(parameters[1])
 
@@ -1571,15 +1523,9 @@ func (op *opBuiltInRegexp) builtInRegexpInstr(parameters []*vector.Vector, resul
 	switch len(parameters) {
 	case 2:
 		for i := uint64(0); i < uint64(length); i++ {
-			if regexpRowMasked(selectList, i) {
-				if err := rs.Append(0, true); err != nil {
-					return err
-				}
-				continue
-			}
 			v1, null1 := p1.GetStrValue(i)
 			v2, null2 := p2.GetStrValue(i)
-			matchingIsBinary := regexpMatchUsesBinary(parameters, int(i))
+			matchingIsBinary := regexpMatchUsesBinary(parameters, result, int(i))
 			if null2 {
 				if err := rs.Append(0, true); err != nil {
 					return err
@@ -1611,16 +1557,10 @@ func (op *opBuiltInRegexp) builtInRegexpInstr(parameters []*vector.Vector, resul
 	case 3:
 		positions := vector.GenerateFunctionFixedTypeParameter[int64](parameters[2])
 		for i := uint64(0); i < uint64(length); i++ {
-			if regexpRowMasked(selectList, i) {
-				if err := rs.Append(0, true); err != nil {
-					return err
-				}
-				continue
-			}
 			v1, null1 := p1.GetStrValue(i)
 			v2, null2 := p2.GetStrValue(i)
 			pos, null3 := positions.GetValue(i)
-			matchingIsBinary := regexpMatchUsesBinary(parameters, int(i))
+			matchingIsBinary := regexpMatchUsesBinary(parameters, result, int(i))
 			if null2 {
 				if err := rs.Append(0, true); err != nil {
 					return err
@@ -1651,17 +1591,11 @@ func (op *opBuiltInRegexp) builtInRegexpInstr(parameters []*vector.Vector, resul
 		positions := vector.GenerateFunctionFixedTypeParameter[int64](parameters[2])
 		occurrences := vector.GenerateFunctionFixedTypeParameter[int64](parameters[3])
 		for i := uint64(0); i < uint64(length); i++ {
-			if regexpRowMasked(selectList, i) {
-				if err := rs.Append(0, true); err != nil {
-					return err
-				}
-				continue
-			}
 			v1, null1 := p1.GetStrValue(i)
 			v2, null2 := p2.GetStrValue(i)
 			pos, null3 := positions.GetValue(i)
 			ocur, null4 := occurrences.GetValue(i)
-			matchingIsBinary := regexpMatchUsesBinary(parameters, int(i))
+			matchingIsBinary := regexpMatchUsesBinary(parameters, result, int(i))
 			if null2 {
 				if err := rs.Append(0, true); err != nil {
 					return err
@@ -1698,18 +1632,12 @@ func (op *opBuiltInRegexp) builtInRegexpInstr(parameters []*vector.Vector, resul
 			matchTypes = vector.GenerateFunctionStrParameter(parameters[5])
 		}
 		for i := uint64(0); i < uint64(length); i++ {
-			if regexpRowMasked(selectList, i) {
-				if err := rs.Append(0, true); err != nil {
-					return err
-				}
-				continue
-			}
 			v1, null1 := p1.GetStrValue(i)
 			v2, null2 := p2.GetStrValue(i)
 			pos, null3 := positions.GetValue(i)
 			ocur, null4 := occurrences.GetValue(i)
 			resOp, null5 := resultOption.GetValue(i)
-			matchingIsBinary := regexpMatchUsesBinary(parameters, int(i))
+			matchingIsBinary := regexpMatchUsesBinary(parameters, result, int(i))
 			pureMatchType := ""
 			if len(parameters) == 6 {
 				matchType, matchTypeNull := matchTypes.GetStrValue(i)
@@ -1756,30 +1684,24 @@ func (op *opBuiltInRegexp) builtInRegexpInstr(parameters []*vector.Vector, resul
 	return nil
 }
 
-func (op *opBuiltInRegexp) builtInRegexpLike(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return op.builtInRegexpPredicate(parameters, result, length, selectList, true, false)
+func (op *opBuiltInRegexp) builtInRegexpLike(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	return op.builtInRegexpPredicate(parameters, result, length, true, false)
 }
 
-func (op *opBuiltInRegexp) builtInRegexpReplace(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func (op *opBuiltInRegexp) builtInRegexpReplace(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	p1 := vector.GenerateFunctionStrParameter(parameters[0]) // expr
 	p2 := vector.GenerateFunctionStrParameter(parameters[1]) // pat
 	p3 := vector.GenerateFunctionStrParameter(parameters[2]) // repl
 	rs := vector.MustFunctionResult[types.Varlena](result)
-	replacementConverter := newRegexpReplacementDomainConverter(parameters[2])
+	replacementConverter := newRegexpReplacementDomainConverter(parameters[2], result.ArgumentIsBin(2))
 
 	switch len(parameters) {
 	case 3:
 		for i := uint64(0); i < uint64(length); i++ {
-			if regexpRowMasked(selectList, i) {
-				if err := rs.AppendBytes(nil, true); err != nil {
-					return err
-				}
-				continue
-			}
 			v1, null1 := p1.GetStrValue(i)
 			v2, null2 := p2.GetStrValue(i)
 			v3, null3 := p3.GetStrValue(i)
-			matchingIsBinary := regexpMatchUsesBinary(parameters, int(i))
+			matchingIsBinary := regexpMatchUsesBinary(parameters, result, int(i))
 			if null2 {
 				if err := rs.AppendBytes(nil, true); err != nil {
 					return err
@@ -1806,26 +1728,17 @@ func (op *opBuiltInRegexp) builtInRegexpReplace(parameters []*vector.Vector, res
 				if err = rs.AppendBytes([]byte(val), false); err != nil {
 					return err
 				}
-				if err = setRegexpResultDomain(rs.GetResultVector(), int(i), matchingIsBinary, proc); err != nil {
-					return err
-				}
 			}
 		}
 
 	case 4:
 		p4 := vector.GenerateFunctionFixedTypeParameter[int64](parameters[3])
 		for i := uint64(0); i < uint64(length); i++ {
-			if regexpRowMasked(selectList, i) {
-				if err := rs.AppendBytes(nil, true); err != nil {
-					return err
-				}
-				continue
-			}
 			v1, null1 := p1.GetStrValue(i)
 			v2, null2 := p2.GetStrValue(i)
 			v3, null3 := p3.GetStrValue(i)
 			v4, null4 := p4.GetValue(i)
-			matchingIsBinary := regexpMatchUsesBinary(parameters, int(i))
+			matchingIsBinary := regexpMatchUsesBinary(parameters, result, int(i))
 			if null2 {
 				if err := rs.AppendBytes(nil, true); err != nil {
 					return err
@@ -1852,9 +1765,6 @@ func (op *opBuiltInRegexp) builtInRegexpReplace(parameters []*vector.Vector, res
 				if err = rs.AppendBytes([]byte(val), false); err != nil {
 					return err
 				}
-				if err = setRegexpResultDomain(rs.GetResultVector(), int(i), matchingIsBinary, proc); err != nil {
-					return err
-				}
 			}
 		}
 
@@ -1866,18 +1776,12 @@ func (op *opBuiltInRegexp) builtInRegexpReplace(parameters []*vector.Vector, res
 			matchTypes = vector.GenerateFunctionStrParameter(parameters[5])
 		}
 		for i := uint64(0); i < uint64(length); i++ {
-			if regexpRowMasked(selectList, i) {
-				if err := rs.AppendBytes(nil, true); err != nil {
-					return err
-				}
-				continue
-			}
 			v1, null1 := p1.GetStrValue(i)
 			v2, null2 := p2.GetStrValue(i)
 			v3, null3 := p3.GetStrValue(i)
 			v4, null4 := p4.GetValue(i)
 			v5, null5 := p5.GetValue(i)
-			matchingIsBinary := regexpMatchUsesBinary(parameters, int(i))
+			matchingIsBinary := regexpMatchUsesBinary(parameters, result, int(i))
 			pureMatchType := ""
 			if len(parameters) == 6 {
 				matchType, matchTypeNull := matchTypes.GetStrValue(i)
@@ -1928,9 +1832,6 @@ func (op *opBuiltInRegexp) builtInRegexpReplace(parameters []*vector.Vector, res
 				if err = rs.AppendBytes([]byte(val), false); err != nil {
 					return err
 				}
-				if err = setRegexpResultDomain(rs.GetResultVector(), int(i), matchingIsBinary, proc); err != nil {
-					return err
-				}
 			}
 		}
 	}
@@ -1941,10 +1842,10 @@ func (op *opBuiltInRegexp) builtInRegexpReplace(parameters []*vector.Vector, res
 // function: only the subject and pattern select text or byte matching. Other
 // string arguments, such as REGEXP_REPLACE's replacement, may have separate
 // compatibility rules but never change the matcher domain.
-func regexpMatchUsesBinary(parameters []*vector.Vector, row int) bool {
+func regexpMatchUsesBinary(parameters []*vector.Vector, result vector.FunctionResultWrapper, row int) bool {
 	operandCount := min(RegexpMatchStringOperandCount, len(parameters))
 	for i := 0; i < operandCount; i++ {
-		if parameters[i].GetIsBinaryStringAt(row) {
+		if isBinaryStringVector(parameters[i], result.ArgumentIsBin(i)) {
 			return true
 		}
 	}
@@ -1953,18 +1854,19 @@ func regexpMatchUsesBinary(parameters []*vector.Vector, row int) bool {
 
 type regexpReplacementDomainConverter struct {
 	parameter             *vector.Vector
+	isBin                 bool
 	mayBeBinary           bool
 	constant              bool
 	constantText          string
 	constantTextConverted bool
 }
 
-func newRegexpReplacementDomainConverter(parameter *vector.Vector) regexpReplacementDomainConverter {
+func newRegexpReplacementDomainConverter(parameter *vector.Vector, isBin bool) regexpReplacementDomainConverter {
 	return regexpReplacementDomainConverter{
-		parameter: parameter,
-		mayBeBinary: types.StaticStringDomain(*parameter.GetType()) == types.StringDomainBinary ||
-			parameter.HasBinaryStringMetadata(),
-		constant: parameter.IsConst(),
+		parameter:   parameter,
+		isBin:       isBin,
+		mayBeBinary: isBinaryStringVector(parameter, isBin),
+		constant:    parameter.IsConst(),
 	}
 }
 
@@ -1973,7 +1875,7 @@ func (c *regexpReplacementDomainConverter) forMatchDomain(
 	row int,
 	matchingIsBinary bool,
 ) string {
-	if !c.mayBeBinary || matchingIsBinary || !c.parameter.GetIsBinaryStringAt(row) {
+	if !c.mayBeBinary || matchingIsBinary || !isBinaryStringVector(c.parameter, c.isBin) {
 		return replacement
 	}
 	if !c.constant {
@@ -2195,38 +2097,17 @@ func regexpWindows1252Rune(value byte) rune {
 	}
 }
 
-// regexpMatchDomainUniform identifies the common no-row-metadata case so
-// boolean predicates retain the allocation-free vectorized executor. Mixed
-// prepared/user-variable batches fall back to the row-aware loop above.
-func regexpMatchDomainUniform(parameters []*vector.Vector) (binary, uniform bool) {
+// regexpMatchDomainBinary reports whether any match operand is a byte string;
+// MySQL then matches byte-wise and case-sensitively.
+func regexpMatchDomainBinary(parameters []*vector.Vector, result vector.FunctionResultWrapper) (binary bool) {
 	operandCount := min(RegexpMatchStringOperandCount, len(parameters))
 	for i := 0; i < operandCount; i++ {
 		parameter := parameters[i]
-		if parameter.HasBinaryStringRows() {
-			return false, false
-		}
-		if types.StaticStringDomain(*parameter.GetType()) == types.StringDomainBinary ||
-			parameter.GetIsBinaryString() {
+		if isBinaryStringVector(parameter, result.ArgumentIsBin(i)) {
 			binary = true
 		}
 	}
-	return binary, true
-}
-
-func setRegexpResultDomain(result *vector.Vector, row int, matchingIsBinary bool, proc *process.Process) error {
-	domain := types.RuntimeStringText
-	if matchingIsBinary {
-		domain = types.RuntimeStringBinary
-	}
-	if (domain == types.RuntimeStringBinary) ==
-		(types.StaticStringDomain(*result.GetType()) == types.StringDomainBinary) {
-		domain = types.RuntimeStringInherit
-	}
-	return result.SetRuntimeStringDomainAtWithMP(row, domain, proc.Mp())
-}
-
-func regexpRowMasked(selectList *FunctionSelectList, row uint64) bool {
-	return selectList != nil && selectList.Contains(row)
+	return binary
 }
 
 type regexpSet struct {

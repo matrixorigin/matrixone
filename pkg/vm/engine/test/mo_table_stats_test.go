@@ -32,8 +32,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	testutil2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/test/testutil"
 	"github.com/stretchr/testify/require"
@@ -326,9 +326,10 @@ func TestHandleGetChangedList(t *testing.T) {
 
 	rowsCnt := 8192 * 2
 
-	dbBatch := catalog.MockBatch(schema, rowsCnt)
+	dbBatch := testutils.MockSchemaBatch(schema, rowsCnt)
 	defer dbBatch.Close()
-	bat := containers.ToCNBatch(dbBatch)
+	bat := dbBatch.AsBatch()
+	batAttrs := schema.Attrs()
 
 	dbName := "db1"
 	tblNames := []string{"test1", "test2", "test3"}
@@ -344,7 +345,7 @@ func TestHandleGetChangedList(t *testing.T) {
 		schema.Name = tblNames[i]
 		txnop = p.StartCNTxn()
 		rel := p.CreateTableInDB(txnop, dbName, schema)
-		require.NoError(t, rel.Write(p.Ctx, bat))
+		require.NoError(t, rel.Write(p.Ctx, bat, batAttrs))
 		require.NoError(t, txnop.Commit(p.Ctx))
 
 		// The original data size exercises CN-created multi-block objects.

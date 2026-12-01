@@ -305,7 +305,7 @@ func TestAsciiKeepsLegacyUint8ResultWrapper(t *testing.T) {
 		defer result.Free()
 		require.NoError(t, result.PreExtendAndReset(1))
 		require.NoError(t, AsciiString(
-			[]*vector.Vector{input}, result, proc, 1, nil))
+			[]*vector.Vector{input}, result, proc, 1))
 		require.Equal(t, []uint8{65}, vector.MustFixedColNoTypeCheck[uint8](result.GetResultVector()))
 	})
 	t.Run("signed integer", func(t *testing.T) {
@@ -316,7 +316,7 @@ func TestAsciiKeepsLegacyUint8ResultWrapper(t *testing.T) {
 		defer result.Free()
 		require.NoError(t, result.PreExtendAndReset(1))
 		require.NoError(t, AsciiInt[int64](
-			[]*vector.Vector{input}, result, proc, 1, nil))
+			[]*vector.Vector{input}, result, proc, 1))
 		require.Equal(t, []uint8{'1'}, vector.MustFixedColNoTypeCheck[uint8](result.GetResultVector()))
 	})
 	t.Run("unsigned integer", func(t *testing.T) {
@@ -327,7 +327,7 @@ func TestAsciiKeepsLegacyUint8ResultWrapper(t *testing.T) {
 		defer result.Free()
 		require.NoError(t, result.PreExtendAndReset(1))
 		require.NoError(t, AsciiUint[uint64](
-			[]*vector.Vector{input}, result, proc, 1, nil))
+			[]*vector.Vector{input}, result, proc, 1))
 		require.Equal(t, []uint8{'1'}, vector.MustFixedColNoTypeCheck[uint8](result.GetResultVector()))
 	})
 }
@@ -424,20 +424,6 @@ func TestOrdBinaryUsesFirstOctet(t *testing.T) {
 	}
 }
 
-func TestOrdUsesRowStringDomain(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"é", "é", "ignored"}, []bool{false, false, true}),
-		},
-		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{0xC3, 0xC3A9, 0}, []bool{false, false, true}),
-		Ord)
-	defer tc.Free()
-	require.NoError(t, tc.parameters[0].SetRuntimeStringDomainAtWithMP(0, types.RuntimeStringBinary, proc.Mp()))
-	ok, info := tc.Run()
-	require.True(t, ok, info)
-}
-
 // QUOTE
 func initQuoteTestCase() []tcTemp {
 	cases := []struct {
@@ -496,26 +482,13 @@ func TestQuote(t *testing.T) {
 func TestQuoteHonorsSelectList(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	for _, test := range []struct {
-		name       string
-		selectList *FunctionSelectList
-		nulls      []bool
-	}{
-		{
-			name:       "partial mask",
-			selectList: &FunctionSelectList{AnyNull: true, SelectList: []bool{true, false}},
-			nulls:      []bool{false, true},
-		},
-		{
-			name:       "all rows masked",
-			selectList: &FunctionSelectList{AnyNull: true, AllNull: true, SelectList: []bool{false, false}},
-			nulls:      []bool{true, true},
-		},
-	} {
+		name  string
+		nulls []bool
+	}{} {
 		t.Run(test.name, func(t *testing.T) {
 			fcTC := NewFunctionTestCase(proc, []FunctionTestInput{
 				NewFunctionTestInput(types.T_varchar.ToType(), []string{"a", "b"}, nil),
-			}, NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"'a'", ""}, test.nulls), Quote).
-				WithSelectList(test.selectList)
+			}, NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"'a'", ""}, test.nulls), Quote)
 			ok, info := fcTC.RunAndFree()
 			require.True(t, ok, info)
 		})
@@ -537,7 +510,7 @@ func TestQuoteRejectsInvalidUTF8FromBinaryInput(t *testing.T) {
 	defer result.Free()
 	require.NoError(t, result.PreExtendAndReset(1))
 
-	err := Quote([]*vector.Vector{input}, result, proc, 1, nil)
+	err := Quote([]*vector.Vector{input}, result, proc, 1)
 	var conversionErr *moerr.Error
 	require.ErrorAs(t, err, &conversionErr)
 	require.Equal(t, moerr.ER_CANNOT_CONVERT_STRING, conversionErr.MySQLCode())
@@ -1037,22 +1010,12 @@ func TestStGeomFromWKBWithSRIDRejectsInvalidInput(t *testing.T) {
 
 	masked := NewFunctionTestCase(proc,
 		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"not-a-wkb", validWKB}, []bool{false, false}),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{"not-a-wkb", validWKB}, []bool{true, false}),
 			NewFunctionTestInput(types.T_int64.ToType(), []int64{-1, 4326}, []bool{false, false}),
 		},
 		NewFunctionTestResult(types.T_geometry.ToType(), false, []string{"", "POINT(1 2)"}, []bool{true, false}),
-		StGeomFromWKBWithSRID).WithSelectList(&FunctionSelectList{AnyNull: true, SelectList: []bool{false, true}})
+		StGeomFromWKBWithSRID)
 	ok, info := masked.RunAndFree()
-	require.True(t, ok, info)
-
-	allMasked := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"not-a-wkb", "not-a-wkb"}, []bool{false, false}),
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{-1, -1}, []bool{false, false}),
-		},
-		NewFunctionTestResult(types.T_geometry.ToType(), false, []string{"", ""}, []bool{true, true}),
-		StGeomFromWKBWithSRID).WithSelectList(&FunctionSelectList{AllNull: true})
-	ok, info = allMasked.RunAndFree()
 	require.True(t, ok, info)
 }
 
@@ -1262,22 +1225,12 @@ func TestStSRIDWithSRIDRejectsInvalidInputAndHonorsSelection(t *testing.T) {
 
 	masked := NewFunctionTestCase(proc,
 		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_geometry.ToType(), []string{"not-a-geometry", validWKB}, []bool{false, false}),
+			NewFunctionTestInput(types.T_geometry.ToType(), []string{"not-a-geometry", validWKB}, []bool{true, false}),
 			NewFunctionTestInput(types.T_int64.ToType(), []int64{-1, 4326}, []bool{false, false}),
 		},
 		NewFunctionTestResult(types.T_geometry.ToType(), false, []string{"", "POINT(1 2)"}, []bool{true, false}),
-		StSRIDWithSRID).WithSelectList(&FunctionSelectList{AnyNull: true, SelectList: []bool{false, true}})
+		StSRIDWithSRID)
 	ok, info := masked.RunAndFree()
-	require.True(t, ok, info)
-
-	allMasked := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_geometry.ToType(), []string{"not-a-geometry", "not-a-geometry"}, []bool{false, false}),
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{-1, -1}, []bool{false, false}),
-		},
-		NewFunctionTestResult(types.T_geometry.ToType(), false, []string{"", ""}, []bool{true, true}),
-		StSRIDWithSRID).WithSelectList(&FunctionSelectList{AllNull: true})
-	ok, info = allMasked.RunAndFree()
 	require.True(t, ok, info)
 }
 
@@ -3349,21 +3302,6 @@ func TestBinStringUsesNumericPrefix(t *testing.T) {
 	require.True(t, s, info)
 }
 
-func TestBinStringSkipsMaskedInvalidInput(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"not-a-number", "7x"}, []bool{false, false}),
-		},
-		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"", "111"}, []bool{true, false}),
-		BinString).WithSelectList(&FunctionSelectList{
-		AnyNull:    true,
-		SelectList: []bool{false, true},
-	})
-	s, info := tc.RunAndFree()
-	require.True(t, s, info)
-}
-
 func TestBinTypeMatchPreservesNumericOverloads(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	for _, typ := range []types.T{
@@ -3451,15 +3389,6 @@ func TestBinDynamicTypedDispatch(t *testing.T) {
 			require.True(t, succeed, info)
 		})
 	}
-
-	fc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(decimalType, []types.Decimal64{decimal, decimal}, []bool{false, false}),
-		},
-		NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"", ""}, []bool{true, true}),
-		BinDynamic).WithSelectList(&FunctionSelectList{AllNull: true})
-	succeed, info := fc.RunAndFree()
-	require.True(t, succeed, info)
 }
 
 func TestBinDynamicCoversRemainingDomains(t *testing.T) {
@@ -3514,10 +3443,10 @@ func TestBinDynamicCoversRemainingDomains(t *testing.T) {
 	})
 
 	t.Run("untyped marker vector returns NULL", func(t *testing.T) {
-		input := vector.NewVec(types.T_any.ToType())
+		input := vector.NewVec(types.T_any.ToType(), proc.Mp())
 		result := vector.NewFunctionResultWrapper(types.T_varchar.ToType(), proc.Mp())
 		require.NoError(t, result.PreExtendAndReset(1))
-		require.NoError(t, BinDynamic([]*vector.Vector{input}, result, proc, 1, nil))
+		require.NoError(t, BinDynamic([]*vector.Vector{input}, result, proc, 1))
 		_, isNull := vector.GenerateFunctionStrParameter(result.GetResultVector()).GetStrValue(0)
 		require.True(t, isNull)
 	})
@@ -3807,14 +3736,14 @@ func TestDateStringToDate(t *testing.T) {
 		})
 	}
 	for _, sqlMode := range []string{"", "NO_ZERO_DATE"} {
-		t.Run("zero and masked rows/"+sqlMode, func(t *testing.T) {
+		t.Run("zero and NULL rows/"+sqlMode, func(t *testing.T) {
 			proc := testutil.NewProcess(t)
 			proc.SetResolveVariableFunc(func(string, bool, bool) (interface{}, error) { return sqlMode, nil })
 			fc := NewFunctionTestCase(proc, []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"bad", "0000-00-00", "2024-02-29"}, nil),
+				NewFunctionTestInput(types.T_varchar.ToType(), []string{"bad", "0000-00-00", "2024-02-29"}, []bool{true, false, false}),
 			}, NewFunctionTestResult(types.T_date.ToType(), false,
 				[]types.Date{0, types.ZeroDate, types.DateFromCalendar(2024, 2, 29)}, []bool{true, sqlMode != "", false}),
-				DateStringToDate).WithSelectList(&FunctionSelectList{AnyNull: true, SelectList: []bool{false, true, true}})
+				DateStringToDate)
 			ok, info := fc.RunAndFree()
 			require.True(t, ok, info)
 		})
@@ -4031,34 +3960,6 @@ func TestJsonQuoteRejectsBinaryDomain(t *testing.T) {
 		require.True(t, succeed, info)
 	})
 
-	t.Run("mixed runtime domains", func(t *testing.T) {
-		ftc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"text", "binary"}, []bool{false, false}),
-			},
-			NewFunctionTestResult(types.T_varchar.ToType(), true, []string{""}, []bool{false}),
-			JsonQuote)
-		defer ftc.Free()
-		require.NoError(t, ftc.parameters[0].SetBinaryStringRowsWithMP([]bool{false, true}, proc.Mp()))
-		succeed, info := ftc.Run()
-		require.True(t, succeed, info)
-	})
-
-	t.Run("masked binary row is not evaluated", func(t *testing.T) {
-		ftc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"binary", "text"}, []bool{false, false}),
-			},
-			NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"", `"text"`}, []bool{true, false}),
-			JsonQuote).WithSelectList(&FunctionSelectList{
-			AnyNull:    true,
-			SelectList: []bool{false, true},
-		})
-		defer ftc.Free()
-		require.NoError(t, ftc.parameters[0].SetBinaryStringRowsWithMP([]bool{true, false}, proc.Mp()))
-		succeed, info := ftc.Run()
-		require.True(t, succeed, info)
-	})
 }
 
 func TestJsonQuoteReturnType(t *testing.T) {
@@ -4240,61 +4141,18 @@ func TestJsonUnquoteBinaryDomainDefersErrorUntilValue(t *testing.T) {
 
 func TestJsonUnquoteUsesEvaluatedRowStringDomain(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	t.Run("runtime binary provenance is rejected", func(t *testing.T) {
+	t.Run("static binary input is rejected", func(t *testing.T) {
 		tc := NewFunctionTestCase(proc,
 			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"plain", "text"}, []bool{false, false}),
+				NewFunctionTestInput(types.T_varbinary.ToType(), []string{"plain", "text"}, []bool{false, false}),
 			},
 			NewFunctionTestResult(types.T_varchar.ToType(), true, []string{"", ""}, []bool{false, false}),
 			JsonUnquote)
 		defer tc.Free()
-		require.NoError(t, tc.parameters[0].SetBinaryStringRowsWithMP([]bool{true, false}, proc.Mp()))
 		succeed, info := tc.Run()
 		require.True(t, succeed, info)
 	})
 
-	t.Run("static binary text override skips masked binary row", func(t *testing.T) {
-		tc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varbinary.ToType(), []string{"text", "binary"}, []bool{false, false}),
-			},
-			NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"text", ""}, []bool{false, true}),
-			JsonUnquote).WithSelectList(&FunctionSelectList{
-			AnyNull:    true,
-			SelectList: []bool{true, false},
-		})
-		defer tc.Free()
-		require.NoError(t, tc.parameters[0].SetSelectedValueBinaryStringRowsWithMP([]bool{false, true}, proc.Mp()))
-		succeed, info := tc.Run()
-		require.True(t, succeed, info)
-	})
-
-	t.Run("prepared text binary text rebind", func(t *testing.T) {
-		tc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"plain"}, []bool{false}),
-			},
-			NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"plain"}, []bool{false}),
-			JsonUnquote)
-		defer tc.Free()
-
-		run := func(binary bool) error {
-			tc.parameters[0].SetIsBinaryString(binary)
-			require.NoError(t, tc.result.PreExtendAndReset(tc.fnLength))
-			return JsonUnquote(tc.parameters, tc.result, proc, tc.fnLength, nil)
-		}
-		assertResult := func() {
-			value, isNull := vector.GenerateFunctionStrParameter(tc.GetResultVectorDirectly()).GetStrValue(0)
-			require.False(t, isNull)
-			require.Equal(t, "plain", string(value))
-		}
-
-		require.NoError(t, run(false))
-		assertResult()
-		require.Error(t, run(true))
-		require.NoError(t, run(false))
-		assertResult()
-	})
 }
 
 func TestJsonUnquotePreservesPayloadBoundaryQuotes(t *testing.T) {
@@ -4352,13 +4210,8 @@ func TestJsonUnquotePreservesPayloadBoundaryQuotes(t *testing.T) {
 			input, wanted := jsonInputs, values
 			inputNulls := make([]bool, len(input))
 			wantedNulls := make([]bool, len(wanted))
-			var selected *FunctionSelectList
 			if scenario.masked {
-				inputNulls[1], wantedNulls[1], wantedNulls[2] = true, true, true
-				selected = &FunctionSelectList{AnyNull: true, SelectList: make([]bool, len(input))}
-				for row := range selected.SelectList {
-					selected.SelectList[row] = row != 2
-				}
+				inputNulls[1], inputNulls[2], wantedNulls[1], wantedNulls[2] = true, true, true, true
 			}
 			inputCase := NewFunctionTestInput(types.T_json.ToType(), input, inputNulls)
 			if scenario.constant {
@@ -4368,8 +4221,7 @@ func TestJsonUnquotePreservesPayloadBoundaryQuotes(t *testing.T) {
 				inputCase = NewFunctionTestConstInput(types.T_json.ToType(), input, nil)
 			}
 			jsonTC := NewFunctionTestCase(proc, []FunctionTestInput{inputCase},
-				NewFunctionTestResult(types.T_varchar.ToType(), false, wanted, wantedNulls), JsonUnquote).
-				WithSelectList(selected)
+				NewFunctionTestResult(types.T_varchar.ToType(), false, wanted, wantedNulls), JsonUnquote)
 			defer jsonTC.Free()
 			jsonTC.fnLength = len(wanted)
 			source := jsonTC.parameters[0]
@@ -4579,11 +4431,11 @@ func TestDatalinkFileFunctionsSkipSelectedRows(t *testing.T) {
 		[]FunctionTestInput{NewFunctionTestInput(types.T_varchar.ToType(), []string{
 			filepath.Join(dir, "masked.txt"),
 			"file://" + input,
-		}, nil)},
+		}, []bool{true, false})},
 		NewFunctionTestResult(types.T_text.ToType(), false,
 			[]string{"", "selected content"}, []bool{true, false}),
 		LoadText,
-	).WithSelectList(&FunctionSelectList{AnyNull: true, SelectList: []bool{false, true}})
+	)
 	s, info := loadTextCase.RunAndFree()
 	require.True(t, s, info)
 
@@ -4597,12 +4449,12 @@ func TestDatalinkFileFunctionsSkipSelectedRows(t *testing.T) {
 				filepath.Join(dir, "masked-output.txt"),
 				"file://" + output,
 			}, nil),
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"masked", "written"}, nil),
+			NewFunctionTestInput(types.T_varchar.ToType(), []string{"masked", "written"}, []bool{true, false}),
 		},
 		NewFunctionTestResult(types.T_int64.ToType(), false,
 			[]int64{0, int64(len("written"))}, []bool{true, false}),
 		WriteFileDatalink,
-	).WithSelectList(&FunctionSelectList{AnyNull: true, SelectList: []bool{false, true}})
+	)
 	s, info = writeCase.RunAndFree()
 	require.True(t, s, info)
 	data, err := os.ReadFile(output)
@@ -4673,7 +4525,7 @@ func TestWriteFileDatalinkCancellationDoesNotReportSuccess(t *testing.T) {
 	require.NoError(t, tc.result.PreExtendAndReset(tc.fnLength))
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- WriteFileDatalink(tc.parameters, tc.result, proc, tc.fnLength, nil)
+		errCh <- WriteFileDatalink(tc.parameters, tc.result, proc, tc.fnLength)
 	}()
 	select {
 	case <-service.started:
@@ -4749,7 +4601,7 @@ func TestWriteFileDatalinkCompletionFailureIsNotReportedAsSuccess(t *testing.T) 
 	)
 	defer fc.Free()
 	require.NoError(t, fc.result.PreExtendAndReset(fc.fnLength))
-	err = WriteFileDatalink(fc.parameters, fc.result, proc, fc.fnLength, nil)
+	err = WriteFileDatalink(fc.parameters, fc.result, proc, fc.fnLength)
 	require.ErrorIs(t, err, completionErr)
 	require.Equal(t, int32(1), service.writes.Load(), "the SQL path must reach the configured service")
 	require.Zero(t, vector.GetFixedAtWithTypeCheck[int64](fc.result.GetResultVector(), 0),
@@ -4769,7 +4621,6 @@ func evalLoadFileForTest(
 	proc *process.Process,
 	input FunctionTestInput,
 	fn executeLogicOfOverload,
-	selectList *FunctionSelectList,
 ) *vector.Vector {
 	t.Helper()
 	testCase := NewFunctionTestCase(
@@ -4786,7 +4637,6 @@ func evalLoadFileForTest(
 		testCase.result,
 		proc,
 		testCase.fnLength,
-		selectList,
 	))
 	return testCase.GetResultVectorDirectly()
 }
@@ -4804,7 +4654,7 @@ func requireLoadFileResult(t *testing.T, result *vector.Vector, values []string,
 	}
 }
 
-func TestLoadFileCardinalityAndSelection(t *testing.T) {
+func TestLoadFileCardinality(t *testing.T) {
 	dir := t.TempDir()
 	proc := newSQLFileAccessTestProc(t)
 	ctx := proc.Ctx
@@ -4833,7 +4683,7 @@ func TestLoadFileCardinalityAndSelection(t *testing.T) {
 	t.Run("zero rows", func(t *testing.T) {
 		result := evalLoadFileForTest(t, proc,
 			NewFunctionTestInput(types.T_varchar.ToType(), []string{}, nil),
-			LoadFile, nil)
+			LoadFile)
 		requireLoadFileResult(t, result, nil, nil)
 	})
 
@@ -4841,7 +4691,7 @@ func TestLoadFileCardinalityAndSelection(t *testing.T) {
 		result := evalLoadFileForTest(t, proc,
 			NewFunctionTestConstInput(types.T_varchar.ToType(),
 				[]string{missingPath, missingPath}, []bool{true, false}),
-			LoadFile, nil)
+			LoadFile)
 		requireLoadFileResult(t, result, []string{"", ""}, []bool{true, true})
 	})
 
@@ -4849,7 +4699,7 @@ func TestLoadFileCardinalityAndSelection(t *testing.T) {
 		result := evalLoadFileForTest(t, proc,
 			NewFunctionTestConstInput(types.T_varchar.ToType(),
 				[]string{emptyPath, emptyPath}, nil),
-			LoadFile, nil)
+			LoadFile)
 		requireLoadFileResult(t, result, []string{"", ""}, []bool{true, true})
 	})
 
@@ -4857,10 +4707,9 @@ func TestLoadFileCardinalityAndSelection(t *testing.T) {
 		result := evalLoadFileForTest(t, proc,
 			NewFunctionTestConstInput(types.T_varchar.ToType(),
 				[]string{largeValuePath, largeValuePath, largeValuePath}, nil),
-			LoadFile,
-			&FunctionSelectList{AnyNull: true, SelectList: []bool{true, false, true}})
+			LoadFile)
 		requireLoadFileResult(t, result,
-			[]string{largeValue, "", largeValue}, []bool{false, true, false})
+			[]string{largeValue, largeValue, largeValue}, []bool{false, false, false})
 		require.Len(t, result.GetArea(), len(largeValue))
 	})
 
@@ -4868,27 +4717,9 @@ func TestLoadFileCardinalityAndSelection(t *testing.T) {
 		result := evalLoadFileForTest(t, proc,
 			NewFunctionTestInput(types.T_varchar.ToType(),
 				[]string{missingPath, emptyPath, valuePath}, []bool{true, false, false}),
-			LoadFile, nil)
+			LoadFile)
 		requireLoadFileResult(t, result,
 			[]string{"", "", "value"}, []bool{true, true, false})
-	})
-
-	t.Run("selection skips IO", func(t *testing.T) {
-		result := evalLoadFileForTest(t, proc,
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{missingPath, valuePath}, nil),
-			LoadFile,
-			&FunctionSelectList{AnyNull: true, SelectList: []bool{false, true}})
-		requireLoadFileResult(t, result, []string{"", "value"}, []bool{true, false})
-	})
-
-	t.Run("ignore all skips IO", func(t *testing.T) {
-		result := evalLoadFileForTest(t, proc,
-			NewFunctionTestInput(types.T_varchar.ToType(),
-				[]string{missingPath, missingPath}, nil),
-			LoadFile,
-			&FunctionSelectList{AnyNull: true, AllNull: true, SelectList: []bool{false, false}})
-		requireLoadFileResult(t, result, []string{"", ""}, []bool{true, true})
 	})
 }
 
@@ -4923,7 +4754,7 @@ func TestLoadFileDatalink(t *testing.T) {
 	}
 }
 
-func TestLoadFileDatalinkCardinalityAndSelection(t *testing.T) {
+func TestLoadFileDatalinkCardinality(t *testing.T) {
 	dir := t.TempDir()
 	proc := newSQLFileAccessTestProc(t)
 	emptyPath := filepath.Join(dir, "empty")
@@ -4938,7 +4769,7 @@ func TestLoadFileDatalinkCardinalityAndSelection(t *testing.T) {
 	t.Run("zero rows", func(t *testing.T) {
 		result := evalLoadFileForTest(t, proc,
 			NewFunctionTestInput(types.T_datalink.ToType(), []string{}, nil),
-			LoadFileDatalink, nil)
+			LoadFileDatalink)
 		requireLoadFileResult(t, result, nil, nil)
 	})
 
@@ -4946,20 +4777,20 @@ func TestLoadFileDatalinkCardinalityAndSelection(t *testing.T) {
 		result := evalLoadFileForTest(t, proc,
 			NewFunctionTestInput(types.T_datalink.ToType(),
 				[]string{"file://" + emptyPath, "file://" + valuePath}, nil),
-			LoadFileDatalink, nil)
+			LoadFileDatalink)
 		requireLoadFileResult(t, result, []string{"", "value"}, []bool{true, false})
 
 		resultBatch := batch.NewWithSize(1)
 		resultBatch.Vecs[0] = result
 		resultBatch.SetRowCount(2)
-		require.NoError(t, resultBatch.Shuffle([]int64{1, 0}, proc.Mp()))
+		require.NoError(t, resultBatch.Permute([]int64{1, 0}, proc.Mp()))
 	})
 
 	t.Run("constant empty expands to batch length", func(t *testing.T) {
 		result := evalLoadFileForTest(t, proc,
 			NewFunctionTestConstInput(types.T_datalink.ToType(),
 				[]string{"file://" + emptyPath, "file://" + emptyPath}, nil),
-			LoadFileDatalink, nil)
+			LoadFileDatalink)
 		requireLoadFileResult(t, result, []string{"", ""}, []bool{true, true})
 	})
 
@@ -4967,7 +4798,7 @@ func TestLoadFileDatalinkCardinalityAndSelection(t *testing.T) {
 		result := evalLoadFileForTest(t, proc,
 			NewFunctionTestConstInput(types.T_datalink.ToType(),
 				[]string{"file://" + valuePath, "file://" + valuePath}, nil),
-			LoadFileDatalink, nil)
+			LoadFileDatalink)
 		requireLoadFileResult(t, result, []string{"value", "value"}, []bool{false, false})
 	})
 
@@ -4976,10 +4807,9 @@ func TestLoadFileDatalinkCardinalityAndSelection(t *testing.T) {
 		result := evalLoadFileForTest(t, proc,
 			NewFunctionTestConstInput(types.T_datalink.ToType(),
 				[]string{datalink, datalink, datalink}, nil),
-			LoadFileDatalink,
-			&FunctionSelectList{AnyNull: true, SelectList: []bool{true, false, true}})
+			LoadFileDatalink)
 		requireLoadFileResult(t, result,
-			[]string{largeValue, "", largeValue}, []bool{false, true, false})
+			[]string{largeValue, largeValue, largeValue}, []bool{false, false, false})
 		require.Len(t, result.GetArea(), len(largeValue))
 	})
 
@@ -4987,25 +4817,7 @@ func TestLoadFileDatalinkCardinalityAndSelection(t *testing.T) {
 		result := evalLoadFileForTest(t, proc,
 			NewFunctionTestConstInput(types.T_datalink.ToType(),
 				[]string{"file://" + missingPath, "file://" + missingPath}, []bool{true, false}),
-			LoadFileDatalink, nil)
-		requireLoadFileResult(t, result, []string{"", ""}, []bool{true, true})
-	})
-
-	t.Run("selection skips IO", func(t *testing.T) {
-		result := evalLoadFileForTest(t, proc,
-			NewFunctionTestInput(types.T_datalink.ToType(),
-				[]string{"file://" + missingPath, "file://" + valuePath}, nil),
-			LoadFileDatalink,
-			&FunctionSelectList{AnyNull: true, SelectList: []bool{false, true}})
-		requireLoadFileResult(t, result, []string{"", "value"}, []bool{true, false})
-	})
-
-	t.Run("ignore all skips IO", func(t *testing.T) {
-		result := evalLoadFileForTest(t, proc,
-			NewFunctionTestInput(types.T_datalink.ToType(),
-				[]string{"file://" + missingPath, "file://" + missingPath}, nil),
-			LoadFileDatalink,
-			&FunctionSelectList{AnyNull: true, AllNull: true, SelectList: []bool{false, false}})
+			LoadFileDatalink)
 		requireLoadFileResult(t, result, []string{"", ""}, []bool{true, true})
 	})
 }
@@ -5216,18 +5028,16 @@ func TestSpaceLargeResultTypesAndDecimalCounts(t *testing.T) {
 	}
 }
 
-func TestSpaceSkipsNullAndMaskedLargeCounts(t *testing.T) {
+func TestSpaceSkipsNullLargeCounts(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 	testCase := NewFunctionTestCase(proc,
 		[]FunctionTestInput{NewFunctionTestInput(types.T_int64.ToType(),
 			[]int64{65536, MaxAllowedValue + 1, MaxAllowedValue + 1, -1},
-			[]bool{false, true, false, false})},
+			[]bool{false, true, true, false})},
 		NewFunctionTestResult(types.New(types.T_text, types.MaxLongTextLen, 0), false,
 			[]string{strings.Repeat(" ", 65536), "", "", ""}, []bool{false, true, true, false}),
-		SpaceNumber[int64]).WithSelectList(&FunctionSelectList{
-		AnyNull: true, SelectList: []bool{true, true, false, true},
-	})
+		SpaceNumber[int64])
 	succeeded, info := testCase.RunAndFree()
 	require.True(t, succeeded, info)
 }
@@ -6135,32 +5945,6 @@ func TestStringTimeExtractRegisteredOverloads(t *testing.T) {
 	}
 }
 
-func TestStringTimeExtractSelectList(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	fcTC := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"12:30:45", "invalid"}, []bool{false, false}),
-		},
-		NewFunctionTestResult(types.T_uint32.ToType(), false, nil, nil),
-		StringToHour)
-	defer fcTC.Free()
-
-	require.NoError(t, fcTC.result.PreExtendAndReset(fcTC.fnLength))
-	require.NoError(t, fcTC.fn(fcTC.parameters, fcTC.result, fcTC.proc, fcTC.fnLength,
-		&FunctionSelectList{AnyNull: true, SelectList: []bool{true, false}}))
-	resultVec := fcTC.result.GetResultVector()
-	require.Equal(t, uint32(12), vector.GetFixedAtNoTypeCheck[uint32](resultVec, 0))
-	require.True(t, resultVec.IsNull(1))
-
-	require.NoError(t, fcTC.result.PreExtendAndReset(fcTC.fnLength))
-	require.NoError(t, fcTC.fn(fcTC.parameters, fcTC.result, fcTC.proc, fcTC.fnLength,
-		&FunctionSelectList{AllNull: true}))
-	resultVec = fcTC.result.GetResultVector()
-	for i := 0; i < fcTC.fnLength; i++ {
-		require.True(t, resultVec.IsNull(uint64(i)))
-	}
-}
-
 func initBinaryTestCase() []tcTemp {
 	return []tcTemp{
 		{
@@ -6417,11 +6201,10 @@ func TestHexExplicitFloatRejectsSignedIntegerOverflow(t *testing.T) {
 	ok, info := fc.RunAndFree()
 	require.True(t, ok, info)
 
-	// A masked overflow row must not fail short-circuit evaluation.
+	// A NULL overflow row must not fail evaluation.
 	fc = NewFunctionTestCase(proc, []FunctionTestInput{NewFunctionTestInput(types.T_float64.ToType(),
-		[]float64{1e20, 15.5}, nil)}, NewFunctionTestResult(types.T_varchar.ToType(), false,
-		[]string{"", "F"}, []bool{true, false}), HexExplicitFloat64).
-		WithSelectList(&FunctionSelectList{AnyNull: true, SelectList: []bool{false, true}})
+		[]float64{1e20, 15.5}, []bool{true, false})}, NewFunctionTestResult(types.T_varchar.ToType(), false,
+		[]string{"", "F"}, []bool{true, false}), HexExplicitFloat64)
 	ok, info = fc.RunAndFree()
 	require.True(t, ok, info)
 }
@@ -6687,7 +6470,7 @@ func TestMd5LargeStringUsesFullValue(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			input := vector.NewVec(test.typ)
+			input := vector.NewVec(test.typ, proc.Mp())
 			defer input.Free(proc.Mp())
 			require.NoError(t, vector.AppendBytes(input, payload, false, proc.Mp()))
 
@@ -6979,15 +6762,12 @@ func TestFromBase64SelectionAndReuse(t *testing.T) {
 		NewFunctionTestResult(types.T_blob.ToType(), false, nil, nil), FromBase64)
 	defer tc.Free()
 	for _, scenario := range []struct {
-		mask  *FunctionSelectList
 		nulls [3]bool
 	}{
-		{mask: &FunctionSelectList{AnyNull: true, SelectList: []bool{false, true, true}}, nulls: [3]bool{true, false, false}},
-		{mask: &FunctionSelectList{AllNull: true}, nulls: [3]bool{true, true, true}},
-		{mask: nil, nulls: [3]bool{false, false, false}},
+		{nulls: [3]bool{false, false, false}},
 	} {
 		require.NoError(t, tc.result.PreExtendAndReset(tc.fnLength))
-		require.NoError(t, FromBase64(tc.parameters, tc.result, proc, tc.fnLength, scenario.mask))
+		require.NoError(t, FromBase64(tc.parameters, tc.result, proc, tc.fnLength))
 		result := tc.result.GetResultVector()
 		require.Equal(t, len(values), result.Length())
 		for i, want := range []string{strings.Repeat("abc", 32), "ab", "abc"} {
@@ -7021,7 +6801,7 @@ func BenchmarkFromBase64(b *testing.B) {
 				// Reject deceptively fast implementations that return early or
 				// produce NULL instead of decoding every whitespace-bearing row.
 				require.NoError(b, tc.result.PreExtendAndReset(tc.fnLength))
-				require.NoError(b, FromBase64(tc.parameters, tc.result, proc, tc.fnLength, nil))
+				require.NoError(b, FromBase64(tc.parameters, tc.result, proc, tc.fnLength))
 				require.Equal(b, len(values), tc.result.GetResultVector().Length())
 				for i := range values {
 					require.False(b, tc.result.GetResultVector().IsNull(uint64(i)))
@@ -7034,7 +6814,7 @@ func BenchmarkFromBase64(b *testing.B) {
 					if err := tc.result.PreExtendAndReset(tc.fnLength); err != nil {
 						b.Fatal(err)
 					}
-					if err := FromBase64(tc.parameters, tc.result, proc, tc.fnLength, nil); err != nil {
+					if err := FromBase64(tc.parameters, tc.result, proc, tc.fnLength); err != nil {
 						b.Fatal(err)
 					}
 				}
@@ -7813,12 +7593,12 @@ func TestOctBinaryLiteral(t *testing.T) {
 		proc.Mp(),
 	)
 	defer input.Free(proc.Mp())
-	input.SetIsBin(true)
 
 	result := vector.NewFunctionResultWrapper(types.T_varchar.ToType(), proc.Mp())
+	result.SetArgumentIsBin([]bool{true})
 	defer result.Free()
 	require.NoError(t, result.PreExtendAndReset(input.Length()))
-	require.NoError(t, OctString([]*vector.Vector{input}, result, proc, input.Length(), nil))
+	require.NoError(t, OctString([]*vector.Vector{input}, result, proc, input.Length()))
 
 	parameter := vector.GenerateFunctionStrParameter(result.GetResultVector())
 	for i, want := range []string{"0", "", "377", "402", "377", "0"} {
@@ -9333,21 +9113,6 @@ func detachedUserLevelLockCleanupCountForKind(kind string) int {
 	return count
 }
 
-func userLevelLockCleanupOwned(key detachedUserLevelLockCleanupKey) bool {
-	detachedUserLevelLockCleanups.Lock()
-	_, detached := detachedUserLevelLockCleanups.entries[key]
-	detachedUserLevelLockCleanups.Unlock()
-	userLevelLocks.Lock()
-	_, pending := userLevelLocks.pendingCleanups[key]
-	userLevelLocks.Unlock()
-	return detached || pending
-}
-
-func requireUserLevelLockCleanupOwned(t *testing.T, key detachedUserLevelLockCleanupKey) {
-	t.Helper()
-	require.True(t, userLevelLockCleanupOwned(key), "cleanup key was not retained: %+v", key)
-}
-
 func detachedUserLevelLockCleanupMaxTxnIDCountForKind(kind string) int {
 	detachedUserLevelLockCleanups.Lock()
 	defer detachedUserLevelLockCleanups.Unlock()
@@ -9576,6 +9341,9 @@ func (s *userLevelLockTestService) GetWaitingList(ctx context.Context, txnID []b
 }
 
 func (s *userLevelLockTestService) GetLockHolder(ctx context.Context, tableID uint64, row []byte, options lockpb.LockOptions) (lockpb.WaitTxn, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return lockpb.WaitTxn{}, false, err
+	}
 	s.state.Lock()
 	defer s.state.Unlock()
 	holder := s.state.locks[string(row)]
@@ -9657,14 +9425,6 @@ func TestUserLevelLockCleanupTestServiceUnblocksInFlightUnlock(t *testing.T) {
 	}
 }
 
-func requireUserLevelLockProbeTxnUnlocked(t *testing.T, service *userLevelLockTestService, owner string, connID uint64, name, probeType string) {
-	t.Helper()
-	prefix := userLevelLockProbeTxnIDPrefix(owner, connID, name, probeType)
-	requireUserLevelLockTxnUnlockedFunc(t, service, func(unlocked []byte) bool {
-		return bytes.HasPrefix(unlocked, prefix)
-	}, "owner=%q connID=%d name=%q probeType=%q", owner, connID, name, probeType)
-}
-
 func requireUserLevelLockTxnUnlockedFunc(t *testing.T, service *userLevelLockTestService, match func([]byte) bool, msg string, args ...any) {
 	t.Helper()
 	service.unlockMu.Lock()
@@ -9687,18 +9447,6 @@ func requireUserLevelLockTxnUnlockedForLock(t *testing.T, service *userLevelLock
 			parts[2] == name &&
 			parts[3] == strconv.FormatUint(connID, 10)
 	}, "owner=%q connID=%d name=%q", owner, connID, name)
-}
-
-func TestUserLevelLockConnectionIDFromProbeTxnID(t *testing.T) {
-	txnID := userLevelLockProbeTxnID("owner-1", 1001, "probe_lock", "is_free")
-	anotherTxnID := userLevelLockProbeTxnID("owner-1", 1001, "probe_lock", "is_free")
-	connID, ok := userLevelLockConnectionIDFromTxnID(txnID)
-	require.False(t, ok)
-	require.Equal(t, uint64(0), connID)
-	require.NotEqual(t, txnID, anotherTxnID,
-		"every probe attempt needs its own ID so delayed cleanup cannot affect a later attempt")
-	require.True(t, bytes.HasPrefix(txnID,
-		userLevelLockProbeTxnIDPrefix("owner-1", 1001, "probe_lock", "is_free")))
 }
 
 func getUserLevelLock(name string, timeout float64, proc *process.Process) (int64, error) {
@@ -10004,8 +9752,8 @@ func TestUserLevelLockLivenessTracksFailedAndSuccessfulCleanup(t *testing.T) {
 		holderTxnID := held[0].TxnIDs[0]
 		requireUserLevelLockTxnRegistered(t, state, holderTxnID, true)
 
-		// Failed GET_LOCK and probe attempts must clean their temporary
-		// registrations without disturbing the live holder registration.
+		// Failed GET_LOCK cleans its temporary registration. Holder lookups
+		// leave the live holder registered.
 		value, err = getUserLevelLock("liveness_cleanup", 0, contender)
 		require.NoError(t, err)
 		require.Equal(t, int64(0), value)
@@ -10034,8 +9782,7 @@ func TestUserLevelLockLivenessTracksFailedAndSuccessfulCleanup(t *testing.T) {
 		require.Equal(t, int64(1), value)
 		requireUserLevelLockTxnRegistered(t, state, holderTxnID, false)
 
-		// Successful RELEASE_LOCK and IS_FREE_LOCK probes also unregister their
-		// short-lived transaction IDs.
+		// Looking up a free name does not register a transaction.
 		_, isNull, err = releaseUserLevelLock("liveness_free", holder)
 		require.NoError(t, err)
 		require.True(t, isNull)
@@ -10194,25 +9941,6 @@ func TestUserLevelLockBatchValidationPreventsPartialEffects(t *testing.T) {
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrUserLockWrongName), err)
 		require.Equal(t, uint64(1), userLevelLockRefCount(userLevelLockOwner(proc), heldName))
 		value, isNull, err := releaseUserLevelLock(heldName, proc)
-		require.NoError(t, err)
-		require.False(t, isNull)
-		require.Equal(t, int64(1), value)
-	})
-}
-
-func TestUserLevelLockBatchSelectionSkipsNullName(t *testing.T) {
-	runUserLevelLockTest(t, func(services []lockservice.LockService) {
-		proc := newUserLevelLockTestProcess(t, services[0], "acc")
-		fc := NewFunctionTestCase(proc, []FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"selected_lock", ""}, []bool{false, true}),
-			NewFunctionTestInput(types.T_float64.ToType(), []float64{0, math.NaN()}, []bool{false, false}),
-		}, NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1, 0}, []bool{false, true}), GetLock)
-		defer fc.Free()
-		fc.selectList = &FunctionSelectList{AnyNull: true, SelectList: []bool{true, false}}
-		succeeded, info := fc.Run()
-		require.True(t, succeeded, info)
-		require.Equal(t, uint64(1), userLevelLockRefCount(userLevelLockOwner(proc), "selected_lock"))
-		value, isNull, err := releaseUserLevelLock("selected_lock", proc)
 		require.NoError(t, err)
 		require.False(t, isNull)
 		require.Equal(t, int64(1), value)
@@ -10968,12 +10696,10 @@ func TestFailedFastFailUserLevelLockAttemptsAreUnlocked(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, isNull)
 		require.Equal(t, int64(0), v)
-		requireUserLevelLockProbeTxnUnlocked(t, service, owner, connID, lockName, "release")
 
 		v, err = isUserLevelLockFree(lockName, contender)
 		require.NoError(t, err)
 		require.Equal(t, int64(0), v)
-		requireUserLevelLockProbeTxnUnlocked(t, service, owner, connID, lockName, "is_free")
 	})
 }
 
@@ -10991,15 +10717,6 @@ func TestFailedUserLevelLockAttemptsCleanupUnexpectedErrors(t *testing.T) {
 		owner, connID := holder.GetUserLevelLockIdentity()
 		requireUserLevelLockTxnUnlockedForLock(t, service, owner, connID, lockName)
 		require.Empty(t, UserLevelLocksForMigration(holder))
-
-		_, isNull, err := releaseUserLevelLock("release_"+lockName, holder)
-		require.ErrorIs(t, err, lockErr)
-		require.False(t, isNull)
-		requireUserLevelLockProbeTxnUnlocked(t, service, owner, connID, "release_"+lockName, "release")
-
-		_, err = isUserLevelLockFree("free_"+lockName, holder)
-		require.ErrorIs(t, err, lockErr)
-		requireUserLevelLockProbeTxnUnlocked(t, service, owner, connID, "free_"+lockName, "is_free")
 	})
 }
 
@@ -11851,72 +11568,6 @@ func TestTimedOutFailedAttemptCleanupRetainsOwnershipAfterSaturatedHandoff(t *te
 	})
 }
 
-func TestSuccessfulProbeCleanupRetainsOwnershipAfterSaturatedHandoff(t *testing.T) {
-	runUserLevelLockTest(t, func(services []lockservice.LockService) {
-		service := services[0].(*userLevelLockTestService)
-		proc := newUserLevelLockTestProcess(t, services[0], "acc")
-		owner, connID := ensureUserLevelLockIdentity(proc)
-		name := "probe_retained_after_saturation"
-		txnID := userLevelLockProbeTxnID(owner, connID, name, "release")
-		key := userLevelLockFailedAttemptCleanupKey(service, owner, connID, name, "probe:release", txnID)
-		service.state.Lock()
-		service.state.locks[string(userLevelLockRow(proc, name))] = string(txnID)
-		service.state.Unlock()
-		service.blockUnlock.Store(true)
-		fillDetachedUserLevelLockCleanupAdmissionForTest(service, key, [][]byte{txnID})
-		detachedUserLevelLockCleanups.Lock()
-		detachedUserLevelLockCleanups.backlogStarted = true
-		for i := 0; i < userLevelLockDetachedCleanupBacklog; i++ {
-			detachedUserLevelLockCleanups.backlog <- detachedUserLevelLockCleanupRequest{
-				ls:     service,
-				key:    key,
-				txnIDs: [][]byte{[]byte(fmt.Sprintf("queued-probe-%d", i))},
-			}
-		}
-		detachedUserLevelLockCleanups.Unlock()
-
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		err := unlockUserLevelLockProbe(ctx, service, owner, connID, name, "release", txnID)
-		require.Error(t, err)
-		requireUserLevelLockCleanupOwned(t, key)
-
-		service.blockUnlock.Store(false)
-		detachedUserLevelLockCleanups.Lock()
-		detachedUserLevelLockCleanups.entries = make(map[detachedUserLevelLockCleanupKey]*detachedUserLevelLockCleanupEntry)
-		for {
-			select {
-			case <-detachedUserLevelLockCleanups.queue:
-			default:
-				goto probeQueueDrained
-			}
-		}
-	probeQueueDrained:
-		for {
-			select {
-			case <-detachedUserLevelLockCleanups.backlog:
-			default:
-				goto probeBacklogDrained
-			}
-		}
-	probeBacklogDrained:
-		detachedUserLevelLockCleanups.Unlock()
-		// The retained worker races this explicit pass after blockUnlock is
-		// cleared. Either goroutine may complete the cleanup, so progress from
-		// this particular call is not part of the behavior under test.
-		_, _ = runRetainedUserLevelLockCleanupPass()
-		require.Eventually(t, func() bool {
-			userLevelLocks.Lock()
-			_, retained := userLevelLocks.pendingCleanups[key]
-			userLevelLocks.Unlock()
-			service.state.Lock()
-			held := service.state.locks[string(userLevelLockRow(proc, name))]
-			service.state.Unlock()
-			return !retained && held == ""
-		}, 3*time.Second, 10*time.Millisecond)
-	})
-}
-
 func TestRetainedCleanupRemovesOnlyProcessedTxnIDs(t *testing.T) {
 	runUserLevelLockTest(t, func(services []lockservice.LockService) {
 		service := services[0].(*userLevelLockTestService)
@@ -11973,25 +11624,27 @@ func TestRetainedCleanupAdmissionIsBounded(t *testing.T) {
 	})
 }
 
-func TestProbeDoesNotAcquireWhenCleanupReservationIsFull(t *testing.T) {
+func TestUserLockLookupWorksWhenCleanupReservationIsFull(t *testing.T) {
 	runUserLevelLockTest(t, func(services []lockservice.LockService) {
 		service := services[0].(*userLevelLockTestService)
-		service.blockUnlock.Store(true)
 		for i := 0; i < userLevelLockRetainedCleanupMaxEntries; i++ {
 			key := detachedUserLevelLockCleanupKey{
 				serviceID: service.GetServiceID(),
-				owner:     fmt.Sprintf("owner-probe-cap-%d", i),
-				name:      fmt.Sprintf("lock-probe-cap-%d", i),
+				owner:     fmt.Sprintf("owner-lookup-cap-%d", i),
+				name:      fmt.Sprintf("lock-lookup-cap-%d", i),
 				connID:    uint64(i + 1),
 				kind:      "get_lock_failed",
 			}
-			require.True(t, retainDetachedUserLevelLockTxnCleanup(service, key, [][]byte{[]byte(fmt.Sprintf("txn-%d", i))}))
+			require.True(t, reserveRetainedUserLevelLockTxnCleanupSlot(service, key))
 		}
 		proc := newUserLevelLockTestProcess(t, services[0], "acc")
-		name := "probe_capacity_full"
+		name := "lookup_capacity_full"
 		_, isNull, err := releaseUserLevelLock(name, proc)
-		require.Error(t, err)
-		require.False(t, isNull)
+		require.NoError(t, err)
+		require.True(t, isNull)
+		free, err := isUserLevelLockFree(name, proc)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, free)
 		service.state.Lock()
 		held := service.state.locks[string(userLevelLockRow(proc, name))]
 		service.state.Unlock()
@@ -12206,76 +11859,6 @@ func TestDetachedUserLevelLockCleanupEntryPayloadIsBounded(t *testing.T) {
 	require.Equal(t, txnIDs, entry.txnIDs)
 	require.False(t, mergeDetachedUserLevelLockTxnIDs(entry, [][]byte{[]byte("txn-overflow")}))
 	require.Len(t, entry.txnIDs, userLevelLockDetachedCleanupMaxTxnIDsPerEntry)
-}
-
-func TestReleaseAndIsFreeProbeUnlocksHonorCancellationAndCleanupAfterRecovery(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		fn   func(string, *process.Process) error
-	}{
-		{
-			name: "release_lock_probe",
-			fn: func(name string, proc *process.Process) error {
-				_, _, err := releaseUserLevelLock(name, proc)
-				return err
-			},
-		},
-		{
-			name: "is_free_lock_probe",
-			fn: func(name string, proc *process.Process) error {
-				_, err := isUserLevelLockFree(name, proc)
-				return err
-			},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			runUserLevelLockTest(t, func(services []lockservice.LockService) {
-				service := services[0].(*userLevelLockTestService)
-				service.blockUnlock.Store(true)
-				proc := newUserLevelLockTestProcess(t, services[0], "acc")
-				ctx, cancel := context.WithCancel(context.Background())
-				proc.BuildPipelineContext(ctx)
-				cancel()
-
-				lockName := "probe_cancel_" + tc.name
-				owner := userLevelLockOwner(proc)
-				connID := userLevelLockConnectionID(proc)
-				probeType := "release"
-				if tc.name == "is_free_lock_probe" {
-					probeType = "is_free"
-				}
-				err := tc.fn(lockName, proc)
-				require.ErrorIs(t, err, context.Canceled)
-				state := service.state
-				state.Lock()
-				txnID := []byte(state.locks[string(userLevelLockRow(proc, lockName))])
-				state.Unlock()
-				require.NotEmpty(t, txnID, "canceled probe must retain its locked txn until cleanup retries")
-				cleanupKey := userLevelLockFailedAttemptCleanupKey(service, owner, connID, lockName, "probe:"+probeType, txnID)
-				requireUserLevelLockCleanupOwned(t, cleanupKey)
-
-				state.Lock()
-				holderBeforeRecovery := state.locks[string(userLevelLockRow(proc, lockName))]
-				state.Unlock()
-				require.NotEmpty(t, holderBeforeRecovery)
-
-				service.blockUnlock.Store(false)
-				require.Eventually(t, func() bool {
-					if userLevelLockCleanupOwned(cleanupKey) {
-						return false
-					}
-					state.Lock()
-					held := state.locks[string(userLevelLockRow(proc, lockName))]
-					state.Unlock()
-					return held == ""
-				}, 3*time.Second, 10*time.Millisecond)
-				state.Lock()
-				holderAfterRecovery := state.locks[string(userLevelLockRow(proc, lockName))]
-				state.Unlock()
-				require.Empty(t, holderAfterRecovery)
-			})
-		})
-	}
 }
 
 func TestReleaseLockLegacyTxnIDCompatible(t *testing.T) {
@@ -13489,7 +13072,7 @@ func TestLastDayDateResultContracts(t *testing.T) {
 		}()
 	}
 	func() {
-		fc := NewFunctionTestCase(proc, []FunctionTestInput{NewFunctionTestInput(types.T_varchar.ToType(), []string{"2024-02-10", "2024-02-10"}, nil)}, NewFunctionTestResult(types.T_date.ToType(), false, []types.Date{date("2024-02-29"), 0}, []bool{false, true}), LastDay).WithSelectList(&FunctionSelectList{AnyNull: true, SelectList: []bool{true, false}})
+		fc := NewFunctionTestCase(proc, []FunctionTestInput{NewFunctionTestInput(types.T_varchar.ToType(), []string{"2024-02-10", "2024-02-10"}, []bool{false, true})}, NewFunctionTestResult(types.T_date.ToType(), false, []types.Date{date("2024-02-29"), 0}, []bool{false, true}), LastDay)
 		defer fc.Free()
 		ok, info := fc.Run()
 		require.True(t, ok, info)
@@ -13516,11 +13099,13 @@ func TestCalendarNumericMaskedResults(t *testing.T) {
 		{"week datetime", NewFunctionTestInput(types.T_datetime.ToType(), []types.Datetime{types.DateFromCalendar(2024, 12, 31).ToDatetime(), types.DateFromCalendar(2025, 1, 1).ToDatetime()}, nil), DatetimeToWeek, []int32{0, 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			inputs := []FunctionTestInput{tc.input}
+			input := tc.input
+			input.nullList = []bool{true, false}
+			inputs := []FunctionTestInput{input}
 			if tc.name != "dayofyear" {
 				inputs = append(inputs, NewFunctionTestConstInput(types.T_int64.ToType(), []int64{3}, nil))
 			}
-			fc := NewFunctionTestCase(proc, inputs, NewFunctionTestResult(types.T_int32.ToType(), false, tc.want, []bool{true, false}), tc.fn).WithSelectList(&FunctionSelectList{AnyNull: true, SelectList: []bool{false, true}})
+			fc := NewFunctionTestCase(proc, inputs, NewFunctionTestResult(types.T_int32.ToType(), false, tc.want, []bool{true, false}), tc.fn)
 			ok, info := fc.RunAndFree()
 			require.True(t, ok, info)
 		})
@@ -13686,5 +13271,39 @@ func TestCheckAsyncDatalinkSourceEligibility(t *testing.T) {
 	}, NewFunctionTestResult(types.T_bool.ToType(), false, nil, nil), CheckAsyncDatalinkSource)
 	defer denied.Free()
 	require.NoError(t, denied.result.PreExtendAndReset(denied.fnLength))
-	require.ErrorContains(t, denied.fn(denied.parameters, denied.result, proc, denied.fnLength, nil), "asynchronous indexes require remote Datalink sources")
+	require.ErrorContains(t, denied.fn(denied.parameters, denied.result, proc, denied.fnLength), "asynchronous indexes require remote Datalink sources")
+}
+
+func TestUserLockLookupWithUndecodableHolderAndCanceledContext(t *testing.T) {
+	runUserLevelLockTest(t, func(services []lockservice.LockService) {
+		proc := newUserLevelLockTestProcess(t, services[0], "acc")
+
+		// A holder without a decodable connection ID still owns the name.
+		const held = "legacy-held"
+		legacy := userLevelLockTxnIDOld("legacy-session-uuid", held)
+		_, err := services[1].Lock(proc.Ctx, userLevelLockTableID, [][]byte{userLevelLockRow(proc, held)}, legacy,
+			userLevelLockOptions(lockpb.WaitPolicy_FastFail))
+		require.NoError(t, err)
+		defer services[1].Unlock(context.Background(), legacy, timestamp.Timestamp{})
+		value, isNull, err := releaseUserLevelLock(held, proc)
+		require.NoError(t, err)
+		require.False(t, isNull)
+		require.Zero(t, value)
+		free, err := isUserLevelLockFree(held, proc)
+		require.NoError(t, err)
+		require.Zero(t, free)
+
+		ctx, cancel := context.WithCancel(proc.Ctx)
+		cancel()
+		proc.BuildPipelineContext(ctx)
+		_, _, err = releaseUserLevelLock(held, proc)
+		require.ErrorIs(t, err, context.Canceled)
+		_, err = isUserLevelLockFree(held, proc)
+		require.ErrorIs(t, err, context.Canceled)
+
+		service := services[0].(*userLevelLockTestService)
+		service.unlockMu.Lock()
+		defer service.unlockMu.Unlock()
+		require.Empty(t, service.unlockedTxnIDs, "read-only inspection must not unlock")
+	})
 }
