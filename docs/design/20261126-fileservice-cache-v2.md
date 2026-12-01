@@ -255,6 +255,9 @@ So nothing waits in a cycle, whatever callers do.
 - **Room is not a multiple of the CPU count.** The requests in flight needed are about
   bandwidth × latency ÷ request size, which does not depend on the CPU count. The
   defaults stay as on main; the room is measured on TPC-H SF100 cold at 64, 128 and 256.
+- **The room is never below 64 (decision, 2026-12-01).** A `max-conns-per-host` or
+  `concurrency` below 64 is a misconfiguration; the server raises it to 64 with a warning
+  instead of running with it. Settings of 64 or more are ceilings, as on main.
 - **Removals of one path are queued once.** A removal of a path already queued for the
   same reason (evict, reindex, repair, unload, delete) is not queued again; the newest
   request's work runs.
