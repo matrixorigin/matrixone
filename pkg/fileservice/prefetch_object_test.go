@@ -1267,16 +1267,18 @@ func (r *slowCancelReader) Read(p []byte) (int, error) {
 	return 0, r.ctx.Err()
 }
 
-func waitPrefetcherIdle(t *testing.T, fs *S3FS) {
+func waitPrefetcherIdle(t testing.TB, fs *S3FS) {
 	t.Helper()
 	waitFillsIdle(t, fs.diskCache)
 	fs.diskCache.prefetchObjects.reads.Wait()
 }
 
-// A prefetch of an object or a column range whose cached file is gone downloads it
-// again, whatever the order of a cold range prefetched with it, and later reads are
+// A prefetch of an object or a column range whose cached file is gone trusts the cache's
+// index and does not download it, whatever the order of a cold range prefetched with it.
+// The first read of it reads object storage once and drops the file from the index: the
+// read is cached again, the next prefetch downloads the file again, and later reads are
 // served from the disk cache.
-func TestPrefetchObjectRefillsMissingCachedFile(t *testing.T) {
+func TestPrefetchObjectMissingCachedFileRefilledByRead(t *testing.T) {
 	for _, whole := range []bool{true, false} {
 		for _, removed := range []bool{true, false} {
 			for _, coldFirst := range []bool{false, true} {
@@ -1337,12 +1339,28 @@ func TestPrefetchObjectRefillsMissingCachedFile(t *testing.T) {
 					require.NoError(t, fs.PrefetchObject(ctx, req(true)))
 					waitPrefetcherIdle(t, fs)
 					_, err := os.Stat(diskPath)
-					require.NoError(t, err, "the prefetch downloads the file again")
+					require.Equal(t, removed, os.IsNotExist(err), "the prefetch checks no cached file")
 					if !whole {
 						require.FileExists(t, fs.diskCache.pathForIOEntry("object", cold.entry()))
-						require.Equal(t, map[bool]int64{true: 2, false: 1}[removed], storage.reads.Load()-before)
+						require.Equal(t, int64(1), storage.reads.Load()-before)
+					} else {
+						require.Equal(t, before, storage.reads.Load())
 					}
 					base := storage.reads.Load()
+					read(0)
+					require.Equal(t, map[bool]int64{true: 1, false: 0}[removed], storage.reads.Load()-base,
+						"a read of the missing file reads object storage once")
+					waitPrefetcherIdle(t, fs)
+					flushPublishers(fs)
+					base = storage.reads.Load()
+					read(0)
+					require.Equal(t, base, storage.reads.Load(), "the read is cached again")
+					require.NoError(t, fs.PrefetchObject(ctx, req(true)))
+					waitPrefetcherIdle(t, fs)
+					flushPublishers(fs)
+					require.Equal(t, removed, storage.reads.Load() > base, "the next prefetch downloads the file again")
+					require.FileExists(t, diskPath)
+					base = storage.reads.Load()
 					for i := 1; i <= 3; i++ {
 						read(i)
 					}
@@ -2423,6 +2441,29 @@ func TestReadRulesOnEveryGrouping(t *testing.T) {
 			read(t, fs, g, g.policy, data)
 			require.Eventually(t, func() bool { used := fs.server.memoryInUse(); return used[0]+used[1] == 0 },
 				10*time.Second, time.Millisecond, "the read frees every buffer it took")
+		})
+	}
+}
+
+// BenchmarkPrefetchObjectCached prefetches an object whose 20 column ranges, or whole
+// object, are cached.
+func BenchmarkPrefetchObjectCached(b *testing.B) {
+	for _, whole := range []bool{false, true} {
+		b.Run(map[bool]string{true: "whole", false: "ranges"}[whole], func(b *testing.B) {
+			fs, _, data := newPrefetchRangeFS(b, 0, 300<<10)
+			ctx := context.Background()
+			req := ObjectPrefetch{FilePath: "object", Size: int64(len(data)), Scan: &PrefetchScan{}}
+			if !whole {
+				req.Ranges = columnRanges(20, 12<<10, 4<<10)
+			}
+			require.NoError(b, fs.PrefetchObject(ctx, req))
+			waitPrefetcherIdle(b, fs)
+			require.True(b, fs.haveObject(req))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				_ = fs.PrefetchObject(ctx, req)
+			}
 		})
 	}
 }

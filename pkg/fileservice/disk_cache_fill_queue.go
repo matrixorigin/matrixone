@@ -207,6 +207,12 @@ func (d *DiskCache) addFills(req ObjectPrefetch, have bool, src objectSource) {
 	if !req.Scan.live() {
 		return
 	}
+	if have {
+		if len(req.Ranges) == 0 {
+			d.countCachedWhole()
+		}
+		return
+	}
 	key := fillKey{diskPath: d.objectKey(req.FilePath), index: req.indexObject}
 	var pieces []PrefetchRange
 	if len(req.Ranges) > 0 {
@@ -216,7 +222,7 @@ func (d *DiskCache) addFills(req ObjectPrefetch, have bool, src objectSource) {
 				// A range ends at the object's known end, not past it.
 				r.Size = size - r.Offset
 			}
-			if _, cached := d.ranges.covering(key.diskPath, r.Offset, r.Size); !cached {
+			if !d.ranges.covers(key.diskPath, r.Offset, r.Size) {
 				pieces = append(pieces, r)
 			}
 		}
@@ -231,10 +237,6 @@ func (d *DiskCache) addFills(req ObjectPrefetch, have bool, src objectSource) {
 		return
 	}
 	defer d.startFillsLocked()
-	if have {
-		metric.FSPrefetchCachedCounter.Inc()
-		return
-	}
 	if pieces == nil {
 		d.addWholeLocked(req, key, src)
 		return
@@ -266,6 +268,19 @@ func (d *DiskCache) addFills(req ObjectPrefetch, have bool, src objectSource) {
 		p.req, p.index = req, key.index
 		d.pushFillLocked(p)
 	}
+}
+
+// countCachedWhole counts a prefetch of a whole object found cached and starts the
+// waiting fills that can start.
+func (d *DiskCache) countCachedWhole() {
+	f := &d.prefetchObjects
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed {
+		return
+	}
+	defer d.startFillsLocked()
+	metric.FSPrefetchCachedCounter.Inc()
 }
 
 // addWholeLocked is addFills of req, a request of the whole object of key, the range
@@ -429,8 +444,7 @@ func (d *DiskCache) startFillLocked(p *cacheFill) {
 
 // rangesCover reports whether cached ranges of the disk cache hold the bytes of p.
 func (d *DiskCache) rangesCover(p *cacheFill) bool {
-	_, cached := d.ranges.covering(p.diskPath, p.start, p.size())
-	return cached
+	return d.ranges.covers(p.diskPath, p.start, p.size())
 }
 
 // endFill ends a background fill the server counted, and starts the waiting fills.
@@ -567,14 +581,19 @@ func (s *S3FS) PrefetchObject(ctx context.Context, req ObjectPrefetch) error {
 		req.indexObject = true
 	}
 	if s.diskCache != nil && req.Size > 0 && req.Scan.live() {
-		s.diskCache.addFills(req, s.haveObject(req), s.source(req.FilePath))
+		have := s.haveObject(req)
+		var src objectSource
+		if !have {
+			src = s.source(req.FilePath)
+		}
+		s.diskCache.addFills(req, have, src)
 	}
 	return nil
 }
 
 // haveObject reports whether the whole object of req is cached or being downloaded, or
 // whether cached ranges cover the ranges req needs. A request of the whole object marks a
-// cached one used.
+// cached one used. The cache's index is trusted: a cached file is not checked on disk.
 func (s *S3FS) haveObject(req ObjectPrefetch) bool {
 	path, err := parseFilePathAtService(req.FilePath, s.name)
 	if err != nil {
@@ -589,40 +608,35 @@ func (s *S3FS) haveObject(req ObjectPrefetch) bool {
 	if s.diskCache.wholeFill(key, false) != nil {
 		return true
 	}
-	ctx := context.Background()
-	// The whole object is the range [0, size).
-	ranges, whole := req.Ranges, len(req.Ranges) == 0
-	if whole {
-		ranges = []PrefetchRange{{Offset: 0, Size: req.Size}}
-	}
-	// Every range is checked, so the record of a missing file is dropped before the
-	// download decides which ranges to fetch.
+	snap := s.diskCache.ranges.snapshot(key)
 	size, sized := s.diskCache.prefetched.size(key)
-	checked := make(map[string]struct{})
-	have := true
-	for _, r := range ranges {
+	// A range ends at the object's known end, not past it.
+	end := func(r PrefetchRange) int64 {
 		if sized && r.Offset < size && size < r.Offset+r.Size {
-			// A range ends at the object's known end, not past it.
-			r.Size = size - r.Offset
+			return size
 		}
-		rs, ok := s.diskCache.ranges.covering(key, r.Offset, r.Size)
-		if !ok {
-			have = false
-			continue
-		}
-		for _, c := range rs {
-			if _, ok := checked[c.diskPath]; ok {
-				continue
-			}
-			checked[c.diskPath] = struct{}{}
-			if !s.diskCache.cachedFileExists(ctx, c.diskPath) {
-				have = false
-			} else if whole {
-				s.diskCache.cache.Get(ctx, c.diskPath)
-			}
-		}
+		return r.Offset + r.Size
 	}
-	return have
+	if len(req.Ranges) > 0 {
+		for _, r := range req.Ranges {
+			if !snap.covers(r.Offset, end(r)-r.Offset) {
+				return false
+			}
+		}
+		return true
+	}
+	// The whole object is the range [0, size).
+	wholeEnd := end(PrefetchRange{Offset: 0, Size: req.Size})
+	if !snap.covers(0, wholeEnd) {
+		return false
+	}
+	ctx := context.Background()
+	for pos := int64(0); pos < wholeEnd; {
+		r, _ := snap.cover(pos)
+		s.diskCache.cache.Get(ctx, r.diskPath)
+		pos = r.offset + r.size
+	}
+	return true
 }
 
 // runWholeFill downloads the whole object of q at its known size, from the block of its

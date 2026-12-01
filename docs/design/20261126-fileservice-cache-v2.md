@@ -95,6 +95,10 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
   that no read joined is dropped, never started.
 - A started fill first checks its cache, and ends without downloading when its bytes are
   cached.
+- The cache's index is the authority on what is cached: a prefetch checks no cached file
+  on disk. A cached file removed behind the cache is found by the read that opens it,
+  which reads object storage, drops the file from the index and caches its bytes again;
+  later prefetches download the file again. Main has the same rule.
 
 ### Reads join fills (decision)
 

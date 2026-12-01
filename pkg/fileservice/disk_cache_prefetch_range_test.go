@@ -64,7 +64,7 @@ func (c *countingStorage) Read(ctx context.Context, key string, min, max *int64)
 	return c.ObjectStorage.Read(ctx, key, min, max)
 }
 
-func newPrefetchRangeFS(t *testing.T, unit int64, size int) (*S3FS, *countingStorage, []byte) {
+func newPrefetchRangeFS(t testing.TB, unit int64, size int) (*S3FS, *countingStorage, []byte) {
 	ctx := context.Background()
 	fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: t.TempDir()}, CacheConfig{
 		DiskPath: ptrTo(t.TempDir()), DiskCapacity: ptrTo[toml.ByteSize](64 << 20),
@@ -2415,7 +2415,7 @@ func fillsRunning(g *objectStorageServer) int {
 }
 
 // waitFillsIdle waits until d has no fill waiting or running and no prefetch object.
-func waitFillsIdle(t *testing.T, d *DiskCache) {
+func waitFillsIdle(t testing.TB, d *DiskCache) {
 	t.Helper()
 	f := &d.prefetchObjects
 	require.Eventually(t, func() bool {

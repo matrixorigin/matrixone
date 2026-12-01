@@ -217,7 +217,7 @@ func (d *DiskCache) readFills(ctx context.Context, r fillRead, entries []IOEntry
 		}
 		if r, ok := smallestContaining(ranges, b.start, b.end-b.start, nil); ok && d.cache.Contains(r.diskPath) {
 			b.state, b.cached = blockCached, r
-		} else if _, ok := d.ranges.covering(diskPath, b.start, b.end-b.start); ok && len(ranges) > 0 {
+		} else if d.ranges.covers(diskPath, b.start, b.end-b.start) && len(ranges) > 0 {
 			b.state = blockCached
 		}
 		return b
@@ -601,7 +601,7 @@ func (d *DiskCache) joinStreams(ctx context.Context, filePath string, vector *IO
 func (d *DiskCache) cachedBytes(ctx context.Context, filePath string, start, end int64) ([]byte, bool) {
 	key := d.objectKey(filePath)
 	if _, ok := smallestContaining(d.ranges.of(key), start, end-start, nil); !ok {
-		if _, ok := d.ranges.covering(key, start, end-start); !ok {
+		if !d.ranges.covers(key, start, end-start) {
 			return nil, false
 		}
 	}
@@ -1063,7 +1063,7 @@ func (d *DiskCache) registerFill(ctx context.Context, p *cacheFill, caching bool
 		return nil, errPrefetchClosed
 	}
 	if caching {
-		if _, cached := d.ranges.covering(p.diskPath, p.start, p.size()); cached {
+		if d.ranges.covers(p.diskPath, p.start, p.size()) {
 			return nil, nil
 		}
 	}
