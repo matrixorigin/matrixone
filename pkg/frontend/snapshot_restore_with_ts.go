@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -345,6 +346,7 @@ func restoreToAccountFromTS(
 		snapshotTs,
 		restoreAccount,
 		toAccountId,
+		isRestoreCluster,
 	); err != nil {
 		return
 	}
@@ -686,7 +688,7 @@ func restoreSystemDatabaseFromTS(
 	snapshotTs int64,
 	restoreAccount uint32,
 	toAccountId uint32,
-
+	isRestoreCluster bool,
 ) (err error) {
 	getLogger(sid).Info(fmt.Sprintf("[%d:%d] start to restore system database: %s", restoreAccount, snapshotTs, moCatalog))
 	var (
@@ -700,7 +702,10 @@ func restoreSystemDatabaseFromTS(
 	}
 
 	for _, tblInfo := range tableInfos {
-		if needSkipSystemTable(toAccountId, tblInfo) {
+		// Only a cluster restore can replace the shared lineage catalog.
+		restoreBranchMetadata := isRestoreCluster && toAccountId == sysAccountID &&
+			tblInfo.dbName == moCatalog && tblInfo.tblName == catalog.MO_BRANCH_METADATA
+		if !restoreBranchMetadata && needSkipSystemTable(toAccountId, tblInfo) {
 			// TODO skip tables which should not to be restored
 			getLogger(sid).Info(fmt.Sprintf("[%d:%d] skip restore system table: %v.%v, table type: %v", restoreAccount, snapshotTs, moCatalog, tblInfo.tblName, tblInfo.typ))
 			continue

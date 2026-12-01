@@ -123,6 +123,58 @@ func TestBoundedPickWithRestoredBranchCatalog(t *testing.T) {
 	})
 }
 
+func TestBoundedPickAfterSystemAccountRestore(t *testing.T) {
+	RunSingleCNBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		sys := recoverySQLClient(t, cn)
+		defer sys.Close()
+		run := func(db *sql.DB, stmts ...string) {
+			t.Helper()
+			for _, stmt := range stmts {
+				_, err := db.ExecContext(t.Context(), stmt)
+				require.NoError(t, err, stmt)
+			}
+		}
+		run(sys, "create account pick_sys_restore admin_name 'tester' identified by '111'",
+			"create snapshot pick_system_state for account sys")
+		tenant := recoverySQLClientWithUser(t, cn, "pick_sys_restore#tester")
+		defer tenant.Close()
+		run(tenant, "create database pick_sys_restore",
+			"begin", "create table pick_sys_restore.parent(k int primary key,v int)",
+			"insert into pick_sys_restore.parent values(1,10),(2,20)",
+			"data branch create table pick_sys_restore.src from pick_sys_restore.parent",
+			"data branch create table pick_sys_restore.dst_fail from pick_sys_restore.parent",
+			"data branch create table pick_sys_restore.dst_skip from pick_sys_restore.parent",
+			"commit",
+			"delete from pick_sys_restore.dst_fail where k=2",
+			"delete from pick_sys_restore.dst_skip where k=2")
+		run(sys, "restore account sys {snapshot=pick_system_state}")
+		run(tenant, "create snapshot pick_restore_lo for account pick_sys_restore",
+			"update pick_sys_restore.src set v=52 where k=2",
+			"insert into pick_sys_restore.src values(3,80)",
+			"create snapshot pick_restore_hi for account pick_sys_restore")
+
+		checkRows := func(table, want string) {
+			t.Helper()
+			var rows string
+			require.NoError(t, tenant.QueryRowContext(t.Context(),
+				"select group_concat(concat_ws(':',k,v) order by k) from pick_sys_restore."+table).Scan(&rows))
+			require.Equal(t, want, rows)
+		}
+		const pick = "data branch pick pick_sys_restore.src into pick_sys_restore."
+		const window = " between snapshot pick_restore_lo and pick_restore_hi"
+		_, err = tenant.ExecContext(t.Context(), pick+"dst_fail"+window+" when conflict fail")
+		require.ErrorContains(t, err, "conflict:")
+		checkRows("dst_fail", "1:10")
+		run(tenant, pick+"dst_skip"+window+" when conflict skip")
+		checkRows("dst_skip", "1:10,3:80")
+
+		run(tenant, "drop snapshot pick_restore_hi", "drop snapshot pick_restore_lo", "drop database pick_sys_restore")
+		run(sys, "drop snapshot pick_system_state", "drop account pick_sys_restore")
+	})
+}
+
 func TestBoundedPickWithMissingForkEvidence(t *testing.T) {
 	RunSingleCNBaseClusterTests(t, func(c Cluster) {
 		cn, err := c.GetCNService(0)

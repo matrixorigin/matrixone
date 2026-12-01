@@ -1774,3 +1774,33 @@ drop snapshot pick_window_hi;
 drop snapshot pick_window_lo;
 drop snapshot pick_restore_state;
 drop database pick_window;
+
+-- @testcase: Restoring sys preserves bounded PICK conflict history for other tenants
+create account pick_sys_restore admin_name 'tester' identified by '111';
+create snapshot pick_system_state for account sys;
+-- @session:id=1&user=pick_sys_restore:tester&password=111
+create database pick_sys_restore;
+create table pick_sys_restore.parent(k int primary key,v int);
+insert into pick_sys_restore.parent values(1,10),(2,20);
+data branch create table pick_sys_restore.src from pick_sys_restore.parent;
+data branch create table pick_sys_restore.dst_fail from pick_sys_restore.parent;
+data branch create table pick_sys_restore.dst_skip from pick_sys_restore.parent;
+delete from pick_sys_restore.dst_fail where k=2;
+delete from pick_sys_restore.dst_skip where k=2;
+-- @session
+restore account sys {snapshot=pick_system_state};
+-- @session:id=1&user=pick_sys_restore:tester&password=111
+create snapshot pick_restore_lo for account pick_sys_restore;
+update pick_sys_restore.src set v=52 where k=2;
+insert into pick_sys_restore.src values(3,80);
+create snapshot pick_restore_hi for account pick_sys_restore;
+data branch pick pick_sys_restore.src into pick_sys_restore.dst_fail between snapshot pick_restore_lo and pick_restore_hi when conflict fail;
+select k,v from pick_sys_restore.dst_fail order by k;
+data branch pick pick_sys_restore.src into pick_sys_restore.dst_skip between snapshot pick_restore_lo and pick_restore_hi when conflict skip;
+select k,v from pick_sys_restore.dst_skip order by k;
+drop snapshot pick_restore_hi;
+drop snapshot pick_restore_lo;
+drop database pick_sys_restore;
+-- @session
+drop snapshot pick_system_state;
+drop account pick_sys_restore;

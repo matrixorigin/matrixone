@@ -144,7 +144,7 @@ var (
 		catalog.MO_MERGE_SETTINGS:       systemCatalogRestoreCopy,
 		catalog.MO_ISCP_LOG:             systemCatalogRestoreSkip,
 		catalog.MO_INDEX_UPDATE:         systemCatalogRestoreCopy,
-		catalog.MO_BRANCH_METADATA:      systemCatalogRestoreCopy,
+		catalog.MO_BRANCH_METADATA:      systemCatalogRestoreSkip, // Shared lineage is preserved during account restore.
 		catalog.MO_BRANCH_FORK_KEYS:     systemCatalogRestoreSkip,
 		catalog.MO_FEATURE_LIMIT:        systemCatalogRestoreCopy,
 		catalog.MO_FEATURE_REGISTRY:     systemCatalogRestoreCopy,
